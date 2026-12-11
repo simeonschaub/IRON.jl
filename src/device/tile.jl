@@ -25,7 +25,13 @@ Indexing is 1-based as everywhere else in Julia, and takes one subscript per
 dimension; the compiler subtracts the offset when lowering to the underlying
 0-based memref.
 """
-struct Tile{T, Dims} end
+struct Tile{T, Dims}
+    # Never read, and no `Tile` is ever built. The field keeps `Tile` from being a
+    # singleton type: [`acquire!`](@ref) returns a tile, and inference replaces a
+    # value of singleton type with its one instance, which would detach every use
+    # of the tile from the acquire that produced it.
+    buffer::Ptr{T}
+end
 
 Base.eltype(::Type{Tile{T, Dims}}) where {T, Dims} = T
 Base.size(::Type{Tile{T, Dims}}) where {T, Dims} = tuple(Dims.parameters...)

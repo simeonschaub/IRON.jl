@@ -8,6 +8,36 @@ using Test
 
 const Buf = Tile{Int32, Tuple{1024}}
 
+function max_window!(a::Tile{Int32, Tuple{64}}, o::Tile{Int32, Tuple{64}})
+    V = Vec{16, Int32}
+    w = vwindow(vload(V, a, 1), vload(V, a, 17), 3)
+    vstore!(max(vload(V, a, 33), w), o, 1)
+    return nothing
+end
+
+function window_too_far!(a::Tile{Int32, Tuple{64}})
+    V = Vec{16, Int32}
+    vstore!(vwindow(vload(V, a, 1), vload(V, a, 17), 17), a, 33)
+    return nothing
+end
+
+const OFFSET = Int32(77)
+mutable_offset::Int32 = Int32(77)
+
+function adds_const_global(a::Buf, b::Buf)
+    for i in 1:1024
+        b[i] = a[i] + OFFSET
+    end
+    return nothing
+end
+
+function adds_mutable_global(a::Buf, b::Buf)
+    for i in 1:1024
+        b[i] = a[i] + mutable_offset
+    end
+    return nothing
+end
+
 # Kernels shared by the matmul testsets.
 function matmul!(
         a::Tile{T, Tuple{M, K}}, b::Tile{T, Tuple{K, N}}, c::Tile{T, Tuple{M, N}}
@@ -158,6 +188,32 @@ end
         @test eltype(Buf) === Int32
     end
 
+    @testset "intrinsic declarations" begin
+        IRON.@intrinsic test_intrinsic(x::T, ::Type{S})::S where {T, S}
+        IRON.@intrinsic test_intrinsic(x::Int)::Nothing
+        @test IRON.isintrinsic(test_intrinsic)
+        @test IRON.isintrinsic(vload)
+        @test !IRON.isintrinsic(sin)
+        @test length(methods(test_intrinsic)) == 2
+        @test Base.infer_return_type(test_intrinsic, Tuple{Int8, Type{Float32}}) === Float32
+        # A call whose result is unused has to survive optimization.
+        unused(x) = (test_intrinsic(x); x)
+        @test occursin("test_intrinsic", string(only(code_typed(unused, Tuple{Int}))))
+        @test_throws "@intrinsic expects" @macroexpand IRON.@intrinsic f(x)
+    end
+
+    @testset "compiled design packing" begin
+        xclbin, insts = rand(UInt8, 37), rand(UInt8, 16)
+        packed = IRON.pack_design(xclbin, insts)
+        @test IRON.unpack_design(packed) == (xclbin, reinterpret(UInt32, insts))
+        @test IRON.unpack_design(IRON.pack_design(UInt8[], UInt8[])) == (UInt8[], UInt32[])
+        @test_throws "truncated" IRON.unpack_design(packed[1:20])
+        @test_throws "32-bit words" IRON.unpack_design(packed[1:(end - 1)])
+        @test IRON.artifact_identity("/depot/artifacts/" * "0a"^20) == "0a"^20
+        @test IRON.artifact_identity("/depot/artifacts/" * "0a"^20 * "/") == "0a"^20
+        @test IRON.artifact_identity("/opt/llvm-aie") === nothing
+    end
+
     @testset "NPUArray host array" begin
         # Built over a plain host array with no device buffer behind it: this exercises
         # the Julia-side array interface and the Adapt mapping without an NPU, and
@@ -213,30 +269,36 @@ end
         @test !occursin("arith.cmpi", ir)
     end
 
+    @testset "globals" begin
+        ir = lower(adds_const_global, Tuple{Buf, Buf})
+        @test occursin("arith.constant 77 : i32", ir)
+        @test_throws "can only read constant globals" lower(adds_mutable_global, Tuple{Buf, Buf})
+    end
+
     @testset "unsupported kernels are rejected" begin
         @test_throws "must return nothing" lower(returns_value, Tuple{Buf})
         @test_throws "no lowering registered" lower(calls_unknown, Tuple{Buf, Buf})
     end
 
     @testset "unsupported designs are rejected" begin
-        # Two workers: no placement story yet, so this must not silently emit a
-        # module that wires both cores to the same tile.
-        two_workers = let rt = Runtime(), f = ObjectFifo{Buf}("in"), g = ObjectFifo{Buf}("out")
+        # Two workers that both produce one FIFO: its objects would have no single
+        # owner, so this must not silently emit a module.
+        two_producers = let rt = Runtime(), f = ObjectFifo{Buf}("in"), g = ObjectFifo{Buf}("out")
             start!(rt, Worker(add_one, [consumer(f), producer(g)]))
             start!(rt, Worker(add_one, [consumer(f), producer(g)]))
             fill!(rt, producer(f), 1)
             drain!(rt, consumer(g), 2)
             Program(npu2, rt, [Buf, Buf])
         end
-        @test_throws "exactly one worker" generate_mlir(two_workers)
+        @test_throws "has 2 producers" generate_mlir(two_producers)
 
-        # A FIFO the host never touches has no shim to attach to.
-        core_to_core = let rt = Runtime(), f = ObjectFifo{Buf}("in"), g = ObjectFifo{Buf}("mid")
+        # A FIFO nothing reads would stall its producer after `depth` objects.
+        unread = let rt = Runtime(), f = ObjectFifo{Buf}("in"), g = ObjectFifo{Buf}("mid")
             start!(rt, Worker(add_one, [consumer(f), producer(g)]))
             fill!(rt, producer(f), 1)
             Program(npu2, rt, [Buf])
         end
-        @test_throws "core-to-core" generate_mlir(core_to_core)
+        @test_throws "has no consumer" generate_mlir(unread)
     end
 
     @testset "generated module" begin
@@ -370,6 +432,15 @@ end
         @test r == Float32.(p) * Float32.(q)
     end
 
+    @testset "vector max and window" begin
+        ir = lower(max_window!, Tuple{Tile{Int32, Tuple{64}}, Tile{Int32, Tuple{64}}})
+        @test occursin(r"arith\.maxsi .*vector<16xi32>", ir)
+        # Three lanes of i32 are twelve bytes.
+        @test occursin("arith.constant 12 : i32", ir)
+        @test occursin("aievec.shift", ir)
+        @test_throws "outside 0:16" lower(window_too_far!, Tuple{Tile{Int32, Tuple{64}}})
+    end
+
     @testset "vector kernels" begin
         # 16 lanes: convert-vector-to-aievec lowers vector.fma only for f32 at 16
         # lanes and bf16 at 16 or 32, matching AIE2's 512-bit vector registers.
@@ -421,6 +492,12 @@ end
         @test occursin(r"arith\.extsi .*: vector<16xi16> to vector<16xi32>", mixed)
         @test !occursin(r"arith\.extsi %\w+ : i16 to i32", mixed)
 
+        # Narrowing an integer vector wraps, as one truncation.
+        narrowed = lower(Tuple{I32, I16}) do a, c
+            vstore!(vconvert(Vec{16, Int16}, vload(Vec{16, Int32}, a, 1, 1)), c, 1, 1)
+        end
+        @test occursin(r"arith\.trunci .*: vector<16xi32> to vector<16xi16>", narrowed)
+
         # FP8 goes through bf16, since the f32 fma wants operands extended from it.
         F = Tile{Float8_E4M3FN, Tuple{16, 16}}
         fp8 = lower(matmul_vec!, Tuple{F, F, C})
@@ -471,4 +548,6 @@ end
         @test IR.verify(IR.Operation(mod))
         @test occursin("aie.objectfifo", string(IR.Operation(mod)))
     end
+
+    include("dataflow.jl")
 end

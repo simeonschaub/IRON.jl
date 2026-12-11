@@ -44,40 +44,63 @@ Base.eltype(::Type{Vec{N, T}}) where {N, T} = T
 Base.length(::Type{Vec{N, T}}) where {N, T} = N
 lanes(::Type{Vec{N, T}}) where {N, T} = N
 
-# The intrinsics. Each is `@noinline` so the call survives into the IR, and returns
-# through `inferencebarrier` so inference cannot fold it away. None may construct a
-# `Vec`: `zero(Vec{N,T})` is defined below in terms of `vbroadcast`, so building one
-# here would recur, and inference would conclude the intrinsic always throws -- which
-# surfaces as a kernel that "must return nothing, got Union{}". They launder an
-# argument instead: the typeassert names the result type without making a value.
+"""
+    Mat{R,C,T}
+
+An `R`x`C` matrix of `T` held in vector registers, as seen from inside a kernel.
+It is the operand of [`vmatmul`](@ref), the matrix multiply-accumulate of the
+vector unit, and like [`Vec`](@ref) it is a marker type that is never constructed.
+
+A `Mat` is column-major like a [`Tile`](@ref): [`vload`](@ref) reads its `R * C`
+elements from contiguous tile memory one column after another.
+"""
+struct Mat{R, C, T}
+    # Never read; present for the same reason as `Vec`'s field.
+    data::NTuple{C, NTuple{R, T}}
+end
+
+Base.eltype(::Type{Mat{R, C, T}}) where {R, C, T} = T
+Base.size(::Type{Mat{R, C, T}}) where {R, C, T} = (R, C)
+Base.length(::Type{Mat{R, C, T}}) where {R, C, T} = R * C
+lanes(::Type{Mat{R, C, T}}) where {R, C, T} = R * C
+
+# The intrinsics. None of them constructs a `Vec` or `Mat`; the declared return
+# type is all inference sees of the result.
 
 """
     vload(Vec{N,T}, tile, I...) -> Vec{N,T}
+    vload(Mat{R,C,T}, tile, I...) -> Mat{R,C,T}
 
-Read `N` contiguous elements from `tile` starting at `I`, as one `vector.load`.
+Read `N` (or `R * C`) contiguous elements from `tile` starting at `I`, as one
+`vector.load`.
+
+The address must be aligned: the element offset of `I` within the tile has to be a
+multiple of the number of elements in a 512-bit register (16 for 32-bit elements,
+32 for 16-bit, 64 for 8-bit), or of the vector length when that is smaller. The
+hardware rounds a misaligned vector address down rather than faulting, so a
+misaligned load reads the wrong elements. A start index that is known when the
+kernel is compiled is checked and rejected; one computed at run time is the
+kernel's responsibility.
 """
-@noinline function vload(::Type{Vec{N, T}}, tile::Tile, I::Int...) where {N, T}
-    return Base.inferencebarrier(tile)::Vec{N, T}
-end
+@intrinsic vload(::Type{Vec{N, T}}, tile::Tile, I::Int...)::Vec{N, T} where {N, T}
+@intrinsic vload(::Type{Mat{R, C, T}}, tile::Tile, I::Int...)::Mat{R, C, T} where {R, C, T}
 
 """
     vstore!(v, tile, I...)
 
-Write the lanes of `v` to `tile` starting at `I`, as one `vector.store`.
+Write the lanes of the [`Vec`](@ref) or [`Mat`](@ref) `v` to `tile` starting at
+`I`, as one `vector.store`. The address must be aligned as for [`vload`](@ref).
 """
-@noinline function vstore!(v::Vec{N, T}, tile::Tile, I::Int...) where {N, T}
-    Base.donotdelete(v, tile, I)
-    return nothing
-end
+@intrinsic vstore!(v::Union{Vec, Mat}, tile::Tile, I::Int...)::Nothing
 
 """
     vbroadcast(Vec{N,T}, x) -> Vec{N,T}
+    vbroadcast(Mat{R,C,T}, x) -> Mat{R,C,T}
 
-Splat scalar `x` across `N` lanes, as one `vector.broadcast`.
+Splat scalar `x` across every lane, as one `vector.broadcast`.
 """
-@noinline function vbroadcast(::Type{Vec{N, T}}, x) where {N, T}
-    return Base.inferencebarrier(x)::Vec{N, T}
-end
+@intrinsic vbroadcast(::Type{Vec{N, T}}, x)::Vec{N, T} where {N, T}
+@intrinsic vbroadcast(::Type{Mat{R, C, T}}, x)::Mat{R, C, T} where {R, C, T}
 
 """
     vconvert(Vec{N,T}, v) -> Vec{N,T}
@@ -88,24 +111,30 @@ vectors.
 Widening bf16 to f32 is the case that matters: it is what makes an f32
 `vector.fma` legal, and the only way to a float multiply on this hardware.
 """
-@noinline function vconvert(::Type{Vec{N, T}}, v::Vec{N, S}) where {N, T, S}
-    return Base.inferencebarrier(v)::Vec{N, T}
-end
+@intrinsic vconvert(::Type{Vec{N, T}}, v::Vec{N, S})::Vec{N, T} where {N, T, S}
 
 """
     vreduce_add(v) -> T
 
 Sum the lanes of `v`, as one `vector.reduction`.
 """
-@noinline function vreduce_add(v::Vec{N, T}) where {N, T}
-    return Base.inferencebarrier(zero(T))::T
+@intrinsic vreduce_add(v::Vec{N, T})::T where {N, T}
+
+for op in (:vadd, :vsub, :vmul, :vdiv, :vmax, :vmin)
+    @eval @intrinsic $op(a::Vec{N, T}, b::Vec{N, T})::Vec{N, T} where {N, T}
 end
 
-for op in (:vadd, :vsub, :vmul, :vdiv)
-    @eval @noinline function $op(a::Vec{N, T}, b::Vec{N, T}) where {N, T}
-        return Base.inferencebarrier(a)::Vec{N, T}
-    end
-end
+"""
+    vwindow(a::Vec{N,T}, b::Vec{N,T}, r) -> Vec{N,T}
+
+Lanes `r` to `r + N - 1` (counted from 0) of `a` followed by `b`, as one
+concatenate-and-shift instruction. `r` must be a literal in `0:N`.
+
+This is how a kernel reads `N` elements that do not start on a register boundary,
+which [`vload`](@ref) cannot do: load the two aligned vectors that cover them and
+take the window.
+"""
+@intrinsic vwindow(a::Vec{N, T}, b::Vec{N, T}, r::Int)::Vec{N, T} where {N, T}
 
 """
     vfma(a, b, c) -> Vec
@@ -113,9 +142,38 @@ end
 `a * b + c` as one `vector.fma`, the multiply-accumulate the vector unit is built
 around.
 """
-@noinline function vfma(a::Vec{N, T}, b::Vec{N, T}, c::Vec{N, T}) where {N, T}
-    return Base.inferencebarrier(a)::Vec{N, T}
-end
+@intrinsic vfma(a::Vec{N, T}, b::Vec{N, T}, c::Vec{N, T})::Vec{N, T} where {N, T}
+
+"""
+    vmatmul(a::Mat{R,K,T}, b::Mat{K,C,T}, acc::Mat{R,C,S}) -> Mat{R,C,S}
+
+`a * b + acc` in one instruction of the vector unit's matrix multiplier, emitted
+as a `vector.contract` that aiecc lowers to `aievec.matmul_aie2p`.
+
+The shapes and types are the hardware's. On AIE2P (`npu2`):
+
+| `a`             | `b`             | `acc`           | products |
+|:----------------|:----------------|:----------------|---------:|
+| `Mat{8,8,Int8}` | `Mat{8,8,Int8}` | `Mat{8,8,Int32}` | 512     |
+| `Mat{4,8,BFloat16}` | `Mat{8,4,BFloat16}` | `Mat{4,4,Float32}` | 128 |
+
+Integer accumulation wraps on overflow.
+"""
+@intrinsic vmatmul(
+    a::Mat{R, K, T}, b::Mat{K, C, T}, acc::Mat{R, C, S}
+)::Mat{R, C, S} where {R, K, C, T, S}
+
+"""
+    vtranspose(a::Mat{R,C,T}) -> Mat{C,R,T}
+    transpose(a::Mat)
+
+The transpose of `a`, as one shuffle instruction of the vector unit. The hardware
+has a shuffle for few shapes; IRON supports `Mat{8,8,Int8}` and rejects the rest.
+
+A block of a matrix that is stored row by row loads as the transpose of the block,
+and this turns it back.
+"""
+@intrinsic vtranspose(a::Mat{R, C, T})::Mat{C, R, T} where {R, C, T}
 
 # The surface a kernel writes. These inline away, leaving the intrinsics; because
 # `Vec` is IRON's own type, they are ordinary methods rather than overlays.
@@ -123,11 +181,16 @@ Base.:+(a::Vec{N, T}, b::Vec{N, T}) where {N, T} = vadd(a, b)
 Base.:-(a::Vec{N, T}, b::Vec{N, T}) where {N, T} = vsub(a, b)
 Base.:*(a::Vec{N, T}, b::Vec{N, T}) where {N, T} = vmul(a, b)
 Base.:/(a::Vec{N, T}, b::Vec{N, T}) where {N, T} = vdiv(a, b)
+Base.max(a::Vec{N, T}, b::Vec{N, T}) where {N, T} = vmax(a, b)
+Base.min(a::Vec{N, T}, b::Vec{N, T}) where {N, T} = vmin(a, b)
 Base.muladd(a::Vec{N, T}, b::Vec{N, T}, c::Vec{N, T}) where {N, T} = vfma(a, b, c)
 Base.fma(a::Vec{N, T}, b::Vec{N, T}, c::Vec{N, T}) where {N, T} = vfma(a, b, c)
 Base.sum(v::Vec{N, T}) where {N, T} = vreduce_add(v)
 Base.zero(::Type{Vec{N, T}}) where {N, T} = vbroadcast(Vec{N, T}, zero(T))
 Base.one(::Type{Vec{N, T}}) where {N, T} = vbroadcast(Vec{N, T}, one(T))
+Base.zero(::Type{Mat{R, C, T}}) where {R, C, T} = vbroadcast(Mat{R, C, T}, zero(T))
+Base.muladd(a::Mat, b::Mat, acc::Mat) = vmatmul(a, b, acc)
+Base.transpose(a::Mat) = vtranspose(a)
 
 """
     Vec{N,T}(x::Number) -> Vec{N,T}

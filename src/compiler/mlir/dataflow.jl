@@ -1,19 +1,85 @@
-# The dataflow frontend: object FIFOs, workers and a runtime sequence, assembled
-# into an `aie.device` module. Mirrors the structure of the Python IRON API.
+# The dataflow frontend: object FIFOs, workers, links and a runtime sequence,
+# assembled into an `aie.device` module. Mirrors the structure of the Python IRON
+# API.
 
 """
-    ObjectFifo{T<:Tile}(name; depth=2)
+    ObjectFifo{T<:Tile}(name; depth=2, to_stream=nothing, from_stream=nothing,
+                       consumer=T, consumer_depth=depth, repeat=1)
 
-A circular buffer carrying tiles of type `T` from one producer endpoint to one
-consumer endpoint. Obtain endpoints with [`producer`](@ref) and [`consumer`](@ref).
+A circular buffer of `depth` objects carrying tiles of type `T` from one producer
+to its consumers. Obtain its ends with [`producer`](@ref) and [`consumer`](@ref)
+and hand them to a [`Worker`](@ref), to [`link!`](@ref), or to the host through
+[`fill!`](@ref) and [`drain!`](@ref).
+
+A FIFO has exactly one producer. It may have several consuming workers, in which
+case every one of them receives every object (a broadcast).
+
+`to_stream` and `from_stream` are data-layout transformations, carried out by the
+DMA that sends each object and by the DMAs that receive it. Each is a function
+from the object, as an array of the tile's shape, to the strided view of it to
+stream in column-major order, as for [`fill!`](@ref):
+
+    # Send an (m, k) object one 8-row strip after another.
+    ObjectFifo{Tile{Int8, Tuple{8, k, m ÷ 8}}}("a";
+        to_stream = x -> PermutedDimsArray(reshape(x, 8, m ÷ 8, k), (1, 3, 2)))
+
+`to_stream` describes the order in which the producer's buffer is read, and
+`from_stream` the order in which each consumer's buffer is written. The view must
+cover the whole object. A transformation needs a DMA on that end, so the FIFO is
+then never implemented as memory shared between neighboring tiles, and it is
+limited by the address generator of the tile it runs on (see
+[`hardware_dims`](@ref)).
+
+`consumer` is the tile type the consumers receive, when it is not `T`: a smaller
+tile of the same element type that divides `T`. The producer then sends objects of
+type `T`, and each arrives as `length(T) ÷ length(consumer)` consecutive objects of
+the consumer type, in stream order. This is how a memory tile hands a large object,
+which the host can fill in long contiguous runs, to cores a piece at a time:
+
+    # 1024 rows of a matrix at a time from the host, 128 rows at a time to the cores.
+    ObjectFifo{Tile{Int8, Tuple{1024, m}}}("a";
+        to_stream = x -> PermutedDimsArray(reshape(x, 8, 128, m), (1, 3, 2)),
+        consumer = Tile{Int8, Tuple{8, m, 16}})
+
+Such a FIFO goes through DMAs, its consumers are workers, and `from_stream`
+describes an object of the consumer type. `consumer_depth` is the number of
+objects each consumer buffers, when it is not `depth`.
+
+`repeat` makes a memory tile send every object that many times before it takes
+the next, so data that many passes need is sent by the host once. The FIFO must be
+the output of a [`link!`](@ref).
 """
 struct ObjectFifo{T <: Tile}
     name::String
     depth::Int
+    to_stream::Any
+    from_stream::Any
+    consumer::Type
+    consumer_depth::Int
+    repeat::Int
 end
 
-ObjectFifo{T}(name::AbstractString; depth::Integer = 2) where {T <: Tile} =
-    ObjectFifo{T}(String(name), Int(depth))
+function ObjectFifo{T}(
+        name::AbstractString;
+        depth::Integer = 2, to_stream = nothing, from_stream = nothing,
+        consumer::Type = T, consumer_depth::Integer = depth, repeat::Integer = 1,
+    ) where {T <: Tile}
+    (depth >= 1 && consumer_depth >= 1) || error(
+        "IRON: object FIFO \"$name\" needs depths of at least 1, got $depth and \
+        $consumer_depth"
+    )
+    (consumer <: Tile && isconcretetype(consumer)) ||
+        error("IRON: the consumer type of object FIFO \"$name\" must be a tile type, got $consumer")
+    (eltype(consumer) === eltype(T) && length(T) % length(consumer) == 0) || error(
+        "IRON: object FIFO \"$name\" carries $T, which is not a whole number of its \
+        consumer type $consumer"
+    )
+    repeat >= 1 || error("IRON: object FIFO \"$name\" needs repeat >= 1, got $repeat")
+    return ObjectFifo{T}(
+        String(name), Int(depth), to_stream, from_stream, consumer, Int(consumer_depth),
+        Int(repeat),
+    )
+end
 
 tiletype(::ObjectFifo{T}) where {T} = T
 
@@ -24,7 +90,7 @@ One end of an [`ObjectFifo`](@ref), as passed to a [`Worker`](@ref) or a runtime
 DMA. `port` records which end it is.
 """
 struct Endpoint{T <: Tile}
-    fifo::ObjectFifo{T}
+    fifo::ObjectFifo
     port::ObjectFifoPort
 end
 
@@ -38,46 +104,140 @@ producer(fifo::ObjectFifo{T}) where {T} = Endpoint{T}(fifo, Produce)
 """
     consumer(fifo) -> Endpoint
 
-The consuming end of `fifo`: whoever holds it reads tiles out of the FIFO.
+The consuming end of `fifo`: whoever holds it reads tiles out of the FIFO, of the
+FIFO's consumer type.
 """
-consumer(fifo::ObjectFifo{T}) where {T} = Endpoint{T}(fifo, Consume)
+consumer(fifo::ObjectFifo) = Endpoint{fifo.consumer}(fifo, Consume)
 
 tiletype(::Endpoint{T}) where {T} = T
 
 """
-    Worker(kernel, endpoints; stack_size=1024)
+    Worker(kernel, endpoints; stack_size=1024, tile=nothing)
+    Worker(program, endpoints, args...; manual=true, stack_size=1024, tile=nothing)
 
-A program for one compute tile. On every iteration it acquires one tile from each
-endpoint, calls `kernel` with them, and releases them.
+A program for one compute tile, compiled from a Julia function.
 
-`kernel` is a Julia function taking one [`Tile`](@ref) per endpoint, in order, and
-returning `nothing`; it is compiled to MLIR and inlined into the core body.
+In the first form the worker acquires one tile from each endpoint, calls `kernel`
+with them, and releases them, forever. `kernel` takes one [`Tile`](@ref) per
+endpoint, in order.
+
+With `manual = true` the function is the core's loop body and manages the FIFOs
+itself: `program` receives one FIFO handle per endpoint, in order, followed by
+`args`, and calls [`acquire!`](@ref) and [`release!`](@ref) on the handles. This is
+how an object is held across several objects of another FIFO:
+
+    function accumulate(a, c, ::Val{N}) where {N}
+        out = acquire!(c)
+        for _ in 1:N
+            kernel!(acquire!(a), out)
+            release!(a)
+        end
+        release!(c)
+        return nothing
+    end
+    Worker(accumulate, [consumer(of_a), producer(of_c)], Val(8); manual = true)
+
+`program` is run repeatedly for the lifetime of the design, and must leave every
+FIFO released when it returns. `args` are compile-time constants and must be
+singletons such as `Val(8)`.
+
+Either function returns `nothing` and is compiled to MLIR and inlined into the
+core, along with the Julia functions it calls.
 
 `stack_size` is the core's stack, in bytes; the default matches Python IRON's. The
 stack shares the tile's memory with the object FIFO buffers, so a kernel that
 spills more than it reserves corrupts them rather than failing outright.
+
+`tile = (col, row)` fixes the compute tile the worker runs on; either coordinate
+may be `nothing` to constrain only the other. Unconstrained workers, and the
+memory and shim tiles of the design, are placed by `aiecc`.
 """
 struct Worker{F}
     kernel::F
     endpoints::Vector{Endpoint}
+    args::Tuple
+    manual::Bool
     stack_size::Int
+    tile::Tuple{Union{Nothing, Int}, Union{Nothing, Int}}
 end
 
-Worker(kernel, endpoints::AbstractVector; stack_size::Integer = 1024) =
-    Worker(kernel, Vector{Endpoint}(endpoints), Int(stack_size))
+function Worker(
+        kernel, endpoints::AbstractVector, args...;
+        manual::Bool = false, stack_size::Integer = 1024, tile = nothing,
+    )
+    manual || isempty(args) || error(
+        "IRON: extra worker arguments are passed to a core program, which needs \
+        `manual = true`"
+    )
+    for arg in args
+        Base.issingletontype(typeof(arg)) || error(
+            "IRON: worker argument $(repr(arg)) is not a compile-time constant; pass \
+            a singleton such as `Val($(repr(arg)))`"
+        )
+    end
+    col, row = tile === nothing ? (nothing, nothing) : tile
+    return Worker(
+        kernel, Vector{Endpoint}(endpoints), args, manual, Int(stack_size),
+        (col === nothing ? nothing : Int(col), row === nothing ? nothing : Int(row)),
+    )
+end
+
+# The handle a manual worker's program receives for `ep`.
+handle_type(ep::Endpoint) = FifoHandle{Symbol(ep.fifo.name), ep.port, tiletype(ep)}
+
+"""
+    Link
+
+Object FIFOs relayed through a memory tile; see [`link!`](@ref).
+"""
+struct Link
+    inputs::Vector{ObjectFifo}
+    outputs::Vector{ObjectFifo}
+    src_offsets::Vector{Int}
+    dst_offsets::Vector{Int}
+    col::Union{Nothing, Int}
+end
+
+# A DMA between a host buffer (identified by its index among the sequence
+# arguments) and a FIFO endpoint. `pattern` is the access-pattern function, or
+# `nothing` for the whole buffer in storage order; the task runs it `repeat` times.
+# `wait` makes the task issue a completion token, so the sequence can block on it.
+# Mutable so that each transfer has its own identity: two transfers with equal
+# fields are still two tasks.
+mutable struct Transfer
+    const endpoint::Endpoint
+    const arg::Int
+    const pattern::Any
+    const repeat::Int
+    const wait::Bool
+end
+
+# Sequence steps that block on, or release, an earlier transfer.
+struct Await
+    transfer::Transfer
+end
+
+struct Free
+    transfer::Transfer
+end
 
 """
     Runtime()
 
-The host-side DMA program. Populate it with [`fill!`](@ref) and [`drain!`](@ref),
-then hand it to a [`Program`](@ref).
+A design under construction: its workers ([`start!`](@ref)), its memory-tile links
+([`link!`](@ref)) and the host-side DMA program, which is the ordered list of
+steps added by [`fill!`](@ref), [`drain!`](@ref), [`await!`](@ref) and
+[`free!`](@ref). Hand it to a [`Program`](@ref).
 """
 struct Runtime
     workers::Vector{Worker}
-    transfers::Vector{Any}
+    links::Vector{Link}
+    sequence::Vector{Union{Transfer, Await, Free}}
 end
 
-Runtime() = Runtime(Worker[], Any[])
+Runtime() = Runtime(Worker[], Link[], Union{Transfer, Await, Free}[])
+
+transfers(rt::Runtime) = Transfer[s for s in rt.sequence if s isa Transfer]
 
 """
     start!(rt, worker)
@@ -86,32 +246,152 @@ Register `worker` to run on the device for the lifetime of the sequence.
 """
 start!(rt::Runtime, w::Worker) = (push!(rt.workers, w); rt)
 
-# A DMA between a host buffer (identified by its index among the sequence
-# arguments) and a FIFO endpoint. `wait` makes the sequence block on completion.
-struct Transfer
-    endpoint::Endpoint
-    arg::Int
-    wait::Bool
+"""
+    link!(rt, input => output; col)
+    link!(rt, input => outputs; offsets, col)
+    link!(rt, inputs => output; offsets, col)
+
+Relay object FIFOs through a memory tile, which buffers each object between a FIFO
+that ends there and one that starts there. The memory tile holds far more than a
+compute tile and its DMAs generate four-dimensional addresses, so this is where a
+stream from the host is staged, fanned out and re-laid-out on its way to the cores.
+
+- One input and one output forward every object. The two tile types must have the
+  same size in bytes. When `output` has several consuming workers the object is
+  broadcast to all of them.
+- Several `outputs` split each input object: output `i` carries the elements
+  starting at `offsets[i]` (0-based, in elements of the input object).
+- Several `inputs` are joined into each output object: input `i` supplies the
+  elements starting at `offsets[i]` of the output object.
+
+`offsets` defaults to the parts laid end to end in the order given.
+
+`col` is the column of the memory tile to use. Without it `aiecc` chooses, by DMA
+channels alone; give it when the objects of several links would not fit in one
+memory tile's 512 KiB together.
+"""
+function link!(rt::Runtime, p::Pair; offsets = nothing, col::Union{Nothing, Integer} = nothing)
+    inputs = p.first isa ObjectFifo ? ObjectFifo[p.first] : collect(ObjectFifo, p.first)
+    outputs = p.second isa ObjectFifo ? ObjectFifo[p.second] : collect(ObjectFifo, p.second)
+    (isempty(inputs) || isempty(outputs)) && error("IRON: a link needs an input and an output")
+    (length(inputs) > 1 && length(outputs) > 1) && error(
+        "IRON: a link joins several inputs into one output or splits one input into \
+        several outputs, not both"
+    )
+    whole, parts = length(inputs) > 1 ? (outputs[1], inputs) : (inputs[1], outputs)
+    nbytes(f) = length(tiletype(f)) * sizeof(eltype(tiletype(f)))
+    if length(parts) == 1
+        offsets === nothing ||
+            error("IRON: a link from one FIFO to one FIFO takes no offsets")
+        nbytes(whole) == nbytes(parts[1]) || error(
+            "IRON: cannot link \"$(inputs[1].name)\" ($(nbytes(inputs[1])) bytes per \
+            object) to \"$(outputs[1].name)\" ($(nbytes(outputs[1])) bytes per object)"
+        )
+        push!(rt.links, Link(inputs, outputs, Int[], Int[], col))
+        return rt
+    end
+    T = eltype(tiletype(whole))
+    for f in parts
+        eltype(tiletype(f)) === T || error(
+            "IRON: \"$(f.name)\" carries $(eltype(tiletype(f))) but is split from or \
+            joined into \"$(whole.name)\", which carries $T"
+        )
+    end
+    if offsets === nothing
+        offsets = cumsum([0; [length(tiletype(f)) for f in parts[1:(end - 1)]]])
+    end
+    offsets = collect(Int, offsets)
+    length(offsets) == length(parts) || error(
+        "IRON: a link of $(length(parts)) FIFOs needs as many offsets, got \
+        $(length(offsets))"
+    )
+    for (f, offset) in zip(parts, offsets)
+        0 <= offset && offset + length(tiletype(f)) <= length(tiletype(whole)) || error(
+            "IRON: \"$(f.name)\" at offset $offset does not fit in an object of \
+            \"$(whole.name)\" ($(length(tiletype(whole))) elements)"
+        )
+    end
+    link = length(inputs) > 1 ? Link(inputs, outputs, offsets, Int[], col) :
+        Link(inputs, outputs, Int[], offsets, col)
+    push!(rt.links, link)
+    return rt
+end
+
+function transfer!(rt::Runtime, pattern, ep::Endpoint, arg::Integer, repeat::Integer, wait::Bool)
+    1 <= repeat <= 256 ||
+        error("IRON: a transfer can run between 1 and 256 times, got repeat = $repeat")
+    t = Transfer(ep, Int(arg), pattern, Int(repeat), wait)
+    push!(rt.sequence, t)
+    return t
 end
 
 """
-    fill!(rt, endpoint, arg)
+    fill!([pattern,] rt, endpoint, arg; repeat=1, wait=false) -> transfer
 
-Stream host buffer `arg` (a 1-based index into the sequence arguments) into
-`endpoint`.
+Start streaming host buffer `arg` (a 1-based index into the sequence arguments)
+into `endpoint`. Without `pattern` the whole buffer is sent in storage order.
+
+`pattern` selects and orders what is sent. It is a function, usually a `do` block,
+from the host buffer to a strided view of it, which is streamed in the view's
+column-major order:
+
+    # Rows 1:64 of every column of buffer 1, twice over.
+    fill!(rt, producer(of_a), 1; repeat = 2) do A
+        view(A, 1:64, :)
+    end
+
+The view may be built from `view` with ranges, `reshape` and `PermutedDimsArray`.
+It never touches data: it is applied once to an array of positions when the design
+is generated. One transfer may span many FIFO objects; its length must be a whole
+number of them. `repeat` sends the same pattern that many times.
+
+The shim DMA generates three nested dimensions, so the pattern is limited to
+that after contiguous dimensions are merged (see [`hardware_dims`](@ref)).
+
+The sequence does not block on a transfer unless told to. `wait = true` makes the
+transfer issue a completion token so that [`await!`](@ref) can block on it. A
+transfer still outstanding at the end of the sequence is awaited there if it has
+`wait = true` and released if not. A DMA channel queues at most four transfers and
+a shim tile has 16 buffer descriptors, so a long sequence has to `await!` and
+[`free!`](@ref) earlier transfers as it goes.
 """
-Base.fill!(rt::Runtime, ep::Endpoint, arg::Integer) =
-    (push!(rt.transfers, Transfer(ep, Int(arg), false)); rt)
+Base.fill!(pattern, rt::Runtime, ep::Endpoint, arg::Integer; repeat::Integer = 1, wait::Bool = false) =
+    transfer!(rt, pattern, ep, arg, repeat, wait)
+Base.fill!(rt::Runtime, ep::Endpoint, arg::Integer; kwargs...) = fill!(nothing, rt, ep, arg; kwargs...)
 
 """
-    drain!(rt, endpoint, arg; wait=true)
+    drain!([pattern,] rt, endpoint, arg; repeat=1, wait=true) -> transfer
 
-Stream `endpoint` out to host buffer `arg` (a 1-based index into the sequence
-arguments). With `wait=true` the sequence blocks until the transfer completes,
+Start streaming `endpoint` out to host buffer `arg` (a 1-based index into the
+sequence arguments). `pattern` selects where the stream is written, as for
+[`fill!`](@ref). With `wait = true` the transfer can be blocked on with
+[`await!`](@ref), and is awaited at the end of the sequence if it has not been,
 which is what makes the result visible to the host.
 """
-drain!(rt::Runtime, ep::Endpoint, arg::Integer; wait::Bool = true) =
-    (push!(rt.transfers, Transfer(ep, Int(arg), wait)); rt)
+drain!(pattern, rt::Runtime, ep::Endpoint, arg::Integer; repeat::Integer = 1, wait::Bool = true) =
+    transfer!(rt, pattern, ep, arg, repeat, wait)
+drain!(rt::Runtime, ep::Endpoint, arg::Integer; kwargs...) = drain!(nothing, rt, ep, arg; kwargs...)
+
+"""
+    await!(rt, transfer)
+
+Block the sequence until `transfer`, started with `wait = true`, has completed.
+Its buffer descriptor is released for later transfers.
+"""
+function await!(rt::Runtime, t::Transfer)
+    t.wait || error("IRON: only a transfer started with `wait = true` can be awaited")
+    push!(rt.sequence, Await(t))
+    return rt
+end
+
+"""
+    free!(rt, transfer)
+
+Release the buffer descriptor of `transfer` for later transfers without blocking on
+it. The sequence must already know the transfer has completed, for example because
+it awaited an output that depends on it.
+"""
+free!(rt::Runtime, t::Transfer) = (push!(rt.sequence, Free(t)); rt)
 
 """
     Program(device, runtime, argtypes; name="main")
@@ -132,18 +412,166 @@ Program(device::AIEDevice, rt::Runtime, argtypes::AbstractVector; name::Abstract
 # Collect every FIFO the design mentions, ordered by name for deterministic output.
 function fifos(p::Program)
     found = Dict{String, ObjectFifo}()
+    note(f) = (get!(found, f.name, f) === f) || error(
+        "IRON: two different object FIFOs are both named \"$(f.name)\""
+    )
     for w in p.runtime.workers, ep in w.endpoints
-        found[ep.fifo.name] = ep.fifo
+        note(ep.fifo)
     end
-    for t in p.runtime.transfers
-        found[t.endpoint.fifo.name] = t.endpoint.fifo
+    for l in p.runtime.links, f in Iterators.flatten((l.inputs, l.outputs))
+        note(f)
+    end
+    for t in transfers(p.runtime)
+        note(t.endpoint.fifo)
     end
     return [found[k] for k in sort!(collect(keys(found)))]
 end
 
-# The core body: acquire one tile per endpoint, run the kernel, release. The whole
-# thing sits in an unbounded scf.for, so the core loops forever and is paced by
-# FIFO backpressure.
+"""
+    Holder
+
+What holds one end of an object FIFO: a worker (a compute tile), a link (its
+memory tile), or the host (a shim tile). `index` is the worker's or link's position
+in the [`Runtime`](@ref), and unused for the host.
+"""
+struct Holder
+    kind::Symbol    # :worker, :link or :host
+    index::Int
+end
+
+# Who produces into and who consumes from the FIFO named `name`.
+function holders(p::Program, name::String)
+    producers, consumers = Holder[], Holder[]
+    for (i, w) in enumerate(p.runtime.workers), ep in w.endpoints
+        ep.fifo.name == name || continue
+        push!(ep.port === Produce ? producers : consumers, Holder(:worker, i))
+    end
+    for (i, l) in enumerate(p.runtime.links)
+        any(f -> f.name == name, l.outputs) && push!(producers, Holder(:link, i))
+        any(f -> f.name == name, l.inputs) && push!(consumers, Holder(:link, i))
+    end
+    ports = unique(t.endpoint.port for t in transfers(p.runtime) if t.endpoint.fifo.name == name)
+    Produce in ports && push!(producers, Holder(:host, 0))
+    Consume in ports && push!(consumers, Holder(:host, 0))
+    return producers, consumers
+end
+
+dma_limits(h::Holder) =
+    h.kind === :worker ? CORE_DMA : h.kind === :link ? MEMTILE_DMA : SHIM_DMA
+
+# The stream dimensions of `fifo` for the DMA of `holder`, in elements of the
+# FIFO's tile; empty when `f` is `nothing`.
+function stream_dims(fifo::ObjectFifo, f, holder::Holder, side::AbstractString)
+    f === nothing && return Tuple{Int, Int}[]
+    T = side == "from_stream" ? fifo.consumer : tiletype(fifo)
+    what = "`$side` of object FIFO \"$(fifo.name)\""
+    pattern = access_pattern(f, size(T))
+    (pattern.offset == 0 && length(pattern) == length(T)) || error(
+        "IRON: $what must cover the whole $(length(T))-element object; it covers \
+        $(length(pattern)) elements starting at $(pattern.offset)"
+    )
+    return hardware_dims(pattern, eltype(T), dma_limits(holder); what)
+end
+
+"""
+    check_supported(program)
+
+Reject a design IRON cannot emit correctly, with an error that names the problem,
+before any MLIR is generated. The checks are structural: every FIFO has exactly one
+producer and something consuming it, FIFO ends are only shared in the one way the
+hardware supports (several workers consuming a broadcast), and every step of the
+runtime sequence refers to a buffer and a transfer that exist. Resource limits that
+depend on placement and routing, such as DMA channels per tile, are left to
+`aiecc`.
+"""
+function check_supported(p::Program)
+    rt = p.runtime
+    for w in rt.workers
+        names = [ep.fifo.name for ep in w.endpoints]
+        allunique(names) || error(
+            "IRON: a worker holds object FIFO \"$(first(n for n in names if count(==(n), names) > 1))\" \
+            more than once"
+        )
+    end
+    linked_in, linked_out = String[], String[]
+    for l in rt.links
+        append!(linked_in, (f.name for f in l.inputs))
+        append!(linked_out, (f.name for f in l.outputs))
+    end
+    for names in (linked_in, linked_out)
+        allunique(names) || error(
+            "IRON: object FIFO \"$(first(n for n in names if count(==(n), names) > 1))\" \
+            is on the same side of more than one link"
+        )
+    end
+
+    for fifo in fifos(p)
+        producers, consumers = holders(p, fifo.name)
+        length(producers) == 1 || error(
+            "IRON: object FIFO \"$(fifo.name)\" has $(length(producers)) producers, \
+            expected exactly one (a worker, a link output, or a host `fill!`)"
+        )
+        isempty(consumers) && error(
+            "IRON: object FIFO \"$(fifo.name)\" has no consumer (a worker, a link \
+            input, or a host `drain!`)"
+        )
+        # Several consumers are a broadcast, which the stream switches implement
+        # for compute tiles only.
+        length(consumers) == 1 || all(h -> h.kind === :worker, consumers) || error(
+            "IRON: object FIFO \"$(fifo.name)\" has $(length(consumers)) consumers \
+            that are not all workers; only workers can share a FIFO, as a broadcast"
+        )
+        (fifo.consumer === tiletype(fifo) || all(h -> h.kind === :worker, consumers)) || error(
+            "IRON: object FIFO \"$(fifo.name)\" has a consumer type of its own, so only \
+            workers can consume it"
+        )
+        (fifo.repeat == 1 || producers[1].kind === :link) || error(
+            "IRON: object FIFO \"$(fifo.name)\" repeats its objects, which only a \
+            memory tile can do: it must be the output of a link"
+        )
+        (producers[1].kind === :host && consumers[1].kind === :host) && error(
+            "IRON: object FIFO \"$(fifo.name)\" is both filled and drained by the \
+            host, so no part of the design would process it"
+        )
+        # The host end of a FIFO is laid out by its transfers' own patterns.
+        (producers[1].kind === :host && fifo.to_stream !== nothing) && error(
+            "IRON: object FIFO \"$(fifo.name)\" is filled by the host, so its layout \
+            on that side is the `fill!` pattern, not `to_stream`"
+        )
+        (consumers[1].kind === :host && fifo.from_stream !== nothing) && error(
+            "IRON: object FIFO \"$(fifo.name)\" is drained by the host, so its layout \
+            on that side is the `drain!` pattern, not `from_stream`"
+        )
+    end
+
+    started = Set{Transfer}()
+    retired = Set{Transfer}()
+    for step in rt.sequence
+        if step isa Transfer
+            1 <= step.arg <= length(p.argtypes) || error(
+                "IRON: a transfer on \"$(step.endpoint.fifo.name)\" uses host buffer \
+                $(step.arg), but the program has $(length(p.argtypes))"
+            )
+            push!(started, step)
+        else
+            t = step.transfer
+            t in started || error(
+                "IRON: the sequence awaits or frees a transfer on \
+                \"$(t.endpoint.fifo.name)\" before it is started in this runtime"
+            )
+            t in retired && error(
+                "IRON: a transfer on \"$(t.endpoint.fifo.name)\" is awaited or freed twice"
+            )
+            push!(retired, t)
+        end
+    end
+    return nothing
+end
+
+# The core body of a worker: an unbounded scf.for, so the core loops forever and is
+# paced by FIFO backpressure. Each iteration either acquires one tile per endpoint,
+# runs the kernel and releases them, or runs the worker's own program, which does
+# its acquiring and releasing itself.
 function emit_core_body!(ctx::IR.Context, w::Worker)
     body = IR.Block(IR.Type[], IR.Location[])
 
@@ -161,19 +589,24 @@ function emit_core_body!(ctx::IR.Context, w::Worker)
     push!(body, step)
 
     loop_body = IR.Block([IR.IndexType(; context = ctx)], [loc(ctx)])
-    tiles = IR.Value[]
-    for ep in w.endpoints
-        T = tiletype(ep)
-        acquire = objectfifo_acquire_op(ctx, ep.fifo.name, ep.port, memref_type(ctx, T))
-        push!(loop_body, acquire)
-        push!(tiles, IR.result(acquire, 1))
-    end
+    if w.manual
+        argtypes = Tuple{map(handle_type, w.endpoints)..., map(typeof, w.args)...}
+        compile_kernel!(ctx, loop_body, w.kernel, argtypes, IR.Value[])
+    else
+        tiles = IR.Value[]
+        for ep in w.endpoints
+            T = tiletype(ep)
+            acquire = objectfifo_acquire_op(ctx, ep.fifo.name, ep.port, memref_type(ctx, T))
+            push!(loop_body, acquire)
+            push!(tiles, IR.result(acquire, 1))
+        end
 
-    argtypes = Tuple{map(tiletype, w.endpoints)...}
-    compile_kernel!(ctx, loop_body, w.kernel, argtypes, tiles)
+        argtypes = Tuple{map(tiletype, w.endpoints)...}
+        compile_kernel!(ctx, loop_body, w.kernel, argtypes, tiles)
 
-    for ep in w.endpoints
-        push!(loop_body, objectfifo_release_op(ctx, ep.fifo.name, ep.port, 1))
+        for ep in w.endpoints
+            push!(loop_body, objectfifo_release_op(ctx, ep.fifo.name, ep.port, 1))
+        end
     end
     push!(loop_body, scf.yield(IR.Value[]; location = loc(ctx)))
 
@@ -188,65 +621,71 @@ function emit_core_body!(ctx::IR.Context, w::Worker)
     return region(body)
 end
 
-# A contiguous transfer of the whole tile, expressed as the 4-dimensional access
-# pattern the hardware buffer descriptors expect: the three outer dimensions are
-# degenerate and the innermost walks the buffer.
-function transfer_dims(T::Type{<:Tile})
-    len = prod(size(T))
-    return Tuple{Int, Int}[(1, 0), (1, 0), (1, 0), (len, 1)], len
+# The buffer descriptor of a host transfer: offset, length and the four
+# `(size, stride)` dimensions the shim DMA takes, outermost first, in elements of
+# the host buffer.
+function transfer_bd(p::Program, t::Transfer)
+    A = p.argtypes[t.arg]
+    T = eltype(A)
+    name = t.endpoint.fifo.name
+    what = "the transfer between host buffer $(t.arg) and \"$name\""
+    pattern = access_pattern(t.pattern, size(A))
+    object_bytes = length(tiletype(t.endpoint)) * sizeof(eltype(tiletype(t.endpoint)))
+    (length(pattern) * sizeof(T)) % object_bytes == 0 || error(
+        "IRON: $what moves $(length(pattern) * sizeof(T)) bytes, which is not a whole \
+        number of the FIFO's $object_bytes-byte objects"
+    )
+    dims = hardware_dims(pattern, T, SHIM_DMA; what)
+    # A contiguous transfer is one run; the three outer dimensions are degenerate.
+    isempty(dims) && (dims = [(length(pattern), 1)])
+    while length(dims) < 4
+        pushfirst!(dims, (1, 0))
+    end
+    return pattern.offset, length(pattern), dims
 end
 
 function emit_runtime_sequence!(ctx::IR.Context, p::Program)
     arg_types = IR.Type[memref_type(ctx, T) for T in p.argtypes]
     body = IR.Block(arg_types, [loc(ctx) for _ in arg_types])
 
-    # Configure and start each transfer in turn, so they are all in flight before
-    # the sequence blocks on any of them.
-    tasks = Tuple{Transfer, IR.Operation}[]
-    for t in p.runtime.transfers
-        dims, len = transfer_dims(tiletype(t.endpoint))
-
-        bd_body = IR.Block(IR.Type[], IR.Location[])
-        push!(bd_body, dma_bd_op(ctx, IR.argument(body, t.arg), dims, len))
-        push!(bd_body, end_op(ctx))
-
-        # A task only needs a completion token when the sequence waits on it.
-        task = dma_configure_task_for_op(
-            ctx, t.endpoint.fifo.name, region(bd_body); issue_token = t.wait,
-        )
-        push!(body, task)
-        push!(body, dma_start_task_op(ctx, IR.result(task, 1)))
-        push!(tasks, (t, task))
+    tasks = Dict{Transfer, IR.Value}()
+    outstanding = Transfer[]
+    retire!(t) = filter!(!=(t), outstanding)
+    for step in p.runtime.sequence
+        if step isa Transfer
+            offset, len, dims = transfer_bd(p, step)
+            bd_body = IR.Block(IR.Type[], IR.Location[])
+            push!(bd_body, dma_bd_op(ctx, IR.argument(body, step.arg), dims, len; offset))
+            push!(bd_body, end_op(ctx))
+            # A task only needs a completion token when the sequence may wait on it.
+            task = dma_configure_task_for_op(
+                ctx, step.endpoint.fifo.name, region(bd_body);
+                issue_token = step.wait, repeat = step.repeat,
+            )
+            push!(body, task)
+            push!(body, dma_start_task_op(ctx, IR.result(task, 1)))
+            tasks[step] = IR.result(task, 1)
+            push!(outstanding, step)
+        elseif step isa Await
+            push!(body, dma_await_task_op(ctx, tasks[step.transfer]))
+            retire!(step.transfer)
+        else
+            push!(body, dma_free_task_op(ctx, tasks[step.transfer]))
+            retire!(step.transfer)
+        end
     end
 
-    # Await the tasks that asked for it, then release the ones that did not:
-    # awaiting a task also frees it, so freeing it again would be a double free.
-    for (t, task) in tasks
-        t.wait && push!(body, dma_await_task_op(ctx, IR.result(task, 1)))
+    # Await the outstanding tasks that asked for it, then release the ones that did
+    # not: awaiting a task also frees it, so freeing it again would be a double
+    # free.
+    for t in outstanding
+        t.wait && push!(body, dma_await_task_op(ctx, tasks[t]))
     end
-    for (t, task) in tasks
-        t.wait || push!(body, dma_free_task_op(ctx, IR.result(task, 1)))
+    for t in outstanding
+        t.wait || push!(body, dma_free_task_op(ctx, tasks[t]))
     end
 
     return runtime_sequence_op(ctx, "sequence", region(body))
-end
-
-# Tile placement here assumes the shape of the reference design: a single worker,
-# with every FIFO running between the host and that one core. Anything else needs a
-# real placement story, so say so plainly instead of emitting a subtly wrong module.
-function check_supported(p::Program)
-    length(p.runtime.workers) == 1 || error(
-        "IRON: expected exactly one worker, got $(length(p.runtime.workers)); \
-        multi-worker designs are not supported yet"
-    )
-    for fifo in fifos(p)
-        n = count(t -> t.endpoint.fifo.name == fifo.name, p.runtime.transfers)
-        n == 1 || error(
-            "IRON: object FIFO \"$(fifo.name)\" has $n host transfers, expected exactly \
-            one; core-to-core FIFOs are not supported yet"
-        )
-    end
-    return nothing
 end
 
 """
@@ -265,40 +704,58 @@ which does, accepts either.
 """
 function generate_mlir(p::Program; canonicalize::Bool = true, ctx::IR.Context = context())
     check_supported(p)
+    rt = p.runtime
     device_body = IR.Block(IR.Type[], IR.Location[])
+    logical_tile!(type; kwargs...) = (
+        op = logical_tile_op(ctx, type; kwargs...); push!(device_body, op); IR.result(op, 1)
+    )
 
-    # One compute tile per worker, plus a shim tile per host transfer.
-    core_tiles = IR.Value[]
-    for _ in p.runtime.workers
-        tile = logical_tile_op(ctx, CoreTile)
-        push!(device_body, tile)
-        push!(core_tiles, IR.result(tile, 1))
-    end
+    # One compute tile per worker, one memory tile per link and one shim tile per
+    # FIFO the host fills or drains. They are logical tiles: `aiecc` assigns the
+    # coordinates a worker does not fix, and merges memory and shim tiles onto
+    # physical ones as DMA channels allow.
+    core_tiles = IR.Value[
+        logical_tile!(CoreTile; col = w.tile[1], row = w.tile[2]) for w in rt.workers
+    ]
+    link_tiles = IR.Value[logical_tile!(MemTile; col = l.col) for l in rt.links]
+    all_fifos = fifos(p)
     shim_tiles = Dict{String, IR.Value}()
-    for t in p.runtime.transfers
-        tile = logical_tile_op(ctx, ShimNOCTile)
-        push!(device_body, tile)
-        shim_tiles[t.endpoint.fifo.name] = IR.result(tile, 1)
+    for fifo in all_fifos
+        producers, consumers = holders(p, fifo.name)
+        if producers[1].kind === :host || consumers[1].kind === :host
+            shim_tiles[fifo.name] = logical_tile!(ShimNOCTile)
+        end
     end
+    tile_of(h::Holder, name) =
+        h.kind === :worker ? core_tiles[h.index] :
+        h.kind === :link ? link_tiles[h.index] : shim_tiles[name]
 
-    # A FIFO runs shim->core when the host fills it and core->shim when the host
-    # drains it, so the shim sits at whichever end the host is not.
-    for fifo in fifos(p)
-        shim = shim_tiles[fifo.name]
-        core = only(core_tiles)
-        host_port = only(
-            t.endpoint.port for t in p.runtime.transfers if t.endpoint.fifo.name == fifo.name
-        )
-        producer, consumer = host_port === Produce ? (shim, core) : (core, shim)
+    for fifo in all_fifos
+        producers, consumers = holders(p, fifo.name)
         push!(
             device_body, objectfifo_op(
-                ctx, fifo.name, producer, IR.Value[consumer],
-                objectfifo_type(ctx, tiletype(fifo)), fifo.depth,
+                ctx, fifo.name, tile_of(producers[1], fifo.name),
+                IR.Value[tile_of(h, fifo.name) for h in consumers],
+                objectfifo_type(ctx, tiletype(fifo)), fifo.depth;
+                consumer_type = fifo.consumer === tiletype(fifo) ? nothing :
+                    objectfifo_type(ctx, fifo.consumer),
+                consumer_depth = fifo.consumer_depth, repeat = fifo.repeat,
+                dims_to_stream = stream_dims(fifo, fifo.to_stream, producers[1], "to_stream"),
+                dims_from_stream = stream_dims(fifo, fifo.from_stream, consumers[1], "from_stream"),
             )
         )
     end
 
-    for (w, tile) in zip(p.runtime.workers, core_tiles)
+    for l in rt.links
+        push!(
+            device_body, objectfifo_link_op(
+                ctx, String[f.name for f in l.inputs], String[f.name for f in l.outputs],
+                l.src_offsets, l.dst_offsets,
+            )
+        )
+    end
+
+    for (w, tile) in zip(rt.workers, core_tiles)
         push!(
             device_body,
             core_op(ctx, tile, emit_core_body!(ctx, w); stack_size = w.stack_size),

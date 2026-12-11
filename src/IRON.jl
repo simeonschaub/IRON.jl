@@ -31,6 +31,16 @@ drain!(rt, consumer(of_out), 2)
 program = Program(npu2, rt, [Buf, Buf])
 println(generate_mlir(program))
 ```
+
+A design can use the whole array. Several [`Worker`](@ref)s run on as many compute
+tiles; a FIFO between two of them connects the cores directly, and one consumed by
+several is broadcast. [`link!`](@ref) relays FIFOs through a memory tile, to
+forward, split or join them. The DMAs can re-lay data as they move it: the host
+side of a transfer ([`fill!`](@ref), [`drain!`](@ref)) and either side of a FIFO
+(`to_stream`, `from_stream`) take a strided view of the buffer to stream instead
+of the buffer in storage order. A long runtime sequence is paced with
+[`await!`](@ref) and [`free!`](@ref). `examples/matmul_whole_array.jl` puts these
+together.
 """
 module IRON
 
@@ -38,10 +48,11 @@ using MLIR: IR, API
 using MLIR.Dialects: arith, scf, memref, vector
 using IRStructurizer
 using Adapt: Adapt, adapt
+using CompilerCaching: ObjCache
 using GPUArraysCore: GPUArraysCore, AbstractGPUArray, @allowscalar
 
 import AIE_LLVM_Toolchain_jll
-using mlir_aie_jll: aiecc
+using mlir_aie_jll: mlir_aie_jll, aiecc
 import XRT
 using xrt_jll: xrt_jll
 
@@ -49,23 +60,27 @@ const CC = Core.Compiler
 
 include("device/intrinsics.jl")
 include("device/tile.jl")
+include("device/fifo.jl")
 include("device/vec.jl")
 
 include("compiler/mlir/utils.jl")
 include("compiler/mlir/aie.jl")
+include("compiler/mlir/access.jl")
 include("compiler/mlir/dataflow.jl")
 include("compiler/interpreter.jl")
 include("compiler/compiler.jl")
+include("compiler/intrinsics.jl")
 include("compiler/aiecc.jl")
 
 include("array.jl")
 include("runtime.jl")
 
-export Tile, Vec
-export vload, vstore!, vbroadcast, vconvert
+export Tile, Vec, Mat
+export vload, vstore!, vbroadcast, vconvert, vmatmul, vtranspose, vwindow
 export AIEDevice, npu1, npu2
 export ObjectFifo, Endpoint, producer, consumer
-export Worker, Runtime, start!, drain!, Program
+export Worker, acquire!, release!
+export Runtime, start!, link!, drain!, await!, free!, Program
 export generate_mlir
 export NPUArray, @allowscalar
 

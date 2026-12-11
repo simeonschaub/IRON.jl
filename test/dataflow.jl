@@ -1,0 +1,471 @@
+# Tests for multi-tile designs: access patterns, links, broadcasts, placement,
+# core programs and the runtime sequence. None of them needs the toolchain or an
+# NPU; they check the generated MLIR and the pattern arithmetic behind it.
+
+using IRON: access_pattern, hardware_dims, positions, is_linear, AccessPattern,
+    SHIM_DMA, MEMTILE_DMA, CORE_DMA
+
+# 8x8 Int8 blocks multiplied into an 8x8 Int32 block per step, over strips of 8 rows.
+function block_matmul!(
+        a::Tile{Int8, Tuple{8, K, MB}}, b::Tile{Int8, Tuple{8, N, KB}},
+        c::Tile{Int32, Tuple{8, N, MB}},
+    ) where {K, N, MB, KB}
+    for bi in 1:MB, bj in 1:(N ÷ 8)
+        acc = vload(Mat{8, 8, Int32}, c, 1, 8 * (bj - 1) + 1, bi)
+        for kk in 1:KB
+            acc = vmatmul(
+                vload(Mat{8, 8, Int8}, a, 1, 8 * (kk - 1) + 1, bi),
+                vload(Mat{8, 8, Int8}, b, 1, 8 * (bj - 1) + 1, kk), acc,
+            )
+        end
+        vstore!(acc, c, 1, 8 * (bj - 1) + 1, bi)
+    end
+    return nothing
+end
+
+function misaligned_load(a::Tile{Int8, Tuple{8, 16, 2}}, c::Tile{Int32, Tuple{8, 16, 2}})
+    v = vload(Mat{8, 8, Int32}, c, 2, 1, 1)
+    vstore!(v, c, 1, 1, 1)
+    return nothing
+end
+
+# A core program: hold one output tile across `KT` input pairs.
+function accumulate_core(a, b, c, ::Val{KT}) where {KT}
+    ct = acquire!(c)
+    for _ in 1:KT
+        block_matmul!(acquire!(a), acquire!(b), ct)
+        release!(a)
+        release!(b)
+    end
+    release!(c)
+    return nothing
+end
+
+uses_result(a, c) = acquire!(a)
+
+# Blocks of a matrix stored row by row, transposed back before the multiply.
+function transposed_block_matmul!(
+        a::Tile{Int8, Tuple{8, M, KB}}, b::Tile{Int8, Tuple{8, N, KB}},
+        c::Tile{Int32, Tuple{8, N, MB}},
+    ) where {M, N, MB, KB}
+    for bi in 1:MB, bj in 1:(N ÷ 8)
+        acc = vload(Mat{8, 8, Int32}, c, 1, 8 * (bj - 1) + 1, bi)
+        for kk in 1:KB
+            acc = vmatmul(
+                transpose(vload(Mat{8, 8, Int8}, a, 1, 8 * (bi - 1) + 1, kk)),
+                vload(Mat{8, 8, Int8}, b, 1, 8 * (bj - 1) + 1, kk), acc,
+            )
+        end
+        vstore!(acc, c, 1, 8 * (bj - 1) + 1, bi)
+    end
+    return nothing
+end
+
+function transposed_core(a, b, c, ::Val{KT}) where {KT}
+    ct = acquire!(c)
+    for _ in 1:KT
+        transposed_block_matmul!(acquire!(a), acquire!(b), ct)
+        release!(a)
+        release!(b)
+    end
+    release!(c)
+    return nothing
+end
+
+wide_transpose(a::Tile{Int16, Tuple{8, 8}}, c::Tile{Int16, Tuple{8, 8}}) =
+    vstore!(transpose(vload(Mat{8, 8, Int16}, a, 1, 1)), c, 1, 1)
+
+# A 2x2 version of the whole-array multiply from A': the memory tiles take A' `run`
+# rows at a time and hold a whole band of B, replayed for each of the `bands` of A.
+function retiled_matmul_program(; m = 16, k = 16, n = 16, run = 32, K = 64, bands = 3)
+    strips(x, p, q) = PermutedDimsArray(reshape(x, 8, p ÷ 8, q), (1, 3, 2))
+    a_in = [ObjectFifo{Tile{Int8, Tuple{run, m}}}("a_in$r") for r in 1:2]
+    a = [
+        ObjectFifo{Tile{Int8, Tuple{run, m}}}(
+            "a$r"; to_stream = x -> strips(x, run, m),
+            consumer = Tile{Int8, Tuple{8, m, k ÷ 8}},
+        ) for r in 1:2
+    ]
+    b_in = [ObjectFifo{Tile{Int8, Tuple{K, n}}}("b_in$c"; depth = 1) for c in 1:2]
+    b = [
+        ObjectFifo{Tile{Int8, Tuple{K, n}}}(
+            "b$c"; depth = 1, consumer_depth = 2, repeat = bands,
+            to_stream = x -> strips(x, K, n), consumer = Tile{Int8, Tuple{8, n, k ÷ 8}},
+        ) for c in 1:2
+    ]
+    cc = [
+        ObjectFifo{Tile{Int32, Tuple{8, n, m ÷ 8}}}(
+            "c$(r)_$c"; depth = 1, to_stream = x -> PermutedDimsArray(x, (1, 3, 2)),
+        ) for r in 1:2, c in 1:2
+    ]
+    c_out = [ObjectFifo{Tile{Int32, Tuple{m, n, 2}}}("c_out$c"; depth = 1) for c in 1:2]
+
+    rt = Runtime()
+    for c in 1:2, r in 1:2
+        start!(
+            rt, Worker(
+                transposed_core, [consumer(a[r]), consumer(b[c]), producer(cc[r, c])],
+                Val(K ÷ k); manual = true, tile = (c - 1, r + 1),
+            )
+        )
+    end
+    for c in 1:2
+        link!(rt, a_in[c] => a[c]; col = c - 1)
+        link!(rt, b_in[c] => b[c]; col = c - 1)
+        link!(rt, cc[:, c] => c_out[c]; col = c - 1)
+    end
+    M, N = 2m * bands, 2n
+    for c in 1:2
+        j = (c - 1) * n .+ (1:n)
+        fill!(B -> view(B, :, j), rt, producer(b_in[c]), 2)
+        drain!(rt, consumer(c_out[c]), 3) do C
+            PermutedDimsArray(reshape(view(C, :, j), m, M ÷ m, n), (1, 3, 2))
+        end
+    end
+    for band in 1:bands, r in 1:2
+        i = ((band - 1) * 2 + r - 1) * m .+ (1:m)
+        t = fill!(rt, producer(a_in[r]), 1; wait = true) do At
+            PermutedDimsArray(reshape(view(At, :, i), run, K ÷ run, m), (1, 3, 2))
+        end
+        await!(rt, t)
+    end
+    return Program(
+        npu2, rt, [Tile{Int8, Tuple{K, M}}, Tile{Int8, Tuple{K, N}}, Tile{Int32, Tuple{M, N}}]
+    )
+end
+
+# A 2x2 version of the whole-array matrix multiply: A broadcast down each column,
+# B along each row, C joined per column.
+function array_matmul_program(; m = 16, k = 16, n = 16, KT = 2, G = 3)
+    strips(x, p, q) = PermutedDimsArray(reshape(x, 8, p ÷ 8, q), (1, 3, 2))
+    TA, TB = Tile{Int8, Tuple{8, k, m ÷ 8}}, Tile{Int8, Tuple{8, n, k ÷ 8}}
+    TC = Tile{Int32, Tuple{8, n, m ÷ 8}}
+    a_in = [ObjectFifo{Tile{Int8, Tuple{m, k}}}("a_in$c") for c in 1:2]
+    b_in = [ObjectFifo{Tile{Int8, Tuple{k, n}}}("b_in$r") for r in 1:2]
+    a = [ObjectFifo{TA}("a$c"; to_stream = x -> strips(x, m, k)) for c in 1:2]
+    b = [ObjectFifo{TB}("b$r"; to_stream = x -> strips(x, k, n)) for r in 1:2]
+    cc = [
+        ObjectFifo{TC}("c$(r)_$c"; depth = 1, to_stream = x -> PermutedDimsArray(x, (1, 3, 2)))
+            for r in 1:2, c in 1:2
+    ]
+    c_out = [ObjectFifo{Tile{Int32, Tuple{m, n, 2}}}("c_out$c"; depth = 1) for c in 1:2]
+
+    rt = Runtime()
+    for c in 1:2, r in 1:2
+        start!(
+            rt, Worker(
+                accumulate_core, [consumer(a[c]), consumer(b[r]), producer(cc[r, c])], Val(KT);
+                manual = true, tile = (c - 1, r + 1),
+            )
+        )
+    end
+    for c in 1:2
+        link!(rt, a_in[c] => a[c])
+        link!(rt, cc[:, c] => c_out[c])
+        link!(rt, b_in[c] => b[c])
+    end
+    M, K, N = 2m, KT * k, 2n * G
+    for c in 1:2
+        i = (c - 1) * m .+ (1:m)
+        drain!(C -> view(C, i, :), rt, consumer(c_out[c]), 3)
+        fill!(A -> view(A, i, :), rt, producer(a_in[c]), 1; repeat = G)
+    end
+    for g in 1:G, r in 1:2
+        j = ((g - 1) * 2 + r - 1) * n .+ (1:n)
+        t = fill!(rt, producer(b_in[r]), 2; wait = true) do B
+            PermutedDimsArray(reshape(view(B, :, j), k, KT, n), (1, 3, 2))
+        end
+        g < G && await!(rt, t)
+    end
+    return Program(
+        npu2, rt, [Tile{Int8, Tuple{M, K}}, Tile{Int8, Tuple{K, N}}, Tile{Int32, Tuple{M, N}}]
+    )
+end
+
+@testset "access patterns" begin
+    # A pattern visits exactly the elements of the view it was written as, in the
+    # view's own order.
+    cases = [
+        ((8, 6), A -> view(A, 3:6, :)),
+        ((8, 6), A -> PermutedDimsArray(A, (2, 1))),
+        ((16, 12), A -> PermutedDimsArray(reshape(A, 8, 2, 12), (1, 3, 2))),
+        ((16, 12), A -> PermutedDimsArray(reshape(view(A, :, 5:8), 4, 4, 4), (1, 3, 2))),
+        ((4, 6, 5), A -> view(A, :, 2:2:6, 5)),
+        ((8, 6), A -> view(A, :, 3:4)),
+        ((8, 6), identity),
+    ]
+    for (dims, f) in cases
+        p = access_pattern(f, dims)
+        @test positions(p) == vec(collect(f(LinearIndices(dims)))) .- 1
+        @test length(p) == length(f(LinearIndices(dims)))
+    end
+
+    # Contiguous runs collapse to one dimension, so they need no address generator.
+    @test is_linear(access_pattern(identity, (8, 6)))
+    @test is_linear(access_pattern(nothing, (8, 6)))
+    @test access_pattern(A -> view(A, :, 3:4), (8, 6)) == AccessPattern(16, [(16, 1)])
+    @test access_pattern(A -> view(A, 3:6, :), (8, 6)) == AccessPattern(2, [(6, 8), (4, 1)])
+
+    # Only strided views are patterns.
+    @test_throws "strided view" access_pattern(A -> A[[1, 2, 4], :], (8, 6))
+    @test_throws "forwards" access_pattern(A -> view(A, 8:-1:1, :), (8, 6))
+    @test_throws "must return" access_pattern(A -> 1, (8, 6))
+
+    # What a DMA can execute: outermost first, in elements, empty when contiguous.
+    @test isempty(hardware_dims(access_pattern(identity, (8, 6)), Int8, SHIM_DMA; what = "x"))
+    rows = access_pattern(A -> view(A, 5:8, :), (8, 6))
+    @test hardware_dims(rows, Int8, SHIM_DMA; what = "x") == [(6, 8), (4, 1)]
+    @test hardware_dims(rows, Int32, SHIM_DMA; what = "x") == [(6, 8), (4, 1)]
+
+    # The address generator counts 32-bit words: sub-word runs, strides and offsets
+    # that are not word multiples cannot be executed.
+    @test_throws "not a whole number of 32-bit words" hardware_dims(
+        access_pattern(A -> view(A, 1:3, :), (8, 6)), Int8, SHIM_DMA; what = "x",
+    )
+    @test_throws "word boundary" hardware_dims(
+        access_pattern(A -> view(A, 2:5, :), (8, 6)), Int8, SHIM_DMA; what = "x",
+    )
+    @test_throws "needs 32-bit elements" hardware_dims(
+        access_pattern(A -> PermutedDimsArray(A, (2, 1)), (8, 6)), Int8, SHIM_DMA; what = "x",
+    )
+
+    # A dimension longer than its wrap counter is split when a dimension is spare,
+    # visiting the same elements, and keeping every stride within the step field.
+    long = access_pattern(A -> view(A, 1:64, :), (4096, 4096))
+    split = hardware_dims(long, Int8, SHIM_DMA; what = "x")
+    @test length(split) == 3
+    @test all(s -> s[1] <= 1023, split[2:end])
+    @test all(s -> s[2] <= 4 * SHIM_DMA.max_stride, split)
+    @test positions(AccessPattern(0, split)) == positions(long)
+    @test_throws "cannot be split" hardware_dims(
+        access_pattern(A -> PermutedDimsArray(reshape(A, 4, 2048, 2048), (1, 3, 2)), (8192, 2048)),
+        Int8, SHIM_DMA; what = "x",
+    )
+    @test_throws "nested dimensions" hardware_dims(
+        access_pattern(A -> PermutedDimsArray(A, (1, 3, 2, 4)), (4, 4, 4, 4)), Int32,
+        CORE_DMA; what = "x",
+    )
+end
+
+@testset "matrix vectors" begin
+    @test size(Mat{4, 8, Int8}) == (4, 8)
+    @test eltype(Mat{4, 8, Int8}) === Int8
+
+    TA = Tile{Int8, Tuple{8, 16, 2}}
+    TC = Tile{Int32, Tuple{8, 16, 2}}
+    ir = lower(block_matmul!, Tuple{TA, TA, TC})
+    # A Mat is loaded and stored as one flat vector and takes its matrix shape only
+    # around the multiply, which is the single op convert-vector-to-aievec turns
+    # into the matrix multiply-accumulate.
+    @test occursin(r"vector\.load .*vector<64xi8>", ir)
+    @test occursin(r"vector\.load .*vector<64xi32>", ir)
+    @test occursin(r"vector\.shape_cast .*vector<64xi8> to vector<8x8xi8>", ir)
+    @test count("vector.contract", ir) == 1
+    @test occursin(r"vector\.store .*vector<64xi32>", ir)
+    # The accumulator is carried around the loop as a flat vector.
+    @test occursin(r"scf\.for.*iter_args.*-> \(vector<64xi32>", ir)
+
+    # A vector load's address is rounded down to the vector's alignment by the
+    # hardware, so a misaligned one is refused.
+    @test_throws "not a multiple of 16" lower(misaligned_load, Tuple{TA, TC})
+
+    # The transpose of an 8x8 Int8 block is one shuffle, emitted as the aievec op.
+    ir = lower(transposed_block_matmul!, Tuple{TA, TA, TC})
+    @test occursin(
+        r"\"aievec\.shuffle\"\(%\d+\) \{mode = #aievec<mode\[t8_8x8\]>\} : \(vector<64xi8>\) -> vector<64xi8>",
+        ir,
+    )
+    @test count("vector.contract", ir) == 1
+    T16 = Tile{Int16, Tuple{8, 8}}
+    @test_throws "no transpose for" lower(wide_transpose, Tuple{T16, T16})
+end
+
+@testset "multi-tile designs" begin
+    mlir = generate_mlir(array_matmul_program())
+
+    # Four pinned cores; one memory tile per link; one shim per host-facing FIFO.
+    @test count("aie.core", mlir) == 4
+    for (col, row) in ((0, 2), (0, 3), (1, 2), (1, 3))
+        @test occursin("col = $col : i32, row = $row : i32, tile_type = 0 : i32", mlir)
+    end
+    @test count("tile_type = 1 : i32", mlir) == 6
+    @test count("tile_type = 2 : i32", mlir) == 6
+
+    # Links: A and B forwarded, the two C tiles of a column joined at byte offsets.
+    @test count("aie.objectfifo.link", mlir) == 6
+    @test occursin("fifoIns = [@a_in1], fifoOuts = [@a1]", mlir)
+    @test occursin("fifoIns = [@c1_1, @c2_1], fifoOuts = [@c_out1], src_offsets = [0, 256]", mlir)
+
+    # A broadcast is one FIFO with two consumer tiles.
+    a1 = only(l for l in split(mlir, '\n') if occursin("sym_name = \"a1\"", l))
+    @test occursin(r"\"aie\.objectfifo\"\(%\d+, %\d+, %\d+\)", a1)
+    # The memory tile sends a (16, 16) Int8 matrix as two strips of 8 rows: 8-byte
+    # runs, 16 columns 16 apart, 2 strips 8 apart.
+    @test occursin(
+        "dimensionsToStream = #aie<bd_dim_layout_array[<size = 2, stride = 8>, " *
+            "<size = 16, stride = 16>, <size = 8, stride = 1>]>", a1,
+    )
+
+    # A core program acquires the output once and the inputs inside its loop, with
+    # the kernel it calls compiled in place.
+    @test count("aie.objectfifo.acquire", mlir) == 12
+    @test count("vector.contract", mlir) == 4
+    @test !occursin("func.call", mlir)
+
+    # The sequence: A is one repeated transfer per column, B transfers carry tokens
+    # and are awaited, host patterns become buffer descriptor dimensions.
+    @test count("repeat_count = 2 : i32", mlir) == 2
+    @test count("aiex.dma_configure_task_for", mlir) == 2 + 2 + 6
+    @test count("aiex.dma_await_task", mlir) == 6 + 2
+    # Rows 17:32 of the (32, 32) Int8 matrix A: 32 runs of 16 bytes, 32 apart.
+    @test occursin(
+        "static_len = 512 : i32, static_offset = 16 : i32, " *
+            "static_sizes = array<i64: 1, 1, 32, 16>, static_strides = array<i64: 0, 0, 32, 1>",
+        mlir,
+    )
+
+    # The module is valid MLIR.
+    ctx = context()
+    mod = parse(IR.Module, mlir; context = ctx)
+    @test IR.verify(IR.Operation(mod))
+end
+
+@testset "memory tiles that re-tile and replay" begin
+    mlir = generate_mlir(retiled_matmul_program())
+
+    # The consumers of `a1` receive each (32, 16) object as two (8, 16, 2) tiles.
+    a1 = only(l for l in split(mlir, '\n') if occursin("sym_name = \"a1\"", l))
+    @test occursin("elemType = !aie.objectfifo<memref<16x32xi8>>", a1)
+    @test occursin("consumerElemType = !aie.objectfifo<memref<2x16x8xi8>>", a1)
+    @test occursin("elemNumber = 2 : i32", a1)
+    @test !occursin("repeat_count", a1)
+    # `b1` holds one whole band in the memory tile, sends it three times, and its
+    # two consumers each buffer two tiles.
+    b1 = only(l for l in split(mlir, '\n') if occursin("sym_name = \"b1\"", l))
+    @test occursin("consumerElemType = !aie.objectfifo<memref<2x16x8xi8>>", b1)
+    @test occursin("elemNumber = [1 : i32, 2 : i32, 2 : i32]", b1)
+    @test occursin("repeat_count = 3 : i32", b1)
+    # The cores' programs take the consumer type.
+    @test occursin("objFifo_name = @a1, port = 1 : i32}> : () -> memref<2x16x8xi8>", mlir)
+    @test count("aievec.shuffle", mlir) == 4
+
+    # Links are pinned to the memory tile of their column.
+    @test count("col = 0 : i32, tile_type = 1 : i32", mlir) == 3
+    @test count("col = 1 : i32, tile_type = 1 : i32", mlir) == 3
+
+    ctx = context()
+    mod = parse(IR.Module, mlir; context = ctx)
+    @test IR.verify(IR.Operation(mod))
+
+    # The consumer type must be a tile of the same elements that divides the object.
+    T = Tile{Int8, Tuple{32, 16}}
+    @test IRON.tiletype(consumer(ObjectFifo{T}("f"; consumer = Tile{Int8, Tuple{8, 16, 2}}))) ===
+        Tile{Int8, Tuple{8, 16, 2}}
+    @test IRON.tiletype(producer(ObjectFifo{T}("f"; consumer = Tile{Int8, Tuple{8, 16, 2}}))) === T
+    @test_throws "must be a tile type" ObjectFifo{T}("f"; consumer = Int8)
+    @test_throws "not a whole number" ObjectFifo{T}("f"; consumer = Tile{Int8, Tuple{24, 16}})
+    @test_throws "not a whole number" ObjectFifo{T}("f"; consumer = Tile{Int16, Tuple{16, 16}})
+    @test_throws "repeat >= 1" ObjectFifo{T}("f"; repeat = 0)
+    @test_throws "depths of at least 1" ObjectFifo{T}("f"; consumer_depth = 0)
+
+    # Only workers consume a FIFO with a consumer type, and only a memory tile
+    # repeats objects.
+    T16 = Tile{Int32, Tuple{16}}
+    rt = Runtime()
+    f = ObjectFifo{Tile{Int32, Tuple{32}}}("in"; consumer = T16)
+    h = ObjectFifo{T16}("out")
+    link!(rt, f => ObjectFifo{Tile{Int32, Tuple{32}}}("x"))
+    fill!(rt, producer(f), 1)
+    @test_throws "only workers can consume it" generate_mlir(Program(npu2, rt, [Tile{Int32, Tuple{32}}]))
+    rt = Runtime()
+    f = ObjectFifo{T16}("in"; repeat = 2)
+    start!(rt, Worker((a::T16, b::T16) -> (b[1] = a[1]; nothing), [consumer(f), producer(h)]))
+    fill!(rt, producer(f), 1); drain!(rt, consumer(h), 2)
+    @test_throws "must be the output of a link" generate_mlir(Program(npu2, rt, [T16, T16]))
+end
+
+@testset "unsupported multi-tile designs are rejected" begin
+    T = Tile{Int32, Tuple{16}}
+    T2 = Tile{Int32, Tuple{32}}
+    fifo(name, ::Type{X} = T; kwargs...) where {X} = ObjectFifo{X}(name; kwargs...)
+    copy16(a::T, b::T) = (b[1] = a[1]; nothing)
+    program(rt, n = 2) = Program(npu2, rt, fill(T, n))
+
+    # Two producers of one FIFO.
+    rt = Runtime(); f = fifo("in"); g = fifo("out")
+    start!(rt, Worker(copy16, [consumer(f), producer(g)]))
+    start!(rt, Worker(copy16, [consumer(f), producer(g)]))
+    fill!(rt, producer(f), 1); drain!(rt, consumer(g), 2)
+    @test_throws "has 2 producers" generate_mlir(program(rt))
+
+    # A FIFO nobody reads.
+    rt = Runtime(); f = fifo("in"); g = fifo("out")
+    start!(rt, Worker(copy16, [consumer(f), producer(g)]))
+    fill!(rt, producer(f), 1)
+    @test_throws "has no consumer" generate_mlir(program(rt, 1))
+
+    # Only workers can share a FIFO.
+    rt = Runtime(); f = fifo("in"); g = fifo("out")
+    start!(rt, Worker(copy16, [consumer(f), producer(g)]))
+    fill!(rt, producer(f), 1); drain!(rt, consumer(g), 2); drain!(rt, consumer(f), 2)
+    @test_throws "not all workers" generate_mlir(program(rt))
+
+    # A FIFO the design never touches.
+    rt = Runtime(); f = fifo("in"); g = fifo("out")
+    start!(rt, Worker(copy16, [consumer(f), producer(g)]))
+    fill!(rt, producer(f), 1); drain!(rt, consumer(g), 2)
+    h = fifo("loop"); fill!(rt, producer(h), 1); drain!(rt, consumer(h), 2)
+    @test_throws "both filled and drained by the host" generate_mlir(program(rt))
+
+    # Host ends are laid out by the transfer's pattern.
+    rt = Runtime(); f = fifo("in"; to_stream = identity); g = fifo("out")
+    start!(rt, Worker(copy16, [consumer(f), producer(g)]))
+    fill!(rt, producer(f), 1); drain!(rt, consumer(g), 2)
+    @test_throws "not `to_stream`" generate_mlir(program(rt))
+
+    # Two FIFOs with one name.
+    rt = Runtime(); f = fifo("in"); g = fifo("x"); h = fifo("x"; depth = 3); k = fifo("out")
+    start!(rt, Worker(copy16, [consumer(f), producer(g)]))
+    start!(rt, Worker(copy16, [consumer(h), producer(k)]))
+    fill!(rt, producer(f), 1); drain!(rt, consumer(k), 2)
+    @test_throws "both named" generate_mlir(program(rt))
+
+    # Sequence steps must refer to buffers and transfers that exist.
+    rt = Runtime(); f = fifo("in"); g = fifo("out")
+    start!(rt, Worker(copy16, [consumer(f), producer(g)]))
+    fill!(rt, producer(f), 3); drain!(rt, consumer(g), 2)
+    @test_throws "uses host buffer 3" generate_mlir(program(rt))
+
+    rt = Runtime(); f = fifo("in"); g = fifo("out")
+    t = fill!(rt, producer(f), 1)
+    @test_throws "wait = true" await!(rt, t)
+    @test_throws "between 1 and 256" fill!(rt, producer(f), 1; repeat = 300)
+    other = Runtime()
+    start!(other, Worker(copy16, [consumer(f), producer(g)]))
+    fill!(other, producer(f), 1); drain!(other, consumer(g), 2)
+    free!(other, t)
+    @test_throws "before it is started" generate_mlir(program(other))
+
+    # A transfer must fill whole words and the pattern must be executable.
+    rt = Runtime(); f = fifo("in"); g = fifo("out")
+    start!(rt, Worker(copy16, [consumer(f), producer(g)]))
+    fill!(A -> view(A, 16:-1:1), rt, producer(f), 1); drain!(rt, consumer(g), 2)
+    @test_throws "forwards" generate_mlir(program(rt))
+
+    # Links: sizes have to add up.
+    rt = Runtime()
+    @test_throws "cannot link" link!(rt, fifo("a") => fifo("b", T2))
+    @test_throws "needs as many offsets" link!(rt, [fifo("a"), fifo("b")] => fifo("c", T2); offsets = [0])
+    @test_throws "does not fit" link!(rt, [fifo("a"), fifo("b")] => fifo("c", T2); offsets = [0, 32])
+    @test_throws "joins several inputs into one output or splits" link!(
+        rt, [fifo("a"), fifo("b")] => [fifo("c"), fifo("d")],
+    )
+
+    # Core programs: arguments are compile-time constants and results are unused.
+    @test_throws "compile-time constant" Worker(copy16, [consumer(fifo("a"))], 3; manual = true)
+    @test_throws "manual = true" Worker(copy16, [consumer(fifo("a"))], Val(3))
+    rt = Runtime(); f = fifo("in"); g = fifo("out")
+    start!(rt, Worker(uses_result, [consumer(f), producer(g)]; manual = true))
+    fill!(rt, producer(f), 1); drain!(rt, consumer(g), 2)
+    @test_throws "must return nothing" generate_mlir(program(rt))
+end

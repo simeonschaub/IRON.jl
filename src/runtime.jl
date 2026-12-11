@@ -110,23 +110,49 @@ mutable struct CompiledProgram
     instr_bo::Union{Bo, Nothing}
 end
 
-# Load the raw little-endian UInt32 instruction stream aiecc emits.
-function _load_insts(path::AbstractString)
-    bytes = read(path)
-    length(bytes) % sizeof(UInt32) == 0 ||
-        error("IRON: instruction stream $path is not a whole number of 32-bit words")
-    return collect(reinterpret(UInt32, bytes))
+# The identity of an artifact directory is its content hash, which is the name the
+# package manager stores it under. Any other directory (a development override, a
+# hand-built toolchain) can change without its path changing, so it has no identity
+# a cache key could use.
+function artifact_identity(dir::AbstractString)
+    name = basename(rstrip(dir, '/'))
+    return occursin(r"^[0-9a-f]{40}$", name) ? name : nothing
+end
+
+# One byte vector holding both outputs of a compile: the length of the xclbin as a
+# little-endian UInt64, the xclbin, then the instruction stream.
+function pack_design(xclbin::Vector{UInt8}, insts::Vector{UInt8})
+    io = IOBuffer()
+    write(io, htol(UInt64(length(xclbin))), xclbin, insts)
+    return take!(io)
+end
+
+function unpack_design(bytes::Vector{UInt8})
+    length(bytes) >= 8 || error("IRON: compiled design is truncated ($(length(bytes)) bytes)")
+    n = Int(ltoh(only(reinterpret(UInt64, bytes[1:8]))))
+    length(bytes) >= 8 + n ||
+        error("IRON: compiled design is truncated: xclbin of $n bytes in $(length(bytes))")
+    insts = bytes[(9 + n):end]
+    length(insts) % sizeof(UInt32) == 0 ||
+        error("IRON: instruction stream is not a whole number of 32-bit words")
+    return bytes[9:(8 + n)], collect(reinterpret(UInt32, insts))
 end
 
 """
-    compile(program; path=nothing, workdir=mktempdir(), flags=String[], verbose=false)
-        -> CompiledProgram
+    compile(program; path=nothing, workdir=mktempdir(), flags=String[], verbose=false,
+            cache=true) -> CompiledProgram
 
 Generate `program`'s MLIR, compile it to an NPU xclbin + instruction stream with
 `aiecc`/Peano, and wrap the result. `path`, if given, is where the `.mlir` is
 written; otherwise it goes under `workdir`. `flags` are passed through to `aiecc`.
 `peano` overrides the Peano/llvm-aie install used for per-core codegen and linking
 (see [`aiecc_compile`](@ref)).
+
+With `cache = true` the compiled design is kept in Julia's on-disk object cache
+(see `CompilerCaching.ObjCache`), keyed on the MLIR, `flags` and the toolchain
+artifacts, and a later `compile` of the same design in any session returns it
+without running `aiecc`. A toolchain that is not a package-manager artifact has no
+content hash to key on, so a design compiled with one is never stored.
 """
 function compile(
         p::Program;
@@ -135,13 +161,31 @@ function compile(
         peano::AbstractString = AIE_LLVM_Toolchain_jll.artifact_dir,
         flags::AbstractVector{<:AbstractString} = String[],
         verbose::Bool = false,
+        cache::Bool = true,
     )
     isdir(workdir) || mkpath(workdir)
     mlir = generate_mlir(p)
     mlir_file = path === nothing ? joinpath(workdir, "aie.mlir") : String(path)
     write(mlir_file, mlir)
-    xclbin, insts = aiecc_compile(mlir_file; workdir, peano, flags, verbose)
-    return CompiledProgram(p, xclbin, _load_insts(insts), nothing, nothing, nothing, nothing)
+    xclbin_file = joinpath(workdir, "design.xclbin")
+    build = function ()
+        xclbin, insts = aiecc_compile(mlir_file; workdir, xclbin = xclbin_file, peano, flags, verbose)
+        return pack_design(read(xclbin), read(insts))
+    end
+    # aiecc, the Peano tools it runs, and xclbinutil from XRT all shape the output.
+    toolchain = map(artifact_identity, (mlir_aie_jll.artifact_dir, peano, xrt_jll.artifact_dir))
+    packed = if cache && !any(isnothing, toolchain)
+        ObjCache.get!(
+            build, "IRON/design", toolchain..., join(flags, '\0'), mlir;
+            schema = 1, persistable = true,
+        )
+    else
+        build()
+    end
+    xclbin, insts = unpack_design(packed)
+    # XRT loads the xclbin from a file, and on a cache hit aiecc has not written it.
+    write(xclbin_file, xclbin)
+    return CompiledProgram(p, xclbin_file, insts, nothing, nothing, nothing, nothing)
 end
 
 # Open the kernel on first use and cache it. The XRT objects are released with the
@@ -168,32 +212,31 @@ function _instr_bo!(c::CompiledProgram, kernel)
 end
 
 """
-    run!(compiled, arrays...) -> nothing
+    run!(compiled, arrays...; sync=true) -> nothing
 
-Run the design on the NPU. `arrays` are the NPU-resident [`NPUArray`](@ref)s -- one
-per runtime sequence argument, in order. Their buffers are used in place: inputs
-are flushed to the device before the launch, outputs read back after; copy them to
-the host with `Array`.
+Run the design on the NPU and wait for it to finish. `arrays` are the NPU-resident
+[`NPUArray`](@ref)s -- one per runtime sequence argument, in order. Their buffers
+are used in place; copy results to the host with `Array`.
+
+With `sync = true` every buffer is flushed to the device before the launch and
+read back after it, so data written straight into an array's host mapping is seen
+by the design. An `NPUArray` is already flushed when it is constructed or written
+through `setindex!`, and `Array` reads it back, so `sync = false` is enough when
+the buffers are only touched that way; the call then costs the launch alone.
 
 The first call opens the device and loads the xclbin; later calls reuse them.
 """
-function run!(c::CompiledProgram, arrays::NPUArray...)
+function run!(c::CompiledProgram, arrays::NPUArray...; sync::Bool = true)
     length(arrays) == length(c.program.argtypes) || error(
         "IRON: design takes $(length(c.program.argtypes)) buffers, got $(length(arrays))"
     )
     kernel = _kernel!(c)
     instr = _instr_bo!(c, kernel)
 
-    # The design's resident buffers, in argument order. Flush each to the device
-    # (inputs may have been written since the last sync), launch, then pull each
-    # back so a host read sees the design's output.
+    # The design's resident buffers, in argument order.
     bos = Bo[buffer(a) for a in arrays]
-    for bo in bos
-        _bo_sync_to_device(bo)
-    end
+    sync && foreach(_bo_sync_to_device, bos)
     _run(kernel, instr, length(c.insts), bos)
-    for bo in bos
-        _bo_sync_from_device(bo)
-    end
+    sync && foreach(_bo_sync_from_device, bos)
     return nothing
 end

@@ -8,17 +8,43 @@ function mlir_type(ctx::IR.Context, T)
     T === Int && return IR.IndexType(; context = ctx)
     T <: Tile && return memref_type(ctx, T)
     T <: Vec && return vector_type(ctx, T)
+    T <: Mat && return vector_type(ctx, T)
     return mlir_eltype(ctx, T)
 end
 
 """
     vector_type(ctx, ::Type{Vec{N,T}}) -> IR.Type
+    vector_type(ctx, ::Type{Mat{R,C,T}}) -> IR.Type
 
-The `vector<NxT>` a `SIMD.Vec` lowers to.
+The `vector<NxT>` a [`Vec`](@ref) lowers to, or the `vector<(R*C)xT>` a
+[`Mat`](@ref) lowers to.
+
+A `Mat` is carried as the rank-1 vector of its elements in storage order, and takes
+its matrix shape only for the duration of a multiply (see [`matrix_type`](@ref)).
+A rank-2 MLIR vector becomes an array of row vectors in LLVM, and a value of that
+type that is stored or carried around a loop is taken apart and reassembled lane
+by lane; a rank-1 vector is one register.
 """
 function vector_type(ctx::IR.Context, ::Type{Vec{N, T}}) where {N, T}
     return IR.Type(
         API.mlirVectorTypeGet(1, Int64[N], mlir_eltype(ctx, T))
+    )
+end
+
+vector_type(ctx::IR.Context, ::Type{Mat{R, C, T}}) where {R, C, T} =
+    vector_type(ctx, Vec{R * C, T})
+
+"""
+    matrix_type(ctx, ::Type{Mat{R,C,T}}) -> IR.Type
+
+The `vector<CxRxT>` a [`Mat`](@ref) is cast to as an operand of `vector.contract`.
+A `Mat` is column-major and an MLIR vector row-major, so the extents are reversed,
+as they are for a [`Tile`](@ref)'s memref, and the vector is the transpose of the
+matrix.
+"""
+function matrix_type(ctx::IR.Context, ::Type{Mat{R, C, T}}) where {R, C, T}
+    return IR.Type(
+        API.mlirVectorTypeGet(2, Int64[C, R], mlir_eltype(ctx, T))
     )
 end
 
@@ -97,8 +123,20 @@ Base.copy(kc::KernelContext) = KernelContext(
 # Constants are cached per (type, value): keying on the value alone would conflate
 # literals that Julia considers equal but MLIR does not, so that `Int32(1)` and the
 # `index` 1 would share one constant and produce a type-mismatched op.
+#
+# A constant global the kernel reads arrives as a `GlobalRef` and is materialized
+# from its value. A global that is not constant has no value the compiled core
+# could rely on, and is rejected.
 function lookup!(kc::KernelContext, block::IR.Block, v)
     haskey(kc.values, v) && return kc.values[v]
+    v isa QuoteNode && return lookup!(kc, block, v.value)
+    if v isa GlobalRef
+        (isdefined(v.mod, v.name) && isconst(v.mod, v.name)) || error(
+            "IRON: a kernel can only read constant globals, and $(v.mod).$(v.name) is not \
+            declared `const`"
+        )
+        return lookup!(kc, block, getglobal(v.mod, v.name))
+    end
     v isa Union{Integer, AbstractFloat, Bool} ||
         error("IRON: cannot materialize $(repr(v))::$(typeof(v)) as an MLIR value")
     key = (typeof(v), v)
@@ -150,125 +188,15 @@ function subscripts!(kc::KernelContext, block::IR.Block, tile::IR.Value, indices
     return IR.Value[memref_index!(kc, block, i) for i in Iterators.reverse(indices)]
 end
 
-# `arith.extf` widens and `arith.truncf` narrows; MLIR has no single float cast, and
-# each rejects the other's direction. The direction is decided from the Julia types,
-# since MLIR's C API exposes a width query for integers but not for floats.
-function emit_convert!(
-        kc::KernelContext, block::IR.Block, ssa, source::IR.Value, from::Type, to::Type
-    )
-    from === to && return (kc.values[ssa] = source; nothing)
-    builder = bitwidth(to) > bitwidth(from) ? arith.extf : arith.truncf
-    op = builder(source; out = mlir_type(kc.ctx, to), location = loc(kc.ctx))
-    push!(block, op)
-    kc.values[ssa] = IR.result(op, 1)
-    return nothing
-end
-
-# Elementwise vector arithmetic is `arith` over a vector type, not a separate
-# dialect: `arith.mulf %a, %b : vector<8xf32>` is what convert-vector-to-aievec
-# turns into an `aievec.mul_elem`.
-const VECTOR_OPS = Dict{Any, Any}(
-    vadd => (arith.addf, arith.addi),
-    vsub => (arith.subf, arith.subi),
-    vmul => (arith.mulf, arith.muli),
-    vdiv => (arith.divf, arith.divsi),
-)
-
-function emit_vector!(kc::KernelContext, block::IR.Block, jblock, inst, fn, ops, ssa)
-    ctx = kc.ctx
-    result = () -> mlir_type(ctx, inst[:type])
-
-    if fn === vload
-        # The element type is the first argument, a type rather than a value.
-        tile = lookup!(kc, block, ops[2])
-        indices = subscripts!(kc, block, tile, @view ops[3:end])
-        op = vector.load(tile, indices; result = result(), location = loc(ctx))
-        push!(block, op)
-        kc.values[ssa] = IR.result(op, 1)
-        return nothing
-    end
-
-    if fn === vstore!
-        value = lookup!(kc, block, ops[1])
-        tile = lookup!(kc, block, ops[2])
-        indices = subscripts!(kc, block, tile, @view ops[3:end])
-        push!(block, vector.store(value, tile, indices; location = loc(ctx)))
-        return nothing
-    end
-
-    if fn === vbroadcast
-        source = lookup!(kc, block, ops[2])
-        op = vector.broadcast(source; vector = result(), location = loc(ctx))
-        push!(block, op)
-        kc.values[ssa] = IR.result(op, 1)
-        return nothing
-    end
-
-    if fn === vconvert
-        # Element type first, value second, as with the scalar conversions.
-        source = lookup!(kc, block, ops[2])
-        from = eltype(IRStructurizer.value_type(jblock, ops[2]))
-        to = eltype(inst[:type])
-        from === to && return (kc.values[ssa] = source; nothing)
-        if to <: Signed && from <: Signed
-            builder = bitwidth(to) > bitwidth(from) ? arith.extsi : arith.truncsi
-        elseif to <: Unsigned && from <: Unsigned
-            builder = bitwidth(to) > bitwidth(from) ? arith.extui : arith.truncui
-        elseif to <: AbstractFloat && from <: AbstractFloat
-            builder = bitwidth(to) > bitwidth(from) ? arith.extf : arith.truncf
-        else
-            error("Unsupported vector conversion from $from to $to")
-        end
-        op = builder(source; out = result(), location = loc(ctx))
-        push!(block, op)
-        kc.values[ssa] = IR.result(op, 1)
-        return nothing
-    end
-
-    if fn === vreduce_add
-        source = lookup!(kc, block, ops[1])
-        op = vector.reduction(
-            source; dest = result(), kind = IR.Attribute("add"; context = ctx),
-            location = loc(ctx),
-        )
-        push!(block, op)
-        kc.values[ssa] = IR.result(op, 1)
-        return nothing
-    end
-
-    if fn === vfma
-        a, b, c = (lookup!(kc, block, o) for o in ops)
-        if eltype(inst[:type]) <: AbstractFloat
-            op = vector.fma(a, b, c; result = result(), location = loc(ctx))
-            push!(block, op)
-        else
-            # vector.fma is floating-point only, so an integer multiply-accumulate
-            # is spelled out. The two ops fuse again downstream.
-            mul = arith.muli(a, b; result = result(), location = loc(ctx))
-            push!(block, mul)
-            op = arith.addi(
-                IR.result(mul, 1), c; result = result(), location = loc(ctx)
-            )
-            push!(block, op)
-        end
-        kc.values[ssa] = IR.result(op, 1)
-        return nothing
-    end
-
-    float_op, int_op = VECTOR_OPS[fn]
-    builder = eltype(inst[:type]) <: AbstractFloat ? float_op : int_op
-    args = IR.Value[lookup!(kc, block, o) for o in ops]
-    op = builder(args...; result = result(), location = loc(ctx))
-    push!(block, op)
-    kc.values[ssa] = IR.result(op, 1)
-    return nothing
-end
-
 function emit_call!(kc::KernelContext, block::IR.Block, jblock, inst)
     resolved = IRStructurizer.resolve_call(jblock, inst)
     resolved === nothing && return nothing
     fn, ops = resolved
     ssa = IRStructurizer.SSAValue(inst[:ssa_idx])
+
+    # A statement that computes a type (`Core.apply_type` for `Mat{8, 8, T}`, say)
+    # is compile-time information; its users read the inferred type instead.
+    CC.widenconst(inst[:type]) <: Type && return nothing
 
     # A ForOp/IfOp result is a Julia tuple; `getfield(op, i)` selects one of the
     # MLIR op's results. `kc.values` holds the Operation for exactly this case.
@@ -298,17 +226,10 @@ function emit_call!(kc::KernelContext, block::IR.Block, jblock, inst)
         return nothing
     end
 
-    if fn === convert_float
-        # The target is the second argument, a type rather than a value, so it is
-        # read off the inferred result type instead of the operand list.
-        source = lookup!(kc, block, ops[1])
-        from = IRStructurizer.value_type(jblock, ops[1])
-        return emit_convert!(kc, block, ssa, source, from, inst[:type])
-    end
-
-    if fn in (vload, vstore!, vbroadcast, vreduce_add, vfma, vconvert) ||
-            haskey(VECTOR_OPS, fn)
-        return emit_vector!(kc, block, jblock, inst, fn, ops, ssa)
+    if isintrinsic(fn)
+        value = emit_intrinsic!(kc, block, jblock, inst, fn, ops)
+        value === nothing || (kc.values[ssa] = value)
+        return nothing
     end
 
     builder = get(CONVERT_OPS, fn, nothing)
@@ -316,16 +237,22 @@ function emit_call!(kc::KernelContext, block::IR.Block, jblock, inst)
         # Julia's conversion intrinsics are `f(T, x)`: the type comes first, so the
         # value is the second operand and the target is the inferred result type.
         source = lookup!(kc, block, ops[2])
-        op = builder(
-            source; out = mlir_type(kc.ctx, inst[:type]), location = loc(kc.ctx)
-        )
+        out = mlir_type(kc.ctx, inst[:type])
+        # `index` is not a fixed-width integer, so a conversion to or from Julia's
+        # `Int` is an index cast rather than an extension or truncation.
+        index = IR.IndexType(; context = kc.ctx)
+        if (out == index || IR.type(source) == index) &&
+                fn in (Base.sext_int, Base.zext_int, Base.trunc_int)
+            builder = fn === Base.zext_int ? arith.index_castui : arith.index_cast
+        end
+        op = builder(source; out, location = loc(kc.ctx))
         push!(block, op)
         kc.values[ssa] = IR.result(op, 1)
         return nothing
     end
 
     entry = get(ARITH_OPS, fn, nothing)
-    entry === nothing && error("IRON: no lowering registered for $fn")
+    entry === nothing && return emit_nested_call!(kc, block, jblock, inst, fn, ops)
     builder, predicate = entry
 
     # Arithmetic is pure, so an unused result means the whole op is dead. These do
@@ -349,6 +276,30 @@ function emit_call!(kc::KernelContext, block::IR.Block, jblock, inst)
     return nothing
 end
 
+# A call the optimizer left out of line: a Julia function of the kernel's own,
+# such as a micro-kernel called from a core program. It is compiled the way the
+# kernel itself is and emitted in place, so the core stays one function. Only
+# methods are accepted (a builtin or intrinsic reaching here has no lowering), and
+# like a kernel the callee communicates through its tiles and returns `nothing`.
+function emit_nested_call!(kc::KernelContext, block::IR.Block, jblock, inst, fn, ops)
+    (fn isa Core.Builtin || fn isa Core.IntrinsicFunction) &&
+        error("IRON: no lowering registered for $fn")
+    types = Any[CC.widenconst(IRStructurizer.value_type(jblock, o)) for o in ops]
+    hasmethod(fn, Tuple{types...}) || error("IRON: no lowering registered for $fn")
+    # The inferred type of an unused call result is not kept precise in optimized
+    # IR, so the callee's return type is checked by `compile_kernel!` itself; here
+    # it is enough that nothing reads the result.
+    haskey(kc.used, IRStructurizer.SSAValue(inst[:ssa_idx])) && error(
+        "IRON: no lowering registered for $fn, and it cannot be compiled as a nested \
+        call because its result is used"
+    )
+    values = IR.Value[
+        lookup!(kc, block, o) for (o, T) in zip(ops, types) if !Base.issingletontype(T)
+    ]
+    compile_kernel!(kc.ctx, block, fn, Tuple{types...}, values)
+    return nothing
+end
+
 function emit_block!(kc::KernelContext, block::IR.Block, jblock)
     for inst in IRStructurizer.instructions(jblock)
         stmt = inst[:stmt]
@@ -358,6 +309,10 @@ function emit_block!(kc::KernelContext, block::IR.Block, jblock)
             emit_if!(kc, block, stmt, inst)
         elseif IRStructurizer.iscall(inst)
             emit_call!(kc, block, jblock, inst)
+        elseif stmt isa GlobalRef
+            # A global read that inference could not fold: one that is not constant.
+            ssa = IRStructurizer.SSAValue(inst[:ssa_idx])
+            haskey(kc.used, ssa) && (kc.values[ssa] = lookup!(kc, block, stmt))
         end
     end
     return nothing
@@ -446,7 +401,11 @@ end
 
 Compile Julia function `f`, called with `argtypes`, and emit its body into `block`.
 `args` are the MLIR values bound to `f`'s parameters, so the kernel is inlined at
-the point of use rather than emitted as a separate function.
+the point of use rather than emitted as a separate function. Parameters of
+singleton type (FIFO handles, `Val`s) are compile-time only and take no value.
+
+A call to another Julia function that the optimizer did not inline is compiled the
+same way and emitted in place.
 
 Only kernels returning `nothing` are supported: a kernel communicates through the
 tiles it writes.
@@ -459,6 +418,14 @@ function compile_kernel!(
         ctx::IR.Context, block::IR.Block, @nospecialize(f), @nospecialize(argtypes),
         args::Vector{IR.Value},
     )
+    # IRStructurizer cannot structurize a generated function directly, only its
+    # body once it has been inlined into an ordinary caller.
+    for m in methods(f, argtypes)
+        isdefined(m, :generator) && error(
+            "IRON: $f is a generated function and can only be compiled inlined into \
+            its caller; add `Expr(:meta, :inline)` to the code it returns"
+        )
+    end
     results = IRStructurizer.code_structured(f, argtypes; interp = IRONInterpreter())
     length(results) == 1 ||
         error("IRON: expected exactly one method of $f for $argtypes, found $(length(results))")
@@ -468,8 +435,15 @@ function compile_kernel!(
 
     entry = first(eachblock(sci))
     kc = KernelContext(ctx, IRStructurizer.uses(entry))
-    # Parameters are referenced as Core.Argument(i+1); Argument(1) is #self#.
-    for (i, arg) in enumerate(args)
+    # Parameters are referenced as Core.Argument(i+1); Argument(1) is #self#. A
+    # parameter of singleton type (a FIFO handle, a `Val`) is compile-time
+    # information only: it has no MLIR value and takes none from `args`.
+    bound = [i for (i, T) in enumerate(argtypes.parameters) if !Base.issingletontype(T)]
+    length(bound) == length(args) || error(
+        "IRON: $f takes $(length(bound)) run-time arguments for $argtypes, but \
+        $(length(args)) MLIR values were supplied"
+    )
+    for (i, arg) in zip(bound, args)
         kc.values[Core.Argument(i + 1)] = arg
     end
     emit_block!(kc, block, entry)
