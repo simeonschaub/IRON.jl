@@ -94,11 +94,3 @@ The `!aie.objectfifo<memref<...>>` type for a FIFO carrying this tile.
 """
 objectfifo_type(ctx::IR.Context, T::Type{<:Tile}) =
     opaque_type("!aie.objectfifo<$(memref_type(ctx, T))>"; context = ctx)
-
-"""
-    objectfifo_subview_type(ctx, ::Type{<:Tile}) -> IR.Type
-
-The `!aie.objectfifosubview<memref<...>>` type produced by acquiring from a FIFO.
-"""
-objectfifo_subview_type(ctx::IR.Context, T::Type{<:Tile}) =
-    opaque_type("!aie.objectfifosubview<$(memref_type(ctx, T))>"; context = ctx)

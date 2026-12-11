@@ -63,21 +63,7 @@ IRON.run!(compiled, a, b)
 Array(b) == Int32.(1:1024)           # copy the result back to the host
 ```
 
-`compile` takes a `flags` keyword passed straight through to `aiecc`. One is
-worth knowing about before it costs you a day:
-
-```julia
-compiled = IRON.compile(program; flags = ["--alloc-scheme=basic-sequential"])
-```
-
-Buffer allocation defaults to bank-aware, falling back to basic-sequential only
-when bank-aware *reports* failure. For a design with several object FIFOs on one
-core it does not report failure -- it produces an allocation whose buffers
-overlap, and the design runs, and returns an output tile holding an input's
-bytes. Every matrix multiply under `programming_examples/` passes this flag, as
-does `examples/matmul.jl`. If a design compiles and runs but returns data that
-looks like one of its inputs, try this first; `examples/diagnose.jl` runs the
-same matmul with and without it.
+`compile` takes a `flags` keyword passed straight through to `aiecc`.
 
 ## How kernels are compiled
 
@@ -122,7 +108,7 @@ the gap is wide enough to be worth stating. `_MM_COMBOS` in
 multiplies -- `(i8,i8) (i8,i16) (i8,i32) (i16,i16) (i16,i32) (bf16,bf16)
 (bf16,f32)` -- and f32 appears only as an accumulator, never as an operand.
 
-Measured on an NPU2, with `examples/diagnose.jl`:
+Measured on an NPU2:
 
 | kernel | result |
 |---|---|
