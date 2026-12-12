@@ -52,8 +52,8 @@ applies it to a tile of the product: `Tree` is the expression, built from
 The functions in the tree are called with [`Vec`](@ref)s of 16 lanes in place of
 scalars, so they have to be written generically: `relu(x) = max(x, zero(x))`
 works, a method restricted to `Real` does not. What a `Vec` supports is what the
-vector unit does: `+`, `-`, `max`, `min` and conversion between `Float32` and
-`BFloat16`; there is no multiply or divide of `Float32` lanes. For a product of
+vector unit does: `+`, `-`, `max`, `min`, `exp` and conversion between `Float32`
+and `BFloat16`; there is no multiply or divide of `Float32` lanes. For a product of
 `Int8` matrices the lanes are `Int32`, with `+`, `-`, `max`, `min` and `<<`, and
 [`shift_round_saturate`](@ref) as the outermost function makes the result `Int8`.
 """
@@ -141,7 +141,8 @@ function node_type(::Type{Apply{F, A}}, S, T) where {F, A}
         vectors, here ($(join(args, ", "))), for which it " *
             (R === Union{} ? "has no method or always throws" : "returns a $R") *
             ". Fused functions are generic Julia functions made of what a `Vec` \
-        supports: `+`, `-`, `max`, `min` and conversions between Float32 and BFloat16"
+        supports: `+`, `-`, `max`, `min`, `exp` and conversions between Float32 and \
+        BFloat16"
     )
     return R
 end

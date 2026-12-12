@@ -442,6 +442,16 @@ instead of allocating them, which would add 0.3 ms at batch 1024 of the small
 network and 1.3 ms at 4096. What a fused function returns is always a new array.
 The softmax adds 0.05 and 0.3 ms.
 
+`exp` is one of the functions that can be fused: the cores compute it from
+products of `BFloat16` to a relative 1e-5, for arguments between -87 and 88. With
+it the exponentials of a softmax come out of the launch,
+`e = Array(exp.(W3 * h2 .+ b3)); p = e ./ sum(e; dims = 1)`, at no measurable
+cost to it. For the ten outputs of this network that saves little, nothing
+measurable at batch 1024 and 0.3 ms of 7.9 at 4096, and gives up the guard
+against large logits that `softmax` has by subtracting the largest first. It
+pays where the result is large: `exp` of a 1024 x 1024 product adds 0.15 ms to
+its 0.5 ms launch and takes the host 1.2 ms on 8 threads.
+
 The same works on `Int8` matrices, whose products the cores accumulate in
 `Int32`. A fused function there computes on `Int32`, with an `Int32` vector as
 the bias, and `shift_round_saturate` around it scales the result back to `Int8`

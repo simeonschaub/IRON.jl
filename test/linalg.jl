@@ -228,7 +228,7 @@ end
     @test_throws "captures" (y = 2.0f0; IRON.fuse(lazy(x -> x + y, p)))
     @test_throws "cannot fuse" IRON.fuse(lazy(+, p, zeros(Float32, 64)))
     # A function a core cannot run is rejected when the expression is evaluated.
-    @test_throws "`exp` cannot be fused" IRON.fuse(lazy(exp, p))
+    @test_throws "`sin` cannot be fused" IRON.fuse(lazy(sin, p))
     @test_throws "`*` cannot be fused" IRON.fuse(lazy(*, p, 2.0f0))
     # Without a product there is nothing to fuse into, and no loop on the host.
     @test_throws "only fused into a matrix product" relu.(bias)
@@ -364,6 +364,23 @@ end
     @test_throws "without gaps" matmul_program(BFloat16, [stage(; c = 5)])
     @test_throws "bytes of a core's" matmul_program(BFloat16, [stage(; tilerows = 64)]; m = 128)
     @test_throws "at least one" matmul_program(BFloat16, MatMulStage[])
+end
+
+@testset "fused exp" begin
+    # `exp` of a product is computed by the cores: clamped to the range in which
+    # it is finite, then products of BFloat16 limbs and a shift onto the exponent.
+    a, b = host_array(BFloat16, 64, 64), host_array(BFloat16, 64, 256)
+    fused, _, _ = fuse(Broadcast.broadcasted(exp, MatMul(a, b)))
+    @test fused === Fused{Apply{typeof(exp), Tuple{Product}}, 0}()
+    @test node_type(typeof(fused).parameters[1], Float32, BFloat16) === Vec{16, Float32}
+    @test IRON.EXP_RANGE == (-87.0f0, 88.0f0)
+    @test isfinite(exp(IRON.EXP_RANGE[2])) && !issubnormal(exp(IRON.EXP_RANGE[1]))
+    mlir = generate_mlir(matmul_program(BFloat16, 512, 64, 256; fused, out = Float32))
+    @test !occursin("math.exp", mlir)
+    @test occursin(r"arith\.shli .*vector<16xi32>", mlir)
+    @test occursin("dense<0x4B400000>", mlir) && occursin("dense<0.693124175>", mlir)
+    # 5 products for x * log2(e), 1 + 3 * 3 for the polynomial, in each core.
+    @test count("vector.fma", mlir) >= 32 * 15
 end
 
 @testset "@fuse outside functions" begin

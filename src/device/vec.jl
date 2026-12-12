@@ -308,3 +308,71 @@ for (op, other) in ((:max, :min), (:min, :max))
         return vreinterpret(Vec{N, Float32}, $op(pa, pb)) - vreinterpret(Vec{N, Float32}, $other(na, nb))
     end
 end
+
+# --- exp ---------------------------------------------------------------------------
+# The vector unit multiplies `BFloat16` lanes into `Float32`, and has no product
+# of two `Float32` vectors. A `Float32` factor is therefore taken in two
+# `BFloat16` limbs, a rounded value and what the rounding left, whose products
+# with the limbs of the other factor add up to the product in `Float32`.
+
+# `a * b + acc` for `BFloat16` lanes, in `Float32`.
+@inline bf16_muladd(a::Vec{N, Core.BFloat16}, b::Vec{N, Core.BFloat16}, acc::Vec{N, Float32}) where {N} =
+    muladd(Vec{N, Float32}(a), Vec{N, Float32}(b), acc)
+
+# The two limbs of `x`.
+@inline function bf16_limbs(x::Vec{N, Float32}) where {N}
+    high = Vec{N, Core.BFloat16}(x)
+    return high, Vec{N, Core.BFloat16}(x - Vec{N, Float32}(high))
+end
+
+# The constant with the bits `u` in every lane, made from a `Float32` vector so
+# that it is a `BFloat16` operand of a multiply like any other.
+@inline bf16_constant(x::Vec{N, Float32}, u::UInt16) where {N} =
+    Vec{N, Core.BFloat16}(zero(x) + reinterpret(Float32, UInt32(u) << 16))
+
+# The limits of `exp` on `Float32` lanes, between which its result is finite and
+# not subnormal.
+const EXP_RANGE = (-87.0f0, 88.0f0)
+
+# One step of Horner's rule: `p * f + c`, with `p` and `f` in limbs.
+@inline function exp_step(p::Vec{N, Float32}, fhigh, flow, c::Vec{N, Float32}) where {N}
+    phigh, plow = bf16_limbs(p)
+    return bf16_muladd(plow, fhigh, bf16_muladd(phigh, flow, bf16_muladd(phigh, fhigh, c)))
+end
+
+"""
+    exp(x::Vec{N,Float32}) -> Vec{N,Float32}
+
+The exponential of each lane, within a relative 1.1e-5 of its value (2e-6
+typically) for `x` in [$(EXP_RANGE[1]), $(EXP_RANGE[2])]. `x` outside that range is taken as the
+nearest limit, so the result is finite and never zero, and a NaN gives an
+unspecified number.
+
+It is `2^k * p(f)` with `k` the nearest integer to `x * log2(e)` and `p` a
+polynomial for `2^f` on `|f| <= 1/2`: the scheme of MLIR-AIE's `exp2_bf16.h`,
+with every product made of `BFloat16` limbs. `k` comes from adding
+`1.5 * 2^23`, which rounds a `Float32` to an integer and leaves that integer in
+its low bits, where a shift moves it onto the exponent of `p(f)`.
+"""
+@inline function Base.exp(x::Vec{N, Float32}) where {N}
+    none = zero(x)
+    x = min(max(x, EXP_RANGE[1]), EXP_RANGE[2])
+    # x * log2(e), with log2(e) in three limbs.
+    high, low = bf16_limbs(x)
+    e1, e2, e3 = bf16_constant(x, 0x3fb9), bf16_constant(x, 0xbb2c), bf16_constant(x, 0x36ec)
+    y = bf16_muladd(high, e3, none)
+    y = bf16_muladd(low, e2, y)
+    y = bf16_muladd(high, e2, y)
+    y = bf16_muladd(low, e1, y)
+    y = bf16_muladd(high, e1, y)
+    rounded = y + 12582912.0f0
+    k = Vec{N, Core.BFloat16}(rounded - 12582912.0f0)
+    fhigh, flow = bf16_limbs(y - Vec{N, Float32}(k))
+    # Horner's rule; the leading coefficient is a `BFloat16`.
+    p = bf16_muladd(fhigh, bf16_constant(x, 0x3c1d), none + 0.0559063815f0)
+    p = exp_step(p, fhigh, flow, none + 0.240241051f0)
+    p = exp_step(p, fhigh, flow, none + 0.693124175f0)
+    p = exp_step(p, fhigh, flow, none + 1.0f0)
+    bits = vreinterpret(Vec{N, Int32}, p) + (vreinterpret(Vec{N, Int32}, rounded) << 23)
+    return vreinterpret(Vec{N, Float32}, bits)
+end
