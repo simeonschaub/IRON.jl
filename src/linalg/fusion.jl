@@ -448,6 +448,23 @@ is_opaque(ex) = is_definition(ex) || (
         ex.head in (:do, :generator, :comprehension, :typed_comprehension, :macrocall, :quote)
 )
 
+# Whether `ex` is an assignment to variables, plain (`=`) or updating (`+=`), and
+# not a broadcast one (`.=`) or a definition.
+function is_assignment(ex)
+    (ex isa Expr && length(ex.args) == 2 && !is_definition(ex)) || return false
+    name = string(ex.head)
+    return ex.head === :(=) ||
+        (endswith(name, "=") && !isdotted(ex.head) && !(ex.head in (:kw, :(==), :(===), :<=, :>=, :!=, :(!==))))
+end
+
+# The variables an assignment to `lhs` assigns: none for `a[i] = x` or `a.f = x`.
+assigned_variables(lhs::Symbol) = Symbol[lhs]
+function assigned_variables(lhs)
+    Meta.isexpr(lhs, :(::), 2) && return assigned_variables(lhs.args[1])
+    Meta.isexpr(lhs, :tuple) || return Symbol[]
+    return reduce(vcat, map(assigned_variables, lhs.args); init = Symbol[])
+end
+
 # Whether the value of `ex` is a broadcast expression.
 is_broadcast(ex) = (Meta.isexpr(ex, :., 2) && Meta.isexpr(ex.args[2], :tuple)) ||
     (Meta.isexpr(ex, :call) && ex.args[1] isa Symbol && isdotted(ex.args[1]))
@@ -515,13 +532,78 @@ function pool_intermediates(ex, names)
     return Expr(ex.head, args...)
 end
 
-# What `@fuse` evaluates for `body`. The intermediate results are variables of the
-# function this is evaluated in, whatever variables there are around it, so that
-# nothing else can reach their arrays.
-function fused_body(body)
-    names = intermediates(body)
+# What `@fuse` evaluates for `body`, of which the variables `kept` are needed
+# afterwards. The intermediate results are variables of the function this is
+# evaluated in, whatever variables there are around it, so that nothing else can
+# reach their arrays.
+function fused_body(body, kept = Symbol[])
+    names = setdiff(intermediates(body), kept)
     fused = pool_intermediates(fuse_products(body, false), names)
     return isempty(names) ? fused : Expr(:block, Expr(:local, names...), fused)
+end
+
+# Reject what an expression evaluated in a function of its own would do
+# differently from the expression where it stands: return from the enclosing
+# function, and assign variables other than `exported` that the code after it
+# may be meant to see. A loop, a `let` and a `try` are left alone: what they
+# assign is their own, or a variable around the expression that the function
+# shares.
+function check_expression(ex, exported)
+    (ex isa Expr && !is_opaque(ex)) || return nothing
+    ex.head === :return && error(
+        "@fuse: `return` in a fused expression would not return from the function \
+        the expression is in. Apply `@fuse` to the function definition instead"
+    )
+    if is_assignment(ex)
+        hidden = setdiff(assigned_variables(ex.args[1]), exported)
+        isempty(hidden) || error(
+            "@fuse: the assignment to `$(first(hidden))` is nested in the fused \
+            expression, which is evaluated in a function of its own, so the variable \
+            would not be assigned after it. Make the assignment a statement of a \
+            `begin` block that `@fuse` is applied to, or apply `@fuse` to a function \
+            definition"
+        )
+    end
+    ex.head in (:for, :while, :let, :try) || foreach(arg -> check_expression(arg, exported), ex.args)
+    return nothing
+end
+
+# What a variable of a fused block that has no value before the block is passed
+# into the block's function as.
+struct Unassigned end
+
+# A `begin` block as `@fuse` evaluates it. The variables that its statements
+# assign go into the function it is evaluated in as arguments, with the values
+# they have, and come out of it next to the block's value.
+function fused_block(block)
+    statements = filter(arg -> !(arg isa LineNumberNode), block.args)
+    exported = unique(
+        reduce(
+            vcat, [assigned_variables(st.args[1]) for st in statements if is_assignment(st)];
+            init = Symbol[],
+        )
+    )
+    check_expression(block, exported)
+    isempty(exported) && return :($fusing(() -> $(fused_body(block))))
+    value = gensym(:value)
+    inner = Expr(
+        :->, Expr(:tuple, exported...),
+        Expr(:block, :($value = $(fused_body(block, exported))), Expr(:tuple, value, exported...)),
+    )
+    inputs = [
+        Expr(:if, Expr(:macrocall, Symbol("@isdefined"), LineNumberNode(0), v), v, Unassigned())
+            for v in exported
+    ]
+    # An assignment evaluates to its right-hand side, whose first element is the
+    # block's value.
+    return :($first($(Expr(:(=), Expr(:tuple, :_, exported...), :($fusing($inner, $(inputs...)))))))
+end
+
+# An expression that is not a definition as `@fuse` evaluates it.
+function fused_expression(ex)
+    Meta.isexpr(ex, :block) && return fused_block(ex)
+    check_expression(ex, Symbol[])
+    return :($fusing(() -> $(fused_body(ex))))
 end
 
 """
@@ -529,7 +611,7 @@ end
 
 Fuse the elementwise functions in `expr` into the matrix products they are
 applied to, and the products into as few launches as possible. `expr` is a
-function definition, an assignment or any other expression, and
+function definition, an assignment, a `begin` block or any other expression, and
 means what it means without the macro. Three things change in how it is computed:
 
 - A product `A * B` of [`NPUArray`](@ref) matrices written as an operand of a
@@ -573,18 +655,30 @@ or assigning into an array of another element type narrows the product in the
 cores as well. Operands of a broadcast that are products of other things than
 `NPUArray`s are left as they are.
 
-The expression is evaluated in a function of its own, so variables it introduces
-are local to it, except for the left-hand side of an assignment that `@fuse` is
-applied to.
+The expression is evaluated in a function of its own, which is what lets its
+products be collected whatever happens in it. For a function definition that is
+the body. Elsewhere, in a function as at top level, it shows in which variables
+are assigned afterwards:
+
+- `@fuse x = expr` assigns `x` where the macro stands, and so does `@fuse x .= expr`
+  store into the array `x`.
+- `@fuse begin ... end`, and a `begin` block on the right-hand side of an
+  assignment, assign the variables that the statements of the block assign
+  (`h = ...`, `a, b = ...`, `n += 1`), which have their values from before the
+  block in it.
+- An assignment anywhere else in the expression, such as in a branch of an `if`,
+  and a `return` are errors when the macro is expanded: the variable would not be
+  assigned afterwards, and the `return` would not leave the enclosing function.
 """
 macro fuse(ex)
-    fused(body) = :($fusing(() -> $(fused_body(body))))
     if is_definition(ex)
-        return esc(Expr(ex.head, ex.args[1], fused(ex.args[2])))
+        return esc(Expr(ex.head, ex.args[1], :($fusing(() -> $(fused_body(ex.args[2]))))))
     elseif Meta.isexpr(ex, :(=), 2)
-        return esc(Expr(:(=), ex.args[1], fused(ex.args[2])))
+        return esc(Expr(:(=), ex.args[1], fused_expression(ex.args[2])))
+    elseif is_assignment(ex)
+        return esc(fused_block(Expr(:block, ex)))
     end
-    return esc(fused(ex))
+    return esc(fused_expression(ex))
 end
 
 # --- broadcasting -----------------------------------------------------------------

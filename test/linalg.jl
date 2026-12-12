@@ -162,14 +162,18 @@ end
     end
     @test count_pooled(expanded) == 2
     @test count_pooled(@macroexpand @fuse h = BFloat16.(relu.(W * x))) == 0
-    # They do not replace variables around the expression.
+    # They are variables of the fused function alone, even where the code
+    # around it has one of the same name.
     a, b = rand(Float32, 4, 4), rand(Float32, 4, 4)
-    h = nothing
-    c = @fuse begin
-        h = relu.(a * b)
-        a * h
+    function shadowed()
+        h = nothing
+        @fuse inner() = begin
+            h = relu.(a * b)
+            a * h
+        end
+        return h, inner()
     end
-    @test h === nothing && c == a * relu.(a * b)
+    @test shadowed() == (nothing, a * relu.(a * b))
 
     # The arrays go back to the pool when the expression ends, unless something
     # else has seen them.
@@ -360,6 +364,94 @@ end
     @test_throws "without gaps" matmul_program(BFloat16, [stage(; c = 5)])
     @test_throws "bytes of a core's" matmul_program(BFloat16, [stage(; tilerows = 64)]; m = 128)
     @test_throws "at least one" matmul_program(BFloat16, MatMulStage[])
+end
+
+@testset "@fuse outside functions" begin
+    # At top level, as in the REPL: globals, and what is assigned afterwards.
+    m = Module()
+    Core.eval(
+        m, quote
+            using IRON
+            relu(x) = max(x, zero(x))
+            a, b, e = rand(Float32, 4, 3), rand(Float32, 3, 5), rand(Float32, 4)
+            c = zeros(Float32, 4, 5)
+            n = 1
+        end
+    )
+    a, b, e = m.a, m.b, m.e
+    top(code) = include_string(m, code)
+    @test top("@fuse relu.(a * b .+ e)") == relu.(a * b .+ e)
+    @test top("@fuse d = relu.(a * b .+ e)") == relu.(a * b .+ e)
+    @test m.d == relu.(a * b .+ e)
+    @test top("@fuse c .= relu.(a * b .- e)") === m.c
+    @test m.c == relu.(a * b .- e)
+    @test top("@fuse p, q = a * b .+ 1, 2") == (a * b .+ 1, 2)
+    @test m.p == a * b .+ 1 && m.q == 2
+    @test top("@fuse n += size(a * b .+ e, 1)") == 5 && m.n == 5
+    # A block assigns what its statements assign, and has the globals' values.
+    value = top(
+        """
+        @fuse begin
+            h = relu.(a * b)
+            g, k = h .+ 1, n
+            n += 1
+            c .= h .- e
+            h .* 2
+        end
+        """
+    )
+    @test value == relu.(a * b) .* 2
+    @test m.h == relu.(a * b) && m.g == m.h .+ 1 && m.k == 5 && m.n == 6
+    @test m.c == m.h .- e
+    @test top("@fuse y = begin\n t = a * b\n relu.(t .- e)\n end") == relu.(a * b .- e)
+    @test m.t == a * b && m.y == relu.(a * b .- e)
+    # A variable of a loop in the expression stays the loop's.
+    @test top("@fuse sum([sum(relu.(a * b .+ i)) for i in 1:2])") ≈ sum(relu.(a * b .+ 1)) + sum(relu.(a * b .+ 2))
+    @test !isdefined(m, :i)
+
+    # In a function the same holds for its local variables.
+    function locals(a, b, e)
+        n = 1
+        @fuse begin
+            h = relu.(a * b)
+            n += 1
+        end
+        @fuse out = h .+ e
+        @fuse out .= out .* n
+        return out
+    end
+    @test locals(a, b, e) == (relu.(a * b) .+ e) .* 2
+
+    # What a function of its own cannot do is an error when the macro is expanded.
+    expand(ex) = macroexpand(m, ex)
+    @test_throws "nested in the fused expression" expand(
+        :(
+            @fuse if n > 0
+                h = relu.(a * b)
+            end
+        )
+    )
+    @test_throws "nested in the fused expression" expand(:(@fuse relu.((t = a * b) .+ e)))
+    @test_throws "nested in the fused expression" expand(
+        :(
+            @fuse begin
+                h = (t = a * b) .+ e
+            end
+        )
+    )
+    @test_throws "would not return" expand(
+        :(
+            @fuse begin
+                h = relu.(a * b)
+                return h
+            end
+        )
+    )
+    @test_throws "would not return" expand(:(@fuse n > 0 && return a * b))
+    # Keyword arguments, comparisons and definitions are not assignments.
+    @test expand(:(@fuse sum(a * b .+ e; dims = 1))) isa Expr
+    @test expand(:(@fuse (a * b .+ e) == c)) isa Expr
+    @test expand(:(@fuse f(x) = (h = relu.(a * x); return h))) isa Expr
 end
 
 # Defined at top level, to be defined again in the test.
