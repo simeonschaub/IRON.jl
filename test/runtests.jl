@@ -316,6 +316,37 @@ end
         end
     end
 
+    @testset "external tools" begin
+        mktempdir() do dir
+            log = joinpath(dir, "tool.log")
+            # A failure reports the command line and the output, and nothing of
+            # the environment the command carries.
+            failing = addenv(`sh -c 'echo first; echo oops >&2; exit 3'`, "IRON_TEST_SECRET" => "hunter2")
+            message = try
+                IRON.run_tool(failing, log)
+                ""
+            catch err
+                sprint(showerror, err)
+            end
+            @test occursin("sh -c", message) && occursin("exit status 3", message)
+            @test occursin("first\noops", message) && occursin(log, message)
+            @test !occursin("hunter2", message) && !occursin("IRON_TEST_SECRET", message)
+            @test !occursin("setenv", message)
+            @test read(log, String) == "first\noops\n"
+            # Only the end of a long output is shown.
+            noisy = `sh -c 'seq 1 100; exit 1'`
+            message = try
+                IRON.run_tool(noisy, log)
+                ""
+            catch err
+                sprint(showerror, err)
+            end
+            @test occursin("last 40 lines", message)
+            @test occursin("\n61\n", message) && !occursin("\n60\n", message)
+            @test IRON.run_tool(`true`, log) === nothing
+        end
+    end
+
     @testset "NPUArray host array" begin
         # Built over a plain host array with no device buffer behind it: this exercises
         # the Julia-side array interface and the Adapt mapping without an NPU, and
