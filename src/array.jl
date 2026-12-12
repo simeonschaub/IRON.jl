@@ -102,7 +102,20 @@ function Base.Array(a::NPUArray)
 end
 Base.collect(a::NPUArray) = Array(a)
 
+# Whole-buffer copies between a host array and an NPU one, with the sync each
+# direction needs and no intermediate array.
+function Base.copyto!(dst::Array, src::NPUArray)
+    _bo_sync_from_device(src.bo)
+    copyto!(dst, src.data)
+    return dst
+end
 Base.copyto!(dst::AbstractArray, src::NPUArray) = copyto!(dst, Array(src))
+
+function Base.copyto!(dst::NPUArray, src::Array)
+    copyto!(dst.data, src)
+    _bo_sync_to_device(dst.bo)
+    return dst
+end
 
 # Displaying follows the GPUArrays convention: copy to the host once and let Base
 # render that, rather than scalar-indexing the device buffer element by element.

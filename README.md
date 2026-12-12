@@ -65,6 +65,11 @@ Array(b) == Int32.(1:1024)           # copy the result back to the host
 
 `compile` takes a `flags` keyword passed straight through to `aiecc`.
 
+A compiled design is kept in Julia's on-disk object cache, keyed on its MLIR, the
+flags and the toolchain artifacts, so compiling the same design again, in this
+session or a later one, does not run `aiecc`. Pass `cache = false` to compile
+regardless.
+
 ## How kernels are compiled
 
 `Tile{T,Dims}` is an empty marker type standing for a `memref<...>`. It is never
@@ -216,6 +221,121 @@ package extensions in `ext/`. Add an element type by overloading `mlir_eltype`,
 and `bitwidth` too if it is sub-byte. Formats MLIR 18 lacks (the FNUZ variants,
 `Float8_E8M0FNU`, `Float6_*`, `Float4_*`) raise an unsupported-type error rather
 than being mapped onto a neighbouring format.
+
+## Designs that use the whole array
+
+A design is not limited to one core. The pieces compose the way the hardware
+does:
+
+```julia
+# Several workers, each on its own compute tile (optionally a specific one).
+start!(rt, Worker(kernel, [consumer(a), consumer(b), producer(c)]; tile = (0, 2)))
+
+# A FIFO consumed by several workers is broadcast to all of them. A FIFO from one
+# worker to another connects the two cores directly.
+
+# A link relays FIFOs through a memory tile: forward one, split one into several,
+# or join several into one.
+link!(rt, a_in => a)
+link!(rt, [c1, c2, c3, c4] => c_out)
+
+# DMAs re-lay data as they move it. A pattern is the strided view of the buffer to
+# stream, written with `view`, `reshape` and `PermutedDimsArray`; IRON turns it
+# into buffer descriptor dimensions and rejects what the hardware cannot do.
+ObjectFifo{Tile{Int8, Tuple{8, k, m ÷ 8}}}("a";                    # on a FIFO
+    to_stream = x -> PermutedDimsArray(reshape(x, 8, m ÷ 8, k), (1, 3, 2)))
+t = fill!(A -> view(A, rows, :), rt, producer(a_in), 1; repeat = 4)   # on the host
+
+# A long sequence is paced explicitly: a DMA channel queues four transfers.
+u = fill!(rt, producer(b_in), 2; wait = true)
+await!(rt, u)       # block until it has gone through
+free!(rt, t)        # release a finished transfer's buffer descriptor
+```
+
+A worker normally acquires one tile per FIFO, runs its kernel and releases them.
+With `manual = true` the function is the core's whole program and does that
+itself, which is how one tile is held while several of another go by:
+
+```julia
+function accumulate(a, b, c, ::Val{KT}) where {KT}
+    ct = acquire!(c)
+    for _ in 1:KT
+        matmul_tile!(acquire!(a), acquire!(b), ct)
+        release!(a); release!(b)
+    end
+    release!(c)
+    return nothing
+end
+Worker(accumulate, [consumer(a), consumer(b), producer(c)], Val(16); manual = true)
+```
+
+`Mat{R,C,T}` is a small matrix in a vector register, and `vmatmul(a, b, acc)`
+is `acc + a * b`, which lowers through `vector.contract` to the vector unit's
+matrix multiply-accumulate. On AIE2p an 8x8 by 8x8 `Int8` product into 8x8 `Int32`
+is one instruction.
+
+`transpose` of a `Mat{8,8,Int8}` is one shuffle instruction, for operands that
+are stored row by row.
+
+`max` and `min` work lane-wise on `Vec`s, and `vwindow(a, b, r)` takes `N` lanes
+starting at lane `r` of `a` followed by `b`, which is how a kernel reads a vector
+that does not start on a register boundary.
+
+A memory tile can also change the size of what it relays. A FIFO with a `consumer`
+tile type carries large objects, which the host fills in long contiguous runs, and
+hands them to the cores a piece at a time; with `repeat` the memory tile sends each
+object several times, so the host sends once what many passes need. `link!` takes
+the column of the memory tile to use when the placement matters:
+
+```julia
+# A whole K x n band of B per object, held in the memory tile of column c and sent
+# `bands` times, 128 rows at a time, to cores that buffer two such tiles.
+b = ObjectFifo{Tile{Int8, Tuple{K, n}}}("b"; depth = 1, consumer_depth = 2,
+    repeat = bands, consumer = Tile{Int8, Tuple{8, n, 16}},
+    to_stream = x -> PermutedDimsArray(reshape(x, 8, K ÷ 8, n), (1, 3, 2)))
+link!(rt, b_in => b; col = c)
+```
+
+`examples/matmul_whole_array.jl` builds two matrix multiplies out of these on all
+32 cores of an NPU2. In the first, A is broadcast down the columns of the array, B
+along its rows, and each column's results are joined in its memory tile; the host
+buffers are the plain column-major matrices. The second is `Int8` only and takes
+the transpose of A (A stored row by row), so that both operands are read along K
+in long runs: the memory tiles re-tile them, each column's memory tile keeps its
+band of B for all bands of A, and the cores transpose the blocks of A back.
+
+Measured on an NPU2 (Ryzen AI "Strix") with mlir_aie_jll 1.5.0 and
+AIE_LLVM_Toolchain_jll 22.0.0, result compared for equality with the host's, time
+per launch excluding compilation:
+
+| operands -> result      | size   | launch  | with host copies | throughput (launch) |
+|-------------------------|--------|---------|------------------|---------------------|
+| `Int8 -> Int32`         | 1024^3 | 0.38 ms | 0.71 ms          | 5.7 TOP/s           |
+| `Int8 -> Int32`         | 2048^3 | 1.9 ms  | 3.5 ms           | 8.9 TOP/s           |
+| `Int8 -> Int32`         | 4096^3 | 12.2 ms | 16.5 ms          | 11.3 TOP/s          |
+| `Int8 -> Int32` from A' | 2048^3 | 1.0 ms  | 2.2 ms           | 16.6 TOP/s          |
+| `Int8 -> Int32` from A' | 4096^3 | 5.7 ms  | 10.0 ms          | 23.9 TOP/s          |
+| `BFloat16 -> Float32`   | 2048^3 | 18.8 ms | 20.4 ms          | 0.91 TFLOP/s        |
+| `BFloat16 -> Float32`   | 4096^3 | 147 ms  | 152 ms           | 0.94 TFLOP/s        |
+
+One multiply-add counts as two operations. The times from A' do not include
+forming A', which costs the host far more than the multiply if it only has A. The
+first `Int8` design is limited by how fast the host's DMAs read A in runs of 128
+bytes; the one from A' moves its data in about the time its kernel needs, which
+runs about 260 of the 512 multiply-adds a cycle that the instruction allows. The
+`BFloat16` design is limited by its kernel.
+
+The driver scales the NPU's clock between about 1 and 1.8 GHz, and the times of
+the faster designs follow it. The table was measured with the clock at 1.65 to
+1.8 GHz.
+
+Two things to know when writing such a design. A core's stack shares its 64 KiB
+with the FIFO buffers and nothing checks it: a kernel that keeps many vector
+registers live spills past the default 1 KiB and corrupts a buffer silently, so
+raise `stack_size` or shorten the unrolled code if results go wrong as a kernel
+grows. And a vector load or store must start on a multiple of the vector's size,
+because the hardware rounds the address down; IRON rejects a subscript it can see
+is misaligned.
 
 ## The aie dialect
 

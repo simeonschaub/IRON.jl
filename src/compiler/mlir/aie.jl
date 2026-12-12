@@ -61,35 +61,93 @@ function device_op(ctx, dev::AIEDevice, sym_name::AbstractString, body::IR.Regio
     )
 end
 
-# `aie.logical_tile`: an unplaced tile. The --aie-place-tiles pass assigns real
-# coordinates and rewrites these into `aie.tile`.
-function logical_tile_op(ctx, tile_type::TileType)
+# `aie.logical_tile`: a tile for the --aie-place-tiles pass to assign coordinates
+# to and rewrite into `aie.tile`. `col` and `row` constrain the placement when
+# given; with both the tile is fixed.
+function logical_tile_op(
+        ctx, tile_type::TileType;
+        col::Union{Nothing, Integer} = nothing, row::Union{Nothing, Integer} = nothing,
+    )
+    properties = Pair{String, IR.Attribute}["tile_type" => i32(Integer(tile_type), ctx)]
+    col === nothing || push!(properties, "col" => i32(col, ctx))
+    row === nothing || push!(properties, "row" => i32(row, ctx))
     return create_op(
         "aie.logical_tile", loc(ctx);
         results = [IR.IndexType(; context = ctx)],
-        properties = ["tile_type" => i32(Integer(tile_type), ctx)],
+        properties,
     )
 end
 
+# One `#aie<bd_dim_layout_array[...]>`: `(size, stride)` pairs, outermost dimension
+# first. Empty is a contiguous transfer.
+function bd_dim_layout(dims::AbstractVector{Tuple{Int, Int}})
+    return "[" * join(("<size = $s, stride = $t>" for (s, t) in dims), ", ") * "]"
+end
+
 # `aie.objectfifo`: a circular buffer from one producer tile to one or more
-# consumer tiles.
+# consumer tiles. `dims_to_stream` is the access pattern the producer's DMA reads
+# each object with, `dims_from_stream` the one every consumer's DMA writes it with;
+# both are in elements of the FIFO's type, like the dimensions of `aie.dma_bd`.
 function objectfifo_op(
         ctx, sym_name::AbstractString, producer::IR.Value, consumers::Vector{IR.Value},
-        elem_type::IR.Type, depth::Integer,
+        elem_type::IR.Type, depth::Integer;
+        dims_to_stream::Vector{Tuple{Int, Int}} = Tuple{Int, Int}[],
+        dims_from_stream::Vector{Tuple{Int, Int}} = Tuple{Int, Int}[],
+        consumer_type::Union{Nothing, IR.Type} = nothing,
+        consumer_depth::Integer = depth, repeat::Integer = 1,
     )
+    # `consumerElemType` makes the consumers receive each object as several
+    # smaller ones, and `repeat_count` makes the sender send each object that
+    # many times.
+    optional = Pair{String, IR.Attribute}[]
+    consumer_type === nothing || push!(optional, "consumerElemType" => IR.Attribute(consumer_type))
+    repeat == 1 || push!(optional, "repeat_count" => i32(repeat, ctx))
+    # A single depth applies to both ends; an array gives the producer's and then
+    # each consumer's.
+    elem_number = consumer_depth == depth ? i32(depth, ctx) : IR.Attribute(
+            IR.Attribute[i32(d, ctx) for d in (depth, fill(consumer_depth, length(consumers))...)];
+            context = ctx,
+        )
+    # One access pattern per consumer.
+    per_consumer = join(fill(bd_dim_layout(dims_from_stream), length(consumers)), ", ")
     return create_op(
         "aie.objectfifo", loc(ctx);
         operands = IR.Value[producer, consumers...],
         properties = [
+            optional...,
             "dimensionsFromStreamPerConsumer" =>
-                opaque_attr("#aie<bd_dim_layout_array_array[[]]>"; context = ctx),
-            "dimensionsToStream" => opaque_attr("#aie<bd_dim_layout_array[]>"; context = ctx),
+                opaque_attr("#aie<bd_dim_layout_array_array[$per_consumer]>"; context = ctx),
+            "dimensionsToStream" => opaque_attr(
+                "#aie<bd_dim_layout_array$(bd_dim_layout(dims_to_stream))>"; context = ctx
+            ),
             "disable_synchronization" => IR.Attribute(false; context = ctx),
-            "elemNumber" => i32(depth, ctx),
+            "elemNumber" => elem_number,
             "elemType" => IR.Attribute(elem_type),
             "plio" => IR.Attribute(false; context = ctx),
             "sym_name" => IR.Attribute(String(sym_name); context = ctx),
             "via_DMA" => IR.Attribute(false; context = ctx),
+        ],
+    )
+end
+
+# `aie.objectfifo.link`: relay object FIFOs through the tile they share, a memory
+# tile. One input and one output forward each object (to several tiles when the
+# output FIFO has several consumers); several outputs split each input object at
+# `dst_offsets`; several inputs are joined into each output object at
+# `src_offsets`. Offsets are in elements of the split or joined object.
+function objectfifo_link_op(
+        ctx, inputs::Vector{String}, outputs::Vector{String},
+        src_offsets::Vector{Int}, dst_offsets::Vector{Int},
+    )
+    symbols(names) = opaque_attr("[" * join(("@" * n for n in names), ", ") * "]"; context = ctx)
+    i64s(xs) = opaque_attr("[" * join(xs, ", ") * "]"; context = ctx)
+    return create_op(
+        "aie.objectfifo.link", loc(ctx);
+        properties = [
+            "fifoIns" => symbols(inputs),
+            "fifoOuts" => symbols(outputs),
+            "src_offsets" => i64s(src_offsets),
+            "dst_offsets" => i64s(dst_offsets),
         ],
     )
 end
@@ -145,15 +203,19 @@ function runtime_sequence_op(ctx, sym_name::AbstractString, body::IR.Region)
     )
 end
 
-# `aiex.dma_configure_task_for`: build a DMA task targeting an objectfifo.
+# `aiex.dma_configure_task_for`: build a DMA task targeting an objectfifo. The task
+# runs its buffer descriptor `repeat` times.
 function dma_configure_task_for_op(
-        ctx, alloc::AbstractString, body::IR.Region; issue_token::Bool = false,
+        ctx, alloc::AbstractString, body::IR.Region;
+        issue_token::Bool = false, repeat::Integer = 1,
     )
     properties = Pair{String, IR.Attribute}[
         "alloc" => IR.FlatSymbolRefAttribute(String(alloc); context = ctx),
     ]
     # `issue_token` is a unit-style flag: present means true, absent means false.
     issue_token && push!(properties, "issue_token" => IR.Attribute(true; context = ctx))
+    # The attribute counts the repetitions after the first.
+    repeat > 1 && push!(properties, "repeat_count" => i32(repeat - 1, ctx))
     return create_op(
         "aiex.dma_configure_task_for", loc(ctx);
         results = [IR.IndexType(; context = ctx)],

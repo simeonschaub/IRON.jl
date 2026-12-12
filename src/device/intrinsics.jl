@@ -1,3 +1,54 @@
+# Device intrinsics: the operations a kernel can name that have no Julia
+# implementation, only a lowering to MLIR.
+
+"""
+    @intrinsic f(args...)::R [where {...}]
+
+Declare `f` as a device intrinsic with the given signature and return type.
+
+The declaration is all inference needs: it defines a method that is never inlined,
+whose result type is `R` and whose call cannot be proven free of effects, so the
+call reaches the kernel compiler intact, in order, and exactly once. The lowering
+is a separate method of `emit_intrinsic!` for `typeof(f)`.
+
+An intrinsic is only meaningful inside a kernel: it has no implementation that
+ordinary Julia code could run.
+"""
+macro intrinsic(ex)
+    # Outside a `function` definition, `f(x)::R where {T}` parses as
+    # `f(x)::(R where {T})`, so the type parameters are taken off the return type.
+    (Meta.isexpr(ex, :(::), 2) && Meta.isexpr(ex.args[1], :call)) ||
+        error("@intrinsic expects `f(args...)::ReturnType [where {...}]`, got `$ex`")
+    call, R = ex.args
+    wheres = Any[]
+    while Meta.isexpr(R, :where)
+        prepend!(wheres, R.args[2:end])
+        R = R.args[1]
+    end
+    name = call.args[1]
+    head = isempty(wheres) ? call : Expr(:where, call, wheres...)
+    # `compilerbarrier` hides the value from inference, so the typeassert is what
+    # gives the call its type, and since it may throw the call is never removed.
+    body = Expr(:block, __source__, :(return Base.compilerbarrier(:type, nothing)::$R))
+    def = Expr(:macrocall, Symbol("@noinline"), __source__, Expr(:function, head, body))
+    return esc(
+        quote
+            Base.@__doc__ $def
+            # An intrinsic may be declared with several methods.
+            if !$(@__MODULE__).isintrinsic($name)
+                $(@__MODULE__).isintrinsic(::typeof($name)) = true
+            end
+        end
+    )
+end
+
+"""
+    isintrinsic(f) -> Bool
+
+Whether `f` was declared with [`@intrinsic`](@ref).
+"""
+isintrinsic(@nospecialize(f)) = false
+
 """
     convert_float(x, T) -> T
 
@@ -5,12 +56,9 @@ Convert `x` to floating-point type `T` in one hardware operation, lowering to
 `arith.extf` or `arith.truncf`.
 
 This is the intrinsic the FP8 conversion overlays route to, in place of the
-software conversion their packages provide. It is only meaningful inside a
-kernel: like tile indexing, the body exists to be inferred, not to run.
+software conversion their packages provide.
 """
-@noinline function convert_float(x, ::Type{T}) where {T}
-    return Base.inferencebarrier(zero(T))::T
-end
+@intrinsic convert_float(x, ::Type{T})::T where {T}
 
 """
     STANDARD_FLOATS
