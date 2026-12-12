@@ -187,7 +187,10 @@ end
     @test_throws "cannot fuse" IRON.fuse(lazy(+, p, zeros(Float32, 64)))
     # A function a core cannot run is rejected when the expression is evaluated.
     @test_throws "`sin` cannot be fused" IRON.fuse(lazy(sin, p))
-    @test_throws "`*` cannot be fused" IRON.fuse(lazy(*, p, 2.0f0))
+    @test_throws "`log` cannot be fused" IRON.fuse(lazy(log, p))
+    # Float32 lanes have a product and a quotient, made of BFloat16 multiplies.
+    @test IRON.fuse(lazy(*, p, 2.0f0))[1] === Fused{Apply{typeof(*), Tuple{Product, Literal{2.0f0}}}, 0}()
+    @test IRON.fuse(lazy(/, p, bias))[1] === Fused{Apply{typeof(/), Tuple{Product, Argument{1}}}, 1}()
     # Without a product there is nothing to fuse into, and no loop on the host.
     @test_throws "only fused into a matrix product" relu.(bias)
     @test_throws "only fused into a matrix product" bias .+ other
@@ -337,8 +340,57 @@ end
     @test !occursin("math.exp", mlir)
     @test occursin(r"arith\.shli .*vector<16xi32>", mlir)
     @test occursin("dense<0x4B400000>", mlir) && occursin("dense<0.693124175>", mlir)
-    # 5 products for x * log2(e), 1 + 3 * 3 for the polynomial, in each core.
-    @test count("vector.fma", mlir) >= 32 * 15
+    # 6 products for x * log2(e), 1 + 3 * 3 for the polynomial, in each core.
+    @test count("vector.fma", mlir) >= 32 * 16
+end
+
+# What a softmax is made of, on one column of 16 Float32: the largest lane and the
+# sum in every lane, a product and a reciprocal.
+function column_tile!(a::Tile{Float32, Tuple{16}}, o::Tile{Float32, Tuple{64}})
+    x = vload(Vec{16, Float32}, a, 1)
+    vstore!(IRON.reduce_lanes(max, IRON.keep_lanes(max, x, Val(10))), o, 1)
+    vstore!(IRON.reduce_lanes(+, IRON.keep_lanes(+, x, Val(16)), x), o, 17)
+    vstore!(x * x, o, 33)
+    vstore!(inv(x), o, 49)
+    return nothing
+end
+
+function reduce_tile!(a::Tile{Int32, Tuple{16}}, o::Tile{Int32, Tuple{2}})
+    v = vload(Vec{16, Int32}, a, 1)
+    o[1] = sum(v)
+    o[2] = maximum(v)
+    return nothing
+end
+
+@testset "products and reductions of Float32 lanes" begin
+    # Float32 lanes have no multiply, divide or compare: products are BFloat16
+    # multiply-accumulates, the reciprocal starts from the bits, the largest lane
+    # is found among integers, and a reduction is rotations of the vector.
+    fa, fo = ObjectFifo{Tile{Float32, Tuple{16}}}("a"), ObjectFifo{Tile{Float32, Tuple{64}}}("o")
+    rt = Runtime()
+    start!(rt, Worker(column_tile!, [consumer(fa), producer(fo)]))
+    fill!(rt, producer(fa), 1)
+    drain!(rt, consumer(fo), 2)
+    mlir = generate_mlir(Program(npu2, rt, [Tile{Float32, Tuple{16}}, Tile{Float32, Tuple{64}}]))
+    @test !occursin("arith.mulf", replace(mlir, r"[^\n]*vector<16xbf16>[^\n]*" => ""))
+    @test !occursin("arith.divf", mlir) && !occursin("arith.maximumf", mlir)
+    @test !occursin("vector.reduction", mlir)
+    # Rotations by 8, 4, 2 and 1 lanes for each reduction, and one that keeps 10.
+    @test count("aievec.shift", mlir) == 9
+    @test count(r"arith\.maxsi .*vector<16xi32>", mlir) >= 4
+    # 8 multiply-accumulates for a product, 3 + 8 + 4 for a reciprocal.
+    @test count("vector.fma", mlir) == 8 + 15
+    @test occursin("$(IRON.INVERSE_ESTIMATE)", mlir)
+
+    # `sum` and `maximum` of a vector as numbers are reductions.
+    fi, fr = ObjectFifo{Tile{Int32, Tuple{16}}}("a"), ObjectFifo{Tile{Int32, Tuple{2}}}("o")
+    rt = Runtime()
+    start!(rt, Worker(reduce_tile!, [consumer(fi), producer(fr)]))
+    fill!(rt, producer(fi), 1)
+    drain!(rt, consumer(fr), 2)
+    mlir = generate_mlir(Program(npu2, rt, [Tile{Int32, Tuple{16}}, Tile{Int32, Tuple{2}}]))
+    @test occursin(r"vector\.reduction.*kind<add>|vector\.reduction <add>", mlir)
+    @test occursin(r"vector\.reduction.*kind<maxsi>|vector\.reduction <maxsi>", mlir)
 end
 
 @testset "@fuse outside functions" begin

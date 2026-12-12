@@ -158,15 +158,19 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, jblock, inst, ::typ
     return nothing
 end
 
-function emit_intrinsic!(kc::KernelContext, block::IR.Block, jblock, inst, ::typeof(vreduce_add), ops)
-    source = lookup!(kc, block, ops[1])
-    return push_result!(
-        block,
-        vector.reduction(
-            source; dest = mlir_type(kc.ctx, inst[:type]),
-            kind = IR.Attribute("add"; context = kc.ctx), location = loc(kc.ctx),
-        ),
-    )
+# A reduction of a vector's lanes to a scalar is a `vector.reduction`.
+for (f, float_kind, int_kind) in ((:vreduce_add, "add", "add"), (:vreduce_max, "maximumf", "maxsi"))
+    @eval function emit_intrinsic!(kc::KernelContext, block::IR.Block, jblock, inst, ::typeof($f), ops)
+        source = lookup!(kc, block, ops[1])
+        kind = inst[:type] <: AbstractFloat ? $float_kind : $int_kind
+        return push_result!(
+            block,
+            vector.reduction(
+                source; dest = mlir_type(kc.ctx, inst[:type]),
+                kind = opaque_attr("#vector.kind<$kind>"; context = kc.ctx), location = loc(kc.ctx),
+            ),
+        )
+    end
 end
 
 # Elementwise vector arithmetic is `arith` over a vector type, not a separate

@@ -133,10 +133,14 @@ core's saturation control register.
 
 """
     vreduce_add(v) -> T
+    vreduce_max(v) -> T
 
-Sum the lanes of `v`, as one `vector.reduction`.
+The sum and the largest of the lanes of `v` as a number, each one
+`vector.reduction`.
 """
+function vreduce_add end
 @intrinsic vreduce_add(v::Vec{N, T})::T where {N, T}
+@intrinsic vreduce_max(v::Vec{N, T})::T where {N, T}
 
 for op in (:vadd, :vsub, :vmul, :vdiv, :vmax, :vmin)
     @eval @intrinsic $op(a::Vec{N, T}, b::Vec{N, T})::Vec{N, T} where {N, T}
@@ -266,7 +270,7 @@ Vec{N, T}(v::Vec{N, S}) where {N, T, S} = vconvert(Vec{N, T}, v)
 # Operands of different element types, or a vector and a number, are brought to
 # their common element type first, as scalars are: a number is splatted and a
 # narrower vector is widened.
-for op in (:+, :-, :max, :min)
+for op in (:+, :-, :*, :/, :max, :min)
     @eval begin
         @inline function Base.$op(a::Vec{N, T}, b::Vec{N, S}) where {N, T, S}
             V = Vec{N, promote_type(T, S)}
@@ -311,9 +315,10 @@ end
 
 # --- exp ---------------------------------------------------------------------------
 # The vector unit multiplies `BFloat16` lanes into `Float32`, and has no product
-# of two `Float32` vectors. A `Float32` factor is therefore taken in two
-# `BFloat16` limbs, a rounded value and what the rounding left, whose products
-# with the limbs of the other factor add up to the product in `Float32`.
+# of two `Float32` vectors. A `Float32` factor is therefore taken in `BFloat16`
+# limbs, a rounded value and what the rounding left, in turn rounded if that is
+# not accurate enough, whose products with the limbs of the other factor add up
+# to the product in `Float32`.
 
 # `a * b + acc` for `BFloat16` lanes, in `Float32`.
 @inline bf16_muladd(a::Vec{N, Core.BFloat16}, b::Vec{N, Core.BFloat16}, acc::Vec{N, Float32}) where {N} =
@@ -343,7 +348,7 @@ end
 """
     exp(x::Vec{N,Float32}) -> Vec{N,Float32}
 
-The exponential of each lane, within a relative 1.1e-5 of its value (2e-6
+The exponential of each lane, within a relative 1.2e-5 of its value (2e-6
 typically) for `x` in [$(EXP_RANGE[1]), $(EXP_RANGE[2])]. `x` outside that range is taken as the
 nearest limit, so the result is finite and never zero, and a NaN gives an
 unspecified number.
@@ -357,13 +362,14 @@ its low bits, where a shift moves it onto the exponent of `p(f)`.
 @inline function Base.exp(x::Vec{N, Float32}) where {N}
     none = zero(x)
     x = min(max(x, EXP_RANGE[1]), EXP_RANGE[2])
-    # x * log2(e), with log2(e) in three limbs.
-    high, low = bf16_limbs(x)
+    # x * log2(e), with both in three limbs.
+    high, middle, low = bf16_limbs3(x)
     e1, e2, e3 = bf16_constant(x, 0x3fb9), bf16_constant(x, 0xbb2c), bf16_constant(x, 0x36ec)
     y = bf16_muladd(high, e3, none)
-    y = bf16_muladd(low, e2, y)
-    y = bf16_muladd(high, e2, y)
     y = bf16_muladd(low, e1, y)
+    y = bf16_muladd(middle, e2, y)
+    y = bf16_muladd(high, e2, y)
+    y = bf16_muladd(middle, e1, y)
     y = bf16_muladd(high, e1, y)
     rounded = y + 12582912.0f0
     k = Vec{N, Core.BFloat16}(rounded - 12582912.0f0)
@@ -376,3 +382,138 @@ its low bits, where a shift moves it onto the exponent of `p(f)`.
     bits = vreinterpret(Vec{N, Int32}, p) + (vreinterpret(Vec{N, Int32}, rounded) << 23)
     return vreinterpret(Vec{N, Float32}, bits)
 end
+
+# Measured bounds on the relative error of the product and the reciprocal of
+# `Float32` lanes.
+const FLOAT_PRODUCT_ERROR = 3.0e-7
+const FLOAT_INVERSE_ERROR = 3.0e-7
+
+# --- products and quotients of Float32 lanes ----------------------------------------
+
+# The three `BFloat16` limbs of `x`, which add up to it exactly: 8 of its 24
+# significant bits each.
+@inline function bf16_limbs3(x::Vec{N, Float32}) where {N}
+    high, rest = bf16_limb(x)
+    middle, rest = bf16_limb(rest)
+    return high, middle, Vec{N, Core.BFloat16}(rest)
+end
+
+# `x` rounded to a `BFloat16`, and what the rounding left.
+@inline function bf16_limb(x::Vec{N, Float32}) where {N}
+    limb = Vec{N, Core.BFloat16}(x)
+    return limb, x - Vec{N, Float32}(limb)
+end
+
+# `a * b + acc` with the factors in three limbs each, the smallest products
+# first. The product of the two lowest limbs is below the last bit and left out.
+@inline function limbs_muladd(a::NTuple{3}, b::NTuple{3}, acc::Vec{N, Float32}) where {N}
+    acc = bf16_muladd(a[1], b[1], acc)
+    acc = bf16_muladd(a[1], b[2], acc)
+    acc = bf16_muladd(a[2], b[1], acc)
+    acc = bf16_muladd(a[2], b[2], acc)
+    acc = bf16_muladd(a[1], b[3], acc)
+    acc = bf16_muladd(a[3], b[1], acc)
+    acc = bf16_muladd(a[2], b[3], acc)
+    return bf16_muladd(a[3], b[2], acc)
+end
+
+"""
+    a * b
+    a / b
+    inv(a)
+
+for `Float32` lanes. The vector unit has neither a product nor a quotient of
+`Float32` vectors, so the product is the sum of the products of the factors'
+`BFloat16` limbs, eight multiply-accumulates, and the reciprocal two steps of
+Newton's iteration on an estimate taken from the bits of `a`. A product is within
+a relative $(FLOAT_PRODUCT_ERROR) of the exact one, a reciprocal within $(FLOAT_INVERSE_ERROR) and a quotient,
+which is `a * inv(b)`, within their sum. This holds while operands and results
+are between 1e-30 and 1e30 in magnitude; the reciprocal of zero is not infinite.
+"""
+@inline Base.:*(a::Vec{N, Float32}, b::Vec{N, Float32}) where {N} =
+    limbs_muladd(bf16_limbs3(a), bf16_limbs3(b), zero(a))
+@inline Base.:/(a::Vec{N, Float32}, b::Vec{N, Float32}) where {N} = a * inv(b)
+
+# The bit pattern that the bits of a positive `Float32` are subtracted from for
+# an estimate of its reciprocal, which is then within 5.3 %.
+const INVERSE_ESTIMATE = 0x7ef2fc00 % Int32
+
+@inline function Base.inv(x::Vec{N, Float32}) where {N}
+    positive, negative = float_parts(x)
+    magnitude = positive + negative
+    sign = vreinterpret(Vec{N, Int32}, x) - magnitude
+    unit = one(x)
+    # The iteration is on -|x|, so that `1 - |x| * y` is one accumulation.
+    a = bf16_limbs3(zero(x) - vreinterpret(Vec{N, Float32}, magnitude))
+    estimate = vreinterpret(Vec{N, Float32}, INVERSE_ESTIMATE - magnitude)
+    # A Newton step, y + y * e with e = 1 - |x| * y, squares the error: to 0.3 %.
+    y0 = Vec{N, Core.BFloat16}(estimate)
+    e = bf16_muladd(a[2], y0, bf16_muladd(a[1], y0, unit))
+    y = bf16_muladd(y0, Vec{N, Core.BFloat16}(e), Vec{N, Float32}(y0))
+    # The next, y + y * (e + e^2), cubes it. Here e is computed in full; the
+    # correction is small and needs less.
+    ylimbs = bf16_limbs3(y)
+    e = limbs_muladd(a, ylimbs, unit)
+    ehigh = Vec{N, Core.BFloat16}(e)
+    thigh, tlow = bf16_limbs(bf16_muladd(ehigh, ehigh, e))
+    y = bf16_muladd(ylimbs[1], tlow, bf16_muladd(ylimbs[2], thigh, bf16_muladd(ylimbs[1], thigh, y)))
+    return vreinterpret(Vec{N, Float32}, vreinterpret(Vec{N, Int32}, y) + sign)
+end
+
+# --- reductions over lanes -------------------------------------------------------------
+
+"""
+    reduce_lanes(op, v::Vec...) -> Vec
+
+`op`, which is `+` or `max`, over all lanes of the vectors `v`, in every lane of
+the result: the sum or the largest of a column that is held in vectors, where it
+can be used with the column's elements without leaving the vector unit.
+[`sum`](@ref vreduce_add) and [`maximum`](@ref vreduce_max) of a `Vec` give the
+same as a number.
+
+The lanes are combined by rotating the vector by half its length, a quarter and
+so on down to one lane. The largest of `Float32` lanes, which the unit cannot
+compare, is found among integers that are ordered like them.
+"""
+@inline reduce_lanes(op, v::Vec, more::Vec...) = spread(op, combine_lanes(op, v, more...))
+@inline reduce_lanes(::typeof(max), v::Vec{N, Float32}, more::Vec{N, Float32}...) where {N} =
+    ordered_float(spread(max, combine_lanes(max, float_order(v), map(float_order, more)...)))
+
+@inline combine_lanes(op, v::Vec) = v
+@inline combine_lanes(op, v::Vec, w::Vec, more::Vec...) = combine_lanes(op, op(v, w), more...)
+
+# `op` over the lanes of `v`, in every lane.
+@generated function spread(op, v::Vec{N}) where {N}
+    ispow2(N) || error("IRON: a reduction over the lanes of a vector needs a power of two of them, got $N")
+    steps = [:(v = op(v, vwindow(v, v, $(N >> s)))) for s in 1:trailing_zeros(N)]
+    return Expr(:block, Expr(:meta, :inline), steps..., :(return v))
+end
+
+# An `Int32` for each `Float32` lane, ordered as the floats are, and back (see
+# `float_parts`). Both zeros give zero.
+@inline function float_order(x::Vec{N, Float32}) where {N}
+    positive, negative = float_parts(x)
+    return positive - negative
+end
+@inline function ordered_float(order::Vec{N, Int32}) where {N}
+    nothing_below = zero(order)
+    return vreinterpret(Vec{N, Float32}, max(order, nothing_below)) -
+        vreinterpret(Vec{N, Float32}, max(nothing_below - order, nothing_below))
+end
+
+"""
+    keep_lanes(op, v::Vec, Val(count)) -> Vec
+
+The first `count` lanes of `v` and, in the other lanes, what does not change a
+reduction with `op`: zero for `+`, the smallest value for `max`. The lanes are not
+in the order they have in `v`.
+"""
+@generated function keep_lanes(op, v::Vec{N, T}, ::Val{C}) where {N, T, C}
+    0 < C <= N || error("IRON: cannot keep $C of $N lanes")
+    C == N && return Expr(:block, Expr(:meta, :inline), :(return v))
+    return Expr(:block, Expr(:meta, :inline), :(return vwindow(lane_neutral(op, v), v, $C)))
+end
+@inline lane_neutral(::typeof(+), v::Vec) = zero(v)
+@inline lane_neutral(::typeof(max), v::Vec{N, T}) where {N, T} = Vec{N, T}(typemin(T))
+
+Base.maximum(v::Vec{N, T}) where {N, T} = vreduce_max(v)
