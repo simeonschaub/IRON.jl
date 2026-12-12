@@ -739,11 +739,17 @@ end
             @test occursin(r"arith\.bitcast .*: vector<32xi16> to vector<32xbf16>", ir)
             @test !occursin("arith.extf", ir)
             @test !occursin(r"arith\.muli .*vector", ir)
-            # One select per class of subnormals and one for zero, or one for the
-            # smallest code of a format without significand bits, and one for the
-            # non-finite codes of a format that has them.
+            # One minimum per class of subnormals and a select for zero, or a select
+            # for the smallest code of a format without significand bits, and one
+            # for the non-finite codes of a format that has them. The sign of a
+            # code that fills its byte is the top bit of the widened lane; one
+            # further down is selected on rather than shifted up.
             nonfinite = typeof(format).parameters[5] === :none ? 0 : 1
-            @test count("arith.select", ir) == M + 1 + nonfinite
+            far_sign = S == 1 && E + M < 7 ? 1 : 0
+            # A class whose formula can pass 2^15 is selected by a comparison.
+            classes = IRON.classes_fit(format) ? 0 : M
+            @test count("arith.select", ir) == 1 + nonfinite + far_sign + classes
+            @test count("arith.minsi", ir) == M - classes
 
             # Nothing else converts: not one element, not another lane count, not
             # to another float type, and not to the microfloat.

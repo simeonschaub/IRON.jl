@@ -116,21 +116,27 @@ end
 
 @inline raised(x, n) = n == 0 ? x : x << n
 
-# The code in the spare bits of the unit's bytes, assembled from byte `m` up, in
-# the low bits of each 16-bit lane. The piece from the last byte keeps what is
-# above it, which is above the code; `bf16_bits` ignores that.
-@inline function spare_code(f, tile, ::Val{m}, I::Int...) where {m}
-    spare = spare_bits(code_bits(f))
-    x = unit_bytes(tile, m, I...)
-    m == bytes_per_unit(code_bits(f)) - 1 && return raised(x, spare * m)
-    piece = raised(x & lit(x, (1 << spare) - 1), spare * m)
-    return piece | spare_code(f, tile, Val(m + 1), I...)
+# The code in the spare bits of the unit's bytes, in the low bits of each 16-bit
+# lane: the spare bits of byte vector `m` are bits `spare * m` and up of it. The
+# piece from the last byte keeps what is above it, which is above the code;
+# `bf16_bits` ignores that. Written out for the format, so that it is one
+# expression whatever the number of bytes.
+@generated function spare_code(f::MicrofloatFormat, tile, I::Int...)
+    spare = spare_bits(code_bits(f.instance))
+    last = bytes_per_unit(code_bits(f.instance)) - 1
+    pieces = map(0:last) do m
+        x = :(unit_bytes(tile, $m, I...))
+        m == last ? :(raised($x, $(spare * m))) :
+            :(raised(low_bits($x, $spare), $(spare * m)))
+    end
+    return Expr(:block, Expr(:meta, :inline), foldl((a, b) -> :($a | $b), pieces))
 end
+@inline low_bits(x, n) = x & lit(x, (1 << n) - 1)
 
 # The `k`-th run of 32 codes of the group at `I`, decoded: the first run is the
 # codes in the spare bits, and run `k` after it the codes in the upper bits of
 # byte vector `k - 2`.
 @inline unpacked_bits(f::MicrofloatFormat, tile, ::Val{1}, I::Int...) =
-    bf16_bits(f, spare_code(f, tile, Val(0), I...))
+    bf16_bits(f, spare_code(f, tile, I...))
 @inline unpacked_bits(f::MicrofloatFormat, tile, ::Val{k}, I::Int...) where {k} =
-    bf16_bits(f, unit_bytes(tile, k - 2, I...), Val(spare_bits(code_bits(f))))
+    bf16_bits(f, unit_bytes(tile, k - 2, I...), Val(spare_bits(code_bits(f))), extended_sign(7))

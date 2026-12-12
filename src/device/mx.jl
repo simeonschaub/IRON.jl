@@ -201,7 +201,9 @@ element and the scale code `x` of its block as an `Int16`: `r` is an `Int16` or 
 end
 
 # The decoded elements of block `k` of the group at byte `i`.
-@inline mx_elements(f, ::Val{8}, tile, k, i::Int, I::Int...) = bf16_bits(f, unit_bytes(tile, 0, i, I...))
+@inline mx_elements(f::ScaledInt8, ::Val{8}, tile, k, i::Int, I::Int...) = bf16_bits(f, unit_bytes(tile, 0, i, I...))
+@inline mx_elements(f::MicrofloatFormat, ::Val{8}, tile, k, i::Int, I::Int...) =
+    bf16_bits(f, unit_bytes(tile, 0, i, I...), Val(0), extended_sign(7))
 @inline mx_elements(f, ::Val, tile, k, i::Int, I::Int...) = unpacked_bits(f, tile, k, i, I...)
 
 # Block `k` of group `g` (from 1) of the superblock at byte `i`, decoded and scaled.

@@ -143,19 +143,39 @@ end
 offset(::Val{o}) where {o} = o
 @inline at(o::Val, c) = c << offset(o)
 
-# One select per class of subnormals, from the one next to the normal numbers down.
-@inline subnormal_classes(f, mag, r, ::Val{-1}, o::Val) = r
-@inline function subnormal_classes(f, mag, r, ::Val{k}, o::Val) where {k}
+# The classes of subnormals, from the one next to the normal numbers down, given
+# `r` for the normal numbers. No comparison picks the class of a code: of the
+# values the formulas of all classes, and that of the normal numbers, give for a
+# nonzero code, the right one is the smallest. A formula for a class below the
+# code's shifts its leading bit past bit 7, which adds more than the smaller
+# exponent takes away, and one for a class above leaves the exponent too large by
+# more than the significand falls short. That takes formulas that stay within the
+# 15 bits of a positive lane for every code (`classes_fit`).
+@inline subnormal_classes(f, mag, r, ::Val{-1}, o::Val, fit::Val{true}) = r
+@inline subnormal_classes(f, mag, r, ::Val{-1}, o::Val, fit::Val{false}) = r
+@inline function subnormal_classes(f, mag, r, ::Val{k}, o::Val, fit::Val{true}) where {k}
+    class = (mag << (class_shift(f, k) - offset(o))) + lit(mag, class_offset(f, k))
+    return subnormal_classes(f, mag, min(r, class), Val(k - 1), o, fit)
+end
+# Otherwise: one select per class.
+@inline function subnormal_classes(f, mag, r, ::Val{k}, o::Val, fit::Val{false}) where {k}
     class = (mag << (class_shift(f, k) - offset(o))) + lit(mag, class_offset(f, k))
     r = select(less(mag, lit(mag, at(o, 1 << (k + 1)))), class, r)
-    return subnormal_classes(f, mag, r, Val(k - 1), o)
+    return subnormal_classes(f, mag, r, Val(k - 1), o, fit)
 end
+
+# Whether the formula of every class of subnormals is below 2^15 for every code.
+function classes_fit(f::MicrofloatFormat{S, E, M}) where {S, E, M}
+    largest = (1 << (E + M)) - 1
+    return all(k -> (largest << class_shift(f, k)) + class_offset(f, k) < 1 << 15, 0:(M - 1))
+end
+@generated classes_fit_val(f::MicrofloatFormat) = Val(classes_fit(f.instance))
 
 # The codes with a zero exponent field, given `r` for the normal numbers.
 @inline zero_exponent(::MicrofloatFormat{S, E, 0, B}, mag, r, o) where {S, E, B} =
     select(less(mag, lit(mag, at(o, 1))), lit(mag, bf16_pow2(-B)), r)
 @inline function zero_exponent(f::MicrofloatFormat{S, E, M}, mag, r, o) where {S, E, M}
-    r = subnormal_classes(f, mag, r, Val(M - 1), o)
+    r = subnormal_classes(f, mag, r, Val(M - 1), o, classes_fit_val(f))
     return select(less(mag, lit(mag, at(o, 1))), lit(mag, 0), r)
 end
 
@@ -169,14 +189,25 @@ end
         lit(mag, BF16_INF - (top << BF16_SIGNIFICAND_BITS))
     return select(less(mag, lit(mag, at(o, top << M))), r, special)
 end
+# The NaN is the largest code.
 @inline nonfinite(::MicrofloatFormat{S, E, M, B, :nan_all_ones}, mag, r, o) where {S, E, M, B} =
-    select(equal(mag, lit(mag, at(o, (1 << (E + M)) - 1))), lit(mag, BF16_NAN), r)
+    select(less(mag, lit(mag, at(o, (1 << (E + M)) - 1))), r, lit(mag, BF16_NAN))
 @inline nonfinite(::MicrofloatFormat, mag, r, o) = r
 
-# The sign bit moved to bit 15.
-@inline with_sign(::MicrofloatFormat{0}, x, r, o) = r
-@inline with_sign(::MicrofloatFormat{1, E, M}, x, r, o::Val{O}) where {E, M, O} =
-    r | ((x & lit(x, at(o, 1 << (E + M)))) << (15 - E - M - O))
+# The sign, which is bit `P` of `x`, put at bit 15. A shift by `n` costs the vector
+# unit `n` additions, so a sign that is far from bit 15 is tested and selected on
+# instead.
+@inline with_sign(::MicrofloatFormat{0}, x, r, p) = r
+@inline with_sign(::MicrofloatFormat{1}, x, r, ::Val{15}) = r | (x & lit(x, 0x8000))
+@inline function with_sign(::MicrofloatFormat{1}, x, r, ::Val{P}) where {P}
+    bit = lit(x, 1 << P)
+    15 - P <= SIGN_SHIFT_LIMIT && return r | ((x & bit) << (15 - P))
+    return select(less(x & bit, bit), r, r | lit(x, 0x8000))
+end
+
+# The longest shift that is cheaper than the and, compare, or and select it
+# stands in for.
+const SIGN_SHIFT_LIMIT = 2
 
 # Negative zero is the only code that decodes to bf16's negative zero.
 @inline negative_zero(::MicrofloatFormat{S, E, M, B, :nan_negative_zero}, r) where {S, E, M, B} =
@@ -193,15 +224,19 @@ function offset_obstacle(f::MicrofloatFormat{S, E, M}, o::Int) where {S, E, M}
 end
 
 """
-    bf16_bits(format::MicrofloatFormat, x, offset = Val(0)) -> typeof(x)
+    bf16_bits(format::MicrofloatFormat, x, offset = Val(0), sign = Val(o + E + M)) -> typeof(x)
 
 The bits of the `BFloat16` equal to the code at bit `o` of `x`, for `offset`
 `Val(o)`: `x` is an `Int16` or a `Vec{N,Int16}` of them. The other bits of `x` are
 ignored. The format must pass [`check_bf16_subset`](@ref), and `o` must be one
 `offset_obstacle` has nothing against.
+
+`sign` is `Val(p)` for a bit `p` of `x` that holds the code's sign. It is the
+code's own sign bit unless the caller knows of a copy nearer bit 15, such as those
+a sign extension makes of a code that ends at the top of its byte.
 """
 @inline function bf16_bits(
-        f::MicrofloatFormat{S, E, M, B}, x, o::Val{O} = Val(0)
+        f::MicrofloatFormat{S, E, M, B}, x, o::Val{O} = Val(0), sign::Val = Val(O + E + M)
     ) where {S, E, M, B, O}
     mag = x & lit(x, at(o, (1 << (E + M)) - 1))
     # Normal numbers: the exponent field moves from bit `M` of the code to bit 7.
@@ -209,8 +244,13 @@ ignored. The format must pass [`check_bf16_subset`](@ref), and `o` must be one
         lit(x, (BF16_BIAS - B) << BF16_SIGNIFICAND_BITS)
     r = zero_exponent(f, mag, r, o)
     r = nonfinite(f, mag, r, o)
-    return negative_zero(f, with_sign(f, x, r, o))
+    return negative_zero(f, with_sign(f, x, r, sign))
 end
+
+# The bit of a sign-extended byte to take the sign from, for a code whose top bit
+# is bit `top` of the byte: the lane's top bit, if the code ends where the byte
+# does.
+extended_sign(top::Int) = Val(top == 7 ? 15 : top)
 
 """
     decode(format::MicrofloatFormat, v::Vec{N,T}) -> Vec{N,BFloat16}
@@ -219,9 +259,10 @@ Decode the `N` codes of microfloat type `T` in `v` to `BFloat16`, with shifts, a
 and selects on 16-bit lanes. The conversion is exact for every code.
 """
 @inline function decode(f::MicrofloatFormat, v::Vec{N}) where {N}
-    # Sign-extended; the masks of `bf16_bits` drop the copies of the top bit.
+    # Sign-extended; the masks of `bf16_bits` drop the copies of the top bit, and
+    # the sign of a code that fills the byte is read from the last of them.
     x = vcast(Vec{N, Int16}, vreinterpret(Vec{N, Int8}, v))
-    return vreinterpret(Vec{N, Core.BFloat16}, bf16_bits(f, x))
+    return vreinterpret(Vec{N, Core.BFloat16}, bf16_bits(f, x, Val(0), extended_sign(code_bits(f) - 1)))
 end
 
 # The 16-bit integer operations of the decoder compile for the vector unit at 32
