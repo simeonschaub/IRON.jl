@@ -436,9 +436,11 @@ the CPU in `Float32` (OpenBLAS, 8 threads):
 The small network is limited by moving its data and by launching at all, which
 is where one launch and results that come back as `BFloat16` pay; the wide one is
 limited by the kernel, and there the routes differ by little. `mlp` as written
-above also allocates its two hidden arrays on every call, which adds 0.3 ms at
-batch 1024 of the small network and 1.3 ms at 4096; the softmax adds 0.05 and
-0.3 ms.
+above takes about as long: its hidden activations `h1` and `h2` are used by
+nothing but the next product, so `@fuse` keeps their arrays for the next call
+instead of allocating them, which would add 0.3 ms at batch 1024 of the small
+network and 1.3 ms at 4096. What a fused function returns is always a new array.
+The softmax adds 0.05 and 0.3 ms.
 
 ## The aie dialect
 

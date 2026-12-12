@@ -271,7 +271,26 @@ What [`@fuse`](@ref) turns `a * b` into inside a broadcast expression: the
 [`MatMul`](@ref) of two [`NPUArray`](@ref) matrices, and `a * b` for anything else.
 """
 lazy_product(a::NPUMatrix, b::NPUMatrix) = MatMul(a, b)
-lazy_product(a, b) = a * b
+lazy_product(a, b) = keep!(a) * keep!(b)
+
+"""
+    eager_product(a, b)
+
+What [`@fuse`](@ref) turns `a * b` into outside a broadcast expression when an
+operand is an intermediate result of the expression: `a * b`.
+"""
+eager_product(a::NPUMatrix, b::NPUMatrix) = a * b
+eager_product(a, b) = keep!(a) * keep!(b)
+
+"""
+    pooled(x)
+
+The identity, which [`@fuse`](@ref) broadcasts over an expression whose result is
+an intermediate one: an array that only matrix products of the same `@fuse`
+expression use. Such a result is stored in an array that the next `@fuse`
+expression to end up with one of the same kind stores its own in.
+"""
+pooled(x) = x
 
 # Whether `head` is a dotted operator (`.+`) or a dotted assignment (`.=`, `.+=`).
 function isdotted(head::Symbol)
@@ -300,9 +319,9 @@ function fuse_products(ex, operand::Bool)
     return Expr(ex.head, map(recurse(false), ex.args)...)
 end
 
-# Whether `ex` defines a named function.
+# Whether `ex` defines a function.
 function is_definition(ex)
-    Meta.isexpr(ex, :function) && return true
+    (Meta.isexpr(ex, :function) || Meta.isexpr(ex, :->)) && return true
     Meta.isexpr(ex, :(=), 2) || return false
     head = ex.args[1]
     while Meta.isexpr(head, :where) || Meta.isexpr(head, :(::))
@@ -311,13 +330,95 @@ function is_definition(ex)
     return Meta.isexpr(head, :call)
 end
 
+# Whether what `ex` assigns or reads is in a scope of its own, or cannot be seen.
+is_opaque(ex) = is_definition(ex) || (
+    ex isa Expr &&
+        ex.head in (:do, :generator, :comprehension, :typed_comprehension, :macrocall, :quote)
+)
+
+# Whether the value of `ex` is a broadcast expression.
+is_broadcast(ex) = (Meta.isexpr(ex, :., 2) && Meta.isexpr(ex.args[2], :tuple)) ||
+    (Meta.isexpr(ex, :call) && ex.args[1] isa Symbol && isdotted(ex.args[1]))
+
+# Whether `ex` has a 2-argument `*` in it.
+has_product(ex) = ex isa Expr &&
+    ((Meta.isexpr(ex, :call, 3) && ex.args[1] === :*) || any(has_product, ex.args))
+
+# The variables of `body` that hold intermediate results: assigned a broadcast
+# over a product, and read by nothing but matrix products. Such a variable occurs
+# only as the left-hand side of plain assignments whose own value is not used, and
+# after the first of them as an operand of a 2-argument `*`, and nowhere that this
+# cannot be seen.
+function intermediates(body)
+    candidates = Set{Symbol}()
+    assigned = Set{Symbol}()
+    spoiled = Set{Symbol}()
+    # `unused` says that the value of `ex` itself goes nowhere.
+    function visit(ex, opaque, unused)
+        if ex isa Symbol
+            push!(spoiled, ex)
+        elseif ex isa Expr
+            opaque = opaque || is_opaque(ex)
+            if !opaque && Meta.isexpr(ex, :(=), 2) && ex.args[1] isa Symbol
+                name, value = ex.args
+                visit(value, opaque, false)
+                if !unused
+                    push!(spoiled, name)
+                elseif is_broadcast(value) && has_product(value)
+                    push!(candidates, name)
+                end
+                push!(assigned, name)
+            elseif !opaque && Meta.isexpr(ex, :call, 3) && ex.args[1] === :*
+                for arg in ex.args[2:3]
+                    arg isa Symbol && arg in assigned || visit(arg, opaque, false)
+                end
+            elseif !opaque && ex.head === :block
+                for (i, arg) in enumerate(ex.args)
+                    visit(arg, opaque, unused || i < length(ex.args))
+                end
+            elseif !opaque && ex.head in (:for, :while)
+                visit(ex.args[1], opaque, false)
+                visit(ex.args[2], opaque, true)
+            else
+                foreach(arg -> visit(arg, opaque, false), ex.args)
+            end
+        end
+        return nothing
+    end
+    visit(body, false, false)
+    return sort!(collect(setdiff(candidates, spoiled)))
+end
+
+# Mark the intermediate results `names` in `ex`, whose broadcast products have
+# been rewritten: their values come from the pool, and a product that is computed
+# on its own goes through `eager_product`.
+function pool_intermediates(ex, names)
+    (ex isa Expr && !is_opaque(ex)) || return ex
+    args = Any[pool_intermediates(arg, names) for arg in ex.args]
+    if Meta.isexpr(ex, :(=), 2) && ex.args[1] in names && is_broadcast(ex.args[2])
+        return Expr(:(=), ex.args[1], Expr(:., pooled, Expr(:tuple, args[2])))
+    elseif Meta.isexpr(ex, :call, 3) && ex.args[1] === :* && any(in(names), ex.args[2:3])
+        return Expr(:call, eager_product, args[2:3]...)
+    end
+    return Expr(ex.head, args...)
+end
+
+# What `@fuse` evaluates for `body`. The intermediate results are variables of the
+# function this is evaluated in, whatever variables there are around it, so that
+# nothing else can reach their arrays.
+function fused_body(body)
+    names = intermediates(body)
+    fused = pool_intermediates(fuse_products(body, false), names)
+    return isempty(names) ? fused : Expr(:block, Expr(:local, names...), fused)
+end
+
 """
     @fuse expr
 
 Fuse the elementwise functions in `expr` into the matrix products they are
 applied to, and the products into as few launches as possible. `expr` is a
-function definition, an assignment or any other expression, and means what it
-means without the macro. Two things change in how it is computed:
+function definition, an assignment or any other expression, and
+means what it means without the macro. Three things change in how it is computed:
 
 - A product `A * B` of [`NPUArray`](@ref) matrices written as an operand of a
   broadcast is not computed on its own: the broadcast and the product become one
@@ -329,6 +430,15 @@ means without the macro. Two things change in how it is computed:
   programs (see [`flush!`](@ref)). Loading another design onto the array takes
   about as long as a small product, so this is what makes a sequence of different
   products, such as the layers of a network, cost little more than their sum.
+- An intermediate result is stored in an array that is used again. That is a
+  variable which is first assigned in the expression, is assigned a broadcast over
+  a product, and is used only as an operand of `*` (`h1` and `h2` below). It is a
+  variable of the expression alone, so its array cannot be reached once the
+  expression has ended, and the next `@fuse` expression with an intermediate
+  result of the same type and size stores its own there instead of allocating
+  one, which takes as long as a small product. Any other result is a new array
+  every time: what the expression returns or assigns to other variables, and
+  whatever it passes to a function or uses in any other way.
 
       relu(x) = max(x, zero(x))
 
@@ -354,7 +464,7 @@ are local to it, except for the left-hand side of an assignment that `@fuse` is
 applied to.
 """
 macro fuse(ex)
-    fused(body) = :($fusing(() -> $(fuse_products(body, false))))
+    fused(body) = :($fusing(() -> $(fused_body(body))))
     if is_definition(ex)
         return esc(Expr(ex.head, ex.args[1], fused(ex.args[2])))
     elseif Meta.isexpr(ex, :(=), 2)
@@ -416,7 +526,7 @@ end
 function fuse_node(bc::Broadcast.Broadcasted, product::Ref, arguments::Vector{NPUArray})
     f = bc.f
     args = Any[fuse_node(arg, product, arguments) for arg in bc.args]
-    f === identity && length(args) == 1 && return only(args)
+    (f === identity || f === pooled) && length(args) == 1 && return only(args)
     f isa Type && return Apply{Type{f}, Tuple{args...}}
     Base.issingletontype(typeof(f)) || error(
         "IRON: $f captures values, which a core program cannot receive; broadcast a \
@@ -484,8 +594,10 @@ function Base.copy(bc::Broadcast.Broadcasted{MatMulStyle})
         "IRON: the element type of this broadcast expression is not concrete ($O); \
         its functions must be type-stable on the element types involved"
     )
-    # The launch writes every element, so the buffer need not be cleared.
-    return copyto!(_npu_empty(O, size(bc)), bc)
+    # The launch writes every element, so the buffer need not be cleared, and can
+    # be one that held an intermediate result before.
+    dest = bc.f === pooled ? temporary(O, size(bc)) : _npu_empty(O, size(bc))
+    return copyto!(dest, bc)
 end
 
 function Base.copyto!(dest::NPUArray, bc::Broadcast.Broadcasted{MatMulStyle})

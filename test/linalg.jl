@@ -117,6 +117,77 @@ end
     @test_throws "has no elements until it is computed" lazy_product(A, B)[1, 1]
 end
 
+@testset "intermediate results of @fuse" begin
+    using IRON: intermediates, pooled, keep!, release!, FuseScope, ARRAY_POOL, empty_pool!
+    # Assigned a broadcast over a product and then only multiplied.
+    network = quote
+        h1 = BFloat16.(relu.(W1 * x .+ b1))
+        h2 = BFloat16.(relu.(W2 * h1 .+ b2))
+        return softmax(W3 * h2 .+ b3; dims = 1)
+    end
+    @test intermediates(network) == [:h1, :h2]
+    looped = quote
+        h = x
+        for W in Ws
+            h = BFloat16.(relu.(W * h))
+        end
+        softmax(W3 * h .+ b3)
+    end
+    @test intermediates(looped) == [:h]
+    # Whatever is returned, assigned on, passed to a function, captured, read
+    # before the expression assigns it or not the result of a product is not one.
+    @test intermediates(:(h = BFloat16.(relu.(W * x)); h)) == []
+    @test intermediates(:(h = BFloat16.(relu.(W * x)))) == []
+    @test intermediates(:(a = h = BFloat16.(relu.(W * x)); W * h)) == []
+    @test intermediates(:(h = BFloat16.(relu.(W * x)); g(h); W * h)) == []
+    @test intermediates(:(h = BFloat16.(relu.(W * x)); map(i -> W * h, 1:2))) == []
+    @test intermediates(:(h = BFloat16.(relu.(W * x)); c .= W * h; h .= 0)) == []
+    @test intermediates(:(h = BFloat16.(relu.(W * x)); @views W * h)) == []
+    read_first = quote
+        for W in Ws
+            h = BFloat16.(relu.(W * h))
+        end
+        softmax(W3 * h)
+    end
+    @test intermediates(read_first) == []
+    @test intermediates(:(h = BFloat16.(x .+ 1); W * h)) == []
+
+    # The macro makes them variables of its own function and marks their values.
+    count_pooled(ex) = ex === pooled ? 1 : ex isa Expr ? sum(count_pooled, ex.args; init = 0) : 0
+    expanded = @macroexpand @fuse function net(x, W1, b1, W2, b2, W3, b3)
+        h1 = BFloat16.(relu.(W1 * x .+ b1))
+        h2 = BFloat16.(relu.(W2 * h1 .+ b2))
+        return W3 * h2 .+ b3
+    end
+    @test count_pooled(expanded) == 2
+    @test count_pooled(@macroexpand @fuse h = BFloat16.(relu.(W * x))) == 0
+    # They do not replace variables around the expression.
+    a, b = rand(Float32, 4, 4), rand(Float32, 4, 4)
+    h = nothing
+    c = @fuse begin
+        h = relu.(a * b)
+        a * h
+    end
+    @test h === nothing && c == a * relu.(a * b)
+
+    # The arrays go back to the pool when the expression ends, unless something
+    # else has seen them.
+    empty_pool!()
+    x, y = host_array(BFloat16, 4, 4), host_array(BFloat16, 4, 4)
+    scope = FuseScope(MatMulOp[], NPUArray[x, y])
+    task_local_storage(IRON.PENDING_KEY, scope) do
+        @test keep!(x) === x
+        @test keep!(3) == 3
+    end
+    @test only(scope.temporaries) === y
+    release!(scope)
+    @test isempty(scope.temporaries)
+    @test length(ARRAY_POOL) == 1 && ARRAY_POOL[1][3] === y
+    empty_pool!()
+    @test isempty(ARRAY_POOL)
+    @test IRON.pending() === nothing
+end
+
 @testset "fused functions" begin
     A, B = host_array(BFloat16, 64, 128), host_array(BFloat16, 128, 256)
     bias, other = host_array(BFloat16, 64), host_array(BFloat16, 64)
