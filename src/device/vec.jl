@@ -175,9 +175,12 @@ end
     veq(a, b) -> Vec{N,Bool}
 
 Lane-wise `a < b` and `a == b`, as a mask for [`vselect`](@ref). Integer lanes
-compare in full registers (64 lanes of 8 bits, signed only; 32 of 16; 16 of 32)
-and at 64 lanes of 16 bits for `vlt`, and at 16 to 64 lanes of 16 bits and 16 or
-32 lanes of 32 bits for `veq`.
+compare at 32 or 64 lanes of 16 bits and 16 of 32 for `vlt`, and at 16 to 64 lanes
+of 16 bits and 16 or 32 lanes of 32 bits for `veq`; there is no comparison of
+8-bit lanes, only their `max` and `min`.
+
+Of floats, 16 or 32 lanes of `BFloat16` compare, and as sign and magnitude rather
+than as numbers: negative zero is less than zero and not equal to it.
 """
 function vlt end
 for op in (:vlt, :veq)
@@ -187,7 +190,8 @@ end
 """
     vselect(mask, a, b) -> Vec
 
-Lane-wise `mask ? a : b`.
+Lane-wise `mask ? a : b`, for integer and `BFloat16` lanes. `Float32` lanes are
+selected as their bits (see [`vreinterpret`](@ref)).
 """
 @intrinsic vselect(mask::Vec{N, Bool}, a::Vec{N, T}, b::Vec{N, T})::Vec{N, T} where {N, T}
 

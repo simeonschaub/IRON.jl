@@ -244,6 +244,10 @@ for (f, float_op, int_op, unsigned_op) in (
             "IRON: `max` and `min` do not compile for $(inst[:type]): 8-bit lanes compare \
             as signed only"
         )
+        (T <: Integer && $(f === :vdiv)) && error(
+            "IRON: `/` does not compile for $(inst[:type]): the vector unit has no \
+            integer division"
+        )
         builder = T <: AbstractFloat ? $float_op : T <: Unsigned ? $unsigned_op : $int_op
         a, b = (lookup!(kc, block, o) for o in ops)
         result = mlir_type(kc.ctx, inst[:type])
@@ -298,7 +302,7 @@ const INTEGER_VECTORS = (
     vand = ("`&`", ((8, 32), FULL_REGISTERS..., (16, 16), (16, 64), (32, 8), (32, 32))),
     vor = ("`|`", ((8, 32), FULL_REGISTERS..., (16, 16), (16, 64), (32, 8), (32, 32))),
     vxor = ("`xor`", nothing),
-    vlt = ("`vlt`", (FULL_REGISTERS..., (16, 64))),
+    vlt = ("`vlt`", ((16, 32), (16, 64), (32, 16))),
     veq = ("`veq`", ((16, 16), (16, 32), (16, 64), (32, 16), (32, 32))),
 )
 
@@ -312,9 +316,18 @@ function check_integer_vector(f::Symbol, @nospecialize(V))
     shapes = join(("$n lanes of $b bits" for (b, n) in supported), ", ")
     (bitwidth(T), N) in supported ||
         error("IRON: $name does not compile for $V: the vector unit has it for $shapes")
-    # The 8-bit comparison is the signed one.
-    (f === :vlt && T === UInt8) &&
-        error("IRON: $name does not compile for $V: 8-bit lanes compare as signed only")
+    return nothing
+end
+
+# Fail for a comparison of float vectors `V` that the vector unit does not have:
+# it compares `BFloat16` lanes, and those as their bits, sign and magnitude.
+function check_float_compare(name, @nospecialize(V))
+    T, N = eltype(V), lanes(V)
+    T <: AbstractFloat || return nothing
+    (T === Core.BFloat16 && N in (16, 32)) || error(
+        "IRON: `$name` does not compile for $V: the vector unit compares 16 or 32 \
+        lanes of BFloat16, and no other floats"
+    )
     return nothing
 end
 
@@ -336,6 +349,7 @@ for (f, signed, unsigned, float) in ((:vlt, 2, 6, 4), (:veq, 0, 0, 1))
     @eval function emit_intrinsic!(kc::KernelContext, block::IR.Block, jblock, inst, ::typeof($f), ops)
         T = eltype(argtype(jblock, ops[1]))
         check_integer_vector($(QuoteNode(f)), argtype(jblock, ops[1]))
+        check_float_compare($(QuoteNode(f)), argtype(jblock, ops[1]))
         a, b = (lookup!(kc, block, o) for o in ops)
         builder, predicate = T <: AbstractFloat ? (arith.cmpf, $float) :
             T <: Unsigned ? (arith.cmpi, $unsigned) : (arith.cmpi, $signed)
@@ -351,6 +365,10 @@ for (f, signed, unsigned, float) in ((:vlt, 2, 6, 4), (:veq, 0, 0, 1))
 end
 
 function emit_intrinsic!(kc::KernelContext, block::IR.Block, jblock, inst, ::typeof(vselect), ops)
+    eltype(inst[:type]) === Float32 && error(
+        "IRON: `vselect` does not compile for $(inst[:type]): select its bits, as \
+        `Int32` lanes, with `vreinterpret`"
+    )
     mask, a, b = (lookup!(kc, block, o) for o in ops)
     return push_result!(
         block, arith.select(mask, a, b; result = mlir_type(kc.ctx, inst[:type]), location = loc(kc.ctx))

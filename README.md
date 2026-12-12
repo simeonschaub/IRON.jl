@@ -407,14 +407,20 @@ This is what compiles and computes the right result on AIE2p, out of 8-, 16- and
 | `>>`, `>>>` | none | none | none |
 | `&`, `\|` | 32, 64 | 16, 32, 64 | 8, 16, 32 |
 | `xor`, `+`, `-` | 16, 32, 64 | 16, 32, 64 | 8, 16, 32 |
-| `vlt` with `vselect` | 64, signed only | 32, 64 | 16 |
+| `vlt` with `vselect` | none | 32, 64 | 16 |
 | `veq` with `vselect` | none | 16, 32, 64 | 16, 32 |
 | `max`, `min` | 64, signed only | 32, 64 | 16 |
 | `vreinterpret` to the float of the same width | | 16, 32, 64 | 8, 16, 32 |
 
 There is no right shift of either kind at any of these, so `Vec` has no `>>` or
 `>>>`: code that needs bits moved down arranges for them to be where they are
-needed, as the packed layout does.
+needed, as the packed layout does. A left shift is not an instruction either: `<<`
+by `n` compiles to `n` additions, so short shifts are worth arranging for too.
+There is no integer division.
+
+Of float vectors, 16 or 32 lanes of `BFloat16` compare with `vlt` and `veq`, as
+sign and magnitude: negative zero is less than zero and not equal to it. `Float32`
+lanes neither compare nor select; their bits do, as `Int32` lanes.
 
 A memory tile can also change the size of what it relays. A FIFO with a `consumer`
 tile type carries large objects, which the host fills in long contiguous runs, and

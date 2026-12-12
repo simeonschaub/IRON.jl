@@ -1147,9 +1147,28 @@ end
             vstore!(vselect(IRON.veq(x, Vec{64, Int8}(3)), x, Vec{64, Int8}(0)), o, 1)
         end
         U8 = Tile{UInt8, Tuple{64}}
-        @test_throws "8-bit lanes compare as signed only" lower(Tuple{U8, U8}) do a, o
-            x = vload(Vec{64, UInt8}, a, 1)
-            vstore!(vselect(IRON.vlt(x, Vec{64, UInt8}(3)), x, Vec{64, UInt8}(3)), o, 1)
+        @test_throws "`vlt` does not compile for Vec{64, Int8}" lower(Tuple{A8, A8}) do a, o
+            x = vload(Vec{64, Int8}, a, 1)
+            vstore!(vselect(IRON.vlt(x, Vec{64, Int8}(3)), Vec{64, Int8}(1), x), o, 1)
+        end
+        @test_throws "`/` does not compile for Vec{16, Int32}" lower(Tuple{A32, A32}) do a, o
+            vstore!(vload(Vec{16, Int32}, a, 1) / Vec{16, Int32}(3), o, 1)
+        end
+        # Of floats, BFloat16 lanes compare, and Float32 lanes do not select.
+        B16, F32 = Tile{BFloat16, Tuple{64}}, Tile{Float32, Tuple{32}}
+        ir = lower(Tuple{B16, B16}) do a, o
+            x, y = vload(Vec{32, BFloat16}, a, 1), vload(Vec{32, BFloat16}, a, 33)
+            vstore!(vselect(IRON.vlt(x, y), x, vselect(IRON.veq(x, y), y, x)), o, 1)
+        end
+        @test occursin(r"arith\.cmpf olt, .*vector<32xbf16>", ir) && occursin("arith.cmpf oeq", ir)
+        @test_throws "`vlt` does not compile for Vec{16, Float32}" lower(Tuple{F32, F32}) do a, o
+            x, y = vload(Vec{16, Float32}, a, 1), vload(Vec{16, Float32}, a, 17)
+            vstore!(vreinterpret(Vec{16, Float32}, vselect(IRON.vlt(x, y), vreinterpret(Vec{16, Int32}, x), vreinterpret(Vec{16, Int32}, y))), o, 1)
+        end
+        @test_throws "`vselect` does not compile for Vec{16, Float32}" lower(Tuple{F32, F32}) do a, o
+            x, y = vload(Vec{16, Float32}, a, 1), vload(Vec{16, Float32}, a, 17)
+            bits = vreinterpret(Vec{16, Int32}, x)
+            vstore!(vselect(IRON.vlt(bits, vreinterpret(Vec{16, Int32}, y)), x, y), o, 1)
         end
         @test_throws "`max` and `min` do not compile for Vec{64, UInt8}" lower(
             (a, o) -> vstore!(max(vload(Vec{64, UInt8}, a, 1), Vec{64, UInt8}(3)), o, 1), Tuple{U8, U8}
