@@ -363,6 +363,33 @@ function emit_call!(kc::KernelContext, block::IR.Block, jblock, inst)
         return nothing
     end
 
+    # `reinterpret` between primitive types: the type comes first. Types that share
+    # an MLIR type, such as a microfloat and the byte it is stored as, need no op.
+    if fn === Core.Intrinsics.bitcast
+        haskey(kc.used, ssa) || return nothing
+        source = lookup!(kc, block, ops[2])
+        out = mlir_type(kc.ctx, inst[:type])
+        if IR.type(source) == out
+            kc.values[ssa] = source
+        else
+            op = arith.bitcast(source; out, location = loc(kc.ctx))
+            push!(block, op)
+            kc.values[ssa] = IR.result(op, 1)
+        end
+        return nothing
+    end
+
+    if fn === Core.ifelse
+        haskey(kc.used, ssa) || return nothing
+        condition, a, b = (lookup!(kc, block, o) for o in ops)
+        op = arith.select(
+            condition, a, b; result = mlir_type(kc.ctx, inst[:type]), location = loc(kc.ctx),
+        )
+        push!(block, op)
+        kc.values[ssa] = IR.result(op, 1)
+        return nothing
+    end
+
     if isintrinsic(fn)
         value = emit_intrinsic!(kc, block, jblock, inst, fn, ops)
         value === nothing || (kc.values[ssa] = value)
@@ -591,8 +618,9 @@ Only kernels returning `nothing` are supported: a kernel communicates through th
 tiles it writes.
 
 Inference runs under [`IRONInterpreter`](@ref), so the kernel is inferred against
-device semantics -- notably, FP8 conversions stay single operations instead of
-expanding into the software implementations their packages provide.
+device semantics -- notably, a scalar microfloat conversion is reported as
+unsupported instead of expanding into the software implementation its package
+provides.
 """
 function compile_kernel!(
         ctx::IR.Context, block::IR.Block, @nospecialize(f), @nospecialize(argtypes),

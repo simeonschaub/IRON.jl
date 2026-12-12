@@ -20,6 +20,23 @@ end
 
 argtype(jblock, op) = CC.widenconst(IRStructurizer.value_type(jblock, op))
 
+# A microfloat is stored as bytes: `arith.extf` and `arith.truncf` do not apply to
+# it. The one conversion it has, 32 lanes of it decoded to `BFloat16`, never
+# reaches a conversion op.
+function reject_microfloat(types...)
+    for T in types
+        format = microfloat_format(T)
+        format === nothing && continue
+        check_bf16_subset(format)
+        error(
+            "IRON: $T is stored as bytes, and its only conversion is from a \
+            `Vec{$DECODE_LANES}` of it to a `Vec{$DECODE_LANES}` of BFloat16, which \
+            decodes it. It has no scalar conversion, and nothing converts to it"
+        )
+    end
+    return nothing
+end
+
 # --- scalar conversion --------------------------------------------------------
 
 # `arith.extf` widens and `arith.truncf` narrows; MLIR has no single float cast, and
@@ -30,6 +47,7 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, jblock, inst, ::typ
     # off the inferred result type instead of the operand list.
     source = lookup!(kc, block, ops[1])
     from, to = argtype(jblock, ops[1]), inst[:type]
+    reject_microfloat(from, to)
     from === to && return source
     builder = bitwidth(to) > bitwidth(from) ? arith.extf : arith.truncf
     return push_result!(block, builder(source; out = mlir_type(kc.ctx, to), location = loc(kc.ctx)))
@@ -117,10 +135,11 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, jblock, inst, ::typ
     )
 end
 
-function emit_intrinsic!(kc::KernelContext, block::IR.Block, jblock, inst, ::typeof(vconvert), ops)
+function emit_intrinsic!(kc::KernelContext, block::IR.Block, jblock, inst, ::typeof(vcast), ops)
     # Element type first, value second, as with the scalar conversions.
     source = lookup!(kc, block, ops[2])
     from, to = eltype(argtype(jblock, ops[2])), eltype(inst[:type])
+    reject_microfloat(from, to)
     from === to && return source
     builder = if to <: Signed && from <: Signed
         bitwidth(to) > bitwidth(from) ? arith.extsi : arith.trunci
@@ -268,11 +287,43 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, jblock, inst, ::typ
     )
 end
 
+# The integer operations below compile for the vector unit only with some lane
+# widths and counts; the others fail in aiecc's instruction selection, or before
+# it. This is what building each one for 8-, 16- and 32-bit lanes at 8 to 64 lanes
+# found, as (bits, lanes); `nothing` stands for no restriction. There is no right
+# shift for any of them.
+const FULL_REGISTERS = ((8, 64), (16, 32), (32, 16))
+const INTEGER_VECTORS = (
+    vshl = ("`<<`", FULL_REGISTERS),
+    vand = ("`&`", ((8, 32), FULL_REGISTERS..., (16, 16), (16, 64), (32, 8), (32, 32))),
+    vor = ("`|`", ((8, 32), FULL_REGISTERS..., (16, 16), (16, 64), (32, 8), (32, 32))),
+    vxor = ("`xor`", nothing),
+    vlt = ("`vlt`", (FULL_REGISTERS..., (16, 64))),
+    veq = ("`veq`", ((16, 16), (16, 32), (16, 64), (32, 16), (32, 32))),
+)
+
+# Fail for an integer operation on vectors `V` that the vector unit has no
+# instruction for.
+function check_integer_vector(f::Symbol, @nospecialize(V))
+    T, N = eltype(V), lanes(V)
+    T <: Integer || return nothing
+    name, supported = INTEGER_VECTORS[f]
+    supported === nothing && return nothing
+    shapes = join(("$n lanes of $b bits" for (b, n) in supported), ", ")
+    (bitwidth(T), N) in supported ||
+        error("IRON: $name does not compile for $V: the vector unit has it for $shapes")
+    # The 8-bit comparison is the signed one.
+    (f === :vlt && T === UInt8) &&
+        error("IRON: $name does not compile for $V: 8-bit lanes compare as signed only")
+    return nothing
+end
+
 for (f, op) in (
         (:vand, :(arith.andi)), (:vor, :(arith.ori)), (:vxor, :(arith.xori)),
-        (:vshl, :(arith.shli)), (:vlshr, :(arith.shrui)),
+        (:vshl, :(arith.shli)),
     )
     @eval function emit_intrinsic!(kc::KernelContext, block::IR.Block, jblock, inst, ::typeof($f), ops)
+        check_integer_vector($(QuoteNode(f)), inst[:type])
         a, b = (lookup!(kc, block, o) for o in ops)
         return push_result!(
             block, $op(a, b; result = mlir_type(kc.ctx, inst[:type]), location = loc(kc.ctx))
@@ -284,6 +335,7 @@ end
 for (f, signed, unsigned, float) in ((:vlt, 2, 6, 4), (:veq, 0, 0, 1))
     @eval function emit_intrinsic!(kc::KernelContext, block::IR.Block, jblock, inst, ::typeof($f), ops)
         T = eltype(argtype(jblock, ops[1]))
+        check_integer_vector($(QuoteNode(f)), argtype(jblock, ops[1]))
         a, b = (lookup!(kc, block, o) for o in ops)
         builder, predicate = T <: AbstractFloat ? (arith.cmpf, $float) :
             T <: Unsigned ? (arith.cmpi, $unsigned) : (arith.cmpi, $signed)
@@ -317,6 +369,14 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, jblock, inst, ::typ
     lanes(from) == lanes(to) ||
         return push_result!(block, vector.bitcast(source; result = out, location = loc(kc.ctx)))
     return push_result!(block, arith.bitcast(source; out, location = loc(kc.ctx)))
+end
+
+function emit_intrinsic!(kc::KernelContext, block::IR.Block, jblock, inst, ::typeof(vunpack_rejected), ops)
+    V, T = inst[:type], argtype(jblock, ops[2])
+    K = argtype(jblock, ops[3])
+    k = K <: Val && !isempty(K.parameters) ? K.parameters[1] : "one that is not a literal"
+    why = unpack_obstacle(T <: Tile ? packed_format(eltype(T)) : nothing, V, T, k)
+    return error("IRON: cannot `vunpack` $V from a $T: $(something(why, "unsupported"))")
 end
 
 function emit_intrinsic!(kc::KernelContext, block::IR.Block, jblock, inst, ::typeof(vfma), ops)

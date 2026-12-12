@@ -60,7 +60,7 @@ end
 The MLIR type that a tile element of Julia type `T` lowers to.
 
 Overload this for element types MLIR.jl does not already map, which is how the
-FP8 formats are attached -- see `ext/`.
+microfloat formats are attached -- see `ext/`.
 """
 mlir_eltype(ctx::IR.Context, ::Type{T}) where {T} = IR.Type(T; context = ctx)
 # The `arith` dialect takes signless integers only; signedness is a property of the
@@ -70,10 +70,9 @@ mlir_eltype(ctx::IR.Context, ::Type{T}) where {T <: Unsigned} = IR.Type(signed(T
 """
     bitwidth(T) -> Int
 
-Width of `T` in bits, used to pick between widening and narrowing conversions.
-
-The default assumes `T` occupies whole bytes. Overload it for sub-byte formats,
-whose `sizeof` over-counts because they are stored one per byte.
+Width of `T` in bits as it is stored, used to pick between widening and narrowing
+conversions and to find how many elements fill a vector register. A microfloat
+narrower than a byte is stored one per byte and counts as 8 bits.
 """
 bitwidth(::Type{T}) where {T} = 8 * sizeof(T)
 

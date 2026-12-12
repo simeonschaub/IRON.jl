@@ -1,12 +1,12 @@
 # A custom abstract interpreter, so that kernels can be inferred against device
 # semantics rather than host ones.
 #
-# The motivating case is the FP8 formats. Their Julia packages implement
-# arithmetic and conversion in software -- unpacking to bits, renormalizing,
-# branching -- because a CPU has no FP8. Inferring a kernel against those methods
-# buries a single hardware conversion under a few hundred integer ops. An overlay
-# method table replaces just those methods with intrinsics the kernel compiler
-# knows how to emit, and leaves everything else alone.
+# The motivating case is the microfloat formats (FP8 and narrower). Their Julia
+# packages implement arithmetic and conversion in software -- unpacking to bits,
+# renormalizing, table lookups -- because a CPU has no such type, and none of that
+# is something a core should run. An overlay method table replaces just the scalar
+# conversions with an intrinsic whose lowering reports that a microfloat converts
+# only as a vector, and leaves everything else alone.
 #
 # Nothing is needed for the standard formats: Julia lowers `Float16`, `Float32`,
 # `Float64` and `BFloat16` arithmetic to intrinsics already, since LLVM has all

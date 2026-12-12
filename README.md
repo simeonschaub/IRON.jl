@@ -100,7 +100,8 @@ A kernel is generic in its element type: `examples/matmul.jl` writes one
 | `Float16` | `f16` | in f32, through compiler-rt calls -- see below |
 | `BFloat16` | `bf16` | in f32, through compiler-rt calls -- see below |
 | `Float32` | `f32` | `arith.mulf` / a call of `__addsf3` |
-| `Float8_E4M3FN`, `Float8_E5M2` | `f8E4M3FN`, `f8E5M2` | storage only -- see below |
+| `Float8_E4M3FN`, `Float8_E5M2` and the other microfloats | `i8` | stored as bytes, decoded in the kernel -- see below |
+| `Packed{F}`, `MX{F}` | `i8` | packed sub-byte microfloats and MX blocks -- see below |
 
 The first four need nothing special in Julia: it lowers their arithmetic to
 intrinsics already, `BFloat16` included, because LLVM has all four natively.
@@ -166,7 +167,7 @@ Measured on an NPU2 with `examples/matmul_vectorized.jl`, `BFloat16 -> Float32`
 `aievec.mac_elem` the C++ kernels reach via `aie::mmul`. That is the one
 combination the MAC is built out of. `Int16 -> Int32` stops in peano (`unable to
 legalize <16 x s32> G_MUL` -- the MAC widens i16 internally, so there is no i32
-vector multiply for an aievec op to sit on), and FP8 stops in aiecc.
+vector multiply for an aievec op to sit on).
 
 Two rules shape the kernel, and both fail loudly rather than silently:
 
@@ -199,33 +200,140 @@ constructed; its operators exist to be inferred. It does carry one unread field,
 because a type with a single inhabitant lets inference fold every intrinsic's
 result into that constant before the kernel compiler sees it.
 
-The FP8 formats are different, in a way worth knowing about. Their Julia
-packages implement arithmetic and conversion in software, since a CPU has no
-FP8, so inferring a kernel against those methods buries one hardware conversion
-under a few hundred integer ops. IRON therefore infers kernels under its own
-`AbstractInterpreter` with an overlay method table (`src/interpreter.jl`) that
-replaces just the FP8 conversions with an intrinsic, leaving everything else
-alone. `Float32(a[i, k])` then emits one `arith.extf`.
-
-FP8 arithmetic itself is deliberately not overlaid. The hardware computes in f16
-or f32 and uses FP8 as a storage format, which is the split cuTile makes too, so
-a kernel converts on load and accumulates in a wider type:
+The microfloat formats -- FP8 and the narrower FP6, FP4 and E8M0 -- are a storage
+format only. LLVM has no float type under 16 bits, so nothing downstream of MLIR
+can compile a conversion from one, and the hardware multiplies `BFloat16`. A
+microfloat tile is therefore a tile of bytes, one code in the low bits of each,
+and a kernel decodes it to `BFloat16` in the vector unit, 32 codes at a time, by
+converting a vector of it:
 
 ```julia
-function matmul_fp8!(a::Tile{Float8_E4M3FN,...}, b::..., c::Tile{Float32,...})
-    acc = zero(Float32)
-    for k in 1:K
-        acc += Float32(a[i, k]) * Float32(b[k, j])   # arith.extf, then f32 math
-    end
+codes = vload(Vec{32, Float8_E4M3FN}, a, i)   # a::Tile{Float8_E4M3FN, ...}
+x = Vec{32, BFloat16}(codes)                  # or vconvert(Vec{32, BFloat16}, codes)
+```
+
+The decoder is derived from the format's description, a `MicrofloatFormat`: its
+sign, exponent and significand bits, its exponent bias, and which codes are
+infinities and NaNs. It is written in Julia over `Vec` (`src/device/microfloat.jl`)
+and lowers to shifts, adds and selects on 16-bit lanes. Every format below is a
+subset of `BFloat16`, so the decode is exact, subnormals, infinities and NaNs
+included; a format that is not is rejected when the kernel is compiled.
+
+| package | types |
+|:--------|:------|
+| [Microfloats](https://github.com/JuliaMath/Microfloats.jl) | `Float8_E5M2`, `Float8_E4M3`, `Float8_E3M4`, `Float8_E4M3FN`, `Float8_E8M0FNU`, `Float8_E5M3FNU`, `Float6_E2M3FN`, `Float6_E3M2FN`, `Float4_E2M1FN`, and any type declared with `@microfloat` |
+| [DLFP8Types](https://github.com/chengchingwen/DLFP8Types.jl) | `Float8_E4M3FN`, `Float8_E5M2`, `Float8_E4M3FNUZ`, `Float8_E5M2FNUZ` |
+
+That is the only conversion a microfloat has. The integer operations of the
+decoder compile at 32 lanes and no other count, there is no scalar conversion
+(`Float32(a[i, k])` on a microfloat tile is rejected), and nothing converts to a
+microfloat.
+
+`examples/matmul_whole_array.jl` multiplies FP8 matrices this way. Each core
+decodes a tile into a `BFloat16` buffer of its own (a `scratch` tile of its
+`Worker`) and runs the `BFloat16` kernel on that.
+
+The types are attached through package extensions in `ext/`, which define
+`mlir_eltype` and `microfloat_format` for them. Another package's type needs the
+same two methods.
+
+### Packed storage
+
+A tile of `Float4_E2M1FN` or of a `Float6` type spends a byte on each code. In
+packed storage two 4-bit codes share a byte and four 6-bit codes share three. The
+element type of a packed tile or `NPUArray` is `Packed{F}`, one byte of codes, and
+its dimensions count bytes, so FIFOs, links and DMA patterns see what they move.
+On the host a `PackedArray{F}` indexes like an `Array{F}` over that memory:
+
+```julia
+x = Float4_E2M1FN.(rand(Float32, 4096, 64))
+p = pack(x)                       # PackedArray: size (4096, 64), 2048 x 64 bytes
+unpack(p) == x
+a = NPUArray(p)                   # NPUArray{Packed{Float4_E2M1FN}} of size (2048, 64)
+PackedArray(Array(a)) == x        # and back
+```
+
+The vector unit shifts left and masks within a 16-bit lane, and that is all the
+layout asks of it: it has no right shift for such lanes (neither `arith.shrui`
+nor `arith.shrsi` compiles) and no cheap way to move bits between lanes. Codes
+are stored in *groups* along the first dimension, 64 codes in 32 bytes for 4 bits
+and 128 codes in 96 bytes for 6 bits. Byte `j + 32m` of a group holds code
+`j + 32 (m + 1)` in its upper bits, where the decoder takes it without moving it,
+and a piece of code `j` in the 2 or 4 bits below, lowest piece first. For 4 bits
+that is code `j` in the low nibble of byte `j` and code `j + 32` in the high one.
+The first dimension of a packed array is a whole number of groups;
+`packed_size(F, dims)` gives the size in bytes for a size in codes.
+
+A kernel reads a group 32 codes at a time with `vunpack`, which loads the bytes,
+picks the codes out and decodes them. The run of the group is a literal:
+
+```julia
+# src::Tile{Packed{Float4_E2M1FN}, Tuple{32G}}, dst::Tile{BFloat16, Tuple{64G}}
+for g in 0:(G - 1)
+    vstore!(vunpack(Vec{32, BFloat16}, src, 1, 32g + 1), dst, 64g + 1)    # codes 1:32 of the group
+    vstore!(vunpack(Vec{32, BFloat16}, src, 2, 32g + 1), dst, 64g + 33)   # codes 33:64
 end
 ```
 
-FP8 comes from either [DLFP8Types](https://github.com/chengchingwen/DLFP8Types.jl)
-or [Microfloats](https://github.com/JuliaMath/Microfloats.jl), attached through
-package extensions in `ext/`. Add an element type by overloading `mlir_eltype`,
-and `bitwidth` too if it is sub-byte. Formats MLIR 18 lacks (the FNUZ variants,
-`Float8_E8M0FNU`, `Float6_*`, `Float4_*`) raise an unsupported-type error rather
-than being mapped onto a neighbouring format.
+A 6-bit group starts every 96 bytes and has runs 1 to 4.
+
+`examples/matmul_whole_array.jl` takes packed operands as well, and unpacks a
+tile into the same `BFloat16` buffer an FP8 tile is decoded into. A group need not
+fit in a column of a core's tile -- a 6-bit group is 128 codes and a tile has 64
+rows -- so the example stores a matrix in *chunks*: the fewest whole columns of a
+tile that are whole groups end to end (one column of 64 rows for 4 bits, two for
+6 bits, 16 for the 1024 values of an MX superblock). The host array is the chunks,
+band of 64 rows after band, so its memory is what the cores receive and the DMA
+patterns that cut a plain matrix into tiles cut it the same way.
+
+### MX blocks
+
+The OCP Microscaling formats (MXFP8, MXFP6, MXFP4, MXINT8) store 32 elements with
+one shared scale, a power of two in a byte `X`: a value is the element times
+`2^(X - 127)`, all values of a block are NaN if `X` is 255, and an infinite or NaN
+element is its own value. The element type of a tile of them is `MX{F}`, again
+one byte with dimensions that count bytes. `F` is a microfloat type or, for
+MXINT8, `Int8`: a two's-complement byte `c` that stands for `c / 64`. The specification leaves the layout to
+the implementation; IRON stores blocks 32 to a *superblock*, the 32 scales first
+and the 1024 elements after them, one per byte for an FP8 type or `Int8` and packed
+as above for a narrower one (1056, 800 and 544 bytes). `mx_size(F, dims)` gives the size in
+bytes for a size in values.
+
+On the host an `MXArray{F}` indexes as the values, in `Float32`:
+
+```julia
+mx = MXArray{Float4_E2M1FN}(randn(Float32, 4096, 64))   # scale and round each block
+mx = MXArray(scales, elements)                          # or from the codes: 128 x 64 and 4096 x 64
+a = NPUArray(mx)                                        # NPUArray{MX{Float4_E2M1FN}}, 2176 x 64 bytes
+```
+
+Converting values follows the specification: the scale of a block is the largest
+power of two up to its largest magnitude, over the largest power of two among the
+elements, and the elements are rounded to nearest and clamped to the largest one.
+The clamp can change a block's largest value: `Float8_E4M3FN` ends at 1.75 x 2^8,
+so 240 = 1.875 x 2^7 becomes 224, and `Int8` is clamped to 127/64 in either
+direction, which leaves -128 unused.
+
+A kernel reads one block at a time, with the element's exponent moved by the
+scale after decoding:
+
+```julia
+# src::Tile{MX{Float8_E4M3FN}, Tuple{1056}}: 32 blocks. With packed elements a
+# group is 2 or 4 blocks, named by the literal that is 1 here.
+for g in 1:32
+    vstore!(vunpack(Vec{32, BFloat16}, src, 1, g, 1), dst, 32g - 31)
+end
+```
+
+`BFloat16` holds every MX value from `2^-126` up. Past its largest value the
+result is infinite, which is where the specification leaves the result to the
+implementation. An `Int8` element is decoded with the same operations as a
+microfloat: its magnitude, at most 128, fits the 8-bit significand of a
+`BFloat16`, and is shifted up to it in three compare-and-select steps. A nonzero
+value below `2^-126` would be a subnormal `BFloat16`, or for MXFP8 not a
+`BFloat16` at all, and a kernel decodes it to zero with the sign of
+the element. `NPUArray(mx)` therefore refuses blocks that hold such values;
+`NPUArray(parent(mx))` uploads them regardless.
 
 ## Designs that use the whole array
 
@@ -285,6 +393,28 @@ are stored row by row.
 `max` and `min` work lane-wise on `Vec`s, and `vwindow(a, b, r)` takes `N` lanes
 starting at lane `r` of `a` followed by `b`, which is how a kernel reads a vector
 that does not start on a register boundary.
+
+Integer vectors also have `&`, `|`, `xor`, `<<` by a literal, the comparisons
+`vlt(a, b)` and `veq(a, b)`, `vselect(mask, a, b)` and `vreinterpret(Vec{N,T}, v)`.
+The vector unit has an instruction for each at some lane widths and counts only.
+This is what compiles and computes the right result on AIE2p, out of 8-, 16- and
+32-bit lanes at 8 to 64 lanes; IRON rejects the rest of `<<`, `&`, `|`, `vlt` and
+`veq` by name when the kernel is compiled:
+
+| operation | 8-bit lanes | 16-bit lanes | 32-bit lanes |
+|:----------|:------------|:-------------|:-------------|
+| `<<` | 64 | 32 | 16 |
+| `>>`, `>>>` | none | none | none |
+| `&`, `\|` | 32, 64 | 16, 32, 64 | 8, 16, 32 |
+| `xor`, `+`, `-` | 16, 32, 64 | 16, 32, 64 | 8, 16, 32 |
+| `vlt` with `vselect` | 64, signed only | 32, 64 | 16 |
+| `veq` with `vselect` | none | 16, 32, 64 | 16, 32 |
+| `max`, `min` | 64, signed only | 32, 64 | 16 |
+| `vreinterpret` to the float of the same width | | 16, 32, 64 | 8, 16, 32 |
+
+There is no right shift of either kind at any of these, so `Vec` has no `>>` or
+`>>>`: code that needs bits moved down arranges for them to be where they are
+needed, as the packed layout does.
 
 A memory tile can also change the size of what it relays. A FIFO with a `consumer`
 tile type carries large objects, which the host fills in long contiguous runs, and

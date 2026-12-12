@@ -15,7 +15,6 @@
 
 using IRON
 using BFloat16s: BFloat16
-using DLFP8Types: Float8_E4M3FN
 
 # One tile per core. A real design tiles a larger matrix over these.
 const M, K, N = 8, 8, 8
@@ -46,8 +45,6 @@ end
 This is the shape the accelerator is built around: it multiplies bf16 (or i8/i16)
 and accumulates into something wider, so a kernel widens each element on load and
 adds in the accumulator's type. `Float32(a[i, k])` is one `arith.extf`.
-
-The same source serves any narrow input type, FP8 included -- see `fp8.jl`.
 """
 function matmul_mixed!(
         a::Tile{Tin, Tuple{M, K}}, b::Tile{Tin, Tuple{K, N}}, c::Tile{Tacc, Tuple{M, N}}
@@ -154,7 +151,7 @@ else
     end
 
     println("\nnarrow operands, wide accumulator -- the shape the hardware is built for:\n")
-    for (Tin, Tacc) in ((BFloat16, Float32), (Float8_E4M3FN, Float32))
+    for (Tin, Tacc) in ((BFloat16, Float32),)
         mlir = generate_mlir(
             matmul_program(matmul_mixed!, square(Tin), square(Tin), square(Tacc))
         )
