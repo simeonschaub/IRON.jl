@@ -487,81 +487,11 @@ end
 
 # --- launches ---------------------------------------------------------------------
 
-# The `@fuse` expression being evaluated by a task: its products that have not run
-# yet, which run as one launch when the expression ends or the host needs one of
-# their arrays, and the arrays it took from the pool for intermediate results,
-# which go back there when it ends.
-struct FuseScope
-    ops::Vector{MatMulOp}
-    temporaries::Vector{NPUArray}
-end
-
+# The products of the `@fuse` expression being evaluated by this task, which run
+# as one launch when the expression ends or the host needs one of their arrays.
 const PENDING_KEY = :IRON_pending_products
 
-pending() = get(task_local_storage(), PENDING_KEY, nothing)::Union{Nothing, FuseScope}
-
-# --- intermediate results ---------------------------------------------------------
-
-# Arrays that held the intermediate results of `@fuse` expressions which have
-# ended, by element type and size, least recently returned first. Allocating a
-# buffer on the device takes about as long per megabyte as a launch moves it, so
-# an expression evaluated again takes its intermediates from here.
-const ARRAY_POOL = Tuple{Type, Dims, NPUArray}[]
-const ARRAY_POOL_LOCK = ReentrantLock()
-
-# The most memory the pool holds on to, in bytes.
-const ARRAY_POOL_LIMIT = 512 * 1024^2
-
-"""
-    empty_pool!()
-
-Let go of the arrays kept for the intermediate results of [`@fuse`](@ref)
-expressions.
-"""
-empty_pool!() = (lock(() -> empty!(ARRAY_POOL), ARRAY_POOL_LOCK); nothing)
-
-# An array for an intermediate result of the current `@fuse` expression: from the
-# pool if it has one of this kind. Its contents are whatever they were.
-function temporary(::Type{T}, dims::Dims) where {T}
-    scope = pending()
-    scope === nothing && return _npu_empty(T, dims)
-    x = lock(ARRAY_POOL_LOCK) do
-        i = findlast(((S, d, _),) -> S === T && d == dims, ARRAY_POOL)
-        i === nothing ? nothing : popat!(ARRAY_POOL, i)[3]
-    end
-    x === nothing && (x = _npu_empty(T, dims))
-    push!(scope.temporaries, x)
-    return x
-end
-
-"""
-    keep!(x)
-
-Take `x` off the intermediate results of the current [`@fuse`](@ref) expression,
-if it is one: something other than a matrix product of the expression has seen
-it, so it is not reused when the expression ends.
-"""
-function keep!(x::NPUArray)
-    scope = pending()
-    scope === nothing || filter!(y -> y !== x, scope.temporaries)
-    return x
-end
-keep!(x) = x
-
-# Return the intermediate results of `scope`, which has ended, to the pool.
-function release!(scope::FuseScope)
-    lock(ARRAY_POOL_LOCK) do
-        for x in scope.temporaries
-            sizeof(x.data) <= ARRAY_POOL_LIMIT || continue
-            push!(ARRAY_POOL, (eltype(x), size(x), x))
-        end
-        while sum(((_, _, x),) -> sizeof(x.data), ARRAY_POOL; init = 0) > ARRAY_POOL_LIMIT
-            popfirst!(ARRAY_POOL)
-        end
-    end
-    empty!(scope.temporaries)
-    return nothing
-end
+pending() = get(task_local_storage(), PENDING_KEY, nothing)::Union{Nothing, Vector{MatMulOp}}
 
 """
     flush!()
@@ -575,11 +505,11 @@ Consecutive products run as one launch where they can share a design: products o
 copy of another's result. Others run as launches of their own, in order.
 """
 function flush!()
-    scope = pending()
-    (scope === nothing || isempty(scope.ops)) && return nothing
+    queue = pending()
+    (queue === nothing || isempty(queue)) && return nothing
     # Emptied first: running a launch reads arrays, which flushes.
-    ops = copy(scope.ops)
-    empty!(scope.ops)
+    ops = copy(queue)
+    empty!(queue)
     launch = MatMulOp[]
     while !isempty(ops)
         op = popfirst!(ops)
@@ -598,18 +528,15 @@ end
 
 Call `f(args...)` with the matrix products it computes collected into as few
 launches as possible; this is what [`@fuse`](@ref) wraps its expression in. The
-products have run when `fusing` returns, and the arrays the expression took for
-its intermediate results are free for the next one.
+products have run when `fusing` returns.
 """
 function fusing(f, args...)
     pending() === nothing || return f(args...)
     storage = task_local_storage()
-    scope = FuseScope(MatMulOp[], NPUArray[])
-    storage[PENDING_KEY] = scope
+    storage[PENDING_KEY] = MatMulOp[]
     try
         result = f(args...)
         flush!()
-        release!(scope)
         return result
     finally
         delete!(storage, PENDING_KEY)
@@ -639,11 +566,11 @@ function fused_matmul!(c::NPUArray, fused, p::MatMul{S, T}, arguments) where {S,
         )
     end
     op = MatMulOp(fused, c, p.a, p.b, collect(NPUArray, arguments))
-    scope = pending()
-    if scope === nothing
+    queue = pending()
+    if queue === nothing
         matmul_plan([op])([op])
     else
-        push!(scope.ops, op)
+        push!(queue, op)
     end
     return c
 end

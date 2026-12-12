@@ -118,79 +118,37 @@ end
     @test_throws "has no elements until it is computed" lazy_product(A, B)[1, 1]
 end
 
-@testset "intermediate results of @fuse" begin
-    using IRON: intermediates, pooled, keep!, release!, FuseScope, ARRAY_POOL, empty_pool!
-    # Assigned a broadcast over a product and then only multiplied.
-    network = quote
-        h1 = BFloat16.(relu.(W1 * x .+ b1))
-        h2 = BFloat16.(relu.(W2 * h1 .+ b2))
-        return softmax(W3 * h2 .+ b3; dims = 1)
-    end
-    @test intermediates(network) == [:h1, :h2]
-    looped = quote
-        h = x
-        for W in Ws
-            h = BFloat16.(relu.(W * h))
-        end
-        softmax(W3 * h .+ b3)
-    end
-    @test intermediates(looped) == [:h]
-    # Whatever is returned, assigned on, passed to a function, captured, read
-    # before the expression assigns it or not the result of a product is not one.
-    @test intermediates(:(h = BFloat16.(relu.(W * x)); h)) == []
-    @test intermediates(:(h = BFloat16.(relu.(W * x)))) == []
-    @test intermediates(:(a = h = BFloat16.(relu.(W * x)); W * h)) == []
-    @test intermediates(:(h = BFloat16.(relu.(W * x)); g(h); W * h)) == []
-    @test intermediates(:(h = BFloat16.(relu.(W * x)); map(i -> W * h, 1:2))) == []
-    @test intermediates(:(h = BFloat16.(relu.(W * x)); c .= W * h; h .= 0)) == []
-    @test intermediates(:(h = BFloat16.(relu.(W * x)); @views W * h)) == []
-    read_first = quote
-        for W in Ws
-            h = BFloat16.(relu.(W * h))
-        end
-        softmax(W3 * h)
-    end
-    @test intermediates(read_first) == []
-    @test intermediates(:(h = BFloat16.(x .+ 1); W * h)) == []
-
-    # The macro makes them variables of its own function and marks their values.
-    count_pooled(ex) = ex === pooled ? 1 : ex isa Expr ? sum(count_pooled, ex.args; init = 0) : 0
+@testset "results of @fuse are arrays of their own" begin
+    # `@fuse` adds nothing to an expression but the lazy products and the
+    # function that collects them: no variables of its own, no arrays kept.
     expanded = @macroexpand @fuse function net(x, W1, b1, W2, b2, W3, b3)
         h1 = BFloat16.(relu.(W1 * x .+ b1))
         h2 = BFloat16.(relu.(W2 * h1 .+ b2))
         return W3 * h2 .+ b3
     end
-    @test count_pooled(expanded) == 2
-    @test count_pooled(@macroexpand @fuse h = BFloat16.(relu.(W * x))) == 0
-    # They are variables of the fused function alone, even where the code
-    # around it has one of the same name.
+    heads(ex) = ex isa Expr ? vcat(ex.head, map(heads, ex.args)...) : Symbol[]
+    @test !(:local in heads(expanded))
+    # A function defined in a function assigns the variables it captures, as it
+    # does without the macro.
     a, b = rand(Float32, 4, 4), rand(Float32, 4, 4)
-    function shadowed()
+    function captured()
         h = nothing
         @fuse inner() = begin
             h = relu.(a * b)
             a * h
         end
-        return h, inner()
+        return inner(), h
     end
-    @test shadowed() == (nothing, a * relu.(a * b))
+    @test captured() == (a * relu.(a * b), relu.(a * b))
 
-    # The arrays go back to the pool when the expression ends, unless something
-    # else has seen them.
-    empty_pool!()
-    x, y = host_array(BFloat16, 4, 4), host_array(BFloat16, 4, 4)
-    scope = FuseScope(MatMulOp[], NPUArray[x, y])
-    task_local_storage(IRON.PENDING_KEY, scope) do
-        @test keep!(x) === x
-        @test keep!(3) == 3
-    end
-    @test only(scope.temporaries) === y
-    release!(scope)
-    @test isempty(scope.temporaries)
-    @test length(ARRAY_POOL) == 1 && ARRAY_POOL[1][3] === y
-    empty_pool!()
-    @test isempty(ARRAY_POOL)
-    @test IRON.pending() === nothing
+    # The array for a result, to store into with `.=` or `mul!`: of the size of
+    # the product, and of its element type unless another is given.
+    W, x = host_array(BFloat16, 64, 128), host_array(BFloat16, 128, 256)
+    @test size(MatMul(W, x)) == (64, 256)
+    @test_throws DimensionMismatch MatMul(x, W)
+    # (Allocating needs a device; which methods there are does not.)
+    @test which(similar, Tuple{MatMul}).module === IRON
+    @test which(similar, Tuple{MatMul, Type{BFloat16}}).module === IRON
 end
 
 @testset "fused functions" begin
@@ -494,26 +452,21 @@ activation(x) = activation_helper(x) + x
     @test key() != second_key
     @test IRON.fused_world(nothing, BFloat16) == 0
 
-    # The collected products and intermediate arrays are a task's own, and the
-    # pool takes arrays from any number of tasks.
-    IRON.empty_pool!()
+    # The products an expression collects are its task's own.
     seen = Threads.Atomic{Int}(0)
     @sync for _ in 1:16
         Threads.@spawn for _ in 1:50
             IRON.fusing() do
-                scope = IRON.pending()
-                isempty(scope.ops) && isempty(scope.temporaries) || error("another task's scope")
-                push!(scope.temporaries, host_array(BFloat16, 4, 4))
+                queue = IRON.pending()
+                isempty(queue) || error("another task's products")
                 yield()
-                length(scope.temporaries) == 1 || error("another task's array")
+                IRON.pending() === queue || error("another task's queue")
                 Threads.atomic_add!(seen, 1)
             end
         end
     end
     @test seen[] == 800
-    @test length(IRON.ARRAY_POOL) == 800
     @test IRON.pending() === nothing
-    IRON.empty_pool!()
     # One launch at a time, and a plan's buffers for one call at a time.
     @test IRON.DEVICE_LOCK isa ReentrantLock
     @test fieldtype(IRON.MatMulPlan, :lock) === ReentrantLock

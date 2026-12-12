@@ -304,7 +304,9 @@ than the operands': `Float32` for `BFloat16` and `Int32` for `Int8` (see
 [`acctype`](@ref)).
 
 A `MatMul` refers to its operands and reads them when it is materialized, by
-broadcasting over it or with `copy`, `NPUArray` or `Array`.
+broadcasting over it or with `copy`, `NPUArray` or `Array`. `similar(p)` and
+`similar(p, T)` compute nothing: they allocate an `NPUArray` of the product's
+size, for the product or for a function of it with elements of `T`.
 """
 struct MatMul{S, T, TA <: NPUArray{T, 2}, TB <: NPUArray{T, 2}} <: AbstractMatrix{S}
     a::TA
@@ -328,6 +330,11 @@ MatMul(a::NPUMatrix, b::NPUMatrix) = error(
 )
 
 Base.size(p::MatMul) = (size(p.a, 1), size(p.b, 2))
+
+# An array for the product or for a function of it: nothing is computed.
+Base.similar(p::MatMul{S}) where {S} = NPUArray{S}(undef, size(p))
+Base.similar(p::MatMul, ::Type{T}) where {T} = NPUArray{T}(undef, size(p))
+Base.similar(p::MatMul, ::Type{T}, dims::Dims) where {T} = NPUArray{T}(undef, dims)
 
 Base.getindex(::MatMul, ::Int...) = error(
     "IRON: a lazy matrix product has no elements until it is computed; `copy` it, \
@@ -384,26 +391,7 @@ What [`@fuse`](@ref) turns `a * b` into inside a broadcast expression: the
 [`MatMul`](@ref) of two [`NPUArray`](@ref) matrices, and `a * b` for anything else.
 """
 lazy_product(a::NPUMatrix, b::NPUMatrix) = MatMul(a, b)
-lazy_product(a, b) = keep!(a) * keep!(b)
-
-"""
-    eager_product(a, b)
-
-What [`@fuse`](@ref) turns `a * b` into outside a broadcast expression when an
-operand is an intermediate result of the expression: `a * b`.
-"""
-eager_product(a::NPUMatrix, b::NPUMatrix) = a * b
-eager_product(a, b) = keep!(a) * keep!(b)
-
-"""
-    pooled(x)
-
-The identity, which [`@fuse`](@ref) broadcasts over an expression whose result is
-an intermediate one: an array that only matrix products of the same `@fuse`
-expression use. Such a result is stored in an array that the next `@fuse`
-expression to end up with one of the same kind stores its own in.
-"""
-pooled(x) = x
+lazy_product(a, b) = a * b
 
 # Whether `head` is a dotted operator (`.+`) or a dotted assignment (`.=`, `.+=`).
 function isdotted(head::Symbol)
@@ -466,82 +454,8 @@ function assigned_variables(lhs)
     return reduce(vcat, map(assigned_variables, lhs.args); init = Symbol[])
 end
 
-# Whether the value of `ex` is a broadcast expression.
-is_broadcast(ex) = (Meta.isexpr(ex, :., 2) && Meta.isexpr(ex.args[2], :tuple)) ||
-    (Meta.isexpr(ex, :call) && ex.args[1] isa Symbol && isdotted(ex.args[1]))
-
-# Whether `ex` has a 2-argument `*` in it.
-has_product(ex) = ex isa Expr &&
-    ((Meta.isexpr(ex, :call, 3) && ex.args[1] === :*) || any(has_product, ex.args))
-
-# The variables of `body` that hold intermediate results: assigned a broadcast
-# over a product, and read by nothing but matrix products. Such a variable occurs
-# only as the left-hand side of plain assignments whose own value is not used, and
-# after the first of them as an operand of a 2-argument `*`, and nowhere that this
-# cannot be seen.
-function intermediates(body)
-    candidates = Set{Symbol}()
-    assigned = Set{Symbol}()
-    spoiled = Set{Symbol}()
-    # `unused` says that the value of `ex` itself goes nowhere.
-    function visit(ex, opaque, unused)
-        if ex isa Symbol
-            push!(spoiled, ex)
-        elseif ex isa Expr
-            opaque = opaque || is_opaque(ex)
-            if !opaque && Meta.isexpr(ex, :(=), 2) && ex.args[1] isa Symbol
-                name, value = ex.args
-                visit(value, opaque, false)
-                if !unused
-                    push!(spoiled, name)
-                elseif is_broadcast(value) && has_product(value)
-                    push!(candidates, name)
-                end
-                push!(assigned, name)
-            elseif !opaque && Meta.isexpr(ex, :call, 3) && ex.args[1] === :*
-                for arg in ex.args[2:3]
-                    arg isa Symbol && arg in assigned || visit(arg, opaque, false)
-                end
-            elseif !opaque && ex.head === :block
-                for (i, arg) in enumerate(ex.args)
-                    visit(arg, opaque, unused || i < length(ex.args))
-                end
-            elseif !opaque && ex.head in (:for, :while)
-                visit(ex.args[1], opaque, false)
-                visit(ex.args[2], opaque, true)
-            else
-                foreach(arg -> visit(arg, opaque, false), ex.args)
-            end
-        end
-        return nothing
-    end
-    visit(body, false, false)
-    return sort!(collect(setdiff(candidates, spoiled)))
-end
-
-# Mark the intermediate results `names` in `ex`, whose broadcast products have
-# been rewritten: their values come from the pool, and a product that is computed
-# on its own goes through `eager_product`.
-function pool_intermediates(ex, names)
-    (ex isa Expr && !is_opaque(ex)) || return ex
-    args = Any[pool_intermediates(arg, names) for arg in ex.args]
-    if Meta.isexpr(ex, :(=), 2) && ex.args[1] in names && is_broadcast(ex.args[2])
-        return Expr(:(=), ex.args[1], Expr(:., pooled, Expr(:tuple, args[2])))
-    elseif Meta.isexpr(ex, :call, 3) && ex.args[1] === :* && any(in(names), ex.args[2:3])
-        return Expr(:call, eager_product, args[2:3]...)
-    end
-    return Expr(ex.head, args...)
-end
-
-# What `@fuse` evaluates for `body`, of which the variables `kept` are needed
-# afterwards. The intermediate results are variables of the function this is
-# evaluated in, whatever variables there are around it, so that nothing else can
-# reach their arrays.
-function fused_body(body, kept = Symbol[])
-    names = setdiff(intermediates(body), kept)
-    fused = pool_intermediates(fuse_products(body, false), names)
-    return isempty(names) ? fused : Expr(:block, Expr(:local, names...), fused)
-end
+# What `@fuse` evaluates for `body`.
+fused_body(body) = fuse_products(body, false)
 
 # Reject what an expression evaluated in a function of its own would do
 # differently from the expression where it stands: return from the enclosing
@@ -589,7 +503,7 @@ function fused_block(block)
     value = gensym(:value)
     inner = Expr(
         :->, Expr(:tuple, exported...),
-        Expr(:block, :($value = $(fused_body(block, exported))), Expr(:tuple, value, exported...)),
+        Expr(:block, :($value = $(fused_body(block))), Expr(:tuple, value, exported...)),
     )
     inputs = [
         Expr(:if, Expr(:macrocall, Symbol("@isdefined"), LineNumberNode(0), v), v, Unassigned())
@@ -613,7 +527,7 @@ end
 Fuse the elementwise functions in `expr` into the matrix products they are
 applied to, and the products into as few launches as possible. `expr` is a
 function definition, an assignment, a `begin` block or any other expression, and
-means what it means without the macro. Three things change in how it is computed:
+means what it means without the macro. Two things change in how it is computed:
 
 - A product `A * B` of [`NPUArray`](@ref) matrices written as an operand of a
   broadcast is not computed on its own: the broadcast and the product become one
@@ -625,15 +539,14 @@ means what it means without the macro. Three things change in how it is computed
   programs (see [`flush!`](@ref)). Loading another design onto the array takes
   about as long as a small product, so this is what makes a sequence of different
   products, such as the layers of a network, cost little more than their sum.
-- An intermediate result is stored in an array that is used again. That is a
-  variable which is first assigned in the expression, is assigned a broadcast over
-  a product, and is used only as an operand of `*` (`h1` and `h2` below). It is a
-  variable of the expression alone, so its array cannot be reached once the
-  expression has ended, and the next `@fuse` expression with an intermediate
-  result of the same type and size stores its own there instead of allocating
-  one, which takes as long as a small product. Any other result is a new array
-  every time: what the expression returns or assigns to other variables, and
-  whatever it passes to a function or uses in any other way.
+Memory is allocated as the expression says, too: a result assigned with `=` or
+returned is a new [`NPUArray`](@ref) every time, and `.=` and [`mul!`](@ref) store
+into an array that exists. Allocating takes about as long as launching for the
+megabyte it moves, so a function that is called again and again is better given
+its arrays, made once with `similar`:
+
+      h1 = similar(MatMul(W1, x), BFloat16)     # the size of W1 * x
+      @fuse h1 .= BFloat16.(relu.(W1 * x .+ b1))
 
       relu(x) = max(x, zero(x))
 
@@ -649,8 +562,8 @@ What can be fused is a function of the product's elements, of numbers, and of
 `NPUArray` vectors with one element per row of the product (a bias), of the
 operands' element type for `BFloat16` and of `Int32` for `Int8` operands, whose
 product is `Int32`: there `shift_round_saturate.(Int8, ..., shift)` around the
-expression stores it as `Int8`, an operand for the next product. The functions are called with [`Vec`](@ref)s, as
-described for [`Fused`](@ref). The element type of the result is the one Julia's
+expression stores it as `Int8`, an operand for the next product. The functions
+are called with [`Vec`](@ref)s, as described for [`Fused`](@ref). The element type of the result is the one Julia's
 broadcasting gives, so a conversion written in the expression (`BFloat16.(...)`)
 or assigning into an array of another element type narrows the product in the
 cores as well. Operands of a broadcast that are products of other things than
@@ -735,7 +648,7 @@ end
 function fuse_node(bc::Broadcast.Broadcasted, product::Ref, arguments::Vector{NPUArray})
     f = bc.f
     args = Any[fuse_node(arg, product, arguments) for arg in bc.args]
-    (f === identity || f === pooled) && length(args) == 1 && return only(args)
+    f === identity && length(args) == 1 && return only(args)
     f isa Type && return Apply{Type{f}, Tuple{args...}}
     Base.issingletontype(typeof(f)) || error(
         "IRON: $f captures values, which a core program cannot receive; broadcast a \
@@ -805,10 +718,8 @@ function Base.copy(bc::Broadcast.Broadcasted{MatMulStyle})
         "IRON: the element type of this broadcast expression is not concrete ($O); \
         its functions must be type-stable on the element types involved"
     )
-    # The launch writes every element, so the buffer need not be cleared, and can
-    # be one that held an intermediate result before.
-    dest = bc.f === pooled ? temporary(O, size(bc)) : _npu_empty(O, size(bc))
-    return copyto!(dest, bc)
+    # The launch writes every element, so the buffer need not be cleared.
+    return copyto!(_npu_empty(O, size(bc)), bc)
 end
 
 function Base.copyto!(dest::NPUArray, bc::Broadcast.Broadcasted{MatMulStyle})

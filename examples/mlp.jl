@@ -33,11 +33,42 @@ relu(x) = max(x, zero(x))
     return softmax(W3 * h2 .+ b3; dims = 1)
 end
 
+# `mlp` allocates its results, as the same code does on host arrays: two hidden
+# arrays and the logits on every call. Allocating on the device takes time, about
+# as much as launching for the megabyte it moves, so a network that is called
+# again and again stores into arrays made once. `MatMul(W, x)` is the product
+# not yet computed, and `similar` of it an array of its size.
+struct Activations{H, L}
+    h1::H
+    h2::H
+    logits::L
+end
+function Activations(x, W1, W2, W3)
+    h1 = similar(MatMul(W1, x), BFloat16)
+    h2 = similar(MatMul(W2, h1), BFloat16)
+    return Activations(h1, h2, similar(MatMul(W3, h2)))
+end
+
+@fuse function mlp!(a::Activations, x, W1, b1, W2, b2, W3, b3)
+    a.h1 .= BFloat16.(relu.(W1 * x .+ b1))
+    a.h2 .= BFloat16.(relu.(W2 * a.h1 .+ b2))
+    a.logits .= W3 * a.h2 .+ b3
+    return softmax(a.logits; dims = 1)
+end
+
 # A layer's `Int32` sums are scaled back to `Int8` by `2^-shift`.
 @fuse function qmlp(x, W1, b1, W2, b2, W3, b3, shift)
     h1 = shift_round_saturate.(Int8, relu.(W1 * x .+ b1), shift)
     h2 = shift_round_saturate.(Int8, relu.(W2 * h1 .+ b2), shift)
     return shift_round_saturate.(Int8, W3 * h2 .+ b3, shift)
+end
+
+# The same into arrays of the caller's, here three `Int8` matrices.
+@fuse function qmlp!(y, h1, h2, x, W1, b1, W2, b2, W3, b3, shift)
+    h1 .= shift_round_saturate.(Int8, relu.(W1 * x .+ b1), shift)
+    h2 .= shift_round_saturate.(Int8, relu.(W2 * h1 .+ b2), shift)
+    y .= shift_round_saturate.(Int8, W3 * h2 .+ b3, shift)
+    return y
 end
 
 # The quantized network on the host, in `Float32`: the sums are integers below
@@ -119,14 +150,20 @@ function run_case(sizes, batch)
         the host's by up to $difference, more than $TOLERANCE"
     )
 
+    activations = Activations(npu_x, on_npu[1], on_npu[3], on_npu[5])
+    mlp!(activations, npu_x, on_npu...) == p || error(
+        "MLP $(join(sizes, '-')), batch $batch: `mlp!` and `mlp` give different results"
+    )
     npu = time_ms(() -> mlp(npu_x, on_npu...))
+    preallocated = time_ms(() -> mlp!(activations, npu_x, on_npu...))
     floats = [Float32.(p) for p in params]
     xf = Float32.(x)
     buffers = [zeros(Float32, n, batch) for n in sizes[2:end]]
     cpu = time_ms(() -> mlp_float32!(buffers..., xf, floats...))
     @printf(
-        "MLP %-18s batch %5d   max |p - p_host| %.1e, classes agree %d/%d   first call %5.1f s   NPU %7.3f ms (median %7.3f)   CPU Float32, %d threads %7.3f ms (median %7.3f)\n",
-        join(sizes, '-'), batch, difference, agree, batch, compile_s, npu..., BLAS.get_num_threads(), cpu...,
+        "MLP %-18s batch %5d   max |p - p_host| %.1e, classes agree %d/%d   first call %5.1f s   NPU mlp %7.3f ms (median %7.3f), mlp! %7.3f ms (median %7.3f)   CPU Float32, %d threads %7.3f ms (median %7.3f)\n",
+        join(sizes, '-'), batch, difference, agree, batch, compile_s, npu..., preallocated...,
+        BLAS.get_num_threads(), cpu...,
     )
     return nothing
 end
@@ -148,11 +185,16 @@ function run_quantized(sizes, batch; shift = 11)
         "quantized MLP $(join(sizes, '-')), batch $batch: $(count(y .!= expected)) of \
         $(length(y)) outputs of the NPU differ from the host's"
     )
+    outputs = [NPUArray{Int8}(undef, n, batch) for n in (sizes[2], sizes[3], sizes[4])]
+    Array(qmlp!(outputs[3], outputs[1], outputs[2], npu_x, on_npu..., shift)) == expected || error(
+        "quantized MLP $(join(sizes, '-')), batch $batch: `qmlp!` differs from the host"
+    )
     npu = time_ms(() -> qmlp(npu_x, on_npu..., shift))
+    preallocated = time_ms(() -> qmlp!(outputs[3], outputs[1], outputs[2], npu_x, on_npu..., shift))
     cpu = time_ms(() -> qmlp_float32!(buffers..., xf, floats..., shift))
     @printf(
-        "MLP %-18s batch %5d   Int8, equal to the host's                         first call %5.1f s   NPU %7.3f ms (median %7.3f)   CPU Float32, %d threads %7.3f ms (median %7.3f)\n",
-        join(sizes, '-'), batch, compile_s, npu..., BLAS.get_num_threads(), cpu...,
+        "MLP %-18s batch %5d   Int8, equal to the host's                         first call %5.1f s   NPU qmlp %6.3f ms (median %7.3f), qmlp! %6.3f ms (median %7.3f)   CPU Float32, %d threads %7.3f ms (median %7.3f)\n",
+        join(sizes, '-'), batch, compile_s, npu..., preallocated..., BLAS.get_num_threads(), cpu...,
     )
     return nothing
 end

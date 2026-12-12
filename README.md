@@ -435,12 +435,30 @@ the CPU in `Float32` (OpenBLAS, 8 threads):
 
 The small network is limited by moving its data and by launching at all, which
 is where one launch and results that come back as `BFloat16` pay; the wide one is
-limited by the kernel, and there the routes differ by little. `mlp` as written
-above takes about as long: its hidden activations `h1` and `h2` are used by
-nothing but the next product, so `@fuse` keeps their arrays for the next call
-instead of allocating them, which would add 0.3 ms at batch 1024 of the small
-network and 1.3 ms at 4096. What a fused function returns is always a new array.
-The softmax adds 0.05 and 0.3 ms.
+limited by the kernel, and there the routes differ by little.
+
+`mlp` as written above allocates what it assigns, like the same code on host
+arrays: two hidden arrays and the logits on every call. On the device that takes
+about as long as launching does for the megabyte it moves, 0.3 ms at batch 1024
+of the small network and 1.3 ms at 4096. `@fuse` does not hide that. A network
+that is called again and again stores into arrays made once, with `.=`:
+
+```julia
+h1 = similar(MatMul(W1, x), BFloat16)     # MatMul(W1, x) is W1 * x not yet computed
+h2 = similar(MatMul(W2, h1), BFloat16)
+logits = similar(MatMul(W3, h2))          # Float32, the type of the product
+
+@fuse function mlp!(logits, h1, h2, x, W1, b1, W2, b2, W3, b3)
+    h1 .= BFloat16.(relu.(W1 * x .+ b1))
+    h2 .= BFloat16.(relu.(W2 * h1 .+ b2))
+    logits .= W3 * h2 .+ b3
+    return softmax(logits; dims = 1)
+end
+```
+
+It is the same launch. `examples/mlp.jl` times both: 3.0 ms for `mlp` and 2.2 ms
+for `mlp!` at batch 1024, 12.5 and 11.2 ms at 4096 in one run. The softmax, on
+the host, is 0.05 and 0.3 ms of that.
 
 `exp` is one of the functions that can be fused: the cores compute it from
 products of `BFloat16` to a relative 1e-5, for arguments between -87 and 88. With
@@ -467,9 +485,10 @@ end
 ```
 
 Integer arithmetic is exact, so the result equals the host's bit for bit. The
-784-512-512-10 network takes 0.7 ms at batch 1024 and 1.6 ms at 4096 this way,
-a third and a fifth of the `BFloat16` one: the data is half the size and the
-cores multiply `Int8` in 8 x 8 blocks. `Int8` products are made of whole tiles,
+784-512-512-10 network stored into existing arrays takes 0.7 ms at batch 1024
+and 1.7 ms at 4096 (1.2 and 2.6 ms allocating its results), a third and a fifth
+of the `BFloat16` one: the data is half the size and the cores multiply `Int8`
+in 8 x 8 blocks. `Int8` products are made of whole tiles,
 though, so layers whose sizes are not multiples of 16 rows and 32 columns are
 padded, and a layer that reads a padded result runs as a launch of its own:
 784-300-100-10 at batch 1000 takes 5 ms as three launches, against 1.5 ms for
