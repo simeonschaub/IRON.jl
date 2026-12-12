@@ -4,7 +4,7 @@
 """
     MXArray{F,N} <: AbstractArray{Float32,N}
     MXArray(scales::AbstractArray{UInt8,N}, elements::AbstractArray{F,N})
-    MXArray{F}(values::AbstractArray{<:Real})
+    MXArray{F}(values::AbstractArray{<:Real}; clamp=true)
     MXArray(data::Array{MX{F},N})
 
 An array of MX blocks with elements of type `F`, a microfloat or `Int8` (MXINT8,
@@ -28,7 +28,10 @@ The clamp can change the largest value of a block even when it is an element tim
 a power of two. The top binade of `Float8_E4M3FN` ends at 1.75 x 2^8, so a block
 whose largest magnitude is 240 = 1.875 x 2^7 gets the scale 2^-1, and 240, which
 would be the element 480, becomes 448 x 2^-1 = 224. Pass scales and elements for
-blocks that have to be exact.
+blocks that have to be exact, or convert with `clamp = false`: a block whose
+largest magnitude would be clamped then takes the next scale up instead, under
+which 240 is the element 240 and the smaller elements of the block are rounded one
+bit coarser. That departs from the specification's conversion.
 
 `NPUArray(mx)` uploads the memory as it is, after [`check_bf16_exact`](@ref): a
 kernel decodes blocks to `BFloat16`, which cannot hold a nonzero value below
@@ -83,6 +86,9 @@ element_value(element) = Float32(element)
 element_value(element::Int8) = ldexp(Float32(element), -INT8_FRACTION_BITS)
 largest_element(::Type{F}) where {F} = Float32(floatmax(F))
 largest_element(::Type{Int8}) = element_value(typemax(Int8))
+# The distance between the largest element, `largest`, and the one below it.
+top_spacing(::MicrofloatFormat{S, E, M}, largest::Float32) where {S, E, M} = ldexp(1.0f0, exponent(largest) - M)
+top_spacing(::ScaledInt8, largest::Float32) = ldexp(1.0f0, -INT8_FRACTION_BITS)
 nearest_element(::Type{F}, v::Float32) where {F} = F(v)
 nearest_element(::Type{Int8}, v::Float32) = Int8(round(ldexp(v, INT8_FRACTION_BITS), RoundNearest))
 
@@ -157,8 +163,8 @@ function MXArray(scales::AbstractArray{UInt8, N}, elements::AbstractArray{F, N})
     return mx
 end
 
-function MXArray{F}(values::AbstractArray{<:Real, N}) where {F, N}
-    check_mx(F)
+function MXArray{F}(values::AbstractArray{<:Real, N}; clamp::Bool = true) where {F, N}
+    format = check_mx(F)
     dims = size(values)
     (N >= 1 && dims[1] % (MX_SUPERBLOCK * MX_BLOCK) == 0) || mx_size(F, dims)
     largest = largest_element(F)
@@ -170,10 +176,14 @@ function MXArray{F}(values::AbstractArray{<:Real, N}) where {F, N}
         isfinite(peak) || error("IRON: MX blocks are built from finite values, got $peak")
         # The largest power of two up to the peak, over the largest one in `F`.
         e = peak == 0 ? -MX_SCALE_BIAS : exponent(peak) - exponent(largest)
-        e = clamp(e, -MX_SCALE_BIAS, MX_SCALE_BIAS)
+        e = Base.clamp(e, -MX_SCALE_BIAS, MX_SCALE_BIAS)
+        # The peak is clamped if it rounds past the largest element. The next
+        # scale up makes it half as large.
+        clamped = ldexp(peak, -e) - largest > top_spacing(format, largest) / 2
+        (!clamp && clamped && e < MX_SCALE_BIAS) && (e += 1)
         scales[block, I] = UInt8(e + MX_SCALE_BIAS)
         for i in range
-            elements[i, I] = nearest_element(F, clamp(ldexp(Float32(values[i, I]), -e), -largest, largest))
+            elements[i, I] = nearest_element(F, Base.clamp(ldexp(Float32(values[i, I]), -e), -largest, largest))
         end
     end
     return MXArray(scales, elements)

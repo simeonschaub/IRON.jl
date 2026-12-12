@@ -1026,6 +1026,17 @@ end
             block[1:2] .= (224, -224)
             @test MXArray{F}(block) == block
             @test IRON.scales(MXArray{F}(block))[1] == 126
+            # Without the clamp the block takes the next scale, under which 240 is
+            # an element, and here nothing else is lost.
+            block[1:2] .= (240, -240)
+            exact = MXArray{F}(block; clamp = false)
+            @test IRON.scales(exact)[1] == 127 && exact == block
+            @test Float32.(IRON.elements(exact)[1:4]) == Float32[240, -240, 1, 0.0234375]
+            # A peak that rounds to the largest element is not clamped, and what
+            # fits is converted the same either way.
+            block[1:2] .= (230, -224)
+            @test MXArray{F}(block; clamp = false) == MXArray{F}(block)
+            @test MXArray{F}(block; clamp = false)[1] == 224
         end
 
         # MXINT8: an element is its byte over 64. Conversion rounds ties to even and
