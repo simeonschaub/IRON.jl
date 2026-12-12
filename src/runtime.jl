@@ -79,11 +79,19 @@ end
 
 const _DEVICE = Ref{Union{XRT.XRTWrap.Device, Nothing}}(nothing)
 
+# Held while the device is opened, while a design is opened or closed, and for the
+# whole of a launch. The array runs one design at a time in any case, so tasks
+# that launch lose nothing by taking turns, and a design is never closed to make
+# room for another while a launch of it is under way.
+const DEVICE_LOCK = ReentrantLock()
+
 function _device!()
-    if _DEVICE[] === nothing
-        _DEVICE[] = XRT.XRTWrap.Device(0)
+    return @lock DEVICE_LOCK begin
+        if _DEVICE[] === nothing
+            _DEVICE[] = XRT.XRTWrap.Device(0)
+        end
+        _DEVICE[]
     end
-    return _DEVICE[]
 end
 
 # --- NPUArray allocation (used by array.jl) ----------------------------------
@@ -211,12 +219,14 @@ Release the hardware context of `compiled` and what was opened with it. The desi
 stays compiled, and opens again when it is next run.
 """
 function close_design!(c::CompiledProgram)
-    for field in (:instr_bo, :kernel, :hwctx, :xclbin_obj)
-        object = getfield(c, field)
-        object === nothing || finalize(object)
-        setfield!(c, field, nothing)
+    @lock DEVICE_LOCK begin
+        for field in (:instr_bo, :kernel, :hwctx, :xclbin_obj)
+            object = getfield(c, field)
+            object === nothing || finalize(object)
+            setfield!(c, field, nothing)
+        end
+        filter!(w -> w.value !== nothing && w.value !== c, OPEN_DESIGNS)
     end
-    filter!(w -> w.value !== nothing && w.value !== c, OPEN_DESIGNS)
     return nothing
 end
 
@@ -296,17 +306,20 @@ Each array must have the element type and the number of elements of the
 differ, since the design sees only its column-major storage.
 
 The first call opens the device and loads the xclbin; later calls reuse them.
+Launches from several tasks run one after another.
 """
 function run!(c::CompiledProgram, arrays::NPUArray...; sync::Bool = true)
     check_arguments(c.program, arrays)
     flush!()
-    kernel = _kernel!(c)
-    instr = _instr_bo!(c, kernel)
+    @lock DEVICE_LOCK begin
+        kernel = _kernel!(c)
+        instr = _instr_bo!(c, kernel)
 
-    # The design's resident buffers, in argument order.
-    bos = Bo[buffer(a) for a in arrays]
-    sync && foreach(_bo_sync_to_device, bos)
-    _run(kernel, instr, length(c.insts), bos)
-    sync && foreach(_bo_sync_from_device, bos)
+        # The design's resident buffers, in argument order.
+        bos = Bo[buffer(a) for a in arrays]
+        sync && foreach(_bo_sync_to_device, bos)
+        _run(kernel, instr, length(c.insts), bos)
+        sync && foreach(_bo_sync_from_device, bos)
+    end
     return nothing
 end

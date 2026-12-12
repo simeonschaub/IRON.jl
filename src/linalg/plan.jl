@@ -129,7 +129,9 @@ the plan was made for.
 
 A matrix that the layout can use where it is, is. Any other is copied to or from a
 zero-padded buffer of the plan's own on every call, as the vector arguments of
-fused functions always are. A plan is not safe to call from two tasks at once.
+fused functions always are. Calls of a plan from several tasks run one after
+another, each with the plan's buffers to itself; what the tasks do with the arrays
+they pass is theirs to coordinate.
 """
 struct MatMulPlan
     layout::MatMulLayout
@@ -141,6 +143,8 @@ struct MatMulPlan
     # argument `q` in column `q`.
     arguments::Vector{Union{Nothing, Staged}}
     outputs::Vector{Staged}
+    # Held for a call: the stand-ins are the plan's.
+    lock::ReentrantLock
 end
 
 # The distinct operands and results of `ops` in order of first appearance, and for
@@ -260,15 +264,64 @@ function launch_layout(ops::AbstractVector{MatMulOp})
     return MatMulLayout(m, k, columns.n, columns.rows, stages), padded
 end
 
+# The plans of this session, and what `code_world` remembers. Held while a plan is
+# looked up and, the first time, made, so that a launch is compiled once however
+# many tasks ask for it.
 const MATMUL_PLANS = Dict{Any, MatMulPlan}()
 const MATMUL_PLANS_LOCK = ReentrantLock()
 
-# What identifies a launch: the kind of every op and how the arrays connect them.
+# The world age since which the code of `f` for arguments of `types`, with
+# everything it calls, is what it is now: Julia's own record of it, in the code
+# instance its inference keeps for the call. Without one, the current world age.
+function code_world(@nospecialize(f), @nospecialize(types::Type{<:Tuple}))
+    Base.promote_op(f, types.parameters...)
+    world = Base.get_world_counter()
+    instance = Base.method_instance(f, types; world)
+    (instance === nothing || !isdefined(instance, :cache)) && return world
+    code = instance.cache
+    while !(code.owner === nothing && code.min_world <= world <= code.max_world)
+        isdefined(code, :next) || return world
+        code = code.next
+    end
+    return max(code.min_world, instance.def.primary_world)
+end
+
+# The same for the functions of the fused tree `Tree`, called as `node_type` says.
+tree_world(Tree, S, T) = UInt(0)
+function tree_world(::Type{Apply{F, A}}, S, T) where {F, A}
+    world = maximum(P -> tree_world(P, S, T), A.parameters; init = UInt(0))
+    F <: Type && return world
+    types = Tuple{Any[node_type(P, S, T) for P in A.parameters]...}
+    return max(world, code_world(F.instance, types))
+end
+
+# Per fused function and operand type: the world age it was last looked at in,
+# and its `tree_world` then.
+const FUSED_WORLDS = Dict{Tuple{Fused, Type}, Tuple{UInt, UInt}}()
+
+# The world age since which the functions of `fused` are what they are now. A
+# plan is for that code: defining one of the functions again, or anything they
+# call, gives the same expression another plan.
+function fused_world(fused::Fused, ::Type{T}) where {T}
+    now = Base.get_world_counter()
+    checked, world = get(FUSED_WORLDS, (fused, T), (UInt(0), UInt(0)))
+    if checked != now
+        world = tree_world(typeof(fused).parameters[1], acctype(T), T)
+        FUSED_WORLDS[(fused, T)] = (now, world)
+    end
+    return world
+end
+fused_world(::Nothing, ::Type) = UInt(0)
+
+# What identifies a launch: the kind of every op, the code of its function, and
+# how the arrays connect them. Called with `MATMUL_PLANS_LOCK` held.
 function launch_key(ops::AbstractVector{MatMulOp})
     _, uses = launch_arrays(ops)
     return [
-        (op.fused, eltype(op.a), eltype(op.c), size(op), use, length(op.arguments))
-            for (op, use) in zip(ops, uses)
+        (
+            op.fused, fused_world(op.fused, eltype(op.a)), eltype(op.a), eltype(op.c),
+            size(op), use, length(op.arguments),
+        ) for (op, use) in zip(ops, uses)
     ]
 end
 
@@ -279,7 +332,10 @@ The plan for a launch of the products `ops` (a vector of [`MatMulOp`](@ref)). Wh
 identifies it is the kind of each product (its fused function, sizes and element
 types) and which arrays the products share, not the arrays themselves. It is
 compiled the first time it is asked for in a session and returned from then on;
-the compiled design itself is also kept on disk (see [`compile`](@ref)).
+the compiled design itself is also kept on disk (see [`compile`](@ref)). Defining
+a fused function again, or a function it calls, makes the expression a new kind
+of product with a plan of its own. Tasks may ask at the same time: a plan is made
+once.
 """
 function matmul_plan(ops::AbstractVector{MatMulOp})
     return lock(MATMUL_PLANS_LOCK) do
@@ -338,7 +394,7 @@ function make_plan(ops::AbstractVector{MatMulOp})
     end
     return MatMulPlan(
         MatMulLayout(layout.m, layout.k, layout.n, layout.rows, stages), compile(program),
-        inputs, arguments, outputs,
+        inputs, arguments, outputs, ReentrantLock(),
     )
 end
 
@@ -401,7 +457,9 @@ function stage_out!(x::NPUArray, s::Staged)
     return nothing
 end
 
-function (plan::MatMulPlan)(ops::AbstractVector{MatMulOp})
+(plan::MatMulPlan)(ops::AbstractVector{MatMulOp}) = @lock plan.lock launch!(plan, ops)
+
+function launch!(plan::MatMulPlan, ops::AbstractVector{MatMulOp})
     arrays, uses = launch_arrays(ops)
     buffers = Vector{NPUArray}(arrays)
     for s in plan.inputs

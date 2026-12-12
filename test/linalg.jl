@@ -362,6 +362,54 @@ end
     @test_throws "at least one" matmul_program(BFloat16, MatMulStage[])
 end
 
+# Defined at top level, to be defined again in the test.
+activation_helper(x) = max(x, zero(x))
+activation(x) = activation_helper(x) + x
+
+@testset "plans, tasks and redefinitions" begin
+    a, b, c = host_array(BFloat16, 64, 64), host_array(BFloat16, 64, 64), host_array(BFloat16, 64, 64)
+    fused = Fused{Apply{Type{BFloat16}, Tuple{Apply{typeof(activation), Tuple{Product}}}}, 0}()
+    ops = [MatMulOp(fused, c, a, b, NPUArray[])]
+    key() = Base.invokelatest(IRON.launch_key, ops)
+    first_key = key()
+    @test key() == first_key
+    # A definition that the function does not use leaves the launch what it was.
+    @eval unrelated_definition(x) = x + 1
+    @test key() == first_key
+    # Defining something the function calls again, or the function, makes it
+    # another launch, so that its plan is compiled from the new code.
+    @eval activation_helper(x) = min(x, zero(x))
+    second_key = key()
+    @test second_key != first_key
+    @eval activation(x) = activation_helper(x) - x
+    @test key() != second_key
+    @test IRON.fused_world(nothing, BFloat16) == 0
+
+    # The collected products and intermediate arrays are a task's own, and the
+    # pool takes arrays from any number of tasks.
+    IRON.empty_pool!()
+    seen = Threads.Atomic{Int}(0)
+    @sync for _ in 1:16
+        Threads.@spawn for _ in 1:50
+            IRON.fusing() do
+                scope = IRON.pending()
+                isempty(scope.ops) && isempty(scope.temporaries) || error("another task's scope")
+                push!(scope.temporaries, host_array(BFloat16, 4, 4))
+                yield()
+                length(scope.temporaries) == 1 || error("another task's array")
+                Threads.atomic_add!(seen, 1)
+            end
+        end
+    end
+    @test seen[] == 800
+    @test length(IRON.ARRAY_POOL) == 800
+    @test IRON.pending() === nothing
+    IRON.empty_pool!()
+    # One launch at a time, and a plan's buffers for one call at a time.
+    @test IRON.DEVICE_LOCK isa ReentrantLock
+    @test fieldtype(IRON.MatMulPlan, :lock) === ReentrantLock
+end
+
 @testset "fused products of Int8" begin
     srs = shift_round_saturate
     # Halves round upwards, and the result is limited to the type's range.
