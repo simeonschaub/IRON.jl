@@ -139,6 +139,9 @@ struct MatMulPlan
     # Stand-ins for operands, by position among the launch's arrays (the A, B and C
     # of the ops in order of first appearance).
     inputs::Vector{Staged}
+    # The products that go through a pass over their columns on the way to their
+    # destinations, which stay in the launch.
+    intermediates::Vector{NPUArray}
     # The vector arguments of op `i`'s function are gathered in `arguments[i]`,
     # argument `q` in column `q`.
     arguments::Vector{Union{Nothing, Staged}}
@@ -176,7 +179,10 @@ function launch_layout(ops::AbstractVector{MatMulOp})
     (T === Int8 && staged) && (choices = (m = 16:16:64, k = choices.k, n = choices.n))
     S = acctype(T)
     columns = column_layout(N, choices.n)
-    OC = any(op -> eltype(op.c) === T, ops) ? T : S
+    # A function of columns that do not fit a tile is computed in a pass of its
+    # own, which sends its blocks in the operands' element type.
+    tall(op) = reduces_columns(op.fused) && size(op)[1] > last(choices.m)
+    OC = any(op -> eltype(op.c) === T || tall(op), ops) ? T : S
     # Results of `Int8` products go through the result FIFOs in one element type.
     (T === Int8 && !all(op -> eltype(op.c) === eltype(first(ops).c), ops)) && return nothing
     # A result of the accumulation type that shares the FIFOs with narrower ones
@@ -189,20 +195,23 @@ function launch_layout(ops::AbstractVector{MatMulOp})
         )
         O === OC ? last(choices.m) : last(choices.m) ÷ 2
     end
-    # A function of whole columns is computed by the core that holds the column,
-    # so the product is one tile high, which may take a launch of its own.
+    # A function of columns that fit a tile is computed by the core that holds
+    # the column, so the product is one tile high, which may take a launch of
+    # its own.
     for (op, limit) in zip(ops, limits)
-        (reduces_columns(op.fused) && size(op)[1] > limit) || continue
-        (length(ops) > 1 && size(op)[1] <= last(choices.m)) && return nothing
+        (reduces_columns(op.fused) && !tall(op) && size(op)[1] > limit) || continue
+        length(ops) > 1 && return nothing
         error(
-            "IRON: a function of the columns of a matrix product (`softmax`, or \
-            `sum` and `maximum` with `dims = 1`) is computed by the core that holds \
-            the column, in a tile of at most $(last(choices.m)) rows; this product \
-            has $(size(op)[1])"
+            "IRON: a function of the columns of a matrix product stored as \
+            $(eltype(op.c)) next to results of $OC is computed in a tile of at most \
+            $limit rows; this product has $(size(op)[1])"
         )
     end
     rowlayouts = map(ops, limits) do op, limit
         M = size(op)[1]
+        # The rows of a product that goes on to a pass over its columns are whole
+        # blocks, one after the other.
+        tall(op) && return row_layout(M, limit:limit)
         reduces_columns(op.fused) && return (bands = 1, cols = 1, tilerows = cld(M, 16) * 16)
         row_layout(M, filter(<=(limit), choices.m))
     end
@@ -242,15 +251,28 @@ function launch_layout(ops::AbstractVector{MatMulOp})
             padded, (
                 a = direct_a ? nothing : (rows, i.K), b = direct_b ? nothing : (i.K, columns.N),
                 c = direct_c ? nothing : (rows * mc ÷ m, columns.N),
+                # Where the product is kept for a pass over its columns.
+                intermediate = tall(op) ? (rows * mc ÷ m, columns.N) : nothing,
                 # How the rows of a padded A or result are laid out: in blocks of
                 # `blockrows` rows of the array, `m` (or `mc`) rows apart.
                 blockrows = inplace ? M : l.tilerows, mc = mc,
             )
         )
+        fused, pass = op.fused, nothing
+        if tall(op)
+            (T === BFloat16 && O === S) || error(
+                "IRON: a function of the columns of a matrix product (`softmax`, or \
+                `sum` and `maximum` with `dims = 1`) with more than \
+                $(last(choices.m)) rows is computed for products of BFloat16 \
+                matrices and stored as $S; this one is a product of $T stored as $O"
+            )
+            fused, reducing = split_columns(op.fused)
+            pass = column_pass(reducing, M, rows * mc ÷ m, columns, l.cols; out = ic)
+        end
         push!(
             stages, MatMulStage(;
-                M = rows, l.bands, l.cols, l.tilerows, i.K, columns.N, fused = op.fused, out = O,
-                a = ia, b = ib, c = ic,
+                M = rows, l.bands, l.cols, l.tilerows, i.K, columns.N, fused, out = O,
+                a = ia, b = ib, c = ic, columns = pass,
             )
         )
     end
@@ -278,6 +300,21 @@ function launch_layout(ops::AbstractVector{MatMulOp})
         return nothing
     end
     return MatMulLayout(m, k, columns.n, columns.rows, stages), padded
+end
+
+# The pass that computes `fused` of the columns of a product of `M` rows, stored
+# in `Mc` rows, in a design with the columns laid out as `columns`: whole columns
+# to a block if a tile of B holds a whole number of them, and otherwise the
+# tallest blocks of at most 1023 rows that the columns are made of; and as many
+# of the `cols` columns of the array that the product uses as the blocks can be
+# dealt out to evenly.
+function column_pass(fused::Fused, M::Integer, Mc::Integer, columns, cols::Integer; out::Integer)
+    whole = columns.n % (Mc ÷ 32) == 0
+    d = whole ? Mc ÷ 32 : maximum(d for d in 1:31 if columns.n % d == 0 && (Mc ÷ 32) % d == 0)
+    q = columns.n ÷ d
+    sets = columns.N ÷ (q * columns.rows)
+    cols = maximum(c for c in 1:cols if sets % c == 0)
+    return ColumnPass(; fused, rows = M, block = 32 * d, columns = q, cols, out)
 end
 
 # The plans of this session, and what `code_world` remembers. Held while a plan is
@@ -370,8 +407,12 @@ function make_plan(ops::AbstractVector{MatMulOp})
     # every stand-in takes the place of its array or is added at the end.
     inputs, outputs = Staged[], Staged[]
     arguments = Union{Nothing, Staged}[]
+    intermediates = NPUArray[]
     stages = MatMulStage[]
     extra = length(arrays)
+    # The buffers after the arrays: the arguments of the functions, then the
+    # products kept for a pass over their columns.
+    kept = extra + count(op -> !isempty(op.arguments), ops)
     # A stand-in for an operand is zero where the operand has no element.
     zeroed(dims) = fill!(NPUArray{T}(undef, dims), zero(T))
     for (op, stage, p, (ia, ib, ic)) in zip(ops, layout.stages, padded, uses)
@@ -393,10 +434,15 @@ function make_plan(ops::AbstractVector{MatMulOp})
             push!(arguments, Staged(0, gathered, p.blockrows, layout.m))
             e = (extra += 1)
         end
+        c = stage.c
+        if p.intermediate !== nothing
+            push!(intermediates, NPUArray{stage.out}(undef, p.intermediate))
+            c = (kept += 1)
+        end
         push!(
             stages, MatMulStage(;
                 stage.M, stage.bands, stage.cols, stage.tilerows, stage.K, stage.N,
-                stage.fused, stage.out, stage.a, stage.b, stage.c, arguments = e,
+                stage.fused, stage.out, stage.a, stage.b, c, arguments = e, stage.columns,
             )
         )
     end
@@ -411,7 +457,7 @@ function make_plan(ops::AbstractVector{MatMulOp})
     end
     return MatMulPlan(
         MatMulLayout(layout.m, layout.k, layout.n, layout.rows, stages), compile(program),
-        inputs, arguments, outputs, ReentrantLock(),
+        inputs, intermediates, arguments, outputs, ReentrantLock(),
     )
 end
 
@@ -495,6 +541,7 @@ function launch!(plan::MatMulPlan, ops::AbstractVector{MatMulOp})
         _bo_sync_to_device(gathered.padded.bo)
         push!(buffers, gathered.padded)
     end
+    append!(buffers, plan.intermediates)
     run!(plan.compiled, buffers...; sync = false)
     for s in plan.outputs
         stage_out!(arrays[s.index], s)
@@ -614,8 +661,16 @@ Under [`@fuse`](@ref), with `dims = 1` and `x` written as a product of `BFloat16
 is computed by the cores as part of that product and `p` is an `NPUArray` of
 `Float32`: every probability is within a relative $(SOFTMAX_ERROR) of the exact
 softmax of the `Float32` values the cores have for `W * h .+ b`, down to
-probabilities of 1e-27; a smaller one comes out as that, never as zero. A column
-is reduced by the core that holds it, so the product has at most 64 rows.
+probabilities of 1e-27; a smaller one comes out as that, never as zero.
+
+A column of up to 64 rows is reduced by the core that holds it as part of the
+product. Longer columns go through the array once more in the same launch (see
+[`ColumnPass`](@ref)), as the softmax kernels of MLIR-AIE's IRON take theirs:
+whole columns in a core's buffer, where the largest is found, then the sum of
+the exponentials, then the scaled exponentials; and for columns that are longer
+than the buffer, the same three steps with the column going by in blocks once
+for each. The bound on a probability is the same; a column of 4096 rows was seen
+to add up to one within 5e-6.
 
 Of an array that exists the softmax is computed on the host, in the element type
 of `x`: an `Array` gives an `Array`, and an `NPUArray` is read and gives a new

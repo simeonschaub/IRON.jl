@@ -46,7 +46,8 @@ struct Apply{F, A <: Tuple} end
 
 The node of a fused function that is `F` (`max` or `+`) over a column of the node
 `X`, which has `M` rows: the same value for every element of the column. The core
-that holds the column computes it, so the product has to fit one tile.
+that holds the column computes it, where the product fits one tile, and
+otherwise the cores that the columns are sent to in a [`ColumnPass`](@ref).
 """
 struct Columnwise{F, M, X} end
 
@@ -167,6 +168,65 @@ column_rows(::Fused{Tree}) where {Tree} = column_rows(Tree)
 column_rows(::Nothing) = 0
 reduces_columns(fused) = column_rows(fused) > 0
 
+# The reductions among the `column_nodes` of `Tree`, in the order they are
+# computed in.
+column_reductions(Tree) = filter(P -> P <: Columnwise, column_nodes(Tree))
+
+# Whether the node `Tree` takes elements of the product or of an argument.
+has_elements(::Type) = false
+has_elements(::Type{Product}) = true
+has_elements(::Type{<:Argument}) = true
+has_elements(::Type{Apply{F, A}}) where {F, A} = any(has_elements, A.parameters)
+has_elements(::Type{Columnwise{F, M, X}}) where {F, M, X} = has_elements(X)
+
+# The largest nodes of `Tree` that are functions of single elements: of the
+# product and the arguments, with no reduction of a column in them.
+element_nodes(Tree) = element_nodes!(Any[], Tree)
+function element_nodes!(nodes, Tree::Type)
+    has_elements(Tree) || return nodes
+    if isempty(column_reductions(Tree))
+        Tree in nodes || push!(nodes, Tree)
+    elseif Tree <: Columnwise
+        element_nodes!(nodes, Tree.parameters[3])
+    else
+        foreach(P -> element_nodes!(nodes, P), Tree.parameters[2].parameters)
+    end
+    return nodes
+end
+
+# `Tree` with its node `X` as the product.
+substitute_product(Tree::Type, X) = Tree === X ? Product : Tree
+function substitute_product(Tree::Type{Apply{F, A}}, X) where {F, A}
+    Tree === X && return Product
+    return Apply{F, Tuple{Any[substitute_product(P, X) for P in A.parameters]...}}
+end
+substitute_product(Tree::Type{Columnwise{F, M, Y}}, X) where {F, M, Y} =
+    Columnwise{F, M, substitute_product(Y, X)}
+
+"""
+    split_columns(fused) -> (elements, columns)
+
+A [`Fused`](@ref) function that reduces columns as two functions, one after the
+other: `elements` of the single elements of the product and the arguments (or
+`nothing` if it is the product itself), which the cores that compute the product
+apply, and `columns` of the result of that, which has the reductions and takes
+no arguments. That is how the function of columns too long for one core is
+computed: as a pass of its own over the values of `elements` (see
+[`ColumnPass`](@ref)). The function has to be written so: everything it does to
+the elements one by one is done before the first reduction.
+"""
+function split_columns(::Fused{Tree, Q}) where {Tree, Q}
+    nodes = element_nodes(Tree)
+    length(nodes) == 1 || error(
+        "IRON: a function of columns of more rows than a core holds is computed \
+        from one matrix of elements, as in `softmax(W * h .+ b)`; this one takes \
+        $(length(nodes)) different functions of the product and its arguments. \
+        Add vectors and apply elementwise functions inside the reductions"
+    )
+    X = only(nodes)
+    return X === Product ? nothing : Fused{X, Q}(), Fused{substitute_product(Tree, X), 0}()
+end
+
 # The same as `node_code!` for a node of `column_nodes`, whose value all the
 # `chunks` of a column share: the vectors of 16 rows, each with the row it starts
 # at, the variable holding its part of the product, and its `values`.
@@ -266,6 +326,130 @@ end
     body = quote
         for j in 1:N
             $(code...)
+        end
+        return nothing
+    end
+    return Expr(:block, Expr(:meta, :inline), body.args...)
+end
+
+# --- functions of columns longer than a tile ----------------------------------------
+#
+# A column that the cores computing the product do not hold whole is reduced in a
+# pass of its own (see `ColumnPass`). A core then works on blocks of `MB` rows of
+# `Q` columns of `Float32`, which it keeps in the first 32 rows of a buffer
+# `work` of 64: 32 consecutive rows of the block to a column of `work`, so
+# `MB ÷ 32` of them to a column of the block. The other rows hold what the
+# reductions of each column have come to so far, 16 lanes each: reduction `p` of
+# column `j` in rows `16p + 17` on of column `j`.
+
+# Copy the block in the FIFO object `tile`, in which the values are pairs of
+# `BFloat16`, to `work`.
+@inline function load_block!(
+        work::Tile{Float32, Tuple{64, N, 1}}, tile::Tile{BFloat16, Tuple{64, N, 1}},
+    ) where {N}
+    for j in 1:N
+        vstore!(vreinterpret(Vec{16, Float32}, vload(Vec{32, BFloat16}, tile, 1, j, 1)), work, 1, j, 1)
+        vstore!(vreinterpret(Vec{16, Float32}, vload(Vec{32, BFloat16}, tile, 33, j, 1)), work, 17, j, 1)
+    end
+    return nothing
+end
+
+# The statements that give a column's nodes of `nodes` their values, which
+# `values` then has: a reduction from what is kept of it, any other from those.
+function column_values!(code, nodes, reductions, values)
+    for node in nodes
+        if node <: Columnwise
+            p = findfirst(==(node), reductions)
+            value = gensym(:column)
+            kept = :(vload(Vec{16, Float32}, work, $(16 * p + 17), j, 1))
+            push!(code, :($value = reduce_lanes($(node.parameters[1].instance), $kept)))
+            values[node] = value
+        else
+            node_code!(code, node, nothing, no_argument, values)
+        end
+    end
+    return values
+end
+no_argument(q) = error("IRON: a function of columns computed in a pass of its own takes no arguments")
+
+# Start reduction `P` of the `Q` columns of a block.
+@generated function start_reduction!(
+        f::Fused{Tree}, work::Tile{Float32, Tuple{64, N, 1}}, ::Val{P}, ::Val{Q},
+    ) where {Tree, N, P, Q}
+    op = column_reductions(Tree)[P].parameters[1].instance
+    body = quote
+        neutral = lane_neutral($op, zero(Vec{16, Float32}))
+        for j in 1:$Q
+            vstore!(neutral, work, $(16 * P + 17), j, 1)
+        end
+        return nothing
+    end
+    return Expr(:block, Expr(:meta, :inline), body.args...)
+end
+
+# Take the first `V` rows of the block in `work`, of `MB` rows and `Q` columns,
+# into reduction `P` of its columns.
+@generated function reduce_block!(
+        f::Fused{Tree}, work::Tile{Float32, Tuple{64, N, 1}}, ::Val{P}, ::Val{MB},
+        ::Val{Q}, ::Val{V},
+    ) where {Tree, N, P, MB, Q, V}
+    nodes = column_nodes(Tree)
+    reductions = column_reductions(Tree)
+    node = reductions[P]
+    op, X = node.parameters[1].instance, node.parameters[3]
+    wide = MB ÷ 32
+    before = Any[]
+    values = column_values!(before, nodes[1:(findfirst(==(node), nodes) - 1)], reductions, Dict{Any, Any}())
+    # The rows `row` on of column `column` of `work`, of which `count` are taken.
+    function take(row, column, count)
+        code = Any[:(product = vload(Vec{16, Float32}, work, $row, $column, 1))]
+        value = node_code!(code, X, :product, no_argument, copy(values))
+        push!(code, :(total = $op(total, keep_lanes($op, $value, Val($count)))))
+        return code
+    end
+    rest = V % 32
+    last = :((j - 1) * $wide + $(V ÷ 32 + 1))
+    body = quote
+        for j in 1:$Q
+            $(before...)
+            total = vload(Vec{16, Float32}, work, $(16 * P + 17), j, 1)
+            for i in 1:$(V ÷ 32)
+                $(take(1, :((j - 1) * $wide + i), 16)...)
+                $(take(17, :((j - 1) * $wide + i), 16)...)
+            end
+            $((rest > 0 ? take(1, last, min(rest, 16)) : ())...)
+            $((rest > 16 ? take(17, last, rest - 16) : ())...)
+            vstore!(total, work, $(16 * P + 17), j, 1)
+        end
+        return nothing
+    end
+    return Expr(:block, Expr(:meta, :inline), body.args...)
+end
+
+# Write `f` of the block in `work` to the FIFO object `out`, as pairs of
+# `BFloat16`, with the reductions of its columns complete.
+@generated function store_block!(
+        f::Fused{Tree}, work::Tile{Float32, Tuple{64, N, 1}},
+        out::Tile{BFloat16, Tuple{64, N, 1}}, ::Val{MB}, ::Val{Q},
+    ) where {Tree, N, MB, Q}
+    wide = MB ÷ 32
+    before = Any[]
+    values = column_values!(before, column_nodes(Tree), column_reductions(Tree), Dict{Any, Any}())
+    function store(row)
+        code = Any[:(product = vload(Vec{16, Float32}, work, $row, column, 1))]
+        value = node_code!(code, Tree, :product, no_argument, copy(values))
+        bits = :(vreinterpret(Vec{32, BFloat16}, convert_elements(Float32, $value)))
+        push!(code, :(vstore!($bits, out, $(2 * row - 1), column, 1)))
+        return code
+    end
+    body = quote
+        for j in 1:$Q
+            $(before...)
+            for i in 1:$wide
+                column = (j - 1) * $wide + i
+                $(store(1)...)
+                $(store(17)...)
+            end
         end
         return nothing
     end
@@ -686,12 +870,17 @@ A function that is called with a product or a broadcast expression over one,
 `f(A * B .+ bias)`, gets the expression before it is computed if it has a method
 for that ([`fuses`](@ref)), and its value like any function otherwise. Three do:
 [`softmax`](@ref), and `sum` and `maximum` with `dims = 1`, whose result is
-broadcast with the expression again. They are functions of whole columns, which
-the core that holds a column computes, so the product is of `BFloat16` matrices
-and has at most 64 rows:
+broadcast with the expression again. They are functions of whole columns of a
+product of `BFloat16` matrices:
 
       @fuse p .= softmax(W * h .+ b; dims = 1)
       @fuse q = exp.(W * h) ./ sum(exp.(W * h); dims = 1)
+
+The core that holds a column computes them, which takes a product of at most 64
+rows. A taller one goes through the array a second time in the same launch,
+whole columns to a core where a tile holds them and in blocks otherwise (see
+[`ColumnPass`](@ref)); the result is then `Float32`, and what the function does
+to single elements comes before its reductions, as in `softmax(W * h .+ b)`.
 
 The expression is evaluated in a function of its own, which is what lets its
 products be collected whatever happens in it. For a function definition that is
@@ -832,10 +1021,9 @@ Base.show(io::IO, ::MIME"text/plain", x::Union{Unevaluated, ColumnReduction}) = 
 
 The sums or the largest elements of the columns of `x`, a matrix product or a
 broadcast expression over one that is not computed yet, to broadcast with `x` in a
-fused expression: `x ./ sum(x; dims = 1)` is then computed by the cores, each
-column by the core that holds it, which takes a product of `BFloat16` matrices
-with at most 64 rows. With other `dims` this is the reduction of the computed
-`x`.
+fused expression: `x ./ sum(x; dims = 1)` is then computed by the cores, for a
+product of `BFloat16` matrices (see [`@fuse`](@ref)). With other `dims` this is
+the reduction of the computed `x`.
 """
 Base.sum(x::LazyMatrix; dims = :) = dims == 1 ? ColumnReduction(+, x) : sum(copy(x); dims)
 Base.maximum(x::LazyMatrix; dims = :) = dims == 1 ? ColumnReduction(max, x) : maximum(copy(x); dims)

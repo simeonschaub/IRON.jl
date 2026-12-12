@@ -257,7 +257,7 @@ end
     @test row_layout(256, 16:16:64) == (bands = 1, cols = 8, tilerows = 32)
     layout, padded = launch_layout([MatMulOp(nothing, host_array(Float32, 300, 1000), host_array(BFloat16, 300, 784), host_array(BFloat16, 784, 1000), NPUArray[])])
     @test (layout.m, layout.n, layout.rows) == (48, 50, 4)
-    @test only(layout.stages).M == 300 && only(padded) == (a = nothing, b = nothing, c = nothing, blockrows = 300, mc = 48)
+    @test only(layout.stages).M == 300 && only(padded) == (a = nothing, b = nothing, c = nothing, intermediate = nothing, blockrows = 300, mc = 48)
 
     # What cannot share a launch: a result that the next product would read from
     # a padded copy, other numbers of columns, other element types.
@@ -467,9 +467,9 @@ end
     @test_throws "takes Float32 values" node_type(Columnwise{typeof(+), 10, Apply{Type{BFloat16}, Tuple{Product}}}, Float32, BFloat16)
     @test_throws "takes Float32 values" node_type(Columnwise{typeof(max), 16, Product}, Int32, Int8)
 
-    # A column is reduced by the core that holds it: the product is one tile of
-    # one column of the array, in a launch of its own if the tiles of the others
-    # would be too small for it, and has at most 64 rows.
+    # A column of up to 64 rows is reduced by the core that holds it: the product
+    # is one tile of one column of the array, in a launch of its own if the tiles
+    # of the others would be too small for it.
     out(M) = host_array(Float32, M, 256)
     soft(M) = (
         W = host_array(BFloat16, M, 128); f = fuse(softmax(unevaluated.(MatMul(W, h) .+ host_array(BFloat16, M))).broadcast);
@@ -479,7 +479,6 @@ end
     @test (only(layout.stages).bands, only(layout.stages).cols, only(layout.stages).tilerows) == (1, 1, 16)
     layout, _ = launch_layout([soft(100 - 36)])
     @test (only(layout.stages).bands, only(layout.stages).cols, only(layout.stages).tilerows) == (1, 1, 64)
-    @test_throws "at most 64 rows; this product has 65" launch_layout([soft(65)])
     hidden = MatMulOp(Fused{Apply{Type{BFloat16}, Tuple{Product}}, 0}(), host_array(BFloat16, 128, 256), host_array(BFloat16, 128, 128), h, NPUArray[])
     layout, _ = launch_layout([hidden, soft(32)])
     @test (layout.stages[2].cols, layout.stages[2].tilerows) == (1, 32)
@@ -502,6 +501,129 @@ end
     )
     @test_throws "of the 32 rows of its tile" matmul_program(
         BFloat16, [MatMulStage(; M = 64, bands = 2, cols = 1, tilerows = 32, K = 128, N = 256, fused = Fused{Columnwise{typeof(+), 32, Product}, 0}(), out = Float32, a = 1, b = 2, c = 3)]; m = 32,
+    )
+end
+
+@testset "functions of columns longer than a tile" begin
+    using IRON: softmax, Columnwise, ColumnPass, ColumnStage, MatMul, unevaluated, split_columns,
+        element_nodes, column_reductions, stage_code, access_pattern, positions
+
+    # The function as two: of the elements, which the product's cores apply,
+    # and of the columns of that.
+    h = host_array(BFloat16, 128, 1024)
+    function soft(M; N = 1024, O = Float32, expression = x -> softmax(x))
+        W = host_array(BFloat16, M, 128)
+        b = N == 1024 ? h : host_array(BFloat16, 128, N)
+        f = fuse(expression(unevaluated.(MatMul(W, b) .+ host_array(BFloat16, M))).broadcast)
+        return MatMulOp(f[1], host_array(O, M, N), W, b, f[3])
+    end
+    x = Apply{typeof(+), Tuple{Product, Argument{1}}}
+    powers(x, M) = Apply{typeof(exp), Tuple{Apply{typeof(max), Tuple{Apply{typeof(-), Tuple{x, Columnwise{typeof(max), M, x}}}, Literal{IRON.SOFTMAX_FLOOR}}}}}
+    tree(x, M) = Apply{typeof(*), Tuple{powers(x, M), Apply{typeof(inv), Tuple{Columnwise{typeof(+), M, powers(x, M)}}}}}
+    @test soft(1000).fused === Fused{tree(x, 1000), 1}()
+    @test element_nodes(tree(x, 1000)) == [x]
+    @test split_columns(soft(1000).fused) === (Fused{x, 1}(), Fused{tree(Product, 1000), 0}())
+    @test split_columns(Fused{tree(Product, 100), 0}()) === (nothing, Fused{tree(Product, 100), 0}())
+    @test column_reductions(tree(Product, 100)) ==
+        [Columnwise{typeof(max), 100, Product}, Columnwise{typeof(+), 100, powers(Product, 100)}]
+    outside = Fused{Apply{typeof(+), Tuple{tree(Product, 100), Argument{1}}}, 1}()
+    @test_throws "takes 2 different functions" split_columns(outside)
+
+    # The product is stored in whole blocks of 32 rows and kept in the launch;
+    # the pass takes the tallest blocks that a tile of B holds whole columns of.
+    geometry(M; kwargs...) = (
+        (layout, padded) = launch_layout([soft(M; kwargs...)]); s = only(layout.stages);
+        (s.tilerows, s.cols, s.columns.rows, s.columns.block, s.columns.columns, s.columns.cols, only(padded).intermediate)
+    )
+    @test geometry(65) == (32, 3, 65, 32, 64, 2, (96, 1024))
+    @test geometry(100) == (32, 4, 100, 128, 16, 4, (128, 1024))
+    @test geometry(1000) == (32, 8, 1000, 1024, 2, 8, (1024, 1024))
+    @test geometry(4096) == (32, 8, 4096, 512, 4, 8, (4096, 1024))
+    @test geometry(3000) == (32, 8, 3000, 512, 4, 8, (3072, 1024))
+    @test geometry(2048) == (32, 8, 2048, 2048, 1, 8, (2048, 1024))
+    @test geometry(1000; N = 100) == (32, 8, 1000, 32, 25, 1, (1024, 100))
+    layout, padded = launch_layout([soft(1000)])
+    @test layout.m == 64 && only(layout.stages).out === Float32
+    @test only(layout.stages).fused === Fused{x, 1}()
+    @test only(layout.stages).columns.fused === Fused{tree(Product, 1000), 0}()
+    @test only(padded).c == (1024, 1024) && launch_layout([soft(4096)])[2][1].c === nothing
+    # Next to other layers, in their launch.
+    hidden = MatMulOp(Fused{Apply{Type{BFloat16}, Tuple{Product}}, 0}(), host_array(BFloat16, 128, 1024), host_array(BFloat16, 128, 128), h, NPUArray[])
+    layout, _ = launch_layout([hidden, soft(1000)])
+    @test layout.stages[1].columns === nothing && layout.stages[2].columns.block == 1024
+    @test_throws "stored as Float32; this one is a product of BFloat16 stored as BFloat16" launch_layout(
+        [soft(100; O = BFloat16, expression = x -> IRON.Unevaluated(Broadcast.broadcasted(BFloat16, softmax(x))))]
+    )
+    @test_throws "takes 2 different functions" launch_layout([soft(100; expression = x -> IRON.Unevaluated(Broadcast.broadcasted(+, softmax(x), host_array(BFloat16, 100))))])
+
+    # What a core does: with its columns whole, every reduction and the result
+    # from one block; otherwise a block per step, and the padding passed over.
+    calls(ex, f) = ex isa Expr ? (ex.head === :call && ex.args[1] === f) + sum(a -> calls(a, f), ex.args; init = 0) : 0
+    F = typeof(Fused{tree(Product, 100), 0}())
+    whole = stage_code(ColumnStage{2, 4, 4, 1, 128, 16, 100, F}, false)
+    @test (calls(whole, :take_block!), calls(whole, :reduce_block!), calls(whole, :store_block!)) == (1, 2, 1)
+    @test occursin("Val(100)", string(whole))
+    parts = stage_code(ColumnStage{2, 4, 4, 5, 32, 64, 100, F}, false)
+    @test (calls(parts, :take_block!), calls(parts, :reduce_block!), calls(parts, :store_block!)) == (5, 4, 1)
+    @test occursin("Val(4)", string(parts)) && occursin("1:3", string(parts)) && occursin("1:4", string(parts))
+    idle = stage_code(ColumnStage{0, 4, 4, 5, 32, 64, 100, F}, false)
+    @test calls(idle, :acquire!) == 1 && occursin("1:$(4 * 5 * 4 * 3)", string(idle))
+    @test_throws "needs the cores' buffer" stage_code(ColumnStage{2, 4, 4, 1, 128, 16, 100, F}, true)
+
+    # The design. Each core takes its block from the objects that go to its row
+    # of the array and returns it where it came from: followed here through the
+    # transfers of the host, for whole columns and for blocks.
+    function check_pass(; M, Mc, N, n, cols, block, bands = Mc ÷ (32 * cols), used = cols)
+        q = 32 * n ÷ block
+        pass = ColumnPass(; fused = Fused{tree(Product, M), 0}(), rows = M, block, columns = q, cols, out = 4)
+        stage = MatMulStage(; M = 2 * Mc, bands, cols = used, tilerows = 32, K = 64, N, out = Float32, a = 1, b = 2, c = 3, columns = pass)
+        program = matmul_program(BFloat16, [stage]; m = 64, k = 64, n, rows = 4)
+        tile = 32 * n
+        stream(name, arg) = [
+            collect(Iterators.partition(positions(access_pattern(pattern, (Mc, N))), tile)) for t in program.runtime.sequence
+                if t isa IRON.Transfer && t.endpoint.fifo.name == name for (buffer, pattern) in t.parts if buffer == arg
+        ]
+        sent = [reduce(vcat, stream("b_in$r", 3)) for r in 1:4]
+        received = [reduce(vcat, stream("c_out$c", 4)) for c in 1:cols]
+        blocks, rounds = Mc ÷ block, N ÷ (q * 4 * cols)
+        steps = blocks == 1 ? 1 : 3
+        @test all(s -> length(s) == rounds * steps * blocks * cols, sent)
+        @test all(s -> length(s) == rounds * blocks * 4, received)
+        @test sort!(reduce(vcat, reduce(vcat, received))) == 0:(Mc * N - 1)
+        ok = true
+        for round in 1:rounds, r in 1:4, c in 1:cols, b in 1:blocks
+            out = received[c][((round - 1) * blocks + b - 1) * 4 + r]
+            for step in 1:steps
+                ok &= sent[r][(((round - 1) * steps + step - 1) * blocks + b - 1) * cols + c] == out
+            end
+            # Whole columns, or their rows from one block to the next.
+            ok &= out == [(j - 1) * Mc + (b - 1) * block + i - 1 for j in (out[1] ÷ Mc) .+ (1:q) for i in 1:block]
+        end
+        @test ok
+        return program
+    end
+    program = check_pass(; M = 100, Mc = 128, N = 64, n = 16, cols = 1, block = 128)
+    mlir = generate_mlir(program)
+    @test count("aie.core", mlir) == 4 && count("stack_size = $(IRON.COLUMN_STACK)", mlir) == 4
+    @test !occursin("math.exp", mlir) && count("vector.fma", mlir) >= 4 * 2 * (16 + 8)
+    check_pass(; M = 1000, Mc = 1024, N = 1024, n = 64, cols = 8, block = 1024)
+    check_pass(; M = 65, Mc = 96, N = 1024, n = 64, cols = 2, block = 32, bands = 1, used = 3)
+    program = check_pass(; M = 4096, Mc = 4096, N = 1024, n = 64, cols = 8, block = 512)
+    @test length(generate_mlir(program)) > 0
+    check_pass(; M = 3000, Mc = 3072, N = 1024, n = 64, cols = 8, block = 512)
+    check_pass(; M = 2048, Mc = 2048, N = 1024, n = 64, cols = 8, block = 2048)
+    check_pass(; M = 1000, Mc = 1024, N = 100, n = 25, cols = 1, block = 32)
+
+    stage(; kwargs...) = MatMulStage(; M = 256, bands = 4, cols = 1, tilerows = 32, K = 64, N = 64, out = Float32, a = 1, b = 2, c = 3, kwargs...)
+    pass(; kwargs...) = ColumnPass(; fused = Fused{tree(Product, 100), 0}(), rows = 100, block = 128, columns = 4, cols = 1, out = 4, kwargs...)
+    @test_throws "at most 1023 rows; got 1024 of 2048" matmul_program(
+        BFloat16, [MatMulStage(; M = 4096, bands = 8, cols = 8, tilerows = 32, K = 64, N = 1024, out = Float32, a = 1, b = 2, c = 3, columns = pass(; block = 1024, columns = 2, cols = 8))],
+    )
+    @test_throws "blocks of 256 x 4" matmul_program(BFloat16, [stage(; columns = pass(; block = 256))]; n = 16)
+    @test_throws "uses columns of the array that its product does" matmul_program(BFloat16, [stage(; columns = pass(; cols = 2))]; n = 16)
+    @test_throws "has the 200 rows" matmul_program(BFloat16, [stage(; columns = pass(; rows = 200))]; n = 16)
+    @test_throws "takes no arguments and has one or two reductions" matmul_program(
+        BFloat16, [stage(; columns = pass(; fused = Fused{Apply{typeof(+), Tuple{Product, Argument{1}}}, 1}()))]; n = 16,
     )
 end
 

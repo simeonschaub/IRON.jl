@@ -259,6 +259,97 @@ function stage_code(::Type{CoreStage{Active, Tiles, Full, K0, R, F, O}}, inplace
     end
 end
 
+"""
+    ColumnStage{Take,Cores,Rounds,Blocks,MB,Q,M,F}()
+
+What a core does in a [`ColumnPass`](@ref), which computes the function `F()` (a
+[`Fused`](@ref)) of columns of `M` rows: `Rounds` times, the function of `Q`
+columns, which reach it as `Blocks` blocks of `MB` rows each. The blocks arrive
+on B's FIFO, which all cores of a row of the array share: the block for this
+core is number `Take` of every `Cores` objects, and with `Take = 0` none is.
+
+With one block the core has its columns whole: it makes each reduction and then
+the result from the block it holds. With more, the blocks of its columns go by
+once for every reduction, which the core carries from block to block, and once
+more for the result.
+"""
+struct ColumnStage{Take, Cores, Rounds, Blocks, MB, Q, M, F} end
+
+# Take objects off B's FIFO up to this core's block, which is copied so that the
+# object is free for the cores behind this one, and on to the last for this step.
+@inline function take_block!(b, work, ::Val{Take}, ::Val{Cores}) where {Take, Cores}
+    for _ in 1:(Take - 1)
+        acquire!(b)
+        release!(b)
+    end
+    load_block!(work, acquire!(b))
+    release!(b)
+    for _ in 1:(Cores - Take)
+        acquire!(b)
+        release!(b)
+    end
+    return nothing
+end
+
+function stage_code(::Type{ColumnStage{Take, Cores, Rounds, Blocks, MB, Q, M, F}}, inplace::Bool) where {Take, Cores, Rounds, Blocks, MB, Q, M, F}
+    inplace && error("IRON: a pass over columns needs the cores' buffer for a tile of the product")
+    f = F()
+    reductions = length(column_reductions(F.parameters[1]))
+    streamed = Blocks > 1
+    Take == 0 && return quote
+        for _ in 1:$(Rounds * Blocks * Cores * (streamed ? reductions + 1 : 1))
+            acquire!(b)
+            release!(b)
+        end
+    end
+    take = :(take_block!(b, acc, Val($Take), Val($Cores)))
+    # The blocks of a column: whole ones, one that the column ends in, and
+    # padding.
+    whole, rest = M ÷ MB, M % MB
+    padding = Blocks - whole - (rest > 0)
+    code = Any[]
+    streamed || push!(code, take)
+    for p in 1:reductions
+        reduce(rows) = :(reduce_block!($f, acc, Val($p), Val($MB), Val($Q), Val($rows)))
+        push!(code, :(start_reduction!($f, acc, Val($p), Val($Q))))
+        if streamed
+            push!(
+                code, quote
+                    for _ in 1:$whole
+                        $take
+                        $(reduce(MB))
+                    end
+                end
+            )
+            rest > 0 && push!(code, take, reduce(rest))
+            push!(
+                code, quote
+                    for _ in 1:$(padding * Cores)
+                        acquire!(b)
+                        release!(b)
+                    end
+                end
+            )
+        else
+            push!(code, reduce(M))
+        end
+    end
+    push!(
+        code, quote
+            for _ in 1:$Blocks
+                $(streamed ? take : nothing)
+                store_block!($f, acc, acquire!(c), Val($MB), Val($Q))
+                release!(c)
+            end
+        end
+    )
+    return quote
+        for _ in 1:$Rounds
+            $(code...)
+        end
+    end
+end
+
 # The program of a core in a staged design: its stages one after the other. Every
 # launch runs all of them, so the program starts each launch at the first.
 staged_core(a, b, c, acc, ev, stages::Tuple) = run_stages!(a, b, c, acc, ev, stages)
@@ -267,7 +358,7 @@ staged_inplace_core(a, b, c, ev, stages::Tuple) = run_stages!(a, b, c, nothing, 
 @generated function run_stages!(a, b, c, acc, ev, ::Stages) where {Stages <: Tuple}
     code = Any[stage_code(S, acc === Nothing) for S in Stages.parameters]
     # A stage that narrows integers needs the vector unit to saturate.
-    any(S -> S.parameters[1] && S.parameters[7] === Int8, Stages.parameters) &&
+    any(S -> S <: CoreStage && S.parameters[1] && S.parameters[7] === Int8, Stages.parameters) &&
         pushfirst!(code, :(saturate!()))
     return Expr(:block, Expr(:meta, :inline), code..., :(return nothing))
 end
