@@ -100,6 +100,7 @@ include("runtime.jl")
 include("packed.jl")
 include("mx.jl")
 
+include("linalg/quantized.jl")
 include("linalg/kernels.jl")
 include("linalg/fusion.jl")
 include("linalg/design.jl")
@@ -118,5 +119,6 @@ export generate_mlir
 export NPUArray, @allowscalar
 export @fuse, MatMul, mul!, Fused, matmul_program, matmul_transposed_program
 export shift_round_saturate
+export QuantizedMatrix
 
 end # module
