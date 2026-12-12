@@ -276,12 +276,14 @@ function make_plan(ops::AbstractVector{MatMulOp})
     arguments = Union{Nothing, Staged}[]
     stages = MatMulStage[]
     extra = length(arrays)
+    # A stand-in for an operand is zero where the operand has no element.
+    zeroed(dims) = fill!(NPUArray{T}(undef, dims), zero(T))
     for (op, stage, p, (ia, ib, ic)) in zip(ops, layout.stages, padded, uses)
         if p.a !== nothing
-            push!(inputs, Staged(ia, NPUArray{T}(undef, p.a), p.blockrows, layout.m))
+            push!(inputs, Staged(ia, zeroed(p.a), p.blockrows, layout.m))
         end
         if p.b !== nothing
-            push!(inputs, Staged(ib, NPUArray{T}(undef, p.b), size(op.b, 1), size(op.b, 1)))
+            push!(inputs, Staged(ib, zeroed(p.b), size(op.b, 1), size(op.b, 1)))
         end
         if p.c !== nothing
             push!(outputs, Staged(ic, NPUArray{eltype(op.c)}(undef, p.c), p.blockrows, p.mc))
@@ -291,7 +293,7 @@ function make_plan(ops::AbstractVector{MatMulOp})
             push!(arguments, nothing)
         else
             # Laid out like a padded A, whether A itself is padded or not.
-            gathered = NPUArray{T}(undef, stage.M, layout.k)
+            gathered = zeroed((stage.M, layout.k))
             push!(arguments, Staged(0, gathered, p.blockrows, layout.m))
             e = (extra += 1)
         end

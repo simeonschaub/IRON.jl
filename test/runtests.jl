@@ -358,6 +358,12 @@ end
         @test ndims(a) == 2
         @test length(a) == 6
 
+        # `fill!` sets every element, with the value converted to the element type.
+        @test fill!(a, 7.0) === a
+        @test a.data == fill(Int32(7), 2, 3)
+        @test_throws InexactError fill!(a, 0.5)
+        fill!(a, 0)
+
         # A host buffer adapts to the kernel-side Tile view it will be compiled
         # against -- the IRON analogue of CuArray -> CuDeviceArray.
         @test IRON.kernelconvert(a) === Tile{Int32, Tuple{2, 3}}

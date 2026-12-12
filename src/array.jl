@@ -16,10 +16,12 @@
 An `N`-dimensional array of `T` living in NPU-resident memory, backed by an XRT
 buffer object.
 
-Construct one by copying a host array with `NPUArray(A)`, or allocate a zeroed
-buffer of a given shape with `NPUArray{T}(undef, dims...)` (or, shaped like a
-kernel tile, `NPUArray{T}(undef, Tile{T,Dims})`). Copy the contents back to the
-host with `Array(x)`.
+Construct one by copying a host array with `NPUArray(A)`, or allocate a buffer of
+a given shape with `NPUArray{T}(undef, dims...)` (or, shaped like a kernel tile,
+`NPUArray{T}(undef, Tile{T,Dims})`). As for an `Array`, the contents of an `undef`
+buffer are not defined: it is for a launch to write, and `fill!(x, v)` sets every
+element where a value is needed, as in `fill!(NPUArray{T}(undef, dims...), 0)`.
+Copy the contents back to the host with `Array(x)`.
 
 Pass `NPUArray`s to [`run!`](@ref) as the design's buffers. As a launch argument
 each one adapts to the kernel's [`Tile`](@ref) view via `Adapt.adapt`.
@@ -42,12 +44,7 @@ end
 
 NPUArray{T}(u::UndefInitializer, dims::Integer...) where {T} = NPUArray{T}(u, map(Int, dims))
 
-function NPUArray{T}(::UndefInitializer, dims::Dims{N}) where {T, N}
-    a = _npu_empty(T, dims)
-    fill!(a.data, zero(T))
-    _bo_sync_to_device(a.bo)
-    return a
-end
+NPUArray{T}(::UndefInitializer, dims::Dims) where {T} = _npu_empty(T, dims)
 
 # Allocate a buffer shaped like a kernel tile, the common case for a design output.
 NPUArray{T}(u::UndefInitializer, ::Type{Tile{T, Dims}}) where {T, Dims} =
@@ -120,6 +117,13 @@ function Base.copyto!(dst::NPUArray, src::Array)
     copyto!(dst.data, src)
     _bo_sync_to_device(dst.bo)
     return dst
+end
+
+function Base.fill!(a::NPUArray{T}, v) where {T}
+    flush!()
+    fill!(a.data, convert(T, v))
+    _bo_sync_to_device(a.bo)
+    return a
 end
 
 # Displaying follows the GPUArrays convention: copy to the host once and let Base
