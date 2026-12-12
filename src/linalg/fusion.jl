@@ -387,12 +387,29 @@ no_argument(q) = error("IRON: a function of columns computed in a pass of its ow
     return Expr(:block, Expr(:meta, :inline), body.args...)
 end
 
+# Whether `Tree` takes the elements of the product only as the node `X` and in
+# reductions.
+only_through(::Type, X) = true
+only_through(::Type{Product}, X) = false
+only_through(::Type{<:Argument}, X) = false
+only_through(Tree::Type{Apply{F, A}}, X) where {F, A} =
+    Tree === X || all(P -> only_through(P, X), A.parameters)
+
+# Whether the result of `Tree` can be computed from what its last reduction is
+# taken over, in place of the product: a core that holds its columns whole then
+# keeps those values, as it computes them once.
+function keeps_operand(Tree)
+    X = last(column_reductions(Tree)).parameters[3]
+    return X !== Product && only_through(Tree, X)
+end
+
 # Take the first `V` rows of the block in `work`, of `MB` rows and `Q` columns,
-# into reduction `P` of its columns.
+# into reduction `P` of its columns. With `Keep`, what is reduced is left in
+# place of the product it is computed from.
 @generated function reduce_block!(
         f::Fused{Tree}, work::Tile{Float32, Tuple{64, N, 1}}, ::Val{P}, ::Val{MB},
-        ::Val{Q}, ::Val{V},
-    ) where {Tree, N, P, MB, Q, V}
+        ::Val{Q}, ::Val{V}, ::Val{Keep},
+    ) where {Tree, N, P, MB, Q, V, Keep}
     nodes = column_nodes(Tree)
     reductions = column_reductions(Tree)
     node = reductions[P]
@@ -404,6 +421,7 @@ end
     function take(row, column, count)
         code = Any[:(product = vload(Vec{16, Float32}, work, $row, $column, 1))]
         value = node_code!(code, X, :product, no_argument, copy(values))
+        Keep && push!(code, :(vstore!($value, work, $row, $column, 1)))
         push!(code, :(total = $op(total, keep_lanes($op, $value, Val($count)))))
         return code
     end
@@ -427,14 +445,16 @@ end
 end
 
 # Write `f` of the block in `work` to the FIFO object `out`, as pairs of
-# `BFloat16`, with the reductions of its columns complete.
+# `BFloat16`, with the reductions of its columns complete. With `Kept`, the
+# block holds what the last reduction is taken over (see `reduce_block!`).
 @generated function store_block!(
         f::Fused{Tree}, work::Tile{Float32, Tuple{64, N, 1}},
-        out::Tile{BFloat16, Tuple{64, N, 1}}, ::Val{MB}, ::Val{Q},
-    ) where {Tree, N, MB, Q}
+        out::Tile{BFloat16, Tuple{64, N, 1}}, ::Val{MB}, ::Val{Q}, ::Val{Kept},
+    ) where {Tree, N, MB, Q, Kept}
     wide = MB ÷ 32
     before = Any[]
     values = column_values!(before, column_nodes(Tree), column_reductions(Tree), Dict{Any, Any}())
+    Kept && (values[last(column_reductions(Tree)).parameters[3]] = :product)
     function store(row)
         code = Any[:(product = vload(Vec{16, Float32}, work, $row, column, 1))]
         value = node_code!(code, Tree, :product, no_argument, copy(values))

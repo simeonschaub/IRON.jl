@@ -563,9 +563,15 @@ end
     whole = stage_code(ColumnStage{2, 4, 4, 1, 128, 16, 100, F}, false)
     @test (calls(whole, :take_block!), calls(whole, :reduce_block!), calls(whole, :store_block!)) == (1, 2, 1)
     @test occursin("Val(100)", string(whole))
+    # The exponentials are computed once where the core holds the columns: kept
+    # by the reduction that sums them, and scaled for the result.
+    @test IRON.keeps_operand(tree(Product, 100)) && count("Val(true)", string(whole)) == 2
+    @test !IRON.keeps_operand(Apply{typeof(-), Tuple{Product, Columnwise{typeof(max), 100, Product}}})
+    @test !IRON.keeps_operand(Apply{typeof(+), Tuple{Product, tree(Product, 100)}})
     parts = stage_code(ColumnStage{2, 4, 4, 5, 32, 64, 100, F}, false)
     @test (calls(parts, :take_block!), calls(parts, :reduce_block!), calls(parts, :store_block!)) == (5, 4, 1)
     @test occursin("Val(4)", string(parts)) && occursin("1:3", string(parts)) && occursin("1:4", string(parts))
+    @test !occursin("Val(true)", string(parts))
     idle = stage_code(ColumnStage{0, 4, 4, 5, 32, 64, 100, F}, false)
     @test calls(idle, :acquire!) == 1 && occursin("1:$(4 * 5 * 4 * 3)", string(idle))
     @test_throws "needs the cores' buffer" stage_code(ColumnStage{2, 4, 4, 1, 128, 16, 100, F}, true)

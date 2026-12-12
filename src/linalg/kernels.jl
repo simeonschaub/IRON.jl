@@ -269,9 +269,10 @@ on B's FIFO, which all cores of a row of the array share: the block for this
 core is number `Take` of every `Cores` objects, and with `Take = 0` none is.
 
 With one block the core has its columns whole: it makes each reduction and then
-the result from the block it holds. With more, the blocks of its columns go by
-once for every reduction, which the core carries from block to block, and once
-more for the result.
+the result from the block it holds, in which it keeps what the last reduction is
+taken over if the result is a function of that (the exponentials of a softmax).
+With more, the blocks of its columns go by once for every reduction, which the
+core carries from block to block, and once more for the result.
 """
 struct ColumnStage{Take, Cores, Rounds, Blocks, MB, Q, M, F} end
 
@@ -309,8 +310,11 @@ function stage_code(::Type{ColumnStage{Take, Cores, Rounds, Blocks, MB, Q, M, F}
     padding = Blocks - whole - (rest > 0)
     code = Any[]
     streamed || push!(code, take)
+    # A core that holds its columns whole computes what the last reduction is
+    # taken over once, and the result from that.
+    keep = !streamed && keeps_operand(F.parameters[1])
     for p in 1:reductions
-        reduce(rows) = :(reduce_block!($f, acc, Val($p), Val($MB), Val($Q), Val($rows)))
+        reduce(rows) = :(reduce_block!($f, acc, Val($p), Val($MB), Val($Q), Val($rows), Val($(keep && p == reductions))))
         push!(code, :(start_reduction!($f, acc, Val($p), Val($Q))))
         if streamed
             push!(
@@ -338,7 +342,7 @@ function stage_code(::Type{ColumnStage{Take, Cores, Rounds, Blocks, MB, Q, M, F}
         code, quote
             for _ in 1:$Blocks
                 $(streamed ? take : nothing)
-                store_block!($f, acc, acquire!(c), Val($MB), Val($Q))
+                store_block!($f, acc, acquire!(c), Val($MB), Val($Q), Val($keep))
                 release!(c)
             end
         end
