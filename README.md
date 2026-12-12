@@ -440,17 +440,34 @@ more, on the FIFOs of the second operand.
   multiple of 256), each core is sent columns whole and makes three loops over
   what it holds: the largest, the sum of the exponentials, the scaled
   exponentials. The logits pass the shim once in each direction.
-- Longer columns, and those whose padded length does not divide a tile, go by
-  in blocks of rows, three times: once for each reduction, which the core
-  carries from block to block, and once for the result.
+- Longer columns, and those whose padded length does not divide a tile (65 or
+  1100 rows), go by in blocks of rows, three times: once for each reduction,
+  which the core carries from block to block, and once for the result. That
+  costs little more per row than holding the columns; padding 1100 rows to the
+  2048 that divide a tile would cost more.
 
 Either way it is one launch and one `@fuse` statement, with the same bound on a
 probability (1.5e-5 was the largest error seen at 65, 100, 128, 1000, 2049, 3000
-and 4096 rows); the sum of a column of 4096 was within 5e-6 of one. For a
-784-512-512-1000 network the softmax adds 0.8 ms to the 7.8 ms that the launch
-takes with the logits as its result at a batch of 1024, and 0.7 ms to 20.9 ms at
-4096, where the host takes 7 and 22 ms for the softmax of the logits it has
-read. A core's program is then 10.4 KiB of its 16. Such a function
+and 4096 rows); the sum of a column of 4096 was within 5e-6 of one. Time per
+call of a 784-512-512 network with an output layer of that many classes, stored
+into existing arrays, in one run (minimum of 20 calls):
+
+| classes, batch | logits only | softmax in the cores | logits, softmax on the host |
+|----------------|-------------|----------------------|-----------------------------|
+| 10, 1024       | 2.4 ms      | 2.4 ms               | 2.3 ms                      |
+| 10, 4096       | 7.4 ms      | 7.9 ms               | 8.4 ms                      |
+| 100, 1024      | 2.6 ms      | 2.8 ms               | 2.9 ms                      |
+| 100, 4096      | 7.9 ms      | 8.4 ms               | 10.9 ms                     |
+| 1000, 1024     | 5.1 ms      | 5.8 ms               | 10.4 ms                     |
+| 1000, 4096     | 18.3 ms     | 19.2 ms              | 40 ms                       |
+| 4096, 1024     | 12.9 ms     | 15.7 ms              | 34 ms                       |
+| 4096, 4096     | 42 ms       | 53 ms                | 154 ms                      |
+
+On its own, with a 512-column `W` at a batch of 1024, `softmax(W * h; dims = 1)`
+takes 3.3 ms for 1024 rows and 6.4 ms for 2048, held whole, against 0.9 and
+1.8 ms for the products, and 5.4 ms for 1100 rows and 13.6 ms for 4096, in
+blocks, against 2.4 and 3.4 ms. A core's program is 9.1 KiB of its 16 in the
+network of 1000 classes. Such a function
 has to do what it does to single elements before its first reduction, as
 `softmax(W * h .+ b)` does, and its result is `Float32`; functions of columns
 fuse into products of `BFloat16` matrices only. Anything else is an error.
@@ -480,10 +497,10 @@ the CPU in `Float32` (OpenBLAS, 8 threads):
 
 | network, batch              | one launch | launch per layer | `mul!` + host | CPU     |
 |-----------------------------|------------|------------------|---------------|---------|
-| 784-512-512-10, 1024        | 1.9 ms     | 6.2 ms           | 6.6 ms        | 3.6 ms  |
-| 784-512-512-10, 4096        | 6.8 ms     | 10.3 ms          | 11.7 ms       | 27 ms   |
-| 784-4096-4096-10, 1024      | 40 ms      | 42 ms            | 42 ms         | 104 ms  |
-| 784-4096-4096-10, 4096      | 155 ms     | 152 ms           | 155 ms        | 428 ms  |
+| 784-512-512-10, 1024        | 2.2 ms     | 6.4 ms           | 6.7 ms        | 4.0 ms  |
+| 784-512-512-10, 4096        | 7.1 ms     | 10.5 ms          | 11.6 ms       | 18 ms   |
+| 784-4096-4096-10, 1024      | 44 ms      | 42 ms            | 43 ms         | 112 ms  |
+| 784-4096-4096-10, 4096      | 170 ms     | 161 ms           | 161 ms        | 441 ms  |
 
 The small network is limited by moving its data and by launching at all, which
 is where one launch and results that come back as `BFloat16` pay; the wide one is
@@ -513,14 +530,16 @@ left to the host (`softmax(Array(logits))`). In one run, minimum of 20 calls:
 
 | network, batch              | `mlp`    | `mlp!`   | `mlp!`, softmax on the host |
 |-----------------------------|----------|----------|-----------------------------|
-| 784-512-512-10, 1024        | 3.4 ms   | 2.4 ms   | 2.4 ms                      |
-| 784-512-512-10, 4096        | 11.9 ms  | 9.6 ms   | 9.3 ms                      |
-| 784-4096-4096-10, 1024      | 56 ms    | 51 ms    | 51 ms                       |
+| 784-512-512-10, 1024        | 3.0 ms   | 2.9 ms   | 2.6 ms                      |
+| 784-512-512-10, 4096        | 9.5 ms   | 7.8 ms   | 8.1 ms                      |
+| 784-4096-4096-10, 1024      | 44 ms    | 37 ms    | 40 ms                       |
+| 784-512-512-1000, 1024      | 7.2 ms   | 5.8 ms   | 10.8 ms                     |
+| 784-512-512-1000, 4096      | 26 ms    | 21 ms    | 44 ms                       |
 
-The softmax costs the cores about what it costs the host, 0.1 to 0.4 ms for these
-batches, which is within what these times vary by from run to run; in the cores
-the probabilities stay on the device. With it the program of a core is 6.1 KiB
-of the 16 KiB it has, against 4.4 KiB without.
+The softmax of 10 classes costs the cores about what it costs the host, 0.1 to
+0.4 ms for these batches, which is within what these times vary by from run to
+run; in the cores the probabilities stay on the device. With it the program of a
+core is 6.1 KiB of the 16 KiB it has, against 4.4 KiB without.
 
 The same works on `Int8` matrices, whose products the cores accumulate in
 `Int32`. A fused function there computes on `Int32`, with an `Int32` vector as
@@ -537,13 +556,13 @@ end
 ```
 
 Integer arithmetic is exact, so the result equals the host's bit for bit. The
-784-512-512-10 network stored into existing arrays takes 0.7 ms at batch 1024
-and 1.7 ms at 4096 (1.2 and 2.6 ms allocating its results), a third and a fifth
+784-512-512-10 network stored into existing arrays takes 0.6 ms at batch 1024
+and 1.7 ms at 4096 (0.9 and 2.6 ms allocating its results), about a fifth
 of the `BFloat16` one: the data is half the size and the cores multiply `Int8`
 in 8 x 8 blocks. `Int8` products are made of whole tiles,
 though, so layers whose sizes are not multiples of 16 rows and 32 columns are
 padded, and a layer that reads a padded result runs as a launch of its own:
-784-300-100-10 at batch 1000 takes 5 ms as three launches, against 1.5 ms for
+784-300-100-10 at batch 1000 takes 5 ms as three launches, against 1.9 ms for
 its `BFloat16` version in one.
 
 ## The aie dialect
