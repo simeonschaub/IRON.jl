@@ -42,19 +42,30 @@ the tuple type `A`. An `F` that is a `Type{T}` converts to `T`.
 struct Apply{F, A <: Tuple} end
 
 """
+    Columnwise{F,M,X}
+
+The node of a fused function that is `F` (`max` or `+`) over a column of the node
+`X`, which has `M` rows: the same value for every element of the column. The core
+that holds the column computes it, so the product has to fit one tile.
+"""
+struct Columnwise{F, M, X} end
+
+"""
     Fused{Tree,Q}()
 
 An elementwise function of a matrix product and `Q` vector arguments, as a core
 applies it to a tile of the product: `Tree` is the expression, built from
-[`Apply`](@ref) nodes over the leaves [`Product`](@ref), [`Argument`](@ref) and
-[`Literal`](@ref). Pass one to [`matmul_program`](@ref) as `fused`.
+[`Apply`](@ref) and [`Columnwise`](@ref) nodes over the leaves [`Product`](@ref),
+[`Argument`](@ref) and [`Literal`](@ref). Pass one to [`matmul_program`](@ref) as
+`fused`.
 
 The functions in the tree are called with [`Vec`](@ref)s of 16 lanes in place of
 scalars, so they have to be written generically: `relu(x) = max(x, zero(x))`
 works, a method restricted to `Real` does not. What a `Vec` supports is what the
-vector unit does: `+`, `-`, `max`, `min`, `exp` and conversion between `Float32`
-and `BFloat16`; there is no multiply or divide of `Float32` lanes. For a product of
-`Int8` matrices the lanes are `Int32`, with `+`, `-`, `max`, `min` and `<<`, and
+vector unit does, or what is built from that: `+`, `-`, `max`, `min`, conversion
+between `Float32` and `BFloat16`, and for `Float32` lanes `*`, `/`, `inv` and
+`exp`, which are made of `BFloat16` multiplies. For a product of `Int8` matrices
+the lanes are `Int32`, with `+`, `-`, `max`, `min` and `<<`, and
 [`shift_round_saturate`](@ref) as the outermost function makes the result `Int8`.
 """
 struct Fused{Tree, Q} end
@@ -101,15 +112,20 @@ nargs(::Type{Fused{Tree, Q}}) where {Tree, Q} = Q
 # Append to `code` the statements computing the node `Tree`, and return the
 # variable or literal that holds its value. `product` is the variable holding an
 # element of the product and `argument(I)` the expression for one of argument `I`.
-node_code!(code, ::Type{Product}, product, argument) = product
-function node_code!(code, ::Type{Argument{I}}, product, argument) where {I}
+# `values` has the nodes that are computed already, by type: a node that occurs
+# twice is computed once, and a `Columnwise` node before the elements it is used
+# with (see `column_code!`).
+node_code!(code, ::Type{Product}, product, argument, values) = product
+function node_code!(code, Tree::Type{Argument{I}}, product, argument, values) where {I}
+    haskey(values, Tree) && return values[Tree]
     value = gensym(:argument)
     push!(code, :($value = $(argument(I))))
-    return value
+    return values[Tree] = value
 end
-node_code!(code, ::Type{Literal{V}}, product, argument) where {V} = V
-function node_code!(code, ::Type{Apply{F, A}}, product, argument) where {F, A}
-    args = Any[node_code!(code, P, product, argument) for P in A.parameters]
+node_code!(code, ::Type{Literal{V}}, product, argument, values) where {V} = V
+function node_code!(code, Tree::Type{Apply{F, A}}, product, argument, values) where {F, A}
+    haskey(values, Tree) && return values[Tree]
+    args = Any[node_code!(code, P, product, argument, values) for P in A.parameters]
     value = gensym(:value)
     if F <: Type
         push!(code, :($value = convert_elements($(F.parameters[1]), $(args...))))
@@ -118,8 +134,57 @@ function node_code!(code, ::Type{Apply{F, A}}, product, argument) where {F, A}
         # value. The operands are variables, so that nothing else is inlined.
         push!(code, :($value = @inline $(Expr(:call, F.instance, args...))))
     end
-    return value
+    return values[Tree] = value
 end
+node_code!(code, Tree::Type{<:Columnwise}, product, argument, values) = get(values, Tree) do
+    error("IRON: a function of whole columns is fused into products of BFloat16 matrices only")
+end
+
+# Whether the node `Tree` has the same value for all elements of a column.
+is_columnwise(::Type) = false
+is_columnwise(::Type{<:Literal}) = true
+is_columnwise(::Type{<:Columnwise}) = true
+is_columnwise(::Type{Apply{F, A}}) where {F, A} = all(is_columnwise, A.parameters)
+
+# The nodes of `Tree` to compute once for a column, each after the ones it
+# needs: its `Columnwise` nodes and the functions of nothing but those.
+column_nodes(Tree) = column_nodes!(Any[], Tree)
+column_nodes!(nodes, ::Type) = nodes
+function column_nodes!(nodes, Tree::Type{Apply{F, A}}) where {F, A}
+    foreach(P -> column_nodes!(nodes, P), A.parameters)
+    (is_columnwise(Tree) && !(Tree in nodes)) && push!(nodes, Tree)
+    return nodes
+end
+function column_nodes!(nodes, Tree::Type{Columnwise{F, M, X}}) where {F, M, X}
+    column_nodes!(nodes, X)
+    Tree in nodes || push!(nodes, Tree)
+    return nodes
+end
+# The number of rows of the columns that `Tree`, or a `Fused` function, reduces:
+# zero if it reduces none.
+column_rows(Tree) = maximum(P -> P <: Columnwise ? P.parameters[2] : 0, column_nodes(Tree); init = 0)
+column_rows(::Fused{Tree}) where {Tree} = column_rows(Tree)
+column_rows(::Nothing) = 0
+reduces_columns(fused) = column_rows(fused) > 0
+
+# The same as `node_code!` for a node of `column_nodes`, whose value all the
+# `chunks` of a column share: the vectors of 16 rows, each with the row it starts
+# at, the variable holding its part of the product, and its `values`.
+function column_code!(code, ::Type{Columnwise{F, M, X}}, chunks, argument) where {F, M, X}
+    parts = Any[]
+    for chunk in chunks
+        count = min(M - chunk.row + 1, 16)
+        count > 0 || continue
+        value = node_code!(code, X, chunk.product, argument(chunk.row), chunk.values)
+        # The rows past the end of the column are padding.
+        push!(parts, :(keep_lanes($(F.instance), $value, Val($count))))
+    end
+    result = gensym(:column)
+    push!(code, :($result = reduce_lanes($(F.instance), $(parts...))))
+    return result
+end
+column_code!(code, Tree::Type{<:Apply}, chunks, argument) =
+    node_code!(code, Tree, first(chunks).product, argument(first(chunks).row), first(chunks).values)
 
 # The type of the node `Tree` in a core, where an element of the product is a
 # vector of 16 lanes of `S` and one of an argument 16 lanes of `T`. A function
@@ -127,6 +192,14 @@ end
 node_type(::Type{Product}, S, T) = Vec{16, S}
 node_type(::Type{Argument{I}}, S, T) where {I} = Vec{16, argument_eltype(T)}
 node_type(::Type{Literal{V}}, S, T) where {V} = V isa Type ? Type{V} : typeof(V)
+function node_type(::Type{Columnwise{F, M, X}}, S, T) where {F, M, X}
+    V = node_type(X, S, T)
+    V === Vec{16, Float32} || error(
+        "IRON: `$(F.instance)` over the columns of a fused expression takes Float32 \
+        values, which a product of BFloat16 matrices has; here they are $V"
+    )
+    return V
+end
 function node_type(::Type{Apply{F, A}}, S, T) where {F, A}
     args = Any[node_type(P, S, T) for P in A.parameters]
     f = F <: Type ? F.parameters[1] : F.instance
@@ -141,8 +214,8 @@ function node_type(::Type{Apply{F, A}}, S, T) where {F, A}
         vectors, here ($(join(args, ", "))), for which it " *
             (R === Union{} ? "has no method or always throws" : "returns a $R") *
             ". Fused functions are generic Julia functions made of what a `Vec` \
-        supports: `+`, `-`, `max`, `min`, `exp` and conversions between Float32 and \
-        BFloat16"
+        supports: `+`, `-`, `max`, `min`, conversions between Float32 and BFloat16, \
+        and `*`, `/`, `inv` and `exp` of Float32"
     )
     return R
 end
@@ -168,11 +241,21 @@ end
         "IRON: a result of $O cannot be sent through a tile of $OC with $M rows, of \
         which $R are used"
     )
+    chunks = [(row = row, product = gensym(:product), values = Dict{Any, Any}()) for row in 1:16:R]
+    argument(row) = q -> :(vload(Vec{16, $T}, ev, $row, $q, 1))
+    load(chunk) = :($(chunk.product) = vload(Vec{16, $S}, acc, $(chunk.row), j, 1))
     code = Any[]
-    for row in 1:16:R
-        product = gensym(:product)
-        push!(code, :($product = vload(Vec{16, $S}, acc, $row, j, 1)))
-        value = node_code!(code, Tree, product, q -> :(vload(Vec{16, $T}, ev, $row, $q, 1)))
+    # What is the same down a column is computed first, from all of the column.
+    columns = column_nodes(Tree)
+    isempty(columns) || append!(code, map(load, chunks))
+    for C in columns
+        value = column_code!(code, C, chunks, argument)
+        foreach(chunk -> chunk.values[C] = value, chunks)
+    end
+    for chunk in chunks
+        row = chunk.row
+        isempty(columns) && push!(code, load(chunk))
+        value = node_code!(code, Tree, chunk.product, argument(row), chunk.values)
         if O === OC
             push!(code, :(vstore!(convert_elements($O, $value), out, $row, j, 1)))
         else
@@ -220,7 +303,7 @@ narrowing(Tree, O) = error(
     if Tree !== Product
         code = Any[:(product = vload(Vec{16, Int32}, acc, 1, j, bi))]
         argument(q) = :(vreinterpret(Vec{16, Int32}, vload(Vec{64, Int8}, ev, 1, $q, bi)))
-        value = node_code!(code, Tree, :product, argument)
+        value = node_code!(code, Tree, :product, argument, Dict{Any, Any}())
         push!(code, :(vstore!($value, acc, 1, j, bi)))
         push!(
             body.args, :(
@@ -399,14 +482,43 @@ function isdotted(head::Symbol)
     return length(name) > 1 && name[1] == '.' && name != "..." && name != ".."
 end
 
+# Whether `ex` is a broadcast expression (`f.(x)`, `x .+ y`).
+is_broadcast(ex) = (Meta.isexpr(ex, :., 2) && Meta.isexpr(ex.args[2], :tuple)) ||
+    (Meta.isexpr(ex, :call) && ex.args[1] isa Symbol && isdotted(ex.args[1]))
+
+# Whether `ex` is a product, or a broadcast expression with a product among its
+# operands: what a function of whole columns can be fused with.
+is_product(ex) = Meta.isexpr(ex, :call, 3) && ex.args[1] === :*
+has_product(ex) = is_product(ex) ||
+    (is_broadcast(ex) && any(has_product, Meta.isexpr(ex, :.) ? ex.args[2].args : ex.args[2:end]))
+
+# Whether `ex` is a call of a function, not of an operator, with such an argument.
+is_fusable_call(ex) = Meta.isexpr(ex, :call) && !is_broadcast(ex) &&
+    !(ex.args[1] isa Symbol && Base.isoperator(ex.args[1])) && any(has_product, ex.args[2:end])
+
 # Rewrite the products that are operands of a broadcast in `ex`. `operand` says
 # whether `ex` itself is such an operand.
 function fuse_products(ex, operand::Bool)
     ex isa Expr || return ex
     ex.head === :quote && return ex
     recurse(into) = arg -> fuse_products(arg, into)
-    if operand && Meta.isexpr(ex, :call, 3) && ex.args[1] === :*
+    if operand && is_product(ex)
         return Expr(:call, lazy_product, map(recurse(false), ex.args[2:3])...)
+    elseif is_fusable_call(ex)
+        # f(A * B .+ c): the argument is passed on as it is written if `f` can be
+        # fused with it, and what `f` then gives is computed here unless this is
+        # an operand of a broadcast itself.
+        parameters = filter(arg -> Meta.isexpr(arg, :parameters), ex.args[2:end])
+        args = map(filter(arg -> !Meta.isexpr(arg, :parameters), ex.args[2:end])) do arg
+            has_product(arg) ? Expr(:., unevaluated, Expr(:tuple, fuse_products(arg, true))) :
+                fuse_products(arg, false)
+        end
+        call = operand ? unevaluated_call : fused_call
+        return Expr(:call, call, map(recurse(false), parameters)..., fuse_products(ex.args[1], false), args...)
+    elseif ex.head === :do
+        # The function of a `do` block is the first argument of its call.
+        call = ex.args[1]
+        return Expr(:do, Expr(call.head, map(recurse(false), call.args)...), fuse_products(ex.args[2], false))
     elseif Meta.isexpr(ex, :., 2) && Meta.isexpr(ex.args[2], :tuple)
         # f.(args...)
         return Expr(:., fuse_products(ex.args[1], false), Expr(:tuple, map(recurse(true), ex.args[2].args)...))
@@ -539,6 +651,7 @@ means what it means without the macro. Two things change in how it is computed:
   programs (see [`flush!`](@ref)). Loading another design onto the array takes
   about as long as a small product, so this is what makes a sequence of different
   products, such as the layers of a network, cost little more than their sum.
+
 Memory is allocated as the expression says, too: a result assigned with `=` or
 returned is a new [`NPUArray`](@ref) every time, and `.=` and [`mul!`](@ref) store
 into an array that exists. Allocating takes about as long as launching for the
@@ -563,11 +676,22 @@ What can be fused is a function of the product's elements, of numbers, and of
 operands' element type for `BFloat16` and of `Int32` for `Int8` operands, whose
 product is `Int32`: there `shift_round_saturate.(Int8, ..., shift)` around the
 expression stores it as `Int8`, an operand for the next product. The functions
-are called with [`Vec`](@ref)s, as described for [`Fused`](@ref). The element type of the result is the one Julia's
-broadcasting gives, so a conversion written in the expression (`BFloat16.(...)`)
-or assigning into an array of another element type narrows the product in the
-cores as well. Operands of a broadcast that are products of other things than
-`NPUArray`s are left as they are.
+are called with [`Vec`](@ref)s, as described for [`Fused`](@ref). The element
+type of the result is the one Julia's broadcasting gives, so a conversion written
+in the expression (`BFloat16.(...)`) or assigning into an array of another
+element type narrows the product in the cores as well. Operands of a broadcast
+that are products of other things than `NPUArray`s are left as they are.
+
+A function that is called with a product or a broadcast expression over one,
+`f(A * B .+ bias)`, gets the expression before it is computed if it has a method
+for that ([`fuses`](@ref)), and its value like any function otherwise. Three do:
+[`softmax`](@ref), and `sum` and `maximum` with `dims = 1`, whose result is
+broadcast with the expression again. They are functions of whole columns, which
+the core that holds a column computes, so the product is of `BFloat16` matrices
+and has at most 64 rows:
+
+      @fuse p .= softmax(W * h .+ b; dims = 1)
+      @fuse q = exp.(W * h) ./ sum(exp.(W * h); dims = 1)
 
 The expression is evaluated in a function of its own, which is what lets its
 products be collected whatever happens in it. For a function definition that is
@@ -643,6 +767,119 @@ function Base.copyto!(dest::AbstractArray, bc::Broadcast.Broadcasted{<:NPUArrayS
     return copyto!(dest, bc.args[1])
 end
 
+# --- expressions not yet computed -----------------------------------------------------
+
+"""
+    Unevaluated{T} <: AbstractMatrix{T}
+
+A broadcast expression over a matrix product, not yet computed: what
+[`@fuse`](@ref) passes to a function that can be fused with it, such as
+[`softmax`](@ref), and what such a function returns. `copy` computes it, and so
+does storing it with `.=`.
+"""
+struct Unevaluated{T, B <: Broadcast.Broadcasted} <: AbstractMatrix{T}
+    broadcast::B
+end
+function Unevaluated(bc::Broadcast.Broadcasted)
+    bc = Broadcast.instantiate(bc)
+    T = Broadcast.combine_eltypes(bc.f, bc.args)
+    return Unevaluated{T, typeof(bc)}(bc)
+end
+
+Base.size(x::Unevaluated) = map(length, axes(x.broadcast))
+Base.copy(x::Unevaluated) = copy(x.broadcast)
+
+"""
+    ColumnReduction{T} <: AbstractMatrix{T}
+
+`sum` or `maximum` with `dims = 1` of a matrix product or of a broadcast
+expression over one, not yet computed: one row with a value per column of the
+product. Broadcast with elements of the same product it becomes a
+[`Columnwise`](@ref) node of the fused function, which is the only way it is
+computed.
+"""
+struct ColumnReduction{T, F, X <: AbstractMatrix{T}} <: AbstractMatrix{T}
+    # What a core combines the elements of a column with.
+    op::F
+    x::X
+end
+
+Base.size(r::ColumnReduction) = (1, size(r.x, 2))
+Base.copy(r::ColumnReduction) = error(
+    "IRON: the sums or maxima of the columns of a matrix product are computed by \
+    the cores as part of an expression that has the size of the product, such as \
+    `x ./ sum(x; dims = 1)`, and not on their own. To reduce on the host, copy the \
+    product there with `Array`"
+)
+
+const LazyMatrix = Union{MatMul, Unevaluated, ColumnReduction}
+Broadcast.BroadcastStyle(::Type{<:Union{Unevaluated, ColumnReduction}}) = MatMulStyle()
+
+Base.getindex(::Union{Unevaluated, ColumnReduction}, ::Int...) = error(
+    "IRON: an expression over a matrix product has no elements until it is \
+    computed; `copy` it, or store it with `.=`"
+)
+Base.show(io::IO, x::Union{Unevaluated, ColumnReduction}) =
+    print(io, nameof(typeof(x)), "{", eltype(x), "} of size ", size(x))
+Base.show(io::IO, ::MIME"text/plain", x::Union{Unevaluated, ColumnReduction}) = print(
+    io, join(size(x), "×"), " ", nameof(typeof(x)), "{", eltype(x),
+    "}: an expression over a matrix product, computed when it is materialized"
+)
+
+"""
+    sum(x; dims = 1) -> ColumnReduction
+    maximum(x; dims = 1) -> ColumnReduction
+
+The sums or the largest elements of the columns of `x`, a matrix product or a
+broadcast expression over one that is not computed yet, to broadcast with `x` in a
+fused expression: `x ./ sum(x; dims = 1)` is then computed by the cores, each
+column by the core that holds it, which takes a product of `BFloat16` matrices
+with at most 64 rows. With other `dims` this is the reduction of the computed
+`x`.
+"""
+Base.sum(x::LazyMatrix; dims = :) = dims == 1 ? ColumnReduction(+, x) : sum(copy(x); dims)
+Base.maximum(x::LazyMatrix; dims = :) = dims == 1 ? ColumnReduction(max, x) : maximum(copy(x); dims)
+
+"""
+    unevaluated(x)
+
+Broadcast over an expression by [`@fuse`](@ref), `unevaluated.(A * B .+ c)`, this
+makes the expression an [`Unevaluated`](@ref) if it is over a product of
+[`NPUArray`](@ref)s, and otherwise leaves it what it is.
+"""
+unevaluated(x) = x
+
+# The broadcast `unevaluated.(x)`, which Julia materializes like any other.
+struct Unmaterialized{X}
+    x::X
+end
+Broadcast.broadcasted(::typeof(unevaluated), x) = Unmaterialized(x)
+Broadcast.materialize(u::Unmaterialized) = unevaluated_value(u.x)
+unevaluated_value(bc::Broadcast.Broadcasted{MatMulStyle}) = Unevaluated(bc)
+unevaluated_value(x) = Broadcast.materialize(x)
+
+# The value of `x`, computed if it was not.
+evaluated(x::LazyMatrix) = copy(x)
+evaluated(x) = x
+
+"""
+    fuses(f) -> Bool
+
+Whether `f` has methods for matrix products and expressions over them that are
+not computed yet ([`MatMul`](@ref), [`Unevaluated`](@ref)), which
+[`@fuse`](@ref) then calls it with.
+"""
+fuses(f) = false
+fuses(::typeof(sum)) = true
+fuses(::typeof(maximum)) = true
+
+# What `@fuse` turns `f(args...)` into when an argument is an expression over a
+# product: `f` of the expression as it is if `f` can be fused with it, and of its
+# value otherwise. `fused_call` computes what `f` returns.
+unevaluated_call(f, args...; kwargs...) =
+    fuses(f) ? f(args...; kwargs...) : f(map(evaluated, args)...; kwargs...)
+fused_call(f, args...; kwargs...) = evaluated(unevaluated_call(f, args...; kwargs...))
+
 # The leaves and nodes of a broadcast expression as the nodes of a `Fused` tree.
 # `product` and `arguments` collect the arrays the leaves stand for.
 function fuse_node(bc::Broadcast.Broadcasted, product::Ref, arguments::Vector{NPUArray})
@@ -657,12 +894,18 @@ function fuse_node(bc::Broadcast.Broadcasted, product::Ref, arguments::Vector{NP
     return Apply{typeof(f), Tuple{args...}}
 end
 function fuse_node(p::MatMul, product::Ref, arguments::Vector{NPUArray})
-    isassigned(product) && error(
+    (isassigned(product) && !(product[].a === p.a && product[].b === p.b)) && error(
         "IRON: an elementwise function can be fused into one matrix product, and \
         this expression has two; compute one of them outside the expression"
     )
     product[] = p
     return Product
+end
+fuse_node(x::Unevaluated, product::Ref, arguments::Vector{NPUArray}) =
+    fuse_node(x.broadcast, product, arguments)
+function fuse_node(r::ColumnReduction, product::Ref, arguments::Vector{NPUArray})
+    node = fuse_node(r.x, product, arguments)
+    return Columnwise{typeof(r.op), size(r.x, 1), node}
 end
 function fuse_node(x::NPUArray, product::Ref, arguments::Vector{NPUArray})
     (ndims(x) == 1 || (ndims(x) == 2 && size(x, 2) == 1)) || error(
@@ -706,6 +949,12 @@ function fuse(bc::Broadcast.Broadcasted)
         )
     end
     tree === Product && return nothing, product[], arguments
+    axes(bc) == axes(product[]) || error(
+        "IRON: this expression has the size $(size(bc)), and the cores compute \
+        functions of a matrix product that have the size of the product, \
+        $(size(product[])). The sums or maxima of its columns are computed there \
+        as part of such a function, as in `x ./ sum(x; dims = 1)`"
+    )
     node_type(tree, eltype(product[]), T) <: Vec || error(
         "IRON: this broadcast expression does not depend on the matrix product in it"
     )

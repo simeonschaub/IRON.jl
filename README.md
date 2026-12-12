@@ -374,8 +374,9 @@ relu(x) = max(x, zero(x))
 
 The functions are ordinary Julia functions, compiled like any kernel and called
 with 16-lane `Vec`s, so they must be generic (`max(x, zero(x))`, not a method for
-`Real`) and use what the vector unit has: `+`, `-`, `max`, `min` and conversion
-between `Float32` and `BFloat16`. Their other operands are numbers and `NPUArray`
+`Real`) and use what the vector unit has or what is built from that: `+`, `-`,
+`max`, `min`, conversion between `Float32` and `BFloat16`, and for `Float32`
+`*`, `/`, `inv` and `exp`. Their other operands are numbers and `NPUArray`
 vectors with one element per row of the product, such as a bias. A product outside
 a broadcast, and any product without `@fuse`, is computed on its own; broadcasting
 over `NPUArray`s without a product is an error rather than a loop on the host.
@@ -399,9 +400,37 @@ p = mlp(x, W1, b1, W2, b2, W3, b3)              # three layers, one launch
 ```
 
 The products run when the expression ends or when the host needs one of their
-arrays, whichever is first. `IRON.softmax` is such a use: the cores have no
-exponential and no division, so it is computed on the host from the logits, which
-are few. The same function works on host arrays, where `@fuse` changes nothing.
+arrays, whichever is first. The softmax is part of the last layer: `p` is an
+`NPUArray` of probabilities that the cores computed. The same function works on
+host arrays, where `@fuse` changes nothing.
+
+`IRON.softmax` is a function of whole columns, not of elements. `@fuse` hands a
+function that is called with a product, or with a broadcast expression over one,
+that expression before it is computed, if the function has a method for it;
+`softmax`, and `sum` and `maximum` with `dims = 1`, do. What they need the cores
+have as operations on `Float32` vectors, none of which the vector unit has as an
+instruction:
+
+- the sum and the largest of a column in every lane of a vector, by rotating the
+  vector by 8, 4, 2 and 1 lanes and combining. Floats cannot be compared, so the
+  largest is found among integers that are ordered like them;
+- `*`, from the `BFloat16` multiply-accumulate: each factor is split into three
+  `BFloat16` limbs, and eight of their products add up to the product within a
+  relative 3e-7;
+- `inv`, two steps of Newton's iteration from an estimate taken from the bits,
+  within 3e-7, and `/` as a product with it;
+- `exp`, within 1.2e-5 for arguments between -87 and 88.
+
+So `softmax(x; dims = 1)` is `exp.(x .- maximum(x; dims = 1))` times the
+reciprocal of its sum, and `x ./ sum(x; dims = 1)` or `0.5f0 .* (A * B)` fuse as
+well. A probability is within a relative 2e-5 of the exact softmax of the logits
+the cores have (1.1e-5 was the largest seen over logits of all magnitudes,
+equal, dominated by one class or far below zero), the columns add up to one
+within 3e-7, and the largest logit has the largest probability. Probabilities
+below 1e-27 come out as about that rather than smaller. The core that holds a
+column reduces it, so the column has to be in one tile: these functions fuse
+into products of `BFloat16` matrices with at most 64 rows, and anything else is
+an error. Of an array that already exists, `softmax` is computed on the host.
 
 Sizes are free. The design works on tiles of up to 64 x 64, with a product's rows
 spread over the columns of the array and the batch over its rows, and takes the
@@ -438,37 +467,37 @@ is where one launch and results that come back as `BFloat16` pay; the wide one i
 limited by the kernel, and there the routes differ by little.
 
 `mlp` as written above allocates what it assigns, like the same code on host
-arrays: two hidden arrays and the logits on every call. On the device that takes
-about as long as launching does for the megabyte it moves, 0.3 ms at batch 1024
-of the small network and 1.3 ms at 4096. `@fuse` does not hide that. A network
-that is called again and again stores into arrays made once, with `.=`:
+arrays: two hidden arrays and the probabilities on every call. On the device that
+takes about as long as launching does for the megabyte it moves. `@fuse` does not
+hide that. A network that is called again and again stores into arrays made
+once, with `.=`:
 
 ```julia
 h1 = similar(MatMul(W1, x), BFloat16)     # MatMul(W1, x) is W1 * x not yet computed
 h2 = similar(MatMul(W2, h1), BFloat16)
-logits = similar(MatMul(W3, h2))          # Float32, the type of the product
+p = similar(MatMul(W3, h2))               # Float32, the type of the product
 
-@fuse function mlp!(logits, h1, h2, x, W1, b1, W2, b2, W3, b3)
+@fuse function mlp!(p, h1, h2, x, W1, b1, W2, b2, W3, b3)
     h1 .= BFloat16.(relu.(W1 * x .+ b1))
     h2 .= BFloat16.(relu.(W2 * h1 .+ b2))
-    logits .= W3 * h2 .+ b3
-    return softmax(logits; dims = 1)
+    p .= softmax(W3 * h2 .+ b3; dims = 1)
+    return p
 end
 ```
 
-It is the same launch. `examples/mlp.jl` times both: 3.0 ms for `mlp` and 2.2 ms
-for `mlp!` at batch 1024, 12.5 and 11.2 ms at 4096 in one run. The softmax, on
-the host, is 0.05 and 0.3 ms of that.
+It is the same launch. `examples/mlp.jl` times both, and `mlp!` with the softmax
+left to the host (`softmax(Array(logits))`). In one run, minimum of 20 calls:
 
-`exp` is one of the functions that can be fused: the cores compute it from
-products of `BFloat16` to a relative 1e-5, for arguments between -87 and 88. With
-it the exponentials of a softmax come out of the launch,
-`e = Array(exp.(W3 * h2 .+ b3)); p = e ./ sum(e; dims = 1)`, at no measurable
-cost to it. For the ten outputs of this network that saves little, nothing
-measurable at batch 1024 and 0.3 ms of 7.9 at 4096, and gives up the guard
-against large logits that `softmax` has by subtracting the largest first. It
-pays where the result is large: `exp` of a 1024 x 1024 product adds 0.15 ms to
-its 0.5 ms launch and takes the host 1.2 ms on 8 threads.
+| network, batch              | `mlp`    | `mlp!`   | `mlp!`, softmax on the host |
+|-----------------------------|----------|----------|-----------------------------|
+| 784-512-512-10, 1024        | 3.4 ms   | 2.4 ms   | 2.4 ms                      |
+| 784-512-512-10, 4096        | 11.9 ms  | 9.6 ms   | 9.3 ms                      |
+| 784-4096-4096-10, 1024      | 56 ms    | 51 ms    | 51 ms                       |
+
+The softmax costs the cores about what it costs the host, 0.1 to 0.4 ms for these
+batches, which is within what these times vary by from run to run; in the cores
+the probabilities stay on the device. With it the program of a core is 6.1 KiB
+of the 16 KiB it has, against 4.4 KiB without.
 
 The same works on `Int8` matrices, whose products the cores accumulate in
 `Int32`. A fused function there computes on `Int32`, with an `Int32` vector as

@@ -6,11 +6,12 @@
 # add the bias, apply the ReLU and round to `BFloat16` before they send a tile of
 # the result. It also makes the three layers one launch of one design, in which the
 # cores run the layers as stages and the hidden activations go from one stage to
-# the next through their buffers. The softmax is computed on the host, from the
-# logits the last stage leaves there.
+# the next through their buffers. The softmax is part of the last layer: the cores
+# that hold a column of the logits take its largest element off, compute the
+# exponentials and divide by their sum.
 #
 # Weights, biases and activations are `BFloat16`; the cores accumulate in
-# `Float32`, in which the logits are returned.
+# `Float32`, in which the probabilities are returned, as an `NPUArray`.
 #
 # `qmlp` is the same network quantized: weights and activations are `Int8`, the
 # cores accumulate in `Int32`, add an `Int32` bias and shift, round and saturate
@@ -34,14 +35,14 @@ relu(x) = max(x, zero(x))
 end
 
 # `mlp` allocates its results, as the same code does on host arrays: two hidden
-# arrays and the logits on every call. Allocating on the device takes time, about
-# as much as launching for the megabyte it moves, so a network that is called
-# again and again stores into arrays made once. `MatMul(W, x)` is the product
-# not yet computed, and `similar` of it an array of its size.
-struct Activations{H, L}
+# arrays and the probabilities on every call. Allocating on the device takes
+# time, about as much as launching for the megabyte it moves, so a network that
+# is called again and again stores into arrays made once. `MatMul(W, x)` is the
+# product not yet computed, and `similar` of it an array of its size.
+struct Activations{H, P}
     h1::H
     h2::H
-    logits::L
+    p::P
 end
 function Activations(x, W1, W2, W3)
     h1 = similar(MatMul(W1, x), BFloat16)
@@ -52,9 +53,19 @@ end
 @fuse function mlp!(a::Activations, x, W1, b1, W2, b2, W3, b3)
     a.h1 .= BFloat16.(relu.(W1 * x .+ b1))
     a.h2 .= BFloat16.(relu.(W2 * a.h1 .+ b2))
-    a.logits .= W3 * a.h2 .+ b3
-    return softmax(a.logits; dims = 1)
+    a.p .= softmax(W3 * a.h2 .+ b3; dims = 1)
+    return a.p
 end
+
+# The same with the softmax left to the host: the launch stores the logits, and
+# `softmax` of an `Array` is computed where the array is.
+@fuse function logits!(a::Activations, x, W1, b1, W2, b2, W3, b3)
+    a.h1 .= BFloat16.(relu.(W1 * x .+ b1))
+    a.h2 .= BFloat16.(relu.(W2 * a.h1 .+ b2))
+    a.p .= W3 * a.h2 .+ b3
+    return a.p
+end
+mlp_host_softmax!(a::Activations, args...) = softmax(Array(logits!(a, args...)); dims = 1)
 
 # A layer's `Int32` sums are scaled back to `Int8` by `2^-shift`.
 @fuse function qmlp(x, W1, b1, W2, b2, W3, b3, shift)
@@ -134,6 +145,10 @@ end
 # probability by up to a few thousandths.
 const TOLERANCE = 1.0e-2
 
+# The cores' softmax is within a relative 2e-5 of the exact one of the logits
+# they have; the host computes its own in `Float32`.
+const SOFTMAX_TOLERANCE = 5.0e-5
+
 function run_case(sizes, batch)
     params = parameters(sizes)
     x = BFloat16.(randn(Float32, sizes[1], batch))
@@ -142,7 +157,7 @@ function run_case(sizes, batch)
     # Biases are vectors on the NPU, one element per row of the product.
     on_npu = [size(p, 2) == 1 ? NPUArray(vec(p)) : NPUArray(p) for p in params]
     npu_x = NPUArray(x)
-    compile_s = @elapsed p = mlp(npu_x, on_npu...)
+    compile_s = @elapsed p = Array(mlp(npu_x, on_npu...))
     difference = maximum(abs, p .- expected)
     agree = count(argmax(p; dims = 1) .== argmax(expected; dims = 1))
     difference <= TOLERANCE || error(
@@ -151,19 +166,27 @@ function run_case(sizes, batch)
     )
 
     activations = Activations(npu_x, on_npu[1], on_npu[3], on_npu[5])
-    mlp!(activations, npu_x, on_npu...) == p || error(
+    Array(mlp!(activations, npu_x, on_npu...)) == p || error(
         "MLP $(join(sizes, '-')), batch $batch: `mlp!` and `mlp` give different results"
+    )
+    # The cores' softmax against the host's of the same logits.
+    on_host = mlp_host_softmax!(activations, npu_x, on_npu...)
+    softmax_difference = maximum(abs.(p .- on_host) ./ on_host)
+    softmax_difference <= SOFTMAX_TOLERANCE || error(
+        "MLP $(join(sizes, '-')), batch $batch: the softmax of the cores differs from \
+        the host's by a relative $softmax_difference, more than $SOFTMAX_TOLERANCE"
     )
     npu = time_ms(() -> mlp(npu_x, on_npu...))
     preallocated = time_ms(() -> mlp!(activations, npu_x, on_npu...))
+    host_softmax = time_ms(() -> mlp_host_softmax!(activations, npu_x, on_npu...))
     floats = [Float32.(p) for p in params]
     xf = Float32.(x)
     buffers = [zeros(Float32, n, batch) for n in sizes[2:end]]
     cpu = time_ms(() -> mlp_float32!(buffers..., xf, floats...))
     @printf(
-        "MLP %-18s batch %5d   max |p - p_host| %.1e, classes agree %d/%d   first call %5.1f s   NPU mlp %7.3f ms (median %7.3f), mlp! %7.3f ms (median %7.3f)   CPU Float32, %d threads %7.3f ms (median %7.3f)\n",
-        join(sizes, '-'), batch, difference, agree, batch, compile_s, npu..., preallocated...,
-        BLAS.get_num_threads(), cpu...,
+        "MLP %-18s batch %5d   max |p - p_host| %.1e, classes agree %d/%d, softmax within %.1e of the host's   first call %5.1f s   NPU mlp %7.3f ms (median %7.3f), mlp! %7.3f ms (median %7.3f), with the softmax on the host %7.3f ms (median %7.3f)   CPU Float32, %d threads %7.3f ms (median %7.3f)\n",
+        join(sizes, '-'), batch, difference, agree, batch, softmax_difference, compile_s, npu...,
+        preallocated..., host_softmax..., BLAS.get_num_threads(), cpu...,
     )
     return nothing
 end

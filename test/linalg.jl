@@ -85,7 +85,7 @@ end
     # A product that is not the operand of a broadcast is left alone, as are the
     # operands of a product and other operators.
     @test products(:(c = a * b)) == 0
-    @test products(:(f(a * b))) == 0
+    @test products(:(a * b + d)) == 0
     @test products(:(relu.((a * b) * d))) == 1
     @test products(:(relu.(a + b))) == 0
     @test products(:(x -> x .* (a * b))) == 1
@@ -179,7 +179,7 @@ end
     @test Broadcast.combine_eltypes(BFloat16, (lazy(relu, p),)) === BFloat16
     @test Broadcast.BroadcastStyle(typeof(p)) isa IRON.MatMulStyle
 
-    @test_throws "two" IRON.fuse(lazy(+, p, MatMul(A, B)))
+    @test_throws "two" IRON.fuse(lazy(+, p, MatMul(A, copy(B))))
     @test_throws "one per row" IRON.fuse(lazy(+, p, host_array(BFloat16, 256)))
     @test_throws "one per row" IRON.fuse(lazy(+, p, host_array(Float32, 64)))
     @test_throws "vectors along its rows" IRON.fuse(lazy(+, p, host_array(BFloat16, 64, 256)))
@@ -391,6 +391,118 @@ end
     mlir = generate_mlir(Program(npu2, rt, [Tile{Int32, Tuple{16}}, Tile{Int32, Tuple{2}}]))
     @test occursin(r"vector\.reduction.*kind<add>|vector\.reduction <add>", mlir)
     @test occursin(r"vector\.reduction.*kind<maxsi>|vector\.reduction <maxsi>", mlir)
+end
+
+@testset "softmax in the cores" begin
+    using IRON: softmax, Columnwise, Unevaluated, ColumnReduction, column_nodes,
+        reduces_columns, fused_call, unevaluated_call, unevaluated
+
+    # What `@fuse` makes of a call with an expression over a product: the
+    # function gets the expression as it is written, and what it returns is
+    # computed unless it is an operand of a broadcast or stored with `.=`.
+    calls(ex) = ex isa Expr ? vcat((ex.head === :call ? [ex.args[1]] : [])..., map(calls, ex.args)...) : []
+    expanded = fuse_products(:(softmax(a * b .+ e; dims = 1)), false)
+    @test expanded.args[1] === fused_call && Meta.isexpr(expanded.args[2], :parameters)
+    @test expanded.args[3] === :softmax && expanded.args[4].args[1] === unevaluated
+    @test calls(fuse_products(:(p .= softmax(a * b; dims = 1)), false)) == [unevaluated_call, lazy_product]
+    @test unevaluated_call in calls(fuse_products(:(x ./ sum(exp.(a * b); dims = 1)), false))
+    @test !(fused_call in calls(fuse_products(:(x ./ sum(exp.(a * b); dims = 1)), false)))
+    @test calls(fuse_products(:(f(a * b)), false)) == [fused_call, lazy_product]
+    @test calls(fuse_products(:(f(a + b, c)), false)) == [:f, :+]
+    @test calls(fuse_products(:(a * b + d), false)) == [:+, :*]
+    @test calls(
+        fuse_products(
+            :(
+                map(a * b .+ e) do x
+                    x
+                end
+            ), false
+        )
+    )[1] === :map
+
+    # On host arrays the calls mean what they mean without the macro.
+    a, b, e = rand(Float32, 4, 3), rand(Float32, 3, 5), rand(Float32, 4)
+    @test (@fuse softmax(a * b .+ e; dims = 1)) == softmax(a * b .+ e; dims = 1)
+    @test (@fuse sum(a * b .+ e; dims = 1)) == sum(a * b .+ e; dims = 1)
+    @test (@fuse exp.(a * b) ./ sum(exp.(a * b); dims = 1)) == exp.(a * b) ./ sum(exp.(a * b); dims = 1)
+    @test (@fuse size(a * b)) == (4, 5)
+    @test (@fuse identity((1:3) .* (2 * 1))) === identity((1:3) .* (2 * 1))
+    p = zeros(Float32, 4, 5)
+    @fuse p .= softmax(a * b; dims = 1)
+    @test p == softmax(a * b; dims = 1)
+    @test all(x -> isapprox(x, 1; atol = 1.0e-6), sum(softmax(a * b; dims = 1); dims = 1))
+    @test softmax(a * b; dims = 2) ≈ exp.(a * b) ./ sum(exp.(a * b); dims = 2)
+    @test softmax([1.0f4 1.0f4; -1.0f4 1.0f4]) == [1.0f0 0.5f0; 0.0f0 0.5f0]
+
+    # The expression softmax builds over a product of NPUArrays: the largest of
+    # the column taken off, the exponential, and that times the reciprocal of its
+    # sum, with the column's 10 rows in the nodes that reduce it.
+    W, h, bias = host_array(BFloat16, 10, 128), host_array(BFloat16, 128, 256), host_array(BFloat16, 10)
+    logits = unevaluated.(MatMul(W, h) .+ bias)
+    @test logits isa Unevaluated{Float32} && size(logits) == (10, 256)
+    @test unevaluated.(a .+ 1) == a .+ 1
+    @test maximum(logits; dims = 1) isa ColumnReduction{Float32} && size(sum(logits; dims = 1)) == (1, 256)
+    @test_throws "not on their own" copy(sum(logits; dims = 1))
+    @test_throws "has no elements until" logits[1, 1]
+    p = softmax(logits; dims = 1)
+    @test p isa Unevaluated{Float32} && size(p) == (10, 256)
+    fused, product, arguments = fuse(p.broadcast)
+    x = Apply{typeof(+), Tuple{Product, Argument{1}}}
+    powers = Apply{typeof(exp), Tuple{Apply{typeof(max), Tuple{Apply{typeof(-), Tuple{x, Columnwise{typeof(max), 10, x}}}, Literal{IRON.SOFTMAX_FLOOR}}}}}
+    scale = Apply{typeof(inv), Tuple{Columnwise{typeof(+), 10, powers}}}
+    @test fused === Fused{Apply{typeof(*), Tuple{powers, scale}}, 1}()
+    @test product.a === W && product.b === h && only(arguments) === bias
+    @test node_type(typeof(fused).parameters[1], Float32, BFloat16) === Vec{16, Float32}
+    @test reduces_columns(fused) && !reduces_columns(Fused{x, 1}()) && !reduces_columns(nothing)
+    # Computed once for a column, in this order.
+    @test column_nodes(typeof(fused).parameters[1]) ==
+        [Columnwise{typeof(max), 10, x}, Columnwise{typeof(+), 10, powers}, scale]
+    # The same product may occur again in the expression, another may not.
+    again = Broadcast.broadcasted(/, MatMul(W, h), sum(MatMul(W, h); dims = 1))
+    @test fuse(Broadcast.instantiate(again))[1] ===
+        Fused{Apply{typeof(/), Tuple{Product, Columnwise{typeof(+), 10, Product}}}, 0}()
+    other = Broadcast.broadcasted(/, MatMul(W, h), sum(MatMul(W, copy(h)); dims = 1))
+    @test_throws "this expression has two" fuse(Broadcast.instantiate(other))
+    @test_throws "that have the size of the product" fuse(Broadcast.broadcasted(identity, sum(MatMul(W, h); dims = 1)))
+    @test_throws "takes Float32 values" node_type(Columnwise{typeof(+), 10, Apply{Type{BFloat16}, Tuple{Product}}}, Float32, BFloat16)
+    @test_throws "takes Float32 values" node_type(Columnwise{typeof(max), 16, Product}, Int32, Int8)
+
+    # A column is reduced by the core that holds it: the product is one tile of
+    # one column of the array, in a launch of its own if the tiles of the others
+    # would be too small for it, and has at most 64 rows.
+    out(M) = host_array(Float32, M, 256)
+    soft(M) = (
+        W = host_array(BFloat16, M, 128); f = fuse(softmax(unevaluated.(MatMul(W, h) .+ host_array(BFloat16, M))).broadcast);
+        MatMulOp(f[1], out(M), W, h, f[3])
+    )
+    layout, _ = launch_layout([soft(10)])
+    @test (only(layout.stages).bands, only(layout.stages).cols, only(layout.stages).tilerows) == (1, 1, 16)
+    layout, _ = launch_layout([soft(100 - 36)])
+    @test (only(layout.stages).bands, only(layout.stages).cols, only(layout.stages).tilerows) == (1, 1, 64)
+    @test_throws "at most 64 rows; this product has 65" launch_layout([soft(65)])
+    hidden = MatMulOp(Fused{Apply{Type{BFloat16}, Tuple{Product}}, 0}(), host_array(BFloat16, 128, 256), host_array(BFloat16, 128, 128), h, NPUArray[])
+    layout, _ = launch_layout([hidden, soft(32)])
+    @test (layout.stages[2].cols, layout.stages[2].tilerows) == (1, 32)
+    @test launch_layout([hidden, soft(40)]) === nothing
+
+    # The design: every core of the first column of the array has the function,
+    # and a larger stack for the vectors of a column.
+    stage = MatMulStage(; M = 16, bands = 1, cols = 1, tilerows = 16, K = 128, N = 256, fused, out = Float32, a = 1, b = 2, c = 3, arguments = 4)
+    mlir = generate_mlir(matmul_program(BFloat16, [stage]; m = 16))
+    @test count("aie.core", mlir) == 4
+    @test count("stack_size = $(IRON.COLUMN_STACK)", mlir) == 4
+    @test !occursin("arith.divf", mlir) && !occursin("math.exp", mlir)
+    # 16 for the exponential, 15 for the reciprocal and 8 for the product.
+    @test count("vector.fma", mlir) >= 4 * (16 + 15 + 8)
+    # The least exponent, as the bits its magnitude is compared by.
+    @test occursin("dense<$(reinterpret(Int32, -IRON.SOFTMAX_FLOOR))>", mlir)
+    wide = Fused{Columnwise{typeof(+), 40, Product}, 0}()
+    @test_throws "of the 32 rows of its tile" matmul_program(
+        BFloat16, [MatMulStage(; M = 32, bands = 1, cols = 1, tilerows = 32, K = 128, N = 256, fused = wide, out = Float32, a = 1, b = 2, c = 3)]; m = 32,
+    )
+    @test_throws "of the 32 rows of its tile" matmul_program(
+        BFloat16, [MatMulStage(; M = 64, bands = 2, cols = 1, tilerows = 32, K = 128, N = 256, fused = Fused{Columnwise{typeof(+), 32, Product}, 0}(), out = Float32, a = 1, b = 2, c = 3)]; m = 32,
+    )
 end
 
 @testset "@fuse outside functions" begin

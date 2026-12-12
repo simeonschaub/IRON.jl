@@ -181,14 +181,30 @@ function launch_layout(ops::AbstractVector{MatMulOp})
     (T === Int8 && !all(op -> eltype(op.c) === eltype(first(ops).c), ops)) && return nothing
     # A result of the accumulation type that shares the FIFOs with narrower ones
     # takes two of their elements each, so half as many rows fit a tile.
-    rowlayouts = map(ops) do op
+    limits = map(ops) do op
         O = eltype(op.c)
         (O === OC || O === S) || error(
             "IRON: a product of $T matrices is stored as $S, or as $T by a fused \
             conversion; got a destination of $O"
         )
-        limit = O === OC ? last(choices.m) : last(choices.m) ÷ 2
-        row_layout(size(op)[1], filter(<=(limit), choices.m))
+        O === OC ? last(choices.m) : last(choices.m) ÷ 2
+    end
+    # A function of whole columns is computed by the core that holds the column,
+    # so the product is one tile high, which may take a launch of its own.
+    for (op, limit) in zip(ops, limits)
+        (reduces_columns(op.fused) && size(op)[1] > limit) || continue
+        (length(ops) > 1 && size(op)[1] <= last(choices.m)) && return nothing
+        error(
+            "IRON: a function of the columns of a matrix product (`softmax`, or \
+            `sum` and `maximum` with `dims = 1`) is computed by the core that holds \
+            the column, in a tile of at most $(last(choices.m)) rows; this product \
+            has $(size(op)[1])"
+        )
+    end
+    rowlayouts = map(ops, limits) do op, limit
+        M = size(op)[1]
+        reduces_columns(op.fused) && return (bands = 1, cols = 1, tilerows = cld(M, 16) * 16)
+        row_layout(M, filter(<=(limit), choices.m))
     end
     m = maximum(zip(ops, rowlayouts)) do (op, l)
         l.tilerows * sizeof(eltype(op.c)) ÷ sizeof(OC)
@@ -288,6 +304,7 @@ end
 
 # The same for the functions of the fused tree `Tree`, called as `node_type` says.
 tree_world(Tree, S, T) = UInt(0)
+tree_world(::Type{Columnwise{F, M, X}}, S, T) where {F, M, X} = tree_world(X, S, T)
 function tree_world(::Type{Apply{F, A}}, S, T) where {F, A}
     world = maximum(P -> tree_world(P, S, T), A.parameters; init = UInt(0))
     F <: Type && return world
@@ -575,24 +592,49 @@ function fused_matmul!(c::NPUArray, fused, p::MatMul{S, T}, arguments) where {S,
     return c
 end
 
-"""
-    softmax(x; dims=1) -> Array
+# The measured bound on the relative error of a probability computed in the
+# cores.
+const SOFTMAX_ERROR = 2.0e-5
 
-The softmax of `x` along `dims`, `exp.(x) ./ sum(exp.(x); dims)`, computed on the
-host in the element type of `x` and returned as a host array. `x` is an
-[`NPUArray`](@ref) or a [`MatMul`](@ref).
+# The least exponent of a softmax computed in the cores: a probability is at
+# least `exp(SOFTMAX_FLOOR)` over the sum of its column.
+const SOFTMAX_FLOOR = -64.0f0
 
-The cores have no exponential and no division, and the logits of a classifier are
-small next to the layers that produce them, so this is the step of a network to
-leave to the host: the last layer's product and bias are computed on the NPU,
-fused, and `softmax` reads the result where it is.
 """
-function softmax(x::NPUArray{T}; dims::Integer = 1) where {T <: AbstractFloat}
-    flush!()
-    _bo_sync_from_device(x.bo)
-    y = x.data .- maximum(x.data; dims)
+    softmax(x; dims = 1)
+
+The softmax of `x` along `dims`: `exp.(x .- m) ./ sum(exp.(x .- m); dims)` with
+`m = maximum(x; dims)`, each slice positive and adding up to one.
+
+Under [`@fuse`](@ref), with `dims = 1` and `x` written as a product of `BFloat16`
+[`NPUArray`](@ref)s or a broadcast expression over one,
+
+    p = softmax(W * h .+ b; dims = 1)
+
+is computed by the cores as part of that product and `p` is an `NPUArray` of
+`Float32`: every probability is within a relative $(SOFTMAX_ERROR) of the exact
+softmax of the `Float32` values the cores have for `W * h .+ b`, down to
+probabilities of 1e-27; a smaller one comes out as that, never as zero. A column
+is reduced by the core that holds it, so the product has at most 64 rows.
+
+Of an array that exists the softmax is computed on the host, in the element type
+of `x`: an `Array` gives an `Array`, and an `NPUArray` is read and gives a new
+`NPUArray`.
+"""
+function softmax(x::AbstractArray{<:AbstractFloat}; dims::Integer = 1)
+    y = x .- maximum(x; dims)
     y .= exp.(y)
     y ./= sum(y; dims)
     return y
 end
-softmax(p::MatMul; dims::Integer = 1) = softmax(copy(p); dims)
+softmax(x::NPUArray{<:AbstractFloat}; dims::Integer = 1) = NPUArray(softmax(Array(x); dims))
+function softmax(x::Union{MatMul, Unevaluated}; dims::Integer = 1)
+    dims == 1 || return softmax(copy(x); dims)
+    # Limited from below so that the products that follow stay clear of the
+    # smallest `Float32`, where the cores' arithmetic loses its accuracy.
+    shifted = Broadcast.broadcasted(max, Broadcast.broadcasted(-, x, maximum(x; dims)), SOFTMAX_FLOOR)
+    powers = Unevaluated(Broadcast.broadcasted(exp, shifted))
+    scale = Broadcast.broadcasted(inv, sum(powers; dims))
+    return Unevaluated(Broadcast.broadcasted(*, powers, scale))
+end
+fuses(::typeof(softmax)) = true

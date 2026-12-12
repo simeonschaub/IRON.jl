@@ -51,6 +51,10 @@ const CORE_MEMORY = 64 * 1024
 # measures what a core needs and rejects a design that has less.
 const FUSED_STACK = 4096
 
+# The same where a function of whole columns is fused, which has all vectors of a
+# column live at once.
+const COLUMN_STACK = 6144
+
 """
     MatMulStage(; M, bands, cols, tilerows, K, N, fused=nothing, out, a, b, c, arguments=0)
 
@@ -171,6 +175,11 @@ function matmul_program(
             "IRON: a band of A is resent once per $(rows * n) columns of B, at most \
             256 times; N = $(s.N) needs $(s.N ÷ (rows * n)). Multiply in several parts"
         )
+        (column_rows(s.fused) <= s.tilerows && (!reduces_columns(s.fused) || s.bands * s.cols == 1)) || error(
+            "IRON: a function of whole columns is computed by a core, of the \
+            $(s.tilerows) rows of its tile; this one is of columns of \
+            $(column_rows(s.fused)) rows in a product of $(s.bands * s.cols) tiles"
+        )
         (s.fused === nothing || nargs(s.fused) == 0) == (s.arguments == 0) || error(
             "IRON: a product has a buffer of arguments exactly if its fused function \
             takes any"
@@ -182,7 +191,8 @@ function matmul_program(
         in a design with k = $k, got $Q"
     )
     arguments = strips ? Tile{T, Tuple{64, max(Q, 1), m ÷ 8}} : Tile{T, Tuple{m, max(Q, 1), 1}}
-    used = sizeof(T) * 2 * (m * k + k * n) + sizeof(OC) * m * n + FUSED_STACK +
+    stack = any(s -> reduces_columns(s.fused), stages) ? COLUMN_STACK : FUSED_STACK
+    used = sizeof(T) * 2 * (m * k + k * n) + sizeof(OC) * m * n + stack +
         sizeof(T) * prod(size(arguments)) + (inplace ? 0 : sizeof(S) * m * n)
     used <= CORE_MEMORY || error(
         "IRON: tiles of $m x $k, $k x $n and $m x $n need $used bytes of a core's \
@@ -222,10 +232,10 @@ function matmul_program(
         tile = (c - 1, r + 1)
         worker = inplace ? Worker(
                 staged_inplace_core, endpoints, Tuple(core_stages);
-                manual = true, tile, scratch = (arguments,), stack_size = FUSED_STACK,
+                manual = true, tile, scratch = (arguments,), stack_size = stack,
             ) : Worker(
                 staged_core, endpoints, Tuple(core_stages); manual = true, tile,
-                scratch = (Tile{S, Tuple{R, n, m ÷ R}}, arguments), stack_size = FUSED_STACK,
+                scratch = (Tile{S, Tuple{R, n, m ÷ R}}, arguments), stack_size = stack,
             )
         start!(rt, worker)
     end
