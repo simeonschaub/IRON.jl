@@ -8,7 +8,9 @@
 # cores run the layers as stages and the hidden activations go from one stage to
 # the next through their buffers. The softmax is part of the last layer: the cores
 # that hold a column of the logits take its largest element off, compute the
-# exponentials and divide by their sum.
+# exponentials and divide by their sum. With more classes than a core holds rows
+# of (64), the logits go through the array a second time in the same launch,
+# whole columns to a core.
 #
 # Weights, biases and activations are `BFloat16`; the cores accumulate in
 # `Float32`, in which the probabilities are returned, as an `NPUArray`.
@@ -231,6 +233,10 @@ if get(ENV, "IRON_RUN", "0") == "1"
     # Sizes that are not whole tiles are padded: these layers run on copies.
     run_case((784, 300, 100, 10), 1000)
     run_case((784, 4096, 4096, 10), 1024)
+    # A thousand classes: the softmax is a pass of its own over the logits.
+    for batch in (1024, 4096)
+        run_case((784, 512, 512, 1000), batch)
+    end
     for batch in (1024, 4096)
         run_quantized((784, 512, 512, 10), batch)
     end

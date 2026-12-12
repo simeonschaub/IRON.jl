@@ -427,10 +427,33 @@ well. A probability is within a relative 2e-5 of the exact softmax of the logits
 the cores have (1.1e-5 was the largest seen over logits of all magnitudes,
 equal, dominated by one class or far below zero), the columns add up to one
 within 3e-7, and the largest logit has the largest probability. Probabilities
-below 1e-27 come out as about that rather than smaller. The core that holds a
-column reduces it, so the column has to be in one tile: these functions fuse
-into products of `BFloat16` matrices with at most 64 rows, and anything else is
-an error. Of an array that already exists, `softmax` is computed on the host.
+below 1e-27 come out as about that rather than smaller. Of an array that
+already exists, `softmax` is computed on the host.
+
+A column of up to 64 rows is in one tile, and the core that holds it reduces it
+as part of the product. A longer one is spread over many cores, and is computed
+the way the softmax kernels of MLIR-AIE's IRON are fed: the product is stored as
+`Float32` in a buffer that stays in the launch, and goes through the array once
+more, on the FIFOs of the second operand.
+
+- Where a tile holds whole columns (up to 2048 rows with a batch that is a
+  multiple of 256), each core is sent columns whole and makes three loops over
+  what it holds: the largest, the sum of the exponentials, the scaled
+  exponentials. The logits pass the shim once in each direction.
+- Longer columns, and those whose padded length does not divide a tile, go by
+  in blocks of rows, three times: once for each reduction, which the core
+  carries from block to block, and once for the result.
+
+Either way it is one launch and one `@fuse` statement, with the same bound on a
+probability (1.5e-5 was the largest error seen at 65, 100, 128, 1000, 2049, 3000
+and 4096 rows); the sum of a column of 4096 was within 5e-6 of one. For a
+784-512-512-1000 network the softmax adds 0.8 ms to the 7.8 ms that the launch
+takes with the logits as its result at a batch of 1024, and 0.7 ms to 20.9 ms at
+4096, where the host takes 7 and 22 ms for the softmax of the logits it has
+read. A core's program is then 10.4 KiB of its 16. Such a function
+has to do what it does to single elements before its first reduction, as
+`softmax(W * h .+ b)` does, and its result is `Float32`; functions of columns
+fuse into products of `BFloat16` matrices only. Anything else is an error.
 
 Sizes are free. The design works on tiles of up to 64 x 64, with a product's rows
 spread over the columns of the array and the batch over its rows, and takes the
