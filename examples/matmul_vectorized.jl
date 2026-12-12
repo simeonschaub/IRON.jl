@@ -1,8 +1,7 @@
 # A vectorized matrix multiply, reaching the AIE vector unit from Julia.
 #
-# The scalar unit on an AIE2 core cannot multiply floats: examples/diagnose.jl
-# shows an f32 matmul returning wrong data while the same kernel over integers is
-# correct. Float throughput lives in the vector unit, which the C++ kernels reach
+# The scalar unit on an AIE2 core cannot multiply floats: an f32 matmul returns
+# wrong data while the same kernel over integers is correct. Float throughput lives in the vector unit, which the C++ kernels reach
 # through `aie::mmul`. This gets there without emitting a single `aievec` op,
 # because aiecc already runs `convert-vector-to-aievec` over every AIE2/AIE2p core
 # and that pipeline "ingests arbitrary MLIR Vector code":
@@ -124,11 +123,6 @@ function matmul_program(kernel, ::Type{Tin}, ::Type{Tacc}) where {Tin, Tacc}
     return Program(npu2, rt, [A, A, C])
 end
 
-# Bank-aware allocation, the default, silently overlaps the object FIFO buffers for
-# a design with three FIFOs on one core; every matrix multiply under
-# programming_examples/ passes this flag.
-const AIECC_FLAGS = ["--alloc-scheme=basic-sequential"]
-
 # Every value here is a small integer, exact in bf16 and in FP8's 4-bit mantissa,
 # so each product can be compared for equality rather than tolerance.
 operand(::Type{T}, ::Type{Tacc}, f) where {T, Tacc} =
@@ -139,9 +133,7 @@ function run_case(::Type{Tin}, ::Type{Tacc}) where {Tin, Tacc}
     a = operand(Tin, Tacc, (i, j) -> (i + j) % 7)
     b = operand(Tin, Tacc, (i, j) -> (i - 2j) % 5)
 
-    compiled = IRON.compile(
-        matmul_program(matmul_vec!, Tin, Tacc); flags = AIECC_FLAGS,
-    )
+    compiled = IRON.compile(matmul_program(matmul_vec!, Tin, Tacc))
     dc = NPUArray{Tacc}(undef, Tile{Tacc, Tuple{tile_size(Tacc), tile_size(Tacc)}})
     IRON.run!(compiled, NPUArray(a), NPUArray(b), dc)
 

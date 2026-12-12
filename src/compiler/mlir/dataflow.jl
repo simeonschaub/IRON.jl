@@ -164,15 +164,9 @@ function emit_core_body!(ctx::IR.Context, w::Worker)
     tiles = IR.Value[]
     for ep in w.endpoints
         T = tiletype(ep)
-        acquire = objectfifo_acquire_op(
-            ctx, ep.fifo.name, ep.port, 1, objectfifo_subview_type(ctx, T)
-        )
+        acquire = objectfifo_acquire_op(ctx, ep.fifo.name, ep.port, memref_type(ctx, T))
         push!(loop_body, acquire)
-        access = objectfifo_subview_access_op(
-            ctx, IR.result(acquire, 1), 0, memref_type(ctx, T)
-        )
-        push!(loop_body, access)
-        push!(tiles, IR.result(access, 1))
+        push!(tiles, IR.result(acquire, 1))
     end
 
     argtypes = Tuple{map(tiletype, w.endpoints)...}

@@ -10,12 +10,11 @@
 #     did, in one executable.
 #   * `AIE_LLVM_Toolchain_jll` ships the AIE LLVM fork (`clang`/`lld`/`llc`/`opt`) that `aiecc`
 #     shells out to for per-core code generation. It is handed to `aiecc` via
-#     `--peano=<dir>` rather than the chess/xchesscc path (which needs the
-#     proprietary Vitis toolchain we do not have).
+#     `--peano=<dir>`; Peano is `aiecc`'s default core compiler, and the
+#     chess/xchesscc path (which needs the proprietary Vitis toolchain) is opt-in.
 #
-# The flag set mirrors MLIR-AIE's own peano-path invocation in
-# `python/utils/compile/utils.py:compile_mlir_module`, so a design gets the same
-# lowering it would through the Python stack.
+# The outputs requested are `aiecc`'s instruction-sequence + xclbin flow
+# (`--get-npu-insts --get-xclbin`, see `tools/aiecc/README.md` in MLIR-AIE).
 
 # The name `aiecc` gives the xclbin's kernel by default (we do not pass
 # `--xclbin-kernel-name`); the runtime opens the kernel under the same name.
@@ -37,9 +36,7 @@ another llvm-aie (e.g. one whose AIE bare-metal runtimes -- `libclang_rt.builtin
 `crt0.o`/`crt1.o`, `libc.a`/`libm.a` -- are present, which `AIE_LLVM_Toolchain_jll` does not
 yet ship).
 
-`flags` are passed through to `aiecc` verbatim; the one worth knowing is
-`--alloc-scheme=basic-sequential`, which forces sequential buffer allocation for
-designs whose bank-aware allocation silently overlaps buffers (see the README).
+`flags` are passed through to `aiecc` verbatim.
 """
 function aiecc_compile(
         mlir_file::AbstractString;
@@ -52,13 +49,11 @@ function aiecc_compile(
     )
     isdir(workdir) || mkpath(workdir)
     args = String[
-        "--no-compile-host",        # we only want the device artifacts
-        "--no-xchesscc",            # use Peano, not the Vitis chess front-end
-        "--no-xbridge",             # ... and Peano's lld for linking too
         "--peano=$peano",
-        "--aie-generate-npu-insts", "--npu-insts-name=$insts",
-        "--aie-generate-xclbin", "--xclbin-name=$xclbin",
+        "--get-npu-insts", "--npu-insts-name=$insts",
+        "--get-xclbin", "--xclbin-name=$xclbin",
         "--tmpdir=$workdir",
+        "--no-progress",            # the one-line progress display assumes a terminal
     ]
     verbose && push!(args, "--verbose")
     append!(args, flags)

@@ -88,18 +88,11 @@ end
 
 square(::Type{T}) where {T} = Tile{T, Tuple{M, K}}
 
-# Buffer allocation defaults to bank-aware, falling back to basic-sequential only
-# when bank-aware reports failure. With three object FIFOs on one core it does not
-# report failure -- it produces an allocation whose buffers overlap, and C comes
-# back holding A's bytes. Every matrix multiply under programming_examples/ passes
-# this same flag.
-const AIECC_FLAGS = ["--alloc-scheme=basic-sequential"]
-
 if get(ENV, "IRON_RUN", "0") == "1"
     # Needs an NPU, XRT and the MLIR-AIE toolchain.
     T = Int32
     program = matmul_program(matmul!, square(T), square(T), square(T))
-    compiled = IRON.compile(program; flags = AIECC_FLAGS)
+    compiled = IRON.compile(program)
 
     # Asymmetric, and neither one the identity, so a transposed tile or a swapped
     # pair of operands changes the answer. A symmetric `a` with `b = I` is a trap:

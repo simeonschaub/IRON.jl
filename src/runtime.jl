@@ -124,9 +124,9 @@ end
 
 Generate `program`'s MLIR, compile it to an NPU xclbin + instruction stream with
 `aiecc`/Peano, and wrap the result. `path`, if given, is where the `.mlir` is
-written; otherwise it goes under `workdir`. `flags` are passed through to `aiecc`
-(e.g. `["--alloc-scheme=basic-sequential"]`). `peano` overrides the Peano/llvm-aie
-install used for per-core codegen and linking (see [`aiecc_compile`](@ref)).
+written; otherwise it goes under `workdir`. `flags` are passed through to `aiecc`.
+`peano` overrides the Peano/llvm-aie install used for per-core codegen and linking
+(see [`aiecc_compile`](@ref)).
 """
 function compile(
         p::Program;

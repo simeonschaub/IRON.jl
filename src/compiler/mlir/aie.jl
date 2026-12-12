@@ -105,28 +105,18 @@ function core_op(ctx, tile::IR.Value, body::IR.Region; stack_size::Integer = 102
     )
 end
 
-# `aie.objectfifo.acquire`: take `size` objects from one end of a FIFO.
+# `aie.objectfifo.acquire`: take one object from one end of a FIFO. The op returns
+# one memref per object acquired.
 function objectfifo_acquire_op(
-        ctx, fifo::AbstractString, port::ObjectFifoPort, size::Integer, subview_type::IR.Type,
+        ctx, fifo::AbstractString, port::ObjectFifoPort, memref_type::IR.Type,
     )
     return create_op(
         "aie.objectfifo.acquire", loc(ctx);
-        results = [subview_type],
+        results = [memref_type],
         properties = [
             "objFifo_name" => IR.FlatSymbolRefAttribute(String(fifo); context = ctx),
             "port" => i32(Integer(port), ctx),
-            "size" => i32(size, ctx),
         ],
-    )
-end
-
-# `aie.objectfifo.subview.access`: project one buffer out of an acquired subview.
-function objectfifo_subview_access_op(ctx, subview::IR.Value, index::Integer, memref_type::IR.Type)
-    return create_op(
-        "aie.objectfifo.subview.access", loc(ctx);
-        operands = IR.Value[subview],
-        results = [memref_type],
-        properties = ["index" => i32(index, ctx)],
     )
 end
 
@@ -178,14 +168,14 @@ end
 # Since mlir-aie #3306 the op takes offset/len/sizes/strides as SSA operands via a
 # DynamicIndexList. IRON only ever needs static values, so they go in the
 # `static_*` attributes and the buffer is the sole operand -- hence
-# `operandSegmentSizes = [1, 0, 0, 0, 0]` over the (buffer, offset, len, sizes,
-# strides) segments. Sizes/strides are emitted only for an actual n-d pattern; a
+# `operandSegmentSizes = [1, 0, 0, 0, 0, 0]` over the (buffer, offset, len, sizes,
+# strides, bd id) segments. Sizes/strides are emitted only for an actual n-d pattern; a
 # plain contiguous transfer is just offset+len.
 function dma_bd_op(
         ctx, buffer::IR.Value, dims::Vector{Tuple{Int, Int}}, len::Integer; offset::Integer = 0,
     )
     props = Pair{String, IR.Attribute}[
-        "operandSegmentSizes" => opaque_attr("array<i32: 1, 0, 0, 0, 0>"; context = ctx),
+        "operandSegmentSizes" => opaque_attr("array<i32: 1, 0, 0, 0, 0, 0>"; context = ctx),
         "burst_length" => i32(0, ctx),
         "static_offset" => i32(offset, ctx),
         "static_len" => i32(len, ctx),
