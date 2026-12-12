@@ -312,7 +312,10 @@ power of two up to its largest magnitude, over the largest power of two among th
 elements, and the elements are rounded to nearest and clamped to the largest one.
 The clamp can change a block's largest value: `Float8_E4M3FN` ends at 1.75 x 2^8,
 so 240 = 1.875 x 2^7 becomes 224, and `Int8` is clamped to 127/64 in either
-direction, which leaves -128 unused.
+direction, which leaves -128 unused. `MXArray{F}(values; clamp = false)` departs
+from the specification where that would happen: the block takes the next scale
+up, under which its largest value is an element (240 stays 240) and its smallest
+ones are rounded one bit coarser.
 
 A kernel reads one block at a time, with the element's exponent moved by the
 scale after decoding:
@@ -701,6 +704,122 @@ though, so layers whose sizes are not multiples of 16 rows and 32 columns are
 padded, and a layer that reads a padded result runs as a launch of its own:
 784-300-100-10 at batch 1000 takes 5 ms as three launches, against 1.9 ms for
 its `BFloat16` version in one.
+
+### Operands in lower precision
+
+The operands of `*`, `mul!` and of the products under `@fuse` need not be
+`BFloat16`. A matrix can be stored as a microfloat that fills a byte, as packed
+6-bit or 4-bit codes, or as MX blocks, and multiplies with `BFloat16` matrices and
+with other such matrices, as either operand:
+
+```julia
+using IRON, Microfloats
+
+W = randn(Float32, 512, 784)
+x = NPUArray(BFloat16.(randn(Float32, 784, 1024)))
+
+W8 = NPUArray(Float8_E4M3FN.(W))                  # a byte per weight
+W4 = QuantizedMatrix{Packed{Float4_E2M1FN}}(W)    # packed codes, 4 bits per weight
+Wm = QuantizedMatrix{MX{Float6_E2M3FN}}(W)        # MX blocks: 6 bits, and a scale per 32
+Wi = QuantizedMatrix{MX{Int8}}(W)                 # MXINT8
+
+C = W4 * x                                        # NPUArray{Float32}
+@fuse h = BFloat16.(relu.(Wm * x .+ b))
+h = similar(MatMul(Wm, x), BFloat16)              # or into an array made before
+@fuse h .= BFloat16.(relu.(Wm * x .+ b))
+Array(Wm)                                         # the values it holds, 512 x 784
+```
+
+The cores decode each tile of such an operand into a `BFloat16` buffer of their
+own and run the `BFloat16` kernel on it, so everything above applies unchanged:
+the result is `Float32`, fused functions and their arguments work, `softmax` and
+the sums and maxima of columns included, and the products of an `@fuse` expression
+share a launch if their operands are stored the same way. What changes is what is stored and what crosses the array: a quarter to
+a half of the bytes.
+
+A microfloat that fills a byte is an ordinary `NPUArray` of any size. Packed codes
+and MX blocks come in groups (64 or 128 codes, or the 1024 values of a
+superblock) that do not fit a column of a core's 64-row tile, so a
+`QuantizedMatrix` stores the matrix in *chunks*: bands of 64 rows, each a row of
+the fewest columns whose elements are whole groups, which is one column for 4-bit
+codes, two for 6-bit codes and 16 for MX blocks. The blocks of an MX format are 32
+consecutive rows of a column. `QuantizedMatrix` accepts any size and pads with
+zeros to whole bands, and to at least 64 columns in whole chunks; the other
+operand and the result are copied to and from padded buffers around the launch
+where the sizes ask for it, as for `BFloat16`. One combination is refused: two
+matrices in chunks multiply only if the dimension they share is a multiple of 64.
+`QuantizedMatrix(p)` and `QuantizedMatrix(mx)` take the codes of a `PackedArray`
+or an `MXArray` as they are.
+
+A core's 64 KiB hold the same tiles as before and the buffer to decode into,
+which the smaller tiles on the FIFOs pay for. For 64 x 64 x 64 tiles and a fused
+function with a bias that returns `BFloat16`, in bytes:
+
+| A stored as | A, two tiles | decoded A | B, two tiles | result | accumulator | bias | stack | total |
+|:------------|-------------:|----------:|-------------:|-------:|------------:|-----:|------:|------:|
+| `BFloat16`               | 16384 | 0    | 16384 | 8192 | 16384 | 128 | 4096 | 61568 |
+| 8-bit microfloat         | 8192  | 8192 | 16384 | 8192 | 16384 | 128 | 4096 | 61568 |
+| packed 6-bit             | 6144  | 8192 | 16384 | 8192 | 16384 | 128 | 4096 | 59520 |
+| packed 4-bit             | 4096  | 8192 | 16384 | 8192 | 16384 | 128 | 4096 | 57472 |
+| MXFP8, MXINT8            | 8448  | 8192 | 16384 | 8192 | 16384 | 128 | 4096 | 61824 |
+| MXFP6                    | 6400  | 8192 | 16384 | 8192 | 16384 | 128 | 4096 | 59776 |
+| MXFP4                    | 4352  | 8192 | 16384 | 8192 | 16384 | 128 | 4096 | 57728 |
+
+A B that is decoded as well takes another 8192 bytes for its buffer and saves as
+much or more on its FIFO.
+
+The stack in the table is the least a core gets, 6144 bytes where a function of
+whole columns is fused. A core that decodes needs more than one that does not:
+its tiles are taller, a whole band of 64 rows for an operand in chunks, and a
+fused function keeps the vectors of a tile's column on the stack. So such a core
+is given what the tiles leave of the 64 KiB as its stack, 3712 bytes more in the
+tightest row above. `softmax` on 64-row tiles needs 5056 to 6272 bytes of stack
+with a decoded A, where its tiles leave 16000 or more, and `x ./ exp.(x)` up to
+8704. The program, which has 16 KiB of its own, is 7.5 to 8.7 KiB for `softmax`
+and at most 9.3 KiB for the functions tried. If a function does not fit, the
+error says how much stack the cores need and how much the tiles leave.
+
+A function of columns of more than 64 rows, which the cores compute in a pass of
+its own after the product, works with an A that is a microfloat per byte. It is
+an error with an A in chunks or a B that is decoded: the pass uses B's FIFO, and
+its result takes tiles of 32 rows, half a band.
+
+Decoding is what the smaller operand costs. The vector unit runs one instruction
+per cycle, and a 64 x 64 tile takes it about 4300 cycles as E4M3 or E5M2 bytes
+(34 per 32 codes), 2800 as packed 4-bit codes (22), 4000 to 4600 as packed 6-bit
+codes and 5000 to 7000 as MX blocks, whose scale is applied to every block; the
+64 x 64 x 64 product that follows takes several times that. `examples/mlp.jl` runs
+the network above with its weights stored each way, the biases and activations
+staying `BFloat16`, and checks it against the host with the same weights. Time per
+call at 784-512-512-10, softmax included, the fastest of 30 with the NPU's clock
+at 1810 MHz, and
+how often the class agrees with the network that has `BFloat16` weights, for one
+draw of random weights and inputs (another moves the share by several points):
+
+| weights            | bytes per weight | batch 1024 | batch 4096 | same class |
+|:-------------------|-----------------:|-----------:|-----------:|-----------:|
+| `BFloat16`         | 2     | 2.2 ms | 7.2 ms |      |
+| FP8 E4M3           | 1     | 2.6 ms | 9.2 ms | 97 % |
+| FP8 E5M2           | 1     | 2.7 ms | 9.1 ms | 95 % |
+| FP6 E2M3, packed   | 0.75  | 2.6 ms | 9.0 ms | 96 % |
+| FP6 E3M2, packed   | 0.75  | 2.6 ms | 8.9 ms | 95 % |
+| FP4 E2M1, packed   | 0.5   | 2.5 ms | 8.5 ms | 89 % |
+| MXFP8 E4M3         | 1.03  | 2.8 ms | 9.7 ms | 97 % |
+| MXFP8 E5M2         | 1.03  | 2.7 ms | 9.8 ms | 95 % |
+| MXFP6 E2M3         | 0.78  | 2.8 ms | 9.5 ms | 97 % |
+| MXFP6 E3M2         | 0.78  | 2.7 ms | 9.7 ms | 95 % |
+| MXFP4 E2M1         | 0.53  | 2.7 ms | 9.2 ms | 88 % |
+| MXINT8             | 1.03  | 2.8 ms | 9.9 ms | 99 % |
+
+The formats without a scale of their own are stored times a power of two per
+layer, which the example folds into the biases and divides out of the logits
+before the softmax, in the cores of the last layer.
+
+A network whose layers are not whole bands or chunks still runs, but not in one
+launch when the weights are in chunks: a result that is padded and read by the
+next layer makes that layer a launch of its own. The 784-300-100-10 network takes
+2.0 ms with a byte per weight and 4.5 to 4.9 ms with packed codes or MX blocks,
+against 1.6 ms in `BFloat16`.
 
 ## The aie dialect
 

@@ -19,12 +19,18 @@
 # cores accumulate in `Int32`, add an `Int32` bias and shift, round and saturate
 # the sum back to `Int8`. It computes exactly what the host does with integers.
 #
+# The weights can also be in lower precision: a microfloat of 8 bits, packed codes
+# of 6 or 4 bits, or MX blocks, which the cores decode to `BFloat16` a tile at a
+# time. The last part runs the same network with each of them.
+#
 #     julia --project=examples examples/mlp.jl            # show what `@fuse` makes of a layer
 #     IRON_RUN=1 julia --project=examples examples/mlp.jl # run, check and time it
 
 using IRON
+using IRON: QuantizedMatrix
 using NNlib: relu, softmax
 using BFloat16s: BFloat16
+using Microfloats: Float8_E4M3FN, Float8_E5M2, Float6_E2M3FN, Float6_E3M2FN, Float4_E2M1FN
 using LinearAlgebra: BLAS
 using Random, Printf
 
@@ -98,11 +104,14 @@ end
 # The same network on the host, with the NPU's number formats: `Float32` products
 # and sums of the `BFloat16` parameters, activations rounded to `BFloat16`. Any
 # array type works here, as `@fuse` only changes what products of `NPUArray`s do.
-function mlp_host(x, W1, b1, W2, b2, W3, b3)
+function mlp_host(x, W1, b1, W2, b2, W3, b3; scale = 1.0f0)
     layer(W, h, b) = Float32.(W) * Float32.(h) .+ Float32.(b)
     h1 = BFloat16.(relu.(layer(W1, x, b1)))
     h2 = BFloat16.(relu.(layer(W2, h1, b2)))
-    logits = layer(W3, h2, b3)
+    return probabilities(layer(W3, h2, b3) ./ scale)
+end
+
+function probabilities(logits)
     p = exp.(logits .- maximum(logits; dims = 1))
     return p ./ sum(p; dims = 1)
 end
@@ -222,6 +231,107 @@ function run_quantized(sizes, batch; shift = 11)
     return nothing
 end
 
+# --- weights in lower precision ---------------------------------------------------
+
+# `mlp!` with weights that are stored times a factor, which the logits are divided
+# by before the softmax: `unscale` is its inverse. The weights are whatever `*`
+# takes: `NPUArray`s of `BFloat16` or of a microfloat that fills a byte, or
+# `QuantizedMatrix`es of packed codes or MX blocks. The cores of the last layer
+# decode its weights, multiply, and compute the softmax.
+@fuse function scaled_mlp!(a::Activations, x, W1, b1, W2, b2, W3, b3, unscale)
+    a.h1 .= BFloat16.(relu.(W1 * x .+ b1))
+    a.h2 .= BFloat16.(relu.(W2 * a.h1 .+ b2))
+    a.p .= softmax((W3 * a.h2 .+ b3) .* unscale; dims = 1)
+    return a.p
+end
+
+# A microfloat has a fixed range, 6 at most for the 4-bit one, and the weights of
+# a layer are far below it. So a layer's weights are stored times a power of two
+# `s`: the one of those near the top of the range that loses the least. The ReLU
+# passes the factor on, so that it only has to be in the biases as well, and is
+# divided out of the logits before the softmax. The blocks of an MX format have scales of
+# their own and need none of this.
+function weight_scale(::Type{F}, W) where {F}
+    top = Float32(floatmax(F))
+    rounded(s) = Float32.(F.(clamp.(W .* s, -top, top))) ./ s
+    e = floor(Int, log2(top / maximum(abs, W)))
+    return argmin(s -> sum(abs2, rounded(s) .- W), 2.0f0 .^ ((e - 2):(e + 1)))
+end
+
+# For each way to store weights: the operand on the NPU for the weights `W`, the
+# values it holds, and the factor they are stored with.
+function scaled(::Type{F}, store) where {F}
+    return function (W)
+        s = weight_scale(F, Float32.(W))
+        codes = F.(clamp.(Float32.(W) .* s, -Float32(floatmax(F)), Float32(floatmax(F))))
+        return store(codes), Float32.(codes), s
+    end
+end
+function blocks(::Type{F}) where {F}
+    return function (W)
+        q = QuantizedMatrix{MX{F}}(Float32.(W))
+        return q, Array(q), 1.0f0
+    end
+end
+const WEIGHTS = [
+    "BFloat16" => (W -> (NPUArray(W), Float32.(W), 1.0f0)),
+    "FP8 E4M3" => scaled(Float8_E4M3FN, NPUArray),
+    "FP8 E5M2" => scaled(Float8_E5M2, NPUArray),
+    "FP6 E2M3, packed" => scaled(Float6_E2M3FN, QuantizedMatrix{Packed{Float6_E2M3FN}}),
+    "FP6 E3M2, packed" => scaled(Float6_E3M2FN, QuantizedMatrix{Packed{Float6_E3M2FN}}),
+    "FP4 E2M1, packed" => scaled(Float4_E2M1FN, QuantizedMatrix{Packed{Float4_E2M1FN}}),
+    "MXFP8 E4M3" => blocks(Float8_E4M3FN),
+    "MXFP8 E5M2" => blocks(Float8_E5M2),
+    "MXFP6 E2M3" => blocks(Float6_E2M3FN),
+    "MXFP6 E3M2" => blocks(Float6_E3M2FN),
+    "MXFP4 E2M1" => blocks(Float4_E2M1FN),
+    "MXINT8" => blocks(Int8),
+]
+
+# The network with its weights stored by `store`: the operands for the NPU, the
+# same parameters for `mlp_host`, and the factor the logits come out with.
+function quantized_network(store, params)
+    npu, host = Any[], Any[]
+    scale = 1.0f0
+    for (W, b) in Iterators.partition(params, 2)
+        operand, values, s = store(W)
+        scale *= s
+        bias = BFloat16.(Float32.(b) .* scale)
+        push!(npu, operand, NPUArray(vec(bias)))
+        push!(host, values, bias)
+    end
+    return npu, host, scale
+end
+
+# Run the network with every kind of weights: checked against the host with the
+# same weights, and compared with the network whose weights are `BFloat16`.
+function run_weights(sizes, batch; time = time_ms)
+    params = parameters(sizes)
+    x = BFloat16.(randn(Float32, sizes[1], batch))
+    npu_x = NPUArray(x)
+    reference = mlp_host(x, params...)
+    println("MLP ", join(sizes, '-'), ", batch ", batch, ", by how the weights are stored:")
+    for (name, store) in WEIGHTS
+        npu, host, scale = quantized_network(store, params)
+        expected = mlp_host(x, host...; scale)
+        activations = Activations(npu_x, npu[1], npu[3], npu[5])
+        run() = scaled_mlp!(activations, npu_x, npu..., inv(scale))
+        compile_s = @elapsed p = Array(run())
+        difference = maximum(abs, p .- expected)
+        difference <= TOLERANCE || error(
+            "MLP $(join(sizes, '-')), batch $batch, $name weights: the NPU's \
+            probabilities differ from the host's by up to $difference, more than $TOLERANCE"
+        )
+        agree = count(argmax(p; dims = 1) .== argmax(reference; dims = 1))
+        @printf(
+            "  %-17s max |p - p_host| %.1e   against BFloat16 weights: max |p - p_ref| %.1e, mean %.1e, classes agree %d/%d   first call %5.1f s   NPU %7.3f ms (median %7.3f)\n",
+            name, difference, maximum(abs, p .- reference), sum(abs, p .- reference) / length(p),
+            agree, batch, compile_s, time(run)...,
+        )
+    end
+    return nothing
+end
+
 if get(ENV, "IRON_RUN", "0") == "1"
     Random.seed!(1)
     BLAS.set_num_threads(min(8, Threads.nthreads(), BLAS.get_num_threads()))
@@ -239,6 +349,10 @@ if get(ENV, "IRON_RUN", "0") == "1"
         run_quantized((784, 512, 512, 10), batch)
     end
     run_quantized((784, 300, 100, 10), 1000)
+    for batch in (1024, 4096)
+        run_weights((784, 512, 512, 10), batch)
+    end
+    run_weights((784, 300, 100, 10), 1000)
 else
     println("@fuse h = BFloat16.(relu.(W * x .+ b)) evaluates:\n")
     println(Base.remove_linenums!(@macroexpand @fuse h = BFloat16.(relu.(W * x .+ b))))

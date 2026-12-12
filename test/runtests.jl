@@ -10,6 +10,9 @@ using Test
 
 const Buf = Tile{Int32, Tuple{1024}}
 
+# A 7-bit microfloat, for packed storage with a single spare bit per byte.
+Microfloats.@microfloat Float7_E3M3FN exponent = 3 significand = 3 nonfinite = Microfloats.FiniteOnly
+
 function max_window!(a::Tile{Int32, Tuple{64}}, o::Tile{Int32, Tuple{64}})
     V = Vec{16, Int32}
     w = vwindow(vload(V, a, 1), vload(V, a, 17), 3)
@@ -815,7 +818,8 @@ end
         @test_throws "groups of 96 bytes" PackedArray(zeros(Packed{F6a}, 64))
         @test string(IRON.mlir_eltype(context(), Packed{F4})) == "i8"
 
-        @testset "$F" for F in (F4, F6a, F6b)
+        @test packed_size(Float7_E3M3FN, 256) == (224,)
+        @testset "$F" for F in (F4, F6a, F6b, Float7_E3M3FN)
             bits = Microfloats.bitwidth(F)
             group = 32 * IRON.codes_per_unit(bits)
             # Every code in every position of a group, in two columns.
@@ -844,6 +848,17 @@ end
                 decoded_bits(format, UInt8(c)) == reinterpret(
                     UInt16, IRON.bf16_bits(
                         format, Int16(reinterpret(Int8, UInt8(c << spare | junk))), Val(spare)
+                    )
+                )
+                    for c in 0:(2^bits - 1), junk in 0:(2^spare - 1)
+            )
+            # So it does with the sign read from the top of the lane, where the
+            # sign extension of the byte has put a copy.
+            @test all(
+                decoded_bits(format, UInt8(c)) == reinterpret(
+                    UInt16, IRON.bf16_bits(
+                        format, Int16(reinterpret(Int8, UInt8(c << spare | junk))), Val(spare),
+                        IRON.extended_sign(7),
                     )
                 )
                     for c in 0:(2^bits - 1), junk in 0:(2^spare - 1)
@@ -888,6 +903,14 @@ end
         @test count("vector.load", ir) == 6
         @test count("arith.bitcast", ir) == 4
         @test !occursin("arith.shr", ir)
+
+        # Eight 7-bit codes to seven bytes: the first run gathers a bit from each.
+        ir = lower(Tuple{Tile{Packed{Float7_E3M3FN}, Tuple{224}}, Tile{BFloat16, Tuple{256}}}) do a, o
+            vstore!(vunpack(Vec{32, BFloat16}, a, 1, 1), o, 1)
+            vstore!(vunpack(Vec{32, BFloat16}, a, 8, 1), o, 225)
+        end
+        @test count("vector.load", ir) == 8
+        @test count("arith.bitcast", ir) == 2
 
         O = Tile{BFloat16, Tuple{64}}
         first_run(a, o) = vstore!(vunpack(Vec{32, BFloat16}, a, 1, 1), o, 1)
