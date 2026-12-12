@@ -442,6 +442,29 @@ instead of allocating them, which would add 0.3 ms at batch 1024 of the small
 network and 1.3 ms at 4096. What a fused function returns is always a new array.
 The softmax adds 0.05 and 0.3 ms.
 
+The same works on `Int8` matrices, whose products the cores accumulate in
+`Int32`. A fused function there computes on `Int32`, with an `Int32` vector as
+the bias, and `shift_round_saturate` around it scales the result back to `Int8`
+the way the vector unit does it in one instruction: shift right, round halves
+up, saturate. That is a quantized layer, and the network is again one launch:
+
+```julia
+@fuse function qmlp(x, W1, b1, W2, b2, W3, b3, shift)
+    h1 = shift_round_saturate.(Int8, relu.(W1 * x .+ b1), shift)
+    h2 = shift_round_saturate.(Int8, relu.(W2 * h1 .+ b2), shift)
+    return shift_round_saturate.(Int8, W3 * h2 .+ b3, shift)
+end
+```
+
+Integer arithmetic is exact, so the result equals the host's bit for bit. The
+784-512-512-10 network takes 0.7 ms at batch 1024 and 1.6 ms at 4096 this way,
+a third and a fifth of the `BFloat16` one: the data is half the size and the
+cores multiply `Int8` in 8 x 8 blocks. `Int8` products are made of whole tiles,
+though, so layers whose sizes are not multiples of 16 rows and 32 columns are
+padded, and a layer that reads a padded result runs as a launch of its own:
+784-300-100-10 at batch 1000 takes 5 ms as three launches, against 1.5 ms for
+its `BFloat16` version in one.
+
 ## The aie dialect
 
 MLIR.jl links against upstream MLIR, which has no `aie`/`aiex` dialect. Rather

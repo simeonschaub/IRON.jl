@@ -98,7 +98,7 @@ include("linalg/plan.jl")
 
 export Tile, Vec, Mat
 export vload, vstore!, vbroadcast, vconvert, vmatmul, vtranspose, vwindow
-export vlt, veq, vselect, vreinterpret
+export vlt, veq, vselect, vreinterpret, vsrs, saturate!
 export AIEDevice, npu1, npu2
 export ObjectFifo, Endpoint, producer, consumer
 export Worker, acquire!, release!
@@ -106,5 +106,6 @@ export Runtime, start!, link!, drain!, await!, free!, Program
 export generate_mlir
 export NPUArray, @allowscalar
 export @fuse, MatMul, mul!, Fused, matmul_program, matmul_transposed_program
+export shift_round_saturate
 
 end # module

@@ -53,9 +53,43 @@ The functions in the tree are called with [`Vec`](@ref)s of 16 lanes in place of
 scalars, so they have to be written generically: `relu(x) = max(x, zero(x))`
 works, a method restricted to `Real` does not. What a `Vec` supports is what the
 vector unit does: `+`, `-`, `max`, `min` and conversion between `Float32` and
-`BFloat16`; there is no multiply or divide of `Float32` lanes.
+`BFloat16`; there is no multiply or divide of `Float32` lanes. For a product of
+`Int8` matrices the lanes are `Int32`, with `+`, `-`, `max`, `min` and `<<`, and
+[`shift_round_saturate`](@ref) as the outermost function makes the result `Int8`.
 """
 struct Fused{Tree, Q} end
+
+"""
+    shift_round_saturate(T, x, shift) -> T
+
+`x / 2^shift` rounded to the nearest integer, halves upwards, and limited to the
+range of the integer type `T`: how the result of an integer matrix product
+becomes an operand again.
+
+Broadcast as the outermost function of a fused expression over a product of
+`Int8` matrices, it is what the vector unit does to an accumulator in one
+instruction, and the result is stored as `T = Int8`:
+
+    @fuse h = shift_round_saturate.(Int8, relu.(W * x .+ bias), 7)
+"""
+function shift_round_saturate(::Type{T}, x::Integer, shift::Integer) where {T <: Integer}
+    0 <= shift < 8 * sizeof(x) || throw(DomainError(shift, "the shift of a $(typeof(x)) is between 0 and $(8 * sizeof(x) - 1)"))
+    wide = widen(x)
+    half = shift == 0 ? zero(wide) : one(wide) << (shift - 1)
+    return clamp((wide + half) >> shift, T)
+end
+shift_round_saturate(::Type{T}, v::Vec{N, Int32}, shift::Integer) where {T <: Union{Int8, Int16}, N} =
+    vsrs(Vec{N, T}, v, Int32(shift))
+
+"""
+    argument_eltype(T) -> Type
+
+The element type of the vector arguments of a function fused into a product of
+matrices of `T`: `T` itself for `BFloat16`, and `Int32`, the type of the product,
+for `Int8`.
+"""
+argument_eltype(::Type{BFloat16}) = BFloat16
+argument_eltype(::Type{Int8}) = Int32
 
 nargs(::Fused{Tree, Q}) where {Tree, Q} = Q
 nargs(::Type{Fused{Tree, Q}}) where {Tree, Q} = Q
@@ -91,8 +125,8 @@ end
 # vector of 16 lanes of `S` and one of an argument 16 lanes of `T`. A function
 # that has no method for these, or no inferable result, cannot be fused.
 node_type(::Type{Product}, S, T) = Vec{16, S}
-node_type(::Type{Argument{I}}, S, T) where {I} = Vec{16, T}
-node_type(::Type{Literal{V}}, S, T) where {V} = typeof(V)
+node_type(::Type{Argument{I}}, S, T) where {I} = Vec{16, argument_eltype(T)}
+node_type(::Type{Literal{V}}, S, T) where {V} = V isa Type ? Type{V} : typeof(V)
 function node_type(::Type{Apply{F, A}}, S, T) where {F, A}
     args = Any[node_type(P, S, T) for P in A.parameters]
     f = F <: Type ? F.parameters[1] : F.instance
@@ -154,6 +188,61 @@ end
     return Expr(:block, Expr(:meta, :inline), body.args...)
 end
 
+# The tree under the outermost `shift_round_saturate` to `O` of `Tree`, and its
+# shift: the vector unit narrows 64 lanes at a time, and everything before that is
+# computed 16 lanes at a time like any fused function.
+narrowing(::Type{Apply{typeof(shift_round_saturate), Tuple{Literal{O}, Inner, Literal{shift}}}}, ::Type{O}) where {O, Inner, shift} =
+    (Inner, shift)
+narrowing(Tree, O) = error(
+    "IRON: a product of Int8 matrices is stored as Int32, or as $O by a fused \
+    expression whose outermost function is `shift_round_saturate.($O, ..., shift)` \
+    with a literal shift"
+)
+
+# The same for the tiles of a design for `Int8` operands, which are strips of 8
+# rows: `acc` holds the `Int32` product, a vector of 16 lanes is two columns of a
+# strip, and an argument is the 16 values that go with them (see
+# `load_arguments!`). The function is applied in place, and a result of `Int8` is
+# then narrowed into `out`.
+@generated function store_tile!(
+        f, acc::Tile{Int32, Tuple{8, N, MB}}, out::Tile{OC, Tuple{8, N, MB}},
+        ev::Tile{Int8, Tuple{64, QQ, MB}}, ::Val{R}, ::Type{O},
+    ) where {OC, N, MB, QQ, R, O}
+    Tree = f === Nothing ? Product : f.parameters[1]
+    O === OC || error("IRON: a result of $O cannot be sent through a tile of $OC")
+    shift = nothing
+    if O !== Int32
+        O === Int8 || error("IRON: a product of Int8 matrices is stored as Int32 or Int8, not $O")
+        Tree, shift = narrowing(Tree, O)
+    end
+    body = Expr(:block, Expr(:meta, :inline))
+    if Tree !== Product
+        code = Any[:(product = vload(Vec{16, Int32}, acc, 1, j, bi))]
+        argument(q) = :(vreinterpret(Vec{16, Int32}, vload(Vec{64, Int8}, ev, 1, $q, bi)))
+        value = node_code!(code, Tree, :product, argument)
+        push!(code, :(vstore!($value, acc, 1, j, bi)))
+        push!(
+            body.args, :(
+                for bi in 1:MB, j in 1:2:N
+                    $(code...)
+                end
+            )
+        )
+    end
+    if shift !== nothing
+        push!(
+            body.args, :(
+                for bi in 1:MB, j in 1:8:N
+                    wide = vload(Vec{64, Int32}, acc, 1, j, bi)
+                    vstore!(vsrs(Vec{64, Int8}, wide, $(Int32(shift))), out, 1, j, bi)
+                end
+            )
+        )
+    end
+    push!(body.args, :(return nothing))
+    return body
+end
+
 # Take the function's arguments for the coming tile of the product: they are the
 # first columns of the next object on A's FIFO, and are copied to `ev` so that the
 # object can be released for the tiles of A behind it.
@@ -166,6 +255,29 @@ end
     copies = [
         :(vstore!(vload(Vec{16, $T}, et, $row, $q, 1), ev, $row, $q, 1))
             for q in 1:Q for row in 1:16:R
+    ]
+    body = quote
+        et = acquire!(a)
+        $(copies...)
+        release!(a)
+        return nothing
+    end
+    return Expr(:block, Expr(:meta, :inline), body.args...)
+end
+
+# For `Int8` operands the object is a tile of A's in strips of 8 rows, and holds
+# for each strip and argument the 16 `Int32` lanes that go with two columns of a
+# strip of the product: the strip's 8 values twice, as 64 bytes at the start of
+# the strip's 8 columns for that argument.
+@generated function load_arguments!(
+        f, a::FifoHandle{Name, Port, Tile{Int8, Tuple{8, K, MB}}},
+        ev::Tile{Int8, Tuple{64, QQ, MB}}, ::Val{R},
+    ) where {Name, Port, K, MB, QQ, R}
+    Q = f === Nothing ? 0 : nargs(f)
+    Q == 0 && return Expr(:block, Expr(:meta, :inline), :(return nothing))
+    copies = [
+        :(vstore!(vload(Vec{64, Int8}, et, 1, $(8 * (q - 1) + 1), $bi), ev, 1, $q, $bi))
+            for q in 1:Q for bi in 1:MB
     ]
     body = quote
         et = acquire!(a)
@@ -451,8 +563,10 @@ means what it means without the macro. Three things change in how it is computed
       @fuse C .= relu.(A * B .+ bias)
 
 What can be fused is a function of the product's elements, of numbers, and of
-`NPUArray` vectors with one element per row of the product (a bias), which must
-have the operands' element type. The functions are called with [`Vec`](@ref)s, as
+`NPUArray` vectors with one element per row of the product (a bias), of the
+operands' element type for `BFloat16` and of `Int32` for `Int8` operands, whose
+product is `Int32`: there `shift_round_saturate.(Int8, ..., shift)` around the
+expression stores it as `Int8`, an operand for the next product. The functions are called with [`Vec`](@ref)s, as
 described for [`Fused`](@ref). The element type of the result is the one Julia's
 broadcasting gives, so a conversion written in the expression (`BFloat16.(...)`)
 or assigning into an array of another element type narrows the product in the
@@ -551,6 +665,7 @@ function fuse_node(x::NPUArray, product::Ref, arguments::Vector{NPUArray})
     i === nothing && (push!(arguments, x); i = length(arguments))
     return Argument{i}
 end
+fuse_node(x::Type, product::Ref, arguments::Vector{NPUArray}) = Literal{x}
 fuse_node(x::Number, product::Ref, arguments::Vector{NPUArray}) =
     isbits(x) ? Literal{x} : error("IRON: cannot fuse the number $x of type $(typeof(x))")
 fuse_node(x::Base.RefValue, product::Ref, arguments::Vector{NPUArray}) =
@@ -574,11 +689,12 @@ function fuse(bc::Broadcast.Broadcasted)
     isassigned(product) || error("IRON: this broadcast expression has no matrix product in it")
     M = size(product[], 1)
     T = eltype(product[].a)
+    E = argument_eltype(T)
     for x in arguments
-        (length(x) == M && eltype(x) === T) || error(
-            "IRON: a vector broadcast with this matrix product needs $M elements of \
-            $T, one per row of the product and of its operands' type; got \
-            $(length(x)) of $(eltype(x))"
+        (length(x) == M && eltype(x) === E) || error(
+            "IRON: a vector broadcast with this product of $T matrices needs $M \
+            elements of $E, one per row of the product; got $(length(x)) of \
+            $(eltype(x))"
         )
     end
     tree === Product && return nothing, product[], arguments

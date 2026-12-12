@@ -4,7 +4,8 @@
 # are on expressions, layouts and the generated MLIR.
 
 using IRON: MatMulOp, MatMulStage, Product, Argument, Literal, Apply, lazy_product,
-    fuse_products, launch_layout, row_layout, column_layout, inner_layout
+    fuse_products, launch_layout, row_layout, column_layout, inner_layout,
+    inner_layouts, is_staged, narrowing, pack_arguments!, fuse, node_type
 
 host_array(::Type{T}, dims...) where {T} = NPUArray{T, length(dims)}(nothing, zeros(T, dims...))
 
@@ -359,6 +360,103 @@ end
     @test_throws "without gaps" matmul_program(BFloat16, [stage(; c = 5)])
     @test_throws "bytes of a core's" matmul_program(BFloat16, [stage(; tilerows = 64)]; m = 128)
     @test_throws "at least one" matmul_program(BFloat16, MatMulStage[])
+end
+
+@testset "fused products of Int8" begin
+    srs = shift_round_saturate
+    # Halves round upwards, and the result is limited to the type's range.
+    @test srs.(Int8, Int32[0, 63, 64, 65, -63, -64, -65, 191, 192, -192, -193], 7) ==
+        Int8[0, 0, 1, 1, 0, 0, -1, 1, 2, -1, -2]
+    @test srs.(Int8, Int32[16256, 16320, 40000, -16448, -40000, typemax(Int32), typemin(Int32)], 7) ==
+        Int8[127, 127, 127, -128, -128, 127, -128]
+    @test srs(Int8, Int32(300), 0) === Int8(127) && srs(Int16, Int32(300), 0) === Int16(300)
+    @test srs(Int8, typemax(Int32), 31) === Int8(1)
+    @test_throws DomainError srs(Int8, Int32(1), 32)
+
+    # The broadcast expression of a quantized layer as a fused function: the bias
+    # is an `Int32` vector, and the narrowing is the outermost node.
+    W, x = host_array(Int8, 64, 128), host_array(Int8, 128, 256)
+    bias = host_array(Int32, 64)
+    bc = Broadcast.broadcasted(srs, Int8, Broadcast.broadcasted(relu, Broadcast.broadcasted(+, MatMul(W, x), bias)), 7)
+    fused, product, arguments = fuse(bc)
+    inner = Apply{typeof(relu), Tuple{Apply{typeof(+), Tuple{Product, Argument{1}}}}}
+    @test fused === Fused{Apply{typeof(srs), Tuple{Literal{Int8}, inner, Literal{7}}}, 1}()
+    @test only(arguments) === bias && eltype(product) === Int32
+    @test Broadcast.combine_eltypes(bc.f, bc.args) === Int8
+    @test narrowing(typeof(fused).parameters[1], Int8) == (inner, 7)
+    @test node_type(inner, Int32, Int8) === Vec{16, Int32}
+    @test_throws "outermost function" narrowing(inner, Int8)
+    @test_throws "elements of Int32" fuse(Broadcast.broadcasted(+, MatMul(W, x), host_array(Int8, 64)))
+    @test_throws "outermost function" IRON.fused_matmul!(host_array(Int8, 64, 256), nothing, MatMul(W, x), ())
+    @test_throws "computes Int32 values" IRON.fused_matmul!(
+        host_array(Int32, 64, 256), Fused{Apply{Type{Float32}, Tuple{Product}}, 0}(), MatMul(W, x), (),
+    )
+
+    # The bytes of the arguments as a core finds them: a strip's 8 values twice,
+    # down the 8 rows of the strip and along 8 columns.
+    values = Int32[i * 1000003 - 7 for i in 1:16]
+    bytes = pack_arguments!(zeros(Int8, 16, 8), values)
+    for strip in 1:2
+        lanes = reinterpret(Int32, vec(bytes[(8 * (strip - 1) + 1):(8 * strip), :]))
+        @test lanes == repeat(values[(8 * (strip - 1) + 1):(8 * strip)], 2)
+    end
+    @test_throws DimensionMismatch pack_arguments!(zeros(Int8, 12, 8), zeros(Int32, 12))
+
+    # A plain product keeps the design with taller tiles; anything fused, or
+    # several products, are stages of one design with one `k` and one result type.
+    op(c, a, b, f = nothing, args = NPUArray[]) = MatMulOp(f, c, a, b, args)
+    quantized(O, M, K, N) = op(host_array(O, M, N), host_array(Int8, M, K), host_array(Int8, K, N), O === Int8 ? fused : nothing)
+    @test !is_staged([quantized(Int32, 512, 512, 1024)])
+    @test is_staged([quantized(Int8, 512, 512, 1024)])
+    @test inner_layouts(Int8, [784, 512, 512]) == [(k = 16, K = 784), (k = 16, K = 512), (k = 16, K = 512)]
+    @test inner_layouts(Int8, [100]) == [(k = 56, K = 112)]
+    x0 = host_array(Int8, 784, 1024)
+    h1, h2, y = host_array(Int8, 512, 1024), host_array(Int8, 512, 1024), host_array(Int8, 10, 1024)
+    network = [
+        op(h1, host_array(Int8, 512, 784), x0, fused, NPUArray[host_array(Int32, 512)]),
+        op(h2, host_array(Int8, 512, 512), h1, fused, NPUArray[host_array(Int32, 512)]),
+        op(y, host_array(Int8, 10, 512), h2, fused, NPUArray[host_array(Int32, 10)]),
+    ]
+    layout, padded = launch_layout(network)
+    @test (layout.m, layout.k, layout.n, layout.rows) == (64, 16, 64, 4)
+    # Only the last layer's 10 rows are copied.
+    @test [(p.a, p.b, p.c) for p in padded] == [(nothing, nothing, nothing), (nothing, nothing, nothing), ((64, 512), nothing, (64, 1024))]
+    # An `Int32` result does not share the result FIFOs with `Int8` ones.
+    @test launch_layout([network[1], quantized(Int32, 512, 512, 1024)]) === nothing
+
+    # The design: strips of 8 rows in the cores, the function 16 lanes at a time,
+    # the narrowing 64 at a time with the vector unit set to saturate.
+    stages = [
+        MatMulStage(; M = 128, bands = 1, cols = 2, tilerows = 64, K = 32, N = 64, fused, out = Int8, a = 1, b = 2, c = 3, arguments = 4),
+    ]
+    program = matmul_program(Int8, stages; m = 64, k = 16, n = 32, rows = 2)
+    mlir = generate_mlir(program)
+    @test program.argtypes == [
+        Tile{Int8, Tuple{128, 32}}, Tile{Int8, Tuple{32, 64}}, Tile{Int8, Tuple{128, 64}}, Tile{Int8, Tuple{128, 16}},
+    ]
+    @test count("aie.core", mlir) == 4
+    @test count(r"aie\.buffer.*scratch\d_1.*memref<8x32x8xi32>", mlir) == 4
+    @test count(r"aie\.buffer.*scratch\d_2.*memref<8x1x64xi8>", mlir) == 4
+    @test occursin(r"\"aievec\.srs\"\(%\w+, %\w+\) : \(vector<64xi32>, i32\) -> vector<64xi8>", mlir)
+    @test occursin(r"vector\.bitcast .*vector<64xi8>.* to vector<16xi32>", mlir)
+    @test occursin(r"arith\.maxsi .*vector<16xi32>", mlir)
+    # The saturation register is set through the core compiler's intrinsic, called
+    # by name and declared in the device.
+    @test count("func.func private @llvm.aie2p.set.ctrl.reg(i32, i32)", mlir) == 1
+    @test count(r"\"func\.call\"\(%\w+, %\w+\) <\{callee = @llvm\.aie2p\.set\.ctrl\.reg\}>", mlir) == 4
+    @test !occursin("iron.external_call", mlir)
+    # A design that stores `Int32` neither narrows nor sets the register.
+    plain = generate_mlir(matmul_program(Int8, [MatMulStage(; M = 128, bands = 1, cols = 2, tilerows = 64, K = 32, N = 64, out = Int32, a = 1, b = 2, c = 3)]; m = 64, k = 16, n = 32, rows = 2))
+    @test !occursin("aievec.srs", plain) && !occursin("set.ctrl.reg", plain)
+
+    stage(; kwargs...) = MatMulStage(; M = 128, bands = 1, cols = 2, tilerows = 64, K = 32, N = 64, out = Int32, a = 1, b = 2, c = 3, kwargs...)
+    @test_throws "whole tiles" matmul_program(Int8, [stage(; K = 40)]; k = 16, n = 32, rows = 2)
+    @test_throws "whole tiles" matmul_program(Int8, [stage(; M = 100)]; k = 16, n = 32, rows = 2)
+    @test_throws "one element type" matmul_program(Int8, [stage(), stage(; out = Int8, c = 4)]; k = 16, n = 32, rows = 2)
+    @test_throws "whole blocks" matmul_program(Int8, [stage()]; k = 16, n = 16, rows = 4)
+    @test_throws "at most 2 vector arguments" matmul_program(
+        Int8, [stage(; fused = Fused{Apply{typeof(+), Tuple{Product, Argument{3}}}, 3}(), arguments = 4)]; k = 16, n = 32, rows = 2,
+    )
 end
 
 @testset "Int8 matmul designs" begin

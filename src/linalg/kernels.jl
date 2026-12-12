@@ -167,6 +167,14 @@ function zero_tile!(c::Tile{S, Tuple{R, N, MB}}) where {S, R, N, MB}
     return nothing
 end
 
+# In the staged design a tile of `Int8` operands is strips of blocks, and all of
+# it is computed with, whatever part of it a product uses.
+zero_rows!(c::Tile{Int32, Tuple{8, N, MB}}, ::Val) where {N, MB} = zero_tile!(c)
+mac_columns!(
+    a::Tile{Int8, Tuple{8, K, MB}}, b::Tile{Int8, Tuple{8, N, KB}},
+    c::Tile{Int32, Tuple{8, N, MB}}, ::Val, ::Val{1},
+) where {K, N, MB, KB} = matmul_tile!(a, b, c)
+
 # The first `R` rows of a plain matrix tile.
 function zero_rows!(c::Tile{S, Tuple{M, N, 1}}, ::Val{R}) where {S, M, N, R}
     z = zero(Vec{16, S})
@@ -257,6 +265,9 @@ staged_core(a, b, c, acc, ev, stages::Tuple) = run_stages!(a, b, c, acc, ev, sta
 staged_inplace_core(a, b, c, ev, stages::Tuple) = run_stages!(a, b, c, nothing, ev, stages)
 
 @generated function run_stages!(a, b, c, acc, ev, ::Stages) where {Stages <: Tuple}
-    code = [stage_code(S, acc === Nothing) for S in Stages.parameters]
+    code = Any[stage_code(S, acc === Nothing) for S in Stages.parameters]
+    # A stage that narrows integers needs the vector unit to saturate.
+    any(S -> S.parameters[1] && S.parameters[7] === Int8, Stages.parameters) &&
+        pushfirst!(code, :(saturate!()))
     return Expr(:block, Expr(:meta, :inline), code..., :(return nothing))
 end

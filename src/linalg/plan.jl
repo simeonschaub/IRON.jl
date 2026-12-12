@@ -71,6 +71,24 @@ function inner_layout(::Type{Int8}, K::Integer)
     return (k = k, K = padded)
 end
 
+# The same for the products of one launch, whose tiles are the same size: the
+# `k` that pads least in all, from 16, below which a tile is too little work for
+# what handing it to a core costs.
+inner_layouts(::Type{BFloat16}, Ks) = [inner_layout(BFloat16, K) for K in Ks]
+function inner_layouts(::Type{Int8}, Ks)
+    (_, k) = minimum((sum(K -> cld(K, k) * k - K, Ks), -k) => k for k in tile_choices(Int8).k if k >= 16)
+    return [(k = k, K = cld(K, k) * k) for K in Ks]
+end
+
+# Whether the launch of `ops` is a staged design: always for `BFloat16`, and for
+# `Int8` unless it is one plain product, which has a design of its own with
+# taller tiles.
+function is_staged(ops::AbstractVector{MatMulOp})
+    T = operand_type(first(ops))
+    op = first(ops)
+    return T !== Int8 || length(ops) > 1 || op.fused !== nothing || eltype(op.c) !== acctype(T)
+end
+
 """
     MatMulLayout
 
@@ -146,13 +164,17 @@ end
 function launch_layout(ops::AbstractVector{MatMulOp})
     T = operand_type(first(ops))
     all(op -> operand_type(op) === T, ops) || return nothing
-    (T === BFloat16 || length(ops) == 1) || return nothing
     N = size(first(ops))[3]
     all(op -> size(op)[3] == N, ops) || return nothing
+    staged = is_staged(ops)
     choices = tile_choices(T)
+    # The staged design keeps a tile of the product next to the one it sends.
+    (T === Int8 && staged) && (choices = (m = 16:16:64, k = choices.k, n = choices.n))
     S = acctype(T)
     columns = column_layout(N, choices.n)
     OC = any(op -> eltype(op.c) === T, ops) ? T : S
+    # Results of `Int8` products go through the result FIFOs in one element type.
+    (T === Int8 && !all(op -> eltype(op.c) === eltype(first(ops).c), ops)) && return nothing
     # A result of the accumulation type that shares the FIFOs with narrower ones
     # takes two of their elements each, so half as many rows fit a tile.
     rowlayouts = map(ops) do op
@@ -170,7 +192,8 @@ function launch_layout(ops::AbstractVector{MatMulOp})
     # Such a result is stored two elements of the tile at a time, in vectors of
     # 32, which a column of the tile must be a whole number of.
     any(op -> eltype(op.c) !== OC, ops) && (m = cld(m, 32) * 32)
-    inner = [inner_layout(T, size(op)[2]) for op in ops]
+    inner = staged ? inner_layouts(T, [size(op)[2] for op in ops]) :
+        [inner_layout(T, size(op)[2]) for op in ops]
     k = first(inner).k
     all(i -> i.k == k, inner) || return nothing
 
@@ -304,7 +327,7 @@ function make_plan(ops::AbstractVector{MatMulOp})
             )
         )
     end
-    program = if T === BFloat16
+    program = if is_staged(ops)
         matmul_program(T, stages; layout.m, layout.k, layout.n, layout.rows)
     else
         s = only(stages)
@@ -332,6 +355,36 @@ function copy_blocks!(padded::AbstractArray, x::AbstractArray, s::Staged, back::
         back ? copyto!(here, there) : copyto!(there, here)
     end
     return nothing
+end
+
+# Put argument `q` of a fused function, the vector `x`, where the cores take it
+# from: column `q` of the stand-in, in rows laid out like those of A.
+gather!(gathered::Staged, q::Integer, x::AbstractVector) =
+    copy_blocks!(view(gathered.padded.data, :, q), x, gathered, false)
+
+# The `Int32` arguments of a function fused into a product of `Int8` matrices
+# travel in a tile of A's, as bytes. A core holds that tile as strips of 8 rows,
+# and applies the function to two columns of a strip of the product at a time: 16
+# lanes, which are the strip's 8 rows twice. So for each strip the 8 values of
+# argument `q` are stored twice in a row as 64 bytes, which run down the 8 rows
+# of the strip and then along the 8 columns from `8 * (q - 1) + 1`.
+function gather!(gathered::Staged, q::Integer, x::AbstractVector{Int32})
+    bytes = gathered.padded.data
+    rows = zeros(Int32, size(bytes, 1))
+    copy_blocks!(rows, x, gathered, false)
+    pack_arguments!(view(bytes, :, (8 * (q - 1) + 1):(8 * q)), rows)
+    return nothing
+end
+
+function pack_arguments!(bytes::AbstractMatrix{Int8}, rows::AbstractVector{Int32})
+    (size(bytes) == (length(rows), 8) && length(rows) % 8 == 0) || throw(
+        DimensionMismatch("$(length(rows)) values go into as many rows, a multiple of 8, of 8 columns; got $(size(bytes))")
+    )
+    for strip in 0:8:(length(rows) - 8), p in 0:63
+        value = rows[strip + (p ÷ 4) % 8 + 1]
+        bytes[strip + p % 8 + 1, p ÷ 8 + 1] = (value >> (8 * (p % 4))) % Int8
+    end
+    return bytes
 end
 
 function stage_in!(s::Staged, x::NPUArray)
@@ -362,7 +415,7 @@ function (plan::MatMulPlan)(ops::AbstractVector{MatMulOp})
         gathered === nothing && continue
         for (q, x) in enumerate(op.arguments)
             _bo_sync_from_device(x.bo)
-            copy_blocks!(view(gathered.padded.data, :, q), x.data, gathered, false)
+            gather!(gathered, q, x.data)
         end
         _bo_sync_to_device(gathered.padded.bo)
         push!(buffers, gathered.padded)
@@ -517,9 +570,16 @@ function fused_matmul!(c::NPUArray, fused, p::MatMul{S, T}, arguments) where {S,
         "IRON: the destination of a matrix product cannot be one of its operands"
     )
     fused === nothing && eltype(c) !== S && (fused = Fused{Product, 0}())
-    (fused === nothing || T === BFloat16) || error(
-        "IRON: a fused function is available for BFloat16 products, not for $T"
-    )
+    if T === Int8 && fused !== nothing
+        # What the cores apply 16 lanes at a time is the function up to the
+        # narrowing of an `Int8` result, and it leaves the product an `Int32`.
+        tree = typeof(fused).parameters[1]
+        eltype(c) === Int8 && (tree = first(narrowing(tree, Int8)))
+        (tree === Product || node_type(tree, S, T) === Vec{16, S}) || error(
+            "IRON: the function fused into a product of Int8 matrices computes \
+            Int32 values from it, which `shift_round_saturate` can then narrow"
+        )
+    end
     op = MatMulOp(fused, c, p.a, p.b, collect(NPUArray, arguments))
     scope = pending()
     if scope === nothing

@@ -136,6 +136,28 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, jblock, inst, ::typ
     )
 end
 
+function emit_intrinsic!(kc::KernelContext, block::IR.Block, jblock, inst, ::typeof(vsrs), ops)
+    return push_result!(
+        block,
+        create_op(
+            "aievec.srs", loc(kc.ctx);
+            operands = IR.Value[lookup!(kc, block, ops[2]), lookup!(kc, block, ops[3])],
+            results = IR.Type[mlir_type(kc.ctx, inst[:type])],
+        ),
+    )
+end
+
+# The intrinsic of the core compiler that writes a control register of the core.
+# Called by this name, it is the instruction itself.
+const SET_CONTROL_REGISTER = "llvm.aie2p.set.ctrl.reg"
+const SATURATION_REGISTER = Int32(0)
+
+function emit_intrinsic!(kc::KernelContext, block::IR.Block, jblock, inst, ::typeof(saturate!), ops)
+    operands = IR.Value[lookup!(kc, block, SATURATION_REGISTER), lookup!(kc, block, Int32(1))]
+    external_call!(kc, block, SET_CONTROL_REGISTER, operands, nothing)
+    return nothing
+end
+
 function emit_intrinsic!(kc::KernelContext, block::IR.Block, jblock, inst, ::typeof(vreduce_add), ops)
     source = lookup!(kc, block, ops[1])
     return push_result!(

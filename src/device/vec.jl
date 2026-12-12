@@ -113,6 +113,25 @@ Widening bf16 to f32 is the case that matters: it is what makes an f32
 @intrinsic vconvert(::Type{Vec{N, T}}, v::Vec{N, S})::Vec{N, T} where {N, T, S}
 
 """
+    vsrs(Vec{N,T}, v, shift) -> Vec{N,T}
+
+Shift the integer lanes of `v` right by `shift` bits, round to nearest with ties
+away from zero, and saturate to the narrower integer `T`, as one `aievec.srs`:
+the vector unit's way from an accumulator to a result. See
+[`shift_round_saturate`](@ref) for the same on a number.
+"""
+@intrinsic vsrs(::Type{Vec{N, T}}, v::Vec{N, S}, shift::Int32)::Vec{N, T} where {N, T, S}
+
+"""
+    saturate!()
+
+Make the narrowing operations of this core's vector unit ([`vsrs`](@ref))
+saturate from here on: a core starts with them wrapping around. This sets the
+core's saturation control register.
+"""
+@intrinsic saturate!()::Nothing
+
+"""
     vreduce_add(v) -> T
 
 Sum the lanes of `v`, as one `vector.reduction`.

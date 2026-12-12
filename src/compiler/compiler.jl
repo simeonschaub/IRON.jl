@@ -228,16 +228,21 @@ const EXTERNAL_FUNCTIONS = Base.ScopedValues.ScopedValue{Union{Nothing, Dict{Str
 const EXTERNAL_CALL = "iron.external_call"
 
 # Call the function `name` of the core's runtime with `args`, returning its result
-# of type `result`.
-function external_call!(kc, block::IR.Block, name::String, args::Vector{IR.Value}, result::IR.Type)
-    EXTERNAL_FUNCTIONS[][name] = "($(join(string.(IR.type.(args)), ", "))) -> $result"
+# of type `result`, or `nothing` for a function without one.
+external_call!(kc::KernelContext, block::IR.Block, name::String, args::Vector{IR.Value}, result) =
+    external_call!(kc.ctx, block, name, args, result)
+function external_call!(
+        ctx::IR.Context, block::IR.Block, name::String, args::Vector{IR.Value},
+        result::Union{Nothing, IR.Type},
+    )
+    EXTERNAL_FUNCTIONS[][name] = "($(join(string.(IR.type.(args)), ", "))) -> $(something(result, "()"))"
     op = create_op(
-        EXTERNAL_CALL, loc(kc.ctx);
-        operands = args, results = IR.Type[result],
-        properties = ["callee" => IR.FlatSymbolRefAttribute(name; context = kc.ctx)],
+        EXTERNAL_CALL, loc(ctx);
+        operands = args, results = result === nothing ? IR.Type[] : IR.Type[result],
+        properties = ["callee" => IR.FlatSymbolRefAttribute(name; context = ctx)],
     )
     push!(block, op)
-    return IR.result(op, 1)
+    return result === nothing ? nothing : IR.result(op, 1)
 end
 
 # Whether the scalar operation or conversion `fn` (one of `FLOAT_ARITH` and
@@ -410,6 +415,10 @@ function emit_call!(kc::KernelContext, block::IR.Block, jblock, inst)
     return nothing
 end
 
+# Whether an argument of type `T` is known from its type alone, so that a kernel
+# has no value for it: a singleton, or a type passed as an argument.
+isghost(@nospecialize(T)) = Base.issingletontype(T) || Base.isType(T)
+
 # A call the optimizer left out of line: a Julia function of the kernel's own,
 # such as a micro-kernel called from a core program. It is compiled the way the
 # kernel itself is and emitted in place, so the core stays one function. Only
@@ -427,9 +436,7 @@ function emit_nested_call!(kc::KernelContext, block::IR.Block, jblock, inst, fn,
         "IRON: no lowering registered for $fn, and it cannot be compiled as a nested \
         call because its result is used"
     )
-    values = IR.Value[
-        lookup!(kc, block, o) for (o, T) in zip(ops, types) if !Base.issingletontype(T)
-    ]
+    values = IR.Value[lookup!(kc, block, o) for (o, T) in zip(ops, types) if !isghost(T)]
     compile_kernel!(kc.ctx, block, fn, Tuple{types...}, values)
     return nothing
 end
@@ -601,7 +608,7 @@ function compile_kernel!(
     # Parameters are referenced as Core.Argument(i+1); Argument(1) is #self#. A
     # parameter of singleton type (a FIFO handle, a `Val`) is compile-time
     # information only: it has no MLIR value and takes none from `args`.
-    bound = [i for (i, T) in enumerate(argtypes.parameters) if !Base.issingletontype(T)]
+    bound = [i for (i, T) in enumerate(argtypes.parameters) if !isghost(T)]
     length(bound) == length(args) || error(
         "IRON: $f takes $(length(bound)) run-time arguments for $argtypes, but \
         $(length(args)) MLIR values were supplied"

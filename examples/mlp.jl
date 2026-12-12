@@ -12,6 +12,10 @@
 # Weights, biases and activations are `BFloat16`; the cores accumulate in
 # `Float32`, in which the logits are returned.
 #
+# `qmlp` is the same network quantized: weights and activations are `Int8`, the
+# cores accumulate in `Int32`, add an `Int32` bias and shift, round and saturate
+# the sum back to `Int8`. It computes exactly what the host does with integers.
+#
 #     julia --project=examples examples/mlp.jl            # show what `@fuse` makes of a layer
 #     IRON_RUN=1 julia --project=examples examples/mlp.jl # run, check and time it
 
@@ -27,6 +31,26 @@ relu(x) = max(x, zero(x))
     h1 = BFloat16.(relu.(W1 * x .+ b1))
     h2 = BFloat16.(relu.(W2 * h1 .+ b2))
     return softmax(W3 * h2 .+ b3; dims = 1)
+end
+
+# A layer's `Int32` sums are scaled back to `Int8` by `2^-shift`.
+@fuse function qmlp(x, W1, b1, W2, b2, W3, b3, shift)
+    h1 = shift_round_saturate.(Int8, relu.(W1 * x .+ b1), shift)
+    h2 = shift_round_saturate.(Int8, relu.(W2 * h1 .+ b2), shift)
+    return shift_round_saturate.(Int8, W3 * h2 .+ b3, shift)
+end
+
+# The quantized network on the host, in `Float32`: the sums are integers below
+# 2^24, so BLAS computes them exactly.
+function qmlp_float32!(h1, h2, y, x, W1, b1, W2, b2, W3, b3, shift)
+    scale(t) = clamp.(floor.(t .* (1.0f0 / (1 << shift)) .+ 0.5f0), -128.0f0, 127.0f0)
+    mul!(h1, W1, x)
+    h1 .= scale(relu.(h1 .+ b1))
+    mul!(h2, W2, h1)
+    h2 .= scale(relu.(h2 .+ b2))
+    mul!(y, W3, h2)
+    y .= scale(y .+ b3)
+    return y
 end
 
 # The same network on the host, with the NPU's number formats: `Float32` products
@@ -107,6 +131,32 @@ function run_case(sizes, batch)
     return nothing
 end
 
+function run_quantized(sizes, batch; shift = 11)
+    weights = [rand(Int8, outputs, inputs) for (inputs, outputs) in zip(sizes[1:(end - 1)], sizes[2:end])]
+    biases = [rand(Int32(-20000):Int32(20000), outputs) for outputs in sizes[2:end]]
+    x = rand(Int8, sizes[1], batch)
+    params = collect(Iterators.flatten(zip(weights, biases)))
+    floats = [Float32.(p) for p in params]
+    xf = Float32.(x)
+    buffers = [zeros(Float32, n, batch) for n in sizes[2:end]]
+    expected = Int8.(qmlp_float32!(buffers..., xf, floats..., shift))
+
+    on_npu = map(NPUArray, params)
+    npu_x = NPUArray(x)
+    compile_s = @elapsed y = Array(qmlp(npu_x, on_npu..., shift))
+    y == expected || error(
+        "quantized MLP $(join(sizes, '-')), batch $batch: $(count(y .!= expected)) of \
+        $(length(y)) outputs of the NPU differ from the host's"
+    )
+    npu = time_ms(() -> qmlp(npu_x, on_npu..., shift))
+    cpu = time_ms(() -> qmlp_float32!(buffers..., xf, floats..., shift))
+    @printf(
+        "MLP %-18s batch %5d   Int8, equal to the host's                         first call %5.1f s   NPU %7.3f ms (median %7.3f)   CPU Float32, %d threads %7.3f ms (median %7.3f)\n",
+        join(sizes, '-'), batch, compile_s, npu..., BLAS.get_num_threads(), cpu...,
+    )
+    return nothing
+end
+
 if get(ENV, "IRON_RUN", "0") == "1"
     Random.seed!(1)
     BLAS.set_num_threads(min(8, Threads.nthreads(), BLAS.get_num_threads()))
@@ -116,6 +166,10 @@ if get(ENV, "IRON_RUN", "0") == "1"
     # Sizes that are not whole tiles are padded: these layers run on copies.
     run_case((784, 300, 100, 10), 1000)
     run_case((784, 4096, 4096, 10), 1024)
+    for batch in (1024, 4096)
+        run_quantized((784, 512, 512, 10), batch)
+    end
+    run_quantized((784, 300, 100, 10), 1000)
 else
     println("@fuse h = BFloat16.(relu.(W * x .+ b)) evaluates:\n")
     println(Base.remove_linenums!(@macroexpand @fuse h = BFloat16.(relu.(W * x .+ b))))

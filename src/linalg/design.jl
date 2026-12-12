@@ -87,7 +87,7 @@ Base.@kwdef struct MatMulStage
 end
 
 """
-    matmul_program(BFloat16, stages; m=64, k=64, n=64, rows=4, window=2)
+    matmul_program(T, stages; m=64, k=64, n=64, rows=4, window=2)
 
 The design that computes the products `stages` (a vector of [`MatMulStage`](@ref))
 one after another in one launch, on tiles of `m x k`, `k x n` and `m x n` and
@@ -109,29 +109,46 @@ one product to the next:
 - the fused function and the element type of the result. The result FIFOs carry
   `BFloat16` if any product stores that, and a `Float32` result then travels as
   pairs of them, which takes `tilerows <= m ÷ 2`.
+
+For `Int8` operands the cores hold their tiles as strips of 8 rows and multiply
+them in 8 x 8 blocks, so the products are made of whole tiles: `M` a multiple of
+`m`, itself a multiple of 16, `K` of `k`, a multiple of 8, and `n` a multiple of
+$(8 * BLOCKS). The results of a design are all `Int32` or all `Int8`, the latter
+by [`shift_round_saturate`](@ref). The vector arguments of a fused function are
+`Int32`, and their buffer holds them as described for `pack_arguments!`.
 """
 function matmul_program(
-        ::Type{BFloat16}, stages::AbstractVector{MatMulStage};
+        ::Type{T}, stages::AbstractVector{MatMulStage};
         m::Integer = 64, k::Integer = 64, n::Integer = 64, rows::Integer = 4,
         window::Integer = 2,
-    )
-    T, S = BFloat16, Float32
+    ) where {T}
+    S = acctype(T)
+    strips = T === Int8
     isempty(stages) && error("IRON: a design needs at least one product")
     (m % 16 == 0 && k % 2 == 0) || error(
         "IRON: a core's $T tiles must be whole vectors and words: m a multiple of \
         16 and k even; got $m x $k x $n"
+    )
+    (!strips || (k % 8 == 0 && n % (8 * BLOCKS) == 0)) || error(
+        "IRON: a core's Int8 tiles must be whole blocks: k a multiple of 8 and n \
+        of $(8 * BLOCKS); got $m x $k x $n"
     )
     1 <= rows <= 4 || error("IRON: the array has 4 rows of cores; got $rows")
     cols = maximum(s -> s.cols, stages)
     1 <= minimum(s -> s.cols, stages) && cols <= 8 ||
         error("IRON: the array has 8 columns of cores; a product uses between 1 and 8")
     # What the result FIFOs carry, and whether a tile is accumulated in place.
-    OC = any(s -> s.out === BFloat16, stages) ? BFloat16 : S
+    OC = any(s -> s.out === T, stages) ? T : S
     inplace = OC === S
     Q = maximum(s -> s.fused === nothing ? 0 : nargs(s.fused), stages)
     for s in stages
-        (s.out === BFloat16 || s.out === S) ||
+        (s.out === T || s.out === S) ||
             error("IRON: a product of $T is stored as $T or $S, not as $(s.out)")
+        (!strips || (s.out === OC && s.M == s.bands * s.cols * m && s.K % k == 0)) || error(
+            "IRON: products of Int8 in one design are stored in one element type \
+            and made of whole tiles; got one of $(s.M) x $(s.K) stored as $(s.out) \
+            in a design with tiles of $m x $k and results of $OC"
+        )
         (s.tilerows % 16 == 0 && 16 <= s.tilerows <= (s.out === OC ? m : m ÷ 2)) || error(
             "IRON: a product stored as $(s.out) in a design with $m-row tiles of $OC \
             uses a multiple of 16 rows of them, at most $(s.out === OC ? m : m ÷ 2); \
@@ -159,9 +176,14 @@ function matmul_program(
             takes any"
         )
     end
-    Q <= k || error("IRON: a fused function takes at most k = $k vector arguments, got $Q")
+    # An argument takes a column of a tile of A, or 8 of them as `Int32` in strips.
+    Q <= (strips ? k ÷ 8 : k) || error(
+        "IRON: a fused function takes at most $(strips ? k ÷ 8 : k) vector arguments \
+        in a design with k = $k, got $Q"
+    )
+    arguments = strips ? Tile{T, Tuple{64, max(Q, 1), m ÷ 8}} : Tile{T, Tuple{m, max(Q, 1), 1}}
     used = sizeof(T) * 2 * (m * k + k * n) + sizeof(OC) * m * n + FUSED_STACK +
-        sizeof(T) * m * max(Q, 1) + (inplace ? 0 : sizeof(S) * m * n)
+        sizeof(T) * prod(size(arguments)) + (inplace ? 0 : sizeof(S) * m * n)
     used <= CORE_MEMORY || error(
         "IRON: tiles of $m x $k, $k x $n and $m x $n need $used bytes of a core's \
         $CORE_MEMORY"
@@ -169,9 +191,18 @@ function matmul_program(
 
     a_in = [ObjectFifo{Tile{T, Tuple{m, k}}}("a_in$c") for c in 1:cols]
     b_in = [ObjectFifo{Tile{T, Tuple{k, n}}}("b_in$r") for r in 1:rows]
-    a = [ObjectFifo{Tile{T, Tuple{m, k, 1}}}("a$c") for c in 1:cols]
-    b = [ObjectFifo{Tile{T, Tuple{k, n, 1}}}("b$r") for r in 1:rows]
-    c_core = [ObjectFifo{Tile{OC, Tuple{m, n, 1}}}("c$(r)_$c"; depth = 1) for r in 1:rows, c in 1:cols]
+    # A core's tiles: plain matrices, or for `Int8` strips of 8 rows, which the
+    # memory tiles make of the matrices they hold and undo for the result.
+    R, RB = strips ? (8, 8) : (m, k)
+    as_strips(r, p, q) = strips ?
+        (; to_stream = x -> PermutedDimsArray(reshape(x, r, p ÷ r, q), (1, 3, 2))) : (;)
+    as_matrix = strips ? (; to_stream = x -> PermutedDimsArray(x, (1, 3, 2))) : (;)
+    a = [ObjectFifo{Tile{T, Tuple{R, k, m ÷ R}}}("a$c"; as_strips(R, m, k)...) for c in 1:cols]
+    b = [ObjectFifo{Tile{T, Tuple{RB, n, k ÷ RB}}}("b$r"; as_strips(RB, k, n)...) for r in 1:rows]
+    c_core = [
+        ObjectFifo{Tile{OC, Tuple{R, n, m ÷ R}}}("c$(r)_$c"; depth = 1, as_matrix...)
+            for r in 1:rows, c in 1:cols
+    ]
     c_out = [ObjectFifo{Tile{OC, Tuple{m, n, rows}}}("c_out$c"; depth = 1) for c in 1:cols]
 
     # The pairs of operand tiles in a product: whole ones, and a last one that
@@ -179,7 +210,6 @@ function matmul_program(
     full(s) = s.K ÷ k
     partial(s) = s.K % k != 0
     rt = Runtime()
-    arguments = Tile{T, Tuple{m, max(Q, 1), 1}}
     for c in 1:cols, r in 1:rows
         core_stages = map(stages) do s
             groups = s.N ÷ (rows * n)
@@ -195,7 +225,7 @@ function matmul_program(
                 manual = true, tile, scratch = (arguments,), stack_size = FUSED_STACK,
             ) : Worker(
                 staged_core, endpoints, Tuple(core_stages); manual = true, tile,
-                scratch = (Tile{S, Tuple{m, n, 1}}, arguments), stack_size = FUSED_STACK,
+                scratch = (Tile{S, Tuple{R, n, m ÷ R}}, arguments), stack_size = FUSED_STACK,
             )
         start!(rt, worker)
     end
