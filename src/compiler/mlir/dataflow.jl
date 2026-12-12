@@ -113,7 +113,7 @@ tiletype(::Endpoint{T}) where {T} = T
 
 """
     Worker(kernel, endpoints; stack_size=1024, tile=nothing)
-    Worker(program, endpoints, args...; manual=true, stack_size=1024, tile=nothing)
+    Worker(program, endpoints, args...; manual=true, scratch=(), stack_size=1024, tile=nothing)
 
 A program for one compute tile, compiled from a Julia function.
 
@@ -141,6 +141,11 @@ how an object is held across several objects of another FIFO:
 FIFO released when it returns. `args` are compile-time constants and must be
 singletons such as `Val(8)`.
 
+`scratch` is a tuple of [`Tile`](@ref) types for buffers of the worker's own, in
+its tile's memory next to the FIFO buffers. `program` receives them as tiles
+between the handles and `args`, and their contents persist from one run of
+`program` to the next.
+
 Either function returns `nothing` and is compiled to MLIR and inlined into the
 core, along with the Julia functions it calls.
 
@@ -157,18 +162,23 @@ struct Worker{F}
     endpoints::Vector{Endpoint}
     args::Tuple
     manual::Bool
+    scratch::Vector{Type}
     stack_size::Int
     tile::Tuple{Union{Nothing, Int}, Union{Nothing, Int}}
 end
 
 function Worker(
         kernel, endpoints::AbstractVector, args...;
-        manual::Bool = false, stack_size::Integer = 1024, tile = nothing,
+        manual::Bool = false, scratch = (), stack_size::Integer = 1024, tile = nothing,
     )
-    manual || isempty(args) || error(
-        "IRON: extra worker arguments are passed to a core program, which needs \
-        `manual = true`"
+    manual || (isempty(args) && isempty(scratch)) || error(
+        "IRON: extra worker arguments and scratch tiles are passed to a core \
+        program, which needs `manual = true`"
     )
+    for T in scratch
+        (T isa Type && T <: Tile) ||
+            error("IRON: a worker's scratch buffers are given as tile types, got $T")
+    end
     for arg in args
         Base.issingletontype(typeof(arg)) || error(
             "IRON: worker argument $(repr(arg)) is not a compile-time constant; pass \
@@ -177,7 +187,8 @@ function Worker(
     end
     col, row = tile === nothing ? (nothing, nothing) : tile
     return Worker(
-        kernel, Vector{Endpoint}(endpoints), args, manual, Int(stack_size),
+        kernel, Vector{Endpoint}(endpoints), args, manual, collect(Type, scratch),
+        Int(stack_size),
         (col === nothing ? nothing : Int(col), row === nothing ? nothing : Int(row)),
     )
 end
@@ -198,16 +209,16 @@ struct Link
     col::Union{Nothing, Int}
 end
 
-# A DMA between a host buffer (identified by its index among the sequence
-# arguments) and a FIFO endpoint. `pattern` is the access-pattern function, or
-# `nothing` for the whole buffer in storage order; the task runs it `repeat` times.
-# `wait` makes the task issue a completion token, so the sequence can block on it.
-# Mutable so that each transfer has its own identity: two transfers with equal
-# fields are still two tasks.
+# A DMA between host buffers and a FIFO endpoint. Each part is a host buffer
+# (identified by its index among the sequence arguments) and its access-pattern
+# function, or `nothing` for the whole buffer in storage order. The parts are moved
+# one after another, as a chain of buffer descriptors, and the task runs the chain
+# `repeat` times. `wait` makes the task issue a completion token, so the sequence
+# can block on it. Mutable so that each transfer has its own identity: two
+# transfers with equal fields are still two tasks.
 mutable struct Transfer
     const endpoint::Endpoint
-    const arg::Int
-    const pattern::Any
+    const parts::Vector{Pair{Int, Any}}
     const repeat::Int
     const wait::Bool
 end
@@ -317,16 +328,18 @@ function link!(rt::Runtime, p::Pair; offsets = nothing, col::Union{Nothing, Inte
     return rt
 end
 
-function transfer!(rt::Runtime, pattern, ep::Endpoint, arg::Integer, repeat::Integer, wait::Bool)
+function transfer!(rt::Runtime, ep::Endpoint, parts, repeat::Integer, wait::Bool)
     1 <= repeat <= 256 ||
         error("IRON: a transfer can run between 1 and 256 times, got repeat = $repeat")
-    t = Transfer(ep, Int(arg), pattern, Int(repeat), wait)
+    isempty(parts) && error("IRON: a transfer on \"$(ep.fifo.name)\" needs at least one part")
+    t = Transfer(ep, Pair{Int, Any}[Int(arg) => pattern for (arg, pattern) in parts], Int(repeat), wait)
     push!(rt.sequence, t)
     return t
 end
 
 """
     fill!([pattern,] rt, endpoint, arg; repeat=1, wait=false) -> transfer
+    fill!(rt, endpoint, [arg => pattern, ...]; repeat=1, wait=false) -> transfer
 
 Start streaming host buffer `arg` (a 1-based index into the sequence arguments)
 into `endpoint`. Without `pattern` the whole buffer is sent in storage order.
@@ -345,6 +358,11 @@ It never touches data: it is applied once to an array of positions when the desi
 is generated. One transfer may span many FIFO objects; its length must be a whole
 number of them. `repeat` sends the same pattern that many times.
 
+The second form sends several parts one after another as a single transfer, each a
+host buffer and its pattern (or `nothing` for the whole buffer), and `repeat`
+repeats the whole succession. Every part is a whole number of FIFO objects. This is
+how objects from different buffers alternate on one FIFO.
+
 The shim DMA generates three nested dimensions, so the pattern is limited to
 that after contiguous dimensions are merged (see [`hardware_dims`](@ref)).
 
@@ -356,11 +374,14 @@ a shim tile has 16 buffer descriptors, so a long sequence has to `await!` and
 [`free!`](@ref) earlier transfers as it goes.
 """
 Base.fill!(pattern, rt::Runtime, ep::Endpoint, arg::Integer; repeat::Integer = 1, wait::Bool = false) =
-    transfer!(rt, pattern, ep, arg, repeat, wait)
+    transfer!(rt, ep, (arg => pattern,), repeat, wait)
+Base.fill!(rt::Runtime, ep::Endpoint, parts::AbstractVector{<:Pair}; repeat::Integer = 1, wait::Bool = false) =
+    transfer!(rt, ep, parts, repeat, wait)
 Base.fill!(rt::Runtime, ep::Endpoint, arg::Integer; kwargs...) = fill!(nothing, rt, ep, arg; kwargs...)
 
 """
     drain!([pattern,] rt, endpoint, arg; repeat=1, wait=true) -> transfer
+    drain!(rt, endpoint, [arg => pattern, ...]; repeat=1, wait=true) -> transfer
 
 Start streaming `endpoint` out to host buffer `arg` (a 1-based index into the
 sequence arguments). `pattern` selects where the stream is written, as for
@@ -373,12 +394,17 @@ has not been. It cannot be released with [`free!`](@ref), and `wait = false` is
 an error.
 """
 function drain!(pattern, rt::Runtime, ep::Endpoint, arg::Integer; repeat::Integer = 1, wait::Bool = true)
-    wait || error(
-        "IRON: a drain from \"$(ep.fifo.name)\" must be awaited, or the launch can \
-        complete before its data reaches the host; `wait = false` is not supported"
-    )
-    return transfer!(rt, pattern, ep, arg, repeat, wait)
+    check_drain_awaited(ep, wait)
+    return transfer!(rt, ep, (arg => pattern,), repeat, wait)
 end
+function drain!(rt::Runtime, ep::Endpoint, parts::AbstractVector{<:Pair}; repeat::Integer = 1, wait::Bool = true)
+    check_drain_awaited(ep, wait)
+    return transfer!(rt, ep, parts, repeat, wait)
+end
+check_drain_awaited(ep::Endpoint, wait::Bool) = wait || error(
+    "IRON: a drain from \"$(ep.fifo.name)\" must be awaited, or the launch can \
+    complete before its data reaches the host; `wait = false` is not supported"
+)
 drain!(rt::Runtime, ep::Endpoint, arg::Integer; kwargs...) = drain!(nothing, rt, ep, arg; kwargs...)
 
 """
@@ -565,10 +591,12 @@ function check_supported(p::Program)
     retired = Set{Transfer}()
     for step in rt.sequence
         if step isa Transfer
-            1 <= step.arg <= length(p.argtypes) || error(
-                "IRON: a transfer on \"$(step.endpoint.fifo.name)\" uses host buffer \
-                $(step.arg), but the program has $(length(p.argtypes))"
-            )
+            for (arg, _) in step.parts
+                1 <= arg <= length(p.argtypes) || error(
+                    "IRON: a transfer on \"$(step.endpoint.fifo.name)\" uses host buffer \
+                    $arg, but the program has $(length(p.argtypes))"
+                )
+            end
             push!(started, step)
         else
             t = step.transfer
@@ -589,7 +617,7 @@ end
 # paced by FIFO backpressure. Each iteration either acquires one tile per endpoint,
 # runs the kernel and releases them, or runs the worker's own program, which does
 # its acquiring and releasing itself.
-function emit_core_body!(ctx::IR.Context, w::Worker)
+function emit_core_body!(ctx::IR.Context, w::Worker, scratch::Vector{IR.Value})
     body = IR.Block(IR.Type[], IR.Location[])
 
     lower = arith.constant(;
@@ -607,8 +635,8 @@ function emit_core_body!(ctx::IR.Context, w::Worker)
 
     loop_body = IR.Block([IR.IndexType(; context = ctx)], [loc(ctx)])
     if w.manual
-        argtypes = Tuple{map(handle_type, w.endpoints)..., map(typeof, w.args)...}
-        compile_kernel!(ctx, loop_body, w.kernel, argtypes, IR.Value[])
+        argtypes = Tuple{map(handle_type, w.endpoints)..., w.scratch..., map(typeof, w.args)...}
+        compile_kernel!(ctx, loop_body, w.kernel, argtypes, scratch)
     else
         tiles = IR.Value[]
         for ep in w.endpoints
@@ -638,15 +666,15 @@ function emit_core_body!(ctx::IR.Context, w::Worker)
     return region(body)
 end
 
-# The buffer descriptor of a host transfer: offset, length and the four
+# The buffer descriptor of one part of a host transfer: offset, length and the four
 # `(size, stride)` dimensions the shim DMA takes, outermost first, in elements of
 # the host buffer.
-function transfer_bd(p::Program, t::Transfer)
-    A = p.argtypes[t.arg]
+function transfer_bd(p::Program, t::Transfer, (arg, pattern)::Pair)
+    A = p.argtypes[arg]
     T = eltype(A)
     name = t.endpoint.fifo.name
-    what = "the transfer between host buffer $(t.arg) and \"$name\""
-    pattern = access_pattern(t.pattern, size(A))
+    what = "the transfer between host buffer $arg and \"$name\""
+    pattern = access_pattern(pattern, size(A))
     object_bytes = length(tiletype(t.endpoint)) * sizeof(eltype(tiletype(t.endpoint)))
     (length(pattern) * sizeof(T)) % object_bytes == 0 || error(
         "IRON: $what moves $(length(pattern) * sizeof(T)) bytes, which is not a whole \
@@ -670,13 +698,18 @@ function emit_runtime_sequence!(ctx::IR.Context, p::Program)
     retire!(t) = filter!(!=(t), outstanding)
     for step in p.runtime.sequence
         if step isa Transfer
-            offset, len, dims = transfer_bd(p, step)
-            bd_body = IR.Block(IR.Type[], IR.Location[])
-            push!(bd_body, dma_bd_op(ctx, IR.argument(body, step.arg), dims, len; offset))
-            push!(bd_body, end_op(ctx))
+            # One block per part, each handing over to the next.
+            bds = IR.Region()
+            blocks = [IR.Block(IR.Type[], IR.Location[]) for _ in step.parts]
+            for (i, part) in enumerate(step.parts)
+                offset, len, dims = transfer_bd(p, step, part)
+                push!(blocks[i], dma_bd_op(ctx, IR.argument(body, part.first), dims, len; offset))
+                push!(blocks[i], i < length(blocks) ? next_bd_op(ctx, blocks[i + 1]) : end_op(ctx))
+                push!(bds, blocks[i])
+            end
             # A task only needs a completion token when the sequence may wait on it.
             task = dma_configure_task_for_op(
-                ctx, step.endpoint.fifo.name, region(bd_body);
+                ctx, step.endpoint.fifo.name, bds;
                 issue_token = step.wait, repeat = step.repeat,
             )
             push!(body, task)
@@ -773,9 +806,16 @@ function generate_mlir(p::Program; canonicalize::Bool = true, ctx::IR.Context = 
     end
 
     externals = Dict{String, String}()
-    for (w, tile) in zip(rt.workers, core_tiles)
+    for (i, (w, tile)) in enumerate(zip(rt.workers, core_tiles))
+        # A worker's scratch tiles are buffers of its tile, named after its position
+        # among the workers.
+        scratch = map(enumerate(w.scratch)) do (j, T)
+            op = buffer_op(ctx, tile, "scratch$(i)_$j", memref_type(ctx, T))
+            push!(device_body, op)
+            IR.result(op, 1)
+        end
         body = Base.ScopedValues.with(EXTERNAL_FUNCTIONS => externals) do
-            emit_core_body!(ctx, w)
+            emit_core_body!(ctx, w, collect(IR.Value, scratch))
         end
         push!(device_body, core_op(ctx, tile, body; stack_size = w.stack_size))
     end

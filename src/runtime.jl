@@ -62,6 +62,8 @@ function _run(kernel, instr::Bo, ninstr::Integer, args::Vector{Bo})
     end
     XRT.start(run)
     state = XRT.wait(run)
+    # The run holds on to the kernel's hardware context until it is released.
+    finalize(run)
     # A launch that the driver gave up on has not written its results.
     state == XRT.XRTWrap.ErtCmdState.COMPLETED || error(
         "IRON: the launch did not complete: the device reports $state. The buffers \
@@ -198,12 +200,51 @@ function compile(
     return CompiledProgram(p, xclbin, insts, nothing, nothing, nothing, nothing)
 end
 
-# Open the kernel on first use and cache it. The XRT objects are released with the
-# CompiledProgram by the GC, so there is no finalizer to register.
-function _kernel!(c::CompiledProgram)
-    if c.kernel === nothing
-        c.xclbin_obj, c.hwctx, c.kernel = _open_design(_device!(), c.xclbin, KERNEL_NAME)
+# The designs of this session that hold a hardware context, least recently run
+# first. Weak, so that a design nothing else refers to is still released by the GC.
+const OPEN_DESIGNS = WeakRef[]
+
+"""
+    close_design!(compiled)
+
+Release the hardware context of `compiled` and what was opened with it. The design
+stays compiled, and opens again when it is next run.
+"""
+function close_design!(c::CompiledProgram)
+    for field in (:instr_bo, :kernel, :hwctx, :xclbin_obj)
+        object = getfield(c, field)
+        object === nothing || finalize(object)
+        setfield!(c, field, nothing)
     end
+    filter!(w -> w.value !== nothing && w.value !== c, OPEN_DESIGNS)
+    return nothing
+end
+
+# The most designs a session keeps open. The device has a limited number of
+# hardware contexts (16 on an NPU2) for all the processes that use it.
+const MAX_OPEN_DESIGNS = 8
+
+# Open the kernel on first use and cache it. Beyond `MAX_OPEN_DESIGNS`, or when the
+# device has no hardware context left, the least recently run design of this
+# session is closed to make room, and reopens when it is run again.
+function _kernel!(c::CompiledProgram)
+    filter!(w -> w.value !== nothing && w.value !== c, OPEN_DESIGNS)
+    if c.kernel === nothing
+        while length(OPEN_DESIGNS) >= MAX_OPEN_DESIGNS
+            close_design!(first(OPEN_DESIGNS).value)
+        end
+        while true
+            try
+                c.xclbin_obj, c.hwctx, c.kernel = _open_design(_device!(), c.xclbin, KERNEL_NAME)
+                break
+            catch err
+                full = occursin("No space left on device", sprint(showerror, err))
+                (full && !isempty(OPEN_DESIGNS)) || rethrow()
+                close_design!(first(OPEN_DESIGNS).value)
+            end
+        end
+    end
+    push!(OPEN_DESIGNS, WeakRef(c))
     return c.kernel
 end
 
@@ -258,6 +299,7 @@ The first call opens the device and loads the xclbin; later calls reuse them.
 """
 function run!(c::CompiledProgram, arrays::NPUArray...; sync::Bool = true)
     check_arguments(c.program, arrays)
+    flush!()
     kernel = _kernel!(c)
     instr = _instr_bo!(c, kernel)
 

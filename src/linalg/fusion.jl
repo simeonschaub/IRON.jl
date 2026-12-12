@@ -1,0 +1,501 @@
+# Elementwise functions fused into a matrix product.
+#
+# `relu.(A * B .+ bias)` is one pass over the product's elements, and the cores
+# that compute the product can make it: each applies the function to a tile of the
+# product right before sending it. The product then never leaves the array in its
+# own element type, which on this device, where moving data costs more than
+# computing on it, is the difference that matters.
+#
+# The function arrives as Julia's `Broadcasted` tree with the lazy product
+# ([`MatMul`](@ref)) as one of its leaves. It is turned into a type, so that it can
+# be handed to a core program the way every compile-time constant is, and the
+# kernel compiler then sees the calls of the user's functions on vectors.
+
+"""
+    Product
+
+The leaf of a fused function that stands for an element of the matrix product.
+"""
+struct Product end
+
+"""
+    Argument{I}
+
+The leaf of a fused function that stands for an element of its `I`-th vector
+argument, which runs along the rows of the product.
+"""
+struct Argument{I} end
+
+"""
+    Literal{V}
+
+The leaf of a fused function that is the number `V`.
+"""
+struct Literal{V} end
+
+"""
+    Apply{F,A}
+
+The node of a fused function that calls the function of type `F` on the nodes in
+the tuple type `A`. An `F` that is a `Type{T}` converts to `T`.
+"""
+struct Apply{F, A <: Tuple} end
+
+"""
+    Fused{Tree,Q}()
+
+An elementwise function of a matrix product and `Q` vector arguments, as a core
+applies it to a tile of the product: `Tree` is the expression, built from
+[`Apply`](@ref) nodes over the leaves [`Product`](@ref), [`Argument`](@ref) and
+[`Literal`](@ref). Pass one to [`matmul_program`](@ref) as `fused`.
+
+The functions in the tree are called with [`Vec`](@ref)s of 16 lanes in place of
+scalars, so they have to be written generically: `relu(x) = max(x, zero(x))`
+works, a method restricted to `Real` does not. What a `Vec` supports is what the
+vector unit does: `+`, `-`, `max`, `min` and conversion between `Float32` and
+`BFloat16`; there is no multiply or divide of `Float32` lanes.
+"""
+struct Fused{Tree, Q} end
+
+nargs(::Fused{Tree, Q}) where {Tree, Q} = Q
+nargs(::Type{Fused{Tree, Q}}) where {Tree, Q} = Q
+
+# Convert the lanes of a vector, or a number, to element type `T`.
+@inline convert_elements(::Type{T}, v::Vec{N}) where {T, N} = Vec{N, T}(v)
+@inline convert_elements(::Type{T}, x::Number) where {T} = T(x)
+
+# Append to `code` the statements computing the node `Tree`, and return the
+# variable or literal that holds its value. `product` is the variable holding an
+# element of the product and `argument(I)` the expression for one of argument `I`.
+node_code!(code, ::Type{Product}, product, argument) = product
+function node_code!(code, ::Type{Argument{I}}, product, argument) where {I}
+    value = gensym(:argument)
+    push!(code, :($value = $(argument(I))))
+    return value
+end
+node_code!(code, ::Type{Literal{V}}, product, argument) where {V} = V
+function node_code!(code, ::Type{Apply{F, A}}, product, argument) where {F, A}
+    args = Any[node_code!(code, P, product, argument) for P in A.parameters]
+    value = gensym(:value)
+    if F <: Type
+        push!(code, :($value = convert_elements($(F.parameters[1]), $(args...))))
+    else
+        # Inlined at the call: a function left out of line could not return its
+        # value. The operands are variables, so that nothing else is inlined.
+        push!(code, :($value = @inline $(Expr(:call, F.instance, args...))))
+    end
+    return value
+end
+
+# The type of the node `Tree` in a core, where an element of the product is a
+# vector of 16 lanes of `S` and one of an argument 16 lanes of `T`. A function
+# that has no method for these, or no inferable result, cannot be fused.
+node_type(::Type{Product}, S, T) = Vec{16, S}
+node_type(::Type{Argument{I}}, S, T) where {I} = Vec{16, T}
+node_type(::Type{Literal{V}}, S, T) where {V} = typeof(V)
+function node_type(::Type{Apply{F, A}}, S, T) where {F, A}
+    args = Any[node_type(P, S, T) for P in A.parameters]
+    f = F <: Type ? F.parameters[1] : F.instance
+    R = if F <: Type
+        length(args) == 1 || error("IRON: cannot fuse the conversion $f of $(length(args)) values")
+        Base.promote_op(convert_elements, F, args...)
+    else
+        Base.promote_op(f, args...)
+    end
+    (isconcretetype(R) && R <: Union{Vec{16}, Number}) || error(
+        "IRON: `$f` cannot be fused into a matrix product: a core calls it with \
+        vectors, here ($(join(args, ", "))), for which it " *
+            (R === Union{} ? "has no method or always throws" : "returns a $R") *
+            ". Fused functions are generic Julia functions made of what a `Vec` \
+        supports: `+`, `-`, `max`, `min` and conversions between Float32 and BFloat16"
+    )
+    return R
+end
+
+# Write the first `R` rows of the result tile `out` from the tile `acc` of the
+# product, 16 lanes at a time: `f` of each element and of the arguments in `ev`
+# (one per column), converted to `O`. `out` may be `acc` itself.
+#
+# `out` normally has elements of `O`. A `Float32` result can also go out through a
+# tile of `BFloat16`, when a design sends results of both types through one FIFO:
+# each element then takes the place of two, and the tile arrives in the host's
+# `Float32` buffer bit for bit.
+@generated function store_tile!(
+        f, acc::Tile{S, Tuple{M, N, 1}}, out::Tile{OC, Tuple{M, N, 1}},
+        ev::Tile{T, Tuple{M, QQ, 1}}, ::Val{R}, ::Type{O},
+    ) where {S, OC, T, M, N, QQ, R, O}
+    Tree = f === Nothing ? Product : f.parameters[1]
+    # A design whose result tiles have the product's element type accumulates in
+    # them, so the product itself is already where it goes.
+    (Tree === Product && O === S === OC) &&
+        return Expr(:block, Expr(:meta, :inline), :(return nothing))
+    (O === OC || (O === Float32 && OC === BFloat16 && 2 * R <= M)) || error(
+        "IRON: a result of $O cannot be sent through a tile of $OC with $M rows, of \
+        which $R are used"
+    )
+    code = Any[]
+    for row in 1:16:R
+        product = gensym(:product)
+        push!(code, :($product = vload(Vec{16, $S}, acc, $row, j, 1)))
+        value = node_code!(code, Tree, product, q -> :(vload(Vec{16, $T}, ev, $row, $q, 1)))
+        if O === OC
+            push!(code, :(vstore!(convert_elements($O, $value), out, $row, j, 1)))
+        else
+            bits = :(vreinterpret(Vec{32, $OC}, convert_elements($O, $value)))
+            push!(code, :(vstore!($bits, out, $(2 * row - 1), j, 1)))
+        end
+    end
+    body = quote
+        for j in 1:N
+            $(code...)
+        end
+        return nothing
+    end
+    return Expr(:block, Expr(:meta, :inline), body.args...)
+end
+
+# Take the function's arguments for the coming tile of the product: they are the
+# first columns of the next object on A's FIFO, and are copied to `ev` so that the
+# object can be released for the tiles of A behind it.
+@generated function load_arguments!(
+        f, a::FifoHandle{Name, Port, Tile{T, Tuple{M, K, 1}}},
+        ev::Tile{T, Tuple{M, QQ, 1}}, ::Val{R},
+    ) where {Name, Port, T, M, K, QQ, R}
+    Q = f === Nothing ? 0 : nargs(f)
+    Q == 0 && return Expr(:block, Expr(:meta, :inline), :(return nothing))
+    copies = [
+        :(vstore!(vload(Vec{16, $T}, et, $row, $q, 1), ev, $row, $q, 1))
+            for q in 1:Q for row in 1:16:R
+    ]
+    body = quote
+        et = acquire!(a)
+        $(copies...)
+        release!(a)
+        return nothing
+    end
+    return Expr(:block, Expr(:meta, :inline), body.args...)
+end
+
+# --- the lazy product -------------------------------------------------------------
+
+"""
+    MatMul{S} <: AbstractMatrix{S}
+
+The product of two [`NPUArray`](@ref) matrices, not yet computed: the leaf that a
+broadcast expression over a product is fused around. [`@fuse`](@ref) puts one
+where a product is written inside a broadcast expression; `A * B` anywhere else
+computes the product right away.
+
+The element type `S` is the type the NPU accumulates the product in, which is wider
+than the operands': `Float32` for `BFloat16` and `Int32` for `Int8` (see
+[`acctype`](@ref)).
+
+A `MatMul` refers to its operands and reads them when it is materialized, by
+broadcasting over it or with `copy`, `NPUArray` or `Array`.
+"""
+struct MatMul{S, T, TA <: NPUArray{T, 2}, TB <: NPUArray{T, 2}} <: AbstractMatrix{S}
+    a::TA
+    b::TB
+    function MatMul(a::NPUArray{T, 2}, b::NPUArray{T, 2}) where {T}
+        size(a, 2) == size(b, 1) || throw(
+            DimensionMismatch(
+                "A has dimensions $(size(a)) but B has dimensions $(size(b))"
+            )
+        )
+        return new{acctype(T), T, typeof(a), typeof(b)}(a, b)
+    end
+end
+
+const NPUMatrix{T} = NPUArray{T, 2}
+
+MatMul(a::NPUMatrix, b::NPUMatrix) = error(
+    "IRON: the NPU multiplies matrices of one element type, Int8 or BFloat16; got \
+    $(eltype(a)) and $(eltype(b)). Convert one, for example by broadcasting \
+    `BFloat16` over the expression that produced it"
+)
+
+Base.size(p::MatMul) = (size(p.a, 1), size(p.b, 2))
+
+Base.getindex(::MatMul, ::Int...) = error(
+    "IRON: a lazy matrix product has no elements until it is computed; `copy` it, \
+    or broadcast over it"
+)
+
+function Base.show(io::IO, ::MIME"text/plain", p::MatMul{S, T}) where {S, T}
+    M, N = size(p)
+    return print(
+        io, M, "×", N, " MatMul{", S, "}: the product of a ", size(p.a, 1), "×",
+        size(p.a, 2), " and a ", size(p.b, 1), "×", size(p.b, 2), " NPUArray{", T,
+        "}, computed when it is materialized"
+    )
+end
+Base.show(io::IO, p::MatMul{S}) where {S} = print(io, "MatMul{", S, "}(", size(p.a), ", ", size(p.b), ")")
+
+"""
+    copy(p::MatMul) -> NPUArray
+    NPUArray(p::MatMul) -> NPUArray
+    Array(p::MatMul) -> Array
+
+Compute the product on the NPU.
+"""
+Base.copy(p::MatMul{S}) where {S} = mul!(_npu_empty(S, size(p)), p.a, p.b)
+NPUArray(p::MatMul) = copy(p)
+Base.Array(p::MatMul) = Array(copy(p))
+Base.collect(p::MatMul) = Array(p)
+
+"""
+    A * B -> NPUArray
+
+The product of two [`NPUArray`](@ref) matrices of the same element type, `Int8` or
+`BFloat16`, computed on the NPU in `acctype(eltype(A))`: `Int32` or `Float32`.
+"""
+Base.:*(a::NPUMatrix, b::NPUMatrix) = copy(MatMul(a, b))
+
+"""
+    mul!(C::NPUArray, A::NPUArray, B::NPUArray) -> C
+
+Compute the matrix product `A * B` on the NPU and store it in `C`, whose element
+type is `acctype(eltype(A))`. The design is compiled the first time a product of
+these sizes is computed and reused after that.
+"""
+function LinearAlgebra.mul!(c::NPUMatrix, a::NPUMatrix, b::NPUMatrix)
+    return fused_matmul!(c, nothing, MatMul(a, b), NPUArray[])
+end
+
+# --- @fuse ------------------------------------------------------------------------
+
+"""
+    lazy_product(a, b)
+
+What [`@fuse`](@ref) turns `a * b` into inside a broadcast expression: the
+[`MatMul`](@ref) of two [`NPUArray`](@ref) matrices, and `a * b` for anything else.
+"""
+lazy_product(a::NPUMatrix, b::NPUMatrix) = MatMul(a, b)
+lazy_product(a, b) = a * b
+
+# Whether `head` is a dotted operator (`.+`) or a dotted assignment (`.=`, `.+=`).
+function isdotted(head::Symbol)
+    name = string(head)
+    return length(name) > 1 && name[1] == '.' && name != "..." && name != ".."
+end
+
+# Rewrite the products that are operands of a broadcast in `ex`. `operand` says
+# whether `ex` itself is such an operand.
+function fuse_products(ex, operand::Bool)
+    ex isa Expr || return ex
+    ex.head === :quote && return ex
+    recurse(into) = arg -> fuse_products(arg, into)
+    if operand && Meta.isexpr(ex, :call, 3) && ex.args[1] === :*
+        return Expr(:call, lazy_product, map(recurse(false), ex.args[2:3])...)
+    elseif Meta.isexpr(ex, :., 2) && Meta.isexpr(ex.args[2], :tuple)
+        # f.(args...)
+        return Expr(:., fuse_products(ex.args[1], false), Expr(:tuple, map(recurse(true), ex.args[2].args)...))
+    elseif Meta.isexpr(ex, :call) && ex.args[1] isa Symbol && isdotted(ex.args[1])
+        # a .+ b
+        return Expr(:call, ex.args[1], map(recurse(true), ex.args[2:end])...)
+    elseif length(ex.args) == 2 && isdotted(ex.head)
+        # c .= rhs
+        return Expr(ex.head, fuse_products(ex.args[1], false), fuse_products(ex.args[2], true))
+    end
+    return Expr(ex.head, map(recurse(false), ex.args)...)
+end
+
+# Whether `ex` defines a named function.
+function is_definition(ex)
+    Meta.isexpr(ex, :function) && return true
+    Meta.isexpr(ex, :(=), 2) || return false
+    head = ex.args[1]
+    while Meta.isexpr(head, :where) || Meta.isexpr(head, :(::))
+        head = head.args[1]
+    end
+    return Meta.isexpr(head, :call)
+end
+
+"""
+    @fuse expr
+
+Fuse the elementwise functions in `expr` into the matrix products they are
+applied to, and the products into as few launches as possible. `expr` is a
+function definition, an assignment or any other expression, and means what it
+means without the macro. Two things change in how it is computed:
+
+- A product `A * B` of [`NPUArray`](@ref) matrices written as an operand of a
+  broadcast is not computed on its own: the broadcast and the product become one
+  design, in which the cores apply the function to each tile of the product before
+  sending it (see [`Fused`](@ref)).
+- The products of the expression (of the body, for a function) are collected and
+  run together when it ends, or as soon as the host needs one of their arrays.
+  Products that can share a design run as one launch, each as a stage of the cores'
+  programs (see [`flush!`](@ref)). Loading another design onto the array takes
+  about as long as a small product, so this is what makes a sequence of different
+  products, such as the layers of a network, cost little more than their sum.
+
+      relu(x) = max(x, zero(x))
+
+      @fuse function mlp(x, W1, b1, W2, b2, W3, b3)
+          h1 = BFloat16.(relu.(W1 * x .+ b1))
+          h2 = BFloat16.(relu.(W2 * h1 .+ b2))
+          return softmax(W3 * h2 .+ b3; dims = 1)
+      end
+
+      @fuse C .= relu.(A * B .+ bias)
+
+What can be fused is a function of the product's elements, of numbers, and of
+`NPUArray` vectors with one element per row of the product (a bias), which must
+have the operands' element type. The functions are called with [`Vec`](@ref)s, as
+described for [`Fused`](@ref). The element type of the result is the one Julia's
+broadcasting gives, so a conversion written in the expression (`BFloat16.(...)`)
+or assigning into an array of another element type narrows the product in the
+cores as well. Operands of a broadcast that are products of other things than
+`NPUArray`s are left as they are.
+
+The expression is evaluated in a function of its own, so variables it introduces
+are local to it, except for the left-hand side of an assignment that `@fuse` is
+applied to.
+"""
+macro fuse(ex)
+    fused(body) = :($fusing(() -> $(fuse_products(body, false))))
+    if is_definition(ex)
+        return esc(Expr(ex.head, ex.args[1], fused(ex.args[2])))
+    elseif Meta.isexpr(ex, :(=), 2)
+        return esc(Expr(:(=), ex.args[1], fused(ex.args[2])))
+    end
+    return esc(fused(ex))
+end
+
+# --- broadcasting -----------------------------------------------------------------
+
+"""
+    MatMulStyle
+
+The broadcast style of an expression with a [`MatMul`](@ref) in it. Materializing
+such an expression compiles its function into the design that computes the product.
+"""
+struct MatMulStyle <: Broadcast.AbstractArrayStyle{2} end
+
+function MatMulStyle(::Val{N}) where {N}
+    N <= 2 || error(
+        "IRON: a matrix product broadcasts with scalars and with vectors along its \
+        rows, not with arrays of $N dimensions"
+    )
+    return MatMulStyle()
+end
+Broadcast.BroadcastStyle(::Type{<:MatMul}) = MatMulStyle()
+
+"""
+    NPUArrayStyle{N}
+
+The broadcast style of [`NPUArray`](@ref)s. Elementwise functions run on the NPU as
+part of a matrix product (see [`@fuse`](@ref)); a broadcast over `NPUArray`s without
+one is an error rather than a loop on the host.
+"""
+struct NPUArrayStyle{N} <: Broadcast.AbstractArrayStyle{N} end
+
+NPUArrayStyle{M}(::Val{N}) where {M, N} = NPUArrayStyle{N}()
+Broadcast.BroadcastStyle(::Type{<:NPUArray{T, N}}) where {T, N} = NPUArrayStyle{N}()
+Broadcast.BroadcastStyle(::MatMulStyle, ::NPUArrayStyle{N}) where {N} = MatMulStyle(Val(N))
+
+unfused_broadcast() = error(
+    "IRON: elementwise functions of NPUArrays run on the NPU only fused into a \
+    matrix product: write the product inside the broadcast expression, under \
+    `@fuse`. To compute on the host, copy the arrays there with `Array`"
+)
+Base.copy(::Broadcast.Broadcasted{<:NPUArrayStyle}) = unfused_broadcast()
+Base.copyto!(::AbstractArray, ::Broadcast.Broadcasted{NPUArrayStyle{0}}) = unfused_broadcast()
+function Base.copyto!(dest::AbstractArray, bc::Broadcast.Broadcasted{<:NPUArrayStyle})
+    # `dest .= x` is a copy.
+    (bc.f === identity && bc.args isa Tuple{AbstractArray}) || unfused_broadcast()
+    axes(dest) == axes(bc.args[1]) || throw(
+        DimensionMismatch("cannot copy an array with axes $(axes(bc.args[1])) to one with $(axes(dest))")
+    )
+    return copyto!(dest, bc.args[1])
+end
+
+# The leaves and nodes of a broadcast expression as the nodes of a `Fused` tree.
+# `product` and `arguments` collect the arrays the leaves stand for.
+function fuse_node(bc::Broadcast.Broadcasted, product::Ref, arguments::Vector{NPUArray})
+    f = bc.f
+    args = Any[fuse_node(arg, product, arguments) for arg in bc.args]
+    f === identity && length(args) == 1 && return only(args)
+    f isa Type && return Apply{Type{f}, Tuple{args...}}
+    Base.issingletontype(typeof(f)) || error(
+        "IRON: $f captures values, which a core program cannot receive; broadcast a \
+        named function, and pass what it needs as arguments"
+    )
+    return Apply{typeof(f), Tuple{args...}}
+end
+function fuse_node(p::MatMul, product::Ref, arguments::Vector{NPUArray})
+    isassigned(product) && error(
+        "IRON: an elementwise function can be fused into one matrix product, and \
+        this expression has two; compute one of them outside the expression"
+    )
+    product[] = p
+    return Product
+end
+function fuse_node(x::NPUArray, product::Ref, arguments::Vector{NPUArray})
+    (ndims(x) == 1 || (ndims(x) == 2 && size(x, 2) == 1)) || error(
+        "IRON: the arrays broadcast with a matrix product are vectors along its rows \
+        (one element per row, such as a bias); got an array of size $(size(x))"
+    )
+    i = findfirst(y -> y === x, arguments)
+    i === nothing && (push!(arguments, x); i = length(arguments))
+    return Argument{i}
+end
+fuse_node(x::Number, product::Ref, arguments::Vector{NPUArray}) =
+    isbits(x) ? Literal{x} : error("IRON: cannot fuse the number $x of type $(typeof(x))")
+fuse_node(x::Base.RefValue, product::Ref, arguments::Vector{NPUArray}) =
+    fuse_node(x[], product, arguments)
+fuse_node(x, product::Ref, arguments::Vector{NPUArray}) = error(
+    "IRON: cannot fuse a $(typeof(x)) into a matrix product; its operands are the \
+    product, NPUArray vectors along its rows, and numbers"
+)
+
+"""
+    fuse(bc::Broadcasted) -> (fused, product, arguments)
+
+Split a broadcast expression over a [`MatMul`](@ref) into the [`Fused`](@ref)
+function of its elements (or `nothing` if the expression is the product itself),
+the product, and the function's vector arguments.
+"""
+function fuse(bc::Broadcast.Broadcasted)
+    product = Ref{MatMul}()
+    arguments = NPUArray[]
+    tree = fuse_node(bc, product, arguments)
+    isassigned(product) || error("IRON: this broadcast expression has no matrix product in it")
+    M = size(product[], 1)
+    T = eltype(product[].a)
+    for x in arguments
+        (length(x) == M && eltype(x) === T) || error(
+            "IRON: a vector broadcast with this matrix product needs $M elements of \
+            $T, one per row of the product and of its operands' type; got \
+            $(length(x)) of $(eltype(x))"
+        )
+    end
+    tree === Product && return nothing, product[], arguments
+    node_type(tree, eltype(product[]), T) <: Vec || error(
+        "IRON: this broadcast expression does not depend on the matrix product in it"
+    )
+    return Fused{tree, length(arguments)}(), product[], arguments
+end
+
+function Base.copy(bc::Broadcast.Broadcasted{MatMulStyle})
+    O = Broadcast.combine_eltypes(bc.f, bc.args)
+    isconcretetype(O) || error(
+        "IRON: the element type of this broadcast expression is not concrete ($O); \
+        its functions must be type-stable on the element types involved"
+    )
+    # The launch writes every element, so the buffer need not be cleared.
+    return copyto!(_npu_empty(O, size(bc)), bc)
+end
+
+function Base.copyto!(dest::NPUArray, bc::Broadcast.Broadcasted{MatMulStyle})
+    fused, product, arguments = fuse(bc)
+    return fused_matmul!(dest, fused, product, arguments)
+end
+
+function Base.copyto!(dest::AbstractArray, bc::Broadcast.Broadcasted{MatMulStyle})
+    axes(dest) == axes(bc) || throw(
+        DimensionMismatch("destination axes $(axes(dest)) do not match those of the product, $(axes(bc))")
+    )
+    return copyto!(dest, copy(bc))
+end

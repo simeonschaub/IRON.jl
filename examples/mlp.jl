@@ -1,0 +1,122 @@
+# A multilayer perceptron on the NPU, written as ordinary Julia on `NPUArray`s:
+# two hidden layers with ReLU and a softmax over the outputs, for a batch of inputs
+# held as the columns of a matrix.
+#
+# `@fuse` makes each layer one pass over the array: the cores that compute `W * x`
+# add the bias, apply the ReLU and round to `BFloat16` before they send a tile of
+# the result. It also makes the three layers one launch of one design, in which the
+# cores run the layers as stages and the hidden activations go from one stage to
+# the next through their buffers. The softmax is computed on the host, from the
+# logits the last stage leaves there.
+#
+# Weights, biases and activations are `BFloat16`; the cores accumulate in
+# `Float32`, in which the logits are returned.
+#
+#     julia --project=examples examples/mlp.jl            # show what `@fuse` makes of a layer
+#     IRON_RUN=1 julia --project=examples examples/mlp.jl # run, check and time it
+
+using IRON
+using IRON: softmax
+using BFloat16s: BFloat16
+using LinearAlgebra: BLAS
+using Random, Printf
+
+relu(x) = max(x, zero(x))
+
+@fuse function mlp(x, W1, b1, W2, b2, W3, b3)
+    h1 = BFloat16.(relu.(W1 * x .+ b1))
+    h2 = BFloat16.(relu.(W2 * h1 .+ b2))
+    return softmax(W3 * h2 .+ b3; dims = 1)
+end
+
+# The same network on the host, with the NPU's number formats: `Float32` products
+# and sums of the `BFloat16` parameters, activations rounded to `BFloat16`. Any
+# array type works here, as `@fuse` only changes what products of `NPUArray`s do.
+function mlp_host(x, W1, b1, W2, b2, W3, b3)
+    layer(W, h, b) = Float32.(W) * Float32.(h) .+ Float32.(b)
+    h1 = BFloat16.(relu.(layer(W1, x, b1)))
+    h2 = BFloat16.(relu.(layer(W2, h1, b2)))
+    logits = layer(W3, h2, b3)
+    p = exp.(logits .- maximum(logits; dims = 1))
+    return p ./ sum(p; dims = 1)
+end
+
+# The network in `Float32` throughout, as a CPU would run it.
+function mlp_float32!(h1, h2, p, x, W1, b1, W2, b2, W3, b3)
+    mul!(h1, W1, x)
+    h1 .= relu.(h1 .+ b1)
+    mul!(h2, W2, h1)
+    h2 .= relu.(h2 .+ b2)
+    mul!(p, W3, h2)
+    p .+= b3
+    p .= exp.(p .- maximum(p; dims = 1))
+    p ./= sum(p; dims = 1)
+    return p
+end
+
+function parameters(sizes)
+    params = Matrix{BFloat16}[]
+    for (inputs, outputs) in zip(sizes[1:(end - 1)], sizes[2:end])
+        push!(params, BFloat16.(randn(Float32, outputs, inputs) .* sqrt(2.0f0 / inputs)))
+        push!(params, BFloat16.(0.1f0 .* randn(Float32, outputs, 1)))
+    end
+    return params
+end
+
+# The minimum and median time of `launches` calls of `f`, in ms, after `warmup`
+# seconds of calling it: the driver raises the NPU's clock under load.
+function time_ms(f; launches = 20, warmup = 2.0)
+    start = time()
+    while time() - start < warmup
+        f()
+    end
+    times = sort!([1.0e3 * @elapsed(f()) for _ in 1:launches])
+    return first(times), times[(launches + 1) ÷ 2]
+end
+
+# The NPU computes what `mlp_host` does, except that it rounds a `Float32` sum
+# differently in the last bit now and then; through three layers that moves a
+# probability by up to a few thousandths.
+const TOLERANCE = 1.0e-2
+
+function run_case(sizes, batch)
+    params = parameters(sizes)
+    x = BFloat16.(randn(Float32, sizes[1], batch))
+    expected = mlp_host(x, params...)
+
+    # Biases are vectors on the NPU, one element per row of the product.
+    on_npu = [size(p, 2) == 1 ? NPUArray(vec(p)) : NPUArray(p) for p in params]
+    npu_x = NPUArray(x)
+    compile_s = @elapsed p = mlp(npu_x, on_npu...)
+    difference = maximum(abs, p .- expected)
+    agree = count(argmax(p; dims = 1) .== argmax(expected; dims = 1))
+    difference <= TOLERANCE || error(
+        "MLP $(join(sizes, '-')), batch $batch: the NPU's probabilities differ from \
+        the host's by up to $difference, more than $TOLERANCE"
+    )
+
+    npu = time_ms(() -> mlp(npu_x, on_npu...))
+    floats = [Float32.(p) for p in params]
+    xf = Float32.(x)
+    buffers = [zeros(Float32, n, batch) for n in sizes[2:end]]
+    cpu = time_ms(() -> mlp_float32!(buffers..., xf, floats...))
+    @printf(
+        "MLP %-18s batch %5d   max |p - p_host| %.1e, classes agree %d/%d   first call %5.1f s   NPU %7.3f ms (median %7.3f)   CPU Float32, %d threads %7.3f ms (median %7.3f)\n",
+        join(sizes, '-'), batch, difference, agree, batch, compile_s, npu..., BLAS.get_num_threads(), cpu...,
+    )
+    return nothing
+end
+
+if get(ENV, "IRON_RUN", "0") == "1"
+    Random.seed!(1)
+    BLAS.set_num_threads(min(8, Threads.nthreads(), BLAS.get_num_threads()))
+    for batch in (1024, 4096)
+        run_case((784, 512, 512, 10), batch)
+    end
+    # Sizes that are not whole tiles are padded: these layers run on copies.
+    run_case((784, 300, 100, 10), 1000)
+    run_case((784, 4096, 4096, 10), 1024)
+else
+    println("@fuse h = BFloat16.(relu.(W * x .+ b)) evaluates:\n")
+    println(Base.remove_linenums!(@macroexpand @fuse h = BFloat16.(relu.(W * x .+ b))))
+end

@@ -163,6 +163,17 @@ function core_op(ctx, tile::IR.Value, body::IR.Region; stack_size::Integer = 102
     )
 end
 
+# `aie.buffer`: a named buffer in the memory of `tile`, which its core addresses
+# directly.
+function buffer_op(ctx, tile::IR.Value, sym_name::AbstractString, memref_type::IR.Type)
+    return create_op(
+        "aie.buffer", loc(ctx);
+        operands = IR.Value[tile],
+        results = [memref_type],
+        properties = ["sym_name" => IR.Attribute(String(sym_name); context = ctx)],
+    )
+end
+
 # `aie.objectfifo.acquire`: take one object from one end of a FIFO. The op returns
 # one memref per object acquired.
 function objectfifo_acquire_op(
@@ -250,6 +261,14 @@ function dma_bd_op(
     end
     return create_op("aie.dma_bd", loc(ctx); operands = IR.Value[buffer], properties = props)
 end
+
+# `aie.next_bd`: ends a buffer descriptor's block and names the one that follows it
+# in the chain.
+next_bd_op(ctx, dest::IR.Block) = IR.create_operation_common(
+    "aie.next_bd", loc(ctx);
+    results = IR.Type[], operands = IR.Value[], successors = IR.Block[dest],
+    result_inference = false,
+)
 
 for (jl_name, op_name) in (
         (:dma_start_task_op, "aiex.dma_start_task"),

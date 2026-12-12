@@ -135,6 +135,38 @@ take the window.
 """
 @intrinsic vwindow(a::Vec{N, T}, b::Vec{N, T}, r::Int)::Vec{N, T} where {N, T}
 
+for op in (:vand, :vor, :vxor, :vshl, :vlshr)
+    @eval @intrinsic $op(a::Vec{N, T}, b::Vec{N, T})::Vec{N, T} where {N, T <: Integer}
+end
+
+"""
+    vlt(a, b) -> Vec{N,Bool}
+    veq(a, b) -> Vec{N,Bool}
+
+Lane-wise `a < b` and `a == b`, as a mask for [`vselect`](@ref).
+"""
+function vlt end
+for op in (:vlt, :veq)
+    @eval @intrinsic $op(a::Vec{N, T}, b::Vec{N, T})::Vec{N, Bool} where {N, T}
+end
+
+"""
+    vselect(mask, a, b) -> Vec
+
+Lane-wise `mask ? a : b`.
+"""
+@intrinsic vselect(mask::Vec{N, Bool}, a::Vec{N, T}, b::Vec{N, T})::Vec{N, T} where {N, T}
+
+"""
+    vreinterpret(Vec{N,T}, v::Vec{M,S}) -> Vec{N,T}
+
+The bits of `v` as `N` lanes of `T`. The two vectors must have the same size in
+bits: the same number of lanes of equally wide elements, or, say, 32 lanes of 16
+bits for 16 lanes of 32, lane `i` of `v` then being lanes `2i - 1` (its low half)
+and `2i` of the result.
+"""
+@intrinsic vreinterpret(::Type{Vec{N, T}}, v::Vec{M, S})::Vec{N, T} where {N, T, M, S}
+
 """
     vfma(a, b, c) -> Vec
 
@@ -181,12 +213,19 @@ Base.:-(a::Vec{N, T}, b::Vec{N, T}) where {N, T} = vsub(a, b)
 Base.:*(a::Vec{N, T}, b::Vec{N, T}) where {N, T} = vmul(a, b)
 Base.:/(a::Vec{N, T}, b::Vec{N, T}) where {N, T} = vdiv(a, b)
 Base.max(a::Vec{N, T}, b::Vec{N, T}) where {N, T} = vmax(a, b)
+Base.:&(a::Vec{N, T}, b::Vec{N, T}) where {N, T} = vand(a, b)
+Base.:|(a::Vec{N, T}, b::Vec{N, T}) where {N, T} = vor(a, b)
+Base.xor(a::Vec{N, T}, b::Vec{N, T}) where {N, T} = vxor(a, b)
+Base.:<<(a::Vec{N, T}, n::Integer) where {N, T} = vshl(a, Vec{N, T}(n))
+Base.:>>>(a::Vec{N, T}, n::Integer) where {N, T} = vlshr(a, Vec{N, T}(n))
 Base.min(a::Vec{N, T}, b::Vec{N, T}) where {N, T} = vmin(a, b)
 Base.muladd(a::Vec{N, T}, b::Vec{N, T}, c::Vec{N, T}) where {N, T} = vfma(a, b, c)
 Base.fma(a::Vec{N, T}, b::Vec{N, T}, c::Vec{N, T}) where {N, T} = vfma(a, b, c)
 Base.sum(v::Vec{N, T}) where {N, T} = vreduce_add(v)
 Base.zero(::Type{Vec{N, T}}) where {N, T} = vbroadcast(Vec{N, T}, zero(T))
 Base.one(::Type{Vec{N, T}}) where {N, T} = vbroadcast(Vec{N, T}, one(T))
+Base.zero(::Vec{N, T}) where {N, T} = zero(Vec{N, T})
+Base.one(::Vec{N, T}) where {N, T} = one(Vec{N, T})
 Base.zero(::Type{Mat{R, C, T}}) where {R, C, T} = vbroadcast(Mat{R, C, T}, zero(T))
 Base.muladd(a::Mat, b::Mat, acc::Mat) = vmatmul(a, b, acc)
 Base.transpose(a::Mat) = vtranspose(a)
@@ -204,3 +243,49 @@ Vec{N, T}(x::Number) where {N, T} = vbroadcast(Vec{N, T}, convert(T, x))
 Convert `v` lane-wise to `T`.
 """
 Vec{N, T}(v::Vec{N, S}) where {N, T, S} = vconvert(Vec{N, T}, v)
+
+# Operands of different element types, or a vector and a number, are brought to
+# their common element type first, as scalars are: a number is splatted and a
+# narrower vector is widened.
+for op in (:+, :-, :max, :min)
+    @eval begin
+        @inline function Base.$op(a::Vec{N, T}, b::Vec{N, S}) where {N, T, S}
+            V = Vec{N, promote_type(T, S)}
+            return $op(V(a), V(b))
+        end
+        @inline function Base.$op(a::Vec{N, T}, b::Number) where {N, T}
+            V = Vec{N, promote_type(T, typeof(b))}
+            return $op(V(a), V(b))
+        end
+        @inline function Base.$op(a::Number, b::Vec{N, T}) where {N, T}
+            V = Vec{N, promote_type(typeof(a), T)}
+            return $op(V(a), V(b))
+        end
+    end
+end
+
+# The vector unit holds `Float32` lanes in its accumulator registers, which can be
+# added and subtracted but not compared. Their maximum and minimum are taken on
+# the bit patterns instead, with integer `max` and `min`, which is what the unit is
+# fast at. Read as an integer, a positive float keeps its order and a negative one
+# is negative, so `max(bits, 0)` is the positive part of a float (zero for a
+# negative one), and the same of the negated float is the magnitude of its negative
+# part. Of two floats, the larger is the larger positive part if there is one, and
+# otherwise the smaller negative magnitude, negated: one of the two is zero, so
+# their difference, which is exact, is the result. Two departures from IEEE: a NaN
+# is treated by its bit pattern like any other value rather than propagated, and
+# a subnormal number comes out as zero, as it does from the unit's other
+# arithmetic.
+@inline function float_parts(x::Vec{N, Float32}) where {N}
+    nothing_below = zero(Vec{N, Int32})
+    positive = max(vreinterpret(Vec{N, Int32}, x), nothing_below)
+    negative = max(vreinterpret(Vec{N, Int32}, zero(x) - x), nothing_below)
+    return positive, negative
+end
+for (op, other) in ((:max, :min), (:min, :max))
+    @eval @inline function Base.$op(a::Vec{N, Float32}, b::Vec{N, Float32}) where {N}
+        pa, na = float_parts(a)
+        pb, nb = float_parts(b)
+        return vreinterpret(Vec{N, Float32}, $op(pa, pb)) - vreinterpret(Vec{N, Float32}, $other(na, nb))
+    end
+end

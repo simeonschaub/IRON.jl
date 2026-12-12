@@ -1,0 +1,478 @@
+# Matrix products of `NPUArray`s of any size: choosing the tiles and the part of
+# the array for each product, padding what does not fit them, running the products
+# of one `@fuse` expression as one launch, and keeping the compiled design for the
+# next launch of the same kind.
+
+"""
+    MatMulOp
+
+One product to compute: `c = fused(a * b, arguments...)`, or `c = a * b` when
+`fused` is `nothing`.
+"""
+struct MatMulOp
+    fused::Union{Nothing, Fused}
+    c::NPUArray
+    a::NPUArray
+    b::NPUArray
+    arguments::Vector{NPUArray}
+end
+
+Base.size(op::MatMulOp) = (size(op.a, 1), size(op.a, 2), size(op.b, 2))
+operand_type(op::MatMulOp) = eltype(op.a)
+
+# --- layout -----------------------------------------------------------------------
+
+# The tile sizes a core can work with: `m` in whole vectors, `k` and `n` in what
+# the kernel's blocks and the DMA's 32-bit words allow, all within a core's memory.
+tile_choices(::Type{BFloat16}) = (m = 16:16:64, k = 64:64, n = 1:64)
+tile_choices(::Type{Int8}) = (m = 16:16:128, k = 8:8:64, n = 32:32:64)
+tile_choices(::Type{T}) where {T} = (acctype(T); error("IRON: no tile sizes for $T"))
+
+# How the rows of a product are spread over the array: `bands` passes over `cols`
+# columns of cores, each taking `tilerows` rows. The time a product takes goes with
+# the rows the busiest core computes, `bands * tilerows`; the choice makes that
+# smallest, then pads least, then uses the tallest tile.
+function row_layout(M::Integer, tilerows)
+    (_, (m, cols)) = minimum(
+        begin
+            padded = cld(M, cols * m) * cols * m
+            (padded ÷ cols, padded, -m) => (m, cols)
+        end for m in tilerows, cols in 1:8
+    )
+    return (bands = cld(M, cols * m), cols = cols, tilerows = m)
+end
+
+# The same for the columns: `rows` rows of cores each take `n` columns at a time.
+# A band of A is resent for every `rows * n` columns of B, at most 256 times.
+function column_layout(N::Integer, choices)
+    candidates = [
+        begin
+            padded = cld(N, rows * n) * rows * n
+            (padded ÷ rows, padded, -n) => (n, rows, padded)
+        end for n in choices, rows in 1:4 if cld(N, rows * n) <= 256
+    ]
+    isempty(candidates) && error(
+        "IRON: a product can have at most $(256 * 4 * last(choices)) columns, got $N; \
+        multiply in several parts"
+    )
+    # Columns that need no padding are worth more than the last row of cores: a
+    # padded matrix is copied on every launch.
+    exact = filter(((cost, (n, rows, padded)),) -> padded == N && rows >= 2, candidates)
+    (_, (n, rows, padded)) = minimum(isempty(exact) ? candidates : exact)
+    return (n = n, rows = rows, N = padded)
+end
+
+# The length along K the design is given: for `BFloat16` at least one tile and
+# even, as the DMAs move whole 32-bit words; for `Int8` whole tiles, of the largest
+# size that pads least.
+inner_layout(::Type{BFloat16}, K::Integer) = (k = 64, K = max(K + isodd(K), 64))
+function inner_layout(::Type{Int8}, K::Integer)
+    (_, (k, padded)) = minimum((cld(K, k) * k, -k) => (k, cld(K, k) * k) for k in tile_choices(Int8).k)
+    return (k = k, K = padded)
+end
+
+"""
+    MatMulLayout
+
+How the products of one launch are laid out on the array: the tiles `m x k`,
+`k x n` and `m x n` and the `rows` rows of cores they share, the [`MatMulStage`](@ref)
+of each product, and for each product the sizes its buffers are padded to.
+"""
+struct MatMulLayout
+    m::Int
+    k::Int
+    n::Int
+    rows::Int
+    stages::Vector{MatMulStage}
+end
+
+# An array of the launch that the design does not read or write where it is: the
+# plan keeps a `padded` stand-in, in which block `i` of `blockrows` rows of the
+# array sits at row `(i - 1) * stride + 1`.
+struct Staged
+    index::Int
+    padded::NPUArray
+    blockrows::Int
+    stride::Int
+end
+
+"""
+    MatMulPlan
+
+A compiled launch of one or more matrix products, each with an elementwise function
+fused in or not, for operands and results of given sizes and element types: the
+callable that `*`, [`mul!`](@ref) and [`@fuse`](@ref) end up in. Plans are made by
+[`matmul_plan`](@ref), which keeps them.
+
+    plan(ops)
+
+runs the launch on the arrays of `ops`, a vector of [`MatMulOp`](@ref) of the kind
+the plan was made for.
+
+A matrix that the layout can use where it is, is. Any other is copied to or from a
+zero-padded buffer of the plan's own on every call, as the vector arguments of
+fused functions always are. A plan is not safe to call from two tasks at once.
+"""
+struct MatMulPlan
+    layout::MatMulLayout
+    compiled::CompiledProgram
+    # Stand-ins for operands, by position among the launch's arrays (the A, B and C
+    # of the ops in order of first appearance).
+    inputs::Vector{Staged}
+    # The vector arguments of op `i`'s function are gathered in `arguments[i]`,
+    # argument `q` in column `q`.
+    arguments::Vector{Union{Nothing, Staged}}
+    outputs::Vector{Staged}
+end
+
+# The distinct operands and results of `ops` in order of first appearance, and for
+# each op the positions of its A, B and C among them.
+function launch_arrays(ops::AbstractVector{MatMulOp})
+    arrays = NPUArray[]
+    function position(x)
+        i = findfirst(y -> y === x, arrays)
+        i === nothing || return i
+        push!(arrays, x)
+        return length(arrays)
+    end
+    uses = [(position(op.a), position(op.b), position(op.c)) for op in ops]
+    return arrays, uses
+end
+
+# The layout of a launch of `ops` and how each array is used in it, or `nothing`
+# if the ops cannot share a launch. `stage` is what is needed to make the plan:
+# for every op, the sizes of padded stand-ins for A, B and C (`nothing` where the
+# array is used directly).
+function launch_layout(ops::AbstractVector{MatMulOp})
+    T = operand_type(first(ops))
+    all(op -> operand_type(op) === T, ops) || return nothing
+    (T === BFloat16 || length(ops) == 1) || return nothing
+    N = size(first(ops))[3]
+    all(op -> size(op)[3] == N, ops) || return nothing
+    choices = tile_choices(T)
+    S = acctype(T)
+    columns = column_layout(N, choices.n)
+    OC = any(op -> eltype(op.c) === T, ops) ? T : S
+    # A result of the accumulation type that shares the FIFOs with narrower ones
+    # takes two of their elements each, so half as many rows fit a tile.
+    rowlayouts = map(ops) do op
+        O = eltype(op.c)
+        (O === OC || O === S) || error(
+            "IRON: a product of $T matrices is stored as $S, or as $T by a fused \
+            conversion; got a destination of $O"
+        )
+        limit = O === OC ? last(choices.m) : last(choices.m) ÷ 2
+        row_layout(size(op)[1], filter(<=(limit), choices.m))
+    end
+    m = maximum(zip(ops, rowlayouts)) do (op, l)
+        l.tilerows * sizeof(eltype(op.c)) ÷ sizeof(OC)
+    end
+    # Such a result is stored two elements of the tile at a time, in vectors of
+    # 32, which a column of the tile must be a whole number of.
+    any(op -> eltype(op.c) !== OC, ops) && (m = cld(m, 32) * 32)
+    inner = [inner_layout(T, size(op)[2]) for op in ops]
+    k = first(inner).k
+    all(i -> i.k == k, inner) || return nothing
+
+    _, uses = launch_arrays(ops)
+    stages = MatMulStage[]
+    padded = []
+    for (op, l, i, (ia, ib, ic)) in zip(ops, rowlayouts, inner, uses)
+        M, K, _ = size(op)
+        O = eltype(op.c)
+        mc = m * sizeof(OC) ÷ sizeof(O)
+        # Whole tiles of the design, in blocks that may overlap, let A and the
+        # result be used where they are, on fewer columns of the array if need be.
+        inplace = T === BFloat16 && mc == m && M >= m && iseven(M - m)
+        if inplace
+            blocks = cld(M, m)
+            bands = cld(blocks, 8)
+            l = (bands = bands, cols = cld(blocks, bands), tilerows = m)
+        end
+        blocks = l.bands * l.cols
+        inplace = inplace || (blocks * m == M && l.tilerows == m)
+        rows = inplace ? M : blocks * m
+        direct_a = i.K == K && inplace
+        direct_b = i.K == K && columns.N == N
+        direct_c = columns.N == N && (mc == m ? inplace : blocks * mc == M && l.tilerows == mc)
+        push!(
+            padded, (
+                a = direct_a ? nothing : (rows, i.K), b = direct_b ? nothing : (i.K, columns.N),
+                c = direct_c ? nothing : (rows * mc ÷ m, columns.N),
+                # How the rows of a padded A or result are laid out: in blocks of
+                # `blockrows` rows of the array, `m` (or `mc`) rows apart.
+                blockrows = inplace ? M : l.tilerows, mc = mc,
+            )
+        )
+        push!(
+            stages, MatMulStage(;
+                M = rows, l.bands, l.cols, l.tilerows, i.K, columns.N, fused = op.fused, out = O,
+                a = ia, b = ib, c = ic,
+            )
+        )
+    end
+    # A stand-in is filled before the launch and read after it, and has the
+    # padding of one use. So an array with one is used once in the launch, and a
+    # function's arguments, which are always gathered before the launch, are not
+    # results of it.
+    used = Int[]
+    replaced = Int[]
+    for (p, (ia, ib, ic)) in zip(padded, uses)
+        append!(used, (ia, ib, ic))
+        p.a === nothing || push!(replaced, ia)
+        p.b === nothing || push!(replaced, ib)
+        p.c === nothing || push!(replaced, ic)
+    end
+    shared = any(i -> count(==(i), used) > 1, replaced) || any(
+        any(x -> x === op.c, later.arguments)
+            for (p, op) in enumerate(ops) for later in ops[(p + 1):end]
+    )
+    if shared
+        length(ops) == 1 && error(
+            "IRON: a matrix that is both operands of a product must be whole tiles, \
+            and this $(size(first(ops).a)) one needs padding; multiply a copy of it"
+        )
+        return nothing
+    end
+    return MatMulLayout(m, k, columns.n, columns.rows, stages), padded
+end
+
+const MATMUL_PLANS = Dict{Any, MatMulPlan}()
+const MATMUL_PLANS_LOCK = ReentrantLock()
+
+# What identifies a launch: the kind of every op and how the arrays connect them.
+function launch_key(ops::AbstractVector{MatMulOp})
+    _, uses = launch_arrays(ops)
+    return [
+        (op.fused, eltype(op.a), eltype(op.c), size(op), use, length(op.arguments))
+            for (op, use) in zip(ops, uses)
+    ]
+end
+
+"""
+    matmul_plan(ops) -> MatMulPlan
+
+The plan for a launch of the products `ops` (a vector of [`MatMulOp`](@ref)). What
+identifies it is the kind of each product (its fused function, sizes and element
+types) and which arrays the products share, not the arrays themselves. It is
+compiled the first time it is asked for in a session and returned from then on;
+the compiled design itself is also kept on disk (see [`compile`](@ref)).
+"""
+function matmul_plan(ops::AbstractVector{MatMulOp})
+    return lock(MATMUL_PLANS_LOCK) do
+        get!(() -> make_plan(ops), MATMUL_PLANS, launch_key(ops))
+    end
+end
+
+function make_plan(ops::AbstractVector{MatMulOp})
+    found = launch_layout(ops)
+    found === nothing && error("IRON: these $(length(ops)) products cannot share a launch")
+    layout, padded = found
+    T = operand_type(first(ops))
+    arrays, uses = launch_arrays(ops)
+    # The launch's buffers: the arrays used directly keep their positions, and
+    # every stand-in takes the place of its array or is added at the end.
+    inputs, outputs = Staged[], Staged[]
+    arguments = Union{Nothing, Staged}[]
+    stages = MatMulStage[]
+    extra = length(arrays)
+    for (op, stage, p, (ia, ib, ic)) in zip(ops, layout.stages, padded, uses)
+        if p.a !== nothing
+            push!(inputs, Staged(ia, NPUArray{T}(undef, p.a), p.blockrows, layout.m))
+        end
+        if p.b !== nothing
+            push!(inputs, Staged(ib, NPUArray{T}(undef, p.b), size(op.b, 1), size(op.b, 1)))
+        end
+        if p.c !== nothing
+            push!(outputs, Staged(ic, NPUArray{eltype(op.c)}(undef, p.c), p.blockrows, p.mc))
+        end
+        e = 0
+        if isempty(op.arguments)
+            push!(arguments, nothing)
+        else
+            # Laid out like a padded A, whether A itself is padded or not.
+            gathered = NPUArray{T}(undef, stage.M, layout.k)
+            push!(arguments, Staged(0, gathered, p.blockrows, layout.m))
+            e = (extra += 1)
+        end
+        push!(
+            stages, MatMulStage(;
+                stage.M, stage.bands, stage.cols, stage.tilerows, stage.K, stage.N,
+                stage.fused, stage.out, stage.a, stage.b, stage.c, arguments = e,
+            )
+        )
+    end
+    program = if T === BFloat16
+        matmul_program(T, stages; layout.m, layout.k, layout.n, layout.rows)
+    else
+        s = only(stages)
+        matmul_program(
+            T, s.M, s.K, s.N;
+            layout.m, layout.k, layout.n, layout.rows, s.cols,
+        )
+    end
+    return MatMulPlan(
+        MatMulLayout(layout.m, layout.k, layout.n, layout.rows, stages), compile(program),
+        inputs, arguments, outputs,
+    )
+end
+
+# Copy the rows of `x` to (or, with `back`, from) `padded`, where block `i` of
+# `s.blockrows` rows of `x` sits at row `(i - 1) * s.stride + 1`. The padding in
+# between stays as it is: zero.
+function copy_blocks!(padded::AbstractArray, x::AbstractArray, s::Staged, back::Bool)
+    rows = size(x, 1)
+    columns = axes(x)[2:end]
+    for (i, first) in enumerate(1:s.blockrows:rows)
+        block = first:min(first + s.blockrows - 1, rows)
+        there = view(padded, (i - 1) * s.stride .+ (1:length(block)), columns...)
+        here = view(x, block, columns...)
+        back ? copyto!(here, there) : copyto!(there, here)
+    end
+    return nothing
+end
+
+function stage_in!(s::Staged, x::NPUArray)
+    _bo_sync_from_device(x.bo)
+    copy_blocks!(s.padded.data, x.data, s, false)
+    _bo_sync_to_device(s.padded.bo)
+    return nothing
+end
+
+function stage_out!(x::NPUArray, s::Staged)
+    _bo_sync_from_device(s.padded.bo)
+    copy_blocks!(s.padded.data, x.data, s, true)
+    _bo_sync_to_device(x.bo)
+    return nothing
+end
+
+function (plan::MatMulPlan)(ops::AbstractVector{MatMulOp})
+    arrays, uses = launch_arrays(ops)
+    buffers = Vector{NPUArray}(arrays)
+    for s in plan.inputs
+        stage_in!(s, arrays[s.index])
+        buffers[s.index] = s.padded
+    end
+    for s in plan.outputs
+        buffers[s.index] = s.padded
+    end
+    for (op, gathered) in zip(ops, plan.arguments)
+        gathered === nothing && continue
+        for (q, x) in enumerate(op.arguments)
+            _bo_sync_from_device(x.bo)
+            copy_blocks!(view(gathered.padded.data, :, q), x.data, gathered, false)
+        end
+        _bo_sync_to_device(gathered.padded.bo)
+        push!(buffers, gathered.padded)
+    end
+    run!(plan.compiled, buffers...; sync = false)
+    for s in plan.outputs
+        stage_out!(arrays[s.index], s)
+    end
+    return nothing
+end
+
+# --- launches ---------------------------------------------------------------------
+
+# The products of the `@fuse` expression being evaluated by this task, which run
+# as one launch when the expression ends or the host needs one of their arrays.
+const PENDING_KEY = :IRON_pending_products
+
+pending() = get(task_local_storage(), PENDING_KEY, nothing)::Union{Nothing, Vector{MatMulOp}}
+
+"""
+    flush!()
+
+Run the matrix products that the current [`@fuse`](@ref) expression has collected
+so far. Everything that reads or writes an [`NPUArray`](@ref) on the host calls
+this first, so the products are only ever late, never out of order.
+
+Consecutive products run as one launch where they can share a design: products of
+`BFloat16` matrices with the same number of columns, of which none takes a padded
+copy of another's result. Others run as launches of their own, in order.
+"""
+function flush!()
+    queue = pending()
+    (queue === nothing || isempty(queue)) && return nothing
+    # Emptied first: running a launch reads arrays, which flushes.
+    ops = copy(queue)
+    empty!(queue)
+    launch = MatMulOp[]
+    while !isempty(ops)
+        op = popfirst!(ops)
+        if !isempty(launch) && launch_layout([launch; op]) === nothing
+            matmul_plan(launch)(launch)
+            empty!(launch)
+        end
+        push!(launch, op)
+    end
+    matmul_plan(launch)(launch)
+    return nothing
+end
+
+"""
+    fusing(f)
+
+Call `f()` with the matrix products it computes collected into as few launches as
+possible; this is what [`@fuse`](@ref) wraps its expression in. The products have
+run when `fusing` returns.
+"""
+function fusing(f)
+    pending() === nothing || return f()
+    storage = task_local_storage()
+    storage[PENDING_KEY] = MatMulOp[]
+    try
+        result = f()
+        flush!()
+        return result
+    finally
+        delete!(storage, PENDING_KEY)
+    end
+end
+
+# Compute `fused` of the product `p` and `arguments` into `c`: now, or with the
+# other products of the `@fuse` expression being evaluated. Without a function, a
+# `c` of another element type than the product's is a conversion, which is a fused
+# function too.
+function fused_matmul!(c::NPUArray, fused, p::MatMul{S, T}, arguments) where {S, T}
+    size(c) == size(p) || throw(
+        DimensionMismatch("the product has dimensions $(size(p)) but its destination has $(size(c))")
+    )
+    (c === p.a || c === p.b || any(x -> x === c, arguments)) && error(
+        "IRON: the destination of a matrix product cannot be one of its operands"
+    )
+    fused === nothing && eltype(c) !== S && (fused = Fused{Product, 0}())
+    (fused === nothing || T === BFloat16) || error(
+        "IRON: a fused function is available for BFloat16 products, not for $T"
+    )
+    op = MatMulOp(fused, c, p.a, p.b, collect(NPUArray, arguments))
+    ops = pending()
+    if ops === nothing
+        matmul_plan([op])([op])
+    else
+        push!(ops, op)
+    end
+    return c
+end
+
+"""
+    softmax(x; dims=1) -> Array
+
+The softmax of `x` along `dims`, `exp.(x) ./ sum(exp.(x); dims)`, computed on the
+host in the element type of `x` and returned as a host array. `x` is an
+[`NPUArray`](@ref) or a [`MatMul`](@ref).
+
+The cores have no exponential and no division, and the logits of a classifier are
+small next to the layers that produce them, so this is the step of a network to
+leave to the host: the last layer's product and bias are computed on the NPU,
+fused, and `softmax` reads the result where it is.
+"""
+function softmax(x::NPUArray{T}; dims::Integer = 1) where {T <: AbstractFloat}
+    flush!()
+    _bo_sync_from_device(x.bo)
+    y = x.data .- maximum(x.data; dims)
+    y .= exp.(y)
+    y ./= sum(y; dims)
+    return y
+end
+softmax(p::MatMul; dims::Integer = 1) = softmax(copy(p); dims)

@@ -158,11 +158,25 @@ for (f, float_op, int_op) in (
     @eval function emit_intrinsic!(kc::KernelContext, block::IR.Block, jblock, inst, ::typeof($f), ops)
         builder = eltype(inst[:type]) <: AbstractFloat ? $float_op : $int_op
         a, b = (lookup!(kc, block, o) for o in ops)
-        return push_result!(
-            block, builder(a, b; result = mlir_type(kc.ctx, inst[:type]), location = loc(kc.ctx))
-        )
+        result = mlir_type(kc.ctx, inst[:type])
+        if builder === arith.subf && is_widened(b)
+            # The toolchain subtracts in the wrong order when the subtrahend is a
+            # widening conversion: `a - extf(b)` comes out as `extf(b) - a`. Adding
+            # zero to it first makes it a value like any other; a positive zero,
+            # which the compiler may not fold away (it turns -0.0 into 0.0).
+            zeros = push_result!(
+                block, vector.broadcast(
+                    lookup!(kc, block, zero(eltype(inst[:type]))); vector = result, location = loc(kc.ctx),
+                ),
+            )
+            b = push_result!(block, arith.addf(b, zeros; result, location = loc(kc.ctx)))
+        end
+        return push_result!(block, builder(a, b; result, location = loc(kc.ctx)))
     end
 end
+
+# Whether `value` is the result of an `arith.extf`.
+is_widened(value::IR.Value) = IR.is_op_res(value) && IR.name(IR.op_owner(value)) == "arith.extf"
 
 # `aievec.shift` concatenates its operands and shifts by a byte count. It is emitted
 # directly: the equivalent `vector.shuffle` lowers to one extract and one insert
@@ -181,6 +195,57 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, jblock, inst, ::typ
             results = IR.Type[mlir_type(kc.ctx, V)],
         ),
     )
+end
+
+for (f, op) in (
+        (:vand, :(arith.andi)), (:vor, :(arith.ori)), (:vxor, :(arith.xori)),
+        (:vshl, :(arith.shli)), (:vlshr, :(arith.shrui)),
+    )
+    @eval function emit_intrinsic!(kc::KernelContext, block::IR.Block, jblock, inst, ::typeof($f), ops)
+        a, b = (lookup!(kc, block, o) for o in ops)
+        return push_result!(
+            block, $op(a, b; result = mlir_type(kc.ctx, inst[:type]), location = loc(kc.ctx))
+        )
+    end
+end
+
+# arith.cmpi predicates: 0 eq, 2 slt, 6 ult. arith.cmpf: 1 oeq, 4 olt.
+for (f, signed, unsigned, float) in ((:vlt, 2, 6, 4), (:veq, 0, 0, 1))
+    @eval function emit_intrinsic!(kc::KernelContext, block::IR.Block, jblock, inst, ::typeof($f), ops)
+        T = eltype(argtype(jblock, ops[1]))
+        a, b = (lookup!(kc, block, o) for o in ops)
+        builder, predicate = T <: AbstractFloat ? (arith.cmpf, $float) :
+            T <: Unsigned ? (arith.cmpi, $unsigned) : (arith.cmpi, $signed)
+        return push_result!(
+            block,
+            builder(
+                a, b; result = mlir_type(kc.ctx, inst[:type]),
+                predicate = IR.Attribute(predicate, IR.Type(Int64; context = kc.ctx)),
+                location = loc(kc.ctx),
+            ),
+        )
+    end
+end
+
+function emit_intrinsic!(kc::KernelContext, block::IR.Block, jblock, inst, ::typeof(vselect), ops)
+    mask, a, b = (lookup!(kc, block, o) for o in ops)
+    return push_result!(
+        block, arith.select(mask, a, b; result = mlir_type(kc.ctx, inst[:type]), location = loc(kc.ctx))
+    )
+end
+
+function emit_intrinsic!(kc::KernelContext, block::IR.Block, jblock, inst, ::typeof(vreinterpret), ops)
+    from, to = argtype(jblock, ops[2]), inst[:type]
+    lanes(from) * bitwidth(eltype(from)) == lanes(to) * bitwidth(eltype(to)) ||
+        error("IRON: vreinterpret needs vectors of equal size in bits, got $from and $to")
+    source = lookup!(kc, block, ops[2])
+    out = mlir_type(kc.ctx, to)
+    IR.type(source) == out && return source
+    # `arith.bitcast` is lane by lane; regrouping the bits into other lanes is
+    # `vector.bitcast`.
+    lanes(from) == lanes(to) ||
+        return push_result!(block, vector.bitcast(source; result = out, location = loc(kc.ctx)))
+    return push_result!(block, arith.bitcast(source; out, location = loc(kc.ctx)))
 end
 
 function emit_intrinsic!(kc::KernelContext, block::IR.Block, jblock, inst, ::typeof(vfma), ops)

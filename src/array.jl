@@ -72,6 +72,7 @@ Base.IndexStyle(::Type{<:NPUArray}) = IndexLinear()
 function Base.getindex(a::NPUArray, i::Int)
     @boundscheck checkbounds(a, i)
     GPUArraysCore.assertscalar("getindex")
+    flush!()
     _bo_sync_from_device(a.bo)
     return @inbounds a.data[i]
 end
@@ -79,6 +80,7 @@ end
 function Base.setindex!(a::NPUArray{T}, v, i::Int) where {T}
     @boundscheck checkbounds(a, i)
     GPUArraysCore.assertscalar("setindex!")
+    flush!()
     @inbounds a.data[i] = convert(T, v)
     _bo_sync_to_device(a.bo)
     return a
@@ -97,6 +99,7 @@ Base.similar(::Type{<:NPUArray{T}}, dims::Dims) where {T} = NPUArray{T}(undef, d
 Copy an NPU-resident buffer back to a host `Array`.
 """
 function Base.Array(a::NPUArray)
+    flush!()
     _bo_sync_from_device(a.bo)
     return copy(a.data)
 end
@@ -105,6 +108,7 @@ Base.collect(a::NPUArray) = Array(a)
 # Whole-buffer copies between a host array and an NPU one, with the sync each
 # direction needs and no intermediate array.
 function Base.copyto!(dst::Array, src::NPUArray)
+    flush!()
     _bo_sync_from_device(src.bo)
     copyto!(dst, src.data)
     return dst
@@ -112,6 +116,7 @@ end
 Base.copyto!(dst::AbstractArray, src::NPUArray) = copyto!(dst, Array(src))
 
 function Base.copyto!(dst::NPUArray, src::Array)
+    flush!()
     copyto!(dst.data, src)
     _bo_sync_to_device(dst.bo)
     return dst

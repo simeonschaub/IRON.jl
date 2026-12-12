@@ -722,4 +722,5 @@ end
     end
 
     include("dataflow.jl")
+    include("linalg.jl")
 end
