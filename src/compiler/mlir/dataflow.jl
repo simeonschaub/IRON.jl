@@ -364,12 +364,21 @@ Base.fill!(rt::Runtime, ep::Endpoint, arg::Integer; kwargs...) = fill!(nothing, 
 
 Start streaming `endpoint` out to host buffer `arg` (a 1-based index into the
 sequence arguments). `pattern` selects where the stream is written, as for
-[`fill!`](@ref). With `wait = true` the transfer can be blocked on with
-[`await!`](@ref), and is awaited at the end of the sequence if it has not been,
-which is what makes the result visible to the host.
+[`fill!`](@ref).
+
+Every drain is awaited: the launch completes when its sequence does, and only an
+awaited drain is known to have written its buffer by then. The transfer can be
+blocked on with [`await!`](@ref), and is awaited at the end of the sequence if it
+has not been. It cannot be released with [`free!`](@ref), and `wait = false` is
+an error.
 """
-drain!(pattern, rt::Runtime, ep::Endpoint, arg::Integer; repeat::Integer = 1, wait::Bool = true) =
-    transfer!(rt, pattern, ep, arg, repeat, wait)
+function drain!(pattern, rt::Runtime, ep::Endpoint, arg::Integer; repeat::Integer = 1, wait::Bool = true)
+    wait || error(
+        "IRON: a drain from \"$(ep.fifo.name)\" must be awaited, or the launch can \
+        complete before its data reaches the host; `wait = false` is not supported"
+    )
+    return transfer!(rt, pattern, ep, arg, repeat, wait)
+end
 drain!(rt::Runtime, ep::Endpoint, arg::Integer; kwargs...) = drain!(nothing, rt, ep, arg; kwargs...)
 
 """
@@ -389,9 +398,17 @@ end
 
 Release the buffer descriptor of `transfer` for later transfers without blocking on
 it. The sequence must already know the transfer has completed, for example because
-it awaited an output that depends on it.
+it awaited an output that depends on it. Only a [`fill!`](@ref) can be freed; a
+[`drain!`](@ref) is awaited.
 """
-free!(rt::Runtime, t::Transfer) = (push!(rt.sequence, Free(t)); rt)
+function free!(rt::Runtime, t::Transfer)
+    t.endpoint.port === Consume && error(
+        "IRON: a drain from \"$(t.endpoint.fifo.name)\" is awaited, not freed: \
+        nothing else tells the sequence that its data has reached the host"
+    )
+    push!(rt.sequence, Free(t))
+    return rt
+end
 
 """
     Program(device, runtime, argtypes; name="main")
@@ -675,9 +692,9 @@ function emit_runtime_sequence!(ctx::IR.Context, p::Program)
         end
     end
 
-    # Await the outstanding tasks that asked for it, then release the ones that did
-    # not: awaiting a task also frees it, so freeing it again would be a double
-    # free.
+    # Await the outstanding tasks that asked for it, every drain among them, then
+    # release the ones that did not: awaiting a task also frees it, so freeing it
+    # again would be a double free.
     for t in outstanding
         t.wait && push!(body, dma_await_task_op(ctx, tasks[t]))
     end

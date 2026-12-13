@@ -440,6 +440,10 @@ end
     t = fill!(rt, producer(f), 1)
     @test_throws "wait = true" await!(rt, t)
     @test_throws "between 1 and 256" fill!(rt, producer(f), 1; repeat = 300)
+    # A drain the sequence does not await could still be writing when the launch
+    # completes.
+    @test_throws "must be awaited" drain!(rt, consumer(g), 2; wait = false)
+    @test_throws "is awaited, not freed" free!(rt, drain!(rt, consumer(g), 2))
     other = Runtime()
     start!(other, Worker(copy16, [consumer(f), producer(g)]))
     fill!(other, producer(f), 1); drain!(other, consumer(g), 2)
