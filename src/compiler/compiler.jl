@@ -461,6 +461,9 @@ function emit_block!(kc::KernelContext, block::IR.Block, jblock)
                 "IRON: cannot construct a $(CC.widenconst(inst[:type])) in a kernel (a \
                 closure that captures variables is constructed unless it is inlined)"
             )
+        elseif Meta.isexpr(stmt, :code_coverage_effect)
+            # Inserted when Julia runs with code coverage; a core does not count lines.
+            continue
         elseif stmt === nothing ||
                 stmt isa Union{GlobalRef, IRStructurizer.SSAValue, Core.Argument, IRStructurizer.BlockArgument}
             # A value on its own: a global read that inference could not fold (one
