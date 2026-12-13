@@ -49,13 +49,16 @@ functions broadcast over a product run in the cores that compute it, and several
 products run as one launch, which is how a network is written:
 
 ```julia
-relu(x) = max(x, zero(x))
+using NNlib: relu, softmax
 
 @fuse function mlp(x, W1, b1, W2, b2)
     h = BFloat16.(relu.(W1 * x .+ b1))
-    return IRON.softmax(W2 * h .+ b2; dims = 1)
+    return softmax(W2 * h .+ b2; dims = 1)
 end
 ```
+
+NNlib's `softmax` and `relu` fuse into products with IRON's extension for NNlib,
+which `using NNlib` loads.
 """
 module IRON
 

@@ -23,12 +23,10 @@
 #     IRON_RUN=1 julia --project=examples examples/mlp.jl # run, check and time it
 
 using IRON
-using IRON: softmax
+using NNlib: relu, softmax
 using BFloat16s: BFloat16
 using LinearAlgebra: BLAS
 using Random, Printf
-
-relu(x) = max(x, zero(x))
 
 @fuse function mlp(x, W1, b1, W2, b2, W3, b3)
     h1 = BFloat16.(relu.(W1 * x .+ b1))

@@ -7,6 +7,8 @@ using IRON: MatMulOp, MatMulStage, Product, Argument, Literal, Scalar, Apply, la
     fuse_products, launch_layout, row_layout, column_layout, inner_layout,
     inner_layouts, is_staged, narrowing, pack_arguments!, fuse, node_type
 
+import NNlib
+
 host_array(::Type{T}, dims...) where {T} = NPUArray{T, length(dims)}(nothing, zeros(T, dims...))
 
 relu(x) = max(x, zero(x))
@@ -415,7 +417,8 @@ end
 end
 
 @testset "softmax in the cores" begin
-    using IRON: softmax, Columnwise, Unevaluated, ColumnReduction, column_nodes,
+    using NNlib: softmax
+    using IRON: Columnwise, Unevaluated, ColumnReduction, column_nodes,
         reduces_columns, fused_call, unevaluated_call, unevaluated
 
     # What `@fuse` makes of a call with an expression over a product: the
@@ -526,7 +529,8 @@ end
 end
 
 @testset "functions of columns longer than a tile" begin
-    using IRON: softmax, Columnwise, ColumnPass, ColumnStage, MatMul, unevaluated, split_columns,
+    using NNlib: softmax
+    using IRON: Columnwise, ColumnPass, ColumnStage, MatMul, unevaluated, split_columns,
         element_nodes, column_reductions, stage_code, access_pattern, positions
 
     # The function as two: of the elements, which the product's cores apply,
@@ -1009,9 +1013,31 @@ end
     W = host_array(BFloat16, 64, 512)
     biases = [host_array(BFloat16, 64) for _ in 1:24]
     many = layer(host_array(BFloat16, 64, 1024), W, h, p -> bc(BFloat16, bc(+, p, biases...)))
-    soft = layer(host_array(Float32, 64, 1024), W, h, p -> IRON.softmax(IRON.Unevaluated(bc(+, p, biases[1]))).broadcast)
+    soft = layer(host_array(Float32, 64, 1024), W, h, p -> NNlib.softmax(IRON.Unevaluated(bc(+, p, biases[1]))).broadcast)
     @test launch_layout([many]) !== nothing && launch_layout([soft]) !== nothing
     @test launch_layout([soft, many]) === nothing
     layout = first(launch_layout([soft]))
     @test IRON.staged_core(BFloat16, [layout.stages; first(launch_layout([many])).stages]; layout.m, layout.k, layout.n).used > IRON.CORE_MEMORY
+end
+
+@testset "NNlib's functions fuse" begin
+    using NNlib: softmax
+    A, B = host_array(BFloat16, 64, 128), host_array(BFloat16, 128, 256)
+    bias = host_array(BFloat16, 64)
+    lazy(f, args...) = Broadcast.broadcasted(f, args...)
+    # `relu` of a vector is the larger of it and zero, which the cores have.
+    fused, _, _ = fuse(lazy(NNlib.relu, lazy(+, MatMul(A, B), bias)))
+    @test fused === Fused{Apply{typeof(NNlib.relu), Tuple{Apply{typeof(+), Tuple{Product, Argument{1}}}}}, 1}()
+    @test node_type(typeof(fused).parameters[1], Float32, BFloat16) === Vec{16, Float32}
+    W8, x8 = host_array(Int8, 64, 128), host_array(Int8, 128, 256)
+    @test node_type(Apply{typeof(NNlib.relu), Tuple{Product}}, Int32, Int8) === Vec{16, Int32}
+    # `softmax` of a product not yet computed is the cores' expression, and
+    # `@fuse` hands it the product.
+    @test IRON.fuses(softmax)
+    @test softmax(IRON.unevaluated.(MatMul(A, B) .+ bias)) isa IRON.Unevaluated{Float32}
+    @test !isdefined(IRON, :softmax)
+    # On host arrays nothing changes.
+    a, b, e = rand(Float32, 4, 3), rand(Float32, 3, 5), rand(Float32, 4)
+    @test (@fuse NNlib.relu.(a * b .- e)) == NNlib.relu.(a * b .- e)
+    @test (@fuse softmax(a * b .+ e; dims = 1)) == softmax(a * b .+ e; dims = 1)
 end

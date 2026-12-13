@@ -366,7 +366,7 @@ to each tile of the product before sending it. It applies to an expression, an
 assignment or a whole function definition:
 
 ```julia
-relu(x) = max(x, zero(x))
+using NNlib: relu
 
 @fuse C .= relu.(A * B .+ bias)              # one launch, one pass over the array
 @fuse H = BFloat16.(relu.(A * B .+ bias))    # narrowed in the cores: half the data comes back
@@ -376,7 +376,8 @@ The functions are ordinary Julia functions, compiled like any kernel and called
 with 16-lane `Vec`s, so they must be generic (`max(x, zero(x))`, not a method for
 `Real`) and use what the vector unit has or what is built from that: `+`, `-`,
 `max`, `min`, conversion between `Float32` and `BFloat16`, and for `Float32`
-`*`, `/`, `inv` and `exp`. Their other operands are numbers and `NPUArray`
+`*`, `/`, `inv` and `exp`. NNlib's `relu` and `softmax` fuse too: IRON has an
+extension for NNlib, which `using NNlib` loads. Their other operands are numbers and `NPUArray`
 vectors with one element per row of the product, such as a bias. A product outside
 a broadcast, and any product without `@fuse`, is computed on its own; broadcasting
 over `NPUArray`s without a product is an error rather than a loop on the host.
@@ -388,7 +389,7 @@ more than it may seem: putting another design on the array takes about 2 ms, lon
 than most of these products take. So a network is a function:
 
 ```julia
-using IRON: softmax
+using NNlib: relu, softmax
 
 @fuse function mlp(x, W1, b1, W2, b2, W3, b3)   # a batch is the columns of x
     h1 = BFloat16.(relu.(W1 * x .+ b1))
@@ -404,7 +405,7 @@ arrays, whichever is first. The softmax is part of the last layer: `p` is an
 `NPUArray` of probabilities that the cores computed. The same function works on
 host arrays, where `@fuse` changes nothing.
 
-`IRON.softmax` is a function of whole columns, not of elements. `@fuse` hands a
+`softmax` is a function of whole columns, not of elements. `@fuse` hands a
 function that is called with a product, or with a broadcast expression over one,
 that expression before it is computed, if the function has a method for it;
 `softmax`, and `sum` and `maximum` with `dims = 1`, do. What they need the cores

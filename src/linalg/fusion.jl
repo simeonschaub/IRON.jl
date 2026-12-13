@@ -908,10 +908,10 @@ into an array that exists. Allocating takes about as long as launching for the
 megabyte it moves, so a function that is called again and again is better given
 its arrays, made once with `similar`:
 
+      using NNlib: relu, softmax
+
       h1 = similar(MatMul(W1, x), BFloat16)     # the size of W1 * x
       @fuse h1 .= BFloat16.(relu.(W1 * x .+ b1))
-
-      relu(x) = max(x, zero(x))
 
       @fuse function mlp(x, W1, b1, W2, b2, W3, b3)
           h1 = BFloat16.(relu.(W1 * x .+ b1))
@@ -939,8 +939,9 @@ that are products of other things than `NPUArray`s are left as they are.
 A function that is called with a product or a broadcast expression over one,
 `f(A * B .+ bias)`, gets the expression before it is computed if it has a method
 for that ([`fuses`](@ref)), and its value like any function otherwise. Three do:
-[`softmax`](@ref), and `sum` and `maximum` with `dims = 1`, whose result is
-broadcast with the expression again. They are functions of whole columns of a
+NNlib's `softmax` with IRON's extension for NNlib loaded (`using NNlib`, see
+[`column_softmax`](@ref)), and `sum` and `maximum` with `dims = 1`, whose result
+is broadcast with the expression again. They are functions of whole columns of a
 product of `BFloat16` matrices:
 
       @fuse p .= softmax(W * h .+ b; dims = 1)
@@ -1033,7 +1034,7 @@ end
 
 A broadcast expression over a matrix product, not yet computed: what
 [`@fuse`](@ref) passes to a function that can be fused with it, such as
-[`softmax`](@ref), and what such a function returns. `copy` computes it, and so
+NNlib's `softmax` (see [`column_softmax`](@ref)), and what such a function returns. `copy` computes it, and so
 does storing it with `.=`.
 """
 struct Unevaluated{T, B <: Broadcast.Broadcasted} <: AbstractMatrix{T}

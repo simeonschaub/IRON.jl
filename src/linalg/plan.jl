@@ -729,17 +729,18 @@ const SOFTMAX_ERROR = 2.0e-5
 const SOFTMAX_FLOOR = -64.0f0
 
 """
-    softmax(x; dims = 1)
+    column_softmax(x) -> Unevaluated
 
-The softmax of `x` along `dims`: `exp.(x .- m) ./ sum(exp.(x .- m); dims)` with
-`m = maximum(x; dims)`, each slice positive and adding up to one.
-
-Under [`@fuse`](@ref), with `dims = 1` and `x` written as a product of `BFloat16`
-[`NPUArray`](@ref)s or a broadcast expression over one,
+The softmax of the columns of `x`, a matrix product of `BFloat16` matrices or a
+broadcast expression over one that is not computed yet: `exp.(x .- m) ./
+sum(exp.(x .- m); dims = 1)` with `m = maximum(x; dims = 1)`, as an expression
+that the cores compute with the product. It is NNlib's `softmax(x; dims = 1)` of
+such an `x` with IRON's extension for NNlib loaded (`using NNlib`), so that under
+[`@fuse`](@ref)
 
     p = softmax(W * h .+ b; dims = 1)
 
-is computed by the cores as part of that product and `p` is an `NPUArray` of
+is computed by the cores as part of the product and `p` is an `NPUArray` of
 `Float32`: every probability is within a relative $(SOFTMAX_ERROR) of the exact
 softmax of the `Float32` values the cores have for `W * h .+ b`, down to
 probabilities of 1e-27; a smaller one comes out as that, never as zero.
@@ -753,27 +754,18 @@ than the buffer, the same three steps with the column going by in blocks once
 for each. The bound on a probability is the same; a column of 4096 rows was seen
 to add up to one within 5e-6.
 
-Of an array that exists the softmax is computed on the host, in the element type
-of `x`: an `Array` gives an `Array`, and an `NPUArray` is read and gives a new
-`NPUArray`.
+With the extension, the softmax along other `dims` of such an `x` is that of the
+computed array, and the softmax of an `NPUArray` is computed on the host and
+gives a new `NPUArray`.
 """
-function softmax(x::AbstractArray{<:AbstractFloat}; dims::Integer = 1)
-    y = x .- maximum(x; dims)
-    y .= exp.(y)
-    y ./= sum(y; dims)
-    return y
-end
-softmax(x::NPUArray{<:AbstractFloat}; dims::Integer = 1) = NPUArray(softmax(Array(x); dims))
-function softmax(x::Union{MatMul, Unevaluated}; dims::Integer = 1)
-    dims == 1 || return softmax(copy(x); dims)
+function column_softmax(x::Union{MatMul, Unevaluated})
     # Limited from below so that the products that follow stay clear of the
     # smallest `Float32`, where the cores' arithmetic loses its accuracy.
-    shifted = Broadcast.broadcasted(above_softmax_floor, Broadcast.broadcasted(-, x, maximum(x; dims)))
+    shifted = Broadcast.broadcasted(above_softmax_floor, Broadcast.broadcasted(-, x, maximum(x; dims = 1)))
     powers = Unevaluated(Broadcast.broadcasted(exp, shifted))
-    scale = Broadcast.broadcasted(inv, sum(powers; dims))
+    scale = Broadcast.broadcasted(inv, sum(powers; dims = 1))
     return Unevaluated(Broadcast.broadcasted(*, powers, scale))
 end
-fuses(::typeof(softmax)) = true
 
 # `x`, or the least exponent of a softmax if that is larger. A function rather
 # than `max` with a number, which would be taken at run time, and could not be
