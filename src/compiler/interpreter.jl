@@ -5,8 +5,9 @@
 # arithmetic and conversion in software -- unpacking to bits, renormalizing,
 # branching -- because a CPU has no FP8. Inferring a kernel against those methods
 # buries a single hardware conversion under a few hundred integer ops. An overlay
-# method table replaces just those methods with intrinsics the kernel compiler
-# knows how to emit, and leaves everything else alone.
+# method table replaces those methods with intrinsics the kernel compiler
+# knows how to emit. It also simplifies the last-element calculation of
+# integer step ranges.
 #
 # Nothing is needed for the standard formats: Julia lowers `Float16`, `Float32`,
 # `Float64` and `BFloat16` arithmetic to intrinsics already, since LLVM has all
@@ -66,4 +67,19 @@ struct IRONCacheToken end
 @static if !isdefined(CC, :InferenceCache)
     CC.lock_mi_inference(::IRONInterpreter, ::Core.MethodInstance) = nothing
     CC.unlock_mi_inference(::IRONInterpreter, ::Core.MethodInstance) = nothing
+end
+
+# If `stop - start` overflows, Base calls a helper that kernels cannot lower.
+# Both magnitudes fit in the corresponding unsigned type, even for a step of
+# `typemin(T)`. Interpret their bits as unsigned when taking the remainder.
+Base.Experimental.@overlay IRONMethodTable function Base.steprange_last(
+        start::T, step::T, stop::T
+    ) where {T <: Base.BitInteger}
+    z = zero(step)
+    step == z && throw(ArgumentError("step cannot be zero"))
+    stop == start && return stop
+    (step > z) != (stop > start) && return Base.steprange_last_empty(start, step, stop)
+    absdiff, absstep = stop > start ? (stop - start, step) : (start - stop, -step)
+    remain = Core.Intrinsics.urem_int(absdiff, absstep)
+    return stop > start ? stop - remain : stop + remain
 end

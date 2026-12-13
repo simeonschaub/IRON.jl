@@ -81,6 +81,22 @@ function int64_m_to_n!(a::Buf, b::Buf)
     return nothing
 end
 
+function int64_stepped!(a::Buf, b::Buf)
+    n = Int(a[1])
+    for i in 1:2:n
+        b[i] = a[i] + Int32(1)
+    end
+    return nothing
+end
+
+function int32_stepped!(a::Buf, b::Buf)
+    n = a[1]
+    for i in Int32(1):Int32(3):n
+        b[Int(i)] = a[Int(i)] + Int32(1)
+    end
+    return nothing
+end
+
 function to_top!(a::Buf, b::Buf)
     n = typemax(Int) - Int(a[1])
     for i in (typemax(Int) - 3):n
@@ -95,6 +111,123 @@ function to_top32!(a::Buf, b::Buf)
         b[Int(i - (typemax(Int32) - Int32(4)))] = Int32(1)
     end
     return nothing
+end
+
+# With a step of 3, the first loop can reach `typemax - 1` and the second
+# can reach `typemax`. In both cases the next increment would overflow.
+function stepped_to_top!(a::Buf, b::Buf)
+    n = typemax(Int) - Int(a[1])
+    count, sum = 0, 0
+    for i in (typemax(Int) - 10):3:n
+        count += 1
+        sum += typemax(Int) - i
+    end
+    b[1] = count % Int32
+    b[2] = sum % Int32
+    count, sum = 0, 0
+    for i in (typemax(Int) - 9):3:n
+        count += 1
+        sum += typemax(Int) - i
+    end
+    b[3] = count % Int32
+    b[4] = sum % Int32
+    return nothing
+end
+
+function stepped_to_top32!(a::Buf, b::Buf)
+    n = typemax(Int32) - a[1]
+    count, sum = Int32(0), Int32(0)
+    for i in (typemax(Int32) - Int32(10)):Int32(3):n
+        count += Int32(1)
+        sum += typemax(Int32) - i
+    end
+    b[1] = count
+    b[2] = sum
+    count, sum = Int32(0), Int32(0)
+    for i in (typemax(Int32) - Int32(9)):Int32(3):n
+        count += Int32(1)
+        sum += typemax(Int32) - i
+    end
+    b[3] = count
+    b[4] = sum
+    return nothing
+end
+
+# Count iterations and sum the offsets from the first element.
+@inline function walk(m, s, n)
+    count, dist = zero(m), zero(m)
+    for i in m:s:n
+        count += one(m)
+        dist += i - m
+    end
+    return count, dist
+end
+
+# Exercise runtime bounds near zero and both integer limits. The fifth
+# range gets its step from the tile shape, which is known at compile time.
+function stepped_from!(a::Buf, b::Buf)
+    x, y = a[1], a[2]
+    store!(b, 1, walk(Int(x), 3, Int(y)))
+    store!(b, 2, walk(typemin(Int) + Int(x), 3, typemin(Int) + Int(y)))
+    store!(b, 3, walk(typemax(Int) - Int(y), 3, typemax(Int) - Int(x)))
+    store!(b, 4, walk(-5, 2, Int(y)))
+    store!(b, 5, walk(1, length(typeof(a)) ÷ 256, Int(y)))
+    store!(b, 6, walk(x, Int32(3), y))
+    store!(b, 7, walk(typemin(Int32) + x, Int32(3), typemin(Int32) + y))
+    store!(b, 8, walk(typemax(Int32) - y, Int32(3), typemax(Int32) - x))
+    store!(b, 9, walk(Int32(-5), Int32(2), y))
+    return nothing
+end
+@inline function store!(b::Buf, k, (count, dist))
+    b[2k - 1] = count % Int32
+    b[2k] = dist % Int32
+    return nothing
+end
+
+# Here `stop - start` overflows. Store the distance from the nearest type
+# limit so it fits in the output tile. For a step of `typemin(Int)`, store
+# the low bits and sign of the last element separately.
+function stepped_last!(a::Buf, b::Buf)
+    x, y = a[1], a[2]
+    up = (typemin(Int) + Int(y)):3:(typemax(Int) - Int(x))
+    down = (typemax(Int) - Int(x)):-3:(typemin(Int) + Int(y))
+    b[1] = (typemax(Int) - last(up)) % Int32
+    b[2] = (last(down) - typemin(Int)) % Int32
+    up32 = (typemin(Int32) + y):Int32(3):(typemax(Int32) - x)
+    down32 = (typemax(Int32) - x):Int32(-3):(typemin(Int32) + y)
+    b[3] = typemax(Int32) - last(up32)
+    b[4] = last(down32) - typemin(Int32)
+    l = last((typemax(Int) - Int(x)):typemin(Int):(typemin(Int) + Int(y)))
+    b[5] = l % Int32
+    b[6] = Int32(l < 0)
+    b[7] = last((typemax(Int32) - x):typemin(Int32):(typemin(Int32) + y))
+    return nothing
+end
+
+# Invoke the overlay directly on the host so we can compare it with Base,
+# including the exception for a zero step.
+const STEPRANGE_LAST = only(
+    Base._methods_by_ftype(
+        Tuple{typeof(Base.steprange_last), Int, Int, Int}, IRON.IRONMethodTable, -1,
+        Base.get_world_counter(),
+    )
+).method
+overlay_steprange_last(a, s, b) = invoke(Base.steprange_last, STEPRANGE_LAST, a, s, b)
+function last_or_argumenterror(f, a, s, b)
+    try
+        return f(a, s, b)
+    catch e
+        iszero(s) && e isa ArgumentError || rethrow()
+        return ArgumentError
+    end
+end
+function steprange_last_mismatches(xs)
+    n = 0
+    for a in xs, s in xs, b in xs
+        last_or_argumenterror(overlay_steprange_last, a, s, b) ===
+            last_or_argumenterror(Base.steprange_last, a, s, b) || (n += 1)
+    end
+    return n
 end
 
 @testset "runtime while bounds" begin
@@ -159,6 +292,16 @@ end
         run_kernel(int64_m_to_n!, Tuple{Buf, Buf}, a, b)
         @test b == expected(a, m:n)
     end
+    for n in (-3, 0, 1, 2, 3, 4, 1000, 1023, 1024)
+        a = input(n)
+        b = zeros(Int32, 1024)
+        run_kernel(int64_stepped!, Tuple{Buf, Buf}, a, b)
+        @test b == expected(a, 1:2:n)
+        b = zeros(Int32, 1024)
+        run_kernel(int32_stepped!, Tuple{Buf, Buf}, a, b)
+        @test b == expected(a, 1:3:n)
+    end
+
     # The last element is `typemax - d`, so `d = 0` runs up to `typemax` itself.
     for d in (0, 1, 3, 4, 100)
         b = zeros(Int32, 1024)
@@ -167,5 +310,72 @@ end
         b = zeros(Int32, 1024)
         run_kernel(to_top32!, Tuple{Buf, Buf}, input(typemax(Int32) - Int32(d)), b)
         @test b == Int32[1 <= i <= 4 - d for i in 1:1024]
+    end
+    stats(top, n) = [
+        f(r) for r in ((top - 10):3:n, (top - 9):3:n)
+            for f in (length, r -> sum(top - i for i in r; init = 0))
+    ]
+    for d in (0, 1, 2, 3, 4, 9, 10, 100)
+        b = zeros(Int32, 1024)
+        run_kernel(stepped_to_top!, Tuple{Buf, Buf}, input(d), b)
+        @test b[1:4] == stats(typemax(Int), typemax(Int) - d)
+        b = zeros(Int32, 1024)
+        run_kernel(stepped_to_top32!, Tuple{Buf, Buf}, input(d), b)
+        @test b[1:4] == stats(typemax(Int32), typemax(Int32) - Int32(d))
+    end
+end
+
+@testset "stepped ranges from a computed or negative start" begin
+    for (x, y) in ((0, 0), (1, 0), (0, 1), (0, 2), (0, 3), (2, 9), (3, 9), (7, 100), (0, 1000))
+        b = zeros(Int32, 1024)
+        run_kernel(stepped_from!, Tuple{Buf, Buf}, Int32[x; y; 3:1024], b)
+        x32, y32 = Int32(x), Int32(y)
+        walks = (
+            walk(x, 3, y),
+            walk(typemin(Int) + x, 3, typemin(Int) + y),
+            walk(typemax(Int) - y, 3, typemax(Int) - x),
+            walk(-5, 2, y),
+            walk(1, 4, y),
+            walk(x32, Int32(3), y32),
+            walk(typemin(Int32) + x32, Int32(3), typemin(Int32) + y32),
+            walk(typemax(Int32) - y32, Int32(3), typemax(Int32) - x32),
+            walk(Int32(-5), Int32(2), y32),
+        )
+        @test b[1:18] == [w[i] % Int32 for w in walks for i in 1:2]
+    end
+end
+
+@testset "the last element of a stepped range" begin
+    for (x, y) in ((0, 0), (1, 0), (0, 2), (5, 7), (1000, 3))
+        b = zeros(Int32, 1024)
+        run_kernel(stepped_last!, Tuple{Buf, Buf}, Int32[x; y; 3:1024], b)
+        up = (typemin(Int) + y):3:(typemax(Int) - x)
+        down = (typemax(Int) - x):-3:(typemin(Int) + y)
+        up32 = (typemin(Int32) + Int32(y)):Int32(3):(typemax(Int32) - Int32(x))
+        down32 = (typemax(Int32) - Int32(x)):Int32(-3):(typemin(Int32) + Int32(y))
+        l = last((typemax(Int) - x):typemin(Int):(typemin(Int) + y))
+        @test b[1:7] == [
+            typemax(Int) - last(up), last(down) - typemin(Int),
+            typemax(Int32) - last(up32), last(down32) - typemin(Int32),
+            l % Int32, l < 0,
+            last((typemax(Int32) - Int32(x)):typemin(Int32):(typemin(Int32) + Int32(y))),
+        ]
+    end
+end
+
+# `invoke` accepts a Method starting in Julia 1.12.
+VERSION >= v"1.12" && @testset "steprange_last agrees with Base" begin
+    # Check every 8-bit triple and sample wider types near zero and both limits.
+    for T in (Int8, UInt8)
+        @test steprange_last_mismatches(typemin(T):typemax(T)) == 0
+    end
+    for T in (Int16, Int32, Int64, Int128, UInt16, UInt32, UInt64, UInt128)
+        xs = unique(
+            T[
+                typemin(T) .+ (0:3); typemax(T) .- (0:3); (-3:3) .% T;
+                typemax(T) .÷ (2:9); typemin(T) .÷ (2:9); typemax(T) .÷ (2:9) .+ one(T);
+            ]
+        )
+        @test steprange_last_mismatches(xs) == 0
     end
 end

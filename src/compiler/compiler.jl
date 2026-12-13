@@ -56,6 +56,7 @@ const ARITH_OPS = Dict{Any, Tuple{Any, Union{Nothing, Int}}}(
     Base.sdiv_int => (arith.divsi, nothing),
     Base.srem_int => (arith.remsi, nothing),
     Base.checked_srem_int => (arith.remsi, nothing),
+    Base.urem_int => (arith.remui, nothing),
     Base.and_int => (arith.andi, nothing),
     Base.or_int => (arith.ori, nothing),
     Base.xor_int => (arith.xori, nothing),

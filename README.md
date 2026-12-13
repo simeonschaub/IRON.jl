@@ -89,6 +89,7 @@ Kernels support `for` loops over integer ranges, `while` loops, `if`/`else` and
 integer and floating-point arithmetic on tile elements (see `ARITH_OPS` in
 `src/compiler/compiler.jl`).
 Range bounds can come from tile elements at run time.
+For stepped ranges, use a positive step known at compile time.
 Kernels must return `nothing` and communicate through the tiles they write.
 IRON rejects unsupported operations during compilation.
 
