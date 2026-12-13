@@ -253,6 +253,20 @@ function to_bf16!(a::Tile{Int32, Tuple{16}}, b::Tile{Int32, Tuple{16}}, c::Tile{
     return nothing
 end
 
+function to_bf16_unsigned!(a::Tile{UInt32, Tuple{16}}, b::Tile{UInt32, Tuple{16}}, c::Tile{BFloat16, Tuple{16}})
+    for i in 1:16
+        c[i] = BFloat16(a[i])
+    end
+    return nothing
+end
+
+function from_bf16_unsigned!(a::Tile{UInt32, Tuple{16}}, b::Tile{UInt32, Tuple{16}}, c::Tile{BFloat16, Tuple{16}})
+    for i in 1:16
+        b[i] = unsafe_trunc(UInt32, c[i])
+    end
+    return nothing
+end
+
 function add_one_program()
     of_in = ObjectFifo{Buf}("in")
     of_out = ObjectFifo{Buf}("out")
@@ -622,6 +636,14 @@ end
         @test_throws "cannot convert Int32 to BFloat16 on a core" generate_mlir(
             kernel_program(to_bf16!, V(Int32), V(Int32), V(BFloat16))
         )
+        @test_throws "cannot convert UInt32 to BFloat16 on a core" generate_mlir(
+            kernel_program(to_bf16_unsigned!, V(UInt32), V(UInt32), V(BFloat16))
+        )
+        # From bf16 to an unsigned integer: widened exactly, then converted.
+        unsigned = generate_mlir(kernel_program(from_bf16_unsigned!, V(UInt32), V(UInt32), V(BFloat16)))
+        @test occursin(r"arith\.extf .* : bf16 to f32", unsigned)
+        @test occursin(r"arith\.fptoui .* : f32 to i32", unsigned)
+        @test !occursin(r"arith\.fptoui .* : bf16", unsigned)
 
         # A kernel compiled for the host keeps `arith`.
         @test occursin(r"arith\.addf .* : f32", lower(matmul!, Tuple{S(Float32), S(Float32), S(Float32)}))

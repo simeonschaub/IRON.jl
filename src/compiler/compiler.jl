@@ -220,7 +220,7 @@ end
 
 const NARROW_FLOATS = (Float16, Core.BFloat16)
 const FLOAT_ARITH = (Base.add_float, Base.sub_float, Base.mul_float, Base.div_float)
-const FLOAT_CONVERSIONS = (Base.fpext, Base.fptrunc, Base.sitofp, Base.fptosi)
+const FLOAT_CONVERSIONS = (Base.fpext, Base.fptrunc, Base.sitofp, Base.uitofp, Base.fptosi, Base.fptoui)
 
 """
     EXTERNAL_FUNCTIONS
@@ -282,9 +282,9 @@ function emit_core_float!(kc::KernelContext, block::IR.Block, jblock, inst, fn, 
     S = argtype(jblock, ops[2])
     x = lookup!(kc, block, ops[2])
     (fn === Base.fpext || fn === Base.fptrunc) && return convert_core_float!(kc, block, x, S, T)
-    if fn === Base.fptosi
+    if fn === Base.fptosi || fn === Base.fptoui
         x = convert_core_float!(kc, block, x, S, Float32)
-        return push_result!(block, arith.fptosi(x; out = mlir_type(kc.ctx, T), location = loc(kc.ctx)))
+        return push_result!(block, CONVERT_OPS[fn](x; out = mlir_type(kc.ctx, T), location = loc(kc.ctx)))
     end
     return error(
         "IRON: cannot convert $S to $T on a core: the core compiler's conversion does \
