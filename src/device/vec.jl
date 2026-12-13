@@ -464,7 +464,7 @@ end
 `op`, which is `+` or `max`, over all lanes of the vectors `v`, in every lane of
 the result: the sum or the largest of a column that is held in vectors, where it
 can be used with the column's elements without leaving the vector unit.
-[`sum`](@ref vreduce_add) and [`maximum`](@ref vreduce_max) of a `Vec` give the
+[`sum`](@ref vreduce_add) and [`maximum`](@ref vreduce_add) of a `Vec` give the
 same as a number.
 
 The lanes are combined by rotating the vector by half its length, a quarter and
