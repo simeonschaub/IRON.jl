@@ -1042,11 +1042,17 @@ Base.show(io::IO, ::MIME"text/plain", x::Union{Unevaluated, ColumnReduction}) = 
 The sums or the largest elements of the columns of `x`, a matrix product or a
 broadcast expression over one that is not computed yet, to broadcast with `x` in a
 fused expression: `x ./ sum(x; dims = 1)` is then computed by the cores, for a
-product of `BFloat16` matrices (see [`@fuse`](@ref)). With other `dims` this is
-the reduction of the computed `x`.
+product of `BFloat16` matrices (see [`@fuse`](@ref)). With other `dims`, `:`
+included, `x` is computed and read, and reduced on the host: the result is a
+number for `dims = :` and an `NPUArray` otherwise.
 """
-Base.sum(x::LazyMatrix; dims = :) = dims == 1 ? ColumnReduction(+, x) : sum(copy(x); dims)
-Base.maximum(x::LazyMatrix; dims = :) = dims == 1 ? ColumnReduction(max, x) : maximum(copy(x); dims)
+Base.sum(x::LazyMatrix; dims = :) = dims == 1 ? ColumnReduction(+, x) : host_reduction(sum, x, dims)
+Base.maximum(x::LazyMatrix; dims = :) = dims == 1 ? ColumnReduction(max, x) : host_reduction(maximum, x, dims)
+
+function host_reduction(f, x::LazyMatrix, dims)
+    reduced = f(Array(copy(x)); dims)
+    return reduced isa AbstractArray ? NPUArray(reduced) : reduced
+end
 
 """
     unevaluated(x)
