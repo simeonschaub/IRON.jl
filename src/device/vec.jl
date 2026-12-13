@@ -115,21 +115,17 @@ Widening bf16 to f32 is the case that matters: it is what makes an f32
 """
     vsrs(Vec{N,T}, v, shift) -> Vec{N,T}
 
-Shift the integer lanes of `v` right by `shift` bits, round to nearest with ties
-away from zero, and saturate to the narrower integer `T`, as one `aievec.srs`:
-the vector unit's way from an accumulator to a result. See
-[`shift_round_saturate`](@ref) for the same on a number.
+Shift the signed integer lanes of `v` right by `shift` bits, round to nearest
+with halves upwards (towards positive infinity), and saturate to the narrower
+integer `T`, as one `aievec.srs`: the vector unit's way from an accumulator to a
+result. See [`shift_round_saturate`](@ref) for the same on a number.
+
+How the vector unit rounds and whether it saturates are settings of the core, and
+a core whose program has a `vsrs` starts by making them these. They hold for
+everything the core rounds: its vector operations with `BFloat16` results round
+halves upwards as well, rather than to the nearest even value as in other cores.
 """
 @intrinsic vsrs(::Type{Vec{N, T}}, v::Vec{N, S}, shift::Int32)::Vec{N, T} where {N, T, S}
-
-"""
-    saturate!()
-
-Make the narrowing operations of this core's vector unit ([`vsrs`](@ref))
-saturate from here on: a core starts with them wrapping around. This sets the
-core's saturation control register.
-"""
-@intrinsic saturate!()::Nothing
 
 """
     vreduce_add(v) -> T

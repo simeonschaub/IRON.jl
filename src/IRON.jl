@@ -98,7 +98,7 @@ include("linalg/plan.jl")
 
 export Tile, Vec, Mat
 export vload, vstore!, vbroadcast, vconvert, vmatmul, vtranspose, vwindow
-export vlt, veq, vselect, vreinterpret, vsrs, saturate!
+export vlt, veq, vselect, vreinterpret, vsrs
 export AIEDevice, npu1, npu2
 export ObjectFifo, Endpoint, producer, consumer
 export Worker, acquire!, release!

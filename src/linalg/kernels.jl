@@ -361,8 +361,5 @@ staged_inplace_core(a, b, c, ev, stages::Tuple) = run_stages!(a, b, c, nothing, 
 
 @generated function run_stages!(a, b, c, acc, ev, ::Stages) where {Stages <: Tuple}
     code = Any[stage_code(S, acc === Nothing) for S in Stages.parameters]
-    # A stage that narrows integers needs the vector unit to saturate.
-    any(S -> S <: CoreStage && S.parameters[1] && S.parameters[7] === Int8, Stages.parameters) &&
-        pushfirst!(code, :(saturate!()))
     return Expr(:block, Expr(:meta, :inline), code..., :(return nothing))
 end

@@ -38,6 +38,11 @@ function narrows_unsigned!(a::Tile{UInt32, Tuple{64}}, o::Tile{UInt8, Tuple{64}}
     return nothing
 end
 
+function narrows!(a::Tile{Int32, Tuple{64}}, o::Tile{Int8, Tuple{64}})
+    vstore!(vsrs(Vec{64, Int8}, vload(Vec{64, Int32}, a, 1), Int32(2)), o, 1)
+    return nothing
+end
+
 function window_too_far!(a::Tile{Int32, Tuple{64}})
     V = Vec{16, Int32}
     vstore!(vwindow(vload(V, a, 1), vload(V, a, 17), 17), a, 33)
@@ -745,6 +750,8 @@ end
         @test_throws "narrows signed integers" lower(
             narrows_unsigned!, Tuple{Tile{UInt32, Tuple{64}}, Tile{UInt8, Tuple{64}}}
         )
+        # A kernel compiled on its own narrows without setting the core up.
+        @test occursin("aievec.srs", lower(narrows!, Tuple{Tile{Int32, Tuple{64}}, Tile{Int8, Tuple{64}}}))
         scalar = lower(unsigned_scalars!, Tuple{Tile{UInt32, Tuple{4}}, Tile{Float32, Tuple{4}}})
         @test occursin("arith.cmpi ult", scalar)
         @test occursin("arith.divui", scalar) && occursin("arith.remui", scalar)

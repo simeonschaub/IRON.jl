@@ -96,7 +96,8 @@ becomes an operand again.
 
 Broadcast as the outermost function of a fused expression over a product of
 `Int8` matrices, it is what the vector unit does to an accumulator in one
-instruction, and the result is stored as `T = Int8`:
+instruction ([`vsrs`](@ref)), with the same rounding, and the result is stored as
+`T = Int8`:
 
     @fuse h = shift_round_saturate.(Int8, relu.(W * x .+ bias), 7)
 """

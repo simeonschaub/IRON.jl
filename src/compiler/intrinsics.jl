@@ -141,6 +141,8 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, jblock, inst, ::typ
     (from <: Signed && to <: Signed) || error(
         "IRON: `vsrs` narrows signed integers, not $from to $to"
     )
+    narrows = CORE_NARROWS[]
+    narrows === nothing || (narrows[] = true)
     return push_result!(
         block,
         create_op(
@@ -151,14 +153,31 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, jblock, inst, ::typ
     )
 end
 
+# Whether the core being compiled narrows integers with `vsrs`, which the lowering
+# of `vsrs` sets while `emit_core_body!` compiles a core; `nothing` outside it.
+const CORE_NARROWS = Base.ScopedValues.ScopedValue{Union{Nothing, Base.RefValue{Bool}}}(nothing)
+
 # The intrinsic of the core compiler that writes a control register of the core.
 # Called by this name, it is the instruction itself.
 const SET_CONTROL_REGISTER = "llvm.aie2p.set.ctrl.reg"
-const SATURATION_REGISTER = Int32(0)
 
-function emit_intrinsic!(kc::KernelContext, block::IR.Block, jblock, inst, ::typeof(saturate!), ops)
-    operands = IR.Value[lookup!(kc, block, SATURATION_REGISTER), lookup!(kc, block, Int32(1))]
-    external_call!(kc, block, SET_CONTROL_REGISTER, operands, nothing)
+# The control registers of an AIE2P core that a `vsrs` depends on, and the values
+# that make it what `vsrs` is: saturating (`aiecc` 1.5.0 writes its saturation
+# setting to register 9, which is not this one), and rounding to nearest with
+# halves upwards, mode 9 (`positive_inf`), which is also what `aiecc` 1.5.0 sets
+# for a core with an `aievec.srs`.
+const NARROWING_REGISTERS = (
+    Int32(0) => Int32(1),   # crSat: saturate
+    Int32(1) => Int32(9),   # crRnd: to nearest, halves upwards
+)
+
+# Append to `block`, the body of a core, the writes of `NARROWING_REGISTERS`.
+function set_narrowing!(ctx::IR.Context, block::IR.Block)
+    i32 = IR.Type(Int32; context = ctx)
+    constant(x) = push_result!(block, arith.constant(; value = IR.Attribute(x, i32), location = loc(ctx)))
+    for (register, value) in NARROWING_REGISTERS
+        external_call!(ctx, block, SET_CONTROL_REGISTER, IR.Value[constant(register), constant(value)], nothing)
+    end
     return nothing
 end
 
