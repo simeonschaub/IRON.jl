@@ -190,7 +190,15 @@ end
 
 function emit_call!(kc::KernelContext, block::IR.Block, jblock, inst)
     resolved = IRStructurizer.resolve_call(jblock, inst)
-    resolved === nothing && return nothing
+    if resolved === nothing
+        stmt = inst[:stmt]
+        callee = stmt.args[stmt.head === :invoke ? 2 : 1]
+        error(
+            "IRON: cannot compile a call of a $(CC.widenconst(IRStructurizer.value_type(jblock, callee))): \
+            the function called must be known from its type, which a closure that \
+            captures variables and is not inlined is not"
+        )
+    end
     fn, ops = resolved
     ssa = IRStructurizer.SSAValue(inst[:ssa_idx])
 
@@ -201,7 +209,12 @@ function emit_call!(kc::KernelContext, block::IR.Block, jblock, inst)
     # A ForOp/IfOp result is a Julia tuple; `getfield(op, i)` selects one of the
     # MLIR op's results. `kc.values` holds the Operation for exactly this case.
     if fn === Core.getfield || fn === Base.getfield
-        source = kc.values[ops[1]]
+        source = get(kc.values, ops[1], nothing)
+        source isa IR.Operation || error(
+            "IRON: cannot compile reading a field of a \
+            $(CC.widenconst(IRStructurizer.value_type(jblock, ops[1]))); only the results \
+            of a loop or a branch are taken apart"
+        )
         kc.values[ssa] = IR.result(source, ops[2])
         return nothing
     end
@@ -307,12 +320,34 @@ function emit_block!(kc::KernelContext, block::IR.Block, jblock)
             emit_for!(kc, block, stmt, inst)
         elseif stmt isa IRStructurizer.IfOp
             emit_if!(kc, block, stmt, inst)
+        elseif stmt isa IRStructurizer.WhileOp
+            error(
+                "IRON: cannot compile a loop whose exit test is computed in the loop, \
+                such as a `while` loop; only loops with a trip count known on entry, \
+                such as `for` over a range, are supported"
+            )
+        elseif stmt isa IRStructurizer.LoopOp
+            error(
+                "IRON: cannot compile a loop that can exit early, through a `break` or \
+                a `return` inside it; only loops that run their whole range are supported"
+            )
+        elseif stmt isa IRStructurizer.TryOp
+            error("IRON: cannot compile `try` in a kernel")
         elseif IRStructurizer.iscall(inst)
             emit_call!(kc, block, jblock, inst)
-        elseif stmt isa GlobalRef
-            # A global read that inference could not fold: one that is not constant.
+        elseif Meta.isexpr(stmt, :new)
+            error(
+                "IRON: cannot construct a $(CC.widenconst(inst[:type])) in a kernel (a \
+                closure that captures variables is constructed unless it is inlined)"
+            )
+        elseif stmt === nothing ||
+                stmt isa Union{GlobalRef, IRStructurizer.SSAValue, Core.Argument, IRStructurizer.BlockArgument}
+            # A value on its own: a global read that inference could not fold (one
+            # that is not constant, which `lookup!` rejects) or a copy of another value.
             ssa = IRStructurizer.SSAValue(inst[:ssa_idx])
             haskey(kc.used, ssa) && (kc.values[ssa] = lookup!(kc, block, stmt))
+        else
+            error("IRON: cannot compile the statement `$stmt` in a kernel")
         end
     end
     return nothing

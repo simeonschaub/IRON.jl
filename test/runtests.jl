@@ -142,6 +142,41 @@ function calls_unknown(a::Buf, b::Buf)
     return nothing
 end
 
+# A closure that is not inlined, which has to be constructed in the kernel.
+function copies_through_closure(a::Buf, b::Buf)
+    f = @noinline i -> (b[i] = a[i])
+    for i in 1:1024
+        f(i)
+    end
+    return nothing
+end
+
+# Calls a tile, whose type does not identify one value and so not the function
+# called either.
+@noinline (t::Buf)(i::Int) = (t[i] = Int32(0); nothing)
+
+function calls_tile(a::Buf, b::Buf)
+    a(1)
+    return nothing
+end
+
+function breaks_early(a::Buf, b::Buf)
+    for i in 1:1024
+        a[i] == Int32(0) && break
+        b[i] = a[i]
+    end
+    return nothing
+end
+
+function copies_until_zero(a::Buf, b::Buf)
+    i = 1
+    while a[i] != Int32(0)
+        b[i] = a[i]
+        i += 1
+    end
+    return nothing
+end
+
 function add_one_program()
     of_in = ObjectFifo{Buf}("in")
     of_out = ObjectFifo{Buf}("out")
@@ -278,6 +313,14 @@ end
     @testset "unsupported kernels are rejected" begin
         @test_throws "must return nothing" lower(returns_value, Tuple{Buf})
         @test_throws "no lowering registered" lower(calls_unknown, Tuple{Buf, Buf})
+        @test_throws "cannot construct a var\"#copies_through_closure" lower(
+            copies_through_closure, Tuple{Buf, Buf}
+        )
+        @test_throws "cannot compile a call of a Tile{Int32, Tuple{1024}}" lower(
+            calls_tile, Tuple{Buf, Buf}
+        )
+        @test_throws "a loop that can exit early" lower(breaks_early, Tuple{Buf, Buf})
+        @test_throws "exit test is computed in the loop" lower(copies_until_zero, Tuple{Buf, Buf})
     end
 
     @testset "unsupported designs are rejected" begin
