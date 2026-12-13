@@ -367,6 +367,24 @@ end
             @test occursin("last 40 lines", message)
             @test occursin("\n61\n", message) && !occursin("\n60\n", message)
             @test IRON.run_tool(`true`, log) === nothing
+            # A program that cannot be started is named with its arguments, and
+            # neither the error nor what is shown as its cause has the
+            # environment. The command carries a dummy environment only.
+            unstartable(program) = setenv(`$program --flag`, "IRON_TEST_SECRET" => "hunter2")
+            noexec = joinpath(dir, "noexec")
+            touch(noexec)
+            for (program, why) in ((joinpath(dir, "missing"), "no such file"), (noexec, "permission denied"))
+                stack = try
+                    IRON.run_tool(unstartable(program), log)
+                    []
+                catch
+                    current_exceptions()
+                end
+                @test length(stack) == 1
+                message = sprint(showerror, only(stack).exception)
+                @test occursin("could not start `$program --flag`", message) && occursin(why, message)
+                @test !occursin("hunter2", message) && !occursin("IRON_TEST_SECRET", message)
+            end
         end
     end
 

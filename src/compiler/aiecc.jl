@@ -30,14 +30,28 @@ Run the external tool `cmd` with its output, standard and error, written to the
 file `log`, and pass that output on to `stderr` when the tool succeeds.
 
 When it fails, the error names the program and its arguments, the exit status,
-the last $TOOL_OUTPUT_TAIL lines of the output and `log`. It never shows `cmd`
-itself: a `Cmd` prints with its environment, which here is the whole environment
-of the process plus what the JLL wrapper adds, secrets included.
+the last $TOOL_OUTPUT_TAIL lines of the output and `log`; when it cannot be
+started, the program, its arguments and why. It never shows `cmd` itself: a `Cmd`
+prints with its environment, which here is the whole environment of the process
+plus what the JLL wrapper adds, secrets included.
 """
 function run_tool(cmd::Cmd, log::AbstractString)
+    # Base's error for a process that cannot be started shows the `Cmd`, so it is
+    # replaced, outside the `catch` so that it is not shown as the cause either.
+    code = nothing
     process = open(log, "w") do io
-        run(pipeline(ignorestatus(cmd); stdout = io, stderr = io))
+        try
+            run(pipeline(ignorestatus(cmd); stdout = io, stderr = io))
+        catch err
+            err isa Base.IOError || rethrow()
+            code = err.code
+            nothing
+        end
     end
+    code === nothing || error(
+        "IRON: could not start `$(join(cmd.exec, ' '))`: $(Base.struverror(code)) \
+        ($(Base.uverrorname(code)))"
+    )
     output = read(log, String)
     if success(process)
         print(stderr, output)
