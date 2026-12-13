@@ -304,9 +304,9 @@ the transpose of A (A stored row by row), so that both operands are read along K
 in long runs: the memory tiles re-tile them, each column's memory tile keeps its
 band of B for all bands of A, and the cores transpose the blocks of A back.
 
-Measured on an NPU2 (Ryzen AI "Strix") with mlir_aie_jll 1.5.0 and
-AIE_LLVM_Toolchain_jll 22.0.0, result compared for equality with the host's, time
-per launch excluding compilation:
+Measured on the NPU of a Ryzen AI 7 PRO 360 (XDNA2, an NPU2, which XRT reports
+as "NPU Strix") with mlir_aie_jll 1.5.0 and AIE_LLVM_Toolchain_jll 22.0.0, result
+compared for equality with the host's, time per launch excluding compilation:
 
 | operands -> result      | size   | launch  | with host copies | throughput (launch) |
 |-------------------------|--------|---------|------------------|---------------------|
