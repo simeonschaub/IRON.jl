@@ -14,7 +14,7 @@ one of them exactly; a value beyond `Float32` is infinite. Its memory, `parent(m
 [`MX`](@ref) blocks holds.
 
 `scales` has one scale code per block, so its first dimension is a 32nd of that of
-`elements`, which is a multiple of 1024. [`scales`](@ref) and [`elements`](@ref)
+`elements`, which is a multiple of 1024. [`scales`](@ref) and [`elements`](@ref scales)
 give them back.
 
 From `values`, each block is converted as the MX specification prescribes: its

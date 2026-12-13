@@ -42,7 +42,7 @@ chunk_rows(::Type{T}, rows::Integer) where {T} =
 
 The elements of `X` in the order chunks of `columns` columns of bands of `rows`
 rows store them: column `q` of the result holds, band after band, the columns of
-chunk `q` end to end. [`unchunked`](@ref) is the inverse.
+chunk `q` end to end. `unchunked` is the inverse.
 """
 function chunked(X::AbstractMatrix, rows::Integer, columns::Integer)
     P, Q = size(X)
