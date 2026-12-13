@@ -46,7 +46,8 @@ module IRON
 
 using MLIR: IR, API
 using MLIR.Dialects: arith, scf, memref, vector
-using IRStructurizer
+import RegionIR
+using RegionIR: @k_str
 using Adapt: Adapt, adapt
 using CompilerCaching: ObjCache
 using GPUArraysCore: GPUArraysCore, AbstractGPUArray, @allowscalar

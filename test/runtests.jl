@@ -131,6 +131,55 @@ end
 
 returns_value(a::Buf) = 1
 
+# The checked conversion can throw, which prevents loop promotion. Diagnose
+# the unsupported loop before trying to lower its undefined initial value.
+function checked_counter!(a::Buf, b::Buf)
+    n = Int(a[1])
+    for i in 0:(n - 1)
+        b[i + 1] = Int32(i)
+    end
+    return nothing
+end
+
+# Reading y on the false branch would throw. Testing `@isdefined(y)` is safe.
+function maybe_undefined(a::Buf, b::Buf)
+    if a[1] > Int32(0)
+        y = Int32(7)
+    end
+    b[1] = y
+    return nothing
+end
+
+# Here the variable holds no data, so only the `UndefVarError` check is left.
+function maybe_undefined_nothing(a::Buf, b::Buf)
+    if a[1] > Int32(0)
+        y = nothing
+    end
+    y === nothing && (b[1] = Int32(7))
+    return nothing
+end
+
+function is_defined(a::Buf, b::Buf)
+    if a[1] > Int32(0)
+        y = Int32(7)
+    end
+    b[1] = Int32(@isdefined(y))
+    return nothing
+end
+
+# The callee comes from the tile and is unknown at compile time.
+struct Store end
+@noinline (x::Int32)(::Store, b::Buf) = (b[1] = x; nothing)
+calls_unknown_function(a::Buf, b::Buf) = (a[1](Store(), b); nothing)
+
+# The caller keeps the tile alive, so `GC.@preserve` needs no device code.
+function preserves(a::Buf, b::Buf)
+    GC.@preserve a begin
+        b[1] = a[1]
+    end
+    return nothing
+end
+
 # A call with no entry in the lowering table, to check the error rather than a
 # silently wrong kernel.
 @noinline unknown_op(x::Int32) = Base.inferencebarrier(x)::Int32
@@ -139,6 +188,15 @@ function calls_unknown(a::Buf, b::Buf)
     for i in 1:1024
         b[i] = unknown_op(a[i])
     end
+    return nothing
+end
+
+# A return from inside an `if`, which `scf.if` cannot express.
+function returns_early(a::Buf, b::Buf)
+    if a[1] > Int32(0)
+        return nothing
+    end
+    b[1] = Int32(1)
     return nothing
 end
 
@@ -278,6 +336,9 @@ end
     @testset "unsupported kernels are rejected" begin
         @test_throws "must return nothing" lower(returns_value, Tuple{Buf})
         @test_throws "no lowering registered" lower(calls_unknown, Tuple{Buf, Buf})
+        @test_throws "not known when compiling" lower(calls_unknown_function, Tuple{Buf, Buf})
+        @test_throws "no lowering for core.return" lower(returns_early, Tuple{Buf, Buf})
+        @test_throws "no lowering for core.loop" lower(checked_counter!, Tuple{Buf, Buf})
     end
 
     @testset "unsupported designs are rejected" begin
@@ -421,6 +482,11 @@ end
         run_kernel(matmul!, Tuple{A, B, C}, x, y, z)
         @test z == x * y
 
+        a = Int32.(1:1024)
+        b = zeros(Int32, 1024)
+        run_kernel(preserves, Tuple{Buf, Buf}, a, b)
+        @test b[1] == 1
+
         # bf16 operands into an f32 accumulator: the mixed precision the hardware
         # multiplies. Every value is a small integer, exact in bf16 and in f32.
         Abf = Tile{BFloat16, Tuple{4, 4}}
@@ -538,6 +604,20 @@ end
     end
 
     include("loops.jl")
+
+    @testset "undefined variables" begin
+        @test_throws "undefined on some path" lower(
+            maybe_undefined, Tuple{Buf, Buf}
+        )
+        @test_throws "no lowering for julia.throw_undef_if_not" lower(
+            maybe_undefined_nothing, Tuple{Buf, Buf}
+        )
+        for x in (-1, 0, 1)
+            b = zeros(Int32, 1024)
+            run_kernel(is_defined, Tuple{Buf, Buf}, Int32[x; 2:1024], b)
+            @test b[1] == (x > 0)
+        end
+    end
 
     @testset "generated module round-trips" begin
         # Re-parsing the text is the closest check available without the toolchain to

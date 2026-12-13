@@ -2,14 +2,13 @@
 # declared with `@intrinsic`.
 
 """
-    emit_intrinsic!(kc, block, jblock, inst, f, ops) -> Union{IR.Value, Nothing}
+    emit_intrinsic!(kc, block, T, f, ops) -> Union{IR.Value, Nothing}
 
 Emit the MLIR for a call of intrinsic `f` into `block` and return the value the
-call yields, or `nothing` if it yields none. `inst` is the call's instruction, whose
-`:type` is the inferred result type, and `ops` are its arguments as IRStructurizer
-values of `jblock`; an argument that is a type has no MLIR value.
+call yields, or `nothing` if it yields none. `T` is the inferred result type.
+Arguments in `ops` are RegionIR values or Julia constants. A type has no MLIR value.
 """
-function emit_intrinsic!(kc::KernelContext, block::IR.Block, jblock, inst, @nospecialize(f), ops)
+function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, @nospecialize(f), ops)
     return error("IRON: intrinsic $f has no lowering; define `emit_intrinsic!` for `typeof($f)`")
 end
 
@@ -18,18 +17,16 @@ function push_result!(block::IR.Block, op::IR.Operation)
     return IR.result(op, 1)
 end
 
-argtype(jblock, op) = CC.widenconst(IRStructurizer.value_type(jblock, op))
-
 # --- scalar conversion --------------------------------------------------------
 
 # `arith.extf` widens and `arith.truncf` narrows; MLIR has no single float cast, and
 # each rejects the other's direction. The direction is decided from the Julia types,
 # since MLIR's C API exposes a width query for integers but not for floats.
-function emit_intrinsic!(kc::KernelContext, block::IR.Block, jblock, inst, ::typeof(convert_float), ops)
+function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(convert_float), ops)
     # The target is the second argument, a type rather than a value, so it is read
     # off the inferred result type instead of the operand list.
     source = lookup!(kc, block, ops[1])
-    from, to = argtype(jblock, ops[1]), inst[:type]
+    from, to = value_type(kc, ops[1]), T
     from === to && return source
     builder = bitwidth(to) > bitwidth(from) ? arith.extf : arith.truncf
     return push_result!(block, builder(source; out = mlir_type(kc.ctx, to), location = loc(kc.ctx)))
@@ -39,23 +36,23 @@ end
 
 # The FIFO is identified by the type of the handle, so there is no MLIR value to
 # look up for the operand.
-function fifo_handle(jblock, f, op)
-    handle = argtype(jblock, op)
+function fifo_handle(kc, f, op)
+    handle = value_type(kc, op)
     (handle <: FifoHandle && isconcretetype(handle)) ||
         error("IRON: $f needs a FIFO handle known at compile time, got $handle")
     return handle
 end
 
-function emit_intrinsic!(kc::KernelContext, block::IR.Block, jblock, inst, ::typeof(acquire!), ops)
-    handle = fifo_handle(jblock, acquire!, ops[1])
+function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(acquire!), ops)
+    handle = fifo_handle(kc, acquire!, ops[1])
     type = memref_type(kc.ctx, tiletype(handle))
     return push_result!(
         block, objectfifo_acquire_op(kc.ctx, fifo_name(handle), fifo_port(handle), type)
     )
 end
 
-function emit_intrinsic!(kc::KernelContext, block::IR.Block, jblock, inst, ::typeof(release!), ops)
-    handle = fifo_handle(jblock, release!, ops[1])
+function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(release!), ops)
+    handle = fifo_handle(kc, release!, ops[1])
     push!(block, objectfifo_release_op(kc.ctx, fifo_name(handle), fifo_port(handle), 1))
     return nothing
 end
@@ -83,38 +80,37 @@ function check_vector_alignment(@nospecialize(tile), @nospecialize(V), indices)
     return nothing
 end
 
-function emit_intrinsic!(kc::KernelContext, block::IR.Block, jblock, inst, ::typeof(vload), ops)
-    # The vector type is the first argument, a type rather than a value.
-    V = inst[:type]
+function emit_intrinsic!(kc::KernelContext, block::IR.Block, V, ::typeof(vload), ops)
+    # The first operand is the vector type, known from the result.
     tile = lookup!(kc, block, ops[2])
-    check_vector_alignment(argtype(jblock, ops[2]), V, @view ops[3:end])
+    check_vector_alignment(value_type(kc, ops[2]), V, @view ops[3:end])
     indices = subscripts!(kc, block, tile, @view ops[3:end])
     return push_result!(
         block, vector.load(tile, indices; result = mlir_type(kc.ctx, V), location = loc(kc.ctx))
     )
 end
 
-function emit_intrinsic!(kc::KernelContext, block::IR.Block, jblock, inst, ::typeof(vstore!), ops)
+function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vstore!), ops)
     value = lookup!(kc, block, ops[1])
     tile = lookup!(kc, block, ops[2])
-    check_vector_alignment(argtype(jblock, ops[2]), argtype(jblock, ops[1]), @view ops[3:end])
+    check_vector_alignment(value_type(kc, ops[2]), value_type(kc, ops[1]), @view ops[3:end])
     indices = subscripts!(kc, block, tile, @view ops[3:end])
     push!(block, vector.store(value, tile, indices; location = loc(kc.ctx)))
     return nothing
 end
 
-function emit_intrinsic!(kc::KernelContext, block::IR.Block, jblock, inst, ::typeof(vbroadcast), ops)
+function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vbroadcast), ops)
     source = lookup!(kc, block, ops[2])
     return push_result!(
         block,
-        vector.broadcast(source; vector = mlir_type(kc.ctx, inst[:type]), location = loc(kc.ctx)),
+        vector.broadcast(source; vector = mlir_type(kc.ctx, T), location = loc(kc.ctx)),
     )
 end
 
-function emit_intrinsic!(kc::KernelContext, block::IR.Block, jblock, inst, ::typeof(vconvert), ops)
+function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vconvert), ops)
     # Element type first, value second, as with the scalar conversions.
     source = lookup!(kc, block, ops[2])
-    from, to = eltype(argtype(jblock, ops[2])), eltype(inst[:type])
+    from, to = eltype(value_type(kc, ops[2])), eltype(T)
     from === to && return source
     builder = if to <: Signed && from <: Signed
         bitwidth(to) > bitwidth(from) ? arith.extsi : arith.trunci
@@ -126,16 +122,16 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, jblock, inst, ::typ
         error("IRON: unsupported vector conversion from $from to $to")
     end
     return push_result!(
-        block, builder(source; out = mlir_type(kc.ctx, inst[:type]), location = loc(kc.ctx))
+        block, builder(source; out = mlir_type(kc.ctx, T), location = loc(kc.ctx))
     )
 end
 
-function emit_intrinsic!(kc::KernelContext, block::IR.Block, jblock, inst, ::typeof(vreduce_add), ops)
+function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vreduce_add), ops)
     source = lookup!(kc, block, ops[1])
     return push_result!(
         block,
         vector.reduction(
-            source; dest = mlir_type(kc.ctx, inst[:type]),
+            source; dest = mlir_type(kc.ctx, T),
             kind = IR.Attribute("add"; context = kc.ctx), location = loc(kc.ctx),
         ),
     )
@@ -149,11 +145,11 @@ for (f, float_op, int_op) in (
         (:vmul, :(arith.mulf), :(arith.muli)), (:vdiv, :(arith.divf), :(arith.divsi)),
         (:vmax, :(arith.maximumf), :(arith.maxsi)), (:vmin, :(arith.minimumf), :(arith.minsi)),
     )
-    @eval function emit_intrinsic!(kc::KernelContext, block::IR.Block, jblock, inst, ::typeof($f), ops)
-        builder = eltype(inst[:type]) <: AbstractFloat ? $float_op : $int_op
+    @eval function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof($f), ops)
+        builder = eltype(T) <: AbstractFloat ? $float_op : $int_op
         a, b = (lookup!(kc, block, o) for o in ops)
         return push_result!(
-            block, builder(a, b; result = mlir_type(kc.ctx, inst[:type]), location = loc(kc.ctx))
+            block, builder(a, b; result = mlir_type(kc.ctx, T), location = loc(kc.ctx))
         )
     end
 end
@@ -161,8 +157,7 @@ end
 # `aievec.shift` concatenates its operands and shifts by a byte count. It is emitted
 # directly: the equivalent `vector.shuffle` lowers to one extract and one insert
 # per lane.
-function emit_intrinsic!(kc::KernelContext, block::IR.Block, jblock, inst, ::typeof(vwindow), ops)
-    V = inst[:type]
+function emit_intrinsic!(kc::KernelContext, block::IR.Block, V, ::typeof(vwindow), ops)
     r = ops[3]
     r isa Integer || error("IRON: vwindow needs a literal offset, got $(repr(r))")
     0 <= r <= lanes(V) || error("IRON: vwindow offset $r is outside 0:$(lanes(V))")
@@ -177,10 +172,10 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, jblock, inst, ::typ
     )
 end
 
-function emit_intrinsic!(kc::KernelContext, block::IR.Block, jblock, inst, ::typeof(vfma), ops)
+function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vfma), ops)
     a, b, c = (lookup!(kc, block, o) for o in ops)
-    result = mlir_type(kc.ctx, inst[:type])
-    eltype(inst[:type]) <: AbstractFloat &&
+    result = mlir_type(kc.ctx, T)
+    eltype(T) <: AbstractFloat &&
         return push_result!(block, vector.fma(a, b, c; result, location = loc(kc.ctx)))
     # vector.fma is floating-point only, so an integer multiply-accumulate is
     # spelled out. The two ops fuse again downstream.
@@ -188,7 +183,7 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, jblock, inst, ::typ
     return push_result!(block, arith.addi(product, c; result, location = loc(kc.ctx)))
 end
 
-function emit_intrinsic!(kc::KernelContext, block::IR.Block, jblock, inst, ::typeof(vmatmul), ops)
+function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vmatmul), ops)
     ctx = kc.ctx
     # Each operand takes its matrix shape for the multiply. That shape is the
     # transpose of the `Mat` (see `matrix_type`), so `a * b` over the storage is
@@ -199,7 +194,7 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, jblock, inst, ::typ
             block,
             vector.shape_cast(
                 lookup!(kc, block, o);
-                result = matrix_type(ctx, argtype(jblock, o)), location = loc(ctx),
+                result = matrix_type(ctx, value_type(kc, o)), location = loc(ctx),
             ),
         )
     end
@@ -207,7 +202,7 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, jblock, inst, ::typ
         block,
         vector.contract(
             b, a, acc;
-            result_0 = matrix_type(ctx, inst[:type]),
+            result_0 = matrix_type(ctx, T),
             indexing_maps = opaque_attr(
                 "[affine_map<(i, j, k) -> (i, k)>, affine_map<(i, j, k) -> (k, j)>, " *
                     "affine_map<(i, j, k) -> (i, j)>]"; context = ctx,
@@ -221,7 +216,7 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, jblock, inst, ::typ
     )
     return push_result!(
         block,
-        vector.shape_cast(product; result = mlir_type(ctx, inst[:type]), location = loc(ctx)),
+        vector.shape_cast(product; result = mlir_type(ctx, T), location = loc(ctx)),
     )
 end
 
@@ -231,14 +226,14 @@ shuffle_transpose_mode(::Type{Mat{8, 8, Int8}}) = "t8_8x8"
 shuffle_transpose_mode(::Type{M}) where {M <: Mat} =
     error("IRON: the vector unit has no transpose for $M; only Mat{8, 8, Int8} is supported")
 
-function emit_intrinsic!(kc::KernelContext, block::IR.Block, jblock, inst, ::typeof(vtranspose), ops)
-    mode = shuffle_transpose_mode(argtype(jblock, ops[1]))
+function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vtranspose), ops)
+    mode = shuffle_transpose_mode(value_type(kc, ops[1]))
     return push_result!(
         block,
         create_op(
             "aievec.shuffle", loc(kc.ctx);
             operands = IR.Value[lookup!(kc, block, ops[1])],
-            results = IR.Type[mlir_type(kc.ctx, inst[:type])],
+            results = IR.Type[mlir_type(kc.ctx, T)],
             attributes = [
                 IR.NamedAttribute("mode", opaque_attr("#aievec<mode[$mode]>"; context = kc.ctx)),
             ],
