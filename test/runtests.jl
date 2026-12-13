@@ -537,6 +537,8 @@ end
         # crashes rather than reporting it. The scalar FP8 kernels below do run.
     end
 
+    include("loops.jl")
+
     @testset "generated module round-trips" begin
         # Re-parsing the text is the closest check available without the toolchain to
         # what aie-opt does first: syntax, types and attributes must all be valid.
