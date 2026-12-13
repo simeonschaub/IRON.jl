@@ -1245,7 +1245,7 @@ end
     W, x = host_array(BFloat16, 64, 64), host_array(BFloat16, 64, 64)
     second = host_array(Float32, 64, 64)
     ops = [MatMulOp(nothing, first, square, square, NPUArray[]), MatMulOp(nothing, second, W, x, NPUArray[])]
-    @test_throws "both operands" IRON.run_products!(ops)
+    @test_throws "both operands" IRON.run_ops!(ops)
     for c in (first, second)
         @test occursin("did not complete", c.undefined)
         @test_throws "no defined contents" Array(c)
