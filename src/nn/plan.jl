@@ -141,7 +141,8 @@ as a [`ConvKernel`](@ref) reads them: for output channels `16 b + 1` to
 `16 b + 16`, a column per element of a kernel in the order the image is read
 (`KW` fastest, then `KH`, then the input channels), followed by a column per
 argument. The kernels are stored flipped, as the convolution applies them. Lanes
-past the last channel are zero.
+past the last channel are zero. Where the kernel holds two positions in a vector
+(up to 8 channels pooled 2 x 2), lanes 9 to 16 repeat lanes 1 to 8.
 """
 function pack_conv_weights!(columns::AbstractMatrix, w::AbstractArray{<:Any, 4}, arguments, kernel::ConvKernel)
     g = conv_geometry(kernel)
@@ -151,8 +152,9 @@ function pack_conv_weights!(columns::AbstractMatrix, w::AbstractArray{<:Any, 4},
     )
     fill!(columns, zero(eltype(columns)))
     width = g.K + g.Q
-    for o in 1:C
+    for o in 1:C, half in 0:(g.S - 1)
         b, lane = divrem(o - 1, 16)
+        lane += 8 * half
         for ci in 0:(Cin - 1), kh in 0:(KH - 1), kw in 1:KW
             columns[lane + 1, b * width + (ci * KH + kh) * KW + kw] = w[KW - kw + 1, KH - kh, ci + 1, o]
         end

@@ -115,7 +115,7 @@ end
         L = layout.bands * G
         @test 4 * L <= N <= layout.cols * 4 * L
         xb = maximum(s -> s.input, shapes)
-        @test conv_core_bytes(layout.X, layout.Y, BFloat16, layout.columns, G * 864, G * 864, xb, 2048) <= CORE_MEMORY
+        @test conv_core_bytes(layout.X, layout.Y, BFloat16, layout.columns, G * 864, G * 864, xb, IRON.CONV_STACK) <= CORE_MEMORY
         @test layout.columns == 16 * 25 * 6 ÷ 16 + 1
     end
     # Fewest images per core first: a batch of 10000 is 313 or 314 per core.
@@ -159,6 +159,15 @@ end
     @test columns[1:4, 26] == bias[17:20]
     @test all(iszero, columns[5:16, 14:26])
     @test_throws DimensionMismatch pack_conv_weights!(zeros(BFloat16, 16, 26), w, [], kernel)
+    # Up to 8 channels pooled 2 x 2: the second half of each column repeats the
+    # first, for the window's second position in a row.
+    pool = Fused{Pool{2, Apply{typeof(+), Tuple{Product, Argument{1}}}}, 1}
+    small = ConvKernel{1, (8, 8, 2), (3, 2), 6, pool, Float32}()
+    @test conv_geometry(small).S == 2 && conv_geometry(kernel).S == 1
+    columns = pack_conv_weights!(zeros(BFloat16, 16, 13), w[:, :, :, 1:6], [bias[1:6]], small)
+    @test columns[9:14, :] == columns[1:6, :]
+    @test columns[1:6, 13] == bias[1:6]
+    @test all(iszero, columns[[7:8; 15:16], :])
 end
 
 @testset "convolution design" begin

@@ -32,8 +32,11 @@ function conv_geometry(D, KS, C, F)
     P = pool_window(Tree)
     OW, OH = W - KW + 1, H - KH + 1
     PW, PH = OW ÷ P, OH ÷ P
+    # With up to 8 channels and windows of 2 x 2, a vector holds the channels of
+    # the window's two positions in a row, one in each half.
+    S = C <= 8 && P == 2 ? 2 : 1
     return (;
-        W, H, Cin, KW, KH, Tree, Q, P, PW, PH, K = KW * KH * Cin,
+        W, H, Cin, KW, KH, Tree, Q, P, PW, PH, S, K = KW * KH * Cin,
         input = W * H * Cin, output = PW * PH * C, blocks = cld(C, 16),
     )
 end
@@ -58,7 +61,9 @@ end
 # window in as many accumulators. Along a row of a kernel it loads the `KW`
 # columns of weights once and the `KW + P - 1` elements of the image that the
 # window's positions in a row of it need, and adds each product of the two into
-# the sums it belongs to.
+# the sums it belongs to. Where a vector holds two positions in a row (`S = 2`),
+# its halves are 8 channels at neighboring positions, a column of `xb` holds two
+# neighboring elements, and an accumulator two positions of the window.
 @generated function conv_channels!(
         xb::Tile{BFloat16, Tuple{16, XB}}, wt::Tile{BFloat16, Tuple{16, WC}},
         yout::Tile{O, Tuple{YS}}, tmp::Tile{O, Tuple{16}}, yb::Int, wc::Int,
@@ -66,15 +71,17 @@ end
     ) where {XB, WC, YS, O, NCO, G, D, KS, C, F}
     g = conv_geometry(D, KS, C, F)
     V = Vec{16, Float32}
-    P, KW = g.P, g.KW
-    acc = [Symbol(:acc, dx, :_, dy) for dx in 0:(P - 1), dy in 0:(P - 1)]
+    P, KW, S = g.P, g.KW, g.S
+    # Accumulator `(d, dy)` holds positions `S d` to `S d + S - 1` of row `dy`
+    # of the window.
+    acc = [Symbol(:acc, d, :_, dy) for d in 0:(P ÷ S - 1), dy in 0:(P - 1)]
     weights = [Symbol(:weights, kw) for kw in 0:(KW - 1)]
-    element = [Symbol(:element, j) for j in 0:(KW + P - 2)]
+    element = [Symbol(:element, j) for j in 0:(KW + P - S - 1)]
     rows = map(0:(P - 1)) do dy
         quote
             first = (ci * $(g.H) + ph * $P + $dy + kh) * $(g.W) + pw * $P
-            $((:($(element[j + 1]) = $V(vload(Vec{16, BFloat16}, xb, 1, first + $(j + 1)))) for j in 0:(KW + P - 2))...)
-            $((:($(acc[dx + 1, dy + 1]) = muladd($(weights[kw + 1]), $(element[kw + dx + 1]), $(acc[dx + 1, dy + 1]))) for kw in 0:(KW - 1) for dx in 0:(P - 1))...)
+            $((:($(element[j + 1]) = $V(vload(Vec{16, BFloat16}, xb, 1, first + $(j + 1)))) for j in eachindex(element) .- 1)...)
+            $((:($(acc[d + 1, dy + 1]) = muladd($(weights[kw + 1]), $(element[kw + S * d + 1]), $(acc[d + 1, dy + 1]))) for kw in 0:(KW - 1) for d in 0:(P ÷ S - 1))...)
         end
     end
     # The function of each sum, the largest over the window, and what the
@@ -92,6 +99,11 @@ end
         for value in sums[2:end]
             next = gensym(:largest)
             push!(code, :($next = max($largest, $value)))
+            largest = next
+        end
+        if S == 2
+            next = gensym(:largest)
+            push!(code, :($next = max($largest, vwindow($largest, $largest, 8))))
             largest = next
         end
         values[pool] = largest
@@ -118,13 +130,27 @@ end
 end
 
 # Put each of the `E` elements of `xin` from `offset + 1` on in all 16 lanes of a
-# column of `xb`.
+# column of `xb`, or with `S = 2` in its first 8 lanes and the element after it
+# in the other 8.
 @inline function broadcast_elements!(
-        xb::Tile{BFloat16, Tuple{16, XB}}, xin::Tile{BFloat16, Tuple{XS}}, offset::Int, ::Val{E},
+        xb::Tile{BFloat16, Tuple{16, XB}}, xin::Tile{BFloat16, Tuple{XS}}, offset::Int, ::Val{E}, ::Val{1},
     ) where {XB, XS, E}
     for i in 1:E
         vstore!(Vec{16, BFloat16}(xin[offset + i]), xb, 1, i)
     end
+    return nothing
+end
+@inline function broadcast_elements!(
+        xb::Tile{BFloat16, Tuple{16, XB}}, xin::Tile{BFloat16, Tuple{XS}}, offset::Int, ::Val{E}, ::Val{2},
+    ) where {XB, XS, E}
+    # The unit moves lanes of whole registers: the elements are paired as
+    # `Float32`, which holds them exactly.
+    V = Vec{16, BFloat16}
+    wide(x) = Vec{16, Float32}(V(x))
+    for i in 1:(E - 1)
+        vstore!(V(vwindow(wide(xin[offset + i]), wide(xin[offset + i + 1]), 8)), xb, 1, i)
+    end
+    vstore!(V(xin[offset + E]), xb, 1, E)
     return nothing
 end
 
@@ -175,7 +201,7 @@ lanes of a result on their way to `yout`.
     end
     body = quote
         for image in 0:$(G - 1)
-            broadcast_elements!(xb, xin, image * $(g.input), Val($(g.input)))
+            broadcast_elements!(xb, xin, image * $(g.input), Val($(g.input)), Val($(g.S)))
             yb = image * $(g.output)
             $(blocks...)
         end
