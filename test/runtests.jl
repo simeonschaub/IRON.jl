@@ -43,6 +43,11 @@ function narrows!(a::Tile{Int32, Tuple{64}}, o::Tile{Int8, Tuple{64}})
     return nothing
 end
 
+function subtracts_widened!(a::Tile{Float32, Tuple{16}}, b::Tile{BFloat16, Tuple{16}}, o::Tile{Float32, Tuple{16}})
+    vstore!(vload(Vec{16, Float32}, a, 1) - Vec{16, Float32}(vload(Vec{16, BFloat16}, b, 1)), o, 1)
+    return nothing
+end
+
 function window_too_far!(a::Tile{Int32, Tuple{64}})
     V = Vec{16, Int32}
     vstore!(vwindow(vload(V, a, 1), vload(V, a, 17), 17), a, 33)
@@ -757,6 +762,19 @@ end
         @test occursin("arith.divui", scalar) && occursin("arith.remui", scalar)
         @test occursin("arith.uitofp", scalar) && occursin("arith.fptoui", scalar)
         @test !occursin(r"arith\.(divsi|remsi|sitofp|fptosi)|cmpi slt", scalar)
+    end
+
+    @testset "subtracting a widened vector" begin
+        # A zero is added to the widened subtrahend, so that mlir-aie 1.5.0 does
+        # not swap the operands of the subtraction (Xilinx/mlir-aie#4187).
+        ir = lower(subtracts_widened!, Tuple{Tile{Float32, Tuple{16}}, Tile{BFloat16, Tuple{16}}, Tile{Float32, Tuple{16}}})
+        a = match(r"(%\w+) = vector\.load %arg0", ir)[1]
+        wide = match(r"(%\w+) = arith\.extf %\w+ : vector<16xbf16> to vector<16xf32>", ir)[1]
+        zero = match(r"(%\w+) = vector\.broadcast %\w+ : f32 to vector<16xf32>", ir)[1]
+        sum = match(Regex("(%\\w+) = arith\\.addf $wide, $zero : vector<16xf32>"), ir)
+        @test sum !== nothing
+        @test occursin("arith.subf $a, $(sum[1]) : vector<16xf32>", ir)
+        @test occursin("arith.constant 0.000000e+00 : f32", ir)
     end
 
     @testset "vector kernels" begin

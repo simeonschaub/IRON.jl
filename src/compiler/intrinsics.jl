@@ -229,10 +229,12 @@ for (f, float_op, int_op, unsigned_op) in (
         a, b = (lookup!(kc, block, o) for o in ops)
         result = mlir_type(kc.ctx, inst[:type])
         if builder === arith.subf && is_widened(b)
-            # The toolchain subtracts in the wrong order when the subtrahend is a
-            # widening conversion: `a - extf(b)` comes out as `extf(b) - a`. Adding
-            # zero to it first makes it a value like any other; a positive zero,
-            # which the compiler may not fold away (it turns -0.0 into 0.0).
+            # mlir-aie 1.5.0 subtracts in the wrong order when the subtrahend is a
+            # widening conversion: `a - extf(b)` comes out as `extf(b) - a`
+            # (Xilinx/mlir-aie#4187, fixed after 1.5.0 by #4182; this can go once
+            # IRON requires a release with the fix). Adding zero to it first makes
+            # it a value like any other; a positive zero, which the compiler may
+            # not fold away (it turns -0.0 into 0.0).
             zeros = push_result!(
                 block, vector.broadcast(
                     lookup!(kc, block, zero(eltype(inst[:type]))); vector = result, location = loc(kc.ctx),
