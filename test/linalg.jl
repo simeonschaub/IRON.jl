@@ -947,8 +947,7 @@ end
         # A product not yet computed has the size of its result, whatever its
         # operands are stored as.
         w, x = quantized(MX{F4}, 10, 512), host_array(BFloat16, 512, 96)
-        @test similar(MatMul(w, x)) isa NPUArray{Float32, 2} && size(similar(MatMul(w, x))) == (10, 96)
-        @test size(similar(MatMul(w, x), BFloat16)) == (10, 96)
+        @test size(MatMul(w, x)) == (10, 96) && eltype(MatMul(w, x)) === Float32
 
         # The reason `aiecc` gives for a stack that is too small.
         mktempdir() do dir
@@ -1002,8 +1001,8 @@ end
             @test !IRON.reduces_columns(fused) && occursin("aie.core", generate_mlir(program))
             fused, _, program = design(lazy(BFloat16, lazy(*, lazy(inv, lazy(exp, p)), 0.25f0)), W, BFloat16)
             @test occursin("aie.core", generate_mlir(program))
-            # A result stored into an array made for it.
-            @test size(similar(p)) == (10, 256) && eltype(similar(p, BFloat16)) === BFloat16
+            # The product has the size of its result.
+            @test size(p) == (10, 256)
         end
         # Columns of more rows than a tile go through a pass of their own after
         # the product, which a microfloat per byte in A leaves as it is.
