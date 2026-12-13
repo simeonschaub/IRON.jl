@@ -267,6 +267,30 @@ end
         @test IRON.artifact_identity("/opt/llvm-aie") === nothing
     end
 
+    @testset "aiecc leaves no earlier outputs" begin
+        # Outputs of an earlier compile in the same directory must not pass for this
+        # one's when aiecc writes none.
+        mktempdir() do dir
+            mlir = joinpath(dir, "bad.mlir")
+            write(mlir, "this is not MLIR")
+            xclbin, insts = joinpath(dir, "design.xclbin"), joinpath(dir, "insts.bin")
+            write(xclbin, "stale")
+            write(insts, "stale")
+            # The exception holds the command, environment included; it is not shown.
+            failed = try
+                redirect_stdio(; stdout = devnull, stderr = devnull) do
+                    IRON.aiecc_compile(mlir; workdir = dir, xclbin, insts)
+                end
+                false
+            catch
+                true
+            end
+            @test failed
+            @test !isfile(xclbin)
+            @test !isfile(insts)
+        end
+    end
+
     @testset "NPUArray host array" begin
         # Built over a plain host array with no device buffer behind it: this exercises
         # the Julia-side array interface and the Adapt mapping without an NPU, and

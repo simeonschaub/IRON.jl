@@ -31,9 +31,15 @@ _bo_sync_from_device(::Nothing) = nothing
 
 # Open the design: register the xclbin, open a hardware context on it and make the
 # kernel by name. The three objects are returned together because each must stay
-# alive for the kernel to be usable.
-function _open_design(dev, xclbin_path::AbstractString, kernel_name::AbstractString)
-    xclbin = XRT.XRTWrap.Xclbin(String(xclbin_path))
+# alive for the kernel to be usable. XRT reads an xclbin only from a file, so the
+# bytes are written to a file of their own, which XRT has read in full when the
+# `Xclbin` is constructed.
+function _open_design(dev, xclbin_bytes::Vector{UInt8}, kernel_name::AbstractString)
+    xclbin = mktemp() do path, io
+        write(io, xclbin_bytes)
+        close(io)
+        XRT.XRTWrap.Xclbin(path)
+    end
     uuid = XRT.XRTWrap.register_xclbin(dev, xclbin)
     hwctx = XRT.XRTWrap.HwContext(dev, uuid)
     kernel = XRT.XRTWrap.Kernel(hwctx, String(kernel_name))
@@ -98,13 +104,14 @@ end
     CompiledProgram
 
 A [`Program`](@ref) lowered to an xclbin plus its NPU instruction stream, ready
-to run. The XRT launch context and the instruction buffer are opened lazily on
+to run. Both are held in memory, so a later compile that writes to the same
+directory does not change what this design runs. The XRT launch context and the instruction buffer are opened lazily on
 the first [`run!`](@ref) and reused thereafter; they are released with the
 `CompiledProgram` by the garbage collector.
 """
 mutable struct CompiledProgram
     program::Program
-    xclbin::String
+    xclbin::Vector{UInt8}
     insts::Vector{UInt32}
     # The launch context and instruction buffer, opened lazily on the first run! and
     # reused. `nothing` until then; the XRT objects are released with the CompiledProgram
@@ -188,9 +195,7 @@ function compile(
         build()
     end
     xclbin, insts = unpack_design(packed)
-    # XRT loads the xclbin from a file, and on a cache hit aiecc has not written it.
-    write(xclbin_file, xclbin)
-    return CompiledProgram(p, xclbin_file, insts, nothing, nothing, nothing, nothing)
+    return CompiledProgram(p, xclbin, insts, nothing, nothing, nothing, nothing)
 end
 
 # Open the kernel on first use and cache it. The XRT objects are released with the

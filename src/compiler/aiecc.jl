@@ -28,7 +28,9 @@ Compile the AIE MLIR in `mlir_file` to an NPU `xclbin` and its NPU instruction
 stream (`insts`, a little-endian `UInt32` blob), returning the two paths.
 
 `aiecc` emits the kernel under the default name `MLIR_AIE`, which is what the
-runtime opens. Intermediate build products land in `workdir`.
+runtime opens. Intermediate build products land in `workdir`. Files already at
+`xclbin` and `insts` are removed first, so that what is returned was written by
+this compile.
 
 `peano` is the Peano/llvm-aie install `aiecc` shells out to for per-core code
 generation and linking; it defaults to `AIE_LLVM_Toolchain_jll`. Override it to point at
@@ -48,6 +50,8 @@ function aiecc_compile(
         verbose::Bool = false,
     )
     isdir(workdir) || mkpath(workdir)
+    rm(xclbin; force = true)
+    rm(insts; force = true)
     args = String[
         "--peano=$peano",
         "--get-npu-insts", "--npu-insts-name=$insts",
