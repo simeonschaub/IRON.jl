@@ -38,9 +38,7 @@ struct Literal{V} end
     Scalar{I,X}
 
 The leaf of a fused function that is a number of type `X` given at run time: the
-same value in every row of vector argument `I`, or for a `Float32` in a product of
-`BFloat16` matrices, the sum of the `BFloat16` values of arguments `I` to `I + 2`
-(see [`runtime_arguments`](@ref)).
+same value in every row of vector argument `I` (see [`runtime_arguments`](@ref)).
 """
 struct Scalar{I, X} end
 
@@ -144,17 +142,9 @@ node_code!(code, ::Type{Literal{V}}, product, argument, values) where {V} = V
 function node_code!(code, Tree::Type{Scalar{I, X}}, product, argument, values) where {I, X}
     haskey(values, Tree) && return values[Tree]
     value = gensym(:scalar)
-    if X === Float32
-        push!(code, :($value = add_limbs($(argument(I)), $(argument(I + 1)), $(argument(I + 2)))))
-    else
-        push!(code, :($value = $(argument(I))))
-    end
+    push!(code, :($value = $(argument(I))))
     return values[Tree] = value
 end
-
-# The `Float32` lanes that are the sum of the `BFloat16` limbs `a`, `b` and `c`.
-@inline add_limbs(a::Vec{N, Core.BFloat16}, b::Vec{N, Core.BFloat16}, c::Vec{N, Core.BFloat16}) where {N} =
-    Vec{N, Float32}(a) + Vec{N, Float32}(b) + Vec{N, Float32}(c)
 function node_code!(code, Tree::Type{Apply{F, A}}, product, argument, values) where {F, A}
     haskey(values, Tree) && return values[Tree]
     args = Any[node_code!(code, P, product, argument, values) for P in A.parameters]
@@ -926,8 +916,8 @@ What can be fused is a function of the product's elements, of numbers, and of
 operands' element type for `BFloat16` and of `Int32` for `Int8` operands, whose
 product is `Int32`: there `shift_round_saturate.(Int8, ..., shift)` around the
 expression stores it as `Int8`, an operand for the next product. A number of the
-types such vectors carry, or a `Float32` with `BFloat16` operands, is passed when
-the product is computed, so a new value runs the same design; any other number,
+type such vectors carry is passed when the product is computed, so a new value
+runs the same design; any other number, a `Float32` included,
 and the shift, is part of the design, and a new value compiles another (see
 [`runtime_arguments`](@ref)). The functions
 are called with [`Vec`](@ref)s, as described for [`Fused`](@ref). The element
@@ -1200,24 +1190,16 @@ end
 The values of the vector arguments that carry the number `x` of a function fused
 into a product of matrices of `T`, each the same in every row, or `nothing` if
 `x` is compiled into the design. A number of the element type of the arguments
-(see [`argument_eltype`](@ref)) is one argument, and a `Float32` in a product of
-`BFloat16` matrices is three: the `BFloat16` numbers made of 8 significant bits
-of it each, which add up to it exactly (for numbers of magnitude above 1e-30).
-Other numbers are compiled in, and so is the shift of
-[`shift_round_saturate`](@ref): a new value of one of those compiles a new
-design.
+(see [`argument_eltype`](@ref)) is one argument. Other numbers are compiled in,
+and so is the shift of [`shift_round_saturate`](@ref): a new value of one of
+those compiles a new design. A `Float32` is compiled in, as the cores would have
+to take it as three `BFloat16` arguments and rebuild it, at the cost of code and
+stack in every core; a softmax of a product scaled by one no longer fits a core
+that way.
 """
 runtime_arguments(::Type, x::Number) = nothing
 runtime_arguments(::Type{BFloat16}, x::BFloat16) = Any[x]
 runtime_arguments(::Type{Int8}, x::Int32) = Any[x]
-function runtime_arguments(::Type{BFloat16}, x::Float32)
-    # The leading bits of `x` as a `BFloat16`, rounded towards zero.
-    leading(x) = reinterpret(BFloat16, (reinterpret(UInt32, x) >> 16) % UInt16)
-    high = leading(x)
-    rest = x - Float32(high)
-    middle = leading(rest)
-    return Any[high, middle, BFloat16(rest - Float32(middle))]
-end
 
 # Whether argument `i` of `f` in a fused expression is compiled into the design
 # when it is a number.

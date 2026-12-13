@@ -170,19 +170,17 @@ end
         Apply{typeof(shifted_relu), Tuple{Apply{typeof(+), Tuple{Product, Argument{1}, Argument{2}}}, Argument{1}}}, 2,
     }
     @test length(arguments) == 2
-    # A number is taken at run time, in three arguments for a `Float32`: a new
-    # value is the same function.
+    # A `Float32` is compiled in.
     fused, _, arguments = IRON.fuse(lazy(BFloat16, lazy(min, lazy(relu, p), 6.0f0)))
-    @test fused === Fused{Apply{Type{BFloat16}, Tuple{Apply{typeof(min), Tuple{Apply{typeof(relu), Tuple{Product}}, Scalar{1, Float32}}}}}, 3}()
-    @test arguments == [BFloat16(6), BFloat16(0), BFloat16(0)]
-    @test IRON.fuse(lazy(BFloat16, lazy(min, lazy(relu, p), 0.1f0)))[1] === fused
-    for x in (0.1f0, -3.0f-20, 1.2345678f7, floatmax(Float32), 1.0f-30)
-        @test sum(Float32, IRON.runtime_arguments(BFloat16, x)) === x
-    end
+    @test fused === Fused{Apply{Type{BFloat16}, Tuple{Apply{typeof(min), Tuple{Apply{typeof(relu), Tuple{Product}}, Literal{6.0f0}}}}}, 0}()
+    @test isempty(arguments) && IRON.runtime_arguments(BFloat16, 6.0f0) === nothing
+    # A number of the type of the vector arguments is taken at run time: a new
+    # value is the same function.
     fused, _, arguments = IRON.fuse(lazy(*, lazy(+, p, bias), BFloat16(0.5)))
     @test fused === Fused{Apply{typeof(*), Tuple{Apply{typeof(+), Tuple{Product, Argument{1}}}, Scalar{2, BFloat16}}}, 2}()
     @test arguments[1] === bias && arguments[2] === BFloat16(0.5)
-    @test IRON.node_type(Scalar{1, Float32}, Float32, BFloat16) === Vec{16, Float32}
+    @test IRON.fuse(lazy(*, lazy(+, p, bias), BFloat16(2)))[1] === fused
+    @test IRON.node_type(Scalar{1, BFloat16}, Float32, BFloat16) === Vec{16, BFloat16}
     # Numbers of other types are compiled in.
     @test IRON.fuse(lazy(/, p, 2))[1] === Fused{Apply{typeof(/), Tuple{Product, Literal{2}}}, 0}()
     # The product alone is no function at all.
@@ -203,7 +201,7 @@ end
     @test_throws "`sin` cannot be fused" IRON.fuse(lazy(sin, p))
     @test_throws "`log` cannot be fused" IRON.fuse(lazy(log, p))
     # Float32 lanes have a product and a quotient, made of BFloat16 multiplies.
-    @test IRON.fuse(lazy(*, p, 2.0f0))[1] === Fused{Apply{typeof(*), Tuple{Product, Scalar{1, Float32}}}, 3}()
+    @test IRON.fuse(lazy(*, p, 2.0f0))[1] === Fused{Apply{typeof(*), Tuple{Product, Literal{2.0f0}}}, 0}()
     @test IRON.fuse(lazy(/, p, bias))[1] === Fused{Apply{typeof(/), Tuple{Product, Argument{1}}}, 1}()
     # Without a product there is nothing to fuse into, and no loop on the host.
     @test_throws "only fused into a matrix product" relu.(bias)
@@ -554,7 +552,7 @@ end
     outside = Fused{Apply{typeof(+), Tuple{tree(Product, 100), Argument{1}}}, 1}()
     @test_throws "takes 2 different functions" split_columns(outside)
     # Numbers after the first reduction would be arguments of the pass.
-    scaled = Fused{Apply{typeof(*), Tuple{tree(x, 1000), Scalar{2, Float32}}}, 4}()
+    scaled = Fused{Apply{typeof(*), Tuple{tree(x, 1000), Scalar{2, BFloat16}}}, 2}()
     @test_throws "numbers after its first reduction" split_columns(scaled)
 
     # The product is stored in whole blocks of 32 rows and kept in the launch;
@@ -787,7 +785,8 @@ overlaid_activation(x) = overlaid_helper(x) - x
         f, _, args = Base.invokelatest(fuse, Broadcast.broadcasted(*, p, x))
         return Base.invokelatest(IRON.launch_key, [MatMulOp(f, host_array(Float32, 64, 64), a, b, args)])
     end
-    @test scaled(0.5f0) == scaled(3.0f0)
+    @test scaled(BFloat16(0.5)) == scaled(BFloat16(3))
+    @test scaled(0.5f0) != scaled(3.0f0)
     # Forgetting the plans forgets what was looked up for them.
     @test !isempty(IRON.FUSED_WORLDS)
     IRON.empty_plans!()
