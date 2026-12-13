@@ -303,6 +303,21 @@ end
         @test occursin("2×3", sprint(show, MIME("text/plain"), a))
     end
 
+    @testset "launch arguments are checked" begin
+        host(A) = IRON.NPUArray{eltype(A), ndims(A)}(nothing, A)
+        p = add_one_program()
+        @test IRON.check_arguments(p, (host(zeros(Int32, 1024)), host(zeros(Int32, 1024)))) === nothing
+        # The shape is free: the design sees the column-major storage.
+        @test IRON.check_arguments(p, (host(zeros(Int32, 32, 32)), host(zeros(Int32, 1024)))) === nothing
+        @test_throws "takes 2 buffers, got 1" IRON.check_arguments(p, (host(zeros(Int32, 1024)),))
+        @test_throws "buffer 2 of the design is a Tile{Int32, Tuple{1024}} (1024 elements of Int32), but the array passed for it has 1000 elements of Int32" IRON.check_arguments(
+            p, (host(zeros(Int32, 1024)), host(zeros(Int32, 1000)))
+        )
+        @test_throws "has 1024 elements of Float32" IRON.check_arguments(
+            p, (host(zeros(Float32, 1024)), host(zeros(Int32, 1024)))
+        )
+    end
+
     @testset "kernel lowering" begin
         ir = lower(add_one, Tuple{Buf, Buf})
         # The loop and the arithmetic survive as ops rather than being folded away:

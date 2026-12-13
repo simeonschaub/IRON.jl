@@ -211,6 +211,22 @@ function _instr_bo!(c::CompiledProgram, kernel)
     return c.instr_bo
 end
 
+# The DMAs of a design move the bytes its buffer types describe, so an array of
+# fewer elements is read or written past its end, and one of another element type
+# is reinterpreted.
+function check_arguments(p::Program, arrays)
+    length(arrays) == length(p.argtypes) ||
+        error("IRON: design takes $(length(p.argtypes)) buffers, got $(length(arrays))")
+    for (i, (a, A)) in enumerate(zip(arrays, p.argtypes))
+        (eltype(a) === eltype(A) && length(a) == length(A)) || error(
+            "IRON: buffer $i of the design is a $A ($(length(A)) elements of \
+            $(eltype(A))), but the array passed for it has $(length(a)) elements of \
+            $(eltype(a))"
+        )
+    end
+    return nothing
+end
+
 """
     run!(compiled, arrays...; sync=true) -> nothing
 
@@ -224,12 +240,14 @@ by the design. An `NPUArray` is already flushed when it is constructed or writte
 through `setindex!`, and `Array` reads it back, so `sync = false` is enough when
 the buffers are only touched that way; the call then costs the launch alone.
 
+Each array must have the element type and the number of elements of the
+[`Tile`](@ref) type the [`Program`](@ref) gives for its buffer; its shape may
+differ, since the design sees only its column-major storage.
+
 The first call opens the device and loads the xclbin; later calls reuse them.
 """
 function run!(c::CompiledProgram, arrays::NPUArray...; sync::Bool = true)
-    length(arrays) == length(c.program.argtypes) || error(
-        "IRON: design takes $(length(c.program.argtypes)) buffers, got $(length(arrays))"
-    )
+    check_arguments(c.program, arrays)
     kernel = _kernel!(c)
     instr = _instr_bo!(c, kernel)
 
