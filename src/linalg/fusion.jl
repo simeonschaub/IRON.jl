@@ -29,9 +29,20 @@ struct Argument{I} end
 """
     Literal{V}
 
-The leaf of a fused function that is the number `V`.
+The leaf of a fused function that is the number or type `V`, compiled into the
+design.
 """
 struct Literal{V} end
+
+"""
+    Scalar{I,X}
+
+The leaf of a fused function that is a number of type `X` given at run time: the
+same value in every row of vector argument `I`, or for a `Float32` in a product of
+`BFloat16` matrices, the sum of the `BFloat16` values of arguments `I` to `I + 2`
+(see [`runtime_arguments`](@ref)).
+"""
+struct Scalar{I, X} end
 
 """
     Apply{F,A}
@@ -59,6 +70,11 @@ applies it to a tile of the product: `Tree` is the expression, built from
 [`Apply`](@ref) and [`Columnwise`](@ref) nodes over the leaves [`Product`](@ref),
 [`Argument`](@ref) and [`Literal`](@ref). Pass one to [`matmul_program`](@ref) as
 `fused`.
+
+The numbers of an expression are leaves too: [`Scalar`](@ref)s, which the cores
+take at run time like vector arguments, where they are of the types that those
+carry (see [`runtime_arguments`](@ref)), and otherwise [`Literal`](@ref)s, whose
+values are part of the design.
 
 The functions in the tree are called with [`Vec`](@ref)s of 16 lanes in place of
 scalars, so they have to be written generically: `relu(x) = max(x, zero(x))`
@@ -124,6 +140,20 @@ function node_code!(code, Tree::Type{Argument{I}}, product, argument, values) wh
     return values[Tree] = value
 end
 node_code!(code, ::Type{Literal{V}}, product, argument, values) where {V} = V
+function node_code!(code, Tree::Type{Scalar{I, X}}, product, argument, values) where {I, X}
+    haskey(values, Tree) && return values[Tree]
+    value = gensym(:scalar)
+    if X === Float32
+        push!(code, :($value = add_limbs($(argument(I)), $(argument(I + 1)), $(argument(I + 2)))))
+    else
+        push!(code, :($value = $(argument(I))))
+    end
+    return values[Tree] = value
+end
+
+# The `Float32` lanes that are the sum of the `BFloat16` limbs `a`, `b` and `c`.
+@inline add_limbs(a::Vec{N, Core.BFloat16}, b::Vec{N, Core.BFloat16}, c::Vec{N, Core.BFloat16}) where {N} =
+    Vec{N, Float32}(a) + Vec{N, Float32}(b) + Vec{N, Float32}(c)
 function node_code!(code, Tree::Type{Apply{F, A}}, product, argument, values) where {F, A}
     haskey(values, Tree) && return values[Tree]
     args = Any[node_code!(code, P, product, argument, values) for P in A.parameters]
@@ -144,6 +174,7 @@ end
 # Whether the node `Tree` has the same value for all elements of a column.
 is_columnwise(::Type) = false
 is_columnwise(::Type{<:Literal}) = true
+is_columnwise(::Type{<:Scalar}) = true
 is_columnwise(::Type{<:Columnwise}) = true
 is_columnwise(::Type{Apply{F, A}}) where {F, A} = all(is_columnwise, A.parameters)
 
@@ -224,8 +255,21 @@ function split_columns(::Fused{Tree, Q}) where {Tree, Q}
         Add vectors and apply elementwise functions inside the reductions"
     )
     X = only(nodes)
-    return X === Product ? nothing : Fused{X, Q}(), Fused{substitute_product(Tree, X), 0}()
+    columns = substitute_product(Tree, X)
+    has_scalars(columns) && error(
+        "IRON: a function of columns of more rows than a core holds is computed in a \
+        pass of its own, which takes no arguments, and this one has numbers after its \
+        first reduction. Write them into a function of their own, as in \
+        `half(x) = x * 0.5f0`"
+    )
+    return X === Product ? nothing : Fused{X, Q}(), Fused{columns, 0}()
 end
+
+# Whether the node `Tree` takes a number at run time.
+has_scalars(::Type) = false
+has_scalars(::Type{<:Scalar}) = true
+has_scalars(::Type{Apply{F, A}}) where {F, A} = any(has_scalars, A.parameters)
+has_scalars(::Type{Columnwise{F, M, X}}) where {F, M, X} = has_scalars(X)
 
 # The same as `node_code!` for a node of `column_nodes`, whose value all the
 # `chunks` of a column share: the vectors of 16 rows, each with the row it starts
@@ -252,6 +296,7 @@ column_code!(code, Tree::Type{<:Apply}, chunks, argument) =
 node_type(::Type{Product}, S, T) = Vec{16, S}
 node_type(::Type{Argument{I}}, S, T) where {I} = Vec{16, argument_eltype(T)}
 node_type(::Type{Literal{V}}, S, T) where {V} = V isa Type ? Type{V} : typeof(V)
+node_type(::Type{Scalar{I, X}}, S, T) where {I, X} = Vec{16, X}
 function node_type(::Type{Columnwise{F, M, X}}, S, T) where {F, M, X}
     V = node_type(X, S, T)
     V === Vec{16, Float32} || error(
@@ -879,7 +924,11 @@ What can be fused is a function of the product's elements, of numbers, and of
 `NPUArray` vectors with one element per row of the product (a bias), of the
 operands' element type for `BFloat16` and of `Int32` for `Int8` operands, whose
 product is `Int32`: there `shift_round_saturate.(Int8, ..., shift)` around the
-expression stores it as `Int8`, an operand for the next product. The functions
+expression stores it as `Int8`, an operand for the next product. A number of the
+types such vectors carry, or a `Float32` with `BFloat16` operands, is passed when
+the product is computed, so a new value runs the same design; any other number,
+and the shift, is part of the design, and a new value compiles another (see
+[`runtime_arguments`](@ref)). The functions
 are called with [`Vec`](@ref)s, as described for [`Fused`](@ref). The element
 type of the result is the one Julia's broadcasting gives, so a conversion written
 in the expression (`BFloat16.(...)`) or assigning into an array of another
@@ -1096,9 +1145,12 @@ fused_call(f, args...; kwargs...) = evaluated(unevaluated_call(f, args...; kwarg
 
 # The leaves and nodes of a broadcast expression as the nodes of a `Fused` tree.
 # `product` and `arguments` collect the arrays the leaves stand for.
-function fuse_node(bc::Broadcast.Broadcasted, product::Ref, arguments::Vector{NPUArray})
+function fuse_node(bc::Broadcast.Broadcasted, product::Ref, arguments::Vector{Any})
     f = bc.f
-    args = Any[fuse_node(arg, product, arguments) for arg in bc.args]
+    args = Any[
+        (arg isa Number && is_compiled(f, i)) ? Literal{arg} : fuse_node(arg, product, arguments)
+            for (i, arg) in enumerate(bc.args)
+    ]
     f === identity && length(args) == 1 && return only(args)
     f isa Type && return Apply{Type{f}, Tuple{args...}}
     Base.issingletontype(typeof(f)) || error(
@@ -1107,7 +1159,7 @@ function fuse_node(bc::Broadcast.Broadcasted, product::Ref, arguments::Vector{NP
     )
     return Apply{typeof(f), Tuple{args...}}
 end
-function fuse_node(p::MatMul, product::Ref, arguments::Vector{NPUArray})
+function fuse_node(p::MatMul, product::Ref, arguments::Vector{Any})
     (isassigned(product) && !(product[].a === p.a && product[].b === p.b)) && error(
         "IRON: an elementwise function can be fused into one matrix product, and \
         this expression has two; compute one of them outside the expression"
@@ -1115,13 +1167,13 @@ function fuse_node(p::MatMul, product::Ref, arguments::Vector{NPUArray})
     product[] = p
     return Product
 end
-fuse_node(x::Unevaluated, product::Ref, arguments::Vector{NPUArray}) =
+fuse_node(x::Unevaluated, product::Ref, arguments::Vector{Any}) =
     fuse_node(x.broadcast, product, arguments)
-function fuse_node(r::ColumnReduction, product::Ref, arguments::Vector{NPUArray})
+function fuse_node(r::ColumnReduction, product::Ref, arguments::Vector{Any})
     node = fuse_node(r.x, product, arguments)
     return Columnwise{typeof(r.op), size(r.x, 1), node}
 end
-function fuse_node(x::NPUArray, product::Ref, arguments::Vector{NPUArray})
+function fuse_node(x::NPUArray, product::Ref, arguments::Vector{Any})
     (ndims(x) == 1 || (ndims(x) == 2 && size(x, 2) == 1)) || error(
         "IRON: the arrays broadcast with a matrix product are vectors along its rows \
         (one element per row, such as a bias); got an array of size $(size(x))"
@@ -1130,12 +1182,48 @@ function fuse_node(x::NPUArray, product::Ref, arguments::Vector{NPUArray})
     i === nothing && (push!(arguments, x); i = length(arguments))
     return Argument{i}
 end
-fuse_node(x::Type, product::Ref, arguments::Vector{NPUArray}) = Literal{x}
-fuse_node(x::Number, product::Ref, arguments::Vector{NPUArray}) =
-    isbits(x) ? Literal{x} : error("IRON: cannot fuse the number $x of type $(typeof(x))")
-fuse_node(x::Base.RefValue, product::Ref, arguments::Vector{NPUArray}) =
+fuse_node(x::Type, product::Ref, arguments::Vector{Any}) = Literal{x}
+function fuse_node(x::Number, product::Ref, arguments::Vector{Any})
+    isbits(x) || error("IRON: cannot fuse the number $x of type $(typeof(x))")
+    values = runtime_arguments(eltype(product[].a), x)
+    values === nothing && return Literal{x}
+    i = length(arguments) + 1
+    append!(arguments, values)
+    return Scalar{i, typeof(x)}
+end
+
+"""
+    runtime_arguments(T, x) -> Union{Vector, Nothing}
+
+The values of the vector arguments that carry the number `x` of a function fused
+into a product of matrices of `T`, each the same in every row, or `nothing` if
+`x` is compiled into the design. A number of the element type of the arguments
+(see [`argument_eltype`](@ref)) is one argument, and a `Float32` in a product of
+`BFloat16` matrices is three: the `BFloat16` numbers made of 8 significant bits
+of it each, which add up to it exactly (for numbers of magnitude above 1e-30).
+Other numbers are compiled in, and so is the shift of
+[`shift_round_saturate`](@ref): a new value of one of those compiles a new
+design.
+"""
+runtime_arguments(::Type, x::Number) = nothing
+runtime_arguments(::Type{BFloat16}, x::BFloat16) = Any[x]
+runtime_arguments(::Type{Int8}, x::Int32) = Any[x]
+function runtime_arguments(::Type{BFloat16}, x::Float32)
+    # The leading bits of `x` as a `BFloat16`, rounded towards zero.
+    leading(x) = reinterpret(BFloat16, (reinterpret(UInt32, x) >> 16) % UInt16)
+    high = leading(x)
+    rest = x - Float32(high)
+    middle = leading(rest)
+    return Any[high, middle, BFloat16(rest - Float32(middle))]
+end
+
+# Whether argument `i` of `f` in a fused expression is compiled into the design
+# when it is a number.
+is_compiled(f, i) = false
+is_compiled(::typeof(shift_round_saturate), i) = i == 3
+fuse_node(x::Base.RefValue, product::Ref, arguments::Vector{Any}) =
     fuse_node(x[], product, arguments)
-fuse_node(x, product::Ref, arguments::Vector{NPUArray}) = error(
+fuse_node(x, product::Ref, arguments::Vector{Any}) = error(
     "IRON: cannot fuse a $(typeof(x)) into a matrix product; its operands are the \
     product, NPUArray vectors along its rows, and numbers"
 )
@@ -1149,13 +1237,16 @@ the product, and the function's vector arguments.
 """
 function fuse(bc::Broadcast.Broadcasted)
     product = Ref{MatMul}()
-    arguments = NPUArray[]
+    found = find_product(bc)
+    found === nothing && error("IRON: this broadcast expression has no matrix product in it")
+    product[] = found
+    arguments = Any[]
     tree = fuse_node(bc, product, arguments)
-    isassigned(product) || error("IRON: this broadcast expression has no matrix product in it")
     M = size(product[], 1)
     T = eltype(product[].a)
     E = argument_eltype(T)
     for x in arguments
+        x isa NPUArray || continue
         (length(x) == M && eltype(x) === E) || error(
             "IRON: a vector broadcast with this product of $T matrices needs $M \
             elements of $E, one per row of the product; got $(length(x)) of \
@@ -1173,6 +1264,20 @@ function fuse(bc::Broadcast.Broadcasted)
         "IRON: this broadcast expression does not depend on the matrix product in it"
     )
     return Fused{tree, length(arguments)}(), product[], arguments
+end
+
+# The first matrix product in a broadcast expression, or `nothing`.
+find_product(x) = nothing
+find_product(p::MatMul) = p
+find_product(x::Unevaluated) = find_product(x.broadcast)
+find_product(r::ColumnReduction) = find_product(r.x)
+find_product(x::Base.RefValue) = find_product(x[])
+function find_product(bc::Broadcast.Broadcasted)
+    for arg in bc.args
+        p = find_product(arg)
+        p === nothing || return p
+    end
+    return nothing
 end
 
 function Base.copy(bc::Broadcast.Broadcasted{MatMulStyle})

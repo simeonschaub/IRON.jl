@@ -7,14 +7,15 @@
     MatMulOp
 
 One product to compute: `c = fused(a * b, arguments...)`, or `c = a * b` when
-`fused` is `nothing`.
+`fused` is `nothing`. An argument is an `NPUArray` vector, or a number that is the
+same in every row (see [`runtime_arguments`](@ref)).
 """
 struct MatMulOp
     fused::Union{Nothing, Fused}
     c::NPUArray
     a::NPUArray
     b::NPUArray
-    arguments::Vector{NPUArray}
+    arguments::Vector{Any}
 end
 
 Base.size(op::MatMulOp) = (size(op.a, 1), size(op.a, 2), size(op.b, 2))
@@ -130,7 +131,7 @@ the plan was made for.
 
 A matrix that the layout can use where it is, is. Any other is copied to or from a
 zero-padded buffer of the plan's own on every call, as the vector arguments of
-fused functions always are. Calls of a plan from several tasks run one after
+fused functions, and the numbers the cores take at run time, always are. Calls of a plan from several tasks run one after
 another, each with the plan's buffers to itself; what the tasks do with the arrays
 they pass is theirs to coordinate.
 """
@@ -387,15 +388,41 @@ The plan for a launch of the products `ops` (a vector of [`MatMulOp`](@ref)). Wh
 identifies it is the kind of each product (its fused function, sizes and element
 types) and which arrays the products share, not the arrays themselves. It is
 compiled the first time it is asked for in a session and returned from then on;
-the compiled design itself is also kept on disk (see [`compile`](@ref)). Defining
-a fused function again, or a function it calls, makes the expression a new kind
-of product with a plan of its own. Tasks may ask at the same time: a plan is made
+the compiled design itself is also kept on disk (see [`compile`](@ref)). The
+numbers in a fused function that the cores take at run time are not part of
+its kind, the others are (see [`runtime_arguments`](@ref)). Defining a fused
+function again, or a function it calls, makes the expression a new kind of
+product with a plan of its own. Tasks may ask at the same time: a plan is made
 once.
+
+A plan keeps its design open on the device and holds the arrays it pads
+operands and results in; [`IRON.empty_plans!`](@ref) releases all of them.
 """
 function matmul_plan(ops::AbstractVector{MatMulOp})
     return lock(MATMUL_PLANS_LOCK) do
         get!(() -> make_plan(ops), MATMUL_PLANS, launch_key(ops))
     end
+end
+
+"""
+    IRON.empty_plans!()
+
+Forget the plans of the matrix products of this session (see
+[`matmul_plan`](@ref)): close their designs on the device and let the arrays they
+pad operands and results in be freed. A plan is kept for every kind of launch,
+and a program that computes products of many kinds, of many sizes for example,
+can call this to release what they hold. The next launch of each kind makes its
+plan again, from the design kept on disk if there is one.
+"""
+function empty_plans!()
+    lock(MATMUL_PLANS_LOCK) do
+        for plan in values(MATMUL_PLANS)
+            @lock plan.lock close_design!(plan.compiled)
+        end
+        empty!(MATMUL_PLANS)
+        empty!(FUSED_WORLDS)
+    end
+    return nothing
 end
 
 function make_plan(ops::AbstractVector{MatMulOp})
@@ -507,12 +534,16 @@ function pack_arguments!(bytes::AbstractMatrix{Int8}, rows::AbstractVector{Int32
     return bytes
 end
 
-# Gather the vector arguments of the function of `op`, each a vector or a matrix
-# of one column, into `gathered`.
+# Gather the vector arguments of the function of `op`, each a vector, a matrix of
+# one column or a number for every row, into `gathered`.
 function gather_arguments!(gathered::Staged, op::MatMulOp)
     for (q, x) in enumerate(op.arguments)
-        _bo_sync_from_device(x.bo)
-        gather!(gathered, q, vec(x.data))
+        if x isa Number
+            gather!(gathered, q, fill(x, size(op.c, 1)))
+        else
+            _bo_sync_from_device(x.bo)
+            gather!(gathered, q, vec(x.data))
+        end
     end
     _bo_sync_to_device(gathered.padded.bo)
     return nothing
@@ -541,7 +572,7 @@ function define_results!(ops::AbstractVector{MatMulOp})
     for op in ops
         check_defined(op.a)
         check_defined(op.b)
-        foreach(check_defined, op.arguments)
+        foreach(x -> x isa NPUArray && check_defined(x), op.arguments)
         op.c.undefined = nothing
     end
     return nothing
@@ -667,7 +698,7 @@ function fused_matmul!(c::NPUArray, fused, p::MatMul{S, T}, arguments) where {S,
             Int32 values from it, which `shift_round_saturate` can then narrow"
         )
     end
-    op = MatMulOp(fused, c, p.a, p.b, collect(NPUArray, arguments))
+    op = MatMulOp(fused, c, p.a, p.b, collect(Any, arguments))
     queue = pending()
     if queue === nothing
         run_products!([op])
@@ -725,9 +756,14 @@ function softmax(x::Union{MatMul, Unevaluated}; dims::Integer = 1)
     dims == 1 || return softmax(copy(x); dims)
     # Limited from below so that the products that follow stay clear of the
     # smallest `Float32`, where the cores' arithmetic loses its accuracy.
-    shifted = Broadcast.broadcasted(max, Broadcast.broadcasted(-, x, maximum(x; dims)), SOFTMAX_FLOOR)
+    shifted = Broadcast.broadcasted(above_softmax_floor, Broadcast.broadcasted(-, x, maximum(x; dims)))
     powers = Unevaluated(Broadcast.broadcasted(exp, shifted))
     scale = Broadcast.broadcasted(inv, sum(powers; dims))
     return Unevaluated(Broadcast.broadcasted(*, powers, scale))
 end
 fuses(::typeof(softmax)) = true
+
+# `x`, or the least exponent of a softmax if that is larger. A function rather
+# than `max` with a number, which would be taken at run time, and could not be
+# in a pass over long columns.
+above_softmax_floor(x) = max(x, SOFTMAX_FLOOR)
