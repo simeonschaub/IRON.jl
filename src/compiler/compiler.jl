@@ -113,10 +113,24 @@ Base.copy(kc::KernelContext) = KernelContext(
     kc.ctx, kc.ir, copy(kc.values), copy(kc.constants), copy(kc.indices)
 )
 
+"""
+    KernelError(msg, at = "")
+
+A lowering error in a kernel. The source location is empty when unavailable.
+"""
 struct KernelError <: Exception
     msg::String
+    at::String
 end
-Base.showerror(io::IO, e::KernelError) = print(io, "IRON: ", e.msg)
+KernelError(msg::AbstractString) = KernelError(msg, "")
+Base.showerror(io::IO, e::KernelError) = print(io, "IRON: ", e.msg, e.at)
+
+# The first frame identifies the call in the kernel even for inlined code.
+function source_at(ir::RegionIR.IR, op::RegionIR.Op)
+    frames = RegionIR.source_location(ir, op)
+    (isempty(frames) || first(frames).line <= 0) && return ""
+    return " at $(first(frames).file):$(first(frames).line)"
+end
 
 # Keep SSA values as handles and resolve literals and constant globals to Julia values.
 function julia_operand(ir::RegionIR.IR, o)
@@ -300,7 +314,15 @@ end
 function emit_block!(kc::KernelContext, block::IR.Block, r::RegionIR.Region)
     ir = kc.ir
     for op in RegionIR.ops(ir, r)
-        emit_op!(kc, block, op)
+        try
+            emit_op!(kc, block, op)
+        catch e
+            # Keep the location of the innermost operation that has one.
+            e isa KernelError && isempty(e.at) || rethrow()
+            at = source_at(ir, op)
+            isempty(at) && rethrow()
+            throw(KernelError(e.msg, at))
+        end
     end
     return nothing
 end
@@ -349,7 +371,7 @@ function emit_yield!(kc::KernelContext, block::IR.Block, r::RegionIR.Region)
     k = RegionIR.kind(ir, term)
     k == k"core.yield" || throw(
         KernelError(
-            "no lowering for $k (a kernel that returns early or throws)"
+            "no lowering for $k (a kernel that returns early or throws)", source_at(ir, term)
         )
     )
     values = IR.Value[
@@ -439,7 +461,7 @@ function check_region_owners(ir::RegionIR.IR)
         RegionIR.ownsregions(k) || return
         k in (k"scf.for", k"scf.while", k"core.if") && return
         what = k == k"core.loop" ? " (could not lower this loop to scf.for or scf.while)" : ""
-        throw(KernelError("no lowering for $k$what"))
+        throw(KernelError("no lowering for $k$what", source_at(ir, op)))
     end
     return nothing
 end

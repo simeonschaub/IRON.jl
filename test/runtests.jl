@@ -113,6 +113,7 @@ function matmul_vec!(
 end
 
 # Too few subscripts for the tile's rank.
+const BAD_RANK_LINE = @__LINE__() + 3
 function bad_rank(a::Tile{Float32, Tuple{4, 4}}, b::Tile{Float32, Tuple{4, 4}})
     for i in 1:4
         b[i, i] = a[i]
@@ -133,6 +134,7 @@ returns_value(a::Buf) = 1
 
 # The checked conversion can throw, which prevents loop promotion. Diagnose
 # the unsupported loop before trying to lower its undefined initial value.
+const CHECKED_COUNTER_LINE = @__LINE__() + 4     # the loop's body
 function checked_counter!(a::Buf, b::Buf)
     n = Int(a[1])
     for i in 0:(n - 1)
@@ -142,6 +144,7 @@ function checked_counter!(a::Buf, b::Buf)
 end
 
 # Reading y on the false branch would throw. Testing `@isdefined(y)` is safe.
+const MAYBE_UNDEFINED_LINE = @__LINE__() + 2
 function maybe_undefined(a::Buf, b::Buf)
     if a[1] > Int32(0)
         y = Int32(7)
@@ -151,6 +154,7 @@ function maybe_undefined(a::Buf, b::Buf)
 end
 
 # Here the variable holds no data, so only the `UndefVarError` check is left.
+const UNDEF_CHECK_LINE = @__LINE__() + 5
 function maybe_undefined_nothing(a::Buf, b::Buf)
     if a[1] > Int32(0)
         y = nothing
@@ -170,6 +174,7 @@ end
 # The callee comes from the tile and is unknown at compile time.
 struct Store end
 @noinline (x::Int32)(::Store, b::Buf) = (b[1] = x; nothing)
+const UNKNOWN_FUNCTION_LINE = @__LINE__() + 1
 calls_unknown_function(a::Buf, b::Buf) = (a[1](Store(), b); nothing)
 
 # The caller keeps the tile alive, so `GC.@preserve` needs no device code.
@@ -184,6 +189,7 @@ end
 # silently wrong kernel.
 @noinline unknown_op(x::Int32) = Base.inferencebarrier(x)::Int32
 
+const UNKNOWN_OP_LINE = @__LINE__() + 3
 function calls_unknown(a::Buf, b::Buf)
     for i in 1:1024
         b[i] = unknown_op(a[i])
@@ -191,7 +197,13 @@ function calls_unknown(a::Buf, b::Buf)
     return nothing
 end
 
+# Report the call site in the kernel even when the failing operation was inlined.
+@inline apply_unknown_op(x) = unknown_op(x)
+const INLINED_UNKNOWN_OP_LINE = @__LINE__() + 1
+calls_unknown_inlined(a::Buf, b::Buf) = (b[1] = apply_unknown_op(a[1]); nothing)
+
 # A return from inside an `if`, which `scf.if` cannot express.
+const EARLY_RETURN_LINE = @__LINE__() + 3
 function returns_early(a::Buf, b::Buf)
     if a[1] > Int32(0)
         return nothing
@@ -335,10 +347,22 @@ end
 
     @testset "unsupported kernels are rejected" begin
         @test_throws "must return nothing" lower(returns_value, Tuple{Buf})
-        @test_throws "no lowering registered" lower(calls_unknown, Tuple{Buf, Buf})
-        @test_throws "not known when compiling" lower(calls_unknown_function, Tuple{Buf, Buf})
-        @test_throws "no lowering for core.return" lower(returns_early, Tuple{Buf, Buf})
-        @test_throws "no lowering for core.loop" lower(checked_counter!, Tuple{Buf, Buf})
+        here = @__FILE__
+        @test_throws ["no lowering registered for unknown_op", "at $here:$UNKNOWN_OP_LINE"] lower(
+            calls_unknown, Tuple{Buf, Buf}
+        )
+        @test_throws ["no lowering registered for unknown_op", "at $here:$INLINED_UNKNOWN_OP_LINE"] lower(
+            calls_unknown_inlined, Tuple{Buf, Buf}
+        )
+        @test_throws "not known when compiling at $here:$UNKNOWN_FUNCTION_LINE" lower(
+            calls_unknown_function, Tuple{Buf, Buf}
+        )
+        @test_throws ["no lowering for core.return", "at $here:$EARLY_RETURN_LINE"] lower(
+            returns_early, Tuple{Buf, Buf}
+        )
+        @test_throws ["no lowering for core.loop", "at $here:$CHECKED_COUNTER_LINE"] lower(
+            checked_counter!, Tuple{Buf, Buf}
+        )
     end
 
     @testset "unsupported designs are rejected" begin
@@ -423,7 +447,7 @@ end
         # carries more than one result.
         @test occursin(r"memref\.store %[\w#]+, %\w+\[%\w+, %\w+\] : memref<2x4xf32>", ir)
 
-        @test_throws "takes 2 subscripts, got 1" lower(
+        @test_throws "takes 2 subscripts, got 1 at $(@__FILE__):$BAD_RANK_LINE" lower(
             bad_rank, Tuple{Tile{Float32, Tuple{4, 4}}, Tile{Float32, Tuple{4, 4}}}
         )
     end
@@ -606,10 +630,10 @@ end
     include("loops.jl")
 
     @testset "undefined variables" begin
-        @test_throws "undefined on some path" lower(
+        @test_throws "undefined on some path at $(@__FILE__):$MAYBE_UNDEFINED_LINE" lower(
             maybe_undefined, Tuple{Buf, Buf}
         )
-        @test_throws "no lowering for julia.throw_undef_if_not" lower(
+        @test_throws "no lowering for julia.throw_undef_if_not at $(@__FILE__):$UNDEF_CHECK_LINE" lower(
             maybe_undefined_nothing, Tuple{Buf, Buf}
         )
         for x in (-1, 0, 1)
