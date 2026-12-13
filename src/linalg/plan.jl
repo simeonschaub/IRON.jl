@@ -506,6 +506,17 @@ function pack_arguments!(bytes::AbstractMatrix{Int8}, rows::AbstractVector{Int32
     return bytes
 end
 
+# Gather the vector arguments of the function of `op`, each a vector or a matrix
+# of one column, into `gathered`.
+function gather_arguments!(gathered::Staged, op::MatMulOp)
+    for (q, x) in enumerate(op.arguments)
+        _bo_sync_from_device(x.bo)
+        gather!(gathered, q, vec(x.data))
+    end
+    _bo_sync_to_device(gathered.padded.bo)
+    return nothing
+end
+
 function stage_in!(s::Staged, x::NPUArray)
     _bo_sync_from_device(x.bo)
     copy_blocks!(s.padded.data, x.data, s, false)
@@ -548,11 +559,7 @@ function launch!(plan::MatMulPlan, ops::AbstractVector{MatMulOp})
     end
     for (op, gathered) in zip(ops, plan.arguments)
         gathered === nothing && continue
-        for (q, x) in enumerate(op.arguments)
-            _bo_sync_from_device(x.bo)
-            gather!(gathered, q, x.data)
-        end
-        _bo_sync_to_device(gathered.padded.bo)
+        gather_arguments!(gathered, op)
         push!(buffers, gathered.padded)
     end
     append!(buffers, plan.intermediates)

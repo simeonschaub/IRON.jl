@@ -902,3 +902,22 @@ end
     copyto!(second, zeros(Float32, 64, 64))
     @test second.undefined === nothing && Array(second) == zeros(Float32, 64, 64)
 end
+
+@testset "vector arguments given as matrices of one column" begin
+    # A bias may be an `M x 1` matrix; it is gathered like a vector.
+    for (T, E, k) in ((BFloat16, BFloat16, 64), (Int8, Int32, 16))
+        M = 32
+        W, x = host_array(T, M, k), host_array(T, k, 64)
+        bias = NPUArray{E, 2}(nothing, reshape(E.(1:M), M, 1))
+        c = host_array(IRON.acctype(T), M, 64)
+        fused, product, arguments = fuse(Broadcast.instantiate(Broadcast.broadcasted(+, lazy_product(W, x), bias)))
+        @test only(arguments) === bias
+        op = MatMulOp(fused, c, W, x, arguments)
+        gathered = IRON.Staged(0, host_array(T, M, k), M, M)
+        IRON.gather_arguments!(gathered, op)
+        expected = host_array(T, M, k)
+        IRON.gather!(IRON.Staged(0, expected, M, M), 1, E.(1:M))
+        @test gathered.padded.data == expected.data
+        @test any(!iszero, expected.data)
+    end
+end
