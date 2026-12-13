@@ -137,6 +137,10 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, jblock, inst, ::typ
 end
 
 function emit_intrinsic!(kc::KernelContext, block::IR.Block, jblock, inst, ::typeof(vsrs), ops)
+    from, to = eltype(argtype(jblock, ops[2])), eltype(inst[:type])
+    (from <: Signed && to <: Signed) || error(
+        "IRON: `vsrs` narrows signed integers, not $from to $to"
+    )
     return push_result!(
         block,
         create_op(
@@ -158,31 +162,51 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, jblock, inst, ::typ
     return nothing
 end
 
-# A reduction of a vector's lanes to a scalar is a `vector.reduction`.
+# A reduction of a vector's lanes to a scalar is a `vector.reduction`. The vector
+# unit's largest lane is the signed one, whatever the reduction says: of unsigned
+# lanes it is taken with their top bits flipped, which orders them as signed
+# integers, and the bit is flipped back in the result.
 for (f, float_kind, int_kind) in ((:vreduce_add, "add", "add"), (:vreduce_max, "maximumf", "maxsi"))
     @eval function emit_intrinsic!(kc::KernelContext, block::IR.Block, jblock, inst, ::typeof($f), ops)
+        T = inst[:type]
         source = lookup!(kc, block, ops[1])
-        kind = inst[:type] <: AbstractFloat ? $float_kind : $int_kind
-        return push_result!(
+        flip = T <: Unsigned && $(f === :vreduce_max)
+        if flip
+            top = lookup!(kc, block, typemin(signed(T)))
+            tops = push_result!(block, vector.broadcast(top; vector = IR.type(source), location = loc(kc.ctx)))
+            source = push_result!(block, arith.xori(source, tops; result = IR.type(source), location = loc(kc.ctx)))
+        end
+        kind = T <: AbstractFloat ? $float_kind : $int_kind
+        result = push_result!(
             block,
             vector.reduction(
-                source; dest = mlir_type(kc.ctx, inst[:type]),
+                source; dest = mlir_type(kc.ctx, T),
                 kind = opaque_attr("#vector.kind<$kind>"; context = kc.ctx), location = loc(kc.ctx),
             ),
         )
+        flip || return result
+        return push_result!(block, arith.xori(result, top; result = mlir_type(kc.ctx, T), location = loc(kc.ctx)))
     end
 end
 
 # Elementwise vector arithmetic is `arith` over a vector type, not a separate
 # dialect: `arith.mulf %a, %b : vector<8xf32>` is what convert-vector-to-aievec
 # turns into an `aievec.mul_elem`.
-for (f, float_op, int_op) in (
-        (:vadd, :(arith.addf), :(arith.addi)), (:vsub, :(arith.subf), :(arith.subi)),
-        (:vmul, :(arith.mulf), :(arith.muli)), (:vdiv, :(arith.divf), :(arith.divsi)),
-        (:vmax, :(arith.maximumf), :(arith.maxsi)), (:vmin, :(arith.minimumf), :(arith.minsi)),
+for (f, float_op, int_op, unsigned_op) in (
+        (:vadd, :(arith.addf), :(arith.addi), :(arith.addi)),
+        (:vsub, :(arith.subf), :(arith.subi), :(arith.subi)),
+        (:vmul, :(arith.mulf), :(arith.muli), :(arith.muli)),
+        (:vdiv, :(arith.divf), :(arith.divsi), :(arith.divui)),
+        (:vmax, :(arith.maximumf), :(arith.maxsi), :(arith.maxui)),
+        (:vmin, :(arith.minimumf), :(arith.minsi), :(arith.minui)),
     )
     @eval function emit_intrinsic!(kc::KernelContext, block::IR.Block, jblock, inst, ::typeof($f), ops)
-        builder = eltype(inst[:type]) <: AbstractFloat ? $float_op : $int_op
+        T = eltype(inst[:type])
+        (T === UInt8 && $(f in (:vmax, :vmin))) && error(
+            "IRON: `max` and `min` do not compile for $(inst[:type]): 8-bit lanes compare \
+            as signed only"
+        )
+        builder = T <: AbstractFloat ? $float_op : T <: Unsigned ? $unsigned_op : $int_op
         a, b = (lookup!(kc, block, o) for o in ops)
         result = mlir_type(kc.ctx, inst[:type])
         if builder === arith.subf && is_widened(b)

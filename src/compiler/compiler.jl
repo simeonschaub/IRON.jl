@@ -49,7 +49,9 @@ function matrix_type(ctx::IR.Context, ::Type{Mat{R, C, T}}) where {R, C, T}
 end
 
 # Julia intrinsic => (MLIR builder, cmpi predicate or nothing).
-# arith.cmpi predicates: 0 eq, 1 ne, 2 slt, 3 sle, 4 sgt, 5 sge.
+# arith.cmpi predicates: 0 eq, 1 ne, 2 slt, 3 sle, 4 sgt, 5 sge, 6 ult, 7 ule.
+# Integers are signless in MLIR, so the unsigned intrinsics have operations of
+# their own.
 const ARITH_OPS = Dict{Any, Tuple{Any, Union{Nothing, Int}}}(
     Base.add_int => (arith.addi, nothing),
     Base.sub_int => (arith.subi, nothing),
@@ -57,6 +59,10 @@ const ARITH_OPS = Dict{Any, Tuple{Any, Union{Nothing, Int}}}(
     Base.sdiv_int => (arith.divsi, nothing),
     Base.srem_int => (arith.remsi, nothing),
     Base.checked_srem_int => (arith.remsi, nothing),
+    Base.udiv_int => (arith.divui, nothing),
+    Base.checked_udiv_int => (arith.divui, nothing),
+    Base.urem_int => (arith.remui, nothing),
+    Base.checked_urem_int => (arith.remui, nothing),
     Base.and_int => (arith.andi, nothing),
     Base.or_int => (arith.ori, nothing),
     Base.xor_int => (arith.xori, nothing),
@@ -66,6 +72,8 @@ const ARITH_OPS = Dict{Any, Tuple{Any, Union{Nothing, Int}}}(
     Base.div_float => (arith.divf, nothing),
     Base.slt_int => (arith.cmpi, 2),
     Base.sle_int => (arith.cmpi, 3),
+    Base.ult_int => (arith.cmpi, 6),
+    Base.ule_int => (arith.cmpi, 7),
     Base.eq_int => (arith.cmpi, 0),
     Base.ne_int => (arith.cmpi, 1),
     Base.:(===) => (arith.cmpi, 0),
@@ -85,7 +93,9 @@ const CONVERT_OPS = Dict{Any, Any}(
     Base.zext_int => arith.extui,
     Base.trunc_int => arith.trunci,
     Base.sitofp => arith.sitofp,
+    Base.uitofp => arith.uitofp,
     Base.fptosi => arith.fptosi,
+    Base.fptoui => arith.fptoui,
 )
 
 """

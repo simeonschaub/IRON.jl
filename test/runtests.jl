@@ -15,6 +15,29 @@ function max_window!(a::Tile{Int32, Tuple{64}}, o::Tile{Int32, Tuple{64}})
     return nothing
 end
 
+# The operations whose signed and unsigned forms differ, on unsigned lanes.
+function unsigned_lanes!(a::Tile{T, Tuple{128}}, o::Tile{T, Tuple{128}}) where {T}
+    V = Vec{64 ÷ sizeof(T), T}
+    x, y = vload(V, a, 1), vload(V, a, 65)
+    vstore!(max(x, y), o, 1)
+    vstore!(vselect(vlt(x, y), min(x, y), x / y), o, 65)
+    o[128] = maximum(x)
+    return nothing
+end
+
+function unsigned_scalars!(a::Tile{UInt32, Tuple{4}}, o::Tile{Float32, Tuple{4}})
+    x, y = a[1], a[2]
+    a[3] = x < y ? div(x, y) : rem(x, y)
+    o[1] = Float32(x)
+    a[4] = unsafe_trunc(UInt32, o[2])
+    return nothing
+end
+
+function narrows_unsigned!(a::Tile{UInt32, Tuple{64}}, o::Tile{UInt8, Tuple{64}})
+    vstore!(vsrs(Vec{64, UInt8}, vload(Vec{64, UInt32}, a, 1), Int32(2)), o, 1)
+    return nothing
+end
+
 function window_too_far!(a::Tile{Int32, Tuple{64}})
     V = Vec{16, Int32}
     vstore!(vwindow(vload(V, a, 1), vload(V, a, 17), 17), a, 33)
@@ -648,6 +671,37 @@ end
         )
         @test occursin("vector.load", lower(loads_last_columns!, Tuple{T48, T16}))
         @test_throws "covers elements -3 to 12" lower(loads_from_column_zero!, Tuple{T48, T16})
+    end
+
+    @testset "unsigned lanes and scalars" begin
+        # Integers are signless in MLIR: each operation says how it reads them.
+        ir = lower(unsigned_lanes!, Tuple{Tile{UInt16, Tuple{128}}, Tile{UInt16, Tuple{128}}})
+        @test occursin(r"arith\.maxui .*vector<32xi16>", ir)
+        @test occursin(r"arith\.minui .*vector<32xi16>", ir)
+        @test occursin(r"arith\.divui .*vector<32xi16>", ir)
+        @test occursin(r"arith\.cmpi ult, .*vector<32xi16>", ir)
+        # The vector unit's reduction is signed: unsigned lanes are reduced with
+        # their top bits flipped.
+        @test occursin(r"arith\.xori .*vector<32xi16>", ir)
+        @test occursin(r"vector\.reduction <maxsi>, .*vector<32xi16>", ir)
+        @test occursin(r"arith\.xori .*: i16", ir)
+        @test !occursin(r"arith\.(maxsi|minsi|divsi)|<maxui>|cmpi slt", ir)
+        signed = lower(unsigned_lanes!, Tuple{Tile{Int16, Tuple{128}}, Tile{Int16, Tuple{128}}})
+        @test occursin(r"arith\.maxsi .*vector<32xi16>", signed)
+        @test occursin(r"vector\.reduction <maxsi>, .*vector<32xi16>", signed)
+        @test !occursin("arith.xori", signed)
+        @test occursin(r"arith\.cmpi slt, .*vector<32xi16>", signed)
+        @test_throws "8-bit lanes compare as signed only" lower(
+            unsigned_lanes!, Tuple{Tile{UInt8, Tuple{128}}, Tile{UInt8, Tuple{128}}}
+        )
+        @test_throws "narrows signed integers" lower(
+            narrows_unsigned!, Tuple{Tile{UInt32, Tuple{64}}, Tile{UInt8, Tuple{64}}}
+        )
+        scalar = lower(unsigned_scalars!, Tuple{Tile{UInt32, Tuple{4}}, Tile{Float32, Tuple{4}}})
+        @test occursin("arith.cmpi ult", scalar)
+        @test occursin("arith.divui", scalar) && occursin("arith.remui", scalar)
+        @test occursin("arith.uitofp", scalar) && occursin("arith.fptoui", scalar)
+        @test !occursin(r"arith\.(divsi|remsi|sitofp|fptosi)|cmpi slt", scalar)
     end
 
     @testset "vector kernels" begin
