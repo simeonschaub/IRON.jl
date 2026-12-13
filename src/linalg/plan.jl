@@ -81,12 +81,13 @@ function inner_layouts(::Type{Int8}, Ks)
 end
 
 # Whether the launch of `ops` is a staged design: always for `BFloat16`, and for
-# `Int8` unless it is one plain product, which has a design of its own with
-# taller tiles.
+# `Int8` unless it is one plain product of two distinct matrices, which has a
+# design of its own with taller tiles and a buffer for each.
 function is_staged(ops::AbstractVector{MatMulOp})
     T = operand_type(first(ops))
     op = first(ops)
-    return T !== Int8 || length(ops) > 1 || op.fused !== nothing || eltype(op.c) !== acctype(T)
+    return T !== Int8 || length(ops) > 1 || op.fused !== nothing || eltype(op.c) !== acctype(T) ||
+        op.a === op.b
 end
 
 """

@@ -271,6 +271,15 @@ end
     @test_throws "stored as Float32" launch_layout([MatMulOp(nothing, host_array(Int32, 512, 1024), W2, h1, NPUArray[])])
     square = host_array(BFloat16, 33, 33)
     @test_throws "both operands" launch_layout([MatMulOp(nothing, host_array(Float32, 33, 33), square, square, NPUArray[])])
+    # A plain `Int8` product has a design with a buffer for each operand; a
+    # matrix that is both is one buffer, of a staged design.
+    i8, j8 = host_array(Int8, 128, 128), host_array(Int8, 128, 128)
+    @test !is_staged([MatMulOp(nothing, host_array(Int32, 128, 128), i8, j8, NPUArray[])])
+    squared = [MatMulOp(nothing, host_array(Int32, 128, 128), i8, i8, NPUArray[])]
+    @test is_staged(squared)
+    layout, padded = launch_layout(squared)
+    @test only(layout.stages).a == only(layout.stages).b == 1 && only(layout.stages).c == 2
+    @test only(padded).a === only(padded).b === only(padded).c === nothing
 end
 
 @testset "staged matmul design" begin
