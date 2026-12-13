@@ -51,9 +51,10 @@ function conv_core_bytes(X, Y, O, WC, xs, ys, xb, stack)
         aligned(16 * sizeof(O)) + stack
 end
 
-# The stack of a core of a convolution design. The accumulators of a pooling
-# window and the function's values are kept in registers, and what spills of
-# them goes here; `aiecc` rejects a design whose cores need more.
+# The least stack a core of a convolution design is given; it gets what its
+# buffers leave of its memory. The accumulators of a pooling window and the
+# function's values are kept in registers, and what spills of them goes there;
+# `aiecc` rejects a design whose cores need more.
 const CONV_STACK = 2048
 
 # Where column `c` of `cols` starts in a batch of `N` images, `4 L` per column.
@@ -123,6 +124,7 @@ function conv_program(
     used <= CORE_MEMORY || error(
         "IRON: a core of this convolution design needs $used bytes of its $CORE_MEMORY"
     )
+    stack = CONV_STACK + (CORE_MEMORY - used) ÷ 64 * 64
 
     Wt = Tile{BFloat16, Tuple{16, columns}}
     x_in = [ObjectFifo{Tile{BFloat16, Tuple{4 * X}}}("x_in$c") for c in 1:cols]
@@ -146,7 +148,7 @@ function conv_program(
                 Tile{BFloat16, Tuple{xs}}, Tile{O, Tuple{ys}}, Tile{O, Tuple{16}},
                 Tile{BFloat16, Tuple{16, xb}},
             ),
-            stack_size = CONV_STACK,
+            stack_size = stack,
         )
         start!(rt, worker)
     end
