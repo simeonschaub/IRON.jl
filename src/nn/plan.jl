@@ -5,16 +5,20 @@
 """
     ConvOp
 
-One convolution to compute: `y = fused(conv(x, w), arguments...)`, or
-`y = conv(x, w)` when `fused` is `nothing`.
+One convolution to compute: `y = fused(conv(x, w; flipped), arguments...)`, or
+`y = conv(x, w; flipped)` when `fused` is `nothing`.
 """
 struct ConvOp
     fused::Union{Nothing, Fused}
     y::NPUArray
     x::NPUArray
     w::NPUArray
+    flipped::Bool
     arguments::Vector{Any}
 end
+
+destination(op::ConvOp) = op.y
+op_name(::ConvOp) = "convolution"
 
 # The `ConvKernel` of `op` for `G` images at a time.
 function conv_kernel(op::ConvOp, G::Integer)
@@ -40,10 +44,10 @@ function fused_conv!(y::NPUArray, fused, c::Conv, arguments)
         "IRON: the destination of a convolution cannot be one of its operands"
     )
     fused === nothing && eltype(y) !== Float32 && (fused = Fused{Product, 0}())
-    op = ConvOp(fused, y, c.x, c.w, collect(Any, arguments))
+    op = ConvOp(fused, y, c.x, c.w, c.flipped, collect(Any, arguments))
     queue = pending()
     if queue === nothing
-        conv_plan([op])([op])
+        run_ops!([op])
     else
         push!(queue, op)
     end
@@ -133,18 +137,22 @@ function conv_layout(ops::AbstractVector{ConvOp})
 end
 
 """
-    pack_conv_weights!(columns, w, arguments, kernel)
+    pack_conv_weights!(columns, w, arguments, kernel; flipped = false)
 
 Write the kernels `w` (`KW x KH x Cin x Cout`) and the `arguments`, vectors of
 one element per output channel or numbers, into `columns`, a `16 x n` matrix of `BFloat16`,
 as a [`ConvKernel`](@ref) reads them: for output channels `16 b + 1` to
 `16 b + 16`, a column per element of a kernel in the order the image is read
 (`KW` fastest, then `KH`, then the input channels), followed by a column per
-argument. The kernels are stored flipped, as the convolution applies them. Lanes
+argument. The kernels are stored flipped, as the convolution applies them, or as
+they are if they are `flipped` already (a cross-correlation). Lanes
 past the last channel are zero. Where the kernel holds two positions in a vector
 (up to 8 channels pooled 2 x 2), lanes 9 to 16 repeat lanes 1 to 8.
 """
-function pack_conv_weights!(columns::AbstractMatrix, w::AbstractArray{<:Any, 4}, arguments, kernel::ConvKernel)
+function pack_conv_weights!(
+        columns::AbstractMatrix, w::AbstractArray{<:Any, 4}, arguments, kernel::ConvKernel;
+        flipped::Bool = false,
+    )
     g = conv_geometry(kernel)
     KW, KH, Cin, C = size(w)
     (KW, KH, Cin) == (g.KW, g.KH, g.Cin) && length(arguments) == g.Q || throw(
@@ -156,7 +164,7 @@ function pack_conv_weights!(columns::AbstractMatrix, w::AbstractArray{<:Any, 4},
         b, lane = divrem(o - 1, 16)
         lane += 8 * half
         for ci in 0:(Cin - 1), kh in 0:(KH - 1), kw in 1:KW
-            columns[lane + 1, b * width + (ci * KH + kh) * KW + kw] = w[KW - kw + 1, KH - kh, ci + 1, o]
+            columns[lane + 1, b * width + (ci * KH + kh) * KW + kw] = flipped ? w[kw, kh + 1, ci + 1, o] : w[KW - kw + 1, KH - kh, ci + 1, o]
         end
         for (q, a) in enumerate(arguments)
             columns[lane + 1, b * width + g.K + q] = a isa Number ? a : a[o]
@@ -248,13 +256,20 @@ end
 (plan::ConvPlan)(ops::AbstractVector{ConvOp}) = @lock plan.lock launch!(plan, ops)
 
 function launch!(plan::ConvPlan, ops::AbstractVector{ConvOp})
+    # Each reads what the ones before it store, and stores all of its result.
+    for op in ops
+        check_defined(op.x)
+        check_defined(op.w)
+        foreach(a -> a isa NPUArray && check_defined(a), op.arguments)
+        op.y.undefined = nothing
+    end
     arrays, _ = conv_arrays(ops)
     weights = plan.weights.data
     for (s, (op, kernel)) in enumerate(zip(ops, plan.layout.kernels))
         _bo_sync_from_device(op.w.bo)
         foreach(a -> a isa NPUArray && _bo_sync_from_device(a.bo), op.arguments)
         values = Any[a isa NPUArray ? a.data : a for a in op.arguments]
-        pack_conv_weights!(view(weights, :, :, s), op.w.data, values, kernel)
+        pack_conv_weights!(view(weights, :, :, s), op.w.data, values, kernel; flipped = op.flipped)
     end
     _bo_sync_to_device(plan.weights.bo)
     run!(plan.compiled, arrays..., plan.weights; sync = false)

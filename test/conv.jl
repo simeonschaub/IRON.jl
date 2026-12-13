@@ -1,73 +1,78 @@
-# Tests for convolutions of `NPUArray`s: `conv` and `maxpool` on the host, the
-# `@fuse` rewrite and the fused function, the layout of a launch, the weights as
-# the cores read them and the design. None of them needs the toolchain or an NPU.
+# Tests for convolutions of `NPUArray`s: `NNlib.conv` and `NNlib.maxpool` of them,
+# the `@fuse` rewrite and the fused function, the layout of a launch, the weights
+# as the cores read them and the design. None of them needs the toolchain or an
+# NPU.
 
-using IRON: conv, maxpool, Conv, Pooled, Pool, ConvOp, ConvKernel, ConvStage, ConvStyle, lazy_call,
+using IRON: Conv, Pooled, Pool, ConvOp, ConvKernel, ConvStage, ConvStyle, lazy_call,
     fuse_conv, conv_layout, conv_program, conv_geometry, pack_conv_weights!, object_length,
     conv_rounds, weight_columns, column_view, shares_launch, conv_core_bytes, CORE_MEMORY,
     access_pattern
+using NNlib: conv, maxpool, DenseConvDims
 
-# The convolution as `NNlib.conv` defines it, element by element.
-function conv_reference(x, w)
-    KW, KH, C, O = size(w)
-    W, H, _, N = size(x)
-    y = zeros(Float32, W - KW + 1, H - KH + 1, O, N)
-    for n in 1:N, o in 1:O, j in axes(y, 2), i in axes(y, 1)
-        y[i, j, o, n] = sum(
-            Float32(x[i + a, j + b, c, n]) * Float32(w[KW - a, KH - b, c, o])
-                for a in 0:(KW - 1), b in 0:(KH - 1), c in 1:C
-        )
-    end
-    return y
-end
+const NNlibExt = Base.get_extension(IRON, :IRONNNlibExt)
 
-@testset "convolution and pooling on the host" begin
-    x = rand(Float32, 9, 7, 3, 2)
-    w = randn(Float32, 3, 2, 3, 5)
-    @test conv(x, w) ≈ conv_reference(x, w)
-    @test size(conv(x, w)) == (7, 6, 5, 2)
-    # `BFloat16` operands are multiplied and added in `Float32`.
-    xb, wb = BFloat16.(x), BFloat16.(w)
-    @test conv(xb, wb) isa Array{Float32, 4}
-    @test conv(xb, wb) ≈ conv_reference(xb, wb)
-    @test_throws DimensionMismatch conv(x, randn(Float32, 3, 3, 2, 1))
-    @test_throws DimensionMismatch conv(x, randn(Float32, 10, 3, 3, 1))
+@testset "NNlib's conv and maxpool of NPUArrays" begin
+    X, K = host_array(BFloat16, 28, 28, 1, 8), host_array(BFloat16, 5, 5, 1, 6)
+    node(args...; kwargs...) = NNlibExt.conv_node(args...; kwargs...)
+    @test node(X, K) isa Conv{Float32}
+    @test !node(X, K).flipped && node(X, K; flipped = true).flipped
+    @test size(node(X, K)) == (24, 24, 6, 8)
+    # What NNlib calls no stride, padding or dilation, in all its forms.
+    @test node(X, K; stride = (1, 1), pad = (0, 0, 0, 0), dilation = (1, 1), groups = 1) isa Conv
+    @test_throws "got stride = 2" node(X, K; stride = 2)
+    @test_throws "got pad = (1, 1), dilation = 2" node(X, K; pad = (1, 1), dilation = 2)
+    @test_throws "groups = 2" node(X, K; groups = 2)
+    # The form Flux's `Conv` calls.
+    x, w = zeros(Float32, 28, 28, 1, 8), zeros(Float32, 5, 5, 1, 6)
+    @test node(X, K, DenseConvDims(x, w; flipkernel = true)).flipped
+    @test !node(X, K, DenseConvDims(x, w)).flipped
+    @test_throws "stride = (2, 2)" node(X, K, DenseConvDims(x, w; stride = 2))
+    @test_throws DimensionMismatch node(X, K, DenseConvDims(zeros(Float32, 24, 24, 1, 8), w))
+    @test_throws "no keyword" node(X, K, DenseConvDims(x, w); stride = 1)
 
-    # Windows side by side, the last ones dropped where they do not fit.
-    y = reshape(Float32.(1:(5 * 4 * 2 * 1)), 5, 4, 2, 1)
-    @test maxpool(y, 2) == reshape(Float32[7, 9, 17, 19, 27, 29, 37, 39], 2, 2, 2, 1)
-    @test maxpool(y, 1) == y
-    @test_throws ArgumentError maxpool(y, 5)
+    @test_throws "BFloat16 images" Conv(host_array(Float32, 28, 28, 1, 8), K)
+    @test_throws DimensionMismatch Conv(X, host_array(BFloat16, 5, 5, 2, 6))
+    @test_throws "no elements until" Conv(X, K)[1]
+    @test Broadcast.BroadcastStyle(typeof(Conv(X, K))) === ConvStyle()
+
+    c = Conv(X, K)
+    @test maxpool(c, (2, 2)) isa Pooled{Float32}
+    @test size(maxpool(c, (2, 2); stride = 2)) == (12, 12, 6, 8)
+    @test size(maxpool(c, (5, 5))) == (4, 4, 6, 8)
+    @test_throws "a window of 2 x 3" maxpool(c, (2, 3))
+    @test_throws "stride = (1, 1)" maxpool(c, (2, 2); stride = (1, 1))
+    @test_throws "pad = 1" maxpool(c, (2, 2); pad = 1)
+    @test_throws "ceil_mode" maxpool(c, (2, 2); ceil_mode = true)
+    @test_throws "pooled once" maxpool(maxpool(c, (2, 2)), (2, 2))
+    @test_throws "as part of the convolution" maxpool(X, (2, 2))
+    @test_throws ArgumentError maxpool(c, (25, 25))
 end
 
 @testset "@fuse and convolutions" begin
     calls(ex) = ex isa Expr ? vcat((ex.head === :call ? [ex.args[1]] : [])..., map(calls, ex.args)...) : []
     lazy(ex) = count(==(lazy_call), calls(IRON.fuse_products(ex, false)))
-    @test lazy(:(h = BFloat16.(maxpool(relu.(conv(x, w) .+ b), 2)))) == 1
-    @test lazy(:(h .= relu.(IRON.conv(x, w)))) == 1
+    @test lazy(:(h = BFloat16.(maxpool(relu.(conv(x, w) .+ b), (2, 2))))) == 1
+    @test lazy(:(h .= relu.(NNlib.conv(x, w; flipped = true)))) == 1
     @test lazy(:(h = conv(x, w))) == 0
-    # A `conv` of anything but `NPUArray`s is that function's.
+    # `conv` of host arrays, or a function of another name, is that function's.
     @test lazy_call(+, 1, 2) == 3
     x, w = rand(Float32, 6, 6, 2, 3), rand(Float32, 3, 3, 2, 4)
     b = rand(Float32, 1, 1, 4)
-    @test (@fuse maxpool(relu.(conv(x, w) .+ b), 2)) == maxpool(relu.(conv(x, w) .+ b), 2)
+    @test (@fuse maxpool(relu.(conv(x, w) .+ b), (2, 2))) == maxpool(relu.(conv(x, w) .+ b), (2, 2))
+    @test lazy_call(conv, x, w; flipped = true) == conv(x, w; flipped = true)
 
     # A network written for `NPUArray`s means the same on host arrays.
     @fuse function net(x, w1, b1, W, c)
-        h = BFloat16.(maxpool(relu.(conv(x, w1) .+ b1), 2))
+        h = BFloat16.(maxpool(relu.(conv(x, w1) .+ b1), (2, 2)))
         return W * reshape(h, :, size(h, 4)) .+ c
     end
     W, c = rand(Float32, 5, 2 * 2 * 4), rand(Float32, 5)
-    @test net(x, w, b, W, c) == W * reshape(BFloat16.(maxpool(relu.(conv(x, w) .+ b), 2)), 16, 3) .+ c
+    @test net(x, w, b, W, c) == W * reshape(BFloat16.(maxpool(relu.(conv(x, w) .+ b), (2, 2))), 16, 3) .+ c
 
     X, K = host_array(BFloat16, 28, 28, 1, 8), host_array(BFloat16, 5, 5, 1, 6)
     @test lazy_call(conv, X, K) isa Conv{Float32}
-    @test size(Conv(X, K)) == (24, 24, 6, 8)
-    @test_throws "BFloat16 images" Conv(host_array(Float32, 28, 28, 1, 8), K)
-    @test_throws DimensionMismatch Conv(X, host_array(BFloat16, 5, 5, 2, 6))
-    @test_throws "no elements until" Conv(X, K)[1]
-    @test_throws "as part of the convolution" maxpool(X, 2)
-    @test Broadcast.BroadcastStyle(typeof(Conv(X, K))) === ConvStyle()
+    @test lazy_call(conv, X, K; flipped = true).flipped
+    @test_throws "stride = 2" lazy_call(conv, X, K; stride = 2)
 end
 
 @testset "functions fused into a convolution" begin
@@ -75,7 +80,7 @@ end
     bias = host_array(BFloat16, 1, 1, 6)
     c = Conv(X, K)
     inner = Broadcast.broadcasted(relu, Broadcast.broadcasted(+, c, bias))
-    pooled = maxpool(IRON.Unevaluated(inner), 2)
+    pooled = maxpool(IRON.Unevaluated(inner), (2, 2))
     @test pooled isa Pooled{Float32}
     @test size(pooled) == (12, 12, 6, 8)
     fused, product, arguments = fuse_conv(Broadcast.instantiate(Broadcast.broadcasted(BFloat16, pooled)))
@@ -83,17 +88,21 @@ end
     @test fused === Fused{Apply{Type{BFloat16}, Tuple{Pool{2, Apply{typeof(relu), Tuple{Apply{typeof(+), Tuple{Product, Argument{1}}}}}}}}, 1}()
     # The convolution itself, as `copy` computes it.
     @test fuse_conv(Broadcast.instantiate(Broadcast.broadcasted(identity, c)))[1] === nothing
+    # A `BFloat16` number is an argument, given at run time; a `Float32` is compiled in.
+    fused, _, arguments = fuse_conv(Broadcast.instantiate(Broadcast.broadcasted(*, Broadcast.broadcasted(+, c, BFloat16(2)), 0.5f0)))
+    @test arguments == [BFloat16(2)]
+    @test fused === Fused{Apply{typeof(*), Tuple{Apply{typeof(+), Tuple{Product, IRON.Scalar{1, BFloat16}}}, Literal{0.5f0}}}, 1}()
 
     @test_throws "a BFloat16 element per output channel" fuse_conv(Broadcast.instantiate(Broadcast.broadcasted(+, c, host_array(Float32, 1, 1, 6))))
     @test_throws "1 x 1 x channels" fuse_conv(Broadcast.instantiate(Broadcast.broadcasted(+, c, host_array(BFloat16, 1, 24, 6))))
-    @test_throws "pooled once" maxpool(pooled, 2)
-    twice = Broadcast.broadcasted(+, pooled, maxpool(IRON.Unevaluated(Broadcast.broadcasted(relu, c)), 2))
+    twice = Broadcast.broadcasted(+, pooled, maxpool(IRON.Unevaluated(Broadcast.broadcasted(relu, c)), (2, 2)))
     @test_throws "different poolings" fuse_conv(Broadcast.instantiate(twice))
     @test_throws "one convolution" fuse_conv(Broadcast.instantiate(Broadcast.broadcasted(+, c, Conv(X, host_array(BFloat16, 5, 5, 1, 6)))))
+    @test_throws "one convolution" fuse_conv(Broadcast.instantiate(Broadcast.broadcasted(+, c, Conv(X, K; flipped = true))))
 end
 
 @testset "layout of convolutions on the array" begin
-    op(x, w, y; fused = nothing, arguments = IRON.NPUArray[]) = ConvOp(fused, y, x, w, arguments)
+    op(x, w, y; fused = nothing, arguments = []) = ConvOp(fused, y, x, w, false, arguments)
     pool = Fused{Apply{Type{BFloat16}, Tuple{Pool{2, Apply{typeof(relu), Tuple{Apply{typeof(+), Tuple{Product, Argument{1}}}}}}}}, 1}()
     lenet(N) = begin
         x = host_array(BFloat16, 28, 28, 1, N)
@@ -159,6 +168,14 @@ end
     @test columns[1:4, 26] == bias[17:20]
     @test all(iszero, columns[5:16, 14:26])
     @test_throws DimensionMismatch pack_conv_weights!(zeros(BFloat16, 16, 26), w, [], kernel)
+    # Kernels flipped already (a cross-correlation) are read as they are, and a
+    # number is the same in every lane of its column.
+    columns = pack_conv_weights!(zeros(BFloat16, 16, 26), w, [BFloat16(3)], kernel; flipped = true)
+    for o in 1:20, ci in 0:1, kh in 0:1, kw in 1:3
+        b, lane = divrem(o - 1, 16)
+        @test columns[lane + 1, 13b + (ci * 2 + kh) * 3 + kw] == w[kw, kh + 1, ci + 1, o]
+    end
+    @test all(==(BFloat16(3)), columns[:, 13]) && all(==(BFloat16(3)), columns[1:4, 26])
     # Up to 8 channels pooled 2 x 2: the second half of each column repeats the
     # first, for the window's second position in a row.
     pool = Fused{Pool{2, Apply{typeof(+), Tuple{Product, Argument{1}}}}, 1}

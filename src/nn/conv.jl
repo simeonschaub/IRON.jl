@@ -1,6 +1,7 @@
-# Convolutions of `NPUArray`s: the functions `conv` and `maxpool`, the convolution
-# that is not yet computed, and how the elementwise functions and the pooling
-# around it become the function its cores apply.
+# Convolutions of `NPUArray`s: the convolution that is not yet computed, and how
+# the elementwise functions and the pooling around it become the function its
+# cores apply. `NNlib.conv` and `NNlib.maxpool` make these of `NPUArray`s, in
+# IRON's extension for NNlib.
 #
 # Arrays are laid out as everywhere in Julia's machine-learning packages: an
 # input of `W x H x C x N` (width, height, channels, batch) and weights of
@@ -8,54 +9,7 @@
 # at a time and multiplies each with 16 output channels at once, so the layout
 # costs nothing: no element has to be next to another.
 
-"""
-    conv(x, w)
-
-The convolution of the images `x`, an array of `W x H x C x N` (width, height,
-channels, batch), with the kernels `w` of `KW x KH x C x Cout`: an array of
-`(W - KW + 1) x (H - KH + 1) x Cout x N`, with
-
-    y[i, j, o, n] = sum(x[i + a, j + b, c, n] * w[KW - a, KH - b, c, o])
-
-over `a in 0:KW-1`, `b in 0:KH-1` and the channels `c`. There is no padding and
-the stride is one; the kernel is flipped, as in `NNlib.conv`.
-
-Of [`NPUArray`](@ref)s of `BFloat16` it is computed on the NPU, in `Float32`. Each
-core takes a share of the images and computes all channels of their result: an
-image, the kernels and the result of a few images have to fit its memory. Under
-[`@fuse`](@ref), a convolution written inside a broadcast expression is computed
-together with the expression, and with [`maxpool`](@ref) around that:
-
-    @fuse h = BFloat16.(maxpool(relu.(conv(x, w) .+ b), 2))
-
-is one pass over the array, in which the pooled activations are all that leaves
-the cores. `b` has one element per output channel, as an array of `1 x 1 x Cout`.
-Consecutive convolutions of an `@fuse` expression run as stages of one launch.
-
-Of other arrays it is computed on the host, `BFloat16` operands in `Float32`.
-"""
-function conv(x::AbstractArray{TX, 4}, w::AbstractArray{TW, 4}) where {TX, TW}
-    OW, OH, C, N = conv_size(size(x), size(w))
-    KW, KH, Cin, _ = size(w)
-    S = accumulated(promote_type(TX, TW))
-    y = zeros(S, OW, OH, C, N)
-    @inbounds for n in 1:N, o in 1:C, c in 1:Cin, b in 0:(KH - 1), a in 0:(KW - 1)
-        weight = S(w[KW - a, KH - b, c, o])
-        for j in 1:OH
-            @simd for i in 1:OW
-                y[i, j, o, n] += S(x[i + a, j + b, c, n]) * weight
-            end
-        end
-    end
-    return y
-end
-conv(x::NPUArray{<:Any, 4}, w::NPUArray{<:Any, 4}) = copy(Conv(x, w))
-
-# The type a sum of products of `T` is computed in.
-accumulated(::Type{BFloat16}) = Float32
-accumulated(::Type{T}) where {T} = T
-
-# The size of `conv(x, w)` for operands of these sizes.
+# The size of the convolution of images of size `x` with kernels of size `w`.
 function conv_size(x::Dims{4}, w::Dims{4})
     (x[3] == w[3] && w[1] <= x[1] && w[2] <= x[2]) || throw(
         DimensionMismatch(
@@ -66,32 +20,7 @@ function conv_size(x::Dims{4}, w::Dims{4})
     return (x[1] - w[1] + 1, x[2] - w[2] + 1, w[4], x[4])
 end
 
-"""
-    maxpool(x, k)
-
-The largest element of every `k x k` window of the first two dimensions of the
-`W x H x C x N` array `x`, the windows side by side: an array of
-`W ÷ k x H ÷ k x C x N`.
-
-Under [`@fuse`](@ref), `maxpool` of a [`conv`](@ref) of [`NPUArray`](@ref)s, or of
-a broadcast expression over one, is computed by the cores of the convolution,
-which then send the pooled values only. An `NPUArray` that exists is not pooled
-on the NPU.
-"""
-function maxpool(x::AbstractArray{T, 4}, k::Integer) where {T}
-    PW, PH = pooled_size(size(x), k)
-    y = similar(x, PW, PH, size(x, 3), size(x, 4))
-    @inbounds for n in axes(x, 4), c in axes(x, 3), j in 1:PH, i in 1:PW
-        y[i, j, c, n] = maximum(view(x, (k * (i - 1) + 1):(k * i), (k * (j - 1) + 1):(k * j), c, n))
-    end
-    return y
-end
-maxpool(::NPUArray{<:Any, 4}, ::Integer) = error(
-    "IRON: `maxpool` runs on the NPU as part of the convolution it is applied to: \
-    write `maxpool(f.(conv(x, w) .+ b), k)` under `@fuse`. To pool on the host, \
-    copy the array there with `Array`"
-)
-
+# The size of an array of size `dims` pooled with windows of `k x k`.
 function pooled_size(dims::Dims{4}, k::Integer)
     (1 <= k <= min(dims[1], dims[2])) || throw(
         ArgumentError("a pooling window of $k x $k does not fit an array of size $dims")
@@ -104,11 +33,30 @@ end
 """
     Conv{S} <: AbstractArray{S,4}
 
-The convolution of two [`NPUArray`](@ref)s, not yet computed: the leaf that a
-broadcast expression over a convolution is fused around, as [`MatMul`](@ref) is
-for a matrix product. [`@fuse`](@ref) puts one where `conv(x, w)` is written
-inside a broadcast expression or as the argument of [`maxpool`](@ref); `conv(x, w)`
-anywhere else computes the convolution right away.
+The convolution of two [`NPUArray`](@ref)s of `BFloat16`, not yet computed: the
+leaf that a broadcast expression over a convolution is fused around, as
+[`MatMul`](@ref) is for a matrix product. With IRON's extension for NNlib loaded,
+`NNlib.conv(x, w)` of `NPUArray`s computes one right away, and [`@fuse`](@ref)
+puts one where `conv(x, w)` is written inside a broadcast expression or as the
+argument of `NNlib.maxpool`:
+
+    using NNlib: conv, maxpool, relu
+    @fuse h = BFloat16.(maxpool(relu.(conv(x, w) .+ b), (2, 2)))
+
+is one pass over the array, in which the pooled activations are all that leaves
+the cores. The images `x` are `W x H x C x N` (width, height, channels, batch)
+and the kernels `w` `KW x KH x C x Cout`; the result, `(W - KW + 1) x
+(H - KH + 1) x Cout x N`, is summed in `Float32`. The kernels are flipped, as
+`NNlib.conv` does it, unless `flipped = true`. Stride, padding, dilation and
+groups are those NNlib calls 1, 0, 1 and 1; `conv` raises an error for others.
+`b` has one element per output channel, as an array of `1 x 1 x Cout`, and the
+pooling windows are square, side by side (`maxpool`'s `stride` is the window),
+without padding. Consecutive convolutions of an `@fuse` expression run as stages
+of one launch.
+
+Each core takes a share of the images and computes all channels of their
+result: an image, the kernels and the results of a few images have to fit its
+memory.
 
 `copy`, `NPUArray` and `Array` compute it, and `similar` allocates an `NPUArray`
 of its size without computing anything.
@@ -116,13 +64,14 @@ of its size without computing anything.
 struct Conv{S, TX <: NPUArray, TW <: NPUArray} <: AbstractArray{S, 4}
     x::TX
     w::TW
-    function Conv(x::NPUArray{TX, 4}, w::NPUArray{TW, 4}) where {TX, TW}
+    flipped::Bool
+    function Conv(x::NPUArray{TX, 4}, w::NPUArray{TW, 4}; flipped::Bool = false) where {TX, TW}
         (TX === BFloat16 && TW === BFloat16) || error(
             "IRON: the NPU convolves BFloat16 images with BFloat16 kernels; got \
             $TX and $TW"
         )
         conv_size(size(x), size(w))
-        return new{Float32, typeof(x), typeof(w)}(x, w)
+        return new{Float32, typeof(x), typeof(w)}(x, w, flipped)
     end
 end
 
@@ -131,8 +80,8 @@ Base.size(c::Conv) = conv_size(size(c.x), size(c.w))
 """
     Pooled{T} <: AbstractArray{T,4}
 
-[`maxpool`](@ref) of a [`Conv`](@ref) or of a broadcast expression over one, not
-yet computed.
+`NNlib.maxpool` of a [`Conv`](@ref) or of a broadcast expression over one, with
+square windows side by side, not yet computed.
 """
 struct Pooled{T, X <: AbstractArray{T, 4}} <: AbstractArray{T, 4}
     x::X
@@ -146,10 +95,6 @@ end
 Base.size(p::Pooled) = pooled_size(size(p.x), p.window)
 
 const LazyImages = Union{Conv, Pooled, Unevaluated{<:Any, 4}}
-
-maxpool(x::Union{Conv, Unevaluated{<:Any, 4}}, k::Integer) = Pooled(x, k)
-maxpool(::Pooled, ::Integer) = error("IRON: a convolution is pooled once in its cores")
-fuses(::typeof(maxpool)) = true
 
 Base.similar(c::Union{Conv{S}, Pooled{S}}) where {S} = NPUArray{S}(undef, size(c))
 Base.similar(c::Union{Conv, Pooled}, ::Type{T}) where {T} = NPUArray{T}(undef, size(c))
@@ -186,12 +131,11 @@ evaluated(x::LazyImages) = copy(x)
     lazy_call(f, args...; kwargs...)
 
 What [`@fuse`](@ref) turns `conv(args...)` into inside a broadcast expression or
-as an argument of a function that fuses: the [`Conv`](@ref) of two
-[`NPUArray`](@ref)s if `f` is [`conv`](@ref), and `f(args...; kwargs...)` for
-anything else, such as another package's `conv` or one of host arrays.
+as an argument of a function that fuses: with IRON's extension for NNlib, the
+[`Conv`](@ref) of two [`NPUArray`](@ref)s if `f` is `NNlib.conv`, and
+`f(args...; kwargs...)` for anything else, such as `NNlib.conv` of host arrays.
 """
 lazy_call(f, args...; kwargs...) = f(args...; kwargs...)
-lazy_call(::typeof(conv), x::NPUArray, w::NPUArray) = Conv(x, w)
 
 # --- fusing -----------------------------------------------------------------------
 
@@ -199,7 +143,7 @@ lazy_call(::typeof(conv), x::NPUArray, w::NPUArray) = Conv(x, w)
     Pool{P,X}
 
 The node of a fused function that is the largest value of the node `X` over a
-`P x P` window of a convolution: what [`maxpool`](@ref) of a fused expression
+`P x P` window of a convolution: what `NNlib.maxpool` of a fused expression
 becomes. A core computes `X` for the positions of the window, takes the largest
 in every lane, and goes on with that.
 """
@@ -226,7 +170,8 @@ Broadcast.BroadcastStyle(::ConvStyle, ::NPUArrayStyle{N}) where {N} = ConvStyle(
 unevaluated_value(bc::Broadcast.Broadcasted{ConvStyle}) = Unevaluated(bc)
 
 function fuse_node(c::Conv, product::Ref, arguments::Vector{Any})
-    (isassigned(product) && !(product[].x === c.x && product[].w === c.w)) && error(
+    same(a) = a.x === c.x && a.w === c.w && a.flipped == c.flipped
+    (isassigned(product) && !same(product[])) && error(
         "IRON: an elementwise function can be fused into one convolution, and this \
         expression has two; compute one of them outside the expression"
     )
