@@ -301,6 +301,14 @@ function launch_layout(ops::AbstractVector{MatMulOp})
         )
         return nothing
     end
+    # Products that share a design share its tiles, of which a core has to hold
+    # what the largest needs, and the arguments of the function that takes the
+    # most. One product that does not fit is an error when its design is made.
+    if staged && length(ops) > 1
+        Q = maximum(op -> length(op.arguments), ops)
+        Q <= max_arguments(T, k) || return nothing
+        staged_core(T, stages; m, k, columns.n).used <= CORE_MEMORY || return nothing
+    end
     return MatMulLayout(m, k, columns.n, columns.rows, stages), padded
 end
 

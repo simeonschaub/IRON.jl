@@ -122,6 +122,24 @@ Base.@kwdef struct MatMulStage
     columns::Union{Nothing, ColumnPass} = nothing
 end
 
+# The most vector arguments a fused function of a staged design with tiles `k`
+# wide takes: an argument takes a column of a tile of A, or 8 of them as `Int32`
+# in strips.
+max_arguments(::Type{T}, k::Integer) where {T} = T === Int8 ? k ÷ 8 : k
+
+# What a core of the staged design of `stages` with tiles of `m x k`, `k x n` and
+# `m x n` holds besides its FIFOs: the tile its arguments are copied to and its
+# stack, and the bytes of its memory that all of it takes.
+function staged_core(::Type{T}, stages::AbstractVector{MatMulStage}; m::Integer, k::Integer, n::Integer) where {T}
+    S = acctype(T)
+    OC = any(s -> s.out === T || s.columns !== nothing, stages) ? T : S
+    Q = maximum(s -> s.fused === nothing ? 0 : nargs(s.fused), stages)
+    arguments = T === Int8 ? Tile{T, Tuple{64, max(Q, 1), m ÷ 8}} : Tile{T, Tuple{m, max(Q, 1), 1}}
+    stack = any(s -> reduces_columns(s.fused) || s.columns !== nothing, stages) ? COLUMN_STACK : FUSED_STACK
+    used = sizeof(T) * 2 * (m * k + k * n) + sizeof(OC) * m * n + stack +
+        sizeof(T) * prod(size(arguments)) + (OC === S ? 0 : sizeof(S) * m * n)
+    return (; arguments, stack, used)
+end
 
 """
     matmul_program(T, stages; m=64, k=64, n=64, rows=4, window=2)
@@ -222,15 +240,11 @@ function matmul_program(
         )
         s.columns === nothing || check_columns(T, s, s.columns; m, k, n, rows)
     end
-    # An argument takes a column of a tile of A, or 8 of them as `Int32` in strips.
-    Q <= (strips ? k ÷ 8 : k) || error(
-        "IRON: a fused function takes at most $(strips ? k ÷ 8 : k) vector arguments \
+    (; arguments, stack, used) = staged_core(T, stages; m, k, n)
+    Q <= max_arguments(T, k) || error(
+        "IRON: a fused function takes at most $(max_arguments(T, k)) vector arguments \
         in a design with k = $k, got $Q"
     )
-    arguments = strips ? Tile{T, Tuple{64, max(Q, 1), m ÷ 8}} : Tile{T, Tuple{m, max(Q, 1), 1}}
-    stack = any(s -> reduces_columns(s.fused) || s.columns !== nothing, stages) ? COLUMN_STACK : FUSED_STACK
-    used = sizeof(T) * 2 * (m * k + k * n) + sizeof(OC) * m * n + stack +
-        sizeof(T) * prod(size(arguments)) + (inplace ? 0 : sizeof(S) * m * n)
     used <= CORE_MEMORY || error(
         "IRON: tiles of $m x $k, $k x $n and $m x $n need $used bytes of a core's \
         $CORE_MEMORY"

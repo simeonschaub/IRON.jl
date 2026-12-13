@@ -961,3 +961,42 @@ end
         @test any(!iszero, expected.data)
     end
 end
+
+@testset "launches that do not fit a core are split" begin
+    # An `Int8` network whose layers share k = 16 when they share a launch,
+    # which leaves room for two `Int32` arguments: a first layer with three runs
+    # on its own, with tiles of k = 56.
+    N = 256
+    x = host_array(Int8, 784, N)
+    W1, W2, W3 = host_array(Int8, 512, 784), host_array(Int8, 512, 512), host_array(Int8, 512, 512)
+    h1, h2, y = host_array(Int8, 512, N), host_array(Int8, 512, N), host_array(Int8, 512, N)
+    b1, b2, b3 = host_array(Int32, 512), host_array(Int32, 512), host_array(Int32, 512)
+    layer(c, W, h, f) = begin
+        fused, _, arguments = fuse(Broadcast.instantiate(f(lazy_product(W, h))))
+        MatMulOp(fused, c, W, h, arguments)
+    end
+    bc = Broadcast.broadcasted
+    ops = [
+        layer(h1, W1, x, p -> bc(shift_round_saturate, Int8, bc(-, bc(+, p, b1, b2), b3), 7)),
+        layer(h2, W2, h1, p -> bc(shift_round_saturate, Int8, bc(+, p, b1), 7)),
+        layer(y, W3, h2, p -> bc(shift_round_saturate, Int8, bc(+, p, b2), 7)),
+    ]
+    @test IRON.nargs(ops[1].fused) == 3
+    @test inner_layouts(Int8, [784, 512, 512]) == [(k = 16, K = 784), (k = 16, K = 512), (k = 16, K = 512)]
+    @test launch_layout(ops) === nothing
+    @test launch_layout(ops[1:2]) === nothing
+    @test first(launch_layout(ops[1:1])).k == 56
+    @test first(launch_layout(ops[2:3])).k == 64
+
+    # The same for the memory of a core: a function of whole columns keeps a
+    # larger stack, next to `BFloat16` results that need a tile of their own.
+    h = host_array(BFloat16, 512, 1024)
+    W = host_array(BFloat16, 64, 512)
+    biases = [host_array(BFloat16, 64) for _ in 1:24]
+    many = layer(host_array(BFloat16, 64, 1024), W, h, p -> bc(BFloat16, bc(+, p, biases...)))
+    soft = layer(host_array(Float32, 64, 1024), W, h, p -> IRON.softmax(IRON.Unevaluated(bc(+, p, biases[1]))).broadcast)
+    @test launch_layout([many]) !== nothing && launch_layout([soft]) !== nothing
+    @test launch_layout([soft, many]) === nothing
+    layout = first(launch_layout([soft]))
+    @test IRON.staged_core(BFloat16, [layout.stages; first(launch_layout([many])).stages]; layout.m, layout.k, layout.n).used > IRON.CORE_MEMORY
+end
