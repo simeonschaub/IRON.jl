@@ -234,25 +234,46 @@ end
 # hardware contexts (16 on an NPU2) for all the processes that use it.
 const MAX_OPEN_DESIGNS = 8
 
+# Close the least recently run design of this session that is still open, if there
+# is one, and say whether there was. A design the GC has collected in the meantime
+# is skipped: its context went with it.
+function close_oldest_design!()
+    while !isempty(OPEN_DESIGNS)
+        design = popfirst!(OPEN_DESIGNS).value
+        design === nothing && continue
+        close_design!(design)
+        return true
+    end
+    return false
+end
+
+# The message, the only thing XRT's error has to tell it by, with which opening a
+# design fails when the device has no hardware context left (`ENOSPC`).
+const DEVICE_FULL = "No space left on device"
+
+is_device_full(err) = occursin(DEVICE_FULL, sprint(showerror, err))
+
+# Call `open` until it does not fail for want of a hardware context, closing the
+# least recently run design of this session before each new try. Any other error,
+# or this one with no design of the session left to close, is rethrown.
+function open_evicting(open)
+    try
+        return open()
+    catch err
+        (is_device_full(err) && close_oldest_design!()) || rethrow()
+    end
+    return open_evicting(open)
+end
+
 # Open the kernel on first use and cache it. Beyond `MAX_OPEN_DESIGNS`, or when the
 # device has no hardware context left, the least recently run design of this
 # session is closed to make room, and reopens when it is run again.
 function _kernel!(c::CompiledProgram)
     filter!(w -> w.value !== nothing && w.value !== c, OPEN_DESIGNS)
     if c.kernel === nothing
-        while length(OPEN_DESIGNS) >= MAX_OPEN_DESIGNS
-            close_design!(first(OPEN_DESIGNS).value)
+        while length(OPEN_DESIGNS) >= MAX_OPEN_DESIGNS && close_oldest_design!()
         end
-        while true
-            try
-                c.xclbin_obj, c.hwctx, c.kernel = _open_design(_device!(), c.xclbin, KERNEL_NAME)
-                break
-            catch err
-                full = occursin("No space left on device", sprint(showerror, err))
-                (full && !isempty(OPEN_DESIGNS)) || rethrow()
-                close_design!(first(OPEN_DESIGNS).value)
-            end
-        end
+        c.xclbin_obj, c.hwctx, c.kernel = open_evicting(() -> _open_design(_device!(), c.xclbin, KERNEL_NAME))
     end
     push!(OPEN_DESIGNS, WeakRef(c))
     return c.kernel

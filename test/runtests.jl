@@ -388,6 +388,36 @@ end
         end
     end
 
+    @testset "closing designs to make room" begin
+        # Designs that are not open: closing them finalizes nothing.
+        unopened() = IRON.CompiledProgram(add_one_program(), "", UInt32[], nothing, nothing, nothing, nothing)
+        designs = IRON.OPEN_DESIGNS
+        saved = copy(designs)
+        try
+            empty!(designs)
+            # Designs the GC has collected are skipped, also the last one.
+            push!(designs, WeakRef(), WeakRef())
+            @test !IRON.close_oldest_design!() && isempty(designs)
+            a, b = unopened(), unopened()
+            push!(designs, WeakRef(), WeakRef(a), WeakRef(b))
+            @test IRON.close_oldest_design!() && [w.value for w in designs] == [b]
+            # A full device closes the oldest design and tries again; any other
+            # error, or one with no design left to close, is passed on.
+            full = ErrorException("open: hwctx: $(IRON.DEVICE_FULL)")
+            @test IRON.is_device_full(full) && !IRON.is_device_full(ErrorException("busy"))
+            tries = Ref(0)
+            @test IRON.open_evicting(() -> (tries[] += 1) < 2 ? throw(full) : :opened) === :opened
+            @test tries[] == 2 && isempty(designs)
+            @test_throws "No space left" IRON.open_evicting(() -> throw(full))
+            push!(designs, WeakRef(a))
+            @test_throws "busy" IRON.open_evicting(() -> error("busy"))
+            @test length(designs) == 1
+        finally
+            empty!(designs)
+            append!(designs, saved)
+        end
+    end
+
     @testset "NPUArray host array" begin
         # Built over a plain host array with no device buffer behind it: this exercises
         # the Julia-side array interface and the Adapt mapping without an NPU, and
