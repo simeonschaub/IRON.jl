@@ -494,7 +494,7 @@ orders NaNs by their bits rather than propagating them.
 above, time per call of a function like `mlp` that stores into existing arrays and
 returns the logits, against the same layers as one `@fuse` statement each (a design
 per layer), as `mul!` with the bias, ReLU and conversion done on the host, and on
-the CPU in `Float32` (OpenBLAS, 8 threads):
+the CPU in `Float32` (Ryzen AI 7 PRO 360, 8 threads, OpenBLAS):
 
 | network, batch              | one launch | launch per layer | `mul!` + host | CPU     |
 |-----------------------------|------------|------------------|---------------|---------|
