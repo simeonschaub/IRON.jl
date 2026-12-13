@@ -191,7 +191,7 @@ end
     @test Broadcast.combine_eltypes(BFloat16, (lazy(relu, p),)) === BFloat16
     @test Broadcast.BroadcastStyle(typeof(p)) isa IRON.MatMulStyle
 
-    @test_throws "two" IRON.fuse(lazy(+, p, MatMul(A, copy(B))))
+    @test_throws "two" IRON.fuse(lazy(+, p, MatMul(A, host_array(BFloat16, 128, 256))))
     @test_throws "one per row" IRON.fuse(lazy(+, p, host_array(BFloat16, 256)))
     @test_throws "one per row" IRON.fuse(lazy(+, p, host_array(Float32, 64)))
     @test_throws "vectors along its rows" IRON.fuse(lazy(+, p, host_array(BFloat16, 64, 256)))
@@ -483,7 +483,7 @@ end
     again = Broadcast.broadcasted(/, MatMul(W, h), sum(MatMul(W, h); dims = 1))
     @test fuse(Broadcast.instantiate(again))[1] ===
         Fused{Apply{typeof(/), Tuple{Product, Columnwise{typeof(+), 10, Product}}}, 0}()
-    other = Broadcast.broadcasted(/, MatMul(W, h), sum(MatMul(W, copy(h)); dims = 1))
+    other = Broadcast.broadcasted(/, MatMul(W, h), sum(MatMul(W, host_array(eltype(h), size(h)...)); dims = 1))
     @test_throws "this expression has two" fuse(Broadcast.instantiate(other))
     @test_throws "that have the size of the product" fuse(Broadcast.broadcasted(identity, sum(MatMul(W, h); dims = 1)))
     @test_throws "takes Float32 values" node_type(Columnwise{typeof(+), 10, Apply{Type{BFloat16}, Tuple{Product}}}, Float32, BFloat16)
