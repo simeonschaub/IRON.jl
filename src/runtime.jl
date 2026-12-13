@@ -55,7 +55,12 @@ function _run(kernel, instr::Bo, ninstr::Integer, args::Vector{Bo})
         XRT.set_arg!(run, 2 + i, bo)
     end
     XRT.start(run)
-    XRT.wait(run)
+    state = XRT.wait(run)
+    # A launch that the driver gave up on has not written its results.
+    state == XRT.XRTWrap.ErtCmdState.COMPLETED || error(
+        "IRON: the launch did not complete: the device reports $state. The buffers \
+        of its results are not valid"
+    )
     return nothing
 end
 
