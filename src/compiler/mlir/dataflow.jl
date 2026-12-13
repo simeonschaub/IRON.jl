@@ -772,10 +772,25 @@ function generate_mlir(p::Program; canonicalize::Bool = true, ctx::IR.Context = 
         )
     end
 
+    externals = Dict{String, String}()
     for (w, tile) in zip(rt.workers, core_tiles)
+        body = Base.ScopedValues.with(EXTERNAL_FUNCTIONS => externals) do
+            emit_core_body!(ctx, w)
+        end
+        push!(device_body, core_op(ctx, tile, body; stack_size = w.stack_size))
+    end
+    # The functions the cores call by name, declared without a body.
+    for name in sort!(collect(keys(externals)))
         push!(
-            device_body,
-            core_op(ctx, tile, emit_core_body!(ctx, w); stack_size = w.stack_size),
+            device_body, create_op(
+                "func.func", loc(ctx);
+                regions = [IR.Region()],
+                properties = [
+                    "sym_name" => IR.Attribute(name; context = ctx),
+                    "function_type" => opaque_attr(externals[name]; context = ctx),
+                    "sym_visibility" => IR.Attribute("private"; context = ctx),
+                ],
+            )
         )
     end
 
@@ -793,5 +808,5 @@ function generate_mlir(p::Program; canonicalize::Bool = true, ctx::IR.Context = 
     )
     canonicalize && canonicalize!(mod, ctx)
 
-    return string(IR.Operation(mod))
+    return replace(string(IR.Operation(mod)), "\"$EXTERNAL_CALL\"" => "\"func.call\"")
 end

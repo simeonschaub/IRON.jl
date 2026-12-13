@@ -33,10 +33,10 @@ runtime opens. Intermediate build products land in `workdir`. Files already at
 this compile.
 
 `peano` is the Peano/llvm-aie install `aiecc` shells out to for per-core code
-generation and linking; it defaults to `AIE_LLVM_Toolchain_jll`. Override it to point at
-another llvm-aie (e.g. one whose AIE bare-metal runtimes -- `libclang_rt.builtins.a`,
-`crt0.o`/`crt1.o`, `libc.a`/`libm.a` -- are present, which `AIE_LLVM_Toolchain_jll` does not
-yet ship).
+generation and linking; it defaults to `AIE_LLVM_Toolchain_jll`. Its compiler-rt
+builtins (`libclang_rt.builtins.a`) are linked into every core, and the kernel
+compiler calls their floating-point routines by name. Override it to point at
+another llvm-aie.
 
 `flags` are passed through to `aiecc` verbatim.
 """

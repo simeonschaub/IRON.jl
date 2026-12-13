@@ -1,8 +1,8 @@
 # A vectorized matrix multiply, reaching the AIE vector unit from Julia.
 #
-# The scalar unit on an AIE2 core cannot multiply floats: an f32 matmul returns
-# wrong data while the same kernel over integers is correct. Float throughput lives in the vector unit, which the C++ kernels reach
-# through `aie::mmul`. This gets there without emitting a single `aievec` op,
+# Scalar float arithmetic on a core is a call of a software routine per operation.
+# Float throughput lives in the vector unit, which the C++ kernels reach through
+# `aie::mmul`. This gets there without emitting a single `aievec` op,
 # because aiecc already runs `convert-vector-to-aievec` over every AIE2/AIE2p core
 # and that pipeline "ingests arbitrary MLIR Vector code":
 #

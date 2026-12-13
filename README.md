@@ -94,41 +94,47 @@ call with no registered lowering is an error rather than a silently wrong kernel
 A kernel is generic in its element type: `examples/matmul.jl` writes one
 `matmul!` and compiles it for each of
 
-| Julia | MLIR | multiply-accumulate |
+| Julia | MLIR | multiply-accumulate on a core |
 |---|---|---|
 | `Int32` | `i32` | `arith.muli` / `arith.addi` |
-| `Float16` | `f16` | `arith.mulf` / `arith.addf` |
-| `BFloat16` | `bf16` | `arith.mulf` / `arith.addf` |
-| `Float32` | `f32` | `arith.mulf` / `arith.addf` |
+| `Float16` | `f16` | in f32, through compiler-rt calls -- see below |
+| `BFloat16` | `bf16` | in f32, through compiler-rt calls -- see below |
+| `Float32` | `f32` | `arith.mulf` / a call of `__addsf3` |
 | `Float8_E4M3FN`, `Float8_E5M2` | `f8E4M3FN`, `f8E5M2` | storage only -- see below |
 
-The first four need nothing special: Julia lowers their arithmetic to intrinsics
-already, `BFloat16` included, because LLVM has all four natively.
+The first four need nothing special in Julia: it lowers their arithmetic to
+intrinsics already, `BFloat16` included, because LLVM has all four natively.
 
-### What the hardware will actually run
+### Scalar floating point on a core
 
-Generating correct MLIR for a type is not the same as the core executing it, and
-the gap is wide enough to be worth stating. `_MM_COMBOS` in
-`aie/iron/kernels/linalg.py` lists every type combination the accelerator
-multiplies -- `(i8,i8) (i8,i16) (i8,i32) (i16,i16) (i16,i32) (bf16,bf16)
-(bf16,f32)` -- and f32 appears only as an accumulator, never as an operand.
+Peano, the compiler of the cores, does not round every scalar float operation
+correctly. Measured on an NPU2 over a few thousand random operands, each result
+compared bit for bit with IEEE round-to-nearest-even:
 
-Measured on an NPU2:
-
-| kernel | result |
+| operation, as Peano compiles it | result |
 |---|---|
-| copy, i32 and f32, 1-D and 2-D | passes |
-| matmul, i32 | passes |
-| matmul, f32 | **wrong data** |
-| matmul, bf16 operands, f32 accumulator | **wrong data** |
+| f32 multiply, divide; i32 -> f32 | correct (calls of compiler-rt) |
+| f32 add, subtract | 2-9% of results, depending on the operands, 1 to 8 ulp off; subnormals flushed to zero (the vector unit's adder) |
+| f32 -> bf16 | truncated, about half the results 1 ulp off |
+| f16 <-> f32 | wrong: converted as if f16 were bf16 |
+| bf16 add, multiply | 13% (add) and 37% (multiply) of results 1 ulp off, through the two above |
 
-Moving floats is fine; multiplying them scalar-wise on the core is not, and it
-fails silently rather than refusing to compile. The bf16 case fails for the same
-reason -- widening on load is one `arith.extf`, but the accumulate is still scalar
-f32. So a scalar kernel that computes should use integers, which is why
-`examples/matmul.jl` runs the i32 design.
+So the kernel compiler does not leave these to Peano. In the cores of a design,
+f32 add and subtract are calls of compiler-rt's `__addsf3` and `__subsf3`, and
+conversions to bf16 and f16 and from f16 are calls of `__truncsfbf2`,
+`__truncsfhf2` and `__extendhfsf2`; all of these measure correct. Arithmetic on
+bf16 and f16 is done in f32 and rounded once to the narrow type, which gives the
+correctly rounded result, since f32 has more than twice their precision. A scalar
+float kernel therefore computes what the same Julia code computes on the host,
+bit for bit, at the cost of a function call per operation. A conversion from an
+integer to bf16 or f16 has no correctly rounding routine and is rejected; f64 is
+all compiler-rt calls in Peano already.
 
-Float throughput lives in the vector unit, and that is reachable -- see below.
+`_MM_COMBOS` in `aie/iron/kernels/linalg.py` lists every type combination the
+accelerator multiplies in hardware -- `(i8,i8) (i8,i16) (i8,i32) (i16,i16)
+(i16,i32) (bf16,bf16) (bf16,f32)` -- and f32 appears only as an accumulator,
+never as an operand. Float throughput lives in the vector unit, and that is
+reachable -- see below.
 
 ## Vector kernels
 
@@ -162,8 +168,7 @@ combination the MAC is built out of. `Int16 -> Int32` stops in peano (`unable to
 legalize <16 x s32> G_MUL` -- the MAC widens i16 internally, so there is no i32
 vector multiply for an aievec op to sit on), and FP8 stops in aiecc.
 
-Two rules shape the kernel, and both fail loudly rather than silently, which is a
-welcome change after the scalar path:
+Two rules shape the kernel, and both fail loudly rather than silently:
 
 **The vector width is the hardware's, not the algorithm's.** `vector.fma` lowers
 only for f32 at 16 lanes, and bf16 at 16 or 32 -- AIE2's vector registers are 512
@@ -172,7 +177,7 @@ legalize operation 'vector.fma'`.
 
 **An f32 `vector.fma` lowers only when both operands come from an `arith.extf` on
 bf16.** The MAC multiplies bf16 and accumulates into f32; there is no f32
-multiplier on the core, vector or scalar. This is the same fact `_MM_COMBOS`
+multiplier in the vector unit. This is the same fact `_MM_COMBOS`
 states as `(bfloat16, float32)`, enforced at the instruction level. So the
 operands are bf16 and the accumulator is f32, and `Vec{N,Float32}(av)` is the
 `arith.extf` that makes the multiply legal.

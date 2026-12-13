@@ -195,6 +195,31 @@ function copies_until_zero(a::Buf, b::Buf)
     return nothing
 end
 
+# A one-core design running `kernel` on two input tiles and one output tile.
+function kernel_program(kernel, A, B, C)
+    fa, fb, fc = ObjectFifo{A}("a"), ObjectFifo{B}("b"), ObjectFifo{C}("c")
+    rt = Runtime()
+    start!(rt, Worker(kernel, [consumer(fa), consumer(fb), producer(fc)]))
+    fill!(rt, producer(fa), 1)
+    fill!(rt, producer(fb), 2)
+    drain!(rt, consumer(fc), 3)
+    return Program(npu2, rt, [A, B, C])
+end
+
+function differences!(a::Tile{T, Tuple{16}}, b::Tile{T, Tuple{16}}, c::Tile{T, Tuple{16}}) where {T}
+    for i in 1:16
+        c[i] = a[i] - b[i]
+    end
+    return nothing
+end
+
+function to_bf16!(a::Tile{Int32, Tuple{16}}, b::Tile{Int32, Tuple{16}}, c::Tile{BFloat16, Tuple{16}})
+    for i in 1:16
+        c[i] = BFloat16(a[i])
+    end
+    return nothing
+end
+
 function add_one_program()
     of_in = ObjectFifo{Buf}("in")
     of_out = ObjectFifo{Buf}("out")
@@ -445,6 +470,43 @@ end
             # The accumulator is carried by the k loop rather than through memory.
             @test occursin(Regex("scf\\.for.*iter_args.*-> \\($mlir_ty"), ir)
         end
+    end
+
+    @testset "scalar floats on a core" begin
+        # The core compiler's own f32 add and subtract are not correctly rounded,
+        # and its f32 -> bf16 and f16 conversions are wrong; a core calls
+        # compiler-rt for them instead.
+        S(T) = Tile{T, Tuple{4, 4}}
+        f32 = generate_mlir(kernel_program(matmul!, S(Float32), S(Float32), S(Float32)))
+        @test occursin(r"\"func\.call\"\(%\w+, %\w+\) <\{callee = @__addsf3\}> : \(f32, f32\) -> f32", f32)
+        @test occursin("func.func private @__addsf3(f32, f32) -> f32", f32)
+        # Peano calls compiler-rt for the multiply itself.
+        @test occursin(r"arith\.mulf .* : f32", f32)
+        @test !occursin("arith.addf", f32)
+        @test !occursin("iron.external_call", f32)
+
+        # bf16 and f16 are computed in f32 and rounded once to the narrow type.
+        bf16 = generate_mlir(kernel_program(matmul!, S(BFloat16), S(BFloat16), S(BFloat16)))
+        @test occursin(r"arith\.extf .* : bf16 to f32", bf16)
+        @test occursin(r"arith\.mulf .* : f32", bf16)
+        @test occursin("callee = @__truncsfbf2}> : (f32) -> bf16", bf16)
+        @test !occursin(r"arith\.(add|mul)f .* : bf16", bf16)
+        f16 = generate_mlir(kernel_program(matmul!, S(Float16), S(Float16), S(Float16)))
+        @test occursin("callee = @__extendhfsf2}> : (f16) -> f32", f16)
+        @test occursin("callee = @__truncsfhf2}> : (f32) -> f16", f16)
+        @test !occursin("arith.extf", f16)
+        @test occursin("func.func private @__extendhfsf2(f16) -> f32", f16)
+
+        V(T) = Tile{T, Tuple{16}}
+        @test occursin("callee = @__subsf3", generate_mlir(kernel_program(differences!, V(Float32), V(Float32), V(Float32))))
+        # f64 is all compiler-rt calls in the core compiler already.
+        @test occursin(r"arith\.subf .* : f64", generate_mlir(kernel_program(differences!, V(Float64), V(Float64), V(Float64))))
+        @test_throws "cannot convert Int32 to BFloat16 on a core" generate_mlir(
+            kernel_program(to_bf16!, V(Int32), V(Int32), V(BFloat16))
+        )
+
+        # A kernel compiled for the host keeps `arith`.
+        @test occursin(r"arith\.addf .* : f32", lower(matmul!, Tuple{S(Float32), S(Float32), S(Float32)}))
     end
 
     @testset "multi-dimensional indexing" begin
