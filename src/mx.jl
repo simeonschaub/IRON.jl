@@ -177,9 +177,11 @@ function MXArray{F}(values::AbstractArray{<:Real, N}; clamp::Bool = true) where 
         # The largest power of two up to the peak, over the largest one in `F`.
         e = peak == 0 ? -MX_SCALE_BIAS : exponent(peak) - exponent(largest)
         e = Base.clamp(e, -MX_SCALE_BIAS, MX_SCALE_BIAS)
-        # The peak is clamped if it rounds past the largest element. The next
-        # scale up makes it half as large.
-        clamped = ldexp(peak, -e) - largest > top_spacing(format, largest) / 2
+        # The peak is clamped if it rounds past the largest element, with ties to
+        # even as an element is rounded, on the spacing of the top binade. The
+        # next scale up makes it half as large.
+        spacing = top_spacing(format, largest)
+        clamped = round(ldexp(peak, -e) / spacing, RoundNearest) * spacing > largest
         (!clamp && clamped && e < MX_SCALE_BIAS) && (e += 1)
         scales[block, I] = UInt8(e + MX_SCALE_BIAS)
         for i in range

@@ -1066,6 +1066,21 @@ end
             block[1:2] .= (230, -224)
             @test MXArray{F}(block; clamp = false) == MXArray{F}(block)
             @test MXArray{F}(block; clamp = false)[1] == 224
+            # Halfway between 448 and 480, 464 rounds to the even 448: not clamped.
+            block[1:2] .= (232, -224)
+            @test IRON.scales(MXArray{F}(block; clamp = false))[1] == 126
+            @test MXArray{F}(block; clamp = false)[1] == 224
+        end
+
+        # E5M2's largest element is 1.75 x 2^15, odd in its last bit, so the peak
+        # halfway to 2^16 rounds to 2^16 and is clamped: without the clamp the block
+        # takes the next scale, under which 1.875 x 2^15 rounds to 2^16 as well.
+        for F in (Float8_E5M2, Microfloats.Float8_E5M2)
+            block = zeros(Float32, 1024)
+            block[1] = 1.875f0 * 2.0f0^15
+            @test IRON.scales(MXArray{F}(block))[1] == 127 && MXArray{F}(block)[1] == 1.75f0 * 2.0f0^15
+            @test IRON.scales(MXArray{F}(block; clamp = false))[1] == 128
+            @test MXArray{F}(block; clamp = false)[1] == 2.0f0^16
         end
 
         # MXINT8: an element is its byte over 64. Conversion rounds ties to even and
@@ -1079,6 +1094,12 @@ end
         @test IRON.elements(mx)[33:34] == Int8[-64, 16]
         @test IRON.scales(mx)[1:2] == [127, 128]
         @test mx[5] == 127.0f0 / 64 && mx[33] == -2
+        # 127.5 / 64 is halfway to 2, which its byte cannot hold: clamped to 127/64,
+        # or without the clamp the next scale, under which it rounds to 2.
+        block[1:6] .= (127.5f0 / 64, 0, 0, 0, 0, 0)
+        @test IRON.scales(MXArray{Int8}(block))[1] == 127 && MXArray{Int8}(block)[1] == 127.0f0 / 64
+        @test IRON.scales(MXArray{Int8}(block; clamp = false))[1] == 128
+        @test MXArray{Int8}(block; clamp = false)[1] == 2
         @test MXArray(fill(0x80, 32), fill(Int8(-128), 1024))[1] == -4
         @test all(
             reinterpret(UInt16, IRON.bf16_bits(IRON.ScaledInt8(), Int16(c))) ==
