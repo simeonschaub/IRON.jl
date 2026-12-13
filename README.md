@@ -88,6 +88,7 @@ offset when lowering to the 0-based memref, and memoizes the adjustment so that
 Kernels support `for` loops over integer ranges, `while` loops, `if`/`else` and
 integer and floating-point arithmetic on tile elements (see `ARITH_OPS` in
 `src/compiler/compiler.jl`).
+Range bounds can come from tile elements at run time.
 Kernels must return `nothing` and communicate through the tiles they write.
 IRON rejects unsupported operations during compilation.
 

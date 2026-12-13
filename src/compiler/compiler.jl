@@ -250,6 +250,14 @@ function emit_call!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
         return nothing
     end
 
+    if fn === Base.not_int && T === Bool
+        # The negated emptiness test Julia's `iterate` leaves around a loop.
+        x = lookup!(kc, block, ops[1])
+        mop = arith.xori(x, lookup!(kc, block, true); result = mlir_type(kc.ctx, Bool), location = loc(kc.ctx))
+        kc.values[ssa] = push_result!(block, mop)
+        return nothing
+    end
+
     entry = get(ARITH_OPS, fn, nothing)
     entry === nothing && return emit_nested_call!(kc, block, ssa, fn, ops)
     builder, predicate = entry
