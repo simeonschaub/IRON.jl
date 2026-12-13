@@ -749,6 +749,9 @@ end
 activation_helper(x) = max(x, zero(x))
 activation(x) = activation_helper(x) + x
 
+overlaid_helper(x) = x
+overlaid_activation(x) = overlaid_helper(x) - x
+
 @testset "plans, tasks and redefinitions" begin
     a, b, c = host_array(BFloat16, 64, 64), host_array(BFloat16, 64, 64), host_array(BFloat16, 64, 64)
     fused = Fused{Apply{Type{BFloat16}, Tuple{Apply{typeof(activation), Tuple{Product}}}}, 0}()
@@ -767,6 +770,13 @@ activation(x) = activation_helper(x) + x
     @eval activation(x) = activation_helper(x) - x
     @test key() != second_key
     @test IRON.fused_world(nothing, BFloat16) == 0
+    # So does defining again a method of the cores' own that the function calls.
+    @eval Base.Experimental.@overlay IRON.IRONMethodTable overlaid_helper(x::Vec{16, Float32}) = x
+    overlaid = [MatMulOp(Fused{Apply{typeof(overlaid_activation), Tuple{Product}}, 0}(), host_array(Float32, 64, 64), a, b, NPUArray[])]
+    overlaid_key = Base.invokelatest(IRON.launch_key, overlaid)
+    @test Base.invokelatest(IRON.launch_key, overlaid) == overlaid_key
+    @eval Base.Experimental.@overlay IRON.IRONMethodTable overlaid_helper(x::Vec{16, Float32}) = x + x
+    @test Base.invokelatest(IRON.launch_key, overlaid) != overlaid_key
     # A launch that differs in a number the cores take at run time is the same.
     p = MatMul(a, b)
     function scaled(x)
