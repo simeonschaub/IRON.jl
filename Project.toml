@@ -23,7 +23,7 @@ IRONDLFP8TypesExt = "DLFP8Types"
 IRONMicrofloatsExt = "Microfloats"
 
 [compat]
-AIE_LLVM_Toolchain_jll = "22.0.0"
+AIE_LLVM_Toolchain_jll = "~22.0"
 Adapt = "4"
 CompilerCaching = "0.6"
 DLFP8Types = "0.1"
