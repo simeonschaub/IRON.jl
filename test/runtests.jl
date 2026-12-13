@@ -21,6 +21,24 @@ function window_too_far!(a::Tile{Int32, Tuple{64}})
     return nothing
 end
 
+# One vector past the end of a 16-element tile, which would overwrite the buffer
+# after it.
+function stores_past_end!(a::Tile{Int32, Tuple{16}}, b::Tile{Int32, Tuple{16}})
+    vstore!(vload(Vec{16, Int32}, a, 1), b, 17)
+    return nothing
+end
+
+# Reads the last 16 of a 4 x 8 tile, from column 3 on.
+function loads_last_columns!(a::Tile{Int32, Tuple{4, 8}}, b::Tile{Int32, Tuple{16}})
+    vstore!(vload(Vec{16, Int32}, a, 1, 5), b, 1)
+    return nothing
+end
+
+function loads_from_column_zero!(a::Tile{Int32, Tuple{4, 8}}, b::Tile{Int32, Tuple{16}})
+    vstore!(vload(Vec{16, Int32}, a, 1, 0), b, 1)
+    return nothing
+end
+
 const OFFSET = Int32(77)
 mutable_offset::Int32 = Int32(77)
 
@@ -482,6 +500,16 @@ end
         @test occursin("arith.constant 12 : i32", ir)
         @test occursin("aievec.shift", ir)
         @test_throws "outside 0:16" lower(window_too_far!, Tuple{Tile{Int32, Tuple{64}}})
+    end
+
+    @testset "vector accesses stay in the tile" begin
+        T16 = Tile{Int32, Tuple{16}}
+        T48 = Tile{Int32, Tuple{4, 8}}
+        @test_throws "covers elements 17 to 32, outside the tile's 16" lower(
+            stores_past_end!, Tuple{T16, T16}
+        )
+        @test occursin("vector.load", lower(loads_last_columns!, Tuple{T48, T16}))
+        @test_throws "covers elements -3 to 12" lower(loads_from_column_zero!, Tuple{T48, T16})
     end
 
     @testset "vector kernels" begin
