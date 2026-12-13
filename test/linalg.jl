@@ -986,7 +986,7 @@ end
             p = MatMul(W, x)
             # The softmax of the last layer of a network, computed by the cores
             # that decode its weights.
-            fused, layout, program = design(IRON.softmax(IRON.unevaluated.(p .+ bias); dims = 1).broadcast, W, Float32)
+            fused, layout, program = design(NNlib.softmax(IRON.unevaluated.(p .+ bias); dims = 1).broadcast, W, Float32)
             @test IRON.reduces_columns(fused) && layout.a === TA && only(layout.stages).tilerows == 16
             used = core_bytes(TA, BFloat16, Float32, layout.m, layout.k, layout.n, 1, IRON.COLUMN_STACK)
             @test used <= IRON.CORE_MEMORY
@@ -1007,13 +1007,13 @@ end
         end
         # Columns of more rows than a tile go through a pass of their own after
         # the product, which a microfloat per byte in A leaves as it is.
-        tall(W) = fuse(IRON.softmax(IRON.unevaluated.(MatMul(W, x) .+ host_array(BFloat16, 100)); dims = 1).broadcast)
+        tall(W) = fuse(NNlib.softmax(IRON.unevaluated.(MatMul(W, x) .+ host_array(BFloat16, 100)); dims = 1).broadcast)
         fused, _, arguments = tall(host_array(E4, 100, 512))
         layout, padded = launch_layout([MatMulOp(fused, host_array(Float32, 100, 256), host_array(E4, 100, 512), x, arguments)])
         @test layout.a === E4 && only(layout.stages).columns isa IRON.ColumnPass
         @test only(padded).intermediate !== nothing
         for (W, B) in ((quantized(MX{F6}, 100, 512), x), (host_array(BFloat16, 100, 512), host_array(E4, 512, 256)))
-            fused, product, arguments = fuse(IRON.softmax(IRON.unevaluated.(MatMul(W, B) .+ host_array(BFloat16, 100)); dims = 1).broadcast)
+            fused, product, arguments = fuse(NNlib.softmax(IRON.unevaluated.(MatMul(W, B) .+ host_array(BFloat16, 100)); dims = 1).broadcast)
             @test_throws "its pass uses B's FIFO" launch_layout([MatMulOp(fused, host_array(Float32, 100, 256), W, B, arguments)])
         end
     end
@@ -1282,7 +1282,8 @@ end
         @test only(arguments) === bias
         op = MatMulOp(fused, c, W, x, arguments)
         gathered = IRON.Staged(0, host_array(T, M, k), M, M)
-        IRON.gather_arguments!(gathered, op)
+        layout, _ = launch_layout([op])
+        IRON.gather_arguments!(gathered, op, layout, only(layout.stages))
         expected = host_array(T, M, k)
         IRON.gather!(IRON.Staged(0, expected, M, M), 1, E.(1:M))
         @test gathered.padded.data == expected.data
@@ -1326,7 +1327,7 @@ end
     @test launch_layout([many]) !== nothing && launch_layout([soft]) !== nothing
     @test launch_layout([soft, many]) === nothing
     layout = first(launch_layout([soft]))
-    @test IRON.staged_core(BFloat16, [layout.stages; first(launch_layout([many])).stages]; layout.m, layout.k, layout.n).used > IRON.CORE_MEMORY
+    @test IRON.staged_core(BFloat16, BFloat16, [layout.stages; first(launch_layout([many])).stages]; layout.m, layout.k, layout.n).used > IRON.CORE_MEMORY
 end
 
 @testset "NNlib's functions fuse" begin

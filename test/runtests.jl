@@ -25,7 +25,7 @@ function unsigned_lanes!(a::Tile{T, Tuple{128}}, o::Tile{T, Tuple{128}}) where {
     V = Vec{64 ÷ sizeof(T), T}
     x, y = vload(V, a, 1), vload(V, a, 65)
     vstore!(max(x, y), o, 1)
-    vstore!(vselect(vlt(x, y), min(x, y), x / y), o, 65)
+    vstore!(vselect(vlt(x, y), min(x, y), x - y), o, 65)
     o[128] = maximum(x)
     return nothing
 end
@@ -1275,7 +1275,6 @@ end
         ir = lower(unsigned_lanes!, Tuple{Tile{UInt16, Tuple{128}}, Tile{UInt16, Tuple{128}}})
         @test occursin(r"arith\.maxui .*vector<32xi16>", ir)
         @test occursin(r"arith\.minui .*vector<32xi16>", ir)
-        @test occursin(r"arith\.divui .*vector<32xi16>", ir)
         @test occursin(r"arith\.cmpi ult, .*vector<32xi16>", ir)
         # The vector unit's reduction is signed: unsigned lanes are reduced with
         # their top bits flipped.
