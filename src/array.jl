@@ -29,10 +29,29 @@ each one adapts to the kernel's [`Tile`](@ref) view via `Adapt.adapt`.
 Scalar indexing is disallowed by default -- touching one element still crosses to
 the device and back to keep the host mapping coherent -- so wrap any deliberate
 scalar access in `@allowscalar` (re-exported from GPUArraysCore).
+
+An array that a matrix product was to store into, in a launch that failed or
+was not run because one before it failed, has no defined contents: reading it,
+or running a design on it, is an error until all of it is stored into again
+(with `fill!`, `copyto!` from an `Array`, or as the destination of a product).
 """
 mutable struct NPUArray{T, N} <: AbstractGPUArray{T, N}
     bo::Union{XRT.XRTWrap.BO, Nothing}  # XRT buffer object (owned; freed with the array by the GC)
     data::Array{T, N}   # host mapping of the buffer's memory (own = false)
+    # Why the contents are not defined, when a launch that was to store into the
+    # array failed; `nothing` otherwise.
+    undefined::Union{Nothing, String}
+    NPUArray{T, N}(bo, data::Array{T, N}) where {T, N} = new{T, N}(bo, data, nothing)
+end
+
+# Fail if `a` has no defined contents (see `NPUArray`).
+function check_defined(a::NPUArray)
+    a.undefined === nothing && return nothing
+    return error(
+        "IRON: this $(summary(a)) has no defined contents: $(a.undefined). Store into \
+        all of it (`fill!`, `copyto!` from an `Array`, or as the destination of a \
+        matrix product) to use it again"
+    )
 end
 
 function NPUArray(A::AbstractArray{T, N}) where {T, N}
@@ -70,6 +89,7 @@ function Base.getindex(a::NPUArray, i::Int)
     @boundscheck checkbounds(a, i)
     GPUArraysCore.assertscalar("getindex")
     flush!()
+    check_defined(a)
     _bo_sync_from_device(a.bo)
     return @inbounds a.data[i]
 end
@@ -78,6 +98,7 @@ function Base.setindex!(a::NPUArray{T}, v, i::Int) where {T}
     @boundscheck checkbounds(a, i)
     GPUArraysCore.assertscalar("setindex!")
     flush!()
+    check_defined(a)
     @inbounds a.data[i] = convert(T, v)
     _bo_sync_to_device(a.bo)
     return a
@@ -97,6 +118,7 @@ Copy an NPU-resident buffer back to a host `Array`.
 """
 function Base.Array(a::NPUArray)
     flush!()
+    check_defined(a)
     _bo_sync_from_device(a.bo)
     return copy(a.data)
 end
@@ -106,6 +128,7 @@ Base.collect(a::NPUArray) = Array(a)
 # direction needs and no intermediate array.
 function Base.copyto!(dst::Array, src::NPUArray)
     flush!()
+    check_defined(src)
     _bo_sync_from_device(src.bo)
     copyto!(dst, src.data)
     return dst
@@ -114,7 +137,9 @@ Base.copyto!(dst::AbstractArray, src::NPUArray) = copyto!(dst, Array(src))
 
 function Base.copyto!(dst::NPUArray, src::Array)
     flush!()
+    length(src) == length(dst) || check_defined(dst)
     copyto!(dst.data, src)
+    dst.undefined = nothing
     _bo_sync_to_device(dst.bo)
     return dst
 end
@@ -122,6 +147,7 @@ end
 function Base.fill!(a::NPUArray{T}, v) where {T}
     flush!()
     fill!(a.data, convert(T, v))
+    a.undefined = nothing
     _bo_sync_to_device(a.bo)
     return a
 end

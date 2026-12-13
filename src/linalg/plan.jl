@@ -522,7 +522,21 @@ end
 
 (plan::MatMulPlan)(ops::AbstractVector{MatMulOp}) = @lock plan.lock launch!(plan, ops)
 
+# Fail if a product of `ops` reads an array without defined contents, where each
+# reads what the ones before it store, and mark their results defined: each
+# stores all of its own.
+function define_results!(ops::AbstractVector{MatMulOp})
+    for op in ops
+        check_defined(op.a)
+        check_defined(op.b)
+        foreach(check_defined, op.arguments)
+        op.c.undefined = nothing
+    end
+    return nothing
+end
+
 function launch!(plan::MatMulPlan, ops::AbstractVector{MatMulOp})
+    define_results!(ops)
     arrays, uses = launch_arrays(ops)
     buffers = Vector{NPUArray}(arrays)
     for s in plan.inputs
@@ -567,6 +581,10 @@ this first, so the products are only ever late, never out of order.
 Consecutive products run as one launch where they can share a design: products of
 `BFloat16` matrices with the same number of columns, of which none takes a padded
 copy of another's result. Others run as launches of their own, in order.
+
+If a launch fails, the destinations of its products and of all products after it
+are left without defined contents, and using them is an error (see
+[`NPUArray`](@ref)); the error of the launch is rethrown.
 """
 function flush!()
     queue = pending()
@@ -574,16 +592,28 @@ function flush!()
     # Emptied first: running a launch reads arrays, which flushes.
     ops = copy(queue)
     empty!(queue)
-    launch = MatMulOp[]
-    while !isempty(ops)
-        op = popfirst!(ops)
-        if !isempty(launch) && launch_layout([launch; op]) === nothing
+    run_products!(ops)
+    return nothing
+end
+
+# Run the products `ops` in order, as few launches as they can share. If one fails,
+# what the products from its launch on were to store is marked undefined.
+function run_products!(ops::AbstractVector{MatMulOp})
+    start = 1
+    try
+        for i in 2:(length(ops) + 1)
+            (i <= length(ops) && launch_layout(ops[start:i]) !== nothing) && continue
+            launch = ops[start:(i - 1)]
             matmul_plan(launch)(launch)
-            empty!(launch)
+            start = i
         end
-        push!(launch, op)
+    catch
+        for op in ops[start:end]
+            op.c.undefined = "the matrix product that was to store into it did not \
+                complete, as its launch, or one before it, failed"
+        end
+        rethrow()
     end
-    matmul_plan(launch)(launch)
     return nothing
 end
 
@@ -632,7 +662,7 @@ function fused_matmul!(c::NPUArray, fused, p::MatMul{S, T}, arguments) where {S,
     op = MatMulOp(fused, c, p.a, p.b, collect(NPUArray, arguments))
     queue = pending()
     if queue === nothing
-        matmul_plan([op])([op])
+        run_products!([op])
     else
         push!(queue, op)
     end

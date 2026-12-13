@@ -311,6 +311,7 @@ Launches from several tasks run one after another.
 function run!(c::CompiledProgram, arrays::NPUArray...; sync::Bool = true)
     check_arguments(c.program, arrays)
     flush!()
+    foreach(check_defined, arrays)
     @lock DEVICE_LOCK begin
         kernel = _kernel!(c)
         instr = _instr_bo!(c, kernel)

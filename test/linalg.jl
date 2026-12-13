@@ -869,3 +869,36 @@ end
     @test_throws "whole tiles" matmul_program(Int8, 1000, 1024, 1024)
     @test count("aie.core", generate_mlir(matmul_transposed_program(1024, 1024, 1024))) == 32
 end
+
+@testset "a failed launch leaves its results undefined" begin
+    # The first product cannot be laid out, so neither it nor the one queued
+    # after it runs; both destinations are then unusable until stored into.
+    square = host_array(BFloat16, 33, 33)
+    first = host_array(Float32, 33, 33)
+    W, x = host_array(BFloat16, 64, 64), host_array(BFloat16, 64, 64)
+    second = host_array(Float32, 64, 64)
+    ops = [MatMulOp(nothing, first, square, square, NPUArray[]), MatMulOp(nothing, second, W, x, NPUArray[])]
+    @test_throws "both operands" IRON.run_products!(ops)
+    for c in (first, second)
+        @test occursin("did not complete", c.undefined)
+        @test_throws "no defined contents" Array(c)
+        @test_throws "no defined contents" @allowscalar c[1]
+        @test_throws "no defined contents" copyto!(zeros(Float32, size(c)), c)
+        @test_throws "no defined contents" IRON.define_results!([MatMulOp(nothing, host_array(Float32, 64, 64), W, c, NPUArray[])])
+    end
+    # A product that stores into such an array before another reads it in the
+    # same launch defines it.
+    h = host_array(BFloat16, 64, 64)
+    h.undefined = "test"
+    IRON.define_results!([MatMulOp(nothing, h, W, x, NPUArray[]), MatMulOp(nothing, host_array(Float32, 64, 64), W, h, NPUArray[])])
+    @test h.undefined === nothing
+    # Under `@fuse`, the products of the expression are run when it ends.
+    c = host_array(Float32, 33, 33)
+    @test_throws "both operands" @fuse c .= square * square
+    @test_throws "no defined contents" Array(c)
+    # Storing into all of an array defines it again.
+    fill!(first, 1)
+    @test first.undefined === nothing && Array(first) == ones(Float32, 33, 33)
+    copyto!(second, zeros(Float32, 64, 64))
+    @test second.undefined === nothing && Array(second) == zeros(Float32, 64, 64)
+end
