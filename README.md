@@ -7,13 +7,14 @@
 
 Program AMD NPUs from Julia, on top of [MLIR-AIE](https://github.com/Xilinx/mlir-aie).
 
-A design is described with object FIFOs and workers, following the structure of
-MLIR-AIE's Python IRON API. The difference is the compute kernel: instead of
-writing it in a tracing DSL or in C++, you write an ordinary Julia function.
-It is type-inferred, structurized with
-[IRStructurizer](https://github.com/simeonschaub/IRStructurizer.jl) and lowered to
-`scf`/`arith`/`memref` through [MLIR.jl](https://github.com/JuliaLabs/MLIR.jl),
-then spliced into the `aie.core` body.
+Describe a design with object FIFOs and workers, as in MLIR-AIE's Python IRON API.
+Write the compute kernel as an ordinary Julia function. After type inference,
+[RegionIR](https://github.com/JuliaCompilers/RegionIR.jl) recovers the kernel's
+structured control flow. IRON uses [MLIR.jl](https://github.com/JuliaLabs/MLIR.jl)
+to emit `scf`, `arith` and `memref` operations directly into the `aie.core` body.
+
+This project tracks RegionIR's `main` branch. From the IRON checkout, run
+`julia --project -e 'using Pkg; Pkg.instantiate()'` before trying the example.
 
 ```julia
 using IRON
@@ -84,10 +85,13 @@ Indexing is 1-based, as everywhere else in Julia; the compiler subtracts the
 offset when lowering to the 0-based memref, and memoizes the adjustment so that
 `a[i]` and `b[i]` share one `arith.subi`.
 
-Supported inside a kernel: `for` loops over ranges, `if`/`else`, and integer and
-floating-point arithmetic on tile elements (see `ARITH_OPS` in `src/kernel.jl`).
-Kernels must return `nothing` and communicate through the tiles they write. A
-call with no registered lowering is an error rather than a silently wrong kernel.
+Kernels support `for` loops over integer ranges, `while` loops, `if`/`else` and
+integer and floating-point arithmetic on tile elements (see `ARITH_OPS` in
+`src/compiler/compiler.jl`).
+Range bounds can come from tile elements at run time.
+For stepped ranges, use a positive step known at compile time.
+Kernels must return `nothing` and communicate through the tiles they write.
+IRON rejects unsupported operations during compilation.
 
 ## Element types
 

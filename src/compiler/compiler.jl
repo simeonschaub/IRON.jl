@@ -1,6 +1,5 @@
-# Compiles a Julia function into MLIR ops emitted directly into a caller-provided
-# block. IRStructurizer recovers scf-style structured control flow from Julia's
-# IR; this file translates the result op-by-op.
+# RegionIR recovers structured control flow from Julia IR. Lower each region
+# into an MLIR block and bind its arguments and results to MLIR values.
 
 # Julia's `Int` becomes `index` so it can drive loop bounds and memref subscripts;
 # sized integers and floats map to their MLIR equivalents.
@@ -101,54 +100,66 @@ const CONVERT_OPS = Dict{Any, Any}(
 """
     KernelContext
 
-Threads the MLIR context and the Julia-value => MLIR-value map through emission.
-`values` maps IRStructurizer SSA values, block arguments and `Core.Argument`s to
-MLIR `Value`s -- except for `ForOp`/`IfOp`, which map to the `Operation` itself so
-that a downstream `getfield` on their tuple result can select the right result.
-`constants` memoizes materialized literals, keyed by type and value, and `indices`
-memoizes 0-based subscripts. `used` is the set of SSA values the kernel actually
-reads, used to skip emitting dead arithmetic.
+State for lowering a kernel. `values` maps RegionIR arguments and results to MLIR
+values. `constants` caches literals by type and value. `indices` caches zero-based
+subscripts.
 """
 struct KernelContext
     ctx::IR.Context
-    values::Dict{Any, Any}
+    ir::RegionIR.IR
+    values::Dict{RegionIR.Value, IR.Value}
     constants::Dict{Tuple{DataType, Any}, IR.Value}
     indices::Dict{Any, IR.Value}
-    used::IRStructurizer.UseIndex
 end
 
-KernelContext(ctx::IR.Context, used::IRStructurizer.UseIndex) = KernelContext(
-    ctx, Dict{Any, Any}(), Dict{Tuple{DataType, Any}, IR.Value}(), Dict{Any, IR.Value}(), used
+KernelContext(ctx::IR.Context, ir::RegionIR.IR) = KernelContext(
+    ctx, ir, Dict{RegionIR.Value, IR.Value}(), Dict{Tuple{DataType, Any}, IR.Value}(), Dict{Any, IR.Value}()
 )
 
-# Copied when descending into a nested region: values defined in the enclosing block
-# dominate the nested one and stay visible, while anything the nested region defines
-# is confined to its copy.
+# Nested regions inherit the enclosing block's definitions. Keep local
+# definitions out of sibling regions.
 Base.copy(kc::KernelContext) = KernelContext(
-    kc.ctx, copy(kc.values), copy(kc.constants), copy(kc.indices), kc.used
+    kc.ctx, kc.ir, copy(kc.values), copy(kc.constants), copy(kc.indices)
 )
 
-# Resolve a Julia value to an MLIR Value, materializing an arith.constant for literals.
-#
-# Constants are cached per (type, value): keying on the value alone would conflate
-# literals that Julia considers equal but MLIR does not, so that `Int32(1)` and the
-# `index` 1 would share one constant and produce a type-mismatched op.
-#
-# A constant global the kernel reads arrives as a `GlobalRef` and is materialized
-# from its value. A global that is not constant has no value the compiled core
-# could rely on, and is rejected.
+"""
+    KernelError(msg, at = "")
+
+A lowering error in a kernel. The source location is empty when unavailable.
+"""
+struct KernelError <: Exception
+    msg::String
+    at::String
+end
+KernelError(msg::AbstractString) = KernelError(msg, "")
+Base.showerror(io::IO, e::KernelError) = print(io, "IRON: ", e.msg, e.at)
+
+# The first frame identifies the call in the kernel even for inlined code.
+function source_at(ir::RegionIR.IR, op::RegionIR.Op)
+    frames = RegionIR.source_location(ir, op)
+    (isempty(frames) || first(frames).line <= 0) && return ""
+    return " at $(first(frames).file):$(first(frames).line)"
+end
+
+# Keep SSA values as handles and resolve literals and constant globals to Julia values.
+function julia_operand(ir::RegionIR.IR, o)
+    o isa RegionIR.Value && return o
+    o isa RegionIR.Absent && throw(KernelError("a value that is undefined on some path"))
+    c = RegionIR.known_constant(ir, o)
+    c === nothing && o isa GlobalRef && throw(KernelError("a kernel can only read constant globals, got $o"))
+    c === nothing && throw(KernelError("cannot lower the operand $o"))
+    return something(c)
+end
+
+# A constant type is a `Type{T}`, which `isghost` recognizes and dispatch accepts.
+value_type(kc::KernelContext, x) = x isa RegionIR.Value ? RegionIR.type(kc.ir, x) : Core.Typeof(x)
+
+# Cache constants by type as well as value. Julia considers `Int32(1)` and
+# `Int(1)` equal, but MLIR needs separate `i32` and `index` constants.
 function lookup!(kc::KernelContext, block::IR.Block, v)
-    haskey(kc.values, v) && return kc.values[v]
-    v isa QuoteNode && return lookup!(kc, block, v.value)
-    if v isa GlobalRef
-        (isdefined(v.mod, v.name) && isconst(v.mod, v.name)) || error(
-            "IRON: a kernel can only read constant globals, and $(v.mod).$(v.name) is not \
-            declared `const`"
-        )
-        return lookup!(kc, block, getglobal(v.mod, v.name))
-    end
+    v isa RegionIR.Value && return kc.values[v]
     v isa Union{Integer, AbstractFloat, Bool} ||
-        error("IRON: cannot materialize $(repr(v))::$(typeof(v)) as an MLIR value")
+        throw(KernelError("cannot materialize $(repr(v))::$(typeof(v)) as an MLIR value"))
     key = (typeof(v), v)
     haskey(kc.constants, key) && return kc.constants[key]
     op = arith.constant(; value = float_or_int_attr(kc.ctx, v), location = loc(kc.ctx))
@@ -157,6 +168,8 @@ function lookup!(kc::KernelContext, block::IR.Block, v)
     kc.constants[key] = result
     return result
 end
+
+read_operand!(kc, block, o) = lookup!(kc, block, julia_operand(kc.ir, o))
 
 # MLIR.jl's float attribute constructor derives the MLIR type from the Julia type
 # itself, which does not reach the element types `mlir_eltype` adds (FP8 among
@@ -192,8 +205,10 @@ end
 # same element as the memref subscript `[j, i]`.
 function subscripts!(kc::KernelContext, block::IR.Block, tile::IR.Value, indices)
     rank = Int(API.mlirShapedTypeGetRank(IR.type(tile)))
-    length(indices) == rank || error(
-        "IRON: a $(rank)-dimensional tile takes $rank subscripts, got $(length(indices))"
+    length(indices) == rank || throw(
+        KernelError(
+            "a $(rank)-dimensional tile takes $rank subscripts, got $(length(indices))"
+        )
     )
     return IR.Value[memref_index!(kc, block, i) for i in Iterators.reverse(indices)]
 end
@@ -265,8 +280,7 @@ function is_core_float(@nospecialize(fn), @nospecialize(S), @nospecialize(T))
     return S in NARROW_FLOATS || T in NARROW_FLOATS
 end
 
-function emit_core_float!(kc::KernelContext, block::IR.Block, jblock, inst, fn, ops)
-    T = CC.widenconst(inst[:type])
+function emit_core_float!(kc::KernelContext, block::IR.Block, T, fn, ops)
     f32 = mlir_type(kc.ctx, Float32)
     if fn in FLOAT_ARITH
         x, y = (convert_core_float!(kc, block, lookup!(kc, block, o), T, Float32) for o in ops)
@@ -279,7 +293,7 @@ function emit_core_float!(kc::KernelContext, block::IR.Block, jblock, inst, fn, 
         return convert_core_float!(kc, block, z, Float32, T)
     end
     # A conversion: `f(T, x)`.
-    S = argtype(jblock, ops[2])
+    S = value_type(kc, ops[2])
     x = lookup!(kc, block, ops[2])
     (fn === Base.fpext || fn === Base.fptrunc) && return convert_core_float!(kc, block, x, S, T)
     if fn === Base.fptosi || fn === Base.fptoui
@@ -312,46 +326,39 @@ function convert_core_float!(kc::KernelContext, block::IR.Block, x::IR.Value, @n
     return push_result!(block, builder(x; out, location = loc(kc.ctx)))
 end
 
-function emit_call!(kc::KernelContext, block::IR.Block, jblock, inst)
-    resolved = IRStructurizer.resolve_call(jblock, inst)
-    if resolved === nothing
-        stmt = inst[:stmt]
-        callee = stmt.args[stmt.head === :invoke ? 2 : 1]
-        error(
-            "IRON: cannot compile a call of a $(CC.widenconst(IRStructurizer.value_type(jblock, callee))): \
-            the function called must be known from its type, which a closure that \
-            captures variables and is not inlined is not"
+function emit_call!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
+    ir = kc.ir
+    c = RegionIR.callee(ir, op)
+    c === nothing && throw(
+        KernelError(
+            "cannot compile a call of a $(value_type(kc, RegionIR.operand(ir, op, :callee))): \
+            the function called must be known from its type (a closure that captures \
+            variables and is not inlined is not), and this one is not known when compiling"
         )
-    end
-    fn, ops = resolved
-    ssa = IRStructurizer.SSAValue(inst[:ssa_idx])
+    )
+    fn = something(c)
+    ops = Any[julia_operand(ir, o) for o in RegionIR.operands(ir, op, :args)]
+    ssa = RegionIR.result(ir, op)
+    T = RegionIR.type(ir, ssa)
+    # A call that computes a type (`Core.apply_type` for `Mat{8, 8, T}`, say) is
+    # compile-time information; its users read the inferred type instead. A call
+    # typed `Union{}` throws and is not one of them.
+    T <: Type && T !== Union{} && return nothing
 
-    # A statement that computes a type (`Core.apply_type` for `Mat{8, 8, T}`, say)
-    # is compile-time information; its users read the inferred type instead.
-    CC.widenconst(inst[:type]) <: Type && return nothing
-
-    # A ForOp/IfOp result is a Julia tuple; `getfield(op, i)` selects one of the
-    # MLIR op's results. `kc.values` holds the Operation for exactly this case.
-    if fn === Core.getfield || fn === Base.getfield
-        source = get(kc.values, ops[1], nothing)
-        source isa IR.Operation || error(
-            "IRON: cannot compile reading a field of a \
-            $(CC.widenconst(IRStructurizer.value_type(jblock, ops[1]))); only the results \
-            of a loop or a branch are taken apart"
-        )
-        kc.values[ssa] = IR.result(source, ops[2])
-        return nothing
-    end
+    # RegionIR binds the results of a loop or a branch directly, so no other value
+    # is taken apart.
+    (fn === Core.getfield || fn === Base.getfield) && throw(
+        KernelError("cannot compile reading a field of a $(value_type(kc, ops[1]))")
+    )
 
     if fn === Base.getindex
         tile = lookup!(kc, block, ops[1])
         indices = subscripts!(kc, block, tile, @view ops[2:end])
-        op = memref.load(
+        mop = memref.load(
             tile, indices;
-            result = mlir_type(kc.ctx, inst[:type]), location = loc(kc.ctx),
+            result = mlir_type(kc.ctx, T), location = loc(kc.ctx),
         )
-        push!(block, op)
-        kc.values[ssa] = IR.result(op, 1)
+        kc.values[ssa] = push_result!(block, mop)
         return nothing
     end
 
@@ -366,32 +373,15 @@ function emit_call!(kc::KernelContext, block::IR.Block, jblock, inst)
     # `reinterpret` between primitive types: the type comes first. Types that share
     # an MLIR type, such as a microfloat and the byte it is stored as, need no op.
     if fn === Core.Intrinsics.bitcast
-        haskey(kc.used, ssa) || return nothing
         source = lookup!(kc, block, ops[2])
-        out = mlir_type(kc.ctx, inst[:type])
-        if IR.type(source) == out
-            kc.values[ssa] = source
-        else
-            op = arith.bitcast(source; out, location = loc(kc.ctx))
-            push!(block, op)
-            kc.values[ssa] = IR.result(op, 1)
-        end
-        return nothing
-    end
-
-    if fn === Core.ifelse
-        haskey(kc.used, ssa) || return nothing
-        condition, a, b = (lookup!(kc, block, o) for o in ops)
-        op = arith.select(
-            condition, a, b; result = mlir_type(kc.ctx, inst[:type]), location = loc(kc.ctx),
-        )
-        push!(block, op)
-        kc.values[ssa] = IR.result(op, 1)
+        out = mlir_type(kc.ctx, T)
+        kc.values[ssa] = IR.type(source) == out ? source :
+            push_result!(block, arith.bitcast(source; out, location = loc(kc.ctx)))
         return nothing
     end
 
     if isintrinsic(fn)
-        value = emit_intrinsic!(kc, block, jblock, inst, fn, ops)
+        value = emit_intrinsic!(kc, block, T, fn, ops)
         value === nothing || (kc.values[ssa] = value)
         return nothing
     end
@@ -399,11 +389,9 @@ function emit_call!(kc::KernelContext, block::IR.Block, jblock, inst)
     if EXTERNAL_FUNCTIONS[] !== nothing && (fn in FLOAT_ARITH || fn in FLOAT_CONVERSIONS)
         # The value operand: the first of an operation, the second of a conversion
         # `f(T, x)`.
-        S = CC.widenconst(IRStructurizer.value_type(jblock, ops[fn in FLOAT_ARITH ? 1 : 2]))
-        if is_core_float(fn, S, CC.widenconst(inst[:type]))
-            # Pure, like the arithmetic below.
-            haskey(kc.used, ssa) || return nothing
-            kc.values[ssa] = emit_core_float!(kc, block, jblock, inst, fn, ops)
+        S = value_type(kc, ops[fn in FLOAT_ARITH ? 1 : 2])
+        if is_core_float(fn, S, T)
+            kc.values[ssa] = emit_core_float!(kc, block, T, fn, ops)
             return nothing
         end
     end
@@ -413,7 +401,7 @@ function emit_call!(kc::KernelContext, block::IR.Block, jblock, inst)
         # Julia's conversion intrinsics are `f(T, x)`: the type comes first, so the
         # value is the second operand and the target is the inferred result type.
         source = lookup!(kc, block, ops[2])
-        out = mlir_type(kc.ctx, inst[:type])
+        out = mlir_type(kc.ctx, T)
         # `index` is not a fixed-width integer, so a conversion to or from Julia's
         # `Int` is an index cast rather than an extension or truncation.
         index = IR.IndexType(; context = kc.ctx)
@@ -421,24 +409,36 @@ function emit_call!(kc::KernelContext, block::IR.Block, jblock, inst)
                 fn in (Base.sext_int, Base.zext_int, Base.trunc_int)
             builder = fn === Base.zext_int ? arith.index_castui : arith.index_cast
         end
-        op = builder(source; out, location = loc(kc.ctx))
-        push!(block, op)
-        kc.values[ssa] = IR.result(op, 1)
+        mop = builder(source; out, location = loc(kc.ctx))
+        kc.values[ssa] = push_result!(block, mop)
+        return nothing
+    end
+
+    if fn === Core.ifelse
+        # A peeled loop selects its bounds with `ifelse`, as does a kernel.
+        c, x, y = (lookup!(kc, block, o) for o in ops)
+        mop = arith.select(c, x, y; result = mlir_type(kc.ctx, T), location = loc(kc.ctx))
+        kc.values[ssa] = push_result!(block, mop)
+        return nothing
+    end
+
+    if fn === Base.not_int
+        # `!` of a `Bool` and `~` of an integer: MLIR has no `not`, so flip every bit
+        # with an `xori` of all ones. Julia's `iterate` leaves one around a loop
+        # whose range can be empty, and `!=` is `!` of `==`.
+        x = lookup!(kc, block, ops[1])
+        mop = arith.xori(x, lookup!(kc, block, ~zero(T)); result = mlir_type(kc.ctx, T), location = loc(kc.ctx))
+        kc.values[ssa] = push_result!(block, mop)
         return nothing
     end
 
     entry = get(ARITH_OPS, fn, nothing)
-    entry === nothing && return emit_nested_call!(kc, block, jblock, inst, fn, ops)
+    entry === nothing && return emit_nested_call!(kc, block, ssa, fn, ops)
     builder, predicate = entry
 
-    # Arithmetic is pure, so an unused result means the whole op is dead. These do
-    # show up: structurizing a loop turns its exit test into `scf.for` bounds and
-    # leaves the original comparison behind with no remaining reader.
-    haskey(kc.used, ssa) || return nothing
-
     args = IR.Value[lookup!(kc, block, o) for o in ops]
-    result = mlir_type(kc.ctx, inst[:type])
-    op = if predicate === nothing
+    result = mlir_type(kc.ctx, T)
+    mop = if predicate === nothing
         builder(args...; result, location = loc(kc.ctx))
     else
         builder(
@@ -447,8 +447,7 @@ function emit_call!(kc::KernelContext, block::IR.Block, jblock, inst)
             location = loc(kc.ctx),
         )
     end
-    push!(block, op)
-    kc.values[ssa] = IR.result(op, 1)
+    kc.values[ssa] = push_result!(block, mop)
     return nothing
 end
 
@@ -461,199 +460,240 @@ isghost(@nospecialize(T)) = Base.issingletontype(T) || Base.isType(T)
 # kernel itself is and emitted in place, so the core stays one function. Only
 # methods are accepted (a builtin or intrinsic reaching here has no lowering), and
 # like a kernel the callee communicates through its tiles and returns `nothing`.
-function emit_nested_call!(kc::KernelContext, block::IR.Block, jblock, inst, fn, ops)
+function emit_nested_call!(kc::KernelContext, block::IR.Block, ssa, fn, ops)
     (fn isa Core.Builtin || fn isa Core.IntrinsicFunction) &&
-        error("IRON: no lowering registered for $fn")
-    types = Any[CC.widenconst(IRStructurizer.value_type(jblock, o)) for o in ops]
-    hasmethod(fn, Tuple{types...}) || error("IRON: no lowering registered for $fn")
-    # The inferred type of an unused call result is not kept precise in optimized
-    # IR, so the callee's return type is checked by `compile_kernel!` itself; here
-    # it is enough that nothing reads the result.
-    haskey(kc.used, IRStructurizer.SSAValue(inst[:ssa_idx])) && error(
-        "IRON: no lowering registered for $fn, and it cannot be compiled as a nested \
-        call because its result is used"
+        throw(KernelError("no lowering registered for $fn"))
+    types = Any[value_type(kc, o) for o in ops]
+    hasmethod(fn, Tuple{types...}) || throw(KernelError("no lowering registered for $fn"))
+    # Optimized IR can lose the precise type of an unused result.
+    # Let `compile_kernel!` check that the callee returns nothing.
+    RegionIR.nuses(kc.ir, ssa) == 0 || throw(
+        KernelError("no lowering registered for $fn (the kernel uses its result)")
     )
     values = IR.Value[lookup!(kc, block, o) for (o, T) in zip(ops, types) if !isghost(T)]
     compile_kernel!(kc.ctx, block, fn, Tuple{types...}, values)
     return nothing
 end
 
-function emit_block!(kc::KernelContext, block::IR.Block, jblock)
-    for inst in IRStructurizer.instructions(jblock)
-        stmt = inst[:stmt]
-        if stmt isa IRStructurizer.ForOp
-            emit_for!(kc, block, stmt, inst)
-        elseif stmt isa IRStructurizer.IfOp
-            emit_if!(kc, block, stmt, inst)
-        elseif stmt isa IRStructurizer.WhileOp
-            error(
-                "IRON: cannot compile a loop whose exit test is computed in the loop, \
-                such as a `while` loop; only loops with a trip count known on entry, \
-                such as `for` over a range, are supported"
-            )
-        elseif stmt isa IRStructurizer.LoopOp
-            error(
-                "IRON: cannot compile a loop that can exit early, through a `break` or \
-                a `return` inside it; only loops that run their whole range are supported"
-            )
-        elseif stmt isa IRStructurizer.TryOp
-            error("IRON: cannot compile `try` in a kernel")
-        elseif IRStructurizer.iscall(inst)
-            emit_call!(kc, block, jblock, inst)
-        elseif Meta.isexpr(stmt, :new)
-            error(
-                "IRON: cannot construct a $(CC.widenconst(inst[:type])) in a kernel (a \
-                closure that captures variables is constructed unless it is inlined)"
-            )
-        elseif Meta.isexpr(stmt, :code_coverage_effect)
-            # Inserted when Julia runs with code coverage; a core does not count lines.
-            continue
-        elseif stmt === nothing ||
-                stmt isa Union{GlobalRef, IRStructurizer.SSAValue, Core.Argument, IRStructurizer.BlockArgument}
-            # A value on its own: a global read that inference could not fold (one
-            # that is not constant, which `lookup!` rejects) or a copy of another value.
-            ssa = IRStructurizer.SSAValue(inst[:ssa_idx])
-            haskey(kc.used, ssa) && (kc.values[ssa] = lookup!(kc, block, stmt))
-        else
-            error("IRON: cannot compile the statement `$stmt` in a kernel")
+function emit_block!(kc::KernelContext, block::IR.Block, r::RegionIR.Region)
+    ir = kc.ir
+    for op in RegionIR.ops(ir, r)
+        try
+            emit_op!(kc, block, op)
+        catch e
+            # Keep the location of the innermost operation that has one.
+            e isa KernelError && isempty(e.at) || rethrow()
+            at = source_at(ir, op)
+            isempty(at) && rethrow()
+            throw(KernelError(e.msg, at))
         end
     end
     return nothing
 end
 
-# Build an MLIR block for a structured region's body. `extra_args` seats leading
-# block arguments that IRStructurizer does not report in `arguments`, namely a
-# ForOp's induction variable.
-function build_body!(kc::KernelContext, jbody; extra_args = Pair[])
-    body_args = IRStructurizer.arguments(jbody)
-    arg_types = IR.Type[
-        IR.Type[t for (_, t) in extra_args];
-        [mlir_type(kc.ctx, a.type) for a in body_args]
-    ]
+function emit_op!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
+    k = RegionIR.kind(kc.ir, op)
+    if k == k"scf.for"
+        emit_for!(kc, block, op)
+    elseif k == k"scf.while"
+        emit_while!(kc, block, op)
+    elseif k == k"core.if"
+        emit_if!(kc, block, op)
+    elseif k == k"julia.call" || k == k"julia.invoke"
+        emit_call!(kc, block, op)
+    elseif k == k"julia.value"
+        value = RegionIR.operand(kc.ir, op, :value)
+        kc.values[RegionIR.result(kc.ir, op)] = read_operand!(kc, block, value)
+    elseif k == k"julia.gc_preserve_begin" || k == k"julia.gc_preserve_end"
+        # The caller owns tile memory for the duration of the kernel.
+    elseif k == k"julia.code_coverage_effect"
+        # Inserted when Julia runs with code coverage; a core does not count lines.
+    elseif k == k"julia.new"
+        throw(
+            KernelError(
+                "cannot construct a $(RegionIR.type(kc.ir, RegionIR.result(kc.ir, op))) in a \
+                kernel (a closure that captures variables is constructed unless it is inlined)"
+            )
+        )
+    elseif !RegionIR.isterminator(k)
+        # Even an operation with no results can have effects, such as an undefined-variable check.
+        throw(KernelError("no lowering for $k"))
+    end
+    return nothing
+end
+
+# Build an MLIR block for a structured region's body, with one argument per
+# region argument (for a `scf.for` body, the induction variable first).
+function build_body!(kc::KernelContext, r::RegionIR.Region)
+    ir = kc.ir
+    body_args = RegionIR.arguments(ir, r)
+    arg_types = IR.Type[mlir_type(kc.ctx, RegionIR.type(ir, a)) for a in body_args]
     block = IR.Block(arg_types, [loc(kc.ctx) for _ in arg_types])
-
     inner = copy(kc)
-    for (i, (jval, _)) in enumerate(extra_args)
-        inner.values[jval] = IR.argument(block, i)
-    end
     for (i, a) in enumerate(body_args)
-        inner.values[a] = IR.argument(block, length(extra_args) + i)
+        inner.values[a] = IR.argument(block, i)
     end
-
-    emit_block!(inner, block, jbody)
+    emit_block!(inner, block, r)
     return block, inner
 end
 
 # Emit the scf.yield closing a structured region, returning the yielded values.
-function emit_yield!(kc::KernelContext, block::IR.Block, jbody)
-    term = IRStructurizer.terminator(jbody)
-    values = IR.Value[lookup!(kc, block, v) for v in IRStructurizer.operands(term)]
+function emit_yield!(kc::KernelContext, block::IR.Block, r::RegionIR.Region)
+    ir = kc.ir
+    term = RegionIR.terminator(ir, r)
+    k = RegionIR.kind(ir, term)
+    k == k"core.yield" || throw(
+        KernelError(
+            "no lowering for $k (a kernel that returns early or throws)", source_at(ir, term)
+        )
+    )
+    values = IR.Value[
+        read_operand!(kc, block, o) for o in RegionIR.operands(ir, term, :values)
+    ]
     push!(block, scf.yield(values; location = loc(kc.ctx)))
     return values
 end
 
-function emit_for!(kc::KernelContext, block::IR.Block, forop, inst)
-    lower = lookup!(kc, block, forop.lower)
-    upper = lookup!(kc, block, forop.upper)
-    step = lookup!(kc, block, forop.step)
-    inits = IR.Value[lookup!(kc, block, v) for v in forop.init_values]
-
-    body, inner = build_body!(
-        kc, forop.body;
-        extra_args = [forop.iv_arg => IR.IndexType(; context = kc.ctx)],
-    )
-    emit_yield!(inner, body, forop.body)
-
-    op = scf.for_(
-        lower, upper, step, inits;
-        region = region(body), results = [IR.type(v) for v in inits], location = loc(kc.ctx),
-    )
-    push!(block, op)
-    kc.values[IRStructurizer.SSAValue(inst[:ssa_idx])] = op
+function bind_results!(kc::KernelContext, op::RegionIR.Op, mop)
+    for (i, v) in enumerate(RegionIR.results(kc.ir, op))
+        kc.values[v] = IR.result(mop, i)
+    end
     return nothing
 end
 
-function emit_if!(kc::KernelContext, block::IR.Block, ifop, inst)
-    (cond,) = IRStructurizer.operands(ifop)
-    cond_value = lookup!(kc, block, cond)
-    jblocks = IRStructurizer.blocks(ifop)
+# `exclusive_loops!` has already converted the bounds to MLIR's signed,
+# exclusive convention.
+function emit_for!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
+    ir = kc.ir
+    bound(role) = read_operand!(kc, block, RegionIR.operand(ir, op, role))
+    lower, upper, step = bound(:lower), bound(:upper), bound(:step)
+    inits = IR.Value[read_operand!(kc, block, o) for o in RegionIR.operands(ir, op, :init)]
 
-    then_block, then_kc = build_body!(kc, jblocks[1])
-    then_yields = emit_yield!(then_kc, then_block, jblocks[1])
-    then_region = region(then_block)
+    r = RegionIR.region(ir, op, :body)
+    body, inner = build_body!(kc, r)
+    emit_yield!(inner, body, r)
 
-    else_region = IR.Region()
-    if length(jblocks) > 1
-        else_block, else_kc = build_body!(kc, jblocks[2])
-        emit_yield!(else_kc, else_block, jblocks[2])
-        push!(else_region, else_block)
-    end
+    mop = scf.for_(
+        lower, upper, step, inits;
+        region = region(body), results = [IR.type(v) for v in inits], location = loc(kc.ctx),
+    )
+    push!(block, mop)
+    bind_results!(kc, op, mop)
+    return nothing
+end
 
-    op = scf.if_(
+# The condition forwards its payload to the body on success and to the
+# loop results on exit. Only the body's yield must match the initializers.
+function emit_while!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
+    ir = kc.ir
+    inits = IR.Value[read_operand!(kc, block, o) for o in RegionIR.operands(ir, op, :init)]
+    before = RegionIR.region(ir, op, :before)
+    after = RegionIR.region(ir, op, :after)
+    test, test_kc = build_body!(kc, before)
+    term = RegionIR.terminator(ir, before)
+    cond = read_operand!(test_kc, test, RegionIR.operand(ir, term, :cond))
+    payload = IR.Value[read_operand!(test_kc, test, o) for o in RegionIR.operands(ir, term, :payload)]
+    push!(test, scf.condition(cond, payload; location = loc(kc.ctx)))
+    body, body_kc = build_body!(kc, after)
+    emit_yield!(body_kc, body, after)
+
+    mop = scf.while_(
+        inits; results = IR.Type[IR.type(v) for v in payload],
+        before = region(test), after = region(body), location = loc(kc.ctx),
+    )
+    push!(block, mop)
+    bind_results!(kc, op, mop)
+    return nothing
+end
+
+function emit_if!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
+    ir = kc.ir
+    cond_value = read_operand!(kc, block, RegionIR.operand(ir, op, :cond))
+    then_r, else_r = RegionIR.region(ir, op, :then), RegionIR.region(ir, op, :else)
+
+    then_block, then_kc = build_body!(kc, then_r)
+    then_yields = emit_yield!(then_kc, then_block, then_r)
+    else_block, else_kc = build_body!(kc, else_r)
+    emit_yield!(else_kc, else_block, else_r)
+
+    mop = scf.if_(
         cond_value;
-        thenRegion = then_region, elseRegion = else_region,
+        thenRegion = region(then_block), elseRegion = region(else_block),
         results = [IR.type(y) for y in then_yields], location = loc(kc.ctx),
     )
-    push!(block, op)
-    kc.values[IRStructurizer.SSAValue(inst[:ssa_idx])] = op
+    push!(block, mop)
+    bind_results!(kc, op, mop)
+    return nothing
+end
+
+# Check loop forms before lowering any initializers. An undefined initial
+# value can otherwise hide the unsupported loop that needs it.
+function check_region_owners(ir::RegionIR.IR)
+    RegionIR.walk(ir) do op
+        k = RegionIR.kind(ir, op)
+        RegionIR.ownsregions(k) || return
+        k in (k"scf.for", k"scf.while", k"core.if") && return
+        what = if k == k"core.loop"
+            " (could not lower this loop to scf.for or scf.while; a loop that can exit \
+            early, through a `break`, a `return` or an error inside it, cannot be compiled)"
+        elseif k == k"core.try"
+            " (cannot compile `try` in a kernel)"
+        else
+            ""
+        end
+        throw(KernelError("no lowering for $k$what", source_at(ir, op)))
+    end
     return nothing
 end
 
 """
     compile_kernel!(ctx, block, f, argtypes, args)
 
-Compile Julia function `f`, called with `argtypes`, and emit its body into `block`.
-`args` are the MLIR values bound to `f`'s parameters, so the kernel is inlined at
-the point of use rather than emitted as a separate function. Parameters of
-singleton type (FIFO handles, `Val`s) are compile-time only and take no value.
+Compile `f` for `argtypes` and emit its body directly into `block`. Supply one
+MLIR value in `args` for each runtime parameter. Singleton arguments such as
+FIFO handles and `Val`s are known at compile time.
 
-A call to another Julia function that the optimizer did not inline is compiled the
-same way and emitted in place.
+Kernels communicate through their tiles and must return `nothing`. IRON also
+applies these rules to Julia functions it inlines during lowering.
 
 While `generate_mlir` compiles the cores of a design, scalar float operations that
 the core compiler does not round correctly become calls of compiler-rt routines
 instead (see `emit_core_float!`); a kernel compiled on its own keeps `arith`.
 
-Only kernels returning `nothing` are supported: a kernel communicates through the
-tiles it writes.
-
-Inference runs under [`IRONInterpreter`](@ref), so the kernel is inferred against
-device semantics -- notably, a scalar microfloat conversion is reported as
-unsupported instead of expanding into the software implementation its package
-provides.
+[`IRONInterpreter`](@ref) applies device semantics during inference. For
+example, a scalar microfloat conversion is reported as unsupported instead of
+expanding into the software implementation its package provides.
 """
 function compile_kernel!(
         ctx::IR.Context, block::IR.Block, @nospecialize(f), @nospecialize(argtypes),
         args::Vector{IR.Value},
     )
-    # IRStructurizer cannot structurize a generated function directly, only its
-    # body once it has been inlined into an ordinary caller.
-    for m in methods(f, argtypes)
-        isdefined(m, :generator) && error(
-            "IRON: $f is a generated function and can only be compiled inlined into \
-            its caller; add `Expr(:meta, :inline)` to the code it returns"
-        )
-    end
-    results = IRStructurizer.code_structured(f, argtypes; interp = IRONInterpreter())
+    results = RegionIR.code_structured(f, argtypes; profile = :single_exit, interp = IRONInterpreter())
     length(results) == 1 ||
-        error("IRON: expected exactly one method of $f for $argtypes, found $(length(results))")
-    sci, rettype = only(results)
+        throw(KernelError("expected exactly one method of $f for $argtypes, found $(length(results))"))
+    ir, rettype = only(results)
     rettype === Nothing ||
-        error("IRON: kernel $f must return nothing, got $rettype")
+        throw(KernelError("kernel $f must return nothing, got $rettype"))
 
-    entry = first(eachblock(sci))
-    kc = KernelContext(ctx, IRStructurizer.uses(entry))
-    # Parameters are referenced as Core.Argument(i+1); Argument(1) is #self#. A
-    # parameter of singleton type (a FIFO handle, a `Val`) is compile-time
-    # information only: it has no MLIR value and takes none from `args`.
+    # MLIR's `scf.for` is exclusive and signed. Its last increment must fit.
+    RegionIR.exclusive_loops!(ir)
+    # An empty range can leave the counter undefined. Prune unused results
+    # before lowering, since `scf.yield` needs a value for every result.
+    RegionIR.dce!(ir)
+
+    check_region_owners(ir)
+
+    kc = KernelContext(ctx, ir)
+    # RegionIR includes `#self#` before the explicit parameters.
+    params = RegionIR.arguments(ir, RegionIR.ROOT)
     bound = [i for (i, T) in enumerate(argtypes.parameters) if !isghost(T)]
     length(bound) == length(args) || error(
         "IRON: $f takes $(length(bound)) run-time arguments for $argtypes, but \
         $(length(args)) MLIR values were supplied"
     )
     for (i, arg) in zip(bound, args)
-        kc.values[Core.Argument(i + 1)] = arg
+        kc.values[params[i + 1]] = arg
     end
-    emit_block!(kc, block, entry)
+    emit_block!(kc, block, RegionIR.ROOT)
     return nothing
 end
