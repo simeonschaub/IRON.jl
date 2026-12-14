@@ -255,6 +255,14 @@ struct Store end
 const UNKNOWN_FUNCTION_LINE = @__LINE__() + 1
 calls_unknown_function(a::Buf, b::Buf) = (a[1](Store(), b); nothing)
 
+# `~` of an integer and `!` of a `Bool`, both `Base.not_int`.
+function inverts(a::Buf, b::Buf)
+    for i in 1:1024
+        b[i] = ~a[i] + Int32(!(a[i] > Int32(0)))
+    end
+    return nothing
+end
+
 # The caller keeps the tile alive, so `GC.@preserve` needs no device code.
 function preserves(a::Buf, b::Buf)
     GC.@preserve a begin
@@ -1354,6 +1362,10 @@ end
         b = zeros(Int32, 1024)
         run_kernel(preserves, Tuple{Buf, Buf}, a, b)
         @test b[1] == 1
+
+        a = Int32.(-512:511)
+        run_kernel(inverts, Tuple{Buf, Buf}, a, b)
+        @test b == (~).(a) .+ Int32.(a .<= 0)
 
         # bf16 operands into an f32 accumulator: the mixed precision the hardware
         # multiplies. Every value is a small integer, exact in bf16 and in f32.

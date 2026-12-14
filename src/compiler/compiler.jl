@@ -422,10 +422,12 @@ function emit_call!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
         return nothing
     end
 
-    if fn === Base.not_int && T === Bool
-        # The negated emptiness test Julia's `iterate` leaves around a loop.
+    if fn === Base.not_int
+        # `!` of a `Bool` and `~` of an integer: MLIR has no `not`, so flip every bit
+        # with an `xori` of all ones. Julia's `iterate` leaves one around a loop
+        # whose range can be empty, and `!=` is `!` of `==`.
         x = lookup!(kc, block, ops[1])
-        mop = arith.xori(x, lookup!(kc, block, true); result = mlir_type(kc.ctx, Bool), location = loc(kc.ctx))
+        mop = arith.xori(x, lookup!(kc, block, ~zero(T)); result = mlir_type(kc.ctx, T), location = loc(kc.ctx))
         kc.values[ssa] = push_result!(block, mop)
         return nothing
     end
