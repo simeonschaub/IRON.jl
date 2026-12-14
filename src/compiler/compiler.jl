@@ -48,7 +48,9 @@ function matrix_type(ctx::IR.Context, ::Type{Mat{R, C, T}}) where {R, C, T}
 end
 
 # Julia intrinsic => (MLIR builder, cmpi predicate or nothing).
-# arith.cmpi predicates: 0 eq, 1 ne, 2 slt, 3 sle, 4 sgt, 5 sge.
+# arith.cmpi predicates: 0 eq, 1 ne, 2 slt, 3 sle, 4 sgt, 5 sge, 6 ult, 7 ule.
+# Integers are signless in MLIR, so the unsigned intrinsics have operations of
+# their own.
 const ARITH_OPS = Dict{Any, Tuple{Any, Union{Nothing, Int}}}(
     Base.add_int => (arith.addi, nothing),
     Base.sub_int => (arith.subi, nothing),
@@ -56,7 +58,10 @@ const ARITH_OPS = Dict{Any, Tuple{Any, Union{Nothing, Int}}}(
     Base.sdiv_int => (arith.divsi, nothing),
     Base.srem_int => (arith.remsi, nothing),
     Base.checked_srem_int => (arith.remsi, nothing),
+    Base.udiv_int => (arith.divui, nothing),
+    Base.checked_udiv_int => (arith.divui, nothing),
     Base.urem_int => (arith.remui, nothing),
+    Base.checked_urem_int => (arith.remui, nothing),
     Base.and_int => (arith.andi, nothing),
     Base.or_int => (arith.ori, nothing),
     Base.xor_int => (arith.xori, nothing),
@@ -66,6 +71,8 @@ const ARITH_OPS = Dict{Any, Tuple{Any, Union{Nothing, Int}}}(
     Base.div_float => (arith.divf, nothing),
     Base.slt_int => (arith.cmpi, 2),
     Base.sle_int => (arith.cmpi, 3),
+    Base.ult_int => (arith.cmpi, 6),
+    Base.ule_int => (arith.cmpi, 7),
     Base.eq_int => (arith.cmpi, 0),
     Base.ne_int => (arith.cmpi, 1),
     Base.:(===) => (arith.cmpi, 0),
@@ -85,7 +92,9 @@ const CONVERT_OPS = Dict{Any, Any}(
     Base.zext_int => arith.extui,
     Base.trunc_int => arith.trunci,
     Base.sitofp => arith.sitofp,
+    Base.uitofp => arith.uitofp,
     Base.fptosi => arith.fptosi,
+    Base.fptoui => arith.fptoui,
 )
 
 """
@@ -142,7 +151,8 @@ function julia_operand(ir::RegionIR.IR, o)
     return something(c)
 end
 
-value_type(kc::KernelContext, x) = x isa RegionIR.Value ? RegionIR.type(kc.ir, x) : typeof(x)
+# A constant type is a `Type{T}`, which `isghost` recognizes and dispatch accepts.
+value_type(kc::KernelContext, x) = x isa RegionIR.Value ? RegionIR.type(kc.ir, x) : Core.Typeof(x)
 
 # Cache constants by type as well as value. Julia considers `Int32(1)` and
 # `Int(1)` equal, but MLIR needs separate `i32` and `index` constants.
@@ -203,16 +213,143 @@ function subscripts!(kc::KernelContext, block::IR.Block, tile::IR.Value, indices
     return IR.Value[memref_index!(kc, block, i) for i in Iterators.reverse(indices)]
 end
 
+# --- scalar floating point on a core ---------------------------------------------
+#
+# Peano does not round every scalar float operation correctly. It lowers an f32 add
+# or subtract to a lane of the vector unit's adder, which does not round to nearest
+# (results up to a few ulp off) and flushes subnormals to zero; it narrows f32 to
+# bf16 by truncation; and it converts f16 as if it were bf16, which gives wrong
+# values outright. Those operations are compiled to calls of compiler-rt's
+# routines instead, which round correctly and are linked into every core. Peano
+# itself calls such routines for f32 multiply and divide, for the conversions
+# between f32 and integers, and for f64.
+#
+# Arithmetic on bf16 and f16 is done in f32, from operands widened exactly, and
+# the result rounded once to the narrow type. f32 has more than twice their
+# precision plus two bits, so rounding twice gives the correctly rounded result of
+# an add, subtract, multiply or divide.
+#
+# This applies to the cores of a design, so only while `generate_mlir` compiles
+# them (`EXTERNAL_FUNCTIONS` is set). A kernel compiled on its own, for the host,
+# keeps `arith`, which the host computes correctly.
+
+const NARROW_FLOATS = (Float16, Core.BFloat16)
+const FLOAT_ARITH = (Base.add_float, Base.sub_float, Base.mul_float, Base.div_float)
+const FLOAT_CONVERSIONS = (Base.fpext, Base.fptrunc, Base.sitofp, Base.uitofp, Base.fptosi, Base.fptoui)
+
+"""
+    EXTERNAL_FUNCTIONS
+
+The functions that the cores of the design being generated call by name, mapped
+to their MLIR function types; `generate_mlir` declares them in the device. It is
+`nothing` while a kernel is compiled outside a design.
+"""
+const EXTERNAL_FUNCTIONS = Base.ScopedValues.ScopedValue{Union{Nothing, Dict{String, String}}}(nothing)
+
+# What a call of such a function is emitted as. It is a `func.call`, but the
+# verifier here cannot resolve the callee of one: the device that declares it is an
+# operation this context does not know, so not a symbol table to it. The module's
+# text names the operation `func.call`.
+const EXTERNAL_CALL = "iron.external_call"
+
+# Call the function `name` of the core's runtime with `args`, returning its result
+# of type `result`, or `nothing` for a function without one.
+external_call!(kc::KernelContext, block::IR.Block, name::String, args::Vector{IR.Value}, result) =
+    external_call!(kc.ctx, block, name, args, result)
+function external_call!(
+        ctx::IR.Context, block::IR.Block, name::String, args::Vector{IR.Value},
+        result::Union{Nothing, IR.Type},
+    )
+    EXTERNAL_FUNCTIONS[][name] = "($(join(string.(IR.type.(args)), ", "))) -> $(something(result, "()"))"
+    op = create_op(
+        EXTERNAL_CALL, loc(ctx);
+        operands = args, results = result === nothing ? IR.Type[] : IR.Type[result],
+        properties = ["callee" => IR.FlatSymbolRefAttribute(name; context = ctx)],
+    )
+    push!(block, op)
+    return result === nothing ? nothing : IR.result(op, 1)
+end
+
+# Whether the scalar operation or conversion `fn` (one of `FLOAT_ARITH` and
+# `FLOAT_CONVERSIONS`), on a value of type `S` and with a result of type `T`, is
+# one that a core computes differently, through `emit_core_float!`.
+function is_core_float(@nospecialize(fn), @nospecialize(S), @nospecialize(T))
+    fn in FLOAT_ARITH && return T in NARROW_FLOATS || (T === Float32 && fn in (Base.add_float, Base.sub_float))
+    fn === Base.fpext && return S === Float16
+    fn === Base.fptrunc && return T in NARROW_FLOATS
+    return S in NARROW_FLOATS || T in NARROW_FLOATS
+end
+
+function emit_core_float!(kc::KernelContext, block::IR.Block, T, fn, ops)
+    f32 = mlir_type(kc.ctx, Float32)
+    if fn in FLOAT_ARITH
+        x, y = (convert_core_float!(kc, block, lookup!(kc, block, o), T, Float32) for o in ops)
+        routine = fn === Base.add_float ? "__addsf3" : fn === Base.sub_float ? "__subsf3" : nothing
+        z = if routine === nothing
+            push_result!(block, ARITH_OPS[fn][1](x, y; result = f32, location = loc(kc.ctx)))
+        else
+            external_call!(kc, block, routine, IR.Value[x, y], f32)
+        end
+        return convert_core_float!(kc, block, z, Float32, T)
+    end
+    # A conversion: `f(T, x)`.
+    S = value_type(kc, ops[2])
+    x = lookup!(kc, block, ops[2])
+    (fn === Base.fpext || fn === Base.fptrunc) && return convert_core_float!(kc, block, x, S, T)
+    if fn === Base.fptosi || fn === Base.fptoui
+        x = convert_core_float!(kc, block, x, S, Float32)
+        return push_result!(block, CONVERT_OPS[fn](x; out = mlir_type(kc.ctx, T), location = loc(kc.ctx)))
+    end
+    return error(
+        "IRON: cannot convert $S to $T on a core: the core compiler's conversion does \
+        not round correctly, and its runtime has no routine that does"
+    )
+end
+
+# Convert the float `x` from type `S` to type `T` on a core, rounding correctly.
+function convert_core_float!(kc::KernelContext, block::IR.Block, x::IR.Value, @nospecialize(S), @nospecialize(T))
+    S === T && return x
+    f32 = mlir_type(kc.ctx, Float32)
+    if S === Float16
+        x, S = external_call!(kc, block, "__extendhfsf2", IR.Value[x], f32), Float32
+    elseif S === Core.BFloat16
+        # Exact: a bf16 is the upper half of the f32 of the same value.
+        x, S = push_result!(block, arith.extf(x; out = f32, location = loc(kc.ctx))), Float32
+    end
+    S === T && return x
+    out = mlir_type(kc.ctx, T)
+    if T in NARROW_FLOATS
+        routine = "__trunc" * (S === Float32 ? "sf" : "df") * (T === Float16 ? "hf" : "bf") * "2"
+        return external_call!(kc, block, routine, IR.Value[x], out)
+    end
+    builder = bitwidth(T) > bitwidth(S) ? arith.extf : arith.truncf
+    return push_result!(block, builder(x; out, location = loc(kc.ctx)))
+end
+
 function emit_call!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
     ir = kc.ir
     c = RegionIR.callee(ir, op)
-    c === nothing && throw(KernelError("a call whose function is not known when compiling"))
+    c === nothing && throw(
+        KernelError(
+            "cannot compile a call of a $(value_type(kc, RegionIR.operand(ir, op, :callee))): \
+            the function called must be known from its type (a closure that captures \
+            variables and is not inlined is not), and this one is not known when compiling"
+        )
+    )
     fn = something(c)
     ops = Any[julia_operand(ir, o) for o in RegionIR.operands(ir, op, :args)]
     ssa = RegionIR.result(ir, op)
     T = RegionIR.type(ir, ssa)
-    # Type expressions used by Mat and Vec are resolved during inference.
-    fn === Core.apply_type && T <: Type && T !== Union{} && return nothing
+    # A call that computes a type (`Core.apply_type` for `Mat{8, 8, T}`, say) is
+    # compile-time information; its users read the inferred type instead. A call
+    # typed `Union{}` throws and is not one of them.
+    T <: Type && T !== Union{} && return nothing
+
+    # RegionIR binds the results of a loop or a branch directly, so no other value
+    # is taken apart.
+    (fn === Core.getfield || fn === Base.getfield) && throw(
+        KernelError("cannot compile reading a field of a $(value_type(kc, ops[1]))")
+    )
 
     if fn === Base.getindex
         tile = lookup!(kc, block, ops[1])
@@ -233,10 +370,30 @@ function emit_call!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
         return nothing
     end
 
+    # `reinterpret` between primitive types: the type comes first. Types that share
+    # an MLIR type, such as a microfloat and the byte it is stored as, need no op.
+    if fn === Core.Intrinsics.bitcast
+        source = lookup!(kc, block, ops[2])
+        out = mlir_type(kc.ctx, T)
+        kc.values[ssa] = IR.type(source) == out ? source :
+            push_result!(block, arith.bitcast(source; out, location = loc(kc.ctx)))
+        return nothing
+    end
+
     if isintrinsic(fn)
         value = emit_intrinsic!(kc, block, T, fn, ops)
         value === nothing || (kc.values[ssa] = value)
         return nothing
+    end
+
+    if EXTERNAL_FUNCTIONS[] !== nothing && (fn in FLOAT_ARITH || fn in FLOAT_CONVERSIONS)
+        # The value operand: the first of an operation, the second of a conversion
+        # `f(T, x)`.
+        S = value_type(kc, ops[fn in FLOAT_ARITH ? 1 : 2])
+        if is_core_float(fn, S, T)
+            kc.values[ssa] = emit_core_float!(kc, block, T, fn, ops)
+            return nothing
+        end
     end
 
     builder = get(CONVERT_OPS, fn, nothing)
@@ -258,7 +415,7 @@ function emit_call!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
     end
 
     if fn === Core.ifelse
-        # A peeled loop selects its bounds with `ifelse`.
+        # A peeled loop selects its bounds with `ifelse`, as does a kernel.
         c, x, y = (lookup!(kc, block, o) for o in ops)
         mop = arith.select(c, x, y; result = mlir_type(kc.ctx, T), location = loc(kc.ctx))
         kc.values[ssa] = push_result!(block, mop)
@@ -292,8 +449,15 @@ function emit_call!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
     return nothing
 end
 
-# Inline calls left by the optimizer, such as a microkernel in a core program.
-# The callee follows the same calling convention as the enclosing kernel.
+# Whether an argument of type `T` is known from its type alone, so that a kernel
+# has no value for it: a singleton, or a type passed as an argument.
+isghost(@nospecialize(T)) = Base.issingletontype(T) || Base.isType(T)
+
+# A call the optimizer left out of line: a Julia function of the kernel's own,
+# such as a micro-kernel called from a core program. It is compiled the way the
+# kernel itself is and emitted in place, so the core stays one function. Only
+# methods are accepted (a builtin or intrinsic reaching here has no lowering), and
+# like a kernel the callee communicates through its tiles and returns `nothing`.
 function emit_nested_call!(kc::KernelContext, block::IR.Block, ssa, fn, ops)
     (fn isa Core.Builtin || fn isa Core.IntrinsicFunction) &&
         throw(KernelError("no lowering registered for $fn"))
@@ -304,9 +468,7 @@ function emit_nested_call!(kc::KernelContext, block::IR.Block, ssa, fn, ops)
     RegionIR.nuses(kc.ir, ssa) == 0 || throw(
         KernelError("no lowering registered for $fn (the kernel uses its result)")
     )
-    values = IR.Value[
-        lookup!(kc, block, o) for (o, T) in zip(ops, types) if !Base.issingletontype(T)
-    ]
+    values = IR.Value[lookup!(kc, block, o) for (o, T) in zip(ops, types) if !isghost(T)]
     compile_kernel!(kc.ctx, block, fn, Tuple{types...}, values)
     return nothing
 end
@@ -342,6 +504,15 @@ function emit_op!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
         kc.values[RegionIR.result(kc.ir, op)] = read_operand!(kc, block, value)
     elseif k == k"julia.gc_preserve_begin" || k == k"julia.gc_preserve_end"
         # The caller owns tile memory for the duration of the kernel.
+    elseif k == k"julia.code_coverage_effect"
+        # Inserted when Julia runs with code coverage; a core does not count lines.
+    elseif k == k"julia.new"
+        throw(
+            KernelError(
+                "cannot construct a $(RegionIR.type(kc.ir, RegionIR.result(kc.ir, op))) in a \
+                kernel (a closure that captures variables is constructed unless it is inlined)"
+            )
+        )
     elseif !RegionIR.isterminator(k)
         # Even an operation with no results can have effects, such as an undefined-variable check.
         throw(KernelError("no lowering for $k"))
@@ -460,7 +631,14 @@ function check_region_owners(ir::RegionIR.IR)
         k = RegionIR.kind(ir, op)
         RegionIR.ownsregions(k) || return
         k in (k"scf.for", k"scf.while", k"core.if") && return
-        what = k == k"core.loop" ? " (could not lower this loop to scf.for or scf.while)" : ""
+        what = if k == k"core.loop"
+            " (could not lower this loop to scf.for or scf.while; a loop that can exit \
+            early, through a `break`, a `return` or an error inside it, cannot be compiled)"
+        elseif k == k"core.try"
+            " (cannot compile `try` in a kernel)"
+        else
+            ""
+        end
         throw(KernelError("no lowering for $k$what", source_at(ir, op)))
     end
     return nothing
@@ -476,8 +654,13 @@ FIFO handles and `Val`s are known at compile time.
 Kernels communicate through their tiles and must return `nothing`. IRON also
 applies these rules to Julia functions it inlines during lowering.
 
+While `generate_mlir` compiles the cores of a design, scalar float operations that
+the core compiler does not round correctly become calls of compiler-rt routines
+instead (see `emit_core_float!`); a kernel compiled on its own keeps `arith`.
+
 [`IRONInterpreter`](@ref) applies device semantics during inference. For
-example, FP8 conversions remain single operations.
+example, a scalar microfloat conversion is reported as unsupported instead of
+expanding into the software implementation its package provides.
 """
 function compile_kernel!(
         ctx::IR.Context, block::IR.Block, @nospecialize(f), @nospecialize(argtypes),
@@ -507,7 +690,7 @@ function compile_kernel!(
     kc = KernelContext(ctx, ir)
     # RegionIR includes `#self#` before the explicit parameters.
     params = RegionIR.arguments(ir, RegionIR.ROOT)
-    bound = [i for (i, T) in enumerate(argtypes.parameters) if !Base.issingletontype(T)]
+    bound = [i for (i, T) in enumerate(argtypes.parameters) if !isghost(T)]
     length(bound) == length(args) || error(
         "IRON: $f takes $(length(bound)) run-time arguments for $argtypes, but \
         $(length(args)) MLIR values were supplied"

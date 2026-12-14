@@ -4,23 +4,17 @@
 # the same source lowers to i32, f16, bf16 or f32 arithmetic depending on the tile
 # types it is instantiated with.
 #
-# Which of those the hardware will actually execute is a separate question, and a
-# sharp one. `_MM_COMBOS` in aie/iron/kernels/linalg.py lists every type
-# combination the accelerator multiplies:
-#
-#     (i8,i8) (i8,i16) (i8,i32) (i16,i16) (i16,i32) (bf16,bf16) (bf16,f32)
-#
-# f32 appears only as an accumulator, never as an operand -- there is no f32
-# multiplier. An f32 x f32 kernel compiles, runs, and returns wrong data; the
-# integer one returns the right answer. So this example runs the integer design,
-# which is verified on hardware, and prints the MLIR for the rest.
+# On a core, integer arithmetic is native and scalar float arithmetic is a call of
+# a software routine per operation; the kernel compiler picks routines that round
+# correctly, so each type computes exactly what the same Julia code computes on the
+# host (see "Scalar floating point on a core" in the README). This example runs
+# every element type on the NPU and compares the results bit for bit.
 #
 # Compiling and running need the AIE toolchain JLLs and an NPU -- but no Python:
 #   julia --project examples/matmul.jl
 
 using IRON
 using BFloat16s: BFloat16
-using DLFP8Types: Float8_E4M3FN
 
 # One tile per core. A real design tiles a larger matrix over these.
 const M, K, N = 8, 8, 8
@@ -51,8 +45,6 @@ end
 This is the shape the accelerator is built around: it multiplies bf16 (or i8/i16)
 and accumulates into something wider, so a kernel widens each element on load and
 adds in the accumulator's type. `Float32(a[i, k])` is one `arith.extf`.
-
-The same source serves any narrow input type, FP8 included -- see `fp8.jl`.
 """
 function matmul_mixed!(
         a::Tile{Tin, Tuple{M, K}}, b::Tile{Tin, Tuple{K, N}}, c::Tile{Tacc, Tuple{M, N}}
@@ -88,30 +80,51 @@ end
 
 square(::Type{T}) where {T} = Tile{T, Tuple{M, K}}
 
-if get(ENV, "IRON_RUN", "0") == "1"
-    # Needs an NPU, XRT and the MLIR-AIE toolchain.
-    T = Int32
-    program = matmul_program(matmul!, square(T), square(T), square(T))
-    compiled = IRON.compile(program)
+# The product as the kernel computes it, in the same order and types, on the host.
+function host_matmul(a, b, ::Type{Tacc}) where {Tacc}
+    c = zeros(Tacc, size(a, 1), size(b, 2))
+    for i in axes(a, 1), j in axes(b, 2)
+        acc = zero(Tacc)
+        for k in axes(a, 2)
+            acc += Tacc(a[i, k]) * Tacc(b[k, j])
+        end
+        c[i, j] = acc
+    end
+    return c
+end
 
-    # Asymmetric, and neither one the identity, so a transposed tile or a swapped
-    # pair of operands changes the answer. A symmetric `a` with `b = I` is a trap:
-    # it is invariant under exactly the mistakes worth catching.
-    a = T[10i + j for i in 1:M, j in 1:K]
-    b = T[i - 2j for i in 1:K, j in 1:N]
-    da, db = NPUArray(a), NPUArray(b)
-    dc = NPUArray{T}(undef, square(T))
-    IRON.run!(compiled, da, db, dc)
+# Asymmetric, and neither one the identity, so a transposed tile or a swapped pair
+# of operands changes the answer. A symmetric `a` with `b = I` is a trap: it is
+# invariant under exactly the mistakes worth catching. The floats are not small
+# integers, so every operation rounds.
+operand(::Type{T}, f) where {T <: Integer} = T[f(i, j) for i in 1:M, j in 1:K]
+operand(::Type{T}, f) where {T <: AbstractFloat} = T[f(i, j) / 7 for i in 1:M, j in 1:K]
+
+function run_case(kernel, ::Type{Tin}, ::Type{Tacc}) where {Tin, Tacc}
+    program = matmul_program(kernel, square(Tin), square(Tin), square(Tacc))
+    compiled = IRON.compile(program)
+    a = operand(Tin, (i, j) -> 10i + j)
+    b = operand(Tin, (i, j) -> i - 2j)
+    dc = NPUArray{Tacc}(undef, square(Tacc))
+    IRON.run!(compiled, NPUArray(a), NPUArray(b), dc)
 
     result = Array(dc)
-    expected = a * b
+    expected = host_matmul(a, b, Tacc)
+    label = rpad(Tin === Tacc ? "$Tin" : "$Tin -> $Tacc", 22)
     if result == expected
-        println("NPU matmul matches")
+        println(label, "matches the host")
     else
-        println("MISMATCH in $(count(result .!= expected)) of $(length(expected))")
-        println("got:\n", result)
-        println("expected:\n", expected)
+        println(label, "MISMATCH in $(count(result .!= expected)) of $(length(expected))")
     end
+    return nothing
+end
+
+if get(ENV, "IRON_RUN", "0") == "1"
+    # Needs an NPU, XRT and the MLIR-AIE toolchain.
+    for T in (Int32, Float16, BFloat16, Float32)
+        run_case(matmul!, T, T)
+    end
+    run_case(matmul_mixed!, BFloat16, Float32)
 else
     # The same kernel source, compiled for each element type. Only the accumulate
     # is interesting; the arithmetic on `index` is subscript bookkeeping.
@@ -119,7 +132,7 @@ else
         lines = split(mlir, '\n')
         return [
             strip(replace(l, r"^\s*%\w+ = " => "")) for l in lines
-                if occursin(r"arith\.(mul|add)[fi] ", l) && !occursin(": index", l)
+                if occursin(r"arith\.(mul|add)[fi] |func\.call", l) && !occursin(": index", l)
         ]
     end
 
@@ -138,7 +151,7 @@ else
     end
 
     println("\nnarrow operands, wide accumulator -- the shape the hardware is built for:\n")
-    for (Tin, Tacc) in ((BFloat16, Float32), (Float8_E4M3FN, Float32))
+    for (Tin, Tacc) in ((BFloat16, Float32),)
         mlir = generate_mlir(
             matmul_program(matmul_mixed!, square(Tin), square(Tin), square(Tacc))
         )

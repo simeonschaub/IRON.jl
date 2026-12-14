@@ -20,6 +20,54 @@
 # `--xclbin-kernel-name`); the runtime opens the kernel under the same name.
 const KERNEL_NAME = "MLIR_AIE"
 
+# How many lines of a failed tool's output its error shows.
+const TOOL_OUTPUT_TAIL = 40
+
+"""
+    run_tool(cmd, log)
+
+Run the external tool `cmd` with its output, standard and error, written to the
+file `log`, and pass that output on to `stderr` when the tool succeeds.
+
+When it fails, the error names the program and its arguments, the exit status,
+the last $TOOL_OUTPUT_TAIL lines of the output and `log`; when it cannot be
+started, the program, its arguments and why. It never shows `cmd` itself: a `Cmd`
+prints with its environment, which here is the whole environment of the process
+plus what the JLL wrapper adds, secrets included.
+"""
+function run_tool(cmd::Cmd, log::AbstractString)
+    # Base's error for a process that cannot be started shows the `Cmd`, so it is
+    # replaced, outside the `catch` so that it is not shown as the cause either.
+    code = nothing
+    process = open(log, "w") do io
+        try
+            run(pipeline(ignorestatus(cmd); stdout = io, stderr = io))
+        catch err
+            err isa Base.IOError || rethrow()
+            code = err.code
+            nothing
+        end
+    end
+    code === nothing || error(
+        "IRON: could not start `$(join(cmd.exec, ' '))`: $(Base.struverror(code)) \
+        ($(Base.uverrorname(code)))"
+    )
+    output = read(log, String)
+    if success(process)
+        print(stderr, output)
+        return nothing
+    end
+    lines = split(chomp(output), '\n')
+    shown = lines[max(1, end - TOOL_OUTPUT_TAIL + 1):end]
+    status = process.termsignal == 0 ? "exit status $(process.exitcode)" :
+        "signal $(process.termsignal)"
+    error(
+        "IRON: `$(join(cmd.exec, ' '))` failed with $status. " *
+            (length(lines) > length(shown) ? "The last $(length(shown)) lines of its" : "Its") *
+            " output (all of it is in $log):\n" * join(shown, '\n')
+    )
+end
+
 """
     aiecc_compile(mlir_file; workdir, xclbin, insts, flags=String[], verbose=false)
         -> (xclbin, insts)
@@ -28,13 +76,15 @@ Compile the AIE MLIR in `mlir_file` to an NPU `xclbin` and its NPU instruction
 stream (`insts`, a little-endian `UInt32` blob), returning the two paths.
 
 `aiecc` emits the kernel under the default name `MLIR_AIE`, which is what the
-runtime opens. Intermediate build products land in `workdir`.
+runtime opens. Intermediate build products land in `workdir`. Files already at
+`xclbin` and `insts` are removed first, so that what is returned was written by
+this compile.
 
 `peano` is the Peano/llvm-aie install `aiecc` shells out to for per-core code
-generation and linking; it defaults to `AIE_LLVM_Toolchain_jll`. Override it to point at
-another llvm-aie (e.g. one whose AIE bare-metal runtimes -- `libclang_rt.builtins.a`,
-`crt0.o`/`crt1.o`, `libc.a`/`libm.a` -- are present, which `AIE_LLVM_Toolchain_jll` does not
-yet ship).
+generation and linking; it defaults to `AIE_LLVM_Toolchain_jll`. Its compiler-rt
+builtins (`libclang_rt.builtins.a`) are linked into every core, and the kernel
+compiler calls their floating-point routines by name. Override it to point at
+another llvm-aie.
 
 `flags` are passed through to `aiecc` verbatim.
 """
@@ -48,6 +98,8 @@ function aiecc_compile(
         verbose::Bool = false,
     )
     isdir(workdir) || mkpath(workdir)
+    rm(xclbin; force = true)
+    rm(insts; force = true)
     args = String[
         "--peano=$peano",
         "--get-npu-insts", "--npu-insts-name=$insts",
@@ -64,7 +116,7 @@ function aiecc_compile(
     # aiecc skips xclbin generation with only a warning and no error.
     xrt_bin = joinpath(xrt_jll.artifact_dir, "bin")
     cmd = addenv(`$(aiecc()) $mlir_file $args`, "PATH" => xrt_bin * ":" * get(ENV, "PATH", ""))
-    run(cmd)
+    run_tool(cmd, joinpath(workdir, "aiecc.log"))
     # aiecc can exit 0 having generated the NPU instructions but no xclbin -- a
     # failed place/route or core compile that it does not propagate to its exit
     # code. Catch it here, where the design is named, rather than letting it surface

@@ -1,0 +1,105 @@
+module IRONNNlibExt
+
+import IRON
+import NNlib
+
+using IRON: MatMul, Unevaluated, NPUArray, Vec, Conv, Pooled
+
+# The softmax of a matrix product, or of an expression over one, that is not
+# computed yet: of its columns in the cores that compute the product (see
+# `IRON.column_softmax`), and along other `dims` of the computed array.
+NNlib.softmax(x::Union{MatMul, Unevaluated{<:Any, 2}}; dims = 1) =
+    dims == 1 ? IRON.column_softmax(x) : NNlib.softmax(copy(x); dims)
+# Of a convolution not computed yet, that of the computed array.
+NNlib.softmax(x::Union{Conv, Pooled, Unevaluated{<:Any, 4}}; dims = 1) = NNlib.softmax(copy(x); dims)
+
+# Of an array that exists, on the host, as a new `NPUArray`.
+NNlib.softmax(x::NPUArray{<:AbstractFloat}; dims = 1) = NPUArray(NNlib.softmax(Array(x); dims))
+
+IRON.fuses(::typeof(NNlib.softmax)) = true
+
+# --- convolutions ------------------------------------------------------------------
+
+# `NNlib.conv` of `NPUArray`s of `BFloat16` on the NPU (see `IRON.Conv`): right away,
+# or under `@fuse` with the functions and the pooling around it.
+NNlib.conv(x::NPUArray{<:Any, 4}, w::NPUArray{<:Any, 4}; kwargs...) = copy(conv_node(x, w; kwargs...))
+NNlib.conv(x::NPUArray{<:Any, 4}, w::NPUArray{<:Any, 4}, cdims::NNlib.ConvDims; kwargs...) =
+    copy(conv_node(x, w, cdims; kwargs...))
+IRON.lazy_call(::typeof(NNlib.conv), x::NPUArray{<:Any, 4}, w::NPUArray{<:Any, 4}, args...; kwargs...) =
+    conv_node(x, w, args...; kwargs...)
+
+function conv_node(x, w; stride = 1, pad = 0, dilation = 1, flipped::Bool = false, groups = 1)
+    check_conv(; stride, pad, dilation, groups)
+    return Conv(x, w; flipped)
+end
+
+# The form Flux's `Conv` calls, with the sizes and parameters in `cdims`.
+function conv_node(x, w, cdims::NNlib.ConvDims; kwargs...)
+    isempty(kwargs) || error(
+        "IRON: `conv` of NPUArrays with a `$(nameof(typeof(cdims)))` takes no \
+        keyword arguments; got $(join(keys(kwargs), ", "))"
+    )
+    cdims isa NNlib.DenseConvDims || error(
+        "IRON: the NPU computes dense convolutions; got a `$(nameof(typeof(cdims)))`"
+    )
+    (
+        NNlib.input_size(cdims) == size(x)[1:2] && NNlib.kernel_size(cdims) == size(w)[1:2] &&
+            NNlib.channels_in(cdims) == size(x, 3) && NNlib.channels_out(cdims) == size(w, 4)
+    ) || throw(
+        DimensionMismatch(
+            "images of size $(size(x)) and kernels of size $(size(w)) do not match \
+            the sizes of the convolution they are passed with"
+        )
+    )
+    return conv_node(
+        x, w; stride = NNlib.stride(cdims), pad = NNlib.padding(cdims),
+        dilation = NNlib.dilation(cdims), flipped = NNlib.flipkernel(cdims),
+        groups = NNlib.groupcount(cdims),
+    )
+end
+
+function check_conv(; stride, pad, dilation, groups)
+    unsupported = String[]
+    all(==(1), stride) || push!(unsupported, "stride = $stride")
+    all(==(0), pad) || push!(unsupported, "pad = $pad")
+    all(==(1), dilation) || push!(unsupported, "dilation = $dilation")
+    groups == 1 || push!(unsupported, "groups = $groups")
+    isempty(unsupported) || error(
+        "IRON: the NPU convolves with stride 1, no padding, dilation 1 and one \
+        group; got $(join(unsupported, ", "))"
+    )
+    return nothing
+end
+
+# `NNlib.maxpool` of a convolution not computed yet: in the cores that compute it.
+function NNlib.maxpool(
+        x::Union{Conv, Unevaluated{<:Any, 4}}, k::NTuple{N, Integer};
+        pad = 0, stride = k, ceil_mode::Bool = false,
+    ) where {N}
+    unsupported = String[]
+    (N == 2 && k[1] == k[2]) || push!(unsupported, "a window of $(join(k, " x "))")
+    all(==(0), pad) || push!(unsupported, "pad = $pad")
+    all(s -> s == first(k), stride) || push!(unsupported, "stride = $stride")
+    ceil_mode && push!(unsupported, "ceil_mode = true")
+    isempty(unsupported) || error(
+        "IRON: the cores of a convolution pool it with square windows side by \
+        side (`stride` the window) and no padding; got $(join(unsupported, ", "))"
+    )
+    return Pooled(x, k[1])
+end
+NNlib.maxpool(::Pooled, ::NTuple{N, Integer}; kwargs...) where {N} =
+    error("IRON: a convolution is pooled once in its cores")
+NNlib.maxpool(::NPUArray{<:Any, 4}, ::NTuple{N, Integer}; kwargs...) where {N} = error(
+    "IRON: `maxpool` runs on the NPU as part of the convolution it is applied to: \
+    write `maxpool(f.(conv(x, w) .+ b), k)` under `@fuse`. To pool on the host, \
+    copy the array there with `Array`"
+)
+
+IRON.fuses(::typeof(NNlib.maxpool)) = true
+
+# NNlib's `relu` selects with a comparison, which `Float32` lanes do not have. Of
+# the lanes of a vector it is the larger of each and zero, which the vector unit
+# takes for all its element types.
+NNlib.relu(x::Vec) = max(x, zero(x))
+
+end

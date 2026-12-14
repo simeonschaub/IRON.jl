@@ -1,13 +1,13 @@
 # A custom abstract interpreter, so that kernels can be inferred against device
 # semantics rather than host ones.
 #
-# The motivating case is the FP8 formats. Their Julia packages implement
-# arithmetic and conversion in software -- unpacking to bits, renormalizing,
-# branching -- because a CPU has no FP8. Inferring a kernel against those methods
-# buries a single hardware conversion under a few hundred integer ops. An overlay
-# method table replaces those methods with intrinsics the kernel compiler
-# knows how to emit. It also simplifies the last-element calculation of
-# integer step ranges.
+# The motivating case is the microfloat formats (FP8 and narrower). Their Julia
+# packages implement arithmetic and conversion in software -- unpacking to bits,
+# renormalizing, table lookups -- because a CPU has no such type, and none of that
+# is something a core should run. An overlay method table replaces just the scalar
+# conversions with an intrinsic whose lowering reports that a microfloat converts
+# only as a vector. It also simplifies the last-element calculation of integer
+# step ranges, and leaves everything else alone.
 #
 # Nothing is needed for the standard formats: Julia lowers `Float16`, `Float32`,
 # `Float64` and `BFloat16` arithmetic to intrinsics already, since LLVM has all
@@ -43,8 +43,12 @@ function IRONInterpreter(; world::UInt = Base.get_world_counter())
     else
         Vector{CC.InferenceResult}()
     end
+    # A kernel is one function on the device: a call that returns a value has to be
+    # inlined to be compiled at all, so helpers are inlined well beyond the size at
+    # which Julia would call them.
     return IRONInterpreter(
-        world, table, inf_cache, CC.InferenceParams(), CC.OptimizationParams()
+        world, table, inf_cache, CC.InferenceParams(),
+        CC.OptimizationParams(; inline_cost_threshold = 10_000),
     )
 end
 

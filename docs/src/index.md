@@ -7,8 +7,5 @@ CurrentModule = IRON
 Documentation for [IRON](https://github.com/simeonschaub/IRON.jl).
 
 ```@index
-```
-
-```@autodocs
-Modules = [IRON]
+Pages = ["arrays.md", "kernels.md"]
 ```
