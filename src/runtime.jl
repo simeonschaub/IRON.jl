@@ -115,7 +115,10 @@ end
 
 A [`Program`](@ref) lowered to an xclbin plus its NPU instruction stream, ready
 to run. Both are held in memory, so a later compile that writes to the same
-directory does not change what this design runs. The XRT launch context and the instruction buffer are opened lazily on
+directory does not change what this design runs. A program compiled with
+`checkpoint = true` also keeps its placed design, from which
+[`instructions`](@ref) makes the instructions of other runtime sequences that run
+on the same xclbin. The XRT launch context and the instruction buffer are opened lazily on
 the first [`run!`](@ref) and reused thereafter; they are released with the
 `CompiledProgram` by the garbage collector.
 """
@@ -123,6 +126,13 @@ mutable struct CompiledProgram
     program::Program
     xclbin::Vector{UInt8}
     insts::Vector{UInt32}
+    # The placed and routed design as MLIR text, kept when the program was compiled
+    # with `checkpoint = true` so that other runtime sequences can be run on it (see
+    # `instructions`); empty otherwise.
+    checkpoint::String
+    # The flags the program was compiled with, with which the instructions of other
+    # sequences are made too.
+    flags::Vector{String}
     # The launch context and instruction buffer, opened lazily on the first run! and
     # reused. `nothing` until then; the XRT objects are released with the CompiledProgram
     # by the GC. `xclbin_obj` and `hwctx` are held only to keep the kernel usable.
@@ -147,6 +157,28 @@ function pack_design(xclbin::Vector{UInt8}, insts::Vector{UInt8})
     io = IOBuffer()
     write(io, htol(UInt64(length(xclbin))), xclbin, insts)
     return take!(io)
+end
+
+# Byte vectors end to end, each after its length as a little-endian UInt64.
+function pack_parts(parts::AbstractVector{<:AbstractVector{UInt8}})
+    io = IOBuffer()
+    for part in parts
+        write(io, htol(UInt64(length(part))), part)
+    end
+    return take!(io)
+end
+
+function unpack_parts(bytes::Vector{UInt8})
+    parts = Vector{UInt8}[]
+    at = 1
+    while at <= length(bytes)
+        at + 7 <= length(bytes) || error("IRON: compiled design is truncated")
+        n = Int(ltoh(only(reinterpret(UInt64, bytes[at:(at + 7)]))))
+        at + 7 + n <= length(bytes) || error("IRON: compiled design is truncated")
+        push!(parts, bytes[(at + 8):(at + 7 + n)])
+        at += 8 + n
+    end
+    return parts
 end
 
 function unpack_design(bytes::Vector{UInt8})
@@ -184,6 +216,7 @@ function compile(
         flags::AbstractVector{<:AbstractString} = String[],
         verbose::Bool = false,
         cache::Bool = true,
+        checkpoint::Bool = false,
     )
     isdir(workdir) || mkpath(workdir)
     mlir = generate_mlir(p)
@@ -191,21 +224,111 @@ function compile(
     write(mlir_file, mlir)
     xclbin_file = joinpath(workdir, "design.xclbin")
     build = function ()
-        xclbin, insts = aiecc_compile(mlir_file; workdir, xclbin = xclbin_file, peano, flags, verbose)
-        return pack_design(read(xclbin), read(insts))
+        saved = checkpoint ? joinpath(workdir, "checkpoint") : nothing
+        xclbin, insts = aiecc_compile(
+            mlir_file; workdir, xclbin = xclbin_file, peano, flags, verbose, checkpoint = saved,
+        )
+        checkpoint || return pack_design(read(xclbin), read(insts))
+        return pack_parts([read(xclbin), read(insts), Vector{UInt8}(checkpoint_ir(saved))])
     end
     # aiecc, the Peano tools it runs, and xclbinutil from XRT all shape the output.
     toolchain = map(artifact_identity, (mlir_aie_jll.artifact_dir, peano, xrt_jll.artifact_dir))
     packed = if cache && !any(isnothing, toolchain)
         ObjCache.get!(
-            build, "IRON/design", toolchain..., join(flags, '\0'), mlir;
+            build, checkpoint ? "IRON/checkpointed-design" : "IRON/design",
+            toolchain..., join(flags, '\0'), mlir;
             schema = 1, persistable = true,
         )
     else
         build()
     end
+    if checkpoint
+        xclbin, insts, placed = unpack_parts(packed)
+        length(insts) % sizeof(UInt32) == 0 ||
+            error("IRON: instruction stream is not a whole number of 32-bit words")
+        return CompiledProgram(
+            p, xclbin, collect(reinterpret(UInt32, insts)), String(placed), collect(String, flags),
+            nothing, nothing, nothing, nothing,
+        )
+    end
     xclbin, insts = unpack_design(packed)
-    return CompiledProgram(p, xclbin, insts, nothing, nothing, nothing, nothing)
+    return CompiledProgram(p, xclbin, insts, "", collect(String, flags), nothing, nothing, nothing, nothing)
+end
+
+"""
+    Sequence
+
+The NPU instructions of a runtime sequence for a [`CompiledProgram`](@ref) that
+was compiled for another: see [`instructions`](@ref). Run it with
+[`run!`](@ref)`(sequence, arrays...)`. Its instruction buffer is uploaded on the
+first run and reused.
+"""
+mutable struct Sequence
+    design::CompiledProgram
+    program::Program
+    insts::Vector{UInt32}
+    instr_bo::Union{Bo, Nothing}
+    # The kernel the instruction buffer was allocated for: a design that is closed
+    # and opened again has another.
+    kernel::Union{XRT.XRTWrap.Kernel, Nothing}
+end
+
+"""
+    instructions(compiled, program; cache=true) -> Sequence
+
+The instructions of `program`'s runtime sequence for the design `compiled`, which
+was compiled with `checkpoint = true` for another program: the two must be the
+same but for the host's transfers and the sizes of the host buffers, which is to
+say the same workers, links and FIFOs, and as many buffers. Only the runtime
+sequence is generated and lowered to instructions; no core is compiled and the
+xclbin is `compiled`'s, so this takes a fraction of a second where compiling the
+program would take aiecc's whole build. That the workers are the same is the
+caller's to know: they are not compiled to compare them.
+
+With `cache = true` the instructions are kept in the on-disk object cache, keyed
+on the placed design and the sequence, as [`compile`](@ref) keeps designs.
+"""
+function instructions(
+        c::CompiledProgram, p::Program; cache::Bool = true, workdir::AbstractString = mktempdir(),
+        peano::AbstractString = AIE_LLVM_Toolchain_jll.artifact_dir,
+    )
+    isempty(c.checkpoint) && error(
+        "IRON: a design runs other runtime sequences only if it was compiled with \
+        `checkpoint = true`"
+    )
+    q = c.program
+    p.device === q.device || error("IRON: the program is for $(p.device), the design for $(q.device)")
+    length(p.argtypes) == length(q.argtypes) || error(
+        "IRON: the design takes $(length(q.argtypes)) host buffers, and a sequence \
+        on it must too; this one takes $(length(p.argtypes))"
+    )
+    known = Dict(f.name => f for f in fifos(q))
+    for t in transfers(p.runtime)
+        f = t.endpoint.fifo
+        g = get(known, f.name, nothing)
+        (g !== nothing && tiletype(g) === tiletype(f) && g.consumer === f.consumer) || error(
+            "IRON: the sequence moves $(tiletype(f)) objects through FIFO \"$(f.name)\", \
+            which the design does not have"
+        )
+        producers, consumers = holders(q, f.name)
+        host = t.endpoint.port === Produce ? producers : consumers
+        any(h -> h.kind === :host, host) || error(
+            "IRON: the sequence $(t.endpoint.port === Produce ? "fills" : "drains") FIFO \
+            \"$(f.name)\", which the host does not $(t.endpoint.port === Produce ? "fill" : "drain") in the design"
+        )
+    end
+    sequence = generate_sequence(p)
+    build() = reinterpret(UInt8, aiecc_instructions(c.checkpoint, sequence; workdir, peano, flags = c.flags))
+    toolchain = map(artifact_identity, (mlir_aie_jll.artifact_dir, peano))
+    bytes = if cache && !any(isnothing, toolchain)
+        ObjCache.get!(
+            () -> collect(build()), "IRON/instructions", toolchain..., join(c.flags, '\0'),
+            c.checkpoint, sequence; schema = 1, persistable = true,
+        )
+    else
+        collect(build())
+    end
+    return Sequence(c, p, collect(reinterpret(UInt32, bytes)), nothing, nothing)
 end
 
 # The designs of this session that hold a hardware context, least recently run
@@ -341,6 +464,33 @@ function run!(c::CompiledProgram, arrays::NPUArray...; sync::Bool = true)
         bos = Bo[buffer(a) for a in arrays]
         sync && foreach(_bo_sync_to_device, bos)
         _run(kernel, instr, length(c.insts), bos)
+        sync && foreach(_bo_sync_from_device, bos)
+    end
+    return nothing
+end
+
+"""
+    run!(sequence, arrays...; sync=true) -> nothing
+
+Run the [`Sequence`](@ref) `sequence` on its design, as [`run!`](@ref) runs a
+compiled program: `arrays` are its program's host buffers.
+"""
+function run!(s::Sequence, arrays::NPUArray...; sync::Bool = true)
+    check_arguments(s.program, arrays)
+    flush!()
+    foreach(check_defined, arrays)
+    @lock DEVICE_LOCK begin
+        kernel = _kernel!(s.design)
+        if s.instr_bo === nothing || s.kernel !== kernel
+            gid = _group_id(kernel, 1)
+            bo = _bo_alloc(_device!(), sizeof(s.insts), gid, true)
+            GC.@preserve s unsafe_copyto!(Ptr{UInt8}(_bo_map(bo)), Ptr{UInt8}(pointer(s.insts)), sizeof(s.insts))
+            _bo_sync_to_device(bo)
+            s.instr_bo, s.kernel = bo, kernel
+        end
+        bos = Bo[buffer(a) for a in arrays]
+        sync && foreach(_bo_sync_to_device, bos)
+        _run(kernel, s.instr_bo, length(s.insts), bos)
         sync && foreach(_bo_sync_from_device, bos)
     end
     return nothing

@@ -175,6 +175,31 @@ function staged_core(
 end
 
 """
+    GenericLayout(; cols, header, discard)
+
+What makes a staged design (see [`matmul_program`](@ref)) shape-generic: its cores
+read the sizes of each product at run time, from a header that the host sends
+every column of the array ahead of the product (see [`GenericStage`](@ref)), so
+that one design computes products of any sizes its checks allow with the same
+cores, and only the host's transfers differ from one size to another. The design
+has `cols` columns of cores whatever a product uses of them. `header` is the
+position of the buffer the headers are sent from, which holds a tile of A for
+every column and product, the columns' in order for each product (see
+[`generic_headers`](@ref)); `discard` is that of a buffer of a tile of the result
+for each row of the array, into which the cores' results that are computed twice
+are sent.
+
+Where `N` is not a multiple of `rows * n`, the last tiles of B start `n` columns
+before its end, and their results go to the result again, or to the discard
+buffer.
+"""
+Base.@kwdef struct GenericLayout
+    cols::Int
+    header::Int
+    discard::Int
+end
+
+"""
     matmul_program(T, stages; m=64, k=64, n=64, rows=4, window=2, a=T, b=T)
 
 The design that computes the products `stages` (a vector of [`MatMulStage`](@ref))
@@ -228,6 +253,7 @@ function matmul_program(
         ::Type{T}, stages::AbstractVector{MatMulStage};
         m::Integer = 64, k::Integer = 64, n::Integer = 64, rows::Integer = 4,
         window::Integer = 2, a::Type = T, b::Type = T,
+        generic::Union{Nothing, GenericLayout} = nothing,
     ) where {T}
     S = acctype(T)
     strips = T === Int8
@@ -257,9 +283,10 @@ function matmul_program(
         of $(8 * BLOCKS); got $m x $k x $n"
     )
     1 <= rows <= 4 || error("IRON: the array has 4 rows of cores; got $rows")
-    cols = maximum(s -> s.cols, stages)
-    1 <= minimum(s -> s.cols, stages) && cols <= 8 ||
+    cols = generic === nothing ? maximum(s -> s.cols, stages) : generic.cols
+    1 <= minimum(s -> s.cols, stages) && maximum(s -> s.cols, stages) <= cols <= 8 ||
         error("IRON: the array has 8 columns of cores; a product uses between 1 and 8")
+    generic === nothing || check_generic(T, stages, generic; a, b, m, k, n)
     # What the result FIFOs carry, and whether a tile is accumulated in place.
     OC = any(s -> s.out === T || s.columns !== nothing, stages) ? T : S
     inplace = OC === S
@@ -294,11 +321,11 @@ function matmul_program(
             "IRON: a product stored as $(s.out) in a design with tiles of $OC is \
             made of whole blocks of $m rows, a multiple of 32; got M = $(s.M)"
         )
-        (s.N % (rows * n) == 0 && s.K >= k && s.bands >= 1) || error(
+        ((generic === nothing ? s.N % (rows * n) == 0 : s.N >= n) && s.K >= k && s.bands >= 1) || error(
             "IRON: a product needs N a multiple of $(rows * n) and K of at least $k; \
             got K = $(s.K), N = $(s.N)"
         )
-        s.N ÷ (rows * n) <= 256 || error(
+        cld(s.N, rows * n) <= 256 || error(
             "IRON: a band of A is resent once per $(rows * n) columns of B, at most \
             256 times; N = $(s.N) needs $(s.N ÷ (rows * n)). Multiply in several parts"
         )
@@ -362,6 +389,10 @@ function matmul_program(
         for s in stages
             groups = s.N ÷ (rows * n)
             F = s.fused === nothing ? Nothing : typeof(s.fused)
+            if generic !== nothing
+                push!(core_stages, GenericStage{s.tilerows, F, s.out}())
+                continue
+            end
             push!(
                 core_stages, c <= s.cols ?
                     CoreStage{true, s.bands * groups, full(s), partial(s) ? k - s.K % k + 1 : 1, s.tilerows, F, s.out}() :
@@ -406,9 +437,25 @@ function matmul_program(
     buffer!(i, tile) = get!(held, i, tile) === tile || error(
         "IRON: buffer $i of the design is used as a $(held[i]) and as a $tile"
     )
-    for s in stages
-        groups = s.N ÷ (rows * n)
+    if generic !== nothing
+        buffer!(generic.header, Tile{TA, Tuple{ma, ka * cols * length(stages)}})
+        buffer!(generic.discard, Tile{OC, Tuple{m * n * rows}})
+    end
+    for (index, s) in enumerate(stages)
+        groups = cld(s.N, rows * n)
         mc = m * sizeof(OC) ÷ sizeof(s.out)
+        # The header of every column, which its cores read before anything else
+        # of the product. The transfers are awaited with the product's last, by
+        # when they have long completed, so that nothing waits for them.
+        headers = map(generic === nothing ? (1:0) : (1:cols)) do c
+            h = ((index - 1) * cols + c - 1) * ka .+ (1:ka)
+            fill!(H -> view(H, :, h), rt, producer(a_in[c]), generic.header; wait = true)
+        end
+        # The `n` columns of B that tile `t` (0-based, in the order the rows of the
+        # array take them) is made of: in order, and where the columns are not a
+        # whole number of tiles, the last `n` for the tile that ends them and for
+        # those that would come after it, which compute it again.
+        firstcolumn(t) = min(t * n, s.N - n)
         Mc = s.M * mc ÷ m
         blocks = s.bands * s.cols
         buffer!(s.a, Tile{TA, Tuple{s.M ÷ m * ma + s.M % m, s.K ÷ ca}})
@@ -425,6 +472,15 @@ function matmul_program(
         last_b = (s.K - k + 1):s.K
         done_a, done_c = [], []
         for band in 1:s.bands
+            # In a shape-generic design, the transfers of A and C may each take
+            # several buffer descriptors, of which a shim tile has 16 for all its
+            # channels: the previous set of bands, whose B has all gone through,
+            # completes before this one's are queued.
+            if generic !== nothing
+                foreach(t -> await!(rt, t), done_c)
+                foreach(t -> await!(rt, t), done_a)
+                empty!(done_c), empty!(done_a)
+            end
             sent_a, sent_c = [], []
             for c in 1:s.cols
                 block = (band - 1) * s.cols + c - 1
@@ -432,7 +488,7 @@ function matmul_program(
                 i = (first ÷ m * ma + first % m) .+ (1:ma)
                 ie = TA === T ? i : block * ma .+ (1:ma)
                 ic = min(block * mc, Mc - mc) .+ (1:mc)
-                push!(sent_c, drain!(C -> view(C, ic, :), rt, consumer(c_out[c]), s.c))
+                push!(sent_c, drain!(rt, consumer(c_out[c]), result_parts(s, ic, mc, groups, generic; n, rows)))
                 parts = Pair{Int, Any}[]
                 s.arguments == 0 || push!(parts, s.arguments => (E -> view(E, ie, :)))
                 isempty(whole) || push!(parts, s.a => (A -> view(A, i, whole)))
@@ -443,7 +499,8 @@ function matmul_program(
             # earlier band of B to finish before queueing the next.
             queued = [[] for _ in 1:rows]
             for group in 1:groups, r in 1:rows
-                j = ((group - 1) * rows + r - 1) * nb .+ (1:nb)
+                j = generic === nothing ? ((group - 1) * rows + r - 1) * nb .+ (1:nb) :
+                    firstcolumn((group - 1) * rows + r - 1) .+ (1:nb)
                 length(queued[r]) >= window && await!(rt, popfirst!(queued[r]))
                 # `k` rows at a time: the tile order is (row tile, column), not B's
                 # own (column, row tile).
@@ -465,6 +522,7 @@ function matmul_program(
         # The product is complete before the next one, which may read it, starts.
         foreach(t -> await!(rt, t), done_c)
         foreach(t -> await!(rt, t), done_a)
+        foreach(t -> await!(rt, t), headers)
         pass = s.columns
         pass === nothing && continue
         # The pass over the columns of the result. Core `(r, c)` works on `q`
@@ -515,6 +573,56 @@ function matmul_program(
     all(i -> haskey(held, i), 1:maximum(keys(held))) ||
         error("IRON: the products' buffers must be numbered from 1 without gaps")
     return Program(npu2, rt, Type[held[i] for i in 1:length(held)])
+end
+
+
+# What a shape-generic design takes: plain products of operands stored as `T`.
+function check_generic(::Type{T}, stages, g::GenericLayout; a, b, m, k, n) where {T}
+    (T === BFloat16 && a === T && b === T) || error(
+        "IRON: a shape-generic design multiplies BFloat16 matrices stored as such; \
+        got $T stored as $a and $b"
+    )
+    for s in stages
+        (s.columns === nothing && s.out === acctype(T) && s.tilerows == m) || error(
+            "IRON: a shape-generic design computes plain products in tiles of $m rows, \
+            without a pass over their columns"
+        )
+    end
+    return nothing
+end
+
+"""
+    generic_headers(stages; k, n, rows, cols) -> Matrix{Int}
+
+The headers of the products `stages` of a shape-generic design with tiles of `k`
+columns of A and `n` of B on `rows x cols` cores: column `(i - 1) * cols + c`
+holds the values for column `c` of the array in product `i`, as
+[`GenericStage`](@ref) reads them.
+"""
+function generic_headers(stages::AbstractVector{MatMulStage}; k::Integer, n::Integer, rows::Integer, cols::Integer)
+    headers = zeros(Int, 4, cols * length(stages))
+    for (i, s) in enumerate(stages), c in 1:cols
+        full, partial = s.K ÷ k, s.K % k != 0
+        tiles = s.bands * cld(s.N, rows * n)
+        headers[:, (i - 1) * cols + c] = c <= s.cols ?
+            [tiles, full, partial ? k - s.K % k + 1 : 1, 0] : [0, 0, 1, tiles * (full + partial)]
+    end
+    return headers
+end
+
+# Where the result of one block of rows goes, as the parts of a drain: the rows
+# `ic` of the result in one transfer, or in a shape-generic design, the tiles that
+# end with the last `n` columns, and those computed twice after it.
+function result_parts(s::MatMulStage, ic, mc, groups, generic; n, rows)
+    generic === nothing && return Pair{Int, Any}[s.c => (C -> view(C, ic, :))]
+    tiles = groups * rows
+    whole = s.N ÷ n
+    parts = Pair{Int, Any}[s.c => (C -> view(C, ic, 1:(whole * n)))]
+    last = s.N % n != 0
+    last && push!(parts, s.c => (C -> view(C, ic, (s.N - n + 1):s.N)))
+    again = tiles - whole - last
+    again > 0 && push!(parts, generic.discard => (D -> view(D, 1:(mc * n * again))))
+    return parts
 end
 
 # What a design with tiles of `m x k`, `k x n` and `m x n` on `rows` rows of the
