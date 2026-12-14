@@ -1,21 +1,19 @@
 # The programs the cores run in a whole-array matrix multiply (see `design.jl`): the
-# tile kernels for `Int8` and `BFloat16` operands, and the core programs that hold
-# a tile of the result while the operand tiles that contribute to it go by.
+# tile kernels for `Int8` and `BFloat16` operands, the decoding of operand tiles in
+# lower precision to `BFloat16`, and the core programs that hold a tile of the
+# result while the operand tiles that contribute to it go by.
 
 const BFloat16 = Core.BFloat16
 
 """
     acctype(T) -> Type
 
-The element type a product of two matrices of `T` is accumulated in on the NPU:
-`Int32` for `Int8`, `Float32` for `BFloat16`. It is the element type of `A * B`.
+The element type a product of two matrices stored as `T` is accumulated in on the
+NPU: `Int32` for `Int8`, and `Float32` for `BFloat16` and for what the cores
+decode to it (see [`operand_family`](@ref)). It is the element type of `A * B`.
 """
 acctype(::Type{Int8}) = Int32
-acctype(::Type{BFloat16}) = Float32
-acctype(::Type{T}) where {T} = error(
-    "IRON: the NPU multiplies matrices of Int8 and of BFloat16; there is no matrix \
-    product for $T"
-)
+acctype(::Type{T}) where {T} = (operand_family(T); Float32)
 
 # How a core wants its tiles: an `m x k` tile of A as strips of `R` rows and a
 # `k x n` tile of B as strips of `Q` rows, so that a block of the vector unit's
@@ -151,6 +149,77 @@ matmul_tile!(
     return Expr(:block, Expr(:meta, :inline), body.args...)
 end
 
+# --- decoding -------------------------------------------------------------------
+
+# How a tile of operand elements `T` is decoded, 32 codes at a time: `R` runs make
+# up a group, which is 32 codes stored one per byte (`:bytes`), a group of packed
+# codes, or a group of the blocks of an MX superblock.
+struct Runs{Kind, R} end
+runs(::Type{T}) where {T} = Runs{:bytes, 1}()
+runs(::Type{Packed{F}}) where {F} = Runs{:packed, codes_per_unit(code_bits(microfloat_format(F)))}()
+runs(::Type{MX{F}}) where {F} = Runs{:mx, mx_group_blocks(code_bits(mx_format(F)))}()
+
+"""
+    decode_tile!(src::Tile{T}, dst::Tile{BFloat16})
+
+Decode a tile of an operand in lower precision into the `BFloat16` tile `dst`,
+`D x E`. `src` is the `Q` chunks of the tile, each the elements of `E / Q` columns
+of `dst` end to end (see `chunk_columns`): `Q = E` columns of `D` codes for a
+microfloat stored one per byte, and chunks of whole groups of packed codes or of
+whole MX superblocks otherwise.
+"""
+@inline decode_tile!(src::Tile{T}, dst::Tile{BFloat16}) where {T} = decode_runs!(src, dst, runs(T))
+
+# The loop body is written out for a span of whole groups and whole columns, in
+# which every run of 32 codes has a fixed place.
+@generated function decode_runs!(
+        src::Tile{T, Tuple{P, Q, 1}}, dst::Tile{BFloat16, Tuple{D, E, 1}}, ::Runs{Kind, R},
+    ) where {T, P, Q, D, E, Kind, R}
+    c = E ÷ Q                              # columns of `dst` in a chunk
+    codes = Kind === :mx ? MX_SUPERBLOCK * MX_BLOCK : D * c  # in a superblock, or in the chunk
+    span = lcm(D, UNIT_LANES * R)
+    (D % UNIT_LANES == 0 && E % Q == 0 && codes % span == 0) || error(
+        "IRON: a $D x $E tile is not whole runs of $UNIT_LANES codes in $Q chunks of $T"
+    )
+    spans, columns, groups = codes ÷ span, span ÷ D, span ÷ (UNIT_LANES * R)
+    superblocks = D * c ÷ codes
+    bytes = P ÷ superblocks                # of a superblock, or of the chunk
+    extent = bytes ÷ (codes ÷ (UNIT_LANES * R))  # of a group of packed codes
+    V = Vec{UNIT_LANES, BFloat16}
+    body = map(0:(span ÷ UNIT_LANES - 1)) do u
+        group = :($groups * v + $(u ÷ R))
+        column = :($c * (q - 1) + $(codes ÷ D) * s + $columns * v + $(UNIT_LANES * u ÷ D + 1))
+        run = if Kind === :mx
+            :(vunpack($V, src, $(u % R + 1), $group + 1, $bytes * s + 1, q, 1))
+        elseif Kind === :packed
+            :(vunpack($V, src, $(u % R + 1), $extent * $group + 1, q, 1))
+        else
+            :($V(vload(Vec{$UNIT_LANES, $T}, src, $UNIT_LANES * $group + 1, q, 1)))
+        end
+        :(vstore!($run, dst, $(UNIT_LANES * u % D + 1), $column, 1))
+    end
+    loop = quote
+        for q in 1:$Q, s in 0:$(superblocks - 1), v in 0:$(spans - 1)
+            $(body...)
+        end
+        return nothing
+    end
+    return Expr(:block, Expr(:meta, :inline), loop.args...)
+end
+
+# The tile of an operand to multiply with: the next object of its FIFO, or for an
+# operand in lower precision the core's buffer `decoded`, into which the object is
+# decoded. The FIFO's object is released then, so the next one arrives during the
+# multiply, and `finish!` releases it otherwise.
+@inline operand!(fifo, ::Nothing) = acquire!(fifo)
+@inline function operand!(fifo, decoded::Tile)
+    decode_tile!(acquire!(fifo), decoded)
+    release!(fifo)
+    return decoded
+end
+@inline finish!(fifo, ::Nothing) = release!(fifo)
+@inline finish!(fifo, ::Tile) = nothing
+
 # --- core programs --------------------------------------------------------------
 
 function zero_tile!(c::Tile{S, Tuple{R, N, MB}}) where {S, R, N, MB}
@@ -224,11 +293,14 @@ FIFO: `Tiles` of them.
 """
 struct CoreStage{Active, Tiles, Full, K0, R, F, O} end
 
-# Add one pair of operand tiles into `tile`.
-@inline function accumulate!(a, b, tile, r::Val, k0::Val)
-    mac_columns!(acquire!(a), acquire!(b), tile, r, k0)
-    release!(a)
-    release!(b)
+# Add one pair of operand tiles into `tile`. `da` and `db` are the buffers that
+# operands in lower precision are decoded into, or `nothing`.
+@inline function accumulate!(a, b, da, db, tile, r::Val, k0::Val)
+    at = operand!(a, da)
+    bt = operand!(b, db)
+    mac_columns!(at, bt, tile, r, k0)
+    finish!(a, da)
+    finish!(b, db)
     return nothing
 end
 
@@ -243,14 +315,14 @@ function stage_code(::Type{CoreStage{Active, Tiles, Full, K0, R, F, O}}, inplace
         end
     end
     f = F === Nothing ? nothing : F()
-    last = K0 > 1 ? :(accumulate!(a, b, tile, Val($R), Val($K0))) : nothing
+    last = K0 > 1 ? :(accumulate!(a, b, da, db, tile, Val($R), Val($K0))) : nothing
     return quote
         for _ in 1:$Tiles
             load_arguments!($f, a, ev, Val($R))
             tile = $(inplace ? :(acquire!(c)) : :acc)
             zero_rows!(tile, Val($R))
             for _ in 1:$Full
-                accumulate!(a, b, tile, Val($R), Val(1))
+                accumulate!(a, b, da, db, tile, Val($R), Val(1))
             end
             $last
             store_tile!($f, tile, $(inplace ? :tile : :(acquire!(c))), ev, Val($R), $O)
@@ -354,12 +426,37 @@ function stage_code(::Type{ColumnStage{Take, Cores, Rounds, Blocks, MB, Q, M, F}
     end
 end
 
-# The program of a core in a staged design: its stages one after the other. Every
-# launch runs all of them, so the program starts each launch at the first.
-staged_core(a, b, c, acc, ev, stages::Tuple) = run_stages!(a, b, c, acc, ev, stages)
-staged_inplace_core(a, b, c, ev, stages::Tuple) = run_stages!(a, b, c, nothing, ev, stages)
+"""
+    CoreBuffers{Acc,DA,DB}()
 
-@generated function run_stages!(a, b, c, acc, ev, ::Stages) where {Stages <: Tuple}
+Which buffers of its own a core of a staged design has besides the one for a fused
+function's arguments, in this order: one to accumulate a tile of the result in
+(`Acc`), and one each to decode the tiles of A (`DA`) and of B (`DB`) into.
+"""
+struct CoreBuffers{Acc, DA, DB} end
+
+# The buffers a core's worker is given: the tiles `accumulator` and `arguments`,
+# and those to decode tiles of `m x k` and `k x n` into.
+function core_scratch(::CoreBuffers{Acc, DA, DB}, accumulator, arguments, m, k, n) where {Acc, DA, DB}
+    buffers = Type[]
+    Acc && push!(buffers, accumulator)
+    push!(buffers, arguments)
+    DA && push!(buffers, Tile{BFloat16, Tuple{m, k, 1}})
+    DB && push!(buffers, Tile{BFloat16, Tuple{k, n, 1}})
+    return Tuple(buffers)
+end
+
+# The program of a core in a staged design: its stages one after the other. Every
+# launch runs all of them, so the program starts each launch at the first. There
+# is a method for every set of buffers, which come in the order of `core_scratch`.
+for Acc in (false, true), DA in (false, true), DB in (false, true)
+    buffers = [Acc ? :acc : nothing, :ev, DA ? :da : nothing, DB ? :db : nothing]
+    given = filter(!isnothing, buffers)
+    @eval staged_core(a, b, c, $(given...), ::CoreBuffers{$Acc, $DA, $DB}, stages::Tuple) =
+        run_stages!(a, b, c, $(buffers...), stages)
+end
+
+@generated function run_stages!(a, b, c, acc, ev, da, db, ::Stages) where {Stages <: Tuple}
     code = Any[stage_code(S, acc === Nothing) for S in Stages.parameters]
     return Expr(:block, Expr(:meta, :inline), code..., :(return nothing))
 end

@@ -6,6 +6,8 @@
 using IRON: MatMulOp, MatMulStage, Product, Argument, Literal, Scalar, Apply, lazy_product,
     fuse_products, launch_layout, row_layout, column_layout, inner_layout,
     inner_layouts, is_staged, narrowing, pack_arguments!, fuse, node_type
+using IRON: QuantizedMatrix, chunk_columns, chunk_rows, chunked, unchunked, stored_size,
+    chunk_storage, chunk_values, operand_family, acctype, core_bytes, write_arguments!
 
 import NNlib
 using NNlib: relu
@@ -115,7 +117,7 @@ end
     @test size(lazy_product(A, B)) == (64, 256)
     @test lazy_product(host_array(Int8, 8, 8), host_array(Int8, 8, 8)) isa MatMul{Int32, Int8}
     @test_throws DimensionMismatch MatMul(A, A)
-    @test_throws "one element type" MatMul(A, host_array(Int8, 128, 8))
+    @test_throws "with each other" MatMul(A, host_array(Int8, 128, 8))
     @test_throws "Int16" MatMul(host_array(Int16, 8, 8), host_array(Int16, 8, 8))
     @test_throws "has no elements until it is computed" lazy_product(A, B)[1, 1]
 end
@@ -919,6 +921,313 @@ end
     )
 end
 
+@testset "low-precision operands" begin
+    F4, F6, E4 = Microfloats.Float4_E2M1FN, Microfloats.Float6_E2M3FN, Microfloats.Float8_E4M3FN
+    kinds = (Packed{F4}, Packed{F6}, MX{E4}, MX{F6}, MX{F4}, MX{Int8})
+    # A matrix in chunks without a device buffer behind it.
+    function quantized(::Type{T}, M, K) where {T}
+        rows, columns = stored_size(T, (M, K))
+        data = host_array(T, rows ÷ 64 * chunk_rows(T, 64), columns ÷ chunk_columns(T, 64))
+        return QuantizedMatrix{T}(data, (M, K))
+    end
+
+    @testset "stack of a core that decodes" begin
+        # What the tiles leave of a core's memory, in whole vectors.
+        stage = MatMulStage(; M = 64, bands = 1, cols = 1, tilerows = 64, K = 64, N = 256, out = Float32, a = 1, b = 2, c = 3)
+        stacks(program) = unique(w.stack_size for w in program.runtime.workers)
+        @test stacks(matmul_program(BFloat16, [stage])) == [IRON.FUSED_STACK]
+        for T in (E4, kinds...)
+            used = core_bytes(T, BFloat16, Float32, 64, 64, 64, 0)
+            @test stacks(matmul_program(BFloat16, [stage]; a = T)) ==
+                [IRON.FUSED_STACK + (IRON.CORE_MEMORY - used) ÷ 64 * 64]
+        end
+        @test core_bytes(MX{E4}, BFloat16, Float32, 64, 64, 64, 1, IRON.COLUMN_STACK) ==
+            core_bytes(MX{E4}, BFloat16, Float32, 64, 64, 64, 1) + 2048
+
+        # A product not yet computed has the size of its result, whatever its
+        # operands are stored as.
+        w, x = quantized(MX{F4}, 10, 512), host_array(BFloat16, 512, 96)
+        @test size(MatMul(w, x)) == (10, 96) && eltype(MatMul(w, x)) === Float32
+
+        # The reason `aiecc` gives for a stack that is too small.
+        mktempdir() do dir
+            log = joinpath(dir, "aiecc.log")
+            @test IRON.stack_shortfall(log) === nothing
+            write(log, "a line\naie.mlir:59:11: error: stack_size = 7808 is insufficient: this core needs 8384 bytes; increase\n")
+            @test IRON.stack_shortfall(log) == (given = 7808, needed = 8384)
+            write(log, "nothing of the kind\n")
+            @test IRON.stack_shortfall(log) === nothing
+        end
+    end
+
+    @testset "functions of columns and Float32 lanes" begin
+        lazy(f, args...) = Broadcast.instantiate(Broadcast.broadcasted(f, args...))
+        stacks(program) = unique(w.stack_size for w in program.runtime.workers)
+        x, bias = host_array(BFloat16, 512, 256), host_array(BFloat16, 10)
+        # The design of one fused product, as a plan makes it.
+        function design(bc, W, O)
+            fused, product, arguments = fuse(bc)
+            @test product.a === W && product.b === x
+            op = MatMulOp(fused, host_array(O, 10, 256), W, x, arguments)
+            layout, _ = launch_layout([op])
+            s = only(layout.stages)
+            stage = MatMulStage(;
+                s.M, s.bands, s.cols, s.tilerows, s.K, s.N, s.fused, s.out, s.a, s.b, s.c,
+                arguments = isempty(arguments) ? 0 : 4,
+            )
+            program = matmul_program(
+                BFloat16, [stage]; layout.m, layout.k, layout.n, layout.rows, a = layout.a, b = layout.b,
+            )
+            return fused, layout, program
+        end
+        for W in (host_array(E4, 10, 512), quantized(Packed{F4}, 10, 512), quantized(MX{F6}, 10, 512))
+            TA = eltype(W)
+            p = MatMul(W, x)
+            # The softmax of the last layer of a network, computed by the cores
+            # that decode its weights.
+            fused, layout, program = design(NNlib.softmax(IRON.unevaluated.(p .+ bias); dims = 1).broadcast, W, Float32)
+            @test IRON.reduces_columns(fused) && layout.a === TA && only(layout.stages).tilerows == 16
+            used = core_bytes(TA, BFloat16, Float32, layout.m, layout.k, layout.n, 1, IRON.COLUMN_STACK)
+            @test used <= IRON.CORE_MEMORY
+            @test stacks(program) == [IRON.COLUMN_STACK + (IRON.CORE_MEMORY - used) ÷ 64 * 64]
+            mlir = generate_mlir(program)
+            @test count("aie.core", mlir) == 4 && count("stack_size = $(only(stacks(program)))", mlir) == 4
+            # A sum of columns broadcast with the product again, and functions of
+            # `Float32` lanes, stored as they are or narrowed.
+            powers = IRON.unevaluated.(exp.(p))
+            fused, _, program = design(lazy(/, powers, sum(powers; dims = 1)), W, Float32)
+            @test IRON.reduces_columns(fused) && count("aie.core", generate_mlir(program)) == 4
+            fused, _, program = design(lazy(/, p, lazy(exp, p)), W, Float32)
+            @test !IRON.reduces_columns(fused) && occursin("aie.core", generate_mlir(program))
+            fused, _, program = design(lazy(BFloat16, lazy(*, lazy(inv, lazy(exp, p)), 0.25f0)), W, BFloat16)
+            @test occursin("aie.core", generate_mlir(program))
+            # The product has the size of its result.
+            @test size(p) == (10, 256)
+        end
+        # Columns of more rows than a tile go through a pass of their own after
+        # the product, which a microfloat per byte in A leaves as it is.
+        tall(W) = fuse(NNlib.softmax(IRON.unevaluated.(MatMul(W, x) .+ host_array(BFloat16, 100)); dims = 1).broadcast)
+        fused, _, arguments = tall(host_array(E4, 100, 512))
+        layout, padded = launch_layout([MatMulOp(fused, host_array(Float32, 100, 256), host_array(E4, 100, 512), x, arguments)])
+        @test layout.a === E4 && only(layout.stages).columns isa IRON.ColumnPass
+        @test only(padded).intermediate !== nothing
+        for (W, B) in ((quantized(MX{F6}, 100, 512), x), (host_array(BFloat16, 100, 512), host_array(E4, 512, 256)))
+            fused, product, arguments = fuse(NNlib.softmax(IRON.unevaluated.(MatMul(W, B) .+ host_array(BFloat16, 100)); dims = 1).broadcast)
+            @test_throws "its pass uses B's FIFO" launch_layout([MatMulOp(fused, host_array(Float32, 100, 256), W, B, arguments)])
+        end
+    end
+
+    @testset "chunks" begin
+        # A chunk is the fewest columns of a band of 64 rows that are whole groups.
+        @test [chunk_columns(T, 64) for T in kinds] == [1, 2, 16, 16, 16, 16]
+        @test [chunk_rows(T, 64) for T in kinds] == [32, 96, 1056, 800, 544, 1056]
+        @test chunk_columns(BFloat16, 64) == 1 && chunk_rows(E4, 48) == 48
+        @test chunk_columns(Packed{F4}, 32) == 2 && chunk_rows(Packed{F4}, 32) == 32
+
+        X = reshape(1:(128 * 6), 128, 6)
+        C = chunked(X, 64, 2)
+        @test size(C) == (256, 3)
+        # Chunk 2 of band 1 is columns 3 and 4 of rows 1 to 64, end to end.
+        @test C[1:128, 2] == vec(X[1:64, 3:4]) && C[129:256, 3] == vec(X[65:128, 5:6])
+        @test unchunked(C, 64, 2) == X
+        @test_throws "whole chunks" chunked(X, 64, 4)
+
+        # Padded to whole bands and to at least a tile of columns, in whole chunks
+        # and multiples of 4.
+        @test stored_size(Packed{F4}, (100, 70)) == (128, 72)
+        @test stored_size(Packed{F6}, (10, 513)) == (64, 516)
+        @test stored_size(MX{Int8}, (512, 784)) == (512, 784)
+        @test stored_size(MX{E4}, (65, 20)) == (128, 64)
+
+        rng = Xoshiro(7)
+        W = randn(rng, Float32, 100, 70)
+        for F in (F4, F6)
+            stored = chunk_storage(Packed{F}, W)
+            @test stored isa PackedArray{F, 2}
+            @test size(parent(stored)) == (2 * chunk_rows(Packed{F}, 64), 72 ÷ chunk_columns(Packed{F}, 64))
+            @test chunk_values(parent(stored), (100, 70)) == F.(W)
+            # The padding is zeros.
+            @test all(iszero, chunk_values(parent(stored), (128, 72))[101:128, :])
+        end
+        for F in (E4, F6, F4, Int8)
+            stored = chunk_storage(MX{F}, W)
+            @test size(parent(stored)) == (2 * chunk_rows(MX{F}, 64), 5)
+            values = chunk_values(parent(stored), (100, 70))
+            # The blocks are 32 rows of a band, down a column: the conversion is
+            # that of each such block on its own.
+            block = zeros(Float32, 1024)
+            block[1:32] .= W[33:64, 3]
+            @test values[33:64, 3] == MXArray{F}(block)[1:32]
+            @test maximum(abs, values .- W) <= (F === F4 ? 0.5 : 0.13) * maximum(abs, W)
+        end
+        # An `MXArray` keeps its blocks and their scales.
+        mx = MXArray{E4}(randn(rng, Float32, 1024, 64))
+        @test chunk_values(parent(chunk_storage(MX{E4}, mx)), (1024, 64)) == mx
+
+        q = quantized(MX{F4}, 100, 70)
+        @test size(q) == (100, 70) && size(q, 2) == 70 && eltype(q) === MX{F4}
+        @test size(q.data) == (2 * 544, 5)
+        @test sprint(show, q) == "100×70 QuantizedMatrix{MX{$F4}}"
+        @test_throws "is stored as" QuantizedMatrix{Packed{F4}}(host_array(Packed{F4}, 64, 70), (100, 70))
+    end
+
+    @testset "products" begin
+        x, b = host_array(BFloat16, 70, 30), host_array(BFloat16, 100)
+        @test operand_family(E4) === BFloat16 && operand_family(MX{Int8}) === BFloat16
+        @test operand_family(Int8) === Int8 && acctype(Packed{F4}) === Float32
+        @test_throws "Float32 is not one of them" operand_family(Float32)
+        for W in (quantized(Packed{F4}, 100, 70), quantized(MX{Int8}, 100, 70), host_array(E4, 100, 70))
+            p = lazy_product(W, x)
+            @test p isa MatMul{Float32} && size(p) == (100, 30)
+            @test lazy_product(host_array(BFloat16, 30, 100), W) isa MatMul{Float32}
+            @test_throws DimensionMismatch lazy_product(W, host_array(BFloat16, 71, 30))
+            @test_throws "Int8 matrices with each other" lazy_product(W, host_array(Int8, 70, 30))
+        end
+        @test_throws "as a `QuantizedMatrix`" lazy_product(host_array(Packed{F4}, 64, 70), x)
+        @test occursin("Packed", sprint(show, MIME"text/plain"(), lazy_product(quantized(Packed{F4}, 100, 70), x)))
+    end
+
+    @testset "layout" begin
+        # A microfloat that fills a byte is laid out like BFloat16, in tiles of
+        # whole runs of 32 codes and with K a multiple of 4 bytes.
+        x = host_array(BFloat16, 784, 1024)
+        c = host_array(Float32, 512, 1024)
+        layout, padded = launch_layout([MatMulOp(nothing, c, host_array(E4, 512, 784), x, NPUArray[])])
+        @test (layout.m, layout.k, layout.n, layout.rows, layout.a, layout.b) == (64, 64, 64, 4, E4, BFloat16)
+        @test only(padded).a === only(padded).b === only(padded).c === nothing
+        layout, padded = launch_layout(
+            [MatMulOp(nothing, host_array(Float32, 100, 30), host_array(E4, 100, 70), host_array(BFloat16, 70, 30), NPUArray[])]
+        )
+        @test layout.m == 32 && only(layout.stages).M == 100 && only(layout.stages).K == 72
+        @test only(padded).a == (100, 72) && only(padded).b == (72, 30)
+        layout, padded = launch_layout(
+            [MatMulOp(nothing, host_array(Float32, 48, 64), host_array(E4, 48, 64), host_array(BFloat16, 64, 64), NPUArray[])]
+        )
+        @test layout.m == 32 && only(layout.stages).tilerows == 32 && only(padded).a === nothing
+
+        # Chunks are used as they are stored: bands of 64 rows, one per core, and
+        # the other operand and the result padded to them.
+        for T in kinds
+            layout, padded = launch_layout([MatMulOp(nothing, c, quantized(T, 512, 784), x, NPUArray[])])
+            @test (layout.m, layout.k, layout.n, layout.a) == (64, 64, 64, T)
+            @test only(padded).a === only(padded).b === only(padded).c === nothing
+            s = only(layout.stages)
+            @test (s.M, s.bands, s.cols, s.tilerows, s.K, s.N) == (512, 1, 8, 64, 784, 1024)
+
+            small = MatMulOp(nothing, host_array(Float32, 100, 30), quantized(T, 100, 70), host_array(BFloat16, 70, 30), NPUArray[])
+            layout, padded = launch_layout([small])
+            s = only(layout.stages)
+            K = stored_size(T, (100, 70))[2]
+            @test (s.M, s.bands, s.cols, s.tilerows, s.K, s.N) == (128, 1, 2, 64, K, 30)
+            @test only(padded) == (a = nothing, b = (K, 30), c = (128, 30), intermediate = nothing, blockrows = 100, mc = 64)
+
+            # As B, its columns are those of the design, in tiles of whole chunks.
+            other = MatMulOp(nothing, host_array(Float32, 30, 70), host_array(BFloat16, 30, 100), quantized(T, 100, 70), NPUArray[])
+            layout, padded = launch_layout([other])
+            s = only(layout.stages)
+            @test (layout.b, s.K, s.N) == (T, 128, K) && layout.n % chunk_columns(T, 64) == 0
+            @test only(padded).a == (30, 128) && only(padded).b === nothing && only(padded).c == (30, K)
+        end
+        # 9 bands take two passes over the array.
+        layout, _ = launch_layout(
+            [MatMulOp(nothing, host_array(Float32, 576, 64), quantized(Packed{F4}, 576, 128), host_array(BFloat16, 128, 64), NPUArray[])]
+        )
+        @test (only(layout.stages).bands, only(layout.stages).cols) == (2, 5)
+        @test_throws "be a multiple of 64" launch_layout(
+            [MatMulOp(nothing, host_array(Float32, 64, 64), quantized(Packed{F4}, 64, 100), quantized(Packed{F4}, 100, 64), NPUArray[])]
+        )
+
+        # The layers of an MLP with weights in low precision are one launch: the
+        # last layer's 10 rows are the first of a band.
+        for T in (E4, kinds...)
+            weights(M, K) = T === E4 ? host_array(E4, M, K) : quantized(T, M, K)
+            h1, h2 = host_array(BFloat16, 512, 1024), host_array(BFloat16, 512, 1024)
+            ops = [
+                MatMulOp(nothing, h1, weights(512, 784), x, NPUArray[]), MatMulOp(nothing, h2, weights(512, 512), h1, NPUArray[]),
+                MatMulOp(nothing, host_array(Float32, 10, 1024), weights(10, 512), h2, NPUArray[]),
+            ]
+            layout, padded = launch_layout(ops)
+            # Tiles that are decoded as they are, without chunks, are whole runs of
+            # 32 codes.
+            @test [(s.M, s.cols, s.tilerows, s.K, s.out) for s in layout.stages] ==
+                [(512, 8, 64, 784, BFloat16), (512, 8, 64, 512, BFloat16), (64, 1, T === E4 ? 32 : 16, 512, Float32)]
+            @test all(p -> p.b === p.c === nothing, padded[1:2]) && padded[3].c == (32, 1024)
+            @test IRON.launch_key(ops) != IRON.launch_key([MatMulOp(nothing, h1, host_array(BFloat16, 512, 784), x, NPUArray[]); ops[2:3]])
+        end
+        # Weights of different kinds do not share a launch's FIFOs.
+        h = host_array(BFloat16, 512, 1024)
+        @test launch_layout(
+            [MatMulOp(nothing, h, quantized(MX{E4}, 512, 784), x, NPUArray[]), MatMulOp(nothing, c, host_array(BFloat16, 512, 512), h, NPUArray[])]
+        ) === nothing
+    end
+
+    @testset "design" begin
+        hidden = Fused{Apply{Type{BFloat16}, Tuple{Apply{typeof(relu), Tuple{Apply{typeof(+), Tuple{Product, Argument{1}}}}}}}, 1}()
+        stage(; kwargs...) = MatMulStage(; M = 128, bands = 1, cols = 2, tilerows = 64, K = 144, N = 256, out = Float32, a = 1, b = 2, c = 3, kwargs...)
+
+        # The staged design at the sizes of the MLP: what a core holds.
+        # A byte per code halves A's two tiles on the FIFO and adds a BFloat16
+        # tile to decode into, which comes to the same; smaller codes save, and the
+        # scales of MX blocks cost 256 bytes.
+        @test core_bytes(BFloat16, BFloat16, BFloat16, 64, 64, 64, 1) == 61568
+        @test core_bytes(E4, BFloat16, BFloat16, 64, 64, 64, 1) == 61568
+        @test core_bytes(Packed{F4}, BFloat16, BFloat16, 64, 64, 64, 1) == 57472
+        @test core_bytes(Packed{F6}, BFloat16, BFloat16, 64, 64, 64, 1) == 59520
+        @test core_bytes(MX{E4}, BFloat16, BFloat16, 64, 64, 64, 1) == 61824
+        @test core_bytes(MX{E4}, MX{E4}, Float32, 64, 64, 64, 0) == 53888
+        @test_throws "bytes of a core's" matmul_program(BFloat16, [stage(; M = 256)]; m = 128, a = MX{E4})
+
+        for (T, rows, tile) in ((Packed{F4}, 64, "1x64x32"), (Packed{F6}, 192, "1x32x96"), (MX{Int8}, 2112, "1x4x1056"))
+            program = matmul_program(BFloat16, [stage(; fused = hidden, out = BFloat16, arguments = 4)]; n = 16, a = T)
+            K = 144 ÷ chunk_columns(T, 64)
+            @test program.argtypes == [
+                Tile{T, Tuple{rows, K}}, Tile{BFloat16, Tuple{144, 256}}, Tile{BFloat16, Tuple{128, 256}},
+                Tile{T, Tuple{rows, 64 ÷ chunk_columns(T, 64)}},
+            ]
+            mlir = generate_mlir(program)
+            @test count("aie.core", mlir) == 8
+            # A's FIFOs carry the bytes; every core has a tile to decode one into,
+            # besides the one to accumulate in and the arguments.
+            @test occursin("memref<$(tile)xi8>", mlir)
+            @test count(r"aie\.buffer.*scratch\d_1.*memref<1x16x64xf32>", mlir) == 8
+            @test count(r"aie\.buffer.*scratch\d_2.*memref<1x1x64xbf16>", mlir) == 8
+            @test count(r"aie\.buffer.*scratch\d_3.*memref<1x64x64xbf16>", mlir) == 8
+            @test !occursin("scratch0_4", mlir)
+            # The arguments are read from the bytes of a tile of A.
+            @test occursin(r"vector\.bitcast .*vector<32xi8>.* to vector<16xbf16>", mlir)
+        end
+
+        # A B in low precision is decoded into a buffer of its own.
+        program = matmul_program(BFloat16, [stage(; K = 128)]; n = 16, a = E4, b = Packed{F4})
+        @test program.argtypes == [Tile{E4, Tuple{128, 128}}, Tile{Packed{F4}, Tuple{64, 256}}, Tile{Float32, Tuple{128, 256}}]
+        mlir = generate_mlir(program)
+        @test count(r"aie\.buffer.*scratch\d_2.*memref<1x64x64xbf16>", mlir) == 8
+        @test count(r"aie\.buffer.*scratch\d_3.*memref<1x16x64xbf16>", mlir) == 8
+
+        @test_throws "whole bands" matmul_program(BFloat16, [stage(; M = 100)]; a = Packed{F4})
+        @test_throws "K a multiple of 16" matmul_program(BFloat16, [stage(; K = 136)]; a = MX{E4})
+        @test_throws "K a multiple of 64" matmul_program(BFloat16, [stage()]; n = 16, b = Packed{F4})
+        @test_throws "whole chunks" matmul_program(BFloat16, [stage(; K = 128)]; n = 8, b = MX{E4})
+        @test_throws "whole runs of 32" matmul_program(BFloat16, [stage(; M = 96, tilerows = 48)]; m = 48, a = E4)
+        @test_throws "32-bit words of A" matmul_program(BFloat16, [stage(; M = 66, tilerows = 64)]; a = E4)
+        @test_throws "that are or decode to" matmul_program(BFloat16, [stage()]; a = Int8)
+    end
+
+    @testset "arguments in bytes" begin
+        # Two blocks of 32 rows of a 40-row product, one argument: the second
+        # block starts 8 rows in, and its bytes are the tile's from the first on.
+        values = reshape(BFloat16.(1:40), 40, 1)
+        bytes = zeros(E4, 64, 64)
+        write_arguments!(bytes, values, 32, 32)
+        bits(x) = reinterpret(UInt16, x)
+        read(block, r) = reinterpret(UInt8, bytes[32 * block + (2r - 2) % 32 + 1, (2r - 2) ÷ 32 + 1]) |
+            UInt16(reinterpret(UInt8, bytes[32 * block + (2r - 1) % 32 + 1, (2r - 1) ÷ 32 + 1])) << 8
+        @test [read(0, r) for r in 1:32] == bits.(values[1:32, 1])
+        @test [read(1, r) for r in 1:32] == bits.(values[9:40, 1])
+        @test all(iszero, reinterpret(UInt8, bytes[:, 3:end]))
+    end
+end
+
 @testset "Int8 matmul designs" begin
     mlir = generate_mlir(matmul_program(Int8, 1024, 1024, 1024))
     @test count("aie.core", mlir) == 32
@@ -972,7 +1281,8 @@ end
         @test only(arguments) === bias
         op = MatMulOp(fused, c, W, x, arguments)
         gathered = IRON.Staged(0, host_array(T, M, k), M, M)
-        IRON.gather_arguments!(gathered, op)
+        layout, _ = launch_layout([op])
+        IRON.gather_arguments!(gathered, op, layout, only(layout.stages))
         expected = host_array(T, M, k)
         IRON.gather!(IRON.Staged(0, expected, M, M), 1, E.(1:M))
         @test gathered.padded.data == expected.data
@@ -1016,7 +1326,7 @@ end
     @test launch_layout([many]) !== nothing && launch_layout([soft]) !== nothing
     @test launch_layout([soft, many]) === nothing
     layout = first(launch_layout([soft]))
-    @test IRON.staged_core(BFloat16, [layout.stages; first(launch_layout([many])).stages]; layout.m, layout.k, layout.n).used > IRON.CORE_MEMORY
+    @test IRON.staged_core(BFloat16, BFloat16, [layout.stages; first(launch_layout([many])).stages]; layout.m, layout.k, layout.n).used > IRON.CORE_MEMORY
 end
 
 @testset "NNlib's functions fuse" begin

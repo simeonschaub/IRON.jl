@@ -570,16 +570,26 @@ end
 # Take the function's arguments for the coming tile of the product: they are the
 # first columns of the next object on A's FIFO, and are copied to `ev` so that the
 # object can be released for the tiles of A behind it.
+#
+# Where A is in lower precision its FIFO carries bytes, and the arguments are the
+# first bytes of the object: argument `q` is the `2 M` bytes from byte
+# `2 M (q - 1)` on, counted down the columns of the object, and 32 of them are 16
+# elements.
 @generated function load_arguments!(
-        f, a::FifoHandle{Name, Port, Tile{T, Tuple{M, K, 1}}},
+        f, a::FifoHandle{Name, Port, Tile{TA, Tuple{P, KA, 1}}},
         ev::Tile{T, Tuple{M, QQ, 1}}, ::Val{R},
-    ) where {Name, Port, T, M, K, QQ, R}
+    ) where {Name, Port, TA, P, KA, T, M, QQ, R}
     Q = f === Nothing ? 0 : nargs(f)
     Q == 0 && return Expr(:block, Expr(:meta, :inline), :(return nothing))
-    copies = [
-        :(vstore!(vload(Vec{16, $T}, et, $row, $q, 1), ev, $row, $q, 1))
-            for q in 1:Q for row in 1:16:R
-    ]
+    copies = map([(q, row) for q in 1:Q for row in 1:16:R]) do (q, row)
+        TA === T && return :(vstore!(vload(Vec{16, $T}, et, $row, $q, 1), ev, $row, $q, 1))
+        byte = sizeof(T) * (M * (q - 1) + row - 1)
+        (P % 32 == 0 && byte + 32 <= P * KA) || error(
+            "IRON: $Q arguments of $M rows do not fit a $P x $KA tile of $TA"
+        )
+        bytes = :(vload(Vec{32, $TA}, et, $(byte % P + 1), $(byte ÷ P + 1), 1))
+        :(vstore!(vreinterpret(Vec{16, $T}, $bytes), ev, $row, $q, 1))
+    end
     body = quote
         et = acquire!(a)
         $(copies...)
@@ -631,10 +641,21 @@ broadcasting over it or with `copy`, `NPUArray` or `Array`. `similar(p)` and
 `similar(p, T)` compute nothing: they allocate an `NPUArray` of the product's
 size, for the product or for a function of it with elements of `T`.
 """
-struct MatMul{S, T, TA <: NPUArray{T, 2}, TB <: NPUArray{T, 2}} <: AbstractMatrix{S}
+struct MatMul{S, T, TA <: MatrixOperand, TB <: MatrixOperand} <: AbstractMatrix{S}
     a::TA
     b::TB
-    function MatMul(a::NPUArray{T, 2}, b::NPUArray{T, 2}) where {T}
+    function MatMul(a::MatrixOperand, b::MatrixOperand)
+        T = operand_family(eltype(a))
+        operand_family(eltype(b)) === T || error(
+            "IRON: the NPU multiplies Int8 matrices with each other, and BFloat16 \
+            matrices and what decodes to them with each other; got $(eltype(a)) \
+            and $(eltype(b)). Convert one, for example by broadcasting `BFloat16` \
+            over the expression that produced it"
+        )
+        (is_grouped(eltype(a)) && a isa NPUArray || is_grouped(eltype(b)) && b isa NPUArray) && error(
+            "IRON: Packed codes and MX blocks are operands of a matrix product as a \
+            `QuantizedMatrix`, which stores them the way the cores read them"
+        )
         size(a, 2) == size(b, 1) || throw(
             DimensionMismatch(
                 "A has dimensions $(size(a)) but B has dimensions $(size(b))"
@@ -645,12 +666,6 @@ struct MatMul{S, T, TA <: NPUArray{T, 2}, TB <: NPUArray{T, 2}} <: AbstractMatri
 end
 
 const NPUMatrix{T} = NPUArray{T, 2}
-
-MatMul(a::NPUMatrix, b::NPUMatrix) = error(
-    "IRON: the NPU multiplies matrices of one element type, Int8 or BFloat16; got \
-    $(eltype(a)) and $(eltype(b)). Convert one, for example by broadcasting \
-    `BFloat16` over the expression that produced it"
-)
 
 Base.size(p::MatMul) = (size(p.a, 1), size(p.b, 2))
 
@@ -668,8 +683,8 @@ function Base.show(io::IO, ::MIME"text/plain", p::MatMul{S, T}) where {S, T}
     M, N = size(p)
     return print(
         io, M, "×", N, " MatMul{", S, "}: the product of a ", size(p.a, 1), "×",
-        size(p.a, 2), " and a ", size(p.b, 1), "×", size(p.b, 2), " NPUArray{", T,
-        "}, computed when it is materialized"
+        size(p.a, 2), " ", eltype(p.a), " and a ", size(p.b, 1), "×", size(p.b, 2), " ",
+        eltype(p.b), " matrix, computed when it is materialized"
     )
 end
 Base.show(io::IO, p::MatMul{S}) where {S} = print(io, "MatMul{", S, "}(", size(p.a), ", ", size(p.b), ")")
@@ -689,10 +704,15 @@ Base.collect(p::MatMul) = Array(p)
 """
     A * B -> NPUArray
 
-The product of two [`NPUArray`](@ref) matrices of the same element type, `Int8` or
-`BFloat16`, computed on the NPU in `acctype(eltype(A))`: `Int32` or `Float32`.
+The product of two matrices on the NPU, computed there in `acctype(eltype(A))`.
+Two `Int8` [`NPUArray`](@ref)s give `Int32`. Operands that are `BFloat16` or
+decode to it give `Float32`, in any combination: an `NPUArray` of `BFloat16` or of
+a microfloat stored one code per byte, and a [`QuantizedMatrix`](@ref) of packed
+codes or MX blocks.
 """
 Base.:*(a::NPUMatrix, b::NPUMatrix) = copy(MatMul(a, b))
+Base.:*(a::QuantizedMatrix, b::MatrixOperand) = copy(MatMul(a, b))
+Base.:*(a::NPUMatrix, b::QuantizedMatrix) = copy(MatMul(a, b))
 
 """
     mul!(C::NPUArray, A::NPUArray, B::NPUArray) -> C
@@ -701,7 +721,7 @@ Compute the matrix product `A * B` on the NPU and store it in `C`, whose element
 type is `acctype(eltype(A))`. The design is compiled the first time a product of
 these sizes is computed and reused after that.
 """
-function LinearAlgebra.mul!(c::NPUMatrix, a::NPUMatrix, b::NPUMatrix)
+function LinearAlgebra.mul!(c::NPUMatrix, a::MatrixOperand, b::MatrixOperand)
     return fused_matmul!(c, nothing, MatMul(a, b), NPUArray[])
 end
 
@@ -713,7 +733,7 @@ end
 What [`@fuse`](@ref) turns `a * b` into inside a broadcast expression: the
 [`MatMul`](@ref) of two [`NPUArray`](@ref) matrices, and `a * b` for anything else.
 """
-lazy_product(a::NPUMatrix, b::NPUMatrix) = MatMul(a, b)
+lazy_product(a::MatrixOperand, b::MatrixOperand) = MatMul(a, b)
 lazy_product(a, b) = a * b
 
 # Whether `head` is a dotted operator (`.+`) or a dotted assignment (`.=`, `.+=`).
@@ -1177,7 +1197,7 @@ end
 fuse_node(x::Type, product::Ref, arguments::Vector{Any}) = Literal{x}
 function fuse_node(x::Number, product::Ref, arguments::Vector{Any})
     isbits(x) || error("IRON: cannot fuse the number $x of type $(typeof(x))")
-    values = runtime_arguments(eltype(product[].a), x)
+    values = runtime_arguments(operand_family(eltype(product[].a)), x)
     values === nothing && return Literal{x}
     i = length(arguments) + 1
     append!(arguments, values)
@@ -1227,7 +1247,7 @@ function fuse(bc::Broadcast.Broadcasted)
     arguments = Any[]
     tree = fuse_node(bc, product, arguments)
     M = size(product[], 1)
-    T = eltype(product[].a)
+    T = operand_family(eltype(product[].a))
     E = argument_eltype(T)
     for x in arguments
         x isa NPUArray || continue

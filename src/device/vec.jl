@@ -27,8 +27,9 @@ lowers `vector.fma` only for f32 at 16 lanes and bf16 at 16 or 32, matching AIE2
 512-bit vector registers; a `vector<8xf32>` matches no pattern and aiecc stops with
 `failed to legalize operation 'vector.fma'`.
 
-Any element type [`mlir_eltype`](@ref) knows is allowed, `BFloat16` and the FP8
-formats included.
+Any element type [`mlir_eltype`](@ref) knows is allowed, `BFloat16` and the
+microfloat formats included. A vector of microfloats is its codes, one per byte,
+and the only thing to do with it is to convert it to `BFloat16`.
 """
 struct Vec{N, T}
     # Never read, and no `Vec` is ever built. The field is here so that `Vec` is not
@@ -105,12 +106,21 @@ Splat scalar `x` across every lane, as one `vector.broadcast`.
     vconvert(Vec{N,T}, v) -> Vec{N,T}
 
 Convert `v` lane-wise to element type `T`, as one `arith.extf`/`truncf` over
-vectors.
+vectors, or an integer extension or truncation.
 
 Widening bf16 to f32 is the case that matters: it is what makes an f32
 `vector.fma` legal, and the only way to a float multiply on this hardware.
+
+A vector of a microfloat type (see [`microfloat_format`](@ref)) converts to
+`BFloat16`, and only to that, by being decoded with integer operations on 16-bit
+lanes. Those compile at 32 lanes only, so the conversion is from a `Vec{32,T}` to
+a `Vec{32,BFloat16}`. Nothing converts to a microfloat.
 """
-@intrinsic vconvert(::Type{Vec{N, T}}, v::Vec{N, S})::Vec{N, T} where {N, T, S}
+@inline vconvert(::Type{Vec{N, T}}, v::Vec{N, S}) where {N, T, S} =
+    convert_lanes(microfloat_format(S), Vec{N, T}, v)
+
+# One conversion op over vectors: what `vconvert` is for all but microfloat lanes.
+@intrinsic vcast(::Type{Vec{N, T}}, v::Vec{N, S})::Vec{N, T} where {N, T, S}
 
 """
     vsrs(Vec{N,T}, v, shift) -> Vec{N,T}
@@ -154,7 +164,9 @@ take the window.
 """
 @intrinsic vwindow(a::Vec{N, T}, b::Vec{N, T}, r::Int)::Vec{N, T} where {N, T}
 
-for op in (:vand, :vor, :vxor, :vshl, :vlshr)
+# `&`, `|`, `xor` and `<<` on integer vectors. The vector unit has them for some
+# lane widths and counts only, and has no right shift; see `INTEGER_VECTORS`.
+for op in (:vand, :vor, :vxor, :vshl)
     @eval @intrinsic $op(a::Vec{N, T}, b::Vec{N, T})::Vec{N, T} where {N, T <: Integer}
 end
 
@@ -162,7 +174,13 @@ end
     vlt(a, b) -> Vec{N,Bool}
     veq(a, b) -> Vec{N,Bool}
 
-Lane-wise `a < b` and `a == b`, as a mask for [`vselect`](@ref).
+Lane-wise `a < b` and `a == b`, as a mask for [`vselect`](@ref). Integer lanes
+compare at 32 or 64 lanes of 16 bits and 16 of 32 for `vlt`, and at 16 to 64 lanes
+of 16 bits and 16 or 32 lanes of 32 bits for `veq`; there is no comparison of
+8-bit lanes, only their `max` and `min`.
+
+Of floats, 16 or 32 lanes of `BFloat16` compare, and as sign and magnitude rather
+than as numbers: negative zero is less than zero and not equal to it.
 """
 function vlt end
 for op in (:vlt, :veq)
@@ -172,7 +190,8 @@ end
 """
     vselect(mask, a, b) -> Vec
 
-Lane-wise `mask ? a : b`.
+Lane-wise `mask ? a : b`, for integer and `BFloat16` lanes. `Float32` lanes are
+selected as their bits (see [`vreinterpret`](@ref)).
 """
 @intrinsic vselect(mask::Vec{N, Bool}, a::Vec{N, T}, b::Vec{N, T})::Vec{N, T} where {N, T}
 
@@ -236,7 +255,6 @@ Base.:&(a::Vec{N, T}, b::Vec{N, T}) where {N, T} = vand(a, b)
 Base.:|(a::Vec{N, T}, b::Vec{N, T}) where {N, T} = vor(a, b)
 Base.xor(a::Vec{N, T}, b::Vec{N, T}) where {N, T} = vxor(a, b)
 Base.:<<(a::Vec{N, T}, n::Integer) where {N, T} = vshl(a, Vec{N, T}(n))
-Base.:>>>(a::Vec{N, T}, n::Integer) where {N, T} = vlshr(a, Vec{N, T}(n))
 Base.min(a::Vec{N, T}, b::Vec{N, T}) where {N, T} = vmin(a, b)
 Base.muladd(a::Vec{N, T}, b::Vec{N, T}, c::Vec{N, T}) where {N, T} = vfma(a, b, c)
 Base.fma(a::Vec{N, T}, b::Vec{N, T}, c::Vec{N, T}) where {N, T} = vfma(a, b, c)
@@ -261,7 +279,7 @@ Vec{N, T}(x::Number) where {N, T} = vbroadcast(Vec{N, T}, convert(T, x))
 
 Convert `v` lane-wise to `T`.
 """
-Vec{N, T}(v::Vec{N, S}) where {N, T, S} = vconvert(Vec{N, T}, v)
+@inline Vec{N, T}(v::Vec{N, S}) where {N, T, S} = vconvert(Vec{N, T}, v)
 
 # Operands of different element types, or a vector and a number, are brought to
 # their common element type first, as scalars are: a number is splatted and a

@@ -13,13 +13,14 @@ same in every row (see [`runtime_arguments`](@ref)).
 struct MatMulOp
     fused::Union{Nothing, Fused}
     c::NPUArray
-    a::NPUArray
-    b::NPUArray
+    a::MatrixOperand
+    b::MatrixOperand
     arguments::Vector{Any}
 end
 
 Base.size(op::MatMulOp) = (size(op.a, 1), size(op.a, 2), size(op.b, 2))
-operand_type(op::MatMulOp) = eltype(op.a)
+# The element type the product is multiplied in.
+operand_type(op::MatMulOp) = operand_family(eltype(op.a))
 
 # --- layout -----------------------------------------------------------------------
 
@@ -44,17 +45,21 @@ function row_layout(M::Integer, tilerows)
 end
 
 # The same for the columns: `rows` rows of cores each take `n` columns at a time.
-# A band of A is resent for every `rows * n` columns of B, at most 256 times.
-function column_layout(N::Integer, choices)
+# A band of A is resent for every `rows * n` columns of B, at most 256 times. With
+# `whole`, the columns cannot be padded: a B that is stored in chunks is used as
+# it is.
+function column_layout(N::Integer, choices; whole::Bool = false)
     candidates = [
         begin
             padded = cld(N, rows * n) * rows * n
             (padded ÷ rows, padded, -n) => (n, rows, padded)
         end for n in choices, rows in 1:4 if cld(N, rows * n) <= 256
     ]
+    whole && filter!(((cost, (n, rows, padded)),) -> padded == N, candidates)
     isempty(candidates) && error(
-        "IRON: a product can have at most $(256 * 4 * last(choices)) columns, got $N; \
-        multiply in several parts"
+        whole ? "IRON: no tiles of whole chunks divide the $N columns this product's B is stored with" :
+            "IRON: a product can have at most $(256 * 4 * last(choices)) columns, got $N; \
+            multiply in several parts"
     )
     # Columns that need no padding are worth more than the last row of cores: a
     # padded matrix is copied on every launch.
@@ -104,6 +109,9 @@ struct MatMulLayout
     n::Int
     rows::Int
     stages::Vector{MatMulStage}
+    # The element types the operands A and B are stored in.
+    a::Type
+    b::Type
 end
 
 # An array of the launch that the design does not read or write where it is: the
@@ -162,7 +170,7 @@ function launch_arrays(ops::AbstractVector{MatMulOp})
         push!(arrays, x)
         return length(arrays)
     end
-    uses = [(position(op.a), position(op.b), position(op.c)) for op in ops]
+    uses = [(position(storage(op.a)), position(storage(op.b)), position(op.c)) for op in ops]
     return arrays, uses
 end
 
@@ -173,6 +181,10 @@ end
 function launch_layout(ops::AbstractVector{MatMulOp})
     T = operand_type(first(ops))
     all(op -> operand_type(op) === T, ops) || return nothing
+    # The products of a launch share its FIFOs, and so what their operands are
+    # stored as.
+    TA, TB = eltype(first(ops).a), eltype(first(ops).b)
+    all(op -> eltype(op.a) === TA && eltype(op.b) === TB, ops) || return nothing
     N = size(first(ops))[3]
     all(op -> size(op)[3] == N, ops) || return nothing
     staged = is_staged(ops)
@@ -180,13 +192,23 @@ function launch_layout(ops::AbstractVector{MatMulOp})
     # The staged design keeps a tile of the product next to the one it sends.
     (T === Int8 && staged) && (choices = (m = 16:16:64, k = choices.k, n = choices.n))
     S = acctype(T)
-    columns = column_layout(N, choices.n)
+    # A B in chunks is used as it is stored: its tiles are whole chunks, and what
+    # it is padded to are the columns of the product.
+    columns = if is_grouped(TB)
+        stored = stored_size(TB, size(first(ops).b))[2]
+        all(op -> stored_size(TB, size(op.b))[2] == stored, ops) || return nothing
+        column_layout(stored, filter(n -> n % chunk_columns(TB, BAND_ROWS) == 0, choices.n); whole = true)
+    else
+        column_layout(N, choices.n)
+    end
     # A function of columns that do not fit a tile is computed in a pass of its
     # own, which sends its blocks in the operands' element type.
     tall(op) = reduces_columns(op.fused) && size(op)[1] > last(choices.m)
     OC = any(op -> eltype(op.c) === T || tall(op), ops) ? T : S
     # Results of `Int8` products go through the result FIFOs in one element type.
     (T === Int8 && !all(op -> eltype(op.c) === eltype(first(ops).c), ops)) && return nothing
+    # A tile that is decoded is whole runs of 32 codes down its columns.
+    heights = is_decoded(TA) ? filter(m -> m % UNIT_LANES == 0, choices.m) : choices.m
     # A result of the accumulation type that shares the FIFOs with narrower ones
     # takes two of their elements each, so half as many rows fit a tile.
     limits = map(ops) do op
@@ -215,51 +237,90 @@ function launch_layout(ops::AbstractVector{MatMulOp})
         # blocks, one after the other.
         tall(op) && return row_layout(M, limit:limit)
         reduces_columns(op.fused) && return (bands = 1, cols = 1, tilerows = cld(M, 16) * 16)
-        row_layout(M, filter(<=(limit), choices.m))
+        is_grouped(TA) || return row_layout(M, filter(<=(limit), heights))
+        # An A in chunks is bands of `BAND_ROWS` rows, one per block. A single band
+        # is computed as far as it has rows.
+        bands = cld(M, BAND_ROWS)
+        passes = cld(bands, 8)
+        used = bands == 1 ? cld(M, 16) * 16 : BAND_ROWS
+        used <= limit || return nothing
+        (bands = passes, cols = cld(bands, passes), tilerows = used)
     end
+    any(isnothing, rowlayouts) && return nothing
     m = maximum(zip(ops, rowlayouts)) do (op, l)
         l.tilerows * sizeof(eltype(op.c)) ÷ sizeof(OC)
     end
     # Such a result is stored two elements of the tile at a time, in vectors of
     # 32, which a column of the tile must be a whole number of.
-    any(op -> eltype(op.c) !== OC, ops) && (m = cld(m, 32) * 32)
-    inner = staged ? inner_layouts(T, [size(op)[2] for op in ops]) :
+    (any(op -> eltype(op.c) !== OC, ops) || is_decoded(TA)) && (m = cld(m, 32) * 32)
+    is_grouped(TA) && (m = BAND_ROWS)
+    plain = staged ? inner_layouts(T, [size(op)[2] for op in ops]) :
         [inner_layout(T, size(op)[2]) for op in ops]
+    # The length along K the design is given. Operands in chunks are used as they
+    # are stored, and the other one is padded to that; a run of bytes starts on a
+    # 32-bit word.
+    inner = map(ops, plain) do op, i
+        is_grouped(TB) && return (k = BAND_ROWS, K = stored_size(TB, size(op.b))[1])
+        is_grouped(TA) && return (k = BAND_ROWS, K = stored_size(TA, size(op.a))[2])
+        (is_decoded(TA) || is_decoded(TB)) ? (k = i.k, K = cld(i.K, 4) * 4) : i
+    end
     k = first(inner).k
     all(i -> i.k == k, inner) || return nothing
+    for (op, i) in zip(ops, inner)
+        (is_grouped(TA) && is_grouped(TB) && stored_size(TA, size(op.a))[2] != i.K) && error(
+            "IRON: a product of two matrices in chunks needs the size they share to \
+            be a multiple of $BAND_ROWS; got $(size(op)[2])"
+        )
+    end
 
     _, uses = launch_arrays(ops)
     stages = MatMulStage[]
     padded = []
+    # A B in chunks is used as it is stored, whatever the sizes.
+    padded_b(K, N) = (is_grouped(TB) || (K.K == K.given && columns.N == N)) ? nothing : (K.K, columns.N)
+    # Where a block of rows may start in A's buffer: on a 32-bit word.
+    aligned(rows) = rows % (4 ÷ gcd(4, sizeof(TA))) == 0
     for (op, l, i, (ia, ib, ic)) in zip(ops, rowlayouts, inner, uses)
         M, K, _ = size(op)
         O = eltype(op.c)
         mc = m * sizeof(OC) ÷ sizeof(O)
-        # Whole tiles of the design, in blocks that may overlap, let A and the
-        # result be used where they are, on fewer columns of the array if need be.
-        inplace = T === BFloat16 && mc == m && M >= m && iseven(M - m)
-        if inplace
-            blocks = cld(M, m)
-            bands = cld(blocks, 8)
-            l = (bands = bands, cols = cld(blocks, bands), tilerows = m)
-        end
-        blocks = l.bands * l.cols
-        inplace = inplace || (blocks * m == M && l.tilerows == m)
-        rows = inplace ? M : blocks * m
-        direct_a = i.K == K && inplace
-        direct_b = i.K == K && columns.N == N
-        direct_c = columns.N == N && (mc == m ? inplace : blocks * mc == M && l.tilerows == mc)
-        push!(
-            padded, (
-                a = direct_a ? nothing : (rows, i.K), b = direct_b ? nothing : (i.K, columns.N),
-                c = direct_c ? nothing : (rows * mc ÷ m, columns.N),
-                # Where the product is kept for a pass over its columns.
-                intermediate = tall(op) ? (rows * mc ÷ m, columns.N) : nothing,
-                # How the rows of a padded A or result are laid out: in blocks of
-                # `blockrows` rows of the array, `m` (or `mc`) rows apart.
-                blockrows = inplace ? M : l.tilerows, mc = mc,
+        if is_grouped(TA)
+            rows = stored_size(TA, size(op.a))[1]
+            direct_c = columns.N == N && mc == m && rows == M
+            push!(
+                padded, (
+                    a = nothing, b = padded_b((K = i.K, given = K), N),
+                    c = direct_c ? nothing : (rows * mc ÷ m, columns.N),
+                    intermediate = nothing, blockrows = M, mc = mc,
+                )
             )
-        )
+        else
+            # Whole tiles of the design, in blocks that may overlap, let A and the
+            # result be used where they are, on fewer columns of the array if need
+            # be.
+            inplace = T === BFloat16 && mc == m && M >= m && aligned(M - m)
+            if inplace
+                blocks = cld(M, m)
+                bands = cld(blocks, 8)
+                l = (bands = bands, cols = cld(blocks, bands), tilerows = m)
+            end
+            blocks = l.bands * l.cols
+            inplace = inplace || (blocks * m == M && l.tilerows == m)
+            rows = inplace ? M : blocks * m
+            direct_a = i.K == K && inplace
+            direct_c = columns.N == N && (mc == m ? inplace : blocks * mc == M && l.tilerows == mc)
+            push!(
+                padded, (
+                    a = direct_a ? nothing : (rows, i.K), b = padded_b((K = i.K, given = K), N),
+                    c = direct_c ? nothing : (rows * mc ÷ m, columns.N),
+                    # Where the product is kept for a pass over its columns.
+                    intermediate = tall(op) ? (rows * mc ÷ m, columns.N) : nothing,
+                    # How the rows of a padded A or result are laid out: in blocks of
+                    # `blockrows` rows of the array, `m` (or `mc`) rows apart.
+                    blockrows = inplace ? M : l.tilerows, mc = mc,
+                )
+            )
+        end
         fused, pass = op.fused, nothing
         if tall(op)
             (T === BFloat16 && O === S) || error(
@@ -267,6 +328,15 @@ function launch_layout(ops::AbstractVector{MatMulOp})
                 `sum` and `maximum` with `dims = 1`) with more than \
                 $(last(choices.m)) rows is computed for products of BFloat16 \
                 matrices and stored as $S; this one is a product of $T stored as $O"
+            )
+            # The pass sends the product through B's FIFO, and its result leaves
+            # a tile half as high as a band of an A in chunks.
+            (!is_grouped(TA) && TB === T) || error(
+                "IRON: a function of columns of more than $(last(choices.m)) rows is \
+                computed for a B stored as $T and an A stored as $T or a microfloat \
+                per byte: its pass uses B's FIFO, and its result takes tiles of \
+                $(last(choices.m) ÷ 2) rows, half a band of an A in chunks; these \
+                operands are $TA and $TB"
             )
             fused, reducing = split_columns(op.fused)
             pass = column_pass(reducing, M, rows * mc ÷ m, columns, l.cols; out = ic)
@@ -306,10 +376,10 @@ function launch_layout(ops::AbstractVector{MatMulOp})
     # most. One product that does not fit is an error when its design is made.
     if staged && length(ops) > 1
         Q = maximum(op -> length(op.arguments), ops)
-        Q <= max_arguments(T, k) || return nothing
-        staged_core(T, stages; m, k, columns.n).used <= CORE_MEMORY || return nothing
+        Q <= max_arguments(TA, m, k) || return nothing
+        staged_core(TA, TB, stages; m, k, columns.n).used <= CORE_MEMORY || return nothing
     end
-    return MatMulLayout(m, k, columns.n, columns.rows, stages), padded
+    return MatMulLayout(m, k, columns.n, columns.rows, stages, TA, TB), padded
 end
 
 # The pass that computes `fused` of the columns of a product of `M` rows, stored
@@ -387,8 +457,8 @@ function launch_key(ops::AbstractVector{MatMulOp})
     _, uses = launch_arrays(ops)
     return [
         (
-            op.fused, fused_world(op.fused, eltype(op.a)), eltype(op.a), eltype(op.c),
-            size(op), use, length(op.arguments),
+            op.fused, fused_world(op.fused, operand_type(op)), eltype(op.a), eltype(op.b),
+            eltype(op.c), size(op), use, length(op.arguments),
         ) for (op, use) in zip(ops, uses)
     ]
 end
@@ -442,6 +512,7 @@ function make_plan(ops::AbstractVector{MatMulOp})
     found === nothing && error("IRON: these $(length(ops)) products cannot share a launch")
     layout, padded = found
     T = operand_type(first(ops))
+    TA, TB = layout.a, layout.b
     arrays, uses = launch_arrays(ops)
     # The launch's buffers: the arrays used directly keep their positions, and
     # every stand-in takes the place of its array or is added at the end.
@@ -454,13 +525,13 @@ function make_plan(ops::AbstractVector{MatMulOp})
     # products kept for a pass over their columns.
     kept = extra + count(op -> !isempty(op.arguments), ops)
     # A stand-in for an operand is zero where the operand has no element.
-    zeroed(dims) = fill!(NPUArray{T}(undef, dims), zero(T))
+    zeroed(X, dims) = fill!(NPUArray{X}(undef, dims), zero(X))
     for (op, stage, p, (ia, ib, ic)) in zip(ops, layout.stages, padded, uses)
         if p.a !== nothing
-            push!(inputs, Staged(ia, zeroed(p.a), p.blockrows, layout.m))
+            push!(inputs, Staged(ia, zeroed(TA, p.a), p.blockrows, layout.m))
         end
         if p.b !== nothing
-            push!(inputs, Staged(ib, zeroed(p.b), size(op.b, 1), size(op.b, 1)))
+            push!(inputs, Staged(ib, zeroed(TB, p.b), size(op.b, 1), size(op.b, 1)))
         end
         if p.c !== nothing
             push!(outputs, Staged(ic, NPUArray{eltype(op.c)}(undef, p.c), p.blockrows, p.mc))
@@ -469,8 +540,14 @@ function make_plan(ops::AbstractVector{MatMulOp})
         if isempty(op.arguments)
             push!(arguments, nothing)
         else
-            # Laid out like a padded A, whether A itself is padded or not.
-            gathered = zeroed((stage.M, layout.k))
+            # Laid out like a padded A, whether A itself is padded or not. Where A
+            # is decoded, they are bytes: a tile of A for every block of rows.
+            gathered = is_decoded(TA) ? zeroed(
+                    TA, (
+                        stage.bands * stage.cols * chunk_rows(TA, layout.m),
+                        layout.k ÷ chunk_columns(TA, layout.m),
+                    ),
+                ) : zeroed(T, (stage.M, layout.k))
             push!(arguments, Staged(0, gathered, p.blockrows, layout.m))
             e = (extra += 1)
         end
@@ -487,7 +564,7 @@ function make_plan(ops::AbstractVector{MatMulOp})
         )
     end
     program = if is_staged(ops)
-        matmul_program(T, stages; layout.m, layout.k, layout.n, layout.rows)
+        matmul_program(T, stages; layout.m, layout.k, layout.n, layout.rows, a = TA, b = TB)
     else
         s = only(stages)
         matmul_program(
@@ -495,10 +572,35 @@ function make_plan(ops::AbstractVector{MatMulOp})
             layout.m, layout.k, layout.n, layout.rows, s.cols,
         )
     end
+    workdir = mktempdir()
+    compiled = try
+        compile(program; workdir)
+    catch
+        short = stack_shortfall(joinpath(workdir, "aiecc.log"))
+        short === nothing && rethrow()
+        error(
+            "IRON: the cores need $(short.needed) bytes of stack for the functions \
+            fused into this launch, and its tiles of $(layout.m) x $(layout.k) of $TA, \
+            $(layout.k) x $(layout.n) of $TB and $(layout.m) x $(layout.n) leave \
+            $(short.given) of a core's $CORE_MEMORY bytes"
+        )
+    end
     return MatMulPlan(
-        MatMulLayout(layout.m, layout.k, layout.n, layout.rows, stages), compile(program),
+        MatMulLayout(layout.m, layout.k, layout.n, layout.rows, stages, TA, TB), compiled,
         inputs, intermediates, arguments, outputs, ReentrantLock(),
     )
+end
+
+# What `aiecc` wrote to `log` about a core whose stack is too small: the stack it
+# was given and the one it needs, or `nothing`.
+function stack_shortfall(log::AbstractString)
+    isfile(log) || return nothing
+    for line in eachline(log)
+        found = match(r"stack_size = (\d+) is insufficient: this core needs (\d+) bytes", line)
+        found === nothing && continue
+        return (given = parse(Int, found.captures[1]), needed = parse(Int, found.captures[2]))
+    end
+    return nothing
 end
 
 # Copy the rows of `x` to (or, with `back`, from) `padded`, where block `i` of
@@ -546,17 +648,46 @@ function pack_arguments!(bytes::AbstractMatrix{Int8}, rows::AbstractVector{Int32
     return bytes
 end
 
-# Gather the vector arguments of the function of `op`, each a vector, a matrix of
-# one column or a number for every row, into `gathered`.
-function gather_arguments!(gathered::Staged, op::MatMulOp)
-    for (q, x) in enumerate(op.arguments)
-        if x isa Number
-            gather!(gathered, q, fill(x, size(op.c, 1)))
-        else
-            _bo_sync_from_device(x.bo)
-            gather!(gathered, q, vec(x.data))
+# Write the vector arguments in `values`, one per column and laid out like A, into
+# `bytes`, the buffer of a design whose A is stored in bytes: every block of `m`
+# rows has a tile of `extent` rows there, and in it argument `q` is the `2 m` bytes
+# from byte `2 m (q - 1)` on, counted down the tile's columns.
+function write_arguments!(
+        bytes::Matrix{TA}, values::Matrix{T}, m::Integer, extent::Integer,
+    ) where {TA, T}
+    M, Q = size(values)
+    for block in 0:(size(bytes, 1) ÷ extent - 1)
+        first = min(block * m, M - m)
+        for q in 1:Q, r in 1:m
+            bits = reinterpret(UInt16, values[first + r, q])
+            at = sizeof(T) * (m * (q - 1) + r - 1)
+            for half in 0:1
+                byte = (bits >> (8 * half)) % UInt8
+                bytes[block * extent + (at + half) % extent + 1, (at + half) ÷ extent + 1] = reinterpret(TA, byte)
+            end
         end
     end
+    return nothing
+end
+
+# Gather the vector arguments of the function of `op`, each a vector, a matrix of
+# one column or a number for every row, into `gathered`, for the product `stage`
+# of a design laid out as `layout`. Where A is decoded, they go into its tiles as
+# bytes (see `write_arguments!`).
+function gather_arguments!(gathered::Staged, op::MatMulOp, layout::MatMulLayout, stage::MatMulStage)
+    decoded = is_decoded(layout.a)
+    values = decoded ? zeros(operand_type(op), stage.M, length(op.arguments)) : nothing
+    for (q, x) in enumerate(op.arguments)
+        column = if x isa Number
+            fill(x, size(op.c, 1))
+        else
+            _bo_sync_from_device(x.bo)
+            vec(x.data)
+        end
+        decoded ? copy_blocks!(view(values, :, q), column, gathered, false) :
+            gather!(gathered, q, column)
+    end
+    decoded && write_arguments!(gathered.padded.data, values, layout.m, chunk_rows(layout.a, layout.m))
     _bo_sync_to_device(gathered.padded.bo)
     return nothing
 end
@@ -582,8 +713,8 @@ end
 # stores all of its own.
 function define_results!(ops::AbstractVector{MatMulOp})
     for op in ops
-        check_defined(op.a)
-        check_defined(op.b)
+        check_defined(storage(op.a))
+        check_defined(storage(op.b))
         foreach(x -> x isa NPUArray && check_defined(x), op.arguments)
         op.c.undefined = nothing
     end
@@ -601,9 +732,9 @@ function launch!(plan::MatMulPlan, ops::AbstractVector{MatMulOp})
     for s in plan.outputs
         buffers[s.index] = s.padded
     end
-    for (op, gathered) in zip(ops, plan.arguments)
+    for (op, stage, gathered) in zip(ops, plan.layout.stages, plan.arguments)
         gathered === nothing && continue
-        gather_arguments!(gathered, op)
+        gather_arguments!(gathered, op, plan.layout, stage)
         push!(buffers, gathered.padded)
     end
     append!(buffers, plan.intermediates)
