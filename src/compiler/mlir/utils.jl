@@ -10,10 +10,6 @@
 # them, but they are registered, so they are verified and their attributes and types are
 # parsed by the dialects themselves.
 
-# MLIR-AIE 1.5 pins a commit of ROCm's llvm-project that calls itself 24.0.0-dev, and its
-# library doesn't export `LLVMGetVersion` to ask.
-const AIE_LLVM_VERSION = v"24.0.0"
-
 # The bindings of the library's C API, generated from mlir_aie_jll's headers by MLIR.jl's
 # generator (`bindings/make-api.jl --include-dir <include> --extra-headers aie-c`).
 module AIEBindings
@@ -21,9 +17,9 @@ module AIEBindings
     MLIR.@bindings joinpath(@__DIR__, "libMLIR_aie.jl")
 end
 
-register_library() = MLIR.register_library!(
-    :aie, mlir_aie_jll.libmlir_aie_c_path; version = AIE_LLVM_VERSION, api = AIEBindings
-)
+# The version of MLIR is that of the LLVM that MLIR-AIE pins, which the library reports.
+register_library() =
+    MLIR.register_library!(:aie, mlir_aie_jll.libmlir_aie_c_path; api = AIEBindings)
 
 """
     library() -> MLIR.Library
@@ -31,8 +27,6 @@ register_library() = MLIR.register_library!(
 MLIR-AIE's MLIR library, which IRON's contexts use.
 """
 library() = MLIR.Library(:aie)
-
-const AIE_DIALECTS = (:aie, :aiex, :aievec)
 
 """
     context() -> IR.Context
@@ -46,11 +40,10 @@ function context()
     return MLIR.library!(lib) do
         registry = IR.DialectRegistry()
         API.mlirRegisterAllDialects(registry)
-        for dialect in AIE_DIALECTS
-            push!(registry, IR.DialectHandle(dialect; library = lib))
-        end
         API.mlirRegisterAllPasses()
         ctx = IR.Context(registry; library = lib)
+        # the dialects of MLIR-AIE: `aie`, `aiex`, `aievec`, ...
+        API.call(:aieRegisterAllDialects, ctx)
         for dialect in ("func", "scf", "arith", "memref", "vector", "aie", "aiex", "aievec")
             IR.get_or_load_dialect!(dialect; context = ctx)
         end

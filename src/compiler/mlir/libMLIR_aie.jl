@@ -14867,6 +14867,15 @@ function aieTypeIsBlockFloatType(type)
 end
 
 """
+    aieBlockFloatTypeGetFromName(ctx, blockType)
+
+The block float type of the given block type name, e.g. "v8bfp16ebs8".
+"""
+function aieBlockFloatTypeGetFromName(ctx, blockType)
+    @ccall mlir_c.aieBlockFloatTypeGetFromName(ctx::MlirContext, blockType::MlirStringRef)::MlirType
+end
+
+"""
     aieTypeGetSizeInBits(type)
 
 Size of `type` in bits under the default data layout, or 0 for a type that does not describe one. A dialect type answers through its DataLayoutTypeInterface, so a block floating-point type reports the bits one block occupies rather than the bits of one value.
@@ -15174,10 +15183,6 @@ Whether one DMA buffer descriptor of tile (col, row) on `device` holds the patte
 """
 function aieDmaBdFits(device, col, row, elementType, offset, sizes, strides, len)
     @ccall mlir_c.aieDmaBdFits(device::UInt32, col::Cint, row::Cint, elementType::MlirType, offset::Int64, sizes::Ptr{Int64}, strides::Ptr{Int64}, len::Int64)::Bool
-end
-
-function aieTargetModelGetMaxChannelNumForAdjacentTile(targetModel, col, row)
-    @ccall mlir_c.aieTargetModelGetMaxChannelNumForAdjacentTile(targetModel::AieTargetModel, col::Cint, row::Cint)::UInt32
 end
 
 function aieTargetModelGetNumDestSwitchboxConnections(targetModel, col, row, bundle)
