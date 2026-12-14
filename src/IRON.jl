@@ -106,6 +106,11 @@ include("linalg/fusion.jl")
 include("linalg/design.jl")
 include("linalg/plan.jl")
 
+include("nn/conv.jl")
+include("nn/kernels.jl")
+include("nn/design.jl")
+include("nn/plan.jl")
+
 export Tile, Vec, Mat
 export vload, vstore!, vbroadcast, vconvert, vmatmul, vtranspose, vwindow
 export vlt, veq, vselect, vreinterpret, vsrs

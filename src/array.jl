@@ -109,6 +109,21 @@ Base.similar(a::NPUArray, ::Type{S}) where {S} = NPUArray{S}(undef, size(a))
 Base.similar(a::NPUArray, ::Type{S}, dims::Dims) where {S} = NPUArray{S}(undef, dims)
 Base.similar(::Type{<:NPUArray{T}}, dims::Dims) where {T} = NPUArray{T}(undef, dims)
 
+"""
+    reshape(a::NPUArray, dims) -> NPUArray
+
+An `NPUArray` of the same buffer with the dimensions `dims`, as `reshape` of an
+`Array` shares its memory: writing either writes both. Nothing is computed or
+moved, so a reshape inside a [`@fuse`](@ref) expression does not run what the
+expression has collected.
+"""
+function Base.reshape(a::NPUArray{T}, dims::Dims{N}) where {T, N}
+    prod(dims) == length(a) || throw(
+        DimensionMismatch("an array of size $(size(a)) cannot be reshaped to $dims")
+    )
+    return NPUArray{T, N}(a.bo, reshape(a.data, dims))
+end
+
 # --- host <-> device transfer ------------------------------------------------
 
 """

@@ -1443,4 +1443,5 @@ end
 
     include("dataflow.jl")
     include("linalg.jl")
+    include("conv.jl")
 end

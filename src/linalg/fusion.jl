@@ -749,7 +749,12 @@ is_broadcast(ex) = (Meta.isexpr(ex, :., 2) && Meta.isexpr(ex.args[2], :tuple)) |
 # Whether `ex` is a product, or a broadcast expression with a product among its
 # operands: what a function of whole columns can be fused with.
 is_product(ex) = Meta.isexpr(ex, :call, 3) && ex.args[1] === :*
-has_product(ex) = is_product(ex) ||
+# Whether `ex` is a call of a function named `conv`, of this module or any other.
+is_conv(ex) = Meta.isexpr(ex, :call) && (
+    ex.args[1] === :conv ||
+        (Meta.isexpr(ex.args[1], :., 2) && ex.args[1].args[2] === QuoteNode(:conv))
+)
+has_product(ex) = is_product(ex) || is_conv(ex) ||
     (is_broadcast(ex) && any(has_product, Meta.isexpr(ex, :.) ? ex.args[2].args : ex.args[2:end]))
 
 # Whether `ex` is a call of a function, not of an operator, with such an argument.
@@ -764,6 +769,10 @@ function fuse_products(ex, operand::Bool)
     recurse(into) = arg -> fuse_products(arg, into)
     if operand && is_product(ex)
         return Expr(:call, lazy_product, map(recurse(false), ex.args[2:3])...)
+    elseif operand && is_conv(ex)
+        parameters = filter(arg -> Meta.isexpr(arg, :parameters), ex.args[2:end])
+        args = filter(arg -> !Meta.isexpr(arg, :parameters), ex.args)
+        return Expr(:call, lazy_call, map(recurse(false), parameters)..., map(recurse(false), args)...)
     elseif is_fusable_call(ex)
         # f(A * B .+ c): the argument is passed on as it is written if `f` can be
         # fused with it, and what `f` then gives is computed here unless this is
@@ -1040,20 +1049,21 @@ end
 # --- expressions not yet computed -----------------------------------------------------
 
 """
-    Unevaluated{T} <: AbstractMatrix{T}
+    Unevaluated{T,N} <: AbstractArray{T,N}
 
-A broadcast expression over a matrix product, not yet computed: what
-[`@fuse`](@ref) passes to a function that can be fused with it, such as
-NNlib's `softmax` (see [`column_softmax`](@ref)), and what such a function returns. `copy` computes it, and so
-does storing it with `.=`.
+A broadcast expression over a matrix product (`N = 2`) or over a convolution
+(`N = 4`), not yet computed: what [`@fuse`](@ref) passes to a function that can be
+fused with it, such as NNlib's `softmax` (see [`column_softmax`](@ref)) or
+`maxpool`, and what such a function returns. `copy` computes it, and so does
+storing it with `.=`.
 """
-struct Unevaluated{T, B <: Broadcast.Broadcasted} <: AbstractMatrix{T}
+struct Unevaluated{T, N, B <: Broadcast.Broadcasted} <: AbstractArray{T, N}
     broadcast::B
 end
 function Unevaluated(bc::Broadcast.Broadcasted)
     bc = Broadcast.instantiate(bc)
     T = Broadcast.combine_eltypes(bc.f, bc.args)
-    return Unevaluated{T, typeof(bc)}(bc)
+    return Unevaluated{T, length(axes(bc)), typeof(bc)}(bc)
 end
 
 Base.size(x::Unevaluated) = map(length, axes(x.broadcast))
@@ -1082,18 +1092,19 @@ Base.copy(r::ColumnReduction) = error(
     product there with `Array`"
 )
 
-const LazyMatrix = Union{MatMul, Unevaluated, ColumnReduction}
-Broadcast.BroadcastStyle(::Type{<:Union{Unevaluated, ColumnReduction}}) = MatMulStyle()
+const LazyMatrix = Union{MatMul, Unevaluated{<:Any, 2}, ColumnReduction}
+Broadcast.BroadcastStyle(::Type{<:Union{Unevaluated{<:Any, 2}, ColumnReduction}}) = MatMulStyle()
+Broadcast.BroadcastStyle(::Type{<:Unevaluated{<:Any, 4}}) = ConvStyle()
 
 Base.getindex(::Union{Unevaluated, ColumnReduction}, ::Int...) = error(
-    "IRON: an expression over a matrix product has no elements until it is \
-    computed; `copy` it, or store it with `.=`"
+    "IRON: an expression over a matrix product or a convolution has no elements \
+    until it is computed; `copy` it, or store it with `.=`"
 )
 Base.show(io::IO, x::Union{Unevaluated, ColumnReduction}) =
     print(io, nameof(typeof(x)), "{", eltype(x), "} of size ", size(x))
 Base.show(io::IO, ::MIME"text/plain", x::Union{Unevaluated, ColumnReduction}) = print(
     io, join(size(x), "×"), " ", nameof(typeof(x)), "{", eltype(x),
-    "}: an expression over a matrix product, computed when it is materialized"
+    "}: an expression that is computed when it is materialized"
 )
 
 """
@@ -1186,18 +1197,23 @@ function fuse_node(r::ColumnReduction, product::Ref, arguments::Vector{Any})
     return Columnwise{typeof(r.op), size(r.x, 1), node}
 end
 function fuse_node(x::NPUArray, product::Ref, arguments::Vector{Any})
-    (ndims(x) == 1 || (ndims(x) == 2 && size(x, 2) == 1)) || error(
+    (ndims(x) == 1 || (ndims(x) == 2 && size(x, 2) == 1) || along_channels(x)) || error(
         "IRON: the arrays broadcast with a matrix product are vectors along its rows \
-        (one element per row, such as a bias); got an array of size $(size(x))"
+        (one element per row, such as a bias), and those broadcast with a \
+        convolution have an element per channel, as 1 x 1 x channels; got an \
+        array of size $(size(x))"
     )
     i = findfirst(y -> y === x, arguments)
     i === nothing && (push!(arguments, x); i = length(arguments))
     return Argument{i}
 end
+# Whether `x` runs along the third dimension, the channels of a convolution.
+along_channels(x::AbstractArray) =
+    ndims(x) in (3, 4) && size(x, 1) == 1 && size(x, 2) == 1 && size(x, 4) == 1
 fuse_node(x::Type, product::Ref, arguments::Vector{Any}) = Literal{x}
 function fuse_node(x::Number, product::Ref, arguments::Vector{Any})
     isbits(x) || error("IRON: cannot fuse the number $x of type $(typeof(x))")
-    values = runtime_arguments(operand_family(eltype(product[].a)), x)
+    values = runtime_arguments(argument_family(product[]), x)
     values === nothing && return Literal{x}
     i = length(arguments) + 1
     append!(arguments, values)
@@ -1220,6 +1236,9 @@ that way.
 runtime_arguments(::Type, x::Number) = nothing
 runtime_arguments(::Type{BFloat16}, x::BFloat16) = Any[x]
 runtime_arguments(::Type{Int8}, x::Int32) = Any[x]
+
+# The `T` of `runtime_arguments` for the product a function is fused into.
+argument_family(p::MatMul) = operand_family(eltype(p.a))
 
 # Whether argument `i` of `f` in a fused expression is compiled into the design
 # when it is a number.

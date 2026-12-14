@@ -751,21 +751,23 @@ end
 # as one launch when the expression ends or the host needs one of their arrays.
 const PENDING_KEY = :IRON_pending_products
 
-pending() = get(task_local_storage(), PENDING_KEY, nothing)::Union{Nothing, Vector{MatMulOp}}
+pending() = get(task_local_storage(), PENDING_KEY, nothing)::Union{Nothing, Vector{Any}}
 
 """
     flush!()
 
-Run the matrix products that the current [`@fuse`](@ref) expression has collected
-so far. Everything that reads or writes an [`NPUArray`](@ref) on the host calls
-this first, so the products are only ever late, never out of order.
+Run the matrix products and convolutions that the current [`@fuse`](@ref)
+expression has collected so far. Everything that reads or writes an
+[`NPUArray`](@ref) on the host calls this first, so they are only ever late, never
+out of order.
 
 Consecutive products run as one launch where they can share a design: products of
 `BFloat16` matrices with the same number of columns, of which none takes a padded
-copy of another's result. Others run as launches of their own, in order.
+copy of another's result. Consecutive convolutions of batches of one size run as
+one launch of their own. Others run as launches of their own, in order.
 
-If a launch fails, the destinations of its products and of all products after it
-are left without defined contents, and using them is an error (see
+If a launch fails, the destinations of its products and convolutions and of all
+those after it are left without defined contents, and using them is an error (see
 [`NPUArray`](@ref)); the error of the launch is rethrown.
 """
 function flush!()
@@ -774,27 +776,45 @@ function flush!()
     # Emptied first: running a launch reads arrays, which flushes.
     ops = copy(queue)
     empty!(queue)
-    run_products!(ops)
+    run_ops!(ops)
     return nothing
 end
 
-# Run the products `ops` in order, as few launches as they can share. If one fails,
-# what the products from its launch on were to store is marked undefined.
-function run_products!(ops::AbstractVector{MatMulOp})
+# Run the products and convolutions `ops` in order, as few launches as they can
+# share. If one fails, what the ops from its launch on were to store is marked
+# undefined.
+function run_ops!(ops::AbstractVector)
     start = 1
     try
         for i in 2:(length(ops) + 1)
-            (i <= length(ops) && launch_layout(ops[start:i]) !== nothing) && continue
-            launch = ops[start:(i - 1)]
-            matmul_plan(launch)(launch)
+            (i <= length(ops) && shares_launch(ops[start:(i - 1)], ops[i])) && continue
+            run_launch(ops[start:(i - 1)])
             start = i
         end
     catch
         for op in ops[start:end]
-            op.c.undefined = "the matrix product that was to store into it did not \
-                complete, as its launch, or one before it, failed"
+            destination(op).undefined = "the $(op_name(op)) that was to store into it \
+                did not complete, as its launch, or one before it, failed"
         end
         rethrow()
+    end
+    return nothing
+end
+
+# Whether `op` can run in one launch with the ops `launch`.
+shares_launch(launch, op::MatMulOp) =
+    all(x -> x isa MatMulOp, launch) && launch_layout(MatMulOp[launch; op]) !== nothing
+
+destination(op::MatMulOp) = op.c
+op_name(::MatMulOp) = "matrix product"
+
+function run_launch(launch)
+    if all(x -> x isa ConvOp, launch)
+        ops = ConvOp[launch...]
+        conv_plan(ops)(ops)
+    else
+        ops = MatMulOp[launch...]
+        matmul_plan(ops)(ops)
     end
     return nothing
 end
@@ -809,7 +829,7 @@ products have run when `fusing` returns.
 function fusing(f, args...)
     pending() === nothing || return f(args...)
     storage = task_local_storage()
-    storage[PENDING_KEY] = MatMulOp[]
+    storage[PENDING_KEY] = Any[]
     try
         result = f(args...)
         flush!()
@@ -844,7 +864,7 @@ function fused_matmul!(c::NPUArray, fused, p::MatMul{S, T}, arguments) where {S,
     op = MatMulOp(fused, c, p.a, p.b, collect(Any, arguments))
     queue = pending()
     if queue === nothing
-        run_products!([op])
+        run_ops!([op])
     else
         push!(queue, op)
     end
@@ -889,7 +909,7 @@ With the extension, the softmax along other `dims` of such an `x` is that of the
 computed array, and the softmax of an `NPUArray` is computed on the host and
 gives a new `NPUArray`.
 """
-function column_softmax(x::Union{MatMul, Unevaluated})
+function column_softmax(x::Union{MatMul, Unevaluated{<:Any, 2}})
     # Limited from below so that the products that follow stay clear of the
     # smallest `Float32`, where the cores' arithmetic loses its accuracy.
     shifted = Broadcast.broadcasted(above_softmax_floor, Broadcast.broadcasted(-, x, maximum(x; dims = 1)))
