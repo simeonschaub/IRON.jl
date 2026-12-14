@@ -894,16 +894,18 @@ writing its results, one element at a time.
 
 ## The aie dialect
 
-MLIR.jl links against upstream MLIR, which has no `aie`/`aiex` dialect. Rather
-than build bindings for them, the context allows unregistered dialects and the
-ops are constructed generically in `src/dialects.jl`. MLIR keeps an opaque
-properties slot on unregistered ops, so `<{...}>` inherent attributes, and
-`#aie<...>` attributes and `!aie.<...>` types, all round-trip through the textual
-form for `aie-opt` to parse with the real dialects registered.
+IRON builds its IR with MLIR-AIE's own MLIR library rather than Julia's:
+`mlir_aie_jll` ships `libMLIR-AIE-C`, which has upstream MLIR's C API and that of
+the `aie`, `aiex` and `aievec` dialects, built from the LLVM that MLIR-AIE pins.
+MLIR.jl loads it next to Julia's LLVM as the library `:aie`, and `context()` in
+`src/compiler/mlir/utils.jl` registers all of its dialects. The IR is therefore
+built, verified and printed by the same MLIR that `aiecc` later parses it with,
+and the `aie` ops print with their custom assembly like the upstream ones.
 
-Two details are load-bearing. Inherent attributes must be set with
-`mlirOperationSetInherentAttributeByName` rather than passed as discardable
-attributes: the generic parser only moves `<{...}>` into an op's properties, so a
-misplaced attribute reappears as "missing" at verification. And the upstream ops
-print with their custom assembly while the `aie` ops print generically, since
-this context lacks the dialect; `aie-opt` accepts either.
+MLIR.jl has no generated wrappers for the `aie` ops, so `src/compiler/mlir/aie.jl`
+still constructs them generically with `create_op`, which sets their properties as
+inherent attributes (`<{...}>`) and everything else as discardable ones (`{...}`).
+`#aie<...>` attributes and `!aie.<...>` types are parsed from their textual form by
+the registered dialects. IR has to be built inside `IR.@with_context ctx` with a
+context from `context()`, so that calls without a context argument go to MLIR-AIE's
+library too.
