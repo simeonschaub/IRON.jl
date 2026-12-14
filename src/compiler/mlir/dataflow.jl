@@ -749,9 +749,9 @@ end
 Compile `program` -- including its Julia kernels -- to MLIR and return the module
 as text, ready for `aie-opt`/`aiecc`.
 
-`canonicalize` tidies the emitted kernel, which mostly means dropping the loop
-carries that structurizing Julia's IR leaves behind; see [`canonicalize!`](@ref).
-Pass `false` to see exactly what the kernel compiler emitted.
+`canonicalize` folds constants and merges repeated values in the emitted kernels;
+see [`canonicalize!`](@ref). Pass `false` to see exactly what the kernel compiler
+emitted.
 
 The upstream ops print with their custom assembly, while the `aie` ops print in
 generic form because this context does not have the dialect registered. `aie-opt`,
