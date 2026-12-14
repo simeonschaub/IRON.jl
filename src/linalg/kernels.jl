@@ -122,10 +122,13 @@ matmul_tile!(
 # The loop along K is one step per iteration: it compiles to a hardware loop,
 # which has no branch to amortize, and written out several steps at a time it
 # needs more vector registers than there are.
+#
+# `k0` is `Val(K0)`, or an `Int` for a column that is known at run time only.
 @generated function mac_columns!(
         a::Tile{BFloat16, Tuple{M, K, 1}}, b::Tile{BFloat16, Tuple{K, N, 1}},
-        c::Tile{Float32, Tuple{M, N, 1}}, ::Val{R}, ::Val{K0},
-    ) where {M, K, N, R, K0}
+        c::Tile{Float32, Tuple{M, N, 1}}, ::Val{R}, k0,
+    ) where {M, K, N, R}
+    K0 = k0 <: Val ? k0.parameters[1] : :k0
     U = R ÷ 16
     acc = [Symbol(:acc, u) for u in 1:U]
     row = [16 * (u - 1) + 1 for u in 1:U]
@@ -295,7 +298,7 @@ struct CoreStage{Active, Tiles, Full, K0, R, F, O} end
 
 # Add one pair of operand tiles into `tile`. `da` and `db` are the buffers that
 # operands in lower precision are decoded into, or `nothing`.
-@inline function accumulate!(a, b, da, db, tile, r::Val, k0::Val)
+@inline function accumulate!(a, b, da, db, tile, r::Val, k0)
     at = operand!(a, da)
     bt = operand!(b, db)
     mac_columns!(at, bt, tile, r, k0)
@@ -325,6 +328,92 @@ function stage_code(::Type{CoreStage{Active, Tiles, Full, K0, R, F, O}}, inplace
                 accumulate!(a, b, da, db, tile, Val($R), Val(1))
             end
             $last
+            store_tile!($f, tile, $(inplace ? :tile : :(acquire!(c))), ev, Val($R), $O)
+            release!(c)
+        end
+    end
+end
+
+"""
+    GenericStage{R,F,O}()
+
+What a core of a shape-generic design does for one product: what a
+[`CoreStage`](@ref) does, with the sizes read at run time. The first object of
+the stage on A's FIFO is a header (see [`write_header!`](@ref)) that gives the
+core
+
+1. the number of tiles of the result it computes,
+2. the number of whole pairs of operand tiles each takes,
+3. the column of A (and row of B) from which the last pair counts, 1 if there is
+   no last pair, and
+4. the number of tiles of B it takes off its FIFO without using them, which a
+   core without tiles of the product to compute does.
+
+The core uses the first `R` rows of its tiles, applies `F()` and stores the result
+with element type `O`, as with a `CoreStage`. So every core of the design runs the
+same program, whatever the sizes of the product.
+"""
+struct GenericStage{R, F, O} end
+
+# The number of 16-bit elements a value of a header takes.
+const HEADER_HALVES = 2
+
+"""
+    header_value(header, i) -> Int
+
+Value `i` of a header object of a shape-generic design (see [`GenericStage`](@ref)):
+an `Int32` that is not negative, stored as two 16-bit elements, low half first,
+down the first column.
+"""
+@inline function header_value(h::Tile{T}, i::Int) where {T}
+    lo = reinterpret(UInt16, h[2 * i - 1, 1, 1])
+    hi = reinterpret(UInt16, h[2 * i, 1, 1])
+    # A multiply rather than a shift, which the cores' code has no lowering for
+    # with a shift count of another type. The values are not negative.
+    return Int(lo) + 65536 * Int(hi)
+end
+
+"""
+    write_header!(column, values)
+
+Write the `Int32` `values` into `column`, a column of a header object of 16-bit
+elements, as [`header_value`](@ref) reads them.
+"""
+function write_header!(column::AbstractVector{T}, values) where {T}
+    sizeof(T) == 2 || error("IRON: a header is made of 16-bit elements, not $T")
+    all(v -> 0 <= v <= typemax(Int32), values) ||
+        error("IRON: the values of a header are Int32 that are not negative")
+    for (i, v) in enumerate(values)
+        bits = reinterpret(UInt32, Int32(v))
+        column[2 * i - 1] = reinterpret(T, (bits & 0xffff) % UInt16)
+        column[2 * i] = reinterpret(T, (bits >> 16) % UInt16)
+    end
+    return column
+end
+
+function stage_code(::Type{GenericStage{R, F, O}}, inplace::Bool) where {R, F, O}
+    f = F === Nothing ? nothing : F()
+    return quote
+        h = acquire!(a)
+        tiles = header_value(h, 1)
+        full = header_value(h, 2)
+        k0 = header_value(h, 3)
+        skip = header_value(h, 4)
+        release!(a)
+        for _ in 1:skip
+            acquire!(b)
+            release!(b)
+        end
+        for _ in 1:tiles
+            load_arguments!($f, a, ev, Val($R))
+            tile = $(inplace ? :(acquire!(c)) : :acc)
+            zero_rows!(tile, Val($R))
+            for _ in 1:full
+                accumulate!(a, b, da, db, tile, Val($R), Val(1))
+            end
+            if k0 > 1
+                accumulate!(a, b, da, db, tile, Val($R), k0)
+            end
             store_tile!($f, tile, $(inplace ? :tile : :(acquire!(c))), ev, Val($R), $O)
             release!(c)
         end

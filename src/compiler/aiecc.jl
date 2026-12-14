@@ -96,27 +96,53 @@ function aiecc_compile(
         peano::AbstractString = AIE_LLVM_Toolchain_jll.artifact_dir,
         flags::AbstractVector{<:AbstractString} = String[],
         verbose::Bool = false,
+        checkpoint::Union{Nothing, AbstractString} = nothing,
     )
     isdir(workdir) || mkpath(workdir)
     rm(xclbin; force = true)
     rm(insts; force = true)
     args = String[
         "--peano=$peano",
-        "--get-npu-insts", "--npu-insts-name=$insts",
-        "--get-xclbin", "--xclbin-name=$xclbin",
+        "--get-npu-insts", "--npu-insts-name=$(basename(insts))",
+        "--get-xclbin", "--xclbin-name=$(basename(xclbin))",
         "--tmpdir=$workdir",
         "--no-progress",            # the one-line progress display assumes a terminal
     ]
+    # With a checkpoint, the build stops at the placed and routed design, the
+    # xclbin and the instructions, and saves all three under `checkpoint`; the
+    # placed design is what instructions for other runtime sequences are made
+    # from (see `aiecc_instructions`).
+    if checkpoint !== nothing
+        rm(checkpoint; force = true, recursive = true)
+        push!(
+            args, "--checkpoint=$checkpoint",
+            "--cut=$CHECKPOINT_IR,$(basename(xclbin)),$(basename(insts))",
+        )
+    end
     verbose && push!(args, "--verbose")
     append!(args, flags)
     # `aiecc()` yields a Cmd carrying the JLL's library environment; the Peano tools
     # it spawns are found through `--peano` above. `xclbinutil`, the last step that
     # packages the xclbin, is instead located via PATH (or next to aiecc) -- and it
     # ships in `xrt_jll`, a different artifact, so put that bin on PATH. Without it
-    # aiecc skips xclbin generation with only a warning and no error.
+    # aiecc skips xclbin generation with only a warning and no error. aiecc names
+    # its outputs by the names given, and writes them where it runs, so it runs in
+    # the directory of the xclbin, which the instructions share.
+    dirname(abspath(xclbin)) == dirname(abspath(insts)) ||
+        error("IRON: aiecc writes the xclbin and the instructions to one directory")
     xrt_bin = joinpath(xrt_jll.artifact_dir, "bin")
-    cmd = addenv(`$(aiecc()) $mlir_file $args`, "PATH" => xrt_bin * ":" * get(ENV, "PATH", ""))
+    cmd = addenv(
+        Cmd(`$(aiecc()) $(abspath(mlir_file)) $args`; dir = dirname(abspath(xclbin))),
+        "PATH" => xrt_bin * ":" * get(ENV, "PATH", ""),
+    )
     run_tool(cmd, joinpath(workdir, "aiecc.log"))
+    if checkpoint !== nothing
+        # A cut build leaves its outputs in the checkpoint only.
+        for file in (xclbin, insts)
+            saved = joinpath(checkpoint, basename(file), basename(file))
+            isfile(saved) && cp(saved, file; force = true)
+        end
+    end
     # aiecc can exit 0 having generated the NPU instructions but no xclbin -- a
     # failed place/route or core compile that it does not propagate to its exit
     # code. Catch it here, where the design is named, rather than letting it surface
@@ -128,4 +154,112 @@ function aiecc_compile(
     )
     isfile(insts) || error("IRON: aiecc wrote no instruction stream to $insts")
     return (xclbin, insts)
+end
+
+# The edge of aiecc's build graph at which a design is checkpointed: the placed and
+# routed design with the addresses of its buffers, from which the instructions of a
+# runtime sequence are made and nothing else (see `aiecc --emit-dot`).
+const CHECKPOINT_IR = "input_with_addresses.mlir"
+
+"""
+    checkpoint_ir(checkpoint) -> String
+
+The placed and routed design that `aiecc_compile` saved in the directory
+`checkpoint`, as MLIR text.
+"""
+checkpoint_ir(dir::AbstractString) = read(joinpath(dir, CHECKPOINT_IR, CHECKPOINT_IR), String)
+
+"""
+    splice_sequence(design, sequence) -> String
+
+`design`, the MLIR text of a placed design, with its runtime sequence replaced by
+`sequence`, the text of another `aie.runtime_sequence` op. The FIFOs that the
+sequence fills and drains are referred to by their names, which the placed
+design gives the shim DMA allocations of host FIFOs as `<name>__shim_alloc`.
+"""
+function splice_sequence(design::AbstractString, sequence::AbstractString)
+    lines = split(design, '\n')
+    first = findfirst(l -> startswith(lstrip(l), "aie.runtime_sequence"), lines)
+    first === nothing && error("IRON: the checkpointed design has no runtime sequence")
+    count(l -> startswith(lstrip(l), "aie.runtime_sequence"), lines) == 1 ||
+        error("IRON: the checkpointed design has more than one runtime sequence")
+    # The op ends on the first line after which its braces are balanced again;
+    # braces in string literals do not count.
+    depth, last = 0, nothing
+    for i in first:length(lines)
+        quoted, escaped = false, false
+        for ch in lines[i]
+            if quoted
+                escaped ? (escaped = false) : ch == '\\' ? (escaped = true) : ch == '"' && (quoted = false)
+            elseif ch == '"'
+                quoted = true
+            elseif ch == '{'
+                depth += 1
+            elseif ch == '}'
+                depth -= 1
+            end
+        end
+        if depth == 0 && i > first
+            last = i
+            break
+        end
+    end
+    last === nothing && error("IRON: the runtime sequence of the checkpointed design does not end")
+    allocations = Set(m.captures[1] for m in eachmatch(r"aie\.shim_dma_allocation @([\w$.-]+)\(", design))
+    renamed = replace(
+        sequence, r"@([\w$.-]+)" => function (ref)
+            name = ref[2:end]
+            name in allocations && return ref
+            "$(name)__shim_alloc" in allocations && return "@$(name)__shim_alloc"
+            error("IRON: the runtime sequence uses $ref, which the checkpointed design does not allocate")
+        end,
+    )
+    return join([lines[1:(first - 1)]; renamed; lines[(last + 1):end]], '\n')
+end
+
+"""
+    aiecc_instructions(design, sequence; workdir, peano, flags) -> Vector{UInt32}
+
+The NPU instructions of the runtime sequence `sequence` (the text of an
+`aie.runtime_sequence` op) for `design`, the placed design that a checkpointed
+build saved (see [`checkpoint_ir`](@ref)): what `aiecc` would make of the design
+with this sequence, without placing, routing or compiling anything again. The
+sequence must use only what the design has: its FIFOs to and from the host, and
+as many host buffers as the sequence it was compiled with.
+
+This resumes `aiecc` from a checkpoint of its own making, whose placed design is
+the one given with its sequence replaced.
+"""
+function aiecc_instructions(
+        design::AbstractString, sequence::AbstractString;
+        workdir::AbstractString = mktempdir(),
+        peano::AbstractString = AIE_LLVM_Toolchain_jll.artifact_dir,
+        flags::AbstractVector{<:AbstractString} = String[],
+    )
+    dir = joinpath(workdir, "checkpoint")
+    rm(dir; force = true, recursive = true)
+    mkpath(joinpath(dir, CHECKPOINT_IR))
+    write(joinpath(dir, CHECKPOINT_IR, CHECKPOINT_IR), splice_sequence(design, sequence))
+    # The manifest of a checkpoint cut at the placed design: the command line the
+    # graph is rebuilt from, and the one artifact on the cut.
+    quoted(s) = "\"" * escape_string(s) * "\""
+    argv = [
+        "aiecc", "--peano=$peano", "--get-npu-insts", "--npu-insts-name=insts.bin",
+        "--no-progress", flags..., "aie.mlir",
+    ]
+    write(
+        joinpath(dir, "manifest.json"), """
+        {"argv": [$(join(map(quoted, argv), ", "))],
+         "frontier": [{"descriptor": {"items": [{"key": $(quoted(CHECKPOINT_IR)), "path": $(quoted(CHECKPOINT_IR))}]},
+                       "dir": $(quoted(CHECKPOINT_IR)), "name": $(quoted(CHECKPOINT_IR))}]}
+        """
+    )
+    insts = joinpath(dir, "insts.bin")
+    cmd = Cmd(`$(aiecc()) --resume=manifest.json --get=insts.bin`; dir)
+    run_tool(cmd, joinpath(workdir, "aiecc.log"))
+    isfile(insts) || error("IRON: aiecc wrote no instruction stream to $insts")
+    bytes = read(insts)
+    length(bytes) % sizeof(UInt32) == 0 ||
+        error("IRON: instruction stream is not a whole number of 32-bit words")
+    return collect(reinterpret(UInt32, bytes))
 end
