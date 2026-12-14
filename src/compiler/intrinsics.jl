@@ -64,8 +64,9 @@ end
 
 # The hardware rounds the address of a vector access down to a multiple of the
 # access width (at most one 512-bit register) instead of faulting, so a misaligned
-# `vload`/`vstore!` silently touches the wrong elements. Subscripts that are
-# literals are checked here; computed ones cannot be.
+# `vload`/`vstore!` silently touches the wrong elements, and nothing stops one that
+# runs past the end of the tile from touching the buffer next to it. Subscripts
+# that are literals are checked here; computed ones cannot be.
 function check_vector_alignment(@nospecialize(tile), @nospecialize(V), indices)
     (tile <: Tile && all(i -> i isa Integer, indices)) || return nothing
     dims = size(tile)
@@ -74,6 +75,11 @@ function check_vector_alignment(@nospecialize(tile), @nospecialize(V), indices)
     for d in length(dims):-1:1
         offset = offset * dims[d] + (Int(indices[d]) - 1)
     end
+    0 <= offset && offset + lanes(V) <= length(tile) || error(
+        "IRON: vector access of $V at subscript $(Tuple(Int.(indices))) of a $tile \
+        covers elements $(offset + 1) to $(offset + lanes(V)), outside the tile's \
+        $(length(tile))"
+    )
     align = min(lanes(V), 512 ÷ bitwidth(eltype(V)))
     offset % align == 0 || error(
         "IRON: vector access of $V at subscript $(Tuple(Int.(indices))) of a $tile \

@@ -427,7 +427,7 @@ function matmul_transposed_program(
         sent_b, sent_c = [], []
         for c in 1:cols
             j = ((group - 1) * cols + c - 1) * n .+ (1:n)
-            push!(sent_b, fill!(B -> view(B, :, j), rt, producer(b_in[c]), 2))
+            push!(sent_b, fill!(B -> view(B, :, j), rt, producer(b_in[c]), 2; wait = true))
             for h in 1:2
                 # Rows of C by (row within a tile, odd or even core row, the rest):
                 # block `h` of every pass, one `m x n` tile after another.
@@ -453,7 +453,9 @@ function matmul_transposed_program(
         end
         foreach(q -> foreach(t -> await!(rt, t), q), queued)
         foreach(t -> await!(rt, t), sent_c)
-        foreach(t -> free!(rt, t), sent_b)
+        # The bands of B have been read by now, but a buffer descriptor is only
+        # free for the next group once the sequence has awaited its transfer.
+        foreach(t -> await!(rt, t), sent_b)
     end
 
     return Program(

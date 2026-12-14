@@ -1,8 +1,9 @@
 # Executing a kernel, to check what it computes rather than what it looks like.
 #
 # The kernel is lowered to LLVM and JIT-compiled for the host. That is not the NPU,
-# but it is the same scf/arith/memref the core is built from, so running it here
-# validates the Julia -> MLIR translation on its own, without a device or the
+# but it is the same scf/arith/memref the core is built from (except for the
+# scalar float operations a core computes through compiler-rt calls), so running it
+# here validates the Julia -> MLIR translation on its own, without a device or the
 # MLIR-AIE toolchain. A kernel that reads correctly and computes wrong -- an
 # off-by-one in a subscript, a mixed-up loop-carried value -- fails here.
 

@@ -21,6 +21,24 @@ function window_too_far!(a::Tile{Int32, Tuple{64}})
     return nothing
 end
 
+# One vector past the end of a 16-element tile, which would overwrite the buffer
+# after it.
+function stores_past_end!(a::Tile{Int32, Tuple{16}}, b::Tile{Int32, Tuple{16}})
+    vstore!(vload(Vec{16, Int32}, a, 1), b, 17)
+    return nothing
+end
+
+# Reads the last 16 of a 4 x 8 tile, from column 3 on.
+function loads_last_columns!(a::Tile{Int32, Tuple{4, 8}}, b::Tile{Int32, Tuple{16}})
+    vstore!(vload(Vec{16, Int32}, a, 1, 5), b, 1)
+    return nothing
+end
+
+function loads_from_column_zero!(a::Tile{Int32, Tuple{4, 8}}, b::Tile{Int32, Tuple{16}})
+    vstore!(vload(Vec{16, Int32}, a, 1, 0), b, 1)
+    return nothing
+end
+
 const OFFSET = Int32(77)
 mutable_offset::Int32 = Int32(77)
 
@@ -142,6 +160,66 @@ function calls_unknown(a::Buf, b::Buf)
     return nothing
 end
 
+# A closure that is not inlined, which has to be constructed in the kernel.
+function copies_through_closure(a::Buf, b::Buf)
+    f = @noinline i -> (b[i] = a[i])
+    for i in 1:1024
+        f(i)
+    end
+    return nothing
+end
+
+# Calls a tile, whose type does not identify one value and so not the function
+# called either.
+@noinline (t::Buf)(i::Int) = (t[i] = Int32(0); nothing)
+
+function calls_tile(a::Buf, b::Buf)
+    a(1)
+    return nothing
+end
+
+function breaks_early(a::Buf, b::Buf)
+    for i in 1:1024
+        a[i] == Int32(0) && break
+        b[i] = a[i]
+    end
+    return nothing
+end
+
+function copies_until_zero(a::Buf, b::Buf)
+    i = 1
+    while a[i] != Int32(0)
+        b[i] = a[i]
+        i += 1
+    end
+    return nothing
+end
+
+# A one-core design running `kernel` on two input tiles and one output tile.
+function kernel_program(kernel, A, B, C)
+    fa, fb, fc = ObjectFifo{A}("a"), ObjectFifo{B}("b"), ObjectFifo{C}("c")
+    rt = Runtime()
+    start!(rt, Worker(kernel, [consumer(fa), consumer(fb), producer(fc)]))
+    fill!(rt, producer(fa), 1)
+    fill!(rt, producer(fb), 2)
+    drain!(rt, consumer(fc), 3)
+    return Program(npu2, rt, [A, B, C])
+end
+
+function differences!(a::Tile{T, Tuple{16}}, b::Tile{T, Tuple{16}}, c::Tile{T, Tuple{16}}) where {T}
+    for i in 1:16
+        c[i] = a[i] - b[i]
+    end
+    return nothing
+end
+
+function to_bf16!(a::Tile{Int32, Tuple{16}}, b::Tile{Int32, Tuple{16}}, c::Tile{BFloat16, Tuple{16}})
+    for i in 1:16
+        c[i] = BFloat16(a[i])
+    end
+    return nothing
+end
+
 function add_one_program()
     of_in = ObjectFifo{Buf}("in")
     of_out = ObjectFifo{Buf}("out")
@@ -214,6 +292,30 @@ end
         @test IRON.artifact_identity("/opt/llvm-aie") === nothing
     end
 
+    @testset "aiecc leaves no earlier outputs" begin
+        # Outputs of an earlier compile in the same directory must not pass for this
+        # one's when aiecc writes none.
+        mktempdir() do dir
+            mlir = joinpath(dir, "bad.mlir")
+            write(mlir, "this is not MLIR")
+            xclbin, insts = joinpath(dir, "design.xclbin"), joinpath(dir, "insts.bin")
+            write(xclbin, "stale")
+            write(insts, "stale")
+            # The exception holds the command, environment included; it is not shown.
+            failed = try
+                redirect_stdio(; stdout = devnull, stderr = devnull) do
+                    IRON.aiecc_compile(mlir; workdir = dir, xclbin, insts)
+                end
+                false
+            catch
+                true
+            end
+            @test failed
+            @test !isfile(xclbin)
+            @test !isfile(insts)
+        end
+    end
+
     @testset "NPUArray host array" begin
         # Built over a plain host array with no device buffer behind it: this exercises
         # the Julia-side array interface and the Adapt mapping without an NPU, and
@@ -250,6 +352,21 @@ end
         @test occursin("2×3", sprint(show, MIME("text/plain"), a))
     end
 
+    @testset "launch arguments are checked" begin
+        host(A) = IRON.NPUArray{eltype(A), ndims(A)}(nothing, A)
+        p = add_one_program()
+        @test IRON.check_arguments(p, (host(zeros(Int32, 1024)), host(zeros(Int32, 1024)))) === nothing
+        # The shape is free: the design sees the column-major storage.
+        @test IRON.check_arguments(p, (host(zeros(Int32, 32, 32)), host(zeros(Int32, 1024)))) === nothing
+        @test_throws "takes 2 buffers, got 1" IRON.check_arguments(p, (host(zeros(Int32, 1024)),))
+        @test_throws "buffer 2 of the design is a Tile{Int32, Tuple{1024}} (1024 elements of Int32), but the array passed for it has 1000 elements of Int32" IRON.check_arguments(
+            p, (host(zeros(Int32, 1024)), host(zeros(Int32, 1000)))
+        )
+        @test_throws "has 1024 elements of Float32" IRON.check_arguments(
+            p, (host(zeros(Float32, 1024)), host(zeros(Int32, 1024)))
+        )
+    end
+
     @testset "kernel lowering" begin
         ir = lower(add_one, Tuple{Buf, Buf})
         # The loop and the arithmetic survive as ops rather than being folded away:
@@ -278,6 +395,14 @@ end
     @testset "unsupported kernels are rejected" begin
         @test_throws "must return nothing" lower(returns_value, Tuple{Buf})
         @test_throws "no lowering registered" lower(calls_unknown, Tuple{Buf, Buf})
+        @test_throws "cannot construct a var\"#copies_through_closure" lower(
+            copies_through_closure, Tuple{Buf, Buf}
+        )
+        @test_throws "cannot compile a call of a Tile{Int32, Tuple{1024}}" lower(
+            calls_tile, Tuple{Buf, Buf}
+        )
+        @test_throws "a loop that can exit early" lower(breaks_early, Tuple{Buf, Buf})
+        @test_throws "exit test is computed in the loop" lower(copies_until_zero, Tuple{Buf, Buf})
     end
 
     @testset "unsupported designs are rejected" begin
@@ -345,6 +470,43 @@ end
             # The accumulator is carried by the k loop rather than through memory.
             @test occursin(Regex("scf\\.for.*iter_args.*-> \\($mlir_ty"), ir)
         end
+    end
+
+    @testset "scalar floats on a core" begin
+        # The core compiler's own f32 add and subtract are not correctly rounded,
+        # and its f32 -> bf16 and f16 conversions are wrong; a core calls
+        # compiler-rt for them instead.
+        S(T) = Tile{T, Tuple{4, 4}}
+        f32 = generate_mlir(kernel_program(matmul!, S(Float32), S(Float32), S(Float32)))
+        @test occursin(r"\"func\.call\"\(%\w+, %\w+\) <\{callee = @__addsf3\}> : \(f32, f32\) -> f32", f32)
+        @test occursin("func.func private @__addsf3(f32, f32) -> f32", f32)
+        # Peano calls compiler-rt for the multiply itself.
+        @test occursin(r"arith\.mulf .* : f32", f32)
+        @test !occursin("arith.addf", f32)
+        @test !occursin("iron.external_call", f32)
+
+        # bf16 and f16 are computed in f32 and rounded once to the narrow type.
+        bf16 = generate_mlir(kernel_program(matmul!, S(BFloat16), S(BFloat16), S(BFloat16)))
+        @test occursin(r"arith\.extf .* : bf16 to f32", bf16)
+        @test occursin(r"arith\.mulf .* : f32", bf16)
+        @test occursin("callee = @__truncsfbf2}> : (f32) -> bf16", bf16)
+        @test !occursin(r"arith\.(add|mul)f .* : bf16", bf16)
+        f16 = generate_mlir(kernel_program(matmul!, S(Float16), S(Float16), S(Float16)))
+        @test occursin("callee = @__extendhfsf2}> : (f16) -> f32", f16)
+        @test occursin("callee = @__truncsfhf2}> : (f32) -> f16", f16)
+        @test !occursin("arith.extf", f16)
+        @test occursin("func.func private @__extendhfsf2(f16) -> f32", f16)
+
+        V(T) = Tile{T, Tuple{16}}
+        @test occursin("callee = @__subsf3", generate_mlir(kernel_program(differences!, V(Float32), V(Float32), V(Float32))))
+        # f64 is all compiler-rt calls in the core compiler already.
+        @test occursin(r"arith\.subf .* : f64", generate_mlir(kernel_program(differences!, V(Float64), V(Float64), V(Float64))))
+        @test_throws "cannot convert Int32 to BFloat16 on a core" generate_mlir(
+            kernel_program(to_bf16!, V(Int32), V(Int32), V(BFloat16))
+        )
+
+        # A kernel compiled for the host keeps `arith`.
+        @test occursin(r"arith\.addf .* : f32", lower(matmul!, Tuple{S(Float32), S(Float32), S(Float32)}))
     end
 
     @testset "multi-dimensional indexing" begin
@@ -439,6 +601,16 @@ end
         @test occursin("arith.constant 12 : i32", ir)
         @test occursin("aievec.shift", ir)
         @test_throws "outside 0:16" lower(window_too_far!, Tuple{Tile{Int32, Tuple{64}}})
+    end
+
+    @testset "vector accesses stay in the tile" begin
+        T16 = Tile{Int32, Tuple{16}}
+        T48 = Tile{Int32, Tuple{4, 8}}
+        @test_throws "covers elements 17 to 32, outside the tile's 16" lower(
+            stores_past_end!, Tuple{T16, T16}
+        )
+        @test occursin("vector.load", lower(loads_last_columns!, Tuple{T48, T16}))
+        @test_throws "covers elements -3 to 12" lower(loads_from_column_zero!, Tuple{T48, T16})
     end
 
     @testset "vector kernels" begin

@@ -1,8 +1,7 @@
 # Vector kernels.
 #
-# The scalar unit on an AIE2 core cannot multiply floats -- an f32 matmul written
-# with scalar arithmetic compiles, runs, and returns wrong data, while the same
-# kernel over integers is correct. Float throughput lives in the vector unit, and
+# Scalar float arithmetic on a core is a call of a software routine per operation
+# (see `emit_core_float!`). Float throughput lives in the vector unit, and
 # reaching it needs no knowledge of `aievec` here: aiecc already runs
 # `convert-vector-to-aievec` over every AIE2/AIE2p core, and that pipeline "ingests
 # arbitrary MLIR Vector code". So a kernel that says `vector<16xbf16>` arrives at

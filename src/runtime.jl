@@ -31,9 +31,15 @@ _bo_sync_from_device(::Nothing) = nothing
 
 # Open the design: register the xclbin, open a hardware context on it and make the
 # kernel by name. The three objects are returned together because each must stay
-# alive for the kernel to be usable.
-function _open_design(dev, xclbin_path::AbstractString, kernel_name::AbstractString)
-    xclbin = XRT.XRTWrap.Xclbin(String(xclbin_path))
+# alive for the kernel to be usable. XRT reads an xclbin only from a file, so the
+# bytes are written to a file of their own, which XRT has read in full when the
+# `Xclbin` is constructed.
+function _open_design(dev, xclbin_bytes::Vector{UInt8}, kernel_name::AbstractString)
+    xclbin = mktemp() do path, io
+        write(io, xclbin_bytes)
+        close(io)
+        XRT.XRTWrap.Xclbin(path)
+    end
     uuid = XRT.XRTWrap.register_xclbin(dev, xclbin)
     hwctx = XRT.XRTWrap.HwContext(dev, uuid)
     kernel = XRT.XRTWrap.Kernel(hwctx, String(kernel_name))
@@ -55,7 +61,12 @@ function _run(kernel, instr::Bo, ninstr::Integer, args::Vector{Bo})
         XRT.set_arg!(run, 2 + i, bo)
     end
     XRT.start(run)
-    XRT.wait(run)
+    state = XRT.wait(run)
+    # A launch that the driver gave up on has not written its results.
+    state == XRT.XRTWrap.ErtCmdState.COMPLETED || error(
+        "IRON: the launch did not complete: the device reports $state. The buffers \
+        of its results are not valid"
+    )
     return nothing
 end
 
@@ -93,13 +104,14 @@ end
     CompiledProgram
 
 A [`Program`](@ref) lowered to an xclbin plus its NPU instruction stream, ready
-to run. The XRT launch context and the instruction buffer are opened lazily on
+to run. Both are held in memory, so a later compile that writes to the same
+directory does not change what this design runs. The XRT launch context and the instruction buffer are opened lazily on
 the first [`run!`](@ref) and reused thereafter; they are released with the
 `CompiledProgram` by the garbage collector.
 """
 mutable struct CompiledProgram
     program::Program
-    xclbin::String
+    xclbin::Vector{UInt8}
     insts::Vector{UInt32}
     # The launch context and instruction buffer, opened lazily on the first run! and
     # reused. `nothing` until then; the XRT objects are released with the CompiledProgram
@@ -183,9 +195,7 @@ function compile(
         build()
     end
     xclbin, insts = unpack_design(packed)
-    # XRT loads the xclbin from a file, and on a cache hit aiecc has not written it.
-    write(xclbin_file, xclbin)
-    return CompiledProgram(p, xclbin_file, insts, nothing, nothing, nothing, nothing)
+    return CompiledProgram(p, xclbin, insts, nothing, nothing, nothing, nothing)
 end
 
 # Open the kernel on first use and cache it. The XRT objects are released with the
@@ -211,6 +221,22 @@ function _instr_bo!(c::CompiledProgram, kernel)
     return c.instr_bo
 end
 
+# The DMAs of a design move the bytes its buffer types describe, so an array of
+# fewer elements is read or written past its end, and one of another element type
+# is reinterpreted.
+function check_arguments(p::Program, arrays)
+    length(arrays) == length(p.argtypes) ||
+        error("IRON: design takes $(length(p.argtypes)) buffers, got $(length(arrays))")
+    for (i, (a, A)) in enumerate(zip(arrays, p.argtypes))
+        (eltype(a) === eltype(A) && length(a) == length(A)) || error(
+            "IRON: buffer $i of the design is a $A ($(length(A)) elements of \
+            $(eltype(A))), but the array passed for it has $(length(a)) elements of \
+            $(eltype(a))"
+        )
+    end
+    return nothing
+end
+
 """
     run!(compiled, arrays...; sync=true) -> nothing
 
@@ -224,12 +250,14 @@ by the design. An `NPUArray` is already flushed when it is constructed or writte
 through `setindex!`, and `Array` reads it back, so `sync = false` is enough when
 the buffers are only touched that way; the call then costs the launch alone.
 
+Each array must have the element type and the number of elements of the
+[`Tile`](@ref) type the [`Program`](@ref) gives for its buffer; its shape may
+differ, since the design sees only its column-major storage.
+
 The first call opens the device and loads the xclbin; later calls reuse them.
 """
 function run!(c::CompiledProgram, arrays::NPUArray...; sync::Bool = true)
-    length(arrays) == length(c.program.argtypes) || error(
-        "IRON: design takes $(length(c.program.argtypes)) buffers, got $(length(arrays))"
-    )
+    check_arguments(c.program, arrays)
     kernel = _kernel!(c)
     instr = _instr_bo!(c, kernel)
 
