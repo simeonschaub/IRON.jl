@@ -63,6 +63,9 @@ Overload this for element types MLIR.jl does not already map, which is how the
 FP8 formats are attached -- see `ext/`.
 """
 mlir_eltype(ctx::IR.Context, ::Type{T}) where {T} = IR.Type(T; context = ctx)
+# The `arith` dialect takes signless integers only; signedness is a property of the
+# operation (`extui` or `extsi`), not of the type.
+mlir_eltype(ctx::IR.Context, ::Type{T}) where {T <: Unsigned} = IR.Type(signed(T); context = ctx)
 
 """
     bitwidth(T) -> Int

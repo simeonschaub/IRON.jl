@@ -15,6 +15,39 @@ function max_window!(a::Tile{Int32, Tuple{64}}, o::Tile{Int32, Tuple{64}})
     return nothing
 end
 
+# The operations whose signed and unsigned forms differ, on unsigned lanes.
+function unsigned_lanes!(a::Tile{T, Tuple{128}}, o::Tile{T, Tuple{128}}) where {T}
+    V = Vec{64 ÷ sizeof(T), T}
+    x, y = vload(V, a, 1), vload(V, a, 65)
+    vstore!(max(x, y), o, 1)
+    vstore!(vselect(vlt(x, y), min(x, y), x / y), o, 65)
+    o[128] = maximum(x)
+    return nothing
+end
+
+function unsigned_scalars!(a::Tile{UInt32, Tuple{4}}, o::Tile{Float32, Tuple{4}})
+    x, y = a[1], a[2]
+    a[3] = x < y ? div(x, y) : rem(x, y)
+    o[1] = Float32(x)
+    a[4] = unsafe_trunc(UInt32, o[2])
+    return nothing
+end
+
+function narrows_unsigned!(a::Tile{UInt32, Tuple{64}}, o::Tile{UInt8, Tuple{64}})
+    vstore!(vsrs(Vec{64, UInt8}, vload(Vec{64, UInt32}, a, 1), Int32(2)), o, 1)
+    return nothing
+end
+
+function narrows!(a::Tile{Int32, Tuple{64}}, o::Tile{Int8, Tuple{64}})
+    vstore!(vsrs(Vec{64, Int8}, vload(Vec{64, Int32}, a, 1), Int32(2)), o, 1)
+    return nothing
+end
+
+function subtracts_widened!(a::Tile{Float32, Tuple{16}}, b::Tile{BFloat16, Tuple{16}}, o::Tile{Float32, Tuple{16}})
+    vstore!(vload(Vec{16, Float32}, a, 1) - Vec{16, Float32}(vload(Vec{16, BFloat16}, b, 1)), o, 1)
+    return nothing
+end
+
 function window_too_far!(a::Tile{Int32, Tuple{64}})
     V = Vec{16, Int32}
     vstore!(vwindow(vload(V, a, 1), vload(V, a, 17), 17), a, 33)
@@ -220,6 +253,20 @@ function to_bf16!(a::Tile{Int32, Tuple{16}}, b::Tile{Int32, Tuple{16}}, c::Tile{
     return nothing
 end
 
+function to_bf16_unsigned!(a::Tile{UInt32, Tuple{16}}, b::Tile{UInt32, Tuple{16}}, c::Tile{BFloat16, Tuple{16}})
+    for i in 1:16
+        c[i] = BFloat16(a[i])
+    end
+    return nothing
+end
+
+function from_bf16_unsigned!(a::Tile{UInt32, Tuple{16}}, b::Tile{UInt32, Tuple{16}}, c::Tile{BFloat16, Tuple{16}})
+    for i in 1:16
+        b[i] = unsafe_trunc(UInt32, c[i])
+    end
+    return nothing
+end
+
 function add_one_program()
     of_in = ObjectFifo{Buf}("in")
     of_out = ObjectFifo{Buf}("out")
@@ -316,6 +363,85 @@ end
         end
     end
 
+    @testset "external tools" begin
+        mktempdir() do dir
+            log = joinpath(dir, "tool.log")
+            # A failure reports the command line and the output, and nothing of
+            # the environment the command carries.
+            failing = addenv(`sh -c 'echo first; echo oops >&2; exit 3'`, "IRON_TEST_SECRET" => "hunter2")
+            message = try
+                IRON.run_tool(failing, log)
+                ""
+            catch err
+                sprint(showerror, err)
+            end
+            @test occursin("sh -c", message) && occursin("exit status 3", message)
+            @test occursin("first\noops", message) && occursin(log, message)
+            @test !occursin("hunter2", message) && !occursin("IRON_TEST_SECRET", message)
+            @test !occursin("setenv", message)
+            @test read(log, String) == "first\noops\n"
+            # Only the end of a long output is shown.
+            noisy = `sh -c 'seq 1 100; exit 1'`
+            message = try
+                IRON.run_tool(noisy, log)
+                ""
+            catch err
+                sprint(showerror, err)
+            end
+            @test occursin("last 40 lines", message)
+            @test occursin("\n61\n", message) && !occursin("\n60\n", message)
+            @test IRON.run_tool(`true`, log) === nothing
+            # A program that cannot be started is named with its arguments, and
+            # neither the error nor what is shown as its cause has the
+            # environment. The command carries a dummy environment only.
+            unstartable(program) = setenv(`$program --flag`, "IRON_TEST_SECRET" => "hunter2")
+            noexec = joinpath(dir, "noexec")
+            touch(noexec)
+            for (program, why) in ((joinpath(dir, "missing"), "no such file"), (noexec, "permission denied"))
+                stack = try
+                    IRON.run_tool(unstartable(program), log)
+                    []
+                catch
+                    current_exceptions()
+                end
+                @test length(stack) == 1
+                message = sprint(showerror, only(stack).exception)
+                @test occursin("could not start `$program --flag`", message) && occursin(why, message)
+                @test !occursin("hunter2", message) && !occursin("IRON_TEST_SECRET", message)
+            end
+        end
+    end
+
+    @testset "closing designs to make room" begin
+        # Designs that are not open: closing them finalizes nothing.
+        unopened() = IRON.CompiledProgram(add_one_program(), UInt8[], UInt32[], nothing, nothing, nothing, nothing)
+        designs = IRON.OPEN_DESIGNS
+        saved = copy(designs)
+        try
+            empty!(designs)
+            # Designs the GC has collected are skipped, also the last one.
+            push!(designs, WeakRef(), WeakRef())
+            @test !IRON.close_oldest_design!() && isempty(designs)
+            a, b = unopened(), unopened()
+            push!(designs, WeakRef(), WeakRef(a), WeakRef(b))
+            @test IRON.close_oldest_design!() && [w.value for w in designs] == [b]
+            # A full device closes the oldest design and tries again; any other
+            # error, or one with no design left to close, is passed on.
+            full = ErrorException("open: hwctx: $(IRON.DEVICE_FULL)")
+            @test IRON.is_device_full(full) && !IRON.is_device_full(ErrorException("busy"))
+            tries = Ref(0)
+            @test IRON.open_evicting(() -> (tries[] += 1) < 2 ? throw(full) : :opened) === :opened
+            @test tries[] == 2 && isempty(designs)
+            @test_throws "No space left" IRON.open_evicting(() -> throw(full))
+            push!(designs, WeakRef(a))
+            @test_throws "busy" IRON.open_evicting(() -> error("busy"))
+            @test length(designs) == 1
+        finally
+            empty!(designs)
+            append!(designs, saved)
+        end
+    end
+
     @testset "NPUArray host array" begin
         # Built over a plain host array with no device buffer behind it: this exercises
         # the Julia-side array interface and the Adapt mapping without an NPU, and
@@ -326,6 +452,12 @@ end
         @test size(a) == (2, 3)
         @test ndims(a) == 2
         @test length(a) == 6
+
+        # `fill!` sets every element, with the value converted to the element type.
+        @test fill!(a, 7.0) === a
+        @test a.data == fill(Int32(7), 2, 3)
+        @test_throws InexactError fill!(a, 0.5)
+        fill!(a, 0)
 
         # A host buffer adapts to the kernel-side Tile view it will be compiled
         # against -- the IRON analogue of CuArray -> CuDeviceArray.
@@ -504,6 +636,14 @@ end
         @test_throws "cannot convert Int32 to BFloat16 on a core" generate_mlir(
             kernel_program(to_bf16!, V(Int32), V(Int32), V(BFloat16))
         )
+        @test_throws "cannot convert UInt32 to BFloat16 on a core" generate_mlir(
+            kernel_program(to_bf16_unsigned!, V(UInt32), V(UInt32), V(BFloat16))
+        )
+        # From bf16 to an unsigned integer: widened exactly, then converted.
+        unsigned = generate_mlir(kernel_program(from_bf16_unsigned!, V(UInt32), V(UInt32), V(BFloat16)))
+        @test occursin(r"arith\.extf .* : bf16 to f32", unsigned)
+        @test occursin(r"arith\.fptoui .* : f32 to i32", unsigned)
+        @test !occursin(r"arith\.fptoui .* : bf16", unsigned)
 
         # A kernel compiled for the host keeps `arith`.
         @test occursin(r"arith\.addf .* : f32", lower(matmul!, Tuple{S(Float32), S(Float32), S(Float32)}))
@@ -611,6 +751,52 @@ end
         )
         @test occursin("vector.load", lower(loads_last_columns!, Tuple{T48, T16}))
         @test_throws "covers elements -3 to 12" lower(loads_from_column_zero!, Tuple{T48, T16})
+    end
+
+    @testset "unsigned lanes and scalars" begin
+        # Integers are signless in MLIR: each operation says how it reads them.
+        ir = lower(unsigned_lanes!, Tuple{Tile{UInt16, Tuple{128}}, Tile{UInt16, Tuple{128}}})
+        @test occursin(r"arith\.maxui .*vector<32xi16>", ir)
+        @test occursin(r"arith\.minui .*vector<32xi16>", ir)
+        @test occursin(r"arith\.divui .*vector<32xi16>", ir)
+        @test occursin(r"arith\.cmpi ult, .*vector<32xi16>", ir)
+        # The vector unit's reduction is signed: unsigned lanes are reduced with
+        # their top bits flipped.
+        @test occursin(r"arith\.xori .*vector<32xi16>", ir)
+        @test occursin(r"vector\.reduction <maxsi>, .*vector<32xi16>", ir)
+        @test occursin(r"arith\.xori .*: i16", ir)
+        @test !occursin(r"arith\.(maxsi|minsi|divsi)|<maxui>|cmpi slt", ir)
+        signed = lower(unsigned_lanes!, Tuple{Tile{Int16, Tuple{128}}, Tile{Int16, Tuple{128}}})
+        @test occursin(r"arith\.maxsi .*vector<32xi16>", signed)
+        @test occursin(r"vector\.reduction <maxsi>, .*vector<32xi16>", signed)
+        @test !occursin("arith.xori", signed)
+        @test occursin(r"arith\.cmpi slt, .*vector<32xi16>", signed)
+        @test_throws "8-bit lanes compare as signed only" lower(
+            unsigned_lanes!, Tuple{Tile{UInt8, Tuple{128}}, Tile{UInt8, Tuple{128}}}
+        )
+        @test_throws "narrows signed integers" lower(
+            narrows_unsigned!, Tuple{Tile{UInt32, Tuple{64}}, Tile{UInt8, Tuple{64}}}
+        )
+        # A kernel compiled on its own narrows without setting the core up.
+        @test occursin("aievec.srs", lower(narrows!, Tuple{Tile{Int32, Tuple{64}}, Tile{Int8, Tuple{64}}}))
+        scalar = lower(unsigned_scalars!, Tuple{Tile{UInt32, Tuple{4}}, Tile{Float32, Tuple{4}}})
+        @test occursin("arith.cmpi ult", scalar)
+        @test occursin("arith.divui", scalar) && occursin("arith.remui", scalar)
+        @test occursin("arith.uitofp", scalar) && occursin("arith.fptoui", scalar)
+        @test !occursin(r"arith\.(divsi|remsi|sitofp|fptosi)|cmpi slt", scalar)
+    end
+
+    @testset "subtracting a widened vector" begin
+        # A zero is added to the widened subtrahend, so that mlir-aie 1.5.0 does
+        # not swap the operands of the subtraction (Xilinx/mlir-aie#4187).
+        ir = lower(subtracts_widened!, Tuple{Tile{Float32, Tuple{16}}, Tile{BFloat16, Tuple{16}}, Tile{Float32, Tuple{16}}})
+        a = match(r"(%\w+) = vector\.load %arg0", ir)[1]
+        wide = match(r"(%\w+) = arith\.extf %\w+ : vector<16xbf16> to vector<16xf32>", ir)[1]
+        zero = match(r"(%\w+) = vector\.broadcast %\w+ : f32 to vector<16xf32>", ir)[1]
+        sum = match(Regex("(%\\w+) = arith\\.addf $wide, $zero : vector<16xf32>"), ir)
+        @test sum !== nothing
+        @test occursin("arith.subf $a, $(sum[1]) : vector<16xf32>", ir)
+        @test occursin("arith.constant 0.000000e+00 : f32", ir)
     end
 
     @testset "vector kernels" begin
@@ -722,4 +908,5 @@ end
     end
 
     include("dataflow.jl")
+    include("linalg.jl")
 end

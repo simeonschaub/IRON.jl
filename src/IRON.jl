@@ -41,6 +41,24 @@ side of a transfer ([`fill!`](@ref), [`drain!`](@ref)) and either side of a FIFO
 of the buffer in storage order. A long runtime sequence is paced with
 [`await!`](@ref) and [`free!`](@ref). `examples/matmul_whole_array.jl` puts these
 together.
+
+Matrix products need none of this written out. `*` and [`mul!`](@ref) on
+[`NPUArray`](@ref) matrices run a design on the whole array that is compiled for
+their sizes the first time and kept. Under [`@fuse`](@ref), the elementwise
+functions broadcast over a product run in the cores that compute it, and several
+products run as one launch, which is how a network is written:
+
+```julia
+using NNlib: relu, softmax
+
+@fuse function mlp(x, W1, b1, W2, b2)
+    h = BFloat16.(relu.(W1 * x .+ b1))
+    return softmax(W2 * h .+ b2; dims = 1)
+end
+```
+
+NNlib's `softmax` and `relu` fuse into products with IRON's extension for NNlib,
+which `using NNlib` loads.
 """
 module IRON
 
@@ -50,6 +68,7 @@ using IRStructurizer
 using Adapt: Adapt, adapt
 using CompilerCaching: ObjCache
 using GPUArraysCore: GPUArraysCore, AbstractGPUArray, @allowscalar
+using LinearAlgebra: LinearAlgebra, mul!
 
 import AIE_LLVM_Toolchain_jll
 using mlir_aie_jll: mlir_aie_jll, aiecc
@@ -75,13 +94,21 @@ include("compiler/aiecc.jl")
 include("array.jl")
 include("runtime.jl")
 
+include("linalg/kernels.jl")
+include("linalg/fusion.jl")
+include("linalg/design.jl")
+include("linalg/plan.jl")
+
 export Tile, Vec, Mat
 export vload, vstore!, vbroadcast, vconvert, vmatmul, vtranspose, vwindow
+export vlt, veq, vselect, vreinterpret, vsrs
 export AIEDevice, npu1, npu2
 export ObjectFifo, Endpoint, producer, consumer
 export Worker, acquire!, release!
 export Runtime, start!, link!, drain!, await!, free!, Program
 export generate_mlir
 export NPUArray, @allowscalar
+export @fuse, MatMul, mul!, Fused, matmul_program, matmul_transposed_program
+export shift_round_saturate
 
 end # module

@@ -49,7 +49,9 @@ function matrix_type(ctx::IR.Context, ::Type{Mat{R, C, T}}) where {R, C, T}
 end
 
 # Julia intrinsic => (MLIR builder, cmpi predicate or nothing).
-# arith.cmpi predicates: 0 eq, 1 ne, 2 slt, 3 sle, 4 sgt, 5 sge.
+# arith.cmpi predicates: 0 eq, 1 ne, 2 slt, 3 sle, 4 sgt, 5 sge, 6 ult, 7 ule.
+# Integers are signless in MLIR, so the unsigned intrinsics have operations of
+# their own.
 const ARITH_OPS = Dict{Any, Tuple{Any, Union{Nothing, Int}}}(
     Base.add_int => (arith.addi, nothing),
     Base.sub_int => (arith.subi, nothing),
@@ -57,6 +59,10 @@ const ARITH_OPS = Dict{Any, Tuple{Any, Union{Nothing, Int}}}(
     Base.sdiv_int => (arith.divsi, nothing),
     Base.srem_int => (arith.remsi, nothing),
     Base.checked_srem_int => (arith.remsi, nothing),
+    Base.udiv_int => (arith.divui, nothing),
+    Base.checked_udiv_int => (arith.divui, nothing),
+    Base.urem_int => (arith.remui, nothing),
+    Base.checked_urem_int => (arith.remui, nothing),
     Base.and_int => (arith.andi, nothing),
     Base.or_int => (arith.ori, nothing),
     Base.xor_int => (arith.xori, nothing),
@@ -66,6 +72,8 @@ const ARITH_OPS = Dict{Any, Tuple{Any, Union{Nothing, Int}}}(
     Base.div_float => (arith.divf, nothing),
     Base.slt_int => (arith.cmpi, 2),
     Base.sle_int => (arith.cmpi, 3),
+    Base.ult_int => (arith.cmpi, 6),
+    Base.ule_int => (arith.cmpi, 7),
     Base.eq_int => (arith.cmpi, 0),
     Base.ne_int => (arith.cmpi, 1),
     Base.:(===) => (arith.cmpi, 0),
@@ -85,7 +93,9 @@ const CONVERT_OPS = Dict{Any, Any}(
     Base.zext_int => arith.extui,
     Base.trunc_int => arith.trunci,
     Base.sitofp => arith.sitofp,
+    Base.uitofp => arith.uitofp,
     Base.fptosi => arith.fptosi,
+    Base.fptoui => arith.fptoui,
 )
 
 """
@@ -210,7 +220,7 @@ end
 
 const NARROW_FLOATS = (Float16, Core.BFloat16)
 const FLOAT_ARITH = (Base.add_float, Base.sub_float, Base.mul_float, Base.div_float)
-const FLOAT_CONVERSIONS = (Base.fpext, Base.fptrunc, Base.sitofp, Base.fptosi)
+const FLOAT_CONVERSIONS = (Base.fpext, Base.fptrunc, Base.sitofp, Base.uitofp, Base.fptosi, Base.fptoui)
 
 """
     EXTERNAL_FUNCTIONS
@@ -228,16 +238,21 @@ const EXTERNAL_FUNCTIONS = Base.ScopedValues.ScopedValue{Union{Nothing, Dict{Str
 const EXTERNAL_CALL = "iron.external_call"
 
 # Call the function `name` of the core's runtime with `args`, returning its result
-# of type `result`.
-function external_call!(kc, block::IR.Block, name::String, args::Vector{IR.Value}, result::IR.Type)
-    EXTERNAL_FUNCTIONS[][name] = "($(join(string.(IR.type.(args)), ", "))) -> $result"
+# of type `result`, or `nothing` for a function without one.
+external_call!(kc::KernelContext, block::IR.Block, name::String, args::Vector{IR.Value}, result) =
+    external_call!(kc.ctx, block, name, args, result)
+function external_call!(
+        ctx::IR.Context, block::IR.Block, name::String, args::Vector{IR.Value},
+        result::Union{Nothing, IR.Type},
+    )
+    EXTERNAL_FUNCTIONS[][name] = "($(join(string.(IR.type.(args)), ", "))) -> $(something(result, "()"))"
     op = create_op(
-        EXTERNAL_CALL, loc(kc.ctx);
-        operands = args, results = IR.Type[result],
-        properties = ["callee" => IR.FlatSymbolRefAttribute(name; context = kc.ctx)],
+        EXTERNAL_CALL, loc(ctx);
+        operands = args, results = result === nothing ? IR.Type[] : IR.Type[result],
+        properties = ["callee" => IR.FlatSymbolRefAttribute(name; context = ctx)],
     )
     push!(block, op)
-    return IR.result(op, 1)
+    return result === nothing ? nothing : IR.result(op, 1)
 end
 
 # Whether the scalar operation or conversion `fn` (one of `FLOAT_ARITH` and
@@ -267,9 +282,9 @@ function emit_core_float!(kc::KernelContext, block::IR.Block, jblock, inst, fn, 
     S = argtype(jblock, ops[2])
     x = lookup!(kc, block, ops[2])
     (fn === Base.fpext || fn === Base.fptrunc) && return convert_core_float!(kc, block, x, S, T)
-    if fn === Base.fptosi
+    if fn === Base.fptosi || fn === Base.fptoui
         x = convert_core_float!(kc, block, x, S, Float32)
-        return push_result!(block, arith.fptosi(x; out = mlir_type(kc.ctx, T), location = loc(kc.ctx)))
+        return push_result!(block, CONVERT_OPS[fn](x; out = mlir_type(kc.ctx, T), location = loc(kc.ctx)))
     end
     return error(
         "IRON: cannot convert $S to $T on a core: the core compiler's conversion does \
@@ -410,6 +425,10 @@ function emit_call!(kc::KernelContext, block::IR.Block, jblock, inst)
     return nothing
 end
 
+# Whether an argument of type `T` is known from its type alone, so that a kernel
+# has no value for it: a singleton, or a type passed as an argument.
+isghost(@nospecialize(T)) = Base.issingletontype(T) || Base.isType(T)
+
 # A call the optimizer left out of line: a Julia function of the kernel's own,
 # such as a micro-kernel called from a core program. It is compiled the way the
 # kernel itself is and emitted in place, so the core stays one function. Only
@@ -427,9 +446,7 @@ function emit_nested_call!(kc::KernelContext, block::IR.Block, jblock, inst, fn,
         "IRON: no lowering registered for $fn, and it cannot be compiled as a nested \
         call because its result is used"
     )
-    values = IR.Value[
-        lookup!(kc, block, o) for (o, T) in zip(ops, types) if !Base.issingletontype(T)
-    ]
+    values = IR.Value[lookup!(kc, block, o) for (o, T) in zip(ops, types) if !isghost(T)]
     compile_kernel!(kc.ctx, block, fn, Tuple{types...}, values)
     return nothing
 end
@@ -601,7 +618,7 @@ function compile_kernel!(
     # Parameters are referenced as Core.Argument(i+1); Argument(1) is #self#. A
     # parameter of singleton type (a FIFO handle, a `Val`) is compile-time
     # information only: it has no MLIR value and takes none from `args`.
-    bound = [i for (i, T) in enumerate(argtypes.parameters) if !Base.issingletontype(T)]
+    bound = [i for (i, T) in enumerate(argtypes.parameters) if !isghost(T)]
     length(bound) == length(args) || error(
         "IRON: $f takes $(length(bound)) run-time arguments for $argtypes, but \
         $(length(args)) MLIR values were supplied"

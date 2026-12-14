@@ -1,0 +1,365 @@
+# The programs the cores run in a whole-array matrix multiply (see `design.jl`): the
+# tile kernels for `Int8` and `BFloat16` operands, and the core programs that hold
+# a tile of the result while the operand tiles that contribute to it go by.
+
+const BFloat16 = Core.BFloat16
+
+"""
+    acctype(T) -> Type
+
+The element type a product of two matrices of `T` is accumulated in on the NPU:
+`Int32` for `Int8`, `Float32` for `BFloat16`. It is the element type of `A * B`.
+"""
+acctype(::Type{Int8}) = Int32
+acctype(::Type{BFloat16}) = Float32
+acctype(::Type{T}) where {T} = error(
+    "IRON: the NPU multiplies matrices of Int8 and of BFloat16; there is no matrix \
+    product for $T"
+)
+
+# How a core wants its tiles: an `m x k` tile of A as strips of `R` rows and a
+# `k x n` tile of B as strips of `Q` rows, so that a block of the vector unit's
+# product is contiguous in memory. The `BFloat16` kernel works on whole columns,
+# which a plain matrix already has contiguous.
+striprows(::Type{Int8}, m, k) = (8, 8)
+striprows(::Type{BFloat16}, m, k) = (m, k)
+
+# The default number of rows in a core's tile of A and C. A compute tile has
+# 64 KiB for two tiles of A, two of B, one of C and the stack; with 64-square
+# tiles of B that leaves room for 128 rows of `Int8` but only 64 of `BFloat16`.
+# Taller tiles halve how often B is resent and double the length of the
+# contiguous runs the host's DMA reads from A.
+tilerows(::Type{Int8}) = 128
+tilerows(::Type{BFloat16}) = 64
+
+# --- Int8 -----------------------------------------------------------------------
+
+# The number of 8x8 blocks of C worked on at once. Their accumulators are
+# independent, and interleaving their multiplies keeps the vector unit busy while
+# each one's result is still in the pipeline.
+const BLOCKS = 4
+
+# `c += a * b` for one tile of each, with the 8x8 by 8x8 block product. `a` is `MB`
+# strips of 8 rows, `b` is `KB` strips of 8 rows, and `c` is laid out like `a`.
+function matmul_tile!(
+        a::Tile{Int8, Tuple{8, K, MB}}, b::Tile{Int8, Tuple{8, N, KB}},
+        c::Tile{Int32, Tuple{8, N, MB}},
+    ) where {K, N, MB, KB}
+    for bi in 1:MB, j in 1:(8 * BLOCKS):N
+        mac_blocks!(a, b, c, bi, j)
+    end
+    return nothing
+end
+
+# `BLOCKS` neighboring blocks of strip `bi` of C, starting at column `j`: load
+# them, add the products of the `KB` block pairs that contribute, store them. The
+# loop over `KB` is written out because a multiply is a single instruction and a
+# loop branch costs several. With `transposed`, `a` holds blocks of A' (block `kk`
+# of strip `bi` at column `8 * (bi - 1) + 1` of page `kk`) and each is transposed
+# after loading.
+function mac_blocks_body(KB, transposed)
+    acc = [Symbol(:acc, u) for u in 1:BLOCKS]
+    col = [:(j + $(8 * (u - 1))) for u in 1:BLOCKS]
+    body = Expr(:block, Expr(:meta, :inline))
+    for u in 1:BLOCKS
+        push!(body.args, :($(acc[u]) = vload(Mat{8, 8, Int32}, c, 1, $(col[u]), bi)))
+    end
+    for kk in 1:KB
+        if transposed
+            push!(body.args, :(av = transpose(vload(Mat{8, 8, Int8}, a, 1, 8 * (bi - 1) + 1, $kk))))
+        else
+            push!(body.args, :(av = vload(Mat{8, 8, Int8}, a, 1, $(8 * (kk - 1) + 1), bi)))
+        end
+        for u in 1:BLOCKS
+            bv = :(vload(Mat{8, 8, Int8}, b, 1, $(col[u]), $kk))
+            push!(body.args, :($(acc[u]) = vmatmul(av, $bv, $(acc[u]))))
+        end
+    end
+    for u in 1:BLOCKS
+        push!(body.args, :(vstore!($(acc[u]), c, 1, $(col[u]), bi)))
+    end
+    push!(body.args, :(return nothing))
+    return body
+end
+
+@generated mac_blocks!(
+    a::Tile{Int8, Tuple{8, K, MB}}, b::Tile{Int8, Tuple{8, N, KB}},
+    c::Tile{Int32, Tuple{8, N, MB}}, bi, j,
+) where {K, N, MB, KB} = mac_blocks_body(KB, false)
+
+@generated mac_blocks_transposed!(
+    a::Tile{Int8, Tuple{8, M, KB}}, b::Tile{Int8, Tuple{8, N, KB}},
+    c::Tile{Int32, Tuple{8, N, MB}}, bi, j,
+) where {M, N, MB, KB} = mac_blocks_body(KB, true)
+
+# With A transposed: `c += a' * b`, where `a` is the `k x m` tile of A' as `KB`
+# strips of 8 rows, like `b`.
+function matmul_transposed_tile!(
+        a::Tile{Int8, Tuple{8, M, KB}}, b::Tile{Int8, Tuple{8, N, KB}},
+        c::Tile{Int32, Tuple{8, N, MB}},
+    ) where {M, N, MB, KB}
+    for bi in 1:MB, j in 1:(8 * BLOCKS):N
+        mac_blocks_transposed!(a, b, c, bi, j)
+    end
+    return nothing
+end
+
+# --- BFloat16 -------------------------------------------------------------------
+
+# `c += a * b` for one tile of each, all plain matrices. The vector unit multiplies
+# 16 `BFloat16` lanes into a `Float32` accumulator, so a column of C is `M / 16`
+# accumulators, each taking a column of `a` times one element of `b` per step.
+# (The unit also has a 4x8 by 8x4 `BFloat16` block product, reachable with
+# `vmatmul`, but it is expanded into eight such multiplies plus shuffles and is
+# several times slower than this.)
+matmul_tile!(
+    a::Tile{BFloat16, Tuple{M, K, 1}}, b::Tile{BFloat16, Tuple{K, N, 1}},
+    c::Tile{Float32, Tuple{M, N, 1}},
+) where {M, K, N} = mac_columns!(a, b, c, Val(M), Val(1))
+
+# The product of the first `R` rows of `a` and of its columns from `K0` on with the
+# matching rows of `b`, added into the first `R` rows of `c`. A design whose
+# matrices are not whole tiles uses a part of a tile this way.
+#
+# The loop along K is one step per iteration: it compiles to a hardware loop,
+# which has no branch to amortize, and written out several steps at a time it
+# needs more vector registers than there are.
+@generated function mac_columns!(
+        a::Tile{BFloat16, Tuple{M, K, 1}}, b::Tile{BFloat16, Tuple{K, N, 1}},
+        c::Tile{Float32, Tuple{M, N, 1}}, ::Val{R}, ::Val{K0},
+    ) where {M, K, N, R, K0}
+    U = R ÷ 16
+    acc = [Symbol(:acc, u) for u in 1:U]
+    row = [16 * (u - 1) + 1 for u in 1:U]
+    load = [:($(acc[u]) = vload(Vec{16, Float32}, c, $(row[u]), j, 1)) for u in 1:U]
+    mac = map(1:U) do u
+        av = :(Vec{16, Float32}(vload(Vec{16, BFloat16}, a, $(row[u]), kk, 1)))
+        :($(acc[u]) = muladd($av, bv, $(acc[u])))
+    end
+    store = [:(vstore!($(acc[u]), c, $(row[u]), j, 1)) for u in 1:U]
+    body = quote
+        for j in 1:N
+            $(load...)
+            for kk in $K0:K
+                bv = Vec{16, Float32}(Vec{16, BFloat16}(b[kk, j, 1]))
+                $(mac...)
+            end
+            $(store...)
+        end
+        return nothing
+    end
+    return Expr(:block, Expr(:meta, :inline), body.args...)
+end
+
+# --- core programs --------------------------------------------------------------
+
+function zero_tile!(c::Tile{S, Tuple{R, N, MB}}) where {S, R, N, MB}
+    z = zero(Vec{16, S})
+    if R >= 16
+        for bi in 1:MB, j in 1:N, i in 1:16:R
+            vstore!(z, c, i, j, bi)
+        end
+    else
+        for bi in 1:MB, j in 1:(16 ÷ R):N
+            vstore!(z, c, 1, j, bi)
+        end
+    end
+    return nothing
+end
+
+# In the staged design a tile of `Int8` operands is strips of blocks, and all of
+# it is computed with, whatever part of it a product uses.
+zero_rows!(c::Tile{Int32, Tuple{8, N, MB}}, ::Val) where {N, MB} = zero_tile!(c)
+mac_columns!(
+    a::Tile{Int8, Tuple{8, K, MB}}, b::Tile{Int8, Tuple{8, N, KB}},
+    c::Tile{Int32, Tuple{8, N, MB}}, ::Val, ::Val{1},
+) where {K, N, MB, KB} = matmul_tile!(a, b, c)
+
+# The first `R` rows of a plain matrix tile.
+function zero_rows!(c::Tile{S, Tuple{M, N, 1}}, ::Val{R}) where {S, M, N, R}
+    z = zero(Vec{16, S})
+    for j in 1:N, i in 1:16:R
+        vstore!(z, c, i, j, 1)
+    end
+    return nothing
+end
+
+# What one core runs: hold a C tile across the `KT` tile pairs that add into it.
+function matmul_core(a, b, c, ::Val{KT}) where {KT}
+    ct = acquire!(c)
+    zero_tile!(ct)
+    for _ in 1:KT
+        matmul_tile!(acquire!(a), acquire!(b), ct)
+        release!(a)
+        release!(b)
+    end
+    release!(c)
+    return nothing
+end
+
+function matmul_transposed_core(a, b, c, ::Val{KT}) where {KT}
+    ct = acquire!(c)
+    zero_tile!(ct)
+    for _ in 1:KT
+        matmul_transposed_tile!(acquire!(a), acquire!(b), ct)
+        release!(a)
+        release!(b)
+    end
+    release!(c)
+    return nothing
+end
+
+"""
+    CoreStage{Active,Tiles,Full,K0,R,F,O}()
+
+What a core does for one product of a staged design (see [`matmul_program`](@ref)):
+it computes `Tiles` tiles of the result, each from `Full` whole pairs of operand
+tiles and, if `K0 > 1`, a last pair of which the columns of A (and rows of B) from
+`K0` on count. It uses the first `R` rows of its tiles, applies the function `F()`
+(a [`Fused`](@ref), or `nothing`) and stores the result with element type `O`.
+
+A core that is not `Active` in the product has no tile of it to compute. It still
+receives the tiles of B that go to its row of the array, and takes them off the
+FIFO: `Tiles` of them.
+"""
+struct CoreStage{Active, Tiles, Full, K0, R, F, O} end
+
+# Add one pair of operand tiles into `tile`.
+@inline function accumulate!(a, b, tile, r::Val, k0::Val)
+    mac_columns!(acquire!(a), acquire!(b), tile, r, k0)
+    release!(a)
+    release!(b)
+    return nothing
+end
+
+# The statements of one stage. With `inplace` a tile of the result is accumulated
+# where it is sent from; otherwise in `acc`, a buffer of the core's own, from which
+# the stage's function writes the tile to send.
+function stage_code(::Type{CoreStage{Active, Tiles, Full, K0, R, F, O}}, inplace::Bool) where {Active, Tiles, Full, K0, R, F, O}
+    Active || return quote
+        for _ in 1:$Tiles
+            acquire!(b)
+            release!(b)
+        end
+    end
+    f = F === Nothing ? nothing : F()
+    last = K0 > 1 ? :(accumulate!(a, b, tile, Val($R), Val($K0))) : nothing
+    return quote
+        for _ in 1:$Tiles
+            load_arguments!($f, a, ev, Val($R))
+            tile = $(inplace ? :(acquire!(c)) : :acc)
+            zero_rows!(tile, Val($R))
+            for _ in 1:$Full
+                accumulate!(a, b, tile, Val($R), Val(1))
+            end
+            $last
+            store_tile!($f, tile, $(inplace ? :tile : :(acquire!(c))), ev, Val($R), $O)
+            release!(c)
+        end
+    end
+end
+
+"""
+    ColumnStage{Take,Cores,Rounds,Blocks,MB,Q,M,F}()
+
+What a core does in a [`ColumnPass`](@ref), which computes the function `F()` (a
+[`Fused`](@ref)) of columns of `M` rows: `Rounds` times, the function of `Q`
+columns, which reach it as `Blocks` blocks of `MB` rows each. The blocks arrive
+on B's FIFO, which all cores of a row of the array share: the block for this
+core is number `Take` of every `Cores` objects, and with `Take = 0` none is.
+
+With one block the core has its columns whole: it makes each reduction and then
+the result from the block it holds, in which it keeps what the last reduction is
+taken over if the result is a function of that (the exponentials of a softmax).
+With more, the blocks of its columns go by once for every reduction, which the
+core carries from block to block, and once more for the result.
+"""
+struct ColumnStage{Take, Cores, Rounds, Blocks, MB, Q, M, F} end
+
+# Take objects off B's FIFO up to this core's block, which is copied so that the
+# object is free for the cores behind this one, and on to the last for this step.
+@inline function take_block!(b, work, ::Val{Take}, ::Val{Cores}) where {Take, Cores}
+    for _ in 1:(Take - 1)
+        acquire!(b)
+        release!(b)
+    end
+    load_block!(work, acquire!(b))
+    release!(b)
+    for _ in 1:(Cores - Take)
+        acquire!(b)
+        release!(b)
+    end
+    return nothing
+end
+
+function stage_code(::Type{ColumnStage{Take, Cores, Rounds, Blocks, MB, Q, M, F}}, inplace::Bool) where {Take, Cores, Rounds, Blocks, MB, Q, M, F}
+    inplace && error("IRON: a pass over columns needs the cores' buffer for a tile of the product")
+    f = F()
+    reductions = length(column_reductions(F.parameters[1]))
+    streamed = Blocks > 1
+    Take == 0 && return quote
+        for _ in 1:$(Rounds * Blocks * Cores * (streamed ? reductions + 1 : 1))
+            acquire!(b)
+            release!(b)
+        end
+    end
+    take = :(take_block!(b, acc, Val($Take), Val($Cores)))
+    # The blocks of a column: whole ones, one that the column ends in, and
+    # padding.
+    whole, rest = M ÷ MB, M % MB
+    padding = Blocks - whole - (rest > 0)
+    code = Any[]
+    streamed || push!(code, take)
+    # A core that holds its columns whole computes what the last reduction is
+    # taken over once, and the result from that.
+    keep = !streamed && keeps_operand(F.parameters[1])
+    for p in 1:reductions
+        reduce(rows) = :(reduce_block!($f, acc, Val($p), Val($MB), Val($Q), Val($rows), Val($(keep && p == reductions))))
+        push!(code, :(start_reduction!($f, acc, Val($p), Val($Q))))
+        if streamed
+            push!(
+                code, quote
+                    for _ in 1:$whole
+                        $take
+                        $(reduce(MB))
+                    end
+                end
+            )
+            rest > 0 && push!(code, take, reduce(rest))
+            push!(
+                code, quote
+                    for _ in 1:$(padding * Cores)
+                        acquire!(b)
+                        release!(b)
+                    end
+                end
+            )
+        else
+            push!(code, reduce(M))
+        end
+    end
+    push!(
+        code, quote
+            for _ in 1:$Blocks
+                $(streamed ? take : nothing)
+                store_block!($f, acc, acquire!(c), Val($MB), Val($Q), Val($keep))
+                release!(c)
+            end
+        end
+    )
+    return quote
+        for _ in 1:$Rounds
+            $(code...)
+        end
+    end
+end
+
+# The program of a core in a staged design: its stages one after the other. Every
+# launch runs all of them, so the program starts each launch at the first.
+staged_core(a, b, c, acc, ev, stages::Tuple) = run_stages!(a, b, c, acc, ev, stages)
+staged_inplace_core(a, b, c, ev, stages::Tuple) = run_stages!(a, b, c, nothing, ev, stages)
+
+@generated function run_stages!(a, b, c, acc, ev, ::Stages) where {Stages <: Tuple}
+    code = Any[stage_code(S, acc === Nothing) for S in Stages.parameters]
+    return Expr(:block, Expr(:meta, :inline), code..., :(return nothing))
+end

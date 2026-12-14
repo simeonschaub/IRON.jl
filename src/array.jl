@@ -16,10 +16,12 @@
 An `N`-dimensional array of `T` living in NPU-resident memory, backed by an XRT
 buffer object.
 
-Construct one by copying a host array with `NPUArray(A)`, or allocate a zeroed
-buffer of a given shape with `NPUArray{T}(undef, dims...)` (or, shaped like a
-kernel tile, `NPUArray{T}(undef, Tile{T,Dims})`). Copy the contents back to the
-host with `Array(x)`.
+Construct one by copying a host array with `NPUArray(A)`, or allocate a buffer of
+a given shape with `NPUArray{T}(undef, dims...)` (or, shaped like a kernel tile,
+`NPUArray{T}(undef, Tile{T,Dims})`). As for an `Array`, the contents of an `undef`
+buffer are not defined: it is for a launch to write, and `fill!(x, v)` sets every
+element where a value is needed, as in `fill!(NPUArray{T}(undef, dims...), 0)`.
+Copy the contents back to the host with `Array(x)`.
 
 Pass `NPUArray`s to [`run!`](@ref) as the design's buffers. As a launch argument
 each one adapts to the kernel's [`Tile`](@ref) view via `Adapt.adapt`.
@@ -27,10 +29,29 @@ each one adapts to the kernel's [`Tile`](@ref) view via `Adapt.adapt`.
 Scalar indexing is disallowed by default -- touching one element still crosses to
 the device and back to keep the host mapping coherent -- so wrap any deliberate
 scalar access in `@allowscalar` (re-exported from GPUArraysCore).
+
+An array that a matrix product was to store into, in a launch that failed or
+was not run because one before it failed, has no defined contents: reading it,
+or running a design on it, is an error until all of it is stored into again
+(with `fill!`, `copyto!` from an `Array`, or as the destination of a product).
 """
 mutable struct NPUArray{T, N} <: AbstractGPUArray{T, N}
     bo::Union{XRT.XRTWrap.BO, Nothing}  # XRT buffer object (owned; freed with the array by the GC)
     data::Array{T, N}   # host mapping of the buffer's memory (own = false)
+    # Why the contents are not defined, when a launch that was to store into the
+    # array failed; `nothing` otherwise.
+    undefined::Union{Nothing, String}
+    NPUArray{T, N}(bo, data::Array{T, N}) where {T, N} = new{T, N}(bo, data, nothing)
+end
+
+# Fail if `a` has no defined contents (see `NPUArray`).
+function check_defined(a::NPUArray)
+    a.undefined === nothing && return nothing
+    return error(
+        "IRON: this $(summary(a)) has no defined contents: $(a.undefined). Store into \
+        all of it (`fill!`, `copyto!` from an `Array`, or as the destination of a \
+        matrix product) to use it again"
+    )
 end
 
 function NPUArray(A::AbstractArray{T, N}) where {T, N}
@@ -42,12 +63,7 @@ end
 
 NPUArray{T}(u::UndefInitializer, dims::Integer...) where {T} = NPUArray{T}(u, map(Int, dims))
 
-function NPUArray{T}(::UndefInitializer, dims::Dims{N}) where {T, N}
-    a = _npu_empty(T, dims)
-    fill!(a.data, zero(T))
-    _bo_sync_to_device(a.bo)
-    return a
-end
+NPUArray{T}(::UndefInitializer, dims::Dims) where {T} = _npu_empty(T, dims)
 
 # Allocate a buffer shaped like a kernel tile, the common case for a design output.
 NPUArray{T}(u::UndefInitializer, ::Type{Tile{T, Dims}}) where {T, Dims} =
@@ -72,6 +88,8 @@ Base.IndexStyle(::Type{<:NPUArray}) = IndexLinear()
 function Base.getindex(a::NPUArray, i::Int)
     @boundscheck checkbounds(a, i)
     GPUArraysCore.assertscalar("getindex")
+    flush!()
+    check_defined(a)
     _bo_sync_from_device(a.bo)
     return @inbounds a.data[i]
 end
@@ -79,6 +97,8 @@ end
 function Base.setindex!(a::NPUArray{T}, v, i::Int) where {T}
     @boundscheck checkbounds(a, i)
     GPUArraysCore.assertscalar("setindex!")
+    flush!()
+    check_defined(a)
     @inbounds a.data[i] = convert(T, v)
     _bo_sync_to_device(a.bo)
     return a
@@ -97,6 +117,8 @@ Base.similar(::Type{<:NPUArray{T}}, dims::Dims) where {T} = NPUArray{T}(undef, d
 Copy an NPU-resident buffer back to a host `Array`.
 """
 function Base.Array(a::NPUArray)
+    flush!()
+    check_defined(a)
     _bo_sync_from_device(a.bo)
     return copy(a.data)
 end
@@ -105,6 +127,8 @@ Base.collect(a::NPUArray) = Array(a)
 # Whole-buffer copies between a host array and an NPU one, with the sync each
 # direction needs and no intermediate array.
 function Base.copyto!(dst::Array, src::NPUArray)
+    flush!()
+    check_defined(src)
     _bo_sync_from_device(src.bo)
     copyto!(dst, src.data)
     return dst
@@ -112,9 +136,20 @@ end
 Base.copyto!(dst::AbstractArray, src::NPUArray) = copyto!(dst, Array(src))
 
 function Base.copyto!(dst::NPUArray, src::Array)
+    flush!()
+    length(src) == length(dst) || check_defined(dst)
     copyto!(dst.data, src)
+    dst.undefined = nothing
     _bo_sync_to_device(dst.bo)
     return dst
+end
+
+function Base.fill!(a::NPUArray{T}, v) where {T}
+    flush!()
+    fill!(a.data, convert(T, v))
+    a.undefined = nothing
+    _bo_sync_to_device(a.bo)
+    return a
 end
 
 # Displaying follows the GPUArrays convention: copy to the host once and let Base

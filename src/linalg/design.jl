@@ -1,0 +1,722 @@
+# Matrix multiplication on the whole NPU2 array: `C = A * B` for matrices far larger
+# than a compute tile holds, on up to 32 cores, with the vector unit's
+# multiply-accumulate.
+#
+# The array is 8 columns of 4 compute tiles. Core (r, c) computes an `m x n` tile of
+# C at a time:
+#
+#   * A is cut into bands of `m` rows. Column `c` of the array takes one band at a
+#     time and streams it `k` columns at a time through its memory tile, which
+#     broadcasts each `m x k` tile to the 4 cores of the column.
+#   * B is cut into bands of `n` columns. Row `r` of the array takes one band at a
+#     time, `k` rows at a time, and its memory tile broadcasts each `k x n` tile to
+#     the 8 cores of the row.
+#   * A core holds its C tile while `K / k` pairs of A and B tiles go by, adding
+#     each product into it. The memory tile of column `c` joins the 4 C tiles of
+#     its cores into one `m x 4n` block and sends it to the host.
+#
+# So every A tile is used by 4 cores and every B tile by 8, and one pass over the
+# 32 cores yields an `8m x 4n` block of C. The host cuts the matrices up with DMA
+# access patterns alone: the buffers are the plain column-major matrices, and
+# nothing is copied or rearranged on the CPU.
+#
+# For `Int8` the vector unit multiplies small matrices whole: an 8x8 by 8x8 product
+# accumulated into 8x8 `Int32` is one instruction. A core therefore wants its tiles
+# as stacks of such blocks, and the memory tiles re-lay them on the way in and out
+# (`to_stream` below): an `m x k` tile of A arrives as `m / 8` strips of 8 rows.
+# For `BFloat16` the fastest form is 16 lanes multiplied into a `Float32`
+# accumulator, which works down the columns of plain matrices.
+#
+# That design is limited by how fast the host's DMAs read A, in runs of only `m`
+# bytes. A second `Int8` design, `matmul_transposed_program`, takes the transpose
+# of A instead (A stored row by row) and is about twice as fast:
+#
+#   * Both operands are then read down their columns, along K, in long runs. The
+#     memory tiles take them `run` rows at a time and hand them to the cores `k`
+#     rows at a time (a FIFO with a `consumer` tile type).
+#   * A band of `m` rows of A goes to a row of the array (8 cores) and a band of
+#     `n` columns of B to a column (4 cores). The band of B stays in the column's
+#     memory tile, which replays it for every band of A (`repeat`), so the host
+#     sends B once.
+#   * A block of A' loads as the transpose of the block the multiplier wants, and
+#     one shuffle instruction (`transpose`) turns it back.
+#   * Each column drains its C through both of its shim channels.
+
+# The memory of a compute tile, which its FIFO buffers, its own buffers and its
+# stack share.
+const CORE_MEMORY = 64 * 1024
+
+# The stack of a core of the staged design. A fused function keeps more vector
+# registers live than the multiply alone, and they are spilled there; `aiecc`
+# measures what a core needs and rejects a design that has less.
+const FUSED_STACK = 4096
+
+# The same where a function of whole columns is fused, which has all vectors of a
+# column live at once.
+const COLUMN_STACK = 6144
+
+"""
+    ColumnPass(; fused, rows, block, columns, cols, out)
+
+What follows a product of a staged design whose function reduces columns of more
+rows than a core holds (see [`matmul_program`](@ref)): the result of the product,
+a matrix of `Float32`, goes through the array once more, and the cores compute
+`fused`, a [`Fused`](@ref) function of its columns without arguments, into buffer
+`out`, a matrix of `Float32` of the same size. Of each column, the first `rows`
+rows count.
+
+The matrix is cut into blocks of `block` rows of `columns` columns, as many
+values as a tile of B holds of them, and `cols` columns of the array share the
+work: each core is sent the blocks of `columns` columns at a time, through the
+FIFO of B of its row of the array, and returns as many blocks of the result.
+Where `block` is all rows of the matrix, a core has its columns whole, and the
+matrix goes through once. Otherwise the blocks of a core's columns are sent once
+for every reduction in `fused`, which the core carries from block to block, and
+once more for the result; such blocks have at most 1023 rows, which is what the
+host's DMA sends of several columns in one transfer.
+"""
+Base.@kwdef struct ColumnPass
+    fused::Fused
+    rows::Int
+    block::Int
+    columns::Int
+    cols::Int
+    out::Int
+end
+
+"""
+    MatMulStage(; M, bands, cols, tilerows, K, N, fused=nothing, out, a, b, c,
+                arguments=0, columns=nothing)
+
+One product of a staged design (see [`matmul_program`](@ref)), as the array sees
+it. A has `M` rows, which `bands * cols` blocks of `m` rows cover, `m` being the
+height of the design's tiles; block `(i - 1) * cols + c` goes to column `c` of the
+array in pass `i`. A block starts `m` rows after the one before or, if that would
+take it past the end of A, `m` rows before the end: the last blocks then overlap
+the ones before, and their rows are computed twice. Of each block, the first
+`tilerows` rows are computed with. `K` and `N` are the sizes the operands share
+and the number of columns of B. `fused` is the [`Fused`](@ref) function the cores
+apply to the product and `out` the element type they store it in.
+
+`a`, `b`, `c` and `arguments` are the positions of the product's buffers among
+the design's: A, `M x K`; B, `K x N`; the result, a matrix of `out` with `N`
+columns laid out in blocks like A, in which a block takes as many rows as make up
+a tile of the design's result FIFO; and, for a function with vector arguments,
+the matrix that holds argument `q` in its column `q`, with the rows of A and as
+many columns as a tile of A. `columns` is the [`ColumnPass`](@ref) that the
+result then goes through, if any.
+"""
+Base.@kwdef struct MatMulStage
+    M::Int
+    bands::Int
+    cols::Int
+    tilerows::Int
+    K::Int
+    N::Int
+    fused::Union{Nothing, Fused} = nothing
+    out::Type
+    a::Int
+    b::Int
+    c::Int
+    arguments::Int = 0
+    columns::Union{Nothing, ColumnPass} = nothing
+end
+
+# The most vector arguments a fused function of a staged design with tiles `k`
+# wide takes: an argument takes a column of a tile of A, or 8 of them as `Int32`
+# in strips.
+max_arguments(::Type{T}, k::Integer) where {T} = T === Int8 ? k ÷ 8 : k
+
+# What a core of the staged design of `stages` with tiles of `m x k`, `k x n` and
+# `m x n` holds besides its FIFOs: the tile its arguments are copied to and its
+# stack, and the bytes of its memory that all of it takes.
+function staged_core(::Type{T}, stages::AbstractVector{MatMulStage}; m::Integer, k::Integer, n::Integer) where {T}
+    S = acctype(T)
+    OC = any(s -> s.out === T || s.columns !== nothing, stages) ? T : S
+    Q = maximum(s -> s.fused === nothing ? 0 : nargs(s.fused), stages)
+    arguments = T === Int8 ? Tile{T, Tuple{64, max(Q, 1), m ÷ 8}} : Tile{T, Tuple{m, max(Q, 1), 1}}
+    stack = any(s -> reduces_columns(s.fused) || s.columns !== nothing, stages) ? COLUMN_STACK : FUSED_STACK
+    used = sizeof(T) * 2 * (m * k + k * n) + sizeof(OC) * m * n + stack +
+        sizeof(T) * prod(size(arguments)) + (OC === S ? 0 : sizeof(S) * m * n)
+    return (; arguments, stack, used)
+end
+
+"""
+    matmul_program(T, stages; m=64, k=64, n=64, rows=4, window=2)
+
+The design that computes the products `stages` (a vector of [`MatMulStage`](@ref))
+one after another in one launch, on tiles of `m x k`, `k x n` and `m x n` and
+`rows` rows of the array. A later product can take the result of an earlier one as
+an operand: the launch waits for each product to be complete in its host buffer
+before it starts the next.
+
+All products share the design's FIFOs, tiles and routing, and each core runs the
+products in turn as stages of one program ([`CoreStage`](@ref)). What varies from
+one product to the next:
+
+- the sizes. `N` is a multiple of `rows * n`. `K` is at least `k`; where it is not
+  a multiple, the last tiles of A and B overlap the ones before, and the cores skip
+  what they have already added.
+- the number of rows, how much of the array is used for them and how much of a
+  tile: a product with few rows takes fewer columns of the array, or the first
+  `tilerows` rows of each tile. Blocks of rows overlap where `M` is not a
+  multiple of `m`.
+- the fused function and the element type of the result. The result FIFOs carry
+  `BFloat16` if any product stores that, and a `Float32` result then travels as
+  pairs of them, which takes `tilerows <= m ÷ 2`.
+- whether the result goes through a [`ColumnPass`](@ref), for a function of
+  columns that do not fit a tile. The design's result FIFOs then carry
+  `BFloat16`, and its tiles have 64 rows.
+
+For `Int8` operands the cores hold their tiles as strips of 8 rows and multiply
+them in 8 x 8 blocks, so the products are made of whole tiles: `M` a multiple of
+`m`, itself a multiple of 16, `K` of `k`, a multiple of 8, and `n` a multiple of
+$(8 * BLOCKS). The results of a design are all `Int32` or all `Int8`, the latter
+by [`shift_round_saturate`](@ref). The vector arguments of a fused function are
+`Int32`, and their buffer holds them as described for `pack_arguments!`.
+"""
+function matmul_program(
+        ::Type{T}, stages::AbstractVector{MatMulStage};
+        m::Integer = 64, k::Integer = 64, n::Integer = 64, rows::Integer = 4,
+        window::Integer = 2,
+    ) where {T}
+    S = acctype(T)
+    strips = T === Int8
+    isempty(stages) && error("IRON: a design needs at least one product")
+    (m % 16 == 0 && k % 2 == 0) || error(
+        "IRON: a core's $T tiles must be whole vectors and words: m a multiple of \
+        16 and k even; got $m x $k x $n"
+    )
+    (!strips || (k % 8 == 0 && n % (8 * BLOCKS) == 0)) || error(
+        "IRON: a core's Int8 tiles must be whole blocks: k a multiple of 8 and n \
+        of $(8 * BLOCKS); got $m x $k x $n"
+    )
+    1 <= rows <= 4 || error("IRON: the array has 4 rows of cores; got $rows")
+    cols = maximum(s -> s.cols, stages)
+    1 <= minimum(s -> s.cols, stages) && cols <= 8 ||
+        error("IRON: the array has 8 columns of cores; a product uses between 1 and 8")
+    # What the result FIFOs carry, and whether a tile is accumulated in place.
+    OC = any(s -> s.out === T || s.columns !== nothing, stages) ? T : S
+    inplace = OC === S
+    Q = maximum(s -> s.fused === nothing ? 0 : nargs(s.fused), stages)
+    for s in stages
+        (s.out === T || s.out === S) ||
+            error("IRON: a product of $T is stored as $T or $S, not as $(s.out)")
+        (!strips || (s.out === OC && s.M == s.bands * s.cols * m && s.K % k == 0)) || error(
+            "IRON: products of Int8 in one design are stored in one element type \
+            and made of whole tiles; got one of $(s.M) x $(s.K) stored as $(s.out) \
+            in a design with tiles of $m x $k and results of $OC"
+        )
+        (s.tilerows % 16 == 0 && 16 <= s.tilerows <= (s.out === OC ? m : m ÷ 2)) || error(
+            "IRON: a product stored as $(s.out) in a design with $m-row tiles of $OC \
+            uses a multiple of 16 rows of them, at most $(s.out === OC ? m : m ÷ 2); \
+            got $(s.tilerows)"
+        )
+        mc = m * sizeof(OC) ÷ sizeof(s.out)
+        (m <= s.M <= s.bands * s.cols * m && iseven(s.M - m)) || error(
+            "IRON: a product's $(s.bands * s.cols) blocks of $m rows must cover its \
+            rows, at least $m, and start at even rows; got M = $(s.M)"
+        )
+        (mc == m || (s.M == s.bands * s.cols * m && m % 32 == 0)) || error(
+            "IRON: a product stored as $(s.out) in a design with tiles of $OC is \
+            made of whole blocks of $m rows, a multiple of 32; got M = $(s.M)"
+        )
+        (s.N % (rows * n) == 0 && s.K >= k && s.bands >= 1) || error(
+            "IRON: a product needs N a multiple of $(rows * n) and K of at least $k; \
+            got K = $(s.K), N = $(s.N)"
+        )
+        s.N ÷ (rows * n) <= 256 || error(
+            "IRON: a band of A is resent once per $(rows * n) columns of B, at most \
+            256 times; N = $(s.N) needs $(s.N ÷ (rows * n)). Multiply in several parts"
+        )
+        (column_rows(s.fused) <= s.tilerows && (!reduces_columns(s.fused) || s.bands * s.cols == 1)) || error(
+            "IRON: a function of whole columns is computed by a core, of the \
+            $(s.tilerows) rows of its tile; this one is of columns of \
+            $(column_rows(s.fused)) rows in a product of $(s.bands * s.cols) tiles"
+        )
+        (s.fused === nothing || nargs(s.fused) == 0) == (s.arguments == 0) || error(
+            "IRON: a product has a buffer of arguments exactly if its fused function \
+            takes any"
+        )
+        s.columns === nothing || check_columns(T, s, s.columns; m, k, n, rows)
+    end
+    (; arguments, stack, used) = staged_core(T, stages; m, k, n)
+    Q <= max_arguments(T, k) || error(
+        "IRON: a fused function takes at most $(max_arguments(T, k)) vector arguments \
+        in a design with k = $k, got $Q"
+    )
+    used <= CORE_MEMORY || error(
+        "IRON: tiles of $m x $k, $k x $n and $m x $n need $used bytes of a core's \
+        $CORE_MEMORY"
+    )
+
+    a_in = [ObjectFifo{Tile{T, Tuple{m, k}}}("a_in$c") for c in 1:cols]
+    b_in = [ObjectFifo{Tile{T, Tuple{k, n}}}("b_in$r") for r in 1:rows]
+    # A core's tiles: plain matrices, or for `Int8` strips of 8 rows, which the
+    # memory tiles make of the matrices they hold and undo for the result.
+    R, RB = strips ? (8, 8) : (m, k)
+    as_strips(r, p, q) = strips ?
+        (; to_stream = x -> PermutedDimsArray(reshape(x, r, p ÷ r, q), (1, 3, 2))) : (;)
+    as_matrix = strips ? (; to_stream = x -> PermutedDimsArray(x, (1, 3, 2))) : (;)
+    a = [ObjectFifo{Tile{T, Tuple{R, k, m ÷ R}}}("a$c"; as_strips(R, m, k)...) for c in 1:cols]
+    b = [ObjectFifo{Tile{T, Tuple{RB, n, k ÷ RB}}}("b$r"; as_strips(RB, k, n)...) for r in 1:rows]
+    c_core = [
+        ObjectFifo{Tile{OC, Tuple{R, n, m ÷ R}}}("c$(r)_$c"; depth = 1, as_matrix...)
+            for r in 1:rows, c in 1:cols
+    ]
+    c_out = [ObjectFifo{Tile{OC, Tuple{m, n, rows}}}("c_out$c"; depth = 1) for c in 1:cols]
+
+    # The pairs of operand tiles in a product: whole ones, and a last one that
+    # starts `k` before the end of K.
+    full(s) = s.K ÷ k
+    partial(s) = s.K % k != 0
+    rt = Runtime()
+    for c in 1:cols, r in 1:rows
+        core_stages = Any[]
+        for s in stages
+            groups = s.N ÷ (rows * n)
+            F = s.fused === nothing ? Nothing : typeof(s.fused)
+            push!(
+                core_stages, c <= s.cols ?
+                    CoreStage{true, s.bands * groups, full(s), partial(s) ? k - s.K % k + 1 : 1, s.tilerows, F, s.out}() :
+                    CoreStage{false, s.bands * groups * (full(s) + partial(s)), 0, 1, s.tilerows, F, s.out}()
+            )
+            pass = s.columns
+            pass === nothing && continue
+            Mc = s.M * sizeof(OC) ÷ sizeof(s.out)
+            push!(
+                core_stages, ColumnStage{
+                    c <= pass.cols ? c : 0, pass.cols, s.N ÷ (pass.columns * rows * pass.cols),
+                    Mc ÷ pass.block, pass.block, pass.columns, pass.rows, typeof(pass.fused),
+                }()
+            )
+        end
+        endpoints = [consumer(a[c]), consumer(b[r]), producer(c_core[r, c])]
+        tile = (c - 1, r + 1)
+        worker = inplace ? Worker(
+                staged_inplace_core, endpoints, Tuple(core_stages);
+                manual = true, tile, scratch = (arguments,), stack_size = stack,
+            ) : Worker(
+                staged_core, endpoints, Tuple(core_stages); manual = true, tile,
+                scratch = (Tile{S, Tuple{R, n, m ÷ R}}, arguments), stack_size = stack,
+            )
+        start!(rt, worker)
+    end
+    for c in 1:cols
+        link!(rt, a_in[c] => a[c])
+        link!(rt, c_core[:, c] => c_out[c])
+    end
+    for r in 1:rows
+        link!(rt, b_in[r] => b[r])
+    end
+
+    # The host side, one product after another. A pass over the array combines one
+    # band of A per column with one band of B per row. For each set of bands of A,
+    # the columns keep resending their band while the rows step through all of B,
+    # `rows` bands per pass, so column `c` receives its rows of C from left to
+    # right. A fused function's arguments for the band go ahead of it each time, as
+    # one more tile. A block of the result takes `mc` rows of its buffer.
+    buffers = Dict{Int, Type}()
+    buffer!(i, tile) = get!(buffers, i, tile) === tile || error(
+        "IRON: buffer $i of the design is used as a $(buffers[i]) and as a $tile"
+    )
+    for s in stages
+        groups = s.N ÷ (rows * n)
+        mc = m * sizeof(OC) ÷ sizeof(s.out)
+        Mc = s.M * mc ÷ m
+        buffer!(s.a, Tile{T, Tuple{s.M, s.K}})
+        buffer!(s.b, Tile{T, Tuple{s.K, s.N}})
+        buffer!(s.c, Tile{s.out, Tuple{Mc, s.N}})
+        s.arguments == 0 || buffer!(s.arguments, Tile{T, Tuple{s.M, k}})
+        whole = 1:(k * full(s))
+        last = (s.K - k + 1):s.K
+        done_a, done_c = [], []
+        for band in 1:s.bands
+            sent_a, sent_c = [], []
+            for c in 1:s.cols
+                block = (band - 1) * s.cols + c - 1
+                i = min(block * m, s.M - m) .+ (1:m)
+                ic = min(block * mc, Mc - mc) .+ (1:mc)
+                push!(sent_c, drain!(C -> view(C, ic, :), rt, consumer(c_out[c]), s.c))
+                parts = Pair{Int, Any}[]
+                s.arguments == 0 || push!(parts, s.arguments => (E -> view(E, i, :)))
+                isempty(whole) || push!(parts, s.a => (A -> view(A, i, whole)))
+                partial(s) && push!(parts, s.a => (A -> view(A, i, last)))
+                push!(sent_a, fill!(rt, producer(a_in[c]), parts; repeat = groups, wait = true))
+            end
+            # A DMA channel queues at most four transfers, so each row waits for an
+            # earlier band of B to finish before queueing the next.
+            queued = [[] for _ in 1:rows]
+            for group in 1:groups, r in 1:rows
+                j = ((group - 1) * rows + r - 1) * n .+ (1:n)
+                length(queued[r]) >= window && await!(rt, popfirst!(queued[r]))
+                # `k` rows at a time: the tile order is (row tile, column), not B's
+                # own (column, row tile).
+                parts = Pair{Int, Any}[]
+                isempty(whole) || push!(
+                    parts, s.b => (B -> PermutedDimsArray(reshape(view(B, whole, j), k, full(s), n), (1, 3, 2)))
+                )
+                partial(s) && push!(parts, s.b => (B -> view(B, last, j)))
+                push!(queued[r], fill!(rt, producer(b_in[r]), parts; wait = true))
+            end
+            foreach(q -> foreach(t -> await!(rt, t), q), queued)
+            # All of B has gone through for this set of bands, so the previous set
+            # is complete: collect its results, and the tokens of the transfers of
+            # A, which releases their buffer descriptors.
+            foreach(t -> await!(rt, t), done_c)
+            foreach(t -> await!(rt, t), done_a)
+            done_a, done_c = sent_a, sent_c
+        end
+        # The product is complete before the next one, which may read it, starts.
+        foreach(t -> await!(rt, t), done_c)
+        foreach(t -> await!(rt, t), done_a)
+        pass = s.columns
+        pass === nothing && continue
+        # The pass over the columns of the result. Core `(r, c)` works on `q`
+        # columns at a time, in round `i` on those from column
+        # `(((i - 1) * pass.cols + c - 1) * rows + r - 1) * q` on: a column of the
+        # array then returns `rows * q` adjacent columns, and a row of the array
+        # is sent every `rows`-th set of `q`.
+        buffer!(pass.out, Tile{Float32, Tuple{Mc, s.N}})
+        q, mb = pass.columns, pass.block
+        blocks = Mc ÷ mb
+        rounds = s.N ÷ (q * rows * pass.cols)
+        if blocks == 1
+            sent = [
+                drain!(P -> view(reshape(P, Mc, rows * q, pass.cols, rounds), :, :, c, :), rt, consumer(c_out[c]), pass.out)
+                    for c in 1:pass.cols
+            ]
+            for r in 1:rows
+                t = fill!(rt, producer(b_in[r]), s.c; wait = true) do X
+                    view(reshape(X, Mc, q, rows, pass.cols * rounds), :, :, r, :)
+                end
+                push!(sent, t)
+            end
+            foreach(t -> await!(rt, t), sent)
+            continue
+        end
+        # One block of rows after the other, each for all cores of a row of the
+        # array, and all of them once per reduction and once for the result, of
+        # which a column of the array returns all blocks in one transfer.
+        steps = length(column_reductions(typeof(pass.fused).parameters[1])) + 1
+        for round in 1:rounds
+            sent = [
+                drain!(rt, consumer(c_out[c]), pass.out) do P
+                    PermutedDimsArray(view(reshape(P, mb, blocks, rows * q, pass.cols, rounds), :, :, :, c, round), (1, 3, 2))
+                end for c in 1:pass.cols
+            ]
+            queued = [[] for _ in 1:rows]
+            for _ in 1:steps, block in 1:blocks, r in 1:rows
+                length(queued[r]) >= window && await!(rt, popfirst!(queued[r]))
+                t = fill!(rt, producer(b_in[r]), s.c; wait = true) do X
+                    view(reshape(X, mb, blocks, q, rows, pass.cols, rounds), :, block, :, r, :, round)
+                end
+                push!(queued[r], t)
+            end
+            foreach(ts -> foreach(t -> await!(rt, t), ts), queued)
+            foreach(t -> await!(rt, t), sent)
+        end
+    end
+    all(i -> haskey(buffers, i), 1:maximum(keys(buffers))) ||
+        error("IRON: the products' buffers must be numbered from 1 without gaps")
+    return Program(npu2, rt, Type[buffers[i] for i in 1:length(buffers)])
+end
+
+# What a design with tiles of `m x k`, `k x n` and `m x n` on `rows` rows of the
+# array needs of the pass `pass` over the result of its product `s`.
+function check_columns(::Type{T}, s::MatMulStage, pass::ColumnPass; m, k, n, rows) where {T}
+    (T === BFloat16 && s.out === Float32 && m == 64 && k == 64) || error(
+        "IRON: a pass over columns takes the Float32 result of a product of \
+        BFloat16 matrices in a design with tiles of 64 rows; got a product of $T \
+        stored as $(s.out) and tiles of $m x $k"
+    )
+    Mc = s.M ÷ 2
+    q, mb = pass.columns, pass.block
+    (s.tilerows == 32 && pass.rows <= Mc) || error(
+        "IRON: a pass over columns takes a result made of whole blocks of 32 rows \
+        that has the $(pass.rows) rows of the columns; got blocks of $(s.tilerows) \
+        rows and $Mc rows"
+    )
+    (mb % 32 == 0 && Mc % mb == 0 && mb * q == 32 * n) || error(
+        "IRON: the blocks of a pass over columns are $(32 * n) values, a tile of B, \
+        in a multiple of 32 rows that the $Mc rows of the result are whole blocks \
+        of; got blocks of $mb x $q"
+    )
+    # A longer run of words takes two of the three dimensions of the host's DMA.
+    (mb == Mc || mb <= 1023) || error(
+        "IRON: the blocks of a pass over columns that are not whole columns have \
+        at most 1023 rows; got $mb of $Mc"
+    )
+    (1 <= pass.cols <= s.cols && s.N % (q * rows * pass.cols) == 0) || error(
+        "IRON: a pass over columns uses columns of the array that its product \
+        does, here up to $(s.cols), and each of its $(rows * pass.cols) cores takes \
+        $q columns at a time, which the $(s.N) columns must be a multiple of"
+    )
+    tree = typeof(pass.fused).parameters[1]
+    (nargs(pass.fused) == 0 && 1 <= length(column_reductions(tree)) <= 2) || error(
+        "IRON: a function of columns computed in a pass of its own takes no \
+        arguments and has one or two reductions; this one has \
+        $(nargs(pass.fused)) and $(length(column_reductions(tree)))"
+    )
+    return nothing
+end
+
+"""
+    matmul_program(T, M, K, N; m=tilerows(T), k=64, n=64, rows=4, cols=8, window=2,
+                   fused=nothing, out=acctype(T))
+
+The design computing the `M x N` product of an `M x K` and a `K x N` matrix of
+`T` (`Int8` or `BFloat16`), in `acctype(T)`, on `rows x cols` cores with tiles of
+`m x k`, `k x n` and `m x n`. Its three buffers are A, B and C.
+
+The tile sizes are bounded by the memory of a compute tile (see `tilerows`). `M`
+must be a multiple of `cols * m` and `N` of `rows * n`. For `Int8`, `K` must be a
+multiple of `k`; pad the matrices with zeros otherwise.
+
+For `BFloat16` this is the staged design with one product (see the method for
+[`MatMulStage`](@ref)s): `fused` is a [`Fused`](@ref) elementwise function of the
+product, which the cores apply to each tile of it before they send it, and C then
+holds the function's values, of element type `out`. A function with vector
+arguments takes them from a fourth buffer, an `M x k` matrix of `T` whose column
+`q` is argument `q`.
+"""
+function matmul_program(
+        ::Type{BFloat16}, M::Integer, K::Integer, N::Integer;
+        m::Integer = tilerows(BFloat16), k::Integer = 64, n::Integer = 64,
+        rows::Integer = 4, cols::Integer = 8, window::Integer = 2,
+        fused::Union{Nothing, Fused} = nothing, out::Type = acctype(BFloat16),
+    )
+    M % (cols * m) == 0 || error(
+        "IRON: the matrices must be whole tiles: M a multiple of $(cols * m); got $M"
+    )
+    stage = MatMulStage(;
+        M, bands = M ÷ (cols * m), cols, tilerows = m, K, N, fused, out, a = 1, b = 2, c = 3,
+        arguments = (fused === nothing || nargs(fused) == 0) ? 0 : 4,
+    )
+    return matmul_program(BFloat16, [stage]; m, k, n, rows, window)
+end
+
+function matmul_program(
+        ::Type{Int8}, M::Integer, K::Integer, N::Integer;
+        m::Integer = tilerows(Int8), k::Integer = 64, n::Integer = 64,
+        rows::Integer = 4, cols::Integer = 8, window::Integer = 2,
+    )
+    T, S = Int8, Int32
+    R, Q = striprows(T, m, k)
+    (m % 16 == 0 && k % 8 == 0 && n % (8 * BLOCKS) == 0) || error(
+        "IRON: a core's Int8 tiles must be whole vectors and blocks: m a multiple \
+        of 16, k of 8, n of $(8 * BLOCKS); got $m x $k x $n"
+    )
+    (M % (cols * m) == 0 && N % (rows * n) == 0 && K % k == 0) || error(
+        "IRON: the matrices must be whole tiles: M a multiple of $(cols * m), N of \
+        $(rows * n), K of $k; got $M x $K x $N"
+    )
+    (1 <= rows <= 4 && 1 <= cols <= 8) ||
+        error("IRON: the array has 4 rows and 8 columns of cores; got $rows x $cols")
+    bands, groups, KT = M ÷ (cols * m), N ÷ (rows * n), K ÷ k
+    groups <= 256 || error(
+        "IRON: a band of A is resent once per $(rows * n) columns of B, at most 256 \
+        times; N = $N needs $groups. Multiply in several parts"
+    )
+    used = sizeof(T) * 2 * (m * k + k * n) + sizeof(S) * m * n + 1024
+    used <= CORE_MEMORY || error(
+        "IRON: tiles of $m x $k, $k x $n and $m x $n need $used bytes of a core's \
+        $CORE_MEMORY"
+    )
+
+    # Tiles as the host and the memory tiles hold them (plain matrices), and as the
+    # cores do (strips of blocks). A memory tile sends the `p x q` matrix in its
+    # buffer one strip of `r` rows after another; `to_stream` is handed the buffer
+    # in the shape of the FIFO's own tile, hence the `reshape`.
+    strips(x, r, p, q) = PermutedDimsArray(reshape(x, r, p ÷ r, q), (1, 3, 2))
+    a_in = [ObjectFifo{Tile{T, Tuple{m, k}}}("a_in$c") for c in 1:cols]
+    b_in = [ObjectFifo{Tile{T, Tuple{k, n}}}("b_in$r") for r in 1:rows]
+    a = [
+        ObjectFifo{Tile{T, Tuple{R, k, m ÷ R}}}("a$c"; to_stream = x -> strips(x, R, m, k))
+            for c in 1:cols
+    ]
+    b = [
+        ObjectFifo{Tile{T, Tuple{Q, n, k ÷ Q}}}("b$r"; to_stream = x -> strips(x, Q, k, n))
+            for r in 1:rows
+    ]
+    # A core sends its C tile as a plain `m x n` matrix, undoing the strips.
+    c_core = [
+        ObjectFifo{Tile{S, Tuple{R, n, m ÷ R}}}(
+            "c$(r)_$c"; depth = 1, to_stream = x -> PermutedDimsArray(x, (1, 3, 2)),
+        ) for r in 1:rows, c in 1:cols
+    ]
+    c_out = [ObjectFifo{Tile{S, Tuple{m, n, rows}}}("c_out$c"; depth = 1) for c in 1:cols]
+
+    rt = Runtime()
+    for c in 1:cols, r in 1:rows
+        start!(
+            rt, Worker(
+                matmul_core, [consumer(a[c]), consumer(b[r]), producer(c_core[r, c])],
+                Val(KT); manual = true, tile = (c - 1, r + 1),
+            )
+        )
+    end
+    for c in 1:cols
+        link!(rt, a_in[c] => a[c])
+        link!(rt, c_core[:, c] => c_out[c])
+    end
+    for r in 1:rows
+        link!(rt, b_in[r] => b[r])
+    end
+
+    # The host side, as for the staged design above.
+    done_a, done_c = [], []
+    for band in 1:bands
+        sent_a, sent_c = [], []
+        for c in 1:cols
+            i = ((band - 1) * cols + c - 1) * m .+ (1:m)
+            push!(sent_c, drain!(C -> view(C, i, :), rt, consumer(c_out[c]), 3))
+            push!(sent_a, fill!(A -> view(A, i, :), rt, producer(a_in[c]), 1; repeat = groups))
+        end
+        queued = [[] for _ in 1:rows]
+        for group in 1:groups, r in 1:rows
+            j = ((group - 1) * rows + r - 1) * n .+ (1:n)
+            length(queued[r]) >= window && await!(rt, popfirst!(queued[r]))
+            t = fill!(rt, producer(b_in[r]), 2; wait = true) do B
+                PermutedDimsArray(reshape(view(B, :, j), k, KT, n), (1, 3, 2))
+            end
+            push!(queued[r], t)
+        end
+        foreach(q -> foreach(t -> await!(rt, t), q), queued)
+        foreach(t -> await!(rt, t), done_c)
+        foreach(t -> free!(rt, t), done_a)
+        done_a, done_c = sent_a, sent_c
+    end
+
+    return Program(
+        npu2, rt, [Tile{T, Tuple{M, K}}, Tile{T, Tuple{K, N}}, Tile{S, Tuple{M, N}}]
+    )
+end
+
+"""
+    matmul_transposed_program(M, K, N; m=64, k=128, n=64, run=1024, rows=4, cols=8, window=3)
+
+The design computing the `M x N` `Int32` product of an `M x K` and a `K x N`
+matrix of `Int8` from the transpose of the first: its three buffers are A'
+(`K x M`), B and C.
+
+A core's tiles are `m x k`, `k x n` and `m x n`, and the memory tiles take the
+operands from the host `run` rows at a time. `M` must be a multiple of `rows * m`,
+`N` of `cols * n` and `K` of `run`, itself a multiple of `k`. A column's memory
+tile holds a whole `K x n` band of B, two `run x m` pieces of A' and the C tiles
+of its cores, which bounds `K`: 4096 with the default tiles.
+"""
+function matmul_transposed_program(
+        M::Integer, K::Integer, N::Integer;
+        m::Integer = 64, k::Integer = 128, n::Integer = 64, run::Integer = 1024,
+        rows::Integer = 4, cols::Integer = 8, window::Integer = 3,
+    )
+    T, S = Int8, Int32
+    (m % 8 == 0 && k % 8 == 0 && n % (8 * BLOCKS) == 0 && run % k == 0) || error(
+        "IRON: a core's tiles must be whole blocks: m and k multiples of 8, n of \
+        $(8 * BLOCKS), and run a multiple of k; got $m x $k x $n and run = $run"
+    )
+    (M % (rows * m) == 0 && N % (cols * n) == 0 && K % run == 0 && iseven(rows)) || error(
+        "IRON: the matrices must be whole tiles: M a multiple of $(rows * m), N of \
+        $(cols * n), K of $run; got $M x $K x $N"
+    )
+    K * n + 2 * run * m + sizeof(S) * rows * m * n <= 512 * 1024 || error(
+        "IRON: a $K x $n band of B does not fit in a memory tile next to the tiles of \
+        A and C; K can be at most $((512 * 1024 - 2 * run * m - sizeof(S) * rows * m * n) ÷ n)"
+    )
+    bands, groups, KT = M ÷ (rows * m), N ÷ (cols * n), K ÷ k
+
+    # A `p x q` matrix as the multiplier's blocks: strips of 8 rows.
+    strips(x, p, q) = PermutedDimsArray(reshape(x, 8, p ÷ 8, q), (1, 3, 2))
+    # A' and B reach a memory tile as `run x m` and `K x n` matrices and leave it
+    # as strips; the cores receive `k` rows of that at a time.
+    a_in = [ObjectFifo{Tile{T, Tuple{run, m}}}("a_in$r") for r in 1:rows]
+    a = [
+        ObjectFifo{Tile{T, Tuple{run, m}}}(
+            "a$r"; to_stream = x -> strips(x, run, m),
+            consumer = Tile{T, Tuple{8, m, k ÷ 8}},
+        ) for r in 1:rows
+    ]
+    b_in = [ObjectFifo{Tile{T, Tuple{K, n}}}("b_in$c"; depth = 1) for c in 1:cols]
+    b = [
+        ObjectFifo{Tile{T, Tuple{K, n}}}(
+            "b$c"; depth = 1, consumer_depth = 2, repeat = bands,
+            to_stream = x -> strips(x, K, n), consumer = Tile{T, Tuple{8, n, k ÷ 8}},
+        ) for c in 1:cols
+    ]
+    c_core = [
+        ObjectFifo{Tile{S, Tuple{8, n, m ÷ 8}}}(
+            "c$(r)_$c"; depth = 1, to_stream = x -> PermutedDimsArray(x, (1, 3, 2)),
+        ) for r in 1:rows, c in 1:cols
+    ]
+    # A column's C tiles leave in two blocks, of its odd and of its even core rows,
+    # one through each of the shim's channels.
+    c_out = [
+        ObjectFifo{Tile{S, Tuple{m, n, rows ÷ 2}}}("c_out$(c)_$h"; depth = 1)
+            for c in 1:cols, h in 1:2
+    ]
+
+    rt = Runtime()
+    for c in 1:cols, r in 1:rows
+        start!(
+            rt, Worker(
+                matmul_transposed_core,
+                [consumer(a[r]), consumer(b[c]), producer(c_core[r, c])],
+                Val(KT); manual = true, tile = (c - 1, r + 1),
+            )
+        )
+    end
+    # Each link is pinned to a column: a band of B takes half a memory tile, so
+    # two of them must not land on the same one.
+    for r in 1:rows
+        link!(rt, a_in[r] => a[r]; col = r - 1)
+    end
+    for c in 1:cols
+        link!(rt, b_in[c] => b[c]; col = c - 1)
+        for h in 1:2
+            link!(rt, c_core[h:2:rows, c] => c_out[c, h]; col = c - 1)
+        end
+    end
+
+    # The host side. For each set of `cols` bands of B, every column loads its band
+    # once and drains its `n` columns of C in two transfers, while the rows step
+    # through all of A', `rows` bands per pass.
+    for group in 1:groups
+        sent_b, sent_c = [], []
+        for c in 1:cols
+            j = ((group - 1) * cols + c - 1) * n .+ (1:n)
+            push!(sent_b, fill!(B -> view(B, :, j), rt, producer(b_in[c]), 2; wait = true))
+            for h in 1:2
+                # Rows of C by (row within a tile, odd or even core row, the rest):
+                # block `h` of every pass, one `m x n` tile after another.
+                t = drain!(rt, consumer(c_out[c, h]), 3) do C
+                    x = reshape(view(C, :, j), m, 2, M ÷ (2 * m), n)
+                    PermutedDimsArray(view(x, :, h, :, :), (1, 3, 2))
+                end
+                push!(sent_c, t)
+            end
+        end
+        # A DMA channel queues at most four transfers, so each row waits for an
+        # earlier band of A' to finish before queueing the next.
+        queued = [[] for _ in 1:rows]
+        for band in 1:bands, r in 1:rows
+            i = ((band - 1) * rows + r - 1) * m .+ (1:m)
+            length(queued[r]) >= window && await!(rt, popfirst!(queued[r]))
+            # `run` rows at a time: the order is (piece, column), not the
+            # matrix's own (column, piece).
+            t = fill!(rt, producer(a_in[r]), 1; wait = true) do At
+                PermutedDimsArray(reshape(view(At, :, i), run, K ÷ run, m), (1, 3, 2))
+            end
+            push!(queued[r], t)
+        end
+        foreach(q -> foreach(t -> await!(rt, t), q), queued)
+        foreach(t -> await!(rt, t), sent_c)
+        # The bands of B have been read by now, but a buffer descriptor is only
+        # free for the next group once the sequence has awaited its transfer.
+        foreach(t -> await!(rt, t), sent_b)
+    end
+
+    return Program(
+        npu2, rt, [Tile{T, Tuple{K, M}}, Tile{T, Tuple{K, N}}, Tile{S, Tuple{M, N}}]
+    )
+end

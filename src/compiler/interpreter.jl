@@ -42,8 +42,12 @@ function IRONInterpreter(; world::UInt = Base.get_world_counter())
     else
         Vector{CC.InferenceResult}()
     end
+    # A kernel is one function on the device: a call that returns a value has to be
+    # inlined to be compiled at all, so helpers are inlined well beyond the size at
+    # which Julia would call them.
     return IRONInterpreter(
-        world, table, inf_cache, CC.InferenceParams(), CC.OptimizationParams()
+        world, table, inf_cache, CC.InferenceParams(),
+        CC.OptimizationParams(; inline_cost_threshold = 10_000),
     )
 end
 

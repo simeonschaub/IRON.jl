@@ -62,6 +62,8 @@ function _run(kernel, instr::Bo, ninstr::Integer, args::Vector{Bo})
     end
     XRT.start(run)
     state = XRT.wait(run)
+    # The run holds on to the kernel's hardware context until it is released.
+    finalize(run)
     # A launch that the driver gave up on has not written its results.
     state == XRT.XRTWrap.ErtCmdState.COMPLETED || error(
         "IRON: the launch did not complete: the device reports $state. The buffers \
@@ -77,11 +79,19 @@ end
 
 const _DEVICE = Ref{Union{XRT.XRTWrap.Device, Nothing}}(nothing)
 
+# Held while the device is opened, while a design is opened or closed, and for the
+# whole of a launch. The array runs one design at a time in any case, so tasks
+# that launch lose nothing by taking turns, and a design is never closed to make
+# room for another while a launch of it is under way.
+const DEVICE_LOCK = ReentrantLock()
+
 function _device!()
-    if _DEVICE[] === nothing
-        _DEVICE[] = XRT.XRTWrap.Device(0)
+    return @lock DEVICE_LOCK begin
+        if _DEVICE[] === nothing
+            _DEVICE[] = XRT.XRTWrap.Device(0)
+        end
+        _DEVICE[]
     end
-    return _DEVICE[]
 end
 
 # --- NPUArray allocation (used by array.jl) ----------------------------------
@@ -198,12 +208,74 @@ function compile(
     return CompiledProgram(p, xclbin, insts, nothing, nothing, nothing, nothing)
 end
 
-# Open the kernel on first use and cache it. The XRT objects are released with the
-# CompiledProgram by the GC, so there is no finalizer to register.
-function _kernel!(c::CompiledProgram)
-    if c.kernel === nothing
-        c.xclbin_obj, c.hwctx, c.kernel = _open_design(_device!(), c.xclbin, KERNEL_NAME)
+# The designs of this session that hold a hardware context, least recently run
+# first. Weak, so that a design nothing else refers to is still released by the GC.
+const OPEN_DESIGNS = WeakRef[]
+
+"""
+    close_design!(compiled)
+
+Release the hardware context of `compiled` and what was opened with it. The design
+stays compiled, and opens again when it is next run.
+"""
+function close_design!(c::CompiledProgram)
+    @lock DEVICE_LOCK begin
+        for field in (:instr_bo, :kernel, :hwctx, :xclbin_obj)
+            object = getfield(c, field)
+            object === nothing || finalize(object)
+            setfield!(c, field, nothing)
+        end
+        filter!(w -> w.value !== nothing && w.value !== c, OPEN_DESIGNS)
     end
+    return nothing
+end
+
+# The most designs a session keeps open. The device has a limited number of
+# hardware contexts (16 on an NPU2) for all the processes that use it.
+const MAX_OPEN_DESIGNS = 8
+
+# Close the least recently run design of this session that is still open, if there
+# is one, and say whether there was. A design the GC has collected in the meantime
+# is skipped: its context went with it.
+function close_oldest_design!()
+    while !isempty(OPEN_DESIGNS)
+        design = popfirst!(OPEN_DESIGNS).value
+        design === nothing && continue
+        close_design!(design)
+        return true
+    end
+    return false
+end
+
+# The message, the only thing XRT's error has to tell it by, with which opening a
+# design fails when the device has no hardware context left (`ENOSPC`).
+const DEVICE_FULL = "No space left on device"
+
+is_device_full(err) = occursin(DEVICE_FULL, sprint(showerror, err))
+
+# Call `open` until it does not fail for want of a hardware context, closing the
+# least recently run design of this session before each new try. Any other error,
+# or this one with no design of the session left to close, is rethrown.
+function open_evicting(open)
+    try
+        return open()
+    catch err
+        (is_device_full(err) && close_oldest_design!()) || rethrow()
+    end
+    return open_evicting(open)
+end
+
+# Open the kernel on first use and cache it. Beyond `MAX_OPEN_DESIGNS`, or when the
+# device has no hardware context left, the least recently run design of this
+# session is closed to make room, and reopens when it is run again.
+function _kernel!(c::CompiledProgram)
+    filter!(w -> w.value !== nothing && w.value !== c, OPEN_DESIGNS)
+    if c.kernel === nothing
+        while length(OPEN_DESIGNS) >= MAX_OPEN_DESIGNS && close_oldest_design!()
+        end
+        c.xclbin_obj, c.hwctx, c.kernel = open_evicting(() -> _open_design(_device!(), c.xclbin, KERNEL_NAME))
+    end
+    push!(OPEN_DESIGNS, WeakRef(c))
     return c.kernel
 end
 
@@ -255,16 +327,21 @@ Each array must have the element type and the number of elements of the
 differ, since the design sees only its column-major storage.
 
 The first call opens the device and loads the xclbin; later calls reuse them.
+Launches from several tasks run one after another.
 """
 function run!(c::CompiledProgram, arrays::NPUArray...; sync::Bool = true)
     check_arguments(c.program, arrays)
-    kernel = _kernel!(c)
-    instr = _instr_bo!(c, kernel)
+    flush!()
+    foreach(check_defined, arrays)
+    @lock DEVICE_LOCK begin
+        kernel = _kernel!(c)
+        instr = _instr_bo!(c, kernel)
 
-    # The design's resident buffers, in argument order.
-    bos = Bo[buffer(a) for a in arrays]
-    sync && foreach(_bo_sync_to_device, bos)
-    _run(kernel, instr, length(c.insts), bos)
-    sync && foreach(_bo_sync_from_device, bos)
+        # The design's resident buffers, in argument order.
+        bos = Bo[buffer(a) for a in arrays]
+        sync && foreach(_bo_sync_to_device, bos)
+        _run(kernel, instr, length(c.insts), bos)
+        sync && foreach(_bo_sync_from_device, bos)
+    end
     return nothing
 end
