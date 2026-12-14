@@ -44,5 +44,5 @@ xrt_jll = "~2.28"
 [sources]
 MLIR = {url = "https://github.com/simeonschaub/MLIR.jl", rev = "sds/multi-library"}
 # needs `libMLIR-AIE-C`, which the mlir_aie recipe only builds with the changes of
-# simeonschaub/Yggdrasil@sds/mlir_aie-capi: a JLL with an artifact built from that branch
-mlir_aie_jll = {path = "../mlir-multilib/mlir_aie_jll"}
+# simeonschaub/Yggdrasil@sds/mlir_aie-capi
+mlir_aie_jll = {url = "https://github.com/simeonschaub/mlir_aie_jll.jl", rev = "sds/capi"}
