@@ -668,12 +668,6 @@ function compile_kernel!(
         ctx::IR.Context, block::IR.Block, @nospecialize(f), @nospecialize(argtypes),
         args::Vector{IR.Value},
     )
-    for m in methods(f, argtypes)
-        isdefined(m, :generator) && error(
-            "IRON: $f is a generated function and can only be compiled inlined into \
-            its caller; add `Expr(:meta, :inline)` to the code it returns"
-        )
-    end
     results = RegionIR.code_structured(f, argtypes; profile = :single_exit, interp = IRONInterpreter())
     length(results) == 1 ||
         throw(KernelError("expected exactly one method of $f for $argtypes, found $(length(results))"))

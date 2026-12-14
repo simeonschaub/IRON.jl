@@ -255,6 +255,30 @@ struct Store end
 const UNKNOWN_FUNCTION_LINE = @__LINE__() + 1
 calls_unknown_function(a::Buf, b::Buf) = (a[1](Store(), b); nothing)
 
+# A generated kernel, and a generated helper that is not inlined, each with a loop.
+@generated function generated_add!(a::Tile{T, Tuple{N}}, b::Tile{T, Tuple{N}}) where {T, N}
+    return quote
+        for i in 1:$N
+            b[i] = a[i] + $(one(T))
+        end
+        return nothing
+    end
+end
+@generated function generated_double!(b::Tile{T, Tuple{N}}, ::Val{K}) where {T, N, K}
+    return quote
+        $(Expr(:meta, :noinline))
+        for i in 1:$K
+            b[i] += b[i]
+        end
+        return nothing
+    end
+end
+function calls_generated(a::Buf, b::Buf)
+    generated_add!(a, b)
+    generated_double!(b, Val(512))
+    return nothing
+end
+
 # `~` of an integer and `!` of a `Bool`, both `Base.not_int`.
 function inverts(a::Buf, b::Buf)
     for i in 1:1024
@@ -1362,6 +1386,10 @@ end
         b = zeros(Int32, 1024)
         run_kernel(preserves, Tuple{Buf, Buf}, a, b)
         @test b[1] == 1
+
+        a = Int32.(1:1024)
+        run_kernel(calls_generated, Tuple{Buf, Buf}, a, b)
+        @test b == [2a[1:512] .+ 2; a[513:end] .+ 1]
 
         a = Int32.(-512:511)
         run_kernel(inverts, Tuple{Buf, Buf}, a, b)
