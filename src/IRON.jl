@@ -62,6 +62,7 @@ which `using NNlib` loads.
 """
 module IRON
 
+import MLIR
 using MLIR: IR, API
 using MLIR.Dialects: arith, scf, memref, vector
 using IRStructurizer
@@ -125,5 +126,9 @@ export NPUArray, @allowscalar
 export @fuse, MatMul, mul!, Fused, matmul_program, matmul_transposed_program
 export shift_round_saturate
 export QuantizedMatrix
+
+function __init__()
+    register_library()
+end
 
 end # module

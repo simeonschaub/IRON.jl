@@ -40,3 +40,7 @@ XRT = "0.2"
 julia = "1.11"
 mlir_aie_jll = "~1.5"
 xrt_jll = "~2.28"
+
+[sources]
+MLIR = {path = "../mlir-multilib/MLIR.jl"}
+mlir_aie_jll = {path = "../mlir-multilib/mlir_aie_jll"}

@@ -43,8 +43,11 @@ The engine is kept alive by the returned closure's captured reference; dropping 
 would free the code out from under the pointer.
 """
 function jit_kernel(@nospecialize(f), @nospecialize(argtypes))
-    API.mlirRegisterAllPasses()
     ctx = context()
+    return IR.@with_context ctx jit_kernel(ctx, f, argtypes)
+end
+function jit_kernel(ctx::IR.Context, @nospecialize(f), @nospecialize(argtypes))
+    API.mlirRegisterAllPasses()
     API.mlirRegisterAllLLVMTranslations(ctx)
     loc = IR.Location(; context = ctx)
 

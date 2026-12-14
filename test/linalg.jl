@@ -317,8 +317,8 @@ end
     ]
     # The third block of the first product's 80 rows starts 32 rows before the
     # end, in A as in the result.
-    @test occursin(r"static_offset = 48 : i32, static_sizes = array<i64: 1, 1, 64, 32>[^\n]*memref<100x80xbf16>", mlir)
-    @test occursin(r"static_offset = 48 : i32, static_sizes = array<i64: 1, 1, 64, 32>[^\n]*memref<64x80xbf16>", mlir)
+    @test occursin("memref<100x80xbf16> offset = 48 len = 2048 sizes = [1, 1, 64, 32]", mlir)
+    @test occursin("memref<64x80xbf16> offset = 48 len = 2048 sizes = [1, 1, 64, 32]", mlir)
     # Each core has a Float32 tile to accumulate in and a tile for the arguments.
     @test count(r"aie\.buffer.*scratch\d_1.*memref<1x16x32xf32>", mlir) == 6
     @test count(r"aie\.buffer.*scratch\d_2.*memref<1x1x32xbf16>", mlir) == 6
@@ -894,7 +894,7 @@ end
     @test count("aie.core", mlir) == 4
     @test count(r"aie\.buffer.*scratch\d_1.*memref<8x32x8xi32>", mlir) == 4
     @test count(r"aie\.buffer.*scratch\d_2.*memref<8x1x64xi8>", mlir) == 4
-    @test occursin(r"\"aievec\.srs\"\(%\w+, %\w+\) : \(vector<64xi32>, i32\) -> vector<64xi8>", mlir)
+    @test occursin(r"aievec\.srs %\w+, %\w+ : vector<64xi32>, i32, vector<64xi8>", mlir)
     @test occursin(r"vector\.bitcast .*vector<64xi8>.* to vector<16xi32>", mlir)
     @test occursin(r"arith\.maxsi .*vector<16xi32>", mlir)
     # Each core that narrows sets the saturation and rounding registers once,
@@ -902,11 +902,10 @@ end
     # declared in the device.
     @test count("func.func private @llvm.aie2p.set.ctrl.reg(i32, i32)", mlir) == 1
     for core in eachmatch(r"aie\.core.*?scf\.for"s, mlir)
-        calls = [m.captures for m in eachmatch(r"\"func\.call\"\(%c(\d+)_i32, %c(\d+)_i32\) <\{callee = @llvm\.aie2p\.set\.ctrl\.reg\}>", core.match)]
+        calls = [m.captures for m in eachmatch(r"func\.call @llvm\.aie2p\.set\.ctrl\.reg\(%c(\d+)_i32, %c(\d+)_i32\)", core.match)]
         @test calls == [["0", "1"], ["1", "9"]]
     end
-    @test count("@llvm.aie2p.set.ctrl.reg}>", mlir) == 8
-    @test !occursin("iron.external_call", mlir)
+    @test count("func.call @llvm.aie2p.set.ctrl.reg(", mlir) == 8
     # A design that stores `Int32` neither narrows nor sets the register.
     plain = generate_mlir(matmul_program(Int8, [MatMulStage(; M = 128, bands = 1, cols = 2, tilerows = 64, K = 32, N = 64, out = Int32, a = 1, b = 2, c = 3)]; m = 64, k = 16, n = 32, rows = 2))
     @test !occursin("aievec.srs", plain) && !occursin("set.ctrl.reg", plain)

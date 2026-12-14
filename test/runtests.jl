@@ -310,6 +310,9 @@ end
 # verifying an operation that is not inside a region reads a null parent.
 function lower(@nospecialize(f), @nospecialize(argtypes))
     ctx = context()
+    return IR.@with_context ctx lower(ctx, f, argtypes)
+end
+function lower(ctx::IR.Context, @nospecialize(f), @nospecialize(argtypes))
     loc = IR.Location(; context = ctx)
     types = IR.Type[memref_type(ctx, T) for T in argtypes.parameters]
     block = IR.Block(types, [loc for _ in types])
@@ -332,10 +335,12 @@ end
 @testset "IRON.jl" begin
     @testset "tile types" begin
         ctx = context()
-        @test string(memref_type(ctx, Buf)) == "memref<1024xi32>"
-        # Column-major tile -> row-major memref of the reversed shape.
-        @test string(memref_type(ctx, Tile{Float32, Tuple{8, 16}})) == "memref<16x8xf32>"
-        @test string(objectfifo_type(ctx, Buf)) == "!aie.objectfifo<memref<1024xi32>>"
+        IR.@with_context ctx begin
+            @test string(memref_type(ctx, Buf)) == "memref<1024xi32>"
+            # Column-major tile -> row-major memref of the reversed shape.
+            @test string(memref_type(ctx, Tile{Float32, Tuple{8, 16}})) == "memref<16x8xf32>"
+            @test string(objectfifo_type(ctx, Buf)) == "!aie.objectfifo<memref<1024xi32>>"
+        end
         @test size(Buf) == (1024,)
         @test eltype(Buf) === Int32
     end
@@ -588,20 +593,22 @@ end
     @testset "generated module" begin
         mlir = generate_mlir(add_one_program())
 
-        # Device and tiles: one core, plus one shim per host transfer.
-        @test occursin("device = 8 : i32", mlir)      # npu2
-        @test occursin("tile_type = 0 : i32", mlir)   # CoreTile
-        @test count("tile_type = 2 : i32", mlir) == 2 # two ShimNOCTiles
+        # The aie dialects are registered, so their ops print in their own syntax.
 
-        # Both FIFOs exist, and the core sees `in` as a consumer (port 1) and `out`
-        # as a producer (port 0).
-        @test occursin("sym_name = \"in\"", mlir)
-        @test occursin("sym_name = \"out\"", mlir)
-        @test occursin("objFifo_name = @in, port = 1 : i32", mlir)
-        @test occursin("objFifo_name = @out, port = 0 : i32", mlir)
+        # Device and tiles: one core, plus one shim per host transfer.
+        @test occursin("aie.device(npu2)", mlir)
+        @test count("aie.logical_tile<CoreTile>", mlir) == 1
+        @test count("aie.logical_tile<ShimNOCTile>", mlir) == 2
+
+        # Both FIFOs exist, and the core sees `in` as a consumer and `out` as a
+        # producer.
+        @test occursin("aie.objectfifo @in(", mlir)
+        @test occursin("aie.objectfifo @out(", mlir)
+        @test occursin("aie.objectfifo.acquire @in(Consume, 1)", mlir)
+        @test occursin("aie.objectfifo.acquire @out(Produce, 1)", mlir)
 
         # The drained task issues a token and is awaited; the filled one is freed.
-        @test occursin("alloc = @out, issue_token = true", mlir)
+        @test occursin(r"aiex.dma_configure_task_for @out \{.*?\} \{issue_token = true\}"s, mlir)
         @test occursin("aiex.dma_await_task", mlir)
         @test occursin("aiex.dma_free_task", mlir)
 
@@ -637,27 +644,26 @@ end
         # compiler-rt for them instead.
         S(T) = Tile{T, Tuple{4, 4}}
         f32 = generate_mlir(kernel_program(matmul!, S(Float32), S(Float32), S(Float32)))
-        @test occursin(r"\"func\.call\"\(%\w+, %\w+\) <\{callee = @__addsf3\}> : \(f32, f32\) -> f32", f32)
+        @test occursin(r"func\.call @__addsf3\(%\w+, %\w+\) : \(f32, f32\) -> f32", f32)
         @test occursin("func.func private @__addsf3(f32, f32) -> f32", f32)
         # Peano calls compiler-rt for the multiply itself.
         @test occursin(r"arith\.mulf .* : f32", f32)
         @test !occursin("arith.addf", f32)
-        @test !occursin("iron.external_call", f32)
 
         # bf16 and f16 are computed in f32 and rounded once to the narrow type.
         bf16 = generate_mlir(kernel_program(matmul!, S(BFloat16), S(BFloat16), S(BFloat16)))
         @test occursin(r"arith\.extf .* : bf16 to f32", bf16)
         @test occursin(r"arith\.mulf .* : f32", bf16)
-        @test occursin("callee = @__truncsfbf2}> : (f32) -> bf16", bf16)
+        @test occursin(r"func\.call @__truncsfbf2\(%\w+\) : \(f32\) -> bf16", bf16)
         @test !occursin(r"arith\.(add|mul)f .* : bf16", bf16)
         f16 = generate_mlir(kernel_program(matmul!, S(Float16), S(Float16), S(Float16)))
-        @test occursin("callee = @__extendhfsf2}> : (f16) -> f32", f16)
-        @test occursin("callee = @__truncsfhf2}> : (f32) -> f16", f16)
+        @test occursin(r"func\.call @__extendhfsf2\(%\w+\) : \(f16\) -> f32", f16)
+        @test occursin(r"func\.call @__truncsfhf2\(%\w+\) : \(f32\) -> f16", f16)
         @test !occursin("arith.extf", f16)
         @test occursin("func.func private @__extendhfsf2(f16) -> f32", f16)
 
         V(T) = Tile{T, Tuple{16}}
-        @test occursin("callee = @__subsf3", generate_mlir(kernel_program(differences!, V(Float32), V(Float32), V(Float32))))
+        @test occursin("func.call @__subsf3(", generate_mlir(kernel_program(differences!, V(Float32), V(Float32), V(Float32))))
         # f64 is all compiler-rt calls in the core compiler already.
         @test occursin(r"arith\.subf .* : f64", generate_mlir(kernel_program(differences!, V(Float64), V(Float64), V(Float64))))
         @test_throws "cannot convert Int32 to BFloat16 on a core" generate_mlir(
@@ -714,7 +720,7 @@ end
             @test IRON.check_bf16_subset(format) === nothing
 
             # LLVM has no float under 16 bits: a tile is bytes, decoded in the kernel.
-            @test string(IRON.mlir_eltype(ctx, F)) == "i8"
+            @test IR.@with_context ctx string(IRON.mlir_eltype(ctx, F)) == "i8"
             @test IRON.bitwidth(F) == 8
 
             # The decoder agrees with the package's own conversion on every byte.
@@ -1431,14 +1437,15 @@ end
 
     @testset "generated module round-trips" begin
         # Re-parsing the text is the closest check available without the toolchain to
-        # what aie-opt does first: syntax, types and attributes must all be valid.
-        # Note the aie attributes only survive because unregistered dialects are
-        # allowed -- they parse as opaque and print back identically.
+        # what aie-opt does first: syntax, types and attributes must all be valid, and
+        # the aie ops are verified by their dialect.
         mlir = generate_mlir(add_one_program())
         ctx = context()
-        mod = parse(IR.Module, mlir; context = ctx)
-        @test IR.verify(IR.Operation(mod))
-        @test occursin("aie.objectfifo", string(IR.Operation(mod)))
+        IR.@with_context ctx begin
+            mod = parse(IR.Module, mlir; context = ctx)
+            @test IR.verify(IR.Operation(mod))
+            @test occursin("aie.objectfifo", string(IR.Operation(mod)))
+        end
     end
 
     include("dataflow.jl")
