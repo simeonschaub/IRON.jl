@@ -139,7 +139,7 @@ export Worker, acquire!, release!
 export Runtime, start!, link!, drain!, await!, free!, Program
 export generate_mlir
 export NPUArray, @allowscalar
-export @fuse, MatMul, mul!, Fused, matmul_program, matmul_transposed_program
+export @fuse, MatMul, mul!, Epilogue, matmul_program, matmul_transposed_program
 export shift_round_saturate
 export QuantizedMatrix
 

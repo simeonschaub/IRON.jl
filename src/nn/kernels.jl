@@ -7,7 +7,8 @@
 
 The convolution a core computes in one go: of `G` images of size `D`
 (`(W, H, Cin)`) with `C` kernels of size `KS` (`(KW, KH)`), followed by the
-function `F()` (a [`Fused`](@ref), which may pool, or `Nothing`), stored with
+function `F()` (a [`Hole`](@ref) for an [`Epilogue`](@ref), which may pool, or
+`Nothing`), stored with
 element type `O`.
 
 The images are in a buffer of the core's, one after another as they are in the
@@ -27,16 +28,15 @@ struct ConvKernel{G, D, KS, C, F, O} end
 function conv_geometry(D, KS, C, F)
     W, H, Cin = D
     KW, KH = KS
-    Tree = F === Nothing ? Product : F.parameters[1]
-    Q = F === Nothing ? 0 : nargs(F)
-    P = pool_window(Tree)
+    Q = nargs(F)
+    P = pool_window(epilogue(F))
     OW, OH = W - KW + 1, H - KH + 1
     PW, PH = OW ÷ P, OH ÷ P
     # With up to 8 channels and windows of 2 x 2, a vector holds the channels of
     # the window's two positions in a row, one in each half.
     S = C <= 8 && P == 2 ? 2 : 1
     return (;
-        W, H, Cin, KW, KH, Tree, Q, P, PW, PH, S, K = KW * KH * Cin,
+        W, H, Cin, KW, KH, Q, P, PW, PH, S, K = KW * KH * Cin,
         input = W * H * Cin, output = PW * PH * C, blocks = cld(C, 16),
     )
 end
@@ -51,6 +51,48 @@ The columns of 16 `BFloat16` that the weights and arguments of a
 function weight_columns(kernel::ConvKernel)
     g = conv_geometry(kernel)
     return g.blocks * (g.K + g.Q)
+end
+
+"""
+    fused_value(V, f, wt, column, Val(S), sums...) -> V
+
+What the function `f` of a convolution (a [`Hole`](@ref), or `nothing`) gives
+for 16 output channels at one position of the result, as a `V`: `sums` are the
+convolution at the positions of the function's pooling window, each a vector of
+16 lanes of `Float32`, and argument `q` of the function is column `column + q`
+of the weights `wt`. The function of each sum is computed, then the largest
+over the window, and then what the function does with that. With `S = 2` a
+vector holds two positions of the window, 8 channels in each half.
+"""
+@intrinsic fused_value(::Type{V}, f, wt::Tile, column::Int, s::Val, sums::Vec...)::V where {V}
+
+function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(fused_value), ops)
+    f, S = epilogue(ops[2]), unval(ops[5])
+    return emit_code!(kc, block, ops[[3; 4; 6:end]]) do b, wt, column, sums...
+        f === nothing && return first(sums)
+        loaded = Dict{Int, Any}()
+        argument(q) = get!(loaded, q) do
+            load!(b, Vec{16, BFloat16}, wt, literal(1), call!(b, Base.add_int, Int, column, literal(q)))
+        end
+        values = Dict{Any, Any}()
+        pools = poolings(f)
+        if !isempty(pools)
+            pool = only(pools)
+            x = RegionIR.operand(f.ir, pool, :x)
+            each = [value!(b, f, x, Dict{Any, Any}(f.product => sum), argument) for sum in sums]
+            largest = first(each)
+            for value in each[2:end]
+                largest = apply!(b, max, largest, value)
+            end
+            if S == 2
+                halves = call!(b, vwindow, code_type(b.ir, largest), largest, largest, literal(8))
+                largest = apply!(b, max, largest, halves)
+            end
+            values[RegionIR.result(f.ir, pool)] = largest
+        end
+        values[f.product] = first(sums)
+        value!(b, f, f.result, values, argument)
+    end
 end
 
 # The channels `16 cb + 1` to `16 cb + NCO` of one image, whose elements are in
@@ -84,31 +126,8 @@ end
             $((:($(acc[d + 1, dy + 1]) = muladd($(weights[kw + 1]), $(element[kw + S * d + 1]), $(acc[d + 1, dy + 1]))) for kw in 0:(KW - 1) for d in 0:(P ÷ S - 1))...)
         end
     end
-    # The function of each sum, the largest over the window, and what the
-    # function does with that.
-    code = Any[]
-    argument(q) = :(vload(Vec{16, BFloat16}, wt, 1, wc + $(g.K) + $q))
-    loaded = Dict{Any, Any}()
-    foreach(q -> node_code!(code, Argument{q}, nothing, argument, loaded), 1:g.Q)
-    values = copy(loaded)
-    pools = pool_nodes(g.Tree)
-    if !isempty(pools)
-        pool = only(pools)
-        sums = [node_code!(code, pool.parameters[2], a, argument, copy(loaded)) for a in acc]
-        largest = first(sums)
-        for value in sums[2:end]
-            next = gensym(:largest)
-            push!(code, :($next = max($largest, $value)))
-            largest = next
-        end
-        if S == 2
-            next = gensym(:largest)
-            push!(code, :($next = max($largest, vwindow($largest, $largest, 8))))
-            largest = next
-        end
-        values[pool] = largest
-    end
-    result = node_code!(code, g.Tree, acc[1], argument, values)
+    f = F === Nothing ? nothing : F()
+    R = Vec{16, result_eltype(epilogue(F), Float32)}
     body = quote
         for ph in 0:$(g.PH - 1), pw in 0:$(g.PW - 1)
             $((:($a = zero($V)) for a in acc)...)
@@ -117,8 +136,8 @@ end
                 $((:($(weights[kw + 1]) = $V(vload(Vec{16, BFloat16}, wt, 1, column + $(kw + 1)))) for kw in 0:(KW - 1))...)
                 $(rows...)
             end
-            $(code...)
-            vstore!(convert_elements($O, $result), tmp, 1)
+            result = fused_value($R, $f, wt, wc + $(g.K), Val($S), $(acc...))
+            vstore!(convert_elements($O, result), tmp, 1)
             at = yb + ph * $(g.PW) + pw
             for co in 0:$(NCO - 1)
                 yout[at + co * $(g.PW * g.PH) + 1] = tmp[co + 1]

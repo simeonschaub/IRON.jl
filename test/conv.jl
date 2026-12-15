@@ -3,21 +3,17 @@
 # as the cores read them and the design. None of them needs the toolchain or an
 # NPU.
 
-using IRON: Conv, Pooled, Pool, ConvOp, ConvKernel, ConvStage, ConvStyle, lazy_call,
-    conv_layout, conv_program, conv_geometry, pack_conv_weights!, object_length,
+using IRON: Conv, Pooled, ConvOp, ConvKernel, ConvStage, ConvStyle, lazy_call,
+    fuse_conv, conv_layout, conv_program, conv_geometry, pack_conv_weights!, object_length,
     conv_rounds, weight_columns, column_view, shares_launch, conv_core_bytes, CORE_MEMORY,
     access_pattern
 using NNlib: conv, maxpool, DenseConvDims
-using IRON: Product, Argument, Literal, Apply
-
-# The function of an expression in its type-level form.
-fuse_conv(bc) = ((f, p, a) = IRON.fuse_conv(bc); (IRON.to_fused(f), p, a))
 
 # The function that the lazy expression `f(c)` is of a convolution `c`, as the
 # cores apply it.
 function conv_epilogue(f)
     c = Conv(host_array(BFloat16, 28, 28, 1, 8), host_array(BFloat16, 5, 5, 1, 6))
-    return IRON.fuse_conv(Broadcast.instantiate(f(c)))[1]
+    return fuse_conv(Broadcast.instantiate(f(c)))[1]
 end
 # `BFloat16.(maxpool(relu.(c .+ bias), (2, 2)))`.
 pooled_relu(c) = Broadcast.broadcasted(
@@ -100,13 +96,14 @@ end
     @test size(pooled) == (12, 12, 6, 8)
     fused, product, arguments = fuse_conv(Broadcast.instantiate(Broadcast.broadcasted(BFloat16, pooled)))
     @test product === c && only(arguments) === bias
-    @test fused === Fused{Apply{Type{BFloat16}, Tuple{Pool{2, Apply{typeof(relu), Tuple{Apply{typeof(+), Tuple{Product, Argument{1}}}}}}}}, 1}()
+    @test string(fused) == "Epilogue(BFloat16(maxpool(relu(+(x, a1)), 2)))" && IRON.nargs(fused) == 1 && IRON.pool_window(fused) == 2
+    @test fused === conv_epilogue(pooled_relu)
     # The convolution itself, as `copy` computes it.
     @test fuse_conv(Broadcast.instantiate(Broadcast.broadcasted(identity, c)))[1] === nothing
     # A `BFloat16` number is an argument, given at run time; a `Float32` is compiled in.
     fused, _, arguments = fuse_conv(Broadcast.instantiate(Broadcast.broadcasted(*, Broadcast.broadcasted(+, c, BFloat16(2)), 0.5f0)))
     @test arguments == [BFloat16(2)]
-    @test fused === Fused{Apply{typeof(*), Tuple{Apply{typeof(+), Tuple{Product, IRON.Scalar{1, BFloat16}}}, Literal{0.5f0}}}, 1}()
+    @test string(fused) == "Epilogue(*(+(x, a1), 0.5f0))" && IRON.nargs(fused) == 1
 
     @test_throws "a BFloat16 element per output channel" fuse_conv(Broadcast.instantiate(Broadcast.broadcasted(+, c, host_array(Float32, 1, 1, 6))))
     @test_throws "1 x 1 x channels" fuse_conv(Broadcast.instantiate(Broadcast.broadcasted(+, c, host_array(BFloat16, 1, 24, 6))))
@@ -169,7 +166,8 @@ end
 @testset "weights as the cores read them" begin
     w = BFloat16.(randn(Float32, 3, 2, 2, 20))
     bias = BFloat16.(randn(Float32, 20))
-    kernel = ConvKernel{1, (8, 8, 2), (3, 2), 20, Fused{Apply{typeof(+), Tuple{Product, Argument{1}}}, 1}, Float32}()
+    biased = typeof(IRON.hole(conv_epilogue(c -> Broadcast.broadcasted(+, c, host_array(BFloat16, 1, 1, 6)))))
+    kernel = ConvKernel{1, (8, 8, 2), (3, 2), 20, biased, Float32}()
     @test weight_columns(kernel) == 2 * (12 + 1)
     columns = pack_conv_weights!(zeros(BFloat16, 16, 26), w, [bias], kernel)
     # Channel `o` is lane `(o - 1) % 16 + 1` of the block `(o - 1) ÷ 16`; the
@@ -193,7 +191,7 @@ end
     @test all(==(BFloat16(3)), columns[:, 13]) && all(==(BFloat16(3)), columns[1:4, 26])
     # Up to 8 channels pooled 2 x 2: the second half of each column repeats the
     # first, for the window's second position in a row.
-    pool = Fused{Pool{2, Apply{typeof(+), Tuple{Product, Argument{1}}}}, 1}
+    pool = typeof(IRON.hole(conv_epilogue(c -> Broadcast.broadcasted(identity, maxpool(IRON.Unevaluated(Broadcast.broadcasted(+, c, host_array(BFloat16, 1, 1, 6))), (2, 2))))))
     small = ConvKernel{1, (8, 8, 2), (3, 2), 6, pool, Float32}()
     @test conv_geometry(small).S == 2 && conv_geometry(kernel).S == 1
     columns = pack_conv_weights!(zeros(BFloat16, 16, 13), w[:, :, :, 1:6], [bias[1:6]], small)
@@ -203,7 +201,7 @@ end
 end
 
 @testset "convolution design" begin
-    pool = Fused{Apply{Type{BFloat16}, Tuple{Pool{2, Apply{typeof(relu), Tuple{Apply{typeof(+), Tuple{Product, Argument{1}}}}}}}}, 1}
+    pool = typeof(IRON.hole(conv_epilogue(pooled_relu)))
     k1 = ConvKernel{2, (28, 28, 1), (5, 5), 6, pool, BFloat16}()
     k2 = ConvKernel{2, (12, 12, 6), (5, 5), 16, pool, BFloat16}()
     stages = [

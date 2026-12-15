@@ -140,16 +140,6 @@ lazy_call(f, args...; kwargs...) = f(args...; kwargs...)
 # --- fusing -----------------------------------------------------------------------
 
 """
-    Pool{P,X}
-
-The node of a fused function that is the largest value of the node `X` over a
-`P x P` window of a convolution: what `NNlib.maxpool` of a fused expression
-becomes. A core computes `X` for the positions of the window, takes the largest
-in every lane, and goes on with that.
-"""
-struct Pool{P, X} end
-
-"""
     ConvStyle
 
 The broadcast style of an expression with a [`Conv`](@ref) in it. Materializing
@@ -173,32 +163,11 @@ unevaluated_value(bc::Broadcast.Broadcasted{ConvStyle}) = Unevaluated(bc)
 # at run time, as it does its arguments.
 argument_family(::Conv) = BFloat16
 
-# The `Pool` nodes of `Tree`.
-pool_nodes(Tree) = pool_nodes!(Any[], Tree)
-pool_nodes!(nodes, ::Type) = nodes
-function pool_nodes!(nodes, Tree::Type{Apply{F, A}}) where {F, A}
-    foreach(P -> pool_nodes!(nodes, P), A.parameters)
-    return nodes
-end
-function pool_nodes!(nodes, Tree::Type{Pool{P, X}}) where {P, X}
-    pool_nodes!(nodes, X)
-    Tree in nodes || push!(nodes, Tree)
-    return nodes
-end
-
-# The window a fused function pools with: 1 if it does not.
-pool_window(Tree::Type) = (nodes = pool_nodes(Tree); isempty(nodes) ? 1 : only(nodes).parameters[1])
-pool_window(::Fused{Tree}) where {Tree} = pool_window(Tree)
-
-node_code!(code, Tree::Type{<:Pool}, product, argument, values) = get(values, Tree) do
-    error("IRON: `maxpool` is fused into convolutions only")
-end
-
 """
     fuse_conv(bc::Broadcasted) -> (fused, conv, arguments)
 
-Split a broadcast expression over a [`Conv`](@ref) into the [`Fused`](@ref)
-function of its elements (or `nothing` if the expression is the convolution
+Split a broadcast expression over a [`Conv`](@ref) into the [`Epilogue`](@ref),
+the function of its elements (or `nothing` if the expression is the convolution
 itself), the convolution, and the function's arguments: arrays of `1 x 1 x Cout`
 with a `BFloat16` element per output channel, and `BFloat16` numbers.
 """

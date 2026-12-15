@@ -7,73 +7,9 @@
 # computing on it, is the difference that matters.
 #
 # The function arrives as Julia's `Broadcasted` tree with the lazy product
-# ([`MatMul`](@ref)) as one of its leaves. It is turned into a type, so that it can
-# be handed to a core program the way every compile-time constant is, and the
-# kernel compiler then sees the calls of the user's functions on vectors.
-
-"""
-    Product
-
-The leaf of a fused function that stands for an element of the matrix product.
-"""
-struct Product end
-
-"""
-    Argument{I}
-
-The leaf of a fused function that stands for an element of its `I`-th vector
-argument, which runs along the rows of the product.
-"""
-struct Argument{I} end
-
-"""
-    Literal{V}
-
-The leaf of a fused function that is the number or type `V`, compiled into the
-design.
-"""
-struct Literal{V} end
-
-"""
-    Scalar{I,X}
-
-The leaf of a fused function that is a number of type `X` given at run time: the
-same value in every row of vector argument `I` (see [`runtime_arguments`](@ref)).
-"""
-struct Scalar{I, X} end
-
-"""
-    Apply{F,A}
-
-The node of a fused function that calls the function of type `F` on the nodes in
-the tuple type `A`. An `F` that is a `Type{T}` converts to `T`.
-"""
-struct Apply{F, A <: Tuple} end
-
-"""
-    Fused{Tree,Q}()
-
-An elementwise function of a matrix product and `Q` vector arguments, as a core
-applies it to a tile of the product: `Tree` is the expression, built from
-[`Apply`](@ref) and [`Columnwise`](@ref) nodes over the leaves [`Product`](@ref),
-[`Argument`](@ref) and [`Literal`](@ref). Pass one to [`matmul_program`](@ref) as
-`fused`.
-
-The numbers of an expression are leaves too: [`Scalar`](@ref)s, which the cores
-take at run time like vector arguments, where they are of the types that those
-carry (see [`runtime_arguments`](@ref)), and otherwise [`Literal`](@ref)s, whose
-values are part of the design.
-
-The functions in the tree are called with [`Vec`](@ref)s of 16 lanes in place of
-scalars, so they have to be written generically: `relu(x) = max(x, zero(x))`
-works, a method restricted to `Real` does not. What a `Vec` supports is what the
-vector unit does, or what is built from that: `+`, `-`, `max`, `min`, conversion
-between `Float32` and `BFloat16`, and for `Float32` lanes `*`, `/`, `inv` and
-`exp`, which are made of `BFloat16` multiplies. For a product of `Int8` matrices
-the lanes are `Int32`, with `+`, `-`, `max`, `min` and `<<`, and
-[`shift_round_saturate`](@ref) as the outermost function makes the result `Int8`.
-"""
-struct Fused{Tree, Q} end
+# ([`MatMul`](@ref)) as one of its leaves. It is recorded as IR of the `npu`
+# dialect (an [`Epilogue`](@ref), see `src/fuse`), which the layout of a launch
+# reads and from which the code of the cores is made.
 
 """
     shift_round_saturate(T, x, shift) -> T
@@ -108,45 +44,10 @@ for `Int8`.
 argument_eltype(::Type{BFloat16}) = BFloat16
 argument_eltype(::Type{Int8}) = Int32
 
-nargs(::Fused{Tree, Q}) where {Tree, Q} = Q
-nargs(::Type{Fused{Tree, Q}}) where {Tree, Q} = Q
-
 # Convert the lanes of a vector, or a number, to element type `T`.
 @inline convert_elements(::Type{T}, v::Vec{N}) where {T, N} = Vec{N, T}(v)
 @inline convert_elements(::Type{T}, x::Number) where {T} = T(x)
 
-# Append to `code` the statements computing the node `Tree`, and return the
-# variable or literal that holds its value. `product` is the variable holding an
-# element of the product and `argument(I)` the expression for one of argument `I`.
-# `values` has the nodes that are computed already, by type: a node that occurs
-# twice is computed once.
-node_code!(code, ::Type{Product}, product, argument, values) = product
-function node_code!(code, Tree::Type{Argument{I}}, product, argument, values) where {I}
-    haskey(values, Tree) && return values[Tree]
-    value = gensym(:argument)
-    push!(code, :($value = $(argument(I))))
-    return values[Tree] = value
-end
-node_code!(code, ::Type{Literal{V}}, product, argument, values) where {V} = V
-function node_code!(code, Tree::Type{Scalar{I, X}}, product, argument, values) where {I, X}
-    haskey(values, Tree) && return values[Tree]
-    value = gensym(:scalar)
-    push!(code, :($value = $(argument(I))))
-    return values[Tree] = value
-end
-function node_code!(code, Tree::Type{Apply{F, A}}, product, argument, values) where {F, A}
-    haskey(values, Tree) && return values[Tree]
-    args = Any[node_code!(code, P, product, argument, values) for P in A.parameters]
-    value = gensym(:value)
-    if F <: Type
-        push!(code, :($value = convert_elements($(F.parameters[1]), $(args...))))
-    else
-        # Inlined at the call: a function left out of line could not return its
-        # value. The operands are variables, so that nothing else is inlined.
-        push!(code, :($value = @inline $(Expr(:call, F.instance, args...))))
-    end
-    return values[Tree] = value
-end
 # Copy the block of a pass over columns in the FIFO object `tile`, in which the
 # values are pairs of `BFloat16`, to `work` (see `reduce_block!`).
 @inline function load_block!(
@@ -505,7 +406,7 @@ means what it means without the macro. Two things change in how it is computed:
 - A product `A * B` of [`NPUArray`](@ref) matrices written as an operand of a
   broadcast is not computed on its own: the broadcast and the product become one
   design, in which the cores apply the function to each tile of the product before
-  sending it (see [`Fused`](@ref)).
+  sending it (see [`Epilogue`](@ref)).
 - The products of the expression (of the body, for a function) are collected and
   run together when it ends, or as soon as the host needs one of their arrays.
   Products that can share a design run as one launch, each as a stage of the cores'
@@ -541,7 +442,7 @@ type such vectors carry is passed when the product is computed, so a new value
 runs the same design; any other number, a `Float32` included,
 and the shift, is part of the design, and a new value compiles another (see
 [`runtime_arguments`](@ref)). The functions
-are called with [`Vec`](@ref)s, as described for [`Fused`](@ref). The element
+are called with [`Vec`](@ref)s, as described for [`Epilogue`](@ref). The element
 type of the result is the one Julia's broadcasting gives, so a conversion written
 in the expression (`BFloat16.(...)`) or assigning into an array of another
 element type narrows the product in the cores as well. Operands of a broadcast
@@ -666,9 +567,9 @@ Base.copy(x::Unevaluated) = copy(x.broadcast)
 
 `sum` or `maximum` with `dims = 1` of a matrix product or of a broadcast
 expression over one, not yet computed: one row with a value per column of the
-product. Broadcast with elements of the same product it becomes a
-[`Columnwise`](@ref) node of the fused function, which is the only way it is
-computed.
+product. Broadcast with elements of the same product it becomes an
+`npu.reduce_cols` of the fused function (see [`Epilogue`](@ref)), which is the
+only way it is computed.
 """
 struct ColumnReduction{T, F, X <: AbstractMatrix{T}} <: AbstractMatrix{T}
     # What a core combines the elements of a column with.
@@ -788,8 +689,8 @@ is_compiled(::typeof(shift_round_saturate), i) = i == 3
 """
     fuse(bc::Broadcasted) -> (fused, product, arguments)
 
-Split a broadcast expression over a [`MatMul`](@ref) into the [`Fused`](@ref)
-function of its elements (or `nothing` if the expression is the product itself),
+Split a broadcast expression over a [`MatMul`](@ref) into the [`Epilogue`](@ref),
+the function of its elements (or `nothing` if the expression is the product itself),
 the product, and the function's vector arguments.
 """
 function fuse(bc::Broadcast.Broadcasted)

@@ -24,7 +24,7 @@ op_name(::ConvOp) = "convolution"
 function conv_kernel(op::ConvOp, G::Integer)
     W, H, Cin, _ = size(op.x)
     KW, KH, _, C = size(op.w)
-    F = typeof(to_fused(op.fused))
+    F = typeof(hole(op.fused))
     return ConvKernel{G, (W, H, Cin), (KW, KH), C, F, eltype(op.y)}()
 end
 
