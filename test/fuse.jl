@@ -132,3 +132,82 @@ end
         @test_throws "returns from inside" inlined()
     end
 end
+
+@testset "a run of products and convolutions as IR" begin
+    host(T, dims...) = IRON.NPUArray{T, length(dims)}(nothing, zeros(T, dims...))
+    lazy(f, args...) = Broadcast.broadcasted(f, args...)
+    function layer(c, W, h, f)
+        fused, _, arguments = IRON.fuse(Broadcast.instantiate(f(IRON.MatMul(W, h))))
+        return IRON.MatMulOp(fused, c, W, h, arguments)
+    end
+    N = 1024
+    x, W1, b1 = host(BFloat16, 784, N), host(BFloat16, 512, 784), host(BFloat16, 512)
+    W2, W3, b3 = host(BFloat16, 512, 512), host(BFloat16, 10, 512), host(BFloat16, 10)
+    h1, h2, logits, p = host(BFloat16, 512, N), host(BFloat16, 512, N), host(Float32, 10, N), host(Float32, 10, N)
+    ops = [
+        layer(h1, W1, x, q -> lazy(BFloat16, lazy(fuse_relu, lazy(+, q, b1)))),
+        # The same vector again, and a number that the cores take at run time.
+        layer(h2, W2, h1, q -> lazy(BFloat16, lazy(*, lazy(fuse_relu, lazy(+, q, b1)), 0.5f0))),
+        IRON.MatMulOp(nothing, logits, W3, h2, Any[]),
+        layer(p, W3, h2, q -> IRON.column_softmax(IRON.unevaluated.(lazy(+, q, b3))).broadcast),
+    ]
+    ir, arrays, numbers = IRON.record_run(ops)
+    RegionIR.verify(ir)
+    # The arrays are the arguments of the IR in the order they are first used,
+    # each once, and the numbers follow them.
+    @test length(arrays) == 10 && all(splat(===), zip(arrays, (W1, x, b1, h1, W2, h2, W3, logits, b3, p)))
+    @test numbers == Any[0.5f0]
+    @test [RegionIR.type(ir, a) for a in RegionIR.arguments(ir, RegionIR.ROOT)][[2, 4, 9, 12]] ==
+        [Arr{BFloat16, 2}, Arr{BFloat16, 1}, Arr{Float32, 2}, Float32]
+    kinds() = [string(RegionIR.kind(ir, op)) for op in RegionIR.ops(ir, RegionIR.ROOT)]
+    @test count(==("npu.matmul"), kinds()) == 4 == count(==("npu.store"), kinds())
+    # A product reads what the one before it stored, not the array it was.
+    products = [op for op in RegionIR.ops(ir, RegionIR.ROOT) if RegionIR.kind(ir, op) == k"npu.matmul"]
+    stored = RegionIR.defining_op(ir, RegionIR.operand(ir, products[2], :b))
+    @test RegionIR.kind(ir, stored) == k"npu.store" && IRON.array_position(ir, RegionIR.result(ir, stored)) == 4
+    @test RegionIR.attributes(ir, products[2]).size == (512, 512, N)
+
+    # A stage is a product, its function and the store, and has the function
+    # that was recorded for the expression.
+    @test IRON.fuse!(ir) == 4 && kinds() == [fill("npu.stage", 4); "core.return"]
+    RegionIR.verify(ir)
+    stages = IRON.stages(ir)
+    @test [IRON.stage_epilogue(ir, s) for s in stages] == [op.fused for op in ops]
+    @test all(s -> RegionIR.attributes(ir, s).producer === :matmul, stages)
+    positions(s) = [IRON.array_position(ir, v) for v in RegionIR.operands(ir, s) if RegionIR.type(ir, v) <: Arr]
+    @test positions.(stages) == [[1, 2, 3, 4], [5, 4, 3, 6], [7, 6, 8], [7, 6, 9, 10]]
+
+    # Launches are consecutive stages that have a layout together. What a later
+    # launch reads of an earlier one is a result of that launch.
+    asked = Vector{Int}[]
+    launches = IRON.partition!(ir) do ir, members
+        push!(asked, [findfirst(==(s), stages) for s in members])
+        length(members) <= 2 ? length(members) : nothing
+    end
+    RegionIR.verify(ir)
+    @test asked == [[1], [1, 2], [1, 2, 3], [3], [3, 4]]
+    @test kinds() == ["npu.launch", "npu.launch", "core.return"]
+    @test [RegionIR.attributes(ir, l).layout for l in launches] == [2, 2]
+    @test [IRON.stages(ir, RegionIR.region(ir, l, :body)) for l in launches] == [stages[1:2], stages[3:4]]
+    @test length(RegionIR.results(ir, launches[1])) == 1 && isempty(RegionIR.results(ir, launches[2]))
+    @test positions.(stages) == [[1, 2, 3, 4], [5, 4, 3, 6], [7, 6, 8], [7, 6, 9, 10]]
+    @test_throws "has no layout of its own" IRON.partition!((ir, members) -> nothing, IRON.record_run(ops[1:1])[1] |> ir -> (IRON.fuse!(ir); ir))
+
+    # The rules of the kinds.
+    problems(ir) = [issue.message for issue in RegionIR.verify(ir; throw = false)]
+    function with(build, types...)
+        ir = RegionIR.IR(Any[Nothing, types...])
+        RegionIR.setlayer!(ir, NPUTypes())
+        b = RegionIR.Builder(ir)
+        build(b, RegionIR.arguments(ir, RegionIR.ROOT)[2:end]...)
+        RegionIR.return!(b, RegionIR.Literal(nothing))
+        return problems(ir)
+    end
+    M, V = Arr{BFloat16, 2}, Arr{Float32, 2}
+    product!(b, x, y; type = V) = RegionIR.value!(b, k"npu.matmul", x, y; type, attributes = (; size = (1, 1, 1)))
+    @test isempty(with((b, x, y, c) -> RegionIR.value!(b, k"npu.store", product!(b, x, y), c; type = V), M, M, V))
+    @test occursin("multiplied as one element type", only(with((b, x, y) -> product!(b, x, y), M, Arr{Int8, 2})))
+    @test occursin("is an $V", only(with((b, x, y) -> product!(b, x, y; type = M), M, M)))
+    @test occursin("is not stored into", only(with((b, x, y, c) -> RegionIR.value!(b, k"npu.store", product!(b, x, y), c; type = V), M, M, M)))
+    @test occursin("a convolution of two", only(with((b, x, w) -> RegionIR.value!(b, k"npu.conv", x, w; type = V, attributes = (; size = ())), M, M)))
+end
