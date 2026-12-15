@@ -25,6 +25,11 @@ makedocs(;
         "Home" => "index.md",
         "Arrays and products" => "arrays.md",
         "Kernels and designs" => "kernels.md",
+        "Developer documentation" => [
+            "devdocs/pipeline.md",
+            "devdocs/dialect.md",
+            "devdocs/extending.md",
+        ],
     ],
 )
 
