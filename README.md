@@ -254,8 +254,8 @@ PackedArray(Array(a)) == x        # and back
 ```
 
 The vector unit shifts left and masks within a 16-bit lane, and that is all the
-layout asks of it: it has no right shift for such lanes (neither `arith.shrui`
-nor `arith.shrsi` compiles) and no cheap way to move bits between lanes. Codes
+layout asks of it: its only right shift goes through an accumulator and takes signed
+lanes, and it has no cheap way to move bits between lanes. Codes
 are stored in *groups* along the first dimension, 64 codes in 32 bytes for 4 bits
 and 128 codes in 96 bytes for 6 bits. Byte `j + 32m` of a group holds code
 `j + 32 (m + 1)` in its upper bits, where the decoder takes it without moving it,
@@ -397,17 +397,18 @@ are stored row by row.
 starting at lane `r` of `a` followed by `b`, which is how a kernel reads a vector
 that does not start on a register boundary.
 
-Integer vectors also have `&`, `|`, `xor`, `<<` by a literal, the comparisons
-`vlt(a, b)` and `veq(a, b)`, `vselect(mask, a, b)` and `vreinterpret(Vec{N,T}, v)`.
+Integer vectors also have `&`, `|`, `xor`, `<<` and `>>` by a literal, the
+comparisons `vlt(a, b)` and `veq(a, b)`, `vselect(mask, a, b)` and `vreinterpret(Vec{N,T}, v)`.
 The vector unit has an instruction for each at some lane widths and counts only.
 This is what compiles and computes the right result on AIE2p, out of 8-, 16- and
-32-bit lanes at 8 to 64 lanes; IRON rejects the rest of `<<`, `&`, `|`, `vlt` and
-`veq` by name when the kernel is compiled:
+32-bit lanes at 8 to 64 lanes; IRON rejects the rest of `<<`, `>>`, `&`, `|`,
+`vlt` and `veq` by name when the kernel is compiled:
 
 | operation | 8-bit lanes | 16-bit lanes | 32-bit lanes |
 |:----------|:------------|:-------------|:-------------|
 | `<<` | 64 | 32 | 16 |
-| `>>`, `>>>` | none | none | none |
+| `>>`, signed | 64 | 32 | 16 |
+| `>>`, unsigned, and `>>>` | none | none | none |
 | `&`, `\|` | 32, 64 | 16, 32, 64 | 8, 16, 32 |
 | `xor`, `+`, `-` | 16, 32, 64 | 16, 32, 64 | 8, 16, 32 |
 | `vlt` with `vselect` | none | 32, 64 (64 signed only) | 16 |
@@ -415,10 +416,12 @@ This is what compiles and computes the right result on AIE2p, out of 8-, 16- and
 | `max`, `min` | 64, signed only | 32, 64 (64 signed only) | 16 |
 | `vreinterpret` to the float of the same width | | 16, 32, 64 | 8, 16, 32 |
 
-There is no right shift of either kind at any of these, so `Vec` has no `>>` or
-`>>>`: code that needs bits moved down arranges for them to be where they are
-needed, as the packed layout does. A left shift is not an instruction either: `<<`
-by `n` compiles to `n` additions, so short shifts are worth arranging for too.
+`>>` shifts the signed lanes of a vector that fills a register, through an
+accumulator and the narrowing of `vsrs`, which makes the core round as one with a
+`vsrs` does. There is no other right shift, and so no `>>>`: code that needs bits
+moved down otherwise arranges for them to be where they are needed, as the packed
+layout does. A left shift is not an instruction either: `<<` by `n` compiles to
+`n` additions, so short shifts are worth arranging for too.
 There is no integer division.
 
 Of float vectors, 16 or 32 lanes of `BFloat16` compare with `vlt` and `veq`, as

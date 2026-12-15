@@ -137,9 +137,10 @@ end
 @inline select(mask::Bool, a, b) = ifelse(mask, a, b)
 
 # The decoder takes the code at bit `o` of each lane, given as `Val(o)`, so that a
-# code packed above other bits is decoded where it is: the vector unit has no
-# right shift for 16-bit lanes. Every constant that is compared with the code moves
-# up by `o`, and every shift that takes the code to bf16's fields is `o` shorter.
+# code packed above other bits is decoded where it is: the only right
+# shift of the vector unit goes through an accumulator and takes signed lanes.
+# Every constant that is compared with the code moves up by `o`, and every shift
+# that takes the code to bf16's fields is `o` shorter.
 offset(::Val{o}) where {o} = o
 @inline at(o::Val, c) = c << offset(o)
 

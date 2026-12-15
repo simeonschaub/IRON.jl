@@ -164,11 +164,25 @@ take the window.
 """
 @intrinsic vwindow(a::Vec{N, T}, b::Vec{N, T}, r::Int)::Vec{N, T} where {N, T}
 
-# `&`, `|`, `xor` and `<<` on integer vectors. The vector unit has them for some
-# lane widths and counts only, and has no right shift; see `INTEGER_VECTORS`.
-for op in (:vand, :vor, :vxor, :vshl)
+# `&`, `|`, `xor`, `<<` and `>>` on integer vectors. The vector unit has them for
+# some lane widths and counts only; see `INTEGER_VECTORS`.
+for op in (:vand, :vor, :vxor, :vshl, :vshr)
     @eval @intrinsic $op(a::Vec{N, T}, b::Vec{N, T})::Vec{N, T} where {N, T <: Integer}
 end
+
+"""
+    v >> n
+
+The signed integer lanes of `v` shifted right by `n` bits, keeping their sign,
+for a vector that fills a 512-bit register: 64 lanes of 8 bits, 32 of 16 or 16 of
+32. Other vectors and unsigned lanes are rejected when the kernel is compiled,
+and there is no `>>>`.
+
+The shift is a pair of vector instructions, through an accumulator and the
+narrowing of [`vsrs`](@ref). A core with one therefore has the rounding of a core
+with a `vsrs`, also for its `BFloat16` results.
+"""
+Base.:>>(a::Vec{N, T}, n::Integer) where {N, T} = vshr(a, Vec{N, T}(n))
 
 """
     vlt(a, b) -> Vec{N,Bool}

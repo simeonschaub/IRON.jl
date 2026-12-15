@@ -252,11 +252,12 @@ end
 # The integer operations below compile for the vector unit only with some lane
 # widths and counts; the others fail in aiecc's instruction selection, or before
 # it. This is what building each one for 8-, 16- and 32-bit lanes at 8 to 64 lanes
-# found, as (bits, lanes); `nothing` stands for no restriction. There is no right
-# shift for any of them.
+# found, as (bits, lanes); `nothing` stands for no restriction. `>>` is a vector
+# instruction for signed lanes that fill one register, and is taken for those only.
 const FULL_REGISTERS = ((8, 64), (16, 32), (32, 16))
 const INTEGER_VECTORS = (
     vshl = ("`<<`", FULL_REGISTERS),
+    vshr = ("`>>`", FULL_REGISTERS),
     vand = ("`&`", ((8, 32), FULL_REGISTERS..., (16, 16), (16, 64), (32, 8), (32, 32))),
     vor = ("`|`", ((8, 32), FULL_REGISTERS..., (16, 16), (16, 64), (32, 8), (32, 32))),
     vxor = ("`xor`", nothing),
@@ -310,6 +311,18 @@ for (f, op) in (
             block, $op(a, b; result = mlir_type(kc.ctx, inst[:type]), location = loc(kc.ctx))
         )
     end
+end
+
+function emit_intrinsic!(kc::KernelContext, block::IR.Block, jblock, inst, ::typeof(vshr), ops)
+    eltype(inst[:type]) <: Signed || error(
+        "IRON: `>>` does not compile for $(inst[:type]): the vector unit shifts \
+        signed lanes right, and no others"
+    )
+    check_integer_vector(:vshr, inst[:type])
+    a, b = (lookup!(kc, block, o) for o in ops)
+    return push_result!(
+        block, arith.shrsi(a, b; result = mlir_type(kc.ctx, inst[:type]), location = loc(kc.ctx))
+    )
 end
 
 # arith.cmpi predicates: 0 eq, 2 slt, 6 ult. arith.cmpf: 1 oeq, 4 olt.

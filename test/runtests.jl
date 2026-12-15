@@ -77,6 +77,11 @@ function loads_from_column_zero!(a::Tile{Int32, Tuple{4, 8}}, b::Tile{Int32, Tup
     return nothing
 end
 
+function shifts_right!(a::Tile{T, Tuple{N}}, b::Tile{T, Tuple{N}}, o::Tile{T, Tuple{N}}) where {T, N}
+    vstore!(xor(vload(Vec{N, T}, a, 1) >> 3, vload(Vec{N, T}, b, 1) >> 1), o, 1)
+    return nothing
+end
+
 const OFFSET = Int32(77)
 mutable_offset::Int32 = Int32(77)
 
@@ -886,7 +891,7 @@ end
         @test occursin("memref<64xi8>", ir)
         @test count("vector.load", ir) == 2
         @test count("arith.bitcast", ir) == 2
-        # The vector unit has no right shift for these lanes.
+        # The decoder shifts left only.
         @test !occursin("arith.shr", ir)
         @test !occursin("scf.if", ir)
 
@@ -1224,9 +1229,21 @@ end
             x = vload(Vec{64, UInt16}, a, 1)
             vstore!(vselect(IRON.vlt(x, Vec{64, UInt16}(3)), Vec{64, UInt16}(1), x), o, 1)
         end
-        # There is no right shift.
+        # `>>` shifts signed lanes that fill a register, and nothing else.
+        for (T, N) in ((Int8, 64), (Int16, 32), (Int32, 16))
+            A = Tile{T, Tuple{N}}
+            @test occursin(Regex("arith\\.shrsi .*vector<$(N)xi$(8 * sizeof(T))>"), lower(shifts_right!, Tuple{A, A, A}))
+        end
+        @test_throws "`>>` does not compile for Vec{16, Int16}" lower(
+            (a, o) -> vstore!(vload(Vec{16, Int16}, a, 1) >> 2, o, 1), Tuple{A16, A16}
+        )
+        @test_throws "`>>` does not compile for Vec{64, Int16}" lower(
+            (a, o) -> vstore!(vload(Vec{64, Int16}, a, 1) >> 2, o, 1), Tuple{A16, A16}
+        )
+        @test_throws "`>>` does not compile for Vec{32, UInt16}: the vector unit shifts signed lanes" lower(
+            (a, o) -> vstore!(vload(Vec{32, UInt16}, a, 1) >> 2, o, 1), Tuple{U16, U16}
+        )
         @test !hasmethod(>>>, Tuple{Vec{32, Int16}, Int})
-        @test !hasmethod(>>, Tuple{Vec{32, Int16}, Int})
     end
 
     @testset "scalar selects and reinterpretation" begin

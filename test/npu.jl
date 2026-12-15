@@ -60,5 +60,15 @@ if npu_present()
                 @test c == BFloat16.(2 .* (a .< b) .+ (a .== b))
             end
         end
+
+        @testset "right shifts of signed lanes" begin
+            rng = Xoshiro(3)
+            for (T, N) in ((Int8, 64), (Int16, 32), (Int32, 16))
+                a, b = rand(rng, T, N), rand(rng, T, N)
+                a[1:4] .= (typemin(T), typemax(T), T(-1), T(7))
+                c = run_on_npu(shifts_right!, a, b, Tile{T, Tuple{N}})
+                @test c == @. xor(a >> 3, b >> 1)
+            end
+        end
     end
 end

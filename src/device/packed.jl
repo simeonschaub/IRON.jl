@@ -1,9 +1,10 @@
 # Packed storage for microfloats narrower than a byte: two 4-bit codes to a byte,
 # four 6-bit codes to three bytes.
 #
-# The vector unit shifts left and masks within a 16-bit lane, but it has no right
-# shift for such lanes and no cheap way to move bits from one lane to another. The
-# layout is therefore made of what a decoder can pick up with those alone. A byte
+# The vector unit shifts left and masks within a 16-bit lane, but its only
+# right shift goes through an accumulator and takes signed lanes, and it has no
+# cheap way to move bits from one lane to another. The layout is therefore made
+# of what a decoder can pick up with those alone. A byte
 # holds one code of `B` bits in its upper bits, where the decoder takes it without
 # moving it (see `bf16_bits`), which leaves the `8 - B` bits below it spare. The
 # spare bits of `U = B / (8 - B)` bytes hold one more code, lowest bits first, so a
