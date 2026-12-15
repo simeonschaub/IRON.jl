@@ -102,7 +102,9 @@ it on the next call. Nothing has to be emptied by hand.
 - Putting another design on the array takes about 2 ms, longer than most
   products take. Products that alternate between two designs pay that every
   time, which is why `@fuse` runs the products of an expression as stages of
-  one design.
+  one design. Products of one expression that cannot be stages of one launch
+  still share a design where they differ only in how many columns of the
+  array they need.
 - Allocating an `NPUArray` takes about as long as a launch does for the
   megabyte it moves. Store into arrays made once (see
   [Storing into existing arrays](@ref)).

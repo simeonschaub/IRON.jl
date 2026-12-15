@@ -340,6 +340,41 @@ if npu_present()
             IRON.empty_plans!()
         end
 
+        @testset "launches of a run on one design" begin
+            # Three layers on MX weights are a launch each. The first two
+            # differ only in the columns of cores they need and run on the
+            # design of the first; the second alone has a design of its own.
+            IRON.empty_plans!()
+            F6 = Microfloats.Float6_E2M3FN
+            mx(W) = IRON.QuantizedMatrix{MX{F6}}(W)
+            Ws = [Float32.(rand(rng, -2:2, o, i)) for (o, i) in ((300, 784), (100, 300), (10, 100))]
+            X, vs = ints(784, 1000), [ints(o) for o in (300, 100, 10)]
+            w, b, x = map(mx, Ws), map(NPUArray, vs), NPUArray(X)
+            h1, h2, y = (NPUArray{BFloat16}(undef, o, 1000) for o in (300, 100, 10))
+            quiet() do
+                @fuse begin
+                    h1 .= BFloat16.(relu.(w[1] * x .+ b[1]))
+                    h2 .= BFloat16.(relu.(w[2] * h1 .+ b[2]))
+                    y .= BFloat16.(w[3] * h2 .+ b[3])
+                end
+            end
+            # Each layer against the host's on what the layer before it
+            # stored, to a step of `BFloat16`: the cores round a sum halfway
+            # between two of them to either.
+            held = [Float32.(Array(a)) for a in w]
+            near(got, want) = all(abs.(Float32.(Array(got)) .- want) .<= abs.(want) ./ 128 .+ 1.0f-5 * maximum(abs, want))
+            layer(i, input; f = identity) = f.(held[i] * Float32.(Array(input)) .+ exact(vs[i]))
+            @test near(h1, layer(1, x; f = v -> max(v, 0)))
+            @test near(h2, layer(2, h1; f = v -> max(v, 0)))
+            @test near(y, layer(3, h2))
+            @test length(matmul_plans()) == 3
+            @test length(unique(IRON.design, matmul_plans())) == 2
+            alone = quiet(() -> @fuse BFloat16.(relu.(w[2] * h1 .+ b[2])))
+            @test Array(alone) == Array(h2)
+            @test length(unique(IRON.design, matmul_plans())) == 3
+            IRON.empty_plans!()
+        end
+
         @testset "convolutions of batches of any size" begin
             lenet(x, w1, b1, w2, b2) = @fuse begin
                 h = BFloat16.(maxpool(relu.(conv(x, w1) .+ b1), (2, 2)))

@@ -454,14 +454,41 @@ end
 One launch of the schedule of a run: the `statements` of the run it computes,
 their `stages` (see [`StageInfo`](@ref)) with arrays and numbers counted among
 those of the launch, which `arrays` and `numbers` of the run those are, and the
-plan, once the launch has run.
+plan, once the launch has run. `cols` is the number of columns of cores of the
+design it is planned on if the launches of the run decide that together (see
+[`design_class`](@ref)), and 0 if it is the launch's own matter.
 """
 struct Launch
     statements::UnitRange{Int}
     stages::Vector{StageInfo}
     arrays::Vector{Int}
     numbers::Vector{Int}
+    cols::Int
     plan::Base.RefValue{Any}
+end
+
+"""
+    design_class(::Val{producer}, stages) -> Union{Nothing, Tuple{Any, Int}}
+
+What the design of the launch of `stages` is compiled for but for its number of
+columns of cores, and that number, if a design of the class on more columns
+runs the launch as well; `nothing` otherwise.
+
+The launches of a run that are of one class are planned on the columns of the
+widest of them, and so on one design: the array is configured again whenever a
+launch runs on another design than the one before it, which takes longer than
+the launch on the narrower design saves.
+"""
+design_class(::Val, stages::Vector{StageInfo}) = nothing
+
+# The columns of cores each of the launches of `stages` is planned on (see
+# `design_class`). Called with `PLANS_LOCK` held.
+function shared_columns(stages::Vector{Vector{StageInfo}})
+    classes = [design_class(Val(first(s).producer), s) for s in stages]
+    return map(classes) do class
+        class === nothing && return 0
+        maximum(last(c) for c in classes if c !== nothing && isequal(first(c), first(class)))
+    end
 end
 
 # The launches of every kind of run met so far, and the plans of their launches
@@ -522,12 +549,14 @@ end
 # The launches of the run of `statements`, from its IR.
 function launches_of(statements::Vector{Statement})
     ir, launches = run_ir(statements)
+    members = [stages(ir, RegionIR.region(ir, launch, :body)) for launch in launches]
+    localized = [localize([stage_info(ir, s) for s in group]) for group in members]
+    cols = shared_columns(map(first, localized))
     done = 0
-    return map(launches) do launch
-        members = stages(ir, RegionIR.region(ir, launch, :body))
+    return map(members, localized, cols) do group, parts, cols
         first = done + 1
-        done += length(members)
-        Launch(first:done, localize([stage_info(ir, s) for s in members])..., Ref{Any}())
+        done += length(group)
+        Launch(first:done, parts..., cols, Ref{Any}())
     end
 end
 
@@ -538,10 +567,10 @@ end
 function plan!(launch::Launch)
     return lock(PLANS_LOCK) do
         isassigned(launch.plan) && return launch.plan[]
-        key = (SHAPE_GENERIC[], Any[stage_kind(s) for s in launch.stages])
+        key = (SHAPE_GENERIC[], Any[stage_kind(s) for s in launch.stages], launch.cols)
         plan = get(PLANS, key, nothing)
         if plan === nothing
-            plan = make_plan(Val(first(launch.stages).producer), launch.stages)
+            plan = make_plan(Val(first(launch.stages).producer), launch.stages; launch.cols)
             if plan === nothing
                 empty!(SCHEDULES)
                 return nothing

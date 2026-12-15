@@ -248,7 +248,7 @@ function conv_design(convolutions::AbstractVector{StageInfo}, layout::ConvLayout
     end
 end
 
-function make_plan(::Val{:conv}, convolutions::Vector{StageInfo})
+function make_plan(::Val{:conv}, convolutions::Vector{StageInfo}; cols::Int = 0)
     layout = conv_layout(convolutions)
     layout === nothing && error("IRON: these $(length(convolutions)) convolutions cannot share a launch")
     N = first(convolutions).size[1][4]

@@ -1561,6 +1561,50 @@ end
     end
 end
 
+@testset "launches of a run that share a design" begin
+    # The layers of this network are a launch each. The first two differ in
+    # the columns of cores they need and in nothing else that their design is
+    # compiled for, so both are planned on the columns of the first: one
+    # design for the two of them. The third is of another class.
+    N = 1000
+    x = host_array(BFloat16, 784, N)
+    T = MX{Microfloats.Float6_E2M3FN}
+    function quantized(M, K)
+        rows, columns = stored_size(T, (M, K))
+        data = host_array(T, rows ÷ 64 * chunk_rows(T, 64), columns ÷ chunk_columns(T, 64))
+        return QuantizedMatrix{T}(data, (M, K))
+    end
+    W = [quantized(o, i) for (o, i) in ((300, 784), (100, 300), (10, 100))]
+    b = [host_array(BFloat16, o) for o in (300, 100, 10)]
+    h1, h2, y = host_array(BFloat16, 300, N), host_array(BFloat16, 100, N), host_array(BFloat16, 10, N)
+    network = queued() do
+        @fuse begin
+            h1 .= BFloat16.(relu.(W[1] * x .+ b[1]))
+            h2 .= BFloat16.(relu.(W[2] * h1 .+ b[2]))
+            y .= BFloat16.(W[3] * h2 .+ b[3])
+        end
+    end
+    try
+        empty!(IRON.SCHEDULES)
+        launches = last(IRON.schedule(network))
+        @test [l.statements for l in launches] == [1:1, 2:2, 3:3]
+        classes = [IRON.design_class(Val(:matmul), l.stages) for l in launches]
+        @test last.(classes) == [8, 2, 1]
+        @test isequal(first(classes[1]), first(classes[2])) && !isequal(first(classes[1]), first(classes[3]))
+        @test [l.cols for l in launches] == [8, 8, 1]
+        @test IRON.shared_columns([l.stages for l in reverse(launches)]) == [1, 8, 8]
+        # A run of the second layer alone is planned on the columns it needs.
+        second = queued(() -> @fuse h2 .= BFloat16.(relu.(W[2] * h1 .+ b[2])))
+        @test only(last(IRON.schedule(second))).cols == 2
+        # A launch on a design made for its sizes has no class.
+        IRON.SHAPE_GENERIC[] = false
+        @test all(l -> l.cols == 0, last(IRON.schedule(network)))
+    finally
+        IRON.SHAPE_GENERIC[] = true
+        empty!(IRON.SCHEDULES)
+    end
+end
+
 @testset "statements queued by several tasks" begin
     # Tasks that queue statements at the same time look up the world ages of
     # their functions together: each function is looked at once, and all of

@@ -206,7 +206,7 @@ and convolutions as IR" in `test/fuse.jl` do.
 | `STRUCTURED_KERNELS` (`src/compiler/compiler.jl`) | a worker's function and its argument types | its structured code | kept only while `generate_mlir` compiles one design |
 | `FUSED_WORLDS` (`src/fuse/epilogue.jl`) | `Epilogue.key` | the world age of the code it calls | checked again after any new method definition; [`empty_plans!`](@ref) |
 | `SCHEDULES` (`src/fuse/launch.jl`) | `SHAPE_GENERIC[]` and, per statement, its `kind` and the positions of its arrays in the run | the [`Launch`](@ref)es of a run | `empty_plans!` |
-| `PLANS` (`src/fuse/launch.jl`) | `SHAPE_GENERIC[]` and, per stage, `stage_kind`: producer, function key and world age, element types, sizes, positions of arrays and arguments in the launch | a `MatMulPlan` or `ConvPlan` | `empty_plans!` |
+| `PLANS` (`src/fuse/launch.jl`) | `SHAPE_GENERIC[]`, the columns of cores the launches of the run share (`Launch.cols`) and, per stage, `stage_kind`: producer, function key and world age, element types, sizes, positions of arrays and arguments in the launch | a `MatMulPlan` or `ConvPlan` | `empty_plans!` |
 | `GENERIC_DESIGNS` (`src/linalg/plan.jl`) | `generic_kind`: see [Shape-generic designs and designs for the sizes](@ref) | a [`GenericDesign`](@ref), or `nothing` if it did not fit | `empty_plans!` |
 | `CONV_DESIGNS` (`src/nn/plan.jl`) | the `ConvKernel`s, object lengths, columns of weights, number of buffers, world ages of the functions | a `CompiledProgram` | `empty_plans!` |
 | on disk, `IRON/design` and `IRON/checkpointed-design` | content hashes of the three toolchain artifacts, the `aiecc` flags, the MLIR text | xclbin and instructions, with the checkpoint for the second | never; a changed design is a new entry |

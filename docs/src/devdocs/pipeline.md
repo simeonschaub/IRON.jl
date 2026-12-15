@@ -450,6 +450,16 @@ code, and the element type of its result. For plain `BFloat16` products that
 is 80 designs: tiles of 16, 32, 48 or 64 rows and 4, 8, 16, 32 or 64 columns,
 on 1, 2, 4 or 8 columns of the array ([`precompile_classes`](@ref)).
 
+A design of more columns than a launch needs runs it too, with the cores of
+the other columns idle. The launches of a run whose kinds differ in the number
+of columns and in nothing else ([`design_class`](@ref)) are therefore planned
+on the columns of the widest of them and share its design: each launch on
+another design than the one before it has the array configured again, which
+takes longer than the narrower design saves. `launches_of` works that out for
+the run and records it in [`Launch`](@ref)`.cols`, which is part of the key of
+`PLANS`: the same launch in a run of its own is planned on the columns it
+needs.
+
 A design *for the sizes* has the sizes compiled in ([`CoreStage`](@ref)). It
 is used when:
 

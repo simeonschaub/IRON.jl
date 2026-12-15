@@ -437,11 +437,26 @@ end
 # The design a plan runs on.
 design(plan::MatMulPlan) = plan.compiled isa Sequence ? plan.compiled.design : plan.compiled
 
-function make_plan(::Val{:matmul}, products::Vector{StageInfo})
+# The class of the shape-generic design of the launch of `products`, and the
+# columns of cores the launch needs: a design of more columns runs it too, with
+# the cores of the columns it has no blocks of rows for idle.
+function design_class(::Val{:matmul}, products::Vector{StageInfo})
+    found = generic_layout(products)
+    found === nothing && return nothing
+    layout = first(found)
+    return generic_kind(layout; cols = 0, header = buffers(layout) + 1), generic_cols(layout.stages)
+end
+
+# The plan of the launch of `products`, on a shape-generic design of `cols`
+# columns of cores if that is more than the launch needs (see `design_class`).
+function make_plan(::Val{:matmul}, products::Vector{StageInfo}; cols::Int = 0)
     found = generic_layout(products)
     overflowed = false
     if found !== nothing
-        plan = matmul_plan(products, found...; generic = true)
+        own = generic_cols(first(found).stages)
+        plan = matmul_plan(products, found...; generic = true, cols = max(cols, own))
+        # A wider design that does not fit the cores leaves the launch's own.
+        plan === nothing && cols > own && (plan = matmul_plan(products, found...; generic = true, cols = own))
         plan === nothing || return plan
         overflowed = true
     end
@@ -458,7 +473,10 @@ end
 # the sizes `padded`, on a shape-generic design or on one made for the sizes:
 # `nothing` if the shape-generic one does not fit the cores (see
 # `generic_design`).
-function matmul_plan(products::Vector{StageInfo}, layout::MatMulLayout, padded; generic::Bool)
+function matmul_plan(
+        products::Vector{StageInfo}, layout::MatMulLayout, padded;
+        generic::Bool, cols::Int = generic_cols(layout.stages),
+    )
     T = operand_type(first(products))
     TA, TB = layout.a, layout.b
     stages = layout.stages
@@ -482,7 +500,6 @@ function matmul_plan(products::Vector{StageInfo}, layout::MatMulLayout, padded; 
     # The design comes before the launch's buffers, which a launch whose design
     # does not fit the cores has no use for. The headers are the buffer after
     # all others.
-    cols = generic_cols(stages)
     header = buffers(layout) + 1
     shared = generic ? generic_design(layout; cols, header, compiling) : nothing
     generic && shared === nothing && return nothing
