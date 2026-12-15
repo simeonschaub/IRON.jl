@@ -4,7 +4,6 @@
 
 # The type of the value that reads `x`.
 input_type(x::NPUArray{T, N}) where {T, N} = Arr{T, N}
-input_type(x::QuantizedMatrix) = is_grouped(eltype(x)) ? Chunked{eltype(x)} : Arr{eltype(x), 2}
 input_type(x::Number) = typeof(x)
 
 is_input(ir::RegionIR.IR, v) =

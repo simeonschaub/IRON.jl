@@ -4,7 +4,7 @@
 
 import RegionIR
 using RegionIR: @k_str
-using IRON: Arr, Chunked, NPUTypes, lanes, build_map!, BodyArgument, BodyLiteral, BodyCall,
+using IRON: Arr, NPUTypes, lanes, build_map!, BodyArgument, BodyLiteral, BodyCall,
     structural_hash, isequivalent, inline!, IRONInterpreter
 
 fuse_relu(x) = max(x, zero(x))
@@ -40,7 +40,7 @@ end
     RegionIR.walk(op -> push!(kinds, RegionIR.kind(ir, op)), ir)
     @test count(==(k"npu.map"), kinds) == 2 && count(==(k"julia.call"), kinds) == 4
 
-    # The kinds have no effects but `npu.store`, so what nothing uses goes.
+    # The kinds have no effects, so what nothing uses goes.
     b = RegionIR.Builder(ir, RegionIR.before(RegionIR.terminator(ir, RegionIR.ROOT)))
     unused = RegionIR.value!(b, k"npu.input"; type = Arr{Float32, 2}, attributes = (; index = 3))
     RegionIR.value!(b, k"npu.pool", unused; type = Arr{Float32, 2}, attributes = (; window = 2))
@@ -57,19 +57,12 @@ end
         RegionIR.return!(b, RegionIR.Literal(nothing))
         return problems(ir)
     end
-    @test isempty(with((b, input) -> RegionIR.value!(b, k"npu.matmul", input(Arr{BFloat16, 2}, 1), input(Arr{Float8_E4M3FN, 2}, 2); type = Arr{Float32, 2})))
-    @test isempty(with((b, input) -> RegionIR.value!(b, k"npu.matmul", input(Chunked{Packed{Float8_E4M3FN}}, 1), input(Arr{BFloat16, 2}, 2); type = Arr{Float32, 2})))
-    @test only(with((b, input) -> RegionIR.value!(b, k"npu.matmul", input(Arr{BFloat16, 2}, 1), input(Arr{Int8, 2}, 2); type = Arr{Float32, 2}))) ==
-        "$(Arr{BFloat16, 2}) and $(Arr{Int8, 2}) are not operands of one matrix product"
-    @test occursin("this product is an", only(with((b, input) -> RegionIR.value!(b, k"npu.matmul", input(Arr{Int8, 2}, 1), input(Arr{Int8, 2}, 2); type = Arr{Float32, 2}))))
-    @test occursin("not operands of one", only(with((b, input) -> RegionIR.value!(b, k"npu.matmul", input(Arr{Packed{Float8_E4M3FN}, 2}, 1), input(Arr{BFloat16, 2}, 2); type = Arr{Float32, 2}))))
     @test occursin("columns of an", only(with((b, input) -> RegionIR.value!(b, k"npu.reduce_cols", input(Arr{Int32, 2}, 1); type = Arr{Float32, 2}, attributes = (; op = +)))))
     @test only(with((b, input) -> RegionIR.value!(b, k"npu.reduce_cols", input(Arr{Float32, 2}, 1); type = Arr{Float32, 2}, attributes = (; op = min)))) ==
         "columns are reduced with `max` or `+`, not `min`"
     @test occursin("is pooled", only(with((b, input) -> RegionIR.value!(b, k"npu.pool", input(Arr{BFloat16, 4}, 1); type = Arr{BFloat16, 4}, attributes = (; window = 2)))))
     @test occursin("is narrowed", only(with((b, input) -> RegionIR.value!(b, k"npu.narrow", input(Arr{Float32, 2}, 1), RegionIR.Literal(7); type = Arr{Int8, 2}))))
     @test occursin("literal integer", only(with((b, input) -> RegionIR.value!(b, k"npu.narrow", input(Arr{Int32, 2}, 1), RegionIR.Literal(40); type = Arr{Int8, 2}))))
-    @test occursin("cannot be stored", only(with((b, input) -> RegionIR.add!(b, k"npu.store", input(Arr{BFloat16, 2}, 1), input(Arr{Float32, 2}, 2)))))
     V = lanes(Float32)
     @test occursin("broadcast as row", only(with((b, input) -> build_map!(b, BodyArgument(1), [input(Arr{Float32, 2}, 1), input(Arr{BFloat16, 1}, 2)], (:elem, :row), (V, V), Arr{Float32, 2}))))
     @test occursin("whose body yields", only(with((b, input) -> build_map!(b, BodyArgument(1), [input(Arr{Float32, 2}, 1)], (:elem,), (V,), Arr{BFloat16, 2}))))
