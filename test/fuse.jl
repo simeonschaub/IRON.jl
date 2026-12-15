@@ -2,8 +2,8 @@
 # and type rules, and what this package adds to RegionIR for it. None of them
 # needs the toolchain or an NPU.
 
-import RegionIR
-using RegionIR: @k_str
+using IRON: RegionIR
+using IRON.RegionIR: @k_str
 using IRON: Arr, NPUTypes, lanes, build_map!, BodyArgument, BodyLiteral, BodyCall,
     structural_hash, isequivalent, inline!, IRONInterpreter
 
