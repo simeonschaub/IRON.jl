@@ -68,6 +68,8 @@ reduction_function(f::Epilogue, op::RegionIR.Op) = RegionIR.attributes(f.ir, op)
 # The number of rows of the columns that a function reduces: zero if it reduces
 # none.
 column_rows(f::Epilogue) = f.rows
+column_rows(::Nothing) = 0
+reduces_columns(f) = column_rows(f) > 0
 
 # The poolings in `f`.
 poolings(f::Epilogue) = filter(op -> is_kind(f, op, k"npu.pool"), f.ops)
@@ -331,25 +333,25 @@ end
 
 # Per function: the world age it was last looked at in, and its `calls_world`
 # then.
-const CALL_WORLDS = Dict{UInt, Tuple{UInt, UInt}}()
+const FUSED_WORLDS = Dict{UInt, Tuple{UInt, UInt}}()
 
 # The world age since which the functions of `f` are what they are now. A plan
 # is for that code: defining one of the functions again, or anything they call,
 # gives the same expression another plan. Called with `MATMUL_PLANS_LOCK` held.
 function fused_world(f::Epilogue)
     now = Base.get_world_counter()
-    checked, world = get(CALL_WORLDS, f.key, (UInt(0), UInt(0)))
+    checked, world = get(FUSED_WORLDS, f.key, (UInt(0), UInt(0)))
     if checked != now
         world = calls_world(f)
-        CALL_WORLDS[f.key] = (now, world)
+        FUSED_WORLDS[f.key] = (now, world)
     end
     return world
 end
-fused_world(f::Epilogue, ::Type) = fused_world(f)
+fused_world(::Nothing) = UInt(0)
 
 # What stands for a function in the key of a plan.
 fused_key(f::Epilogue) = f.key
-fused_key(f) = f
+fused_key(::Nothing) = nothing
 
 # --- the type-level form ----------------------------------------------------------------
 
@@ -359,13 +361,8 @@ function fused_tree(f::Epilogue, v::RegionIR.Value)
     v == f.product && return Product
     op = RegionIR.defining_op(ir, v)
     k = RegionIR.kind(ir, op)
-    if k == k"npu.reduce_cols"
-        return Columnwise{typeof(RegionIR.attributes(ir, op).op), f.rows, fused_tree(f, RegionIR.operand(ir, op, :x))}
-    elseif k == k"npu.pool"
+    if k == k"npu.pool"
         return Pool{RegionIR.attributes(ir, op).window, fused_tree(f, RegionIR.operand(ir, op, :x))}
-    elseif k == k"npu.narrow"
-        shift = RegionIR.operand(ir, op, :shift).value
-        return Apply{typeof(shift_round_saturate), Tuple{Literal{Int8}, fused_tree(f, RegionIR.operand(ir, op, :x)), Literal{shift}}}
     end
     k == k"npu.map" || error("IRON: a `$k` is not part of a fused function")
     body = RegionIR.region(ir, op, :body)
@@ -392,6 +389,6 @@ function fused_tree(f::Epilogue, v::RegionIR.Value)
     return node(only(RegionIR.operands(ir, RegionIR.terminator(ir, body))))
 end
 
-# `f` as the `Fused` that the core programs are written for.
+# `f` as the `Fused` that the program of a convolution's core is written for.
 to_fused(f::Epilogue) = Fused{fused_tree(f, f.result), f.nargs}()
-to_fused(f) = f
+to_fused(::Nothing) = nothing

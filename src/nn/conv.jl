@@ -190,19 +190,8 @@ end
 pool_window(Tree::Type) = (nodes = pool_nodes(Tree); isempty(nodes) ? 1 : only(nodes).parameters[1])
 pool_window(::Fused{Tree}) where {Tree} = pool_window(Tree)
 
-has_elements(::Type{Pool{P, X}}) where {P, X} = has_elements(X)
-tree_world(::Type{Pool{P, X}}, S, T) where {P, X} = tree_world(X, S, T)
 node_code!(code, Tree::Type{<:Pool}, product, argument, values) = get(values, Tree) do
     error("IRON: `maxpool` is fused into convolutions only")
-end
-function node_type(::Type{Pool{P, X}}, S, T) where {P, X}
-    V = node_type(X, S, T)
-    V === Vec{16, Float32} || error(
-        "IRON: `maxpool` in a fused expression takes Float32 values, which a \
-        convolution of BFloat16 arrays has; here they are $V. Convert around \
-        the pooling: `BFloat16.(maxpool(...))`"
-    )
-    return V
 end
 
 """

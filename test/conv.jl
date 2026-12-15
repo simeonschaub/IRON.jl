@@ -8,9 +8,21 @@ using IRON: Conv, Pooled, Pool, ConvOp, ConvKernel, ConvStage, ConvStyle, lazy_c
     conv_rounds, weight_columns, column_view, shares_launch, conv_core_bytes, CORE_MEMORY,
     access_pattern
 using NNlib: conv, maxpool, DenseConvDims
+using IRON: Product, Argument, Literal, Apply
 
 # The function of an expression in its type-level form.
 fuse_conv(bc) = ((f, p, a) = IRON.fuse_conv(bc); (IRON.to_fused(f), p, a))
+
+# The function that the lazy expression `f(c)` is of a convolution `c`, as the
+# cores apply it.
+function conv_epilogue(f)
+    c = Conv(host_array(BFloat16, 28, 28, 1, 8), host_array(BFloat16, 5, 5, 1, 6))
+    return IRON.fuse_conv(Broadcast.instantiate(f(c)))[1]
+end
+# `BFloat16.(maxpool(relu.(c .+ bias), (2, 2)))`.
+pooled_relu(c) = Broadcast.broadcasted(
+    BFloat16, maxpool(IRON.Unevaluated(Broadcast.broadcasted(relu, Broadcast.broadcasted(+, c, host_array(BFloat16, 1, 1, 6)))), (2, 2)),
+)
 
 const NNlibExt = Base.get_extension(IRON, :IRONNNlibExt)
 
@@ -106,7 +118,7 @@ end
 
 @testset "layout of convolutions on the array" begin
     op(x, w, y; fused = nothing, arguments = []) = ConvOp(fused, y, x, w, false, arguments)
-    pool = Fused{Apply{Type{BFloat16}, Tuple{Pool{2, Apply{typeof(relu), Tuple{Apply{typeof(+), Tuple{Product, Argument{1}}}}}}}}, 1}()
+    pool = conv_epilogue(pooled_relu)
     lenet(N) = begin
         x = host_array(BFloat16, 28, 28, 1, N)
         h1 = host_array(BFloat16, 12, 12, 6, N)

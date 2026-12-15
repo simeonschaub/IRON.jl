@@ -90,7 +90,7 @@ arguments_tile(::Type{Int8}, m, Q) = Tile{Int8, Tuple{64, max(Q, 1), m ÷ 8}}
 What follows a product of a staged design whose function reduces columns of more
 rows than a core holds (see [`matmul_program`](@ref)): the result of the product,
 a matrix of `Float32`, goes through the array once more, and the cores compute
-`fused`, a [`Fused`](@ref) function of its columns without arguments, into buffer
+`fused`, an [`Epilogue`](@ref) of its columns without arguments, into buffer
 `out`, a matrix of `Float32` of the same size. Of each column, the first `rows`
 rows count.
 
@@ -105,7 +105,7 @@ once more for the result; such blocks have at most 1023 rows, which is what the
 host's DMA sends of several columns in one transfer.
 """
 Base.@kwdef struct ColumnPass
-    fused::Fused
+    fused::Epilogue
     rows::Int
     block::Int
     columns::Int
@@ -124,7 +124,7 @@ array in pass `i`. A block starts `m` rows after the one before or, if that woul
 take it past the end of A, `m` rows before the end: the last blocks then overlap
 the ones before, and their rows are computed twice. Of each block, the first
 `tilerows` rows are computed with. `K` and `N` are the sizes the operands share
-and the number of columns of B. `fused` is the [`Fused`](@ref) function the cores
+and the number of columns of B. `fused` is the [`Epilogue`](@ref) the cores
 apply to the product and `out` the element type they store it in.
 
 `a`, `b`, `c` and `arguments` are the positions of the product's buffers among
@@ -142,7 +142,7 @@ Base.@kwdef struct MatMulStage
     tilerows::Int
     K::Int
     N::Int
-    fused::Union{Nothing, Fused} = nothing
+    fused::Union{Nothing, Epilogue} = nothing
     out::Type
     a::Int
     b::Int
@@ -169,7 +169,7 @@ function staged_core(
     ) where {TA, TB}
     T = operand_family(TA)
     OC = any(s -> s.out === T || s.columns !== nothing, stages) ? T : acctype(T)
-    Q = maximum(s -> s.fused === nothing ? 0 : nargs(s.fused), stages)
+    Q = maximum(s -> nargs(s.fused), stages)
     stack = any(s -> reduces_columns(s.fused) || s.columns !== nothing, stages) ? COLUMN_STACK : FUSED_STACK
     return (; stack, used = core_bytes(TA, TB, OC, m, k, n, Q, stack))
 end
@@ -311,7 +311,7 @@ function matmul_program(
     # What the result FIFOs carry, and whether a tile is accumulated in place.
     OC = any(s -> s.out === T || s.columns !== nothing, stages) ? T : S
     inplace = OC === S
-    Q = maximum(s -> s.fused === nothing ? 0 : nargs(s.fused), stages)
+    Q = maximum(s -> nargs(s.fused), stages)
     for s in stages
         (s.out === T || s.out === S) ||
             error("IRON: a product of $T is stored as $T or $S, not as $(s.out)")
@@ -355,7 +355,7 @@ function matmul_program(
             $(s.tilerows) rows of its tile; this one is of columns of \
             $(column_rows(s.fused)) rows in a product of $(s.bands * s.cols) tiles"
         )
-        (s.fused === nothing || nargs(s.fused) == 0) == (s.arguments == 0) || error(
+        (nargs(s.fused) == 0) == (s.arguments == 0) || error(
             "IRON: a product has a buffer of arguments exactly if its fused function \
             takes any"
         )
@@ -409,7 +409,7 @@ function matmul_program(
         core_stages = Any[]
         for s in stages
             groups = s.N ÷ (rows * n)
-            F = s.fused === nothing ? Nothing : typeof(s.fused)
+            F = typeof(hole(s.fused))
             if generic !== nothing
                 push!(core_stages, GenericStage{s.tilerows, F, s.out}())
                 continue
@@ -425,7 +425,7 @@ function matmul_program(
             push!(
                 core_stages, ColumnStage{
                     c <= pass.cols ? c : 0, pass.cols, s.N ÷ (pass.columns * rows * pass.cols),
-                    Mc ÷ pass.block, pass.block, pass.columns, pass.rows, typeof(pass.fused),
+                    Mc ÷ pass.block, pass.block, pass.columns, pass.rows, typeof(hole(pass.fused)),
                 }()
             )
         end
@@ -571,7 +571,7 @@ function matmul_program(
         # One block of rows after the other, each for all cores of a row of the
         # array, and all of them once per reduction and once for the result, of
         # which a column of the array returns all blocks in one transfer.
-        steps = length(column_reductions(typeof(pass.fused).parameters[1])) + 1
+        steps = length(reductions(pass.fused)) + 1
         for round in 1:rounds
             sent = [
                 drain!(rt, consumer(c_out[c]), pass.out) do P
@@ -922,11 +922,10 @@ function check_columns(::Type{T}, s::MatMulStage, pass::ColumnPass; m, k, n, row
         does, here up to $(s.cols), and each of its $(rows * pass.cols) cores takes \
         $q columns at a time, which the $(s.N) columns must be a multiple of"
     )
-    tree = typeof(pass.fused).parameters[1]
-    (nargs(pass.fused) == 0 && 1 <= length(column_reductions(tree)) <= 2) || error(
+    (nargs(pass.fused) == 0 && 1 <= length(reductions(pass.fused)) <= 2) || error(
         "IRON: a function of columns computed in a pass of its own takes no \
         arguments and has one or two reductions; this one has \
-        $(nargs(pass.fused)) and $(length(column_reductions(tree)))"
+        $(nargs(pass.fused)) and $(length(reductions(pass.fused)))"
     )
     return nothing
 end
@@ -944,7 +943,7 @@ must be a multiple of `cols * m` and `N` of `rows * n`. For `Int8`, `K` must be 
 multiple of `k`; pad the matrices with zeros otherwise.
 
 For `BFloat16` this is the staged design with one product (see the method for
-[`MatMulStage`](@ref)s): `fused` is a [`Fused`](@ref) elementwise function of the
+[`MatMulStage`](@ref)s): `fused` is an [`Epilogue`](@ref), an elementwise function of the
 product, which the cores apply to each tile of it before they send it, and C then
 holds the function's values, of element type `out`. A function with vector
 arguments takes them from a fourth buffer, an `M x k` matrix of `T` whose column
@@ -955,7 +954,7 @@ function matmul_program(
         ::Type{BFloat16}, M::Integer, K::Integer, N::Integer;
         m::Integer = tilerows(BFloat16), k::Integer = 64, n::Integer = 64,
         rows::Integer = 4, cols::Integer = 8, window::Integer = 2,
-        fused::Union{Nothing, Fused} = nothing, out::Type = acctype(BFloat16),
+        fused::Union{Nothing, Epilogue} = nothing, out::Type = acctype(BFloat16),
         a::Type = BFloat16, b::Type = BFloat16,
     )
     M % (cols * m) == 0 || error(

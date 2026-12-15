@@ -11,7 +11,7 @@ One product to compute: `c = fused(a * b, arguments...)`, or `c = a * b` when
 same in every row (see [`runtime_arguments`](@ref)).
 """
 struct MatMulOp
-    fused::Union{Nothing, Fused, Epilogue}
+    fused::Union{Nothing, Epilogue}
     c::NPUArray
     a::MatrixOperand
     b::MatrixOperand
@@ -351,11 +351,11 @@ function launch_layout(ops::AbstractVector{MatMulOp}; generic::Bool = false)
                 operands are $TA and $TB"
             )
             fused, reducing = split_columns(op.fused)
-            pass = column_pass(to_fused(reducing), M, rows * mc ÷ m, columns, l.cols; out = ic)
+            pass = column_pass(reducing, M, rows * mc ÷ m, columns, l.cols; out = ic)
         end
         push!(
             stages, MatMulStage(;
-                M = rows, l.bands, l.cols, l.tilerows, i.K, columns.N, fused = to_fused(fused), out = O,
+                M = rows, l.bands, l.cols, l.tilerows, i.K, columns.N, fused, out = O,
                 a = ia, b = ib, c = ic, columns = pass,
             )
         )
@@ -400,7 +400,7 @@ end
 # tallest blocks of at most 1023 rows that the columns are made of; and as many
 # of the `cols` columns of the array that the product uses as the blocks can be
 # dealt out to evenly.
-function column_pass(fused::Fused, M::Integer, Mc::Integer, columns, cols::Integer; out::Integer)
+function column_pass(fused::Epilogue, M::Integer, Mc::Integer, columns, cols::Integer; out::Integer)
     whole = columns.n % (Mc ÷ 32) == 0
     d = whole ? Mc ÷ 32 : maximum(d for d in 1:31 if columns.n % d == 0 && (Mc ÷ 32) % d == 0)
     q = columns.n ÷ d
@@ -435,41 +435,13 @@ function code_world(@nospecialize(f), @nospecialize(types::Type{<:Tuple}))
     return max(code.min_world, instance.def.primary_world)
 end
 
-# The same for the functions of the fused tree `Tree`, called as `node_type` says.
-tree_world(Tree, S, T) = UInt(0)
-tree_world(::Type{Columnwise{F, M, X}}, S, T) where {F, M, X} = tree_world(X, S, T)
-function tree_world(::Type{Apply{F, A}}, S, T) where {F, A}
-    world = maximum(P -> tree_world(P, S, T), A.parameters; init = UInt(0))
-    F <: Type && return world
-    types = Tuple{Any[node_type(P, S, T) for P in A.parameters]...}
-    return max(world, code_world(F.instance, types))
-end
-
-# Per fused function and operand type: the world age it was last looked at in,
-# and its `tree_world` then.
-const FUSED_WORLDS = Dict{Tuple{Fused, Type}, Tuple{UInt, UInt}}()
-
-# The world age since which the functions of `fused` are what they are now. A
-# plan is for that code: defining one of the functions again, or anything they
-# call, gives the same expression another plan.
-function fused_world(fused::Fused, ::Type{T}) where {T}
-    now = Base.get_world_counter()
-    checked, world = get(FUSED_WORLDS, (fused, T), (UInt(0), UInt(0)))
-    if checked != now
-        world = tree_world(typeof(fused).parameters[1], acctype(T), T)
-        FUSED_WORLDS[(fused, T)] = (now, world)
-    end
-    return world
-end
-fused_world(::Nothing, ::Type) = UInt(0)
-
 # What identifies a launch: the kind of every op, the code of its function, and
 # how the arrays connect them. Called with `MATMUL_PLANS_LOCK` held.
 function launch_key(ops::AbstractVector{MatMulOp})
     _, uses = launch_arrays(ops)
     return [
         (
-            fused_key(op.fused), fused_world(op.fused, operand_type(op)), eltype(op.a), eltype(op.b),
+            fused_key(op.fused), fused_world(op.fused), eltype(op.a), eltype(op.b),
             eltype(op.c), size(op), use, length(op.arguments),
         ) for (op, use) in zip(ops, uses)
     ]
@@ -516,7 +488,6 @@ function empty_plans!()
         empty!(MATMUL_PLANS)
         empty!(GENERIC_DESIGNS)
         empty!(FUSED_WORLDS)
-        empty!(CALL_WORLDS)
     end
     return nothing
 end
@@ -754,7 +725,7 @@ const GENERIC_DESIGNS = Dict{Any, GenericDesign}()
 function generic_kind(layout::MatMulLayout; cols::Integer, header::Integer)
     return (
         layout.m, layout.k, layout.n, layout.rows, Int(cols), Int(header),
-        [(s.tilerows, s.fused, fused_world(s.fused, BFloat16), s.out) for s in layout.stages],
+        [(s.tilerows, fused_key(s.fused), fused_world(s.fused), s.out) for s in layout.stages],
     )
 end
 
@@ -1097,15 +1068,6 @@ function fused_matmul!(c::NPUArray, fused, p::MatMul{S, T}, arguments) where {S,
         # narrowing of an `Int8` result, and it leaves the product an `Int32`.
         inner = eltype(c) === Int8 ? first(narrowing(fused)) : fused
         result_eltype(inner, S) === S || error(
-            "IRON: the function fused into a product of Int8 matrices computes \
-            Int32 values from it, which `shift_round_saturate` can then narrow"
-        )
-    elseif T === Int8 && fused !== nothing
-        # What the cores apply 16 lanes at a time is the function up to the
-        # narrowing of an `Int8` result, and it leaves the product an `Int32`.
-        tree = typeof(fused).parameters[1]
-        eltype(c) === Int8 && (tree = first(narrowing(tree, Int8)))
-        (tree === Product || node_type(tree, S, T) === Vec{16, S}) || error(
             "IRON: the function fused into a product of Int8 matrices computes \
             Int32 values from it, which `shift_round_saturate` can then narrow"
         )

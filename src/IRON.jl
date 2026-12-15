@@ -104,6 +104,7 @@ include("mx.jl")
 include("fuse/regionir.jl")
 include("fuse/dialect.jl")
 include("fuse/epilogue.jl")
+include("fuse/lower.jl")
 
 include("linalg/quantized.jl")
 include("linalg/kernels.jl")

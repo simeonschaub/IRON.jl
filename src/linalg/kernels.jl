@@ -325,7 +325,7 @@ What a core does for one product of a staged design (see [`matmul_program`](@ref
 it computes `Tiles` tiles of the result, each from `Full` whole pairs of operand
 tiles and, if `K0 > 1`, a last pair of which the columns of A (and rows of B) from
 `K0` on count. It uses the first `R` rows of its tiles, applies the function `F()`
-(a [`Fused`](@ref), or `nothing`) and stores the result with element type `O`.
+(a [`Hole`](@ref), or `nothing`) and stores the result with element type `O`.
 
 A core that is not `Active` in the product has no tile of it to compute. It still
 receives the tiles of B that go to its row of the array, and takes them off the
@@ -472,7 +472,7 @@ end
     ColumnStage{Take,Cores,Rounds,Blocks,MB,Q,M,F}()
 
 What a core does in a [`ColumnPass`](@ref), which computes the function `F()` (a
-[`Fused`](@ref)) of columns of `M` rows: `Rounds` times, the function of `Q`
+[`Hole`](@ref)) of columns of `M` rows: `Rounds` times, the function of `Q`
 columns, which reach it as `Blocks` blocks of `MB` rows each. The blocks arrive
 on B's FIFO, which all cores of a row of the array share: the block for this
 core is number `Take` of every `Cores` objects, and with `Take = 0` none is.
@@ -504,7 +504,8 @@ end
 function stage_code(::Type{ColumnStage{Take, Cores, Rounds, Blocks, MB, Q, M, F}}, inplace::Bool) where {Take, Cores, Rounds, Blocks, MB, Q, M, F}
     inplace && error("IRON: a pass over columns needs the cores' buffer for a tile of the product")
     f = F()
-    reductions = length(column_reductions(F.parameters[1]))
+    fused = epilogue(F)
+    reductions = length(IRON.reductions(fused))
     streamed = Blocks > 1
     Take == 0 && return quote
         for _ in 1:$(Rounds * Blocks * Cores * (streamed ? reductions + 1 : 1))
@@ -521,7 +522,7 @@ function stage_code(::Type{ColumnStage{Take, Cores, Rounds, Blocks, MB, Q, M, F}
     streamed || push!(code, take)
     # A core that holds its columns whole computes what the last reduction is
     # taken over once, and the result from that.
-    keep = !streamed && keeps_operand(F.parameters[1])
+    keep = !streamed && keeps_operand(fused)
     for p in 1:reductions
         reduce(rows) = :(reduce_block!($f, acc, Val($p), Val($MB), Val($Q), Val($rows), Val($(keep && p == reductions))))
         push!(code, :(start_reduction!($f, acc, Val($p), Val($Q))))

@@ -3,9 +3,9 @@
 # toolchain or an NPU: the arrays have no device buffer behind them, and the checks
 # are on expressions, layouts and the generated MLIR.
 
-using IRON: MatMulOp, MatMulStage, Product, Argument, Literal, Scalar, Apply, lazy_product,
+using IRON: MatMulOp, MatMulStage, MatMul, Epilogue, unevaluated, nargs, fuse, lazy_product,
     fuse_products, launch_layout, row_layout, column_layout, inner_layout,
-    inner_layouts, is_staged, narrowing, pack_arguments!, node_type
+    inner_layouts, is_staged, narrowing, pack_arguments!
 using IRON: QuantizedMatrix, chunk_columns, chunk_rows, chunked, unchunked, stored_size,
     chunk_storage, chunk_values, operand_family, acctype, core_bytes, write_arguments!
 
@@ -47,8 +47,13 @@ function bits_tile!(a::Tile{Float32, Tuple{16}}, o::Tile{BFloat16, Tuple{32}})
     return nothing
 end
 
-# The function of an expression in its type-level form.
-fuse(bc) = ((f, p, a) = IRON.fuse(bc); (IRON.to_fused(f), p, a))
+# The function that `f` makes of a product `x` of matrices of `T` with `M` rows,
+# as the cores apply it: `f` gives the lazy value of a dotted expression
+# (`unevaluated.(...)`, or what `softmax` gives of one).
+function epilogue_of(f; M = 64, T = BFloat16)
+    x = MatMul(host_array(T, M, 128), host_array(T, 128, 256))
+    return fuse(f(x).broadcast)[1]
+end
 
 @testset "integer and bit-level vector operations" begin
     ir = lower(select_tile!, Tuple{Tile{Int32, Tuple{32}}, Tile{Int32, Tuple{16}}})
@@ -165,29 +170,28 @@ end
     lazy(f, args...) = Broadcast.broadcasted(f, args...)
 
     fused, product, arguments = fuse(lazy(relu, lazy(+, p, bias)))
-    @test fused === Fused{Apply{typeof(relu), Tuple{Apply{typeof(+), Tuple{Product, Argument{1}}}}}, 1}()
+    @test fused isa Epilogue && string(fused) == "Epilogue(relu(+(x, a1)))" && nargs(fused) == 1
+    # The same expression of other arrays is the same function.
+    @test fused === epilogue_of(x -> unevaluated.(relu.(x .+ host_array(BFloat16, 64))))
     @test product === p
     @test length(arguments) == 1 && arguments[1] === bias
 
     # The same vector twice is one argument.
     fused, _, arguments = fuse(lazy(shifted_relu, lazy(+, p, bias, other), bias))
-    @test fused isa Fused{
-        Apply{typeof(shifted_relu), Tuple{Apply{typeof(+), Tuple{Product, Argument{1}, Argument{2}}}, Argument{1}}}, 2,
-    }
+    @test string(fused) == "Epilogue(shifted_relu(+(x, a1, a2), a1))" && nargs(fused) == 2
     @test length(arguments) == 2
     # A `Float32` is compiled in.
     fused, _, arguments = fuse(lazy(BFloat16, lazy(min, lazy(relu, p), 6.0f0)))
-    @test fused === Fused{Apply{Type{BFloat16}, Tuple{Apply{typeof(min), Tuple{Apply{typeof(relu), Tuple{Product}}, Literal{6.0f0}}}}}, 0}()
+    @test string(fused) == "Epilogue(BFloat16(min(relu(x), 6.0f0)))" && nargs(fused) == 0
     @test isempty(arguments) && IRON.runtime_arguments(BFloat16, 6.0f0) === nothing
     # A number of the type of the vector arguments is taken at run time: a new
     # value is the same function.
     fused, _, arguments = fuse(lazy(*, lazy(+, p, bias), BFloat16(0.5)))
-    @test fused === Fused{Apply{typeof(*), Tuple{Apply{typeof(+), Tuple{Product, Argument{1}}}, Scalar{2, BFloat16}}}, 2}()
+    @test string(fused) == "Epilogue(*(+(x, a1), a2))" && nargs(fused) == 2
     @test arguments[1] === bias && arguments[2] === BFloat16(0.5)
     @test fuse(lazy(*, lazy(+, p, bias), BFloat16(2)))[1] === fused
-    @test IRON.node_type(Scalar{1, BFloat16}, Float32, BFloat16) === Vec{16, BFloat16}
     # Numbers of other types are compiled in.
-    @test fuse(lazy(/, p, 2))[1] === Fused{Apply{typeof(/), Tuple{Product, Literal{2}}}, 0}()
+    @test string(fuse(lazy(/, p, 2))[1]) == "Epilogue(/(x, 2))"
     # The product alone is no function at all.
     @test fuse(lazy(identity, p))[1] === nothing
 
@@ -206,8 +210,8 @@ end
     @test_throws "`sin` cannot be fused" fuse(lazy(sin, p))
     @test_throws "`log` cannot be fused" fuse(lazy(log, p))
     # Float32 lanes have a product and a quotient, made of BFloat16 multiplies.
-    @test fuse(lazy(*, p, 2.0f0))[1] === Fused{Apply{typeof(*), Tuple{Product, Literal{2.0f0}}}, 0}()
-    @test fuse(lazy(/, p, bias))[1] === Fused{Apply{typeof(/), Tuple{Product, Argument{1}}}, 1}()
+    @test string(fuse(lazy(*, p, 2.0f0))[1]) == "Epilogue(*(x, 2.0f0))"
+    @test string(fuse(lazy(/, p, bias))[1]) == "Epilogue(/(x, a1))"
     # Without a product there is nothing to fuse into, and no loop on the host.
     @test_throws "only fused into a matrix product" relu.(bias)
     @test_throws "only fused into a matrix product" bias .+ other
@@ -300,8 +304,8 @@ end
 end
 
 @testset "staged matmul design" begin
-    hidden = Fused{Apply{Type{BFloat16}, Tuple{Apply{typeof(relu), Tuple{Apply{typeof(+), Tuple{Product, Argument{1}}}}}}}, 1}()
-    output = Fused{Apply{typeof(+), Tuple{Product, Argument{1}}}, 1}()
+    hidden = epilogue_of(x -> unevaluated.(BFloat16.(relu.(x .+ host_array(BFloat16, 64)))))
+    output = epilogue_of(x -> unevaluated.(x .+ host_array(BFloat16, 64)))
     stages = [
         MatMulStage(; M = 80, bands = 1, cols = 3, tilerows = 32, K = 100, N = 64, fused = hidden, out = BFloat16, a = 1, b = 2, c = 3, arguments = 6),
         MatMulStage(; M = 64, bands = 2, cols = 1, tilerows = 16, K = 80, N = 64, fused = output, out = Float32, a = 4, b = 3, c = 5, arguments = 7),
@@ -358,8 +362,7 @@ end
     # it is finite, then products of BFloat16 limbs and a shift onto the exponent.
     a, b = host_array(BFloat16, 64, 64), host_array(BFloat16, 64, 256)
     fused, _, _ = fuse(Broadcast.broadcasted(exp, MatMul(a, b)))
-    @test fused === Fused{Apply{typeof(exp), Tuple{Product}}, 0}()
-    @test node_type(typeof(fused).parameters[1], Float32, BFloat16) === Vec{16, Float32}
+    @test string(fused) == "Epilogue(exp(x))" && IRON.result_eltype(fused, Float32) === Float32
     @test IRON.EXP_RANGE == (-87.0f0, 88.0f0)
     @test isfinite(exp(IRON.EXP_RANGE[2])) && !issubnormal(exp(IRON.EXP_RANGE[1]))
     mlir = generate_mlir(matmul_program(BFloat16, 512, 64, 256; fused, out = Float32))
@@ -421,7 +424,7 @@ end
 
 @testset "softmax in the cores" begin
     using NNlib: softmax
-    using IRON: Columnwise, Unevaluated, ColumnReduction, column_nodes,
+    using IRON: Unevaluated, ColumnReduction,
         reduces_columns, fused_call, unevaluated_call, unevaluated
 
     # What `@fuse` makes of a call with an expression over a product: the
@@ -474,25 +477,25 @@ end
     p = softmax(logits; dims = 1)
     @test p isa Unevaluated{Float32} && size(p) == (10, 256)
     fused, product, arguments = fuse(p.broadcast)
-    x = Apply{typeof(+), Tuple{Product, Argument{1}}}
-    powers = Apply{typeof(exp), Tuple{Apply{typeof(IRON.above_softmax_floor), Tuple{Apply{typeof(-), Tuple{x, Columnwise{typeof(max), 10, x}}}}}}}
-    scale = Apply{typeof(inv), Tuple{Columnwise{typeof(+), 10, powers}}}
-    @test fused === Fused{Apply{typeof(*), Tuple{powers, scale}}, 1}()
+    powers = "exp(above_softmax_floor(-(+(x, a1), maximum(+(x, a1)))))"
+    @test string(fused) == "Epilogue(*($powers, inv(sum($powers))))"
     @test product.a === W && product.b === h && only(arguments) === bias
-    @test node_type(typeof(fused).parameters[1], Float32, BFloat16) === Vec{16, Float32}
-    @test reduces_columns(fused) && !reduces_columns(Fused{x, 1}()) && !reduces_columns(nothing)
-    # Computed once for a column, in this order.
-    @test column_nodes(typeof(fused).parameters[1]) ==
-        [Columnwise{typeof(max), 10, x}, Columnwise{typeof(+), 10, powers}, scale]
+    @test IRON.result_eltype(fused, Float32) === Float32 && IRON.column_rows(fused) == 10
+    @test reduces_columns(fused) && !reduces_columns(epilogue_of(x -> unevaluated.(x .+ bias); M = 10)) && !reduces_columns(nothing)
+    # What a column shares is computed once for it, in this order: the two
+    # reductions and the reciprocal of the sum; the exponentials are one value.
+    kinds = [RegionIR.kind(fused.ir, op) for op in fused.ops]
+    @test kinds == [k"npu.input", k"npu.map", k"npu.reduce_cols", k"npu.map", k"npu.reduce_cols", k"npu.map", k"npu.map"]
+    @test [IRON.is_column_map(fused, op) for op in fused.ops] == [false, false, false, false, false, true, false]
+    @test IRON.reduction_function.(Ref(fused), IRON.reductions(fused)) == [max, +]
     # The same product may occur again in the expression, another may not.
     again = Broadcast.broadcasted(/, MatMul(W, h), sum(MatMul(W, h); dims = 1))
-    @test fuse(Broadcast.instantiate(again))[1] ===
-        Fused{Apply{typeof(/), Tuple{Product, Columnwise{typeof(+), 10, Product}}}, 0}()
+    @test string(fuse(Broadcast.instantiate(again))[1]) == "Epilogue(/(x, sum(x)))"
     other = Broadcast.broadcasted(/, MatMul(W, h), sum(MatMul(W, host_array(eltype(h), size(h)...)); dims = 1))
     @test_throws "this expression has two" fuse(Broadcast.instantiate(other))
     @test_throws "that have the size of the product" fuse(Broadcast.broadcasted(identity, sum(MatMul(W, h); dims = 1)))
-    @test_throws "takes Float32 values" node_type(Columnwise{typeof(+), 10, Apply{Type{BFloat16}, Tuple{Product}}}, Float32, BFloat16)
-    @test_throws "takes Float32 values" node_type(Columnwise{typeof(max), 16, Product}, Int32, Int8)
+    @test_throws "takes Float32 values" fuse(Broadcast.broadcasted(/, MatMul(W, h), sum(unevaluated.(BFloat16.(MatMul(W, h))); dims = 1)))
+    @test_throws "takes Float32 values" epilogue_of(x -> unevaluated.(x .- maximum(x; dims = 1)); T = Int8)
 
     # A column of up to 64 rows is reduced by the core that holds it: the product
     # is one tile of one column of the array, in a launch of its own if the tiles
@@ -506,7 +509,7 @@ end
     @test (only(layout.stages).bands, only(layout.stages).cols, only(layout.stages).tilerows) == (1, 1, 16)
     layout, _ = launch_layout([soft(100 - 36)])
     @test (only(layout.stages).bands, only(layout.stages).cols, only(layout.stages).tilerows) == (1, 1, 64)
-    hidden = MatMulOp(Fused{Apply{Type{BFloat16}, Tuple{Product}}, 0}(), host_array(BFloat16, 128, 256), host_array(BFloat16, 128, 128), h, NPUArray[])
+    hidden = MatMulOp(IRON.identity_epilogue(Float32, 2), host_array(BFloat16, 128, 256), host_array(BFloat16, 128, 128), h, NPUArray[])
     layout, _ = launch_layout([hidden, soft(32)])
     @test (layout.stages[2].cols, layout.stages[2].tilerows) == (1, 32)
     @test launch_layout([hidden, soft(40)]) === nothing
@@ -522,19 +525,18 @@ end
     @test count("vector.fma", mlir) >= 4 * (16 + 15 + 8)
     # The least exponent, as the bits its magnitude is compared by.
     @test occursin("dense<$(reinterpret(Int32, -IRON.SOFTMAX_FLOOR))>", mlir)
-    wide = Fused{Columnwise{typeof(+), 40, Product}, 0}()
+    wide = epilogue_of(x -> unevaluated.(x ./ sum(x; dims = 1)); M = 40)
     @test_throws "of the 32 rows of its tile" matmul_program(
         BFloat16, [MatMulStage(; M = 32, bands = 1, cols = 1, tilerows = 32, K = 128, N = 256, fused = wide, out = Float32, a = 1, b = 2, c = 3)]; m = 32,
     )
     @test_throws "of the 32 rows of its tile" matmul_program(
-        BFloat16, [MatMulStage(; M = 64, bands = 2, cols = 1, tilerows = 32, K = 128, N = 256, fused = Fused{Columnwise{typeof(+), 32, Product}, 0}(), out = Float32, a = 1, b = 2, c = 3)]; m = 32,
+        BFloat16, [MatMulStage(; M = 64, bands = 2, cols = 1, tilerows = 32, K = 128, N = 256, fused = epilogue_of(x -> unevaluated.(x ./ sum(x; dims = 1)); M = 32), out = Float32, a = 1, b = 2, c = 3)]; m = 32,
     )
 end
 
 @testset "functions of columns longer than a tile" begin
     using NNlib: softmax
-    using IRON: Columnwise, ColumnPass, ColumnStage, MatMul, unevaluated, split_columns,
-        element_nodes, column_reductions, stage_code, access_pattern, positions
+    using IRON: ColumnPass, ColumnStage, split_columns, stage_code, access_pattern, positions
 
     # The function as two: of the elements, which the product's cores apply,
     # and of the columns of that.
@@ -545,19 +547,16 @@ end
         f = fuse(expression(unevaluated.(MatMul(W, b) .+ host_array(BFloat16, M))).broadcast)
         return MatMulOp(f[1], host_array(O, M, N), W, b, f[3])
     end
-    x = Apply{typeof(+), Tuple{Product, Argument{1}}}
-    powers(x, M) = Apply{typeof(exp), Tuple{Apply{typeof(IRON.above_softmax_floor), Tuple{Apply{typeof(-), Tuple{x, Columnwise{typeof(max), M, x}}}}}}}
-    tree(x, M) = Apply{typeof(*), Tuple{powers(x, M), Apply{typeof(inv), Tuple{Columnwise{typeof(+), M, powers(x, M)}}}}}
-    @test soft(1000).fused === Fused{tree(x, 1000), 1}()
-    @test element_nodes(tree(x, 1000)) == [x]
-    @test split_columns(soft(1000).fused) === (Fused{x, 1}(), Fused{tree(Product, 1000), 0}())
-    @test split_columns(Fused{tree(Product, 100), 0}()) === (nothing, Fused{tree(Product, 100), 0}())
-    @test column_reductions(tree(Product, 100)) ==
-        [Columnwise{typeof(max), 100, Product}, Columnwise{typeof(+), 100, powers(Product, 100)}]
-    outside = Fused{Apply{typeof(+), Tuple{tree(Product, 100), Argument{1}}}, 1}()
+    elements, columns = split_columns(soft(1000).fused)
+    @test string(elements) == "Epilogue(+(x, a1))" && nargs(elements) == 1 && !reduces_columns(elements)
+    soft_of(M) = epilogue_of(softmax; M)
+    @test string(columns) == string(soft_of(1000)) && nargs(columns) == 0 && IRON.column_rows(columns) == 1000
+    @test split_columns(soft_of(100)) === (nothing, soft_of(100))
+    @test IRON.reduction_function.(Ref(columns), IRON.reductions(columns)) == [max, +]
+    outside = epilogue_of(x -> unevaluated.(softmax(x) .+ host_array(BFloat16, 100)); M = 100)
     @test_throws "takes 2 different functions" split_columns(outside)
     # Numbers after the first reduction would be arguments of the pass.
-    scaled = Fused{Apply{typeof(*), Tuple{tree(x, 1000), Scalar{2, BFloat16}}}, 2}()
+    scaled = epilogue_of(x -> unevaluated.(softmax(unevaluated.(x .+ host_array(BFloat16, 1000))) .* BFloat16(2)); M = 1000)
     @test_throws "numbers after its first reduction" split_columns(scaled)
 
     # The product is stored in whole blocks of 32 rows and kept in the launch;
@@ -575,11 +574,10 @@ end
     @test geometry(1000; N = 100) == (32, 8, 1000, 32, 25, 1, (1024, 100))
     layout, padded = launch_layout([soft(1000)])
     @test layout.m == 64 && only(layout.stages).out === Float32
-    @test only(layout.stages).fused === Fused{x, 1}()
-    @test only(layout.stages).columns.fused === Fused{tree(Product, 1000), 0}()
+    @test only(layout.stages).fused === elements && only(layout.stages).columns.fused === columns
     @test only(padded).c == (1024, 1024) && launch_layout([soft(4096)])[2][1].c === nothing
     # Next to other layers, in their launch.
-    hidden = MatMulOp(Fused{Apply{Type{BFloat16}, Tuple{Product}}, 0}(), host_array(BFloat16, 128, 1024), host_array(BFloat16, 128, 128), h, NPUArray[])
+    hidden = MatMulOp(IRON.identity_epilogue(Float32, 2), host_array(BFloat16, 128, 1024), host_array(BFloat16, 128, 128), h, NPUArray[])
     layout, _ = launch_layout([hidden, soft(1000)])
     @test layout.stages[1].columns === nothing && layout.stages[2].columns.block == 1024
     @test_throws "stored as Float32; this one is a product of BFloat16 stored as BFloat16" launch_layout(
@@ -590,15 +588,15 @@ end
     # What a core does: with its columns whole, every reduction and the result
     # from one block; otherwise a block per step, and the padding passed over.
     calls(ex, f) = ex isa Expr ? (ex.head === :call && ex.args[1] === f) + sum(a -> calls(a, f), ex.args; init = 0) : 0
-    F = typeof(Fused{tree(Product, 100), 0}())
+    F = typeof(IRON.hole(soft_of(100)))
     whole = stage_code(ColumnStage{2, 4, 4, 1, 128, 16, 100, F}, false)
     @test (calls(whole, :take_block!), calls(whole, :reduce_block!), calls(whole, :store_block!)) == (1, 2, 1)
     @test occursin("Val(100)", string(whole))
     # The exponentials are computed once where the core holds the columns: kept
     # by the reduction that sums them, and scaled for the result.
-    @test IRON.keeps_operand(tree(Product, 100)) && count("Val(true)", string(whole)) == 2
-    @test !IRON.keeps_operand(Apply{typeof(-), Tuple{Product, Columnwise{typeof(max), 100, Product}}})
-    @test !IRON.keeps_operand(Apply{typeof(+), Tuple{Product, tree(Product, 100)}})
+    @test IRON.keeps_operand(soft_of(100)) && count("Val(true)", string(whole)) == 2
+    @test !IRON.keeps_operand(epilogue_of(x -> unevaluated.(x .- maximum(x; dims = 1)); M = 100))
+    @test !IRON.keeps_operand(epilogue_of(x -> unevaluated.(x .+ softmax(x)); M = 100))
     parts = stage_code(ColumnStage{2, 4, 4, 5, 32, 64, 100, F}, false)
     @test (calls(parts, :take_block!), calls(parts, :reduce_block!), calls(parts, :store_block!)) == (5, 4, 1)
     @test occursin("Val(4)", string(parts)) && occursin("1:3", string(parts)) && occursin("1:4", string(parts))
@@ -612,7 +610,7 @@ end
     # transfers of the host, for whole columns and for blocks.
     function check_pass(; M, Mc, N, n, cols, block, bands = Mc ÷ (32 * cols), used = cols)
         q = 32 * n ÷ block
-        pass = ColumnPass(; fused = Fused{tree(Product, M), 0}(), rows = M, block, columns = q, cols, out = 4)
+        pass = ColumnPass(; fused = soft_of(M), rows = M, block, columns = q, cols, out = 4)
         stage = MatMulStage(; M = 2 * Mc, bands, cols = used, tilerows = 32, K = 64, N, out = Float32, a = 1, b = 2, c = 3, columns = pass)
         program = matmul_program(BFloat16, [stage]; m = 64, k = 64, n, rows = 4)
         tile = 32 * n
@@ -652,7 +650,7 @@ end
     check_pass(; M = 1000, Mc = 1024, N = 100, n = 25, cols = 1, block = 32)
 
     stage(; kwargs...) = MatMulStage(; M = 256, bands = 4, cols = 1, tilerows = 32, K = 64, N = 64, out = Float32, a = 1, b = 2, c = 3, kwargs...)
-    pass(; kwargs...) = ColumnPass(; fused = Fused{tree(Product, 100), 0}(), rows = 100, block = 128, columns = 4, cols = 1, out = 4, kwargs...)
+    pass(; kwargs...) = ColumnPass(; fused = soft_of(100), rows = 100, block = 128, columns = 4, cols = 1, out = 4, kwargs...)
     @test_throws "at most 1023 rows; got 1024 of 2048" matmul_program(
         BFloat16, [MatMulStage(; M = 4096, bands = 8, cols = 8, tilerows = 32, K = 64, N = 1024, out = Float32, a = 1, b = 2, c = 3, columns = pass(; block = 1024, columns = 2, cols = 8))],
     )
@@ -660,7 +658,7 @@ end
     @test_throws "uses columns of the array that its product does" matmul_program(BFloat16, [stage(; columns = pass(; cols = 2))]; n = 16)
     @test_throws "has the 200 rows" matmul_program(BFloat16, [stage(; columns = pass(; rows = 200))]; n = 16)
     @test_throws "takes no arguments and has one or two reductions" matmul_program(
-        BFloat16, [stage(; columns = pass(; fused = Fused{Apply{typeof(+), Tuple{Product, Argument{1}}}, 1}()))]; n = 16,
+        BFloat16, [stage(; columns = pass(; fused = epilogue_of(x -> unevaluated.(x .+ host_array(BFloat16, 64)))))]; n = 16,
     )
 end
 
@@ -761,8 +759,7 @@ overlaid_activation(x) = overlaid_helper(x) - x
 
 @testset "plans, tasks and redefinitions" begin
     a, b, c = host_array(BFloat16, 64, 64), host_array(BFloat16, 64, 64), host_array(BFloat16, 64, 64)
-    fused = Fused{Apply{Type{BFloat16}, Tuple{Apply{typeof(activation), Tuple{Product}}}}, 0}()
-    ops = [MatMulOp(fused, c, a, b, NPUArray[])]
+    ops = [MatMulOp(epilogue_of(x -> unevaluated.(BFloat16.(activation.(x)))), c, a, b, NPUArray[])]
     key() = Base.invokelatest(IRON.launch_key, ops)
     first_key = key()
     @test key() == first_key
@@ -776,10 +773,10 @@ overlaid_activation(x) = overlaid_helper(x) - x
     @test second_key != first_key
     @eval activation(x) = activation_helper(x) - x
     @test key() != second_key
-    @test IRON.fused_world(nothing, BFloat16) == 0
+    @test IRON.fused_world(nothing) == 0
     # So does defining again a method of the cores' own that the function calls.
     @eval Base.Experimental.@overlay IRON.IRONMethodTable overlaid_helper(x::Vec{16, Float32}) = x
-    overlaid = [MatMulOp(Fused{Apply{typeof(overlaid_activation), Tuple{Product}}, 0}(), host_array(Float32, 64, 64), a, b, NPUArray[])]
+    overlaid = [MatMulOp(epilogue_of(x -> unevaluated.(overlaid_activation.(x))), host_array(Float32, 64, 64), a, b, NPUArray[])]
     overlaid_key = Base.invokelatest(IRON.launch_key, overlaid)
     @test Base.invokelatest(IRON.launch_key, overlaid) == overlaid_key
     @eval Base.Experimental.@overlay IRON.IRONMethodTable overlaid_helper(x::Vec{16, Float32}) = x + x
@@ -834,22 +831,21 @@ end
     bias = host_array(Int32, 64)
     bc = Broadcast.broadcasted(srs, Int8, Broadcast.broadcasted(relu, Broadcast.broadcasted(+, MatMul(W, x), bias)), 7)
     fused, product, arguments = fuse(bc)
-    inner = Apply{typeof(relu), Tuple{Apply{typeof(+), Tuple{Product, Argument{1}}}}}
-    @test fused === Fused{Apply{typeof(srs), Tuple{Literal{Int8}, inner, Literal{7}}}, 1}()
+    @test string(fused) == "Epilogue(shift_round_saturate(Int8, relu(+(x, a1)), 7))" && nargs(fused) == 1
     @test only(arguments) === bias && eltype(product) === Int32
     # An `Int32` is taken at run time, and the shift, as any type, compiled in.
     let (f, _, args) = fuse(Broadcast.broadcasted(srs, Int8, Broadcast.broadcasted(+, MatMul(W, x), Int32(-3)), Int32(7)))
-        @test f === Fused{Apply{typeof(srs), Tuple{Literal{Int8}, Apply{typeof(+), Tuple{Product, Scalar{1, Int32}}}, Literal{Int32(7)}}}, 1}()
+        @test string(f) == "Epilogue(shift_round_saturate(Int8, +(x, a1), 7))" && narrowing(f)[2] === Int32(7)
         @test args == [Int32(-3)]
     end
     @test Broadcast.combine_eltypes(bc.f, bc.args) === Int8
-    @test narrowing(typeof(fused).parameters[1], Int8) == (inner, 7)
-    @test node_type(inner, Int32, Int8) === Vec{16, Int32}
-    @test_throws "outermost function" narrowing(inner, Int8)
+    inner, shift = narrowing(fused)
+    @test string(inner) == "Epilogue(relu(+(x, a1)))" && shift === 7 && IRON.result_eltype(inner, Int32) === Int32
+    @test_throws "outermost function" narrowing(inner)
     @test_throws "elements of Int32" fuse(Broadcast.broadcasted(+, MatMul(W, x), host_array(Int8, 64)))
     @test_throws "outermost function" IRON.fused_matmul!(host_array(Int8, 64, 256), nothing, MatMul(W, x), ())
     @test_throws "computes Int32 values" IRON.fused_matmul!(
-        host_array(Int32, 64, 256), Fused{Apply{Type{Float32}, Tuple{Product}}, 0}(), MatMul(W, x), (),
+        host_array(Int32, 64, 256), fuse(Broadcast.broadcasted(Float32, MatMul(W, x)))[1], MatMul(W, x), (),
     )
 
     # The bytes of the arguments as a core finds them: a strip's 8 values twice,
@@ -914,7 +910,7 @@ end
     @test_throws "one element type" matmul_program(Int8, [stage(), stage(; out = Int8, c = 4)]; k = 16, n = 32, rows = 2)
     @test_throws "whole blocks" matmul_program(Int8, [stage()]; k = 16, n = 16, rows = 4)
     @test_throws "at most 2 vector arguments" matmul_program(
-        Int8, [stage(; fused = Fused{Apply{typeof(+), Tuple{Product, Argument{3}}}, 3}(), arguments = 4)]; k = 16, n = 32, rows = 2,
+        Int8, [stage(; fused = epilogue_of(x -> unevaluated.(x .+ host_array(Int32, 64) .+ host_array(Int32, 64) .+ host_array(Int32, 64)); T = Int8), arguments = 4)]; k = 16, n = 32, rows = 2,
     )
 end
 
@@ -1159,7 +1155,7 @@ end
     end
 
     @testset "design" begin
-        hidden = Fused{Apply{Type{BFloat16}, Tuple{Apply{typeof(relu), Tuple{Apply{typeof(+), Tuple{Product, Argument{1}}}}}}}, 1}()
+        hidden = epilogue_of(x -> unevaluated.(BFloat16.(relu.(x .+ host_array(BFloat16, 64)))))
         stage(; kwargs...) = MatMulStage(; M = 128, bands = 1, cols = 2, tilerows = 64, K = 144, N = 256, out = Float32, a = 1, b = 2, c = 3, kwargs...)
 
         # The staged design at the sizes of the MLP: what a core holds.
@@ -1333,9 +1329,8 @@ end
     lazy(f, args...) = Broadcast.broadcasted(f, args...)
     # `relu` of a vector is the larger of it and zero, which the cores compile.
     fused, _, _ = fuse(lazy(relu, lazy(+, MatMul(A, B), bias)))
-    @test fused === Fused{Apply{typeof(relu), Tuple{Apply{typeof(+), Tuple{Product, Argument{1}}}}}, 1}()
-    @test node_type(typeof(fused).parameters[1], Float32, BFloat16) === Vec{16, Float32}
-    @test node_type(Apply{typeof(relu), Tuple{Product}}, Int32, Int8) === Vec{16, Int32}
+    @test string(fused) == "Epilogue(relu(+(x, a1)))" && IRON.result_eltype(fused, Float32) === Float32
+    @test IRON.result_eltype(epilogue_of(x -> unevaluated.(relu.(x)); T = Int8), Int32) === Int32
     fused, _, _ = fuse(lazy(relu, MatMul(A, B)))
     mlir = generate_mlir(matmul_program(BFloat16, 512, 64, 256; fused, out = Float32))
     @test count("aie.core", mlir) == 32
