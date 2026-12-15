@@ -177,6 +177,12 @@ end
     positions(s) = [IRON.array_position(ir, v) for v in RegionIR.operands(ir, s) if RegionIR.type(ir, v) <: Arr]
     @test positions.(stages) == [[1, 2, 3, 4], [5, 4, 3, 6], [7, 6, 8], [7, 6, 9, 10]]
 
+    info = IRON.stage_info(ir, stages[2])
+    @test info.producer === :matmul && info.fused === ops[2].fused && info.size == (512, 512, N)
+    @test info.operands == (BFloat16, BFloat16) && info.out === BFloat16
+    @test info.arrays == (5, 4, 6) && info.arguments == [3, -1]
+    @test IRON.stage_info(ir, stages[3]).arguments == Int[] && IRON.stage_info(ir, stages[3]).out === Float32
+
     # Launches are consecutive stages that have a layout together. What a later
     # launch reads of an earlier one is a result of that launch.
     asked = Vector{Int}[]
@@ -191,6 +197,7 @@ end
     @test [IRON.stages(ir, RegionIR.region(ir, l, :body)) for l in launches] == [stages[1:2], stages[3:4]]
     @test length(RegionIR.results(ir, launches[1])) == 1 && isempty(RegionIR.results(ir, launches[2]))
     @test positions.(stages) == [[1, 2, 3, 4], [5, 4, 3, 6], [7, 6, 8], [7, 6, 9, 10]]
+    @test IRON.stage_info(ir, stages[4]).arrays == (7, 6, 10) && IRON.stage_info(ir, stages[2]).arguments == [3, -1]
     @test_throws "has no layout of its own" IRON.partition!((ir, members) -> nothing, IRON.record_run(ops[1:1])[1] |> ir -> (IRON.fuse!(ir); ir))
 
     # The rules of the kinds.

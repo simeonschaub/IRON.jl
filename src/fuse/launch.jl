@@ -271,6 +271,49 @@ function array_position(ir::RegionIR.IR, v::RegionIR.Value)
     return array_position(ir, yielded[i])
 end
 
+"""
+    StageInfo
+
+What the layout of a launch reads of an `npu.stage` (see [`stage_info`](@ref)):
+whether it is a `:matmul` or a `:conv`, its function, the element types its two
+operands are stored as and that of its destination, its `size` (that of the
+`npu.matmul` or `npu.conv`), and which arrays of the run its operands, its
+destination and the arguments of its function are. An argument that is a number
+is counted among the numbers of the run, as a negative position.
+"""
+struct StageInfo
+    producer::Symbol
+    fused::Union{Nothing, Epilogue}
+    operands::NTuple{2, Type}
+    out::Type
+    size::Tuple
+    arrays::NTuple{3, Int}
+    arguments::Vector{Int}
+end
+
+"""
+    stage_info(ir, stage) -> StageInfo
+
+Read the [`StageInfo`](@ref) of the `npu.stage` `stage` of `ir`.
+"""
+function stage_info(ir::RegionIR.IR, stage::RegionIR.Op)
+    body = RegionIR.region(ir, stage, :body)
+    ops = collect(RegionIR.ops(ir, body))
+    producer, store = ops[1], ops[end - 1]
+    arrays = count(a -> RegionIR.type(ir, a) <: Arr, RegionIR.arguments(ir, RegionIR.ROOT))
+    position(v) = (i = array_position(ir, v); i > arrays ? arrays - i : i)
+    arguments = sort!(
+        [RegionIR.attributes(ir, op).index => position(RegionIR.operand(ir, op, :x)) for op in ops if RegionIR.kind(ir, op) == k"npu.argument"]
+    )
+    x, y = RegionIR.operands(ir, producer)
+    dest = RegionIR.operand(ir, store, :dest)
+    return StageInfo(
+        RegionIR.attributes(ir, stage).producer, stage_epilogue(ir, stage),
+        (array_eltype(RegionIR.type(ir, x)), array_eltype(RegionIR.type(ir, y))), array_eltype(RegionIR.type(ir, dest)),
+        RegionIR.attributes(ir, producer).size, (position(x), position(y), position(dest)), last.(arguments),
+    )
+end
+
 # --- launches ---------------------------------------------------------------------
 
 """
