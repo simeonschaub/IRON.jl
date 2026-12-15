@@ -627,6 +627,22 @@ network that is typically the last layer's few rows and nothing else. Products
 share a launch if they have the same number of columns and none of them reads a
 padded copy of another's result; others run as launches of their own, in order.
 
+A plain product of `BFloat16` matrices does not even need a design of its own
+size. It runs on a shape-generic design, whose cores read the sizes of each
+product from a header that the host sends ahead of the operands. There are a few
+such designs, for tiles of 16 to 64 rows and 4 to 64 columns on 1 to 8 columns
+of the array; each is compiled when a product first needs it and kept on disk. A
+product of a new size then only needs the instructions of its runtime sequence,
+which take a few tenths of a second to make where a design takes many seconds
+to compile, and the matrices are used where they are whatever their sizes: `M`
+and `K` even, at least 16 rows, 64 along `K` and 16 columns. Columns that are not
+whole tiles cost nothing extra: the cores compute a part of every tile but the
+last ones, so that each computes its share of the columns. Once the instructions
+exist, a product takes the time it takes on a design compiled for its size, to
+within a few percent either way. `IRON.SHAPE_GENERIC[] = false` gives every size
+its own design again. `examples/matmul_shapes.jl` multiplies matrices of random
+sizes both ways.
+
 Two properties of the arithmetic to know. The `Float32` accumulation of the vector
 unit does not always round to nearest: a sum can differ from IEEE arithmetic in
 its last bit, so results are compared with a tolerance unless every sum is exact.
