@@ -69,16 +69,37 @@ function apply!(b::RegionIR.Builder, @nospecialize(f), args...)
     types = Any[code_type(ir, x) for x in args]
     isintrinsic(f) && return call!(b, f, Base.promote_op(f, types...), args...)
     length(args) <= 12 || throw(KernelError("a call of `$f` in a fused function takes $(length(args)) arguments; at most 12 are inlined"))
-    signature = Tuple{Core.Typeof(f), types...}
-    found = RegionIR.code_structured(inlined_call, signature; profile = :single_exit, interp = IRONInterpreter())
-    code, T = only(found)
+    code, T = structured_call(Tuple{Core.Typeof(f), types...})
     (isconcretetype(T) && T !== Union{}) || throw(
         KernelError("`$f` of ($(join(types, ", "))) in a fused function returns a $T")
     )
-    RegionIR.exclusive_loops!(code)
-    RegionIR.dce!(code)
-    check_region_owners(code)
     return inline!(ir, end_region(b), code, Any[literal(inlined_call), literal(f), args...])
+end
+
+# The structured code of `inlined_call` for each signature it was asked for in
+# the world age `STRUCTURED_WORLD`: the cores of a design, and the vectors of a
+# tile, apply the same functions many times.
+const STRUCTURED = Dict{Any, Any}()
+const STRUCTURED_WORLD = Ref{UInt}(0)
+const STRUCTURED_LOCK = ReentrantLock()
+
+# The structured code of `inlined_call` for `signature`, as a kernel is compiled,
+# and the type it returns. The code is shared: it is copied from, never changed.
+function structured_call(@nospecialize(signature))
+    return @lock STRUCTURED_LOCK begin
+        world = Base.get_world_counter()
+        if STRUCTURED_WORLD[] != world
+            empty!(STRUCTURED)
+            STRUCTURED_WORLD[] = world
+        end
+        get!(STRUCTURED, signature) do
+            code, T = only(RegionIR.code_structured(inlined_call, signature; profile = :single_exit, interp = IRONInterpreter()))
+            RegionIR.exclusive_loops!(code)
+            RegionIR.dce!(code)
+            check_region_owners(code)
+            (code, T)
+        end
+    end
 end
 
 """

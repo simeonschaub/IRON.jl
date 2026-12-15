@@ -233,6 +233,25 @@ body_type(node::BodyArgument, operands::MapOperands) = operands.types[node.index
 body_type(node::BodyLiteral, operands::MapOperands) = node.value isa Type ? Type{node.value} : typeof(node.value)
 body_type(node::BodyCall, operands::MapOperands) = node.type
 
+# What inference gives for calls of the functions of expressions, in the world
+# age `INFERRED_WORLD`: an expression is recorded at every launch, and asks for
+# the same few.
+const INFERRED = Dict{Any, Any}()
+const INFERRED_WORLD = Ref{UInt}(0)
+const INFERRED_LOCK = ReentrantLock()
+
+# The type that `f` returns for arguments of `types`.
+function inferred_type(@nospecialize(f), types::Vector{Any})
+    return @lock INFERRED_LOCK begin
+        world = Base.get_world_counter()
+        if INFERRED_WORLD[] != world
+            empty!(INFERRED)
+            INFERRED_WORLD[] = world
+        end
+        get!(() -> Base.promote_op(f, types...), INFERRED, (f, Tuple(types)))
+    end
+end
+
 # The tree `node` with the types of its calls: a function that has no method for
 # the vectors a core calls it with, or no inferable result, cannot be fused.
 typed_body(node, operands::MapOperands) = node
@@ -242,9 +261,9 @@ function typed_body(node::BodyCall, operands::MapOperands)
     f = node.f
     T = if f isa Type
         length(args) == 1 || error("IRON: cannot fuse the conversion $f of $(length(args)) values")
-        Base.promote_op(convert_elements, Type{f}, types...)
+        inferred_type(convert_elements, Any[Type{f}, types...])
     else
-        Base.promote_op(f, types...)
+        inferred_type(f, types)
     end
     (isconcretetype(T) && T <: Union{Vec{MAP_LANES}, Number}) || error(
         "IRON: `$f` cannot be fused into a matrix product: a core calls it with \
