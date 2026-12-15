@@ -942,17 +942,21 @@ another, so this is two launches. On host arrays the same function is NNlib's
 and Julia's.
 
 Each core convolves whole images. A column's memory tile splits the column's
-share of the batch among its four cores and joins their results; the host
-streams each share as one transfer, and the last column overlaps the one before
-it where the batch does not divide evenly. A core first spreads each element of
+share of the batch among its four cores and joins their results, and the host
+streams each share as one transfer. The cores read how many images they are sent
+from a header ahead of them, so a design is compiled for a kind of convolution
+and serves batches of every size: a new size takes a new runtime sequence, a
+fraction of a second, not a build. The batch is dealt out evenly, and where it
+does not divide, the last share overlaps the one before it by fewer images than
+four cores take at a time. A core first spreads each element of
 an image over the 16 lanes of a vector, so that the convolution is vector loads
 and multiply-adds, 16 output channels at a time, or 8 channels at two
 neighboring positions where there are at most 8 channels and a 2 x 2 pool. It
 keeps the sums of a pooling window in registers and sends only the pooled
 `BFloat16` activations. Only the weights are packed on the host per call.
 
-The batch needs at least 4 images, and an image and its result must fit a
-core's memory next to the weights; the error says so when they do not. The
+An image and its result must fit a core's memory next to the weights; the error
+says so when they do not. The
 convolution must have stride 1, no padding, dilation 1 and one group, and the
 pooling window must be square, with its stride equal to its size and no padding;
 `conv` and `maxpool` name what they get otherwise.
