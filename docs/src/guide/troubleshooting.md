@@ -57,9 +57,11 @@ their arrays.
 
 ## The first call is slow
 
-The first product of a kind compiles a design, which takes `aiecc` many
+The first product of a kind compiles a design, which takes `aiecc` several
 seconds once per machine, and the first product of a process compiles the
-Julia code that plans it, about 5 s. See [Compiling ahead of time](@ref).
+Julia code that plans it and emits its design: roughly 12 to 14 s with the
+design in the on-disk cache and 15 to 18 s without, on the machine these were
+measured on. See [Compiling ahead of time](@ref).
 
 ## Ruling things out
 

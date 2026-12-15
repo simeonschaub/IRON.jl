@@ -81,9 +81,23 @@ IRON.precompile_classes()                             # all 80 of them, several 
 They go to the on-disk cache that every session takes its designs from. The
 designs of fused launches are compiled when a launch first runs and kept the
 same way. What is left for the first product of a process is to compile the
-Julia code that makes its plan, about 5 s: IRON makes the design and the
+Julia code that plans it and emits its design: IRON makes the design and the
 runtime sequence of a small product while it is precompiled, so that most of
-that code is compiled with the package.
+that code is compiled with the package, but not all of it is, and part of what
+is compiled is compiled again once other packages are loaded.
+
+As a guide, on the 8-core machine with an NPU2 these were measured on, with
+Julia 1.13 and NNlib loaded, the first call of a process took about:
+
+| First call of a process | Design in the on-disk cache | Not in the cache |
+|---|---|---|
+| a product of 512 x 512 `BFloat16` matrices | 12.5 s | 15.5 s |
+| the same with a bias and `relu` fused in | 14 s | 18 s |
+
+The difference is `aiecc`. Later calls in the process take far less: about
+0.4 s for other sizes on a shape-generic design the process has used, 1 to
+4 s for another design from the cache, and 2 to 9 s for one that has to be
+built. The numbers depend on the machine and on what else it is doing.
 
 
 ## What a session keeps
