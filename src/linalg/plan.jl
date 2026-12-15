@@ -497,7 +497,7 @@ end
 """
     IRON.empty_plans!()
 
-Forget the plans of the matrix products of this session (see
+Forget the plans of the matrix products and convolutions of this session (see
 [`matmul_plan`](@ref)): close their designs on the device and let the arrays they
 pad operands and results in be freed. A plan is kept for every kind of launch,
 and a program that computes products of many kinds, of many sizes for example,
@@ -512,6 +512,9 @@ function empty_plans!()
         empty!(MATMUL_PLANS)
         empty!(SCHEDULES)
         empty!(GENERIC_DESIGNS)
+        foreach(close_design!, values(CONV_DESIGNS))
+        empty!(CONV_PLANS)
+        empty!(CONV_DESIGNS)
         empty!(FUSED_WORLDS)
     end
     return nothing

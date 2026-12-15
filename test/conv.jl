@@ -5,7 +5,7 @@
 
 using IRON: Conv, Pooled, ConvOp, ConvKernel, ConvStage, ConvStyle, lazy_call,
     fuse_conv, conv_layout, conv_program, conv_geometry, pack_conv_weights!, object_length,
-    conv_rounds, weight_columns, column_view, shares_launch, conv_core_bytes, CORE_MEMORY,
+    conv_shares, weight_columns, share_view, shares_launch, conv_core_bytes, CORE_MEMORY,
     access_pattern
 using NNlib: conv, maxpool, DenseConvDims
 
@@ -126,25 +126,43 @@ end
             op(h1, host_array(BFloat16, 5, 5, 6, 16), h2; fused = pool, arguments = [b2]),
         ]
     end
-    for N in (4, 64, 1000, 1024, 10000)
+    for N in (1, 3, 4, 64, 1000, 1024, 10000)
         layout = conv_layout(lenet(N))
         G = layout.G
         shapes = [conv_geometry(k) for k in layout.kernels]
         @test all(s -> G * s.input % layout.X == 0 && G * s.output % layout.Y == 0, shapes)
-        @test 16 <= layout.X <= 1024 && 16 <= layout.Y <= 1024
-        # Every image is computed, by cores that each take as many.
-        L = layout.bands * G
-        @test 4 * L <= N <= layout.cols * 4 * L
+        @test 16 <= layout.X <= 1024 && 16 <= layout.Y <= 1024 && G in IRON.CONV_IMAGES
         xb = maximum(s -> s.input, shapes)
         @test conv_core_bytes(layout.X, layout.Y, BFloat16, layout.columns, G * 864, G * 864, xb, IRON.CONV_STACK) <= CORE_MEMORY
         @test layout.columns == 16 * 25 * 6 ÷ 16 + 1
     end
-    # Fewest images per core first: a batch of 10000 is 313 or 314 per core.
-    @test conv_layout(lenet(10000)).bands * conv_layout(lenet(10000)).G <= 315
-    @test conv_layout(lenet(1024)).bands * conv_layout(lenet(1024)).G == 32
-    @test conv_rounds(1000, 4) == (bands = 8, cols = 8)
-    @test conv_rounds(100, 4) == (bands = 1, cols = 7)
-    @test_throws "at least 4 images" conv_layout(lenet(3))
+    # The cores take the fewest images at a time with which they copy whole
+    # registers, whatever the batch has beyond that.
+    @test [conv_layout(lenet(N)).G for N in (1, 3, 7, 8, 64, 10000)] == [1, 1, 1, 2, 2, 2]
+    @test conv_layout(lenet(64)).X == 32 && conv_layout(lenet(1)).X == 16
+    @test conv_layout(lenet(10000)[2:2]).G == 1
+    busiest(N, G) = maximum(column -> sum(share -> share.rounds, column), conv_shares(N, G)) * G
+    @test busiest(10000, 2) == 314 && busiest(1024, 2) == 32 && busiest(33, 2) == 2
+
+    # Every image is computed, by the four cores of each column in ranges of the
+    # batch that follow each other; the last ends with the batch.
+    for (N, G) in ((4, 1), (5, 1), (33, 1), (100, 4), (1000, 4), (10001, 2), (1023, 16), (65, 16)), limit in (typemax(Int), 3)
+        shares = conv_shares(N, G; limit)
+        @test length(shares) <= 8
+        rounds = [sum(share -> share.rounds, column) for column in shares]
+        @test maximum(rounds) - minimum(rounds) <= 1 && issorted(rounds; rev = true)
+        @test 0 <= 4 * G * sum(rounds) - N < 4 * G
+        ranges = [share.first .+ (1:(4 * share.rounds * G)) for column in shares for share in column]
+        @test all(share -> share.spread && share.rounds <= limit, Iterators.flatten(shares))
+        @test first(first(ranges)) == 1 && last(last(ranges)) == N
+        @test all(i -> first(ranges[i + 1]) <= last(ranges[i]) + 1, 1:(length(ranges) - 1))
+        @test all(i -> first(ranges[i + 1]) == last(ranges[i]) + 1, 1:(length(ranges) - 2))
+    end
+    # Fewer images than four cores take: a column computes the same in all four.
+    @test conv_shares(3, 1) == [[(first = i, rounds = 1, spread = false)] for i in 0:2]
+    @test conv_shares(7, 2) == [[(first = i, rounds = 1, spread = false)] for i in (0, 2, 4, 5)]
+    @test conv_shares(1, 1) == [[(first = 0, rounds = 1, spread = false)]]
+    @test_throws "take 2 images at a time" conv_shares(1, 2)
     # Batches of other sizes, and results of other types, are other launches.
     ops = [lenet(64)[1], lenet(128)[2]]
     @test conv_layout(ops) === nothing
@@ -153,14 +171,18 @@ end
     @test !shares_launch([lenet(64)[1]], IRON.MatMulOp(nothing, host_array(Float32, 64, 64), host_array(BFloat16, 64, 64), host_array(BFloat16, 64, 64), IRON.NPUArray[]))
     @test object_length(784 * 4, BFloat16) == 448
     @test object_length(864 * 2, BFloat16) == 864
-    @test object_length(17, BFloat16) === nothing
-    @test object_length(2 * 1031, BFloat16) === nothing
+    @test object_length(17, BFloat16) === nothing && object_length(34, BFloat16) == 34
+    @test object_length(2 * 1031, BFloat16) == 2 && object_length(9, Float32) == 9
+    # Images that are not whole 32-bit words are convolved two at a time.
+    odd(N) = [op(host_array(BFloat16, 5, 5, 1, N), host_array(BFloat16, 2, 2, 1, 3), host_array(Float32, 4, 4, 3, N))]
+    @test conv_layout(odd(2)).G == 2 && conv_layout(odd(40)).G == 2
+    @test_throws "an even number at a time" conv_layout(odd(3))
 
     # A column's images: the cores' next objects one after another.
-    pattern = access_pattern(A -> column_view(A, 2, 3, 40, 10, 6), (400,))
+    share = (first = 12, rounds = 3, spread = true)
+    pattern = access_pattern(A -> share_view(A, share, 1, 10, 6), (400,))
     @test pattern.offset == 120 && pattern.dims == [(5, 6), (4, 30), (6, 1)]
-    # The last column ends with the batch.
-    @test access_pattern(A -> column_view(A, 4, 3, 40, 10, 6), (400,)).offset == 280
+    @test IRON.round_limit(conv_layout(lenet(64)).kernels[1]) == 2^22 ÷ (2 * 2 * 864)
 end
 
 @testset "weights as the cores read them" begin
@@ -204,16 +226,14 @@ end
     pool = typeof(IRON.hole(conv_epilogue(pooled_relu)))
     k1 = ConvKernel{2, (28, 28, 1), (5, 5), 6, pool, BFloat16}()
     k2 = ConvKernel{2, (12, 12, 6), (5, 5), 16, pool, BFloat16}()
-    stages = [
-        ConvStage(; kernel = k1, x = 1, y = 2, N = 64, cols = 8, bands = 1),
-        ConvStage(; kernel = k2, x = 2, y = 3, N = 64, cols = 8, bands = 1),
-    ]
-    program = conv_program(stages; X = 32, Y = 64, weights = 4, columns = 151)
-    mlir = generate_mlir(program)
+    stages(N) = [ConvStage(; kernel = k1, x = 1, y = 2, N), ConvStage(; kernel = k2, x = 2, y = 3, N)]
+    program(N; canonical = false) = conv_program(stages(N); X = 32, Y = 64, weights = 4, columns = 151, canonical)
+    mlir = generate_mlir(program(64))
     @test count("aie.core", mlir) == 32
-    @test program.argtypes == [
+    @test program(64).argtypes == [
         Tile{BFloat16, Tuple{64 * 784}}, Tile{BFloat16, Tuple{64 * 864}},
         Tile{BFloat16, Tuple{64 * 256}}, Tile{BFloat16, Tuple{16, 151, 2}},
+        Tile{BFloat16, Tuple{32, 4, 8, 2}},
     ]
     # Each column's memory tile splits the images, broadcasts the weights and
     # joins the results.
@@ -223,13 +243,34 @@ end
     @test occursin(r"vector\.fma .*vector<16xf32>", mlir)
     @test occursin(r"arith\.maxsi .*vector<16xi32>", mlir)
 
-    stage(; kwargs...) = ConvStage(; kernel = k1, x = 1, y = 2, N = 64, cols = 8, bands = 1, kwargs...)
+    # The design is compiled from a program that is the same for every batch,
+    # with as many buffers: the cores read their rounds from a header.
+    canonical = program(64; canonical = true)
+    @test generate_mlir(canonical) == generate_mlir(program(3; canonical = true))
+    @test length(canonical.argtypes) == 5 && canonical.argtypes[4] === Tile{BFloat16, Tuple{16, 151}}
+    # A batch: a header for every column, then the images and results of the
+    # columns that have any, each convolution after the one before it.
+    transfers(N) = IRON.transfers(program(N).runtime)
+    on(N, name) = count(t -> t.endpoint.fifo.name == name, transfers(N))
+    @test on(64, "x_in1") == 4 && on(64, "y_out1") == 2 && on(64, "w_in1") == 1
+    @test on(8, "x_in1") == 4 && on(8, "x_in2") == 2 && on(8, "y_out2") == 0
+    @test IRON.conv_headers(stages(64)) == ones(Int, 8, 2)
+    @test IRON.conv_headers(stages(10)) == [1 1; 1 1; 0 0; 0 0; 0 0; 0 0; 0 0; 0 0]
+    @test IRON.conv_headers([ConvStage(; kernel = ConvKernel{1, (28, 28, 1), (5, 5), 6, pool, BFloat16}(), x = 1, y = 2, N = 37)])[:, 1] == [2, 2, 1, 1, 1, 1, 1, 1]
+    # A batch that four cores do not share: each object is sent four times,
+    # three objects to a transfer.
+    narrow = filter(t -> t.endpoint.fifo.name == "x_in2", transfers(4))
+    @test length(narrow) == 2 + cld(49, 3) + cld(54, 3) && all(t -> length(t.parts) == 12, narrow[2:17])
+    @test length(narrow[18].parts) == 4
+    @test IRON.generate_sequence(program(4)) != IRON.generate_sequence(program(6))
+
+    stage(; kwargs...) = ConvStage(; kernel = k1, x = 1, y = 2, N = 64, kwargs...)
     @test_throws "whole objects" conv_program([stage()]; X = 48, Y = 64, weights = 3, columns = 151)
-    @test_throws "cover from" conv_program([stage(; N = 65)]; X = 32, Y = 64, weights = 3, columns = 151)
+    @test_throws "take 2 images at a time" conv_program([stage(; N = 1)]; X = 32, Y = 64, weights = 3, columns = 151)
     @test_throws "more than the" conv_program([stage(), stage(; kernel = k2, x = 2, y = 3)]; X = 32, Y = 64, weights = 4, columns = 26)
-    @test_throws "same columns" conv_program([stage(), stage(; kernel = k2, x = 2, y = 3, cols = 4, bands = 2)]; X = 32, Y = 64, weights = 4, columns = 151)
     @test_throws "bytes of its" conv_program([stage(; kernel = ConvKernel{16, (28, 28, 1), (5, 5), 6, pool, BFloat16}(), N = 512)]; X = 32, Y = 64, weights = 3, columns = 151)
     @test_throws "at least one" conv_program(ConvStage[]; X = 32, Y = 64, weights = 1, columns = 151)
+    @test_throws "more than this convolution design streams" conv_program([stage(; N = 500_000)]; X = 32, Y = 64, weights = 3, columns = 151)
 end
 
 @testset "reshaping an NPUArray" begin

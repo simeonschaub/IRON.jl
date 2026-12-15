@@ -262,22 +262,25 @@ end
 end
 
 """
-    ConvCoreStage{Active,Rounds,NX,NY,Kernel}()
+    ConvCoreStage{NX,NY,Kernel}()
 
 What a core does for one convolution of a design (see [`conv_program`](@ref)):
-it takes the weights off its FIFO of weights and holds them, and `Rounds` times
-takes the images of `Kernel` (a [`ConvKernel`](@ref) type) off its FIFO of
-images, `NX` objects, into its buffer, computes their convolution into its other
-buffer and sends that, `NY` objects. A core that is not `Active` has no images of
-this convolution and does nothing.
+the first object of the convolution on its FIFO of images is a header, whose
+first element holds the number of rounds as a `UInt16`. The core takes the
+weights off its FIFO of weights and holds them, and for every round takes the
+images of `Kernel` (a [`ConvKernel`](@ref) type) off its FIFO of images, `NX`
+objects, into its buffer, computes their convolution into its other buffer and
+sends that, `NY` objects. With no rounds it has no images of this convolution.
+So every core of the design runs the same program, whatever the batch.
 """
-struct ConvCoreStage{Active, Rounds, NX, NY, Kernel} end
+struct ConvCoreStage{NX, NY, Kernel} end
 
-function conv_stage_code(::Type{ConvCoreStage{Active, Rounds, NX, NY, Kernel}}, X, Y) where {Active, Rounds, NX, NY, Kernel}
-    Active || return nothing
+function conv_stage_code(::Type{ConvCoreStage{NX, NY, Kernel}}, X, Y) where {NX, NY, Kernel}
     return quote
+        rounds = Int32(reinterpret(UInt16, acquire!(x)[1]))
+        release!(x)
         wt = acquire!(w)
-        for _ in 1:$Rounds
+        for _ in $(Int32(1)):rounds
             for k in 0:$(NX - 1)
                 copy_object!(xin, k * $X, acquire!(x), Val(false))
                 release!(x)
@@ -300,5 +303,5 @@ conv_core(x, w, y, xin, yout, tmp, xb, stages::Tuple) = run_conv_stages!(x, w, y
         xin, yout, tmp, xb, ::Stages,
     ) where {NX, PX, X, NY, PY, O, Y, Stages <: Tuple}
     code = Any[conv_stage_code(S, X, Y) for S in Stages.parameters]
-    return Expr(:block, Expr(:meta, :inline), filter(!isnothing, code)..., :(return nothing))
+    return Expr(:block, Expr(:meta, :inline), code..., :(return nothing))
 end
