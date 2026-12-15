@@ -71,6 +71,22 @@ flags and the toolchain artifacts, so compiling the same design again, in this
 session or a later one, does not run `aiecc`. Pass `cache = false` to compile
 regardless.
 
+A design can run runtime sequences other than the one it was compiled with, as
+long as they use the same FIFOs and as many host buffers: other sizes of the
+buffers, other transfers. `compile(program; checkpoint = true)` keeps what
+`aiecc` saves of the build at the placed design, and
+`IRON.instructions(compiled, other)` resumes it with the sequence of the program
+`other`, which takes a few tenths of a second where a build takes many seconds:
+
+```julia
+compiled = IRON.compile(program; checkpoint = true)
+sequence = IRON.instructions(compiled, other)   # same workers and FIFOs, another sequence
+IRON.run!(sequence, x, y)
+```
+
+The tests run without an NPU. On a machine that has one they also run designs
+on it (`test/npu.jl`), unless `IRON_TEST_NPU=0` is set.
+
 ## How kernels are compiled
 
 `Tile{T,Dims}` is an empty marker type standing for a `memref<...>`. It is never

@@ -423,6 +423,27 @@ end
         @test size(headers) == (7, 16)
         @test headers[:, 1] == [1, 4, 62, 64, 12, 49, 1] && headers[:, 8] == headers[:, 1]
         @test headers[:, 9] == [1, 4, 62, 64, 8, 1, 1] && headers[:, 13] == [1, 4, 62, 64, 8, 1, 0]
+        # A layer on fewer columns of the array sends the others their header
+        # alone. The sequence waits for that transfer if another layer follows,
+        # whose transfers take the same buffer descriptors, and frees it after
+        # the last.
+        function with_arguments(layout)
+            stages = map(enumerate(layout.stages)) do (i, s)
+                MatMulStage(;
+                    s.M, s.bands, s.cols, s.tilerows, s.K, s.N, s.fused, s.out, s.a, s.b, s.c,
+                    arguments = 5 + i,
+                )
+            end
+            return IRON.MatMulLayout(layout.m, layout.k, layout.n, layout.rows, stages, BFloat16, BFloat16)
+        end
+        for (sizes, waits) in (((784, 256, 512, 1000), [true]), ((784, 512, 256, 1000), [false]))
+            launch = with_arguments(generic_layout(network(sizes...))[1])
+            p = IRON.generic_program(launch; cols = 8, header = 8)
+            alone = [t for t in IRON.transfers(p.runtime) if t.endpoint.fifo.name == "a_in8" && first.(t.parts) == [8]]
+            @test [t.wait for t in alone] == waits
+            ended = only(step for step in p.runtime.sequence if !(step isa IRON.Transfer) && step.transfer === only(alone))
+            @test ended isa (only(waits) ? IRON.Await : IRON.Free)
+        end
         # Which columns of the array a layer uses is not in the design either.
         @test kind(ops) == kind(network(100, 512, 256, 300)) == kind(network(784, 512, 512, 1000))
         @test kind(ops) != kind(network(784, 512, 256, 100))
