@@ -138,7 +138,7 @@ end
     lazy(f, args...) = Broadcast.broadcasted(f, args...)
     function layer(c, W, h, f)
         fused, _, arguments = IRON.fuse(Broadcast.instantiate(f(IRON.MatMul(W, h))))
-        return IRON.MatMulOp(fused, c, W, h, arguments)
+        return IRON.Statement(fused, c, IRON.MatMul(W, h), arguments)
     end
     N = 1024
     x, W1, b1 = host(BFloat16, 784, N), host(BFloat16, 512, 784), host(BFloat16, 512)
@@ -148,14 +148,15 @@ end
         layer(h1, W1, x, q -> lazy(BFloat16, lazy(fuse_relu, lazy(+, q, b1)))),
         # The same vector again, and a number that the cores take at run time.
         layer(h2, W2, h1, q -> lazy(BFloat16, lazy(*, lazy(fuse_relu, lazy(+, q, b1)), 0.5f0))),
-        IRON.MatMulOp(nothing, logits, W3, h2, Any[]),
+        IRON.Statement(nothing, logits, IRON.MatMul(W3, h2), Any[]),
         layer(p, W3, h2, q -> IRON.column_softmax(IRON.unevaluated.(lazy(+, q, b3))).broadcast),
     ]
     ir, arrays, numbers = IRON.record_run(ops)
     RegionIR.verify(ir)
     # The arrays are the arguments of the IR in the order they are first used,
     # each once, and the numbers follow them.
-    @test length(arrays) == 10 && all(splat(===), zip(arrays, (W1, x, b1, h1, W2, h2, W3, logits, b3, p)))
+    arrays_of_run = (W1, x, b1, h1, W2, h2, W3, logits, b3, p)
+    @test length(arrays) == 10 && all(splat(===), zip(arrays, arrays_of_run))
     @test numbers == Any[0.5f0]
     @test [RegionIR.type(ir, a) for a in RegionIR.arguments(ir, RegionIR.ROOT)][[2, 4, 9, 12]] ==
         [Arr{BFloat16, 2}, Arr{BFloat16, 1}, Arr{Float32, 2}, Float32]
@@ -183,25 +184,51 @@ end
     @test info.arrays == (5, 4, 6) && info.arguments == [3, -1]
     @test IRON.stage_info(ir, stages[3]).arguments == Int[] && IRON.stage_info(ir, stages[3]).out === Float32
 
-    # Launches are consecutive stages that have a layout together. What a later
-    # launch reads of an earlier one is a result of that launch.
+    # Launches are consecutive stages that can share one. What a later launch
+    # reads of an earlier one is a result of that launch.
     asked = Vector{Int}[]
     launches = IRON.partition!(ir) do ir, members
         push!(asked, [findfirst(==(s), stages) for s in members])
-        length(members) <= 2 ? length(members) : nothing
+        length(members) <= 2
     end
     RegionIR.verify(ir)
-    @test asked == [[1], [1, 2], [1, 2, 3], [3], [3, 4]]
+    @test asked == [[1, 2], [1, 2, 3], [3, 4]]
     @test kinds() == ["npu.launch", "npu.launch", "core.return"]
-    @test [RegionIR.attributes(ir, l).layout for l in launches] == [2, 2]
     @test [IRON.stages(ir, RegionIR.region(ir, l, :body)) for l in launches] == [stages[1:2], stages[3:4]]
     @test length(RegionIR.results(ir, launches[1])) == 1 && isempty(RegionIR.results(ir, launches[2]))
     @test positions.(stages) == [[1, 2, 3, 4], [5, 4, 3, 6], [7, 6, 8], [7, 6, 9, 10]]
     @test IRON.stage_info(ir, stages[4]).arrays == (7, 6, 10) && IRON.stage_info(ir, stages[2]).arguments == [3, -1]
-    @test_throws "has no layout of its own" IRON.partition!((ir, members) -> nothing, IRON.record_run(ops[1:1])[1] |> ir -> (IRON.fuse!(ir); ir))
+    # The stages of a launch count their arrays and numbers among its own,
+    # those that are buffers of its design first.
+    local_stages, arrays, numbers = IRON.localize([IRON.stage_info(ir, s) for s in stages[1:2]])
+    @test arrays == [1, 2, 4, 5, 6, 3] && numbers == [1]
+    @test [(s.arrays, s.arguments) for s in local_stages] == [((1, 2, 3), [6]), ((4, 3, 5), [6, -1])]
+
+    # The launches of the run as the queue has them: the softmax of the last
+    # product, which is computed in one tile, takes a launch of its own.
+    run, found = IRON.run_ir(ops)
+    @test [length(IRON.stages(run, RegionIR.region(run, l, :body))) for l in found] == [3, 1]
+    given, values, scheduled = IRON.schedule(ops)
+    @test all(splat(===), zip(given, arrays_of_run)) && values == Any[0.5f0]
+    @test [l.statements for l in scheduled] == [1:3, 4:4]
+    @test [l.arrays for l in scheduled] == [[1, 2, 4, 5, 6, 7, 8, 3], [7, 6, 10, 9]] && scheduled[1].numbers == [1]
+    @test [s.arrays for s in scheduled[2].stages] == [(1, 2, 3)] && scheduled[2].stages[1].fused === ops[4].fused
+    @test last(IRON.schedule(ops)) === scheduled
 
     # The rules of the kinds.
     problems(ir) = [issue.message for issue in RegionIR.verify(ir; throw = false)]
+    # A launch is of products or of convolutions, and none of its functions
+    # takes what an earlier stage of it stores.
+    v = host(BFloat16, 512, 1)
+    dependent = [
+        layer(v, W2, host(BFloat16, 512, 1), q -> lazy(BFloat16, q)),
+        layer(h2, W2, h1, q -> lazy(BFloat16, lazy(+, q, v))),
+    ]
+    together, = IRON.record_run(dependent)
+    IRON.fuse!(together)
+    IRON.partition!((ir, members) -> true, together)
+    @test any(contains("what an earlier stage of its launch stores"), problems(together))
+    @test length(last(IRON.run_ir(dependent))) == 2
     function with(build, types...)
         ir = RegionIR.IR(Any[Nothing, types...])
         RegionIR.setlayer!(ir, NPUTypes())

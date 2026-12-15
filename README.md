@@ -564,6 +564,12 @@ julia> IRON.fuse(Broadcast.broadcasted(relu, Broadcast.broadcasted(+, IRON.MatMu
 Epilogue(relu(+(x, a1)))
 ```
 
+What an expression queues is IR of the same dialect: the arrays are its
+arguments, every `npu.matmul` or `npu.conv` with its function and the
+`npu.store` of its result is an `npu.stage`, and the consecutive stages that can
+share a design are an `npu.launch`. It is made once for a kind of run, and the
+layout of a launch reads its stages from it.
+
 `@fuse` also collects the products of its expression and runs them as one launch
 of one design, in which each core runs the products one after another as stages of
 its program and a result goes to the next product through its buffer. This matters

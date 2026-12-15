@@ -3,24 +3,14 @@
 # of one `@fuse` expression as one launch, and keeping the compiled design for the
 # next launch of the same kind.
 
-"""
-    MatMulOp
+# What a matrix product is as the producer of a `Statement`.
+producer_kind(::MatMul) = :matmul
+producer_name(::MatMul) = "matrix product"
+producer_operands(p::MatMul) = (p.a, p.b)
+producer_shape(p::MatMul) = (size(p.a, 1), size(p.a, 2), size(p.b, 2))
 
-One product to compute: `c = fused(a * b, arguments...)`, or `c = a * b` when
-`fused` is `nothing`. An argument is an `NPUArray` vector, or a number that is the
-same in every row (see [`runtime_arguments`](@ref)).
-"""
-struct MatMulOp
-    fused::Union{Nothing, Epilogue}
-    c::NPUArray
-    a::MatrixOperand
-    b::MatrixOperand
-    arguments::Vector{Any}
-end
-
-Base.size(op::MatMulOp) = (size(op.a, 1), size(op.a, 2), size(op.b, 2))
-# The element type the product is multiplied in.
-operand_type(op::MatMulOp) = operand_family(eltype(op.a))
+# The element type the product of `stage` is multiplied in.
+operand_type(stage::StageInfo) = operand_family(stage.operands[1])
 
 # --- layout -----------------------------------------------------------------------
 
@@ -86,14 +76,14 @@ function inner_layouts(::Type{Int8}, Ks)
     return [(k = k, K = cld(K, k) * k) for K in Ks]
 end
 
-# Whether the launch of `ops` is a staged design: always for `BFloat16`, and for
+# Whether the launch of `products` is a staged design: always for `BFloat16`, and for
 # `Int8` unless it is one plain product of two distinct matrices, which has a
 # design of its own with taller tiles and a buffer for each.
-function is_staged(ops::AbstractVector{MatMulOp})
-    T = operand_type(first(ops))
-    op = first(ops)
-    return T !== Int8 || length(ops) > 1 || op.fused !== nothing || eltype(op.c) !== acctype(T) ||
-        op.a === op.b
+function is_staged(products::AbstractVector{StageInfo})
+    T = operand_type(first(products))
+    product = first(products)
+    return T !== Int8 || length(products) > 1 || product.fused !== nothing || product.out !== acctype(T) ||
+        product.arrays[1] == product.arrays[2]
 end
 
 """
@@ -136,13 +126,13 @@ end
 
 A compiled launch of one or more matrix products, each with an elementwise function
 fused in or not, for operands and results of given sizes and element types: the
-callable that `*`, [`mul!`](@ref) and [`@fuse`](@ref) end up in. Plans are made by
-[`matmul_plan`](@ref), which keeps them.
+callable that `*`, [`mul!`](@ref) and [`@fuse`](@ref) end up in. Plans are kept for
+the launches of a kind (see [`schedule`](@ref)).
 
-    plan(ops)
+    launch!(plan, products, arrays, numbers)
 
-runs the launch on the arrays of `ops`, a vector of [`MatMulOp`](@ref) of the kind
-the plan was made for.
+runs the launch on `arrays` and `numbers`, those of the stages `products` that
+the plan was made for (see [`Launch`](@ref)).
 
 A plan of products that a shape-generic design computes (see
 [`generic_layout`](@ref)) runs on that design, which it shares with the plans of
@@ -160,12 +150,12 @@ struct MatMulPlan
     # sequence for these sizes on a shape-generic design.
     compiled::Union{CompiledProgram, Sequence}
     # Stand-ins for operands, by position among the launch's arrays (the A, B and C
-    # of the ops in order of first appearance).
+    # of the products in order of first appearance).
     inputs::Vector{Staged}
     # The products that go through a pass over their columns on the way to their
     # destinations, which stay in the launch.
     intermediates::Vector{NPUArray}
-    # The vector arguments of op `i`'s function are gathered in `arguments[i]`,
+    # The vector arguments of product `i`'s function are gathered in `arguments[i]`,
     # argument `q` in column `q`.
     arguments::Vector{Union{Nothing, Staged}}
     outputs::Vector{Staged}
@@ -176,38 +166,21 @@ struct MatMulPlan
     lock::ReentrantLock
 end
 
-# The position of `x` among the distinct `arrays`, which it is added to if it is
-# not one of them.
-function position!(arrays::Vector, x)
-    i = findfirst(y -> y === x, arrays)
-    i === nothing || return i
-    push!(arrays, x)
-    return length(arrays)
-end
-
-# The distinct operands and results of `ops` in order of first appearance, and for
-# each op the positions of its A, B and C among them.
-function launch_arrays(ops::AbstractVector{MatMulOp})
-    arrays = NPUArray[]
-    uses = [(position!(arrays, storage(op.a)), position!(arrays, storage(op.b)), position!(arrays, op.c)) for op in ops]
-    return arrays, uses
-end
-
-# The layout of a launch of `ops` and how each array is used in it, or `nothing`
-# if the ops cannot share a launch. `stage` is what is needed to make the plan:
-# for every op, the sizes of padded stand-ins for A, B and C (`nothing` where the
+# The layout of a launch of `products` and how each array is used in it, or `nothing`
+# if the products cannot share a launch. `stage` is what is needed to make the plan:
+# for every product, the sizes of padded stand-ins for A, B and C (`nothing` where the
 # array is used directly). With `generic` the layout is that of a shape-generic
 # design, which takes the columns as they are (see `generic_width`).
-function launch_layout(ops::AbstractVector{MatMulOp}; generic::Bool = false)
-    T = operand_type(first(ops))
-    all(op -> operand_type(op) === T, ops) || return nothing
+function launch_layout(products::AbstractVector{StageInfo}; generic::Bool = false)
+    T = operand_type(first(products))
+    all(product -> operand_type(product) === T, products) || return nothing
     # The products of a launch share its FIFOs, and so what their operands are
     # stored as.
-    TA, TB = eltype(first(ops).a), eltype(first(ops).b)
-    all(op -> eltype(op.a) === TA && eltype(op.b) === TB, ops) || return nothing
-    N = size(first(ops))[3]
-    all(op -> size(op)[3] == N, ops) || return nothing
-    staged = generic || is_staged(ops)
+    TA, TB = first(products).operands
+    all(product -> product.operands === (TA, TB), products) || return nothing
+    N = first(products).size[3]
+    all(product -> product.size[3] == N, products) || return nothing
+    staged = generic || is_staged(products)
     choices = tile_choices(T)
     # The staged design keeps a tile of the product next to the one it sends.
     (T === Int8 && staged) && (choices = (m = 16:16:64, k = choices.k, n = choices.n))
@@ -217,24 +190,24 @@ function launch_layout(ops::AbstractVector{MatMulOp}; generic::Bool = false)
     columns = if generic
         (; generic_tiles(T, N)..., N)
     elseif is_grouped(TB)
-        stored = stored_size(TB, size(first(ops).b))[2]
-        all(op -> stored_size(TB, size(op.b))[2] == stored, ops) || return nothing
+        stored = stored_size(TB, first(products).size[2:3])[2]
+        all(product -> stored_size(TB, product.size[2:3])[2] == stored, products) || return nothing
         column_layout(stored, filter(n -> n % chunk_columns(TB, BAND_ROWS) == 0, choices.n); whole = true)
     else
         column_layout(N, choices.n)
     end
     # A function of columns that do not fit a tile is computed in a pass of its
     # own, which sends its blocks in the operands' element type.
-    tall(op) = reduces_columns(op.fused) && size(op)[1] > last(choices.m)
-    OC = any(op -> eltype(op.c) === T || tall(op), ops) ? T : S
+    tall(product) = reduces_columns(product.fused) && product.size[1] > last(choices.m)
+    OC = any(product -> product.out === T || tall(product), products) ? T : S
     # Results of `Int8` products go through the result FIFOs in one element type.
-    (T === Int8 && !all(op -> eltype(op.c) === eltype(first(ops).c), ops)) && return nothing
+    (T === Int8 && !all(product -> product.out === first(products).out, products)) && return nothing
     # A tile that is decoded is whole runs of 32 codes down its columns.
     heights = is_decoded(TA) ? filter(m -> m % UNIT_LANES == 0, choices.m) : choices.m
     # A result of the accumulation type that shares the FIFOs with narrower ones
     # takes two of their elements each, so half as many rows fit a tile.
-    limits = map(ops) do op
-        O = eltype(op.c)
+    limits = map(products) do product
+        O = product.out
         (O === OC || O === S) || error(
             "IRON: a product of $T matrices is stored as $S, or as $T by a fused \
             conversion; got a destination of $O"
@@ -244,21 +217,21 @@ function launch_layout(ops::AbstractVector{MatMulOp}; generic::Bool = false)
     # A function of columns that fit a tile is computed by the core that holds
     # the column, so the product is one tile high, which may take a launch of
     # its own.
-    for (op, limit) in zip(ops, limits)
-        (reduces_columns(op.fused) && !tall(op) && size(op)[1] > limit) || continue
-        length(ops) > 1 && return nothing
+    for (product, limit) in zip(products, limits)
+        (reduces_columns(product.fused) && !tall(product) && product.size[1] > limit) || continue
+        length(products) > 1 && return nothing
         error(
             "IRON: a function of the columns of a matrix product stored as \
-            $(eltype(op.c)) next to results of $OC is computed in a tile of at most \
-            $limit rows; this product has $(size(op)[1])"
+            $(product.out) next to results of $OC is computed in a tile of at most \
+            $limit rows; this product has $(product.size[1])"
         )
     end
-    rowlayouts = map(ops, limits) do op, limit
-        M = size(op)[1]
+    rowlayouts = map(products, limits) do product, limit
+        M = product.size[1]
         # The rows of a product that goes on to a pass over its columns are whole
         # blocks, one after the other.
-        tall(op) && return row_layout(M, limit:limit)
-        reduces_columns(op.fused) && return (bands = 1, cols = 1, tilerows = cld(M, 16) * 16)
+        tall(product) && return row_layout(M, limit:limit)
+        reduces_columns(product.fused) && return (bands = 1, cols = 1, tilerows = cld(M, 16) * 16)
         is_grouped(TA) || return row_layout(M, filter(<=(limit), heights))
         # An A in chunks is bands of `BAND_ROWS` rows, one per block. A single band
         # is computed as far as it has rows.
@@ -269,57 +242,57 @@ function launch_layout(ops::AbstractVector{MatMulOp}; generic::Bool = false)
         (bands = passes, cols = cld(bands, passes), tilerows = used)
     end
     any(isnothing, rowlayouts) && return nothing
-    m = maximum(zip(ops, rowlayouts)) do (op, l)
-        l.tilerows * sizeof(eltype(op.c)) ÷ sizeof(OC)
+    m = maximum(zip(products, rowlayouts)) do (product, l)
+        l.tilerows * sizeof(product.out) ÷ sizeof(OC)
     end
     # Such a result is stored two elements of the tile at a time, in vectors of
     # 32, which a column of the tile must be a whole number of.
-    (any(op -> eltype(op.c) !== OC, ops) || is_decoded(TA)) && (m = cld(m, 32) * 32)
+    (any(product -> product.out !== OC, products) || is_decoded(TA)) && (m = cld(m, 32) * 32)
     is_grouped(TA) && (m = BAND_ROWS)
-    Ks = [size(op)[2] for op in ops]
+    Ks = [product.size[2] for product in products]
     plain = (generic && T === Int8) ? generic_inner(Ks) : staged ? inner_layouts(T, Ks) :
         [inner_layout(T, K) for K in Ks]
     # The length along K the design is given. Operands in chunks are used as they
     # are stored, and the other one is padded to that; a run of bytes starts on a
     # 32-bit word.
-    inner = map(ops, plain) do op, i
+    inner = map(products, plain) do product, i
         # The bands of a B in chunks run along K: with its last band stored
         # as the last rows, that is the last tile, which overlaps the one before.
         if is_grouped(TB)
-            K = size(op)[2]
-            return (k = BAND_ROWS, K = (end_aligned(TB, K) && !is_grouped(TA)) ? K : stored_size(TB, size(op.b))[1])
+            K = product.size[2]
+            return (k = BAND_ROWS, K = (end_aligned(TB, K) && !is_grouped(TA)) ? K : stored_size(TB, product.size[2:3])[1])
         end
-        is_grouped(TA) && return (k = BAND_ROWS, K = stored_size(TA, size(op.a))[2])
+        is_grouped(TA) && return (k = BAND_ROWS, K = stored_size(TA, product.size[1:2])[2])
         (is_decoded(TA) || is_decoded(TB)) ? (k = i.k, K = cld(i.K, 4) * 4) : i
     end
     k = first(inner).k
     all(i -> i.k == k, inner) || return nothing
-    for (op, i) in zip(ops, inner)
-        (is_grouped(TA) && is_grouped(TB) && stored_size(TA, size(op.a))[2] != i.K) && error(
+    for (product, i) in zip(products, inner)
+        (is_grouped(TA) && is_grouped(TB) && stored_size(TA, product.size[1:2])[2] != i.K) && error(
             "IRON: a product of two matrices in chunks needs the size they share to \
-            be a multiple of $BAND_ROWS; got $(size(op)[2])"
+            be a multiple of $BAND_ROWS; got $(product.size[2])"
         )
     end
 
-    arrays, uses = launch_arrays(ops)
+    uses = [product.arrays for product in products]
     stages = MatMulStage[]
     padded = []
     # The buffers after the arrays: the arguments of the functions, then the
     # products kept for a pass over their columns.
-    extra = length(arrays)
-    kept = extra + count(op -> !isempty(op.arguments), ops)
+    extra = maximum(maximum, uses)
+    kept = extra + count(product -> !isempty(product.arguments), products)
     # A B in chunks is used as it is stored, whatever the sizes.
     padded_b(K, N) = (is_grouped(TB) || (K.K == K.given && columns.N == N)) ? nothing : (K.K, columns.N)
     # Where a block of rows may start in A's buffer: on a 32-bit word.
     aligned(rows) = rows % (4 ÷ gcd(4, sizeof(TA))) == 0
-    for (op, l, i, (ia, ib, ic)) in zip(ops, rowlayouts, inner, uses)
-        M, K, _ = size(op)
-        O = eltype(op.c)
+    for (product, l, i, (ia, ib, ic)) in zip(products, rowlayouts, inner, uses)
+        M, K, _ = product.size
+        O = product.out
         mc = m * sizeof(OC) ÷ sizeof(O)
         if is_grouped(TA)
             # The bands are the blocks of rows: with the last one stored as the
             # last rows they overlap, and the result has the rows of the product.
-            rows = end_aligned(TA, M) ? M : stored_size(TA, size(op.a))[1]
+            rows = end_aligned(TA, M) ? M : stored_size(TA, product.size[1:2])[1]
             direct_c = columns.N == N && mc == m && rows == M
             push!(
                 padded, (
@@ -348,15 +321,15 @@ function launch_layout(ops::AbstractVector{MatMulOp}; generic::Bool = false)
                     a = direct_a ? nothing : (rows, i.K), b = padded_b((K = i.K, given = K), N),
                     c = direct_c ? nothing : (rows * mc ÷ m, columns.N),
                     # Where the product is kept for a pass over its columns.
-                    intermediate = tall(op) ? (rows * mc ÷ m, columns.N) : nothing,
+                    intermediate = tall(product) ? (rows * mc ÷ m, columns.N) : nothing,
                     # How the rows of a padded A or result are laid out: in blocks of
                     # `blockrows` rows of the array, `m` (or `mc`) rows apart.
                     blockrows = inplace ? M : l.tilerows, mc = mc,
                 )
             )
         end
-        fused, pass, c = op.fused, nothing, ic
-        if tall(op)
+        fused, pass, c = product.fused, nothing, ic
+        if tall(product)
             (T === BFloat16 && O === S) || error(
                 "IRON: a function of the columns of a matrix product (`softmax`, or \
                 `sum` and `maximum` with `dims = 1`) with more than \
@@ -372,21 +345,19 @@ function launch_layout(ops::AbstractVector{MatMulOp}; generic::Bool = false)
                 $(last(choices.m) ÷ 2) rows, half a band of an A in chunks; these \
                 operands are $TA and $TB"
             )
-            fused, reducing = split_columns(op.fused)
+            fused, reducing = split_columns(product.fused)
             pass = column_pass(reducing, M, rows * mc ÷ m, columns, l.cols; out = ic)
             c = (kept += 1)
         end
         push!(
             stages, MatMulStage(;
                 M = rows, l.bands, l.cols, l.tilerows, i.K, columns.N, fused, out = O,
-                a = ia, b = ib, c, arguments = isempty(op.arguments) ? 0 : (extra += 1), columns = pass,
+                a = ia, b = ib, c, arguments = isempty(product.arguments) ? 0 : (extra += 1), columns = pass,
             )
         )
     end
     # A stand-in is filled before the launch and read after it, and has the
-    # padding of one use. So an array with one is used once in the launch, and a
-    # function's arguments, which are always gathered before the launch, are not
-    # results of it.
+    # padding of one use. So an array with one is used once in the launch.
     used = Int[]
     replaced = Int[]
     for (p, (ia, ib, ic)) in zip(padded, uses)
@@ -395,22 +366,19 @@ function launch_layout(ops::AbstractVector{MatMulOp}; generic::Bool = false)
         p.b === nothing || push!(replaced, ib)
         p.c === nothing || push!(replaced, ic)
     end
-    shared = any(i -> count(==(i), used) > 1, replaced) || any(
-        any(x -> x === op.c, later.arguments)
-            for (p, op) in enumerate(ops) for later in ops[(p + 1):end]
-    )
+    shared = any(i -> count(==(i), used) > 1, replaced)
     if shared
-        length(ops) == 1 && error(
+        length(products) == 1 && error(
             "IRON: a matrix that is both operands of a product must be whole tiles, \
-            and this $(size(first(ops).a)) one needs padding; multiply a copy of it"
+            and this $(first(products).size[1:2]) one needs padding; multiply a copy of it"
         )
         return nothing
     end
     # Products that share a design share its tiles, of which a core has to hold
     # what the largest needs, and the arguments of the function that takes the
     # most. One product that does not fit is an error when its design is made.
-    if staged && length(ops) > 1
-        Q = maximum(op -> length(op.arguments), ops)
+    if staged && length(products) > 1
+        Q = maximum(product -> length(product.arguments), products)
         Q <= max_arguments(TA, m, k) || return nothing
         staged_core(TA, TB, stages; m, k, columns.n).used <= CORE_MEMORY || return nothing
     end
@@ -432,12 +400,6 @@ function column_pass(fused::Epilogue, M::Integer, Mc::Integer, columns, cols::In
     return ColumnPass(; fused, rows = M, block = 32 * d, columns = q, cols, out)
 end
 
-# The plans of this session, and what `code_world` remembers. Held while a plan is
-# looked up and, the first time, made, so that a launch is compiled once however
-# many tasks ask for it.
-const MATMUL_PLANS = Dict{Any, Any}()
-const MATMUL_PLANS_LOCK = ReentrantLock()
-
 # The world age since which the code of `f` for arguments of `types`, with
 # everything it calls, is what it is now as a core compiles it: Julia's own record
 # of it, in the code instance that inference with `IRONInterpreter` keeps for the
@@ -458,80 +420,23 @@ function code_world(@nospecialize(f), @nospecialize(types::Type{<:Tuple}))
     return max(code.min_world, instance.def.primary_world)
 end
 
-# What identifies a launch, or any run of ops: the kind of every op, the code of
-# its function, and how the arrays connect them. Called with `MATMUL_PLANS_LOCK`
-# held.
-function launch_key(ops::AbstractVector)
-    arrays = Any[]
-    return [(op_kind(op), map(x -> position!(arrays, x), op_arrays(op))) for op in ops]
-end
-
-op_kind(op::MatMulOp) =
-    (fused_key(op.fused), fused_world(op.fused), eltype(op.a), eltype(op.b), eltype(op.c), size(op))
-# The arrays of `op`: its operands, its result and the vectors its function takes.
-op_arrays(op::MatMulOp) = Any[storage(op.a), storage(op.b), op.c, filter(x -> x isa NPUArray, op.arguments)...]
-
-"""
-    matmul_plan(ops) -> MatMulPlan
-
-The plan for a launch of the products `ops` (a vector of [`MatMulOp`](@ref)). What
-identifies it is the kind of each product (its fused function, sizes and element
-types) and which arrays the products share, not the arrays themselves. It is
-compiled the first time it is asked for in a session and returned from then on;
-the compiled design itself is also kept on disk (see [`compile`](@ref)). The
-numbers in a fused function that the cores take at run time are not part of
-its kind, the others are (see [`runtime_arguments`](@ref)). Defining a fused
-function again, or a function it calls, makes the expression a new kind of
-product with a plan of its own. Tasks may ask at the same time: a plan is made
-once.
-
-A plan keeps its design open on the device and holds the arrays it pads
-operands and results in; [`IRON.empty_plans!`](@ref) releases all of them.
-"""
-function matmul_plan(ops::AbstractVector{MatMulOp})
-    return lock(MATMUL_PLANS_LOCK) do
-        get!(() -> make_plan(ops), MATMUL_PLANS, (SHAPE_GENERIC[], launch_key(ops)))
-    end
-end
-
-"""
-    IRON.empty_plans!()
-
-Forget the plans of the matrix products and convolutions of this session (see
-[`matmul_plan`](@ref)): close their designs on the device and let the arrays they
-pad operands and results in be freed. A plan is kept for every kind of launch,
-and a program that computes products of many kinds, of many sizes for example,
-can call this to release what they hold. The next launch of each kind makes its
-plan again, from the design kept on disk if there is one.
-"""
-function empty_plans!()
-    lock(MATMUL_PLANS_LOCK) do
-        for plan in values(MATMUL_PLANS)
-            @lock plan.lock close_design!(design(plan))
-        end
-        empty!(MATMUL_PLANS)
-        empty!(SCHEDULES)
-        empty!(GENERIC_DESIGNS)
-        foreach(close_design!, values(CONV_DESIGNS))
-        empty!(CONV_PLANS)
-        empty!(CONV_DESIGNS)
-        empty!(FUSED_WORLDS)
-    end
-    return nothing
-end
+# Whether `products` can run in one launch: on a shape-generic design, or on
+# one made for their sizes, as `make_plan` then lays them out.
+fits_launch(::Val{:matmul}, products::Vector{StageInfo}) =
+    generic_layout(products) !== nothing || launch_layout(products) !== nothing
 
 # The design a plan runs on.
 design(plan::MatMulPlan) = plan.compiled isa Sequence ? plan.compiled.design : plan.compiled
 
-function make_plan(ops::AbstractVector{MatMulOp})
-    found = generic_layout(ops)
+function make_plan(::Val{:matmul}, products::Vector{StageInfo})
+    found = generic_layout(products)
     generic = found !== nothing
-    generic || (found = launch_layout(ops))
-    found === nothing && error("IRON: these $(length(ops)) products cannot share a launch")
+    generic || (found = launch_layout(products))
+    found === nothing && error("IRON: these $(length(products)) products cannot share a launch")
     layout, padded = found
-    T = operand_type(first(ops))
+    T = operand_type(first(products))
     TA, TB = layout.a, layout.b
-    _, uses = launch_arrays(ops)
+    uses = [product.arrays for product in products]
     # The launch's buffers: the arrays used directly keep their positions, and
     # every stand-in takes the place of its array or is added at the end.
     inputs, outputs = Staged[], Staged[]
@@ -539,17 +444,17 @@ function make_plan(ops::AbstractVector{MatMulOp})
     intermediates = NPUArray[]
     # A stand-in for an operand is zero where the operand has no element.
     zeroed(X, dims) = fill!(NPUArray{X}(undef, dims), zero(X))
-    for (op, stage, p, (ia, ib, ic)) in zip(ops, layout.stages, padded, uses)
+    for (product, stage, p, (ia, ib, ic)) in zip(products, layout.stages, padded, uses)
         if p.a !== nothing
             push!(inputs, Staged(ia, zeroed(TA, p.a), p.blockrows, layout.m))
         end
         if p.b !== nothing
-            push!(inputs, Staged(ib, zeroed(TB, p.b), size(op.b, 1), size(op.b, 1)))
+            push!(inputs, Staged(ib, zeroed(TB, p.b), product.size[2], product.size[2]))
         end
         if p.c !== nothing
-            push!(outputs, Staged(ic, NPUArray{eltype(op.c)}(undef, p.c), p.blockrows, p.mc))
+            push!(outputs, Staged(ic, NPUArray{product.out}(undef, p.c), p.blockrows, p.mc))
         end
-        if isempty(op.arguments)
+        if isempty(product.arguments)
             push!(arguments, nothing)
         else
             # Laid out like a padded A, whether A itself is padded or not. Where A
@@ -593,7 +498,7 @@ function make_plan(ops::AbstractVector{MatMulOp})
             header_array(layout; cols), ReentrantLock(),
         )
     end
-    program = if is_staged(ops)
+    program = if is_staged(products)
         matmul_program(T, stages; layout.m, layout.k, layout.n, layout.rows, a = TA, b = TB)
     else
         s = only(stages)
@@ -679,9 +584,9 @@ end
 generic_cols(stages::AbstractVector{MatMulStage}) = nextpow(2, maximum(s -> s.cols, stages))
 
 """
-    generic_layout(ops) -> Union{Nothing, Tuple{MatMulLayout, Vector}}
+    generic_layout(products) -> Union{Nothing, Tuple{MatMulLayout, Vector}}
 
-The layout of the launch of `ops` on a shape-generic design, a
+The layout of the launch of `products` on a shape-generic design, a
 [`MatMulLayout`](@ref) and for every product the sizes of the padded stand-ins
 its matrices need, or `nothing` if the launch has a design made
 for its sizes: with `IRON.SHAPE_GENERIC[]` off, and for what the shape-generic
@@ -710,22 +615,22 @@ for `Int8` of rows) of the array. The number of blocks of
 rows, `K` and the columns reach the cores in a header (see
 [`GenericStage`](@ref)).
 """
-function generic_layout(ops::AbstractVector{MatMulOp})
+function generic_layout(products::AbstractVector{StageInfo})
     SHAPE_GENERIC[] || return nothing
-    T = operand_type(first(ops))
+    T = operand_type(first(products))
     # A B in chunks has a design made for its sizes.
-    any(op -> is_grouped(eltype(op.b)), ops) && return nothing
-    N = size(first(ops))[3]
+    any(product -> is_grouped(product.operands[2]), products) && return nothing
+    N = first(products).size[3]
     N >= generic_minimum(T) || return nothing
     # One plain product of `Int8` matrices that its own design takes where they
     # are runs on that design, whose taller tiles make it faster.
-    if !is_staged(ops)
-        plain = launch_layout(ops)
+    if !is_staged(products)
+        plain = launch_layout(products)
         plain !== nothing && all(p -> p.a === p.b === p.c === nothing, plain[2]) && return nothing
     end
     limit = last(tile_choices(T).m)
-    any(op -> reduces_columns(op.fused) && size(op)[1] > limit, ops) && return nothing
-    found = launch_layout(ops; generic = true)
+    any(product -> reduces_columns(product.fused) && product.size[1] > limit, products) && return nothing
+    found = launch_layout(products; generic = true)
     found === nothing && return nothing
     layout, _ = found
     (; groups, columns) = generic_columns(N, layout.n, layout.rows)
@@ -784,7 +689,7 @@ The shape-generic design of launches of the kind that is laid out as `layout`
 buffers: compiled the first time it is asked for in a session, or taken from the
 on-disk cache, which holds one design for every kind whatever the sizes (see
 [`GenericLayout`](@ref)). `compiling(build)` calls `build(workdir)`, which runs
-`aiecc` in `workdir`. Called with `MATMUL_PLANS_LOCK` held.
+`aiecc` in `workdir`. Called with `PLANS_LOCK` held.
 """
 function generic_design(
         layout::MatMulLayout; cols::Integer, header::Integer, compiling = build -> build(mktempdir()),
@@ -828,7 +733,7 @@ function precompile_classes(sizes = nothing)
             map(sizes) do size
                 M, N = first(size), last(size)
                 length(size) in (2, 3) || error("IRON: a product is given as (M, N) or (M, K, N), got $size")
-                found = generic_layout([MatMulOp(nothing, array(Float32, M, N), array(T, M, k), array(T, k, N), Any[])])
+                found = generic_layout([StageInfo(:matmul, nothing, (T, T), Float32, (M, k, N), (1, 2, 3), Int[])])
                 found === nothing && error(
                     "IRON: a product of $M rows and $N columns does not run on a \
                     shape-generic design" * (SHAPE_GENERIC[] ? "" : ": `IRON.SHAPE_GENERIC[]` is off")
@@ -844,7 +749,7 @@ function precompile_classes(sizes = nothing)
             a = 1, b = 2, c = 3,
         )
         layout = MatMulLayout(m, k, n, GENERIC_ROWS, [stage], T, T)
-        @lock MATMUL_PLANS_LOCK generic_design(layout; cols, header = 4)
+        @lock PLANS_LOCK generic_design(layout; cols, header = 4)
     end
     return length(classes)
 end
@@ -951,20 +856,20 @@ function write_arguments!(
     return nothing
 end
 
-# Gather the vector arguments of the function of `op`, each a vector, a matrix of
+# Gather the vector arguments of the function of `product`, each a vector, a matrix of
 # one column or a number for every row, into `gathered`, for the product `stage`
 # of a design laid out as `layout`. Where A is decoded, they go into its tiles as
 # bytes (see `write_arguments!`).
-function gather_arguments!(gathered::Staged, op::MatMulOp, layout::MatMulLayout, stage::MatMulStage)
+function gather_arguments!(gathered::Staged, arguments::Vector{Any}, product::StageInfo, layout::MatMulLayout, stage::MatMulStage)
     decoded = is_decoded(layout.a)
-    values = decoded ? zeros(operand_type(op), stage.M, length(op.arguments)) : nothing
-    for (q, x) in enumerate(op.arguments)
+    values = decoded ? zeros(operand_type(product), stage.M, length(arguments)) : nothing
+    for (q, x) in enumerate(arguments)
         if x isa Float32
             decoded ? float32_bits!(view(values, :, q), x) : gather!(gathered, q, x)
             continue
         end
         column = if x isa Number
-            fill(x, size(op.c, 1))
+            fill(x, product.size[1])
         else
             _bo_sync_from_device(x.bo)
             vec(x.data)
@@ -991,25 +896,8 @@ function stage_out!(x::NPUArray, s::Staged)
     return nothing
 end
 
-(plan::MatMulPlan)(ops::AbstractVector{MatMulOp}) = @lock plan.lock launch!(plan, ops)
-
-# Fail if a product of `ops` reads an array without defined contents, where each
-# reads what the ones before it store, and mark their results defined: each
-# stores all of its own.
-function define_results!(ops::AbstractVector{MatMulOp})
-    for op in ops
-        check_defined(storage(op.a))
-        check_defined(storage(op.b))
-        foreach(x -> x isa NPUArray && check_defined(x), op.arguments)
-        op.c.undefined = nothing
-    end
-    return nothing
-end
-
-function launch!(plan::MatMulPlan, ops::AbstractVector{MatMulOp})
-    define_results!(ops)
-    arrays, uses = launch_arrays(ops)
-    buffers = Vector{NPUArray}(arrays)
+function launch!(plan::MatMulPlan, products::Vector{StageInfo}, arrays::Vector{Any}, numbers::Vector{Any})
+    buffers = Vector{NPUArray}(arrays[1:maximum(product -> maximum(product.arrays), products)])
     for s in plan.inputs
         stage_in!(s, arrays[s.index])
         buffers[s.index] = s.padded
@@ -1017,9 +905,9 @@ function launch!(plan::MatMulPlan, ops::AbstractVector{MatMulOp})
     for s in plan.outputs
         buffers[s.index] = s.padded
     end
-    for (op, stage, gathered) in zip(ops, plan.layout.stages, plan.arguments)
+    for (product, stage, gathered) in zip(products, plan.layout.stages, plan.arguments)
         gathered === nothing && continue
-        gather_arguments!(gathered, op, plan.layout, stage)
+        gather_arguments!(gathered, stage_arguments(product, arrays, numbers), product, plan.layout, stage)
         push!(buffers, gathered.padded)
     end
     append!(buffers, plan.intermediates)
@@ -1029,131 +917,6 @@ function launch!(plan::MatMulPlan, ops::AbstractVector{MatMulOp})
         stage_out!(arrays[s.index], s)
     end
     return nothing
-end
-
-# --- launches ---------------------------------------------------------------------
-
-# The products of the `@fuse` expression being evaluated by this task, which run
-# as one launch when the expression ends or the host needs one of their arrays.
-const PENDING_KEY = :IRON_pending_products
-
-pending() = get(task_local_storage(), PENDING_KEY, nothing)::Union{Nothing, Vector{Any}}
-
-"""
-    flush!()
-
-Run the matrix products and convolutions that the current [`@fuse`](@ref)
-expression has collected so far. Everything that reads or writes an
-[`NPUArray`](@ref) on the host calls this first, so they are only ever late, never
-out of order.
-
-Consecutive products run as one launch where they can share a design: products of
-`BFloat16` matrices with the same number of columns, of which none takes a padded
-copy of another's result. Consecutive convolutions of batches of one size run as
-one launch of their own. Others run as launches of their own, in order.
-
-If a launch fails, the destinations of its products and convolutions and of all
-those after it are left without defined contents, and using them is an error (see
-[`NPUArray`](@ref)); the error of the launch is rethrown.
-"""
-function flush!()
-    queue = pending()
-    (queue === nothing || isempty(queue)) && return nothing
-    # Emptied first: running a launch reads arrays, which flushes.
-    ops = copy(queue)
-    empty!(queue)
-    run_ops!(ops)
-    return nothing
-end
-
-# The launches of every kind of run of ops met so far, as the ops of each.
-const SCHEDULES = Dict{Any, Vector{UnitRange{Int}}}()
-
-# The products and convolutions `ops` as launches: as few as they can share, each
-# of consecutive ops. What can share one is worked out once for a kind of run.
-function schedule(ops::AbstractVector)
-    length(ops) == 1 && return [1:1]
-    return lock(MATMUL_PLANS_LOCK) do
-        get!(SCHEDULES, (SHAPE_GENERIC[], launch_key(ops))) do
-            launches, start = UnitRange{Int}[], 1
-            for i in 2:(length(ops) + 1)
-                (i <= length(ops) && shares_launch(ops[start:(i - 1)], ops[i])) && continue
-                push!(launches, start:(i - 1))
-                start = i
-            end
-            launches
-        end
-    end
-end
-
-# Run `op` with the other ops of the `@fuse` expression being evaluated, or now
-# if there is none.
-function enqueue!(op)
-    queue = pending()
-    queue === nothing ? run_ops!([op]) : push!(queue, op)
-    return nothing
-end
-
-# Run the products and convolutions `ops` in order, as the launches of their
-# `schedule`. If one fails, what the ops from its launch on were to store is
-# marked undefined.
-function run_ops!(ops::AbstractVector)
-    done = 0
-    try
-        for launch in schedule(ops)
-            run_launch(ops[launch])
-            done = last(launch)
-        end
-    catch
-        for op in ops[(done + 1):end]
-            destination(op).undefined = "the $(op_name(op)) that was to store into it \
-                did not complete, as its launch, or one before it, failed"
-        end
-        rethrow()
-    end
-    return nothing
-end
-
-# Whether `op` can run in one launch with the ops `launch`: on a shape-generic
-# design, or on one made for their sizes, as `make_plan` then lays them out.
-function shares_launch(launch, op::MatMulOp)
-    all(x -> x isa MatMulOp, launch) || return false
-    ops = MatMulOp[launch; op]
-    return generic_layout(ops) !== nothing || launch_layout(ops) !== nothing
-end
-
-destination(op::MatMulOp) = op.c
-op_name(::MatMulOp) = "matrix product"
-
-function run_launch(launch)
-    if all(x -> x isa ConvOp, launch)
-        ops = ConvOp[launch...]
-        conv_plan(ops)(ops)
-    else
-        ops = MatMulOp[launch...]
-        matmul_plan(ops)(ops)
-    end
-    return nothing
-end
-
-"""
-    fusing(f, args...)
-
-Call `f(args...)` with the matrix products it computes collected into as few
-launches as possible; this is what [`@fuse`](@ref) wraps its expression in. The
-products have run when `fusing` returns.
-"""
-function fusing(f, args...)
-    pending() === nothing || return f(args...)
-    storage = task_local_storage()
-    storage[PENDING_KEY] = Any[]
-    try
-        result = f(args...)
-        flush!()
-        return result
-    finally
-        delete!(storage, PENDING_KEY)
-    end
 end
 
 # Compute `fused` of the product `p` and `arguments` into `c`: now, or with the
@@ -1177,7 +940,7 @@ function fused_matmul!(c::NPUArray, fused, p::MatMul{S, T}, arguments) where {S,
             Int32 values from it, which `shift_round_saturate` can then narrow"
         )
     end
-    enqueue!(MatMulOp(fused, c, p.a, p.b, collect(Any, arguments)))
+    enqueue!(Statement(fused, c, p, collect(Any, arguments)))
     return c
 end
 

@@ -4,9 +4,14 @@
 # NPU; the one that compares instructions with a full build runs aiecc.
 
 using IRON: MatMulStage, GenericLayout, generic_headers, write_header!, generic_columns,
-    splice_sequence, generate_sequence, generic_layout, generic_cols, generic_width,
-    matmul_program, MatMulOp, Descriptors, issue!, ready!, retire!, shim_columns,
+    splice_sequence, generate_sequence, generic_cols, generic_width,
+    matmul_program, Statement, MatMul, launch_stages, Descriptors, issue!, ready!, retire!, shim_columns,
     AccessPattern, positions
+
+# A product as it is queued, and the layout of a launch of such statements on a
+# shape-generic design, which reads them as the stages of their IR.
+statement(fused, c, a, b, arguments) = Statement(fused, c, MatMul(a, b), collect(Any, arguments))
+generic_layout(statements) = IRON.generic_layout(launch_stages(statements))
 
 # A plain product on a shape-generic design with tiles of `m` rows and `n` columns
 # on `rows x cols` cores: its stage, and its program, in which the headers are
@@ -33,7 +38,7 @@ generic_program(stage, class::GenericClass; shims = nothing, canonical = false) 
 # Arrays without a device buffer, and the launch of one plain product of them.
 host_array(T, dims...) = NPUArray{T, length(dims)}(nothing, zeros(T, dims...))
 plain(M, K, N; out = host_array(Float32, M, N)) =
-    [MatMulOp(nothing, out, host_array(BFloat16, M, K), host_array(BFloat16, K, N), [])]
+    [statement(nothing, out, host_array(BFloat16, M, K), host_array(BFloat16, K, N), [])]
 is_generic(ops) = generic_layout(ops) !== nothing
 function generic_class(ops)
     layout, _ = generic_layout(ops)
@@ -343,7 +348,7 @@ end
             bc = Base.broadcasted(relu, Base.broadcasted(+, IRON.MatMul(a, b), bias))
             out === BFloat16 && (bc = Base.broadcasted(BFloat16, bc))
             fused, product, arguments = IRON.fuse(Base.Broadcast.instantiate(bc))
-            return MatMulOp(fused, host_array(out, M, N), product.a, product.b, arguments)
+            return statement(fused, host_array(out, M, N), product.a, product.b, arguments)
         end
         kind(ops) = begin
             layout, _ = generic_layout(ops)
@@ -388,11 +393,11 @@ end
             a, b = host_array(BFloat16, M, K), host_array(BFloat16, K, N)
             x = IRON.column_softmax(IRON.unevaluated.(IRON.MatMul(a, b) .+ host_array(BFloat16, M)))
             fused, product, arguments = IRON.fuse(x.broadcast)
-            return MatMulOp(fused, host_array(Float32, M, N), product.a, product.b, collect(Any, arguments))
+            return statement(fused, host_array(Float32, M, N), product.a, product.b, collect(Any, arguments))
         end
         @test is_generic([softmax_op(10, 128, 256)]) && is_generic([softmax_op(64, 128, 100)])
         @test !is_generic([softmax_op(100, 128, 256)])
-        @test IRON.launch_layout([softmax_op(100, 128, 256)]) !== nothing
+        @test IRON.launch_layout(launch_stages([softmax_op(100, 128, 256)])) !== nothing
         # The softmax of 10 rows is one tile on one column of the array, whatever
         # the batch, in a design of its own kind: the rows are in the function.
         @test kind([softmax_op(10, 128, 256)]) == kind([softmax_op(10, 300, 1000)])
@@ -406,7 +411,7 @@ end
             function layer(out, W, x)
                 bc = Base.broadcasted(BFloat16, Base.broadcasted(relu, Base.broadcasted(+, IRON.MatMul(W, x), host_array(BFloat16, size(W, 1)))))
                 fused, product, arguments = IRON.fuse(Base.Broadcast.instantiate(bc))
-                return MatMulOp(fused, out, product.a, product.b, collect(Any, arguments))
+                return statement(fused, out, product.a, product.b, collect(Any, arguments))
             end
             return [layer(h1, host_array(BFloat16, d1, d0), x), layer(h2, host_array(BFloat16, d2, d1), h1)]
         end
@@ -582,7 +587,7 @@ end
         @test_throws "matrix of bytes" write_header!(zeros(Int8, 64), [1])
 
         ints(M, K, N; O = Int32) =
-            [MatMulOp(nothing, host_array(O, M, N), host_array(Int8, M, K), host_array(Int8, K, N), [])]
+            [statement(nothing, host_array(O, M, N), host_array(Int8, M, K), host_array(Int8, K, N), [])]
         direct(ops) = all(p -> p.a === p.b === p.c === nothing, generic_layout(ops)[2])
         # `Int8` products are used where they are if their rows and `K` are whole
         # 32-bit words and they have a tile of each: blocks of rows overlap, and
@@ -633,7 +638,7 @@ end
         # Operands that the cores decode: a microfloat per byte like `BFloat16`,
         # with `K` in whole 32-bit words.
         bytes_op(M, K, N) = [
-            MatMulOp(nothing, host_array(Float32, M, N), host_array(Float8_E4M3FN, M, K), host_array(BFloat16, K, N), []),
+            statement(nothing, host_array(Float32, M, N), host_array(Float8_E4M3FN, M, K), host_array(BFloat16, K, N), []),
         ]
         @test direct(bytes_op(132, 700, 300)) && !direct(bytes_op(132, 702, 300))
         layout = generic_layout(bytes_op(132, 700, 300))[1]

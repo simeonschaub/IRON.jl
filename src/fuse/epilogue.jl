@@ -337,7 +337,7 @@ const FUSED_WORLDS = Dict{UInt, Tuple{UInt, UInt}}()
 
 # The world age since which the functions of `f` are what they are now. A plan
 # is for that code: defining one of the functions again, or anything they call,
-# gives the same expression another plan. Called with `MATMUL_PLANS_LOCK` held.
+# gives the same expression another plan. Called with `PLANS_LOCK` held.
 function fused_world(f::Epilogue)
     now = Base.get_world_counter()
     checked, world = get(FUSED_WORLDS, f.key, (UInt(0), UInt(0)))
@@ -353,6 +353,6 @@ fused_world(::Nothing) = UInt(0)
 # the function is whatever the sizes of its arrays are (the rows of the columns
 # it reduces excepted, which the code depends on), and `fused_world`, which says
 # what code its Julia functions stand for. The sizes and element types of a
-# stage are its own part of a key (see `launch_key`).
+# stage are its own part of a key (see `Statement`).
 fused_key(f::Epilogue) = f.key
 fused_key(::Nothing) = nothing

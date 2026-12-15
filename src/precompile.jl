@@ -18,25 +18,28 @@ function precompile_workload()
     register_npu_dialect!()
     array(T, dims...) = NPUArray{T, length(dims)}(nothing, Array{T}(undef, dims...))
     lazy(f, args...) = Broadcast.broadcasted(f, args...)
-    function design(ops)
-        layout, _ = generic_layout(ops)
+    function design(statements)
+        layout, _ = generic_layout(launch_stages(statements))
         cols = generic_cols(layout.stages)
         header = buffers(layout) + 1
         generate_mlir(generic_program(layout; cols, header, canonical = true))
         return generate_sequence(generic_program(layout; cols, header))
     end
     W, x, b = array(BFloat16, 16, 100), array(BFloat16, 100, 20), array(BFloat16, 16)
-    design([MatMulOp(nothing, array(Float32, 16, 20), W, x, Any[])])
+    design([Statement(nothing, array(Float32, 16, 20), MatMul(W, x), Any[])])
     logits = lazy(workload_bias, MatMul(W, x), b)
     fused, _, arguments = fuse(Broadcast.instantiate(lazy(BFloat16, lazy(workload_activation, logits))))
-    layer = MatMulOp(fused, array(BFloat16, 16, 20), W, x, arguments)
+    h = array(BFloat16, 16, 20)
+    layer = Statement(fused, h, MatMul(W, x), arguments)
     # Without a bias: the element type of an expression that is not yet computed
     # is Julia's for the scalars.
     fused, _, arguments = fuse(column_softmax(MatMul(W, x)).broadcast)
-    head = MatMulOp(fused, array(Float32, 16, 20), W, x, arguments)
+    head = Statement(fused, array(Float32, 16, 20), MatMul(W, x), arguments)
     design([layer])
     design([head])
-    @lock MATMUL_PLANS_LOCK launch_key([layer, head])
+    # A run of two launches.
+    schedule([layer, Statement(nothing, array(Float32, 16, 20), MatMul(array(BFloat16, 16, 16), h), Any[])])
+    empty!(SCHEDULES)
     # What was recorded is of the session that precompiled.
     forget_fused!()
     return nothing

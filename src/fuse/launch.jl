@@ -3,7 +3,7 @@
 # the arguments of the IR, and passes make stages and launches of it.
 #
 #     (%1, %2::Arr{BFloat16, 2}, %3::Arr{BFloat16, 2}, %4::Arr{BFloat16, 1}, %5::Arr{BFloat16, 2})
-#     #2: %6 = npu.launch {layout = ...} {
+#     #2: %6 = npu.launch {
 #       #3: %7 = npu.stage %2, %3, %4, %5 {producer = :matmul, fused = 0x53a1...} {
 #         ^3(%8, %9, %10, %11):
 #           %12 = npu.matmul %8, %9 {size = (512, 784, 1024)} :: Arr{Float32, 2}
@@ -17,41 +17,86 @@
 #
 # is `h .= BFloat16.(relu.(W * x .+ b))` after `fuse!` and `partition!`.
 
-# The matrices of the product `op`, or the images and kernels of the convolution.
-producer_operands(op::MatMulOp) = (op.a, op.b)
-producer_operands(op::ConvOp) = (op.x, op.w)
-
-# The value of the product or convolution of `op` of the values `a` and `b`.
-producer_value!(b::RegionIR.Builder, op::MatMulOp, x, y) = RegionIR.value!(
-    b, k"npu.matmul", x, y; type = Arr{acctype(operand_type(op)), 2}, attributes = (; size = size(op)),
-)
-producer_value!(b::RegionIR.Builder, op::ConvOp, x, w) = RegionIR.value!(
-    b, k"npu.conv", x, w; type = Arr{Float32, 4}, attributes = (; size = (size(op.x), size(op.w))),
-)
-
 """
-    record_run(ops) -> (ir, arrays, numbers)
+    Statement
 
-The IR of the run of products and convolutions `ops`, as they are queued: for
-each its `npu.matmul` or `npu.conv`, the operations of its function, and the
-`npu.store` into its destination. The arguments of the IR after the first are
-the distinct `arrays` of the run in the order they are first used, then the
-`numbers` that the cores take at run time. An operation that reads an array
-after one of the run stored into it takes the value of that `npu.store`.
+One product or convolution to compute, as a [`@fuse`](@ref) expression queues
+it: `dest = fused(producer, arguments...)`, or `dest = producer` when `fused` is
+`nothing`. The `producer` is a [`MatMul`](@ref) or a [`Conv`](@ref). An argument
+is an `NPUArray`, or a number that the cores take at run time (see
+[`runtime_arguments`](@ref)).
+
+What a kind of producer defines for its statements to be recorded, laid out and
+run: `producer_kind` (`:matmul` or `:conv`), `producer_operands` (its two
+arrays), `producer_shape` (the `size` attribute of its operation) and
+`producer_name`, and for its kind `fits_launch`, `make_plan` and `launch!`.
 """
-function record_run(ops::AbstractVector)
-    arrays, types, numbers = Any[], Any[], Any[]
-    function array!(x, identity = x)
-        length(arrays) < (i = position!(arrays, identity)) && push!(types, Arr{eltype(x), ndims(x)})
-        return i
-    end
-    slots = map(ops) do op
-        (
-            operands = Int[array!(x, storage(x)) for x in producer_operands(op)],
-            # A number is counted from the end of the arrays.
-            arguments = Int[a isa NPUArray ? array!(a) : -length(push!(numbers, a)) for a in op.arguments],
-            destination = array!(destination(op)),
+struct Statement
+    fused::Union{Nothing, Epilogue}
+    dest::NPUArray
+    producer::AbstractArray
+    arguments::Vector{Any}
+    # The arrays that hold the operands of the producer.
+    operands::NTuple{2, NPUArray}
+    # What identifies the statement but for its arrays: the code of its
+    # function, the element types and the sizes.
+    kind::Any
+    function Statement(fused::Union{Nothing, Epilogue}, dest::NPUArray, producer, arguments::Vector{Any})
+        x, y = producer_operands(producer)
+        kind = (
+            producer_kind(producer), fused_key(fused), fused_world(fused),
+            (eltype(x), eltype(y)), eltype(dest), producer_shape(producer),
         )
+        return new(fused, dest, producer, arguments, (storage(x), storage(y)), kind)
+    end
+end
+
+# The position of `x` among the distinct `arrays`, which it is added to if it is
+# not one of them.
+function position!(arrays::Vector, x)
+    i = findfirst(y -> y === x, arrays)
+    i === nothing || return i
+    push!(arrays, x)
+    return length(arrays)
+end
+
+# The distinct arrays of the run of `statements` in the order they are first
+# used, the numbers that the cores take at run time, and which of them each
+# statement takes: a number is counted among the numbers, as a negative position.
+function run_slots(statements::Vector{Statement})
+    arrays, numbers = Any[], Any[]
+    slots = map(statements) do s
+        (
+            operands = (position!(arrays, s.operands[1]), position!(arrays, s.operands[2])),
+            arguments = Int[a isa NPUArray ? position!(arrays, a) : -length(push!(numbers, a)) for a in s.arguments],
+            destination = position!(arrays, s.dest),
+        )
+    end
+    return arrays, numbers, slots
+end
+
+"""
+    record_run(statements) -> (ir, arrays, numbers)
+
+The IR of the run of `statements` (see [`Statement`](@ref)), as they are
+queued: for each its `npu.matmul` or `npu.conv`, the operations of its function,
+and the `npu.store` into its destination. The arguments of the IR after the
+first are the distinct `arrays` of the run in the order they are first used,
+then the `numbers` that the cores take at run time. An operation that reads an
+array after one of the run stored into it takes the value of that `npu.store`.
+"""
+function record_run(statements::Vector{Statement})
+    arrays, numbers, slots = run_slots(statements)
+    types = Vector{Any}(undef, length(arrays))
+    for (s, slot) in zip(statements, slots)
+        # An operand is recorded as what it is stored as.
+        for (x, i) in zip(producer_operands(s.producer), slot.operands)
+            types[i] = Arr{eltype(x), ndims(x)}
+        end
+        for (a, i) in zip(s.arguments, slot.arguments)
+            i > 0 && (types[i] = Arr{eltype(a), ndims(a)})
+        end
+        types[slot.destination] = Arr{eltype(s.dest), ndims(s.dest)}
     end
     ir = RegionIR.IR(Any[Nothing, types..., map(typeof, numbers)...])
     RegionIR.setlayer!(ir, NPUTypes())
@@ -59,12 +104,16 @@ function record_run(ops::AbstractVector)
     given = collect(Any, RegionIR.arguments(ir, RegionIR.ROOT))[2:end]
     # What each array is at this point of the run.
     current = given[1:length(arrays)]
-    for (op, s) in zip(ops, slots)
-        product = producer_value!(b, op, current[s.operands]...)
-        inputs = Any[q > 0 ? current[q] : given[length(arrays) - q] for q in s.arguments]
-        value = op.fused === nothing ? product : copy_function!(b, op.fused, product, inputs)
-        current[s.destination] = RegionIR.value!(
-            b, k"npu.store", value, current[s.destination]; type = RegionIR.type(ir, value),
+    for (s, slot) in zip(statements, slots)
+        p = s.producer
+        product = RegionIR.value!(
+            b, producer_kind(p) === :conv ? k"npu.conv" : k"npu.matmul", current[collect(slot.operands)]...;
+            type = Arr{eltype(p), ndims(p)}, attributes = (; size = producer_shape(p)),
+        )
+        inputs = Any[q > 0 ? current[q] : given[length(arrays) - q] for q in slot.arguments]
+        value = s.fused === nothing ? product : copy_function!(b, s.fused, product, inputs)
+        current[slot.destination] = RegionIR.value!(
+            b, k"npu.store", value, current[slot.destination]; type = RegionIR.type(ir, current[slot.destination]),
         )
     end
     RegionIR.return!(b, RegionIR.Literal(nothing))
@@ -317,33 +366,28 @@ end
 # --- launches ---------------------------------------------------------------------
 
 """
-    partition!(layout, ir) -> Vector{RegionIR.Op}
+    partition!(shares, ir) -> Vector{RegionIR.Op}
 
 Make `npu.launch`es of the stages in the root of `ir`: each of consecutive
-stages, as many as can share a launch, which is what `layout(ir, stages)` says
-by giving their layout rather than `nothing`. The layout is the attribute of
-the launch, and the arrays its stages store that are read after it are its
-results.
+stages, as many as `shares(ir, stages)` says can share a launch. A stage that
+shares with none is a launch of its own. The arrays that the stages of a launch
+store and that are read after it are its results.
 """
-function partition!(layout, ir::RegionIR.IR)
+function partition!(shares, ir::RegionIR.IR)
     pending = stages(ir)
     launches = RegionIR.Op[]
     while !isempty(pending)
-        n, found = 1, layout(ir, pending[1:1])
-        found === nothing && error("IRON: this $(RegionIR.attributes(ir, pending[1]).producer) has no layout of its own")
-        while n < length(pending)
-            next = layout(ir, pending[1:(n + 1)])
-            next === nothing && break
-            n, found = n + 1, next
+        n = 1
+        while n < length(pending) && shares(ir, pending[1:(n + 1)])
+            n += 1
         end
-        push!(launches, launch!(ir, splice!(pending, 1:n), found))
+        push!(launches, wrap_launch!(ir, splice!(pending, 1:n)))
     end
     return launches
 end
 
-# Make an `npu.launch` with `layout` of the consecutive stages `members` of the
-# root of `ir`.
-function launch!(ir::RegionIR.IR, members::Vector{RegionIR.Op}, layout)
+# Make an `npu.launch` of the consecutive stages `members` of the root of `ir`.
+function wrap_launch!(ir::RegionIR.IR, members::Vector{RegionIR.Op})
     inside = Set(members)
     results = Any[
         RegionIR.result(ir, stage) for stage in members
@@ -351,7 +395,7 @@ function launch!(ir::RegionIR.IR, members::Vector{RegionIR.Op}, layout)
     ]
     launch = RegionIR.add!(
         RegionIR.Builder(ir, RegionIR.before(first(members))), k"npu.launch";
-        types = Tuple(RegionIR.type(ir, v) for v in results), attributes = (; layout), regions = 1,
+        types = Tuple(RegionIR.type(ir, v) for v in results), regions = 1,
     )
     body = RegionIR.region(ir, launch, :body)
     RegionIR.batch!(ir) do
@@ -362,4 +406,267 @@ function launch!(ir::RegionIR.IR, members::Vector{RegionIR.Op}, layout)
         RegionIR.insert!(ir, RegionIR.at_end(body), k"core.yield", results...)
     end
     return launch
+end
+
+# --- the launches of a run ----------------------------------------------------------
+
+# The stages `infos` of one launch with their arrays and numbers counted among
+# those of the launch, and which of the run's those are. The arrays that are
+# buffers of the launch's design come first, in the order they are first used:
+# the operands and the result of a product, the images and the result of a
+# convolution.
+function localize(infos::AbstractVector{StageInfo})
+    arrays, numbers = Int[], Int[]
+    for s in infos, i in (s.producer === :conv ? (1, 3) : (1, 2, 3))
+        position!(arrays, s.arrays[i])
+    end
+    here(q) = q > 0 ? position!(arrays, q) : -position!(numbers, -q)
+    stages = [
+        StageInfo(s.producer, s.fused, s.operands, s.out, s.size, map(here, s.arrays), map(here, s.arguments))
+            for s in infos
+    ]
+    return stages, arrays, numbers
+end
+
+# What identifies a stage of a launch, and so with the others its plan.
+stage_kind(s::StageInfo) =
+    (s.producer, fused_key(s.fused), fused_world(s.fused), s.operands, s.out, s.size, s.arrays, s.arguments)
+
+# Whether the stages `members` of `ir` can run as one launch: all are products
+# or all convolutions, none takes as an argument of its function what an
+# earlier one stores, as the arguments are gathered before the launch, and
+# their kind has a layout for them together.
+function shares_launch(ir::RegionIR.IR, members::Vector{RegionIR.Op})
+    infos = first(localize([stage_info(ir, s) for s in members]))
+    kind = first(infos).producer
+    all(s -> s.producer === kind, infos) || return false
+    stored = Int[]
+    for s in infos
+        any(in(stored), s.arguments) && return false
+        push!(stored, s.arrays[3])
+    end
+    return fits_launch(Val(kind), infos)
+end
+
+"""
+    Launch
+
+One launch of the schedule of a run: the `statements` of the run it computes,
+their `stages` (see [`StageInfo`](@ref)) with arrays and numbers counted among
+those of the launch, which `arrays` and `numbers` of the run those are, and the
+plan, once the launch has run.
+"""
+struct Launch
+    statements::UnitRange{Int}
+    stages::Vector{StageInfo}
+    arrays::Vector{Int}
+    numbers::Vector{Int}
+    plan::Base.RefValue{Any}
+end
+
+# The launches of every kind of run met so far, and the plans of their launches
+# by the kinds of their stages. `PLANS_LOCK` is held while either is looked up
+# and, the first time, made, so that a launch is compiled once however many
+# tasks ask for it; it also guards what `code_world` remembers.
+const SCHEDULES = Dict{Any, Vector{Launch}}()
+const PLANS = Dict{Any, Any}()
+const PLANS_LOCK = ReentrantLock()
+
+"""
+    run_ir(statements) -> (ir, launches)
+
+The IR of the run of `statements` with its stages in `launches`, its
+`npu.launch`es: what [`record_run`](@ref), [`fuse!`](@ref) and
+[`partition!`](@ref) make of it.
+"""
+function run_ir(statements::Vector{Statement})
+    ir, = record_run(statements)
+    fuse!(ir)
+    launches = partition!(shares_launch, ir)
+    RegionIR.verify(ir)
+    return ir, launches
+end
+
+# What identifies a run: the kind of every statement, and with `slots` how the
+# arrays connect them. Called with `PLANS_LOCK` held.
+run_key(statements::Vector{Statement}, slots = last(run_slots(statements))) =
+    [(s.kind, slot) for (s, slot) in zip(statements, slots)]
+
+# The stages of the run of `statements` taken as one launch, as its layout
+# reads them.
+function launch_stages(statements::Vector{Statement})
+    ir, = record_run(statements)
+    fuse!(ir)
+    return first(localize([stage_info(ir, s) for s in stages(ir)]))
+end
+
+"""
+    schedule(statements) -> (arrays, numbers, launches)
+
+The arrays and numbers of the run of `statements` and its launches (see
+[`Launch`](@ref)): as few as the statements can share, each of consecutive
+ones. The launches are worked out once for a kind of run, from its IR (see
+[`run_ir`](@ref)): what identifies it is the kind of every statement and how
+the arrays connect them, not the arrays themselves.
+"""
+function schedule(statements::Vector{Statement})
+    arrays, numbers, slots = run_slots(statements)
+    launches = lock(PLANS_LOCK) do
+        get!(SCHEDULES, (SHAPE_GENERIC[], run_key(statements, slots))) do
+            ir, launches = run_ir(statements)
+            done = 0
+            map(launches) do launch
+                members = stages(ir, RegionIR.region(ir, launch, :body))
+                first = done + 1
+                done += length(members)
+                Launch(first:done, localize([stage_info(ir, s) for s in members])..., Ref{Any}())
+            end
+        end
+    end
+    return arrays, numbers, launches
+end
+
+# The plan of `launch`, which is compiled the first time one of its kind is
+# asked for in a session.
+function plan!(launch::Launch)
+    return lock(PLANS_LOCK) do
+        isassigned(launch.plan) && return launch.plan[]
+        launch.plan[] = get!(PLANS, (SHAPE_GENERIC[], map(stage_kind, launch.stages))) do
+            make_plan(Val(first(launch.stages).producer), launch.stages)
+        end
+    end
+end
+
+# Fail if one of `stages` reads one of the `arrays` of their launch without
+# defined contents, where each reads what the ones before it store, and mark
+# their results defined: each stores all of its own.
+function define_results!(stages::Vector{StageInfo}, arrays::Vector{Any})
+    for s in stages
+        check_defined(arrays[s.arrays[1]])
+        check_defined(arrays[s.arrays[2]])
+        foreach(q -> q > 0 && check_defined(arrays[q]), s.arguments)
+        arrays[s.arrays[3]].undefined = nothing
+    end
+    return nothing
+end
+
+# Run `launch` on the `arrays` and `numbers` of its run.
+function run_launch!(launch::Launch, arrays::Vector{Any}, numbers::Vector{Any})
+    plan = plan!(launch)
+    mine, values = arrays[launch.arrays], numbers[launch.numbers]
+    @lock plan.lock begin
+        define_results!(launch.stages, mine)
+        launch!(plan, launch.stages, mine, values)
+    end
+    return nothing
+end
+
+# What `stage` takes as the arguments of its function, of the `arrays` and
+# `numbers` of its launch.
+stage_arguments(stage::StageInfo, arrays, numbers) = Any[q > 0 ? arrays[q] : numbers[-q] for q in stage.arguments]
+
+# Run the `statements` in order, as the launches of their `schedule`. If one
+# fails, what the statements from its launch on were to store is marked
+# undefined.
+function run_statements!(statements::Vector{Statement})
+    done = 0
+    try
+        arrays, numbers, launches = schedule(statements)
+        for launch in launches
+            run_launch!(launch, arrays, numbers)
+            done = last(launch.statements)
+        end
+    catch
+        for s in statements[(done + 1):end]
+            s.dest.undefined = "the $(producer_name(s.producer)) that was to store into it \
+                did not complete, as its launch, or one before it, failed"
+        end
+        rethrow()
+    end
+    return nothing
+end
+
+# The statements of the `@fuse` expression being evaluated by this task, which
+# run when the expression ends or the host needs one of their arrays.
+const PENDING_KEY = :IRON_pending_products
+
+pending() = get(task_local_storage(), PENDING_KEY, nothing)::Union{Nothing, Vector{Statement}}
+
+"""
+    flush!()
+
+Run the matrix products and convolutions that the current [`@fuse`](@ref)
+expression has collected so far. Everything that reads or writes an
+[`NPUArray`](@ref) on the host calls this first, so they are only ever late, never
+out of order.
+
+Consecutive products run as one launch where they can share a design: products
+with the same number of columns, of which none takes a padded copy of another's
+result. Consecutive convolutions of batches of one size run as one launch of
+their own. Others run as launches of their own, in order.
+
+If a launch fails, the destinations of its products and convolutions and of all
+those after it are left without defined contents, and using them is an error (see
+[`NPUArray`](@ref)); the error of the launch is rethrown.
+"""
+function flush!()
+    queue = pending()
+    (queue === nothing || isempty(queue)) && return nothing
+    # Emptied first: running a launch reads arrays, which flushes.
+    statements = copy(queue)
+    empty!(queue)
+    run_statements!(statements)
+    return nothing
+end
+
+# Run `statement` with the others of the `@fuse` expression being evaluated, or
+# now if there is none.
+function enqueue!(statement::Statement)
+    queue = pending()
+    queue === nothing ? run_statements!([statement]) : push!(queue, statement)
+    return nothing
+end
+
+"""
+    fusing(f, args...)
+
+Call `f(args...)` with the matrix products it computes collected into as few
+launches as possible; this is what [`@fuse`](@ref) wraps its expression in. The
+products have run when `fusing` returns.
+"""
+function fusing(f, args...)
+    pending() === nothing || return f(args...)
+    storage = task_local_storage()
+    storage[PENDING_KEY] = Statement[]
+    try
+        result = f(args...)
+        flush!()
+        return result
+    finally
+        delete!(storage, PENDING_KEY)
+    end
+end
+
+"""
+    IRON.empty_plans!()
+
+Forget the plans of the matrix products and convolutions of this session: close
+their designs on the device and let the arrays they pad operands and results in
+be freed. A plan is kept for every kind of launch, and a program that computes
+products of many kinds, of many sizes for example, can call this to release what
+they hold. The next launch of each kind makes its plan again, from the design
+kept on disk if there is one.
+"""
+function empty_plans!()
+    lock(PLANS_LOCK) do
+        for plan in values(PLANS)
+            @lock plan.lock close_design!(design(plan))
+        end
+        empty!(PLANS)
+        empty!(SCHEDULES)
+        empty!(GENERIC_DESIGNS)
+        empty!(CONV_DESIGNS)
+        empty!(FUSED_WORLDS)
+    end
+    return nothing
 end

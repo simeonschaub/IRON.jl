@@ -8,7 +8,7 @@
 # The first run compiles the designs, which the on-disk cache then keeps.
 
 using IRON
-using IRON: MATMUL_PLANS, matmul_plan, shift_round_saturate
+using IRON: PLANS, MatMulPlan, ConvPlan, shift_round_saturate
 import Microfloats
 using BFloat16s: BFloat16
 using NNlib: relu, softmax, conv, maxpool
@@ -112,9 +112,10 @@ if npu_present()
         ints(dims...) = BFloat16.(rand(rng, -4:4, dims...))
         exact(x) = Float32.(Float64.(x))
         quiet(f) = redirect_stdio(f; stdout = devnull, stderr = devnull)
-        generic_plans() = count(p -> p.header !== nothing, values(MATMUL_PLANS))
-        designs() = length(unique(IRON.design, values(MATMUL_PLANS)))
-        stand_ins() = sum(p -> length(p.inputs) + length(p.outputs), values(MATMUL_PLANS))
+        matmul_plans() = [p for p in values(PLANS) if p isa MatMulPlan]
+        generic_plans() = count(p -> p.header !== nothing, matmul_plans())
+        designs() = length(unique(IRON.design, matmul_plans()))
+        stand_ins() = sum(p -> length(p.inputs) + length(p.outputs), matmul_plans())
 
         @testset "another sequence on a compiled design" begin
             words(n) = Tile{Int32, Tuple{n}}
@@ -190,7 +191,7 @@ if npu_present()
                     @test Array(s) ≈ x .* (exact(A) * exact(B))
                 end
             end
-            @test generic_plans() == length(MATMUL_PLANS) == 15
+            @test generic_plans() == length(matmul_plans()) == 15
             # The softmax of columns that a tile holds.
             for (M, K, N) in [(10, 512, 1000), (64, 100, 77), (3, 70, 16)]
                 A, B, v = ints(M, K) ./ BFloat16(8), ints(K, N) ./ BFloat16(8), ints(M)
@@ -198,7 +199,7 @@ if npu_present()
                 p = quiet(() -> @fuse softmax(a * b .+ bias; dims = 1))
                 @test isapprox(Array(p), softmax(exact(A) * exact(B) .+ exact(v); dims = 1); rtol = 1.0e-4, atol = 1.0e-7)
             end
-            @test generic_plans() == length(MATMUL_PLANS) == 18
+            @test generic_plans() == length(matmul_plans()) == 18
         end
 
         @testset "networks of any size" begin
@@ -220,7 +221,7 @@ if npu_present()
             end
             # Every network was one launch on a shape-generic design, and the
             # first two, whose layers have the same tiles, shared theirs.
-            @test generic_plans() == length(MATMUL_PLANS) == 4
+            @test generic_plans() == length(matmul_plans()) == 4
             @test designs() <= 3
             IRON.empty_plans!()
         end
@@ -241,7 +242,7 @@ if npu_present()
             end
             A, B = small(Int8, 132, 700), small(Int8, 700, 300)
             @test Array(quiet(() -> NPUArray(A) * NPUArray(B))) == Int32.(A) * Int32.(B)
-            @test generic_plans() == length(MATMUL_PLANS) == length(shapes) + 1
+            @test generic_plans() == length(matmul_plans()) == length(shapes) + 1
             @test stand_ins() == 2
             # A network whose layers are not whole tiles is one launch.
             IRON.empty_plans!()
@@ -256,7 +257,7 @@ if npu_present()
             y = quiet(() -> quantized(map(NPUArray, (X, W[1], b[1], W[2], b[2], W[3], b[3]))..., 7))
             h1 = layer(W[1], X, b[1], 7)
             @test Array(y) == layer(W[3], layer(W[2], h1, b[2], 7), b[3], 7; f = identity)
-            @test generic_plans() == length(MATMUL_PLANS) == 1
+            @test generic_plans() == length(matmul_plans()) == 1
             IRON.empty_plans!()
         end
 
@@ -280,7 +281,7 @@ if npu_present()
                 W, X = Float32.(rand(rng, -2:2, 96, 64)), ints(64, 16)
                 @test Array(quiet(() -> make(W) * NPUArray(X))) == W * exact(X)
             end
-            @test generic_plans() == length(MATMUL_PLANS) == 2 * length(kinds)
+            @test generic_plans() == length(matmul_plans()) == 2 * length(kinds)
             # No matrix was copied to a padded buffer.
             @test stand_ins() == 0
             IRON.empty_plans!()
@@ -306,7 +307,7 @@ if npu_present()
             # A plan for every batch. The plain convolutions share a design, and
             # so do the batches of each number of images that the cores take of
             # the two fused ones at a time: 1, 2, 4 and, from 32 images on, 8.
-            @test length(IRON.CONV_PLANS) == 2 * length(batches)
+            @test count(p -> p isa ConvPlan, values(PLANS)) == 2 * length(batches)
             @test length(IRON.CONV_DESIGNS) == 5
             # A core takes two images at a time where one is not whole 32-bit
             # words.
@@ -314,7 +315,7 @@ if npu_present()
             @test Array(quiet(() -> conv(NPUArray(odd), NPUArray(kernels)))) == conv(exact(odd), exact(kernels))
             @test_throws "an even number at a time" conv(NPUArray(odd[:, :, :, 1:3]), NPUArray(kernels))
             IRON.empty_plans!()
-            @test isempty(IRON.CONV_PLANS) && isempty(IRON.CONV_DESIGNS)
+            @test isempty(PLANS) && isempty(IRON.CONV_DESIGNS)
         end
     end
 else

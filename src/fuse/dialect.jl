@@ -122,6 +122,17 @@ function check_launch_body(ir::RegionIR.IR, op::RegionIR.Op)
         return ["a launch is made of stages"]
     allequal(RegionIR.attributes(ir, x).producer for x in stages) ||
         return ["the stages of a launch are all matrix products or all convolutions"]
+    # The arguments of the functions are gathered before the launch.
+    stored = Set{Any}(RegionIR.result(ir, x) for x in stages)
+    for stage in stages
+        inner = RegionIR.region(ir, stage, :body)
+        given = Dict{Any, Any}(zip(RegionIR.arguments(ir, inner), RegionIR.operands(ir, stage)))
+        for x in RegionIR.ops(ir, inner)
+            RegionIR.kind(ir, x) == k"npu.argument" || continue
+            get(given, RegionIR.operand(ir, x, :x), nothing) in stored &&
+                return ["a function takes as an argument what an earlier stage of its launch stores"]
+        end
+    end
     return String[]
 end
 
@@ -149,7 +160,7 @@ of the IR (see `launch.jl`):
 | `npu.argument` | `x` | `index` | `x` as input `index` of the function of its stage |
 | `npu.store` | `value`, `dest` | | the array `dest` once it holds `value` |
 | `npu.stage` | `inputs...` | `producer`, `fused` | what its body stores: a product or convolution, a function of it, and the store |
-| `npu.launch` | | `layout` | the arrays its stages store that are read after it |
+| `npu.launch` | | | the arrays its stages store that are read after it |
 """
 function register_npu_dialect!()
     RegionIR.register_kind!(:npu, :input; results = 1, attributes = [:index => Int], summary = PURE)
@@ -178,7 +189,7 @@ function register_npu_dialect!()
         attributes = [:producer => Symbol, :fused => Any], regions = [:body], owner = STAGE_OWNER, check = check_stage,
     )
     RegionIR.register_kind!(
-        :npu, :launch; results = -1, attributes = [:layout => Any], regions = [:body], owner = LAUNCH_OWNER,
+        :npu, :launch; results = -1, regions = [:body], owner = LAUNCH_OWNER,
         check = check_launch_body,
     )
     return nothing

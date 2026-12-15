@@ -3,9 +3,9 @@
 # as the cores read them and the design. None of them needs the toolchain or an
 # NPU.
 
-using IRON: Conv, Pooled, ConvOp, ConvKernel, ConvStage, ConvStyle, lazy_call,
-    fuse_conv, conv_layout, conv_program, conv_geometry, pack_conv_weights!, object_length,
-    conv_shares, weight_columns, share_view, shares_launch, conv_core_bytes, CORE_MEMORY,
+using IRON: Conv, Pooled, Statement, launch_stages, ConvKernel, ConvStage, ConvStyle, lazy_call,
+    fuse_conv, conv_program, conv_geometry, pack_conv_weights!, object_length,
+    conv_shares, weight_columns, share_view, conv_core_bytes, CORE_MEMORY,
     access_pattern
 using NNlib: conv, maxpool, DenseConvDims
 
@@ -114,7 +114,9 @@ end
 end
 
 @testset "layout of convolutions on the array" begin
-    op(x, w, y; fused = nothing, arguments = []) = ConvOp(fused, y, x, w, false, arguments)
+    op(x, w, y; fused = nothing, arguments = []) = Statement(fused, y, Conv(x, w), collect(Any, arguments))
+    # The layout reads the statements as the stages of their IR.
+    conv_layout(statements) = IRON.conv_layout(launch_stages(statements))
     pool = conv_epilogue(pooled_relu)
     lenet(N) = begin
         x = host_array(BFloat16, 28, 28, 1, N)
@@ -166,9 +168,14 @@ end
     # Batches of other sizes, and results of other types, are other launches.
     ops = [lenet(64)[1], lenet(128)[2]]
     @test conv_layout(ops) === nothing
-    @test !shares_launch([lenet(64)[1]], lenet(128)[2])
-    @test shares_launch([lenet(64)[1]], lenet(64)[2])
-    @test !shares_launch([lenet(64)[1]], IRON.MatMulOp(nothing, host_array(Float32, 64, 64), host_array(BFloat16, 64, 64), host_array(BFloat16, 64, 64), IRON.NPUArray[]))
+    launches(statements) = [launch.statements for launch in last(IRON.schedule(statements))]
+    @test launches([lenet(64)[1], lenet(128)[2]]) == [1:1, 2:2]
+    @test launches(lenet(64)) == [1:2]
+    product = Statement(
+        nothing, host_array(Float32, 64, 64),
+        IRON.MatMul(host_array(BFloat16, 64, 64), host_array(BFloat16, 64, 64)), Any[],
+    )
+    @test launches([lenet(64)[1], product, lenet(64)[2]]) == [1:1, 2:2, 3:3]
     @test object_length(784 * 4, BFloat16) == 448
     @test object_length(864 * 2, BFloat16) == 864
     @test object_length(17, BFloat16) === nothing && object_length(34, BFloat16) == 34

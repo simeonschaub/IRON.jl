@@ -507,7 +507,7 @@ function recorded(finish, x, producer::Union{MatMul, Conv})
 end
 
 # Forget the functions of this session and what was recorded and structured for
-# them. Called with `MATMUL_PLANS_LOCK` held, or where nothing else runs.
+# them. Called with `PLANS_LOCK` held, or where nothing else runs.
 function forget_fused!()
     @lock EPILOGUES_LOCK empty!(EPILOGUES)
     empty!(FUSED_WORLDS)

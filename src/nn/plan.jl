@@ -2,30 +2,18 @@
 # the weights in the form the cores read them, and the compiled design kept for
 # the next launch of the same kind.
 
-"""
-    ConvOp
+# What a convolution is as the producer of a `Statement`. Whether its kernels
+# are `flipped` already is part of its kind.
+producer_kind(::Conv) = :conv
+producer_name(::Conv) = "convolution"
+producer_operands(c::Conv) = (c.x, c.w)
+producer_shape(c::Conv) = (size(c.x), size(c.w), c.flipped)
 
-One convolution to compute: `y = fused(conv(x, w; flipped), arguments...)`, or
-`y = conv(x, w; flipped)` when `fused` is `nothing`.
-"""
-struct ConvOp
-    fused::Union{Nothing, Epilogue}
-    y::NPUArray
-    x::NPUArray
-    w::NPUArray
-    flipped::Bool
-    arguments::Vector{Any}
-end
-
-destination(op::ConvOp) = op.y
-op_name(::ConvOp) = "convolution"
-
-# The `ConvKernel` of `op` for `G` images at a time.
-function conv_kernel(op::ConvOp, G::Integer)
-    W, H, Cin, _ = size(op.x)
-    KW, KH, _, C = size(op.w)
-    F = typeof(hole(op.fused))
-    return ConvKernel{G, (W, H, Cin), (KW, KH), C, F, eltype(op.y)}()
+# The `ConvKernel` of the convolution `stage` for `G` images at a time.
+function conv_kernel(stage::StageInfo, G::Integer)
+    (W, H, Cin, _), (KW, KH, _, C) = stage.size
+    F = typeof(hole(stage.fused))
+    return ConvKernel{G, (W, H, Cin), (KW, KH), C, F, stage.out}()
 end
 
 # Compute `fused` of the convolution `c` and `arguments` into `y`: now, or with the
@@ -44,13 +32,11 @@ function fused_conv!(y::NPUArray, fused, c::Conv, arguments)
         "IRON: the destination of a convolution cannot be one of its operands"
     )
     fused === nothing && eltype(y) !== Float32 && (fused = identity_epilogue(Float32, 4))
-    enqueue!(ConvOp(fused, y, c.x, c.w, c.flipped, collect(Any, arguments)))
+    enqueue!(Statement(fused, y, c, collect(Any, arguments)))
     return y
 end
 
-# Whether `op` can run in one launch with the ops `launch` (see `flush!`).
-shares_launch(launch, op::ConvOp) =
-    all(x -> x isa ConvOp, launch) && conv_layout(ConvOp[launch; op]) !== nothing
+fits_launch(::Val{:conv}, convolutions::Vector{StageInfo}) = conv_layout(convolutions) !== nothing
 
 # --- layout -----------------------------------------------------------------------
 
@@ -86,9 +72,9 @@ end
 const CONV_IMAGES = (1, 2, 4, 8, 16)
 
 """
-    conv_layout(ops) -> ConvLayout or nothing
+    conv_layout(convolutions) -> ConvLayout or nothing
 
-The layout of a launch of the convolutions `ops`, or `nothing` if they cannot
+The layout of a launch of the convolutions `convolutions` (their [`StageInfo`](@ref)s), or `nothing` if they cannot
 share one: they convolve batches of the same size into results of the same
 element type. A core takes $(join(CONV_IMAGES, ", ", " or ")) images at a time: the least number
 with which the cores copy the most bytes of the images and of the results at a
@@ -97,12 +83,12 @@ convolution are whole objects, a core's buffers fit its memory and the batch has
 images for the four cores of a column, or else the least. So the batches of
 every size from four times that number on have one layout, and one design.
 """
-function conv_layout(ops::AbstractVector{ConvOp})
-    N = size(first(ops).x, 4)
-    O = eltype(first(ops).y)
-    all(op -> size(op.x, 4) == N && eltype(op.y) === O, ops) || return nothing
-    shapes = [conv_geometry(conv_kernel(op, 1)) for op in ops]
-    columns = maximum(op -> weight_columns(conv_kernel(op, 1)), ops)
+function conv_layout(convolutions::AbstractVector{StageInfo})
+    N = first(convolutions).size[1][4]
+    O = first(convolutions).out
+    all(c -> c.size[1][4] == N && c.out === O, convolutions) || return nothing
+    shapes = [conv_geometry(conv_kernel(c, 1)) for c in convolutions]
+    columns = maximum(c -> weight_columns(conv_kernel(c, 1)), convolutions)
     xb = maximum(s -> s.input, shapes)
     best, copied, least = nothing, 0, nothing
     for G in CONV_IMAGES
@@ -115,18 +101,18 @@ function conv_layout(ops::AbstractVector{ConvOp})
         least = something(least, G)
         bytes = 2 * copy_lanes(BFloat16, X) + sizeof(O) * copy_lanes(O, Y)
         (N >= G && (best === nothing || (N >= 4 * G && bytes > copied))) || continue
-        best, copied = ConvLayout(G, X, Y, [conv_kernel(op, G) for op in ops], columns), bytes
+        best, copied = ConvLayout(G, X, Y, [conv_kernel(c, G) for c in convolutions], columns), bytes
     end
     # The last images of a batch are sent from where they are, which is on a
     # 32-bit word if the images before them are whole words.
     whole = all(s -> iseven(N * s.input) && N * s.output * sizeof(O) % 4 == 0, shapes)
-    (whole || length(ops) > 1) || error(
+    (whole || length(convolutions) > 1) || error(
         "IRON: a batch of $N images of $(only(shapes).input) elements with results of \
         $(only(shapes).output) of $O is not whole 32-bit words; such images are \
         convolved an even number at a time"
     )
     whole || return nothing
-    (best === nothing && length(ops) == 1) && error(
+    (best === nothing && length(convolutions) == 1) && error(
         least === nothing ?
             "IRON: no number of images fits a core for this convolution: images of \
             $(only(shapes).input) and results of $(only(shapes).output) elements, and \
@@ -182,7 +168,7 @@ end
 
 A launch of one or more convolutions, each with an elementwise function and
 pooling fused in or not, for images, kernels and results of given sizes and
-element types. `plan(ops)` runs it on the arrays of `ops`. The images and results
+element types; `launch!` runs it on the arrays of its stages. The images and results
 are used where they are; the weights and the functions' arguments are packed
 into a buffer of the plan's own on every call.
 
@@ -198,48 +184,24 @@ struct ConvPlan
     lock::ReentrantLock
 end
 
-# The distinct images and results of `ops` in order of first appearance, and for
-# each op the positions of its images and result among them.
-function conv_arrays(ops::AbstractVector{ConvOp})
-    arrays = NPUArray[]
-    uses = [(position!(arrays, op.x), position!(arrays, op.y)) for op in ops]
-    return arrays, uses
-end
-
-op_kind(op::ConvOp) = (:conv, fused_key(op.fused), fused_world(op.fused), size(op.x), size(op.w), eltype(op.y))
-op_arrays(op::ConvOp) = Any[op.x, op.y, filter(a -> a isa NPUArray, op.arguments)...]
-
-"""
-    conv_plan(ops) -> ConvPlan
-
-The plan for a launch of the convolutions `ops` (a vector of [`ConvOp`](@ref)),
-kept like those of [`matmul_plan`](@ref).
-"""
-function conv_plan(ops::AbstractVector{ConvOp})
-    return lock(MATMUL_PLANS_LOCK) do
-        get!(() -> make_conv_plan(ops), CONV_PLANS, launch_key(ops))
-    end
-end
-const CONV_PLANS = Dict{Any, ConvPlan}()
-
 # The designs of the convolutions of this session, by kind of launch.
 const CONV_DESIGNS = Dict{Any, CompiledProgram}()
 
 """
-    conv_design(ops, layout, canonical) -> CompiledProgram
+    conv_design(convolutions, layout, canonical) -> CompiledProgram
 
-The design of launches of the kind of `ops`, laid out as `layout`, whose
+The design of launches of the kind of `convolutions`, laid out as `layout`, whose
 `canonical` program it is compiled from the first time it is asked for in a
 session, or taken from the on-disk cache. The kind is what the cores are compiled
 for: the sizes of an image and of the kernels, the functions with the code they
 have now, the element type of the results, the images a core takes at a time,
 and the number of buffers. The size of the batch is not part of it. Called with
-`MATMUL_PLANS_LOCK` held.
+`PLANS_LOCK` held.
 """
-function conv_design(ops::AbstractVector{ConvOp}, layout::ConvLayout, canonical::Program)
+function conv_design(convolutions::AbstractVector{StageInfo}, layout::ConvLayout, canonical::Program)
     kind = (
         layout.kernels, layout.X, layout.Y, layout.columns, length(canonical.argtypes),
-        [fused_world(op.fused) for op in ops],
+        [fused_world(c.fused) for c in convolutions],
     )
     return get!(CONV_DESIGNS, kind) do
         workdir = mktempdir()
@@ -256,42 +218,41 @@ function conv_design(ops::AbstractVector{ConvOp}, layout::ConvLayout, canonical:
     end
 end
 
-function make_conv_plan(ops::AbstractVector{ConvOp})
-    layout = conv_layout(ops)
-    layout === nothing && error("IRON: these $(length(ops)) convolutions cannot share a launch")
-    arrays, uses = conv_arrays(ops)
+function make_plan(::Val{:conv}, convolutions::Vector{StageInfo})
+    layout = conv_layout(convolutions)
+    layout === nothing && error("IRON: these $(length(convolutions)) convolutions cannot share a launch")
     stages = [
-        ConvStage(; kernel, x, y, N = size(op.x, 4))
-            for (op, kernel, (x, y)) in zip(ops, layout.kernels, uses)
+        ConvStage(; kernel, x = c.arrays[1], y = c.arrays[3], N = c.size[1][4])
+            for (c, kernel) in zip(convolutions, layout.kernels)
     ]
     program(; canonical = false) =
-        conv_program(stages; layout.X, layout.Y, weights = length(arrays) + 1, layout.columns, canonical)
-    sequence = instructions(conv_design(ops, layout, program(; canonical = true)), program())
-    weights = fill!(NPUArray{BFloat16}(undef, (16, layout.columns, length(ops))), zero(BFloat16))
-    header = zeros(BFloat16, layout.X, 4, CONV_COLUMNS, length(ops))
+        conv_program(stages; layout.X, layout.Y, weights = conv_buffers(convolutions) + 1, layout.columns, canonical)
+    sequence = instructions(conv_design(convolutions, layout, program(; canonical = true)), program())
+    weights = fill!(NPUArray{BFloat16}(undef, (16, layout.columns, length(convolutions))), zero(BFloat16))
+    header = zeros(BFloat16, layout.X, 4, CONV_COLUMNS, length(convolutions))
     foreach(r -> write_header!(vec(view(header, 1, r, :, :)), vec(conv_headers(stages))), 1:4)
     return ConvPlan(layout, sequence, weights, NPUArray(header), ReentrantLock())
 end
 
-(plan::ConvPlan)(ops::AbstractVector{ConvOp}) = @lock plan.lock launch!(plan, ops)
+# The images and results of the convolutions `convolutions` of a launch: the first of its
+# arrays, and the first buffers of its design.
+conv_buffers(convolutions::Vector{StageInfo}) = maximum(c -> max(c.arrays[1], c.arrays[3]), convolutions)
 
-function launch!(plan::ConvPlan, ops::AbstractVector{ConvOp})
-    # Each reads what the ones before it store, and stores all of its result.
-    for op in ops
-        check_defined(op.x)
-        check_defined(op.w)
-        foreach(a -> a isa NPUArray && check_defined(a), op.arguments)
-        op.y.undefined = nothing
-    end
-    arrays, _ = conv_arrays(ops)
+design(plan::ConvPlan) = plan.sequence.design
+
+function launch!(plan::ConvPlan, convolutions::Vector{StageInfo}, arrays::Vector{Any}, numbers::Vector{Any})
     weights = plan.weights.data
-    for (s, (op, kernel)) in enumerate(zip(ops, plan.layout.kernels))
-        _bo_sync_from_device(op.w.bo)
-        foreach(a -> a isa NPUArray && _bo_sync_from_device(a.bo), op.arguments)
-        values = Any[a isa NPUArray ? a.data : a for a in op.arguments]
-        pack_conv_weights!(view(weights, :, :, s), op.w.data, values, kernel; flipped = op.flipped)
+    for (s, (c, kernel)) in enumerate(zip(convolutions, plan.layout.kernels))
+        w = arrays[c.arrays[2]]
+        _bo_sync_from_device(w.bo)
+        values = map(stage_arguments(c, arrays, numbers)) do a
+            a isa NPUArray || return a
+            _bo_sync_from_device(a.bo)
+            a.data
+        end
+        pack_conv_weights!(view(weights, :, :, s), w.data, values, kernel; flipped = c.size[3])
     end
     _bo_sync_to_device(plan.weights.bo)
-    run!(plan.sequence, arrays..., plan.weights, plan.header; sync = false)
+    run!(plan.sequence, arrays[1:conv_buffers(convolutions)]..., plan.weights, plan.header; sync = false)
     return nothing
 end

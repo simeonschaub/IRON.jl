@@ -3,11 +3,18 @@
 # toolchain or an NPU: the arrays have no device buffer behind them, and the checks
 # are on expressions, layouts and the generated MLIR.
 
-using IRON: MatMulOp, MatMulStage, MatMul, Epilogue, unevaluated, nargs, fuse, lazy_product,
-    fuse_products, launch_layout, row_layout, column_layout, inner_layout,
-    inner_layouts, is_staged, narrowing, pack_arguments!
+using IRON: Statement, launch_stages, MatMulStage, MatMul, Epilogue, unevaluated, nargs, fuse, lazy_product,
+    fuse_products, row_layout, column_layout, inner_layout,
+    inner_layouts, narrowing, pack_arguments!
 using IRON: QuantizedMatrix, chunk_columns, chunk_rows, chunked, unchunked, stored_size,
     chunk_storage, chunk_values, operand_family, acctype, core_bytes, write_arguments!
+
+# A product as it is queued, and the layouts of a launch of such statements,
+# which read them as the stages of their IR.
+statement(fused, c, a, b, arguments) = Statement(fused, c, MatMul(a, b), collect(Any, arguments))
+launch_layout(statements; kwargs...) = IRON.launch_layout(launch_stages(statements); kwargs...)
+generic_layout(statements) = IRON.generic_layout(launch_stages(statements))
+is_staged(statements) = IRON.is_staged(launch_stages(statements))
 
 import NNlib
 using NNlib: relu
@@ -282,8 +289,8 @@ end
     h1, h2 = host_array(BFloat16, 512, 1024), host_array(BFloat16, 512, 1024)
     logits = host_array(Float32, 10, 1024)
     ops = [
-        MatMulOp(nothing, h1, W1, x, NPUArray[]), MatMulOp(nothing, h2, W2, h1, NPUArray[]),
-        MatMulOp(nothing, logits, W3, h2, NPUArray[]),
+        statement(nothing, h1, W1, x, NPUArray[]), statement(nothing, h2, W2, h1, NPUArray[]),
+        statement(nothing, logits, W3, h2, NPUArray[]),
     ]
     layout, padded = launch_layout(ops)
     @test (layout.m, layout.k, layout.n, layout.rows) == (64, 64, 64, 4)
@@ -294,12 +301,12 @@ end
     @test all(p -> p.a === p.b === p.c === nothing, padded[1:2])
     # A Float32 result among BFloat16 ones takes two elements of a tile each.
     @test padded[3].a == (64, 512) && padded[3].b === nothing && padded[3].c == (32, 1024)
-    @test IRON.launch_key(ops) == IRON.launch_key(copy(ops))
-    @test IRON.launch_key(ops) != IRON.launch_key(ops[[1, 3]])
+    @test IRON.run_key(ops) == IRON.run_key(copy(ops))
+    @test IRON.run_key(ops) != IRON.run_key(ops[[1, 3]])
 
     # Float32 results alone are accumulated in place, in tiles of their own type.
     c = host_array(Float32, 512, 1024)
-    layout, padded = launch_layout([MatMulOp(nothing, c, W2, h1, NPUArray[])])
+    layout, padded = launch_layout([statement(nothing, c, W2, h1, NPUArray[])])
     @test only(layout.stages).tilerows == 64 && only(padded).c === nothing
 
     # Layers of other heights share the launch's tiles: on fewer columns, and in
@@ -307,12 +314,12 @@ end
     narrow, small = host_array(BFloat16, 256, 1024), host_array(BFloat16, 100, 1024)
     Wn, Ws = host_array(BFloat16, 256, 512), host_array(BFloat16, 100, 256)
     layout, padded = launch_layout(
-        [ops[1], MatMulOp(nothing, narrow, Wn, h1, NPUArray[]), MatMulOp(nothing, small, Ws, narrow, NPUArray[])]
+        [ops[1], statement(nothing, narrow, Wn, h1, NPUArray[]), statement(nothing, small, Ws, narrow, NPUArray[])]
     )
     @test [(s.M, s.bands, s.cols, s.tilerows) for s in layout.stages] == [(512, 1, 8, 64), (256, 1, 4, 64), (100, 1, 2, 64)]
     @test all(p -> p.a === p.b === p.c === nothing, padded)
     @test row_layout(256, 16:16:64) == (bands = 1, cols = 8, tilerows = 32)
-    layout, padded = launch_layout([MatMulOp(nothing, host_array(Float32, 300, 1000), host_array(BFloat16, 300, 784), host_array(BFloat16, 784, 1000), NPUArray[])])
+    layout, padded = launch_layout([statement(nothing, host_array(Float32, 300, 1000), host_array(BFloat16, 300, 784), host_array(BFloat16, 784, 1000), NPUArray[])])
     @test (layout.m, layout.n, layout.rows) == (48, 50, 4)
     @test only(layout.stages).M == 300 && only(padded) == (a = nothing, b = nothing, c = nothing, intermediate = nothing, blockrows = 300, mc = 48)
 
@@ -320,19 +327,19 @@ end
     # a padded copy, other numbers of columns, other element types.
     odd = host_array(BFloat16, 33, 1024)
     Wo, Wn = host_array(BFloat16, 33, 512), host_array(BFloat16, 512, 33)
-    @test launch_layout([MatMulOp(nothing, odd, Wo, h1, NPUArray[])])[2][1].c == (48, 1024)
-    @test launch_layout([MatMulOp(nothing, odd, Wo, h1, NPUArray[]), MatMulOp(nothing, h2, Wn, odd, NPUArray[])]) === nothing
-    @test launch_layout([ops[1], MatMulOp(nothing, host_array(Float32, 512, 512), W2, W2, NPUArray[])]) === nothing
+    @test launch_layout([statement(nothing, odd, Wo, h1, NPUArray[])])[2][1].c == (48, 1024)
+    @test launch_layout([statement(nothing, odd, Wo, h1, NPUArray[]), statement(nothing, h2, Wn, odd, NPUArray[])]) === nothing
+    @test launch_layout([ops[1], statement(nothing, host_array(Float32, 512, 512), W2, W2, NPUArray[])]) === nothing
     i8 = host_array(Int8, 64, 64)
-    @test launch_layout([ops[1], MatMulOp(nothing, host_array(Int32, 64, 64), i8, i8, NPUArray[])]) === nothing
-    @test_throws "stored as Float32" launch_layout([MatMulOp(nothing, host_array(Int32, 512, 1024), W2, h1, NPUArray[])])
+    @test launch_layout([ops[1], statement(nothing, host_array(Int32, 64, 64), i8, i8, NPUArray[])]) === nothing
+    @test_throws "stored as Float32" launch_layout([statement(nothing, host_array(Int32, 512, 1024), W2, h1, NPUArray[])])
     square = host_array(BFloat16, 33, 33)
-    @test_throws "both operands" launch_layout([MatMulOp(nothing, host_array(Float32, 33, 33), square, square, NPUArray[])])
+    @test_throws "both operands" launch_layout([statement(nothing, host_array(Float32, 33, 33), square, square, NPUArray[])])
     # A plain `Int8` product has a design with a buffer for each operand; a
     # matrix that is both is one buffer, of a staged design.
     i8, j8 = host_array(Int8, 128, 128), host_array(Int8, 128, 128)
-    @test !is_staged([MatMulOp(nothing, host_array(Int32, 128, 128), i8, j8, NPUArray[])])
-    squared = [MatMulOp(nothing, host_array(Int32, 128, 128), i8, i8, NPUArray[])]
+    @test !is_staged([statement(nothing, host_array(Int32, 128, 128), i8, j8, NPUArray[])])
+    squared = [statement(nothing, host_array(Int32, 128, 128), i8, i8, NPUArray[])]
     @test is_staged(squared)
     layout, padded = launch_layout(squared)
     @test only(layout.stages).a == only(layout.stages).b == 1 && only(layout.stages).c == 2
@@ -539,13 +546,13 @@ end
     out(M) = host_array(Float32, M, 256)
     soft(M) = (
         W = host_array(BFloat16, M, 128); f = fuse(softmax(unevaluated.(MatMul(W, h) .+ host_array(BFloat16, M))).broadcast);
-        MatMulOp(f[1], out(M), W, h, f[3])
+        statement(f[1], out(M), W, h, f[3])
     )
     layout, _ = launch_layout([soft(10)])
     @test (only(layout.stages).bands, only(layout.stages).cols, only(layout.stages).tilerows) == (1, 1, 16)
     layout, _ = launch_layout([soft(100 - 36)])
     @test (only(layout.stages).bands, only(layout.stages).cols, only(layout.stages).tilerows) == (1, 1, 64)
-    hidden = MatMulOp(IRON.identity_epilogue(Float32, 2), host_array(BFloat16, 128, 256), host_array(BFloat16, 128, 128), h, NPUArray[])
+    hidden = statement(IRON.identity_epilogue(Float32, 2), host_array(BFloat16, 128, 256), host_array(BFloat16, 128, 128), h, NPUArray[])
     layout, _ = launch_layout([hidden, soft(32)])
     @test (layout.stages[2].cols, layout.stages[2].tilerows) == (1, 32)
     @test launch_layout([hidden, soft(40)]) === nothing
@@ -581,7 +588,7 @@ end
         W = host_array(BFloat16, M, 128)
         b = N == 1024 ? h : host_array(BFloat16, 128, N)
         f = fuse(expression(unevaluated.(MatMul(W, b) .+ host_array(BFloat16, M))).broadcast)
-        return MatMulOp(f[1], host_array(O, M, N), W, b, f[3])
+        return statement(f[1], host_array(O, M, N), W, b, f[3])
     end
     elements, columns = split_columns(soft(1000).fused)
     @test string(elements) == "Epilogue(+(x, a1))" && nargs(elements) == 1 && !reduces_columns(elements)
@@ -613,7 +620,7 @@ end
     @test only(layout.stages).fused === elements && only(layout.stages).columns.fused === columns
     @test only(padded).c == (1024, 1024) && launch_layout([soft(4096)])[2][1].c === nothing
     # Next to other layers, in their launch.
-    hidden = MatMulOp(IRON.identity_epilogue(Float32, 2), host_array(BFloat16, 128, 1024), host_array(BFloat16, 128, 128), h, NPUArray[])
+    hidden = statement(IRON.identity_epilogue(Float32, 2), host_array(BFloat16, 128, 1024), host_array(BFloat16, 128, 128), h, NPUArray[])
     layout, _ = launch_layout([hidden, soft(1000)])
     @test layout.stages[1].columns === nothing && layout.stages[2].columns.block == 1024
     @test_throws "stored as Float32; this one is a product of BFloat16 stored as BFloat16" launch_layout(
@@ -796,8 +803,9 @@ overlaid_activation(x) = overlaid_helper(x) - x
 
 @testset "plans, tasks and redefinitions" begin
     a, b, c = host_array(BFloat16, 64, 64), host_array(BFloat16, 64, 64), host_array(BFloat16, 64, 64)
-    ops = [MatMulOp(epilogue_of(x -> unevaluated.(BFloat16.(activation.(x)))), c, a, b, NPUArray[])]
-    key() = Base.invokelatest(IRON.launch_key, ops)
+    # What identifies a statement is taken when it is queued.
+    activated = epilogue_of(x -> unevaluated.(BFloat16.(activation.(x))))
+    key() = Base.invokelatest(() -> IRON.run_key([statement(activated, c, a, b, NPUArray[])]))
     first_key = key()
     @test key() == first_key
     # A definition that the function does not use leaves the launch what it was.
@@ -819,23 +827,25 @@ overlaid_activation(x) = overlaid_helper(x) - x
     @test result() === BFloat16
     # So does defining again a method of the cores' own that the function calls.
     @eval Base.Experimental.@overlay IRON.IRONMethodTable overlaid_helper(x::Vec{16, Float32}) = x
-    overlaid = [MatMulOp(epilogue_of(x -> unevaluated.(overlaid_activation.(x))), host_array(Float32, 64, 64), a, b, NPUArray[])]
-    overlaid_key = Base.invokelatest(IRON.launch_key, overlaid)
-    @test Base.invokelatest(IRON.launch_key, overlaid) == overlaid_key
+    overlaid = epilogue_of(x -> unevaluated.(overlaid_activation.(x)))
+    result_array = host_array(Float32, 64, 64)
+    overlaid_key() = Base.invokelatest(() -> IRON.run_key([statement(overlaid, result_array, a, b, NPUArray[])]))
+    first_overlaid = overlaid_key()
+    @test overlaid_key() == first_overlaid
     @eval Base.Experimental.@overlay IRON.IRONMethodTable overlaid_helper(x::Vec{16, Float32}) = x + x
-    @test Base.invokelatest(IRON.launch_key, overlaid) != overlaid_key
+    @test overlaid_key() != first_overlaid
     # A launch that differs in a number the cores take at run time is the same.
     p = MatMul(a, b)
     function scaled(x)
         f, _, args = Base.invokelatest(fuse, Broadcast.broadcasted(*, p, x))
-        return Base.invokelatest(IRON.launch_key, [MatMulOp(f, host_array(Float32, 64, 64), a, b, args)])
+        return Base.invokelatest(IRON.run_key, [statement(f, host_array(Float32, 64, 64), a, b, args)])
     end
     @test scaled(BFloat16(0.5)) == scaled(BFloat16(3)) && scaled(0.5f0) == scaled(3.0f0)
     @test scaled(0.5) != scaled(3.0)
     # Forgetting the plans forgets what was looked up for them.
     @test !isempty(IRON.FUSED_WORLDS)
     IRON.empty_plans!()
-    @test isempty(IRON.FUSED_WORLDS) && isempty(IRON.MATMUL_PLANS)
+    @test isempty(IRON.FUSED_WORLDS) && isempty(IRON.PLANS)
 
     # The products an expression collects are its task's own.
     seen = Threads.Atomic{Int}(0)
@@ -903,8 +913,11 @@ end
 
     # A plain product keeps the design with taller tiles; anything fused, or
     # several products, are stages of one design with one `k` and one result type.
-    op(c, a, b, f = nothing, args = NPUArray[]) = MatMulOp(f, c, a, b, args)
-    quantized(O, M, K, N) = op(host_array(O, M, N), host_array(Int8, M, K), host_array(Int8, K, N), O === Int8 ? fused : nothing)
+    op(c, a, b, f = nothing, args = NPUArray[]) = statement(f, c, a, b, args)
+    quantized(O, M, K, N) = op(
+        host_array(O, M, N), host_array(Int8, M, K), host_array(Int8, K, N),
+        (O === Int8 ? (fused, [host_array(Int32, M)]) : (nothing, NPUArray[]))...,
+    )
     @test !is_staged([quantized(Int32, 512, 512, 1024)])
     @test is_staged([quantized(Int8, 512, 512, 1024)])
     @test inner_layouts(Int8, [784, 512, 512]) == [(k = 16, K = 784), (k = 16, K = 512), (k = 16, K = 512)]
@@ -1004,7 +1017,7 @@ end
         function design(bc, W, O)
             fused, product, arguments = fuse(bc)
             @test product.a === W && product.b === x
-            op = MatMulOp(fused, host_array(O, 10, 256), W, x, arguments)
+            op = statement(fused, host_array(O, 10, 256), W, x, arguments)
             layout, _ = launch_layout([op])
             s = only(layout.stages)
             stage = MatMulStage(;
@@ -1044,12 +1057,12 @@ end
         # the product, which a microfloat per byte in A leaves as it is.
         tall(W) = fuse(NNlib.softmax(IRON.unevaluated.(MatMul(W, x) .+ host_array(BFloat16, 100)); dims = 1).broadcast)
         fused, _, arguments = tall(host_array(E4, 100, 512))
-        layout, padded = launch_layout([MatMulOp(fused, host_array(Float32, 100, 256), host_array(E4, 100, 512), x, arguments)])
+        layout, padded = launch_layout([statement(fused, host_array(Float32, 100, 256), host_array(E4, 100, 512), x, arguments)])
         @test layout.a === E4 && only(layout.stages).columns isa IRON.ColumnPass
         @test only(padded).intermediate !== nothing
         for (W, B) in ((quantized(MX{F6}, 100, 512), x), (host_array(BFloat16, 100, 512), host_array(E4, 512, 256)))
             fused, product, arguments = fuse(NNlib.softmax(IRON.unevaluated.(MatMul(W, B) .+ host_array(BFloat16, 100)); dims = 1).broadcast)
-            @test_throws "its pass uses B's FIFO" launch_layout([MatMulOp(fused, host_array(Float32, 100, 256), W, B, arguments)])
+            @test_throws "its pass uses B's FIFO" launch_layout([statement(fused, host_array(Float32, 100, 256), W, B, arguments)])
         end
     end
 
@@ -1134,29 +1147,29 @@ end
         # whole runs of 32 codes and with K a multiple of 4 bytes.
         x = host_array(BFloat16, 784, 1024)
         c = host_array(Float32, 512, 1024)
-        layout, padded = launch_layout([MatMulOp(nothing, c, host_array(E4, 512, 784), x, NPUArray[])])
+        layout, padded = launch_layout([statement(nothing, c, host_array(E4, 512, 784), x, NPUArray[])])
         @test (layout.m, layout.k, layout.n, layout.rows, layout.a, layout.b) == (64, 64, 64, 4, E4, BFloat16)
         @test only(padded).a === only(padded).b === only(padded).c === nothing
         layout, padded = launch_layout(
-            [MatMulOp(nothing, host_array(Float32, 100, 30), host_array(E4, 100, 70), host_array(BFloat16, 70, 30), NPUArray[])]
+            [statement(nothing, host_array(Float32, 100, 30), host_array(E4, 100, 70), host_array(BFloat16, 70, 30), NPUArray[])]
         )
         @test layout.m == 32 && only(layout.stages).M == 100 && only(layout.stages).K == 72
         @test only(padded).a == (100, 72) && only(padded).b == (72, 30)
         layout, padded = launch_layout(
-            [MatMulOp(nothing, host_array(Float32, 48, 64), host_array(E4, 48, 64), host_array(BFloat16, 64, 64), NPUArray[])]
+            [statement(nothing, host_array(Float32, 48, 64), host_array(E4, 48, 64), host_array(BFloat16, 64, 64), NPUArray[])]
         )
         @test layout.m == 32 && only(layout.stages).tilerows == 32 && only(padded).a === nothing
 
         # Chunks are used as they are stored: bands of 64 rows, one per core, and
         # the other operand and the result padded to them.
         for T in kinds
-            layout, padded = launch_layout([MatMulOp(nothing, c, quantized(T, 512, 784), x, NPUArray[])])
+            layout, padded = launch_layout([statement(nothing, c, quantized(T, 512, 784), x, NPUArray[])])
             @test (layout.m, layout.k, layout.n, layout.a) == (64, 64, 64, T)
             @test only(padded).a === only(padded).b === only(padded).c === nothing
             s = only(layout.stages)
             @test (s.M, s.bands, s.cols, s.tilerows, s.K, s.N) == (512, 1, 8, 64, 784, 1024)
 
-            small = MatMulOp(nothing, host_array(Float32, 100, 30), quantized(T, 100, 70), host_array(BFloat16, 70, 30), NPUArray[])
+            small = statement(nothing, host_array(Float32, 100, 30), quantized(T, 100, 70), host_array(BFloat16, 70, 30), NPUArray[])
             layout, padded = launch_layout([small])
             s = only(layout.stages)
             K = stored_size(T, (100, 70))[2]
@@ -1171,7 +1184,7 @@ end
             )
 
             # As B, its columns are those of the design, in tiles of whole chunks.
-            other = MatMulOp(nothing, host_array(Float32, 30, 70), host_array(BFloat16, 30, 100), quantized(T, 100, 70), NPUArray[])
+            other = statement(nothing, host_array(Float32, 30, 70), host_array(BFloat16, 30, 100), quantized(T, 100, 70), NPUArray[])
             layout, padded = launch_layout([other])
             s = only(layout.stages)
             @test (layout.b, s.K, s.N) == (T, rows, K) && layout.n % chunk_columns(T, 64) == 0
@@ -1180,11 +1193,11 @@ end
         end
         # 9 bands take two passes over the array.
         layout, _ = launch_layout(
-            [MatMulOp(nothing, host_array(Float32, 576, 64), quantized(Packed{F4}, 576, 128), host_array(BFloat16, 128, 64), NPUArray[])]
+            [statement(nothing, host_array(Float32, 576, 64), quantized(Packed{F4}, 576, 128), host_array(BFloat16, 128, 64), NPUArray[])]
         )
         @test (only(layout.stages).bands, only(layout.stages).cols) == (2, 5)
         @test_throws "be a multiple of 64" launch_layout(
-            [MatMulOp(nothing, host_array(Float32, 64, 64), quantized(Packed{F4}, 64, 100), quantized(Packed{F4}, 100, 64), NPUArray[])]
+            [statement(nothing, host_array(Float32, 64, 64), quantized(Packed{F4}, 64, 100), quantized(Packed{F4}, 100, 64), NPUArray[])]
         )
 
         # The layers of an MLP with weights in low precision are one launch: the
@@ -1193,8 +1206,8 @@ end
             weights(M, K) = T === E4 ? host_array(E4, M, K) : quantized(T, M, K)
             h1, h2 = host_array(BFloat16, 512, 1024), host_array(BFloat16, 512, 1024)
             ops = [
-                MatMulOp(nothing, h1, weights(512, 784), x, NPUArray[]), MatMulOp(nothing, h2, weights(512, 512), h1, NPUArray[]),
-                MatMulOp(nothing, host_array(Float32, 10, 1024), weights(10, 512), h2, NPUArray[]),
+                statement(nothing, h1, weights(512, 784), x, NPUArray[]), statement(nothing, h2, weights(512, 512), h1, NPUArray[]),
+                statement(nothing, host_array(Float32, 10, 1024), weights(10, 512), h2, NPUArray[]),
             ]
             layout, padded = launch_layout(ops)
             # Tiles that are decoded as they are, without chunks, are whole runs of
@@ -1202,12 +1215,12 @@ end
             @test [(s.M, s.cols, s.tilerows, s.K, s.out) for s in layout.stages] ==
                 [(512, 8, 64, 784, BFloat16), (512, 8, 64, 512, BFloat16), (64, 1, T === E4 ? 32 : 16, 512, Float32)]
             @test all(p -> p.b === p.c === nothing, padded[1:2]) && padded[3].c == (32, 1024)
-            @test IRON.launch_key(ops) != IRON.launch_key([MatMulOp(nothing, h1, host_array(BFloat16, 512, 784), x, NPUArray[]); ops[2:3]])
+            @test IRON.run_key(ops) != IRON.run_key([statement(nothing, h1, host_array(BFloat16, 512, 784), x, NPUArray[]); ops[2:3]])
         end
         # Weights of different kinds do not share a launch's FIFOs.
         h = host_array(BFloat16, 512, 1024)
         @test launch_layout(
-            [MatMulOp(nothing, h, quantized(MX{E4}, 512, 784), x, NPUArray[]), MatMulOp(nothing, c, host_array(BFloat16, 512, 512), h, NPUArray[])]
+            [statement(nothing, h, quantized(MX{E4}, 512, 784), x, NPUArray[]), statement(nothing, c, host_array(BFloat16, 512, 512), h, NPUArray[])]
         ) === nothing
     end
 
@@ -1298,20 +1311,22 @@ end
     first = host_array(Float32, 33, 33)
     W, x = host_array(BFloat16, 64, 64), host_array(BFloat16, 64, 64)
     second = host_array(Float32, 64, 64)
-    ops = [MatMulOp(nothing, first, square, square, NPUArray[]), MatMulOp(nothing, second, W, x, NPUArray[])]
-    @test_throws "both operands" IRON.run_ops!(ops)
+    ops = [statement(nothing, first, square, square, NPUArray[]), statement(nothing, second, W, x, NPUArray[])]
+    # What a launch of `statements` checks and marks before it runs.
+    define_results!(statements) = IRON.define_results!(launch_stages(statements), Base.first(IRON.run_slots(statements)))
+    @test_throws "both operands" IRON.run_statements!(ops)
     for c in (first, second)
         @test occursin("did not complete", c.undefined)
         @test_throws "no defined contents" Array(c)
         @test_throws "no defined contents" @allowscalar c[1]
         @test_throws "no defined contents" copyto!(zeros(Float32, size(c)), c)
-        @test_throws "no defined contents" IRON.define_results!([MatMulOp(nothing, host_array(Float32, 64, 64), W, c, NPUArray[])])
+        @test_throws "no defined contents" IRON.check_defined(c)
     end
     # A product that stores into such an array before another reads it in the
     # same launch defines it.
     h = host_array(BFloat16, 64, 64)
     h.undefined = "test"
-    IRON.define_results!([MatMulOp(nothing, h, W, x, NPUArray[]), MatMulOp(nothing, host_array(Float32, 64, 64), W, h, NPUArray[])])
+    define_results!([statement(nothing, h, W, x, NPUArray[]), statement(nothing, host_array(Float32, 64, 64), W, h, NPUArray[])])
     @test h.undefined === nothing
     # Under `@fuse`, the products of the expression are run when it ends.
     c = host_array(Float32, 33, 33)
@@ -1333,10 +1348,10 @@ end
         c = host_array(IRON.acctype(T), M, 64)
         fused, product, arguments = fuse(Broadcast.instantiate(Broadcast.broadcasted(+, lazy_product(W, x), bias)))
         @test only(arguments) === bias
-        op = MatMulOp(fused, c, W, x, arguments)
+        op = statement(fused, c, W, x, arguments)
         gathered = IRON.Staged(0, host_array(T, M, k), M, M)
         layout, _ = launch_layout([op])
-        IRON.gather_arguments!(gathered, op, layout, only(layout.stages))
+        IRON.gather_arguments!(gathered, collect(Any, arguments), only(launch_stages([op])), layout, only(layout.stages))
         expected = host_array(T, M, k)
         IRON.gather!(IRON.Staged(0, expected, M, M), 1, E.(1:M))
         @test gathered.padded.data == expected.data
@@ -1355,7 +1370,7 @@ end
     b1, b2, b3 = host_array(Int32, 512), host_array(Int32, 512), host_array(Int32, 512)
     layer(c, W, h, f) = begin
         fused, _, arguments = fuse(Broadcast.instantiate(f(lazy_product(W, h))))
-        MatMulOp(fused, c, W, h, arguments)
+        statement(fused, c, W, h, arguments)
     end
     bc = Broadcast.broadcasted
     ops = [
@@ -1370,19 +1385,33 @@ end
     # What shares a launch is worked out once for a kind of run of ops: the same
     # layers of other arrays are found again, and those connected differently
     # are not.
-    # A shape-generic design has all three in one launch, and they are the
-    # same kind of run whichever the designs are.
-    @test IRON.schedule(ops) == [1:3]
+    # A shape-generic design has all three in one launch.
+    launches(statements) = [launch.statements for launch in last(IRON.schedule(statements))]
+    @test launches(ops) == [1:3]
     IRON.SHAPE_GENERIC[] = false
     kinds = length(IRON.SCHEDULES)
-    @test IRON.schedule(ops) == [1:1, 2:3] && length(IRON.SCHEDULES) == kinds + 1
+    @test launches(ops) == [1:1, 2:3] && length(IRON.SCHEDULES) == kinds + 1
+    # The launches know their arrays among those of the run, and their stages
+    # know theirs among those of the launch.
+    arrays, numbers, (first_launch, second_launch) = IRON.schedule(ops)
+    @test isempty(numbers) && all(splat(===), zip(arrays, (W1, x, b1, b2, b3, h1, W2, h2, W3, y)))
+    @test first_launch.arrays == [1, 2, 6, 3, 4, 5] && second_launch.arrays == [7, 6, 8, 9, 10, 3, 4]
+    @test [(s.arrays, s.arguments) for s in second_launch.stages] == [((1, 2, 3), [6]), ((4, 3, 5), [7])]
     again = [
         layer(host_array(Int8, 512, N), W1, x, p -> bc(shift_round_saturate, Int8, bc(-, bc(+, p, b1, b2), b3), 7)),
         ops[2], ops[3],
     ]
-    @test IRON.schedule(again) == [1:1, 2:3] && length(IRON.SCHEDULES) == kinds + 2
-    again[2] = layer(h2, W2, again[1].c, p -> bc(shift_round_saturate, Int8, bc(+, p, b1), 7))
-    @test IRON.schedule(again) === IRON.schedule(ops) && length(IRON.SCHEDULES) == kinds + 2
+    @test launches(again) == [1:1, 2:3] && length(IRON.SCHEDULES) == kinds + 2
+    again[2] = layer(h2, W2, again[1].dest, p -> bc(shift_round_saturate, Int8, bc(+, p, b1), 7))
+    @test last(IRON.schedule(again)) === last(IRON.schedule(ops)) && length(IRON.SCHEDULES) == kinds + 2
+    # A function's arguments are gathered before the launch, so that one that
+    # an earlier product stores takes the product a launch of its own.
+    v = host_array(Int32, 512, 1)
+    dependent = [
+        statement(nothing, v, W2, host_array(Int8, 512, 1), Any[]),
+        layer(h2, W2, h1, p -> bc(shift_round_saturate, Int8, bc(+, p, v), 7)),
+    ]
+    @test launches(dependent) == [1:1, 2:2]
     IRON.SHAPE_GENERIC[] = true
     @test first(launch_layout(ops[1:1])).k == 56
     @test first(launch_layout(ops[2:3])).k == 64

@@ -105,6 +105,7 @@ include("fuse/regionir.jl")
 include("fuse/dialect.jl")
 include("fuse/epilogue.jl")
 include("fuse/lower.jl")
+include("fuse/launch.jl")
 
 include("linalg/quantized.jl")
 include("linalg/kernels.jl")
@@ -118,7 +119,6 @@ include("nn/design.jl")
 include("nn/plan.jl")
 
 include("fuse/record.jl")
-include("fuse/launch.jl")
 
 function __init__()
     # Kinds are registered in the running session: RegionIR does not keep what a
