@@ -338,7 +338,8 @@ if get(ENV, "IRON_RUN", "0") == "1"
     for batch in (1024, 4096)
         run_case((784, 512, 512, 10), batch)
     end
-    # Sizes that are not whole tiles are padded: these layers run on copies.
+    # Sizes that are not whole tiles are used as they are, but for the 10 rows of
+    # the last layer, which are fewer than a tile.
     run_case((784, 300, 100, 10), 1000)
     run_case((784, 4096, 4096, 10), 1024)
     # A thousand classes: the softmax is a pass of its own over the logits.
