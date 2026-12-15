@@ -545,6 +545,22 @@ vectors with one element per row of the product, such as a bias. A product outsi
 a broadcast, and any product without `@fuse`, is computed on its own; broadcasting
 over `NPUArray`s without a product is an error rather than a loop on the host.
 
+What `@fuse` makes of such an expression is IR:
+[RegionIR](https://github.com/JuliaCompilers/RegionIR.jl) with IRON's `npu`
+dialect (`src/fuse`), in which every broadcast is an `npu.map` whose body calls
+the Julia functions on vectors, and the sums and maxima of columns are
+`npu.reduce_cols`. That function of the product is an `Epilogue`. The layout of a
+launch reads it, and where a core's program applies it, the kernel compiler
+copies in the structured code of each function. Expressions of the same
+structure are the same `Epilogue`, whatever arrays they are of, and share a
+compiled design; `show` prints one as an expression of the product `x` and the
+arguments `a1`, `a2`, ...:
+
+```julia
+julia> IRON.fuse(Broadcast.broadcasted(relu, Broadcast.broadcasted(+, IRON.MatMul(A, B), bias)))[1]
+Epilogue(relu(+(x, a1)))
+```
+
 `@fuse` also collects the products of its expression and runs them as one launch
 of one design, in which each core runs the products one after another as stages of
 its program and a result goes to the next product through its buffer. This matters

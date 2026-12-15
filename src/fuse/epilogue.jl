@@ -84,8 +84,7 @@ pool_window(::Nothing) = 1
 # --- one function per structure -----------------------------------------------------
 
 # The functions of this session by their keys. A key is the structural hash of
-# the function, so that the same expression has the same key in every session,
-# moved on where two different functions share a hash.
+# the function, moved on where two different functions share a hash.
 const EPILOGUES = Dict{UInt, Epilogue}()
 const EPILOGUES_LOCK = ReentrantLock()
 
@@ -349,6 +348,10 @@ function fused_world(f::Epilogue)
 end
 fused_world(::Nothing) = UInt(0)
 
-# What stands for a function in the key of a plan.
+# What a cache of plans keys a stage's function by: `fused_key`, which says what
+# the function is whatever the sizes of its arrays are (the rows of the columns
+# it reduces excepted, which the code depends on), and `fused_world`, which says
+# what code its Julia functions stand for. The sizes and element types of a
+# stage are its own part of a key (see `launch_key` and `conv_key`).
 fused_key(f::Epilogue) = f.key
 fused_key(::Nothing) = nothing
