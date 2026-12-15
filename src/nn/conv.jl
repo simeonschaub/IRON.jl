@@ -172,22 +172,24 @@ itself), the convolution, and the function's arguments: arrays of `1 x 1 x Cout`
 with a `BFloat16` element per output channel, and `BFloat16` numbers.
 """
 function fuse_conv(bc::Broadcast.Broadcasted)
-    find_producer(bc) isa Conv || error("IRON: this broadcast expression has no convolution in it")
-    e, v = record_expression(bc)
-    product = e.lazy
-    fused = epilogue(e, v)
-    fused === nothing && return nothing, product, e.arguments
-    length(poolings(fused)) <= 1 || error(
-        "IRON: a convolution is pooled once in its cores; this expression has \
-        $(length(poolings(fused))) different poolings of it"
-    )
-    k = pool_window(fused)
-    e.shapes[v] == pooled_size(size(product), k) || error(
-        "IRON: this expression has the size $(e.shapes[v]), and the cores compute \
-        functions of a convolution that have its size, pooled or not: \
-        $(pooled_size(size(product), k))"
-    )
-    return fused, product, e.arguments
+    product = find_producer(bc)
+    product isa Conv || error("IRON: this broadcast expression has no convolution in it")
+    fused, arguments = recorded(bc, product) do e, v
+        fused = epilogue(e, v)
+        fused === nothing && return nothing
+        length(poolings(fused)) <= 1 || error(
+            "IRON: a convolution is pooled once in its cores; this expression has \
+            $(length(poolings(fused))) different poolings of it"
+        )
+        k = pool_window(fused)
+        e.shapes[v] == pooled_size(size(product), k) || error(
+            "IRON: this expression has the size $(e.shapes[v]), and the cores compute \
+            functions of a convolution that have its size, pooled or not: \
+            $(pooled_size(size(product), k))"
+        )
+        fused
+    end
+    return fused, product, arguments
 end
 
 function Base.copy(bc::Broadcast.Broadcasted{ConvStyle})

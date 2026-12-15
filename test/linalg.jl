@@ -209,6 +209,17 @@ end
     @test string(fused) == "Epilogue(*(+(x, a1), a2))" && nargs(fused) == 2
     @test arguments[1] === bias && arguments[2] === BFloat16(0.5)
     @test fuse(lazy(*, lazy(+, p, bias), BFloat16(2)))[1] === fused
+    # Such an expression is recorded once: other arrays of these sizes and other
+    # numbers are found by its type. Another size, the same array for two
+    # operands and a number that is compiled in are recorded.
+    kinds = length(IRON.RECORDED)
+    again, _, arguments = fuse(lazy(*, lazy(+, MatMul(host_array(BFloat16, 64, 128), B), other), BFloat16(3)))
+    @test again === fused && arguments[1] === other && arguments[2] === BFloat16(3) && length(IRON.RECORDED) == kinds
+    @test fuse(lazy(*, lazy(+, MatMul(A, host_array(BFloat16, 128, 16)), bias), BFloat16(2)))[1] === fused
+    @test length(IRON.RECORDED) == kinds + 1
+    twice(x, y) = fuse(lazy(+, lazy(+, p, x), y))
+    @test nargs(twice(bias, other)[1]) == 2 && nargs(twice(bias, bias)[1]) == 1 && only(twice(other, other)[3]) === other
+    @test fuse(lazy(*, p, 2.0f0))[1] !== fuse(lazy(*, p, 3.0f0))[1]
     # Numbers of other types are compiled in.
     @test string(fuse(lazy(/, p, 2))[1]) == "Epilogue(/(x, 2))"
     # The product alone is no function at all.
@@ -774,6 +785,7 @@ activation_helper(x) = max(x, zero(x))
 activation(x) = activation_helper(x) + x
 
 overlaid_helper(x) = x
+redefined_result(x) = x + x
 overlaid_activation(x) = overlaid_helper(x) - x
 
 @testset "plans, tasks and redefinitions" begin
@@ -793,6 +805,12 @@ overlaid_activation(x) = overlaid_helper(x) - x
     @eval activation(x) = activation_helper(x) - x
     @test key() != second_key
     @test IRON.fused_world(nothing) == 0
+    # An expression is recorded again after a definition: what its function
+    # returns is part of what is recorded.
+    result() = IRON.result_eltype(Base.invokelatest(epilogue_of, x -> unevaluated.(redefined_result.(x))), Float32)
+    @test result() === Float32
+    @eval redefined_result(x) = IRON.convert_elements(BFloat16, x)
+    @test result() === BFloat16
     # So does defining again a method of the cores' own that the function calls.
     @eval Base.Experimental.@overlay IRON.IRONMethodTable overlaid_helper(x::Vec{16, Float32}) = x
     overlaid = [MatMulOp(epilogue_of(x -> unevaluated.(overlaid_activation.(x))), host_array(Float32, 64, 64), a, b, NPUArray[])]

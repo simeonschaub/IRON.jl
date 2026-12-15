@@ -694,16 +694,18 @@ the function of its elements (or `nothing` if the expression is the product itse
 the product, and the function's vector arguments.
 """
 function fuse(bc::Broadcast.Broadcasted)
-    find_producer(bc) isa MatMul || error("IRON: this broadcast expression has no matrix product in it")
-    e, v = record_expression(bc)
-    product = e.lazy
-    e.shapes[v] == size(product) || error(
-        "IRON: this expression has the size $(e.shapes[v]), and the cores compute \
-        functions of a matrix product that have the size of the product, \
-        $(size(product)). The sums or maxima of its columns are computed there \
-        as part of such a function, as in `x ./ sum(x; dims = 1)`"
-    )
-    return epilogue(e, v), product, e.arguments
+    product = find_producer(bc)
+    product isa MatMul || error("IRON: this broadcast expression has no matrix product in it")
+    fused, arguments = recorded(bc, product) do e, v
+        e.shapes[v] == size(product) || error(
+            "IRON: this expression has the size $(e.shapes[v]), and the cores compute \
+            functions of a matrix product that have the size of the product, \
+            $(size(product)). The sums or maxima of its columns are computed there \
+            as part of such a function, as in `x ./ sum(x; dims = 1)`"
+        )
+        epilogue(e, v)
+    end
+    return fused, product, arguments
 end
 
 function Base.copy(bc::Broadcast.Broadcasted{MatMulStyle})

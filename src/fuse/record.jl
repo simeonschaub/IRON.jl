@@ -233,24 +233,8 @@ body_type(node::BodyArgument, operands::MapOperands) = operands.types[node.index
 body_type(node::BodyLiteral, operands::MapOperands) = node.value isa Type ? Type{node.value} : typeof(node.value)
 body_type(node::BodyCall, operands::MapOperands) = node.type
 
-# What inference gives for calls of the functions of expressions, in the world
-# age `INFERRED_WORLD`: an expression is recorded at every launch, and asks for
-# the same few.
-const INFERRED = Dict{Any, Any}()
-const INFERRED_WORLD = Ref{UInt}(0)
-const INFERRED_LOCK = ReentrantLock()
-
 # The type that `f` returns for arguments of `types`.
-function inferred_type(@nospecialize(f), types::Vector{Any})
-    return @lock INFERRED_LOCK begin
-        world = Base.get_world_counter()
-        if INFERRED_WORLD[] != world
-            empty!(INFERRED)
-            INFERRED_WORLD[] = world
-        end
-        get!(() -> Base.promote_op(f, types...), INFERRED, (f, Tuple(types)))
-    end
-end
+inferred_type(@nospecialize(f), types::Vector{Any}) = Base.promote_op(f, types...)
 
 # The tree `node` with the types of its calls: a function that has no method for
 # the vectors a core calls it with, or no inferable result, cannot be fused.
@@ -427,12 +411,110 @@ function epilogue(e::Expression, v::RegionIR.Value)
     return intern(e.ir, v, e.product, length(e.arguments), size(e.lazy, 1))
 end
 
-# Forget the functions of this session and what was inferred and structured for
+# --- one recording per kind of expression -------------------------------------------
+
+# What tells expressions of one type apart that are recorded as different IR,
+# in the order an expression is recorded in: the sizes of its arrays and which
+# of them are the same array, the numbers that are compiled in, and the lazy
+# objects that occur again. `arguments` are the arguments of its function.
+struct Trace
+    producer::Union{MatMul, Conv}
+    tokens::Vector{Any}
+    arguments::Vector{Any}
+    # The arrays and lazy objects met so far, each of which is recorded once.
+    seen::Vector{Any}
+end
+
+# The position of `x` among the arrays and lazy objects of the trace, and
+# whether this is where it first occurs.
+function seen!(t::Trace, @nospecialize(x))
+    i = findfirst(y -> y === x, t.seen)
+    i === nothing || return i, false
+    push!(t.seen, x)
+    return length(t.seen), true
+end
+
+# Types, and what recording refuses.
+trace!(t::Trace, @nospecialize(x)) = push!(t.tokens, x)
+trace!(t::Trace, x::Base.RefValue) = trace!(t, x[])
+trace!(t::Trace, p::MatMul) = push!(t.tokens, (p.a === t.producer.a && p.b === t.producer.b, size(p)))
+trace!(t::Trace, c::Conv) = push!(t.tokens, (c.x === t.producer.x && c.w === t.producer.w, c.flipped, size(c)))
+
+function trace!(t::Trace, x::Number)
+    if isbits(x) && runtime_arguments(argument_family(t.producer), x) !== nothing
+        push!(t.arguments, x)
+    else
+        push!(t.tokens, x)
+    end
+    return nothing
+end
+
+function trace!(t::Trace, x::NPUArray)
+    i, first = seen!(t, x)
+    first && push!(t.arguments, x)
+    return push!(t.tokens, (i, size(x)))
+end
+
+function trace!(t::Trace, x::Union{Unevaluated, ColumnReduction, Pooled})
+    i, first = seen!(t, x)
+    first || return push!(t.tokens, i)
+    x isa Pooled && push!(t.tokens, x.window)
+    return trace!(t, x isa Unevaluated ? x.broadcast : x.x)
+end
+
+function trace!(t::Trace, bc::Broadcast.Broadcasted)
+    for (i, arg) in enumerate(bc.args)
+        (arg isa Number && is_compiled(bc.f, i)) ? push!(t.tokens, arg) : trace!(t, arg)
+    end
+    return nothing
+end
+
+# The functions of the expressions recorded in the world age `RECORDED_WORLD`,
+# by the type and the tokens of each: an expression is evaluated at every
+# launch, and recorded once.
+const RECORDED = Dict{Any, Union{Nothing, Epilogue}}()
+const RECORDED_WORLD = Ref{UInt}(0)
+const RECORDED_LOCK = ReentrantLock()
+
+"""
+    recorded(finish, x, producer) -> (fused, arguments)
+
+The [`Epilogue`](@ref) of the lazy expression `x` over `producer` (`nothing` if
+`x` is the producer itself) and the arguments of that function. An expression
+is recorded the first time one of its kind is met, where `finish(expression,
+value)` checks what was recorded and gives the function. Its kind is its type,
+which holds the functions and the element types, and what `Trace` adds;
+the numbers the cores take at run time are not part of it. A new method
+anywhere has every expression recorded again, as it may change what one calls.
+"""
+function recorded(finish, x, producer::Union{MatMul, Conv})
+    t = Trace(producer, Any[], Any[], Any[])
+    trace!(t, x)
+    key = (typeof(x), t.tokens)
+    world = Base.get_world_counter()
+    found = @lock RECORDED_LOCK begin
+        if RECORDED_WORLD[] != world
+            empty!(RECORDED)
+            RECORDED_WORLD[] = world
+        end
+        get(RECORDED, key, missing)
+    end
+    found === missing || return found, t.arguments
+    e, v = record_expression(x)
+    fused = finish(e, v)
+    (length(e.arguments) == length(t.arguments) && all(splat(===), zip(e.arguments, t.arguments))) || error(
+        "IRON: the arguments of a fused expression were recorded in another order         than it is traced in; this is a bug in IRON"
+    )
+    @lock RECORDED_LOCK RECORDED_WORLD[] == world && (RECORDED[key] = fused)
+    return fused, t.arguments
+end
+
+# Forget the functions of this session and what was recorded and structured for
 # them. Called with `MATMUL_PLANS_LOCK` held, or where nothing else runs.
 function forget_fused!()
     @lock EPILOGUES_LOCK empty!(EPILOGUES)
     empty!(FUSED_WORLDS)
-    @lock INFERRED_LOCK empty!(INFERRED)
+    @lock RECORDED_LOCK empty!(RECORDED)
     @lock STRUCTURED_LOCK empty!(STRUCTURED)
     return nothing
 end
