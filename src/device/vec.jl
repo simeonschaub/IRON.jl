@@ -113,8 +113,8 @@ Widening bf16 to f32 is the case that matters: it is what makes an f32
 
 A vector of a microfloat type (see [`microfloat_format`](@ref)) converts to
 `BFloat16`, and only to that, by being decoded with integer operations on 16-bit
-lanes. Those compile at 32 lanes only, so the conversion is from a `Vec{32,T}` to
-a `Vec{32,BFloat16}`. Nothing converts to a microfloat.
+lanes. Those are vector instructions at 32 lanes only, so the conversion is from
+a `Vec{32,T}` to a `Vec{32,BFloat16}`. Nothing converts to a microfloat.
 """
 @inline vconvert(::Type{Vec{N, T}}, v::Vec{N, S}) where {N, T, S} =
     convert_lanes(microfloat_format(S), Vec{N, T}, v)

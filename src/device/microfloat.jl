@@ -266,7 +266,7 @@ and selects on 16-bit lanes. The conversion is exact for every code.
     return vreinterpret(Vec{N, Core.BFloat16}, bf16_bits(f, x, Val(0), extended_sign(code_bits(f) - 1)))
 end
 
-# The 16-bit integer operations of the decoder compile for the vector unit at 32
+# The 16-bit integer operations of the decoder are all vector instructions at 32
 # lanes, one 512-bit register, and at no other count.
 const DECODE_LANES = 32
 
