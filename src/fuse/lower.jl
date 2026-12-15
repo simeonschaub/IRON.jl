@@ -155,8 +155,8 @@ end
 
 The code that computes the value `v` of the [`Epilogue`](@ref) `f` for one
 vector of elements. `values` has what is computed already, which the product is
-part of, and gets what this computes; `argument(q)` builds the vector of
-argument `q` that goes with the elements.
+part of, and gets what this computes; `argument(q, X)` builds the vector of
+argument `q`, an input of type `X`, that goes with the elements.
 """
 function value!(b::RegionIR.Builder, f::Epilogue, v::RegionIR.Value, values::Dict{Any, Any}, argument)
     haskey(values, v) && return values[v]
@@ -164,7 +164,7 @@ function value!(b::RegionIR.Builder, f::Epilogue, v::RegionIR.Value, values::Dic
     op = RegionIR.defining_op(ir, v)
     k = RegionIR.kind(ir, op)
     if k == k"npu.input"
-        return values[v] = argument(input_index(ir, v) - 1)
+        return values[v] = argument(input_index(ir, v) - 1, RegionIR.type(ir, v))
     elseif k == k"npu.reduce_cols"
         error("IRON: a function of whole columns is fused into products of BFloat16 matrices only")
     elseif k == k"npu.pool"
@@ -195,6 +195,14 @@ result_value(f::Epilogue) = f.result
 result_value(::Nothing) = :product
 
 # --- a tile of a product ----------------------------------------------------------------
+
+# The `Float32` number that is argument `q` in the tile of arguments `ev`, in
+# every lane: its bits are two elements, the low half first, down all of the
+# column (see `gather!`).
+@inline function float32_argument(ev::Tile{Core.BFloat16}, q::Int)
+    low, high = reinterpret(UInt16, ev[1, q, 1]), reinterpret(UInt16, ev[2, q, 1])
+    return vbroadcast(Vec{16, Float32}, reinterpret(Float32, UInt32(low) + UInt32(high) * 0x00010000))
+end
 
 """
     store_tile!(f, acc, out, ev, Val(R), O, width)
@@ -262,7 +270,8 @@ function column_code!(
     product, result = product_value(f), result_value(f)
     rows = 1:16:R
     chunks = [Dict{Any, Any}() for _ in rows]
-    argument(row) = q -> load!(b, Vec{16, T}, ev, literal(row), literal(q), literal(1))
+    argument(row) = (q, X) -> X === Float32 ? apply!(b, float32_argument, ev, literal(q)) :
+        load!(b, Vec{16, T}, ev, literal(row), literal(q), literal(1))
     load(row) = load!(b, V, acc, literal(row), j, literal(1))
     # What is the same down a column is computed first, from all of the column.
     if reduces_columns(f)
@@ -329,7 +338,7 @@ function strips_code!(
         loop!(b, 1:MB) do b, bi
             loop!(b, 1:2:N) do b, j
                 values = Dict{Any, Any}(f.product => load!(b, V, acc, literal(1), j, bi))
-                argument(q) = call!(b, vreinterpret, V, literal(V), load!(b, Vec{64, Int8}, ev, literal(1), literal(q), bi))
+                argument(q, X) = call!(b, vreinterpret, V, literal(V), load!(b, Vec{64, Int8}, ev, literal(1), literal(q), bi))
                 store!(b, value!(b, f, f.result, values, argument), acc, literal(1), j, bi)
                 nothing
             end
@@ -362,7 +371,7 @@ end
 
 const BLOCK = Vec{16, Float32}
 
-no_argument(q) = error("IRON: a function of columns computed in a pass of its own takes no arguments")
+no_argument(q, X) = error("IRON: a function of columns computed in a pass of its own takes no arguments")
 
 # The row of `work` that reduction `p` of a column is kept in.
 kept_row(p::Int) = 16 * p + 17

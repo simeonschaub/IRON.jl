@@ -71,7 +71,7 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(fused_v
     return emit_code!(kc, block, ops[[3; 4; 6:end]]) do b, wt, column, sums...
         f === nothing && return first(sums)
         loaded = Dict{Int, Any}()
-        argument(q) = get!(loaded, q) do
+        argument(q, X) = get!(loaded, q) do
             load!(b, Vec{16, BFloat16}, wt, literal(1), call!(b, Base.add_int, Int, column, literal(q)))
         end
         values = Dict{Any, Any}()

@@ -181,9 +181,12 @@ if npu_present()
                 @test Array(c) == expected
                 h = quiet(() -> @fuse BFloat16.(relu.(a * b .+ bias)))
                 @test Array(h) == BFloat16.(expected)
-                # A number that the cores take at run time.
-                s = quiet(() -> @fuse 0.5f0 .* (a * b))
-                @test Array(s) ≈ 0.5f0 .* (exact(A) * exact(B))
+                # A number that the cores take at run time: another value is the
+                # same launch.
+                for x in (0.5f0, -1.7f0)
+                    s = quiet(() -> @fuse x .* (a * b))
+                    @test Array(s) ≈ x .* (exact(A) * exact(B))
+                end
             end
             @test generic_plans() == length(MATMUL_PLANS) == 15
             # The softmax of columns that a tile holds.

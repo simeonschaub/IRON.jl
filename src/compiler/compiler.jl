@@ -134,8 +134,10 @@ end
 KernelError(msg::AbstractString) = KernelError(msg, "")
 Base.showerror(io::IO, e::KernelError) = print(io, "IRON: ", e.msg, e.at)
 
-# The first frame identifies the call in the kernel even for inlined code.
+# The first frame identifies the call in the kernel even for inlined code. Code
+# that was not read from a Julia function has no location.
 function source_at(ir::RegionIR.IR, op::RegionIR.Op)
+    ir.ext isa RegionIR.JuliaInfo || return ""
     frames = RegionIR.source_location(ir, op)
     (isempty(frames) || first(frames).line <= 0) && return ""
     return " at $(first(frames).file):$(first(frames).line)"

@@ -838,6 +838,18 @@ end
 gather!(gathered::Staged, q::Integer, x::AbstractVector) =
     copy_blocks!(view(gathered.padded.data, :, q), x, gathered, false)
 
+# A `Float32` number is its bits down all of the column, the low half in the odd
+# rows: a core's tile starts on an odd row, as a transfer starts on a 32-bit
+# word, and the core reads the first two rows of its tile.
+gather!(gathered::Staged, q::Integer, x::Float32) = float32_bits!(view(gathered.padded.data, :, q), x)
+
+function float32_bits!(column::AbstractVector{BFloat16}, x::Float32)
+    bits = reinterpret(UInt32, x)
+    column[1:2:end] .= reinterpret(BFloat16, bits % UInt16)
+    column[2:2:end] .= reinterpret(BFloat16, (bits >> 16) % UInt16)
+    return nothing
+end
+
 # The `Int32` arguments of a function fused into a product of `Int8` matrices
 # travel in a tile of A's, as bytes. A core holds that tile as strips of 8 rows,
 # and applies the function to two columns of a strip of the product at a time: 16
@@ -893,6 +905,10 @@ function gather_arguments!(gathered::Staged, op::MatMulOp, layout::MatMulLayout,
     decoded = is_decoded(layout.a)
     values = decoded ? zeros(operand_type(op), stage.M, length(op.arguments)) : nothing
     for (q, x) in enumerate(op.arguments)
+        if x isa Float32
+            decoded ? float32_bits!(view(values, :, q), x) : gather!(gathered, q, x)
+            continue
+        end
         column = if x isa Number
             fill(x, size(op.c, 1))
         else

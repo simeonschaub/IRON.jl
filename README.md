@@ -541,7 +541,10 @@ with 16-lane `Vec`s, so they must be generic (`max(x, zero(x))`, not a method fo
 `max`, `min`, conversion between `Float32` and `BFloat16`, and for `Float32`
 `*`, `/`, `inv` and `exp`. NNlib's `relu` and `softmax` fuse too: IRON has an
 extension for NNlib, which `using NNlib` loads. Their other operands are numbers and `NPUArray`
-vectors with one element per row of the product, such as a bias. A product outside
+vectors with one element per row of the product, such as a bias. A `BFloat16` or
+`Float32` number in a product of `BFloat16` matrices, and an `Int32` in one of
+`Int8` matrices, is given to the cores at run time, in every lane of a `Vec`: a
+new value runs on the same design. Other numbers are compiled into the design. A product outside
 a broadcast, and any product without `@fuse`, is computed on its own; broadcasting
 over `NPUArray`s without a product is an error rather than a loop on the host.
 

@@ -199,10 +199,16 @@ end
     fused, _, arguments = fuse(lazy(shifted_relu, lazy(+, p, bias, other), bias))
     @test string(fused) == "Epilogue(shifted_relu(+(x, a1, a2), a1))" && nargs(fused) == 2
     @test length(arguments) == 2
-    # A `Float32` is compiled in.
+    # A `Float32` is taken at run time, a number of another type is compiled in.
     fused, _, arguments = fuse(lazy(BFloat16, lazy(min, lazy(relu, p), 6.0f0)))
-    @test string(fused) == "Epilogue(BFloat16(min(relu(x), 6.0f0)))" && nargs(fused) == 0
-    @test isempty(arguments) && IRON.runtime_arguments(BFloat16, 6.0f0) === nothing
+    @test string(fused) == "Epilogue(BFloat16(min(relu(x), a1)))" && nargs(fused) == 1
+    @test only(arguments) === 6.0f0 && IRON.runtime_arguments(BFloat16, 6.0) === nothing
+    @test IRON.runtime_arguments(Int8, 6.0f0) === nothing && IRON.runtime_arguments(IRON.Conv, 6.0f0) === nothing
+    # Its bits take the place of two elements of the column of an argument, the
+    # low half first.
+    column = zeros(BFloat16, 6)
+    IRON.float32_bits!(column, 6.0f0)
+    @test reinterpret(Float32, column) == fill(6.0f0, 3)
     # A number of the type of the vector arguments is taken at run time: a new
     # value is the same function.
     fused, _, arguments = fuse(lazy(*, lazy(+, p, bias), BFloat16(0.5)))
@@ -219,7 +225,7 @@ end
     @test length(IRON.RECORDED) == kinds + 1
     twice(x, y) = fuse(lazy(+, lazy(+, p, x), y))
     @test nargs(twice(bias, other)[1]) == 2 && nargs(twice(bias, bias)[1]) == 1 && only(twice(other, other)[3]) === other
-    @test fuse(lazy(*, p, 2.0f0))[1] !== fuse(lazy(*, p, 3.0f0))[1]
+    @test fuse(lazy(/, p, 2))[1] !== fuse(lazy(/, p, 3))[1]
     # Numbers of other types are compiled in.
     @test string(fuse(lazy(/, p, 2))[1]) == "Epilogue(/(x, 2))"
     # The product alone is no function at all.
@@ -240,7 +246,7 @@ end
     @test_throws "`sin` cannot be fused" fuse(lazy(sin, p))
     @test_throws "`log` cannot be fused" fuse(lazy(log, p))
     # Float32 lanes have a product and a quotient, made of BFloat16 multiplies.
-    @test string(fuse(lazy(*, p, 2.0f0))[1]) == "Epilogue(*(x, 2.0f0))"
+    @test string(fuse(lazy(*, p, 2.0f0))[1]) == "Epilogue(*(x, a1))"
     @test string(fuse(lazy(/, p, bias))[1]) == "Epilogue(/(x, a1))"
     # Without a product there is nothing to fuse into, and no loop on the host.
     @test_throws "only fused into a matrix product" relu.(bias)
@@ -824,8 +830,8 @@ overlaid_activation(x) = overlaid_helper(x) - x
         f, _, args = Base.invokelatest(fuse, Broadcast.broadcasted(*, p, x))
         return Base.invokelatest(IRON.launch_key, [MatMulOp(f, host_array(Float32, 64, 64), a, b, args)])
     end
-    @test scaled(BFloat16(0.5)) == scaled(BFloat16(3))
-    @test scaled(0.5f0) != scaled(3.0f0)
+    @test scaled(BFloat16(0.5)) == scaled(BFloat16(3)) && scaled(0.5f0) == scaled(3.0f0)
+    @test scaled(0.5) != scaled(3.0)
     # Forgetting the plans forgets what was looked up for them.
     @test !isempty(IRON.FUSED_WORLDS)
     IRON.empty_plans!()

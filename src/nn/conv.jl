@@ -160,8 +160,10 @@ Broadcast.BroadcastStyle(::ConvStyle, ::NPUArrayStyle{N}) where {N} = ConvStyle(
 unevaluated_value(bc::Broadcast.Broadcasted{ConvStyle}) = Unevaluated(bc)
 
 # A convolution takes the numbers of a function fused into it that are `BFloat16`
-# at run time, as it does its arguments.
-argument_family(::Conv) = BFloat16
+# at run time, as it does its arguments (see `runtime_arguments`).
+argument_family(::Conv) = Conv
+argument_eltype(::Type{Conv}) = BFloat16
+runtime_arguments(::Type{Conv}, x::BFloat16) = Any[x]
 
 """
     fuse_conv(bc::Broadcasted) -> (fused, conv, arguments)

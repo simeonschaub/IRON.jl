@@ -665,18 +665,18 @@ along_channels(x::AbstractArray) =
 """
     runtime_arguments(T, x) -> Union{Vector, Nothing}
 
-The values of the vector arguments that carry the number `x` of a function fused
-into a product of matrices of `T`, each the same in every row, or `nothing` if
-`x` is compiled into the design. A number of the element type of the arguments
-(see [`argument_eltype`](@ref)) is one argument. Other numbers are compiled in,
-and so is the shift of [`shift_round_saturate`](@ref): a new value of one of
-those compiles a new design. A `Float32` is compiled in, as the cores would have
-to take it as three `BFloat16` arguments and rebuild it, at the cost of code and
-stack in every core; a softmax of a product scaled by one no longer fits a core
-that way.
+The arguments that carry the number `x` of a function fused into a product of
+matrices of `T` (or into a convolution, for `T = Conv`) to the cores at run
+time, or `nothing` if `x` is compiled into the design. A number of the element
+type of the vector arguments (see [`argument_eltype`](@ref)) is one argument,
+and so is a `Float32` in a product of `BFloat16` matrices, whose bits take the
+place of two elements. The function is called with a [`Vec`](@ref) of such a
+number in every lane. Other numbers are compiled in, and so is the shift of
+[`shift_round_saturate`](@ref): a new value of one of those compiles a new
+design.
 """
 runtime_arguments(::Type, x::Number) = nothing
-runtime_arguments(::Type{BFloat16}, x::BFloat16) = Any[x]
+runtime_arguments(::Type{BFloat16}, x::Union{BFloat16, Float32}) = Any[x]
 runtime_arguments(::Type{Int8}, x::Int32) = Any[x]
 
 # The `T` of `runtime_arguments` for the product a function is fused into.

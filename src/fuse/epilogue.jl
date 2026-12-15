@@ -15,8 +15,9 @@ subject to the same restrictions as a kernel. They are called with
 [`Vec`](@ref)s: 16 lanes of the product's accumulation type for the product, and
 16 of the operands' element type for an argument (`Int32` where the operands are
 `Int8`). An argument that is a vector has an element per row of the product; one
-that is a number of that type is taken at run time (see
-[`runtime_arguments`](@ref)), and other numbers are compiled in.
+that is a number of that type, or a `Float32` in a product of `BFloat16`
+matrices, is taken at run time (see [`runtime_arguments`](@ref)), and other
+numbers are compiled in.
 
 The sums and maxima of the columns of the product (`npu.reduce_cols`) can be
 part of the function, which is how a softmax is fused: the core that holds a
