@@ -461,6 +461,31 @@ end
 function matmul_plan(products::Vector{StageInfo}, layout::MatMulLayout, padded; generic::Bool)
     T = operand_type(first(products))
     TA, TB = layout.a, layout.b
+    stages = layout.stages
+    # Whatever `aiecc` says of a design that does not fit a core, the stack is
+    # what the functions fused into the launch need more of.
+    function compiling(build)
+        workdir = mktempdir()
+        return try
+            build(workdir)
+        catch
+            short = stack_shortfall(joinpath(workdir, "aiecc.log"))
+            short === nothing && rethrow()
+            error(
+                "IRON: the cores need $(short.needed) bytes of stack for the functions \
+                fused into this launch, and its tiles of $(layout.m) x $(layout.k) of $TA, \
+                $(layout.k) x $(layout.n) of $TB and $(layout.m) x $(layout.n) leave \
+                $(short.given) of a core's $CORE_MEMORY bytes"
+            )
+        end
+    end
+    # The design comes before the launch's buffers, which a launch whose design
+    # does not fit the cores has no use for. The headers are the buffer after
+    # all others.
+    cols = generic_cols(stages)
+    header = buffers(layout) + 1
+    shared = generic ? generic_design(layout; cols, header, compiling) : nothing
+    generic && shared === nothing && return nothing
     uses = [product.arrays for product in products]
     # The launch's buffers: the arrays used directly keep their positions, and
     # every stand-in takes the place of its array or is added at the end.
@@ -494,30 +519,7 @@ function matmul_plan(products::Vector{StageInfo}, layout::MatMulLayout, padded; 
         end
         p.intermediate === nothing || push!(intermediates, NPUArray{stage.out}(undef, p.intermediate))
     end
-    stages = layout.stages
-    # Whatever `aiecc` says of a design that does not fit a core, the stack is
-    # what the functions fused into the launch need more of.
-    function compiling(build)
-        workdir = mktempdir()
-        return try
-            build(workdir)
-        catch
-            short = stack_shortfall(joinpath(workdir, "aiecc.log"))
-            short === nothing && rethrow()
-            error(
-                "IRON: the cores need $(short.needed) bytes of stack for the functions \
-                fused into this launch, and its tiles of $(layout.m) x $(layout.k) of $TA, \
-                $(layout.k) x $(layout.n) of $TB and $(layout.m) x $(layout.n) leave \
-                $(short.given) of a core's $CORE_MEMORY bytes"
-            )
-        end
-    end
     if generic
-        # The headers are the buffer after all others.
-        cols = generic_cols(stages)
-        header = buffers(layout) + 1
-        shared = generic_design(layout; cols, header, compiling)
-        shared === nothing && return nothing
         sequence = instructions(shared.compiled, generic_program(layout; cols, header, shared.shims))
         return MatMulPlan(
             layout, sequence, inputs, intermediates, arguments, outputs,
