@@ -26,7 +26,8 @@ function precompile_workload()
         return generate_sequence(generic_program(layout; cols, header))
     end
     W, x, b = array(BFloat16, 16, 100), array(BFloat16, 100, 20), array(BFloat16, 16)
-    design([Statement(nothing, array(Float32, 16, 20), MatMul(W, x), Any[])])
+    plain = Statement(nothing, array(Float32, 16, 20), MatMul(W, x), Any[])
+    design([plain])
     logits = lazy(workload_bias, MatMul(W, x), b)
     fused, _, arguments = fuse(Broadcast.instantiate(lazy(BFloat16, lazy(workload_activation, logits))))
     h = array(BFloat16, 16, 20)
@@ -37,7 +38,8 @@ function precompile_workload()
     head = Statement(fused, array(Float32, 16, 20), MatMul(W, x), arguments)
     design([layer])
     design([head])
-    # A run of two launches.
+    # The launches of each, and of a run of two.
+    foreach(statement -> schedule([statement]), (plain, layer, head))
     schedule([layer, Statement(nothing, array(Float32, 16, 20), MatMul(array(BFloat16, 16, 16), h), Any[])])
     empty!(SCHEDULES)
     # What was recorded is of the session that precompiled.

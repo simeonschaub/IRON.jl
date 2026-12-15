@@ -490,7 +490,7 @@ end
 # What identifies a run: the kind of every statement, and with `slots` how the
 # arrays connect them. Called with `PLANS_LOCK` held.
 run_key(statements::Vector{Statement}, slots = last(run_slots(statements))) =
-    [(s.kind, slot) for (s, slot) in zip(statements, slots)]
+    Tuple{Any, eltype(slots)}[(s.kind, slot) for (s, slot) in zip(statements, slots)]
 
 # The stages of the run of `statements` taken as one launch, as its layout
 # reads them.
@@ -511,19 +511,24 @@ the arrays connect them, not the arrays themselves.
 """
 function schedule(statements::Vector{Statement})
     arrays, numbers, slots = run_slots(statements)
+    key = (SHAPE_GENERIC[], run_key(statements, slots))
     launches = lock(PLANS_LOCK) do
-        get!(SCHEDULES, (SHAPE_GENERIC[], run_key(statements, slots))) do
-            ir, launches = run_ir(statements)
-            done = 0
-            map(launches) do launch
-                members = stages(ir, RegionIR.region(ir, launch, :body))
-                first = done + 1
-                done += length(members)
-                Launch(first:done, localize([stage_info(ir, s) for s in members])..., Ref{Any}())
-            end
-        end
+        found = get(SCHEDULES, key, nothing)
+        found === nothing ? (SCHEDULES[key] = launches_of(statements)) : found
     end
     return arrays, numbers, launches
+end
+
+# The launches of the run of `statements`, from its IR.
+function launches_of(statements::Vector{Statement})
+    ir, launches = run_ir(statements)
+    done = 0
+    return map(launches) do launch
+        members = stages(ir, RegionIR.region(ir, launch, :body))
+        first = done + 1
+        done += length(members)
+        Launch(first:done, localize([stage_info(ir, s) for s in members])..., Ref{Any}())
+    end
 end
 
 # The plan of `launch`, which is compiled the first time one of its kind is
@@ -531,9 +536,10 @@ end
 function plan!(launch::Launch)
     return lock(PLANS_LOCK) do
         isassigned(launch.plan) && return launch.plan[]
-        launch.plan[] = get!(PLANS, (SHAPE_GENERIC[], map(stage_kind, launch.stages))) do
-            make_plan(Val(first(launch.stages).producer), launch.stages)
-        end
+        key = (SHAPE_GENERIC[], Any[stage_kind(s) for s in launch.stages])
+        plan = get(PLANS, key, nothing)
+        plan === nothing && (plan = PLANS[key] = make_plan(Val(first(launch.stages).producer), launch.stages))
+        launch.plan[] = plan
     end
 end
 
