@@ -211,6 +211,31 @@ end
     @test_throws "forwards" access_pattern(A -> view(A, 8:-1:1, :), (8, 6))
     @test_throws "must return" access_pattern(A -> 1, (8, 6))
 
+    # A view that is strided by how it is built has its strides without an
+    # element looked at; the strides are those between its elements.
+    strides_of(f, dims) = IRON.structural_strides(f(LinearIndices(dims)))
+    @test strides_of(identity, (8, 6, 2)) == [1, 8, 48]
+    @test strides_of(A -> view(A, 3:2:7, 2, :), (8, 6, 2)) == [2, 48]
+    @test strides_of(A -> PermutedDimsArray(view(A, 3:6, :), (2, 1)), (8, 6)) == [8, 1]
+    # Reshapes: a dimension split in two, two contiguous ones merged, rows that
+    # are not contiguous split, and a dimension that would run over a gap.
+    @test strides_of(A -> reshape(A, 4, 2, 6), (8, 6)) == [1, 4, 8]
+    @test strides_of(A -> reshape(view(A, :, 3:4), 16), (8, 6)) == [1]
+    @test strides_of(A -> reshape(view(A, 3:6, :), 2, 2, 3, 2), (8, 6)) == [1, 2, 8, 24]
+    @test strides_of(A -> reshape(view(A, 3:6, :), 8, 3), (8, 6)) === nothing
+    @test strides_of(A -> reshape(view(A, 3:6, :), 2, 4, 3), (8, 6)) === nothing
+    @test strides_of(A -> reshape(view(A, 1:1, :), 3, 2), (8, 6)) == [8, 24]
+    @test strides_of(A -> view(A, [1, 2, 3], :), (8, 6)) === nothing
+    @test strides_of(A -> A[1:3, :], (8, 6)) === nothing
+    # Arrays that are not known to be strided are compared element by element.
+    @test access_pattern(A -> A[1:3, :], (8, 6)) == access_pattern(A -> view(A, 1:3, :), (8, 6))
+    @test access_pattern(A -> reshape(view(A, 3:6, :), 2, 2, 3, 2), (8, 6)) == AccessPattern(2, [(6, 8), (4, 1)])
+    @test_throws "strided view" access_pattern(A -> reshape(view(A, 3:6, :), 8, 3), (8, 6))
+    # So the pattern of a buffer of any size takes no time to find: this view
+    # has 2^39 elements.
+    big = access_pattern(A -> PermutedDimsArray(reshape(view(A, 1:(2^19), :), 2^9, 2^10, 2^20), (1, 3, 2)), (2^20, 2^20))
+    @test big == AccessPattern(0, [(2^10, 2^9), (2^20, 2^20), (2^9, 1)])
+
     # What a DMA can execute: outermost first, in elements, empty when contiguous.
     @test isempty(hardware_dims(access_pattern(identity, (8, 6)), Int8, SHIM_DMA; what = "x"))
     rows = access_pattern(A -> view(A, 5:8, :), (8, 6))

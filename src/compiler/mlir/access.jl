@@ -46,8 +46,69 @@ function positions(p::AccessPattern)
     return out
 end
 
-# Function barrier: `view` has whatever wrapper type the user's function built.
+# The strides of `view` if how it is built makes it strided, whatever its sizes:
+# the indices of the buffer, ranges of a strided array along each dimension, its
+# dimensions permuted, or a reshape that keeps it strided. `nothing` for any
+# other array. A dimension of extent one has no stride that means anything.
+structural_strides(view::LinearIndices) = Int[prod(size(view)[1:(d - 1)]; init = 1) for d in 1:ndims(view)]
+function structural_strides(view::SubArray)
+    inner = structural_strides(parent(view))
+    (inner === nothing || length(inner) != length(view.indices)) && return nothing
+    strides = Int[]
+    for (index, stride) in zip(view.indices, inner)
+        index isa Integer && continue
+        index isa AbstractRange{<:Integer} || return nothing
+        push!(strides, step(index) * stride)
+    end
+    return strides
+end
+function structural_strides(view::PermutedDimsArray{T, N, perm}) where {T, N, perm}
+    inner = structural_strides(parent(view))
+    return inner === nothing ? nothing : inner[collect(perm)]
+end
+function structural_strides(view::Base.ReshapedArray)
+    inner = structural_strides(parent(view))
+    inner === nothing && return nothing
+    # The parent's dimensions in runs that are contiguous in the buffer: the
+    # elements before the run in the parent's order, those in it, and its stride.
+    runs = Tuple{Int, Int, Int}[]
+    before = 1
+    for (extent, stride) in zip(size(parent(view)), inner)
+        extent == 1 && continue
+        if !isempty(runs) && stride == runs[end][2] * runs[end][3]
+            runs[end] = (runs[end][1], runs[end][2] * extent, runs[end][3])
+        else
+            push!(runs, (before, extent, stride))
+        end
+        before *= extent
+    end
+    # A dimension of the reshape is strided if it stays within one run.
+    strides = Int[]
+    weight = 1
+    for extent in size(view)
+        if extent == 1
+            push!(strides, 0)
+            continue
+        end
+        found = findlast(run -> run[1] <= weight, runs)
+        found === nothing && return nothing
+        start, length, stride = runs[found]
+        (weight % start == 0 && weight * extent <= start * length) || return nothing
+        push!(strides, weight ÷ start * stride)
+        weight *= extent
+    end
+    return strides
+end
+structural_strides(::AbstractArray) = nothing
+
+# Whether the element of `view` at every index `I` is `origin` plus the sum of
+# `(I[d] - 1) * strides[d]`. A view that is strided by how it is built is not
+# looked through; any other array is compared element by element, as many as
+# the buffer has. Function barrier: `view` has whatever wrapper type the user's
+# function built.
 function is_affine(view::AbstractArray, origin::Int, strides::NTuple{N, Int}) where {N}
+    known = structural_strides(view)
+    known !== nothing && all(d -> size(view, d) == 1 || known[d] == strides[d], 1:N) && return true
     for I in CartesianIndices(view)
         expected = origin
         for d in 1:N
