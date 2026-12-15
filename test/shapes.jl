@@ -4,9 +4,42 @@
 # NPU; the one that compares instructions with a full build runs aiecc.
 
 using IRON: MatMulStage, GenericLayout, generic_headers, write_header!, generic_columns,
-    splice_sequence, generate_sequence, generic_stage, generic_program, generic_class,
-    GenericClass, is_generic, MatMulOp, Descriptors, issue!, ready!, retire!, shim_columns,
+    splice_sequence, generate_sequence, generic_layout, generic_cols, generic_width,
+    matmul_program, MatMulOp, Descriptors, issue!, ready!, retire!, shim_columns,
     AccessPattern, positions
+
+# A plain product on a shape-generic design with tiles of `m` rows and `n` columns
+# on `rows x cols` cores: its stage, and its program, in which the headers are
+# the buffer after A, B and the result.
+struct GenericClass
+    m::Int
+    n::Int
+    rows::Int
+    cols::Int
+end
+function generic_stage(M, K, N, class::GenericClass)
+    blocks = cld(M, class.m)
+    bands = cld(blocks, class.cols)
+    return MatMulStage(;
+        M, bands, cols = cld(blocks, bands), tilerows = class.m, K, N, out = Float32,
+        a = 1, b = 2, c = 3,
+    )
+end
+generic_program(stage, class::GenericClass; shims = nothing, canonical = false) = matmul_program(
+    BFloat16, [stage]; class.m, k = 64, class.n, class.rows,
+    generic = GenericLayout(; class.cols, header = 4, shims, canonical),
+)
+
+# Arrays without a device buffer, and the launch of one plain product of them.
+host_array(T, dims...) = NPUArray{T, length(dims)}(nothing, zeros(T, dims...))
+plain(M, K, N; out = host_array(Float32, M, N)) =
+    [MatMulOp(nothing, out, host_array(BFloat16, M, K), host_array(BFloat16, K, N), [])]
+is_generic(ops) = generic_layout(ops) !== nothing
+function generic_class(ops)
+    layout, _ = generic_layout(ops)
+    return GenericClass(layout.m, layout.n, layout.rows, generic_cols(layout.stages))
+end
+generic_class(M::Integer, N::Integer) = generic_class(plain(M, 64, N))
 
 # The values of a header column as the cores read them (see `IRON.header_value`).
 read_header(column, i) = Int(reinterpret(UInt16, column[i]))
@@ -212,14 +245,12 @@ end
     end
 
     @testset "which products and designs" begin
-        a(M, N) = NPUArray{BFloat16, 2}(nothing, zeros(BFloat16, M, N))
-        c(M, N) = NPUArray{Float32, 2}(nothing, zeros(Float32, M, N))
-        op(M, K, N; out = c(M, N)) = [MatMulOp(nothing, out, a(M, K), a(K, N), [])]
+        op = plain
         @test is_generic(op(64, 64, 64)) && is_generic(op(1000, 130, 70)) && is_generic(op(16, 64, 17))
-        # Columns of A and B start on 32-bit words, and each operand is a tile.
-        @test !is_generic(op(65, 64, 64)) && !is_generic(op(64, 63, 64))
-        @test !is_generic(op(14, 64, 64)) && !is_generic(op(64, 62, 64)) && !is_generic(op(64, 64, 15))
-        @test !is_generic(op(64, 64, 64; out = NPUArray{BFloat16, 2}(nothing, zeros(BFloat16, 64, 64))))
+        # At least 16 columns, of BFloat16 stored as such.
+        @test !is_generic(op(64, 64, 15))
+        ints = [MatMulOp(nothing, host_array(Int32, 64, 64), host_array(Int8, 64, 64), host_array(Int8, 64, 64), [])]
+        @test !is_generic(ints)
         # A band of A is resent at most 256 times.
         @test is_generic(op(64, 64, 65_536)) && !is_generic(op(64, 64, 65_537))
         try
@@ -228,24 +259,150 @@ end
         finally
             IRON.SHAPE_GENERIC[] = true
         end
+        # Matrices that the cores cannot use where they are have stand-ins, as in
+        # a design made for the sizes: odd rows or K, and fewer than a tile.
+        direct(ops) = all(p -> p.a === p.b === p.c === nothing, generic_layout(ops)[2])
+        @test direct(op(64, 64, 64)) && direct(op(130, 700, 300)) && direct(op(16, 64, 17))
+        for sizes in ((65, 64, 64), (64, 63, 64), (14, 64, 64), (64, 62, 64))
+            @test is_generic(op(sizes...)) && !direct(op(sizes...))
+        end
+        @test generic_layout(op(65, 64, 64))[2][1].b === nothing
+        @test generic_layout(op(64, 63, 33))[2][1] == (
+            a = (64, 64), b = (64, 33), c = nothing, intermediate = nothing, blockrows = 64, mc = 16,
+        )
         # The widest tiles of which the columns have four; blocks of rows as a
         # design made for the size has them, on the columns of the array that
         # one pass takes, in powers of two.
+        @test generic_width.((16, 31, 32, 255, 256, 10_000)) == (4, 4, 8, 32, 64, 64)
+        @test_throws "at least 16 columns" generic_width(15)
         @test generic_class(16, 16) == GenericClass(16, 4, 4, 1)
         @test generic_class(130, 64) == GenericClass(32, 16, 4, 8)
         @test generic_class(256, 100) == GenericClass(32, 16, 4, 8)
         @test generic_class(4096, 255) == GenericClass(64, 32, 4, 8)
         @test generic_class(64, 10_000) == GenericClass(16, 64, 4, 4)
         @test generic_class(1100, 256) == GenericClass(48, 64, 4, 8)
-        @test_throws "at least 16 rows and 16 columns" generic_class(8, 64)
+        @test generic_class(8, 64) == GenericClass(16, 16, 4, 1)
         for M in 16:2:1200
             class = generic_class(M, 256)
             specific = IRON.row_layout(M, 16:16:64)
-            s = generic_stage(M, 64, 256, class)
-            # No more rows for the busiest core than in a design for the size.
+            s = only(generic_layout(op(M, 64, 256))[1].stages)
+            # The layout is that of the helper above, with no more rows for the
+            # busiest core than in a design for the size.
+            @test s == generic_stage(M, 64, 256, class)
             @test s.bands * class.m <= specific.bands * specific.tilerows
             @test class.m <= M && s.cols <= class.cols
         end
+    end
+
+    @testset "the design does not depend on the sizes" begin
+        # The program a design is compiled from has the cores of the products and
+        # one transfer on every FIFO of the host's, whatever the sizes are.
+        class = GenericClass(32, 16, 4, 4)
+        canonical(M, K, N) = generic_program(generic_stage(M, K, N, class), class; canonical = true)
+        p = canonical(128, 64, 64)
+        @test length(p.argtypes) == 4
+        @test length(IRON.transfers(p.runtime)) == 4 + 4 + 4
+        @test Set(t.endpoint.fifo.name for t in IRON.transfers(p.runtime)) ==
+            Set(["a_in$c" for c in 1:4]) ∪ Set(["b_in$r" for r in 1:4]) ∪ Set(["c_out$c" for c in 1:4])
+        mlir = generate_mlir(p)
+        @test mlir == generate_mlir(canonical(1000, 700, 333))
+        @test mlir == generate_mlir(canonical(34, 66, 4096))
+        # A product's own program has the same cores: its sequence is all that
+        # differs, which is what `instructions` needs.
+        cores(text) = text[1:(findfirst("aie.runtime_sequence", text).start - 1)]
+        own = generate_mlir(generic_program(generic_stage(128, 64, 64, class), class))
+        @test cores(own) == cores(mlir) && own != mlir
+    end
+
+    @testset "fused launches" begin
+        relu(x) = max(x, zero(x))
+        function fused_op(M, K, N; out = Float32)
+            a, b = host_array(BFloat16, M, K), host_array(BFloat16, K, N)
+            bias = host_array(BFloat16, M)
+            bc = Base.broadcasted(relu, Base.broadcasted(+, IRON.MatMul(a, b), bias))
+            out === BFloat16 && (bc = Base.broadcasted(BFloat16, bc))
+            fused, product, arguments = IRON.fuse(Base.Broadcast.instantiate(bc))
+            return MatMulOp(fused, host_array(out, M, N), product.a, product.b, arguments)
+        end
+        kind(ops) = begin
+            layout, _ = generic_layout(ops)
+            cols = generic_cols(layout.stages)
+            IRON.generic_kind(ops, layout; cols, header = 5)
+        end
+        # A function, its vector arguments and what the result is stored as are
+        # the kind of a launch; its sizes are not, as far as the tiles are the
+        # same.
+        @test is_generic([fused_op(512, 784, 1024)]) && is_generic([fused_op(512, 784, 1024; out = BFloat16)])
+        @test kind([fused_op(512, 784, 1024)]) == kind([fused_op(1024, 100, 777)])
+        @test kind([fused_op(512, 784, 1024)]) != kind([fused_op(512, 784, 1024; out = BFloat16)])
+        @test kind([fused_op(512, 784, 1024)]) != kind([fused_op(512, 784, 100)])
+        # The program of a fused launch: the arguments go ahead of every block
+        # of rows, each time it is sent, after the header the first time.
+        ops = [fused_op(130, 700, 300)]
+        layout, padded = generic_layout(ops)
+        @test (layout.m, layout.n, only(layout.stages).cols) == (32, 64, 5)
+        stage = only(layout.stages)
+        stage = MatMulStage(;
+            stage.M, stage.bands, stage.cols, stage.tilerows, stage.K, stage.N, stage.fused, stage.out,
+            a = 1, b = 2, c = 3, arguments = 4,
+        )
+        launch = IRON.MatMulLayout(layout.m, layout.k, layout.n, layout.rows, [stage], BFloat16, BFloat16)
+        p = IRON.generic_program(launch; cols = 8, header = 5)
+        @test length(p.argtypes) == 5
+        first_a = [t for t in IRON.transfers(p.runtime) if t.endpoint.fifo.name == "a_in1"]
+        @test [first.(t.parts) for t in first_a] == [[5, 4, 1, 1], [4, 1, 1]]
+        @test [t.repeat for t in first_a] == [1, 1]
+        idle = only(t for t in IRON.transfers(p.runtime) if t.endpoint.fifo.name == "a_in8")
+        @test first.(idle.parts) == [5]
+        canonical = IRON.generic_program(launch; cols = 8, header = 5, canonical = true)
+        @test length(canonical.argtypes) == 5
+        # The launch leaves three columns of the array without a result, which
+        # only a sequence on its own may; the design is made from the other.
+        @test_throws "has no consumer" generate_mlir(p)
+        @test count("aie.core", generate_mlir(canonical)) >= 32
+
+        # A function of columns that do not fit a tile has a pass of its own,
+        # which the shape-generic designs do not have.
+        function softmax_op(M, K, N)
+            a, b = host_array(BFloat16, M, K), host_array(BFloat16, K, N)
+            x = IRON.column_softmax(IRON.unevaluated.(IRON.MatMul(a, b) .+ host_array(BFloat16, M)))
+            fused, product, arguments = IRON.fuse(x.broadcast)
+            return MatMulOp(fused, host_array(Float32, M, N), product.a, product.b, collect(Any, arguments))
+        end
+        @test is_generic([softmax_op(10, 128, 256)]) && is_generic([softmax_op(64, 128, 100)])
+        @test !is_generic([softmax_op(100, 128, 256)])
+        @test IRON.launch_layout([softmax_op(100, 128, 256)]) !== nothing
+        # The softmax of 10 rows is one tile on one column of the array, whatever
+        # the batch, in a design of its own kind: the rows are in the function.
+        @test kind([softmax_op(10, 128, 256)]) == kind([softmax_op(10, 300, 1000)])
+        @test kind([softmax_op(10, 128, 256)]) != kind([softmax_op(12, 128, 256)])
+        @test generic_class([softmax_op(10, 128, 256)]) == GenericClass(16, 64, 4, 1)
+
+        # A network is one launch on one design: each layer reads what the one
+        # before it stored, and the headers hold the sizes of each.
+        function network(d0, d1, d2, N)
+            x, h1, h2 = host_array(BFloat16, d0, N), host_array(BFloat16, d1, N), host_array(BFloat16, d2, N)
+            function layer(out, W, x)
+                bc = Base.broadcasted(BFloat16, Base.broadcasted(relu, Base.broadcasted(+, IRON.MatMul(W, x), host_array(BFloat16, size(W, 1)))))
+                fused, product, arguments = IRON.fuse(Base.Broadcast.instantiate(bc))
+                return MatMulOp(fused, out, product.a, product.b, collect(Any, arguments))
+            end
+            return [layer(h1, host_array(BFloat16, d1, d0), x), layer(h2, host_array(BFloat16, d2, d1), h1)]
+        end
+        ops = network(784, 512, 256, 1000)
+        layout, padded = generic_layout(ops)
+        @test all(p -> p.a === p.b === p.c === nothing, padded)
+        @test (layout.m, layout.k, layout.n, layout.rows) == (64, 64, 64, 4)
+        @test [(s.bands, s.cols, s.tilerows, s.M, s.K, s.N) for s in layout.stages] ==
+            [(1, 8, 64, 512, 784, 1000), (1, 4, 64, 256, 512, 1000)]
+        @test [(s.a, s.b, s.c) for s in layout.stages] == [(1, 2, 3), (4, 3, 5)]
+        headers = generic_headers(layout.stages; layout.k, layout.n, layout.rows, cols = 8)
+        @test size(headers) == (7, 16)
+        @test headers[:, 1] == [1, 4, 62, 64, 12, 49, 1] && headers[:, 8] == headers[:, 1]
+        @test headers[:, 9] == [1, 4, 62, 64, 8, 1, 1] && headers[:, 13] == [1, 4, 62, 64, 8, 1, 0]
+        # Which columns of the array a layer uses is not in the design either.
+        @test kind(ops) == kind(network(100, 512, 256, 300)) == kind(network(784, 512, 512, 1000))
+        @test kind(ops) != kind(network(784, 512, 256, 100))
     end
 
     @testset "buffer descriptors of a shim tile" begin

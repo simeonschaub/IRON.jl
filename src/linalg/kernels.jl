@@ -365,7 +365,7 @@ function stage_code(::Type{CoreStage{Active, Tiles, Full, K0, R, F, O}}, inplace
                 accumulate!(a, b, da, db, tile, Val($R), Val(1))
             end
             $last
-            store_tile!($f, tile, $(inplace ? :tile : :(acquire!(c))), ev, Val($R), $O)
+            store_tile!($f, tile, $(inplace ? :tile : :(acquire!(c))), ev, Val($R), $O, nothing)
             release!(c)
         end
     end
@@ -394,8 +394,8 @@ the stage on A's FIFO is a header (see [`write_header!`](@ref)) with the values
 
 Each value is at most 65535.
 
-The core uses the first `R` rows of its tiles, applies `F()` and stores the result
-with element type `O`, as with a `CoreStage`. So every core of the design runs the
+The core uses the first `R` rows of its tiles, applies `F()` to the columns it
+computes and stores the result with element type `O`, as with a `CoreStage`. So every core of the design runs the
 same program, whatever the sizes of the product.
 """
 struct GenericStage{R, F, O} end
@@ -461,7 +461,7 @@ function stage_code(::Type{GenericStage{R, F, O}}, inplace::Bool) where {R, F, O
                 if k0 > 1
                     accumulate!(a, b, da, db, tile, Val($R), k0, width)
                 end
-                store_tile!($f, tile, $(inplace ? :tile : :(acquire!(c))), ev, Val($R), $O)
+                store_tile!($f, tile, $(inplace ? :tile : :(acquire!(c))), ev, Val($R), $O, width)
                 release!(c)
             end
         end

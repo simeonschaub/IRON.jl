@@ -175,7 +175,7 @@ function staged_core(
 end
 
 """
-    GenericLayout(; cols, header, shims=nothing)
+    GenericLayout(; cols, header, shims=nothing, canonical=false)
 
 What makes a staged design (see [`matmul_program`](@ref)) shape-generic: its cores
 read the sizes of each product at run time, from a header that the host sends
@@ -193,6 +193,15 @@ design, by the FIFO's name, as the placed design has them (see
 it otherwise would where the buffer descriptors of a shim tile would run out
 (see [`Descriptors`](@ref)). Without, it leaves that to `aiecc` to reject.
 
+With `canonical`, the program is the one the design is compiled from: its cores
+are those of the products, which depend on their kinds and not on their sizes,
+and its runtime sequence is not that of the products but one transfer of one
+object on every FIFO between the host and the design, from the first three of
+as many host buffers as the products have, `header` in all. That sequence does
+not compute anything and is not run. It makes the design the same whatever the
+sizes are, so that the design kept on disk serves all of them, and every other
+sequence is given to [`instructions`](@ref).
+
 The products of such a design need not be whole tiles along any dimension:
 
 - Blocks of rows and the last tile along `K` overlap the ones before, as in
@@ -208,6 +217,7 @@ Base.@kwdef struct GenericLayout
     cols::Int
     header::Int
     shims::Union{Nothing, Dict{String, Int}} = nothing
+    canonical::Bool = false
 end
 
 """
@@ -444,6 +454,22 @@ function matmul_program(
     # one more tile. A block of the result takes `mc` rows of its buffer. Rows and
     # columns of A and B are counted in what their buffers hold: `m` rows of A are
     # `ma` of its buffer and `k` columns are `ka`, and likewise for B.
+    if generic !== nothing && generic.canonical
+        generic.header >= 3 || error("IRON: a design's products have at least three buffers")
+        for c in 1:cols
+            fill!(rt, producer(a_in[c]), 1; wait = true)
+            drain!(rt, consumer(c_out[c]), 3; wait = true)
+        end
+        for r in 1:rows
+            fill!(rt, producer(b_in[r]), 2; wait = true)
+        end
+        return Program(
+            npu2, rt, Type[
+                tiletype(a_in[1]), tiletype(b_in[1]), tiletype(c_out[1]),
+                fill(tiletype(a_in[1]), generic.header - 3)...,
+            ],
+        )
+    end
     held = Dict{Int, Type}()
     buffer!(i, tile) = get!(held, i, tile) === tile || error(
         "IRON: buffer $i of the design is used as a $(held[i]) and as a $tile"
@@ -467,6 +493,7 @@ function matmul_program(
             generic_sequence!(
                 rt, descriptors, s, generic, index;
                 a_in, b_in, c_out, T, TA, TB, OC, m, k, n, rows, cols, window,
+                final = index == length(stages),
             )
             continue
         end
@@ -572,7 +599,8 @@ end
 # --- shape-generic designs --------------------------------------------------------
 
 # What a shape-generic design takes: products of BFloat16 operands stored as such,
-# without a pass over the columns of the result.
+# without a pass over the columns of the result, with or without a function fused
+# in.
 function check_generic(::Type{T}, stages, g::GenericLayout; a, b, m, k, n, rows) where {T}
     (T === BFloat16 && a === T && b === T) || error(
         "IRON: a shape-generic design multiplies BFloat16 matrices stored as such; \
@@ -769,9 +797,10 @@ end
 # The host's transfers for product `index` of a shape-generic design, `s`: as for
 # any staged design, with a header ahead of the first block of rows of every
 # column of the array, and the columns laid out as `generic_columns` says.
+# `final` says that it is the last product of the launch.
 function generic_sequence!(
         rt::Runtime, d::Descriptors, s::MatMulStage, generic::GenericLayout, index::Integer;
-        a_in, b_in, c_out, T, TA, TB, OC, m, k, n, rows, cols, window,
+        a_in, b_in, c_out, T, TA, TB, OC, m, k, n, rows, cols, window, final::Bool = true,
     )
     ca, cb = chunk_columns(TA, m), chunk_columns(TB, k)
     ma, kb = chunk_rows(TA, m), chunk_rows(TB, k)
@@ -786,8 +815,10 @@ function generic_sequence!(
     tail_b = (s.K - k + 1):s.K
     header(c) = generic.header => (H -> view(H, :, ((index - 1) * cols + c - 1) * ka .+ (1:ka)))
     # The cores of a column that the product does not use only read its header.
+    # The sequence waits for such a transfer only if another product follows,
+    # whose transfers take the same buffer descriptors.
     idle = [
-        issue!(d, rt, producer(a_in[c]), [header(c)]; wait = false) for c in (s.cols + 1):cols
+        issue!(d, rt, producer(a_in[c]), [header(c)]; wait = !final) for c in (s.cols + 1):cols
     ]
     ready!(d, idle)
     # The tiles of the sets before the last, `before` of them, are written to the

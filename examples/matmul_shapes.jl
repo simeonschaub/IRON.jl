@@ -1,9 +1,10 @@
 # Matrix products of many sizes on a few designs: `*` of `BFloat16` `NPUArray`s
-# runs on a shape-generic design (see `IRON.generic_plan`), one of a few classes by
-# size (`IRON.generic_class`), each compiled once. The cores read the sizes of each
+# runs on a shape-generic design (see `IRON.generic_layout`), one of a few by the
+# tiles a size takes, each compiled once. The cores read the sizes of each
 # product at run time, and a new size only needs the instructions of its runtime
-# sequence, which take a fraction of a second to make. The first product of a
-# class also compiles its design. Sizes that are not whole tiles are used as they are, with no padded copy.
+# sequence, which take a fraction of a second to make. The first product on a
+# design also compiles it. Sizes that are not whole tiles are used as they are,
+# with no padded copy.
 #
 # This example multiplies matrices of random sizes, checks each product against the
 # host and reports how long the first product of each size took, and how long a
