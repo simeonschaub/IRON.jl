@@ -180,7 +180,10 @@ read_operand!(kc, block, o) = lookup!(kc, block, julia_operand(kc.ir, o))
 # itself, which does not reach the element types `mlir_eltype` adds (FP8 among
 # them), so the attribute is built against an explicit type instead. MLIR rounds
 # the double to the target format.
-function float_or_int_attr(ctx::IR.Context, v)
+# Inferred for a number of any type: for a float of some type, the call of
+# `mlir_eltype` would be resolved to the methods there are, and the extensions
+# add theirs.
+Base.@nospecializeinfer function float_or_int_attr(ctx::IR.Context, @nospecialize(v))
     type = mlir_type(ctx, typeof(v))
     v isa AbstractFloat || return IR.Attribute(v, type)
     return IR.Attribute(API.mlirFloatAttrDoubleGet(ctx, type, Float64(v)))

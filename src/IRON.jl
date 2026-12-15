@@ -62,6 +62,13 @@ which `using NNlib` loads.
 """
 module IRON
 
+# The code that plans and emits a design works on values whose types are known
+# only when it runs (tiles, FIFOs, stages). Where a call there has several
+# methods to choose from, it is left to dispatch: inferring it for each of up to
+# three methods is a seventh of the package's precompiled code, and ties that
+# code to every method another package adds.
+Base.Experimental.@max_methods 1
+
 using MLIR: IR, API
 using MLIR.Dialects: arith, scf, memref, vector
 import RegionIR
