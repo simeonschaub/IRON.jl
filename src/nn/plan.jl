@@ -44,13 +44,7 @@ function fused_conv!(y::NPUArray, fused, c::Conv, arguments)
         "IRON: the destination of a convolution cannot be one of its operands"
     )
     fused === nothing && eltype(y) !== Float32 && (fused = identity_epilogue(Float32, 4))
-    op = ConvOp(fused, y, c.x, c.w, c.flipped, collect(Any, arguments))
-    queue = pending()
-    if queue === nothing
-        run_ops!([op])
-    else
-        push!(queue, op)
-    end
+    enqueue!(ConvOp(fused, y, c.x, c.w, c.flipped, collect(Any, arguments)))
     return y
 end
 
@@ -195,13 +189,7 @@ end
 # each op the positions of its images and result among them.
 function conv_arrays(ops::AbstractVector{ConvOp})
     arrays = NPUArray[]
-    function position(x)
-        i = findfirst(y -> y === x, arrays)
-        i === nothing || return i
-        push!(arrays, x)
-        return length(arrays)
-    end
-    uses = [(position(op.x), position(op.y)) for op in ops]
+    uses = [(position!(arrays, op.x), position!(arrays, op.y)) for op in ops]
     return arrays, uses
 end
 

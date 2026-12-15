@@ -6,9 +6,6 @@
 input_type(x::NPUArray{T, N}) where {T, N} = Arr{T, N}
 input_type(x::Number) = typeof(x)
 
-is_input(ir::RegionIR.IR, v) =
-    v isa RegionIR.Value && (op = RegionIR.defining_op(ir, v); op !== nothing && RegionIR.kind(ir, op) == k"npu.input")
-
 # The index of the `npu.input` value `v`.
 input_index(ir::RegionIR.IR, v::RegionIR.Value) = RegionIR.attributes(ir, RegionIR.defining_op(ir, v)).index
 

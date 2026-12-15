@@ -30,7 +30,6 @@ The type of an array value of the `npu` dialect: `N` dimensions of elements of
 struct Arr{T, N} end
 
 array_eltype(::Type{Arr{T, N}}) where {T, N} = T
-array_ndims(::Type{Arr{T, N}}) where {T, N} = N
 
 # The lanes of the vectors a core applies a fused function to.
 const MAP_LANES = 16

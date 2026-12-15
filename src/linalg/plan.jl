@@ -176,17 +176,20 @@ struct MatMulPlan
     lock::ReentrantLock
 end
 
+# The position of `x` among the distinct `arrays`, which it is added to if it is
+# not one of them.
+function position!(arrays::Vector, x)
+    i = findfirst(y -> y === x, arrays)
+    i === nothing || return i
+    push!(arrays, x)
+    return length(arrays)
+end
+
 # The distinct operands and results of `ops` in order of first appearance, and for
 # each op the positions of its A, B and C among them.
 function launch_arrays(ops::AbstractVector{MatMulOp})
     arrays = NPUArray[]
-    function position(x)
-        i = findfirst(y -> y === x, arrays)
-        i === nothing || return i
-        push!(arrays, x)
-        return length(arrays)
-    end
-    uses = [(position(storage(op.a)), position(storage(op.b)), position(op.c)) for op in ops]
+    uses = [(position!(arrays, storage(op.a)), position!(arrays, storage(op.b)), position!(arrays, op.c)) for op in ops]
     return arrays, uses
 end
 
@@ -452,13 +455,7 @@ end
 # held.
 function launch_key(ops::AbstractVector)
     arrays = Any[]
-    function position(x)
-        i = findfirst(y -> y === x, arrays)
-        i === nothing || return i
-        push!(arrays, x)
-        return length(arrays)
-    end
-    return [(op_kind(op), map(position, op_arrays(op))) for op in ops]
+    return [(op_kind(op), map(x -> position!(arrays, x), op_arrays(op))) for op in ops]
 end
 
 op_kind(op::MatMulOp) =
@@ -1032,6 +1029,14 @@ function schedule(ops::AbstractVector)
     end
 end
 
+# Run `op` with the other ops of the `@fuse` expression being evaluated, or now
+# if there is none.
+function enqueue!(op)
+    queue = pending()
+    queue === nothing ? run_ops!([op]) : push!(queue, op)
+    return nothing
+end
+
 # Run the products and convolutions `ops` in order, as the launches of their
 # `schedule`. If one fails, what the ops from its launch on were to store is
 # marked undefined.
@@ -1111,13 +1116,7 @@ function fused_matmul!(c::NPUArray, fused, p::MatMul{S, T}, arguments) where {S,
             Int32 values from it, which `shift_round_saturate` can then narrow"
         )
     end
-    op = MatMulOp(fused, c, p.a, p.b, collect(Any, arguments))
-    queue = pending()
-    if queue === nothing
-        run_ops!([op])
-    else
-        push!(queue, op)
-    end
+    enqueue!(MatMulOp(fused, c, p.a, p.b, collect(Any, arguments)))
     return c
 end
 
