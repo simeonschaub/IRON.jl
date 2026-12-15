@@ -165,9 +165,10 @@ end
 Measured on an NPU2 with `examples/matmul_vectorized.jl`, `BFloat16 -> Float32`
 **passes**: a pure-Julia matmul running on the AIE vector unit, through the same
 `aievec.mac_elem` the C++ kernels reach via `aie::mmul`. That is the one
-combination the MAC is built out of. `Int16 -> Int32` stops in peano (`unable to
-legalize <16 x s32> G_MUL` -- the MAC widens i16 internally, so there is no i32
-vector multiply for an aievec op to sit on).
+combination the MAC is built out of. `Int16 -> Int32` passes as well, but not
+through the MAC: the MAC widens i16 internally, so there is no i32 vector
+multiply for an aievec op to sit on, and the core compiler multiplies the 32-bit
+lanes one at a time.
 
 Two rules shape the kernel, and both fail loudly rather than silently:
 
@@ -190,8 +191,7 @@ operands are bf16 and the accumulator is f32, and `Vec{N,Float32}(av)` is the
 the `lhs` and `rhs` operands", so each must be an `arith.extf`/`extsi` over a
 vector. Broadcasting `a[i,k]` straight into the accumulator's type widens the
 scalar and then splats it, leaving the multiply in a type no hardware multiplier
-has -- for i16 that is `arith.muli : vector<16xi32>`, which reaches peano
-unclaimed.
+has. For floats that fails to compile, as above.
 
 `Vec` is IRON's own rather than `SIMD.Vec`, whose element type must come from a
 fixed list that `BFloat16` is not on -- and bf16 is not incidental here but the

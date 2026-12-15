@@ -1415,9 +1415,7 @@ end
         @test occursin(r"arith\.muli .*: vector<16xi32>", int_ir)
         @test occursin(r"arith\.addi .*: vector<16xi32>", int_ir)
 
-        # i16 -> i32 widens as vectors. Widening the scalar before the broadcast
-        # would leave an i32 multiply, which no pattern matches and peano rejects
-        # with "unable to legalize <16 x s32> G_MUL".
+        # i16 -> i32 widens as vectors, not the scalar before the broadcast.
         I16 = Tile{Int16, Tuple{16, 16}}
         I32 = Tile{Int32, Tuple{16, 16}}
         mixed = lower(matmul_vec!, Tuple{I16, I16, I32})
