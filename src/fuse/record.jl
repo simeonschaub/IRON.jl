@@ -1,0 +1,350 @@
+# Recording: the lazy objects of an expression (`MatMul`, `Conv`, `Unevaluated`,
+# `ColumnReduction`, `Pooled` and Julia's `Broadcasted`) as the operations of the
+# `npu` dialect that compute it from its matrix product or convolution.
+
+# The type of the value that reads `x`.
+input_type(x::NPUArray{T, N}) where {T, N} = Arr{T, N}
+input_type(x::QuantizedMatrix) = is_grouped(eltype(x)) ? Chunked{eltype(x)} : Arr{eltype(x), 2}
+input_type(x::Number) = typeof(x)
+
+is_input(ir::RegionIR.IR, v) =
+    v isa RegionIR.Value && (op = RegionIR.defining_op(ir, v); op !== nothing && RegionIR.kind(ir, op) == k"npu.input")
+
+# The index of the `npu.input` value `v`.
+input_index(ir::RegionIR.IR, v::RegionIR.Value) = RegionIR.attributes(ir, RegionIR.defining_op(ir, v)).index
+
+"""
+    Expression
+
+One expression over a matrix product or a convolution as it is recorded: the IR
+of the function that the expression is of its product, whose `npu.input` 1 is
+the product and whose other inputs are the vectors and run-time numbers the
+expression takes, and what the IR does not say: those arrays and numbers
+themselves, and the sizes of the array values.
+"""
+struct Expression
+    ir::RegionIR.IR
+    builder::RegionIR.Builder
+    # The `MatMul` or `Conv` of the expression, and its value.
+    lazy::Union{MatMul, Conv}
+    product::RegionIR.Value
+    # The size of every array value.
+    shapes::Dict{RegionIR.Value, Dims}
+    # The values of the lazy objects recorded already, each recorded once.
+    memo::IdDict{Any, RegionIR.Value}
+    # The vectors and run-time numbers the expression takes, in the order it
+    # first uses them: argument `q` is input `q + 1`.
+    arguments::Vector{Any}
+    argument_values::Vector{RegionIR.Value}
+end
+
+function Expression(lazy::Union{MatMul, Conv})
+    ir = RegionIR.IR(Any[Nothing])
+    RegionIR.setlayer!(ir, NPUTypes())
+    builder = RegionIR.Builder(ir)
+    product = RegionIR.value!(
+        builder, k"npu.input"; type = Arr{eltype(lazy), ndims(lazy)}, attributes = (; index = 1),
+    )
+    return Expression(
+        ir, builder, lazy, product, Dict{RegionIR.Value, Dims}(product => size(lazy)),
+        IdDict{Any, RegionIR.Value}(), Any[], RegionIR.Value[],
+    )
+end
+
+# The value of argument `x` of the expression: a vector along the rows of a
+# product, an array along the channels of a convolution, or a number the cores
+# take at run time.
+function argument!(e::Expression, @nospecialize(x))
+    push!(e.arguments, x)
+    v = RegionIR.value!(
+        e.builder, k"npu.input"; type = input_type(x), attributes = (; index = length(e.arguments) + 1),
+    )
+    x isa Number || (e.shapes[v] = size(x))
+    push!(e.argument_values, v)
+    return v
+end
+
+eltype_of(e::Expression, v::RegionIR.Value) = array_eltype(RegionIR.type(e.ir, v))
+
+# How the value `v` of an expression is broadcast with its product.
+function broadcast_kind(ir::RegionIR.IR, v::RegionIR.Value)
+    op = RegionIR.defining_op(ir, v)
+    k = RegionIR.kind(ir, op)
+    k == k"npu.reduce_cols" && return :col
+    k == k"npu.map" || return :elem
+    bcast = RegionIR.attributes(ir, op).bcast
+    (:elem in bcast || (:row in bcast && :col in bcast) || :channel in bcast) && return :elem
+    return :col in bcast ? :col : :row
+end
+
+function record_value!(e::Expression, p::MatMul)
+    (e.lazy isa MatMul && e.lazy.a === p.a && e.lazy.b === p.b) || error(
+        "IRON: an elementwise function can be fused into one matrix product, and \
+        this expression has two; compute one of them outside the expression"
+    )
+    return e.product
+end
+
+function record_value!(e::Expression, c::Conv)
+    (e.lazy isa Conv && e.lazy.x === c.x && e.lazy.w === c.w && e.lazy.flipped == c.flipped) || error(
+        "IRON: an elementwise function can be fused into one convolution, and this \
+        expression has two; compute one of them outside the expression"
+    )
+    return e.product
+end
+
+record_value!(e::Expression, x::Unevaluated) = get!(() -> record_value!(e, x.broadcast), e.memo, x)
+
+function record_value!(e::Expression, r::ColumnReduction)
+    return get!(e.memo, r) do
+        x = record_value!(e, r.x)
+        V = lanes(eltype_of(e, x))
+        V === lanes(Float32) || error(
+            "IRON: `$(r.op)` over the columns of a fused expression takes Float32 \
+            values, which a product of BFloat16 matrices has; here they are $V"
+        )
+        v = RegionIR.value!(
+            e.builder, k"npu.reduce_cols", x; type = Arr{Float32, 2}, attributes = (; op = r.op),
+        )
+        e.shapes[v] = (1, e.shapes[x][2])
+        v
+    end
+end
+
+function record_value!(e::Expression, p::Pooled)
+    return get!(e.memo, p) do
+        x = record_value!(e, p.x)
+        V = lanes(eltype_of(e, x))
+        V === lanes(Float32) || error(
+            "IRON: `maxpool` in a fused expression takes Float32 values, which a \
+            convolution of BFloat16 arrays has; here they are $V. Convert around \
+            the pooling: `BFloat16.(maxpool(...))`"
+        )
+        v = RegionIR.value!(
+            e.builder, k"npu.pool", x; type = Arr{Float32, 4}, attributes = (; window = p.window),
+        )
+        e.shapes[v] = pooled_size(e.shapes[x], p.window)
+        v
+    end
+end
+
+# The operands of a map that is being recorded, how each is broadcast, and what
+# its body takes for each.
+struct MapOperands
+    values::Vector{RegionIR.Value}
+    bcast::Vector{Symbol}
+    types::Vector{Type}
+end
+MapOperands() = MapOperands(RegionIR.Value[], Symbol[], Type[])
+
+function body_argument!(operands::MapOperands, v::RegionIR.Value, how::Symbol, @nospecialize(T))
+    i = findfirst(==(v), operands.values)
+    if i === nothing
+        push!(operands.values, v)
+        push!(operands.bcast, how)
+        push!(operands.types, lanes(T))
+        i = length(operands.values)
+    end
+    return BodyArgument(i)
+end
+
+function body_leaf!(e::Expression, operands::MapOperands, x::Union{MatMul, Conv, Unevaluated, ColumnReduction, Pooled})
+    v = record_value!(e, x)
+    return body_argument!(operands, v, broadcast_kind(e.ir, v), eltype_of(e, v))
+end
+
+function body_leaf!(e::Expression, operands::MapOperands, x::NPUArray)
+    (ndims(x) == 1 || (ndims(x) == 2 && size(x, 2) == 1) || along_channels(x)) || error(
+        "IRON: the arrays broadcast with a matrix product are vectors along its rows \
+        (one element per row, such as a bias), and those broadcast with a \
+        convolution have an element per channel, as 1 x 1 x channels; got an \
+        array of size $(size(x))"
+    )
+    check_argument(e.lazy, x)
+    q = findfirst(y -> y === x, e.arguments)
+    v = q === nothing ? argument!(e, x) : e.argument_values[q]
+    return body_argument!(operands, v, e.lazy isa Conv ? :channel : :row, argument_eltype(argument_family(e.lazy)))
+end
+
+function check_argument(p::MatMul, x::NPUArray)
+    M = size(p, 1)
+    T = operand_family(eltype(p.a))
+    E = argument_eltype(T)
+    (length(x) == M && eltype(x) === E) || error(
+        "IRON: a vector broadcast with this product of $T matrices needs $M \
+        elements of $E, one per row of the product; got $(length(x)) of \
+        $(eltype(x))"
+    )
+    return nothing
+end
+
+function check_argument(c::Conv, x::NPUArray)
+    channels = size(c, 3)
+    (eltype(x) === BFloat16 && (size(x) == (1, 1, channels) || size(x) == (1, 1, channels, 1))) || error(
+        "IRON: an array broadcast with this convolution needs a BFloat16 element \
+        per output channel, as an array of 1 x 1 x $channels; got one of \
+        $(eltype(x)) of size $(size(x))"
+    )
+    return nothing
+end
+
+body_leaf!(e::Expression, operands::MapOperands, x::Type) = BodyLiteral(x)
+
+function body_leaf!(e::Expression, operands::MapOperands, x::Number)
+    isbits(x) || error("IRON: cannot fuse the number $x of type $(typeof(x))")
+    values = runtime_arguments(argument_family(e.lazy), x)
+    values === nothing && return BodyLiteral(x)
+    v = argument!(e, only(values))
+    return body_argument!(operands, v, :scalar, typeof(x))
+end
+
+body_leaf!(e::Expression, operands::MapOperands, x::Base.RefValue) = body_leaf!(e, operands, x[])
+body_leaf!(e::Expression, operands::MapOperands, x) = error(
+    "IRON: cannot fuse a $(typeof(x)) into a matrix product; its operands are the \
+    product, NPUArray vectors along its rows, and numbers"
+)
+
+function body_leaf!(e::Expression, operands::MapOperands, bc::Broadcast.Broadcasted)
+    f = bc.f
+    args = Any[
+        (arg isa Number && is_compiled(f, i)) ? BodyLiteral(arg) : body_leaf!(e, operands, arg)
+            for (i, arg) in enumerate(bc.args)
+    ]
+    f === identity && length(args) == 1 && return only(args)
+    (f isa Type || Base.issingletontype(typeof(f))) || error(
+        "IRON: $f captures values, which a core program cannot receive; broadcast a \
+        named function, and pass what it needs as arguments"
+    )
+    # The types are those of the finished tree: see `typed_body`.
+    return BodyCall(f, args, Any)
+end
+
+# What a core has for the node `node` of a map's body.
+body_type(node::BodyArgument, operands::MapOperands) = operands.types[node.index]
+body_type(node::BodyLiteral, operands::MapOperands) = node.value isa Type ? Type{node.value} : typeof(node.value)
+body_type(node::BodyCall, operands::MapOperands) = node.type
+
+# The tree `node` with the types of its calls: a function that has no method for
+# the vectors a core calls it with, or no inferable result, cannot be fused.
+typed_body(node, operands::MapOperands) = node
+function typed_body(node::BodyCall, operands::MapOperands)
+    args = Any[typed_body(arg, operands) for arg in node.args]
+    types = Any[body_type(arg, operands) for arg in args]
+    f = node.f
+    T = if f isa Type
+        length(args) == 1 || error("IRON: cannot fuse the conversion $f of $(length(args)) values")
+        Base.promote_op(convert_elements, Type{f}, types...)
+    else
+        Base.promote_op(f, types...)
+    end
+    (isconcretetype(T) && T <: Union{Vec{MAP_LANES}, Number}) || error(
+        "IRON: `$f` cannot be fused into a matrix product: a core calls it with \
+        vectors, here ($(join(types, ", "))), for which it " *
+            (T === Union{} ? "has no method or always throws" : "returns a $T") *
+            ". Fused functions are generic Julia functions made of what a `Vec` \
+        supports: `+`, `-`, `max`, `min`, conversions between Float32 and BFloat16, \
+        and `*`, `/`, `inv` and `exp` of Float32"
+    )
+    # A conversion is a call like any other in the body.
+    f isa Type && return BodyCall(convert_elements, Any[BodyLiteral(f), args...], T)
+    return BodyCall(f, args, T)
+end
+
+# The shape of the broadcast of `operands`.
+function broadcast_shape(e::Expression, operands::MapOperands)
+    shapes = Dims[]
+    for (v, how) in zip(operands.values, operands.bcast)
+        how === :scalar && continue
+        shape = e.shapes[v]
+        how === :row && (shape = (prod(shape), 1))
+        how === :channel && (shape = (1, 1, shape[3], 1))
+        push!(shapes, shape)
+    end
+    return map(length, Broadcast.broadcast_shape(map(s -> map(Base.OneTo, s), shapes)...))
+end
+
+function record_value!(e::Expression, bc::Broadcast.Broadcasted)
+    operands = MapOperands()
+    body = typed_body(body_leaf!(e, operands, bc), operands)
+    # The expression itself, where the broadcast does nothing to it.
+    (body isa BodyArgument && operands.bcast[body.index] in (:elem, :col)) &&
+        return operands.values[body.index]
+    T = body_type(body, operands)
+    T <: Vec || error(
+        "IRON: this broadcast expression does not depend on the " *
+            (e.lazy isa Conv ? "convolution" : "matrix product") * " in it"
+    )
+    shape = broadcast_shape(e, operands)
+    v = build_map!(
+        e.builder, body, operands.values, operands.bcast, operands.types,
+        Arr{eltype(T), length(shape)},
+    )
+    e.shapes[v] = shape
+    return v
+end
+
+# The first matrix product or convolution in an expression, or `nothing`.
+find_producer(x) = nothing
+find_producer(p::Union{MatMul, Conv}) = p
+find_producer(x::Unevaluated) = find_producer(x.broadcast)
+find_producer(r::ColumnReduction) = find_producer(r.x)
+find_producer(p::Pooled) = find_producer(p.x)
+find_producer(x::Base.RefValue) = find_producer(x[])
+function find_producer(bc::Broadcast.Broadcasted)
+    for arg in bc.args
+        p = find_producer(arg)
+        p === nothing || return p
+    end
+    return nothing
+end
+
+"""
+    record_expression(x) -> (expression, value)
+
+Record the lazy expression `x` over a matrix product or a convolution: the maps,
+reductions and poolings of its product, checked as they are recorded. `value` is
+the value of `x`.
+"""
+function record_expression(x)
+    e = Expression(find_producer(x))
+    return e, record_value!(e, x)
+end
+
+# --- the type-level form ----------------------------------------------------------
+
+# The `Fused` tree of the value `v` of the expression `e`.
+function fused_tree(e::Expression, v::RegionIR.Value)
+    ir = e.ir
+    v == e.product && return Product
+    op = RegionIR.defining_op(ir, v)
+    k = RegionIR.kind(ir, op)
+    if k == k"npu.reduce_cols"
+        x = RegionIR.operand(ir, op, :x)
+        return Columnwise{typeof(RegionIR.attributes(ir, op).op), e.shapes[x][1], fused_tree(e, x)}
+    elseif k == k"npu.pool"
+        return Pool{RegionIR.attributes(ir, op).window, fused_tree(e, RegionIR.operand(ir, op, :x))}
+    end
+    k == k"npu.map" || error("IRON: a `$k` is not part of a fused function")
+    body = RegionIR.region(ir, op, :body)
+    bcast = RegionIR.attributes(ir, op).bcast
+    leaves = Dict{RegionIR.Value, Any}()
+    for (x, how, a) in zip(RegionIR.operands(ir, op, :args), bcast, RegionIR.arguments(ir, body))
+        leaves[a] = if how === :scalar
+            Scalar{input_index(ir, x) - 1, RegionIR.type(ir, x)}
+        elseif how === :row || how === :channel
+            Argument{input_index(ir, x) - 1}
+        else
+            fused_tree(e, x)
+        end
+    end
+    function node(x)
+        x isa RegionIR.Literal && return Literal{x.value}
+        haskey(leaves, x) && return leaves[x]
+        call = RegionIR.defining_op(ir, x)
+        f = something(RegionIR.callee(ir, call))
+        args = Any[node(arg) for arg in RegionIR.operands(ir, call, :args)]
+        f === convert_elements && return Apply{Type{args[1].parameters[1]}, Tuple{args[2:end]...}}
+        return Apply{typeof(f), Tuple{args...}}
+    end
+    return node(only(RegionIR.operands(ir, RegionIR.terminator(ir, body))))
+end

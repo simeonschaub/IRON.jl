@@ -169,34 +169,9 @@ Broadcast.BroadcastStyle(::Type{<:Union{Conv, Pooled}}) = ConvStyle()
 Broadcast.BroadcastStyle(::ConvStyle, ::NPUArrayStyle{N}) where {N} = ConvStyle(Val(N))
 unevaluated_value(bc::Broadcast.Broadcasted{ConvStyle}) = Unevaluated(bc)
 
-function fuse_node(c::Conv, product::Ref, arguments::Vector{Any})
-    same(a) = a.x === c.x && a.w === c.w && a.flipped == c.flipped
-    (isassigned(product) && !same(product[])) && error(
-        "IRON: an elementwise function can be fused into one convolution, and this \
-        expression has two; compute one of them outside the expression"
-    )
-    product[] = c
-    return Product
-end
-fuse_node(p::Pooled, product::Ref, arguments::Vector{Any}) =
-    Pool{p.window, fuse_node(p.x, product, arguments)}
-
 # A convolution takes the numbers of a function fused into it that are `BFloat16`
 # at run time, as it does its arguments.
 argument_family(::Conv) = BFloat16
-
-# The first convolution in a broadcast expression, or `nothing`.
-find_conv(x) = nothing
-find_conv(c::Conv) = c
-find_conv(p::Pooled) = find_conv(p.x)
-find_conv(x::Unevaluated) = find_conv(x.broadcast)
-function find_conv(bc::Broadcast.Broadcasted)
-    for arg in bc.args
-        c = find_conv(arg)
-        c === nothing || return c
-    end
-    return nothing
-end
 
 # The `Pool` nodes of `Tree`.
 pool_nodes(Tree) = pool_nodes!(Any[], Tree)
@@ -240,36 +215,22 @@ itself), the convolution, and the function's arguments: arrays of `1 x 1 x Cout`
 with a `BFloat16` element per output channel, and `BFloat16` numbers.
 """
 function fuse_conv(bc::Broadcast.Broadcasted)
-    product = Ref{Conv}()
-    found = find_conv(bc)
-    found === nothing && error("IRON: this broadcast expression has no convolution in it")
-    product[] = found
-    arguments = Any[]
-    tree = fuse_node(bc, product, arguments)
-    channels = size(product[], 3)
-    for x in arguments
-        x isa NPUArray || continue
-        (eltype(x) === BFloat16 && (size(x) == (1, 1, channels) || size(x) == (1, 1, channels, 1))) || error(
-            "IRON: an array broadcast with this convolution needs a BFloat16 element \
-            per output channel, as an array of 1 x 1 x $channels; got one of \
-            $(eltype(x)) of size $(size(x))"
-        )
-    end
-    tree === Product && return nothing, product[], arguments
+    find_producer(bc) isa Conv || error("IRON: this broadcast expression has no convolution in it")
+    e, v = record_expression(bc)
+    product = e.lazy
+    v == e.product && return nothing, product, e.arguments
+    tree = fused_tree(e, v)
     length(pool_nodes(tree)) <= 1 || error(
         "IRON: a convolution is pooled once in its cores; this expression has \
         $(length(pool_nodes(tree))) different poolings of it"
     )
     k = pool_window(tree)
-    size(bc) == pooled_size(size(product[]), k) || error(
-        "IRON: this expression has the size $(size(bc)), and the cores compute \
+    e.shapes[v] == pooled_size(size(product), k) || error(
+        "IRON: this expression has the size $(e.shapes[v]), and the cores compute \
         functions of a convolution that have its size, pooled or not: \
-        $(pooled_size(size(product[]), k))"
+        $(pooled_size(size(product), k))"
     )
-    node_type(tree, Float32, BFloat16) <: Vec || error(
-        "IRON: this broadcast expression does not depend on the convolution in it"
-    )
-    return Fused{tree, length(arguments)}(), product[], arguments
+    return Fused{tree, length(e.arguments)}(), product, e.arguments
 end
 
 function Base.copy(bc::Broadcast.Broadcasted{ConvStyle})

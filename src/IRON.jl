@@ -114,6 +114,7 @@ include("nn/plan.jl")
 
 include("fuse/regionir.jl")
 include("fuse/dialect.jl")
+include("fuse/record.jl")
 
 function __init__()
     # Kinds are registered in the running session: RegionIR does not keep what a

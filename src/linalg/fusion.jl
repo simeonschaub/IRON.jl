@@ -1179,60 +1179,9 @@ unevaluated_call(f, args...; kwargs...) =
     fuses(f) ? f(args...; kwargs...) : f(map(evaluated, args)...; kwargs...)
 fused_call(f, args...; kwargs...) = evaluated(unevaluated_call(f, args...; kwargs...))
 
-# The leaves and nodes of a broadcast expression as the nodes of a `Fused` tree.
-# `product` and `arguments` collect the arrays the leaves stand for.
-function fuse_node(bc::Broadcast.Broadcasted, product::Ref, arguments::Vector{Any})
-    f = bc.f
-    args = Any[
-        (arg isa Number && is_compiled(f, i)) ? Literal{arg} : fuse_node(arg, product, arguments)
-            for (i, arg) in enumerate(bc.args)
-    ]
-    f === identity && length(args) == 1 && return only(args)
-    f isa Type && return Apply{Type{f}, Tuple{args...}}
-    Base.issingletontype(typeof(f)) || error(
-        "IRON: $f captures values, which a core program cannot receive; broadcast a \
-        named function, and pass what it needs as arguments"
-    )
-    return Apply{typeof(f), Tuple{args...}}
-end
-function fuse_node(p::MatMul, product::Ref, arguments::Vector{Any})
-    (isassigned(product) && !(product[].a === p.a && product[].b === p.b)) && error(
-        "IRON: an elementwise function can be fused into one matrix product, and \
-        this expression has two; compute one of them outside the expression"
-    )
-    product[] = p
-    return Product
-end
-fuse_node(x::Unevaluated, product::Ref, arguments::Vector{Any}) =
-    fuse_node(x.broadcast, product, arguments)
-function fuse_node(r::ColumnReduction, product::Ref, arguments::Vector{Any})
-    node = fuse_node(r.x, product, arguments)
-    return Columnwise{typeof(r.op), size(r.x, 1), node}
-end
-function fuse_node(x::NPUArray, product::Ref, arguments::Vector{Any})
-    (ndims(x) == 1 || (ndims(x) == 2 && size(x, 2) == 1) || along_channels(x)) || error(
-        "IRON: the arrays broadcast with a matrix product are vectors along its rows \
-        (one element per row, such as a bias), and those broadcast with a \
-        convolution have an element per channel, as 1 x 1 x channels; got an \
-        array of size $(size(x))"
-    )
-    i = findfirst(y -> y === x, arguments)
-    i === nothing && (push!(arguments, x); i = length(arguments))
-    return Argument{i}
-end
 # Whether `x` runs along the third dimension, the channels of a convolution.
 along_channels(x::AbstractArray) =
     ndims(x) in (3, 4) && size(x, 1) == 1 && size(x, 2) == 1 && size(x, 4) == 1
-fuse_node(x::Type, product::Ref, arguments::Vector{Any}) = Literal{x}
-function fuse_node(x::Number, product::Ref, arguments::Vector{Any})
-    isbits(x) || error("IRON: cannot fuse the number $x of type $(typeof(x))")
-    values = runtime_arguments(argument_family(product[]), x)
-    values === nothing && return Literal{x}
-    i = length(arguments) + 1
-    append!(arguments, values)
-    return Scalar{i, typeof(x)}
-end
-
 """
     runtime_arguments(T, x) -> Union{Vector, Nothing}
 
@@ -1257,13 +1206,6 @@ argument_family(p::MatMul) = operand_family(eltype(p.a))
 # when it is a number.
 is_compiled(f, i) = false
 is_compiled(::typeof(shift_round_saturate), i) = i == 3
-fuse_node(x::Base.RefValue, product::Ref, arguments::Vector{Any}) =
-    fuse_node(x[], product, arguments)
-fuse_node(x, product::Ref, arguments::Vector{Any}) = error(
-    "IRON: cannot fuse a $(typeof(x)) into a matrix product; its operands are the \
-    product, NPUArray vectors along its rows, and numbers"
-)
-
 """
     fuse(bc::Broadcasted) -> (fused, product, arguments)
 
@@ -1272,48 +1214,17 @@ function of its elements (or `nothing` if the expression is the product itself),
 the product, and the function's vector arguments.
 """
 function fuse(bc::Broadcast.Broadcasted)
-    product = Ref{MatMul}()
-    found = find_product(bc)
-    found === nothing && error("IRON: this broadcast expression has no matrix product in it")
-    product[] = found
-    arguments = Any[]
-    tree = fuse_node(bc, product, arguments)
-    M = size(product[], 1)
-    T = operand_family(eltype(product[].a))
-    E = argument_eltype(T)
-    for x in arguments
-        x isa NPUArray || continue
-        (length(x) == M && eltype(x) === E) || error(
-            "IRON: a vector broadcast with this product of $T matrices needs $M \
-            elements of $E, one per row of the product; got $(length(x)) of \
-            $(eltype(x))"
-        )
-    end
-    tree === Product && return nothing, product[], arguments
-    axes(bc) == axes(product[]) || error(
-        "IRON: this expression has the size $(size(bc)), and the cores compute \
+    find_producer(bc) isa MatMul || error("IRON: this broadcast expression has no matrix product in it")
+    e, v = record_expression(bc)
+    product = e.lazy
+    v == e.product && return nothing, product, e.arguments
+    e.shapes[v] == size(product) || error(
+        "IRON: this expression has the size $(e.shapes[v]), and the cores compute \
         functions of a matrix product that have the size of the product, \
-        $(size(product[])). The sums or maxima of its columns are computed there \
+        $(size(product)). The sums or maxima of its columns are computed there \
         as part of such a function, as in `x ./ sum(x; dims = 1)`"
     )
-    node_type(tree, eltype(product[]), T) <: Vec || error(
-        "IRON: this broadcast expression does not depend on the matrix product in it"
-    )
-    return Fused{tree, length(arguments)}(), product[], arguments
-end
-
-# The first matrix product in a broadcast expression, or `nothing`.
-find_product(x) = nothing
-find_product(p::MatMul) = p
-find_product(x::Unevaluated) = find_product(x.broadcast)
-find_product(r::ColumnReduction) = find_product(r.x)
-find_product(x::Base.RefValue) = find_product(x[])
-function find_product(bc::Broadcast.Broadcasted)
-    for arg in bc.args
-        p = find_product(arg)
-        p === nothing || return p
-    end
-    return nothing
+    return Fused{fused_tree(e, v), length(e.arguments)}(), product, e.arguments
 end
 
 function Base.copy(bc::Broadcast.Broadcasted{MatMulStyle})
