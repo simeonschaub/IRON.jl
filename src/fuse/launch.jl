@@ -532,13 +532,22 @@ function launches_of(statements::Vector{Statement})
 end
 
 # The plan of `launch`, which is compiled the first time one of its kind is
-# asked for in a session.
+# asked for in a session. `nothing` if making it showed that the stages cannot
+# share a launch after all (see `make_plan`): what `fits_launch` says of them
+# has changed, so the schedules are forgotten, and the run is scheduled again.
 function plan!(launch::Launch)
     return lock(PLANS_LOCK) do
         isassigned(launch.plan) && return launch.plan[]
         key = (SHAPE_GENERIC[], Any[stage_kind(s) for s in launch.stages])
         plan = get(PLANS, key, nothing)
-        plan === nothing && (plan = PLANS[key] = make_plan(Val(first(launch.stages).producer), launch.stages))
+        if plan === nothing
+            plan = make_plan(Val(first(launch.stages).producer), launch.stages)
+            if plan === nothing
+                empty!(SCHEDULES)
+                return nothing
+            end
+            PLANS[key] = plan
+        end
         launch.plan[] = plan
     end
 end
@@ -556,31 +565,37 @@ function define_results!(stages::Vector{StageInfo}, arrays::Vector{Any})
     return nothing
 end
 
-# Run `launch` on the `arrays` and `numbers` of its run.
+# Run `launch` on the `arrays` and `numbers` of its run, and return whether it
+# ran: it did not if it has no plan (see `plan!`).
 function run_launch!(launch::Launch, arrays::Vector{Any}, numbers::Vector{Any})
     plan = plan!(launch)
+    plan === nothing && return false
     mine, values = arrays[launch.arrays], numbers[launch.numbers]
     @lock plan.lock begin
         define_results!(launch.stages, mine)
         launch!(plan, launch.stages, mine, values)
     end
-    return nothing
+    return true
 end
 
 # What `stage` takes as the arguments of its function, of the `arrays` and
 # `numbers` of its launch.
 stage_arguments(stage::StageInfo, arrays, numbers) = Any[q > 0 ? arrays[q] : numbers[-q] for q in stage.arguments]
 
-# Run the `statements` in order, as the launches of their `schedule`. If one
-# fails, what the statements from its launch on were to store is marked
-# undefined.
+# Run the `statements` in order, as the launches of their `schedule`. A launch
+# that turns out to have no plan has the statements from it on scheduled again,
+# into other launches. If a launch fails, what the statements from it on were
+# to store is marked undefined.
 function run_statements!(statements::Vector{Statement})
     done = 0
     try
-        arrays, numbers, launches = schedule(statements)
-        for launch in launches
-            run_launch!(launch, arrays, numbers)
-            done = last(launch.statements)
+        while done < length(statements)
+            ran = done
+            arrays, numbers, launches = schedule(statements[(ran + 1):end])
+            for launch in launches
+                run_launch!(launch, arrays, numbers) || break
+                done = ran + last(launch.statements)
+            end
         end
     catch
         for s in statements[(done + 1):end]

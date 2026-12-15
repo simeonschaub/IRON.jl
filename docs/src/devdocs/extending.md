@@ -153,7 +153,7 @@ two sets of them:
 | `producer_operands(lazy)` | its two arrays |
 | `producer_shape(lazy)` | the `size` attribute of its operation |
 | `fits_launch(::Val{kind}, stages)` | whether these [`StageInfo`](@ref)s can be one launch |
-| `make_plan(::Val{kind}, stages)` | the plan of a launch: a layout, a design, buffers; it has a `lock` |
+| `make_plan(::Val{kind}, stages)` | the plan of a launch: a layout, a design, buffers; it has a `lock`. `nothing` if the stages turn out to have no design together, which has them scheduled again: `fits_launch` must then refuse them |
 | `launch!(plan, stages, arrays, numbers)` | runs the plan on the arrays and numbers of the launch |
 | `design(plan)` | the `CompiledProgram`, for [`empty_plans!`](@ref) to close |
 

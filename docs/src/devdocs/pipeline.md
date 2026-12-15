@@ -337,6 +337,15 @@ stores (arguments are gathered before the launch), and otherwise asks the kind
 of producer whether it has a layout for the group (`fits_launch`, see
 [Layout](@ref)).
 
+For products, `fits_launch` accepts a group that a shape-generic design takes
+or one that a design made for the sizes takes. Whether the shape-generic design
+fits its cores is known only once it is built, which is after the run is
+scheduled. If it does not, and no design for the sizes takes the group,
+`make_plan` returns `nothing`: `plan!` then forgets the schedules, and
+`run_statements!` schedules the statements from that launch on again. By then
+`GENERIC_DESIGNS` holds `nothing` for the kind, which `fits_launch` reads, so
+the group is split into launches that have designs.
+
 `RegionIR.verify` checks the result against the rules of the dialect. A problem
 here is a bug in IRON, not in the user's program. The lines of the `npu`
 operations of the finished IR:

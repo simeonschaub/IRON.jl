@@ -1513,6 +1513,54 @@ end
     @test only(queued(() -> @fuse host_array(Int32, 64, 256) .= A * B)).fused === nothing
 end
 
+@testset "launches without a shape-generic design" begin
+    # The three layers of this network share a launch on a shape-generic
+    # design, and no design made for their sizes takes more than one of them.
+    N = 1000
+    x = host_array(Int8, 784, N)
+    W = [host_array(Int8, o, i) for (o, i) in ((300, 784), (100, 300), (10, 100))]
+    b = [host_array(Int32, o) for o in (300, 100, 10)]
+    h1, h2, y = host_array(Int8, 300, N), host_array(Int8, 100, N), host_array(Int8, 10, N)
+    statements = queued() do
+        @fuse begin
+            h1 .= shift_round_saturate.(Int8, relu.(W[1] * x .+ b[1]), 7)
+            h2 .= shift_round_saturate.(Int8, relu.(W[2] * h1 .+ b[2]), 7)
+            y .= shift_round_saturate.(Int8, W[3] * h2 .+ b[3], 7)
+        end
+    end
+    saved = copy(IRON.GENERIC_DESIGNS)
+    try
+        empty!(IRON.GENERIC_DESIGNS)
+        empty!(IRON.SCHEDULES)
+        launch = only(last(IRON.schedule(statements)))
+        @test launch.statements == 1:3
+        @test IRON.launch_layout(launch.stages) === nothing
+        @test all(i -> IRON.launch_layout(launch.stages[i:i]) !== nothing, 1:3)
+        # Its design turns out not to fit the cores, which is what
+        # `generic_design` then holds for its kind. The launch has no plan, the
+        # schedules are forgotten, and the run is scheduled again without that
+        # design: the first two layers on the shape-generic design of two, the
+        # last one alone.
+        layout = first(IRON.generic_layout(launch.stages))
+        kind = IRON.generic_kind(layout; cols = IRON.generic_cols(layout.stages), header = IRON.buffers(layout) + 1)
+        IRON.GENERIC_DESIGNS[kind] = nothing
+        @test IRON.plan!(launch) === nothing && !isassigned(launch.plan)
+        @test isempty(IRON.SCHEDULES) && isempty(IRON.PLANS)
+        @test launch_ranges(statements) == [1:2, 3:3]
+        # Without the design of those two either, the last two share one.
+        pair = first(last(IRON.schedule(statements)))
+        layout = first(IRON.generic_layout(pair.stages))
+        kind = IRON.generic_kind(layout; cols = IRON.generic_cols(layout.stages), header = IRON.buffers(layout) + 1)
+        IRON.GENERIC_DESIGNS[kind] = nothing
+        @test IRON.plan!(pair) === nothing
+        @test launch_ranges(statements) == [1:1, 2:3]
+    finally
+        empty!(IRON.GENERIC_DESIGNS)
+        merge!(IRON.GENERIC_DESIGNS, saved)
+        empty!(IRON.SCHEDULES)
+    end
+end
+
 @testset "statements queued by several tasks" begin
     # Tasks that queue statements at the same time look up the world ages of
     # their functions together: each function is looked at once, and all of

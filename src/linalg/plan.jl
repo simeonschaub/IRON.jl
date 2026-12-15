@@ -421,20 +421,35 @@ function code_world(@nospecialize(f), @nospecialize(types::Type{<:Tuple}))
 end
 
 # Whether `products` can run in one launch: on a shape-generic design, or on
-# one made for their sizes, as `make_plan` then lays them out.
-fits_launch(::Val{:matmul}, products::Vector{StageInfo}) =
-    generic_layout(products) !== nothing || launch_layout(products) !== nothing
+# one made for their sizes, as `make_plan` then lays them out. A shape-generic
+# design that is known not to fit its cores (see `generic_design`) is none.
+# Called with `PLANS_LOCK` held.
+function fits_launch(::Val{:matmul}, products::Vector{StageInfo})
+    found = generic_layout(products)
+    if found !== nothing
+        layout = first(found)
+        kind = generic_kind(layout; cols = generic_cols(layout.stages), header = buffers(layout) + 1)
+        get(GENERIC_DESIGNS, kind, missing) === nothing || return true
+    end
+    return launch_layout(products) !== nothing
+end
 
 # The design a plan runs on.
 design(plan::MatMulPlan) = plan.compiled isa Sequence ? plan.compiled.design : plan.compiled
 
 function make_plan(::Val{:matmul}, products::Vector{StageInfo})
     found = generic_layout(products)
+    overflowed = false
     if found !== nothing
         plan = matmul_plan(products, found...; generic = true)
         plan === nothing || return plan
+        overflowed = true
     end
     found = launch_layout(products)
+    # Products that were to share a shape-generic design that turned out not to
+    # fit its cores, and that no design made for their sizes takes together,
+    # have no plan: `fits_launch` now says so, and they are scheduled again.
+    found === nothing && overflowed && length(products) > 1 && return nothing
     found === nothing && error("IRON: these $(length(products)) products cannot share a launch")
     return matmul_plan(products, found...; generic = false)
 end

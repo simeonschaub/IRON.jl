@@ -269,6 +269,23 @@ if npu_present()
             expected = layer(W[3], layer(W[2], layer(W[1], X, b[1], 7), b[2], 7), b[3], 7; f = identity)
             @test Array(y) == expected
             @test generic_plans() == length(matmul_plans()) == 1
+            # If the design of the three layers did not fit its cores, which is
+            # what `generic_design` then holds for its kind, the launch has no
+            # plan, as no design made for the sizes takes the layers together.
+            # The run that was scheduled as that launch is scheduled again: the
+            # first two layers on the shape-generic design of two, then the last.
+            arrays = map(NPUArray, (X, W[1], b[1], W[2], b[2], W[3], b[3]))
+            launch = only(last(IRON.schedule(queued(() -> quantized(arrays..., 7)))))
+            layout = first(IRON.generic_layout(launch.stages))
+            kind = IRON.generic_kind(layout; cols = IRON.generic_cols(layout.stages), header = IRON.buffers(layout) + 1)
+            IRON.empty_plans!()
+            scheduled = last(IRON.schedule(queued(() -> quantized(arrays..., 7))))
+            @test only(scheduled).statements == 1:3
+            IRON.GENERIC_DESIGNS[kind] = nothing
+            y = quiet(() -> quantized(arrays..., 7))
+            @test Array(y) == expected
+            @test generic_plans() == length(matmul_plans()) == 2
+            @test [l.statements for l in last(IRON.schedule(queued(() -> quantized(arrays..., 7))))] == [1:2, 3:3]
             IRON.empty_plans!()
         end
 
