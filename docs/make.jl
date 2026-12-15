@@ -3,14 +3,16 @@ using Documenter
 
 DocMeta.setdocmeta!(IRON, :DocTestSetup, :(using IRON); recursive = true)
 
-# The docstrings go on two pages, one page of all of them being too large: those
-# of kernels and designs (`src/device`, `src/compiler`) and those of arrays,
-# products and the runtime (the rest of `src`). The paths are absolute, as
-# `@autodocs` takes any file whose path ends in one of them.
+# The reference of the public interface (`api/`) lists its docstrings by name.
+# Those of everything else are on the pages of `devdocs/internals/`, which take
+# them from the source files of each subsystem with `@autodocs` blocks that
+# leave out what is public (`Public = false`) and, with `internal` as their
+# filter, the methods of other modules' functions: those pages name the few
+# that are internal. `sources` gives absolute paths, as `@autodocs` takes any
+# file whose path ends in one of its `Pages`.
 const SRC = joinpath(dirname(@__DIR__), "src")
-const SOURCES = [joinpath(dir, f) for (dir, _, fs) in walkdir(SRC) for f in fs if endswith(f, ".jl")]
-const KERNEL_SOURCES = filter(f -> any(d -> startswith(f, joinpath(SRC, d)), ("device", "compiler")), SOURCES)
-const ARRAY_SOURCES = setdiff(SOURCES, KERNEL_SOURCES)
+sources(files...) = [joinpath(SRC, file) for file in files]
+internal(x) = !(x isa Union{Function, Type}) || parentmodule(x) === IRON
 
 makedocs(;
     modules = [IRON],
@@ -23,12 +25,36 @@ makedocs(;
     ),
     pages = [
         "Home" => "index.md",
-        "Arrays and products" => "arrays.md",
-        "Kernels and designs" => "kernels.md",
+        "User guide" => [
+            "guide/getting-started.md",
+            "guide/kernels.md",
+            "guide/designs.md",
+            "guide/arrays.md",
+            "guide/fuse.md",
+            "guide/low-precision.md",
+            "guide/convolutions.md",
+            "guide/performance.md",
+            "guide/troubleshooting.md",
+        ],
+        "API reference" => [
+            "api/index.md",
+            "api/kernels.md",
+            "api/designs.md",
+            "api/arrays.md",
+        ],
         "Developer documentation" => [
             "devdocs/pipeline.md",
             "devdocs/dialect.md",
             "devdocs/extending.md",
+            "Internals" => [
+                "devdocs/internals/index.md",
+                "devdocs/internals/compiler.md",
+                "devdocs/internals/dataflow.md",
+                "devdocs/internals/fusion.md",
+                "devdocs/internals/linalg.md",
+                "devdocs/internals/conv.md",
+                "devdocs/internals/runtime.md",
+            ],
         ],
     ],
 )

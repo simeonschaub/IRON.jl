@@ -1,0 +1,218 @@
+```@meta
+CurrentModule = IRON
+```
+
+# `@fuse` and networks
+
+## Functions of a product
+
+Moving data costs more on this device than computing on it, so what is done to a
+product should happen where the product is. `@fuse` makes the elementwise functions
+broadcast over a product part of the design that computes it: the cores apply them
+to each tile of the product before sending it. It applies to an expression, an
+assignment or a whole function definition:
+
+```julia
+using NNlib: relu
+
+@fuse C .= relu.(A * B .+ bias)              # one launch, one pass over the array
+@fuse H = BFloat16.(relu.(A * B .+ bias))    # narrowed in the cores: half the data comes back
+```
+
+The functions are ordinary Julia functions, compiled like any kernel and called
+with 16-lane `Vec`s, so they must be generic (`max(x, zero(x))`, not a method for
+`Real`) and use what the vector unit has or what is built from that: `+`, `-`,
+`max`, `min`, conversion between `Float32` and `BFloat16`, and for `Float32`
+`*`, `/`, `inv` and `exp`. NNlib's `relu` and `softmax` fuse too: IRON has an
+extension for NNlib, which `using NNlib` loads. Their other operands are numbers and `NPUArray`
+vectors with one element per row of the product, such as a bias. A `BFloat16` or
+`Float32` number in a product of `BFloat16` matrices, and an `Int32` in one of
+`Int8` matrices, is given to the cores at run time, in every lane of a `Vec`: a
+new value runs on the same design. Other numbers are compiled into the design. A product outside
+a broadcast, and any product without `@fuse`, is computed on its own; broadcasting
+over `NPUArray`s without a product is an error rather than a loop on the host.
+
+## Networks in one launch
+
+`@fuse` also collects the products of its expression and runs them as one launch
+of one design, in which each core runs the products one after another as stages of
+its program and a result goes to the next product through its buffer. This matters
+more than it may seem: putting another design on the array takes about 2 ms, longer
+than most of these products take. So a network is a function:
+
+```julia
+using NNlib: relu, softmax
+
+@fuse function mlp(x, W1, b1, W2, b2, W3, b3)   # a batch is the columns of x
+    h1 = BFloat16.(relu.(W1 * x .+ b1))
+    h2 = BFloat16.(relu.(W2 * h1 .+ b2))
+    return softmax(W3 * h2 .+ b3; dims = 1)
+end
+
+p = mlp(x, W1, b1, W2, b2, W3, b3)              # three layers, one launch
+```
+
+The products run when the expression ends or when the host needs one of their
+arrays, whichever is first. The softmax is part of the last layer: `p` is an
+`NPUArray` of probabilities that the cores computed. The same function works on
+host arrays, where `@fuse` changes nothing.
+
+
+How an expression becomes launches is the subject of the developer
+documentation, starting at [From `@fuse` to a launch](@ref).
+
+## Storing into existing arrays
+
+`mlp` as written above allocates what it assigns, like the same code on host
+arrays: two hidden arrays and the probabilities on every call. On the device that
+takes about as long as launching does for the megabyte it moves. `@fuse` does not
+hide that. A network that is called again and again stores into arrays made
+once, with `.=`:
+
+```julia
+h1 = similar(MatMul(W1, x), BFloat16)     # MatMul(W1, x) is W1 * x not yet computed
+h2 = similar(MatMul(W2, h1), BFloat16)
+p = similar(MatMul(W3, h2))               # Float32, the type of the product
+
+@fuse function mlp!(p, h1, h2, x, W1, b1, W2, b2, W3, b3)
+    h1 .= BFloat16.(relu.(W1 * x .+ b1))
+    h2 .= BFloat16.(relu.(W2 * h1 .+ b2))
+    p .= softmax(W3 * h2 .+ b3; dims = 1)
+    return p
+end
+```
+
+It is the same launch. `examples/mlp.jl` times both, and `mlp!` with the softmax
+left to the host (`softmax(Array(logits))`). In one run, minimum of 20 calls:
+
+| network, batch              | `mlp`    | `mlp!`   | `mlp!`, softmax on the host |
+|-----------------------------|----------|----------|-----------------------------|
+| 784-512-512-10, 1024        | 3.0 ms   | 2.9 ms   | 2.6 ms                      |
+| 784-512-512-10, 4096        | 9.5 ms   | 7.8 ms   | 8.1 ms                      |
+| 784-4096-4096-10, 1024      | 44 ms    | 37 ms    | 40 ms                       |
+| 784-512-512-1000, 1024      | 7.2 ms   | 5.8 ms   | 10.8 ms                     |
+| 784-512-512-1000, 4096      | 26 ms    | 21 ms    | 44 ms                       |
+
+The softmax of 10 classes costs the cores about what it costs the host, 0.1 to
+0.4 ms for these batches, which is within what these times vary by from run to
+run; in the cores the probabilities stay on the device. With it the program of a
+core is 6.1 KiB of the 16 KiB it has, against 4.4 KiB without.
+
+## Softmax and other functions of columns
+
+`softmax` is a function of whole columns, not of elements. `@fuse` hands a
+function that is called with a product, or with a broadcast expression over one,
+that expression before it is computed, if the function has a method for it;
+`softmax`, and `sum` and `maximum` with `dims = 1`, do. What they need the cores
+have as operations on `Float32` vectors, none of which the vector unit has as an
+instruction:
+
+- the sum and the largest of a column in every lane of a vector, by rotating the
+  vector by 8, 4, 2 and 1 lanes and combining. Floats cannot be compared, so the
+  largest is found among integers that are ordered like them;
+- `*`, from the `BFloat16` multiply-accumulate: each factor is split into three
+  `BFloat16` limbs, and eight of their products add up to the product within a
+  relative 3e-7;
+- `inv`, two steps of Newton's iteration from an estimate taken from the bits,
+  within 3e-7, and `/` as a product with it;
+- `exp`, within 1.2e-5 for arguments between -87 and 88.
+
+So `softmax(x; dims = 1)` is `exp.(x .- maximum(x; dims = 1))` times the
+reciprocal of its sum, and `x ./ sum(x; dims = 1)` or `0.5f0 .* (A * B)` fuse as
+well. A probability is within a relative 2e-5 of the exact softmax of the logits
+the cores have (1.1e-5 was the largest seen over logits of all magnitudes,
+equal, dominated by one class or far below zero), the columns add up to one
+within 3e-7, and the largest logit has the largest probability. Probabilities
+below 1e-27 come out as about that rather than smaller. Of an array that
+already exists, `softmax` is computed on the host.
+
+A column of up to 64 rows is in one tile, and the core that holds it reduces it
+as part of the product. A longer one is spread over many cores, and is computed
+the way the softmax kernels of MLIR-AIE's IRON are fed: the product is stored as
+`Float32` in a buffer that stays in the launch, and goes through the array once
+more, on the FIFOs of the second operand.
+
+- Where a tile holds whole columns (up to 2048 rows with a batch that is a
+  multiple of 256), each core is sent columns whole and makes three loops over
+  what it holds: the largest, the sum of the exponentials, the scaled
+  exponentials. The logits pass the shim once in each direction.
+- Longer columns, and those whose padded length does not divide a tile (65 or
+  1100 rows), go by in blocks of rows, three times: once for each reduction,
+  which the core carries from block to block, and once for the result. That
+  costs little more per row than holding the columns; padding 1100 rows to the
+  2048 that divide a tile would cost more.
+
+Either way it is one launch and one `@fuse` statement, with the same bound on a
+probability (1.5e-5 was the largest error seen at 65, 100, 128, 1000, 2049, 3000
+and 4096 rows); the sum of a column of 4096 was within 5e-6 of one. Time per
+call of a 784-512-512 network with an output layer of that many classes, stored
+into existing arrays, in one run (minimum of 20 calls):
+
+| classes, batch | logits only | softmax in the cores | logits, softmax on the host |
+|----------------|-------------|----------------------|-----------------------------|
+| 10, 1024       | 2.4 ms      | 2.4 ms               | 2.3 ms                      |
+| 10, 4096       | 7.4 ms      | 7.9 ms               | 8.4 ms                      |
+| 100, 1024      | 2.6 ms      | 2.8 ms               | 2.9 ms                      |
+| 100, 4096      | 7.9 ms      | 8.4 ms               | 10.9 ms                     |
+| 1000, 1024     | 5.1 ms      | 5.8 ms               | 10.4 ms                     |
+| 1000, 4096     | 18.3 ms     | 19.2 ms              | 40 ms                       |
+| 4096, 1024     | 12.9 ms     | 15.7 ms              | 34 ms                       |
+| 4096, 4096     | 42 ms       | 53 ms                | 154 ms                      |
+
+On its own, with a 512-column `W` at a batch of 1024, `softmax(W * h; dims = 1)`
+takes 3.3 ms for 1024 rows and 6.4 ms for 2048, held whole, against 0.9 and
+1.8 ms for the products, and 5.4 ms for 1100 rows and 13.6 ms for 4096, in
+blocks, against 2.4 and 3.4 ms. A core's program is 9.1 KiB of its 16 in the
+network of 1000 classes. Such a function
+has to do what it does to single elements before its first reduction, as
+`softmax(W * h .+ b)` does, and its result is `Float32`; functions of columns
+fuse into products of `BFloat16` matrices only. Anything else is an error.
+
+## Quantized networks on `Int8`
+
+The same works on `Int8` matrices, whose products the cores accumulate in
+`Int32`. A fused function there computes on `Int32`, with an `Int32` vector as
+the bias, and `shift_round_saturate` around it scales the result back to `Int8`
+the way the vector unit does it in one instruction: shift right, round halves
+up, saturate. That is a quantized layer, and the network is again one launch:
+
+```julia
+@fuse function qmlp(x, W1, b1, W2, b2, W3, b3, shift)
+    h1 = shift_round_saturate.(Int8, relu.(W1 * x .+ b1), shift)
+    h2 = shift_round_saturate.(Int8, relu.(W2 * h1 .+ b2), shift)
+    return shift_round_saturate.(Int8, W3 * h2 .+ b3, shift)
+end
+```
+
+Integer arithmetic is exact, so the result equals the host's bit for bit. The
+784-512-512-10 network stored into existing arrays takes 0.6 ms at batch 1024
+and 1.7 ms at 4096 (0.9 and 2.6 ms allocating its results), about a fifth
+of the `BFloat16` one: the data is half the size and the cores multiply `Int8`
+in 8 x 8 blocks. The layers need not be whole tiles: on the shape-generic
+designs the blocks of rows overlap, the host fills up the last tile along K with
+zeros, and the cores compute the columns as they are from a batch of 32. So
+784-300-100-10 at batch 1000 is one launch of 0.4 ms, against 1.9 ms for its
+`BFloat16` version. What is copied to a padded buffer around the launch are
+matrices whose rows or K are not multiples of 4 or that have fewer rows than a
+tile, and everything on a design made for the sizes, whose `Int8` products are
+whole tiles: a batch of fewer than 32, or `IRON.SHAPE_GENERIC[] = false`, with
+which the same network takes 5 ms as three launches.
+
+## Measurements
+
+`examples/mlp.jl` runs this network and checks it against the host. Measured on the NPU of a Ryzen AI 7 PRO 360 (see [Two matrix products](@ref)),
+time per call of a function like `mlp` that stores into existing arrays and
+returns the logits, against the same layers as one `@fuse` statement each (a design
+per layer), as `mul!` with the bias, ReLU and conversion done on the host, and on
+the CPU in `Float32` (Ryzen AI 7 PRO 360, 8 threads, OpenBLAS):
+
+| network, batch              | one launch | launch per layer | `mul!` + host | CPU     |
+|-----------------------------|------------|------------------|---------------|---------|
+| 784-512-512-10, 1024        | 2.2 ms     | 6.4 ms           | 6.7 ms        | 4.0 ms  |
+| 784-512-512-10, 4096        | 7.1 ms     | 10.5 ms          | 11.6 ms       | 18 ms   |
+| 784-4096-4096-10, 1024      | 44 ms      | 42 ms            | 43 ms         | 112 ms  |
+| 784-4096-4096-10, 4096      | 170 ms     | 161 ms           | 161 ms        | 441 ms  |
+
+The small network is limited by moving its data and by launching at all, which
+is where one launch and results that come back as `BFloat16` pay; the wide one is
+limited by the kernel, and there the routes differ by little.

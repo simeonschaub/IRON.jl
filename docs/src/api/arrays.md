@@ -1,0 +1,52 @@
+```@meta
+CurrentModule = IRON
+```
+
+# Arrays and products
+
+Arrays on the device and what is computed on them. See
+[Arrays and matrix products](@ref) and the pages after it for an introduction.
+
+## Arrays
+
+```@docs
+NPUArray
+Base.Array(::NPUArray)
+Base.reshape(::NPUArray{T}, ::NTuple{N, Int}) where {T, N}
+```
+
+## Matrix products
+
+```@docs
+Base.:*(::NPUArray{T, 2} where T, ::NPUArray{T, 2} where T)
+mul!
+MatMul
+Base.copy(::MatMul{S}) where {S}
+```
+
+## Fusing
+
+```@docs
+@fuse
+shift_round_saturate
+Base.sum(::Union{IRON.ColumnReduction, MatMul, IRON.Unevaluated{<:Any, 2}})
+```
+
+## Quantized and packed arrays
+
+```@docs
+QuantizedMatrix
+Base.Array(::QuantizedMatrix)
+PackedArray
+pack
+unpack
+MXArray
+```
+
+## Designs and plans of a session
+
+```@docs
+precompile_classes
+SHAPE_GENERIC
+empty_plans!
+```

@@ -7,8 +7,9 @@
 # On a core, integer arithmetic is native and scalar float arithmetic is a call of
 # a software routine per operation; the kernel compiler picks routines that round
 # correctly, so each type computes exactly what the same Julia code computes on the
-# host (see "Scalar floating point on a core" in the README). This example runs
-# every element type on the NPU and compares the results bit for bit.
+# host (see "Scalar floating point on a core" under "Writing kernels" in the
+# documentation). This example runs every element type on the NPU and compares the
+# results bit for bit.
 #
 # Compiling and running need the AIE toolchain JLLs and an NPU -- but no Python:
 #   julia --project examples/matmul.jl
