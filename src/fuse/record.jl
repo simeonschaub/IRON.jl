@@ -510,7 +510,7 @@ end
 # them. Called with `PLANS_LOCK` held, or where nothing else runs.
 function forget_fused!()
     @lock EPILOGUES_LOCK empty!(EPILOGUES)
-    empty!(FUSED_WORLDS)
+    @lock FUSED_WORLDS_LOCK empty!(FUSED_WORLDS)
     @lock RECORDED_LOCK empty!(RECORDED)
     @lock STRUCTURED_LOCK empty!(STRUCTURED)
     return nothing

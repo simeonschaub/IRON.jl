@@ -213,8 +213,10 @@ and convolutions as IR" in `test/fuse.jl` do.
 | on disk, `IRON/instructions` | content hash of `mlir_aie_jll`, the checkpoint, the text of the runtime sequence | instructions | never |
 
 All but the last three live for the session. `PLANS_LOCK` guards the schedules,
-plans, designs and world ages, and is held while a plan is made, so a launch
-is compiled once however many tasks ask for it.
+plans and designs, and is held while a plan is made, so a launch
+is compiled once however many tasks ask for it. The world ages have a lock of
+their own, `FUSED_WORLDS_LOCK`: a statement looks up the one of its function
+when it is queued, in whatever task queues it.
 
 Three points follow from the keys.
 

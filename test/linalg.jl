@@ -1512,3 +1512,24 @@ end
     @test_throws "are not stored into an array of BFloat16" queued(() -> @fuse h .= A * B)
     @test only(queued(() -> @fuse host_array(Int32, 64, 256) .= A * B)).fused === nothing
 end
+
+@testset "statements queued by several tasks" begin
+    # Tasks that queue statements at the same time look up the world ages of
+    # their functions together: each function is looked at once, and all of
+    # them are found.
+    W, x = host_array(BFloat16, 64, 128), host_array(BFloat16, 128, 256)
+    scaled(i) = first(fuse(Broadcast.instantiate(Broadcast.broadcasted(*, MatMul(W, x), 1.0 + i))))
+    functions = [scaled(i) for i in 1:200]
+    @test allunique(f.key for f in functions)
+    @lock IRON.FUSED_WORLDS_LOCK empty!(IRON.FUSED_WORLDS)
+    kinds = fetch.(
+        [
+            Threads.@spawn [Statement(f, host_array(Float32, 64, 256), MatMul(W, x), Any[]).kind for f in $order]
+                for order in (functions, reverse(functions), functions[[101:200; 1:100]], functions, reverse(functions), functions)
+        ]
+    )
+    @test all(f -> haskey(IRON.FUSED_WORLDS, f.key), functions)
+    world(f) = IRON.FUSED_WORLDS[f.key][2]
+    @test [k[3] for k in kinds[1]] == world.(functions) == [k[3] for k in reverse(kinds[2])]
+    @test all(k -> Set(k) == Set(kinds[1]), kinds)
+end

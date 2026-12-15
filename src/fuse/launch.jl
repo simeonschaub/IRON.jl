@@ -3,7 +3,7 @@
 # the arguments of the IR, and passes make stages and launches of it.
 #
 #     (%1, %2::Arr{BFloat16, 2}, %3::Arr{BFloat16, 2}, %4::Arr{BFloat16, 1}, %5::Arr{BFloat16, 2})
-#     #2: %6 = npu.launch {
+#     #2: npu.launch {
 #       #3: %7 = npu.stage %2, %3, %4, %5 {producer = :matmul, fused = 0x53a1...} {
 #         ^3(%8, %9, %10, %11):
 #           %12 = npu.matmul %8, %9 {size = (512, 784, 1024)} :: Arr{Float32, 2}
@@ -467,7 +467,7 @@ end
 # The launches of every kind of run met so far, and the plans of their launches
 # by the kinds of their stages. `PLANS_LOCK` is held while either is looked up
 # and, the first time, made, so that a launch is compiled once however many
-# tasks ask for it; it also guards what `code_world` remembers.
+# tasks ask for it. `GENERIC_DESIGNS` and `CONV_DESIGNS` are guarded by it too.
 const SCHEDULES = Dict{Any, Vector{Launch}}()
 const PLANS = Dict{Any, Any}()
 const PLANS_LOCK = ReentrantLock()
@@ -487,8 +487,8 @@ function run_ir(statements::Vector{Statement})
     return ir, launches
 end
 
-# What identifies a run: the kind of every statement, and with `slots` how the
-# arrays connect them. Called with `PLANS_LOCK` held.
+# What identifies a run: the kind of every statement, which it was given when
+# it was queued, and with `slots` how the arrays connect them.
 run_key(statements::Vector{Statement}, slots = last(run_slots(statements))) =
     Tuple{Any, eltype(slots)}[(s.kind, slot) for (s, slot) in zip(statements, slots)]
 
@@ -672,7 +672,7 @@ function empty_plans!()
         empty!(SCHEDULES)
         empty!(GENERIC_DESIGNS)
         empty!(CONV_DESIGNS)
-        empty!(FUSED_WORLDS)
+        @lock FUSED_WORLDS_LOCK empty!(FUSED_WORLDS)
     end
     return nothing
 end

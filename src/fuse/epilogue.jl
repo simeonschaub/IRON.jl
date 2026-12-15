@@ -316,20 +316,25 @@ function calls_world(f::Epilogue)
 end
 
 # Per function: the world age it was last looked at in, and its `calls_world`
-# then.
+# then. Tasks that queue statements look it up at the same time, each holding
+# `FUSED_WORLDS_LOCK`.
 const FUSED_WORLDS = Dict{UInt, Tuple{UInt, UInt}}()
+const FUSED_WORLDS_LOCK = ReentrantLock()
 
 # The world age since which the functions of `f` are what they are now. A plan
 # is for that code: defining one of the functions again, or anything they call,
-# gives the same expression another plan. Called with `PLANS_LOCK` held.
+# gives the same expression another plan. Called from any task, with or without
+# `PLANS_LOCK` held.
 function fused_world(f::Epilogue)
-    now = Base.get_world_counter()
-    checked, world = get(FUSED_WORLDS, f.key, (UInt(0), UInt(0)))
-    if checked != now
-        world = calls_world(f)
-        FUSED_WORLDS[f.key] = (now, world)
+    return @lock FUSED_WORLDS_LOCK begin
+        now = Base.get_world_counter()
+        checked, world = get(FUSED_WORLDS, f.key, (UInt(0), UInt(0)))
+        if checked != now
+            world = calls_world(f)
+            FUSED_WORLDS[f.key] = (now, world)
+        end
+        world
     end
-    return world
 end
 fused_world(::Nothing) = UInt(0)
 
