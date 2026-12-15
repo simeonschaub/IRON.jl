@@ -324,9 +324,12 @@ end
 # tile of `BFloat16`, when a design sends results of both types through one FIFO:
 # each element then takes the place of two, and the tile arrives in the host's
 # `Float32` buffer bit for bit.
+#
+# `width` is `nothing`, or a number the core has at run time: only the first
+# `width` columns of the tile are then written.
 @generated function store_tile!(
         f, acc::Tile{S, Tuple{M, N, 1}}, out::Tile{OC, Tuple{M, N, 1}},
-        ev::Tile{T, Tuple{M, QQ, 1}}, ::Val{R}, ::Type{O},
+        ev::Tile{T, Tuple{M, QQ, 1}}, ::Val{R}, ::Type{O}, width,
     ) where {S, OC, T, M, N, QQ, R, O}
     Tree = f === Nothing ? Product : f.parameters[1]
     # A design whose result tiles have the product's element type accumulates in
@@ -359,11 +362,21 @@ end
             push!(code, :(vstore!($bits, out, $(2 * row - 1), j, 1)))
         end
     end
-    body = quote
-        for j in 1:N
-            $(code...)
+    body = if width === Nothing
+        quote
+            for j in 1:N
+                $(code...)
+            end
+            return nothing
         end
-        return nothing
+    else
+        quote
+            for column in one(width):width
+                j = Int(column)
+                $(code...)
+            end
+            return nothing
+        end
     end
     return Expr(:block, Expr(:meta, :inline), body.args...)
 end
@@ -530,7 +543,7 @@ narrowing(Tree, O) = error(
 # then narrowed into `out`.
 @generated function store_tile!(
         f, acc::Tile{Int32, Tuple{8, N, MB}}, out::Tile{OC, Tuple{8, N, MB}},
-        ev::Tile{Int8, Tuple{64, QQ, MB}}, ::Val{R}, ::Type{O},
+        ev::Tile{Int8, Tuple{64, QQ, MB}}, ::Val{R}, ::Type{O}, ::Nothing,
     ) where {OC, N, MB, QQ, R, O}
     Tree = f === Nothing ? Product : f.parameters[1]
     O === OC || error("IRON: a result of $O cannot be sent through a tile of $OC")
