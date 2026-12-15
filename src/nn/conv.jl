@@ -205,6 +205,9 @@ end
 
 function Base.copyto!(dest::NPUArray, bc::Broadcast.Broadcasted{ConvStyle})
     fused, product, arguments = fuse_conv(bc)
+    if result_eltype(fused, Float32) !== eltype(dest)
+        fused, product, arguments = fuse_conv(as_eltype(eltype(dest), bc))
+    end
     return fused_conv!(dest, fused, product, arguments)
 end
 

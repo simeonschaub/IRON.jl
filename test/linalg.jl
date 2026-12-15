@@ -21,6 +21,25 @@ using NNlib: relu
 
 host_array(::Type{T}, dims...) where {T} = NPUArray{T, length(dims)}(nothing, zeros(T, dims...))
 
+# The statements that `f()` queues, as a `@fuse` expression around it collects
+# them, without running them.
+function queued(f)
+    storage = task_local_storage()
+    storage[IRON.PENDING_KEY] = Statement[]
+    try
+        f()
+        return copy(storage[IRON.PENDING_KEY])
+    finally
+        delete!(storage, IRON.PENDING_KEY)
+    end
+end
+launch_ranges(statements) = [launch.statements for launch in last(IRON.schedule(statements))]
+
+# The conversion of a product to `BFloat16`, as a destination of `BFloat16`
+# records it.
+narrowed_product() =
+    first(fuse(IRON.as_eltype(BFloat16, MatMul(host_array(BFloat16, 16, 64), host_array(BFloat16, 64, 16)))))
+
 shifted_relu(x, y) = max(x - y, zero(x))
 
 # One load of 16 Float32, the elementwise function, one store.
@@ -552,7 +571,7 @@ end
     @test (only(layout.stages).bands, only(layout.stages).cols, only(layout.stages).tilerows) == (1, 1, 16)
     layout, _ = launch_layout([soft(100 - 36)])
     @test (only(layout.stages).bands, only(layout.stages).cols, only(layout.stages).tilerows) == (1, 1, 64)
-    hidden = statement(IRON.identity_epilogue(Float32, 2), host_array(BFloat16, 128, 256), host_array(BFloat16, 128, 128), h, NPUArray[])
+    hidden = statement(narrowed_product(), host_array(BFloat16, 128, 256), host_array(BFloat16, 128, 128), h, NPUArray[])
     layout, _ = launch_layout([hidden, soft(32)])
     @test (layout.stages[2].cols, layout.stages[2].tilerows) == (1, 32)
     @test launch_layout([hidden, soft(40)]) === nothing
@@ -620,7 +639,7 @@ end
     @test only(layout.stages).fused === elements && only(layout.stages).columns.fused === columns
     @test only(padded).c == (1024, 1024) && launch_layout([soft(4096)])[2][1].c === nothing
     # Next to other layers, in their launch.
-    hidden = statement(IRON.identity_epilogue(Float32, 2), host_array(BFloat16, 128, 1024), host_array(BFloat16, 128, 128), h, NPUArray[])
+    hidden = statement(narrowed_product(), host_array(BFloat16, 128, 1024), host_array(BFloat16, 128, 128), h, NPUArray[])
     layout, _ = launch_layout([hidden, soft(1000)])
     @test layout.stages[1].columns === nothing && layout.stages[2].columns.block == 1024
     @test_throws "stored as Float32; this one is a product of BFloat16 stored as BFloat16" launch_layout(
@@ -1450,4 +1469,46 @@ end
     a, b, e = rand(Float32, 4, 3), rand(Float32, 3, 5), rand(Float32, 4)
     @test (@fuse relu.(a * b .- e)) == relu.(a * b .- e)
     @test (@fuse softmax(a * b .+ e; dims = 1)) == softmax(a * b .+ e; dims = 1)
+end
+
+@testset "storing into another element type" begin
+    # A destination of another element type than the expression's stores the
+    # conversion, which is recorded as if it were written: the cores compute it.
+    W, x, b = host_array(BFloat16, 64, 128), host_array(BFloat16, 128, 256), host_array(BFloat16, 64)
+    h, c = host_array(BFloat16, 64, 256), host_array(Float32, 64, 256)
+    written = only(queued(() -> @fuse h .= BFloat16.(relu.(W * x .+ b))))
+    plain = only(queued(() -> @fuse h .= BFloat16.(W * x)))
+    @test string(plain.fused) == "Epilogue(BFloat16(x))" && plain.fused === narrowed_product()
+    for (statements, fused) in (
+            queued(() -> @fuse h .= relu.(W * x .+ b)) => written.fused,
+            queued(() -> @fuse h .= W * x) => plain.fused,
+            queued(() -> mul!(h, W, x)) => plain.fused,
+        )
+        statement = only(statements)
+        @test statement.fused === fused && statement.dest === h
+        @test IRON.result_eltype(statement.fused, Float32) === BFloat16
+        # The run is IR that the verifier accepts, of one launch.
+        @test launch_ranges(statements) == [1:1]
+        @test only(only(last(IRON.schedule(statements))).stages).out === BFloat16
+    end
+    # A destination of the expression's own element type stores it as it is,
+    # and one of `Float32` widens what was narrowed.
+    @test only(queued(() -> @fuse c .= W * x)).fused === nothing
+    @test only(queued(() -> mul!(c, W, x))).fused === nothing
+    widened = only(queued(() -> @fuse c .= BFloat16.(relu.(W * x .+ b))))
+    @test IRON.result_eltype(widened.fused, Float32) === Float32 && launch_ranges([widened]) == [1:1]
+    # In a run, the next product reads what was stored converted.
+    W2, h2 = host_array(BFloat16, 64, 64), host_array(BFloat16, 64, 256)
+    both = queued() do
+        @fuse begin
+            h .= relu.(W * x .+ b)
+            h2 .= W2 * h
+        end
+    end
+    @test launch_ranges(both) == [1:2]
+    # What has no conversion in the cores is an error where it is written.
+    A, B = host_array(Int8, 64, 128), host_array(Int8, 128, 256)
+    @test_throws "stored as Int32, or as Int8" queued(() -> @fuse host_array(Int8, 64, 256) .= A * B)
+    @test_throws "are not stored into an array of BFloat16" queued(() -> @fuse h .= A * B)
+    @test only(queued(() -> @fuse host_array(Int32, 64, 256) .= A * B)).fused === nothing
 end

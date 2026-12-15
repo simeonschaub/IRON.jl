@@ -719,8 +719,20 @@ function Base.copy(bc::Broadcast.Broadcasted{MatMulStyle})
     return copyto!(_npu_empty(O, size(bc)), bc)
 end
 
+# `x`, a product, a convolution or a broadcast expression over one, with its
+# elements converted to `T`: what a destination of another element type than
+# that of `x` stores, recorded as the conversion that the cores compute.
+as_eltype(::Type{T}, x) where {T} = Broadcast.instantiate(Broadcast.broadcasted(T, x))
+# `dest .= x` is the broadcast of `identity`, which adds nothing to convert.
+as_eltype(::Type{T}, bc::Broadcast.Broadcasted{<:Any, <:Any, typeof(identity), <:Tuple{Any}}) where {T} =
+    as_eltype(T, only(bc.args))
+
 function Base.copyto!(dest::NPUArray, bc::Broadcast.Broadcasted{MatMulStyle})
     fused, product, arguments = fuse(bc)
+    # A product of `Int8` matrices is narrowed in its own way: see `fused_matmul!`.
+    if argument_family(product) !== Int8 && result_eltype(fused, eltype(product)) !== eltype(dest)
+        fused, product, arguments = fuse(as_eltype(eltype(dest), bc))
+    end
     return fused_matmul!(dest, fused, product, arguments)
 end
 

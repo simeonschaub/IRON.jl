@@ -952,7 +952,7 @@ end
 # Compute `fused` of the product `p` and `arguments` into `c`: now, or with the
 # other products of the `@fuse` expression being evaluated. Without a function, a
 # `c` of another element type than the product's is a conversion, which is a fused
-# function too.
+# function too. What is queued computes elements of the type that `c` holds.
 function fused_matmul!(c::NPUArray, fused, p::MatMul{S, T}, arguments) where {S, T}
     size(c) == size(p) || throw(
         DimensionMismatch("the product has dimensions $(size(p)) but its destination has $(size(c))")
@@ -960,8 +960,7 @@ function fused_matmul!(c::NPUArray, fused, p::MatMul{S, T}, arguments) where {S,
     (c === p.a || c === p.b || any(x -> x === c, arguments)) && error(
         "IRON: the destination of a matrix product cannot be one of its operands"
     )
-    fused === nothing && eltype(c) !== S && (fused = identity_epilogue(S, 2))
-    if T === Int8 && fused isa Epilogue
+    if T === Int8
         # What the cores apply 16 lanes at a time is the function up to the
         # narrowing of an `Int8` result, and it leaves the product an `Int32`.
         inner = eltype(c) === Int8 ? first(narrowing(fused)) : fused
@@ -969,7 +968,13 @@ function fused_matmul!(c::NPUArray, fused, p::MatMul{S, T}, arguments) where {S,
             "IRON: the function fused into a product of Int8 matrices computes \
             Int32 values from it, which `shift_round_saturate` can then narrow"
         )
+    elseif fused === nothing && eltype(c) !== S
+        fused, _, arguments = fuse(as_eltype(eltype(c), p))
     end
+    result_eltype(fused, S) === eltype(c) || error(
+        "IRON: this expression computes $(result_eltype(fused, S)) elements, which \
+        are not stored into an array of $(eltype(c))"
+    )
     enqueue!(Statement(fused, c, p, collect(Any, arguments)))
     return c
 end

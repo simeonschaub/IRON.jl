@@ -128,22 +128,6 @@ end
 part(f::Epilogue; result = f.result, product = f.product, nargs = f.nargs) =
     intern(f.ir, result, product, nargs, f.rows)
 
-"""
-    identity_epilogue(S, N) -> Epilogue
-
-The function that gives an array of `N` dimensions of `S` as it is: what a
-destination of another element type than the product's fuses, since storing
-converts.
-"""
-function identity_epilogue(::Type{S}, N::Int) where {S}
-    ir = RegionIR.IR(Any[Nothing])
-    RegionIR.setlayer!(ir, NPUTypes())
-    builder = RegionIR.Builder(ir)
-    product = RegionIR.value!(builder, k"npu.input"; type = Arr{S, N}, attributes = (; index = 1))
-    RegionIR.return!(builder, product)
-    return intern(ir, product, product, 0, 0)
-end
-
 # --- printing -----------------------------------------------------------------------
 
 function show_value(io::IO, f::Epilogue, v, names)

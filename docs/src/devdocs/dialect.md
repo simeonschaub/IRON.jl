@@ -172,7 +172,11 @@ and every later operation that reads the array uses that result. So "this
 product reads what an earlier one stored" is a use of a value, which is what
 `partition!` and the rule on arguments below look at. `value`, `dest` and the
 result have the same type: a conversion to the element type of the destination
-is a map of the function.
+is a map of the function. Where the expression has another element type than
+the destination and no conversion is written, `copyto!`, `fused_matmul!` and
+`fused_conv!` record the one that the store stands for (`as_eltype`), so
+`h .= relu.(W * x .+ b)` into a `BFloat16` array is the same function as
+`h .= BFloat16.(relu.(W * x .+ b))`.
 
 ### `npu.stage`
 

@@ -82,6 +82,18 @@ end
 
     X, K = host_array(BFloat16, 28, 28, 1, 8), host_array(BFloat16, 5, 5, 1, 6)
     @test lazy_call(conv, X, K) isa Conv{Float32}
+    # A destination of `BFloat16` stores the conversion, with or without a
+    # function, as if it were written; one of `Float32` stores the convolution.
+    Y, Y32, bias = host_array(BFloat16, 24, 24, 6, 8), host_array(Float32, 24, 24, 6, 8), host_array(BFloat16, 1, 1, 6)
+    converted = only(queued(() -> @fuse Y .= BFloat16.(conv(X, K))))
+    @test string(converted.fused) == "Epilogue(BFloat16(x))"
+    @test only(queued(() -> @fuse Y .= conv(X, K))).fused === converted.fused
+    @test launch_ranges(queued(() -> @fuse Y .= conv(X, K))) == [1:1]
+    with_bias = only(queued(() -> @fuse Y .= relu.(conv(X, K) .+ bias)))
+    @test with_bias.fused === only(queued(() -> @fuse Y .= BFloat16.(relu.(conv(X, K) .+ bias)))).fused
+    @test launch_ranges([with_bias]) == [1:1]
+    @test only(queued(() -> @fuse Y32 .= conv(X, K))).fused === nothing
+    @test_throws "stored as Float32, or as BFloat16" queued(() -> @fuse host_array(Int32, 24, 24, 6, 8) .= conv(X, K))
     @test lazy_call(conv, X, K; flipped = true).flipped
     @test_throws "stride = 2" lazy_call(conv, X, K; stride = 2)
 end

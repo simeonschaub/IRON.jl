@@ -116,6 +116,17 @@ if npu_present()
         generic_plans() = count(p -> p.header !== nothing, matmul_plans())
         designs() = length(unique(IRON.design, matmul_plans()))
         stand_ins() = sum(p -> length(p.inputs) + length(p.outputs), matmul_plans())
+        # The statements that `f()` queues, without running them.
+        function queued(f)
+            storage = task_local_storage()
+            storage[IRON.PENDING_KEY] = IRON.Statement[]
+            try
+                f()
+                return copy(storage[IRON.PENDING_KEY])
+            finally
+                delete!(storage, IRON.PENDING_KEY)
+            end
+        end
 
         @testset "another sequence on a compiled design" begin
             words(n) = Tile{Int32, Tuple{n}}
@@ -255,9 +266,34 @@ if npu_present()
             W = [small(Int8, o, i) for (o, i) in ((300, 784), (100, 300), (10, 100))]
             b = [small(Int32, o) for o in (300, 100, 10)]
             y = quiet(() -> quantized(map(NPUArray, (X, W[1], b[1], W[2], b[2], W[3], b[3]))..., 7))
-            h1 = layer(W[1], X, b[1], 7)
-            @test Array(y) == layer(W[3], layer(W[2], h1, b[2], 7), b[3], 7; f = identity)
+            expected = layer(W[3], layer(W[2], layer(W[1], X, b[1], 7), b[2], 7), b[3], 7; f = identity)
+            @test Array(y) == expected
             @test generic_plans() == length(matmul_plans()) == 1
+            IRON.empty_plans!()
+        end
+
+        @testset "destinations of another element type" begin
+            # A destination of `BFloat16` stores what the expression computes
+            # converted, in the cores: with a function, without one, by `mul!`,
+            # and of a convolution.
+            IRON.empty_plans!()
+            A, B, v = ints(130, 700), ints(700, 300), ints(130)
+            a, b, bias = NPUArray(A), NPUArray(B), NPUArray(v)
+            product = exact(A) * exact(B)
+            h = NPUArray{BFloat16}(undef, 130, 300)
+            quiet(() -> @fuse h .= relu.(a * b .+ bias))
+            @test Array(h) == BFloat16.(max.(product .+ exact(v), 0))
+            quiet(() -> @fuse h .= a * b)
+            @test Array(h) == BFloat16.(product)
+            fill!(h, zero(BFloat16))
+            quiet(() -> mul!(h, a, b))
+            @test Array(h) == BFloat16.(product)
+            # Three launches of two kinds: the conversion alone is one function.
+            @test generic_plans() == length(matmul_plans()) == 2
+            x, w = ints(16, 16, 1, 8), ints(5, 5, 1, 6)
+            y = NPUArray{BFloat16}(undef, 12, 12, 6, 8)
+            quiet(() -> @fuse y .= conv(NPUArray(x), NPUArray(w)))
+            @test Array(y) == BFloat16.(conv(exact(x), exact(w)))
             IRON.empty_plans!()
         end
 

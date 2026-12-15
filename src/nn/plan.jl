@@ -31,7 +31,11 @@ function fused_conv!(y::NPUArray, fused, c::Conv, arguments)
     (y === c.x || y === c.w || any(a -> a === y, arguments)) && error(
         "IRON: the destination of a convolution cannot be one of its operands"
     )
-    fused === nothing && eltype(y) !== Float32 && (fused = identity_epilogue(Float32, 4))
+    fused === nothing && eltype(y) !== Float32 && ((fused, _, arguments) = fuse_conv(as_eltype(eltype(y), c)))
+    result_eltype(fused, Float32) === eltype(y) || error(
+        "IRON: this expression computes $(result_eltype(fused, Float32)) elements, \
+        which are not stored into an array of $(eltype(y))"
+    )
     enqueue!(Statement(fused, y, c, collect(Any, arguments)))
     return y
 end
