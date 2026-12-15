@@ -352,6 +352,6 @@ fused_world(::Nothing) = UInt(0)
 # the function is whatever the sizes of its arrays are (the rows of the columns
 # it reduces excepted, which the code depends on), and `fused_world`, which says
 # what code its Julia functions stand for. The sizes and element types of a
-# stage are its own part of a key (see `launch_key` and `conv_key`).
+# stage are its own part of a key (see `launch_key`).
 fused_key(f::Epilogue) = f.key
 fused_key(::Nothing) = nothing

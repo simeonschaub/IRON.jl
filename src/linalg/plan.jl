@@ -447,17 +447,24 @@ function code_world(@nospecialize(f), @nospecialize(types::Type{<:Tuple}))
     return max(code.min_world, instance.def.primary_world)
 end
 
-# What identifies a launch: the kind of every op, the code of its function, and
-# how the arrays connect them. Called with `MATMUL_PLANS_LOCK` held.
-function launch_key(ops::AbstractVector{MatMulOp})
-    _, uses = launch_arrays(ops)
-    return [
-        (
-            fused_key(op.fused), fused_world(op.fused), eltype(op.a), eltype(op.b),
-            eltype(op.c), size(op), use, length(op.arguments),
-        ) for (op, use) in zip(ops, uses)
-    ]
+# What identifies a launch, or any run of ops: the kind of every op, the code of
+# its function, and how the arrays connect them. Called with `MATMUL_PLANS_LOCK`
+# held.
+function launch_key(ops::AbstractVector)
+    arrays = Any[]
+    function position(x)
+        i = findfirst(y -> y === x, arrays)
+        i === nothing || return i
+        push!(arrays, x)
+        return length(arrays)
+    end
+    return [(op_kind(op), map(position, op_arrays(op))) for op in ops]
 end
+
+op_kind(op::MatMulOp) =
+    (fused_key(op.fused), fused_world(op.fused), eltype(op.a), eltype(op.b), eltype(op.c), size(op))
+# The arrays of `op`: its operands, its result and the vectors its function takes.
+op_arrays(op::MatMulOp) = Any[storage(op.a), storage(op.b), op.c, filter(x -> x isa NPUArray, op.arguments)...]
 
 """
     matmul_plan(ops) -> MatMulPlan
@@ -498,6 +505,7 @@ function empty_plans!()
             @lock plan.lock close_design!(design(plan))
         end
         empty!(MATMUL_PLANS)
+        empty!(SCHEDULES)
         empty!(GENERIC_DESIGNS)
         empty!(FUSED_WORLDS)
     end
@@ -988,19 +996,38 @@ function flush!()
     return nothing
 end
 
-# Run the products and convolutions `ops` in order, as few launches as they can
-# share. If one fails, what the ops from its launch on were to store is marked
-# undefined.
+# The launches of every kind of run of ops met so far, as the ops of each.
+const SCHEDULES = Dict{Any, Vector{UnitRange{Int}}}()
+
+# The products and convolutions `ops` as launches: as few as they can share, each
+# of consecutive ops. What can share one is worked out once for a kind of run.
+function schedule(ops::AbstractVector)
+    length(ops) == 1 && return [1:1]
+    return lock(MATMUL_PLANS_LOCK) do
+        get!(SCHEDULES, (SHAPE_GENERIC[], launch_key(ops))) do
+            launches, start = UnitRange{Int}[], 1
+            for i in 2:(length(ops) + 1)
+                (i <= length(ops) && shares_launch(ops[start:(i - 1)], ops[i])) && continue
+                push!(launches, start:(i - 1))
+                start = i
+            end
+            launches
+        end
+    end
+end
+
+# Run the products and convolutions `ops` in order, as the launches of their
+# `schedule`. If one fails, what the ops from its launch on were to store is
+# marked undefined.
 function run_ops!(ops::AbstractVector)
-    start = 1
+    done = 0
     try
-        for i in 2:(length(ops) + 1)
-            (i <= length(ops) && shares_launch(ops[start:(i - 1)], ops[i])) && continue
-            run_launch(ops[start:(i - 1)])
-            start = i
+        for launch in schedule(ops)
+            run_launch(ops[launch])
+            done = last(launch)
         end
     catch
-        for op in ops[start:end]
+        for op in ops[(done + 1):end]
             destination(op).undefined = "the $(op_name(op)) that was to store into it \
                 did not complete, as its launch, or one before it, failed"
         end

@@ -205,15 +205,8 @@ function conv_arrays(ops::AbstractVector{ConvOp})
     return arrays, uses
 end
 
-function conv_key(ops::AbstractVector{ConvOp})
-    _, uses = conv_arrays(ops)
-    return [
-        (
-            :conv, fused_key(op.fused), fused_world(op.fused), size(op.x), size(op.w),
-            eltype(op.y), use, length(op.arguments),
-        ) for (op, use) in zip(ops, uses)
-    ]
-end
+op_kind(op::ConvOp) = (:conv, fused_key(op.fused), fused_world(op.fused), size(op.x), size(op.w), eltype(op.y))
+op_arrays(op::ConvOp) = Any[op.x, op.y, filter(a -> a isa NPUArray, op.arguments)...]
 
 """
     conv_plan(ops) -> ConvPlan
@@ -223,7 +216,7 @@ kept like those of [`matmul_plan`](@ref).
 """
 function conv_plan(ops::AbstractVector{ConvOp})
     return lock(MATMUL_PLANS_LOCK) do
-        get!(() -> make_conv_plan(ops), CONV_PLANS, conv_key(ops))
+        get!(() -> make_conv_plan(ops), CONV_PLANS, launch_key(ops))
     end
 end
 const CONV_PLANS = Dict{Any, ConvPlan}()

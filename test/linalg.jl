@@ -1343,6 +1343,18 @@ end
     @test inner_layouts(Int8, [784, 512, 512]) == [(k = 16, K = 784), (k = 16, K = 512), (k = 16, K = 512)]
     @test launch_layout(ops) === nothing
     @test launch_layout(ops[1:2]) === nothing
+    # What shares a launch is worked out once for a kind of run of ops: the same
+    # layers of other arrays are found again, and those connected differently
+    # are not.
+    kinds = length(IRON.SCHEDULES)
+    @test IRON.schedule(ops) == [1:1, 2:3] && length(IRON.SCHEDULES) == kinds + 1
+    again = [
+        layer(host_array(Int8, 512, N), W1, x, p -> bc(shift_round_saturate, Int8, bc(-, bc(+, p, b1, b2), b3), 7)),
+        ops[2], ops[3],
+    ]
+    @test IRON.schedule(again) == [1:1, 2:3] && length(IRON.SCHEDULES) == kinds + 2
+    again[2] = layer(h2, W2, again[1].c, p -> bc(shift_round_saturate, Int8, bc(+, p, b1), 7))
+    @test IRON.schedule(again) === IRON.schedule(ops) && length(IRON.SCHEDULES) == kinds + 2
     @test first(launch_layout(ops[1:1])).k == 56
     @test first(launch_layout(ops[2:3])).k == 64
 
