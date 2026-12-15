@@ -120,12 +120,15 @@ end
         @test RegionIR.callee(ir, op) !== nothing
     end
     @test_throws "takes 3 arguments" inline!(ir, RegionIR.ROOT, plus, Any[RegionIR.Literal(+), x])
-    # A function that returns from inside a branch is not copied wrongly.
+    # A function that returns from inside a branch: RegionIR's `inline!` gives
+    # the branch a result, and the copy of this package refuses.
     branches(x::Int) = x > 0 ? 1 : 2
     early, _ = structured(branches, (Int,))
     scratch = RegionIR.IR(Any[Nothing, Int])
-    if any(op -> RegionIR.kind(early, op) == k"core.if", RegionIR.ops(early, RegionIR.ROOT)) &&
-            RegionIR.kind(early, RegionIR.terminator(early, RegionIR.ROOT)) != k"core.return"
-        @test_throws "returns from inside" inline!(scratch, RegionIR.ROOT, early, Any[RegionIR.Literal(branches), RegionIR.arguments(scratch, RegionIR.ROOT)[2]])
+    inlined() = inline!(scratch, RegionIR.ROOT, early, Any[RegionIR.Literal(branches), RegionIR.arguments(scratch, RegionIR.ROOT)[2]])
+    if isdefined(RegionIR, :inline!)
+        @test inlined() isa RegionIR.Value
+    elseif RegionIR.kind(early, RegionIR.terminator(early, RegionIR.ROOT)) != k"core.return"
+        @test_throws "returns from inside" inlined()
     end
 end

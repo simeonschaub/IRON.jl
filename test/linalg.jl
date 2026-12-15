@@ -175,6 +175,25 @@ end
     @test fused === epilogue_of(x -> unevaluated.(relu.(x .+ host_array(BFloat16, 64))))
     @test product === p
     @test length(arguments) == 1 && arguments[1] === bias
+    # Its code for a column of a tile of the product: the structured code of `+`
+    # and `relu` for vectors, four vectors to a column.
+    let A = Tile{Float32, Tuple{64, 64, 1}}, E = Tile{BFloat16, Tuple{64, 4, 1}}
+        ir = RegionIR.IR(Any[Nothing, A, A, E, Int])
+        builder = RegionIR.Builder(ir)
+        acc, out, ev, j = RegionIR.arguments(ir, RegionIR.ROOT)[2:end]
+        IRON.column_code!(builder, fused, A, A, E, acc, out, ev, j, Val(64), Float32)
+        RegionIR.return!(builder, RegionIR.Literal(nothing))
+        RegionIR.verify(ir; profile = :single_exit)
+        kinds = RegionIR.Kind[]
+        called = Any[]
+        RegionIR.walk(ir) do op
+            push!(kinds, RegionIR.kind(ir, op))
+            RegionIR.kind(ir, op) in (k"julia.call", k"julia.invoke") && push!(called, something(RegionIR.callee(ir, op)))
+        end
+        @test !any(k -> startswith(string(k), "npu.") || startswith(string(k), "scf."), kinds)
+        @test count(==(IRON.vload), called) == 8 && count(==(IRON.vstore!), called) == 4
+        @test !(relu in called) && !(IRON.inlined_call in called)
+    end
 
     # The same vector twice is one argument.
     fused, _, arguments = fuse(lazy(shifted_relu, lazy(+, p, bias, other), bias))
