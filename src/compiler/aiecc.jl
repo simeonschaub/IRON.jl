@@ -69,8 +69,8 @@ function run_tool(cmd::Cmd, log::AbstractString)
 end
 
 """
-    aiecc_compile(mlir_file; workdir, xclbin, insts, flags=String[], verbose=false)
-        -> (xclbin, insts)
+    aiecc_compile(mlir_file; workdir, xclbin, insts, flags=String[], verbose=false,
+                  checkpoint=nothing) -> (xclbin, insts)
 
 Compile the AIE MLIR in `mlir_file` to an NPU `xclbin` and its NPU instruction
 stream (`insts`, a little-endian `UInt32` blob), returning the two paths.
@@ -87,6 +87,9 @@ compiler calls their floating-point routines by name. Override it to point at
 another llvm-aie.
 
 `flags` are passed through to `aiecc` verbatim.
+
+With `checkpoint`, a directory, `aiecc` also saves the build there as it stands
+at the placed and routed design (see [`read_checkpoint`](@ref)).
 """
 function aiecc_compile(
         mlir_file::AbstractString;
@@ -101,6 +104,11 @@ function aiecc_compile(
     isdir(workdir) || mkpath(workdir)
     rm(xclbin; force = true)
     rm(insts; force = true)
+    # `aiecc` names its outputs by the names given and writes them where it runs,
+    # so it runs in the directory of the xclbin, which the instructions share.
+    dirname(abspath(xclbin)) == dirname(abspath(insts)) ||
+        error("IRON: aiecc writes the xclbin and the instructions to one directory")
+    directory = dirname(abspath(xclbin))
     args = String[
         "--peano=$peano",
         "--get-npu-insts", "--npu-insts-name=$(basename(insts))",
@@ -109,13 +117,17 @@ function aiecc_compile(
         "--no-progress",            # the one-line progress display assumes a terminal
     ]
     # With a checkpoint, the build stops at the placed and routed design, the
-    # xclbin and the instructions, and saves all three under `checkpoint`; the
-    # placed design is what instructions for other runtime sequences are made
-    # from (see `aiecc_instructions`).
+    # xclbin and the instructions, and saves all three; the placed design is
+    # what instructions for other runtime sequences are made from (see
+    # `aiecc_instructions`). The command line is recorded in the checkpoint and
+    # used again wherever it is resumed, so its paths are relative.
+    built = joinpath(workdir, "built")
     if checkpoint !== nothing
+        rm(built; force = true, recursive = true)
         rm(checkpoint; force = true, recursive = true)
+        args[findfirst(startswith("--tmpdir="), args)] = "--tmpdir=$(relpath(workdir, directory))"
         push!(
-            args, "--checkpoint=$checkpoint",
+            args, "--checkpoint=$(relpath(built, directory))",
             "--cut=$CHECKPOINT_IR,$(basename(xclbin)),$(basename(insts))",
         )
     end
@@ -125,23 +137,27 @@ function aiecc_compile(
     # it spawns are found through `--peano` above. `xclbinutil`, the last step that
     # packages the xclbin, is instead located via PATH (or next to aiecc) -- and it
     # ships in `xrt_jll`, a different artifact, so put that bin on PATH. Without it
-    # aiecc skips xclbin generation with only a warning and no error. aiecc names
-    # its outputs by the names given, and writes them where it runs, so it runs in
-    # the directory of the xclbin, which the instructions share.
-    dirname(abspath(xclbin)) == dirname(abspath(insts)) ||
-        error("IRON: aiecc writes the xclbin and the instructions to one directory")
+    # aiecc skips xclbin generation with only a warning and no error.
     xrt_bin = joinpath(xrt_jll.artifact_dir, "bin")
+    input = checkpoint === nothing ? abspath(mlir_file) : relpath(mlir_file, directory)
     cmd = addenv(
-        Cmd(`$(aiecc()) $(abspath(mlir_file)) $args`; dir = dirname(abspath(xclbin))),
+        Cmd(`$(aiecc()) $input $args`; dir = directory),
         "PATH" => xrt_bin * ":" * get(ENV, "PATH", ""),
     )
     run_tool(cmd, joinpath(workdir, "aiecc.log"))
     if checkpoint !== nothing
         # A cut build leaves its outputs in the checkpoint only.
         for file in (xclbin, insts)
-            saved = joinpath(checkpoint, basename(file), basename(file))
+            saved = joinpath(built, basename(file), basename(file))
             isfile(saved) && cp(saved, file; force = true)
         end
+        # The checkpoint that other sequences resume is cut at the placed design
+        # alone: `aiecc` makes it of the one it just wrote, which takes no build.
+        recut = Cmd(
+            `$(aiecc()) --resume=$(relpath(joinpath(built, CHECKPOINT_MANIFEST), directory)) --cut=$CHECKPOINT_IR --checkpoint=$(relpath(checkpoint, directory))`;
+            dir = directory,
+        )
+        run_tool(recut, joinpath(workdir, "aiecc-checkpoint.log"))
     end
     # aiecc can exit 0 having generated the NPU instructions but no xclbin -- a
     # failed place/route or core compile that it does not propagate to its exit
@@ -161,13 +177,51 @@ end
 # runtime sequence are made and nothing else (see `aiecc --emit-dot`).
 const CHECKPOINT_IR = "input_with_addresses.mlir"
 
-"""
-    checkpoint_ir(checkpoint) -> String
+# The file of a checkpoint that `aiecc --resume` is given.
+const CHECKPOINT_MANIFEST = "manifest.json"
 
-The placed and routed design that `aiecc_compile` saved in the directory
-`checkpoint`, as MLIR text.
 """
-checkpoint_ir(dir::AbstractString) = read(joinpath(dir, CHECKPOINT_IR, CHECKPOINT_IR), String)
+    Checkpoint
+
+What `aiecc` saved of a build that was cut at the placed and routed design (see
+`aiecc --checkpoint` and `--cut` in `tools/aiecc/README.md` of MLIR-AIE):
+`design`, the placed design as MLIR text, `manifest`, the file `aiecc` wrote to
+resume the build from, kept as it is, and `insts`, the name the build gives its
+instructions. [`aiecc_instructions`](@ref) resumes it with another runtime
+sequence in the design.
+"""
+struct Checkpoint
+    manifest::String
+    design::String
+    insts::String
+end
+
+"""
+    read_checkpoint(dir, insts) -> Checkpoint
+
+The checkpoint that `aiecc_compile` saved in the directory `dir`, of a build that
+names its instructions `insts`. A checkpoint is `manifest.json` and, for the
+edge it was cut at, a directory of the edge's name with the file of that name;
+anything else is an `aiecc` that this version of IRON does not know how to
+resume.
+"""
+function read_checkpoint(dir::AbstractString, insts::AbstractString)
+    manifest = joinpath(dir, CHECKPOINT_MANIFEST)
+    design = joinpath(dir, CHECKPOINT_IR, CHECKPOINT_IR)
+    (isfile(manifest) && isfile(design)) || error(
+        "IRON: aiecc's checkpoint in $dir is not laid out as that of mlir-aie 1.5: \
+        $CHECKPOINT_MANIFEST and $CHECKPOINT_IR/$CHECKPOINT_IR are expected, and it \
+        holds $(isdir(dir) ? join(readdir(dir), ", ") : "nothing")"
+    )
+    text = read(manifest, String)
+    # The manifest is aiecc's to write and read. All IRON needs of it is that it
+    # resumes at the placed design and nowhere else.
+    count("\"name\"", text) == 1 && occursin("\"$CHECKPOINT_IR\"", text) || error(
+        "IRON: aiecc's checkpoint in $dir does not resume at $CHECKPOINT_IR alone; \
+        its manifest is\n$text"
+    )
+    return Checkpoint(text, read(design, String), String(insts))
+end
 
 """
     splice_sequence(design, sequence) -> String
@@ -218,46 +272,38 @@ function splice_sequence(design::AbstractString, sequence::AbstractString)
 end
 
 """
-    aiecc_instructions(design, sequence; workdir, peano, flags) -> Vector{UInt32}
+    aiecc_instructions(checkpoint, sequence; workdir) -> Vector{UInt32}
 
 The NPU instructions of the runtime sequence `sequence` (the text of an
-`aie.runtime_sequence` op) for `design`, the placed design that a checkpointed
-build saved (see [`checkpoint_ir`](@ref)): what `aiecc` would make of the design
-with this sequence, without placing, routing or compiling anything again. The
-sequence must use only what the design has: its FIFOs to and from the host, and
-as many host buffers as the sequence it was compiled with.
+`aie.runtime_sequence` op) for the design of `checkpoint`, a [`Checkpoint`](@ref)
+of a build: what `aiecc` would make of the design with this sequence, without
+placing, routing or compiling anything again. The sequence must use only what
+the design has: its FIFOs to and from the host, and as many host buffers as the
+sequence it was compiled with.
 
-This resumes `aiecc` from a checkpoint of its own making, whose placed design is
-the one given with its sequence replaced.
+This is `aiecc --resume` on the checkpoint as `aiecc` saved it, in which the
+placed design has its sequence replaced: an intermediate result that is changed
+before the build goes on, which is what a checkpoint is for. The build goes on
+with the command line of the one that was cut, so with its flags and toolchain.
 """
 function aiecc_instructions(
-        design::AbstractString, sequence::AbstractString;
-        workdir::AbstractString = mktempdir(),
-        peano::AbstractString = AIE_LLVM_Toolchain_jll.artifact_dir,
-        flags::AbstractVector{<:AbstractString} = String[],
+        checkpoint::Checkpoint, sequence::AbstractString; workdir::AbstractString = mktempdir(),
     )
-    dir = joinpath(workdir, "checkpoint")
+    dir = joinpath(workdir, "resumed")
     rm(dir; force = true, recursive = true)
-    mkpath(joinpath(dir, CHECKPOINT_IR))
-    write(joinpath(dir, CHECKPOINT_IR, CHECKPOINT_IR), splice_sequence(design, sequence))
-    # The manifest of a checkpoint cut at the placed design: the command line the
-    # graph is rebuilt from, and the one artifact on the cut.
-    quoted(s) = "\"" * escape_string(s) * "\""
-    argv = [
-        "aiecc", "--peano=$peano", "--get-npu-insts", "--npu-insts-name=insts.bin",
-        "--no-progress", flags..., "aie.mlir",
-    ]
+    mkpath(joinpath(dir, "checkpoint", CHECKPOINT_IR))
+    write(joinpath(dir, "checkpoint", CHECKPOINT_MANIFEST), checkpoint.manifest)
     write(
-        joinpath(dir, "manifest.json"), """
-        {"argv": [$(join(map(quoted, argv), ", "))],
-         "frontier": [{"descriptor": {"items": [{"key": $(quoted(CHECKPOINT_IR)), "path": $(quoted(CHECKPOINT_IR))}]},
-                       "dir": $(quoted(CHECKPOINT_IR)), "name": $(quoted(CHECKPOINT_IR))}]}
-        """
+        joinpath(dir, "checkpoint", CHECKPOINT_IR, CHECKPOINT_IR),
+        splice_sequence(checkpoint.design, sequence),
     )
-    insts = joinpath(dir, "insts.bin")
-    cmd = Cmd(`$(aiecc()) --resume=manifest.json --get=insts.bin`; dir)
+    insts = joinpath(dir, checkpoint.insts)
+    cmd = Cmd(`$(aiecc()) --resume=checkpoint/$CHECKPOINT_MANIFEST --get=$(checkpoint.insts)`; dir)
     run_tool(cmd, joinpath(workdir, "aiecc.log"))
-    isfile(insts) || error("IRON: aiecc wrote no instruction stream to $insts")
+    isfile(insts) || error(
+        "IRON: aiecc resumed the checkpoint and wrote no instructions to $insts; \
+        this version of IRON resumes checkpoints as mlir-aie 1.5 does"
+    )
     bytes = read(insts)
     length(bytes) % sizeof(UInt32) == 0 ||
         error("IRON: instruction stream is not a whole number of 32-bit words")

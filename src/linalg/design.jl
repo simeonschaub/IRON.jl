@@ -752,7 +752,7 @@ end
     shim_columns(design) -> Dict{String, Int}
 
 The column of the shim tile that each FIFO between the host and the placed
-`design` (MLIR text, see [`checkpoint_ir`](@ref)) was given, by the FIFO's name.
+`design` (MLIR text, see [`Checkpoint`](@ref)) was given, by the FIFO's name.
 """
 function shim_columns(design::AbstractString)
     found = Dict{String, Int}()

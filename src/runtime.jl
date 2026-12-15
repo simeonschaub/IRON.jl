@@ -126,13 +126,10 @@ mutable struct CompiledProgram
     program::Program
     xclbin::Vector{UInt8}
     insts::Vector{UInt32}
-    # The placed and routed design as MLIR text, kept when the program was compiled
-    # with `checkpoint = true` so that other runtime sequences can be run on it (see
-    # `instructions`); empty otherwise.
-    checkpoint::String
-    # The flags the program was compiled with, with which the instructions of other
-    # sequences are made too.
-    flags::Vector{String}
+    # What `aiecc` saved of the build at the placed and routed design, kept when
+    # the program was compiled with `checkpoint = true` so that other runtime
+    # sequences can be run on it (see `instructions`); `nothing` otherwise.
+    checkpoint::Union{Nothing, Checkpoint}
     # The launch context and instruction buffer, opened lazily on the first run! and
     # reused. `nothing` until then; the XRT objects are released with the CompiledProgram
     # by the GC. `xclbin_obj` and `hwctx` are held only to keep the kernel usable.
@@ -229,7 +226,8 @@ function compile(
             mlir_file; workdir, xclbin = xclbin_file, peano, flags, verbose, checkpoint = saved,
         )
         checkpoint || return pack_design(read(xclbin), read(insts))
-        return pack_parts([read(xclbin), read(insts), Vector{UInt8}(checkpoint_ir(saved))])
+        kept = read_checkpoint(saved, basename(insts))
+        return pack_parts([read(xclbin), read(insts), map(Vector{UInt8}, (kept.manifest, kept.design, kept.insts))...])
     end
     # aiecc, the Peano tools it runs, and xclbinutil from XRT all shape the output.
     toolchain = map(artifact_identity, (mlir_aie_jll.artifact_dir, peano, xrt_jll.artifact_dir))
@@ -237,22 +235,22 @@ function compile(
         ObjCache.get!(
             build, checkpoint ? "IRON/checkpointed-design" : "IRON/design",
             toolchain..., join(flags, '\0'), mlir;
-            schema = 1, persistable = true,
+            schema = checkpoint ? 2 : 1, persistable = true,
         )
     else
         build()
     end
     if checkpoint
-        xclbin, insts, placed = unpack_parts(packed)
+        xclbin, insts, kept... = unpack_parts(packed)
         length(insts) % sizeof(UInt32) == 0 ||
             error("IRON: instruction stream is not a whole number of 32-bit words")
         return CompiledProgram(
-            p, xclbin, collect(reinterpret(UInt32, insts)), String(placed), collect(String, flags),
+            p, xclbin, collect(reinterpret(UInt32, insts)), Checkpoint(map(String, kept)...),
             nothing, nothing, nothing, nothing,
         )
     end
     xclbin, insts = unpack_design(packed)
-    return CompiledProgram(p, xclbin, insts, "", collect(String, flags), nothing, nothing, nothing, nothing)
+    return CompiledProgram(p, xclbin, insts, nothing, nothing, nothing, nothing, nothing)
 end
 
 """
@@ -283,16 +281,17 @@ say the same workers, links and FIFOs, and as many buffers. Only the runtime
 sequence is generated and lowered to instructions; no core is compiled and the
 xclbin is `compiled`'s, so this takes a fraction of a second where compiling the
 program would take aiecc's whole build. That the workers are the same is the
-caller's to know: they are not compiled to compare them.
+caller's to know: they are not compiled to compare them. `aiecc` makes the
+instructions with the flags and the toolchain `compiled` was built with.
 
 With `cache = true` the instructions are kept in the on-disk object cache, keyed
-on the placed design and the sequence, as [`compile`](@ref) keeps designs.
+on what `aiecc` saved of the design and on the sequence, as [`compile`](@ref)
+keeps designs.
 """
 function instructions(
         c::CompiledProgram, p::Program; cache::Bool = true, workdir::AbstractString = mktempdir(),
-        peano::AbstractString = AIE_LLVM_Toolchain_jll.artifact_dir,
     )
-    isempty(c.checkpoint) && error(
+    c.checkpoint === nothing && error(
         "IRON: a design runs other runtime sequences only if it was compiled with \
         `checkpoint = true`"
     )
@@ -318,12 +317,12 @@ function instructions(
         )
     end
     sequence = generate_sequence(p)
-    build() = reinterpret(UInt8, aiecc_instructions(c.checkpoint, sequence; workdir, peano, flags = c.flags))
-    toolchain = map(artifact_identity, (mlir_aie_jll.artifact_dir, peano))
-    bytes = if cache && !any(isnothing, toolchain)
+    build() = reinterpret(UInt8, aiecc_instructions(c.checkpoint, sequence; workdir))
+    toolchain = artifact_identity(mlir_aie_jll.artifact_dir)
+    bytes = if cache && toolchain !== nothing
         ObjCache.get!(
-            () -> collect(build()), "IRON/instructions", toolchain..., join(c.flags, '\0'),
-            c.checkpoint, sequence; schema = 1, persistable = true,
+            () -> collect(build()), "IRON/instructions", toolchain,
+            c.checkpoint.manifest, c.checkpoint.design, sequence; schema = 2, persistable = true,
         )
     else
         collect(build())
