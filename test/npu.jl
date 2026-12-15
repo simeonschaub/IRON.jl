@@ -1,5 +1,18 @@
-# Tests that run designs on an NPU, each result against the host. They are skipped
-# on a machine without one.
+# Tests that run designs on an NPU: the shape-generic designs and the runtime
+# sequences they are built on, each result against the host. `runtests.jl`
+# includes this file when the machine has an NPU (see `npu_present`), and it also
+# runs on its own:
+#
+#     julia --project=test test/npu.jl
+#
+# The first run compiles the designs, which the on-disk cache then keeps.
+
+using IRON
+using IRON: MATMUL_PLANS, matmul_plan
+using BFloat16s: BFloat16
+using NNlib: relu, softmax
+using Random: Xoshiro
+using Test
 
 # Whether an NPU is there to run on: the accelerator device of the driver, unless
 # `IRON_TEST_NPU=0` asks to leave it alone.
@@ -8,10 +21,16 @@ npu_present() = get(ENV, "IRON_TEST_NPU", "1") != "0" && isdir("/dev/accel") &&
 
 # What one core running `kernel` on the tiles `a` and `b` leaves in its output
 # tile, of type `C`.
-function run_on_npu(kernel, a::Array, b::Array, ::Type{C}) where {C <: Tile}
+function run_on_core(kernel, a::Array, b::Array, ::Type{C}) where {C <: Tile}
     A, B = Tile{eltype(a), Tuple{size(a)...}}, Tile{eltype(b), Tuple{size(b)...}}
+    fa, fb, fc = ObjectFifo{A}("a"), ObjectFifo{B}("b"), ObjectFifo{C}("c")
+    rt = Runtime()
+    start!(rt, Worker(kernel, [consumer(fa), consumer(fb), producer(fc)]))
+    fill!(rt, producer(fa), 1)
+    fill!(rt, producer(fb), 2)
+    drain!(rt, consumer(fc), 3)
     compiled = redirect_stdio(; stdout = devnull, stderr = devnull) do
-        IRON.compile(kernel_program(kernel, A, B, C))
+        IRON.compile(Program(npu2, rt, [A, B, C]))
     end
     c = NPUArray{eltype(C)}(undef, C)
     IRON.run!(compiled, NPUArray(a), NPUArray(b), c)
@@ -19,8 +38,19 @@ function run_on_npu(kernel, a::Array, b::Array, ::Type{C}) where {C <: Tile}
     return Array(c)
 end
 
+function widened_difference!(a::Tile{Float32, Tuple{16}}, b::Tile{BFloat16, Tuple{16}}, o::Tile{Float32, Tuple{16}})
+    wide = Vec{16, Float32}(vload(Vec{16, BFloat16}, b, 1))
+    vstore!(vload(Vec{16, Float32}, a, 1) - wide, o, 1)
+    return nothing
+end
+
 function narrows_one!(a::Tile{Int32, Tuple{64}}, b::Tile{Int32, Tuple{64}}, o::Tile{Int8, Tuple{64}})
     vstore!(vsrs(Vec{64, Int8}, vload(Vec{64, Int32}, a, 1), Int32(2)), o, 1)
+    return nothing
+end
+
+function shifted_right!(a::Tile{T, Tuple{N}}, b::Tile{T, Tuple{N}}, o::Tile{T, Tuple{N}}) where {T, N}
+    vstore!(xor(vload(Vec{N, T}, a, 1) >> 3, vload(Vec{N, T}, b, 1) >> 1), o, 1)
     return nothing
 end
 
@@ -33,20 +63,20 @@ function orders!(a::Tile{BFloat16, Tuple{N}}, b::Tile{BFloat16, Tuple{N}}, o::Ti
 end
 
 if npu_present()
-    @testset "on the NPU" begin
+    @testset "one core on the NPU" begin
         @testset "subtracting a widened vector" begin
             # Small integers, so that every difference is exact.
             a = Float32[3i - 20 for i in 1:16]
             b = BFloat16[7 - i for i in 1:16]
-            c = run_on_npu(subtracts_widened!, a, b, Tile{Float32, Tuple{16}})
+            c = run_on_core(widened_difference!, a, b, Tile{Float32, Tuple{16}})
             @test c == a .- Float32.(b)
         end
 
         @testset "narrowing saturates and rounds halves upwards" begin
             a = Int32[-1000, -514, -513, -512, -6, -2, -1, 0, 1, 2, 5, 6, 506, 509, 510, 1000]
             a = repeat(a, 4)
-            c = run_on_npu(narrows_one!, a, a, Tile{Int8, Tuple{64}})
-            @test c == [shift_round_saturate(Int8, x, 2) for x in a]
+            c = run_on_core(narrows_one!, a, a, Tile{Int8, Tuple{64}})
+            @test c == [IRON.shift_round_saturate(Int8, x, 2) for x in a]
             @test extrema(c) == (-128, 127)
         end
 
@@ -56,7 +86,7 @@ if npu_present()
             y = BFloat16[-0.0, 0.0, -0.0, 0.0, 1.0, 1.0, NaN, NaN, -1.5, 3.0, 2.0, -2.0, 0.5, -1.0, -1.0, 7.0]
             for N in (16, 32)
                 a, b = repeat(x, N ÷ 16), repeat(y, N ÷ 16)
-                c = run_on_npu(orders!, a, b, Tile{BFloat16, Tuple{N}})
+                c = run_on_core(orders!, a, b, Tile{BFloat16, Tuple{N}})
                 @test c == BFloat16.(2 .* (a .< b) .+ (a .== b))
             end
         end
@@ -66,9 +96,130 @@ if npu_present()
             for (T, N) in ((Int8, 64), (Int16, 32), (Int32, 16))
                 a, b = rand(rng, T, N), rand(rng, T, N)
                 a[1:4] .= (typemin(T), typemax(T), T(-1), T(7))
-                c = run_on_npu(shifts_right!, a, b, Tile{T, Tuple{N}})
+                c = run_on_core(shifted_right!, a, b, Tile{T, Tuple{N}})
                 @test c == @. xor(a >> 3, b >> 1)
             end
         end
     end
+end
+
+if npu_present()
+    @testset "on the NPU" begin
+        rng = Xoshiro(7)
+        # Small integers, so that every product and sum is exact in `Float32` and
+        # in `BFloat16` and the results are compared for equality.
+        ints(dims...) = BFloat16.(rand(rng, -4:4, dims...))
+        exact(x) = Float32.(Float64.(x))
+        quiet(f) = redirect_stdio(f; stdout = devnull, stderr = devnull)
+        generic_plans() = count(p -> p.header !== nothing, values(MATMUL_PLANS))
+        designs() = length(unique(IRON.design, values(MATMUL_PLANS)))
+
+        @testset "another sequence on a compiled design" begin
+            words(n) = Tile{Int32, Tuple{n}}
+            function add_one_tile(a, b)
+                for i in 1:256
+                    b[i] = a[i] + Int32(1)
+                end
+                return nothing
+            end
+            function program(n)
+                of_in, of_out = ObjectFifo{words(256)}("in"), ObjectFifo{words(256)}("out")
+                rt = Runtime()
+                start!(rt, Worker(add_one_tile, [consumer(of_in), producer(of_out)]))
+                fill!(rt, producer(of_in), 1)
+                drain!(rt, consumer(of_out), 2)
+                return Program(npu2, rt, [words(n), words(n)])
+            end
+            compiled = quiet(() -> IRON.compile(program(256); checkpoint = true))
+            for n in (256, 1024, 4096)
+                sequence = quiet(() -> IRON.instructions(compiled, program(n)))
+                x = NPUArray(rand(rng, Int32(-100):Int32(100), n))
+                y = NPUArray(zeros(Int32, n))
+                IRON.run!(sequence, x, y)
+                @test Array(y) == Array(x) .+ Int32(1)
+            end
+            IRON.close_design!(compiled)
+        end
+
+        @testset "plain products of any size" begin
+            IRON.empty_plans!()
+            # Whole tiles, columns and rows that are not, the smallest sizes, odd
+            # sizes that take stand-ins, very tall and very wide ones, and more
+            # rows than one pass over the array takes.
+            shapes = [
+                (64, 64, 64), (130, 700, 300), (16, 64, 16), (18, 66, 19), (63, 65, 33), (10, 64, 100),
+                (2050, 64, 20), (16, 64, 4100), (1100, 130, 257), (62, 64, 63),
+            ]
+            for (M, K, N) in shapes
+                A, B = ints(M, K), ints(K, N)
+                C = quiet(() -> NPUArray(A) * NPUArray(B))
+                @test Array(C) == exact(A) * exact(B)
+            end
+            @test generic_plans() == length(shapes)
+            # Sizes with the same tiles share a design.
+            @test designs() < length(shapes)
+            # Each size has a design of its own with the shape-generic ones off,
+            # and the same result.
+            try
+                IRON.SHAPE_GENERIC[] = false
+                A, B = ints(130, 700), ints(700, 300)
+                C = quiet(() -> NPUArray(A) * NPUArray(B))
+                @test Array(C) == exact(A) * exact(B)
+                @test generic_plans() == length(shapes)
+            finally
+                IRON.SHAPE_GENERIC[] = true
+            end
+        end
+
+        @testset "fused products of any size" begin
+            IRON.empty_plans!()
+            for (M, K, N) in [(512, 784, 1024), (130, 700, 300), (100, 130, 77), (16, 64, 16), (33, 65, 127)]
+                A, B, v = ints(M, K), ints(K, N), ints(M)
+                a, b, bias = NPUArray(A), NPUArray(B), NPUArray(v)
+                expected = max.(exact(A) * exact(B) .+ exact(v), 0)
+                c = quiet(() -> @fuse relu.(a * b .+ bias))
+                @test Array(c) == expected
+                h = quiet(() -> @fuse BFloat16.(relu.(a * b .+ bias)))
+                @test Array(h) == BFloat16.(expected)
+                # A number that the cores take at run time.
+                s = quiet(() -> @fuse 0.5f0 .* (a * b))
+                @test Array(s) ≈ 0.5f0 .* (exact(A) * exact(B))
+            end
+            @test generic_plans() == length(MATMUL_PLANS) == 15
+            # The softmax of columns that a tile holds.
+            for (M, K, N) in [(10, 512, 1000), (64, 100, 77), (3, 70, 16)]
+                A, B, v = ints(M, K) ./ BFloat16(8), ints(K, N) ./ BFloat16(8), ints(M)
+                a, b, bias = NPUArray(A), NPUArray(B), NPUArray(v)
+                p = quiet(() -> @fuse softmax(a * b .+ bias; dims = 1))
+                @test isapprox(Array(p), softmax(exact(A) * exact(B) .+ exact(v); dims = 1); rtol = 1.0e-4, atol = 1.0e-7)
+            end
+            @test generic_plans() == length(MATMUL_PLANS) == 18
+        end
+
+        @testset "networks of any size" begin
+            IRON.empty_plans!()
+            @fuse function network(x, W1, b1, W2, b2, W3, b3)
+                h1 = BFloat16.(relu.(W1 * x .+ b1))
+                h2 = BFloat16.(relu.(W2 * h1 .+ b2))
+                return softmax(W3 * h2 .+ b3; dims = 1)
+            end
+            for (d0, d1, d2, d3, N) in [(784, 512, 512, 10, 1024), (100, 512, 256, 10, 300), (784, 300, 100, 10, 1000), (66, 130, 258, 7, 50)]
+                X = ints(d0, N)
+                W = [BFloat16.(rand(rng, -2:2, o, i)) ./ BFloat16(16) for (o, i) in ((d1, d0), (d2, d1), (d3, d2))]
+                b = [ints(o) ./ BFloat16(4) for o in (d1, d2, d3)]
+                arrays = map(NPUArray, (X, W[1], b[1], W[2], b[2], W[3], b[3]))
+                p = quiet(() -> network(arrays...))
+                expected = network(map(exact, (X, W[1], b[1], W[2], b[2], W[3], b[3]))...)
+                @test isapprox(Array(p), expected; rtol = 5.0e-2, atol = 1.0e-3)
+                @test all(x -> isapprox(x, 1; atol = 1.0e-5), sum(Array(p); dims = 1))
+            end
+            # Every network was one launch on a shape-generic design, and the
+            # first two, whose layers have the same tiles, shared theirs.
+            @test generic_plans() == length(MATMUL_PLANS) == 4
+            @test designs() <= 3
+            IRON.empty_plans!()
+        end
+    end
+else
+    @info "No NPU here: the tests that run on one are skipped"
 end
