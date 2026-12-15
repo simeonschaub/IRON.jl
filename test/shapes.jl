@@ -314,6 +314,29 @@ end
         @test cores(own) == cores(mlir) && own != mlir
     end
 
+    @testset "designs compiled ahead of time" begin
+        # The designs of plain products by their sizes: both of these take tiles
+        # of 32 rows and 16 columns on 8 columns of the array.
+        saved = copy(IRON.GENERIC_DESIGNS)
+        try
+            empty!(IRON.GENERIC_DESIGNS)
+            quiet(f) = redirect_stdio(f; stdout = devnull, stderr = devnull)
+            @test quiet(() -> IRON.precompile_classes([(130, 64), (256, 700, 100)])) == 1
+            @test length(IRON.GENERIC_DESIGNS) == 1
+            design = only(values(IRON.GENERIC_DESIGNS))
+            @test design.compiled.checkpoint !== nothing && length(design.shims) == 8 + 4 + 8
+            # It is the design that a product of these sizes then asks for.
+            layout, _ = generic_layout(plain(256, 700, 100))
+            @test (layout.m, layout.n, generic_cols(layout.stages)) == (32, 16, 8)
+            @test IRON.generic_design(layout; cols = 8, header = 4) === design
+            @test_throws "does not run on a shape-generic design" IRON.precompile_classes([(64, 8)])
+            @test_throws "(M, N) or (M, K, N)" IRON.precompile_classes([(64,)])
+        finally
+            empty!(IRON.GENERIC_DESIGNS)
+            merge!(IRON.GENERIC_DESIGNS, saved)
+        end
+    end
+
     @testset "fused launches" begin
         relu(x) = max(x, zero(x))
         function fused_op(M, K, N; out = Float32)
@@ -327,7 +350,7 @@ end
         kind(ops) = begin
             layout, _ = generic_layout(ops)
             cols = generic_cols(layout.stages)
-            IRON.generic_kind(ops, layout; cols, header = 5)
+            IRON.generic_kind(layout; cols, header = 5)
         end
         # A function, its vector arguments and what the result is stored as are
         # the kind of a launch; its sizes are not, as far as the tiles are the

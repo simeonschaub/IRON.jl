@@ -650,6 +650,21 @@ and batches of fewer than 16 columns. `IRON.SHAPE_GENERIC[] = false` gives every
 launch its own design again. `examples/matmul_shapes.jl` multiplies matrices of
 random sizes both ways.
 
+The designs of plain products can be compiled before any product needs them, on
+a machine without an NPU too:
+
+```julia
+IRON.precompile_classes([(512, 1024), (10, 1024)])   # those for products of these rows and columns
+IRON.precompile_classes()                             # all 80 of them, several seconds each
+```
+
+They go to the on-disk cache that every session takes its designs from. The
+designs of fused launches are compiled when a launch first runs and kept the
+same way. What is left for the first product of a process is to compile the
+Julia code that makes its plan, about 5 s: IRON makes the design and the
+runtime sequence of a small product while it is precompiled, so that most of
+that code is compiled with the package.
+
 Two properties of the arithmetic to know. The `Float32` accumulation of the vector
 unit does not always round to nearest: a sum can differ from IEEE arithmetic in
 its last bit, so results are compared with a tolerance unless every sum is exact.

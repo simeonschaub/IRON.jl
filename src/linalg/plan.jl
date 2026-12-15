@@ -602,7 +602,7 @@ function make_plan(ops::AbstractVector{MatMulOp})
     if generic
         # The headers are the buffer after all others.
         cols = generic_cols(stages)
-        shared = generic_design(ops, layout; cols, header = kept + 1, compiling)
+        shared = generic_design(layout; cols, header = kept + 1, compiling)
         sequence = instructions(shared.compiled, generic_program(layout; cols, header = kept + 1, shared.shims))
         return MatMulPlan(
             layout, sequence, inputs, intermediates, arguments, outputs,
@@ -675,8 +675,9 @@ generic_cols(stages::AbstractVector{MatMulStage}) = nextpow(2, maximum(s -> s.co
 """
     generic_layout(ops) -> Union{Nothing, Tuple{MatMulLayout, Vector}}
 
-The layout of the launch of `ops` on a shape-generic design, as
-[`launch_layout`](@ref) returns it, or `nothing` if the launch has a design made
+The layout of the launch of `ops` on a shape-generic design, a
+[`MatMulLayout`](@ref) and for every product the sizes of the padded stand-ins
+its matrices need, or `nothing` if the launch has a design made
 for its sizes: with `IRON.SHAPE_GENERIC[]` off, and for what the shape-generic
 designs do not compute.
 
@@ -745,11 +746,11 @@ end
 # The shape-generic designs of this session, by kind of launch.
 const GENERIC_DESIGNS = Dict{Any, GenericDesign}()
 
-# What a shape-generic design is compiled for, of the launch of `ops` laid out as
-# `layout`: the tiles, the columns of cores, the number of buffers, and of every
-# product how much of a tile it uses, its function with the code that has now,
-# and what it is stored as.
-function generic_kind(ops::AbstractVector{MatMulOp}, layout::MatMulLayout; cols::Integer, header::Integer)
+# What a shape-generic design is compiled for, of a launch laid out as `layout`:
+# the tiles, the columns of cores, the number of buffers, and of every product
+# how much of a tile it uses, its function with the code that has now, and what
+# it is stored as.
+function generic_kind(layout::MatMulLayout; cols::Integer, header::Integer)
     return (
         layout.m, layout.k, layout.n, layout.rows, Int(cols), Int(header),
         [(s.tilerows, s.fused, fused_world(s.fused, BFloat16), s.out) for s in layout.stages],
@@ -757,9 +758,9 @@ function generic_kind(ops::AbstractVector{MatMulOp}, layout::MatMulLayout; cols:
 end
 
 """
-    generic_design(ops, layout; cols, header, compiling) -> GenericDesign
+    generic_design(layout; cols, header, compiling) -> GenericDesign
 
-The shape-generic design of launches of the kind of `ops`, laid out as `layout`
+The shape-generic design of launches of the kind that is laid out as `layout`
 (see [`generic_layout`](@ref)) on `cols` columns of cores with `header` host
 buffers: compiled the first time it is asked for in a session, or taken from the
 on-disk cache, which holds one design for every kind whatever the sizes (see
@@ -767,14 +768,66 @@ on-disk cache, which holds one design for every kind whatever the sizes (see
 `aiecc` in `workdir`. Called with `MATMUL_PLANS_LOCK` held.
 """
 function generic_design(
-        ops::AbstractVector{MatMulOp}, layout::MatMulLayout;
-        cols::Integer, header::Integer, compiling = build -> build(mktempdir()),
+        layout::MatMulLayout; cols::Integer, header::Integer, compiling = build -> build(mktempdir()),
     )
-    return get!(GENERIC_DESIGNS, generic_kind(ops, layout; cols, header)) do
+    return get!(GENERIC_DESIGNS, generic_kind(layout; cols, header)) do
         program = generic_program(layout; cols, header, canonical = true)
         compiled = compiling(workdir -> compile(program; workdir, checkpoint = true))
         GenericDesign(compiled, shim_columns(compiled.checkpoint.design))
     end
+end
+
+"""
+    IRON.precompile_classes(sizes = nothing) -> Int
+
+Compile shape-generic designs of plain products of `BFloat16` matrices before a
+product needs them, and return how many there are. They go to the on-disk cache
+that every session takes its designs from (see [`compile`](@ref)), so this is
+something to run once, when a program is installed or built: a design takes
+`aiecc` several seconds, which the first product on it otherwise waits for. It
+needs the toolchain and no NPU. Designs that the cache already has are not
+compiled again.
+
+`sizes` lists products as `(M, N)` or `(M, K, N)`, their rows and columns, and
+the designs are those that such products run on. With `nothing` they are all 80
+of them: tiles of 16, 32, 48 and 64 rows and of 4, 8, 16, 32 and 64 columns, on
+1, 2, 4 and 8 columns of the array.
+
+Launches with fused functions have designs by their functions too (see
+[`generic_layout`](@ref)), which are compiled when a launch first runs and then
+kept the same way: running a network once on a machine with an NPU is what
+compiles its designs ahead of time.
+"""
+function precompile_classes(sizes = nothing)
+    T = BFloat16
+    k = inner_layout(T, 64).k
+    classes = if sizes === nothing
+        vec([(m, n, cols) for m in tile_choices(T).m, n in GENERIC_WIDTHS, cols in (1, 2, 4, 8)])
+    else
+        array(X, dims...) = NPUArray{X, 2}(nothing, Matrix{X}(undef, dims...))
+        unique!(
+            map(sizes) do size
+                M, N = first(size), last(size)
+                length(size) in (2, 3) || error("IRON: a product is given as (M, N) or (M, K, N), got $size")
+                found = generic_layout([MatMulOp(nothing, array(Float32, M, N), array(T, M, k), array(T, k, N), Any[])])
+                found === nothing && error(
+                    "IRON: a product of $M rows and $N columns does not run on a \
+                    shape-generic design" * (SHAPE_GENERIC[] ? "" : ": `IRON.SHAPE_GENERIC[]` is off")
+                )
+                layout = first(found)
+                (layout.m, layout.n, generic_cols(layout.stages))
+            end
+        )
+    end
+    for (m, n, cols) in classes
+        stage = MatMulStage(;
+            M = cols * m, bands = 1, cols, tilerows = m, K = k, N = GENERIC_ROWS * n, out = acctype(T),
+            a = 1, b = 2, c = 3,
+        )
+        layout = MatMulLayout(m, k, n, GENERIC_ROWS, [stage], T, T)
+        @lock MATMUL_PLANS_LOCK generic_design(layout; cols, header = 4)
+    end
+    return length(classes)
 end
 
 # The buffer of headers of the launch laid out as `layout` on a shape-generic
