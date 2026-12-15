@@ -15,9 +15,11 @@ receives handles and passes them to [`acquire!`](@ref) and [`release!`](@ref).
 """
 struct FifoHandle{Name, Port, T <: Tile} end
 
-fifo_name(::Type{FifoHandle{Name, Port, T}}) where {Name, Port, T} = String(Name)
-fifo_port(::Type{FifoHandle{Name, Port, T}}) where {Name, Port, T} = Port
-tiletype(::Type{FifoHandle{Name, Port, T}}) where {Name, Port, T} = T
+# What a handle type says, read from its parameters: not compiled again for
+# every FIFO of a design, each of which has a handle type of its own.
+fifo_name(@nospecialize(H::Type{<:FifoHandle})) = String(H.parameters[1]::Symbol)
+fifo_port(@nospecialize(H::Type{<:FifoHandle})) = H.parameters[2]
+tiletype(@nospecialize(H::Type{<:FifoHandle})) = H.parameters[3]::Type
 
 """
     acquire!(fifo) -> Tile

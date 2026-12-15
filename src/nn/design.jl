@@ -177,12 +177,12 @@ function conv_program(
 
     cols = CONV_COLUMNS
     Wt = Tile{BFloat16, Tuple{16, columns}}
-    x_in = [ObjectFifo{Tile{BFloat16, Tuple{4 * X}}}("x_in$c") for c in 1:cols]
-    x = [ObjectFifo{Tile{BFloat16, Tuple{X}}}("x$(r)_$c") for r in 1:4, c in 1:cols]
-    w_in = [ObjectFifo{Wt}("w_in$c") for c in 1:cols]
-    w = [ObjectFifo{Wt}("w$c") for c in 1:cols]
-    y = [ObjectFifo{Tile{O, Tuple{Y}}}("y$(r)_$c") for r in 1:4, c in 1:cols]
-    y_out = [ObjectFifo{Tile{O, Tuple{4 * Y}}}("y_out$c") for c in 1:cols]
+    x_in = ObjectFifo[ObjectFifo{Tile{BFloat16, Tuple{4 * X}}}("x_in$c") for c in 1:cols]
+    x = ObjectFifo[ObjectFifo{Tile{BFloat16, Tuple{X}}}("x$(r)_$c") for r in 1:4, c in 1:cols]
+    w_in = ObjectFifo[ObjectFifo{Wt}("w_in$c") for c in 1:cols]
+    w = ObjectFifo[ObjectFifo{Wt}("w$c") for c in 1:cols]
+    y = ObjectFifo[ObjectFifo{Tile{O, Tuple{Y}}}("y$(r)_$c") for r in 1:4, c in 1:cols]
+    y_out = ObjectFifo[ObjectFifo{Tile{O, Tuple{4 * Y}}}("y_out$c") for c in 1:cols]
 
     rt = Runtime()
     core_stages = map(stages) do s

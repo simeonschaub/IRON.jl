@@ -389,8 +389,8 @@ function matmul_program(
     # what the tiles leave of the memory; `aiecc` rejects a design that needs more.
     (is_decoded(TA) || is_decoded(TB)) && (stack += (CORE_MEMORY - used) ÷ 64 * 64)
 
-    a_in = [ObjectFifo{Tile{TA, Tuple{ma, ka}}}("a_in$c") for c in 1:cols]
-    b_in = [ObjectFifo{Tile{TB, Tuple{kb, nb}}}("b_in$r") for r in 1:rows]
+    a_in = ObjectFifo[ObjectFifo{Tile{TA, Tuple{ma, ka}}}("a_in$c") for c in 1:cols]
+    b_in = ObjectFifo[ObjectFifo{Tile{TB, Tuple{kb, nb}}}("b_in$r") for r in 1:rows]
     # A core's tiles: plain matrices, the chunks of an operand that is decoded,
     # or for `Int8` strips of 8 rows, which the memory tiles make of the matrices
     # they hold and undo for the result.
@@ -398,19 +398,19 @@ function matmul_program(
     as_strips(r, p, q) = strips ?
         (; to_stream = x -> PermutedDimsArray(reshape(x, r, p ÷ r, q), (1, 3, 2))) : (;)
     as_matrix = strips ? (; to_stream = x -> PermutedDimsArray(x, (1, 3, 2))) : (;)
-    a = [
+    a = ObjectFifo[
         ObjectFifo{strips ? Tile{T, Tuple{R, k, m ÷ R}} : Tile{TA, Tuple{ma, ka, 1}}}("a$c"; as_strips(R, m, k)...)
             for c in 1:cols
     ]
-    b = [
+    b = ObjectFifo[
         ObjectFifo{strips ? Tile{T, Tuple{RB, n, k ÷ RB}} : Tile{TB, Tuple{kb, nb, 1}}}("b$r"; as_strips(RB, k, n)...)
             for r in 1:rows
     ]
-    c_core = [
+    c_core = ObjectFifo[
         ObjectFifo{Tile{OC, Tuple{R, n, m ÷ R}}}("c$(r)_$c"; depth = 1, as_matrix...)
             for r in 1:rows, c in 1:cols
     ]
-    c_out = [ObjectFifo{Tile{OC, Tuple{m, n, rows}}}("c_out$c"; depth = 1) for c in 1:cols]
+    c_out = ObjectFifo[ObjectFifo{Tile{OC, Tuple{m, n, rows}}}("c_out$c"; depth = 1) for c in 1:cols]
 
     # The pairs of operand tiles in a product: whole ones, and a last one that
     # starts `k` before the end of K.
@@ -441,7 +441,7 @@ function matmul_program(
                 }()
             )
         end
-        endpoints = [consumer(a[c]), consumer(b[r]), producer(c_core[r, c])]
+        endpoints = Endpoint[consumer(a[c]), consumer(b[r]), producer(c_core[r, c])]
         tile = (c - 1, r + 1)
         worker = Worker(
             staged_core, endpoints, buffers, Tuple(core_stages); manual = true, tile,
@@ -1041,23 +1041,23 @@ function matmul_program(
     # buffer one strip of `r` rows after another; `to_stream` is handed the buffer
     # in the shape of the FIFO's own tile, hence the `reshape`.
     strips(x, r, p, q) = PermutedDimsArray(reshape(x, r, p ÷ r, q), (1, 3, 2))
-    a_in = [ObjectFifo{Tile{T, Tuple{m, k}}}("a_in$c") for c in 1:cols]
-    b_in = [ObjectFifo{Tile{T, Tuple{k, n}}}("b_in$r") for r in 1:rows]
-    a = [
+    a_in = ObjectFifo[ObjectFifo{Tile{T, Tuple{m, k}}}("a_in$c") for c in 1:cols]
+    b_in = ObjectFifo[ObjectFifo{Tile{T, Tuple{k, n}}}("b_in$r") for r in 1:rows]
+    a = ObjectFifo[
         ObjectFifo{Tile{T, Tuple{R, k, m ÷ R}}}("a$c"; to_stream = x -> strips(x, R, m, k))
             for c in 1:cols
     ]
-    b = [
+    b = ObjectFifo[
         ObjectFifo{Tile{T, Tuple{Q, n, k ÷ Q}}}("b$r"; to_stream = x -> strips(x, Q, k, n))
             for r in 1:rows
     ]
     # A core sends its C tile as a plain `m x n` matrix, undoing the strips.
-    c_core = [
+    c_core = ObjectFifo[
         ObjectFifo{Tile{S, Tuple{R, n, m ÷ R}}}(
             "c$(r)_$c"; depth = 1, to_stream = x -> PermutedDimsArray(x, (1, 3, 2)),
         ) for r in 1:rows, c in 1:cols
     ]
-    c_out = [ObjectFifo{Tile{S, Tuple{m, n, rows}}}("c_out$c"; depth = 1) for c in 1:cols]
+    c_out = ObjectFifo[ObjectFifo{Tile{S, Tuple{m, n, rows}}}("c_out$c"; depth = 1) for c in 1:cols]
 
     rt = Runtime()
     # The multiply of tiles of 32 columns spills more than a core's default stack
@@ -1145,28 +1145,28 @@ function matmul_transposed_program(
     strips(x, p, q) = PermutedDimsArray(reshape(x, 8, p ÷ 8, q), (1, 3, 2))
     # A' and B reach a memory tile as `run x m` and `K x n` matrices and leave it
     # as strips; the cores receive `k` rows of that at a time.
-    a_in = [ObjectFifo{Tile{T, Tuple{run, m}}}("a_in$r") for r in 1:rows]
-    a = [
+    a_in = ObjectFifo[ObjectFifo{Tile{T, Tuple{run, m}}}("a_in$r") for r in 1:rows]
+    a = ObjectFifo[
         ObjectFifo{Tile{T, Tuple{run, m}}}(
             "a$r"; to_stream = x -> strips(x, run, m),
             consumer = Tile{T, Tuple{8, m, k ÷ 8}},
         ) for r in 1:rows
     ]
-    b_in = [ObjectFifo{Tile{T, Tuple{K, n}}}("b_in$c"; depth = 1) for c in 1:cols]
-    b = [
+    b_in = ObjectFifo[ObjectFifo{Tile{T, Tuple{K, n}}}("b_in$c"; depth = 1) for c in 1:cols]
+    b = ObjectFifo[
         ObjectFifo{Tile{T, Tuple{K, n}}}(
             "b$c"; depth = 1, consumer_depth = 2, repeat = bands,
             to_stream = x -> strips(x, K, n), consumer = Tile{T, Tuple{8, n, k ÷ 8}},
         ) for c in 1:cols
     ]
-    c_core = [
+    c_core = ObjectFifo[
         ObjectFifo{Tile{S, Tuple{8, n, m ÷ 8}}}(
             "c$(r)_$c"; depth = 1, to_stream = x -> PermutedDimsArray(x, (1, 3, 2)),
         ) for r in 1:rows, c in 1:cols
     ]
     # A column's C tiles leave in two blocks, of its odd and of its even core rows,
     # one through each of the shim's channels.
-    c_out = [
+    c_out = ObjectFifo[
         ObjectFifo{Tile{S, Tuple{m, n, rows ÷ 2}}}("c_out$(c)_$h"; depth = 1)
             for c in 1:cols, h in 1:2
     ]

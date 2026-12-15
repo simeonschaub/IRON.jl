@@ -457,7 +457,7 @@ Program(device::AIEDevice, rt::Runtime, argtypes::AbstractVector; name::Abstract
 # Collect every FIFO the design mentions, ordered by name for deterministic output.
 function fifos(p::Program)
     found = Dict{String, ObjectFifo}()
-    note(f) = (get!(found, f.name, f) === f) || error(
+    note(@nospecialize(f::ObjectFifo)) = (get!(found, f.name, f) === f) || error(
         "IRON: two different object FIFOs are both named \"$(f.name)\""
     )
     for w in p.runtime.workers, ep in w.endpoints
@@ -506,7 +506,7 @@ dma_limits(h::Holder) =
 
 # The stream dimensions of `fifo` for the DMA of `holder`, in elements of the
 # FIFO's tile; empty when `f` is `nothing`.
-function stream_dims(fifo::ObjectFifo, f, holder::Holder, side::AbstractString)
+function stream_dims(@nospecialize(fifo::ObjectFifo), f, holder::Holder, side::AbstractString)
     f === nothing && return Tuple{Int, Int}[]
     T = side == "from_stream" ? fifo.consumer : tiletype(fifo)
     what = "`$side` of object FIFO \"$(fifo.name)\""
@@ -627,7 +627,7 @@ end
 # paced by FIFO backpressure. Each iteration either acquires one tile per endpoint,
 # runs the kernel and releases them, or runs the worker's own program, which does
 # its acquiring and releasing itself.
-function emit_core_body!(ctx::IR.Context, w::Worker, scratch::Vector{IR.Value})
+function emit_core_body!(ctx::IR.Context, @nospecialize(w::Worker), scratch::Vector{IR.Value})
     body = IR.Block(IR.Type[], IR.Location[])
 
     lower = arith.constant(;
