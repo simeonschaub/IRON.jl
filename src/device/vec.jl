@@ -179,8 +179,8 @@ compare at 32 or 64 lanes of 16 bits and 16 of 32 for `vlt`, and at 16 to 64 lan
 of 16 bits and 16 or 32 lanes of 32 bits for `veq`; there is no comparison of
 8-bit lanes, only their `max` and `min`.
 
-Of floats, 16 or 32 lanes of `BFloat16` compare, and as sign and magnitude rather
-than as numbers: negative zero is less than zero and not equal to it.
+Of floats, 16 or 32 lanes of `BFloat16` compare, as numbers: negative zero is
+equal to zero, and a NaN is neither less than nor equal to anything.
 """
 function vlt end
 for op in (:vlt, :veq)

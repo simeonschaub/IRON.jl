@@ -24,6 +24,14 @@ function narrows_one!(a::Tile{Int32, Tuple{64}}, b::Tile{Int32, Tuple{64}}, o::T
     return nothing
 end
 
+# 2 where `a < b`, 1 where `a == b` and 0 elsewhere.
+function orders!(a::Tile{BFloat16, Tuple{N}}, b::Tile{BFloat16, Tuple{N}}, o::Tile{BFloat16, Tuple{N}}) where {N}
+    V = Vec{N, BFloat16}
+    x, y = vload(V, a, 1), vload(V, b, 1)
+    vstore!(vselect(vlt(x, y), V(2), vselect(veq(x, y), V(1), V(0))), o, 1)
+    return nothing
+end
+
 if npu_present()
     @testset "on the NPU" begin
         @testset "subtracting a widened vector" begin
@@ -40,6 +48,17 @@ if npu_present()
             c = run_on_npu(narrows_one!, a, a, Tile{Int8, Tuple{64}})
             @test c == [shift_round_saturate(Int8, x, 2) for x in a]
             @test extrema(c) == (-128, 127)
+        end
+
+        @testset "BFloat16 lanes compare as numbers" begin
+            # Signed zeros and NaNs among ordinary values.
+            x = BFloat16[0.0, -0.0, -0.0, 0.0, -0.0, NaN, 1.0, NaN, -1.5, 2.0, 3.0, -3.0, 0.5, -0.0, 0.0, 7.0]
+            y = BFloat16[-0.0, 0.0, -0.0, 0.0, 1.0, 1.0, NaN, NaN, -1.5, 3.0, 2.0, -2.0, 0.5, -1.0, -1.0, 7.0]
+            for N in (16, 32)
+                a, b = repeat(x, N ÷ 16), repeat(y, N ÷ 16)
+                c = run_on_npu(orders!, a, b, Tile{BFloat16, Tuple{N}})
+                @test c == BFloat16.(2 .* (a .< b) .+ (a .== b))
+            end
         end
     end
 end

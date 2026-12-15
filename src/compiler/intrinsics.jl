@@ -277,7 +277,7 @@ function check_integer_vector(f::Symbol, @nospecialize(V))
 end
 
 # Fail for a comparison of float vectors `V` that the vector unit does not have:
-# it compares `BFloat16` lanes, and those as their bits, sign and magnitude.
+# it compares `BFloat16` lanes only.
 function check_float_compare(name, @nospecialize(V))
     T, N = eltype(V), lanes(V)
     T <: AbstractFloat || return nothing

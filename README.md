@@ -422,8 +422,9 @@ by `n` compiles to `n` additions, so short shifts are worth arranging for too.
 There is no integer division.
 
 Of float vectors, 16 or 32 lanes of `BFloat16` compare with `vlt` and `veq`, as
-sign and magnitude: negative zero is less than zero and not equal to it. `Float32`
-lanes neither compare nor select; their bits do, as `Int32` lanes.
+numbers: negative zero is equal to zero, and a NaN is neither less than nor equal
+to anything. `Float32` lanes neither compare nor select; their bits do, as `Int32`
+lanes.
 
 A memory tile can also change the size of what it relays. A FIFO with a `consumer`
 tile type carries large objects, which the host fills in long contiguous runs, and
