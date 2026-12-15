@@ -4,10 +4,13 @@
 # NPU.
 
 using IRON: Conv, Pooled, Pool, ConvOp, ConvKernel, ConvStage, ConvStyle, lazy_call,
-    fuse_conv, conv_layout, conv_program, conv_geometry, pack_conv_weights!, object_length,
+    conv_layout, conv_program, conv_geometry, pack_conv_weights!, object_length,
     conv_rounds, weight_columns, column_view, shares_launch, conv_core_bytes, CORE_MEMORY,
     access_pattern
 using NNlib: conv, maxpool, DenseConvDims
+
+# The function of an expression in its type-level form.
+fuse_conv(bc) = ((f, p, a) = IRON.fuse_conv(bc); (IRON.to_fused(f), p, a))
 
 const NNlibExt = Base.get_extension(IRON, :IRONNNlibExt)
 

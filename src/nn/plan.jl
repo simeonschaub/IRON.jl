@@ -9,7 +9,7 @@ One convolution to compute: `y = fused(conv(x, w; flipped), arguments...)`, or
 `y = conv(x, w; flipped)` when `fused` is `nothing`.
 """
 struct ConvOp
-    fused::Union{Nothing, Fused}
+    fused::Union{Nothing, Fused, Epilogue}
     y::NPUArray
     x::NPUArray
     w::NPUArray
@@ -24,7 +24,7 @@ op_name(::ConvOp) = "convolution"
 function conv_kernel(op::ConvOp, G::Integer)
     W, H, Cin, _ = size(op.x)
     KW, KH, _, C = size(op.w)
-    F = op.fused === nothing ? Nothing : typeof(op.fused)
+    F = op.fused === nothing ? Nothing : typeof(to_fused(op.fused))
     return ConvKernel{G, (W, H, Cin), (KW, KH), C, F, eltype(op.y)}()
 end
 
@@ -43,7 +43,7 @@ function fused_conv!(y::NPUArray, fused, c::Conv, arguments)
     (y === c.x || y === c.w || any(a -> a === y, arguments)) && error(
         "IRON: the destination of a convolution cannot be one of its operands"
     )
-    fused === nothing && eltype(y) !== Float32 && (fused = Fused{Product, 0}())
+    fused === nothing && eltype(y) !== Float32 && (fused = identity_epilogue(Float32, 4))
     op = ConvOp(fused, y, c.x, c.w, c.flipped, collect(Any, arguments))
     queue = pending()
     if queue === nothing
@@ -209,7 +209,7 @@ function conv_key(ops::AbstractVector{ConvOp})
     _, uses = conv_arrays(ops)
     return [
         (
-            :conv, op.fused, fused_world(op.fused, BFloat16), size(op.x), size(op.w),
+            :conv, fused_key(op.fused), fused_world(op.fused, BFloat16), size(op.x), size(op.w),
             eltype(op.y), use, length(op.arguments),
         ) for (op, use) in zip(ops, uses)
     ]

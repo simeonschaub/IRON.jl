@@ -11,7 +11,7 @@ One product to compute: `c = fused(a * b, arguments...)`, or `c = a * b` when
 same in every row (see [`runtime_arguments`](@ref)).
 """
 struct MatMulOp
-    fused::Union{Nothing, Fused}
+    fused::Union{Nothing, Fused, Epilogue}
     c::NPUArray
     a::MatrixOperand
     b::MatrixOperand
@@ -351,11 +351,11 @@ function launch_layout(ops::AbstractVector{MatMulOp}; generic::Bool = false)
                 operands are $TA and $TB"
             )
             fused, reducing = split_columns(op.fused)
-            pass = column_pass(reducing, M, rows * mc ÷ m, columns, l.cols; out = ic)
+            pass = column_pass(to_fused(reducing), M, rows * mc ÷ m, columns, l.cols; out = ic)
         end
         push!(
             stages, MatMulStage(;
-                M = rows, l.bands, l.cols, l.tilerows, i.K, columns.N, fused, out = O,
+                M = rows, l.bands, l.cols, l.tilerows, i.K, columns.N, fused = to_fused(fused), out = O,
                 a = ia, b = ib, c = ic, columns = pass,
             )
         )
@@ -469,7 +469,7 @@ function launch_key(ops::AbstractVector{MatMulOp})
     _, uses = launch_arrays(ops)
     return [
         (
-            op.fused, fused_world(op.fused, operand_type(op)), eltype(op.a), eltype(op.b),
+            fused_key(op.fused), fused_world(op.fused, operand_type(op)), eltype(op.a), eltype(op.b),
             eltype(op.c), size(op), use, length(op.arguments),
         ) for (op, use) in zip(ops, uses)
     ]
@@ -516,6 +516,7 @@ function empty_plans!()
         empty!(MATMUL_PLANS)
         empty!(GENERIC_DESIGNS)
         empty!(FUSED_WORLDS)
+        empty!(CALL_WORLDS)
     end
     return nothing
 end
@@ -1090,8 +1091,16 @@ function fused_matmul!(c::NPUArray, fused, p::MatMul{S, T}, arguments) where {S,
     (c === p.a || c === p.b || any(x -> x === c, arguments)) && error(
         "IRON: the destination of a matrix product cannot be one of its operands"
     )
-    fused === nothing && eltype(c) !== S && (fused = Fused{Product, 0}())
-    if T === Int8 && fused !== nothing
+    fused === nothing && eltype(c) !== S && (fused = identity_epilogue(S, 2))
+    if T === Int8 && fused isa Epilogue
+        # What the cores apply 16 lanes at a time is the function up to the
+        # narrowing of an `Int8` result, and it leaves the product an `Int32`.
+        inner = eltype(c) === Int8 ? first(narrowing(fused)) : fused
+        result_eltype(inner, S) === S || error(
+            "IRON: the function fused into a product of Int8 matrices computes \
+            Int32 values from it, which `shift_round_saturate` can then narrow"
+        )
+    elseif T === Int8 && fused !== nothing
         # What the cores apply 16 lanes at a time is the function up to the
         # narrowing of an `Int8` result, and it leaves the product an `Int32`.
         tree = typeof(fused).parameters[1]

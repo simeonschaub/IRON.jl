@@ -1217,14 +1217,13 @@ function fuse(bc::Broadcast.Broadcasted)
     find_producer(bc) isa MatMul || error("IRON: this broadcast expression has no matrix product in it")
     e, v = record_expression(bc)
     product = e.lazy
-    v == e.product && return nothing, product, e.arguments
     e.shapes[v] == size(product) || error(
         "IRON: this expression has the size $(e.shapes[v]), and the cores compute \
         functions of a matrix product that have the size of the product, \
         $(size(product)). The sums or maxima of its columns are computed there \
         as part of such a function, as in `x ./ sum(x; dims = 1)`"
     )
-    return Fused{fused_tree(e, v), length(e.arguments)}(), product, e.arguments
+    return epilogue(e, v), product, e.arguments
 end
 
 function Base.copy(bc::Broadcast.Broadcasted{MatMulStyle})

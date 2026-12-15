@@ -36,6 +36,9 @@ struct Expression
     # first uses them: argument `q` is input `q + 1`.
     arguments::Vector{Any}
     argument_values::Vector{RegionIR.Value}
+    # The maps recorded so far, as what they were built from, and their values:
+    # the same function of the same values is one map.
+    maps::Vector{Any}
 end
 
 function Expression(lazy::Union{MatMul, Conv})
@@ -47,7 +50,7 @@ function Expression(lazy::Union{MatMul, Conv})
     )
     return Expression(
         ir, builder, lazy, product, Dict{RegionIR.Value, Dims}(product => size(lazy)),
-        IdDict{Any, RegionIR.Value}(), Any[], RegionIR.Value[],
+        IdDict{Any, RegionIR.Value}(), Any[], RegionIR.Value[], Any[],
     )
 end
 
@@ -103,9 +106,7 @@ function record_value!(e::Expression, r::ColumnReduction)
             "IRON: `$(r.op)` over the columns of a fused expression takes Float32 \
             values, which a product of BFloat16 matrices has; here they are $V"
         )
-        v = RegionIR.value!(
-            e.builder, k"npu.reduce_cols", x; type = Arr{Float32, 2}, attributes = (; op = r.op),
-        )
+        v = unique_value!(e, k"npu.reduce_cols", x, (; op = r.op), Arr{Float32, 2})
         e.shapes[v] = (1, e.shapes[x][2])
         v
     end
@@ -120,12 +121,21 @@ function record_value!(e::Expression, p::Pooled)
             convolution of BFloat16 arrays has; here they are $V. Convert around \
             the pooling: `BFloat16.(maxpool(...))`"
         )
-        v = RegionIR.value!(
-            e.builder, k"npu.pool", x; type = Arr{Float32, 4}, attributes = (; window = p.window),
-        )
+        v = unique_value!(e, k"npu.pool", x, (; window = p.window), Arr{Float32, 4})
         e.shapes[v] = pooled_size(e.shapes[x], p.window)
         v
     end
+end
+
+# The value of the operation of kind `k` on `x` with `attributes`: the one that
+# is recorded already if there is one.
+function unique_value!(e::Expression, k::RegionIR.Kind, x::RegionIR.Value, attributes::NamedTuple, @nospecialize(T))
+    ir = e.ir
+    for op in RegionIR.ops(ir, RegionIR.ROOT)
+        (RegionIR.kind(ir, op) == k && RegionIR.operand(ir, op, :x) == x && RegionIR.attributes(ir, op) === attributes) &&
+            return RegionIR.result(ir, op)
+    end
+    return RegionIR.value!(e.builder, k, x; type = T, attributes)
 end
 
 # The operands of a map that is being recorded, how each is broadcast, and what
@@ -263,9 +273,62 @@ function broadcast_shape(e::Expression, operands::MapOperands)
     return map(length, Broadcast.broadcast_shape(map(s -> map(Base.OneTo, s), shapes)...))
 end
 
-function record_value!(e::Expression, bc::Broadcast.Broadcasted)
-    operands = MapOperands()
-    body = typed_body(body_leaf!(e, operands, bc), operands)
+# Whether the tree `node` of a map's body takes elements of a value of the
+# expression, and whether it takes a value that a column shares.
+function takes(node, operands::MapOperands)
+    node isa BodyArgument && return (operands.bcast[node.index] === :elem, operands.bcast[node.index] === :col)
+    node isa BodyCall || return (false, false)
+    elements, columns = false, false
+    for arg in node.args
+        e, c = takes(arg, operands)
+        elements |= e
+        columns |= c
+    end
+    return elements, columns
+end
+
+same_body(a, b) = false
+same_body(a::BodyArgument, b::BodyArgument) = a.index == b.index
+same_body(a::BodyLiteral, b::BodyLiteral) = a.value === b.value
+same_body(a::BodyCall, b::BodyCall) = a.f === b.f && a.type === b.type &&
+    length(a.args) == length(b.args) && all(splat(same_body), zip(a.args, b.args))
+
+# `node` with only the operands it uses.
+function own_operands(node, operands::MapOperands)
+    own = MapOperands()
+    renumber(x) = x
+    function renumber(x::BodyArgument)
+        v = operands.values[x.index]
+        i = findfirst(==(v), own.values)
+        if i === nothing
+            push!(own.values, v)
+            push!(own.bcast, operands.bcast[x.index])
+            push!(own.types, operands.types[x.index])
+            i = length(own.values)
+        end
+        return BodyArgument(i)
+    end
+    renumber(x::BodyCall) = BodyCall(x.f, Any[renumber(arg) for arg in x.args], x.type)
+    return renumber(node), own
+end
+
+# `node` of a map that takes both single elements and values that a column
+# shares, with every part of it that takes only one of the two as a map of its
+# own: what a column shares is then computed once for it, and what is computed of
+# the elements before the first reduction can be told from what comes after.
+function separate!(e::Expression, node, operands::MapOperands)
+    node isa BodyCall || return node
+    elements, columns = takes(node, operands)
+    if elements != columns
+        body, own = own_operands(node, operands)
+        v = map_value!(e, body, own)
+        return body_argument!(operands, v, columns ? :col : :elem, eltype(node.type))
+    end
+    return BodyCall(node.f, Any[separate!(e, arg, operands) for arg in node.args], node.type)
+end
+
+# The value of the map with the body `body` of `operands`.
+function map_value!(e::Expression, body, operands::MapOperands)
     # The expression itself, where the broadcast does nothing to it.
     (body isa BodyArgument && operands.bcast[body.index] in (:elem, :col)) &&
         return operands.values[body.index]
@@ -274,13 +337,41 @@ function record_value!(e::Expression, bc::Broadcast.Broadcasted)
         "IRON: this broadcast expression does not depend on the " *
             (e.lazy isa Conv ? "convolution" : "matrix product") * " in it"
     )
+    if body isa BodyCall && body.f === shift_round_saturate && is_narrowing(e, body)
+        # The narrowing of a product of `Int8` matrices is an operation of its own.
+        inner, own = own_operands(body.args[2], operands)
+        x = map_value!(e, inner, own)
+        v = RegionIR.value!(e.builder, k"npu.narrow", x, RegionIR.Literal(body.args[3].value); type = Arr{Int8, 2})
+        e.shapes[v] = e.shapes[x]
+        return v
+    end
+    if all(takes(body, operands))
+        body = BodyCall(body.f, Any[separate!(e, arg, operands) for arg in body.args], body.type)
+        body, operands = own_operands(body, operands)
+    end
+    for (other, values, v) in e.maps
+        (values == operands.values && same_body(other, body)) && return v
+    end
     shape = broadcast_shape(e, operands)
     v = build_map!(
         e.builder, body, operands.values, operands.bcast, operands.types,
         Arr{eltype(T), length(shape)},
     )
     e.shapes[v] = shape
+    push!(e.maps, (body, operands.values, v))
     return v
+end
+
+# Whether the call `body` of `shift_round_saturate` is the narrowing of the
+# `Int32` values of a product of `Int8` matrices to `Int8` by a literal shift.
+is_narrowing(e::Expression, body::BodyCall) = argument_family(e.lazy) === Int8 && length(body.args) == 3 &&
+    body.args[1] isa BodyLiteral && body.args[1].value === Int8 &&
+    body.args[3] isa BodyLiteral && body.args[3].value isa Integer && body.type === lanes(Int8)
+
+function record_value!(e::Expression, bc::Broadcast.Broadcasted)
+    operands = MapOperands()
+    body = typed_body(body_leaf!(e, operands, bc), operands)
+    return map_value!(e, body, operands)
 end
 
 # The first matrix product or convolution in an expression, or `nothing`.
@@ -310,41 +401,10 @@ function record_expression(x)
     return e, record_value!(e, x)
 end
 
-# --- the type-level form ----------------------------------------------------------
-
-# The `Fused` tree of the value `v` of the expression `e`.
-function fused_tree(e::Expression, v::RegionIR.Value)
-    ir = e.ir
-    v == e.product && return Product
-    op = RegionIR.defining_op(ir, v)
-    k = RegionIR.kind(ir, op)
-    if k == k"npu.reduce_cols"
-        x = RegionIR.operand(ir, op, :x)
-        return Columnwise{typeof(RegionIR.attributes(ir, op).op), e.shapes[x][1], fused_tree(e, x)}
-    elseif k == k"npu.pool"
-        return Pool{RegionIR.attributes(ir, op).window, fused_tree(e, RegionIR.operand(ir, op, :x))}
-    end
-    k == k"npu.map" || error("IRON: a `$k` is not part of a fused function")
-    body = RegionIR.region(ir, op, :body)
-    bcast = RegionIR.attributes(ir, op).bcast
-    leaves = Dict{RegionIR.Value, Any}()
-    for (x, how, a) in zip(RegionIR.operands(ir, op, :args), bcast, RegionIR.arguments(ir, body))
-        leaves[a] = if how === :scalar
-            Scalar{input_index(ir, x) - 1, RegionIR.type(ir, x)}
-        elseif how === :row || how === :channel
-            Argument{input_index(ir, x) - 1}
-        else
-            fused_tree(e, x)
-        end
-    end
-    function node(x)
-        x isa RegionIR.Literal && return Literal{x.value}
-        haskey(leaves, x) && return leaves[x]
-        call = RegionIR.defining_op(ir, x)
-        f = something(RegionIR.callee(ir, call))
-        args = Any[node(arg) for arg in RegionIR.operands(ir, call, :args)]
-        f === convert_elements && return Apply{Type{args[1].parameters[1]}, Tuple{args[2:end]...}}
-        return Apply{typeof(f), Tuple{args...}}
-    end
-    return node(only(RegionIR.operands(ir, RegionIR.terminator(ir, body))))
+# The function that the value `v` of `e` is of its product, or `nothing` if `v`
+# is the product.
+function epilogue(e::Expression, v::RegionIR.Value)
+    v == e.product && return nothing
+    RegionIR.return!(e.builder, v)
+    return intern(e.ir, v, e.product, length(e.arguments), size(e.lazy, 1))
 end

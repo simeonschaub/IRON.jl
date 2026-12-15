@@ -5,7 +5,7 @@
 
 using IRON: MatMulOp, MatMulStage, Product, Argument, Literal, Scalar, Apply, lazy_product,
     fuse_products, launch_layout, row_layout, column_layout, inner_layout,
-    inner_layouts, is_staged, narrowing, pack_arguments!, fuse, node_type
+    inner_layouts, is_staged, narrowing, pack_arguments!, node_type
 using IRON: QuantizedMatrix, chunk_columns, chunk_rows, chunked, unchunked, stored_size,
     chunk_storage, chunk_values, operand_family, acctype, core_bytes, write_arguments!
 
@@ -46,6 +46,9 @@ function bits_tile!(a::Tile{Float32, Tuple{16}}, o::Tile{BFloat16, Tuple{32}})
     vstore!(vreinterpret(Vec{32, BFloat16}, vload(Vec{16, Float32}, a, 1)), o, 1)
     return nothing
 end
+
+# The function of an expression in its type-level form.
+fuse(bc) = ((f, p, a) = IRON.fuse(bc); (IRON.to_fused(f), p, a))
 
 @testset "integer and bit-level vector operations" begin
     ir = lower(select_tile!, Tuple{Tile{Int32, Tuple{32}}, Tile{Int32, Tuple{16}}})
@@ -161,50 +164,50 @@ end
     p = MatMul(A, B)
     lazy(f, args...) = Broadcast.broadcasted(f, args...)
 
-    fused, product, arguments = IRON.fuse(lazy(relu, lazy(+, p, bias)))
+    fused, product, arguments = fuse(lazy(relu, lazy(+, p, bias)))
     @test fused === Fused{Apply{typeof(relu), Tuple{Apply{typeof(+), Tuple{Product, Argument{1}}}}}, 1}()
     @test product === p
     @test length(arguments) == 1 && arguments[1] === bias
 
     # The same vector twice is one argument.
-    fused, _, arguments = IRON.fuse(lazy(shifted_relu, lazy(+, p, bias, other), bias))
+    fused, _, arguments = fuse(lazy(shifted_relu, lazy(+, p, bias, other), bias))
     @test fused isa Fused{
         Apply{typeof(shifted_relu), Tuple{Apply{typeof(+), Tuple{Product, Argument{1}, Argument{2}}}, Argument{1}}}, 2,
     }
     @test length(arguments) == 2
     # A `Float32` is compiled in.
-    fused, _, arguments = IRON.fuse(lazy(BFloat16, lazy(min, lazy(relu, p), 6.0f0)))
+    fused, _, arguments = fuse(lazy(BFloat16, lazy(min, lazy(relu, p), 6.0f0)))
     @test fused === Fused{Apply{Type{BFloat16}, Tuple{Apply{typeof(min), Tuple{Apply{typeof(relu), Tuple{Product}}, Literal{6.0f0}}}}}, 0}()
     @test isempty(arguments) && IRON.runtime_arguments(BFloat16, 6.0f0) === nothing
     # A number of the type of the vector arguments is taken at run time: a new
     # value is the same function.
-    fused, _, arguments = IRON.fuse(lazy(*, lazy(+, p, bias), BFloat16(0.5)))
+    fused, _, arguments = fuse(lazy(*, lazy(+, p, bias), BFloat16(0.5)))
     @test fused === Fused{Apply{typeof(*), Tuple{Apply{typeof(+), Tuple{Product, Argument{1}}}, Scalar{2, BFloat16}}}, 2}()
     @test arguments[1] === bias && arguments[2] === BFloat16(0.5)
-    @test IRON.fuse(lazy(*, lazy(+, p, bias), BFloat16(2)))[1] === fused
+    @test fuse(lazy(*, lazy(+, p, bias), BFloat16(2)))[1] === fused
     @test IRON.node_type(Scalar{1, BFloat16}, Float32, BFloat16) === Vec{16, BFloat16}
     # Numbers of other types are compiled in.
-    @test IRON.fuse(lazy(/, p, 2))[1] === Fused{Apply{typeof(/), Tuple{Product, Literal{2}}}, 0}()
+    @test fuse(lazy(/, p, 2))[1] === Fused{Apply{typeof(/), Tuple{Product, Literal{2}}}, 0}()
     # The product alone is no function at all.
-    @test IRON.fuse(lazy(identity, p))[1] === nothing
+    @test fuse(lazy(identity, p))[1] === nothing
 
     # The element type is the one broadcasting gives.
     @test Broadcast.combine_eltypes(relu, (lazy(+, p, bias),)) === Float32
     @test Broadcast.combine_eltypes(BFloat16, (lazy(relu, p),)) === BFloat16
     @test Broadcast.BroadcastStyle(typeof(p)) isa IRON.MatMulStyle
 
-    @test_throws "two" IRON.fuse(lazy(+, p, MatMul(A, host_array(BFloat16, 128, 256))))
-    @test_throws "one per row" IRON.fuse(lazy(+, p, host_array(BFloat16, 256)))
-    @test_throws "one per row" IRON.fuse(lazy(+, p, host_array(Float32, 64)))
-    @test_throws "vectors along its rows" IRON.fuse(lazy(+, p, host_array(BFloat16, 64, 256)))
-    @test_throws "captures" (y = 2.0f0; IRON.fuse(lazy(x -> x + y, p)))
-    @test_throws "cannot fuse" IRON.fuse(lazy(+, p, zeros(Float32, 64)))
+    @test_throws "two" fuse(lazy(+, p, MatMul(A, host_array(BFloat16, 128, 256))))
+    @test_throws "one per row" fuse(lazy(+, p, host_array(BFloat16, 256)))
+    @test_throws "one per row" fuse(lazy(+, p, host_array(Float32, 64)))
+    @test_throws "vectors along its rows" fuse(lazy(+, p, host_array(BFloat16, 64, 256)))
+    @test_throws "captures" (y = 2.0f0; fuse(lazy(x -> x + y, p)))
+    @test_throws "cannot fuse" fuse(lazy(+, p, zeros(Float32, 64)))
     # A function a core cannot run is rejected when the expression is evaluated.
-    @test_throws "`sin` cannot be fused" IRON.fuse(lazy(sin, p))
-    @test_throws "`log` cannot be fused" IRON.fuse(lazy(log, p))
+    @test_throws "`sin` cannot be fused" fuse(lazy(sin, p))
+    @test_throws "`log` cannot be fused" fuse(lazy(log, p))
     # Float32 lanes have a product and a quotient, made of BFloat16 multiplies.
-    @test IRON.fuse(lazy(*, p, 2.0f0))[1] === Fused{Apply{typeof(*), Tuple{Product, Literal{2.0f0}}}, 0}()
-    @test IRON.fuse(lazy(/, p, bias))[1] === Fused{Apply{typeof(/), Tuple{Product, Argument{1}}}, 1}()
+    @test fuse(lazy(*, p, 2.0f0))[1] === Fused{Apply{typeof(*), Tuple{Product, Literal{2.0f0}}}, 0}()
+    @test fuse(lazy(/, p, bias))[1] === Fused{Apply{typeof(/), Tuple{Product, Argument{1}}}, 1}()
     # Without a product there is nothing to fuse into, and no loop on the host.
     @test_throws "only fused into a matrix product" relu.(bias)
     @test_throws "only fused into a matrix product" bias .+ other

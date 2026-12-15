@@ -101,6 +101,10 @@ include("runtime.jl")
 include("packed.jl")
 include("mx.jl")
 
+include("fuse/regionir.jl")
+include("fuse/dialect.jl")
+include("fuse/epilogue.jl")
+
 include("linalg/quantized.jl")
 include("linalg/kernels.jl")
 include("linalg/fusion.jl")
@@ -112,8 +116,6 @@ include("nn/kernels.jl")
 include("nn/design.jl")
 include("nn/plan.jl")
 
-include("fuse/regionir.jl")
-include("fuse/dialect.jl")
 include("fuse/record.jl")
 
 function __init__()

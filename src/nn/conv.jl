@@ -189,7 +189,6 @@ end
 # The window a fused function pools with: 1 if it does not.
 pool_window(Tree::Type) = (nodes = pool_nodes(Tree); isempty(nodes) ? 1 : only(nodes).parameters[1])
 pool_window(::Fused{Tree}) where {Tree} = pool_window(Tree)
-pool_window(::Nothing) = 1
 
 has_elements(::Type{Pool{P, X}}) where {P, X} = has_elements(X)
 tree_world(::Type{Pool{P, X}}, S, T) where {P, X} = tree_world(X, S, T)
@@ -218,19 +217,19 @@ function fuse_conv(bc::Broadcast.Broadcasted)
     find_producer(bc) isa Conv || error("IRON: this broadcast expression has no convolution in it")
     e, v = record_expression(bc)
     product = e.lazy
-    v == e.product && return nothing, product, e.arguments
-    tree = fused_tree(e, v)
-    length(pool_nodes(tree)) <= 1 || error(
+    fused = epilogue(e, v)
+    fused === nothing && return nothing, product, e.arguments
+    length(poolings(fused)) <= 1 || error(
         "IRON: a convolution is pooled once in its cores; this expression has \
-        $(length(pool_nodes(tree))) different poolings of it"
+        $(length(poolings(fused))) different poolings of it"
     )
-    k = pool_window(tree)
+    k = pool_window(fused)
     e.shapes[v] == pooled_size(size(product), k) || error(
         "IRON: this expression has the size $(e.shapes[v]), and the cores compute \
         functions of a convolution that have its size, pooled or not: \
         $(pooled_size(size(product), k))"
     )
-    return Fused{tree, length(e.arguments)}(), product, e.arguments
+    return fused, product, e.arguments
 end
 
 function Base.copy(bc::Broadcast.Broadcasted{ConvStyle})
