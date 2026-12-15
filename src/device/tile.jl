@@ -44,9 +44,12 @@ Base.length(T::Type{<:Tile}) = prod(size(T))
 # that consumes it, silently erasing the kernel. `inferencebarrier` keeps the
 # result typed as `T` while blocking constant propagation, and `@noinline` keeps
 # the call visible in the IR instead of being inlined into its (meaningless) body.
+# The value behind the barrier does not matter, and it is not one of `T`: that
+# would need a method of the element type, which for `BFloat16` only a package
+# that IRON does not load has.
 
 @noinline function Base.getindex(tile::Tile{T}, I::Int...) where {T}
-    return Base.inferencebarrier(zero(T))::T
+    return Base.inferencebarrier(nothing)::T
 end
 
 @noinline function Base.setindex!(tile::Tile{T}, v::T, I::Int...) where {T}
