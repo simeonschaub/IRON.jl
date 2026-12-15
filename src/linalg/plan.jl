@@ -282,7 +282,12 @@ function launch_layout(ops::AbstractVector{MatMulOp}; generic::Bool = false)
     # are stored, and the other one is padded to that; a run of bytes starts on a
     # 32-bit word.
     inner = map(ops, plain) do op, i
-        is_grouped(TB) && return (k = BAND_ROWS, K = stored_size(TB, size(op.b))[1])
+        # The bands of a B in chunks run along K: with its last band stored
+        # as the last rows, that is the last tile, which overlaps the one before.
+        if is_grouped(TB)
+            K = size(op)[2]
+            return (k = BAND_ROWS, K = (end_aligned(TB, K) && !is_grouped(TA)) ? K : stored_size(TB, size(op.b))[1])
+        end
         is_grouped(TA) && return (k = BAND_ROWS, K = stored_size(TA, size(op.a))[2])
         (is_decoded(TA) || is_decoded(TB)) ? (k = i.k, K = cld(i.K, 4) * 4) : i
     end
@@ -311,7 +316,9 @@ function launch_layout(ops::AbstractVector{MatMulOp}; generic::Bool = false)
         O = eltype(op.c)
         mc = m * sizeof(OC) ÷ sizeof(O)
         if is_grouped(TA)
-            rows = stored_size(TA, size(op.a))[1]
+            # The bands are the blocks of rows: with the last one stored as the
+            # last rows they overlap, and the result has the rows of the product.
+            rows = end_aligned(TA, M) ? M : stored_size(TA, size(op.a))[1]
             direct_c = columns.N == N && mc == m && rows == M
             push!(
                 padded, (
@@ -673,8 +680,10 @@ rows, `K` and the columns reach the cores in a header (see
 """
 function generic_layout(ops::AbstractVector{MatMulOp})
     SHAPE_GENERIC[] || return nothing
-    T = BFloat16
-    all(op -> eltype(op.a) === T && eltype(op.b) === T, ops) || return nothing
+    T = operand_type(first(ops))
+    T === BFloat16 || return nothing
+    # A B in chunks has a design made for its sizes.
+    any(op -> is_grouped(eltype(op.b)), ops) && return nothing
     N = size(first(ops))[3]
     N >= GENERIC_ROWS * first(GENERIC_WIDTHS) || return nothing
     limit = last(tile_choices(T).m)
@@ -699,7 +708,7 @@ end
 # known; buffer `header` holds the headers. With `canonical`, the program the
 # design is compiled from (see `GenericLayout`).
 generic_program(layout::MatMulLayout; cols, header, shims = nothing, canonical = false) = matmul_program(
-    BFloat16, layout.stages; layout.m, layout.k, layout.n, layout.rows,
+    operand_family(layout.a), layout.stages; layout.m, layout.k, layout.n, layout.rows, layout.a, layout.b,
     generic = GenericLayout(; cols, header, shims, canonical),
 )
 
@@ -725,7 +734,7 @@ const GENERIC_DESIGNS = Dict{Any, GenericDesign}()
 # it is stored as.
 function generic_kind(layout::MatMulLayout; cols::Integer, header::Integer)
     return (
-        layout.m, layout.k, layout.n, layout.rows, Int(cols), Int(header),
+        layout.a, layout.b, layout.m, layout.k, layout.n, layout.rows, Int(cols), Int(header),
         [(s.tilerows, fused_key(s.fused), fused_world(s.fused), s.out) for s in layout.stages],
     )
 end
@@ -807,10 +816,12 @@ end
 # design with `cols` columns of cores: a tile of A for every column and product.
 function header_array(layout::MatMulLayout; cols::Integer)
     (; m, k, n, rows, stages) = layout
+    TA = layout.a
     headers = generic_headers(stages; k, n, rows, cols)
-    data = zeros(BFloat16, m, k * cols * length(stages))
+    ma, ka = chunk_rows(TA, m), k ÷ chunk_columns(TA, m)
+    data = zeros(TA, ma, ka * cols * length(stages))
     for column in axes(headers, 2)
-        write_header!(view(data, :, (column - 1) * k + 1), view(headers, :, column))
+        write_header!(view(data, :, (column - 1) * ka .+ (1:ka)), view(headers, :, column))
     end
     return NPUArray(data)
 end

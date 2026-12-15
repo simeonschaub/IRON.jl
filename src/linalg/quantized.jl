@@ -66,6 +66,55 @@ function zero_padded(X::AbstractMatrix{E}, dims::Dims{2}) where {E}
     return padded
 end
 
+"""
+    end_aligned(T, rows) -> Bool
+
+Whether the last band of a matrix of `rows` rows stored in bands of chunks of `T`
+holds the last $BAND_ROWS rows, which overlap the band before, rather than the
+rows that are left over and zeros. A product then takes the bands as blocks of
+rows that overlap, as it takes a plain matrix, and writes its result where it
+belongs without a padded copy.
+
+That is so for more than one band whose rows are not whole bands, if the rows
+stored twice are stored the same both times and start on a 32-bit word of a
+result: for an even number of rows of packed codes, which are converted one by
+one, and for whole blocks of rows of MX, whose blocks share a scale.
+"""
+end_aligned(::Type{T}, rows::Integer) where {T} = rows > BAND_ROWS && rows % BAND_ROWS != 0 &&
+    rows % (T <: MX ? MX_BLOCK : 2) == 0
+
+# The row before the first of every band of a matrix of `rows` rows of `T`.
+function band_starts(::Type{T}, rows::Integer) where {T}
+    starts = collect(0:BAND_ROWS:(rows - 1))
+    end_aligned(T, rows) && (starts[end] = rows - BAND_ROWS)
+    return starts
+end
+
+# The bands of the matrix `X` of `T` one below the other, each `BAND_ROWS` rows
+# with zeros for the rows `X` does not have; `unit` is how many rows of the
+# matrix a row of `X` stands for (the rows of a block for the scales of MX).
+function banded(::Type{T}, X::AbstractMatrix{E}, rows::Integer, unit::Integer = 1) where {T, E}
+    starts = band_starts(T, rows)
+    height = BAND_ROWS ÷ unit
+    stored = zeros(E, length(starts) * height, size(X, 2))
+    for (b, start) in enumerate(starts)
+        from = (start ÷ unit + 1):min(start ÷ unit + height, size(X, 1))
+        stored[(b - 1) * height .+ (1:length(from)), :] .= view(X, from, :)
+    end
+    return stored
+end
+
+# The first `rows` rows of the matrix whose bands `stored` holds: the inverse of
+# `banded`.
+function unbanded(::Type{T}, stored::AbstractMatrix{E}, rows::Integer) where {T, E}
+    X = Matrix{E}(undef, rows, size(stored, 2))
+    for (b, start) in enumerate(band_starts(T, rows))
+        to = (start + 1):min(start + BAND_ROWS, rows)
+        X[to, :] .= view(stored, (b - 1) * BAND_ROWS .+ (1:length(to)), :)
+    end
+    return X
+end
+
 # The size a matrix of size `dims` is stored at as bands of chunks of `T`: whole
 # bands, and at least one tile of columns in whole chunks. The columns are a
 # multiple of 4 as well, so that any run of them starts on a 32-bit word of
@@ -99,8 +148,10 @@ as it is.
 The matrix is stored in the layout the cores read, which is not that of
 `PackedArray` and `MXArray`: bands of 64 rows, each a row of chunks that are whole
 groups of codes or whole superblocks (see `chunk_columns`). `W` is padded with
-zeros for that, to whole bands and to at least 64 columns in whole chunks and
-multiples of 4, so any size is accepted; `size` is that of `W`. `Array(q)` gives the elements back, as `F` for packed codes and as the
+zeros for that, to at least 64 columns in whole chunks and multiples of 4, and
+its last band either with zeros or, where a product can use that, stored as the
+last 64 rows (see [`end_aligned`](@ref)), so any size is accepted; `size` is
+that of `W`. `Array(q)` gives the elements back, as `F` for packed codes and as the
 `Float32` values for MX blocks, which is what a host reference of the product
 multiplies.
 """
@@ -119,40 +170,44 @@ struct QuantizedMatrix{T <: Union{Packed, MX}}
     end
 end
 
-# The matrix `W` as a `QuantizedMatrix` stores it: padded, in chunks, as a
-# `PackedArray` or an `MXArray` of the chunks' columns.
+# The matrix `W` as a `QuantizedMatrix` stores it: in bands, padded, in chunks, as
+# a `PackedArray` or an `MXArray` of the chunks' columns.
 function chunk_storage(::Type{Packed{F}}, W::AbstractMatrix) where {F}
     check_packing(F)
-    codes = zero_padded(convert(AbstractMatrix{F}, W), stored_size(Packed{F}, size(W)))
-    return pack(chunked(codes, BAND_ROWS, chunk_columns(Packed{F}, BAND_ROWS)))
+    T = Packed{F}
+    codes = zero_padded(banded(T, convert(AbstractMatrix{F}, W), size(W, 1)), stored_size(T, size(W)))
+    return pack(chunked(codes, BAND_ROWS, chunk_columns(T, BAND_ROWS)))
 end
 
 function chunk_storage(::Type{MX{F}}, W::AbstractMatrix{<:Real}; clamp::Bool = true) where {F}
     check_mx(F)
-    values = zero_padded(convert(AbstractMatrix{Float32}, W), stored_size(MX{F}, size(W)))
-    return MXArray{F}(chunked(values, BAND_ROWS, chunk_columns(MX{F}, BAND_ROWS)); clamp)
+    T = MX{F}
+    values = zero_padded(banded(T, convert(AbstractMatrix{Float32}, W), size(W, 1)), stored_size(T, size(W)))
+    return MXArray{F}(chunked(values, BAND_ROWS, chunk_columns(T, BAND_ROWS)); clamp)
 end
 
 # Blocks of 32 along the first dimension stay the blocks they are: a band is two
 # rows of them.
 function chunk_storage(::Type{MX{F}}, mx::MXArray{F, 2}) where {F}
-    columns = chunk_columns(MX{F}, BAND_ROWS)
+    T = MX{F}
+    columns = chunk_columns(T, BAND_ROWS)
     blocks = BAND_ROWS ÷ MX_BLOCK
-    rows, wide = stored_size(MX{F}, size(mx))
+    M = size(mx, 1)
+    rows, wide = stored_size(T, size(mx))
     return MXArray(
-        chunked(zero_padded(scales(mx), (rows ÷ MX_BLOCK, wide)), blocks, columns),
-        chunked(zero_padded(elements(mx), (rows, wide)), BAND_ROWS, columns),
+        chunked(zero_padded(banded(T, scales(mx), M, MX_BLOCK), (rows ÷ MX_BLOCK, wide)), blocks, columns),
+        chunked(zero_padded(banded(T, elements(mx), M), (rows, wide)), BAND_ROWS, columns),
     )
 end
 
 # The matrix of size `dims` that the bytes `data` store in chunks.
 function chunk_values(data::Matrix{Packed{F}}, dims::Dims{2}) where {F}
     stored = unchunked(Array(PackedArray(data)), BAND_ROWS, chunk_columns(Packed{F}, BAND_ROWS))
-    return stored[1:dims[1], 1:dims[2]]
+    return unbanded(Packed{F}, stored, dims[1])[:, 1:dims[2]]
 end
 function chunk_values(data::Matrix{MX{F}}, dims::Dims{2}) where {F}
     stored = unchunked(Array(MXArray(data)), BAND_ROWS, chunk_columns(MX{F}, BAND_ROWS))
-    return stored[1:dims[1], 1:dims[2]]
+    return unbanded(MX{F}, stored, dims[1])[:, 1:dims[2]]
 end
 
 QuantizedMatrix{Packed{F}}(W::AbstractMatrix) where {F} =

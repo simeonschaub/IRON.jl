@@ -326,17 +326,14 @@ function matmul_program(
             got $(s.tilerows)"
         )
         mc = m * sizeof(OC) ÷ sizeof(s.out)
-        (m <= s.M <= s.bands * s.cols * m && iseven(s.M - m) && (s.M - m) * sizeof(TA) % 4 == 0) || error(
+        (m <= s.M <= s.bands * s.cols * m && iseven(s.M - m) && (is_grouped(TA) || (s.M - m) * sizeof(TA) % 4 == 0)) || error(
             "IRON: a product's $(s.bands * s.cols) blocks of $m rows must cover its \
             rows, at least $m, and start at even rows and on 32-bit words of A; \
             got M = $(s.M)"
         )
-        (!is_grouped(TA) || s.M % m == 0) || error(
-            "IRON: an A of $TA is whole bands of $m rows; got M = $(s.M)"
-        )
-        (s.K % ca == 0 && (!is_grouped(TB) || s.K % k == 0) && s.N % cb == 0) || error(
-            "IRON: operands of $TA and $TB need K a multiple of $(is_grouped(TB) ? lcm(ca, k) : ca) \
-            and N of $cb; got K = $(s.K), N = $(s.N)"
+        (s.K % ca == 0 && s.N % cb == 0) || error(
+            "IRON: operands of $TA and $TB need K a multiple of $ca and N of $cb; \
+            got K = $(s.K), N = $(s.N)"
         )
         (mc == m || (s.M == s.bands * s.cols * m && m % 32 == 0)) || error(
             "IRON: a product stored as $(s.out) in a design with tiles of $OC is \
@@ -481,8 +478,8 @@ function matmul_program(
         mc = m * sizeof(OC) ÷ sizeof(s.out)
         Mc = s.M * mc ÷ m
         blocks = s.bands * s.cols
-        buffer!(s.a, Tile{TA, Tuple{s.M ÷ m * ma + s.M % m, s.K ÷ ca}})
-        buffer!(s.b, Tile{TB, Tuple{s.K ÷ k * kb + s.K % k, s.N ÷ cb}})
+        buffer!(s.a, Tile{TA, Tuple{stored_rows(TA, s.M, m), s.K ÷ ca}})
+        buffer!(s.b, Tile{TB, Tuple{stored_rows(TB, s.K, k), s.N ÷ cb}})
         buffer!(s.c, Tile{s.out, Tuple{Mc, s.N}})
         # Arguments in a buffer of `T` are laid out like A. In a buffer of bytes
         # every block of rows has a tile of its own.
@@ -500,14 +497,13 @@ function matmul_program(
         whole = 1:(ka * full(s))
         last = (s.K ÷ ca - ka + 1):(s.K ÷ ca)
         whole_b = 1:(kb * full(s))
-        last_b = (s.K - k + 1):s.K
+        last_b = block_rows(TB, cld(s.K, k) - 1, s.K, k)
         done_a, done_c = [], []
         for band in 1:s.bands
             sent_a, sent_c = [], []
             for c in 1:s.cols
                 block = (band - 1) * s.cols + c - 1
-                first = min(block * m, s.M - m)
-                i = (first ÷ m * ma + first % m) .+ (1:ma)
+                i = block_rows(TA, block, s.M, m)
                 ie = TA === T ? i : block * ma .+ (1:ma)
                 ic = min(block * mc, Mc - mc) .+ (1:mc)
                 push!(sent_c, drain!(C -> view(C, ic, :), rt, consumer(c_out[c]), s.c))
@@ -596,19 +592,27 @@ function matmul_program(
 end
 
 
+# The rows that a buffer of `T` has for `rows` rows of a matrix cut into blocks of
+# `m`, and those of them that hold block `block` (from 0). A plain matrix has its
+# rows, and a block that would pass its end starts `m` rows before it. A matrix
+# in chunks has a band for every block, the last of which holds the last rows if
+# they are not a whole band (see `end_aligned`).
+stored_rows(::Type{T}, rows::Integer, m::Integer) where {T} =
+    is_grouped(T) ? cld(rows, m) * chunk_rows(T, m) : rows
+function block_rows(::Type{T}, block::Integer, rows::Integer, m::Integer) where {T}
+    is_grouped(T) && return block * chunk_rows(T, m) .+ (1:chunk_rows(T, m))
+    return min(block * m, rows - m) .+ (1:m)
+end
+
 # --- shape-generic designs --------------------------------------------------------
 
 # What a shape-generic design takes: products of BFloat16 operands stored as such,
 # without a pass over the columns of the result, with or without a function fused
 # in.
 function check_generic(::Type{T}, stages, g::GenericLayout; a, b, m, k, n, rows) where {T}
-    (T === BFloat16 && a === T && b === T) || error(
-        "IRON: a shape-generic design multiplies BFloat16 matrices stored as such; \
-        got $T stored as $a and $b"
-    )
-    length(HEADER_FIELDS) <= m || error(
-        "IRON: a header takes $(length(HEADER_FIELDS)) rows of a tile of A; this \
-        design's have $m"
+    (T === BFloat16 && !is_grouped(b)) || error(
+        "IRON: a shape-generic design multiplies BFloat16 matrices and what decodes \
+        to them, with a B that is not stored in chunks; got $T stored as $a and $b"
     )
     for s in stages
         s.columns === nothing || error(
@@ -812,7 +816,7 @@ function generic_sequence!(
     whole = 1:(ka * full)
     tail = (s.K ÷ ca - ka + 1):(s.K ÷ ca)
     whole_b = 1:(kb * full)
-    tail_b = (s.K - k + 1):s.K
+    tail_b = block_rows(TB, cld(s.K, k) - 1, s.K, k)
     header(c) = generic.header => (H -> view(H, :, ((index - 1) * cols + c - 1) * ka .+ (1:ka)))
     # The cores of a column that the product does not use only read its header.
     # The sequence waits for such a transfer only if another product follows,
@@ -840,8 +844,7 @@ function generic_sequence!(
         sent = Transfer[]
         for c in 1:s.cols
             block = (band - 1) * s.cols + c - 1
-            first = min(block * m, s.M - m)
-            i = (first ÷ m * ma + first % m) .+ (1:ma)
+            i = block_rows(TA, block, s.M, m)
             ie = TA === T ? i : block * ma .+ (1:ma)
             ic = min(block * mc, Mc - mc) .+ (1:mc)
             push!(sent, issue!(d, rt, consumer(c_out[c]), result_parts(ic)))

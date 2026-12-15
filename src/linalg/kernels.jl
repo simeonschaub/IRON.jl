@@ -406,28 +406,46 @@ const HEADER_FIELDS = (:bands, :groups, :columns, :last, :full, :k0, :active)
 """
     header_value(header, i) -> Int32
 
-Value `i` of a header object of a shape-generic design (see [`GenericStage`](@ref)):
-element `i` of its first column, read as a `UInt16`.
+Value `i` of a header object of a shape-generic design (see [`GenericStage`](@ref)).
+In an object of 16-bit elements it is element `i` of the first column, read as a
+`UInt16`. In an object of bytes it is two bytes, the low one first, of those
+that run down the first 8 rows and then along the columns: bytes `2i - 1` and
+`2i`. A tile of `Int8` reaches a core as strips of 8 rows, of which the first
+has these bytes where the host put them.
 """
-@inline header_value(h::Tile{T}, i::Int) where {T} = Int32(reinterpret(UInt16, h[i, 1, 1]))
+@inline function header_value(h::Tile{T}, i::Int) where {T}
+    sizeof(T) == 2 && return Int32(reinterpret(UInt16, h[i, 1, 1]))
+    byte(p) = Int32(reinterpret(UInt8, h[p % 8 + 1, p ÷ 8 + 1, 1]))
+    return byte(2 * i - 2) + Int32(256) * byte(2 * i - 1)
+end
 
 """
-    write_header!(column, values)
+    write_header!(object, values)
 
-Write `values`, integers from 0 to 65535, into `column`, a column of a header
-object of 16-bit elements, as [`header_value`](@ref) reads them.
+Write `values`, integers from 0 to 65535, into `object`, a header object of
+16-bit elements or of bytes as the host holds it (a matrix, or for 16-bit
+elements its first column), as [`header_value`](@ref) reads them.
 """
-function write_header!(column::AbstractVector{T}, values) where {T}
-    sizeof(T) == 2 || error("IRON: a header is made of 16-bit elements, not $T")
+function write_header!(object::AbstractVecOrMat{T}, values) where {T}
+    bytes = sizeof(T)
+    (bytes == 2 || (bytes == 1 && object isa AbstractMatrix)) ||
+        error("IRON: a header is made of 16-bit elements or of a matrix of bytes, not $T")
     all(v -> 0 <= v <= typemax(UInt16), values) ||
         error("IRON: the values of a header are integers from 0 to $(typemax(UInt16)); got $(collect(values))")
-    length(values) <= length(column) || error(
-        "IRON: a header of $(length(values)) values does not fit a column of $(length(column))"
+    room = bytes == 2 ? size(object, 1) : min(size(object, 1), 8) * size(object, 2) ÷ 2
+    (length(values) <= room && (bytes == 2 || size(object, 1) >= 8)) || error(
+        "IRON: a header of $(length(values)) values does not fit an object of $(join(size(object), " x ")) of $T"
     )
     for (i, v) in enumerate(values)
-        column[i] = reinterpret(T, UInt16(v))
+        if bytes == 2
+            object[i] = reinterpret(T, UInt16(v))
+        else
+            for (p, byte) in ((2 * i - 2, v % UInt8), (2 * i - 1, (v >> 8) % UInt8))
+                object[p % 8 + 1, p ÷ 8 + 1] = reinterpret(T, byte)
+            end
+        end
     end
-    return column
+    return object
 end
 
 function stage_code(::Type{GenericStage{R, F, O}}, inplace::Bool) where {R, F, O}

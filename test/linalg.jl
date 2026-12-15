@@ -1082,8 +1082,14 @@ end
             @test stored isa PackedArray{F, 2}
             @test size(parent(stored)) == (2 * chunk_rows(Packed{F}, 64), 72 ÷ chunk_columns(Packed{F}, 64))
             @test chunk_values(parent(stored), (100, 70)) == F.(W)
-            # The padding is zeros.
-            @test all(iszero, chunk_values(parent(stored), (128, 72))[101:128, :])
+            # The last band is the last 64 rows, and the padding is zeros.
+            bands = chunk_values(parent(stored), (128, 72))
+            @test bands[65:128, 1:70] == F.(W)[37:100, :] && all(iszero, bands[:, 71:72])
+            @test IRON.end_aligned(Packed{F}, 100) && !IRON.end_aligned(Packed{F}, 101)
+            @test !IRON.end_aligned(Packed{F}, 128) && !IRON.end_aligned(Packed{F}, 60)
+            odd = chunk_storage(Packed{F}, W[1:99, :])
+            @test chunk_values(parent(odd), (99, 70)) == F.(W[1:99, :])
+            @test all(iszero, chunk_values(parent(odd), (128, 72))[100:128, :])
         end
         for F in (E4, F6, F4, Int8)
             stored = chunk_storage(MX{F}, W)
@@ -1154,15 +1160,23 @@ end
             layout, padded = launch_layout([small])
             s = only(layout.stages)
             K = stored_size(T, (100, 70))[2]
-            @test (s.M, s.bands, s.cols, s.tilerows, s.K, s.N) == (128, 1, 2, 64, K, 30)
-            @test only(padded) == (a = nothing, b = (K, 30), c = (128, 30), intermediate = nothing, blockrows = 100, mc = 64)
+            # With the last band stored as the last rows, the bands are blocks
+            # that overlap and the result is written where it is.
+            rows = IRON.end_aligned(T, 100) ? 100 : 128
+            @test IRON.end_aligned(T, 100) == (T <: Packed) && IRON.end_aligned(T, 96)
+            @test (s.M, s.bands, s.cols, s.tilerows, s.K, s.N) == (rows, 1, 2, 64, K, 30)
+            @test only(padded) == (
+                a = nothing, b = (K, 30), c = rows == 100 ? nothing : (128, 30), intermediate = nothing,
+                blockrows = 100, mc = 64,
+            )
 
             # As B, its columns are those of the design, in tiles of whole chunks.
             other = MatMulOp(nothing, host_array(Float32, 30, 70), host_array(BFloat16, 30, 100), quantized(T, 100, 70), NPUArray[])
             layout, padded = launch_layout([other])
             s = only(layout.stages)
-            @test (layout.b, s.K, s.N) == (T, 128, K) && layout.n % chunk_columns(T, 64) == 0
-            @test only(padded).a == (30, 128) && only(padded).b === nothing && only(padded).c == (30, K)
+            @test (layout.b, s.K, s.N) == (T, rows, K) && layout.n % chunk_columns(T, 64) == 0
+            # The last band is then the last tile along K, which overlaps.
+            @test only(padded).a == (rows == 100 ? nothing : (30, 128)) && only(padded).b === nothing && only(padded).c == (30, K)
         end
         # 9 bands take two passes over the array.
         layout, _ = launch_layout(
@@ -1240,9 +1254,13 @@ end
         @test count(r"aie\.buffer.*scratch\d_2.*memref<1x64x64xbf16>", mlir) == 8
         @test count(r"aie\.buffer.*scratch\d_3.*memref<1x16x64xbf16>", mlir) == 8
 
-        @test_throws "whole bands" matmul_program(BFloat16, [stage(; M = 100)]; a = Packed{F4})
+        # The bands of an A in chunks are blocks of rows like any others, and
+        # those of a B in chunks tiles along K.
+        program = matmul_program(BFloat16, [stage(; M = 100, bands = 1, cols = 2)]; a = Packed{F4})
+        @test program.argtypes[[1, 3]] == [Tile{Packed{F4}, Tuple{64, 144}}, Tile{Float32, Tuple{100, 256}}]
+        program = matmul_program(BFloat16, [stage(; K = 100)]; n = 16, b = Packed{F4})
+        @test program.argtypes[1:2] == [Tile{BFloat16, Tuple{128, 100}}, Tile{Packed{F4}, Tuple{64, 256}}]
         @test_throws "K a multiple of 16" matmul_program(BFloat16, [stage(; K = 136)]; a = MX{E4})
-        @test_throws "K a multiple of 64" matmul_program(BFloat16, [stage()]; n = 16, b = Packed{F4})
         @test_throws "whole chunks" matmul_program(BFloat16, [stage(; K = 128)]; n = 8, b = MX{E4})
         @test_throws "whole runs of 32" matmul_program(BFloat16, [stage(; M = 96, tilerows = 48)]; m = 48, a = E4)
         @test_throws "32-bit words of A" matmul_program(BFloat16, [stage(; M = 66, tilerows = 64)]; a = E4)
