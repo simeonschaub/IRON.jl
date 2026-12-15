@@ -70,9 +70,25 @@ order.
 
 Adjacent dimensions that form one contiguous run are merged, and dimensions of
 extent one are dropped, so the result has as few dimensions as the view allows.
+
+`f` can also be an [`AccessPattern`](@ref) itself, which is checked to stay within
+the buffer. That is how a pattern is given that no view describes: one that visits
+an element more than once, as a transfer does that writes a part of the buffer
+again.
 """
 function access_pattern(f, dims::Dims)
     f === nothing && return AccessPattern(0, [(prod(dims), 1)])
+    if f isa AccessPattern
+        (f.offset >= 0 && all(((extent, stride),) -> extent >= 1 && stride >= 1, f.dims)) || error(
+            "IRON: an access pattern starts at an element of its buffer and walks every \
+            dimension forwards; got $f"
+        )
+        last = f.offset + sum(((extent, stride),) -> (extent - 1) * stride, f.dims; init = 0)
+        last < prod(dims) || error(
+            "IRON: an access pattern reaches element $last of a buffer of $(prod(dims))"
+        )
+        return f
+    end
     view = f(LinearIndices(dims))
     (view isa AbstractArray{<:Integer} && !isempty(view)) || error(
         "IRON: an access pattern function must return a non-empty view of the array \
