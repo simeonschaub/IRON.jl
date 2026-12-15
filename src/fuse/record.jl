@@ -426,3 +426,13 @@ function epilogue(e::Expression, v::RegionIR.Value)
     RegionIR.return!(e.builder, v)
     return intern(e.ir, v, e.product, length(e.arguments), size(e.lazy, 1))
 end
+
+# Forget the functions of this session and what was inferred and structured for
+# them. Called with `MATMUL_PLANS_LOCK` held, or where nothing else runs.
+function forget_fused!()
+    @lock EPILOGUES_LOCK empty!(EPILOGUES)
+    empty!(FUSED_WORLDS)
+    @lock INFERRED_LOCK empty!(INFERRED)
+    @lock STRUCTURED_LOCK empty!(STRUCTURED)
+    return nothing
+end

@@ -114,6 +114,13 @@ struct MatMulLayout
     b::Type
 end
 
+# The number of host buffers of the products laid out as `layout`: their arrays,
+# then a buffer of arguments for every product whose function takes any, then
+# the products kept for a pass over their columns.
+buffers(layout::MatMulLayout) = maximum(layout.stages) do s
+    max(s.a, s.b, s.c, s.arguments, s.columns === nothing ? 0 : s.columns.out)
+end
+
 # An array of the launch that the design does not read or write where it is: the
 # plan keeps a `padded` stand-in, in which block `i` of `blockrows` rows of the
 # array sits at row `(i - 1) * stride + 1`.
@@ -285,9 +292,13 @@ function launch_layout(ops::AbstractVector{MatMulOp}; generic::Bool = false)
         )
     end
 
-    _, uses = launch_arrays(ops)
+    arrays, uses = launch_arrays(ops)
     stages = MatMulStage[]
     padded = []
+    # The buffers after the arrays: the arguments of the functions, then the
+    # products kept for a pass over their columns.
+    extra = length(arrays)
+    kept = extra + count(op -> !isempty(op.arguments), ops)
     # A B in chunks is used as it is stored, whatever the sizes.
     padded_b(K, N) = (is_grouped(TB) || (K.K == K.given && columns.N == N)) ? nothing : (K.K, columns.N)
     # Where a block of rows may start in A's buffer: on a 32-bit word.
@@ -333,7 +344,7 @@ function launch_layout(ops::AbstractVector{MatMulOp}; generic::Bool = false)
                 )
             )
         end
-        fused, pass = op.fused, nothing
+        fused, pass, c = op.fused, nothing, ic
         if tall(op)
             (T === BFloat16 && O === S) || error(
                 "IRON: a function of the columns of a matrix product (`softmax`, or \
@@ -352,11 +363,12 @@ function launch_layout(ops::AbstractVector{MatMulOp}; generic::Bool = false)
             )
             fused, reducing = split_columns(op.fused)
             pass = column_pass(reducing, M, rows * mc ÷ m, columns, l.cols; out = ic)
+            c = (kept += 1)
         end
         push!(
             stages, MatMulStage(;
                 M = rows, l.bands, l.cols, l.tilerows, i.K, columns.N, fused, out = O,
-                a = ia, b = ib, c = ic, columns = pass,
+                a = ia, b = ib, c, arguments = isempty(op.arguments) ? 0 : (extra += 1), columns = pass,
             )
         )
     end
@@ -503,17 +515,12 @@ function make_plan(ops::AbstractVector{MatMulOp})
     layout, padded = found
     T = operand_type(first(ops))
     TA, TB = layout.a, layout.b
-    arrays, uses = launch_arrays(ops)
+    _, uses = launch_arrays(ops)
     # The launch's buffers: the arrays used directly keep their positions, and
     # every stand-in takes the place of its array or is added at the end.
     inputs, outputs = Staged[], Staged[]
     arguments = Union{Nothing, Staged}[]
     intermediates = NPUArray[]
-    stages = MatMulStage[]
-    extra = length(arrays)
-    # The buffers after the arrays: the arguments of the functions, then the
-    # products kept for a pass over their columns.
-    kept = extra + count(op -> !isempty(op.arguments), ops)
     # A stand-in for an operand is zero where the operand has no element.
     zeroed(X, dims) = fill!(NPUArray{X}(undef, dims), zero(X))
     for (op, stage, p, (ia, ib, ic)) in zip(ops, layout.stages, padded, uses)
@@ -526,7 +533,6 @@ function make_plan(ops::AbstractVector{MatMulOp})
         if p.c !== nothing
             push!(outputs, Staged(ic, NPUArray{eltype(op.c)}(undef, p.c), p.blockrows, p.mc))
         end
-        e = 0
         if isempty(op.arguments)
             push!(arguments, nothing)
         else
@@ -539,21 +545,10 @@ function make_plan(ops::AbstractVector{MatMulOp})
                     ),
                 ) : zeroed(T, (stage.M, layout.k))
             push!(arguments, Staged(0, gathered, p.blockrows, layout.m))
-            e = (extra += 1)
         end
-        c = stage.c
-        if p.intermediate !== nothing
-            push!(intermediates, NPUArray{stage.out}(undef, p.intermediate))
-            c = (kept += 1)
-        end
-        push!(
-            stages, MatMulStage(;
-                stage.M, stage.bands, stage.cols, stage.tilerows, stage.K, stage.N,
-                stage.fused, stage.out, stage.a, stage.b, c, arguments = e, stage.columns,
-            )
-        )
+        p.intermediate === nothing || push!(intermediates, NPUArray{stage.out}(undef, p.intermediate))
     end
-    layout = MatMulLayout(layout.m, layout.k, layout.n, layout.rows, stages, TA, TB)
+    stages = layout.stages
     # Whatever `aiecc` says of a design that does not fit a core, the stack is
     # what the functions fused into the launch need more of.
     function compiling(build)
@@ -574,8 +569,9 @@ function make_plan(ops::AbstractVector{MatMulOp})
     if generic
         # The headers are the buffer after all others.
         cols = generic_cols(stages)
-        shared = generic_design(layout; cols, header = kept + 1, compiling)
-        sequence = instructions(shared.compiled, generic_program(layout; cols, header = kept + 1, shared.shims))
+        header = buffers(layout) + 1
+        shared = generic_design(layout; cols, header, compiling)
+        sequence = instructions(shared.compiled, generic_program(layout; cols, header, shared.shims))
         return MatMulPlan(
             layout, sequence, inputs, intermediates, arguments, outputs,
             header_array(layout; cols), ReentrantLock(),
