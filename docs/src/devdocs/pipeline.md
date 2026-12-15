@@ -779,8 +779,11 @@ What differs from a product:
   of the pooling window is computed, then the largest, then the rest of the
   function.
 - `launch!` packs the kernels and the arguments into one buffer of weights
-  ([`pack_conv_weights!`](@ref)) on every call. Images and results are always
-  used where they are.
+  ([`pack_conv_weights!`](@ref)) on every call. Images and results are used
+  where they are, except for a batch of fewer images than a column's four cores
+  take whose images are many objects: [`conv_batch`](@ref) has it run as a
+  batch of four times what a core takes, on stand-ins that `launch!` copies
+  the images to and the results from.
 
 ```julia-repl
 julia> found = IRON.conv_layout(IRON.launch_stages([statement]));

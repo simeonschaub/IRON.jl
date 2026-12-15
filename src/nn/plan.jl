@@ -173,8 +173,10 @@ end
 A launch of one or more convolutions, each with an elementwise function and
 pooling fused in or not, for images, kernels and results of given sizes and
 element types; `launch!` runs it on the arrays of its stages. The images and results
-are used where they are; the weights and the functions' arguments are packed
-into a buffer of the plan's own on every call.
+are used where they are, but for a batch that is run as a larger one (see
+[`conv_batch`](@ref)), whose images and results have stand-ins in `padded`, by
+buffer; the weights and the functions' arguments are packed into a buffer of the
+plan's own on every call.
 
 The design is that of the kind of launch, which plans for batches of every size
 share (see [`conv_design`](@ref)); the plan holds the runtime sequence for its
@@ -185,7 +187,31 @@ struct ConvPlan
     sequence::Sequence
     weights::NPUArray
     header::NPUArray
+    padded::Union{Nothing, Vector{NPUArray}}
     lock::ReentrantLock
+end
+
+"""
+    conv_batch(layout, N) -> Int
+
+The number of images that a launch of `N` images laid out as `layout` is run
+with: `N`, or four times what a core takes at a time if the batch has fewer and
+an image or a result is more than `CONV_REPEATED` objects. The cores of a column
+all compute the images of such a batch, which the host sends them object by
+object, a transfer for every `CONV_REPEATED` objects that waits for the one
+before it; with the objects of 16 elements that LeNet's two convolutions share,
+three images took four times as long as four. Filled up with images of zeros,
+the batch is streamed like any other, and copying its few images to and from
+the stand-ins costs less than those transfers.
+"""
+function conv_batch(layout::ConvLayout, N::Integer)
+    G = layout.G
+    N < 4 * G || return Int(N)
+    objects = maximum(layout.kernels) do kernel
+        g = conv_geometry(kernel)
+        max(G * g.input ÷ layout.X, G * g.output ÷ layout.Y)
+    end
+    return objects > CONV_REPEATED ? 4 * G : Int(N)
 end
 
 # The designs of the convolutions of this session, by kind of launch.
@@ -225,17 +251,28 @@ end
 function make_plan(::Val{:conv}, convolutions::Vector{StageInfo})
     layout = conv_layout(convolutions)
     layout === nothing && error("IRON: these $(length(convolutions)) convolutions cannot share a launch")
+    N = first(convolutions).size[1][4]
+    batch = conv_batch(layout, N)
     stages = [
-        ConvStage(; kernel, x = c.arrays[1], y = c.arrays[3], N = c.size[1][4])
+        ConvStage(; kernel, x = c.arrays[1], y = c.arrays[3], N = batch)
             for (c, kernel) in zip(convolutions, layout.kernels)
     ]
+    padded = nothing
+    if batch != N
+        padded = Vector{NPUArray}(undef, conv_buffers(convolutions))
+        for (c, kernel) in zip(convolutions, layout.kernels)
+            g = conv_geometry(kernel)
+            padded[c.arrays[1]] = fill!(NPUArray{BFloat16}(undef, batch * g.input), zero(BFloat16))
+            padded[c.arrays[3]] = NPUArray{c.out}(undef, batch * g.output)
+        end
+    end
     program(; canonical = false) =
         conv_program(stages; layout.X, layout.Y, weights = conv_buffers(convolutions) + 1, layout.columns, canonical)
     sequence = instructions(conv_design(convolutions, layout, program(; canonical = true)), program())
     weights = fill!(NPUArray{BFloat16}(undef, (16, layout.columns, length(convolutions))), zero(BFloat16))
     header = zeros(BFloat16, layout.X, 4, CONV_COLUMNS, length(convolutions))
     foreach(r -> write_header!(vec(view(header, 1, r, :, :)), vec(conv_headers(stages))), 1:4)
-    return ConvPlan(layout, sequence, weights, NPUArray(header), ReentrantLock())
+    return ConvPlan(layout, sequence, weights, NPUArray(header), padded, ReentrantLock())
 end
 
 # The images and results of the convolutions `convolutions` of a launch: the first of its
@@ -257,6 +294,28 @@ function launch!(plan::ConvPlan, convolutions::Vector{StageInfo}, arrays::Vector
         pack_conv_weights!(view(weights, :, :, s), w.data, values, kernel; flipped = c.size[3])
     end
     _bo_sync_to_device(plan.weights.bo)
-    run!(plan.sequence, arrays[1:conv_buffers(convolutions)]..., plan.weights, plan.header; sync = false)
+    padded = plan.padded
+    if padded === nothing
+        run!(plan.sequence, arrays[1:conv_buffers(convolutions)]..., plan.weights, plan.header; sync = false)
+        return nothing
+    end
+    # The images that no convolution of the launch computes go to their
+    # stand-ins, and every result comes back from its own.
+    results = Set(c.arrays[3] for c in convolutions)
+    for c in convolutions
+        i = c.arrays[1]
+        i in results && continue
+        x = arrays[i]
+        _bo_sync_from_device(x.bo)
+        copyto!(padded[i].data, 1, x.data, 1, length(x.data))
+        _bo_sync_to_device(padded[i].bo)
+    end
+    run!(plan.sequence, padded..., plan.weights, plan.header; sync = false)
+    for i in results
+        y = arrays[i]
+        _bo_sync_from_device(padded[i].bo)
+        copyto!(y.data, 1, padded[i].data, 1, length(y.data))
+        _bo_sync_to_device(y.bo)
+    end
     return nothing
 end

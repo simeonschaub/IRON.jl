@@ -37,7 +37,11 @@ from a header ahead of them, so a design is compiled for a kind of convolution
 and serves batches of every size: a new size takes a new runtime sequence, a
 fraction of a second, not a build. The batch is dealt out evenly, and where it
 does not divide, the last share overlaps the one before it by fewer images than
-four cores take at a time. A core first spreads each element of
+four cores take at a time. A batch of fewer images than the four cores of a
+column take is sent to all four, object by object; where an image is many
+objects, as for convolutions that share a launch, such a batch is filled up
+with images of zeros and run like one of four, on copies of its images and
+results. A core first spreads each element of
 an image over the 16 lanes of a vector, so that the convolution is vector loads
 and multiply-adds, 16 output channels at a time, or 8 channels at two
 neighboring positions where there are at most 8 channels and a 2 x 2 pool. It

@@ -155,6 +155,12 @@ end
     @test [conv_layout(lenet(N)).G for N in (1, 3, 7, 8, 64, 10000)] == [1, 1, 1, 2, 2, 2]
     @test conv_layout(lenet(64)).X == 32 && conv_layout(lenet(1)).X == 16
     @test conv_layout(lenet(10000)[2:2]).G == 1
+    # Fewer images than a column's four cores take are sent object by object,
+    # each to all four. Where an image is many objects, the batch is run as one
+    # of four times what a core takes instead.
+    @test [IRON.conv_batch(conv_layout(lenet(N)), N) for N in (1, 2, 3, 4, 7, 8, 9)] == [4, 4, 4, 4, 7, 8, 9]
+    @test [IRON.conv_batch(conv_layout(lenet(N)[1:1]), N) for N in (1, 3, 4)] == [1, 3, 4]
+    @test [IRON.conv_batch(conv_layout(lenet(N)[2:2]), N) for N in (1, 3, 4)] == [1, 3, 4]
     busiest(N, G) = maximum(column -> sum(share -> share.rounds, column), conv_shares(N, G)) * G
     @test busiest(10000, 2) == 314 && busiest(1024, 2) == 32 && busiest(33, 2) == 2
 

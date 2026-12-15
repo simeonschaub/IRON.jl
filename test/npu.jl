@@ -362,6 +362,11 @@ if npu_present()
             # the two fused ones at a time: 1, 2, 4 and, from 32 images on, 8.
             @test count(p -> p isa ConvPlan, values(PLANS)) == 2 * length(batches)
             @test length(IRON.CONV_DESIGNS) == 5
+            # The batches of 1, 2 and 3 images of the two fused convolutions ran
+            # as batches of 4, on stand-ins of the images and the two results.
+            stood_in = [p for p in values(PLANS) if p isa ConvPlan && p.padded !== nothing]
+            @test length(stood_in) == 3
+            @test all(p -> length.(p.padded) == [4 * 16 * 16, 4 * 6 * 6 * 6, 4 * 4], stood_in)
             # A core takes two images at a time where one is not whole 32-bit
             # words.
             odd, kernels = ints(5, 5, 1, 10), ints(2, 2, 1, 3)
