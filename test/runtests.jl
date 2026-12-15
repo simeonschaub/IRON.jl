@@ -1324,16 +1324,12 @@ end
     end
 
     @testset "subtracting a widened vector" begin
-        # A zero is added to the widened subtrahend, so that mlir-aie 1.5.0 does
-        # not swap the operands of the subtraction (Xilinx/mlir-aie#4187).
+        # The subtraction takes the widened subtrahend as it is.
         ir = lower(subtracts_widened!, Tuple{Tile{Float32, Tuple{16}}, Tile{BFloat16, Tuple{16}}, Tile{Float32, Tuple{16}}})
         a = match(r"(%\w+) = vector\.load %arg0", ir)[1]
         wide = match(r"(%\w+) = arith\.extf %\w+ : vector<16xbf16> to vector<16xf32>", ir)[1]
-        zero = match(r"(%\w+) = vector\.broadcast %\w+ : f32 to vector<16xf32>", ir)[1]
-        sum = match(Regex("(%\\w+) = arith\\.addf $wide, $zero : vector<16xf32>"), ir)
-        @test sum !== nothing
-        @test occursin("arith.subf $a, $(sum[1]) : vector<16xf32>", ir)
-        @test occursin("arith.constant 0.000000e+00 : f32", ir)
+        @test occursin("arith.subf $a, $wide : vector<16xf32>", ir)
+        @test !occursin("arith.addf", ir)
     end
 
     @testset "vector kernels" begin
@@ -1444,4 +1440,5 @@ end
     include("dataflow.jl")
     include("linalg.jl")
     include("conv.jl")
+    include("npu.jl")
 end

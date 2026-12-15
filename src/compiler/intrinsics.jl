@@ -251,26 +251,9 @@ for (f, float_op, int_op, unsigned_op) in (
         builder = T <: AbstractFloat ? $float_op : T <: Unsigned ? $unsigned_op : $int_op
         a, b = (lookup!(kc, block, o) for o in ops)
         result = mlir_type(kc.ctx, inst[:type])
-        if builder === arith.subf && is_widened(b)
-            # mlir-aie 1.5.0 subtracts in the wrong order when the subtrahend is a
-            # widening conversion: `a - extf(b)` comes out as `extf(b) - a`
-            # (Xilinx/mlir-aie#4187, fixed after 1.5.0 by #4182; this can go once
-            # IRON requires a release with the fix). Adding zero to it first makes
-            # it a value like any other; a positive zero, which the compiler may
-            # not fold away (it turns -0.0 into 0.0).
-            zeros = push_result!(
-                block, vector.broadcast(
-                    lookup!(kc, block, zero(eltype(inst[:type]))); vector = result, location = loc(kc.ctx),
-                ),
-            )
-            b = push_result!(block, arith.addf(b, zeros; result, location = loc(kc.ctx)))
-        end
         return push_result!(block, builder(a, b; result, location = loc(kc.ctx)))
     end
 end
-
-# Whether `value` is the result of an `arith.extf`.
-is_widened(value::IR.Value) = IR.is_op_res(value) && IR.name(IR.op_owner(value)) == "arith.extf"
 
 # `aievec.shift` concatenates its operands and shifts by a byte count. It is emitted
 # directly: the equivalent `vector.shuffle` lowers to one extract and one insert

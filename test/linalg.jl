@@ -62,10 +62,10 @@ end
     @test occursin(r"arith\.maxsi .*vector<16xi32>", ir)
     @test occursin(r"arith\.minsi .*vector<16xi32>", ir)
 
-    # A widened subtrahend is not subtracted directly, which the toolchain gets
-    # wrong, but as the sum of itself and zero.
+    # A widened subtrahend is subtracted directly.
     ir = lower(subtract_widened!, Tuple{Tile{Float32, Tuple{16}}, Tile{BFloat16, Tuple{16}}})
-    @test occursin(r"%(\w+) = arith\.extf [^\n]*\n(?:[^\n]*\n)*?[^\n]*%(\w+) = arith\.addf %\1, [^\n]*\n[^\n]*arith\.subf %\w+, %\2 ", ir)
+    @test occursin(r"%(\w+) = arith\.extf [^\n]*\n[^\n]*arith\.subf %\w+, %\1 ", ir)
+    @test !occursin("arith.addf", ir)
 
     # Narrowing is a truncation; reinterpreting keeps the bits, and changes the
     # number of lanes with them where the lane sizes differ.
