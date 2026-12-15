@@ -1629,6 +1629,7 @@ end
     end
 
     include("dataflow.jl")
+    include("fuse.jl")
     include("linalg.jl")
     include("conv.jl")
     include("shapes.jl")

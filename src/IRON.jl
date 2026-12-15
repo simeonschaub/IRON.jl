@@ -112,6 +112,16 @@ include("nn/kernels.jl")
 include("nn/design.jl")
 include("nn/plan.jl")
 
+include("fuse/regionir.jl")
+include("fuse/dialect.jl")
+
+function __init__()
+    # Kinds are registered in the running session: RegionIR does not keep what a
+    # package registers while it is precompiled.
+    register_npu_dialect!()
+    return nothing
+end
+
 include("precompile.jl")
 
 export Tile, Vec, Mat
