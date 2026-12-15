@@ -535,7 +535,13 @@ for every size. The sequence for the sizes at hand is made separately (see
 ([`compile_kernel!`](@ref), `src/compiler/compiler.jl`) for each worker. The
 compiler infers the worker's function with [`IRONInterpreter`](@ref), gets its
 structured form from RegionIR (`RegionIR.code_structured`: loops and branches
-as regions, no gotos) and lowers that to MLIR operation by operation.
+as regions, no gotos) and lowers that to MLIR operation by operation. A
+[`FifoHandle`](@ref) says which of the worker's endpoints it is, not which
+FIFO, so the workers that run the same function on FIFOs of their own have the
+same argument types. `generate_mlir` keeps the structured form of every
+function it has compiled for the design (`STRUCTURED_KERNELS`), and structures
+a function once for all of them; the name of a FIFO comes in when
+[`acquire!`](@ref) and [`release!`](@ref) are lowered.
 
 The program of a core is assembled from three kinds of pieces.
 

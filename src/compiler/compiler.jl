@@ -102,7 +102,8 @@ const CONVERT_OPS = Dict{Any, Any}(
 
 State for lowering a kernel. `values` maps RegionIR arguments and results to MLIR
 values. `constants` caches literals by type and value. `indices` caches zero-based
-subscripts.
+subscripts. `fifos` names the FIFOs of the worker's endpoints, which a
+[`FifoHandle`](@ref) gives the position of.
 """
 struct KernelContext
     ctx::IR.Context
@@ -112,16 +113,18 @@ struct KernelContext
     # values with `isequal`, whose methods for numbers other packages add to.
     constants::IdDict{Tuple{DataType, Any}, IR.Value}
     indices::Dict{Any, IR.Value}
+    fifos::Vector{String}
 end
 
-KernelContext(ctx::IR.Context, ir::RegionIR.IR) = KernelContext(
-    ctx, ir, Dict{RegionIR.Value, IR.Value}(), IdDict{Tuple{DataType, Any}, IR.Value}(), Dict{Any, IR.Value}()
+KernelContext(ctx::IR.Context, ir::RegionIR.IR, fifos::Vector{String} = String[]) = KernelContext(
+    ctx, ir, Dict{RegionIR.Value, IR.Value}(), IdDict{Tuple{DataType, Any}, IR.Value}(), Dict{Any, IR.Value}(),
+    fifos,
 )
 
 # Nested regions inherit the enclosing block's definitions. Keep local
 # definitions out of sibling regions.
 Base.copy(kc::KernelContext) = KernelContext(
-    kc.ctx, kc.ir, copy(kc.values), copy(kc.constants), copy(kc.indices)
+    kc.ctx, kc.ir, copy(kc.values), copy(kc.constants), copy(kc.indices), kc.fifos
 )
 
 """
@@ -479,7 +482,7 @@ function emit_nested_call!(kc::KernelContext, block::IR.Block, ssa, fn, ops)
         KernelError("no lowering registered for $fn (the kernel uses its result)")
     )
     values = IR.Value[lookup!(kc, block, o) for (o, T) in zip(ops, types) if !isghost(T)]
-    compile_kernel!(kc.ctx, block, fn, Tuple{types...}, values)
+    compile_kernel!(kc.ctx, block, fn, Tuple{types...}, values; kc.fifos)
     return nothing
 end
 
@@ -654,28 +657,20 @@ function check_region_owners(ir::RegionIR.IR)
     return nothing
 end
 
-"""
-    compile_kernel!(ctx, block, f, argtypes, args)
+# The structured IR of the kernels compiled so far for a design, by function
+# and argument types, while `generate_mlir` compiles its cores; `nothing`
+# outside it. The cores of a design mostly run the same few kernels, and
+# lowering a kernel only reads its IR.
+const STRUCTURED_KERNELS = Base.ScopedValues.ScopedValue{Union{Nothing, Dict{Tuple{Any, Any}, RegionIR.IR}}}(nothing)
 
-Compile `f` for `argtypes` and emit its body directly into `block`. Supply one
-MLIR value in `args` for each runtime parameter. Singleton arguments such as
-FIFO handles and `Val`s are known at compile time.
+# The structured IR of `f` for `argtypes`, ready to lower.
+function structured_kernel(@nospecialize(f), @nospecialize(argtypes))
+    known = STRUCTURED_KERNELS[]
+    known === nothing && return structure_kernel(f, argtypes)
+    return get!(() -> structure_kernel(f, argtypes), known, (f, argtypes))
+end
 
-Kernels communicate through their tiles and must return `nothing`. IRON also
-applies these rules to Julia functions it inlines during lowering.
-
-While `generate_mlir` compiles the cores of a design, scalar float operations that
-the core compiler does not round correctly become calls of compiler-rt routines
-instead (see `emit_core_float!`); a kernel compiled on its own keeps `arith`.
-
-[`IRONInterpreter`](@ref) applies device semantics during inference. For
-example, a scalar microfloat conversion is reported as unsupported instead of
-expanding into the software implementation its package provides.
-"""
-function compile_kernel!(
-        ctx::IR.Context, block::IR.Block, @nospecialize(f), @nospecialize(argtypes),
-        args::Vector{IR.Value},
-    )
+function structure_kernel(@nospecialize(f), @nospecialize(argtypes))
     results = RegionIR.code_structured(f, argtypes; profile = :single_exit, interp = IRONInterpreter())
     length(results) == 1 ||
         throw(KernelError("expected exactly one method of $f for $argtypes, found $(length(results))"))
@@ -690,8 +685,34 @@ function compile_kernel!(
     RegionIR.dce!(ir)
 
     check_region_owners(ir)
+    return ir
+end
 
-    kc = KernelContext(ctx, ir)
+"""
+    compile_kernel!(ctx, block, f, argtypes, args; fifos = String[])
+
+Compile `f` for `argtypes` and emit its body directly into `block`. Supply one
+MLIR value in `args` for each runtime parameter. Singleton arguments such as
+FIFO handles and `Val`s are known at compile time; `fifos` names the FIFO of
+every position a [`FifoHandle`](@ref) among them has.
+
+Kernels communicate through their tiles and must return `nothing`. IRON also
+applies these rules to Julia functions it inlines during lowering.
+
+While `generate_mlir` compiles the cores of a design, scalar float operations that
+the core compiler does not round correctly become calls of compiler-rt routines
+instead (see `emit_core_float!`); a kernel compiled on its own keeps `arith`.
+
+[`IRONInterpreter`](@ref) applies device semantics during inference. For
+example, a scalar microfloat conversion is reported as unsupported instead of
+expanding into the software implementation its package provides.
+"""
+function compile_kernel!(
+        ctx::IR.Context, block::IR.Block, @nospecialize(f), @nospecialize(argtypes),
+        args::Vector{IR.Value}; fifos::Vector{String} = String[],
+    )
+    ir = structured_kernel(f, argtypes)
+    kc = KernelContext(ctx, ir, fifos)
     # RegionIR includes `#self#` before the explicit parameters.
     params = RegionIR.arguments(ir, RegionIR.ROOT)
     bound = [i for (i, T) in enumerate(argtypes.parameters) if !isghost(T)]

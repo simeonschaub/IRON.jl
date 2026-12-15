@@ -334,6 +334,24 @@ end
     # A core program acquires the output once and the inputs inside its loop, with
     # the kernel it calls compiled in place.
     @test count("aie.objectfifo.acquire", mlir) == 12
+    # The four cores run one program, each on FIFOs of its own. A handle says
+    # which endpoint of its worker it is, so the cores have the same handle
+    # types, and the program is structured once while the design is compiled.
+    workers = array_matmul_program().runtime.workers
+    handles(w) = [IRON.handle_type(ep, i) for (i, ep) in enumerate(w.endpoints)]
+    @test allequal(handles.(workers))
+    @test first(handles(first(workers))) <: IRON.FifoHandle{1, IRON.Consume}
+    for w in workers, ep in w.endpoints
+        @test occursin("objFifo_name = @$(ep.fifo.name)", mlir)
+    end
+    kept = Dict{Tuple{Any, Any}, IRON.RegionIR.IR}()
+    w = first(workers)
+    argtypes = Tuple{handles(w)..., w.scratch..., map(typeof, w.args)...}
+    Base.ScopedValues.with(IRON.STRUCTURED_KERNELS => kept) do
+        @test IRON.structured_kernel(w.kernel, argtypes) === IRON.structured_kernel(w.kernel, argtypes)
+    end
+    @test length(kept) == 1
+    @test IRON.structured_kernel(w.kernel, argtypes) !== only(values(kept))
     @test count("vector.contract", mlir) == 4
     @test !occursin("func.call", mlir)
 

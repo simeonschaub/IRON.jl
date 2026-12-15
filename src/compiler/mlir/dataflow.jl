@@ -193,8 +193,9 @@ function Worker(
     )
 end
 
-# The handle a manual worker's program receives for `ep`.
-handle_type(ep::Endpoint) = FifoHandle{Symbol(ep.fifo.name), ep.port, tiletype(ep)}
+# The handle a manual worker's program receives for `ep`, its endpoint number
+# `position`.
+handle_type(ep::Endpoint, position::Int) = FifoHandle{position, ep.port, tiletype(ep)}
 
 """
     Link
@@ -645,8 +646,10 @@ function emit_core_body!(ctx::IR.Context, @nospecialize(w::Worker), scratch::Vec
 
     loop_body = IR.Block([IR.IndexType(; context = ctx)], [loc(ctx)])
     if w.manual
-        argtypes = Tuple{map(handle_type, w.endpoints)..., w.scratch..., map(typeof, w.args)...}
-        compile_kernel!(ctx, loop_body, w.kernel, argtypes, scratch)
+        handles = Any[handle_type(ep, i) for (i, ep) in enumerate(w.endpoints)]
+        argtypes = Tuple{handles..., w.scratch..., map(typeof, w.args)...}
+        fifos = String[ep.fifo.name for ep in w.endpoints]
+        compile_kernel!(ctx, loop_body, w.kernel, argtypes, scratch; fifos)
     else
         tiles = IR.Value[]
         for ep in w.endpoints
@@ -837,6 +840,7 @@ function generate_mlir(p::Program; canonicalize::Bool = true, ctx::IR.Context = 
     end
 
     externals = Dict{String, String}()
+    structured = Dict{Tuple{Any, Any}, RegionIR.IR}()
     for (i, (w, tile)) in enumerate(zip(rt.workers, core_tiles))
         # A worker's scratch tiles are buffers of its tile, named after its position
         # among the workers.
@@ -845,7 +849,7 @@ function generate_mlir(p::Program; canonicalize::Bool = true, ctx::IR.Context = 
             push!(device_body, op)
             IR.result(op, 1)
         end
-        body = Base.ScopedValues.with(EXTERNAL_FUNCTIONS => externals) do
+        body = Base.ScopedValues.with(EXTERNAL_FUNCTIONS => externals, STRUCTURED_KERNELS => structured) do
             emit_core_body!(ctx, w, collect(IR.Value, scratch))
         end
         push!(device_body, core_op(ctx, tile, body; stack_size = w.stack_size))
