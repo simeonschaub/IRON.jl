@@ -332,6 +332,15 @@ end
             layout, _ = generic_layout(plain(256, 700, 100))
             @test (layout.m, layout.n, generic_cols(layout.stages)) == (32, 16, 8)
             @test IRON.generic_design(layout; cols = 8, header = 4) === design
+            # A design whose cores the code does not fit is `nothing`, which
+            # the session remembers; any other failure of the build is an error.
+            other, _ = generic_layout(plain(2000, 700, 100))
+            builds = Ref(0)
+            overflow(build) = (builds[] += 1; error("aiecc: core main_core_0_2: its code exceeds the tile's program memory."))
+            @test IRON.generic_design(other; cols = 8, header = 5, compiling = overflow) === nothing
+            @test IRON.generic_design(other; cols = 8, header = 5, compiling = overflow) === nothing
+            @test builds[] == 1
+            @test_throws "no toolchain" IRON.generic_design(other; cols = 8, header = 6, compiling = _ -> error("no toolchain"))
             @test_throws "does not run on a shape-generic design" IRON.precompile_classes([(64, 8)])
             @test_throws "(M, N) or (M, K, N)" IRON.precompile_classes([(64,)])
         finally

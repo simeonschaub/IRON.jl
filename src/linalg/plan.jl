@@ -430,10 +430,20 @@ design(plan::MatMulPlan) = plan.compiled isa Sequence ? plan.compiled.design : p
 
 function make_plan(::Val{:matmul}, products::Vector{StageInfo})
     found = generic_layout(products)
-    generic = found !== nothing
-    generic || (found = launch_layout(products))
+    if found !== nothing
+        plan = matmul_plan(products, found...; generic = true)
+        plan === nothing || return plan
+    end
+    found = launch_layout(products)
     found === nothing && error("IRON: these $(length(products)) products cannot share a launch")
-    layout, padded = found
+    return matmul_plan(products, found...; generic = false)
+end
+
+# The plan of the launch of `products` laid out as `layout`, with stand-ins of
+# the sizes `padded`, on a shape-generic design or on one made for the sizes:
+# `nothing` if the shape-generic one does not fit the cores (see
+# `generic_design`).
+function matmul_plan(products::Vector{StageInfo}, layout::MatMulLayout, padded; generic::Bool)
     T = operand_type(first(products))
     TA, TB = layout.a, layout.b
     uses = [product.arrays for product in products]
@@ -492,6 +502,7 @@ function make_plan(::Val{:matmul}, products::Vector{StageInfo})
         cols = generic_cols(stages)
         header = buffers(layout) + 1
         shared = generic_design(layout; cols, header, compiling)
+        shared === nothing && return nothing
         sequence = instructions(shared.compiled, generic_program(layout; cols, header, shared.shims))
         return MatMulPlan(
             layout, sequence, inputs, intermediates, arguments, outputs,
@@ -668,7 +679,7 @@ struct GenericDesign
 end
 
 # The shape-generic designs of this session, by kind of launch.
-const GENERIC_DESIGNS = Dict{Any, GenericDesign}()
+const GENERIC_DESIGNS = Dict{Any, Union{Nothing, GenericDesign}}()
 
 # What a shape-generic design is compiled for, of a launch laid out as `layout`:
 # the tiles, the columns of cores, the number of buffers, and of every product
@@ -681,8 +692,11 @@ function generic_kind(layout::MatMulLayout; cols::Integer, header::Integer)
     )
 end
 
+# What `aiecc` says of a core whose code is larger than its program memory.
+const PROGRAM_OVERFLOW = "its code exceeds the tile's program memory"
+
 """
-    generic_design(layout; cols, header, compiling) -> GenericDesign
+    generic_design(layout; cols, header, compiling) -> Union{Nothing, GenericDesign}
 
 The shape-generic design of launches of the kind that is laid out as `layout`
 (see [`generic_layout`](@ref)) on `cols` columns of cores with `header` host
@@ -690,14 +704,25 @@ buffers: compiled the first time it is asked for in a session, or taken from the
 on-disk cache, which holds one design for every kind whatever the sizes (see
 [`GenericLayout`](@ref)). `compiling(build)` calls `build(workdir)`, which runs
 `aiecc` in `workdir`. Called with `PLANS_LOCK` held.
+
+`nothing` if the code of a core does not fit its program memory, which only
+the build tells: a shape-generic core is larger than one made for the sizes,
+and a launch of several products with large functions can be too much for it.
+The session remembers that, and the launches of the kind have designs made for
+their sizes.
 """
 function generic_design(
         layout::MatMulLayout; cols::Integer, header::Integer, compiling = build -> build(mktempdir()),
     )
     return get!(GENERIC_DESIGNS, generic_kind(layout; cols, header)) do
         program = generic_program(layout; cols, header, canonical = true)
-        compiled = compiling(workdir -> compile(program; workdir, checkpoint = true))
-        GenericDesign(compiled, shim_columns(compiled.checkpoint.design))
+        try
+            compiled = compiling(workdir -> compile(program; workdir, checkpoint = true))
+            GenericDesign(compiled, shim_columns(compiled.checkpoint.design))
+        catch err
+            occursin(PROGRAM_OVERFLOW, sprint(showerror, err)) || rethrow()
+            nothing
+        end
     end
 end
 
