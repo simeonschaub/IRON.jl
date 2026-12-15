@@ -410,9 +410,9 @@ This is what compiles and computes the right result on AIE2p, out of 8-, 16- and
 | `>>`, `>>>` | none | none | none |
 | `&`, `\|` | 32, 64 | 16, 32, 64 | 8, 16, 32 |
 | `xor`, `+`, `-` | 16, 32, 64 | 16, 32, 64 | 8, 16, 32 |
-| `vlt` with `vselect` | none | 32, 64 | 16 |
+| `vlt` with `vselect` | none | 32, 64 (64 signed only) | 16 |
 | `veq` with `vselect` | none | 16, 32, 64 | 16, 32 |
-| `max`, `min` | 64, signed only | 32, 64 | 16 |
+| `max`, `min` | 64, signed only | 32, 64 (64 signed only) | 16 |
 | `vreinterpret` to the float of the same width | | 16, 32, 64 | 8, 16, 32 |
 
 There is no right shift of either kind at any of these, so `Vec` has no `>>` or

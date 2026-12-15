@@ -1217,6 +1217,13 @@ end
         @test_throws "`max` and `min` do not compile for Vec{64, UInt8}" lower(
             (a, o) -> vstore!(max(vload(Vec{64, UInt8}, a, 1), Vec{64, UInt8}(3)), o, 1), Tuple{U8, U8}
         )
+        @test_throws "`max` and `min` do not compile for Vec{64, UInt16}" lower(
+            (a, o) -> vstore!(min(vload(Vec{64, UInt16}, a, 1), Vec{64, UInt16}(3)), o, 1), Tuple{U16, U16}
+        )
+        @test_throws "`vlt` does not compile for Vec{64, UInt16}" lower(Tuple{U16, U16}) do a, o
+            x = vload(Vec{64, UInt16}, a, 1)
+            vstore!(vselect(IRON.vlt(x, Vec{64, UInt16}(3)), Vec{64, UInt16}(1), x), o, 1)
+        end
         # There is no right shift.
         @test !hasmethod(>>>, Tuple{Vec{32, Int16}, Int})
         @test !hasmethod(>>, Tuple{Vec{32, Int16}, Int})

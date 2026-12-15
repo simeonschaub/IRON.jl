@@ -177,7 +177,8 @@ end
 Lane-wise `a < b` and `a == b`, as a mask for [`vselect`](@ref). Integer lanes
 compare at 32 or 64 lanes of 16 bits and 16 of 32 for `vlt`, and at 16 to 64 lanes
 of 16 bits and 16 or 32 lanes of 32 bits for `veq`; there is no comparison of
-8-bit lanes, only their `max` and `min`.
+8-bit lanes, only their `max` and `min`. 64 lanes of 16 bits are ordered as
+signed numbers only, by `vlt` as by `max` and `min`.
 
 Of floats, 16 or 32 lanes of `BFloat16` compare, as numbers: negative zero is
 equal to zero, and a NaN is neither less than nor equal to anything.

@@ -218,6 +218,7 @@ for (f, float_op, int_op, unsigned_op) in (
             "IRON: `max` and `min` do not compile for $(inst[:type]): 8-bit lanes compare \
             as signed only"
         )
+        $(f in (:vmax, :vmin)) && check_unsigned_order("`max` and `min` do", inst[:type])
         (T <: Integer && $(f === :vdiv)) && error(
             "IRON: `/` does not compile for $(inst[:type]): the vector unit has no \
             integer division"
@@ -276,6 +277,16 @@ function check_integer_vector(f::Symbol, @nospecialize(V))
     return nothing
 end
 
+# Fail for an operation, named with its verb in `does`, that orders the lanes of
+# vectors `V` as unsigned integers where the vector unit orders them as signed
+# only.
+function check_unsigned_order(does, @nospecialize(V))
+    (eltype(V) === UInt16 && lanes(V) == 64) && error(
+        "IRON: $does not compile for $V: 64 lanes of 16 bits compare as signed only"
+    )
+    return nothing
+end
+
 # Fail for a comparison of float vectors `V` that the vector unit does not have:
 # it compares `BFloat16` lanes only.
 function check_float_compare(name, @nospecialize(V))
@@ -306,6 +317,7 @@ for (f, signed, unsigned, float) in ((:vlt, 2, 6, 4), (:veq, 0, 0, 1))
     @eval function emit_intrinsic!(kc::KernelContext, block::IR.Block, jblock, inst, ::typeof($f), ops)
         T = eltype(argtype(jblock, ops[1]))
         check_integer_vector($(QuoteNode(f)), argtype(jblock, ops[1]))
+        $(f === :vlt) && check_unsigned_order("`vlt` does", argtype(jblock, ops[1]))
         check_float_compare($(QuoteNode(f)), argtype(jblock, ops[1]))
         a, b = (lookup!(kc, block, o) for o in ops)
         builder, predicate = T <: AbstractFloat ? (arith.cmpf, $float) :
