@@ -11,7 +11,7 @@ using IRON
 using IRON: MATMUL_PLANS, matmul_plan, shift_round_saturate
 import Microfloats
 using BFloat16s: BFloat16
-using NNlib: relu, softmax
+using NNlib: relu, softmax, conv, maxpool
 using Random: Xoshiro
 using Test
 
@@ -284,6 +284,37 @@ if npu_present()
             # No matrix was copied to a padded buffer.
             @test stand_ins() == 0
             IRON.empty_plans!()
+        end
+
+        @testset "convolutions of batches of any size" begin
+            lenet(x, w1, b1, w2, b2) = @fuse begin
+                h = BFloat16.(maxpool(relu.(conv(x, w1) .+ b1), (2, 2)))
+                BFloat16.(maxpool(relu.(conv(h, w2) .+ b2), (2, 2)))
+            end
+            weights = (ints(5, 5, 1, 6), ints(1, 1, 6), ints(5, 5, 6, 4) ./ BFloat16(8), ints(1, 1, 4))
+            on_npu = map(NPUArray, weights)
+            # Small integers: the first convolution is exact, the second takes
+            # its rounded results and is compared within their precision.
+            batches = (1, 2, 3, 4, 5, 7, 8, 30, 33, 100, 257, 1000)
+            for N in batches
+                x = ints(16, 16, 1, N)
+                y = quiet(() -> lenet(NPUArray(x), on_npu...))
+                @test isapprox(Array(y), lenet(exact(x), map(exact, weights)...); rtol = 2.0e-2, atol = 1.0e-2)
+                plain = quiet(() -> conv(NPUArray(x), on_npu[1]))
+                @test Array(plain) == conv(exact(x), exact(weights[1]))
+            end
+            # A plan for every batch. The plain convolutions share a design, and
+            # so do the batches of each number of images that the cores take of
+            # the two fused ones at a time: 1, 2, 4 and, from 32 images on, 8.
+            @test length(IRON.CONV_PLANS) == 2 * length(batches)
+            @test length(IRON.CONV_DESIGNS) == 5
+            # A core takes two images at a time where one is not whole 32-bit
+            # words.
+            odd, kernels = ints(5, 5, 1, 10), ints(2, 2, 1, 3)
+            @test Array(quiet(() -> conv(NPUArray(odd), NPUArray(kernels)))) == conv(exact(odd), exact(kernels))
+            @test_throws "an even number at a time" conv(NPUArray(odd[:, :, :, 1:3]), NPUArray(kernels))
+            IRON.empty_plans!()
+            @test isempty(IRON.CONV_PLANS) && isempty(IRON.CONV_DESIGNS)
         end
     end
 else
