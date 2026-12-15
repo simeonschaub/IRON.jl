@@ -111,7 +111,13 @@ end
         compiled = redirect_stdio(; stdout = devnull, stderr = devnull) do
             IRON.compile(p; cache = false, checkpoint = true)
         end
-        @test !isempty(compiled.checkpoint)
+        # The checkpoint is aiecc's own: the placed design and the manifest it
+        # resumes from, which names the placed design and nothing else.
+        kept = compiled.checkpoint
+        @test occursin("aie.shim_dma_allocation", kept.design)
+        @test occursin("\"input_with_addresses.mlir\"", kept.manifest)
+        @test kept.insts == "insts.bin"
+        @test !occursin(r"--tmpdir=/|--checkpoint|--cut", kept.manifest)
         quiet(f) = redirect_stdio(f; stdout = devnull, stderr = devnull)
         same = quiet(() -> IRON.instructions(compiled, p; cache = false))
         @test same.insts == compiled.insts
@@ -119,6 +125,17 @@ end
         full = quiet(() -> IRON.compile(larger; cache = false))
         @test quiet(() -> IRON.instructions(compiled, larger; cache = false)).insts == full.insts
         @test quiet(() -> IRON.instructions(compiled, larger; cache = false)).insts != compiled.insts
+
+        # A checkpoint that is not laid out as expected is refused as such.
+        mktempdir() do dir
+            @test_throws "not laid out as that of mlir-aie 1.5" IRON.read_checkpoint(dir, "insts.bin")
+            mkpath(joinpath(dir, "input_with_addresses.mlir"))
+            write(joinpath(dir, "input_with_addresses.mlir", "input_with_addresses.mlir"), kept.design)
+            write(joinpath(dir, "manifest.json"), replace(kept.manifest, "input_with_addresses.mlir" => "input_physical.mlir"))
+            @test_throws "does not resume at input_with_addresses.mlir alone" IRON.read_checkpoint(dir, "insts.bin")
+            write(joinpath(dir, "manifest.json"), kept.manifest)
+            @test IRON.read_checkpoint(dir, "insts.bin").design == kept.design
+        end
 
         # What does not run on the design is refused before aiecc is.
         @test_throws "compiled with `checkpoint = true`" IRON.instructions(full, p)

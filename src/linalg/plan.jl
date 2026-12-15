@@ -737,7 +737,7 @@ function generic_design(class::GenericClass)
     return get!(GENERIC_DESIGNS, (BFloat16, BFloat16, Float32, class)) do
         canonical = generic_stage(class.cols * class.m, GENERIC_K, class.rows * class.n, class)
         compiled = compile(generic_program(canonical, class); checkpoint = true)
-        GenericDesign(compiled, shim_columns(compiled.checkpoint))
+        GenericDesign(compiled, shim_columns(compiled.checkpoint.design))
     end
 end
 
