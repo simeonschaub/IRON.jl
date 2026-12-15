@@ -8,7 +8,8 @@
 # The first run compiles the designs, which the on-disk cache then keeps.
 
 using IRON
-using IRON: MATMUL_PLANS, matmul_plan
+using IRON: MATMUL_PLANS, matmul_plan, shift_round_saturate
+import Microfloats
 using BFloat16s: BFloat16
 using NNlib: relu, softmax
 using Random: Xoshiro
@@ -113,6 +114,7 @@ if npu_present()
         quiet(f) = redirect_stdio(f; stdout = devnull, stderr = devnull)
         generic_plans() = count(p -> p.header !== nothing, values(MATMUL_PLANS))
         designs() = length(unique(IRON.design, values(MATMUL_PLANS)))
+        stand_ins() = sum(p -> length(p.inputs) + length(p.outputs), values(MATMUL_PLANS))
 
         @testset "another sequence on a compiled design" begin
             words(n) = Tile{Int32, Tuple{n}}
@@ -220,6 +222,67 @@ if npu_present()
             # first two, whose layers have the same tiles, shared theirs.
             @test generic_plans() == length(MATMUL_PLANS) == 4
             @test designs() <= 3
+            IRON.empty_plans!()
+        end
+
+        @testset "Int8 products of any size" begin
+            IRON.empty_plans!()
+            small(T, dims...) = rand(rng, T(-9):T(9), dims...)
+            layer(A, B, v, shift; f = relu) = shift_round_saturate.(Int8, f.(Int32.(A) * Int32.(B) .+ v), shift)
+            # Rows, `K` and columns that are not whole tiles; a last tile along
+            # `K` that the host fills up; fewer than four tiles of columns; and
+            # sizes that are not whole 32-bit words, which take stand-ins.
+            shapes = [(132, 700, 300), (100, 132, 77), (20, 40, 100), (96, 70, 33)]
+            for (M, K, N) in shapes
+                A, B, v = small(Int8, M, K), small(Int8, K, N), small(Int32, M)
+                a, b, bias = NPUArray(A), NPUArray(B), NPUArray(v)
+                h = quiet(() -> @fuse shift_round_saturate.(Int8, relu.(a * b .+ bias), 3))
+                @test Array(h) == layer(A, B, v, 3)
+            end
+            A, B = small(Int8, 132, 700), small(Int8, 700, 300)
+            @test Array(quiet(() -> NPUArray(A) * NPUArray(B))) == Int32.(A) * Int32.(B)
+            @test generic_plans() == length(MATMUL_PLANS) == length(shapes) + 1
+            @test stand_ins() == 2
+            # A network whose layers are not whole tiles is one launch.
+            IRON.empty_plans!()
+            @fuse function quantized(x, W1, b1, W2, b2, W3, b3, shift)
+                h1 = shift_round_saturate.(Int8, relu.(W1 * x .+ b1), shift)
+                h2 = shift_round_saturate.(Int8, relu.(W2 * h1 .+ b2), shift)
+                return shift_round_saturate.(Int8, W3 * h2 .+ b3, shift)
+            end
+            X = small(Int8, 784, 1000)
+            W = [small(Int8, o, i) for (o, i) in ((300, 784), (100, 300), (10, 100))]
+            b = [small(Int32, o) for o in (300, 100, 10)]
+            y = quiet(() -> quantized(map(NPUArray, (X, W[1], b[1], W[2], b[2], W[3], b[3]))..., 7))
+            h1 = layer(W[1], X, b[1], 7)
+            @test Array(y) == layer(W[3], layer(W[2], h1, b[2], 7), b[3], 7; f = identity)
+            @test generic_plans() == length(MATMUL_PLANS) == 1
+            IRON.empty_plans!()
+        end
+
+        @testset "operands in lower precision of any size" begin
+            IRON.empty_plans!()
+            F6 = Microfloats.Float6_E2M3FN
+            kinds = [
+                W -> NPUArray(Microfloats.Float8_E4M3FN.(W)),
+                W -> IRON.QuantizedMatrix{Packed{F6}}(F6.(W)),
+                W -> IRON.QuantizedMatrix{MX{F6}}(W),
+            ]
+            for make in kinds
+                # Rows that are not whole bands, which the last band stores as
+                # the last 64 rows, and `K` and columns that are not whole tiles.
+                W, X, v = Float32.(rand(rng, -2:2, 160, 144)), ints(144, 300), ints(160)
+                a, x, bias = make(W), NPUArray(X), NPUArray(v)
+                # For these values the matrix holds what it was given.
+                @test Float32.(Array(a)) == W
+                h = quiet(() -> @fuse BFloat16.(relu.(a * x .+ bias)))
+                @test Array(h) == BFloat16.(max.(W * exact(X) .+ exact(v), 0))
+                W, X = Float32.(rand(rng, -2:2, 96, 64)), ints(64, 16)
+                @test Array(quiet(() -> make(W) * NPUArray(X))) == W * exact(X)
+            end
+            @test generic_plans() == length(MATMUL_PLANS) == 2 * length(kinds)
+            # No matrix was copied to a padded buffer.
+            @test stand_ins() == 0
             IRON.empty_plans!()
         end
     end

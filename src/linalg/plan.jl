@@ -207,7 +207,7 @@ function launch_layout(ops::AbstractVector{MatMulOp}; generic::Bool = false)
     all(op -> eltype(op.a) === TA && eltype(op.b) === TB, ops) || return nothing
     N = size(first(ops))[3]
     all(op -> size(op)[3] == N, ops) || return nothing
-    staged = is_staged(ops)
+    staged = generic || is_staged(ops)
     choices = tile_choices(T)
     # The staged design keeps a tile of the product next to the one it sends.
     (T === Int8 && staged) && (choices = (m = 16:16:64, k = choices.k, n = choices.n))
@@ -215,7 +215,7 @@ function launch_layout(ops::AbstractVector{MatMulOp}; generic::Bool = false)
     # A B in chunks is used as it is stored: its tiles are whole chunks, and what
     # it is padded to are the columns of the product.
     columns = if generic
-        (n = generic_width(N), rows = GENERIC_ROWS, N = N)
+        (; generic_tiles(T, N)..., N)
     elseif is_grouped(TB)
         stored = stored_size(TB, size(first(ops).b))[2]
         all(op -> stored_size(TB, size(op.b))[2] == stored, ops) || return nothing
@@ -276,8 +276,9 @@ function launch_layout(ops::AbstractVector{MatMulOp}; generic::Bool = false)
     # 32, which a column of the tile must be a whole number of.
     (any(op -> eltype(op.c) !== OC, ops) || is_decoded(TA)) && (m = cld(m, 32) * 32)
     is_grouped(TA) && (m = BAND_ROWS)
-    plain = staged ? inner_layouts(T, [size(op)[2] for op in ops]) :
-        [inner_layout(T, size(op)[2]) for op in ops]
+    Ks = [size(op)[2] for op in ops]
+    plain = (generic && T === Int8) ? generic_inner(Ks) : staged ? inner_layouts(T, Ks) :
+        [inner_layout(T, K) for K in Ks]
     # The length along K the design is given. Operands in chunks are used as they
     # are stored, and the other one is padded to that; a run of bytes starts on a
     # 32-bit word.
@@ -331,7 +332,7 @@ function launch_layout(ops::AbstractVector{MatMulOp}; generic::Bool = false)
             # Whole tiles of the design, in blocks that may overlap, let A and the
             # result be used where they are, on fewer columns of the array if need
             # be.
-            inplace = T === BFloat16 && mc == m && M >= m && aligned(M - m)
+            inplace = (T === BFloat16 || generic) && mc == m && M >= m && aligned(M - m)
             if inplace
                 blocks = cld(M, m)
                 bands = cld(blocks, 8)
@@ -549,8 +550,8 @@ function make_plan(ops::AbstractVector{MatMulOp})
             push!(arguments, nothing)
         else
             # Laid out like a padded A, whether A itself is padded or not. Where A
-            # is decoded, they are bytes: a tile of A for every block of rows.
-            gathered = is_decoded(TA) ? zeroed(
+            # is bytes, so are they: a tile of A for every block of rows.
+            gathered = TA !== BFloat16 ? zeroed(
                     TA, (
                         stage.bands * stage.cols * chunk_rows(TA, layout.m),
                         layout.k ÷ chunk_columns(TA, layout.m),
@@ -648,6 +649,28 @@ function generic_width(N::Integer)
     return maximum(n for n in GENERIC_WIDTHS if GENERIC_ROWS * n <= N)
 end
 
+# The fewest columns of a product that a shape-generic design computes, and the
+# tiles of B and the rows of the array for a product of `N` columns. The cores
+# compute `Int8` products in blocks of $(8 * BLOCKS) columns, so that their tiles are that
+# wide or twice that, and products of fewer than $GENERIC_ROWS tiles take fewer rows of the
+# array.
+generic_minimum(::Type{BFloat16}) = GENERIC_ROWS * first(GENERIC_WIDTHS)
+generic_minimum(::Type{Int8}) = 8 * BLOCKS
+generic_tiles(::Type{BFloat16}, N::Integer) = (n = generic_width(N), rows = GENERIC_ROWS)
+function generic_tiles(::Type{Int8}, N::Integer)
+    n = N >= 2 * GENERIC_ROWS * 8 * BLOCKS ? 2 * 8 * BLOCKS : 8 * BLOCKS
+    return (n = n, rows = min(GENERIC_ROWS, N ÷ n))
+end
+
+# The tiles along K of the `Int8` products of a shape-generic launch, of sizes
+# `Ks`: the widest that the smallest product has one of, and every `K` in whole
+# 32-bit words. A last tile that is not whole is filled up with zeros by the
+# host's DMA.
+function generic_inner(Ks)
+    k = clamp(8 * (minimum(Ks) ÷ 8), 8, 64)
+    return [(k = k, K = max(cld(K, 4) * 4, k)) for K in Ks]
+end
+
 # The columns of cores in the shape-generic design of `stages`: 1, 2, 4 or 8, the
 # fewest that the product on the most columns has one for.
 generic_cols(stages::AbstractVector{MatMulStage}) = nextpow(2, maximum(s -> s.cols, stages))
@@ -661,31 +684,42 @@ its matrices need, or `nothing` if the launch has a design made
 for its sizes: with `IRON.SHAPE_GENERIC[]` off, and for what the shape-generic
 designs do not compute.
 
-They compute products of `BFloat16` matrices stored as such, of at least
-$(GENERIC_ROWS * first(GENERIC_WIDTHS)) columns, each with or without a fused function, vector
-arguments and a function of columns that a tile holds whole; several in a
-launch, each reading what the ones before it stored. Not a function of columns
-longer than a tile, which takes a pass of its own.
+They compute products of `BFloat16` matrices and of what the cores decode to
+them (a microfloat per byte, and an A of packed codes or MX blocks), of at
+least $(GENERIC_ROWS * first(GENERIC_WIDTHS)) columns, each with or without a fused function, vector
+arguments and a function of columns that a tile holds whole; and products of
+`Int8` matrices of at least $(8 * BLOCKS) columns, with or without a fused function and
+its arguments. Several products make a launch, each reading what the ones before
+it stored. Not a function of columns longer than a tile, which takes a pass of
+its own, and not a B stored in chunks.
 
 The layout is that of a design made for the sizes but for the columns, which
 are used as they are (see [`generic_width`](@ref)): the tiles have the rows that
 `row_layout` gives the largest product, and a matrix whose rows or `K` the cores
-cannot use where it is has a padded stand-in.
+cannot use where it is has a padded stand-in. `Int8` matrices need not be whole
+tiles here: blocks of rows overlap as those of `BFloat16` do, and the last tile
+along `K` is filled up with zeros (see [`GenericLayout`](@ref)).
 
 What the design is compiled for is the kind of the launch and not its sizes:
-the fused functions, the element types, the tiles and how much of them each
-product uses, and the number of columns of the array. The number of blocks of
+the fused functions, the element types and what the operands are stored as, the
+tiles and how much of them each product uses, and the number of columns (and
+for `Int8` of rows) of the array. The number of blocks of
 rows, `K` and the columns reach the cores in a header (see
 [`GenericStage`](@ref)).
 """
 function generic_layout(ops::AbstractVector{MatMulOp})
     SHAPE_GENERIC[] || return nothing
     T = operand_type(first(ops))
-    T === BFloat16 || return nothing
     # A B in chunks has a design made for its sizes.
     any(op -> is_grouped(eltype(op.b)), ops) && return nothing
     N = size(first(ops))[3]
-    N >= GENERIC_ROWS * first(GENERIC_WIDTHS) || return nothing
+    N >= generic_minimum(T) || return nothing
+    # One plain product of `Int8` matrices that its own design takes where they
+    # are runs on that design, whose taller tiles make it faster.
+    if !is_staged(ops)
+        plain = launch_layout(ops)
+        plain !== nothing && all(p -> p.a === p.b === p.c === nothing, plain[2]) && return nothing
+    end
     limit = last(tile_choices(T).m)
     any(op -> reduces_columns(op.fused) && size(op)[1] > limit, ops) && return nothing
     found = launch_layout(ops; generic = true)
@@ -817,9 +851,10 @@ end
 function header_array(layout::MatMulLayout; cols::Integer)
     (; m, k, n, rows, stages) = layout
     TA = layout.a
-    headers = generic_headers(stages; k, n, rows, cols)
+    T = operand_family(TA)
+    headers = generic_headers(stages; k, n, rows, cols, strips = T === Int8)
     ma, ka = chunk_rows(TA, m), k ÷ chunk_columns(TA, m)
-    data = zeros(TA, ma, ka * cols * length(stages))
+    data = zeros(TA, ma, ka * header_tiles(T, cols, length(stages)))
     for column in axes(headers, 2)
         write_header!(view(data, :, (column - 1) * ka .+ (1:ka)), view(headers, :, column))
     end
@@ -867,7 +902,15 @@ end
 function gather!(gathered::Staged, q::Integer, x::AbstractVector{Int32})
     bytes = gathered.padded.data
     rows = zeros(Int32, size(bytes, 1))
-    copy_blocks!(rows, x, gathered, false)
+    m, M = gathered.stride, length(x)
+    if gathered.blockrows == M >= m
+        # Blocks of whole tiles that may overlap: each has its rows of `x`.
+        for block in 0:(length(rows) ÷ m - 1)
+            rows[block * m .+ (1:m)] = view(x, min(block * m, M - m) .+ (1:m))
+        end
+    else
+        copy_blocks!(rows, x, gathered, false)
+    end
     pack_arguments!(view(bytes, :, (8 * (q - 1) + 1):(8 * q)), rows)
     return nothing
 end
@@ -1068,9 +1111,13 @@ function run_ops!(ops::AbstractVector)
     return nothing
 end
 
-# Whether `op` can run in one launch with the ops `launch`.
-shares_launch(launch, op::MatMulOp) =
-    all(x -> x isa MatMulOp, launch) && launch_layout(MatMulOp[launch; op]) !== nothing
+# Whether `op` can run in one launch with the ops `launch`: on a shape-generic
+# design, or on one made for their sizes, as `make_plan` then lays them out.
+function shares_launch(launch, op::MatMulOp)
+    all(x -> x isa MatMulOp, launch) || return false
+    ops = MatMulOp[launch; op]
+    return generic_layout(ops) !== nothing || launch_layout(ops) !== nothing
+end
 
 destination(op::MatMulOp) = op.c
 op_name(::MatMulOp) = "matrix product"

@@ -185,7 +185,7 @@ cores, and only the host's transfers differ from one size to another. The design
 has `cols` columns of cores whatever a product uses of them. `header` is the
 position of the buffer the headers are sent from, which holds a tile of A for
 every column and product, the columns' in order for each product (see
-[`generic_headers`](@ref)).
+[`generic_headers`](@ref)), and for `Int8` a tile of zeros after them.
 
 `shims` gives the column of the shim tile of every FIFO between the host and the
 design, by the FIFO's name, as the placed design has them (see
@@ -212,6 +212,18 @@ The products of such a design need not be whole tiles along any dimension:
   `columns` columns of each (see [`generic_columns`](@ref)). Such a tile is
   written to the result whole, in order, so that the columns it holds no result
   for are written again by the tiles after it.
+
+For `Int8` operands, whose cores multiply whole blocks:
+
+- `K` need not be a multiple of `k`. The last tile of A is then as many columns
+  of zeros, from the tile of zeros in the buffer of headers, as it takes to
+  fill it up, followed by the columns that A has left; the last tile of B is
+  its last `k` rows, of which the zeros meet those that the tile before had.
+- The cores compute every tile whole. The tiles are placed and written as
+  above, so that what one computes of the next is written again with the same
+  values.
+- `M` is at least `m` and, like `K`, a multiple of 4, so that every block of
+  rows and tile starts on a 32-bit word.
 """
 Base.@kwdef struct GenericLayout
     cols::Int
@@ -248,7 +260,8 @@ one product to the next:
   `BFloat16`, and its tiles have 64 rows.
 
 For `Int8` operands the cores hold their tiles as strips of 8 rows and multiply
-them in 8 x 8 blocks, so the products are made of whole tiles: `M` a multiple of
+them in 8 x 8 blocks, so the products are made of whole tiles, unless the design
+is shape-generic (see [`GenericLayout`](@ref)): `M` a multiple of
 `m`, itself a multiple of 16, `K` of `k`, a multiple of 8, and `n` a multiple of
 $(8 * BLOCKS). The results of a design are all `Int32` or all `Int8`, the latter
 by [`shift_round_saturate`](@ref). The vector arguments of a fused function are
@@ -263,9 +276,11 @@ into a product whose A is one, are bytes:
 
 - A matrix of microfloats is the plain matrix, and the sizes are as for `BFloat16`.
 - Packed codes and MX blocks are stored in chunks of bands of `m` (for A) or `k`
-  (for B) rows, as [`QuantizedMatrix`](@ref) lays them out for 64: `M` is then a
-  multiple of `m` and `K` and `k` multiples of the columns of a chunk of A, or `K`
-  is a multiple of `k` and `N` and `n` multiples of the columns of a chunk of B.
+  (for B) rows, as [`QuantizedMatrix`](@ref) lays them out for 64: a band for
+  every block of rows of A, with `K` and `k` multiples of the columns of a chunk
+  of A, or a band for every tile along `K` of B, with `N` and `n` multiples of
+  the columns of a chunk of B. Where the rows are not whole bands, the last
+  band holds the last `m` (or `k`) rows.
 - The arguments take the first bytes of a tile of A: the buffer has a tile for
   every block of rows, and in it argument `q` is the `2 m` bytes from byte
   `2 m (q - 1)` on.
@@ -315,7 +330,7 @@ function matmul_program(
     for s in stages
         (s.out === T || s.out === S) ||
             error("IRON: a product of $T is stored as $T or $S, not as $(s.out)")
-        (!strips || (s.out === OC && s.M == s.bands * s.cols * m && s.K % k == 0)) || error(
+        (!strips || (s.out === OC && (generic !== nothing || (s.M == s.bands * s.cols * m && s.K % k == 0)))) || error(
             "IRON: products of Int8 in one design are stored in one element type \
             and made of whole tiles; got one of $(s.M) x $(s.K) stored as $(s.out) \
             in a design with tiles of $m x $k and results of $OC"
@@ -471,7 +486,7 @@ function matmul_program(
     buffer!(i, tile) = get!(held, i, tile) === tile || error(
         "IRON: buffer $i of the design is used as a $(held[i]) and as a $tile"
     )
-    generic === nothing || buffer!(generic.header, Tile{TA, Tuple{ma, ka * cols * length(stages)}})
+    generic === nothing || buffer!(generic.header, Tile{TA, Tuple{ma, ka * header_tiles(T, cols, length(stages))}})
     descriptors = Descriptors(generic === nothing ? nothing : generic.shims)
     for (index, s) in enumerate(stages)
         groups = s.N ÷ (rows * n)
@@ -481,16 +496,16 @@ function matmul_program(
         buffer!(s.a, Tile{TA, Tuple{stored_rows(TA, s.M, m), s.K ÷ ca}})
         buffer!(s.b, Tile{TB, Tuple{stored_rows(TB, s.K, k), s.N ÷ cb}})
         buffer!(s.c, Tile{s.out, Tuple{Mc, s.N}})
-        # Arguments in a buffer of `T` are laid out like A. In a buffer of bytes
-        # every block of rows has a tile of its own.
+        # Arguments in a buffer of `BFloat16` are laid out like A. In a buffer of
+        # bytes every block of rows has a tile of its own.
         s.arguments == 0 || buffer!(
-            s.arguments, TA === T ? Tile{T, Tuple{s.M, k}} : Tile{TA, Tuple{blocks * ma, ka}},
+            s.arguments, TA === BFloat16 ? Tile{T, Tuple{s.M, k}} : Tile{TA, Tuple{blocks * ma, ka}},
         )
         if generic !== nothing
             generic_sequence!(
                 rt, descriptors, s, generic, index;
                 a_in, b_in, c_out, T, TA, TB, OC, m, k, n, rows, cols, window,
-                final = index == length(stages),
+                products = length(stages),
             )
             continue
         end
@@ -504,7 +519,7 @@ function matmul_program(
             for c in 1:s.cols
                 block = (band - 1) * s.cols + c - 1
                 i = block_rows(TA, block, s.M, m)
-                ie = TA === T ? i : block * ma .+ (1:ma)
+                ie = TA === BFloat16 ? i : block * ma .+ (1:ma)
                 ic = min(block * mc, Mc - mc) .+ (1:mc)
                 push!(sent_c, drain!(C -> view(C, ic, :), rt, consumer(c_out[c]), s.c))
                 parts = Pair{Int, Any}[]
@@ -604,15 +619,19 @@ function block_rows(::Type{T}, block::Integer, rows::Integer, m::Integer) where 
     return min(block * m, rows - m) .+ (1:m)
 end
 
+# The tiles of A that the buffer of headers of a shape-generic design holds: one
+# for every column of the array and product, and for `Int8` one of zeros after
+# them, which fills up the last tile along `K`.
+header_tiles(::Type{T}, cols::Integer, products::Integer) where {T} = cols * products + (T === Int8)
+
 # --- shape-generic designs --------------------------------------------------------
 
 # What a shape-generic design takes: products of BFloat16 operands stored as such,
 # without a pass over the columns of the result, with or without a function fused
 # in.
 function check_generic(::Type{T}, stages, g::GenericLayout; a, b, m, k, n, rows) where {T}
-    (T === BFloat16 && !is_grouped(b)) || error(
-        "IRON: a shape-generic design multiplies BFloat16 matrices and what decodes \
-        to them, with a B that is not stored in chunks; got $T stored as $a and $b"
+    is_grouped(b) && error(
+        "IRON: a shape-generic design takes a B that is not stored in chunks; got $b"
     )
     for s in stages
         s.columns === nothing || error(
@@ -656,14 +675,18 @@ columns of A and `n` of B on `rows x cols` cores: column `(i - 1) * cols + c`
 holds the values for column `c` of the array in product `i`, in the order of
 `HEADER_FIELDS`, as [`GenericStage`](@ref) reads them.
 """
-function generic_headers(stages::AbstractVector{MatMulStage}; k::Integer, n::Integer, rows::Integer, cols::Integer)
+function generic_headers(
+        stages::AbstractVector{MatMulStage}; k::Integer, n::Integer, rows::Integer, cols::Integer,
+        strips::Bool = false,
+    )
     headers = zeros(Int, length(HEADER_FIELDS), cols * length(stages))
     for (i, s) in enumerate(stages), c in 1:cols
         full, partial = s.K ÷ k, s.K % k != 0
         (; groups, columns) = generic_columns(s.N, n, rows)
+        # The last tile of `Int8` operands is whole: the host fills it up.
         values = (;
-            s.bands, groups, columns, last = n, full, k0 = partial ? k - s.K % k + 1 : 1,
-            active = Int(c <= s.cols),
+            s.bands, groups, columns, last = n, full = full + (strips && partial),
+            k0 = (partial && !strips) ? k - s.K % k + 1 : 1, active = Int(c <= s.cols),
         )
         headers[:, (i - 1) * cols + c] = [values[name] for name in HEADER_FIELDS]
     end
@@ -804,8 +827,10 @@ end
 # `final` says that it is the last product of the launch.
 function generic_sequence!(
         rt::Runtime, d::Descriptors, s::MatMulStage, generic::GenericLayout, index::Integer;
-        a_in, b_in, c_out, T, TA, TB, OC, m, k, n, rows, cols, window, final::Bool = true,
+        a_in, b_in, c_out, T, TA, TB, OC, m, k, n, rows, cols, window, products::Integer = index,
     )
+    final = index == products
+    strips = T === Int8
     ca, cb = chunk_columns(TA, m), chunk_columns(TB, k)
     ma, kb = chunk_rows(TA, m), chunk_rows(TB, k)
     ka, nb = k ÷ ca, n ÷ cb
@@ -845,15 +870,28 @@ function generic_sequence!(
         for c in 1:s.cols
             block = (band - 1) * s.cols + c - 1
             i = block_rows(TA, block, s.M, m)
-            ie = TA === T ? i : block * ma .+ (1:ma)
+            ie = TA === BFloat16 ? i : block * ma .+ (1:ma)
             ic = min(block * mc, Mc - mc) .+ (1:mc)
             push!(sent, issue!(d, rt, consumer(c_out[c]), result_parts(ic)))
             parts = Pair{Int, Any}[]
             s.arguments == 0 || push!(parts, s.arguments => (E -> view(E, ie, :)))
             isempty(whole) || push!(parts, s.a => (A -> view(A, i, whole)))
-            partial && push!(parts, s.a => (A -> view(A, i, tail)))
+            if partial && strips
+                # The last tile is zeros and then the columns that are left, which
+                # meet the last rows of B's last tile.
+                rest = s.K % k
+                push!(parts, generic.header => (H -> view(H, :, cols * products * ka .+ (1:(k - rest)))))
+                push!(parts, s.a => (A -> view(A, i, (s.K - rest + 1):s.K)))
+            elseif partial
+                push!(parts, s.a => (A -> view(A, i, tail)))
+            end
             repeat = groups
-            if band == 1
+            if band == 1 && groups > 1 && 2 * length(parts) + 1 > SHIM_DESCRIPTORS ÷ 2
+                # A block of this many parts is sent in one transfer for all
+                # its sets, and the header in one of its own: two columns of
+                # the array share the descriptors of a shim tile.
+                push!(sent, issue!(d, rt, producer(a_in[c]), [header(c)]; early = true))
+            elseif band == 1
                 # The header goes ahead of the block for the first set of tiles,
                 # in the same transfer, which is over well before the block's
                 # other sets are.
@@ -1022,11 +1060,14 @@ function matmul_program(
     c_out = [ObjectFifo{Tile{S, Tuple{m, n, rows}}}("c_out$c"; depth = 1) for c in 1:cols]
 
     rt = Runtime()
+    # The multiply of tiles of 32 columns spills more than a core's default stack
+    # holds (`aiecc` measures 1344 bytes).
+    stack_size = n < 64 ? 2048 : 1024
     for c in 1:cols, r in 1:rows
         start!(
             rt, Worker(
                 matmul_core, [consumer(a[c]), consumer(b[r]), producer(c_core[r, c])],
-                Val(KT); manual = true, tile = (c - 1, r + 1),
+                Val(KT); manual = true, tile = (c - 1, r + 1), stack_size,
             )
         )
     end

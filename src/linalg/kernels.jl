@@ -347,7 +347,7 @@ end
 # The statements of one stage. With `inplace` a tile of the result is accumulated
 # where it is sent from; otherwise in `acc`, a buffer of the core's own, from which
 # the stage's function writes the tile to send.
-function stage_code(::Type{CoreStage{Active, Tiles, Full, K0, R, F, O}}, inplace::Bool) where {Active, Tiles, Full, K0, R, F, O}
+function stage_code(::Type{CoreStage{Active, Tiles, Full, K0, R, F, O}}, inplace::Bool, strips::Bool = false) where {Active, Tiles, Full, K0, R, F, O}
     Active || return quote
         for _ in 1:$Tiles
             acquire!(b)
@@ -397,6 +397,11 @@ Each value is at most 65535.
 The core uses the first `R` rows of its tiles, applies `F()` to the columns it
 computes and stores the result with element type `O`, as with a `CoreStage`. So every core of the design runs the
 same program, whatever the sizes of the product.
+
+A core of a design for `Int8` operands, whose tiles are strips of blocks,
+computes every tile whole: it does not use `columns` and `last`, and its header
+has `k0 = 1`, as the host fills the last tile of A along `K` with zeros instead
+(see [`GenericLayout`](@ref)).
 """
 struct GenericStage{R, F, O} end
 
@@ -448,10 +453,32 @@ function write_header!(object::AbstractVecOrMat{T}, values) where {T}
     return object
 end
 
-function stage_code(::Type{GenericStage{R, F, O}}, inplace::Bool) where {R, F, O}
+function stage_code(::Type{GenericStage{R, F, O}}, inplace::Bool, strips::Bool = false) where {R, F, O}
     f = F === Nothing ? nothing : F()
     read = [:($name = header_value(h, $i)) for (i, name) in enumerate(HEADER_FIELDS)]
     one = Int32(1)
+    strips && return quote
+        h = acquire!(a)
+        $(read...)
+        release!(a)
+        if active == 0
+            for _ in $one:bands, _ in $one:groups, _ in $one:full
+                acquire!(b)
+                release!(b)
+            end
+        else
+            for _ in $one:bands, _ in $one:groups
+                load_arguments!($f, a, ev, Val($R))
+                tile = $(inplace ? :(acquire!(c)) : :acc)
+                zero_rows!(tile, Val($R))
+                for _ in $one:full
+                    accumulate!(a, b, da, db, tile, Val($R), Val(1))
+                end
+                store_tile!($f, tile, $(inplace ? :tile : :(acquire!(c))), ev, Val($R), $O, nothing)
+                release!(c)
+            end
+        end
+    end
     return quote
         h = acquire!(a)
         $(read...)
@@ -519,7 +546,7 @@ struct ColumnStage{Take, Cores, Rounds, Blocks, MB, Q, M, F} end
     return nothing
 end
 
-function stage_code(::Type{ColumnStage{Take, Cores, Rounds, Blocks, MB, Q, M, F}}, inplace::Bool) where {Take, Cores, Rounds, Blocks, MB, Q, M, F}
+function stage_code(::Type{ColumnStage{Take, Cores, Rounds, Blocks, MB, Q, M, F}}, inplace::Bool, strips::Bool = false) where {Take, Cores, Rounds, Blocks, MB, Q, M, F}
     inplace && error("IRON: a pass over columns needs the cores' buffer for a tile of the product")
     f = F()
     fused = epilogue(F)
@@ -613,6 +640,7 @@ for Acc in (false, true), DA in (false, true), DB in (false, true)
 end
 
 @generated function run_stages!(a, b, c, acc, ev, da, db, ::Stages) where {Stages <: Tuple}
-    code = Any[stage_code(S, acc === Nothing) for S in Stages.parameters]
+    # The arguments of a design for `Int8` operands are bytes in strips.
+    code = Any[stage_code(S, acc === Nothing, ev <: Tile{Int8}) for S in Stages.parameters]
     return Expr(:block, Expr(:meta, :inline), code..., :(return nothing))
 end

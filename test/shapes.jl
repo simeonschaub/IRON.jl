@@ -247,10 +247,8 @@ end
     @testset "which products and designs" begin
         op = plain
         @test is_generic(op(64, 64, 64)) && is_generic(op(1000, 130, 70)) && is_generic(op(16, 64, 17))
-        # At least 16 columns, of BFloat16 stored as such.
+        # At least 16 columns.
         @test !is_generic(op(64, 64, 15))
-        ints = [MatMulOp(nothing, host_array(Int32, 64, 64), host_array(Int8, 64, 64), host_array(Int8, 64, 64), [])]
-        @test !is_generic(ints)
         # A band of A is resent at most 256 times.
         @test is_generic(op(64, 64, 65_536)) && !is_generic(op(64, 64, 65_537))
         try
@@ -570,6 +568,76 @@ end
             second = findall(==((:start, "c_out1")), order)[2]
             @test findfirst(==((:await, "c_out1")), order) > second
         end
+    end
+
+    @testset "operands in bytes" begin
+        # A header of bytes: two bytes a value, down the first 8 rows and then
+        # along the columns, where the first strip of an `Int8` tile has them.
+        object = zeros(Int8, 64, 64)
+        write_header!(object, [1, 2, 300, 64, 65535, 1, 1])
+        bytes = reinterpret(UInt8, vec(object[1:8, 1:2]))
+        @test [bytes[2i - 1] + 256 * bytes[2i] for i in 1:7] == [1, 2, 300, 64, 65535, 1, 1]
+        @test count(!iszero, object) == 9
+        @test_throws "does not fit" write_header!(zeros(Int8, 8, 1), 1:7)
+        @test_throws "matrix of bytes" write_header!(zeros(Int8, 64), [1])
+
+        ints(M, K, N; O = Int32) =
+            [MatMulOp(nothing, host_array(O, M, N), host_array(Int8, M, K), host_array(Int8, K, N), [])]
+        direct(ops) = all(p -> p.a === p.b === p.c === nothing, generic_layout(ops)[2])
+        # `Int8` products are used where they are if their rows and `K` are whole
+        # 32-bit words and they have a tile of each: blocks of rows overlap, and
+        # the host fills up the last tile along `K`.
+        @test direct(ints(100, 64, 64)) && direct(ints(132, 700, 300)) && direct(ints(100, 36, 33))
+        # One plain product of whole tiles of its own design, which is faster, has that.
+        @test !is_generic(ints(128, 64, 64)) && !is_generic(ints(512, 784, 1024))
+        @test is_generic(ints(128, 64, 64; O = Int8)) && is_generic(ints(132, 64, 64))
+        @test !direct(ints(130, 64, 64)) && !direct(ints(64, 70, 64)) && !direct(ints(8, 64, 64))
+        @test generic_layout(ints(64, 70, 64))[2][1] ==
+            (a = (64, 72), b = (72, 64), c = nothing, intermediate = nothing, blockrows = 64, mc = 16)
+        # Tiles of 32 or 64 columns, on fewer rows of the array for fewer than
+        # four of them; fewer than 32 columns have a design for their size.
+        tiles(N) = (l = generic_layout(ints(100, 64, N))[1]; (l.n, l.rows))
+        @test tiles.((32, 63, 64, 100, 128, 255, 256, 5000)) ==
+            ((32, 1), (32, 1), (32, 2), (32, 3), (32, 4), (32, 4), (64, 4), (64, 4))
+        @test !is_generic(ints(100, 64, 31))
+        # The widest tiles along `K` that the product has one of.
+        @test [generic_layout(ints(100, K, 64))[1].k for K in (8, 20, 40, 64, 1000)] == [8, 16, 40, 64, 64]
+        layout = generic_layout(ints(132, 100, 300))[1]
+        s = only(layout.stages)
+        @test (layout.m, layout.k, s.M, s.K, s.bands, s.cols) == (32, 64, 132, 100, 1, 5)
+        # The cores are told of two whole tiles along `K` and nothing to skip.
+        h = generic_headers([s]; layout.k, layout.n, layout.rows, cols = 8, strips = true)
+        @test h[:, 1] == [1, 2, 11, 64, 2, 1, 1] && h[:, 6] == [1, 2, 11, 64, 2, 1, 0]
+        @test generic_headers([s]; layout.k, layout.n, layout.rows, cols = 8)[5:6, 1] == [1, 29]
+
+        program(layout; kwargs...) = IRON.generic_program(layout; cols = 8, header = 4, kwargs...)
+        p = program(layout)
+        transfers(name) = [t for t in IRON.transfers(p.runtime) if t.endpoint.fifo.name == name]
+        # The buffer of headers ends in a tile of zeros, of which the last tile
+        # of A takes its first 28 columns ahead of the 36 that A has left.
+        @test p.argtypes[4] === Tile{Int8, Tuple{32, 64 * 9}}
+        a = transfers("a_in2")
+        @test first.(a[1].parts) == [4, 1, 4, 1]
+        H, A = LinearIndices((32, 576)), LinearIndices((132, 100))
+        @test a[1].parts[3].second(H) == view(H, :, 513:540)
+        @test a[1].parts[2].second(A) == view(A, 33:64, 1:64) && a[1].parts[4].second(A) == view(A, 33:64, 65:100)
+        # The last block of rows starts a tile before the end.
+        @test transfers("a_in5")[end].parts[1].second(A) == view(A, 101:132, 1:64)
+        # The design is the same for every size, and its cores have no branch on
+        # a column to count from.
+        canonical(M, K, N) = generate_mlir(program(generic_layout(ints(M, K, N))[1]; canonical = true))
+        mlir = canonical(132, 100, 300)
+        @test mlir == canonical(164, 4000, 1000) && mlir != canonical(132, 100, 100)
+        @test occursin("vector<64xi8>", mlir)
+
+        # Operands that the cores decode: a microfloat per byte like `BFloat16`,
+        # with `K` in whole 32-bit words.
+        bytes_op(M, K, N) = [
+            MatMulOp(nothing, host_array(Float32, M, N), host_array(Float8_E4M3FN, M, K), host_array(BFloat16, K, N), []),
+        ]
+        @test direct(bytes_op(132, 700, 300)) && !direct(bytes_op(132, 702, 300))
+        layout = generic_layout(bytes_op(132, 700, 300))[1]
+        @test program(layout).argtypes[4] === Tile{Float8_E4M3FN, Tuple{layout.m, 64 * 8}}
     end
 
     @testset "a design for every size" begin

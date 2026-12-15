@@ -1370,6 +1370,10 @@ end
     # What shares a launch is worked out once for a kind of run of ops: the same
     # layers of other arrays are found again, and those connected differently
     # are not.
+    # A shape-generic design has all three in one launch, and they are the
+    # same kind of run whichever the designs are.
+    @test IRON.schedule(ops) == [1:3]
+    IRON.SHAPE_GENERIC[] = false
     kinds = length(IRON.SCHEDULES)
     @test IRON.schedule(ops) == [1:1, 2:3] && length(IRON.SCHEDULES) == kinds + 1
     again = [
@@ -1379,6 +1383,7 @@ end
     @test IRON.schedule(again) == [1:1, 2:3] && length(IRON.SCHEDULES) == kinds + 2
     again[2] = layer(h2, W2, again[1].c, p -> bc(shift_round_saturate, Int8, bc(+, p, b1), 7))
     @test IRON.schedule(again) === IRON.schedule(ops) && length(IRON.SCHEDULES) == kinds + 2
+    IRON.SHAPE_GENERIC[] = true
     @test first(launch_layout(ops[1:1])).k == 56
     @test first(launch_layout(ops[2:3])).k == 64
 

@@ -666,11 +666,12 @@ network that is typically the last layer's few rows and nothing else. Products
 share a launch if they have the same number of columns and none of them reads a
 padded copy of another's result; others run as launches of their own, in order.
 
-Products of `BFloat16` matrices do not even need a design of their own sizes.
+Most products do not even need a design of their own sizes.
 They run on shape-generic designs, whose cores read the sizes of each product
 from a header that the host sends ahead of the operands. Such a design is
 compiled for a kind of launch: the functions fused into its products, what the
-results are stored as, the tiles, and how many columns of the array it uses. So
+operands and results are stored as, the tiles, and how many columns of the array
+it uses. So
 `A * B`, `@fuse C .= relu.(A * B .+ bias)` and a whole network like `mlp` above
 each have a few designs, for tiles of 16 to 64 rows and 4 to 64 columns on 1 to
 8 columns of the array, compiled when a launch first needs one and kept on disk.
@@ -683,9 +684,10 @@ takes the time it takes on a design compiled for its sizes, to within a few
 percent either way.
 
 What the shape-generic designs do not compute has a design for its sizes, as
-before: products of `Int8` matrices and of operands in lower precision,
-functions of columns longer than a tile (a softmax of more than 64 classes),
-and batches of fewer than 16 columns. `IRON.SHAPE_GENERIC[] = false` gives every
+before: functions of columns longer than a tile (a softmax of more than 64
+classes), batches of fewer than 16 columns (32 for `Int8`), a second operand of
+packed codes or MX blocks, and one plain product of `Int8` matrices that are
+whole tiles of 128 rows, whose own design is faster. `IRON.SHAPE_GENERIC[] = false` gives every
 launch its own design again. `examples/matmul_shapes.jl` multiplies matrices of
 random sizes both ways.
 
@@ -780,11 +782,15 @@ Integer arithmetic is exact, so the result equals the host's bit for bit. The
 784-512-512-10 network stored into existing arrays takes 0.6 ms at batch 1024
 and 1.7 ms at 4096 (0.9 and 2.6 ms allocating its results), about a fifth
 of the `BFloat16` one: the data is half the size and the cores multiply `Int8`
-in 8 x 8 blocks. `Int8` products are made of whole tiles,
-though, so layers whose sizes are not multiples of 16 rows and 32 columns are
-padded, and a layer that reads a padded result runs as a launch of its own:
-784-300-100-10 at batch 1000 takes 5 ms as three launches, against 1.9 ms for
-its `BFloat16` version in one.
+in 8 x 8 blocks. The layers need not be whole tiles: on the shape-generic
+designs the blocks of rows overlap, the host fills up the last tile along K with
+zeros, and the cores compute the columns as they are from a batch of 32. So
+784-300-100-10 at batch 1000 is one launch of 0.4 ms, against 1.9 ms for its
+`BFloat16` version. What is copied to a padded buffer around the launch are
+matrices whose rows or K are not multiples of 4 or that have fewer rows than a
+tile, and everything on a design made for the sizes, whose `Int8` products are
+whole tiles: a batch of fewer than 32, or `IRON.SHAPE_GENERIC[] = false`, with
+which the same network takes 5 ms as three launches.
 
 ### Operands in lower precision
 
@@ -824,8 +830,12 @@ superblock) that do not fit a column of a core's 64-row tile, so a
 `QuantizedMatrix` stores the matrix in *chunks*: bands of 64 rows, each a row of
 the fewest columns whose elements are whole groups, which is one column for 4-bit
 codes, two for 6-bit codes and 16 for MX blocks. The blocks of an MX format are 32
-consecutive rows of a column. `QuantizedMatrix` accepts any size and pads with
-zeros to whole bands, and to at least 64 columns in whole chunks; the other
+consecutive rows of a column. `QuantizedMatrix` accepts any size. Rows that are
+not whole bands need no padding if there are more than 64 of them, an even
+number for packed codes and a multiple of 32 for an MX format: the last band is
+then the last 64 rows, some of which it stores a second time, and the product
+is computed into its result where it is. Other numbers of rows are padded with
+zeros to whole bands, and the columns to at least 64 in whole chunks; the other
 operand and the result are copied to and from padded buffers around the launch
 where the sizes ask for it, as for `BFloat16`. One combination is refused: two
 matrices in chunks multiply only if the dimension they share is a multiple of 64.
@@ -896,11 +906,12 @@ The formats without a scale of their own are stored times a power of two per
 layer, which the example folds into the biases and divides out of the logits
 before the softmax, in the cores of the last layer.
 
-A network whose layers are not whole bands or chunks still runs, but not in one
-launch when the weights are in chunks: a result that is padded and read by the
-next layer makes that layer a launch of its own. The 784-300-100-10 network takes
-2.0 ms with a byte per weight and 4.5 to 4.9 ms with packed codes or MX blocks,
-against 1.6 ms in `BFloat16`.
+A network whose layers are not whole bands or chunks is one launch too, unless
+the rows of a layer are padded (see above): a result that is padded and read by
+the next layer makes that layer a launch of its own. The 784-300-100-10 network
+at batch 1000, without its softmax, takes 1.6 ms with a byte per weight or with
+packed 6-bit codes, against 1.9 ms in `BFloat16`, and 5.2 ms as three launches
+in an MX format, whose layers of 300 and 100 rows are not whole blocks.
 
 ### Convolutions
 
