@@ -144,4 +144,10 @@ export @fuse, MatMul, mul!, Epilogue, matmul_program, matmul_transposed_program
 export shift_round_saturate
 export QuantizedMatrix
 
+# Names that users call or see without their being exported.
+public compile, run!, instructions, close_design!, CompiledProgram, Sequence
+public KernelError, FifoHandle, vreduce_add, vfma, reduce_lanes
+public MicrofloatFormat, microfloat_format, mlir_eltype
+public precompile_classes, SHAPE_GENERIC, empty_plans!
+
 end # module
