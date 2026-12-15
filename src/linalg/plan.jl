@@ -692,9 +692,6 @@ function generic_kind(layout::MatMulLayout; cols::Integer, header::Integer)
     )
 end
 
-# What `aiecc` says of a core whose code is larger than its program memory.
-const PROGRAM_OVERFLOW = "its code exceeds the tile's program memory"
-
 """
     generic_design(layout; cols, header, compiling) -> Union{Nothing, GenericDesign}
 
@@ -705,11 +702,13 @@ on-disk cache, which holds one design for every kind whatever the sizes (see
 [`GenericLayout`](@ref)). `compiling(build)` calls `build(workdir)`, which runs
 `aiecc` in `workdir`. Called with `PLANS_LOCK` held.
 
-`nothing` if the code of a core does not fit its program memory, which only
-the build tells: a shape-generic core is larger than one made for the sizes,
-and a launch of several products with large functions can be too much for it.
-The session remembers that, and the launches of the kind have designs made for
-their sizes.
+`nothing` if the code of a core does not fit its program memory (a
+[`ProgramOverflow`](@ref)), which only the build tells: a shape-generic core is
+larger than one made for the sizes, and a launch of several products with large
+functions can be too much for it. The launches of the kind then have designs
+made for their sizes. The session remembers that, and so does the on-disk cache
+(see [`compile`](@ref)), so that the build is tried once and not in every
+session. A message at the debug level says so, once a session for each kind.
 """
 function generic_design(
         layout::MatMulLayout; cols::Integer, header::Integer, compiling = build -> build(mktempdir()),
@@ -720,7 +719,13 @@ function generic_design(
             compiled = compiling(workdir -> compile(program; workdir, checkpoint = true))
             GenericDesign(compiled, shim_columns(compiled.checkpoint.design))
         catch err
-            occursin(PROGRAM_OVERFLOW, sprint(showerror, err)) || rethrow()
+            err isa ProgramOverflow || rethrow()
+            @debug(
+                "IRON: the shape-generic design of this kind of launch does not fit \
+                a core, so its launches run on designs made for their sizes",
+                exception = err, operands = (layout.a, layout.b),
+                tiles = (layout.m, layout.k, layout.n), cols, products = length(layout.stages),
+            )
             nothing
         end
     end

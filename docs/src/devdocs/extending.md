@@ -209,9 +209,10 @@ and convolutions as IR" in `test/fuse.jl` do.
 | `GENERIC_DESIGNS` (`src/linalg/plan.jl`) | `generic_kind`: see [Shape-generic designs and designs for the sizes](@ref) | a [`GenericDesign`](@ref), or `nothing` if it did not fit | `empty_plans!` |
 | `CONV_DESIGNS` (`src/nn/plan.jl`) | the `ConvKernel`s, object lengths, columns of weights, number of buffers, world ages of the functions | a `CompiledProgram` | `empty_plans!` |
 | on disk, `IRON/design` and `IRON/checkpointed-design` | content hashes of the three toolchain artifacts, the `aiecc` flags, the MLIR text | xclbin and instructions, with the checkpoint for the second | never; a changed design is a new entry |
+| on disk, `IRON/program-overflow` | as `IRON/design` | the core whose code does not fit its program memory, and by how many bytes | never |
 | on disk, `IRON/instructions` | content hash of `mlir_aie_jll`, the checkpoint, the text of the runtime sequence | instructions | never |
 
-All but the last two live for the session. `PLANS_LOCK` guards the schedules,
+All but the last three live for the session. `PLANS_LOCK` guards the schedules,
 plans, designs and world ages, and is held while a plan is made, so a launch
 is compiled once however many tasks ask for it.
 
@@ -314,9 +315,11 @@ Where an error comes from tells which step failed:
 | an XRT error, at the flush | `run!` (`src/runtime.jl`) | the device rejected or timed out on the launch; with a design that built, look at the runtime sequence first |
 | `IRON: this ... has no defined contents` | `check_defined` (`src/array.jl`) | an earlier launch that was to store into the array failed |
 
-A core whose code does not fit its program memory is not an error for a
+A core whose code does not fit its program memory is a
+[`ProgramOverflow`](@ref) from [`compile`](@ref). It is not an error for a
 shape-generic design: the launch gets a design for its sizes instead (see
-[Shape-generic designs and designs for the sizes](@ref)).
+[Shape-generic designs and designs for the sizes](@ref)), and
+`ENV["JULIA_DEBUG"] = "IRON"` shows the message that says so.
 
 Errors raised while a flush runs appear where the queue is flushed: at the end
 of the `@fuse` expression, or earlier where the host first reads one of the

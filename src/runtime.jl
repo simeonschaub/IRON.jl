@@ -190,6 +190,58 @@ function unpack_design(bytes::Vector{UInt8})
 end
 
 """
+    ProgramOverflow <: Exception
+
+The code of `core` does not fit the program memory of its tile, by `bytes` bytes
+(`nothing` if the linker did not say by how many): what [`compile`](@ref) throws
+for such a design. Only the code can shrink, so a design needs less of it in a
+core: fewer or smaller functions in a worker.
+"""
+struct ProgramOverflow <: Exception
+    core::String
+    bytes::Union{Nothing, Int}
+end
+
+function Base.showerror(io::IO, err::ProgramOverflow)
+    print(io, "IRON: the code of core ", err.core, " is ")
+    print(io, err.bytes === nothing ? "larger than" : "$(err.bytes) bytes larger than")
+    print(
+        io, " the program memory of its tile. Only the code can shrink: put fewer or \
+        smaller functions into the worker.",
+    )
+    return nothing
+end
+
+# What `aiecc` wrote to `log` about a core whose code is larger than its program
+# memory, the one that is over by the most, or `nothing`. The linker's line with
+# the number of bytes comes before `aiecc`'s that names the core.
+function program_overflow(log::AbstractString)
+    isfile(log) || return nothing
+    worst, bytes = nothing, nothing
+    for line in eachline(log)
+        over = match(r"will not fit in region 'program': overflowed by (\d+) bytes", line)
+        over === nothing || (bytes = parse(Int, over.captures[1]))
+        found = match(r"aiecc: core (\S+): its code exceeds the tile's program memory", line)
+        found === nothing && continue
+        if worst === nothing || (bytes !== nothing && (worst.bytes === nothing || bytes > worst.bytes))
+            worst = ProgramOverflow(found.captures[1], bytes)
+        end
+        bytes = nothing
+    end
+    return worst
+end
+
+# The on-disk record that a design does not fit its cores: the namespace of the
+# object cache, and the core and the bytes as they are stored.
+const OVERFLOW_NAMESPACE = "IRON/program-overflow"
+pack_overflow(err::ProgramOverflow) =
+    Vector{UInt8}(string(err.core, '\0', something(err.bytes, "")))
+function unpack_overflow(bytes::Vector{UInt8})
+    core, over = split(String(copy(bytes)), '\0')
+    return ProgramOverflow(core, isempty(over) ? nothing : parse(Int, over))
+end
+
+"""
     compile(program; path=nothing, workdir=mktempdir(), flags=String[], verbose=false,
             cache=true) -> CompiledProgram
 
@@ -204,6 +256,12 @@ With `cache = true` the compiled design is kept in Julia's on-disk object cache
 artifacts, and a later `compile` of the same design in any session returns it
 without running `aiecc`. A toolchain that is not a package-manager artifact has no
 content hash to key on, so a design compiled with one is never stored.
+
+A design with a core whose code does not fit its program memory throws a
+[`ProgramOverflow`](@ref). That is known only once `aiecc` has compiled and
+linked the cores, which is most of a build, so with `cache = true` it is kept
+in the object cache as well, under the key of the design: a later `compile` of
+the same design throws without running `aiecc`.
 """
 function compile(
         p::Program;
@@ -231,14 +289,34 @@ function compile(
     end
     # aiecc, the Peano tools it runs, and xclbinutil from XRT all shape the output.
     toolchain = map(artifact_identity, (mlir_aie_jll.artifact_dir, peano, xrt_jll.artifact_dir))
-    packed = if cache && !any(isnothing, toolchain)
-        ObjCache.get!(
-            build, checkpoint ? "IRON/checkpointed-design" : "IRON/design",
-            toolchain..., join(flags, '\0'), mlir;
-            schema = checkpoint ? 2 : 1, persistable = true,
-        )
-    else
-        build()
+    key = (toolchain..., join(flags, '\0'), mlir)
+    cache &= !any(isnothing, toolchain)
+    # Whether the cores hold the code is the same with and without a checkpoint.
+    overflow_key = cache ? ObjCache.keyhash(1, key...) : nothing
+    known = cache ? ObjCache.get(OVERFLOW_NAMESPACE, overflow_key) : nothing
+    known === nothing || throw(unpack_overflow(known))
+    # What `aiecc` says of this build is read from its log, and thrown outside
+    # the `catch`, so that the failed tool is not shown as the cause.
+    log = joinpath(workdir, "aiecc.log")
+    rm(log; force = true)
+    overflow = nothing
+    packed = try
+        if cache
+            ObjCache.get!(
+                build, checkpoint ? "IRON/checkpointed-design" : "IRON/design", key...;
+                schema = checkpoint ? 2 : 1, persistable = true,
+            )
+        else
+            build()
+        end
+    catch
+        overflow = program_overflow(log)
+        overflow === nothing && rethrow()
+        UInt8[]
+    end
+    if overflow !== nothing
+        cache && ObjCache.put!(OVERFLOW_NAMESPACE, overflow_key, pack_overflow(overflow))
+        throw(overflow)
     end
     if checkpoint
         xclbin, insts, kept... = unpack_parts(packed)

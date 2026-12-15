@@ -55,7 +55,12 @@ What the shape-generic designs do not compute has a design for its sizes:
 functions of columns longer than a tile (a softmax of more than 64
 classes), batches of fewer than 16 columns (32 for `Int8`), a second operand of
 packed codes or MX blocks, and one plain product of `Int8` matrices that are
-whole tiles of 128 rows, whose own design is faster. `IRON.SHAPE_GENERIC[] = false` gives every
+whole tiles of 128 rows, whose own design is faster. So does a launch whose
+shape-generic cores would hold more code than the 16 KiB of program memory of a
+core, such as three layers on packed 6-bit weights with a softmax: the build of
+the shape-generic design tells, once, after which the on-disk cache knows, and
+a message at the debug level (`ENV["JULIA_DEBUG"] = "IRON"`) says which kind of
+launch it was. `IRON.SHAPE_GENERIC[] = false` gives every
 launch a design for its sizes. `examples/matmul_shapes.jl` multiplies matrices of
 random sizes both ways.
 

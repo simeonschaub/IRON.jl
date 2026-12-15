@@ -454,8 +454,11 @@ is used when:
 - the shape-generic design does not fit: a product would take more than 256
   sets of tiles of B, or a stride of the host's DMA would be too long;
 - the code of a shape-generic core is larger than its program memory. Only the
-  build tells, so [`generic_design`](@ref) catches that error of `aiecc`,
-  remembers it for the session, and `make_plan` falls back.
+  build tells: [`compile`](@ref) throws a [`ProgramOverflow`](@ref) and records
+  it in the on-disk cache under the key of the design, so that the build is
+  tried once and not in every session. [`generic_design`](@ref) returns
+  `nothing` for it, remembers that for the session and logs it at the debug
+  level, and `make_plan` falls back.
 
 For the example:
 

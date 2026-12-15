@@ -35,6 +35,29 @@ generic_program(stage, class::GenericClass; shims = nothing, canonical = false) 
     generic = GenericLayout(; class.cols, header = 4, shims, canonical),
 )
 
+# A design of one core whose code is about twice its program memory. The
+# constant makes it another design every time the tests run.
+const OverflowBuf = Tile{Int32, Tuple{1024}}
+const OVERFLOW_SALT = rand(Int32)
+function too_much_code!(a::OverflowBuf, b::OverflowBuf)
+    Base.Cartesian.@nexprs 6 j -> begin
+        for r in 1:a[j]
+            Base.Cartesian.@nexprs 100 i ->
+            (b[100 * (j - 1) + i] = a[i + r] * Int32(2 * i + j) + a[900 - i] * OVERFLOW_SALT)
+        end
+    end
+    return nothing
+end
+function too_much_code_program()
+    of_in = ObjectFifo{OverflowBuf}("in")
+    of_out = ObjectFifo{OverflowBuf}("out")
+    rt = Runtime()
+    start!(rt, Worker(too_much_code!, [consumer(of_in), producer(of_out)]))
+    fill!(rt, producer(of_in), 1)
+    drain!(rt, consumer(of_out), 2)
+    return Program(npu2, rt, [OverflowBuf, OverflowBuf])
+end
+
 # Arrays without a device buffer, and the launch of one plain product of them.
 host_array(T, dims...) = NPUArray{T, length(dims)}(nothing, zeros(T, dims...))
 plain(M, K, N; out = host_array(Float32, M, N)) =
@@ -317,6 +340,83 @@ end
         @test cores(own) == cores(mlir) && own != mlir
     end
 
+    @testset "designs too large for a core" begin
+        # What `aiecc` and the linker say of such a core, of which the one that
+        # is over by the most is reported.
+        mktempdir() do dir
+            log = joinpath(dir, "aiecc.log")
+            @test IRON.program_overflow(log) === nothing
+            write(log, "aiecc: (20/47) objects_{0}.o (96 inputs) took 1572 ms\n")
+            @test IRON.program_overflow(log) === nothing
+            write(
+                log, """
+                ld.lld: error: section '.text' will not fit in region 'program': overflowed by 320 bytes
+                aiecc: core main_core_1_5: its code exceeds the tile's program memory. That region covers all of it.
+                aiecc: '/peano/bin/ld.lld' failed:
+                ld.lld: error: section '.text' will not fit in region 'program': overflowed by 1856 bytes
+                aiecc: core main_core_0_2: its code exceeds the tile's program memory. That region covers all of it.
+                aiecc: core main_core_0_3: its code exceeds the tile's program memory.
+                """
+            )
+            found = IRON.program_overflow(log)
+            @test found == IRON.ProgramOverflow("main_core_0_2", 1856)
+            @test occursin("core main_core_0_2 is 1856 bytes larger than the program memory", sprint(showerror, found))
+            @test IRON.unpack_overflow(IRON.pack_overflow(found)) == found
+            unsized = IRON.ProgramOverflow("main_core_0_3", nothing)
+            @test IRON.unpack_overflow(IRON.pack_overflow(unsized)) == unsized
+            @test occursin("core main_core_0_3 is larger than the program memory", sprint(showerror, unsized))
+        end
+
+        # A build that fails for it throws a `ProgramOverflow`, and the on-disk
+        # cache keeps that under the design's key: the next `compile` of the
+        # design, in any session, throws it without running `aiecc`, which
+        # would write its log. This needs aiecc and Peano, not an NPU. The
+        # design differs from run to run, so that each run builds it.
+        quiet(f) = redirect_stdio(f; stdout = devnull, stderr = devnull)
+        program = too_much_code_program()
+        function overflow_of(; kwargs...)
+            dir = mktempdir()
+            err = try
+                quiet(() -> IRON.compile(program; workdir = dir, kwargs...))
+                nothing
+            catch err
+                err
+            end
+            return err, isfile(joinpath(dir, "aiecc.log"))
+        end
+        # Nothing is kept of a build that is not cached.
+        err, built = overflow_of(; cache = false)
+        @test err isa IRON.ProgramOverflow && err.core == "main_core_0_2" && err.bytes > 0 && built
+        first_err, built = overflow_of()
+        @test first_err == err && built
+        @test overflow_of() == (err, false)
+        @test overflow_of(; checkpoint = true) == (err, false)
+
+        # So a shape-generic design that does not fit is built once: a session
+        # that starts without designs takes it from the cache that it does not.
+        saved = copy(IRON.GENERIC_DESIGNS)
+        try
+            layout, _ = generic_layout(plain(2000, 700, 100))
+            builds = Ref(0)
+            function compiling(build)
+                dir = mktempdir()
+                result = quiet(() -> IRON.compile(program; workdir = dir, checkpoint = true))
+                builds[] += isfile(joinpath(dir, "aiecc.log"))
+                return result
+            end
+            for _ in 1:2
+                empty!(IRON.GENERIC_DESIGNS)
+                @test_logs (:debug, r"does not fit a core") min_level = Base.CoreLogging.Debug begin
+                    @test IRON.generic_design(layout; cols = 8, header = 7, compiling) === nothing
+                end
+            end
+            @test builds[] == 0
+        finally
+            empty!(IRON.GENERIC_DESIGNS)
+            merge!(IRON.GENERIC_DESIGNS, saved)
+        end
+    end
+
     @testset "designs compiled ahead of time" begin
         # The designs of plain products by their sizes: both of these take tiles
         # of 32 rows and 16 columns on 8 columns of the array.
@@ -333,12 +433,17 @@ end
             @test (layout.m, layout.n, generic_cols(layout.stages)) == (32, 16, 8)
             @test IRON.generic_design(layout; cols = 8, header = 4) === design
             # A design whose cores the code does not fit is `nothing`, which
-            # the session remembers; any other failure of the build is an error.
+            # the session remembers and says at the debug level; any other
+            # failure of the build is an error.
             other, _ = generic_layout(plain(2000, 700, 100))
             builds = Ref(0)
-            overflow(build) = (builds[] += 1; error("aiecc: core main_core_0_2: its code exceeds the tile's program memory."))
-            @test IRON.generic_design(other; cols = 8, header = 5, compiling = overflow) === nothing
-            @test IRON.generic_design(other; cols = 8, header = 5, compiling = overflow) === nothing
+            overflow(build) = (builds[] += 1; throw(IRON.ProgramOverflow("main_core_0_2", 1856)))
+            @test_logs (:debug, r"does not fit a core") min_level = Base.CoreLogging.Debug begin
+                @test IRON.generic_design(other; cols = 8, header = 5, compiling = overflow) === nothing
+            end
+            @test_logs min_level = Base.CoreLogging.Debug begin
+                @test IRON.generic_design(other; cols = 8, header = 5, compiling = overflow) === nothing
+            end
             @test builds[] == 1
             @test_throws "no toolchain" IRON.generic_design(other; cols = 8, header = 6, compiling = _ -> error("no toolchain"))
             @test_throws "does not run on a shape-generic design" IRON.precompile_classes([(64, 8)])
