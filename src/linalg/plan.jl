@@ -619,15 +619,20 @@ const SHAPE_GENERIC = Ref(true)
 # The columns of A and rows of B in a tile of the shape-generic designs.
 const GENERIC_K = 64
 
+# The widths of the tiles of B and of the result that the shape-generic designs
+# come in, and the rows of the array they use.
+const GENERIC_WIDTHS = (4, 8, 16, 32, 64)
+const GENERIC_ROWS = 4
+
 """
     GenericClass(m, n, rows, cols)
 
 Which shape-generic design computes a product: tiles of `m` rows of A and `n`
-columns of B on `rows x cols` cores. A design computes products of any size, but one with more cores
-than a product has tiles for computes tiles again, or has cores idle, and one with
-wider tiles than a product has columns computes columns again. So the designs come
-in a few classes by size (see [`generic_class`](@ref)), each compiled when it is
-first needed.
+columns of B on `rows x cols` cores. A design computes products of any size, but
+one with taller or wider tiles than a product needs moves more data than it has
+to, and one with more columns of cores has them idle. So the designs come in a
+few classes by size (see [`generic_class`](@ref)), each compiled when it is first
+needed.
 """
 struct GenericClass
     m::Int
@@ -639,18 +644,29 @@ end
 """
     generic_class(M, N) -> GenericClass
 
-The class of design for a product of `M` rows and `N` columns. Tiles of 16, 32 or
-64 columns, the narrowest that take at most four rows of the array for `N`, on
-as many rows as there are tiles of the columns, up to four; and blocks of 16, 32
-or 64 rows, the narrowest of which `M` has at most eight, or 64 if it has more
-than eight of each, on 1, 2, 4 or 8 columns, the fewest that have one for every
-block, up to eight. A product with more blocks than columns takes several passes
-over them, each of which waits for the one before to finish.
+The class of design for a product of `M` rows and `N` columns, at least 16 each.
+
+The rows are laid out as in a design made for the size ([`row_layout`](@ref)):
+blocks of 16, 32, 48 or 64 rows, whichever gives the busiest core the fewest rows
+to compute, on as few passes over as many columns of the array as that takes.
+The design has 1, 2, 4 or 8 columns of cores, the fewest that have one for every
+block of a pass.
+
+The columns go to all four rows of the array in tiles of 4, 8, 16, 32 or 64, the
+widest of which `N` has at least four. With more columns than four tiles, the
+cores compute a part of every tile but the last (see [`generic_columns`](@ref)),
+so that each computes about a quarter of the columns whatever `N` is.
 """
 function generic_class(M::Integer, N::Integer)
-    n = N <= 64 ? 16 : N <= 128 ? 32 : 64
-    m = M <= 8 * 16 ? 16 : M <= 8 * 32 ? 32 : 64
-    return GenericClass(m, n, min(4, cld(N, n)), min(8, nextpow(2, cld(M, m))))
+    (M >= 16 && N >= GENERIC_ROWS * first(GENERIC_WIDTHS)) || error(
+        "IRON: a shape-generic design computes products of at least 16 rows and \
+        $(GENERIC_ROWS * first(GENERIC_WIDTHS)) columns, got $M x $N"
+    )
+    n = maximum(n for n in GENERIC_WIDTHS if GENERIC_ROWS * n <= N)
+    m = row_layout(M, tile_choices(BFloat16).m).tilerows
+    blocks = cld(M, m)
+    cols = cld(blocks, cld(blocks, 8))
+    return GenericClass(m, n, GENERIC_ROWS, nextpow(2, cols))
 end
 
 # Whether the launch of `ops` is a product that a shape-generic design computes:
@@ -664,9 +680,13 @@ function is_generic(ops::AbstractVector{MatMulOp})
     (op.fused === nothing && isempty(op.arguments)) || return false
     (op.a isa NPUArray{BFloat16} && op.b isa NPUArray{BFloat16} && eltype(op.c) === Float32) || return false
     M, K, N = size(op)
-    (M >= 16 && K >= GENERIC_K && N >= 16 && iseven(M) && iseven(K)) || return false
+    (M >= 16 && K >= GENERIC_K && N >= GENERIC_ROWS * first(GENERIC_WIDTHS) && iseven(M) && iseven(K)) || return false
     class = generic_class(M, N)
-    return cld(N, class.rows * class.n) <= 256
+    (; groups, columns) = generic_columns(N, class.n, class.rows)
+    # A band of A is resent for every set of tiles of B, and the tiles of the
+    # result are written a stride of 32-bit words apart that the host's DMA has
+    # the bits for.
+    return groups <= 256 && M * max(columns, class.n) <= SHIM_DMA.max_stride
 end
 
 # The product of `M x K` and `K x N` matrices on a design of `class`: as many
@@ -681,28 +701,45 @@ function generic_stage(M::Integer, K::Integer, N::Integer, class::GenericClass)
     )
 end
 
-# The program of a product on a design of `class`; its buffers after A, B and C
-# are the headers and the discard buffer.
-generic_program(stage::MatMulStage, class::GenericClass) = matmul_program(
+# The program of a product on a design of `class`, whose shim tiles are in the
+# columns `shims` if that is known; its buffer after A, B and C holds the headers.
+generic_program(stage::MatMulStage, class::GenericClass; shims = nothing) = matmul_program(
     BFloat16, [stage]; class.m, k = GENERIC_K, class.n, class.rows,
-    generic = GenericLayout(; class.cols, header = 4, discard = 5),
+    generic = GenericLayout(; class.cols, header = 4, shims),
 )
 
 """
     GenericDesign
 
-The shape-generic design of a kind of product, compiled once (for the size it was
-first asked for) and shared by the [`GenericPlan`](@ref)s of every size: its
-compiled program, from which the instructions for other sizes are made, and the
-buffer its cores send what they compute twice to.
+The shape-generic design of a kind of product, compiled once and shared by the
+[`GenericPlan`](@ref)s of every size: its compiled program, from which the
+instructions for other sizes are made, and the columns of the shim tiles its
+FIFOs were placed on (see [`shim_columns`](@ref)).
 """
 struct GenericDesign
     compiled::CompiledProgram
-    discard::NPUArray
+    shims::Dict{String, Int}
 end
 
 # The shape-generic designs of this session, by kind of product.
 const GENERIC_DESIGNS = Dict{Any, GenericDesign}()
+
+"""
+    generic_design(class) -> GenericDesign
+
+The shape-generic design of plain products of `BFloat16` matrices of `class`,
+compiled the first time it is asked for in a session, or taken from the on-disk
+cache. It is compiled for one size whatever product asks first, so that the
+design on disk serves every session: the size at which every core of the array
+computes one tile.
+"""
+function generic_design(class::GenericClass)
+    return get!(GENERIC_DESIGNS, (BFloat16, BFloat16, Float32, class)) do
+        canonical = generic_stage(class.cols * class.m, GENERIC_K, class.rows * class.n, class)
+        compiled = compile(generic_program(canonical, class); checkpoint = true)
+        GenericDesign(compiled, shim_columns(compiled.checkpoint))
+    end
+end
 
 """
     GenericPlan
@@ -715,7 +752,6 @@ are, whatever their sizes; nothing is padded or copied.
 struct GenericPlan
     sequence::Sequence
     header::NPUArray
-    discard::NPUArray
     lock::ReentrantLock
 end
 
@@ -734,29 +770,21 @@ function generic_plan(ops::AbstractVector{MatMulOp})
     k = GENERIC_K
     (; m, n, rows, cols) = class
     stage = generic_stage(M, K, N, class)
-    program = generic_program(stage, class)
-    design = get!(GENERIC_DESIGNS, (BFloat16, BFloat16, Float32, class)) do
-        # Compiled for one size whatever the first is, so that the design on disk
-        # serves every session: one that has every core of the array send its
-        # result to the host, as other sizes may.
-        canonical = generic_stage(cols * m, k, rows * n, class)
-        compiled = compile(generic_program(canonical, class); checkpoint = true)
-        GenericDesign(compiled, NPUArray{Float32}(undef, m * n * rows))
-    end
-    sequence = instructions(design.compiled, program)
+    design = generic_design(class)
+    sequence = instructions(design.compiled, generic_program(stage, class; design.shims))
     headers = generic_headers([stage]; k, n, rows, cols)
     data = zeros(BFloat16, m, k * cols)
     for c in 1:cols
         write_header!(view(data, :, (c - 1) * k + 1), headers[:, c])
     end
-    return GenericPlan(sequence, NPUArray(data), design.discard, ReentrantLock())
+    return GenericPlan(sequence, NPUArray(data), ReentrantLock())
 end
 
 function (plan::GenericPlan)(ops::AbstractVector{MatMulOp})
     @lock plan.lock begin
         define_results!(ops)
         op = only(ops)
-        run!(plan.sequence, storage(op.a), storage(op.b), op.c, plan.header, plan.discard; sync = false)
+        run!(plan.sequence, storage(op.a), storage(op.b), op.c, plan.header; sync = false)
     end
     return nothing
 end

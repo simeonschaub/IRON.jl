@@ -3,12 +3,21 @@
 # product built on that. The host-side checks need neither the toolchain nor an
 # NPU; the one that compares instructions with a full build runs aiecc.
 
-using IRON: MatMulStage, GenericLayout, generic_headers, write_header!, result_parts,
+using IRON: MatMulStage, GenericLayout, generic_headers, write_header!, generic_columns,
     splice_sequence, generate_sequence, generic_stage, generic_program, generic_class,
-    GenericClass, is_generic, MatMulOp
+    GenericClass, is_generic, MatMulOp, Descriptors, issue!, ready!, retire!, shim_columns,
+    AccessPattern, positions
 
 # The values of a header column as the cores read them (see `IRON.header_value`).
-read_header(column, i) = Int(reinterpret(UInt16, column[2i - 1])) + 65536 * Int(reinterpret(UInt16, column[2i]))
+read_header(column, i) = Int(reinterpret(UInt16, column[i]))
+
+# The steps of a runtime sequence as symbols, with the FIFO of each transfer.
+function steps(rt::Runtime)
+    return map(rt.sequence) do step
+        step isa IRON.Transfer ? (:start, step.endpoint.fifo.name) :
+            (step isa IRON.Await ? :await : :free, step.transfer.endpoint.fifo.name)
+    end
+end
 
 const Words = Tile{Int32, Tuple{256}}
 
@@ -132,24 +141,57 @@ end
 @testset "shape-generic matrix products" begin
     @testset "headers" begin
         column = zeros(BFloat16, 64)
-        write_header!(column, [3, 70000, 1, 0])
-        @test [read_header(column, i) for i in 1:4] == [3, 70000, 1, 0]
-        @test_throws "not negative" write_header!(column, [-1])
+        write_header!(column, [3, 65535, 1, 0])
+        @test [read_header(column, i) for i in 1:4] == [3, 65535, 1, 0]
+        @test_throws "from 0 to 65535" write_header!(column, [-1])
+        @test_throws "from 0 to 65535" write_header!(column, [65536])
         @test_throws "16-bit elements" write_header!(zeros(Float32, 8), [1])
+        @test_throws "does not fit" write_header!(zeros(BFloat16, 2), [1, 2, 3])
+        @test IRON.HEADER_FIELDS == (:bands, :groups, :columns, :last, :full, :k0, :active)
 
-        # 130 x 100 x 70 on two rows of cores: three blocks of rows, one pass, so
-        # three columns of the array with a tile each, one tile of K whole and one
-        # that counts from column 29; the other columns take B's two tiles off
-        # their FIFO.
-        s = generic_stage(130, 100, 70, GenericClass(64, 64, 2, 8))
-        @test (s.bands, s.cols, s.M, s.K, s.N) == (1, 3, 130, 100, 70)
-        h = generic_headers([s]; k = 64, n = 64, rows = 2, cols = 8)
-        @test h[:, 1] == h[:, 3] == [1, 1, 29, 0]
-        @test h[:, 4] == h[:, 8] == [0, 0, 1, 2]
+        # 130 x 100 x 300 with blocks of 64 rows: three blocks, one pass, so three
+        # columns of the array are active; one tile of K whole and one that counts
+        # from column 29; two sets of tiles of the columns, of which the cores
+        # compute 11 columns of the first and all 64 of the last.
+        s = generic_stage(130, 100, 300, GenericClass(64, 64, 4, 8))
+        @test (s.bands, s.cols, s.M, s.K, s.N) == (1, 3, 130, 100, 300)
+        h = generic_headers([s]; k = 64, n = 64, rows = 4, cols = 8)
+        @test h[:, 1] == h[:, 3] == [1, 2, 11, 64, 1, 29, 1]
+        @test h[:, 4] == h[:, 8] == [1, 2, 11, 64, 1, 29, 0]
         # Whole tiles of K count from the start; more rows of A make more passes.
         s = generic_stage(2048, 128, 512, GenericClass(64, 64, 4, 8))
         h = generic_headers([s]; k = 64, n = 64, rows = 4, cols = 8)
-        @test all(==([4 * 2, 2, 1, 0]), eachcol(h))
+        @test all(==([4, 2, 64, 64, 2, 1, 1]), eachcol(h))
+    end
+
+    @testset "columns that are not whole tiles" begin
+        @test generic_columns(256, 64, 4) == (groups = 1, columns = 64)
+        @test generic_columns(512, 64, 4) == (groups = 2, columns = 64)
+        @test generic_columns(300, 64, 4) == (groups = 2, columns = 11)
+        @test generic_columns(257, 64, 4) == (groups = 2, columns = 1)
+        @test generic_columns(1000, 64, 4) == (groups = 4, columns = 62)
+        @test_throws "at least 256 columns" generic_columns(255, 64, 4)
+        # For every number of columns: the tiles stay within B, each core computes
+        # at most a column more than its share for every set of tiles, and the
+        # results cover the columns: every tile but the last set writes its `n`
+        # columns in order, so that a column has the result of the last tile
+        # that wrote it, which must be one that computed it.
+        for n in (4, 8, 16, 32, 64), N in [(4n):(8n + 5); 1000; 4097; 65_536]
+            (; groups, columns) = generic_columns(N, n, 4)
+            @test groups == cld(N, 4n) && 1 <= columns <= n
+            @test (groups - 1) * columns + n <= N ÷ 4 + groups + n * (N % 4 != 0)
+            before = (groups - 1) * 4
+            written = zeros(Int, N)       # the tile that wrote a column last
+            for t in 0:(before - 1)
+                written[(t * columns + 1):(t * columns + n)] .= t + 1
+            end
+            starts = [N - (4 - r + 1) * n for r in 1:4]
+            for (r, start) in enumerate(starts)
+                written[(start + 1):(start + n)] .= before + r
+            end
+            computed(j) = written[j] > before || j <= (written[j] - 1) * columns + columns
+            @test all(computed, 1:N)
+        end
     end
 
     @testset "which products and designs" begin
@@ -161,37 +203,155 @@ end
         @test !is_generic(op(65, 64, 64)) && !is_generic(op(64, 63, 64))
         @test !is_generic(op(14, 64, 64)) && !is_generic(op(64, 62, 64)) && !is_generic(op(64, 64, 15))
         @test !is_generic(op(64, 64, 64; out = NPUArray{BFloat16, 2}(nothing, zeros(BFloat16, 64, 64))))
+        # A band of A is resent at most 256 times.
+        @test is_generic(op(64, 64, 65_536)) && !is_generic(op(64, 64, 65_537))
         try
             IRON.SHAPE_GENERIC[] = false
             @test !is_generic(op(64, 64, 64))
         finally
             IRON.SHAPE_GENERIC[] = true
         end
-        # Tiles as narrow as four rows of the array allow, a row of cores for each
-        # tile of the columns; blocks of rows as narrow as take one pass over the
-        # array, a column of cores for each block, in powers of two.
-        @test generic_class(16, 16) == GenericClass(16, 16, 1, 1)
+        # The widest tiles of which the columns have four; blocks of rows as a
+        # design made for the size has them, on the columns of the array that
+        # one pass takes, in powers of two.
+        @test generic_class(16, 16) == GenericClass(16, 4, 4, 1)
         @test generic_class(130, 64) == GenericClass(32, 16, 4, 8)
-        @test generic_class(256, 100) == GenericClass(32, 32, 4, 8)
-        @test generic_class(4096, 150) == GenericClass(64, 64, 3, 8)
+        @test generic_class(256, 100) == GenericClass(32, 16, 4, 8)
+        @test generic_class(4096, 255) == GenericClass(64, 32, 4, 8)
         @test generic_class(64, 10_000) == GenericClass(16, 64, 4, 4)
+        @test generic_class(1100, 256) == GenericClass(48, 64, 4, 8)
+        @test_throws "at least 16 rows and 16 columns" generic_class(8, 64)
+        for M in 16:2:1200
+            class = generic_class(M, 256)
+            specific = IRON.row_layout(M, 16:16:64)
+            s = generic_stage(M, 64, 256, class)
+            # No more rows for the busiest core than in a design for the size.
+            @test s.bands * class.m <= specific.bands * specific.tilerows
+            @test class.m <= M && s.cols <= class.cols
+        end
     end
 
-    @testset "results of columns that are not whole tiles" begin
-        g = GenericLayout(; cols = 8, header = 4, discard = 5)
-        parts(N, rows) = result_parts(generic_stage(64, 64, N, GenericClass(64, 64, rows, 8)), 1:64, 64, cld(N, rows * 64), g; n = 64, rows)
-        # Whole tiles: one part.
-        @test length(parts(512, 4)) == 1
-        # 1000 columns: 15 tiles, then one that ends them.
-        p = parts(1000, 4)
-        @test length(p) == 2 && first.(p) == [3, 3]
-        C = LinearIndices((64, 1000))
-        @test p[2].second(C) == view(C, 1:64, 937:1000)
-        # 70 columns on two rows: a tile, the one that ends them.
-        @test length(parts(70, 2)) == 2
-        # 320 columns on four rows: 5 tiles, and 3 that compute the last again.
-        p = parts(320, 4)
-        @test first.(p) == [3, 5] && length(p[2].second(zeros(64 * 64 * 4))) == 3 * 64 * 64
+    @testset "buffer descriptors of a shim tile" begin
+        words = ObjectFifo{Words}("in")
+        other = ObjectFifo{Words}("other")
+        out = ObjectFifo{Words}("out")
+        part = [1 => nothing]
+        # Without the placement nothing is counted, and transfers are retired
+        # when the sequence says.
+        rt = Runtime()
+        d = Descriptors(nothing)
+        ts = [issue!(d, rt, producer(words), repeat(part, 6)) for _ in 1:4]
+        @test count(==((:start, "in")), steps(rt)) == 4 && length(rt.sequence) == 4
+        retire!(d, rt, ts[1])
+        retire!(d, rt, ts[1])
+        @test steps(rt)[end] == (:await, "in") && length(rt.sequence) == 5
+
+        # With it, a transfer that does not fit waits for the oldest ones on its
+        # tile that are ready, those that complete early first.
+        rt = Runtime()
+        d = Descriptors(Dict("in" => 0, "out" => 0, "other" => 1))
+        late = issue!(d, rt, consumer(out), repeat(part, 6))
+        early = issue!(d, rt, producer(words), repeat(part, 6); early = true)
+        elsewhere = issue!(d, rt, producer(other), repeat(part, 12))
+        unwaited = issue!(d, rt, producer(words), repeat(part, 4); wait = false)
+        @test d.used == Dict(0 => 16, 1 => 12)
+        # Nothing on the tile is ready.
+        @test_throws "cannot wait for yet" issue!(d, rt, producer(words), part)
+        ready!(d, [late, early, unwaited])
+        issue!(d, rt, producer(words), part)
+        @test steps(rt)[(end - 1):end] == [(:await, "in"), (:start, "in")]
+        @test d.used[0] == 11
+        # A transfer that was awaited to make room is not awaited again.
+        n = length(rt.sequence)
+        retire!(d, rt, early)
+        @test length(rt.sequence) == n
+        # Then the oldest in order, and one without a token is freed.
+        issue!(d, rt, producer(words), repeat(part, 9))
+        @test steps(rt)[(end - 1):end] == [(:await, "out"), (:start, "in")]
+        issue!(d, rt, producer(words), repeat(part, 5))
+        @test steps(rt)[(end - 1):end] == [(:free, "in"), (:start, "in")]
+        @test_throws "has no shim tile" issue!(d, rt, producer(ObjectFifo{Words}("unplaced")), part)
+
+        design = """
+            aie.shim_dma_allocation @a_in1__shim_alloc(%shim_noc_tile_5_0, MM2S, 0) loc(#loc1)
+            aie.shim_dma_allocation @c_out1(%shim_noc_tile_0_0, S2MM, 1)
+        """
+        @test shim_columns(design) == Dict("a_in1" => 5, "c_out1" => 0)
+        @test_throws "not understood" shim_columns("aie.shim_dma_allocation @x(%tile, MM2S, 0)")
+    end
+
+    @testset "patterns that write an element again" begin
+        # Three tiles of 4 columns of 2 rows, written 3 columns apart into rows
+        # 3:4 of a 4-row buffer: an element is visited once per tile over it.
+        p = AccessPattern(2, [(3, 12), (4, 4), (2, 1)])
+        @test IRON.access_pattern(p, (4, 10)) === p
+        @test positions(p)[1:8] == [2, 3, 6, 7, 10, 11, 14, 15]
+        @test positions(p)[9:10] == [14, 15]
+        @test_throws "reaches element 39" IRON.access_pattern(p, (4, 9))
+        @test_throws "walks every dimension forwards" IRON.access_pattern(AccessPattern(0, [(2, 0)]), (4, 4))
+    end
+
+    @testset "the transfers of a product" begin
+        class = GenericClass(64, 64, 4, 8)
+        shims = Dict(
+            ["a_in$c" => (0, 5, 6, 7, 5, 6, 7, 0)[c] for c in 1:8]...,
+            ["c_out$c" => c - 1 for c in 1:8]..., ["b_in$r" => r for r in 1:4]...,
+        )
+        program(M, K, N; shims = shims) = generic_program(generic_stage(M, K, N, class), class; shims)
+        transfers(p, name) = [t for t in IRON.transfers(p.runtime) if t.endpoint.fifo.name == name]
+        # One pass, whole tiles: the header goes with the block of A, and one
+        # buffer more than A, B and C holds the headers.
+        p = program(512, 128, 256)
+        @test length(p.argtypes) == 4 && p.argtypes[4] === Tile{BFloat16, Tuple{64, 64 * 8}}
+        @test length(IRON.transfers(p.runtime)) == 8 + 8 + 4
+        t = only(transfers(p, "a_in3"))
+        @test first.(t.parts) == [4, 1] && t.repeat == 1
+        @test t.parts[1].second(LinearIndices((64, 512))) == view(LinearIndices((64, 512)), :, 129:192)
+        @test length(only(transfers(p, "c_out3")).parts) == 1
+        # 300 columns: two sets of tiles. The header goes with the block's first
+        # set, the tiles of B of the first set start 11 columns apart, and the
+        # result of a block is written in two parts, the first of which writes
+        # tiles 11 columns apart.
+        p = program(512, 128, 300)
+        a = transfers(p, "a_in3")
+        @test length(a) == 2 && first.(a[1].parts) == [4, 1] && first.(a[2].parts) == [1]
+        @test a[1].repeat == a[2].repeat == 1
+        B = LinearIndices((128, 300))
+        starts = [first(only(t.parts).second(B)) for t in transfers(p, "b_in2")]
+        @test starts == [B[1, 12], B[1, 109]]
+        c = only(transfers(p, "c_out3")).parts
+        @test c[1].second == AccessPattern(128, [(4, 11 * 512), (64, 512), (64, 1)])
+        @test c[2].second(LinearIndices((512, 300))) == view(LinearIndices((512, 300)), 129:192, 45:300)
+        # A product that leaves columns of the array idle sends them their header
+        # alone, and frees it without waiting.
+        p = program(130, 128, 256)
+        @test length(transfers(p, "a_in3")) == 1 && isempty(transfers(p, "c_out4"))
+        idle = only(transfers(p, "a_in4"))
+        @test first.(idle.parts) == [4] && !idle.wait
+
+        # Several passes: with the placement known, the sequence awaits what the
+        # 16 descriptors of a shim tile take, and no pass waits for the one before
+        # it to finish. Every transfer of the sequence that `aiecc` is given fits.
+        for (M, K, N) in ((3072, 768, 64 * 4), (2000, 1000, 1000), (4096, 130, 300))
+            p = program(M, K, N)
+            used = Dict{Int, Int}()
+            held = Dict{IRON.Transfer, Int}()
+            for step in p.runtime.sequence
+                if step isa IRON.Transfer
+                    tile = shims[step.endpoint.fifo.name]
+                    used[tile] = get(used, tile, 0) + length(step.parts)
+                    held[step] = tile
+                    @test used[tile] <= 16
+                else
+                    used[held[step.transfer]] -= length(step.transfer.parts)
+                end
+            end
+            # The results of a pass are awaited after the blocks of the next
+            # have been started.
+            order = steps(p.runtime)
+            second = findall(==((:start, "c_out1")), order)[2]
+            @test findfirst(==((:await, "c_out1")), order) > second
+        end
     end
 
     @testset "a design for every size" begin
@@ -205,9 +365,8 @@ end
         end
         @test cores(512, 64, 256) == cores(1000, 1000, 1000)
         @test seq(512, 64, 256) != seq(1000, 1000, 1000)
-        # The buffers: A, B and C as they are, the headers and the discard buffer.
+        # The buffers: A, B and C as they are, and the headers.
         @test occursin("memref<1000x1000xbf16>", seq(1000, 1000, 1000))
-        @test occursin("memref<512x64xbf16>", seq(1000, 64, 1000))
-        @test occursin("memref<16384xf32>", seq(1000, 64, 1000))
+        @test occursin("%arg3: memref<512x64xbf16>)", seq(1000, 64, 1000))
     end
 end

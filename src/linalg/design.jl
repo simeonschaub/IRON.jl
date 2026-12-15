@@ -175,7 +175,7 @@ function staged_core(
 end
 
 """
-    GenericLayout(; cols, header, discard)
+    GenericLayout(; cols, header, shims=nothing)
 
 What makes a staged design (see [`matmul_program`](@ref)) shape-generic: its cores
 read the sizes of each product at run time, from a header that the host sends
@@ -185,18 +185,29 @@ cores, and only the host's transfers differ from one size to another. The design
 has `cols` columns of cores whatever a product uses of them. `header` is the
 position of the buffer the headers are sent from, which holds a tile of A for
 every column and product, the columns' in order for each product (see
-[`generic_headers`](@ref)); `discard` is that of a buffer of a tile of the result
-for each row of the array, into which the cores' results that are computed twice
-are sent.
+[`generic_headers`](@ref)).
 
-Where `N` is not a multiple of `rows * n`, the last tiles of B start `n` columns
-before its end, and their results go to the result again, or to the discard
-buffer.
+`shims` gives the column of the shim tile of every FIFO between the host and the
+design, by the FIFO's name, as the placed design has them (see
+[`shim_columns`](@ref)). With it, the sequence awaits a transfer earlier than
+it otherwise would where the buffer descriptors of a shim tile would run out
+(see [`Descriptors`](@ref)). Without, it leaves that to `aiecc` to reject.
+
+The products of such a design need not be whole tiles along any dimension:
+
+- Blocks of rows and the last tile along `K` overlap the ones before, as in
+  any staged design.
+- `N` is at least `rows * n`. The last `rows` tiles of the columns are the last
+  `rows * n` columns. The tiles before them start `columns` columns apart, as
+  many as share the other columns evenly, and a core computes only the first
+  `columns` columns of each (see [`generic_columns`](@ref)). Such a tile is
+  written to the result whole, in order, so that the columns it holds no result
+  for are written again by the tiles after it.
 """
 Base.@kwdef struct GenericLayout
     cols::Int
     header::Int
-    discard::Int
+    shims::Union{Nothing, Dict{String, Int}} = nothing
 end
 
 """
@@ -286,7 +297,7 @@ function matmul_program(
     cols = generic === nothing ? maximum(s -> s.cols, stages) : generic.cols
     1 <= minimum(s -> s.cols, stages) && maximum(s -> s.cols, stages) <= cols <= 8 ||
         error("IRON: the array has 8 columns of cores; a product uses between 1 and 8")
-    generic === nothing || check_generic(T, stages, generic; a, b, m, k, n)
+    generic === nothing || check_generic(T, stages, generic; a, b, m, k, n, rows)
     # What the result FIFOs carry, and whether a tile is accumulated in place.
     OC = any(s -> s.out === T || s.columns !== nothing, stages) ? T : S
     inplace = OC === S
@@ -321,7 +332,7 @@ function matmul_program(
             "IRON: a product stored as $(s.out) in a design with tiles of $OC is \
             made of whole blocks of $m rows, a multiple of 32; got M = $(s.M)"
         )
-        ((generic === nothing ? s.N % (rows * n) == 0 : s.N >= n) && s.K >= k && s.bands >= 1) || error(
+        ((generic === nothing ? s.N % (rows * n) == 0 : s.N >= rows * n) && s.K >= k && s.bands >= 1) || error(
             "IRON: a product needs N a multiple of $(rows * n) and K of at least $k; \
             got K = $(s.K), N = $(s.N)"
         )
@@ -437,25 +448,11 @@ function matmul_program(
     buffer!(i, tile) = get!(held, i, tile) === tile || error(
         "IRON: buffer $i of the design is used as a $(held[i]) and as a $tile"
     )
-    if generic !== nothing
-        buffer!(generic.header, Tile{TA, Tuple{ma, ka * cols * length(stages)}})
-        buffer!(generic.discard, Tile{OC, Tuple{m * n * rows}})
-    end
+    generic === nothing || buffer!(generic.header, Tile{TA, Tuple{ma, ka * cols * length(stages)}})
+    descriptors = Descriptors(generic === nothing ? nothing : generic.shims)
     for (index, s) in enumerate(stages)
-        groups = cld(s.N, rows * n)
+        groups = s.N ÷ (rows * n)
         mc = m * sizeof(OC) ÷ sizeof(s.out)
-        # The header of every column, which its cores read before anything else
-        # of the product. The transfers are awaited with the product's last, by
-        # when they have long completed, so that nothing waits for them.
-        headers = map(generic === nothing ? (1:0) : (1:cols)) do c
-            h = ((index - 1) * cols + c - 1) * ka .+ (1:ka)
-            fill!(H -> view(H, :, h), rt, producer(a_in[c]), generic.header; wait = true)
-        end
-        # The `n` columns of B that tile `t` (0-based, in the order the rows of the
-        # array take them) is made of: in order, and where the columns are not a
-        # whole number of tiles, the last `n` for the tile that ends them and for
-        # those that would come after it, which compute it again.
-        firstcolumn(t) = min(t * n, s.N - n)
         Mc = s.M * mc ÷ m
         blocks = s.bands * s.cols
         buffer!(s.a, Tile{TA, Tuple{s.M ÷ m * ma + s.M % m, s.K ÷ ca}})
@@ -466,21 +463,19 @@ function matmul_program(
         s.arguments == 0 || buffer!(
             s.arguments, TA === T ? Tile{T, Tuple{s.M, k}} : Tile{TA, Tuple{blocks * ma, ka}},
         )
+        if generic !== nothing
+            generic_sequence!(
+                rt, descriptors, s, generic, index;
+                a_in, b_in, c_out, T, TA, TB, OC, m, k, n, rows, cols, window,
+            )
+            continue
+        end
         whole = 1:(ka * full(s))
         last = (s.K ÷ ca - ka + 1):(s.K ÷ ca)
         whole_b = 1:(kb * full(s))
         last_b = (s.K - k + 1):s.K
         done_a, done_c = [], []
         for band in 1:s.bands
-            # In a shape-generic design, the transfers of A and C may each take
-            # several buffer descriptors, of which a shim tile has 16 for all its
-            # channels: the previous set of bands, whose B has all gone through,
-            # completes before this one's are queued.
-            if generic !== nothing
-                foreach(t -> await!(rt, t), done_c)
-                foreach(t -> await!(rt, t), done_a)
-                empty!(done_c), empty!(done_a)
-            end
             sent_a, sent_c = [], []
             for c in 1:s.cols
                 block = (band - 1) * s.cols + c - 1
@@ -488,7 +483,7 @@ function matmul_program(
                 i = (first ÷ m * ma + first % m) .+ (1:ma)
                 ie = TA === T ? i : block * ma .+ (1:ma)
                 ic = min(block * mc, Mc - mc) .+ (1:mc)
-                push!(sent_c, drain!(rt, consumer(c_out[c]), result_parts(s, ic, mc, groups, generic; n, rows)))
+                push!(sent_c, drain!(C -> view(C, ic, :), rt, consumer(c_out[c]), s.c))
                 parts = Pair{Int, Any}[]
                 s.arguments == 0 || push!(parts, s.arguments => (E -> view(E, ie, :)))
                 isempty(whole) || push!(parts, s.a => (A -> view(A, i, whole)))
@@ -499,8 +494,7 @@ function matmul_program(
             # earlier band of B to finish before queueing the next.
             queued = [[] for _ in 1:rows]
             for group in 1:groups, r in 1:rows
-                j = generic === nothing ? ((group - 1) * rows + r - 1) * nb .+ (1:nb) :
-                    firstcolumn((group - 1) * rows + r - 1) .+ (1:nb)
+                j = ((group - 1) * rows + r - 1) * nb .+ (1:nb)
                 length(queued[r]) >= window && await!(rt, popfirst!(queued[r]))
                 # `k` rows at a time: the tile order is (row tile, column), not B's
                 # own (column, row tile).
@@ -522,7 +516,6 @@ function matmul_program(
         # The product is complete before the next one, which may read it, starts.
         foreach(t -> await!(rt, t), done_c)
         foreach(t -> await!(rt, t), done_a)
-        foreach(t -> await!(rt, t), headers)
         pass = s.columns
         pass === nothing && continue
         # The pass over the columns of the result. Core `(r, c)` works on `q`
@@ -576,19 +569,51 @@ function matmul_program(
 end
 
 
-# What a shape-generic design takes: plain products of operands stored as `T`.
-function check_generic(::Type{T}, stages, g::GenericLayout; a, b, m, k, n) where {T}
+# --- shape-generic designs --------------------------------------------------------
+
+# What a shape-generic design takes: products of BFloat16 operands stored as such,
+# without a pass over the columns of the result.
+function check_generic(::Type{T}, stages, g::GenericLayout; a, b, m, k, n, rows) where {T}
     (T === BFloat16 && a === T && b === T) || error(
         "IRON: a shape-generic design multiplies BFloat16 matrices stored as such; \
         got $T stored as $a and $b"
     )
+    length(HEADER_FIELDS) <= m || error(
+        "IRON: a header takes $(length(HEADER_FIELDS)) rows of a tile of A; this \
+        design's have $m"
+    )
     for s in stages
-        (s.columns === nothing && s.out === acctype(T) && s.tilerows == m) || error(
-            "IRON: a shape-generic design computes plain products in tiles of $m rows, \
-            without a pass over their columns"
+        s.columns === nothing || error(
+            "IRON: a shape-generic design has no pass over the columns of a product"
         )
     end
     return nothing
+end
+
+"""
+    generic_columns(N, n, rows) -> (; groups, columns)
+
+How a shape-generic design with tiles of `n` columns on `rows` rows of the array
+computes the `N` columns of a product, at least `rows * n`: in `groups` sets of
+`rows` tiles, one for each row of the array. The last set is the last `rows * n`
+columns. The tiles before it start `columns` columns apart, and the cores compute
+the first `columns` columns of each: the fewest that take these tiles up to where
+the last set starts, so that every core computes about `N / rows` columns
+whatever `N` is. A tile is `n` columns of B wherever it starts, which stay
+within B: only the columns a core does not compute overlap the next tiles.
+"""
+function generic_columns(N::Integer, n::Integer, rows::Integer)
+    N >= rows * n || error(
+        "IRON: a shape-generic design with tiles of $n columns on $rows rows of the \
+        array computes at least $(rows * n) columns, got $N"
+    )
+    groups = cld(N, rows * n)
+    groups == 1 && return (; groups, columns = Int(n))
+    columns = cld(N - rows * n, rows * (groups - 1))
+    ((groups - 1) * rows - 1) * columns + n <= N || error(
+        "IRON: tiles of $n columns that start $columns apart do not fit $N columns"
+    )
+    return (; groups, columns)
 end
 
 """
@@ -596,33 +621,244 @@ end
 
 The headers of the products `stages` of a shape-generic design with tiles of `k`
 columns of A and `n` of B on `rows x cols` cores: column `(i - 1) * cols + c`
-holds the values for column `c` of the array in product `i`, as
-[`GenericStage`](@ref) reads them.
+holds the values for column `c` of the array in product `i`, in the order of
+`HEADER_FIELDS`, as [`GenericStage`](@ref) reads them.
 """
 function generic_headers(stages::AbstractVector{MatMulStage}; k::Integer, n::Integer, rows::Integer, cols::Integer)
-    headers = zeros(Int, 4, cols * length(stages))
+    headers = zeros(Int, length(HEADER_FIELDS), cols * length(stages))
     for (i, s) in enumerate(stages), c in 1:cols
         full, partial = s.K ÷ k, s.K % k != 0
-        tiles = s.bands * cld(s.N, rows * n)
-        headers[:, (i - 1) * cols + c] = c <= s.cols ?
-            [tiles, full, partial ? k - s.K % k + 1 : 1, 0] : [0, 0, 1, tiles * (full + partial)]
+        (; groups, columns) = generic_columns(s.N, n, rows)
+        values = (;
+            s.bands, groups, columns, last = n, full, k0 = partial ? k - s.K % k + 1 : 1,
+            active = Int(c <= s.cols),
+        )
+        headers[:, (i - 1) * cols + c] = [values[name] for name in HEADER_FIELDS]
     end
     return headers
 end
 
-# Where the result of one block of rows goes, as the parts of a drain: the rows
-# `ic` of the result in one transfer, or in a shape-generic design, the tiles that
-# end with the last `n` columns, and those computed twice after it.
-function result_parts(s::MatMulStage, ic, mc, groups, generic; n, rows)
-    generic === nothing && return Pair{Int, Any}[s.c => (C -> view(C, ic, :))]
-    tiles = groups * rows
-    whole = s.N ÷ n
-    parts = Pair{Int, Any}[s.c => (C -> view(C, ic, 1:(whole * n)))]
-    last = s.N % n != 0
-    last && push!(parts, s.c => (C -> view(C, ic, (s.N - n + 1):s.N)))
-    again = tiles - whole - last
-    again > 0 && push!(parts, generic.discard => (D -> view(D, 1:(mc * n * again))))
-    return parts
+# The buffer descriptors of a shim tile, which all of its channels share.
+const SHIM_DESCRIPTORS = 16
+
+# A transfer whose buffer descriptors are taken: `count` of them on shim tile
+# `tile`. It is `ready` once the sequence may wait for it, which is when
+# everything it needs to complete has been started, and `early` if it is then
+# known to complete well before the transfers started with it.
+mutable struct HeldTransfer
+    const transfer::Transfer
+    const tile::Int
+    const count::Int
+    const early::Bool
+    ready::Bool
+end
+
+"""
+    Descriptors(shims)
+
+The buffer descriptors that the transfers of a runtime sequence hold while it is
+put together, by shim tile: `shims` gives the column of the shim tile of every
+FIFO of the host's, by name, or is `nothing` if that is not known. A transfer
+takes one descriptor per part from when it is started ([`issue!`](@ref)) until the
+sequence awaits or frees it ([`retire!`](@ref)), and a shim tile has
+$SHIM_DESCRIPTORS for all its channels.
+
+A sequence awaits its transfers as late as it can, so that the host has the next
+ones queued before the cores are done with these. Where a transfer would take
+more descriptors than its tile has left, the oldest transfers on the tile that
+the sequence may wait for (see [`ready!`](@ref)) are awaited first, those that
+complete early before the others. With `shims` unknown nothing is counted, and
+`aiecc` rejects a sequence that takes too many.
+"""
+struct Descriptors
+    shims::Union{Nothing, Dict{String, Int}}
+    used::Dict{Int, Int}
+    held::Vector{HeldTransfer}
+end
+Descriptors(shims) = Descriptors(shims, Dict{Int, Int}(), HeldTransfer[])
+
+# Await or free `held`, which gives its descriptors back.
+function release!(d::Descriptors, rt::Runtime, index::Integer)
+    held = d.held[index]
+    held.transfer.wait ? await!(rt, held.transfer) : free!(rt, held.transfer)
+    d.used[held.tile] -= held.count
+    deleteat!(d.held, index)
+    return nothing
+end
+
+"""
+    issue!(descriptors, rt, endpoint, parts; repeat=1, wait=true, early=false) -> transfer
+
+Start the transfer of `parts` on `endpoint` in the sequence of `rt`, as
+[`fill!`](@ref) or [`drain!`](@ref) does, once its shim tile has a buffer
+descriptor for every part: transfers on the tile that are ready are awaited
+first if need be (see [`Descriptors`](@ref)). It is an error if those do not
+free enough.
+"""
+function issue!(
+        d::Descriptors, rt::Runtime, ep::Endpoint, parts::AbstractVector{<:Pair};
+        repeat::Integer = 1, wait::Bool = true, early::Bool = false,
+    )
+    name = ep.fifo.name
+    tile = 0
+    if d.shims !== nothing
+        tile = get(d.shims, name) do
+            error("IRON: the placed design has no shim tile for FIFO \"$name\"")
+        end
+        while get(d.used, tile, 0) + length(parts) > SHIM_DESCRIPTORS
+            on_tile(h) = h.tile == tile && h.ready
+            index = findfirst(h -> on_tile(h) && h.early, d.held)
+            index === nothing && (index = findfirst(on_tile, d.held))
+            index === nothing && error(
+                "IRON: the transfer on \"$name\" needs $(length(parts)) of the \
+                $SHIM_DESCRIPTORS buffer descriptors of shim tile $tile, of which \
+                $(d.used[tile]) are held by transfers that the sequence cannot wait for yet"
+            )
+            release!(d, rt, index)
+        end
+    end
+    t = ep.port === Produce ? fill!(rt, ep, parts; repeat, wait) : drain!(rt, ep, parts; repeat, wait)
+    push!(d.held, HeldTransfer(t, tile, length(parts), early, false))
+    d.used[tile] = get(d.used, tile, 0) + length(parts)
+    return t
+end
+
+"""
+    ready!(descriptors, transfers)
+
+Note that the sequence may wait for `transfers` from here on without stalling:
+what they need to complete has been started.
+"""
+function ready!(d::Descriptors, transfers)
+    for h in d.held
+        any(t -> t === h.transfer, transfers) && (h.ready = true)
+    end
+    return nothing
+end
+
+"""
+    retire!(descriptors, rt, transfer)
+
+Await `transfer` in the sequence of `rt`, or free it if it issues no token, unless
+that was done already to make room for another.
+"""
+function retire!(d::Descriptors, rt::Runtime, t::Transfer)
+    index = findfirst(h -> h.transfer === t, d.held)
+    index === nothing || release!(d, rt, index)
+    return nothing
+end
+
+"""
+    shim_columns(design) -> Dict{String, Int}
+
+The column of the shim tile that each FIFO between the host and the placed
+`design` (MLIR text, see [`checkpoint_ir`](@ref)) was given, by the FIFO's name.
+"""
+function shim_columns(design::AbstractString)
+    found = Dict{String, Int}()
+    allocation = r"aie\.shim_dma_allocation @([\w$.-]+?)(?:__shim_alloc)?\(%shim_noc_tile_(\d+)_0,"
+    for m in eachmatch(allocation, design)
+        found[m.captures[1]] = parse(Int, m.captures[2])
+    end
+    count("aie.shim_dma_allocation", design) == length(found) || error(
+        "IRON: the placed design allocates shim channels in a form that is not understood"
+    )
+    return found
+end
+
+# The host's transfers for product `index` of a shape-generic design, `s`: as for
+# any staged design, with a header ahead of the first block of rows of every
+# column of the array, and the columns laid out as `generic_columns` says.
+function generic_sequence!(
+        rt::Runtime, d::Descriptors, s::MatMulStage, generic::GenericLayout, index::Integer;
+        a_in, b_in, c_out, T, TA, TB, OC, m, k, n, rows, cols, window,
+    )
+    ca, cb = chunk_columns(TA, m), chunk_columns(TB, k)
+    ma, kb = chunk_rows(TA, m), chunk_rows(TB, k)
+    ka, nb = k ÷ ca, n ÷ cb
+    (; groups, columns) = generic_columns(s.N, n, rows)
+    full, partial = s.K ÷ k, s.K % k != 0
+    mc = m * sizeof(OC) ÷ sizeof(s.out)
+    Mc = s.M * mc ÷ m
+    whole = 1:(ka * full)
+    tail = (s.K ÷ ca - ka + 1):(s.K ÷ ca)
+    whole_b = 1:(kb * full)
+    tail_b = (s.K - k + 1):s.K
+    header(c) = generic.header => (H -> view(H, :, ((index - 1) * cols + c - 1) * ka .+ (1:ka)))
+    # The cores of a column that the product does not use only read its header.
+    idle = [
+        issue!(d, rt, producer(a_in[c]), [header(c)]; wait = false) for c in (s.cols + 1):cols
+    ]
+    ready!(d, idle)
+    # The tiles of the sets before the last, `before` of them, are written to the
+    # result `columns` columns apart, each over the columns that the one before
+    # it holds no result for; then the last set, which is all results.
+    before = (groups - 1) * rows
+    function result_parts(ic)
+        parts = Pair{Int, Any}[]
+        if before > 0 && columns == n
+            push!(parts, s.c => (C -> view(C, ic, 1:(before * n))))
+        elseif before > 0
+            push!(parts, s.c => AccessPattern(first(ic) - 1, [(before, columns * Mc), (n, Mc), (mc, 1)]))
+        end
+        push!(parts, s.c => (C -> view(C, ic, (s.N - rows * n + 1):s.N)))
+        return parts
+    end
+    done = Transfer[]
+    for band in 1:s.bands
+        sent = Transfer[]
+        for c in 1:s.cols
+            block = (band - 1) * s.cols + c - 1
+            first = min(block * m, s.M - m)
+            i = (first ÷ m * ma + first % m) .+ (1:ma)
+            ie = TA === T ? i : block * ma .+ (1:ma)
+            ic = min(block * mc, Mc - mc) .+ (1:mc)
+            push!(sent, issue!(d, rt, consumer(c_out[c]), result_parts(ic)))
+            parts = Pair{Int, Any}[]
+            s.arguments == 0 || push!(parts, s.arguments => (E -> view(E, ie, :)))
+            isempty(whole) || push!(parts, s.a => (A -> view(A, i, whole)))
+            partial && push!(parts, s.a => (A -> view(A, i, tail)))
+            repeat = groups
+            if band == 1
+                # The header goes ahead of the block for the first set of tiles,
+                # in the same transfer, which is over well before the block's
+                # other sets are.
+                push!(sent, issue!(d, rt, producer(a_in[c]), [header(c); parts]; early = groups > 1))
+                repeat -= 1
+            end
+            repeat > 0 && push!(sent, issue!(d, rt, producer(a_in[c]), parts; repeat))
+        end
+        # A DMA channel queues at most four transfers, so each row waits for an
+        # earlier band of B to finish before queueing the next.
+        queued = [Transfer[] for _ in 1:rows]
+        for group in 1:groups
+            for r in 1:rows
+                start = group < groups ? ((group - 1) * rows + r - 1) * columns : s.N - (rows - r + 1) * n
+                start % cb == 0 ||
+                    error("IRON: a tile of B stored as $TB starts on a chunk of $cb columns, not at column $start")
+                j = start ÷ cb .+ (1:nb)
+                length(queued[r]) >= window && retire!(d, rt, popfirst!(queued[r]))
+                parts = Pair{Int, Any}[]
+                isempty(whole_b) || push!(
+                    parts, s.b => (B -> PermutedDimsArray(reshape(view(B, whole_b, j), kb, full, nb), (1, 3, 2)))
+                )
+                partial && push!(parts, s.b => (B -> view(B, tail_b, j)))
+                push!(queued[r], issue!(d, rt, producer(b_in[r]), parts; early = true))
+            end
+            # Every row has its tiles of this set, so the cores can take them.
+            ready!(d, [q[end] for q in queued])
+        end
+        ready!(d, sent)
+        foreach(q -> foreach(t -> retire!(d, rt, t), q), queued)
+        # All of B has gone through for this set of bands, so the previous set is
+        # complete.
+        foreach(t -> retire!(d, rt, t), done)
+        done = sent
+    end
+    # The product is complete before the next one, which may read it, starts.
+    foreach(t -> retire!(d, rt, t), done)
+    foreach(t -> retire!(d, rt, t), idle)
+    return nothing
 end
 
 # What a design with tiles of `m x k`, `k x n` and `m x n` on `rows` rows of the
