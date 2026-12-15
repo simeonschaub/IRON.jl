@@ -156,7 +156,7 @@ of the IR (see `launch.jl`):
 | Kind | Operands | Attributes | Result |
 |---|---|---|---|
 | `npu.matmul` | `a`, `b` | `size`: `(M, K, N)` | the product, of the accumulation type |
-| `npu.conv` | `x`, `w` | `size`: those of `x` and `w` | the convolution, of `Float32` |
+| `npu.conv` | `x`, `w` | `size`: those of `x` and `w`, and `flipped` | the convolution, of `Float32` |
 | `npu.argument` | `x` | `index` | `x` as input `index` of the function of its stage |
 | `npu.store` | `value`, `dest` | | the array `dest` once it holds `value` |
 | `npu.stage` | `inputs...` | `producer`, `fused` | what its body stores: a product or convolution, a function of it, and the store |

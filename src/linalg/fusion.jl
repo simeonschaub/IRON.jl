@@ -212,7 +212,8 @@ Base.:*(a::NPUMatrix, b::QuantizedMatrix) = copy(MatMul(a, b))
 
 Compute the matrix product `A * B` on the NPU and store it in `C`, whose element
 type is `acctype(eltype(A))`. The design is compiled the first time a product of
-these sizes is computed and reused after that.
+its kind is computed and reused after that, for most products whatever their
+sizes.
 """
 function LinearAlgebra.mul!(c::NPUMatrix, a::MatrixOperand, b::MatrixOperand)
     return fused_matmul!(c, nothing, MatMul(a, b), NPUArray[])
@@ -438,10 +439,10 @@ What can be fused is a function of the product's elements, of numbers, and of
 operands' element type for `BFloat16` and of `Int32` for `Int8` operands, whose
 product is `Int32`: there `shift_round_saturate.(Int8, ..., shift)` around the
 expression stores it as `Int8`, an operand for the next product. A number of the
-type such vectors carry is passed when the product is computed, so a new value
-runs the same design; any other number, a `Float32` included,
-and the shift, is part of the design, and a new value compiles another (see
-[`runtime_arguments`](@ref)). The functions
+type such vectors carry, and a `Float32` with `BFloat16` operands, is passed
+when the product is computed, so a new value runs the same design; any other
+number, and the shift, is part of the design, and a new value compiles another
+(see [`runtime_arguments`](@ref)). The functions
 are called with [`Vec`](@ref)s, as described for [`Epilogue`](@ref). The element
 type of the result is the one Julia's broadcasting gives, so a conversion written
 in the expression (`BFloat16.(...)`) or assigning into an array of another

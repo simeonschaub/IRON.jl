@@ -510,7 +510,7 @@ is misaligned.
 
 None of the above has to be written to multiply matrices. `*` and `mul!` on
 `NPUArray` matrices of `BFloat16` (accumulated in `Float32`) or `Int8` (in `Int32`)
-run a design on the whole array, compiled for the sizes the first time and kept,
+run a design on the whole array, compiled the first time and kept,
 in the session and on disk:
 
 ```julia

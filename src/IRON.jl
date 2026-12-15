@@ -43,8 +43,8 @@ of the buffer in storage order. A long runtime sequence is paced with
 together.
 
 Matrix products need none of this written out. `*` and [`mul!`](@ref) on
-[`NPUArray`](@ref) matrices run a design on the whole array that is compiled for
-their sizes the first time and kept. Under [`@fuse`](@ref), the elementwise
+[`NPUArray`](@ref) matrices run a design on the whole array that is compiled the
+first time and kept, for most products whatever their sizes. Under [`@fuse`](@ref), the elementwise
 functions broadcast over a product run in the cores that compute it, and several
 products run as one launch, which is how a network is written:
 
