@@ -108,12 +108,14 @@ struct KernelContext
     ctx::IR.Context
     ir::RegionIR.IR
     values::Dict{RegionIR.Value, IR.Value}
-    constants::Dict{Tuple{DataType, Any}, IR.Value}
+    # Keyed by identity: the same type and bits. A `Dict` would compare the
+    # values with `isequal`, whose methods for numbers other packages add to.
+    constants::IdDict{Tuple{DataType, Any}, IR.Value}
     indices::Dict{Any, IR.Value}
 end
 
 KernelContext(ctx::IR.Context, ir::RegionIR.IR) = KernelContext(
-    ctx, ir, Dict{RegionIR.Value, IR.Value}(), Dict{Tuple{DataType, Any}, IR.Value}(), Dict{Any, IR.Value}()
+    ctx, ir, Dict{RegionIR.Value, IR.Value}(), IdDict{Tuple{DataType, Any}, IR.Value}(), Dict{Any, IR.Value}()
 )
 
 # Nested regions inherit the enclosing block's definitions. Keep local
@@ -163,7 +165,8 @@ function lookup!(kc::KernelContext, block::IR.Block, v)
     v isa Union{Integer, AbstractFloat, Bool} ||
         throw(KernelError("cannot materialize $(repr(v))::$(typeof(v)) as an MLIR value"))
     key = (typeof(v), v)
-    haskey(kc.constants, key) && return kc.constants[key]
+    known = get(kc.constants, key, nothing)
+    known === nothing || return known
     op = arith.constant(; value = float_or_int_attr(kc.ctx, v), location = loc(kc.ctx))
     push!(block, op)
     result = IR.result(op, 1)
