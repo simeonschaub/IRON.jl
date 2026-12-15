@@ -1595,4 +1595,5 @@ end
     include("linalg.jl")
     include("conv.jl")
     include("shapes.jl")
+    include("npu.jl")
 end
