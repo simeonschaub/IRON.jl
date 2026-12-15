@@ -19,6 +19,11 @@ function run_on_npu(kernel, a::Array, b::Array, ::Type{C}) where {C <: Tile}
     return Array(c)
 end
 
+function narrows_one!(a::Tile{Int32, Tuple{64}}, b::Tile{Int32, Tuple{64}}, o::Tile{Int8, Tuple{64}})
+    vstore!(vsrs(Vec{64, Int8}, vload(Vec{64, Int32}, a, 1), Int32(2)), o, 1)
+    return nothing
+end
+
 if npu_present()
     @testset "on the NPU" begin
         @testset "subtracting a widened vector" begin
@@ -27,6 +32,14 @@ if npu_present()
             b = BFloat16[7 - i for i in 1:16]
             c = run_on_npu(subtracts_widened!, a, b, Tile{Float32, Tuple{16}})
             @test c == a .- Float32.(b)
+        end
+
+        @testset "narrowing saturates and rounds halves upwards" begin
+            a = Int32[-1000, -514, -513, -512, -6, -2, -1, 0, 1, 2, 5, 6, 506, 509, 510, 1000]
+            a = repeat(a, 4)
+            c = run_on_npu(narrows_one!, a, a, Tile{Int8, Tuple{64}})
+            @test c == [shift_round_saturate(Int8, x, 2) for x in a]
+            @test extrema(c) == (-128, 127)
         end
     end
 end

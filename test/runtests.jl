@@ -1314,8 +1314,27 @@ end
         @test_throws "narrows signed integers" lower(
             narrows_unsigned!, Tuple{Tile{UInt32, Tuple{64}}, Tile{UInt8, Tuple{64}}}
         )
-        # A kernel compiled on its own narrows without setting the core up.
-        @test occursin("aievec.srs", lower(narrows!, Tuple{Tile{Int32, Tuple{64}}, Tile{Int8, Tuple{64}}}))
+        @test occursin(
+            r"\"aievec\.srs\"\(%\w+, %\w+\) \{saturate\}",
+            lower(narrows!, Tuple{Tile{Int32, Tuple{64}}, Tile{Int8, Tuple{64}}}),
+        )
+        # `aiecc` starts a core that narrows by turning saturation on (control
+        # register 0) and setting the rounding to nearest with halves upwards
+        # (mode 9 in register 1).
+        mktempdir() do dir
+            A, O = Tile{Int32, Tuple{64}}, Tile{Int8, Tuple{64}}
+            fa, fo = ObjectFifo{A}("a"), ObjectFifo{O}("o")
+            rt = Runtime()
+            start!(rt, Worker(narrows!, [consumer(fa), producer(fo)]))
+            fill!(rt, producer(fa), 1)
+            drain!(rt, consumer(fo), 2)
+            redirect_stdio(; stdout = devnull, stderr = devnull) do
+                IRON.compile(Program(npu2, rt, [A, O]); workdir = dir, cache = false)
+            end
+            core = read(joinpath(dir, only(filter(startswith("peano-compat_"), readdir(dir)))), String)
+            @test occursin("@llvm.aie2p.set.ctrl.reg(i32 0, i32 1)", core)
+            @test occursin("@llvm.aie2p.set.ctrl.reg(i32 1, i32 9)", core)
+        end
         scalar = lower(unsigned_scalars!, Tuple{Tile{UInt32, Tuple{4}}, Tile{Float32, Tuple{4}}})
         @test occursin("arith.cmpi ult", scalar)
         @test occursin("arith.divui", scalar) && occursin("arith.remui", scalar)
