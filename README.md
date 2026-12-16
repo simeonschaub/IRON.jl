@@ -894,16 +894,26 @@ writing its results, one element at a time.
 
 ## The aie dialect
 
-MLIR.jl links against upstream MLIR, which has no `aie`/`aiex` dialect. Rather
-than build bindings for them, the context allows unregistered dialects and the
-ops are constructed generically in `src/dialects.jl`. MLIR keeps an opaque
-properties slot on unregistered ops, so `<{...}>` inherent attributes, and
-`#aie<...>` attributes and `!aie.<...>` types, all round-trip through the textual
-form for `aie-opt` to parse with the real dialects registered.
+IRON builds its IR with MLIR-AIE's own MLIR library rather than Julia's:
+`mlir_aie_jll` ships `libMLIR-AIE-C`, which has upstream MLIR's C API and that of
+the `aie`, `aiex` and `aievec` dialects, built from the LLVM that MLIR-AIE pins.
+It links LLVM and MLIR statically and exports only that C API, so it is loaded next
+to Julia's LLVM. `IRON.MLIR` (`src/compiler/mlir/MLIR.jl`) is IRON's own copy of
+MLIR.jl for it, which
+[MLIRGenerator](https://github.com/JuliaLLVM/MLIR.jl/pull/97)
+defines from the library's bindings (`src/compiler/mlir/libMLIR_aie.jl`), and
+`context()` in `src/compiler/mlir/utils.jl` registers all of the library's dialects.
+The IR is therefore built, verified and printed by the same MLIR that `aiecc` later
+parses it with, and the `aie` ops print with their custom assembly like the upstream
+ones.
 
-Two details are load-bearing. Inherent attributes must be set with
-`mlirOperationSetInherentAttributeByName` rather than passed as discardable
-attributes: the generic parser only moves `<{...}>` into an op's properties, so a
-misplaced attribute reappears as "missing" at verification. And the upstream ops
-print with their custom assembly while the `aie` ops print generically, since
-this context lacks the dialect; `aie-opt` accepts either.
+`IRON.MLIR.IR` and `IRON.MLIR.API` are used like MLIR.jl's `IR` and `API`, but
+their types are IRON's own: a context or an operation of MLIR.jl (or of another
+package's copy, like Reactant's) is not one of IRON's, and each can be used
+alongside the others in one process.
+
+There are no generated wrappers for the `aie` ops, so `src/compiler/mlir/aie.jl`
+still constructs them generically with `create_op`, which sets their properties as
+inherent attributes (`<{...}>`) and everything else as discardable ones (`{...}`).
+`#aie<...>` attributes and `!aie.<...>` types are parsed from their textual form by
+the registered dialects.
