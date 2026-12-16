@@ -28,8 +28,9 @@ function fused_conv!(y::NPUArray, fused, c::Conv, arguments)
         "IRON: a convolution on the NPU is stored as Float32, or as BFloat16 by a \
         conversion; got a destination of $(eltype(y))"
     )
-    (y === c.x || y === c.w || any(a -> a === y, arguments)) && error(
-        "IRON: the destination of a convolution cannot be one of its operands"
+    (same_buffer(y, c.x) || same_buffer(y, c.w) || any(a -> a isa NPUArray && same_buffer(y, a), arguments)) && error(
+        "IRON: the destination of a convolution cannot be one of its operands, or \
+        a `reshape` of one"
     )
     fused === nothing && eltype(y) !== Float32 && ((fused, _, arguments) = fuse_conv(as_eltype(eltype(y), c)))
     result_eltype(fused, Float32) === eltype(y) || error(
@@ -125,7 +126,41 @@ function conv_layout(convolutions::AbstractVector{StageInfo})
             "IRON: the cores take $least images of this convolution at a time, as \
             fewer are not whole objects of 32-bit words; got a batch of $N"
     )
+    best === nothing && return nothing
+    # The kernels are packed before the launch, and the images of a batch that
+    # is run as a larger one are copied to stand-ins then: neither may be what
+    # an earlier convolution of the launch stores.
+    staged = conv_batch(best, N) == N ? [Int[] for _ in convolutions] : staged_images(convolutions)
+    prepared = [[c.arrays[2]; images] for (c, images) in zip(convolutions, staged)]
+    reads_stale(convolutions, prepared, fill(conv_batch(best, N) != N, length(convolutions))) && return nothing
     return best
+end
+
+# For each of the `convolutions` of a launch whose images and results have
+# stand-ins, the images that the host copies to theirs before the launch: its
+# own, unless an earlier convolution of the launch stores that array, whose
+# stand-in then has it, or copied it already.
+function staged_images(convolutions::AbstractVector{StageInfo})
+    there = Int[]
+    return map(convolutions) do c
+        x = c.arrays[1]
+        images = x in there ? Int[] : [x]
+        push!(there, x, c.arrays[3])
+        images
+    end
+end
+
+# Copy the images of the `convolutions` of a launch that the host stages (see
+# `staged_images`) from the `arrays` of the launch to their stand-ins in
+# `padded`. What is past an image in its stand-in stays as it is.
+function stage_images!(padded::Vector{NPUArray}, convolutions::AbstractVector{StageInfo}, arrays::Vector{Any})
+    for i in Iterators.flatten(staged_images(convolutions))
+        x = arrays[i]
+        _bo_sync_from_device(x.bo)
+        copyto!(padded[i].data, 1, x.data, 1, length(x.data))
+        _bo_sync_to_device(padded[i].bo)
+    end
+    return nothing
 end
 
 """
@@ -262,8 +297,12 @@ function make_plan(::Val{:conv}, convolutions::Vector{StageInfo}; cols::Int = 0)
         padded = Vector{NPUArray}(undef, conv_buffers(convolutions))
         for (c, kernel) in zip(convolutions, layout.kernels)
             g = conv_geometry(kernel)
-            padded[c.arrays[1]] = fill!(NPUArray{BFloat16}(undef, batch * g.input), zero(BFloat16))
-            padded[c.arrays[3]] = NPUArray{c.out}(undef, batch * g.output)
+            # An array that is an image of one convolution and the result of
+            # another has one stand-in.
+            isassigned(padded, c.arrays[1]) ||
+                (padded[c.arrays[1]] = fill!(NPUArray{BFloat16}(undef, batch * g.input), zero(BFloat16)))
+            isassigned(padded, c.arrays[3]) ||
+                (padded[c.arrays[3]] = fill!(NPUArray{c.out}(undef, batch * g.output), zero(c.out)))
         end
     end
     program(; canonical = false) =
@@ -299,17 +338,10 @@ function launch!(plan::ConvPlan, convolutions::Vector{StageInfo}, arrays::Vector
         run!(plan.sequence, arrays[1:conv_buffers(convolutions)]..., plan.weights, plan.header; sync = false)
         return nothing
     end
-    # The images that no convolution of the launch computes go to their
-    # stand-ins, and every result comes back from its own.
+    # The images that no earlier convolution of the launch computes go to
+    # their stand-ins, and every result comes back from its own.
     results = Set(c.arrays[3] for c in convolutions)
-    for c in convolutions
-        i = c.arrays[1]
-        i in results && continue
-        x = arrays[i]
-        _bo_sync_from_device(x.bo)
-        copyto!(padded[i].data, 1, x.data, 1, length(x.data))
-        _bo_sync_to_device(padded[i].bo)
-    end
+    stage_images!(padded, convolutions, arrays)
     run!(plan.sequence, padded..., plan.weights, plan.header; sync = false)
     for i in results
         y = arrays[i]

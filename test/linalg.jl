@@ -1605,6 +1605,97 @@ end
     end
 end
 
+@testset "arrays of one buffer in a launch" begin
+    reads_stale = IRON.reads_stale
+    stage(arrays, arguments = Int[]; buffers = arrays, argument_buffers = arguments) = IRON.StageInfo(
+        :matmul, nothing, (BFloat16, BFloat16), Float32, (64, 64, 64), arrays, arguments, buffers, argument_buffers,
+    )
+    none, direct = [Int[], Int[]], [false, false]
+    # A stage reads what the one before it stored where it is: through the
+    # array itself, or through a `reshape` of it (array 6 on the buffer of 3).
+    chain = [stage((1, 2, 3)), stage((4, 3, 5))]
+    aliased = [stage((1, 2, 3)), stage((4, 6, 5); buffers = (4, 3, 5))]
+    @test !reads_stale(chain, none, direct)
+    @test !reads_stale(aliased, none, direct)
+    # Not from a copy that the host makes before the launch.
+    @test reads_stale(chain, [Int[], [3]], direct)
+    @test reads_stale(aliased, [Int[], [6]], direct)
+    @test !reads_stale(aliased, [Int[], [4]], direct)
+    # Nor as an argument of its function, which is gathered before the launch.
+    @test reads_stale([stage((1, 2, 3)), stage((4, 5, 6), [3])], none, direct)
+    @test reads_stale([stage((1, 2, 3)), stage((4, 5, 6), [7]; argument_buffers = [3])], none, direct)
+    @test !reads_stale([stage((1, 2, 3), [7]), stage((4, 5, 7))], none, direct)
+    # A result that is in a stand-in until the launch is over is not read, or
+    # stored over, through another array of its buffer.
+    @test reads_stale(aliased, none, [true, false])
+    @test !reads_stale(aliased, none, [false, true])
+    @test reads_stale([stage((1, 2, 3)), stage((4, 5, 6); buffers = (4, 5, 3))], none, [true, false])
+    @test !reads_stale([stage((1, 2, 3)), stage((4, 5, 6); buffers = (4, 5, 3))], none, [false, true])
+
+    # Arrays are told apart by their buffers: a `reshape` is another array of
+    # the same one, and the key of a run says which of its arrays share one.
+    W1, X, W2 = host_array(BFloat16, 50, 64), host_array(BFloat16, 64, 256), host_array(BFloat16, 32, 50)
+    h, y = host_array(BFloat16, 50, 256), host_array(Float32, 32, 256)
+    @test IRON.same_buffer(h, reshape(h, :, 256)) && !IRON.same_buffer(h, host_array(BFloat16, 50, 256))
+    run(second) = queued() do
+        @fuse begin
+            h .= W1 * X
+            y .= W2 * second
+        end
+    end
+    @test last(IRON.run_slots(run(reshape(h, :, 256)))) == [1, 2, 3, 4, 3, 6]
+    @test IRON.run_key(run(reshape(h, :, 256))) != IRON.run_key(run(host_array(BFloat16, 50, 256)))
+    @test IRON.run_key(run(reshape(h, :, 256))) == IRON.run_key(run(reshape(h, 50, :)))
+    # The second product reads `h`, of 50 rows, from a padded stand-in, which
+    # is filled before the launch: it is a launch of its own, whether it is
+    # given `h` or a `reshape` of it.
+    try
+        empty!(IRON.SCHEDULES)
+        @test launch_ranges(run(h)) == [1:1, 2:2]
+        @test launch_ranges(run(reshape(h, :, 256))) == [1:1, 2:2]
+        stages = launch_stages(run(reshape(h, :, 256)))
+        @test stages[2].arrays == (4, 5, 6) && stages[2].buffers == (4, 3, 6)
+        @test IRON.launch_layout(stages) === nothing && IRON.generic_layout(stages) === nothing
+        # Matrices of whole tiles are read where they are, and the two share a
+        # launch: the cores read the buffer after they have written it.
+        V1, V2, g = host_array(BFloat16, 64, 64), host_array(BFloat16, 64, 64), host_array(BFloat16, 64, 256)
+        whole(second) = queued() do
+            @fuse begin
+                g .= V1 * X
+                y64 .= V2 * second
+            end
+        end
+        y64 = host_array(Float32, 64, 256)
+        @test launch_ranges(whole(g)) == [1:2]
+        @test launch_ranges(whole(reshape(g, 64, 256))) == [1:2]
+    finally
+        empty!(IRON.SCHEDULES)
+    end
+    # A destination is none of the operands of its product, through whichever
+    # array.
+    square = host_array(BFloat16, 64, 64)
+    @test_throws "or a `reshape` of one" queued(() -> @fuse reshape(square, 64, 64) .= BFloat16.(host_array(BFloat16, 64, 64) * square))
+    # Whether the contents are defined is so of the buffer: of an array and
+    # its `reshape`s together, whenever they were made and whichever of them
+    # is stored into.
+    broken = host_array(Float32, 64, 64)
+    early = reshape(broken, 64 * 64)
+    broken.undefined = "it was never stored"
+    late = reshape(broken, 32, 128)
+    @test_throws "no defined contents" IRON.check_defined(early)
+    @test_throws "no defined contents" IRON.check_defined(late)
+    fill!(late, 0)
+    @test broken.undefined === early.undefined === late.undefined === nothing
+    early.undefined = "its launch failed"
+    @test broken.undefined == "its launch failed"
+    IRON.define_results!([stage((1, 2, 3))], Any[square, square, late])
+    @test broken.undefined === nothing
+    @test host_array(Float32, 64, 64).undefined === nothing
+    @test propertynames(broken) == (:bo, :data, :undefined)
+    # The plan of a launch is the same whichever of its arrays share a buffer.
+    @test IRON.stage_kind(stage((1, 2, 3); buffers = (1, 2, 1))) == IRON.stage_kind(stage((1, 2, 3)))
+end
+
 @testset "statements queued by several tasks" begin
     # Tasks that queue statements at the same time look up the world ages of
     # their functions together: each function is looked at once, and all of

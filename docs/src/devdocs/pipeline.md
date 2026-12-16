@@ -331,11 +331,24 @@ stands. Its `fused` attribute is the key of the `Epilogue` that
 
 [`partition!`](@ref) then groups consecutive stages into `npu.launch`es. It is
 greedy: a launch grows by the next stage as long as `shares_launch` accepts the
-group. That function refuses a group of both products and convolutions and a
-stage whose function takes as an argument what an earlier stage of the group
-stores (arguments are gathered before the launch), and otherwise asks the kind
-of producer whether it has a layout for the group (`fits_launch`, see
-[Layout](@ref)).
+group. That function refuses a group of both products and convolutions, and
+otherwise asks the kind of producer whether it has a layout for the group
+(`fits_launch`, see [Layout](@ref)).
+
+No kind has a layout for a group in which a stage would read stale contents
+([`reads_stale`](@ref)). The stages of a launch run one after another on the
+buffers themselves, so a stage reads what the ones before it stored. What the
+host copies or packs before the launch is outside of that order: the arguments
+of the functions, a matrix that needs a padded stand-in, the kernels of a
+convolution, and the images of a batch that is run as a larger one. None of
+those may be on a buffer that an earlier stage of the launch stores, and a
+result that is in a stand-in until the launch is over is not read through
+another array of its buffer. Buffers, not arrays: a `reshape` is another array
+of the same buffer, [`StageInfo`](@ref) says which buffer each array of a stage
+is on (`run_slots` tells them apart by `buffer_key`), and that is part of the
+key of `SCHEDULES`, not of `PLANS`: the plan of stages that share a launch is
+the same either way. A stage that reads a `reshape` of an earlier
+result where it is shares the launch like any other.
 
 For products, `fits_launch` accepts a group that a shape-generic design takes
 or one that a design made for the sizes takes. Whether the shape-generic design

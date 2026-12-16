@@ -39,10 +39,28 @@ mutable struct NPUArray{T, N} <: AbstractGPUArray{T, N}
     bo::Union{XRT.XRTWrap.BO, Nothing}  # XRT buffer object (owned; freed with the array by the GC)
     data::Array{T, N}   # host mapping of the buffer's memory (own = false)
     # Why the contents are not defined, when a launch that was to store into the
-    # array failed; `nothing` otherwise.
-    undefined::Union{Nothing, String}
-    NPUArray{T, N}(bo, data::Array{T, N}) where {T, N} = new{T, N}(bo, data, nothing)
+    # buffer failed; `nothing` otherwise. The arrays of one buffer share it, and
+    # it is read and set as the property `undefined`.
+    state::Base.RefValue{Union{Nothing, String}}
+    NPUArray{T, N}(bo, data::Array{T, N}, state = Ref{Union{Nothing, String}}(nothing)) where {T, N} =
+        new{T, N}(bo, data, state)
 end
+
+Base.propertynames(::NPUArray) = (:bo, :data, :undefined)
+Base.getproperty(a::NPUArray, name::Symbol) =
+    name === :undefined ? getfield(a, :state)[] : getfield(a, name)
+function Base.setproperty!(a::NPUArray, name::Symbol, value)
+    name === :undefined && return getfield(a, :state)[] = value
+    return setfield!(a, name, convert(fieldtype(typeof(a), name), value))
+end
+
+# What tells the buffer of `x` from every other: where its memory is, and for an
+# array without elements, which has none, the array itself.
+buffer_key(x::NPUArray) = isempty(x.data) ? objectid(x) : UInt(pointer(x.data))
+
+# Whether `x` and `y` are arrays of one buffer: the same array, or one a
+# `reshape` of the other.
+same_buffer(x::NPUArray, y::NPUArray) = x === y || buffer_key(x) == buffer_key(y)
 
 # Fail if `a` has no defined contents (see `NPUArray`).
 function check_defined(a::NPUArray)
@@ -121,7 +139,7 @@ function Base.reshape(a::NPUArray{T}, dims::Dims{N}) where {T, N}
     prod(dims) == length(a) || throw(
         DimensionMismatch("an array of size $(size(a)) cannot be reshaped to $dims")
     )
-    return NPUArray{T, N}(a.bo, reshape(a.data, dims))
+    return NPUArray{T, N}(a.bo, reshape(a.data, dims), getfield(a, :state))
 end
 
 # --- host <-> device transfer ------------------------------------------------

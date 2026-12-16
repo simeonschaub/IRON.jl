@@ -11,8 +11,9 @@ Flux's `Conv` calls. Kernels are flipped as NNlib does it, or not with
 `flipped = true`. Under `@fuse` a convolution fuses like a product: a bias per
 channel, an `NPUArray` of `1 x 1 x Cout`, elementwise functions, `BFloat16`
 numbers (given at run time), one `NNlib.maxpool` and the conversion to
-`BFloat16` run in the cores, and `reshape` of the result is the same buffer, so
-a convolutional network is one function:
+`BFloat16` run in the cores, and `reshape` of the result is another array of
+the same buffer, which IRON knows it to be, so a convolutional network is one
+function:
 
 ```julia
 using NNlib: conv, maxpool, relu, softmax
@@ -27,7 +28,12 @@ end
 ```
 
 Consecutive convolutions are stages of one launch, and consecutive products of
-another, so this is two launches. On host arrays the same function is NNlib's
+another, so this is two launches. A product or convolution that reads a
+`reshape` of what an earlier one stores gets what was stored, as it would
+with the array itself: in the same launch where the cores read the buffer
+itself, and in a later one where the host copies or packs what they read
+before the launch (kernels, a padded matrix, the images of a batch of fewer
+than four). On host arrays the same function is NNlib's
 and Julia's.
 
 Each core convolves whole images. A column's memory tile splits the column's

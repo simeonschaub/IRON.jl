@@ -61,8 +61,10 @@ function position!(arrays::Vector, x)
 end
 
 # The distinct arrays of the run of `statements` in the order they are first
-# used, the numbers that the cores take at run time, and which of them each
-# statement takes: a number is counted among the numbers, as a negative position.
+# used, the numbers that the cores take at run time, which of them each
+# statement takes (a number is counted among the numbers, as a negative
+# position), and the buffer of every array: the position of the first array of
+# the run on it, which is another array if one is a `reshape` of the other.
 function run_slots(statements::Vector{Statement})
     arrays, numbers = Any[], Any[]
     slots = map(statements) do s
@@ -72,7 +74,10 @@ function run_slots(statements::Vector{Statement})
             destination = position!(arrays, s.dest),
         )
     end
-    return arrays, numbers, slots
+    # One typed key an array: this is on the way of every run.
+    keys = UInt[buffer_key(x)::UInt for x in arrays]
+    buffers = Int[findfirst(==(key), keys) for key in keys]
+    return arrays, numbers, slots, buffers
 end
 
 """
@@ -329,6 +334,10 @@ operands are stored as and that of its destination, its `size` (that of the
 `npu.matmul` or `npu.conv`), and which arrays of the run its operands, its
 destination and the arguments of its function are. An argument that is a number
 is counted among the numbers of the run, as a negative position.
+
+`buffers` and `argument_buffers` say which buffer each of those arrays is on:
+the position of the first array on it, which is another array where one is a
+`reshape` of the other (see [`reads_stale`](@ref)).
 """
 struct StageInfo
     producer::Symbol
@@ -338,7 +347,13 @@ struct StageInfo
     size::Tuple
     arrays::NTuple{3, Int}
     arguments::Vector{Int}
+    buffers::NTuple{3, Int}
+    argument_buffers::Vector{Int}
 end
+
+# A stage whose arrays are each on a buffer of their own.
+StageInfo(producer, fused, operands, out, size, arrays, arguments) =
+    StageInfo(producer, fused, operands, out, size, arrays, arguments, arrays, arguments)
 
 """
     stage_info(ir, stage) -> StageInfo
@@ -414,37 +429,79 @@ end
 # those of the launch, and which of the run's those are. The arrays that are
 # buffers of the launch's design come first, in the order they are first used:
 # the operands and the result of a product, the images and the result of a
-# convolution.
-function localize(infos::AbstractVector{StageInfo})
+# convolution. `buffers` has the buffer of every array of the run (see
+# `run_slots`); without it, each array is taken to have its own.
+function localize(infos::AbstractVector{StageInfo}, buffers::Union{Nothing, Vector{Int}} = nothing)
     arrays, numbers = Int[], Int[]
     for s in infos, i in (s.producer === :conv ? (1, 3) : (1, 2, 3))
         position!(arrays, s.arrays[i])
     end
     here(q) = q > 0 ? position!(arrays, q) : -position!(numbers, -q)
+    placed = [(map(here, s.arrays), map(here, s.arguments)) for s in infos]
+    # The buffer of an array of the launch: the first of its arrays on it.
+    shared(i) = buffers === nothing ? i : findfirst(q -> buffers[q] == buffers[arrays[i]], arrays)
+    buffer(q) = q > 0 ? shared(q) : q
     stages = [
-        StageInfo(s.producer, s.fused, s.operands, s.out, s.size, map(here, s.arrays), map(here, s.arguments))
-            for s in infos
+        StageInfo(s.producer, s.fused, s.operands, s.out, s.size, mine, arguments, map(buffer, mine), map(buffer, arguments))
+            for (s, (mine, arguments)) in zip(infos, placed)
     ]
     return stages, arrays, numbers
 end
 
-# What identifies a stage of a launch, and so with the others its plan.
-stage_kind(s::StageInfo) =
-    (s.producer, fused_key(s.fused), fused_world(s.fused), s.operands, s.out, s.size, s.arrays, s.arguments)
+# What identifies a stage of a launch, and so with the others its plan. Which
+# arrays share a buffer is not part of it: that decides whether stages share a
+# launch (see `reads_stale`), and the plan of those that do is the same.
+stage_kind(s::StageInfo) = (
+    s.producer, fused_key(s.fused), fused_world(s.fused), s.operands, s.out, s.size, s.arrays, s.arguments,
+)
+
+"""
+    reads_stale(stages, prepared, late) -> Bool
+
+Whether a stage of the launch of `stages` would read, or leave, contents that
+are not those of the run in order. A launch runs its stages one after another
+on the buffers themselves, so a stage reads what the ones before it stored,
+whichever array of the buffer it reads it through. What the host does around
+the launch is outside of that order:
+
+- what a stage reads from a copy that the host makes before the launch must not
+  be on a buffer that an earlier stage stores. Those are the arguments of its
+  function, and of its arrays the positions `prepared[i]`;
+- with `late[i]`, the result of stage `i` is on its buffer only after the
+  launch, when the host copies it there. No later stage may read that buffer,
+  or store into it, through another array. (Through the same array, the kind's
+  layout says what holds: the stand-in may serve both.)
+
+The layout of every kind of launch asks this of the stages it would lay out,
+and has none for them if it holds: they are then scheduled as launches of their
+own, which run in order.
+"""
+function reads_stale(stages::AbstractVector{StageInfo}, prepared, late)
+    # The array through which each buffer was last stored, and whether late.
+    stored = Dict{Int, Tuple{Int, Bool}}()
+    behind(q, b) = (found = get(stored, b, nothing); found !== nothing && found[2] && found[1] != q)
+    for (s, copied, after) in zip(stages, prepared, late)
+        for (q, b) in zip(s.arguments, s.argument_buffers)
+            q > 0 && haskey(stored, b) && return true
+        end
+        for i in 1:2
+            q, b = s.arrays[i], s.buffers[i]
+            (q in copied ? haskey(stored, b) : behind(q, b)) && return true
+        end
+        behind(s.arrays[3], s.buffers[3]) && return true
+        stored[s.buffers[3]] = (s.arrays[3], after)
+    end
+    return false
+end
 
 # Whether the stages `members` of `ir` can run as one launch: all are products
-# or all convolutions, none takes as an argument of its function what an
-# earlier one stores, as the arguments are gathered before the launch, and
-# their kind has a layout for them together.
-function shares_launch(ir::RegionIR.IR, members::Vector{RegionIR.Op})
-    infos = first(localize([stage_info(ir, s) for s in members]))
+# or all convolutions, and their kind has a layout for them together, which it
+# has not if one would read stale contents (see `reads_stale`). `buffers` has
+# the buffer of every array of the run.
+function shares_launch(ir::RegionIR.IR, members::Vector{RegionIR.Op}, buffers::Union{Nothing, Vector{Int}} = nothing)
+    infos = first(localize([stage_info(ir, s) for s in members], buffers))
     kind = first(infos).producer
     all(s -> s.producer === kind, infos) || return false
-    stored = Int[]
-    for s in infos
-        any(in(stored), s.arguments) && return false
-        push!(stored, s.arrays[3])
-    end
     return fits_launch(Val(kind), infos)
 end
 
@@ -509,22 +566,25 @@ The IR of the run of `statements` with its stages in `launches`, its
 function run_ir(statements::Vector{Statement})
     ir, = record_run(statements)
     fuse!(ir)
-    launches = partition!(shares_launch, ir)
+    buffers = last(run_slots(statements))
+    launches = partition!((ir, members) -> shares_launch(ir, members, buffers), ir)
     RegionIR.verify(ir)
     return ir, launches
 end
 
 # What identifies a run: the kind of every statement, which it was given when
-# it was queued, and with `slots` how the arrays connect them.
-run_key(statements::Vector{Statement}, slots = last(run_slots(statements))) =
-    Tuple{Any, eltype(slots)}[(s.kind, slot) for (s, slot) in zip(statements, slots)]
+# it was queued, with `slots` how the arrays connect them, and with `buffers`
+# which of the arrays share a buffer.
+function run_key(statements::Vector{Statement}, (_, _, slots, buffers) = run_slots(statements))
+    return Tuple{Any, eltype(slots)}[(s.kind, slot) for (s, slot) in zip(statements, slots)], buffers
+end
 
 # The stages of the run of `statements` taken as one launch, as its layout
 # reads them.
 function launch_stages(statements::Vector{Statement})
     ir, = record_run(statements)
     fuse!(ir)
-    return first(localize([stage_info(ir, s) for s in stages(ir)]))
+    return first(localize([stage_info(ir, s) for s in stages(ir)], last(run_slots(statements))))
 end
 
 """
@@ -537,7 +597,8 @@ ones. The launches are worked out once for a kind of run, from its IR (see
 the arrays connect them, not the arrays themselves.
 """
 function schedule(statements::Vector{Statement})
-    arrays, numbers, slots = run_slots(statements)
+    slots = run_slots(statements)
+    arrays, numbers = slots
     key = (SHAPE_GENERIC[], run_key(statements, slots))
     launches = lock(PLANS_LOCK) do
         found = get(SCHEDULES, key, nothing)
@@ -550,7 +611,8 @@ end
 function launches_of(statements::Vector{Statement})
     ir, launches = run_ir(statements)
     members = [stages(ir, RegionIR.region(ir, launch, :body)) for launch in launches]
-    localized = [localize([stage_info(ir, s) for s in group]) for group in members]
+    buffers = last(run_slots(statements))
+    localized = [localize([stage_info(ir, s) for s in group], buffers) for group in members]
     cols = shared_columns(map(first, localized))
     done = 0
     return map(members, localized, cols) do group, parts, cols

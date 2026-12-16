@@ -374,6 +374,12 @@ function launch_layout(products::AbstractVector{StageInfo}; generic::Bool = fals
         )
         return nothing
     end
+    # Nor does a product read a stand-in of what one before it stores, which
+    # would hold what the array had before the launch, or what is still in one.
+    reads_stale(
+        products, [Int[u[i] for i in 1:2 if (p.a, p.b)[i] !== nothing] for (p, u) in zip(padded, uses)],
+        [p.c !== nothing for p in padded],
+    ) && return nothing
     # Products that share a design share its tiles, of which a core has to hold
     # what the largest needs, and the arguments of the function that takes the
     # most. One product that does not fit is an error when its design is made.
@@ -991,8 +997,9 @@ function fused_matmul!(c::NPUArray, fused, p::MatMul{S, T}, arguments) where {S,
     size(c) == size(p) || throw(
         DimensionMismatch("the product has dimensions $(size(p)) but its destination has $(size(c))")
     )
-    (c === p.a || c === p.b || any(x -> x === c, arguments)) && error(
-        "IRON: the destination of a matrix product cannot be one of its operands"
+    (any(x -> same_buffer(c, x), map(storage, (p.a, p.b))) || any(x -> x isa NPUArray && same_buffer(c, x), arguments)) && error(
+        "IRON: the destination of a matrix product cannot be one of its operands, \
+        or a `reshape` of one"
     )
     if T === Int8
         # What the cores apply 16 lanes at a time is the function up to the

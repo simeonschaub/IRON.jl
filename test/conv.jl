@@ -307,3 +307,77 @@ end
     @test vec(a) isa NPUArray{BFloat16, 1}
     @test_throws DimensionMismatch reshape(a, 255, 3)
 end
+
+@testset "convolutions that read what the launch stores" begin
+    # A batch of one image is run as one of four, on stand-ins. The first of
+    # these convolutions reads `A`, which the second stores: `A` is copied to
+    # its stand-in, and `B`, which the first stores, is not.
+    A, B = host_array(BFloat16, 12, 12, 1, 1), host_array(BFloat16, 12, 12, 4, 1)
+    W1, W2 = host_array(BFloat16, 1, 1, 1, 4), host_array(BFloat16, 1, 1, 4, 1)
+    back = queued() do
+        @fuse begin
+            B .= BFloat16.(conv(A, W1))
+            A .= BFloat16.(conv(B, W2))
+        end
+    end
+    try
+        empty!(IRON.SCHEDULES)
+        @test launch_ranges(back) == [1:2]
+        stages = launch_stages(back)
+        layout = IRON.conv_layout(stages)
+        @test IRON.conv_batch(layout, 1) == 4
+        @test [s.arrays for s in stages] == [(1, 3, 2), (2, 4, 1)]
+        @test IRON.staged_images(stages) == [[1], Int[]]
+        # So a launch copies `A` to its stand-in, which leaves what is past it
+        # there, and does not touch the stand-in of `B`.
+        A.data .= BFloat16.(reshape(1:144, 12, 12, 1, 1))
+        fill!(B.data, BFloat16(7))
+        padded = NPUArray[host_array(BFloat16, 4 * 144), host_array(BFloat16, 4 * 576)]
+        foreach(p -> fill!(p.data, BFloat16(-1)), padded)
+        IRON.stage_images!(padded, stages, Any[A, B, W1, W2])
+        @test padded[1].data[1:144] == vec(A.data) && all(==(BFloat16(-1)), padded[1].data[145:end])
+        @test all(==(BFloat16(-1)), padded[2].data)
+        # An image that two convolutions read is copied once.
+        C = host_array(BFloat16, 12, 12, 4, 1)
+        twice = queued() do
+            @fuse begin
+                B .= BFloat16.(conv(A, W1))
+                C .= BFloat16.(conv(A, W1))
+            end
+        end
+        @test IRON.staged_images(launch_stages(twice)) == [[1], Int[]]
+        # A `reshape` of what an earlier convolution stores is another array,
+        # whose stand-in would be filled before the launch.
+        alias = queued() do
+            @fuse begin
+                B .= BFloat16.(conv(A, W1))
+                A .= BFloat16.(conv(reshape(B, 12, 12, 4, 1), W2))
+            end
+        end
+        @test launch_ranges(alias) == [1:1, 2:2]
+        # Batches that are run as they are read the buffer itself.
+        A64, B64 = host_array(BFloat16, 12, 12, 1, 64), host_array(BFloat16, 12, 12, 4, 64)
+        direct = queued() do
+            @fuse begin
+                B64 .= BFloat16.(conv(A64, W1))
+                A64 .= BFloat16.(conv(reshape(B64, 12, 12, 4, 64), W2))
+            end
+        end
+        @test IRON.conv_batch(IRON.conv_layout(launch_stages(direct)), 64) == 64
+        @test launch_ranges(direct) == [1:2]
+        # Kernels are packed on the host before the launch, so a convolution
+        # with kernels that an earlier one computes is a launch of its own.
+        X, V = host_array(BFloat16, 3, 3, 1, 4), host_array(BFloat16, 1, 1, 1, 2)
+        K, images, Y = host_array(BFloat16, 3, 3, 2, 4), host_array(BFloat16, 8, 8, 2, 4), host_array(BFloat16, 6, 6, 4, 4)
+        computed = queued() do
+            @fuse begin
+                K .= BFloat16.(conv(X, V))
+                Y .= BFloat16.(conv(images, K))
+            end
+        end
+        @test launch_ranges(computed) == [1:1, 2:2]
+    finally
+        empty!(IRON.SCHEDULES)
+    end
+    @test_throws "or a `reshape` of one" queued(() -> @fuse reshape(B, 12, 12, 4, 1) .= BFloat16.(conv(B, host_array(BFloat16, 1, 1, 4, 4))))
+end

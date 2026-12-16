@@ -375,6 +375,58 @@ if npu_present()
             IRON.empty_plans!()
         end
 
+        @testset "stages that read what their run stores" begin
+            IRON.empty_plans!()
+            # A product that reads a `reshape` of what the one before it
+            # stores, from a padded stand-in (50 rows along `K`) and where it
+            # is (64).
+            for M in (50, 64)
+                W1, X, W2 = ints(M, 64), ints(64, 256), ints(32, M)
+                w1, x, w2 = map(NPUArray, (W1, X, W2))
+                h, y = NPUArray{BFloat16}(undef, M, 256), NPUArray{Float32}(undef, 32, 256)
+                quiet() do
+                    @fuse begin
+                        h .= w1 * x
+                        y .= w2 * reshape(h, :, size(h, 2))
+                    end
+                end
+                H = BFloat16.(exact(W1) * exact(X))
+                @test Array(h) == H
+                @test Array(y) == exact(W2) * exact(H)
+                @test length(matmul_plans()) == (M == 50 ? 2 : 1)
+                IRON.empty_plans!()
+            end
+            # A batch of one image, run as one of four on stand-ins: the first
+            # convolution reads the array that the second stores.
+            A0, V1, V2 = ints(12, 12, 1, 1), ints(1, 1, 1, 4), ints(1, 1, 4, 1)
+            a, v1, v2 = map(NPUArray, (A0, V1, V2))
+            b = NPUArray{BFloat16}(undef, 12, 12, 4, 1)
+            quiet() do
+                @fuse begin
+                    b .= BFloat16.(conv(a, v1))
+                    a .= BFloat16.(conv(b, v2))
+                end
+            end
+            B = BFloat16.(conv(exact(A0), exact(V1)))
+            @test Array(b) == B
+            @test Array(a) == BFloat16.(conv(exact(B), exact(V2)))
+            @test only(p for p in values(PLANS) if p isa IRON.ConvPlan).padded !== nothing
+            # Kernels that the convolution before computes.
+            X0, U, I0 = ints(3, 3, 1, 4), ints(1, 1, 1, 2), ints(8, 8, 2, 4)
+            x0, u, images = map(NPUArray, (X0, U, I0))
+            k, y = NPUArray{BFloat16}(undef, 3, 3, 2, 4), NPUArray{BFloat16}(undef, 6, 6, 4, 4)
+            quiet() do
+                @fuse begin
+                    k .= BFloat16.(conv(x0, u))
+                    y .= BFloat16.(conv(images, k))
+                end
+            end
+            K = BFloat16.(conv(exact(X0), exact(U)))
+            @test Array(k) == K
+            @test Array(y) == BFloat16.(conv(exact(I0), exact(K)))
+            IRON.empty_plans!()
+        end
+
         @testset "convolutions of batches of any size" begin
             lenet(x, w1, b1, w2, b2) = @fuse begin
                 h = BFloat16.(maxpool(relu.(conv(x, w1) .+ b1), (2, 2)))

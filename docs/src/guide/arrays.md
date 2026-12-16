@@ -22,7 +22,9 @@ Array(C)                                            # back on the host
 It is for launches to compute on, not for loops on the host: indexing single
 elements is an error unless it is wrapped in `@allowscalar`, and broadcasting
 over `NPUArray`s without a matrix product in the expression is an error and not
-a loop on the host. `reshape` gives the same buffer with other dimensions.
+a loop on the host. `reshape` gives another array of the same buffer with other
+dimensions; what is stored through one is read through the other, under `@fuse`
+too.
 
 ## Matrix products
 
@@ -56,7 +58,8 @@ the one before, and the tiles are made narrower to divide the batch. What is lef
 divisor) is copied to and from a zero-padded buffer around the launch; in a
 network that is typically the last layer's few rows and nothing else. Products
 share a launch if they have the same number of columns and none of them reads a
-padded copy of another's result; others run as launches of their own, in order.
+padded copy of another's result, through that array or a `reshape` of it;
+others run as launches of their own, in order.
 
 ## Arithmetic
 
