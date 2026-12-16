@@ -37,6 +37,16 @@ using Printf: @printf
 # vocabulary comes from the data.
 const GPT = (d = 128, heads = 4, layers = 2, context = 128, hidden = 512)
 
+# A wider network, large enough for the NPU to compute a batch of its texts
+# faster than the CPU does.
+const WIDE = (d = 512, heads = 8, layers = 4, context = 256, hidden = 2048)
+
+# The rows that are normalized together: a layer normalization is over each
+# `NORM_ROWS` rows of a column, which are all rows of the small network and a
+# quarter of those of the wide one. That many rows are a tile of a core, which
+# is what a core can normalize.
+const NORM_ROWS = 128
+
 # The constant added to the variance in a layer normalization.
 const LAYERNORM_EPS = 1.0f-5
 
@@ -44,14 +54,15 @@ const LAYERNORM_EPS = 1.0f-5
 # Gaussian error linear unit.
 gelu(x) = x * inv(1 + exp(-1.702f0 * x))
 
-# Each column of `x` shifted and scaled to mean 0 and variance 1, the variance
-# being the mean of the squared deviations, then scaled by the gain `g` and
-# shifted by the bias `b`. The same for each column along the first dimension
-# of a d x T x B array.
+# Each `NORM_ROWS` rows of a column of `x` shifted and scaled to mean 0 and
+# variance 1, the variance being the mean of the squared deviations, then the
+# column scaled by the gain `g` and shifted by the bias `b`. The same for each
+# column along the first dimension of a d x T x B array.
 function normalized(x, g, b)
-    m = mean(x; dims = 1)
-    variance = mean(abs2.(x .- m); dims = 1)
-    return (x .- m) .* inv.(sqrt.(variance .+ LAYERNORM_EPS)) .* g .+ b
+    parts = reshape(x, NORM_ROWS, :)
+    m = mean(parts; dims = 1)
+    variance = mean(abs2.(parts .- m); dims = 1)
+    return reshape((parts .- m) .* inv.(sqrt.(variance .+ LAYERNORM_EPS)), size(x)) .* g .+ b
 end
 
 # Each column of `x` as probabilities: its exponentials divided by their sum.
@@ -98,18 +109,18 @@ end
 embed(p, tokens) = p.tok[:, tokens] .+ p.pos[:, 1:length(tokens)]
 
 """
-    logits(p, tokens::AbstractVector{<:Integer})
+    logits(p, tokens::AbstractVector{<:Integer}; model = GPT)
 
-The logits of the network with the parameters `p` for one sequence of at most
-`GPT.context` tokens: a vocabulary x T matrix of `Float32` whose column `t`
-scores each token as the successor of `tokens[1:t]`.
+The logits of the network of the size `model` with the parameters `p` for one
+sequence of at most `model.context` tokens: a vocabulary x T matrix of `Float32`
+whose column `t` scores each token as the successor of `tokens[1:t]`.
 """
-function logits(p, tokens::AbstractVector{<:Integer})
+function logits(p, tokens::AbstractVector{<:Integer}; model = GPT)
     T = length(tokens)
-    1 <= T <= size(p.pos, 2) || error("$T tokens, expected 1 to $(size(p.pos, 2))")
+    1 <= T <= model.context || error("$T tokens, expected 1 to $(model.context)")
     x = embed(p, tokens)
     for b in p.blocks
-        x = block(x, b, GPT.heads)
+        x = block(x, b, model.heads)
     end
     return p.Wout * normalized(x, p.gf, p.bf) .+ p.bout
 end
@@ -161,36 +172,36 @@ end
 
 # `logits` for the sequences in the columns of the T x B matrix `tokens`: a
 # vocabulary x T x B array.
-function batched_logits(p, tokens::AbstractMatrix{<:Integer})
+function batched_logits(p, tokens::AbstractMatrix{<:Integer}, heads)
     T = size(tokens, 1)
     1 <= T <= size(p.pos, 2) || error("$T tokens, expected 1 to $(size(p.pos, 2))")
     mask = [k > q ? -Inf32 : 0.0f0 for k in 1:T, q in 1:T]
     x = p.tok[:, tokens] .+ p.pos[:, 1:T]
     for b in p.blocks
-        x = batched_block(x, b, GPT.heads, mask)
+        x = batched_block(x, b, heads, mask)
     end
     return affine(p.Wout, p.bout, normalized(x, p.gf, p.bf))
 end
 
 # The mean cross-entropy, in nats per token, of `batched_logits` and the
 # T x B tokens `targets`.
-function batched_loss(p, tokens, targets, vocabulary)
-    return Flux.logitcrossentropy(batched_logits(p, tokens), Flux.onehotbatch(targets, 1:vocabulary))
+function batched_loss(p, tokens, targets, vocabulary, heads)
+    return Flux.logitcrossentropy(batched_logits(p, tokens, heads), Flux.onehotbatch(targets, 1:vocabulary))
 end
 
 """
-    loss(p, tokens; batch = 64, every = 1)
+    loss(p, tokens; batch = 64, every = 1, model = GPT)
 
-The mean cross-entropy, in nats per character, of the network with the
-parameters `p` on `tokens`: the tokens are cut into consecutive windows of
-`GPT.context` tokens, and in each window every token is predicted from the
+The mean cross-entropy, in nats per character, of the network of the size
+`model` with the parameters `p` on `tokens`: the tokens are cut into consecutive
+windows of `model.context` tokens, and in each window every token is predicted from the
 ones before it in the window, the first token of the window after it included
 as the last target. Tokens that do not fill a window are left out. With
 `every = n` only every `n`th window counts. The windows are evaluated `batch`
 at a time.
 """
-function loss(p, tokens::AbstractVector{<:Integer}; batch = 64, every = 1)
-    T, vocabulary = size(p.pos, 2), size(p.tok, 2)
+function loss(p, tokens::AbstractVector{<:Integer}; batch = 64, every = 1, model = GPT)
+    T, vocabulary = model.context, size(p.tok, 2)
     length(tokens) > T || error("$(length(tokens)) tokens, expected at least $(T + 1)")
     offsets = 0:(every * T):(length(tokens) - T - 1)
     total = 0.0
@@ -198,15 +209,15 @@ function loss(p, tokens::AbstractVector{<:Integer}; batch = 64, every = 1)
         part = offsets[i:min(i + batch - 1, end)]
         x = [tokens[s + t] for t in 1:T, s in part]
         y = [tokens[s + t + 1] for t in 1:T, s in part]
-        total += length(part) * batched_loss(p, x, y, vocabulary)
+        total += length(part) * batched_loss(p, x, y, vocabulary, model.heads)
     end
     return total / length(offsets)
 end
 
 # Parameters to start the training from: weights and embeddings normally
 # distributed with the standard deviation 0.02, gains 1, biases 0.
-function initial_parameters(rng, vocabulary)
-    (; d, layers, context, hidden) = GPT
+function initial_parameters(rng, vocabulary, model)
+    (; d, layers, context, hidden) = model
     weight(dims...) = 0.02f0 .* randn(rng, Float32, dims...)
     gain() = ones(Float32, d)
     bias(n = d) = zeros(Float32, n)
@@ -235,29 +246,29 @@ function learning_rate(step, steps; peak = 3.0f-3, warmup = 100)
 end
 
 """
-    train(data; steps, batch = 32, seed = 1, report = 250)
+    train(data; steps, model = GPT, batch = 32, peak = 3.0f-3, seed = 1, report = 250)
 
-Train the network on `data`, as `load_text` returns it, and return its
-parameters: `steps` steps of Adam, each on `batch` windows of `GPT.context`
-tokens drawn at random from the training text, with the cross-entropy of
+Train the network of the size `model` on `data`, as `load_text` returns it, and
+return its parameters: `steps` steps of Adam with a learning rate of at most
+`peak`, each on `batch` windows of `model.context` tokens drawn at random from the training text, with the cross-entropy of
 every token's successor. `seed` determines the initial parameters and the
 windows. The training loss, averaged over the steps since the last report, and
 the loss on every 16th window of the held-out text are printed every `report`
 steps.
 """
-function train(data; steps, batch = 32, seed = 1, report = 250)
+function train(data; steps, model = GPT, batch = 32, peak = 3.0f-3, seed = 1, report = 250)
     rng = Xoshiro(seed)
-    T, vocabulary = GPT.context, length(data.vocabulary)
-    params = initial_parameters(rng, vocabulary)
-    state = Flux.setup(Flux.Adam(learning_rate(1, steps)), params)
+    T, vocabulary = model.context, length(data.vocabulary)
+    params = initial_parameters(rng, vocabulary, model)
+    state = Flux.setup(Flux.Adam(learning_rate(1, steps; peak)), params)
     starts = 0:(length(data.train) - T - 1)
     running, start = 0.0, time()
     for step in 1:steps
         offsets = rand(rng, starts, batch)
         x = [data.train[s + t] for t in 1:T, s in offsets]
         y = [data.train[s + t + 1] for t in 1:T, s in offsets]
-        Flux.adjust!(state, learning_rate(step, steps))
-        value, gradient = Flux.withgradient(p -> batched_loss(p, x, y, vocabulary), params)
+        Flux.adjust!(state, learning_rate(step, steps; peak))
+        value, gradient = Flux.withgradient(p -> batched_loss(p, x, y, vocabulary, model.heads), params)
         isfinite(value) || error("the training loss is $value at step $step")
         state, params = Flux.update!(state, params, gradient[1])
         running += value
@@ -265,7 +276,7 @@ function train(data; steps, batch = 32, seed = 1, report = 250)
             count = step % report == 0 ? report : step % report
             @printf(
                 "step %5d/%d   training loss %.3f   held-out loss %.3f   %5.1f s\n",
-                step, steps, running / count, loss(params, data.held_out; every = 16), time() - start,
+                step, steps, running / count, loss(params, data.held_out; every = 16, model), time() - start,
             )
             running = 0.0
         end
@@ -275,9 +286,9 @@ end
 
 # An error unless `p` has the layout of the parameters of the network for a
 # vocabulary of `vocabulary` tokens: the names in their order and `Float32`
-# arrays of the sizes that `GPT` gives.
-function check_parameters(p, vocabulary)
-    (; d, layers, context, hidden) = GPT
+# arrays of the sizes that `model` gives.
+function check_parameters(p, vocabulary, model)
+    (; d, layers, context, hidden) = model
     function check(tuple, what, sizes)
         tuple isa NamedTuple && keys(tuple) == keys(sizes) || error(
             "$what: expected a NamedTuple with the names $(keys(sizes))"
@@ -314,33 +325,42 @@ function check_parameters(p, vocabulary)
     return p
 end
 
-# The number of training steps, which give a held-out loss of about 1.6 nats
-# per character.
-const TRAINING_STEPS = 1500
+# How each size is trained: the small network to a held-out loss of about 1.6
+# nats per character in five minutes, and the wide one, of which a step takes
+# far longer, for about 20 minutes, which is enough for its speed and its
+# agreement with the CPU to be measured on a network that has learned the text.
+const TRAINING = Dict(
+    GPT => (; steps = 1500, batch = 32, peak = 3.0f-3, file = "transformer_parameters.jls"),
+    WIDE => (; steps = 400, batch = 12, peak = 1.0f-3, file = "transformer_wide_parameters.jls"),
+)
 
 """
-    trained_gpt(; dir = transformer_cache(), data = load_text(; dir))
+    trained_gpt(; model = GPT, dir = transformer_cache(), data = load_text(; dir))
 
-The network trained on `data` as `(; parameters, vocabulary)`: the parameters
-in the layout that the head of this file describes and the characters of the
-tokens. The parameters are read from a file in `dir` if it is there; otherwise
-the network is trained and the file written.
+The network of the size `model` (`GPT` or `WIDE`) trained on `data` as
+`(; parameters, vocabulary)`: the parameters in the layout that the head of
+this file describes and the characters of the tokens. The parameters are read
+from a file in `dir` if it is there; otherwise the network is trained and the
+file written.
 """
-function trained_gpt(; dir = transformer_cache(), data = load_text(; dir))
+function trained_gpt(; model = GPT, dir = transformer_cache(), data = load_text(; dir))
     vocabulary = data.vocabulary
-    path = joinpath(dir, "transformer_parameters.jls")
+    (; steps, batch, peak, file) = TRAINING[model]
+    path = joinpath(dir, file)
     if isfile(path)
         params = deserialize(path)
         try
-            check_parameters(params, length(vocabulary))
+            check_parameters(params, length(vocabulary), model)
         catch err
             err isa ErrorException || rethrow()
             error("$path does not hold the parameters: $(err.msg); delete the file to train again")
         end
         return (; parameters = params, vocabulary)
     end
-    println("training the transformer for ", TRAINING_STEPS, " steps")
-    params = check_parameters(train(data; steps = TRAINING_STEPS), length(vocabulary))
+    println("training the transformer of width ", model.d, " for ", steps, " steps")
+    params = check_parameters(
+        train(data; steps, model, batch, peak, report = max(steps ÷ 6, 1)), length(vocabulary), model,
+    )
     partial = path * ".part"
     serialize(partial, params)
     mv(partial, path; force = true)
@@ -348,18 +368,18 @@ function trained_gpt(; dir = transformer_cache(), data = load_text(; dir))
 end
 
 """
-    generate(p, vocabulary, prompt::String, n)
+    generate(p, vocabulary, prompt::String, n; model = GPT)
 
 `prompt` continued by `n` characters, each the one that the network with the
-parameters `p` gives the highest logit after the last `GPT.context` characters
-of the text so far.
+parameters `p` gives the highest logit after the last `model.context`
+characters of the text so far.
 """
-function generate(p, vocabulary::Vector{Char}, prompt::String, n::Integer)
+function generate(p, vocabulary::Vector{Char}, prompt::String, n::Integer; model = GPT)
     tokens = encode(vocabulary, prompt)
     isempty(tokens) && error("the prompt is empty")
     for _ in 1:n
-        window = @view tokens[max(end - size(p.pos, 2) + 1, 1):end]
-        push!(tokens, argmax(@view logits(p, window)[:, end]))
+        window = @view tokens[max(end - model.context + 1, 1):end]
+        push!(tokens, argmax(@view logits(p, window; model)[:, end]))
     end
     return decode(vocabulary, tokens)
 end

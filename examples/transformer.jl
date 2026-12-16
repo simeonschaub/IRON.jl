@@ -30,6 +30,11 @@
 # the first time, and kept in `IRON_TRANSFORMER_CACHE` (by default under
 # `~/.cache/IRON.jl`).
 #
+# Many texts at once are run by `transformer_batched.jl`, for this network and a
+# wider one (`WIDE`, which takes about 20 minutes to train): there the tokens
+# of all texts are the columns, the cores compute the products with the weights
+# for all of them, and the host the attention.
+#
 # With the weights stored in lower precision (`WEIGHTS`: microfloats of a byte,
 # packed codes, MX blocks), the cores decode them as they multiply; the example
 # measures what each format costs in accuracy on the CPU and, for some, on the
@@ -605,6 +610,8 @@ function time_decode(parameters, tokens, npu, from, to)
     return nothing
 end
 
+include("transformer_batched.jl")
+
 if abspath(PROGRAM_FILE) == @__FILE__
     BLAS.set_num_threads(min(6, Threads.nthreads()))
     data = load_text()
@@ -646,6 +653,19 @@ if abspath(PROGRAM_FILE) == @__FILE__
     println("Float32 on the CPU:   ", repr(generate(parameters, vocabulary, PROMPT, 96)))
     println("CPU as the NPU rounds: ", repr(continued(host, vocabulary, PROMPT, 96)))
     on_npu && println("NPU:                   ", repr(continued(npu, vocabulary, PROMPT, 96)))
+    networks = [("small", GPT, parameters), ("wide", WIDE, trained_gpt(; model = WIDE, data).parameters)]
+    # One design for the launches of both networks.
+    more(design, (_, model, p)) = batch_design(p, model, design)
+    design = on_npu ? foldl(more, networks; init = nothing) : nothing
+    for (name, model, p) in networks
+        @printf(
+            "Many texts at once, the attention on the host; the %s network (width %d, %d blocks, %d heads, texts of %d tokens), held-out loss %.3f nats per character:\n",
+            name, model.d, model.layers, model.heads, model.context, loss(p, data.held_out; every = 64, model),
+        )
+        check_batch(p, model, data.held_out; design)
+        foreach(texts -> time_batch(p, model, data.held_out, texts; design), (1, 8, 32, 64, 128))
+        foreach(texts -> time_batch(p, model, data.held_out, texts; design, whole = 64), (1, 8, 32))
+    end
     println("With weights in lower precision and activations in BFloat16, the same 16 texts:")
     for (name, store) in WEIGHTS
         evaluate("CPU, $name:", Network(parameters, Array, Float32, rounded; store), parameters, data.held_out)

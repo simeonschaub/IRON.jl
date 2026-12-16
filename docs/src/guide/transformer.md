@@ -91,12 +91,23 @@ design was added, and the slowest token took 1.7 ms against a median of
 A token is 20 products. The host needs the keys and values in the middle of
 each block, and a launch takes at most 16 host buffers, so they are 5 launches.
 With a design for each kind of launch every one of them loads another design
-onto the array, which takes 1.6 ms, far longer than the products. The example
+onto the array, which takes about 1.5 ms, far longer than the products. The example
 therefore runs them on one [`IRON.SharedDesign`](@ref) (see
-[One design for many launches](@ref)), whose cores have the code of the six
-kinds of products of the network, 9.9 KiB of the 16 KiB of program memory, and
-need 4096 bytes of stack. `aiecc` takes about 9 s for each of its three
-compiled forms, once; later sessions take them from the on-disk cache.
+[One design for many launches](@ref)), which it makes when the network is
+made, from a dry run of the network:
+
+```julia
+net.design = IRON.SharedDesign(() -> blocks!(net, buckets[16], mask, 1, 1))
+```
+
+A dry run records the products and computes none, so there are no keys and
+values for the host to copy: where `blocks!` would read them it asks
+[`IRON.dry_run`](@ref) and leaves the copy out. One size of text is enough,
+as the design does not depend on the sizes. Its cores have the code of the six
+kinds of products of the network, 9.7 KiB of the 16 KiB of program memory, and
+need 4160 bytes of stack. `aiecc` takes about 10 s for each of its three
+compiled forms, one for each width of tile that a launch can have, once; later
+sessions take them from the on-disk cache.
 
 Time per token, for the tokens 17 to 64 of a text one at a time, and for a
 text of 128 tokens as a whole, with the NPU's clock at 1.74 to 1.81 GHz:
@@ -115,7 +126,8 @@ the copies into the caches and the logits. A launch of one product on this
 design takes 0.06 to 0.08 ms and each further product of a launch about
 0.02 ms, or 0.13 ms for the scores with their softmax. The network is far too
 small for the NPU to be faster than the CPU token by token, where the cost is
-the launches and not the arithmetic. For a text of 128 tokens as a whole the
+the launches and not the arithmetic; see
+[Many texts at once, and a wider network](@ref) for where it is. For a text of 128 tokens as a whole the
 two take about the same time.
 
 In a new session the first token takes about 40 s with the designs in the
@@ -146,6 +158,93 @@ as no two logits are closer than these differences. Of 24 prompts continued
 by 96 characters, the NPU writes the text of the `Float32` network for 16, and
 the CPU with `BFloat16` activations for 15; where a text differs, the two
 highest logits of the `Float32` network are at most 0.05 apart.
+
+## Many texts at once, and a wider network
+
+A launch costs the same whether its products are small or large, so the NPU
+does well where a launch has real work: with a wider network, and with the
+tokens of many texts as the columns of one product. `transformer_batched.jl`,
+which the example includes, runs both: the network above and a wider one
+(width 512, 4 blocks, 8 heads, texts of 256 tokens, 12.7 million parameters,
+trained for 15 minutes to a held-out loss of 2.12 nats per character), each
+for 1 to 128 texts at once.
+
+```julia
+design = batch_design(parameters, WIDE)     # an `IRON.SharedDesign`, from a dry run
+net = Batch(parameters, WIDE, NPUArray, BFloat16, BFloat16; texts = 64, design)
+logits = prefill!(net, tokens)        # tokens: n x 64, logits: vocabulary x n x 64
+logits = decode!(net, next)           # one more token of each text
+```
+
+Three things differ from the network for one text:
+
+- **The attention is computed on the host.** Every text has keys and values
+  of its own, and a matrix product has one left operand for all columns of the
+  right one: the scores of `B` texts would be `B` products of a few columns
+  each, or one product in which every query meets the keys of every text, `B`
+  times the work. The products with the weights are over nine tenths of the
+  arithmetic of a token, `12 d^2` multiplications a block against `2 d` for
+  each key, and those are what the cores compute. The host reads the queries,
+  keys and values of the new tokens, which the cores compute as one product
+  with the three matrices one below the other, and writes what the tokens
+  attend to.
+- **A layer normalization is over each 128 rows of a column**, four parts of a
+  column of the wide network, which is also how that network is trained. A
+  function of whole columns is computed in one tile of a core, and a tile has
+  at most 128 rows (see [`@fuse` and networks](@ref)). As a matrix of 128
+  rows the activations have a column for each part:
+  `layernorm(unit * reshape(x, 128, :))`. For the same reason the cores could
+  not compute a softmax over the 256 keys of a text of the wide network.
+- **A block is two launches**, of 13 host buffers each, with the host's
+  attention between one block's second and the next one's first, so that a
+  step is 5 launches for the small network and 9 for the wide one, all on one
+  shared design: 4 kinds of products, 6.9 KiB of program memory and 4544
+  bytes of stack. `batch_design` makes it from a dry run of a network of one
+  text, and the two networks have the same kinds, so they share its compiled
+  forms.
+
+A step that runs one more token of each text, against the same network in
+`Float32` on the CPU with 6 threads for BLAS, the GELU and the attention. The
+NPU's clock was between 1.5 and 1.75 GHz. The machine does other work, and
+from run to run the times of either side vary by a few tenths:
+
+| network | texts | CPU, tokens/s | NPU, tokens/s | NPU over CPU | NPU, a step | in launches | attention | other host work |
+|:--|--:|--:|--:|--:|--:|--:|--:|--:|
+| wide  | 1   | 355   | 351   | 0.99 | 2.9 ms  | 2.2 ms | 0.1 ms | 0.6 ms |
+| wide  | 8   | 2190  | 3010  | 1.37 | 2.7 ms  | 2.1 ms | 0.2 ms | 0.4 ms |
+| wide  | 32  | 4190  | 7790  | 1.86 | 4.1 ms  | 3.0 ms | 0.7 ms | 0.5 ms |
+| wide  | 64  | 5320  | 10110 | 1.90 | 6.3 ms  | 4.7 ms | 0.9 ms | 0.8 ms |
+| wide  | 128 | 5140  | 11420 | 2.22 | 11.2 ms | 8.4 ms | 1.8 ms | 1.0 ms |
+| small | 1   | 11600 | 1090  | 0.09 | 0.9 ms  | 0.7 ms | 0.03 ms | 0.2 ms |
+| small | 8   | 40600 | 6970  | 0.17 | 1.2 ms  | 0.8 ms | 0.05 ms | 0.3 ms |
+| small | 32  | 35200 | 26500 | 0.75 | 1.2 ms  | 0.9 ms | 0.1 ms | 0.2 ms |
+| small | 64  | 59200 | 47900 | 0.81 | 1.3 ms  | 1.0 ms | 0.1 ms | 0.2 ms |
+| small | 128 | 58200 | 60900 | 1.05 | 2.1 ms  | 1.5 ms | 0.3 ms | 0.3 ms |
+
+The wide network takes the NPU as long as the CPU for a single text, and
+less from a few texts on, twice less at 64 to 128: its weights are 50 MB,
+which the CPU reads once for every step, and a step on the NPU costs about the
+same for 16 columns as for one. The small network only gets even at about 128
+texts: a step's launches have a fixed cost of about 0.7 ms, in which the CPU
+computes 32 tokens.
+
+64 tokens of each text as a whole:
+
+| network | texts | CPU, tokens/s | NPU, tokens/s | NPU over CPU |
+|:--|--:|--:|--:|--:|
+| wide  | 1  | 4250  | 7000  | 1.65 |
+| wide  | 8  | 6100  | 12210 | 2.00 |
+| wide  | 32 | 7060  | 13570 | 1.92 |
+| small | 1  | 55400 | 35000 | 0.63 |
+| small | 8  | 99300 | 68900 | 0.69 |
+| small | 32 | 81000 | 88600 | 1.09 |
+
+The logits of 8 texts, 16 tokens of each as a whole and 16 more one at a
+time, against the `Float32` network on the CPU: for the wide network the
+largest difference is 0.019 and the most likely character the same for 256 of
+256 tokens (the network is less sure of itself after its short training, and
+its logits are smaller), and for the small one 0.071 and 253 of 256, where the
+CPU with activations rounded to `BFloat16` has 254.
 
 ## Weights in lower precision
 
