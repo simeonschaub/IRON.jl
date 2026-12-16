@@ -214,10 +214,18 @@ and convolutions as IR" in `test/fuse.jl` do.
 | on disk, `IRON/instructions` | content hash of `mlir_aie_jll`, the checkpoint, the text of the runtime sequence | instructions | never |
 
 All but the last three live for the session. `PLANS_LOCK` guards the schedules,
-plans and designs, and is held while a plan is made, so a launch
-is compiled once however many tasks ask for it. The world ages have a lock of
-their own, `FUSED_WORLDS_LOCK`: a statement looks up the one of its function
-when it is queued, in whatever task queues it.
+plans and designs: it is held while one of them is looked up or stored, and
+while a schedule is worked out. It is not held while a plan or a design is
+made, which can take `aiecc` a whole build. [`once!`](@ref) gives every key
+that is being made a lock of its own, so tasks that ask for the same plan or
+design wait for the one that makes it, and it is built once, while launches
+that have their plans, and builds of other designs, go on. A launch takes no
+lock at all for a plan it already has. Of a build, only the kernel compiler
+runs for one task at a time (`generate_mlir` and `generate_sequence`, under
+`GENERATE_LOCK`); the programs are made, the on-disk cache is looked up and
+`aiecc` runs for each task at the same time. The world ages
+have a lock of their own, `FUSED_WORLDS_LOCK`: a statement looks up the one of
+its function when it is queued, in whatever task queues it.
 
 Three points follow from the keys.
 

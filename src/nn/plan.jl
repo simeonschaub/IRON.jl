@@ -260,15 +260,15 @@ The design of launches of the kind of `convolutions`, laid out as `layout`, whos
 session, or taken from the on-disk cache. The kind is what the cores are compiled
 for: the sizes of an image and of the kernels, the functions with the code they
 have now, the element type of the results, the images a core takes at a time,
-and the number of buffers. The size of the batch is not part of it. Called with
-`PLANS_LOCK` held.
+and the number of buffers. The size of the batch is not part of it. Tasks that
+ask for the same kind while it is built wait for it (see [`once!`](@ref)).
 """
 function conv_design(convolutions::AbstractVector{StageInfo}, layout::ConvLayout, canonical::Program)
     kind = (
         layout.kernels, layout.X, layout.Y, layout.columns, length(canonical.argtypes),
         [fused_world(c.fused) for c in convolutions],
     )
-    return get!(CONV_DESIGNS, kind) do
+    return once!(CONV_DESIGNS, kind) do
         workdir = mktempdir()
         try
             compile(canonical; workdir, checkpoint = true)

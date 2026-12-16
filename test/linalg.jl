@@ -881,9 +881,90 @@ overlaid_activation(x) = overlaid_helper(x) - x
     end
     @test seen[] == 800
     @test IRON.pending() === nothing
-    # One launch at a time, and a plan's buffers for one call at a time.
-    @test IRON.DEVICE_LOCK isa ReentrantLock
-    @test fieldtype(IRON.MatMulPlan, :lock) === ReentrantLock
+end
+
+@testset "plans and designs made by several tasks" begin
+    # Tasks that ask for the same entry while it is made get the one that is
+    # made, once; a task that asks for another does not wait for it; and what
+    # is found there takes no making.
+    table, made = Dict{Any, Any}(), Threads.Atomic{Int}(0)
+    started, release = Channel{Nothing}(1), Channel{Nothing}(1)
+    function slow()
+        Threads.atomic_add!(made, 1)
+        put!(started, nothing)
+        take!(release)
+        return :slow
+    end
+    # A task that is to finish without waiting for what the test holds back:
+    # one that waits anyway fails its test here and does not hang the tests.
+    finishes(task) = timedwait(() -> istaskdone(task), 60) === :ok
+    builders = [Threads.@spawn IRON.once!(slow, table, :design) for _ in 1:4]
+    take!(started)
+    @test !any(istaskdone, builders)
+    # `PLANS_LOCK` is free while the design is built.
+    another = Threads.@spawn IRON.once!(() -> :other, table, :another)
+    @test finishes(another) && fetch(another) === :other
+    @test trylock(IRON.PLANS_LOCK)
+    unlock(IRON.PLANS_LOCK)
+    put!(release, nothing)
+    @test all(finishes, builders) && all(t -> fetch(t) === :slow, builders)
+    @test made[] == 1
+    @test table == Dict(:design => :slow, :another => :other)
+    @test IRON.once!(() -> error("made again"), table, :design) === :slow
+    @test isempty(IRON.MAKING)
+    # What is not kept is made again, and an error leaves nothing behind.
+    @test IRON.once!(() -> nothing, table, :none; keep = !isnothing) === nothing
+    @test !haskey(table, :none)
+    @test_throws "no design" IRON.once!(() -> error("no design"), table, :failed)
+    @test IRON.once!(() -> :now, table, :failed) === :now
+    @test isempty(IRON.MAKING)
+    # After a build that fails, the task that waited for it and one that asks
+    # only then make the entry one after the other, and the second finds it.
+    building, most, builds = Threads.Atomic{Int}(0), Threads.Atomic{Int}(0), Threads.Atomic{Int}(0)
+    failing, fail, retrying, retry = (Channel{Nothing}(1) for _ in 1:4)
+    function build(start, go, result)
+        Threads.atomic_add!(builds, 1)
+        Threads.atomic_max!(most, Threads.atomic_add!(building, 1) + 1)
+        put!(start, nothing)
+        take!(go)
+        Threads.atomic_sub!(building, 1)
+        result === nothing && error("the build failed")
+        return result
+    end
+    failed = Threads.@spawn IRON.once!(() -> build(failing, fail, nothing), table, :again)
+    take!(failing)
+    waiting = Threads.@spawn IRON.once!(() -> build(retrying, retry, :second), table, :again)
+    @test timedwait(() -> IRON.MAKING[(objectid(table), :again)].tasks == 2, 60) === :ok
+    put!(fail, nothing)
+    @test finishes(failed) && failed.result isa ErrorException
+    # The waiting task builds now, while a third asks.
+    @test timedwait(() -> isready(retrying), 60) === :ok
+    take!(retrying)
+    late = Threads.@spawn IRON.once!(() -> build(retrying, retry, :third), table, :again)
+    @test timedwait(() -> IRON.MAKING[(objectid(table), :again)].tasks == 2, 60) === :ok
+    @test !istaskdone(late) && builds[] == 2
+    put!(retry, nothing)
+    @test finishes(waiting) && fetch(waiting) === :second
+    @test finishes(late) && fetch(late) === :second
+    @test builds[] == 2 && most[] == 1 && table[:again] === :second
+    @test isempty(IRON.MAKING)
+
+    # A launch that has its plan takes it without `PLANS_LOCK`, which another
+    # task may hold.
+    W, x, y = host_array(BFloat16, 64, 64), host_array(BFloat16, 64, 64), host_array(Float32, 64, 64)
+    launch = only(last(IRON.schedule([statement(nothing, y, W, x, NPUArray[])])))
+    launch.plan[] = :planned
+    held, done = Channel{Nothing}(1), Channel{Nothing}(1)
+    holder = Threads.@spawn @lock IRON.PLANS_LOCK (put!(held, nothing); take!(done))
+    take!(held)
+    planning = Threads.@spawn IRON.plan!(launch)
+    @test finishes(planning) && fetch(planning) === :planned
+    put!(done, nothing)
+    wait(holder)
+    @test isassigned(launch.plan) && launch.plan[] === :planned
+    @test !isassigned(IRON.PlanSlot())
+    @test_throws UndefRefError IRON.PlanSlot()[]
+    empty!(IRON.SCHEDULES)
 end
 
 @testset "fused products of Int8" begin

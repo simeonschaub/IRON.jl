@@ -716,7 +716,7 @@ These two steps need the toolchain and no NPU. The first builds the design if
 the on-disk cache does not have it, which takes `aiecc` about 15 seconds here:
 
 ```julia-repl
-julia> shared = @lock IRON.PLANS_LOCK IRON.generic_design(layout; cols, header);
+julia> shared = IRON.generic_design(layout; cols, header);
 
 julia> length(shared.compiled.xclbin), length(shared.compiled.insts)
 (351672, 824)

@@ -427,6 +427,22 @@ if npu_present()
             IRON.empty_plans!()
         end
 
+        @testset "tasks that need the same new design" begin
+            # Each of them plans the launch and runs it: there is one plan in
+            # the end, and the launches run one after another. That a build is
+            # made once while tasks wait for it is tested on the host, where
+            # it can be held back ("plans and designs made by several tasks").
+            IRON.empty_plans!()
+            A, B = ints(96, 128), ints(128, 48)
+            a, b = NPUArray(A), NPUArray(B)
+            products = quiet() do
+                map(fetch, [Threads.@spawn Array(a * b) for _ in 1:4])
+            end
+            @test all(==(exact(A) * exact(B)), products)
+            @test length(matmul_plans()) == 1
+            IRON.empty_plans!()
+        end
+
         @testset "convolutions of batches of any size" begin
             lenet(x, w1, b1, w2, b2) = @fuse begin
                 h = BFloat16.(maxpool(relu.(conv(x, w1) .+ b1), (2, 2)))

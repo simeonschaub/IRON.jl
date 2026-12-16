@@ -740,7 +740,8 @@ The shape-generic design of launches of the kind that is laid out as `layout`
 buffers: compiled the first time it is asked for in a session, or taken from the
 on-disk cache, which holds one design for every kind whatever the sizes (see
 [`GenericLayout`](@ref)). `compiling(build)` calls `build(workdir)`, which runs
-`aiecc` in `workdir`. Called with `PLANS_LOCK` held.
+`aiecc` in `workdir`. Tasks that ask for the same kind while it is built wait
+for it (see [`once!`](@ref)).
 
 `nothing` if the code of a core does not fit its program memory (a
 [`ProgramOverflow`](@ref)), which only the build tells: a shape-generic core is
@@ -753,7 +754,7 @@ session. A message at the debug level says so, once a session for each kind.
 function generic_design(
         layout::MatMulLayout; cols::Integer, header::Integer, compiling = build -> build(mktempdir()),
     )
-    return get!(GENERIC_DESIGNS, generic_kind(layout; cols, header)) do
+    return once!(GENERIC_DESIGNS, generic_kind(layout; cols, header)) do
         program = generic_program(layout; cols, header, canonical = true)
         try
             compiled = compiling(workdir -> compile(program; workdir, checkpoint = true))
@@ -819,7 +820,7 @@ function precompile_classes(sizes = nothing)
             a = 1, b = 2, c = 3,
         )
         layout = MatMulLayout(m, k, n, GENERIC_ROWS, [stage], T, T)
-        @lock PLANS_LOCK generic_design(layout; cols, header = 4)
+        generic_design(layout; cols, header = 4)
     end
     return length(classes)
 end

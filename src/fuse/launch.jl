@@ -506,6 +506,27 @@ function shares_launch(ir::RegionIR.IR, members::Vector{RegionIR.Op}, buffers::U
 end
 
 """
+    PlanSlot
+
+Where a [`Launch`](@ref) keeps its plan, once it has one: `slot[]` is the plan,
+`isassigned(slot)` whether there is one, and `slot[] = plan` assigns it. The
+tasks that run the launch read it without a lock while another may assign it,
+so it is an atomic field.
+"""
+mutable struct PlanSlot
+    @atomic plan::Any
+    PlanSlot() = new(nothing)
+end
+
+Base.isassigned(slot::PlanSlot) = (@atomic :acquire slot.plan) !== nothing
+function Base.getindex(slot::PlanSlot)
+    plan = @atomic :acquire slot.plan
+    plan === nothing && throw(UndefRefError())
+    return plan
+end
+Base.setindex!(slot::PlanSlot, plan) = @atomic :release slot.plan = plan
+
+"""
     Launch
 
 One launch of the schedule of a run: the `statements` of the run it computes,
@@ -521,7 +542,7 @@ struct Launch
     arrays::Vector{Int}
     numbers::Vector{Int}
     cols::Int
-    plan::Base.RefValue{Any}
+    plan::PlanSlot
 end
 
 """
@@ -539,7 +560,7 @@ the launch on the narrower design saves.
 design_class(::Val, stages::Vector{StageInfo}) = nothing
 
 # The columns of cores each of the launches of `stages` is planned on (see
-# `design_class`). Called with `PLANS_LOCK` held.
+# `design_class`).
 function shared_columns(stages::Vector{Vector{StageInfo}})
     classes = [design_class(Val(first(s).producer), s) for s in stages]
     return map(classes) do class
@@ -549,12 +570,61 @@ function shared_columns(stages::Vector{Vector{StageInfo}})
 end
 
 # The launches of every kind of run met so far, and the plans of their launches
-# by the kinds of their stages. `PLANS_LOCK` is held while either is looked up
-# and, the first time, made, so that a launch is compiled once however many
-# tasks ask for it. `GENERIC_DESIGNS` and `CONV_DESIGNS` are guarded by it too.
+# by the kinds of their stages. `PLANS_LOCK` is held while one of them, or
+# `GENERIC_DESIGNS` or `CONV_DESIGNS`, is looked at or changed, and while a
+# schedule is worked out, which takes no build. It is not held while a plan or
+# a design is made (see `once!`).
 const SCHEDULES = Dict{Any, Vector{Launch}}()
 const PLANS = Dict{Any, Any}()
 const PLANS_LOCK = ReentrantLock()
+
+# The lock that the task making an entry holds, and how many tasks make or
+# wait for it.
+mutable struct Making
+    const lock::ReentrantLock
+    tasks::Int
+end
+
+# What is being made for `PLANS`, `GENERIC_DESIGNS` and `CONV_DESIGNS`, by table
+# and key. An entry is there for as long as a task makes or waits for it.
+const MAKING = Dict{Any, Making}()
+
+"""
+    once!(make, table, key; keep = Returns(true))
+
+The entry of `table` (`PLANS`, `GENERIC_DESIGNS` or `CONV_DESIGNS`) for `key`,
+which `make()` makes if there is none and which is then stored if `keep` says so
+of it.
+
+Making a plan or a design can take `aiecc` a whole build, so `PLANS_LOCK` is
+held only to look at the table and to store into it. Tasks that ask for the
+same key while it is made wait for the one making it and get its entry, so a
+design is built once; tasks that ask for anything else, or run launches that
+have their plans, do not wait. If `make` throws, or what it makes is not kept,
+the tasks that wait, and those that ask before the last of them is done, try one
+after another: no two tasks make the entry of a key at the same time.
+"""
+function once!(make, table::AbstractDict, key; keep = Returns(true))
+    mine = (objectid(table), key)
+    making = @lock PLANS_LOCK begin
+        found = get(table, key, missing)
+        found === missing || return found
+        making = get!(() -> Making(ReentrantLock(), 0), MAKING, mine)
+        making.tasks += 1
+        making
+    end
+    try
+        return @lock making.lock begin
+            found = @lock PLANS_LOCK get(table, key, missing)
+            found === missing || return found
+            value = make()
+            keep(value) && @lock PLANS_LOCK (table[key] = value)
+            value
+        end
+    finally
+        @lock PLANS_LOCK ((making.tasks -= 1) == 0 && delete!(MAKING, mine))
+    end
+end
 
 """
     run_ir(statements) -> (ir, launches)
@@ -618,7 +688,7 @@ function launches_of(statements::Vector{Statement})
     return map(members, localized, cols) do group, parts, cols
         first = done + 1
         done += length(group)
-        Launch(first:done, parts..., cols, Ref{Any}())
+        Launch(first:done, parts..., cols, PlanSlot())
     end
 end
 
@@ -626,21 +696,19 @@ end
 # asked for in a session. `nothing` if making it showed that the stages cannot
 # share a launch after all (see `make_plan`): what `fits_launch` says of them
 # has changed, so the schedules are forgotten, and the run is scheduled again.
+#
+# A launch that has its plan takes no lock for it: the plan is assigned once.
 function plan!(launch::Launch)
-    return lock(PLANS_LOCK) do
-        isassigned(launch.plan) && return launch.plan[]
-        key = (SHAPE_GENERIC[], Any[stage_kind(s) for s in launch.stages], launch.cols)
-        plan = get(PLANS, key, nothing)
-        if plan === nothing
-            plan = make_plan(Val(first(launch.stages).producer), launch.stages; launch.cols)
-            if plan === nothing
-                empty!(SCHEDULES)
-                return nothing
-            end
-            PLANS[key] = plan
-        end
-        launch.plan[] = plan
+    isassigned(launch.plan) && return launch.plan[]
+    key = (SHAPE_GENERIC[], Any[stage_kind(s) for s in launch.stages], launch.cols)
+    plan = once!(PLANS, key; keep = !isnothing) do
+        make_plan(Val(first(launch.stages).producer), launch.stages; launch.cols)
     end
+    if plan === nothing
+        @lock PLANS_LOCK empty!(SCHEDULES)
+        return nothing
+    end
+    return launch.plan[] = plan
 end
 
 # Fail if one of `stages` reads one of the `arrays` of their launch without

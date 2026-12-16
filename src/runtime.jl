@@ -189,6 +189,11 @@ function unpack_design(bytes::Vector{UInt8})
     return bytes[9:(8 + n)], collect(reinterpret(UInt32, insts))
 end
 
+# Held while a design or a runtime sequence is turned into MLIR by `compile`
+# and `instructions`: tasks build their designs at the same time (see `once!`),
+# `aiecc` running for each, but the kernel compiler works for one at a time.
+const GENERATE_LOCK = ReentrantLock()
+
 """
     ProgramOverflow <: Exception
 
@@ -274,7 +279,7 @@ function compile(
         checkpoint::Bool = false,
     )
     isdir(workdir) || mkpath(workdir)
-    mlir = generate_mlir(p)
+    mlir = @lock GENERATE_LOCK generate_mlir(p)
     mlir_file = path === nothing ? joinpath(workdir, "aie.mlir") : String(path)
     write(mlir_file, mlir)
     xclbin_file = joinpath(workdir, "design.xclbin")
@@ -394,7 +399,7 @@ function instructions(
             \"$(f.name)\", which the host does not $(t.endpoint.port === Produce ? "fill" : "drain") in the design"
         )
     end
-    sequence = generate_sequence(p)
+    sequence = @lock GENERATE_LOCK generate_sequence(p)
     build() = reinterpret(UInt8, aiecc_instructions(c.checkpoint, sequence; workdir))
     toolchain = artifact_identity(mlir_aie_jll.artifact_dir)
     bytes = if cache && toolchain !== nothing
