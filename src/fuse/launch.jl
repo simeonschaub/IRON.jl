@@ -688,10 +688,11 @@ function run_statements!(statements::Vector{Statement})
                 done = ran + last(launch.statements)
             end
         end
-    catch
+    catch err
+        why = Base.first(split(sprint(showerror, err), '\n'))
         for s in statements[(done + 1):end]
             s.dest.undefined = "the $(producer_name(s.producer)) that was to store into it \
-                did not complete, as its launch, or one before it, failed"
+                did not complete, as the run of statements it is in failed with: $why"
         end
         rethrow()
     end
@@ -745,18 +746,53 @@ end
 Call `f(args...)` with the matrix products it computes collected into as few
 launches as possible; this is what [`@fuse`](@ref) wraps its expression in. The
 products have run when `fusing` returns.
+
+If `f` throws, the products and convolutions it had collected and that have
+not run are not run: their destinations are left without defined contents, as
+those of a launch that fails are (see [`NPUArray`](@ref)), and the error is
+rethrown. That holds for an `@fuse` inside another as well, whose products are
+collected with the outer one's: what the inner expression had collected when
+it threw is not run, whether or not the outer one catches the error, and what
+the outer one had collected before stays queued.
 """
 function fusing(f, args...)
-    pending() === nothing || return f(args...)
+    outer = pending()
+    if outer !== nothing
+        # Statements are added at the end of the queue, and a flush takes all
+        # of them: what the outer expression had queued is still there if its
+        # last statement is where it was.
+        before = length(outer)
+        last = before > 0 ? outer[before] : nothing
+        return try
+            f(args...)
+        catch
+            kept = (before > 0 && length(outer) >= before && outer[before] === last) ? before : 0
+            abandon!(splice!(outer, (kept + 1):length(outer)))
+            rethrow()
+        end
+    end
     storage = task_local_storage()
-    storage[PENDING_KEY] = Statement[]
+    queue = storage[PENDING_KEY] = Statement[]
     try
         result = f(args...)
         flush!()
         return result
+    catch
+        abandon!(queue)
+        rethrow()
     finally
         delete!(storage, PENDING_KEY)
     end
+end
+
+# Mark what `statements` were to store as without defined contents: the
+# `@fuse` expression that queued them threw an error before they ran.
+function abandon!(statements::Vector{Statement})
+    for s in statements
+        s.dest.undefined = "the $(producer_name(s.producer)) that was to store into it \
+            was not run, as the `@fuse` expression it is in threw an error first"
+    end
+    return nothing
 end
 
 """

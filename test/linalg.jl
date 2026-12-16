@@ -1696,6 +1696,74 @@ end
     @test IRON.stage_kind(stage((1, 2, 3); buffers = (1, 2, 1))) == IRON.stage_kind(stage((1, 2, 3)))
 end
 
+@testset "an error in a @fuse expression" begin
+    # What the expression had queued does not run, and its destinations have
+    # no defined contents; those of expressions that completed are untouched.
+    W, x = host_array(BFloat16, 64, 64), host_array(BFloat16, 64, 64)
+    y, z, other = host_array(Float32, 64, 64), host_array(Float32, 64, 64), host_array(Float32, 64, 64)
+    queued_before = Ref(0)
+    @test_throws "thrown by the user" IRON.fusing() do
+        mul!(y, W, x)
+        mul!(z, W, x)
+        queued_before[] = length(IRON.pending())
+        error("thrown by the user")
+    end
+    @test queued_before[] == 2
+    @test IRON.pending() === nothing
+    for c in (y, z)
+        @test occursin("threw an error first", c.undefined)
+        @test_throws "no defined contents" Array(c)
+    end
+    @test other.undefined === nothing
+    fill!(y, 0)
+    @test Array(y) == zeros(Float32, 64, 64)
+    # An expression inside another collects with it. What the inner one had
+    # collected when it threw is not run, though the outer one catches the
+    # error; what the outer one collected before and after is.
+    a, b, c, d = (host_array(Float32, 64, 64) for _ in 1:4)
+    left = IRON.fusing() do
+        mul!(a, W, x)
+        @test_throws "thrown inside" IRON.fusing() do
+            mul!(b, W, x)
+            mul!(c, W, x)
+            error("thrown inside")
+        end
+        mul!(d, W, x)
+        left = [s.dest for s in IRON.pending()]
+        empty!(IRON.pending())
+        left
+    end
+    @test length(left) == 2 && left[1] === a && left[2] === d
+    @test a.undefined === d.undefined === nothing
+    @test occursin("threw an error first", b.undefined) && occursin("threw an error first", c.undefined)
+    # With nothing collected before, and when the queue was flushed inside.
+    alone = IRON.fusing() do
+        @test_throws "thrown inside" IRON.fusing(() -> (mul!(b, W, x); error("thrown inside")))
+        length(IRON.pending())
+    end
+    @test alone == 0 && occursin("threw an error first", b.undefined)
+    flushed = IRON.fusing() do
+        mul!(a, W, x)
+        @test_throws "thrown inside" IRON.fusing() do
+            empty!(IRON.pending())      # what a flush leaves
+            mul!(c, W, x)
+            error("thrown inside")
+        end
+        length(IRON.pending())
+    end
+    @test flushed == 0 && occursin("threw an error first", c.undefined)
+    # A run that cannot be laid out stores nothing, and what it was to store
+    # says why: no launch of it failed.
+    e, f = host_array(Float32, 64, 64), host_array(Float32, 50, 50)
+    Q = host_array(BFloat16, 50, 50)
+    @test_throws "needs padding" IRON.fusing() do
+        mul!(e, W, x)
+        mul!(f, Q, Q)
+    end
+    @test occursin("the run of statements it is in failed with: IRON: ", e.undefined)
+    @test occursin("needs padding", e.undefined) && !occursin("one before it", e.undefined)
+end
+
 @testset "statements queued by several tasks" begin
     # Tasks that queue statements at the same time look up the world ages of
     # their functions together: each function is looked at once, and all of

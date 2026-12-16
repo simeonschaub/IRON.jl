@@ -31,9 +31,13 @@ the device and back to keep the host mapping coherent -- so wrap any deliberate
 scalar access in `@allowscalar` (re-exported from GPUArraysCore).
 
 An array that a matrix product was to store into, in a launch that failed or
-was not run because one before it failed, has no defined contents: reading it,
-or running a design on it, is an error until all of it is stored into again
-(with `fill!`, `copyto!` from an `Array`, or as the destination of a product).
+was not run because the run of statements it was in failed, has no defined
+contents: reading it, or running a design on it, is an error until all of it is
+stored into again (with `fill!`, `copyto!` from an `Array`, or as the
+destination of a product).
+That is so of the buffer: an array and its `reshape`s have defined contents
+together, whichever of them a launch was to store into and whenever the
+`reshape` was made.
 """
 mutable struct NPUArray{T, N} <: AbstractGPUArray{T, N}
     bo::Union{XRT.XRTWrap.BO, Nothing}  # XRT buffer object (owned; freed with the array by the GC)
