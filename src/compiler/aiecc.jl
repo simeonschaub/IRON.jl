@@ -224,6 +224,44 @@ function read_checkpoint(dir::AbstractString, insts::AbstractString)
 end
 
 """
+    relocate_manifest(manifest; artifacts) -> String
+
+`manifest`, the text of a checkpoint's `manifest.json`, with the toolchain where
+it is now. `aiecc` records the command line of the build in the manifest and
+resumes with it, and that names `aiecc` itself and `--peano` by their absolute
+paths as they were where the design was built. A checkpoint is kept on disk with
+its design (see [`compile`](@ref)), and the depot may since have been moved, or
+the cache copied to another machine. An artifact is the same wherever it is, and
+its directory is named by its content hash, so every path into a directory of
+that name is replaced by the path into the artifact of that hash among
+`artifacts`, the toolchain's as they are installed now: up to the first
+directory of the path that has the hash of one of them for its name. Other
+paths, a toolchain that is not an artifact for one, stay as they are.
+"""
+function relocate_manifest(
+        manifest::AbstractString;
+        artifacts = (mlir_aie_jll.artifact_dir, AIE_LLVM_Toolchain_jll.artifact_dir, xrt_jll.artifact_dir),
+    )
+    here = Dict{String, String}()
+    for dir in artifacts
+        hash = artifact_identity(dir)
+        hash === nothing || (here[hash] = rstrip(dir, '/'))
+    end
+    # Paths are JSON strings; one that needs escaping is left to fail as it is.
+    # A path ends at a quote, and starts after one, a `=` or a `:` of a list.
+    return replace(
+        manifest, r"/[^\"=:]*" => function (path)
+            parts = split(path, '/')
+            at = findfirst(part -> haskey(here, part), parts)
+            at === nothing && return path
+            dir = here[parts[at]]
+            occursin(r"[\"\\]", dir) && return path
+            return join([dir; parts[(at + 1):end]], '/')
+        end,
+    )
+end
+
+"""
     splice_sequence(design, sequence) -> String
 
 `design`, the MLIR text of a placed design, with its runtime sequence replaced by
@@ -284,7 +322,8 @@ sequence it was compiled with.
 This is `aiecc --resume` on the checkpoint as `aiecc` saved it, in which the
 placed design has its sequence replaced: an intermediate result that is changed
 before the build goes on, which is what a checkpoint is for. The build goes on
-with the command line of the one that was cut, so with its flags and toolchain.
+with the command line of the one that was cut, so with its flags and toolchain,
+where the toolchain is now ([`relocate_manifest`](@ref)).
 """
 function aiecc_instructions(
         checkpoint::Checkpoint, sequence::AbstractString;
@@ -295,7 +334,7 @@ function aiecc_instructions(
     dir = joinpath(workdir, "resumed")
     rm(dir; force = true, recursive = true)
     mkpath(joinpath(dir, "checkpoint", CHECKPOINT_IR))
-    write(joinpath(dir, "checkpoint", CHECKPOINT_MANIFEST), checkpoint.manifest)
+    write(joinpath(dir, "checkpoint", CHECKPOINT_MANIFEST), relocate_manifest(checkpoint.manifest))
     write(
         joinpath(dir, "checkpoint", CHECKPOINT_IR, CHECKPOINT_IR),
         splice_sequence(checkpoint.design, sequence),

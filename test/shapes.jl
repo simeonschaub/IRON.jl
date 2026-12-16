@@ -180,6 +180,41 @@ end
         @test kept.insts == "insts.bin"
         @test !occursin(r"--tmpdir=/|--checkpoint|--cut", kept.manifest)
         quiet(f) = redirect_stdio(f; stdout = devnull, stderr = devnull)
+        # The manifest names the toolchain where it was when the design was
+        # built. A checkpoint from a depot that has moved is resumed with the
+        # toolchain where it is now; paths that are no artifact's stay.
+        tools = (IRON.mlir_aie_jll.artifact_dir, IRON.AIE_LLVM_Toolchain_jll.artifact_dir)
+        if all(dir -> IRON.artifact_identity(dir) !== nothing, tools)
+            @test all(dir -> occursin(dir, kept.manifest), tools)
+            moved = replace(kept.manifest, (dirname(dir) => "/depot/of/another/machine/artifacts" for dir in tools)...)
+            @test moved != kept.manifest
+            @test IRON.relocate_manifest(moved) == kept.manifest
+            elsewhere = IRON.Checkpoint(moved, kept.design, kept.insts)
+            @test quiet(() -> IRON.aiecc_instructions(elsewhere, IRON.generate_sequence(p))) == compiled.insts
+        end
+        @test IRON.relocate_manifest(kept.manifest) == kept.manifest
+        other = "\"--peano=/opt/llvm-aie\", \"/opt/$("0"^40)/bin/aiecc\""
+        @test IRON.relocate_manifest(other) == other
+        @test IRON.relocate_manifest("\"/old/$("1"^40)/bin/aiecc\", \"--peano=/old/$("2"^40)\""; artifacts = ("/new/a/$("1"^40)", "/new/b/$("2"^40)/")) ==
+            "\"/new/a/$("1"^40)/bin/aiecc\", \"--peano=/new/b/$("2"^40)\""
+        # The artifact is the first directory of a path with the hash of one for
+        # its name, whatever is named like a hash inside of it or before it, and
+        # every path of a list is one.
+        one, two, no = "1"^40, "2"^40, "f"^40
+        relocated(text) = IRON.relocate_manifest(text; artifacts = ("/new/a/$one", "/new/b/$two"))
+        @test relocated("\"/old/$one/share/$no/x\"") == "\"/new/a/$one/share/$no/x\""
+        @test relocated("\"/old/$no/artifacts/$one/bin/aiecc\"") == "\"/new/a/$one/bin/aiecc\""
+        @test relocated("\"--path=/old/$one/bin:/usr/bin:/old/$two/bin\"") ==
+            "\"--path=/new/a/$one/bin:/usr/bin:/new/b/$two/bin\""
+        @test relocated("\"/old/$no/bin\"") == "\"/old/$no/bin\""
+        # A build without a directory of its own leaves none behind.
+        mktempdir() do dir
+            withenv("TMPDIR" => dir) do
+                quiet(() -> IRON.instructions(compiled, p; cache = false))
+                quiet(() -> IRON.compile(p; cache = false))
+            end
+            @test isempty(readdir(dir))
+        end
         same = quiet(() -> IRON.instructions(compiled, p; cache = false))
         @test same.insts == compiled.insts
         larger = add_one_words_program(4096)
