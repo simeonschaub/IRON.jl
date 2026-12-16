@@ -156,44 +156,18 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vsrs), 
     (from <: Signed && to <: Signed) || error(
         "IRON: `vsrs` narrows signed integers, not $from to $to"
     )
-    narrows = CORE_NARROWS[]
-    narrows === nothing || (narrows[] = true)
+    # `saturate` marks an SRS that is only right if it saturates, and `aiecc`
+    # turns saturation on in a core that has one. It also sets the rounding of
+    # every core with an SRS to nearest with halves upwards.
     return push_result!(
         block,
         create_op(
             "aievec.srs", loc(kc.ctx);
             operands = IR.Value[lookup!(kc, block, ops[2]), lookup!(kc, block, ops[3])],
             results = IR.Type[mlir_type(kc.ctx, T)],
+            attributes = [IR.NamedAttribute("saturate", IR.Attribute(API.mlirUnitAttrGet(kc.ctx)))],
         ),
     )
-end
-
-# Whether the core being compiled narrows integers with `vsrs`, which the lowering
-# of `vsrs` sets while `emit_core_body!` compiles a core; `nothing` outside it.
-const CORE_NARROWS = Base.ScopedValues.ScopedValue{Union{Nothing, Base.RefValue{Bool}}}(nothing)
-
-# The intrinsic of the core compiler that writes a control register of the core.
-# Called by this name, it is the instruction itself.
-const SET_CONTROL_REGISTER = "llvm.aie2p.set.ctrl.reg"
-
-# The control registers of an AIE2P core that a `vsrs` depends on, and the values
-# that make it what `vsrs` is: saturating (`aiecc` 1.5.0 writes its saturation
-# setting to register 9, which is not this one), and rounding to nearest with
-# halves upwards, mode 9 (`positive_inf`), which is also what `aiecc` 1.5.0 sets
-# for a core with an `aievec.srs`.
-const NARROWING_REGISTERS = (
-    Int32(0) => Int32(1),   # crSat: saturate
-    Int32(1) => Int32(9),   # crRnd: to nearest, halves upwards
-)
-
-# Append to `block`, the body of a core, the writes of `NARROWING_REGISTERS`.
-function set_narrowing!(ctx::IR.Context, block::IR.Block)
-    i32 = IR.Type(Int32; context = ctx)
-    constant(x) = push_result!(block, arith.constant(; value = IR.Attribute(x, i32), location = loc(ctx)))
-    for (register, value) in NARROWING_REGISTERS
-        external_call!(ctx, block, SET_CONTROL_REGISTER, IR.Value[constant(register), constant(value)], nothing)
-    end
-    return nothing
 end
 
 # A reduction of a vector's lanes to a scalar is a `vector.reduction`. The vector
@@ -239,6 +213,7 @@ for (f, float_op, int_op, unsigned_op) in (
             "IRON: `max` and `min` do not compile for $R: 8-bit lanes compare \
             as signed only"
         )
+        $(f in (:vmax, :vmin)) && check_unsigned_order("`max` and `min` do", R)
         (T <: Integer && $(f === :vdiv)) && error(
             "IRON: `/` does not compile for $R: the vector unit has no \
             integer division"
@@ -246,26 +221,9 @@ for (f, float_op, int_op, unsigned_op) in (
         builder = T <: AbstractFloat ? $float_op : T <: Unsigned ? $unsigned_op : $int_op
         a, b = (lookup!(kc, block, o) for o in ops)
         result = mlir_type(kc.ctx, R)
-        if builder === arith.subf && is_widened(b)
-            # mlir-aie 1.5.0 subtracts in the wrong order when the subtrahend is a
-            # widening conversion: `a - extf(b)` comes out as `extf(b) - a`
-            # (Xilinx/mlir-aie#4187, fixed after 1.5.0 by #4182; this can go once
-            # IRON requires a release with the fix). Adding zero to it first makes
-            # it a value like any other; a positive zero, which the compiler may
-            # not fold away (it turns -0.0 into 0.0).
-            zeros = push_result!(
-                block, vector.broadcast(
-                    lookup!(kc, block, zero(eltype(R))); vector = result, location = loc(kc.ctx),
-                ),
-            )
-            b = push_result!(block, arith.addf(b, zeros; result, location = loc(kc.ctx)))
-        end
         return push_result!(block, builder(a, b; result, location = loc(kc.ctx)))
     end
 end
-
-# Whether `value` is the result of an `arith.extf`.
-is_widened(value::IR.Value) = IR.is_op_res(value) && IR.name(IR.op_owner(value)) == "arith.extf"
 
 # `aievec.shift` concatenates its operands and shifts by a byte count. It is emitted
 # directly: the equivalent `vector.shuffle` lowers to one extract and one insert
@@ -288,11 +246,12 @@ end
 # The integer operations below compile for the vector unit only with some lane
 # widths and counts; the others fail in aiecc's instruction selection, or before
 # it. This is what building each one for 8-, 16- and 32-bit lanes at 8 to 64 lanes
-# found, as (bits, lanes); `nothing` stands for no restriction. There is no right
-# shift for any of them.
+# found, as (bits, lanes); `nothing` stands for no restriction. `>>` is a vector
+# instruction for signed lanes that fill one register, and is taken for those only.
 const FULL_REGISTERS = ((8, 64), (16, 32), (32, 16))
 const INTEGER_VECTORS = (
     vshl = ("`<<`", FULL_REGISTERS),
+    vshr = ("`>>`", FULL_REGISTERS),
     vand = ("`&`", ((8, 32), FULL_REGISTERS..., (16, 16), (16, 64), (32, 8), (32, 32))),
     vor = ("`|`", ((8, 32), FULL_REGISTERS..., (16, 16), (16, 64), (32, 8), (32, 32))),
     vxor = ("`xor`", nothing),
@@ -313,8 +272,18 @@ function check_integer_vector(f::Symbol, @nospecialize(V))
     return nothing
 end
 
+# Fail for an operation, named with its verb in `does`, that orders the lanes of
+# vectors `V` as unsigned integers where the vector unit orders them as signed
+# only.
+function check_unsigned_order(does, @nospecialize(V))
+    (eltype(V) === UInt16 && lanes(V) == 64) && error(
+        "IRON: $does not compile for $V: 64 lanes of 16 bits compare as signed only"
+    )
+    return nothing
+end
+
 # Fail for a comparison of float vectors `V` that the vector unit does not have:
-# it compares `BFloat16` lanes, and those as their bits, sign and magnitude.
+# it compares `BFloat16` lanes only.
 function check_float_compare(name, @nospecialize(V))
     T, N = eltype(V), lanes(V)
     T <: AbstractFloat || return nothing
@@ -338,11 +307,22 @@ for (f, op) in (
     end
 end
 
+function emit_intrinsic!(kc::KernelContext, block::IR.Block, V, ::typeof(vshr), ops)
+    eltype(V) <: Signed || error(
+        "IRON: `>>` does not compile for $V: the vector unit shifts signed lanes \
+        right, and no others"
+    )
+    check_integer_vector(:vshr, V)
+    a, b = (lookup!(kc, block, o) for o in ops)
+    return push_result!(block, arith.shrsi(a, b; result = mlir_type(kc.ctx, V), location = loc(kc.ctx)))
+end
+
 # arith.cmpi predicates: 0 eq, 2 slt, 6 ult. arith.cmpf: 1 oeq, 4 olt.
 for (f, signed, unsigned, float) in ((:vlt, 2, 6, 4), (:veq, 0, 0, 1))
     @eval function emit_intrinsic!(kc::KernelContext, block::IR.Block, R, ::typeof($f), ops)
         T = eltype(value_type(kc, ops[1]))
         check_integer_vector($(QuoteNode(f)), value_type(kc, ops[1]))
+        $(f === :vlt) && check_unsigned_order("`vlt` does", value_type(kc, ops[1]))
         check_float_compare($(QuoteNode(f)), value_type(kc, ops[1]))
         a, b = (lookup!(kc, block, o) for o in ops)
         builder, predicate = T <: AbstractFloat ? (arith.cmpf, $float) :

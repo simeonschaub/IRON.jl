@@ -77,6 +77,11 @@ function loads_from_column_zero!(a::Tile{Int32, Tuple{4, 8}}, b::Tile{Int32, Tup
     return nothing
 end
 
+function shifts_right!(a::Tile{T, Tuple{N}}, b::Tile{T, Tuple{N}}, o::Tile{T, Tuple{N}}) where {T, N}
+    vstore!(xor(vload(Vec{N, T}, a, 1) >> 3, vload(Vec{N, T}, b, 1) >> 1), o, 1)
+    return nothing
+end
+
 const OFFSET = Int32(77)
 mutable_offset::Int32 = Int32(77)
 
@@ -1007,7 +1012,7 @@ end
         @test occursin("memref<64xi8>", ir)
         @test count("vector.load", ir) == 2
         @test count("arith.bitcast", ir) == 2
-        # The vector unit has no right shift for these lanes.
+        # The decoder shifts left only.
         @test !occursin("arith.shr", ir)
         @test !occursin("scf.if", ir)
 
@@ -1338,9 +1343,28 @@ end
         @test_throws "`max` and `min` do not compile for Vec{64, UInt8}" lower(
             (a, o) -> vstore!(max(vload(Vec{64, UInt8}, a, 1), Vec{64, UInt8}(3)), o, 1), Tuple{U8, U8}
         )
-        # There is no right shift.
+        @test_throws "`max` and `min` do not compile for Vec{64, UInt16}" lower(
+            (a, o) -> vstore!(min(vload(Vec{64, UInt16}, a, 1), Vec{64, UInt16}(3)), o, 1), Tuple{U16, U16}
+        )
+        @test_throws "`vlt` does not compile for Vec{64, UInt16}" lower(Tuple{U16, U16}) do a, o
+            x = vload(Vec{64, UInt16}, a, 1)
+            vstore!(vselect(IRON.vlt(x, Vec{64, UInt16}(3)), Vec{64, UInt16}(1), x), o, 1)
+        end
+        # `>>` shifts signed lanes that fill a register, and nothing else.
+        for (T, N) in ((Int8, 64), (Int16, 32), (Int32, 16))
+            A = Tile{T, Tuple{N}}
+            @test occursin(Regex("arith\\.shrsi .*vector<$(N)xi$(8 * sizeof(T))>"), lower(shifts_right!, Tuple{A, A, A}))
+        end
+        @test_throws "`>>` does not compile for Vec{16, Int16}" lower(
+            (a, o) -> vstore!(vload(Vec{16, Int16}, a, 1) >> 2, o, 1), Tuple{A16, A16}
+        )
+        @test_throws "`>>` does not compile for Vec{64, Int16}" lower(
+            (a, o) -> vstore!(vload(Vec{64, Int16}, a, 1) >> 2, o, 1), Tuple{A16, A16}
+        )
+        @test_throws "`>>` does not compile for Vec{32, UInt16}: the vector unit shifts signed lanes" lower(
+            (a, o) -> vstore!(vload(Vec{32, UInt16}, a, 1) >> 2, o, 1), Tuple{U16, U16}
+        )
         @test !hasmethod(>>>, Tuple{Vec{32, Int16}, Int})
-        @test !hasmethod(>>, Tuple{Vec{32, Int16}, Int})
     end
 
     @testset "scalar selects and reinterpretation" begin
@@ -1448,8 +1472,27 @@ end
         @test_throws "narrows signed integers" lower(
             narrows_unsigned!, Tuple{Tile{UInt32, Tuple{64}}, Tile{UInt8, Tuple{64}}}
         )
-        # A kernel compiled on its own narrows without setting the core up.
-        @test occursin("aievec.srs", lower(narrows!, Tuple{Tile{Int32, Tuple{64}}, Tile{Int8, Tuple{64}}}))
+        @test occursin(
+            r"\"aievec\.srs\"\(%\w+, %\w+\) \{saturate\}",
+            lower(narrows!, Tuple{Tile{Int32, Tuple{64}}, Tile{Int8, Tuple{64}}}),
+        )
+        # `aiecc` starts a core that narrows by turning saturation on (control
+        # register 0) and setting the rounding to nearest with halves upwards
+        # (mode 9 in register 1).
+        mktempdir() do dir
+            A, O = Tile{Int32, Tuple{64}}, Tile{Int8, Tuple{64}}
+            fa, fo = ObjectFifo{A}("a"), ObjectFifo{O}("o")
+            rt = Runtime()
+            start!(rt, Worker(narrows!, [consumer(fa), producer(fo)]))
+            fill!(rt, producer(fa), 1)
+            drain!(rt, consumer(fo), 2)
+            redirect_stdio(; stdout = devnull, stderr = devnull) do
+                IRON.compile(Program(npu2, rt, [A, O]); workdir = dir, cache = false)
+            end
+            core = read(joinpath(dir, only(filter(startswith("peano-compat_"), readdir(dir)))), String)
+            @test occursin("@llvm.aie2p.set.ctrl.reg(i32 0, i32 1)", core)
+            @test occursin("@llvm.aie2p.set.ctrl.reg(i32 1, i32 9)", core)
+        end
         scalar = lower(unsigned_scalars!, Tuple{Tile{UInt32, Tuple{4}}, Tile{Float32, Tuple{4}}})
         @test occursin("arith.cmpi ult", scalar)
         @test occursin("arith.divui", scalar) && occursin("arith.remui", scalar)
@@ -1458,16 +1501,12 @@ end
     end
 
     @testset "subtracting a widened vector" begin
-        # A zero is added to the widened subtrahend, so that mlir-aie 1.5.0 does
-        # not swap the operands of the subtraction (Xilinx/mlir-aie#4187).
+        # The subtraction takes the widened subtrahend as it is.
         ir = lower(subtracts_widened!, Tuple{Tile{Float32, Tuple{16}}, Tile{BFloat16, Tuple{16}}, Tile{Float32, Tuple{16}}})
         a = match(r"(%\w+) = vector\.load %arg0", ir)[1]
         wide = match(r"(%\w+) = arith\.extf %\w+ : vector<16xbf16> to vector<16xf32>", ir)[1]
-        zero = match(r"(%\w+) = vector\.broadcast %\w+ : f32 to vector<16xf32>", ir)[1]
-        sum = match(Regex("(%\\w+) = arith\\.addf $wide, $zero : vector<16xf32>"), ir)
-        @test sum !== nothing
-        @test occursin("arith.subf $a, $(sum[1]) : vector<16xf32>", ir)
-        @test occursin("arith.constant 0.000000e+00 : f32", ir)
+        @test occursin("arith.subf $a, $wide : vector<16xf32>", ir)
+        @test !occursin("arith.addf", ir)
     end
 
     @testset "vector kernels" begin
@@ -1510,9 +1549,7 @@ end
         @test occursin(r"arith\.muli .*: vector<16xi32>", int_ir)
         @test occursin(r"arith\.addi .*: vector<16xi32>", int_ir)
 
-        # i16 -> i32 widens as vectors. Widening the scalar before the broadcast
-        # would leave an i32 multiply, which no pattern matches and peano rejects
-        # with "unable to legalize <16 x s32> G_MUL".
+        # i16 -> i32 widens as vectors, not the scalar before the broadcast.
         I16 = Tile{Int16, Tuple{16, 16}}
         I32 = Tile{Int32, Tuple{16, 16}}
         mixed = lower(matmul_vec!, Tuple{I16, I16, I32})
@@ -1594,4 +1631,5 @@ end
     include("dataflow.jl")
     include("linalg.jl")
     include("conv.jl")
+    include("npu.jl")
 end
