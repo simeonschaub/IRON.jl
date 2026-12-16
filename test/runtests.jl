@@ -547,6 +547,30 @@ end
         end
     end
 
+    @testset "temporary build directories" begin
+        # One that was used is removed, unless an error may name a log in it.
+        used = IRON.in_workdir() do dir
+            write(joinpath(dir, "aiecc.log"), "built")
+            dir
+        end
+        @test !ispath(used)
+        kept = Ref("")
+        @test_throws "its output is in" IRON.in_workdir() do dir
+            kept[] = dir
+            error("the tool failed; its output is in $(joinpath(dir, "aiecc.log"))")
+        end
+        @test isdir(kept[])
+        rm(kept[]; recursive = true)
+        # An error that says all there is to say has no use for the directory.
+        @test_throws IRON.ProgramOverflow IRON.in_workdir() do dir
+            kept[] = dir
+            throw(IRON.ProgramOverflow("core_0_2", 12))
+        end
+        @test !ispath(kept[])
+        @test_throws "bytes of stack" IRON.in_workdir(dir -> (kept[] = dir; error("the cores need 12 bytes of stack")))
+        @test !ispath(kept[])
+    end
+
     @testset "closing designs to make room" begin
         # Designs that are not open: closing them finalizes nothing.
         unopened() = IRON.CompiledProgram(add_one_program(), UInt8[], UInt32[], nothing, nothing, nothing, nothing, nothing)

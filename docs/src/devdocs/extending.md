@@ -200,9 +200,9 @@ and convolutions as IR" in `test/fuse.jl` do.
 
 | Cache | Key | Holds | Emptied by |
 |---|---|---|---|
-| `RECORDED` (`src/fuse/record.jl`) | the type of the lazy expression and its trace: sizes, which arrays are the same, compiled-in numbers | the `Epilogue` of the expression | any new method definition; `forget_fused!` |
-| `EPILOGUES` (`src/fuse/epilogue.jl`) | `Epilogue.key`: the structural hash of the IR with the positions of product and result, the number of arguments and the rows of reduced columns | one `Epilogue` per structure | `forget_fused!` |
-| `STRUCTURED` (`src/fuse/lower.jl`) | the signature of a call in a map body | its structured code | any new method definition; `forget_fused!` |
+| `RECORDED` (`src/fuse/record.jl`) | the type of the lazy expression and its trace: sizes, which arrays are the same, compiled-in numbers | the `Epilogue` of the expression | any new method definition; [`empty_plans!`](@ref) |
+| `EPILOGUES` (`src/fuse/epilogue.jl`) | `Epilogue.key`: the structural hash of the IR with the positions of product and result, the number of arguments and the rows of reduced columns | one `Epilogue` per structure, so as many as the program has distinct fused expressions, whatever the sizes | never in a session: queued statements and the kernels of designs refer to them by key (`forget_fused!` is for precompilation) |
+| `STRUCTURED` (`src/fuse/lower.jl`) | the signature of a call in a map body | its structured code | any new method definition; `empty_plans!` |
 | `STRUCTURED_KERNELS` (`src/compiler/compiler.jl`) | a worker's function and its argument types | its structured code | kept only while `generate_mlir` compiles one design |
 | `FUSED_WORLDS` (`src/fuse/epilogue.jl`) | `Epilogue.key` | the world age of the code it calls | checked again after any new method definition; [`empty_plans!`](@ref) |
 | `SCHEDULES` (`src/fuse/launch.jl`) | `SHAPE_GENERIC[]` and, per statement, its `kind` and the positions of its arrays in the run, and which of the arrays share a buffer | the [`Launch`](@ref)es of a run | `empty_plans!` |

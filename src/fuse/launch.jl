@@ -867,11 +867,17 @@ end
     IRON.empty_plans!()
 
 Forget the plans of the matrix products and convolutions of this session: close
-their designs on the device and let the arrays they pad operands and results in
-be freed. A plan is kept for every kind of launch, and a program that computes
-products of many kinds, of many sizes for example, can call this to release what
-they hold. The next launch of each kind makes its plan again, from the design
-kept on disk if there is one.
+their designs on the device, with their instruction buffers, and let the arrays
+they pad operands and results in be freed. A plan is kept for every kind of
+launch, and a program that computes products of many kinds, of many sizes for
+example, can call this to release what they hold. The next launch of each kind
+makes its plan again, from the design kept on disk if there is one.
+
+What the session remembers of the expressions it fused goes too, where it grows
+with the sizes they were used with: which function an expression of given sizes
+has, and the code of the functions in them. One small record stays for every
+distinct fused expression of the program, whatever the sizes (`EPILOGUES`):
+statements that other tasks have queued refer to them.
 """
 function empty_plans!()
     lock(PLANS_LOCK) do
@@ -883,6 +889,8 @@ function empty_plans!()
         empty!(GENERIC_DESIGNS)
         empty!(CONV_DESIGNS)
         @lock FUSED_WORLDS_LOCK empty!(FUSED_WORLDS)
+        @lock RECORDED_LOCK empty!(RECORDED)
+        @lock STRUCTURED_LOCK empty!(STRUCTURED)
     end
     return nothing
 end

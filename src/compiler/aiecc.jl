@@ -287,8 +287,11 @@ before the build goes on, which is what a checkpoint is for. The build goes on
 with the command line of the one that was cut, so with its flags and toolchain.
 """
 function aiecc_instructions(
-        checkpoint::Checkpoint, sequence::AbstractString; workdir::AbstractString = mktempdir(),
+        checkpoint::Checkpoint, sequence::AbstractString;
+        workdir::Union{Nothing, AbstractString} = nothing,
     )
+    workdir === nothing &&
+        return in_workdir(dir -> aiecc_instructions(checkpoint, sequence; workdir = dir))
     dir = joinpath(workdir, "resumed")
     rm(dir; force = true, recursive = true)
     mkpath(joinpath(dir, "checkpoint", CHECKPOINT_IR))

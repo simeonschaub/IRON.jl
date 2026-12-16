@@ -103,8 +103,9 @@ built. The numbers depend on the machine and on what else it is doing.
 ## What a session keeps
 
 A session keeps a plan for every kind of launch it has run: the design, open on
-the device, and the buffers that operands and results are padded in. A program
-that computes products of very many kinds can release them with
+the device, and the buffers that operands and results are padded in. It also
+remembers the function of every fused expression by the sizes it was used with.
+A program that computes products of very many kinds can release all of that with
 [`IRON.empty_plans!()`](@ref empty_plans!); the next launch of each kind makes
 its plan again from the design on disk.
 

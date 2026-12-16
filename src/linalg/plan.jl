@@ -488,9 +488,8 @@ function matmul_plan(
     stages = layout.stages
     # Whatever `aiecc` says of a design that does not fit a core, the stack is
     # what the functions fused into the launch need more of.
-    function compiling(build)
-        workdir = mktempdir()
-        return try
+    compiling(build) = in_workdir() do workdir
+        try
             build(workdir)
         catch
             short = stack_shortfall(joinpath(workdir, "aiecc.log"))
@@ -752,7 +751,7 @@ made for their sizes. The session remembers that, and so does the on-disk cache
 session. A message at the debug level says so, once a session for each kind.
 """
 function generic_design(
-        layout::MatMulLayout; cols::Integer, header::Integer, compiling = build -> build(mktempdir()),
+        layout::MatMulLayout; cols::Integer, header::Integer, compiling = in_workdir,
     )
     return once!(GENERIC_DESIGNS, generic_kind(layout; cols, header)) do
         program = generic_program(layout; cols, header, canonical = true)

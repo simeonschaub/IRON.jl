@@ -152,6 +152,20 @@ if npu_present()
                 IRON.run!(sequence, x, y)
                 @test Array(y) == Array(x) .+ Int32(1)
             end
+            # Closing the design releases the instruction buffers of its
+            # sequences with its own, and a sequence opens it again.
+            sequence = quiet(() -> IRON.instructions(compiled, program(1024)))
+            x, y = NPUArray(rand(rng, Int32(-100):Int32(100), 1024)), NPUArray(zeros(Int32, 1024))
+            IRON.run!(sequence, x, y)
+            @test sequence.instr_bo !== nothing
+            @test any(w -> w.value === sequence, compiled.sequences)
+            IRON.close_design!(compiled)
+            @test sequence.instr_bo === nothing && sequence.kernel === nothing
+            @test isempty(compiled.sequences) && compiled.kernel === nothing
+            fill!(y, 0)
+            IRON.run!(sequence, x, y)
+            @test Array(y) == Array(x) .+ Int32(1)
+            @test sequence.instr_bo !== nothing && length(compiled.sequences) == 1
             IRON.close_design!(compiled)
         end
 

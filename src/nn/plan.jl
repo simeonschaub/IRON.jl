@@ -269,16 +269,17 @@ function conv_design(convolutions::AbstractVector{StageInfo}, layout::ConvLayout
         [fused_world(c.fused) for c in convolutions],
     )
     return once!(CONV_DESIGNS, kind) do
-        workdir = mktempdir()
-        try
-            compile(canonical; workdir, checkpoint = true)
-        catch
-            short = stack_shortfall(joinpath(workdir, "aiecc.log"))
-            short === nothing && rethrow()
-            error(
-                "IRON: the cores need $(short.needed) bytes of stack for the functions \
-                fused into these convolutions, and they have $(short.given)"
-            )
+        in_workdir() do workdir
+            try
+                compile(canonical; workdir, checkpoint = true)
+            catch
+                short = stack_shortfall(joinpath(workdir, "aiecc.log"))
+                short === nothing && rethrow()
+                error(
+                    "IRON: the cores need $(short.needed) bytes of stack for the functions \
+                    fused into these convolutions, and they have $(short.given)"
+                )
+            end
         end
     end
 end

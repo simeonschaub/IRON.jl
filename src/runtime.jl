@@ -119,8 +119,8 @@ directory does not change what this design runs. A program compiled with
 `checkpoint = true` also keeps its placed design, from which
 [`instructions`](@ref) makes the instructions of other runtime sequences that run
 on the same xclbin. The XRT launch context and the instruction buffer are opened lazily on
-the first [`run!`](@ref) and reused thereafter; they are released with the
-`CompiledProgram` by the garbage collector.
+the first [`run!`](@ref) and reused thereafter; they are released by
+[`close_design!`](@ref), or with the `CompiledProgram` by the garbage collector.
 """
 mutable struct CompiledProgram
     program::Program
@@ -137,7 +137,14 @@ mutable struct CompiledProgram
     hwctx::Union{XRT.XRTWrap.HwContext, Nothing}
     kernel::Union{XRT.XRTWrap.Kernel, Nothing}
     instr_bo::Union{Bo, Nothing}
+    # The `Sequence`s that have an instruction buffer on this design while it is
+    # open, which is closed with it. Weak: a sequence nothing else refers to is
+    # released by the GC.
+    sequences::Vector{WeakRef}
 end
+
+CompiledProgram(program, xclbin, insts, checkpoint, xclbin_obj, hwctx, kernel, instr_bo) =
+    CompiledProgram(program, xclbin, insts, checkpoint, xclbin_obj, hwctx, kernel, instr_bo, WeakRef[])
 
 # The identity of an artifact directory is its content hash, which is the name the
 # package manager stores it under. Any other directory (a development override, a
@@ -247,12 +254,35 @@ function unpack_overflow(bytes::Vector{UInt8})
 end
 
 """
-    compile(program; path=nothing, workdir=mktempdir(), flags=String[], verbose=false,
+    in_workdir(f)
+
+`f(dir)` for a new temporary directory `dir`, which is removed when `f` returns
+or throws. Only after an error whose message names something in the directory,
+the log of a tool that failed, is it left there, until the process exits.
+"""
+function in_workdir(f)
+    dir = mktempdir()
+    result = try
+        f(dir)
+    catch err
+        occursin(dir, sprint(showerror, err)) || rm(dir; recursive = true, force = true)
+        rethrow()
+    end
+    rm(dir; recursive = true, force = true)
+    return result
+end
+
+"""
+    compile(program; path=nothing, workdir=nothing, flags=String[], verbose=false,
             cache=true) -> CompiledProgram
 
 Generate `program`'s MLIR, compile it to an NPU xclbin + instruction stream with
 `aiecc`/Peano, and wrap the result. `path`, if given, is where the `.mlir` is
 written; otherwise it goes under `workdir`. `flags` are passed through to `aiecc`.
+The build is made in the directory `workdir`, which keeps `aie.mlir`, `aiecc.log`
+and what `aiecc` leaves there. Without one it is made in a temporary directory
+that is removed afterwards, unless the build fails with an error that names a log
+in it (see `in_workdir`).
 `peano` overrides the Peano/llvm-aie install used for per-core codegen and linking
 (see [`aiecc_compile`](@ref)).
 
@@ -271,13 +301,16 @@ the same design throws without running `aiecc`.
 function compile(
         p::Program;
         path::Union{Nothing, AbstractString} = nothing,
-        workdir::AbstractString = mktempdir(),
+        workdir::Union{Nothing, AbstractString} = nothing,
         peano::AbstractString = AIE_LLVM_Toolchain_jll.artifact_dir,
         flags::AbstractVector{<:AbstractString} = String[],
         verbose::Bool = false,
         cache::Bool = true,
         checkpoint::Bool = false,
     )
+    workdir === nothing && return in_workdir() do dir
+        compile(p; path, workdir = dir, peano, flags, verbose, cache, checkpoint)
+    end
     isdir(workdir) || mkpath(workdir)
     mlir = @lock GENERATE_LOCK generate_mlir(p)
     mlir_file = path === nothing ? joinpath(workdir, "aie.mlir") : String(path)
@@ -342,7 +375,8 @@ end
 The NPU instructions of a runtime sequence for a [`CompiledProgram`](@ref) that
 was compiled for another: see [`instructions`](@ref). Run it with
 [`run!`](@ref)`(sequence, arrays...)`. Its instruction buffer is uploaded on the
-first run and reused.
+first run and reused, and released when its design is closed
+([`close_design!`](@ref)) or with the `Sequence` by the garbage collector.
 """
 mutable struct Sequence
     design::CompiledProgram
@@ -369,11 +403,14 @@ instructions with the flags and the toolchain `compiled` was built with.
 
 With `cache = true` the instructions are kept in the on-disk object cache, keyed
 on what `aiecc` saved of the design and on the sequence, as [`compile`](@ref)
-keeps designs.
+keeps designs. `aiecc` runs in `workdir`, a temporary directory if none is given,
+as for `compile`.
 """
 function instructions(
-        c::CompiledProgram, p::Program; cache::Bool = true, workdir::AbstractString = mktempdir(),
+        c::CompiledProgram, p::Program; cache::Bool = true,
+        workdir::Union{Nothing, AbstractString} = nothing,
     )
+    workdir === nothing && return in_workdir(dir -> instructions(c, p; cache, workdir = dir))
     c.checkpoint === nothing && error(
         "IRON: a design runs other runtime sequences only if it was compiled with \
         `checkpoint = true`"
@@ -420,11 +457,19 @@ const OPEN_DESIGNS = WeakRef[]
 """
     close_design!(compiled)
 
-Release the hardware context of `compiled` and what was opened with it. The design
-stays compiled, and opens again when it is next run.
+Release the hardware context of `compiled` and what was opened with it: its
+instruction buffer and those of the [`Sequence`](@ref)s that ran on it. The
+design stays compiled, and opens again when it or one of them is next run.
 """
 function close_design!(c::CompiledProgram)
     @lock DEVICE_LOCK begin
+        for w in c.sequences
+            sequence = w.value
+            sequence === nothing && continue
+            sequence.instr_bo === nothing || finalize(sequence.instr_bo)
+            sequence.instr_bo = sequence.kernel = nothing
+        end
+        empty!(c.sequences)
         for field in (:instr_bo, :kernel, :hwctx, :xclbin_obj)
             object = getfield(c, field)
             object === nothing || finalize(object)
@@ -564,11 +609,15 @@ function run!(s::Sequence, arrays::NPUArray...; sync::Bool = true)
     @lock DEVICE_LOCK begin
         kernel = _kernel!(s.design)
         if s.instr_bo === nothing || s.kernel !== kernel
+            s.instr_bo === nothing || finalize(s.instr_bo)
+            s.instr_bo = s.kernel = nothing
             gid = _group_id(kernel, 1)
             bo = _bo_alloc(_device!(), sizeof(s.insts), gid, true)
             GC.@preserve s unsafe_copyto!(Ptr{UInt8}(_bo_map(bo)), Ptr{UInt8}(pointer(s.insts)), sizeof(s.insts))
             _bo_sync_to_device(bo)
             s.instr_bo, s.kernel = bo, kernel
+            filter!(w -> w.value !== nothing && w.value !== s, s.design.sequences)
+            push!(s.design.sequences, WeakRef(s))
         end
         bos = Bo[buffer(a) for a in arrays]
         sync && foreach(_bo_sync_to_device, bos)

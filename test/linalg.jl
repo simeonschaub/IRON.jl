@@ -249,6 +249,11 @@ end
     @test again === fused && arguments[1] === other && arguments[2] === BFloat16(3) && length(IRON.RECORDED) == kinds
     @test fuse(lazy(*, lazy(+, MatMul(A, host_array(BFloat16, 128, 16)), bias), BFloat16(2)))[1] === fused
     @test length(IRON.RECORDED) == kinds + 1
+    # `empty_plans!` forgets what was recorded, which is recorded again as the
+    # same function.
+    IRON.empty_plans!()
+    @test isempty(IRON.RECORDED) && isempty(IRON.STRUCTURED)
+    @test fuse(lazy(*, lazy(+, p, bias), BFloat16(0.5)))[1] === fused && length(IRON.RECORDED) == 1
     twice(x, y) = fuse(lazy(+, lazy(+, p, x), y))
     @test nargs(twice(bias, other)[1]) == 2 && nargs(twice(bias, bias)[1]) == 1 && only(twice(other, other)[3]) === other
     @test fuse(lazy(/, p, 2))[1] !== fuse(lazy(/, p, 3))[1]
