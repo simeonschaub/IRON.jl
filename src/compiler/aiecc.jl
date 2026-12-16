@@ -24,10 +24,14 @@ const KERNEL_NAME = "MLIR_AIE"
 const TOOL_OUTPUT_TAIL = 40
 
 """
-    run_tool(cmd, log)
+    run_tool(cmd, log; show = false)
 
 Run the external tool `cmd` with its output, standard and error, written to the
-file `log`, and pass that output on to `stderr` when the tool succeeds.
+file `log`. The output of a tool that succeeds is for whoever asks for it: it is
+passed on to `stderr` with `show`, which is `verbose = true` of
+[`compile`](@ref), and it is a message at the debug level otherwise
+(`JULIA_DEBUG=IRON`). `aiecc` warns about much that is as it should be, and
+names what it wrote, with every build.
 
 When it fails, the error names the program and its arguments, the exit status,
 the last $TOOL_OUTPUT_TAIL lines of the output and `log`; when it cannot be
@@ -35,7 +39,7 @@ started, the program, its arguments and why. It never shows `cmd` itself: a `Cmd
 prints with its environment, which here is the whole environment of the process
 plus what the JLL wrapper adds, secrets included.
 """
-function run_tool(cmd::Cmd, log::AbstractString)
+function run_tool(cmd::Cmd, log::AbstractString; show::Bool = false)
     # Base's error for a process that cannot be started shows the `Cmd`, so it is
     # replaced, outside the `catch` so that it is not shown as the cause either.
     code = nothing
@@ -54,7 +58,11 @@ function run_tool(cmd::Cmd, log::AbstractString)
     )
     output = read(log, String)
     if success(process)
-        print(stderr, output)
+        if show
+            print(stderr, output)
+        elseif !isempty(output)
+            @debug "IRON: `$(basename(first(cmd.exec)))` succeeded" log output = Text(output)
+        end
         return nothing
     end
     lines = split(chomp(output), '\n')
@@ -144,7 +152,8 @@ function aiecc_compile(
         Cmd(`$(aiecc()) $input $args`; dir = directory),
         "PATH" => xrt_bin * ":" * get(ENV, "PATH", ""),
     )
-    run_tool(cmd, joinpath(workdir, "aiecc.log"))
+    log = joinpath(workdir, "aiecc.log")
+    run_tool(cmd, log; show = verbose)
     if checkpoint !== nothing
         # A cut build leaves its outputs in the checkpoint only.
         for file in (xclbin, insts)
@@ -157,7 +166,7 @@ function aiecc_compile(
             `$(aiecc()) --resume=$(relpath(joinpath(built, CHECKPOINT_MANIFEST), directory)) --cut=$CHECKPOINT_IR --checkpoint=$(relpath(checkpoint, directory))`;
             dir = directory,
         )
-        run_tool(recut, joinpath(workdir, "aiecc-checkpoint.log"))
+        run_tool(recut, joinpath(workdir, "aiecc-checkpoint.log"); show = verbose)
     end
     # aiecc can exit 0 having generated the NPU instructions but no xclbin -- a
     # failed place/route or core compile that it does not propagate to its exit
@@ -166,7 +175,7 @@ function aiecc_compile(
     isfile(xclbin) || error(
         "IRON: aiecc exited successfully but wrote no xclbin to $xclbin. The device \
         artifacts are incomplete -- usually a place/route or per-core compile that \
-        aiecc did not flag. Re-run with `verbose = true` to see its output."
+        aiecc did not flag. Its output is in $log."
     )
     isfile(insts) || error("IRON: aiecc wrote no instruction stream to $insts")
     return (xclbin, insts)

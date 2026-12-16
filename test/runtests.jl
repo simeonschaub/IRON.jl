@@ -526,6 +526,17 @@ end
             @test occursin("last 40 lines", message)
             @test occursin("\n61\n", message) && !occursin("\n60\n", message)
             @test IRON.run_tool(`true`, log) === nothing
+            # What a tool that succeeds prints is for those who ask for it.
+            chatty = `sh -c 'echo wrote; echo warning >&2'`
+            shown(; kwargs...) = mktemp() do _, io
+                redirect_stderr(() -> IRON.run_tool(chatty, log; kwargs...), io)
+                flush(io)
+                read(seekstart(io), String)
+            end
+            @test shown() == ""
+            @test read(log, String) == "wrote\nwarning\n"
+            @test shown(; show = true) == "wrote\nwarning\n"
+            @test_logs (:debug, r"`sh` succeeded") min_level = Base.CoreLogging.Debug IRON.run_tool(chatty, log)
             # A program that cannot be started is named with its arguments, and
             # neither the error nor what is shown as its cause has the
             # environment. The command carries a dummy environment only.

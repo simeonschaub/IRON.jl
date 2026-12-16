@@ -107,7 +107,14 @@ the device, and the buffers that operands and results are padded in. It also
 remembers the function of every fused expression by the sizes it was used with.
 A program that computes products of very many kinds can release all of that with
 [`IRON.empty_plans!()`](@ref empty_plans!); the next launch of each kind makes
-its plan again from the design on disk.
+its plan again from the design on disk. A build that succeeds leaves
+nothing in the temporary directory; one that fails leaves its directory, with the
+log that the error names, until the session ends.
+
+`aiecc` prints warnings and the names of what it wrote with every build. IRON
+keeps that in the build's log and shows it when a build fails, with
+`IRON.compile(program; verbose = true)`, and at the debug level
+(`ENV["JULIA_DEBUG"] = "IRON"`).
 
 Redefining a function that is fused into a product compiles a new design for
 it on the next call. Nothing has to be emptied by hand.
