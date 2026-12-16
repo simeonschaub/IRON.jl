@@ -633,6 +633,155 @@ if npu_present()
             IRON.empty_plans!()
         end
 
+        @testset "launches on a shared design" begin
+            IRON.empty_plans!()
+            T, d, N = BFloat16, 128, 16
+            unit = NPUArray(T.([i == j for i in 1:d, j in 1:d]))
+            X, W1, b1, W2, b2, W3 = ints(d, N), ints(4d, d) ./ T(16), ints(4d), ints(d, 4d) ./ T(32), ints(d), ints(10, d) ./ T(8)
+            x, w1, c1, w2, c2, w3 = map(NPUArray, (X, W1, b1, W2, b2, W3))
+            z, h, y = NPUArray{T}(undef, d, N), NPUArray{T}(undef, 4d, N), NPUArray{T}(undef, d, N)
+            p = NPUArray{Float32}(undef, 10, N)
+            normalize!() = @fuse z .= T.(layernorm(unit * x))
+            hidden!() = @fuse begin
+                h .= T.(relu.(w1 * z .+ c1))
+                y .= T.(unit * x .+ w2 * h .+ c2)
+            end
+            classify!() = @fuse p .= softmax(w3 * y; dims = 1)
+            launches!() = (normalize!(); hidden!(); classify!())
+            run!() = (launches!(); Array(p))
+            separate = quiet(run!)
+            Z = T.(layernorm(exact(X)))
+            H = T.(max.(exact(W1) * exact(Z) .+ exact(b1), 0))
+            Y = T.(exact(X) .+ exact(W2) * exact(H) .+ exact(b2))
+            expected = softmax(exact(W3) * exact(Y); dims = 1)
+            @test isapprox(separate, expected; rtol = 5.0e-2, atol = 1.0e-3)
+            # Each kind of launch had its design; on a shared one they are the
+            # same design, with the same results.
+            IRON.reset_run_counts!()
+            quiet(run!)
+            @test IRON.run_counts().runs == 3 && IRON.run_counts().switches == 3
+            shared_forms() = count(key -> key isa Tuple && first(key) === :shared, collect(keys(IRON.GENERIC_DESIGNS)))
+            # The dry run computes nothing: the arrays keep what they hold, and
+            # what a launch was to store cannot be read in it.
+            fill!(p, -1)
+            IRON.reset_run_counts!()
+            design = quiet() do
+                IRON.SharedDesign() do
+                    @test IRON.dry_run()
+                    # Tasks of the dry run are part of it.
+                    wait(Threads.@spawn normalize!())
+                    launches!()
+                    @test_throws "dry run for an `IRON.SharedDesign`" Array(p)
+                    @test_throws "dry run for an `IRON.SharedDesign`" IRON.on_host(first, z)
+                    @test_throws "dry run for an `IRON.SharedDesign`" copyto!(zeros(Float32, 10, N), p)
+                    @test_throws "dry run for an `IRON.SharedDesign`" @allowscalar(z[1, 1])
+                    @test_throws "dry run for an `IRON.SharedDesign`" sprint(show, MIME("text/plain"), h)
+                    @test Array(x) == X
+                end
+            end
+            @test !IRON.dry_run()
+            @test IRON.run_counts().runs == 0 && all(==(-1), Array(p)) && Array(z) == Z
+            # It is compiled for every width of tile its launches can have.
+            @test length(design.kinds) == 4 && design.rows == 128 && shared_forms() == 3
+            @test quiet(() -> IRON.shared(run!, design)) == separate
+            IRON.reset_run_counts!()
+            for _ in 1:3
+                @test quiet(() -> IRON.shared(run!, design; strict = true)) == separate
+            end
+            counts = IRON.run_counts()
+            @test counts.runs == 9 && counts.switches == 0 && counts.fallbacks == 0
+            # A launch has one plan, on a compiled form of the design.
+            @test length(PLANS) == 6 && count(IRON.on_shared, values(PLANS)) == 3 && shared_forms() == 3
+            # Another size of the same kinds is another sequence on the design,
+            # and tiles of another width another compiled form of it, which is
+            # there since the design was made.
+            X2 = ints(d, 24)
+            x2, z2 = NPUArray(X2), NPUArray{T}(undef, d, 24)
+            quiet(() -> IRON.shared(() -> (@fuse z2 .= T.(layernorm(unit * x2))), design; strict = true))
+            @test isapprox(Float32.(Array(z2)), layernorm(exact(X2)); rtol = 1.0e-2, atol = 1.0e-2)
+            X3 = ints(d, 40)
+            x3, z3 = NPUArray(X3), NPUArray{T}(undef, d, 40)
+            quiet(() -> IRON.shared(() -> (@fuse z3 .= T.(layernorm(unit * x3))), design; strict = true))
+            @test isapprox(Float32.(Array(z3)), layernorm(exact(X3)); rtol = 1.0e-2, atol = 1.0e-2)
+            @test shared_forms() == 3 && count(IRON.on_shared, values(PLANS)) == 5
+
+            # A kind that was not recorded runs as outside the scope, on a
+            # design of its own, and is counted; with `strict` it is an error.
+            doubled = NPUArray{T}(undef, d, N)
+            double!() = @fuse doubled .= T.(2.0f0 .* (unit * x))
+            IRON.reset_run_counts!()
+            quiet(() -> IRON.shared(() -> (double!(); normalize!()), design))
+            @test Array(doubled) == T.(2 .* exact(X))
+            counts = IRON.run_counts()
+            @test counts.runs == 2 && counts.fallbacks == 1 && counts.switches == 2
+            @test_throws "the dry run did not record a product with the function" IRON.shared(double!, design; strict = true)
+            # So does what the tiles of the design do not hold: a `softmax` of
+            # 100 rows that is stored as `Float32`.
+            W4, Y4 = ints(100, d) ./ T(8), ints(d, N) ./ T(8)
+            w4, y4, p4 = NPUArray(W4), NPUArray(Y4), NPUArray{Float32}(undef, 100, N)
+            long!() = @fuse p4 .= softmax(w4 * y4; dims = 1)
+            quiet(long!)
+            outside = Array(p4)
+            fill!(p4, 0)
+            IRON.reset_run_counts!()
+            quiet(() -> IRON.shared(long!, design))
+            @test Array(p4) == outside && IRON.run_counts().fallbacks == 1
+            @test isapprox(outside, softmax(exact(W4) * exact(Y4); dims = 1); rtol = 1.0e-3, atol = 1.0e-6)
+            # A design with the kinds of both takes the new kind too.
+            more = quiet(() -> IRON.SharedDesign(double!, design))
+            @test length(more.kinds) == 5 && length(design.kinds) == 4
+            fill!(doubled, 0)
+            IRON.reset_run_counts!()
+            @test quiet(() -> IRON.shared(() -> (double!(); run!()), more; strict = true)) == separate
+            @test Array(doubled) == T.(2 .* exact(X))
+            @test IRON.run_counts().runs == 4 && IRON.run_counts().switches == 1
+
+            # A size along `K` that is not whole tiles, and tiles of 64 rows
+            # for a design without a function of tall columns.
+            A5, B5, v5 = ints(64, 100), ints(100, 32), ints(64)
+            a5, b5, c5, o5 = NPUArray(A5), NPUArray(B5), NPUArray(v5), NPUArray{T}(undef, 64, 32)
+            partial!() = @fuse o5 .= T.(relu.(a5 * b5 .+ c5))
+            small = quiet(() -> IRON.SharedDesign(partial!))
+            @test small.rows == 64 && small.remainder && !design.remainder
+            # The first design has no code for such a size, so there the
+            # launch runs on a design of its own.
+            IRON.reset_run_counts!()
+            quiet(() -> IRON.shared(partial!, design))
+            @test IRON.run_counts().fallbacks == 1
+            @test Array(o5) == T.(max.(exact(A5) * exact(B5) .+ exact(v5), 0))
+            fill!(o5, zero(T))
+            quiet(() -> IRON.shared(partial!, small; strict = true))
+            @test Array(o5) == T.(max.(exact(A5) * exact(B5) .+ exact(v5), 0))
+            # The same in a design with tiles of 128 rows, next to a kind of
+            # that many.
+            tall = quiet(() -> IRON.SharedDesign(() -> (partial!(); normalize!())))
+            @test tall.rows == 128 && tall.remainder
+            fill!(o5, zero(T))
+            fill!(z, zero(T))
+            quiet(() -> IRON.shared(() -> (partial!(); normalize!()), tall; strict = true))
+            @test Array(o5) == T.(max.(exact(A5) * exact(B5) .+ exact(v5), 0)) && Array(z) == Z
+
+            # Two tasks on one design, each with arrays of its own, while a
+            # third makes another design.
+            making = Threads.@spawn IRON.SharedDesign(() -> (double!(); partial!()), design)
+            results = fetch.(
+                [
+                    Threads.@spawn begin
+                        mine = NPUArray{T}(undef, d, N)
+                        good = true
+                        for _ in 1:50
+                            IRON.shared(() -> (@fuse mine .= T.(layernorm(unit * x))), design; strict = true)
+                            good &= Array(mine) == Array(z)
+                        end
+                        good
+                    end for _ in 1:2
+                ]
+            )
+            @test all(results) && length(fetch(making).kinds) == 6
+            IRON.empty_plans!()
+            @test shared_forms() == 0
+        end
+
         @testset "parts of an array on the host, and what ran" begin
             a = NPUArray(ints(64, 64))
             before = Array(a)

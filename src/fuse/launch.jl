@@ -701,13 +701,21 @@ the arrays connect them, not the arrays themselves.
 function schedule(statements::Vector{Statement}, generic::Bool = shape_generic())
     slots = run_slots(statements)
     arrays, numbers = slots
-    key = (generic, run_key(statements, slots))
-    launches = lock(PLANS_LOCK) do
+    mode = shared_mode()
+    # Two keys of concrete types, so that the lookup outside `IRON.shared`
+    # costs what it does without shared designs.
+    launches = mode === nothing ? scheduled!(statements, generic, (generic, run_key(statements, slots))) :
+        scheduled!(statements, generic, (generic, mode, run_key(statements, slots)))
+    return arrays, numbers, launches
+end
+
+# The launches of the run of `statements`, kept under `key`.
+function scheduled!(statements::Vector{Statement}, generic::Bool, key)
+    return lock(PLANS_LOCK) do
         found = get(SCHEDULES, key, nothing)
         found === nothing || return found
         SCHEDULES[key] = Base.ScopedValues.@with RUN_SHAPE_GENERIC => generic launches_of(statements)
     end
-    return arrays, numbers, launches
 end
 
 # The launches of the run of `statements`, from its IR.
@@ -735,10 +743,15 @@ end
 function plan!(launch::Launch, generic::Bool = shape_generic())
     planned = @atomic :acquire launch.plan.plan
     planned === nothing || return planned
-    key = (generic, Any[stage_kind(s) for s in launch.stages], launch.cols)
-    plan = once!(PLANS, key; keep = !isnothing) do
-        Base.ScopedValues.@with RUN_SHAPE_GENERIC => generic begin
-            make_plan(Val(first(launch.stages).producer), launch.stages; launch.cols)
+    kind = first(launch.stages).producer
+    plan = Base.ScopedValues.@with RUN_SHAPE_GENERIC => generic begin
+        # A plan on a shared design is one for the compiled form it runs on.
+        form = scope_form_key(Val(kind), launch.stages)
+        key = (generic, form, Any[stage_kind(s) for s in launch.stages], launch.cols)
+        # A launch that was to run on a form that turned out not to fit its
+        # cores has a plan as outside the scope, which is kept as that one is.
+        once!(PLANS, key; keep = plan -> keeps_plan(form, plan)) do
+            make_plan(Val(kind), launch.stages; launch.cols)
         end
     end
     if plan === nothing
@@ -767,14 +780,49 @@ end
 function run_launch!(
         launch::Launch, arrays::Vector{Any}, numbers::Vector{Any}, generic::Bool = shape_generic(),
     )
+    design = SHARED[]
+    (design !== nothing && SHARED_STRICT[]) && check_shared_launch(launch, design, generic)
     plan = plan!(launch, generic)
     plan === nothing && return false
+    # The form of the design may have turned out not to fit its cores.
+    (design !== nothing && SHARED_STRICT[]) && check_shared_launch(launch, design, generic)
     mine, values = arrays[launch.arrays], numbers[launch.numbers]
     @lock plan.lock begin
         define_results!(launch.stages, mine)
         launch!(plan, launch.stages, mine, values)
     end
+    (design === nothing || on_shared(plan)) || count_fallback!()
     return true
+end
+
+# Whether `plan`, made for a launch that was to run on the compiled form
+# `form` of a shared design, or on none with `nothing`, is kept as the plan of
+# such launches: not if the launch has no plan, and not a plan on a design of
+# the launch's own that was made because the form did not fit its cores. That
+# one is kept as the launch's plan outside the scope, and after
+# `IRON.empty_plans!` the form is asked for again.
+keeps_plan(form, plan) = plan !== nothing && (form === nothing || on_shared(plan))
+
+# Whether `plan` runs on a compiled form of a shared design.
+on_shared(plan) = false
+
+# What the compiled form of the scope's shared design that the launch of
+# `stages` runs on is compiled for, or `nothing` if it runs on none.
+scope_form_key(::Val, stages::Vector{StageInfo}) = nothing
+
+# Fail if `launch` does not run on the shared design `design` of its scope,
+# before anything is compiled for it.
+function check_shared_launch(launch::Launch, design, generic::Bool)
+    planned = @atomic :acquire launch.plan.plan
+    kind = Val(first(launch.stages).producer)
+    takes = planned !== nothing ? on_shared(planned) :
+        Base.ScopedValues.@with(RUN_SHAPE_GENERIC => generic, scope_form_key(kind, launch.stages)) !== nothing
+    takes || error(
+        "IRON: in `IRON.shared` with `strict`, a launch of $(length(launch.stages)) \
+        $(length(launch.stages) == 1 ? "product" : "products") does not run on the shared design: \
+        $(Base.ScopedValues.@with(RUN_SHAPE_GENERIC => generic, shared_refusal(launch.stages, design)))"
+    )
+    return nothing
 end
 
 # What `stage` takes as the arguments of its function, of the `arrays` and
@@ -790,6 +838,8 @@ stage_arguments(stage::StageInfo, arrays, numbers) = Any[q > 0 ? arrays[q] : num
 # the plans are worked out, which is the first time only, it is what
 # `shape_generic` gives (see `schedule` and `plan!`).
 function run_statements!(statements::Vector{Statement})
+    dry = DRY_RUN[]
+    dry === nothing || return record_dry!(dry, statements)
     done = 0
     generic = shape_generic()
     try
@@ -904,6 +954,9 @@ end
 # Mark what `statements` were to store as without defined contents: the
 # `@fuse` expression that queued them threw an error before they ran.
 function abandon!(statements::Vector{Statement})
+    # In a dry run nothing was to be computed, and the arrays keep what they
+    # hold.
+    dry_run() && return nothing
     for s in statements
         s.dest.undefined = "the $(producer_name(s.producer)) that was to store into it \
             was not run, as the `@fuse` expression it is in threw an error first"

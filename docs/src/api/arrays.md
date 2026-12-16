@@ -53,4 +53,7 @@ SHAPE_GENERIC
 empty_plans!
 run_counts
 reset_run_counts!
+SharedDesign
+shared
+dry_run
 ```

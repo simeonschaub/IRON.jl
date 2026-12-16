@@ -121,7 +121,7 @@ it on the next call. Nothing has to be emptied by hand.
 
 ## What a call costs besides its launch
 
-- Putting another design on the array takes about 2 ms, longer than most
+- Putting another design on the array takes about 1.5 ms, longer than most
   products take. Products that alternate between two designs pay that every
   time, which is why `@fuse` runs the products of an expression as stages of
   one design. Products of one expression that cannot be stages of one launch

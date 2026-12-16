@@ -458,6 +458,56 @@ function write_header!(object::AbstractVecOrMat{T}, values) where {T}
     return object
 end
 
+# What a core does with the tiles of a product whose header it has read into
+# the variables that `HEADER_FIELDS` names, but for `active`: for each tile of
+# the result `load`, the sums of `rows` rows of the pairs of operand tiles in
+# `target`, and `store`, which leaves the tile acquired from `c` to be released.
+# Without `remainder`, the code has no last pair that starts before the end of
+# `K`, for products whose `K` is whole tiles.
+function tiles_code(; rows, load, target, store, remainder::Bool = true)
+    one = Int32(1)
+    last_pair = remainder ? :(
+            if k0 > 1
+                accumulate!(a, b, da, db, tile, Val($rows), k0, width)
+        end
+        ) : nothing
+    return quote
+        for _ in $one:bands, group in $one:groups
+            width = ifelse(group == groups, last, columns)
+            $load
+            tile = $target
+            zero_rows!(tile, Val($rows), width)
+            for _ in $one:full
+                accumulate!(a, b, da, db, tile, Val($rows), Val(1), width)
+            end
+            $last_pair
+            $store
+            release!(c)
+        end
+    end
+end
+
+# What a core that computes no tile of such a product does: it takes the tiles
+# of B that go to its row of the array off its FIFO.
+function idle_code(; remainder::Bool = true)
+    one = Int32(1)
+    last_pair = remainder ? :(
+            if k0 > 1
+                acquire!(b)
+                release!(b)
+        end
+        ) : nothing
+    return quote
+        for _ in $one:bands, _ in $one:groups
+            for _ in $one:full
+                acquire!(b)
+                release!(b)
+            end
+            $last_pair
+        end
+    end
+end
+
 function stage_code(::Type{GenericStage{R, F, O}}, inplace::Bool, strips::Bool = false) where {R, F, O}
     f = F === Nothing ? nothing : F()
     read = [:($name = header_value(h, $i)) for (i, name) in enumerate(HEADER_FIELDS)]
@@ -484,36 +534,87 @@ function stage_code(::Type{GenericStage{R, F, O}}, inplace::Bool, strips::Bool =
             end
         end
     end
+    compute = tiles_code(;
+        rows = R, load = :(load_arguments!($f, a, ev, Val($R))), target = inplace ? :(acquire!(c)) : :acc,
+        store = :(store_tile!($f, tile, $(inplace ? :tile : :(acquire!(c))), ev, Val($R), $O, width)),
+    )
     return quote
         h = acquire!(a)
         $(read...)
         release!(a)
         if active == 0
-            for _ in $one:bands, _ in $one:groups
-                for _ in $one:full
-                    acquire!(b)
-                    release!(b)
-                end
-                if k0 > 1
-                    acquire!(b)
-                    release!(b)
-                end
-            end
+            $(idle_code())
         else
-            for _ in $one:bands, group in $one:groups
-                width = ifelse(group == groups, last, columns)
-                load_arguments!($f, a, ev, Val($R))
-                tile = $(inplace ? :(acquire!(c)) : :acc)
-                zero_rows!(tile, Val($R), width)
-                for _ in $one:full
-                    accumulate!(a, b, da, db, tile, Val($R), Val(1), width)
-                end
-                if k0 > 1
-                    accumulate!(a, b, da, db, tile, Val($R), k0, width)
-                end
-                store_tile!($f, tile, $(inplace ? :tile : :(acquire!(c))), ev, Val($R), $O, width)
-                release!(c)
-            end
+            $compute
+        end
+    end
+end
+
+"""
+    SharedStage{M,Kinds,C,Remainder}()
+
+What a core in column `C` of a shared design (see [`SharedDesign`](@ref)) does
+for one product, which is all of its program: what a [`GenericStage`](@ref)
+does, for a product of any of the kinds in `Kinds`, a tuple type of
+`Tuple{F,O,R}` for the function `F()` of a kind, the element type `O` it is
+stored as and the rows `R` of a tile it uses.
+
+The header of a product is the first object on B's FIFO, which is much smaller
+than one of A's and reaches all cores of a row of the array, so that a product
+has one header and not one for every column. Its values are those of
+`SHARED_FIELDS`: what a [`GenericStage`](@ref) reads but for `active`; `cols`,
+the columns of the array that compute the product, the first ones, so that a
+core of a later column only takes its tiles of B off the FIFO; and `kind`,
+which of `Kinds` the product is, counted from 1.
+
+The core adds up all `M` rows of its tiles whatever the kind, with the same
+code, and applies the function of the kind to the rows it uses. With
+`Remainder` that code takes a size along `K` that is not whole tiles, as a
+last pair of tiles that starts before the end; without, it is smaller by the
+code of that pair, and the products have to be whole tiles along `K`.
+"""
+struct SharedStage{M, Kinds, C, Remainder} end
+
+# The values of a header of a shared design, in the order they are stored in.
+const SHARED_FIELDS = (filter(!=(:active), HEADER_FIELDS)..., :cols, :kind)
+
+# `code(i, F, O, R)` for the kind of a product of a shared design, by the value
+# `kind` of its header: nothing for a kind that `code` gives `nothing` for.
+# Where every kind has code, the last one is not asked for: it is what is left.
+function by_kind(code, ::Type{Kinds}) where {Kinds <: Tuple}
+    found = [code(i, kind.parameters...) for (i, kind) in enumerate(Kinds.parameters)]
+    chain = all(!isnothing, found) ? pop!(found) : nothing
+    for i in length(found):-1:1
+        found[i] === nothing && continue
+        test = :(kind == $(Int32(i)))
+        chain = chain === nothing ? Expr(:if, test, found[i]) : Expr(:if, test, found[i], chain)
+    end
+    return chain
+end
+
+function stage_code(::Type{SharedStage{M, Kinds, C, Remainder}}, inplace::Bool, strips::Bool = false) where {M, Kinds, C, Remainder}
+    (inplace || strips) && error(
+        "IRON: a shared design accumulates products of BFloat16 matrices in a buffer of the core's own"
+    )
+    read = [:($name = header_value(h, $i)) for (i, name) in enumerate(SHARED_FIELDS)]
+    hole_of(F) = F === Nothing ? nothing : F()
+    load = by_kind(Kinds) do i, F, O, R
+        nargs(F) == 0 ? nothing : :(load_arguments!($(hole_of(F)), a, ev, Val($R)))
+    end
+    store = by_kind(Kinds) do i, F, O, R
+        :(store_tile!($(hole_of(F)), tile, out, ev, Val($R), $O, width))
+    end
+    compute = tiles_code(;
+        rows = M, load, target = :acc, store = :(out = acquire!(c); $store), remainder = Remainder,
+    )
+    return quote
+        h = acquire!(b)
+        $(read...)
+        release!(b)
+        if cols < $(Int32(C))
+            $(idle_code(; remainder = Remainder))
+        else
+            $compute
         end
     end
 end

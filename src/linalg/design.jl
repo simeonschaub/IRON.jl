@@ -182,7 +182,7 @@ function staged_core(
 end
 
 """
-    GenericLayout(; cols, header, shims=nothing, canonical=false)
+    GenericLayout(; cols, header, shims=nothing, canonical=false, kinds=nothing, remainder=true)
 
 What makes a staged design (see [`matmul_program`](@ref)) shape-generic: its cores
 read the sizes of each product at run time, from a header that the host sends
@@ -231,12 +231,62 @@ For `Int8` operands, whose cores multiply whole blocks:
   values.
 - `M` is at least `m` and, like `K`, a multiple of 4, so that every block of
   rows and tile starts on a 32-bit word.
+
+With `kinds`, the design is a shared one (see [`SharedDesign`](@ref)): its cores
+run one program whatever the products are, a [`SharedStage`](@ref) of these
+kinds (see [`shared_kind`](@ref)), and the header of a product says which of
+them it is. The products are then of `BFloat16` matrices stored as such, and
+of these kinds. A header is a tile of B, which every
+row of the array is sent ahead of the product's own, and the buffer of headers
+holds one for each product. It is the last of the design's buffers, and those
+that the products do not use are given the same array. Without `remainder`,
+the cores have no code for a size along `K` that is not whole tiles, and the
+products have none.
 """
 Base.@kwdef struct GenericLayout
     cols::Int
     header::Int
     shims::Union{Nothing, Dict{String, Int}} = nothing
     canonical::Bool = false
+    kinds::Union{Nothing, Vector{DataType}} = nothing
+    remainder::Bool = true
+end
+
+"""
+    shared_kind(s::MatMulStage) -> Type
+
+What tells the code that a core of a shared design runs for the product `s`
+from that of another: `Tuple{F,O,R}` of the type of its function's
+[`Hole`](@ref) (`Nothing` without a function), the element type it is stored as
+and the rows of a tile it uses.
+"""
+shared_kind(s::MatMulStage) = Tuple{typeof(hole(s.fused)), s.out, s.tilerows}
+
+# The parts of a kind (see `shared_kind`).
+kind_function(::Type{Tuple{F, O, R}}) where {F, O, R} = F
+kind_rows(::Type{Tuple{F, O, R}}) where {F, O, R} = R
+
+# A kind in words, for a message.
+function describe_kind(::Type{Tuple{F, O, R}}) where {F, O, R}
+    f = F === Nothing ? "no function" : "the function $(epilogue(F))"
+    return "a product with $f, stored as $O, of which a core computes $R rows at a time"
+end
+
+# What a shared design takes: products of the design's kinds, of BFloat16
+# matrices stored as such.
+function check_shared(stages, kinds; a, b, k, remainder)
+    (a === BFloat16 && b === BFloat16) || error(
+        "IRON: a shared design computes products of BFloat16 matrices stored as such; got $a and $b"
+    )
+    for s in stages
+        shared_kind(s) in kinds || error(
+            "IRON: a shared design of $(length(kinds)) kinds of products was given one of another, $(describe_kind(shared_kind(s)))"
+        )
+        (remainder || s.K % k == 0) || error(
+            "IRON: this shared design computes products whose K is whole tiles of $k; got $(s.K)"
+        )
+    end
+    return nothing
 end
 
 """
@@ -298,6 +348,12 @@ function matmul_program(
         window::Integer = 2, a::Type = T, b::Type = T,
         generic::Union{Nothing, GenericLayout} = nothing,
     ) where {T}
+    # With `generic.kinds` the design is a shared one (see `GenericLayout`).
+    # What that changes below, each where `kinds` is asked for: the result
+    # FIFOs carry `T` and the fused arguments and the stack are those of the
+    # kinds, not of `stages`; a core runs one `SharedStage` and not a stage for
+    # each product; and the headers are tiles of B, one for each product, in
+    # the last buffer, which the unused buffers are given too.
     S = acctype(T)
     strips = T === Int8
     TA, TB = a, b
@@ -330,10 +386,13 @@ function matmul_program(
     1 <= minimum(s -> s.cols, stages) && maximum(s -> s.cols, stages) <= cols <= 8 ||
         error("IRON: the array has 8 columns of cores; a product uses between 1 and 8")
     generic === nothing || check_generic(T, stages, generic; a, b, m, k, n, rows)
+    kinds = generic === nothing ? nothing : generic.kinds
+    kinds === nothing || check_shared(stages, kinds; a, b, k, generic.remainder)
     # What the result FIFOs carry, and whether a tile is accumulated in place.
-    OC = any(s -> s.out === T || s.columns !== nothing, stages) ? T : S
+    # A shared design is the same for all products of its kinds.
+    OC = (kinds !== nothing || any(s -> s.out === T || s.columns !== nothing, stages)) ? T : S
     inplace = OC === S
-    Q = maximum(s -> nargs(s.fused), stages)
+    Q = kinds === nothing ? maximum(s -> nargs(s.fused), stages) : maximum(nargs ∘ kind_function, kinds)
     for s in stages
         (s.out === T || s.out === S) ||
             error("IRON: a product of $T is stored as $T or $S, not as $(s.out)")
@@ -392,7 +451,13 @@ function matmul_program(
         arguments in a design with tiles of $m x $k of $TA, got $Q"
     )
     arguments = arguments_tile(T, m, Q)
-    (; stack, used) = staged_core(TA, TB, stages; m, k, n)
+    (; stack, used) = if kinds === nothing
+        staged_core(TA, TB, stages; m, k, n)
+    else
+        columns = any(F -> reduces_columns(epilogue(kind_function(F))), kinds)
+        stack = columns ? COLUMN_STACK : FUSED_STACK
+        (; stack, used = core_bytes(TA, TB, OC, m, k, n, Q, stack))
+    end
     buffers = CoreBuffers{!inplace, is_decoded(TA), is_decoded(TB)}()
     used <= CORE_MEMORY || error(
         "IRON: tiles of $m x $k of $TA, $k x $n of $TB and $m x $n need $used bytes \
@@ -433,7 +498,9 @@ function matmul_program(
     rt = Runtime()
     for c in 1:cols, r in 1:rows
         core_stages = Any[]
+        kinds === nothing || push!(core_stages, SharedStage{m, Tuple{kinds...}, c, generic.remainder}())
         for s in stages
+            kinds === nothing || break
             groups = s.N ÷ (rows * n)
             F = typeof(hole(s.fused))
             if generic !== nothing
@@ -500,7 +567,11 @@ function matmul_program(
     buffer!(i, tile) = get!(held, i, tile) === tile || error(
         "IRON: buffer $i of the design is used as a $(held[i]) and as a $tile"
     )
-    generic === nothing || buffer!(generic.header, Tile{TA, Tuple{ma, ka * header_tiles(T, cols, length(stages))}})
+    if kinds !== nothing
+        buffer!(generic.header, Tile{TB, Tuple{k, n * length(stages)}})
+    elseif generic !== nothing
+        buffer!(generic.header, Tile{TA, Tuple{ma, ka * header_tiles(T, cols, length(stages))}})
+    end
     descriptors = Descriptors(generic === nothing ? nothing : generic.shims)
     for (index, s) in enumerate(stages)
         groups = s.N ÷ (rows * n)
@@ -619,6 +690,8 @@ function matmul_program(
             foreach(t -> await!(rt, t), sent)
         end
     end
+    # A shared design has its buffers whatever the products use of them.
+    kinds === nothing || foreach(i -> get!(held, i, held[generic.header]), 1:generic.header)
     all(i -> haskey(held, i), 1:maximum(keys(held))) ||
         error("IRON: the products' buffers must be numbered from 1 without gaps")
     return Program(npu2, rt, Type[held[i] for i in 1:length(held)])
@@ -685,30 +758,48 @@ function generic_columns(N::Integer, n::Integer, rows::Integer)
     return (; groups, columns)
 end
 
+# What the header of the product `s` tells its sizes with, whatever the cores
+# that read it: the values of `HEADER_FIELDS` but for `active`.
+function header_sizes(s::MatMulStage; k::Integer, n::Integer, rows::Integer, strips::Bool = false)
+    full, partial = s.K ÷ k, s.K % k != 0
+    (; groups, columns) = generic_columns(s.N, n, rows)
+    # The tiles of the terms added to the product follow its own.
+    full += sum(t -> t[3] ÷ k, s.more; init = 0)
+    # The last tile of `Int8` operands is whole: the host fills it up.
+    return (;
+        s.bands, groups, columns, last = n, full = full + (strips && partial),
+        k0 = (partial && !strips) ? k - s.K % k + 1 : 1,
+    )
+end
+
 """
-    generic_headers(stages; k, n, rows, cols) -> Matrix{Int}
+    generic_headers(stages; k, n, rows, cols, kinds=nothing) -> Matrix{Int}
 
 The headers of the products `stages` of a shape-generic design with tiles of `k`
 columns of A and `n` of B on `rows x cols` cores: column `(i - 1) * cols + c`
 holds the values for column `c` of the array in product `i`, in the order of
-`HEADER_FIELDS`, as [`GenericStage`](@ref) reads them.
+`HEADER_FIELDS`, as [`GenericStage`](@ref) reads them. For a shared design of
+the kinds `kinds`, a product has one header, column `i`, with the values of
+`SHARED_FIELDS` (see [`SharedStage`](@ref)).
 """
 function generic_headers(
         stages::AbstractVector{MatMulStage}; k::Integer, n::Integer, rows::Integer, cols::Integer,
-        strips::Bool = false,
+        strips::Bool = false, kinds::Union{Nothing, Vector{DataType}} = nothing,
     )
-    headers = zeros(Int, length(HEADER_FIELDS), cols * length(stages))
-    for (i, s) in enumerate(stages), c in 1:cols
-        full, partial = s.K ÷ k, s.K % k != 0
-        (; groups, columns) = generic_columns(s.N, n, rows)
-        # The tiles of the terms added to the product follow its own.
-        full += sum(t -> t[3] ÷ k, s.more; init = 0)
-        # The last tile of `Int8` operands is whole: the host fills it up.
-        values = (;
-            s.bands, groups, columns, last = n, full = full + (strips && partial),
-            k0 = (partial && !strips) ? k - s.K % k + 1 : 1, active = Int(c <= s.cols),
-        )
-        headers[:, (i - 1) * cols + c] = [values[name] for name in HEADER_FIELDS]
+    shared = kinds !== nothing
+    fields = shared ? SHARED_FIELDS : HEADER_FIELDS
+    headers = zeros(Int, length(fields), (shared ? 1 : cols) * length(stages))
+    for (i, s) in enumerate(stages)
+        sizes = header_sizes(s; k, n, rows, strips)
+        if shared
+            values = (; sizes..., s.cols, kind = something(findfirst(==(shared_kind(s)), kinds)))
+            headers[:, i] = [values[name] for name in fields]
+        else
+            for c in 1:cols
+                values = (; sizes..., active = Int(c <= s.cols))
+                headers[:, (i - 1) * cols + c] = [values[name] for name in fields]
+            end
+        end
     end
     return headers
 end
@@ -863,12 +954,15 @@ function generic_sequence!(
     whole_b = 1:(kb * full)
     tail_b = block_rows(TB, cld(s.K, k) - 1, s.K, k)
     header(c) = generic.header => (H -> view(H, :, ((index - 1) * cols + c - 1) * ka .+ (1:ka)))
+    # The header of a shared design is a tile of B, for all columns of the array.
+    shared = generic.kinds !== nothing
+    shared_header = generic.header => (H -> view(H, :, (index - 1) * n .+ (1:n)))
     # The cores of a column that the product does not use only read its header.
     # The sequence waits for such a transfer only if another product follows,
     # whose transfers take the same buffer descriptors.
-    idle = [
-        issue!(d, rt, producer(a_in[c]), [header(c)]; wait = !final) for c in (s.cols + 1):cols
-    ]
+    idle = shared ? Transfer[] : [
+            issue!(d, rt, producer(a_in[c]), [header(c)]; wait = !final) for c in (s.cols + 1):cols
+        ]
     ready!(d, idle)
     # The tiles of the sets before the last, `before` of them, are written to the
     # result `columns` columns apart, each over the columns that the one before
@@ -909,7 +1003,9 @@ function generic_sequence!(
                 push!(parts, ta => (A -> view(A, i, 1:Kt)))
             end
             repeat = groups
-            if band == 1 && groups > 1 && 2 * length(parts) + 1 > SHIM_DESCRIPTORS ÷ 2
+            if shared
+                # Nothing goes ahead of the blocks on A's FIFO.
+            elseif band == 1 && groups > 1 && 2 * length(parts) + 1 > SHIM_DESCRIPTORS ÷ 2
                 # A block of this many parts is sent in one transfer for all
                 # its sets, and the header in one of its own: two columns of
                 # the array share the descriptors of a shim tile.
@@ -934,6 +1030,7 @@ function generic_sequence!(
                 j = start ÷ cb .+ (1:nb)
                 length(queued[r]) >= window && retire!(d, rt, popfirst!(queued[r]))
                 parts = Pair{Int, Any}[]
+                (shared && band == 1 && group == 1) && push!(parts, shared_header)
                 isempty(whole_b) || push!(
                     parts, s.b => (B -> PermutedDimsArray(reshape(view(B, whole_b, j), kb, full, nb), (1, 3, 2)))
                 )

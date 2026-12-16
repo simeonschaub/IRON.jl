@@ -2091,3 +2091,438 @@ end
     sixth = findfirst(x -> x === results[6], first(IRON.run_slots(statements)))
     @test sixth in scheduled[1].arrays && sixth in scheduled[2].arrays
 end
+
+@testset "shared designs" begin
+    d, N = 128, 16
+    T = BFloat16
+    unit, x, z, q, h, out = host_array(T, d, d), host_array(T, d, N), host_array(T, d, N), host_array(T, 4d, N),
+        host_array(T, 4d, N), host_array(T, d, N)
+    Wq, bq, W1, W2, c2 = host_array(T, 4d, d), host_array(T, 4d), host_array(T, 4d, d), host_array(T, d, 4d), host_array(T, d)
+    logits, Wout = host_array(Float32, 95, N), host_array(T, 95, d)
+    first!() = @fuse begin
+        z .= T.(layernorm(unit * x))
+        q .= T.(Wq * z .+ bq)
+    end
+    second!() = @fuse begin
+        h .= T.(relu.(W1 * z))
+        out .= T.(unit * x .+ W2 * h .+ c2)
+        logits .= Wout * out
+    end
+    stages(f) = IRON.launch_stages(queued(f))
+    # A build that is not run: these tests are of what is asked of one.
+    unbuilt = nothing
+    fails(err) = _ -> throw(err)
+    forms() = count(key -> key isa Tuple && first(key) === :shared, collect(keys(IRON.GENERIC_DESIGNS)))
+    IRON.empty_plans!()
+
+    # A design is made by a dry run: the launches are recorded and not run, and
+    # what they were to store cannot be read until the dry run is over.
+    z.undefined = "not stored yet"
+    design = IRON.SharedDesign(; compiling = unbuilt) do
+        @test IRON.SHARED[] === nothing && IRON.DRY_RUN[] !== nothing
+        first!()
+        @test_throws "dry run for an `IRON.SharedDesign`" IRON.check_defined(q)
+        @test_throws "dry run for an `IRON.SharedDesign`" IRON.check_defined(z)
+        IRON.check_defined(x)
+        second!()
+        @test_throws "is in another's" IRON.SharedDesign(first!; compiling = unbuilt)
+    end
+    @test IRON.DRY_RUN[] === nothing && q.undefined === nothing && z.undefined == "not stored yet"
+    z.undefined = nothing
+    # A layer normalization, a product with a bias (twice), one with a `relu`
+    # and one stored as `Float32`. The first needs tiles of 128 rows.
+    @test length(design.kinds) == 4 && design.rows == 128 && !design.draft && !design.remainder
+    @test [IRON.kind_rows(k) for k in design.kinds] == [128, 128, 128, 16]
+    @test design.kinds[4].parameters[1:2] == Core.svec(Nothing, Float32)
+    @test occursin("4 kinds", sprint(show, design)) && occursin("128 rows", sprint(show, design))
+    @test IRON.SHARED[] === nothing && IRON.shared_mode() === nothing
+    # A second dry run adds to the kinds of a design, in a new one.
+    doubled!() = @fuse q .= T.(2.0f0 .* (Wq * z))
+    more = IRON.SharedDesign(() -> (first!(); doubled!()), design; compiling = unbuilt)
+    @test more.kinds[1:4] == design.kinds && length(more.kinds) == 5 && more.id == design.id + 1 && more.rows == 128
+    @test length(design.kinds) == 4
+    @test_throws "recorded no product" IRON.SharedDesign(() -> nothing; compiling = unbuilt)
+    # Without a function of tall columns the tiles have 64 rows.
+    small = IRON.SharedDesign(doubled!; compiling = unbuilt)
+    @test small.rows == 64 && first(IRON.shared_layout(stages(doubled!), small)).m == 64
+
+    IRON.shared(design) do
+        @test IRON.shared_mode() == (design.id, UInt[IRON.fused_world(f) for f in design.functions])
+        # Every launch has tiles of 128 rows, whatever its products need, and the
+        # result tiles carry `BFloat16`.
+        for f in (first!, second!)
+            layout, padded = IRON.shared_layout(stages(f), design)
+            @test (layout.m, layout.k, layout.n, layout.rows) == (128, 64, 4, 4)
+            @test all(s -> IRON.shared_kind(s) in design.kinds, layout.stages)
+        end
+        @test IRON.fits_launch(Val(:matmul), stages(second!))
+        layout, padded = IRON.shared_layout(stages(second!), design)
+        @test [s.tilerows for s in layout.stages] == [128, 128, 16]
+        # A product has one header, which says which kind it is and how many
+        # columns of the array compute it, after the sizes that a shape-generic
+        # design reads too.
+        @test IRON.SHARED_FIELDS == (:bands, :groups, :columns, :last, :full, :k0, :cols, :kind)
+        headers = IRON.generic_headers(layout.stages; layout.k, layout.n, layout.rows, cols = 8, kinds = design.kinds)
+        @test size(headers) == (length(IRON.SHARED_FIELDS), 3)
+        field(name) = headers[findfirst(==(name), IRON.SHARED_FIELDS), :]
+        @test field(:kind) == [3, 2, 4] && field(:full) == [2, 2 + 8, 2] && field(:cols) == [s.cols for s in layout.stages]
+        own = IRON.generic_headers(layout.stages; layout.k, layout.n, layout.rows, cols = 8)
+        for name in (:bands, :groups, :columns, :last, :full, :k0)
+            @test field(name) == own[findfirst(==(name), IRON.HEADER_FIELDS), 1:8:end]
+        end
+        # The design has 16 buffers whatever a launch uses, the headers last:
+        # a tile of B for each product, sent to every row of the array ahead
+        # of the product's own tiles.
+        program = IRON.generic_program(layout; cols = 8, header = 16, kinds = design.kinds)
+        @test length(program.argtypes) == 16
+        @test program.argtypes[16] === Tile{BFloat16, Tuple{64, 4 * 3}} && program.argtypes[15] === program.argtypes[16]
+        to_rows = [t for t in IRON.transfers(program.runtime) if startswith(t.endpoint.fifo.name, "b_in")]
+        @test count(t -> first(first(t.parts)) == 16, to_rows) == 3 * 4
+        @test !any(t -> any(p -> first(p) == 16, t.parts), [t for t in IRON.transfers(program.runtime) if startswith(t.endpoint.fifo.name, "a_in")])
+        canonical = IRON.generic_program(layout; cols = 8, header = 16, canonical = true, kinds = design.kinds)
+        mlir = generate_mlir(canonical)
+        @test count("aie.core", mlir) >= 32
+        # The cores of another launch of these kinds are the same.
+        other, _ = IRON.shared_layout(stages(first!), design)
+        same = generate_mlir(IRON.generic_program(other; cols = 8, header = 16, canonical = true, kinds = design.kinds))
+        @test same == mlir
+    end
+    # A size along `K` that is not whole tiles is a last pair of tiles that
+    # overlaps the one before, as on a shape-generic design. The cores have the
+    # code for it only if the dry run recorded such a product.
+    partial!() = @fuse q .= T.(host_array(T, 4d, 100) * host_array(T, 100, N) .+ bq)
+    IRON.shared(design) do
+        @test IRON.shared_layout(stages(partial!), design) === nothing
+        @test launch_ranges(queued(partial!)) == [1:1]
+    end
+    IRON.shared(design; strict = true) do
+        launch = only(last(IRON.schedule(queued(partial!))))
+        @test_throws "is not whole tiles of 64" IRON.check_shared_launch(launch, design, true)
+    end
+    whole = IRON.SharedDesign(() -> (first!(); partial!()), design; compiling = unbuilt)
+    @test whole.remainder && whole.kinds == design.kinds
+    @test IRON.SharedDesign(first!, whole; compiling = unbuilt).remainder
+    IRON.shared(whole) do
+        layout, padded = IRON.shared_layout(stages(partial!), whole)
+        @test all(p -> p.a === p.b === nothing, padded)
+        headers = IRON.generic_headers(layout.stages; layout.k, layout.n, layout.rows, cols = 8, kinds = whole.kinds)
+        k0 = findfirst(==(:k0), IRON.SHARED_FIELDS)
+        @test headers[k0, 1] == 64 - 36 + 1 && headers[k0 - 1, 1] == 1
+        # That code is a second copy of the loops over a pair of tiles.
+        layout, _ = IRON.shared_layout(stages(first!), whole)
+        program(design) = IRON.generic_program(
+            layout; cols = 8, header = 16, canonical = true, design.kinds, design.remainder,
+        )
+        @test length(generate_mlir(program(whole))) > length(generate_mlir(program(design))) + 10_000
+        @test IRON.shared_form_key(whole, layout.n) != IRON.shared_form_key(design, layout.n)
+        @test_throws "whose K is whole tiles of 64" IRON.generic_program(
+            first(IRON.shared_layout(stages(partial!), whole)); cols = 8, header = 16, design.kinds, design.remainder,
+        )
+    end
+
+    # What a shared design does not take runs as it does outside the scope, and
+    # asking is no error: a product of `Int8` matrices, one of fewer than 16
+    # columns, a kind that the dry run did not record, and what the tiles of
+    # the design do not hold but those of the launch's own design do.
+    refused = [
+        () -> @fuse(host_array(Int32, 64, 64) .= host_array(Int8, 64, 64) * host_array(Int8, 64, 64)),
+        () -> @fuse(host_array(Float32, 64, 8) .= host_array(T, 64, 64) * host_array(T, 64, 8)),
+        doubled!,
+        () -> @fuse(host_array(Float32, 100, N) .= softmax(host_array(T, 100, 128) * host_array(T, 128, N); dims = 1)),
+        () -> @fuse(host_array(Float32, 100, N) .= layernorm(host_array(T, 100, 128) * host_array(T, 128, N))),
+        () -> @fuse(host_array(T, 64, N) .= T.(host_array(T, 64, 64) * host_array(T, 64, N) .+ host_array(T, 64, 128) * host_array(T, 128, N))),
+    ]
+    for f in refused
+        outside = launch_ranges(queued(f))
+        IRON.shared(design) do
+            @test IRON.shared_layout(stages(f), design) === nothing
+            @test IRON.shared_takes(stages(f)) === nothing
+            @test IRON.fits_launch(Val(:matmul), stages(f))
+            @test IRON.scope_form_key(Val(:matmul), stages(f)) === nothing
+            @test launch_ranges(queued(f)) == outside
+        end
+    end
+    # With `strict`, such a launch is an error that says why, before anything
+    # is compiled for it.
+    IRON.shared(design; strict = true) do
+        @test IRON.SHARED_STRICT[]
+        launch = only(last(IRON.schedule(queued(doubled!))))
+        @test_throws "the dry run did not record a product with the function" IRON.check_shared_launch(launch, design, true)
+        launch = only(last(IRON.schedule(queued(refused[1]))))
+        @test_throws "does not compute products of these operands and sizes" IRON.check_shared_launch(launch, design, true)
+        @test IRON.check_shared_launch(only(last(IRON.schedule(queued(first!)))), design, true) === nothing
+    end
+    @test !IRON.SHARED_STRICT[]
+    @test_throws "was given one of another" IRON.generic_program(
+        first(IRON.shared_layout(stages(second!), design)); cols = 8, header = 16, kinds = design.kinds[1:1],
+    )
+
+    # A plan is for the compiled form of its design: what the form is compiled
+    # for is the tiles and the kinds with their code, and two designs of the
+    # same kinds share it. Nothing of a design is counted or kept in it.
+    layout = first(IRON.shared_layout(stages(first!), design))
+    twin = IRON.SharedDesign(() -> (first!(); second!()); compiling = unbuilt)
+    @test twin.id != design.id && twin.kinds == design.kinds
+    @test IRON.shared_form_key(design, layout.n) == IRON.shared_form_key(twin, layout.n)
+    @test IRON.shared_form_key(design, layout.n) != IRON.shared_form_key(more, layout.n)
+    @test IRON.shared(() -> IRON.scope_form_key(Val(:matmul), stages(first!)), design) == IRON.shared_form_key(design, layout.n)
+    @test IRON.scope_form_key(Val(:matmul), stages(first!)) === nothing
+    @test fieldnames(IRON.SharedDesign) == (:id, :rows, :remainder, :kinds, :functions, :draft)
+
+    # A build that fails leaves nothing behind: the design is not made, and
+    # the next one builds again.
+    @test forms() == 0
+    @test_throws "6000 bytes of stack" IRON.SharedDesign(first!; compiling = fails(ErrorException("the cores need 6000 bytes of stack")))
+    @test forms() == 0 && isempty(IRON.PLANS)
+    # Kinds whose code does not fit a core are an error that names them, where
+    # the design is made.
+    message = try
+        IRON.SharedDesign(() -> (first!(); second!()); compiling = fails(IRON.ProgramOverflow("core_0_2", 1200)))
+    catch err
+        sprint(showerror, err)
+    end
+    @test occursin("1200 bytes more than the program memory", message) && occursin("Record fewer kinds", message)
+    @test count("a product with", message) == 4 && occursin("stored as Float32, of which a core computes 16 rows at a time", message)
+    # That a form does not fit is remembered, as for a shape-generic design:
+    # the launches with these tiles then run as outside the scope.
+    # Every width of tile that a launch can have was asked for.
+    @test IRON.shared_widths(128) == (4, 8, 16) && IRON.shared_widths(64) == (4, 8, 16, 32, 64)
+    @test forms() == 3 && all(n -> IRON.GENERIC_DESIGNS[IRON.shared_form_key(design, n)] === nothing, (4, 8, 16))
+    IRON.shared(design) do
+        @test IRON.shared_takes(stages(first!)) === nothing
+        @test IRON.fits_launch(Val(:matmul), stages(first!))
+        @test IRON.scope_form_key(Val(:matmul), stages(first!)) === nothing
+    end
+    IRON.empty_plans!()
+    @test forms() == 0
+    IRON.shared(() -> @test(IRON.shared_takes(stages(first!)) !== nothing), design)
+
+    # With `strict`, a launch whose form does not fit is an error too.
+    IRON.shared_form(design, 4; compiling = fails(IRON.ProgramOverflow("core_0_2", 8)))
+    IRON.shared(design; strict = true) do
+        launch = only(last(IRON.schedule(queued(first!))))
+        @test_throws "does not fit a core in the tiles of this launch" IRON.check_shared_launch(launch, design, true)
+        # A scope in a strict one is strict unless it says otherwise.
+        IRON.shared(() -> @test(IRON.SHARED_STRICT[]), twin)
+        IRON.shared(() -> @test(!IRON.SHARED_STRICT[]), twin; strict = false)
+    end
+    IRON.empty_plans!()
+    # A plan made because the form did not fit is not kept as the plan on the
+    # form, and a launch without a plan has none to keep.
+    @test IRON.keeps_plan(nothing, :plan) && !IRON.keeps_plan(nothing, nothing)
+    @test !IRON.keeps_plan(IRON.shared_form_key(design, 4), :own) && !IRON.on_shared(:own)
+
+    # A design is compiled for every width of tile when it is made, from a
+    # program that is the one of a launch of that width.
+    programs, asked = Any[], ReentrantLock()
+    capture(build) = (@lock(asked, push!(programs, build.program)); throw(IRON.ProgramOverflow("core_0_2", 8)))
+    @test_throws "more than the program memory" IRON.compile_forms(design; compiling = capture)
+    @test length(programs) == 3 && forms() == 3
+    launched = IRON.generic_program(layout; cols = 8, header = 16, canonical = true, design.kinds, design.remainder)
+    @test layout.n == 4 && generate_mlir(launched) in map(generate_mlir, programs)
+    IRON.empty_plans!()
+    empty!(programs)
+    @test_throws "1 kind of products" IRON.SharedDesign(doubled!; compiling = capture)
+    @test length(programs) == 5
+    # Whatever the first kind is: here one that uses 16 rows of a tile of 128.
+    @test_throws "2 kinds of products" IRON.SharedDesign(; compiling = capture) do
+        @fuse logits .= Wout * out
+        @fuse z .= T.(layernorm(unit * x))
+    end
+    @test length(programs) == 8
+    IRON.empty_plans!()
+
+    # A run has a schedule for each design it runs on, and one outside
+    # `IRON.shared`, whose key is what it is without shared designs.
+    IRON.schedule(queued(first!))
+    @test only(keys(IRON.SCHEDULES)) isa Tuple{Bool, Any} && isconcretetype(typeof(only(keys(IRON.SCHEDULES))))
+    IRON.shared(() -> IRON.schedule(queued(first!)), design)
+    IRON.shared(() -> IRON.schedule(queued(first!)), twin)
+    IRON.shared(() -> IRON.schedule(queued(first!)), twin)
+    @test length(IRON.SCHEDULES) == 3
+    @test count(key -> key isa Tuple{Bool, Tuple{Int, Vector{UInt}}, Any}, collect(keys(IRON.SCHEDULES))) == 2
+    IRON.empty_plans!()
+
+    # A design that adds to one of shorter tiles cannot take what needs taller
+    # ones, and says so.
+    @test_throws r"tiles of 64 rows, and the dry run recorded what needs tiles of 128: a product with the function .*normalizer" IRON.SharedDesign(
+        () -> (doubled!(); first!()), small; compiling = unbuilt,
+    )
+    @test IRON.SharedDesign(doubled!, small; compiling = unbuilt).kinds == small.kinds
+    # How the dry run groups its products into launches does not matter.
+    apart = IRON.SharedDesign(; compiling = unbuilt) do
+        @fuse z .= T.(layernorm(unit * x))
+        @fuse q .= T.(Wq * z .+ bq)
+        second!()
+    end
+    @test apart.kinds == design.kinds && apart.rows == design.rows
+    @test occursin("1 kind of products", sprint(show, small))
+
+    # An error in the dry run leaves the arrays as they were, whether or not
+    # an `@fuse` expression in it had collected products.
+    @test all(a -> a.undefined === nothing, (z, q, h, out))
+    @test !IRON.dry_run()
+    @test_throws "stop" IRON.SharedDesign(; compiling = unbuilt) do
+        @test IRON.dry_run()
+        first!()
+        @fuse begin
+            out .= T.(unit * x)
+            z .= T.(unit * x)
+            error("stop")
+        end
+    end
+    @test !IRON.dry_run() && all(a -> a.undefined === nothing, (z, q, h, out))
+    # In an `@fuse` expression the dry run has a queue of its own: nothing of
+    # it is left to the expression, whose queue is what it was.
+    left = queued() do
+        own = IRON.pending()
+        try
+            IRON.SharedDesign(; compiling = unbuilt) do
+                @test isempty(own) && IRON.pending() === nothing
+                first!()
+                mul!(h, W1, z)
+                error("stop")
+            end
+        catch err
+            @test err == ErrorException("stop")
+        end
+        @test IRON.pending() === own
+        inner = IRON.SharedDesign(() -> (first!(); mul!(h, W1, z)); compiling = unbuilt)
+        @test length(inner.kinds) == 3 && IRON.pending() === own
+    end
+    @test isempty(left) && all(a -> a.undefined === nothing, (z, q, h))
+    # Tasks started in the dry run record as well, and the dry run waits for
+    # them. One that queues a product after the dry run has ended fails, and
+    # the product's destination is as it was.
+    busy = IRON.SharedDesign(; compiling = unbuilt) do
+        foreach(wait, [Threads.@spawn(foreach(_ -> first!(), 1:200)) for _ in 1:4])
+    end
+    @test length(busy.kinds) == 2
+    go = Base.Event()
+    late = Ref{Task}()
+    IRON.SharedDesign(; compiling = unbuilt) do
+        first!()
+        late[] = Threads.@spawn (wait(go); second!())
+    end
+    notify(go)
+    failure = try
+        fetch(late[])
+    catch err
+        sprint(showerror, err.task.exception)
+    end
+    @test occursin("after the dry run had ended", failure)
+    # Nobody may look at that error: what the task was to store cannot be
+    # read, and for it the dry run is over.
+    @test all(a -> a.undefined === nothing, (z, q))
+    @test all(a -> occursin("after the dry run had", a.undefined), (h, out, logits))
+    foreach(a -> a.undefined = nothing, (h, out, logits))
+    closed = IRON.DryRun()
+    @atomic closed.closed = true
+    Base.ScopedValues.with(IRON.DRY_RUN => closed) do
+        @test !IRON.dry_run()
+        @test_throws "after the dry run had ended" mul!(h, W1, z)
+        # An `@fuse` expression that fails there leaves what it collected
+        # undefined, as outside a dry run.
+        @test_throws "stop" @fuse (out .= T.(unit * x); error("stop"))
+    end
+    @test occursin("after the dry run had", h.undefined) && occursin("threw an error first", out.undefined)
+    foreach(a -> a.undefined = nothing, (h, out))
+
+    # A build that fails does not leave the others running, and the errors
+    # of all that fail are reported, each with where it came from.
+    IRON.empty_plans!()
+    running, ended = Threads.Atomic{Int}(0), Threads.Atomic{Int}(0)
+    function uneven(build)
+        Threads.atomic_add!(running, 1)
+        try
+            width = build.program.argtypes[2].parameters[2].parameters[2]
+            width == 4 && error("the build of width 4 failed")
+            sleep(0.3)
+            width == 16 && error("the build of width 16 failed")
+            throw(IRON.ProgramOverflow("core_0_2", 8))
+        finally
+            Threads.atomic_add!(ended, 1)
+            Threads.atomic_sub!(running, 1)
+        end
+    end
+    failed = try
+        IRON.compile_forms(design; compiling = uneven)
+    catch err
+        err
+    end
+    @test running[] == 0 && ended[] == 3
+    @test failed isa CompositeException && length(failed) == 2 && all(e -> e isa TaskFailedException, failed)
+    @test [e.task.exception.msg for e in failed] == ["the build of width 4 failed", "the build of width 16 failed"]
+    @test occursin("width 4 failed", sprint(showerror, failed)) && occursin("1 more exception", sprint(showerror, failed))
+    @test any(frame -> frame.func === :uneven, stacktrace(first(failed).task.backtrace))
+    IRON.empty_plans!()
+    lone = try
+        IRON.SharedDesign(first!; compiling = build -> build.program.argtypes[2].parameters[2].parameters[2] == 8 ? error("only this one") : throw(IRON.ProgramOverflow("core_0_2", 8)))
+    catch err
+        err
+    end
+    @test lone isa TaskFailedException && occursin("only this one", sprint(showerror, lone))
+    IRON.empty_plans!()
+
+    # With `strict`, a launch whose plan turns out not to be on the design is
+    # refused once it has the plan: here one given a plan of its own, as for a
+    # form that did not fit its cores when the launch asked for it.
+    IRON.shared(design; strict = true) do
+        arrays, numbers, launches = IRON.schedule(queued(first!))
+        launch = only(launches)
+        IRON.check_shared_launch(launch, design, true)
+        form = IRON.scope_form_key(Val(:matmul), launch.stages)
+        key = (true, form, Any[IRON.stage_kind(s) for s in launch.stages], launch.cols)
+        IRON.PLANS[key] = :own
+        @test_throws "does not run on the shared design" IRON.run_launch!(launch, arrays, numbers, true)
+        delete!(IRON.PLANS, key)
+    end
+    IRON.empty_plans!()
+
+    # With `IRON.SHAPE_GENERIC[]` off there is no shared design to make, and
+    # the launches of a scope run as outside it, which `strict` says.
+    IRON.SHAPE_GENERIC[] = false
+    try
+        @test_throws "`IRON.SHAPE_GENERIC[]` is off" IRON.SharedDesign(() -> error("not called"); compiling = unbuilt)
+        IRON.shared(design) do
+            @test IRON.shared_takes(stages(doubled!)) === nothing
+            @test launch_ranges(queued(doubled!)) == [1:1]
+        end
+        IRON.shared(design; strict = true) do
+            launch = only(last(IRON.schedule(queued(doubled!))))
+            @test_throws "`IRON.SHAPE_GENERIC[]` is off" IRON.check_shared_launch(launch, design, false)
+        end
+    finally
+        IRON.SHAPE_GENERIC[] = true
+    end
+    IRON.empty_plans!()
+
+    # Tasks that need the same form wait for the one that builds it.
+    builds = Threads.Atomic{Int}(0)
+    slow(_) = (Threads.atomic_add!(builds, 1); sleep(0.2); throw(IRON.ProgramOverflow("core_0_2", 8)))
+    results = fetch.([Threads.@spawn IRON.shared_form(design, layout.n; compiling = slow) for _ in 1:4])
+    @test all(isnothing, results) && builds[] == 1
+    IRON.empty_plans!()
+end
+
+# A function of a kind of a shared design, defined again below.
+shared_scale(x) = 2.0f0 * x
+
+@testset "another definition under a shared design" begin
+    T = BFloat16
+    W, x, y, z = host_array(T, 64, 64), host_array(T, 64, 16), host_array(T, 64, 16), host_array(T, 64, 16)
+    scaled!() = @fuse y .= T.(shared_scale.(W * x))
+    plain!() = @fuse z .= T.(relu.(W * x))
+    design = IRON.SharedDesign(() -> (scaled!(); plain!()); compiling = nothing)
+    form() = IRON.shared_form_key(design, 4)
+    before = (IRON.shared(IRON.shared_mode, design), form())
+    @eval shared_scale(x) = 3.0f0 * x
+    after = Base.invokelatest() do
+        (IRON.shared(IRON.shared_mode, design), form())
+    end
+    # The form is compiled again, for all launches of the design: also for
+    # those of the kind whose function is what it was.
+    @test before[1][1] == after[1][1] == design.id && before[1][2] != after[1][2]
+    @test before[2] != after[2] && before[2][1:4] == after[2][1:4]
+    @eval shared_scale(x) = 2.0f0 * x
+end

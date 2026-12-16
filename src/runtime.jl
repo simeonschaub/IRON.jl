@@ -557,11 +557,13 @@ mutable struct RunCounts
     switches::Int
     seconds::Float64
     last::WeakRef
+    # The launches in `IRON.shared` that did not run on its design.
+    fallbacks::Int
 end
-const RUN_COUNTS = RunCounts(0, 0, 0.0, WeakRef(nothing))
+const RUN_COUNTS = RunCounts(0, 0, 0.0, WeakRef(nothing), 0)
 
 """
-    IRON.run_counts() -> (; runs, switches, designs, seconds)
+    IRON.run_counts() -> (; runs, switches, designs, seconds, fallbacks)
 
 What this session has run on the NPU since [`IRON.reset_run_counts!`](@ref): the
 number of runs of a design, which is the number of launches; how many of them
@@ -570,12 +572,15 @@ first; the number of designs that hold a hardware context now; and the time the
 runs took from their start to their end, in seconds. That includes the NPU's
 loading of a design that is not the one of the run before, and not what a
 design's first run does before it starts: opening the design and its hardware
-context.
+context. `fallbacks` is the number of launches in [`IRON.shared`](@ref) that
+did not run on its design, but on one of their own.
 """
 run_counts() = @lock DEVICE_LOCK (;
     RUN_COUNTS.runs, RUN_COUNTS.switches, designs = count(w -> w.value !== nothing, OPEN_DESIGNS),
-    RUN_COUNTS.seconds,
+    RUN_COUNTS.seconds, RUN_COUNTS.fallbacks,
 )
+
+count_fallback!() = @lock DEVICE_LOCK (RUN_COUNTS.fallbacks += 1; nothing)
 
 """
     IRON.reset_run_counts!()
@@ -584,7 +589,7 @@ Start the counts of [`IRON.run_counts`](@ref) again from zero.
 """
 function reset_run_counts!()
     @lock DEVICE_LOCK begin
-        RUN_COUNTS.runs = RUN_COUNTS.switches = 0
+        RUN_COUNTS.runs = RUN_COUNTS.switches = RUN_COUNTS.fallbacks = 0
         RUN_COUNTS.seconds = 0.0
     end
     return nothing

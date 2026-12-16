@@ -37,7 +37,7 @@ over `NPUArray`s without a product is an error rather than a loop on the host.
 `@fuse` also collects the products of its expression and runs them as one launch
 of one design, in which each core runs the products one after another as stages of
 its program and a result goes to the next product through its buffer. This matters
-more than it may seem: putting another design on the array takes about 2 ms, longer
+more than it may seem: putting another design on the array takes about 1.5 ms, longer
 than most of these products take. So a network is a function:
 
 ```julia
@@ -63,6 +63,95 @@ host arrays, where `@fuse` changes nothing.
 
 How an expression becomes launches is the subject of the developer
 documentation, starting at [From `@fuse` to a launch](@ref).
+
+## One design for many launches
+
+A program that needs the host between its launches, or that has more products
+than a launch takes, runs several launches again and again. If each has a
+design of its own, the NPU loads a design for every launch, about 1.5 ms each
+time. An [`IRON.SharedDesign`](@ref) is one design for all of them. Here the
+two layers of a network are a launch each, with the hidden activations on the
+host in between:
+
+```julia
+@fuse hidden!(h, x) = (h .= BFloat16.(relu.(W1 * x .+ b1)); nothing)
+@fuse classify!(y, h) = (y .= softmax(W2 * h .+ b2; dims = 1); nothing)
+
+function forward!(y, h, x)
+    hidden!(h, x)
+    IRON.dry_run() || record!(statistics, Array(h))   # the host reads `h`: two launches
+    classify!(y, h)
+    return y
+end
+
+design = IRON.SharedDesign(() -> forward!(y, h, x))   # a dry run: nothing is computed
+
+IRON.shared(design) do
+    for batch in batches
+        copyto!(x, batch)
+        forward!(y, h, x)           # both launches run on `design`
+        push!(predictions, map(argmax, eachcol(Array(y))))
+    end
+end
+```
+
+`IRON.SharedDesign(f)` calls `f` to see which products the program has, and
+computes none of them. So the arrays keep what they held, and reading one that
+a product was to store into is an error in the dry run: the `Array(y)` of the
+loop above belongs in [`IRON.shared`](@ref), not in what the design is made
+from, and what the program reads between its launches is left out where
+[`IRON.dry_run`](@ref) says so. Only the products count, not how they are
+grouped into launches, so the dry run need not end a launch where the program
+does. Everything else that `f` does is done for real, a design written by
+hand that it runs with [`run!`](@ref) included.
+
+The cores of the design run one program, which reads from the header of each
+product what *kind* it is: one of the fused functions of the recorded launches,
+with the element type of the result. A kind is in the program once, however
+many products and launches have it, and all of them add up their tiles with the
+same code. So the design does not depend on which products a launch has or in
+what order, and a launch is only another sequence of transfers for it. The
+design is compiled when it is made, for each width of tile that a launch can
+have: 3 to 5 builds at once, 15 to 30 seconds unless the on-disk cache has
+them. Making it is an error if the code of its kinds does not fit a core.
+
+With 784 inputs, 256 hidden units, 10 classes and batches of 64, a batch of
+this network took 3.0 ms with a design for each launch and 0.33 ms on the
+shared one. As one launch, with both layers under one `@fuse` and nothing
+between them, it took 0.21 ms: a shared design is for programs that cannot be
+one launch.
+
+What runs on a shared design is launches of products of matrices stored as
+`BFloat16`, with results stored as `BFloat16` or `Float32`, of at least 16
+columns, with at most 15 arrays to a launch. Other launches in the scope run
+as they do outside it, each on a design of its own:
+
+- a launch with a kind that the dry run did not record, or with a function of
+  columns that are longer than a tile;
+- a product whose inner size is not whole tiles of 64 (784 is 12 tiles and a
+  part of one), unless the dry run recorded one: the code for the last,
+  shorter part of a product is about 3.7 KiB of the 16 KiB of a core, so a
+  design has it only if its program needs it;
+- products of `Int8` matrices or of operands in lower precision, and
+  convolutions.
+
+[`IRON.run_counts`](@ref) counts these launches as `fallbacks`, and
+`IRON.shared(f, design; strict = true)` makes one an error that says why the
+design does not take it. Two things in a scope are no launches of this kind,
+and are neither counted nor refused: a broadcast without a matrix product in
+it, such as `y .= x .+ 1`, which the host computes (only what is fused into a
+product runs on the cores), and a design written by hand, with kernels of its
+own, that [`run!`](@ref) runs.
+
+`IRON.SharedDesign(f, design)` makes a design with the kinds of `design` and
+those of another dry run, in tiles of the same rows: it is an error if the new
+products need taller ones.
+
+The tiles of a shared design have 64 rows, or 128 if a recorded launch has a
+function of columns that long, whatever its other products need, and the
+design uses all of the array. That costs a small product some time, and the
+code of all kinds has to fit a core's 16 KiB together, so for a single large
+network a launch on its own design is the better choice.
 
 ## Storing into existing arrays
 

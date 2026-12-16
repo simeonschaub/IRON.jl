@@ -183,14 +183,23 @@ struct MatMulPlan
     header::Union{Nothing, NPUArray}
     # Held for a call: the stand-ins are the plan's.
     lock::ReentrantLock
+    # Whether the design is a compiled form of a shared one.
+    shared::Bool
 end
 
 # The layout of a launch of `products` and how each array is used in it, or `nothing`
 # if the products cannot share a launch. `stage` is what is needed to make the plan:
 # for every product, the sizes of padded stand-ins for A, B and C (`nothing` where the
 # array is used directly). With `generic` the layout is that of a shape-generic
-# design, which takes the columns as they are (see `generic_width`).
-function launch_layout(products::AbstractVector{StageInfo}; generic::Bool = false)
+# design, which takes the columns as they are (see `generic_width`), and with
+# `shared` that of a shared design with tiles of that many rows.
+#
+# One product that has no layout is an error that says why. With `quiet` there
+# is none then either: the caller has another layout to try.
+function launch_layout(
+        products::AbstractVector{StageInfo}; generic::Bool = false, shared::Int = 0, quiet::Bool = false,
+    )
+    refuse(why) = (quiet || length(products) > 1) ? nothing : error(why)
     T = operand_type(first(products))
     all(product -> operand_type(product) === T, products) || return nothing
     # The products of a launch share its FIFOs, and so what their operands are
@@ -212,6 +221,9 @@ function launch_layout(products::AbstractVector{StageInfo}; generic::Bool = fals
     # a tall one, with narrower tiles of B to fit the core's memory.
     deep = generic && TA === TB === BFloat16 &&
         any(product -> reduces_columns(product.fused) && last(choices.m) < product.size[1] <= TALL_ROWS, products)
+    # The tiles of a shared design are the same for all its launches.
+    (shared > 0 && deep && shared < TALL_ROWS) && return nothing
+    deep = deep || shared == TALL_ROWS
     deep && (choices = (m = 16:16:TALL_ROWS, k = choices.k, n = choices.n))
     # A B in chunks is used as it is stored: its tiles are whole chunks, and what
     # it is padded to are the columns of the product.
@@ -228,7 +240,7 @@ function launch_layout(products::AbstractVector{StageInfo}; generic::Bool = fals
     # A function of columns that do not fit a tile is computed in a pass of its
     # own, which sends its blocks in the operands' element type.
     tall(product) = reduces_columns(product.fused) && product.size[1] > last(choices.m)
-    OC = any(product -> product.out === T || tall(product), products) ? T : S
+    OC = (shared > 0 || any(product -> product.out === T || tall(product), products)) ? T : S
     # Results of `Int8` products go through the result FIFOs in one element type.
     (T === Int8 && !all(product -> product.out === first(products).out, products)) && return nothing
     # A tile that is decoded is whole runs of 32 codes down its columns.
@@ -237,19 +249,19 @@ function launch_layout(products::AbstractVector{StageInfo}; generic::Bool = fals
     # takes two of their elements each, so half as many rows fit a tile.
     limits = map(products) do product
         O = product.out
-        (O === OC || O === S) || error(
+        (O === OC || O === S) || quiet || error(
             "IRON: a product of $T matrices is stored as $S, or as $T by a fused \
             conversion; got a destination of $O"
         )
         O === OC ? last(choices.m) : last(choices.m) ÷ 2
     end
+    all(product -> product.out === OC || product.out === S, products) || return nothing
     # A function of columns that fit a tile is computed by the core that holds
     # the column, so the product is one tile high, which may take a launch of
     # its own.
     for (product, limit) in zip(products, limits)
         (reduces_columns(product.fused) && !tall(product) && product.size[1] > limit) || continue
-        length(products) > 1 && return nothing
-        error(
+        return refuse(
             "IRON: a function of the columns of a matrix product stored as \
             $(product.out) next to results of $OC is computed in a tile of at most \
             $limit rows; this product has $(product.size[1])"
@@ -278,6 +290,10 @@ function launch_layout(products::AbstractVector{StageInfo}; generic::Bool = fals
     # 32, which a column of the tile must be a whole number of.
     (any(product -> product.out !== OC, products) || is_decoded(TA)) && (m = cld(m, 32) * 32)
     is_grouped(TA) && (m = BAND_ROWS)
+    if shared > 0
+        m <= shared || return nothing
+        m = shared
+    end
     Ks = [product.size[2] for product in products]
     plain = (generic && T === Int8) ? generic_inner(Ks) : staged ? inner_layouts(T, Ks) :
         [inner_layout(T, K) for K in Ks]
@@ -297,7 +313,9 @@ function launch_layout(products::AbstractVector{StageInfo}; generic::Bool = fals
     k = first(inner).k
     all(i -> i.k == k, inner) || return nothing
     for (product, i) in zip(products, inner)
-        (is_grouped(TA) && is_grouped(TB) && stored_size(TA, product.size[1:2])[2] != i.K) && error(
+        (is_grouped(TA) && is_grouped(TB) && stored_size(TA, product.size[1:2])[2] != i.K) || continue
+        quiet && return nothing
+        error(
             "IRON: a product of two matrices in chunks needs the size they share to \
             be a multiple of $BAND_ROWS; got $(product.size[2])"
         )
@@ -364,7 +382,7 @@ function launch_layout(products::AbstractVector{StageInfo}; generic::Bool = fals
         if tall(product)
             # Products that a shape-generic design would take together, which
             # did not fit its cores, are launches of their own.
-            (T === BFloat16 && O === S) || length(products) == 1 || return nothing
+            (T === BFloat16 && O === S) || (length(products) == 1 && !quiet) || return nothing
             (T === BFloat16 && O === S) || error(
                 "IRON: a function of the columns of a matrix product (`softmax`, or \
                 `sum` and `maximum` with `dims = 1`) with more than \
@@ -373,6 +391,7 @@ function launch_layout(products::AbstractVector{StageInfo}; generic::Bool = fals
             )
             # The pass sends the product through B's FIFO, and its result leaves
             # a tile half as high as a band of an A in chunks.
+            (!is_grouped(TA) && TB === T) || !quiet || return nothing
             (!is_grouped(TA) && TB === T) || error(
                 "IRON: a function of columns of more than $(last(choices.m)) rows is \
                 computed for a B stored as $T and an A stored as $T or a microfloat \
@@ -390,8 +409,7 @@ function launch_layout(products::AbstractVector{StageInfo}; generic::Bool = fals
         if !isempty(more)
             whole = all(Kt -> Kt % k == 0, (K, product.terms...))
             if !(generic && whole && last(padded).a === nothing && last(padded).b === nothing)
-                length(products) > 1 && return nothing
-                error(
+                return refuse(
                     "IRON: a sum of matrix products is computed on a shape-generic \
                     design, of matrices that it uses where they are: at least \
                     $(generic_minimum(T)) columns, at least a tile of rows, an even \
@@ -420,13 +438,11 @@ function launch_layout(products::AbstractVector{StageInfo}; generic::Bool = fals
         p.b === nothing || push!(replaced, ib)
         p.c === nothing || push!(replaced, ic)
     end
-    shared = any(i -> count(==(i), used) > 1, replaced)
-    if shared
-        length(products) == 1 && error(
+    if any(i -> count(==(i), used) > 1, replaced)
+        return refuse(
             "IRON: a matrix that is both operands of a product must be whole tiles, \
             and this $(first(products).size[1:2]) one needs padding; multiply a copy of it"
         )
-        return nothing
     end
     # Nor does a product read a stand-in of what one before it stores, which
     # would hold what the array had before the launch, or what is still in one.
@@ -446,8 +462,7 @@ function launch_layout(products::AbstractVector{StageInfo}; generic::Bool = fals
     # A design has a limited number of host buffers: a launch that takes more is
     # several.
     if buffers(layout) + generic > HOST_BUFFERS
-        length(products) > 1 && return nothing
-        error(
+        return refuse(
             "IRON: this product takes $(buffers(layout) + generic) host buffers, and \
             a design has at most $HOST_BUFFERS; add fewer terms in one product"
         )
@@ -495,6 +510,7 @@ end
 # design that is known not to fit its cores (see `generic_design`) is none.
 # Called with `PLANS_LOCK` held.
 function fits_launch(::Val{:matmul}, products::Vector{StageInfo})
+    shared_takes(products) === nothing || return true
     found = generic_layout(products)
     if found !== nothing
         layout = first(found)
@@ -518,10 +534,18 @@ function design_class(::Val{:matmul}, products::Vector{StageInfo})
 end
 
 # The plan of the launch of `products`, on a shape-generic design of `cols`
-# columns of cores if that is more than the launch needs (see `design_class`).
+# columns of cores if that is more than the launch needs (see `design_class`),
+# or on the shared design of the scope if that takes the launch.
 function make_plan(::Val{:matmul}, products::Vector{StageInfo}; cols::Int = 0)
-    found = generic_layout(products)
+    sharing = SHARED[]
+    found = @lock PLANS_LOCK shared_takes(products)
     overflowed = false
+    if found !== nothing
+        plan = matmul_plan(products, found...; generic = true, sharing)
+        plan === nothing || return plan
+        overflowed = true
+    end
+    found = generic_layout(products)
     if found !== nothing
         own = generic_cols(first(found).stages)
         plan = matmul_plan(products, found...; generic = true, cols = max(cols, own))
@@ -531,12 +555,32 @@ function make_plan(::Val{:matmul}, products::Vector{StageInfo}; cols::Int = 0)
         overflowed = true
     end
     found = launch_layout(products)
-    # Products that were to share a shape-generic design that turned out not to
-    # fit its cores, and that no design made for their sizes takes together,
+    # Products that were to share a shape-generic design, or a form of a shared
+    # one, that turned out not to fit its cores, and that no design made for
+    # their sizes takes together,
     # have no plan: `fits_launch` now says so, and they are scheduled again.
     found === nothing && overflowed && length(products) > 1 && return nothing
     found === nothing && error("IRON: these $(length(products)) products cannot share a launch")
     return matmul_plan(products, found...; generic = false)
+end
+
+# `build(workdir)` in a working directory of its own, for a design with tiles
+# of `m x k` of `TA`, `k x n` of `TB` and `m x n`. Whatever `aiecc` says of a
+# design that does not fit a core, the stack is what the functions fused into
+# `what` need more of.
+compiling_tiles(build, what, m, k, n, TA, TB) = in_workdir() do workdir
+    try
+        build(workdir)
+    catch
+        short = stack_shortfall(joinpath(workdir, "aiecc.log"))
+        short === nothing && rethrow()
+        error(
+            "IRON: the cores need $(short.needed) bytes of stack for the functions \
+            fused into $what, and its tiles of $m x $k of $TA, \
+            $k x $n of $TB and $m x $n leave \
+            $(short.given) of a core's $CORE_MEMORY bytes"
+        )
+    end
 end
 
 # The plan of the launch of `products` laid out as `layout`, with stand-ins of
@@ -545,32 +589,23 @@ end
 # `generic_design`).
 function matmul_plan(
         products::Vector{StageInfo}, layout::MatMulLayout, padded;
-        generic::Bool, cols::Int = generic_cols(layout.stages),
+        generic::Bool, cols::Int = generic_cols(layout.stages), sharing = nothing,
     )
     T = operand_type(first(products))
     TA, TB = layout.a, layout.b
     stages = layout.stages
-    # Whatever `aiecc` says of a design that does not fit a core, the stack is
-    # what the functions fused into the launch need more of.
-    compiling(build) = in_workdir() do workdir
-        try
-            build(workdir)
-        catch
-            short = stack_shortfall(joinpath(workdir, "aiecc.log"))
-            short === nothing && rethrow()
-            error(
-                "IRON: the cores need $(short.needed) bytes of stack for the functions \
-                fused into this launch, and its tiles of $(layout.m) x $(layout.k) of $TA, \
-                $(layout.k) x $(layout.n) of $TB and $(layout.m) x $(layout.n) leave \
-                $(short.given) of a core's $CORE_MEMORY bytes"
-            )
-        end
-    end
+    compiling(build) = compiling_tiles(build, "this launch", layout.m, layout.k, layout.n, TA, TB)
     # The design comes before the launch's buffers, which a launch whose design
     # does not fit the cores has no use for. The headers are the buffer after
     # all others.
     header = buffers(layout) + 1
-    shared = generic ? generic_design(layout; cols, header, compiling) : nothing
+    shared, kinds, remainder = nothing, nothing, true
+    if sharing !== nothing
+        cols, header, kinds, remainder = SHARED_COLS, HOST_BUFFERS, sharing.kinds, sharing.remainder
+        shared = shared_form(sharing, layout.n; compiling)
+    elseif generic
+        shared = generic_design(layout; cols, header, compiling)
+    end
     generic && shared === nothing && return nothing
     uses = [product.arrays for product in products]
     # The launch's buffers: the arrays used directly keep their positions, and
@@ -606,10 +641,10 @@ function matmul_plan(
         p.intermediate === nothing || push!(intermediates, NPUArray{stage.out}(undef, p.intermediate))
     end
     if generic
-        sequence = instructions(shared.compiled, generic_program(layout; cols, header, shared.shims))
+        sequence = instructions(shared.compiled, generic_program(layout; cols, header, shared.shims, kinds, remainder))
         return MatMulPlan(
             layout, sequence, inputs, intermediates, arguments, outputs,
-            header_array(layout; cols), ReentrantLock(),
+            header_array(layout; cols, kinds), ReentrantLock(), sharing !== nothing,
         )
     end
     program = if is_staged(products)
@@ -622,7 +657,7 @@ function matmul_plan(
         )
     end
     compiled = compiling(workdir -> compile(program; workdir))
-    return MatMulPlan(layout, compiled, inputs, intermediates, arguments, outputs, nothing, ReentrantLock())
+    return MatMulPlan(layout, compiled, inputs, intermediates, arguments, outputs, nothing, ReentrantLock(), false)
 end
 
 # What `aiecc` wrote to `log` about a core whose stack is too small: the stack it
@@ -758,24 +793,29 @@ function generic_layout(products::AbstractVector{StageInfo})
     found === nothing && return nothing
     layout, _ = found
     OC = any(s -> s.out === T, layout.stages) ? T : acctype(T)
-    for s in layout.stages
+    return generic_transfers_fit(layout, OC) ? found : nothing
+end
+
+# Whether the host's DMAs can move the products laid out as `layout` on a
+# shape-generic design whose result tiles carry `OC`: a band of A is resent for
+# every set of tiles of B, and the tiles of the result are written a stride of
+# 32-bit words apart that the host's DMA has the bits for.
+function generic_transfers_fit(layout::MatMulLayout, OC::Type)
+    return all(layout.stages) do s
         (; groups, columns) = generic_columns(s.N, layout.n, layout.rows)
-        # A band of A is resent for every set of tiles of B, and the tiles of the
-        # result are written a stride of 32-bit words apart that the host's DMA
-        # has the bits for.
-        groups <= 256 || return nothing
-        s.M * sizeof(OC) ÷ 4 * max(columns, layout.n) <= SHIM_DMA.max_stride || return nothing
+        groups <= 256 && s.M * sizeof(OC) ÷ 4 * max(columns, layout.n) <= SHIM_DMA.max_stride
     end
-    return found
 end
 
 # The program of the launch laid out as `layout` on a shape-generic design with
 # `cols` columns of cores, whose shim tiles are in the columns `shims` if that is
 # known; buffer `header` holds the headers. With `canonical`, the program the
 # design is compiled from (see `GenericLayout`).
-generic_program(layout::MatMulLayout; cols, header, shims = nothing, canonical = false) = matmul_program(
+generic_program(
+    layout::MatMulLayout; cols, header, shims = nothing, canonical = false, kinds = nothing, remainder = true,
+) = matmul_program(
     operand_family(layout.a), layout.stages; layout.m, layout.k, layout.n, layout.rows, layout.a, layout.b,
-    generic = GenericLayout(; cols, header, shims, canonical),
+    generic = GenericLayout(; cols, header, shims, canonical, kinds, remainder),
 )
 
 """
@@ -845,6 +885,455 @@ function generic_design(
     end
 end
 
+# --- shared designs ---------------------------------------------------------------
+
+# The columns of cores of a shared design: all of the array's.
+const SHARED_COLS = 8
+
+# The rows of the tiles a shared design can have: those of the tiles of other
+# products of `BFloat16` matrices, and those of a tall tile.
+const SHARED_ROWS = (last(tile_choices(BFloat16).m), TALL_ROWS)
+
+# The inner size of the tiles of a shared design.
+const SHARED_K = inner_layout(BFloat16, 1).k
+
+# The number of shared designs made in this session, which tells them apart.
+const SHARED_DESIGNS = Threads.Atomic{Int}(0)
+
+"""
+    IRON.SharedDesign(f)
+    IRON.SharedDesign(f, design)
+
+A design that the launches of a program share, so that the NPU does not load
+another design between them, which takes longer than most launches do (see
+[`IRON.run_counts`](@ref)):
+
+    design = IRON.SharedDesign(() -> forward!(y, x, weights))   # nothing is computed
+    IRON.shared(design) do
+        for batch in batches
+            copyto!(x, batch)
+            forward!(y, x, weights)       # functions under `@fuse`
+            use(Array(y))
+        end
+    end
+
+`f()` is a dry run of the program: its matrix products and convolutions are
+recorded and not computed, and the design is made for the *kinds* of product
+among them. A kind is a fused function, the element type the result is stored
+as, and how many rows of the product a core computes at a time, which follows
+from the rows of the product; its other sizes are not part of it. The cores of
+the design run one program that reads, ahead of every product, which kind it
+is. With a `design`, the result has its kinds as well; its tiles have the rows
+of that design's, and it is an error if `f` has a product that needs taller
+ones.
+
+In the dry run the arrays keep what they held, and one that a recorded product
+would have stored into has no contents that the host can read: `Array(y)`,
+`copyto!` from it, indexing it or [`IRON.on_host`](@ref) is an error that says
+so, until the dry run ends or the host stores into all of the array. So `f`
+is not to read results: a program that reads them between its launches asks
+[`IRON.dry_run`](@ref) whether to. Everything else that `f` does it does for
+real: what the host computes, and a design written by hand that it runs with
+[`run!`](@ref), which runs on the NPU. Tasks that `f` starts are part of the
+dry run, and `f` has to wait for them: a launch that one of them queues after
+the dry run has ended is an error in that task, which nobody may look at, and
+what it was to store is left without defined contents. How `f` groups its products into launches
+does not matter, as a kind does not depend on the launch a product is in.
+
+The design is compiled when it is made, once for each width of tile that a
+launch can have (3 to 5 of them), and what is compiled is kept on disk as
+other designs are. The code of all kinds has to fit the program memory of a
+core, 16 KiB: if it does not, making the design is an error that names the
+kinds. Then record fewer of them: leave the launches with the largest
+functions (those of whole columns, such as `softmax` and `layernorm`, or with
+`exp`) out of `f`, or make a second design for them.
+
+What a shared design computes are launches of products of matrices stored as
+`BFloat16`, with results stored as `BFloat16` or `Float32`, that a
+shape-generic design computes too (see [`IRON.SHAPE_GENERIC`](@ref)), with a
+function of whole columns only where a tile holds the column. Its tiles have
+$(first(SHARED_ROWS)) rows, or $(last(SHARED_ROWS)) if a recorded product needs that many, on all columns of
+the array. The inner size of its products is whole tiles of $SHARED_K, unless
+that of a recorded product is not: the code for a last, shorter part of a
+product is about 3.7 KiB of a core's 16. Every other launch in
+[`IRON.shared`](@ref) runs as it does outside it: other products and
+convolutions, and a kind that was not recorded. So do a broadcast without a
+product, which the host computes, and designs written by hand that are run
+with [`run!`](@ref).
+"""
+struct SharedDesign
+    # What tells the design from every other of the session.
+    id::Int
+    # The rows of its tiles.
+    rows::Int
+    # Whether the cores have the code for a size along K that is not whole
+    # tiles.
+    remainder::Bool
+    # The kinds of products the cores compute (see `shared_kind`), with the
+    # function of each, whose code a compiled form is made of.
+    kinds::Vector{DataType}
+    functions::Vector{Union{Nothing, Epilogue}}
+    # While the products of a dry run are looked at, the design takes any kind.
+    draft::Bool
+end
+
+function Base.show(io::IO, d::SharedDesign)
+    count = length(d.kinds)
+    return print(
+        io, "IRON.SharedDesign of ", count, count == 1 ? " kind" : " kinds", " of products, in tiles of ",
+        d.rows, " rows",
+    )
+end
+
+# The shared design that the launches of this scope run on, if any, and whether
+# every launch has to.
+const SHARED = Base.ScopedValues.ScopedValue{Union{Nothing, SharedDesign}}(nothing)
+const SHARED_STRICT = Base.ScopedValues.ScopedValue(false)
+
+"""
+    IRON.shared(f, design::SharedDesign; strict = false)
+
+Call `f()` with the launches of its matrix products running on `design`, where
+it computes them (see [`IRON.SharedDesign`](@ref)), and return what `f`
+returns. Any other launch of products or convolutions runs as it does outside
+`IRON.shared`, on a design of its own, and [`IRON.run_counts`](@ref) counts
+those as `fallbacks`. With `strict`, such a launch is an error that says why
+the design does not take it; in a scope with `strict`, an `IRON.shared` inside
+it is strict too unless it says otherwise.
+
+What is no such launch is neither counted nor refused: a broadcast without a
+product, which the host computes, and a design written by hand that
+[`run!`](@ref) runs.
+"""
+shared(f, design::SharedDesign; strict::Bool = SHARED_STRICT[]) =
+    Base.ScopedValues.with(f, SHARED => design, SHARED_STRICT => strict)
+
+# What a dry run has recorded: the runs of statements, and the arrays it has
+# marked as having no contents, with what they were marked as before. Tasks
+# started in the dry run record too, under `lock`, until it is `closed`.
+mutable struct DryRun
+    const runs::Vector{Vector{Statement}}
+    const marked::Vector{Tuple{NPUArray, Any}}
+    const lock::ReentrantLock
+    @atomic closed::Bool
+end
+DryRun() = DryRun(Vector{Statement}[], Tuple{NPUArray, Any}[], ReentrantLock(), false)
+const DRY_RUN = Base.ScopedValues.ScopedValue{Union{Nothing, DryRun}}(nothing)
+
+const DRY_RUN_MARK = "a dry run for an `IRON.SharedDesign` records the matrix product that \
+    was to store into it and does not compute it; read results when the launches run, \
+    in `IRON.shared`"
+
+"""
+    IRON.dry_run() -> Bool
+
+Whether this code runs in the dry run that an [`IRON.SharedDesign`](@ref) is
+made from, where matrix products are recorded and not computed. A program that
+reads results between its launches leaves that out there:
+
+    hidden!(h, x)
+    IRON.dry_run() || record!(statistics, Array(h))
+    classify!(y, h)
+
+It is `false` again once the dry run has ended, also in a task that the dry
+run started and did not wait for.
+"""
+function dry_run()
+    dry = DRY_RUN[]
+    return dry !== nothing && !(@atomic dry.closed)
+end
+
+const DRY_RUN_LATE = "a task started in the dry run for an `IRON.SharedDesign` queued the \
+    matrix product or convolution that was to store into it after the dry run had \
+    ended, so it was not computed"
+
+# Record `statements` for the dry run `dry` instead of running them.
+function record_dry!(dry::DryRun, statements::Vector{Statement})
+    @lock dry.lock begin
+        if @atomic dry.closed
+            # Nobody may look at the error of such a task: what it was to
+            # store is not left to be read as if it had.
+            foreach(s -> s.dest.undefined = DRY_RUN_LATE, statements)
+            error(
+                "IRON: a task started in the dry run for an `IRON.SharedDesign` queued a \
+                matrix product or convolution after the dry run had ended, so it is not \
+                computed. Wait for the tasks of a dry run before it ends"
+            )
+        end
+        push!(dry.runs, copy(statements))
+        for s in statements
+            s.dest.undefined === DRY_RUN_MARK && continue
+            push!(dry.marked, (s.dest, s.dest.undefined))
+            s.dest.undefined = DRY_RUN_MARK
+        end
+    end
+    return nothing
+end
+
+# `compiling` is what `shared_form` takes; with `nothing` the design is not
+# compiled here, and a form is when the first launch needs it.
+function SharedDesign(f, base::Union{Nothing, SharedDesign} = nothing; compiling = missing)
+    DRY_RUN[] === nothing || error("IRON: a dry run for an `IRON.SharedDesign` is in another's")
+    shape_generic() || error(
+        "IRON: a shared design is a shape-generic one, and `IRON.SHAPE_GENERIC[]` is off"
+    )
+    flush!()
+    dry = DryRun()
+    # The dry run has a queue of its own: nothing it records can be left in
+    # that of an `@fuse` expression around it, which would run it.
+    storage = task_local_storage()
+    outer = get(storage, PENDING_KEY, nothing)
+    delete!(storage, PENDING_KEY)
+    try
+        Base.ScopedValues.with(f, DRY_RUN => dry, SHARED => nothing)
+    finally
+        outer === nothing ? delete!(storage, PENDING_KEY) : (storage[PENDING_KEY] = outer)
+        @lock dry.lock begin
+            @atomic dry.closed = true
+            # The arrays are what they were, but for those the host has stored into.
+            for (array, before) in Iterators.reverse(dry.marked)
+                array.undefined === DRY_RUN_MARK && (array.undefined = before)
+            end
+        end
+    end
+    runs = @lock dry.lock copy(dry.runs)
+    return shared_design(runs, base; compiling)
+end
+
+# The products of the recorded `runs` that a draft of a shared design with
+# tiles of `rows` rows takes, each laid out on its own: what a product is on
+# such a design does not depend on the others of its launch.
+function drafted(runs::Vector{Vector{Statement}}, rows::Int)
+    draft = SharedDesign(0, rows, true, DataType[], Union{Nothing, Epilogue}[], true)
+    stages = MatMulStage[]
+    Base.ScopedValues.with(SHARED => draft, RUN_SHAPE_GENERIC => true) do
+        for statements in runs, statement in statements
+            # Not kept as the schedule of such a run: a draft is no design.
+            launch = only(@lock PLANS_LOCK launches_of([statement]))
+            first(launch.stages).producer === :matmul || continue
+            found = shared_layout(launch.stages, draft)
+            found === nothing || append!(stages, first(found).stages)
+        end
+    end
+    return stages
+end
+
+# The shared design for the recorded `runs`, with the kinds of `base` first.
+function shared_design(runs::Vector{Vector{Statement}}, base::Union{Nothing, SharedDesign}; compiling)
+    # Tall tiles only if they let the design take more of the products.
+    drafts = [rows => drafted(runs, rows) for rows in SHARED_ROWS]
+    rows, stages = first(drafts)
+    for (candidate, found) in drafts
+        length(found) > length(stages) && ((rows, stages) = (candidate, found))
+    end
+    if base !== nothing && rows != base.rows
+        taller = unique(map(shared_kind, filter(s -> reduces_columns(s.fused) && s.tilerows > base.rows, stages)))
+        isempty(taller) || error(
+            "IRON: the design that this one adds to has tiles of $(base.rows) rows, and the \
+            dry run recorded what needs tiles of $rows: " * join(map(describe_kind, taller), "; ") *
+                ". Make one design from a dry run of all launches"
+        )
+        rows, stages = base.rows, last(only(filter(d -> first(d) == base.rows, drafts)))
+    end
+    recorded = sum(statements -> count(s -> s.producer isa MatMul, statements), runs; init = 0)
+    recorded == length(stages) || @debug(
+        "IRON: a shared design does not compute all that its dry run recorded; the \
+        other launches run on designs of their own", recorded, computed = length(stages),
+    )
+    kinds = base === nothing ? DataType[] : copy(base.kinds)
+    functions = base === nothing ? Union{Nothing, Epilogue}[] : copy(base.functions)
+    for s in stages
+        kind = shared_kind(s)
+        kind in kinds && continue
+        push!(kinds, kind)
+        push!(functions, s.fused)
+    end
+    isempty(kinds) && error(
+        "IRON: the dry run recorded no product that a shared design computes: products \
+        of matrices stored as BFloat16, of at least $(generic_minimum(BFloat16)) columns"
+    )
+    # The code for a last part of `K` only if a recorded product has one.
+    remainder = (base !== nothing && base.remainder) || any(s -> s.K % SHARED_K != 0, stages)
+    design = SharedDesign(Threads.atomic_add!(SHARED_DESIGNS, 1) + 1, rows, remainder, kinds, functions, false)
+    compiling === nothing || compile_forms(design; compiling)
+    return design
+end
+
+# The widths of tile that a launch on a shared design with tiles of `rows` rows
+# can have (see `launch_layout`): a compiled form of the design for each.
+shared_widths(rows::Int) = filter(n -> rows < TALL_ROWS || n <= TALL_WIDTH, GENERIC_WIDTHS)
+
+# Compile `design` for every width of tile, each in a task of its own, as many
+# at a time as there are threads: what does not fit a core is found when the
+# design is made and not in a launch. All builds have ended when this returns
+# or throws, and it throws what they failed with, with their backtraces.
+function compile_forms(design::SharedDesign; compiling = missing)
+    turns = Base.Semaphore(Threads.nthreads())
+    builds = map(shared_widths(design.rows)) do n
+        Threads.@spawn Base.acquire(turns) do
+            overflow = Ref{Any}(nothing)
+            (shared_form(design, n; compiling, overflow), overflow[])
+        end
+    end
+    results, failures = Any[], Any[]
+    try
+        for build in builds
+            try
+                push!(results, fetch(build))
+            catch err
+                err isa TaskFailedException || rethrow()
+                push!(failures, err)
+            end
+        end
+    finally
+        # Also if this task is interrupted while it waits for one of them.
+        foreach(build -> wait(build; throw = false), builds)
+    end
+    isempty(failures) || throw(length(failures) == 1 ? only(failures) : CompositeException(failures))
+    all(result -> first(result) !== nothing, results) && return nothing
+    found = findfirst(result -> last(result) !== nothing && last(result).bytes !== nothing, results)
+    over = found === nothing ? "more" : "$(last(results[found]).bytes) bytes more"
+    count = length(design.kinds)
+    error(
+        "IRON: the code of the $count $(count == 1 ? "kind" : "kinds") of products of this \
+        shared design is $over than the program memory of a core. Record fewer kinds: \
+        leave the launches with the largest functions (of whole columns, such as \
+        `softmax` and `layernorm`, or with `exp`) out of the dry run, or make a second \
+        `IRON.SharedDesign` for them. The kinds are:\n" *
+            join(("  " * describe_kind(kind) for kind in design.kinds), "\n")
+    )
+end
+
+"""
+    shared_layout(products, design) -> Union{Nothing, Tuple{MatMulLayout, Vector}}
+
+The layout of the launch of `products` on the shared design `design` and how
+each array is used in it, as [`generic_layout`](@ref) gives them for a
+shape-generic one, or `nothing` if the design does not compute them together
+(see [`IRON.SharedDesign`](@ref)): then they run as they do outside its scope.
+It never fails: what has no layout here may have one there.
+"""
+function shared_layout(products::AbstractVector{StageInfo}, design::SharedDesign)
+    T = BFloat16
+    shape_generic() || return nothing
+    all(product -> product.producer === :matmul && product.operands === (T, T), products) || return nothing
+    all(product -> product.size[3] >= generic_minimum(T), products) || return nothing
+    any(product -> reduces_columns(product.fused) && product.size[1] > design.rows, products) && return nothing
+    found = launch_layout(products; generic = true, shared = design.rows, quiet = true)
+    found === nothing && return nothing
+    layout, _ = found
+    generic_transfers_fit(layout, T) || return nothing
+    for s in layout.stages
+        (design.draft || shared_kind(s) in design.kinds) || return nothing
+        (design.remainder || s.K % layout.k == 0) || return nothing
+    end
+    return found
+end
+
+# What the compiled form of `design` with tiles of B of `n` columns is compiled
+# for: the tiles, and the kinds with the code their functions have now.
+function shared_form_key(design::SharedDesign, n::Int)
+    return (
+        :shared, design.rows, n, design.remainder,
+        [(kind, fused_world(f)) for (kind, f) in zip(design.kinds, design.functions)],
+    )
+end
+
+"""
+    shared_form(design::SharedDesign, n; compiling, overflow) -> Union{Nothing, GenericDesign}
+
+The compiled form of `design` for launches with tiles of B of `n` columns: a
+shape-generic design whose cores run a [`SharedStage`](@ref) of the kinds of
+`design`, kept with the other shape-generic designs of the session and made as
+they are (see [`generic_design`](@ref)). `nothing` if the code of the kinds
+does not fit a core, in which case `overflow[]` is the
+[`ProgramOverflow`](@ref) if the build has just told.
+"""
+function shared_form(design::SharedDesign, n::Int; compiling = missing, overflow = Ref{Any}(nothing))
+    T = BFloat16
+    compiling === missing && (
+        compiling = build -> compiling_tiles(
+            build, "the kinds of this shared design", design.rows, SHARED_K, n, T, T,
+        )
+    )
+    return once!(GENERIC_DESIGNS, shared_form_key(design, n)) do
+        # The cores are the same whatever the products: one of the first kind
+        # stands for them.
+        kind = first(design.kinds)
+        fused = first(design.functions)
+        product = MatMulStage(;
+            M = design.rows, bands = 1, cols = 1, tilerows = kind_rows(kind), K = SHARED_K,
+            N = GENERIC_ROWS * n, fused, out = kind.parameters[2], a = 1, b = 2, c = 3,
+            arguments = nargs(fused) == 0 ? 0 : 4,
+        )
+        layout = MatMulLayout(design.rows, SHARED_K, n, GENERIC_ROWS, [product], T, T)
+        program = generic_program(
+            layout; cols = SHARED_COLS, header = HOST_BUFFERS, canonical = true, design.kinds, design.remainder,
+        )
+        try
+            compiled = compiling(workdir -> compile(program; workdir, checkpoint = true))
+            GenericDesign(compiled, shim_columns(compiled.checkpoint.design))
+        catch err
+            err isa ProgramOverflow || rethrow()
+            overflow[] = err
+            @debug(
+                "IRON: the kinds of a shared design do not fit a core in these tiles, so \
+                the launches with them run on designs of their own",
+                exception = err, tiles = (design.rows, SHARED_K, n), kinds = length(design.kinds),
+            )
+            nothing
+        end
+    end
+end
+
+# The layout of the launch of `products` on the shared design of the scope, if
+# there is one that takes them and whose compiled form for their tiles is not
+# known not to fit. Called with `PLANS_LOCK` held.
+function shared_takes(products::Vector{StageInfo})
+    design = SHARED[]
+    design === nothing && return nothing
+    found = shared_layout(products, design)
+    (found === nothing || design.draft) && return found
+    get(GENERIC_DESIGNS, shared_form_key(design, first(found).n), missing) === nothing && return nothing
+    return found
+end
+
+on_shared(plan::MatMulPlan) = plan.shared
+
+function scope_form_key(::Val{:matmul}, products::Vector{StageInfo})
+    found = @lock PLANS_LOCK shared_takes(products)
+    return found === nothing ? nothing : shared_form_key(SHARED[], first(found).n)
+end
+
+"""
+    shared_mode()
+
+What tells the schedules of the launches of this scope from those of another:
+`nothing` outside [`IRON.shared`](@ref), and in it the shared design with the
+code that the functions of its kinds have now, which a compiled form of it is
+made of.
+"""
+function shared_mode()
+    design = SHARED[]
+    design === nothing && return nothing
+    return (design.id, UInt[fused_world(f) for f in design.functions])
+end
+
+# Why the launch of `products` does not run on `design`, for a message.
+function shared_refusal(products::Vector{StageInfo}, design::SharedDesign)
+    shape_generic() || return "a shared design is a shape-generic one, and `IRON.SHAPE_GENERIC[]` is off"
+    first(products).producer === :matmul || return "it is not one of matrix products"
+    found = shared_layout(products, SharedDesign(design.id, design.rows, true, design.kinds, design.functions, true))
+    found === nothing && return "a shared design with tiles of $(design.rows) rows does not compute \
+        products of these operands and sizes"
+    layout = first(found)
+    (design.remainder || all(s -> s.K % layout.k == 0, layout.stages)) || return "the inner size of a \
+        product is not whole tiles of $(layout.k), and the dry run recorded no such product"
+    missed = unique(filter(kind -> !(kind in design.kinds), map(shared_kind, layout.stages)))
+    isempty(missed) && return "the code of the design's kinds does not fit a core in the tiles of this launch"
+    return "the dry run did not record " * join(map(describe_kind, missed), ", nor ")
+end
+
 """
     IRON.precompile_classes(sizes = nothing) -> Int
 
@@ -900,11 +1389,19 @@ end
 
 # The buffer of headers of the launch laid out as `layout` on a shape-generic
 # design with `cols` columns of cores: a tile of A for every column and product.
-function header_array(layout::MatMulLayout; cols::Integer)
+function header_array(layout::MatMulLayout; cols::Integer, kinds = nothing)
     (; m, k, n, rows, stages) = layout
     TA = layout.a
     T = operand_family(TA)
-    headers = generic_headers(stages; k, n, rows, cols, strips = T === Int8)
+    headers = generic_headers(stages; k, n, rows, cols, strips = T === Int8, kinds)
+    if kinds !== nothing
+        # A tile of B for every product, with the header in its first column.
+        data = zeros(layout.b, k, n * length(stages))
+        for i in axes(headers, 2)
+            write_header!(view(data, :, (i - 1) * n + 1), view(headers, :, i))
+        end
+        return NPUArray(data)
+    end
     ma, ka = chunk_rows(TA, m), k ÷ chunk_columns(TA, m)
     data = zeros(TA, ma, ka * header_tiles(T, cols, length(stages)))
     for column in axes(headers, 2)
@@ -1057,7 +1554,13 @@ function launch!(plan::MatMulPlan, products::Vector{StageInfo}, arrays::Vector{A
         push!(buffers, gathered.padded)
     end
     append!(buffers, plan.intermediates)
-    plan.header === nothing || push!(buffers, plan.header)
+    if plan.header !== nothing
+        # The headers are the last buffer of the design, and stand in for those
+        # of a shared design that the launch does not use.
+        unused = length(plan.compiled.program.argtypes) - length(buffers) - 1
+        append!(buffers, fill(plan.header, unused))
+        push!(buffers, plan.header)
+    end
     run!(plan.compiled, buffers...; sync = false)
     for s in plan.outputs
         stage_out!(arrays[s.index], s)

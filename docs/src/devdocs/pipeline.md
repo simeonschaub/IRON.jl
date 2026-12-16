@@ -492,6 +492,60 @@ is used when:
   `nothing` for it, remembers that for the session and logs it at the debug
   level, and `make_plan` falls back.
 
+A *shared* design ([`SharedDesign`](@ref)) is a third, which the user makes
+from a dry run of the program and asks for with [`shared`](@ref). It is a
+shape-generic design that is generic in the products as well: a core runs a
+single [`SharedStage`](@ref) in a loop, whose header says which of the
+design's *kinds* the product is ([`shared_kind`](@ref): the function, the
+element type of the result and the rows a core computes at a time). The code that adds up
+tiles is there once, for tiles of 64 or 128 rows, and each kind adds the code
+of its function. It goes through the machinery of the shape-generic designs:
+
+- A `SharedDesign` is a value that does not change: its kinds, with their
+  functions, the rows of its tiles, and whether its cores have the code for a
+  size along `K` that is not whole tiles (`remainder`, about 3.7 KiB of the
+  16 KiB of a core, so only if a recorded product needs it). The dry run
+  records the runs of statements (`DRY_RUN`, read by `run_statements!`) and
+  marks what they were to store as undefined until it ends. It has a queue of
+  statements of its own, whatever `@fuse` expression it is in, and its record
+  is locked and then closed, for the tasks it starts. `shared_design` then
+  lays every product out on its own, as a design of 64 and one of 128 rows
+  would take it, and keeps the kinds of the one that takes more products: a
+  kind does not depend on the launch a product is in.
+- [`shared_layout`](@ref) lays a launch out with `launch_layout(...; shared =
+  rows, quiet = true)`: tiles of that many rows, results sent as `BFloat16`,
+  8 columns of the array, 16 host buffers of which the last holds the headers.
+  A launch that uses fewer buffers is given the headers for the others. It
+  returns `nothing` and never fails, so `fits_launch` and `make_plan` go on to
+  the layouts a launch has outside the scope.
+- The header of a product has the sizes that a `GenericStage` reads and the
+  same code computes its tiles (`tiles_code`, `header_sizes`). It is a tile of
+  B, sent to each row of the array ahead of the product's own tiles, and not a
+  tile of A for each column: a tile of A of such a design is up to 16 KiB, and
+  eight of them for every product cost more than most products do.
+- `fits_launch` accepts a group that the shared design of the scope takes, so
+  the launches are cut at 15 arrays and not where the functions of the stages
+  would no longer fit a core.
+- A compiled form of the design is a [`GenericDesign`](@ref) in
+  `GENERIC_DESIGNS`, made by [`shared_form`](@ref) behind `once!` like any
+  other. Its key (`shared_form_key`) is what it is compiled for: the rows and
+  the width of its tiles, `remainder`, and the kinds with the world ages of
+  their functions. A launch has tiles of B of 4 to 64 columns (to 16 with
+  tiles of 128 rows), and `compile_forms` builds the form for each width when
+  the design is made, in a task each. Designs of the same kinds share their
+  forms, and a form whose code does not fit a core is remembered as `nothing`,
+  in the session and on disk, as for a shape-generic design.
+- A plan on a shared design is kept in `PLANS` under the key of its form and
+  the kinds of its stages, and a schedule under [`shared_mode`](@ref): the
+  design's number and the world ages of its functions. After a function of a
+  kind is defined again, the launches of the scope are scheduled and planned
+  again, on a new form.
+- A launch in the scope that does not run on the design is counted
+  (`run_counts().fallbacks`), or with `strict` refused before anything is
+  compiled for it, and again once it has its plan (`check_shared_launch`): a
+  form that was forgotten with `IRON.empty_plans!` is built by the launch that
+  needs it, and may turn out not to fit.
+
 For the example:
 
 ```julia-repl

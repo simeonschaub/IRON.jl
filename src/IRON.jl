@@ -153,7 +153,7 @@ export QuantizedMatrix
 
 # Names that users call or see without their being exported.
 public compile, run!, instructions, close_design!, CompiledProgram, Sequence
-public KernelError, FifoHandle, vreduce_add, vfma, reduce_lanes, inverse_sqrt, on_host, run_counts, reset_run_counts!
+public KernelError, FifoHandle, vreduce_add, vfma, reduce_lanes, inverse_sqrt, on_host, run_counts, reset_run_counts!, SharedDesign, shared, dry_run
 public MicrofloatFormat, microfloat_format, mlir_eltype
 public precompile_classes, SHAPE_GENERIC, empty_plans!
 

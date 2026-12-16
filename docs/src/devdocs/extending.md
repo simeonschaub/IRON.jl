@@ -205,9 +205,9 @@ and convolutions as IR" in `test/fuse.jl` do.
 | `STRUCTURED` (`src/fuse/lower.jl`) | the signature of a call in a map body | its structured code | any new method definition; `empty_plans!` |
 | `STRUCTURED_KERNELS` (`src/compiler/compiler.jl`) | a worker's function and its argument types | its structured code | kept only while `generate_mlir` compiles one design |
 | `FUSED_WORLDS` (`src/fuse/epilogue.jl`) | `Epilogue.key` | the world age of the code it calls | checked again after any new method definition; [`empty_plans!`](@ref) |
-| `SCHEDULES` (`src/fuse/launch.jl`) | `SHAPE_GENERIC[]` and, per statement, its `kind` and the positions of its arrays in the run, and which of the arrays share a buffer | the [`Launch`](@ref)es of a run | `empty_plans!` |
-| `PLANS` (`src/fuse/launch.jl`) | `SHAPE_GENERIC[]`, the columns of cores the launches of the run share (`Launch.cols`) and, per stage, `stage_kind`: producer, function key and world age, element types, sizes, positions of arrays and arguments in the launch | a `MatMulPlan` or `ConvPlan` | `empty_plans!` |
-| `GENERIC_DESIGNS` (`src/linalg/plan.jl`) | `generic_kind`: see [Shape-generic designs and designs for the sizes](@ref) | a [`GenericDesign`](@ref), or `nothing` if it did not fit | `empty_plans!` |
+| `SCHEDULES` (`src/fuse/launch.jl`) | `SHAPE_GENERIC[]`, [`shared_mode`](@ref) (in `IRON.shared`, the number of the design and the world ages of its functions) and, per statement, its `kind` and the positions of its arrays in the run, and which of the arrays share a buffer | the [`Launch`](@ref)es of a run | `empty_plans!` |
+| `PLANS` (`src/fuse/launch.jl`) | `SHAPE_GENERIC[]`, for a launch on a shared design the key of its compiled form, the columns of cores the launches of the run share (`Launch.cols`) and, per stage, `stage_kind`: producer, function key and world age, element types, sizes, positions of arrays and arguments in the launch | a `MatMulPlan` or `ConvPlan` | `empty_plans!` |
+| `GENERIC_DESIGNS` (`src/linalg/plan.jl`) | `generic_kind`: see [Shape-generic designs and designs for the sizes](@ref). For a compiled form of a shared design, `shared_form_key`: the rows and the width of the tiles, and the kinds of the design with the world ages of their functions | a [`GenericDesign`](@ref), or `nothing` if it did not fit | `empty_plans!` |
 | `CONV_DESIGNS` (`src/nn/plan.jl`) | the `ConvKernel`s, object lengths, columns of weights, number of buffers, world ages of the functions (`conv_kind`) | a `CompiledProgram`, or `nothing` for several convolutions that did not fit | `empty_plans!` |
 | on disk, `IRON/design` and `IRON/checkpointed-design` | content hashes of the three toolchain artifacts, the `aiecc` flags, the MLIR text | xclbin and instructions, with the checkpoint for the second | never; a changed design is a new entry |
 | on disk, `IRON/program-overflow` | as `IRON/design` | the core whose code does not fit its program memory, and by how many bytes | never |
@@ -225,7 +225,9 @@ runs for one task at a time (`generate_mlir` and `generate_sequence`, under
 `GENERATE_LOCK`); the programs are made, the on-disk cache is looked up and
 `aiecc` runs for each task at the same time. The world ages
 have a lock of their own, `FUSED_WORLDS_LOCK`: a statement looks up the one of
-its function when it is queued, in whatever task queues it.
+its function when it is queued, in whatever task queues it. A
+[`SharedDesign`](@ref) has no lock and no cache of its own: it does not change
+after it is made, and its compiled forms are entries of `GENERIC_DESIGNS`.
 
 Three points follow from the keys.
 
