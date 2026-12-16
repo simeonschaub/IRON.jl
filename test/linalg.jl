@@ -81,6 +81,9 @@ function epilogue_of(f; M = 64, T = BFloat16)
     return fuse(f(x).broadcast)[1]
 end
 
+# A fused function that shifts its `Int32` lanes right.
+quarter(v) = v >> 2
+
 @testset "integer and bit-level vector operations" begin
     ir = lower(select_tile!, Tuple{Tile{Int32, Tuple{32}}, Tile{Int32, Tuple{16}}})
     for op in ("arith.cmpi", "arith.select", "arith.andi", "arith.xori", "arith.shli")
@@ -1100,6 +1103,14 @@ end
     @test_throws "at most 2 vector arguments" matmul_program(
         Int8, [stage(; fused = epilogue_of(x -> unevaluated.(x .+ host_array(Int32, 64) .+ host_array(Int32, 64) .+ host_array(Int32, 64)); T = Int8), arguments = 4)]; k = 16, n = 32, rows = 2,
     )
+
+    # A fused function shifts the product right with `>>`: its 16 `Int32` lanes
+    # fill a register. There is no `>>>` to fuse.
+    quartered = epilogue_of(p -> unevaluated.(shift_round_saturate.(Int8, quarter.(p), 3)); T = Int8)
+    @test string(quartered) == "Epilogue(shift_round_saturate(Int8, quarter(x), 3))"
+    mlir = generate_mlir(matmul_program(Int8, [stage(; fused = epilogue_of(p -> unevaluated.(quarter.(p)); T = Int8))]; k = 16, n = 32, rows = 2))
+    @test count(r"arith\.shrsi %\w+, %\w+ : vector<16xi32>", mlir) == 4
+    @test_throws "cannot be fused into a matrix product" epilogue_of(p -> unevaluated.((v -> v >>> 2).(p)); T = Int8)
 end
 
 @testset "low-precision operands" begin

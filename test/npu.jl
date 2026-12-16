@@ -50,6 +50,9 @@ function narrows_one!(a::Tile{Int32, Tuple{64}}, b::Tile{Int32, Tuple{64}}, o::T
     return nothing
 end
 
+# A fused function that shifts its `Int32` lanes right.
+halved(v) = v >> 1
+
 function shifted_right!(a::Tile{T, Tuple{N}}, b::Tile{T, Tuple{N}}, o::Tile{T, Tuple{N}}) where {T, N}
     vstore!(xor(vload(Vec{N, T}, a, 1) >> 3, vload(Vec{N, T}, b, 1) >> 1), o, 1)
     return nothing
@@ -300,6 +303,20 @@ if npu_present()
             @test Array(y) == expected
             @test generic_plans() == length(matmul_plans()) == 2
             @test [l.statements for l in last(IRON.schedule(queued(() -> quantized(arrays..., 7))))] == [1:2, 3:3]
+            IRON.empty_plans!()
+        end
+
+        @testset "right shifts in fused functions" begin
+            IRON.empty_plans!()
+            small(T, dims...) = rand(Xoshiro(11), T(-9):T(9), dims...)
+            A, B, v = small(Int8, 132, 700), small(Int8, 700, 300), small(Int32, 132)
+            a, b, bias = NPUArray(A), NPUArray(B), NPUArray(v)
+            shifted = halved.(Int32.(A) * Int32.(B) .+ v)
+            # With and without the narrowing that sets the rounding of the cores.
+            h = quiet(() -> @fuse shift_round_saturate.(Int8, halved.(a * b .+ bias), 3))
+            @test Array(h) == shift_round_saturate.(Int8, shifted, 3)
+            h = quiet(() -> @fuse halved.(a * b .+ bias))
+            @test Array(h) == shifted
             IRON.empty_plans!()
         end
 

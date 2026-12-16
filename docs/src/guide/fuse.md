@@ -187,7 +187,9 @@ up, saturate. That is a quantized layer, and the network is again one launch:
 end
 ```
 
-Integer arithmetic is exact, so the result equals the host's bit for bit. The
+Integer arithmetic is exact, so the result equals the host's bit for bit. A
+function of the `Int32` lanes can also shift them right with `>>`, which rounds
+down as on the host: `halve.(W * x .+ b)` with `halve(v) = v >> 1`. The
 784-512-512-10 network stored into existing arrays takes 0.6 ms at batch 1024
 and 1.7 ms at 4096 (0.9 and 2.6 ms allocating its results), about a fifth
 of the `BFloat16` one: the data is half the size and the cores multiply `Int8`
