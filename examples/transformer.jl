@@ -30,11 +30,17 @@
 # the first time, and kept in `IRON_TRANSFORMER_CACHE` (by default under
 # `~/.cache/IRON.jl`).
 #
+# With the weights stored in lower precision (`WEIGHTS`: microfloats of a byte,
+# packed codes, MX blocks), the cores decode them as they multiply; the example
+# measures what each format costs in accuracy on the CPU and, for some, on the
+# NPU.
+#
 #     julia --project=examples -t 6 examples/transformer.jl             # train, sample on the CPU
 #     IRON_RUN=1 julia --project=examples -t 6 examples/transformer.jl  # and on the NPU, timed
 
 using IRON
-using IRON: on_host
+using IRON: on_host, QuantizedMatrix
+using Microfloats: Float8_E4M3FN, Float8_E5M2, Float6_E2M3FN, Float4_E2M1FN
 using NNlib: softmax
 using BFloat16s: BFloat16
 using LinearAlgebra: BLAS, I
@@ -118,6 +124,12 @@ end
 # `cache`. A column of `a.p` is the attention of one token and one head over
 # the keys, and the next stage reads the columns of a token as one: the weights
 # of all heads over all values.
+#
+# `reshape(a.p, ...)` is another array on the buffer of `a.p`, which the launch
+# that stores `a.p` reads. The products of a launch run one after another, and
+# the cores use arrays of whole tiles where they are, so the two stages share
+# the launch. With sizes that need a padded copy of the attention weights,
+# which the host fills before a launch, they would run as two.
 @fuse function attend!(a, x, cache, mask, w, unit, T)
     queries = reshape(a.q, GPT.d, :)
     a.p .= T.(softmax(cache.keys * queries .+ unit * mask; dims = 1))
@@ -125,6 +137,22 @@ end
     a.z .= T.(layernorm(unit * a.x))
     a.h .= T.(gelu.(w.W1 * a.z .+ w.c1))
     a.out .= T.(unit * a.x .+ w.W2 * a.h .+ w.c2)
+    return nothing
+end
+
+# `attend!` for weights in lower precision (see `WEIGHTS`). The weights of the
+# MLP are stored times a power of two, which is in the biases as well: the
+# hidden layer divides it out before the GELU (`w.u1`), and the output of the
+# MLP, a product of its own, is added to the residual with it divided out, as a
+# product with `w.unit2`, an identity matrix over that power of two.
+@fuse function attend_stored!(a, x, cache, mask, w, unit, T)
+    queries = reshape(a.q, GPT.d, :)
+    a.p .= T.(softmax(cache.keys * queries .+ unit * mask; dims = 1))
+    a.x .= T.(unit * x .+ cache.values * reshape(a.p, :, size(x, 2)) .+ w.bo)
+    a.z .= T.(layernorm(unit * a.x))
+    a.h .= T.(gelu.((w.W1 * a.z .+ w.c1) .* w.u1))
+    a.t .= T.(w.W2 * a.h .+ w.c2)
+    a.out .= T.(unit * a.x .+ w.unit2 * a.t)
     return nothing
 end
 
@@ -137,28 +165,80 @@ end
 
 # The keys and values of the columns `columns` of a block's activations `a` into
 # the rows `rows` of its cache: the keys as rows, and the values of each head
-# as the columns of that head.
-function remember!(cache, a, columns, rows)
+# as the columns of that head. They are multiplied by `w.key_scale` and
+# `w.value_scale`, which divide out the powers of two that weights in lower
+# precision are stored with.
+function remember!(cache, a, columns, rows, w)
     context = GPT.context
     on_host(a.k; write = false) do k
         on_host(cache.keys; read = false) do keys
             for (j, t) in zip(columns, rows), i in axes(k, 1)
-                keys[t, i] = k[i, j]
+                keys[t, i] = k[i, j] * w.key_scale
             end
         end
     end
     on_host(a.v; write = false) do v
         on_host(cache.values; read = false) do values
-            for h in 1:GPT.heads, (j, t) in zip(columns, rows)
-                copyto!(values, (((h - 1) * context + t - 1) * GPT.d) + 1, v, ((j - 1) * GPT.heads + h - 1) * GPT.d + 1, GPT.d)
+            for h in 1:GPT.heads, (j, t) in zip(columns, rows), i in 1:GPT.d
+                values[((h - 1) * context + t - 1) * GPT.d + i] = v[((j - 1) * GPT.heads + h - 1) * GPT.d + i] * w.value_scale
             end
         end
     end
     return nothing
 end
 
+# --- weights in lower precision ---------------------------------------------------
+
+# A microfloat has a fixed range, and the weights of a matrix are far below it.
+# So a matrix is stored times a power of two: the one of those near the top of
+# the range that loses the least.
+function weight_scale(::Type{F}, W) where {F}
+    top = Float32(floatmax(F))
+    held(s) = Float32.(F.(clamp.(W .* s, -top, top))) ./ s
+    e = floor(Int, log2(top / maximum(abs, W)))
+    return argmin(s -> sum(abs2, held(s) .- W), 2.0f0 .^ ((e - 2):(e + 1)))
+end
+
+# For each way to store a matrix of weights `W`: the operand on the NPU (made
+# when `npu()` is called), the values it holds, and the power of two they are
+# stored times. The blocks of an MX format have scales of their own.
+function scaled(::Type{F}, store) where {F}
+    return function (W)
+        scale = weight_scale(F, W)
+        top = Float32(floatmax(F))
+        codes = F.(clamp.(W .* scale, -top, top))
+        return (; npu = () -> store(codes), values = Float32.(codes), scale)
+    end
+end
+function blocks(::Type{F}) where {F}
+    return function (W)
+        # A block is 32 rows of a column, the last one filled up with zeros. An
+        # `MXArray` holds 32 blocks to a superblock along its first dimension.
+        padded = zeros(Float32, 32 * cld(size(W, 1), 32), size(W, 2))
+        padded[axes(W)...] = W
+        column = zeros(Float32, 1024 * cld(length(padded), 1024), 1)
+        copyto!(column, padded)
+        values = reshape(collect(MXArray{F}(column))[1:length(padded)], size(padded))[axes(W)...]
+        return (; npu = () -> QuantizedMatrix{MX{F}}(W), values, scale = 1.0f0)
+    end
+end
+
+const WEIGHTS = [
+    "FP8 E4M3" => scaled(Float8_E4M3FN, NPUArray),
+    "FP8 E5M2" => scaled(Float8_E5M2, NPUArray),
+    "FP6 E2M3, packed" => scaled(Float6_E2M3FN, QuantizedMatrix{Packed{Float6_E2M3FN}}),
+    "FP4 E2M1, packed" => scaled(Float4_E2M1FN, QuantizedMatrix{Packed{Float4_E2M1FN}}),
+    "MXFP8 E4M3" => blocks(Float8_E4M3FN),
+    "MXFP6 E2M3" => blocks(Float6_E2M3FN),
+    "MXFP4 E2M1" => blocks(Float4_E2M1FN),
+    "MXINT8" => blocks(Int8),
+]
+
+# The formats that are run on the NPU as well.
+const NPU_WEIGHTS = ("FP8 E4M3", "MXFP8 E4M3", "MXFP4 E2M1", "MXINT8")
+
 """
-    Network(parameters, array, T, round; shared = true)
+    Network(parameters, array, T, round; shared = true, store = nothing)
 
 The network with the trained `parameters` and everything it computes with, in
 arrays of the kind `array` (`Array` or `NPUArray`) with elements of `T`: the
@@ -167,6 +247,10 @@ number of columns in `BUCKETS` the activations of every block and the mask of a
 text that is run as a whole. `round` is what the functions of the network apply
 to an activation. `length` is the number of tokens the caches hold. On the NPU
 all launches run on one `IRON.SharedDesign`, unless `shared` is `false`.
+
+With `store`, one of `WEIGHTS`, the matrices of weights are stored in lower
+precision. The biases, the caches and the activations stay as they are, and
+the products with those weights run on designs of their own.
 """
 mutable struct Network{A}
     # The design that all launches run on, or `nothing` for a design for each
@@ -181,25 +265,45 @@ mutable struct Network{A}
     # in the caches.
     const mask::A
     const round::Any
+    # What the logits are multiplied with on the host: weights in lower
+    # precision are stored times a power of two.
+    const unscale::Float32
     length::Int
 end
 
-function Network(parameters, array, T, round; shared::Bool = true)
+function Network(parameters, array, T, round; shared::Bool = true, store = nothing)
     (; d, heads, hidden, context) = GPT
     hidden == heads * d || error("the caches are laid out for an MLP of $(heads * d) hidden units, not $hidden")
     vocabulary = size(parameters.tok, 2)
     w = folded(parameters)
     stored(x) = array(T.(x))
     new(dims...) = fill!(array{T}(undef, dims...), zero(T))
-    weights = (; blocks = map(b -> map(stored, b), w.blocks), Wout = stored(w.Wout), bout = stored(w.bout))
+    unit = stored(Matrix{Float32}(I, d, d))
+    # A matrix of weights as `store` holds it, and the power of two it is
+    # stored times.
+    function held(W)
+        store === nothing && return stored(W), 1.0f0
+        entry = store(W)
+        return (array === Array ? entry.values : entry.npu()), entry.scale
+    end
+    blocks = map(w.blocks) do b
+        (Wq, sq), (Wk, sk), (Wvo, sv), (W1, s1), (W2, s2) = held(b.Wq), held(b.Wk), held(b.Wvo), held(b.W1), held(b.W2)
+        (;
+            Wq, bq = stored(b.bq .* sq), Wk, Wvo, bo = stored(b.bo), W1, c1 = stored(b.c1 .* s1), W2, c2 = stored(b.c2 .* s2),
+            u1 = inv(s1), unit2 = store === nothing ? unit : stored(Matrix{Float32}(I, d, d) ./ s2),
+            key_scale = inv(sq * sk), value_scale = inv(sv), plain = store === nothing,
+        )
+    end
+    Wout, sout = held(w.Wout)
+    weights = (; blocks, Wout, bout = stored(w.bout .* sout))
     caches = Any[(; keys = new(context, d), values = new(d, heads * context)) for _ in w.blocks]
     buckets = Dict{Int, Any}()
     for N in BUCKETS
         blocks = [
             (;
-                    z = new(d, N), q = new(heads * d, N), k = new(d, N), v = new(heads * d, N),
-                    p = new(context, heads * N), x = new(d, N), h = new(hidden, N), out = new(d, N),
-                ) for _ in w.blocks
+                z = new(d, N), q = new(heads * d, N), k = new(d, N), v = new(heads * d, N),
+                p = new(context, heads * N), x = new(d, N), h = new(hidden, N), t = new(d, N), out = new(d, N),
+            ) for _ in w.blocks
         ]
         causal = [key > (column - 1) ÷ heads + 1 ? MASKED : 0.0f0 for key in 1:context, column in 1:(heads * N)]
         buckets[N] = (;
@@ -208,9 +312,8 @@ function Network(parameters, array, T, round; shared::Bool = true)
         )
     end
     mask = stored(fill(MASKED, context, heads * first(BUCKETS)))
-    unit = stored(Matrix{Float32}(I, d, d))
     embeddings = (; tok = parameters.tok, pos = parameters.pos)
-    net = Network{typeof(unit)}(nothing, weights, embeddings, unit, caches, buckets, mask, round, 0)
+    net = Network{typeof(unit)}(nothing, weights, embeddings, unit, caches, buckets, mask, round, inv(sout), 0)
     # The design is made from a dry run of the network, and compiled here,
     # for texts of every size.
     if shared && array === NPUArray
@@ -247,8 +350,8 @@ end
         project!(a, x, w, net.unit, net.round)
         # The host reads the keys and the values, which ends a launch. A dry
         # run has nothing to read.
-        IRON.dry_run() || remember!(cache, a, 1:n, first:(first + n - 1))
-        attend!(a, x, cache, mask, w, net.unit, net.round)
+        IRON.dry_run() || remember!(cache, a, 1:n, first:(first + n - 1), w)
+        (w.plain ? attend! : attend_stored!)(a, x, cache, mask, w, net.unit, net.round)
         x = a.out
     end
     return head!(bucket, x, net.weights, net.unit, net.round)
@@ -272,7 +375,7 @@ function prefill!(net::Network, tokens::AbstractVector{<:Integer})
         mask[(n + 1):end, :] .= MASKED
     end
     net.length = n
-    return on_host(l -> l[:, 1:n], logits; write = false)
+    return on_host(l -> l[:, 1:n] .* net.unscale, logits; write = false)
 end
 
 """
@@ -289,7 +392,7 @@ function decode!(net::Network, token::Integer)
     on_host(mask -> (mask[position, :] .= 0), net.mask; read = false)
     logits = forward!(net, bucket, net.mask, 1, position)
     net.length = position
-    return on_host(l -> l[:, 1], logits; write = false)
+    return on_host(l -> l[:, 1] .* net.unscale, logits; write = false)
 end
 
 """
@@ -543,4 +646,14 @@ if abspath(PROGRAM_FILE) == @__FILE__
     println("Float32 on the CPU:   ", repr(generate(parameters, vocabulary, PROMPT, 96)))
     println("CPU as the NPU rounds: ", repr(continued(host, vocabulary, PROMPT, 96)))
     on_npu && println("NPU:                   ", repr(continued(npu, vocabulary, PROMPT, 96)))
+    println("With weights in lower precision and activations in BFloat16, the same 16 texts:")
+    for (name, store) in WEIGHTS
+        evaluate("CPU, $name:", Network(parameters, Array, Float32, rounded; store), parameters, data.held_out)
+        (on_npu && name in NPU_WEIGHTS) || continue
+        stored = Network(parameters, NPUArray, BFloat16, BFloat16; store)
+        evaluate("NPU, $name:", stored, parameters, data.held_out)
+        time_decode(parameters, text, stored, 17, 64)
+        # The designs of this format are not used again.
+        IRON.empty_plans!()
+    end
 end

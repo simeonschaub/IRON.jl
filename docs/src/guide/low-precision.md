@@ -132,6 +132,11 @@ at batch 1000, without its softmax, takes 1.6 ms with a byte per weight or with
 packed 6-bit codes, against 1.9 ms in `BFloat16`, and 5.2 ms as three launches
 in an MX format, whose layers of 300 and 100 rows are not whole blocks.
 
+`examples/transformer.jl` does the same for a transformer, where the weights
+of the attention and of the MLP are followed by functions that do not pass a
+factor on: see [Weights in lower precision](@ref) for how it is divided out
+and what each format costs there.
+
 ## Storage formats
 
 A microfloat that fills a byte is stored as that byte (see [Microfloats](@ref)).

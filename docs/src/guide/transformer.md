@@ -108,7 +108,9 @@ text of 128 tokens as a whole, with the NPU's clock at 1.74 to 1.81 GHz:
 | and `@fuse` around the blocks | 0.89 ms | 1120 | 5 | 0 | 3.4 ms |
 | CPU, `Float32`, 6 threads | 0.04 ms | 27000 | | | 2.6 to 4.2 ms |
 
-Of the 0.89 ms, 0.77 ms are the launches and 0.12 ms the host: the embedding,
+The first row is the network as its two functions for each block, each under
+its own `@fuse`; with `@fuse` around the blocks that is 14.3 ms in 10
+launches. Of the 0.89 ms, 0.77 ms are the launches and 0.12 ms the host: the embedding,
 the copies into the caches and the logits. A launch of one product on this
 design takes 0.06 to 0.08 ms and each further product of a launch about
 0.02 ms, or 0.13 ms for the scores with their softmax. The network is far too
@@ -137,8 +139,51 @@ held-out text:
 | CPU with `BFloat16` activations | 0.100 | 99.7 % | 1.6423 |
 | NPU | 0.110 | 99.6 % | 1.6420 |
 
+The `BFloat16` activations cost nothing that can be measured.
+
 A text continued by its most likely character is the same text only as long
 as no two logits are closer than these differences. Of 24 prompts continued
 by 96 characters, the NPU writes the text of the `Float32` network for 16, and
 the CPU with `BFloat16` activations for 15; where a text differs, the two
 highest logits of the `Float32` network are at most 0.05 apart.
+
+## Weights in lower precision
+
+The matrices of weights can be stored in any of the formats of
+[Operands in lower precision](@ref), with the biases, the caches and the
+activations in `BFloat16`: `Network(...; store)` in the example. A format
+without scales of its own holds a matrix times a power of two. The product
+that follows a layer normalization cannot pass that factor on as a ReLU does,
+so it is divided out where it costs nothing: in the function of the hidden
+layer before its GELU, by the host as it copies keys and values into the
+caches and reads the logits, and for the output of the MLP by adding it to the
+residual as a product with an identity matrix over the factor.
+
+The same 16 texts, with the weights rounded on the CPU and for four of the
+formats on the NPU, whose logits are within 0.10 of the CPU's with the same
+weights:
+
+| weights | bytes per weight | largest difference of a logit | same most likely character | loss | NPU: same character | NPU: loss |
+|:--|--:|--:|--:|--:|--:|--:|
+| `BFloat16`       | 2    | 0.100 | 99.7 % | 1.6423 | 99.6 % | 1.6420 |
+| MXINT8           | 1.03 | 0.236 | 99.3 % | 1.6426 | 99.3 % | 1.6421 |
+| MXFP6 E2M3       | 0.78 | 0.548 | 97.0 % | 1.6434 | | |
+| FP8 E4M3         | 1    | 0.657 | 96.9 % | 1.6435 | 96.7 % | 1.6435 |
+| MXFP8 E4M3       | 1.03 | 0.874 | 96.3 % | 1.6427 | 96.3 % | 1.6427 |
+| FP6 E2M3, packed | 0.75 | 0.995 | 96.0 % | 1.6470 | | |
+| FP8 E5M2         | 1    | 1.476 | 94.4 % | 1.6474 | | |
+| MXFP4 E2M1       | 0.53 | 3.185 | 88.7 % | 1.6649 | 88.8 % | 1.6644 |
+| FP4 E2M1, packed | 0.5  | 3.141 | 87.5 % | 1.6683 | | |
+
+The loss of the `Float32` network is 1.6422. Eight bits per weight cost at
+most 0.001 nats per character, and four bits 0.02 to 0.03.
+
+A shared design takes `BFloat16` operands only, so the products with these
+weights run on designs of their own, and the array changes designs again: a
+token is 10 launches, each of which loads another design, and takes 22 to
+25 ms whatever the format, against 0.9 ms with `BFloat16` weights. A core of
+a shared design has no room for the buffer that a tile is decoded into: its
+two tiles of A of 128 rows are half of its 64 KiB. Decoding a column at a time
+as it is multiplied would need none, and is what a shared design needs before
+weights in lower precision are worth their bytes in a network that runs launch
+by launch.
