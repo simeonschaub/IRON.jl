@@ -2,7 +2,7 @@ module IRONDLFP8TypesExt
 
 import IRON
 
-using MLIR: IR
+using IRON.MLIR: IR
 using DLFP8Types: Float8_E4M3FN, Float8_E5M2, Float8_E4M3FNUZ, Float8_E5M2FNUZ
 
 # The FNUZ formats have no negative zero, whose code is their one NaN, no

@@ -271,10 +271,7 @@ end
 
     # The transpose of an 8x8 Int8 block is one shuffle, emitted as the aievec op.
     ir = lower(transposed_block_matmul!, Tuple{TA, TA, TC})
-    @test occursin(
-        r"\"aievec\.shuffle\"\(%\d+\) \{mode = #aievec<mode\[t8_8x8\]>\} : \(vector<64xi8>\) -> vector<64xi8>",
-        ir,
-    )
+    @test occursin(r"aievec\.shuffle %\d+ \[t8_8x8\] : vector<64xi8>", ir)
     @test count("vector.contract", ir) == 1
     T16 = Tile{Int16, Tuple{8, 8}}
     @test_throws "no transpose for" lower(wide_transpose, Tuple{T16, T16})
@@ -286,24 +283,24 @@ end
     # Four pinned cores; one memory tile per link; one shim per host-facing FIFO.
     @test count("aie.core", mlir) == 4
     for (col, row) in ((0, 2), (0, 3), (1, 2), (1, 3))
-        @test occursin("col = $col : i32, row = $row : i32, tile_type = 0 : i32", mlir)
+        @test occursin("aie.logical_tile<CoreTile>($col, $row)", mlir)
     end
-    @test count("tile_type = 1 : i32", mlir) == 6
-    @test count("tile_type = 2 : i32", mlir) == 6
+    @test count("aie.logical_tile<MemTile>", mlir) == 6
+    @test count("aie.logical_tile<ShimNOCTile>", mlir) == 6
 
     # Links: A and B forwarded, the two C tiles of a column joined at byte offsets.
     @test count("aie.objectfifo.link", mlir) == 6
-    @test occursin("fifoIns = [@a_in1], fifoOuts = [@a1]", mlir)
-    @test occursin("fifoIns = [@c1_1, @c2_1], fifoOuts = [@c_out1], src_offsets = [0, 256]", mlir)
+    @test occursin("aie.objectfifo.link [@a_in1] -> [@a1]", mlir)
+    @test occursin("aie.objectfifo.link [@c1_1, @c2_1] -> [@c_out1]([0, 256] [])", mlir)
 
     # A broadcast is one FIFO with two consumer tiles.
-    a1 = only(l for l in split(mlir, '\n') if occursin("sym_name = \"a1\"", l))
-    @test occursin(r"\"aie\.objectfifo\"\(%\d+, %\d+, %\d+\)", a1)
+    a1 = only(l for l in split(mlir, '\n') if occursin("aie.objectfifo @a1(", l))
+    @test occursin(r"\{%\w+, %\w+\}, 2 : i32\)", a1)
     # The memory tile sends a (16, 16) Int8 matrix as two strips of 8 rows: 8-byte
     # runs, 16 columns 16 apart, 2 strips 8 apart.
     @test occursin(
-        "dimensionsToStream = #aie<bd_dim_layout_array[<size = 2, stride = 8>, " *
-            "<size = 16, stride = 16>, <size = 8, stride = 1>]>", a1,
+        "dimensionsToStream [<size = 2, stride = 8>, " *
+            "<size = 16, stride = 16>, <size = 8, stride = 1>]", a1,
     )
 
     # A core program acquires the output once and the inputs inside its loop, with
@@ -319,8 +316,7 @@ end
     @test count("aiex.dma_await_task", mlir) == 6 + 2
     # Rows 17:32 of the (32, 32) Int8 matrix A: 32 runs of 16 bytes, 32 apart.
     @test occursin(
-        "static_len = 512 : i32, static_offset = 16 : i32, " *
-            "static_sizes = array<i64: 1, 1, 32, 16>, static_strides = array<i64: 0, 0, 32, 1>",
+        "memref<32x32xi8> offset = 16 len = 512 sizes = [1, 1, 32, 16] strides = [0, 0, 32, 1]",
         mlir,
     )
 
@@ -334,24 +330,24 @@ end
     mlir = generate_mlir(retiled_matmul_program())
 
     # The consumers of `a1` receive each (32, 16) object as two (8, 16, 2) tiles.
-    a1 = only(l for l in split(mlir, '\n') if occursin("sym_name = \"a1\"", l))
-    @test occursin("elemType = !aie.objectfifo<memref<16x32xi8>>", a1)
-    @test occursin("consumerElemType = !aie.objectfifo<memref<2x16x8xi8>>", a1)
-    @test occursin("elemNumber = 2 : i32", a1)
+    a1 = only(l for l in split(mlir, '\n') if occursin("aie.objectfifo @a1(", l))
+    @test occursin(
+        "2 : i32) : !aie.objectfifo<memref<16x32xi8>>  -> !aie.objectfifo<memref<2x16x8xi8>>", a1,
+    )
     @test !occursin("repeat_count", a1)
     # `b1` holds one whole band in the memory tile, sends it three times, and its
     # two consumers each buffer two tiles.
-    b1 = only(l for l in split(mlir, '\n') if occursin("sym_name = \"b1\"", l))
-    @test occursin("consumerElemType = !aie.objectfifo<memref<2x16x8xi8>>", b1)
-    @test occursin("elemNumber = [1 : i32, 2 : i32, 2 : i32]", b1)
-    @test occursin("repeat_count = 3 : i32", b1)
+    b1 = only(l for l in split(mlir, '\n') if occursin("aie.objectfifo @b1(", l))
+    @test occursin("-> !aie.objectfifo<memref<2x16x8xi8>>", b1)
+    @test occursin("[1 : i32, 2 : i32, 2 : i32])", b1)
+    @test occursin("{repeat_count = 3 : i32}", b1)
     # The cores' programs take the consumer type.
-    @test occursin("objFifo_name = @a1, port = 1 : i32}> : () -> memref<2x16x8xi8>", mlir)
+    @test occursin("aie.objectfifo.acquire @a1(Consume, 1) : memref<2x16x8xi8>", mlir)
     @test count("aievec.shuffle", mlir) == 4
 
     # Links are pinned to the memory tile of their column.
-    @test count("col = 0 : i32, tile_type = 1 : i32", mlir) == 3
-    @test count("col = 1 : i32, tile_type = 1 : i32", mlir) == 3
+    @test count("aie.logical_tile<MemTile>(0, ?)", mlir) == 3
+    @test count("aie.logical_tile<MemTile>(1, ?)", mlir) == 3
 
     ctx = context()
     mod = parse(IR.Module, mlir; context = ctx)

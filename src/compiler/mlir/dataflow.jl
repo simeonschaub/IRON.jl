@@ -753,9 +753,8 @@ as text, ready for `aie-opt`/`aiecc`.
 carries that structurizing Julia's IR leaves behind; see [`canonicalize!`](@ref).
 Pass `false` to see exactly what the kernel compiler emitted.
 
-The upstream ops print with their custom assembly, while the `aie` ops print in
-generic form because this context does not have the dialect registered. `aie-opt`,
-which does, accepts either.
+The IR is built in `ctx`, which needs the `aie` dialects registered (see
+[`context`](@ref)).
 """
 function generate_mlir(p::Program; canonicalize::Bool = true, ctx::IR.Context = context())
     check_supported(p)
@@ -845,13 +844,12 @@ function generate_mlir(p::Program; canonicalize::Bool = true, ctx::IR.Context = 
     mod = IR.Module(loc(ctx))
     push!(IR.body(mod), device_op(ctx, p.device, p.name, region(device_body)))
 
-    # Verification only covers the upstream ops -- the aie ops are unregistered here
-    # and carry no verifier -- but that is enough to catch a malformed kernel before
-    # it reaches aiecc, where the same mistake surfaces far less legibly.
+    # Catch a malformed design before it reaches aiecc, where the same mistake
+    # surfaces far less legibly.
     IR.verify(IR.Operation(mod)) || error(
         "IRON: generated an invalid MLIR module (see the diagnostics above)"
     )
     canonicalize && canonicalize!(mod, ctx)
 
-    return replace(string(IR.Operation(mod)), "\"$EXTERNAL_CALL\"" => "\"func.call\"")
+    return string(IR.Operation(mod))
 end

@@ -10,7 +10,7 @@ CompilerCaching = "9db33cc3-5358-4881-8759-fa4194144afd"
 GPUArraysCore = "46192b85-c4d5-4398-a991-12ede77f4527"
 IRStructurizer = "93e32bba-5bb8-402b-805d-ffb066edee93"
 LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
-MLIR = "bfde9dd4-8f40-4a1e-be09-1475335e1c92"
+MLIRGenerator = "b649c5c2-2afb-4153-ac42-4583824a0315"
 XRT = "4d396880-2e3f-4be1-8c36-e87777010d00"
 mlir_aie_jll = "2db12af9-d9f4-5b21-b666-63f8a71d6323"
 xrt_jll = "bb401bc5-fb22-5674-bf0e-333823e8805f"
@@ -33,10 +33,18 @@ DLFP8Types = "0.1"
 GPUArraysCore = "0.2"
 IRStructurizer = "0.8"
 LinearAlgebra = "1"
-MLIR = "0.4"
+MLIRGenerator = "0.1"
 Microfloats = "0.2"
 NNlib = "0.9"
 XRT = "0.2"
 julia = "1.11"
 mlir_aie_jll = "~1.5"
 xrt_jll = "~2.28"
+
+[sources]
+# needs the `bindings` argument of `@include_mlir_api` (JuliaLLVM/MLIR.jl#97 and the changes
+# of `sds/generator-custom-bindings` on top of it)
+MLIRGenerator = {url = "https://github.com/simeonschaub/MLIR.jl", rev = "sds/generator-custom-bindings", subdir = "lib/MLIRGenerator"}
+# needs `libMLIR-AIE-C`, which the mlir_aie recipe only builds with the changes of
+# simeonschaub/Yggdrasil@sds/mlir_aie-capi
+mlir_aie_jll = {url = "https://github.com/simeonschaub/mlir_aie_jll.jl", rev = "sds/capi"}

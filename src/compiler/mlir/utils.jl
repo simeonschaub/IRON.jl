@@ -1,25 +1,24 @@
 # MLIR context setup and the generic-operation layer used to build `aie`/`aiex` ops.
 #
-# MLIR.jl links against upstream MLIR, which does not know about the out-of-tree
-# `aie`/`aiex` dialects. Rather than build Julia bindings for them, we enable
-# unregistered dialects and construct their ops generically. MLIR keeps an opaque
-# properties slot on unregistered ops, so `<{...}>` inherent attributes and
-# `#aie<...>` / `!aie.<...>` attributes and types all round-trip through the
-# textual form. `aie-opt` then parses that text with the real dialects registered.
+# `IR` and `API` are those of IRON's own copy of MLIR.jl (see `MLIR.jl`), which calls the
+# MLIR library of mlir_aie_jll. The `aie` ops are still built generically, as there are
+# no generated wrappers for them, but they are registered, so they are verified and
+# their attributes and types are parsed by the dialects themselves.
 
 """
     context() -> IR.Context
 
-An MLIR context with the upstream dialects registered and unregistered dialects
-allowed, so that `aie`/`aiex` operations can be built generically.
+An MLIR context of MLIR-AIE's library, with the upstream and the AIE dialects
+registered.
 """
 function context()
     registry = IR.DialectRegistry()
     API.mlirRegisterAllDialects(registry)
     API.mlirRegisterAllPasses()
     ctx = IR.Context(registry)
-    IR.allow_unregistered_dialects!(true; context = ctx)
-    for dialect in ("func", "scf", "arith", "memref", "vector")
+    # the dialects of MLIR-AIE: `aie`, `aiex`, `aievec`, ...
+    API.aieRegisterAllDialects(ctx)
+    for dialect in ("func", "scf", "arith", "memref", "vector", "aie", "aiex", "aievec")
         IR.get_or_load_dialect!(dialect; context = ctx)
     end
     return ctx
@@ -34,9 +33,7 @@ Structurizing Julia's IR leaves a loop carrying values it never changes -- the
 enclosing loops' induction variables, threaded through as if they were
 accumulators. Canonicalization drops them, which brings the core body down to the
 one carried value the kernel actually has and folds the constant loop bounds. The
-`aie` ops pass through untouched: they are unregistered here, so they carry no
-patterns, and an unregistered op is assumed to have side effects and is not
-removed.
+`aie` ops pass through untouched.
 """
 function canonicalize!(mod::IR.Module, ctx::IR.Context)
     pm = IR.PassManager(; context = ctx)
@@ -51,9 +48,7 @@ end
 """
     opaque_attr(str; context) -> IR.Attribute
 
-Parse an attribute belonging to an unregistered dialect, e.g.
-`#aie<bd_dim_layout_array[]>`. It becomes an `OpaqueAttr` carrying the verbatim
-text and prints back identically.
+Parse an attribute from its textual form, e.g. `#aie<bd_dim_layout_array[]>`.
 """
 opaque_attr(str::AbstractString; context::IR.Context) =
     IR.Attribute(API.mlirAttributeParseGet(context, String(str)))
@@ -61,8 +56,7 @@ opaque_attr(str::AbstractString; context::IR.Context) =
 """
     opaque_type(str; context) -> IR.Type
 
-Parse a type belonging to an unregistered dialect, e.g.
-`!aie.objectfifo<memref<1024xi32>>`.
+Parse a type from its textual form, e.g. `!aie.objectfifo<memref<1024xi32>>`.
 """
 opaque_type(str::AbstractString; context::IR.Context) =
     IR.Type(API.mlirTypeParseGet(context, String(str)))

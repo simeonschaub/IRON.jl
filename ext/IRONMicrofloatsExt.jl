@@ -3,7 +3,7 @@ module IRONMicrofloatsExt
 import IRON
 import Microfloats
 
-using MLIR: IR
+using IRON.MLIR: IR
 using Microfloats: Microfloat
 
 # LLVM has no float type under 16 bits, so a tile of microfloats is a tile of bytes

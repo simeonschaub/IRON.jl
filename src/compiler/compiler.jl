@@ -231,11 +231,9 @@ to their MLIR function types; `generate_mlir` declares them in the device. It is
 """
 const EXTERNAL_FUNCTIONS = Base.ScopedValues.ScopedValue{Union{Nothing, Dict{String, String}}}(nothing)
 
-# What a call of such a function is emitted as. It is a `func.call`, but the
-# verifier here cannot resolve the callee of one: the device that declares it is an
-# operation this context does not know, so not a symbol table to it. The module's
-# text names the operation `func.call`.
-const EXTERNAL_CALL = "iron.external_call"
+# What a call of such a function is emitted as: a `func.call`, whose callee the
+# verifier resolves in the device, the symbol table that declares it.
+const EXTERNAL_CALL = "func.call"
 
 # Call the function `name` of the core's runtime with `args`, returning its result
 # of type `result`, or `nothing` for a function without one.

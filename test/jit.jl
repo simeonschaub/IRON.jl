@@ -8,8 +8,8 @@
 # off-by-one in a subscript, a mixed-up loop-carried value -- fails here.
 
 using IRON: Tile, compile_kernel!, context, memref_type, region
-using MLIR: IR, API
-using MLIR.Dialects: func
+using IRON.MLIR: IR, API
+using IRON.MLIR.Dialects: func
 
 # The struct MLIR passes for a memref behind `llvm.emit_c_interface`: the pointers,
 # the offset, then the sizes and strides. NTuple fields are laid out inline, so this

@@ -62,8 +62,6 @@ which `using NNlib` loads.
 """
 module IRON
 
-using MLIR: IR, API
-using MLIR.Dialects: arith, scf, memref, vector
 using IRStructurizer
 using Adapt: Adapt, adapt
 using CompilerCaching: ObjCache
@@ -76,6 +74,10 @@ import XRT
 using xrt_jll: xrt_jll
 
 const CC = Core.Compiler
+
+include("compiler/mlir/MLIR.jl")
+using .MLIR: IR, API
+using .MLIR.Dialects: arith, scf, memref, vector
 
 include("device/intrinsics.jl")
 include("device/tile.jl")
