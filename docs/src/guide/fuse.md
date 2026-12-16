@@ -130,7 +130,11 @@ below 1e-27 come out as about that rather than smaller. Of an array that
 already exists, `softmax` is computed on the host.
 
 A column of up to 64 rows is in one tile, and the core that holds it reduces it
-as part of the product. A longer one is spread over many cores, and is computed
+as part of the product. So is one of up to 128 rows of a product that is stored
+as `BFloat16` or `Float32` on a shape-generic design, whose tiles are then that
+tall and at most 16 columns wide, and whose code loops over the 16-row vectors
+of the column instead of repeating itself for each. A longer one is spread over
+many cores, and is computed
 the way the softmax kernels of MLIR-AIE's IRON are fed: the product is stored as
 `Float32` in a buffer that stays in the launch, and goes through the array once
 more, on the FIFOs of the second operand.
@@ -170,6 +174,64 @@ network of 1000 classes. Such a function
 has to do what it does to single elements before its first reduction, as
 `softmax(W * h .+ b)` does, and its result is `Float32`; functions of columns
 fuse into products of `BFloat16` matrices only. Anything else is an error.
+
+## Layer normalization
+
+[`layernorm`](@ref) is a function of whole columns too: each column of a product
+with its mean subtracted, divided by the root of its variance plus a small
+constant. The core that holds the column makes sums over it, of the
+elements and of the squared deviations, and takes the reciprocal root with
+[`IRON.inverse_sqrt`](@ref), six steps of Newton's iteration from an estimate
+with half the exponent, as the vector unit has neither a root nor a division.
+So a product that is stored as `BFloat16` has at most 128 rows. One stored as
+`Float32` can have more: its columns are then normalized in a pass of their
+own, as those of a long `softmax` are.
+
+```julia
+@fuse h .= BFloat16.(layernorm(W * x .+ b))
+```
+
+Gain and bias are left to the product that reads the result: `W2 * (g .* z .+
+c)` is `(W2 .* g') * z .+ W2 * c`, weights and a bias that are made once. On a
+128 x 128 product the result was within 1e-6 of the host's in `Float32`. A
+column of nearly equal elements far from zero is the hard case: the cores round
+its mean, and the differences from it, like a `Float32` of the size of the
+elements, and the division by a small root makes that larger (see
+[`layernorm`](@ref) for the bound). A column of 1000s on 100 rows comes out as
+0.02 and not 0.
+
+## Sums of products
+
+The sum of two or more products is computed as one: `A * B .+ C * D` under
+`@fuse` is a product whose tiles the cores add up one term after the other,
+into the same tile of the result, before the function around the sum is
+applied. It costs no pass of its own and no array for a term.
+
+```julia
+@fuse y .= BFloat16.(W * h .+ U * x .+ b)
+```
+
+This is also how a function reads an array of the product's size, as a product
+with an identity matrix `unit`:
+
+- a residual connection, `unit * x .+ W * h .+ b`;
+- a function of whole columns of an array that exists, `layernorm(unit * x)`;
+- a mask that is added before a softmax,
+  `softmax(K * Q .+ unit * mask; dims = 1)`, with a large negative number such
+  as `-1.0f4` where a row is not to count. Its probability comes out as about
+  1e-28.
+
+The terms are products of `BFloat16` matrices stored as such, of the same
+numbers of rows and columns, with every size along `K` a multiple of 64, on a
+shape-generic design (at least 16 columns). A term adds its two arrays to the
+buffers of the launch, of which a design has 16: more products than that take
+are several launches.
+
+The products of one launch need not have the same number of columns on such a
+design. A stage can read the result of an earlier one reshaped, as attention
+does: the scores of `heads` heads are the columns of a `keys x (heads * N)`
+array, and the next product reads it as `(heads * keys) x N`, the weights of
+all heads over all values for each of the `N` tokens.
 
 ## Quantized networks on `Int8`
 

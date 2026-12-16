@@ -13,6 +13,7 @@ Arrays on the device and what is computed on them. See
 NPUArray
 Base.Array(::NPUArray)
 Base.reshape(::NPUArray{T}, ::NTuple{N, Int}) where {T, N}
+on_host
 ```
 
 ## Matrix products
@@ -29,6 +30,7 @@ Base.copy(::MatMul{S}) where {S}
 ```@docs
 @fuse
 shift_round_saturate
+layernorm
 Base.sum(::Union{IRON.ColumnReduction, MatMul, IRON.Unevaluated{<:Any, 2}})
 ```
 
@@ -49,4 +51,6 @@ MXArray
 precompile_classes
 SHAPE_GENERIC
 empty_plans!
+run_counts
+reset_run_counts!
 ```

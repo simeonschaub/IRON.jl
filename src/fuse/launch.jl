@@ -38,6 +38,8 @@ struct Statement
     arguments::Vector{Any}
     # The arrays that hold the operands of the producer.
     operands::NTuple{2, NPUArray}
+    # The operands of the terms that are added to a matrix product (see `MatMul`).
+    more::Vector{NPUArray}
     # What identifies the statement but for its arrays: the code of its
     # function, the element types and the sizes.
     kind::Any
@@ -47,9 +49,12 @@ struct Statement
             producer_kind(producer), fused_key(fused), fused_world(fused),
             (eltype(x), eltype(y)), eltype(dest), producer_shape(producer),
         )
-        return new(fused, dest, producer, arguments, (storage(x), storage(y)), kind)
+        return new(fused, dest, producer, arguments, (storage(x), storage(y)), more_operands(producer), kind)
     end
 end
+
+# The operands of the terms added to a producer: none, but for a sum of products.
+more_operands(producer) = NO_TERMS
 
 # The position of `x` among the distinct `arrays`, which it is added to if it is
 # not one of them.
@@ -70,6 +75,7 @@ function run_slots(statements::Vector{Statement})
     slots = map(statements) do s
         (
             operands = (position!(arrays, s.operands[1]), position!(arrays, s.operands[2])),
+            more = Int[position!(arrays, x) for x in s.more],
             arguments = Int[a isa NPUArray ? position!(arrays, a) : -length(push!(numbers, a)) for a in s.arguments],
             destination = position!(arrays, s.dest),
         )
@@ -98,6 +104,9 @@ function record_run(statements::Vector{Statement})
         for (x, i) in zip(producer_operands(s.producer), slot.operands)
             types[i] = Arr{eltype(x), ndims(x)}
         end
+        for (x, i) in zip(s.more, slot.more)
+            types[i] = Arr{eltype(x), ndims(x)}
+        end
         for (a, i) in zip(s.arguments, slot.arguments)
             i > 0 && (types[i] = Arr{eltype(a), ndims(a)})
         end
@@ -112,7 +121,8 @@ function record_run(statements::Vector{Statement})
     for (s, slot) in zip(statements, slots)
         p = s.producer
         product = RegionIR.value!(
-            b, producer_kind(p) === :conv ? k"npu.conv" : k"npu.matmul", current[collect(slot.operands)]...;
+            b, producer_kind(p) === :conv ? k"npu.conv" : k"npu.matmul", current[collect(slot.operands)]...,
+            current[slot.more]...;
             type = Arr{eltype(p), ndims(p)}, attributes = (; size = producer_shape(p)),
         )
         inputs = Any[q > 0 ? current[q] : given[length(arrays) - q] for q in slot.arguments]
@@ -349,7 +359,15 @@ struct StageInfo
     arguments::Vector{Int}
     buffers::NTuple{3, Int}
     argument_buffers::Vector{Int}
+    # Of the terms added to a matrix product: which arrays their operands are,
+    # two for each term, their sizes along K, and the buffers of the operands.
+    more::Vector{Int}
+    terms::Vector{Int}
+    more_buffers::Vector{Int}
 end
+# A stage that is not a sum of products.
+StageInfo(producer, fused, operands, out, size, arrays, arguments, buffers, argument_buffers) =
+    StageInfo(producer, fused, operands, out, size, arrays, arguments, buffers, argument_buffers, Int[], Int[], Int[])
 
 # A stage whose arrays are each on a buffer of their own.
 StageInfo(producer, fused, operands, out, size, arrays, arguments) =
@@ -369,12 +387,18 @@ function stage_info(ir::RegionIR.IR, stage::RegionIR.Op)
     arguments = sort!(
         [RegionIR.attributes(ir, op).index => position(RegionIR.operand(ir, op, :x)) for op in ops if RegionIR.kind(ir, op) == k"npu.argument"]
     )
-    x, y = RegionIR.operands(ir, producer)
+    x, y, more... = RegionIR.operands(ir, producer)
     dest = RegionIR.operand(ir, store, :dest)
+    shape = RegionIR.attributes(ir, producer).size
+    # The sizes of a sum of products: its own, then those along K of the terms.
+    summed = !isempty(more)
+    placed = (position(x), position(y), position(dest))
+    terms = Int[position(v) for v in more]
     return StageInfo(
         RegionIR.attributes(ir, stage).producer, stage_epilogue(ir, stage),
         (array_eltype(RegionIR.type(ir, x)), array_eltype(RegionIR.type(ir, y))), array_eltype(RegionIR.type(ir, dest)),
-        RegionIR.attributes(ir, producer).size, (position(x), position(y), position(dest)), last.(arguments),
+        summed ? shape[1:3] : shape, placed, last.(arguments), placed, last.(arguments),
+        terms, summed ? collect(Int, shape[4:end]) : Int[], terms,
     )
 end
 
@@ -433,17 +457,22 @@ end
 # `run_slots`); without it, each array is taken to have its own.
 function localize(infos::AbstractVector{StageInfo}, buffers::Union{Nothing, Vector{Int}} = nothing)
     arrays, numbers = Int[], Int[]
-    for s in infos, i in (s.producer === :conv ? (1, 3) : (1, 2, 3))
-        position!(arrays, s.arrays[i])
+    for s in infos
+        for i in (s.producer === :conv ? (1, 3) : (1, 2, 3))
+            position!(arrays, s.arrays[i])
+        end
+        foreach(q -> position!(arrays, q), s.more)
     end
     here(q) = q > 0 ? position!(arrays, q) : -position!(numbers, -q)
-    placed = [(map(here, s.arrays), map(here, s.arguments)) for s in infos]
+    placed = [(map(here, s.arrays), map(here, s.arguments), map(here, s.more)) for s in infos]
     # The buffer of an array of the launch: the first of its arrays on it.
     shared(i) = buffers === nothing ? i : findfirst(q -> buffers[q] == buffers[arrays[i]], arrays)
     buffer(q) = q > 0 ? shared(q) : q
     stages = [
-        StageInfo(s.producer, s.fused, s.operands, s.out, s.size, mine, arguments, map(buffer, mine), map(buffer, arguments))
-            for (s, (mine, arguments)) in zip(infos, placed)
+        StageInfo(
+            s.producer, s.fused, s.operands, s.out, s.size, mine, arguments, map(buffer, mine), map(buffer, arguments),
+            more, s.terms, map(buffer, more),
+        ) for (s, (mine, arguments, more)) in zip(infos, placed)
     ]
     return stages, arrays, numbers
 end
@@ -453,6 +482,7 @@ end
 # launch (see `reads_stale`), and the plan of those that do is the same.
 stage_kind(s::StageInfo) = (
     s.producer, fused_key(s.fused), fused_world(s.fused), s.operands, s.out, s.size, s.arrays, s.arguments,
+    s.more, s.terms,
 )
 
 """
@@ -488,6 +518,8 @@ function reads_stale(stages::AbstractVector{StageInfo}, prepared, late)
             q, b = s.arrays[i], s.buffers[i]
             (q in copied ? haskey(stored, b) : behind(q, b)) && return true
         end
+        # The operands of the terms of a sum are read where they are.
+        any(behind(q, b) for (q, b) in zip(s.more, s.more_buffers)) && return true
         behind(s.arrays[3], s.buffers[3]) && return true
         stored[s.buffers[3]] = (s.arrays[3], after)
     end
@@ -723,6 +755,7 @@ function define_results!(stages::Vector{StageInfo}, arrays::Vector{Any})
     for s in stages
         check_defined(arrays[s.arrays[1]])
         check_defined(arrays[s.arrays[2]])
+        foreach(q -> check_defined(arrays[q]), s.more)
         foreach(q -> q > 0 && check_defined(arrays[q]), s.arguments)
         arrays[s.arrays[3]].undefined = nothing
     end

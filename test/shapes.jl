@@ -537,7 +537,8 @@ end
         @test count("aie.core", generate_mlir(canonical)) >= 32
 
         # A function of columns that do not fit a tile has a pass of its own,
-        # which the shape-generic designs do not have.
+        # which the shape-generic designs do not have. Their tallest tile has
+        # 128 rows, for such a function.
         function softmax_op(M, K, N)
             a, b = host_array(BFloat16, M, K), host_array(BFloat16, K, N)
             x = IRON.column_softmax(IRON.unevaluated.(IRON.MatMul(a, b) .+ host_array(BFloat16, M)))
@@ -545,8 +546,10 @@ end
             return statement(fused, host_array(Float32, M, N), product.a, product.b, collect(Any, arguments))
         end
         @test is_generic([softmax_op(10, 128, 256)]) && is_generic([softmax_op(64, 128, 100)])
-        @test !is_generic([softmax_op(100, 128, 256)])
-        @test IRON.launch_layout(launch_stages([softmax_op(100, 128, 256)])) !== nothing
+        @test is_generic([softmax_op(100, 128, 256)]) && is_generic([softmax_op(128, 128, 256)])
+        @test generic_class([softmax_op(100, 128, 256)]) == GenericClass(112, 16, 4, 1)
+        @test !is_generic([softmax_op(130, 128, 256)])
+        @test IRON.launch_layout(launch_stages([softmax_op(130, 128, 256)])) !== nothing
         # The softmax of 10 rows is one tile on one column of the array, whatever
         # the batch, in a design of its own kind: the rows are in the function.
         @test kind([softmax_op(10, 128, 256)]) == kind([softmax_op(10, 300, 1000)])

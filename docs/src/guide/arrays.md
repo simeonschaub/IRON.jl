@@ -61,6 +61,22 @@ share a launch if they have the same number of columns and none of them reads a
 padded copy of another's result, through that array or a `reshape` of it;
 others run as launches of their own, in order.
 
+## Parts of an array on the host
+
+`Array(a)` and `copyto!` move all of an array. [`IRON.on_host`](@ref) calls a
+function with the host's `Array` of the same memory, to read or write a part of
+it, such as a row that is appended to a cache:
+
+```julia
+IRON.on_host(keys; read = false) do data
+    data[t, :] .= key
+end
+```
+
+With `read = false` the host does not fetch what the NPU last stored, and with
+`write = false` the NPU is not given the array again. Called with an `Array` it
+calls the function with that, so the same code runs on the CPU.
+
 ## Arithmetic
 
 Two properties of the arithmetic to know. The `Float32` accumulation of the vector

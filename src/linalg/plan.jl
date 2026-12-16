@@ -7,7 +7,14 @@
 producer_kind(::MatMul) = :matmul
 producer_name(::MatMul) = "matrix product"
 producer_operands(p::MatMul) = (p.a, p.b)
-producer_shape(p::MatMul) = (size(p.a, 1), size(p.a, 2), size(p.b, 2))
+more_operands(p::MatMul) = p.more
+# The sizes of a product, with those along K of the terms added to it after its
+# own.
+function producer_shape(p::MatMul)
+    M, K, N = size(p.a, 1), size(p.a, 2), size(p.b, 2)
+    isempty(p.more) && return (M, K, N)
+    return (M, K, N, (size(p.more[i], 2) for i in 1:2:length(p.more))...)
+end
 
 # The element type the product of `stage` is multiplied in.
 operand_type(stage::StageInfo) = operand_family(stage.operands[1])
@@ -19,6 +26,13 @@ operand_type(stage::StageInfo) = operand_family(stage.operands[1])
 tile_choices(::Type{BFloat16}) = (m = 16:16:64, k = 64:64, n = 1:64)
 tile_choices(::Type{Int8}) = (m = 16:16:128, k = 8:8:64, n = 32:32:64)
 tile_choices(::Type{T}) where {T} = (acctype(T); error("IRON: no tile sizes for $T"))
+
+# The rows of the tallest tile of `BFloat16` matrices, which a shape-generic
+# design has where a function of whole columns needs it (`layernorm` of 128
+# rows, a softmax over 128 keys), and the widest tiles of B that then fit a
+# core's memory next to it.
+const TALL_ROWS = 128
+const TALL_WIDTH = 16
 
 # How the rows of a product are spread over the array: `bands` passes over `cols`
 # columns of cores, each taking `tilerows` rows. The time a product takes goes with
@@ -108,8 +122,13 @@ end
 # then a buffer of arguments for every product whose function takes any, then
 # the products kept for a pass over their columns.
 buffers(layout::MatMulLayout) = maximum(layout.stages) do s
-    max(s.a, s.b, s.c, s.arguments, s.columns === nothing ? 0 : s.columns.out)
+    max(s.a, s.b, s.c, s.arguments, s.columns === nothing ? 0 : s.columns.out, maximum(t -> max(t[1], t[2]), s.more; init = 0))
 end
+
+# The most host buffers a design has: `aiecc` builds no design with more (its
+# `kMaxHostBOs`), and the buffer of headers of a shape-generic design is one of
+# them.
+const HOST_BUFFERS = 16
 
 # An array of the launch that the design does not read or write where it is: the
 # plan keeps a `padded` stand-in, in which block `i` of `blockrows` rows of the
@@ -178,17 +197,27 @@ function launch_layout(products::AbstractVector{StageInfo}; generic::Bool = fals
     # stored as.
     TA, TB = first(products).operands
     all(product -> product.operands === (TA, TB), products) || return nothing
-    N = first(products).size[3]
-    all(product -> product.size[3] == N, products) || return nothing
+    # The products of a launch have the same number of columns. Those of a
+    # shape-generic design for `BFloat16` need not: its tiles are as wide as the
+    # product of the fewest columns takes, and every product has its own number
+    # of them.
+    N = minimum(product -> product.size[3], products)
+    (all(product -> product.size[3] == N, products) || (generic && T === BFloat16)) || return nothing
     staged = generic || is_staged(products)
     choices = tile_choices(T)
     # The staged design keeps a tile of the product next to the one it sends.
     (T === Int8 && staged) && (choices = (m = 16:16:64, k = choices.k, n = choices.n))
     S = acctype(T)
+    # A function of columns of more rows than an ordinary tile has is computed in
+    # a tall one, with narrower tiles of B to fit the core's memory.
+    deep = generic && TA === TB === BFloat16 &&
+        any(product -> reduces_columns(product.fused) && last(choices.m) < product.size[1] <= TALL_ROWS, products)
+    deep && (choices = (m = 16:16:TALL_ROWS, k = choices.k, n = choices.n))
     # A B in chunks is used as it is stored: its tiles are whole chunks, and what
     # it is padded to are the columns of the product.
     columns = if generic
-        (; generic_tiles(T, N)..., N)
+        tiles = generic_tiles(T, N)
+        (; n = deep ? min(tiles.n, TALL_WIDTH) : tiles.n, tiles.rows, N)
     elseif is_grouped(TB)
         stored = stored_size(TB, first(products).size[2:3])[2]
         all(product -> stored_size(TB, product.size[2:3])[2] == stored, products) || return nothing
@@ -279,7 +308,7 @@ function launch_layout(products::AbstractVector{StageInfo}; generic::Bool = fals
     padded = []
     # The buffers after the arrays: the arguments of the functions, then the
     # products kept for a pass over their columns.
-    extra = maximum(maximum, uses)
+    extra = maximum(product -> max(maximum(product.arrays), maximum(product.more; init = 0)), products)
     kept = extra + count(product -> !isempty(product.arguments), products)
     # A B in chunks is used as it is stored, whatever the sizes.
     padded_b(K, N) = (is_grouped(TB) || (K.K == K.given && columns.N == N)) ? nothing : (K.K, columns.N)
@@ -288,6 +317,9 @@ function launch_layout(products::AbstractVector{StageInfo}; generic::Bool = fals
     for (product, l, i, (ia, ib, ic)) in zip(products, rowlayouts, inner, uses)
         M, K, _ = product.size
         O = product.out
+        # The columns the design is given: the product's own, or what the
+        # columns of the launch are padded to.
+        width = generic ? product.size[3] : columns.N
         mc = m * sizeof(OC) ÷ sizeof(O)
         if is_grouped(TA)
             # The bands are the blocks of rows: with the last one stored as the
@@ -319,7 +351,7 @@ function launch_layout(products::AbstractVector{StageInfo}; generic::Bool = fals
             push!(
                 padded, (
                     a = direct_a ? nothing : (rows, i.K), b = padded_b((K = i.K, given = K), N),
-                    c = direct_c ? nothing : (rows * mc ÷ m, columns.N),
+                    c = direct_c ? nothing : (rows * mc ÷ m, width),
                     # Where the product is kept for a pass over its columns.
                     intermediate = tall(product) ? (rows * mc ÷ m, columns.N) : nothing,
                     # How the rows of a padded A or result are laid out: in blocks of
@@ -330,6 +362,9 @@ function launch_layout(products::AbstractVector{StageInfo}; generic::Bool = fals
         end
         fused, pass, c = product.fused, nothing, ic
         if tall(product)
+            # Products that a shape-generic design would take together, which
+            # did not fit its cores, are launches of their own.
+            (T === BFloat16 && O === S) || length(products) == 1 || return nothing
             (T === BFloat16 && O === S) || error(
                 "IRON: a function of the columns of a matrix product (`softmax`, or \
                 `sum` and `maximum` with `dims = 1`) with more than \
@@ -349,10 +384,28 @@ function launch_layout(products::AbstractVector{StageInfo}; generic::Bool = fals
             pass = column_pass(reducing, M, rows * mc ÷ m, columns, l.cols; out = ic)
             c = (kept += 1)
         end
+        # The terms added to a product are used where they are, as the product's
+        # own operands then are, in whole tiles along K.
+        more = Tuple((product.more[2 * t - 1], product.more[2 * t], Kt) for (t, Kt) in enumerate(product.terms))
+        if !isempty(more)
+            whole = all(Kt -> Kt % k == 0, (K, product.terms...))
+            if !(generic && whole && last(padded).a === nothing && last(padded).b === nothing)
+                length(products) > 1 && return nothing
+                error(
+                    "IRON: a sum of matrix products is computed on a shape-generic \
+                    design, of matrices that it uses where they are: at least \
+                    $(generic_minimum(T)) columns, at least a tile of rows, an even \
+                    number of them, and every term a multiple of $k along the \
+                    size its operands share; got terms of \
+                    $(join((K, product.terms...), ", ")) there in a product of $M x $(product.size[3])"
+                )
+            end
+        end
         push!(
             stages, MatMulStage(;
-                M = rows, l.bands, l.cols, l.tilerows, i.K, columns.N, fused, out = O,
+                M = rows, l.bands, l.cols, l.tilerows, i.K, N = width, fused, out = O,
                 a = ia, b = ib, c, arguments = isempty(product.arguments) ? 0 : (extra += 1), columns = pass,
+                more,
             )
         )
     end
@@ -360,8 +413,9 @@ function launch_layout(products::AbstractVector{StageInfo}; generic::Bool = fals
     # padding of one use. So an array with one is used once in the launch.
     used = Int[]
     replaced = Int[]
-    for (p, (ia, ib, ic)) in zip(padded, uses)
+    for (product, p, (ia, ib, ic)) in zip(products, padded, uses)
         append!(used, (ia, ib, ic))
+        append!(used, product.more)
         p.a === nothing || push!(replaced, ia)
         p.b === nothing || push!(replaced, ib)
         p.c === nothing || push!(replaced, ic)
@@ -388,7 +442,17 @@ function launch_layout(products::AbstractVector{StageInfo}; generic::Bool = fals
         Q <= max_arguments(TA, m, k) || return nothing
         staged_core(TA, TB, stages; m, k, columns.n).used <= CORE_MEMORY || return nothing
     end
-    return MatMulLayout(m, k, columns.n, columns.rows, stages, TA, TB), padded
+    layout = MatMulLayout(m, k, columns.n, columns.rows, stages, TA, TB)
+    # A design has a limited number of host buffers: a launch that takes more is
+    # several.
+    if buffers(layout) + generic > HOST_BUFFERS
+        length(products) > 1 && return nothing
+        error(
+            "IRON: this product takes $(buffers(layout) + generic) host buffers, and \
+            a design has at most $HOST_BUFFERS; add fewer terms in one product"
+        )
+    end
+    return layout, padded
 end
 
 # The pass that computes `fused` of the columns of a product of `M` rows, stored
@@ -681,26 +745,25 @@ function generic_layout(products::AbstractVector{StageInfo})
     T = operand_type(first(products))
     # A B in chunks has a design made for its sizes.
     any(product -> is_grouped(product.operands[2]), products) && return nothing
-    N = first(products).size[3]
-    N >= generic_minimum(T) || return nothing
+    all(product -> product.size[3] >= generic_minimum(T), products) || return nothing
     # One plain product of `Int8` matrices that its own design takes where they
     # are runs on that design, whose taller tiles make it faster.
     if !is_staged(products)
         plain = launch_layout(products)
         plain !== nothing && all(p -> p.a === p.b === p.c === nothing, plain[2]) && return nothing
     end
-    limit = last(tile_choices(T).m)
+    limit = first(products).operands === (BFloat16, BFloat16) ? TALL_ROWS : last(tile_choices(T).m)
     any(product -> reduces_columns(product.fused) && product.size[1] > limit, products) && return nothing
     found = launch_layout(products; generic = true)
     found === nothing && return nothing
     layout, _ = found
-    (; groups, columns) = generic_columns(N, layout.n, layout.rows)
-    # A band of A is resent for every set of tiles of B, and the tiles of the
-    # result are written a stride of 32-bit words apart that the host's DMA has
-    # the bits for.
-    groups <= 256 || return nothing
     OC = any(s -> s.out === T, layout.stages) ? T : acctype(T)
     for s in layout.stages
+        (; groups, columns) = generic_columns(s.N, layout.n, layout.rows)
+        # A band of A is resent for every set of tiles of B, and the tiles of the
+        # result are written a stride of 32-bit words apart that the host's DMA
+        # has the bits for.
+        groups <= 256 || return nothing
         s.M * sizeof(OC) ÷ 4 * max(columns, layout.n) <= SHIM_DMA.max_stride || return nothing
     end
     return found
@@ -978,7 +1041,9 @@ function stage_out!(x::NPUArray, s::Staged)
 end
 
 function launch!(plan::MatMulPlan, products::Vector{StageInfo}, arrays::Vector{Any}, numbers::Vector{Any})
-    buffers = Vector{NPUArray}(arrays[1:maximum(product -> maximum(product.arrays), products)])
+    buffers = Vector{NPUArray}(
+        arrays[1:maximum(product -> max(maximum(product.arrays), maximum(product.more; init = 0)), products)]
+    )
     for s in plan.inputs
         stage_in!(s, arrays[s.index])
         buffers[s.index] = s.padded
@@ -1008,7 +1073,11 @@ function fused_matmul!(c::NPUArray, fused, p::MatMul{S, T}, arguments) where {S,
     size(c) == size(p) || throw(
         DimensionMismatch("the product has dimensions $(size(p)) but its destination has $(size(c))")
     )
-    (any(x -> same_buffer(c, x), map(storage, (p.a, p.b))) || any(x -> x isa NPUArray && same_buffer(c, x), arguments)) && error(
+    aliases(x) = same_buffer(c, x)
+    (
+        any(aliases, map(storage, (p.a, p.b))) || any(aliases, p.more) ||
+            any(x -> x isa NPUArray && aliases(x), arguments)
+    ) && error(
         "IRON: the destination of a matrix product cannot be one of its operands, \
         or a `reshape` of one"
     )
@@ -1077,6 +1146,63 @@ function column_softmax(x::Union{MatMul, Unevaluated{<:Any, 2}})
     scale = Broadcast.broadcasted(inv, sum(powers; dims = 1))
     return Unevaluated(Broadcast.broadcasted(*, powers, scale))
 end
+
+# The measured bound on what the cores are off by in an element of a column
+# before `layernorm` divides it by the root, as a multiple of the largest
+# element of the column: two roundings of an element of that size, one of the
+# mean and one of the difference.
+const LAYERNORM_ERROR = 2.5e-7
+
+"""
+    layernorm(x; eps = 1.0f-5)
+
+Each column of the matrix `x` with its mean subtracted and divided by
+`sqrt(variance + eps)`, where the variance is the mean of the squared
+deviations: layer normalization without gain and bias, which are a product and
+a sum with vectors along the rows, `layernorm(x) .* g .+ b`.
+
+Of a matrix product of `BFloat16` matrices or a broadcast expression over one
+that is not computed yet, under [`@fuse`](@ref), it is an expression that the
+cores compute with the product: sums over each column and
+[`inverse_sqrt`](@ref). The core that holds a column makes its sums, so a
+product stored as `BFloat16` has at most $TALL_ROWS rows; one stored as
+`Float32` can have more, and is then normalized in a pass of its own after the
+product.
+
+The cores are off by up to $(LAYERNORM_ERROR) times the largest element of a
+column in every element of it, before the division by the root: their mean is
+the sum times a rounded `1 / rows`, and their `Float32` sums drop the bits of
+the smaller addend that are shifted out. The root divides that too, so a column
+of nearly equal elements far from zero shows it: of a column of 1000s on 100
+rows, whose result is 0, the elements come out as 0.02, where the bound is
+`$(LAYERNORM_ERROR) * 1000 / sqrt(eps)`, 0.08. To that comes the relative error
+of [`inverse_sqrt`](@ref). Of any other matrix it is
+computed on the host, and of an `NPUArray` it gives a new `NPUArray`.
+
+      @fuse h .= BFloat16.(layernorm(W * x .+ b))
+"""
+function layernorm(x::AbstractMatrix; eps::Real = 1.0f-5)
+    centered = x .- sum(x; dims = 1) ./ size(x, 1)
+    return centered .* inverse_sqrt.(sum(abs2, centered; dims = 1) ./ size(x, 1) .+ eps)
+end
+layernorm(x::NPUArray{<:AbstractFloat, 2}; eps::Real = 1.0f-5) = NPUArray(layernorm(Array(x); eps))
+function layernorm(x::Union{MatMul, Unevaluated{<:Any, 2}}; eps::Real = 1.0f-5)
+    share = 1.0f0 / size(x, 1)
+    mean = Broadcast.broadcasted(scaled, sum(x; dims = 1), share)
+    centered = Unevaluated(Broadcast.broadcasted(-, x, mean))
+    squares = Unevaluated(Broadcast.broadcasted(squared, centered))
+    scale = Broadcast.broadcasted(normalizer, sum(squares; dims = 1), share, Float32(eps))
+    return Unevaluated(Broadcast.broadcasted(*, centered, scale))
+end
+fuses(::typeof(layernorm)) = true
+
+# What `layernorm` is made of. The numbers are part of the code of the cores,
+# not arguments that they take at run time.
+scaled(x, factor) = x * factor
+squared(x) = x * x
+normalizer(sum, share, eps) = inverse_sqrt(sum * share + eps)
+is_compiled(::typeof(scaled), i) = i == 2
+is_compiled(::typeof(normalizer), i) = i >= 2
 
 # `x`, or the least exponent of a softmax if that is larger. A function rather
 # than `max` with a number, which would be taken at run time, and could not be

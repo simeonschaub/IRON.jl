@@ -35,6 +35,7 @@ vreinterpret
 vreduce_add
 reduce_lanes
 Base.exp(::Vec{N, Float32}) where {N}
+inverse_sqrt
 Base.:*(::Vec{N, Float32}, ::Vec{N, Float32}) where {N}
 ```
 

@@ -136,6 +136,17 @@ it on the next call. Nothing has to be emptied by hand.
   of the faster designs follow it, so timings vary with the load of the
   machine.
 
+[`IRON.run_counts`](@ref) says what a part of a program ran: the number of
+launches, how many of them had the NPU load another design than the launch
+before, and the time the launches took, so that what is left of the wall time
+is the host's.
+
+```julia
+IRON.reset_run_counts!()
+network!(a, x, p)
+IRON.run_counts()   # (runs = 3, switches = 2, designs = 3, seconds = 0.0071)
+```
+
 Measured times are with the pages they belong to:
 [Two matrix products](@ref), [Measurements](@ref) of networks,
 [Operands in lower precision](@ref) and

@@ -267,6 +267,7 @@ function column_code!(
         which $R are used"
     )
     V = Vec{16, S}
+    R > UNROLLED_ROWS && return looped_column_code!(b, f, V, Vec{16, T}, OC, acc, out, ev, j, R, O)
     product, result = product_value(f), result_value(f)
     rows = 1:16:R
     chunks = [Dict{Any, Any}() for _ in rows]
@@ -306,6 +307,75 @@ function column_code!(
             bits = call!(b, vreinterpret, Vec{32, OC}, literal(Vec{32, OC}), value)
             store!(b, bits, out, literal(2 * row - 1), j, literal(1))
         end
+    end
+    return nothing
+end
+
+# The most rows of a tile whose column has the code of its function written out
+# for each of its vectors, which is the fastest. A taller column is computed in
+# loops over its vectors, so that the code does not grow with it.
+const UNROLLED_ROWS = 64
+
+# The code of `column_code!` for a column of `R` rows as loops over its vectors
+# of 16: one for every reduction, which is carried from vector to vector, and
+# one for the result. A column that ends within the last vector has that one
+# reduced after the loop, without the lanes past its end.
+function looped_column_code!(
+        b::RegionIR.Builder, f, ::Type{V}, ::Type{VA}, ::Type{OC}, acc, out, ev, j, R::Int, ::Type{O},
+    ) where {V, VA, OC, O}
+    product, result = product_value(f), result_value(f)
+    whole, rest = reduces_columns(f) ? divrem(column_rows(f), 16) : (R ÷ 16, 0)
+    whole + (rest > 0) == R ÷ 16 || error(
+        "IRON: a function of columns of $(column_rows(f)) rows is computed in a \
+        tile of the rows that hold them, not of $R"
+    )
+    one_based(b, i, step) = call!(
+        b, Base.add_int, Int, call!(b, Base.mul_int, Int, call!(b, Base.sub_int, Int, i, literal(1)), literal(step)), literal(1),
+    )
+    argument(b, row) = (q, X) -> X === Float32 ? apply!(b, float32_argument, ev, literal(q)) :
+        load!(b, VA, ev, row, literal(q), literal(1))
+    # The values of vector `i` of the column: the product, and what the column
+    # shares.
+    function chunk(b, i, shared)
+        row = one_based(b, i, 16)
+        values = copy(shared)
+        values[product] = load!(b, V, acc, row, j, literal(1))
+        return values, row
+    end
+    shared = Dict{Any, Any}()
+    if reduces_columns(f)
+        for op in f.ops
+            v = RegionIR.result(f.ir, op)
+            if is_kind(f, op, k"npu.reduce_cols")
+                x, fn = RegionIR.operand(f.ir, op, :x), reduction_function(f, op)
+                neutral = apply!(b, lane_neutral, literal(fn), apply!(b, zero, literal(V)))
+                total = only(
+                    loop!(b, 1:whole, neutral) do inner, i, total
+                        values, row = chunk(inner, i, shared)
+                        (apply!(inner, fn, total, value!(inner, f, x, values, argument(inner, row))),)
+                    end
+                )
+                if rest > 0
+                    values, row = chunk(b, literal(whole + 1), shared)
+                    last = apply!(b, keep_lanes, literal(fn), value!(b, f, x, values, argument(b, row)), literal(Val(rest)))
+                    total = apply!(b, fn, total, last)
+                end
+                shared[v] = apply!(b, reduce_lanes, literal(fn), total)
+            elseif is_column_map(f, op)
+                value!(b, f, v, shared, argument(b, literal(1)))
+            end
+        end
+    end
+    loop!(b, 1:(R ÷ 16)) do inner, i
+        values, row = chunk(inner, i, shared)
+        value = apply!(inner, convert_elements, literal(O), value!(inner, f, result, values, argument(inner, row)))
+        if O === OC
+            store!(inner, value, out, row, j, literal(1))
+        else
+            bits = call!(inner, vreinterpret, Vec{32, OC}, literal(Vec{32, OC}), value)
+            store!(inner, bits, out, one_based(inner, i, 32), j, literal(1))
+        end
+        nothing
     end
     return nothing
 end

@@ -77,7 +77,7 @@ function broadcast_kind(ir::RegionIR.IR, v::RegionIR.Value)
 end
 
 function record_value!(e::Expression, p::MatMul)
-    (e.lazy isa MatMul && e.lazy.a === p.a && e.lazy.b === p.b) || error(
+    (e.lazy isa MatMul && same_product(e.lazy, p)) || error(
         "IRON: an elementwise function can be fused into one matrix product, and \
         this expression has two; compute one of them outside the expression"
     )
@@ -434,7 +434,7 @@ end
 # Types, and what recording refuses.
 trace!(t::Trace, @nospecialize(x)) = push!(t.tokens, x)
 trace!(t::Trace, x::Base.RefValue) = trace!(t, x[])
-trace!(t::Trace, p::MatMul) = push!(t.tokens, (p.a === t.producer.a && p.b === t.producer.b, size(p)))
+trace!(t::Trace, p::MatMul) = push!(t.tokens, (same_product(p, t.producer), size(p)))
 trace!(t::Trace, c::Conv) = push!(t.tokens, (c.x === t.producer.x && c.w === t.producer.w, c.flipped, size(c)))
 
 function trace!(t::Trace, x::Number)

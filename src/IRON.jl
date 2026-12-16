@@ -148,12 +148,12 @@ export Runtime, start!, link!, drain!, await!, free!, Program
 export generate_mlir
 export NPUArray, @allowscalar
 export @fuse, MatMul, mul!, Epilogue, matmul_program, matmul_transposed_program
-export shift_round_saturate
+export shift_round_saturate, layernorm
 export QuantizedMatrix
 
 # Names that users call or see without their being exported.
 public compile, run!, instructions, close_design!, CompiledProgram, Sequence
-public KernelError, FifoHandle, vreduce_add, vfma, reduce_lanes
+public KernelError, FifoHandle, vreduce_add, vfma, reduce_lanes, inverse_sqrt, on_host, run_counts, reset_run_counts!
 public MicrofloatFormat, microfloat_format, mlir_eltype
 public precompile_classes, SHAPE_GENERIC, empty_plans!
 

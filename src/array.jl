@@ -181,6 +181,30 @@ function Base.copyto!(dst::NPUArray, src::Array)
     return dst
 end
 
+"""
+    IRON.on_host(f, a::NPUArray; read = true, write = true)
+
+Call `f(data)` with the host's `Array` of the memory of `a` and return what it
+returns: the way to read or write a part of an array without copying all of it,
+such as a row that is appended to a cache. What a [`@fuse`](@ref) expression has
+collected runs first. With `read`, the default, `data` has what the NPU last
+stored; with `write`, the default, the NPU is given what `f` leaves in it.
+Without `read`, `data` holds what the host last had of the array, so that is
+for an array that `f` writes whole, or that the NPU does not store into.
+`data` is not to be used after `f` returns. For an `Array`, `f` is called with
+the array itself, so that code written for either runs on both.
+"""
+function on_host(f, a::NPUArray; read::Bool = true, write::Bool = true)
+    flush!()
+    check_defined(a)
+    read && _bo_sync_from_device(a.bo)
+    result = f(a.data)
+    write && _bo_sync_to_device(a.bo)
+    return result
+end
+
+on_host(f, a::Array; read::Bool = true, write::Bool = true) = f(a)
+
 function Base.fill!(a::NPUArray{T}, v) where {T}
     flush!()
     fill!(a.data, convert(T, v))

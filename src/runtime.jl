@@ -550,6 +550,57 @@ function _instr_bo!(c::CompiledProgram, kernel)
     return c.instr_bo
 end
 
+# What the runs of this session add up to since `reset_run_counts!`, and the
+# design of the last one. Guarded by `DEVICE_LOCK`.
+mutable struct RunCounts
+    runs::Int
+    switches::Int
+    seconds::Float64
+    last::WeakRef
+end
+const RUN_COUNTS = RunCounts(0, 0, 0.0, WeakRef(nothing))
+
+"""
+    IRON.run_counts() -> (; runs, switches, designs, seconds)
+
+What this session has run on the NPU since [`IRON.reset_run_counts!`](@ref): the
+number of runs of a design, which is the number of launches; how many of them
+ran on another design than the run before, for which the NPU loads that design
+first; the number of designs that hold a hardware context now; and the time the
+runs took from their start to their end, in seconds. That includes the NPU's
+loading of a design that is not the one of the run before, and not what a
+design's first run does before it starts: opening the design and its hardware
+context.
+"""
+run_counts() = @lock DEVICE_LOCK (;
+    RUN_COUNTS.runs, RUN_COUNTS.switches, designs = count(w -> w.value !== nothing, OPEN_DESIGNS),
+    RUN_COUNTS.seconds,
+)
+
+"""
+    IRON.reset_run_counts!()
+
+Start the counts of [`IRON.run_counts`](@ref) again from zero.
+"""
+function reset_run_counts!()
+    @lock DEVICE_LOCK begin
+        RUN_COUNTS.runs = RUN_COUNTS.switches = 0
+        RUN_COUNTS.seconds = 0.0
+    end
+    return nothing
+end
+
+# `_run` of `design`, counted. Called with `DEVICE_LOCK` held.
+function counted_run(design::CompiledProgram, kernel, instr, ninstr, bos)
+    start = time_ns()
+    _run(kernel, instr, ninstr, bos)
+    RUN_COUNTS.seconds += 1.0e-9 * (time_ns() - start)
+    RUN_COUNTS.runs += 1
+    RUN_COUNTS.last.value === design || (RUN_COUNTS.switches += 1)
+    RUN_COUNTS.last = WeakRef(design)
+    return nothing
+end
+
 # The DMAs of a design move the bytes its buffer types describe, so an array of
 # fewer elements is read or written past its end, and one of another element type
 # is reinterpreted.
@@ -597,7 +648,7 @@ function run!(c::CompiledProgram, arrays::NPUArray...; sync::Bool = true)
         # The design's resident buffers, in argument order.
         bos = Bo[buffer(a) for a in arrays]
         sync && foreach(_bo_sync_to_device, bos)
-        _run(kernel, instr, length(c.insts), bos)
+        counted_run(c, kernel, instr, length(c.insts), bos)
         sync && foreach(_bo_sync_from_device, bos)
     end
     return nothing
@@ -628,7 +679,7 @@ function run!(s::Sequence, arrays::NPUArray...; sync::Bool = true)
         end
         bos = Bo[buffer(a) for a in arrays]
         sync && foreach(_bo_sync_to_device, bos)
-        _run(kernel, s.instr_bo, length(s.insts), bos)
+        counted_run(s.design, kernel, s.instr_bo, length(s.insts), bos)
         sync && foreach(_bo_sync_from_device, bos)
     end
     return nothing

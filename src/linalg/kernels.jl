@@ -138,53 +138,58 @@ matmul_tile!(
         c::Tile{Float32, Tuple{M, N, 1}}, ::Val{R}, k0, columns = nothing,
     ) where {M, K, N, R}
     all_j = columns === Nothing ? :(1:N) : :(Int32(1):columns)
-    U = R ÷ 16
-    acc = [Symbol(:acc, u) for u in 1:U]
-    row = [16 * (u - 1) + 1 for u in 1:U]
-    load = [:($(acc[u]) = vload(Vec{16, Float32}, c, $(row[u]), Int(j), 1)) for u in 1:U]
-    # One step: column `kk` of `a` times element `kk` of the column of `b`.
-    function step(kk)
-        mac = map(1:U) do u
-            av = :(Vec{16, Float32}(vload(Vec{16, BFloat16}, a, $(row[u]), $kk, 1)))
-            :($(acc[u]) = muladd($av, bv, $(acc[u])))
-        end
-        return quote
-            bv = Vec{16, Float32}(Vec{16, BFloat16}(b[$kk, Int(j), 1]))
-            $(mac...)
-        end
-    end
-    steps = if k0 <: Val
-        :(
-            for kk in $(k0.parameters[1]):K
-                $(step(:kk))
+    # The columns of C, for the accumulators `us`, each of 16 rows.
+    function part(us)
+        acc = Dict(u => Symbol(:acc, u) for u in us)
+        row = Dict(u => 16 * (u - 1) + 1 for u in us)
+        load = [:($(acc[u]) = vload(Vec{16, Float32}, c, $(row[u]), Int(j), 1)) for u in us]
+        # One step: column `kk` of `a` times element `kk` of the column of `b`.
+        function step(kk)
+            mac = map(us) do u
+                av = :(Vec{16, Float32}(vload(Vec{16, BFloat16}, a, $(row[u]), $kk, 1)))
+                :($(acc[u]) = muladd($av, bv, $(acc[u])))
             end
-        )
-    else
-        runs = map(filter(<(K), [32, 16, 8, 4, 2, 1])) do run
-            quote
-                if (rest & $(Int32(run))) != 0
-                    for kk in next:(next + $(Int32(run - 1)))
-                        $(step(:(Int(kk))))
+            return quote
+                bv = Vec{16, Float32}(Vec{16, BFloat16}(b[$kk, Int(j), 1]))
+                $(mac...)
+            end
+        end
+        steps = if k0 <: Val
+            :(
+                for kk in $(k0.parameters[1]):K
+                    $(step(:kk))
+                end
+            )
+        else
+            runs = map(filter(<(K), [32, 16, 8, 4, 2, 1])) do run
+                quote
+                    if (rest & $(Int32(run))) != 0
+                        for kk in next:(next + $(Int32(run - 1)))
+                            $(step(:(Int(kk))))
+                        end
+                        next += $(Int32(run))
                     end
-                    next += $(Int32(run))
                 end
             end
+            quote
+                next = k0
+                rest = Int32(K + 1) - k0
+                $(runs...)
+            end
         end
-        quote
-            next = k0
-            rest = Int32(K + 1) - k0
-            $(runs...)
+        store = [:(vstore!($(acc[u]), c, $(row[u]), Int(j), 1)) for u in us]
+        return quote
+            for j in $all_j
+                $(load...)
+                $steps
+                $(store...)
+            end
         end
     end
-    store = [:(vstore!($(acc[u]), c, $(row[u]), Int(j), 1)) for u in 1:U]
-    body = quote
-        for j in $all_j
-            $(load...)
-            $steps
-            $(store...)
-        end
-        return nothing
-    end
+    # A column of more than 64 rows is accumulated 64 rows at a time: the vector
+    # unit does not hold more accumulators than that takes.
+    parts = [part(collect(us)) for us in Iterators.partition(1:(R ÷ 16), 4)]
+    body = Expr(:block, reduce(vcat, [p.args for p in parts])..., :(return nothing))
     return Expr(:block, Expr(:meta, :inline), body.args...)
 end
 

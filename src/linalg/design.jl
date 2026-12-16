@@ -134,6 +134,12 @@ a tile of the design's result FIFO; and, for a function with vector arguments,
 the matrix that holds argument `q` in its column `q`, with the rows of A and as
 many columns as a tile of A. `columns` is the [`ColumnPass`](@ref) that the
 result then goes through, if any.
+
+`more` lists the terms that are added to the product, each as the positions of
+its A and B and its size along `K`, a multiple of the tiles' as `K` then is: a
+core accumulates the tiles of all terms into the same tile of the result, those
+of the product first. A shape-generic design computes such a sum (see
+[`GenericLayout`](@ref)).
 """
 Base.@kwdef struct MatMulStage
     M::Int
@@ -149,6 +155,7 @@ Base.@kwdef struct MatMulStage
     c::Int
     arguments::Int = 0
     columns::Union{Nothing, ColumnPass} = nothing
+    more::Tuple{Vararg{NTuple{3, Int}}} = ()
 end
 
 # The most vector arguments a fused function of a staged design with tiles of
@@ -372,6 +379,13 @@ function matmul_program(
             takes any"
         )
         s.columns === nothing || check_columns(T, s, s.columns; m, k, n, rows)
+        if !isempty(s.more)
+            (generic !== nothing && TA === TB === BFloat16 && all(K -> K >= k && K % k == 0, (s.K, last.(s.more)...))) || error(
+                "IRON: a sum of products is computed by a shape-generic design for \
+                BFloat16 matrices, in whole tiles of $k along K; got terms of \
+                $(join((s.K, last.(s.more)...), ", ")) in a design for $TA and $TB"
+            )
+        end
     end
     Q <= max_arguments(TA, m, k) || error(
         "IRON: a fused function takes at most $(max_arguments(TA, m, k)) vector \
@@ -501,6 +515,10 @@ function matmul_program(
         s.arguments == 0 || buffer!(
             s.arguments, TA === BFloat16 ? Tile{T, Tuple{s.M, k}} : Tile{TA, Tuple{blocks * ma, ka}},
         )
+        for (ta, tb, Kt) in s.more
+            buffer!(ta, Tile{TA, Tuple{s.M, Kt}})
+            buffer!(tb, Tile{TB, Tuple{Kt, s.N}})
+        end
         if generic !== nothing
             generic_sequence!(
                 rt, descriptors, s, generic, index;
@@ -683,6 +701,8 @@ function generic_headers(
     for (i, s) in enumerate(stages), c in 1:cols
         full, partial = s.K ÷ k, s.K % k != 0
         (; groups, columns) = generic_columns(s.N, n, rows)
+        # The tiles of the terms added to the product follow its own.
+        full += sum(t -> t[3] ÷ k, s.more; init = 0)
         # The last tile of `Int8` operands is whole: the host fills it up.
         values = (;
             s.bands, groups, columns, last = n, full = full + (strips && partial),
@@ -885,6 +905,9 @@ function generic_sequence!(
             elseif partial
                 push!(parts, s.a => (A -> view(A, i, tail)))
             end
+            for (ta, _, Kt) in s.more
+                push!(parts, ta => (A -> view(A, i, 1:Kt)))
+            end
             repeat = groups
             if band == 1 && groups > 1 && 2 * length(parts) + 1 > SHIM_DESCRIPTORS ÷ 2
                 # A block of this many parts is sent in one transfer for all
@@ -915,6 +938,9 @@ function generic_sequence!(
                     parts, s.b => (B -> PermutedDimsArray(reshape(view(B, whole_b, j), kb, full, nb), (1, 3, 2)))
                 )
                 partial && push!(parts, s.b => (B -> view(B, tail_b, j)))
+                for (_, tb, Kt) in s.more
+                    push!(parts, tb => (B -> PermutedDimsArray(reshape(view(B, 1:Kt, j), k, Kt ÷ k, n), (1, 3, 2))))
+                end
                 push!(queued[r], issue!(d, rt, producer(b_in[r]), parts; early = true))
             end
             # Every row has its tiles of this set, so the cores can take them.

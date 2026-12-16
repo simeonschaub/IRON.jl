@@ -133,10 +133,24 @@ A `MatMul` refers to its operands and reads them when it is materialized, by
 broadcasting over it or with `copy`, `NPUArray` or `Array`. `similar(p)` and
 `similar(p, T)` compute nothing: they allocate an `NPUArray` of the product's
 size, for the product or for a function of it with elements of `T`.
+
+The sum of two of them, `p + q` or `p .+ q`, is a `MatMul` again: the cores
+accumulate the terms into the same tile, so the sum costs no pass of its own.
+It is how a function of a product reads another array of the product's size,
+as a product with an identity matrix: the residual `Id * x .+ W * h .+ b`, or
+a mask added to the scores of an attention before their `softmax`. The terms
+are products of `BFloat16` matrices stored as such, of the same number of rows
+and of columns, on a shape-generic design (see [`generic_layout`](@ref)).
 """
 struct MatMul{S, T, TA <: MatrixOperand, TB <: MatrixOperand} <: AbstractMatrix{S}
     a::TA
     b::TB
+    # The operands of the products that are added to `a * b`: `more[2i - 1] *
+    # more[2i]` for every further term.
+    more::Vector{NPUArray}
+    function MatMul(p::MatMul{S, T, TA, TB}, more::Vector{NPUArray}) where {S, T, TA, TB}
+        return new{S, T, TA, TB}(p.a, p.b, more)
+    end
     function MatMul(a::MatrixOperand, b::MatrixOperand)
         T = operand_family(eltype(a))
         operand_family(eltype(b)) === T || error(
@@ -154,13 +168,41 @@ struct MatMul{S, T, TA <: MatrixOperand, TB <: MatrixOperand} <: AbstractMatrix{
                 "A has dimensions $(size(a)) but B has dimensions $(size(b))"
             )
         )
-        return new{acctype(T), T, typeof(a), typeof(b)}(a, b)
+        return new{acctype(T), T, typeof(a), typeof(b)}(a, b, NO_TERMS)
     end
 end
 
 const NPUMatrix{T} = NPUArray{T, 2}
 
+# The further terms of a product that has none. It is shared and never changed.
+const NO_TERMS = NPUArray[]
+
 Base.size(p::MatMul) = (size(p.a, 1), size(p.b, 2))
+
+# Whether `p` and `q` are the same product: of the same arrays, term by term.
+same_product(p::MatMul, q::MatMul) = p.a === q.a && p.b === q.b &&
+    length(p.more) == length(q.more) && all(splat(===), zip(p.more, q.more))
+
+function Base.:+(p::MatMul, q::MatMul)
+    size(p) == size(q) || throw(
+        DimensionMismatch("a product of dimensions $(size(p)) and one of $(size(q)) cannot be added")
+    )
+    for x in (p.a, p.b, q.a, q.b)
+        x isa NPUMatrix{BFloat16} || error(
+            "IRON: the cores add products of BFloat16 matrices that are stored as \
+            such into one result; got an operand of $(eltype(x))" *
+                (x isa NPUArray ? "" : " in a `$(nameof(typeof(x)))`")
+        )
+    end
+    more = copy(p.more)
+    push!(more, q.a, q.b)
+    append!(more, q.more)
+    return MatMul(p, more)
+end
+
+# `p .+ q` with whatever else is added in the same call.
+Broadcast.broadcasted(::typeof(+), p::MatMul, q::MatMul) = p + q
+Broadcast.broadcasted(::typeof(+), p::MatMul, q::MatMul, rest...) = Broadcast.broadcasted(+, p + q, rest...)
 
 # An array for the product or for a function of it: nothing is computed.
 Base.similar(p::MatMul{S}) where {S} = NPUArray{S}(undef, size(p))
@@ -177,7 +219,8 @@ function Base.show(io::IO, ::MIME"text/plain", p::MatMul{S, T}) where {S, T}
     return print(
         io, M, "×", N, " MatMul{", S, "}: the product of a ", size(p.a, 1), "×",
         size(p.a, 2), " ", eltype(p.a), " and a ", size(p.b, 1), "×", size(p.b, 2), " ",
-        eltype(p.b), " matrix, computed when it is materialized"
+        eltype(p.b), " matrix", isempty(p.more) ? "" : " and $(length(p.more) ÷ 2) more added to it",
+        ", computed when it is materialized"
     )
 end
 Base.show(io::IO, p::MatMul{S}) where {S} = print(io, "MatMul{", S, "}(", size(p.a), ", ", size(p.b), ")")
@@ -189,7 +232,7 @@ Base.show(io::IO, p::MatMul{S}) where {S} = print(io, "MatMul{", S, "}(", size(p
 
 Compute the product on the NPU.
 """
-Base.copy(p::MatMul{S}) where {S} = mul!(_npu_empty(S, size(p)), p.a, p.b)
+Base.copy(p::MatMul{S}) where {S} = fused_matmul!(_npu_empty(S, size(p)), nothing, p, NPUArray[])
 NPUArray(p::MatMul) = copy(p)
 Base.Array(p::MatMul) = Array(copy(p))
 Base.collect(p::MatMul) = Array(p)

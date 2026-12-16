@@ -270,7 +270,7 @@ end
     @test Broadcast.combine_eltypes(BFloat16, (lazy(relu, p),)) === BFloat16
     @test Broadcast.BroadcastStyle(typeof(p)) isa IRON.MatMulStyle
 
-    @test_throws "two" fuse(lazy(+, p, MatMul(A, host_array(BFloat16, 128, 256))))
+    @test_throws "two" fuse(lazy(*, p, MatMul(A, host_array(BFloat16, 128, 256))))
     @test_throws "one per row" fuse(lazy(+, p, host_array(BFloat16, 256)))
     @test_throws "one per row" fuse(lazy(+, p, host_array(Float32, 64)))
     @test_throws "vectors along its rows" fuse(lazy(+, p, host_array(BFloat16, 64, 256)))
@@ -1908,4 +1908,186 @@ end
     world(f) = IRON.FUSED_WORLDS[f.key][2]
     @test [k[3] for k in kinds[1]] == world.(functions) == [k[3] for k in reverse(kinds[2])]
     @test all(k -> Set(k) == Set(kinds[1]), kinds)
+end
+
+function root_tile!(a::Tile{Float32, Tuple{16}}, o::Tile{Float32, Tuple{32}})
+    x = vload(Vec{16, Float32}, a, 1)
+    vstore!(IRON.inverse_sqrt(x), o, 1)
+    vstore!(x * IRON.inverse_sqrt(x), o, 17)
+    return nothing
+end
+
+@testset "layer normalization" begin
+    mean(x; dims = :) = sum(x; dims) ./ (dims === (:) ? length(x) : size(x, dims))
+    mean(f, x) = sum(f, x) / length(x)
+    x = randn(Float32, 128, 5) .* 3.0f0 .+ 1.0f0
+    y = layernorm(x)
+    @test size(y) == size(x) && eltype(y) === Float32
+    m = mean(x; dims = 1)
+    @test y ≈ (x .- m) ./ sqrt.(mean(abs2.(x .- m); dims = 1) .+ 1.0f-5)
+    @test all(c -> abs(mean(c)) < 1.0e-5, eachcol(y)) && all(c -> isapprox(mean(abs2, c), 1; atol = 1.0e-4), eachcol(y))
+    # The constant keeps a column of equal elements at zero.
+    @test layernorm(fill(2.0f0, 16, 2)) == zeros(Float32, 16, 2)
+    @test layernorm(x; eps = 1.0f0) ≈ (x .- m) ./ sqrt.(mean(abs2.(x .- m); dims = 1) .+ 1.0f0)
+    @test IRON.inverse_sqrt(4.0f0) == 0.5f0
+    # The lanes of the cores have no `sqrt`, which `x * inverse_sqrt(x)` is not
+    # at zero.
+    @test !hasmethod(sqrt, Tuple{IRON.Vec{16, Float32}})
+    roots = Broadcast.broadcasted(sqrt, MatMul(host_array(BFloat16, 64, 64), host_array(BFloat16, 64, 256)))
+    @test_throws "`sqrt` cannot be fused" fuse(Broadcast.instantiate(roots))
+    @test (@fuse layernorm(x * x')) == layernorm(x * x')
+
+    # Over a product of NPUArrays it is a function of the columns that the cores
+    # compute: two sums of a column, the second of the squares of what the first
+    # is taken from.
+    W, h = host_array(BFloat16, 128, 64), host_array(BFloat16, 64, 256)
+    lazy = layernorm(MatMul(W, h))
+    @test lazy isa IRON.Unevaluated{Float32, 2} && size(lazy) == (128, 256)
+    fused, _, arguments = fuse(lazy.broadcast)
+    centered = "-(x, scaled(sum(x), 0.0078125f0))"
+    @test string(fused) == "Epilogue(*($centered, normalizer(sum(squared($centered)), 0.0078125f0, 1.0f-5)))"
+    @test isempty(arguments) && IRON.reduces_columns(fused) && IRON.result_eltype(fused, Float32) === Float32
+    @test IRON.column_rows(fused) == 128
+
+    # The square root is a reciprocal one from the bits and Newton steps, as the
+    # vector unit has none: only multiply-accumulates and integer arithmetic.
+    fa, fo = ObjectFifo{Tile{Float32, Tuple{16}}}("a"), ObjectFifo{Tile{Float32, Tuple{32}}}("o")
+    rt = Runtime()
+    start!(rt, Worker(root_tile!, [consumer(fa), producer(fo)]))
+    fill!(rt, producer(fa), 1)
+    drain!(rt, consumer(fo), 2)
+    mlir = generate_mlir(Program(npu2, rt, [Tile{Float32, Tuple{16}}, Tile{Float32, Tuple{32}}]))
+    @test !occursin("math.sqrt", mlir) && !occursin("math.rsqrt", mlir) && !occursin("arith.divf", mlir)
+    @test !occursin("arith.mulf", replace(mlir, r"[^\n]*vector<16xbf16>[^\n]*" => ""))
+    @test occursin("$(IRON.INVERSE_SQRT_ESTIMATE)", mlir)
+
+    # A column of more than 64 rows is normalized in a tile of up to 128, whose
+    # code loops over the vectors of the column.
+    for (M, N) in [(128, 64), (100, 16), (128, 1000)]
+        a, b = host_array(BFloat16, M, 128), host_array(BFloat16, 128, N)
+        f, product, args = fuse(Broadcast.instantiate(Broadcast.broadcasted(BFloat16, layernorm(MatMul(a, b)))))
+        stages = IRON.launch_stages([IRON.Statement(f, host_array(BFloat16, M, N), product, collect(Any, args))])
+        layout, padded = IRON.generic_layout(stages)
+        stage = only(layout.stages)
+        @test (layout.m, stage.tilerows, stage.bands, stage.cols) == (cld(M, 16) * 16, cld(M, 16) * 16, 1, 1)
+        @test layout.n <= IRON.TALL_WIDTH
+    end
+    a, b = host_array(BFloat16, 128, 128), host_array(BFloat16, 128, 64)
+    f, product, args = fuse(Broadcast.instantiate(Broadcast.broadcasted(BFloat16, layernorm(MatMul(a, b)))))
+    stages = IRON.launch_stages([IRON.Statement(f, host_array(BFloat16, 128, 64), product, collect(Any, args))])
+    layout, _ = IRON.generic_layout(stages)
+    mlir = generate_mlir(IRON.generic_program(layout; cols = 1, header = IRON.buffers(layout) + 1, canonical = true))
+    @test occursin("scf.for", mlir) || occursin("affine.for", mlir) || occursin("cf.cond_br", mlir)
+    # 129 rows are more than a tile has.
+    a, b = host_array(BFloat16, 144, 128), host_array(BFloat16, 128, 64)
+    f, product, args = fuse(Broadcast.instantiate(Broadcast.broadcasted(BFloat16, layernorm(MatMul(a, b)))))
+    @test IRON.generic_layout(IRON.launch_stages([IRON.Statement(f, host_array(BFloat16, 144, 64), product, collect(Any, args))])) === nothing
+end
+
+@testset "sums of products" begin
+    d, N = 128, 16
+    unit, x, G, P, bo = host_array(BFloat16, d, d), host_array(BFloat16, d, N), host_array(BFloat16, d, 512),
+        host_array(BFloat16, 512, N), host_array(BFloat16, d)
+    sum2 = MatMul(unit, x) + MatMul(G, P)
+    @test sum2 isa MatMul{Float32} && size(sum2) == (d, N)
+    @test sum2.a === unit && sum2.b === x && all(sum2.more .=== [G, P])
+    @test isempty(MatMul(unit, x).more)
+    @test IRON.producer_shape(sum2) == (d, d, N, 512) && IRON.producer_shape(MatMul(unit, x)) == (d, d, N)
+    three = sum2 + MatMul(unit, x)
+    @test length(three.more) == 4 && IRON.producer_shape(three) == (d, d, N, 512, d)
+    @test IRON.same_product(sum2, MatMul(unit, x) + MatMul(G, P)) && !IRON.same_product(sum2, MatMul(unit, x))
+    @test occursin("1 more added", sprint(show, MIME"text/plain"(), sum2))
+    @test_throws DimensionMismatch MatMul(unit, x) + MatMul(G, host_array(BFloat16, 512, 32))
+    @test_throws "BFloat16 matrices that are stored as such" MatMul(host_array(Int8, 64, 64), host_array(Int8, 64, 64)) +
+        MatMul(host_array(Int8, 64, 64), host_array(Int8, 64, 64))
+
+    # Broadcast addition of products is the sum, and whatever else is added is
+    # the function of it.
+    out = host_array(BFloat16, d, N)
+    statements = queued() do
+        @fuse out .= BFloat16.(unit * x .+ G * P .+ bo)
+    end
+    s = only(statements)
+    @test string(s.fused) == "Epilogue(BFloat16(+(x, a1)))" && all(s.more .=== [G, P])
+    @test s.kind[6] == (d, d, N, 512)
+    # On the host it is the sum.
+    A, B, C, D = randn(Float32, 8, 4), randn(Float32, 4, 3), randn(Float32, 8, 2), randn(Float32, 2, 3)
+    @test (@fuse A * B .+ C * D) == A * B .+ C * D
+
+    # The IR of the launch has the operands of the terms after the product's
+    # own, and a stage knows them and their sizes.
+    ir, launches = IRON.run_ir(statements)
+    @test isempty(RegionIR.verify(ir))
+    stage = only(IRON.launch_stages(statements))
+    @test stage.size == (d, d, N) && stage.terms == [512] && length(stage.more) == 2
+    @test allunique([stage.arrays..., stage.more...])
+
+    # The layout uses the terms where they are, and the cores are told the tiles
+    # of all terms as those of one product.
+    layout, padded = IRON.generic_layout([stage])
+    only_stage = only(layout.stages)
+    @test only_stage.more == ((stage.more[1], stage.more[2], 512),)
+    @test IRON.buffers(layout) == 6
+    cols = IRON.generic_cols(layout.stages)
+    headers = IRON.generic_headers(layout.stages; layout.k, layout.n, layout.rows, cols)
+    @test headers[findfirst(==(:full), IRON.HEADER_FIELDS), 1] == (d + 512) ÷ layout.k
+    program = IRON.generic_program(layout; cols, header = 7)
+    @test length(program.argtypes) == 7
+    a_parts = only(t for t in IRON.transfers(program.runtime) if t.endpoint.fifo.name == "a_in1").parts
+    @test first.(a_parts) == [7, 6, stage.arrays[1], stage.more[1]]
+    @test_throws "whole tiles" IRON.matmul_program(
+        BFloat16, [MatMulStage(; M = 128, bands = 1, cols = 1, tilerows = 128, K = 128, N = 16, out = BFloat16, a = 1, b = 2, c = 3, more = ((4, 5, 100),))];
+        m = 128, k = 64, n = 4, rows = 4, generic = IRON.GenericLayout(; cols = 1, header = 6),
+    )
+
+    # A term that is not whole tiles along the size its operands share, or a
+    # product of fewer columns than a shape-generic design takes, is an error.
+    short = host_array(BFloat16, d, 100)
+    @test_throws "sum of matrix products" IRON.generic_layout(
+        IRON.launch_stages(queued(() -> @fuse out .= BFloat16.(unit * x .+ short * host_array(BFloat16, 100, N))))
+    )
+
+    # Stages of one launch have each their own number of columns.
+    wide = host_array(BFloat16, d, 64)
+    P4, K4, Q4, mask = host_array(BFloat16, d, 64), host_array(BFloat16, d, d), host_array(BFloat16, 512, N), host_array(BFloat16, d, 64)
+    statements = queued() do
+        @fuse begin
+            P4 .= BFloat16.(K4 * reshape(Q4, d, 4N) .+ unit * mask)
+            out .= BFloat16.(unit * x .+ G * reshape(P4, 512, N) .+ bo)
+        end
+    end
+    ir, launches = IRON.run_ir(statements)
+    @test length(launches) == 1
+    layout, _ = IRON.generic_layout(IRON.launch_stages(statements))
+    @test [s.N for s in layout.stages] == [64, 16] && layout.n == 4
+    headers = IRON.generic_headers(layout.stages; layout.k, layout.n, layout.rows, cols = 1)
+    @test headers[findfirst(==(:groups), IRON.HEADER_FIELDS), :] == [4, 1]
+
+    # A design has 16 host buffers: more terms than that are an error for one
+    # product, and several products are then several launches.
+    many = MatMul(unit, x)
+    for _ in 1:7
+        many = many + MatMul(host_array(BFloat16, d, d), host_array(BFloat16, d, N))
+    end
+    @test_throws "host buffers" IRON.generic_layout(
+        IRON.launch_stages(queued(() -> IRON.fused_matmul!(out, nothing, many, NPUArray[])))
+    )
+    # Each of these sums brings two arrays, and a launch has the buffers for
+    # six of them: the seventh starts another launch, which reads what the
+    # first stored.
+    weights = [host_array(BFloat16, d, d) for _ in 1:8]
+    results = [host_array(BFloat16, d, N) for _ in 1:8]
+    statements = queued() do
+        @fuse begin
+            results[1] .= BFloat16.(unit * x .+ weights[1] * x)
+            for i in 2:8
+                results[i] .= BFloat16.(unit * results[i - 1] .+ weights[i] * results[i - 1])
+            end
+        end
+    end
+    _, _, scheduled = IRON.schedule(statements)
+    @test [launch.statements for launch in scheduled] == [1:6, 7:8]
+    @test all(launch -> length(launch.arrays) + 1 <= IRON.HOST_BUFFERS, scheduled)
+    sixth = findfirst(x -> x === results[6], first(IRON.run_slots(statements)))
+    @test sixth in scheduled[1].arrays && sixth in scheduled[2].arrays
 end

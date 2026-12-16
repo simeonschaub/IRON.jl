@@ -509,6 +509,149 @@ if npu_present()
             IRON.empty_plans!()
             @test isempty(PLANS) && isempty(IRON.CONV_DESIGNS)
         end
+
+        @testset "functions of columns of up to 128 rows" begin
+            IRON.empty_plans!()
+            mean(x; dims) = sum(x; dims) ./ size(x, dims)
+            for (M, K, N) in [(128, 128, 64), (100, 70, 16), (128, 64, 130), (48, 64, 16)]
+                A, B = ints(M, K) ./ BFloat16(4), ints(K, N) ./ BFloat16(2)
+                a, b = NPUArray(A), NPUArray(B)
+                product = exact(A) * exact(B)
+                y = quiet(() -> @fuse layernorm(a * b))
+                @test eltype(y) === Float32
+                @test isapprox(Array(y), layernorm(product); rtol = 1.0e-4, atol = 1.0e-5)
+                p = quiet(() -> @fuse softmax(a * b; dims = 1))
+                @test isapprox(Array(p), softmax(product; dims = 1); rtol = 1.0e-4, atol = 1.0e-7)
+                rounded = quiet(() -> @fuse BFloat16.(layernorm(a * b)))
+                @test isapprox(Float32.(Array(rounded)), layernorm(product); rtol = 1.0e-2, atol = 1.0e-2)
+            end
+            # A constant column of rows that are a power of two is zero, and the
+            # constant under the root counts.
+            a, b = NPUArray(ones(BFloat16, 128, 64)), NPUArray(ones(BFloat16, 64, 16))
+            @test all(iszero, Array(quiet(() -> @fuse layernorm(a * b))))
+            A, B = ints(64, 64) ./ BFloat16(8), ints(64, 16) ./ BFloat16(8)
+            y = quiet(() -> @fuse layernorm(NPUArray(A) * NPUArray(B); eps = 0.5f0))
+            @test isapprox(Array(y), layernorm(exact(A) * exact(B); eps = 0.5f0); rtol = 1.0e-4, atol = 1.0e-5)
+            @test generic_plans() == length(matmul_plans())
+
+            # Columns that are hard to normalize, against `Float64` arithmetic:
+            # equal elements, a spread far below the mean or below the constant
+            # under the root. An element is within the documented bound, also
+            # with rows that are not a power of two.
+            identity(n) = NPUArray(BFloat16.([i == j for i in 1:n, j in 1:n]))
+            # The exact result, and the root that the columns are divided by.
+            function exactly(x; eps = 1.0e-5)
+                centered = x .- sum(x; dims = 1) ./ size(x, 1)
+                root = sqrt.(sum(abs2, centered; dims = 1) ./ size(x, 1) .+ eps)
+                return centered ./ root, root
+            end
+            for M in (48, 100, 128)
+                columns = [
+                    fill(1000.0f0, M, 16), fill(3.3f0, M, 16), zeros(Float32, M, 16),
+                    1000 .+ 8 .* randn(Float32, M, 16), 1 .+ 1.0f-3 .* randn(Float32, M, 16), randn(Float32, M, 16),
+                ]
+                for column in columns
+                    X = BFloat16.(column)
+                    y = Array(quiet(() -> @fuse layernorm(identity(M) * NPUArray(X))))
+                    expected, root = exactly(Float64.(X))
+                    bound = IRON.LAYERNORM_ERROR .* maximum(abs, Float64.(X); dims = 1) ./ root .+
+                        IRON.INVERSE_SQRT_ERROR .* abs.(expected)
+                    @test all(abs.(y .- expected) .<= bound)
+                end
+            end
+
+            # `inverse_sqrt` over the range it is documented for.
+            X = BFloat16.(10.0f0 .^ reshape(range(-30, 30; length = 64 * 16), 64, 16))
+            roots = Array(quiet(() -> @fuse IRON.inverse_sqrt.(identity(64) * NPUArray(X))))
+            expected = 1 ./ sqrt.(Float64.(X))
+            @test eltype(roots) === Float32 && all(abs.(roots .- expected) .<= IRON.INVERSE_SQRT_ERROR .* expected)
+            IRON.empty_plans!()
+        end
+
+        @testset "sums of products" begin
+            IRON.empty_plans!()
+            unit(n) = BFloat16.([i == j for i in 1:n, j in 1:n])
+            for (M, K, K2, N) in [(128, 128, 512, 16), (64, 64, 128, 100), (130, 192, 64, 33)]
+                A, B, C, D, v = ints(M, K), ints(K, N), ints(M, K2), ints(K2, N), ints(M)
+                a, b, c, d, bias = map(NPUArray, (A, B, C, D, v))
+                expected = exact(A) * exact(B) .+ exact(C) * exact(D)
+                @test Array(quiet(() -> @fuse a * b .+ c * d)) == expected
+                @test Array(quiet(() -> @fuse BFloat16.(relu.(a * b .+ c * d .+ bias)))) == BFloat16.(max.(expected .+ exact(v), 0))
+                # Three terms, the last of them an array as it is.
+                X = ints(M, N)
+                id, x = NPUArray(unit(M)), NPUArray(X)
+                if M % 64 == 0
+                    @test Array(quiet(() -> @fuse a * b .+ c * d .+ id * x)) == expected .+ exact(X)
+                end
+            end
+            # A mask before a softmax: the scores it is added to do not count.
+            T, d, N = 128, 128, 64
+            keys, queries = ints(T, d) ./ BFloat16(8), ints(d, N) ./ BFloat16(8)
+            mask = BFloat16.([key > 40 ? -1.0f4 : 0.0f0 for key in 1:T, _ in 1:N])
+            p = Array(quiet(() -> @fuse softmax(NPUArray(keys) * NPUArray(queries) .+ NPUArray(unit(T)) * NPUArray(mask); dims = 1)))
+            @test isapprox(p[1:40, :], softmax((exact(keys) * exact(queries))[1:40, :]; dims = 1); rtol = 1.0e-4, atol = 1.0e-7)
+            @test maximum(p[41:end, :]) < 1.0e-20
+
+            # Stages of one launch with different numbers of columns: each column
+            # of the second reads four of the first.
+            scores, out = NPUArray{BFloat16}(undef, T, N), NPUArray{BFloat16}(undef, d, N ÷ 4)
+            K, Q, U, M, X, G = map(NPUArray, (keys, queries, unit(T), mask, ints(d, N ÷ 4), ints(d, 4T) ./ BFloat16(64)))
+            @fuse function attend!(scores, out, K, Q, U, M, X, G)
+                scores .= BFloat16.(softmax(K * Q .+ U * M; dims = 1))
+                out .= BFloat16.(U * X .+ G * reshape(scores, :, size(X, 2)))
+                return out
+            end
+            statements = queued(() -> attend!(scores, out, K, Q, U, M, X, G))
+            @test length(last(IRON.run_ir(statements))) == 1
+            quiet(() -> attend!(scores, out, K, Q, U, M, X, G))
+            weights = Float32.(Array(scores))
+            @test isapprox(weights[1:40, :], p[1:40, :]; rtol = 1.0e-2, atol = 1.0e-3)
+            expected = exact(Array(X)) .+ exact(Array(G)) * reshape(weights, :, N ÷ 4)
+            @test isapprox(Float32.(Array(out)), expected; rtol = 1.0e-2, atol = 1.0e-2)
+            @test generic_plans() == length(matmul_plans())
+
+            # More arrays than a design has buffers for: the sums are two
+            # launches, of which the second reads what the first stored.
+            d, N = 128, 16
+            Ws, X0 = [ints(d, d) ./ BFloat16(64) for _ in 1:8], ints(d, N)
+            u, ws, x0 = NPUArray(unit(d)), map(NPUArray, Ws), NPUArray(X0)
+            ys = [NPUArray{BFloat16}(undef, d, N) for _ in 1:8]
+            chain() = @fuse begin
+                ys[1] .= BFloat16.(u * x0 .+ ws[1] * x0)
+                for i in 2:8
+                    ys[i] .= BFloat16.(u * ys[i - 1] .+ ws[i] * ys[i - 1])
+                end
+            end
+            IRON.reset_run_counts!()
+            quiet(chain)
+            @test IRON.run_counts().runs == 2
+            expected = exact(X0)
+            for (W, y) in zip(Ws, ys)
+                expected = Float32.(BFloat16.(expected .+ exact(W) * expected))
+                @test isapprox(Float32.(Array(y)), expected; rtol = 1.0e-2, atol = 1.0e-2)
+            end
+            IRON.empty_plans!()
+        end
+
+        @testset "parts of an array on the host, and what ran" begin
+            a = NPUArray(ints(64, 64))
+            before = Array(a)
+            @test IRON.on_host(data -> data[3, 5], a; write = false) == before[3, 5]
+            IRON.on_host(data -> (data[:, 2] .= 1; nothing), a)
+            @test Array(a)[:, 2] == ones(BFloat16, 64) && Array(a)[:, 3] == before[:, 3]
+            @test IRON.on_host(sum, [1, 2, 3]) == 6
+            b = NPUArray(ints(64, 16))
+            quiet(() -> a * b)
+            IRON.reset_run_counts!()
+            @test IRON.run_counts().runs == 0 && IRON.run_counts().seconds == 0
+            c = quiet(() -> a * b)
+            # What the NPU stored is what the host then reads.
+            @test IRON.on_host(copy, c; write = false) == exact(Array(a)) * exact(Array(b))
+            quiet(() -> a * b)
+            counts = IRON.run_counts()
+            @test counts.runs == 2 && counts.switches == 0 && counts.designs >= 1 && counts.seconds > 0
+            IRON.empty_plans!()
+        end
     end
 else
     @info "No NPU here: the tests that run on one are skipped"

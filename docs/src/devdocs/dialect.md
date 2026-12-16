@@ -134,7 +134,7 @@ lanes at a time after everything else is computed 16 lanes at a time
 
 | Kind | Operands | Attributes | Result |
 |---|---|---|---|
-| `npu.matmul` | `a`, `b` | `size`: `(M, K, N)` | the product, of the accumulation type |
+| `npu.matmul` | `a`, `b`, `more...` | `size`: `(M, K, N)`, then `K` of each added term | the product, plus those of the pairs in `more`, of the accumulation type |
 | `npu.conv` | `x`, `w` | `size`: `(size(x), size(w), flipped)` | the convolution, `Arr{Float32,4}` |
 | `npu.argument` | `x` | `index::Int` | `x`, as input `index` of the function of its stage |
 | `npu.store` | `value`, `dest` | | the array `dest` once it holds `value` |
@@ -151,7 +151,10 @@ The *producers*: every statement has one. Type rules:
 
 - `npu.matmul`: both operands are matrices whose element types multiply as
   one type ([`operand_family`](@ref)), and the result is an `Arr` of that
-  type's accumulation type ([`acctype`](@ref)) with two dimensions.
+  type's accumulation type ([`acctype`](@ref)) with two dimensions. `more`
+  holds the operands of the terms that are added to the product, two for each
+  (see [`MatMul`](@ref)), of the types of `a` and `b`; its `check` wants two
+  operands and one more size for every term.
 - `npu.conv`: both operands are `Arr{BFloat16,4}` and the result is
   `Arr{Float32,4}`.
 

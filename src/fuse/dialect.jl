@@ -69,6 +69,15 @@ function check_pool(ir::RegionIR.IR, op::RegionIR.Op)
     return RegionIR.attributes(ir, op).window >= 1 ? String[] : ["a pooling window has at least one element"]
 end
 
+# A sum of products has two more operands and one more size, along K, for every
+# term that is added.
+function check_matmul(ir::RegionIR.IR, op::RegionIR.Op)
+    more = length(RegionIR.operands(ir, op, :more))
+    shape = RegionIR.attributes(ir, op).size
+    return (iseven(more) && length(shape) == 3 + more ÷ 2) ? String[] :
+        ["a product has the sizes (M, K, N) and, for every term added to it, two operands and its size along K"]
+end
+
 function check_narrow(ir::RegionIR.IR, op::RegionIR.Op)
     shift = RegionIR.operand(ir, op, :shift)
     return (shift isa RegionIR.Literal && shift.value isa Integer && 0 <= shift.value < 32) ? String[] :
@@ -155,7 +164,7 @@ of the IR (see `launch.jl`):
 
 | Kind | Operands | Attributes | Result |
 |---|---|---|---|
-| `npu.matmul` | `a`, `b` | `size`: `(M, K, N)` | the product, of the accumulation type |
+| `npu.matmul` | `a`, `b`, `more...` | `size`: `(M, K, N)`, then `K` of each added term | the product, with the products of the pairs in `more` added, of the accumulation type |
 | `npu.conv` | `x`, `w` | `size`: those of `x` and `w`, and `flipped` | the convolution, of `Float32` |
 | `npu.argument` | `x` | `index` | `x` as input `index` of the function of its stage |
 | `npu.store` | `value`, `dest` | | the array `dest` once it holds `value` |
@@ -179,7 +188,10 @@ function register_npu_dialect!()
     RegionIR.register_kind!(
         :npu, :narrow; operands = [:x, :shift], results = 1, summary = PURE, check = check_narrow,
     )
-    RegionIR.register_kind!(:npu, :matmul; operands = [:a, :b], results = 1, attributes = [:size => Tuple], summary = PURE)
+    RegionIR.register_kind!(
+        :npu, :matmul; operands = [:a, :b, Symbol("more...")], results = 1, attributes = [:size => Tuple],
+        summary = PURE, check = check_matmul,
+    )
     RegionIR.register_kind!(:npu, :conv; operands = [:x, :w], results = 1, attributes = [:size => Tuple], summary = PURE)
     RegionIR.register_kind!(:npu, :argument; operands = [:x], results = 1, attributes = [:index => Int], summary = PURE)
     # It writes, which is the default of a kind.
@@ -217,6 +229,10 @@ function type_problem(ir::RegionIR.IR, op::RegionIR.Op)
         operand_family(array_eltype(B)) === T ||
             return "the matrices of a product are multiplied as one element type; got $(array_eltype(A)) and $(array_eltype(B))"
         result() === Arr{acctype(T), 2} || return "a product of $T matrices is an $(Arr{acctype(T), 2}), not a $(result())"
+        for (i, x) in enumerate(RegionIR.operands(ir, op, :more))
+            type(x) === (isodd(i) ? A : B) ||
+                return "the terms of a sum of products have operands of the same types, $A and $B; got a $(type(x))"
+        end
     elseif k == k"npu.conv"
         (operand(:x) === operand(:w) === Arr{BFloat16, 4} && result() === Arr{Float32, 4}) ||
             return "a convolution of two $(Arr{BFloat16, 4}) is an $(Arr{Float32, 4})"
