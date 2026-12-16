@@ -208,7 +208,7 @@ and convolutions as IR" in `test/fuse.jl` do.
 | `SCHEDULES` (`src/fuse/launch.jl`) | `SHAPE_GENERIC[]` and, per statement, its `kind` and the positions of its arrays in the run, and which of the arrays share a buffer | the [`Launch`](@ref)es of a run | `empty_plans!` |
 | `PLANS` (`src/fuse/launch.jl`) | `SHAPE_GENERIC[]`, the columns of cores the launches of the run share (`Launch.cols`) and, per stage, `stage_kind`: producer, function key and world age, element types, sizes, positions of arrays and arguments in the launch | a `MatMulPlan` or `ConvPlan` | `empty_plans!` |
 | `GENERIC_DESIGNS` (`src/linalg/plan.jl`) | `generic_kind`: see [Shape-generic designs and designs for the sizes](@ref) | a [`GenericDesign`](@ref), or `nothing` if it did not fit | `empty_plans!` |
-| `CONV_DESIGNS` (`src/nn/plan.jl`) | the `ConvKernel`s, object lengths, columns of weights, number of buffers, world ages of the functions | a `CompiledProgram` | `empty_plans!` |
+| `CONV_DESIGNS` (`src/nn/plan.jl`) | the `ConvKernel`s, object lengths, columns of weights, number of buffers, world ages of the functions (`conv_kind`) | a `CompiledProgram`, or `nothing` for several convolutions that did not fit | `empty_plans!` |
 | on disk, `IRON/design` and `IRON/checkpointed-design` | content hashes of the three toolchain artifacts, the `aiecc` flags, the MLIR text | xclbin and instructions, with the checkpoint for the second | never; a changed design is a new entry |
 | on disk, `IRON/program-overflow` | as `IRON/design` | the core whose code does not fit its program memory, and by how many bytes | never |
 | on disk, `IRON/instructions` | content hash of `mlir_aie_jll`, the checkpoint, the text of the runtime sequence | instructions | never |
@@ -329,8 +329,11 @@ Where an error comes from tells which step failed:
 A core whose code does not fit its program memory is a
 [`ProgramOverflow`](@ref) from [`compile`](@ref). It is not an error for a
 shape-generic design: the launch gets a design for its sizes instead (see
-[Shape-generic designs and designs for the sizes](@ref)), and
-`ENV["JULIA_DEBUG"] = "IRON"` shows the message that says so.
+[Shape-generic designs and designs for the sizes](@ref)). Nor is it one for
+several convolutions, whose design is made for their sizes already: they are
+scheduled again as shorter launches, each core holding the code of fewer of
+them (`conv_design`). `ENV["JULIA_DEBUG"] = "IRON"` shows the message that says
+so in both cases, and what `aiecc` printed in builds that succeeded.
 
 Errors raised while a flush runs appear where the queue is flushed: at the end
 of the `@fuse` expression, or earlier where the host first reads one of the

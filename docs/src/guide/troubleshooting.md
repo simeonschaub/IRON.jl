@@ -12,6 +12,7 @@ CurrentModule = IRON
 | `failed to legalize operation 'vector.fma'` from `aiecc` | a vector width that the hardware does not have, or a `Float32` multiply whose operands are not widened from `BFloat16` | use 16 lanes of `Float32`, or 16 or 32 of `BFloat16`, and widen vectors, not scalars (see [Vector kernels](@ref)) |
 | `failed to legalize operation 'aievec.mul_elem'` from `aiecc` | an integer vector multiply at a lane count that the vector unit lacks | multiply in the operand type and widen for the accumulation |
 | ``IRON: `aiecc ...` failed`` | placement, routing or the compilation of a core failed; the message ends with the end of the log and its path | read the log; `IRON.compile(program; workdir = dir, verbose = true)` keeps `aie.mlir` and `aiecc.log` in `dir` |
+| `IRON: the code of core ... is ... bytes larger than the program memory of its tile` | the functions of a core are more than its 16 KiB of program memory hold; under `@fuse` those are the products or convolutions of a launch with what is fused into them | in a design of your own, fewer or smaller functions in the worker; under `@fuse`, simpler fused functions, or fewer products in one `@fuse` expression |
 | `IRON: the cores need ... bytes of stack` | a fused function keeps more vectors alive than the tiles of a core leave room for | fuse a smaller function, or compute a part of it in a second statement |
 
 ## Wrong results from a kernel of your own

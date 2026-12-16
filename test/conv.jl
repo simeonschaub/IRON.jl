@@ -381,3 +381,64 @@ end
     end
     @test_throws "or a `reshape` of one" queued(() -> @fuse reshape(B, 12, 12, 4, 1) .= BFloat16.(conv(B, host_array(BFloat16, 1, 1, 4, 4))))
 end
+
+@testset "convolutions that are too much code together" begin
+    # A core holds the code of every convolution of its launch. A launch whose
+    # design is known not to fit has no plan, and its convolutions are then
+    # scheduled as shorter launches.
+    X, H, Y = host_array(BFloat16, 12, 12, 4, 8), host_array(BFloat16, 12, 12, 4, 8), host_array(BFloat16, 12, 12, 4, 8)
+    W1, W2 = host_array(BFloat16, 1, 1, 4, 4), host_array(BFloat16, 1, 1, 4, 4)
+    pair = queued() do
+        @fuse begin
+            H .= BFloat16.(conv(X, W1))
+            Y .= BFloat16.(conv(H, W2))
+        end
+    end
+    saved = copy(IRON.CONV_DESIGNS)
+    try
+        empty!(IRON.SCHEDULES)
+        @test launch_ranges(pair) == [1:2]
+        launch = only(last(IRON.schedule(pair)))
+        layout = IRON.conv_layout(launch.stages)
+        @test IRON.fits_launch(Val(:conv), launch.stages)
+        IRON.CONV_DESIGNS[IRON.conv_kind(launch.stages, layout)] = nothing
+        @test !IRON.fits_launch(Val(:conv), launch.stages)
+        plans = length(IRON.PLANS)
+        @test IRON.plan!(launch) === nothing && !isassigned(launch.plan)
+        @test isempty(IRON.SCHEDULES) && length(IRON.PLANS) == plans
+        @test launch_ranges(pair) == [1:1, 2:2]
+    finally
+        empty!(IRON.CONV_DESIGNS)
+        merge!(IRON.CONV_DESIGNS, saved)
+        empty!(IRON.SCHEDULES)
+    end
+    # That is what `conv_design` holds for several convolutions whose build
+    # fails for the code of a core, which is then not built again; one
+    # convolution that does not fit is the error, every time.
+    try
+        stages = launch_stages(pair)
+        layout = IRON.conv_layout(stages)
+        canonical = IRON.Program(npu2, Runtime(), DataType[])
+        builds = Ref(0)
+        overflow(build) = (builds[] += 1; throw(IRON.ProgramOverflow("main_core_0_2", 1856)))
+        @test IRON.conv_design(stages, layout, canonical; compiling = overflow) === nothing
+        @test IRON.CONV_DESIGNS[IRON.conv_kind(stages, layout)] === nothing
+        @test IRON.conv_design(stages, layout, canonical; compiling = overflow) === nothing && builds[] == 1
+        @test !IRON.fits_launch(Val(:conv), stages)
+        alone = stages[1:1]
+        single = IRON.conv_layout(alone)
+        @test_throws IRON.ProgramOverflow IRON.conv_design(alone, single, canonical; compiling = overflow)
+        @test_throws IRON.ProgramOverflow IRON.conv_design(alone, single, canonical; compiling = overflow)
+        @test builds[] == 3 && !haskey(IRON.CONV_DESIGNS, IRON.conv_kind(alone, single))
+        @test IRON.fits_launch(Val(:conv), alone)
+        # Any other failure of the build is that failure.
+        @test_throws "no route" IRON.conv_design(alone, single, canonical; compiling = build -> error("no route"))
+    finally
+        empty!(IRON.CONV_DESIGNS)
+        merge!(IRON.CONV_DESIGNS, saved)
+    end
+    # What still does not fit is an error that says what to do under `@fuse`.
+    message = sprint(showerror, IRON.ProgramOverflow("main_core_0_2", 1856))
+    @test occursin("1856 bytes larger than the program memory", message)
+    @test occursin("fewer of them into one `@fuse` expression", message)
+end

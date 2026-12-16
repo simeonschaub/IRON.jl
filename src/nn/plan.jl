@@ -41,7 +41,14 @@ function fused_conv!(y::NPUArray, fused, c::Conv, arguments)
     return y
 end
 
-fits_launch(::Val{:conv}, convolutions::Vector{StageInfo}) = conv_layout(convolutions) !== nothing
+# Whether `convolutions` can run in one launch: they have a layout, and their
+# design is not known to be too much code for a core (see `conv_design`).
+# Called with `PLANS_LOCK` held.
+function fits_launch(::Val{:conv}, convolutions::Vector{StageInfo})
+    layout = conv_layout(convolutions)
+    layout === nothing && return false
+    return get(CONV_DESIGNS, conv_kind(convolutions, layout), missing) !== nothing
+end
 
 # --- layout -----------------------------------------------------------------------
 
@@ -249,37 +256,65 @@ function conv_batch(layout::ConvLayout, N::Integer)
     return objects > CONV_REPEATED ? 4 * G : Int(N)
 end
 
-# The designs of the convolutions of this session, by kind of launch.
-const CONV_DESIGNS = Dict{Any, CompiledProgram}()
+# The designs of the convolutions of this session, by kind of launch (see
+# `conv_kind`): `nothing` for several convolutions that are too much code for
+# a core together.
+const CONV_DESIGNS = Dict{Any, Union{Nothing, CompiledProgram}}()
+
+# What the cores of the design of `convolutions`, laid out as `layout`, are
+# compiled for: the sizes of an image and of the kernels, the functions with the
+# code they have now, the element type of the results, the images a core takes
+# at a time, and the number of buffers, which are the images and results, the
+# kernels and the headers. The size of the batch is not part of it.
+conv_kind(convolutions::AbstractVector{StageInfo}, layout::ConvLayout) = (
+    layout.kernels, layout.X, layout.Y, layout.columns, conv_buffers(convolutions) + 2,
+    [fused_world(c.fused) for c in convolutions],
+)
 
 """
-    conv_design(convolutions, layout, canonical) -> CompiledProgram
+    conv_design(convolutions, layout, canonical; compiling = in_workdir) -> Union{Nothing, CompiledProgram}
 
-The design of launches of the kind of `convolutions`, laid out as `layout`, whose
-`canonical` program it is compiled from the first time it is asked for in a
-session, or taken from the on-disk cache. The kind is what the cores are compiled
-for: the sizes of an image and of the kernels, the functions with the code they
-have now, the element type of the results, the images a core takes at a time,
-and the number of buffers. The size of the batch is not part of it. Tasks that
-ask for the same kind while it is built wait for it (see [`once!`](@ref)).
+The design of launches of the kind of `convolutions` (see `conv_kind`), laid out
+as `layout`, whose `canonical` program it is compiled from the first time it is
+asked for in a session, or taken from the on-disk cache. `compiling(build)`
+calls `build(workdir)`, which runs `aiecc` in `workdir`. Tasks that ask for the
+same kind while it is built wait for it (see [`once!`](@ref)).
+
+`nothing` if the code of a core does not fit its program memory (a
+[`ProgramOverflow`](@ref)) and there are several convolutions: a core holds the
+code of every convolution of its launch, so they then run as shorter launches,
+down to one each. The session remembers that, and so does the on-disk cache
+(see [`compile`](@ref)). One convolution that does not fit is an error: its
+design is already made for its sizes, all but the size of the batch, which
+takes next to no code.
 """
-function conv_design(convolutions::AbstractVector{StageInfo}, layout::ConvLayout, canonical::Program)
-    kind = (
-        layout.kernels, layout.X, layout.Y, layout.columns, length(canonical.argtypes),
-        [fused_world(c.fused) for c in convolutions],
+function conv_design(
+        convolutions::AbstractVector{StageInfo}, layout::ConvLayout, canonical::Program;
+        compiling = in_workdir,
     )
+    kind = conv_kind(convolutions, layout)
     return once!(CONV_DESIGNS, kind) do
-        in_workdir() do workdir
-            try
-                compile(canonical; workdir, checkpoint = true)
-            catch
-                short = stack_shortfall(joinpath(workdir, "aiecc.log"))
-                short === nothing && rethrow()
-                error(
-                    "IRON: the cores need $(short.needed) bytes of stack for the functions \
-                    fused into these convolutions, and they have $(short.given)"
-                )
+        try
+            compiling() do workdir
+                try
+                    compile(canonical; workdir, checkpoint = true)
+                catch
+                    short = stack_shortfall(joinpath(workdir, "aiecc.log"))
+                    short === nothing && rethrow()
+                    error(
+                        "IRON: the cores need $(short.needed) bytes of stack for the functions \
+                        fused into these convolutions, and they have $(short.given)"
+                    )
+                end
             end
+        catch err
+            (err isa ProgramOverflow && length(convolutions) > 1) || rethrow()
+            @debug(
+                "IRON: the design of these convolutions does not fit a core, so they \
+                run as shorter launches",
+                exception = err, convolutions = length(convolutions),
+            )
+            nothing
         end
     end
 end
@@ -293,6 +328,12 @@ function make_plan(::Val{:conv}, convolutions::Vector{StageInfo}; cols::Int = 0)
         ConvStage(; kernel, x = c.arrays[1], y = c.arrays[3], N = batch)
             for (c, kernel) in zip(convolutions, layout.kernels)
     ]
+    program(; canonical = false) =
+        conv_program(stages; layout.X, layout.Y, weights = conv_buffers(convolutions) + 1, layout.columns, canonical)
+    # The design comes before the launch's buffers, which convolutions that are
+    # too much code for one launch have no use for.
+    compiled = conv_design(convolutions, layout, program(; canonical = true))
+    compiled === nothing && return nothing
     padded = nothing
     if batch != N
         padded = Vector{NPUArray}(undef, conv_buffers(convolutions))
@@ -306,9 +347,7 @@ function make_plan(::Val{:conv}, convolutions::Vector{StageInfo}; cols::Int = 0)
                 (padded[c.arrays[3]] = fill!(NPUArray{c.out}(undef, batch * g.output), zero(c.out)))
         end
     end
-    program(; canonical = false) =
-        conv_program(stages; layout.X, layout.Y, weights = conv_buffers(convolutions) + 1, layout.columns, canonical)
-    sequence = instructions(conv_design(convolutions, layout, program(; canonical = true)), program())
+    sequence = instructions(compiled, program())
     weights = fill!(NPUArray{BFloat16}(undef, (16, layout.columns, length(convolutions))), zero(BFloat16))
     header = zeros(BFloat16, layout.X, 4, CONV_COLUMNS, length(convolutions))
     foreach(r -> write_header!(vec(view(header, 1, r, :, :)), vec(conv_headers(stages))), 1:4)

@@ -207,7 +207,11 @@ const GENERATE_LOCK = ReentrantLock()
 The code of `core` does not fit the program memory of its tile, by `bytes` bytes
 (`nothing` if the linker did not say by how many): what [`compile`](@ref) throws
 for such a design. Only the code can shrink, so a design needs less of it in a
-core: fewer or smaller functions in a worker.
+core: fewer or smaller functions in a worker. A core of a launch of
+[`@fuse`](@ref) holds the code of all its products or convolutions with the
+functions fused into them. Products whose shape-generic design is too large run
+on one made for their sizes, and convolutions that are too much together run as
+shorter launches; what is still too much is this error.
 """
 struct ProgramOverflow <: Exception
     core::String
@@ -218,8 +222,11 @@ function Base.showerror(io::IO, err::ProgramOverflow)
     print(io, "IRON: the code of core ", err.core, " is ")
     print(io, err.bytes === nothing ? "larger than" : "$(err.bytes) bytes larger than")
     print(
-        io, " the program memory of its tile. Only the code can shrink: put fewer or \
-        smaller functions into the worker.",
+        io, " the program memory of its tile. Only the code can shrink. In a design \
+        of your own, put fewer or smaller functions into the worker. Under `@fuse`, \
+        a core holds the matrix products or convolutions of a launch and the \
+        functions fused into them: fuse fewer or simpler functions into each, or \
+        put fewer of them into one `@fuse` expression.",
     )
     return nothing
 end
