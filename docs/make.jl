@@ -33,6 +33,7 @@ makedocs(;
             "guide/fuse.md",
             "guide/low-precision.md",
             "guide/convolutions.md",
+            "guide/transformer.md",
             "guide/performance.md",
             "guide/troubleshooting.md",
         ],
