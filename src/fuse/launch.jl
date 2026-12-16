@@ -666,13 +666,14 @@ ones. The launches are worked out once for a kind of run, from its IR (see
 [`run_ir`](@ref)): what identifies it is the kind of every statement and how
 the arrays connect them, not the arrays themselves.
 """
-function schedule(statements::Vector{Statement})
+function schedule(statements::Vector{Statement}, generic::Bool = shape_generic())
     slots = run_slots(statements)
     arrays, numbers = slots
-    key = (SHAPE_GENERIC[], run_key(statements, slots))
+    key = (generic, run_key(statements, slots))
     launches = lock(PLANS_LOCK) do
         found = get(SCHEDULES, key, nothing)
-        found === nothing ? (SCHEDULES[key] = launches_of(statements)) : found
+        found === nothing || return found
+        SCHEDULES[key] = Base.ScopedValues.@with RUN_SHAPE_GENERIC => generic launches_of(statements)
     end
     return arrays, numbers, launches
 end
@@ -697,12 +698,16 @@ end
 # share a launch after all (see `make_plan`): what `fits_launch` says of them
 # has changed, so the schedules are forgotten, and the run is scheduled again.
 #
-# A launch that has its plan takes no lock for it: the plan is assigned once.
-function plan!(launch::Launch)
-    isassigned(launch.plan) && return launch.plan[]
-    key = (SHAPE_GENERIC[], Any[stage_kind(s) for s in launch.stages], launch.cols)
+# A launch that has its plan takes no lock for it: the plan is assigned once
+# (see `PlanSlot`).
+function plan!(launch::Launch, generic::Bool = shape_generic())
+    planned = @atomic :acquire launch.plan.plan
+    planned === nothing || return planned
+    key = (generic, Any[stage_kind(s) for s in launch.stages], launch.cols)
     plan = once!(PLANS, key; keep = !isnothing) do
-        make_plan(Val(first(launch.stages).producer), launch.stages; launch.cols)
+        Base.ScopedValues.@with RUN_SHAPE_GENERIC => generic begin
+            make_plan(Val(first(launch.stages).producer), launch.stages; launch.cols)
+        end
     end
     if plan === nothing
         @lock PLANS_LOCK empty!(SCHEDULES)
@@ -726,8 +731,10 @@ end
 
 # Run `launch` on the `arrays` and `numbers` of its run, and return whether it
 # ran: it did not if it has no plan (see `plan!`).
-function run_launch!(launch::Launch, arrays::Vector{Any}, numbers::Vector{Any})
-    plan = plan!(launch)
+function run_launch!(
+        launch::Launch, arrays::Vector{Any}, numbers::Vector{Any}, generic::Bool = shape_generic(),
+    )
+    plan = plan!(launch, generic)
     plan === nothing && return false
     mine, values = arrays[launch.arrays], numbers[launch.numbers]
     @lock plan.lock begin
@@ -744,15 +751,20 @@ stage_arguments(stage::StageInfo, arrays, numbers) = Any[q > 0 ? arrays[q] : num
 # Run the `statements` in order, as the launches of their `schedule`. A launch
 # that turns out to have no plan has the statements from it on scheduled again,
 # into other launches. If a launch fails, what the statements from it on were
-# to store is marked undefined.
+# to store is marked undefined, and so is everything the run was to store if
+# it cannot be laid out, which is known before any of it runs.
+# `SHAPE_GENERIC[]` is read once, for all of the run: where the schedule and
+# the plans are worked out, which is the first time only, it is what
+# `shape_generic` gives (see `schedule` and `plan!`).
 function run_statements!(statements::Vector{Statement})
     done = 0
+    generic = shape_generic()
     try
         while done < length(statements)
             ran = done
-            arrays, numbers, launches = schedule(statements[(ran + 1):end])
+            arrays, numbers, launches = schedule(statements[(ran + 1):end], generic)
             for launch in launches
-                run_launch!(launch, arrays, numbers) || break
+                run_launch!(launch, arrays, numbers, generic) || break
                 done = ran + last(launch.statements)
             end
         end
@@ -785,6 +797,9 @@ Consecutive products run as one launch where they can share a design: products
 with the same number of columns, of which none takes a padded copy of another's
 result. Consecutive convolutions of batches of one size run as one launch of
 their own. Others run as launches of their own, in order.
+
+The statements are those of the current task: every task has a queue of its
+own, and a task does not run what another has queued.
 
 If a launch fails, the destinations of its products and convolutions and of all
 those after it are left without defined contents, and using them is an error (see

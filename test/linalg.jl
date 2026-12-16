@@ -888,6 +888,33 @@ overlaid_activation(x) = overlaid_helper(x) - x
     @test IRON.pending() === nothing
 end
 
+@testset "one reading of SHAPE_GENERIC a run" begin
+    @test IRON.shape_generic() == IRON.SHAPE_GENERIC[]
+    saved = IRON.SHAPE_GENERIC[]
+    try
+        for at_start in (true, false)
+            Base.ScopedValues.with(IRON.RUN_SHAPE_GENERIC => at_start) do
+                IRON.SHAPE_GENERIC[] = !at_start
+                @test IRON.shape_generic() == at_start
+            end
+            @test IRON.shape_generic() == !at_start
+        end
+        # A run keeps what it read when it started, in the keys of its
+        # schedule too.
+        W, x, y = host_array(BFloat16, 64, 64), host_array(BFloat16, 64, 64), host_array(Float32, 64, 64)
+        products = [statement(nothing, y, W, x, NPUArray[])]
+        empty!(IRON.SCHEDULES)
+        IRON.SHAPE_GENERIC[] = false
+        Base.ScopedValues.with(IRON.RUN_SHAPE_GENERIC => true) do
+            IRON.schedule(products)
+        end
+        @test only(keys(IRON.SCHEDULES))[1] === true
+    finally
+        IRON.SHAPE_GENERIC[] = saved
+        empty!(IRON.SCHEDULES)
+    end
+end
+
 @testset "plans and designs made by several tasks" begin
     # Tasks that ask for the same entry while it is made get the one that is
     # made, once; a task that asks for another does not wait for it; and what
@@ -1630,8 +1657,9 @@ end
         layout = first(IRON.generic_layout(launch.stages))
         kind = IRON.generic_kind(layout; cols = IRON.generic_cols(layout.stages), header = IRON.buffers(layout) + 1)
         IRON.GENERIC_DESIGNS[kind] = nothing
+        plans = length(IRON.PLANS)
         @test IRON.plan!(launch) === nothing && !isassigned(launch.plan)
-        @test isempty(IRON.SCHEDULES) && isempty(IRON.PLANS)
+        @test isempty(IRON.SCHEDULES) && length(IRON.PLANS) == plans
         @test launch_ranges(statements) == [1:2, 3:3]
         # Without the design of those two either, the last two share one.
         pair = first(last(IRON.schedule(statements)))

@@ -580,9 +580,20 @@ end
 
 Whether the launches that a shape-generic design can compute (see
 [`generic_layout`](@ref)) are computed with one: `true` by default. With `false`,
-every size of launch has a design of its own, as every other launch does.
+every size of launch has a design of its own, as every other launch does. A run
+of statements reads it once, when it starts (see `shape_generic`): changing it
+takes effect with the next run.
 """
 const SHAPE_GENERIC = Ref(true)
+
+# What `SHAPE_GENERIC[]` was when the run of statements started whose schedule
+# or plans this task is working out (see `run_statements!`), or `nothing`
+# where it does neither.
+const RUN_SHAPE_GENERIC = Base.ScopedValues.ScopedValue{Union{Nothing, Bool}}(nothing)
+
+# Whether launches are computed with shape-generic designs: the same answer
+# throughout a run, whose schedule, plans and layouts all depend on it.
+shape_generic() = something(RUN_SHAPE_GENERIC[], SHAPE_GENERIC[])
 
 # The widths of the tiles of B and of the result that the shape-generic designs
 # come in, and the rows of the array they use.
@@ -666,7 +677,7 @@ rows, `K` and the columns reach the cores in a header (see
 [`GenericStage`](@ref)).
 """
 function generic_layout(products::AbstractVector{StageInfo})
-    SHAPE_GENERIC[] || return nothing
+    shape_generic() || return nothing
     T = operand_type(first(products))
     # A B in chunks has a design made for its sizes.
     any(product -> is_grouped(product.operands[2]), products) && return nothing
@@ -806,7 +817,7 @@ function precompile_classes(sizes = nothing)
                 found = generic_layout([StageInfo(:matmul, nothing, (T, T), Float32, (M, k, N), (1, 2, 3), Int[])])
                 found === nothing && error(
                     "IRON: a product of $M rows and $N columns does not run on a \
-                    shape-generic design" * (SHAPE_GENERIC[] ? "" : ": `IRON.SHAPE_GENERIC[]` is off")
+                    shape-generic design" * (shape_generic() ? "" : ": `IRON.SHAPE_GENERIC[]` is off")
                 )
                 layout = first(found)
                 (layout.m, layout.n, generic_cols(layout.stages))

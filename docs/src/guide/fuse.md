@@ -53,7 +53,10 @@ p = mlp(x, W1, b1, W2, b2, W3, b3)              # three layers, one launch
 ```
 
 The products run when the expression ends or when the host needs one of their
-arrays, whichever is first. The softmax is part of the last layer: `p` is an
+arrays, whichever is first. They are collected by the task that evaluates the
+expression: `@fuse` in one task does not change what another task computes, and
+a task spawned inside the expression needs an `@fuse` of its own to have its
+products share launches. The softmax is part of the last layer: `p` is an
 `NPUArray` of probabilities that the cores computed. The same function works on
 host arrays, where `@fuse` changes nothing.
 

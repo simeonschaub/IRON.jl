@@ -466,6 +466,12 @@ whole columns to a core where a tile holds them and in blocks otherwise (see
 [`ColumnPass`](@ref)); the result is then `Float32`, and what the function does
 to single elements comes before its reductions, as in `softmax(W * h .+ b)`.
 
+The products are collected by the task that evaluates the expression and run
+when it ends, or before that where the host needs one of their arrays (see
+[`flush!`](@ref)). Every task has a queue of its own: a task that the
+expression spawns computes its products as if it were outside of `@fuse`,
+each a launch of its own, unless it has an `@fuse` of its own.
+
 The expression is evaluated in a function of its own, which is what lets its
 products be collected whatever happens in it. For a function definition that is
 the body. Elsewhere, in a function as at top level, it shows in which variables

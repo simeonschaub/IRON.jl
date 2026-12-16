@@ -500,7 +500,8 @@ function recorded(finish, x, producer::Union{MatMul, Conv})
     e, v = record_expression(x)
     fused = finish(e, v)
     (length(e.arguments) == length(t.arguments) && all(splat(===), zip(e.arguments, t.arguments))) || error(
-        "IRON: the arguments of a fused expression were recorded in another order         than it is traced in; this is a bug in IRON"
+        "IRON: the arguments of a fused expression were recorded in another order \
+        than it is traced in; this is a bug in IRON"
     )
     @lock RECORDED_LOCK RECORDED_WORLD[] == world && (RECORDED[key] = fused)
     return fused, t.arguments
