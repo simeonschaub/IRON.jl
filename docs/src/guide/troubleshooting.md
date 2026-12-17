@@ -9,8 +9,8 @@ CurrentModule = IRON
 | Message | Cause | What to do |
 |---|---|---|
 | a [`KernelError`](@ref) naming an operation and a line | the kernel does something a core cannot run: allocation, dynamic dispatch, an operation without a lowering, a vector operation at a lane count the vector unit lacks | write the line with what [Writing kernels](@ref) lists; a kernel returns `nothing` and writes its results to tiles |
+| ``kernel ... always throws: `f` has no method for (Vec{16, Float32})`` | the kernel, or a function fused into a product, calls a function of numbers that a `Vec` does not have | use the functions that [Functions of numbers on lanes](@ref) lists, or build `f` from them |
 | `failed to legalize operation 'vector.fma'` from `aiecc` | a vector width that the hardware does not have, or a `Float32` multiply whose operands are not widened from `BFloat16` | use 16 lanes of `Float32`, or 16 or 32 of `BFloat16`, and widen vectors, not scalars (see [Vector kernels](@ref)) |
-| `failed to legalize operation 'aievec.mul_elem'` from `aiecc` | an integer vector multiply at a lane count that the vector unit lacks | multiply in the operand type and widen for the accumulation |
 | ``IRON: `aiecc ...` failed`` | placement, routing or the compilation of a core failed; the message ends with the end of the log and its path | read the log; `IRON.compile(program; workdir = dir, verbose = true)` keeps `aie.mlir` and `aiecc.log` in `dir` |
 | `IRON: the code of core ... is ... bytes larger than the program memory of its tile` | the functions of a core are more than its 16 KiB of program memory hold; under `@fuse` those are the products or convolutions of a launch with what is fused into them | in a design of your own, fewer or smaller functions in the worker; under `@fuse`, simpler fused functions, or fewer products in one `@fuse` expression |
 | `IRON: the cores need ... bytes of stack` | a fused function keeps more vectors alive than the tiles of a core leave room for | fuse a smaller function, or compute a part of it in a second statement |
@@ -36,7 +36,12 @@ CurrentModule = IRON
   nearest, so a sum can differ from the host's in its last bit. Compare with a
   tolerance. Products of `Int8` matrices are exact.
 - `max` and `min` of `Float32` vectors compare bit patterns, which orders NaNs
-  by their bits and does not propagate them.
+  by their bits and does not propagate them. So do `<`, `clamp` and `sign`.
+- The vector unit's negation gives a positive zero for a zero, so `-x`, `round`
+  and `copysign` never give a negative zero.
+- `tanh`, `exp`, `sqrt` and the other functions of `Float32` vectors are built
+  from `BFloat16` multiply-accumulates and are accurate to between 2e-7 and 1e-5;
+  [Functions of numbers on lanes](@ref) has the bound of each.
 - A fused `softmax` is within a relative 2e-5 of the exact one, and
   probabilities below 1e-27 come out as about that.
 - An MX array clamps the largest values of a block as the specification says;

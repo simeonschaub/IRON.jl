@@ -22,8 +22,11 @@ using NNlib: relu
 The functions are ordinary Julia functions, compiled like any kernel and called
 with 16-lane `Vec`s, so they must be generic (`max(x, zero(x))`, not a method for
 `Real`) and use what the vector unit has or what is built from that: `+`, `-`,
-`max`, `min`, conversion between `Float32` and `BFloat16`, and for `Float32`
-`*`, `/`, `inv` and `exp`. NNlib's `relu` and `softmax` fuse too: IRON has an
+`*` and powers such as `x^2`, `abs`, `sign`, `max`, `min`, `clamp`, comparisons
+with `ifelse`, conversion between `Float32` and `BFloat16`, and for `Float32`
+also `/`, `inv`, `sqrt`, `exp`, `exp2`, `tanh`, `IRON.logistic` and rounding;
+[Functions of numbers on lanes](@ref) lists them with their accuracy. NNlib's
+`relu`, `sigmoid` and `softmax` fuse too: IRON has an
 extension for NNlib, which `using NNlib` loads. Their other operands are numbers and `NPUArray`
 vectors with one element per row of the product, such as a bias. A `BFloat16` or
 `Float32` number in a product of `BFloat16` matrices, and an `Int32` in one of

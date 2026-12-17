@@ -38,6 +38,24 @@ Base.exp(::Vec{N, Float32}) where {N}
 Base.:*(::Vec{N, Float32}, ::Vec{N, Float32}) where {N}
 ```
 
+## Methods of Base functions for vectors
+
+```@docs
+Base.abs(::Vec{N, T}) where {N, T <: IRON.UnitFloat}
+Base.:<(::Vec{N, T}, ::Vec{N, T}) where {N, T}
+Base.clamp(::Vec, ::Any, ::Any)
+Base.rem(::Vec{N, S}, ::Type{T}) where {N, S <: Integer, T <: Integer}
+Base.abs2(::Vec)
+Base.muladd(::Vec{N}, ::Union{Vec{N}, Number}, ::Union{Vec{N}, Number}) where {N}
+IRON.inverse_sqrt
+Base.sqrt(::Vec{N, Float32}) where {N}
+Base.round(::Vec{N, Float32}) where {N}
+Base.round(::Type{T}, ::Vec{N, S}) where {T <: Integer, N, S <: IRON.UnitFloat}
+Base.exp2(::Vec{N, Float32}) where {N}
+Base.tanh(::Vec{N, Float32}) where {N}
+IRON.logistic
+```
+
 ## Small matrices
 
 ```@docs
