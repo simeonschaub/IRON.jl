@@ -89,6 +89,7 @@ include("device/intrinsics.jl")
 include("device/tile.jl")
 include("device/fifo.jl")
 include("device/vec.jl")
+include("device/elementwise.jl")
 include("device/microfloat.jl")
 include("device/packed.jl")
 include("device/mx.jl")
@@ -138,7 +139,7 @@ include("precompile.jl")
 
 export Tile, Vec, Mat
 export vload, vstore!, vbroadcast, vconvert, vmatmul, vtranspose, vwindow
-export vlt, veq, vselect, vreinterpret, vsrs
+export vlt, vle, veq, vne, vselect, vreinterpret, vsrs
 export Packed, PackedArray, pack, unpack, packed_size, vunpack
 export MX, MXArray, mx_size
 export AIEDevice, npu1, npu2
@@ -154,6 +155,7 @@ export QuantizedMatrix
 # Names that users call or see without their being exported.
 public compile, run!, instructions, close_design!, CompiledProgram, Sequence
 public KernelError, FifoHandle, vreduce_add, vfma, reduce_lanes
+public inverse_sqrt, logistic
 public MicrofloatFormat, microfloat_format, mlir_eltype
 public precompile_classes, SHAPE_GENERIC, empty_plans!
 

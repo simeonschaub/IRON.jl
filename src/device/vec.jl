@@ -134,6 +134,8 @@ How the vector unit rounds and whether it saturates are settings of the core, an
 a core whose program has a `vsrs` starts by making them these. They hold for
 everything the core rounds: its vector operations with `BFloat16` results round
 halves upwards as well, rather than to the nearest even value as in other cores.
+And a conversion of integer lanes to a narrower type, which elsewhere keeps the
+low bits, saturates in such a core.
 """
 @intrinsic vsrs(::Type{Vec{N, T}}, v::Vec{N, S}, shift::Int32)::Vec{N, T} where {N, T, S}
 
@@ -400,11 +402,16 @@ its low bits, where a shift moves it onto the exponent of `p(f)`.
     y = bf16_muladd(high, e2, y)
     y = bf16_muladd(middle, e1, y)
     y = bf16_muladd(high, e1, y)
+    return exp2_scaled(none, y)
+end
+
+# `2^y` for `y` between the limits of `EXP2_RANGE`, and `none`, a vector of zeros.
+@inline function exp2_scaled(none::Vec{N, Float32}, y::Vec{N, Float32}) where {N}
     rounded = y + 12582912.0f0
     k = Vec{N, Core.BFloat16}(rounded - 12582912.0f0)
     fhigh, flow = bf16_limbs(y - Vec{N, Float32}(k))
     # Horner's rule; the leading coefficient is a `BFloat16`.
-    p = bf16_muladd(fhigh, bf16_constant(x, 0x3c1d), none + 0.0559063815f0)
+    p = bf16_muladd(fhigh, bf16_constant(y, 0x3c1d), none + 0.0559063815f0)
     p = exp_step(p, fhigh, flow, none + 0.240241051f0)
     p = exp_step(p, fhigh, flow, none + 0.693124175f0)
     p = exp_step(p, fhigh, flow, none + 1.0f0)
