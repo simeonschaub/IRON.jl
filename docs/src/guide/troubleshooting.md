@@ -76,5 +76,10 @@ measured on. See [Compiling ahead of time](@ref).
 - Without `@fuse`, every product is a launch of its own, and on host arrays
   the same function is plain Julia, which gives a reference to compare with.
 
+- [`@device_code_plan`](@ref) in front of a call says how many launches it
+  made, on which designs, and what was compiled for it. The other tools of
+  [Looking at what is compiled](@ref) print each step, from the IR of the
+  statements to the assembly of the cores.
+
 The developer documentation has more on looking at each step:
 [Debugging](@ref).

@@ -5,7 +5,8 @@ CurrentModule = IRON
 # [Introspection](@id internals-introspection)
 
 What the `@device_code` macros and the `IRON.code_...` functions are built on
-(`src/reflection`). The [API reference](@ref Introspection) lists the tools.
+(`src/reflection`). [Looking at what is compiled](@ref) introduces the tools
+and the [API reference](@ref Introspection) lists them.
 
 An expression is collected through the scoped value `CAPTURE`:
 `run_statements!`, `compile` and `run!` read it, and note what they do in its

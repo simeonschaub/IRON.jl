@@ -5,6 +5,7 @@ CurrentModule = IRON
 # Introspection
 
 Printing what each step of the compilation makes of an expression or a design.
+See [Looking at what is compiled](@ref) for an introduction.
 
 ## Collecting
 

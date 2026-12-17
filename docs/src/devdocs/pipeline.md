@@ -49,6 +49,25 @@ end
  NPU             XRT runs the instructions on the design         src/runtime.jl
 ```
 
+Each step has a tool that prints its result for an expression
+([Looking at what is compiled](@ref)):
+
+| Step | Tool |
+|---|---|
+| queue to launches: `record_run`, `fuse!`, `partition!` | [`@device_code_npu`](@ref) with `pass = :record`, `:fuse` or `:partition` |
+| launches to plan: layout, kind of design, caches | [`@device_code_plan`](@ref) |
+| the kernels of the design's workers | [`@device_code_lowered`](@ref), [`@device_code_typed`](@ref), [`@device_code_warntype`](@ref) |
+| the kernel compiler's input, and the code of fused functions | [`@device_code_structured`](@ref) |
+| `generate_mlir` | [`@device_code_mlir`](@ref) |
+| `generate_sequence` for the sizes of the launch | [`@device_code_sequence`](@ref) |
+| `aiecc`: the code of the cores | [`@device_code_llvm`](@ref), [`@device_code_native`](@ref) |
+| `aiecc`: the instructions that `run!` hands to XRT | [`@device_code_insts`](@ref) |
+
+`@device_code dir = path` writes all of them to files. With `launch = false`
+the macros stop after scheduling, so they work on the arrays without device
+buffers that this page uses; the page calls the internal functions of each step
+directly instead, to show where they are.
+
 Everything up to the plan runs once for a kind of program. A call that finds
 its statements in the caches goes from the queue to `launch!` with a few
 dictionary lookups.

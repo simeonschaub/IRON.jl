@@ -34,6 +34,7 @@ makedocs(;
             "guide/low-precision.md",
             "guide/convolutions.md",
             "guide/performance.md",
+            "guide/introspection.md",
             "guide/troubleshooting.md",
         ],
         "API reference" => [

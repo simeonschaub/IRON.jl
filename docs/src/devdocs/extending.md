@@ -276,7 +276,13 @@ disk: it closes the designs on the device and drops the session's plans.
 
 ## Debugging
 
-Each step can be run by hand on arrays without device buffers, as the
+The tools of [Looking at what is compiled](@ref) print the result of each step
+for a whole expression: `@device_code_npu launch = false pass = :fuse f(args...)`
+is the IR of a run after `fuse!`, and `@device_code dir = path f(args...)` writes
+every form to files. [Introspection](@ref internals-introspection) says how they
+collect it.
+
+Each step can also be run by hand on arrays without device buffers, as the
 overview does. In order:
 
 | To see | Call |
