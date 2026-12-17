@@ -650,7 +650,7 @@ reaches the kernel compiler as it is, and the compiler calls the method of
 each call in the body of an `npu.map`, [`apply!`](@ref) takes the structured
 code of the Julia function for the vector types at hand (`structured_call`,
 which asks RegionIR for the code of `inlined_call(f, args...)`) and copies it
-in with [`inline!`](@ref). The finished IR goes through the same `emit_block!`
+in with `RegionIR.inline!`. The finished IR goes through the same `emit_block!`
 as any kernel.
 
 The code of one column of the layer, with a tile of 16 rows to keep it short
@@ -659,7 +659,7 @@ The code of one column of the layer, with a tile of 16 rows to keep it short
 ```julia
 function column_ir(f, S, OC, T, M, N, R, O)
     types = Any[IRON.Tile{S, Tuple{M, N, 1}}, IRON.Tile{OC, Tuple{M, N, 1}}, IRON.Tile{T, Tuple{M, max(IRON.nargs(f), 1), 1}}, Int]
-    ir = RegionIR.IR(Any[Nothing; types])
+    ir = RegionIR.IR(RegionIR.JuliaInfo, Any[Nothing; types])
     b = RegionIR.Builder(ir)
     acc, out, ev, j = RegionIR.arguments(ir, RegionIR.ROOT)[2:end]
     IRON.column_code!(b, f, types[1], types[2], types[3], acc, out, ev, j, Val(R), O)

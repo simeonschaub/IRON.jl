@@ -95,7 +95,9 @@ operand, and `bcast` says how each operand is broadcast against the result:
 
 The body is a list of `julia.call` operations, RegionIR's kind for a call of a
 Julia function, each with the function as a literal first operand, and ends in
-a `core.yield` of one value. A conversion `T.(x)` is recorded as a call of
+a `core.yield` of one value. The map applies its body (RegionIR's `applied`
+regions): the yield goes back to the map, which makes its result of the
+yielded vectors itself. A conversion `T.(x)` is recorded as a call of
 `convert_elements(T, x)`. The calls are not inlined or checked further at this
 level; their code is taken when a core is compiled.
 
@@ -320,28 +322,16 @@ julia> [issue.message for issue in RegionIR.verify(ir; throw = false)]
  "the matrices of a product are multiplied as one element type; got BFloat16 and Int8"
 ```
 
-## What IRON adds to RegionIR
+## What IRON uses of RegionIR
 
-`src/fuse/regionir.jl` holds three things that the dialect needs and the
-RegionIR that this package depends on may not have. Each is defined so that
-RegionIR's own function is used where the loaded RegionIR has one
-(`isdefined(RegionIR, ...)`), and IRON's version otherwise.
+Besides the kinds and the verifier, the dialect relies on these parts of
+RegionIR:
 
-| IRON's function | Stands in for | Used for |
-|---|---|---|
-| [`structural_hash`](@ref), [`isequivalent`](@ref) | hashing and comparing operations and regions by structure, nested regions included, whatever the numbers of their handles | one `Epilogue` per structure ([`intern`](@ref)) and its `key` |
-| [`inline!`](@ref) | copying the structured code of a Julia function from one IR to the end of a region of another, with its arguments bound to operands | splicing the functions of an `Epilogue` into core code ([`apply!`](@ref)) |
-| [`applied_target`](@ref) | a place for a `yield` to go when the owner of a region applies the region to each element and builds its result from what the region yields | the body of an `npu.map` |
+| RegionIR | Used for |
+|---|---|
+| `RegionIR.structural_hash`, `RegionIR.isequivalent` of whole IRs | one `Epilogue` per structure ([`intern`](@ref)) and its `key` |
+| `RegionIR.inline!` into an IR made with `RegionIR.IR(RegionIR.JuliaInfo, ...)` | splicing the functions of an `Epilogue` into core code ([`apply!`](@ref)) |
+| `applied` regions of a `RegionIR.RegionOwner` | the body of an `npu.map` |
 
-The limits of IRON's versions:
-
-- `inline!` (`copy_root!`) copies a function that returns once, at the end of
-  its root. It keeps the flags of the copied operations, and replaces a read
-  of a global binding by the constant that the source IR knows it to be.
-- Without a target of its own, the body of an `npu.map` yields to the
-  completion of the map. That verifies, but it pairs the array result of the
-  map with the vector that the body yields, so a pass that reads that pairing
-  would see the wrong type. No pass of IRON reads it.
-- RegionIR's common-subexpression pass does not merge operations that own
-  regions, so recording finds equal maps itself (`same_body` in
-  `src/fuse/record.jl`).
+Recording finds equal maps itself as it records them (`same_body` in
+`src/fuse/record.jl`).

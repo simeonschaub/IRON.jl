@@ -22,7 +22,7 @@ Pages = Main.sources("linalg/fusion.jl")
 Modules = [IRON]
 Public = false
 Filter = Main.internal
-Pages = Main.sources("fuse/dialect.jl", "fuse/regionir.jl")
+Pages = Main.sources("fuse/dialect.jl")
 ```
 
 ## Recording and functions

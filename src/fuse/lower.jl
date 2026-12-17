@@ -43,12 +43,6 @@ call!(b::RegionIR.Builder, f, @nospecialize(T), args...) =
 load!(b::RegionIR.Builder, ::Type{V}, tile, indices...) where {V} = call!(b, vload, V, literal(V), tile, indices...)
 store!(b::RegionIR.Builder, value, tile, indices...) = call!(b, vstore!, Nothing, value, tile, indices...)
 
-# The region that `b` appends to.
-function end_region(b::RegionIR.Builder)
-    b.pos.tag == RegionIR.POS_END || error("IRON: the code of a fused function is built at the end of a region")
-    return RegionIR.Region(b.pos.id)
-end
-
 # `f(arguments...)` with `f` inlined, as a function of a fixed number of
 # arguments: the structured code of this is the code of `f` itself, whatever
 # method of it is called, with a parameter for every argument.
@@ -73,7 +67,7 @@ function apply!(b::RegionIR.Builder, @nospecialize(f), args...)
     (isconcretetype(T) && T !== Union{}) || throw(
         KernelError("`$f` of ($(join(types, ", "))) in a fused function returns a $T")
     )
-    return inline!(ir, end_region(b), code, Any[literal(inlined_call), literal(f), args...])
+    return RegionIR.inline!(b, code, Any[literal(inlined_call), literal(f), args...])
 end
 
 # The structured code of `inlined_call` for each signature it was asked for in
@@ -128,7 +122,7 @@ end
 # the operands `given` of the kernel being compiled as its parameters. If `build`
 # returns a value of that code, this returns the MLIR value of it.
 function emit_code!(build, kc::KernelContext, block::IR.Block, given)
-    ir = RegionIR.IR(Any[Nothing; Any[value_type(kc, x) for x in given]])
+    ir = RegionIR.IR(RegionIR.JuliaInfo, Any[Nothing; Any[value_type(kc, x) for x in given]])
     b = RegionIR.Builder(ir)
     parameters = RegionIR.arguments(ir, RegionIR.ROOT)[2:end]
     result = build(b, parameters...)

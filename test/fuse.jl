@@ -1,11 +1,10 @@
 # Tests for the `npu` dialect of RegionIR that `@fuse` records into: its kinds
-# and type rules, and what this package adds to RegionIR for it. None of them
-# needs the toolchain or an NPU.
+# and type rules, and what of RegionIR it relies on. None of them needs the
+# toolchain or an NPU.
 
 using IRON: RegionIR
 using IRON.RegionIR: @k_str
-using IRON: Arr, NPUTypes, lanes, build_map!, BodyArgument, BodyLiteral, BodyCall,
-    structural_hash, isequivalent, inline!, IRONInterpreter
+using IRON: Arr, NPUTypes, lanes, build_map!, BodyArgument, BodyLiteral, BodyCall, IRONInterpreter
 
 fuse_relu(x) = max(x, zero(x))
 
@@ -69,49 +68,32 @@ end
     @test occursin("how each operand is broadcast", first(with((b, input) -> build_map!(b, BodyArgument(1), [input(Arr{Float32, 2}, 1)], (:diagonal,), (V,), Arr{Float32, 2}))))
 end
 
+# An `Epilogue` is found again by the structure of its IR (see `intern`).
 @testset "structure of IR" begin
     a, b = sample_function(), sample_function()
-    @test structural_hash(a) == structural_hash(b)
-    @test isequivalent(a, RegionIR.ROOT, b, RegionIR.ROOT)
+    @test RegionIR.structural_hash(a) == RegionIR.structural_hash(b)
+    @test RegionIR.isequivalent(a, b)
     # A literal is part of the structure, by value and by type.
     for scale in (3.0f0, 2.0, 2)
         other = sample_function(; scale)
-        @test structural_hash(a) != structural_hash(other)
-        @test !isequivalent(a, RegionIR.ROOT, other, RegionIR.ROOT)
+        @test RegionIR.structural_hash(a) != RegionIR.structural_hash(other)
+        @test !RegionIR.isequivalent(a, other)
     end
-    # The numbers of the handles are not: the same maps of an IR, built one after
-    # the other, are equivalent, and those of different operands are not.
-    maps = RegionIR.Op[]
-    RegionIR.walk(op -> RegionIR.kind(a, op) == k"npu.map" && push!(maps, op), a)
-    @test !isequivalent(a, maps[1], maps[2])
-    x = RegionIR.operands(a, maps[2], :args)
-    builder = RegionIR.Builder(a, RegionIR.before(RegionIR.terminator(a, RegionIR.ROOT)))
-    V = lanes(Float32)
-    divide() = build_map!(builder, BodyCall(/, Any[BodyArgument(1), BodyArgument(2)], V), collect(x), (:elem, :col), (V, V), Arr{Float32, 2})
-    again = RegionIR.defining_op(a, divide())
-    @test isequivalent(a, maps[2], again)
-    @test structural_hash(a, maps[2]) == structural_hash(a, again)
-    swapped = RegionIR.defining_op(a, build_map!(builder, BodyCall(/, Any[BodyArgument(1), BodyArgument(2)], V), reverse(collect(x)), (:col, :elem), (V, V), Arr{Float32, 2}))
-    @test !isequivalent(a, maps[2], swapped)
-    @test structural_hash(a, maps[2]) != structural_hash(a, swapped)
-    # In two IRs, the values defined outside are paired by where they are used.
-    bmaps = RegionIR.Op[]
-    RegionIR.walk(op -> RegionIR.kind(b, op) == k"npu.map" && push!(bmaps, op), b)
-    @test isequivalent(a, maps[2], b, bmaps[2]) && !isequivalent(a, maps[1], b, bmaps[2])
-    @test structural_hash(a, maps[2]) == structural_hash(b, bmaps[2])
 end
 
 @testset "inlining structured code" begin
     V, W = Vec{16, Float32}, Vec{16, BFloat16}
-    structured(f, types) = only(RegionIR.code_structured(f, types; profile = :single_exit, interp = IRONInterpreter()))
-    ir = RegionIR.IR(Any[Nothing, V, W])
+    world = Base.get_world_counter()
+    structured(f, types) = only(RegionIR.code_structured(f, types; profile = :single_exit, interp = IRONInterpreter(), world))
+    ir = RegionIR.IR(RegionIR.JuliaInfo, Any[Nothing, V, W]; world)
+    builder = RegionIR.Builder(ir)
     _, x, bias = RegionIR.arguments(ir, RegionIR.ROOT)
     plus, T = structured(+, (V, W))
     @test T === V
-    total = inline!(ir, RegionIR.ROOT, plus, Any[RegionIR.Literal(+), x, bias])
+    total = RegionIR.inline!(builder, plus, Any[RegionIR.Literal(+), x, bias])
     relu, _ = structured(fuse_relu, (V,))
-    result = inline!(ir, RegionIR.ROOT, relu, Any[RegionIR.Literal(fuse_relu), total])
-    RegionIR.return!(RegionIR.Builder(ir), result)
+    result = RegionIR.inline!(builder, relu, Any[RegionIR.Literal(fuse_relu), total])
+    RegionIR.return!(builder, result)
     RegionIR.verify(ir; profile = :single_exit)
     @test result isa RegionIR.Value && RegionIR.type(ir, result) === V
     # The calls are of functions that are known, whatever they were read from.
@@ -119,18 +101,12 @@ end
         RegionIR.kind(ir, op) in (k"julia.call", k"julia.invoke") || return
         @test RegionIR.callee(ir, op) !== nothing
     end
-    @test_throws "takes 3 arguments" inline!(ir, RegionIR.ROOT, plus, Any[RegionIR.Literal(+), x])
-    # A function that returns from inside a branch: RegionIR's `inline!` gives
-    # the branch a result, and the copy of this package refuses.
+    # A function that returns from both arms of a branch gives the branch a result.
     branches(x::Int) = x > 0 ? 1 : 2
     early, _ = structured(branches, (Int,))
-    scratch = RegionIR.IR(Any[Nothing, Int])
-    inlined() = inline!(scratch, RegionIR.ROOT, early, Any[RegionIR.Literal(branches), RegionIR.arguments(scratch, RegionIR.ROOT)[2]])
-    if isdefined(RegionIR, :inline!)
-        @test inlined() isa RegionIR.Value
-    elseif RegionIR.kind(early, RegionIR.terminator(early, RegionIR.ROOT)) != k"core.return"
-        @test_throws "returns from inside" inlined()
-    end
+    scratch = RegionIR.IR(RegionIR.JuliaInfo, Any[Nothing, Int]; world)
+    y = RegionIR.inline!(RegionIR.Builder(scratch), early, Any[RegionIR.Literal(branches), RegionIR.arguments(scratch, RegionIR.ROOT)[2]])
+    @test RegionIR.kind(scratch, RegionIR.defining_op(scratch, y)) == k"core.if"
 end
 
 @testset "a run of products and convolutions as IR" begin

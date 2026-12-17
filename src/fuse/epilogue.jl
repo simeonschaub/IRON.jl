@@ -98,7 +98,7 @@ end
 same_function(f::Epilogue, g::Epilogue) = f.nargs == g.nargs && f.rows == g.rows &&
     root_position(f.ir, f.result) == root_position(g.ir, g.result) &&
     root_position(f.ir, f.product) == root_position(g.ir, g.product) &&
-    (f.ir === g.ir || isequivalent(f.ir, RegionIR.ROOT, g.ir, RegionIR.ROOT))
+    RegionIR.isequivalent(f.ir, g.ir)
 
 """
     intern(ir, result, product, nargs, rows) -> Epilogue
@@ -112,7 +112,7 @@ function intern(ir::RegionIR.IR, result::RegionIR.Value, product::RegionIR.Value
     ops = function_ops(ir, result, product)
     any(op -> RegionIR.kind(ir, op) == k"npu.reduce_cols", ops) || (rows = 0)
     h = hash((root_position(ir, result), root_position(ir, product), nargs, rows))
-    key = structural_hash(ir, RegionIR.ROOT, h)
+    key = RegionIR.structural_hash(ir, h)
     f = Epilogue(ir, result, product, ops, nargs, rows, key)
     return @lock EPILOGUES_LOCK begin
         while true

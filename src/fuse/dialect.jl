@@ -85,11 +85,12 @@ function check_narrow(ir::RegionIR.IR, op::RegionIR.Op)
 end
 
 # The body of an `npu.map` is entered once for every vector of elements, with
-# the vectors as its arguments, and what it yields is that part of the result.
+# the vectors as its arguments, and what it yields is that part of the result:
+# the map applies its body, and makes its result itself.
 const MAP_OWNER = RegionIR.RegionOwner(;
-    entry_successors = (ir, op) -> (RegionIR.entry(only(RegionIR.regions(ir, op))),),
-    produced = (ir, op, t) -> RegionIR.isentry(t) ? (1:length(RegionIR.arguments(ir, RegionIR.entry_region(t)))) : (),
-    region_successors = (ir, op, r) -> (applied_target(op),),
+    entry_successors = (ir, op) -> (RegionIR.entry(only(RegionIR.regions(ir, op))), RegionIR.completion(op)),
+    produced = (ir, op, t) -> 1:length(RegionIR.signature(ir, t)),
+    applied = (ir, op) -> RegionIR.regions(ir, op),
 )
 
 # The body of an `npu.stage` takes the operands of the stage as its arguments, so

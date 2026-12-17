@@ -355,7 +355,7 @@ compare them.
 
 | File | Covers |
 |---|---|
-| `test/fuse.jl` | the kinds and type rules of the dialect, structural hashing and `inline!`, the IR of a run, `fuse!`, `partition!`, `schedule` |
+| `test/fuse.jl` | the kinds and type rules of the dialect, structural hashing and `RegionIR.inline!`, the IR of a run, `fuse!`, `partition!`, `schedule` |
 | `test/linalg.jl` | the macro, recording and its errors, layouts of products, the staged design and its core code, softmax, `Int8` and low-precision operands, plans and redefinitions, splitting launches |
 | `test/conv.jl` | convolutions: `conv` and `maxpool`, recording, layout, weights, the design |
 | `test/shapes.jl` | runtime sequences on another program's design, checkpoints, shape-generic layouts, headers and transfers |

@@ -108,7 +108,6 @@ include("runtime.jl")
 include("packed.jl")
 include("mx.jl")
 
-include("fuse/regionir.jl")
 include("fuse/dialect.jl")
 include("fuse/epilogue.jl")
 include("fuse/lower.jl")

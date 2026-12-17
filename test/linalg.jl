@@ -207,7 +207,7 @@ end
     # Its code for a column of a tile of the product: the structured code of `+`
     # and `relu` for vectors, four vectors to a column.
     let A = Tile{Float32, Tuple{64, 64, 1}}, E = Tile{BFloat16, Tuple{64, 4, 1}}
-        ir = RegionIR.IR(Any[Nothing, A, A, E, Int])
+        ir = RegionIR.IR(RegionIR.JuliaInfo, Any[Nothing, A, A, E, Int])
         builder = RegionIR.Builder(ir)
         acc, out, ev, j = RegionIR.arguments(ir, RegionIR.ROOT)[2:end]
         IRON.column_code!(builder, fused, A, A, E, acc, out, ev, j, Val(64), Float32)
