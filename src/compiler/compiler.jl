@@ -670,11 +670,66 @@ function structured_kernel(@nospecialize(f), @nospecialize(argtypes))
     return get!(() -> structure_kernel(f, argtypes), known, (f, argtypes))
 end
 
+# The first call in `ir` that never returns, with the types of its arguments and
+# where it is: what a kernel that always throws has, most often a function that
+# has no method for a `Vec`.
+function throwing_call(ir::RegionIR.IR)
+    found = ""
+    RegionIR.walk(ir) do op
+        isempty(found) || return
+        k = RegionIR.kind(ir, op)
+        (k == k"julia.call" || k == k"julia.invoke") || return
+        RegionIR.type(ir, RegionIR.result(ir, op)) === Union{} || return
+        callee = RegionIR.callee(ir, op)
+        callee === nothing && return
+        types = Any[
+            o isa RegionIR.Value ? RegionIR.type(ir, o) : Core.Typeof(something(RegionIR.known_constant(ir, o), o))
+                for o in RegionIR.operands(ir, op, :args)
+        ]
+        f, types = innermost_throw(something(callee), types)
+        found = if f === Core.throw_methoderror && length(types) > 1 && Base.issingletontype(types[1])
+            ": `$(types[1].instance)` has no method for ($(join(types[2:end], ", ")))"
+        else
+            ": `$f` of ($(join(types, ", "))) has no method or throws"
+        end * source_at(ir, op)
+    end
+    return found
+end
+
+# The call that never returns inside the call of `f` with arguments of `types`,
+# which does not either, as the function and the types of its arguments: the
+# first such call of the code of `f`, and so on down to one that has no method,
+# or throws itself.
+function innermost_throw(@nospecialize(f), types::Vector{Any}, depth::Int = 0)
+    here = (f, types)
+    (depth < 32 && !(f isa Core.Builtin) && !(f isa Core.IntrinsicFunction)) || return here
+    typed = try
+        Base.code_typed_by_type(Tuple{Core.Typeof(f), types...}; interp = IRONInterpreter(), optimize = false)
+    catch
+        return here
+    end
+    length(typed) == 1 || return here
+    code = first(only(typed))
+    code isa Core.CodeInfo || return here
+    type_of(x) = x isa Core.SSAValue ? CC.widenconst(code.ssavaluetypes[x.id]) :
+        x isa Core.SlotNumber ? CC.widenconst(code.slottypes[x.id]) :
+        x isa GlobalRef ? (isconst(x.mod, x.name) ? Core.Typeof(getglobal(x.mod, x.name)) : Any) :
+        x isa QuoteNode ? Core.Typeof(x.value) : Core.Typeof(x)
+    for (i, statement) in enumerate(code.code)
+        (Meta.isexpr(statement, :call) && code.ssavaluetypes[i] === Union{}) || continue
+        F = type_of(statement.args[1])
+        (isconcretetype(F) && Base.issingletontype(F)) || return here
+        return innermost_throw(F.instance, Any[type_of(x) for x in statement.args[2:end]], depth + 1)
+    end
+    return here
+end
+
 function structure_kernel(@nospecialize(f), @nospecialize(argtypes))
     results = RegionIR.code_structured(f, argtypes; profile = :single_exit, interp = IRONInterpreter())
     length(results) == 1 ||
         throw(KernelError("expected exactly one method of $f for $argtypes, found $(length(results))"))
     ir, rettype = only(results)
+    rettype === Union{} && throw(KernelError("kernel $f always throws$(throwing_call(ir))"))
     rettype === Nothing ||
         throw(KernelError("kernel $f must return nothing, got $rettype"))
 
