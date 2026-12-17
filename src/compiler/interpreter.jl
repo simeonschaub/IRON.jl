@@ -43,13 +43,23 @@ function IRONInterpreter(; world::UInt = Base.get_world_counter())
     else
         Vector{CC.InferenceResult}()
     end
-    # A kernel is one function on the device: a call that returns a value has to be
-    # inlined to be compiled at all, so helpers are inlined well beyond the size at
-    # which Julia would call them.
     return IRONInterpreter(
         world, table, inf_cache, CC.InferenceParams(),
         CC.OptimizationParams(; inline_cost_threshold = 10_000),
     )
+end
+
+# A kernel is one function on the device: a call that returns a value has to be
+# inlined to be compiled at all. So every function is inlined whatever its size,
+# unless it is declared `@noinline`, as the intrinsics are, and the code of each
+# is kept for that.
+CC.may_discard_trees(::IRONInterpreter) = false
+function CC.src_inlining_policy(
+        ::IRONInterpreter, @nospecialize(src), @nospecialize(info::CC.CallInfo), stmt_flag::UInt32,
+    )
+    src isa CC.OptimizationState && (src = src.src)
+    src isa CC.MaybeCompressed && return CC.is_stmt_inline(stmt_flag) || !CC.is_declared_noinline(src)
+    return src isa CC.IRCode
 end
 
 CC.InferenceParams(interp::IRONInterpreter) = interp.inf_params
