@@ -1635,6 +1635,7 @@ end
         # crashes rather than reporting it. The scalar FP8 kernels below do run.
     end
 
+    include("elementwise.jl")
     include("loops.jl")
 
     @testset "undefined variables" begin
