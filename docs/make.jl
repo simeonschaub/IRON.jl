@@ -41,6 +41,7 @@ makedocs(;
             "api/kernels.md",
             "api/designs.md",
             "api/arrays.md",
+            "api/introspection.md",
         ],
         "Developer documentation" => [
             "devdocs/pipeline.md",
@@ -54,6 +55,7 @@ makedocs(;
                 "devdocs/internals/linalg.md",
                 "devdocs/internals/conv.md",
                 "devdocs/internals/runtime.md",
+                "devdocs/internals/introspection.md",
             ],
         ],
     ],

@@ -77,6 +77,7 @@ using Adapt: Adapt, adapt
 using CompilerCaching: ObjCache
 using GPUArraysCore: GPUArraysCore, AbstractGPUArray, @allowscalar
 using LinearAlgebra: LinearAlgebra, mul!
+import InteractiveUtils
 
 import AIE_LLVM_Toolchain_jll
 using mlir_aie_jll: mlir_aie_jll, aiecc
@@ -93,6 +94,8 @@ include("device/microfloat.jl")
 include("device/packed.jl")
 include("device/mx.jl")
 include("device/unpack.jl")
+
+include("reflection/capture.jl")
 
 include("compiler/mlir/utils.jl")
 include("compiler/mlir/aie.jl")
@@ -127,6 +130,11 @@ include("nn/plan.jl")
 
 include("fuse/record.jl")
 
+include("reflection/designs.jl")
+include("reflection/instructions.jl")
+include("reflection/tools.jl")
+include("reflection/macros.jl")
+
 function __init__()
     # Kinds are registered in the running session: RegionIR does not keep what a
     # package registers while it is precompiled.
@@ -150,11 +158,18 @@ export NPUArray, @allowscalar
 export @fuse, MatMul, mul!, Epilogue, matmul_program, matmul_transposed_program
 export shift_round_saturate
 export QuantizedMatrix
+export @device_code, @device_code_npu, @device_code_plan
+export @device_code_lowered, @device_code_typed, @device_code_warntype, @device_code_structured
+export @device_code_mlir, @device_code_sequence, @device_code_insts
+export @device_code_llvm, @device_code_native
 
 # Names that users call or see without their being exported.
 public compile, run!, instructions, close_design!, CompiledProgram, Sequence
 public KernelError, FifoHandle, vreduce_add, vfma, reduce_lanes
 public MicrofloatFormat, microfloat_format, mlir_eltype
 public precompile_classes, SHAPE_GENERIC, empty_plans!
+public device_code, DeviceCode, DesignCode
+public code_npu, code_plan, code_lowered, code_typed, code_warntype, code_structured
+public code_mlir, code_sequence, code_insts, code_llvm, code_native
 
 end # module

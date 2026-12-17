@@ -319,17 +319,30 @@ function conv_design(
     end
 end
 
+# The stages of the program of the launch of `convolutions`, laid out as
+# `layout`: each on the batch that the launch is run with (see `conv_batch`).
+function conv_stages(convolutions::AbstractVector{StageInfo}, layout::ConvLayout)
+    batch = conv_batch(layout, first(convolutions).size[1][4])
+    return [
+        ConvStage(; kernel, x = c.arrays[1], y = c.arrays[3], N = batch)
+            for (c, kernel) in zip(convolutions, layout.kernels)
+    ]
+end
+
+# The program of that launch, or with `canonical` the one its design is
+# compiled from.
+conv_launch_program(convolutions::Vector{StageInfo}, layout::ConvLayout; canonical::Bool = false) = conv_program(
+    conv_stages(convolutions, layout);
+    layout.X, layout.Y, weights = conv_buffers(convolutions) + 1, layout.columns, canonical,
+)
+
 function make_plan(::Val{:conv}, convolutions::Vector{StageInfo}; cols::Int = 0)
     layout = conv_layout(convolutions)
     layout === nothing && error("IRON: these $(length(convolutions)) convolutions cannot share a launch")
     N = first(convolutions).size[1][4]
     batch = conv_batch(layout, N)
-    stages = [
-        ConvStage(; kernel, x = c.arrays[1], y = c.arrays[3], N = batch)
-            for (c, kernel) in zip(convolutions, layout.kernels)
-    ]
-    program(; canonical = false) =
-        conv_program(stages; layout.X, layout.Y, weights = conv_buffers(convolutions) + 1, layout.columns, canonical)
+    stages = conv_stages(convolutions, layout)
+    program(; canonical = false) = conv_launch_program(convolutions, layout; canonical)
     # The design comes before the launch's buffers, which convolutions that are
     # too much code for one launch have no use for.
     compiled = conv_design(convolutions, layout, program(; canonical = true))

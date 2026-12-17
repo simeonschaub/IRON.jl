@@ -102,6 +102,9 @@ end
 # column-major array over the buffer, so it indexes like any Julia array. The
 # buffer object is owned by the NPUArray and freed with it by the GC.
 function _npu_empty(::Type{T}, dims::Dims{N}) where {T, N}
+    # An expression that is only compiled (`launch = false` of the introspection
+    # tools) does not use the device: its arrays have no buffer on it.
+    compile_only() && return NPUArray{T, N}(nothing, Array{T, N}(undef, dims))
     dev = _device!()
     bo = _bo_alloc(dev, prod(dims) * sizeof(T), 0, false)
     data = unsafe_wrap(Array, Ptr{T}(_bo_map(bo)), dims; own = false)
@@ -323,7 +326,9 @@ function compile(
     mlir_file = path === nothing ? joinpath(workdir, "aie.mlir") : String(path)
     write(mlir_file, mlir)
     xclbin_file = joinpath(workdir, "design.xclbin")
+    built = Ref(false)
     build = function ()
+        built[] = true
         saved = checkpoint ? joinpath(workdir, "checkpoint") : nothing
         xclbin, insts = aiecc_compile(
             mlir_file; workdir, xclbin = xclbin_file, peano, flags, verbose, checkpoint = saved,
@@ -367,13 +372,17 @@ function compile(
         xclbin, insts, kept... = unpack_parts(packed)
         length(insts) % sizeof(UInt32) == 0 ||
             error("IRON: instruction stream is not a whole number of 32-bit words")
-        return CompiledProgram(
-            p, xclbin, collect(reinterpret(UInt32, insts)), Checkpoint(map(String, kept)...),
-            nothing, nothing, nothing, nothing,
+        return note_compiled!(
+            CompiledProgram(
+                p, xclbin, collect(reinterpret(UInt32, insts)), Checkpoint(map(String, kept)...),
+                nothing, nothing, nothing, nothing,
+            ), built[], flags,
         )
     end
     xclbin, insts = unpack_design(packed)
-    return CompiledProgram(p, xclbin, insts, nothing, nothing, nothing, nothing, nothing)
+    return note_compiled!(
+        CompiledProgram(p, xclbin, insts, nothing, nothing, nothing, nothing, nothing), built[], flags,
+    )
 end
 
 """
@@ -444,7 +453,8 @@ function instructions(
         )
     end
     sequence = @lock GENERATE_LOCK generate_sequence(p)
-    build() = reinterpret(UInt8, aiecc_instructions(c.checkpoint, sequence; workdir))
+    built = Ref(false)
+    build() = (built[] = true; reinterpret(UInt8, aiecc_instructions(c.checkpoint, sequence; workdir)))
     toolchain = artifact_identity(mlir_aie_jll.artifact_dir)
     bytes = if cache && toolchain !== nothing
         ObjCache.get!(
@@ -454,7 +464,7 @@ function instructions(
     else
         collect(build())
     end
-    return Sequence(c, p, collect(reinterpret(UInt32, bytes)), nothing, nothing)
+    return note_instructions!(Sequence(c, p, collect(reinterpret(UInt32, bytes)), nothing, nothing), built[])
 end
 
 # The designs of this session that hold a hardware context, least recently run
@@ -589,6 +599,9 @@ Launches from several tasks run one after another.
 function run!(c::CompiledProgram, arrays::NPUArray...; sync::Bool = true)
     check_arguments(c.program, arrays)
     flush!()
+    # An introspection tool notes the design, and may have nothing launched.
+    capture = CAPTURE[]
+    (capture === nothing || capture_design!(capture, c)) || return nothing
     foreach(check_defined, arrays)
     @lock DEVICE_LOCK begin
         kernel = _kernel!(c)
@@ -612,6 +625,8 @@ compiled program: `arrays` are its program's host buffers.
 function run!(s::Sequence, arrays::NPUArray...; sync::Bool = true)
     check_arguments(s.program, arrays)
     flush!()
+    capture = CAPTURE[]
+    (capture === nothing || capture_design!(capture, s)) || return nothing
     foreach(check_defined, arrays)
     @lock DEVICE_LOCK begin
         kernel = _kernel!(s.design)

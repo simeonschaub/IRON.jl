@@ -624,6 +624,15 @@ function check_sequence(p::Program)
     return nothing
 end
 
+# The argument types that the function of the worker `w` is compiled for: the
+# tiles of its endpoints, or for a core program the handles of its endpoints,
+# its scratch tiles and its arguments.
+function kernel_types(@nospecialize(w::Worker))
+    w.manual || return Tuple{map(tiletype, w.endpoints)...}
+    handles = Any[handle_type(ep, i) for (i, ep) in enumerate(w.endpoints)]
+    return Tuple{handles..., w.scratch..., map(typeof, w.args)...}
+end
+
 # The core body of a worker: an unbounded scf.for, so the core loops forever and is
 # paced by FIFO backpressure. Each iteration either acquires one tile per endpoint,
 # runs the kernel and releases them, or runs the worker's own program, which does
@@ -646,10 +655,8 @@ function emit_core_body!(ctx::IR.Context, @nospecialize(w::Worker), scratch::Vec
 
     loop_body = IR.Block([IR.IndexType(; context = ctx)], [loc(ctx)])
     if w.manual
-        handles = Any[handle_type(ep, i) for (i, ep) in enumerate(w.endpoints)]
-        argtypes = Tuple{handles..., w.scratch..., map(typeof, w.args)...}
         fifos = String[ep.fifo.name for ep in w.endpoints]
-        compile_kernel!(ctx, loop_body, w.kernel, argtypes, scratch; fifos)
+        compile_kernel!(ctx, loop_body, w.kernel, kernel_types(w), scratch; fifos)
     else
         tiles = IR.Value[]
         for ep in w.endpoints
@@ -659,8 +666,7 @@ function emit_core_body!(ctx::IR.Context, @nospecialize(w::Worker), scratch::Vec
             push!(tiles, IR.result(acquire, 1))
         end
 
-        argtypes = Tuple{map(tiletype, w.endpoints)...}
-        compile_kernel!(ctx, loop_body, w.kernel, argtypes, tiles)
+        compile_kernel!(ctx, loop_body, w.kernel, kernel_types(w), tiles)
 
         for ep in w.endpoints
             push!(loop_body, objectfifo_release_op(ctx, ep.fifo.name, ep.port, 1))
@@ -840,7 +846,7 @@ function generate_mlir(p::Program; canonicalize::Bool = true, ctx::IR.Context = 
     end
 
     externals = Dict{String, String}()
-    structured = Dict{Tuple{Any, Any}, RegionIR.IR}()
+    structured = something(STRUCTURED_KERNELS[], Dict{Tuple{Any, Any}, RegionIR.IR}())
     for (i, (w, tile)) in enumerate(zip(rt.workers, core_tiles))
         # A worker's scratch tiles are buffers of its tile, named after its position
         # among the workers.

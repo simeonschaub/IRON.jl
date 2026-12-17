@@ -392,7 +392,12 @@ function emit_call!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
     end
 
     if isintrinsic(fn)
+        # A tool that shows the code spliced in for the intrinsic is told which
+        # one it is (see `emit_code!`).
+        spliced = SPLICED[]
+        spliced === nothing || (spliced.open = (fn, Any[value_type(kc, o) for o in ops], ops))
         value = emit_intrinsic!(kc, block, T, fn, ops)
+        spliced === nothing || (spliced.open = nothing)
         value === nothing || (kc.values[ssa] = value)
         return nothing
     end
@@ -660,7 +665,8 @@ end
 # The structured IR of the kernels compiled so far for a design, by function
 # and argument types, while `generate_mlir` compiles its cores; `nothing`
 # outside it. The cores of a design mostly run the same few kernels, and
-# lowering a kernel only reads its IR.
+# lowering a kernel only reads its IR. `generate_mlir` fills the one that is
+# set when it is called, if any: that is how `IRON.code_structured` gets them.
 const STRUCTURED_KERNELS = Base.ScopedValues.ScopedValue{Union{Nothing, Dict{Tuple{Any, Any}, RegionIR.IR}}}(nothing)
 
 # The structured IR of `f` for `argtypes`, ready to lower.

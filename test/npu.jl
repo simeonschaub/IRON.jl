@@ -172,6 +172,110 @@ if npu_present()
             IRON.close_design!(compiled)
         end
 
+        @testset "introspection of what runs" begin
+            IRON.empty_plans!()
+            printed(tool, x; kwargs...) = sprint(io -> tool(io, x; kwargs...))
+            W, X, v = ints(48, 64), ints(64, 96), ints(48)
+            w, x, bias = NPUArray(W), NPUArray(X), NPUArray(v)
+            h = NPUArray{BFloat16}(undef, 48, 96)
+            expected = BFloat16.(max.(exact(W) * exact(X) .+ exact(v), 0))
+            layer!() = @fuse h .= BFloat16.(relu.(w * x .+ bias))
+
+            # The first launch of the session makes its plan, and the next has it.
+            first = quiet(() -> @device_code layer!())
+            @test Array(h) == expected
+            @test first.launch && length(first) == 1 && only(first.runs).scheduled === :new
+            @test only(only(first.runs).launches).planned === :new
+            plan = printed(IRON.code_plan, first)
+            @test occursin("IRON.DeviceCode: 1 run of statements in 1 launch\n", plan)
+            @test occursin("statements 1:1; plan: made now", plan)
+            @test occursin(r"design: shape-generic, on \d columns? of cores; (built by `aiecc` now|from the on-disk cache)", plan)
+            @test occursin(r"instructions: \d+ words; (built by `aiecc` now|from the on-disk cache)", plan)
+            fill!(h, 0)
+            second = @device_code layer!()
+            @test Array(h) == expected
+            @test only(second.runs).scheduled === :session
+            plan = printed(IRON.code_plan, second)
+            @test occursin("statements 1:1; plan: the launch had it", plan)
+            @test occursin(r"design: shape-generic, on \d columns? of cores; of this session", plan)
+            # What ran is the design of the plan: the same whether it was made
+            # for this launch or was there.
+            design = IRON.design(only(matmul_plans()))
+            @test first[1].compiled === design && second[1].compiled === design
+            @test first[1].ran === only(matmul_plans()).compiled
+            @test printed(IRON.code_mlir, second) == printed(IRON.code_mlir, first)
+            @test printed(IRON.code_mlir, first[1]) == chomp(generate_mlir(design.program)) * "\n"
+            @test occursin("memref<96x48xbf16>", printed(IRON.code_sequence, second))
+            insts = printed(IRON.code_insts, second)
+            @test startswith(split(insts, '\n')[2], "# $(length(first[1].ran.insts)) words: ")
+            @test occursin("address_patch", insts) && occursin("sync", insts)
+            @test occursin("npu.launch", printed(IRON.code_npu, second))
+
+            # A session that has forgotten its plans takes the design from the
+            # on-disk cache, which the tools show like any other.
+            IRON.empty_plans!()
+            fill!(h, 0)
+            third = quiet(() -> @device_code layer!())
+            @test Array(h) == expected
+            plan = printed(IRON.code_plan, third)
+            @test occursin("plan: made now", plan)
+            @test occursin("of cores; from the on-disk cache", plan) && occursin("words; from the on-disk cache", plan)
+            @test printed(IRON.code_mlir, third) == printed(IRON.code_mlir, first)
+
+            # Another run of the same launches has the plan from the session.
+            other = NPUArray{BFloat16}(undef, 48, 96)
+            fourth = @device_code begin
+                @fuse other .= BFloat16.(relu.(w * x .+ bias))
+            end
+            @test Array(other) == expected
+            @test occursin("plan: the launch had it", printed(IRON.code_plan, fourth))
+
+            # An expression that is only compiled leaves the arrays as they are,
+            # and what it allocates is not on the device.
+            fill!(h, 1)
+            made = Ref{Any}()
+            code = @device_code launch = false begin
+                layer!()
+                made[] = NPUArray{BFloat16}(undef, 4)
+            end
+            @test !code.launch && all(==(1), Array(h)) && h.undefined === nothing
+            @test made[].bo === nothing
+            @test occursin("plan: none: nothing was launched", printed(IRON.code_plan, code))
+            # Its design is the one of the plan that the session has.
+            @test code[1].compiled === IRON.design(only(matmul_plans()))
+
+            # A design written by hand, as it is compiled and as it is run.
+            words = Tile{Int32, Tuple{64}}
+            function increments!(a, b)
+                for i in 1:64
+                    b[i] = a[i] + Int32(1)
+                end
+                return nothing
+            end
+            fa, fb = ObjectFifo{words}("in"), ObjectFifo{words}("out")
+            rt = Runtime()
+            start!(rt, Worker(increments!, [consumer(fa), producer(fb)]))
+            fill!(rt, producer(fa), 1)
+            drain!(rt, consumer(fb), 2)
+            compiled = Ref{Any}()
+            code = quiet(() -> @device_code compiled[] = IRON.compile(Program(npu2, rt, [words, words])))
+            @test length(code) == 1 && code[1].compiled === compiled[]
+            a, b = NPUArray(Int32.(1:64)), NPUArray(zeros(Int32, 64))
+            io = IOBuffer()
+            @device_code_insts io IRON.run!(compiled[], a, b)
+            @test Array(b) == 2:65
+            @test occursin("# design \"main\"\n# $(length(compiled[].insts)) words: ", String(take!(io)))
+            fill!(b, 0)
+            @device_code_plan io launch = false IRON.run!(compiled[], a, b)
+            @test all(==(0), Array(b))
+            @test occursin("design \"main\"\n  1 worker (1 kernel), 2 FIFOs, 2 host buffers", String(take!(io)))
+            # Nothing is collected once the expression has ended.
+            IRON.run!(compiled[], a, b)
+            @test Array(b) == 2:65 && IRON.CAPTURE[] === nothing
+            IRON.close_design!(compiled[])
+            IRON.empty_plans!()
+        end
+
         @testset "plain products of any size" begin
             IRON.empty_plans!()
             # Whole tiles, columns and rows that are not, the smallest sizes, odd

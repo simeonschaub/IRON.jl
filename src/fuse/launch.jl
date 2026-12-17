@@ -693,6 +693,9 @@ function launches_of(statements::Vector{Statement})
     end
 end
 
+# What identifies the plan of `launch` in `PLANS`.
+plan_key(launch::Launch, generic::Bool) = (generic, Any[stage_kind(s) for s in launch.stages], launch.cols)
+
 # The plan of `launch`, which is compiled the first time one of its kind is
 # asked for in a session. `nothing` if making it showed that the stages cannot
 # share a launch after all (see `make_plan`): what `fits_launch` says of them
@@ -703,8 +706,7 @@ end
 function plan!(launch::Launch, generic::Bool = shape_generic())
     planned = @atomic :acquire launch.plan.plan
     planned === nothing || return planned
-    key = (generic, Any[stage_kind(s) for s in launch.stages], launch.cols)
-    plan = once!(PLANS, key; keep = !isnothing) do
+    plan = once!(PLANS, plan_key(launch, generic); keep = !isnothing) do
         Base.ScopedValues.@with RUN_SHAPE_GENERIC => generic begin
             make_plan(Val(first(launch.stages).producer), launch.stages; launch.cols)
         end
@@ -756,15 +758,28 @@ stage_arguments(stage::StageInfo, arrays, numbers) = Any[q > 0 ? arrays[q] : num
 # `SHAPE_GENERIC[]` is read once, for all of the run: where the schedule and
 # the plans are worked out, which is the first time only, it is what
 # `shape_generic` gives (see `schedule` and `plan!`).
+#
+# An introspection tool that evaluates the expression has what is run noted
+# (`capture_run!`, `capture_launch!`), or has it scheduled and not run
+# (`skip_statements!`).
 function run_statements!(statements::Vector{Statement})
+    # Set while an introspection tool evaluates the expression, and `nothing`
+    # otherwise (see `CAPTURE`).
+    capture = CAPTURE[]
+    capture === nothing || capture.launch || return skip_statements!(capture, statements)
     done = 0
     generic = shape_generic()
+    run = capture === nothing ? nothing : capture_run!(capture, statements, generic)
     try
         while done < length(statements)
             ran = done
             arrays, numbers, launches = schedule(statements[(ran + 1):end], generic)
             for launch in launches
-                run_launch!(launch, arrays, numbers, generic) || break
+                if run === nothing
+                    run_launch!(launch, arrays, numbers, generic) || break
+                else
+                    capture_launch!(run, ran, launch, arrays, numbers, generic) || break
+                end
                 done = ran + last(launch.statements)
             end
         end

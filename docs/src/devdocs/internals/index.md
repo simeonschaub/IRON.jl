@@ -19,3 +19,5 @@ together.
 - [Convolutions](@ref internals-convolutions): the same for convolutions.
 - [Runtime and `aiecc` driver](@ref): arrays as buffers, launching, and the
   build.
+- [Introspection](@ref internals-introspection): collecting what an expression
+  launches, and the tools that print each step.

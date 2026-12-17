@@ -485,7 +485,6 @@ function matmul_plan(
     )
     T = operand_type(first(products))
     TA, TB = layout.a, layout.b
-    stages = layout.stages
     # Whatever `aiecc` says of a design that does not fit a core, the stack is
     # what the functions fused into the launch need more of.
     compiling(build) = in_workdir() do workdir
@@ -548,17 +547,20 @@ function matmul_plan(
             header_array(layout; cols), ReentrantLock(),
         )
     end
-    program = if is_staged(products)
-        matmul_program(T, stages; layout.m, layout.k, layout.n, layout.rows, a = TA, b = TB)
-    else
-        s = only(stages)
-        matmul_program(
-            T, s.M, s.K, s.N;
-            layout.m, layout.k, layout.n, layout.rows, s.cols,
-        )
-    end
+    program = sized_program(products, layout)
     compiled = compiling(workdir -> compile(program; workdir))
     return MatMulPlan(layout, compiled, inputs, intermediates, arguments, outputs, nothing, ReentrantLock())
+end
+
+# The program of the launch of `products`, laid out as `layout`, on a design
+# made for its sizes.
+function sized_program(products::Vector{StageInfo}, layout::MatMulLayout)
+    T = operand_type(first(products))
+    is_staged(products) && return matmul_program(
+        T, layout.stages; layout.m, layout.k, layout.n, layout.rows, a = layout.a, b = layout.b,
+    )
+    s = only(layout.stages)
+    return matmul_program(T, s.M, s.K, s.N; layout.m, layout.k, layout.n, layout.rows, s.cols)
 end
 
 # What `aiecc` wrote to `log` about a core whose stack is too small: the stack it

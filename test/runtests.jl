@@ -1668,5 +1668,6 @@ end
     include("linalg.jl")
     include("conv.jl")
     include("shapes.jl")
+    include("reflection.jl")
     include("npu.jl")
 end
