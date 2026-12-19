@@ -135,49 +135,18 @@ function record_run(statements::Vector{Statement})
     return ir, arrays, numbers
 end
 
-# Copy the operation `op` of `src`, which is not an `npu.map`, to where `b`
-# builds, with `operand` giving what stands for each of its operands.
-function copy_op!(b::RegionIR.Builder, src::RegionIR.IR, op::RegionIR.Op, operand)
-    return RegionIR.value!(
-        b, RegionIR.kind(src, op), map(operand, RegionIR.operands(src, op))...;
-        type = RegionIR.type(src, RegionIR.result(src, op)), attributes = RegionIR.attributes(src, op),
-    )
-end
-
-# The same for an `npu.map`, body included.
-function copy_map!(b::RegionIR.Builder, src::RegionIR.IR, op::RegionIR.Op, operand)
-    dst = b.ir
-    body = RegionIR.region(src, op, :body)
-    parameters = RegionIR.arguments(src, body)
-    copy = RegionIR.build!(
-        b, k"npu.map", map(operand, RegionIR.operands(src, op, :args))...;
-        types = (RegionIR.type(src, RegionIR.result(src, op)),), attributes = RegionIR.attributes(src, op),
-        regions = 1, region_args = (Tuple(RegionIR.type(src, a) for a in parameters),),
-    ) do copy
-        inner = only(RegionIR.region_builders(b, copy))
-        values = Dict{Any, Any}(zip(parameters, RegionIR.arguments(dst, RegionIR.region(dst, copy, :body))))
-        inside(x) = x isa RegionIR.Value ? values[x] : x
-        for call in RegionIR.ops(src, body)
-            if RegionIR.isterminator(RegionIR.kind(src, call))
-                RegionIR.yield!(inner, map(inside, RegionIR.operands(src, call))...)
-            else
-                values[RegionIR.result(src, call)] = copy_op!(inner, src, call, inside)
-            end
-        end
-    end
-    return RegionIR.result(dst, copy)
-end
-
 # Copy the operations `ops` of `src`, in order, to where `b` builds. `values`
 # has what stands for the values they take from outside, and gets what stands
 # for their results; `leaf(op)` gives what stands for the result of an operation
 # that is not copied, or `nothing`.
-function copy_ops!(leaf, b::RegionIR.Builder, src::RegionIR.IR, ops, values::Dict{Any, Any})
-    operand(x) = x isa RegionIR.Value ? values[x] : x
+function copy_ops!(leaf, b::RegionIR.Builder, src::RegionIR.IR, ops, values::Dict{RegionIR.Value, Any})
     for op in ops
         given = leaf(op)
-        values[RegionIR.result(src, op)] = given !== nothing ? given :
-            RegionIR.kind(src, op) == k"npu.map" ? copy_map!(b, src, op, operand) : copy_op!(b, src, op, operand)
+        if given === nothing
+            RegionIR.clone!(b, src, op; map = values)
+        else
+            values[RegionIR.result(src, op)] = given
+        end
     end
     return values
 end
@@ -187,7 +156,7 @@ end
 # an argument becomes the `npu.argument` of that index.
 function copy_function!(b::RegionIR.Builder, f::Epilogue, product, inputs)
     src = f.ir
-    values = Dict{Any, Any}(f.product => product)
+    values = Dict{RegionIR.Value, Any}(f.product => product)
     copied = [op for op in RegionIR.ops(src, RegionIR.ROOT) if !RegionIR.isterminator(RegionIR.kind(src, op)) && RegionIR.result(src, op) != f.product]
     copy_ops!(b, src, copied, values) do op
         RegionIR.kind(src, op) == k"npu.input" || return nothing
@@ -240,7 +209,7 @@ function stage_function(ir::RegionIR.IR, group::Vector{RegionIR.Op})
     RegionIR.setlayer!(f, NPUTypes())
     b = RegionIR.Builder(f)
     input!(x, index) = RegionIR.value!(b, k"npu.input"; type = RegionIR.type(ir, x), attributes = (; index))
-    values = Dict{Any, Any}(product => input!(product, 1))
+    values = Dict{RegionIR.Value, Any}(product => input!(product, 1))
     arguments = 0
     copy_ops!(b, ir, group[2:(end - 1)], values) do op
         RegionIR.kind(ir, op) == k"npu.argument" || return nothing

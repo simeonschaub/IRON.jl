@@ -275,6 +275,10 @@ function RegionIR.layer_problems(::NPUTypes, ir::RegionIR.IR)
     return problems
 end
 
+# Operations of the dialect are copied from one IR of it to another as they are:
+# what a copy takes for the values outside it is for the caller to choose.
+RegionIR.check_clone(::NPUTypes, ::NPUTypes, dst, src, ops, map) = nothing
+
 # --- building ---------------------------------------------------------------------
 
 # A node of the body of an `npu.map` before it is IR: argument `i` of the body, a
