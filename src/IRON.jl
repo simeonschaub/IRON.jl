@@ -169,7 +169,7 @@ public precompile_classes, SHAPE_GENERIC, empty_plans!
 export @npu, @tile
 public @device_code_tiles, @device_code_design, @device_code_sequence, tile_report, tile_candidates, program_memory
 public Constant, TileArray, bid, num_blocks, num_tiles, load, store, eachtile, subtile
-public dense_columns!, dense!, layernorm!, attention!, pack_dense, dense_rows, Biased, BiasedResidual, normalized
+public dense_columns!, dense!, layernorm!, attention!, attention_heads!, pack_dense, dense_rows, Biased, BiasedResidual, normalized
 public attention_cache, attention_block, remember!, reduce_rows, default_tiles, default_grid, candidate_tiles
 
 end # module

@@ -190,8 +190,52 @@ function tile_shares(points::Integer)
     return shares
 end
 
-# The grid point of core `r` of a column in round `t`, from 1.
-share_point(share, r::Int, t::Int) = share.base + r + TILE_ROWS * t
+"""
+    launch_shares(grid) -> Vector{NamedTuple}
+
+How the points of `grid` are dealt out to the columns of a tile design, as
+[`tile_shares`](@ref) gives it. The four cores of a column have points that
+differ along the first axis. With one axis, those are four neighboring points
+of a round. With two, the first axis has four points, one for each core, and a
+round is a point along the second axis.
+"""
+function launch_shares(grid::Dims)
+    length(grid) == 1 && return tile_shares(first(grid))
+    check_grid(grid)
+    points = grid[2]
+    cols = min(TILE_COLUMNS, points)
+    given = 0
+    return map(1:cols) do c
+        rounds = points ÷ cols + (c <= points % cols)
+        share = (column = c, base = given, rounds = rounds)
+        given += rounds
+        share
+    end
+end
+
+function check_grid(grid::Dims)
+    length(grid) <= 2 ||
+        throw(KernelError("a grid has one or two axes; $grid has $(length(grid))"))
+    (length(grid) == 1 || grid[1] == TILE_ROWS) || throw(
+        KernelError(
+            "the first axis of a grid of two axes has $TILE_ROWS points, one for each core of a column; \
+            the grid $grid has $(grid[1])"
+        )
+    )
+    return nothing
+end
+
+# The grid point of core `r` of a column in round `t` (from 0), as the values
+# of the grid axes.
+function share_point(grid::Dims, share, r::Int, t::Int)
+    length(grid) == 1 && return Dict{IndexVariable, Int}(GridAxis(1) => share.base + r + TILE_ROWS * t)
+    return Dict{IndexVariable, Int}(GridAxis(1) => r, GridAxis(2) => share.base + 1 + t)
+end
+
+# How many elements the origin of the tile of `m` moves by from one round of a
+# column to the next.
+round_stride(grid::Dims, m::TileMapping) =
+    length(grid) == 1 ? TILE_ROWS * tile_stride(m, GridAxis(1)) : tile_stride(m, GridAxis(2))
 
 """
     grid_reach(grid) -> Dims
@@ -330,12 +374,11 @@ function access_parts(ctx::StreamContext, m::TileMapping, values::Dict{IndexVari
     a, share, stage = m.access, ctx.share, ctx.stage
     T, X, len = stream_eltype(ctx), stream_chunk(ctx), prod(a.shape)
     buffer, base = stage.buffers[a.arg], stage.offsets[a.arg]
-    axis = GridAxis(1)
-    along = tile_stride(m, axis)
+    along = tile_stride(m, GridAxis(1))
     outer = Tuple{Int, Int}[]
     for l in free
         extent = l == ROUND ? share.rounds : stage.plan.trips[l]
-        stride = l == ROUND ? TILE_ROWS * along : tile_stride(m, LoopCounter(l))
+        stride = l == ROUND ? round_stride(stage.plan.grid, m) : tile_stride(m, LoopCounter(l))
         extent == 1 && continue
         stride >= 1 || return nothing
         push!(outer, (extent, stride))
@@ -456,7 +499,7 @@ function stream_parts!(parts::Vector{Pair{Int, Any}}, ctx::StreamContext, nodes,
         for iteration in 0:(trips - 1)
             inner = copy(values)
             if node.loop == ROUND
-                inner[GridAxis(1)] = share_point(ctx.share, 1, iteration)
+                merge!(inner, share_point(ctx.stage.plan.grid, ctx.share, 1, iteration))
             else
                 inner[LoopCounter(node.loop)] = iteration
             end
@@ -470,22 +513,27 @@ end
     stream_parts(ctx; round = nothing) -> Vector{Pair{Int, Any}}
 
 The parts of the transfer of a column on the stream of `ctx` for a stage: for
-all rounds of the column, or for round `round` (from 0) alone. On the stream
-that is shared by the cores of a column, a round is the same as every other,
-and the parts are those of one.
+all rounds of the column, or for round `round` (from 0) alone. Where every
+round of the stream is the same (see `same_rounds`), the parts are those of
+one round.
 """
 function stream_parts(ctx::StreamContext; round::Union{Nothing, Int} = nothing)
     nodes = stream_nodes(ctx.stage, ctx.slot, ctx.stage.plan.kernel.order)
-    values = Dict{IndexVariable, Int}(GridAxis(1) => share_point(ctx.share, 1, something(round, 0)))
+    values = share_point(ctx.stage.plan.grid, ctx.share, 1, something(round, 0))
     parts = Pair{Int, Any}[]
     isempty(nodes) && return parts
-    if per_core(ctx) && round === nothing
+    if round === nothing && !same_rounds(ctx.stage, ctx.slot)
         stream_parts!(parts, ctx, Any[LoopNode(ROUND, nodes)], values)
     else
         stream_parts!(parts, ctx, nodes, values)
     end
     return parts
 end
+
+# Whether a column is sent the same tiles on stream `slot` in every round of
+# `stage`: those that its cores share, where they depend on no grid axis.
+same_rounds(stage::StageLaunch, slot::Int) = slot == SHARED_STREAM &&
+    !any(m -> access_slot(m.access) == slot && !isempty(m.axes), stage.plan.mappings)
 
 # --- the header buffer ----------------------------------------------------------------------
 
@@ -511,9 +559,9 @@ end
 
 What the header buffer of a launch of `stages` (a vector of
 [`StageLaunch`](@ref)) holds, as 32-bit words: for every stage, column and core
-the kind of the stage's kernel, the rounds of the core, the grid point of its
-first round and the step to the next, and the values of the kernel that are
-known when the launch starts.
+the kind of the stage's kernel, the rounds of the core, for both grid axes the
+grid point of its first round and the step to the next, and the values of the
+kernel that are known when the launch starts.
 """
 function header_words(design::TileDesign, stages::Vector{StageLaunch})
     T, X = design.streams.eltypes[OWN_STREAM], design.streams.chunks[OWN_STREAM]
@@ -530,8 +578,12 @@ function header_words(design::TileDesign, stages::Vector{StageLaunch})
             )
             Int32(x)
         end
-        for share in tile_shares(first(stage.plan.grid)), r in 1:TILE_ROWS
-            header = Int32[stage.kind, share.rounds, share_point(share, r, 0), TILE_ROWS, fields...]
+        grid = stage.plan.grid
+        for share in launch_shares(grid), r in 1:TILE_ROWS
+            here, next = share_point(grid, share, r, 0), share_point(grid, share, r, 1)
+            point(axis) = get(here, GridAxis(axis), 1)
+            step(axis) = get(next, GridAxis(axis), 1) - point(axis)
+            header = Int32[stage.kind, share.rounds, point(1), step(1), point(2), step(2), fields...]
             start = ((index - 1) * TILE_COLUMNS + share.column - 1) * TILE_ROWS * objects * per
             for (w, word) in enumerate(header)
                 o, k = divrem(w - 1, per)
@@ -587,11 +639,9 @@ function launch_program(design::TileDesign, stages::Vector{StageLaunch}, lengths
     layout = header_layout(design, length(stages))
     lengths[TILE_HEADER_BUFFER] == layout.length || error("IRON: the header buffer of this launch has $(layout.length) elements")
     for (index, stage) in enumerate(stages)
-        length(stage.plan.grid) == 1 || throw(
-            KernelError("a tile design deals out one axis of a grid to its cores; the grid $(stage.plan.grid) has $(length(stage.plan.grid))")
-        )
+        check_grid(stage.plan.grid)
         issued = Transfer[]
-        for share in tile_shares(first(stage.plan.grid))
+        for share in launch_shares(stage.plan.grid)
             c = share.column
             context(slot) = StreamContext(design, stage, slot, share, lengths, layout.filler)
             header = TILE_HEADER_BUFFER => AccessPattern(
@@ -604,7 +654,9 @@ function launch_program(design::TileDesign, stages::Vector{StageLaunch}, lengths
                 push!(started, issue!(descriptors, rt, endpoints[OWN_STREAM], Pair{Int, Any}[header; whole[OWN_STREAM]]))
                 isempty(whole[OUT_STREAM]) || push!(started, issue!(descriptors, rt, endpoints[OUT_STREAM], whole[OUT_STREAM]))
                 if !isempty(whole[SHARED_STREAM])
-                    for rounds in Iterators.partition(1:share.rounds, 256)
+                    # The same tiles in every round are sent again, not listed again.
+                    again = same_rounds(stage, SHARED_STREAM) ? share.rounds : 1
+                    for rounds in Iterators.partition(1:again, 256)
                         push!(started, issue!(descriptors, rt, endpoints[SHARED_STREAM], whole[SHARED_STREAM]; repeat = length(rounds)))
                     end
                 end

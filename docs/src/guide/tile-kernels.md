@@ -148,7 +148,20 @@ wb = NPUArray(IRON.pack_dense(W, b))             # weights and bias, a tile to a
 - [`IRON.attention!`](@ref) computes attention over a cache of keys and values
   with an online softmax: the weights never leave the core, and a text can have
   any number of keys. [`IRON.attention_cache`](@ref) and
-  [`IRON.remember!`](@ref) keep the cache.
+  [`IRON.remember!`](@ref) keep the cache. [`IRON.attention_heads!`](@ref) is
+  the same on a grid of two axes, a head to a core.
+
+## Grids
+
+The four cores of a column of the array compute points that differ along the
+first axis of the grid, and what a load does not take from `bid(1)` they share.
+A grid of one axis is dealt to the columns four neighboring points at a time.
+A grid of two axes has four points along the first, one for each core of a
+column, and the points of the second are dealt to the columns:
+
+```julia
+@npu grid = (4, cld(n, 16)) tiles = (d, 16, 16, 4) IRON.attention_heads!(y, q, cache, x, bo, last)
+```
 
 [`IRON.tile_candidates`](@ref) lists the tile sizes a kernel could take, with
 the memory a core needs for each:

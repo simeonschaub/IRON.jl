@@ -137,6 +137,11 @@ end
         shares = IRON.tile_shares(13)
         @test length(shares) == 4 && last(shares).base == 9 && all(s -> s.rounds == 1, shares)
         @test IRON.grid_reach((3,)) == (4,) && IRON.grid_reach((9,)) == (9,)
+        # With two axes, the cores of a column have the points of the first.
+        shares = IRON.launch_shares((4, 11))
+        @test [(s.base, s.rounds) for s in shares] == [(0, 2), (2, 2), (4, 2), (6, 1), (7, 1), (8, 1), (9, 1), (10, 1)]
+        @test IRON.share_point((4, 11), shares[2], 3, 1) == Dict(IRON.GridAxis(1) => 3, IRON.GridAxis(2) => 4)
+        @test occursin("has 4 points", kernel_error(() -> IRON.launch_shares((3, 5))))
         @test IRON.merged_dims([(4, 64), (2, 16), (16, 1)]) == [(4, 64), (32, 1)]
         @test IRON.merged_dims([(4, 32), (2, 16), (16, 1)]) == [(128, 1)]
     end
@@ -248,6 +253,10 @@ if npu_present()
                     weights = exp.(scores .- maximum(scores; dims = 1))
                     expected[rows, :] .+= Float32.(Vs[rows, :]) * (weights ./ sum(weights; dims = 1))
                 end
+                @test isapprox(Float32.(Array(y)), expected; rtol = 1.0e-2, atol = 3.0e-2)
+                # A grid point a head: the cores of a column have a head each.
+                fill!(y, 0)
+                quiet(() -> @npu tiles = (d, 16, kb, heads) IRON.attention_heads!(y, q, kv, x, bo, last))
                 @test isapprox(Float32.(Array(y)), expected; rtol = 1.0e-2, atol = 3.0e-2)
             end
         end

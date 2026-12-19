@@ -74,7 +74,7 @@ are the closed forms that the transfers are built from.
 ## The code of a core
 
 A core has three streams: its own (`OWN_STREAM`: loads whose index depends on
-the grid point), the one its column shares (`SHARED_STREAM`: the other loads)
+`bid(1)`), the one its column shares (`SHARED_STREAM`: the other loads)
 and its results (`OUT_STREAM`). An object of a stream is as large as the
 largest tile that the design moves on it; a smaller tile is the first elements
 of an object, and the host pads it.
@@ -107,7 +107,9 @@ The fabric is that of the convolution design: for each of the 8 columns, the
 memory tile splits the stream of the cores' own into four, broadcasts the
 shared stream to the four cores, and joins their results. The grid's first
 axis is dealt to the columns four points a round (`tile_shares`): core `r` of
-a column computes point `base + r + 4 t` in round `t`.
+a column computes point `base + r + 4 t` in round `t`. Of a grid of two axes
+the first has four points, the cores of a column, and a round is a point of
+the second (`launch_shares`).
 
 `launch_program` builds the runtime sequence of a launch stage by stage. For
 each column and stream, `stream_parts` turns the access tree into parts of a

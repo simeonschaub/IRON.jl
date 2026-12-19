@@ -121,11 +121,16 @@ end
 
 stream_tile(s::CoreStreams, slot::Int) = Tile{s.eltypes[slot], Tuple{s.chunks[slot]}}
 
-"The stream of a core that the tiles of `access` are on."
+# The stream of a core that the tiles of `access` are on. The cores of a column
+# have the points along the first axis of the grid, so what does not depend on
+# it is the same for them.
 function access_slot(a::TileAccess)
     a.kind === :store && return OUT_STREAM
-    return any(i -> any(v -> v isa GridAxis, keys(i.terms)), a.index) ? OWN_STREAM : SHARED_STREAM
+    return depends_on(a, GridAxis(1)) ? OWN_STREAM : SHARED_STREAM
 end
+
+# Whether the index of `access` depends on `variable`.
+depends_on(a::TileAccess, v::IndexVariable) = any(i -> coefficient(i, v) != 0, a.index)
 
 # --- the plan of a core -------------------------------------------------------------------
 
@@ -500,9 +505,10 @@ planned_core(key::UInt) = @lock CORE_PLANS_LOCK CORE_PLANS[key]
 # --- the program of a core ---------------------------------------------------------------
 
 # The words of a header that every stage has, ahead of its fields: the position
-# of its kernel among those of the design, the rounds of the core, and the
-# index of its grid point in its first round and what it grows by in a round.
-const HEADER_FIXED = 4
+# of its kernel among those of the design, the rounds of the core, and for each
+# of the two axes of a grid the index of the core's grid point in its first
+# round and what it grows by in a round.
+const HEADER_FIXED = 6
 
 """
     header_word(object, i) -> Int32
@@ -567,21 +573,21 @@ end
 end
 
 """
-    kernel_body!(Val(key), bid, words, own, shared, out, pool...)
+    kernel_body!(Val(key), bid1, bid2, words, own, shared, out, pool...)
 
 The code of the tile kernel whose [`CorePlan`](@ref) has `key`, for the grid
-point `bid`, in the program of a core: `words` holds the header of the stage,
+point `(bid1, bid2)`, in the program of a core: `words` holds the header of the stage,
 the handles are those of the core's streams, and `pool` the buffers of the core.
 """
-@intrinsic kernel_body!(key::Val, bid::Int, words::Tile, own::FifoHandle, shared::FifoHandle, out::FifoHandle, pool::Tile...)::Nothing
+@intrinsic kernel_body!(key::Val, bid1::Int, bid2::Int, words::Tile, own::FifoHandle, shared::FifoHandle, out::FifoHandle, pool::Tile...)::Nothing
 
 # One stage of a launch on a core: the rounds of its kernel.
 @inline function run_stage!(key::Val, words::Tile{Int32}, own, shared, out, pool::Vararg{Tile, P}) where {P}
     rounds = Int(words[2])
-    first = Int(words[3])
-    step = Int(words[4])
+    first1, step1 = Int(words[3]), Int(words[4])
+    first2, step2 = Int(words[5]), Int(words[6])
     for round in 0:(rounds - 1)
-        kernel_body!(key, first + round * step, words, own, shared, out, pool...)
+        kernel_body!(key, first1 + round * step1, first2 + round * step2, words, own, shared, out, pool...)
     end
     return nothing
 end
@@ -632,7 +638,7 @@ unval(::Type{Val{X}}) where {X} = X
 # What the `nputile` operations of the kernel being emitted are made from.
 struct TileEmission
     plan::CorePlan
-    bid::IR.Value
+    bids::NTuple{2, IR.Value}
     words::IR.Value
     words_type::Type
     handles::NTuple{3, Any}
@@ -705,15 +711,15 @@ end
 function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(kernel_body!), ops)
     plan = planned_core(unval(value_type(kc, ops[1])))
     handle(o) = value_type(kc, o).instance
-    pool = IR.Value[lookup!(kc, block, o) for o in ops[7:end]]
-    pool_types = Type[value_type(kc, o) for o in ops[7:end]]
+    pool = IR.Value[lookup!(kc, block, o) for o in ops[8:end]]
+    pool_types = Type[value_type(kc, o) for o in ops[8:end]]
     slots = pool_slots(plan.scratch, pool_types)
     scratch = IR.Value[
         emit_view!(kc, block, S, pool[slot], 0) for (S, slot) in zip(plan.scratch, slots)
     ]
     emission = TileEmission(
-        plan, lookup!(kc, block, ops[2]), lookup!(kc, block, ops[3]), value_type(kc, ops[3]),
-        (handle(ops[4]), handle(ops[5]), handle(ops[6])), scratch,
+        plan, (lookup!(kc, block, ops[2]), lookup!(kc, block, ops[3])), lookup!(kc, block, ops[4]), value_type(kc, ops[4]),
+        (handle(ops[5]), handle(ops[6]), handle(ops[7])), scratch,
     )
     ir = plan.kernel.ir
     inner = KernelContext(kc.ctx, ir, kc.fifos)
@@ -758,7 +764,9 @@ function emit_tile_op!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
     acquire(slot) = emit_intrinsic!(kc, block, stream_tile(plan.streams, slot), acquire!, Any[em.handles[slot]])
     release(slot) = emit_intrinsic!(kc, block, Nothing, release!, Any[em.handles[slot]])
     if k == k"nputile.bid"
-        kc.values[RegionIR.result(ir, op)] = em.bid
+        axis = constant_operand(ir, RegionIR.operand(ir, op, :axis))
+        axis in (1, 2) || throw(KernelError("`bid($axis)` at $(kernel_line(ir, op)): a grid has one or two axes"))
+        kc.values[RegionIR.result(ir, op)] = em.bids[axis]
     elseif k == k"nputile.load"
         how = plan.loads[op]
         v = RegionIR.result(ir, op)

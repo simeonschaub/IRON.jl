@@ -41,6 +41,7 @@ BiasedResidual
 normalized
 layernorm!
 attention!
+attention_heads!
 attention_cache
 attention_block
 remember!

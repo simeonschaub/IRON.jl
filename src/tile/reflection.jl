@@ -98,7 +98,7 @@ function tile_report(io::IO, call::TileCall; program::Bool = false)
         padding > 0 && print(io, "; ", padding, " elements of padding to an object of ", streams.chunks[slot])
         println(io)
     end
-    shares = tile_shares(first(call.grid))
+    shares = launch_shares(call.grid)
     println(io, "  the grid is dealt to ", length(shares), " columns of 4 cores, ", join(unique(s.rounds for s in shares), " or "), " rounds each")
     used = core_bytes(streams, design.pool, design.words; design.shared)
     println(

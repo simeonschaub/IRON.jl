@@ -251,6 +251,31 @@ function remember!(cache::AbstractMatrix, position::Integer, key::AbstractVector
     return cache
 end
 
+# One block of keys in the online softmax of one head. `queries` holds a query
+# in each row, `keys` a key in each column and `values` a value in each row;
+# `hidden` is added to the scores of each key. `largest` and `total` are the
+# largest score and the sum of the weights of each query so far, and
+# `weighted` the weighted values so far, divided by that sum.
+@inline function attend_block!(
+        weighted::Tile{Float32, Tuple{TN, DH}}, largest::Tile{Float32}, total::Tile{Float32},
+        queries::Tile{BFloat16, Tuple{TN, DH}}, keys::Tile{BFloat16, Tuple{DH, KB}},
+        values::Tile{BFloat16, Tuple{KB, DH}}, hidden::Tile{BFloat16, Tuple{1, KB}}, sharpness::Float32,
+    ) where {TN, DH, KB}
+    scores = muladd(queries, keys, zeros(Tile{Float32}, TN, KB))
+    scores .= scores .* sharpness .+ Float32.(hidden)
+    # What was summed for a smaller maximum shrinks.
+    now = reduce_rows(max, scores)
+    shrink = exp.(largest .- max.(largest, now))
+    largest .= max.(largest, now)
+    scores .= exp.(scores .- largest)
+    before = total .* shrink
+    total .= before .+ reduce_rows(+, scores)
+    share = inv.(total)
+    weighted .= weighted .* (before .* share)
+    muladd(BFloat16.(scores .* share), values, weighted)
+    return nothing
+end
+
 """
     IRON.attention!(y, q, kv, x, bo, last, tiles)
 
@@ -285,23 +310,43 @@ function attention!(y, q, kv, x, bo, last::Int, tiles)
             largest = subtile(top, (1, h), (tn, 1))
             sum_so_far = subtile(total, (1, h), (tn, 1))
             weighted = subtile(acc, (1, (h - 1) * dh + 1), (tn, dh))
-            scores = muladd(queries, keys, zeros(Tile{Float32}, tn, kb))
-            scores .= scores .* sharpness .+ Float32.(hidden)
-            # The online softmax: what was summed for a smaller maximum shrinks.
-            now = reduce_rows(max, scores)
-            shrink = exp.(largest .- max.(largest, now))
-            largest .= max.(largest, now)
-            scores .= exp.(scores .- largest)
-            # The weighted values are kept divided by the sum of the weights.
-            before = sum_so_far .* shrink
-            sum_so_far .= before .+ reduce_rows(+, scores)
-            share = inv.(sum_so_far)
-            weighted .= weighted .* (before .* share)
-            muladd(BFloat16.(scores .* share), values, weighted)
+            attend_block!(weighted, largest, sum_so_far, queries, keys, values, hidden, sharpness)
         end
     end
     attended = LinearAlgebra.transpose!(Tile{Float32}(undef, d, tn), acc)
     store(y, (1, j), BFloat16.((attended .+ Float32.(residual)) .+ Float32.(bias)))
+    return nothing
+end
+
+"""
+    IRON.attention_heads!(y, q, kv, x, bo, last, tiles)
+
+[`IRON.attention!`](@ref) with a grid point for every head and `tn` columns
+of the queries: the grid is `(heads, columns / tn)`, and the four cores of a
+column of the array compute the four heads. The kernel for few queries, as a
+token at a time is, where `attention!` would have four cores compute the same.
+`heads` is 4.
+"""
+function attention_heads!(y, q, kv, x, bo, last::Int, tiles)
+    d, tn, kb, heads = tiles
+    dh = d ÷ heads
+    h, j = bid(1), bid(2)
+    queries = LinearAlgebra.transpose!(Tile{BFloat16}(undef, tn, dh), load(q, (h, j), (dh, tn)))
+    bias = load(bo, h, (dh,))
+    residual = load(x, (h, j), (dh, tn))
+    weighted = zeros(Tile{Float32}, tn, dh)
+    largest = fill!(Tile{Float32}(undef, tn), ATTENTION_HIDDEN)
+    total = zeros(Tile{Float32}, tn)
+    sharpness = inv(sqrt(Float32(dh)))
+    for k in 1:cld(last, kb)
+        block = reshape(load(kv, (1, k), (2 * d * kb + kb, 1)), 2 * d * kb + kb)
+        hidden = reshape(subtile(block, (2 * d * kb + 1,), (kb,)), 1, kb)
+        keys = reshape(subtile(block, ((h - 1) * dh * kb + 1,), (dh * kb,)), dh, kb)
+        values = reshape(subtile(block, (d * kb + (h - 1) * kb * dh + 1,), (kb * dh,)), kb, dh)
+        attend_block!(weighted, largest, total, queries, keys, values, hidden, sharpness)
+    end
+    attended = LinearAlgebra.transpose!(Tile{Float32}(undef, dh, tn), weighted)
+    store(y, (h, j), BFloat16.((attended .+ Float32.(residual)) .+ Float32.(bias)))
     return nothing
 end
 
@@ -329,6 +374,7 @@ default_tiles(::typeof(layernorm!), y, x) = (size(x, 1), norm_columns(size(x, 1)
 default_grid(::typeof(layernorm!), y, x, tiles) = (cld(size(x, 2), tiles[][2]),)
 
 default_grid(::typeof(attention!), y, q, kv, x, bo, last, tiles) = (cld(size(q, 2), tiles[][2]),)
+default_grid(::typeof(attention_heads!), y, q, kv, x, bo, last, tiles) = (tiles[][4], cld(size(q, 2), tiles[][2]))
 
 # --- the tile sizes a library kernel can take -----------------------------------------------
 
