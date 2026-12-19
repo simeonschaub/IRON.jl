@@ -262,6 +262,18 @@ to their MLIR function types; `generate_mlir` declares them in the device. It is
 """
 const EXTERNAL_FUNCTIONS = Base.ScopedValues.ScopedValue{Union{Nothing, Dict{String, String}}}(nothing)
 
+"""
+    VIEW_BASES
+
+While the core of a design is compiled, the views of tiles that its code has
+made (see `tile_view`): for the MLIR value of each, the buffer it is a view of
+and the offset of its first element in that buffer, an `Int` or an MLIR value.
+A `memref.reinterpret_cast` places its result from the start of a buffer, not
+from the start of the memref it is given, so a view of a view is made from the
+buffer. It is `nothing` while a kernel is compiled outside a design.
+"""
+const VIEW_BASES = Base.ScopedValues.ScopedValue{Union{Nothing, Dict{IR.Value, Tuple{IR.Value, Any}}}}(nothing)
+
 # What a call of such a function is emitted as. It is a `func.call`, but the
 # verifier here cannot resolve the callee of one: the device that declares it is an
 # operation this context does not know, so not a symbol table to it. The module's
@@ -686,6 +698,8 @@ end
 
 function emit_op!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
     k = RegionIR.kind(kc.ir, op)
+    # The code of a tile kernel leaves out what the host computes for it.
+    tile_skipped(kc, op) && return nothing
     if k == k"scf.for"
         emit_for!(kc, block, op)
     elseif k == k"scf.while"
@@ -701,6 +715,8 @@ function emit_op!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
         # The caller owns tile memory for the duration of the kernel.
     elseif k == k"julia.code_coverage_effect"
         # Inserted when Julia runs with code coverage; a core does not count lines.
+    elseif is_tile_kind(k)
+        emit_tile_op!(kc, block, op)
     elseif k == k"julia.new"
         throw(
             KernelError(
@@ -712,6 +728,7 @@ function emit_op!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
         # Even an operation with no results can have effects, such as an undefined-variable check.
         throw(KernelError("no lowering for $k"))
     end
+    emit_tile_releases!(kc, block, op)
     return nothing
 end
 

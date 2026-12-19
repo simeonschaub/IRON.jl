@@ -129,6 +129,9 @@ include("fuse/record.jl")
 include("tile/language.jl")
 include("tile/dialect.jl")
 include("tile/analysis.jl")
+include("tile/lower.jl")
+include("tile/design.jl")
+include("tile/launch.jl")
 
 function __init__()
     # Kinds are registered in the running session: RegionIR does not keep what a
@@ -161,6 +164,7 @@ public KernelError, FifoHandle, vreduce_add, vfma, reduce_lanes, on_host, run_co
 public inverse_sqrt, logistic
 public MicrofloatFormat, microfloat_format, mlir_eltype
 public precompile_classes, SHAPE_GENERIC, empty_plans!
+export @npu, @tile
 public Constant, TileArray, bid, num_blocks, num_tiles, load, store, eachtile, subtile
 
 end # module
