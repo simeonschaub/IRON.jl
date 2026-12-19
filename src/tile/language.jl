@@ -1,0 +1,408 @@
+# Tile kernels: what a kernel is written with.
+#
+# A tile kernel is a Julia function that computes one point of a grid on one
+# core. It loads tiles of constant shape from arrays in host memory, computes
+# with them, and stores tiles. The names and their meanings are those of
+# cuTile.jl wherever the NPU has the same thing:
+#
+#     bid(axis)                     the grid point's index along `axis`, from 1
+#     num_blocks(axis)              the extent of the grid along `axis`
+#     num_tiles(A, axis, shape)     cld(size(A, axis), shape[axis])
+#     load(A, index, shape)         the tile of `shape` at tile index `index`
+#     store(A, index, tile)         the same for a store
+#     eachtile(A, shape; step)      tiles whose origins are `step` elements apart
+#     Constant(x)                   an argument whose value is part of the kernel's type
+#
+# A tile on a core is a [`Tile`](@ref), so `Vec` code applies to it as in any
+# core program. The calls that say what moves between the host and a core stay
+# calls through inference (they are intrinsics) and become operations of the
+# `nputile` dialect (see `dialect.jl`).
+
+"""
+    TileArray{T,N}
+
+What a tile kernel has of an array of `N` dimensions of `T` in host memory. A
+core cannot address host memory, so nothing but [`load`](@ref), [`store`](@ref),
+[`eachtile`](@ref), `size` and [`num_tiles`](@ref) applies to it.
+"""
+struct TileArray{T, N}
+    # Not a singleton, so that inference keeps two arrays of a kernel apart.
+    slot::Int
+end
+
+Base.eltype(::Type{<:TileArray{T}}) where {T} = T
+Base.eltype(a::TileArray) = eltype(typeof(a))
+Base.ndims(::Type{<:TileArray{T, N}}) where {T, N} = N
+Base.ndims(a::TileArray) = ndims(typeof(a))
+
+"""
+    Constant(x)
+
+An argument of a tile kernel whose value is part of the kernel's type: the
+kernel is compiled for it, and the value is a constant in its code. Tile shapes
+have to be constants, so a kernel that takes them as arguments is launched with
+`Constant((64, 16))`. The name is cuTile.jl's.
+"""
+struct Constant{T, V} end
+Constant(x) = Constant{Core.Typeof(x), x}()
+Base.getindex(::Constant{T, V}) where {T, V} = V
+
+# `eachtile`'s result: tiles of `Shape` whose origins are `Step` elements apart.
+struct TiledView{A, Shape, Step}
+    parent::A
+end
+
+# --- what stays a call through inference ---------------------------------------------
+
+@intrinsic block_id(axis::Int)::Int
+@intrinsic block_count(axis::Int)::Int
+@intrinsic array_size(a::TileArray, axis::Int)::Int
+@intrinsic load_tile(a::TileArray{T}, ::Val{Shape}, ::Val{Step}, index::Int...)::Tile{T, Tuple{Shape...}} where {T, Shape, Step}
+@intrinsic store_tile(a::TileArray, tile::Tile, ::Val{Step}, index::Int...)::Nothing where {Step}
+@intrinsic new_tile(::Type{R})::R where {R <: Tile}
+
+"""
+    tile_view(T, tile, offset) -> T
+
+The elements of `tile` from element `offset` (0-based, in storage order) on as a
+tile of type `T`, without a copy: a tile of another shape over the same memory,
+or a part of a tile. The elements of `T` have the type of those of `tile`, and
+the view has to lie within it. `offset` may be known at run time only.
+"""
+@intrinsic tile_view(::Type{R}, tile::Tile, offset::Int)::R where {R <: Tile}
+
+# --- the language ------------------------------------------------------------------------
+
+"""
+    bid(axis) -> Int
+
+The index of the grid point a tile kernel computes along `axis` of the grid,
+from 1.
+"""
+@inline bid(axis::Integer) = block_id(Int(axis))
+
+"""
+    num_blocks(axis) -> Int
+
+The extent of the grid of a launch along `axis`. It is known when a launch
+starts: it may be a loop bound, or anything computed from one.
+"""
+@inline num_blocks(axis::Integer) = block_count(Int(axis))
+
+@inline Base.size(a::TileArray, axis::Integer) = array_size(a, Int(axis))
+@inline Base.size(a::TileArray{T, N}) where {T, N} = ntuple(d -> array_size(a, d), Val(N))
+
+"""
+    num_tiles(A, axis, shape) -> Int
+
+The tiles of `shape` along `axis` of `A`: `cld(size(A, axis), shape[axis])`.
+"""
+@inline num_tiles(a::TileArray, axis::Integer, shape::Tuple) = cld(size(a, axis), shape[axis])
+
+@inline tile_index(index::Integer) = (Int(index),)
+@inline tile_index(index::Tuple) = map(Int, index)
+
+"""
+    load(A, index, shape) -> Tile
+    load(eachtile(A, shape; step), index) -> Tile
+
+The tile of `shape` at tile index `index` of `A`: the elements
+`(index[d] - 1) * shape[d] + 1 : index[d] * shape[d]` along every dimension `d`.
+`shape` is a constant of the kernel. `index` is an integer or a tuple of them,
+each a sum of constant multiples of [`bid`](@ref)s, of the counters of the `for`
+loops around the load, and of numbers that are known when the launch starts.
+
+The tile is the core's until the kernel returns; a kernel may change it.
+"""
+@inline function load(a::TileArray{T, N}, index, shape::NTuple{N, Integer}) where {T, N}
+    dims = map(Int, shape)
+    return load_tile(a, Val(dims), Val(dims), tile_index(index)...)
+end
+@inline load(v::TiledView{A, Shape, Step}, index) where {A, Shape, Step} =
+    load_tile(v.parent, Val(Shape), Val(Step), tile_index(index)...)
+
+"""
+    store(A, index, tile)
+    store(eachtile(A, shape; step), index, tile)
+
+Store `tile` at tile index `index` of `A`, as [`load`](@ref) reads one. The
+index of a store depends on every axis of the grid that has more than one point,
+so that no two cores write the same elements.
+"""
+@inline store(a::TileArray, index, tile::Tile) = store_tile(a, tile, Val(size(typeof(tile))), tile_index(index)...)
+@inline store(v::TiledView{A, Shape, Step}, index, tile::Tile) where {A, Shape, Step} =
+    store_tile(v.parent, tile, Val(Step), tile_index(index)...)
+
+"""
+    eachtile(A, shape; step = shape)
+
+`A` as tiles of `shape` whose origins are `step` elements apart, for
+[`load`](@ref) and [`store`](@ref). With a `step` smaller than `shape`
+neighboring tiles overlap, and with a `step` of 1 along a dimension a tile can
+be placed at any element of it. The name and the keyword are cuTile.jl's.
+"""
+@inline eachtile(a::TileArray{T, N}, shape::NTuple{N, Integer}; step::NTuple{N, Integer} = shape) where {T, N} =
+    TiledView{typeof(a), map(Int, shape), map(Int, step)}(a)
+
+# --- tiles as values --------------------------------------------------------------------
+
+Base.size(t::Tile) = size(typeof(t))
+Base.size(t::Tile, d::Integer) = size(typeof(t))[d]
+Base.length(t::Tile) = length(typeof(t))
+Base.eltype(t::Tile) = eltype(typeof(t))
+Base.ndims(t::Tile) = ndims(typeof(t))
+
+# The lanes of the vectors that the functions of whole tiles here compute with.
+const TILE_LANES = 16
+
+# The elements a vector access of a tile of `T` moves when a tile is copied or filled.
+copy_lanes(::Type{T}) where {T} = 64 ÷ sizeof(T)
+
+"""
+    Tile{T}(undef, dims...) -> Tile{T, Tuple{dims...}}
+
+A tile of the core's own in a tile kernel, of constant `dims`, with whatever its
+memory holds. A tile that a kernel fills and then [`store`](@ref)s is written
+where the store sends it from, without a copy.
+"""
+@inline Tile{T}(::UndefInitializer, dims::Integer...) where {T} = new_tile(Tile{T, Tuple{map(Int, dims)...}})
+
+# fill!(tile, x) -> tile
+#
+# Set every element of `tile` to `x`, a vector at a time.
+@inline function Base.fill!(t::Tile{T}, x) where {T}
+    L = copy_lanes(T)
+    n = length(t)
+    flat = tile_view(Tile{T, Tuple{n}}, t, 0)
+    if n % L == 0
+        v = vbroadcast(Vec{L, T}, convert(T, x))
+        for i in 1:L:n
+            vstore!(v, flat, i)
+        end
+    else
+        for i in 1:n
+            flat[i] = convert(T, x)
+        end
+    end
+    return t
+end
+
+# zeros(Tile{T}, dims...) -> Tile{T, Tuple{dims...}}
+#
+# A tile of zeros of the core's own in a tile kernel: what a sum of products
+# starts from.
+@inline Base.zeros(::Type{Tile{T}}, dims::Integer...) where {T} = fill!(Tile{T}(undef, dims...), zero(T))
+
+# copyto!(dest::Tile, src::Tile) -> dest
+#
+# Copy the elements of `src` to `dest`, a tile of as many elements of the same
+# type, a vector at a time.
+@inline function Base.copyto!(dest::Tile{T}, src::Tile{T}) where {T}
+    n = length(dest)
+    length(src) == n || throw(KernelError("`copyto!` of a tile of $(length(src)) elements to one of $n"))
+    copy_elements!(tile_view(Tile{T, Tuple{n}}, dest, 0), 0, tile_view(Tile{T, Tuple{n}}, src, 0), 0, n)
+    return dest
+end
+
+# Copy `n` elements, a constant, from element `from` of `src` on to element `to`
+# of `dest` on, both 0-based: vectors where both start at a multiple of a vector.
+@inline function copy_elements!(dest::Tile{T, Tuple{D}}, to::Int, src::Tile{T, Tuple{S}}, from::Int, n::Int) where {T, D, S}
+    L = copy_lanes(T)
+    if n % L == 0 && to % L == 0 && from % L == 0
+        for i in 1:L:n
+            vstore!(vload(Vec{L, T}, src, from + i), dest, to + i)
+        end
+    else
+        for i in 1:n
+            dest[to + i] = src[from + i]
+        end
+    end
+    return nothing
+end
+
+"""
+    subtile(tile, origin, shape) -> Tile
+
+The elements of `tile` from `origin` (a tuple of indices from 1) on as a tile of
+the constant `shape`, without a copy: whole leading dimensions of `tile`, so that
+the part is contiguous, as columns of a matrix are. `origin` may be computed at
+run time.
+
+    subtile(w, (1, k), (64, 16))      # columns k:k+15 of a tile of 64 rows
+"""
+@inline function subtile(t::Tile{T, D}, origin::NTuple{N, Integer}, shape::NTuple{N, Integer}) where {T, D, N}
+    dims = size(t)
+    length(dims) == N || throw(KernelError("`subtile` of a tile of $(length(dims)) dimensions takes as many indices, not $N"))
+    partial = findlast(d -> shape[d] != dims[d], 1:N)
+    whole = partial === nothing ? N : partial - 1
+    all(d -> shape[d] == dims[d], 1:whole) || throw(KernelError("`subtile` takes whole leading dimensions of a tile"))
+    all(d -> shape[d] == 1, (whole + 2):N) || throw(
+        KernelError("a part of $(shape) of a tile of $(dims) is not contiguous: `subtile` takes whole leading dimensions")
+    )
+    return tile_view(Tile{T, Tuple{map(Int, shape)...}}, t, element_offset(origin, dims, 1))
+end
+
+# The element, from 0, that the indices `origin` name in a tile of `dims`
+# whose first dimension steps by `stride` elements.
+@inline element_offset(::Tuple{}, ::Tuple{}, stride::Int) = 0
+@inline element_offset(origin::Tuple, dims::Tuple, stride::Int) =
+    (Int(first(origin)) - 1) * stride + element_offset(Base.tail(origin), Base.tail(dims), stride * first(dims))
+
+# reshape(tile, dims...) -> Tile
+#
+# The elements of `tile` as a tile of the constant size `dims`, without a copy.
+@inline function Base.reshape(t::Tile{T}, dims::Vararg{Int, N}) where {T, N}
+    prod(dims) == length(t) ||
+        throw(KernelError("a tile of $(size(t)) has $(length(t)) elements, and one of $dims has $(prod(dims))"))
+    return tile_view(Tile{T, Tuple{dims...}}, t, 0)
+end
+
+# muladd(a::Tile, b::Tile, c::Tile) -> c
+#
+# `a * b + c` for tiles that are matrices, computed into `c`, which is returned:
+# the core's multiply-accumulate. `a` and `b` are of `BFloat16`, `M x K` and
+# `K x N`, and `c` is `M x N` of `Float32`, with `M` a multiple of 16.
+@inline function Base.muladd(
+        a::Tile{BFloat16, Tuple{M, K}}, b::Tile{BFloat16, Tuple{K, N}}, c::Tile{Float32, Tuple{M, N}},
+    ) where {M, K, N}
+    mac_columns!(
+        tile_view(Tile{BFloat16, Tuple{M, K, 1}}, a, 0), tile_view(Tile{BFloat16, Tuple{K, N, 1}}, b, 0),
+        tile_view(Tile{Float32, Tuple{M, N, 1}}, c, 0), Val(M), Val(1),
+    )
+    return c
+end
+
+# --- broadcasting -----------------------------------------------------------------------
+#
+# A dotted expression over tiles is one loop over the vectors of the result: the
+# functions are applied to `Vec`s of 16 lanes, as under `@fuse`. An operand is a
+# tile of the result's shape, a tile of one column (a value per row, as a bias
+# is), a tile of one row (a value per column, as a reduction over columns is),
+# or a number.
+
+struct TileStyle <: Base.Broadcast.BroadcastStyle end
+Base.Broadcast.BroadcastStyle(::Type{<:Tile}) = TileStyle()
+Base.Broadcast.BroadcastStyle(s::TileStyle, ::Base.Broadcast.DefaultArrayStyle{0}) = s
+Base.Broadcast.BroadcastStyle(s::TileStyle, ::TileStyle) = s
+Base.Broadcast.broadcastable(t::Tile) = t
+Base.axes(t::Tile) = map(Base.OneTo, size(t))
+
+# `T.(x)` converts the elements, which for a vector is `convert_elements`.
+struct ConvertTo{T} end
+@inline (::ConvertTo{T})(x::Vec) where {T} = convert_elements(T, x)
+@inline (::ConvertTo{T})(x::Number) where {T} = convert(T, x)
+@inline Base.Broadcast.broadcasted(::TileStyle, ::Type{T}, x) where {T} =
+    Base.Broadcast.Broadcasted{TileStyle}(ConvertTo{T}(), (x,))
+
+# The shape of a dimensionless or one-dimensional tile as a matrix.
+matrix_shape(::Type{<:Tile{T, Tuple{M}}}) where {T, M} = (M, 1)
+matrix_shape(::Type{<:Tile{T, Tuple{M, N}}}) where {T, M, N} = (M, N)
+matrix_shape(@nospecialize(T::Type{<:Tile})) =
+    throw(KernelError("a broadcast over tiles takes vectors and matrices, not a tile of $(size(T))"))
+
+# The shape of the result of a broadcast over arguments of these types, as a matrix.
+function broadcast_matrix(types)
+    shapes = Tuple{Int, Int}[matrix_shape(T) for T in types if T <: Tile]
+    isempty(shapes) && throw(KernelError("a broadcast over tiles has a tile among its arguments"))
+    M, N = maximum(first, shapes), maximum(last, shapes)
+    for (m, n) in shapes
+        ((m == M || m == 1) && (n == N || n == 1)) ||
+            throw(KernelError("tiles of $(join(shapes, ", ")) do not broadcast to one shape"))
+    end
+    return M, N
+end
+
+# The element type of an argument of a broadcast.
+lane_type(::Type{<:Tile{T}}) where {T} = T
+lane_type(::Type{T}) where {T <: Number} = T
+lane_type(@nospecialize(T)) = throw(KernelError("a broadcast over tiles takes tiles and numbers, not a $T"))
+
+# The vector of 16 lanes that argument `x` of a broadcast to `M x N` has for the
+# rows from `i` on of column `j`.
+@inline function lanes_at(x::Tile{T, Tuple{M, N}}, ::Val{M}, i::Int, j::Int) where {T, M, N}
+    return N == 1 ? vload(Vec{TILE_LANES, T}, x, i, 1) : vload(Vec{TILE_LANES, T}, x, i, j)
+end
+@inline lanes_at(x::Tile{T, Tuple{M}}, ::Val{M}, i::Int, j::Int) where {T, M} = vload(Vec{TILE_LANES, T}, x, i)
+@inline lanes_at(x::Tile{T, Tuple{1, N}}, ::Val{M}, i::Int, j::Int) where {T, M, N} = vbroadcast(Vec{TILE_LANES, T}, x[1, j])
+@inline lanes_at(x::Tile{T, Tuple{1}}, ::Val{M}, i::Int, j::Int) where {T, M} = vbroadcast(Vec{TILE_LANES, T}, x[1])
+@inline lanes_at(x::Number, ::Val, i::Int, j::Int) = x
+
+# The shape of the result of a broadcast over these arguments: a vector if every
+# tile among them is one.
+@generated function broadcast_shape(args::Vararg{Any, A}) where {A}
+    M, N = broadcast_matrix(args)
+    vector = all(X -> !(X <: Tile) || ndims(X) == 1, args)
+    return vector ? :(($M,)) : :(($M, $N))
+end
+
+# The element type of the vectors that the function of a broadcast returns.
+lanes_eltype(::Type{Vec{TILE_LANES, T}}) where {T} = T
+lanes_eltype(@nospecialize(V)) = throw(
+    KernelError("the function of a broadcast over tiles has to return a `Vec` of $TILE_LANES lanes for vectors of the elements; it returns a $V")
+)
+
+@inline flat(bc::Base.Broadcast.Broadcasted{TileStyle}) = Base.Broadcast.flatten(bc)
+
+@inline function Base.copy(bc::Base.Broadcast.Broadcasted{TileStyle})
+    f = flat(bc)
+    shape = broadcast_shape(f.args...)
+    V = Base.promote_op(apply_lanes, typeof(f.f), Val{shape[1]}, Int, Int, map(typeof, f.args)...)
+    return copyto!(new_tile(Tile{lanes_eltype(V), Tuple{shape...}}), bc)
+end
+
+# dest .= f.(tiles...)
+#
+# A dotted expression over tiles and numbers, computed into the tile `dest`, 16
+# rows of a column at a time: the functions are applied to [`Vec`](@ref)s, as
+# under [`@fuse`](@ref). Without `dest`, the result is a new tile of the core's.
+# `dest` may be an argument of the expression that has its shape.
+@inline function Base.copyto!(dest::Tile{T}, bc::Base.Broadcast.Broadcasted{TileStyle}) where {T}
+    f = flat(bc)
+    shape = broadcast_shape(f.args...)
+    size(dest) == shape || throw(KernelError("a broadcast that gives a tile of $shape is stored in one of $(size(dest))"))
+    M, N = matrix_shape(typeof(dest))
+    M % TILE_LANES == 0 || throw(
+        KernelError("a broadcast over tiles computes $TILE_LANES rows at a time: the result has $M rows")
+    )
+    out = tile_view(Tile{T, Tuple{M, N}}, dest, 0)
+    for j in 1:N, i in 1:TILE_LANES:M
+        vstore!(apply_lanes(f.f, Val(M), i, j, f.args...), out, i, j)
+    end
+    return dest
+end
+@inline Base.Broadcast.materialize!(dest::Tile, bc::Base.Broadcast.Broadcasted{TileStyle}) = copyto!(dest, bc)
+@inline Base.Broadcast.materialize!(dest::Tile, bc::Base.Broadcast.Broadcasted{<:Any}) =
+    throw(KernelError("a broadcast into a tile has a tile among its arguments"))
+
+@inline apply_lanes(f::F, m::Val, i::Int, j::Int, args::Vararg{Any, A}) where {F, A} =
+    f(map(x -> lanes_at(x, m, i, j), args)...)
+
+# --- reductions over columns ------------------------------------------------------------
+
+# sum(tile; dims = 1), maximum(tile; dims = 1), minimum(tile; dims = 1)
+#
+# The sum, the largest or the smallest of each column of a tile of `Float32` whose
+# rows are a multiple of 16: a tile of one row, which a broadcast takes as a value
+# per column.
+@inline Base.sum(t::Tile{Float32, Tuple{M, N}}; dims::Int) where {M, N} = reduce_columns(+, t, dims)
+@inline Base.maximum(t::Tile{Float32, Tuple{M, N}}; dims::Int) where {M, N} = reduce_columns(max, t, dims)
+@inline Base.minimum(t::Tile{Float32, Tuple{M, N}}; dims::Int) where {M, N} = reduce_columns(min, t, dims)
+
+@inline function reduce_columns(op::F, t::Tile{Float32, Tuple{M, N}}, dims::Int) where {F, M, N}
+    dims == 1 || throw(KernelError("a tile is reduced over its columns, `dims = 1`, not `dims = $dims`"))
+    M % TILE_LANES == 0 || throw(KernelError("a reduction over the columns of a tile takes $TILE_LANES rows at a time: the tile has $M"))
+    out = Tile{Float32}(undef, 1, N)
+    for j in 1:N
+        v = vload(Vec{TILE_LANES, Float32}, t, 1, j)
+        for i in (TILE_LANES + 1):TILE_LANES:M
+            v = op(v, vload(Vec{TILE_LANES, Float32}, t, i, j))
+        end
+        out[1, j] = reduce_all(op, v)
+    end
+    return out
+end
+
+# `op` over the lanes of `v`, as a number.
+@inline reduce_all(::typeof(+), v::Vec) = sum(v)
+@inline reduce_all(::typeof(max), v::Vec) = maximum(v)
+@inline reduce_all(::typeof(min), v::Vec) = -maximum(-v)

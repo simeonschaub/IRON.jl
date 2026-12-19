@@ -1,0 +1,703 @@
+# The index analysis of tile kernels: from the structured code of a kernel to
+# what a design needs to know about its data movement.
+#
+#     tile_kernel(f, argtypes)                      -> TileKernel    once per kernel type
+#     plan_launch(kernel; sizes, grid, integers)    -> LaunchPlan    per launch: integer arithmetic
+#
+# `tile_kernel` infers and structures the kernel as a core program is, converts
+# the tile intrinsics to the `nputile` dialect, and reads off every load and
+# store: the array, the constant shape and step of the tile, and the tile index
+# as an affine expression in the grid point's coordinates, the counters of the
+# loops around it, and values that are known when a launch starts. A core cannot
+# ask for data: the transfers of a launch are fixed before it starts, so
+# anything else is an error, reported with the line of the kernel it is on.
+
+# --- affine expressions ----------------------------------------------------------------
+
+"What the index of a load or store may depend on."
+abstract type IndexVariable end
+
+"`bid(axis)`: the coordinate of the grid point."
+struct GridAxis <: IndexVariable
+    axis::Int
+end
+
+"The counter of loop number `loop` of the kernel, counting its iterations from 0."
+struct LoopCounter <: IndexVariable
+    loop::Int
+end
+
+"A value of the kernel that is known when a launch starts: computed from sizes, the grid and integer arguments."
+struct LaunchValue <: IndexVariable
+    value::RegionIR.Value
+end
+
+Base.show(io::IO, v::GridAxis) = print(io, "bid(", v.axis, ")")
+Base.show(io::IO, v::LoopCounter) = print(io, "t", v.loop)
+Base.show(io::IO, v::LaunchValue) = print(io, "n", v.value.id)
+
+"`constant + sum(coefficient * variable)`."
+struct Affine
+    constant::Int
+    terms::Dict{IndexVariable, Int}
+end
+Affine(c::Integer) = Affine(Int(c), Dict{IndexVariable, Int}())
+Affine(v::IndexVariable) = Affine(0, Dict{IndexVariable, Int}(v => 1))
+
+function Base.:+(a::Affine, b::Affine)
+    terms = copy(a.terms)
+    for (v, c) in b.terms
+        s = get(terms, v, 0) + c
+        s == 0 ? delete!(terms, v) : (terms[v] = s)
+    end
+    return Affine(a.constant + b.constant, terms)
+end
+Base.:*(a::Affine, k::Integer) =
+    k == 0 ? Affine(0) : Affine(a.constant * k, Dict{IndexVariable, Int}(v => c * k for (v, c) in a.terms))
+Base.:-(a::Affine, b::Affine) = a + b * -1
+is_constant(a::Affine) = isempty(a.terms)
+coefficient(a::Affine, v::IndexVariable) = get(a.terms, v, 0)
+
+variable_order(v::GridAxis) = (1, v.axis)
+variable_order(v::LoopCounter) = (2, v.loop)
+variable_order(v::LaunchValue) = (3, Int(v.value.id))
+
+function Base.show(io::IO, a::Affine)
+    parts = String[]
+    for v in sort!(collect(keys(a.terms)); by = variable_order)
+        c = a.terms[v]
+        push!(parts, c == 1 ? string(v) : string(c, "*", v))
+    end
+    (a.constant != 0 || isempty(parts)) && push!(parts, string(a.constant))
+    return print(io, join(parts, " + "))
+end
+
+evaluate_affine(a::Affine, values) = a.constant + sum(c * values[v] for (v, c) in a.terms; init = 0)
+
+# --- what the analysis finds -----------------------------------------------------------
+
+"A counted loop of a kernel."
+struct KernelLoop
+    number::Int
+    op::RegionIR.Op
+    parent::Int                 # the loop around it, or 0
+    line::String
+end
+
+"""
+    TileAccess
+
+One `load` or `store` of a kernel: `arg` is the position of the array among the
+kernel's arguments, `index` the tile index along every dimension, and `loops`
+the numbers of the loops around it, the outermost first.
+"""
+struct TileAccess
+    number::Int
+    kind::Symbol                # :load or :store
+    arg::Int
+    eltype::Type
+    shape::Vector{Int}
+    step::Vector{Int}
+    index::Vector{Affine}
+    loops::Vector{Int}
+    op::RegionIR.Op
+    line::String
+end
+
+tile_bytes(a::TileAccess) = prod(a.shape) * sizeof(a.eltype)
+
+# The loads and stores of a kernel in the order it makes them, as a tree: the
+# accesses of a loop are in a `LoopNode`, and those under a condition that is
+# known when a launch starts in a `BranchNode`.
+struct AccessNode
+    access::Int
+end
+struct LoopNode
+    loop::Int
+    body::Vector{Any}
+end
+struct BranchNode
+    condition::Any              # an operand of the kernel's code
+    yes::Vector{Any}
+    no::Vector{Any}
+end
+
+"""
+    TileKernel
+
+A tile kernel analyzed for the types of its arguments: its structured code with
+the operations of the `nputile` dialect, its loads and stores, and its loops.
+`arrays` and `integers` are the positions of the arguments that are arrays and
+integers known at run time. See [`tile_kernel`](@ref).
+"""
+struct TileKernel
+    f::Any
+    argtypes::Any
+    ir::RegionIR.IR
+    accesses::Vector{TileAccess}
+    loops::Vector{KernelLoop}
+    order::Vector{Any}
+    arrays::Vector{Int}
+    integers::Vector{Int}
+    axes::Int                   # the grid axes the kernel names
+end
+
+# --- reading the code ------------------------------------------------------------------
+
+const LANGUAGE_FILE = joinpath(@__DIR__, "language.jl")
+const ANALYSIS_FILE = @__FILE__
+
+# The line of the kernel that `op` is on: the outermost frame that is not the
+# code of the tile language itself.
+function kernel_line(ir::RegionIR.IR, op::RegionIR.Op)
+    ir.ext isa RegionIR.JuliaInfo || return "an unknown line"
+    frames = RegionIR.source_location(ir, op)
+    own(frame) = string(frame.file) in (LANGUAGE_FILE, ANALYSIS_FILE)
+    for frame in frames
+        (own(frame) || frame.line <= 0) && continue
+        return string(frame.file, ":", frame.line)
+    end
+    return "an unknown line"
+end
+
+mutable struct KernelReader
+    const ir::RegionIR.IR
+    const loops::Vector{KernelLoop}
+    const counter::Dict{RegionIR.Value, Int}                # the counter of a loop -> its number
+    const lower::Dict{Int, Tuple{Affine, Int}}              # loop -> (lower bound, step)
+    const affine::Dict{RegionIR.Value, Any}
+    const known::Dict{RegionIR.Value, Bool}
+    const accesses::Vector{TileAccess}
+    const problems::Vector{String}
+    axes::Int
+end
+
+const ADDITIONS = (Base.add_int, Base.checked_sadd_int, Base.checked_uadd_int)
+const SUBTRACTIONS = (Base.sub_int, Base.checked_ssub_int, Base.checked_usub_int)
+const MULTIPLICATIONS = (Base.mul_int, Base.checked_smul_int, Base.checked_umul_int)
+const WIDENINGS = (Core.sext_int, Core.zext_int, Core.trunc_int, Core.bitcast)
+
+# The functions of numbers that a launch evaluates on the host, besides
+# Julia's intrinsics: the value of a call of one with known arguments is known.
+const HOST_FUNCTIONS = (Core.ifelse, Core.:(===), Base.not_int, Core.getfield, Core.tuple)
+
+"""
+    launch_known(reader, operand) -> Bool
+
+Whether `operand` is known when a launch starts: a constant, an integer argument
+of the kernel, a size, an extent of the grid, or integer arithmetic on those.
+"""
+function launch_known(r::KernelReader, o)
+    o isa RegionIR.Value || return true
+    haskey(r.known, o) && return r.known[o]
+    # A value that depends on itself around a loop is not known.
+    r.known[o] = false
+    return r.known[o] = launch_known_value(r, o)
+end
+
+function launch_known_value(r::KernelReader, v::RegionIR.Value)
+    ir = r.ir
+    constant_operand(ir, v) === nothing || return true
+    T = RegionIR.type(ir, v)
+    d = RegionIR.def(ir, v)
+    if d isa RegionIR.ArgumentOf
+        return d.region == RegionIR.ROOT && T isa Type && T <: Integer
+    end
+    op = d.op
+    k = RegionIR.kind(ir, op)
+    (k == k"nputile.num_blocks" || k == k"nputile.size") && return true
+    (k == k"julia.pi" || k == k"julia.value") && return launch_known(r, RegionIR.operand(ir, op, :value))
+    if k == k"core.if"
+        launch_known(r, RegionIR.operand(ir, op, :cond)) || return false
+        return all(RegionIR.regions(ir, op)) do region
+            launch_known(r, yielded(ir, region)[d.k])
+        end
+    end
+    f = called(ir, op)
+    f === nothing && return false
+    (f isa Core.IntrinsicFunction || f in HOST_FUNCTIONS) || return false
+    return all(o -> launch_known(r, o), RegionIR.operands(ir, op, :args))
+end
+
+yielded(ir::RegionIR.IR, region::RegionIR.Region) = collect(Any, RegionIR.operands(ir, RegionIR.terminator(ir, region)))
+
+# The affine form of an integer operand, or a `String` that says why it has none.
+function affine(r::KernelReader, o)
+    if !(o isa RegionIR.Value)
+        c = constant_operand(r.ir, o)
+        return c isa Integer ? Affine(c) : "a $(typeof(c))"
+    end
+    return get!(() -> affine_value(r, o), r.affine, o)
+end
+
+function affine_value(r::KernelReader, v::RegionIR.Value)
+    ir = r.ir
+    c = constant_operand(ir, v)
+    c isa Integer && return Affine(c)
+    if haskey(r.counter, v)
+        number = r.counter[v]
+        haskey(r.lower, number) || return "the counter of a loop that does not count from a start known at launch in constant steps"
+        lower, step = r.lower[number]
+        return lower + Affine(LoopCounter(number)) * step
+    end
+    T = RegionIR.type(ir, v)
+    (T isa Type && T <: Integer) || return "a $T"
+    launch_known(r, v) && return Affine(LaunchValue(v))
+    d = RegionIR.def(ir, v)
+    d isa RegionIR.ArgumentOf && return "a value carried around a loop"
+    op = d.op
+    k = RegionIR.kind(ir, op)
+    if k == k"nputile.bid"
+        axis = constant_operand(ir, RegionIR.operand(ir, op, :axis))
+        axis isa Int || return "`bid` of an axis that is not a constant"
+        r.axes = max(r.axes, axis)
+        return Affine(GridAxis(axis))
+    elseif k == k"julia.pi" || k == k"julia.value"
+        return affine(r, RegionIR.operand(ir, op, :value))
+    end
+    f = called(ir, op)
+    f === nothing && return "the result of a `$k` (a value that depends on a branch or on data)"
+    args = collect(Any, RegionIR.operands(ir, op, :args))
+    if f in ADDITIONS || f in SUBTRACTIONS
+        a, b = affine(r, args[1]), affine(r, args[2])
+        a isa String && return a
+        b isa String && return b
+        return f in ADDITIONS ? a + b : a - b
+    elseif f in MULTIPLICATIONS
+        a, b = affine(r, args[1]), affine(r, args[2])
+        a isa String && return a
+        b isa String && return b
+        is_constant(a) && return b * a.constant
+        is_constant(b) && return a * b.constant
+        return "a product of two values that both vary, ($a) * ($b)"
+    elseif f === Base.neg_int
+        a = affine(r, args[1])
+        return a isa String ? a : a * -1
+    elseif f in WIDENINGS
+        return affine(r, args[end])
+    end
+    return "the result of `$f`"
+end
+
+function read_access!(r::KernelReader, op::RegionIR.Op, kind::Symbol, nest::Vector{Int})
+    ir = r.ir
+    line = kernel_line(ir, op)
+    array = RegionIR.operand(ir, op, :array)
+    A = RegionIR.type(ir, array)
+    root = root_argument(ir, array)
+    attributes = RegionIR.attributes(ir, op)
+    T = kind === :load ? RegionIR.type(ir, RegionIR.result(ir, op)) : RegionIR.type(ir, RegionIR.operand(ir, op, :tile))
+    shape, step = collect(Int, size(T)), collect(Int, attributes.step)
+    index = Affine[]
+    for (d, o) in enumerate(RegionIR.operands(ir, op, :index))
+        a = affine(r, o)
+        if a isa String
+            push!(
+                r.problems,
+                "the $kind at $line has an index along dimension $d that is not a sum of constant \
+                multiples of `bid`s, loop counters and values known when the launch starts: it is $a. \
+                A core cannot ask for data, so the transfers of a launch are fixed before it starts",
+            )
+            a = Affine(1)
+        end
+        push!(index, a)
+    end
+    number = length(r.accesses) + 1
+    push!(r.accesses, TileAccess(number, kind, root - 2, eltype(A), shape, step, index, copy(nest), op, line))
+    return AccessNode(number)
+end
+
+# Read the operations of `region`, inside the loops `nest`, and return the
+# loads and stores among them as nodes.
+function read_region!(r::KernelReader, region::RegionIR.Region, nest::Vector{Int})
+    ir = r.ir
+    nodes = Any[]
+    for op in RegionIR.ops(ir, region)
+        k = RegionIR.kind(ir, op)
+        if k == k"scf.for"
+            number = length(r.loops) + 1
+            line = kernel_line(ir, op)
+            push!(r.loops, KernelLoop(number, op, isempty(nest) ? 0 : last(nest), line))
+            body = RegionIR.region(ir, op, :body)
+            lower = RegionIR.operand(ir, op, :lower)
+            step = constant_operand(ir, RegionIR.operand(ir, op, :step))
+            counted = launch_known(r, lower) && launch_known(r, RegionIR.operand(ir, op, :upper)) && step isa Integer
+            r.counter[RegionIR.arguments(ir, body)[1]] = number
+            counted && (r.lower[number] = (affine(r, lower)::Affine, Int(step)))
+            inner = read_region!(r, body, [nest; number])
+            isempty(inner) && continue
+            counted || push!(
+                r.problems,
+                "the loop at $line has loads or stores, and its range is not known when the launch \
+                starts: it has to be computed from sizes, the grid and integer arguments",
+            )
+            push!(nodes, LoopNode(number, inner))
+        elseif k == k"core.loop" || k == k"scf.while"
+            inner = Any[]
+            for sub in RegionIR.regions(ir, op)
+                append!(inner, read_region!(r, sub, nest))
+            end
+            isempty(inner) || push!(
+                r.problems,
+                "the loop at $(kernel_line(ir, op)) has loads or stores, and is not a `for` loop over \
+                a range: the number of its iterations is not known when the launch starts",
+            )
+        elseif k == k"core.if"
+            regions = collect(RegionIR.regions(ir, op))
+            yes = read_region!(r, regions[1], nest)
+            no = length(regions) > 1 ? read_region!(r, regions[2], nest) : Any[]
+            (isempty(yes) && isempty(no)) && continue
+            cond = RegionIR.operand(ir, op, :cond)
+            launch_known(r, cond) || push!(
+                r.problems,
+                "the condition at $(kernel_line(ir, op)) has loads or stores under it, and is not \
+                known when the launch starts: the tiles are on their way before a core computes",
+            )
+            push!(nodes, BranchNode(cond, yes, no))
+        elseif k == k"nputile.load"
+            push!(nodes, read_access!(r, op, :load, nest))
+        elseif k == k"nputile.store"
+            push!(nodes, read_access!(r, op, :store, nest))
+        else
+            for sub in RegionIR.regions(ir, op)
+                append!(nodes, read_region!(r, sub, nest))
+            end
+        end
+    end
+    return nodes
+end
+
+# --- the front end ----------------------------------------------------------------------
+
+@inline constant_value(x) = x
+@inline constant_value(::Constant{T, V}) where {T, V} = V
+
+# A kernel as it is inferred: called with the values of its `Constant` arguments,
+# which inference then knows. A method for every number of arguments, so that
+# the arguments of the kernel are those of the code.
+for n in 0:16
+    arguments = [Symbol(:a, i) for i in 1:n]
+    @eval @inline kernel_entry(f::F, $(arguments...)) where {F} = f($((:(constant_value($a)) for a in arguments)...))
+end
+
+"""
+    tile_kernel_ir(f, argtypes) -> RegionIR.IR
+
+The structured code of the tile kernel `f` for arguments of `argtypes` (a
+`Tuple` type: a [`TileArray`](@ref) for an array, `Int` for an integer known at
+run time, a [`Constant`](@ref) or a singleton for what is part of the type),
+with the tile intrinsics as operations of the `nputile` dialect.
+"""
+function tile_kernel_ir(@nospecialize(f), @nospecialize(argtypes))
+    n = length(argtypes.parameters)
+    n <= 16 || throw(KernelError("a tile kernel takes at most 16 arguments; `$f` is given $n"))
+    signature = Tuple{Core.Typeof(f), argtypes.parameters...}
+    results = RegionIR.code_structured(kernel_entry, signature; profile = :single_exit, interp = IRONInterpreter())
+    length(results) == 1 || throw(KernelError("expected one method of `$f` for $argtypes, found $(length(results))"))
+    ir, rettype = only(results)
+    rettype === Union{} && throw(KernelError("the tile kernel `$f` always throws$(throwing_call(ir))"))
+    rettype === Nothing || throw(KernelError("the tile kernel `$f` must return nothing, got $rettype"))
+    RegionIR.exclusive_loops!(ir)
+    RegionIR.dce!(ir)
+    check_region_owners(ir)
+    RegionIR.batch!(ir) do
+        convert_calls!(ir)
+        RegionIR.setlayer!(ir, TileKernelLayer())
+    end
+    problems = String[string(problem, " (", kernel_line(ir, op), ")") for (op, problem) in RegionIR.layer_problems(ir.ext, ir)]
+    isempty(problems) || throw(KernelError(kernel_problems(f, problems)))
+    return ir
+end
+
+kernel_problems(@nospecialize(f), problems) =
+    "the tile kernel `$f` cannot be compiled:\n" * join(("  - " * p for p in unique(problems)), "\n")
+
+"""
+    tile_kernel(f, argtypes) -> TileKernel
+
+Infer and structure the tile kernel `f` for arguments of `argtypes` and read
+off its loads, stores and loops. It depends on the types only: tile shapes are
+constants of the kernel, and the sizes of the arrays and the grid are not known
+here. Everything that keeps the kernel from being compiled is collected and
+thrown as one [`KernelError`](@ref), with the lines of the kernel.
+"""
+function tile_kernel(@nospecialize(f), @nospecialize(argtypes))
+    ir = tile_kernel_ir(f, argtypes)
+    reader = KernelReader(
+        ir, KernelLoop[], Dict{RegionIR.Value, Int}(), Dict{Int, Tuple{Affine, Int}}(),
+        Dict{RegionIR.Value, Any}(), Dict{RegionIR.Value, Bool}(), TileAccess[], String[], 0,
+    )
+    order = read_region!(reader, RegionIR.ROOT, Int[])
+    RegionIR.walk(ir) do op
+        k = RegionIR.kind(ir, op)
+        if k == k"nputile.bid" || k == k"nputile.num_blocks"
+            axis = constant_operand(ir, RegionIR.operand(ir, op, :axis))
+            axis isa Int && (reader.axes = max(reader.axes, axis))
+        end
+    end
+    parameters = argtypes.parameters
+    arrays = Int[i for (i, T) in enumerate(parameters) if T <: TileArray]
+    integers = Int[i for (i, T) in enumerate(parameters) if T <: Integer]
+    for (i, T) in enumerate(parameters)
+        (T <: TileArray || T <: Integer || T <: Constant || isghost(T)) || push!(
+            reader.problems,
+            "argument $i is a $T: a tile kernel takes arrays, integers, and constants, which are \
+            functions, types and what is wrapped in `Constant`",
+        )
+    end
+    any(a -> a.kind === :store, reader.accesses) ||
+        push!(reader.problems, "it stores nothing: a kernel has a `store` for what it computes")
+    isempty(reader.problems) || throw(KernelError(kernel_problems(f, reader.problems)))
+    return TileKernel(f, argtypes, ir, reader.accesses, reader.loops, order, arrays, integers, reader.axes)
+end
+
+# The analyzed kernels of the world age `TILE_KERNELS_WORLD`, by function and
+# argument types.
+const TILE_KERNELS = Dict{Any, TileKernel}()
+const TILE_KERNELS_WORLD = Ref{UInt}(0)
+const TILE_KERNELS_LOCK = ReentrantLock()
+
+"`tile_kernel(f, argtypes)`, kept for the session while no method is defined."
+function cached_tile_kernel(@nospecialize(f), @nospecialize(argtypes))
+    return @lock TILE_KERNELS_LOCK begin
+        world = Base.get_world_counter()
+        if TILE_KERNELS_WORLD[] != world
+            empty!(TILE_KERNELS)
+            TILE_KERNELS_WORLD[] = world
+        end
+        get!(() -> tile_kernel(f, argtypes), TILE_KERNELS, (f, argtypes))
+    end
+end
+
+# --- the integers of a launch ------------------------------------------------------------
+#
+# Loop bounds are integer code on sizes (`cld(size(W, 1), 64)`), known only when
+# a launch starts. They are evaluated by running the kernel's integer operations
+# on numbers: a few calls of Julia's intrinsics.
+
+struct LaunchValues
+    kernel::TileKernel
+    sizes::Dict{Int, Dims}      # kernel argument -> the size of its array
+    grid::Dims
+    integers::Dict{Int, Int}    # kernel argument -> its value
+    memo::Dict{RegionIR.Value, Any}
+end
+
+function launch_value(env::LaunchValues, o)
+    ir = env.kernel.ir
+    o isa RegionIR.Value || return constant_operand(ir, o)
+    return get!(() -> launch_value_of(env, o), env.memo, o)
+end
+
+function launch_value_of(env::LaunchValues, v::RegionIR.Value)
+    ir = env.kernel.ir
+    c = RegionIR.known_constant(ir, v)
+    c === nothing || return something(c)
+    d = RegionIR.def(ir, v)
+    if d isa RegionIR.ArgumentOf
+        return env.integers[d.k - 2]
+    end
+    op = d.op
+    k = RegionIR.kind(ir, op)
+    if k == k"nputile.size"
+        arg = root_argument(ir, RegionIR.operand(ir, op, :array)) - 2
+        return env.sizes[arg][constant_operand(ir, RegionIR.operand(ir, op, :axis))]
+    elseif k == k"nputile.num_blocks"
+        axis = constant_operand(ir, RegionIR.operand(ir, op, :axis))
+        return axis <= length(env.grid) ? env.grid[axis] : 1
+    elseif k == k"julia.pi" || k == k"julia.value"
+        return launch_value(env, RegionIR.operand(ir, op, :value))
+    elseif k == k"core.if"
+        cond = launch_value(env, RegionIR.operand(ir, op, :cond))::Bool
+        regions = collect(RegionIR.regions(ir, op))
+        return launch_value(env, yielded(ir, regions[cond ? 1 : 2])[d.k])
+    end
+    f = called(ir, op)
+    return f(Any[launch_value(env, a) for a in RegionIR.operands(ir, op, :args)]...)
+end
+
+# --- a launch ------------------------------------------------------------------------------
+
+"""
+    TileMapping
+
+One load or store of a launch: `values` are the numbers of the values its index
+has that are known when the launch starts, `trips` the iterations of the loops
+around it, and `padded` the size its array would need to hold every tile whole.
+"""
+struct TileMapping
+    access::TileAccess
+    dims::Dims
+    padded::Dims
+    axes::Vector{Int}           # the grid axes the index depends on
+    shared::Vector{Int}         # the grid axes it does not: one transfer serves the points along them
+    counters::Vector{Int}       # the loops it steps along
+    trips::Vector{Int}          # the iterations of the loops around it, the outermost first
+    values::Dict{IndexVariable, Int}
+end
+
+"""
+    LaunchPlan
+
+What a launch of a [`TileKernel`](@ref) on arrays of given sizes and a grid
+moves: a [`TileMapping`](@ref) for every load and store, and the iterations of
+every loop that has any. See [`plan_launch`](@ref).
+"""
+struct LaunchPlan
+    kernel::TileKernel
+    grid::Dims
+    mappings::Vector{TileMapping}
+    trips::Dict{Int, Int}
+    values::LaunchValues
+end
+
+function loop_trips(env::LaunchValues, loop::KernelLoop)
+    ir = env.kernel.ir
+    lower = launch_value(env, RegionIR.operand(ir, loop.op, :lower))
+    upper = launch_value(env, RegionIR.operand(ir, loop.op, :upper))
+    step = launch_value(env, RegionIR.operand(ir, loop.op, :step))
+    return max(0, cld(upper - lower, step))
+end
+
+# The loops and accesses of `nodes` that a launch runs, with the branches taken.
+function taken!(loops::Set{Int}, accesses::Set{Int}, env::LaunchValues, nodes)
+    for node in nodes
+        if node isa AccessNode
+            push!(accesses, node.access)
+        elseif node isa LoopNode
+            push!(loops, node.loop)
+            taken!(loops, accesses, env, node.body)
+        else
+            taken!(loops, accesses, env, launch_value(env, node.condition)::Bool ? node.yes : node.no)
+        end
+    end
+    return nothing
+end
+
+"""
+    plan_launch(kernel; sizes, grid, integers = (), reach = grid) -> LaunchPlan
+
+What a launch of the analyzed `kernel` moves, on arrays of `sizes` (one for
+every array argument, in order), with the grid `grid` and the values `integers`
+of its integer arguments: for each load and store the grid axes it depends on,
+those it is shared along, and the iterations of the loops around it. A tile
+that starts before its array is an error; one that ends past it makes the
+array's `padded` size larger than it is. `reach` gives the points along every
+grid axis that tiles are moved for, where those are more than the grid has.
+"""
+function plan_launch(kernel::TileKernel; sizes, grid, integers = (), reach = grid)
+    grid, reach = Dims(grid), Dims(reach)
+    name = kernel.f
+    length(sizes) == length(kernel.arrays) ||
+        throw(KernelError("the tile kernel `$name` has $(length(kernel.arrays)) arrays, and $(length(sizes)) sizes are given"))
+    length(integers) == length(kernel.integers) ||
+        throw(KernelError("the tile kernel `$name` has $(length(kernel.integers)) integer arguments, and $(length(integers)) are given"))
+    (!isempty(grid) && all(>=(1), grid)) || throw(KernelError("a grid has at least one point along every axis; got $grid"))
+    kernel.axes <= length(grid) || throw(
+        KernelError("the tile kernel `$name` uses axis $(kernel.axes) of the grid, and the grid $grid has $(length(grid))")
+    )
+    by_arg = Dict{Int, Dims}()
+    for (arg, dims) in zip(kernel.arrays, sizes)
+        N = ndims(kernel.argtypes.parameters[arg])
+        length(dims) == N || throw(KernelError("argument $arg of `$name` is an array of $N dimensions, and its size is given as $dims"))
+        by_arg[arg] = Dims(dims)
+    end
+    env = LaunchValues(
+        kernel, by_arg, grid, Dict{Int, Int}(arg => Int(v) for (arg, v) in zip(kernel.integers, integers)),
+        Dict{RegionIR.Value, Any}(),
+    )
+    loops, accesses = Set{Int}(), Set{Int}()
+    taken!(loops, accesses, env, kernel.order)
+    trips = Dict{Int, Int}(l => loop_trips(env, kernel.loops[l]) for l in loops)
+    mappings = TileMapping[]
+    for a in kernel.accesses
+        (a.number in accesses && all(l -> trips[l] > 0, a.loops)) || continue
+        variables = unique!(collect(IndexVariable, Iterators.flatten(keys(i.terms) for i in a.index)))
+        axes = sort!(Int[v.axis for v in variables if v isa GridAxis])
+        counters = sort!(Int[v.loop for v in variables if v isa LoopCounter])
+        values = Dict{IndexVariable, Int}(v => Int(launch_value(env, v.value)) for v in variables if v isa LaunchValue)
+        dims = by_arg[a.arg]
+        padded = collect(dims)
+        # The corners of the index space reach the extremes of an affine index.
+        lows, highs = copy(values), copy(values)
+        for d in eachindex(a.shape)
+            for v in variables
+                v isa LaunchValue && continue
+                low, high = v isa GridAxis ? (1, reach[v.axis]) : (0, trips[v.loop] - 1)
+                lows[v], highs[v] = coefficient(a.index[d], v) >= 0 ? (low, high) : (high, low)
+            end
+            first = (evaluate_affine(a.index[d], lows) - 1) * a.step[d] + 1
+            last = (evaluate_affine(a.index[d], highs) - 1) * a.step[d] + a.shape[d]
+            first >= 1 || throw(
+                KernelError("the $(a.kind) at $(a.line) starts at element $first along dimension $d of its array")
+            )
+            padded[d] = max(padded[d], last)
+        end
+        shared = Int[axis for axis in eachindex(grid) if !(axis in axes)]
+        push!(mappings, TileMapping(a, dims, Dims(padded), axes, shared, counters, Int[trips[l] for l in a.loops], values))
+    end
+    # Every grid point stores its own tiles, or two cores would write the same elements.
+    for m in mappings
+        m.access.kind === :store || continue
+        missing_axis = findfirst(axis -> grid[axis] > 1 && !(axis in m.axes), eachindex(grid))
+        missing_axis === nothing || throw(
+            KernelError(
+                "the store at $(m.access.line) does not depend on `bid($missing_axis)`, along which the \
+                grid $grid has $(grid[missing_axis]) points: they would all write the same tile"
+            )
+        )
+    end
+    return LaunchPlan(kernel, grid, mappings, trips, env)
+end
+
+"""
+    tile_origin(mapping, values) -> Int
+
+The element of its array, 0-based in storage order of the padded array, at which
+the tile of `mapping` starts for `values` of its grid axes and loop counters.
+"""
+function tile_origin(m::TileMapping, values)
+    a = m.access
+    all_values = merge(m.values, values)
+    origin, stride = 0, 1
+    for d in eachindex(a.shape)
+        origin += (evaluate_affine(a.index[d], all_values) - 1) * a.step[d] * stride
+        stride *= m.padded[d]
+    end
+    return origin
+end
+
+"""
+    tile_stride(mapping, variable) -> Int
+
+How many elements, in storage order of the padded array, the origin of the tile
+of `mapping` moves by when `variable` (a [`GridAxis`](@ref) or a
+[`LoopCounter`](@ref)) grows by one. In closed form from the coefficients.
+"""
+function tile_stride(m::TileMapping, v::IndexVariable)
+    a = m.access
+    moved, stride = 0, 1
+    for d in eachindex(a.shape)
+        moved += coefficient(a.index[d], v) * a.step[d] * stride
+        stride *= m.padded[d]
+    end
+    return moved
+end
+
+function describe_mapping(io::IO, m::TileMapping, name)
+    a = m.access
+    print(io, rpad(string(a.kind), 6), rpad(name, 10), "tile ", join(a.shape, "x"))
+    a.step == a.shape || print(io, " step ", join(a.step, "x"))
+    print(io, " at (", join((string(i) for i in a.index), ", "), ")")
+    print(io, "; depends on ", isempty(m.axes) ? "no grid axis" : join(("bid($x)" for x in m.axes), ", "))
+    isempty(m.shared) || print(io, "; shared along ", join(("axis $x" for x in m.shared), ", "))
+    for (l, n) in zip(a.loops, m.trips)
+        l in m.counters && print(io, "; ", n, " tiles along loop ", l)
+    end
+    for (l, n) in zip(a.loops, m.trips)
+        l in m.counters || print(io, "; the same tile ", n, " times in loop ", l)
+    end
+    isempty(m.values) || print(io, "; with ", join(("$v = $x" for (v, x) in sort!(collect(m.values); by = p -> variable_order(p.first))), ", "))
+    m.padded == m.dims || print(io, "; array padded ", m.dims, " -> ", m.padded)
+    return nothing
+end

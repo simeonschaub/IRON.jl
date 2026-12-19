@@ -1,0 +1,182 @@
+# The `nputile` dialect of RegionIR: what a tile kernel says about a grid point
+# and about the data that moves between the host and its core. A kernel is
+# inferred and structured as any core program is, and the calls of the
+# intrinsics of `language.jl` in it become these operations (`convert_calls!`).
+# The rest of the kernel stays in the `julia` dialect: code for a core.
+#
+#     %5 = nputile.bid 1 :: Int
+#     %9 = nputile.load %3, 1, %5 {shape = (128, 4), step = (128, 4)} :: Tile{BFloat16, Tuple{128, 4}}
+#     %12 = nputile.size %2, 1 :: Int
+#     ...
+#     #4: scf.for 1, %15, 1 {
+#       ^4(%16::Int):
+#         %17 = nputile.load %2, %16, 1 {shape = (16, 128), step = (16, 128)} :: Tile{BFloat16, Tuple{16, 128}}
+#         %18 = nputile.tile :: Tile{Float32, Tuple{16, 4}}
+#         ...
+#         nputile.store %1, %30, %16, %5 {step = (16, 4)}
+#     }
+
+"""
+    register_nputile_dialect!()
+
+Register the kinds of the `nputile` dialect with RegionIR. The module does so
+when it is loaded.
+
+| Kind | Operands | Attributes | Result |
+|---|---|---|---|
+| `nputile.bid` | `axis` | | the grid point's index along `axis`, from 1 |
+| `nputile.num_blocks` | `axis` | | the extent of the grid along `axis` |
+| `nputile.size` | `array`, `axis` | | the size of a host array along `axis` |
+| `nputile.load` | `array`, `index...` | `shape`, `step` | the tile of `shape` whose origin is `(index - 1) * step` |
+| `nputile.store` | `array`, `tile`, `index...` | `step` | |
+| `nputile.tile` | | | a tile of the core's own |
+
+`array` is an argument of the kernel, a [`TileArray`](@ref). The code of a
+core is compiled from these operations and a plan of where each tile is (see
+`lower.jl`); the IR itself is not changed for it.
+"""
+function register_nputile_dialect!()
+    pure = (; removable = true, speculatable = true, repeatable = true, memory = :none)
+    RegionIR.register_kind!(:nputile, :bid; operands = [:axis], results = 1, summary = pure)
+    RegionIR.register_kind!(:nputile, :num_blocks; operands = [:axis], results = 1, summary = pure)
+    RegionIR.register_kind!(:nputile, :size; operands = [:array, :axis], results = 1, summary = pure)
+    # A load takes the next tile of a stream, and a store sends one: they keep
+    # their order, which is the default of a kind.
+    RegionIR.register_kind!(
+        :nputile, :load; operands = [:array, Symbol("index...")], results = 1,
+        attributes = [:shape => Tuple, :step => Tuple],
+    )
+    RegionIR.register_kind!(
+        :nputile, :store; operands = [:array, :tile, Symbol("index...")], attributes = [:step => Tuple],
+    )
+    RegionIR.register_kind!(
+        :nputile, :tile; results = 1,
+        summary = (; removable = true, speculatable = true, repeatable = false, memory = :none),
+    )
+    return nothing
+end
+
+"The layer of an IR that has operations of the `nputile` dialect among Julia's."
+struct TileKernelLayer end
+
+is_call(ir::RegionIR.IR, op::RegionIR.Op) = RegionIR.kind(ir, op) in (k"julia.call", k"julia.invoke")
+
+# The function `op` calls, if it is a call of one that is known.
+function called(ir::RegionIR.IR, op::RegionIR.Op)
+    is_call(ir, op) || return nothing
+    f = RegionIR.callee(ir, op)
+    return f === nothing ? nothing : something(f)
+end
+
+# The value of an operand that is a constant of the kernel, or `nothing`.
+function constant_operand(ir::RegionIR.IR, o)
+    o isa RegionIR.Absent && return nothing
+    c = RegionIR.known_constant(ir, o)
+    return c === nothing ? nothing : something(c)
+end
+
+# The constant that the `Val` operand `o` of the tile intrinsic `op` holds.
+function val_parameter(ir::RegionIR.IR, op::RegionIR.Op, o, what::String)
+    v = constant_operand(ir, o)
+    v isa Val || throw(
+        KernelError(
+            "the $what at $(kernel_line(ir, op)) is not a constant: tile shapes are part of the code of a \
+            core. Compute it from `IRON.Constant` arguments with arithmetic written in the kernel"
+        )
+    )
+    return unval(v)
+end
+
+"""
+    convert_calls!(ir) -> ir
+
+Replace the calls of the tile intrinsics in the structured code of a kernel by
+the operations of the `nputile` dialect.
+"""
+function convert_calls!(ir::RegionIR.IR)
+    RegionIR.walk(ir) do op
+        f = called(ir, op)
+        f === nothing && return
+        args = collect(Any, RegionIR.operands(ir, op, :args))
+        if f === block_id
+            RegionIR.replace!(ir, op, k"nputile.bid", args[1])
+        elseif f === block_count
+            RegionIR.replace!(ir, op, k"nputile.num_blocks", args[1])
+        elseif f === array_size
+            RegionIR.replace!(ir, op, k"nputile.size", args[1], args[2])
+        elseif f === load_tile
+            shape = val_parameter(ir, op, args[2], "shape of the tile that is loaded")
+            step = val_parameter(ir, op, args[3], "step of the tiles that are loaded")
+            RegionIR.replace!(ir, op, k"nputile.load", args[1], args[4:end]...; attributes = (; shape, step))
+        elseif f === store_tile
+            step = val_parameter(ir, op, args[3], "step of the tiles that are stored")
+            RegionIR.replace!(
+                ir, op, k"nputile.store", args[1], args[2], args[4:end]...;
+                types = (), attributes = (; step),
+            )
+        elseif f === new_tile
+            RegionIR.replace!(ir, op, k"nputile.tile")
+        end
+    end
+    return ir
+end
+
+# The kernel argument that operand `o` is, or `nothing`: its position among the
+# arguments of the root, which start with the function itself.
+function root_argument(ir::RegionIR.IR, o)
+    o isa RegionIR.Value || return nothing
+    d = RegionIR.def(ir, o)
+    return (d isa RegionIR.ArgumentOf && d.region == RegionIR.ROOT) ? Int(d.k) : nothing
+end
+
+function tile_problem(ir::RegionIR.IR, op::RegionIR.Op)
+    k = RegionIR.kind(ir, op)
+    type(o) = o isa RegionIR.Value ? RegionIR.type(ir, o) : Core.Typeof(constant_operand(ir, o))
+    if k == k"nputile.bid" || k == k"nputile.num_blocks"
+        axis = constant_operand(ir, RegionIR.operand(ir, op, :axis))
+        (axis isa Int && axis >= 1) || return "the axis of a grid is a constant from 1, not $(something(axis, "a value computed at run time"))"
+    elseif k == k"nputile.size"
+        A = type(RegionIR.operand(ir, op, :array))
+        A <: TileArray || return "`size` is of an array of the kernel, not of a $A"
+        root_argument(ir, RegionIR.operand(ir, op, :array)) === nothing && return "the array of a `size` is an argument of the kernel"
+        axis = constant_operand(ir, RegionIR.operand(ir, op, :axis))
+        (axis isa Int && 1 <= axis <= ndims(A)) || return "the dimension of a `size` of an array of $(ndims(A)) dimensions is a constant from 1 to $(ndims(A))"
+    elseif k == k"nputile.load" || k == k"nputile.store"
+        what = k == k"nputile.load" ? "load" : "store"
+        A = type(RegionIR.operand(ir, op, :array))
+        A <: TileArray || return "a $what is of an array of the kernel, not of a $A"
+        root_argument(ir, RegionIR.operand(ir, op, :array)) === nothing && return "the array of a $what is an argument of the kernel"
+        T = k == k"nputile.load" ? RegionIR.type(ir, RegionIR.result(ir, op)) : type(RegionIR.operand(ir, op, :tile))
+        (T isa DataType && T <: Tile) || return "a $what moves a tile, not a $T"
+        eltype(T) === eltype(A) || return "a $what of an array of $(eltype(A)) moves a tile of $(eltype(A)), not of $(eltype(T))"
+        index = RegionIR.operands(ir, op, :index)
+        (ndims(T) == ndims(A) == length(index)) || return "a $what of an array of $(ndims(A)) dimensions has a tile of as many and as many indices; got a tile of $(size(T)) and $(length(index)) indices"
+        step = RegionIR.attributes(ir, op).step
+        (length(step) == ndims(A) && all(>=(1), step)) || return "the step of a $what has a positive number for every dimension of its array"
+        all(o -> type(o) === Int, index) || return "the indices of a $what are `Int`s"
+    elseif k == k"nputile.tile"
+        T = RegionIR.type(ir, RegionIR.result(ir, op))
+        (T isa DataType && T <: Tile) || return "a tile of a core has constant sizes; got a $T"
+    elseif is_call(ir, op)
+        f = called(ir, op)
+        f in (block_id, block_count, array_size, load_tile, store_tile, new_tile) &&
+            return "a call of `$f` that is not an operation of the `nputile` dialect"
+    end
+    return nothing
+end
+
+function RegionIR.layer_problems(::TileKernelLayer, ir::RegionIR.IR)
+    problems = Pair{RegionIR.Op, String}[]
+    RegionIR.walk(ir) do op
+        problem = tile_problem(ir, op)
+        problem === nothing || push!(problems, op => problem)
+    end
+    return problems
+end
+
+RegionIR.check_clone(::TileKernelLayer, ::TileKernelLayer, dst, src, ops, map) = nothing
+
+"Whether `k` is a kind of the `nputile` dialect."
+is_tile_kind(k::RegionIR.Kind) =
+    k == k"nputile.bid" || k == k"nputile.num_blocks" || k == k"nputile.size" || k == k"nputile.load" ||
+    k == k"nputile.store" || k == k"nputile.tile"
