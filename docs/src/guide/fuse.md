@@ -22,8 +22,11 @@ using NNlib: relu
 The functions are ordinary Julia functions, compiled like any kernel and called
 with 16-lane `Vec`s, so they must be generic (`max(x, zero(x))`, not a method for
 `Real`) and use what the vector unit has or what is built from that: `+`, `-`,
-`max`, `min`, conversion between `Float32` and `BFloat16`, and for `Float32`
-`*`, `/`, `inv` and `exp`. NNlib's `relu` and `softmax` fuse too: IRON has an
+`*` and powers such as `x^2`, `abs`, `sign`, `max`, `min`, `clamp`, comparisons
+with `ifelse`, conversion between `Float32` and `BFloat16`, and for `Float32`
+also `/`, `inv`, `sqrt`, `exp`, `exp2`, `tanh`, `IRON.logistic` and rounding;
+[Functions of numbers on lanes](@ref) lists them with their accuracy. NNlib's
+`relu`, `sigmoid` and `softmax` fuse too: IRON has an
 extension for NNlib, which `using NNlib` loads. Their other operands are numbers and `NPUArray`
 vectors with one element per row of the product, such as a bias. A `BFloat16` or
 `Float32` number in a product of `BFloat16` matrices, and an `Int32` in one of
@@ -270,8 +273,8 @@ fuse into products of `BFloat16` matrices only. Anything else is an error.
 with its mean subtracted, divided by the root of its variance plus a small
 constant. The core that holds the column makes sums over it, of the
 elements and of the squared deviations, and takes the reciprocal root with
-[`IRON.inverse_sqrt`](@ref), six steps of Newton's iteration from an estimate
-with half the exponent, as the vector unit has neither a root nor a division.
+[`IRON.inverse_sqrt`](@ref), the core's instruction for it, one lane after
+another.
 So a product that is stored as `BFloat16` has at most 128 rows. One stored as
 `Float32` can have more: its columns are then normalized in a pass of their
 own, as those of a long `softmax` are.

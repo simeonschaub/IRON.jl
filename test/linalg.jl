@@ -1930,11 +1930,6 @@ end
     @test layernorm(fill(2.0f0, 16, 2)) == zeros(Float32, 16, 2)
     @test layernorm(x; eps = 1.0f0) ≈ (x .- m) ./ sqrt.(mean(abs2.(x .- m); dims = 1) .+ 1.0f0)
     @test IRON.inverse_sqrt(4.0f0) == 0.5f0
-    # The lanes of the cores have no `sqrt`, which `x * inverse_sqrt(x)` is not
-    # at zero.
-    @test !hasmethod(sqrt, Tuple{IRON.Vec{16, Float32}})
-    roots = Broadcast.broadcasted(sqrt, MatMul(host_array(BFloat16, 64, 64), host_array(BFloat16, 64, 256)))
-    @test_throws "`sqrt` cannot be fused" fuse(Broadcast.instantiate(roots))
     @test (@fuse layernorm(x * x')) == layernorm(x * x')
 
     # Over a product of NPUArrays it is a function of the columns that the cores
@@ -1949,17 +1944,15 @@ end
     @test isempty(arguments) && IRON.reduces_columns(fused) && IRON.result_eltype(fused, Float32) === Float32
     @test IRON.column_rows(fused) == 128
 
-    # The square root is a reciprocal one from the bits and Newton steps, as the
-    # vector unit has none: only multiply-accumulates and integer arithmetic.
+    # The reciprocal root is the core's instruction for it, and the root a
+    # product with it: no square root and no division.
     fa, fo = ObjectFifo{Tile{Float32, Tuple{16}}}("a"), ObjectFifo{Tile{Float32, Tuple{32}}}("o")
     rt = Runtime()
     start!(rt, Worker(root_tile!, [consumer(fa), producer(fo)]))
     fill!(rt, producer(fa), 1)
     drain!(rt, consumer(fo), 2)
     mlir = generate_mlir(Program(npu2, rt, [Tile{Float32, Tuple{16}}, Tile{Float32, Tuple{32}}]))
-    @test !occursin("math.sqrt", mlir) && !occursin("math.rsqrt", mlir) && !occursin("arith.divf", mlir)
-    @test !occursin("arith.mulf", replace(mlir, r"[^\n]*vector<16xbf16>[^\n]*" => ""))
-    @test occursin("$(IRON.INVERSE_SQRT_ESTIMATE)", mlir)
+    @test occursin("math.rsqrt", mlir) && !occursin("math.sqrt", mlir) && !occursin("arith.divf", mlir)
 
     # A column of more than 64 rows is normalized in a tile of up to 128, whose
     # code loops over the vectors of the column.

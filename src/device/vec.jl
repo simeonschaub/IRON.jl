@@ -134,6 +134,8 @@ How the vector unit rounds and whether it saturates are settings of the core, an
 a core whose program has a `vsrs` starts by making them these. They hold for
 everything the core rounds: its vector operations with `BFloat16` results round
 halves upwards as well, rather than to the nearest even value as in other cores.
+And a conversion of integer lanes to a narrower type, which elsewhere keeps the
+low bits, saturates in such a core.
 """
 @intrinsic vsrs(::Type{Vec{N, T}}, v::Vec{N, S}, shift::Int32)::Vec{N, T} where {N, T, S}
 
@@ -400,11 +402,16 @@ its low bits, where a shift moves it onto the exponent of `p(f)`.
     y = bf16_muladd(high, e2, y)
     y = bf16_muladd(middle, e1, y)
     y = bf16_muladd(high, e1, y)
+    return exp2_scaled(none, y)
+end
+
+# `2^y` for `y` between the limits of `EXP2_RANGE`, and `none`, a vector of zeros.
+@inline function exp2_scaled(none::Vec{N, Float32}, y::Vec{N, Float32}) where {N}
     rounded = y + 12582912.0f0
     k = Vec{N, Core.BFloat16}(rounded - 12582912.0f0)
     fhigh, flow = bf16_limbs(y - Vec{N, Float32}(k))
     # Horner's rule; the leading coefficient is a `BFloat16`.
-    p = bf16_muladd(fhigh, bf16_constant(x, 0x3c1d), none + 0.0559063815f0)
+    p = bf16_muladd(fhigh, bf16_constant(y, 0x3c1d), none + 0.0559063815f0)
     p = exp_step(p, fhigh, flow, none + 0.240241051f0)
     p = exp_step(p, fhigh, flow, none + 0.693124175f0)
     p = exp_step(p, fhigh, flow, none + 1.0f0)
@@ -487,72 +494,6 @@ const INVERSE_ESTIMATE = 0x7ef2fc00 % Int32
     thigh, tlow = bf16_limbs(bf16_muladd(ehigh, ehigh, e))
     y = bf16_muladd(ylimbs[1], tlow, bf16_muladd(ylimbs[2], thigh, bf16_muladd(ylimbs[1], thigh, y)))
     return vreinterpret(Vec{N, Float32}, vreinterpret(Vec{N, Int32}, y) + sign)
-end
-
-# --- the reciprocal of a square root ---------------------------------------------------
-
-# The exponent of a `Float32` in its bits, and a difference of one in it.
-const EXPONENT_BITS = 0x7f800000 % Int32
-const EXPONENT_UNIT = 0x00800000 % Int32
-
-# The exponent field of `bits` halved and rounded down, in the place of the
-# exponent. `>>` would make the core round halves upwards, as a `vsrs` does: the
-# field is taken apart from its highest bit down instead, each bit that is set
-# (found by limiting a difference to one unit of the exponent) going in one
-# place lower.
-@generated function halved_exponent(bits::Vec{N, Int32}) where {N}
-    steps = map(7:-1:1) do bit
-        below = (Int32(1) << (bit + 23)) - EXPONENT_UNIT
-        quote
-            set = min(max(rest - $below, none), unit)
-            rest -= set << $bit
-            half += set << $(bit - 1)
-        end
-    end
-    body = quote
-        none = zero(bits)
-        unit = Vec{N, Int32}(EXPONENT_UNIT)
-        rest = bits & Vec{N, Int32}(EXPONENT_BITS)
-        half = none
-        $(steps...)
-        return half
-    end
-    return Expr(:block, Expr(:meta, :inline), body.args...)
-end
-
-# The bits that the halved exponent of `x` is subtracted from for an estimate of
-# `1 / sqrt(x)`: 1.4 times a power of two that is between 0.49 and 0.99 of it.
-const INVERSE_SQRT_ESTIMATE = 0x5eb33333 % Int32
-
-# The steps of Newton's iteration from that estimate, each of which about
-# squares the error: 0.51, 0.32, 0.14, 0.03, 1e-3, 2e-6 and then what the
-# products leave.
-const INVERSE_SQRT_STEPS = 6
-
-# The measured bound on the relative error of `inverse_sqrt` of `Float32` lanes.
-const INVERSE_SQRT_ERROR = 2.0e-6
-
-"""
-    inverse_sqrt(x)
-
-`1 / sqrt(x)`. For the `Float32` lanes of a [`Vec`](@ref) it is computed without
-a division or a square root, neither of which the vector unit has: from an
-estimate with half the exponent of `x`, by $(INVERSE_SQRT_STEPS) steps of
-Newton's iteration `y * (1.5 - x / 2 * y^2)`, whose products are made of
-`BFloat16` limbs. The result is within a relative $(INVERSE_SQRT_ERROR) for
-positive `x` between 1e-30 and 1e30; other `x`, zero among them, give an
-unspecified number. So there is no `sqrt` of such lanes: `x * inverse_sqrt(x)`
-is one only for `x` in that range, and not at zero.
-"""
-inverse_sqrt(x::Real) = inv(sqrt(x))
-@inline function inverse_sqrt(x::Vec{N, Float32}) where {N}
-    bits = vreinterpret(Vec{N, Int32}, x)
-    y = vreinterpret(Vec{N, Float32}, Vec{N, Int32}(INVERSE_SQRT_ESTIMATE) - halved_exponent(bits))
-    half = vreinterpret(Vec{N, Float32}, bits - Vec{N, Int32}(EXPONENT_UNIT))
-    for _ in 1:INVERSE_SQRT_STEPS
-        y = y * (1.5f0 - half * y * y)
-    end
-    return y
 end
 
 # --- reductions over lanes -------------------------------------------------------------

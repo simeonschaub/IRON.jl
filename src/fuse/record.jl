@@ -251,8 +251,9 @@ function typed_body(node::BodyCall, operands::MapOperands)
         vectors, here ($(join(types, ", "))), for which it " *
             (T === Union{} ? "has no method or always throws" : "returns a $T") *
             ". Fused functions are generic Julia functions made of what a `Vec` \
-        supports: `+`, `-`, `max`, `min`, conversions between Float32 and BFloat16, \
-        and `*`, `/`, `inv` and `exp` of Float32"
+        supports: `+`, `-`, `*`, powers, `abs`, `max`, `min`, `clamp`, comparisons \
+        with `ifelse`, conversions, and of Float32 also `/`, `inv`, `sqrt`, `exp`, \
+        `tanh` and rounding"
     )
     # A conversion is a call like any other in the body.
     f isa Type && return BodyCall(convert_elements, Any[BodyLiteral(f), args...], T)
