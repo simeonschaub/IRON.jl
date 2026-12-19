@@ -1,0 +1,279 @@
+# Tile kernels: what the analysis derives from a kernel, what it rejects, and,
+# on a machine with an NPU, the library kernels against the host.
+#
+#     julia --project=test test/tile.jl
+
+using IRON
+using IRON: Constant, TileArray, bid, num_tiles, load, store, subtile
+using BFloat16s: BFloat16
+using Random: Xoshiro
+using Test
+
+module TileKernels
+    using IRON
+    using IRON: bid, num_blocks, num_tiles, load, store
+    using BFloat16s: BFloat16
+
+    relu(x) = max(x, zero(x))
+    relu_bias(acc, b) = BFloat16.(relu.(acc .+ Float32.(b)))
+
+    # A dense layer with the weights and the bias as arrays of their own.
+    function dense_columns!(y, W, x, b, f::F, tiles) where {F}
+        tm, tn, K = tiles
+        j = bid(1)
+        xs = load(x, (1, j), (K, tn))
+        for i in 1:num_tiles(W, 1, (tm, K))
+            acc = muladd(load(W, (i, 1), (tm, K)), xs, zeros(Tile{Float32}, tm, tn))
+            store(y, (i, j), f(acc, load(b, i, (tm,))))
+        end
+        return nothing
+    end
+
+    # Each tile of 16 columns doubled, read from `shift` columns further on.
+    function doubled!(y, x, shift::Int, tiles)
+        M, tn = tiles
+        j = bid(1)
+        columns = IRON.eachtile(x, (M, tn); step = (M, 1))
+        store(y, (1, j), BFloat16.(Float32.(load(columns, (1, tn * (j - 1) + 1 + shift))) .* 2.0f0))
+        return nothing
+    end
+
+    function squared_index!(y, x, tiles)
+        M, tn = tiles
+        j = bid(1)
+        store(y, (1, j), load(x, (1, j * j), (M, tn)))
+        return nothing
+    end
+
+    function data_index!(y, x, tiles)
+        M, tn = tiles
+        t = load(x, (1, bid(1)), (M, tn))
+        store(y, (1, Int(t[1, 1])), t)
+        return nothing
+    end
+
+    function mixed_types!(y, x, z, tiles)
+        M, tn = tiles
+        j = bid(1)
+        store(y, (1, j), BFloat16.(Float32.(load(x, (1, j), (M, tn))) .+ load(z, (1, j), (M, tn))))
+        return nothing
+    end
+
+    function shared_store!(y, x, tiles)
+        M, tn = tiles
+        store(y, (1, 1), load(x, (1, bid(1)), (M, tn)))
+        return nothing
+    end
+
+    # Two stages of a program: a layer after a normalization.
+    function two_layers!(h, y, x, wb)
+        @tile IRON.layernorm!(h, x)
+        @tile IRON.dense!(y, wb, h, identity, IRON.Biased(relu))
+        return nothing
+    end
+end
+
+A(n) = TileArray{BFloat16, n}
+kernel_error(f) = try
+    f()
+    ""
+catch e
+    e isa IRON.KernelError || rethrow()
+    sprint(showerror, e)
+end
+
+@testset "tile kernels" begin
+    @testset "derived mappings" begin
+        T = Tuple{A(2), A(2), A(2), A(1), typeof(TileKernels.relu_bias), typeof(Constant((32, 16, 128)))}
+        kernel = IRON.tile_kernel(TileKernels.dense_columns!, T)
+        @test [(a.kind, a.arg, a.shape) for a in kernel.accesses] ==
+            [(:load, 3, [128, 16]), (:load, 2, [32, 128]), (:load, 4, [32]), (:store, 1, [32, 16])]
+        @test all(a -> occursin("tile.jl", a.line), kernel.accesses)
+        plan = IRON.plan_launch(kernel; sizes = [(512, 1024), (512, 128), (128, 1024), (512,)], grid = (64,))
+        @test plan.trips == Dict(1 => 16)
+        x, w, b, y = plan.mappings
+        @test x.axes == [1] && isempty(x.counters) && isempty(x.shared)
+        @test isempty(w.axes) && w.shared == [1] && w.counters == [1]
+        @test isempty(b.axes) && b.counters == [1]
+        @test y.axes == [1] && y.counters == [1]
+        @test IRON.tile_stride(x, IRON.GridAxis(1)) == 128 * 16
+        @test IRON.tile_stride(w, IRON.LoopCounter(1)) == 32
+        @test IRON.tile_stride(y, IRON.GridAxis(1)) == 512 * 16 && IRON.tile_stride(y, IRON.LoopCounter(1)) == 32
+        @test IRON.access_slot.(kernel.accesses) == [IRON.OWN_STREAM, IRON.SHARED_STREAM, IRON.SHARED_STREAM, IRON.OUT_STREAM]
+
+        # Arrays that do not hold whole tiles are padded.
+        padded = IRON.plan_launch(kernel; sizes = [(100, 200), (100, 128), (128, 200), (100,)], grid = (13,))
+        @test [m.padded for m in padded.mappings] == [(128, 208), (128, 128), (128,), (128, 208)]
+
+        # An integer argument is an offset that a launch knows.
+        kernel = IRON.tile_kernel(TileKernels.doubled!, Tuple{A(2), A(2), Int, typeof(Constant((64, 16)))})
+        plan = IRON.plan_launch(kernel; sizes = [(64, 64), (64, 128)], grid = (4,), integers = (40,))
+        @test IRON.tile_origin(plan.mappings[1], Dict(IRON.GridAxis(1) => 2)) == 64 * (16 + 40)
+    end
+
+    @testset "the code of a core" begin
+        T = Tuple{A(2), A(2), A(2), A(1), typeof(TileKernels.relu_bias), typeof(Constant((32, 16, 128)))}
+        kernel = IRON.tile_kernel(TileKernels.dense_columns!, T)
+        streams = IRON.design_streams([kernel])
+        @test streams.eltypes == (BFloat16, BFloat16, BFloat16) && streams.chunks == (128 * 16, 32 * 128, 32 * 16)
+        core = IRON.core_plan(kernel, streams)
+        # The tiles of the operands are used where they arrive, and the result
+        # is computed in the object that is sent.
+        @test all(l -> l.hold == 0, values(core.loads))
+        @test count(s -> s.bound, values(core.stores)) == 1
+        @test core.scratch == Type[Tile{Float32, Tuple{32, 16}}]
+        design = IRON.TileDesign([core])
+        mlir = generate_mlir(IRON.canonical_program(design))
+        @test count("aie.core", mlir) == 32 && occursin("memref.reinterpret_cast", mlir)
+
+        packed = IRON.tile_kernel(IRON.dense_columns!, Tuple{A(2), A(2), A(2), typeof(identity), IRON.Biased{typeof(TileKernels.relu)}, typeof(Constant((32, 16, 128)))})
+        @test only(IRON.design_streams([packed]).chunks[2:2]) == 32 * 128 + 32
+    end
+
+    @testset "the transfers of a launch" begin
+        @test [(s.base, s.rounds) for s in IRON.tile_shares(64)] == [(4 * (c - 1) * 2, 2) for c in 1:8]
+        @test [(s.base, s.rounds) for s in IRON.tile_shares(3)] == [(0, 1)]
+        # The last column's range ends with the grid.
+        shares = IRON.tile_shares(13)
+        @test length(shares) == 4 && last(shares).base == 9 && all(s -> s.rounds == 1, shares)
+        @test IRON.grid_reach((3,)) == (4,) && IRON.grid_reach((9,)) == (9,)
+        @test IRON.merged_dims([(4, 64), (2, 16), (16, 1)]) == [(4, 64), (32, 1)]
+        @test IRON.merged_dims([(4, 32), (2, 16), (16, 1)]) == [(128, 1)]
+    end
+
+    @testset "kernels that are rejected" begin
+        T2 = Tuple{A(2), A(2), typeof(Constant((64, 16)))}
+        message = kernel_error(() -> IRON.tile_kernel(TileKernels.squared_index!, T2))
+        @test occursin("not a sum of constant multiples", message) && occursin("tile.jl:", message)
+        message = kernel_error(() -> IRON.tile_kernel(TileKernels.data_index!, T2))
+        @test occursin("tile.jl:", message)
+        mixed = IRON.tile_kernel(TileKernels.mixed_types!, Tuple{A(2), A(2), TileArray{Float32, 2}, typeof(Constant((64, 16)))})
+        @test occursin("one element type", kernel_error(() -> IRON.design_streams([mixed])))
+        shared = IRON.tile_kernel(TileKernels.shared_store!, T2)
+        @test occursin("does not depend on `bid(1)`", kernel_error(() -> IRON.plan_launch(shared; sizes = [(64, 16), (64, 64)], grid = (4,))))
+
+        # Tiles that a core has no memory for.
+        big = IRON.tile_kernel(IRON.layernorm!, Tuple{A(2), A(2), typeof(Constant((512, 16)))})
+        message = kernel_error(() -> IRON.TileDesign([IRON.core_plan(big, IRON.design_streams([big]))]))
+        @test occursin("a core of this tile design needs", message) && occursin("Use smaller tiles", message)
+
+        @test occursin("`@tile` calls a stage", kernel_error(() -> @tile IRON.layernorm!(1, 2)))
+        @test occursin(
+            "captures values", kernel_error(
+                () -> IRON.kernel_argtype(
+                    let a = 2.0f0
+                        x -> a * x
+                    end
+                )
+            )
+        )
+        @test occursin("is an `NPUArray`", kernel_error(() -> IRON.kernel_argtype(1.5)))
+    end
+
+    @testset "tile sizes" begin
+        y, x = zeros(BFloat16, 128, 64), zeros(BFloat16, 128, 64)
+        @test IRON.default_tiles(IRON.layernorm!, y, x) == (128, 16)
+        @test IRON.default_tiles(IRON.layernorm!, zeros(BFloat16, 512, 4), zeros(BFloat16, 512, 4)) == (512, 4)
+        @test IRON.dense_rows(zeros(BFloat16, 512, 128)) == 32 && IRON.dense_rows(zeros(BFloat16, 64, 16)) == 128
+        W, b = BFloat16.(reshape(1:(48 * 16), 48, 16) .% 7), BFloat16.(1:48)
+        packed = IRON.pack_dense(W, b; rows = 32)
+        @test size(packed) == (32 * 17, 2)
+        @test reshape(packed[1:(32 * 16), 1], 32, 16) == W[1:32, :] && packed[(32 * 16 + 1):end, 1] == b[1:32]
+        @test reshape(packed[1:(32 * 16), 2], 32, 16)[1:16, :] == W[33:48, :] && all(iszero, packed[(32 * 16 + 17):end, 2])
+    end
+end
+
+npu_present() = get(ENV, "IRON_TEST_NPU", "1") != "0" && isdir("/dev/accel") &&
+    any(startswith("accel"), readdir("/dev/accel"))
+
+if npu_present()
+    @testset "tile kernels on the NPU" begin
+        quiet(f) = redirect_stdio(f; stdout = devnull, stderr = devnull)
+        rng = Xoshiro(7)
+        ints(dims...) = BFloat16.(rand(rng, -4:4, dims...))
+        relu = TileKernels.relu
+
+        @testset "a kernel of the user's" begin
+            for (M, K, N) in [(64, 128, 256), (100, 128, 40), (32, 128, 16)]
+                W, X, B = ints(M, K), ints(K, N), ints(M)
+                y, w, x, b = NPUArray{BFloat16}(undef, M, N), NPUArray(W), NPUArray(X), NPUArray(B)
+                quiet(() -> @npu grid = (cld(N, 16),) tiles = (32, 16, K) TileKernels.dense_columns!(y, w, x, b, TileKernels.relu_bias))
+                @test Array(y) == BFloat16.(relu.(Float32.(W) * Float32.(X) .+ Float32.(B)))
+            end
+            # An integer argument moves the tiles that are loaded.
+            X = ints(64, 128)
+            y, x = NPUArray{BFloat16}(undef, 64, 64), NPUArray(X)
+            for shift in (0, 40, 64)
+                quiet(() -> @npu grid = (4,) tiles = (64, 16) TileKernels.doubled!(y, x, shift))
+                @test Array(y) == BFloat16.(2 .* Float32.(X[:, (1:64) .+ shift]))
+            end
+        end
+
+        @testset "dense layers" begin
+            for (M, K, N) in [(512, 128, 1024), (512, 128, 16), (100, 128, 200), (64, 64, 3)]
+                W, X, B = ints(M, K), ints(K, N), ints(M)
+                y, wb, x = NPUArray{BFloat16}(undef, M, N), NPUArray(IRON.pack_dense(W, B)), NPUArray(X)
+                expected = BFloat16.(relu.(Float32.(W) * Float32.(X) .+ Float32.(B)))
+                for kernel in (IRON.dense_columns!, IRON.dense!)
+                    fill!(y, 0)
+                    quiet(() -> @npu kernel(y, wb, x, identity, IRON.Biased(relu)))
+                    @test Array(y) == expected
+                end
+            end
+        end
+
+        @testset "layernorm" begin
+            for (M, N) in [(128, 1024), (128, 5), (512, 100)]
+                X = BFloat16.(randn(rng, Float32, M, N) .* 3 .+ 1)
+                y, x = NPUArray{BFloat16}(undef, M, N), NPUArray(X)
+                quiet(() -> @npu IRON.layernorm!(y, x))
+                @test isapprox(Float32.(Array(y)), layernorm(Float32.(X)); rtol = 1.0e-2, atol = 2.0e-2)
+            end
+        end
+
+        @testset "attention" begin
+            d, heads, kb, context = 128, 4, 16, 128
+            dh = d ÷ heads
+            for (N, last) in [(16, 5), (64, 128), (1, 100)]
+                Q, X, BO = BFloat16.(randn(rng, Float32, d, N)), BFloat16.(randn(rng, Float32, d, N)), BFloat16.(randn(rng, Float32, d))
+                Ks, Vs = BFloat16.(randn(rng, Float32, d, last)), BFloat16.(randn(rng, Float32, d, last))
+                cache = IRON.attention_cache(d, context; kb, heads)
+                foreach(p -> IRON.remember!(cache, p, Ks[:, p], Vs[:, p]; kb, heads), 1:last)
+                y, q, kv, x, bo = NPUArray{BFloat16}(undef, d, N), NPUArray(Q), NPUArray(cache), NPUArray(X), NPUArray(BO)
+                quiet(() -> @npu tiles = (d, 16, kb, heads) IRON.attention!(y, q, kv, x, bo, last))
+                expected = Float32.(X) .+ Float32.(BO)
+                for h in 1:heads
+                    rows = ((h - 1) * dh + 1):(h * dh)
+                    scores = Float32.(Ks[rows, :])' * Float32.(Q[rows, :]) ./ sqrt(Float32(dh))
+                    weights = exp.(scores .- maximum(scores; dims = 1))
+                    expected[rows, :] .+= Float32.(Vs[rows, :]) * (weights ./ sum(weights; dims = 1))
+                end
+                @test isapprox(Float32.(Array(y)), expected; rtol = 1.0e-2, atol = 3.0e-2)
+            end
+        end
+
+        @testset "a program of two stages" begin
+            M, K, N = 64, 128, 48
+            W, X, B = ints(M, K), BFloat16.(randn(rng, Float32, K, N)), ints(M)
+            h, y = NPUArray{BFloat16}(undef, K, N), NPUArray{BFloat16}(undef, M, N)
+            x, wb = NPUArray(X), NPUArray(IRON.pack_dense(W, B))
+            IRON.reset_run_counts!()
+            quiet(() -> @npu TileKernels.two_layers!(h, y, x, wb))
+            @test IRON.run_counts().runs == 1
+            H = Array(h)
+            @test isapprox(Float32.(H), layernorm(Float32.(X)); rtol = 1.0e-2, atol = 2.0e-2)
+            @test Array(y) == BFloat16.(relu.(Float32.(W) * Float32.(H) .+ Float32.(B)))
+        end
+
+        @testset "what a kernel compiles to" begin
+            y, x = NPUArray{BFloat16}(undef, 128, 64), NPUArray(zeros(BFloat16, 128, 64))
+            report = sprint(io -> IRON.tile_report(io, IRON.tile_call(IRON.layernorm!, (y, x)); program = true))
+            @test occursin("load  arg2", report) && occursin("store arg1", report) && occursin("depends on bid(1)", report)
+            @test occursin(r"program memory: \d+ of 16384 bytes", report)
+            candidates = IRON.tile_candidates(IRON.layernorm!, y, x)
+            @test first(candidates).tiles == (128, 16) && first(candidates).fits
+            wide = only(IRON.tile_candidates(IRON.layernorm!, y, x; candidates = [(128, 64)]))
+            @test !wide.fits && occursin("a core needs", wide.problem)
+        end
+    end
+end
