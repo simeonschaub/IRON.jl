@@ -363,17 +363,21 @@ function core_plan(kernel::TileKernel, streams::CoreStreams)
     name = kernel.f
     for a in kernel.accesses
         slot = access_slot(a)
-        a.eltype === streams.eltypes[slot] || throw(
+        T = streams.eltypes[slot]
+        # A core stores a tile of another element type as its bits.
+        cast = a.kind === :store && a.eltype !== T && sizeof(a.eltype) % sizeof(T) == 0 && tile_bytes(a) % 64 == 0
+        (a.eltype === T || cast) || throw(
             KernelError(
                 "the $(a.kind) at $(a.line) moves tiles of $(a.eltype) on the stream $(STREAM_NAMES[slot]) \
-                of a core, which carries $(streams.eltypes[slot]) in this design: the tiles of one stream \
+                of a core, which carries $T in this design: the tiles that are loaded on one stream \
                 have one element type"
             )
         )
-        (prod(a.shape) % streams.chunks[slot] == 0 || prod(a.shape) < streams.chunks[slot]) || throw(
+        bytes, object = tile_bytes(a), streams.chunks[slot] * sizeof(T)
+        (bytes % object == 0 || bytes < object) && (a.eltype === T || bytes <= object) || throw(
             KernelError(
-                "the $(a.kind) at $(a.line) moves tiles of $(prod(a.shape)) elements on a stream whose \
-                objects have $(streams.chunks[slot]): a tile is a whole number of objects, or a part of one"
+                "the $(a.kind) at $(a.line) moves tiles of $bytes bytes on a stream whose objects have \
+                $object: a tile is a whole number of objects, or a part of one"
             )
         )
     end
@@ -488,7 +492,8 @@ function core_plan(kernel::TileKernel, streams::CoreStreams)
         end
     end
     for s in out_stores
-        stores[s] = StorePlan(cld(prod(access_of[s].shape), streams.chunks[OUT_STREAM]), s in bound)
+        object = streams.chunks[OUT_STREAM] * sizeof(streams.eltypes[OUT_STREAM])
+        stores[s] = StorePlan(cld(tile_bytes(access_of[s]), object), s in bound)
     end
     plan = CorePlan(core_plan_key(kernel, streams), kernel, streams, fields, skipped, loads, tiles, stores, releases, scratch)
     @lock CORE_PLANS_LOCK CORE_PLANS[plan.key] = plan
@@ -569,6 +574,20 @@ end
         copy_elements!(acquire!(fifo), 0, flat, q * X, per)
         release!(fifo)
     end
+    return nothing
+end
+
+# Send `src`, a tile of another element type than the objects of `fifo`, as
+# its bits, in one object.
+@inline function send!(fifo::FifoHandle{P, Port, Tile{T, Tuple{X}}}, src::Tile{S}, ::Val{1}) where {T, S, P, Port, X}
+    L = length(src)
+    flat = tile_view(Tile{S, Tuple{L}}, src, 0)
+    from, to = 64 ÷ sizeof(S), 64 ÷ sizeof(T)
+    object = acquire!(fifo)
+    for i in 0:(L ÷ from - 1)
+        vstore!(vreinterpret(Vec{to, T}, vload(Vec{from, S}, flat, i * from + 1)), object, i * to + 1)
+    end
+    release!(fifo)
     return nothing
 end
 

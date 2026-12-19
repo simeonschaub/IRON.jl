@@ -43,22 +43,31 @@ analyzed(call::TileCall) = cached_tile_kernel(call.f, kernel_argtypes(call))
 
 The streams of a core of a design that runs `kernels`: each carries the
 elements of the tiles that the kernels move on it, in objects as large as the
-largest of those tiles.
+largest of those tiles. The stream of results has the narrowest element type
+that is stored.
 """
 function design_streams(kernels::Vector{TileKernel})
-    eltypes, chunks = Vector{Any}(nothing, 3), zeros(Int, 3)
-    for kernel in kernels, a in kernel.accesses
+    eltypes, bytes = Vector{Any}(nothing, 3), zeros(Int, 3)
+    accesses = TileAccess[a for kernel in kernels for a in kernel.accesses]
+    # The loads give a stream its element type; a tile of another that is
+    # stored is sent as its bits (see `core_plan`).
+    for a in accesses
         slot = access_slot(a)
         eltypes[slot] === nothing && (eltypes[slot] = a.eltype)
-        eltypes[slot] === a.eltype || throw(
+        (a.kind === :store || eltypes[slot] === a.eltype) || throw(
             KernelError(
-                "the $(a.kind) at $(a.line) moves tiles of $(a.eltype) on the stream $(STREAM_NAMES[slot]) of \
-                a core, which carries $(eltypes[slot]) for another $(a.kind) of this design: the tiles of one \
-                stream have one element type"
+                "the load at $(a.line) moves tiles of $(a.eltype) on the stream $(STREAM_NAMES[slot]) of \
+                a core, which carries $(eltypes[slot]) for another load of this design: the tiles that are \
+                loaded on one stream have one element type"
             )
         )
-        chunks[slot] = max(chunks[slot], prod(a.shape))
+        bytes[slot] = max(bytes[slot], tile_bytes(a))
     end
+    narrowest = minimum(a -> sizeof(a.eltype), filter(a -> a.kind === :store, accesses); init = typemax(Int))
+    for a in accesses
+        a.kind === :store && sizeof(a.eltype) == narrowest && (eltypes[OUT_STREAM] = a.eltype; break)
+    end
+    chunks = Int[eltypes[slot] === nothing ? 0 : cld(bytes[slot], sizeof(eltypes[slot])) for slot in 1:3]
     # A stream that no kernel uses still carries objects: the header of a stage
     # arrives on a core's own.
     for slot in 1:3
@@ -88,12 +97,12 @@ const TILE_DESIGNS_LOCK = ReentrantLock()
 kernel_identity(kernel::TileKernel) = (kernel.f, kernel.argtypes)
 
 """
-    tile_design(kernels) -> CompiledTileDesign
+    compiled_tile_design(kernels) -> CompiledTileDesign
 
 The design that runs `kernels` (analyzed tile kernels), compiled. A design
 that does not fit a core is an error that names what does not fit.
 """
-function tile_design(kernels::Vector{TileKernel})
+function compiled_tile_design(kernels::Vector{TileKernel})
     key = Tuple(map(kernel_identity, kernels))
     return @lock TILE_DESIGNS_LOCK get!(TILE_DESIGNS, key) do
         streams = design_streams(kernels)
@@ -139,15 +148,6 @@ the design made for their kernels or on `design`, which must have them.
 """
 function launch_tiles(calls::Vector{TileCall}; design::Union{Nothing, CompiledTileDesign} = nothing)
     isempty(calls) && return nothing
-    kernels = TileKernel[analyzed(call) for call in calls]
-    if design === nothing
-        design = tile_design(unique(kernel_identity, kernels))
-    end
-    kinds = map(kernels) do kernel
-        get(design.kinds, kernel_identity(kernel)) do
-            throw(KernelError("the design of this launch was not made for the tile kernel `$(kernel.f)` with these argument types"))
-        end
-    end
     # The arrays of the launch, each a host buffer.
     arrays = NPUArray[]
     for call in calls, a in array_arguments(call)
@@ -156,10 +156,19 @@ function launch_tiles(calls::Vector{TileCall}; design::Union{Nothing, CompiledTi
     length(arrays) < TILE_BUFFERS || throw(
         KernelError(
             "this launch has $(length(arrays)) arrays, and a launch has $(TILE_BUFFERS - 1) host buffers besides \
-            its header: $(join(("`$(c.f)` $(length(array_arguments(c)))" for c in calls), ", ")). Pass the arrays \
-            as views of fewer, or make two launches of it"
+            its header: $(join(("`$(c.f)` $(length(array_arguments(c)))" for c in calls), ", ")). Make two \
+            launches of it"
         )
     )
+    kernels = TileKernel[analyzed(call) for call in calls]
+    if design === nothing
+        design = compiled_tile_design(unique(kernel_identity, kernels))
+    end
+    kinds = map(kernels) do kernel
+        get(design.kinds, kernel_identity(kernel)) do
+            throw(KernelError("the design of this launch was not made for the tile kernel `$(kernel.f)` with these argument types"))
+        end
+    end
     key = (
         kinds, map(c -> c.grid, calls), map(integer_values, calls), map(size, arrays), map(eltype, arrays),
         map(c -> Int[findfirst(b -> b === a, arrays) for a in array_arguments(c)], calls),
@@ -304,21 +313,50 @@ is_kernel_call(f, args::Tuple) = applicable(default_tiles, f, args...) || applic
 Run `f(args...)` as a program: its `@tile` calls are the stages of one launch,
 which runs when `f` returns. What `f` returns is returned.
 """
-function run_program(f, args...)
+function run_program(f, args...; design = nothing)
+    calls, result = program_stages(f, args...)
+    launch_tiles(calls; design)
+    return result
+end
+
+# The stages of the program `f(args...)`, and what it returns.
+function program_stages(f, args...)
     PROGRAM[] === nothing || throw(KernelError("a program is launched with `@npu` from the host, not from another program"))
     calls = TileCall[]
     result = Base.ScopedValues.with(() -> f(args...), PROGRAM => calls)
     isempty(calls) && throw(KernelError("the program `$f` has no stage: it calls no tile kernel with `@tile`"))
-    launch_tiles(calls)
-    return result
+    return calls, result
 end
 
-function npu_call(f, args::Tuple; grid = nothing, tiles = nothing)
+"""
+    IRON.tile_design(programs...) -> design
+
+One design for all of `programs`, each a function without arguments that
+calls its stages with [`@tile`](@ref), as a program that [`@npu`](@ref)
+launches does: the design has the kernels of all of their stages, and
+`@npu design = design program(args...)` launches on it. Without it every
+program has a design of its own, and the NPU is configured anew when a launch
+is of another program than the one before. A design whose kernels do not fit
+the cores together is an error.
+
+    design = IRON.tile_design(() -> first!(net), () -> rest!(net))
+    @npu design = design first!(net)
+"""
+function tile_design(programs...)
+    kernels = TileKernel[]
+    for program in programs
+        calls, _ = program_stages(program)
+        append!(kernels, map(analyzed, calls))
+    end
+    return compiled_tile_design(unique(kernel_identity, kernels))
+end
+
+function npu_call(f, args::Tuple; grid = nothing, tiles = nothing, design = nothing)
     if grid === nothing && tiles === nothing && !is_kernel_call(f, args)
-        return run_program(f, args...)
+        return run_program(f, args...; design)
     end
     PROGRAM[] === nothing || throw(KernelError("a stage of a program is called with `@tile`; `@npu` launches from the host"))
-    launch_tiles(TileCall[tile_call(f, args; grid, tiles)])
+    launch_tiles(TileCall[tile_call(f, args; grid, tiles)]; design)
     return nothing
 end
 
@@ -338,9 +376,10 @@ function launch_expression(name::String, runner, arguments)
     (call isa Expr && call.head === :call && !any(a -> a isa Expr && a.head in (:parameters, :kw), call.args)) ||
         throw(ArgumentError("`$name` takes a call without keyword arguments, got `$call`"))
     options = Expr[]
+    allowed = name == "@npu" ? (:grid, :tiles, :design) : (:grid, :tiles)
     for option in arguments[1:(end - 1)]
-        (option isa Expr && option.head === :(=) && option.args[1] in (:grid, :tiles)) ||
-            throw(ArgumentError("`$name` takes the options `grid = (...)` and `tiles = (...)`, got `$option`"))
+        (option isa Expr && option.head === :(=) && option.args[1] in allowed) ||
+            throw(ArgumentError("`$name` takes the options $(join(("`$o = ...`" for o in allowed), ", ")), got `$option`"))
         push!(options, Expr(:kw, option.args[1], esc(option.args[2])))
     end
     f, args = call.args[1], call.args[2:end]
@@ -349,7 +388,7 @@ end
 
 """
     @npu [grid = (...)] [tiles = (...)] kernel(args...)
-    @npu program(args...)
+    @npu [design = ...] program(args...)
 
 Launch the tile kernel `kernel` on the NPU: once for every point of `grid`,
 on the 32 cores. `args` are `NPUArray`s, integers, functions and
@@ -359,7 +398,8 @@ kernel has a grid and tiles by default.
 The second form runs the function `program` on the host as a program: the tile
 kernels it calls with [`@tile`](@ref) are the stages of one launch, which runs
 when `program` returns. A launch that does not fit the NPU is an error that
-says what does not fit.
+says what does not fit. The launch is on the design of the program's kernels,
+or on `design`, one for several programs (see [`IRON.tile_design`](@ref)).
 
     @npu grid = (cld(size(x, 2), 16),) tiles = (32, 16, 128) my_kernel(y, w, x)
 """

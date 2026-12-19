@@ -346,11 +346,12 @@ function shim_walks(pattern::AccessPattern, ::Type{T}) where {T}
     end
 end
 
-# The padding of an object of `ctx`'s stream that has `elements` of a tile: a
-# part of the header buffer of as many bytes as are missing.
-function filler_part(ctx::StreamContext, elements::Int)
-    T, H = stream_eltype(ctx), ctx.design.streams.eltypes[OWN_STREAM]
-    bytes = (stream_chunk(ctx) - elements) * sizeof(T)
+# The padding of an object of `ctx`'s stream, which holds `X` elements of `T`,
+# that has `elements` of a tile: a part of the header buffer of as many bytes
+# as are missing.
+function filler_part(ctx::StreamContext, ::Type{T}, X::Int, elements::Int) where {T}
+    H = ctx.design.streams.eltypes[OWN_STREAM]
+    bytes = (X - elements) * sizeof(T)
     (bytes % 4 == 0 && elements * sizeof(T) % 4 == 0) || throw(
         KernelError("a tile of $elements elements of $T is not a whole number of 32-bit words")
     )
@@ -372,7 +373,10 @@ tile four at a time, one for each core of the column.
 """
 function access_parts(ctx::StreamContext, m::TileMapping, values::Dict{IndexVariable, Int}, free::Vector{Int})
     a, share, stage = m.access, ctx.share, ctx.stage
-    T, X, len = stream_eltype(ctx), stream_chunk(ctx), prod(a.shape)
+    # An object in elements of the array, which a tile that is stored as its
+    # bits does not share with the stream.
+    T, len = a.eltype, prod(a.shape)
+    X = stream_chunk(ctx) * sizeof(stream_eltype(ctx)) ÷ sizeof(T)
     buffer, base = stage.buffers[a.arg], stage.offsets[a.arg]
     along = tile_stride(m, GridAxis(1))
     outer = Tuple{Int, Int}[]
@@ -473,7 +477,7 @@ function access_parts(ctx::StreamContext, m::TileMapping, values::Dict{IndexVari
             KernelError("the $(a.kind) at $(a.line) moves a tile of $(join(a.shape, " x ")) that a transfer of the host does not walk")
         )
         push!(parts, p)
-        push!(parts, filler_part(ctx, len))
+        push!(parts, filler_part(ctx, T, X, len))
     end
     return parts
 end
@@ -528,6 +532,47 @@ function stream_parts(ctx::StreamContext; round::Union{Nothing, Int} = nothing)
         stream_parts!(parts, ctx, nodes, values)
     end
     return parts
+end
+
+"""
+    ordered_parts(context, stage, share, round) -> Vector{Pair{Int, Vector}}
+
+The parts that the cores of the column of `share` load and store in round
+`round` (from 0) of `stage`, in the order the kernel does: a stream and the
+parts of a transfer on it, for every load and store, with those that follow
+each other on one stream as one transfer of at most `ROUND_PARTS` parts.
+`context` gives the `StreamContext` of a stream.
+"""
+function ordered_parts(context, stage::StageLaunch, share, round::Int)
+    transfers = Pair{Int, Vector{Pair{Int, Any}}}[]
+    ordered_parts!(transfers, context, stage, stage.plan.kernel.order, share_point(stage.plan.grid, share, 1, round))
+    return transfers
+end
+
+function ordered_parts!(transfers, context, stage::StageLaunch, nodes, values::Dict{IndexVariable, Int})
+    kernel = stage.plan.kernel
+    for node in nodes
+        if node isa AccessNode
+            slot = access_slot(kernel.accesses[node.access])
+            ctx = context(slot)
+            parts = access_parts(ctx, mapping_of(ctx, node.access), values, Int[])::Vector
+            if !isempty(transfers) && first(last(transfers)) == slot && length(last(last(transfers))) + length(parts) <= ROUND_PARTS
+                append!(last(last(transfers)), parts)
+            else
+                push!(transfers, slot => Pair{Int, Any}[parts...])
+            end
+        elseif node isa LoopNode
+            for iteration in 0:(stage.plan.trips[node.loop] - 1)
+                inner = copy(values)
+                inner[LoopCounter(node.loop)] = iteration
+                ordered_parts!(transfers, context, stage, node.body, inner)
+            end
+        else
+            taken = launch_value(stage.plan.values, node.condition)::Bool ? node.yes : node.no
+            ordered_parts!(transfers, context, stage, taken, values)
+        end
+    end
+    return transfers
 end
 
 # Whether a column is sent the same tiles on stream `slot` in every round of
@@ -675,23 +720,37 @@ function launch_program(design::TileDesign, stages::Vector{StageLaunch}, lengths
                     # parts at a time: the sequence can wait for those, since
                     # what the cores need on the other streams is started.
                     long = argmax(map(length, parts))
-                    for slot in 1:3
-                        (slot == long || isempty(parts[slot])) && continue
-                        length(parts[slot]) <= ROUND_PARTS || throw(
-                            KernelError(
-                                "a round of the tile kernel `$(stage.plan.kernel.f)` moves $(length(parts[slot])) \
-                                separate runs of data on the stream $(STREAM_NAMES[slot]) of a column and \
-                                $(length(parts[long])) on the stream $(STREAM_NAMES[long]), and a shim tile has \
-                                $SHIM_DESCRIPTORS buffer descriptors. Load tiles that follow each other in \
-                                their array"
-                            )
-                        )
-                        push!(started, issue!(descriptors, rt, endpoints[slot], parts[slot]))
-                    end
-                    for some in whole_objects(parts[long], chunk_bytes(design.streams, long) * (long == SHARED_STREAM ? 1 : TILE_ROWS), eltypes)
-                        piece = issue!(descriptors, rt, endpoints[long], some)
-                        ready!(descriptors, (piece,))
-                        push!(started, piece)
+                    if any(slot -> slot != long && length(parts[slot]) > ROUND_PARTS, 1:3)
+                        # Two streams with many parts: the tiles are moved in
+                        # the order the kernel loads and stores them, so the
+                        # sequence can wait for any of them once it is started.
+                        # The oldest are awaited where the next would leave the
+                        # shim tile fewer than two descriptors.
+                        # The header is the first that the cores take.
+                        waiting = Tuple{Transfer, Int}[]
+                        if t == 0
+                            ready!(descriptors, (head,))
+                            push!(waiting, (head, 1))
+                        end
+                        for (slot, some) in ordered_parts(context, stage, share, t)
+                            while !isempty(waiting) && sum(last, waiting) + length(some) > WHOLE_STAGE_PARTS
+                                retire!(descriptors, rt, first(popfirst!(waiting)))
+                            end
+                            piece = issue!(descriptors, rt, endpoints[slot], some)
+                            ready!(descriptors, (piece,))
+                            push!(started, piece)
+                            push!(waiting, (piece, length(some)))
+                        end
+                    else
+                        for slot in 1:3
+                            (slot == long || isempty(parts[slot])) && continue
+                            push!(started, issue!(descriptors, rt, endpoints[slot], parts[slot]))
+                        end
+                        for some in whole_objects(parts[long], chunk_bytes(design.streams, long) * (long == SHARED_STREAM ? 1 : TILE_ROWS), eltypes)
+                            piece = issue!(descriptors, rt, endpoints[long], some)
+                            ready!(descriptors, (piece,))
+                            push!(started, piece)
+                        end
                     end
                     t == 0 && push!(started, head)
                     ready!(descriptors, started)

@@ -94,8 +94,9 @@ function tile_report(io::IO, call::TileCall; program::Bool = false)
             print(io, held == 0 ? ", used where it arrives" : ", copied to a buffer of the core")
         end
         slot == SHARED_STREAM && print(io, "; sent once to each column of cores")
-        padding = streams.chunks[slot] - prod(a.shape)
-        padding > 0 && print(io, "; ", padding, " elements of padding to an object of ", streams.chunks[slot])
+        object = streams.chunks[slot] * sizeof(streams.eltypes[slot])
+        padding = object - tile_bytes(a)
+        padding > 0 && print(io, "; ", padding, " bytes of padding to an object of ", object)
         println(io)
     end
     shares = launch_shares(call.grid)
@@ -122,7 +123,7 @@ mlir_call(f, args::Tuple; grid = nothing, tiles = nothing) =
 function sequence_call(f, args::Tuple; grid = nothing, tiles = nothing)
     call = tile_call(f, args; grid, tiles)
     kernel = analyzed(call)
-    design = tile_design(TileKernel[kernel])
+    design = compiled_tile_design(TileKernel[kernel])
     arrays = array_arguments(call)
     return generate_sequence(launch_parts(design, TileKernel[kernel], Int[1], TileCall[call], arrays).program)
 end
