@@ -286,3 +286,42 @@ two tiles of A of 128 rows are half of its 64 KiB. Decoding a column at a time
 as it is multiplied would need none, and is what a shared design needs before
 weights in lower precision are worth their bytes in a network that runs launch
 by launch.
+
+## The same network with tile kernels
+
+`examples/transformer_tiles.jl` runs the network with
+[tile kernels](@ref "Tile kernels"), written as loads and stores of tiles on
+a grid rather than found in array expressions. A block is five stages: the queries, keys and
+values as one dense layer of `3 d` rows; the attention, a kernel of the
+example with a grid point for every head, which is sent the cache 16 keys at a
+time and keeps the softmax as they arrive; the output weights with the
+residual; and the two layers of the MLP. The host stores the keys and the
+values of a token in the cache between the first stage and the second, so a
+token is three programs, each one launch:
+
+```julia
+@npu design = design projection!(blocks[1], x, weights[1])
+remember!(caches[1], blocks[1].qkv, n, first)
+@npu design = design block_and_next!(blocks[1], x, caches[1], mask, keys, weights[1], blocks[2], weights[2])
+remember!(caches[2], blocks[2].qkv, n, first)
+@npu design = design block_and_logits!(blocks[2], blocks[1].out, caches[2], mask, keys, weights[2], logits, head)
+```
+
+A token on its own is a tile of one column, and a text is run 16 tokens at a
+time, in tiles of 16 columns. The kernels are compiled for their tiles, five
+for each, and the code of all ten is more than the 16 KiB of a core, so a
+token and a text have a design each ([`IRON.tile_design`](@ref)).
+
+| | launches a token | ms a token | in launches | on the host |
+|:--|--:|--:|--:|--:|
+| `@fuse`, tokens 17 to 64 | 5 | 0.93 to 0.95 | 0.79 | 0.14 |
+| tile kernels, tokens 2 to 16 | 3 | 0.63 | 0.51 | 0.12 |
+| tile kernels, tokens 17 to 64 | 3 | 0.53 | 0.41 | 0.12 |
+| tile kernels, tokens 65 to 128 | 3 | 0.51 | 0.39 | 0.12 |
+
+Over the 16 held-out texts the logits are within 0.117 of the `Float32`
+network's, the most likely character is the same for 99.4 % of the tokens
+and the loss is 1.6422 nats per character, as in `Float32`. A text as a whole
+is slower than under `@fuse`: 128 tokens are 24 launches and 9.0 ms, against
+5 launches and 3.1 ms, since every 16 tokens are three launches of their own.
+

@@ -407,7 +407,7 @@ end
 the text so far: the prompt is run as a whole, and every further character on
 its own. The text is at most `GPT.context` characters.
 """
-function continued(net::Network, vocabulary::Vector{Char}, prompt::String, n::Integer)
+function continued(net, vocabulary::Vector{Char}, prompt::String, n::Integer)
     tokens = encode(vocabulary, prompt)
     length(tokens) + n <= GPT.context || error(
         "a prompt of $(length(tokens)) characters and $n more are over the $(GPT.context) of a text"
@@ -502,7 +502,7 @@ end
 # Over `windows` texts of `GPT.context` tokens of the held-out text, each run as
 # a whole by `net`: how far the logits are from those of the network in
 # `Float32`, how often the most likely character is the same, and the loss.
-function evaluate(name, net::Network, parameters, held_out; windows = 16)
+function evaluate(name, net, parameters, held_out; windows = 16)
     context = GPT.context
     stride = (length(held_out) - context - 1) ÷ windows
     worst, same, loss, reference_loss = 0.0f0, 0, 0.0, 0.0
@@ -529,7 +529,7 @@ end
 # the held-out text: for how many `net` writes the text of the network in
 # `Float32`, and how many characters it writes before the first one that
 # differs, with the gap between the two highest logits where they do.
-function agreement(name, net::Network, parameters, vocabulary, held_out; prompts = 24, n = 96)
+function agreement(name, net, parameters, vocabulary, held_out; prompts = 24, n = 96)
     stride = (length(held_out) - 32) ÷ prompts
     same, before, gap = 0, 0, 0.0f0
     for i in 1:prompts
