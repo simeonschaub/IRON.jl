@@ -66,6 +66,34 @@ module TileKernels
         return nothing
     end
 
+    # Each column less its largest element.
+    function below_largest!(y, x, tiles)
+        M, tn = tiles
+        j = bid(1)
+        t = Float32.(load(x, (1, j), (M, tn)))
+        store(y, (1, j), BFloat16.(t .- maximum(t; dims = 1)))
+        return nothing
+    end
+
+    function below_largest_program!(y, x)
+        @tile grid = (cld(size(x, 2), 16),) tiles = (size(x, 1), 16) below_largest!(y, x)
+        return nothing
+    end
+
+    # A layer with its logits in `Float32`, after a normalization.
+    function logits!(h, y, x, wb)
+        @tile IRON.layernorm!(h, x)
+        @tile IRON.dense!(y, wb, h, IRON.normalized, IRON.BiasedSums(identity))
+        return nothing
+    end
+
+    function many_arrays!(ys, xs)
+        for (y, x) in zip(ys, xs)
+            @tile IRON.layernorm!(y, x)
+        end
+        return nothing
+    end
+
     # Two stages of a program: a layer after a normalization.
     function two_layers!(h, y, x, wb)
         @tile IRON.layernorm!(h, x)
@@ -176,6 +204,20 @@ end
         @test occursin("is an `NPUArray`", kernel_error(() -> IRON.kernel_argtype(1.5)))
     end
 
+    @testset "tiles that are stored as their bits" begin
+        D(Y, f) = Tuple{Y, A(2), A(2), typeof(IRON.normalized), f, typeof(Constant((16, 16, 128)))}
+        rounded = IRON.tile_kernel(IRON.dense!, D(A(2), IRON.Biased{typeof(identity)}))
+        sums = IRON.tile_kernel(IRON.dense!, D(TileArray{Float32, 2}, IRON.BiasedSums{typeof(identity)}))
+        @test last(sums.accesses).eltype === Float32
+        @test IRON.design_streams([sums]).eltypes[IRON.OUT_STREAM] === Float32
+        # The stream of results has the narrowest type that is stored, in
+        # objects that hold the largest tile.
+        streams = IRON.design_streams([rounded, sums])
+        @test streams.eltypes[IRON.OUT_STREAM] === BFloat16 && streams.chunks[IRON.OUT_STREAM] == 16 * 16 * 2
+        core = IRON.core_plan(sums, streams)
+        @test all(s -> !s.bound && s.chunks == 1, values(core.stores))
+    end
+
     @testset "tile sizes" begin
         y, x = zeros(BFloat16, 128, 64), zeros(BFloat16, 128, 64)
         @test IRON.default_tiles(IRON.layernorm!, y, x) == (128, 16)
@@ -186,6 +228,15 @@ end
         @test size(packed) == (32 * 17, 2)
         @test reshape(packed[1:(32 * 16), 1], 32, 16) == W[1:32, :] && packed[(32 * 16 + 1):end, 1] == b[1:32]
         @test reshape(packed[1:(32 * 16), 2], 32, 16)[1:16, :] == W[33:48, :] && all(iszero, packed[(32 * 16 + 17):end, 2])
+        # In parts: the first parts of all tiles of rows, then the second.
+        W, b = BFloat16.(reshape(1:(32 * 64), 32, 64) .% 7), BFloat16.(1:32)
+        parts = IRON.pack_dense(W, b; parts = 4, rows = 16)
+        @test size(parts) == (16 * 17, 8)
+        @test reshape(parts[1:(16 * 16), 4], 16, 16) == W[17:32, 17:32] && all(iszero, parts[(16 * 16 + 1):end, 4])
+        @test parts[(16 * 16 + 1):end, 2] == b[17:32]
+        y, x = zeros(BFloat16, 32, 8), zeros(BFloat16, 64, 8)
+        @test IRON.default_tiles(IRON.dense_parts!, y, parts, x, y, IRON.plus_residual, 4) == (16, 16, 16, 32)
+        @test occursin("in 2 parts", kernel_error(() -> IRON.default_tiles(IRON.dense_parts!, y, parts, x, y, IRON.plus_residual, 2)))
     end
 end
 
@@ -256,9 +307,11 @@ if npu_present()
                 end
                 @test isapprox(Float32.(Array(y)), expected; rtol = 1.0e-2, atol = 3.0e-2)
                 # A grid point a head: the cores of a column have a head each.
-                fill!(y, 0)
-                quiet(() -> @npu tiles = (d, 16, kb, heads) IRON.attention_heads!(y, q, kv, x, bo, last))
-                @test isapprox(Float32.(Array(y)), expected; rtol = 1.0e-2, atol = 3.0e-2)
+                for tn in (16, 1)
+                    fill!(y, 0)
+                    quiet(() -> @npu tiles = (d, tn, kb, heads) IRON.attention_heads!(y, q, kv, x, bo, last))
+                    @test isapprox(Float32.(Array(y)), expected; rtol = 1.0e-2, atol = 3.0e-2)
+                end
             end
         end
 
@@ -286,6 +339,48 @@ if npu_present()
             H = Array(h)
             @test isapprox(Float32.(H), layernorm(Float32.(X)); rtol = 1.0e-2, atol = 2.0e-2)
             @test Array(y) == BFloat16.(relu.(Float32.(W) * Float32.(H) .+ Float32.(B)))
+        end
+
+        @testset "a layer in parts, with a residual" begin
+            M, K = 64, 256
+            W, B = ints(M, K), ints(M)
+            wb = NPUArray(IRON.pack_dense(W, B; parts = 4, rows = 32))
+            # Two tiles of columns need more transfers than a shim tile has
+            # descriptors for: they are started in the order of the kernel.
+            for (N, tn) in [(32, 16), (1, 1)]
+                X, R = ints(K, N), ints(M, N)
+                y, x, r = NPUArray{BFloat16}(undef, M, N), NPUArray(X), NPUArray(R)
+                quiet(() -> @npu tiles = (32, tn, 64, M) IRON.dense_parts!(y, wb, x, r, IRON.plus_residual, 4))
+                @test Array(y) == BFloat16.(Float32.(W) * Float32.(X) .+ Float32.(B) .+ Float32.(R))
+            end
+        end
+
+        @testset "results in Float32, programs on one design" begin
+            M, K, N = 40, 128, 16
+            W, X, B = ints(M, K), BFloat16.(randn(rng, Float32, K, N)), ints(M)
+            h, y = NPUArray{BFloat16}(undef, K, N), NPUArray{Float32}(undef, 48, N)
+            x, wb = NPUArray(X), NPUArray(IRON.pack_dense(W, B; rows = 16))
+            z = NPUArray{BFloat16}(undef, K, N)
+            design = quiet(() -> IRON.tile_design(() -> TileKernels.logits!(h, y, x, wb), () -> TileKernels.below_largest_program!(z, x)))
+            IRON.reset_run_counts!()
+            @npu design = design TileKernels.logits!(h, y, x, wb)
+            @npu design = design TileKernels.below_largest_program!(z, x)
+            @test IRON.run_counts().runs == 2 && IRON.run_counts().switches <= 1
+            normalized(a) = Float32.(BFloat16.(layernorm(a)))
+            expected = Float32.(W) * normalized(normalized(Float32.(X))) .+ Float32.(B)
+            @test isapprox(Array(y)[1:M, :], expected; rtol = 1.0e-2, atol = 5.0e-2)
+            @test Array(z) == BFloat16.(Float32.(X) .- maximum(Float32.(X); dims = 1))
+            # A design has the kernels it was made for.
+            small = NPUArray(zeros(BFloat16, 64, N))
+            message = kernel_error(() -> @npu design = design IRON.layernorm!(small, small))
+            @test occursin("was not made for the tile kernel `layernorm!`", message)
+        end
+
+        @testset "a launch of too many arrays" begin
+            ys = [NPUArray{BFloat16}(undef, 128, 16) for _ in 1:8]
+            xs = [NPUArray(zeros(BFloat16, 128, 16)) for _ in 1:8]
+            message = kernel_error(() -> @npu TileKernels.many_arrays!(ys, xs))
+            @test occursin("this launch has 16 arrays", message) && occursin("15 host buffers", message)
         end
 
         @testset "what a kernel compiles to" begin

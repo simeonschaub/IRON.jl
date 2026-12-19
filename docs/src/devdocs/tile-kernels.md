@@ -120,10 +120,31 @@ column has few parts, each stream is one transfer; otherwise the sequence goes
 a round at a time, with the stream of the most parts in pieces. `Descriptors`
 keeps the count of buffer descriptors of the shim tiles.
 
+Where a round has many parts on two streams, the sequence cannot start one
+stream whole and wait for pieces of the other. The transfers are then made in
+the order in which the kernel loads and stores (`ordered_parts`): a transfer
+that is started needs only what was started before it, so the sequence can
+wait for the oldest whenever the shim tile is short of descriptors. `aiecc`
+gives the descriptors of a transfer back only once the transfers started
+before it on the same channel were awaited too, so the header, the first
+transfer on the stream of the cores' own, is awaited first.
+
+The stream of results carries the narrowest element type that a kernel of the
+design stores. A tile of a wider type (the `Float32` logits of a network whose
+other results are `BFloat16`) is sent as its bits, in one object (the method
+of `send!` for a tile of another type than the object), and its transfer reads
+the object in the array's elements.
+
 The header buffer, the last host buffer, holds for every stage, column and
 core the kind, the rounds, the first grid point and the step, and the fields
 (`header_words`), and after them the zeros that pad tiles to objects.
 
 `launch_tiles` keeps the compiled design of a set of kernels
-(`tile_design`) and the sequence of a launch by its sizes, grid and integer
-arguments.
+(`compiled_tile_design`) and the sequence of a launch by its sizes, grid and
+integer arguments. [`IRON.tile_design`](@ref) collects the stages of several
+programs, as a launch does, and compiles one design for their kernels.
+
+A kernel is compiled for its tile shapes, and the code of all kernels of a
+design has to fit the 16 KiB of a core: `examples/transformer_tiles.jl` has
+five kernels for a token and five for 16 tokens of a text, which fit as two
+designs and not as one.

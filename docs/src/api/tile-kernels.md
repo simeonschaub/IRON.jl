@@ -14,6 +14,7 @@ in the guide for an introduction.
 @tile
 Constant
 TileArray
+tile_design
 ```
 
 ## In a kernel
@@ -34,10 +35,13 @@ reduce_rows
 ```@docs
 dense_columns!
 dense!
+dense_parts!
 pack_dense
 dense_rows
 Biased
 BiasedResidual
+BiasedSums
+plus_residual
 normalized
 layernorm!
 attention!
@@ -45,6 +49,9 @@ attention_heads!
 attention_cache
 attention_block
 remember!
+cached
+attend_block!
+ATTENTION_HIDDEN
 conv!
 default_tiles
 default_grid

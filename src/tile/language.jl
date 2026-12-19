@@ -392,17 +392,20 @@ end
     dims == 1 || throw(KernelError("a tile is reduced over its columns, `dims = 1`, not `dims = $dims`"))
     M % TILE_LANES == 0 || throw(KernelError("a reduction over the columns of a tile takes $TILE_LANES rows at a time: the tile has $M"))
     out = Tile{Float32}(undef, 1, N)
+    lanes = Tile{Float32}(undef, TILE_LANES)
     for j in 1:N
         v = vload(Vec{TILE_LANES, Float32}, t, 1, j)
         for i in (TILE_LANES + 1):TILE_LANES:M
             v = op(v, vload(Vec{TILE_LANES, Float32}, t, i, j))
         end
-        out[1, j] = reduce_all(op, v)
+        # The result is in every lane of a vector, and one of them is kept:
+        # the unit does not compare `Float32`s as numbers.
+        vstore!(all_lanes(op, v), lanes, 1)
+        out[1, j] = lanes[1]
     end
     return out
 end
 
-# `op` over the lanes of `v`, as a number.
-@inline reduce_all(::typeof(+), v::Vec) = sum(v)
-@inline reduce_all(::typeof(max), v::Vec) = maximum(v)
-@inline reduce_all(::typeof(min), v::Vec) = -maximum(-v)
+# `op` over the lanes of `v`, in every lane.
+@inline all_lanes(op, v::Vec) = reduce_lanes(op, v)
+@inline all_lanes(::typeof(min), v::Vec) = zero(v) - reduce_lanes(max, zero(v) - v)

@@ -70,7 +70,32 @@ end
 [`layernorm`](@ref) of a tile, rounded to `BFloat16`: what a dense kernel takes
 as the function of its input for a layer that normalizes it first.
 """
-@inline normalized(x::Tile) = BFloat16.(layernorm(x))
+@inline function normalized(x::Tile{BFloat16, Tuple{M, N}}; eps::Real = 1.0f-5) where {M, N}
+    M % TILE_LANES == 0 || throw(KernelError("`normalized` takes $TILE_LANES rows at a time: the tile has $M"))
+    V = Vec{TILE_LANES, Float32}
+    out = Tile{BFloat16}(undef, M, N)
+    share = 1.0f0 / M
+    # A column at a time, in the registers of the vector unit: no tile of
+    # `Float32` is kept.
+    for j in 1:N
+        total = zero(V)
+        for b in 0:(M ÷ TILE_LANES - 1)
+            total = total + V(vload(Vec{TILE_LANES, BFloat16}, x, b * TILE_LANES + 1, j))
+        end
+        mean = reduce_lanes(+, total) * share
+        squares = zero(V)
+        for b in 0:(M ÷ TILE_LANES - 1)
+            centered = V(vload(Vec{TILE_LANES, BFloat16}, x, b * TILE_LANES + 1, j)) - mean
+            squares = squares + centered * centered
+        end
+        scale = inverse_sqrt(reduce_lanes(+, squares) * share + Float32(eps))
+        for b in 0:(M ÷ TILE_LANES - 1)
+            centered = V(vload(Vec{TILE_LANES, BFloat16}, x, b * TILE_LANES + 1, j)) - mean
+            vstore!(Vec{TILE_LANES, BFloat16}(centered * scale), out, b * TILE_LANES + 1, j)
+        end
+    end
+    return out
+end
 
 """
     IRON.Biased(g)
@@ -96,28 +121,55 @@ end
 @inline (f::BiasedResidual)(acc::Tile, bias::Tile, residual::Tile) =
     BFloat16.(f.g.(acc .+ Float32.(bias)) .+ Float32.(residual))
 
+"""
+    IRON.BiasedSums(g)
+
+As [`IRON.Biased`](@ref), with the result left in `Float32`:
+`g.(acc .+ bias)`.
+"""
+struct BiasedSums{G} <: Function
+    g::G
+end
+@inline (f::BiasedSums)(acc::Tile, bias::Tile) = f.g.(acc .+ Float32.(bias))
+
+"""
+    IRON.plus_residual(acc, residual)
+
+What [`IRON.dense_parts!`](@ref) does with a tile of its sums and the tile of
+the residual by default: `BFloat16.(acc .+ residual)`.
+"""
+@inline plus_residual(acc::Tile, residual::Tile) = BFloat16.(acc .+ Float32.(residual))
+
 # --- dense layers ---------------------------------------------------------------------------
 
 """
-    IRON.pack_dense(W, b; rows = IRON.dense_rows(W)) -> Matrix{BFloat16}
+    IRON.pack_dense(W, b; parts = 1, rows = IRON.dense_rows(W; parts)) -> Matrix{BFloat16}
 
 The weights `W`, `M x K`, and the bias `b` of a dense layer as the dense
 kernels load them: column `i` holds rows `(i - 1) * rows + 1` to `i * rows` of
 `W`, a tile of `rows x K`, and after it those elements of `b`. One load then
 brings a core all it needs for a tile of the result. `M` is padded with zeros
 to a multiple of `rows`.
+
+With `parts`, for [`IRON.dense_parts!`](@ref), a tile of the weights is cut
+into as many tiles of `K / parts` columns, each a column of the result: first
+the first part of every tile of rows, then the second parts, and so on. The
+bias is with the first parts, and zeros with the rest.
 """
-function pack_dense(W::AbstractMatrix, b::AbstractVector; rows::Integer = dense_rows(W))
+function pack_dense(W::AbstractMatrix, b::AbstractVector; parts::Integer = 1, rows::Integer = dense_rows(W; parts))
     M, K = size(W)
     length(b) == M || throw(DimensionMismatch("the bias has $(length(b)) elements for $M rows of weights"))
+    K % parts == 0 || throw(DimensionMismatch("weights of $K columns are not $parts parts of as many columns each"))
+    Kp = K ÷ parts
     tiles = cld(M, rows)
-    packed = zeros(BFloat16, rows * K + rows, tiles)
-    for i in 1:tiles
+    packed = zeros(BFloat16, rows * Kp + rows, parts * tiles)
+    for i in 1:tiles, p in 1:parts
         range = ((i - 1) * rows + 1):min(i * rows, M)
-        w = zeros(BFloat16, rows, K)
-        w[1:length(range), :] = view(W, range, :)
-        packed[1:(rows * K), i] = vec(w)
-        packed[(rows * K) .+ (1:length(range)), i] = view(b, range)
+        w = zeros(BFloat16, rows, Kp)
+        w[1:length(range), :] = view(W, range, ((p - 1) * Kp + 1):(p * Kp))
+        column = (p - 1) * tiles + i
+        packed[1:(rows * Kp), column] = vec(w)
+        p == 1 && (packed[(rows * Kp) .+ (1:length(range)), column] = view(b, range))
     end
     return packed
 end
@@ -127,18 +179,18 @@ end
 const DENSE_TILE_ELEMENTS = 4224
 
 """
-    IRON.dense_rows(W) -> Int
+    IRON.dense_rows(W; parts = 1) -> Int
 
 The rows of a tile of the weights `W` that [`IRON.pack_dense`](@ref) makes by
 default: the most of 128, 64, 32 and 16 that keep a tile with its bias within
 $DENSE_TILE_ELEMENTS elements.
 """
-function dense_rows(W::AbstractMatrix)
-    K = size(W, 2)
+function dense_rows(W::AbstractMatrix; parts::Integer = 1)
+    K = size(W, 2) ÷ parts
     for rows in (128, 64, 32, 16)
         rows * (K + 1) <= DENSE_TILE_ELEMENTS && return rows
     end
-    throw(KernelError("weights of $K columns do not fit a core 16 rows at a time; multiply in parts"))
+    throw(KernelError("weights of $K columns do not fit a core 16 rows at a time: pack them in `parts`, for `IRON.dense_parts!`"))
 end
 
 # The tile of weights and the tile of the bias that the packed tile `p` holds.
@@ -191,6 +243,47 @@ function dense!(y, wb, x, pre::P, f::F, tiles) where {P, F}
     return nothing
 end
 
+# The `tm` rows of `t` after its first `before`, copied to a tile.
+@inline function tile_rows(t::Tile{T, Tuple{M, N}}, before::Int, ::Val{tm}) where {T, M, N, tm}
+    tm % TILE_LANES == 0 || throw(KernelError("rows of a tile are taken $TILE_LANES at a time, not $tm"))
+    rows = Tile{T}(undef, tm, N)
+    for j in 1:N, b in 0:(tm ÷ TILE_LANES - 1)
+        vstore!(vload(Vec{TILE_LANES, T}, t, before + b * TILE_LANES + 1, j), rows, b * TILE_LANES + 1, j)
+    end
+    return rows
+end
+
+"""
+    IRON.dense_parts!(y, wb, x, r, f, parts, tiles)
+
+A dense layer with a residual, `y = f(W * x + b, r)`, for weights of more
+columns than a core holds a tile of: a tile kernel over the rows of the
+weights, as [`IRON.dense!`](@ref), that is sent a tile of the weights and the
+rows of `x` it multiplies in `parts` parts, and adds the products up. `wb` is
+[`IRON.pack_dense`](@ref) of the weights with `parts`, `r` an array of the
+size of `y`, and `f` a function of the tile of sums and the tile of `r`, such
+as [`IRON.plus_residual`](@ref). `tiles` is `(tm, tn, K / parts, M)` with `M`
+the rows of `y`, a multiple of `tm`: the cores of a column of the array are
+sent `tn` columns of `r` as one tile, of which each takes its rows. `parts` is
+a number of the launch, so layers of `K / parts` and of `K` columns, in one
+part, are the same kernel.
+"""
+function dense_parts!(y, wb, x, r, f::F, parts::Int, tiles) where {F}
+    tm, tn, Kp, M = tiles
+    i = bid(1)
+    for j in 1:num_tiles(x, 2, (Kp, tn))
+        residual = tile_rows(load(r, (1, j), (M, tn)), (i - 1) * tm, Val(tm))
+        acc = zeros(Tile{Float32}, tm, tn)
+        for p in 1:parts
+            w, bias = unpack_dense(load(wb, (1, (p - 1) * (M ÷ tm) + i), (tm * Kp + tm, 1)), Val(tm), Val(Kp))
+            muladd(w, load(x, (p, j), (Kp, tn)), acc)
+            acc .= acc .+ Float32.(bias)
+        end
+        store(y, (i, j), f(acc, residual))
+    end
+    return nothing
+end
+
 """
     IRON.layernorm!(y, x, tiles)
 
@@ -226,7 +319,11 @@ function attention_cache(d::Integer, context::Integer; kb::Integer = 16, heads::
     return cache
 end
 
-# What is added to the score of a key that is not to be seen.
+"""
+    IRON.ATTENTION_HIDDEN
+
+What is added to the score of a key that is not to be seen.
+"""
 const ATTENTION_HIDDEN = -1.0f30
 
 """
@@ -234,8 +331,8 @@ const ATTENTION_HIDDEN = -1.0f30
 
 Store `key` and `value`, vectors of `d` rows, as key `position` of `cache` (see
 [`IRON.attention_cache`](@ref)), and make it visible. A block of the cache
-holds, for each head `h` with its `d / heads` rows: the keys as columns; then
-for each head the values as rows; then for each key what is added to its
+holds, for each head `h` with its `d / heads` rows: the keys as rows; then
+for each head the values as columns; then for each key what is added to its
 scores, 0 once it is stored.
 """
 function remember!(cache::AbstractMatrix, position::Integer, key::AbstractVector, value::AbstractVector; kb::Integer = 16, heads::Integer = 1)
@@ -244,36 +341,86 @@ function remember!(cache::AbstractMatrix, position::Integer, key::AbstractVector
     block, slot = fldmod1(position, kb)
     for h in 1:heads
         rows = ((h - 1) * dh + 1):(h * dh)
-        cache[(h - 1) * dh * kb + (slot - 1) * dh .+ (1:dh), block] = view(key, rows)
-        cache[d * kb + (h - 1) * kb * dh + slot .+ kb .* (0:(dh - 1)), block] = view(value, rows)
+        cache[(h - 1) * kb * dh + slot .+ kb .* (0:(dh - 1)), block] = view(key, rows)
+        cache[d * kb + (h - 1) * dh * kb + (slot - 1) * dh .+ (1:dh), block] = view(value, rows)
     end
     cache[2 * d * kb + slot, block] = zero(eltype(cache))
     return cache
 end
 
-# One block of keys in the online softmax of one head. `queries` holds a query
-# in each row, `keys` a key in each column and `values` a value in each row;
-# `hidden` is added to the scores of each key. `largest` and `total` are the
-# largest score and the sum of the weights of each query so far, and
-# `weighted` the weighted values so far, divided by that sum.
+"""
+    IRON.cached(block, h, tiles) -> (keys, values, hidden)
+
+The parts of head `h` in `block`, a tile that is a block of a cache of keys
+and values (see [`IRON.remember!`](@ref)), in a tile kernel: the keys, a row
+each, the values, a column each, and what is added to the scores of each key.
+`tiles` is `(d, tn, kb, heads)`, as for [`IRON.attention!`](@ref).
+"""
+@inline function cached(block::Tile, h::Int, tiles)
+    d, _, kb, heads = tiles
+    dh = d ÷ heads
+    flat = reshape(block, 2 * d * kb + kb)
+    keys = reshape(subtile(flat, ((h - 1) * kb * dh + 1,), (kb * dh,)), kb, dh)
+    values = reshape(subtile(flat, (d * kb + (h - 1) * dh * kb + 1,), (dh * kb,)), dh, kb)
+    return keys, values, subtile(flat, (2 * d * kb + 1,), (kb,))
+end
+
+"""
+    IRON.attend_block!(weighted, largest, total, queries, keys, values, hidden)
+
+One block of keys in the online softmax of one head, in a tile kernel.
+`queries` holds a query in each column, `keys` a key in each row and `values`
+a value in each column (see [`IRON.cached`](@ref)); `hidden` is added to the
+scores: an element for each key, or a matrix with a column for each query.
+`largest` and `total`, tiles of one row, are the largest score and the sum of
+the weights of each query so far, and `weighted` the weighted values so far,
+divided by that sum: before the first block, [`IRON.ATTENTION_HIDDEN`](@ref),
+zeros and zeros.
+"""
 @inline function attend_block!(
-        weighted::Tile{Float32, Tuple{TN, DH}}, largest::Tile{Float32}, total::Tile{Float32},
-        queries::Tile{BFloat16, Tuple{TN, DH}}, keys::Tile{BFloat16, Tuple{DH, KB}},
-        values::Tile{BFloat16, Tuple{KB, DH}}, hidden::Tile{BFloat16, Tuple{1, KB}}, sharpness::Float32,
-    ) where {TN, DH, KB}
-    scores = muladd(queries, keys, zeros(Tile{Float32}, TN, KB))
-    scores .= scores .* sharpness .+ Float32.(hidden)
-    # What was summed for a smaller maximum shrinks.
-    now = reduce_rows(max, scores)
-    shrink = exp.(largest .- max.(largest, now))
-    largest .= max.(largest, now)
-    scores .= exp.(scores .- largest)
-    before = total .* shrink
-    total .= before .+ reduce_rows(+, scores)
-    share = inv.(total)
-    weighted .= weighted .* (before .* share)
-    muladd(BFloat16.(scores .* share), values, weighted)
+        weighted::Tile{Float32, Tuple{DH, TN}}, largest::Tile{Float32, Tuple{1, TN}},
+        total::Tile{Float32, Tuple{1, TN}}, queries::Tile{BFloat16, Tuple{DH, TN}},
+        keys::Tile{BFloat16, Tuple{KB, DH}}, values::Tile{BFloat16, Tuple{DH, KB}}, hidden::Tile{BFloat16},
+    ) where {DH, TN, KB}
+    (KB == TILE_LANES && DH % TILE_LANES == 0) || throw(
+        KernelError("attention takes keys in blocks of $TILE_LANES and heads of a multiple of $TILE_LANES rows, not $KB and $DH")
+    )
+    V = Vec{TILE_LANES, Float32}
+    scores = muladd(keys, queries, zeros(Tile{Float32}, KB, TN))
+    sharpness = inv(sqrt(Float32(DH)))
+    weights = Tile{BFloat16}(undef, KB, TN)
+    # A query at a time: its scores are a vector, and what is kept of it is
+    # in all lanes of one, of which `lanes` passes on the first.
+    lanes = Tile{Float32}(undef, TILE_LANES)
+    for j in 1:TN
+        score = vload(V, scores, 1, j) * sharpness + V(lanes_at(hidden, Val(KB), 1, j))
+        before = vbroadcast(V, largest[1, j])
+        top = max(before, reduce_lanes(max, score))
+        # What was summed for a smaller maximum shrinks.
+        kept = vbroadcast(V, total[1, j]) * exp(before - top)
+        weight = exp(score - top)
+        sum = kept + reduce_lanes(+, weight)
+        share = inv(sum)
+        vstore!(Vec{TILE_LANES, BFloat16}(weight * share), weights, 1, j)
+        for b in 0:(DH ÷ TILE_LANES - 1)
+            vstore!(vload(V, weighted, b * TILE_LANES + 1, j) * (kept * share), weighted, b * TILE_LANES + 1, j)
+        end
+        vstore!(top, lanes, 1)
+        largest[1, j] = lanes[1]
+        vstore!(sum, lanes, 1)
+        total[1, j] = lanes[1]
+    end
+    muladd(values, weights, weighted)
     return nothing
+end
+
+# Store `rows`, the rows after the first `before` of `dest`, there.
+@inline function store_rows!(dest::Tile{T, Tuple{M, N}}, rows::Tile{T, Tuple{tm, N}}, before::Int) where {T, M, N, tm}
+    tm % TILE_LANES == 0 || throw(KernelError("rows of a tile are stored $TILE_LANES at a time, not $tm"))
+    for j in 1:N, b in 0:(tm ÷ TILE_LANES - 1)
+        vstore!(vload(Vec{TILE_LANES, T}, rows, b * TILE_LANES + 1, j), dest, before + b * TILE_LANES + 1, j)
+    end
+    return dest
 end
 
 """
@@ -285,36 +432,42 @@ columns of the queries `q`, for which a core is sent the cache `kv` (see
 [`IRON.attention_cache`](@ref)) a block of `kb` keys at a time, up to key
 `last`. The softmax is computed as the blocks arrive: a core keeps the largest
 score and the sum so far for every query and head, so the weights never leave
-it and a text can have any number of keys. `tiles` is `(d, tn, kb, heads)`, and
-`tn` is 16.
+it and a text can have any number of keys. `tiles` is `(d, tn, kb, heads)`.
 """
 function attention!(y, q, kv, x, bo, last::Int, tiles)
     d, tn, kb, heads = tiles
     dh = d ÷ heads
     j = bid(1)
-    # The queries as rows, so that a value per query is a vector.
-    qt = reshape(LinearAlgebra.transpose!(Tile{BFloat16}(undef, tn, d), load(q, (1, j), (d, tn))), tn * d)
+    queries = load(q, (1, j), (d, tn))
     residual = load(x, (1, j), (d, tn))
     bias = load(bo, 1, (d,))
-    acc = zeros(Tile{Float32}, tn, d)
-    top = fill!(Tile{Float32}(undef, tn, heads), ATTENTION_HIDDEN)
-    total = zeros(Tile{Float32}, tn, heads)
-    sharpness = inv(sqrt(Float32(dh)))
+    weighted = zeros(Tile{Float32}, dh, tn * heads)
+    largest = fill!(Tile{Float32}(undef, 1, tn * heads), ATTENTION_HIDDEN)
+    total = zeros(Tile{Float32}, 1, tn * heads)
+    # The queries of each head, a tile of its rows.
+    by_head = Tile{BFloat16}(undef, dh, tn * heads)
+    for h in 1:heads
+        copyto!(subtile(by_head, (1, (h - 1) * tn + 1), (dh, tn)), tile_rows(queries, (h - 1) * dh, Val(dh)))
+    end
     for k in 1:cld(last, kb)
-        block = reshape(load(kv, (1, k), (2 * d * kb + kb, 1)), 2 * d * kb + kb)
-        hidden = reshape(subtile(block, (2 * d * kb + 1,), (kb,)), 1, kb)
+        block = load(kv, (1, k), (2 * d * kb + kb, 1))
         for h in 1:heads
-            keys = reshape(subtile(block, ((h - 1) * dh * kb + 1,), (dh * kb,)), dh, kb)
-            values = reshape(subtile(block, (d * kb + (h - 1) * kb * dh + 1,), (kb * dh,)), kb, dh)
-            queries = reshape(subtile(qt, ((h - 1) * dh * tn + 1,), (tn * dh,)), tn, dh)
-            largest = subtile(top, (1, h), (tn, 1))
-            sum_so_far = subtile(total, (1, h), (tn, 1))
-            weighted = subtile(acc, (1, (h - 1) * dh + 1), (tn, dh))
-            attend_block!(weighted, largest, sum_so_far, queries, keys, values, hidden, sharpness)
+            keys, values, hidden = cached(block, h, tiles)
+            attend_block!(
+                subtile(weighted, (1, (h - 1) * tn + 1), (dh, tn)), subtile(largest, (1, (h - 1) * tn + 1), (1, tn)),
+                subtile(total, (1, (h - 1) * tn + 1), (1, tn)), subtile(by_head, (1, (h - 1) * tn + 1), (dh, tn)),
+                keys, values, hidden,
+            )
         end
     end
-    attended = LinearAlgebra.transpose!(Tile{Float32}(undef, d, tn), acc)
-    store(y, (1, j), BFloat16.((attended .+ Float32.(residual)) .+ Float32.(bias)))
+    result = Tile{BFloat16}(undef, d, tn)
+    for h in 1:heads
+        attended = subtile(weighted, (1, (h - 1) * tn + 1), (dh, tn))
+        before = tile_rows(residual, (h - 1) * dh, Val(dh))
+        added = subtile(bias, ((h - 1) * dh + 1,), (dh,))
+        store_rows!(result, BFloat16.((attended .+ Float32.(before)) .+ Float32.(added)), (h - 1) * dh)
+    end
+    store(y, (1, j), result)
     return nothing
 end
 
@@ -331,22 +484,17 @@ function attention_heads!(y, q, kv, x, bo, last::Int, tiles)
     d, tn, kb, heads = tiles
     dh = d ÷ heads
     h, j = bid(1), bid(2)
-    queries = LinearAlgebra.transpose!(Tile{BFloat16}(undef, tn, dh), load(q, (h, j), (dh, tn)))
+    queries = load(q, (h, j), (dh, tn))
     bias = load(bo, h, (dh,))
     residual = load(x, (h, j), (dh, tn))
-    weighted = zeros(Tile{Float32}, tn, dh)
-    largest = fill!(Tile{Float32}(undef, tn), ATTENTION_HIDDEN)
-    total = zeros(Tile{Float32}, tn)
-    sharpness = inv(sqrt(Float32(dh)))
+    weighted = zeros(Tile{Float32}, dh, tn)
+    largest = fill!(Tile{Float32}(undef, 1, tn), ATTENTION_HIDDEN)
+    total = zeros(Tile{Float32}, 1, tn)
     for k in 1:cld(last, kb)
-        block = reshape(load(kv, (1, k), (2 * d * kb + kb, 1)), 2 * d * kb + kb)
-        hidden = reshape(subtile(block, (2 * d * kb + 1,), (kb,)), 1, kb)
-        keys = reshape(subtile(block, ((h - 1) * dh * kb + 1,), (dh * kb,)), dh, kb)
-        values = reshape(subtile(block, (d * kb + (h - 1) * kb * dh + 1,), (kb * dh,)), kb, dh)
-        attend_block!(weighted, largest, total, queries, keys, values, hidden, sharpness)
+        keys, values, hidden = cached(load(kv, (1, k), (2 * d * kb + kb, 1)), h, tiles)
+        attend_block!(weighted, largest, total, queries, keys, values, hidden)
     end
-    attended = LinearAlgebra.transpose!(Tile{Float32}(undef, dh, tn), weighted)
-    store(y, (h, j), BFloat16.((attended .+ Float32.(residual)) .+ Float32.(bias)))
+    store(y, (h, j), BFloat16.((weighted .+ Float32.(residual)) .+ Float32.(bias)))
     return nothing
 end
 
@@ -405,6 +553,20 @@ function default_tiles(::DenseKernel, y, wb, x, pre, f)
 end
 default_grid(::typeof(dense_columns!), y, wb, x, pre, f, tiles) = (cld(size(x, 2), tiles[][2]),)
 default_grid(::typeof(dense!), y, wb, x, pre, f, tiles) = (size(wb, 2),)
+
+function default_tiles(::typeof(dense_parts!), y, wb, x, r, f, parts)
+    M, K = size(y, 1), size(x, 1)
+    Kp = K ÷ parts
+    tm = size(wb, 1) ÷ (Kp + 1)
+    (K % parts == 0 && size(wb, 1) == tm * (Kp + 1) && tm % TILE_LANES == 0 && M % tm == 0 && size(wb, 2) == parts * (M ÷ tm)) || throw(
+        KernelError(
+            "packed weights of size $(size(wb)) are not those of a layer from $K to $M rows in $parts parts, \
+            with tiles of whole rows: see `IRON.pack_dense`"
+        )
+    )
+    return (tm, TILE_LANES, Kp, M)
+end
+default_grid(::typeof(dense_parts!), y, wb, x, r, f, parts, tiles) = (size(y, 1) ÷ tiles[][1],)
 
 # The columns of a tile of `M` rows that a core normalizes at a time.
 norm_columns(M::Integer) = clamp(prevpow(2, max(1, 2048 ÷ M)), 1, TILE_LANES)

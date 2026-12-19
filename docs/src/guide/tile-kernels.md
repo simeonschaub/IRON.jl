@@ -149,7 +149,15 @@ wb = NPUArray(IRON.pack_dense(W, b))             # weights and bias, a tile to a
   with an online softmax: the weights never leave the core, and a text can have
   any number of keys. [`IRON.attention_cache`](@ref) and
   [`IRON.remember!`](@ref) keep the cache. [`IRON.attention_heads!`](@ref) is
-  the same on a grid of two axes, a head to a core.
+  the same on a grid of two axes, a head to a core. A kernel of your own
+  takes the parts of a block of the cache with [`IRON.cached`](@ref) and
+  computes a block of the softmax with [`IRON.attend_block!`](@ref), as the
+  attention of `examples/transformer_tiles.jl` does.
+- [`IRON.dense_parts!`](@ref) is a layer with a residual whose weights have
+  more columns than a core holds a tile of: a core is sent its rows of the
+  weights in parts, and adds the products up.
+- [`IRON.conv!`](@ref) is a convolution of images, a [`ConvKernel`](@ref),
+  on a grid of the images.
 
 ## Grids
 
@@ -189,8 +197,26 @@ end
 
 One design holds the kernels of all stages; a core is told by a header which
 one a stage runs. The streams of a core carry the tiles of all stages, so the
-tiles that the stages move on a stream have one element type, and an object
-of a stream is as large as the largest of them.
+tiles that the stages load on a stream have one element type, and an object
+of a stream is as large as the largest of them. A tile of another element
+type can be stored: a core sends it as its bits.
+
+Every program has a design of its own by default, and the NPU is configured
+anew when a launch is of another program than the one before, which takes
+far longer than a launch. [`IRON.tile_design`](@ref) makes one design for
+several programs, each given as a function without arguments that calls the
+stages, and `@npu design = ...` launches on it:
+
+```julia
+design = IRON.tile_design(() -> two_layers!(h, y, x, wb), () -> last_layer!(z, y, wc))
+@npu design = design two_layers!(h, y, x, wb)
+@npu design = design last_layer!(z, y, wc)
+```
+
+The functions are run to collect their stages and nothing is launched; a
+program whose kernel the design does not have is an error. The example
+`examples/transformer_tiles.jl` runs a token of a small GPT as three programs
+on one design.
 
 A launch that does not fit is an error that says what does not fit; nothing is
 split behind your back:
@@ -200,7 +226,7 @@ split behind your back:
 - a core's memory, 64 KiB, for two objects on each of its streams and the tiles
   its kernels keep;
 - a core's program memory, 16 KiB, for the code of all kernels of the design;
-- tiles of two element types on one stream.
+- tiles of two element types that are loaded on one stream.
 
 Code that is not a tile kernel runs on the host, outside the program.
 
