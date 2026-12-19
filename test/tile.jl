@@ -6,6 +6,7 @@
 using IRON
 using IRON: Constant, TileArray, bid, num_tiles, load, store, subtile
 using BFloat16s: BFloat16
+import NNlib
 using Random: Xoshiro
 using Test
 
@@ -258,6 +259,19 @@ if npu_present()
                 fill!(y, 0)
                 quiet(() -> @npu tiles = (d, 16, kb, heads) IRON.attention_heads!(y, q, kv, x, bo, last))
                 @test isapprox(Float32.(Array(y)), expected; rtol = 1.0e-2, atol = 3.0e-2)
+            end
+        end
+
+        @testset "convolution" begin
+            kernel = IRON.ConvKernel{1, (28, 28, 1), (5, 5), 6, Nothing, BFloat16}()
+            g = IRON.conv_geometry(kernel)
+            for N in (20, 3)
+                X = BFloat16.(rand(rng, -2:2, 28, 28, 1, N))
+                Wk = BFloat16.(rand(rng, -2:2, 5, 5, 1, 6))
+                columns = IRON.pack_conv_weights!(zeros(BFloat16, 16, IRON.weight_columns(kernel)), Wk, (), kernel)
+                y, w, x = NPUArray{BFloat16}(undef, g.output, N), NPUArray(columns), NPUArray(reshape(X, :, N))
+                quiet(() -> @npu IRON.conv!(y, w, x, Constant(kernel)))
+                @test reshape(Array(y), 24, 24, 6, N) == BFloat16.(NNlib.conv(Float32.(X), Float32.(Wk)))
             end
         end
 

@@ -45,6 +45,7 @@ attention_heads!
 attention_cache
 attention_block
 remember!
+conv!
 default_tiles
 default_grid
 ```
