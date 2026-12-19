@@ -31,6 +31,7 @@ makedocs(;
             "guide/designs.md",
             "guide/arrays.md",
             "guide/fuse.md",
+            "guide/tile-kernels.md",
             "guide/low-precision.md",
             "guide/convolutions.md",
             "guide/transformer.md",
@@ -42,10 +43,12 @@ makedocs(;
             "api/kernels.md",
             "api/designs.md",
             "api/arrays.md",
+            "api/tile-kernels.md",
         ],
         "Developer documentation" => [
             "devdocs/pipeline.md",
             "devdocs/dialect.md",
+            "devdocs/tile-kernels.md",
             "devdocs/extending.md",
             "Internals" => [
                 "devdocs/internals/index.md",
@@ -54,6 +57,7 @@ makedocs(;
                 "devdocs/internals/fusion.md",
                 "devdocs/internals/linalg.md",
                 "devdocs/internals/conv.md",
+                "devdocs/internals/tile.md",
                 "devdocs/internals/runtime.md",
             ],
         ],

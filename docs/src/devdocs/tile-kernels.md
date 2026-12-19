@@ -1,0 +1,127 @@
+```@meta
+CurrentModule = IRON
+```
+
+# The `nputile` dialect and its lowering
+
+A tile kernel goes through five steps, each a file of `src/tile`:
+
+| step | file | from | to |
+|:--|:--|:--|:--|
+| inference | `analysis.jl` (`tile_kernel_ir`) | a Julia function and argument types | structured IR with calls of the tile intrinsics |
+| conversion | `dialect.jl` (`convert_calls!`) | those calls | `nputile` operations, checked by a layer |
+| index analysis | `analysis.jl` (`tile_kernel`, `plan_launch`) | the operands of loads and stores | affine indices; for a launch, what every access moves |
+| core plan | `lower.jl` (`core_plan`) | the kernel's IR | where every tile is in a core, and the values a core is sent |
+| design and sequence | `design.jl`, `launch.jl` | the plans of the kernels of a program; the accesses of a launch | a design of 32 cores; a runtime sequence |
+
+The front end follows cuTile.jl's: inference with IRON's interpreter, which
+inlines everything but the intrinsics; `structurize` with the profile
+`:single_exit`; a pass that turns the surviving intrinsic calls into
+operations of a dialect; and a checked layer on the IR.
+
+## The dialect
+
+A kernel's IR is Julia code with these operations in it:
+
+| kind | operands | attributes | result |
+|:--|:--|:--|:--|
+| `nputile.bid` | `axis` | | the grid point along `axis`, from 1 |
+| `nputile.num_blocks` | `axis` | | the points of the grid along `axis` |
+| `nputile.size` | `array`, `axis` | | the size of the array along `axis` |
+| `nputile.load` | `array`, `index...` | `shape`, `step` | a tile |
+| `nputile.store` | `array`, `tile`, `index...` | `step` | |
+| `nputile.tile` | | | a new tile of the core's, of the result's type |
+
+Everything else that a kernel does with tiles (`muladd`, broadcasts,
+reductions, `subtile`) is Julia code in `language.jl` that is inlined, down to
+the vector intrinsics of the core compiler. A tile is a [`Tile`](@ref): the
+kernel compiler needs no second notion of one. The one new intrinsic of the
+core compiler is `tile_view`, a `memref.reinterpret_cast` with an offset that
+may be known at run time only.
+
+The layer `TileKernelLayer` (`RegionIR.setlayer!`) checks what the later steps
+rely on: `array` operands are arguments of the kernel, `axis` and the
+attributes are constants, a stored tile has the element type of its array.
+`RegionIR.layer_problems` reports what it finds, and `check_clone` lets
+`clone!` copy the operations.
+
+The function-level kinds of the `npu` dialect (`npu.map`, `npu.reduce_cols`,
+`npu.pool`, `npu.narrow`) stay where they are: they describe what `@fuse`
+recorded of an array expression, and a tile kernel has that code as Julia
+functions of tiles. The program level, `npu.launch` and `npu.stage`, is
+`@fuse`'s as well; the stages of a tile program are a list of calls
+(`TileCall`), and the check that a launch fits raises instead of splitting.
+
+## The index analysis
+
+`tile_kernel` reads the operands of every load and store as an `Affine`: a sum
+of constant multiples of a `GridAxis`, of the `LoopCounter`s of the `scf.for`
+loops around the access, and of `LaunchValue`s, which are the values the host
+can compute when a launch starts (constants, integer arguments, sizes, grid
+extents, and arithmetic and conditions on those). Anything else is collected
+as a problem with its source line, and all problems are thrown together.
+
+The accesses are kept in the order the kernel makes them, as a tree of
+`AccessNode`, `LoopNode` and `BranchNode`: that order is the order of the
+objects on a stream.
+
+For a launch, `plan_launch` evaluates the launch values and the trip counts of
+the loops for the sizes, the grid and the integer arguments, and gives a
+`TileMapping` for every access: the grid axes it depends on, the loops it
+steps along, and the padded size of its array. `tile_origin` and `tile_stride`
+are the closed forms that the transfers are built from.
+
+## The code of a core
+
+A core has three streams: its own (`OWN_STREAM`: loads whose index depends on
+the grid point), the one its column shares (`SHARED_STREAM`: the other loads)
+and its results (`OUT_STREAM`). An object of a stream is as large as the
+largest tile that the design moves on it; a smaller tile is the first elements
+of an object, and the host pads it.
+
+`core_plan` does not change the kernel's IR. It decides
+
+- `skipped`: the operations a core does not run, because the host does: the
+  arithmetic of launch values, and what only indices are computed from;
+- `fields`: the launch values that the remaining code uses, which a core reads
+  from the header of a stage;
+- for every load, whether the tile is the object of its FIFO, used in place,
+  or a copy in a buffer of the core. It is used in place if the kernel is done
+  with it before it loads the next tile of that stream; `releases` says after
+  which operation the object is given back;
+- for every `nputile.tile`, whether it is the object of the output FIFO (it is
+  stored once, in the region it is made in, with no other store in between) or
+  a buffer of the core.
+
+The program of a core is `tile_core`: it reads the header of a stage, whose
+first word is the kind of the kernel, and runs `run_stage!`, which calls the
+kernel once for every round with the grid point of the round. The kernel's
+code is the intrinsic `kernel_body!`, whose emission (`emit_tile_op!`,
+`tile_skipped`, `emit_tile_releases!` in the core compiler's `emit_op!`) walks
+the kernel's IR with the plan. The buffers of a core are a pool that the
+kernels of a design share (`core_pool`).
+
+## The design and the sequence
+
+The fabric is that of the convolution design: for each of the 8 columns, the
+memory tile splits the stream of the cores' own into four, broadcasts the
+shared stream to the four cores, and joins their results. The grid's first
+axis is dealt to the columns four points a round (`tile_shares`): core `r` of
+a column computes point `base + r + 4 t` in round `t`.
+
+`launch_program` builds the runtime sequence of a launch stage by stage. For
+each column and stream, `stream_parts` turns the access tree into parts of a
+transfer, each an `AccessPattern` on a host buffer: a loop around a single
+access becomes a dimension of the pattern where a shim DMA can walk it
+(`access_parts`), the four cores of a column another one. Where a stage of a
+column has few parts, each stream is one transfer; otherwise the sequence goes
+a round at a time, with the stream of the most parts in pieces. `Descriptors`
+keeps the count of buffer descriptors of the shim tiles.
+
+The header buffer, the last host buffer, holds for every stage, column and
+core the kind, the rounds, the first grid point and the step, and the fields
+(`header_words`), and after them the zeros that pad tiles to objects.
+
+`launch_tiles` keeps the compiled design of a set of kernels
+(`tile_design`) and the sequence of a launch by its sizes, grid and integer
+arguments.

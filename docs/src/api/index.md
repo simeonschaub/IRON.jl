@@ -14,6 +14,8 @@ by what they are for:
   and running a design.
 - [Arrays and products](@ref): `NPUArray`s, matrix products, `@fuse`, operands
   in lower precision.
+- [Tile kernels](@ref api-tile-kernels): kernels over a grid of tiles, `@npu`,
+  the library kernels.
 
 Everything else is internal and is documented under
 [Internals](@ref internals).
