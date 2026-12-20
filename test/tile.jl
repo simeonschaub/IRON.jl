@@ -476,10 +476,6 @@ end
         kept = plan(TileKernels.kept_copies!, Tuple{A(2), A(2), A(2), A(2), A(2), A(2), A(2), C})
         @test length(kept.kept) == 4
         @test count(==(Tile{Float32, Tuple{32, 16}}), kept.scratch) == 7
-        y = NPUArray{BFloat16}(undef, 32, 64)
-        y4, w, x = NPUArray{BFloat16}(undef, 64, 64), NPUArray{BFloat16}(undef, 32, 64), NPUArray{BFloat16}(undef, 64, 64)
-        report = sprint(io -> nt.report(io, TileKernels.kept_copies!, y, y, y, y4, w, x, y, nt.Constant((32, 16, 64)); grid = (4,)))
-        @test count("is a copy, of 2048 bytes", report) == 4 && occursin("is used afterwards at", report)
         # A loop leaves the tile it starts with as it is: one that is used
         # after the loop is copied for it.
         started = plan(TileKernels.carried_and_kept!, Tuple{A(2), A(2), A(2), C})
@@ -494,16 +490,10 @@ end
         copied = plan(TileKernels.summed_with_column!, S)
         @test isempty(copied.aliases) && last(only(values(copied.moved)))
         @test count(T -> eltype(T) === Float32, copied.scratch) == 2
-        x = NPUArray{BFloat16}(undef, 64, 64)
-        report = sprint(io -> nt.report(io, TileKernels.summed_with_column!, y, x, nt.Constant((32, 16)); grid = (4,)))
-        @test occursin("is copied, 2048 bytes, to the tile that is kept of it", report)
         # One whose sum of before is used after the new one is made is a
         # tile of its own, copied at the end of an iteration.
         used = plan(TileKernels.summed_and_used!, S)
         @test isempty(used.aliases) && last(only(values(used.moved)))
-        y3 = NPUArray{BFloat16}(undef, 96, 64)
-        report = sprint(io -> nt.report(io, TileKernels.summed_and_used!, y3, NPUArray{BFloat16}(undef, 96, 64), nt.Constant((32, 16)); grid = (4,)))
-        @test occursin("carries, at the end of every iteration: what it is computed from is used after it is made", report)
         # A loop that exchanges tiles carries the tiles and copies nothing.
         @test isempty(plan(TileKernels.exchanged!, Tuple{A(2), A(2), A(2), typeof(nt.Constant((32, 16)))}).moved)
         both = plan(TileKernels.exchanged_sum!, Tuple{A(2), A(2), A(2), C})
@@ -635,6 +625,23 @@ end
 include("npu_present.jl")
 
 if npu_present()
+    @testset "the copies in the report of a kernel" begin
+        y = NPUArray{BFloat16}(undef, 32, 64)
+        y4, w, x = NPUArray{BFloat16}(undef, 64, 64), NPUArray{BFloat16}(undef, 32, 64), NPUArray{BFloat16}(undef, 64, 64)
+        report = sprint(io -> nt.report(io, TileKernels.kept_copies!, y, y, y, y4, w, x, y, nt.Constant((32, 16, 64)); grid = (4,)))
+        @test count("is a copy, of 2048 bytes", report) == 4 && occursin("is used afterwards at", report)
+        x = NPUArray{BFloat16}(undef, 64, 64)
+        report = sprint(io -> nt.report(io, TileKernels.summed_with_column!, y, x, nt.Constant((32, 16)); grid = (4,)))
+        @test occursin("is copied, 2048 bytes, to the tile that is kept of it", report)
+        y3 = NPUArray{BFloat16}(undef, 96, 64)
+        report = sprint(io -> nt.report(io, TileKernels.summed_and_used!, y3, NPUArray{BFloat16}(undef, 96, 64), nt.Constant((32, 16)); grid = (4,)))
+        @test occursin("carries, at the end of every iteration: what it is computed from is used after it is made", report)
+        # The report names the line of the broadcast and the line that reads its operand after it.
+        made = findfirst(contains("next = acc .+ Float32.(nt.load"), readlines(@__FILE__))
+        @test occursin("made at $(@__FILE__):$made is copied", report) && !occursin("unknown line", report)
+        @test occursin("is used after it is made, at $(@__FILE__):$(made + 1)", report)
+    end
+
     @testset "tile kernels on the NPU" begin
         quiet(f) = redirect_stdio(f; stdout = devnull, stderr = devnull)
         rng = Xoshiro(7)

@@ -163,7 +163,8 @@ is not in it. `kept` says of each copy that is a tile of its own which
 operation uses its operand afterwards. `moved` has the results of broadcasts
 (`nputile.move`) that are the memory of an operand, with whether the elements
 are copied there, and `aliases` the new tiles that are computed in that
-memory, so that nothing is copied.
+memory, so that nothing is copied. `readers` says of a result that is copied
+which operation uses that memory after the new tile is made.
 """
 struct CorePlan
     key::UInt
@@ -179,6 +180,7 @@ struct CorePlan
     kept::Dict{RegionIR.Op, RegionIR.Op}
     moved::Dict{RegionIR.Op, Pair{RegionIR.Value, Bool}}
     aliases::Dict{RegionIR.Op, RegionIR.Value}
+    readers::Dict{RegionIR.Op, RegionIR.Op}
 end
 
 is_tile_type(@nospecialize(T)) = T isa DataType && T <: Tile
@@ -514,6 +516,7 @@ function core_plan(kernel::TileKernel, streams::CoreStreams)
     end
     kept = Dict{RegionIR.Op, RegionIR.Op}()
     moved = Dict{RegionIR.Op, Pair{RegionIR.Value, Bool}}()
+    readers = Dict{RegionIR.Op, RegionIR.Op}()
     aliases = Dict{RegionIR.Op, RegionIR.Value}()
     refused = Dict{RegionIR.Op, RegionIR.Op}()
     uncarried = Set{RegionIR.Op}()
@@ -569,6 +572,13 @@ function core_plan(kernel::TileKernel, streams::CoreStreams)
         in_place = maker !== nothing && RegionIR.kind(ir, maker) == k"nputile.tile" && !haskey(aliases, maker) &&
             all(members[class(choice)]) do u
             (!carry && u == choice) || !any(use -> position[maker] < position[use.op] < position[op], RegionIR.uses(ir, u))
+        end
+        # The result of a broadcast that could not be computed in this memory
+        # is a tile of its own: what kept it from there is what reads the
+        # memory after the tile is made.
+        if !in_place && maker !== nothing && RegionIR.kind(ir, maker) == k"nputile.move"
+            made = defined_by(ir, RegionIR.operand(ir, maker, :tile))
+            haskey(refused, made) && (readers[op] = refused[made])
         end
         if in_place
             merge_classes!(classes, new, choice)
@@ -704,7 +714,7 @@ function core_plan(kernel::TileKernel, streams::CoreStreams)
     end
     plan = CorePlan(
         core_plan_key(kernel, streams), kernel, streams, fields, skipped, loads, tiles, stores, releases, scratch, kept,
-        moved, aliases,
+        moved, aliases, readers,
     )
     @lock CORE_PLANS_LOCK CORE_PLANS[plan.key] = plan
     return plan

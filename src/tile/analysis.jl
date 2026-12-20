@@ -158,7 +158,8 @@ const LANGUAGE_FILE = joinpath(@__DIR__, "language.jl")
 const ANALYSIS_FILE = @__FILE__
 
 # The line of the kernel that `op` is on: the outermost frame that is not the
-# code of the tile language itself.
+# code of the tile language itself. The result of a broadcast (`nputile.move`)
+# has no line of its own: it is on the line of the tile that it wraps.
 function kernel_line(ir::RegionIR.IR, op::RegionIR.Op)
     ir.ext isa RegionIR.JuliaInfo || return "an unknown line"
     frames = RegionIR.source_location(ir, op)
@@ -166,6 +167,10 @@ function kernel_line(ir::RegionIR.IR, op::RegionIR.Op)
     for frame in frames
         (own(frame) || frame.line <= 0) && continue
         return string(frame.file, ":", frame.line)
+    end
+    if RegionIR.kind(ir, op) == k"nputile.move"
+        d = RegionIR.def(ir, RegionIR.operand(ir, op, :tile))
+        d isa RegionIR.ResultOf && return kernel_line(ir, d.op)
     end
     return "an unknown line"
 end

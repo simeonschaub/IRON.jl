@@ -160,12 +160,14 @@ function describe_copies(io::IO, core::CorePlan)
         T = RegionIR.type(ir, RegionIR.result(ir, op))
         carry = RegionIR.kind(ir, op) == k"nputile.carry"
         maker = defined_by(ir, RegionIR.operand(ir, op, :tile))
+        reader = get(core.readers, op, nothing)
         println(
             io, "  the tile of ", join(size(T), "x"), " of ", eltype(T), " made at ", kernel_line(ir, carry ? maker : op),
             " is copied, ", sizeof(T), " bytes, ",
             carry ? "to the tile that the loop at $(kernel_line(ir, op)) carries, at the end of every iteration: what it is \
             computed from is used after it is made" :
                 "to the tile that is kept of it: it is computed from another part of that tile too",
+            reader === nothing ? "" : ", at $(kernel_line(ir, reader))",
         )
     end
     return nothing
