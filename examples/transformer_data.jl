@@ -18,8 +18,7 @@
 #
 # The file is data: it is read as text and never run.
 
-using Downloads: Downloads
-using SHA: sha256
+include("download.jl")
 
 const TEXT_URL = "https://www.gutenberg.org/files/100/100-0.txt"
 const TEXT_FILE = "shakespeare.txt"
@@ -44,40 +43,11 @@ function transformer_cache()
     return mkpath(dir)
 end
 
-file_sha256(path) = bytes2hex(open(sha256, path))
-
-# The path of the text file in `dir`, downloaded if it is not there. A file
-# whose hash is not `TEXT_SHA256` is an error, whether it was in `dir` or has
-# just been downloaded.
-function text_file(dir)
-    path = joinpath(dir, TEXT_FILE)
-    if isfile(path)
-        actual = file_sha256(path)
-        actual == TEXT_SHA256 || error(
-            "$path has the SHA-256 hash $actual, expected $TEXT_SHA256; delete the \
-            file to download it again"
-        )
-        return path
-    end
-    partial = path * ".part"
-    try
-        Downloads.download(TEXT_URL, partial)
-    catch err
-        rm(partial; force = true)
-        err isa Downloads.RequestError || rethrow()
-        error("could not download $TEXT_URL: $(err.message)")
-    end
-    actual = file_sha256(partial)
-    if actual != TEXT_SHA256
-        rm(partial)
-        error(
-            "the file downloaded from $TEXT_URL has the SHA-256 hash $actual, expected \
-            $TEXT_SHA256; Project Gutenberg may have revised it"
-        )
-    end
-    mv(partial, path)
-    return path
-end
+# The path of the text file in `dir`, downloaded if it is not there (see
+# `downloaded_file`).
+text_file(dir) = downloaded_file(
+    dir, TEXT_FILE, TEXT_SHA256, (TEXT_URL,); note = "; Project Gutenberg may have revised it",
+)
 
 # The text between Project Gutenberg's start and end markers, without the
 # marker lines and the blank lines around it, with `\n` as the end of a line.

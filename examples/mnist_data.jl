@@ -3,9 +3,9 @@
 # gzipped IDX files of the original distribution and checked against their
 # SHA-256 hashes every time they are read.
 
-using Downloads: Downloads
-using SHA: sha256
 using CodecZlib: GzipDecompressor
+
+include("download.jl")
 
 # Mirrors of the original files, tried in this order.
 const MNIST_MIRRORS = (
@@ -40,43 +40,9 @@ function mnist_cache()
     return mkpath(dir)
 end
 
-file_sha256(path) = bytes2hex(open(sha256, path))
-
 # The path of `file` in `dir`, downloaded from the first mirror that delivers it
-# if it is not there. A file whose hash is not `hash` is an error, whether it
-# was in `dir` or has just been downloaded.
-function mnist_file(dir, file, hash)
-    path = joinpath(dir, file)
-    if isfile(path)
-        actual = file_sha256(path)
-        actual == hash || error(
-            "$path has the SHA-256 hash $actual, expected $hash; delete the file \
-            to download it again"
-        )
-        return path
-    end
-    partial = path * ".part"
-    failures = String[]
-    for mirror in MNIST_MIRRORS
-        url = mirror * file
-        try
-            Downloads.download(url, partial)
-        catch err
-            err isa Downloads.RequestError || rethrow()
-            push!(failures, "$url: $(err.message)")
-            continue
-        end
-        actual = file_sha256(partial)
-        if actual != hash
-            rm(partial)
-            error("the file downloaded from $url has the SHA-256 hash $actual, expected $hash")
-        end
-        mv(partial, path)
-        return path
-    end
-    rm(partial; force = true)
-    error("could not download $file:\n  " * join(failures, "\n  "))
-end
+# if it is not there (see `downloaded_file`).
+mnist_file(dir, file, hash) = downloaded_file(dir, file, hash, (mirror * file for mirror in MNIST_MIRRORS))
 
 # The contents of a gzipped IDX file of unsigned bytes: its dimensions, which
 # follow the magic number as big-endian 32-bit integers, and the data after them.
