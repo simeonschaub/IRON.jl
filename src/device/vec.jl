@@ -113,8 +113,8 @@ Widening bf16 to f32 is the case that matters: it is what makes an f32
 
 A vector of a microfloat type (see [`microfloat_format`](@ref)) converts to
 `BFloat16`, and only to that, by being decoded with integer operations on 16-bit
-lanes. Those compile at 32 lanes only, so the conversion is from a `Vec{32,T}` to
-a `Vec{32,BFloat16}`. Nothing converts to a microfloat.
+lanes. Those are vector instructions at 32 lanes only, so the conversion is from
+a `Vec{32,T}` to a `Vec{32,BFloat16}`. Nothing converts to a microfloat.
 """
 @inline vconvert(::Type{Vec{N, T}}, v::Vec{N, S}) where {N, T, S} =
     convert_lanes(microfloat_format(S), Vec{N, T}, v)
@@ -164,11 +164,25 @@ take the window.
 """
 @intrinsic vwindow(a::Vec{N, T}, b::Vec{N, T}, r::Int)::Vec{N, T} where {N, T}
 
-# `&`, `|`, `xor` and `<<` on integer vectors. The vector unit has them for some
-# lane widths and counts only, and has no right shift; see `INTEGER_VECTORS`.
-for op in (:vand, :vor, :vxor, :vshl)
+# `&`, `|`, `xor`, `<<` and `>>` on integer vectors. The vector unit has them for
+# some lane widths and counts only; see `INTEGER_VECTORS`.
+for op in (:vand, :vor, :vxor, :vshl, :vshr)
     @eval @intrinsic $op(a::Vec{N, T}, b::Vec{N, T})::Vec{N, T} where {N, T <: Integer}
 end
+
+"""
+    v >> n
+
+The signed integer lanes of `v` shifted right by `n` bits, keeping their sign,
+for a vector that fills a 512-bit register: 64 lanes of 8 bits, 32 of 16 or 16 of
+32. Other vectors and unsigned lanes are rejected when the kernel is compiled,
+and there is no `>>>`.
+
+The shift is a pair of vector instructions, through an accumulator and the
+narrowing of [`vsrs`](@ref). A core with one therefore has the rounding of a core
+with a `vsrs`, also for its `BFloat16` results.
+"""
+Base.:>>(a::Vec{N, T}, n::Integer) where {N, T} = vshr(a, Vec{N, T}(n))
 
 """
     vlt(a, b) -> Vec{N,Bool}
@@ -177,10 +191,11 @@ end
 Lane-wise `a < b` and `a == b`, as a mask for [`vselect`](@ref). Integer lanes
 compare at 32 or 64 lanes of 16 bits and 16 of 32 for `vlt`, and at 16 to 64 lanes
 of 16 bits and 16 or 32 lanes of 32 bits for `veq`; there is no comparison of
-8-bit lanes, only their `max` and `min`.
+8-bit lanes, only their `max` and `min`. 64 lanes of 16 bits are ordered as
+signed numbers only, by `vlt` as by `max` and `min`.
 
-Of floats, 16 or 32 lanes of `BFloat16` compare, and as sign and magnitude rather
-than as numbers: negative zero is less than zero and not equal to it.
+Of floats, 16 or 32 lanes of `BFloat16` compare, as numbers: negative zero is
+equal to zero, and a NaN is neither less than nor equal to anything.
 """
 function vlt end
 for op in (:vlt, :veq)

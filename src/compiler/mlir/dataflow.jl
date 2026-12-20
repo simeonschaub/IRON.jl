@@ -634,32 +634,26 @@ function emit_core_body!(ctx::IR.Context, w::Worker, scratch::Vector{IR.Value})
     push!(body, step)
 
     loop_body = IR.Block([IR.IndexType(; context = ctx)], [loc(ctx)])
-    narrows = Ref(false)
-    Base.ScopedValues.with(CORE_NARROWS => narrows) do
-        if w.manual
-            argtypes = Tuple{map(handle_type, w.endpoints)..., w.scratch..., map(typeof, w.args)...}
-            compile_kernel!(ctx, loop_body, w.kernel, argtypes, scratch)
-        else
-            tiles = IR.Value[]
-            for ep in w.endpoints
-                T = tiletype(ep)
-                acquire = objectfifo_acquire_op(ctx, ep.fifo.name, ep.port, memref_type(ctx, T))
-                push!(loop_body, acquire)
-                push!(tiles, IR.result(acquire, 1))
-            end
+    if w.manual
+        argtypes = Tuple{map(handle_type, w.endpoints)..., w.scratch..., map(typeof, w.args)...}
+        compile_kernel!(ctx, loop_body, w.kernel, argtypes, scratch)
+    else
+        tiles = IR.Value[]
+        for ep in w.endpoints
+            T = tiletype(ep)
+            acquire = objectfifo_acquire_op(ctx, ep.fifo.name, ep.port, memref_type(ctx, T))
+            push!(loop_body, acquire)
+            push!(tiles, IR.result(acquire, 1))
+        end
 
-            argtypes = Tuple{map(tiletype, w.endpoints)...}
-            compile_kernel!(ctx, loop_body, w.kernel, argtypes, tiles)
+        argtypes = Tuple{map(tiletype, w.endpoints)...}
+        compile_kernel!(ctx, loop_body, w.kernel, argtypes, tiles)
 
-            for ep in w.endpoints
-                push!(loop_body, objectfifo_release_op(ctx, ep.fifo.name, ep.port, 1))
-            end
+        for ep in w.endpoints
+            push!(loop_body, objectfifo_release_op(ctx, ep.fifo.name, ep.port, 1))
         end
     end
     push!(loop_body, scf.yield(IR.Value[]; location = loc(ctx)))
-    # A core that narrows integers sets how before anything else (see `vsrs`).
-    narrows[] && set_narrowing!(ctx, body)
-
     push!(
         body, scf.for_(
             IR.result(lower, 1), IR.result(upper, 1), IR.result(step, 1), IR.Value[];

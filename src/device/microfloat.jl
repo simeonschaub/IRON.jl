@@ -137,9 +137,10 @@ end
 @inline select(mask::Bool, a, b) = ifelse(mask, a, b)
 
 # The decoder takes the code at bit `o` of each lane, given as `Val(o)`, so that a
-# code packed above other bits is decoded where it is: the vector unit has no
-# right shift for 16-bit lanes. Every constant that is compared with the code moves
-# up by `o`, and every shift that takes the code to bf16's fields is `o` shorter.
+# code packed above other bits is decoded where it is: the only right
+# shift of the vector unit goes through an accumulator and takes signed lanes.
+# Every constant that is compared with the code moves up by `o`, and every shift
+# that takes the code to bf16's fields is `o` shorter.
 offset(::Val{o}) where {o} = o
 @inline at(o::Val, c) = c << offset(o)
 
@@ -265,7 +266,7 @@ and selects on 16-bit lanes. The conversion is exact for every code.
     return vreinterpret(Vec{N, Core.BFloat16}, bf16_bits(f, x, Val(0), extended_sign(code_bits(f) - 1)))
 end
 
-# The 16-bit integer operations of the decoder compile for the vector unit at 32
+# The 16-bit integer operations of the decoder are all vector instructions at 32
 # lanes, one 512-bit register, and at no other count.
 const DECODE_LANES = 32
 

@@ -84,9 +84,8 @@ multiply in the accumulator's type, matching nothing:
     %18 = vector.broadcast %17 : i32 to vector<16xi32>
     %20 = arith.muli %18, %19 : vector<16xi32>      # no i32 multiplier exists
 
-and peano stops with `unable to legalize <16 x s32> G_MUL` -- the integer echo of
-the f32 story. Broadcasting in `T` first and widening the vector afterwards puts
-the multiply back where the hardware has one.
+For floats that does not compile. Broadcasting in `T` first and widening the
+vector afterwards puts the multiply back where the hardware has one.
 """
 function matmul_vec!(
         a::Tile{T, Tuple{M, K}}, b::Tile{T, Tuple{K, N}}, c::Tile{Tacc, Tuple{M, N}}
@@ -150,38 +149,34 @@ function run_case(::Type{Tin}, ::Type{Tacc}) where {Tin, Tacc}
 end
 
 if get(ENV, "IRON_RUN", "0") == "1"
-    # Measured on an NPU2. Only bf16 -> f32 makes it all the way, which is the
-    # combination the MAC is built out of; the other two are here because where
-    # they stop is informative, and they throw rather than being caught, since the
-    # backtrace is the useful part.
+    # Measured on an NPU2:
     #
-    #   BFloat16 -> Float32       PASS
-    #   Int16 -> Int16            same type, so nothing widens and the multiply stays
-    #                             in i16 -- the type the vector unit multiplies. This
-    #                             is the integer workaround; it wraps rather than
-    #                             widening, so the products have to fit in i16.
-    #   Int16 -> Int32            peano: "unable to legalize <16 x s32> G_MUL".
-    #                             Nothing converts an integer multiply on AIE2p
+    #   BFloat16 -> Float32       PASS, through the MAC.
+    #   Int16 -> Int16            PASS. Nothing widens, so the multiply stays in i16,
+    #                             the type the vector unit multiplies. It wraps, so
+    #                             the products have to fit in i16.
+    #   Int16 -> Int32            PASS, but not through the MAC: nothing converts an
+    #                             integer multiply on AIE2p
     #                             (configureAIEVecV2PLegalizations has no MulIOp
-    #                             rule), so it reaches peano as a plain LLVM mul and
-    #                             there is no i32 vector multiply to select.
-    #   Float8_E4M3FN -> Float32  the f8 -> bf16 widening becomes an aievec.ups whose
-    #                             result type is not widened at all, because
-    #                             getVectorOpDestType only widens 16-bit floats.
+    #                             rule), so it reaches the core compiler as a plain
+    #                             LLVM mul of 32-bit lanes, which it computes one
+    #                             lane at a time.
+    #   Float8_E4M3FN -> Float32  does not compile, and throws: a microfloat vector
+    #                             converts 32 lanes at a time and this kernel has
+    #                             16.
     #
     run_case(BFloat16, Float32)
+    run_case(Int16, Int16)
+    run_case(Int16, Int32)
     #run_case(Float8_E4M3FN, Float32)
-    #run_case(Int16, Int16)
-    #run_case(Int16, Int32)
 else
     show_ops(mlir) = for l in split(mlir, '\n')
         occursin(r"vector\.(load|store|broadcast|fma)|arith\.(extf|extsi|muli|addi) .*vector", l) &&
             println("    ", strip(replace(l, r"^\s*%\w+ = " => "")))
     end
 
-    for (Tin, Tacc) in (
-            (Int16, Int16), (Int16, Int32), (BFloat16, Float32), (Float8_E4M3FN, Float32),
-        )
+    # No Float8_E4M3FN -> Float32 here either: lowering it throws, as noted above.
+    for (Tin, Tacc) in ((Int16, Int16), (Int16, Int32), (BFloat16, Float32))
         println("  $Tin -> $Tacc:")
         println(generate_mlir(matmul_program(matmul_vec!, Tin, Tacc)))
         println()
