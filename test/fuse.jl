@@ -287,20 +287,36 @@ end
     # The forms of a dense layer, the one to prefer first: tiles of 64 rows,
     # the columns that leave each core one, and the weights in parts where a
     # core does not hold a tile of all their columns.
-    forms(M, K, N; limit = typemax(Int)) = IRON.dense_forms(M, K, N, nothing, limit)
+    forms(M, K, N; limit = typemax(Int), common = nothing) = IRON.dense_forms(M, K, N, nothing, limit, common)
     @test first(forms(512, 128, 1024)) == IRON.DenseForm(64, 16, 128)
-    @test first(forms(512, 128, 1)) == IRON.DenseForm(64, 1, 128)
     @test first(forms(512, 784, 1024)) == IRON.DenseForm(64, 16, 112)
     @test first(forms(64, 787, 1024)) == IRON.DenseForm(64, 16, 128)
     @test first(forms(10, 128, 1024)) == IRON.DenseForm(16, 16, 128)
     @test first(forms(10, 512, 1024)) == IRON.DenseForm(16, 16, 512)
     @test first(forms(10, 512, 1024; limit = 4096)) == IRON.DenseForm(16, 4, 512)
     @test isempty(forms(130, 65, 264))
+    # Few columns are dealt to the four cores of a column of the array, and
+    # the weights in bands to the columns of the array.
+    @test first(forms(512, 128, 1)) == IRON.DenseForm(64, 1, 128, :bands)
+    @test first(forms(512, 784, 64)) == IRON.DenseForm(64, 16, 56, :bands)
+    @test IRON.dense_grid(IRON.DenseForm(64, 16, 56, :bands), 512, 64) == (4, 8)
+    @test IRON.dense_grid(IRON.DenseForm(64, 16, 112), 512, 1024) == (64,)
+    # The parts of weights are a step apart, and overlap where the columns of
+    # a tile do not divide those of the weights.
+    @test IRON.dense_parts(IRON.DenseForm(64, 16, 112), 784) == 7
+    @test IRON.part_step(512, 112) == 100 && IRON.dense_parts(IRON.DenseForm(64, 8, 112, :columns, 100), 512) == 5
+    @test IRON.part_step(784, 128) == 82 && IRON.part_step(513, 112) === nothing
+    # The forms with the tiles that the stages of a launch have in common:
+    # weights of few rows in tiles of the low height.
+    @test forms(512, 512, 1024; common = (112, 8, 64, 32)) == [IRON.DenseForm(64, 8, 112, :columns, 100)]
+    @test forms(10, 512, 1024; common = (112, 8, 64, 32)) == [IRON.DenseForm(32, 8, 112, :columns, 100)]
+    @test forms(512, 64, 1024; common = (112, 8, 64, 32)) == [IRON.DenseForm(64, 8, 64, :columns, 64)]
+    @test Set(form.kind for form in forms(512, 512, 4; common = (112, 1, 64, 16))) == Set((:columns, :bands))
 
     N = 64
     W, x, b = host(BFloat16, 512, 128), host(BFloat16, 128, N), host(BFloat16, 512)
     dense = layer(host(BFloat16, 512, N), W, x, biased(b))
-    @test calls([dense]) == [[(IRON.fused_columns!, (64, 2, 128, 512), (32,))]]
+    @test calls([dense]) == [[(IRON.fused_bands_parts!, (64, 16, 64, 512, 64), (4, 8))]]
     @test only(IRON.launches_of([dense])).tiles === nothing
     # The kernels of stages with the same code are one.
     again = layer(host(BFloat16, 512, N), host(BFloat16, 512, 128), x, biased(host(BFloat16, 512)))
@@ -310,8 +326,8 @@ end
     # it, and one of longer columns in a pass of its own over what the first
     # call stores. Such a result is of `Float32`.
     soft(M) = layer(host(Float32, M, N), host(BFloat16, M, 128), x, softmax_of(host(BFloat16, M)))
-    @test calls([soft(100)]) == [[(IRON.fused_columns_parts!, (112, 2, 64, 112), (32,))]]
-    @test calls([soft(200)]) == [[(IRON.fused_columns!, (64, 2, 128, 256), (32,)), (IRON.fused_column_pass!, (208, 2), (32,))]]
+    @test calls([soft(100)]) == [[(IRON.fused_columns_parts!, (112, 2, 64, 112, 64), (32,))]]
+    @test calls([soft(200)]) == [[(IRON.fused_bands_parts!, (64, 16, 64, 256, 64), (4, 4)), (IRON.fused_column_pass!, (208, 2), (32,))]]
 
     # The stages of a launch are made with smaller tiles where the cores of
     # one design have no room for the kernels otherwise.
@@ -322,13 +338,20 @@ end
         IRON.Statement(nothing, host(Float32, 10, 1024), IRON.MatMul(host(BFloat16, 10, 512), h2), Any[]),
     ]
     @test calls(wide[3:3]) == [[(IRON.fused_columns!, (16, 8, 512, 16), (128,))]]
-    @test last(only(calls(wide))) == (IRON.fused_columns!, (16, 4, 512, 16), (256,))
-    # Kernels whose code a build found to be too much for a core together run
-    # in launches of their own from then on.
+    # The stages of a launch have tiles in common, which the host sends
+    # without padding: the same tiles of `x`, and weights in parts of as many
+    # columns, of a height that makes the results as many bytes.
+    @test only(calls(wide)) == [
+        (IRON.fused_columns_parts!, (64, 8, 112, 512, 112), (128,)),
+        (IRON.fused_columns_parts!, (64, 8, 112, 512, 100), (128,)),
+        (IRON.fused_columns_parts!, (32, 8, 112, 32, 100), (128,)),
+    ]
+    # Kernels whose code a build found to be too much for a core together are
+    # not in one launch from then on.
     try
-        kernels = [s.kernel.id for s in only(launches(wide[1:2])).tiles.stages]
-        @lock IRON.TILE_KERNELS_LOCK (push!(IRON.PROGRAM_OVERFLOWS, sort(kernels)); empty!(IRON.KERNELS_FIT))
-        @test [launch.statements for launch in launches(wide)] == [1:1, 2:3]
+        kernels = sort([s.kernel.id for s in only(launches(wide)).tiles.stages[1:2]])
+        @lock IRON.TILE_KERNELS_LOCK (push!(IRON.PROGRAM_OVERFLOWS, kernels); empty!(IRON.KERNELS_FIT))
+        @test all(launch -> !issubset(kernels, [s.kernel.id for s in launch.tiles.stages]), launches(wide))
     finally
         IRON.empty_plans!()
     end

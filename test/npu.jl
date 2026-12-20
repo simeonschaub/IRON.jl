@@ -1073,8 +1073,13 @@ if npu_present()
                 return old, new, [l.tiles === nothing ? nothing : [s.kernel.f for s in l.tiles.stages] for l in launches]
             end
             dense(W, x, b) = @fuse BFloat16.(relu.(W * x .+ b))
-            # Whole tiles, rows and columns that are padded, weights in parts.
-            for (M, K, N, template) in [(512, 128, 64, IRON.fused_columns!), (100, 100, 100, IRON.fused_columns!), (64, 787, 40, IRON.fused_columns_parts!)]
+            # Tiles of many columns for each core; few columns dealt to the
+            # cores of a column and the weights in bands, whole or in parts;
+            # rows and columns that are padded; weights in parts.
+            for (M, K, N, template) in [
+                    (512, 128, 1024, IRON.fused_columns!), (512, 128, 1, IRON.fused_bands!), (512, 128, 64, IRON.fused_bands_parts!),
+                    (100, 100, 100, IRON.fused_bands_parts!), (64, 787, 40, IRON.fused_columns_parts!),
+                ]
                 old, new, launches = both(dense, noise(M, K), noise(K, N), noise(M))
                 @test old == new && launches == [[template]]
             end
@@ -1083,15 +1088,24 @@ if npu_present()
             W, x, b = noise(96, 128), noise(128, 64), noise(96)
             for s in (0.37f0, BFloat16(-1.5))
                 old, new, launches = both(scaled, W, x, b, s)
-                @test old == new && launches == [[IRON.fused_columns!]]
+                @test old == new && launches == [[IRON.fused_bands_parts!]]
             end
             # Functions of columns: in the tile of the product, and of longer
             # columns in a pass of their own.
             soft(W, x, b) = @fuse softmax(W * x .+ b; dims = 1)
-            for (M, templates) in [(64, [IRON.fused_columns!]), (200, [IRON.fused_columns!, IRON.fused_column_pass!])]
+            for (M, templates) in [(64, [IRON.fused_columns!]), (200, [IRON.fused_bands_parts!, IRON.fused_column_pass!])]
                 old, new, launches = both(soft, noise(M, 128), noise(128, 64), noise(M))
                 @test old == new && launches == [templates]
             end
+            # An array that does not hold whole tiles is run as a stand-in
+            # that does. What the product stores for the pass to load is not
+            # copied to its stand-in before the launch.
+            W, x, b = map(NPUArray, (noise(200, 128), noise(128, 64), noise(200)))
+            quiet(() -> on_tile_kernels(() -> soft(W, x, b)))
+            launch = only(l.plan[] for l in Iterators.flatten(values(IRON.SCHEDULES))).launch
+            stand_ins = findall(!isnothing, launch.padded)
+            @test launch.stores[stand_ins] == [false, true, false] && launch.loads[stand_ins] == [true, false, true]
+            IRON.empty_plans!()
             # The layers of a network in one launch.
             mlp(x, W1, b1, W2, b2, W3, b3) = @fuse begin
                 h1 = BFloat16.(relu.(W1 * x .+ b1))
@@ -1100,6 +1114,12 @@ if npu_present()
             end
             old, new, launches = both(mlp, noise(128, 256), noise(512, 128), noise(512), noise(128, 512), noise(128), noise(10, 128), noise(10))
             @test old == new && launches == [[IRON.fused_columns!, IRON.fused_columns_parts!, IRON.fused_columns!]]
+            # Layers whose weights have no number of columns in common: tiles
+            # of one size for all, in parts that overlap.
+            for (N, templates) in [(1, [IRON.fused_bands_parts!, IRON.fused_bands_parts!, IRON.fused_columns_parts!]), (1024, fill(IRON.fused_columns_parts!, 3))]
+                old, new, launches = both(mlp, noise(784, N), noise(512, 784), noise(512), noise(512, 512), noise(512), noise(10, 512), noise(10))
+                @test old == new && launches == [templates]
+            end
             # Convolutions with their functions and pooling, whose weights the
             # host packs before the launch.
             lenet(x, w1, b1, w2, b2) = @fuse begin

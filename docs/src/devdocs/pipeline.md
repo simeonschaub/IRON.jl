@@ -427,11 +427,18 @@ program do. It is off (`ON_TILES`): the launches below are those of the
 designs of `src/linalg` and `src/nn`, which some sizes are still faster on.
 
 - [`fused_stages`](@ref) gives the calls of a stage, or `nothing` where there
-  is no kernel for it: a product of `BFloat16` matrices with its function
-  ([`fused_columns!`](@ref), or [`fused_columns_parts!`](@ref) for weights of
-  more columns than a core holds a tile of), followed by
-  [`fused_column_pass!`](@ref) for a function of columns too long for a tile
-  of the product, or a convolution ([`fused_conv!`](@ref)).
+  is no kernel for it: a product of `BFloat16` matrices with its function,
+  followed by [`fused_column_pass!`](@ref) for a function of columns too long
+  for a tile of the product, or a convolution ([`fused_conv!`](@ref)).
+- A product has two layouts. With many columns, a grid point is a tile of
+  columns of `x`, and its core loads all the weights
+  ([`fused_columns!`](@ref)). With few, a grid point is a band of the weights
+  and a share of the columns: the four cores of a column of the array share
+  the band, and the bands are dealt to the columns of the array
+  ([`fused_bands!`](@ref)). Weights of more columns than a core holds a tile
+  of are loaded in parts ([`fused_columns_parts!`](@ref),
+  [`fused_bands_parts!`](@ref)), which are a step apart and overlap where the
+  columns of a part do not divide those of the weights.
 - The kernel of a product is its template with the code of the stage's
   function where the template calls [`stage_column!`](@ref)
   ([`fused_kernel`](@ref), [`splice_stage!`](@ref)). Kernels with the same
@@ -441,6 +448,11 @@ designs of `src/linalg` and `src/nn`, which some sizes are still faster on.
   compiles and fits a core is taken, and [`fused_launch`](@ref) takes
   smaller ones where the kernels of a launch do not fit the cores of one
   design otherwise.
+- The streams of a design carry objects of one size, and a host sends a tile
+  that is less than an object with its padding, as a part of a transfer of
+  its own. [`fused_launch`](@ref) therefore also makes the stages of a launch
+  with tiles they have in common, and takes the launch whose transfers take
+  the least time ([`launch_transfers`](@ref), `transfer_time`).
 - `shares_launch` asks [`fused_launch`](@ref) for stages that all have
   kernels, so `partition!` still decides the launches. `lower_launch!` then
   replaces each `npu.stage` by its `nputile.stage`s
