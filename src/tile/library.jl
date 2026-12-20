@@ -6,7 +6,7 @@
 # file is part of the module `NPUTile`.
 
 using ..IRON: IRON, ConvKernel, conv_geometry, conv_images!, kernel_output, kernel_images, pack_conv_weights!
-using ..IRON: TILE_COLUMNS, TILE_ROWS, inverse_sqrt
+using ..IRON: CORE_COLUMNS, CORE_ROWS, inverse_sqrt
 import ..IRON: layernorm
 
 public normalized, Biased, BiasedSums, plus_residual, pack_dense, dense_rows
@@ -549,7 +549,7 @@ const DensePartsKernel = Union{typeof(dense_columns_parts!), typeof(dense_parts!
 # The columns of a tile of a kernel whose grid is over the tiles of `N`
 # columns: as many as leave a grid point for each of the 32 cores, and at most
 # a vector of them.
-dealt_columns(N::Integer) = clamp(prevpow(2, max(1, N ÷ (TILE_COLUMNS * TILE_ROWS))), 1, TILE_LANES)
+dealt_columns(N::Integer) = clamp(prevpow(2, max(1, N ÷ (CORE_COLUMNS * CORE_ROWS))), 1, TILE_LANES)
 
 # The columns of a tile of the dense kernel `f` for `N` columns.
 tile_columns(::Union{typeof(dense_columns!), typeof(dense_columns_parts!)}, N::Integer) = dealt_columns(N)
@@ -593,7 +593,7 @@ default_grid(::typeof(attention!), y, q, kv, x, bo, last, tiles) = (cld(size(q, 
 # With a head for each core of a column, the heads are computed side by side:
 # faster for every number of queries that was measured (16 to 128).
 preferred_kernel(::typeof(attention!), y, q, kv, x, bo, last, tiles::Constant) =
-    tiles[][4] == TILE_ROWS ? attention_heads! : attention!
+    tiles[][4] == CORE_ROWS ? attention_heads! : attention!
 
 # A dense layer that is called without tile sizes is dealt to the cores by the
 # tiles of its columns or by the tiles of rows of its weights: by whichever

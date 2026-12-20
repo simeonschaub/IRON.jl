@@ -18,10 +18,6 @@
 # points, and the runtime sequence of a launch is what differs. The sequence is
 # derived from the indices of the kernel's loads and stores (`analysis.jl`).
 
-# The columns of cores of a tile design, and the cores of a column.
-const TILE_COLUMNS = 8
-const TILE_ROWS = 4
-
 # The least stack a core of a tile design is given; it gets what its buffers
 # leave of its memory, but for `TILE_CORE_DATA` bytes, which are left for the
 # constants that the compiled code of a kernel keeps in memory.
@@ -106,8 +102,8 @@ const TILE_HEADER_BUFFER = HOST_BUFFERS
 # The FIFOs of a tile design.
 function tile_fifos(design::TileDesign)
     s = design.streams
-    wide(slot) = Tile{s.eltypes[slot], Tuple{TILE_ROWS * s.chunks[slot]}}
-    cols, rows = 1:TILE_COLUMNS, 1:TILE_ROWS
+    wide(slot) = Tile{s.eltypes[slot], Tuple{CORE_ROWS * s.chunks[slot]}}
+    cols, rows = 1:CORE_COLUMNS, 1:CORE_ROWS
     return (;
         own_in = ObjectFifo[ObjectFifo{wide(OWN_STREAM)}("own_in$c") for c in cols],
         own = ObjectFifo[ObjectFifo{stream_tile(s, OWN_STREAM)}("own$(r)_$c") for r in rows, c in cols],
@@ -123,7 +119,7 @@ function tile_runtime(design::TileDesign)
     f = tile_fifos(design)
     rt = Runtime()
     keys = Tuple(p.key for p in design.plans)
-    for c in 1:TILE_COLUMNS, r in 1:TILE_ROWS
+    for c in 1:CORE_COLUMNS, r in 1:CORE_ROWS
         endpoints = design.shared ? [consumer(f.own[r, c]), consumer(f.shared[c]), producer(f.out[r, c])] :
             [consumer(f.own[r, c]), producer(f.out[r, c])]
         worker = Worker(
@@ -133,7 +129,7 @@ function tile_runtime(design::TileDesign)
         )
         start!(rt, worker)
     end
-    for c in 1:TILE_COLUMNS
+    for c in 1:CORE_COLUMNS
         link!(rt, f.own_in[c] => f.own[:, c]; col = c - 1)
         design.shared && link!(rt, f.shared_in[c] => f.shared[c]; col = c - 1)
         link!(rt, f.out[:, c] => f.out_out[c]; col = c - 1)
@@ -150,7 +146,7 @@ is given to [`instructions`](@ref).
 """
 function canonical_program(design::TileDesign)
     rt, f = tile_runtime(design)
-    for c in 1:TILE_COLUMNS
+    for c in 1:CORE_COLUMNS
         fill!(rt, producer(f.own_in[c]), 1; wait = true)
         drain!(rt, consumer(f.out_out[c]), 2)
         design.shared && fill!(rt, producer(f.shared_in[c]), 3; wait = true)
@@ -179,14 +175,14 @@ fewer than four points is computed as one of four (see `grid_reach`).
 """
 function tile_shares(points::Integer)
     Share = @NamedTuple{column::Int, base::Int, rounds::Int}
-    points = max(points, TILE_ROWS)
-    rounds = cld(points, TILE_ROWS)
-    cols = min(TILE_COLUMNS, rounds)
+    points = max(points, CORE_ROWS)
+    rounds = cld(points, CORE_ROWS)
+    cols = min(CORE_COLUMNS, rounds)
     shares = Share[]
     given = 0
     for c in 1:cols
         r = rounds ÷ cols + (c <= rounds % cols)
-        push!(shares, (column = c, base = min(TILE_ROWS * given, points - TILE_ROWS * r), rounds = r))
+        push!(shares, (column = c, base = min(CORE_ROWS * given, points - CORE_ROWS * r), rounds = r))
         given += r
     end
     return shares
@@ -205,7 +201,7 @@ function launch_shares(grid::Dims)
     length(grid) == 1 && return tile_shares(first(grid))
     check_grid(grid)
     points = grid[2]
-    cols = min(TILE_COLUMNS, points)
+    cols = min(CORE_COLUMNS, points)
     given = 0
     return map(1:cols) do c
         rounds = points ÷ cols + (c <= points % cols)
@@ -218,9 +214,9 @@ end
 function check_grid(grid::Dims)
     length(grid) <= 2 ||
         throw(KernelError("a grid has one or two axes; $grid has $(length(grid))"))
-    (length(grid) == 1 || grid[1] == TILE_ROWS) || throw(
+    (length(grid) == 1 || grid[1] == CORE_ROWS) || throw(
         KernelError(
-            "the first axis of a grid of two axes has $TILE_ROWS points, one for each core of a column; \
+            "the first axis of a grid of two axes has $CORE_ROWS points, one for each core of a column; \
             the grid $grid has $(grid[1])"
         )
     )
@@ -230,14 +226,14 @@ end
 # The grid point of core `r` of a column in round `t` (from 0), as the values
 # of the grid axes.
 function share_point(grid::Dims, share, r::Int, t::Int)
-    length(grid) == 1 && return Dict{IndexVariable, Int}(GridAxis(1) => share.base + r + TILE_ROWS * t)
+    length(grid) == 1 && return Dict{IndexVariable, Int}(GridAxis(1) => share.base + r + CORE_ROWS * t)
     return Dict{IndexVariable, Int}(GridAxis(1) => r, GridAxis(2) => share.base + 1 + t)
 end
 
 # How many elements the origin of the tile of `m` moves by from one round of a
 # column to the next.
 round_stride(grid::Dims, m::TileMapping) =
-    length(grid) == 1 ? TILE_ROWS * tile_stride(m, GridAxis(1)) : tile_stride(m, GridAxis(2))
+    length(grid) == 1 ? CORE_ROWS * tile_stride(m, GridAxis(1)) : tile_stride(m, GridAxis(2))
 
 """
     grid_reach(grid) -> Dims
@@ -247,7 +243,7 @@ four cores of a column compute four points along the first axis, so a grid
 with fewer has points past its end, whose tiles are in the padding of the
 arrays.
 """
-grid_reach(grid::Dims) = (max(first(grid), TILE_ROWS), Base.tail(grid)...)
+grid_reach(grid::Dims) = (max(first(grid), CORE_ROWS), Base.tail(grid)...)
 
 # --- the stages of a launch ------------------------------------------------------------------
 
@@ -398,15 +394,15 @@ function access_parts(ctx::StreamContext, m::TileMapping, values::Dict{IndexVari
     # that one object holds.
     strides = cumprod(Int[1; collect(Int, m.padded)[1:(end - 1)]])
     tile = Tuple{Int, Int}[(a.shape[d], strides[d]) for d in length(a.shape):-1:1]
-    cores = per_core(ctx) ? TILE_ROWS : 1
+    cores = per_core(ctx) ? CORE_ROWS : 1
     contiguous = length(merged_dims(tile)) == 1 && merged_dims(tile)[1][2] == 1
     pattern(offset, dims) = AccessPattern(offset, merged_dims(dims))
     part(offset, dims) = buffer => pattern(offset, dims)
     # The cores of a column as a dimension of a pattern, where their tiles are
     # a positive step apart; otherwise every core's object is a part of its own.
     stepped = per_core(ctx) && along >= 1
-    core_dims = stepped ? Tuple{Int, Int}[(TILE_ROWS, along)] : Tuple{Int, Int}[]
-    core_offsets = (per_core(ctx) && !stepped) ? Int[(r - 1) * along for r in 1:TILE_ROWS] : Int[0]
+    core_dims = stepped ? Tuple{Int, Int}[(CORE_ROWS, along)] : Tuple{Int, Int}[]
+    core_offsets = (per_core(ctx) && !stepped) ? Int[(r - 1) * along for r in 1:CORE_ROWS] : Int[0]
 
     if len >= X
         # Whole objects: `X` elements are `c` whole steps of dimension `d` of
@@ -555,7 +551,7 @@ function round_script(design::TileDesign, stage::StageLaunch, column, round::Int
         return (; ordered = true, transfers = Any[(slot, some, true) for (slot, some) in ordered])
     end
     transfers = Any[(slot, parts[slot], false) for slot in 1:3 if slot != long && !isempty(parts[slot])]
-    bytes = chunk_bytes(design.streams, long) * (long == SHARED_STREAM ? 1 : TILE_ROWS)
+    bytes = chunk_bytes(design.streams, long) * (long == SHARED_STREAM ? 1 : CORE_ROWS)
     for some in whole_objects(parts[long], bytes, eltypes)
         push!(transfers, (long, some, true))
     end
@@ -614,7 +610,7 @@ same_rounds(stage::StageLaunch, slot::Int) = slot == SHARED_STREAM &&
 # take: the objects of a header for each of its four cores.
 function header_elements(design::TileDesign)
     T, X = design.streams.eltypes[OWN_STREAM], design.streams.chunks[OWN_STREAM]
-    return TILE_ROWS * header_objects(T, X, design.words) * X
+    return CORE_ROWS * header_objects(T, X, design.words) * X
 end
 
 # The elements of the header buffer of a launch of `stages` stages, and where
@@ -622,7 +618,7 @@ end
 # bytes as the largest object of a stream has.
 function header_layout(design::TileDesign, stages::Int)
     T = design.streams.eltypes[OWN_STREAM]
-    filler = stages * TILE_COLUMNS * header_elements(design)
+    filler = stages * CORE_COLUMNS * header_elements(design)
     padding = cld(maximum(slot -> chunk_bytes(design.streams, slot), 1:3), sizeof(T))
     return (; filler, length = filler + padding)
 end
@@ -652,15 +648,15 @@ function header_words(design::TileDesign, stages::Vector{StageLaunch})
             Int32(x)
         end
         grid = stage.plan.grid
-        for share in launch_shares(grid), r in 1:TILE_ROWS
+        for share in launch_shares(grid), r in 1:CORE_ROWS
             here, next = share_point(grid, share, r, 0), share_point(grid, share, r, 1)
             point(axis) = get(here, GridAxis(axis), 1)
             step(axis) = get(next, GridAxis(axis), 1) - point(axis)
             header = Int32[stage.kind, share.rounds, point(1), step(1), point(2), step(2), fields...]
-            start = ((index - 1) * TILE_COLUMNS + share.column - 1) * TILE_ROWS * objects * per
+            start = ((index - 1) * CORE_COLUMNS + share.column - 1) * CORE_ROWS * objects * per
             for (w, word) in enumerate(header)
                 o, k = divrem(w - 1, per)
-                words[start + (o * TILE_ROWS + (r - 1)) * per + k + 1] = word
+                words[start + (o * CORE_ROWS + (r - 1)) * per + k + 1] = word
             end
         end
     end
@@ -724,7 +720,7 @@ function launch_program(design::TileDesign, stages::Vector{StageLaunch}, lengths
                 slot -> StreamContext(design, stage, slot, share, lengths, layout.filler)
             end
             header = TILE_HEADER_BUFFER => AccessPattern(
-                ((index - 1) * TILE_COLUMNS + c - 1) * header_elements(design), [(header_elements(design), 1)],
+                ((index - 1) * CORE_COLUMNS + c - 1) * header_elements(design), [(header_elements(design), 1)],
             )
             endpoints = (producer(f.own_in[c]), design.shared ? producer(f.shared_in[c]) : nothing, consumer(f.out_out[c]))
             whole = [stream_parts(context(slot)) for slot in 1:3]

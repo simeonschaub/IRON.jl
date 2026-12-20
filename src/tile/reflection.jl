@@ -4,9 +4,6 @@
 
 # --- the program memory of a core -----------------------------------------------------------
 
-# The bytes of a core's program memory.
-const PROGRAM_MEMORY = 16 * 1024
-
 # The bytes of code in the 32-bit ELF file `path`: its loaded segments that
 # are executable.
 function elf_code_bytes(path::AbstractString)
