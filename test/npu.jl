@@ -121,6 +121,14 @@ end
 # `fs`: the same numbers, and a NaN where the host has one. A zero may have the
 # other sign, which the vector unit's negation does not keep. The first element
 # that differs is shown.
+#
+# The comparison is exact, so it is for functions that a core computes without
+# rounding. The vector unit's `Float32` adder is not one in general: it aligns
+# the operand with the smaller exponent to the last place of the other without
+# guard bits, so a sum or difference is exact only where that drops no bits, and
+# is otherwise off by up to `1.5 * eps(max(abs(a), abs(b)))`. It also reads a
+# subnormal number as zero. The tests that call this say why their functions
+# are exact for their inputs, none of which is subnormal.
 function agrees(got, fs::Tuple, a::Vector, b::Vector)
     agreed = true
     for j in eachindex(fs)
@@ -150,6 +158,9 @@ if npu_present()
         small = Float32[rand(rng) * 16 - 8 for _ in 1:64]
 
         @testset "signs and comparisons of Float32 lanes" begin
+            # Exact: none of these adds two numbers that are not zero. A
+            # negation is of one accumulator, `max` and `min` subtract a zero or
+            # from a zero, and the others compare and select bits.
             fs = ((x, y) -> -x, (x, y) -> abs(x), (x, y) -> copysign(x, y))
             got = on_core(fs, 16, a, b)
             @test agrees(got, fs, a, b)
@@ -177,7 +188,8 @@ if npu_present()
             got = on_core(fs, 16, x, x, Int32)
             @test agrees(got, fs, x, x)
             # With a narrowing in the same core, which sets how the core rounds
-            # what it narrows: the float adder rounds as before.
+            # what it narrows: the float adder rounds as before. The sum is of
+            # two integers below 2^24, so it is exact.
             wide = rand(rng, Int32(-70000):Int32(70000), 64)
             narrowed = on_core(((x, y) -> round(x) + Vec{16, Float32}(Vec{16, Int32}(clamp(y >> 1, Int16))),), 16, quarters, wide)
             @test only(narrowed) == round.(quarters) .+ clamp.(wide .>> 1, Int16)
@@ -217,6 +229,8 @@ if npu_present()
                 (x, y) -> -x, (x, y) -> abs(x), (x, y) -> copysign(x, y), (x, y) -> sign(x), (x, y) -> x^2,
                 (x, y) -> clamp(x, -1, 2), (x, y) -> ifelse(x <= y, x, y), (x, y) -> ifelse(x == y, -x, y),
             )
+            # Exact: the square is one product, which `Float32` holds whole, and
+            # is rounded once to `BFloat16`; the others add nothing.
             x, y = h([c; c]), h([d; d])
             got = on_core(fs, 32, x, y)
             @test agrees(got, fs, x, y)
@@ -231,7 +245,8 @@ if npu_present()
             wanted = [f.(Float64.(x), Float64.(y)) for f in fs]
             # Within one place of a `BFloat16`.
             @test all(isapprox(Float64.(got[j]), wanted[j]; rtol = 2.0^-7) for j in eachindex(fs))
-            # Integer lanes of the same width, 32 at a time.
+            # Integer lanes of the same width, 32 at a time. `x + x` has two
+            # operands of one exponent, which the adder adds exactly.
             x = h(quarters)
             got = on_core(((x, y) -> trunc(Int16, x), (x, y) -> Vec{32, Int16}(x + x)), 32, x, x, Int16)
             @test got[1] == trunc.(Int16, x) && got[2] == trunc.(Int16, x .+ x)
@@ -278,6 +293,7 @@ if npu_present()
                 (x, y) -> -x, (x, y) -> abs(x), (x, y) -> copysign(x, y), (x, y) -> max(x, y), (x, y) -> min(x, y),
                 (x, y) -> ifelse(x < y, x, 2y), (x, y) -> ifelse(x <= y, 2x, y), (x, y) -> muladd(x, y, x),
             )
+            # Scalar float arithmetic is software routines that round correctly.
             x, y = c[1:16], d[1:16]
             got = on_core(fs, nothing, x, y)
             @test agrees(got[1:7], fs[1:7], x, y)

@@ -375,7 +375,18 @@ if npu_present()
     @testset "tile kernels on the NPU" begin
         quiet(f) = redirect_stdio(f; stdout = devnull, stderr = devnull)
         rng = Xoshiro(7)
+        # Small integers. The `Float32` adder of a core aligns the operand with
+        # the smaller exponent to the last place of the other without guard
+        # bits, so a sum is exact only where that drops no bits. Sums of
+        # products of these are integers below 2^24, of which it drops none:
+        # the results of such kernels are compared with the host's by `==`.
         ints(dims...) = BFloat16.(rand(rng, -4:4, dims...))
+        # Whether `got`, results that a core rounded to `BFloat16` from sums of
+        # numbers that are not small integers, are the host's `want`: the adder
+        # and the host round such sums in different places, so each is the
+        # host's or a `BFloat16` next to it, or within `atol` of it where a sum
+        # cancels.
+        close_to(got, want; atol) = all(isapprox.(Float32.(got), Float32.(want); rtol = 2.0f0^-7, atol))
         relu = TileKernels.relu
 
         @testset "a kernel of the user's" begin
@@ -475,7 +486,9 @@ if npu_present()
             @test IRON.run_counts().runs == 1
             H = Array(h)
             @test isapprox(Float32.(H), layernorm(Float32.(X)); rtol = 1.0e-2, atol = 2.0e-2)
-            @test Array(y) == BFloat16.(relu.(Float32.(W) * Float32.(H) .+ Float32.(B)))
+            # A sum of 128 products below 256, each addition within 1.5 units
+            # in its last place of 1.5e-5.
+            @test close_to(Array(y), BFloat16.(relu.(Float32.(W) * Float32.(H) .+ Float32.(B))); atol = 3.0f-3)
         end
 
         @testset "a layer in parts, with a residual" begin
@@ -494,7 +507,9 @@ if npu_present()
 
         @testset "results in Float32, programs on one design" begin
             M, K, N = 40, 128, 16
-            W, X, B = ints(M, K), BFloat16.(randn(rng, Float32, K, N)), ints(M)
+            # Multiples of 1/64 below 8: aligning one to another drops no bits,
+            # so the differences of `below_largest!` are exact.
+            W, X, B = ints(M, K), BFloat16.(round.(randn(rng, Float32, K, N) .* 64) ./ 64), ints(M)
             h, y = NPUArray{BFloat16}(undef, K, N), NPUArray{Float32}(undef, 48, N)
             x, wb = NPUArray(X), NPUArray(nt.pack_dense(W, B; rows = 16))
             z = NPUArray{BFloat16}(undef, K, N)
