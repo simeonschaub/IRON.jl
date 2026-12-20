@@ -176,18 +176,20 @@ end
 
 # The most elements of a packed tile of weights: two of them are on a core's
 # stream at a time.
-const DENSE_TILE_ELEMENTS = 4224
+const DENSE_TILE_ELEMENTS = 8256
 
 """
     IRON.dense_rows(W; parts = 1) -> Int
 
 The rows of a tile of the weights `W` that [`IRON.pack_dense`](@ref) makes by
-default: the most of 128, 64, 32 and 16 that keep a tile with its bias within
-$DENSE_TILE_ELEMENTS elements.
+default: the most of 64, 32 and 16 that keep a tile with its bias within
+$DENSE_TILE_ELEMENTS elements. A core accumulates 64 rows at a time, which is
+the fastest for each; a design of several kernels may only have room for
+smaller tiles.
 """
 function dense_rows(W::AbstractMatrix; parts::Integer = 1)
     K = size(W, 2) ÷ parts
-    for rows in (128, 64, 32, 16)
+    for rows in (64, 32, 16)
         rows * (K + 1) <= DENSE_TILE_ELEMENTS && return rows
     end
     throw(KernelError("weights of $K columns do not fit a core 16 rows at a time: pack them in `parts`, for `IRON.dense_parts!`"))
@@ -285,6 +287,35 @@ function dense_parts!(y, wb, x, r, f::F, parts::Int, tiles) where {F}
 end
 
 """
+    IRON.dense_columns_parts!(y, wb, x, r, f, parts, tiles)
+
+The layer of [`IRON.dense_parts!`](@ref) as a tile kernel over the columns of
+`x`, for many columns: a grid point is `tn` columns, for which a core is sent
+`x` in `parts` tiles of `K / parts` rows and, for each, the weights of every
+tile of rows. `tiles` is `(tm, tn, K / parts, M)`.
+"""
+function dense_columns_parts!(y, wb, x, r, f::F, parts::Int, tiles) where {F}
+    tm, tn, Kp, M = tiles
+    j = bid(1)
+    residual = load(r, (1, j), (M, tn))
+    # The sums of every tile of rows, side by side.
+    sums = zeros(Tile{Float32}, tm, tn * (M ÷ tm))
+    for p in 1:parts
+        xs = load(x, (p, j), (Kp, tn))
+        for i in 1:num_tiles(y, 1, (tm, tn))
+            w, bias = unpack_dense(load(wb, (1, (p - 1) * (M ÷ tm) + i), (tm * Kp + tm, 1)), Val(tm), Val(Kp))
+            acc = subtile(sums, (1, (i - 1) * tn + 1), (tm, tn))
+            muladd(w, xs, acc)
+            acc .= acc .+ Float32.(bias)
+        end
+    end
+    for i in 1:num_tiles(y, 1, (tm, tn))
+        store(y, (i, j), f(subtile(sums, (1, (i - 1) * tn + 1), (tm, tn)), tile_rows(residual, (i - 1) * tm, Val(tm))))
+    end
+    return nothing
+end
+
+"""
     IRON.layernorm!(y, x, tiles)
 
 `y = layernorm(x)` as a tile kernel: a grid point is `tn` columns. `tiles` is
@@ -308,14 +339,19 @@ The elements of one block of `kb` keys of `d` rows with their values, as
 attention_block(d::Integer, kb::Integer) = 2 * d * kb + kb
 
 """
-    IRON.attention_cache(d, context; kb = 16, heads = 1) -> Matrix{BFloat16}
+    IRON.attention_cache(d, context; kb = 16, heads = 1, rows = IRON.attention_block(d, kb)) -> Matrix{BFloat16}
 
 An empty cache of keys and values for [`IRON.attention!`](@ref): a column for
-every block of `kb` keys, none of which is visible yet.
+every block of `kb` keys, none of which is visible yet. With more `rows` than
+a block has elements, a column ends with zeros: a kernel that loads a column
+of the size of the other tiles on its stream needs no padding for it.
 """
-function attention_cache(d::Integer, context::Integer; kb::Integer = 16, heads::Integer = 1)
-    cache = zeros(BFloat16, attention_block(d, kb), cld(context, kb))
-    cache[(2 * d * kb + 1):end, :] .= BFloat16(ATTENTION_HIDDEN)
+function attention_cache(
+        d::Integer, context::Integer; kb::Integer = 16, heads::Integer = 1, rows::Integer = attention_block(d, kb),
+    )
+    rows >= attention_block(d, kb) || throw(ArgumentError("a block of $kb keys of $d rows has $(attention_block(d, kb)) elements, more than $rows rows"))
+    cache = zeros(BFloat16, rows, cld(context, kb))
+    cache[(2 * d * kb + 1):(2 * d * kb + kb), :] .= BFloat16(ATTENTION_HIDDEN)
     return cache
 end
 
@@ -351,7 +387,7 @@ end
 """
     IRON.cached(block, h, tiles) -> (keys, values, hidden)
 
-The parts of head `h` in `block`, a tile that is a block of a cache of keys
+The parts of head `h` in `block`, a tile that is a column of a cache of keys
 and values (see [`IRON.remember!`](@ref)), in a tile kernel: the keys, a row
 each, the values, a column each, and what is added to the scores of each key.
 `tiles` is `(d, tn, kb, heads)`, as for [`IRON.attention!`](@ref).
@@ -359,7 +395,7 @@ each, the values, a column each, and what is added to the scores of each key.
 @inline function cached(block::Tile, h::Int, tiles)
     d, _, kb, heads = tiles
     dh = d ÷ heads
-    flat = reshape(block, 2 * d * kb + kb)
+    flat = reshape(block, length(block))
     keys = reshape(subtile(flat, ((h - 1) * kb * dh + 1,), (kb * dh,)), kb, dh)
     values = reshape(subtile(flat, (d * kb + (h - 1) * dh * kb + 1,), (dh * kb,)), dh, kb)
     return keys, values, subtile(flat, (2 * d * kb + 1,), (kb,))
@@ -433,6 +469,10 @@ columns of the queries `q`, for which a core is sent the cache `kv` (see
 `last`. The softmax is computed as the blocks arrive: a core keeps the largest
 score and the sum so far for every query and head, so the weights never leave
 it and a text can have any number of keys. `tiles` is `(d, tn, kb, heads)`.
+
+With four heads and no grid given, `@npu` launches
+[`IRON.attention_heads!`](@ref) instead, which computes the same with a head
+on each core of a column.
 """
 function attention!(y, q, kv, x, bo, last::Int, tiles)
     d, tn, kb, heads = tiles
@@ -539,8 +579,18 @@ default_grid(::typeof(conv!), y, w, x, kernel::Constant) = (cld(size(x, 2), kern
 # --- the tiles and the grid a library kernel takes by default -----------------------------
 
 const DenseKernel = Union{typeof(dense_columns!), typeof(dense!)}
+const DensePartsKernel = Union{typeof(dense_columns_parts!), typeof(dense_parts!)}
 
-function default_tiles(::DenseKernel, y, wb, x, pre, f)
+# The columns of a tile of a kernel whose grid is over the tiles of `N`
+# columns: as many as leave a grid point for each of the 32 cores, and at most
+# a vector of them.
+dealt_columns(N::Integer) = clamp(prevpow(2, max(1, N ÷ (TILE_COLUMNS * TILE_ROWS))), 1, TILE_LANES)
+
+# The columns of a tile of the dense kernel `f` for `N` columns.
+tile_columns(::Union{typeof(dense_columns!), typeof(dense_columns_parts!)}, N::Integer) = dealt_columns(N)
+tile_columns(::Union{typeof(dense!), typeof(dense_parts!)}, N::Integer) = TILE_LANES
+
+function default_tiles(f::DenseKernel, y, wb, x, pre, g)
     K = size(x, 1)
     tm, extra = divrem(size(wb, 1), K + 1)
     (extra == 0 && tm % TILE_LANES == 0) || throw(
@@ -549,12 +599,12 @@ function default_tiles(::DenseKernel, y, wb, x, pre, f)
             input and tiles of a multiple of $TILE_LANES rows: see `IRON.pack_dense`"
         )
     )
-    return (tm, TILE_LANES, K)
+    return (tm, tile_columns(f, size(x, 2)), K)
 end
 default_grid(::typeof(dense_columns!), y, wb, x, pre, f, tiles) = (cld(size(x, 2), tiles[][2]),)
 default_grid(::typeof(dense!), y, wb, x, pre, f, tiles) = (size(wb, 2),)
 
-function default_tiles(::typeof(dense_parts!), y, wb, x, r, f, parts)
+function default_tiles(f::DensePartsKernel, y, wb, x, r, g, parts)
     M, K = size(y, 1), size(x, 1)
     Kp = K ÷ parts
     tm = size(wb, 1) ÷ (Kp + 1)
@@ -564,9 +614,10 @@ function default_tiles(::typeof(dense_parts!), y, wb, x, r, f, parts)
             with tiles of whole rows: see `IRON.pack_dense`"
         )
     )
-    return (tm, TILE_LANES, Kp, M)
+    return (tm, tile_columns(f, size(x, 2)), Kp, M)
 end
 default_grid(::typeof(dense_parts!), y, wb, x, r, f, parts, tiles) = (size(y, 1) ÷ tiles[][1],)
+default_grid(::typeof(dense_columns_parts!), y, wb, x, r, f, parts, tiles) = (cld(size(x, 2), tiles[][2]),)
 
 # The columns of a tile of `M` rows that a core normalizes at a time.
 norm_columns(M::Integer) = clamp(prevpow(2, max(1, 2048 ÷ M)), 1, TILE_LANES)
@@ -574,13 +625,31 @@ default_tiles(::typeof(layernorm!), y, x) = (size(x, 1), norm_columns(size(x, 1)
 default_grid(::typeof(layernorm!), y, x, tiles) = (cld(size(x, 2), tiles[][2]),)
 
 default_grid(::typeof(attention!), y, q, kv, x, bo, last, tiles) = (cld(size(q, 2), tiles[][2]),)
+# With a head for each core of a column, the heads are computed side by side:
+# faster for every number of queries that was measured (16 to 128).
+preferred_kernel(::typeof(attention!), y, q, kv, x, bo, last; tiles = nothing) =
+    tiles !== nothing && tiles[4] == TILE_ROWS ? attention_heads! : attention!
+
+# A dense layer is dealt to the cores by the tiles of its columns or by the
+# tiles of rows of its weights: by whichever there are more of, so that more
+# cores share it.
+function preferred_kernel(f::DenseKernel, y, wb, x, pre, g; tiles = nothing)
+    tiles === nothing || return f
+    N = size(x, 2)
+    return cld(N, dealt_columns(N)) >= size(wb, 2) ? dense_columns! : dense!
+end
+function preferred_kernel(f::DensePartsKernel, y, wb, x, r, g, parts; tiles = nothing)
+    tiles === nothing || return f
+    N = size(x, 2)
+    return cld(N, dealt_columns(N)) >= size(wb, 2) ÷ parts ? dense_columns_parts! : dense_parts!
+end
 default_grid(::typeof(attention_heads!), y, q, kv, x, bo, last, tiles) = (tiles[][4], cld(size(q, 2), tiles[][2]))
 
 # --- the tile sizes a library kernel can take -----------------------------------------------
 
 function candidate_tiles(f::DenseKernel, y, wb, x, pre, g)
     tm, tn, K = default_tiles(f, y, wb, x, pre, g)
-    return [(tm, columns, K) for columns in (tn, 2tn, 4tn, tn ÷ 2, tn ÷ 4)]
+    return unique!([(tm, columns, K) for columns in (tn, 2tn, 4tn, tn ÷ 2, tn ÷ 4) if columns >= 1])
 end
 
 function candidate_tiles(::typeof(layernorm!), y, x)

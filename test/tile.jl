@@ -144,13 +144,21 @@ end
         T = Tuple{A(2), A(2), A(2), A(1), typeof(TileKernels.relu_bias), typeof(Constant((32, 16, 128)))}
         kernel = IRON.tile_kernel(TileKernels.dense_columns!, T)
         streams = IRON.design_streams([kernel])
-        @test streams.eltypes == (BFloat16, BFloat16, BFloat16) && streams.chunks == (128 * 16, 32 * 128, 32 * 16)
+        # The tiles of the weights and of the bias, 8192 and 64 bytes, take
+        # turns on the shared stream: its objects are a part of the larger, so
+        # that the smaller is not sent with 127 times its size of padding.
+        @test streams.eltypes == (BFloat16, BFloat16, BFloat16) && streams.chunks == (128 * 16, 32 * 128 ÷ 16, 32 * 16)
+        @test IRON.shared_object_bytes([8192, 64], [1, 1]) == 512
+        # A small tile that is loaded once does not make the objects smaller.
+        @test IRON.shared_object_bytes([8192, 1024], [1, 0]) == 8192
+        @test IRON.shared_object_bytes([8256], [1]) == 8256
         core = IRON.core_plan(kernel, streams)
-        # The tiles of the operands are used where they arrive, and the result
-        # is computed in the object that is sent.
-        @test all(l -> l.hold == 0, values(core.loads))
+        # The tile of the input and that of the bias are used where they
+        # arrive, the tile of the weights is copied from its 16 objects, and
+        # the result is computed in the object that is sent.
+        @test sort([(l.chunks, l.hold) for l in values(core.loads)]) == [(1, 0), (1, 0), (16, 1)]
         @test count(s -> s.bound, values(core.stores)) == 1
-        @test core.scratch == Type[Tile{Float32, Tuple{32, 16}}]
+        @test core.scratch == Type[Tile{BFloat16, Tuple{32, 128}}, Tile{Float32, Tuple{32, 16}}]
         design = IRON.TileDesign([core])
         mlir = generate_mlir(IRON.canonical_program(design))
         @test count("aie.core", mlir) == 32 && occursin("memref.reinterpret_cast", mlir)
@@ -222,7 +230,19 @@ end
         y, x = zeros(BFloat16, 128, 64), zeros(BFloat16, 128, 64)
         @test IRON.default_tiles(IRON.layernorm!, y, x) == (128, 16)
         @test IRON.default_tiles(IRON.layernorm!, zeros(BFloat16, 512, 4), zeros(BFloat16, 512, 4)) == (512, 4)
-        @test IRON.dense_rows(zeros(BFloat16, 512, 128)) == 32 && IRON.dense_rows(zeros(BFloat16, 64, 16)) == 128
+        @test IRON.dense_rows(zeros(BFloat16, 512, 128)) == 64 && IRON.dense_rows(zeros(BFloat16, 64, 16)) == 64 &&
+            IRON.dense_rows(zeros(BFloat16, 128, 512)) == 16
+        # A dense layer is dealt by its columns or by the rows of its weights:
+        # by what gives more grid points.
+        wb, relu_biased = zeros(BFloat16, 64 * 129, 8), IRON.Biased(TileKernels.relu)
+        for (N, kernel, tiles, grid) in ((1024, IRON.dense_columns!, (64, 16, 128), (64,)), (16, IRON.dense_columns!, (64, 1, 128), (16,)), (2, IRON.dense!, (64, 16, 128), (8,)))
+            args = (zeros(BFloat16, 512, N), wb, zeros(BFloat16, 128, N), identity, relu_biased)
+            for asked in (IRON.dense!, IRON.dense_columns!)
+                call = IRON.tile_call(asked, args)
+                @test call.f === kernel && call.args[end] === Constant(tiles) && call.grid == grid
+            end
+        end
+        @test IRON.tile_call(IRON.dense!, (zeros(BFloat16, 512, 1024), wb, zeros(BFloat16, 128, 1024), identity, relu_biased); tiles = (64, 16, 128)).f === IRON.dense!
         W, b = BFloat16.(reshape(1:(48 * 16), 48, 16) .% 7), BFloat16.(1:48)
         packed = IRON.pack_dense(W, b; rows = 32)
         @test size(packed) == (32 * 17, 2)
@@ -271,9 +291,13 @@ if npu_present()
                 W, X, B = ints(M, K), ints(K, N), ints(M)
                 y, wb, x = NPUArray{BFloat16}(undef, M, N), NPUArray(IRON.pack_dense(W, B)), NPUArray(X)
                 expected = BFloat16.(relu.(Float32.(W) * Float32.(X) .+ Float32.(B)))
-                for kernel in (IRON.dense_columns!, IRON.dense!)
+                # By default, the kernel with more grid points for these sizes.
+                quiet(() -> @npu IRON.dense!(y, wb, x, identity, IRON.Biased(relu)))
+                @test Array(y) == expected
+                tiles = (IRON.dense_rows(W), 16, K)
+                for (kernel, grid) in (IRON.dense_columns! => (cld(N, 16),), IRON.dense! => (size(wb, 2),))
                     fill!(y, 0)
-                    quiet(() -> @npu kernel(y, wb, x, identity, IRON.Biased(relu)))
+                    quiet(() -> @npu grid = grid tiles = tiles kernel(y, wb, x, identity, IRON.Biased(relu)))
                     @test Array(y) == expected
                 end
             end
@@ -297,7 +321,9 @@ if npu_present()
                 cache = IRON.attention_cache(d, context; kb, heads)
                 foreach(p -> IRON.remember!(cache, p, Ks[:, p], Vs[:, p]; kb, heads), 1:last)
                 y, q, kv, x, bo = NPUArray{BFloat16}(undef, d, N), NPUArray(Q), NPUArray(cache), NPUArray(X), NPUArray(BO)
-                quiet(() -> @npu tiles = (d, 16, kb, heads) IRON.attention!(y, q, kv, x, bo, last))
+                # With the grid given, the kernel is the one that is named.
+                @test IRON.tile_call(IRON.attention!, (y, q, kv, x, bo, last); tiles = (d, 16, kb, heads)).f === IRON.attention_heads!
+                quiet(() -> @npu grid = (cld(N, 16),) tiles = (d, 16, kb, heads) IRON.attention!(y, q, kv, x, bo, last))
                 expected = Float32.(X) .+ Float32.(BO)
                 for h in 1:heads
                     rows = ((h - 1) * dh + 1):(h * dh)

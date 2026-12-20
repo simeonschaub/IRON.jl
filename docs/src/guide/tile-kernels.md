@@ -140,11 +140,12 @@ wb = NPUArray(IRON.pack_dense(W, b))             # weights and bias, a tile to a
 
 - [`IRON.dense_columns!`](@ref) deals the columns of `x` to the cores, and
   [`IRON.dense!`](@ref) the rows of the weights; the first is for a batch, the
-  second for a token at a time. They take the weights with the bias packed
-  into one array ([`IRON.pack_dense`](@ref)), so that a core gets all it needs
-  for a tile of the result in one transfer. With the weights and the bias as
-  two arrays, as in the kernel above, the host needs a transfer for each, in
-  turns, and a launch takes ten times as long.
+  second for a token at a time. Without a grid and tiles, `@npu` and `@tile`
+  launch whichever of the two has more grid points for the sizes of the
+  arrays ([`IRON.preferred_kernel`](@ref)), so that more cores share the
+  layer. They take the weights with the bias packed into one array
+  ([`IRON.pack_dense`](@ref)), so that a core gets all it needs for a tile of
+  the result in one transfer.
 - [`IRON.attention!`](@ref) computes attention over a cache of keys and values
   with an online softmax: the weights never leave the core, and a text can have
   any number of keys. [`IRON.attention_cache`](@ref) and
@@ -158,6 +159,34 @@ wb = NPUArray(IRON.pack_dense(W, b))             # weights and bias, a tile to a
   weights in parts, and adds the products up.
 - [`IRON.conv!`](@ref) is a convolution of images, a
   [`ConvKernel`](@ref IRON.ConvKernel), on a grid of the images.
+
+## Loads that take turns
+
+Every tile that a launch moves is a part of a transfer, and a shim tile has 16
+buffer descriptors for the parts of all its transfers. Tiles of one array that
+follow each other in memory are one part. Two loads in a loop that share a
+stream take turns, though, so every iteration is at least two parts. The
+kernel at the top of this page does that with `W` and `b`, and its launch
+takes 1.3 to 1.7 times as long as the same layer with packed weights. Loading
+the small array once, before the loop, makes it one part again:
+
+```julia
+bias = load(b, (1,), (M,))                         # all of it, with `M` in `tiles`
+for i in 1:num_tiles(W, 1, (tm, K))
+    w = load(W, (i, 1), (tm, K))
+    acc = muladd(w, xs, zeros(Tile{Float32}, tm, tn))
+    store(y, (i, j), BFloat16.(relu.(acc .+ Float32.(subtile(bias, ((i - 1) * tm + 1,), (tm,))))))
+end
+```
+
+This kernel is as fast as the library's. [`IRON.tile_report`](@ref) lists the
+parts and the padding of every load of a launch.
+
+The objects of a stream are as large as the largest tile that is loaded on it,
+and a smaller tile is padded to an object. Where a small tile and a much
+larger one take turns on the stream that the cores of a column share, IRON
+makes the objects a part of the larger tile instead, which a core then copies
+together.
 
 ## Grids
 

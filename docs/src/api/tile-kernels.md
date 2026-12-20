@@ -36,6 +36,7 @@ reduce_rows
 dense_columns!
 dense!
 dense_parts!
+dense_columns_parts!
 pack_dense
 dense_rows
 Biased
@@ -53,6 +54,7 @@ cached
 attend_block!
 ATTENTION_HIDDEN
 conv!
+preferred_kernel
 default_tiles
 default_grid
 ```
