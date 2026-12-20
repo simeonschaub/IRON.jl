@@ -62,7 +62,7 @@ end
 argument_names(kernel::TileKernel) = Dict{Int, String}(arg => "arg$arg" for arg in kernel.arrays)
 
 """
-    IRON.tile_report([io], call::TileCall; program = false)
+    nt.report([io], call::TileCall; program = false)
 
 Print what the tile kernel of `call` compiles to for its arguments and grid:
 every load and store with the tiles it moves, as derived from its indices; the
@@ -71,7 +71,7 @@ or keeps a copy; the memory of a core; and with `program`, the program memory
 its code takes, for which the design is built. `@device_code_tiles` makes the
 call from an expression.
 """
-function tile_report(io::IO, call::TileCall; program::Bool = false)
+function NPUTile.report(io::IO, call::TileCall; program::Bool = false)
     kernel = analyzed(call)
     plan = plan_launch(
         kernel; sizes = map(size, array_arguments(call)), call.grid, integers = integer_values(call),
@@ -115,14 +115,13 @@ function tile_report(io::IO, call::TileCall; program::Bool = false)
     end
     return nothing
 end
-tile_report(call::TileCall; kwargs...) = tile_report(stdout, call; kwargs...)
+NPUTile.report(call::TileCall; kwargs...) = NPUTile.report(stdout, call; kwargs...)
 
-report_call(f, args::Tuple; grid = nothing, tiles = nothing, kwargs...) =
-    tile_report(tile_call(f, args; grid, tiles); kwargs...)
-mlir_call(f, args::Tuple; grid = nothing, tiles = nothing) =
-    generate_mlir(canonical_program(kernel_design(analyzed(tile_call(f, args; grid, tiles)))))
-function sequence_call(f, args::Tuple; grid = nothing, tiles = nothing)
-    call = tile_call(f, args; grid, tiles)
+report_call(f, args::Tuple; grid = nothing) = NPUTile.report(tile_call(f, args; grid))
+mlir_call(f, args::Tuple; grid = nothing) =
+    generate_mlir(canonical_program(kernel_design(analyzed(tile_call(f, args; grid)))))
+function sequence_call(f, args::Tuple; grid = nothing)
+    call = tile_call(f, args; grid)
     kernel = analyzed(call)
     design = compiled_tile_design(TileKernel[kernel])
     arrays = array_arguments(call)
@@ -130,17 +129,17 @@ function sequence_call(f, args::Tuple; grid = nothing, tiles = nothing)
 end
 
 """
-    @device_code_tiles [grid = (...)] [tiles = (...)] kernel(args...)
+    @device_code_tiles [grid = (...)] kernel(args...)
 
 Print what the tile kernel compiles to for this call, without launching it:
-see [`IRON.tile_report`](@ref).
+see [`nt.report`](@ref).
 """
 macro device_code_tiles(arguments...)
     return launch_expression("@device_code_tiles", report_call, arguments)
 end
 
 """
-    @device_code_design [grid = (...)] [tiles = (...)] kernel(args...)
+    @device_code_design [grid = (...)] kernel(args...)
 
 The MLIR of the design that runs the tile kernel alone, as a string: the cores
 with their code, the FIFOs and the routing.
@@ -150,7 +149,7 @@ macro device_code_design(arguments...)
 end
 
 """
-    @device_code_sequence [grid = (...)] [tiles = (...)] kernel(args...)
+    @device_code_sequence [grid = (...)] kernel(args...)
 
 The MLIR of the runtime sequence of this launch of the tile kernel, as a
 string: the transfers of the host, with their access patterns.
@@ -162,9 +161,10 @@ end
 # --- tile sizes -----------------------------------------------------------------------------
 
 """
-    IRON.tile_candidates(kernel, args...; grid = nothing, candidates = nothing) -> Vector{NamedTuple}
+    nt.candidates(kernel, args...; grid = nothing, candidates = nothing) -> Vector{NamedTuple}
 
-The tile sizes that the tile kernel `kernel` could take for `args`, each with
+The tile sizes that the tile kernel `kernel` could take for `args`, its
+arguments without the tile sizes, which it is passed after them, each with
 what it costs: `(; tiles, fits, memory, grid, problem)`. `fits` says whether a
 core has the memory for it, `memory` is the bytes a core needs without its
 stack, `grid` the grid of the launch, and `problem` why a candidate does not
@@ -175,7 +175,7 @@ A library kernel has its own candidates, the first of which fits and is what
 `@npu` takes by default; for another kernel, pass `candidates`, a collection of
 tile sizes, and `grid`, a function of the tiles.
 """
-function tile_candidates(f, args...; grid = nothing, candidates = nothing)
+function NPUTile.candidates(f, args...; grid = nothing, candidates = nothing)
     if candidates === nothing
         applicable(candidate_tiles, f, args...) || throw(
             KernelError("`$f` has no tile sizes of its own to choose from: pass `candidates`, a collection of tile sizes")
@@ -186,7 +186,7 @@ function tile_candidates(f, args...; grid = nothing, candidates = nothing)
     found = Candidate[]
     for tiles in candidates
         try
-            call = tile_call(f, args; grid = grid isa Function ? grid(tiles) : grid, tiles)
+            call = tile_call(f, (args..., Constant(tiles)); grid = grid isa Function ? grid(tiles) : grid)
             kernel = analyzed(call)
             streams = design_streams(TileKernel[kernel])
             core = core_plan(kernel, streams)
@@ -207,11 +207,3 @@ function tile_candidates(f, args...; grid = nothing, candidates = nothing)
     end
     return found
 end
-
-"""
-    IRON.candidate_tiles(kernel, args...) -> Vector
-
-The tile sizes that [`IRON.tile_candidates`](@ref) tries for the library
-kernel `kernel` with `args`, the preferred first.
-"""
-function candidate_tiles end

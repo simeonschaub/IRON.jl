@@ -1,17 +1,18 @@
-# Tile kernels: what a kernel is written with.
+# Tile kernels: what a kernel is written with. The file is part of the module
+# `NPUTile`, which is used as `nt`.
 #
 # A tile kernel is a Julia function that computes one point of a grid on one
 # core. It loads tiles of constant shape from arrays in host memory, computes
 # with them, and stores tiles. The names and their meanings are those of
 # cuTile.jl wherever the NPU has the same thing:
 #
-#     bid(axis)                     the grid point's index along `axis`, from 1
-#     num_blocks(axis)              the extent of the grid along `axis`
-#     num_tiles(A, axis, shape)     cld(size(A, axis), shape[axis])
-#     load(A, index, shape)         the tile of `shape` at tile index `index`
-#     store(A, index, tile)         the same for a store
-#     eachtile(A, shape; step)      tiles whose origins are `step` elements apart
-#     Constant(x)                   an argument whose value is part of the kernel's type
+#     nt.bid(axis)                     the grid point's index along `axis`, from 1
+#     nt.num_blocks(axis)              the extent of the grid along `axis`
+#     nt.num_tiles(A, axis, shape)     cld(size(A, axis), shape[axis])
+#     nt.load(A, index, shape)         the tile of `shape` at tile index `index`
+#     nt.store(A, index, tile)         the same for a store
+#     nt.eachtile(A, shape; step)      tiles whose origins are `step` elements apart
+#     nt.Constant(x)                   an argument whose value is part of the kernel's type
 #
 # A tile on a core is a [`Tile`](@ref), so `Vec` code applies to it as in any
 # core program. The calls that say what moves between the host and a core stay
@@ -22,8 +23,8 @@
     TileArray{T,N}
 
 What a tile kernel has of an array of `N` dimensions of `T` in host memory. A
-core cannot address host memory, so nothing but [`load`](@ref), [`store`](@ref),
-[`eachtile`](@ref), `size` and [`num_tiles`](@ref) applies to it.
+core cannot address host memory, so nothing but [`nt.load`](@ref), [`nt.store`](@ref),
+[`nt.eachtile`](@ref), `size` and [`nt.num_tiles`](@ref) applies to it.
 """
 struct TileArray{T, N}
     # Not a singleton, so that inference keeps two arrays of a kernel apart.
@@ -36,18 +37,18 @@ Base.ndims(::Type{<:TileArray{T, N}}) where {T, N} = N
 Base.ndims(a::TileArray) = ndims(typeof(a))
 
 """
-    Constant(x)
+    nt.Constant(x)
 
 An argument of a tile kernel whose value is part of the kernel's type: the
 kernel is compiled for it, and the value is a constant in its code. Tile shapes
 have to be constants, so a kernel that takes them as arguments is launched with
-`Constant((64, 16))`. The name is cuTile.jl's.
+`nt.Constant((64, 16))`. The name is cuTile.jl's.
 """
 struct Constant{T, V} end
 Constant(x) = Constant{Core.Typeof(x), x}()
 Base.getindex(::Constant{T, V}) where {T, V} = V
 
-# `eachtile`'s result: tiles of `Shape` whose origins are `Step` elements apart.
+# `nt.eachtile`'s result: tiles of `Shape` whose origins are `Step` elements apart.
 struct TiledView{A, Shape, Step}
     parent::A
 end
@@ -74,7 +75,7 @@ the view has to lie within it. `offset` may be known at run time only.
 # --- the language ------------------------------------------------------------------------
 
 """
-    bid(axis) -> Int
+    nt.bid(axis) -> Int
 
 The index of the grid point a tile kernel computes along `axis` of the grid,
 from 1.
@@ -82,7 +83,7 @@ from 1.
 @inline bid(axis::Integer) = block_id(Int(axis))
 
 """
-    num_blocks(axis) -> Int
+    nt.num_blocks(axis) -> Int
 
 The extent of the grid of a launch along `axis`. It is known when a launch
 starts: it may be a loop bound, or anything computed from one.
@@ -93,7 +94,7 @@ starts: it may be a loop bound, or anything computed from one.
 @inline Base.size(a::TileArray{T, N}) where {T, N} = ntuple(d -> array_size(a, d), Val(N))
 
 """
-    num_tiles(A, axis, shape) -> Int
+    nt.num_tiles(A, axis, shape) -> Int
 
 The tiles of `shape` along `axis` of `A`: `cld(size(A, axis), shape[axis])`.
 """
@@ -103,13 +104,13 @@ The tiles of `shape` along `axis` of `A`: `cld(size(A, axis), shape[axis])`.
 @inline tile_index(index::Tuple) = map(Int, index)
 
 """
-    load(A, index, shape) -> Tile
-    load(eachtile(A, shape; step), index) -> Tile
+    nt.load(A, index, shape) -> Tile
+    nt.load(nt.eachtile(A, shape; step), index) -> Tile
 
 The tile of `shape` at tile index `index` of `A`: the elements
 `(index[d] - 1) * shape[d] + 1 : index[d] * shape[d]` along every dimension `d`.
 `shape` is a constant of the kernel. `index` is an integer or a tuple of them,
-each a sum of constant multiples of [`bid`](@ref)s, of the counters of the `for`
+each a sum of constant multiples of [`nt.bid`](@ref)s, of the counters of the `for`
 loops around the load, and of numbers that are known when the launch starts.
 
 The tile is the core's until the kernel returns; a kernel may change it.
@@ -122,10 +123,10 @@ end
     load_tile(v.parent, Val(Shape), Val(Step), tile_index(index)...)
 
 """
-    store(A, index, tile)
-    store(eachtile(A, shape; step), index, tile)
+    nt.store(A, index, tile)
+    nt.store(nt.eachtile(A, shape; step), index, tile)
 
-Store `tile` at tile index `index` of `A`, as [`load`](@ref) reads one. The
+Store `tile` at tile index `index` of `A`, as [`nt.load`](@ref) reads one. The
 index of a store depends on every axis of the grid that has more than one point,
 so that no two cores write the same elements.
 """
@@ -134,10 +135,10 @@ so that no two cores write the same elements.
     store_tile(v.parent, tile, Val(Step), tile_index(index)...)
 
 """
-    eachtile(A, shape; step = shape)
+    nt.eachtile(A, shape; step = shape)
 
 `A` as tiles of `shape` whose origins are `step` elements apart, for
-[`load`](@ref) and [`store`](@ref). With a `step` smaller than `shape`
+[`nt.load`](@ref) and [`nt.store`](@ref). With a `step` smaller than `shape`
 neighboring tiles overlap, and with a `step` of 1 along a dimension a tile can
 be placed at any element of it. The name and the keyword are cuTile.jl's.
 """
@@ -162,7 +163,7 @@ copy_lanes(::Type{T}) where {T} = 64 ÷ sizeof(T)
     Tile{T}(undef, dims...) -> Tile{T, Tuple{dims...}}
 
 A tile of the core's own in a tile kernel, of constant `dims`, with whatever its
-memory holds. A tile that a kernel fills and then [`store`](@ref)s is written
+memory holds. A tile that a kernel fills and then [`nt.store`](@ref)s is written
 where the store sends it from, without a copy.
 """
 @inline Tile{T}(::UndefInitializer, dims::Integer...) where {T} = new_tile(Tile{T, Tuple{map(Int, dims)...}})
@@ -221,23 +222,23 @@ end
 end
 
 """
-    subtile(tile, origin, shape) -> Tile
+    nt.subtile(tile, origin, shape) -> Tile
 
 The elements of `tile` from `origin` (a tuple of indices from 1) on as a tile of
 the constant `shape`, without a copy: whole leading dimensions of `tile`, so that
 the part is contiguous, as columns of a matrix are. `origin` may be computed at
 run time.
 
-    subtile(w, (1, k), (64, 16))      # columns k:k+15 of a tile of 64 rows
+    nt.subtile(w, (1, k), (64, 16))      # columns k:k+15 of a tile of 64 rows
 """
 @inline function subtile(t::Tile{T, D}, origin::NTuple{N, Integer}, shape::NTuple{N, Integer}) where {T, D, N}
     dims = size(t)
-    length(dims) == N || throw(KernelError("`subtile` of a tile of $(length(dims)) dimensions takes as many indices, not $N"))
+    length(dims) == N || throw(KernelError("`nt.subtile` of a tile of $(length(dims)) dimensions takes as many indices, not $N"))
     partial = findlast(d -> shape[d] != dims[d], 1:N)
     whole = partial === nothing ? N : partial - 1
-    all(d -> shape[d] == dims[d], 1:whole) || throw(KernelError("`subtile` takes whole leading dimensions of a tile"))
+    all(d -> shape[d] == dims[d], 1:whole) || throw(KernelError("`nt.subtile` takes whole leading dimensions of a tile"))
     all(d -> shape[d] == 1, (whole + 2):N) || throw(
-        KernelError("a part of $(shape) of a tile of $(dims) is not contiguous: `subtile` takes whole leading dimensions")
+        KernelError("a part of $(shape) of a tile of $(dims) is not contiguous: `nt.subtile` takes whole leading dimensions")
     )
     return tile_view(Tile{T, Tuple{map(Int, shape)...}}, t, element_offset(origin, dims, 1))
 end

@@ -29,7 +29,7 @@ function singleton_argtype(a)
 end
 kernel_argtype(a) = throw(
     KernelError(
-        "an argument of a tile kernel is an `NPUArray`, an integer, a function or an `IRON.Constant`; \
+        "an argument of a tile kernel is an `NPUArray`, an integer, a function or an `nt.Constant`; \
         got a $(typeof(a))"
     )
 )
@@ -369,44 +369,18 @@ end
 const PROGRAM = Base.ScopedValues.ScopedValue{Union{Nothing, Vector{TileCall}}}(nothing)
 
 """
-    IRON.default_tiles(kernel, args...) -> Tuple
+    IRON.tile_call(f, args; grid = nothing) -> TileCall
 
-The tile sizes that `@npu` and `@tile` pass to the library kernel `kernel`
-with `args` when none are given: the first of [`IRON.tile_candidates`](@ref).
+The call of the tile kernel `f` that `@npu` and `@tile` make: a library kernel
+that is called without its tile sizes gets those it takes by default, as an
+[`nt.Constant`](@ref) after `args`, and the grid is `grid` or the one a
+library kernel has by default.
 """
-function default_tiles end
-
-"""
-    IRON.default_grid(kernel, args..., tiles) -> Dims
-
-The grid that `@npu` and `@tile` launch the library kernel `kernel` on when
-none is given.
-"""
-function default_grid end
-
-"""
-    IRON.preferred_kernel(kernel, args...; tiles = nothing) -> kernel
-
-The library kernel that `@npu` and `@tile` launch for `kernel` with `args`
-where no grid is given: `kernel`, or one that computes the same on another
-grid and is faster for these arguments. `tiles` are the tiles that the call
-gives, if any.
-"""
-preferred_kernel(f, args...; tiles = nothing) = f
-
-"""
-    IRON.tile_call(f, args; grid = nothing, tiles = nothing) -> TileCall
-
-The call of the tile kernel `f` that `@npu` and `@tile` make: with `tiles`,
-or the tiles a library kernel takes by default, appended to `args` as an
-[`IRON.Constant`](@ref), on `grid` or the grid a library kernel has by default.
-"""
-function tile_call(f, args::Tuple; grid = nothing, tiles = nothing)
-    grid === nothing && (f = preferred_kernel(f, args...; tiles))
-    if tiles === nothing && applicable(default_tiles, f, args...)
-        tiles = default_tiles(f, args...)
+function tile_call(f, args::Tuple; grid = nothing)
+    grid === nothing && (f = preferred_kernel(f, args...))
+    if applicable(default_tiles, f, args...)
+        args = (args..., Constant(default_tiles(f, args...)))
     end
-    tiles === nothing || (args = (args..., Constant(tiles)))
     if grid === nothing
         applicable(default_grid, f, args...) || throw(
             KernelError("`$f` has no grid by default: launch it with `grid = (...)`, the number of grid points along each axis")
@@ -417,8 +391,10 @@ function tile_call(f, args::Tuple; grid = nothing, tiles = nothing)
 end
 
 # Whether `@npu f(args...)` without options launches the tile kernel `f`,
-# rather than runs the program `f`.
-is_kernel_call(f, args::Tuple) = applicable(default_tiles, f, args...) || applicable(default_grid, f, args...)
+# rather than runs the program `f`: `f` is a library kernel, or has a constant
+# among its arguments, which only a kernel takes.
+is_kernel_call(f, args::Tuple) =
+    any(a -> a isa Constant, args) || applicable(default_tiles, f, args...) || applicable(default_grid, f, args...)
 
 """
     IRON.run_program(f, args...)
@@ -442,7 +418,7 @@ function program_stages(f, args...)
 end
 
 """
-    IRON.tile_design(programs...) -> design
+    nt.design(programs...) -> design
 
 One design for all of `programs`, each a function without arguments that
 calls its stages with [`@tile`](@ref), as a program that [`@npu`](@ref)
@@ -452,10 +428,10 @@ program has a design of its own, and the NPU is configured anew when a launch
 is of another program than the one before. A design whose kernels do not fit
 the cores together is an error.
 
-    design = IRON.tile_design(() -> first!(net), () -> rest!(net))
+    design = nt.design(() -> first!(net), () -> rest!(net))
     @npu design = design first!(net)
 """
-function tile_design(programs...)
+function NPUTile.design(programs...)
     kernels = TileKernel[]
     for program in programs
         calls, _ = program_stages(program)
@@ -464,32 +440,32 @@ function tile_design(programs...)
     return compiled_tile_design(unique(kernel_identity, kernels))
 end
 
-function npu_call(f, args::Tuple; grid = nothing, tiles = nothing, design = nothing)
-    if grid === nothing && tiles === nothing && !is_kernel_call(f, args)
+function npu_call(f, args::Tuple; grid = nothing, design = nothing)
+    if grid === nothing && !is_kernel_call(f, args)
         return run_program(f, args...; design)
     end
     PROGRAM[] === nothing || throw(KernelError("a stage of a program is called with `@tile`; `@npu` launches from the host"))
-    launch_tiles(TileCall[tile_call(f, args; grid, tiles)]; design)
+    launch_tiles(TileCall[tile_call(f, args; grid)]; design)
     return nothing
 end
 
-function stage_call(f, args::Tuple; grid = nothing, tiles = nothing)
+function stage_call(f, args::Tuple; grid = nothing)
     calls = PROGRAM[]
     calls === nothing && throw(
         KernelError("`@tile` calls a stage of a program that `@npu` launches; to launch `$f` alone, call it with `@npu`")
     )
-    push!(calls, tile_call(f, args; grid, tiles))
+    push!(calls, tile_call(f, args; grid))
     return nothing
 end
 
 # The call and the options of `@npu [options...] f(args...)`.
 function launch_expression(name::String, runner, arguments)
-    isempty(arguments) && throw(ArgumentError("`$name` takes a call, `$name [grid = (...)] [tiles = (...)] kernel(args...)`"))
+    isempty(arguments) && throw(ArgumentError("`$name` takes a call, `$name [grid = (...)] kernel(args...)`"))
     call = last(arguments)
     (call isa Expr && call.head === :call && !any(a -> a isa Expr && a.head in (:parameters, :kw), call.args)) ||
         throw(ArgumentError("`$name` takes a call without keyword arguments, got `$call`"))
     options = Expr[]
-    allowed = name == "@npu" ? (:grid, :tiles, :design) : (:grid, :tiles)
+    allowed = name == "@npu" ? (:grid, :design) : (:grid,)
     for option in arguments[1:(end - 1)]
         (option isa Expr && option.head === :(=) && option.args[1] in allowed) ||
             throw(ArgumentError("`$name` takes the options $(join(("`$o = ...`" for o in allowed), ", ")), got `$option`"))
@@ -500,28 +476,29 @@ function launch_expression(name::String, runner, arguments)
 end
 
 """
-    @npu [grid = (...)] [tiles = (...)] kernel(args...)
+    @npu [grid = (...)] kernel(args...)
     @npu [design = ...] program(args...)
 
 Launch the tile kernel `kernel` on the NPU: once for every point of `grid`,
-on the 32 cores. `args` are `NPUArray`s, integers, functions and
-[`IRON.Constant`](@ref)s; `tiles` is appended to them as a constant. A library
-kernel has a grid and tiles by default.
+on the 32 cores. `args` are the arguments of the kernel: `NPUArray`s,
+integers, functions and [`nt.Constant`](@ref)s, such as the tile sizes. A
+library kernel has a grid by default, and tile sizes if it is called without
+them.
 
 The second form runs the function `program` on the host as a program: the tile
 kernels it calls with [`@tile`](@ref) are the stages of one launch, which runs
 when `program` returns. A launch that does not fit the NPU is an error that
 says what does not fit. The launch is on the design of the program's kernels,
-or on `design`, one for several programs (see [`IRON.tile_design`](@ref)).
+or on `design`, one for several programs (see [`nt.design`](@ref)).
 
-    @npu grid = (cld(size(x, 2), 16),) tiles = (32, 16, 128) my_kernel(y, w, x)
+    @npu grid = (cld(size(x, 2), 16),) my_kernel(y, w, x, nt.Constant((32, 16, 128)))
 """
 macro npu(arguments...)
     return launch_expression("@npu", npu_call, arguments)
 end
 
 """
-    @tile [grid = (...)] [tiles = (...)] kernel(args...)
+    @tile [grid = (...)] kernel(args...)
 
 In a program that [`@npu`](@ref) launches: call the tile kernel `kernel` as the
 next stage of the launch. A stage sees what the stages before it stored.

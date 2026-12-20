@@ -314,7 +314,7 @@ attention by the head and by blocks of 16 tokens, each of which sees the keys
 of the blocks before it and, through a mask, those of its own. The kernels are
 compiled for their tiles, five for each, and the code of all ten is more than
 the 16 KiB of a core, so a token and a text have a design each
-([`IRON.tile_design`](@ref)).
+([`nt.design`](@ref)).
 
 | | launches | ms a token | in launches | on the host |
 |:--|--:|--:|--:|--:|

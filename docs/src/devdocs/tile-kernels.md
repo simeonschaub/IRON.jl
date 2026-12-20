@@ -14,6 +14,13 @@ A tile kernel goes through five steps, each a file of `src/tile`:
 | core plan | `lower.jl` (`core_plan`) | the kernel's IR | where every tile is in a core, and the values a core is sent |
 | design and sequence | `design.jl`, `launch.jl` | the plans of the kernels of a program; the accesses of a launch | a design of 32 cores; a runtime sequence |
 
+What a kernel is written with (`language.jl`) and the kernels of the library
+(`library.jl`) are the module [`IRON.NPUTile`](@ref), `nt` in what follows;
+the compiler and the launches are IRON's and import from it the intrinsics
+and the types they read. `NPUTile.jl` declares the functions that the
+compiler gives their methods, such as `nt.report`, and `library.jl` is
+included into the module last, as it uses what the compiler defines.
+
 The front end follows cuTile.jl's: inference with IRON's interpreter, which
 inlines everything but the intrinsics; `structurize` with the profile
 `:single_exit`; a pass that turns the surviving intrinsic calls into
@@ -33,7 +40,7 @@ A kernel's IR is Julia code with these operations in it:
 | `nputile.tile` | | | a new tile of the core's, of the result's type |
 
 Everything else that a kernel does with tiles (`muladd`, broadcasts,
-reductions, `subtile`) is Julia code in `language.jl` that is inlined, down to
+reductions, `nt.subtile`) is Julia code in `language.jl` that is inlined, down to
 the vector intrinsics of the core compiler. A tile is a [`Tile`](@ref): the
 kernel compiler needs no second notion of one. The one new intrinsic of the
 core compiler is `tile_view`, a `memref.reinterpret_cast` with an offset that
@@ -74,7 +81,7 @@ are the closed forms that the transfers are built from.
 ## The code of a core
 
 A core has three streams: its own (`OWN_STREAM`: loads whose index depends on
-`bid(1)`), the one its column shares (`SHARED_STREAM`: the other loads)
+`nt.bid(1)`), the one its column shares (`SHARED_STREAM`: the other loads)
 and its results (`OUT_STREAM`). An object of a stream is as large as the
 largest tile that the design moves on it; a smaller tile is the first elements
 of an object, and the host pads it.
@@ -162,7 +169,7 @@ analyzing its kernels again, and runs with `run_sequence!`, which does not
 check the arrays against the program a second time and gives the run only the
 host buffers that the launch has arrays for: the driver's work for each of the
 16 buffers of the design is a few microseconds of a launch otherwise.
-[`IRON.tile_design`](@ref) collects the stages of several programs, as a
+[`nt.design`](@ref) collects the stages of several programs, as a
 launch does, and compiles one design for their kernels.
 
 A kernel is compiled for its tile shapes, and the code of all kernels of a

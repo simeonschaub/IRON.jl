@@ -11,7 +11,7 @@ whole path.
 ## The language and the dialect
 
 ```@autodocs
-Modules = [IRON]
+Modules = [IRON, IRON.NPUTile]
 Public = false
 Filter = Main.internal
 Pages = Main.sources("tile/language.jl", "tile/dialect.jl")
@@ -20,7 +20,7 @@ Pages = Main.sources("tile/language.jl", "tile/dialect.jl")
 ## The analysis of the indices
 
 ```@autodocs
-Modules = [IRON]
+Modules = [IRON, IRON.NPUTile]
 Public = false
 Filter = Main.internal
 Pages = Main.sources("tile/analysis.jl")
@@ -29,7 +29,7 @@ Pages = Main.sources("tile/analysis.jl")
 ## The code of a core
 
 ```@autodocs
-Modules = [IRON]
+Modules = [IRON, IRON.NPUTile]
 Public = false
 Filter = Main.internal
 Pages = Main.sources("tile/lower.jl")
@@ -38,7 +38,7 @@ Pages = Main.sources("tile/lower.jl")
 ## The design and the launch
 
 ```@autodocs
-Modules = [IRON]
+Modules = [IRON, IRON.NPUTile]
 Public = false
 Filter = Main.internal
 Pages = Main.sources("tile/design.jl", "tile/launch.jl", "tile/library.jl", "tile/reflection.jl")

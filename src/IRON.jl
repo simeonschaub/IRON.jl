@@ -126,14 +126,19 @@ include("nn/design.jl")
 include("nn/plan.jl")
 
 include("fuse/record.jl")
-include("tile/language.jl")
+include("tile/NPUTile.jl")
+using .NPUTile: nt
+# What the compiler of tile kernels reads and emits of the language.
+using .NPUTile: TileArray, Constant, block_id, block_count, array_size, load_tile, store_tile, new_tile, tile_view
+using .NPUTile: copy_elements!, default_tiles, default_grid, preferred_kernel, candidate_tiles
 include("tile/dialect.jl")
 include("tile/analysis.jl")
 include("tile/lower.jl")
 include("tile/design.jl")
 include("tile/launch.jl")
-include("tile/library.jl")
 include("tile/reflection.jl")
+# The library kernels are part of `NPUTile`, and use what the files above define.
+Base.include(NPUTile, joinpath(@__DIR__, "tile", "library.jl"))
 
 function __init__()
     # Kinds are registered in the running session: RegionIR does not keep what a
@@ -167,9 +172,6 @@ public inverse_sqrt, logistic
 public MicrofloatFormat, microfloat_format, mlir_eltype
 public precompile_classes, SHAPE_GENERIC, empty_plans!
 export @npu, @tile
-public @device_code_tiles, @device_code_design, @device_code_sequence, tile_report, tile_candidates, program_memory
-public Constant, TileArray, bid, num_blocks, num_tiles, load, store, eachtile, subtile
-public tile_design, preferred_kernel, cached, attend_block!, ATTENTION_HIDDEN, dense_columns!, dense!, dense_parts!, dense_columns_parts!, BiasedSums, plus_residual, layernorm!, attention!, attention_heads!, conv!, pack_dense, dense_rows, Biased, BiasedResidual, normalized
-public attention_cache, attention_block, remember!, reduce_rows, default_tiles, default_grid, candidate_tiles
+public NPUTile, @device_code_tiles, @device_code_design, @device_code_sequence, program_memory
 
 end # module

@@ -784,7 +784,7 @@ function emit_tile_op!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
     release(slot) = emit_intrinsic!(kc, block, Nothing, release!, Any[em.handles[slot]])
     if k == k"nputile.bid"
         axis = constant_operand(ir, RegionIR.operand(ir, op, :axis))
-        axis in (1, 2) || throw(KernelError("`bid($axis)` at $(kernel_line(ir, op)): a grid has one or two axes"))
+        axis in (1, 2) || throw(KernelError("`nt.bid($axis)` at $(kernel_line(ir, op)): a grid has one or two axes"))
         kc.values[RegionIR.result(ir, op)] = em.bids[axis]
     elseif k == k"nputile.load"
         how = plan.loads[op]

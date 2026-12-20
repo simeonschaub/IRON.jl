@@ -1,5 +1,7 @@
 using IRON
 using Documenter
+# The pages and the docstrings name the tile language as the guide uses it.
+import IRON.NPUTile as nt
 
 DocMeta.setdocmeta!(IRON, :DocTestSetup, :(using IRON); recursive = true)
 
@@ -12,7 +14,7 @@ DocMeta.setdocmeta!(IRON, :DocTestSetup, :(using IRON); recursive = true)
 # file whose path ends in one of its `Pages`.
 const SRC = joinpath(dirname(@__DIR__), "src")
 sources(files...) = [joinpath(SRC, file) for file in files]
-internal(x) = !(x isa Union{Function, Type}) || parentmodule(x) === IRON
+internal(x) = !(x isa Union{Function, Type}) || parentmodule(x) in (IRON, IRON.NPUTile)
 
 makedocs(;
     modules = [IRON],

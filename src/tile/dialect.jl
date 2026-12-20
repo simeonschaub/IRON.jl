@@ -31,7 +31,7 @@ when it is loaded.
 | `nputile.store` | `array`, `tile`, `index...` | `step` | |
 | `nputile.tile` | | | a tile of the core's own |
 
-`array` is an argument of the kernel, a [`TileArray`](@ref). The code of a
+`array` is an argument of the kernel, a [`nt.TileArray`](@ref). The code of a
 core is compiled from these operations and a plan of where each tile is (see
 `lower.jl`); the IR itself is not changed for it.
 """
@@ -81,7 +81,7 @@ function val_parameter(ir::RegionIR.IR, op::RegionIR.Op, o, what::String)
     v isa Val || throw(
         KernelError(
             "the $what at $(kernel_line(ir, op)) is not a constant: tile shapes are part of the code of a \
-            core. Compute it from `IRON.Constant` arguments with arithmetic written in the kernel"
+            core. Compute it from `nt.Constant` arguments with arithmetic written in the kernel"
         )
     )
     return unval(v)

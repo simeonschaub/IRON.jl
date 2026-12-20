@@ -17,7 +17,7 @@
 "What the index of a load or store may depend on."
 abstract type IndexVariable end
 
-"`bid(axis)`: the coordinate of the grid point."
+"`nt.bid(axis)`: the coordinate of the grid point."
 struct GridAxis <: IndexVariable
     axis::Int
 end
@@ -32,7 +32,7 @@ struct LaunchValue <: IndexVariable
     value::RegionIR.Value
 end
 
-Base.show(io::IO, v::GridAxis) = print(io, "bid(", v.axis, ")")
+Base.show(io::IO, v::GridAxis) = print(io, "nt.bid(", v.axis, ")")
 Base.show(io::IO, v::LoopCounter) = print(io, "t", v.loop)
 Base.show(io::IO, v::LaunchValue) = print(io, "n", v.value.id)
 
@@ -87,7 +87,7 @@ end
 """
     TileAccess
 
-One `load` or `store` of a kernel: `arg` is the position of the array among the
+One `nt.load` or `nt.store` of a kernel: `arg` is the position of the array among the
 kernel's arguments, `index` the tile index along every dimension, and `loops`
 the numbers of the loops around it, the outermost first.
 """
@@ -249,7 +249,7 @@ function affine_value(r::KernelReader, v::RegionIR.Value)
     k = RegionIR.kind(ir, op)
     if k == k"nputile.bid"
         axis = constant_operand(ir, RegionIR.operand(ir, op, :axis))
-        axis isa Int || return "`bid` of an axis that is not a constant"
+        axis isa Int || return "`nt.bid` of an axis that is not a constant"
         r.axes = max(r.axes, axis)
         return Affine(GridAxis(axis))
     elseif k == k"julia.pi" || k == k"julia.value"
@@ -295,7 +295,7 @@ function read_access!(r::KernelReader, op::RegionIR.Op, kind::Symbol, nest::Vect
             push!(
                 r.problems,
                 "the $kind at $line has an index along dimension $d that is not a sum of constant \
-                multiples of `bid`s, loop counters and values known when the launch starts: it is $a. \
+                multiples of `nt.bid`s, loop counters and values known when the launch starts: it is $a. \
                 A core cannot ask for data, so the transfers of a launch are fixed before it starts",
             )
             a = Affine(1)
@@ -372,7 +372,7 @@ end
 @inline constant_value(x) = x
 @inline constant_value(::Constant{T, V}) where {T, V} = V
 
-# A kernel as it is inferred: called with the values of its `Constant` arguments,
+# A kernel as it is inferred: called with the values of its `nt.Constant` arguments,
 # which inference then knows. A method for every number of arguments, so that
 # the arguments of the kernel are those of the code.
 for n in 0:16
@@ -384,8 +384,8 @@ end
     tile_kernel_ir(f, argtypes) -> RegionIR.IR
 
 The structured code of the tile kernel `f` for arguments of `argtypes` (a
-`Tuple` type: a [`TileArray`](@ref) for an array, `Int` for an integer known at
-run time, a [`Constant`](@ref) or a singleton for what is part of the type),
+`Tuple` type: a [`nt.TileArray`](@ref) for an array, `Int` for an integer known at
+run time, a [`nt.Constant`](@ref) or a singleton for what is part of the type),
 with the tile intrinsics as operations of the `nputile` dialect.
 """
 function tile_kernel_ir(@nospecialize(f), @nospecialize(argtypes))
@@ -442,11 +442,11 @@ function tile_kernel(@nospecialize(f), @nospecialize(argtypes))
         (T <: TileArray || T <: Integer || T <: Constant || isghost(T)) || push!(
             reader.problems,
             "argument $i is a $T: a tile kernel takes arrays, integers, and constants, which are \
-            functions, types and what is wrapped in `Constant`",
+            functions, types and what is wrapped in `nt.Constant`",
         )
     end
     any(a -> a.kind === :store, reader.accesses) ||
-        push!(reader.problems, "it stores nothing: a kernel has a `store` for what it computes")
+        push!(reader.problems, "it stores nothing: a kernel has a `nt.store` for what it computes")
     isempty(reader.problems) || throw(KernelError(kernel_problems(f, reader.problems)))
     return TileKernel(f, argtypes, ir, reader.accesses, reader.loops, order, arrays, integers, reader.axes)
 end
@@ -642,7 +642,7 @@ function plan_launch(kernel::TileKernel; sizes, grid, integers = (), reach = gri
         missing_axis = findfirst(axis -> grid[axis] > 1 && !(axis in m.axes), eachindex(grid))
         missing_axis === nothing || throw(
             KernelError(
-                "the store at $(m.access.line) does not depend on `bid($missing_axis)`, along which the \
+                "the store at $(m.access.line) does not depend on `nt.bid($missing_axis)`, along which the \
                 grid $grid has $(grid[missing_axis]) points: they would all write the same tile"
             )
         )
@@ -689,7 +689,7 @@ function describe_mapping(io::IO, m::TileMapping, name)
     print(io, rpad(string(a.kind), 6), rpad(name, 10), "tile ", join(a.shape, "x"))
     a.step == a.shape || print(io, " step ", join(a.step, "x"))
     print(io, " at (", join((string(i) for i in a.index), ", "), ")")
-    print(io, "; depends on ", isempty(m.axes) ? "no grid axis" : join(("bid($x)" for x in m.axes), ", "))
+    print(io, "; depends on ", isempty(m.axes) ? "no grid axis" : join(("nt.bid($x)" for x in m.axes), ", "))
     isempty(m.shared) || print(io, "; shared along ", join(("axis $x" for x in m.shared), ", "))
     for (l, n) in zip(a.loops, m.trips)
         l in m.counters && print(io, "; ", n, " tiles along loop ", l)

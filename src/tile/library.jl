@@ -2,12 +2,22 @@
 #
 # Each is an ordinary tile kernel: a user's kernel is written the same way, and
 # these are the examples to start from. Their last argument is the tile sizes,
-# an `IRON.Constant`, which `@npu` and `@tile` append (see `default_tiles`).
+# an `nt.Constant`; a call without it gets the sizes of `nt.default_tiles`. The
+# file is part of the module `NPUTile`.
+
+using ..IRON: IRON, ConvKernel, conv_geometry, conv_images!, kernel_output, kernel_images, pack_conv_weights!
+using ..IRON: TILE_COLUMNS, TILE_ROWS, inverse_sqrt
+import ..IRON: layernorm
+using LinearAlgebra: LinearAlgebra
+
+public reduce_rows, normalized, Biased, BiasedResidual, BiasedSums, plus_residual, pack_dense, dense_rows
+public dense_columns!, dense!, dense_parts!, dense_columns_parts!, layernorm!, conv!
+public attention!, attention_heads!, attention_cache, attention_block, remember!, cached, attend_block!, ATTENTION_HIDDEN
 
 # --- functions of tiles ---------------------------------------------------------------------
 
 """
-    IRON.reduce_rows(op, tile) -> Tile
+    nt.reduce_rows(op, tile) -> Tile
 
 `op`, which is `+`, `max` or `min`, over each row of a tile of `Float32` whose
 rows are a multiple of 16: a tile of one dimension, which a broadcast takes as
@@ -65,7 +75,7 @@ end
 end
 
 """
-    IRON.normalized(tile) -> Tile{BFloat16}
+    nt.normalized(tile) -> Tile{BFloat16}
 
 [`layernorm`](@ref) of a tile, rounded to `BFloat16`: what a dense kernel takes
 as the function of its input for a layer that normalizes it first.
@@ -98,7 +108,7 @@ as the function of its input for a layer that normalizes it first.
 end
 
 """
-    IRON.Biased(g)
+    nt.Biased(g)
 
 What a dense kernel does with a tile of its sums `acc` and the tile `bias` of
 its rows: `BFloat16.(g.(acc .+ bias))`. `g` is a function of a number, such as
@@ -110,9 +120,9 @@ end
 @inline (f::Biased)(acc::Tile, bias::Tile) = BFloat16.(f.g.(acc .+ Float32.(bias)))
 
 """
-    IRON.BiasedResidual(g)
+    nt.BiasedResidual(g)
 
-As [`IRON.Biased`](@ref), with a third tile `residual` of the shape of the
+As [`nt.Biased`](@ref), with a third tile `residual` of the shape of the
 sums: `BFloat16.(g.(acc .+ bias) .+ residual)`.
 """
 struct BiasedResidual{G} <: Function
@@ -122,9 +132,9 @@ end
     BFloat16.(f.g.(acc .+ Float32.(bias)) .+ Float32.(residual))
 
 """
-    IRON.BiasedSums(g)
+    nt.BiasedSums(g)
 
-As [`IRON.Biased`](@ref), with the result left in `Float32`:
+As [`nt.Biased`](@ref), with the result left in `Float32`:
 `g.(acc .+ bias)`.
 """
 struct BiasedSums{G} <: Function
@@ -133,9 +143,9 @@ end
 @inline (f::BiasedSums)(acc::Tile, bias::Tile) = f.g.(acc .+ Float32.(bias))
 
 """
-    IRON.plus_residual(acc, residual)
+    nt.plus_residual(acc, residual)
 
-What [`IRON.dense_parts!`](@ref) does with a tile of its sums and the tile of
+What [`nt.dense_parts!`](@ref) does with a tile of its sums and the tile of
 the residual by default: `BFloat16.(acc .+ residual)`.
 """
 @inline plus_residual(acc::Tile, residual::Tile) = BFloat16.(acc .+ Float32.(residual))
@@ -143,7 +153,7 @@ the residual by default: `BFloat16.(acc .+ residual)`.
 # --- dense layers ---------------------------------------------------------------------------
 
 """
-    IRON.pack_dense(W, b; parts = 1, rows = IRON.dense_rows(W; parts)) -> Matrix{BFloat16}
+    nt.pack_dense(W, b; parts = 1, rows = nt.dense_rows(W; parts)) -> Matrix{BFloat16}
 
 The weights `W`, `M x K`, and the bias `b` of a dense layer as the dense
 kernels load them: column `i` holds rows `(i - 1) * rows + 1` to `i * rows` of
@@ -151,7 +161,7 @@ kernels load them: column `i` holds rows `(i - 1) * rows + 1` to `i * rows` of
 brings a core all it needs for a tile of the result. `M` is padded with zeros
 to a multiple of `rows`.
 
-With `parts`, for [`IRON.dense_parts!`](@ref), a tile of the weights is cut
+With `parts`, for [`nt.dense_parts!`](@ref), a tile of the weights is cut
 into as many tiles of `K / parts` columns, each a column of the result: first
 the first part of every tile of rows, then the second parts, and so on. The
 bias is with the first parts, and zeros with the rest.
@@ -179,9 +189,9 @@ end
 const DENSE_TILE_ELEMENTS = 8256
 
 """
-    IRON.dense_rows(W; parts = 1) -> Int
+    nt.dense_rows(W; parts = 1) -> Int
 
-The rows of a tile of the weights `W` that [`IRON.pack_dense`](@ref) makes by
+The rows of a tile of the weights `W` that [`nt.pack_dense`](@ref) makes by
 default: the most of 64, 32 and 16 that keep a tile with its bias within
 $DENSE_TILE_ELEMENTS elements. A core accumulates 64 rows at a time, which is
 the fastest for each; a design of several kernels may only have room for
@@ -192,7 +202,7 @@ function dense_rows(W::AbstractMatrix; parts::Integer = 1)
     for rows in (64, 32, 16)
         rows * (K + 1) <= DENSE_TILE_ELEMENTS && return rows
     end
-    throw(KernelError("weights of $K columns do not fit a core 16 rows at a time: pack them in `parts`, for `IRON.dense_parts!`"))
+    throw(KernelError("weights of $K columns do not fit a core 16 rows at a time: pack them in `parts`, for `nt.dense_parts!`"))
 end
 
 # The tile of weights and the tile of the bias that the packed tile `p` holds.
@@ -202,18 +212,18 @@ end
 end
 
 """
-    IRON.dense_columns!(y, wb, x, pre, f, tiles)
+    nt.dense_columns!(y, wb, x, pre, f, tiles)
 
 A dense layer, `y = f(W * pre(x), b)`, as a tile kernel over the columns of
 `x`: a grid point is `tn` columns, for which a core holds the tile of `x` and
-is sent the weights a tile at a time. `wb` is [`IRON.pack_dense`](@ref) of the
+is sent the weights a tile at a time. `wb` is [`nt.pack_dense`](@ref) of the
 weights and the bias, `pre` a function of the tile of `x` (`identity`, or
-[`IRON.normalized`](@ref)), and `f` a function of the tile of sums and the
-tile of the bias, such as an [`IRON.Biased`](@ref). `tiles` is `(tm, tn, K)`.
-The layer for many columns; see [`IRON.dense!`](@ref) for few.
+[`nt.normalized`](@ref)), and `f` a function of the tile of sums and the
+tile of the bias, such as an [`nt.Biased`](@ref). `tiles` is `(tm, tn, K)`.
+The layer for many columns; see [`nt.dense!`](@ref) for few.
 
-    wb = NPUArray(IRON.pack_dense(W, b))
-    @npu IRON.dense_columns!(y, wb, x, identity, IRON.Biased(relu))
+    wb = NPUArray(nt.pack_dense(W, b))
+    @npu nt.dense_columns!(y, wb, x, identity, nt.Biased(relu))
 """
 function dense_columns!(y, wb, x, pre::P, f::F, tiles) where {P, F}
     tm, tn, K = tiles
@@ -227,9 +237,9 @@ function dense_columns!(y, wb, x, pre::P, f::F, tiles) where {P, F}
 end
 
 """
-    IRON.dense!(y, wb, x, pre, f, tiles)
+    nt.dense!(y, wb, x, pre, f, tiles)
 
-The layer of [`IRON.dense_columns!`](@ref) as a tile kernel over the rows of
+The layer of [`nt.dense_columns!`](@ref) as a tile kernel over the rows of
 the weights: a grid point is a tile of `tm` rows, which a core holds while it
 is sent `x`, `tn` columns at a time. The layer for few columns, as a token at
 a time is.
@@ -256,15 +266,15 @@ end
 end
 
 """
-    IRON.dense_parts!(y, wb, x, r, f, parts, tiles)
+    nt.dense_parts!(y, wb, x, r, f, parts, tiles)
 
 A dense layer with a residual, `y = f(W * x + b, r)`, for weights of more
 columns than a core holds a tile of: a tile kernel over the rows of the
-weights, as [`IRON.dense!`](@ref), that is sent a tile of the weights and the
+weights, as [`nt.dense!`](@ref), that is sent a tile of the weights and the
 rows of `x` it multiplies in `parts` parts, and adds the products up. `wb` is
-[`IRON.pack_dense`](@ref) of the weights with `parts`, `r` an array of the
+[`nt.pack_dense`](@ref) of the weights with `parts`, `r` an array of the
 size of `y`, and `f` a function of the tile of sums and the tile of `r`, such
-as [`IRON.plus_residual`](@ref). `tiles` is `(tm, tn, K / parts, M)` with `M`
+as [`nt.plus_residual`](@ref). `tiles` is `(tm, tn, K / parts, M)` with `M`
 the rows of `y`, a multiple of `tm`: the cores of a column of the array are
 sent `tn` columns of `r` as one tile, of which each takes its rows. `parts` is
 a number of the launch, so layers of `K / parts` and of `K` columns, in one
@@ -287,9 +297,9 @@ function dense_parts!(y, wb, x, r, f::F, parts::Int, tiles) where {F}
 end
 
 """
-    IRON.dense_columns_parts!(y, wb, x, r, f, parts, tiles)
+    nt.dense_columns_parts!(y, wb, x, r, f, parts, tiles)
 
-The layer of [`IRON.dense_parts!`](@ref) as a tile kernel over the columns of
+The layer of [`nt.dense_parts!`](@ref) as a tile kernel over the columns of
 `x`, for many columns: a grid point is `tn` columns, for which a core is sent
 `x` in `parts` tiles of `K / parts` rows and, for each, the weights of every
 tile of rows. `tiles` is `(tm, tn, K / parts, M)`.
@@ -316,7 +326,7 @@ function dense_columns_parts!(y, wb, x, r, f::F, parts::Int, tiles) where {F}
 end
 
 """
-    IRON.layernorm!(y, x, tiles)
+    nt.layernorm!(y, x, tiles)
 
 `y = layernorm(x)` as a tile kernel: a grid point is `tn` columns. `tiles` is
 `(M, tn)`, with `M` the rows of `x`.
@@ -331,17 +341,17 @@ end
 # --- attention ------------------------------------------------------------------------------
 
 """
-    IRON.attention_block(d, kb) -> Int
+    nt.attention_block(d, kb) -> Int
 
 The elements of one block of `kb` keys of `d` rows with their values, as
-[`IRON.attention!`](@ref) loads it: see [`IRON.remember!`](@ref).
+[`nt.attention!`](@ref) loads it: see [`nt.remember!`](@ref).
 """
 attention_block(d::Integer, kb::Integer) = 2 * d * kb + kb
 
 """
-    IRON.attention_cache(d, context; kb = 16, heads = 1, rows = IRON.attention_block(d, kb)) -> Matrix{BFloat16}
+    nt.attention_cache(d, context; kb = 16, heads = 1, rows = nt.attention_block(d, kb)) -> Matrix{BFloat16}
 
-An empty cache of keys and values for [`IRON.attention!`](@ref): a column for
+An empty cache of keys and values for [`nt.attention!`](@ref): a column for
 every block of `kb` keys, none of which is visible yet. With more `rows` than
 a block has elements, a column ends with zeros: a kernel that loads a column
 of the size of the other tiles on its stream needs no padding for it.
@@ -356,17 +366,17 @@ function attention_cache(
 end
 
 """
-    IRON.ATTENTION_HIDDEN
+    nt.ATTENTION_HIDDEN
 
 What is added to the score of a key that is not to be seen.
 """
 const ATTENTION_HIDDEN = -1.0f30
 
 """
-    IRON.remember!(cache, position, key, value; kb = 16, heads = 1)
+    nt.remember!(cache, position, key, value; kb = 16, heads = 1)
 
 Store `key` and `value`, vectors of `d` rows, as key `position` of `cache` (see
-[`IRON.attention_cache`](@ref)), and make it visible. A block of the cache
+[`nt.attention_cache`](@ref)), and make it visible. A block of the cache
 holds, for each head `h` with its `d / heads` rows: the keys as rows; then
 for each head the values as columns; then for each key what is added to its
 scores, 0 once it is stored.
@@ -385,12 +395,12 @@ function remember!(cache::AbstractMatrix, position::Integer, key::AbstractVector
 end
 
 """
-    IRON.cached(block, h, tiles) -> (keys, values, hidden)
+    nt.cached(block, h, tiles) -> (keys, values, hidden)
 
 The parts of head `h` in `block`, a tile that is a column of a cache of keys
-and values (see [`IRON.remember!`](@ref)), in a tile kernel: the keys, a row
+and values (see [`nt.remember!`](@ref)), in a tile kernel: the keys, a row
 each, the values, a column each, and what is added to the scores of each key.
-`tiles` is `(d, tn, kb, heads)`, as for [`IRON.attention!`](@ref).
+`tiles` is `(d, tn, kb, heads)`, as for [`nt.attention!`](@ref).
 """
 @inline function cached(block::Tile, h::Int, tiles)
     d, _, kb, heads = tiles
@@ -402,15 +412,15 @@ each, the values, a column each, and what is added to the scores of each key.
 end
 
 """
-    IRON.attend_block!(weighted, largest, total, queries, keys, values, hidden)
+    nt.attend_block!(weighted, largest, total, queries, keys, values, hidden)
 
 One block of keys in the online softmax of one head, in a tile kernel.
 `queries` holds a query in each column, `keys` a key in each row and `values`
-a value in each column (see [`IRON.cached`](@ref)); `hidden` is added to the
+a value in each column (see [`nt.cached`](@ref)); `hidden` is added to the
 scores: an element for each key, or a matrix with a column for each query.
 `largest` and `total`, tiles of one row, are the largest score and the sum of
 the weights of each query so far, and `weighted` the weighted values so far,
-divided by that sum: before the first block, [`IRON.ATTENTION_HIDDEN`](@ref),
+divided by that sum: before the first block, [`nt.ATTENTION_HIDDEN`](@ref),
 zeros and zeros.
 """
 @inline function attend_block!(
@@ -460,18 +470,18 @@ end
 end
 
 """
-    IRON.attention!(y, q, kv, x, bo, last, tiles)
+    nt.attention!(y, q, kv, x, bo, last, tiles)
 
 Attention with a cache of keys and values as a tile kernel, `y = x + V *
 softmax(K' * q / sqrt(d / heads)) + bo` for each head: a grid point is `tn`
 columns of the queries `q`, for which a core is sent the cache `kv` (see
-[`IRON.attention_cache`](@ref)) a block of `kb` keys at a time, up to key
+[`nt.attention_cache`](@ref)) a block of `kb` keys at a time, up to key
 `last`. The softmax is computed as the blocks arrive: a core keeps the largest
 score and the sum so far for every query and head, so the weights never leave
 it and a text can have any number of keys. `tiles` is `(d, tn, kb, heads)`.
 
 With four heads and no grid given, `@npu` launches
-[`IRON.attention_heads!`](@ref) instead, which computes the same with a head
+[`nt.attention_heads!`](@ref) instead, which computes the same with a head
 on each core of a column.
 """
 function attention!(y, q, kv, x, bo, last::Int, tiles)
@@ -512,9 +522,9 @@ function attention!(y, q, kv, x, bo, last::Int, tiles)
 end
 
 """
-    IRON.attention_heads!(y, q, kv, x, bo, last, tiles)
+    nt.attention_heads!(y, q, kv, x, bo, last, tiles)
 
-[`IRON.attention!`](@ref) with a grid point for every head and `tn` columns
+[`nt.attention!`](@ref) with a grid point for every head and `tn` columns
 of the queries: the grid is `(heads, columns / tn)`, and the four cores of a
 column of the array compute the four heads. The kernel for few queries, as a
 token at a time is, where `attention!` would have four cores compute the same.
@@ -548,17 +558,17 @@ end
 end
 
 """
-    IRON.conv!(y, w, x, kernel)
+    nt.conv!(y, w, x, kernel)
 
 The convolution `kernel`, a [`ConvKernel`](@ref) passed as an
-[`IRON.Constant`](@ref), as a tile kernel: a grid point is the `G` images of
+[`nt.Constant`](@ref), as a tile kernel: a grid point is the `G` images of
 the kernel, which a core convolves with the weights, applies the kernel's
 function to and pools. `x` holds an image in each column and `y` a result in
 each column, as `reshape` gives them from arrays of `W x H x C x N`; `w` is
 the weights as [`pack_conv_weights!`](@ref) writes them.
 
     kernel = IRON.ConvKernel{1, (28, 28, 1), (5, 5), 6, Nothing, BFloat16}()
-    @npu IRON.conv!(reshape(y, :, n), w, reshape(x, :, n), IRON.Constant(kernel))
+    @npu nt.conv!(reshape(y, :, n), w, reshape(x, :, n), nt.Constant(kernel))
 """
 function conv!(y, w, x, kernel)
     input, output, columns, G = conv_tile_sizes(kernel)
@@ -596,7 +606,7 @@ function default_tiles(f::DenseKernel, y, wb, x, pre, g)
     (extra == 0 && tm % TILE_LANES == 0) || throw(
         KernelError(
             "the packed weights have $(size(wb, 1)) rows, which is not `rows * (K + 1)` for the $K rows of the \
-            input and tiles of a multiple of $TILE_LANES rows: see `IRON.pack_dense`"
+            input and tiles of a multiple of $TILE_LANES rows: see `nt.pack_dense`"
         )
     )
     return (tm, tile_columns(f, size(x, 2)), K)
@@ -611,7 +621,7 @@ function default_tiles(f::DensePartsKernel, y, wb, x, r, g, parts)
     (K % parts == 0 && size(wb, 1) == tm * (Kp + 1) && tm % TILE_LANES == 0 && M % tm == 0 && size(wb, 2) == parts * (M ÷ tm)) || throw(
         KernelError(
             "packed weights of size $(size(wb)) are not those of a layer from $K to $M rows in $parts parts, \
-            with tiles of whole rows: see `IRON.pack_dense`"
+            with tiles of whole rows: see `nt.pack_dense`"
         )
     )
     return (tm, tile_columns(f, size(x, 2)), Kp, M)
@@ -627,19 +637,17 @@ default_grid(::typeof(layernorm!), y, x, tiles) = (cld(size(x, 2), tiles[][2]),)
 default_grid(::typeof(attention!), y, q, kv, x, bo, last, tiles) = (cld(size(q, 2), tiles[][2]),)
 # With a head for each core of a column, the heads are computed side by side:
 # faster for every number of queries that was measured (16 to 128).
-preferred_kernel(::typeof(attention!), y, q, kv, x, bo, last; tiles = nothing) =
-    tiles !== nothing && tiles[4] == TILE_ROWS ? attention_heads! : attention!
+preferred_kernel(::typeof(attention!), y, q, kv, x, bo, last, tiles::Constant) =
+    tiles[][4] == TILE_ROWS ? attention_heads! : attention!
 
-# A dense layer is dealt to the cores by the tiles of its columns or by the
-# tiles of rows of its weights: by whichever there are more of, so that more
-# cores share it.
-function preferred_kernel(f::DenseKernel, y, wb, x, pre, g; tiles = nothing)
-    tiles === nothing || return f
+# A dense layer that is called without tile sizes is dealt to the cores by the
+# tiles of its columns or by the tiles of rows of its weights: by whichever
+# there are more of, so that more cores share it.
+function preferred_kernel(f::DenseKernel, y, wb, x, pre, g)
     N = size(x, 2)
     return cld(N, dealt_columns(N)) >= size(wb, 2) ? dense_columns! : dense!
 end
-function preferred_kernel(f::DensePartsKernel, y, wb, x, r, g, parts; tiles = nothing)
-    tiles === nothing || return f
+function preferred_kernel(f::DensePartsKernel, y, wb, x, r, g, parts)
     N = size(x, 2)
     return cld(N, dealt_columns(N)) >= size(wb, 2) ÷ parts ? dense_columns_parts! : dense_parts!
 end
