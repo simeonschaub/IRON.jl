@@ -135,7 +135,13 @@ Base.copy(kc::KernelContext) = KernelContext(
 """
     KernelError(msg, at = "")
 
-A lowering error in a kernel. The source location is empty when unavailable.
+What IRON throws for a kernel that it cannot compile, and for a launch of tile
+kernels that it cannot make: code a core cannot run, an argument of a tile
+kernel that is none it takes, a launch of more arrays than there are host
+buffers, a design whose kernels do not fit a core. `msg` says what to change;
+`at`, the source location in the kernel, is empty when there is none. The
+`@fuse` layers and the design API report most of their errors with `error`
+instead, as an `ErrorException` whose message starts with `IRON:`.
 """
 struct KernelError <: Exception
     msg::String
