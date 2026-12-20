@@ -18,7 +18,7 @@ The launches, [`@npu`](@ref IRON.@npu) and [`@tile`](@ref IRON.@tile), are IRON'
 """
 module NPUTile
 
-using ..IRON: IRON, @intrinsic, KernelError, Vec, vload, vstore!, vbroadcast, convert_elements, reduce_lanes, mac_columns!
+using ..IRON: IRON, IRONMethodTable, @intrinsic, KernelError, Vec, vload, vstore!, vbroadcast, convert_elements, reduce_lanes, mac_columns!
 import ..IRON: Tile
 using ..IRON: BFloat16
 

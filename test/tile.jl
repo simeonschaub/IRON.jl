@@ -24,7 +24,7 @@ module TileKernels
         j = nt.bid(1)
         xs = nt.load(x, (1, j), (K, tn))
         for i in 1:nt.num_tiles(W, 1, (tm, K))
-            acc = muladd(nt.load(W, (i, 1), (tm, K)), xs, zeros(Tile{Float32}, tm, tn))
+            acc = muladd(nt.load(W, (i, 1), (tm, K)), xs, zeros(Float32, tm, tn))
             nt.store(y, (i, j), f(acc, nt.load(b, i, (tm,))))
         end
         return nothing
@@ -72,6 +72,15 @@ module TileKernels
         j = nt.bid(1)
         t = Float32.(nt.load(x, (1, j), (M, tn)))
         nt.store(y, (1, j), BFloat16.(t .- maximum(t; dims = 1)))
+        return nothing
+    end
+
+    # Tiles made as Base makes arrays: each element plus one, and a tile of twos.
+    function plus_one!(y, x, tiles)
+        M, tn = tiles
+        j = nt.bid(1)
+        t = Float32.(nt.load(x, (1, j), (M, tn)))
+        nt.store(y, (1, j), BFloat16.((t .+ ones(Float32, M, tn)) .* fill(2.0f0, M, tn)))
         return nothing
     end
 
@@ -278,6 +287,10 @@ end
         @test IRON.is_kernel_call(TileKernels.below_largest!, (y, x, nt.Constant((128, 16))))
         @test !IRON.is_kernel_call(TileKernels.below_largest_program!, (y, x))
         @test occursin("has no grid by default", kernel_error(() -> IRON.tile_call(TileKernels.below_largest!, (y, x, nt.Constant((128, 16))))))
+        # `zeros`, `ones` and `fill` make tiles in a kernel, and arrays on the host.
+        made = IRON.tile_kernel(TileKernels.plus_one!, Tuple{A(2), A(2), typeof(nt.Constant((64, 16)))})
+        @test [(a.kind, a.shape) for a in made.accesses] == [(:load, [64, 16]), (:store, [64, 16])]
+        @test zeros(Float32, 2, 2) isa Matrix{Float32} && fill(2.0f0, 2) isa Vector{Float32}
         # Tile sizes are an argument of the kernel, not an option of the launch.
         @test_throws "takes the options `grid = ...`, `design = ...`" @macroexpand @npu tiles = (128, 16) TileKernels.below_largest!(y, x)
     end
@@ -307,6 +320,9 @@ if npu_present()
                 quiet(() -> @npu grid = (4,) TileKernels.doubled!(y, x, shift, nt.Constant((64, 16))))
                 @test Array(y) == BFloat16.(2 .* Float32.(X[:, (1:64) .+ shift]))
             end
+            # Tiles of ones and of a number.
+            quiet(() -> @npu grid = (4,) TileKernels.plus_one!(y, x, nt.Constant((64, 16))))
+            @test Array(y) == BFloat16.(2 .* (Float32.(X[:, 1:64]) .+ 1))
         end
 
         @testset "dense layers" begin

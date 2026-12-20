@@ -32,7 +32,7 @@ function dense_columns!(y, W, x, b, tiles)
     xs = nt.load(x, (1, j), (K, tn))               # all K rows of those columns
     for i in 1:nt.num_tiles(W, 1, (tm, K))         # down the rows of y, tm at a time
         w = nt.load(W, (i, 1), (tm, K))            # rows (i-1)*tm+1 to i*tm of W, all K columns
-        acc = muladd(w, xs, zeros(Tile{Float32}, tm, tn))
+        acc = muladd(w, xs, zeros(Float32, tm, tn))
         nt.store(y, (i, j), BFloat16.(relu.(acc .+ Float32.(nt.load(b, i, (tm,))))))
     end
     return nothing
@@ -131,7 +131,8 @@ a core has always been written with, so everything in [Writing kernels](@ref) wo
 
 | | |
 |:--|:--|
-| `zeros(Tile{T}, dims...)`, `Tile{T}(undef, dims...)`, `fill!` | a new tile of the core's |
+| `zeros(T, dims...)`, `ones(T, dims...)`, `fill(x, dims...)` | a new tile of the core's, as in cuTile.jl |
+| `Tile{T}(undef, dims...)`, `fill!(tile, x)` | a tile with whatever its memory holds, and all of a tile set to `x` |
 | `muladd(a, b, c)` | `a * b + c` into `c`, for `BFloat16` matrices and a `Float32` accumulator |
 | `dest .= f.(a, b, ...)`, `f.(a, b, ...)` | a broadcast, 16 rows at a time; operands are tiles of the result's shape, of one column, of one row, or numbers |
 | `T.(a)` | the elements converted |
@@ -202,7 +203,7 @@ the small array once, before the loop, makes it one part again:
 bias = nt.load(b, (1,), (M,))                         # all of it, with `M` in `tiles`
 for i in 1:nt.num_tiles(W, 1, (tm, K))
     w = nt.load(W, (i, 1), (tm, K))
-    acc = muladd(w, xs, zeros(Tile{Float32}, tm, tn))
+    acc = muladd(w, xs, zeros(Float32, tm, tn))
     nt.store(y, (i, j), BFloat16.(relu.(acc .+ Float32.(nt.subtile(bias, ((i - 1) * tm + 1,), (tm,))))))
 end
 ```
@@ -334,7 +335,9 @@ in an order that is fixed before the launch starts.
   here is a [`Tile`](@ref), a buffer of the core: one that is loaded is the
   memory the data arrived in, and it can be updated in place (`acc .= ...`,
   `muladd(a, b, acc)`, `t[i, j] = x`), which the kernels of the library do to
-  avoid copies.
+  avoid copies. `zeros`, `ones` and `fill` make one as in cuTile.jl, and
+  `Tile{T}(undef, dims...)` makes one that is not filled, which cuTile.jl has
+  no use for.
 - **Launches.** A kernel is launched with `@npu`, not `@cuda backend=cuTile`,
   and the grid is the option `grid`, not `blocks`. A launch can have several
   stages (`@tile` in a program), which no cuTile.jl launch has, and several

@@ -231,7 +231,7 @@ function dense_columns!(y, wb, x, pre::P, f::F, tiles) where {P, F}
     xs = pre(load(x, (1, j), (K, tn)))
     for i in 1:size(wb, 2)
         w, bias = unpack_dense(load(wb, (1, i), (tm * K + tm, 1)), Val(tm), Val(K))
-        store(y, (i, j), f(muladd(w, xs, zeros(Tile{Float32}, tm, tn)), bias))
+        store(y, (i, j), f(muladd(w, xs, zeros(Float32, tm, tn)), bias))
     end
     return nothing
 end
@@ -250,7 +250,7 @@ function dense!(y, wb, x, pre::P, f::F, tiles) where {P, F}
     w, bias = unpack_dense(load(wb, (1, i), (tm * K + tm, 1)), Val(tm), Val(K))
     for j in 1:num_tiles(x, 2, (K, tn))
         xs = pre(load(x, (1, j), (K, tn)))
-        store(y, (i, j), f(muladd(w, xs, zeros(Tile{Float32}, tm, tn)), bias))
+        store(y, (i, j), f(muladd(w, xs, zeros(Float32, tm, tn)), bias))
     end
     return nothing
 end
@@ -285,7 +285,7 @@ function dense_parts!(y, wb, x, r, f::F, parts::Int, tiles) where {F}
     i = bid(1)
     for j in 1:num_tiles(x, 2, (Kp, tn))
         residual = tile_rows(load(r, (1, j), (M, tn)), (i - 1) * tm, Val(tm))
-        acc = zeros(Tile{Float32}, tm, tn)
+        acc = zeros(Float32, tm, tn)
         for p in 1:parts
             w, bias = unpack_dense(load(wb, (1, (p - 1) * (M ÷ tm) + i), (tm * Kp + tm, 1)), Val(tm), Val(Kp))
             muladd(w, load(x, (p, j), (Kp, tn)), acc)
@@ -309,7 +309,7 @@ function dense_columns_parts!(y, wb, x, r, f::F, parts::Int, tiles) where {F}
     j = bid(1)
     residual = load(r, (1, j), (M, tn))
     # The sums of every tile of rows, side by side.
-    sums = zeros(Tile{Float32}, tm, tn * (M ÷ tm))
+    sums = zeros(Float32, tm, tn * (M ÷ tm))
     for p in 1:parts
         xs = load(x, (p, j), (Kp, tn))
         for i in 1:num_tiles(y, 1, (tm, tn))
@@ -432,7 +432,7 @@ zeros and zeros.
         KernelError("attention takes keys in blocks of $TILE_LANES and heads of a multiple of $TILE_LANES rows, not $KB and $DH")
     )
     V = Vec{TILE_LANES, Float32}
-    scores = muladd(keys, queries, zeros(Tile{Float32}, KB, TN))
+    scores = muladd(keys, queries, zeros(Float32, KB, TN))
     sharpness = inv(sqrt(Float32(DH)))
     weights = Tile{BFloat16}(undef, KB, TN)
     # A query at a time: its scores are a vector, and what is kept of it is
@@ -491,9 +491,9 @@ function attention!(y, q, kv, x, bo, last::Int, tiles)
     queries = load(q, (1, j), (d, tn))
     residual = load(x, (1, j), (d, tn))
     bias = load(bo, 1, (d,))
-    weighted = zeros(Tile{Float32}, dh, tn * heads)
-    largest = fill!(Tile{Float32}(undef, 1, tn * heads), ATTENTION_HIDDEN)
-    total = zeros(Tile{Float32}, 1, tn * heads)
+    weighted = zeros(Float32, dh, tn * heads)
+    largest = fill(ATTENTION_HIDDEN, 1, tn * heads)
+    total = zeros(Float32, 1, tn * heads)
     # The queries of each head, a tile of its rows.
     by_head = Tile{BFloat16}(undef, dh, tn * heads)
     for h in 1:heads
@@ -537,9 +537,9 @@ function attention_heads!(y, q, kv, x, bo, last::Int, tiles)
     queries = load(q, (h, j), (dh, tn))
     bias = load(bo, h, (dh,))
     residual = load(x, (h, j), (dh, tn))
-    weighted = zeros(Tile{Float32}, dh, tn)
-    largest = fill!(Tile{Float32}(undef, 1, tn), ATTENTION_HIDDEN)
-    total = zeros(Tile{Float32}, 1, tn)
+    weighted = zeros(Float32, dh, tn)
+    largest = fill(ATTENTION_HIDDEN, 1, tn)
+    total = zeros(Float32, 1, tn)
     for k in 1:cld(last, kb)
         keys, values, hidden = cached(load(kv, (1, k), (2 * d * kb + kb, 1)), h, tiles)
         attend_block!(weighted, largest, total, queries, keys, values, hidden)

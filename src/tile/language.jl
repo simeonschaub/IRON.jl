@@ -188,11 +188,19 @@ where the store sends it from, without a copy.
     return t
 end
 
-# zeros(Tile{T}, dims...) -> Tile{T, Tuple{dims...}}
+# zeros(T, dims...), ones(T, dims...), fill(x, dims...) -> Tile
 #
-# A tile of zeros of the core's own in a tile kernel: what a sum of products
-# starts from.
-@inline Base.zeros(::Type{Tile{T}}, dims::Integer...) where {T} = fill!(Tile{T}(undef, dims...), zero(T))
+# In the code of a core, the functions of Base that make an array make a tile
+# of the core's own, of the constant `dims`, as in a kernel of cuTile.jl:
+# `zeros(Float32, tm, tn)` is what a sum of products starts from. The methods
+# are in the method table of IRON's interpreter, so on the host the functions
+# make arrays as ever.
+Base.Experimental.@overlay IRONMethodTable @inline Base.zeros(::Type{T}, dims::NTuple{N, Int}) where {T, N} =
+    fill!(Tile{T}(undef, dims...), zero(T))
+Base.Experimental.@overlay IRONMethodTable @inline Base.ones(::Type{T}, dims::NTuple{N, Int}) where {T, N} =
+    fill!(Tile{T}(undef, dims...), one(T))
+Base.Experimental.@overlay IRONMethodTable @inline Base.fill(x, dims::NTuple{N, Int}) where {N} =
+    fill!(Tile{typeof(x)}(undef, dims...), x)
 
 # copyto!(dest::Tile, src::Tile) -> dest
 #
