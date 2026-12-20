@@ -292,7 +292,9 @@ if npu_present()
 
     @testset "one core on the NPU" begin
         @testset "subtracting a widened vector" begin
-            # Small integers, so that every difference is exact.
+            # Small integers: aligning either operand to the other drops no
+            # bits, so the core's adder, which does not round correctly, is
+            # exact. No difference is zero, which the adder gives as `+0.0`.
             a = Float32[3i - 20 for i in 1:16]
             b = BFloat16[7 - i for i in 1:16]
             c = run_on_core(widened_difference!, a, b, Tile{Float32, Tuple{16}})
