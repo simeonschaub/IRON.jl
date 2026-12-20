@@ -126,25 +126,50 @@ columns = nt.eachtile(x, (M, 16); step = (M, 1))
 t = nt.load(columns, (1, first_column))        # 16 columns from `first_column` on
 ```
 
-**Tiles.** A tile is a [`Tile`](@ref) (also `nt.Tile`), the type the code of
-a core has always been written with, so everything in [Writing kernels](@ref) works on it:
-`vload`, `vstore!`, scalar indexing, loops. On top of that there are
+**Tiles.** A tile is a value, as in cuTile.jl: a function without `!` returns a
+new tile and leaves the tiles it is given as they are.
 
 | | |
 |:--|:--|
 | `zeros(T, dims...)`, `ones(T, dims...)`, `fill(x, dims...)` | a new tile of the core's, as in cuTile.jl |
-| `Tile{T}(undef, dims...)`, `fill!(tile, x)` | a tile with whatever its memory holds, and all of a tile set to `x` |
-| `muladd(a, b, c)` | `a * b + c` into `c`, for `BFloat16` matrices and a `Float32` accumulator |
-| `dest .= f.(a, b, ...)`, `f.(a, b, ...)` | a broadcast, 16 rows at a time; operands are tiles of the result's shape, of one column, of one row, or numbers |
+| `muladd(a, b, c)` | `a * b + c` as a new tile, for `BFloat16` matrices and a `Float32` sum `c` |
+| `f.(a, b, ...)` | a broadcast as a new tile, 16 rows at a time; operands are tiles of the result's shape, of one column, of one row, or numbers |
 | `T.(a)`, `convert(Tile{T}, a)` | the elements converted |
 | `sum(a; dims)`, `maximum`, `minimum` | of each column (`dims = 1`, a tile of one row) or of each row (`dims = 2`, a tile of one column), for `Float32` |
-| [`nt.subtile`](@ref)`(a, origin, shape)`, `reshape(a, dims...)` | a part of a tile, or the tile in another shape, without a copy |
-| `copyto!(dest, src)` | |
 | [`layernorm`](@ref)`(a)` | of whole columns |
 
-A tile that is loaded is the memory the data arrived in, and a tile that is
-stored right after it is made is the memory that is sent: for a kernel like
-the one above, a core copies nothing.
+A new tile does not have to cost a core memory or a copy. `muladd(a, b, c)`
+computes its sum in the memory of `c` where the kernel does not use `c`
+afterwards, which is so for the `zeros` above and for a sum that a loop
+carries:
+
+```julia
+acc = zeros(Float32, tm, tn)
+for p in 1:parts
+    acc = muladd(nt.load(W, (i, p), (tm, Kp)), nt.load(x, (p, j), (Kp, tn)), acc)
+end
+```
+
+Where `c` is used afterwards, read or written, the sum is a tile of its own
+and a core copies `c` first; [`IRON.@device_code_tiles`](@ref) names every
+such copy and the line that still uses `c`. A tile that is loaded is the memory the data
+arrived in, and a tile that is stored right after it is made is the memory
+that is sent: for a kernel like the one at the top of this page, a core copies nothing.
+
+**Tiles that are changed.** A tile is also a [`Tile`](@ref) (`nt.Tile`), the
+type the code of a core has always been written with, so what
+[Writing kernels](@ref) writes into one works here, and so do Julia's
+functions that change an array. cuTile.jl has none of these; each changes its
+first argument and nothing else, as it does for an `Array`:
+
+| | |
+|:--|:--|
+| `t[i, j] = x`, `vstore!(v, t, i, j)` | an element, or the elements of a vector |
+| `dest .= f.(a, b, ...)` | a broadcast into `dest`, which may be an operand of its shape |
+| `fill!(t, x)`, `copyto!(dest, src)` | all of a tile |
+| `mul!(c, a, b)`, `mul!(c, a, b, true, true)` | `c` set to `a * b`, or `a * b` added to it |
+| `Tile{T}(undef, dims...)` | a new tile with whatever its memory holds |
+| [`nt.subtile`](@ref)`(a, origin, shape)`, `reshape(a, dims...)` | a part of a tile, or the tile in another shape, without a copy: a view, as `view` and `reshape` of an `Array` are, so what is written into one is written into `a` |
 
 ## Arrays that do not divide into tiles
 
@@ -182,8 +207,10 @@ wb = NPUArray(nt.pack_dense(W, b))             # weights and bias, a tile to a c
   [`nt.remember!`](@ref) keep the cache. [`nt.attention_heads!`](@ref) is
   the same on a grid of two axes, a head to a core. A kernel of your own
   takes the parts of a block of the cache with [`nt.cached`](@ref) and
-  computes a block of the softmax with [`nt.attend_block!`](@ref), as the
+  computes a block of the softmax with [`nt.attend_block`](@ref), which
+  returns the sums of the softmax as they are after the block, as the
   attention of `examples/transformer_tiles.jl` does.
+  [`nt.attend_block!`](@ref) changes them in place.
 - [`nt.dense_parts!`](@ref) is a layer with a residual whose weights have
   more columns than a core holds a tile of: a core is sent its rows of the
   weights in parts, and adds the products up.
@@ -328,8 +355,10 @@ that is fixed before the launch starts.
 | loads | in any order | streams: a core is sent its tiles in the order of the loads, which decides the speed and what fits ([Loads that take turns](@ref)) |
 | keywords of `load` and `store` | `order`, `padding_mode`, `latency`, `allow_tma`, `check_bounds` | none: an error that names the keyword. An array that does not hold whole tiles is padded with zeros on the host ([Arrays that do not divide into tiles](@ref)) |
 | a stored tile | converted to the element type of the array | has the element type of the array: convert it (`BFloat16.(t)`), which costs a core time |
-| tiles | values without storage | [`Tile`](@ref)s, buffers of the core: a loaded tile is the memory the data arrived in, and `acc .= ...`, `t[i, j] = x` update one in place. `Tile{T}(undef, dims...)` makes one that is not filled |
-| `muladd(a, b, c)` | a new tile, of any element type | adds to `c` and returns it; `BFloat16` matrices and a `Float32` sum, of a multiple of 16 rows. Write `acc = muladd(a, b, acc)` for both |
+| what `store` returns | the tile | the tile |
+| tiles | values without storage | values too: a function without `!` returns a new tile and changes none. A new tile is a buffer of the core, or the memory of an operand that the kernel does not use afterwards; a loaded tile is the memory the data arrived in |
+| changing a tile | not there; `Base.setindex(tile, x, i...)` returns a new one | an extension, with the meaning Julia gives it for an `Array`: `t[i, j] = x`, `vstore!`, `dest .= ...`, `fill!`, `copyto!`, `mul!`, and `Tile{T}(undef, dims...)` for a tile that is not filled. [`nt.subtile`](@ref) and `reshape` are views, and a write through one is a write into the tile |
+| `muladd(a, b, c)` | a new tile, of any element type | a new tile; `BFloat16` matrices and a `Float32` sum, of a multiple of 16 rows. `mul!(c, a, b, true, true)` adds to `c` in place |
 | reductions | of any type, to a number without `dims` | `sum`, `maximum`, `minimum` of a `Float32` matrix with `dims = 1` or `dims = 2` |
 | arguments | arrays, numbers, `ct.Constant` | arrays, integers, `Float32` numbers, functions, `nt.Constant`; a number of another floating-point type is passed as an `nt.Constant`, and the kernel is compiled for its value |
 | grid and tile sizes | given | given; the kernels of the library have defaults for both |

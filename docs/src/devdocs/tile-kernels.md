@@ -38,6 +38,7 @@ A kernel's IR is Julia code with these operations in it:
 | `nputile.load` | `array`, `index...` | `shape`, `step` | a tile |
 | `nputile.store` | `array`, `tile`, `index...` | `step` | |
 | `nputile.tile` | | | a new tile of the core's, of the result's type |
+| `nputile.copy` | `tile` | | a new tile of the core's with the elements of `tile` |
 
 and a launch of `@fuse` has one more, for a stage that a tile kernel runs
 (see `src/fuse/tiles.jl`):
@@ -53,7 +54,10 @@ that form; nothing makes or resolves it yet.
 
 Everything else that a kernel does with tiles (`muladd`, broadcasts,
 reductions, `nt.subtile`) is Julia code in `language.jl` that is inlined, down to
-the vector intrinsics of the core compiler. A tile is a [`Tile`](@ref): the
+the vector intrinsics of the core compiler. That code writes into tiles, and a
+function without `!` writes only into a tile it made: a new one
+(`nputile.tile`), or a copy of an argument (`nputile.copy`, the intrinsic
+`tile_copy`), as `muladd(a, b, c)` is `mul!(tile_copy(c), a, b, true, true)`. A tile is a [`Tile`](@ref): the
 kernel compiler needs no second notion of one. The one new intrinsic of the
 core compiler is `tile_view`, a `memref.reinterpret_cast` with an offset that
 may be known at run time only.
@@ -108,9 +112,27 @@ of an object, and the host pads it.
   or a copy in a buffer of the core. It is used in place if the kernel is done
   with it before it loads the next tile of that stream; `releases` says after
   which operation the object is given back;
-- for every `nputile.tile`, whether it is the object of the output FIFO (it is
-  stored once, in the region it is made in, with no other store in between) or
-  a buffer of the core.
+- for every `nputile.copy`, whether it is the memory of its operand, and no
+  operation of a core at all, or a tile of its own that the operand is copied
+  to (`kept`). It is the memory of its operand if no tile that shares that
+  memory and was made before the copy is used after it (`copy_blocker`). A
+  use is any operand of an operation, so a read and a write both count, and so
+  does one through a view. A tile that was made before a loop around the copy
+  is used by the next iteration, by the copy itself. The results of the loops
+  and branches around the copy are made after it, and a use in the other
+  branch of a condition does not follow it. The copies are decided in the
+  order of the code, and one that is the memory of its operand is one tile
+  with it for everything after: for the copies that follow, for the lifetime
+  of a loaded tile, and for a store from the output FIFO;
+- for every `nputile.tile`, and every copy that is a tile of its own, whether
+  it is the object of the output FIFO (it is stored once, in the region it is
+  made in, with no other store in between) or a buffer of the core.
+
+This is the bufferization of the tile language: tiles are values in what a
+kernel says, and buffers in what a core runs. It is done here because this is
+where buffers are given out and where views, loops and FIFO objects are known.
+A broadcast makes a new tile and is not computed in an operand; `dest .= ...`
+says that where it is wanted.
 
 The program of a core is `tile_core`: it reads the header of a stage, whose
 first word is the kind of the kernel, and runs `run_stage!`, which calls the

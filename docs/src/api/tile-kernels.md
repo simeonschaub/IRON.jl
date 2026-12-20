@@ -61,6 +61,7 @@ NPUTile.attention_cache
 NPUTile.attention_block
 NPUTile.remember!
 NPUTile.cached
+NPUTile.attend_block
 NPUTile.attend_block!
 NPUTile.ATTENTION_HIDDEN
 NPUTile.conv!
