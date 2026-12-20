@@ -62,6 +62,8 @@ does, filled with the value of the mode. So the loads that a launch makes of
 one array have one mode.
 """
 module PaddingMode
+    # The docstring of this module is resolved in it.
+    import ..nt
     @enum T Undetermined = 0 Zero = 1 NegZero = 2 Nan = 3 PosInf = 4 NegInf = 5
 end
 
