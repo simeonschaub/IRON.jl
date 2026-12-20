@@ -103,9 +103,18 @@ The tiles of `shape` along `axis` of `A`: `cld(size(A, axis), shape[axis])`.
 @inline tile_index(index::Integer) = (Int(index),)
 @inline tile_index(index::Tuple) = map(Int, index)
 
+# cuTile.jl's `load` and `store` take hints and a padding mode as keywords,
+# none of which means anything on the NPU.
+@inline check_keywords(::@NamedTuple{}) = nothing
+@inline check_keywords(::NamedTuple) = kernel_problem(
+    "`nt.load` and `nt.store` take `index`, `shape` and `tile` of cuTile.jl's keywords and no other: there are no \
+    hints for a transfer, and an array that does not hold whole tiles is padded with zeros on the host"
+)
+
 """
     nt.load(A, index, shape) -> Tile
     nt.load(nt.eachtile(A, shape; step), index) -> Tile
+    nt.load(A; index, shape) -> Tile
 
 The tile of `shape` at tile index `index` of `A`: the elements
 `(index[d] - 1) * shape[d] + 1 : index[d] * shape[d]` along every dimension `d`.
@@ -114,25 +123,41 @@ each a sum of constant multiples of [`nt.bid`](@ref)s, of the counters of the `f
 loops around the load, and of numbers that are known when the launch starts.
 
 The tile is the core's until the kernel returns; a kernel may change it.
+`index` and `shape` can be keywords, as in cuTile.jl.
 """
-@inline function load(a::TileArray{T, N}, index, shape::NTuple{N, Integer}) where {T, N}
+@inline function load(a::TileArray{T, N}, index, shape::NTuple{N, Integer}; unsupported...) where {T, N}
+    check_keywords(values(unsupported))
     dims = map(Int, shape)
     return load_tile(a, Val(dims), Val(dims), tile_index(index)...)
 end
-@inline load(v::TiledView{A, Shape, Step}, index) where {A, Shape, Step} =
-    load_tile(v.parent, Val(Shape), Val(Step), tile_index(index)...)
+@inline function load(v::TiledView{A, Shape, Step}, index; unsupported...) where {A, Shape, Step}
+    check_keywords(values(unsupported))
+    return load_tile(v.parent, Val(Shape), Val(Step), tile_index(index)...)
+end
+@inline load(a::TileArray; index, shape, unsupported...) = load(a, index, shape; unsupported...)
+@inline load(v::TiledView; index, unsupported...) = load(v, index; unsupported...)
 
 """
     nt.store(A, index, tile)
     nt.store(nt.eachtile(A, shape; step), index, tile)
+    nt.store(A; index, tile)
 
 Store `tile` at tile index `index` of `A`, as [`nt.load`](@ref) reads one. The
 index of a store depends on every axis of the grid that has more than one point,
-so that no two cores write the same elements.
+so that no two cores write the same elements. The tile has the element type
+of `A`: convert it first (`BFloat16.(tile)`). `index` and `tile` can be
+keywords, as in cuTile.jl.
 """
-@inline store(a::TileArray, index, tile::Tile) = store_tile(a, tile, Val(size(typeof(tile))), tile_index(index)...)
-@inline store(v::TiledView{A, Shape, Step}, index, tile::Tile) where {A, Shape, Step} =
-    store_tile(v.parent, tile, Val(Step), tile_index(index)...)
+@inline function store(a::TileArray, index, tile::Tile; unsupported...)
+    check_keywords(values(unsupported))
+    return store_tile(a, tile, Val(size(typeof(tile))), tile_index(index)...)
+end
+@inline function store(v::TiledView{A, Shape, Step}, index, tile::Tile; unsupported...) where {A, Shape, Step}
+    check_keywords(values(unsupported))
+    return store_tile(v.parent, tile, Val(Step), tile_index(index)...)
+end
+@inline store(a::TileArray; index, tile, unsupported...) = store(a, index, tile; unsupported...)
+@inline store(v::TiledView; index, tile, unsupported...) = store(v, index, tile; unsupported...)
 
 """
     nt.eachtile(A, shape; step = shape)
@@ -265,6 +290,7 @@ end
         throw(KernelError("a tile of $(size(t)) has $(length(t)) elements, and one of $dims has $(prod(dims))"))
     return tile_view(Tile{T, Tuple{dims...}}, t, 0)
 end
+@inline Base.reshape(t::Tile, dims::Tuple{Vararg{Int}}) = reshape(t, dims...)
 
 # muladd(a::Tile, b::Tile, c::Tile) -> c
 #
@@ -280,6 +306,10 @@ end
     )
     return c
 end
+@inline Base.muladd(a::Tile, b::Tile, c::Tile) = kernel_problem(
+    "`muladd` of tiles takes matrices of `BFloat16`, `M x K` and `K x N`, and adds their product to one of \
+    `Float32`, `M x N`, with `M` a multiple of 16"
+)
 
 # --- broadcasting -----------------------------------------------------------------------
 #
@@ -302,6 +332,12 @@ struct ConvertTo{T} end
 @inline (::ConvertTo{T})(x::Number) where {T} = convert(T, x)
 @inline Base.Broadcast.broadcasted(::TileStyle, ::Type{T}, x) where {T} =
     Base.Broadcast.Broadcasted{TileStyle}(ConvertTo{T}(), (x,))
+
+# convert(Tile{T}, tile) -> Tile
+#
+# The elements of `tile` converted to `T`, as `T.(tile)`: cuTile.jl's spelling.
+@inline Base.convert(::Type{Tile{T}}, t::Tile{T}) where {T} = t
+@inline Base.convert(::Type{Tile{T}}, t::Tile) where {T} = T.(t)
 
 # The shape of a dimensionless or one-dimensional tile as a matrix.
 matrix_shape(::Type{<:Tile{T, Tuple{M}}}) where {T, M} = (M, 1)
@@ -386,20 +422,30 @@ end
 @inline apply_lanes(f::F, m::Val, i::Int, j::Int, args::Vararg{Any, A}) where {F, A} =
     f(map(x -> lanes_at(x, m, i, j), args)...)
 
-# --- reductions over columns ------------------------------------------------------------
+# --- reductions ---------------------------------------------------------------------------
 
-# sum(tile; dims = 1), maximum(tile; dims = 1), minimum(tile; dims = 1)
+# sum(tile; dims), maximum(tile; dims), minimum(tile; dims)
 #
-# The sum, the largest or the smallest of each column of a tile of `Float32` whose
-# rows are a multiple of 16: a tile of one row, which a broadcast takes as a value
-# per column.
-@inline Base.sum(t::Tile{Float32, Tuple{M, N}}; dims::Int) where {M, N} = reduce_columns(+, t, dims)
-@inline Base.maximum(t::Tile{Float32, Tuple{M, N}}; dims::Int) where {M, N} = reduce_columns(max, t, dims)
-@inline Base.minimum(t::Tile{Float32, Tuple{M, N}}; dims::Int) where {M, N} = reduce_columns(min, t, dims)
+# The sum, the largest or the smallest of each column (`dims = 1`) or of each
+# row (`dims = 2`) of a tile of `Float32` whose rows are a multiple of 16: a
+# tile of one row or of one column, which a broadcast takes as a value per
+# column or per row.
+@inline Base.sum(t::Tile; dims = nothing) = reduce_tile(+, t, dims)
+@inline Base.maximum(t::Tile; dims = nothing) = reduce_tile(max, t, dims)
+@inline Base.minimum(t::Tile; dims = nothing) = reduce_tile(min, t, dims)
 
-@inline function reduce_columns(op::F, t::Tile{Float32, Tuple{M, N}}, dims::Int) where {F, M, N}
-    dims == 1 || throw(KernelError("a tile is reduced over its columns, `dims = 1`, not `dims = $dims`"))
-    M % TILE_LANES == 0 || throw(KernelError("a reduction over the columns of a tile takes $TILE_LANES rows at a time: the tile has $M"))
+@inline reduce_tile(op, t::Tile, dims) = kernel_problem(
+    "a tile that is a matrix of `Float32` is reduced over its columns, `sum(tile; dims = 1)`, or over its rows, \
+    `dims = 2`: there is no reduction of a tile of another type, or to a number"
+)
+@inline function reduce_tile(op::F, t::Tile{Float32, Tuple{M, N}}, dims::Int) where {F, M, N}
+    M % TILE_LANES == 0 || kernel_problem("a reduction of a tile takes 16 rows at a time: its rows are a multiple of 16")
+    dims == 1 && return reduce_columns(op, t)
+    dims == 2 && return reduce_rows(op, t)
+    return kernel_problem("a tile that is a matrix is reduced with `dims = 1` or `dims = 2`")
+end
+
+@inline function reduce_columns(op::F, t::Tile{Float32, Tuple{M, N}}) where {F, M, N}
     out = Tile{Float32}(undef, 1, N)
     lanes = Tile{Float32}(undef, TILE_LANES)
     for j in 1:N
@@ -411,6 +457,18 @@ end
         # the unit does not compare `Float32`s as numbers.
         vstore!(all_lanes(op, v), lanes, 1)
         out[1, j] = lanes[1]
+    end
+    return out
+end
+
+@inline function reduce_rows(op::F, t::Tile{Float32, Tuple{M, N}}) where {F, M, N}
+    out = Tile{Float32}(undef, M, 1)
+    for i in 1:TILE_LANES:M
+        v = vload(Vec{TILE_LANES, Float32}, t, i, 1)
+        for j in 2:N
+            v = op(v, vload(Vec{TILE_LANES, Float32}, t, i, j))
+        end
+        vstore!(v, out, i, 1)
     end
     return out
 end

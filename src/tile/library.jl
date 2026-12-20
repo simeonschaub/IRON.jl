@@ -8,45 +8,12 @@
 using ..IRON: IRON, ConvKernel, conv_geometry, conv_images!, kernel_output, kernel_images, pack_conv_weights!
 using ..IRON: TILE_COLUMNS, TILE_ROWS, inverse_sqrt
 import ..IRON: layernorm
-using LinearAlgebra: LinearAlgebra
 
-public reduce_rows, normalized, Biased, BiasedResidual, BiasedSums, plus_residual, pack_dense, dense_rows
+public normalized, Biased, BiasedSums, plus_residual, pack_dense, dense_rows
 public dense_columns!, dense!, dense_parts!, dense_columns_parts!, layernorm!, conv!
 public attention!, attention_heads!, attention_cache, attention_block, remember!, cached, attend_block!, ATTENTION_HIDDEN
 
 # --- functions of tiles ---------------------------------------------------------------------
-
-"""
-    nt.reduce_rows(op, tile) -> Tile
-
-`op`, which is `+`, `max` or `min`, over each row of a tile of `Float32` whose
-rows are a multiple of 16: a tile of one dimension, which a broadcast takes as
-a value per row. Over each column it is `sum(tile; dims = 1)`,
-`maximum(tile; dims = 1)` and `minimum(tile; dims = 1)`.
-"""
-@inline function reduce_rows(op::F, t::Tile{Float32, Tuple{M, N}}) where {F, M, N}
-    M % TILE_LANES == 0 || throw(KernelError("a reduction over the rows of a tile takes $TILE_LANES rows at a time: the tile has $M"))
-    out = Tile{Float32}(undef, M)
-    for i in 1:TILE_LANES:M
-        v = vload(Vec{TILE_LANES, Float32}, t, i, 1)
-        for j in 2:N
-            v = op(v, vload(Vec{TILE_LANES, Float32}, t, i, j))
-        end
-        vstore!(v, out, i)
-    end
-    return out
-end
-
-# transpose!(dest, src) -> dest
-#
-# Store the transpose of the tile `src`, `M x N`, in `dest`, `N x M`, an element
-# at a time.
-@inline function LinearAlgebra.transpose!(dest::Tile{T, Tuple{N, M}}, src::Tile{T, Tuple{M, N}}) where {T, M, N}
-    for j in 1:N, i in 1:M
-        dest[j, i] = src[i, j]
-    end
-    return dest
-end
 
 # `layernorm` of a tile: each column with its mean subtracted and divided by
 # `sqrt(variance + eps)`, in a new tile of `Float32`. The tile holds whole
@@ -118,18 +85,6 @@ struct Biased{G} <: Function
     g::G
 end
 @inline (f::Biased)(acc::Tile, bias::Tile) = BFloat16.(f.g.(acc .+ Float32.(bias)))
-
-"""
-    nt.BiasedResidual(g)
-
-As [`nt.Biased`](@ref), with a third tile `residual` of the shape of the
-sums: `BFloat16.(g.(acc .+ bias) .+ residual)`.
-"""
-struct BiasedResidual{G} <: Function
-    g::G
-end
-@inline (f::BiasedResidual)(acc::Tile, bias::Tile, residual::Tile) =
-    BFloat16.(f.g.(acc .+ Float32.(bias)) .+ Float32.(residual))
 
 """
     nt.BiasedSums(g)

@@ -881,6 +881,11 @@ function throwing_call(ir::RegionIR.IR)
         RegionIR.type(ir, RegionIR.result(ir, op)) === Union{} || return
         callee = RegionIR.callee(ir, op)
         callee === nothing && return
+        if something(callee) === kernel_problem
+            message = RegionIR.known_constant(ir, only(RegionIR.operands(ir, op, :args)))
+            found = ": " * something(message, "a function is called with arguments it does not take") * source_at(ir, op)
+            return
+        end
         types = Any[
             o isa RegionIR.Value ? RegionIR.type(ir, o) : Core.Typeof(something(RegionIR.known_constant(ir, o), o))
                 for o in RegionIR.operands(ir, op, :args)

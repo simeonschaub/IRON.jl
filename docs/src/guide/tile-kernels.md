@@ -135,10 +135,10 @@ a core has always been written with, so everything in [Writing kernels](@ref) wo
 | `Tile{T}(undef, dims...)`, `fill!(tile, x)` | a tile with whatever its memory holds, and all of a tile set to `x` |
 | `muladd(a, b, c)` | `a * b + c` into `c`, for `BFloat16` matrices and a `Float32` accumulator |
 | `dest .= f.(a, b, ...)`, `f.(a, b, ...)` | a broadcast, 16 rows at a time; operands are tiles of the result's shape, of one column, of one row, or numbers |
-| `T.(a)` | the elements converted |
-| `sum(a; dims = 1)`, `maximum`, `minimum`; [`nt.reduce_rows`](@ref) | per column; per row |
+| `T.(a)`, `convert(Tile{T}, a)` | the elements converted |
+| `sum(a; dims)`, `maximum`, `minimum` | of each column (`dims = 1`, a tile of one row) or of each row (`dims = 2`, a tile of one column), for `Float32` |
 | [`nt.subtile`](@ref)`(a, origin, shape)`, `reshape(a, dims...)` | a part of a tile, or the tile in another shape, without a copy |
-| `copyto!(dest, src)`, `LinearAlgebra.transpose!(dest, src)` | |
+| `copyto!(dest, src)` | |
 | [`layernorm`](@ref)`(a)` | of whole columns |
 
 A tile that is loaded is the memory the data arrived in, and a tile that is
@@ -292,61 +292,42 @@ Code that is not a tile kernel runs on the host, outside the program.
 
 | | |
 |:--|:--|
-| [`IRON.@device_code_tiles`](@ref) | the derived tiles, the streams, the memory of a core; with [`nt.report`](@ref)`(call; program = true)`, the program memory |
+| [`IRON.@device_code_tiles`](@ref) | the derived tiles, the streams, the memory of a core; with `program = true`, the program memory |
 | [`IRON.@device_code_design`](@ref) | the MLIR of the design: cores, FIFOs, routing |
 | [`IRON.@device_code_sequence`](@ref) | the MLIR of the runtime sequence of a launch: the transfers with their access patterns |
 | [`IRON.program_memory`](@ref) | the bytes of code of a core |
+
+Each prints, to `io = ...` if that is given, and takes the call as `@npu`
+does, with or without the `@npu`, a program included:
+
+```julia
+IRON.@device_code_tiles program = true @npu two_layers!(h, y, x, wb)
+```
+
+[`nt.report`](@ref) is the function behind the first.
 
 ## Differences from cuTile.jl
 
 The names and the model are cuTile.jl's: a kernel computes one point of a
 grid, `nt.bid` is the point, `nt.load` and `nt.store` move tiles of constant
-shape, and what has to be a constant is passed as an `nt.Constant`. A kernel
-for a GPU does not run on the NPU unchanged, though. The cores have no access
-to the arrays: every tile is sent to them and fetched from them by the host,
-in an order that is fixed before the launch starts.
+shape, by position or with the keywords `index`, `shape` and `tile`, and what
+has to be a constant is passed as an `nt.Constant`. A kernel for a GPU does
+not run on the NPU unchanged, though: the cores have no access to the arrays.
+Every tile is sent to them and fetched from them by the host, in an order
+that is fixed before the launch starts.
 
-- **The grid.** A grid has one or two axes, not three, and its points are
-  dealt to 8 columns of 4 cores: a grid of one axis four neighboring points to
-  a column, and a grid of two axes has four points along its first. A grid of
-  fewer than four points along its first axis is computed as one of four. A
-  core computes the points it is dealt one after the other.
-- **Sharing.** What a load does not take from `nt.bid(1)` is sent once to a
-  column of cores, which share it. cuTile.jl has nothing like it, as every
-  block of a GPU reads the array itself. Which axis a kernel puts first
-  decides what its cores share.
-- **Indices.** The index of a load or a store is a sum of constant multiples
-  of `nt.bid`s, loop counters and values known when the launch starts, so that
-  the host knows every transfer in advance. An index that depends on data is
-  an error, and there are no `gather`, `scatter` or atomic operations.
-- **Loads are streams.** A core is sent its tiles in the order in which the
-  kernel loads them, on three streams: one for the loads of its own grid
-  points, one for what its column shares, and one for the stores. The order
-  matters for the speed and for what fits (see [Loads that take turns](@ref)),
-  and all tiles that are loaded on a stream have one element type.
-- **Arguments by position.** `nt.load(A, index, shape)` and
-  `nt.store(A, index, tile)` take by position what cuTile.jl's take as the
-  keywords `index`, `shape` and `tile`.
-- **Padding.** A load has no `padding_mode`: an array that does not hold whole
-  tiles is copied to one that does on the host, padded with zeros, and a store
-  to it is copied back without the padding (see [Arrays that do not divide
-  into tiles](@ref)).
-- **Tiles are buffers.** A cuTile.jl tile is a value without storage. A tile
-  here is a [`Tile`](@ref), a buffer of the core: one that is loaded is the
-  memory the data arrived in, and it can be updated in place (`acc .= ...`,
-  `muladd(a, b, acc)`, `t[i, j] = x`), which the kernels of the library do to
-  avoid copies. `zeros`, `ones` and `fill` make one as in cuTile.jl, and
-  `Tile{T}(undef, dims...)` makes one that is not filled, which cuTile.jl has
-  no use for.
-- **Launches.** A kernel is launched with `@npu`, not `@cuda backend=cuTile`,
-  and the grid is the option `grid`, not `blocks`. A launch can have several
-  stages (`@tile` in a program), which no cuTile.jl launch has, and several
-  programs can share a design ([`nt.design`](@ref)), as changing the design of
-  the NPU takes far longer than a launch.
-- **Defaults of the library.** The kernels of the library have a grid by
-  default, and tile sizes if they are called without them, chosen for the
-  sizes of the arrays; a kernel of your own is called with both.
-- **Hard limits.** A launch has at most 15 arrays; a core has 64 KiB of memory
-  for the tiles it holds and 16 KiB for the code of all kernels of its design;
-  and the tiles loaded on a stream have one element type. A launch beyond them
-  is an error and is not split.
+| | cuTile.jl | here |
+|:--|:--|:--|
+| the launch | `@cuda backend=cuTile blocks=grid f(...)` | `@npu grid = grid f(...)`; several stages in one launch and several programs on a design ([Programs: several stages in one launch](@ref)) |
+| the grid | up to three axes; a block for every point | one or two axes, dealt to 8 columns of 4 cores, which compute their points one after the other ([Grids](@ref)) |
+| what blocks share | nothing: every block reads the arrays | what a load does not take from `nt.bid(1)` is sent once to a column of cores |
+| indices | any value | sums of constant multiples of `nt.bid`s, loop counters and values known when the launch starts ([What a kernel may contain](@ref)); no `gather`, `scatter` or atomic operations |
+| loads | in any order | streams: a core is sent its tiles in the order of the loads, which decides the speed and what fits ([Loads that take turns](@ref)) |
+| keywords of `load` and `store` | `order`, `padding_mode`, `latency`, `allow_tma`, `check_bounds` | none: an error that names the keyword. An array that does not hold whole tiles is padded with zeros on the host ([Arrays that do not divide into tiles](@ref)) |
+| a stored tile | converted to the element type of the array | has the element type of the array: convert it (`BFloat16.(t)`), which costs a core time |
+| tiles | values without storage | [`Tile`](@ref)s, buffers of the core: a loaded tile is the memory the data arrived in, and `acc .= ...`, `t[i, j] = x` update one in place. `Tile{T}(undef, dims...)` makes one that is not filled |
+| `muladd(a, b, c)` | a new tile, of any element type | adds to `c` and returns it; `BFloat16` matrices and a `Float32` sum, of a multiple of 16 rows. Write `acc = muladd(a, b, acc)` for both |
+| reductions | of any type, to a number without `dims` | `sum`, `maximum`, `minimum` of a `Float32` matrix with `dims = 1` or `dims = 2` |
+| arguments | arrays, numbers, `ct.Constant` | arrays, integers, functions, `nt.Constant`; a floating-point number is passed as an `nt.Constant`, and the kernel is compiled for its value |
+| grid and tile sizes | given | given; the kernels of the library have defaults for both |
+| limits | those of a GPU | 15 arrays, 64 KiB and 16 KiB a core, one element type on a stream (see the list in [Programs: several stages in one launch](@ref)) |

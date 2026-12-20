@@ -306,8 +306,7 @@ end
 function report(net::TileNetwork)
     bucket = net.buckets[1]
     a, w, cache = bucket.blocks[1], net.weights[1], net.caches[1]
-    calls, _ = IRON.program_stages(block_and_logits!, a, bucket.x, cache, nothing, 1, w, bucket.logits, net.head)
-    foreach(call -> nt.report(stdout, call), calls)
+    nt.report(block_and_logits!, a, bucket.x, cache, nothing, 1, w, bucket.logits, net.head)
     return nothing
 end
 

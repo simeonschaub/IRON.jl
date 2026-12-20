@@ -84,6 +84,37 @@ module TileKernels
         return nothing
     end
 
+    # The sum, the largest and the smallest of each row and of each column,
+    # with loads and stores written with keywords.
+    function reduced!(rows, columns, x, tiles)
+        M, tn = tiles
+        j = nt.bid(1)
+        t = convert(Tile{Float32}, nt.load(x; index = (1, j), shape = (M, tn)))
+        by_row = reshape(sum(t; dims = 2) .+ maximum(t; dims = 2) .* 2.0f0 .+ minimum(t; dims = 2) .* 4.0f0, (M, 1))
+        nt.store(rows; index = (1, j), tile = BFloat16.(by_row))
+        # A value per column, in every row of a tile.
+        by_column = zeros(Float32, M, tn) .+ sum(t; dims = 1) .+ maximum(t; dims = 1) .* 2.0f0 .+ minimum(t; dims = 1) .* 4.0f0
+        nt.store(columns; index = (1, j), tile = BFloat16.(by_column))
+        return nothing
+    end
+
+    function padded_load!(y, x, tiles)
+        nt.store(y, (1, nt.bid(1)), nt.load(x, (1, nt.bid(1)), tiles; padding_mode = :zero))
+        return nothing
+    end
+
+    function sum_of_all!(y, x, tiles)
+        t = Float32.(nt.load(x, (1, nt.bid(1)), tiles))
+        nt.store(y, (1, nt.bid(1)), BFloat16.(t .+ sum(t)))
+        return nothing
+    end
+
+    function muladd_of_floats!(y, x, tiles)
+        t = Float32.(nt.load(x, (1, nt.bid(1)), tiles))
+        nt.store(y, (1, nt.bid(1)), BFloat16.(muladd(t, t, t)))
+        return nothing
+    end
+
     # Kernels that the tests define again: each tile times a number.
     function redefined!(y, x, tiles)
         j = nt.bid(1)
@@ -231,6 +262,14 @@ end
             )
         )
         @test occursin("is an `NPUArray`", kernel_error(() -> IRON.kernel_argtype(1.5)))
+    end
+
+    @testset "what cuTile.jl has and the NPU does not" begin
+        T = Tuple{A(2), A(2), typeof(nt.Constant((64, 16)))}
+        message(f) = kernel_error(() -> IRON.tile_kernel(f, T))
+        @test occursin("`nt.load` and `nt.store` take `index`, `shape` and `tile`", message(TileKernels.padded_load!))
+        @test occursin("there is no reduction of a tile of another type, or to a number", message(TileKernels.sum_of_all!))
+        @test occursin("`muladd` of tiles takes matrices of `BFloat16`", message(TileKernels.muladd_of_floats!))
     end
 
     @testset "tiles that are stored as their bits" begin
@@ -474,6 +513,16 @@ if npu_present()
             @test occursin("was not made for the tile kernel `layernorm!`", message)
         end
 
+        @testset "reductions, and loads and stores with keywords" begin
+            X = ints(64, 64)
+            rows, columns, x = NPUArray{BFloat16}(undef, 64, 4), NPUArray{BFloat16}(undef, 64, 64), NPUArray(X)
+            quiet(() -> @npu grid = (4,) TileKernels.reduced!(rows, columns, x, nt.Constant((64, 16))))
+            F = Float32.(X)
+            combined(dims, part) = sum(part; dims) .+ 2 .* maximum(part; dims) .+ 4 .* minimum(part; dims)
+            @test Array(rows) == BFloat16.(reduce(hcat, [combined(2, F[:, (16j - 15):(16j)]) for j in 1:4]))
+            @test Array(columns) == BFloat16.(repeat(combined(1, F), 64, 1))
+        end
+
         @testset "a kernel that is redefined" begin
             X = ints(64, 64)
             y, x = NPUArray{BFloat16}(undef, 64, 64), NPUArray(X)
@@ -524,9 +573,27 @@ if npu_present()
 
         @testset "what a kernel compiles to" begin
             y, x = NPUArray{BFloat16}(undef, 128, 64), NPUArray(zeros(BFloat16, 128, 64))
-            report = sprint(io -> nt.report(io, IRON.tile_call(nt.layernorm!, (y, x)); program = true))
+            report = sprint(io -> nt.report(io, nt.layernorm!, y, x; program = true))
             @test occursin("load  arg2", report) && occursin("store arg1", report) && occursin("depends on nt.bid(1)", report)
             @test occursin(r"program memory: \d+ of 16384 bytes", report)
+            # The macros take the call as `@npu` does, with or without it, and print.
+            @test sprint(io -> IRON.@device_code_tiles io = io program = true @npu nt.layernorm!(y, x)) == report
+            plain = sprint(io -> IRON.@device_code_tiles io = io nt.layernorm!(y, x))
+            @test plain == sprint(io -> nt.report(io, nt.layernorm!, y, x)) && !occursin("program memory", plain)
+            given = sprint(io -> IRON.@device_code_tiles io = io @npu grid = (16,) nt.layernorm!(y, x, nt.Constant((128, 4))))
+            @test occursin("on the grid (16,)", given) && occursin("tile 128x4", given)
+            # A program: every stage of it.
+            h, wb = NPUArray{BFloat16}(undef, 128, 64), NPUArray(nt.pack_dense(zeros(BFloat16, 64, 128), zeros(BFloat16, 64)))
+            y2 = NPUArray{BFloat16}(undef, 64, 64)
+            stages = sprint(io -> IRON.@device_code_tiles io = io @npu TileKernels.two_layers!(h, y2, x, wb))
+            @test occursin("tile kernel `layernorm!`", stages) && occursin(r"tile kernel `dense(_columns)?!`", stages)
+            @test stages == sprint(io -> nt.report(io, TileKernels.two_layers!, h, y2, x, wb))
+            design = sprint(io -> IRON.@device_code_design io = io @npu nt.layernorm!(y, x))
+            @test occursin("aie.device", design) && design == sprint(io -> IRON.@device_code_design io = io nt.layernorm!(y, x))
+            @test occursin("aie.device", sprint(io -> IRON.@device_code_design io = io TileKernels.two_layers!(h, y2, x, wb)))
+            sequence = sprint(io -> IRON.@device_code_sequence io = io @npu nt.layernorm!(y, x))
+            @test occursin("aie.runtime_sequence", sequence) && !occursin("aie.device", sequence)
+            @test occursin("aie.runtime_sequence", sprint(io -> IRON.@device_code_sequence io = io TileKernels.two_layers!(h, y2, x, wb)))
             candidates = nt.candidates(nt.layernorm!, y, x)
             # The first is the default: 2 columns a tile for 64 columns.
             @test first(candidates).tiles == nt.default_tiles(nt.layernorm!, y, x) == (128, 2) && first(candidates).fits

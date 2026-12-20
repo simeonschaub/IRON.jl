@@ -491,14 +491,28 @@ function stage_call(f, args::Tuple; grid = nothing)
     return nothing
 end
 
-# The call and the options of `@npu [options...] f(args...)`.
+# The options that each of the macros takes ahead of its call.
+const LAUNCH_OPTIONS = Dict(
+    "@npu" => (:grid, :design), "@tile" => (:grid,),
+    "@device_code_tiles" => (:io, :program, :grid, :design),
+    "@device_code_design" => (:io, :grid, :design), "@device_code_sequence" => (:io, :grid, :design),
+)
+
+# The call and the options of `@npu [options...] f(args...)`. A macro that
+# shows a launch takes the launch with its `@npu` as well, whose options are
+# then its own.
 function launch_expression(name::String, runner, arguments)
+    allowed = LAUNCH_OPTIONS[name]
     isempty(arguments) && throw(ArgumentError("`$name` takes a call, `$name [grid = (...)] kernel(args...)`"))
+    arguments = collect(Any, arguments)
+    inner = last(arguments)
+    if startswith(name, "@device_code") && Meta.isexpr(inner, :macrocall) && inner.args[1] === Symbol("@npu")
+        arguments = Any[arguments[1:(end - 1)]; filter(a -> !(a isa LineNumberNode), inner.args[2:end])]
+    end
     call = last(arguments)
     (call isa Expr && call.head === :call && !any(a -> a isa Expr && a.head in (:parameters, :kw), call.args)) ||
         throw(ArgumentError("`$name` takes a call without keyword arguments, got `$call`"))
     options = Expr[]
-    allowed = name == "@npu" ? (:grid, :design) : (:grid,)
     for option in arguments[1:(end - 1)]
         (option isa Expr && option.head === :(=) && option.args[1] in allowed) ||
             throw(ArgumentError("`$name` takes the options $(join(("`$o = ...`" for o in allowed), ", ")), got `$option`"))

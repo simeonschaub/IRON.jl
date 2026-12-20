@@ -53,24 +53,43 @@ end
 # --- what a call compiles to ----------------------------------------------------------------
 
 # The design of one kernel alone, not compiled.
-function kernel_design(kernel::TileKernel)
-    streams = design_streams(TileKernel[kernel])
-    return TileDesign(CorePlan[core_plan(kernel, streams)])
-end
+kernel_design(kernel::TileKernel) = kernels_design(TileKernel[kernel])
 
 # The names of the array arguments of `call`, for a report.
 argument_names(kernel::TileKernel) = Dict{Int, String}(arg => "arg$arg" for arg in kernel.arrays)
 
 """
-    nt.report([io], call::TileCall; program = false)
+    nt.report([io], kernel, args...; grid = nothing, program = false)
+    nt.report([io], program, args...; program = false)
 
-Print what the tile kernel of `call` compiles to for its arguments and grid:
-every load and store with the tiles it moves, as derived from its indices; the
-stream of a core each is on, and whether a core uses the tile where it arrives
-or keeps a copy; the memory of a core; and with `program`, the program memory
-its code takes, for which the design is built. `@device_code_tiles` makes the
-call from an expression.
+Print what a launch compiles to, without launching it, for the call that
+`@npu [grid = ...] kernel(args...)` makes, or for every stage of the program
+that `@npu program(args...)` runs: every load and store with the tiles it
+moves, as derived from its indices; the stream of a core each is on, and
+whether a core uses the tile where it arrives or keeps a copy; the memory of a
+core; and with `program = true`, the program memory its code takes, for which
+the design is built. [`@device_code_tiles`](@ref) is the same for a call that
+is written as for `@npu`.
 """
+function NPUTile.report(io::IO, f, args...; grid = nothing, program::Bool = false)
+    foreach(call -> NPUTile.report(io, call; program), launched_calls(f, args; grid))
+    return nothing
+end
+NPUTile.report(f, args...; kwargs...) = NPUTile.report(stdout, f, args...; kwargs...)
+
+# The calls that `@npu [grid = ...] f(args...)` launches: one of a kernel, or
+# the stages of a program.
+function launched_calls(f, args::Tuple; grid = nothing)
+    (grid === nothing && !is_kernel_call(f, args)) || return TileCall[tile_call(f, args; grid)]
+    return first(program_stages(f, args...))
+end
+
+# The design of `kernels` alone, not compiled.
+function kernels_design(kernels::Vector{TileKernel})
+    streams = design_streams(kernels)
+    return TileDesign(CorePlan[core_plan(kernel, streams) for kernel in kernels])
+end
+
 function NPUTile.report(io::IO, call::TileCall; program::Bool = false)
     kernel = analyzed(call)
     plan = plan_launch(
@@ -115,44 +134,59 @@ function NPUTile.report(io::IO, call::TileCall; program::Bool = false)
     end
     return nothing
 end
-NPUTile.report(call::TileCall; kwargs...) = NPUTile.report(stdout, call; kwargs...)
 
-report_call(f, args::Tuple; grid = nothing) = NPUTile.report(tile_call(f, args; grid))
-mlir_call(f, args::Tuple; grid = nothing) =
-    generate_mlir(canonical_program(kernel_design(analyzed(tile_call(f, args; grid)))))
-function sequence_call(f, args::Tuple; grid = nothing)
-    call = tile_call(f, args; grid)
-    kernel = analyzed(call)
-    design = compiled_tile_design(TileKernel[kernel])
-    arrays = array_arguments(call)
-    return generate_sequence(launch_parts(design, TileKernel[kernel], Int[1], TileCall[call], arrays).program)
+report_call(f, args::Tuple; io::IO = stdout, grid = nothing, design = nothing, program::Bool = false) =
+    NPUTile.report(io, f, args...; grid, program)
+
+function mlir_call(f, args::Tuple; io::IO = stdout, grid = nothing, design = nothing)
+    if design === nothing
+        design = kernels_design(unique(kernel_identity, map(analyzed, launched_calls(f, args; grid))))
+    else
+        design = design.design
+    end
+    println(io, generate_mlir(canonical_program(design)))
+    return nothing
+end
+
+function sequence_call(f, args::Tuple; io::IO = stdout, grid = nothing, design = nothing)
+    calls = launched_calls(f, args; grid)
+    kernels = TileKernel[analyzed(call) for call in calls]
+    design === nothing && (design = compiled_tile_design(unique(kernel_identity, kernels)))
+    arrays = unique(objectid, reduce(vcat, map(array_arguments, calls)))
+    kinds = Int[design.kinds[kernel_identity(kernel)] for kernel in kernels]
+    println(io, generate_sequence(launch_parts(design, kernels, kinds, calls, arrays).program))
+    return nothing
 end
 
 """
-    @device_code_tiles [grid = (...)] kernel(args...)
+    @device_code_tiles [io = stdout] [program = true] [@npu] [grid = (...)] kernel(args...)
 
-Print what the tile kernel compiles to for this call, without launching it:
-see [`nt.report`](@ref).
+Print what the launch that `@npu` makes of this call compiles to, without
+launching it: see [`nt.report`](@ref). The call is a kernel's or a program's,
+and may be written with its `@npu`, as for cuTile.jl's reflection macros:
+
+    IRON.@device_code_tiles @npu grid = (64,) my_kernel(y, x, nt.Constant((64, 16)))
 """
 macro device_code_tiles(arguments...)
     return launch_expression("@device_code_tiles", report_call, arguments)
 end
 
 """
-    @device_code_design [grid = (...)] kernel(args...)
+    @device_code_design [io = stdout] [@npu] [grid = (...)] kernel(args...)
 
-The MLIR of the design that runs the tile kernel alone, as a string: the cores
-with their code, the FIFOs and the routing.
+Print the MLIR of the design that runs the kernels of this launch: the cores
+with their code, the FIFOs and the routing. Nothing is built or launched.
 """
 macro device_code_design(arguments...)
     return launch_expression("@device_code_design", mlir_call, arguments)
 end
 
 """
-    @device_code_sequence [grid = (...)] kernel(args...)
+    @device_code_sequence [io = stdout] [@npu] [grid = (...)] kernel(args...)
 
-The MLIR of the runtime sequence of this launch of the tile kernel, as a
-string: the transfers of the host, with their access patterns.
+Print the MLIR of the runtime sequence of this launch: the transfers of the
+host, with their access patterns. The launch is not run, but its design is
+built, which says where its shim tiles are.
 """
 macro device_code_sequence(arguments...)
     return launch_expression("@device_code_sequence", sequence_call, arguments)

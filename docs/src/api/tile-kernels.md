@@ -37,7 +37,6 @@ NPUTile.load
 NPUTile.store
 NPUTile.eachtile
 NPUTile.subtile
-NPUTile.reduce_rows
 ```
 
 `nt.Tile` is IRON's [`Tile`](@ref).
@@ -52,7 +51,6 @@ NPUTile.dense_columns_parts!
 NPUTile.pack_dense
 NPUTile.dense_rows
 NPUTile.Biased
-NPUTile.BiasedResidual
 NPUTile.BiasedSums
 NPUTile.plus_residual
 NPUTile.normalized
