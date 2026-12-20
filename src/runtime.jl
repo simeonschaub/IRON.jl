@@ -536,17 +536,19 @@ function _kernel!(c::CompiledProgram)
     return c.kernel
 end
 
-# Upload the instruction stream once, into a cacheable buffer in the bank XRT
-# assigns to kernel argument 1 (the fixed NPU layout: opcode, instr, count, ...).
+# A buffer on the device that holds the instruction stream `insts`: cacheable, in
+# the bank XRT assigns to kernel argument 1 (the fixed NPU layout: opcode, instr,
+# count, ...).
+function upload_instructions(kernel, insts::Vector{UInt32})
+    bo = _bo_alloc(_device!(), sizeof(insts), _group_id(kernel, 1), true)
+    GC.@preserve insts unsafe_copyto!(Ptr{UInt8}(_bo_map(bo)), Ptr{UInt8}(pointer(insts)), sizeof(insts))
+    _bo_sync_to_device(bo)
+    return bo
+end
+
+# Upload the instruction stream of `c` once.
 function _instr_bo!(c::CompiledProgram, kernel)
-    if c.instr_bo === nothing
-        gid = _group_id(kernel, 1)
-        bo = _bo_alloc(_device!(), sizeof(c.insts), gid, true)
-        n = sizeof(c.insts)
-        GC.@preserve c unsafe_copyto!(Ptr{UInt8}(_bo_map(bo)), Ptr{UInt8}(pointer(c.insts)), n)
-        _bo_sync_to_device(bo)
-        c.instr_bo = bo
-    end
+    c.instr_bo === nothing && (c.instr_bo = upload_instructions(kernel, c.insts))
     return c.instr_bo
 end
 
@@ -682,18 +684,14 @@ function run_sequence!(s::Sequence, arrays; sync::Bool = true)
         if s.instr_bo === nothing || s.kernel !== kernel
             s.instr_bo === nothing || finalize(s.instr_bo)
             s.instr_bo = s.kernel = nothing
-            gid = _group_id(kernel, 1)
-            bo = _bo_alloc(_device!(), sizeof(s.insts), gid, true)
-            GC.@preserve s unsafe_copyto!(Ptr{UInt8}(_bo_map(bo)), Ptr{UInt8}(pointer(s.insts)), sizeof(s.insts))
-            _bo_sync_to_device(bo)
-            s.instr_bo, s.kernel = bo, kernel
+            s.instr_bo, s.kernel = upload_instructions(kernel, s.insts), kernel
             filter!(w -> w.value !== nothing && w.value !== s, s.design.sequences)
             push!(s.design.sequences, WeakRef(s))
         end
         bos = Union{Nothing, Bo}[a === nothing ? nothing : buffer(a) for a in arrays]
-        sync && foreach(bo -> bo === nothing || _bo_sync_to_device(bo), bos)
+        sync && foreach(_bo_sync_to_device, bos)
         counted_run(s.design, kernel, s.instr_bo, length(s.insts), bos)
-        sync && foreach(bo -> bo === nothing || _bo_sync_from_device(bo), bos)
+        sync && foreach(_bo_sync_from_device, bos)
     end
     return nothing
 end
