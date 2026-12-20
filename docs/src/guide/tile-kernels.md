@@ -156,8 +156,8 @@ wb = NPUArray(IRON.pack_dense(W, b))             # weights and bias, a tile to a
 - [`IRON.dense_parts!`](@ref) is a layer with a residual whose weights have
   more columns than a core holds a tile of: a core is sent its rows of the
   weights in parts, and adds the products up.
-- [`IRON.conv!`](@ref) is a convolution of images, a [`ConvKernel`](@ref),
-  on a grid of the images.
+- [`IRON.conv!`](@ref) is a convolution of images, a
+  [`ConvKernel`](@ref IRON.ConvKernel), on a grid of the images.
 
 ## Grids
 
