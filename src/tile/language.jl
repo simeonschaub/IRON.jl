@@ -197,12 +197,17 @@ copy_lanes(::Type{T}) where {T} = 64 ÷ sizeof(T)
 A tile of the core's own in a tile kernel, of constant `dims`, with whatever its
 memory holds. A tile that a kernel fills and then [`nt.store`](@ref)s is written
 where the store sends it from, without a copy.
+
+Such a tile is of use only to code that writes into it. Changing a tile in place is allowed for now and discouraged: a future version may restrict it.
+Prefer `zeros(T, dims...)`, `fill(x, dims...)` and functions that return new
+tiles.
 """
 @inline Tile{T}(::UndefInitializer, dims::Integer...) where {T} = new_tile(Tile{T, Tuple{map(Int, dims)...}})
 
 # fill!(tile, x) -> tile
 #
-# Set every element of `tile` to `x`, a vector at a time.
+# Set every element of `tile` to `x`, a vector at a time. Discouraged in a
+# kernel, as all that changes a tile in place is: `fill(x, dims...)` is a new one.
 @inline function Base.fill!(t::Tile{T}, x) where {T}
     L = copy_lanes(T)
     n = length(t)
@@ -237,7 +242,8 @@ Base.Experimental.@overlay IRONMethodTable @inline Base.fill(x, dims::NTuple{N, 
 # copyto!(dest::Tile, src::Tile) -> dest
 #
 # Copy the elements of `src` to `dest`, a tile of as many elements of the same
-# type, a vector at a time.
+# type, a vector at a time. Discouraged in a kernel, as all that changes a
+# tile in place is.
 @inline function Base.copyto!(dest::Tile{T}, src::Tile{T}) where {T}
     n = length(dest)
     length(src) == n || throw(KernelError("`copyto!` of a tile of $(length(src)) elements to one of $n"))
@@ -268,7 +274,7 @@ The elements of `tile` from `origin` (a tuple of indices from 1) on as a tile of
 the constant `shape`, without a copy: whole leading dimensions of `tile`, so that
 the part is contiguous, as columns of a matrix are. `origin` may be computed at
 run time. The part is a view, as `view` gives one of an array: what is written
-into it is written into `tile`.
+into it is written into `tile`. Writing into a tile in place is allowed for now and discouraged: a future version may restrict it.
 
     nt.subtile(w, (1, k), (64, 16))      # columns k:k+15 of a tile of 64 rows
 """
@@ -309,7 +315,9 @@ end
 # meaning of `LinearAlgebra.mul!(C, A, B, α, β)` for `α` and `β` of `true`.
 # `a` and `b` are matrices of `BFloat16`, `M x K` and `K x N`, and `c` is
 # `M x N` of `Float32`, with `M` a multiple of 16. With three arguments, `c`
-# is set to `a * b`.
+# is set to `a * b`. Discouraged in a kernel, as all that changes a tile in
+# place is: `c = muladd(a, b, c)` costs the same where `c` is not used
+# afterwards.
 @inline function LinearAlgebra.mul!(
         c::Tile{Float32, Tuple{M, N}}, a::Tile{BFloat16, Tuple{M, K}}, b::Tile{BFloat16, Tuple{K, N}}, α::Bool, β::Bool,
     ) where {M, K, N}
@@ -428,7 +436,8 @@ end
 # A dotted expression over tiles and numbers, computed into the tile `dest`, 16
 # rows of a column at a time: the functions are applied to [`Vec`](@ref)s, as
 # under [`@fuse`](@ref). Without `dest`, the result is a new tile of the core's.
-# `dest` may be an argument of the expression that has its shape.
+# `dest` may be an argument of the expression that has its shape. `dest .= ...`
+# is discouraged in a kernel, as all that changes a tile in place is.
 @inline function Base.copyto!(dest::Tile{T}, bc::Base.Broadcast.Broadcasted{TileStyle}) where {T}
     f = flat(bc)
     shape = broadcast_shape(f.args...)

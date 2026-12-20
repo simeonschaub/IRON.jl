@@ -156,20 +156,33 @@ such copy and the line that still uses `c`. A tile that is loaded is the memory 
 arrived in, and a tile that is stored right after it is made is the memory
 that is sent: for a kernel like the one at the top of this page, a core copies nothing.
 
-**Tiles that are changed.** A tile is also a [`Tile`](@ref) (`nt.Tile`), the
-type the code of a core has always been written with, so what
-[Writing kernels](@ref) writes into one works here, and so do Julia's
-functions that change an array. cuTile.jl has none of these; each changes its
-first argument and nothing else, as it does for an `Array`:
+[`nt.subtile`](@ref)`(a, origin, shape)` is a part of a tile and
+`reshape(a, dims...)` the tile in another shape, both without a copy.
 
-| | |
-|:--|:--|
-| `t[i, j] = x`, `vstore!(v, t, i, j)` | an element, or the elements of a vector |
-| `dest .= f.(a, b, ...)` | a broadcast into `dest`, which may be an operand of its shape |
-| `fill!(t, x)`, `copyto!(dest, src)` | all of a tile |
-| `mul!(c, a, b)`, `mul!(c, a, b, true, true)` | `c` set to `a * b`, or `a * b` added to it |
-| `Tile{T}(undef, dims...)` | a new tile with whatever its memory holds |
-| [`nt.subtile`](@ref)`(a, origin, shape)`, `reshape(a, dims...)` | a part of a tile, or the tile in another shape, without a copy: a view, as `view` and `reshape` of an `Array` are, so what is written into one is written into `a` |
+### Changing a tile in place
+
+!!! warning "Allowed for now, and discouraged"
+    What this section lists changes a tile in place. It is allowed, and it
+    may be restricted in a future version. Prefer the forms above: they cost
+    nothing extra where an operand is not used afterwards.
+
+A tile is also a [`Tile`](@ref) (`nt.Tile`), the type that
+[Writing kernels](@ref) writes into, and Julia's functions that change an
+array change one, with the meaning they have for an `Array`: each changes its
+first argument and nothing else. cuTile.jl has none of them.
+
+| | | the form to prefer |
+|:--|:--|:--|
+| `dest .= f.(a, b, ...)` | a broadcast into `dest` | `dest = f.(a, b, ...)` |
+| `mul!(c, a, b, true, true)`, `mul!(c, a, b)` | `a * b` added to `c`, or `c` set to it | `c = muladd(a, b, c)` |
+| `fill!(t, x)`, `copyto!(dest, src)` | all of a tile | `fill(x, dims...)`, `dest = src` |
+| `Tile{T}(undef, dims...)` | a new tile with whatever its memory holds | `zeros(T, dims...)` |
+| `t[i, j] = x`, `vstore!(v, t, i, j)` | an element, or the elements of a vector | a broadcast |
+| [`nt.attend_block!`](@ref) | the sums of a softmax | [`nt.attend_block`](@ref) |
+
+A part of a tile and a tile in another shape are views, as `view` and
+`reshape` of an `Array` are: what is written into one is written into the tile
+it is of.
 
 ## Arrays that do not divide into tiles
 
@@ -210,7 +223,6 @@ wb = NPUArray(nt.pack_dense(W, b))             # weights and bias, a tile to a c
   computes a block of the softmax with [`nt.attend_block`](@ref), which
   returns the sums of the softmax as they are after the block, as the
   attention of `examples/transformer_tiles.jl` does.
-  [`nt.attend_block!`](@ref) changes them in place.
 - [`nt.dense_parts!`](@ref) is a layer with a residual whose weights have
   more columns than a core holds a tile of: a core is sent its rows of the
   weights in parts, and adds the products up.
@@ -357,8 +369,8 @@ that is fixed before the launch starts.
 | a stored tile | converted to the element type of the array | has the element type of the array: convert it (`BFloat16.(t)`), which costs a core time |
 | what `store` returns | the tile | the tile |
 | tiles | values without storage | values too: a function without `!` returns a new tile and changes none. A new tile is a buffer of the core, or the memory of an operand that the kernel does not use afterwards; a loaded tile is the memory the data arrived in |
-| changing a tile | not there; `Base.setindex(tile, x, i...)` returns a new one | an extension, with the meaning Julia gives it for an `Array`: `t[i, j] = x`, `vstore!`, `dest .= ...`, `fill!`, `copyto!`, `mul!`, and `Tile{T}(undef, dims...)` for a tile that is not filled. [`nt.subtile`](@ref) and `reshape` are views, and a write through one is a write into the tile |
-| `muladd(a, b, c)` | a new tile, of any element type | a new tile; `BFloat16` matrices and a `Float32` sum, of a multiple of 16 rows. `mul!(c, a, b, true, true)` adds to `c` in place |
+| changing a tile | not there; `Base.setindex(tile, x, i...)` returns a new one | allowed for now, discouraged, and may be restricted in a future version ([Changing a tile in place](@ref)): `dest .= ...`, `mul!`, `fill!`, `copyto!`, `t[i, j] = x`, `vstore!`, `Tile{T}(undef, dims...)`, [`nt.attend_block!`](@ref), each with the meaning Julia gives it for an `Array`, and writes through [`nt.subtile`](@ref) and `reshape`, which are views. Prefer the value forms, which cost nothing extra where an operand is not used afterwards |
+| `muladd(a, b, c)` | a new tile, of any element type | a new tile; `BFloat16` matrices and a `Float32` sum, of a multiple of 16 rows |
 | reductions | of any type, to a number without `dims` | `sum`, `maximum`, `minimum` of a `Float32` matrix with `dims = 1` or `dims = 2` |
 | arguments | arrays, numbers, `ct.Constant` | arrays, integers, `Float32` numbers, functions, `nt.Constant`; a number of another floating-point type is passed as an `nt.Constant`, and the kernel is compiled for its value |
 | grid and tile sizes | given | given; the kernels of the library have defaults for both |

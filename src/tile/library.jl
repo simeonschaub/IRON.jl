@@ -22,6 +22,8 @@ public ATTENTION_HIDDEN
 @inline function layernorm(x::Tile{T, Tuple{M, N}}; eps::Real = 1.0f-5) where {T <: AbstractFloat, M, N}
     share = 1.0f0 / M
     wide = Float32.(x)
+    # `wide` is this function's own, and is changed in place: a broadcast
+    # makes a new tile, and a core has no memory for a second one of this size.
     wide .= wide .- sum(wide; dims = 1) .* share
     squares = sum_squares(wide)
     wide .= wide .* inverse_sqrt.(squares .* share .+ Float32(eps))
@@ -245,6 +247,7 @@ function dense_parts!(y, wb, x, r, f::F, parts::Int, tiles) where {F}
         for p in 1:parts
             w, bias = unpack_dense(load(wb, (1, (p - 1) * (M ÷ tm) + i), (tm * Kp + tm, 1)), Val(tm), Val(Kp))
             acc = muladd(w, load(x, (p, j), (Kp, tn)), acc)
+            # In place: a broadcast makes a new tile, which a loop cannot carry.
             acc .= acc .+ Float32.(bias)
         end
         store(y, (i, j), f(acc, residual))
@@ -402,6 +405,10 @@ end
 [`nt.attend_block`](@ref) in place: `weighted`, `largest` and `total` are
 changed to what they are after the block. They may be parts of larger tiles
 ([`nt.subtile`](@ref)), as the state of each head in [`nt.attention!`](@ref) is.
+
+Changing a tile in place is allowed for now and discouraged: a future version may restrict it.
+Prefer [`nt.attend_block`](@ref), which costs the same where the three tiles
+are not used afterwards.
 """
 @inline function attend_block!(
         weighted::Tile{Float32, Tuple{DH, TN}}, largest::Tile{Float32, Tuple{1, TN}},
