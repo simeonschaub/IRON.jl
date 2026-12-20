@@ -621,7 +621,7 @@ default_grid(::typeof(dense_columns_parts!), y, wb, x, r, f, parts, tiles) = (cl
 
 # The columns of a tile of `M` rows that a core normalizes at a time.
 norm_columns(M::Integer) = clamp(prevpow(2, max(1, 2048 ÷ M)), 1, TILE_LANES)
-default_tiles(::typeof(layernorm!), y, x) = (size(x, 1), norm_columns(size(x, 1)))
+default_tiles(::typeof(layernorm!), y, x) = (size(x, 1), min(norm_columns(size(x, 1)), dealt_columns(size(x, 2))))
 default_grid(::typeof(layernorm!), y, x, tiles) = (cld(size(x, 2), tiles[][2]),)
 
 default_grid(::typeof(attention!), y, q, kv, x, bo, last, tiles) = (cld(size(q, 2), tiles[][2]),)
@@ -655,5 +655,6 @@ end
 function candidate_tiles(::typeof(layernorm!), y, x)
     M = size(x, 1)
     widest = norm_columns(M)
-    return unique!([(M, columns) for columns in (widest, max(1, widest ÷ 2), max(1, widest ÷ 4), 2 * widest)])
+    first = default_tiles(layernorm!, y, x)[2]
+    return unique!([(M, columns) for columns in (first, widest, max(1, widest ÷ 2), max(1, widest ÷ 4), 2 * widest)])
 end

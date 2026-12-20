@@ -228,8 +228,12 @@ end
 
     @testset "tile sizes" begin
         y, x = zeros(BFloat16, 128, 64), zeros(BFloat16, 128, 64)
-        @test IRON.default_tiles(IRON.layernorm!, y, x) == (128, 16)
-        @test IRON.default_tiles(IRON.layernorm!, zeros(BFloat16, 512, 4), zeros(BFloat16, 512, 4)) == (512, 4)
+        # As many columns as a core normalizes at a time, or fewer where
+        # there are few columns, so that every core has a grid point.
+        @test IRON.default_tiles(IRON.layernorm!, y, x) == (128, 2)
+        @test IRON.default_tiles(IRON.layernorm!, zeros(BFloat16, 128, 1024), zeros(BFloat16, 128, 1024)) == (128, 16)
+        @test IRON.default_tiles(IRON.layernorm!, zeros(BFloat16, 512, 400), zeros(BFloat16, 512, 400)) == (512, 4)
+        @test IRON.default_tiles(IRON.layernorm!, zeros(BFloat16, 512, 4), zeros(BFloat16, 512, 4)) == (512, 1)
         @test IRON.dense_rows(zeros(BFloat16, 512, 128)) == 64 && IRON.dense_rows(zeros(BFloat16, 64, 16)) == 64 &&
             IRON.dense_rows(zeros(BFloat16, 128, 512)) == 16
         # A dense layer is dealt by its columns or by the rows of its weights:
@@ -415,7 +419,9 @@ if npu_present()
             @test occursin("load  arg2", report) && occursin("store arg1", report) && occursin("depends on bid(1)", report)
             @test occursin(r"program memory: \d+ of 16384 bytes", report)
             candidates = IRON.tile_candidates(IRON.layernorm!, y, x)
-            @test first(candidates).tiles == (128, 16) && first(candidates).fits
+            # The first is the default: 2 columns a tile for 64 columns.
+            @test first(candidates).tiles == IRON.default_tiles(IRON.layernorm!, y, x) == (128, 2) && first(candidates).fits
+            @test (128, 16) in [c.tiles for c in candidates]
             wide = only(IRON.tile_candidates(IRON.layernorm!, y, x; candidates = [(128, 64)]))
             @test !wide.fits && occursin("a core needs", wide.problem)
         end
