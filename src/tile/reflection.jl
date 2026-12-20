@@ -143,6 +143,16 @@ end
 report_call(f, args::Tuple; io::IO = stdout, grid = nothing, design = nothing, program::Bool = false) =
     NPUTile.report(io, f, args...; grid, program)
 
+function structured_call(f, args::Tuple; io::IO = stdout, grid = nothing, design = nothing)
+    for call in launched_calls(f, args; grid)
+        kernel = analyzed(call)
+        println(io, "tile kernel `", kernel.f, "`:")
+        show(io, MIME"text/plain"(), kernel.ir)
+        println(io)
+    end
+    return nothing
+end
+
 function mlir_call(f, args::Tuple; io::IO = stdout, grid = nothing, design = nothing)
     if design === nothing
         design = kernels_design(unique(kernel_identity, map(analyzed, launched_calls(f, args; grid))))
@@ -174,6 +184,18 @@ and may be written with its `@npu`, as for cuTile.jl's reflection macros:
 """
 macro device_code_tiles(arguments...)
     return launch_expression("@device_code_tiles", report_call, arguments)
+end
+
+"""
+    @device_code_structured [io = stdout] [@npu] [grid = (...)] kernel(args...)
+
+Print the structured code of the kernels of this launch as the compiler of
+tile kernels reads it: RegionIR with the calls of the tile language as
+operations of the `nputile` dialect (`nputile.load`, `nputile.store`, ...).
+Nothing is built or launched. The name is cuTile.jl's.
+"""
+macro device_code_structured(arguments...)
+    return launch_expression("@device_code_structured", structured_call, arguments)
 end
 
 """

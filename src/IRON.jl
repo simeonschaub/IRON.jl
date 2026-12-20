@@ -173,6 +173,6 @@ public inverse_sqrt, logistic
 public MicrofloatFormat, microfloat_format, mlir_eltype
 public precompile_classes, SHAPE_GENERIC, empty_plans!
 export @npu, @tile
-public NPUTile, @device_code_tiles, @device_code_design, @device_code_sequence, program_memory
+public NPUTile, @device_code_tiles, @device_code_structured, @device_code_design, @device_code_sequence, program_memory
 
 end # module

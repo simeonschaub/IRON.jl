@@ -293,6 +293,7 @@ Code that is not a tile kernel runs on the host, outside the program.
 | | |
 |:--|:--|
 | [`IRON.@device_code_tiles`](@ref) | the derived tiles, the streams, the memory of a core; with `program = true`, the program memory |
+| [`IRON.@device_code_structured`](@ref) | the structured code of each kernel, with its loads and stores as operations |
 | [`IRON.@device_code_design`](@ref) | the MLIR of the design: cores, FIFOs, routing |
 | [`IRON.@device_code_sequence`](@ref) | the MLIR of the runtime sequence of a launch: the transfers with their access patterns |
 | [`IRON.program_memory`](@ref) | the bytes of code of a core |

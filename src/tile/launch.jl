@@ -493,7 +493,7 @@ end
 # The options that each of the macros takes ahead of its call.
 const LAUNCH_OPTIONS = Dict(
     "@npu" => (:grid, :design), "@tile" => (:grid,),
-    "@device_code_tiles" => (:io, :program, :grid, :design),
+    "@device_code_tiles" => (:io, :program, :grid, :design), "@device_code_structured" => (:io, :grid, :design),
     "@device_code_design" => (:io, :grid, :design), "@device_code_sequence" => (:io, :grid, :design),
 )
 

@@ -73,6 +73,7 @@ NPUTile.default_grid
 
 ```@docs
 @device_code_tiles
+@device_code_structured
 @device_code_design
 @device_code_sequence
 NPUTile.report
