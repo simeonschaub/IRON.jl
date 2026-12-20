@@ -766,14 +766,15 @@ function launch_program(design::TileDesign, stages::Vector{StageLaunch}, lengths
                 length(column.rounds) >= QUEUED_ROUNDS && foreach(x -> retire!(descriptors, rt, x), popfirst!(column.rounds))
                 round_script(design, stage, column, t, eltypes)
             end
-            started = [Transfer[] for _ in active]
+            # The header is the first that the cores take, and the first that
+            # the sequence waits for on its stream: a channel reports its
+            # transfers in the order in which they were started.
+            started = [t == 0 ? Transfer[column.head] : Transfer[] for column in active]
             waiting = [Tuple{Transfer, Int}[] for _ in active]
             for (column, script, held) in zip(active, scripts, waiting)
-                # The header is the first that the cores take.
-                if script.ordered && t == 0
-                    ready!(descriptors, (column.head,))
-                    push!(held, (column.head, 1))
-                end
+                t == 0 || continue
+                ready!(descriptors, (column.head,))
+                script.ordered && push!(held, (column.head, 1))
             end
             for step in 1:maximum(script -> length(script.transfers), scripts; init = 0)
                 for (column, script, begun, held) in zip(active, scripts, started, waiting)
@@ -791,7 +792,6 @@ function launch_program(design::TileDesign, stages::Vector{StageLaunch}, lengths
                 end
             end
             for (column, begun) in zip(active, started)
-                t == 0 && push!(begun, column.head)
                 ready!(descriptors, begun)
                 push!(column.rounds, begun)
                 append!(issued, begun)
