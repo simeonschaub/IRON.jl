@@ -155,7 +155,14 @@ end
 
 Where `c` is used afterwards, read or written, the sum is a tile of its own
 and a core copies `c` first; [`IRON.@device_code_tiles`](@ref) names every
-such copy and the line that still uses `c`. A tile that is loaded is the memory the data
+such copy and the line that still uses `c`.
+
+A broadcast that a loop carries, `acc = acc .+ t`, is computed in the tile
+that is carried too. One that also reads another part of that tile, such as
+one column of it for every column, is computed in a tile of its own and
+copied, which the report names as well. The tile of before is not used once
+the new one is made: `next = acc .+ t` followed by a use of `acc` is an error
+that names both lines. Outside of a loop a broadcast makes a new tile. A tile that is loaded is the memory the data
 arrived in, and a tile that is stored right after it is made is the memory
 that is sent: for a kernel like the one at the top of this page, a core copies nothing.
 

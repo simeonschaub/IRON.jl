@@ -39,6 +39,7 @@ A kernel's IR is Julia code with these operations in it:
 | `nputile.store` | `array`, `tile`, `index...` | `step` | |
 | `nputile.tile` | | | a new tile of the core's, of the result's type |
 | `nputile.copy` | `tile` | | a new tile of the core's with the elements of `tile` |
+| `nputile.move` | `tile`, `into...` | | the result of a broadcast: `tile`, which it was computed in, or the memory of one of its operands `into` |
 
 and a launch of `@fuse` has one more, for a stage that a tile kernel runs
 (see `src/fuse/tiles.jl`):
@@ -124,6 +125,17 @@ of an object, and the host pads it.
   order of the code, and one that is the memory of its operand is one tile
   with it for everything after: for the copies that follow, for the lifetime
   of a loaded tile, and for a store from the output FIFO;
+- for every `nputile.move`, the result of a broadcast (the intrinsic
+  `tile_moved`, which names the new tile and the operands of its type),
+  whether it is the new tile or the memory of an operand. It is the new tile
+  unless a loop or a branch has made the result one tile with an operand, as
+  `acc = acc .+ x` in a loop does: the result is then that operand's memory
+  (`moved`), by the rule of the copies, and a result that cannot be is the
+  error of a tile that is made in the loop that carries it. A broadcast reads
+  an element of such an operand before it writes that element of its result.
+  So if nothing else of the operand's memory is used between the new tile and
+  the result, the new tile is that memory too (`aliases`) and nothing is
+  copied; otherwise the new tile is a buffer that is copied to the operand;
 - for every `nputile.tile`, and every copy that is a tile of its own, whether
   it is the object of the output FIFO (it is stored once, in the region it is
   made in, with no other store in between) or a buffer of the core.
@@ -131,8 +143,9 @@ of an object, and the host pads it.
 This is the bufferization of the tile language: tiles are values in what a
 kernel says, and buffers in what a core runs. It is done here because this is
 where buffers are given out and where views, loops and FIFO objects are known.
-A broadcast makes a new tile and is not computed in an operand; `dest .= ...`
-says that where it is wanted.
+A broadcast outside of a loop makes a new tile and is not computed in an
+operand: the new tile may be the object of the output FIFO, which an operand
+is not. `dest .= ...` says it where it is wanted.
 
 A broadcast is one loop over the vectors of its result (`copyto!` of a
 `Broadcasted` in `language.jl`). Before that, `ruled` converts the numbers of
