@@ -300,12 +300,15 @@ values of a token in the cache between the first stage and the second, so a
 token is three programs, each one launch:
 
 ```julia
-@npu design = design projection!(blocks[1], x, weights[1])
+@npu design = design projection!(blocks[1], x, weights[1], whole, keys)
 remember!(caches[1], blocks[1].qkv, n, first)
 @npu design = design block_and_next!(blocks[1], x, caches[1], mask, keys, weights[1], blocks[2], weights[2])
 remember!(caches[2], blocks[2].qkv, n, first)
 @npu design = design block_and_logits!(blocks[2], blocks[1].out, caches[2], mask, keys, weights[2], logits, head)
 ```
+
+`keys` is the number of blocks of 16 keys that the caches hold, and `whole`
+says whether the columns are a text or one token.
 
 A token on its own is a tile of one column, and its dense layers are dealt to
 the cores by the rows of their weights. A text is run as a whole, in the same

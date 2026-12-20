@@ -92,22 +92,23 @@ the standard `vector` dialect; nothing here emits `aievec` directly:
 vector.fma  ->  aievec.mac_elem  ->  the MAC intrinsic aie::mmul uses
 ```
 
-A kernel says that with `Vec{N,T}` (`examples/matmul_vectorized.jl`):
+A kernel says that with `Vec{N,T}` (`matmul_vec!` in `examples/matmul.jl`, a
+column of the result at a time):
 
 ```julia
-for i in 1:M
-    acc = zero(Vec{N,Float32})                       # stays in a vector register
+for j in 1:N
+    acc = zero(Vec{M,Float32})                       # stays in a vector register
     for k in 1:K
-        av = Vec{N,BFloat16}(a[i,k])                 # vector.broadcast
-        bv = vload(Vec{N,BFloat16}, b, k, 1)         # vector.load
-        acc = muladd(Vec{N,Float32}(av),             # arith.extf, per vector
-                     Vec{N,Float32}(bv), acc)        # then vector.fma
+        av = vload(Vec{M,BFloat16}, a, 1, k)         # vector.load, a column of a
+        bv = Vec{M,BFloat16}(b[k,j])                 # vector.broadcast
+        acc = muladd(Vec{M,Float32}(av),             # arith.extf, per vector
+                     Vec{M,Float32}(bv), acc)        # then vector.fma
     end
-    vstore!(acc, c, i, 1)                            # vector.store
+    vstore!(acc, c, 1, j)                            # vector.store
 end
 ```
 
-Measured on an NPU2 with `examples/matmul_vectorized.jl`, `BFloat16 -> Float32`
+Measured on an NPU2 with `examples/matmul.jl`, `BFloat16 -> Float32`
 **passes**: a pure-Julia matmul running on the AIE vector unit, through the same
 `aievec.mac_elem` the C++ kernels reach via `aie::mmul`. That is the one
 combination the MAC is built out of. `Int16 -> Int32` passes as well, but not
@@ -306,7 +307,8 @@ included; a format that is not is rejected when the kernel is compiled.
 | [DLFP8Types](https://github.com/chengchingwen/DLFP8Types.jl) | `Float8_E4M3FN`, `Float8_E5M2`, `Float8_E4M3FNUZ`, `Float8_E5M2FNUZ` |
 
 That is the only conversion a microfloat has. The integer operations of the
-decoder compile at 32 lanes and no other count, there is no scalar conversion
+decoder are all vector instructions at 32 lanes and at no other count, there is
+no scalar conversion
 (`Float32(a[i, k])` on a microfloat tile is rejected), and nothing converts to a
 microfloat.
 

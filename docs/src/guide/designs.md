@@ -14,7 +14,9 @@ A design is not limited to one core. The pieces compose the way the hardware
 does:
 
 ```julia
-# Several workers, each on its own compute tile (optionally a specific one).
+# Several workers, each on its own compute tile (optionally a specific one, as
+# MLIR-AIE numbers them: column and row, both from 0; row 2 is the first row of
+# compute tiles).
 start!(rt, Worker(kernel, [consumer(a), consumer(b), producer(c)]; tile = (0, 2)))
 
 # A FIFO consumed by several workers is broadcast to all of them. A FIFO from one
