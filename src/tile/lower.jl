@@ -411,9 +411,14 @@ function copy_blocker(
     )
     position = layout.position
     # The result of a broadcast uses an operand only if it is kept in its
-    # memory, which a loop or a branch decides.
-    unused(use) = RegionIR.kind(ir, use.op) == k"nputile.move" && use.index >= 2 &&
-        class_of!(classes, RegionIR.result(ir, use.op)) != class_of!(classes, source)
+    # memory, which a loop or a branch decides. What an iteration of a loop
+    # leaves in the tile that is carried is the value of that tile from then on.
+    unused(use) = use.index >= 2 && (
+        RegionIR.kind(ir, use.op) == k"nputile.carry" || (
+            RegionIR.kind(ir, use.op) == k"nputile.move" &&
+                class_of!(classes, RegionIR.result(ir, use.op)) != class_of!(classes, source)
+        )
+    )
     around(o) = o == op || inside(layout, op, o)
     loops = RegionIR.Op[]
     o = layout.parent[op]
@@ -501,7 +506,7 @@ function core_plan(kernel::TileKernel, streams::CoreStreams)
     values = RegionIR.Value[]
     RegionIR.walk(ir) do op
         op in skipped && return
-        RegionIR.kind(ir, op) in (k"nputile.copy", k"nputile.move") && push!(copies, op)
+        RegionIR.kind(ir, op) in (k"nputile.copy", k"nputile.move", k"nputile.carry") && push!(copies, op)
         append!(values, (v for v in RegionIR.results(ir, op) if is_tile_type(RegionIR.type(ir, v))))
         for region in RegionIR.regions(ir, op)
             append!(values, (v for v in RegionIR.arguments(ir, region) if is_tile_type(RegionIR.type(ir, v))))
@@ -511,6 +516,8 @@ function core_plan(kernel::TileKernel, streams::CoreStreams)
     moved = Dict{RegionIR.Op, Pair{RegionIR.Value, Bool}}()
     aliases = Dict{RegionIR.Op, RegionIR.Value}()
     refused = Dict{RegionIR.Op, RegionIR.Op}()
+    uncarried = Set{RegionIR.Op}()
+    exchanged = Dict{RegionIR.Op, Vector{RegionIR.Op}}()
     for op in sort!(copies; by = op -> layout.position[op])
         members = Dict{RegionIR.Value, Vector{RegionIR.Value}}()
         foreach(v -> push!(get!(() -> RegionIR.Value[], members, class(v)), v), values)
@@ -528,10 +535,20 @@ function core_plan(kernel::TileKernel, streams::CoreStreams)
         # is then in the memory of that operand, which nothing may use
         # afterwards.
         result, new = RegionIR.result(ir, op), RegionIR.operand(ir, op, :tile)
+        carry = RegionIR.kind(ir, op) == k"nputile.carry"
+        if carry && class(new) == class(result)
+            # Computed in the tile that the loop carries.
+            continue
+        end
         maker = defined_by(ir, new)
+        # The tiles that the loops around the broadcast keep its result in.
+        kept_in = Set{RegionIR.Value}(
+            class(RegionIR.operand(ir, use.op, :into)) for use in RegionIR.uses(ir, result)
+                if RegionIR.kind(ir, use.op) == k"nputile.carry" && use.index == 1
+        )
         choice, blocker = nothing, nothing
-        for o in RegionIR.operands(ir, op, :into)
-            (o isa RegionIR.Value && class(o) == class(result)) || continue
+        for o in (carry ? Any[RegionIR.operand(ir, op, :into)] : RegionIR.operands(ir, op, :into))
+            (o isa RegionIR.Value && (class(o) == class(result) || class(o) in kept_in)) || continue
             blocker = copy_blocker(ir, layout, classes, members, op, o)
             blocker === nothing || continue
             choice = o
@@ -540,21 +557,39 @@ function core_plan(kernel::TileKernel, streams::CoreStreams)
         if choice === nothing
             merge_classes!(classes, result, new)
             (blocker === nothing || maker === nothing) || (refused[maker] = blocker)
+            carry && maker !== nothing && push!(uncarried, maker)
+            carry && blocker !== nothing && push!(get!(() -> RegionIR.Op[], exchanged, layout.parent[op]), blocker)
             continue
         end
-        # The broadcast reads an element of the operand before it writes that
-        # element, so it is computed in the operand's memory if it reads
-        # nothing else of that memory, and copied there otherwise.
+        # A new tile is computed in the operand's memory if nothing of that
+        # memory is used from where the tile is made to here, and copied there
+        # otherwise. A broadcast may read the operand itself: it reads an
+        # element before it writes that element.
         position = layout.position
-        in_place = maker !== nothing && RegionIR.kind(ir, maker) == k"nputile.tile" &&
+        in_place = maker !== nothing && RegionIR.kind(ir, maker) == k"nputile.tile" && !haskey(aliases, maker) &&
             all(members[class(choice)]) do u
-            u == choice || !any(use -> position[maker] < position[use.op] < position[op], RegionIR.uses(ir, u))
+            (!carry && u == choice) || !any(use -> position[maker] < position[use.op] < position[op], RegionIR.uses(ir, u))
         end
         if in_place
             merge_classes!(classes, new, choice)
             aliases[maker] = choice
         end
+        merge_classes!(classes, result, choice)
         moved[op] = choice => !in_place
+    end
+    # A loop that hands a tile of one variable to another, as `a, b = b, a`
+    # does, carries the tiles themselves and copies nothing. It cannot also
+    # write what it keeps of another variable into one of those tiles.
+    for (loop, blockers) in exchanged
+        any(op -> RegionIR.kind(ir, op) == k"nputile.carry" && layout.parent[op] == loop, keys(moved)) || continue
+        throw(
+            KernelError(
+                "the loop at $(kernel_line(ir, loop)) carries tiles that it computes from each other: what it keeps \
+                of one is written into its tile at the end of an iteration, where the tile is still read for \
+                another, at $(kernel_line(ir, first(blockers))). Make one of them a tile of its own in the loop, as \
+                `copyto!(zeros(T, dims...), tile)` does"
+            )
+        )
     end
     made(op) = (RegionIR.kind(ir, op) == k"nputile.tile" && !haskey(aliases, op)) || haskey(kept, op)
     # What every class of tiles has: the loads and new tiles in it, the
@@ -571,7 +606,7 @@ function core_plan(kernel::TileKernel, streams::CoreStreams)
         for (i, o) in enumerate(RegionIR.operands(ir, op))
             (o isa RegionIR.Value && is_tile_type(RegionIR.type(ir, o))) || continue
             # The result of a broadcast uses the operand it is written into only.
-            (k == k"nputile.move" && i >= 2 && (!haskey(moved, op) || first(moved[op]) != o)) && continue
+            ((k == k"nputile.move" || k == k"nputile.carry") && i >= 2 && (!haskey(moved, op) || first(moved[op]) != o)) && continue
             push!(get!(() -> RegionIR.Op[], users, class(o)), op)
         end
         if is_loop(ir, op)
@@ -630,6 +665,9 @@ function core_plan(kernel::TileKernel, streams::CoreStreams)
                     (
                     haskey(kept, op) ? ". It is a copy, because what it is computed from is still used at \
                     $(kernel_line(ir, kept[op])): a function without `!`, such as `muladd`, leaves its arguments as they are" :
+                        op in uncarried ? ". It cannot be copied to the tile that the loop carries at the end of an \
+                    iteration, because that tile is still used then, at $(kernel_line(ir, refused[op])): what a loop \
+                    carries in two variables is one of them computed from the other. Copy one of them in the loop" :
                         haskey(refused, op) ? ". It is the result of a broadcast, a new tile, because what it is computed \
                     from is still used at $(kernel_line(ir, refused[op]))" : ""
                 )
@@ -994,7 +1032,7 @@ function emit_tile_op!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
         v = RegionIR.result(ir, op)
         number = plan.tiles[op]
         kc.values[v] = number == 0 ? emit_view!(kc, block, RegionIR.type(ir, v), acquire(OUT_STREAM), 0) : em.scratch[number]
-    elseif k == k"nputile.move"
+    elseif k == k"nputile.move" || k == k"nputile.carry"
         v = RegionIR.result(ir, op)
         T = RegionIR.type(ir, v)
         new = lookup!(kc, block, RegionIR.operand(ir, op, :tile))

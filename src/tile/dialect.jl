@@ -32,6 +32,7 @@ when it is loaded.
 | `nputile.tile` | | | a tile of the core's own |
 | `nputile.copy` | `tile` | | a tile of the core's own with the elements of `tile` |
 | `nputile.move` | `tile`, `into...` | | `tile`, a new tile computed from `into`, or the memory of one of `into` with its elements |
+| `nputile.carry` | `tile`, `into` | | what a loop keeps of `tile` for its next iteration: the memory of `into`, the tile the iteration started with, with the elements of `tile` |
 
 `array` is an argument of the kernel, a [`nt.TileArray`](@ref). The code of a
 core is compiled from these operations and a plan of where each tile is (see
@@ -85,6 +86,11 @@ function register_nputile_dialect!()
     # elements are written into.
     RegionIR.register_kind!(
         :nputile, :move; operands = [:tile, Symbol("into...")], results = 1,
+        summary = (; removable = true, speculatable = false, repeatable = false, memory = :write),
+    )
+    # What a loop keeps for its next iteration, in the tile it carries.
+    RegionIR.register_kind!(
+        :nputile, :carry; operands = [:tile, :into], results = 1,
         summary = (; removable = true, speculatable = false, repeatable = false, memory = :write),
     )
     RegionIR.register_kind!(
@@ -142,6 +148,63 @@ function val_parameter(ir::RegionIR.IR, op::RegionIR.Op, o, what::String)
         )
     )
     return unval(v)
+end
+
+"""
+    carry_tiles!(ir) -> ir
+
+Make the tiles that the loops of a kernel carry operations of their own: a
+loop starts with a copy of the tile it is given (`nputile.copy`), and an
+iteration ends with what it keeps for the next one (`nputile.carry`). A loop
+then has one tile for all its iterations, whatever its body computes the next
+value in, and the tile it was given is left as it is. `core_plan` decides
+which of these operations copy anything.
+"""
+function carry_tiles!(ir::RegionIR.IR)
+    loops = RegionIR.Op[]
+    RegionIR.walk(op -> RegionIR.kind(ir, op) == k"scf.for" && push!(loops, op), ir)
+    tile(o) = o isa RegionIR.Value && (T = RegionIR.type(ir, o); T isa DataType && T <: Tile)
+    for loop in loops
+        body = only(RegionIR.regions(ir, loop))
+        arguments = RegionIR.arguments(ir, body)[2:end]
+        last = RegionIR.terminator(ir, body)
+        loc = RegionIR.location(ir, loop)
+        # A loop that may run no iteration is in the branch of a condition
+        # whose other branch gives the tile the loop would have started with:
+        # the copy is that of both.
+        home = parent(ir, loop)
+        guard = RegionIR.owner(ir, home)
+        guarded = guard !== nothing && RegionIR.kind(ir, guard) == k"core.if"
+        for (i, a) in enumerate(arguments)
+            given = collect(Any, RegionIR.operands(ir, loop))[3 + i]
+            (tile(a) && tile(given)) || continue
+            maker = RegionIR.def(ir, given)
+            outside = guarded && !(maker isa RegionIR.ResultOf && parent(ir, maker.op) == home) &&
+                !(given in RegionIR.arguments(ir, home))
+            at = RegionIR.before(outside ? guard : loop)
+            copy = RegionIR.result(ir, RegionIR.add!(RegionIR.Builder(ir, at; loc), k"nputile.copy", given; types = (RegionIR.type(ir, a),)))
+            RegionIR.setoperand!(ir, RegionIR.Use(loop, 3 + i), copy)
+            outside || continue
+            for region in RegionIR.regions(ir, guard)
+                region == home && continue
+                other = RegionIR.terminator(ir, region)
+                for (k, o) in enumerate(RegionIR.operands(ir, other))
+                    o == given && RegionIR.setoperand!(ir, RegionIR.Use(other, k), copy)
+                end
+            end
+        end
+        # What is kept of a tile that the iteration started with is read
+        # before any such tile is written: `prev, acc = acc, f(acc)`.
+        left = collect(Any, RegionIR.operands(ir, last))
+        order = sort!(collect(eachindex(arguments)); by = i -> !(get(left, i, nothing) in arguments), alg = MergeSort)
+        for i in order
+            a = arguments[i]
+            (tile(a) && tile(get(left, i, nothing))) || continue
+            carry = RegionIR.add!(RegionIR.Builder(ir, RegionIR.before(last); loc), k"nputile.carry", left[i], a; types = (RegionIR.type(ir, a),))
+            RegionIR.setoperand!(ir, RegionIR.Use(last, i), RegionIR.result(ir, carry))
+        end
+    end
+    return ir
 end
 
 """
@@ -223,7 +286,7 @@ function tile_problem(ir::RegionIR.IR, op::RegionIR.Op)
         T = RegionIR.type(ir, RegionIR.result(ir, op))
         (T isa DataType && T <: Tile) || return "a tile of a core has constant sizes; got a $T"
         type(RegionIR.operand(ir, op, :tile)) === T || return "a copy of a tile has its type, $T"
-    elseif k == k"nputile.move"
+    elseif k == k"nputile.move" || k == k"nputile.carry"
         T = RegionIR.type(ir, RegionIR.result(ir, op))
         (T isa DataType && T <: Tile) || return "a tile of a core has constant sizes; got a $T"
         all(o -> type(o) === T, RegionIR.operands(ir, op)) || return "the result of a broadcast and what it may be kept in have one type, $T"
@@ -249,4 +312,5 @@ RegionIR.check_clone(::TileKernelLayer, ::TileKernelLayer, dst, src, ops, map) =
 "Whether `k` is a kind of the `nputile` dialect."
 is_tile_kind(k::RegionIR.Kind) =
     k == k"nputile.bid" || k == k"nputile.num_blocks" || k == k"nputile.size" || k == k"nputile.load" ||
-    k == k"nputile.store" || k == k"nputile.tile" || k == k"nputile.copy" || k == k"nputile.move"
+    k == k"nputile.store" || k == k"nputile.tile" || k == k"nputile.copy" || k == k"nputile.move" ||
+    k == k"nputile.carry"
