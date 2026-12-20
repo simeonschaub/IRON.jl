@@ -68,11 +68,7 @@ CC.get_inference_cache(interp::IRONInterpreter) = interp.inf_cache
 CC.method_table(interp::IRONInterpreter) = interp.method_table
 CC.cache_owner(::IRONInterpreter) = IRONCacheToken()
 
-@static if isdefined(CC, :get_inference_world)
-    CC.get_inference_world(interp::IRONInterpreter) = interp.world
-else
-    CC.get_world_counter(interp::IRONInterpreter) = interp.world
-end
+CC.get_inference_world(interp::IRONInterpreter) = interp.world
 
 # Keeps inference results for kernels out of the native cache, which holds results
 # inferred without the overlay.
