@@ -349,17 +349,25 @@ The suite runs with the package manager, from the root of the repository:
 julia --project -t4 -e 'using Pkg; Pkg.test()'
 ```
 
-`test/runtests.jl` includes the files below. All but the last need no NPU, and
-most of their tests no toolchain: they build IR, layouts, programs and MLIR and
+`test/runtests.jl` has the tests of the kernel compiler and includes the files
+below. Those of `test/npu.jl` and the second half of `test/tile.jl` run on an
+NPU and are left out on a machine without one; the others need no NPU, and
+most of them no toolchain: they build IR, layouts, programs and MLIR and
 compare them.
 
 | File | Covers |
 |---|---|
+| `test/jit.jl` | kernels run on the host, compiled by MLIR's execution engine |
+| `test/elementwise.jl` | the functions of numbers on the lanes of a `Vec`: what they lower to and what is rejected |
+| `test/loops.jl` | the loops and branches of a kernel |
+| `test/dataflow.jl` | programs of several workers, links, access patterns of DMAs, the runtime sequence |
 | `test/fuse.jl` | the kinds and type rules of the dialect, structural hashing and `RegionIR.inline!`, the IR of a run, `fuse!`, `partition!`, `schedule` |
 | `test/linalg.jl` | the macro, recording and its errors, layouts of products, the staged design and its core code, softmax, `Int8` and low-precision operands, plans and redefinitions, splitting launches |
 | `test/conv.jl` | convolutions: `conv` and `maxpool`, recording, layout, weights, the design |
 | `test/shapes.jl` | runtime sequences on another program's design, checkpoints, shape-generic layouts, headers and transfers |
-| `test/npu.jl` | results on an NPU against the host, for every kind of design; included only if the machine has an NPU |
+| `test/examples.jl` | the examples that have a mode without an NPU, run in that mode |
+| `test/tile.jl` | tile kernels: what the analysis derives and rejects, the code of a core, the transfers of a launch; on an NPU, the library kernels against the host |
+| `test/npu.jl` | results on an NPU against the host, for every kind of design; its tests run only if the machine has an NPU |
 
 After a change to recording or to the IR, `test/fuse.jl` and the "fused
 functions" and "plans, tasks and redefinitions" sets of `test/linalg.jl` are

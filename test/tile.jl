@@ -502,6 +502,13 @@ if npu_present()
                 quiet(() -> @npu nt.dense_parts!(y, wb, x, r, nt.plus_residual, 4, nt.Constant((32, tn, 64, M))))
                 @test Array(y) == BFloat16.(Float32.(W) * Float32.(X) .+ Float32.(B) .+ Float32.(R))
             end
+            # The same layer over the columns: a core computes every row of
+            # four columns.
+            N = 40
+            X, R = ints(K, N), ints(M, N)
+            y, x, r = NPUArray{BFloat16}(undef, M, N), NPUArray(X), NPUArray(R)
+            quiet(() -> @npu nt.dense_columns_parts!(y, wb, x, r, nt.plus_residual, 4, nt.Constant((32, 4, 64, M))))
+            @test Array(y) == BFloat16.(Float32.(W) * Float32.(X) .+ Float32.(B) .+ Float32.(R))
         end
 
         @testset "results in Float32, programs on one design" begin
