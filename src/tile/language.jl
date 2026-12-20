@@ -48,8 +48,26 @@ struct Constant{T, V} end
 Constant(x) = Constant{Core.Typeof(x), x}()
 Base.getindex(::Constant{T, V}) where {T, V} = V
 
-# `nt.eachtile`'s result: tiles of `Shape` whose origins are `Step` elements apart.
-struct TiledView{A, Shape, Step}
+"""
+    nt.PaddingMode
+
+What a tile that reaches past the end of its array holds there, as the keyword
+`padding_mode` of [`nt.load`](@ref) and [`nt.eachtile`](@ref) says it. The
+members are cuTile.jl's: `nt.PaddingMode.Zero` (the default here),
+`Undetermined` (anything, which here is zeros), `NegZero`, `Nan`, `PosInf` and
+`NegInf`, the last four for arrays of floats.
+
+The host pads: an array that does not hold whole tiles is copied to one that
+does, filled with the value of the mode. So the loads that a launch makes of
+one array have one mode.
+"""
+module PaddingMode
+    @enum T Undetermined = 0 Zero = 1 NegZero = 2 Nan = 3 PosInf = 4 NegInf = 5
+end
+
+# `nt.eachtile`'s result: tiles of `Shape` whose origins are `Step` elements
+# apart, loaded with the padding mode `Padding`.
+struct TiledView{A, Shape, Step, Padding}
     parent::A
 end
 
@@ -58,7 +76,9 @@ end
 @intrinsic block_id(axis::Int)::Int
 @intrinsic block_count(axis::Int)::Int
 @intrinsic array_size(a::TileArray, axis::Int)::Int
-@intrinsic load_tile(a::TileArray{T}, ::Val{Shape}, ::Val{Step}, index::Int...)::Tile{T, Tuple{Shape...}} where {T, Shape, Step}
+@intrinsic load_tile(
+    a::TileArray{T}, ::Val{Shape}, ::Val{Step}, ::Val{Padding}, index::Int...,
+)::Tile{T, Tuple{Shape...}} where {T, Shape, Step, Padding}
 @intrinsic store_tile(a::TileArray, tile::Tile, ::Val{Step}, index::Int...)::Nothing where {Step}
 @intrinsic new_tile(::Type{R})::R where {R <: Tile}
 
@@ -113,17 +133,22 @@ The tiles of `shape` along `axis` of `A`: `cld(size(A, axis), shape[axis])`.
 @inline tile_index(index::Integer) = (Int(index),)
 @inline tile_index(index::Tuple) = map(Int, index)
 
-# cuTile.jl's `load` and `store` take hints and a padding mode as keywords,
-# none of which means anything on the NPU.
+# cuTile.jl's `load` and `store` take hints for a transfer as keywords, none
+# of which means anything on the NPU.
 @inline check_keywords(::@NamedTuple{}) = nothing
 @inline check_keywords(::NamedTuple) = kernel_problem(
-    "`nt.load` and `nt.store` take `index`, `shape` and `tile` of cuTile.jl's keywords and no other: there are no \
-    hints for a transfer, and an array that does not hold whole tiles is padded with zeros on the host"
+    "`nt.load` and `nt.store` take `index`, `shape`, `tile` and `padding_mode` of cuTile.jl's keywords and no \
+    other: there are no hints for a transfer"
+)
+
+@inline padding(mode::PaddingMode.T) = mode
+@inline padding(mode) = kernel_problem(
+    "`padding_mode` is a member of `nt.PaddingMode`, such as `nt.PaddingMode.Zero`"
 )
 
 """
-    nt.load(A, index, shape) -> Tile
-    nt.load(nt.eachtile(A, shape; step), index) -> Tile
+    nt.load(A, index, shape; padding_mode = nt.PaddingMode.Zero) -> Tile
+    nt.load(nt.eachtile(A, shape; step, padding_mode), index) -> Tile
     nt.load(A; index, shape) -> Tile
 
 The tile of `shape` at tile index `index` of `A`: the elements
@@ -133,16 +158,19 @@ each a sum of constant multiples of [`nt.bid`](@ref)s, of the counters of the `f
 loops around the load, and of numbers that are known when the launch starts.
 
 The tile is the core's until the kernel returns. `index` and `shape` can be
-keywords, as in cuTile.jl.
+keywords, as in cuTile.jl. `padding_mode`, a member of [`nt.PaddingMode`](@ref),
+is what a tile holds past the end of `A`.
 """
-@inline function load(a::TileArray{T, N}, index, shape::NTuple{N, Integer}; unsupported...) where {T, N}
+@inline function load(
+        a::TileArray{T, N}, index, shape::NTuple{N, Integer}; padding_mode = PaddingMode.Zero, unsupported...,
+    ) where {T, N}
     check_keywords(values(unsupported))
     dims = map(Int, shape)
-    return load_tile(a, Val(dims), Val(dims), tile_index(index)...)
+    return load_tile(a, Val(dims), Val(dims), Val(padding(padding_mode)), tile_index(index)...)
 end
-@inline function load(v::TiledView{A, Shape, Step}, index; unsupported...) where {A, Shape, Step}
+@inline function load(v::TiledView{A, Shape, Step, Padding}, index; unsupported...) where {A, Shape, Step, Padding}
     check_keywords(values(unsupported))
-    return load_tile(v.parent, Val(Shape), Val(Step), tile_index(index)...)
+    return load_tile(v.parent, Val(Shape), Val(Step), Val(Padding), tile_index(index)...)
 end
 @inline load(a::TileArray; index, shape, unsupported...) = load(a, index, shape; unsupported...)
 @inline load(v::TiledView; index, unsupported...) = load(v, index; unsupported...)
@@ -175,15 +203,18 @@ end
 @inline store(v::TiledView; index, tile, unsupported...) = store(v, index, tile; unsupported...)
 
 """
-    nt.eachtile(A, shape; step = shape)
+    nt.eachtile(A, shape; step = shape, padding_mode = nt.PaddingMode.Zero)
 
 `A` as tiles of `shape` whose origins are `step` elements apart, for
 [`nt.load`](@ref) and [`nt.store`](@ref). With a `step` smaller than `shape`
 neighboring tiles overlap, and with a `step` of 1 along a dimension a tile can
-be placed at any element of it. The name and the keyword are cuTile.jl's.
+be placed at any element of it. `padding_mode`, a member of
+[`nt.PaddingMode`](@ref), is what a tile that is loaded holds past the end of
+`A`. The name and the keywords are cuTile.jl's.
 """
-@inline eachtile(a::TileArray{T, N}, shape::NTuple{N, Integer}; step::NTuple{N, Integer} = shape) where {T, N} =
-    TiledView{typeof(a), map(Int, shape), map(Int, step)}(a)
+@inline eachtile(
+    a::TileArray{T, N}, shape::NTuple{N, Integer}; step::NTuple{N, Integer} = shape, padding_mode = PaddingMode.Zero,
+) where {T, N} = TiledView{typeof(a), map(Int, shape), map(Int, step), padding(padding_mode)}(a)
 
 # --- tiles as values --------------------------------------------------------------------
 

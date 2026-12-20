@@ -89,7 +89,8 @@ end
 
 One `nt.load` or `nt.store` of a kernel: `arg` is the position of the array among the
 kernel's arguments, `index` the tile index along every dimension, and `loops`
-the numbers of the loops around it, the outermost first.
+the numbers of the loops around it, the outermost first. `padding` is the
+member of `nt.PaddingMode` that a load names, as a `Symbol`.
 """
 struct TileAccess
     number::Int
@@ -98,6 +99,7 @@ struct TileAccess
     eltype::Type
     shape::Vector{Int}
     step::Vector{Int}
+    padding::Symbol
     index::Vector{Affine}
     loops::Vector{Int}
     op::RegionIR.Op
@@ -293,6 +295,14 @@ function affine_value(r::KernelReader, v::RegionIR.Value)
     return "the result of `$f`"
 end
 
+# What an array of `T` is padded with for the padding mode `mode`, or `nothing`
+# for a mode that elements of `T` do not have.
+function padding_value(::Type{T}, mode::Symbol) where {T}
+    mode in (:Zero, :Undetermined) && return zero(T)
+    T <: AbstractFloat || return nothing
+    return mode === :NegZero ? -zero(T) : mode === :Nan ? T(NaN) : mode === :PosInf ? T(Inf) : T(-Inf)
+end
+
 function read_access!(r::KernelReader, op::RegionIR.Op, kind::Symbol, nest::Vector{Int})
     ir = r.ir
     line = kernel_line(ir, op)
@@ -316,8 +326,13 @@ function read_access!(r::KernelReader, op::RegionIR.Op, kind::Symbol, nest::Vect
         end
         push!(index, a)
     end
+    padding = kind === :load ? Symbol(attributes.padding) : :Undetermined
+    padding_value(eltype(A), padding) === nothing && push!(
+        r.problems,
+        "the load at $line has the padding mode `$padding`, which is for arrays of floats: the array is of $(eltype(A))",
+    )
     number = length(r.accesses) + 1
-    push!(r.accesses, TileAccess(number, kind, root - 2, eltype(A), shape, step, index, copy(nest), op, line))
+    push!(r.accesses, TileAccess(number, kind, root - 2, eltype(A), shape, step, padding, index, copy(nest), op, line))
     return AccessNode(number)
 end
 

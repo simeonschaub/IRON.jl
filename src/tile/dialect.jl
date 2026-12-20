@@ -5,12 +5,12 @@
 # The rest of the kernel stays in the `julia` dialect: code for a core.
 #
 #     %5 = nputile.bid 1 :: Int
-#     %9 = nputile.load %3, 1, %5 {shape = (128, 4), step = (128, 4)} :: Tile{BFloat16, Tuple{128, 4}}
+#     %9 = nputile.load %3, 1, %5 {shape = (128, 4), step = (128, 4), padding = Zero} :: Tile{BFloat16, Tuple{128, 4}}
 #     %12 = nputile.size %2, 1 :: Int
 #     ...
 #     #4: scf.for 1, %15, 1 {
 #       ^4(%16::Int):
-#         %17 = nputile.load %2, %16, 1 {shape = (16, 128), step = (16, 128)} :: Tile{BFloat16, Tuple{16, 128}}
+#         %17 = nputile.load %2, %16, 1 {shape = (16, 128), step = (16, 128), padding = Zero} :: Tile{BFloat16, Tuple{16, 128}}
 #         %18 = nputile.tile :: Tile{Float32, Tuple{16, 4}}
 #         ...
 #         nputile.store %1, %30, %16, %5 {step = (16, 4)}
@@ -27,7 +27,7 @@ when it is loaded.
 | `nputile.bid` | `axis` | | the grid point's index along `axis`, from 1 |
 | `nputile.num_blocks` | `axis` | | the extent of the grid along `axis` |
 | `nputile.size` | `array`, `axis` | | the size of a host array along `axis` |
-| `nputile.load` | `array`, `index...` | `shape`, `step` | the tile of `shape` whose origin is `(index - 1) * step` |
+| `nputile.load` | `array`, `index...` | `shape`, `step`, `padding` | the tile of `shape` whose origin is `(index - 1) * step`; `padding` is what it holds past the end of the array, a member of `nt.PaddingMode` |
 | `nputile.store` | `array`, `tile`, `index...` | `step` | |
 | `nputile.tile` | | | a tile of the core's own |
 | `nputile.copy` | `tile` | | a tile of the core's own with the elements of `tile` |
@@ -65,7 +65,7 @@ function register_nputile_dialect!()
     # their order, which is the default of a kind.
     RegionIR.register_kind!(
         :nputile, :load; operands = [:array, Symbol("index...")], results = 1,
-        attributes = [:shape => Tuple, :step => Tuple],
+        attributes = [:shape => Tuple, :step => Tuple, :padding => Any],
     )
     RegionIR.register_kind!(
         :nputile, :store; operands = [:array, :tile, Symbol("index...")], attributes = [:step => Tuple],
@@ -157,7 +157,8 @@ function convert_calls!(ir::RegionIR.IR)
         elseif f === load_tile
             shape = val_parameter(ir, op, args[2], "shape of the tile that is loaded")
             step = val_parameter(ir, op, args[3], "step of the tiles that are loaded")
-            RegionIR.replace!(ir, op, k"nputile.load", args[1], args[4:end]...; attributes = (; shape, step))
+            padding = val_parameter(ir, op, args[4], "padding mode of the tiles that are loaded")
+            RegionIR.replace!(ir, op, k"nputile.load", args[1], args[5:end]...; attributes = (; shape, step, padding))
         elseif f === store_tile
             step = val_parameter(ir, op, args[3], "step of the tiles that are stored")
             RegionIR.replace!(

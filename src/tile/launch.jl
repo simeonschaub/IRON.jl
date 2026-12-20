@@ -364,6 +364,20 @@ function launch_parts(design::CompiledTileDesign, kinds, stages::Vector{TileStag
     # array as padded as any stage needs it, so plan until the sizes settle.
     padded = Any[size(a) for a in arrays]
     stores, loads = falses(length(arrays)), falses(length(arrays))
+    # What the loads of each array say it is padded with: one mode for a launch,
+    # since the host pads an array once.
+    padding = fill(:Undetermined, length(arrays))
+    for (stage, of) in zip(stages, buffers), access in stage.kernel.accesses
+        b, mode = of[access.arg], access.padding
+        mode === :Undetermined && continue
+        padding[b] in (:Undetermined, mode) || throw(
+            KernelError(
+                "the loads of an array of this launch have the padding modes `$(padding[b])` and `$mode`, the \
+                second at $(access.line): the host pads an array once for a launch, so its loads have one mode"
+            )
+        )
+        padding[b] = mode
+    end
     plans = LaunchPlan[]
     while true
         plans = LaunchPlan[plan(stage, [padded[of[arg]] for arg in stage.kernel.arrays]) for (stage, of) in zip(stages, buffers)]
@@ -389,7 +403,7 @@ function launch_parts(design::CompiledTileDesign, kinds, stages::Vector{TileStag
         lengths[b], eltypes[b] = prod(padded[b]), eltype(a)
     end
     program = launch_program(d, launched, lengths, eltypes; design.shims)
-    return (; program, stages = launched, layout, padded, stores, loads)
+    return (; program, stages = launched, layout, padded, padding, stores, loads)
 end
 
 function make_launch(design::CompiledTileDesign, kinds, stages::Vector{TileStage}, arrays)
@@ -400,7 +414,8 @@ function make_launch(design::CompiledTileDesign, kinds, stages::Vector{TileStage
     words, floats = header_words(d, parts.stages)
     header = NPUArray(collect(reinterpret(H, words))[1:parts.layout.length])
     stand_ins = Any[
-        parts.padded[b] == size(a) ? nothing : fill!(NPUArray{eltype(a)}(undef, parts.padded[b]), zero(eltype(a)))
+        parts.padded[b] == size(a) ? nothing :
+            fill!(NPUArray{eltype(a)}(undef, parts.padded[b]), padding_value(eltype(a), parts.padding[b]))
             for (b, a) in enumerate(arrays)
     ]
     return TileLaunch(

@@ -74,7 +74,7 @@ function candidates end
 function design end
 function report end
 
-public Tile, TileArray, Constant, bid, num_blocks, num_tiles, load, store, eachtile, subtile
+public Tile, TileArray, Constant, PaddingMode, bid, num_blocks, num_tiles, load, store, eachtile, subtile
 public default_tiles, default_grid, preferred_kernel, candidate_tiles, candidates, design, report
 
 end # module NPUTile
