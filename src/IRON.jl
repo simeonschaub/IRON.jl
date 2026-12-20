@@ -151,23 +151,30 @@ end
 
 include("precompile.jl")
 
+# Exported are the names that a program is written with and that say on their
+# own what they are: the types of kernels and designs, the vector intrinsics,
+# the arrays and the macros. Verbs that other packages have too (`compile`,
+# `run!`, `instructions`), types that a user gets without naming them
+# (`Endpoint`) and the device that the designs of this package are not made for
+# (`npu1`) are `public`, and called with the module's name, as in
+# `IRON.compile`.
 export Tile, Vec, Mat
 export vload, vstore!, vbroadcast, vconvert, vmatmul, vtranspose, vwindow
 export vlt, vle, veq, vne, vselect, vreinterpret, vsrs
 export Packed, PackedArray, pack, unpack, packed_size, vunpack
 export MX, MXArray, mx_size
-export AIEDevice, npu1, npu2
-export ObjectFifo, Endpoint, producer, consumer
+export AIEDevice, npu2
+export ObjectFifo, producer, consumer
 export Worker, acquire!, release!
 export Runtime, start!, link!, drain!, await!, free!, Program
 export generate_mlir
 export NPUArray, @allowscalar
-export @fuse, MatMul, mul!, Epilogue, matmul_program, matmul_transposed_program
+export @fuse, MatMul, mul!, matmul_program, matmul_transposed_program
 export shift_round_saturate, layernorm
 export QuantizedMatrix
 
 # Names that users call or see without their being exported.
-public compile, run!, instructions, close_design!, CompiledProgram, Sequence
+public compile, run!, instructions, close_design!, CompiledProgram, Sequence, Endpoint, npu1
 public KernelError, FifoHandle, vreduce_add, vfma, reduce_lanes, on_host, run_counts, reset_run_counts!, SharedDesign, shared, dry_run
 public inverse_sqrt, logistic
 public MicrofloatFormat, microfloat_format, mlir_eltype

@@ -27,9 +27,6 @@ Pages = Main.sources("fuse/dialect.jl")
 
 ## Recording and functions
 
-```@docs
-Epilogue
-```
 ```@autodocs
 Modules = [IRON]
 Public = false
