@@ -37,8 +37,8 @@ end
 # --- scalar conversion --------------------------------------------------------
 
 # `arith.extf` widens and `arith.truncf` narrows; MLIR has no single float cast, and
-# each rejects the other's direction. The direction is decided from the Julia types,
-# since MLIR's C API exposes a width query for integers but not for floats.
+# each rejects the other's direction. The direction is decided from the Julia
+# types, which are at hand.
 function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(convert_float), ops)
     # The target is the second argument, a type rather than a value, so it is read
     # off the inferred result type instead of the operand list.
@@ -304,11 +304,14 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, V, ::typeof(vwindow
     )
 end
 
-# The integer operations below compile for the vector unit only with some lane
-# widths and counts; the others fail in aiecc's instruction selection, or before
-# it. This is what building each one for 8-, 16- and 32-bit lanes at 8 to 64 lanes
-# found, as (bits, lanes); `nothing` stands for no restriction. `>>` is a vector
-# instruction for signed lanes that fill one register, and is taken for those only.
+# The integer operations below are taken only with the lane widths and counts
+# listed, as (bits, lanes); `nothing` stands for no restriction. Those are the
+# shapes, of 8-, 16- and 32-bit lanes at 8 to 64 lanes, that are known to compile
+# to instructions of the vector unit. Most of the others build as well and
+# compute the right numbers, but nothing checks that they do so with vector
+# instructions rather than lane by lane, so a kernel that has one is rejected.
+# `>>` is a vector instruction for signed lanes that fill one register, and is
+# taken for those only.
 const FULL_REGISTERS = ((8, 64), (16, 32), (32, 16))
 const INTEGER_VECTORS = (
     vshl = ("`<<`", FULL_REGISTERS),
