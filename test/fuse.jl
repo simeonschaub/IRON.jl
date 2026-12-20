@@ -327,7 +327,9 @@ end
     # call stores. Such a result is of `Float32`.
     soft(M) = layer(host(Float32, M, N), host(BFloat16, M, 128), x, softmax_of(host(BFloat16, M)))
     @test calls([soft(100)]) == [[(IRON.fused_columns_parts!, (112, 2, 64, 112, 64), (32,))]]
-    @test calls([soft(200)]) == [[(IRON.fused_bands_parts!, (64, 16, 64, 256, 64), (4, 4)), (IRON.fused_column_pass!, (208, 2), (32,))]]
+    # The product is stored in the tiles that are padded least to the objects
+    # of the stream that they share with those of the pass.
+    @test calls([soft(200)]) == [[(IRON.fused_bands_parts!, (32, 16, 64, 224, 64), (4, 7)), (IRON.fused_column_pass!, (208, 2), (32,))]]
 
     # The stages of a launch are made with smaller tiles where the cores of
     # one design have no room for the kernels otherwise.

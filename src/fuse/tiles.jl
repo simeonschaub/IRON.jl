@@ -712,7 +712,23 @@ function fused_stages(ir::RegionIR.IR, stage::RegionIR.Op, limit::Int = typemax(
     for (q, v) in enumerate(values.arguments)
         type(v) <: Arr && (sizes[q] = type(v) <: Arr{<:Any, 1} ? (M,) : (M, 1))
     end
-    for pass in passes, form in dense_forms(M, K, N, f, limit, common)
+    forms = dense_forms(M, K, N, f, limit, common)
+    choices = [(pass, form) for pass in passes for form in forms]
+    # With a pass, the product and the pass store tiles of `Float32` on one
+    # stream, in objects of the larger of the two: the smaller tiles are
+    # padded to it, which the stream moves like the tiles.
+    if first(passes) !== nothing
+        function padded_time((pass, form))
+            stored = form.tm * form.tn * sizeof(Float32)
+            passed = prod(only(q for q in pass.kernel.argtypes.parameters if q <: Constant).parameters[2]) * sizeof(Float32)
+            object = max(stored, passed)
+            padding = cld(M, form.tm) * cld(N, form.tn) * (object - stored) + prod(pass.grid) * (object - passed)
+            return dense_time(form, M, K, N) + padding / (STREAM_RATE * sizeof(BFloat16))
+        end
+        sort!(choices; by = padded_time, alg = MergeSort)
+    end
+    spare = nothing
+    for (pass, form) in choices
         Mp = cld(M, form.tm) * form.tm
         parts = dense_parts(form, K)
         counted = parts > 1
@@ -725,9 +741,14 @@ function fused_stages(ir::RegionIR.IR, stage::RegionIR.Op, limit::Int = typemax(
         roles = Any[:dest, :a, :b]
         counted && push!(roles, RegionIR.Literal(parts))
         product = FusedStage(kernel, dense_grid(form, M, N), append!(roles, eachindex(values.arguments)), sizes)
-        return pass === nothing ? FusedStage[product] : FusedStage[product, pass]
+        pass === nothing && return FusedStage[product]
+        # The first whose rounds take no more transfers than the interface has
+        # descriptors for, or else the first.
+        both = FusedStage[product, pass]
+        launch_transfers([both]).most <= SHIM_DESCRIPTORS && return both
+        spare === nothing && (spare = both)
     end
-    return nothing
+    return spare
 end
 
 # The stage `stage` of `ir` that is a convolution, whose `info` is given, as a

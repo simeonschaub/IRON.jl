@@ -448,6 +448,11 @@ designs of `src/linalg` and `src/nn`, which some sizes are still faster on.
   compiles and fits a core is taken, and [`fused_launch`](@ref) takes
   smaller ones where the kernels of a launch do not fit the cores of one
   design otherwise.
+- With a pass, the product and the pass store tiles of `Float32` on one
+  stream: of the tile sizes of the two, [`fused_stages`](@ref) takes those
+  that are padded least to a common object, since the stream moves the
+  padding like the tiles. The pass computes what its last reduction is taken
+  over once, the exponentials of a softmax, and the result from that.
 - The streams of a design carry objects of one size, and a host sends a tile
   that is less than an object with its padding, as a part of a transfer of
   its own. [`fused_launch`](@ref) therefore also makes the stages of a launch

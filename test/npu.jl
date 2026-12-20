@@ -1093,8 +1093,16 @@ if npu_present()
             # Functions of columns: in the tile of the product, and of longer
             # columns in a pass of their own.
             soft(W, x, b) = @fuse softmax(W * x .+ b; dims = 1)
-            for (M, templates) in [(64, [IRON.fused_columns!]), (200, [IRON.fused_bands_parts!, IRON.fused_column_pass!])]
-                old, new, launches = both(soft, noise(M, 128), noise(128, 64), noise(M))
+            # The pass and the product store tiles of one size where they
+            # can, as with whole columns of 1024 rows. The tiles of 1000 rows
+            # are smaller than the objects of their stream, so the rounds of
+            # a column are many transfers, the first after its header.
+            passed(template) = [template, IRON.fused_column_pass!]
+            for (M, N, templates) in [
+                    (64, 64, [IRON.fused_columns!]), (200, 64, passed(IRON.fused_bands_parts!)),
+                    (1000, 64, passed(IRON.fused_bands_parts!)), (1024, 1024, passed(IRON.fused_columns!)),
+                ]
+                old, new, launches = both(soft, noise(M, 128), noise(128, N), noise(M))
                 @test old == new && launches == [templates]
             end
             # An array that does not hold whole tiles is run as a stand-in
