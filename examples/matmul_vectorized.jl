@@ -175,9 +175,8 @@ else
             println("    ", strip(replace(l, r"^\s*%\w+ = " => "")))
     end
 
-    for (Tin, Tacc) in (
-            (Int16, Int16), (Int16, Int32), (BFloat16, Float32), (Float8_E4M3FN, Float32),
-        )
+    # No Float8_E4M3FN -> Float32 here either: lowering it throws, as noted above.
+    for (Tin, Tacc) in ((Int16, Int16), (Int16, Int32), (BFloat16, Float32))
         println("  $Tin -> $Tacc:")
         println(generate_mlir(matmul_program(matmul_vec!, Tin, Tacc)))
         println()
