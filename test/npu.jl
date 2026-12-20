@@ -1,7 +1,7 @@
 # Tests that run designs on an NPU: the shape-generic designs and the runtime
 # sequences they are built on, each result against the host. `runtests.jl`
-# includes this file when the machine has an NPU (see `npu_present`), and it also
-# runs on its own:
+# includes this file, whose tests run when the machine has an NPU (see
+# `npu_present.jl`), and it also runs on its own:
 #
 #     julia --project=test test/npu.jl
 #
@@ -16,10 +16,7 @@ using NNlib: relu, softmax, conv, maxpool
 using Random: Xoshiro
 using Test
 
-# Whether an NPU is there to run on: the accelerator device of the driver, unless
-# `IRON_TEST_NPU=0` asks to leave it alone.
-npu_present() = get(ENV, "IRON_TEST_NPU", "1") != "0" && isdir("/dev/accel") &&
-    any(startswith("accel"), readdir("/dev/accel"))
+include("npu_present.jl")
 
 # What one core running `kernel` on the tiles `a` and `b` leaves in its output
 # tile, of type `C`.

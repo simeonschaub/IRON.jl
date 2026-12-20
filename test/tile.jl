@@ -368,8 +368,7 @@ end
     end
 end
 
-npu_present() = get(ENV, "IRON_TEST_NPU", "1") != "0" && isdir("/dev/accel") &&
-    any(startswith("accel"), readdir("/dev/accel"))
+include("npu_present.jl")
 
 if npu_present()
     @testset "tile kernels on the NPU" begin
