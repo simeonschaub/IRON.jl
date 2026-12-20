@@ -172,12 +172,6 @@ be placed at any element of it. The name and the keyword are cuTile.jl's.
 
 # --- tiles as values --------------------------------------------------------------------
 
-Base.size(t::Tile) = size(typeof(t))
-Base.size(t::Tile, d::Integer) = size(typeof(t))[d]
-Base.length(t::Tile) = length(typeof(t))
-Base.eltype(t::Tile) = eltype(typeof(t))
-Base.ndims(t::Tile) = ndims(typeof(t))
-
 # The lanes of the vectors that the functions of whole tiles here compute with.
 const TILE_LANES = 16
 
@@ -324,7 +318,6 @@ Base.Broadcast.BroadcastStyle(::Type{<:Tile}) = TileStyle()
 Base.Broadcast.BroadcastStyle(s::TileStyle, ::Base.Broadcast.DefaultArrayStyle{0}) = s
 Base.Broadcast.BroadcastStyle(s::TileStyle, ::TileStyle) = s
 Base.Broadcast.broadcastable(t::Tile) = t
-Base.axes(t::Tile) = map(Base.OneTo, size(t))
 
 # `T.(x)` converts the elements, which for a vector is `convert_elements`.
 struct ConvertTo{T} end

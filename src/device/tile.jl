@@ -17,9 +17,13 @@ dimension the contiguous one, which is what a `vector.load` reads along and what
 host `NPUArray`'s column-major buffer already holds, so no transpose ever runs
 between host and device. See [`memref_type`](@ref) and `subscripts!`.
 
-A `Tile` has no host representation and is never constructed: it exists so that a
-kernel can be type-inferred against it, and its `getindex`/`setindex!` are markers
-that the kernel compiler rewrites into `memref.load`/`memref.store`.
+A `Tile` has no host representation and is never constructed on the host: it
+exists so that a kernel can be type-inferred against it, and its
+`getindex`/`setindex!` are markers that the kernel compiler rewrites into
+`memref.load`/`memref.store`. A kernel reads its extents with `size`, `length`,
+`ndims` and `axes`, which are constants of its type. In a tile kernel,
+`Tile{T}(undef, dims...)` and `zeros(T, dims...)` are tiles of the core's own
+(see [`IRON.NPUTile`](@ref)).
 
 Indexing is 1-based as everywhere else in Julia, and takes one subscript per
 dimension; the compiler subtracts the offset when lowering to the underlying
@@ -37,6 +41,15 @@ Base.eltype(::Type{Tile{T, Dims}}) where {T, Dims} = T
 Base.size(::Type{Tile{T, Dims}}) where {T, Dims} = tuple(Dims.parameters...)
 Base.ndims(::Type{Tile{T, Dims}}) where {T, Dims} = length(Dims.parameters)
 Base.length(T::Type{<:Tile}) = prod(size(T))
+Base.sizeof(::Type{Tile{T, Dims}}) where {T, Dims} = length(Tile{T, Dims}) * sizeof(T)
+
+# A tile in a kernel has the size of its type.
+Base.eltype(t::Tile) = eltype(typeof(t))
+Base.size(t::Tile) = size(typeof(t))
+Base.size(t::Tile, d::Integer) = size(typeof(t))[d]
+Base.ndims(t::Tile) = ndims(typeof(t))
+Base.length(t::Tile) = length(typeof(t))
+Base.axes(t::Tile) = map(Base.OneTo, size(t))
 
 # These two bodies are never executed and never lowered; only the call itself is
 # meaningful. But they must be opaque to inference: a body that returns a literal

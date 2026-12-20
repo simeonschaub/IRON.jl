@@ -92,8 +92,6 @@ function TileDesign(plans::Vector{CorePlan})
     return TileDesign(plans, streams, shared, words, pool, stack)
 end
 
-Base.sizeof(::Type{Tile{T, D}}) where {T, D} = length(Tile{T, D}) * sizeof(T)
-
 # The host buffers of a tile design: the arrays of a launch, and the last one,
 # which holds the headers and what pads a tile to an object.
 const TILE_BUFFERS = HOST_BUFFERS
