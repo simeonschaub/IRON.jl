@@ -72,7 +72,8 @@ Print what a launch compiles to, without launching it, for the call that
 that `@npu program(args...)` runs: every load and store with the tiles it
 moves, as derived from its indices; the stream of a core each is on, and
 whether a core uses the tile where it arrives or keeps a copy; the memory of a
-core; and with `program = true`, the program memory its code takes, for which
+core; every tile that a function such as `muladd` copies, because what it is
+computed from is used afterwards; and with `program = true`, the program memory its code takes, for which
 the design is built. [`@device_code_tiles`](@ref) is the same for a call that
 is written as for `@npu`.
 """
@@ -133,9 +134,27 @@ function NPUTile.report(io::IO, call::TileCall; program::Bool = false)
         design.stack, " of stack",
     )
     isempty(core.fields) || println(io, "  a core is sent ", length(core.fields), " values with the header of a stage")
+    describe_copies(io, core)
     if program
         bytes = program_memory(design)
         println(io, "  program memory: ", bytes, " of ", PROGRAM_MEMORY, " bytes")
+    end
+    return nothing
+end
+
+# The copies of a plan that are tiles of their own, in the order of the code:
+# for each, what is copied and what uses it afterwards.
+function describe_copies(io::IO, core::CorePlan)
+    ir = core.kernel.ir
+    layout = CodeLayout(ir)
+    for op in sort!(collect(keys(core.kept)); by = op -> layout.position[op])
+        T = RegionIR.type(ir, RegionIR.result(ir, op))
+        source = defined_by(ir, RegionIR.operand(ir, op, :tile))
+        println(
+            io, "  the tile of ", join(size(T), "x"), " of ", eltype(T), " made at ", kernel_line(ir, op),
+            " is a copy, of ", sizeof(T), " bytes: the tile it is computed from, of ", kernel_line(ir, source),
+            ", is used afterwards at ", kernel_line(ir, core.kept[op]),
+        )
     end
     return nothing
 end
