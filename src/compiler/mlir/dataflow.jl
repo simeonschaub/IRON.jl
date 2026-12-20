@@ -863,7 +863,7 @@ function generate_mlir(p::Program; canonicalize::Bool = true, ctx::IR.Context = 
                 regions = [IR.Region()],
                 properties = [
                     "sym_name" => IR.Attribute(name; context = ctx),
-                    "function_type" => opaque_attr(externals[name]; context = ctx),
+                    "function_type" => parse(IR.Attribute, externals[name]; context = ctx),
                     "sym_visibility" => IR.Attribute("private"; context = ctx),
                 ],
             )

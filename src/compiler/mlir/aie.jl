@@ -116,8 +116,9 @@ function objectfifo_op(
         properties = [
             optional...,
             "dimensionsFromStreamPerConsumer" =>
-                opaque_attr("#aie<bd_dim_layout_array_array[$per_consumer]>"; context = ctx),
-            "dimensionsToStream" => opaque_attr(
+                parse(IR.Attribute, "#aie<bd_dim_layout_array_array[$per_consumer]>"; context = ctx),
+            "dimensionsToStream" => parse(
+                IR.Attribute,
                 "#aie<bd_dim_layout_array$(bd_dim_layout(dims_to_stream))>"; context = ctx
             ),
             "disable_synchronization" => IR.Attribute(false; context = ctx),
@@ -139,8 +140,8 @@ function objectfifo_link_op(
         ctx, inputs::Vector{String}, outputs::Vector{String},
         src_offsets::Vector{Int}, dst_offsets::Vector{Int},
     )
-    symbols(names) = opaque_attr("[" * join(("@" * n for n in names), ", ") * "]"; context = ctx)
-    i64s(xs) = opaque_attr("[" * join(xs, ", ") * "]"; context = ctx)
+    symbols(names) = parse(IR.Attribute, "[" * join(("@" * n for n in names), ", ") * "]"; context = ctx)
+    i64s(xs) = parse(IR.Attribute, "[" * join(xs, ", ") * "]"; context = ctx)
     return create_op(
         "aie.objectfifo.link", loc(ctx);
         properties = [
@@ -248,7 +249,7 @@ function dma_bd_op(
         ctx, buffer::IR.Value, dims::Vector{Tuple{Int, Int}}, len::Integer; offset::Integer = 0,
     )
     props = Pair{String, IR.Attribute}[
-        "operandSegmentSizes" => opaque_attr("array<i32: 1, 0, 0, 0, 0, 0>"; context = ctx),
+        "operandSegmentSizes" => parse(IR.Attribute, "array<i32: 1, 0, 0, 0, 0, 0>"; context = ctx),
         "burst_length" => i32(0, ctx),
         "static_offset" => i32(offset, ctx),
         "static_len" => i32(len, ctx),
@@ -256,8 +257,8 @@ function dma_bd_op(
     if !isempty(dims)
         sizes = join((s for (s, _) in dims), ", ")
         strides = join((t for (_, t) in dims), ", ")
-        push!(props, "static_sizes" => opaque_attr("array<i64: $sizes>"; context = ctx))
-        push!(props, "static_strides" => opaque_attr("array<i64: $strides>"; context = ctx))
+        push!(props, "static_sizes" => parse(IR.Attribute, "array<i64: $sizes>"; context = ctx))
+        push!(props, "static_strides" => parse(IR.Attribute, "array<i64: $strides>"; context = ctx))
     end
     return create_op("aie.dma_bd", loc(ctx); operands = IR.Value[buffer], properties = props)
 end

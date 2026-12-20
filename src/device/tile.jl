@@ -120,4 +120,4 @@ end
 The `!aie.objectfifo<memref<...>>` type for a FIFO carrying this tile.
 """
 objectfifo_type(ctx::IR.Context, @nospecialize(T::Type{<:Tile})) =
-    opaque_type("!aie.objectfifo<$(memref_type(ctx, T))>"; context = ctx)
+    parse(IR.Type, "!aie.objectfifo<$(memref_type(ctx, T))>"; context = ctx)

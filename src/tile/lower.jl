@@ -26,12 +26,11 @@ function view_type(ctx::IR.Context, @nospecialize(T::Type{<:Tile}), offset::Unio
     offset === 0 && return memref_type(ctx, T)
     dims = reverse(Int[size(T)...])
     strides = reverse(cumprod(Int[1; collect(Int, size(T))[1:(end - 1)]]))
-    return IR.Type(
-        API.mlirTypeParseGet(
-            ctx,
-            "memref<$(join(dims, "x"))x$(mlir_eltype(ctx, eltype(T))), \
-            strided<[$(join(strides, ", "))], offset: $(something(offset, "?"))>>",
-        )
+    return parse(
+        IR.Type,
+        "memref<$(join(dims, "x"))x$(mlir_eltype(ctx, eltype(T))), \
+        strided<[$(join(strides, ", "))], offset: $(something(offset, "?"))>>";
+        context = ctx,
     )
 end
 

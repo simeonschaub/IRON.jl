@@ -51,25 +51,6 @@ function canonicalize!(mod::IR.Module, ctx::IR.Context)
 end
 
 """
-    opaque_attr(str; context) -> IR.Attribute
-
-Parse an attribute belonging to an unregistered dialect, e.g.
-`#aie<bd_dim_layout_array[]>`. It becomes an `OpaqueAttr` carrying the verbatim
-text and prints back identically.
-"""
-opaque_attr(str::AbstractString; context::IR.Context) =
-    IR.Attribute(API.mlirAttributeParseGet(context, String(str)))
-
-"""
-    opaque_type(str; context) -> IR.Type
-
-Parse a type belonging to an unregistered dialect, e.g.
-`!aie.objectfifo<memref<1024xi32>>`.
-"""
-opaque_type(str::AbstractString; context::IR.Context) =
-    IR.Type(API.mlirTypeParseGet(context, String(str)))
-
-"""
     region(block) -> IR.Region
 
 A fresh region owning the single `block`.
