@@ -14,6 +14,7 @@ module TileKernels
     using IRON
     import IRON.NPUTile as nt
     using BFloat16s: BFloat16
+    using LinearAlgebra: mul!
 
     relu(x) = max(x, zero(x))
     relu_bias(acc, b) = BFloat16.(relu.(acc .+ Float32.(b)))
@@ -108,6 +109,68 @@ module TileKernels
 
     function padded_load!(y, x, tiles)
         nt.store(y, (1, nt.bid(1)), nt.load(x, (1, nt.bid(1)), tiles; padding_mode = :zero))
+        return nothing
+    end
+
+    function hinted_load!(y, x, tiles)
+        nt.store(y, (1, nt.bid(1)), nt.load(x, (1, nt.bid(1)), tiles; latency = 1))
+        return nothing
+    end
+
+    # Tiles that reach past the end of an array, and what they hold there.
+    function padded!(y, z, x, mode, tiles)
+        j = nt.bid(1)
+        nt.store(y, (1, j), nt.load(x, (1, j), tiles; padding_mode = mode))
+        nt.store(z, (1, j), nt.load(nt.eachtile(x, tiles; padding_mode = mode), (1, j)))
+        return nothing
+    end
+
+    function padded_two_ways!(y, x, tiles)
+        j = nt.bid(1)
+        t = nt.load(x, (1, j), tiles; padding_mode = nt.PaddingMode.Nan)
+        nt.store(y, (1, j), t .+ nt.load(x, (1, j), tiles; padding_mode = nt.PaddingMode.PosInf))
+        return nothing
+    end
+
+    # Numbers take the element type of a tile: the result is of `BFloat16`
+    # here, and is stored as it is.
+    function ruled_numbers!(y, x, tiles)
+        j = nt.bid(1)
+        nt.store(y, (1, j), (nt.load(x, (1, j), tiles) .* 2.0f0 .+ 1.0) .* (0.5 .* 4))
+        return nothing
+    end
+
+    function ruled_integers!(y, x, tiles)
+        j = nt.bid(1)
+        nt.store(y, (1, j), nt.load(x, (1, j), tiles) .* 2 .+ 1)
+        return nothing
+    end
+
+    # What cuTile.jl writes without a dot, and a store that converts.
+    function undotted!(y, z, x, tiles)
+        j = nt.bid(1)
+        f = Float32.(nt.load(x, (1, j), tiles))
+        nt.store(y, (1, j), map(+, -(f + f) * 2 / 4.0, 3 * (f - f * 0.5)))
+        nt.store(z, (1, j), nt.rsqrt.(f .* f .+ 1))
+        return nothing
+    end
+
+    # Products of matrices and of a matrix and a vector.
+    function products!(y, v, u, W, x, tiles)
+        tm, tn, K = tiles
+        j = nt.bid(1)
+        w = nt.load(W, (1, 1), (tm, K))
+        nt.store(y, (1, j), w * nt.load(x, (1, j), (K, tn)))
+        column = reshape(nt.load(x, (1, 16 * (j - 1) + 1), (K, 1)), K)
+        product = w * column
+        nt.store(v, (1, j), reshape(product, tm, 1))
+        sums = muladd(w, column, Float32.(product))
+        nt.store(u, (1, j), reshape(mul!(sums, w, column, true, true), tm, 1))
+        return nothing
+    end
+
+    function log_of_tile!(y, x, tiles)
+        nt.store(y, (1, nt.bid(1)), BFloat16.(log.(Float32.(nt.load(x, (1, nt.bid(1)), tiles)))))
         return nothing
     end
 
@@ -328,7 +391,13 @@ end
     @testset "what cuTile.jl has and the NPU does not" begin
         T = Tuple{A(2), A(2), typeof(nt.Constant((64, 16)))}
         message(f) = kernel_error(() -> IRON.tile_kernel(f, T))
-        @test occursin("`nt.load` and `nt.store` take `index`, `shape` and `tile`", message(TileKernels.padded_load!))
+        @test occursin("`nt.load` and `nt.store` take `index`, `shape`, `tile` and `padding_mode`", message(TileKernels.hinted_load!))
+        @test occursin("`padding_mode` is a member of `nt.PaddingMode`", message(TileKernels.padded_load!))
+        @test occursin("`log` has no method for a tile of Float32", message(TileKernels.log_of_tile!))
+        I2 = nt.TileArray{Int32, 2}
+        nan = typeof(nt.Constant(nt.PaddingMode.Nan))
+        problem = kernel_error(() -> IRON.tile_kernel(TileKernels.padded!, Tuple{I2, I2, I2, nan, typeof(nt.Constant((64, 16)))}))
+        @test occursin("has the padding mode `Nan`, which is for arrays of floats", problem)
         @test occursin("there is no reduction of a tile of another type, or to a number", message(TileKernels.sum_of_all!))
         @test occursin("`muladd` of tiles takes matrices of `BFloat16`", message(TileKernels.muladd_of_floats!))
     end
@@ -353,6 +422,20 @@ end
         message = kernel_error(() -> plan(TileKernels.carried_and_kept!, Tuple{A(2), A(2), A(2), C}))
         @test occursin("a tile that a loop carries is made before the loop", message)
         @test occursin("It is a copy, because what it is computed from is still used at", message)
+    end
+
+    @testset "numbers of a broadcast, and what has no dot" begin
+        plan(f, T) = (kernel = IRON.tile_kernel(f, T); IRON.core_plan(kernel, IRON.design_streams([kernel])))
+        C = typeof(nt.Constant((64, 16)))
+        # A number takes the element type of the tile it is with, so no
+        # tile of a wider type is made.
+        made(p) = Type[IRON.RegionIR.type(p.kernel.ir, IRON.RegionIR.result(p.kernel.ir, op)) for op in keys(p.tiles)]
+        @test made(plan(TileKernels.ruled_numbers!, Tuple{A(2), A(2), C})) == [Tile{BFloat16, Tuple{64, 16}}]
+        I2 = nt.TileArray{Int32, 2}
+        @test made(plan(TileKernels.ruled_integers!, Tuple{I2, I2, C})) == [Tile{Int32, Tuple{64, 16}}]
+        modes = [a.padding for a in IRON.tile_kernel(TileKernels.padded!, Tuple{A(2), A(2), A(2), typeof(nt.Constant(nt.PaddingMode.NegInf)), C}).accesses]
+        @test modes == [:NegInf, :Undetermined, :NegInf, :Undetermined]
+        @test IRON.tile_kernel(nt.layernorm!, Tuple{A(2), A(2), C}).accesses[1].padding === :Zero
     end
 
     @testset "tiles that move as their bits, and numbers" begin
@@ -651,6 +734,48 @@ if npu_present()
             small = NPUArray(zeros(BFloat16, 64, N))
             message = kernel_error(() -> @npu design = design nt.layernorm!(small, small))
             @test occursin("was not made for the tile kernel `layernorm!`", message)
+        end
+
+        @testset "numbers of a broadcast, and what has no dot" begin
+            X = ints(64, 64)
+            y, z, x = NPUArray{BFloat16}(undef, 64, 64), NPUArray{BFloat16}(undef, 64, 64), NPUArray(X)
+            quiet(() -> @npu grid = (4,) TileKernels.ruled_numbers!(y, x, nt.Constant((64, 16))))
+            F = Float32.(X)
+            @test Array(y) == BFloat16.((F .* 2 .+ 1) .* 2)
+            quiet(() -> @npu grid = (4,) TileKernels.undotted!(y, z, x, nt.Constant((64, 16))))
+            @test Array(y) == BFloat16.(F .* 0.5f0)
+            @test close_to(Array(z), 1 ./ sqrt.(F .* F .+ 1); atol = 0)
+        end
+
+        @testset "products of tiles" begin
+            W, X = ints(32, 64), ints(64, 64)
+            y, v, u = NPUArray{BFloat16}(undef, 32, 64), NPUArray{BFloat16}(undef, 32, 4), NPUArray{BFloat16}(undef, 32, 4)
+            w, x = NPUArray(W), NPUArray(X)
+            quiet(() -> @npu grid = (4,) TileKernels.products!(y, v, u, w, x, nt.Constant((32, 16, 64))))
+            product = Float32.(W) * Float32.(X)
+            @test Array(y) == BFloat16.(product)
+            columns = product[:, 1:16:64]
+            @test Array(v) == BFloat16.(columns)
+            @test Array(u) == BFloat16.(2 .* columns .+ Float32.(BFloat16.(columns)))
+        end
+
+        @testset "what a tile holds past the end of its array" begin
+            X = ints(60, 40)
+            y, z, x = NPUArray{BFloat16}(undef, 64, 48), NPUArray{BFloat16}(undef, 64, 48), NPUArray(X)
+            inside = CartesianIndices((60, 40))
+            for (mode, held) in [
+                    nt.PaddingMode.PosInf => ==(Inf), nt.PaddingMode.NegInf => ==(-Inf), nt.PaddingMode.Nan => isnan,
+                    nt.PaddingMode.NegZero => (v -> iszero(v) && signbit(v)), nt.PaddingMode.Zero => (v -> iszero(v) && !signbit(v)),
+                    nt.PaddingMode.Undetermined => iszero,
+                ]
+                quiet(() -> @npu grid = (3,) TileKernels.padded!(y, z, x, nt.Constant(mode), nt.Constant((64, 16))))
+                for got in (Array(y), Array(z))
+                    @test got[inside] == X
+                    @test all(held, got[i] for i in CartesianIndices(got) if !(i in inside))
+                end
+            end
+            message = kernel_error(() -> quiet(() -> @npu grid = (3,) TileKernels.padded_two_ways!(y, x, nt.Constant((64, 16)))))
+            @test occursin("have the padding modes `Nan` and `PosInf`", message)
         end
 
         @testset "reductions, and loads and stores with keywords" begin
