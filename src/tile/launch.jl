@@ -340,8 +340,9 @@ function copy_corner!(dest::AbstractArray, src::AbstractArray)
 end
 
 function run_launch(launch::TileLaunch, arrays::Vector{NPUArray})
-    passed = Vector{NPUArray}(undef, TILE_BUFFERS)
-    fill!(passed, launch.header)
+    # The host buffers that the launch has no array for stay unset.
+    passed = Vector{Union{Nothing, NPUArray}}(nothing, TILE_BUFFERS)
+    passed[TILE_HEADER_BUFFER] = launch.header
     for (b, a) in enumerate(arrays)
         stand_in = launch.padded[b]
         if stand_in === nothing

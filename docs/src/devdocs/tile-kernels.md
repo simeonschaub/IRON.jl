@@ -159,8 +159,11 @@ A core's stack is what its buffers leave of its memory, but for
 integer arguments. A launch that was made before is found by its kernels,
 grids, integers and the sizes of its arrays (`MADE_LAUNCHES`), without
 analyzing its kernels again, and runs with `run_sequence!`, which does not
-check the arrays against the program a second time. [`IRON.tile_design`](@ref) collects the stages of several
-programs, as a launch does, and compiles one design for their kernels.
+check the arrays against the program a second time and gives the run only the
+host buffers that the launch has arrays for: the driver's work for each of the
+16 buffers of the design is a few microseconds of a launch otherwise.
+[`IRON.tile_design`](@ref) collects the stages of several programs, as a
+launch does, and compiles one design for their kernels.
 
 A kernel is compiled for its tile shapes, and the code of all kernels of a
 design has to fit the 16 KiB of a core: `examples/transformer_tiles.jl` has

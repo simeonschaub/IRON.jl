@@ -52,13 +52,13 @@ _group_id(kernel, argno::Integer) = XRT.XRTWrap.group_id(kernel, Cint(argno))
 # Launch: the fixed NPU argument layout is opcode (3), instruction BO, instruction
 # word count, then the data BOs in order. Scalars go as 64-bit; XRT copies only as
 # many bytes as the kernel's argument declares.
-function _run(kernel, instr::Bo, ninstr::Integer, args::Vector{Bo})
+function _run(kernel, instr::Bo, ninstr::Integer, args::Vector{<:Union{Nothing, Bo}})
     run = XRT.Run(kernel)
     XRT.set_arg!(run, 0, UInt64(3))
     XRT.set_arg!(run, 1, instr)
     XRT.set_arg!(run, 2, UInt64(ninstr))
     for (i, bo) in enumerate(args)
-        XRT.set_arg!(run, 2 + i, bo)
+        bo === nothing || XRT.set_arg!(run, 2 + i, bo)
     end
     XRT.start(run)
     state = XRT.wait(run)
@@ -671,10 +671,12 @@ function run!(s::Sequence, arrays::NPUArray...; sync::Bool = true)
 end
 
 # `run!` of `s` for `arrays` that are known to be those of its program's host
-# buffers: a tuple or a vector of them.
+# buffers: a tuple or a vector of them, with `nothing` for a buffer that the
+# sequence moves nothing from or to. The run is not given such a buffer, which
+# saves what the driver does for each.
 function run_sequence!(s::Sequence, arrays; sync::Bool = true)
     flush!()
-    foreach(check_defined, arrays)
+    foreach(a -> a === nothing || check_defined(a), arrays)
     @lock DEVICE_LOCK begin
         kernel = _kernel!(s.design)
         if s.instr_bo === nothing || s.kernel !== kernel
@@ -688,10 +690,10 @@ function run_sequence!(s::Sequence, arrays; sync::Bool = true)
             filter!(w -> w.value !== nothing && w.value !== s, s.design.sequences)
             push!(s.design.sequences, WeakRef(s))
         end
-        bos = Bo[buffer(a) for a in arrays]
-        sync && foreach(_bo_sync_to_device, bos)
+        bos = Union{Nothing, Bo}[a === nothing ? nothing : buffer(a) for a in arrays]
+        sync && foreach(bo -> bo === nothing || _bo_sync_to_device(bo), bos)
         counted_run(s.design, kernel, s.instr_bo, length(s.insts), bos)
-        sync && foreach(_bo_sync_from_device, bos)
+        sync && foreach(bo -> bo === nothing || _bo_sync_from_device(bo), bos)
     end
     return nothing
 end
