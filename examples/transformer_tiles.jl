@@ -19,32 +19,36 @@
 # makes one design for the three, and `IRON.tile_report` shows what a stage
 # compiles to (`IRON_REPORT=1`).
 #
-# A text is first run 16 tokens at a time (`prefill!`), a tile of 16 columns,
-# with a mask that keeps a token from the keys after it; each further token is
-# one column (`decode!`), a tile of its own, which sees the keys that the cache
-# marks as stored. The kernels of a tile of 16 tokens and those of one token
-# are compiled for their tiles, and are two designs: the code of all of them
-# is more than the 16 KiB of a core.
+# A text is first run as a whole (`prefill!`), in the same three launches: its
+# dense layers are dealt to the cores by tiles of 4 tokens, and its attention
+# by the head and by blocks of 16 tokens, with a mask that keeps a token from
+# the keys after it. Each further token is one column (`decode!`), a tile of
+# its own whose layers are dealt to the cores by the rows of their weights,
+# and sees the keys that the cache marks as stored. The kernels of a text and those of a token are
+# two designs: the code of all of them is more than the 16 KiB of a core.
 #
 #     IRON_RUN=1 julia --project=examples -t 6 examples/transformer_tiles.jl
 
 include("transformer.jl")
 
 using IRON: Biased, BiasedSums, plus_residual, pack_dense
-using IRON: bid, load, store, cached, attend_block!, ATTENTION_HIDDEN
+using IRON: bid, load, store, subtile, cached, attend_block!, ATTENTION_HIDDEN
 
-# The columns of a tile of activations, and the keys of a block of a cache.
+# The tokens whose attention a core computes at a time in a text, the keys of a
+# block of a cache, and the tokens of a tile of a dense layer of a text.
 const TOKENS = 16
 const KEYS = 16
+const LAYER_TOKENS = 4
 
 # --- the attention ----------------------------------------------------------------
 
 # The attention of one head, `bid(1)`, for the `tn` tokens `bid(2)`: the values
 # of the `blocks` first blocks of the cache `kv`, weighted by the softmax of the
 # scores of their keys with the queries, the first `d` rows of `qkv`. A token
-# sees the keys that the cache has stored. `tiles` is `(d, tn, kb, heads)`.
+# sees the keys that the cache has stored. `tiles` is `(d, tn, kb, heads, rows)`,
+# with `rows` those of the cache.
 function attend_heads!(y, qkv, kv, blocks::Int, tiles)
-    d, tn, kb, heads = tiles
+    d, tn, kb, heads, rows = tiles
     dh = d ÷ heads
     h, j = bid(1), bid(2)
     queries = load(qkv, (h, j), (dh, tn))
@@ -52,59 +56,91 @@ function attend_heads!(y, qkv, kv, blocks::Int, tiles)
     largest = fill!(Tile{Float32}(undef, 1, tn), ATTENTION_HIDDEN)
     total = zeros(Tile{Float32}, 1, tn)
     for k in 1:blocks
-        keys, values, hidden = cached(load(kv, (1, k), (2 * d * kb + kb, 1)), h, tiles)
+        keys, values, hidden = cached(load(kv, (1, k), (rows, 1)), h, tiles)
         attend_block!(weighted, largest, total, queries, keys, values, hidden)
     end
     store(y, (h, j), BFloat16.(weighted))
     return nothing
 end
 
-# `attend_heads!` for the tokens of a text, `tn` at a time: what a token sees
-# is in `mask`, a row for every key and a column for every token of the text.
-# The tokens are those of block `blocks` of the cache.
-function attend_text!(y, qkv, kv, mask, blocks::Int, tiles)
-    d, tn, kb, heads = tiles
+# `attend_heads!` for the tokens of a text, `TOKENS` at a time, which are those
+# of block `bid(2)` of the cache: they see all keys of the blocks before, some
+# of their own block, and none of the blocks after. `masks` holds what is added
+# to the scores, a row for every key and a column for every token, side by
+# side for a block before the tokens', their own, and one after. The result is
+# stored in the tiles of `part` tokens that the layers after it load.
+# `tiles` is `(d, tn, kb, heads, rows, part)`.
+function attend_text!(y, qkv, kv, masks, blocks::Int, tiles)
+    d, tn, kb, heads, rows, part = tiles
     dh = d ÷ heads
     h, j = bid(1), bid(2)
     queries = load(qkv, (h, j), (dh, tn))
+    seen = load(masks, (1, 1), (kb, 3 * tn))
     weighted = zeros(Tile{Float32}, dh, tn)
     largest = fill!(Tile{Float32}(undef, 1, tn), ATTENTION_HIDDEN)
     total = zeros(Tile{Float32}, 1, tn)
     for k in 1:blocks
-        keys, values, _ = cached(load(kv, (1, k), (2 * d * kb + kb, 1)), h, tiles)
-        attend_block!(weighted, largest, total, queries, keys, values, load(mask, (k, blocks), (kb, tn)))
+        keys, values, _ = cached(load(kv, (1, k), (rows, 1)), h, tiles)
+        which = ifelse(k < j, 0, tn) + ifelse(k > j, tn, 0)
+        hidden = subtile(seen, (1, which + 1), (kb, tn))
+        attend_block!(weighted, largest, total, queries, keys, values, hidden)
     end
-    store(y, (h, j), BFloat16.(weighted))
+    result = BFloat16.(weighted)
+    for q in 1:(tn ÷ part)
+        store(y, (h, (tn ÷ part) * (j - 1) + q), subtile(result, (1, (q - 1) * part + 1), (dh, part)))
+    end
     return nothing
 end
 
 # --- the programs -----------------------------------------------------------------
 
-# The columns of a tile of the activations `x`: a token on its own is a tile.
-tokens(x) = min(size(x, 2), TOKENS)
+# A token on its own is a tile of one column, and its layers are dealt to the
+# cores by the rows of their weights. Of a text, `LAYER_TOKENS` tokens are a
+# tile, and the layers are dealt by those tiles, for `blocks` blocks of
+# `TOKENS` tokens: `whole` says which.
+tokens(whole) = whole ? LAYER_TOKENS : 1
 
-# The queries, keys and values of a block from the activations `x`.
-function projection!(a, x, w)
-    @tile tiles = (32, tokens(x), GPT.d) IRON.dense!(a.qkv, w.project, x, IRON.normalized, Biased(identity))
+# A dense layer `y = f(W * normalized(x) + b)`.
+function layer!(y, wb, x, f, rows, whole, blocks)
+    tiles = (rows, tokens(whole), GPT.d)
+    if whole
+        @tile grid = (blocks * TOKENS ÷ LAYER_TOKENS,) tiles = tiles IRON.dense_columns!(y, wb, x, IRON.normalized, f)
+    else
+        @tile tiles = tiles IRON.dense!(y, wb, x, IRON.normalized, f)
+    end
     return nothing
 end
+
+# A dense layer with a residual, `y = r + W * x + b`, with the weights in `parts`.
+function residual_layer!(y, wb, x, r, parts, whole, blocks)
+    tiles = (32, tokens(whole), GPT.d, GPT.d)
+    if whole
+        @tile grid = (blocks * TOKENS ÷ LAYER_TOKENS,) tiles = tiles IRON.dense_columns_parts!(y, wb, x, r, plus_residual, parts)
+    else
+        @tile tiles = tiles IRON.dense_parts!(y, wb, x, r, plus_residual, parts)
+    end
+    return nothing
+end
+
+# The queries, keys and values of a block from the activations `x`.
+projection!(a, x, w, whole, blocks) = layer!(a.qkv, w.project, x, Biased(identity), 32, whole, blocks)
 
 # A block from its attention on: `a.out` from the activations `x`, the queries
 # in `a.qkv` and the `blocks` first blocks of `cache`. `mask` is that of the
 # tokens of a text, or `nothing` for a token on its own.
 function after_projection!(a, x, cache, mask, blocks, w)
     (; d, heads, hidden) = GPT
-    tn = tokens(x)
-    grid = (heads, cld(size(x, 2), tn))
-    tiles = (d, tn, KEYS, heads)
-    if mask === nothing
-        @tile grid = grid tiles = tiles attend_heads!(a.attended, a.qkv, cache, blocks)
+    whole = mask !== nothing
+    grid = (heads, whole ? blocks : 1)
+    tiles = (d, whole ? TOKENS : 1, KEYS, heads, size(cache, 1))
+    if whole
+        @tile grid = grid tiles = (tiles..., LAYER_TOKENS) attend_text!(a.attended, a.qkv, cache, mask, blocks)
     else
-        @tile grid = grid tiles = tiles attend_text!(a.attended, a.qkv, cache, mask, blocks)
+        @tile grid = grid tiles = tiles attend_heads!(a.attended, a.qkv, cache, blocks)
     end
-    @tile tiles = (32, tn, d, d) IRON.dense_parts!(a.x, w.output, a.attended, x, plus_residual, 1)
-    @tile tiles = (32, tn, d) IRON.dense!(a.h, w.hidden, a.x, IRON.normalized, Biased(gelu))
-    @tile tiles = (32, tn, d, d) IRON.dense_parts!(a.out, w.out, a.h, a.x, plus_residual, hidden ÷ d)
+    residual_layer!(a.x, w.output, a.attended, x, 1, whole, blocks)
+    layer!(a.h, w.hidden, a.x, Biased(gelu), 32, whole, blocks)
+    residual_layer!(a.out, w.out, a.h, a.x, hidden ÷ d, whole, blocks)
     return nothing
 end
 
@@ -112,12 +148,12 @@ end
 # queries, keys and values of the next block or with the logits.
 function block_and_next!(a, x, cache, mask, blocks, w, next, w_next)
     after_projection!(a, x, cache, mask, blocks, w)
-    projection!(next, a.out, w_next)
+    projection!(next, a.out, w_next, mask !== nothing, blocks)
     return nothing
 end
 function block_and_logits!(a, x, cache, mask, blocks, w, logits, head)
     after_projection!(a, x, cache, mask, blocks, w)
-    @tile tiles = (16, tokens(x), GPT.d) IRON.dense!(logits, head, a.out, IRON.normalized, BiasedSums(identity))
+    layer!(logits, head, a.out, BiasedSums(identity), 16, mask !== nothing, blocks)
     return nothing
 end
 
@@ -130,7 +166,7 @@ The network with the trained `parameters` as tile kernels run it: the weights
 of every dense layer packed with their bias (`IRON.pack_dense`), the gain and
 the bias of each layer normalization as part of the weights that read it, a
 cache of keys and values for each block, and the activations of one token and
-of `TOKENS` tokens. The launches of a token are on one design, and those of
+of a text. The launches of a token are on one design, and those of
 the tokens of a text on another.
 """
 mutable struct TileNetwork
@@ -140,7 +176,7 @@ mutable struct TileNetwork
     const embeddings::@NamedTuple{tok::Matrix{Float32}, pos::Matrix{Float32}}
     const caches::Vector{Any}
     const buckets::Dict{Int, Any}
-    # What each token of a text sees of its keys.
+    # What the tokens of a block of a text see of the keys of each block.
     const mask::NPUArray
     const vocabulary::Int
     length::Int
@@ -149,7 +185,8 @@ end
 function TileNetwork(parameters)
     (; d, heads, hidden, context) = GPT
     vocabulary = size(parameters.tok, 2)
-    packed(W, b; options...) = NPUArray(pack_dense(W, b; options...))
+    # Tiles of 32 rows of weights leave room for the other kernels of a design.
+    packed(W, b; rows = 32, options...) = NPUArray(pack_dense(W, b; rows, options...))
     weights = Any[
         (;
             project = packed(
@@ -162,29 +199,34 @@ function TileNetwork(parameters)
         ) for b in parameters.blocks
     ]
     head = packed(parameters.Wout .* parameters.gf', parameters.Wout * parameters.bf .+ parameters.bout; rows = 16)
-    caches = Any[NPUArray(IRON.attention_cache(d, context; kb = KEYS, heads)) for _ in parameters.blocks]
+    # A block of a cache is as large as a tile of weights, which it shares a
+    # stream with.
+    caches = Any[NPUArray(IRON.attention_cache(d, context; kb = KEYS, heads, rows = 32 * (d + 1))) for _ in parameters.blocks]
     new(dims...) = fill!(NPUArray{BFloat16}(undef, dims...), zero(BFloat16))
     buckets = Dict{Int, Any}()
-    for N in (1, TOKENS)
+    for N in (1, context)
         blocks = [
             (; qkv = new(3 * d, N), attended = new(d, N), x = new(d, N), h = new(hidden, N), out = new(d, N))
                 for _ in parameters.blocks
         ]
         buckets[N] = (; x = new(d, N), blocks, logits = fill!(NPUArray{Float32}(undef, 16 * cld(vocabulary, 16), N), 0))
     end
-    mask = NPUArray(BFloat16[key > token ? ATTENTION_HIDDEN : 0.0f0 for key in 1:context, token in 1:context])
+    # For the tokens of a block of a text and the keys of a block before it
+    # (`offset` -1), of its own (0) and of a block after it (1).
+    seen(offset) = BFloat16[offset > 0 || (offset == 0 && key > token) ? ATTENTION_HIDDEN : 0.0f0 for key in 1:KEYS, token in 1:TOKENS]
+    mask = NPUArray(reduce(hcat, [seen(offset) for offset in -1:1]))
     # A design for the three programs of a token, and one for those of a
     # text: the code of all their kernels is more than a core holds.
     function design(N, mask)
         bucket = buckets[N]
         a, w, cache = bucket.blocks[1], weights[1], caches[1]
         return IRON.tile_design(
-            () -> projection!(a, bucket.x, w),
+            () -> projection!(a, bucket.x, w, mask !== nothing, 1),
             () -> block_and_next!(a, bucket.x, cache, mask, 1, w, a, w),
             () -> block_and_logits!(a, bucket.x, cache, mask, 1, w, bucket.logits, head),
         )
     end
-    designs = (token = design(1, nothing), text = design(TOKENS, mask))
+    designs = (token = design(1, nothing), text = design(context, mask))
     embeddings = (; tok = parameters.tok, pos = parameters.pos)
     return TileNetwork(designs, weights, head, embeddings, caches, buckets, mask, vocabulary, 0)
 end
@@ -213,7 +255,7 @@ function forward!(net::TileNetwork, bucket, mask, n, first)
     design = mask === nothing ? net.designs.token : net.designs.text
     blocks = cld(first + n - 1, KEYS)
     x = bucket.x
-    @npu design = design projection!(bucket.blocks[1], x, net.weights[1])
+    @npu design = design projection!(bucket.blocks[1], x, net.weights[1], mask !== nothing, blocks)
     for (l, (a, cache, w)) in enumerate(zip(bucket.blocks, net.caches, net.weights))
         remember!(cache, a.qkv, n, first)
         if l < length(bucket.blocks)
@@ -240,17 +282,12 @@ function prefill!(net::TileNetwork, tokens::AbstractVector{<:Integer})
     1 <= n <= GPT.context || error("$n tokens, expected 1 to $(GPT.context)")
     # No key of the text before is to be seen.
     for cache in net.caches
-        on_host(kv -> (kv[(end - KEYS + 1):end, :] .= ATTENTION_HIDDEN), cache; read = false)
+        on_host(kv -> (kv[2 * GPT.d * KEYS .+ (1:KEYS), :] .= ATTENTION_HIDDEN), cache; read = false)
     end
-    # `TOKENS` tokens at a time, which see the keys of those before them.
-    bucket = net.buckets[TOKENS]
-    logits = zeros(Float32, net.vocabulary, n)
-    for from in 1:TOKENS:n
-        to = min(from + TOKENS - 1, n)
-        embed!(net, bucket.x, view(tokens, from:to), from)
-        forward!(net, bucket, net.mask, to - from + 1, from)
-        on_host(l -> copyto!(view(logits, :, from:to), view(l, 1:net.vocabulary, 1:(to - from + 1))), bucket.logits; write = false)
-    end
+    bucket = net.buckets[GPT.context]
+    embed!(net, bucket.x, tokens, 1)
+    forward!(net, bucket, net.mask, n, 1)
+    logits = on_host(l -> l[1:net.vocabulary, 1:n], bucket.logits; write = false)
     net.length = n
     return logits
 end

@@ -307,21 +307,29 @@ remember!(caches[2], blocks[2].qkv, n, first)
 @npu design = design block_and_logits!(blocks[2], blocks[1].out, caches[2], mask, keys, weights[2], logits, head)
 ```
 
-A token on its own is a tile of one column, and a text is run 16 tokens at a
-time, in tiles of 16 columns. The kernels are compiled for their tiles, five
-for each, and the code of all ten is more than the 16 KiB of a core, so a
-token and a text have a design each ([`IRON.tile_design`](@ref)).
+A token on its own is a tile of one column, and its dense layers are dealt to
+the cores by the rows of their weights. A text is run as a whole, in the same
+three launches: its dense layers are dealt by tiles of 4 tokens, and its
+attention by the head and by blocks of 16 tokens, each of which sees the keys
+of the blocks before it and, through a mask, those of its own. The kernels are
+compiled for their tiles, five for each, and the code of all ten is more than
+the 16 KiB of a core, so a token and a text have a design each
+([`IRON.tile_design`](@ref)).
 
-| | launches a token | ms a token | in launches | on the host |
+| | launches | ms a token | in launches | on the host |
 |:--|--:|--:|--:|--:|
-| `@fuse`, tokens 17 to 64 | 5 | 0.93 to 0.95 | 0.79 | 0.14 |
-| tile kernels, tokens 2 to 16 | 3 | 0.63 | 0.51 | 0.12 |
-| tile kernels, tokens 17 to 64 | 3 | 0.53 | 0.41 | 0.12 |
-| tile kernels, tokens 65 to 128 | 3 | 0.51 | 0.39 | 0.12 |
+| `@fuse`, tokens 17 to 64 | 5 a token | 0.93 to 0.95 | 0.79 | 0.14 |
+| tile kernels, tokens 2 to 16 | 3 a token | 0.51 | 0.48 | 0.03 |
+| tile kernels, tokens 17 to 64 | 3 a token | 0.38 | 0.35 | 0.03 |
+| tile kernels, tokens 65 to 128 | 3 a token | 0.38 | 0.34 | 0.03 |
 
-Over the 16 held-out texts the logits are within 0.117 of the `Float32`
-network's, the most likely character is the same for 99.4 % of the tokens
-and the loss is 1.6422 nats per character, as in `Float32`. A text as a whole
-is slower than under `@fuse`: 128 tokens are 24 launches and 9.0 ms, against
-5 launches and 3.1 ms, since every 16 tokens are three launches of their own.
+| a text as a whole | `@fuse`, 5 launches | tile kernels, 3 launches |
+|:--|--:|--:|
+| 16 tokens | 1.04 ms | 0.53 ms |
+| 32 tokens | 1.33 ms | 0.60 ms |
+| 64 tokens | 1.92 ms | 0.70 ms |
+| 128 tokens | 3.13 ms | 0.90 ms |
 
+Over the 16 held-out texts the logits are within 0.113 of the `Float32`
+network's, the most likely character is the same for 99.5 % of the tokens
+and the loss is 1.6422 nats per character, as in `Float32`.
