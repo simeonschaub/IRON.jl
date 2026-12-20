@@ -198,7 +198,8 @@ A tile of the core's own in a tile kernel, of constant `dims`, with whatever its
 memory holds. A tile that a kernel fills and then [`nt.store`](@ref)s is written
 where the store sends it from, without a copy.
 
-Such a tile is of use only to code that writes into it. Changing a tile in place is allowed for now and discouraged: a future version may restrict it.
+Such a tile is of use only to code that writes into it. Changing a tile in
+place is allowed for now and discouraged: a future version may restrict it.
 Prefer `zeros(T, dims...)`, `fill(x, dims...)` and functions that return new
 tiles.
 """
@@ -274,7 +275,8 @@ The elements of `tile` from `origin` (a tuple of indices from 1) on as a tile of
 the constant `shape`, without a copy: whole leading dimensions of `tile`, so that
 the part is contiguous, as columns of a matrix are. `origin` may be computed at
 run time. The part is a view, as `view` gives one of an array: what is written
-into it is written into `tile`. Writing into a tile in place is allowed for now and discouraged: a future version may restrict it.
+into it is written into `tile`. Writing into a tile in place is allowed for now
+and discouraged: a future version may restrict it.
 
     nt.subtile(w, (1, k), (64, 16))      # columns k:k+15 of a tile of 64 rows
 """
