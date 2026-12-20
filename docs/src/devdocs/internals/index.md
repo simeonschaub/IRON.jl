@@ -17,5 +17,7 @@ together.
 - [Matrix product plans and designs](@ref): layouts, the designs of matrix
   products and their core programs.
 - [Convolutions](@ref internals-convolutions): the same for convolutions.
+- [Tile kernels](@ref internals-tile-kernels): the analysis of a tile kernel, the
+  code of a core, and the design and the transfers of a launch.
 - [Runtime and `aiecc` driver](@ref): arrays as buffers, launching, and the
   build.

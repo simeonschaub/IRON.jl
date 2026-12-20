@@ -7,7 +7,7 @@
 
 Program AMD NPUs from Julia, on top of [MLIR-AIE](https://github.com/Xilinx/mlir-aie).
 
-IRON has two levels:
+IRON has three levels:
 
 - **Designs and kernels.** Describe a design with object FIFOs and workers, as
   in MLIR-AIE's Python IRON API, and write the program of each core as an
@@ -16,6 +16,10 @@ IRON has two levels:
   function's structured control flow, and IRON uses
   [MLIR.jl](https://github.com/JuliaLabs/MLIR.jl) to emit it into the body of
   the core.
+- **Tile kernels.** Write what one core computes for one point of a grid, as
+  loads and stores of tiles of `NPUArray`s, and `@npu` launches it on the 32
+  cores: IRON derives the design and the transfers from the indices. The model
+  follows [cuTile.jl](https://github.com/JuliaGPU/cuTile.jl).
 - **Arrays.** Compute with `NPUArray`s: matrix products, the elementwise
   functions around them and convolutions run on designs that IRON makes, and
   `@fuse` runs a whole network as one launch.
@@ -118,9 +122,12 @@ The [documentation](https://simeonschaub.github.io/IRON.jl/dev/) has three parts
 - [Arrays and matrix products](https://simeonschaub.github.io/IRON.jl/dev/guide/arrays/)
 - [`@fuse` and networks](https://simeonschaub.github.io/IRON.jl/dev/guide/fuse/): fused functions, softmax, quantized
   `Int8` networks
+- [Tile kernels](https://simeonschaub.github.io/IRON.jl/dev/guide/tile-kernels/): kernels over a grid of tiles, `@npu`,
+  programs of several stages
 - [Operands in lower precision](https://simeonschaub.github.io/IRON.jl/dev/guide/low-precision/): microfloats, packed
   codes, MX blocks
 - [Convolutions](https://simeonschaub.github.io/IRON.jl/dev/guide/convolutions/)
+- [A character-level GPT](https://simeonschaub.github.io/IRON.jl/dev/guide/transformer/)
 - [Performance and caching](https://simeonschaub.github.io/IRON.jl/dev/guide/performance/): what is compiled when,
   compiling ahead of time, environment variables
 - [Troubleshooting](https://simeonschaub.github.io/IRON.jl/dev/guide/troubleshooting/)
@@ -129,6 +136,7 @@ The [documentation](https://simeonschaub.github.io/IRON.jl/dev/) has three parts
 
 **Developer documentation**: [how `@fuse` code becomes launches](https://simeonschaub.github.io/IRON.jl/dev/devdocs/pipeline/),
 [the `npu` dialect](https://simeonschaub.github.io/IRON.jl/dev/devdocs/dialect/),
+[the `nputile` dialect and its lowering](https://simeonschaub.github.io/IRON.jl/dev/devdocs/tile-kernels/),
 [extending and debugging](https://simeonschaub.github.io/IRON.jl/dev/devdocs/extending/), and the
 [docstrings of the internals](https://simeonschaub.github.io/IRON.jl/dev/devdocs/internals/).
 
@@ -139,4 +147,5 @@ julia --project -e 'using Pkg; Pkg.test()'
 ```
 
 The tests run without an NPU. On a machine that has one they also run designs
-on it (`test/npu.jl`), unless `IRON_TEST_NPU=0` is set.
+on it (`test/npu.jl` and the second half of `test/tile.jl`), unless
+`IRON_TEST_NPU=0` is set.

@@ -102,7 +102,11 @@ kept on disk, so the next one, in this session or a later one, takes none (see
   design.
 - [`@fuse` and networks](@ref): elementwise functions and whole networks in one
   launch.
+- [Tile kernels](@ref): kernels over a grid of tiles of `NPUArray`s, launched
+  with `@npu`.
 - [Operands in lower precision](@ref) and [Convolutions](@ref).
+- [A character-level GPT](@ref): a transformer with `@fuse` and with tile
+  kernels.
 
 ## Tests
 

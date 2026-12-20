@@ -27,5 +27,5 @@ IRON
 ## Index
 
 ```@index
-Pages = ["kernels.md", "designs.md", "arrays.md"]
+Pages = ["kernels.md", "designs.md", "arrays.md", "tile-kernels.md"]
 ```

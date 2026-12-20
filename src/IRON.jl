@@ -42,7 +42,13 @@ of the buffer in storage order. A long runtime sequence is paced with
 [`await!`](@ref) and [`free!`](@ref). `examples/matmul_whole_array.jl` puts these
 together.
 
-Matrix products need none of this written out. `*` and [`mul!`](@ref) on
+A tile kernel needs no design written out. It is a function that says what one
+core computes for one point of a grid, as loads and stores of tiles of
+[`NPUArray`](@ref)s, and [`@npu`](@ref) launches it on the 32 cores; the design
+and the transfers of the host are derived from the indices of its loads and
+stores (see [`IRON.NPUTile`](@ref)).
+
+Matrix products need none of this written out either. `*` and [`mul!`](@ref) on
 [`NPUArray`](@ref) matrices run a design on the whole array that is compiled the
 first time and kept, for most products whatever their sizes. Under [`@fuse`](@ref), the elementwise
 functions broadcast over a product run in the cores that compute it, and several
