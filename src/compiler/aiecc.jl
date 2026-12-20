@@ -143,15 +143,11 @@ function aiecc_compile(
     append!(args, flags)
     # `aiecc()` yields a Cmd carrying the JLL's library environment; the Peano tools
     # it spawns are found through `--peano` above. `xclbinutil`, the last step that
-    # packages the xclbin, is instead located via PATH (or next to aiecc) -- and it
-    # ships in `xrt_jll`, a different artifact, so put that bin on PATH. Without it
+    # packages the xclbin, ships in `xrt_jll`, a different artifact. Without it
     # aiecc skips xclbin generation with only a warning and no error.
-    xrt_bin = joinpath(xrt_jll.artifact_dir, "bin")
+    push!(args, "--xclbinutil-path=$(joinpath(xrt_jll.artifact_dir, "bin", "xclbinutil"))")
     input = checkpoint === nothing ? abspath(mlir_file) : relpath(mlir_file, directory)
-    cmd = addenv(
-        Cmd(`$(aiecc()) $input $args`; dir = directory),
-        "PATH" => xrt_bin * ":" * get(ENV, "PATH", ""),
-    )
+    cmd = Cmd(`$(aiecc()) $input $args`; dir = directory)
     log = joinpath(workdir, "aiecc.log")
     run_tool(cmd, log; show = verbose)
     if checkpoint !== nothing
@@ -237,8 +233,8 @@ end
 
 `manifest`, the text of a checkpoint's `manifest.json`, with the toolchain where
 it is now. `aiecc` records the command line of the build in the manifest and
-resumes with it, and that names `aiecc` itself and `--peano` by their absolute
-paths as they were where the design was built. A checkpoint is kept on disk with
+resumes with it, and that names `aiecc` itself, `--peano` and `xclbinutil` by
+their absolute paths as they were where the design was built. A checkpoint is kept on disk with
 its design (see [`compile`](@ref)), and the depot may since have been moved, or
 the cache copied to another machine. An artifact is the same wherever it is, and
 its directory is named by its content hash, so every path into a directory of
