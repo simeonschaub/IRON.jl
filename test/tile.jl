@@ -203,6 +203,30 @@ module TileKernels
         return nothing
     end
 
+    # Two tiles that a loop exchanges.
+    function exchanged!(y, z, x, tiles)
+        j = nt.bid(1)
+        a, b = Float32.(nt.load(x, (1, j), tiles)), zeros(Float32, tiles)
+        for i in 1:nt.num_tiles(x, 1, tiles)
+            a, b = b, a
+        end
+        nt.store(y, (1, j), a)
+        nt.store(z, (1, j), b)
+        return nothing
+    end
+
+    # Two that are computed from each other.
+    function exchanged_sum!(y, W, x, tiles)
+        tm, tn, K = tiles
+        j = nt.bid(1)
+        a, b = zeros(Float32, tm, tn), zeros(Float32, tm, tn)
+        for p in 1:nt.num_tiles(W, 2, (tm, K))
+            a, b = b, muladd(nt.load(W, (1, p), (tm, K)), nt.load(x, (p, j), (K, tn)), a)
+        end
+        nt.store(y, (1, j), a .+ b)
+        return nothing
+    end
+
     function log_of_tile!(y, x, tiles)
         nt.store(y, (1, nt.bid(1)), BFloat16.(log.(Float32.(nt.load(x, (1, nt.bid(1)), tiles)))))
         return nothing
@@ -453,9 +477,10 @@ end
         y4, w, x = NPUArray{BFloat16}(undef, 64, 64), NPUArray{BFloat16}(undef, 32, 64), NPUArray{BFloat16}(undef, 64, 64)
         report = sprint(io -> nt.report(io, TileKernels.kept_copies!, y, y, y, y4, w, x, y, nt.Constant((32, 16, 64)); grid = (4,)))
         @test count("is a copy, of 2048 bytes", report) == 4 && occursin("is used afterwards at", report)
-        message = kernel_error(() -> plan(TileKernels.carried_and_kept!, Tuple{A(2), A(2), A(2), C}))
-        @test occursin("a tile that a loop carries is made before the loop", message)
-        @test occursin("It is a copy, because what it is computed from is still used at", message)
+        # A loop leaves the tile it starts with as it is: one that is used
+        # after the loop is copied for it.
+        started = plan(TileKernels.carried_and_kept!, Tuple{A(2), A(2), A(2), C})
+        @test length(started.kept) == 1 && count(T -> eltype(T) === Float32, started.scratch) == 2
 
         # A broadcast that a loop carries is computed in the tile that is
         # carried, or copied there if it reads another part of that tile.
@@ -469,8 +494,17 @@ end
         x = NPUArray{BFloat16}(undef, 64, 64)
         report = sprint(io -> nt.report(io, TileKernels.summed_with_column!, y, x, nt.Constant((32, 16)); grid = (4,)))
         @test occursin("is copied, 2048 bytes, to the tile that is kept of it", report)
-        message = kernel_error(() -> plan(TileKernels.summed_and_used!, S))
-        @test occursin("It is the result of a broadcast, a new tile, because what it is computed from is still used at", message)
+        # One whose sum of before is used after the new one is made is a
+        # tile of its own, copied at the end of an iteration.
+        used = plan(TileKernels.summed_and_used!, S)
+        @test isempty(used.aliases) && last(only(values(used.moved)))
+        y3 = NPUArray{BFloat16}(undef, 96, 64)
+        report = sprint(io -> nt.report(io, TileKernels.summed_and_used!, y3, NPUArray{BFloat16}(undef, 96, 64), nt.Constant((32, 16)); grid = (4,)))
+        @test occursin("carries, at the end of every iteration: what it is computed from is used after it is made", report)
+        # A loop that exchanges tiles carries the tiles and copies nothing.
+        @test isempty(plan(TileKernels.exchanged!, Tuple{A(2), A(2), A(2), typeof(nt.Constant((32, 16)))}).moved)
+        both = plan(TileKernels.exchanged_sum!, Tuple{A(2), A(2), A(2), C})
+        @test isempty(both.moved) && isempty(both.kept)
         # The sum of `nt.dense_parts!` is such a broadcast.
         parts = plan(nt.dense_parts!, Tuple{A(2), A(2), A(2), A(2), typeof(nt.plus_residual), Int, typeof(nt.Constant((32, 16, 64, 64)))})
         @test isempty(parts.kept) && length(parts.aliases) == 1 && !any(last, values(parts.moved))
@@ -659,6 +693,25 @@ if npu_present()
                 want[:, columns] .= want[:, columns] .+ F[(32i - 31):(32i), columns] .+ want[:, first(columns)]
             end
             @test Array(y) == BFloat16.(want)
+            # The sum of before, stored after the new one is made.
+            y3 = NPUArray{BFloat16}(undef, 96, 64)
+            quiet(() -> @npu grid = (4,) TileKernels.summed_and_used!(y3, x, nt.Constant((32, 16))))
+            @test Array(y3) == BFloat16.(vcat(zeros(Float32, 32, 64), F[1:32, :], F[1:32, :] .+ F[33:64, :]))
+            z = NPUArray{BFloat16}(undef, 32, 64)
+            # Two tiles that the three iterations of a loop exchange.
+            quiet(() -> @npu grid = (4,) TileKernels.exchanged!(y, z, x, nt.Constant((32, 16))))
+            @test all(iszero, Array(y)) && Array(z) == X[1:32, :]
+            # A tile that a loop starts with, used after the loop.
+            W, X = ints(32, 192), ints(192, 64)
+            w, x = NPUArray(W), NPUArray(X)
+            quiet(() -> @npu grid = (4,) TileKernels.exchanged_sum!(y, w, x, nt.Constant((32, 16, 64))))
+            a, b = zeros(Float32, 32, 64), zeros(Float32, 32, 64)
+            for p in 1:3
+                a, b = b, a .+ Float32.(W[:, (64p - 63):(64p)]) * Float32.(X[(64p - 63):(64p), :])
+            end
+            @test Array(y) == BFloat16.(a .+ b)
+            quiet(() -> @npu grid = (4,) TileKernels.carried_and_kept!(y, w, x, nt.Constant((32, 16, 64))))
+            @test Array(y) == BFloat16.(Float32.(W) * Float32.(X))
         end
 
         @testset "tiles of two element types, and numbers" begin
