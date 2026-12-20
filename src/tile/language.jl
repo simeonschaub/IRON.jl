@@ -442,7 +442,7 @@ const SUM_PROBLEM = "`a + b` and `a - b` take two tiles of one element type and 
 # functions are applied to `Vec`s of 16 lanes, as under `@fuse`. An operand is a
 # tile of the result's shape, a tile of one column (a value per row, as a bias
 # is), a tile of one row (a value per column, as a reduction over columns is),
-# or a number.
+# or a number, which takes the element type of a tile (see `ruled`).
 
 struct TileStyle <: Base.Broadcast.BroadcastStyle end
 Base.Broadcast.BroadcastStyle(::Type{<:Tile}) = TileStyle()
@@ -462,6 +462,127 @@ struct ConvertTo{T} end
 # The elements of `tile` converted to `T`, as `T.(tile)`: cuTile.jl's spelling.
 @inline Base.convert(::Type{Tile{T}}, t::Tile{T}) where {T} = t
 @inline Base.convert(::Type{Tile{T}}, t::Tile) where {T} = T.(t)
+
+# --- numbers in a broadcast ---------------------------------------------------------------
+#
+# cuTile.jl's rule: a number among the operands of a function is converted to
+# the element type of the first tile among them that is of its kind (floats,
+# integers, `Bool`), so that a literal does not widen a tile: `t .* 2.5` of a
+# tile of `Float32` is one of `Float32`, and `t .* 2.0f0` of a tile of
+# `BFloat16` one of `BFloat16`. The rule applies to each function of a nested
+# expression by itself, and what a function inside it gives counts as a tile.
+
+# A number that the rule converts to or from a `BFloat16`, which a core
+# converts as a vector only: the lanes of the operand are `x` converted to `U`.
+struct Splat{U, T}
+    x::T
+end
+
+# What the function of a broadcast is applied to for an operand: the lanes
+# of a tile, and anything else as it is.
+@inline lanes_of(::Tile{T}) where {T} = Vec{TILE_LANES, T}
+@inline lanes_of(::Splat{U}) where {U} = Vec{TILE_LANES, U}
+@inline lanes_of(x) = typeof(x)
+
+# The element type of an operand that is a tile, and `Nothing` of any other.
+@inline tile_eltype(::Tile{T}) where {T} = T
+@inline tile_eltype(x) = Nothing
+vec_eltype(::Type{Vec{N, T}}) where {N, T} = T
+vec_eltype(@nospecialize(V)) = Nothing
+
+same_kind(::Type{T}, ::Type{U}) where {T, U} = (T <: AbstractFloat && U <: AbstractFloat) ||
+    (T <: Integer && T !== Bool && U <: Integer && U !== Bool) || (T === Bool && U === Bool)
+
+# The type the rule gives a number of `T` among operands of these element types.
+ruled_type(::Type{T}) where {T} = T
+ruled_type(::Type{T}, ::Type{U}, rest::Type...) where {T, U} = same_kind(T, U) ? U : ruled_type(T, rest...)
+
+@inline ruled_scalar(x, ::Tuple) = x
+@inline ruled_scalar(x::Number, eltypes::Tuple) = scalar_as(ruled_type(typeof(x), eltypes...), x)
+@inline scalar_as(::Type{T}, x::T) where {T} = x
+@inline scalar_as(::Type{U}, x) where {U} = convert(U, x)
+@inline scalar_as(::Type{BFloat16}, x::Float32) = Splat{BFloat16, Float32}(x)
+@inline scalar_as(::Type{BFloat16}, x::Float64) = Splat{BFloat16, Float32}(Float32(x))
+@inline scalar_as(::Type{Float32}, x::BFloat16) = Splat{Float32, BFloat16}(x)
+
+# The operands `args` of the function `f`, whose element types as tiles are
+# `eltypes`, with the numbers converted. A shift count does not type the
+# result, and `copysign` and `flipsign` take the sign of their second operand
+# only, so the numbers of these stay as they are, as does a number that `oftype`
+# converts to.
+const UNRULED = Union{typeof(<<), typeof(>>), typeof(>>>), typeof(copysign), typeof(flipsign)}
+@inline ruled_args(f, args::Tuple, eltypes::Tuple) = map(x -> ruled_scalar(x, eltypes), args)
+@inline ruled_args(::UNRULED, args::Tuple{Any, Any}, ::Tuple) = args
+@inline ruled_args(::typeof(oftype), args::Tuple{Number, Any}, ::Tuple) = args
+
+# ruled(bc) -> Broadcasted
+#
+# A broadcast with the numbers of each of its functions converted by the
+# rule. A part of the expression that has numbers only is computed first. A
+# function that has no method for the lanes of its operands is a problem of
+# the kernel that names it.
+@generated ruled(bc::Base.Broadcast.Broadcasted{TileStyle}) = ruled_code(bc)
+
+# The code of `ruled` for a broadcast of type `BC`: a line for every function
+# of the expression, the innermost first, so that inference follows no
+# recursion.
+function ruled_code(@nospecialize(BC))
+    code = Expr(:block)
+    names = 0
+    name(prefix) = Symbol(prefix, names += 1)
+    operands(@nospecialize(X)) = X.parameters[4].parameters
+    # The value of a part of the expression that has numbers only.
+    function scalar(@nospecialize(X), at)
+        X <: Base.RefValue && return :($at[])
+        X <: Base.Broadcast.Broadcasted || return at
+        return :($at.f($((scalar(Y, :($at.args[$i])) for (i, Y) in enumerate(operands(X)))...)))
+    end
+    # The variables of the broadcast, of the element type and of the lanes of
+    # the function at `at`.
+    function node(@nospecialize(X), at)
+        values, eltypes, nested = Any[], Any[], Any[]
+        for (i, Y) in enumerate(operands(X))
+            y = :($at.args[$i])
+            if Y <: Base.Broadcast.Broadcasted{TileStyle}
+                b, E, V = node(Y, y)
+                push!(values, b); push!(eltypes, E); push!(nested, V)
+            else
+                v = name(:x)
+                push!(code.args, :($v = $(Y <: Base.Broadcast.Broadcasted ? scalar(Y, y) : y)))
+                push!(values, v); push!(eltypes, :(tile_eltype($v))); push!(nested, nothing)
+            end
+        end
+        f, args, lanes, V, b, E = name(:f), name(:args), name(:lanes), name(:V), name(:b), name(:E)
+        lane(i) = nested[i] === nothing ? :(lanes_of($args[$i])) : nested[i]
+        append!(
+            code.args, (
+                :($f = $at.f),
+                :($args = ruled_args($f, ($(values...),), ($(eltypes...),))),
+                :($lanes = ($(map(lane, eachindex(values))...),)),
+                :($V = Base.promote_op($f, $lanes...)),
+                :($V === Union{} && return no_lanes($f, $lanes...)),
+                :($b = Base.Broadcast.Broadcasted{TileStyle}($f, $args)),
+                :($E = vec_eltype($V)),
+            )
+        )
+        return b, E, V
+    end
+    push!(code.args, :(return $(node(BC, :bc)[1])))
+    return code
+end
+
+# The problem of a function of a broadcast that has no method for `lanes`,
+# what it is applied to.
+@generated no_lanes(::F, lanes::Vararg{Any, A}) where {F, A} = :(kernel_problem($(no_lanes_message(F, lanes))))
+function no_lanes_message(@nospecialize(F), lanes)
+    operand(@nospecialize(V)) = V <: Vec ? "a tile of $(eltype(V))" : "a $V"
+    operands = Any[L.parameters[1] for L in lanes if !(L.parameters[1] <: Base.RefValue)]
+    return "$(function_name(F)) has no method for $(join(map(operand, operands), ", ")): a function of tiles is \
+        applied to `Vec`s of $TILE_LANES of their elements at a time, and has to have a method for them"
+end
+function_name(@nospecialize(F)) = Base.issingletontype(F) ? "`$(F.instance)`" : "a `$F`"
+function_name(::Type{ConvertTo{T}}) where {T} = "the conversion to `$T`"
+function_name(::Type{typeof(Base.literal_pow)}) = "`^` with a literal exponent"
 
 # The shape of a dimensionless or one-dimensional tile as a matrix.
 matrix_shape(::Type{<:Tile{T, Tuple{M}}}) where {T, M} = (M, 1)
@@ -495,6 +616,8 @@ end
 @inline lanes_at(x::Tile{T, Tuple{1, N}}, ::Val{M}, i::Int, j::Int) where {T, M, N} = vbroadcast(Vec{TILE_LANES, T}, x[1, j])
 @inline lanes_at(x::Tile{T, Tuple{1}}, ::Val{M}, i::Int, j::Int) where {T, M} = vbroadcast(Vec{TILE_LANES, T}, x[1])
 @inline lanes_at(x::Number, ::Val, i::Int, j::Int) = x
+@inline lanes_at(s::Splat{U, T}, ::Val, i::Int, j::Int) where {U, T} =
+    convert_elements(U, vbroadcast(Vec{TILE_LANES, T}, s.x))
 
 # The shape of the result of a broadcast over these arguments: a vector if every
 # tile among them is one.
@@ -510,7 +633,7 @@ lanes_eltype(@nospecialize(V)) = throw(
     KernelError("the function of a broadcast over tiles has to return a `Vec` of $TILE_LANES lanes for vectors of the elements; it returns a $V")
 )
 
-@inline flat(bc::Base.Broadcast.Broadcasted{TileStyle}) = Base.Broadcast.flatten(bc)
+@inline flat(bc::Base.Broadcast.Broadcasted{TileStyle}) = Base.Broadcast.flatten(ruled(bc))
 
 @inline function Base.copy(bc::Base.Broadcast.Broadcasted{TileStyle})
     f = flat(bc)
