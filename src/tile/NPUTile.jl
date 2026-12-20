@@ -18,7 +18,7 @@ The launches, [`@npu`](@ref IRON.@npu) and [`@tile`](@ref IRON.@tile), are IRON'
 """
 module NPUTile
 
-using ..IRON: IRON, IRONMethodTable, @intrinsic, KernelError, kernel_problem, Vec, vload, vstore!, vbroadcast, convert_elements, reduce_lanes, mac_columns!
+using ..IRON: IRON, IRONMethodTable, @intrinsic, KernelError, kernel_problem, Vec, vload, vstore!, vbroadcast, convert_elements, reduce_lanes, mac_columns!, inverse_sqrt
 import ..IRON: Tile
 using ..IRON: BFloat16
 using LinearAlgebra: LinearAlgebra, mul!
@@ -74,7 +74,7 @@ function candidates end
 function design end
 function report end
 
-public Tile, TileArray, Constant, PaddingMode, bid, num_blocks, num_tiles, load, store, eachtile, subtile
+public Tile, TileArray, Constant, PaddingMode, bid, num_blocks, num_tiles, load, store, eachtile, subtile, rsqrt
 public default_tiles, default_grid, preferred_kernel, candidate_tiles, candidates, design, report
 
 end # module NPUTile

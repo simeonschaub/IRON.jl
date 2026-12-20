@@ -363,12 +363,19 @@ end
     )
     return c
 end
+# A vector is a matrix of one column.
+@inline function LinearAlgebra.mul!(
+        c::Tile{Float32, Tuple{M}}, a::Tile{BFloat16, Tuple{M, K}}, x::Tile{BFloat16, Tuple{K}}, α::Bool, β::Bool,
+    ) where {M, K}
+    mul!(reshape(c, M, 1), a, reshape(x, K, 1), α, β)
+    return c
+end
 @inline LinearAlgebra.mul!(c::Tile, a::Tile, b::Tile) = mul!(fill!(c, zero(eltype(c))), a, b, true, true)
 @inline LinearAlgebra.mul!(c::Tile, a::Tile, b::Tile, α, β) = kernel_problem(MUL_PROBLEM)
 
 const MUL_PROBLEM = "`mul!(c, a, b)` sets a tile to the product of two, and `mul!(c, a, b, true, true)` adds the \
     product to it: `a` and `b` are matrices of `BFloat16`, `M x K` and `K x N`, and `c` is one of `Float32`, \
-    `M x N`, with `M` a multiple of 16"
+    `M x N`, with `M` a multiple of 16. `b` may be a vector of `K`, and `c` is then one of `M`"
 
 # muladd(a::Tile, b::Tile, c::Tile) -> Tile
 #
@@ -378,10 +385,56 @@ const MUL_PROBLEM = "`mul!(c, a, b)` sets a tile to the product of two, and `mul
 @inline Base.muladd(
     a::Tile{BFloat16, Tuple{M, K}}, b::Tile{BFloat16, Tuple{K, N}}, c::Tile{Float32, Tuple{M, N}},
 ) where {M, K, N} = mul!(tile_copy(c), a, b, true, true)
+@inline Base.muladd(
+    a::Tile{BFloat16, Tuple{M, K}}, x::Tile{BFloat16, Tuple{K}}, c::Tile{Float32, Tuple{M}},
+) where {M, K} = mul!(tile_copy(c), a, x, true, true)
 @inline Base.muladd(a::Tile, b::Tile, c::Tile) = kernel_problem(
     "`muladd` of tiles takes matrices of `BFloat16`, `M x K` and `K x N`, and adds their product to one of \
-    `Float32`, `M x N`, with `M` a multiple of 16"
+    `Float32`, `M x N`, with `M` a multiple of 16. The second may be a vector of `K`, and the sum is then one of `M`"
 )
+
+# a::Tile * b::Tile -> Tile
+#
+# The product of a matrix of `BFloat16` and a matrix or a vector of `BFloat16`,
+# as one of `BFloat16`: the sum is made in `Float32` and converted, as in
+# cuTile.jl. `muladd` gives the sum as it is.
+@inline Base.:*(a::Tile{BFloat16, Tuple{M, K}}, b::Tile{BFloat16, Tuple{K, N}}) where {M, K, N} =
+    BFloat16.(mul!(Tile{Float32}(undef, M, N), a, b))
+@inline Base.:*(a::Tile{BFloat16, Tuple{M, K}}, x::Tile{BFloat16, Tuple{K}}) where {M, K} =
+    BFloat16.(mul!(Tile{Float32}(undef, M), a, x))
+@inline Base.:*(a::Tile, b::Tile) = kernel_problem(
+    "`a * b` of tiles is the product of a matrix of `BFloat16`, `M x K` with `M` a multiple of 16, and a matrix \
+    of `K x N` or a vector of `K` of `BFloat16`. The product of the elements is `a .* b`"
+)
+
+# a + b, a - b, -a, t * s, s * t, t / s, map(f, tiles...) -> Tile
+#
+# What cuTile.jl has without a dot: the sum and the difference of two tiles of
+# one type and shape, a tile of floats times and over a number, and `map` over
+# tiles of one shape. Each is the broadcast it is written as here. `-a` is
+# `0 - a`, which for a zero is a positive one.
+@inline Base.:+(a::Tile{T, D}, b::Tile{T, D}) where {T, D} = a .+ b
+@inline Base.:-(a::Tile{T, D}, b::Tile{T, D}) where {T, D} = a .- b
+@inline Base.:-(a::Tile) = negated.(a)
+@inline Base.:*(a::Tile{<:AbstractFloat}, s::Number) = a .* s
+@inline Base.:*(s::Number, a::Tile{<:AbstractFloat}) = s .* a
+@inline Base.:/(a::Tile{<:AbstractFloat}, s::Number) = a ./ s
+@inline Base.:+(a::Tile, b::Tile) = kernel_problem(SUM_PROBLEM)
+@inline Base.:-(a::Tile, b::Tile) = kernel_problem(SUM_PROBLEM)
+const SUM_PROBLEM = "`a + b` and `a - b` take two tiles of one element type and shape. A broadcast, `a .+ b`, \
+    takes tiles of one column and of one row too"
+@inline negated(x::Vec) = zero(x) - x
+@inline Base.map(f::F, a::Tile{<:Any, D}, rest::Tile{<:Any, D}...) where {F, D} =
+    copy(Base.Broadcast.Broadcasted{TileStyle}(f, (a, rest...)))
+@inline Base.map(f, a::Tile, rest::Tile...) = kernel_problem("`map` over tiles takes tiles of one shape")
+
+"""
+    nt.rsqrt(x)
+
+`1 / sqrt(x)` of the elements of a tile of `Float32`, in a broadcast:
+`nt.rsqrt.(t)`. The name is cuTile.jl's.
+"""
+@inline rsqrt(x) = inverse_sqrt(x)
 
 # --- broadcasting -----------------------------------------------------------------------
 #
