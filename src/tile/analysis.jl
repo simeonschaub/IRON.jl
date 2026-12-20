@@ -129,8 +129,14 @@ A tile kernel analyzed for the types of its arguments: its structured code with
 the operations of the `nputile` dialect, its loads and stores, and its loops.
 `arrays` and `integers` are the positions of the arguments that are arrays and
 integers known at run time. See [`tile_kernel`](@ref).
+
+`id` is what identifies the kernel in this session: the designs, the plans of
+the cores and the launches that are made of a kernel are kept by it. Two
+analyses have the same `id` only if they are the same code (see
+[`cached_tile_kernel`](@ref)).
 """
 struct TileKernel
+    id::UInt
     f::Any
     argtypes::Any
     ir::RegionIR.IR
@@ -448,24 +454,39 @@ function tile_kernel(@nospecialize(f), @nospecialize(argtypes))
     any(a -> a.kind === :store, reader.accesses) ||
         push!(reader.problems, "it stores nothing: a kernel has a `nt.store` for what it computes")
     isempty(reader.problems) || throw(KernelError(kernel_problems(f, reader.problems)))
-    return TileKernel(f, argtypes, ir, reader.accesses, reader.loops, order, arrays, integers, reader.axes)
+    id = @atomic TILE_KERNEL_IDS.count += 1
+    return TileKernel(id, f, argtypes, ir, reader.accesses, reader.loops, order, arrays, integers, reader.axes)
 end
 
-# The analyzed kernels of the world age `TILE_KERNELS_WORLD`, by function and
-# argument types.
-const TILE_KERNELS = Dict{Any, TileKernel}()
-const TILE_KERNELS_WORLD = Ref{UInt}(0)
+# The `id`s given to analyzed kernels so far.
+mutable struct KernelCount
+    @atomic count::UInt
+end
+const TILE_KERNEL_IDS = KernelCount(0)
+
+# The analyzed kernels, by function and argument types, each with the world
+# age it was last analyzed in.
+const TILE_KERNELS = Dict{Any, Tuple{UInt, TileKernel}}()
 const TILE_KERNELS_LOCK = ReentrantLock()
 
-"`tile_kernel(f, argtypes)`, kept for the session while no method is defined."
+"""
+    cached_tile_kernel(f, argtypes) -> TileKernel
+
+[`tile_kernel`](@ref)`(f, argtypes)`, kept while no method is defined. After
+one is, the kernel is analyzed again: if its code is what it was
+(`RegionIR.isequivalent`), the kernel that was kept stays, and with it what
+was made of it; a kernel whose code changed, as one that was redefined, is a
+new kernel with an `id` of its own.
+"""
 function cached_tile_kernel(@nospecialize(f), @nospecialize(argtypes))
     return @lock TILE_KERNELS_LOCK begin
         world = Base.get_world_counter()
-        if TILE_KERNELS_WORLD[] != world
-            empty!(TILE_KERNELS)
-            TILE_KERNELS_WORLD[] = world
-        end
-        get!(() -> tile_kernel(f, argtypes), TILE_KERNELS, (f, argtypes))
+        kept = get(TILE_KERNELS, (f, argtypes), nothing)
+        (kept !== nothing && kept[1] == world) && return kept[2]
+        kernel = tile_kernel(f, argtypes)
+        (kept !== nothing && RegionIR.isequivalent(kernel.ir, kept[2].ir)) && (kernel = kept[2])
+        TILE_KERNELS[(f, argtypes)] = (world, kernel)
+        kernel
     end
 end
 

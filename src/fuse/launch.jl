@@ -943,6 +943,9 @@ launch, and a program that computes products of many kinds, of many sizes for
 example, can call this to release what they hold. The next launch of each kind
 makes its plan again, from the design kept on disk if there is one.
 
+The designs of tile kernels and the launches made on them go as well, and are
+made again in the same way.
+
 What the session remembers of the expressions it fused goes too, where it grows
 with the sizes they were used with: which function an expression of given sizes
 has, and the code of the functions in them. One small record stays for every
@@ -958,6 +961,7 @@ function empty_plans!()
         empty!(SCHEDULES)
         empty!(GENERIC_DESIGNS)
         empty!(CONV_DESIGNS)
+        empty_tile_plans!()
         @lock FUSED_WORLDS_LOCK empty!(FUSED_WORLDS)
         @lock RECORDED_LOCK empty!(RECORDED)
         @lock STRUCTURED_LOCK empty!(STRUCTURED)

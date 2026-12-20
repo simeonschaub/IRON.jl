@@ -351,7 +351,7 @@ function TileClasses(ir::RegionIR.IR)
     return classes
 end
 
-core_plan_key(kernel::TileKernel, streams::CoreStreams) = hash((kernel.f, kernel.argtypes, streams.eltypes, streams.chunks))
+core_plan_key(kernel::TileKernel, streams::CoreStreams) = hash((kernel.id, streams.eltypes, streams.chunks))
 
 """
     core_plan(kernel, streams) -> CorePlan

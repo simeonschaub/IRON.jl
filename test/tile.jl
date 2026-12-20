@@ -84,6 +84,18 @@ module TileKernels
         return nothing
     end
 
+    # Kernels that the tests define again: each tile times a number.
+    function redefined!(y, x, tiles)
+        j = nt.bid(1)
+        nt.store(y, (1, j), BFloat16.(Float32.(nt.load(x, (1, j), tiles)) .* 2.0f0))
+        return nothing
+    end
+    function rescaled!(y, x, tiles)
+        j = nt.bid(1)
+        nt.store(y, (1, j), BFloat16.(Float32.(nt.load(x, (1, j), tiles)) .* 2.0f0))
+        return nothing
+    end
+
     function below_largest_program!(y, x)
         @tile grid = (cld(size(x, 2), 16),) below_largest!(y, x, nt.Constant((size(x, 1), 16)))
         return nothing
@@ -272,6 +284,27 @@ end
         @test occursin("in 2 parts", kernel_error(() -> nt.default_tiles(nt.dense_parts!, y, parts, x, y, nt.plus_residual, 2)))
     end
 
+    @testset "a kernel that is redefined" begin
+        T = Tuple{A(2), A(2), typeof(nt.Constant((64, 16)))}
+        streams = IRON.CoreStreams((BFloat16, Int32, BFloat16), (1024, 16, 1024))
+        first_kernel = IRON.cached_tile_kernel(TileKernels.redefined!, T)
+        @test IRON.cached_tile_kernel(TileKernels.redefined!, T) === first_kernel
+        # A method of another function leaves the kernel what it is, and with
+        # it its designs and launches.
+        @eval TileKernels unrelated() = 1
+        @test IRON.cached_tile_kernel(TileKernels.redefined!, T) === first_kernel
+        # Its own code changed: a new kernel, which has designs of its own.
+        @eval TileKernels function redefined!(y, x, tiles)
+            j = nt.bid(1)
+            nt.store(y, (1, j), BFloat16.(Float32.(nt.load(x, (1, j), tiles)) .* 3.0f0))
+            return nothing
+        end
+        second_kernel = IRON.cached_tile_kernel(TileKernels.redefined!, T)
+        @test second_kernel.id != first_kernel.id
+        @test IRON.kernel_identity(second_kernel) != IRON.kernel_identity(first_kernel)
+        @test IRON.core_plan_key(second_kernel, streams) != IRON.core_plan_key(first_kernel, streams)
+    end
+
     @testset "the arguments of a launch" begin
         # The language is `IRON.NPUTile`'s, and none of it is exported from IRON.
         @test nt.Tile === Tile
@@ -439,6 +472,47 @@ if npu_present()
             small = NPUArray(zeros(BFloat16, 64, N))
             message = kernel_error(() -> @npu design = design nt.layernorm!(small, small))
             @test occursin("was not made for the tile kernel `layernorm!`", message)
+        end
+
+        @testset "a kernel that is redefined" begin
+            X = ints(64, 64)
+            y, x = NPUArray{BFloat16}(undef, 64, 64), NPUArray(X)
+            launch() = quiet(() -> @npu grid = (4,) TileKernels.rescaled!(y, x, nt.Constant((64, 16))))
+            launch()
+            @test Array(y) == BFloat16.(2 .* Float32.(X))
+            @eval TileKernels function rescaled!(y, x, tiles)
+                j = nt.bid(1)
+                nt.store(y, (1, j), BFloat16.(Float32.(nt.load(x, (1, j), tiles)) .* 3.0f0))
+                return nothing
+            end
+            launch()
+            @test Array(y) == BFloat16.(3 .* Float32.(X))
+        end
+
+        @testset "designs while another is built" begin
+            # A build of a design, which takes long, is waited for by the tasks
+            # that ask for that design only.
+            y, x = NPUArray{BFloat16}(undef, 128, 64), NPUArray(zeros(BFloat16, 128, 64))
+            kernels = IRON.TileKernel[IRON.analyzed(IRON.tile_call(nt.layernorm!, (y, x)))]
+            design = IRON.compiled_tile_design(kernels)
+            started, finish = Channel{Nothing}(1), Channel{Nothing}(1)
+            building = Threads.@spawn IRON.once!(IRON.TILE_DESIGNS, :a_design_being_built; keep = Returns(false)) do
+                put!(started, nothing)
+                take!(finish)
+            end
+            take!(started)
+            found = Threads.@spawn IRON.compiled_tile_design(kernels)
+            @test timedwait(() -> istaskdone(found), 30) === :ok
+            put!(finish, nothing)
+            wait(building)
+            @test fetch(found) === design
+            @test !haskey(IRON.TILE_DESIGNS, :a_design_being_built)
+            # `empty_plans!` lets go of the designs and of the launches made on them.
+            @npu nt.layernorm!(y, x)
+            IRON.empty_plans!()
+            @test isempty(IRON.TILE_DESIGNS) && isempty(IRON.MADE_LAUNCHES)
+            @npu nt.layernorm!(y, x)
+            @test IRON.compiled_tile_design(kernels) !== design
         end
 
         @testset "a launch of too many arrays" begin

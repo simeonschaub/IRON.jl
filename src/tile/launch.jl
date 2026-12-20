@@ -110,21 +110,21 @@ end
     CompiledTileDesign
 
 A [`TileDesign`](@ref) that is compiled: `kinds` gives the kind of each of its
-kernels by the kernel's function and argument types.
+kernels by the kernel's `id`.
 """
 struct CompiledTileDesign
     design::TileDesign
     compiled::CompiledProgram
     shims::Dict{String, Int}
-    kinds::Dict{Any, Int}
+    kinds::Dict{UInt, Int}
     sequences::Dict{Any, Any}
     lock::ReentrantLock
 end
 
+# The compiled designs, by the `id`s of their kernels: a table of `once!`.
 const TILE_DESIGNS = Dict{Any, CompiledTileDesign}()
-const TILE_DESIGNS_LOCK = ReentrantLock()
 
-kernel_identity(kernel::TileKernel) = (kernel.f, kernel.argtypes)
+kernel_identity(kernel::TileKernel) = kernel.id
 
 """
     compiled_tile_design(kernels) -> CompiledTileDesign
@@ -134,7 +134,8 @@ that does not fit a core is an error that names what does not fit.
 """
 function compiled_tile_design(kernels::Vector{TileKernel})
     key = Tuple(map(kernel_identity, kernels))
-    return @lock TILE_DESIGNS_LOCK get!(TILE_DESIGNS, key) do
+    # A build takes `aiecc` a while: only the tasks that ask for this design wait for it.
+    return once!(TILE_DESIGNS, key) do
         streams = design_streams(kernels)
         design = TileDesign(CorePlan[core_plan(kernel, streams) for kernel in kernels])
         compiled = try
@@ -150,7 +151,7 @@ function compiled_tile_design(kernels::Vector{TileKernel})
         end
         CompiledTileDesign(
             design, compiled, shim_columns(compiled.checkpoint.design),
-            Dict{Any, Int}(kernel_identity(k) => i for (i, k) in enumerate(kernels)),
+            Dict{UInt, Int}(kernel_identity(k) => i for (i, k) in enumerate(kernels)),
             Dict{Any, Any}(), ReentrantLock(),
         )
     end
@@ -185,11 +186,15 @@ same_mark(mark::Int, a::Integer, ::Vector{NPUArray}) = mark == a
 same_mark(@nospecialize(mark), @nospecialize(a), ::Vector{NPUArray}) = !(a isa Union{NPUArray, Integer}) && mark === a
 
 # A launch that was made, and what it was made for: the design that was asked
-# for, and the kernel, grid and argument marks of each call.
-struct MadeLaunch
-    design::Union{Nothing, CompiledTileDesign}
-    calls::Vector{Tuple{Any, Dims, Vector{Any}}}
-    launch::TileLaunch
+# for, and the function, grid and argument marks of each call. `kernels` are
+# the `id`s of the kernels that the functions were in the world age `world`,
+# the last one the launch was found to be of.
+mutable struct MadeLaunch
+    const design::Union{Nothing, CompiledTileDesign}
+    const calls::Vector{Tuple{Any, Dims, Vector{Any}}}
+    const kernels::Vector{UInt}
+    const launch::TileLaunch
+    @atomic world::UInt
 end
 
 # The launches made, by `launch_hash`.
@@ -236,25 +241,54 @@ function launch_tiles(calls::Vector{TileCall}; design::Union{Nothing, CompiledTi
         any(b -> b === a, arrays) || push!(arrays, a)
     end
     key = launch_hash(calls)
+    world = Base.get_world_counter()
     made = @lock MADE_LAUNCHES_LOCK begin
         known = get(MADE_LAUNCHES, key, nothing)
         index = known === nothing ? nothing : findfirst(m -> is_launch_of(m, calls, arrays, design), known)
         index === nothing ? nothing : known[index]
     end
-    if made === nothing
-        made = MadeLaunch(
-            design, Tuple{Any, Dims, Vector{Any}}[(c.f, c.grid, Any[argument_mark(a, arrays) for a in c.args]) for c in calls],
-            new_launch(calls, arrays, design),
-        )
-        @lock MADE_LAUNCHES_LOCK push!(get!(() -> MadeLaunch[], MADE_LAUNCHES, key), made)
+    if made === nothing || (@atomic made.world) != world
+        # A method was defined since the launch was made, or there is none:
+        # the kernels are analyzed, and a launch stays if they are what they were.
+        kernels = TileKernel[analyzed(call) for call in calls]
+        ids = map(kernel_identity, kernels)
+        if made !== nothing && made.kernels == ids
+            @atomic made.world = world
+        else
+            stale = made
+            made = MadeLaunch(
+                design, Tuple{Any, Dims, Vector{Any}}[(c.f, c.grid, Any[argument_mark(a, arrays) for a in c.args]) for c in calls],
+                ids, new_launch(kernels, calls, arrays, design), world,
+            )
+            @lock MADE_LAUNCHES_LOCK begin
+                known = get!(() -> MadeLaunch[], MADE_LAUNCHES, key)
+                stale === nothing || filter!(m -> m !== stale, known)
+                push!(known, made)
+            end
+        end
     end
     run_launch(made.launch, arrays)
     return nothing
 end
 
-# The launch of `calls`, whose arrays are `arrays`, on `design` or on the
-# design made for their kernels.
-function new_launch(calls::Vector{TileCall}, arrays::Vector{NPUArray}, design::Union{Nothing, CompiledTileDesign})
+# Release the compiled tile designs and the launches made on them: a part of
+# `empty_plans!`, which holds `PLANS_LOCK`.
+function empty_tile_plans!()
+    @lock MADE_LAUNCHES_LOCK empty!(MADE_LAUNCHES)
+    for design in values(TILE_DESIGNS)
+        @lock design.lock empty!(design.sequences)
+        close_design!(design.compiled)
+    end
+    empty!(TILE_DESIGNS)
+    return nothing
+end
+
+# The launch of `calls`, whose kernels are `kernels` and whose arrays are
+# `arrays`, on `design` or on the design made for the kernels.
+function new_launch(
+        kernels::Vector{TileKernel}, calls::Vector{TileCall}, arrays::Vector{NPUArray},
+        design::Union{Nothing, CompiledTileDesign},
+    )
     length(arrays) < TILE_BUFFERS || throw(
         KernelError(
             "this launch has $(length(arrays)) arrays, and a launch has $(TILE_BUFFERS - 1) host buffers besides \
@@ -262,7 +296,6 @@ function new_launch(calls::Vector{TileCall}, arrays::Vector{NPUArray}, design::U
             launches of it"
         )
     )
-    kernels = TileKernel[analyzed(call) for call in calls]
     if design === nothing
         design = compiled_tile_design(unique(kernel_identity, kernels))
     end
