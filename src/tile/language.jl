@@ -148,11 +148,12 @@ end
 @inline load(v::TiledView; index, unsupported...) = load(v, index; unsupported...)
 
 """
-    nt.store(A, index, tile)
-    nt.store(nt.eachtile(A, shape; step), index, tile)
-    nt.store(A; index, tile)
+    nt.store(A, index, tile) -> tile
+    nt.store(nt.eachtile(A, shape; step), index, tile) -> tile
+    nt.store(A; index, tile) -> tile
 
-Store `tile` at tile index `index` of `A`, as [`nt.load`](@ref) reads one. The
+Store `tile` at tile index `index` of `A`, as [`nt.load`](@ref) reads one, and
+return it, as in cuTile.jl. The
 index of a store depends on every axis of the grid that has more than one point,
 so that no two cores write the same elements. The tile has the element type
 of `A`: convert it first (`BFloat16.(tile)`). `index` and `tile` can be
@@ -160,11 +161,13 @@ keywords, as in cuTile.jl.
 """
 @inline function store(a::TileArray, index, tile::Tile; unsupported...)
     check_keywords(values(unsupported))
-    return store_tile(a, tile, Val(size(typeof(tile))), tile_index(index)...)
+    store_tile(a, tile, Val(size(typeof(tile))), tile_index(index)...)
+    return tile
 end
 @inline function store(v::TiledView{A, Shape, Step}, index, tile::Tile; unsupported...) where {A, Shape, Step}
     check_keywords(values(unsupported))
-    return store_tile(v.parent, tile, Val(Step), tile_index(index)...)
+    store_tile(v.parent, tile, Val(Step), tile_index(index)...)
+    return tile
 end
 @inline store(a::TileArray; index, tile, unsupported...) = store(a, index, tile; unsupported...)
 @inline store(v::TiledView; index, tile, unsupported...) = store(v, index, tile; unsupported...)
