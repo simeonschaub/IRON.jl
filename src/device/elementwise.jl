@@ -356,9 +356,9 @@ a result that is zero is a positive zero, where the host keeps the sign of `x`.
 
 The vector unit has none of them as an instruction. Adding 2^23 to a magnitude
 below it leaves an integer, which is the magnitude rounded by the unit's adder;
-the others correct that by one where it went the wrong way, which they see in the
-bits of the difference. They are for 16 lanes, of `Float32` or of `BFloat16`,
-which are rounded as `Float32`.
+the others correct that by one where it went the wrong way, which they see by
+comparing the two. They are for 16 lanes, of `Float32` or of `BFloat16`, which
+are rounded as `Float32`.
 """
 @inline function Base.round(x::Vec{N, Float32}) where {N}
     I = Vec{N, Int32}
@@ -378,8 +378,10 @@ Base.round(x::Vec{N, T}, ::RoundingMode{:ToZero}) where {N, T <: UnitFloat} = tr
 @inline function Base.floor(x::Vec{N, Float32}) where {N}
     I = Vec{N, Int32}
     rounded = round(x)
-    # The bits of a positive float are a positive integer, those of a zero are not.
-    above = vlt(zero(I), vreinterpret(I, rounded - x))
+    # Compared, not subtracted: the unit's adder aligns the smaller operand
+    # without guard bits, and so gives the difference of a power of two and the
+    # float just below it as zero.
+    above = vlt(float_order(x), float_order(rounded))
     return rounded - vreinterpret(Vec{N, Float32}, vselect(above, I(reinterpret(Int32, 1.0f0)), zero(I)))
 end
 @inline Base.ceil(x::Vec{N, Float32}) where {N} = -floor(-x)

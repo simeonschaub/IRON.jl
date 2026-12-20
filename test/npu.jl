@@ -144,6 +144,9 @@ if npu_present()
         c, d = [ordered; spread(49)], [reverse(ordered); spread(49)]
         d[20:30] .= c[20:30]
         quarters = Float32[k / 4 for k in -32:31]
+        # The floats next to a power of two, and the largest halves.
+        edges = Float32[prevfloat.(2.0f0 .^ (0:22)); nextfloat.(2.0f0 .^ (0:22)); 8388607.5f0; 4194303.5f0]
+        edges = [edges; -edges[1:16]]
         small = Float32[rand(rng) * 16 - 8 for _ in 1:64]
 
         @testset "signs and comparisons of Float32 lanes" begin
@@ -160,8 +163,12 @@ if npu_present()
         end
 
         @testset "rounding of Float32 lanes" begin
+            # Exact: `round` adds 2^23 to a magnitude below it, which the adder
+            # aligns to the last place of 2^23, a one, with halves to even; that
+            # is the rounding. What is added and subtracted after it are
+            # integers below 2^24, which lose no bits when aligned.
             fs = ((x, y) -> round(x), (x, y) -> floor(x), (x, y) -> ceil(x), (x, y) -> trunc(x))
-            for x in ([special; spread(48)], quarters)
+            for x in ([special; spread(48)], quarters, edges)
                 got = on_core(fs, 16, x, x)
                 @test agrees(got, fs, x, x)
             end
