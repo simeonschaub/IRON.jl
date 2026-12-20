@@ -169,6 +169,40 @@ module TileKernels
         return nothing
     end
 
+    # A sum that a loop carries, as a broadcast that makes a tile.
+    function summed!(y, x, tiles)
+        j = nt.bid(1)
+        acc = zeros(Float32, tiles)
+        for i in 1:nt.num_tiles(x, 1, tiles)
+            acc = acc .+ Float32.(nt.load(x, (i, j), tiles))
+        end
+        nt.store(y, (1, j), acc)
+        return nothing
+    end
+
+    # One that reads another part of the sum too: its first column, for every column.
+    function summed_with_column!(y, x, tiles)
+        j = nt.bid(1)
+        acc = zeros(Float32, tiles)
+        for i in 1:nt.num_tiles(x, 1, tiles)
+            acc = acc .+ Float32.(nt.load(x, (i, j), tiles)) .+ nt.subtile(acc, (1, 1), (tiles[1], 1))
+        end
+        nt.store(y, (1, j), acc)
+        return nothing
+    end
+
+    # One whose sum of before is used after the new one is made.
+    function summed_and_used!(y, x, tiles)
+        j = nt.bid(1)
+        acc = zeros(Float32, tiles)
+        for i in 1:nt.num_tiles(x, 1, tiles)
+            next = acc .+ Float32.(nt.load(x, (i, j), tiles))
+            nt.store(y, (i, j), acc)
+            acc = next
+        end
+        return nothing
+    end
+
     function log_of_tile!(y, x, tiles)
         nt.store(y, (1, nt.bid(1)), BFloat16.(log.(Float32.(nt.load(x, (1, nt.bid(1)), tiles)))))
         return nothing
@@ -422,6 +456,24 @@ end
         message = kernel_error(() -> plan(TileKernels.carried_and_kept!, Tuple{A(2), A(2), A(2), C}))
         @test occursin("a tile that a loop carries is made before the loop", message)
         @test occursin("It is a copy, because what it is computed from is still used at", message)
+
+        # A broadcast that a loop carries is computed in the tile that is
+        # carried, or copied there if it reads another part of that tile.
+        S = Tuple{A(2), A(2), typeof(nt.Constant((32, 16)))}
+        summed = plan(TileKernels.summed!, S)
+        @test length(summed.aliases) == 1 && !last(only(values(summed.moved)))
+        @test count(T -> eltype(T) === Float32, summed.scratch) == 1
+        copied = plan(TileKernels.summed_with_column!, S)
+        @test isempty(copied.aliases) && last(only(values(copied.moved)))
+        @test count(T -> eltype(T) === Float32, copied.scratch) == 2
+        x = NPUArray{BFloat16}(undef, 64, 64)
+        report = sprint(io -> nt.report(io, TileKernels.summed_with_column!, y, x, nt.Constant((32, 16)); grid = (4,)))
+        @test occursin("is copied, 2048 bytes, to the tile that is kept of it", report)
+        message = kernel_error(() -> plan(TileKernels.summed_and_used!, S))
+        @test occursin("It is the result of a broadcast, a new tile, because what it is computed from is still used at", message)
+        # The sum of `nt.dense_parts!` is such a broadcast.
+        parts = plan(nt.dense_parts!, Tuple{A(2), A(2), A(2), A(2), typeof(nt.plus_residual), Int, typeof(nt.Constant((32, 16, 64, 64)))})
+        @test isempty(parts.kept) && length(parts.aliases) == 1 && !any(last, values(parts.moved))
     end
 
     @testset "numbers of a broadcast, and what has no dot" begin
@@ -595,6 +647,18 @@ if npu_present()
             y, z, w, x = ys[1], ys[2], NPUArray(W), NPUArray(X)
             quiet(() -> @npu grid = (4,) TileKernels.carried!(y, z, w, x, nt.Constant((32, 16, 64))))
             @test Array(y) == Array(z) == BFloat16.(Float32.(W) * Float32.(X))
+            # Sums of the tiles of rows that a loop carries as broadcasts.
+            X = ints(96, 64)
+            x, F = NPUArray(X), Float32.(X)
+            quiet(() -> @npu grid = (4,) TileKernels.summed!(y, x, nt.Constant((32, 16))))
+            @test Array(y) == BFloat16.(F[1:32, :] .+ F[33:64, :] .+ F[65:96, :])
+            quiet(() -> @npu grid = (4,) TileKernels.summed_with_column!(y, x, nt.Constant((32, 16))))
+            want = zeros(Float32, 32, 64)
+            for i in 1:3, j in 1:4
+                columns = (16j - 15):(16j)
+                want[:, columns] .= want[:, columns] .+ F[(32i - 31):(32i), columns] .+ want[:, first(columns)]
+            end
+            @test Array(y) == BFloat16.(want)
         end
 
         @testset "tiles of two element types, and numbers" begin
