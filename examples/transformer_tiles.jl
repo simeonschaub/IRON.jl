@@ -53,7 +53,8 @@ const LAYER_TOKENS = 4
 # The library has this kernel with a residual and a bias, for a cache whose
 # blocks are no larger than their keys and values (`nt.attention_heads!`). This
 # one shows a kernel of one's own made of the library's parts, `nt.cached` and
-# `nt.attend_block!`.
+# `nt.attend_block`, which returns the sums of the softmax as they are after a
+# block: a core computes them where they were.
 function attend_heads!(y, qkv, kv, blocks::Int, tiles)
     d, tn, kb, heads, rows = tiles
     dh = d ÷ heads
@@ -64,7 +65,7 @@ function attend_heads!(y, qkv, kv, blocks::Int, tiles)
     total = zeros(Float32, 1, tn)
     for k in 1:blocks
         keys, values, hidden = nt.cached(nt.load(kv, (1, k), (rows, 1)), h, tiles)
-        nt.attend_block!(weighted, largest, total, queries, keys, values, hidden)
+        weighted, largest, total = nt.attend_block(weighted, largest, total, queries, keys, values, hidden)
     end
     nt.store(y, (h, j), BFloat16.(weighted))
     return nothing
@@ -90,7 +91,7 @@ function attend_text!(y, qkv, kv, masks, blocks::Int, tiles)
         keys, values, _ = nt.cached(nt.load(kv, (1, k), (rows, 1)), h, tiles)
         which = ifelse(k < j, 0, tn) + ifelse(k > j, tn, 0)
         hidden = nt.subtile(seen, (1, which + 1), (kb, tn))
-        nt.attend_block!(weighted, largest, total, queries, keys, values, hidden)
+        weighted, largest, total = nt.attend_block(weighted, largest, total, queries, keys, values, hidden)
     end
     result = BFloat16.(weighted)
     for q in 1:(tn ÷ part)
