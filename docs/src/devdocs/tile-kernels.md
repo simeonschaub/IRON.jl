@@ -240,6 +240,10 @@ The objects of a stream are as large as the largest tile on it
 much smaller tile is loaded as often (`shared_object_bytes`, which weighs a
 load by the loops around it): the smaller tile is then not sent with many
 times its size of padding, and a core copies the larger from several objects.
+The stores of a copy or a fill are `vmove!`s, a `vector.store` marked
+nontemporal: the compiler of a core makes a loop of plain stores a call of
+`memcpy` or `memset`, which was measured to take about twenty times as long
+as the loop.
 A core's stack is what its buffers leave of its memory, but for
 `TILE_CORE_DATA` bytes for the constants of its code.
 

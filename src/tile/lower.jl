@@ -786,7 +786,7 @@ end
     for q in 0:(N - 1)
         object = acquire!(fifo)
         for i in 0:(per - 1)
-            vstore!(vreinterpret(Vec{to, S}, vload(Vec{from, T}, object, i * from + 1)), flat, (q * per + i) * to + 1)
+            vmove!(vreinterpret(Vec{to, S}, vload(Vec{from, T}, object, i * from + 1)), flat, (q * per + i) * to + 1)
         end
         release!(fifo)
     end
@@ -813,7 +813,7 @@ end
     from, to = 64 ÷ sizeof(S), 64 ÷ sizeof(T)
     object = acquire!(fifo)
     for i in 0:(L ÷ from - 1)
-        vstore!(vreinterpret(Vec{to, T}, vload(Vec{from, S}, flat, i * from + 1)), object, i * to + 1)
+        vmove!(vreinterpret(Vec{to, T}, vload(Vec{from, S}, flat, i * from + 1)), object, i * to + 1)
     end
     release!(fifo)
     return nothing

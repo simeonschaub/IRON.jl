@@ -398,6 +398,9 @@ end
         design = IRON.TileDesign([core])
         mlir = generate_mlir(IRON.canonical_program(design))
         @test count("aie.core", mlir) == 32 && occursin("memref.reinterpret_cast", mlir)
+        # The stores of the copy of the weights and of the fill of the sums
+        # are marked, so that the compiler of a core keeps their loops.
+        @test occursin(r"\"vector.store\"\(.*<\{nontemporal = true\}>", mlir) && !occursin("iron.moved_store", mlir)
 
         packed = IRON.tile_kernel(nt.dense_columns!, Tuple{A(2), A(2), A(2), typeof(identity), nt.Biased{typeof(TileKernels.relu)}, typeof(nt.Constant((32, 16, 128)))})
         @test only(IRON.design_streams([packed]).chunks[2:2]) == 32 * 128 + 32

@@ -884,5 +884,5 @@ function generate_mlir(p::Program; canonicalize::Bool = true, ctx::IR.Context = 
     )
     canonicalize && canonicalize!(mod, ctx)
 
-    return replace(string(IR.Operation(mod)), "\"$EXTERNAL_CALL\"" => "\"func.call\"")
+    return replace(string(IR.Operation(mod)), "\"$EXTERNAL_CALL\"" => "\"func.call\"", "\"$MOVED_STORE\"" => "\"vector.store\"")
 end

@@ -125,7 +125,15 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, V, ::typeof(vload),
     )
 end
 
-function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vstore!), ops)
+# The name of the `vector.store` of a `vmove!` in a module, which this context
+# does not know: it is written with its properties, as the store's
+# `nontemporal` has to be for `aiecc` to read it. The module's text names the
+# operation `vector.store`.
+const MOVED_STORE = "iron.moved_store"
+
+# `vmove!` is a store marked nontemporal, which is all that keeps the passes
+# that recognize a copy or a fill from it; a core stores it as any other.
+function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, f::Union{typeof(vstore!), typeof(vmove!)}, ops)
     value = lookup!(kc, block, ops[1])
     tile = lookup!(kc, block, ops[2])
     V, stored = value_type(kc, ops[1]), value_type(kc, ops[2])
@@ -134,7 +142,12 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vstore!
     )
     check_vector_alignment(stored, V, @view ops[3:end])
     indices = subscripts!(kc, block, tile, @view ops[3:end])
-    push!(block, vector.store(value, tile, indices; location = loc(kc.ctx)))
+    if f === vmove!
+        properties = ["nontemporal" => IR.Attribute(true; context = kc.ctx)]
+        push!(block, create_op(MOVED_STORE, loc(kc.ctx); operands = IR.Value[value, tile, indices...], properties))
+    else
+        push!(block, vector.store(value, tile, indices; location = loc(kc.ctx)))
+    end
     return nothing
 end
 
