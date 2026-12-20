@@ -102,7 +102,11 @@ end
 # vectors of 16: one for every reduction, which is carried from vector to
 # vector, and one for the result. A column that ends within a vector has that
 # one reduced after the loop, without the lanes past its end, and the vectors
-# after it are padding.
+# after it are padding. Where the result is a function of what the last
+# reduction is taken over (the exponentials of a softmax), those values are
+# computed once: the loop of that reduction writes them over the column in
+# `acc`, which nothing else reads after this code, and the result is computed
+# from them.
 function looped_stage_column_code!(
         b::RegionIR.Builder, f, ::Type{V}, ::Type{O}, acc, out, j, offset, arguments::Vector{Any}, R::Int,
     ) where {V, O}
@@ -120,22 +124,25 @@ function looped_stage_column_code!(
         return values, row
     end
     shared = Dict{Any, Any}()
+    kept = (has_reductions(f) && keeps_operand(f)) ? RegionIR.operand(f.ir, last(reductions(f)), :x) : nothing
     if has_reductions(f)
         for op in f.ops
             v = RegionIR.result(f.ir, op)
             if is_kind(f, op, k"npu.reduce_cols")
                 x, fn = RegionIR.operand(f.ir, op, :x), reduction_function(f, op)
+                keep = op == last(reductions(f)) && kept !== nothing
+                # The values of vector `i` that are reduced, written over the column if they are kept.
+                function reduced(b, i)
+                    values, row = chunk(b, i, shared)
+                    value = value!(b, f, x, values, stage_argument(b, arguments, offset, row))
+                    keep && store!(b, value, acc, row, j)
+                    return value
+                end
                 neutral = apply!(b, lane_neutral, literal(fn), apply!(b, zero, literal(V)))
-                total = only(
-                    loop!(b, 1:whole, neutral) do inner, i, total
-                        values, row = chunk(inner, i, shared)
-                        (apply!(inner, fn, total, value!(inner, f, x, values, stage_argument(inner, arguments, offset, row))),)
-                    end
-                )
+                total = only(loop!((inner, i, total) -> (apply!(inner, fn, total, reduced(inner, i)),), b, 1:whole, neutral))
                 if rest > 0
-                    values, row = chunk(b, literal(whole + 1), shared)
-                    last = apply!(b, keep_lanes, literal(fn), value!(b, f, x, values, stage_argument(b, arguments, offset, row)), literal(Val(rest)))
-                    total = apply!(b, fn, total, last)
+                    last_lanes = apply!(b, keep_lanes, literal(fn), reduced(b, literal(whole + 1)), literal(Val(rest)))
+                    total = apply!(b, fn, total, last_lanes)
                 end
                 shared[v] = apply!(b, reduce_lanes, literal(fn), total)
             elseif is_column_map(f, op)
@@ -144,7 +151,9 @@ function looped_stage_column_code!(
         end
     end
     loop!(b, 1:(R ÷ 16)) do inner, i
-        values, row = chunk(inner, i, shared)
+        row = first_row(inner, i)
+        values = copy(shared)
+        values[something(kept, product)] = load!(inner, V, acc, row, j)
         value = apply!(inner, convert_elements, literal(O), value!(inner, f, result, values, stage_argument(inner, arguments, offset, row)))
         store!(inner, value, out, row, j)
         nothing
