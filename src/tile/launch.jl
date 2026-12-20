@@ -429,10 +429,11 @@ is_kernel_call(f, args::Tuple) =
     any(a -> a isa Constant, args) || applicable(default_tiles, f, args...) || applicable(default_grid, f, args...)
 
 """
-    IRON.run_program(f, args...)
+    IRON.run_program(f, args...; design = nothing)
 
 Run `f(args...)` as a program: its `@tile` calls are the stages of one launch,
-which runs when `f` returns. What `f` returns is returned.
+which runs when `f` returns, on `design` if one is given (see
+[`nt.design`](@ref)). What `f` returns is returned.
 """
 function run_program(f, args...; design = nothing)
     calls, result = program_stages(f, args...)

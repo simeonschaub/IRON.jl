@@ -77,8 +77,8 @@ function run_tool(cmd::Cmd, log::AbstractString; show::Bool = false)
 end
 
 """
-    aiecc_compile(mlir_file; workdir, xclbin, insts, flags=String[], verbose=false,
-                  checkpoint=nothing) -> (xclbin, insts)
+    aiecc_compile(mlir_file; workdir, xclbin, insts, flags = String[], verbose = false,
+                  checkpoint = nothing) -> (xclbin, insts)
 
 Compile the AIE MLIR in `mlir_file` to an NPU `xclbin` and its NPU instruction
 stream (`insts`, a little-endian `UInt32` blob), returning the two paths.

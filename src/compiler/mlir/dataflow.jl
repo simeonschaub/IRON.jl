@@ -112,8 +112,8 @@ consumer(fifo::ObjectFifo) = Endpoint{fifo.consumer}(fifo, Consume)
 tiletype(::Endpoint{T}) where {T} = T
 
 """
-    Worker(kernel, endpoints; stack_size=1024, tile=nothing)
-    Worker(program, endpoints, args...; manual=true, scratch=(), stack_size=1024, tile=nothing)
+    Worker(kernel, endpoints; stack_size = 1024, tile = nothing)
+    Worker(program, endpoints, args...; manual = true, scratch = (), stack_size = 1024, tile = nothing)
 
 A program for one compute tile, compiled from a Julia function.
 
@@ -339,8 +339,8 @@ function transfer!(rt::Runtime, ep::Endpoint, parts, repeat::Integer, wait::Bool
 end
 
 """
-    fill!([pattern,] rt, endpoint, arg; repeat=1, wait=false) -> transfer
-    fill!(rt, endpoint, [arg => pattern, ...]; repeat=1, wait=false) -> transfer
+    fill!([pattern,] rt, endpoint, arg; repeat = 1, wait = false) -> transfer
+    fill!(rt, endpoint, [arg => pattern, ...]; repeat = 1, wait = false) -> transfer
 
 Start streaming host buffer `arg` (a 1-based index into the sequence arguments)
 into `endpoint`. Without `pattern` the whole buffer is sent in storage order.
@@ -383,8 +383,8 @@ Base.fill!(rt::Runtime, ep::Endpoint, parts::AbstractVector{<:Pair}; repeat::Int
 Base.fill!(rt::Runtime, ep::Endpoint, arg::Integer; kwargs...) = fill!(nothing, rt, ep, arg; kwargs...)
 
 """
-    drain!([pattern,] rt, endpoint, arg; repeat=1, wait=true) -> transfer
-    drain!(rt, endpoint, [arg => pattern, ...]; repeat=1, wait=true) -> transfer
+    drain!([pattern,] rt, endpoint, arg; repeat = 1, wait = true) -> transfer
+    drain!(rt, endpoint, [arg => pattern, ...]; repeat = 1, wait = true) -> transfer
 
 Start streaming `endpoint` out to host buffer `arg` (a 1-based index into the
 sequence arguments). `pattern` selects where the stream is written, as for
@@ -440,7 +440,7 @@ function free!(rt::Runtime, t::Transfer)
 end
 
 """
-    Program(device, runtime, argtypes; name="main")
+    Program(device, runtime, argtypes; name = "main")
 
 A complete design. `argtypes` gives the [`Tile`](@ref) type of each host buffer
 passed to the runtime sequence. Call [`generate_mlir`](@ref) to emit it.
@@ -758,7 +758,7 @@ function emit_runtime_sequence!(ctx::IR.Context, p::Program)
 end
 
 """
-    generate_sequence(program; ctx=IRON.context()) -> String
+    generate_sequence(program; ctx = IRON.context()) -> String
 
 The runtime sequence of `program` alone, as the text of its
 `aie.runtime_sequence` op: the host's DMA program, without compiling a core. This
@@ -773,7 +773,7 @@ function generate_sequence(p::Program; ctx::IR.Context = context())
 end
 
 """
-    generate_mlir(program; canonicalize=true, ctx=IRON.context()) -> String
+    generate_mlir(program; canonicalize = true, ctx = IRON.context()) -> String
 
 Compile `program` -- including its Julia kernels -- to MLIR and return the module
 as text, ready for `aie-opt`/`aiecc`.

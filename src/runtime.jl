@@ -280,8 +280,8 @@ function in_workdir(f)
 end
 
 """
-    compile(program; path=nothing, workdir=nothing, flags=String[], verbose=false,
-            cache=true) -> CompiledProgram
+    compile(program; path = nothing, workdir = nothing, flags = String[], verbose = false,
+            cache = true, checkpoint = false) -> CompiledProgram
 
 Generate `program`'s MLIR, compile it to an NPU xclbin + instruction stream with
 `aiecc`/Peano, and wrap the result. `path`, if given, is where the `.mlir` is
@@ -291,7 +291,9 @@ and what `aiecc` leaves there. Without one it is made in a temporary directory
 that is removed afterwards, unless the build fails with an error that names a log
 in it (see `in_workdir`).
 `peano` overrides the Peano/llvm-aie install used for per-core codegen and linking
-(see [`aiecc_compile`](@ref)).
+(see [`aiecc_compile`](@ref)). With `checkpoint = true` the placed design is kept
+as well, which [`instructions`](@ref) needs to make other runtime sequences for
+this design.
 
 With `cache = true` the compiled design is kept in Julia's on-disk object cache
 (see `CompilerCaching.ObjCache`), keyed on the MLIR, `flags` and the toolchain
@@ -396,7 +398,7 @@ mutable struct Sequence
 end
 
 """
-    instructions(compiled, program; cache=true) -> Sequence
+    instructions(compiled, program; cache = true) -> Sequence
 
 The instructions of `program`'s runtime sequence for the design `compiled`, which
 was compiled with `checkpoint = true` for another program: the two must be the
@@ -625,7 +627,7 @@ function check_arguments(p::Program, arrays)
 end
 
 """
-    run!(compiled, arrays...; sync=true) -> nothing
+    run!(compiled, arrays...; sync = true) -> nothing
 
 Run the design on the NPU and wait for it to finish. `arrays` are the NPU-resident
 [`NPUArray`](@ref)s -- one per runtime sequence argument, in order. Their buffers
@@ -662,7 +664,7 @@ function run!(c::CompiledProgram, arrays::NPUArray...; sync::Bool = true)
 end
 
 """
-    run!(sequence, arrays...; sync=true) -> nothing
+    run!(sequence, arrays...; sync = true) -> nothing
 
 Run the [`Sequence`](@ref) `sequence` on its design, as [`run!`](@ref) runs a
 compiled program: `arrays` are its program's host buffers.
