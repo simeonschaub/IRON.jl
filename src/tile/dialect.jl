@@ -30,6 +30,7 @@ when it is loaded.
 | `nputile.load` | `array`, `index...` | `shape`, `step` | the tile of `shape` whose origin is `(index - 1) * step` |
 | `nputile.store` | `array`, `tile`, `index...` | `step` | |
 | `nputile.tile` | | | a tile of the core's own |
+| `nputile.copy` | `tile` | | a tile of the core's own with the elements of `tile` |
 
 `array` is an argument of the kernel, a [`nt.TileArray`](@ref). The code of a
 core is compiled from these operations and a plan of where each tile is (see
@@ -72,6 +73,12 @@ function register_nputile_dialect!()
     RegionIR.register_kind!(
         :nputile, :tile; results = 1,
         summary = (; removable = true, speculatable = true, repeatable = false, memory = :none),
+    )
+    # A copy reads the elements its operand has where it is made, and is a
+    # tile of its own to the code that follows.
+    RegionIR.register_kind!(
+        :nputile, :copy; operands = [:tile], results = 1,
+        summary = (; removable = true, speculatable = true, repeatable = false, memory = :read),
     )
     RegionIR.register_kind!(
         :nputile, :stage; operands = [Symbol("operands...")], results = -1,
@@ -159,6 +166,8 @@ function convert_calls!(ir::RegionIR.IR)
             )
         elseif f === new_tile
             RegionIR.replace!(ir, op, k"nputile.tile")
+        elseif f === tile_copy
+            RegionIR.replace!(ir, op, k"nputile.copy", args[1])
         end
     end
     return ir
@@ -200,9 +209,13 @@ function tile_problem(ir::RegionIR.IR, op::RegionIR.Op)
     elseif k == k"nputile.tile"
         T = RegionIR.type(ir, RegionIR.result(ir, op))
         (T isa DataType && T <: Tile) || return "a tile of a core has constant sizes; got a $T"
+    elseif k == k"nputile.copy"
+        T = RegionIR.type(ir, RegionIR.result(ir, op))
+        (T isa DataType && T <: Tile) || return "a tile of a core has constant sizes; got a $T"
+        type(RegionIR.operand(ir, op, :tile)) === T || return "a copy of a tile has its type, $T"
     elseif is_call(ir, op)
         f = called(ir, op)
-        f in (block_id, block_count, array_size, load_tile, store_tile, new_tile) &&
+        f in (block_id, block_count, array_size, load_tile, store_tile, new_tile, tile_copy) &&
             return "a call of `$f` that is not an operation of the `nputile` dialect"
     end
     return nothing
@@ -222,4 +235,4 @@ RegionIR.check_clone(::TileKernelLayer, ::TileKernelLayer, dst, src, ops, map) =
 "Whether `k` is a kind of the `nputile` dialect."
 is_tile_kind(k::RegionIR.Kind) =
     k == k"nputile.bid" || k == k"nputile.num_blocks" || k == k"nputile.size" || k == k"nputile.load" ||
-    k == k"nputile.store" || k == k"nputile.tile"
+    k == k"nputile.store" || k == k"nputile.tile" || k == k"nputile.copy"

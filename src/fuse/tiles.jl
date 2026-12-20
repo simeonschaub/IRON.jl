@@ -222,7 +222,7 @@ function fused_columns_parts!(y, W, x, parts::Int, tiles, ::Type{O}, arguments::
     for p in 1:parts
         xs = nt.load(x, (p, j), (Kp, tn))
         for i in 1:nt.num_tiles(y, 1, (tm, tn))
-            muladd(nt.load(W, (i, p), (tm, Kp)), xs, nt.subtile(sums, (1, (i - 1) * tn + 1), (tm, tn)))
+            mul!(nt.subtile(sums, (1, (i - 1) * tn + 1), (tm, tn)), nt.load(W, (i, p), (tm, Kp)), xs, true, true)
         end
     end
     for i in 1:nt.num_tiles(y, 1, (tm, tn))

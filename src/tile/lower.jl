@@ -13,8 +13,11 @@
 # it loads the next tile of that stream; otherwise it is copied to a buffer of
 # the core. A tile the kernel makes and then stores is the object of the output
 # FIFO if nothing else is stored in between; otherwise it is a buffer of the
-# core that the store copies. The core compiler then emits the `nputile`
-# operations from that plan (`emit_tile_op!`), among the Julia code around them.
+# core that the store copies. A copy of a tile (`nputile.copy`, what `muladd`
+# computes its sum in) is the memory of its operand where nothing that shares
+# that memory is used afterwards (`copy_blocker`). The core compiler then emits
+# the `nputile` operations from that plan (`emit_tile_op!`), among the Julia
+# code around them.
 
 # --- views of tiles ---------------------------------------------------------------------
 
@@ -154,7 +157,10 @@ that are not compiled: the host's arithmetic for those values, and what only
 the indices of loads and stores are computed from. `loads`, `tiles` and
 `stores` say where every tile is, `releases` after which operations the object
 of a stream that is used in place is given back, and `scratch` lists the
-buffers of its own that the core needs.
+buffers of its own that the core needs. `tiles` has the new tiles and the
+copies that are tiles of their own; a copy that is the memory of its operand
+is not in it. `kept` says of each copy that is a tile of its own which
+operation uses its operand afterwards.
 """
 struct CorePlan
     key::UInt
@@ -167,6 +173,7 @@ struct CorePlan
     stores::Dict{RegionIR.Op, StorePlan}
     releases::Dict{RegionIR.Op, Vector{Int}}
     scratch::Vector{Type}
+    kept::Dict{RegionIR.Op, RegionIR.Op}
 end
 
 is_tile_type(@nospecialize(T)) = T isa DataType && T <: Tile
@@ -350,6 +357,85 @@ function TileClasses(ir::RegionIR.IR)
     return classes
 end
 
+# Whether `a` and `b` are in different branches of one `core.if`: one of them
+# runs, not both.
+function in_other_branch(ir::RegionIR.IR, layout::CodeLayout, a::RegionIR.Op, b::RegionIR.Op)
+    branch = Dict{RegionIR.Op, RegionIR.Region}()
+    o = a
+    while (parent = layout.parent[o]) !== nothing
+        branch[parent] = layout.region[o]
+        o = parent
+    end
+    o = b
+    while (parent = layout.parent[o]) !== nothing
+        region = get(branch, parent, nothing)
+        region === nothing || return region != layout.region[o] && RegionIR.kind(ir, parent) == k"core.if"
+        o = parent
+    end
+    return false
+end
+
+# The operation that `v` is a result of, or that has the region `v` is an
+# argument of.
+function defined_by(ir::RegionIR.IR, v::RegionIR.Value)
+    d = RegionIR.def(ir, v)
+    return d isa RegionIR.ResultOf ? d.op : RegionIR.owner(ir, d.region)
+end
+
+"""
+    copy_blocker(ir, layout, classes, members, op) -> Union{RegionIR.Op, Nothing}
+
+Why the copy `op` (`nputile.copy`) cannot be the memory of its operand: an
+operation that uses, after the copy, a tile that shares that memory and was
+made before it; or `nothing`, if there is none, and the copy is that memory.
+`members` are the tiles of each class of `classes`.
+
+A use is a read or a write, through a view too: the code after the copy
+changes it, and what is written into its operand afterwards is not to be in
+it. A use in the other branch of a condition around the copy does not follow
+it. A tile that a loop around the copy was started with is used in the next
+iteration, by the copy itself. The results of the loops and branches around
+the copy are made after it, from it or from what follows it.
+"""
+function copy_blocker(
+        ir::RegionIR.IR, layout::CodeLayout, classes::TileClasses,
+        members::Dict{RegionIR.Value, Vector{RegionIR.Value}}, op::RegionIR.Op,
+    )
+    source = RegionIR.operand(ir, op, :tile)
+    position = layout.position
+    around(o) = o == op || inside(layout, op, o)
+    loops = RegionIR.Op[]
+    o = layout.parent[op]
+    while o !== nothing
+        is_loop(ir, o) && push!(loops, o)
+        o = layout.parent[o]
+    end
+    for u in members[class_of!(classes, source)]
+        d = RegionIR.def(ir, u)
+        maker = defined_by(ir, u)
+        # A function's own arguments are no tiles; a tile is made by an operation.
+        maker === nothing && continue
+        if d isa RegionIR.ResultOf
+            (around(maker) || position[maker] > position[op]) && continue
+        else
+            around(maker) || position[maker] < position[op] || continue
+        end
+        users = RegionIR.Op[use.op for use in RegionIR.uses(ir, u)]
+        for user in users
+            position[user] > position[op] && !in_other_branch(ir, layout, user, op) && return user
+        end
+        for loop in loops
+            # Made before the loop, or by it for all of its iterations.
+            before = d isa RegionIR.ResultOf ? !inside(layout, maker, loop) : !(maker == loop || inside(layout, maker, loop))
+            before || continue
+            for user in users
+                (user == op || inside(layout, user, loop)) && return user
+            end
+        end
+    end
+    return nothing
+end
+
 core_plan_key(kernel::TileKernel, streams::CoreStreams) = hash((kernel.id, streams.eltypes, streams.chunks))
 
 """
@@ -397,6 +483,30 @@ function core_plan(kernel::TileKernel, streams::CoreStreams)
     layout = CodeLayout(ir)
     classes = TileClasses(ir)
     class(v) = class_of!(classes, v)
+    # The copies, in the order they are made: one that is the memory of its
+    # operand is one tile with it from then on, for the copies after it too.
+    copies = RegionIR.Op[]
+    values = RegionIR.Value[]
+    RegionIR.walk(ir) do op
+        op in skipped && return
+        RegionIR.kind(ir, op) == k"nputile.copy" && push!(copies, op)
+        append!(values, (v for v in RegionIR.results(ir, op) if is_tile_type(RegionIR.type(ir, v))))
+        for region in RegionIR.regions(ir, op)
+            append!(values, (v for v in RegionIR.arguments(ir, region) if is_tile_type(RegionIR.type(ir, v))))
+        end
+    end
+    kept = Dict{RegionIR.Op, RegionIR.Op}()
+    for op in sort!(copies; by = op -> layout.position[op])
+        members = Dict{RegionIR.Value, Vector{RegionIR.Value}}()
+        foreach(v -> push!(get!(() -> RegionIR.Value[], members, class(v)), v), values)
+        blocker = copy_blocker(ir, layout, classes, members, op)
+        if blocker === nothing
+            merge_classes!(classes, RegionIR.result(ir, op), RegionIR.operand(ir, op, :tile))
+        else
+            kept[op] = blocker
+        end
+    end
+    made(op) = RegionIR.kind(ir, op) == k"nputile.tile" || haskey(kept, op)
     # What every class of tiles has: the loads and new tiles in it, the
     # operations that use it, and the loops that carry it around.
     roots = Dict{RegionIR.Value, Vector{RegionIR.Op}}()
@@ -405,7 +515,7 @@ function core_plan(kernel::TileKernel, streams::CoreStreams)
     RegionIR.walk(ir) do op
         op in skipped && return
         k = RegionIR.kind(ir, op)
-        if k == k"nputile.load" || k == k"nputile.tile"
+        if k == k"nputile.load" || made(op)
             push!(get!(() -> RegionIR.Op[], roots, class(RegionIR.result(ir, op))), op)
         end
         for o in RegionIR.operands(ir, op)
@@ -457,14 +567,18 @@ function core_plan(kernel::TileKernel, streams::CoreStreams)
     out_stores = stream_ops(:store, OUT_STREAM)
     bound = Set{RegionIR.Op}()
     RegionIR.walk(ir) do op
-        RegionIR.kind(ir, op) == k"nputile.tile" || return
+        (!(op in skipped) && made(op)) || return
         T = RegionIR.type(ir, RegionIR.result(ir, op))
         c = class(RegionIR.result(ir, op))
         loops = RegionIR.Op[loop for loop in get(carriers, c, RegionIR.Op[]) if inside(layout, op, loop)]
         isempty(loops) || throw(
             KernelError(
                 "the tile made at $(kernel_line(ir, op)) is kept for the next iteration of the loop at \
-                $(kernel_line(ir, first(loops))): a tile that a loop carries is made before the loop"
+                $(kernel_line(ir, first(loops))): a tile that a loop carries is made before the loop" *
+                    (
+                    haskey(kept, op) ? ". It is a copy, because what it is computed from is still used at \
+                    $(kernel_line(ir, kept[op])): a function without `!`, such as `muladd`, leaves its arguments as they are" : ""
+                )
             )
         )
         region = layout.region[op]
@@ -496,7 +610,7 @@ function core_plan(kernel::TileKernel, streams::CoreStreams)
         object = streams.chunks[OUT_STREAM] * sizeof(streams.eltypes[OUT_STREAM])
         stores[s] = StorePlan(cld(tile_bytes(access_of[s]), object), s in bound)
     end
-    plan = CorePlan(core_plan_key(kernel, streams), kernel, streams, fields, skipped, loads, tiles, stores, releases, scratch)
+    plan = CorePlan(core_plan_key(kernel, streams), kernel, streams, fields, skipped, loads, tiles, stores, releases, scratch, kept)
     @lock CORE_PLANS_LOCK CORE_PLANS[plan.key] = plan
     return plan
 end
@@ -820,6 +934,19 @@ function emit_tile_op!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
         v = RegionIR.result(ir, op)
         number = plan.tiles[op]
         kc.values[v] = number == 0 ? emit_view!(kc, block, RegionIR.type(ir, v), acquire(OUT_STREAM), 0) : em.scratch[number]
+    elseif k == k"nputile.copy"
+        v = RegionIR.result(ir, op)
+        T = RegionIR.type(ir, v)
+        source = lookup!(kc, block, RegionIR.operand(ir, op, :tile))
+        number = get(plan.tiles, op, nothing)
+        if number === nothing
+            # The memory of its operand.
+            kc.values[v] = source
+        else
+            buffer = number == 0 ? emit_view!(kc, block, T, acquire(OUT_STREAM), 0) : em.scratch[number]
+            emit_helper!(kc, block, copyto!, T => buffer, T => source)
+            kc.values[v] = buffer
+        end
     elseif k == k"nputile.store"
         how = plan.stores[op]
         if how.bound

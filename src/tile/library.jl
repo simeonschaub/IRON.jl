@@ -11,7 +11,8 @@ import ..IRON: layernorm
 
 public normalized, Biased, BiasedSums, plus_residual, pack_dense, dense_rows
 public dense_columns!, dense!, dense_parts!, dense_columns_parts!, layernorm!, conv!
-public attention!, attention_heads!, attention_cache, attention_block, remember!, cached, attend_block!, ATTENTION_HIDDEN
+public attention!, attention_heads!, attention_cache, attention_block, remember!, cached, attend_block, attend_block!
+public ATTENTION_HIDDEN
 
 # --- functions of tiles ---------------------------------------------------------------------
 
@@ -243,7 +244,7 @@ function dense_parts!(y, wb, x, r, f::F, parts::Int, tiles) where {F}
         acc = zeros(Float32, tm, tn)
         for p in 1:parts
             w, bias = unpack_dense(load(wb, (1, (p - 1) * (M ÷ tm) + i), (tm * Kp + tm, 1)), Val(tm), Val(Kp))
-            muladd(w, load(x, (p, j), (Kp, tn)), acc)
+            acc = muladd(w, load(x, (p, j), (Kp, tn)), acc)
             acc .= acc .+ Float32.(bias)
         end
         store(y, (i, j), f(acc, residual))
@@ -269,8 +270,10 @@ function dense_columns_parts!(y, wb, x, r, f::F, parts::Int, tiles) where {F}
         xs = load(x, (p, j), (Kp, tn))
         for i in 1:num_tiles(y, 1, (tm, tn))
             w, bias = unpack_dense(load(wb, (1, (p - 1) * (M ÷ tm) + i), (tm * Kp + tm, 1)), Val(tm), Val(Kp))
+            # The sums of this tile of rows are a part of `sums`, which is this
+            # kernel's own: they are added to in place, through a view.
             acc = subtile(sums, (1, (i - 1) * tn + 1), (tm, tn))
-            muladd(w, xs, acc)
+            mul!(acc, w, xs, true, true)
             acc .= acc .+ Float32.(bias)
         end
     end
@@ -367,7 +370,7 @@ each, the values, a column each, and what is added to the scores of each key.
 end
 
 """
-    nt.attend_block!(weighted, largest, total, queries, keys, values, hidden)
+    nt.attend_block(weighted, largest, total, queries, keys, values, hidden) -> (weighted, largest, total)
 
 One block of keys in the online softmax of one head, in a tile kernel.
 `queries` holds a query in each column, `keys` a key in each row and `values`
@@ -376,7 +379,29 @@ scores: an element for each key, or a matrix with a column for each query.
 `largest` and `total`, tiles of one row, are the largest score and the sum of
 the weights of each query so far, and `weighted` the weighted values so far,
 divided by that sum: before the first block, [`nt.ATTENTION_HIDDEN`](@ref),
-zeros and zeros.
+zeros and zeros. The three are returned as they are after the block, as new
+tiles:
+
+    for k in 1:blocks
+        keys, values, hidden = nt.cached(nt.load(kv, (1, k), (rows, 1)), h, tiles)
+        weighted, largest, total = nt.attend_block(weighted, largest, total, queries, keys, values, hidden)
+    end
+
+A core computes them in the memory of the three that are passed where the
+kernel does not use those afterwards, as in this loop.
+"""
+@inline function attend_block(weighted::Tile, largest::Tile, total::Tile, queries::Tile, keys::Tile, values::Tile, hidden::Tile)
+    state = (tile_copy(weighted), tile_copy(largest), tile_copy(total))
+    attend_block!(state..., queries, keys, values, hidden)
+    return state
+end
+
+"""
+    nt.attend_block!(weighted, largest, total, queries, keys, values, hidden)
+
+[`nt.attend_block`](@ref) in place: `weighted`, `largest` and `total` are
+changed to what they are after the block. They may be parts of larger tiles
+([`nt.subtile`](@ref)), as the state of each head in [`nt.attention!`](@ref) is.
 """
 @inline function attend_block!(
         weighted::Tile{Float32, Tuple{DH, TN}}, largest::Tile{Float32, Tuple{1, TN}},
@@ -411,7 +436,7 @@ zeros and zeros.
         vstore!(sum, lanes, 1)
         total[1, j] = lanes[1]
     end
-    muladd(values, weights, weighted)
+    mul!(weighted, values, weights, true, true)
     return nothing
 end
 
@@ -458,6 +483,8 @@ function attention!(y, q, kv, x, bo, last::Int, tiles)
         block = load(kv, (1, k), (2 * d * kb + kb, 1))
         for h in 1:heads
             keys, values, hidden = cached(block, h, tiles)
+            # The state of a head is a part of three tiles that are this
+            # kernel's own, and is changed in place, through views.
             attend_block!(
                 subtile(weighted, (1, (h - 1) * tn + 1), (dh, tn)), subtile(largest, (1, (h - 1) * tn + 1), (1, tn)),
                 subtile(total, (1, (h - 1) * tn + 1), (1, tn)), subtile(by_head, (1, (h - 1) * tn + 1), (dh, tn)),
@@ -497,7 +524,7 @@ function attention_heads!(y, q, kv, x, bo, last::Int, tiles)
     total = zeros(Float32, 1, tn)
     for k in 1:cld(last, kb)
         keys, values, hidden = cached(load(kv, (1, k), (2 * d * kb + kb, 1)), h, tiles)
-        attend_block!(weighted, largest, total, queries, keys, values, hidden)
+        weighted, largest, total = attend_block(weighted, largest, total, queries, keys, values, hidden)
     end
     store(y, (h, j), BFloat16.((weighted .+ Float32.(residual)) .+ Float32.(bias)))
     return nothing

@@ -21,6 +21,7 @@ module NPUTile
 using ..IRON: IRON, IRONMethodTable, @intrinsic, KernelError, kernel_problem, Vec, vload, vstore!, vbroadcast, convert_elements, reduce_lanes, mac_columns!
 import ..IRON: Tile
 using ..IRON: BFloat16
+using LinearAlgebra: LinearAlgebra, mul!
 
 # The name that docstrings and messages have for this module, here and in IRON:
 # a reference such as [`nt.load`](@ref) is resolved by it.

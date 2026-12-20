@@ -63,6 +63,16 @@ end
 @intrinsic new_tile(::Type{R})::R where {R <: Tile}
 
 """
+    tile_copy(tile) -> Tile
+
+A tile of the core's own with the elements of `tile`: what a function without
+`!` computes its result in when it changes what it was given. A core copies
+nothing where `tile` and what shares its memory are not used afterwards: the
+result is then that memory (see `core_plan`).
+"""
+@intrinsic tile_copy(tile::R)::R where {R <: Tile}
+
+"""
     tile_view(T, tile, offset) -> T
 
 The elements of `tile` from element `offset` (0-based, in storage order) on as a
@@ -122,8 +132,8 @@ The tile of `shape` at tile index `index` of `A`: the elements
 each a sum of constant multiples of [`nt.bid`](@ref)s, of the counters of the `for`
 loops around the load, and of numbers that are known when the launch starts.
 
-The tile is the core's until the kernel returns; a kernel may change it.
-`index` and `shape` can be keywords, as in cuTile.jl.
+The tile is the core's until the kernel returns. `index` and `shape` can be
+keywords, as in cuTile.jl.
 """
 @inline function load(a::TileArray{T, N}, index, shape::NTuple{N, Integer}; unsupported...) where {T, N}
     check_keywords(values(unsupported))
@@ -254,7 +264,8 @@ end
 The elements of `tile` from `origin` (a tuple of indices from 1) on as a tile of
 the constant `shape`, without a copy: whole leading dimensions of `tile`, so that
 the part is contiguous, as columns of a matrix are. `origin` may be computed at
-run time.
+run time. The part is a view, as `view` gives one of an array: what is written
+into it is written into `tile`.
 
     nt.subtile(w, (1, k), (64, 16))      # columns k:k+15 of a tile of 64 rows
 """
@@ -280,7 +291,8 @@ end
 
 # reshape(tile, dims...) -> Tile
 #
-# The elements of `tile` as a tile of the constant size `dims`, without a copy.
+# The elements of `tile` as a tile of the constant size `dims`, without a copy:
+# the same memory, as `reshape` of an array is.
 @inline function Base.reshape(t::Tile{T}, dims::Vararg{Int, N}) where {T, N}
     prod(dims) == length(t) ||
         throw(KernelError("a tile of $(size(t)) has $(length(t)) elements, and one of $dims has $(prod(dims))"))
@@ -288,20 +300,38 @@ end
 end
 @inline Base.reshape(t::Tile, dims::Tuple{Vararg{Int}}) = reshape(t, dims...)
 
-# muladd(a::Tile, b::Tile, c::Tile) -> c
+# mul!(c::Tile, a::Tile, b::Tile, true, true) -> c
 #
-# `a * b + c` for tiles that are matrices, computed into `c`, which is returned:
-# the core's multiply-accumulate. `a` and `b` are of `BFloat16`, `M x K` and
-# `K x N`, and `c` is `M x N` of `Float32`, with `M` a multiple of 16.
-@inline function Base.muladd(
-        a::Tile{BFloat16, Tuple{M, K}}, b::Tile{BFloat16, Tuple{K, N}}, c::Tile{Float32, Tuple{M, N}},
+# Add `a * b` to `c`, in place: the core's multiply-accumulate, with the
+# meaning of `LinearAlgebra.mul!(C, A, B, α, β)` for `α` and `β` of `true`.
+# `a` and `b` are matrices of `BFloat16`, `M x K` and `K x N`, and `c` is
+# `M x N` of `Float32`, with `M` a multiple of 16. With three arguments, `c`
+# is set to `a * b`.
+@inline function LinearAlgebra.mul!(
+        c::Tile{Float32, Tuple{M, N}}, a::Tile{BFloat16, Tuple{M, K}}, b::Tile{BFloat16, Tuple{K, N}}, α::Bool, β::Bool,
     ) where {M, K, N}
+    (α && β) || kernel_problem(MUL_PROBLEM)
     mac_columns!(
         tile_view(Tile{BFloat16, Tuple{M, K, 1}}, a, 0), tile_view(Tile{BFloat16, Tuple{K, N, 1}}, b, 0),
         tile_view(Tile{Float32, Tuple{M, N, 1}}, c, 0), Val(M), Val(1),
     )
     return c
 end
+@inline LinearAlgebra.mul!(c::Tile, a::Tile, b::Tile) = mul!(fill!(c, zero(eltype(c))), a, b, true, true)
+@inline LinearAlgebra.mul!(c::Tile, a::Tile, b::Tile, α, β) = kernel_problem(MUL_PROBLEM)
+
+const MUL_PROBLEM = "`mul!(c, a, b)` sets a tile to the product of two, and `mul!(c, a, b, true, true)` adds the \
+    product to it: `a` and `b` are matrices of `BFloat16`, `M x K` and `K x N`, and `c` is one of `Float32`, \
+    `M x N`, with `M` a multiple of 16"
+
+# muladd(a::Tile, b::Tile, c::Tile) -> Tile
+#
+# `a * b + c` for tiles that are matrices, as a new tile: `c` is not changed.
+# The types are those of `mul!`. A core computes the sum in the memory of `c`
+# where the kernel does not use `c` afterwards, as in `acc = muladd(a, b, acc)`.
+@inline Base.muladd(
+    a::Tile{BFloat16, Tuple{M, K}}, b::Tile{BFloat16, Tuple{K, N}}, c::Tile{Float32, Tuple{M, N}},
+) where {M, K, N} = mul!(tile_copy(c), a, b, true, true)
 @inline Base.muladd(a::Tile, b::Tile, c::Tile) = kernel_problem(
     "`muladd` of tiles takes matrices of `BFloat16`, `M x K` and `K x N`, and adds their product to one of \
     `Float32`, `M x N`, with `M` a multiple of 16"
