@@ -247,8 +247,7 @@ function dense_parts!(y, wb, x, r, f::F, parts::Int, tiles) where {F}
         for p in 1:parts
             w, bias = unpack_dense(load(wb, (1, (p - 1) * (M ÷ tm) + i), (tm * Kp + tm, 1)), Val(tm), Val(Kp))
             acc = muladd(w, load(x, (p, j), (Kp, tn)), acc)
-            # In place: a broadcast makes a new tile, which a loop cannot carry.
-            acc .= acc .+ Float32.(bias)
+            acc = acc .+ Float32.(bias)
         end
         store(y, (i, j), f(acc, residual))
     end
