@@ -123,6 +123,61 @@ module TileKernels
         return nothing
     end
 
+    # `muladd` where its last argument is used afterwards, in four ways: read;
+    # written and not read; written through a view that was made before, and
+    # an element of it; and added to again by each iteration of a loop.
+    function kept_copies!(y1, y2, y3, y4, W, x, r, tiles)
+        tm, tn, K = tiles
+        j = nt.bid(1)
+        xs = nt.load(x, (1, j), (K, tn))
+        w = nt.load(W, (1, 1), (tm, K))
+        base = Float32.(nt.load(r, (1, j), (tm, tn)))
+        s = muladd(w, xs, base)
+        nt.store(y1, (1, j), BFloat16.(s .- base))
+        c = zeros(Float32, tm, tn)
+        s = muladd(w, xs, c)
+        fill!(c, 7.0f0)
+        nt.store(y2, (1, j), BFloat16.(s))
+        c = zeros(Float32, tm, tn)
+        part = nt.subtile(c, (1, 2), (tm, 1))
+        s = muladd(w, xs, c)
+        fill!(part, 5.0f0)
+        c[1, 1] = 3.0f0
+        nt.store(y3, (1, j), BFloat16.(s))
+        for i in 1:2
+            s = muladd(w, xs, base)
+            nt.store(y4, (i, j), BFloat16.(s))
+        end
+        return nothing
+    end
+
+    # A sum that a loop carries, started with `mul!`, and a tile that is stored twice.
+    function carried!(y, z, W, x, tiles)
+        tm, tn, K = tiles
+        j = nt.bid(1)
+        acc = Tile{Float32}(undef, tm, tn)
+        mul!(acc, nt.load(W, (1, 1), (tm, K)), nt.load(x, (1, j), (K, tn)))
+        for p in 2:nt.num_tiles(W, 2, (tm, K))
+            acc = muladd(nt.load(W, (1, p), (tm, K)), nt.load(x, (p, j), (K, tn)), acc)
+        end
+        t = nt.store(y, (1, j), BFloat16.(acc))
+        nt.store(z, (1, j), t)
+        return nothing
+    end
+
+    # The tile that a loop starts with is used after the loop.
+    function carried_and_kept!(y, W, x, tiles)
+        tm, tn, K = tiles
+        j = nt.bid(1)
+        start = zeros(Float32, tm, tn)
+        acc = start
+        for p in 1:nt.num_tiles(W, 2, (tm, K))
+            acc = muladd(nt.load(W, (1, p), (tm, K)), nt.load(x, (p, j), (K, tn)), acc)
+        end
+        nt.store(y, (1, j), BFloat16.(acc .+ start))
+        return nothing
+    end
+
     # Kernels that the tests define again: each tile times a number.
     function redefined!(y, x, tiles)
         j = nt.bid(1)
@@ -278,6 +333,28 @@ end
         @test occursin("`muladd` of tiles takes matrices of `BFloat16`", message(TileKernels.muladd_of_floats!))
     end
 
+    @testset "functions without `!` leave their arguments" begin
+        plan(f, T) = (kernel = IRON.tile_kernel(f, T); IRON.core_plan(kernel, IRON.design_streams([kernel])))
+        C = typeof(nt.Constant((32, 16, 64)))
+        # A sum whose last argument is not used afterwards is computed in its
+        # memory: in a loop that carries it too.
+        carried = plan(TileKernels.carried!, Tuple{A(2), A(2), A(2), A(2), C})
+        @test isempty(carried.kept) && count(T -> eltype(T) === Float32, carried.scratch) == 1
+        heads = plan(nt.attention_heads!, Tuple{A(2), A(2), A(2), A(2), A(1), Int, typeof(nt.Constant((128, 16, 16, 4)))})
+        @test isempty(heads.kept)
+        # One that is used afterwards is copied, whatever the use is.
+        kept = plan(TileKernels.kept_copies!, Tuple{A(2), A(2), A(2), A(2), A(2), A(2), A(2), C})
+        @test length(kept.kept) == 4
+        @test count(==(Tile{Float32, Tuple{32, 16}}), kept.scratch) == 7
+        y = NPUArray{BFloat16}(undef, 32, 64)
+        y4, w, x = NPUArray{BFloat16}(undef, 64, 64), NPUArray{BFloat16}(undef, 32, 64), NPUArray{BFloat16}(undef, 64, 64)
+        report = sprint(io -> nt.report(io, TileKernels.kept_copies!, y, y, y, y4, w, x, y, nt.Constant((32, 16, 64)); grid = (4,)))
+        @test count("is a copy, of 2048 bytes", report) == 4 && occursin("is used afterwards at", report)
+        message = kernel_error(() -> plan(TileKernels.carried_and_kept!, Tuple{A(2), A(2), A(2), C}))
+        @test occursin("a tile that a loop carries is made before the loop", message)
+        @test occursin("It is a copy, because what it is computed from is still used at", message)
+    end
+
     @testset "tiles that move as their bits, and numbers" begin
         D(Y, f) = Tuple{Y, A(2), A(2), typeof(nt.normalized), f, typeof(nt.Constant((16, 16, 128)))}
         rounded = IRON.tile_kernel(nt.dense!, D(A(2), nt.Biased{typeof(identity)}))
@@ -420,6 +497,21 @@ if npu_present()
             # Tiles of ones and of a number.
             quiet(() -> @npu grid = (4,) TileKernels.plus_one!(y, x, nt.Constant((64, 16))))
             @test Array(y) == BFloat16.(2 .* (Float32.(X[:, 1:64]) .+ 1))
+        end
+
+        @testset "functions without `!` leave their arguments" begin
+            W, X, R = ints(32, 64), ints(64, 64), ints(32, 64)
+            ys = [NPUArray{BFloat16}(undef, 32, 64) for _ in 1:3]
+            y4, w, x, r = NPUArray{BFloat16}(undef, 64, 64), NPUArray(W), NPUArray(X), NPUArray(R)
+            quiet(() -> @npu grid = (4,) TileKernels.kept_copies!(ys..., y4, w, x, r, nt.Constant((32, 16, 64))))
+            product = Float32.(W) * Float32.(X)
+            @test all(y -> Array(y) == BFloat16.(product), ys)
+            @test Array(y4) == BFloat16.(repeat(product .+ Float32.(R), 2, 1))
+            # A sum of three products that a loop carries, stored twice.
+            W, X = ints(32, 192), ints(192, 64)
+            y, z, w, x = ys[1], ys[2], NPUArray(W), NPUArray(X)
+            quiet(() -> @npu grid = (4,) TileKernels.carried!(y, z, w, x, nt.Constant((32, 16, 64))))
+            @test Array(y) == Array(z) == BFloat16.(Float32.(W) * Float32.(X))
         end
 
         @testset "tiles of two element types, and numbers" begin
