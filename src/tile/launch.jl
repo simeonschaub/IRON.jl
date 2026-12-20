@@ -162,7 +162,6 @@ struct TileLaunch
     sequence::Sequence
     header::NPUArray
     padded::Vector{Any}         # for every host buffer, an array of the padded size or `nothing`
-    dims::Vector{Any}           # the sizes of the arrays the launch was made for
     stores::Vector{Bool}        # whether a stage stores into the buffer
     loads::Vector{Bool}
 end
@@ -362,7 +361,7 @@ function make_launch(design::CompiledTileDesign, kernels, kinds, calls, arrays)
         parts.padded[b] == size(a) ? nothing : fill!(NPUArray{eltype(a)}(undef, parts.padded[b]), zero(eltype(a)))
             for (b, a) in enumerate(arrays)
     ]
-    return TileLaunch(sequence, header, stand_ins, Any[size(a) for a in arrays], collect(parts.stores), collect(parts.loads))
+    return TileLaunch(sequence, header, stand_ins, collect(parts.stores), collect(parts.loads))
 end
 
 # Copy the part that `small` and `large` both have from `src` to `dest`.

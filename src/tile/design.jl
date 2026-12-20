@@ -87,8 +87,6 @@ function TileDesign(plans::Vector{CorePlan})
         )
     )
     stack = TILE_STACK + (CORE_MEMORY - used.total - TILE_STACK - TILE_CORE_DATA) ÷ 64 * 64
-    all(p -> any(a -> a.kind === :store, p.kernel.accesses), plans) ||
-        throw(KernelError("a tile kernel stores at least one tile"))
     return TileDesign(plans, streams, shared, words, pool, stack)
 end
 
