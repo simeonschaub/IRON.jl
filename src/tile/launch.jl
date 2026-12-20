@@ -179,7 +179,7 @@ struct TileLaunch
     floats::Vector{Vector{Int}} # for every `Float32` argument of a stage, in order, the words of the header it is in
     padded::Vector{Any}         # for every host buffer, an array of the padded size or `nothing`
     stores::Vector{Bool}        # whether a stage stores into the buffer
-    loads::Vector{Bool}
+    loads::Vector{Bool}         # whether a stage loads what the buffer holds before the launch
 end
 
 # The values of the integer arguments of `call`, in order.
@@ -323,8 +323,13 @@ function empty_tile_plans!()
 end
 
 # The launch of `stages` on `arrays`, on `design` or on the design made for
-# their kernels.
-function new_launch(stages::Vector{TileStage}, arrays::Vector{NPUArray}, design::Union{Nothing, CompiledTileDesign})
+# their kernels. `whole_stores` says that a stage that stores into an array
+# and does not load from it stores all of it, so that no later stage loads
+# what the array held before the launch.
+function new_launch(
+        stages::Vector{TileStage}, arrays::Vector{NPUArray}, design::Union{Nothing, CompiledTileDesign};
+        whole_stores::Bool = false,
+    )
     length(arrays) < TILE_BUFFERS || throw(
         KernelError(
             "this launch has $(length(arrays)) arrays, and a launch has $(TILE_BUFFERS - 1) host buffers besides \
@@ -338,9 +343,9 @@ function new_launch(stages::Vector{TileStage}, arrays::Vector{NPUArray}, design:
     kinds = stage_kinds(design, stages)
     key = (
         kinds, map(s -> s.grid, stages), map(s -> s.integers, stages), map(size, arrays), map(eltype, arrays),
-        map(s -> s.arrays, stages),
+        map(s -> s.arrays, stages), whole_stores,
     )
-    return @lock design.lock get!(() -> make_launch(design, kinds, stages, arrays), design.sequences, key)
+    return @lock design.lock get!(() -> make_launch(design, kinds, stages, arrays; whole_stores), design.sequences, key)
 end
 
 # The kind that the kernel of each of `stages` is in `design`.
@@ -354,7 +359,7 @@ end
 
 # The program of the launch of `stages` on `design`, and what its host buffers
 # are: see `make_launch`.
-function launch_parts(design::CompiledTileDesign, kinds, stages::Vector{TileStage}, arrays)
+function launch_parts(design::CompiledTileDesign, kinds, stages::Vector{TileStage}, arrays; whole_stores::Bool = false)
     buffers = map(stages) do stage
         Dict{Int, Int}(arg => b for (arg, b) in zip(stage.kernel.arrays, stage.arrays))
     end
@@ -363,7 +368,6 @@ function launch_parts(design::CompiledTileDesign, kinds, stages::Vector{TileStag
     # The size every array needs to hold all tiles whole. A stage sees an
     # array as padded as any stage needs it, so plan until the sizes settle.
     padded = Any[size(a) for a in arrays]
-    stores, loads = falses(length(arrays)), falses(length(arrays))
     # What the loads of each array say it is padded with: one mode for a launch,
     # since the host pads an array once.
     padding = fill(:Undetermined, length(arrays))
@@ -386,9 +390,19 @@ function launch_parts(design::CompiledTileDesign, kinds, stages::Vector{TileStag
             b = of[m.access.arg]
             padded[b] == max.(padded[b], m.padded) || (settled = false)
             padded[b] = max.(padded[b], m.padded)
-            m.access.kind === :store ? (stores[b] = true) : (loads[b] = true)
         end
         settled && break
+    end
+    # What the stages store into, and what they load that the arrays held
+    # before the launch: not what an earlier stage stored all of.
+    stores, loads = falses(length(arrays)), falses(length(arrays))
+    for (planned, of) in zip(plans, buffers)
+        loaded = Set{Int}(of[m.access.arg] for m in planned.mappings if m.access.kind === :load)
+        stored = Set{Int}(of[m.access.arg] for m in planned.mappings if m.access.kind === :store)
+        for b in loaded
+            (whole_stores && stores[b]) || (loads[b] = true)
+        end
+        foreach(b -> stores[b] = true, stored)
     end
     launched = StageLaunch[
         StageLaunch(kind, planned, of, Dict{Int, Int}(arg => 0 for arg in keys(of)))
@@ -406,8 +420,8 @@ function launch_parts(design::CompiledTileDesign, kinds, stages::Vector{TileStag
     return (; program, stages = launched, layout, padded, padding, stores, loads)
 end
 
-function make_launch(design::CompiledTileDesign, kinds, stages::Vector{TileStage}, arrays)
-    parts = launch_parts(design, kinds, stages, arrays)
+function make_launch(design::CompiledTileDesign, kinds, stages::Vector{TileStage}, arrays; whole_stores::Bool = false)
+    parts = launch_parts(design, kinds, stages, arrays; whole_stores)
     d = design.design
     H = d.streams.eltypes[OWN_STREAM]
     sequence = instructions(design.compiled, parts.program)
