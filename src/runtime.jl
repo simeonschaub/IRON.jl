@@ -667,6 +667,12 @@ compiled program: `arrays` are its program's host buffers.
 """
 function run!(s::Sequence, arrays::NPUArray...; sync::Bool = true)
     check_arguments(s.program, arrays)
+    return run_sequence!(s, arrays; sync)
+end
+
+# `run!` of `s` for `arrays` that are known to be those of its program's host
+# buffers: a tuple or a vector of them.
+function run_sequence!(s::Sequence, arrays; sync::Bool = true)
     flush!()
     foreach(check_defined, arrays)
     @lock DEVICE_LOCK begin

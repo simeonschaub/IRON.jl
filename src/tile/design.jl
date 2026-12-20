@@ -23,8 +23,10 @@ const TILE_COLUMNS = 8
 const TILE_ROWS = 4
 
 # The least stack a core of a tile design is given; it gets what its buffers
-# leave of its memory.
+# leave of its memory, but for `TILE_CORE_DATA` bytes, which are left for the
+# constants that the compiled code of a kernel keeps in memory.
 const TILE_STACK = 2048
+const TILE_CORE_DATA = 256
 
 """
     TileDesign
@@ -78,17 +80,17 @@ function TileDesign(plans::Vector{CorePlan})
     )
     shared = any(p -> any(a -> access_slot(a) == SHARED_STREAM, p.kernel.accesses), plans)
     used = core_bytes(streams, pool, words; shared)
-    used.total + TILE_STACK <= CORE_MEMORY || throw(
+    used.total + TILE_STACK + TILE_CORE_DATA <= CORE_MEMORY || throw(
         KernelError(
-            "a core of this tile design needs $(used.total + TILE_STACK) bytes of its $CORE_MEMORY: \
+            "a core of this tile design needs $(used.total + TILE_STACK + TILE_CORE_DATA) bytes of its $CORE_MEMORY: \
             $(used.fifos) for two objects on each of its streams \
             ($(join((string(chunk_bytes(streams, slot)) for slot in 1:3 if shared || slot != SHARED_STREAM), ", ")) bytes an object), \
             $(used.buffers) for the tiles its kernels keep \
             ($(join((string(nameof(p.kernel.f), ": ", sum(sizeof, p.scratch; init = 0)) for p in plans), ", "))), \
-            $(used.header) for a header and $TILE_STACK of stack. Use smaller tiles"
+            $(used.header) for a header, $TILE_STACK of stack and $TILE_CORE_DATA for constants. Use smaller tiles"
         )
     )
-    stack = TILE_STACK + (CORE_MEMORY - used.total - TILE_STACK) ÷ 64 * 64
+    stack = TILE_STACK + (CORE_MEMORY - used.total - TILE_STACK - TILE_CORE_DATA) ÷ 64 * 64
     all(p -> any(a -> a.kind === :store, p.kernel.accesses), plans) ||
         throw(KernelError("a tile kernel stores at least one tile"))
     return TileDesign(plans, streams, shared, words, pool, stack)
@@ -535,6 +537,32 @@ function stream_parts(ctx::StreamContext; round::Union{Nothing, Int} = nothing)
 end
 
 """
+    round_script(design, stage, column, round, eltypes) -> (; ordered, transfers)
+
+The transfers of round `round` (from 0) of a column of `stage`, each a
+stream, its parts and whether the sequence may wait for it as soon as it is
+started. The stream with the most parts is started last, a few parts at a
+time: the sequence can wait for those, since what the cores need on the other
+streams is started. Where a second stream has many parts, the transfers are
+`ordered` instead, as the kernel loads and stores (see `ordered_parts`), and
+the sequence can wait for any of them once it is started.
+"""
+function round_script(design::TileDesign, stage::StageLaunch, column, round::Int, eltypes::Vector{Type})
+    parts = [stream_parts(column.context(slot); round) for slot in 1:3]
+    long = argmax(map(length, parts))
+    if any(slot -> slot != long && length(parts[slot]) > ROUND_PARTS, 1:3)
+        ordered = ordered_parts(column.context, stage, column.share, round)
+        return (; ordered = true, transfers = Any[(slot, some, true) for (slot, some) in ordered])
+    end
+    transfers = Any[(slot, parts[slot], false) for slot in 1:3 if slot != long && !isempty(parts[slot])]
+    bytes = chunk_bytes(design.streams, long) * (long == SHARED_STREAM ? 1 : TILE_ROWS)
+    for some in whole_objects(parts[long], bytes, eltypes)
+        push!(transfers, (long, some, true))
+    end
+    return (; ordered = false, transfers)
+end
+
+"""
     ordered_parts(context, stage, share, round) -> Vector{Pair{Int, Vector}}
 
 The parts that the cores of the column of `share` load and store in round
@@ -686,9 +714,15 @@ function launch_program(design::TileDesign, stages::Vector{StageLaunch}, lengths
     for (index, stage) in enumerate(stages)
         check_grid(stage.plan.grid)
         issued = Transfer[]
+        # The columns whose transfers are made a round at a time: their share,
+        # endpoints, the transfer of their header and the transfers of their
+        # last rounds.
+        by_round = Any[]
         for share in launch_shares(stage.plan.grid)
             c = share.column
-            context(slot) = StreamContext(design, stage, slot, share, lengths, layout.filler)
+            context = let share = share
+                slot -> StreamContext(design, stage, slot, share, lengths, layout.filler)
+            end
             header = TILE_HEADER_BUFFER => AccessPattern(
                 ((index - 1) * TILE_COLUMNS + c - 1) * header_elements(design), [(header_elements(design), 1)],
             )
@@ -696,70 +730,69 @@ function launch_program(design::TileDesign, stages::Vector{StageLaunch}, lengths
             whole = [stream_parts(context(slot)) for slot in 1:3]
             if 1 + sum(length, whole) <= WHOLE_STAGE_PARTS
                 started = Transfer[]
-                push!(started, issue!(descriptors, rt, endpoints[OWN_STREAM], Pair{Int, Any}[header; whole[OWN_STREAM]]))
+                # The results of the column are complete only after its cores
+                # took all that they are sent, so the sequence waits for the
+                # results alone and frees what was sent after them.
+                wait = isempty(whole[OUT_STREAM])
+                push!(started, issue!(descriptors, rt, endpoints[OWN_STREAM], Pair{Int, Any}[header; whole[OWN_STREAM]]; wait))
                 isempty(whole[OUT_STREAM]) || push!(started, issue!(descriptors, rt, endpoints[OUT_STREAM], whole[OUT_STREAM]))
                 if !isempty(whole[SHARED_STREAM])
                     # The same tiles in every round are sent again, not listed again.
                     again = same_rounds(stage, SHARED_STREAM) ? share.rounds : 1
                     for rounds in Iterators.partition(1:again, 256)
-                        push!(started, issue!(descriptors, rt, endpoints[SHARED_STREAM], whole[SHARED_STREAM]; repeat = length(rounds)))
+                        push!(started, issue!(descriptors, rt, endpoints[SHARED_STREAM], whole[SHARED_STREAM]; repeat = length(rounds), wait))
                     end
                 end
-                ready!(descriptors, started)
+                ready!(descriptors, filter(t -> t.wait, started))
                 append!(issued, started)
             else
-                # A round at a time, each complete before the round that is
-                # `QUEUED_ROUNDS` after it starts.
-                rounds = Vector{Transfer}[]
                 head = issue!(descriptors, rt, endpoints[OWN_STREAM], Pair{Int, Any}[header])
-                for t in 0:(share.rounds - 1)
-                    length(rounds) >= QUEUED_ROUNDS && foreach(x -> retire!(descriptors, rt, x), popfirst!(rounds))
-                    started = Transfer[]
-                    parts = [stream_parts(context(slot); round = t) for slot in 1:3]
-                    # The stream with the most parts is started last, a few
-                    # parts at a time: the sequence can wait for those, since
-                    # what the cores need on the other streams is started.
-                    long = argmax(map(length, parts))
-                    if any(slot -> slot != long && length(parts[slot]) > ROUND_PARTS, 1:3)
-                        # Two streams with many parts: the tiles are moved in
-                        # the order the kernel loads and stores them, so the
-                        # sequence can wait for any of them once it is started.
-                        # The oldest are awaited where the next would leave the
-                        # shim tile fewer than two descriptors.
-                        # The header is the first that the cores take.
-                        waiting = Tuple{Transfer, Int}[]
-                        if t == 0
-                            ready!(descriptors, (head,))
-                            push!(waiting, (head, 1))
-                        end
-                        for (slot, some) in ordered_parts(context, stage, share, t)
-                            while !isempty(waiting) && sum(last, waiting) + length(some) > WHOLE_STAGE_PARTS
-                                retire!(descriptors, rt, first(popfirst!(waiting)))
-                            end
-                            piece = issue!(descriptors, rt, endpoints[slot], some)
-                            ready!(descriptors, (piece,))
-                            push!(started, piece)
-                            push!(waiting, (piece, length(some)))
-                        end
-                    else
-                        for slot in 1:3
-                            (slot == long || isempty(parts[slot])) && continue
-                            push!(started, issue!(descriptors, rt, endpoints[slot], parts[slot]))
-                        end
-                        for some in whole_objects(parts[long], chunk_bytes(design.streams, long) * (long == SHARED_STREAM ? 1 : TILE_ROWS), eltypes)
-                            piece = issue!(descriptors, rt, endpoints[long], some)
-                            ready!(descriptors, (piece,))
-                            push!(started, piece)
-                        end
-                    end
-                    t == 0 && push!(started, head)
-                    ready!(descriptors, started)
-                    push!(rounds, started)
-                    append!(issued, started)
-                end
+                push!(by_round, (; share, context, endpoints, head, rounds = Vector{Transfer}[]))
             end
         end
-        foreach(t -> retire!(descriptors, rt, t), issued)
+        # A round at a time, each complete before the round that is
+        # `QUEUED_ROUNDS` after it starts. The columns take turns to start
+        # their transfers, so that none waits for another's.
+        for t in 0:(maximum(column -> column.share.rounds, by_round; init = 0) - 1)
+            active = filter(column -> t < column.share.rounds, by_round)
+            scripts = map(active) do column
+                length(column.rounds) >= QUEUED_ROUNDS && foreach(x -> retire!(descriptors, rt, x), popfirst!(column.rounds))
+                round_script(design, stage, column, t, eltypes)
+            end
+            started = [Transfer[] for _ in active]
+            waiting = [Tuple{Transfer, Int}[] for _ in active]
+            for (column, script, held) in zip(active, scripts, waiting)
+                # The header is the first that the cores take.
+                if script.ordered && t == 0
+                    ready!(descriptors, (column.head,))
+                    push!(held, (column.head, 1))
+                end
+            end
+            for step in 1:maximum(script -> length(script.transfers), scripts; init = 0)
+                for (column, script, begun, held) in zip(active, scripts, started, waiting)
+                    step <= length(script.transfers) || continue
+                    slot, some, wait = script.transfers[step]
+                    # In the order of the kernel, the oldest are awaited where
+                    # the next would leave the shim tile fewer than two descriptors.
+                    while script.ordered && !isempty(held) && sum(last, held) + length(some) > WHOLE_STAGE_PARTS
+                        retire!(descriptors, rt, first(popfirst!(held)))
+                    end
+                    piece = issue!(descriptors, rt, column.endpoints[slot], some)
+                    wait && ready!(descriptors, (piece,))
+                    push!(begun, piece)
+                    script.ordered && push!(held, (piece, length(some)))
+                end
+            end
+            for (column, begun) in zip(active, started)
+                t == 0 && push!(begun, column.head)
+                ready!(descriptors, begun)
+                push!(column.rounds, begun)
+                append!(issued, begun)
+            end
+        end
+        # Those that the sequence waits for first: the others are freed.
+        foreach(t -> retire!(descriptors, rt, t), filter(t -> t.wait, issued))
+        foreach(t -> retire!(descriptors, rt, t), filter(t -> !t.wait, issued))
     end
     argtypes = Type[Tile{T, Tuple{n}} for (T, n) in zip(eltypes, lengths)]
     return Program(npu2, rt, argtypes)

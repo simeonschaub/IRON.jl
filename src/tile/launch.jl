@@ -38,12 +38,40 @@ kernel_argtypes(call::TileCall) = Tuple{map(kernel_argtype, call.args)...}
 
 analyzed(call::TileCall) = cached_tile_kernel(call.f, kernel_argtypes(call))
 
+# What an object of a stream costs a core to take, in the bytes a stream moves
+# in that time, and how many times a loop of a kernel is taken to run.
+const OBJECT_COST = 48
+const LOOP_TURNS = 8
+
+"""
+    shared_object_bytes(sizes, depths) -> Int
+
+The bytes of an object of the stream that the cores of a column share, for
+loads of tiles of `sizes` bytes that are in `depths` loops of their kernels:
+those of the largest tile, or a part of it where that saves a quarter of what
+the stream moves. A smaller tile is sent as a whole object, so next to a much
+larger tile most of what is sent for it is padding; with smaller objects the
+larger tile is several, which a core copies into one tile.
+"""
+function shared_object_bytes(sizes::Vector{Int}, depths::Vector{Int})
+    largest = maximum(sizes)
+    cost(object) = sum(((s, depth),) -> LOOP_TURNS^depth * cld(s, object) * (object + OBJECT_COST), zip(sizes, depths))
+    best = largest
+    for parts in (2, 4, 8, 16)
+        object = largest ÷ parts
+        (largest % parts == 0 && object % 64 == 0 && all(s -> s <= object || s % object == 0, sizes)) || continue
+        cost(object) < cost(best) && (best = object)
+    end
+    return 4 * cost(best) <= 3 * cost(largest) ? best : largest
+end
+
 """
     design_streams(kernels) -> CoreStreams
 
 The streams of a core of a design that runs `kernels`: each carries the
 elements of the tiles that the kernels move on it, in objects as large as the
-largest of those tiles. The stream of results has the narrowest element type
+largest of those tiles, or a part of it on the shared stream (see
+`shared_object_bytes`). The stream of results has the narrowest element type
 that is stored.
 """
 function design_streams(kernels::Vector{TileKernel})
@@ -67,6 +95,8 @@ function design_streams(kernels::Vector{TileKernel})
     for a in accesses
         a.kind === :store && sizeof(a.eltype) == narrowest && (eltypes[OUT_STREAM] = a.eltype; break)
     end
+    shared = filter(a -> access_slot(a) == SHARED_STREAM, accesses)
+    isempty(shared) || (bytes[SHARED_STREAM] = shared_object_bytes(map(tile_bytes, shared), map(a -> length(a.loops), shared)))
     chunks = Int[eltypes[slot] === nothing ? 0 : cld(bytes[slot], sizeof(eltypes[slot])) for slot in 1:3]
     # A stream that no kernel uses still carries objects: the header of a stage
     # arrives on a core's own.
@@ -140,19 +170,91 @@ end
 integer_values(call::TileCall) = Int[Int(a) for a in call.args if a isa Integer]
 array_arguments(call::TileCall) = NPUArray[a for a in call.args if a isa NPUArray]
 
+# What a launch depends on of an argument of a call: an array's place among the
+# arrays of the launch, its element type and its size; an integer; and
+# whatever else is part of the type of the kernel.
+argument_mark(a::NPUArray, arrays::Vector{NPUArray}) = (findfirst(b -> b === a, arrays)::Int, eltype(a), size(a))
+argument_mark(a::Integer, ::Vector{NPUArray}) = Int(a)
+argument_mark(@nospecialize(a), ::Vector{NPUArray}) = a
+
+# Whether `mark` is that of argument `a`: `argument_mark(a, arrays)` without
+# making it.
+same_mark(mark::Tuple{Int, DataType, Dims}, a::NPUArray, arrays::Vector{NPUArray}) =
+    mark[2] === eltype(a) && mark[3] == size(a) && arrays[mark[1]] === a
+same_mark(mark::Int, a::Integer, ::Vector{NPUArray}) = mark == a
+same_mark(@nospecialize(mark), @nospecialize(a), ::Vector{NPUArray}) = !(a isa Union{NPUArray, Integer}) && mark === a
+
+# A launch that was made, and what it was made for: the design that was asked
+# for, and the kernel, grid and argument marks of each call.
+struct MadeLaunch
+    design::Union{Nothing, CompiledTileDesign}
+    calls::Vector{Tuple{Any, Dims, Vector{Any}}}
+    launch::TileLaunch
+end
+
+# The launches made, by `launch_hash`.
+const MADE_LAUNCHES = Dict{UInt, Vector{MadeLaunch}}()
+const MADE_LAUNCHES_LOCK = ReentrantLock()
+
+# A hash of what does not take long to hash of `calls`.
+function launch_hash(calls::Vector{TileCall})
+    h = hash(length(calls))
+    for call in calls
+        h = hash(call.grid, hash(objectid(call.f), h))
+        for a in call.args
+            a isa Integer && (h = hash(Int(a), h))
+        end
+    end
+    return h
+end
+
+function is_launch_of(made::MadeLaunch, calls::Vector{TileCall}, arrays::Vector{NPUArray}, design)
+    made.design === design && length(made.calls) == length(calls) || return false
+    for ((f, grid, marks), call) in zip(made.calls, calls)
+        f === call.f && grid == call.grid && length(marks) == length(call.args) || return false
+        for (mark, a) in zip(marks, call.args)
+            same_mark(mark, a, arrays) || return false
+        end
+    end
+    return true
+end
+
 """
     launch_tiles(calls; design = nothing)
 
 Run `calls` (a vector of [`TileCall`](@ref)) as the stages of one launch, on
 the design made for their kernels or on `design`, which must have them.
+The instruction sequence of a launch is made once for its kernels, grids,
+integers, and sizes and types of arrays.
 """
 function launch_tiles(calls::Vector{TileCall}; design::Union{Nothing, CompiledTileDesign} = nothing)
     isempty(calls) && return nothing
     # The arrays of the launch, each a host buffer.
     arrays = NPUArray[]
-    for call in calls, a in array_arguments(call)
+    for call in calls, a in call.args
+        a isa NPUArray || continue
         any(b -> b === a, arrays) || push!(arrays, a)
     end
+    key = launch_hash(calls)
+    made = @lock MADE_LAUNCHES_LOCK begin
+        known = get(MADE_LAUNCHES, key, nothing)
+        index = known === nothing ? nothing : findfirst(m -> is_launch_of(m, calls, arrays, design), known)
+        index === nothing ? nothing : known[index]
+    end
+    if made === nothing
+        made = MadeLaunch(
+            design, Tuple{Any, Dims, Vector{Any}}[(c.f, c.grid, Any[argument_mark(a, arrays) for a in c.args]) for c in calls],
+            new_launch(calls, arrays, design),
+        )
+        @lock MADE_LAUNCHES_LOCK push!(get!(() -> MadeLaunch[], MADE_LAUNCHES, key), made)
+    end
+    run_launch(made.launch, arrays)
+    return nothing
+end
+
+# The launch of `calls`, whose arrays are `arrays`, on `design` or on the
+# design made for their kernels.
+function new_launch(calls::Vector{TileCall}, arrays::Vector{NPUArray}, design::Union{Nothing, CompiledTileDesign})
     length(arrays) < TILE_BUFFERS || throw(
         KernelError(
             "this launch has $(length(arrays)) arrays, and a launch has $(TILE_BUFFERS - 1) host buffers besides \
@@ -173,9 +275,7 @@ function launch_tiles(calls::Vector{TileCall}; design::Union{Nothing, CompiledTi
         kinds, map(c -> c.grid, calls), map(integer_values, calls), map(size, arrays), map(eltype, arrays),
         map(c -> Int[findfirst(b -> b === a, arrays) for a in array_arguments(c)], calls),
     )
-    launch = @lock design.lock get!(() -> make_launch(design, kernels, kinds, calls, arrays), design.sequences, key)
-    run_launch(launch, arrays)
-    return nothing
+    return @lock design.lock get!(() -> make_launch(design, kernels, kinds, calls, arrays), design.sequences, key)
 end
 
 # The program of the launch of `calls` on `design`, and what its host buffers
@@ -252,7 +352,8 @@ function run_launch(launch::TileLaunch, arrays::Vector{NPUArray})
             passed[b] = stand_in
         end
     end
-    run!(launch.sequence, passed...; sync = false)
+    # The arrays have the sizes and the element types that the sequence was made for.
+    run_sequence!(launch.sequence, passed; sync = false)
     for (b, a) in enumerate(arrays)
         stand_in = launch.padded[b]
         (stand_in === nothing || !launch.stores[b]) && continue
@@ -283,6 +384,16 @@ none is given.
 function default_grid end
 
 """
+    IRON.preferred_kernel(kernel, args...; tiles = nothing) -> kernel
+
+The library kernel that `@npu` and `@tile` launch for `kernel` with `args`
+where no grid is given: `kernel`, or one that computes the same on another
+grid and is faster for these arguments. `tiles` are the tiles that the call
+gives, if any.
+"""
+preferred_kernel(f, args...; tiles = nothing) = f
+
+"""
     IRON.tile_call(f, args; grid = nothing, tiles = nothing) -> TileCall
 
 The call of the tile kernel `f` that `@npu` and `@tile` make: with `tiles`,
@@ -290,6 +401,7 @@ or the tiles a library kernel takes by default, appended to `args` as an
 [`IRON.Constant`](@ref), on `grid` or the grid a library kernel has by default.
 """
 function tile_call(f, args::Tuple; grid = nothing, tiles = nothing)
+    grid === nothing && (f = preferred_kernel(f, args...; tiles))
     if tiles === nothing && applicable(default_tiles, f, args...)
         tiles = default_tiles(f, args...)
     end

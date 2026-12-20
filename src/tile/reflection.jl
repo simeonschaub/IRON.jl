@@ -95,7 +95,8 @@ function tile_report(io::IO, call::TileCall; program::Bool = false)
         end
         slot == SHARED_STREAM && print(io, "; sent once to each column of cores")
         object = streams.chunks[slot] * sizeof(streams.eltypes[slot])
-        padding = object - tile_bytes(a)
+        padding = mod(-tile_bytes(a), object)
+        tile_bytes(a) > object && print(io, "; in ", tile_bytes(a) ÷ object, " objects of ", object, " bytes")
         padding > 0 && print(io, "; ", padding, " bytes of padding to an object of ", object)
         println(io)
     end
@@ -192,8 +193,8 @@ function tile_candidates(f, args...; grid = nothing, candidates = nothing)
             pool = core_pool([core])
             shared = any(a -> access_slot(a) == SHARED_STREAM, kernel.accesses)
             memory = core_bytes(streams, pool, HEADER_FIXED + length(core.fields); shared).total
-            fits = memory + TILE_STACK <= CORE_MEMORY
-            problem = fits ? nothing : "a core needs $(memory + TILE_STACK) bytes of its $CORE_MEMORY"
+            fits = memory + TILE_STACK + TILE_CORE_DATA <= CORE_MEMORY
+            problem = fits ? nothing : "a core needs $(memory + TILE_STACK + TILE_CORE_DATA) bytes of its $CORE_MEMORY"
             plan_launch(
                 kernel; sizes = map(size, array_arguments(call)), call.grid, integers = integer_values(call),
                 reach = grid_reach(call.grid),

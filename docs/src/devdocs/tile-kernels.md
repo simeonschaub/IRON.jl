@@ -117,8 +117,15 @@ transfer, each an `AccessPattern` on a host buffer: a loop around a single
 access becomes a dimension of the pattern where a shim DMA can walk it
 (`access_parts`), the four cores of a column another one. Where a stage of a
 column has few parts, each stream is one transfer; otherwise the sequence goes
-a round at a time, with the stream of the most parts in pieces. `Descriptors`
-keeps the count of buffer descriptors of the shim tiles.
+a round at a time, with the stream of the most parts in pieces
+(`round_script`). The columns take turns to start the transfers of a round, so
+that the cores of all columns compute at the same time. `Descriptors` keeps
+the count of buffer descriptors of the shim tiles.
+
+Where each stream of a column is one transfer, the sequence waits for the
+transfer of the results only: the cores have taken all that they were sent
+when their results are complete, so what was sent is freed after it, without
+a token of its own.
 
 Where a round has many parts on two streams, the sequence cannot start one
 stream whole and wait for pieces of the other. The transfers are then made in
@@ -139,12 +146,23 @@ The header buffer, the last host buffer, holds for every stage, column and
 core the kind, the rounds, the first grid point and the step, and the fields
 (`header_words`), and after them the zeros that pad tiles to objects.
 
+The objects of a stream are as large as the largest tile on it
+(`design_streams`). On the shared stream they are a part of that tile where a
+much smaller tile is loaded as often (`shared_object_bytes`, which weighs a
+load by the loops around it): the smaller tile is then not sent with many
+times its size of padding, and a core copies the larger from several objects.
+A core's stack is what its buffers leave of its memory, but for
+`TILE_CORE_DATA` bytes for the constants of its code.
+
 `launch_tiles` keeps the compiled design of a set of kernels
 (`compiled_tile_design`) and the sequence of a launch by its sizes, grid and
-integer arguments. [`IRON.tile_design`](@ref) collects the stages of several
+integer arguments. A launch that was made before is found by its kernels,
+grids, integers and the sizes of its arrays (`MADE_LAUNCHES`), without
+analyzing its kernels again, and runs with `run_sequence!`, which does not
+check the arrays against the program a second time. [`IRON.tile_design`](@ref) collects the stages of several
 programs, as a launch does, and compiles one design for their kernels.
 
 A kernel is compiled for its tile shapes, and the code of all kernels of a
 design has to fit the 16 KiB of a core: `examples/transformer_tiles.jl` has
-five kernels for a token and five for 16 tokens of a text, which fit as two
-designs and not as one.
+five kernels for a token and five for a text, which fit as two designs and
+not as one.
