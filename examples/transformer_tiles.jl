@@ -1,5 +1,7 @@
 # The character-level GPT of `transformer.jl` with tile kernels: a token is
-# three launches, where the functions under `@fuse` take five.
+# three launches, where the functions under `@fuse` take five. The network is
+# checked against the one that was trained, in `Float32` on the CPU, and timed
+# against it.
 #
 # A block of the network is five stages, each a tile kernel on a grid:
 #
@@ -29,9 +31,10 @@
 #
 #     IRON_RUN=1 julia --project=examples -t 6 examples/transformer_tiles.jl
 
-include("transformer.jl")
+include("transformer_common.jl")
 
 import IRON.NPUTile as nt
+using BFloat16s: BFloat16
 
 # The tokens whose attention a core computes at a time in a text, the keys of a
 # block of a cache, and the tokens of a tile of a dense layer of a text.
@@ -46,6 +49,11 @@ const LAYER_TOKENS = 4
 # scores of their keys with the queries, the first `d` rows of `qkv`. A token
 # sees the keys that the cache has stored. `tiles` is `(d, tn, kb, heads, rows)`,
 # with `rows` those of the cache.
+#
+# The library has this kernel with a residual and a bias, for a cache whose
+# blocks are no larger than their keys and values (`nt.attention_heads!`). This
+# one shows a kernel of one's own made of the library's parts, `nt.cached` and
+# `nt.attend_block!`.
 function attend_heads!(y, qkv, kv, blocks::Int, tiles)
     d, tn, kb, heads, rows = tiles
     dh = d ÷ heads
@@ -267,15 +275,6 @@ function forward!(net::TileNetwork, bucket, mask, n, first)
     return bucket.logits
 end
 
-function embed!(net::TileNetwork, x, tokens, first)
-    return on_host(x; read = false) do data
-        fill!(data, zero(eltype(data)))
-        for (j, token) in enumerate(tokens), i in axes(data, 1)
-            data[i, j] = net.embeddings.tok[i, token] + net.embeddings.pos[i, first + j - 1]
-        end
-    end
-end
-
 function prefill!(net::TileNetwork, tokens::AbstractVector{<:Integer})
     n = length(tokens)
     1 <= n <= GPT.context || error("$n tokens, expected 1 to $(GPT.context)")
@@ -315,7 +314,6 @@ if abspath(PROGRAM_FILE) == @__FILE__
     data = load_text()
     (; parameters, vocabulary) = trained_gpt(; data)
     get(ENV, "IRON_RUN", "0") == "1" || exit()
-    host = Network(parameters, Array, Float32, rounded)
     tiles = TileNetwork(parameters)
     get(ENV, "IRON_REPORT", "0") == "1" && report(tiles)
     text = data.held_out[1:GPT.context]
@@ -327,19 +325,14 @@ if abspath(PROGRAM_FILE) == @__FILE__
         compare("tile kernels, by token, against Float32:", by_token, reference)
     end
     println("16 texts of 128 tokens of the held-out text:")
-    evaluate("CPU as the NPU rounds:", host, parameters, data.held_out)
     evaluate("tile kernels:", tiles, parameters, data.held_out)
     println("Texts continued by 96 characters, each the most likely one:")
-    agreement("CPU as the NPU rounds:", host, parameters, vocabulary, data.held_out)
     agreement("tile kernels:", tiles, parameters, vocabulary, data.held_out)
     println("Time, tile kernels:")
     time_prefill(parameters, text, tiles)
     for (from, to) in ((2, 16), (17, 64), (65, 128))
         time_decode(parameters, text, tiles, from, to)
     end
-    println("Time, `@fuse`:")
-    fused = Network(parameters, NPUArray, BFloat16, BFloat16)
-    time_decode(parameters, text, fused, 17, 64)
     println("Float32 on the CPU: ", repr(generate(parameters, vocabulary, PROMPT, 96)))
     println("tile kernels:       ", repr(continued(tiles, vocabulary, PROMPT, 96)))
 end

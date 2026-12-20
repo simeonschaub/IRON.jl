@@ -333,6 +333,10 @@ the 16 KiB of a core, so a token and a text have a design each
 | 64 tokens | 1.92 ms | 0.70 ms |
 | 128 tokens | 3.13 ms | 0.90 ms |
 
+The rows of `@fuse` are those that `examples/transformer.jl` prints; the two
+examples share the trained network, the checks and the timing
+(`examples/transformer_common.jl`).
+
 Over the 16 held-out texts the logits are within 0.113 of the `Float32`
 network's, the most likely character is the same for 99.5 % of the tokens
 and the loss is 1.6422 nats per character, as in `Float32`.
