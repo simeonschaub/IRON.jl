@@ -589,7 +589,8 @@ if npu_present()
         @testset "what a kernel compiles to" begin
             y, x = NPUArray{BFloat16}(undef, 128, 64), NPUArray(zeros(BFloat16, 128, 64))
             report = sprint(io -> nt.report(io, nt.layernorm!, y, x; program = true))
-            @test occursin("load  arg2", report) && occursin("store arg1", report) && occursin("depends on nt.bid(1)", report)
+            # The arrays have the names of the kernel's arguments.
+            @test occursin("load  x ", report) && occursin("store y ", report) && occursin("depends on nt.bid(1)", report)
             @test occursin(r"program memory: \d+ of 16384 bytes", report)
             # The macros take the call as `@npu` does, with or without it, and print.
             @test sprint(io -> IRON.@device_code_tiles io = io program = true @npu nt.layernorm!(y, x)) == report

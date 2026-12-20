@@ -86,11 +86,11 @@ IRON.@device_code_tiles grid = (64,) dense_columns!(y, W, x, b, nt.Constant((32,
 
 ```text
 tile kernel `dense_columns!` on the grid (64,):
-  load  arg3      tile 128x16 at (1, nt.bid(1)); depends on nt.bid(1)
+  load  x         tile 128x16 at (1, nt.bid(1)); depends on nt.bid(1)
       at kernel.jl:10; on the stream of its own grid points, used where it arrives
-  load  arg2      tile 32x128 at (t1 + 1, 1); depends on no grid axis; shared along axis 1; 16 tiles along loop 1
+  load  W         tile 32x128 at (t1 + 1, 1); depends on no grid axis; shared along axis 1; 16 tiles along loop 1
       at kernel.jl:12; on the stream shared by the cores of a column, copied to a buffer of the core; sent once to each column of cores; in 16 objects of 512 bytes
-  load  arg4      tile 32 at (t1 + 1); depends on no grid axis; shared along axis 1; 16 tiles along loop 1
+  load  b         tile 32 at (t1 + 1); depends on no grid axis; shared along axis 1; 16 tiles along loop 1
       at kernel.jl:14; on the stream shared by the cores of a column, used where it arrives; sent once to each column of cores; 448 bytes of padding to an object of 512
   ...
   a core: 21568 of 65536 bytes of memory (...) and 43712 of stack
