@@ -144,6 +144,7 @@ include("tile/lower.jl")
 include("tile/design.jl")
 include("tile/launch.jl")
 include("tile/reflection.jl")
+include("fuse/tiles.jl")
 # The library kernels are part of `NPUTile`, and use what the files above define.
 Base.include(NPUTile, joinpath(@__DIR__, "tile", "library.jl"))
 

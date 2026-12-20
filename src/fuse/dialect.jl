@@ -128,6 +128,20 @@ end
 function check_launch_body(ir::RegionIR.IR, op::RegionIR.Op)
     body = RegionIR.region(ir, op, :body)
     stages = RegionIR.Op[x for x in RegionIR.ops(ir, body) if !RegionIR.isterminator(RegionIR.kind(ir, x))]
+    # Calls of tile kernels are checked as those. What the host packs for
+    # them before the launch is none of what the launch stores.
+    if !isempty(stages) && all(x -> RegionIR.kind(ir, x) in (k"nputile.stage", k"npu.conv_weights"), stages)
+        stored = Set{Any}()
+        for x in stages
+            if RegionIR.kind(ir, x) == k"npu.conv_weights"
+                any(in(stored), RegionIR.operands(ir, x)) &&
+                    return ["the weights of a convolution are packed before its launch, from what no stage of it stores"]
+            else
+                union!(stored, RegionIR.results(ir, x))
+            end
+        end
+        return String[]
+    end
     (!isempty(stages) && all(x -> RegionIR.kind(ir, x) == k"npu.stage", stages)) ||
         return ["a launch is made of stages"]
     allequal(RegionIR.attributes(ir, x).producer for x in stages) ||
@@ -168,6 +182,7 @@ of the IR (see `launch.jl`):
 | `npu.matmul` | `a`, `b`, `more...` | `size`: `(M, K, N)`, then `K` of each added term | the product, with the products of the pairs in `more` added, of the accumulation type |
 | `npu.conv` | `x`, `w` | `size`: those of `x` and `w`, and `flipped` | the convolution, of `Float32` |
 | `npu.argument` | `x` | `index` | `x` as input `index` of the function of its stage |
+| `npu.conv_weights` | `w`, `arguments...` | `kernel`, `flipped` | the kernels `w` and the arguments of the function of a convolution as the host packs them for the cores of `kernel`, a matrix of `BFloat16` |
 | `npu.store` | `value`, `dest` | | the array `dest` once it holds `value` |
 | `npu.stage` | `inputs...` | `producer`, `fused` | what its body stores: a product or convolution, a function of it, and the store |
 | `npu.launch` | | | the arrays its stages store that are read after it |
@@ -195,6 +210,10 @@ function register_npu_dialect!()
     )
     RegionIR.register_kind!(:npu, :conv; operands = [:x, :w], results = 1, attributes = [:size => Tuple], summary = PURE)
     RegionIR.register_kind!(:npu, :argument; operands = [:x], results = 1, attributes = [:index => Int], summary = PURE)
+    RegionIR.register_kind!(
+        :npu, :conv_weights; operands = [:w, Symbol("arguments...")], results = 1,
+        attributes = [:kernel => Any, :flipped => Bool], summary = PURE,
+    )
     # It writes, which is the default of a kind.
     RegionIR.register_kind!(:npu, :store; operands = [:value, :dest], results = 1)
     RegionIR.register_kind!(
@@ -239,6 +258,9 @@ function type_problem(ir::RegionIR.IR, op::RegionIR.Op)
             return "a convolution of two $(Arr{BFloat16, 4}) is an $(Arr{Float32, 4})"
     elseif k == k"npu.argument"
         operand(:x) === result() || return "an argument of a function is the $(operand(:x)) it is given as"
+    elseif k == k"npu.conv_weights"
+        (operand(:w) === Arr{BFloat16, 4} && result() === Arr{BFloat16, 2}) ||
+            return "the kernels of a convolution, an $(Arr{BFloat16, 4}), are packed into an $(Arr{BFloat16, 2})"
     elseif k == k"npu.store"
         (operand(:value) === operand(:dest) === result()) ||
             return "a $(operand(:value)) is not stored into a $(operand(:dest))"

@@ -39,6 +39,18 @@ A kernel's IR is Julia code with these operations in it:
 | `nputile.store` | `array`, `tile`, `index...` | `step` | |
 | `nputile.tile` | | | a new tile of the core's, of the result's type |
 
+and a launch of `@fuse` has one more, for a stage that a tile kernel runs
+(see `src/fuse/tiles.jl`):
+
+| kind | operands | attributes | result |
+|:--|:--|:--|:--|
+| `nputile.stage` | the arguments of the kernel that a launch gives it, then the extents of the grid | `kernel`, `template`, `arguments`, `axes`, `stores` | the arrays it stores, as they are after it |
+
+`kernel` is the `id` of an analyzed kernel (`kernel_of`). A stage may also be
+unresolved: `kernel` is `nothing`, `template` the function to make the kernel
+from, and tile sizes may follow the extents of the grid. The verifier takes
+that form; nothing makes or resolves it yet.
+
 Everything else that a kernel does with tiles (`muladd`, broadcasts,
 reductions, `nt.subtile`) is Julia code in `language.jl` that is inlined, down to
 the vector intrinsics of the core compiler. A tile is a [`Tile`](@ref): the
@@ -143,15 +155,19 @@ gives the descriptors of a transfer back only once the transfers started
 before it on the same channel were awaited too, so the header, the first
 transfer on the stream of the cores' own, is awaited first.
 
-The stream of results carries the narrowest element type that a kernel of the
-design stores. A tile of a wider type (the `Float32` logits of a network whose
-other results are `BFloat16`) is sent as its bits, in one object (the method
-of `send!` for a tile of another type than the object), and its transfer reads
-the object in the array's elements.
+A stream carries the narrowest element type of the tiles on it: of those that
+are stored for the stream of results, and of those that are loaded for the
+others. A tile of a wider type (the `Float32` logits of a network whose other
+results are `BFloat16`) is sent as its bits, in one object (the method of
+`send!` for a tile of another type than the object), and one that is loaded
+is copied from its objects the same way (`receive!`), a vector of 64 bytes at
+a time; the transfers read and write the objects in the array's elements.
 
 The header buffer, the last host buffer, holds for every stage, column and
 core the kind, the rounds, the first grid point and the step, and the fields
-(`header_words`), and after them the zeros that pad tiles to objects.
+(`header_words`), and after them the zeros that pad tiles to objects. A
+`Float32` argument of a kernel is a field that the host writes each time the
+launch runs (`run_launch`).
 
 The objects of a stream are as large as the largest tile on it
 (`design_streams`). On the shared stream they are a part of that tile where a

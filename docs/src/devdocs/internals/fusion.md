@@ -43,6 +43,15 @@ Filter = Main.internal
 Pages = Main.sources("fuse/launch.jl")
 ```
 
+## Stages on tile kernels
+
+```@autodocs
+Modules = [IRON]
+Public = false
+Filter = Main.internal
+Pages = Main.sources("fuse/tiles.jl")
+```
+
 ## Code of fused functions
 
 ```@autodocs

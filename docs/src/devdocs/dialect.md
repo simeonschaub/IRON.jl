@@ -139,6 +139,7 @@ lanes at a time after everything else is computed 16 lanes at a time
 | `npu.matmul` | `a`, `b`, `more...` | `size`: `(M, K, N)`, then `K` of each added term | the product, plus those of the pairs in `more`, of the accumulation type |
 | `npu.conv` | `x`, `w` | `size`: `(size(x), size(w), flipped)` | the convolution, `Arr{Float32,4}` |
 | `npu.argument` | `x` | `index::Int` | `x`, as input `index` of the function of its stage |
+| `npu.conv_weights` | `w`, `arguments...` | `kernel`, `flipped::Bool` | the kernels and the arguments of the function of a convolution as the host packs them for the cores of `kernel`, before the launch of the tile kernel that reads them |
 | `npu.store` | `value`, `dest` | | the array `dest` once it holds `value` |
 | `npu.stage` | `inputs...` | `producer::Symbol`, `fused` | the array its body stores |
 | `npu.launch` | | | the arrays its stages store that are read after it |

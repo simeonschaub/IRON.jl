@@ -1057,6 +1057,61 @@ if npu_present()
             @test shared_forms() == 0
         end
 
+        @testset "stages on tile kernels" begin
+            IRON.empty_plans!()
+            noise(dims...) = BFloat16.(randn(rng, Float32, dims...) ./ 4)
+            # What `f` of the arrays gives on the designs of `src/linalg` and
+            # `src/nn`, what it gives on tile kernels, and the launches of
+            # those: the cores run the same code on the same numbers.
+            function both(f, arrays...)
+                given = map(a -> a isa AbstractArray ? NPUArray(a) : a, arrays)
+                old = quiet(() -> Array(f(given...)))
+                IRON.empty_plans!()
+                new = quiet(() -> on_tile_kernels(() -> Array(f(given...))))
+                launches = collect(Iterators.flatten(values(IRON.SCHEDULES)))
+                IRON.empty_plans!()
+                return old, new, [l.tiles === nothing ? nothing : [s.kernel.f for s in l.tiles.stages] for l in launches]
+            end
+            dense(W, x, b) = @fuse BFloat16.(relu.(W * x .+ b))
+            # Whole tiles, rows and columns that are padded, weights in parts.
+            for (M, K, N, template) in [(512, 128, 64, IRON.fused_columns!), (100, 100, 100, IRON.fused_columns!), (64, 787, 40, IRON.fused_columns_parts!)]
+                old, new, launches = both(dense, noise(M, K), noise(K, N), noise(M))
+                @test old == new && launches == [[template]]
+            end
+            # A number is given when a launch runs: one launch for all of them.
+            scaled(W, x, b, s) = @fuse BFloat16.((W * x .+ b) .* s)
+            W, x, b = noise(96, 128), noise(128, 64), noise(96)
+            for s in (0.37f0, BFloat16(-1.5))
+                old, new, launches = both(scaled, W, x, b, s)
+                @test old == new && launches == [[IRON.fused_columns!]]
+            end
+            # Functions of columns: in the tile of the product, and of longer
+            # columns in a pass of their own.
+            soft(W, x, b) = @fuse softmax(W * x .+ b; dims = 1)
+            for (M, templates) in [(64, [IRON.fused_columns!]), (200, [IRON.fused_columns!, IRON.fused_column_pass!])]
+                old, new, launches = both(soft, noise(M, 128), noise(128, 64), noise(M))
+                @test old == new && launches == [templates]
+            end
+            # The layers of a network in one launch.
+            mlp(x, W1, b1, W2, b2, W3, b3) = @fuse begin
+                h1 = BFloat16.(relu.(W1 * x .+ b1))
+                h2 = BFloat16.(relu.(W2 * h1 .+ b2))
+                softmax(W3 * h2 .+ b3; dims = 1)
+            end
+            old, new, launches = both(mlp, noise(128, 256), noise(512, 128), noise(512), noise(128, 512), noise(128), noise(10, 128), noise(10))
+            @test old == new && launches == [[IRON.fused_columns!, IRON.fused_columns_parts!, IRON.fused_columns!]]
+            # Convolutions with their functions and pooling, whose weights the
+            # host packs before the launch.
+            lenet(x, w1, b1, w2, b2) = @fuse begin
+                h = BFloat16.(maxpool(relu.(conv(x, w1) .+ b1), (2, 2)))
+                BFloat16.(maxpool(relu.(conv(h, w2) .+ b2), (2, 2)))
+            end
+            for N in (3, 64)
+                old, new, launches = both(lenet, noise(28, 28, 1, N), noise(5, 5, 1, 6), noise(1, 1, 6), noise(5, 5, 6, 16), noise(1, 1, 16))
+                @test old == new && launches == [[IRON.fused_conv!, IRON.fused_conv!]]
+            end
+        end
+
         @testset "parts of an array on the host, and what ran" begin
             a = NPUArray(ints(64, 64))
             before = Array(a)

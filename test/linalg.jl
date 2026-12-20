@@ -1771,6 +1771,14 @@ end
     @test last(IRON.run_slots(run(reshape(h, :, 256)))) == [1, 2, 3, 4, 3, 6]
     @test IRON.run_key(run(reshape(h, :, 256))) != IRON.run_key(run(host_array(BFloat16, 50, 256)))
     @test IRON.run_key(run(reshape(h, :, 256))) == IRON.run_key(run(reshape(h, 50, :)))
+    V1, V2, g = host_array(BFloat16, 64, 64), host_array(BFloat16, 64, 64), host_array(BFloat16, 64, 256)
+    y64 = host_array(Float32, 64, 256)
+    whole(second) = queued() do
+        @fuse begin
+            g .= V1 * X
+            y64 .= V2 * second
+        end
+    end
     # The second product reads `h`, of 50 rows, from a padded stand-in, which
     # is filled before the launch: it is a launch of its own, whether it is
     # given `h` or a `reshape` of it.
@@ -1783,16 +1791,18 @@ end
         @test IRON.launch_layout(stages) === nothing && IRON.generic_layout(stages) === nothing
         # Matrices of whole tiles are read where they are, and the two share a
         # launch: the cores read the buffer after they have written it.
-        V1, V2, g = host_array(BFloat16, 64, 64), host_array(BFloat16, 64, 64), host_array(BFloat16, 64, 256)
-        whole(second) = queued() do
-            @fuse begin
-                g .= V1 * X
-                y64 .= V2 * second
-            end
-        end
-        y64 = host_array(Float32, 64, 256)
         @test launch_ranges(whole(g)) == [1:2]
         @test launch_ranges(whole(reshape(g, 64, 256))) == [1:2]
+        # A launch of tile kernels has one stand-in for an array, which its
+        # stages read and write one after the other: only a `reshape` of `h`,
+        # another array of the buffer, is read in a launch of its own.
+        on_tile_kernels() do
+            @test launch_ranges(run(h)) == [1:2]
+            @test launch_ranges(run(reshape(h, :, 256))) == [1:1, 2:2]
+            @test launch_ranges(whole(g)) == [1:2]
+            @test launch_ranges(whole(reshape(g, 64, 256))) == [1:2]
+            @test all(launch -> launch.tiles !== nothing, last(IRON.schedule(whole(reshape(g, 64, 256)))))
+        end
     finally
         empty!(IRON.SCHEDULES)
     end
@@ -2328,7 +2338,7 @@ end
     # A run has a schedule for each design it runs on, and one outside
     # `IRON.shared`, whose key is what it is without shared designs.
     IRON.schedule(queued(first!))
-    @test only(keys(IRON.SCHEDULES)) isa Tuple{Bool, Any} && isconcretetype(typeof(only(keys(IRON.SCHEDULES))))
+    @test only(keys(IRON.SCHEDULES)) isa Tuple{Bool, Bool, Any} && isconcretetype(typeof(only(keys(IRON.SCHEDULES))))
     IRON.shared(() -> IRON.schedule(queued(first!)), design)
     IRON.shared(() -> IRON.schedule(queued(first!)), twin)
     IRON.shared(() -> IRON.schedule(queued(first!)), twin)

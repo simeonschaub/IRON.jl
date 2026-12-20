@@ -8,6 +8,10 @@ using IRON: Arr, NPUTypes, lanes, build_map!, BodyArgument, BodyLiteral, BodyCal
 
 fuse_relu(x) = max(x, zero(x))
 
+# What `f()` gives where the stages of `@fuse` that tile kernels have a kernel
+# for are calls of those.
+on_tile_kernels(f) = Base.ScopedValues.with(f, IRON.ON_TILES => true)
+
 # `relu.(x .+ b)` and `x ./ sum(x; dims = 1)` of an input, built by hand.
 function sample_function(; scale = 2.0f0)
     ir = RegionIR.IR(Any[Nothing])
@@ -186,10 +190,25 @@ end
     @test [length(IRON.stages(run, RegionIR.region(run, l, :body))) for l in found] == [3, 1]
     given, values, scheduled = IRON.schedule(ops)
     @test all(splat(===), zip(given, arrays_of_run)) && values == Any[0.5f0]
-    @test [l.statements for l in scheduled] == [1:3, 4:4]
+    @test [l.statements for l in scheduled] == [1:3, 4:4] && all(l -> l.tiles === nothing, scheduled)
     @test [l.arrays for l in scheduled] == [[1, 2, 4, 5, 6, 7, 8, 3], [7, 6, 10, 9]] && scheduled[1].numbers == [1]
     @test [s.arrays for s in scheduled[2].stages] == [(1, 2, 3)] && scheduled[2].stages[1].fused === ops[4].fused
     @test last(IRON.schedule(ops)) === scheduled
+    # Tile kernels run it as one launch, each stage as a call of a kernel.
+    on_tile_kernels() do
+        run, found = IRON.run_ir(ops)
+        body_kinds(l) = [string(RegionIR.kind(run, op)) for op in RegionIR.ops(run, RegionIR.region(run, l, :body))]
+        @test map(body_kinds, found) == [[fill("nputile.stage", 4); "core.yield"]]
+        given, values, scheduled = IRON.schedule(ops)
+        @test all(splat(===), zip(given, arrays_of_run)) && values == Any[0.5f0]
+        @test [l.statements for l in scheduled] == [1:4] && only(scheduled).numbers == [1]
+        @test length(only(scheduled).tiles.stages) == 4 && only(scheduled).tiles.floats == [1]
+        # The arrays of a call are those of its kernel's arguments among the
+        # launch's: the destination, the operands and the vectors of the function.
+        @test only(scheduled).arrays == [1, 2, 4, 5, 6, 7, 8, 10, 3, 9]
+        @test [s.arrays for s in only(scheduled).tiles.stages] == [[3, 1, 2, 9], [5, 4, 3, 9], [7, 6, 5], [8, 6, 5, 10]]
+        @test last(IRON.schedule(ops)) === scheduled
+    end
 
     # The rules of the kinds.
     problems(ir) = [issue.message for issue in RegionIR.verify(ir; throw = false)]
@@ -205,6 +224,9 @@ end
     IRON.partition!((ir, members) -> true, together)
     @test any(contains("what an earlier stage of its launch stores"), problems(together))
     @test length(last(IRON.run_ir(dependent))) == 2
+    # A tile kernel loads the arguments of a function as it loads the
+    # operands: where the stage before left them.
+    @test on_tile_kernels(() -> length(last(IRON.run_ir(dependent)))) == 1
     function with(build, types...)
         ir = RegionIR.IR(Any[Nothing, types...])
         RegionIR.setlayer!(ir, NPUTypes())
@@ -220,4 +242,95 @@ end
     @test occursin("is an $V", only(with((b, x, y) -> product!(b, x, y; type = M), M, M)))
     @test occursin("is not stored into", only(with((b, x, y, c) -> RegionIR.value!(b, k"npu.store", product!(b, x, y), c; type = V), M, M, M)))
     @test occursin("a convolution of two", only(with((b, x, w) -> RegionIR.value!(b, k"npu.conv", x, w; type = V, attributes = (; size = ())), M, M)))
+end
+
+@testset "stages as calls of tile kernels" begin
+    host(T, dims...) = IRON.NPUArray{T, length(dims)}(nothing, zeros(T, dims...))
+    lazy(f, args...) = Broadcast.broadcasted(f, args...)
+    function layer(c, W, h, f)
+        fused, _, arguments = IRON.fuse(Broadcast.instantiate(f(IRON.MatMul(W, h))))
+        return IRON.Statement(fused, c, IRON.MatMul(W, h), arguments)
+    end
+    biased(b) = q -> lazy(BFloat16, lazy(+, q, b))
+    softmax_of(b) = q -> IRON.column_softmax(IRON.unevaluated.(lazy(+, q, b))).broadcast
+    # The calls of tile kernels of the launches of a run: template, tiles and grid.
+    constant(stage) = only(T for T in stage.kernel.argtypes.parameters if T <: IRON.NPUTile.Constant).parameters[2]
+    launches(statements) = on_tile_kernels(() -> IRON.launches_of(statements))
+    calls(statements) = [
+        launch.tiles === nothing ? nothing : [(s.kernel.f, constant(s), s.grid) for s in launch.tiles.stages]
+            for launch in launches(statements)
+    ]
+
+    # The rules of `nputile.stage`: a call of an analyzed kernel has its
+    # arguments and the extents of its grid, and one whose kernel is yet to be
+    # made from a template may have tile sizes after them.
+    function stage_problems(; kernel, template = nothing, arguments = 2, axes = 1, stores = (1,), operands = 3, results = 1)
+        ir = RegionIR.IR(Any[Nothing, Arr{BFloat16, 2}, Arr{BFloat16, 2}])
+        RegionIR.setlayer!(ir, NPUTypes())
+        b = RegionIR.Builder(ir)
+        y, x = RegionIR.arguments(ir, RegionIR.ROOT)[2:end]
+        given = Any[y, x, map(RegionIR.Literal, fill(4, operands - 2))...]
+        RegionIR.add!(
+            b, k"nputile.stage", given...; types = ntuple(Returns(Arr{BFloat16, 2}), results),
+            attributes = (; kernel, template, arguments, axes, stores),
+        )
+        RegionIR.return!(b, RegionIR.Literal(nothing))
+        return [issue.message for issue in RegionIR.verify(ir; throw = false)]
+    end
+    @test isempty(stage_problems(; kernel = UInt(1)))
+    @test occursin("has 4 operands", only(stage_problems(; kernel = UInt(1), operands = 4)))
+    @test isempty(stage_problems(; kernel = nothing, template = IRON.fused_columns!, operands = 5))
+    @test occursin("an analyzed kernel, or the function", only(stage_problems(; kernel = nothing)))
+    @test occursin("among its arguments", only(stage_problems(; kernel = UInt(1), stores = (3,))))
+    @test occursin("a result for every array", only(stage_problems(; kernel = UInt(1), results = 2)))
+
+    # The forms of a dense layer, the one to prefer first: tiles of 64 rows,
+    # the columns that leave each core one, and the weights in parts where a
+    # core does not hold a tile of all their columns.
+    forms(M, K, N; limit = typemax(Int)) = IRON.dense_forms(M, K, N, nothing, limit)
+    @test first(forms(512, 128, 1024)) == IRON.DenseForm(64, 16, 128)
+    @test first(forms(512, 128, 1)) == IRON.DenseForm(64, 1, 128)
+    @test first(forms(512, 784, 1024)) == IRON.DenseForm(64, 16, 112)
+    @test first(forms(64, 787, 1024)) == IRON.DenseForm(64, 16, 128)
+    @test first(forms(10, 128, 1024)) == IRON.DenseForm(16, 16, 128)
+    @test first(forms(10, 512, 1024)) == IRON.DenseForm(16, 16, 512)
+    @test first(forms(10, 512, 1024; limit = 4096)) == IRON.DenseForm(16, 4, 512)
+    @test isempty(forms(130, 65, 264))
+
+    N = 64
+    W, x, b = host(BFloat16, 512, 128), host(BFloat16, 128, N), host(BFloat16, 512)
+    dense = layer(host(BFloat16, 512, N), W, x, biased(b))
+    @test calls([dense]) == [[(IRON.fused_columns!, (64, 2, 128, 512), (32,))]]
+    @test only(IRON.launches_of([dense])).tiles === nothing
+    # The kernels of stages with the same code are one.
+    again = layer(host(BFloat16, 512, N), host(BFloat16, 512, 128), x, biased(host(BFloat16, 512)))
+    stages = only(launches([dense, again])).tiles.stages
+    @test stages[1].kernel === stages[2].kernel
+    # A function of columns that a tile of the product holds is computed with
+    # it, and one of longer columns in a pass of its own over what the first
+    # call stores. Such a result is of `Float32`.
+    soft(M) = layer(host(Float32, M, N), host(BFloat16, M, 128), x, softmax_of(host(BFloat16, M)))
+    @test calls([soft(100)]) == [[(IRON.fused_columns_parts!, (112, 2, 64, 112), (32,))]]
+    @test calls([soft(200)]) == [[(IRON.fused_columns!, (64, 2, 128, 256), (32,)), (IRON.fused_column_pass!, (208, 2), (32,))]]
+
+    # The stages of a launch are made with smaller tiles where the cores of
+    # one design have no room for the kernels otherwise.
+    h1, h2 = host(BFloat16, 512, 1024), host(BFloat16, 512, 1024)
+    wide = [
+        layer(h1, host(BFloat16, 512, 784), host(BFloat16, 784, 1024), biased(b)),
+        layer(h2, host(BFloat16, 512, 512), h1, biased(b)),
+        IRON.Statement(nothing, host(Float32, 10, 1024), IRON.MatMul(host(BFloat16, 10, 512), h2), Any[]),
+    ]
+    @test calls(wide[3:3]) == [[(IRON.fused_columns!, (16, 8, 512, 16), (128,))]]
+    @test last(only(calls(wide))) == (IRON.fused_columns!, (16, 4, 512, 16), (256,))
+    # Kernels whose code a build found to be too much for a core together run
+    # in launches of their own from then on.
+    try
+        kernels = [s.kernel.id for s in only(launches(wide[1:2])).tiles.stages]
+        @lock IRON.TILE_KERNELS_LOCK (push!(IRON.PROGRAM_OVERFLOWS, sort(kernels)); empty!(IRON.KERNELS_FIT))
+        @test [launch.statements for launch in launches(wide)] == [1:1, 2:3]
+    finally
+        IRON.empty_plans!()
+    end
+    @test [launch.statements for launch in launches(wide)] == [1:3]
 end

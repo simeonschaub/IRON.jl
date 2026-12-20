@@ -419,6 +419,43 @@ julia> [(s.size, s.out, s.arrays, s.arguments) for s in launch.stages]
 The second stage reads array 3 of the launch as its B, which is the result of
 the first.
 
+## Stages on tile kernels
+
+`src/fuse/tiles.jl` makes the stages of a launch calls of tile kernels (see
+[Tile kernels](tile-kernels.md)), which then run as the stages of an `@npu`
+program do. It is off (`ON_TILES`): the launches below are those of the
+designs of `src/linalg` and `src/nn`, which some sizes are still faster on.
+
+- [`fused_stages`](@ref) gives the calls of a stage, or `nothing` where there
+  is no kernel for it: a product of `BFloat16` matrices with its function
+  ([`fused_columns!`](@ref), or [`fused_columns_parts!`](@ref) for weights of
+  more columns than a core holds a tile of), followed by
+  [`fused_column_pass!`](@ref) for a function of columns too long for a tile
+  of the product, or a convolution ([`fused_conv!`](@ref)).
+- The kernel of a product is its template with the code of the stage's
+  function where the template calls [`stage_column!`](@ref)
+  ([`fused_kernel`](@ref), [`splice_stage!`](@ref)). Kernels with the same
+  code are one ([`interned_kernel`](@ref)). The numbers of a function are
+  `Float32` arguments of the kernel, so a launch runs with any of them.
+- [`dense_forms`](@ref) lists the tile sizes of a product, the first that
+  compiles and fits a core is taken, and [`fused_launch`](@ref) takes
+  smaller ones where the kernels of a launch do not fit the cores of one
+  design otherwise.
+- `shares_launch` asks [`fused_launch`](@ref) for stages that all have
+  kernels, so `partition!` still decides the launches. `lower_launch!` then
+  replaces each `npu.stage` by its `nputile.stage`s
+  ([`lower_stage!`](@ref)), and [`read_launch`](@ref) reads those back as
+  the [`TileRun`](@ref) that the `Launch` holds.
+- The weights of a convolution and the arguments of its function are packed
+  by the host before each run (`npu.conv_weights`, [`PackedWeights`](@ref)),
+  into an array of the launch's plan ([`TilePlan`](@ref)).
+- The plans of the launches of a run are made before any of them runs
+  (`run_statements!`). A build that finds the code of a launch's kernels too
+  much for a core records that (`PROGRAM_OVERFLOWS`), and the whole run is
+  scheduled again; the on-disk cache keeps the overflow, so a later session
+  arrives at the same launches.
+- Shared designs and their dry runs are not on tile kernels (`on_tiles`).
+
 ## Layout
 
 `run_launch!` asks `plan!` for the plan of a launch, which `make_plan` builds

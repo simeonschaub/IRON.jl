@@ -298,8 +298,10 @@ function array_position(ir::RegionIR.IR, v::RegionIR.Value)
     end
     k = RegionIR.kind(ir, op)
     k == k"npu.store" && return array_position(ir, RegionIR.operand(ir, op, :dest))
-    # A stage or a launch: what its body yields for this result.
     i = something(findfirst(==(v), collect(RegionIR.results(ir, op))))
+    # A call of a tile kernel: the array it stores.
+    k == k"nputile.stage" && return array_position(ir, RegionIR.operands(ir, op)[RegionIR.attributes(ir, op).stores[i]])
+    # A stage or a launch: what its body yields for this result.
     yielded = RegionIR.operands(ir, RegionIR.terminator(ir, RegionIR.region(ir, op, :body)))
     return array_position(ir, yielded[i])
 end
@@ -501,6 +503,10 @@ end
 # the buffer of every array of the run.
 function shares_launch(ir::RegionIR.IR, members::Vector{RegionIR.Op}, buffers::Union{Nothing, Vector{Int}} = nothing)
     infos = first(localize([stage_info(ir, s) for s in members], buffers))
+    # Stages that tile kernels run share a launch with each other only.
+    fused = [fused_stages(ir, s) for s in members]
+    all(!isnothing, fused) && return fused_launch(ir, members, infos) !== nothing
+    any(!isnothing, fused) && return false
     kind = first(infos).producer
     all(s -> s.producer === kind, infos) || return false
     return fits_launch(Val(kind), infos)
@@ -544,6 +550,9 @@ struct Launch
     numbers::Vector{Int}
     cols::Int
     plan::PlanSlot
+    # The stages as calls of tile kernels (a `TileRun`, of the tile layer that
+    # is defined after this), if the launch is one of those.
+    tiles::Any
 end
 
 """
@@ -632,15 +641,25 @@ end
 
 The IR of the run of `statements` with its stages in `launches`, its
 `npu.launch`es: what [`record_run`](@ref), [`fuse!`](@ref) and
-[`partition!`](@ref) make of it.
+[`partition!`](@ref) make of it, with the stages of the launches that tile
+kernels run as calls of those (`nputile.stage`).
 """
-function run_ir(statements::Vector{Statement})
+run_ir(statements::Vector{Statement}) = (run = lowered_run(statements); (run.ir, run.launches))
+
+# The IR of `run_ir` with, for each of its launches, the stages as the layout
+# of a launch reads them, the arrays and the numbers of the run that are the
+# launch's (see `localize`), and what tile kernels run of it (a `TileRun`, or
+# `nothing`).
+function lowered_run(statements::Vector{Statement})
     ir, = record_run(statements)
     fuse!(ir)
     buffers = last(run_slots(statements))
     launches = partition!((ir, members) -> shares_launch(ir, members, buffers), ir)
+    members = [stages(ir, RegionIR.region(ir, launch, :body)) for launch in launches]
+    localized = [localize([stage_info(ir, s) for s in group], buffers) for group in members]
+    tiles = Any[lower_launch!(ir, group, parts...) for (group, parts) in zip(members, localized)]
     RegionIR.verify(ir)
-    return ir, launches
+    return (; ir, launches, localized, tiles)
 end
 
 # What identifies a run: the kind of every statement, which it was given when
@@ -673,7 +692,8 @@ function schedule(statements::Vector{Statement}, generic::Bool = shape_generic()
     mode = shared_mode()
     # Two keys of concrete types, so that the lookup outside `IRON.shared`
     # costs what it does without shared designs.
-    launches = mode === nothing ? scheduled!(statements, generic, (generic, run_key(statements, slots))) :
+    # Outside, tile kernels run what they have kernels for, but for a dry run.
+    launches = mode === nothing ? scheduled!(statements, generic, (generic, on_tiles(), run_key(statements, slots))) :
         scheduled!(statements, generic, (generic, mode, run_key(statements, slots)))
     return arrays, numbers, launches
 end
@@ -689,17 +709,24 @@ end
 
 # The launches of the run of `statements`, from its IR.
 function launches_of(statements::Vector{Statement})
-    ir, launches = run_ir(statements)
-    members = [stages(ir, RegionIR.region(ir, launch, :body)) for launch in launches]
-    buffers = last(run_slots(statements))
-    localized = [localize([stage_info(ir, s) for s in group], buffers) for group in members]
-    cols = shared_columns(map(first, localized))
+    run = lowered_run(statements)
+    cols = shared_columns(map(first, run.localized))
     done = 0
-    return map(members, localized, cols) do group, parts, cols
+    return map(run.localized, cols, run.tiles) do parts, cols, tiles
         first = done + 1
-        done += length(group)
-        Launch(first:done, parts..., cols, PlanSlot())
+        done += length(parts[1])
+        Launch(first:done, parts..., cols, PlanSlot(), tiles)
     end
+end
+
+# Make calls of tile kernels of the stages `group` of a launch of `ir` if tile
+# kernels run it, and return them as the stages of the launch, whose arrays
+# are `arrays` of the run; `nothing` if the launch is not one of tile kernels.
+function lower_launch!(ir::RegionIR.IR, group::Vector{RegionIR.Op}, infos::Vector{StageInfo}, arrays::Vector{Int}, numbers::Vector{Int})
+    fused = fused_launch(ir, group, infos)
+    fused === nothing && return nothing
+    lowered = RegionIR.Op[op for (s, calls) in zip(group, fused) for op in lower_stage!(ir, s, calls)]
+    return read_launch(ir, lowered, arrays, numbers)
 end
 
 # The plan of `launch`, which is compiled the first time one of its kind is
@@ -749,6 +776,7 @@ end
 function run_launch!(
         launch::Launch, arrays::Vector{Any}, numbers::Vector{Any}, generic::Bool = shape_generic(),
     )
+    launch.tiles === nothing || return run_tiles!(launch, launch.tiles, arrays, numbers)
     design = SHARED[]
     (design !== nothing && SHARED_STRICT[]) && check_shared_launch(launch, design, generic)
     plan = plan!(launch, generic)
@@ -761,6 +789,35 @@ function run_launch!(
         launch!(plan, launch.stages, mine, values)
     end
     (design === nothing || on_shared(plan)) || count_fallback!()
+    return true
+end
+
+# Run `launch`, one of tile kernels, on the `arrays` of its run.
+# The plan of `launch`, which tile kernels run, on its arrays `given`: see
+# `plan!`, which this is for such a launch.
+function tile_plan!(launch::Launch, given::Vector{NPUArray})
+    planned = @atomic :acquire launch.plan.plan
+    planned === nothing || return planned
+    plan = tile_plan(launch.tiles, given)
+    if plan === nothing
+        @lock PLANS_LOCK empty!(SCHEDULES)
+        return nothing
+    end
+    return launch.plan[] = plan
+end
+
+function run_tiles!(launch::Launch, tiles, arrays::Vector{Any}, numbers::Vector{Any})
+    mine = arrays[launch.arrays]
+    given = NPUArray[a for a in mine]
+    plan = tile_plan!(launch, given)
+    plan === nothing && return false
+    mine_numbers = numbers[launch.numbers]
+    floats = Float32[mine_numbers[q] for q in tiles.floats]
+    @lock plan.lock begin
+        pack_weights!(plan.packed, tiles, given, mine_numbers)
+        define_results!(launch.stages, mine)
+        run_launch(plan.launch, NPUArray[given; plan.packed], floats)
+    end
     return true
 end
 
@@ -815,6 +872,10 @@ function run_statements!(statements::Vector{Statement})
         while done < length(statements)
             ran = done
             arrays, numbers, launches = schedule(statements[(ran + 1):end], generic)
+            # The launches of tile kernels have their plans before any runs:
+            # if the code of one does not fit its cores, all of the run is
+            # scheduled again, as a later session schedules it.
+            all(l -> l.tiles === nothing || tile_plan!(l, NPUArray[a for a in arrays[l.arrays]]) !== nothing, launches) || continue
             for launch in launches
                 run_launch!(launch, arrays, numbers, generic) || break
                 done = ran + last(launch.statements)
@@ -955,13 +1016,15 @@ statements that other tasks have queued refer to them.
 function empty_plans!()
     lock(PLANS_LOCK) do
         for plan in values(PLANS)
-            @lock plan.lock close_design!(design(plan))
+            # The designs of tile kernels are released below, each once.
+            plan isa TilePlan || @lock plan.lock close_design!(design(plan))
         end
         empty!(PLANS)
         empty!(SCHEDULES)
         empty!(GENERIC_DESIGNS)
         empty!(CONV_DESIGNS)
         empty_tile_plans!()
+        @lock TILE_KERNELS_LOCK foreach(empty!, (PROGRAM_OVERFLOWS, STACK_SHORTFALLS, KERNELS_FIT))
         @lock FUSED_WORLDS_LOCK empty!(FUSED_WORLDS)
         @lock RECORDED_LOCK empty!(RECORDED)
         @lock STRUCTURED_LOCK empty!(STRUCTURED)
