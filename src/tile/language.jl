@@ -93,6 +93,18 @@ result is then that memory (see `core_plan`).
 @intrinsic tile_copy(tile::R)::R where {R <: Tile}
 
 """
+    tile_moved(tile, operands...) -> Tile
+
+The result of a function that computed `tile`, a new tile, from `operands`,
+tiles of its type of which it read each element before it wrote that element
+of `tile`: a broadcast. It is `tile`, but for a result that a loop or a branch
+keeps in the memory of one of `operands`, as `acc = acc .+ x` in a loop is. A
+core then computes `tile` in that memory, or copies it there where the
+function reads another part of that memory too (see `core_plan`).
+"""
+@intrinsic tile_moved(tile::R, operands::R...)::R where {R <: Tile}
+
+"""
     tile_view(T, tile, offset) -> T
 
 The elements of `tile` from element `offset` (0-based, in storage order) on as a
@@ -639,7 +651,14 @@ lanes_eltype(@nospecialize(V)) = throw(
     f = flat(bc)
     shape = broadcast_shape(f.args...)
     V = Base.promote_op(apply_lanes, typeof(f.f), Val{shape[1]}, Int, Int, map(typeof, f.args)...)
-    return copyto!(new_tile(Tile{lanes_eltype(V), Tuple{shape...}}), bc)
+    return broadcast_result(copyto!(new_tile(Tile{lanes_eltype(V), Tuple{shape...}}), bc), f.args...)
+end
+
+# The result of a broadcast over `args` that was computed in the new tile
+# `made`: the operands that have its type are what a loop may keep it in.
+@generated function broadcast_result(made::R, args::Vararg{Any, A}) where {R, A}
+    same = Any[:(args[$i]) for i in 1:A if args[i] === R]
+    return isempty(same) ? :made : :(tile_moved(made, $(same...)))
 end
 
 # dest .= f.(tiles...)

@@ -156,6 +156,13 @@ function describe_copies(io::IO, core::CorePlan)
             ", is used afterwards at ", kernel_line(ir, core.kept[op]),
         )
     end
+    for op in sort!(RegionIR.Op[op for (op, how) in core.moved if last(how)]; by = op -> layout.position[op])
+        T = RegionIR.type(ir, RegionIR.result(ir, op))
+        println(
+            io, "  the tile of ", join(size(T), "x"), " of ", eltype(T), " made at ", kernel_line(ir, op),
+            " is copied, ", sizeof(T), " bytes, to the tile that is kept of it: it is computed from another part of that tile too",
+        )
+    end
     return nothing
 end
 
