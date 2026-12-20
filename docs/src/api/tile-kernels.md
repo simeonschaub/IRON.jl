@@ -36,7 +36,9 @@ NPUTile.num_tiles
 NPUTile.load
 NPUTile.store
 NPUTile.eachtile
+NPUTile.PaddingMode
 NPUTile.subtile
+NPUTile.rsqrt
 ```
 
 `nt.Tile` is IRON's [`Tile`](@ref).

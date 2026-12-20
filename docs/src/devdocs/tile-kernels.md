@@ -134,6 +134,23 @@ where buffers are given out and where views, loops and FIFO objects are known.
 A broadcast makes a new tile and is not computed in an operand; `dest .= ...`
 says that where it is wanted.
 
+A broadcast is one loop over the vectors of its result (`copyto!` of a
+`Broadcasted` in `language.jl`). Before that, `ruled` converts the numbers of
+each function of the expression to the element type of the first tile among its
+operands that is of their kind, which is cuTile.jl's rule, and reports a
+function that has no method for the lanes of its operands. It is a generated
+function that writes a line for every function of the expression, so that
+inference follows no recursion: the result type of a function inside the
+expression, which counts as a tile for the one around it, is asked of
+inference with `Base.promote_op`. A number that is converted to or from a
+`BFloat16` is a `Splat`, converted as a vector, which is the only way a core
+converts one.
+
+The padding mode of a load is an attribute of `nputile.load` and a field of
+its `TileAccess`. Nothing on a core depends on it: `launch_parts` takes the
+mode of each array from the loads of the stages, and `make_launch` fills the
+padded copy of the array with its value.
+
 The program of a core is `tile_core`: it reads the header of a stage, whose
 first word is the kind of the kernel, and runs `run_stage!`, which calls the
 kernel once for every round with the grid point of the round. The kernel's

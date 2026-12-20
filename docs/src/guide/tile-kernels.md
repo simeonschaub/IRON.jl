@@ -132,9 +132,12 @@ new tile and leaves the tiles it is given as they are.
 | | |
 |:--|:--|
 | `zeros(T, dims...)`, `ones(T, dims...)`, `fill(x, dims...)` | a new tile of the core's, as in cuTile.jl |
-| `muladd(a, b, c)` | `a * b + c` as a new tile, for `BFloat16` matrices and a `Float32` sum `c` |
-| `f.(a, b, ...)` | a broadcast as a new tile, 16 rows at a time; operands are tiles of the result's shape, of one column, of one row, or numbers |
+| `muladd(a, b, c)` | `a * b + c` as a new tile, for `BFloat16` matrices and a `Float32` sum `c`; `b` may be a vector, and `c` is then one |
+| `a * b` | the product of a `BFloat16` matrix and a matrix or a vector, as one of `BFloat16` |
+| `f.(a, b, ...)` | a broadcast as a new tile, 16 rows at a time; operands are tiles of the result's shape, of one column, of one row, or numbers. A number takes the element type of the tile it is with, as in cuTile.jl: `t .* 2.0f0` of a tile of `BFloat16` is one of `BFloat16` |
+| `a + b`, `a - b`, `-a`, `a * s`, `s * a`, `a / s`, `map(f, a, b...)` | the broadcast each is, for tiles of one shape and a number `s` |
 | `T.(a)`, `convert(Tile{T}, a)` | the elements converted |
+| [`nt.rsqrt`](@ref)`.(a)` | `1 / sqrt(x)` of the elements, for `Float32` |
 | `sum(a; dims)`, `maximum`, `minimum` | of each column (`dims = 1`, a tile of one row) or of each row (`dims = 2`, a tile of one column), for `Float32` |
 | [`layernorm`](@ref)`(a)` | of whole columns |
 
@@ -189,6 +192,15 @@ it is of.
 An array whose size is not a multiple of the tile shape is copied on the host
 into one that is, padded with zeros, and the part that exists is copied back
 after the launch. The report of `@device_code_tiles` says where that happens.
+A load says what else the padding is with cuTile.jl's keyword, a member of
+[`nt.PaddingMode`](@ref):
+
+```julia
+t = nt.load(x, (1, j), (64, 16); padding_mode = nt.PaddingMode.NegInf)
+```
+
+The host pads an array once for a launch, so the loads that a launch makes of
+one array name one mode.
 A grid with fewer than four points along its first axis is computed as one of
 four, in such padding.
 
@@ -365,12 +377,16 @@ that is fixed before the launch starts.
 | what blocks share | nothing: every block reads the arrays | what a load does not take from `nt.bid(1)` is sent once to a column of cores |
 | indices | any value | sums of constant multiples of `nt.bid`s, loop counters and values known when the launch starts ([What a kernel may contain](@ref)); no `gather`, `scatter` or atomic operations |
 | loads | in any order | streams: a core is sent its tiles in the order of the loads, which decides the speed and what fits ([Loads that take turns](@ref)) |
-| keywords of `load` and `store` | `order`, `padding_mode`, `latency`, `allow_tma`, `check_bounds` | none: an error that names the keyword. An array that does not hold whole tiles is padded with zeros on the host ([Arrays that do not divide into tiles](@ref)) |
-| a stored tile | converted to the element type of the array | has the element type of the array: convert it (`BFloat16.(t)`), which costs a core time |
-| what `store` returns | the tile | the tile |
+| keywords of `load` and `store` | `order`, `padding_mode`, `latency`, `allow_tma`, `check_bounds` | `padding_mode`, with cuTile.jl's members of [`nt.PaddingMode`](@ref): the host pads, so the loads that a launch makes of one array have one mode, and the default is zeros ([Arrays that do not divide into tiles](@ref)). Any other is an error that names the keywords |
+| a stored tile | converted to the element type of the array | converted too, which costs a core time where the types differ |
+| what `store` returns | the tile | the tile, as it is stored |
 | tiles | values without storage | values too: a function without `!` returns a new tile and changes none. A new tile is a buffer of the core, or the memory of an operand that the kernel does not use afterwards; a loaded tile is the memory the data arrived in |
 | changing a tile | not there; `Base.setindex(tile, x, i...)` returns a new one | allowed for now, discouraged, and may be restricted in a future version ([Changing a tile in place](@ref)): `dest .= ...`, `mul!`, `fill!`, `copyto!`, `t[i, j] = x`, `vstore!`, `Tile{T}(undef, dims...)`, [`nt.attend_block!`](@ref), each with the meaning Julia gives it for an `Array`, and writes through [`nt.subtile`](@ref) and `reshape`, which are views. Prefer the value forms, which cost nothing extra where an operand is not used afterwards |
 | `muladd(a, b, c)` | a new tile, of any element type | a new tile; `BFloat16` matrices and a `Float32` sum, of a multiple of 16 rows |
+| `a * b` | the product of matrices and vectors of any element type | of a `BFloat16` matrix of a multiple of 16 rows and a matrix or a vector: summed in `Float32` and converted, as in cuTile.jl |
+| numbers in a broadcast | take the element type of the first tile of their kind (floats, integers) among the operands of the function | the same: `t .* 2.0f0` of a tile of `BFloat16` is one of `BFloat16` |
+| without a dot | `a + b`, `a - b`, `-a`, `a * s`, `s * a`, `a / s`, `map` | `a + b`, `a - b`, `-a`, `a * s`, `s * a`, `a / s`, `map`. `-a` of a zero is a positive zero |
+| functions of elements | many of those of `Base`, and `ct.rsqrt` | those that have a method for a [`Vec`](@ref) of 16 lanes, and [`nt.rsqrt`](@ref); any other is an error that names the function and the element type |
 | reductions | of any type, to a number without `dims` | `sum`, `maximum`, `minimum` of a `Float32` matrix with `dims = 1` or `dims = 2` |
 | arguments | arrays, numbers, `ct.Constant` | arrays, integers, `Float32` numbers, functions, `nt.Constant`; a number of another floating-point type is passed as an `nt.Constant`, and the kernel is compiled for its value |
 | grid and tile sizes | given | given; the kernels of the library have defaults for both |
