@@ -158,11 +158,14 @@ and a core copies `c` first; [`IRON.@device_code_tiles`](@ref) names every
 such copy and the line that still uses `c`.
 
 A broadcast that a loop carries, `acc = acc .+ t`, is computed in the tile
-that is carried too. One that also reads another part of that tile, such as
-one column of it for every column, is computed in a tile of its own and
-copied, which the report names as well. The tile of before is not used once
-the new one is made: `next = acc .+ t` followed by a use of `acc` is an error
-that names both lines. Outside of a loop a broadcast makes a new tile. A tile that is loaded is the memory the data
+that is carried too. A loop has one tile for what it carries, so where that
+cannot be done a core copies, and the report names the copy as well: a
+broadcast that also reads another part of that tile, such as one column of it
+for every column; a new value whose old one is used after it is made, as in
+`next = acc .+ t` followed by a use of `acc`, which is copied at the end of
+every iteration; and a tile that a loop starts with and that is used after the
+loop, which is copied before it. Outside of a loop a broadcast makes a new
+tile. A tile that is loaded is the memory the data
 arrived in, and a tile that is stored right after it is made is the memory
 that is sent: for a kernel like the one at the top of this page, a core copies nothing.
 

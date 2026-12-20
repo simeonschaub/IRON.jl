@@ -40,6 +40,7 @@ A kernel's IR is Julia code with these operations in it:
 | `nputile.tile` | | | a new tile of the core's, of the result's type |
 | `nputile.copy` | `tile` | | a new tile of the core's with the elements of `tile` |
 | `nputile.move` | `tile`, `into...` | | the result of a broadcast: `tile`, which it was computed in, or the memory of one of its operands `into` |
+| `nputile.carry` | `tile`, `into` | | what a loop keeps of `tile` for its next iteration, in the tile `into` that the iteration started with |
 
 and a launch of `@fuse` has one more, for a stage that a tile kernel runs
 (see `src/fuse/tiles.jl`):
@@ -128,14 +129,27 @@ of an object, and the host pads it.
 - for every `nputile.move`, the result of a broadcast (the intrinsic
   `tile_moved`, which names the new tile and the operands of its type),
   whether it is the new tile or the memory of an operand. It is the new tile
-  unless a loop or a branch has made the result one tile with an operand, as
-  `acc = acc .+ x` in a loop does: the result is then that operand's memory
-  (`moved`), by the rule of the copies, and a result that cannot be is the
-  error of a tile that is made in the loop that carries it. A broadcast reads
-  an element of such an operand before it writes that element of its result.
-  So if nothing else of the operand's memory is used between the new tile and
-  the result, the new tile is that memory too (`aliases`) and nothing is
-  copied; otherwise the new tile is a buffer that is copied to the operand;
+  unless a loop keeps the result in the tile of an operand, as
+  `acc = acc .+ x` in a loop does, or a branch has made the two one tile: the
+  result is then that operand's memory (`moved`), by the rule of the copies. A
+  broadcast reads an element of such an operand before it writes that element
+  of its result. So if nothing else of the operand's memory is used between
+  the new tile and the result, the new tile is that memory too (`aliases`)
+  and nothing is copied; otherwise the new tile is a buffer that is copied to
+  the operand;
+- for every `nputile.carry`, whether it copies. `carry_tiles!` gives every
+  `scf.for` a copy of each tile it starts with, ahead of the loop and of the
+  condition around a loop that may run no iteration, and a carry of each tile
+  it keeps, at the end of its body. A loop so has one tile for all its
+  iterations, and what its body computes the next value in is a matter of
+  the plan: mostly that same tile, through a copy or a broadcast that is its
+  memory, and then the carry is nothing. A value in a tile of its own is
+  copied into the carried tile by the carry, and is computed there instead
+  if nothing of the carried tile is used after the new tile is made. A carry
+  that cannot write the carried tile, because another carry still reads it,
+  leaves the loop to carry the tiles themselves, as `a, b = b, a` needs; a
+  loop cannot do both, which is an error that says so. The carries that hand
+  on a tile the iteration started with come first;
 - for every `nputile.tile`, and every copy that is a tile of its own, whether
   it is the object of the output FIFO (it is stored once, in the region it is
   made in, with no other store in between) or a buffer of the core.
