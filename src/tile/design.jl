@@ -620,13 +620,18 @@ function header_layout(design::TileDesign, stages::Int)
 end
 
 """
-    header_words(design, stages) -> Vector{Int32}
+    header_words(design, stages) -> (words, floats)
 
 What the header buffer of a launch of `stages` (a vector of
 [`StageLaunch`](@ref)) holds, as 32-bit words: for every stage, column and core
 the kind of the stage's kernel, the rounds of the core, for both grid axes the
 grid point of its first round and the step to the next, and the values of the
 kernel that are known when the launch starts.
+
+The `Float32` arguments of the kernels are not among those: they are given
+when the launch runs, and may differ from one run to the next. `floats` has,
+for every stage, the words that hold each of its `Float32` arguments, in the
+order of the arguments.
 """
 function header_words(design::TileDesign, stages::Vector{StageLaunch})
     T, X = design.streams.eltypes[OWN_STREAM], design.streams.chunks[OWN_STREAM]
@@ -634,9 +639,16 @@ function header_words(design::TileDesign, stages::Vector{StageLaunch})
     words = zeros(Int32, cld(layout.length * sizeof(T), 4))
     per = X * sizeof(T) ÷ 4
     objects = header_objects(T, X, design.words)
+    floats = Vector{Vector{Int}}[]
     for (index, stage) in enumerate(stages)
         plan = design.plans[stage.kind]
-        fields = map(plan.fields) do v
+        ir = plan.kernel.ir
+        # The field that each `Float32` argument of the kernel is, if the cores use it.
+        float_fields = Int[something(findfirst(v -> root_argument(ir, v) == arg + 2, plan.fields), 0) for arg in plan.kernel.floats]
+        places = [Int[] for _ in float_fields]
+        push!(floats, places)
+        fields = map(enumerate(plan.fields)) do (i, v)
+            i in float_fields && return Int32(0)
             x = launch_value(stage.plan.values, v)
             typemin(Int32) <= x <= typemax(Int32) || throw(
                 KernelError("a value of the tile kernel `$(plan.kernel.f)` that is known at launch is $x: a core is sent 32-bit integers")
@@ -650,13 +662,16 @@ function header_words(design::TileDesign, stages::Vector{StageLaunch})
             step(axis) = get(next, GridAxis(axis), 1) - point(axis)
             header = Int32[stage.kind, share.rounds, point(1), step(1), point(2), step(2), fields...]
             start = ((index - 1) * CORE_COLUMNS + share.column - 1) * CORE_ROWS * objects * per
+            place(w) = ((o, k) = divrem(w - 1, per); start + (o * CORE_ROWS + (r - 1)) * per + k + 1)
             for (w, word) in enumerate(header)
-                o, k = divrem(w - 1, per)
-                words[start + (o * CORE_ROWS + (r - 1)) * per + k + 1] = word
+                words[place(w)] = word
+            end
+            for (field, found) in zip(float_fields, places)
+                field == 0 || push!(found, place(HEADER_FIXED + field))
             end
         end
     end
-    return words
+    return words, floats
 end
 
 # --- the runtime sequence of a launch -----------------------------------------------------

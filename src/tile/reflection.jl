@@ -168,8 +168,8 @@ function sequence_call(f, args::Tuple; io::IO = stdout, grid = nothing, design =
     kernels = TileKernel[analyzed(call) for call in calls]
     design === nothing && (design = compiled_tile_design(unique(kernel_identity, kernels)))
     arrays = unique(objectid, reduce(vcat, map(array_arguments, calls)))
-    kinds = Int[design.kinds[kernel_identity(kernel)] for kernel in kernels]
-    println(io, generate_sequence(launch_parts(design, kernels, kinds, calls, arrays).program))
+    stages = TileStage[TileStage(kernel, call, arrays) for (kernel, call) in zip(kernels, calls)]
+    println(io, generate_sequence(launch_parts(design, stage_kinds(design, stages), stages, arrays).program))
     return nothing
 end
 

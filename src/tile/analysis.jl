@@ -127,8 +127,9 @@ end
 
 A tile kernel analyzed for the types of its arguments: its structured code with
 the operations of the `nputile` dialect, its loads and stores, and its loops.
-`arrays` and `integers` are the positions of the arguments that are arrays and
-integers known at run time. See [`tile_kernel`](@ref).
+`arrays`, `integers` and `floats` are the positions of the arguments that are
+arrays, and integers and `Float32` numbers known at run time. See
+[`tile_kernel`](@ref).
 
 `id` is what identifies the kernel in this session: the designs, the plans of
 the cores and the launches that are made of a kernel are kept by it. Two
@@ -145,6 +146,7 @@ struct TileKernel
     order::Vector{Any}
     arrays::Vector{Int}
     integers::Vector{Int}
+    floats::Vector{Int}
     axes::Int                   # the grid axes the kernel names
 end
 
@@ -190,8 +192,10 @@ const HOST_FUNCTIONS = (Core.ifelse, Core.:(===), Base.not_int, Core.getfield, C
 """
     launch_known(reader, operand) -> Bool
 
-Whether `operand` is known when a launch starts: a constant, an integer argument
-of the kernel, a size, an extent of the grid, or integer arithmetic on those.
+Whether `operand` is known when a launch starts: a constant, an argument of
+the kernel that is a number, a size, an extent of the grid, or integer
+arithmetic on those. A `Float32` argument is sent to the cores as it is, and
+what is computed from one is computed by them.
 """
 function launch_known(r::KernelReader, o)
     o isa RegionIR.Value || return true
@@ -207,7 +211,7 @@ function launch_known_value(r::KernelReader, v::RegionIR.Value)
     T = RegionIR.type(ir, v)
     d = RegionIR.def(ir, v)
     if d isa RegionIR.ArgumentOf
-        return d.region == RegionIR.ROOT && T isa Type && T <: Integer
+        return d.region == RegionIR.ROOT && T isa Type && (T <: Integer || T === Float32)
     end
     op = d.op
     k = RegionIR.kind(ir, op)
@@ -222,8 +226,12 @@ function launch_known_value(r::KernelReader, v::RegionIR.Value)
     f = called(ir, op)
     f === nothing && return false
     (f isa Core.IntrinsicFunction || f in HOST_FUNCTIONS) || return false
-    return all(o -> launch_known(r, o), RegionIR.operands(ir, op, :args))
+    return all(o -> launch_known(r, o) && !is_float(ir, o), RegionIR.operands(ir, op, :args))
 end
+
+# Whether the operand `o` is a floating-point value that is not a constant.
+is_float(ir::RegionIR.IR, o) =
+    o isa RegionIR.Value && constant_operand(ir, o) === nothing && (T = RegionIR.type(ir, o); T isa Type && T <: AbstractFloat)
 
 yielded(ir::RegionIR.IR, region::RegionIR.Region) = collect(Any, RegionIR.operands(ir, RegionIR.terminator(ir, region)))
 
@@ -393,8 +401,11 @@ The structured code of the tile kernel `f` for arguments of `argtypes` (a
 `Tuple` type: a [`nt.TileArray`](@ref) for an array, `Int` for an integer known at
 run time, a [`nt.Constant`](@ref) or a singleton for what is part of the type),
 with the tile intrinsics as operations of the `nputile` dialect.
+
+`splice(ir)` changes the code before it is checked: a front end that builds a
+kernel from a template puts its own code where the template calls for it.
 """
-function tile_kernel_ir(@nospecialize(f), @nospecialize(argtypes))
+function tile_kernel_ir(@nospecialize(f), @nospecialize(argtypes); splice = nothing)
     n = length(argtypes.parameters)
     n <= 16 || throw(KernelError("a tile kernel takes at most 16 arguments; `$f` is given $n"))
     signature = Tuple{Core.Typeof(f), argtypes.parameters...}
@@ -405,6 +416,13 @@ function tile_kernel_ir(@nospecialize(f), @nospecialize(argtypes))
     rettype === Nothing || throw(KernelError("the tile kernel `$f` must return nothing, got $rettype"))
     RegionIR.exclusive_loops!(ir)
     RegionIR.dce!(ir)
+    if splice !== nothing
+        # What is put into the code was inferred in this world age, and the
+        # kernel is one of this world age (see `fused_kernel`).
+        world = Base.get_world_counter()
+        RegionIR.julia_info(ir).valid_worlds = CC.WorldRange(world, world)
+        splice(ir)
+    end
     check_region_owners(ir)
     RegionIR.batch!(ir) do
         convert_calls!(ir)
@@ -419,7 +437,7 @@ kernel_problems(@nospecialize(f), problems) =
     "the tile kernel `$f` cannot be compiled:\n" * join(("  - " * p for p in unique(problems)), "\n")
 
 """
-    tile_kernel(f, argtypes) -> TileKernel
+    tile_kernel(f, argtypes; splice = nothing) -> TileKernel
 
 Infer and structure the tile kernel `f` for arguments of `argtypes` and read
 off its loads, stores and loops. It depends on the types only: tile shapes are
@@ -427,8 +445,8 @@ constants of the kernel, and the sizes of the arrays and the grid are not known
 here. Everything that keeps the kernel from being compiled is collected and
 thrown as one [`KernelError`](@ref), with the lines of the kernel.
 """
-function tile_kernel(@nospecialize(f), @nospecialize(argtypes))
-    ir = tile_kernel_ir(f, argtypes)
+function tile_kernel(@nospecialize(f), @nospecialize(argtypes); splice = nothing)
+    ir = tile_kernel_ir(f, argtypes; splice)
     reader = KernelReader(
         ir, KernelLoop[], Dict{RegionIR.Value, Int}(), Dict{Int, Tuple{Affine, Int}}(),
         Dict{RegionIR.Value, Any}(), Dict{RegionIR.Value, Bool}(), TileAccess[], String[], 0,
@@ -444,18 +462,50 @@ function tile_kernel(@nospecialize(f), @nospecialize(argtypes))
     parameters = argtypes.parameters
     arrays = Int[i for (i, T) in enumerate(parameters) if T <: TileArray]
     integers = Int[i for (i, T) in enumerate(parameters) if T <: Integer]
+    floats = Int[i for (i, T) in enumerate(parameters) if T === Float32]
     for (i, T) in enumerate(parameters)
-        (T <: TileArray || T <: Integer || T <: Constant || isghost(T)) || push!(
+        (T <: TileArray || T <: Integer || T === Float32 || T <: Constant || isghost(T)) || push!(
             reader.problems,
-            "argument $i is a $T: a tile kernel takes arrays, integers, and constants, which are \
-            functions, types and what is wrapped in `nt.Constant`",
+            "argument $i is a $T: a tile kernel takes arrays, integers, `Float32` numbers, and constants, \
+            which are functions, types and what is wrapped in `nt.Constant`",
         )
     end
     any(a -> a.kind === :store, reader.accesses) ||
         push!(reader.problems, "it stores nothing: a kernel has a `nt.store` for what it computes")
     isempty(reader.problems) || throw(KernelError(kernel_problems(f, reader.problems)))
     id = @atomic TILE_KERNEL_IDS.count += 1
-    return TileKernel(id, f, argtypes, ir, reader.accesses, reader.loops, order, arrays, integers, reader.axes)
+    kernel = TileKernel(id, f, argtypes, ir, reader.accesses, reader.loops, order, arrays, integers, floats, reader.axes)
+    @lock KERNELS_BY_ID_LOCK (KERNELS_BY_ID[id] = kernel)
+    return kernel
+end
+
+# The analyzed kernels by their `id`, which is how the IR of a program names
+# the kernel of a stage: an attribute of an operation cannot hold code.
+const KERNELS_BY_ID = Dict{UInt, TileKernel}()
+const KERNELS_BY_ID_LOCK = ReentrantLock()
+
+"The analyzed kernel with the `id` `id`."
+kernel_of(id::UInt) = @lock KERNELS_BY_ID_LOCK KERNELS_BY_ID[id]
+
+# The kernels that a front end built from templates, by the hash of their code.
+const INTERNED_KERNELS = Dict{UInt, Vector{TileKernel}}()
+
+"""
+    interned_kernel(kernel) -> TileKernel
+
+The kernel that stands for all kernels with the code of `kernel`: the first
+one that was interned of those that are `RegionIR.isequivalent` to it. A
+kernel that is built as IR, rather than written as a function, has its
+identity from this, and with it its place in the designs. Called with
+`TILE_KERNELS_LOCK` held.
+"""
+function interned_kernel(kernel::TileKernel)
+    same = get!(() -> TileKernel[], INTERNED_KERNELS, RegionIR.structural_hash(kernel.ir))
+    for known in same
+        (known.argtypes === kernel.argtypes && RegionIR.isequivalent(known.ir, kernel.ir)) && return known
+    end
+    push!(same, kernel)
+    return kernel
 end
 
 # The `id`s given to analyzed kernels so far.

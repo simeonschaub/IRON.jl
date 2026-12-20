@@ -34,6 +34,26 @@ when it is loaded.
 `array` is an argument of the kernel, a [`nt.TileArray`](@ref). The code of a
 core is compiled from these operations and a plan of where each tile is (see
 `lower.jl`); the IR itself is not changed for it.
+
+One kind is of a program rather than of a kernel: a stage of a launch, which
+is a call of a tile kernel.
+
+| Kind | Operands | Attributes | Result |
+|---|---|---|---|
+| `nputile.stage` | `operands...` | `kernel`, `template`, `arguments`, `axes`, `stores` | the arrays it stores |
+
+Its operands are the `arguments` arguments of the kernel that are arrays or
+numbers of the launch, in the kernel's order, and then the extents of the grid,
+`axes` of them. `kernel` is the `id` of the analyzed kernel (a `TileKernel`,
+see `kernel_of`), which is interned: two stages run the same code if and only
+if they have the same one.
+`stores` are the positions among the operands of the arrays that the kernel
+stores, and the results are those arrays afterwards.
+
+A stage may be unresolved: `kernel` is `nothing`, `template` is the function
+the kernel is made from, and after the grid come the tile sizes as operands, to
+be resolved when the sizes of the arrays are known. Nothing produces or
+resolves that form yet; the verifier accepts it.
 """
 function register_nputile_dialect!()
     pure = (; removable = true, speculatable = true, repeatable = true, memory = :none)
@@ -53,7 +73,30 @@ function register_nputile_dialect!()
         :nputile, :tile; results = 1,
         summary = (; removable = true, speculatable = true, repeatable = false, memory = :none),
     )
+    RegionIR.register_kind!(
+        :nputile, :stage; operands = [Symbol("operands...")], results = -1,
+        attributes = [:kernel => Any, :template => Any, :arguments => Int, :axes => Int, :stores => Tuple],
+        check = check_tile_stage,
+    )
     return nothing
+end
+
+function check_tile_stage(ir::RegionIR.IR, op::RegionIR.Op)
+    attributes = RegionIR.attributes(ir, op)
+    given = length(RegionIR.operands(ir, op))
+    problems = String[]
+    resolved = attributes.kernel !== nothing
+    (resolved ? attributes.kernel isa UInt : attributes.template !== nothing) ||
+        push!(problems, "a stage has an analyzed kernel, or the function to make one from")
+    wanted = attributes.arguments + attributes.axes
+    (resolved ? given == wanted : given >= wanted) || push!(
+        problems, "a stage of $(attributes.arguments) arguments on a grid of $(attributes.axes) axes has $given operands",
+    )
+    all(i -> i isa Int && 1 <= i <= attributes.arguments, attributes.stores) ||
+        push!(problems, "a stage stores arrays that are among its arguments")
+    length(RegionIR.results(ir, op)) == length(attributes.stores) ||
+        push!(problems, "a stage has a result for every array it stores")
+    return problems
 end
 
 "The layer of an IR that has operations of the `nputile` dialect among Julia's."

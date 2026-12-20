@@ -99,8 +99,9 @@ tile kernel `dense_columns!` on the grid (64,):
 ## What a kernel may contain
 
 **Arguments.** `NPUArray`s, which the kernel sees as [`nt.TileArray`](@ref)s;
-integers, whose values a launch knows and a core is sent; functions; and
-`nt.Constant(x)`, whose value is part of the kernel's type. A function that
+integers, whose values a launch knows and a core is sent; `Float32` numbers,
+which a core is sent too, so that one launch runs with any of them;
+functions; and `nt.Constant(x)`, whose value is part of the kernel's type. A function that
 captures values is rejected: pass the values as arguments.
 
 **Indices.** The index of a load or a store has to be a sum of constant
@@ -255,9 +256,10 @@ end
 
 One design holds the kernels of all stages; a core is told by a header which
 one a stage runs. The streams of a core carry the tiles of all stages, so the
-tiles that the stages load on a stream have one element type, and an object
-of a stream is as large as the largest of them. A tile of another element
-type can be stored: a core sends it as its bits.
+stream has the narrowest element type of the tiles that the stages load on
+it, and an object of a stream is as large as the largest of them. A tile of
+another element type moves as its bits, in whole vectors of 64 bytes: a core
+copies one that it loads, and stores one that fits an object.
 
 Every program has a design of its own by default, and the NPU is configured
 anew when a launch is of another program than the one before, which takes
@@ -329,6 +331,6 @@ that is fixed before the launch starts.
 | tiles | values without storage | [`Tile`](@ref)s, buffers of the core: a loaded tile is the memory the data arrived in, and `acc .= ...`, `t[i, j] = x` update one in place. `Tile{T}(undef, dims...)` makes one that is not filled |
 | `muladd(a, b, c)` | a new tile, of any element type | adds to `c` and returns it; `BFloat16` matrices and a `Float32` sum, of a multiple of 16 rows. Write `acc = muladd(a, b, acc)` for both |
 | reductions | of any type, to a number without `dims` | `sum`, `maximum`, `minimum` of a `Float32` matrix with `dims = 1` or `dims = 2` |
-| arguments | arrays, numbers, `ct.Constant` | arrays, integers, functions, `nt.Constant`; a floating-point number is passed as an `nt.Constant`, and the kernel is compiled for its value |
+| arguments | arrays, numbers, `ct.Constant` | arrays, integers, `Float32` numbers, functions, `nt.Constant`; a number of another floating-point type is passed as an `nt.Constant`, and the kernel is compiled for its value |
 | grid and tile sizes | given | given; the kernels of the library have defaults for both |
 | limits | those of a GPU | 15 arrays, 64 KiB and 16 KiB a core, one element type on a stream (see the list in [Programs: several stages in one launch](@ref)) |

@@ -16,6 +16,7 @@ end
 # The type a kernel is compiled for with argument `a`.
 kernel_argtype(::NPUArray{T, N}) where {T, N} = TileArray{T, N}
 kernel_argtype(::Integer) = Int
+kernel_argtype(::Float32) = Float32
 kernel_argtype(a::Union{Constant, Function, Type}) = singleton_argtype(a)
 function singleton_argtype(a)
     T = Core.Typeof(a)
@@ -29,8 +30,8 @@ function singleton_argtype(a)
 end
 kernel_argtype(a) = throw(
     KernelError(
-        "an argument of a tile kernel is an `NPUArray`, an integer, a function or an `nt.Constant`; \
-        got a $(typeof(a))"
+        "an argument of a tile kernel is an `NPUArray`, an integer, a `Float32`, a function or an \
+        `nt.Constant`; got a $(typeof(a))"
     )
 )
 
@@ -71,29 +72,18 @@ end
 The streams of a core of a design that runs `kernels`: each carries the
 elements of the tiles that the kernels move on it, in objects as large as the
 largest of those tiles, or a part of it on the shared stream (see
-`shared_object_bytes`). The stream of results has the narrowest element type
-that is stored.
+`shared_object_bytes`). A stream has the narrowest element type of the tiles
+that are loaded on it, or stored for the stream of results; a tile of another
+type moves as its bits (see [`core_plan`](@ref)).
 """
 function design_streams(kernels::Vector{TileKernel})
     eltypes, bytes = Vector{Any}(nothing, 3), zeros(Int, 3)
     accesses = TileAccess[a for kernel in kernels for a in kernel.accesses]
-    # The loads give a stream its element type; a tile of another that is
-    # stored is sent as its bits (see `core_plan`).
+    # The first of the narrowest tiles of a stream gives it its element type.
     for a in accesses
         slot = access_slot(a)
-        eltypes[slot] === nothing && (eltypes[slot] = a.eltype)
-        (a.kind === :store || eltypes[slot] === a.eltype) || throw(
-            KernelError(
-                "the load at $(a.line) moves tiles of $(a.eltype) on the stream $(STREAM_NAMES[slot]) of \
-                a core, which carries $(eltypes[slot]) for another load of this design: the tiles that are \
-                loaded on one stream have one element type"
-            )
-        )
+        (eltypes[slot] === nothing || sizeof(a.eltype) < sizeof(eltypes[slot])) && (eltypes[slot] = a.eltype)
         bytes[slot] = max(bytes[slot], tile_bytes(a))
-    end
-    narrowest = minimum(a -> sizeof(a.eltype), filter(a -> a.kind === :store, accesses); init = typemax(Int))
-    for a in accesses
-        a.kind === :store && sizeof(a.eltype) == narrowest && (eltypes[OUT_STREAM] = a.eltype; break)
     end
     shared = filter(a -> access_slot(a) == SHARED_STREAM, accesses)
     isempty(shared) || (bytes[SHARED_STREAM] = shared_object_bytes(map(tile_bytes, shared), map(a -> length(a.loops), shared)))
@@ -133,21 +123,46 @@ The design that runs `kernels` (analyzed tile kernels), compiled. A design
 that does not fit a core is an error that names what does not fit.
 """
 function compiled_tile_design(kernels::Vector{TileKernel})
+    names = join(("`$(k.f)`" for k in kernels), ", ")
+    return try
+        built_tile_design(kernels)
+    catch e
+        e isa ProgramOverflow && throw(
+            KernelError("the code of the tile kernels $names does not fit the program memory of a core: $(sprint(showerror, e))")
+        )
+        e isa StackShortfall && throw(
+            KernelError(
+                "the code of the tile kernels $names needs $(e.needed) bytes of stack, and the tiles of a core \
+                leave it $(e.given). Use smaller tiles"
+            )
+        )
+        rethrow()
+    end
+end
+
+# What a build of a tile design throws whose cores need `needed` bytes of
+# stack and have `given`, which is what their tiles leave of their memory.
+struct StackShortfall <: Exception
+    needed::Int
+    given::Int
+end
+
+# The design of `compiled_tile_design`, with the `ProgramOverflow` or the
+# `StackShortfall` of a build that does not fit a core as it is thrown.
+function built_tile_design(kernels::Vector{TileKernel})
     key = Tuple(map(kernel_identity, kernels))
     # A build takes `aiecc` a while: only the tasks that ask for this design wait for it.
     return once!(TILE_DESIGNS, key) do
         streams = design_streams(kernels)
         design = TileDesign(CorePlan[core_plan(kernel, streams) for kernel in kernels])
-        compiled = try
-            compile(canonical_program(design); checkpoint = true)
-        catch e
-            e isa ProgramOverflow || rethrow()
-            throw(
-                KernelError(
-                    "the code of the tile kernels $(join(("`$(k.f)`" for k in kernels), ", ")) does not fit \
-                    the program memory of a core: $(sprint(showerror, e))"
-                )
-            )
+        compiled = in_workdir() do workdir
+            try
+                compile(canonical_program(design); workdir, checkpoint = true)
+            catch
+                short = stack_shortfall(joinpath(workdir, "aiecc.log"))
+                short === nothing && rethrow()
+                throw(StackShortfall(short.needed, short.given))
+            end
         end
         CompiledTileDesign(
             design, compiled, shim_columns(compiled.checkpoint.design),
@@ -161,6 +176,7 @@ end
 struct TileLaunch
     sequence::Sequence
     header::NPUArray
+    floats::Vector{Vector{Int}} # for every `Float32` argument of a stage, in order, the words of the header it is in
     padded::Vector{Any}         # for every host buffer, an array of the padded size or `nothing`
     stores::Vector{Bool}        # whether a stage stores into the buffer
     loads::Vector{Bool}
@@ -168,13 +184,36 @@ end
 
 # The values of the integer arguments of `call`, in order.
 integer_values(call::TileCall) = Int[Int(a) for a in call.args if a isa Integer]
+# The `Float32` arguments of `calls`, stage by stage in order.
+float_values(calls::Vector{TileCall}) = Float32[a for call in calls for a in call.args if a isa Float32]
 array_arguments(call::TileCall) = NPUArray[a for a in call.args if a isa NPUArray]
+
+"""
+    TileStage
+
+A stage of a launch: the analyzed `kernel`, its `grid`, the values of its
+integer arguments in order, and which of the arrays of the launch its array
+arguments are. It is what a launch is made from, whichever front end the stage
+comes from: a [`TileCall`](@ref), or an `nputile.stage` of a program.
+"""
+struct TileStage
+    kernel::TileKernel
+    grid::Dims
+    integers::Vector{Int}
+    arrays::Vector{Int}
+end
+
+TileStage(kernel::TileKernel, call::TileCall, arrays::Vector{NPUArray}) = TileStage(
+    kernel, call.grid, integer_values(call), Int[findfirst(b -> b === a, arrays) for a in array_arguments(call)],
+)
 
 # What a launch depends on of an argument of a call: an array's place among the
 # arrays of the launch, its element type and its size; an integer; and
 # whatever else is part of the type of the kernel.
 argument_mark(a::NPUArray, arrays::Vector{NPUArray}) = (findfirst(b -> b === a, arrays)::Int, eltype(a), size(a))
 argument_mark(a::Integer, ::Vector{NPUArray}) = Int(a)
+# A launch is the same for every value of a `Float32` argument.
+argument_mark(::Float32, ::Vector{NPUArray}) = Float32
 argument_mark(@nospecialize(a), ::Vector{NPUArray}) = a
 
 # Whether `mark` is that of argument `a`: `argument_mark(a, arrays)` without
@@ -182,7 +221,8 @@ argument_mark(@nospecialize(a), ::Vector{NPUArray}) = a
 same_mark(mark::Tuple{Int, DataType, Dims}, a::NPUArray, arrays::Vector{NPUArray}) =
     mark[2] === eltype(a) && mark[3] == size(a) && arrays[mark[1]] === a
 same_mark(mark::Int, a::Integer, ::Vector{NPUArray}) = mark == a
-same_mark(@nospecialize(mark), @nospecialize(a), ::Vector{NPUArray}) = !(a isa Union{NPUArray, Integer}) && mark === a
+same_mark(mark::Type{Float32}, a::Float32, ::Vector{NPUArray}) = true
+same_mark(@nospecialize(mark), @nospecialize(a), ::Vector{NPUArray}) = !(a isa Union{NPUArray, Integer, Float32}) && mark === a
 
 # A launch that was made, and what it was made for: the design that was asked
 # for, and the function, grid and argument marks of each call. `kernels` are
@@ -257,7 +297,7 @@ function launch_tiles(calls::Vector{TileCall}; design::Union{Nothing, CompiledTi
             stale = made
             made = MadeLaunch(
                 design, Tuple{Any, Dims, Vector{Any}}[(c.f, c.grid, Any[argument_mark(a, arrays) for a in c.args]) for c in calls],
-                ids, new_launch(kernels, calls, arrays, design), world,
+                ids, new_launch(TileStage[TileStage(k, c, arrays) for (k, c) in zip(kernels, calls)], arrays, design), world,
             )
             @lock MADE_LAUNCHES_LOCK begin
                 known = get!(() -> MadeLaunch[], MADE_LAUNCHES, key)
@@ -266,7 +306,7 @@ function launch_tiles(calls::Vector{TileCall}; design::Union{Nothing, CompiledTi
             end
         end
     end
-    run_launch(made.launch, arrays)
+    run_launch(made.launch, arrays, float_values(calls))
     return nothing
 end
 
@@ -282,51 +322,53 @@ function empty_tile_plans!()
     return nothing
 end
 
-# The launch of `calls`, whose kernels are `kernels` and whose arrays are
-# `arrays`, on `design` or on the design made for the kernels.
-function new_launch(
-        kernels::Vector{TileKernel}, calls::Vector{TileCall}, arrays::Vector{NPUArray},
-        design::Union{Nothing, CompiledTileDesign},
-    )
+# The launch of `stages` on `arrays`, on `design` or on the design made for
+# their kernels.
+function new_launch(stages::Vector{TileStage}, arrays::Vector{NPUArray}, design::Union{Nothing, CompiledTileDesign})
     length(arrays) < TILE_BUFFERS || throw(
         KernelError(
             "this launch has $(length(arrays)) arrays, and a launch has $(TILE_BUFFERS - 1) host buffers besides \
-            its header: $(join(("`$(c.f)` $(length(array_arguments(c)))" for c in calls), ", ")). Make two \
+            its header: $(join(("`$(s.kernel.f)` $(length(s.arrays))" for s in stages), ", ")). Make two \
             launches of it"
         )
     )
     if design === nothing
-        design = compiled_tile_design(unique(kernel_identity, kernels))
+        design = compiled_tile_design(unique(kernel_identity, TileKernel[s.kernel for s in stages]))
     end
-    kinds = map(kernels) do kernel
-        get(design.kinds, kernel_identity(kernel)) do
-            throw(KernelError("the design of this launch was not made for the tile kernel `$(kernel.f)` with these argument types"))
-        end
-    end
+    kinds = stage_kinds(design, stages)
     key = (
-        kinds, map(c -> c.grid, calls), map(integer_values, calls), map(size, arrays), map(eltype, arrays),
-        map(c -> Int[findfirst(b -> b === a, arrays) for a in array_arguments(c)], calls),
+        kinds, map(s -> s.grid, stages), map(s -> s.integers, stages), map(size, arrays), map(eltype, arrays),
+        map(s -> s.arrays, stages),
     )
-    return @lock design.lock get!(() -> make_launch(design, kernels, kinds, calls, arrays), design.sequences, key)
+    return @lock design.lock get!(() -> make_launch(design, kinds, stages, arrays), design.sequences, key)
 end
 
-# The program of the launch of `calls` on `design`, and what its host buffers
-# are: see `make_launch`.
-function launch_parts(design::CompiledTileDesign, kernels, kinds, calls, arrays)
-    buffers = map(kernels, calls) do kernel, call
-        Dict{Int, Int}(arg => findfirst(b -> b === a, arrays) for (arg, a) in zip(kernel.arrays, array_arguments(call)))
+# The kind that the kernel of each of `stages` is in `design`.
+function stage_kinds(design::CompiledTileDesign, stages::Vector{TileStage})
+    return map(stages) do stage
+        get(design.kinds, kernel_identity(stage.kernel)) do
+            throw(KernelError("the design of this launch was not made for the tile kernel `$(stage.kernel.f)` with these argument types"))
+        end
     end
-    plan(kernel, call, sizes) =
-        plan_launch(kernel; sizes, call.grid, integers = integer_values(call), reach = grid_reach(call.grid))
+end
+
+# The program of the launch of `stages` on `design`, and what its host buffers
+# are: see `make_launch`.
+function launch_parts(design::CompiledTileDesign, kinds, stages::Vector{TileStage}, arrays)
+    buffers = map(stages) do stage
+        Dict{Int, Int}(arg => b for (arg, b) in zip(stage.kernel.arrays, stage.arrays))
+    end
+    plan(stage, sizes) =
+        plan_launch(stage.kernel; sizes, stage.grid, stage.integers, reach = grid_reach(stage.grid))
     # The size every array needs to hold all tiles whole. A stage sees an
     # array as padded as any stage needs it, so plan until the sizes settle.
     padded = Any[size(a) for a in arrays]
     stores, loads = falses(length(arrays)), falses(length(arrays))
     plans = LaunchPlan[]
     while true
-        plans = LaunchPlan[plan(kernel, call, [padded[of[arg]] for arg in kernel.arrays]) for (kernel, call, of) in zip(kernels, calls, buffers)]
+        plans = LaunchPlan[plan(stage, [padded[of[arg]] for arg in stage.kernel.arrays]) for (stage, of) in zip(stages, buffers)]
         settled = true
-        for (stage, of) in zip(plans, buffers), m in stage.mappings
+        for (planned, of) in zip(plans, buffers), m in planned.mappings
             b = of[m.access.arg]
             padded[b] == max.(padded[b], m.padded) || (settled = false)
             padded[b] = max.(padded[b], m.padded)
@@ -334,34 +376,36 @@ function launch_parts(design::CompiledTileDesign, kernels, kinds, calls, arrays)
         end
         settled && break
     end
-    stages = StageLaunch[
-        StageLaunch(kind, stage, of, Dict{Int, Int}(arg => 0 for arg in keys(of)))
-            for (kind, stage, of) in zip(kinds, plans, buffers)
+    launched = StageLaunch[
+        StageLaunch(kind, planned, of, Dict{Int, Int}(arg => 0 for arg in keys(of)))
+            for (kind, planned, of) in zip(kinds, plans, buffers)
     ]
     d = design.design
     H = d.streams.eltypes[OWN_STREAM]
-    layout = header_layout(d, length(stages))
+    layout = header_layout(d, length(launched))
     lengths = fill(layout.length, TILE_BUFFERS)
     eltypes = fill!(Vector{Type}(undef, TILE_BUFFERS), H)
     for (b, a) in enumerate(arrays)
         lengths[b], eltypes[b] = prod(padded[b]), eltype(a)
     end
-    program = launch_program(d, stages, lengths, eltypes; design.shims)
-    return (; program, stages, layout, padded, stores, loads)
+    program = launch_program(d, launched, lengths, eltypes; design.shims)
+    return (; program, stages = launched, layout, padded, stores, loads)
 end
 
-function make_launch(design::CompiledTileDesign, kernels, kinds, calls, arrays)
-    parts = launch_parts(design, kernels, kinds, calls, arrays)
+function make_launch(design::CompiledTileDesign, kinds, stages::Vector{TileStage}, arrays)
+    parts = launch_parts(design, kinds, stages, arrays)
     d = design.design
     H = d.streams.eltypes[OWN_STREAM]
     sequence = instructions(design.compiled, parts.program)
-    words = header_words(d, parts.stages)
+    words, floats = header_words(d, parts.stages)
     header = NPUArray(collect(reinterpret(H, words))[1:parts.layout.length])
     stand_ins = Any[
         parts.padded[b] == size(a) ? nothing : fill!(NPUArray{eltype(a)}(undef, parts.padded[b]), zero(eltype(a)))
             for (b, a) in enumerate(arrays)
     ]
-    return TileLaunch(sequence, header, stand_ins, collect(parts.stores), collect(parts.loads))
+    return TileLaunch(
+        sequence, header, reduce(vcat, floats; init = Vector{Int}[]), stand_ins, collect(parts.stores), collect(parts.loads),
+    )
 end
 
 # Copy the part that `small` and `large` both have from `src` to `dest`.
@@ -371,7 +415,22 @@ function copy_corner!(dest::AbstractArray, src::AbstractArray)
     return dest
 end
 
-function run_launch(launch::TileLaunch, arrays::Vector{NPUArray})
+# Run `launch` on `arrays`, with `floats` the values of the `Float32` arguments
+# of its stages, in order.
+function run_launch(launch::TileLaunch, arrays::Vector{NPUArray}, floats::Vector{Float32} = Float32[])
+    length(floats) == length(launch.floats) ||
+        throw(KernelError("this launch takes $(length(launch.floats)) `Float32` arguments, and $(length(floats)) are given"))
+    if !isempty(floats)
+        # Only the host writes the header, whose words are 32 bits whatever its elements are.
+        header = launch.header.data
+        GC.@preserve header begin
+            words = Ptr{Float32}(pointer(header))
+            for (x, places) in zip(floats, launch.floats), place in places
+                unsafe_store!(words, x, place)
+            end
+        end
+        _bo_sync_to_device(launch.header.bo)
+    end
     # The host buffers that the launch has no array for stay unset.
     passed = Vector{Union{Nothing, NPUArray}}(nothing, TILE_BUFFERS)
     passed[TILE_HEADER_BUFFER] = launch.header

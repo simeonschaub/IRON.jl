@@ -261,6 +261,8 @@ run time.
 @inline function subtile(t::Tile{T, D}, origin::NTuple{N, Integer}, shape::NTuple{N, Integer}) where {T, D, N}
     dims = size(t)
     length(dims) == N || throw(KernelError("`nt.subtile` of a tile of $(length(dims)) dimensions takes as many indices, not $N"))
+    # All of the tile, which the search below does not fold to a constant.
+    map(Int, shape) == dims && return tile_view(Tile{T, D}, t, element_offset(origin, dims, 1))
     partial = findlast(d -> shape[d] != dims[d], 1:N)
     whole = partial === nothing ? N : partial - 1
     all(d -> shape[d] == dims[d], 1:whole) || throw(KernelError("`nt.subtile` takes whole leading dimensions of a tile"))

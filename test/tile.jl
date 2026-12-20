@@ -60,6 +60,14 @@ module TileKernels
         return nothing
     end
 
+    # A number that is given when the launch runs.
+    function scaled!(y, x, s::Float32, tiles)
+        M, tn = tiles
+        j = nt.bid(1)
+        nt.store(y, (1, j), BFloat16.(Float32.(nt.load(x, (1, j), (M, tn))) .* s))
+        return nothing
+    end
+
     function shared_store!(y, x, tiles)
         M, tn = tiles
         nt.store(y, (1, 1), nt.load(x, (1, nt.bid(1)), (M, tn)))
@@ -241,8 +249,6 @@ end
         @test occursin("not a sum of constant multiples", message) && occursin("tile.jl:", message)
         message = kernel_error(() -> IRON.tile_kernel(TileKernels.data_index!, T2))
         @test occursin("tile.jl:", message)
-        mixed = IRON.tile_kernel(TileKernels.mixed_types!, Tuple{A(2), A(2), nt.TileArray{Float32, 2}, typeof(nt.Constant((64, 16)))})
-        @test occursin("one element type", kernel_error(() -> IRON.design_streams([mixed])))
         shared = IRON.tile_kernel(TileKernels.shared_store!, T2)
         @test occursin("does not depend on `nt.bid(1)`", kernel_error(() -> IRON.plan_launch(shared; sizes = [(64, 16), (64, 64)], grid = (4,))))
 
@@ -272,7 +278,7 @@ end
         @test occursin("`muladd` of tiles takes matrices of `BFloat16`", message(TileKernels.muladd_of_floats!))
     end
 
-    @testset "tiles that are stored as their bits" begin
+    @testset "tiles that move as their bits, and numbers" begin
         D(Y, f) = Tuple{Y, A(2), A(2), typeof(nt.normalized), f, typeof(nt.Constant((16, 16, 128)))}
         rounded = IRON.tile_kernel(nt.dense!, D(A(2), nt.Biased{typeof(identity)}))
         sums = IRON.tile_kernel(nt.dense!, D(nt.TileArray{Float32, 2}, nt.BiasedSums{typeof(identity)}))
@@ -284,6 +290,15 @@ end
         @test streams.eltypes[IRON.OUT_STREAM] === BFloat16 && streams.chunks[IRON.OUT_STREAM] == 16 * 16 * 2
         core = IRON.core_plan(sums, streams)
         @test all(s -> !s.bound && s.chunks == 1, values(core.stores))
+        # Tiles of two element types are loaded on one stream, which has the
+        # narrower: the others arrive as their bits, in whole vectors.
+        mixed = IRON.tile_kernel(TileKernels.mixed_types!, Tuple{A(2), A(2), nt.TileArray{Float32, 2}, typeof(nt.Constant((64, 16)))})
+        streams = IRON.design_streams([mixed])
+        @test streams.eltypes[IRON.OWN_STREAM] === BFloat16 && streams.chunks[IRON.OWN_STREAM] == 64 * 16 * 2
+        @test all(load -> load.hold > 0 && load.chunks == 1, values(IRON.core_plan(mixed, streams).loads))
+        # A number of a launch is a field of the header of its stage.
+        scaled = IRON.tile_kernel(TileKernels.scaled!, Tuple{A(2), A(2), Float32, typeof(nt.Constant((64, 16)))})
+        @test scaled.floats == [3] && length(IRON.core_plan(scaled, IRON.design_streams([scaled])).fields) == 1
     end
 
     @testset "tile sizes" begin
@@ -405,6 +420,18 @@ if npu_present()
             # Tiles of ones and of a number.
             quiet(() -> @npu grid = (4,) TileKernels.plus_one!(y, x, nt.Constant((64, 16))))
             @test Array(y) == BFloat16.(2 .* (Float32.(X[:, 1:64]) .+ 1))
+        end
+
+        @testset "tiles of two element types, and numbers" begin
+            X, Z = ints(64, 64), Float32.(rand(rng, -4:4, 64, 64))
+            y, x, z = NPUArray{BFloat16}(undef, 64, 64), NPUArray(X), NPUArray(Z)
+            quiet(() -> @npu grid = (4,) TileKernels.mixed_types!(y, x, z, nt.Constant((64, 16))))
+            @test Array(y) == BFloat16.(Float32.(X) .+ Z)
+            # A `Float32` argument is sent with every launch.
+            for s in (0.5f0, -3.0f0)
+                quiet(() -> @npu grid = (4,) TileKernels.scaled!(y, x, s, nt.Constant((64, 16))))
+                @test Array(y) == BFloat16.(Float32.(X) .* s)
+            end
         end
 
         @testset "dense layers" begin

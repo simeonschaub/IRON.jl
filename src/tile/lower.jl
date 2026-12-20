@@ -363,17 +363,19 @@ function core_plan(kernel::TileKernel, streams::CoreStreams)
     for a in kernel.accesses
         slot = access_slot(a)
         T = streams.eltypes[slot]
-        # A core stores a tile of another element type as its bits.
-        cast = a.kind === :store && a.eltype !== T && sizeof(a.eltype) % sizeof(T) == 0 && tile_bytes(a) % 64 == 0
+        bytes, object = tile_bytes(a), streams.chunks[slot] * sizeof(T)
+        # A tile of another element type moves as its bits, in whole vectors.
+        cast = a.eltype !== T && sizeof(a.eltype) % sizeof(T) == 0 && bytes % 64 == 0 &&
+            (bytes <= object || (a.kind === :load && object % 64 == 0))
         (a.eltype === T || cast) || throw(
             KernelError(
-                "the $(a.kind) at $(a.line) moves tiles of $(a.eltype) on the stream $(STREAM_NAMES[slot]) \
-                of a core, which carries $T in this design: the tiles that are loaded on one stream \
-                have one element type"
+                "the $(a.kind) at $(a.line) moves tiles of $(a.eltype) of $bytes bytes on the stream \
+                $(STREAM_NAMES[slot]) of a core, which carries $T in objects of $object bytes in this design: \
+                a tile of another element type moves as its bits, in whole vectors of 64 bytes, and one \
+                that is stored in one object"
             )
         )
-        bytes, object = tile_bytes(a), streams.chunks[slot] * sizeof(T)
-        (bytes % object == 0 || bytes < object) && (a.eltype === T || bytes <= object) || throw(
+        (bytes % object == 0 || bytes < object) || throw(
             KernelError(
                 "the $(a.kind) at $(a.line) moves tiles of $bytes bytes on a stream whose objects have \
                 $object: a tile is a whole number of objects, or a part of one"
@@ -387,8 +389,8 @@ function core_plan(kernel::TileKernel, streams::CoreStreams)
     skipped = union(dead, host)
     for v in fields
         T = RegionIR.type(ir, v)
-        (T === Bool || (T isa DataType && T <: Integer && sizeof(T) <= 8)) || throw(
-            KernelError("the tile kernel `$name` uses a value of type $T that is known when a launch starts: a core is sent integers")
+        (T === Bool || T === Float32 || (T isa DataType && T <: Integer && sizeof(T) <= 8)) || throw(
+            KernelError("the tile kernel `$name` uses a value of type $T that is known when a launch starts: a core is sent integers and `Float32` numbers")
         )
     end
 
@@ -431,7 +433,7 @@ function core_plan(kernel::TileKernel, streams::CoreStreams)
         op, slot = a.op, access_slot(a)
         T = RegionIR.type(ir, RegionIR.result(ir, op))
         c = class(RegionIR.result(ir, op))
-        chunks = cld(prod(a.shape), streams.chunks[slot])
+        chunks = cld(tile_bytes(a), streams.chunks[slot] * sizeof(streams.eltypes[slot]))
         region = layout.region[op]
         # The operations of the load's region that the tile is used in, or in
         # something inside of: a loop that uses it does so until it ends.
@@ -439,7 +441,7 @@ function core_plan(kernel::TileKernel, streams::CoreStreams)
         escapes = any(isnothing, tops)
         after = (isempty(tops) || escapes) ? op : argmax(t -> layout.last[t], tops)
         until = max(layout.last[after], layout.position[op])
-        in_place = chunks == 1 && length(roots[c]) == 1 && !escapes &&
+        in_place = chunks == 1 && a.eltype === streams.eltypes[slot] && length(roots[c]) == 1 && !escapes &&
             !any(loop -> inside(layout, op, loop), get(carriers, c, RegionIR.Op[])) &&
             !RegionIR.isterminator(RegionIR.kind(ir, after)) &&
             !any(other -> layout.position[op] < layout.position[other] <= until, stream_ops(:load, slot))
@@ -550,6 +552,7 @@ end
 # Value `index` of a header as a `T`.
 @inline header_field(::Type{Bool}, words::Tile{Int32}, index::Int) = words[index] != Int32(0)
 @inline header_field(::Type{T}, words::Tile{Int32}, index::Int) where {T <: Integer} = words[index] % T
+@inline header_field(::Type{Float32}, words::Tile{Int32}, index::Int) = reinterpret(Float32, words[index])
 
 # Copy the next `N` objects of `fifo` to `dest`: a tile of as many elements, or
 # of the first elements of one object.
@@ -559,6 +562,23 @@ end
     per = min(X, L)
     for q in 0:(N - 1)
         copy_elements!(flat, q * X, acquire!(fifo), 0, per)
+        release!(fifo)
+    end
+    return nothing
+end
+
+# Copy the next `N` objects of `fifo` to `dest`, a tile of another element
+# type than the objects, as its bits: in vectors of 64 bytes.
+@inline function receive!(dest::Tile{S}, fifo::FifoHandle{P, Port, Tile{T, Tuple{X}}}, ::Val{N}) where {S, T, P, Port, X, N}
+    L = length(dest)
+    flat = tile_view(Tile{S, Tuple{L}}, dest, 0)
+    to, from = 64 ÷ sizeof(S), 64 ÷ sizeof(T)
+    per = min(X ÷ from, L ÷ to)
+    for q in 0:(N - 1)
+        object = acquire!(fifo)
+        for i in 0:(per - 1)
+            vstore!(vreinterpret(Vec{to, S}, vload(Vec{from, T}, object, i * from + 1)), flat, (q * per + i) * to + 1)
+        end
         release!(fifo)
     end
     return nothing
