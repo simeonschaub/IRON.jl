@@ -29,6 +29,14 @@ It is replaced by the code of the function before the kernel is analyzed (see
 """
 @intrinsic stage_column!(acc::Tile, out::Tile, j::Int, offset::Int, arguments...)::Nothing
 
+# The most rows of a tile whose column has the code of a function written out
+# for each of its vectors. A taller one is computed in loops over its vectors,
+# which is as fast, as measured, and less code: the code of the kernels of a
+# launch, or of a shared design, has to fit the program memory of a core.
+# Without a function the vectors are only converted, which is faster written
+# out, for up to `UNROLLED_ROWS`.
+const UNROLLED_FUNCTION_ROWS = 16
+
 # The code of `stage_column!` for the function `f`, an `Epilogue` or `nothing`,
 # where `b` builds: the vectors of 16 rows of the column, one after another.
 function stage_column_code!(b::RegionIR.Builder, f, acc, out, j, offset, arguments::Vector{Any})
@@ -36,7 +44,9 @@ function stage_column_code!(b::RegionIR.Builder, f, acc, out, j, offset, argumen
     S, O = eltype(code_type(ir, acc)), eltype(code_type(ir, out))
     R = first(size(code_type(ir, acc)))
     V = Vec{16, S}
-    R > UNROLLED_ROWS && return looped_stage_column_code!(b, f, V, O, acc, out, j, offset, arguments, R)
+    if R > (f === nothing ? UNROLLED_ROWS : UNROLLED_FUNCTION_ROWS)
+        return looped_stage_column_code!(b, f, V, O, acc, out, j, offset, arguments, R)
+    end
     product, result = product_value(f), result_value(f)
     rows = 1:16:R
     chunks = [Dict{Any, Any}() for _ in rows]
@@ -202,7 +212,9 @@ The template of a stage `y .= f.(W * x, arguments...)` as a tile kernel over
 the columns of `x`: a grid point is `tn` columns, for which a core holds the
 tile of `x` and the arguments, and is sent the weights `tm` rows at a time.
 `tiles` is `(tm, tn, K, M)`, with `M` the rows of the result in whole tiles,
-and `O` the element type of `y`.
+and `O` the element type of `y`. Only the tiles of the arguments depend on
+`M`: without arguments that are arrays it is 0, and the kernel is one for
+results of any number of rows.
 """
 function fused_columns!(y, W, x, tiles, ::Type{O}, arguments::Vararg{Any, Q}) where {O, Q}
     tm, tn, K, M = tiles
@@ -272,19 +284,7 @@ function fused_columns_parts!(y, W, x, parts::Int, tiles, ::Type{O}, arguments::
     tm, tn, Kp, M, step = tiles
     j = nt.bid(1)
     held = map(a -> rows_tile(a, Val(M)), arguments)
-    weights = nt.eachtile(W, (tm, Kp); step = (tm, step))
-    columns = nt.eachtile(x, (Kp, tn); step = (step, tn))
-    sums = zeros(Float32, tm, tn * (M ÷ tm))
-    for p in 1:(parts - 1)
-        xs = nt.load(columns, (p, j))
-        for i in 1:nt.num_tiles(y, 1, (tm, tn))
-            sums = part_muladd(nt.load(weights, (i, p)), xs, sums, (i - 1) * tn, Val(step))
-        end
-    end
-    xs = nt.load(columns, (parts, j))
-    for i in 1:nt.num_tiles(y, 1, (tm, tn))
-        sums = part_muladd(nt.load(weights, (i, parts)), xs, sums, (i - 1) * tn, Val(Kp))
-    end
+    sums = add_terms(zeros(Float32, tm, tn * (M ÷ tm)), y, j, (tm, tn), ((Kp, step, parts),), (W, x))
     for i in 1:nt.num_tiles(y, 1, (tm, tn))
         nt.store(y, (i, j), staged(nt.subtile(sums, (1, (i - 1) * tn + 1), (tm, tn)), O, (i - 1) * tm, held))
     end
@@ -301,17 +301,25 @@ end
     Kp, step, parts = first(forms)
     weights = nt.eachtile(rest[1], (tm, Kp); step = (tm, step))
     columns = nt.eachtile(rest[2], (Kp, tn); step = (step, tn))
-    if parts > 1
+    if step == Kp
+        # Parts that do not overlap are all added whole: one loop, and its code once.
+        for p in 1:parts
+            xs = nt.load(columns, (p, j))
+            for i in 1:nt.num_tiles(y, 1, (tm, tn))
+                sums = part_muladd(nt.load(weights, (i, p)), xs, sums, (i - 1) * tn, Val(Kp))
+            end
+        end
+    else
         for p in 1:(parts - 1)
             xs = nt.load(columns, (p, j))
             for i in 1:nt.num_tiles(y, 1, (tm, tn))
                 sums = part_muladd(nt.load(weights, (i, p)), xs, sums, (i - 1) * tn, Val(step))
             end
         end
-    end
-    xs = nt.load(columns, (parts, j))
-    for i in 1:nt.num_tiles(y, 1, (tm, tn))
-        sums = part_muladd(nt.load(weights, (i, parts)), xs, sums, (i - 1) * tn, Val(Kp))
+        xs = nt.load(columns, (parts, j))
+        for i in 1:nt.num_tiles(y, 1, (tm, tn))
+            sums = part_muladd(nt.load(weights, (i, parts)), xs, sums, (i - 1) * tn, Val(Kp))
+        end
     end
     return add_terms(sums, y, j, shape, Base.tail(forms), Base.tail(Base.tail(rest)))
 end
@@ -785,9 +793,11 @@ function fused_stages(ir::RegionIR.IR, stage::RegionIR.Op, limit::Int = typemax(
     end
     spare = nothing
     for (pass, form) in choices
-        Mp = cld(M, form.tm) * form.tm
         parts = dense_parts(form, K)
         counted = parts > 1
+        # The kernel over tiles of columns of a function without arrays is
+        # one for results of any number of rows (see `fused_columns!`).
+        Mp = (form.kind === :columns && !counted && !any(v -> type(v) <: Arr, values.arguments)) ? 0 : cld(M, form.tm) * form.tm
         tiles = typeof(Constant(counted ? (form.tm, form.tn, form.Kp, Mp, form.step) : (form.tm, form.tn, form.Kp, Mp)))
         argtypes = counted ? Tuple{arrays..., Int, tiles, Type{info.out}, arguments...} :
             Tuple{arrays..., tiles, Type{info.out}, arguments...}

@@ -339,7 +339,8 @@ end
         layer(h2, host(BFloat16, 512, 512), h1, biased(b)),
         IRON.Statement(nothing, host(Float32, 10, 1024), IRON.MatMul(host(BFloat16, 10, 512), h2), Any[]),
     ]
-    @test calls(wide[3:3]) == [[(IRON.fused_columns!, (16, 8, 512, 16), (128,))]]
+    # Without arguments that are arrays, the kernel is one for results of any rows.
+    @test calls(wide[3:3]) == [[(IRON.fused_columns!, (16, 8, 512, 0), (128,))]]
     # The stages of a launch have tiles in common, which the host sends
     # without padding: the same tiles of `x`, and weights in parts of as many
     # columns, of a height that makes the results as many bytes.
