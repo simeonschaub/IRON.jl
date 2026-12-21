@@ -527,7 +527,7 @@ end
 function FusedStage(kernel::TileKernel, grid::Dims, roles::Vector{Any}, sizes::Dict{Any, Dims}, packed = nothing)
     arrays = Any[role for role in roles if haskey(sizes, role)]
     integers = Int[role.value for role in roles if role isa RegionIR.Literal]
-    plan = plan_launch(kernel; sizes = Dims[sizes[role] for role in arrays], grid, integers, reach = grid_reach(grid))
+    plan = plan_launch(kernel; sizes = Dims[sizes[role] for role in arrays], grid, integers, reach = grid_reach(grid, in_place(kernel)))
     of = Dict{Int, Any}(zip(kernel.arrays, arrays))
     padded = unique!(Any[of[m.access.arg] for m in plan.mappings if m.padded != m.dims])
     return FusedStage(kernel, grid, roles, padded, packed, plan)
@@ -1293,7 +1293,7 @@ function transfer_time(calls::Vector{Vector{FusedStage}}, parts::Int)
     moved = sum(stages; init = 0) do call
         tiles = parts_tiles(call)
         tiles === nothing && return 0
-        shares = launch_shares(call.plan.grid)
+        shares = launch_shares(call.plan.reach)
         sent = sent_weights(call) * length(shares) * first(shares).rounds * sizeof(BFloat16)
         return tiles[1] * tiles[3] > object ? sent + sent ÷ COPY_RATE : sent
     end
@@ -1340,7 +1340,7 @@ function launch_transfers(calls::Vector{Vector{FusedStage}})
             lengths[b] = maximum(prod(m.padded) for m in call.plan.mappings if m.access.arg == arg)
         end
         stage = StageLaunch(1, call.plan, Dict{Int, Int}(arg => b for (b, arg) in enumerate(arrays)), Dict{Int, Int}(arg => 0 for arg in arrays))
-        shares = launch_shares(call.plan.grid)
+        shares = launch_shares(call.plan.reach)
         share = first(shares)
         taken = 0
         for slot in 1:3

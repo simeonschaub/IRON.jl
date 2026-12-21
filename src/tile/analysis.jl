@@ -633,11 +633,13 @@ end
 
 What a launch of a [`TileKernel`](@ref) on arrays of given sizes and a grid
 moves: a [`TileMapping`](@ref) for every load and store, and the iterations of
-every loop that has any. See [`plan_launch`](@ref).
+every loop that has any. `reach` is the grid of the points that the cores
+compute, which may be more than those of `grid`. See [`plan_launch`](@ref).
 """
 struct LaunchPlan
     kernel::TileKernel
     grid::Dims
+    reach::Dims
     mappings::Vector{TileMapping}
     trips::Dict{Int, Int}
     values::LaunchValues
@@ -739,7 +741,7 @@ function plan_launch(kernel::TileKernel; sizes, grid, integers = (), reach = gri
             )
         )
     end
-    return LaunchPlan(kernel, grid, mappings, trips, env)
+    return LaunchPlan(kernel, grid, reach, mappings, trips, env)
 end
 
 """

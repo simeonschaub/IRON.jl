@@ -132,6 +132,13 @@ module TileKernels
         return nothing
     end
 
+    # A kernel in place whose result is another each time it is computed.
+    function in_place!(y, tiles)
+        at = (1, nt.bid(1))
+        nt.store(y, at, nt.load(y, at, tiles) .+ 1.0f0)
+        return nothing
+    end
+
     # Numbers take the element type of a tile: the result is of `BFloat16`
     # here, and is stored as it is.
     function ruled_numbers!(y, x, tiles)
@@ -426,6 +433,12 @@ end
         shares = IRON.tile_shares(13)
         @test length(shares) == 4 && last(shares).base == 9 && all(s -> s.rounds == 1, shares)
         @test IRON.grid_reach((3,)) == (4,) && IRON.grid_reach((9,)) == (9,)
+        # A stage in place computes no point twice.
+        @test IRON.grid_reach((9,), true) == (12,) && IRON.grid_reach((4, 9), true) == (4, 9)
+        in_place = IRON.tile_kernel(TileKernels.in_place!, Tuple{A(2), typeof(nt.Constant((64, 16)))})
+        @test IRON.in_place(in_place)
+        two = IRON.tile_kernel(TileKernels.doubled!, Tuple{A(2), A(2), Int, typeof(nt.Constant((64, 16)))})
+        @test !IRON.in_place(two) && IRON.in_place(two, Dict(1 => 1, 2 => 1))
         # With two axes, the cores of a column have the points of the first.
         shares = IRON.launch_shares((4, 11))
         @test [(s.base, s.rounds) for s in shares] == [(0, 2), (2, 2), (4, 2), (6, 1), (7, 1), (8, 1), (9, 1), (10, 1)]
@@ -925,6 +938,16 @@ if npu_present()
             end
             message = kernel_error(() -> quiet(() -> @npu grid = (3,) TileKernels.padded_two_ways!(y, x, nt.Constant((64, 16)))))
             @test occursin("have the padding modes `Nan` and `PosInf`", message)
+        end
+
+        @testset "kernels in place" begin
+            # On a grid that is not whole rounds of four, the last column of the
+            # array would load points that the one before it has stored.
+            for points in (4, 5, 9, 61, 253)
+                y = NPUArray(ones(Float32, 64, 4 * points))
+                quiet(() -> @npu grid = (points,) TileKernels.in_place!(y, nt.Constant((64, 4))))
+                @test all(==(2), Array(y))
+            end
         end
 
         @testset "reductions, and loads and stores with keywords" begin

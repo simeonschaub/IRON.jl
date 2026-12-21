@@ -232,14 +232,27 @@ round_stride(grid::Dims, m::TileMapping) =
     length(grid) == 1 ? CORE_ROWS * tile_stride(m, GridAxis(1)) : tile_stride(m, GridAxis(2))
 
 """
-    grid_reach(grid) -> Dims
+    grid_reach(grid, in_place = false) -> Dims
 
 The points along every axis of `grid` that the cores compute tiles for: the
 four cores of a column compute four points along the first axis, so a grid
 with fewer has points past its end, whose tiles are in the padding of the
 arrays.
+
+A stage that is computed `in_place`, in an array that it loads from and stores
+into, must compute no point twice, as [`tile_shares`](@ref) deals out points
+that are not whole rounds: a core could load what another has stored for the
+same point. Its first axis reaches to whole rounds, past the end of the grid.
 """
-grid_reach(grid::Dims) = (max(first(grid), CORE_ROWS), Base.tail(grid)...)
+grid_reach(grid::Dims, in_place::Bool = false) =
+    (in_place ? cld(first(grid), CORE_ROWS) * CORE_ROWS : max(first(grid), CORE_ROWS), Base.tail(grid)...)
+
+# Whether `kernel` loads from an array that it stores into, for the host
+# buffers `buffers` of its array arguments.
+in_place(kernel::TileKernel, buffers::Dict{Int, Int}) = any(kernel.accesses) do a
+    a.kind === :store && any(b -> b.kind === :load && buffers[b.arg] == buffers[a.arg], kernel.accesses)
+end
+in_place(kernel::TileKernel) = in_place(kernel, Dict{Int, Int}(arg => arg for arg in kernel.arrays))
 
 # --- the stages of a launch ------------------------------------------------------------------
 
@@ -376,7 +389,7 @@ function access_parts(ctx::StreamContext, m::TileMapping, values::Dict{IndexVari
     outer = Tuple{Int, Int}[]
     for l in free
         extent = l == ROUND ? share.rounds : stage.plan.trips[l]
-        stride = l == ROUND ? round_stride(stage.plan.grid, m) : tile_stride(m, LoopCounter(l))
+        stride = l == ROUND ? round_stride(stage.plan.reach, m) : tile_stride(m, LoopCounter(l))
         extent == 1 && continue
         stride >= 1 || return nothing
         push!(outer, (extent, stride))
@@ -497,7 +510,7 @@ function stream_parts!(parts::Vector{Pair{Int, Any}}, ctx::StreamContext, nodes,
         for iteration in 0:(trips - 1)
             inner = copy(values)
             if node.loop == ROUND
-                merge!(inner, share_point(ctx.stage.plan.grid, ctx.share, 1, iteration))
+                merge!(inner, share_point(ctx.stage.plan.reach, ctx.share, 1, iteration))
             else
                 inner[LoopCounter(node.loop)] = iteration
             end
@@ -517,7 +530,7 @@ one round.
 """
 function stream_parts(ctx::StreamContext; round::Union{Nothing, Int} = nothing)
     nodes = stream_nodes(ctx.stage, ctx.slot, ctx.stage.plan.kernel.order)
-    values = share_point(ctx.stage.plan.grid, ctx.share, 1, something(round, 0))
+    values = share_point(ctx.stage.plan.reach, ctx.share, 1, something(round, 0))
     parts = Pair{Int, Any}[]
     isempty(nodes) && return parts
     if round === nothing && !same_rounds(ctx.stage, ctx.slot)
@@ -565,7 +578,7 @@ each other on one stream as one transfer of at most `ROUND_PARTS` parts.
 """
 function ordered_parts(context, stage::StageLaunch, share, round::Int)
     transfers = Pair{Int, Vector{Pair{Int, Any}}}[]
-    ordered_parts!(transfers, context, stage, stage.plan.kernel.order, share_point(stage.plan.grid, share, 1, round))
+    ordered_parts!(transfers, context, stage, stage.plan.kernel.order, share_point(stage.plan.reach, share, 1, round))
     return transfers
 end
 
@@ -655,7 +668,7 @@ function header_words(design::TileDesign, stages::Vector{StageLaunch})
             )
             Int32(x)
         end
-        grid = stage.plan.grid
+        grid = stage.plan.reach
         for share in launch_shares(grid), r in 1:CORE_ROWS
             here, next = share_point(grid, share, r, 0), share_point(grid, share, r, 1)
             point(axis) = get(here, GridAxis(axis), 1)
@@ -748,7 +761,7 @@ function launch_program(design::TileDesign, stages::Vector{StageLaunch}, lengths
         # endpoints, the transfer of their header and the transfers of their
         # last rounds.
         by_round = Any[]
-        for share in launch_shares(stage.plan.grid)
+        for share in launch_shares(stage.plan.reach)
             c = share.column
             context = let share = share
                 slot -> StreamContext(design, stage, slot, share, lengths, layout.filler)

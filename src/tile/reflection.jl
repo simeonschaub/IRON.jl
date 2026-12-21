@@ -100,7 +100,7 @@ function NPUTile.report(io::IO, call::TileCall; program::Bool = false)
     kernel = analyzed(call)
     plan = plan_launch(
         kernel; sizes = map(size, array_arguments(call)), call.grid, integers = integer_values(call),
-        reach = grid_reach(call.grid),
+        reach = grid_reach(call.grid, in_place(kernel)),
     )
     design = kernel_design(kernel)
     core = only(design.plans)
@@ -125,7 +125,7 @@ function NPUTile.report(io::IO, call::TileCall; program::Bool = false)
         padding > 0 && print(io, "; ", padding, " bytes of padding to an object of ", object)
         println(io)
     end
-    shares = launch_shares(call.grid)
+    shares = launch_shares(plan.reach)
     println(io, "  the grid is dealt to ", length(shares), " columns of 4 cores, ", join(unique(s.rounds for s in shares), " or "), " rounds each")
     used = core_bytes(streams, design.pool, design.words; design.shared)
     println(
@@ -291,7 +291,7 @@ function NPUTile.candidates(f, args...; grid = nothing, candidates = nothing)
             problem = fits ? nothing : "a core needs $(memory + TILE_STACK + TILE_CORE_DATA) bytes of its $CORE_MEMORY"
             plan_launch(
                 kernel; sizes = map(size, array_arguments(call)), call.grid, integers = integer_values(call),
-                reach = grid_reach(call.grid),
+                reach = grid_reach(call.grid, in_place(kernel)),
             )
             push!(found, (; tiles, fits, memory, grid = call.grid, problem))
         catch e

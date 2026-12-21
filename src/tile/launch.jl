@@ -405,8 +405,10 @@ function launch_parts(design::CompiledTileDesign, kinds, stages::Vector{TileStag
     buffers = map(stages) do stage
         Dict{Int, Int}(arg => b for (arg, b) in zip(stage.kernel.arrays, stage.arrays))
     end
-    plan(stage, sizes) =
-        plan_launch(stage.kernel; sizes, stage.grid, stage.integers, reach = grid_reach(stage.grid))
+    plan(stage, of, sizes) = plan_launch(
+        stage.kernel; sizes = [sizes[of[arg]] for arg in stage.kernel.arrays], stage.grid, stage.integers,
+        reach = grid_reach(stage.grid, in_place(stage.kernel, of)),
+    )
     # The size every array needs to hold all tiles whole. A stage sees an
     # array as padded as any stage needs it, so plan until the sizes settle.
     padded = Any[size(a) for a in arrays]
@@ -426,7 +428,7 @@ function launch_parts(design::CompiledTileDesign, kinds, stages::Vector{TileStag
     end
     plans = LaunchPlan[]
     while true
-        plans = LaunchPlan[plan(stage, [padded[of[arg]] for arg in stage.kernel.arrays]) for (stage, of) in zip(stages, buffers)]
+        plans = LaunchPlan[plan(stage, of, padded) for (stage, of) in zip(stages, buffers)]
         settled = true
         for (planned, of) in zip(plans, buffers), m in planned.mappings
             b = of[m.access.arg]
