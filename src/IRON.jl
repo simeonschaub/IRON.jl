@@ -144,6 +144,7 @@ include("tile/lower.jl")
 include("tile/design.jl")
 include("tile/grid.jl")
 include("tile/launch.jl")
+include("tile/cost.jl")
 include("tile/reflection.jl")
 include("fuse/tiles.jl")
 # The library kernels are part of `NPUTile`, and use what the files above define.

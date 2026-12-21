@@ -35,6 +35,15 @@ Filter = Main.internal
 Pages = Main.sources("tile/grid.jl")
 ```
 
+## The time of a launch
+
+```@autodocs
+Modules = [IRON, IRON.NPUTile]
+Public = false
+Filter = Main.internal
+Pages = Main.sources("tile/cost.jl")
+```
+
 ## The code of a core
 
 ```@autodocs

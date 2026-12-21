@@ -359,7 +359,17 @@ end
 
 # The program of the launch of `stages` on `design`, and what its host buffers
 # are: see `make_launch`.
-function launch_parts(design::CompiledTileDesign, kinds, stages::Vector{TileStage}, arrays; whole_stores::Bool = false)
+launch_parts(design::CompiledTileDesign, kinds, stages::Vector{TileStage}, arrays; whole_stores::Bool = false) = launch_parts(
+    design.design, design.shims, kinds, stages, Dims[size(a) for a in arrays], Type[eltype(a) for a in arrays]; whole_stores,
+)
+
+# The same for the tile design `d`, not compiled, whose FIFOs have the shim
+# tiles `shims` (`nothing` if not known), and host buffers of `sizes` and
+# `eltypes`: what [`launch_estimate`](@ref) reads a launch from.
+function launch_parts(
+        d::TileDesign, shims, kinds, stages::Vector{TileStage}, sizes::Vector{Dims}, eltypes::Vector{Type};
+        whole_stores::Bool = false,
+    )
     buffers = map(stages) do stage
         Dict{Int, Int}(arg => b for (arg, b) in zip(stage.kernel.arrays, stage.arrays))
     end
@@ -367,10 +377,10 @@ function launch_parts(design::CompiledTileDesign, kinds, stages::Vector{TileStag
         plan_launch(stage.kernel; sizes, stage.grid, stage.integers, reach = grid_reach(stage.grid))
     # The size every array needs to hold all tiles whole. A stage sees an
     # array as padded as any stage needs it, so plan until the sizes settle.
-    padded = Any[size(a) for a in arrays]
+    padded = Any[dims for dims in sizes]
     # What the loads of each array say it is padded with: one mode for a launch,
     # since the host pads an array once.
-    padding = fill(:Undetermined, length(arrays))
+    padding = fill(:Undetermined, length(sizes))
     for (stage, of) in zip(stages, buffers), access in stage.kernel.accesses
         b, mode = of[access.arg], access.padding
         mode === :Undetermined && continue
@@ -395,7 +405,7 @@ function launch_parts(design::CompiledTileDesign, kinds, stages::Vector{TileStag
     end
     # What the stages store into, and what they load that the arrays held
     # before the launch: not what an earlier stage stored all of.
-    stores, loads = falses(length(arrays)), falses(length(arrays))
+    stores, loads = falses(length(sizes)), falses(length(sizes))
     for (planned, of) in zip(plans, buffers)
         loaded = Set{Int}(of[m.access.arg] for m in planned.mappings if m.access.kind === :load)
         stored = Set{Int}(of[m.access.arg] for m in planned.mappings if m.access.kind === :store)
@@ -408,15 +418,14 @@ function launch_parts(design::CompiledTileDesign, kinds, stages::Vector{TileStag
         StageLaunch(kind, planned, of, Dict{Int, Int}(arg => 0 for arg in keys(of)))
             for (kind, planned, of) in zip(kinds, plans, buffers)
     ]
-    d = design.design
     H = d.streams.eltypes[OWN_STREAM]
     layout = header_layout(d, length(launched))
     lengths = fill(layout.length, TILE_BUFFERS)
-    eltypes = fill!(Vector{Type}(undef, TILE_BUFFERS), H)
-    for (b, a) in enumerate(arrays)
-        lengths[b], eltypes[b] = prod(padded[b]), eltype(a)
+    types = fill!(Vector{Type}(undef, TILE_BUFFERS), H)
+    for b in eachindex(sizes)
+        lengths[b], types[b] = prod(padded[b]), eltypes[b]
     end
-    program = launch_program(d, launched, lengths, eltypes; design.shims)
+    program = launch_program(d, launched, lengths, types; shims)
     return (; program, stages = launched, layout, padded, padding, stores, loads)
 end
 
