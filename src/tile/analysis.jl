@@ -750,7 +750,7 @@ function last_origins(accesses::Vector{TileAccess}, ends::Dict{Int, Dims}, farth
 end
 
 """
-    plan_launch(kernel; sizes, grid, integers = (), reach = grid, ends = sizes) -> LaunchPlan
+    plan_launch(kernel; sizes, grid, integers = (), reach = grid, buffers = sizes) -> LaunchPlan
 
 What a launch of the analyzed `kernel` moves, on arrays of `sizes` (one for
 every array argument, in order), with the grid `grid` and the values `integers`
@@ -759,10 +759,14 @@ those it is shared along, and the iterations of the loops around it. A tile
 that starts before its array is an error; one that ends past it makes the
 array's `padded` size larger than it is. `reach` gives the points along every
 grid axis that tiles are moved for, where those are more than the grid has.
-`ends` are the sizes of the arrays that tiles with `edge = :overlap` end with,
-where `sizes` are those of arrays that a launch pads.
+
+`buffers` are the sizes of the host buffers of the arrays, where a launch pads
+them for all its stages: the tiles are laid out in those. The kernel sees the
+arrays' own `sizes` alone, in `size`, `nt.num_tiles` and `nt.eachtile`, and
+tiles with `edge = :overlap` end with them: a kernel does the same on an
+array of a user's and on one that a launch pads for another stage.
 """
-function plan_launch(kernel::TileKernel; sizes, grid, integers = (), reach = grid, ends = sizes)
+function plan_launch(kernel::TileKernel; sizes, grid, integers = (), reach = grid, buffers = sizes)
     grid, reach = Dims(grid), Dims(reach)
     name = kernel.f
     length(sizes) == length(kernel.arrays) ||
@@ -773,11 +777,11 @@ function plan_launch(kernel::TileKernel; sizes, grid, integers = (), reach = gri
     kernel.axes <= length(grid) || throw(
         KernelError("the tile kernel `$name` uses axis $(kernel.axes) of the grid, and the grid $grid has $(length(grid))")
     )
-    by_arg = Dict{Int, Dims}()
-    for (arg, dims) in zip(kernel.arrays, sizes)
+    by_arg, buffer_of = Dict{Int, Dims}(), Dict{Int, Dims}()
+    for (arg, dims, buffer) in zip(kernel.arrays, sizes, buffers)
         N = ndims(kernel.argtypes.parameters[arg])
         length(dims) == N || throw(KernelError("argument $arg of `$name` is an array of $N dimensions, and its size is given as $dims"))
-        by_arg[arg] = Dims(dims)
+        by_arg[arg], buffer_of[arg] = Dims(dims), Dims(buffer)
     end
     env = LaunchValues(
         kernel, by_arg, grid, Dict{Int, Int}(arg => Int(v) for (arg, v) in zip(kernel.integers, integers)),
@@ -800,14 +804,14 @@ function plan_launch(kernel::TileKernel; sizes, grid, integers = (), reach = gri
             (evaluate_affine(i, merge(known[a.number], corner)) - 1) * a.step[d]
         end
     end
-    lasts = last_origins(made, Dict{Int, Dims}(zip(kernel.arrays, map(Dims, ends))), farthest)
+    lasts = last_origins(made, by_arg, farthest)
     for a in made
         variables = unique!(collect(IndexVariable, Iterators.flatten(keys(i.terms) for i in a.index)))
         axes = sort!(Int[v.axis for v in variables if v isa GridAxis])
         counters = sort!(Int[v.loop for v in variables if v isa LoopCounter])
         values = known[a.number]
         dims = by_arg[a.arg]
-        padded = collect(dims)
+        padded = collect(max.(dims, buffer_of[a.arg]))
         # The corners of the index space reach the extremes of an affine index.
         lows = copy(values)
         for d in eachindex(a.shape)

@@ -340,6 +340,22 @@ end
         first(few[1]) === first(few[2]) && @test last(few[1]) == last(few[2])
         @test sum(last(few[1])) <= 64
     end
+    # A result that a launch pads for a later stage, which loads it in taller
+    # tiles, is laid out in its padded buffer, and the kernel sees its own
+    # rows: as many tiles as on an array of a user's.
+    held = IRON.fused_kernel(
+        IRON.fused_columns_parts!,
+        Tuple{
+            IRON.NPUTile.TileArray{BFloat16, 2}, IRON.NPUTile.TileArray{BFloat16, 2}, IRON.NPUTile.TileArray{BFloat16, 2}, Int,
+            typeof(IRON.NPUTile.Constant((64, 8, 112, 320, 112))), Type{BFloat16},
+        }, nothing,
+    )
+    for rows in (320, 384)
+        sizes = ((300, 1000), (300, 784), (784, 1000))
+        plan = IRON.plan_launch(held; sizes, buffers = ((rows, 1000), sizes[2:end]...), grid = (125,), integers = (7,))
+        @test sort!(unique(reduce(vcat, (m.trips for m in plan.mappings)))) == [5, 7]
+        @test only(m.padded for m in plan.mappings if m.access.kind === :store) == (rows, 1000)
+    end
     # The sequence waits for the transfers of a channel in the order in which
     # they were started, as the channel reports them, and never has more than
     # a shim tile has descriptors for: also in the last round of a column with
