@@ -284,6 +284,25 @@ function while_and(a::Buf, b::Buf)
     return nothing
 end
 
+# A helper of a cost far beyond that at which Julia leaves a function out of line.
+# The kernel uses its result.
+function many_steps(x::Int32)
+    Base.Cartesian.@nexprs 4000 i -> (x = x * Int32(3) + Int32(i))
+    return x
+end
+calls_large_function!(a::Buf, b::Buf) = (b[1] = many_steps(a[1]); nothing)
+
+# A helper that calls a function without a method for its argument.
+squared_logarithm(x) = log(x) * log(x)
+@noinline rejects(x) = throw(DomainError(x))
+@noinline checked_logarithm(v, x) = x > 0 ? log(v) : rejects(x)
+const LOGARITHM_LINE = @__LINE__() + 3
+function takes_logarithm!(a::Buf, b::Buf)
+    v = vload(Vec{16, Int32}, a, 1)
+    vstore!(squared_logarithm(v), b, 1)
+    return nothing
+end
+
 # A generated kernel, and a generated helper that is not inlined, each with a loop.
 @generated function generated_add!(a::Tile{T, Tuple{N}}, b::Tile{T, Tuple{N}}) where {T, N}
     return quote
@@ -734,6 +753,18 @@ end
         @test_throws ["no lowering for core.loop", "a step known only at run time"] lower(steps_at_run_time, Tuple{Buf, Buf})
         @test_throws ["no lowering for core.loop", "`&&` in the condition of a `while`"] lower(while_and, Tuple{Buf, Buf})
         @test_throws ["no lowering for core.loop", "`i % Int32` for `Int32(i)`"] lower(checked_counter!, Tuple{Buf, Buf})
+        # The error names the call that has no method, inside whatever functions.
+        @test_throws ["always throws: `log` has no method for (Vec{16, Int32})", "at $here:$LOGARITHM_LINE"] lower(
+            takes_logarithm!, Tuple{Buf, Buf}
+        )
+        # A check that throws on purpose is not what is wrong with the kernel.
+        @test_throws "always throws: `log` has no method for (Vec{16, Int32})" lower(Tuple{Buf, Buf}) do a, b
+            checked_logarithm(vload(Vec{16, Int32}, a, 1), a[1])
+            return nothing
+        end
+        @test_throws "always throws: it throws a DomainError" lower((a, b) -> rejects(a[1]), Tuple{Buf, Buf})
+        # A function is inlined whatever its size.
+        @test count("arith.muli", lower(calls_large_function!, Tuple{Buf, Buf})) == 4000
         # A `while` loop is supported.
         @test occursin("scf.while", lower(copies_until_zero, Tuple{Buf, Buf}))
     end
