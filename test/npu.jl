@@ -271,10 +271,29 @@ if npu_present()
             x, y = BFloat16.(FLOATS), BFloat16.(reverse(FLOATS))
             fs = ((x, y) -> -x, (x, y) -> abs(x), (x, y) -> ifelse(x < y, x, y), (x, y) -> ifelse(x == y, x, -y))
             @test agrees(on_core(fs, x, y), fs, x, y)
+            # Orders and signs of `Float16` and `BFloat16`, which a core computes as `Float32`.
+            for T in (Float16, BFloat16)
+                x, y = T.(ORDERED_FLOATS[1]), T.(ORDERED_FLOATS[2])
+                fs = (
+                    (x, y) -> ifelse(x < y, x, y), (x, y) -> ifelse(x <= y, x, -y), (x, y) -> max(x, y), (x, y) -> min(x, y),
+                    (x, y) -> ifelse(cmp(x, y) < 0, x, y), (x, y) -> ifelse(isless(x, y), x, y), (x, y) -> sign(x),
+                    (x, y) -> copysign(x, y),
+                )
+                T === BFloat16 && (fs = fs[[1, 2, 5, 6, 7, 8]])
+                @test agrees(on_core(fs, x, y), fs, x, y)
+            end
             x, y = INTEGERS, COUNTS
             @test agrees(on_core(INTEGER_FUNCTIONS, x, y), INTEGER_FUNCTIONS, x, y)
             x, y = INTEGERS, Float32.(COUNTS) .- 0.5f0
             @test agrees(on_core(INT_FUNCTIONS, x, y, Float32), INT_FUNCTIONS, x, y)
+            for T in (Int8, Int16, Int32, UInt8, UInt16, UInt32)
+                x, y = ORDERED_INTEGERS[1] .% T, ORDERED_INTEGERS[2] .% T
+                @test agrees(on_core(ORDER_FUNCTIONS, x, y, Int32), ORDER_FUNCTIONS, x, y)
+            end
+            x, y = ORDERED_FLOATS
+            @test agrees(on_core(ORDER_FUNCTIONS, x, y, Int32), ORDER_FUNCTIONS, x, y)
+            x, y = INTEGERS, reverse(INTEGERS)
+            @test agrees(on_core(BOOL_FUNCTIONS, x, y), BOOL_FUNCTIONS, x, y)
             x, y = BFloat16.(COUNTS), Float32.(INTEGERS)
             fs = ((x, y) -> Float32(Int(unsafe_trunc(Int32, x)) + 1),)
             @test agrees(on_core(fs, x, y, Float32), fs, x, y)

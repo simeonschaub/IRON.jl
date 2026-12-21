@@ -145,15 +145,16 @@ A comparison of floats is a call of compiler-rt as well, on numbers widened to f
 the core's own bf16 comparison takes negative zero as less than zero.
 
 What a kernel can do with single numbers: of integers it has `+`, `-`, `*`, `÷`,
-`%`, `&`, `|`, `xor`, `~`, the comparisons, `abs`, `sign`, `flipsign`, `count_ones`,
-`leading_zeros`, `trailing_zeros`, and shifts by a literal or by an unsigned count.
-Of `Float32` it has `+`, `-`, `*`, `/`, `muladd` (a rounded product and a rounded
-sum), the comparisons, `abs`, `sign`, `copysign`, `max` and `min`, powers with a
-literal integer from -2 to 3, and conversions to and from integers (to those of 32
-bits or fewer); of `BFloat16` the same but `max`, `min` and the conversion from an
-integer. `sqrt`, `exp` and the rounding functions are not among them. A kernel that
-calls a function without a method for its arguments is rejected with an error that
-names the function and the line.
+`%`, `&`, `|`, `xor`, `~`, the comparisons, `cmp`, `abs`, `sign`, `flipsign`,
+`count_ones`, `leading_zeros`, `trailing_zeros`, and shifts by a literal or by an
+unsigned count. Of `Float32` it has `+`, `-`, `*`, `/`, `muladd` (a rounded product
+and a rounded sum), the comparisons, `cmp`, `isless`, `isequal`, `isnan`, `abs`,
+`sign`, `copysign`, `max` and `min`, powers with a literal integer from -2 to 3, and
+conversions to and from integers (to those of 32 bits or fewer); of `BFloat16` the
+same but `max`, `min` and the conversion from an integer. `sqrt`, `exp` and the
+rounding functions are not among them. A kernel that calls a function without a
+method for its arguments is rejected with an error that names the function and the
+line.
 
 `_MM_COMBOS` in `aie/iron/kernels/linalg.py` lists every type combination the
 accelerator multiplies in hardware -- `(i8,i8) (i8,i16) (i8,i32) (i16,i16)

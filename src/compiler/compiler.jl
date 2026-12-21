@@ -471,8 +471,10 @@ function emit_call!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
                 source = cast(source, index)
             end
         end
+        # A `Bool` is one bit in MLIR and a byte in Julia.
+        builder = value_type(kc, ops[2]) === Bool ? arith.extui : T === Bool ? arith.trunci : arith.bitcast
         kc.values[ssa] = IR.type(source) == out ? source :
-            push_result!(block, arith.bitcast(source; out, location = loc(kc.ctx)))
+            push_result!(block, builder(source; out, location = loc(kc.ctx)))
         return nothing
     end
 

@@ -92,6 +92,22 @@ const COUNTS = Int32[0, 1, 2, 3, 5, 8, 31, 32, 33, 40, 31, 0, 30, 4, 16, 7]
 # Julia's `Int` is an `index` in MLIR, unlike every other integer.
 const INT_FUNCTIONS = ((x, y) -> Float32(Int(x)), (x, y) -> Float32(Int(unsafe_trunc(Int32, y)) + x), (x, y) -> Float32(Int(x) - 1) * y)
 
+# Orders of numbers of one type, and what `Bool` converts to and from, as `Int32`.
+const ORDER_FUNCTIONS = (
+    (x, y) -> cmp(x, y) % Int32, (x, y) -> Int32(isless(x, y)), (x, y) -> cmp(y, x) < 0 ? Int32(3) : Int32(4),
+    (x, y) -> Int32(isless((x, y), (y, x))),
+)
+# Pairs of numbers to order: each against another and against itself, and the
+# zeros of both signs against each other.
+const ORDERED_INTEGERS = ([INTEGERS; INTEGERS], [reverse(INTEGERS); INTEGERS])
+const ORDERED_FLOATS = (Float32[FLOATS; FLOATS; 0; -0.0], Float32[reverse(FLOATS); FLOATS; -0.0; 0])
+const BOOL_FUNCTIONS = (
+    (x, y) -> Int32((x < y) % Int8), (x, y) -> Int32(Int8(x < y)), (x, y) -> Int32(UInt8(x < y)),
+    (x, y) -> Int32((x < y) % Int16), (x, y) -> Int32(x < y), (x, y) -> (x < y) % UInt32 % Int32,
+    (x, y) -> Int(x < y) % Int32, (x, y) -> ifelse(x % Bool, x, y), (x, y) -> ifelse(Int(x) % Bool, x, y),
+    (x, y) -> unsafe_trunc(Int32, Float32(x < y)), (x, y) -> ((x < y) + (x == y)) % Int32,
+)
+
 @testset "functions of single numbers" begin
     # The sign of a float is its highest bit.
     @test occursin(r"arith\.xori .*i32", elementwise(-, Float32))
@@ -111,6 +127,10 @@ const INT_FUNCTIONS = ((x, y) -> Float32(Int(x)), (x, y) -> Float32(Int(unsafe_t
     @test occursin("arith.shrsi", elementwise(abs, Int32))
     # Not two comparisons that select one of three numbers, which Peano cannot compile.
     @test count("arith.cmpi", elementwise(sign, Int32)) == 2 && count("arith.constant", elementwise(sign, Int32)) == 3
+    # Nor for `cmp`, which has no selection.
+    @test !occursin("arith.select", elementwise(x -> cmp(x, Int32(3)) % Int32, Int32))
+    # A `Bool` is one bit in MLIR and a byte in Julia.
+    @test occursin(r"arith\.extui .* : i1 to i8", elementwise(x -> (x < Int32(3)) % Int8, Int32, Int8))
     # A count that is not a literal may be the width or more, which MLIR leaves
     # undefined.
     ir = elementwise(x -> x << (x % UInt32), Int32)
@@ -158,6 +178,14 @@ const INT_FUNCTIONS = ((x, y) -> Float32(Int(x)), (x, y) -> Float32(Int(unsafe_t
         @test agrees(on_host(INTEGER_FUNCTIONS, INTEGERS, COUNTS), INTEGER_FUNCTIONS, INTEGERS, COUNTS)
         x, y = INTEGERS, Float32.(COUNTS) .- 0.5f0
         @test agrees(on_host(INT_FUNCTIONS, x, y, Float32), INT_FUNCTIONS, x, y)
+        for T in (Int8, Int16, Int32, UInt8, UInt16, UInt32)
+            x, y = ORDERED_INTEGERS[1] .% T, ORDERED_INTEGERS[2] .% T
+            @test agrees(on_host(ORDER_FUNCTIONS, x, y, Int32), ORDER_FUNCTIONS, x, y)
+        end
+        x, y = ORDERED_FLOATS
+        @test agrees(on_host(ORDER_FUNCTIONS, x, y, Int32), ORDER_FUNCTIONS, x, y)
+        x, y = INTEGERS, reverse(INTEGERS)
+        @test agrees(on_host(BOOL_FUNCTIONS, x, y), BOOL_FUNCTIONS, x, y)
     end
 end
 

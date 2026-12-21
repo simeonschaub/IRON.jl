@@ -93,5 +93,13 @@ Base.Experimental.@overlay IRONMethodTable function Base.steprange_last(
     return stop > start ? stop - remain : stop + remain
 end
 
-# LLVM makes Base's two comparisons one `llvm.scmp`, which Peano cannot compile.
+# LLVM makes the two comparisons of Base's `sign` and `cmp` one `llvm.scmp` or
+# `llvm.ucmp`, which Peano cannot compile. It leaves these forms as they are.
 Base.Experimental.@overlay IRONMethodTable Base.sign(x::Base.BitSigned) = max(min(x, one(x)), -one(x))
+Base.Experimental.@overlay IRONMethodTable Base.cmp(x::Base.BitInteger, y::Base.BitInteger) = 2 * (y < x) + (x == y) - 1
+Base.Experimental.@overlay IRONMethodTable Base.cmp(x::T, y::T) where {T <: Base.IEEEFloat} =
+    2 * isless(y, x) + isequal(x, y) - 1
+
+# Base's `isequal` is the intrinsic `fpiseq`, which has no operation in MLIR.
+Base.Experimental.@overlay IRONMethodTable Base.isequal(x::T, y::T) where {T <: Base.IEEEFloat} =
+    (isnan(x) & isnan(y)) | (Base._fpint(x) == Base._fpint(y))
