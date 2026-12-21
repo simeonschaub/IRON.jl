@@ -129,6 +129,7 @@ export @fuse, MatMul, mul!, Fused, matmul_program, matmul_transposed_program
 export shift_round_saturate
 export QuantizedMatrix
 
+public compile, run!, instructions, close_design!, CompiledProgram, Sequence
 public inverse_sqrt, logistic
 
 end # module

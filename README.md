@@ -72,6 +72,19 @@ flags and the toolchain artifacts, so compiling the same design again, in this
 session or a later one, does not run `aiecc`. Pass `cache = false` to compile
 regardless.
 
+The host's part of a design, its runtime sequence, can be replaced without compiling
+the cores again. A design compiled with `checkpoint = true` keeps what `aiecc` made of
+it up to the placed and routed cores, and `IRON.instructions` makes the instructions of
+another program's sequence from that, in a fraction of a second. The two programs have
+the same workers and FIFOs, and may differ in the sizes of the host's buffers and in
+what is transferred when, for example to process more data with the same cores:
+
+```julia
+compiled = IRON.compile(program(1024); checkpoint = true)
+sequence = IRON.instructions(compiled, program(4096))
+IRON.run!(sequence, a, b)            # on the design of `compiled`
+```
+
 ## How kernels are compiled
 
 `Tile{T,Dims}` is an empty marker type standing for a `memref<...>`. It is never

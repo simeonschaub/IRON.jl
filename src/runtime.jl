@@ -115,14 +115,21 @@ end
 
 A [`Program`](@ref) lowered to an xclbin plus its NPU instruction stream, ready
 to run. Both are held in memory, so a later compile that writes to the same
-directory does not change what this design runs. The XRT launch context and the instruction buffer are opened lazily on
-the first [`run!`](@ref) and reused thereafter; they are released with the
-`CompiledProgram` by the garbage collector.
+directory does not change what this design runs. A program compiled with
+`checkpoint = true` also keeps its placed design, from which
+[`instructions`](@ref) makes the instructions of other runtime sequences that run
+on the same xclbin. The XRT launch context and the instruction buffer are opened lazily on
+the first [`run!`](@ref) and reused thereafter; they are released by
+[`close_design!`](@ref), or with the `CompiledProgram` by the garbage collector.
 """
 mutable struct CompiledProgram
     program::Program
     xclbin::Vector{UInt8}
     insts::Vector{UInt32}
+    # What `aiecc` saved of the build at the placed and routed design, kept when
+    # the program was compiled with `checkpoint = true` so that other runtime
+    # sequences can be run on it (see `instructions`); `nothing` otherwise.
+    checkpoint::Union{Nothing, Checkpoint}
     # The launch context and instruction buffer, opened lazily on the first run! and
     # reused. `nothing` until then; the XRT objects are released with the CompiledProgram
     # by the GC. `xclbin_obj` and `hwctx` are held only to keep the kernel usable.
@@ -130,7 +137,15 @@ mutable struct CompiledProgram
     hwctx::Union{XRT.XRTWrap.HwContext, Nothing}
     kernel::Union{XRT.XRTWrap.Kernel, Nothing}
     instr_bo::Union{Bo, Nothing}
+    # The `Sequence`s that have an instruction buffer on this design while it is
+    # open, which is closed with it. Weak: a sequence nothing else refers to is
+    # released by the GC.
+    sequences::Vector{WeakRef}
 end
+
+# A design that is not open.
+CompiledProgram(program, xclbin, insts, checkpoint = nothing) =
+    CompiledProgram(program, xclbin, insts, checkpoint, nothing, nothing, nothing, nothing, WeakRef[])
 
 # The identity of an artifact directory is its content hash, which is the name the
 # package manager stores it under. Any other directory (a development override, a
@@ -147,6 +162,28 @@ function pack_design(xclbin::Vector{UInt8}, insts::Vector{UInt8})
     io = IOBuffer()
     write(io, htol(UInt64(length(xclbin))), xclbin, insts)
     return take!(io)
+end
+
+# Byte vectors end to end, each after its length as a little-endian UInt64.
+function pack_parts(parts::AbstractVector{<:AbstractVector{UInt8}})
+    io = IOBuffer()
+    for part in parts
+        write(io, htol(UInt64(length(part))), part)
+    end
+    return take!(io)
+end
+
+function unpack_parts(bytes::Vector{UInt8})
+    parts = Vector{UInt8}[]
+    at = 1
+    while at <= length(bytes)
+        at + 7 <= length(bytes) || error("IRON: compiled design is truncated")
+        n = Int(ltoh(only(reinterpret(UInt64, bytes[at:(at + 7)]))))
+        at + 7 + n <= length(bytes) || error("IRON: compiled design is truncated")
+        push!(parts, bytes[(at + 8):(at + 7 + n)])
+        at += 8 + n
+    end
+    return parts
 end
 
 function unpack_design(bytes::Vector{UInt8})
@@ -182,7 +219,7 @@ end
 
 """
     compile(program; path = nothing, workdir = nothing, flags = String[], verbose = false,
-            cache = true) -> CompiledProgram
+            cache = true, checkpoint = false) -> CompiledProgram
 
 Generate `program`'s MLIR, compile it to an NPU xclbin + instruction stream with
 `aiecc`/Peano, and wrap the result. `path`, if given, is where the `.mlir` is
@@ -192,7 +229,9 @@ and what `aiecc` leaves there. Without one it is made in a temporary directory
 that is removed afterwards, unless the build fails with an error that names a log
 in it (see `in_workdir`).
 `peano` overrides the Peano/llvm-aie install used for per-core codegen and linking
-(see [`aiecc_compile`](@ref)).
+(see [`aiecc_compile`](@ref)). With `checkpoint = true` the placed design is kept
+as well, which [`instructions`](@ref) needs to make other runtime sequences for
+this design.
 
 With `cache = true` the compiled design is kept in Julia's on-disk object cache
 (see `CompilerCaching.ObjCache`), keyed on the MLIR, `flags` and the toolchain
@@ -208,9 +247,10 @@ function compile(
         flags::AbstractVector{<:AbstractString} = String[],
         verbose::Bool = false,
         cache::Bool = true,
+        checkpoint::Bool = false,
     )
     workdir === nothing && return in_workdir() do dir
-        compile(p; path, workdir = dir, peano, flags, verbose, cache)
+        compile(p; path, workdir = dir, peano, flags, verbose, cache, checkpoint)
     end
     isdir(workdir) || mkpath(workdir)
     mlir = generate_mlir(p)
@@ -218,21 +258,153 @@ function compile(
     write(mlir_file, mlir)
     xclbin_file = joinpath(workdir, "design.xclbin")
     build = function ()
-        xclbin, insts = aiecc_compile(mlir_file; workdir, xclbin = xclbin_file, peano, flags, verbose)
-        return pack_design(read(xclbin), read(insts))
+        saved = checkpoint ? joinpath(workdir, "checkpoint") : nothing
+        xclbin, insts = aiecc_compile(
+            mlir_file; workdir, xclbin = xclbin_file, peano, flags, verbose, checkpoint = saved,
+        )
+        checkpoint || return pack_design(read(xclbin), read(insts))
+        kept = read_checkpoint(saved, basename(insts))
+        return pack_parts([read(xclbin), read(insts), map(Vector{UInt8}, (kept.manifest, kept.design, kept.insts))...])
     end
     # aiecc, the Peano tools it runs, and xclbinutil from XRT all shape the output.
     toolchain = map(artifact_identity, (mlir_aie_jll.artifact_dir, peano, xrt_jll.artifact_dir))
     packed = if cache && !any(isnothing, toolchain)
         ObjCache.get!(
-            build, "IRON/design", toolchain..., join(flags, '\0'), mlir;
-            schema = 1, persistable = true,
+            build, checkpoint ? "IRON/checkpointed-design" : "IRON/design",
+            toolchain..., join(flags, '\0'), mlir;
+            schema = checkpoint ? 2 : 1, persistable = true,
         )
     else
         build()
     end
+    if checkpoint
+        xclbin, insts, kept... = unpack_parts(packed)
+        length(insts) % sizeof(UInt32) == 0 ||
+            error("IRON: instruction stream is not a whole number of 32-bit words")
+        return CompiledProgram(
+            p, xclbin, collect(reinterpret(UInt32, insts)), Checkpoint(map(String, kept)...)
+        )
+    end
     xclbin, insts = unpack_design(packed)
-    return CompiledProgram(p, xclbin, insts, nothing, nothing, nothing, nothing)
+    return CompiledProgram(p, xclbin, insts)
+end
+
+"""
+    Sequence
+
+The NPU instructions of a runtime sequence for a [`CompiledProgram`](@ref) that
+was compiled for another: see [`instructions`](@ref). Run it with
+[`run!`](@ref)`(sequence, arrays...)`. Its instruction buffer is uploaded on the
+first run and reused, and released when its design is closed
+([`close_design!`](@ref)) or with the `Sequence` by the garbage collector.
+"""
+mutable struct Sequence
+    design::CompiledProgram
+    program::Program
+    insts::Vector{UInt32}
+    instr_bo::Union{Bo, Nothing}
+    # The kernel the instruction buffer was allocated for: a design that is closed
+    # and opened again has another.
+    kernel::Union{XRT.XRTWrap.Kernel, Nothing}
+end
+
+"""
+    instructions(compiled, program; cache = true, workdir = nothing) -> Sequence
+
+The instructions of `program`'s runtime sequence for the design `compiled`, which
+was compiled with `checkpoint = true` for another program: the two must be the
+same but for the host's transfers and the sizes of the host buffers, which is to
+say the same workers, links and FIFOs, and as many buffers. Only the runtime
+sequence is generated and lowered to instructions; no core is compiled and the
+xclbin is `compiled`'s, so this takes a fraction of a second where compiling the
+program would take aiecc's whole build. The workers are compared as they are
+given, not compiled: the same kernels with the same arguments and endpoints, so a
+kernel that is defined again with other code is the caller's to know of. `aiecc`
+makes the instructions with the flags and the toolchain `compiled` was built with.
+
+With `cache = true` the instructions are kept in the on-disk object cache, keyed
+on what `aiecc` saved of the design and on the sequence, as [`compile`](@ref)
+keeps designs. `aiecc` runs in `workdir`, a temporary directory if none is given,
+as for `compile`.
+"""
+function instructions(
+        c::CompiledProgram, p::Program; cache::Bool = true,
+        workdir::Union{Nothing, AbstractString} = nothing,
+    )
+    workdir === nothing && return in_workdir(dir -> instructions(c, p; cache, workdir = dir))
+    c.checkpoint === nothing && error(
+        "IRON: a design runs other runtime sequences only if it was compiled with \
+        `checkpoint = true`"
+    )
+    q = c.program
+    p.device === q.device || error("IRON: the program is for $(p.device), the design for $(q.device)")
+    length(p.argtypes) == length(q.argtypes) || error(
+        "IRON: the design takes $(length(q.argtypes)) host buffers, and a sequence \
+        on it must too; this one takes $(length(p.argtypes))"
+    )
+    known = Dict(f.name => f for f in fifos(q))
+    for t in transfers(p.runtime)
+        f = t.endpoint.fifo
+        g = get(known, f.name, nothing)
+        (g !== nothing && tiletype(g) === tiletype(f) && g.consumer === f.consumer) || error(
+            "IRON: the sequence moves $(tiletype(f)) objects through FIFO \"$(f.name)\", \
+            which the design does not have"
+        )
+        producers, consumers = holders(q, f.name)
+        host = t.endpoint.port === Produce ? producers : consumers
+        any(h -> h.kind === :host, host) || error(
+            "IRON: the sequence $(t.endpoint.port === Produce ? "fills" : "drains") FIFO \
+            \"$(f.name)\", which the host does not $(t.endpoint.port === Produce ? "fill" : "drain") in the design"
+        )
+    end
+    difference = design_difference(q, p)
+    difference === nothing || error("IRON: the sequence's program is not the design's: $difference")
+    sequence = generate_sequence(p)
+    build() = reinterpret(UInt8, aiecc_instructions(c.checkpoint, sequence; workdir))
+    toolchain = artifact_identity(mlir_aie_jll.artifact_dir)
+    bytes = if cache && toolchain !== nothing
+        ObjCache.get!(
+            () -> collect(build()), "IRON/instructions", toolchain,
+            c.checkpoint.manifest, c.checkpoint.design, sequence; schema = 2, persistable = true,
+        )
+    else
+        collect(build())
+    end
+    return Sequence(c, p, collect(reinterpret(UInt32, bytes)), nothing, nothing)
+end
+
+# What differs between the designs of the programs `q` and `p`, outside of their
+# runtime sequences and host buffers, as far as it is seen without compiling them:
+# their workers, links and FIFOs; or `nothing`.
+function design_difference(q::Program, p::Program)
+    a, b = q.runtime, p.runtime
+    length(a.workers) == length(b.workers) ||
+        return "the design and the program have $(length(a.workers)) and $(length(b.workers)) workers"
+    ends(w) = [(e.fifo.name, e.port) for e in w.endpoints]
+    for (i, (v, w)) in enumerate(zip(a.workers, b.workers))
+        for (what, f) in (
+                ("kernel", w -> w.kernel), ("arguments", w -> w.args), ("endpoints", ends), ("`manual`", w -> w.manual),
+                ("scratch tiles", w -> w.scratch), ("stack size", w -> w.stack_size), ("tile", w -> w.tile),
+            )
+            isequal(f(v), f(w)) || return "worker $i has other $what"
+        end
+    end
+    length(a.links) == length(b.links) ||
+        return "the design has $(length(a.links)) links, the program $(length(b.links))"
+    names(fs) = map(f -> f.name, fs)
+    for (i, (k, l)) in enumerate(zip(a.links, b.links))
+        (names(k.inputs), names(k.outputs), k.src_offsets, k.dst_offsets, k.col) ==
+            (names(l.inputs), names(l.outputs), l.src_offsets, l.dst_offsets, l.col) || return "link $i is another"
+    end
+    known = Dict(f.name => f for f in fifos(q))
+    for f in fifos(p)
+        g = get(known, f.name, nothing)
+        g === nothing && return "the design has no FIFO \"$(f.name)\""
+        fields = (:depth, :to_stream, :from_stream, :consumer, :consumer_depth, :repeat)
+        (tiletype(g) === tiletype(f) && all(x -> isequal(getfield(g, x), getfield(f, x)), fields)) ||
+            return "FIFO \"$(f.name)\" is another"
+    end
+    return nothing
 end
 
 # The designs of this session that hold a hardware context, least recently run
@@ -242,11 +414,19 @@ const OPEN_DESIGNS = WeakRef[]
 """
     close_design!(compiled)
 
-Release the hardware context of `compiled` and what was opened with it. The design
-stays compiled, and opens again when it is next run.
+Release the hardware context of `compiled` and what was opened with it: its
+instruction buffer and those of the [`Sequence`](@ref)s that ran on it. The
+design stays compiled, and opens again when it or one of them is next run.
 """
 function close_design!(c::CompiledProgram)
     @lock DEVICE_LOCK begin
+        for w in c.sequences
+            sequence = w.value
+            sequence === nothing && continue
+            sequence.instr_bo === nothing || finalize(sequence.instr_bo)
+            sequence.instr_bo = sequence.kernel = nothing
+        end
+        empty!(c.sequences)
         for field in (:instr_bo, :kernel, :hwctx, :xclbin_obj)
             object = getfield(c, field)
             object === nothing || finalize(object)
@@ -306,17 +486,19 @@ function _kernel!(c::CompiledProgram)
     return c.kernel
 end
 
-# Upload the instruction stream once, into a cacheable buffer in the bank XRT
-# assigns to kernel argument 1 (the fixed NPU layout: opcode, instr, count, ...).
+# A buffer on the device that holds the instruction stream `insts`: cacheable, in
+# the bank XRT assigns to kernel argument 1 (the fixed NPU layout: opcode, instr,
+# count, ...).
+function upload_instructions(kernel, insts::Vector{UInt32})
+    bo = _bo_alloc(_device!(), sizeof(insts), _group_id(kernel, 1), true)
+    GC.@preserve insts unsafe_copyto!(Ptr{UInt8}(_bo_map(bo)), Ptr{UInt8}(pointer(insts)), sizeof(insts))
+    _bo_sync_to_device(bo)
+    return bo
+end
+
+# Upload the instruction stream of `c` once.
 function _instr_bo!(c::CompiledProgram, kernel)
-    if c.instr_bo === nothing
-        gid = _group_id(kernel, 1)
-        bo = _bo_alloc(_device!(), sizeof(c.insts), gid, true)
-        n = sizeof(c.insts)
-        GC.@preserve c unsafe_copyto!(Ptr{UInt8}(_bo_map(bo)), Ptr{UInt8}(pointer(c.insts)), n)
-        _bo_sync_to_device(bo)
-        c.instr_bo = bo
-    end
+    c.instr_bo === nothing && (c.instr_bo = upload_instructions(kernel, c.insts))
     return c.instr_bo
 end
 
@@ -337,7 +519,7 @@ function check_arguments(p::Program, arrays)
 end
 
 """
-    run!(compiled, arrays...; sync=true) -> nothing
+    run!(compiled, arrays...; sync = true) -> nothing
 
 Run the design on the NPU and wait for it to finish. `arrays` are the NPU-resident
 [`NPUArray`](@ref)s -- one per runtime sequence argument, in order. Their buffers
@@ -368,6 +550,33 @@ function run!(c::CompiledProgram, arrays::NPUArray...; sync::Bool = true)
         bos = Bo[buffer(a) for a in arrays]
         sync && foreach(_bo_sync_to_device, bos)
         _run(kernel, instr, length(c.insts), bos)
+        sync && foreach(_bo_sync_from_device, bos)
+    end
+    return nothing
+end
+
+"""
+    run!(sequence, arrays...; sync = true) -> nothing
+
+Run the [`Sequence`](@ref) `sequence` on its design, as [`run!`](@ref) runs a
+compiled program: `arrays` are its program's host buffers.
+"""
+function run!(s::Sequence, arrays::NPUArray...; sync::Bool = true)
+    check_arguments(s.program, arrays)
+    flush!()
+    foreach(check_defined, arrays)
+    @lock DEVICE_LOCK begin
+        kernel = _kernel!(s.design)
+        if s.instr_bo === nothing || s.kernel !== kernel
+            s.instr_bo === nothing || finalize(s.instr_bo)
+            s.instr_bo = s.kernel = nothing
+            s.instr_bo, s.kernel = upload_instructions(kernel, s.insts), kernel
+            filter!(w -> w.value !== nothing && w.value !== s, s.design.sequences)
+            push!(s.design.sequences, WeakRef(s))
+        end
+        bos = Bo[buffer(a) for a in arrays]
+        sync && foreach(_bo_sync_to_device, bos)
+        _run(kernel, s.instr_bo, length(s.insts), bos)
         sync && foreach(_bo_sync_from_device, bos)
     end
     return nothing

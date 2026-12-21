@@ -653,7 +653,7 @@ end
 
     @testset "closing designs to make room" begin
         # Designs that are not open: closing them finalizes nothing.
-        unopened() = IRON.CompiledProgram(add_one_program(), UInt8[], UInt32[], nothing, nothing, nothing, nothing)
+        unopened() = IRON.CompiledProgram(add_one_program(), UInt8[], UInt32[])
         designs = IRON.OPEN_DESIGNS
         saved = copy(designs)
         try
@@ -1766,6 +1766,7 @@ end
     end
 
     include("dataflow.jl")
+    include("sequences.jl")
     include("linalg.jl")
     include("conv.jl")
     include("npu.jl")

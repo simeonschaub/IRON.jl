@@ -248,6 +248,51 @@ if npu_present()
             @test c == a .- Float32.(b)
         end
 
+        @testset "another sequence on a compiled design" begin
+            rng = Xoshiro(23)
+            compiled = IRON.compile(add_one_words_program(256); checkpoint = true)
+            for n in (256, 1024, 4096)
+                sequence = IRON.instructions(compiled, add_one_words_program(n))
+                x = NPUArray(rand(rng, Int32(-100):Int32(100), n))
+                y = NPUArray(zeros(Int32, n))
+                IRON.run!(sequence, x, y)
+                @test Array(y) == Array(x) .+ Int32(1)
+            end
+            # Closing the design releases the instruction buffers of its
+            # sequences with its own, and a sequence opens it again.
+            sequence = IRON.instructions(compiled, add_one_words_program(1024))
+            x, y = NPUArray(rand(rng, Int32(-100):Int32(100), 1024)), NPUArray(zeros(Int32, 1024))
+            IRON.run!(sequence, x, y)
+            @test sequence.instr_bo !== nothing
+            @test any(w -> w.value === sequence, compiled.sequences)
+            IRON.close_design!(compiled)
+            @test sequence.instr_bo === nothing && sequence.kernel === nothing
+            @test isempty(compiled.sequences) && compiled.kernel === nothing
+            fill!(y, 0)
+            IRON.run!(sequence, x, y)
+            @test Array(y) == Array(x) .+ Int32(1)
+            @test sequence.instr_bo !== nothing && length(compiled.sequences) == 1
+            IRON.close_design!(compiled)
+        end
+
+        @testset "objects of pieces of two buffers" begin
+            rng = Xoshiro(29)
+            of_in, of_out = ObjectFifo{Words}("in"), ObjectFifo{Words}("out")
+            rt = Runtime()
+            start!(rt, Worker(add_one_words, [consumer(of_in), producer(of_out)]))
+            # The first 100 words of an object are of one buffer and the other 156 of
+            # the other.
+            parts = [i => A -> view(A, :, j) for j in 1:4 for i in 1:2]
+            fill!(rt, producer(of_in), parts)
+            drain!(rt, consumer(of_out), 3)
+            shapes = ((100, 4), (156, 4), (256, 4))
+            compiled = IRON.compile(Program(npu2, rt, [Tile{Int32, Tuple{s...}} for s in shapes]))
+            x, y = (rand(rng, Int32(-100):Int32(100), s) for s in shapes)
+            z = NPUArray(zeros(Int32, 256, 4))
+            IRON.run!(compiled, NPUArray(x), NPUArray(y), z)
+            @test Array(z) == vcat(x, y) .+ Int32(1)
+        end
+
         @testset "narrowing saturates and rounds halves upwards" begin
             a = Int32[-1000, -514, -513, -512, -6, -2, -1, 0, 1, 2, 5, 6, 506, 509, 510, 1000]
             a = repeat(a, 4)

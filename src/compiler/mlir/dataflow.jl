@@ -590,6 +590,14 @@ function check_supported(p::Program)
         )
     end
 
+    check_sequence(p)
+    return nothing
+end
+
+# The checks of `check_supported` on the runtime sequence alone: every step refers
+# to a host buffer and a transfer that exist.
+function check_sequence(p::Program)
+    rt = p.runtime
     started = Set{Transfer}()
     retired = Set{Transfer}()
     for step in rt.sequence
@@ -747,6 +755,21 @@ function emit_runtime_sequence!(ctx::IR.Context, p::Program)
     end
 
     return runtime_sequence_op(ctx, "sequence", region(body))
+end
+
+"""
+    generate_sequence(program; ctx = IRON.context()) -> String
+
+The runtime sequence of `program` alone, as the text of its
+`aie.runtime_sequence` op: the host's DMA program, without compiling a core. This
+is what changes between programs that differ only in their host transfers and the
+sizes of their buffers (see [`instructions`](@ref)).
+"""
+function generate_sequence(p::Program; ctx::IR.Context = context())
+    check_sequence(p)
+    op = emit_runtime_sequence!(ctx, p)
+    IR.verify(op) || error("IRON: generated an invalid runtime sequence (see the diagnostics above)")
+    return string(op)
 end
 
 """
