@@ -188,7 +188,7 @@ for (f, float_kind, int_kind) in ((:vreduce_add, "add", "add"), (:vreduce_max, "
             block,
             vector.reduction(
                 source; dest = mlir_type(kc.ctx, T),
-                kind = opaque_attr("#vector.kind<$kind>"; context = kc.ctx), location = loc(kc.ctx),
+                kind = parse(IR.Attribute, "#vector.kind<$kind>"; context = kc.ctx), location = loc(kc.ctx),
             ),
         )
         flip || return result
@@ -402,11 +402,13 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vmatmul
         vector.contract(
             b, a, acc;
             result_0 = matrix_type(ctx, T),
-            indexing_maps = opaque_attr(
+            indexing_maps = parse(
+                IR.Attribute,
                 "[affine_map<(i, j, k) -> (i, k)>, affine_map<(i, j, k) -> (k, j)>, " *
                     "affine_map<(i, j, k) -> (i, j)>]"; context = ctx,
             ),
-            iterator_types = opaque_attr(
+            iterator_types = parse(
+                IR.Attribute,
                 "[#vector.iterator_type<parallel>, #vector.iterator_type<parallel>, " *
                     "#vector.iterator_type<reduction>]"; context = ctx,
             ),
@@ -434,7 +436,7 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vtransp
             operands = IR.Value[lookup!(kc, block, ops[1])],
             results = IR.Type[mlir_type(kc.ctx, T)],
             attributes = [
-                IR.NamedAttribute("mode", opaque_attr("#aievec<mode[$mode]>"; context = kc.ctx)),
+                IR.NamedAttribute("mode", parse(IR.Attribute, "#aievec<mode[$mode]>"; context = kc.ctx)),
             ],
         ),
     )

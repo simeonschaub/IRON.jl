@@ -910,7 +910,7 @@ writing its results, one element at a time.
 
 MLIR.jl links against upstream MLIR, which has no `aie`/`aiex` dialect. Rather
 than build bindings for them, the context allows unregistered dialects and the
-ops are constructed generically in `src/dialects.jl`. MLIR keeps an opaque
+ops are constructed generically in `src/compiler/mlir`. MLIR keeps an opaque
 properties slot on unregistered ops, so `<{...}>` inherent attributes, and
 `#aie<...>` attributes and `!aie.<...>` types, all round-trip through the textual
 form for `aie-opt` to parse with the real dialects registered.
