@@ -255,7 +255,7 @@ module TileKernels
         return nothing
     end
 
-    # One whose sum of before is used after the new one is made.
+    # One whose sum of before is stored after the new one is made.
     function summed_and_used!(y, x, tiles)
         j = nt.bid(1)
         acc = zeros(Float32, tiles)
@@ -288,6 +288,88 @@ module TileKernels
             a, b = b, muladd(nt.load(W, (1, p), (tm, K)), nt.load(x, (p, j), (K, tn)), a)
         end
         nt.store(y, (1, j), a .+ b)
+        return nothing
+    end
+
+    # Two sums that a loop carries, the first made while the second still
+    # reads the value of before: `how` says what stands between them.
+    function two_sums!(y, x, tiles, how)
+        j = nt.bid(1)
+        acc, step = Float32.(nt.load(x, (1, j), tiles)), Float32.(nt.load(x, (2, j), tiles))
+        total = zeros(Float32, tiles)
+        for r in 1:3
+            next = acc .+ step
+            if how === :loaded
+                total = total .+ acc .+ Float32.(nt.load(x, (3, j), tiles))
+            elseif how === :stored
+                nt.store(y, (2, j), acc)
+                total = total .+ acc
+            elseif how === :changed
+                acc .= acc .+ acc
+                total = total .+ acc
+            else
+                total = total .+ acc
+            end
+            acc = next
+        end
+        nt.store(y, (1, j), acc .+ total)
+        return nothing
+    end
+    two_sums!(y, x, tiles) = two_sums!(y, x, tiles, :nothing)
+    two_sums_loaded!(y, x, tiles) = two_sums!(y, x, tiles, :loaded)
+    two_sums_stored!(y, x, tiles) = two_sums!(y, x, tiles, :stored)
+    two_sums_changed!(y, x, tiles) = two_sums!(y, x, tiles, :changed)
+
+    # The stored one in one function, for the lines that a report names.
+    function sum_after_store!(y, x, tiles)
+        j = nt.bid(1)
+        acc, step = Float32.(nt.load(x, (1, j), tiles)), Float32.(nt.load(x, (2, j), tiles))
+        total = zeros(Float32, tiles)
+        for r in 1:3
+            later = acc .+ step
+            nt.store(y, (2, j), acc)
+            total = total .+ acc
+            acc = later
+        end
+        nt.store(y, (1, j), acc .+ total)
+        return nothing
+    end
+
+    # The same, in the order that copies nothing.
+    function two_sums_in_order!(y, x, tiles)
+        j = nt.bid(1)
+        acc, step = Float32.(nt.load(x, (1, j), tiles)), Float32.(nt.load(x, (2, j), tiles))
+        total = zeros(Float32, tiles)
+        for r in 1:3
+            total = total .+ acc
+            acc = acc .+ step
+        end
+        nt.store(y, (1, j), acc .+ total)
+        return nothing
+    end
+
+    # Two that are each computed from both, of which one is copied.
+    function sum_and_difference!(y, z, x, tiles)
+        j = nt.bid(1)
+        a, b = Float32.(nt.load(x, (1, j), tiles)), Float32.(nt.load(x, (2, j), tiles))
+        for r in 1:3
+            a, b = a .+ b, a .- b
+        end
+        nt.store(y, (1, j), a)
+        nt.store(z, (1, j), b)
+        return nothing
+    end
+
+    # A sum that is made before its last argument is read again.
+    function sum_before_read!(y, z, W, x, r, tiles)
+        tm, tn, K = tiles
+        j = nt.bid(1)
+        start = Float32.(nt.load(r, (1, j), (tm, tn)))
+        a, b = nt.load(W, (1, 1), (tm, K)), nt.load(x, (1, j), (K, tn))
+        sum = muladd(a, b, start)
+        twice = start .+ start
+        nt.store(y, (1, j), sum)
+        nt.store(z, (1, j), twice)
         return nothing
     end
 
@@ -651,14 +733,28 @@ end
         copied = plan(TileKernels.summed_with_column!, S)
         @test isempty(copied.aliases) && last(only(values(copied.moved)))
         @test count(T -> eltype(T) === Float32, copied.scratch) == 2
-        # One whose sum of before is used after the new one is made is a
-        # tile of its own, copied at the end of an iteration.
+        # One whose sum of before is stored after the new one is made is
+        # computed after what is stored is made of that sum.
         used = plan(TileKernels.summed_and_used!, S)
-        @test isempty(used.aliases) && last(only(values(used.moved)))
+        @test length(used.aliases) == 1 && !last(only(values(used.moved)))
         # A loop that exchanges tiles carries the tiles and copies nothing.
         @test isempty(plan(TileKernels.exchanged!, Tuple{A(2), A(2), A(2), typeof(nt.Constant((32, 16)))}).moved)
         both = plan(TileKernels.exchanged_sum!, Tuple{A(2), A(2), A(2), C})
         @test isempty(both.moved) && isempty(both.kept)
+        # A broadcast that is made while the tile it could be computed in is
+        # still read is computed after that read, and so is a sum.
+        ordered, written = plan(TileKernels.two_sums!, S), plan(TileKernels.two_sums_in_order!, S)
+        @test !any(last, values(ordered.moved)) && length(ordered.aliases) == 2
+        @test ordered.scratch == written.scratch && count(==(Tile{Float32, Tuple{32, 16}}), ordered.scratch) == 4
+        before = plan(TileKernels.sum_before_read!, Tuple{A(2), A(2), A(2), A(2), A(2), C})
+        @test isempty(before.kept)
+        # It stays where it is before a load, a store, and a change of that
+        # tile, and is a tile of its own, copied at the end of an iteration.
+        for f in (TileKernels.two_sums_loaded!, TileKernels.two_sums_stored!, TileKernels.two_sums_changed!)
+            @test count(last, values(plan(f, S).moved)) == 1
+        end
+        # So is one of two that read each other's tile.
+        @test count(last, values(plan(TileKernels.sum_and_difference!, Tuple{A(2), A(2), A(2), typeof(nt.Constant((32, 16)))}).moved)) == 1
         # The sum of `nt.dense_parts!` is such a broadcast.
         parts = plan(nt.dense_parts!, Tuple{A(2), A(2), A(2), A(2), typeof(nt.plus_residual), Int, typeof(nt.Constant((32, 16, 64, 64)))})
         @test isempty(parts.kept) && length(parts.aliases) == 1 && !any(last, values(parts.moved))
@@ -833,12 +929,13 @@ if npu_present()
         report = sprint(io -> nt.report(io, TileKernels.summed_with_column!, y, x, nt.Constant((32, 16)); grid = (4,)))
         @test occursin("is copied, 2048 bytes, to the tile that is kept of it", report)
         y3 = NPUArray{BFloat16}(undef, 96, 64)
-        report = sprint(io -> nt.report(io, TileKernels.summed_and_used!, y3, NPUArray{BFloat16}(undef, 96, 64), nt.Constant((32, 16)); grid = (4,)))
+        report = sprint(io -> nt.report(io, TileKernels.sum_after_store!, y3, NPUArray{BFloat16}(undef, 96, 64), nt.Constant((32, 16)); grid = (4,)))
         @test occursin("carries, at the end of every iteration: what it is computed from is used after it is made", report)
-        # The report names the line of the broadcast and the line that reads its operand after it.
-        made = findfirst(contains("next = acc .+ Float32.(nt.load"), readlines(@__FILE__))
+        # The report names the line of the broadcast and the line that reads its
+        # operand after it: not that of the store, whose conversion is made first.
+        made = findfirst(contains("later = acc .+ step"), readlines(@__FILE__))
         @test occursin("made at $(@__FILE__):$made is copied", report) && !occursin("unknown line", report)
-        @test occursin("is used after it is made, at $(@__FILE__):$(made + 1)", report)
+        @test occursin("is used after it is made, at $(@__FILE__):$(made + 2)", report)
     end
 
     @testset "tile kernels on the NPU" begin
@@ -918,10 +1015,27 @@ if npu_present()
             y3 = NPUArray{BFloat16}(undef, 96, 64)
             quiet(() -> @npu grid = (4,) TileKernels.summed_and_used!(y3, x, nt.Constant((32, 16))))
             @test Array(y3) == BFloat16.(vcat(zeros(Float32, 32, 64), F[1:32, :], F[1:32, :] .+ F[33:64, :]))
+            # Two sums of one loop, of which the second reads what the first
+            # is computed from: with nothing, a load, a store or a change of
+            # that tile between them.
+            A1, A2, A3 = F[1:32, :], F[33:64, :], F[65:96, :]
+            quiet(() -> @npu grid = (4,) TileKernels.two_sums!(y, x, nt.Constant((32, 16))))
+            @test Array(y) == BFloat16.(4 .* A1 .+ 6 .* A2)
+            quiet(() -> @npu grid = (4,) TileKernels.two_sums_in_order!(y, x, nt.Constant((32, 16))))
+            @test Array(y) == BFloat16.(4 .* A1 .+ 6 .* A2)
+            quiet(() -> @npu grid = (4,) TileKernels.two_sums_loaded!(y, x, nt.Constant((32, 16))))
+            @test Array(y) == BFloat16.(4 .* A1 .+ 6 .* A2 .+ 3 .* A3)
+            quiet(() -> @npu grid = (4,) TileKernels.two_sums_stored!(y3, x, nt.Constant((32, 16))))
+            @test Array(y3)[1:64, :] == BFloat16.(vcat(4 .* A1 .+ 6 .* A2, A1 .+ 2 .* A2))
+            quiet(() -> @npu grid = (4,) TileKernels.two_sums_changed!(y, x, nt.Constant((32, 16))))
+            @test Array(y) == BFloat16.(7 .* A1 .+ 9 .* A2)
             z = NPUArray{BFloat16}(undef, 32, 64)
             # Two tiles that the three iterations of a loop exchange.
             quiet(() -> @npu grid = (4,) TileKernels.exchanged!(y, z, x, nt.Constant((32, 16))))
             @test all(iszero, Array(y)) && Array(z) == X[1:32, :]
+            # A sum and a difference of two tiles, three times over.
+            quiet(() -> @npu grid = (4,) TileKernels.sum_and_difference!(y, z, x, nt.Constant((32, 16))))
+            @test Array(y) == BFloat16.(2 .* (A1 .+ A2)) && Array(z) == BFloat16.(2 .* (A1 .- A2))
             # A tile that a loop starts with, used after the loop.
             W, X = ints(32, 192), ints(192, 64)
             w, x = NPUArray(W), NPUArray(X)
@@ -933,6 +1047,11 @@ if npu_present()
             @test Array(y) == BFloat16.(a .+ b)
             quiet(() -> @npu grid = (4,) TileKernels.carried_and_kept!(y, w, x, nt.Constant((32, 16, 64))))
             @test Array(y) == BFloat16.(Float32.(W) * Float32.(X))
+            # A sum whose last argument is read again after it.
+            R = ints(32, 64)
+            quiet(() -> @npu grid = (4,) TileKernels.sum_before_read!(y, z, w, x, NPUArray(R), nt.Constant((32, 16, 64))))
+            @test Array(y) == BFloat16.(Float32.(W[:, 1:64]) * Float32.(X[1:64, :]) .+ Float32.(R))
+            @test Array(z) == BFloat16.(2 .* Float32.(R))
         end
 
         @testset "tiles of two element types, and numbers" begin
