@@ -333,7 +333,7 @@ end
 # `FLOAT_CONVERSIONS`), on a value of type `S` and with a result of type `T`, is
 # one that a core computes differently, through `emit_core_float!`.
 function is_core_float(@nospecialize(fn), @nospecialize(S), @nospecialize(T))
-    fn in FLOAT_ARITH && return T in NARROW_FLOATS || (T === Float32 && fn in (Base.add_float, Base.sub_float))
+    fn in FLOAT_ARITH && return T in NARROW_FLOATS || (T === Float32 && fn !== Base.mul_float)
     fn === Base.fpext && return S === Float16
     fn === Base.fptrunc && return T in NARROW_FLOATS
     return S in NARROW_FLOATS || T in NARROW_FLOATS
@@ -396,7 +396,8 @@ end
 function core_arithmetic!(kc::KernelContext, block::IR.Block, T, fn, x::IR.Value, y::IR.Value)
     f32 = mlir_type(kc.ctx, Float32)
     x, y = (convert_core_float!(kc, block, v, T, Float32) for v in (x, y))
-    routine = fn === Base.add_float ? "__addsf3" : fn === Base.sub_float ? "__subsf3" : nothing
+    routine = fn === Base.add_float ? "__addsf3" : fn === Base.sub_float ? "__subsf3" :
+        fn === Base.div_float ? "__divsf3" : nothing
     z = if routine === nothing
         push_result!(block, ARITH_OPS[fn][1](x, y; result = f32, location = loc(kc.ctx)))
     else

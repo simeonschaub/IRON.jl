@@ -294,6 +294,14 @@ if npu_present()
             @test agrees(on_core(ORDER_FUNCTIONS, x, y, Int32), ORDER_FUNCTIONS, x, y)
             x, y = INTEGERS, reverse(INTEGERS)
             @test agrees(on_core(BOOL_FUNCTIONS, x, y), BOOL_FUNCTIONS, x, y)
+            # Quotients, of which `1 / x` is not an approximate inverse.
+            x = Float32[[(k + 0.5f0) * 2.0f0^(k % 41 - 20) * (-1)^k for k in 1:56]; 7; 3; 2.0f9; 3.0f38; 1.0f-38; 10; 0.1; 49]
+            y = Float32[[(k + 0.25f0) * 2.0f0^(20 - k % 41) * (-1)^(k ÷ 2) for k in 1:56]; 3; 7; 0.3; 1.0f-3; 5.0f37; 3; 1.0f-30; 7]
+            fs = ((x, y) -> inv(x), (x, y) -> x^-1, (x, y) -> x^-2, (x, y) -> x / y)
+            @test agrees(on_core(fs, x, y), fs, x, y)
+            x, y = BFloat16.(x), BFloat16.(y)
+            fs = ((x, y) -> inv(x), (x, y) -> x / y)
+            @test agrees(on_core(fs, x, y), fs, x, y)
             # Correctly rounded, also where a `Float32` in between would round twice,
             # and past the largest `Float16`, 65504, where the next tie is 65520.
             top = Int32[65504 + d for d in (-1, 0, 1, 15, 16, 17)]

@@ -124,15 +124,16 @@ compared bit for bit with IEEE round-to-nearest-even:
 
 | operation, as Peano compiles it | result |
 |---|---|
-| f32 multiply, divide; i32 -> f32 | correct (calls of compiler-rt) |
+| f32 multiply; i32 -> f32 | correct (calls of compiler-rt) |
+| f32 divide | correct, but for `1 / x` (`inv(x)`, `x^-1`), which is the vector unit's approximate inverse: 12 of 64 results 1 ulp off, subnormal results zero |
 | f32 add, subtract | 2-9% of results, depending on the operands, 1 to 8 ulp off; subnormals flushed to zero (the vector unit's adder) |
 | f32 -> bf16 | truncated, about half the results 1 ulp off |
 | f16 <-> f32 | wrong: converted as if f16 were bf16 |
 | bf16 add, multiply | 13% (add) and 37% (multiply) of results 1 ulp off, through the two above |
 
 So the kernel compiler does not leave these to Peano. In the cores of a design,
-f32 add and subtract are calls of compiler-rt's `__addsf3` and `__subsf3`, and
-conversions to bf16 and f16 and from f16 are calls of `__truncsfbf2`,
+f32 add, subtract and divide are calls of compiler-rt's `__addsf3`, `__subsf3`
+and `__divsf3`, and conversions to bf16 and f16 and from f16 are calls of `__truncsfbf2`,
 `__truncsfhf2` and `__extendhfsf2`; all of these measure correct. Arithmetic on
 bf16 and f16 is done in f32 and rounded once to the narrow type, which gives the
 correctly rounded result, since f32 has more than twice their precision. A scalar

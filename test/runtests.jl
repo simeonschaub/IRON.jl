@@ -417,6 +417,14 @@ function kernel_program(kernel, A, B, C; stack_size::Int = 1024)
     return Program(npu2, rt, [A, B, C])
 end
 
+function quotients!(a::Tile{T, Tuple{16}}, b::Tile{T, Tuple{16}}, c::Tile{T, Tuple{16}}) where {T}
+    for i in 1:8
+        c[i] = a[i] / b[i]
+        c[i + 8] = inv(a[i])
+    end
+    return nothing
+end
+
 function differences!(a::Tile{T, Tuple{16}}, b::Tile{T, Tuple{16}}, c::Tile{T, Tuple{16}}) where {T}
     for i in 1:16
         c[i] = a[i] - b[i]
@@ -877,6 +885,9 @@ end
 
         V(T) = Tile{T, Tuple{16}}
         @test occursin("callee = @__subsf3", generate_mlir(kernel_program(differences!, V(Float32), V(Float32), V(Float32))))
+        # A quotient `1 / x` is no approximate inverse either.
+        quotients = generate_mlir(kernel_program(quotients!, V(Float32), V(Float32), V(Float32)))
+        @test count("callee = @__divsf3", quotients) == 2 && !occursin("arith.divf", quotients)
         # f64 is all compiler-rt calls in the core compiler already.
         @test occursin(r"arith\.subf .* : f64", generate_mlir(kernel_program(differences!, V(Float64), V(Float64), V(Float64))))
         # From an integer through f32, which rounds a wide one to odd first.
