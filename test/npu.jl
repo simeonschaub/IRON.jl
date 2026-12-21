@@ -1,11 +1,6 @@
 # Tests that run designs on an NPU, each result against the host. They are skipped
 # on a machine without one.
 
-# Whether an NPU is there to run on: the accelerator device of the driver, unless
-# `IRON_TEST_NPU=0` asks to leave it alone.
-npu_present() = get(ENV, "IRON_TEST_NPU", "1") != "0" && isdir("/dev/accel") &&
-    any(startswith("accel"), readdir("/dev/accel"))
-
 # What one core running `kernel` on the tiles `a` and `b` leaves in its output
 # tile, of type `C`.
 function run_on_npu(kernel, a::Array, b::Array, ::Type{C}; stack_size::Int = 1024) where {C <: Tile}

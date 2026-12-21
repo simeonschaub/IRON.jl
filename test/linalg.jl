@@ -794,6 +794,15 @@ overlaid_activation(x) = overlaid_helper(x) - x
     IRON.empty_plans!()
     @test isempty(IRON.FUSED_WORLDS) && isempty(IRON.MATMUL_PLANS)
 
+    # A plan is built in a directory of its own, which is removed.
+    mktempdir() do dir
+        withenv("TMPDIR" => dir) do
+            product = MatMulOp(nothing, (host_array(BFloat16, 64, 64) for _ in 1:3)..., NPUArray[])
+            redirect_stdio(() -> IRON.matmul_plan([product]); stdout = devnull, stderr = devnull)
+        end
+        @test isempty(readdir(dir))
+    end
+
     # The products an expression collects are its task's own.
     seen = Threads.Atomic{Int}(0)
     @sync for _ in 1:16

@@ -24,10 +24,14 @@ const KERNEL_NAME = "MLIR_AIE"
 const TOOL_OUTPUT_TAIL = 40
 
 """
-    run_tool(cmd, log)
+    run_tool(cmd, log; show = false)
 
 Run the external tool `cmd` with its output, standard and error, written to the
-file `log`, and pass that output on to `stderr` when the tool succeeds.
+file `log`. The output of a tool that succeeds is for whoever asks for it: it is
+passed on to `stderr` with `show`, which is `verbose = true` of
+[`compile`](@ref), and it is a message at the debug level otherwise
+(`JULIA_DEBUG=IRON`). `aiecc` warns about much that is as it should be, and
+names what it wrote, with every build.
 
 When it fails, the error names the program and its arguments, the exit status,
 the last $TOOL_OUTPUT_TAIL lines of the output and `log`; when it cannot be
@@ -35,7 +39,7 @@ started, the program, its arguments and why. It never shows `cmd` itself: a `Cmd
 prints with its environment, which here is the whole environment of the process
 plus what the JLL wrapper adds, secrets included.
 """
-function run_tool(cmd::Cmd, log::AbstractString)
+function run_tool(cmd::Cmd, log::AbstractString; show::Bool = false)
     # Base's error for a process that cannot be started shows the `Cmd`, so it is
     # replaced, outside the `catch` so that it is not shown as the cause either.
     code = nothing
@@ -54,19 +58,37 @@ function run_tool(cmd::Cmd, log::AbstractString)
     )
     output = read(log, String)
     if success(process)
-        print(stderr, output)
+        if show
+            print(stderr, output)
+        elseif !isempty(output)
+            @debug "IRON: `$(basename(first(cmd.exec)))` succeeded" log output = Text(output)
+        end
         return nothing
     end
     lines = split(chomp(output), '\n')
     shown = lines[max(1, end - TOOL_OUTPUT_TAIL + 1):end]
     status = process.termsignal == 0 ? "exit status $(process.exitcode)" :
         "signal $(process.termsignal)"
-    error(
-        "IRON: `$(join(cmd.exec, ' '))` failed with $status. " *
-            (length(lines) > length(shown) ? "The last $(length(shown)) lines of its" : "Its") *
-            " output (all of it is in $log):\n" * join(shown, '\n')
+    throw(
+        ToolFailure(
+            abspath(log), "IRON: `$(join(cmd.exec, ' '))` failed with $status. " *
+                (length(lines) > length(shown) ? "The last $(length(shown)) lines of its" : "Its") *
+                " output (all of it is in $log):\n" * join(shown, '\n')
+        )
     )
 end
+
+"""
+    IRON.ToolFailure
+
+The error of an external tool that failed, such as `aiecc`: its message, and the
+log of the tool's output, which the message names.
+"""
+struct ToolFailure <: Exception
+    log::String
+    message::String
+end
+Base.showerror(io::IO, err::ToolFailure) = print(io, err.message)
 
 """
     aiecc_compile(mlir_file; workdir, xclbin, insts, flags=String[], verbose=false)
@@ -116,15 +138,18 @@ function aiecc_compile(
     # aiecc skips xclbin generation with only a warning and no error.
     xrt_bin = joinpath(xrt_jll.artifact_dir, "bin")
     cmd = addenv(`$(aiecc()) $mlir_file $args`, "PATH" => xrt_bin * ":" * get(ENV, "PATH", ""))
-    run_tool(cmd, joinpath(workdir, "aiecc.log"))
+    log = joinpath(workdir, "aiecc.log")
+    run_tool(cmd, log; show = verbose)
     # aiecc can exit 0 having generated the NPU instructions but no xclbin -- a
     # failed place/route or core compile that it does not propagate to its exit
     # code. Catch it here, where the design is named, rather than letting it surface
     # later as an opaque "could not open NPU design" at launch.
-    isfile(xclbin) || error(
-        "IRON: aiecc exited successfully but wrote no xclbin to $xclbin. The device \
-        artifacts are incomplete -- usually a place/route or per-core compile that \
-        aiecc did not flag. Re-run with `verbose = true` to see its output."
+    isfile(xclbin) || throw(
+        ToolFailure(
+            abspath(log), "IRON: aiecc exited successfully but wrote no xclbin to $xclbin. \
+            The device artifacts are incomplete -- usually a place/route or per-core \
+            compile that aiecc did not flag. Its output is in $log."
+        )
     )
     isfile(insts) || error("IRON: aiecc wrote no instruction stream to $insts")
     return (xclbin, insts)

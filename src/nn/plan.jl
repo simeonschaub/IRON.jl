@@ -238,16 +238,17 @@ function make_conv_plan(ops::AbstractVector{ConvOp})
             for (op, kernel, (x, y)) in zip(ops, layout.kernels, uses)
     ]
     program = conv_program(stages; layout.X, layout.Y, weights, layout.columns)
-    workdir = mktempdir()
-    compiled = try
-        compile(program; workdir)
-    catch
-        short = stack_shortfall(joinpath(workdir, "aiecc.log"))
-        short === nothing && rethrow()
-        error(
-            "IRON: the cores need $(short.needed) bytes of stack for the functions \
-            fused into these convolutions, and they have $(short.given)"
-        )
+    compiled = in_workdir() do workdir
+        try
+            compile(program; workdir)
+        catch
+            short = stack_shortfall(joinpath(workdir, "aiecc.log"))
+            short === nothing && rethrow()
+            error(
+                "IRON: the cores need $(short.needed) bytes of stack for the functions \
+                fused into these convolutions, and they have $(short.given)"
+            )
+        end
     end
     buffer = fill!(NPUArray{BFloat16}(undef, (16, layout.columns, length(ops))), zero(BFloat16))
     return ConvPlan(layout, compiled, buffer, ReentrantLock())

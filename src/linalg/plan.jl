@@ -572,18 +572,19 @@ function make_plan(ops::AbstractVector{MatMulOp})
             layout.m, layout.k, layout.n, layout.rows, s.cols,
         )
     end
-    workdir = mktempdir()
-    compiled = try
-        compile(program; workdir)
-    catch
-        short = stack_shortfall(joinpath(workdir, "aiecc.log"))
-        short === nothing && rethrow()
-        error(
-            "IRON: the cores need $(short.needed) bytes of stack for the functions \
-            fused into this launch, and its tiles of $(layout.m) x $(layout.k) of $TA, \
-            $(layout.k) x $(layout.n) of $TB and $(layout.m) x $(layout.n) leave \
-            $(short.given) of a core's $CORE_MEMORY bytes"
-        )
+    compiled = in_workdir() do workdir
+        try
+            compile(program; workdir)
+        catch
+            short = stack_shortfall(joinpath(workdir, "aiecc.log"))
+            short === nothing && rethrow()
+            error(
+                "IRON: the cores need $(short.needed) bytes of stack for the functions \
+                fused into this launch, and its tiles of $(layout.m) x $(layout.k) of $TA, \
+                $(layout.k) x $(layout.n) of $TB and $(layout.m) x $(layout.n) leave \
+                $(short.given) of a core's $CORE_MEMORY bytes"
+            )
+        end
     end
     return MatMulPlan(
         MatMulLayout(layout.m, layout.k, layout.n, layout.rows, stages, TA, TB), compiled,

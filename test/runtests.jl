@@ -10,6 +10,11 @@ using Test
 
 const Buf = Tile{Int32, Tuple{1024}}
 
+# Whether an NPU is there to run on: the accelerator device of the driver, unless
+# `IRON_TEST_NPU=0` asks to leave it alone.
+npu_present() = get(ENV, "IRON_TEST_NPU", "1") != "0" && isdir("/dev/accel") &&
+    any(startswith("accel"), readdir("/dev/accel"))
+
 # A 7-bit microfloat, for packed storage with a single spare bit per byte.
 Microfloats.@microfloat Float7_E3M3FN exponent = 3 significand = 3 nonfinite = Microfloats.FiniteOnly
 
@@ -561,12 +566,15 @@ end
             # A failure reports the command line and the output, and nothing of
             # the environment the command carries.
             failing = addenv(`sh -c 'echo first; echo oops >&2; exit 3'`, "IRON_TEST_SECRET" => "hunter2")
-            message = try
+            failure = try
                 IRON.run_tool(failing, log)
-                ""
+                nothing
             catch err
-                sprint(showerror, err)
+                err
             end
+            # Of which the log is known.
+            @test failure isa IRON.ToolFailure && failure.log == abspath(log)
+            message = sprint(showerror, failure)
             @test occursin("sh -c", message) && occursin("exit status 3", message)
             @test occursin("first\noops", message) && occursin(log, message)
             @test !occursin("hunter2", message) && !occursin("IRON_TEST_SECRET", message)
@@ -583,6 +591,17 @@ end
             @test occursin("last 40 lines", message)
             @test occursin("\n61\n", message) && !occursin("\n60\n", message)
             @test IRON.run_tool(`true`, log) === nothing
+            # What a tool that succeeds prints is for those who ask for it.
+            chatty = `sh -c 'echo wrote; echo warning >&2'`
+            shown(; kwargs...) = mktemp() do _, io
+                redirect_stderr(() -> IRON.run_tool(chatty, log; kwargs...), io)
+                flush(io)
+                read(seekstart(io), String)
+            end
+            @test shown() == ""
+            @test read(log, String) == "wrote\nwarning\n"
+            @test shown(; show = true) == "wrote\nwarning\n"
+            @test_logs (:debug, r"`sh` succeeded") min_level = Base.CoreLogging.Debug IRON.run_tool(chatty, log)
             # A program that cannot be started is named with its arguments, and
             # neither the error nor what is shown as its cause has the
             # environment. The command carries a dummy environment only.
@@ -602,6 +621,34 @@ end
                 @test !occursin("hunter2", message) && !occursin("IRON_TEST_SECRET", message)
             end
         end
+    end
+
+    @testset "temporary build directories" begin
+        # One that was used is removed, unless an error may name a log in it.
+        used = IRON.in_workdir() do dir
+            write(joinpath(dir, "aiecc.log"), "built")
+            dir
+        end
+        @test !ispath(used)
+        kept = Ref("")
+        @test_throws "its output is in" IRON.in_workdir() do dir
+            kept[] = dir
+            throw(IRON.ToolFailure(joinpath(dir, "aiecc.log"), "the tool failed; its output is in $(joinpath(dir, "aiecc.log"))"))
+        end
+        @test isdir(kept[])
+        rm(kept[]; recursive = true)
+        # An error that names the directory for another reason has no use for it.
+        @test_throws "nothing in" IRON.in_workdir() do dir
+            kept[] = dir
+            error("nothing in $dir")
+        end
+        @test !ispath(kept[])
+        # An error that says all there is to say has no use for the directory.
+        @test_throws DimensionMismatch IRON.in_workdir() do dir
+            kept[] = dir
+            throw(DimensionMismatch("4 words for 5"))
+        end
+        @test !ispath(kept[])
     end
 
     @testset "closing designs to make room" begin

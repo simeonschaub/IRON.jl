@@ -138,6 +138,14 @@ end
     @test conv_layout(ops) === nothing
     @test !shares_launch([lenet(64)[1]], lenet(128)[2])
     @test shares_launch([lenet(64)[1]], lenet(64)[2])
+    # A plan is built in a directory of its own, which is removed. Its buffers
+    # are the NPU's.
+    npu_present() && mktempdir() do dir
+        withenv("TMPDIR" => dir) do
+            redirect_stdio(() -> IRON.conv_plan(lenet(64)); stdout = devnull, stderr = devnull)
+        end
+        @test isempty(readdir(dir))
+    end
     @test !shares_launch([lenet(64)[1]], IRON.MatMulOp(nothing, host_array(Float32, 64, 64), host_array(BFloat16, 64, 64), host_array(BFloat16, 64, 64), IRON.NPUArray[]))
     @test object_length(784 * 4, BFloat16) == 448
     @test object_length(864 * 2, BFloat16) == 864

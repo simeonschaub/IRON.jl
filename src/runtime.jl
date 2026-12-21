@@ -161,12 +161,36 @@ function unpack_design(bytes::Vector{UInt8})
 end
 
 """
-    compile(program; path=nothing, workdir=mktempdir(), flags=String[], verbose=false,
-            cache=true) -> CompiledProgram
+    in_workdir(f)
+
+`f(dir)` for a new temporary directory `dir`, which is removed when `f` returns
+or throws. Only after a tool failed whose log is in the directory (a
+[`ToolFailure`](@ref IRON.ToolFailure), whose message names the log) is it left
+there, until the process exits.
+"""
+function in_workdir(f)
+    dir = mktempdir()
+    result = try
+        f(dir)
+    catch err
+        (err isa ToolFailure && startswith(err.log, dir)) || rm(dir; recursive = true, force = true)
+        rethrow()
+    end
+    rm(dir; recursive = true, force = true)
+    return result
+end
+
+"""
+    compile(program; path = nothing, workdir = nothing, flags = String[], verbose = false,
+            cache = true) -> CompiledProgram
 
 Generate `program`'s MLIR, compile it to an NPU xclbin + instruction stream with
 `aiecc`/Peano, and wrap the result. `path`, if given, is where the `.mlir` is
 written; otherwise it goes under `workdir`. `flags` are passed through to `aiecc`.
+The build is made in the directory `workdir`, which keeps `aie.mlir`, `aiecc.log`
+and what `aiecc` leaves there. Without one it is made in a temporary directory
+that is removed afterwards, unless the build fails with an error that names a log
+in it (see `in_workdir`).
 `peano` overrides the Peano/llvm-aie install used for per-core codegen and linking
 (see [`aiecc_compile`](@ref)).
 
@@ -179,12 +203,15 @@ content hash to key on, so a design compiled with one is never stored.
 function compile(
         p::Program;
         path::Union{Nothing, AbstractString} = nothing,
-        workdir::AbstractString = mktempdir(),
+        workdir::Union{Nothing, AbstractString} = nothing,
         peano::AbstractString = AIE_LLVM_Toolchain_jll.artifact_dir,
         flags::AbstractVector{<:AbstractString} = String[],
         verbose::Bool = false,
         cache::Bool = true,
     )
+    workdir === nothing && return in_workdir() do dir
+        compile(p; path, workdir = dir, peano, flags, verbose, cache)
+    end
     isdir(workdir) || mkpath(workdir)
     mlir = generate_mlir(p)
     mlir_file = path === nothing ? joinpath(workdir, "aie.mlir") : String(path)
