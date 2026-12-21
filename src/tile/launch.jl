@@ -2,16 +2,35 @@
 # sequence and a run.
 
 """
+    TileSearch
+
+Where the tile sizes of a [`TileCall`](@ref) come from that were chosen at the
+launch: the `kernels` that compute the same, the arguments `args` with the
+`nt.Search` at position `at`, the `grid` if one was given, and the `key` that
+the choice is kept by (see [`search_choice`](@ref)).
+"""
+struct TileSearch
+    kernels::Tuple
+    args::Tuple
+    at::Int
+    grid::Union{Nothing, Dims}
+    key::Any
+end
+
+"""
     TileCall
 
 A call of a tile kernel that a launch runs as one stage: the kernel `f`, its
-arguments, and the grid.
+arguments, the grid, and the [`TileSearch`](@ref) that chose its tile sizes,
+or `nothing` if they were given.
 """
 struct TileCall
     f::Any
     args::Tuple
     grid::Dims
+    search::Union{Nothing, TileSearch}
 end
+TileCall(f, args::Tuple, grid::Dims) = TileCall(f, args, grid, nothing)
 
 # The type a kernel is compiled for with argument `a`.
 kernel_argtype(::NPUArray{T, N}) where {T, N} = TileArray{T, N}
@@ -269,7 +288,9 @@ end
 Run `calls` (a vector of [`TileCall`](@ref)) as the stages of one launch, on
 the design made for their kernels or on `design`, which must have them.
 The instruction sequence of a launch is made once for its kernels, grids,
-integers, and sizes and types of arrays.
+integers, and sizes and types of arrays. Without `design`, calls whose tile
+sizes were searched get others if those do not fit a core (see
+[`fitting_design`](@ref)).
 """
 function launch_tiles(calls::Vector{TileCall}; design::Union{Nothing, CompiledTileDesign} = nothing)
     isempty(calls) && return nothing
@@ -297,7 +318,7 @@ function launch_tiles(calls::Vector{TileCall}; design::Union{Nothing, CompiledTi
             stale = made
             made = MadeLaunch(
                 design, Tuple{Any, Dims, Vector{Any}}[(c.f, c.grid, Any[argument_mark(a, arrays) for a in c.args]) for c in calls],
-                ids, new_launch(TileStage[TileStage(k, c, arrays) for (k, c) in zip(kernels, calls)], arrays, design), world,
+                ids, new_launch(calls, kernels, arrays, design), world,
             )
             @lock MADE_LAUNCHES_LOCK begin
                 known = get!(() -> MadeLaunch[], MADE_LAUNCHES, key)
@@ -320,6 +341,18 @@ function empty_tile_plans!()
     end
     empty!(TILE_DESIGNS)
     return nothing
+end
+
+# The launch of `calls`, of the analyzed `kernels`, on `arrays`.
+function new_launch(
+        calls::Vector{TileCall}, kernels::Vector{TileKernel}, arrays::Vector{NPUArray},
+        design::Union{Nothing, CompiledTileDesign},
+    )
+    if design === nothing && any(c -> c.search !== nothing, calls)
+        design, calls = fitting_design(calls)
+        kernels = map(analyzed, calls)
+    end
+    return new_launch(TileStage[TileStage(k, c, arrays) for (k, c) in zip(kernels, calls)], arrays, design)
 end
 
 # The launch of `stages` on `arrays`, on `design` or on the design made for

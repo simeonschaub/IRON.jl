@@ -348,6 +348,16 @@ nt.candidates(my_kernel, y, x, nt.Search(tm = 64, tn = :))
 nt.candidates(nt.layernorm!, y, x)
 ```
 
+Whether the code of a kernel fits the program memory of a core is known only
+once it is built. If the code for the chosen tile sizes does not fit, or needs
+more stack than the tiles leave, the launch builds the next candidate, and so on
+until one fits; that one is the choice from then on. The stages of a program
+share the memory of a core: if they do not fit together, one of them takes its
+next candidate, for this program only. If none is left, the error lists what was
+tried. Tile sizes that you give as an `nt.Constant` are never exchanged: a
+kernel that does not fit with them is an error, and so is a design made with
+[`nt.design`](@ref).
+
 The choice is made once for the sizes and element types of the arrays, and
 kept on disk. An integer argument that the number of iterations of a loop
 depends on, such as the number of keys that attention reads, counts as the

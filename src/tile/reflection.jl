@@ -89,7 +89,7 @@ NPUTile.report(f, args...; kwargs...) = NPUTile.report(stdout, f, args...; kwarg
 # the stages of a program.
 function launched_calls(f, args::Tuple; grid = nothing)
     (grid === nothing && !is_kernel_call(f, args)) || return TileCall[tile_call(f, args; grid)]
-    return first(program_stages(f, args...))
+    return stored_program(first(program_stages(f, args...)))
 end
 
 # The design of `kernels` alone, not compiled.
@@ -203,8 +203,14 @@ end
 
 function sequence_call(f, args::Tuple; io::IO = stdout, grid = nothing, design = nothing)
     calls = launched_calls(f, args; grid)
+    if design === nothing
+        if any(c -> c.search !== nothing, calls)
+            design, calls = fitting_design(calls)
+        else
+            design = compiled_tile_design(unique(kernel_identity, map(analyzed, calls)))
+        end
+    end
     kernels = TileKernel[analyzed(call) for call in calls]
-    design === nothing && (design = compiled_tile_design(unique(kernel_identity, kernels)))
     arrays = unique(objectid, reduce(vcat, map(array_arguments, calls)))
     stages = TileStage[TileStage(kernel, call, arrays) for (kernel, call) in zip(kernels, calls)]
     println(io, generate_sequence(launch_parts(design, stage_kinds(design, stages), stages, arrays).program))

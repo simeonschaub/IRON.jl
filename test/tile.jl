@@ -69,6 +69,13 @@ module TileKernels
         return nothing
     end
 
+    # A number that is part of the kernel.
+    function salted_scale!(y, x, salt, tiles)
+        j = nt.bid(1)
+        nt.store(y, (1, j), nt.load(x, (1, j), tiles) .* Float32(salt % 1000))
+        return nothing
+    end
+
     function shared_store!(y, x, tiles)
         M, tn = tiles
         nt.store(y, (1, 1), nt.load(x, (1, nt.bid(1)), (M, tn)))
@@ -760,6 +767,69 @@ end
         choice = IRON.SearchChoice(nt.dense!, (64, 16, 128), (8, 1), 1.5e-4)
         kept = IRON.unpack_choice(IRON.pack_choice(choice, kernels), kernels)
         @test all(name -> getfield(kept, name) === getfield(choice, name), fieldnames(IRON.SearchChoice))
+    end
+
+    @testset "chosen tile sizes that do not fit a core" begin
+        # Arrays of the host in the place of the NPU's: nothing is launched.
+        array(dims...) = NPUArray{BFloat16, length(dims)}(nothing, zeros(BFloat16, dims))
+        y, x = array(64, 1000), array(64, 1000)
+        # A constant that is new in every run, so that the disk has no choice.
+        salt = nt.Constant(rand(Int64))
+        space = nt.Search(; M = 64, tn = (2, 4, 8, 16))
+        call() = IRON.tile_call(TileKernels.salted_scale!, (y, x, salt, space))
+        tiles(call) = call.args[end][]
+        of(kernel) = last(kernel.argtypes.parameters).parameters[2]
+        first_choice = tiles(call())
+        built = Any[]
+        # A build where the kernels with the tiles `large` do not fit.
+        building(large, error) = kernels -> begin
+            push!(built, map(of, kernels))
+            any(k -> of(k) in large, kernels) && throw(error)
+            return :design
+        end
+        overflow = IRON.ProgramOverflow("main_core_0_2", 1856)
+        kept() = length(IRON.UNKEPT_CHOICES)
+        waiting = kept()
+        try
+            design, calls = IRON.fitting_design([call()]; building = building([first_choice], overflow))
+            second_choice = tiles(only(calls))
+            @test design === :design && second_choice != first_choice
+            @test built == [[first_choice], [second_choice]]
+            @test only(calls).grid == (cld(1000, second_choice[2]),)
+            # It is the choice from now on, on disk too, and what failed is not tried again.
+            @test tiles(call()) == second_choice && kept() == waiting - 1
+            IRON.fitting_design([call()]; building = building([first_choice], overflow))
+            @test built[3:end] == [[second_choice]]
+            candidates = nt.candidates(TileKernels.salted_scale!, y, x, salt, space)
+            @test occursin("program memory", only(c for c in candidates if c.tiles == first_choice).problem)
+            @test only(c for c in candidates if c.chosen).tiles == second_choice
+            key = call().search.key
+            delete!(IRON.SEARCH_CHOICES, key)
+            @test tiles(call()) == second_choice
+
+            # Stages that fit a core alone and not together: another choice for
+            # this program, and none for the launches of its kernels.
+            other = nt.Search(; M = 64, tn = (1, 2, 4))
+            stages() = [call(), IRON.tile_call(TileKernels.scaled!, (x, y, other))]
+            alone = map(tiles, stages())
+            together(kernels) = length(kernels) == 2 && Set(map(of, kernels)) == Set(alone) ? throw(overflow) : :design
+            _, calls = IRON.fitting_design(stages(); building = together)
+            @test map(tiles, calls) != alone && map(tiles, stages()) == alone
+            @test map(tiles, IRON.stored_program(stages())) == map(tiles, calls)
+
+            # None fits: the error names the kernel and all that was tried.
+            short = IRON.StackShortfall(4000, 100)
+            message = kernel_error(() -> IRON.fitting_design([call()]; building = building([(64, n) for n in (2, 4, 8, 16)], short)))
+            @test occursin("salted_scale!", message) && occursin("4000 bytes of stack", message)
+            @test all(n -> occursin("(64, $n)", message), setdiff((2, 4, 8, 16), first_choice[2]))
+            # Tiles that are given have no search to go on with.
+            @test IRON.tile_call(TileKernels.scaled!, (y, x, nt.Constant((64, 4)))).search === nothing
+            @test IRON.tile_call(nt.layernorm!, (y, x)).search !== nothing
+        finally
+            # What the stub said is true of no kernel that another test builds.
+            @lock IRON.TILE_KERNELS_LOCK foreach(empty!, (IRON.PROGRAM_OVERFLOWS, IRON.STACK_SHORTFALLS, IRON.KERNELS_FIT, IRON.BUILD_REFUSALS))
+            @lock IRON.SEARCH_LOCK foreach(empty!, (IRON.SEARCH_CHOICES, IRON.PROGRAM_CHOICES))
+        end
     end
 
     @testset "a kernel that is redefined" begin
