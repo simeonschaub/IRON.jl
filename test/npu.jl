@@ -1105,6 +1105,15 @@ if npu_present()
                 old, new, launches = both(soft, noise(M, 128), noise(128, N), noise(M))
                 @test old == new && launches == [templates]
             end
+            # Sums of products, whose terms a core adds to one tile of sums:
+            # with weights that a core holds whole and in parts, an argument
+            # of the function, and a function of columns.
+            residual(U, x, V, p, b) = @fuse BFloat16.(U * x .+ V * p .+ b)
+            attention(U, x, V, p) = @fuse BFloat16.(softmax(U * x .+ V * p; dims = 1))
+            old, new, launches = both(residual, noise(128, 128), noise(128, 64), noise(128, 512), noise(512, 64), noise(128))
+            @test old == new && launches == [[IRON.fused_sum_columns!]]
+            old, new, launches = both(attention, noise(128, 128), noise(128, 256), noise(128, 128), noise(128, 256))
+            @test old == new && launches == [[IRON.fused_sum_columns!]]
             # An array that does not hold whole tiles is run as a stand-in
             # that does. What the product stores for the pass to load is not
             # copied to its stand-in before the launch.

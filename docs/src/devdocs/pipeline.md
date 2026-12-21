@@ -439,6 +439,10 @@ designs of `src/linalg` and `src/nn`, which some sizes are still faster on.
   of are loaded in parts ([`fused_columns_parts!`](@ref),
   [`fused_bands_parts!`](@ref)), which are a step apart and overlap where the
   columns of a part do not divide those of the weights.
+- A sum of products, `W1 * x1 .+ W2 * x2`, is one kernel over tiles of
+  columns that adds the terms to one tile of sums
+  ([`fused_sum_columns!`](@ref)), each in parts where a core does not hold
+  its weights whole.
 - The kernel of a product is its template with the code of the stage's
   function where the template calls [`stage_column!`](@ref)
   ([`fused_kernel`](@ref), [`splice_stage!`](@ref)). Kernels with the same

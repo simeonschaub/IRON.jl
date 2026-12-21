@@ -291,6 +291,57 @@ function fused_columns_parts!(y, W, x, parts::Int, tiles, ::Type{O}, arguments::
     return nothing
 end
 
+# The products of the terms `forms`, each `(Kp, step, parts)`, added to `sums`:
+# `rest` starts with the weights and the `x` of each. A term is added as the
+# parts of [`fused_columns_parts!`](@ref) are, all of it as one part where a
+# core holds a tile of its weights.
+@inline add_terms(sums::Tile, y, j::Int, shape::NTuple{2, Int}, ::Tuple{}, rest::Tuple) = sums
+@inline function add_terms(sums::Tile, y, j::Int, shape::NTuple{2, Int}, forms::Tuple, rest::Tuple)
+    tm, tn = shape
+    Kp, step, parts = first(forms)
+    weights = nt.eachtile(rest[1], (tm, Kp); step = (tm, step))
+    columns = nt.eachtile(rest[2], (Kp, tn); step = (step, tn))
+    if parts > 1
+        for p in 1:(parts - 1)
+            xs = nt.load(columns, (p, j))
+            for i in 1:nt.num_tiles(y, 1, (tm, tn))
+                sums = part_muladd(nt.load(weights, (i, p)), xs, sums, (i - 1) * tn, Val(step))
+            end
+        end
+    end
+    xs = nt.load(columns, (parts, j))
+    for i in 1:nt.num_tiles(y, 1, (tm, tn))
+        sums = part_muladd(nt.load(weights, (i, parts)), xs, sums, (i - 1) * tn, Val(Kp))
+    end
+    return add_terms(sums, y, j, shape, Base.tail(forms), Base.tail(Base.tail(rest)))
+end
+
+# What follows the weights and the `x` of the terms `forms` in `rest`.
+@inline after_terms(::Tuple{}, rest::Tuple) = rest
+@inline after_terms(forms::Tuple, rest::Tuple) = after_terms(Base.tail(forms), Base.tail(Base.tail(rest)))
+
+"""
+    fused_sum_columns!(y, tiles, O, operands...)
+
+The template of a stage `y .= f.(W1 * x1 .+ W2 * x2 .+ ..., arguments...)`, a
+sum of products, as a tile kernel over the columns of the `x`: a grid point
+is `tn` columns, and a core adds the products of all terms to one tile of
+sums, each as [`fused_columns_parts!`](@ref) adds its parts. `tiles` is
+`(tm, tn, M, forms)` with `(Kp, step, parts)` for each term in `forms`, and
+`operands` are the weights and the `x` of each term, then the arguments of
+`f`.
+"""
+function fused_sum_columns!(y, tiles, ::Type{O}, operands::Vararg{Any, Q}) where {O, Q}
+    tm, tn, M, forms = tiles
+    j = nt.bid(1)
+    held = map(a -> rows_tile(a, Val(M)), after_terms(forms, operands))
+    sums = add_terms(zeros(Float32, tm, tn * (M ÷ tm)), y, j, (tm, tn), forms, operands)
+    for i in 1:nt.num_tiles(y, 1, (tm, tn))
+        nt.store(y, (i, j), staged(nt.subtile(sums, (1, (i - 1) * tn + 1), (tm, tn)), O, (i - 1) * tm, held))
+    end
+    return nothing
+end
+
 # The tile of an argument of the function of a stage for band `i` of `rows` rows.
 @inline band_tile(a::TileArray{T, 1}, i::Int, ::Val{rows}) where {T, rows} = nt.load(a, (i,), (rows,))
 @inline band_tile(a::TileArray{T, 2}, i::Int, ::Val{rows}) where {T, rows} = reshape(nt.load(a, (i, 1), (rows, 1)), rows)
@@ -440,7 +491,8 @@ const ON_TILES = Base.ScopedValues.ScopedValue(false)
 on_tiles() = ON_TILES[] && SHARED[] === nothing && DRY_RUN[] === nothing
 
 # The outer values of the `npu.stage` `stage` of `ir`: its operands `a` and
-# `b`, its destination, and the arguments of its function in order.
+# `b`, its destination, the arguments of its function in order, and in `more`
+# the operands of the terms that are added to a product.
 function stage_values(ir::RegionIR.IR, stage::RegionIR.Op)
     body = RegionIR.region(ir, stage, :body)
     outer = Dict{Any, Any}(zip(RegionIR.arguments(ir, body), RegionIR.operands(ir, stage)))
@@ -449,8 +501,11 @@ function stage_values(ir::RegionIR.IR, stage::RegionIR.Op)
     arguments = sort!(
         [RegionIR.attributes(ir, op).index => outer[RegionIR.operand(ir, op, :x)] for op in ops if RegionIR.kind(ir, op) == k"npu.argument"]
     )
-    a, b = RegionIR.operands(ir, producer)
-    return (; a = outer[a], b = outer[b], dest = outer[RegionIR.operand(ir, store, :dest)], arguments = Any[last(p) for p in arguments])
+    a, b, more... = RegionIR.operands(ir, producer)
+    return (;
+        a = outer[a], b = outer[b], dest = outer[RegionIR.operand(ir, store, :dest)],
+        arguments = Any[last(p) for p in arguments], more = Any[outer[v] for v in more],
+    )
 end
 
 # Whether a template applies the function `f`: one of the elements, and of
@@ -681,7 +736,7 @@ function fused_stages(ir::RegionIR.IR, stage::RegionIR.Op, limit::Int = typemax(
     on_tiles() || return nothing
     info = stage_info(ir, stage)
     info.producer === :conv && return fused_convolution(ir, stage, info, limit)
-    (info.producer === :matmul && isempty(info.more)) || return nothing
+    info.producer === :matmul || return nothing
     info.operands == (BFloat16, BFloat16) || return nothing
     values = stage_values(ir, stage)
     type(v) = RegionIR.type(ir, v)
@@ -689,6 +744,7 @@ function fused_stages(ir::RegionIR.IR, stage::RegionIR.Op, limit::Int = typemax(
     all(v -> type(v) <: Union{Arr{BFloat16, 1}, Arr{BFloat16, 2}, BFloat16, Float32}, values.arguments) || return nothing
     f = info.fused
     template_applies(f) || return nothing
+    isempty(info.more) || return fused_sum(ir, info, values, limit, common)
     M, K, N = info.size
     passes = Any[nothing]
     if column_rows(f) > TALL_ROWS
@@ -751,6 +807,53 @@ function fused_stages(ir::RegionIR.IR, stage::RegionIR.Op, limit::Int = typemax(
     return spare
 end
 
+# The stage of `ir` with the outer `values` that is a sum of products, whose
+# `info` is given, as a call of [`fused_sum_columns!`](@ref): see
+# `fused_stages`. The tiles of weights of all terms have the rows that the
+# function needs and the most columns that a core holds of the widest
+# weights, or all their own if those are fewer.
+function fused_sum(ir::RegionIR.IR, info::StageInfo, values, limit::Int, common)
+    f = info.fused
+    type(v) = RegionIR.type(ir, v)
+    # Tiles in common with other stages, and a pass over long columns, are
+    # those of single products.
+    (common === nothing && column_rows(f) <= TALL_ROWS) || return nothing
+    all(v -> type(v) <: Arr{BFloat16, 2}, values.more) || return nothing
+    M, K, N = info.size[1:3]
+    Ks = (K, info.terms...)
+    heights = has_reductions(f) ? (cld(column_rows(f), 16) * 16,) : filter(tm -> tm == 16 || tm < M + 16, (64, 32, 16))
+    tile_type(v) = type(v) <: Arr ? TileArray{array_eltype(type(v)), type(v).parameters[2]} : Float32
+    operands = Any[values.a, values.b, values.more...]
+    sizes = Dict{Any, Dims}(:dest => (M, N), :a => (M, K), :b => (K, N))
+    for (t, Kt) in enumerate(Ks[2:end])
+        sizes[:more => 2 * t - 1], sizes[:more => 2 * t] = (M, Kt), (Kt, N)
+    end
+    for (q, v) in enumerate(values.arguments)
+        type(v) <: Arr && (sizes[q] = type(v) <: Arr{<:Any, 1} ? (M,) : (M, 1))
+    end
+    roles = Any[:dest, :a, :b, (:more => q for q in eachindex(values.more))..., eachindex(values.arguments)...]
+    for tm in heights
+        Kp = part_columns(tm, maximum(Ks))
+        Kp === nothing && continue
+        steps = [Kt <= Kp ? Kt : part_step(Kt, Kp) for Kt in Ks]
+        (all(!isnothing, steps) && all(Kt -> iseven(min(Kt, Kp)), Ks)) || continue
+        forms = Tuple((min(Kt, Kp), step, Kt <= Kp ? 1 : (Kt - Kp) ÷ step + 1) for (Kt, step) in zip(Ks, steps))
+        tn = NPUTile.dealt_columns(N)
+        while tn >= 1
+            if min(maximum(Ks), Kp) * tn * sizeof(BFloat16) <= limit
+                tiles = typeof(Constant((tm, tn, cld(M, tm) * tm, forms)))
+                argtypes = Tuple{tile_type(values.dest), tiles, Type{info.out}, map(tile_type, operands)..., map(tile_type, values.arguments)...}
+                kernel = fused_kernel(fused_sum_columns!, argtypes, f)
+                if kernel !== nothing && kernels_fit(kernel)
+                    return FusedStage[FusedStage(kernel, (cld(N, tn),), copy(roles), sizes)]
+                end
+            end
+            tn ÷= 2
+        end
+    end
+    return nothing
+end
+
 # The stage `stage` of `ir` that is a convolution, whose `info` is given, as a
 # call of a tile kernel: see `fused_stages`. A core takes as many images at a
 # time as it has room for, of the numbers that the batch is padded least for.
@@ -806,6 +909,7 @@ end
 # The value of `values` (see `stage_values`) that has `role` in a stage.
 role_value(values, role::Symbol) = getproperty(values, role)
 role_value(values, role::Int) = values.arguments[role]
+role_value(values, role::Pair{Symbol, Int}) = values.more[role.second]
 role_value(values, role::RegionIR.Literal) = role
 
 """
@@ -1110,7 +1214,8 @@ function arrays_share(infos::Vector{StageInfo}, calls::Vector{Vector{FusedStage}
     for (s, stage) in zip(infos, calls)
         array(role::Symbol) = s.arrays[findfirst(==(role), (:a, :b, :dest))]
         array(role::Int) = s.arguments[role]
-        for (q, b) in zip((s.arrays..., s.arguments...), (s.buffers..., s.argument_buffers...))
+        array(role::Pair{Symbol, Int}) = s.more[role.second]
+        for (q, b) in zip((s.arrays..., s.arguments..., s.more...), (s.buffers..., s.argument_buffers..., s.more_buffers...))
             q > 0 && push!(get!(() -> Set{Int}(), on_buffer, b), q)
         end
         foreach(call -> union!(padded, Int[array(role) for role in call.padded]), stage)
