@@ -294,6 +294,25 @@ if npu_present()
             @test agrees(on_core(ORDER_FUNCTIONS, x, y, Int32), ORDER_FUNCTIONS, x, y)
             x, y = INTEGERS, reverse(INTEGERS)
             @test agrees(on_core(BOOL_FUNCTIONS, x, y), BOOL_FUNCTIONS, x, y)
+            # Correctly rounded, also where a `Float32` in between would round twice,
+            # and past the largest `Float16`, 65504, where the next tie is 65520.
+            top = Int32[65504 + d for d in (-1, 0, 1, 15, 16, 17)]
+            for T in (Int8, UInt16, Int32, UInt32)
+                x = rounded_integers(T)
+                x = [x[1:max(1, end ÷ 512):end]; zeros(T, 512)][1:(T === Int32 ? 506 : 512)]
+                T === Int32 && append!(x, top)
+                fs = ((x, y) -> Float16(x),)
+                @test agrees(on_core(fs, x, x, Float16), fs, x, x)
+                fs = ((x, y) -> BFloat16(x),)
+                @test agrees(on_core(fs, x, x, BFloat16), fs, x, x)
+            end
+            x = rounded_integers(Int32)[1:512]
+            fs = ((x, y) -> Float16(Int(x) << 7 + Int(y)), (x, y) -> Float16(x > y))
+            @test agrees(on_core(fs, x, reverse(x), Float16), fs, x, reverse(x))
+            fs = ((x, y) -> BFloat16(Int(x) << 7 + Int(y)), (x, y) -> BFloat16(Int(x) << 31 + Int(y)), (x, y) -> BFloat16(x > y))
+            @test agrees(on_core(fs, x, reverse(x), BFloat16), fs, x, reverse(x))
+            fs = ((x, y) -> Float32(Int(x) << 7 + Int(y)), (x, y) -> Float32(Int(x) << 31 + Int(y)))
+            @test agrees(on_core(fs, x, reverse(x), Float32), fs, x, reverse(x))
             x, y = BFloat16.(COUNTS), Float32.(INTEGERS)
             fs = ((x, y) -> Float32(Int(unsafe_trunc(Int32, x)) + 1),)
             @test agrees(on_core(fs, x, y, Float32), fs, x, y)

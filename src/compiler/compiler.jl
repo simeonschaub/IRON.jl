@@ -288,7 +288,9 @@ end
 #
 # This applies to the cores of a design, so only while `generate_mlir` compiles
 # them (`EXTERNAL_FUNCTIONS` is set). A kernel compiled on its own, for the host,
-# keeps `arith`, which the host computes correctly.
+# keeps `arith`. The host computes that correctly but for the conversion of an
+# integer of more than 24 bits to `BFloat16`, which LLVM makes one through `Float32`,
+# rounded twice.
 
 const NARROW_FLOATS = (Float16, Core.BFloat16)
 const FLOAT_ARITH = (Base.add_float, Base.sub_float, Base.mul_float, Base.div_float)
@@ -348,10 +350,45 @@ function emit_core_float!(kc::KernelContext, block::IR.Block, T, fn, ops)
         x = convert_core_float!(kc, block, x, S, Float32)
         return convert_number!(kc, block, fn, x, T)
     end
-    return error(
-        "IRON: cannot convert $S to $T on a core: the core compiler's conversion does \
-        not round correctly, and its runtime has no routine that does"
+    # An integer. One of more bits than a `Float32` has is first rounded to odd, so
+    # that the conversion to `T` is the only one that rounds to the nearest.
+    bitwidth(S) > 24 && (x = round_to_odd!(kc, block, x, S))
+    return convert_core_float!(kc, block, convert_number!(kc, block, fn, x, Float32), Float32, T)
+end
+
+# The integer `x`, of the type `S`, or where it has more than 24 bits one of its
+# neighbors of at most 24: with the low bits cleared, and the lowest that is left
+# set if any of them was. It has at least 13 bits, two more than a `Float16`, so it
+# is on the same side as `x` of every number that a narrow float rounds at.
+function round_to_odd!(kc::KernelContext, block::IR.Block, x::IR.Value, S)
+    IR.type(x) == IR.IndexType(; context = kc.ctx) &&
+        (x = push_result!(block, arith.index_cast(x; out = IR.Type(Int64; context = kc.ctx), location = loc(kc.ctx))))
+    type = IR.type(x)
+    constant(v) =
+        push_result!(block, arith.constant(; value = IR.Attribute(API.mlirIntegerAttrGet(type, v % Int64)), location = loc(kc.ctx)))
+    op(f, a, b) = push_result!(block, f(a, b; result = type, location = loc(kc.ctx)))
+    # Predicates of `arith.cmpi`: 1 is "not equal", 9 "at least", unsigned.
+    compare(predicate, a, b) = push_result!(
+        block, arith.cmpi(
+            a, b; result = IR.Type(Bool; context = kc.ctx),
+            predicate = IR.Attribute(predicate, IR.Type(Int64; context = kc.ctx)), location = loc(kc.ctx),
+        )
     )
+    choose(c, a, b) = push_result!(block, arith.select(c, a, b; result = type, location = loc(kc.ctx)))
+    odd = x
+    # Integers of `limit` bits or more, as many as the next limit, lose `low` bits.
+    for (limit, low) in ((24, 8), (32, 20), (44, 32), (56, 40))
+        limit < bitwidth(S) || break
+        rest = op(arith.andi, x, constant((one(S) << low) - one(S)))
+        kept = op(arith.xori, x, rest)
+        rounded = op(arith.ori, kept, choose(compare(1, rest, constant(0)), constant(one(S) << low), constant(0)))
+        # Of a signed integer, both signs: from `-2^limit` to `2^limit - 1`.
+        wide = S <: Signed ?
+            compare(9, op(arith.addi, x, constant(one(S) << limit)), constant(one(S) << (limit + 1))) :
+            compare(9, x, constant(one(S) << limit))
+        odd = choose(wide, rounded, odd)
+    end
+    return odd
 end
 
 # `x` and `y`, of the float type `T`, combined by the operation `fn` of

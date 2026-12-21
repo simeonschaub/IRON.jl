@@ -108,6 +108,46 @@ const BOOL_FUNCTIONS = (
     (x, y) -> unsafe_trunc(Int32, Float32(x < y)), (x, y) -> ((x < y) + (x == y)) % Int32,
 )
 
+# Integers of the type `T` whose narrow floats are worth a test: all of them if they
+# are few, and otherwise the numbers between two neighboring floats of 8 and 11 bits,
+# and those next to them, of every magnitude and both signs.
+function rounded_integers(T)
+    sizeof(T) <= 2 && return collect(typemin(T):typemax(T))
+    numbers = [
+        s * ((big(m) << e) + d) for e in 0:(8 * sizeof(T) - 8) for m in (129, 255, 257, 259, 511, 513, 2049, 2051, 4095, 4097)
+            for d in -1:1 for s in (1, -1)
+    ]
+    return T.(filter(x -> typemin(T) <= x <= typemax(T), [typemin(T); typemax(T); numbers]))
+end
+
+# The numbers of type `S` in the first tile as those of the second: a `Bool` as a word
+# that is not zero, and a 64-bit integer as two words.
+struct NarrowFloats{S} end
+number(::Type{S}, a, i) where {S} = a[i]
+number(::Type{Bool}, a, i) = a[i] != Int32(0)
+number(::Type{Int64}, a, i) = (Int(a[2i]) << 32) | (Int(a[2i - 1]) & 0xffffffff)
+number(::Type{UInt64}, a, i) = number(Int64, a, i) % UInt64
+# Constants, which Julia may fold before the kernel is compiled, and whose results
+# would differ from those of the host if rounded twice.
+struct NarrowConstants end
+function (::NarrowConstants)(a, b::Tile{T}) where {T}
+    b[1] = T(2155872257)
+    b[2] = T(0x80800001)
+    b[3] = T(-2155872257)
+    b[4] = T(Int32(-16777217) * a[1])
+    b[5] = T(0x0000000080800001 * (a[1] % UInt64))
+    b[6] = T(Int32(2049))
+    b[7] = T(true)
+    b[8] = T(Int8(-3))
+    return nothing
+end
+function (::NarrowFloats{S})(a, b::Tile{T}) where {S, T}
+    for i in 1:length(b)
+        b[i] = T(number(S, a, i))
+    end
+    return nothing
+end
+
 @testset "functions of single numbers" begin
     # The sign of a float is its highest bit.
     @test occursin(r"arith\.xori .*i32", elementwise(-, Float32))
@@ -160,6 +200,23 @@ const BOOL_FUNCTIONS = (
         for T in (Float32, BFloat16)
             @test_throws "unsafe_trunc(Int32, x)" core(((x, y) -> y + (unsafe_trunc(Int, x) == 3),), T)
             @test occursin(r"arith\.fptosi .* : f32 to i32", core(((x, y) -> y + (unsafe_trunc(Int32, x) == 3),), T))
+        end
+    end
+
+    @testset "integers to narrow floats" begin
+        for T in (Float16, BFloat16), S in (Bool, Int8, UInt8, Int16, UInt16, Int32, UInt32, Int64, UInt64)
+            x = S === Bool ? [false, true] : rounded_integers(S)
+            # A tile of `Int` or `Bool` is no argument of a kernel.
+            words = S === Bool ? Int32.(x) : sizeof(S) == 8 ? collect(reinterpret(Int32, x)) : x
+            y = zeros(T, length(x))
+            argtypes = Tuple{Tile{eltype(words), Tuple{length(words)}}, Tile{T, Tuple{length(x)}}}
+            run_kernel(NarrowFloats{S}(), argtypes, words, y; core = true)
+            @test isequal(y, T.(x))
+        end
+        for T in (Float16, BFloat16)
+            y = zeros(T, 8)
+            run_kernel(NarrowConstants(), Tuple{Tile{Int32, Tuple{1}}, Tile{T, Tuple{8}}}, Int32[1], y; core = true)
+            @test isequal(y, T[2155872257, 0x80800001, -2155872257, Int32(-16777217), 0x80800001, 2049, true, Int8(-3)])
         end
     end
 

@@ -137,9 +137,10 @@ conversions to bf16 and f16 and from f16 are calls of `__truncsfbf2`,
 bf16 and f16 is done in f32 and rounded once to the narrow type, which gives the
 correctly rounded result, since f32 has more than twice their precision. A scalar
 float kernel therefore computes what the same Julia code computes on the host,
-bit for bit, at the cost of a function call per operation. A conversion from an
-integer to bf16 or f16 has no correctly rounding routine and is rejected; f64 is
-all compiler-rt calls in Peano already.
+bit for bit, at the cost of a function call per operation. An integer becomes
+bf16 or f16 through f32 as well, and one of more than 24 bits is first rounded to
+odd, so that the result is rounded once. f64 is all compiler-rt calls in Peano
+already.
 
 A comparison of floats is a call of compiler-rt as well, on numbers widened to f32:
 the core's own bf16 comparison takes negative zero as less than zero.
@@ -151,10 +152,11 @@ unsigned count. Of `Float32` it has `+`, `-`, `*`, `/`, `muladd` (a rounded prod
 and a rounded sum), the comparisons, `cmp`, `isless`, `isequal`, `isnan`, `abs`,
 `sign`, `copysign`, `max` and `min`, powers with a literal integer from -2 to 3, and
 conversions to and from integers (to those of 32 bits or fewer); of `BFloat16` the
-same but `max`, `min` and the conversion from an integer. `sqrt`, `exp` and the
-rounding functions are not among them. A kernel that calls a function without a
-method for its arguments is rejected with an error that names the function and the
-line.
+same but `max` and `min`. Of `Float64` it has the comparisons, but not `-x`, `abs`,
+`max`, `min` or `copysign`.
+`sqrt`, `exp` and the rounding functions are not among them. A kernel that calls a
+function without a method for its arguments is rejected with an error that names the
+function and the line.
 
 `_MM_COMBOS` in `aie/iron/kernels/linalg.py` lists every type combination the
 accelerator multiplies in hardware -- `(i8,i8) (i8,i16) (i8,i32) (i16,i16)

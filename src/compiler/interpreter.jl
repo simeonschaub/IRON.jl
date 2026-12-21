@@ -103,3 +103,30 @@ Base.Experimental.@overlay IRONMethodTable Base.cmp(x::T, y::T) where {T <: Base
 # Base's `isequal` is the intrinsic `fpiseq`, which has no operation in MLIR.
 Base.Experimental.@overlay IRONMethodTable Base.isequal(x::T, y::T) where {T <: Base.IEEEFloat} =
     (isnan(x) & isnan(y)) | (Base._fpint(x) == Base._fpint(y))
+
+# BFloat16s converts an integer to a `BFloat16` with arithmetic on its bits where
+# LLVM is older than 20, as on Julia 1.12, and that arithmetic does not compile on a
+# core. With a newer LLVM it calls the intrinsic, which Julia 1.12 would fold for a
+# constant through a `Float32`, and so round twice. These methods go through
+# `Float32` too, but first round an integer of more bits than that has to odd, so
+# that only the conversion to `BFloat16` rounds to the nearest, folded or not.
+@static if Base.libllvm_version < v"20"
+    # `x`, or where it has more than 24 bits one of its neighbors of at most 24: with
+    # the low bits cleared, and the lowest that is left set if any of them was.
+    @inline function odd_above(x::T, odd::T, limit, low) where {T}
+        limit < 8 * sizeof(T) || return odd
+        rest = x & ((one(T) << low) - one(T))
+        rounded = (x ⊻ rest) | ifelse(rest != zero(T), one(T) << low, zero(T))
+        # Of a signed integer, both signs: from `-2^limit` to `2^limit - 1`.
+        wide = T <: Signed ? (x + (one(T) << limit)) % unsigned(T) >= (one(T) << (limit + 1)) % unsigned(T) :
+            x >= one(T) << limit
+        return ifelse(wide, rounded, odd)
+    end
+    # Integers of `limit` bits or more, as many as the next limit, lose `low` bits.
+    @inline rounded_to_odd(x::Union{Int32, Int64, UInt32, UInt64}) =
+        odd_above(x, odd_above(x, odd_above(x, odd_above(x, x, 24, 8), 32, 20), 44, 32), 56, 40)
+    Base.Experimental.@overlay IRONMethodTable Core.BFloat16(x::Union{Bool, Int8, UInt8, Int16, UInt16}) =
+        Core.BFloat16(Float32(x))
+    Base.Experimental.@overlay IRONMethodTable Core.BFloat16(x::Union{Int32, UInt32, Int64, UInt64}) =
+        Core.BFloat16(Float32(rounded_to_odd(x)))
+end
