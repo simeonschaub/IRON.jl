@@ -420,6 +420,15 @@ end
         @test occursin("has 4 points", kernel_error(() -> IRON.launch_shares((3, 5))))
         @test IRON.merged_dims([(4, 64), (2, 16), (16, 1)]) == [(4, 64), (32, 1)]
         @test IRON.merged_dims([(4, 32), (2, 16), (16, 1)]) == [(128, 1)]
+        # No transfer moves memory past the end of a host buffer, which may be a
+        # user's array with other memory after it: a padded tile goes to a stand-in.
+        lengths = [64 * 30, 16]
+        tile = IRON.AccessPattern(64 * 28, [(2, 64), (64, 1)])
+        @test IRON.within_buffers([1 => tile], lengths) == [1 => tile]
+        padded = IRON.AccessPattern(64 * 28, [(4, 64), (64, 1)])
+        @test_throws "outside the buffer" IRON.within_buffers([1 => padded], lengths)
+        @test_throws "outside the buffer" IRON.within_buffers([2 => IRON.AccessPattern(0, [(17, 1)])], lengths)
+        @test_throws "outside the buffer" IRON.within_buffers([2 => IRON.AccessPattern(-1, [(2, 1)])], lengths)
     end
 
     @testset "kernels that are rejected" begin

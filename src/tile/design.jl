@@ -704,6 +704,27 @@ function whole_objects(parts::Vector{Pair{Int, Any}}, bytes::Int, eltypes::Vecto
 end
 
 """
+    within_buffers(parts, lengths) -> parts
+
+`parts`, each a host buffer and an `AccessPattern`, after checking that each
+moves only elements of its buffer, which has `lengths[b]` elements. A buffer
+of a launch may be the memory of a user's array with other memory right after
+it, so no transfer reads or writes past the end of a buffer. A tile that is
+padded past an array is moved to or from a stand-in that holds it whole.
+"""
+function within_buffers(parts::AbstractVector{<:Pair}, lengths::Vector{Int})
+    for (b, p) in parts
+        low = p.offset + sum(((n, s),) -> (n - 1) * min(s, 0), p.dims; init = 0)
+        high = p.offset + sum(((n, s),) -> (n - 1) * max(s, 0), p.dims; init = 0)
+        (low >= 0 && high < lengths[b]) || error(
+            "IRON: a transfer of this launch moves elements $low to $high of host buffer $b, which has \
+            $(lengths[b]): the sequence would move memory outside the buffer"
+        )
+    end
+    return parts
+end
+
+"""
     launch_program(design, stages, lengths, eltypes; shims = nothing) -> Program
 
 The program whose runtime sequence runs `stages` (a vector of
@@ -716,6 +737,8 @@ tiles of the design's FIFOs (see [`shim_columns`](@ref)).
 function launch_program(design::TileDesign, stages::Vector{StageLaunch}, lengths::Vector{Int}, eltypes::Vector{Type}; shims = nothing)
     rt, f = tile_runtime(design)
     descriptors = Descriptors(shims)
+    # Every transfer stays within its host buffers.
+    issue_within!(ep, parts; options...) = issue!(descriptors, rt, ep, within_buffers(parts, lengths); options...)
     layout = header_layout(design, length(stages))
     lengths[TILE_HEADER_BUFFER] == layout.length || error("IRON: the header buffer of this launch has $(layout.length) elements")
     for (index, stage) in enumerate(stages)
@@ -741,19 +764,19 @@ function launch_program(design::TileDesign, stages::Vector{StageLaunch}, lengths
                 # took all that they are sent, so the sequence waits for the
                 # results alone and frees what was sent after them.
                 wait = isempty(whole[OUT_STREAM])
-                push!(started, issue!(descriptors, rt, endpoints[OWN_STREAM], Pair{Int, Any}[header; whole[OWN_STREAM]]; wait))
-                isempty(whole[OUT_STREAM]) || push!(started, issue!(descriptors, rt, endpoints[OUT_STREAM], whole[OUT_STREAM]))
+                push!(started, issue_within!(endpoints[OWN_STREAM], Pair{Int, Any}[header; whole[OWN_STREAM]]; wait))
+                isempty(whole[OUT_STREAM]) || push!(started, issue_within!(endpoints[OUT_STREAM], whole[OUT_STREAM]))
                 if !isempty(whole[SHARED_STREAM])
                     # The same tiles in every round are sent again, not listed again.
                     again = same_rounds(stage, SHARED_STREAM) ? share.rounds : 1
                     for rounds in Iterators.partition(1:again, 256)
-                        push!(started, issue!(descriptors, rt, endpoints[SHARED_STREAM], whole[SHARED_STREAM]; repeat = length(rounds), wait))
+                        push!(started, issue_within!(endpoints[SHARED_STREAM], whole[SHARED_STREAM]; repeat = length(rounds), wait))
                     end
                 end
                 ready!(descriptors, filter(t -> t.wait, started))
                 append!(issued, started)
             else
-                head = issue!(descriptors, rt, endpoints[OWN_STREAM], Pair{Int, Any}[header])
+                head = issue_within!(endpoints[OWN_STREAM], Pair{Int, Any}[header])
                 push!(by_round, (; share, context, endpoints, head, rounds = Vector{Transfer}[]))
             end
         end
@@ -785,7 +808,7 @@ function launch_program(design::TileDesign, stages::Vector{StageLaunch}, lengths
                     while script.ordered && !isempty(held) && sum(last, held) + length(some) > WHOLE_STAGE_PARTS
                         retire!(descriptors, rt, first(popfirst!(held)))
                     end
-                    piece = issue!(descriptors, rt, column.endpoints[slot], some)
+                    piece = issue_within!(column.endpoints[slot], some)
                     wait && ready!(descriptors, (piece,))
                     push!(begun, piece)
                     script.ordered && push!(held, (piece, length(some)))
