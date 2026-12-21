@@ -87,7 +87,14 @@ const INTEGER_FUNCTIONS = (
     (x, y) -> -x, (x, y) -> abs(x), (x, y) -> sign(x), (x, y) -> flipsign(y, x), (x, y) -> x ÷ Int32(7), (x, y) -> x ÷ (y + Int32(1)), (x, y) -> x << (y % UInt32),
     (x, y) -> x >> (y % UInt32), (x, y) -> x >>> (y % UInt32), (x, y) -> xor(x << 3, x >> 5),
     (x, y) -> count_ones(x) % Int32 + leading_zeros(y) % Int32 + trailing_zeros(x) % Int32,
+    # Shifts by signed counts, which shift the other way when negative, and the bits of 64-bit integers.
+    (x, y) -> x << (y - Int32(8)), (x, y) -> x >> Int(y - Int32(8)),
+    (x, y) -> (count_ones(Int(x)) + leading_zeros(x % UInt64) + trailing_zeros(Int(y))) % Int32,
 )
+# A shift of an integer of the type `S` by a count of the type `C`, as an `Int32`.
+struct Shift{F, S, C} end
+(::Shift{F, S, C})(x, y) where {F, S, C} = F(x % S, y % C) % Int32
+const INTEGER_TYPES = (Int8, UInt8, Int16, UInt16, Int32, UInt32, Int64, UInt64)
 # The second are the counts of shifts, some of which are the width or more.
 const INTEGERS = Int32[0, 1, -1, 7, -7, 123456, -123456, typemax(Int32), typemin(Int32), 2^30, -2^30, 85, -86, 6, 12, -300]
 const COUNTS = Int32[0, 1, 2, 3, 5, 8, 31, 32, 33, 40, 31, 0, 30, 4, 16, 7]
@@ -245,6 +252,12 @@ end
         zeros1, zeros2 = Float32[0, -0.0, 0, -0.0], Float32[0, 0, -0.0, -0.0]
         @test isequal(on_host((max, min), zeros1, zeros2), [max.(zeros1, zeros2), min.(zeros1, zeros2)])
         @test agrees(on_host(INTEGER_FUNCTIONS, INTEGERS, COUNTS), INTEGER_FUNCTIONS, INTEGERS, COUNTS)
+        # Shifts of integers of each width by counts of each type, some of them negative.
+        for S in (Int8, UInt16, Int32, Int64)
+            fs = Tuple(Shift{F, S, C}() for C in INTEGER_TYPES for F in (<<, >>, >>>))
+            x, y = INTEGERS, COUNTS .- Int32(8)
+            @test agrees(on_host(fs, x, y, Int32), fs, x, y)
+        end
         x, y = INTEGERS, Float32.(COUNTS) .- 0.5f0
         @test agrees(on_host(INT_FUNCTIONS, x, y, Float32), INT_FUNCTIONS, x, y)
         for T in (Int8, Int16, Int32, UInt8, UInt16, UInt32)

@@ -616,7 +616,13 @@ function emit_scalar!(kc::KernelContext, block::IR.Block, T, fn, ops)
     elseif haskey(SHIFTS, fn)
         return emit_shift!(kc, block, T, SHIFTS[fn]..., ops)
     elseif haskey(BIT_COUNTS, fn)
-        return push_result!(block, BIT_COUNTS[fn](lookup!(kc, block, ops[1]); result = type(), location = loc(kc.ctx)))
+        # Of an `Int`, an `index`, the bits are those of the 64-bit integer it is.
+        x = lookup!(kc, block, ops[1])
+        index, wide = IR.IndexType(; context = kc.ctx), IR.Type(Int64; context = kc.ctx)
+        IR.type(x) == index || return push_result!(block, BIT_COUNTS[fn](x; result = type(), location = loc(kc.ctx)))
+        x = push_result!(block, arith.index_cast(x; out = wide, location = loc(kc.ctx)))
+        n = push_result!(block, BIT_COUNTS[fn](x; result = wide, location = loc(kc.ctx)))
+        return push_result!(block, arith.index_cast(n; out = index, location = loc(kc.ctx)))
     elseif fn in FLOAT_COMPARISONS && EXTERNAL_FUNCTIONS[] !== nothing && value_type(kc, ops[1]) in ROUTINE_COMPARED
         return core_comparison!(kc, block, fn, value_type(kc, ops[1]), lookup!(kc, block, ops[1]), lookup!(kc, block, ops[2]))
     elseif fn === Base.max_float || fn === Base.min_float

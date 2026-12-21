@@ -96,6 +96,12 @@ end
 # LLVM makes the two comparisons of Base's `sign` and `cmp` one `llvm.scmp` or
 # `llvm.ucmp`, which Peano cannot compile. It leaves these forms as they are.
 Base.Experimental.@overlay IRONMethodTable Base.sign(x::Base.BitSigned) = max(min(x, one(x)), -one(x))
+# Base shifts an integer by a count of another type than `Int` and the unsigned
+# integers in a way that keeps a branch for a count beyond `Int`, which converts -1
+# to the type of an unsigned integer and so throws, though no `Int8`, `Int16` or
+# `Int32` count takes it. A loop or a kernel with a call that may throw does not compile.
+Base.Experimental.@overlay IRONMethodTable Base.:<<(x::Base.BitUnsigned, c::Union{Int8, Int16, Int32}) = x << (c % Int)
+Base.Experimental.@overlay IRONMethodTable Base.:>>(x::Base.BitUnsigned, c::Union{Int8, Int16, Int32}) = x >> (c % Int)
 Base.Experimental.@overlay IRONMethodTable Base.cmp(x::Base.BitInteger, y::Base.BitInteger) = 2 * (y < x) + (x == y) - 1
 Base.Experimental.@overlay IRONMethodTable Base.cmp(x::T, y::T) where {T <: Base.IEEEFloat} =
     2 * isless(y, x) + isequal(x, y) - 1
