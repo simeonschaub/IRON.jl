@@ -92,7 +92,10 @@ contiguous (identity-layout) one, so the fast Julia dimension stays unit-stride 
 `vector.load`/`vector.store` -- which walk the memref's minor dimension -- read and
 write down a column.
 """
-function memref_type(ctx::IR.Context, ::Type{Tile{T, Dims}}) where {T, Dims}
+function memref_type(ctx::IR.Context, @nospecialize(tile::Type{<:Tile}))
+    # Read from the parameters, so that this is compiled once and not for
+    # every size of tile.
+    T, Dims = tile.parameters[1]::Type, tile.parameters[2]::Type
     dims = reverse(Int[Dims.parameters...])
     element = mlir_eltype(ctx, T)
     return IR.Type(API.mlirMemRefTypeContiguousGet(element, length(dims), dims, IR.Attribute()))
@@ -103,5 +106,5 @@ end
 
 The `!aie.objectfifo<memref<...>>` type for a FIFO carrying this tile.
 """
-objectfifo_type(ctx::IR.Context, T::Type{<:Tile}) =
+objectfifo_type(ctx::IR.Context, @nospecialize(T::Type{<:Tile})) =
     parse(IR.Type, "!aie.objectfifo<$(memref_type(ctx, T))>"; context = ctx)

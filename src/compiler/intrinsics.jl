@@ -61,17 +61,28 @@ function fifo_handle(kc, f, op)
     return handle
 end
 
+# The name of the FIFO a handle is an end of: that of the endpoint at its
+# position among those of the worker being compiled.
+function fifo_name(kc::KernelContext, @nospecialize(handle))
+    position = fifo_position(handle)
+    position in eachindex(kc.fifos) || error(
+        "IRON: a core program uses the FIFO handle of endpoint $position, and its \
+        worker has $(length(kc.fifos)) endpoints"
+    )
+    return kc.fifos[position]
+end
+
 function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(acquire!), ops)
     handle = fifo_handle(kc, acquire!, ops[1])
     type = memref_type(kc.ctx, tiletype(handle))
     return push_result!(
-        block, objectfifo_acquire_op(kc.ctx, fifo_name(handle), fifo_port(handle), type)
+        block, objectfifo_acquire_op(kc.ctx, fifo_name(kc, handle), fifo_port(handle), type)
     )
 end
 
 function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(release!), ops)
     handle = fifo_handle(kc, release!, ops[1])
-    push!(block, objectfifo_release_op(kc.ctx, fifo_name(handle), fifo_port(handle), 1))
+    push!(block, objectfifo_release_op(kc.ctx, fifo_name(kc, handle), fifo_port(handle), 1))
     return nothing
 end
 
