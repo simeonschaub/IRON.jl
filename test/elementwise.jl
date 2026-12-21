@@ -78,7 +78,10 @@ end
 const FLOAT_FUNCTIONS = (
     (x, y) -> -x, (x, y) -> abs(x), (x, y) -> copysign(x, y), (x, y) -> max(x, y), (x, y) -> min(x, y),
     (x, y) -> sign(x), (x, y) -> ifelse(x < y, x, 2y), (x, y) -> ifelse(x <= y, 2x, y), (x, y) -> ifelse(x == y, x, -y),
+    (x, y) -> ifelse(isinf(x) | (x === y), y, -x),
 )
+# `isinf` and `isfinite`, of each float type.
+const CLASS_FUNCTIONS = ((x, y) -> ifelse(isinf(x), y, -x), (x, y) -> ifelse(isfinite(x), x, y))
 const FLOATS = Float32[0, -0.0, 1, -1, Inf, -Inf, NaN, 0.5, -0.5, 1.5, -1.5, 2.5, -2.5, 3.0f38, -1.0f-30, 8388609]
 const INTEGER_FUNCTIONS = (
     (x, y) -> -x, (x, y) -> abs(x), (x, y) -> sign(x), (x, y) -> flipsign(y, x), (x, y) -> x ÷ Int32(7), (x, y) -> x ÷ (y + Int32(1)), (x, y) -> x << (y % UInt32),
@@ -229,6 +232,15 @@ end
         end
         x, y = FLOATS, reverse(FLOATS)
         @test agrees(on_host(FLOAT_FUNCTIONS, x, y), FLOAT_FUNCTIONS, x, y)
+        for T in (Float16, Float32, BFloat16)
+            x, y = T.(FLOATS), T.(reverse(FLOATS))
+            @test agrees(on_host(CLASS_FUNCTIONS, x, y), CLASS_FUNCTIONS, x, y)
+        end
+        # Of a `BFloat16` as well, they are a subtraction and comparisons: Peano
+        # cannot compile what LLVM makes of BFloat16s' comparisons of the bits.
+        BT = Tile{BFloat16, Tuple{16}}
+        ir = lower((a, b) -> (b[1] = ifelse(isinf(a[1]) | isfinite(a[2]), a[1], a[2]); nothing), Tuple{BT, BT})
+        @test count("arith.subf", ir) == 2
         # Of equal zeros `max` and `min` give the one that they give on the host.
         zeros1, zeros2 = Float32[0, -0.0, 0, -0.0], Float32[0, 0, -0.0, -0.0]
         @test isequal(on_host((max, min), zeros1, zeros2), [max.(zeros1, zeros2), min.(zeros1, zeros2)])

@@ -76,6 +76,9 @@ function jit_kernel(@nospecialize(f), @nospecialize(argtypes); core::Bool = fals
         mod = parse(IR.Module, replace(text, "module {" => "module {\n" * declared; count = 1); context = ctx)
     end
 
+    # An invalid kernel is an error here, where the passes would crash on it.
+    IR.verify(IR.Operation(mod)) || error("IRON: the kernel's MLIR is invalid (see the diagnostics above)")
+
     # Run the passes on the top-level module. A nested `builtin.module`
     # pipeline would only visit submodules. Convert branches after their
     # producers so `index` arguments from `scf.if` already have LLVM types.

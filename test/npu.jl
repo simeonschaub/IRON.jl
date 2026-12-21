@@ -263,6 +263,10 @@ if npu_present()
         @testset "functions of single numbers" begin
             x, y = FLOATS, reverse(FLOATS)
             @test agrees(on_core(FLOAT_FUNCTIONS, x, y), FLOAT_FUNCTIONS, x, y)
+            for T in (Float16, Float32, BFloat16)
+                x, y = T.(FLOATS), T.(reverse(FLOATS))
+                @test agrees(on_core(CLASS_FUNCTIONS, x, y), CLASS_FUNCTIONS, x, y)
+            end
             # The product and the sum are rounded one after the other, by software
             # routines that round correctly.
             rng = Xoshiro(5)

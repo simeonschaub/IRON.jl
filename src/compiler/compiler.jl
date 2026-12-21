@@ -568,6 +568,11 @@ function emit_call!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
     builder, predicate = entry
 
     args = IR.Value[lookup!(kc, block, o) for o in ops]
+    # `===` of floats compares their bits, as integers of their width.
+    if fn === Core.:(===) && all(x -> is_float_type(IR.type(x)), args)
+        bits = IR.Type(API.mlirIntegerTypeGet(kc.ctx, bitwidth(value_type(kc, ops[1]))))
+        args = IR.Value[push_result!(block, arith.bitcast(x; out = bits, location = loc(kc.ctx))) for x in args]
+    end
     result = mlir_type(kc.ctx, T)
     mop = if predicate === nothing
         builder(args...; result, location = loc(kc.ctx))

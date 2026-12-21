@@ -130,3 +130,11 @@ Base.Experimental.@overlay IRONMethodTable Base.isequal(x::T, y::T) where {T <: 
     Base.Experimental.@overlay IRONMethodTable Core.BFloat16(x::Union{Int32, UInt32, Int64, UInt64}) =
         Core.BFloat16(Float32(rounded_to_odd(x)))
 end
+
+# Base's `isinf` compares the bits of `abs(x)` with those of an infinity, and so do
+# the `isinf` and `isfinite` of BFloat16s; LLVM makes that one `llvm.is.fpclass`,
+# and Peano cannot compile that; nor can it read the constant of an infinity that
+# `aiecc` writes for it. A subtraction and a comparison of floats are calls of
+# compiler-rt on a core.
+Base.Experimental.@overlay IRONMethodTable Base.isinf(x::Union{Base.IEEEFloat, Core.BFloat16}) = !isnan(x) & isnan(x - x)
+Base.Experimental.@overlay IRONMethodTable Base.isfinite(x::Union{Base.IEEEFloat, Core.BFloat16}) = !isnan(x - x)
