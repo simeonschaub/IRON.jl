@@ -134,6 +134,8 @@ How the vector unit rounds and whether it saturates are settings of the core, an
 a core whose program has a `vsrs` starts by making them these. They hold for
 everything the core rounds: its vector operations with `BFloat16` results round
 halves upwards as well, rather than to the nearest even value as in other cores.
+And a conversion of integer lanes to a narrower type, which elsewhere keeps the
+low bits, saturates in such a core.
 """
 @intrinsic vsrs(::Type{Vec{N, T}}, v::Vec{N, S}, shift::Int32)::Vec{N, T} where {N, T, S}
 
@@ -186,16 +188,20 @@ Base.:>>(a::Vec{N, T}, n::Integer) where {N, T} = vshr(a, Vec{N, T}(n))
 
 """
     vlt(a, b) -> Vec{N,Bool}
+    vle(a, b) -> Vec{N,Bool}
     veq(a, b) -> Vec{N,Bool}
+    vne(a, b) -> Vec{N,Bool}
 
-Lane-wise `a < b` and `a == b`, as a mask for [`vselect`](@ref). Integer lanes
-compare at 32 or 64 lanes of 16 bits and 16 of 32 for `vlt`, and at 16 to 64 lanes
-of 16 bits and 16 or 32 lanes of 32 bits for `veq`; there is no comparison of
-8-bit lanes, only their `max` and `min`. 64 lanes of 16 bits are ordered as
-signed numbers only, by `vlt` as by `max` and `min`.
+Lane-wise `a < b`, `a <= b`, `a == b` and `a != b`, as a mask for
+[`vselect`](@ref). Integer lanes compare at 32 or 64 lanes of 16 bits and 16 of 32
+for `vlt` and `vle`, and at 16 to 64 lanes of 16 bits and 16 or 32 lanes of 32 bits
+for `veq` and `vne`; there is no comparison of 8-bit lanes, only their `max` and
+`min`. 64 lanes of 16 bits are ordered as signed numbers only, by `vlt` and `vle` as
+by `max` and `min`.
 
 Of floats, 16 or 32 lanes of `BFloat16` compare, as numbers: negative zero is
-equal to zero, and a NaN is neither less than nor equal to anything.
+equal to zero, and a NaN is neither less than nor equal to anything. There is no
+`vne` of them, which the unit would give as false for a NaN.
 """
 function vlt end
 for op in (:vlt, :veq)
@@ -223,8 +229,10 @@ and `2i` of the result.
 """
     vfma(a, b, c) -> Vec
 
-`a * b + c` as one `vector.fma`, the multiply-accumulate the vector unit is built
-around.
+`a * b + c`. Of `BFloat16` lanes, and of `Float32` lanes whose two factors were both
+widened from `BFloat16`, it is one `vector.fma`, the multiply-accumulate the vector
+unit is built around. Other `Float32` factors take eight of those, as a product does
+(see [`*`](@ref Base.:*(::Vec{N, Float32}, ::Vec{N, Float32}) where {N})).
 """
 @intrinsic vfma(a::Vec{N, T}, b::Vec{N, T}, c::Vec{N, T})::Vec{N, T} where {N, T}
 
@@ -400,11 +408,16 @@ its low bits, where a shift moves it onto the exponent of `p(f)`.
     y = bf16_muladd(high, e2, y)
     y = bf16_muladd(middle, e1, y)
     y = bf16_muladd(high, e1, y)
+    return exp2_scaled(none, y)
+end
+
+# `2^y` for `y` between the limits of `EXP2_RANGE`, and `none`, a vector of zeros.
+@inline function exp2_scaled(none::Vec{N, Float32}, y::Vec{N, Float32}) where {N}
     rounded = y + 12582912.0f0
     k = Vec{N, Core.BFloat16}(rounded - 12582912.0f0)
     fhigh, flow = bf16_limbs(y - Vec{N, Float32}(k))
     # Horner's rule; the leading coefficient is a `BFloat16`.
-    p = bf16_muladd(fhigh, bf16_constant(x, 0x3c1d), none + 0.0559063815f0)
+    p = bf16_muladd(fhigh, bf16_constant(y, 0x3c1d), none + 0.0559063815f0)
     p = exp_step(p, fhigh, flow, none + 0.240241051f0)
     p = exp_step(p, fhigh, flow, none + 0.693124175f0)
     p = exp_step(p, fhigh, flow, none + 1.0f0)

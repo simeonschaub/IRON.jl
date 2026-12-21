@@ -37,8 +37,8 @@ end
 # --- scalar conversion --------------------------------------------------------
 
 # `arith.extf` widens and `arith.truncf` narrows; MLIR has no single float cast, and
-# each rejects the other's direction. The direction is decided from the Julia types,
-# since MLIR's C API exposes a width query for integers but not for floats.
+# each rejects the other's direction. The direction is decided from the Julia
+# types, which are at hand.
 function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(convert_float), ops)
     # The target is the second argument, a type rather than a value, so it is read
     # off the inferred result type instead of the operand list.
@@ -128,7 +128,11 @@ end
 function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vstore!), ops)
     value = lookup!(kc, block, ops[1])
     tile = lookup!(kc, block, ops[2])
-    check_vector_alignment(value_type(kc, ops[2]), value_type(kc, ops[1]), @view ops[3:end])
+    V, stored = value_type(kc, ops[1]), value_type(kc, ops[2])
+    mlir_type(kc.ctx, eltype(V)) == mlir_type(kc.ctx, eltype(stored)) || error(
+        "IRON: `vstore!` of a $V into a tile of $(eltype(stored)): convert the lanes first, as `Vec{$(lanes(V)), $(eltype(stored))}(v)` does"
+    )
+    check_vector_alignment(stored, V, @view ops[3:end])
     indices = subscripts!(kc, block, tile, @view ops[3:end])
     push!(block, vector.store(value, tile, indices; location = loc(kc.ctx)))
     return nothing
@@ -154,6 +158,12 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vcast),
         bitwidth(to) > bitwidth(from) ? arith.extui : arith.trunci
     elseif to <: AbstractFloat && from <: AbstractFloat
         bitwidth(to) > bitwidth(from) ? arith.extf : arith.truncf
+    elseif to <: AbstractFloat && from <: Integer
+        check_lane_conversion(value_type(kc, ops[2]), T)
+        from <: Signed ? arith.sitofp : arith.uitofp
+    elseif to <: Integer && from <: AbstractFloat
+        check_lane_conversion(value_type(kc, ops[2]), T)
+        to <: Signed ? arith.fptosi : arith.fptoui
     else
         error("IRON: unsupported vector conversion from $from to $to")
     end
@@ -162,10 +172,33 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vcast),
     )
 end
 
+# The conversions between float and integer lanes that compile and convert as the
+# host does, as (float, integer, lanes). All but `Int16` to `BFloat16` go through
+# the core's scalar conversions, one lane after another.
+const LANE_CONVERSIONS = (
+    (Float32, Int32, 16), (Core.BFloat16, Int16, 16), (Core.BFloat16, Int16, 32),
+)
+
+function check_lane_conversion(@nospecialize(from), @nospecialize(to))
+    F, I = eltype(from) <: AbstractFloat ? (from, to) : (to, from)
+    (eltype(F), eltype(I), lanes(F)) in LANE_CONVERSIONS && return nothing
+    shapes = join(("$n lanes of $f and $i" for (f, i, n) in LANE_CONVERSIONS), ", ")
+    error("IRON: cannot convert $from to $to: float and integer lanes convert between $shapes")
+end
+
+function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vrejected), ops)
+    why = ops[2] isa Val ? typeof(ops[2]) : value_type(kc, ops[2])
+    return error("IRON: $(why.parameters[1])")
+end
+
 function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vsrs), ops)
     from, to = eltype(value_type(kc, ops[2])), eltype(T)
     (from <: Signed && to <: Signed) || error(
         "IRON: `vsrs` narrows signed integers, not $from to $to"
+    )
+    (from === Int32 && to in (Int8, Int16) && lanes(T) in (16, 32, 64)) || error(
+        "IRON: `vsrs` does not compile from $(value_type(kc, ops[2])) to $T: the vector \
+        unit narrows 16, 32 or 64 lanes of Int32 to Int8 or Int16"
     )
     # `saturate` marks an SRS that is only right if it saturates, and `aiecc`
     # turns saturation on in a core that has one. It also sets the rounding of
@@ -207,6 +240,21 @@ for (f, float_kind, int_kind) in ((:vreduce_add, "add", "add"), (:vreduce_max, "
     end
 end
 
+# The integer vectors, as (bits, lanes), whose `arith.muli` `convert-vector-to-aievec`
+# turns into an `aievec.mul_elem` that `convert-aievec-to-llvm` has no lowering for
+# on AIE2P, so that `aiecc` stops. It leaves alone a product whose one use is an
+# addition, which the core compiler then multiplies one lane at a time.
+const UNCONVERTED_PRODUCTS = ((8, 32), (16, 32), (32, 16), (32, 32))
+
+# `a * b` as `(a * b + a) + (0 - a)`, which keeps the product an operand of an
+# addition until the core compiler, whose optimizer then drops the additions.
+function unconverted_product!(kc::KernelContext, block::IR.Block, a::IR.Value, b::IR.Value, result::IR.Type, @nospecialize(T))
+    op(builder, x, y) = push_result!(block, builder(x, y; result, location = loc(kc.ctx)))
+    none = lookup!(kc, block, zero(T))
+    zeros = push_result!(block, vector.broadcast(none; vector = result, location = loc(kc.ctx)))
+    return op(arith.addi, op(arith.addi, op(arith.muli, a, b), a), op(arith.subi, zeros, a))
+end
+
 # Elementwise vector arithmetic is `arith` over a vector type, not a separate
 # dialect: `arith.mulf %a, %b : vector<8xf32>` is what convert-vector-to-aievec
 # turns into an `aievec.mul_elem`.
@@ -232,6 +280,8 @@ for (f, float_op, int_op, unsigned_op) in (
         builder = T <: AbstractFloat ? $float_op : T <: Unsigned ? $unsigned_op : $int_op
         a, b = (lookup!(kc, block, o) for o in ops)
         result = mlir_type(kc.ctx, R)
+        $(f === :vmul) && T <: Integer && (bitwidth(T), lanes(R)) in UNCONVERTED_PRODUCTS &&
+            return unconverted_product!(kc, block, a, b, result, T)
         return push_result!(block, builder(a, b; result, location = loc(kc.ctx)))
     end
 end
@@ -254,11 +304,14 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, V, ::typeof(vwindow
     )
 end
 
-# The integer operations below compile for the vector unit only with some lane
-# widths and counts; the others fail in aiecc's instruction selection, or before
-# it. This is what building each one for 8-, 16- and 32-bit lanes at 8 to 64 lanes
-# found, as (bits, lanes); `nothing` stands for no restriction. `>>` is a vector
-# instruction for signed lanes that fill one register, and is taken for those only.
+# The integer operations below are taken only with the lane widths and counts
+# listed, as (bits, lanes); `nothing` stands for no restriction. Those are the
+# shapes, of 8-, 16- and 32-bit lanes at 8 to 64 lanes, that are known to compile
+# to instructions of the vector unit. Most of the others build as well and
+# compute the right numbers, but nothing checks that they do so with vector
+# instructions rather than lane by lane, so a kernel that has one is rejected.
+# `>>` is a vector instruction for signed lanes that fill one register, and is
+# taken for those only.
 const FULL_REGISTERS = ((8, 64), (16, 32), (32, 16))
 const INTEGER_VECTORS = (
     vshl = ("`<<`", FULL_REGISTERS),
@@ -267,7 +320,9 @@ const INTEGER_VECTORS = (
     vor = ("`|`", ((8, 32), FULL_REGISTERS..., (16, 16), (16, 64), (32, 8), (32, 32))),
     vxor = ("`xor`", nothing),
     vlt = ("`vlt`", ((16, 32), (16, 64), (32, 16))),
+    vle = ("`vle`", ((16, 32), (16, 64), (32, 16))),
     veq = ("`veq`", ((16, 16), (16, 32), (16, 64), (32, 16), (32, 32))),
+    vne = ("`vne`", ((16, 16), (16, 32), (16, 64), (32, 16), (32, 32))),
 )
 
 # Fail for an integer operation on vectors `V` that the vector unit has no
@@ -302,6 +357,10 @@ function check_float_compare(name, @nospecialize(V))
         "IRON: `$name` does not compile for $V: the vector unit compares 16 or 32 \
         lanes of BFloat16, and no other floats"
     )
+    name === :vne && error(
+        "IRON: `!=` does not compile for BFloat16 lanes, for which the vector unit gives \
+        it as false of a NaN: select by `==`, with the two values the other way round"
+    )
     return nothing
 end
 
@@ -328,12 +387,13 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, V, ::typeof(vshr), 
     return push_result!(block, arith.shrsi(a, b; result = mlir_type(kc.ctx, V), location = loc(kc.ctx)))
 end
 
-# arith.cmpi predicates: 0 eq, 2 slt, 6 ult. arith.cmpf: 1 oeq, 4 olt.
-for (f, signed, unsigned, float) in ((:vlt, 2, 6, 4), (:veq, 0, 0, 1))
+# arith.cmpi predicates: 0 eq, 1 ne, 2 slt, 3 sle, 6 ult, 7 ule. arith.cmpf: 1 oeq,
+# 4 olt, 5 ole, 13 une.
+for (f, signed, unsigned, float) in ((:vlt, 2, 6, 4), (:vle, 3, 7, 5), (:veq, 0, 0, 1), (:vne, 1, 1, 13))
     @eval function emit_intrinsic!(kc::KernelContext, block::IR.Block, R, ::typeof($f), ops)
         T = eltype(value_type(kc, ops[1]))
         check_integer_vector($(QuoteNode(f)), value_type(kc, ops[1]))
-        $(f === :vlt) && check_unsigned_order("`vlt` does", value_type(kc, ops[1]))
+        $(f in (:vlt, :vle)) && check_unsigned_order($("`$f` does"), value_type(kc, ops[1]))
         check_float_compare($(QuoteNode(f)), value_type(kc, ops[1]))
         a, b = (lookup!(kc, block, o) for o in ops)
         builder, predicate = T <: AbstractFloat ? (arith.cmpf, $float) :
@@ -382,15 +442,66 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, V, ::typeof(vunpack
     return error("IRON: cannot `vunpack` $V from a $T: $(something(why, "unsupported"))")
 end
 
+# Whether `value` is a vector of `Float32` lanes that an `arith.extf` widened.
+is_widened(value::IR.Value) = IR.is_op_res(value) && IR.name(IR.op_owner(value)) == "arith.extf"
+
+# The three `BFloat16` limbs of the `Float32` vector `x`, each widened again: what
+# `bf16_limbs3` gives.
+function widened_limbs!(kc::KernelContext, block::IR.Block, x::IR.Value, N::Int)
+    wide, narrow = mlir_type(kc.ctx, Vec{N, Float32}), mlir_type(kc.ctx, Vec{N, Core.BFloat16})
+    limbs = IR.Value[]
+    for last in (false, false, true)
+        limb = push_result!(block, arith.truncf(x; out = narrow, location = loc(kc.ctx)))
+        push!(limbs, push_result!(block, arith.extf(limb; out = wide, location = loc(kc.ctx))))
+        last || (x = push_result!(block, arith.subf(x, limbs[end]; result = wide, location = loc(kc.ctx))))
+    end
+    return limbs
+end
+
 function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vfma), ops)
     a, b, c = (lookup!(kc, block, o) for o in ops)
     result = mlir_type(kc.ctx, T)
-    eltype(T) <: AbstractFloat &&
-        return push_result!(block, vector.fma(a, b, c; result, location = loc(kc.ctx)))
+    fma(x, y, acc) = push_result!(block, vector.fma(x, y, acc; result, location = loc(kc.ctx)))
+    if eltype(T) === Float32 && !(is_widened(a) && is_widened(b))
+        # The vector unit multiplies `BFloat16` lanes. Factors that are not two
+        # of them widened are multiplied as `limbs_muladd` does it.
+        x, y = widened_limbs!(kc, block, a, lanes(T)), widened_limbs!(kc, block, b, lanes(T))
+        for (i, j) in ((1, 1), (1, 2), (2, 1), (2, 2), (1, 3), (3, 1), (2, 3), (3, 2))
+            c = fma(x[i], y[j], c)
+        end
+        return c
+    end
+    eltype(T) <: AbstractFloat && return fma(a, b, c)
     # vector.fma is floating-point only, so an integer multiply-accumulate is
     # spelled out. The two ops fuse again downstream.
     product = push_result!(block, arith.muli(a, b; result, location = loc(kc.ctx)))
     return push_result!(block, arith.addi(product, c; result, location = loc(kc.ctx)))
+end
+
+# --- negation, roots ------------------------------------------------------------
+
+# `arith.negf` is the vector unit's negation of an accumulator for these float
+# vectors, as (type, lanes). For any other it reaches the core compiler as a
+# negation of a vector, which that cannot compile.
+const NEGATED_VECTORS = ((Float32, 16), (Core.BFloat16, 16), (Core.BFloat16, 32))
+
+function emit_intrinsic!(kc::KernelContext, block::IR.Block, V, ::typeof(vneg), ops)
+    (eltype(V), lanes(V)) in NEGATED_VECTORS || error(
+        "IRON: `-` does not compile for $V: the vector unit negates 16 lanes of \
+        Float32 and 16 or 32 lanes of BFloat16"
+    )
+    return push_result!(
+        block, arith.negf(lookup!(kc, block, ops[1]); result = mlir_type(kc.ctx, V), location = loc(kc.ctx))
+    )
+end
+
+function emit_intrinsic!(kc::KernelContext, block::IR.Block, V, ::typeof(vrsqrt), ops)
+    V === Vec{16, Float32} || error(
+        "IRON: `inverse_sqrt` does not compile for $V: it is for 16 lanes of Float32"
+    )
+    return push_result!(
+        block, math.rsqrt(lookup!(kc, block, ops[1]); result = mlir_type(kc.ctx, V), location = loc(kc.ctx))
+    )
 end
 
 function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vmatmul), ops)

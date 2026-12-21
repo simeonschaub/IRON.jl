@@ -102,4 +102,12 @@ IRON.fuses(::typeof(NNlib.maxpool)) = true
 # takes for all its element types.
 NNlib.relu(x::Vec) = max(x, zero(x))
 
+# NNlib's `sigmoid` takes the exponential of a magnitude it selects with a
+# comparison, and its `tanh_fast` is a rational function with a division of
+# lanes. Both are functions that a `Vec` has.
+NNlib.sigmoid(x::Vec) = IRON.logistic(x)
+NNlib.sigmoid_fast(x::Vec) = IRON.logistic(x)
+NNlib.tanh_fast(x::Vec) = tanh(x)
+NNlib.relu6(x::Vec) = min(max(x, zero(x)), typeof(x)(6))
+
 end

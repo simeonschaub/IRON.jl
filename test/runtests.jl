@@ -718,6 +718,20 @@ end
         @test occursin("memref.load", ir) && occursin("dense<5.000000e-01> : vector<16xbf16>", ir)
     end
 
+    @testset "extents of a tile" begin
+        # They are constants, so that a kernel need not take them as parameters.
+        T = Tile{Int32, Tuple{6, 4}}
+        ir = lower(Tuple{T, T}) do a, b
+            for j in axes(a)[2], i in 1:size(a, 1)
+                b[i, j] = a[i, j] + Int32(length(b) + ndims(b))
+            end
+            return nothing
+        end
+        @test occursin("arith.constant 26 : i32", ir) && count("scf.for", ir) == 2
+        # The bounds of the loops, which end before 6 + 1 and 4 + 1.
+        @test occursin("arith.constant 7 : index", ir) && occursin("arith.constant 5 : index", ir)
+    end
+
     @testset "globals" begin
         ir = lower(adds_const_global, Tuple{Buf, Buf})
         @test occursin("arith.constant 77 : i32", ir)

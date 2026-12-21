@@ -1,5 +1,9 @@
-# The functions of numbers that a kernel calls: on single numbers, as the MLIR they
-# are lowered to and as the host computes it. `npu.jl` runs them on a core.
+# The functions of numbers that a kernel calls, on single numbers and on the lanes of
+# a `Vec` (`src/device/elementwise.jl`): the MLIR they are lowered to, and what the
+# host computes with that of single numbers. `npu.jl` runs both on a core.
+
+using IRON: inverse_sqrt, logistic
+import NNlib
 
 # A kernel that stores `F` of the first element of its first tile.
 struct Elementwise{F} end
@@ -12,6 +16,7 @@ elementwise(f, ::Type{T}, ::Type{O} = T) where {T, O} =
 # A value that the core compiler sees as computed: it compiles some operations on
 # what a kernel loaded that it cannot compile on what the kernel computed.
 @inline computed(x::AbstractFloat) = x * one(x)
+@inline computed(x::Vec{N, T}) where {N, T <: AbstractFloat} = -(-x)
 @inline computed(x) = x
 
 # A kernel that calls each function of `Fs` with the elements of its two tiles,
@@ -29,9 +34,33 @@ struct OnElements{Fs <: Tuple} end
     end
 end
 
+# The same with `N` lanes at a time.
+struct OnLanes{Fs <: Tuple, N} end
+@generated function (::OnLanes{Fs, N})(a::Tile{S}, b::Tile{T}, o::Tile) where {Fs, N, S, T}
+    stores = [:(vstore!($(F.instance)(x, y), o, i + $(j - 1) * n)) for (j, F) in enumerate(Fs.parameters)]
+    return quote
+        n = length(typeof(a))
+        for i in 1:$N:n
+            x, y = computed(vload(Vec{$N, S}, a, i)), computed(vload(Vec{$N, T}, b, i))
+            $(stores...)
+        end
+        return nothing
+    end
+end
+
 # Whether the results `got` are what the host gives for each function of `fs`:
 # the same numbers, and a NaN where the host has one. A zero may have the other
-# sign. The first element that differs is shown.
+# sign, which the vector unit's negation does not keep. The first element that differs
+# is shown.
+#
+# The comparison is exact, so it is for functions that a core computes without
+# rounding, or rounds correctly as its routines for single numbers do. The vector
+# unit's `Float32` adder does not in general: it aligns the operand with the smaller
+# exponent to the last place of the other without guard bits, so a sum or difference
+# is exact only where that drops no bits, and is otherwise off by up to
+# `1.5 * eps(max(abs(a), abs(b)))`. It also reads a subnormal number as zero. The
+# tests of lanes that call this say why their functions are exact for their inputs,
+# none of which is subnormal.
 function agrees(got, fs::Tuple, a::Vector, b::Vector)
     agreed = true
     for j in eachindex(fs)
@@ -129,5 +158,168 @@ const INT_FUNCTIONS = ((x, y) -> Float32(Int(x)), (x, y) -> Float32(Int(unsafe_t
         @test agrees(on_host(INTEGER_FUNCTIONS, INTEGERS, COUNTS), INTEGER_FUNCTIONS, INTEGERS, COUNTS)
         x, y = INTEGERS, Float32.(COUNTS) .- 0.5f0
         @test agrees(on_host(INT_FUNCTIONS, x, y, Float32), INT_FUNCTIONS, x, y)
+    end
+end
+
+# A kernel that stores `F` of the `N` lanes of `T` at the start of its first tile.
+struct Lanewise{F, T, N} end
+(::Lanewise{F, T, N})(a, o) where {F, T, N} = vstore!(F.instance(vload(Vec{N, T}, a, 1)), o, 1)
+
+# The MLIR of that kernel for the function `f`, which captures nothing.
+function lanewise(f, ::Type{T}, N::Int, ::Type{O} = T) where {T, O}
+    return lower(Lanewise{typeof(f), T, N}(), Tuple{Tile{T, Tuple{64}}, Tile{O, Tuple{64}}})
+end
+
+@testset "functions of the lanes of a vector" begin
+    @testset "powers are products" begin
+        # A square is one product: eight multiply-accumulates of `Float32` lanes.
+        for f in (x -> x^2, abs2, x -> x * x)
+            @test count("vector.fma", lanewise(f, Float32, 16)) == 8
+        end
+        @test count("vector.fma", lanewise(x -> x^3, Float32, 16)) == 16
+        @test count("vector.fma", lanewise(x -> x^8, Float32, 16)) == 24
+        @test count("arith.mulf", lanewise(x -> x^5, BFloat16, 32)) == 3
+        @test !occursin("fma", lanewise(x -> x^0, Float32, 16))
+        # A negative power is a reciprocal, which integers do not have.
+        @test occursin("vector.fma", lanewise(x -> x^-2, Float32, 16))
+        @test_throws "`^` with the negative integer -1 does not compile for Int32 lanes" lanewise(x -> x^-1, Int32, 16)
+        @test_throws "`^` has no method for (Vec{16, Float32}, Float64)" lanewise(x -> x^2.5, Float32, 16)
+        # A power that is a constant of the kernel is known as a literal is.
+        @test count("vector.fma", lanewise(x -> x^(2 + 1), Float32, 16)) == 16
+    end
+
+    @testset "integer products" begin
+        # The converter leaves these vectors' product alone while an addition uses
+        # it, and has no lowering for it otherwise.
+        for (T, N) in ((Int8, 32), (Int16, 32), (Int32, 16), (UInt32, 16), (Int32, 32))
+            ir = lanewise(x -> x * x, T, N)
+            @test count("arith.muli", ir) == 1 && count("arith.addi", ir) == 2 && count("arith.subi", ir) == 1
+        end
+        for (T, N) in ((Int8, 64), (Int16, 64), (Int16, 16))
+            ir = lanewise(x -> x * x, T, N)
+            @test count("arith.muli", ir) == 1 && !occursin("arith.addi", ir)
+        end
+        @test count("arith.muli", lanewise(x -> x^3, Int32, 16)) == 2
+    end
+
+    @testset "a kernel that always throws" begin
+        @test_throws "always throws: `log` has no method for (Vec{16, Float32})" lanewise(log, Float32, 16)
+        @test_throws "always throws: `sin` has no method for (Vec{32, BFloat16})" lanewise(x -> sin(x) + x, BFloat16, 32)
+    end
+
+    @testset "signs" begin
+        for (T, N) in ((Float32, 16), (BFloat16, 16), (BFloat16, 32))
+            @test occursin(Regex("arith\\.negf .*vector<$(N)x"), lanewise(-, T, N))
+        end
+        # A magnitude orders the bits of a lane and of its negation; nothing here
+        # is an operation on the sign bit, which the core compiler cannot compile.
+        for f in (abs, x -> copysign(x, x + 1), sign)
+            ir = lanewise(f, Float32, 16)
+            @test !occursin("arith.andi", ir) && !occursin("arith.xori", ir) && !occursin("arith.ori", ir)
+        end
+        @test occursin(r"arith\.maxsi .*vector<16xi32>", lanewise(abs, Float32, 16))
+        @test occursin(r"arith\.maxsi .*vector<32xi16>", lanewise(abs, BFloat16, 32))
+        @test occursin(r"arith\.cmpf olt, .*vector<32xbf16>", lanewise(sign, BFloat16, 32))
+        @test_throws "`-` does not compile for Vec{8, Float32}" lanewise(-, Float32, 8)
+
+        @test occursin("arith.maxsi", lanewise(abs, Int32, 16)) && occursin("arith.subi", lanewise(-, Int32, 16))
+        ir = lanewise(sign, Int16, 32)
+        @test occursin("arith.maxsi", ir) && occursin("arith.minsi", ir)
+        @test !occursin("arith.", replace(lanewise(abs, UInt16, 32), "arith.constant" => ""))
+        @test_throws "`abs` does not compile for Vec{16, Int16}" lanewise(abs, Int16, 16)
+        @test_throws "`sign` does not compile for Vec{8, Int32}" lanewise(sign, Int32, 8)
+    end
+
+    @testset "comparisons and `ifelse`" begin
+        ir = lanewise(x -> ifelse(x <= Int32(3), -x, ifelse(x != Int32(9), x, x + x)), Int32, 16)
+        @test occursin("arith.cmpi sle", ir) && occursin("arith.cmpi ne", ir) && count("arith.select", ir) == 2
+        # A number is compared in the lanes' type, and `>` is `<` the other way.
+        ir = lanewise(x -> ifelse(x > 1, x, 2), BFloat16, 32)
+        @test occursin(r"arith\.cmpf olt, .*vector<32xbf16>", ir)
+        @test occursin("arith.cmpf ole", lanewise(x -> ifelse(x >= 1, x, 2), BFloat16, 16))
+        # `Float32` lanes compare as integers and select as bits.
+        ir = lanewise(x -> ifelse(x < 0.5f0, x * 0.1f0, x), Float32, 16)
+        @test occursin(r"arith\.cmpi slt, .*vector<16xi32>", ir) && !occursin("arith.cmpf", ir)
+        @test occursin(r"arith\.select .*vector<16xi32>", ir)
+        @test_throws "`!=` does not compile for BFloat16 lanes" lanewise(x -> ifelse(x != 1, x, -x), BFloat16, 32)
+        @test_throws "`vle` does not compile for Vec{64, Int8}" lanewise(x -> ifelse(x <= Int8(1), x, -x), Int8, 64)
+        # Numbers promote as on the host: an `Int` makes the lanes 64 bits wide.
+        @test_throws "Vec{16, Int64}" lanewise(x -> ifelse(x <= 3, x, x), Int32, 16)
+        # A signed and an unsigned integer have an unsigned common type, which does
+        # not order them as the host does.
+        signs = "a signed and an unsigned integer are compared as numbers on the host"
+        @test_throws signs lanewise(x -> ifelse(x < 0x00000010, x, -x), Int32, 16)
+        @test_throws signs lanewise(x -> ifelse(Int32(16) <= x, x, x + x), UInt32, 16)
+        @test_throws signs lanewise(x -> ifelse(x == Int8(-1), x, x + x), UInt32, 16)
+        @test occursin("arith.cmpi ult", lanewise(x -> ifelse(x < 0x10, x, x + x), UInt32, 16))
+        # A number converts to `Float32` before it is compared with `Float32` lanes.
+        ir = lanewise(x -> ifelse(x < 16777217, x, -x), Float32, 16)
+        @test occursin("1266679808", ir) || occursin("0x4B800000", ir) || occursin("1.6777216e+07", ir)
+
+        ir = lanewise(x -> clamp(x, -1, 0.5f0), Float32, 16)
+        @test occursin("arith.maxsi", ir) && occursin("arith.minsi", ir)
+        ir = lanewise(x -> clamp(x, Int16(-9), Int16(9)), Int16, 32)
+        @test occursin("arith.maxsi", ir) && occursin("arith.minsi", ir)
+    end
+
+    @testset "integer lanes of other types" begin
+        @test occursin("aievec.srs", lanewise(x -> clamp(x, Int8), Int32, 64, Int8))
+        @test occursin("aievec.srs", lanewise(x -> clamp(x, Int16), Int32, 16, Int16))
+        @test_throws "`vsrs` does not compile from Vec{32, Int16} to Vec{32, Int8}" lanewise(x -> clamp(x, Int8), Int16, 32, Int8)
+        @test_throws "`vsrs` does not compile from Vec{8, Int32} to Vec{8, Int16}" lanewise(x -> clamp(x, Int16), Int32, 8, Int16)
+        @test occursin(r"arith\.trunci .*to vector<16xi16>", lanewise(x -> x % Int16, Int32, 16, Int16))
+        @test occursin(r"arith\.extsi .*to vector<16xi32>", lanewise(x -> x % UInt32, Int16, 16, UInt32))
+        ir = lanewise(x -> xor(~x & 0x0f, 1) | Int8(2), Int16, 32)
+        @test all(occursin(ir), ("arith.xori", "arith.andi", "arith.ori"))
+    end
+
+    @testset "float and integer lanes convert" begin
+        @test occursin(r"arith\.fptosi .*to vector<16xi32>", lanewise(x -> Vec{16, Int32}(x), Float32, 16, Int32))
+        @test occursin(r"arith\.sitofp .*to vector<16xf32>", lanewise(x -> Vec{16, Float32}(x), Int32, 16, Float32))
+        @test occursin(r"arith\.fptosi .*to vector<32xi16>", lanewise(x -> trunc(Int16, x), BFloat16, 32, Int16))
+        @test occursin(r"arith\.sitofp .*to vector<32xbf16>", lanewise(x -> Vec{32, BFloat16}(x), Int16, 32, BFloat16))
+        @test occursin("arith.fptosi", lanewise(x -> round(Int32, x), Float32, 16, Int32))
+        @test occursin("arith.fptosi", lanewise(x -> floor(Int32, x), Float32, 16, Int32))
+        @test_throws "cannot convert Vec{16, BFloat16} to Vec{16, Int32}" lanewise(x -> Vec{16, Int32}(x), BFloat16, 16, Int32)
+        @test_throws "`vstore!` of a Vec{16, Float32} into a tile of BFloat16" lanewise(x -> clamp(x, -1, 0.5f0), BFloat16, 16)
+        @test_throws "cannot convert Vec{32, Int32} to Vec{32, Float32}" lanewise(x -> Vec{32, Float32}(x), Int32, 32, Float32)
+    end
+
+    @testset "rounding" begin
+        # No rounding operation is emitted: the adder rounds.
+        for f in (round, floor, ceil, trunc, x -> round(x, RoundDown))
+            ir = lanewise(f, Float32, 16)
+            @test occursin("arith.addf", ir) && occursin("arith.subf", ir) && !occursin("math.", ir)
+        end
+        @test occursin("arith.truncf", lanewise(round, BFloat16, 16))
+        @test_throws "`floor` of BFloat16 lanes is computed as Float32, 16 lanes at a time" lanewise(floor, BFloat16, 32)
+    end
+
+    @testset "roots, reciprocals and exponentials" begin
+        @test count("math.rsqrt", lanewise(inverse_sqrt, Float32, 16)) == 1
+        ir = lanewise(sqrt, Float32, 16)
+        @test count("math.rsqrt", ir) == 1 && count("vector.fma", ir) == 8 && count("arith.select", ir) == 2
+        @test count("vector.fma", lanewise(sqrt, BFloat16, 16)) == 2
+        @test_throws "`inverse_sqrt` does not compile for Vec{8, Float32}" lanewise(inverse_sqrt, Float32, 8)
+        @test_throws "`sqrt` of BFloat16 lanes is computed as Float32" lanewise(sqrt, BFloat16, 32)
+        # A quotient by a number is one product, and by lanes two more for each
+        # step of the reciprocal.
+        @test count("vector.fma", lanewise(x -> x / 3, Float32, 16)) == 8
+        @test occursin("vector.fma", lanewise(x -> x / (x + 1), BFloat16, 16))
+        # Functions this large are inlined into the kernel like any other.
+        for f in (exp2, tanh, logistic, x -> x * logistic(x), x -> evalpoly(x, (0.5f0, -1.0f0, 0.25f0)))
+            @test occursin("vector.fma", lanewise(f, Float32, 16))
+        end
+        @test occursin("arith.truncf", lanewise(tanh, BFloat16, 16))
+        @test_throws "`tanh` of BFloat16 lanes is computed as Float32" lanewise(tanh, BFloat16, 32)
+        # `muladd` of plain `Float32` lanes is the product that starts from its
+        # third operand.
+        @test count("vector.fma", lanewise(x -> muladd(x, x, 1), Float32, 16)) == 8
+        @test count("vector.fma", lanewise(x -> fma(2, x, x), Float32, 16)) == 8
+        @test logistic(0.0f0) == 0.5f0 && inverse_sqrt(4.0f0) == 0.5f0
+        # NNlib's names of them, which IRON's extension defines for lanes.
+        @test lanewise(NNlib.sigmoid, Float32, 16) == lanewise(NNlib.sigmoid_fast, Float32, 16) == lanewise(logistic, Float32, 16)
+        @test lanewise(NNlib.tanh_fast, Float32, 16) == lanewise(tanh, Float32, 16)
+        @test lanewise(NNlib.relu6, BFloat16, 32) == lanewise(x -> clamp(x, 0, 6), BFloat16, 32)
     end
 end
