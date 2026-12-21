@@ -21,7 +21,7 @@ Microfloats = "31c70f10-a750-4521-b13c-797315ae2933"
 NNlib = "872c559c-99b0-510c-b3b7-b6c96a88d5cd"
 
 [sources]
-RegionIR = {url = "https://github.com/JuliaCompilers/RegionIR.jl", rev = "main"}
+RegionIR = {url = "https://github.com/JuliaCompilers/RegionIR.jl", rev = "666627a47d25ec185e58f9fb8755ee889e9612ba"}
 
 [extensions]
 IRONDLFP8TypesExt = "DLFP8Types"

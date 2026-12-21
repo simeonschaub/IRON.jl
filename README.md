@@ -13,8 +13,9 @@ Write the compute kernel as an ordinary Julia function. After type inference,
 structured control flow. IRON uses [MLIR.jl](https://github.com/JuliaLabs/MLIR.jl)
 to emit `scf`, `arith` and `memref` operations directly into the `aie.core` body.
 
-This project tracks RegionIR's `main` branch. From the IRON checkout, run
-`julia --project -e 'using Pkg; Pkg.instantiate()'` before trying the example.
+This project uses the commit of RegionIR that `Project.toml` names. From the
+IRON checkout, run `julia --project -e 'using Pkg; Pkg.instantiate()'` before
+trying the example.
 
 ```julia
 using IRON
