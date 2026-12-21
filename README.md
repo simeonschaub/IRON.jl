@@ -311,11 +311,14 @@ function serves the host and the cores; with NNlib loaded, `NNlib.sigmoid` and
 `BFloat16` lanes that is computed as `Float32` is for the 16 lanes that a vector
 of `Float32` has, and is rejected by name at 32.
 
-Three things differ from the host and are worth knowing:
+Four things differ from the host and are worth knowing:
 
 - The negation of a zero is a positive zero, so nothing here gives a negative
   zero, where the host's `round(-0.2f0)` or `copysign(0.0f0, -1.0f0)` does.
-- The unit's arithmetic takes a subnormal number as zero.
+- The unit's arithmetic takes a subnormal number as zero, so `ceil` of one that
+  is positive is zero, where the host gives one.
+- An infinity does not stay one through a product: `x / 4` of an infinite lane,
+  and a product of `Float32` lanes with an infinity, are a NaN.
 - Nothing is an error: `sqrt` of a negative lane is a NaN, and a float that an
   integer type cannot hold converts to an unspecified integer.
 

@@ -358,8 +358,9 @@ const INTEGRAL = 8388608.0f0
     floor(x),  ceil(x),  trunc(x)
 
 Each lane rounded to an integer, as a float: to the nearest, with a half going to
-the even one, down, up, and towards zero. All four are exact, for every value;
-a result that is zero is a positive zero, where the host keeps the sign of `x`.
+the even one, down, up, and towards zero. All four are exact, for every value but
+a subnormal one, which is taken as zero; a result that is zero is a positive zero,
+where the host keeps the sign of `x`.
 
 The vector unit has none of them as an instruction. Adding 2^23 to a magnitude
 below it leaves an integer, which is the magnitude rounded by the unit's adder;
