@@ -38,16 +38,28 @@ destination of a product).
 That is so of the buffer: an array and its `reshape`s have defined contents
 together, whichever of them a launch was to store into and whenever the
 `reshape` was made.
+
+The NPU uses the memory of the system, so an `NPUArray` can also be made of the
+memory of a page-aligned `Array` without a copy: see
+[`unsafe_wrap(NPUArray, A)`](@ref Base.unsafe_wrap(::Type{NPUArray}, ::Array))
+and [`IRON.aligned_array`](@ref).
 """
 mutable struct NPUArray{T, N} <: AbstractGPUArray{T, N}
     bo::Union{XRT.XRTWrap.BO, Nothing}  # XRT buffer object (owned; freed with the array by the GC)
-    data::Array{T, N}   # host mapping of the buffer's memory (own = false)
+    # The host's array of the buffer's memory: over the mapping of the buffer
+    # (own = false), or the array that `unsafe_wrap` made the buffer of.
+    data::Array{T, N}
     # Why the contents are not defined, when a launch that was to store into the
     # buffer failed; `nothing` otherwise. The arrays of one buffer share it, and
     # it is read and set as the property `undefined`.
     state::Base.RefValue{Union{Nothing, String}}
-    NPUArray{T, N}(bo, data::Array{T, N}, state = Ref{Union{Nothing, String}}(nothing)) where {T, N} =
-        new{T, N}(bo, data, state)
+    # Whether the buffer is of the memory of an `Array` of the user's (see
+    # `unsafe_wrap`), which the host writes and reads without telling IRON, so
+    # every launch syncs it.
+    wrapped::Bool
+    NPUArray{T, N}(
+        bo, data::Array{T, N}, state = Ref{Union{Nothing, String}}(nothing), wrapped::Bool = false,
+    ) where {T, N} = new{T, N}(bo, data, state, wrapped)
 end
 
 Base.propertynames(::NPUArray) = (:bo, :data, :undefined)
@@ -127,6 +139,96 @@ function aligned_array(::Type{T}, dims::Dims) where {T}
     return unsafe_wrap(Array, Ptr{T}(memory[]), dims; own = true)
 end
 
+# A finalizer that does nothing but hold `array` until it has run.
+struct HoldsArray
+    array::Array
+end
+(::HoldsArray)(_) = nothing
+
+"""
+    unsafe_wrap(NPUArray, A::Array{T,N}) -> NPUArray{T,N}
+
+An `NPUArray` of the memory of `A`, without a copy: the NPU loads from and
+stores into `A` itself. This works because the NPU uses the memory of the
+system. As with `unsafe_wrap(CuArray, A)` of CUDA.jl, `A` stays the host's array
+of that memory.
+
+`A` has to start at a multiple of 4096 bytes, a page of the system, which an
+`Array` that Julia allocates does not in general, and to have at least one
+element; anything else is an `ArgumentError`, and nothing is copied to make it
+fit. [`IRON.aligned_array`](@ref) allocates an array that does. The number of
+bytes of `A` does not have to be a multiple of a page: the driver pins the pages
+that `A` is in, and the device sees the bytes of `A` only.
+
+The `NPUArray` holds on to `A`, so the memory is not freed while the
+`NPUArray`, a `reshape` of it or its buffer exists, and `A` remains valid when
+the `NPUArray` is dropped. This is `unsafe` for what Julia cannot check: memory
+of `A` that Julia does not own (an `Array` that was itself made by
+`unsafe_wrap` with `own = false`) has to outlive the `NPUArray`, and `A` is not
+to be resized.
+
+The host and the NPU see the same memory, but not each other's writes until a
+sync: what the host has written and not synced is not what the NPU loads, and
+it hides what the NPU stores there. So they take turns, under these rules:
+
+  - What the host writes into `A` is what the next launch loads. Every launch
+    (`@npu`, `@tile`, products, `@fuse` and [`run!`](@ref), with `sync = false`
+    too) syncs the wrapped arrays it is given to the device before it starts,
+    those it only stores into as well.
+  - After a launch, `A` holds what the launch stored: every launch syncs its
+    wrapped arrays from the device when it is done.
+  - Inside [`@fuse`](@ref) the launches run when the expression is done or its
+    results are read, not where a statement is written, so `A` is read and
+    written from outside the expression.
+  - Reading or writing `A` while a launch runs on it, from another task, is
+    undefined.
+  - The other methods (`Array(a)`, `copyto!`, `fill!`, `on_host`) work as for any
+    `NPUArray`.
+
+A sync of a wrapped array costs what it does for any buffer, about 0.01 ms per
+megabyte each way, at every launch that is given the array.
+
+```julia
+A = IRON.aligned_array(Float32, 64, 512)
+B = IRON.aligned_array(Float32, 64, 512)
+a, b = unsafe_wrap(NPUArray, A), unsafe_wrap(NPUArray, B)
+A .= 1                       # the host writes
+@npu my_kernel!(b, a)        # the NPU loads from A and stores into B
+sum(B)                       # the host reads
+```
+"""
+function Base.unsafe_wrap(::Type{NPUArray}, A::Array{T, N}) where {T, N}
+    isbitstype(T) || throw(ArgumentError("an `NPUArray` is of an `isbitstype` element type, and `$T` is not one"))
+    hint = "`IRON.aligned_array(T, dims...)` allocates an `Array` that can be wrapped, and `NPUArray(A)` copies any array"
+    sizeof(A) == 0 && throw(ArgumentError("an array of no bytes cannot be wrapped: there is no memory to make a buffer of. $hint"))
+    offset = UInt(pointer(A)) % PAGE_SIZE
+    offset == 0 || throw(
+        ArgumentError(
+            "the memory of this $(summary(A)) starts $offset bytes after a multiple of $PAGE_SIZE, and the NPU \
+            takes memory that starts at one. $hint"
+        )
+    )
+    return _npu_wrap(A)
+end
+
+Base.unsafe_wrap(::Type{NPUArray{T}}, A::Array{T}) where {T} = unsafe_wrap(NPUArray, A)
+Base.unsafe_wrap(::Type{NPUArray{T, N}}, A::Array{T, N}) where {T, N} = unsafe_wrap(NPUArray, A)
+
+"""
+    unsafe_wrap(Array, a::NPUArray{T,N}) -> Array{T,N}
+
+The host's `Array` of the memory of `a`, without a copy and without a sync: for
+an array made by `unsafe_wrap(NPUArray, A)`, that is `A`. For any other
+`NPUArray` nothing keeps the host and the device coherent through it: read it
+only after `IRON.on_host(identity, a; write = false)` or `Array(a)` has synced
+from the device, and after writing it, sync with `IRON.on_host(identity, a; read
+= false)` before a launch. [`IRON.on_host`](@ref) does both around a function
+and is the way to prefer. The `Array` is not to be used after `a` and its
+`reshape`s are dropped, and what a `@fuse` expression has collected has not run
+yet.
+"""
+Base.unsafe_wrap(::Type{Array}, a::NPUArray) = a.data
+
 """
     buffer(a::NPUArray) -> XRT.XRTWrap.BO
 
@@ -179,7 +281,7 @@ function Base.reshape(a::NPUArray{T}, dims::Dims{N}) where {T, N}
     prod(dims) == length(a) || throw(
         DimensionMismatch("an array of size $(size(a)) cannot be reshaped to $dims")
     )
-    return NPUArray{T, N}(a.bo, reshape(a.data, dims), getfield(a, :state))
+    return NPUArray{T, N}(a.bo, reshape(a.data, dims), getfield(a, :state), a.wrapped)
 end
 
 # --- host <-> device transfer ------------------------------------------------
