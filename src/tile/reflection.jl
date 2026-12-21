@@ -55,9 +55,21 @@ kernel_design(kernel::TileKernel) = kernels_design(TileKernel[kernel])
 # The names that the method of `kernel` has for its array arguments, for a
 # report; an array that is one of a method's trailing `args...` is `arg` with
 # its position.
-function argument_names(kernel::TileKernel)
+argument_names(kernel::TileKernel) = argument_names(kernel, kernel.f)
+function argument_names(kernel::TileKernel, f::RebuiltArguments{F, D}) where {F, D}
+    # An array in a struct is named by its field.
+    method = which(f.f, Tuple{(T <: Constant ? Core.Typeof(T.parameters[2]) : T for T in D.parameters)...})
+    names, leaves = Base.method_argnames(method)[2:end], String[]
+    named = method.isva ? length(names) - 1 : length(names)
+    for (i, T) in enumerate(D.parameters)
+        name = i <= named ? string(names[i]) : "arg$i"
+        (is_leaf(T) || T <: Constant || isghost(T)) ? push!(leaves, name) : leaf_names!(leaves, T, name)
+    end
+    return Dict{Int, String}(arg => leaves[arg] for arg in kernel.arrays)
+end
+function argument_names(kernel::TileKernel, f)
     types = Any[T <: Constant ? Core.Typeof(T.parameters[2]) : T for T in kernel.argtypes.parameters]
-    method = which(kernel.f, Tuple{types...})
+    method = which(f, Tuple{types...})
     names = Base.method_argnames(method)[2:end]
     named = method.isva ? length(names) - 1 : length(names)
     return Dict{Int, String}(arg => arg <= named ? string(names[arg]) : "arg$arg" for arg in kernel.arrays)

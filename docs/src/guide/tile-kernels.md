@@ -101,8 +101,23 @@ tile kernel `dense_columns!` on the grid (64,):
 **Arguments.** `NPUArray`s, which the kernel sees as [`nt.TileArray`](@ref)s;
 integers, whose values a launch knows and a core is sent; `Float32` numbers,
 which a core is sent too, so that one launch runs with any of them;
-functions; and `nt.Constant(x)`, whose value is part of the kernel's type. A function that
-captures values is rejected: pass the values as arguments.
+functions; `nt.Constant(x)`, whose value is part of the kernel's type; and
+structs, tuples and `NamedTuple`s of those, or functions that capture them. A
+kernel has the struct with `nt.TileArray`s for the arrays, as Adapt.jl makes it,
+and costs what it does with the fields as arguments of its own:
+
+```julia
+struct Layer{A, B}
+    W::A                       # an `NPUArray` for a launch, a `TileArray` in a kernel
+    b::B
+    scale::Float32
+end
+Adapt.@adapt_structure Layer
+
+@npu grid = (64,) scaled_dense!(y, Layer(W, b, 0.5f0), x, nt.Constant((32, 16, 128)))
+```
+
+A field of a type that a core cannot be sent is an error that names it.
 
 **Indices.** The index of a load or a store has to be a sum of constant
 multiples of `nt.bid`s, loop counters and values that are known when the
@@ -366,8 +381,8 @@ on one design.
 A launch that does not fit is an error that says what does not fit; nothing is
 split behind your back:
 
-- more than 15 arrays (a launch has 16 host buffers, one of which holds the
-  headers);
+- more than 15 arrays, those in structs counted one by one (a launch has 16
+  host buffers, one of which holds the headers);
 - a core's memory, 64 KiB, for two objects on each of its streams and the tiles
   its kernels keep;
 - a core's program memory, 16 KiB, for the code of all kernels of the design;

@@ -4,10 +4,11 @@ CurrentModule = IRON
 
 # The `nputile` dialect and its lowering
 
-A tile kernel goes through five steps, each a file of `src/tile`:
+A tile kernel goes through six steps, each a file of `src/tile`:
 
 | step | file | from | to |
 |:--|:--|:--|:--|
+| arguments | `arguments.jl` (`flat_arguments`) | the arguments of a launch | arrays, numbers and constants, and the kernel as a function of those (`RebuiltArguments`), where a struct is among them |
 | inference | `analysis.jl` (`tile_kernel_ir`) | a Julia function and argument types | structured IR with calls of the tile intrinsics |
 | conversion | `dialect.jl` (`convert_calls!`) | those calls | `nputile` operations, checked by a layer |
 | index analysis | `analysis.jl` (`tile_kernel`, `plan_launch`) | the operands of loads and stores | affine indices; for a launch, what every access moves |

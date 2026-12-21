@@ -22,16 +22,15 @@ function singleton_argtype(a)
     T = Core.Typeof(a)
     (a isa Type || Base.issingletontype(T)) || throw(
         KernelError(
-            "the function `$a` that a tile kernel is passed captures values, which a core cannot be sent: \
-            pass them as arguments of the kernel"
+            "the function `$a` captures values: a launch takes them apart (see `flat_arguments`)"
         )
     )
     return T
 end
 kernel_argtype(a) = throw(
     KernelError(
-        "an argument of a tile kernel is an `NPUArray`, an integer, a `Float32`, a function or an \
-        `nt.Constant`; got a $(typeof(a))"
+        "an argument of a tile kernel is an `NPUArray`, an integer, a `Float32`, a function, an \
+        `nt.Constant`, or a struct, a tuple or a `NamedTuple` of those; got a $(typeof(a))"
     )
 )
 
@@ -563,7 +562,7 @@ function tile_call(f, args::Tuple; grid = nothing)
         )
         grid = default_grid(f, args...)
     end
-    return TileCall(f, args, Dims(grid))
+    return TileCall(flat_arguments(f, args)..., Dims(grid))
 end
 
 # Whether `@npu f(args...)` without options launches the tile kernel `f`,

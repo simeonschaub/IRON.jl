@@ -140,6 +140,7 @@ using .NPUTile: TileArray, Constant, block_id, block_count, array_size, load_til
 using .NPUTile: copy_elements!, default_tiles, default_grid, preferred_kernel, candidate_tiles
 include("tile/dialect.jl")
 include("tile/analysis.jl")
+include("tile/arguments.jl")
 include("tile/lower.jl")
 include("tile/design.jl")
 include("tile/launch.jl")

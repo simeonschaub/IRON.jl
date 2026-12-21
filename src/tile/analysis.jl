@@ -159,6 +159,7 @@ end
 
 const LANGUAGE_FILE = joinpath(@__DIR__, "language.jl")
 const ANALYSIS_FILE = @__FILE__
+const ARGUMENTS_FILE = joinpath(@__DIR__, "arguments.jl")
 
 # The line of the kernel that `op` is on: the outermost frame that is not the
 # code of the tile language itself. The result of a broadcast (`nputile.move`)
@@ -166,7 +167,7 @@ const ANALYSIS_FILE = @__FILE__
 function kernel_line(ir::RegionIR.IR, op::RegionIR.Op)
     ir.ext isa RegionIR.JuliaInfo || return "an unknown line"
     frames = RegionIR.source_location(ir, op)
-    own(frame) = string(frame.file) in (LANGUAGE_FILE, ANALYSIS_FILE)
+    own(frame) = string(frame.file) in (LANGUAGE_FILE, ANALYSIS_FILE, ARGUMENTS_FILE)
     for frame in frames
         (own(frame) || frame.line <= 0) && continue
         return string(frame.file, ":", frame.line)
@@ -426,7 +427,8 @@ end
 # A kernel as it is inferred: called with the values of its `nt.Constant` arguments,
 # which inference then knows. A method for every number of arguments, so that
 # the arguments of the kernel are those of the code.
-for n in 0:16
+const MAX_ARGUMENTS = 32
+for n in 0:MAX_ARGUMENTS
     arguments = [Symbol(:a, i) for i in 1:n]
     @eval @inline kernel_entry(f::F, $(arguments...)) where {F} = f($((:(constant_value($a)) for a in arguments)...))
 end
@@ -444,7 +446,9 @@ kernel from a template puts its own code where the template calls for it.
 """
 function tile_kernel_ir(@nospecialize(f), @nospecialize(argtypes); splice = nothing)
     n = length(argtypes.parameters)
-    n <= 16 || throw(KernelError("a tile kernel takes at most 16 arguments; `$f` is given $n"))
+    n <= MAX_ARGUMENTS || throw(
+        KernelError("a tile kernel takes at most $MAX_ARGUMENTS arguments, with those in structs counted one by one; `$f` is given $n")
+    )
     signature = Tuple{Core.Typeof(f), argtypes.parameters...}
     results = RegionIR.code_structured(kernel_entry, signature; profile = :single_exit, interp = IRONInterpreter())
     length(results) == 1 || throw(KernelError("expected one method of `$f` for $argtypes, found $(length(results))"))

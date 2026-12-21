@@ -31,6 +31,37 @@ module TileKernels
         return nothing
     end
 
+    # A layer as a struct: what a launch is given of it and what a kernel has.
+    struct Layer{A, B, S, F}
+        W::A
+        b::B
+        scale::S
+        f::F
+        parts::Int
+    end
+    IRON.Adapt.@adapt_structure Layer
+    struct Unadapted{A}
+        W::A
+    end
+
+    # `parts` times the layer's product, scaled.
+    function scaled_layer!(y, W, b, scale::Float32, f::F, parts::Int, x, tiles) where {F}
+        tm, tn, K = tiles
+        j = nt.bid(1)
+        xs = nt.load(x, (1, j), (K, tn))
+        acc = zeros(Float32, tm, tn)
+        for _ in 1:parts
+            acc = muladd(nt.load(W, (1, 1), (tm, K)), xs, acc)
+        end
+        nt.store(y, (1, j), BFloat16.(f.(acc .+ Float32.(nt.load(b, 1, (tm,)))) .* scale))
+        return nothing
+    end
+    struct_layer!(y, l, x, tiles) = scaled_layer!(y, l.W, l.b, l.scale, l.f, l.parts, x, tiles)
+    tuple_layer!(y, l, x, tiles) = scaled_layer!(y, l.W, l.rest[1], l.rest[2][1], relu, Int(l.rest[2][2]), x, tiles)
+    applied!(y, x, f, tiles) = (nt.store(y, (1, nt.bid(1)), f(nt.load(x, (1, nt.bid(1)), tiles))); nothing)
+    scaled_by(s) = t -> BFloat16.(Float32.(t) .* s)
+    first_of!(y, xs, tiles) = (nt.store(y, (1, nt.bid(1)), nt.load(xs[1], (1, nt.bid(1)), tiles)); nothing)
+
     # Each tile of 16 columns doubled, read from `shift` columns further on.
     function doubled!(y, x, shift::Int, tiles)
         M, tn = tiles
@@ -557,6 +588,7 @@ end
         @test occursin(
             "captures values", kernel_error(
                 () -> IRON.kernel_argtype(
+                    # A launch takes such a function apart before it asks.
                     let a = 2.0f0
                         x -> a * x
                     end
@@ -751,6 +783,44 @@ end
     end
 end
 
+@testset "structs as arguments of a tile kernel" begin
+    host(T, dims...) = NPUArray{T, length(dims)}(nothing, zeros(T, dims...))
+    y, W, b, x = host(BFloat16, 64, 64), host(BFloat16, 64, 64), host(BFloat16, 64), host(BFloat16, 64, 64)
+    tiles = nt.Constant((64, 4, 64))
+    relu = TileKernels.relu
+    called(f, args...) = IRON.tile_call(f, args; grid = (16,))
+    mlir(call) = IRON.generate_mlir(IRON.canonical_program(IRON.kernels_design([IRON.analyzed(call)])))
+    apart = called(TileKernels.scaled_layer!, y, W, b, 2.0f0, relu, 3, x, tiles)
+    @test apart.f === TileKernels.scaled_layer!
+    # The leaves are the arguments, and the cores run the same code.
+    together = called(TileKernels.struct_layer!, y, TileKernels.Layer(W, b, 2.0f0, relu, 3), x, tiles)
+    @test together.args === (y, W, b, 2.0f0, 3, x, tiles) && mlir(together) == mlir(apart)
+    tuples = called(TileKernels.tuple_layer!, y, (; W, rest = (b, (2.0f0, Int8(3)))), x, tiles)
+    @test tuples.args === (y, W, b, 2.0f0, 3, x, tiles) && mlir(tuples) == mlir(apart)
+    kernel = IRON.analyzed(together)
+    @test [(a.kind, a.arg, a.shape) for a in kernel.accesses] ==
+        [(:load, 6, [64, 4]), (:load, 2, [64, 64]), (:load, 3, [64]), (:store, 1, [64, 4])]
+    # An integer in a struct is known when a launch starts.
+    trips(n) = only(
+        values(
+            IRON.plan_launch(IRON.analyzed(together); sizes = map(size, IRON.array_arguments(together)), grid = (16,), integers = [n]).trips
+        )
+    )
+    @test trips(3) == 3 && trips(5) == 5
+    @test string(together.f) == string(TileKernels.struct_layer!)
+    @test IRON.argument_names(kernel) == Dict(1 => "y", 2 => "l.W", 3 => "l.b", 6 => "x")
+    # A function that captures values, and the kernels of a kind: one for every value.
+    scaled = [called(TileKernels.applied!, y, x, TileKernels.scaled_by(s), nt.Constant((64, 4))) for s in (2.0f0, 3.0f0)]
+    @test scaled[1].f === scaled[2].f && scaled[2].args[3] === 3.0f0
+    @test IRON.analyzed(scaled[1]) === IRON.analyzed(scaled[2])
+    # What a kernel cannot take is named by its field.
+    error(l) = kernel_error(() -> called(TileKernels.struct_layer!, y, l, x, tiles))
+    @test occursin("the field `W` is an `NPUArray` that `Adapt.adapt` leaves as it is", error(TileKernels.Unadapted(W)))
+    @test occursin("the field `scale` is a `Float64`", error(TileKernels.Layer(W, b, 2.0, relu, 3)))
+    @test occursin("the field `a[2].f` is a `Symbol`", error((; a = (1, TileKernels.Layer(W, b, 2.0f0, :relu, 3)))))
+    @test occursin("does not hold it", error((typemax(UInt64), W)))
+end
+
 include("npu_present.jl")
 
 if npu_present()
@@ -802,6 +872,18 @@ if npu_present()
                 quiet(() -> @npu grid = (4,) TileKernels.doubled!(y, x, shift, nt.Constant((64, 16))))
                 @test Array(y) == BFloat16.(2 .* Float32.(X[:, (1:64) .+ shift]))
             end
+            # A struct of arrays and numbers, whose values are the launch's.
+            W, X, B = ints(64, 64), ints(64, 64), ints(64)
+            y, x, w, b = NPUArray{BFloat16}(undef, 64, 64), NPUArray(X), NPUArray(W), NPUArray(B)
+            for (scale, parts) in ((2.0f0, 1), (2.0f0, 3), (0.5f0, 3))
+                layer = TileKernels.Layer(w, b, scale, TileKernels.relu, parts)
+                quiet(() -> @npu grid = (16,) TileKernels.struct_layer!(y, layer, x, nt.Constant((64, 4, 64))))
+                @test Array(y) == BFloat16.(relu.(parts .* (Float32.(W) * Float32.(X)) .+ Float32.(B)) .* scale)
+            end
+            message = kernel_error(() -> @npu grid = (16,) TileKernels.first_of!(y, ntuple(_ -> NPUArray(X), 15), nt.Constant((64, 4))))
+            @test occursin("this launch has 16 arrays", message)
+            y, x = NPUArray{BFloat16}(undef, 64, 64), NPUArray(ints(64, 128))
+            X = Array(x)
             # Tiles of ones and of a number.
             quiet(() -> @npu grid = (4,) TileKernels.plus_one!(y, x, nt.Constant((64, 16))))
             @test Array(y) == BFloat16.(2 .* (Float32.(X[:, 1:64]) .+ 1))
