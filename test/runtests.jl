@@ -260,6 +260,30 @@ struct Store end
 const UNKNOWN_FUNCTION_LINE = @__LINE__() + 1
 calls_unknown_function(a::Buf, b::Buf) = (a[1](Store(), b); nothing)
 
+function counts_down(a::Buf, b::Buf)
+    for i in 10:-1:1
+        b[i] = a[i]
+    end
+    return nothing
+end
+
+# A step that may be zero, which the range checks.
+function steps_at_run_time(a::Buf, b::Buf)
+    for i in 1:(a[1] % Int):1024
+        b[i] = a[i]
+    end
+    return nothing
+end
+
+function while_and(a::Buf, b::Buf)
+    i = 1
+    while i <= 1024 && a[i] > Int32(0)
+        b[i] = a[i]
+        i += 1
+    end
+    return nothing
+end
+
 # A generated kernel, and a generated helper that is not inlined, each with a loop.
 @generated function generated_add!(a::Tile{T, Tuple{N}}, b::Tile{T, Tuple{N}}) where {T, N}
     return quote
@@ -683,9 +707,11 @@ end
         @test_throws "cannot compile a call of a Tile{Int32, Tuple{1024}}" lower(
             calls_tile, Tuple{Buf, Buf}
         )
-        @test_throws ["no lowering for core.loop", "a loop that can exit early"] lower(
-            breaks_early, Tuple{Buf, Buf}
-        )
+        @test_throws ["no lowering for core.loop", "through a `break`"] lower(breaks_early, Tuple{Buf, Buf})
+        @test_throws ["no lowering for core.loop", "count up by a step that is a constant"] lower(counts_down, Tuple{Buf, Buf})
+        @test_throws ["no lowering for core.loop", "a step known only at run time"] lower(steps_at_run_time, Tuple{Buf, Buf})
+        @test_throws ["no lowering for core.loop", "`&&` in the condition of a `while`"] lower(while_and, Tuple{Buf, Buf})
+        @test_throws ["no lowering for core.loop", "`i % Int32` for `Int32(i)`"] lower(checked_counter!, Tuple{Buf, Buf})
         # A `while` loop is supported.
         @test occursin("scf.while", lower(copies_until_zero, Tuple{Buf, Buf}))
     end

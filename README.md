@@ -90,6 +90,11 @@ integer and floating-point arithmetic on tile elements (see `ARITH_OPS` in
 `src/compiler/compiler.jl`).
 Range bounds can come from tile elements at run time.
 For stepped ranges, use a positive step known at compile time.
+A loop can end at one place only. So it cannot have a `break`, a `return`, or an
+operation that may throw, such as `Int32(i)` (write `i % Int32`). The condition of
+a `while` cannot have `&&`. `&` works instead only if the second part is safe to
+compute when the first is false: in `while i <= n && a[i] > 0`, `&` would read
+`a[n + 1]`, past the end of the tile.
 Kernels must return `nothing` and communicate through the tiles they write.
 IRON rejects unsupported operations during compilation.
 

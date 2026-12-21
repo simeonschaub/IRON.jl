@@ -689,8 +689,11 @@ function check_region_owners(ir::RegionIR.IR)
         RegionIR.ownsregions(k) || return
         k in (k"scf.for", k"scf.while", k"core.if") && return
         what = if k == k"core.loop"
-            " (could not lower this loop to scf.for or scf.while; a loop that can exit \
-            early, through a `break`, a `return` or an error inside it, cannot be compiled)"
+            " (could not lower this loop to scf.for or scf.while. A loop over a range must count \
+            up by a step that is a constant: `10:-1:1`, and a step known only at run time, cannot \
+            be compiled. A loop cannot end at two places either, through a `break`, a `return`, \
+            `&&` in the condition of a `while`, for which `&` may do, or an error, which a \
+            conversion that checks its value has: write `i % Int32` for `Int32(i)`)"
         elseif k == k"core.try"
             " (cannot compile `try` in a kernel)"
         else
