@@ -921,6 +921,10 @@ end
 # launch are made for, from the first choice on.
 const OWN_TILE_LIMITS = (typemax(Int), 4096, 2048, 1024, 512)
 
+# The most stages of a launch for which every choice of the stages that are
+# made with smaller tiles is tried.
+const MIXED_STAGES = 4
+
 """
     fused_launch(ir, members, infos) -> Union{Nothing, Vector{Vector{FusedStage}}}
 
@@ -929,7 +933,8 @@ of tile kernels of one launch, stage by stage; `nothing` if they are not one
 launch of tile kernels. They are if each is calls of tile kernels (see
 [`fused_stages`](@ref)), a launch has a host buffer for each of their arrays
 (see `arrays_share`), and the cores of one design have room for the kernels:
-where they have not, the stages are made with smaller tiles.
+where they have not, the stages are made with smaller tiles: all of them,
+or only some where they are convolutions (see `MIXED_STAGES`).
 
 The streams of a design carry objects of one size, so of the tiles of
 several stages some are less than an object, and the host sends each of those
@@ -947,7 +952,7 @@ function fused_launch(ir::RegionIR.IR, members::Vector{RegionIR.Op}, infos::Vect
         calls = Vector{FusedStage}[calls...]
         return arrays_share(infos, calls) ? calls : nothing
     end
-    for limit in OWN_TILE_LIMITS
+    for (index, limit) in enumerate(OWN_TILE_LIMITS)
         calls = launch_calls(limit, nothing)
         calls === nothing && return nothing
         fit = kernels_fit(kernels_of(calls)...)
@@ -965,6 +970,28 @@ function fused_launch(ir::RegionIR.IR, members::Vector{RegionIR.Op}, infos::Vect
         best === nothing || return best
         # Smaller tiles make room for tiles, not for code.
         code_overflows(kernels_of(calls)...) && return nothing
+        # Some of the stages with the tiles of the next limit, or all of
+        # them: the launch with the fewest grid points, of which a call has
+        # one for every core at least, and of those the one with more stages
+        # of smaller tiles. For convolutions: the tiles of products are
+        # chosen for what they have in common, above.
+        (1 < length(members) <= MIXED_STAGES && index < length(OWN_TILE_LIMITS)) || continue
+        all(info -> info.producer === :conv, infos) || continue
+        smaller = launch_calls(OWN_TILE_LIMITS[index + 1], nothing)
+        smaller === nothing && continue
+        points(calls) = sum(call -> max(prod(call.grid), CORE_ROWS * CORE_COLUMNS), Iterators.flatten(calls))
+        mixed = Vector{Vector{FusedStage}}[]
+        for choice in (2^length(members) - 1):-1:1
+            all_smaller = choice == 2^length(members) - 1
+            some = all_smaller ? smaller :
+                Vector{FusedStage}[(choice >> (m - 1)) & 1 == 1 ? smaller[m] : calls[m] for m in eachindex(members)]
+            (arrays_share(infos, some) && kernels_fit(kernels_of(some)...)) || continue
+            launch_transfers(some).most <= SHIM_DESCRIPTORS && push!(mixed, some)
+        end
+        isempty(mixed) && continue
+        least = argmin(points, mixed)
+        # All with smaller tiles are the launch of the next limit.
+        least === smaller || return least
     end
     return nothing
 end

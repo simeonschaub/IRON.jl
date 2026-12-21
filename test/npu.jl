@@ -1138,6 +1138,15 @@ if npu_present()
                 old, new, launches = both(lenet, noise(28, 28, 1, N), noise(5, 5, 1, 6), noise(1, 1, 6), noise(5, 5, 6, 16), noise(1, 1, 16))
                 @test old == new && launches == [[IRON.fused_conv!, IRON.fused_conv!]]
             end
+            # The cores of one design hold four images of one convolution
+            # and two of the other, not four of both.
+            given = map(NPUArray, (noise(28, 28, 1, 1000), noise(5, 5, 1, 6), noise(1, 1, 6), noise(5, 5, 6, 16), noise(1, 1, 16)))
+            old = quiet(() -> Array(lenet(given...)))
+            IRON.empty_plans!()
+            new = quiet(() -> on_tile_kernels(() -> Array(lenet(given...))))
+            stages = only(l.tiles for l in Iterators.flatten(values(IRON.SCHEDULES))).stages
+            @test old == new && [s.grid for s in stages] == [(500,), (250,)]
+            IRON.empty_plans!()
         end
 
         @testset "parts of an array on the host, and what ran" begin

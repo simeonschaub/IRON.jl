@@ -447,7 +447,8 @@ designs of `src/linalg` and `src/nn`, which some sizes are still faster on.
 - [`dense_forms`](@ref) lists the tile sizes of a product, the first that
   compiles and fits a core is taken, and [`fused_launch`](@ref) takes
   smaller ones where the kernels of a launch do not fit the cores of one
-  design otherwise.
+  design otherwise. Of convolutions it makes only some with smaller tiles
+  if that fits: the two of LeNet take two and four images at a time.
 - With a pass, the product and the pass store tiles of `Float32` on one
   stream: of the tile sizes of the two, [`fused_stages`](@ref) takes those
   that are padded least to a common object, since the stream moves the
