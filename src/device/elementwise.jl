@@ -159,17 +159,17 @@ for op in (:<, :<=, :(==), :!=)
         @inline Base.$op(a::Vec{N, Float32}, b::Vec{N, Float32}) where {N} = $op(float_order(a), float_order(b))
         @inline function Base.$op(a::Vec{N, T}, b::Vec{N, S}) where {N, T, S}
             signs_differ(T, S) && return vrejected(Vec{N, Bool}, SIGNS_DIFFER)
-            V = Vec{N, promote_type(T, S)}
+            V = Vec{N, lanes_type(T, S)}
             return $op(V(a), V(b))
         end
         @inline function Base.$op(a::Vec{N, T}, b::Number) where {N, T}
             signs_differ(T, typeof(b)) && return vrejected(Vec{N, Bool}, SIGNS_DIFFER)
-            V = Vec{N, promote_type(T, typeof(b))}
+            V = Vec{N, lanes_type(T, typeof(b))}
             return $op(V(a), V(b))
         end
         @inline function Base.$op(a::Number, b::Vec{N, T}) where {N, T}
             signs_differ(typeof(a), T) && return vrejected(Vec{N, Bool}, SIGNS_DIFFER)
-            V = Vec{N, promote_type(typeof(a), T)}
+            V = Vec{N, lanes_type(typeof(a), T)}
             return $op(V(a), V(b))
         end
     end
@@ -181,7 +181,7 @@ Base.ifelse(mask::Vec{N, Bool}, a::Vec{N, T}, b::Vec{N, T}) where {N, T} = vsele
     return vreinterpret(Vec{N, Float32}, vselect(mask, vreinterpret(I, a), vreinterpret(I, b)))
 end
 @inline function Base.ifelse(mask::Vec{N, Bool}, a::Union{Vec{N}, Number}, b::Union{Vec{N}, Number}) where {N}
-    V = Vec{N, promote_type(lane_type(a), lane_type(b))}
+    V = Vec{N, lanes_type(lane_type(a), lane_type(b))}
     return ifelse(mask, V(a), V(b))
 end
 
@@ -289,7 +289,7 @@ for f in (:muladd, :fma)
 end
 
 @inline function lanes_fma(::Val{N}, a, b, c) where {N}
-    V = Vec{N, promote_type(lane_type(a), lane_type(b), lane_type(c))}
+    V = Vec{N, lanes_type(lane_type(a), lane_type(b), lane_type(c))}
     return vfma(V(a), V(b), V(c))
 end
 

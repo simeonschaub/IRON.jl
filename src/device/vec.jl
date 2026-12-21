@@ -296,6 +296,27 @@ Base.transpose(a::Mat) = vtranspose(a)
 Splat `x` across `N` lanes.
 """
 Vec{N, T}(x::Number) where {N, T} = vbroadcast(Vec{N, T}, convert(T, x))
+# An integer in `BFloat16` lanes, converted by Julia's intrinsic, for which a
+# kernel need not load BFloat16s.
+Vec{N, Core.BFloat16}(x::Base.BitSigned) where {N} = vbroadcast(Vec{N, Core.BFloat16}, Core.Intrinsics.sitofp(Core.BFloat16, x))
+Vec{N, Core.BFloat16}(x::Base.BitUnsigned) where {N} = vbroadcast(Vec{N, Core.BFloat16}, Core.Intrinsics.uitofp(Core.BFloat16, x))
+Vec{N, Core.BFloat16}(x::Bool) where {N} = vbroadcast(Vec{N, Core.BFloat16}, Core.Intrinsics.uitofp(Core.BFloat16, x % UInt8))
+
+# The element type of lanes of `T` with lanes or a number of `S`: what
+# `promote_type` gives, and for `BFloat16` and an integer `BFloat16`, which is
+# BFloat16s' rule as well, so that it holds without the package.
+lanes_type(@nospecialize(T), @nospecialize(S)) =
+    T === Core.BFloat16 && S <: Integer ? T : S === Core.BFloat16 && T <: Integer ? S : promote_type(T, S)
+lanes_type(@nospecialize(T), @nospecialize(S), @nospecialize(U)) = lanes_type(lanes_type(T, S), U)
+# Without BFloat16s, that of `BFloat16` and another float is `AbstractFloat`, which
+# lanes cannot have. The operation is rejected, and gives `BFloat16` lanes, so that
+# the rest of the kernel has its types until the compiler reaches the rejection.
+const NO_COMMON_LANES = Val(Symbol(
+    "`BFloat16` lanes and a float of another type have no common type without \
+    BFloat16s: write the number as a `BFloat16`, such as `BFloat16(0.5)`, or load BFloat16s"
+))
+Vec{N, AbstractFloat}(x::Number) where {N} = vrejected(Vec{N, Core.BFloat16}, NO_COMMON_LANES)
+Vec{N, AbstractFloat}(v::Vec{N}) where {N} = vrejected(Vec{N, Core.BFloat16}, NO_COMMON_LANES)
 
 """
     Vec{N,T}(v::Vec{N,S}) -> Vec{N,T}
@@ -310,15 +331,15 @@ Convert `v` lane-wise to `T`.
 for op in (:+, :-, :*, :/, :max, :min)
     @eval begin
         @inline function Base.$op(a::Vec{N, T}, b::Vec{N, S}) where {N, T, S}
-            V = Vec{N, promote_type(T, S)}
+            V = Vec{N, lanes_type(T, S)}
             return $op(V(a), V(b))
         end
         @inline function Base.$op(a::Vec{N, T}, b::Number) where {N, T}
-            V = Vec{N, promote_type(T, typeof(b))}
+            V = Vec{N, lanes_type(T, typeof(b))}
             return $op(V(a), V(b))
         end
         @inline function Base.$op(a::Number, b::Vec{N, T}) where {N, T}
-            V = Vec{N, promote_type(typeof(a), T)}
+            V = Vec{N, lanes_type(typeof(a), T)}
             return $op(V(a), V(b))
         end
     end

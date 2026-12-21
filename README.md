@@ -274,11 +274,13 @@ that a kernel, or a function fused into a product with `@fuse`, says
 Each works on whole vectors and none can throw. The comparisons `<`, `<=`, `>`,
 `>=`, `==` and `!=` give the `Vec{N,Bool}` of `vlt` and its like, for `ifelse`;
 an operand that is a number is in every lane, converted to the common type first.
-So `x > 0` compares in the type of `x`. That is not always what the host does,
-which compares an integer and a float exactly: `x < 16777217` of `Float32` lanes
-compares with `16777216`, and `x <= typemax(Int32)` with `2^31`. `x + 1` of `Int32`
-lanes asks for lanes of `Int64`, which there are none of. A signed integer compared
-with an unsigned one of the same width or wider is an error.
+So `x > 0` of float lanes compares in the type of `x`. That is not always what the
+host does, which compares an integer and a float exactly: `x < 16777217` of
+`Float32` lanes compares with `16777216`, and `x <= typemax(Int32)` with `2^31`.
+An integer with `BFloat16` lanes is a `BFloat16`. `x > 0` or `x + 1` of `Int32` lanes
+asks for lanes of `Int64`, which there are none of: integer lanes take a number of
+their own type, `x > Int32(0)`. A signed integer compared with an unsigned one of
+the same width or wider is an error.
 
 Few of these are instructions of the vector unit. The others are made of what it
 has, and the table says how, with the largest error measured on an NPU2 against
