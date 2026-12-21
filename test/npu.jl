@@ -30,6 +30,12 @@ function split_results(kernel, fs::Tuple, a::Vector, b::Vector, ::Type{O}) where
     return [out[((j - 1) * n + 1):(j * n)] for j in eachindex(fs)]
 end
 
+# 16 lanes of `Int64` narrowed to `T`.
+function narrows_wide!(a::Tile{Int64, Tuple{16}}, b::Tile{Int64, Tuple{16}}, o::Tile{T, Tuple{16}}) where {T}
+    vstore!(vsrs(Vec{16, T}, vload(Vec{16, Int64}, a, 1), Int32(3)), o, 1)
+    return nothing
+end
+
 function narrows_one!(a::Tile{Int32, Tuple{64}}, b::Tile{Int32, Tuple{64}}, o::Tile{Int8, Tuple{64}})
     vstore!(vsrs(Vec{64, Int8}, vload(Vec{64, Int32}, a, 1), Int32(2)), o, 1)
     return nothing
@@ -227,6 +233,11 @@ if npu_present()
             c = run_on_npu(narrows_one!, a, a, Tile{Int8, Tuple{64}})
             @test c == [shift_round_saturate(Int8, x, 2) for x in a]
             @test extrema(c) == (-128, 127)
+            a = Int64[-2^40, -2^34 - 4, -262148, -262140, -12, -4, -3, 0, 3, 4, 12, 262140, 262148, 2^34 + 4, 2^40, typemax(Int64)]
+            for T in (Int16, Int32)
+                c = run_on_npu(narrows_wide!, a, a, Tile{T, Tuple{16}})
+                @test c == [shift_round_saturate(T, x, 3) for x in a]
+            end
         end
 
         @testset "BFloat16 lanes compare as numbers" begin

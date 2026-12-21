@@ -196,9 +196,10 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vsrs), 
     (from <: Signed && to <: Signed) || error(
         "IRON: `vsrs` narrows signed integers, not $from to $to"
     )
-    (from === Int32 && to in (Int8, Int16) && lanes(T) in (16, 32, 64)) || error(
+    ((from === Int32 && to in (Int8, Int16) && lanes(T) in (16, 32, 64)) || (from === Int64 && to in (Int16, Int32) && lanes(T) == 16)) || error(
         "IRON: `vsrs` does not compile from $(value_type(kc, ops[2])) to $T: the vector \
-        unit narrows 16, 32 or 64 lanes of Int32 to Int8 or Int16"
+        unit narrows 16, 32 or 64 lanes of Int32 to Int8 or Int16, and 16 lanes of Int64 \
+        to Int16 or Int32"
     )
     # `saturate` marks an SRS that is only right if it saturates, and `aiecc`
     # turns saturation on in a core that has one. It also sets the rounding of
