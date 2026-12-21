@@ -208,6 +208,181 @@ function carry_tiles!(ir::RegionIR.IR)
     return ir
 end
 
+# What one operation of a region and the code in it do, for `order_tiles!`:
+# the values it defines for the operations after it and those it uses of the
+# ones before it, and the tiles it reads and writes, each named by its class
+# (see `TileClasses`). `fixed` is an operation that stays where it is.
+struct TileEffects
+    fixed::Bool
+    defined::Set{RegionIR.Value}
+    used::Set{RegionIR.Value}
+    read::Set{RegionIR.Value}
+    written::Set{RegionIR.Value}
+end
+
+function TileEffects(ir::RegionIR.IR, classes, top::RegionIR.Op)
+    defined, used = Set{RegionIR.Value}(RegionIR.results(ir, top)), Set{RegionIR.Value}()
+    read, written = Set{RegionIR.Value}(), Set{RegionIR.Value}()
+    inner = Set{RegionIR.Value}()
+    fixed = false
+    tile(o) = o isa RegionIR.Value && is_tile_type(RegionIR.type(ir, o))
+    # A value that holds no memory: a number, a vector of lanes, a type.
+    plain(o) = !(o isa RegionIR.Value) || (T = RegionIR.type(ir, o); T isa DataType && (isbitstype(T) || T <: Type) && !is_tile_type(T))
+    function visit(op)
+        k = RegionIR.kind(ir, op)
+        operands = collect(Any, RegionIR.operands(ir, op))
+        union!(inner, RegionIR.results(ir, op))
+        for o in operands
+            o isa RegionIR.Value && push!(used, o)
+        end
+        tiles = RegionIR.Value[class_of!(classes, o) for o in operands if tile(o)]
+        if k == k"scf.for" || k == k"core.if" || k == k"core.yield" || k == k"julia.pi" || k == k"nputile.tile" || k == k"nputile.move"
+            # These pass tiles on, which the classes say, and touch none.
+        elseif k == k"nputile.copy"
+            union!(read, tiles)
+        elseif k == k"julia.invoke" || k == k"julia.call"
+            f = called(ir, op)
+            if f === tile_view
+            elseif f === vload
+                union!(read, tiles)
+            else
+                # Anything else that is given a tile may write it.
+                union!(written, tiles)
+            end
+            callee = k == k"julia.invoke" ? 2 : 1
+            # The writes of lanes give back the tile, which nothing uses.
+            pure = all(i -> i <= callee || tile(operands[i]) || plain(operands[i]), eachindex(operands)) &&
+                (f === vstore! || f === vmove! || all(r -> tile(r) || plain(r), RegionIR.results(ir, op)))
+            pure || RegionIR.removable(ir, op) || (fixed = true)
+        else
+            # Loads, stores and what a loop carries keep their places, and so
+            # does whatever this pass does not know.
+            (isempty(tiles) && isempty(RegionIR.regions(ir, op)) && RegionIR.removable(ir, op)) || (fixed = true)
+        end
+        for region in RegionIR.regions(ir, op)
+            union!(inner, RegionIR.arguments(ir, region))
+            foreach(visit, RegionIR.ops(ir, region))
+        end
+        return
+    end
+    visit(top)
+    return TileEffects(fixed, defined, setdiff!(used, inner), read, written)
+end
+
+# Whether `b`, which follows `a`, has to: it uses a value of `a`, or one of
+# them writes a tile that the other reads or writes.
+follows(a::TileEffects, b::TileEffects) =
+    !isdisjoint(a.defined, b.used) || !isdisjoint(a.written, b.read) || !isdisjoint(a.written, b.written) ||
+    !isdisjoint(a.read, b.written)
+
+"""
+    order_tiles!(ir) -> ir
+
+Put a computation that may take the memory of a tile after the other reads of
+that tile, where the code allows it, so that `core_plan` has nothing to copy:
+
+```julia
+next = acc .+ bias      # is computed in the tile of `acc` ...
+total = total .+ acc    # ... once this has read it
+acc = next
+```
+
+Two kinds of operations take the memory of a tile `x`: the copy of `x` that a
+`muladd` adds to (`nputile.copy`), and the new tile (`nputile.tile`) of a
+value that a loop keeps in `x` (`nputile.carry`). Such an operation waits
+until every operation that reads or writes `x` and does not depend on it has
+run; everything else keeps its order. If two wait for each other, as in
+`a, b = f.(a, b), g.(a, b)`, the first of them goes first, which is the order
+of the code, and its copy stays.
+
+Only what computes on tiles and numbers moves, and only as far as the next
+load or store, the next operation with another effect, and the end of its
+region: loads and stores keep their order among themselves and with the
+computations around them, since that is the order of the streams. An
+operation never passes one that it depends on: one whose value it uses, or
+one that writes a tile it reads or writes, through a view too, so what `.=`,
+`mul!` and `vstore!` change is read as before.
+"""
+function order_tiles!(ir::RegionIR.IR)
+    classes = TileClasses(ir)
+    regions = RegionIR.Region[RegionIR.ROOT]
+    RegionIR.walk(ir) do op
+        # The result of a broadcast is the tile it was computed in.
+        RegionIR.kind(ir, op) == k"nputile.move" &&
+            merge_classes!(classes, RegionIR.result(ir, op), RegionIR.operand(ir, op, :tile))
+        append!(regions, RegionIR.regions(ir, op))
+    end
+    foreach(region -> order_region!(ir, classes, region), regions)
+    return ir
+end
+
+function order_region!(ir::RegionIR.IR, classes, region::RegionIR.Region)
+    ops = collect(RegionIR.Op, RegionIR.ops(ir, region))
+    index = Dict{RegionIR.Op, Int}(op => i for (i, op) in enumerate(ops))
+    # The tile whose memory an operation may take.
+    wanted = Dict{Int, RegionIR.Value}()
+    for (i, op) in enumerate(ops)
+        k = RegionIR.kind(ir, op)
+        if k == k"nputile.copy"
+            wanted[i] = class_of!(classes, RegionIR.operand(ir, op, :tile))
+        elseif k == k"nputile.carry"
+            kept = RegionIR.def(ir, RegionIR.operand(ir, op, :tile))
+            while kept isa RegionIR.ResultOf && RegionIR.kind(ir, kept.op) == k"nputile.move"
+                kept = RegionIR.def(ir, RegionIR.operand(ir, kept.op, :tile))
+            end
+            if kept isa RegionIR.ResultOf && RegionIR.kind(ir, kept.op) == k"nputile.tile" && haskey(index, kept.op)
+                wanted[index[kept.op]] = class_of!(classes, RegionIR.operand(ir, op, :into))
+            end
+        end
+    end
+    isempty(wanted) && return
+    effects = TileEffects[TileEffects(ir, classes, op) for op in ops]
+    stop = length(ops)                # the terminator
+    start = stop
+    while start > 1
+        # The operations `start:(stop - 1)` have no fixed one among them.
+        while start > 1 && !effects[start - 1].fixed
+            start -= 1
+        end
+        any(i -> haskey(wanted, i), start:(stop - 1)) && order_run!(ir, ops, effects, wanted, start:(stop - 1), ops[stop])
+        stop = start - 1
+        start = stop
+    end
+    return
+end
+
+function order_run!(ir::RegionIR.IR, ops, effects, wanted, run::UnitRange{Int}, stop::RegionIR.Op)
+    before = Dict{Int, Vector{Int}}(j => Int[i for i in first(run):(j - 1) if follows(effects[i], effects[j])] for j in run)
+    # What depends on an operation that waits, and so cannot be waited for.
+    function dependents(i)
+        found = Set{Int}(i)
+        for j in (i + 1):last(run)
+            any(in(found), before[j]) && push!(found, j)
+        end
+        return found
+    end
+    waits = Dict{Int, Vector{Int}}()
+    for i in run
+        haskey(wanted, i) || continue
+        behind = dependents(i)
+        others = Int[j for j in run if !(j in behind) && (wanted[i] in effects[j].read || wanted[i] in effects[j].written)]
+        isempty(others) || (waits[i] = others)
+    end
+    isempty(waits) && return
+    done = Set{Int}()
+    order = Int[]
+    while length(order) < length(run)
+        ready = Int[j for j in run if !(j in done) && all(in(done), before[j])]
+        free = filter(j -> all(in(done), get(waits, j, ())), ready)
+        next = first(isempty(free) ? ready : free)
+        push!(done, next)
+        push!(order, next)
+    end
+    order == collect(run) && return
+    foreach(i -> RegionIR.move!(ir, ops[i], RegionIR.before(stop)), order)
+    return
+end
+
 """
     convert_calls!(ir) -> ir
 
