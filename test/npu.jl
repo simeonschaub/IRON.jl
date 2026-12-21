@@ -150,6 +150,24 @@ if npu_present()
             @test maximum(abs, got[3] .- IRON.logistic.(wide)) < IRON.LOGISTIC_ERROR
         end
 
+        @testset "errors of Float32 lanes over the range of the guide's table" begin
+            # Relative to the value in `BigFloat`, over 60 decades for the roots,
+            # 28 for the factors of a product, and the exponents of normal results.
+            r = Xoshiro(11)
+            relative(got, f, x...) = maximum(abs.(Float64.(got) ./ Float64.(f.(map(v -> big.(v), x)...)) .- 1))
+            w = Float32[10.0f0^(60 * rand(r) - 30) for _ in 1:512]
+            got = on_lanes(((x, y) -> sqrt(x), (x, y) -> IRON.inverse_sqrt(x)), 16, w, w)
+            @test relative(got[1], sqrt, w) < 5.0e-7 && relative(got[2], x -> 1 / sqrt(x), w) < 2.0e-7
+            e = Float32[[254 * rand(r, Float32) - 126.5f0 for _ in 1:500]; -126; 127; 0; 1; -1; 0.5; -0.5; 126.99; -125.99; 10; 64; -64]
+            e = clamp.(e, -126, 127)
+            @test relative(only(on_lanes(((x, y) -> exp2(x),), 16, e, e)), exp2, e) < 1.2e-5
+            p = Float32[10.0f0^(28 * rand(r) - 14) * rand(r, (-1, 1)) for _ in 1:512]
+            q = reverse(p)
+            got = on_lanes(((x, y) -> x * y, (x, y) -> x^2, (x, y) -> inv(x), (x, y) -> x / y), 16, p, q)
+            @test relative(got[1], *, p, q) < 3.0e-7 && relative(got[2], x -> x^2, p) < 3.0e-7
+            @test relative(got[3], inv, p) < 3.0e-7 && relative(got[4], /, p, q) < 3.0e-7
+        end
+
         @testset "BFloat16 lanes" begin
             h(v) = BFloat16.(v)
             fs = (
@@ -179,6 +197,11 @@ if npu_present()
             @test got[1] == trunc.(Int16, x) && got[2] == trunc.(Int16, x .+ x)
             n = rand(rng, Int16(-200):Int16(200), 64)
             @test only(on_lanes(((x, y) -> Vec{32, BFloat16}(x),), 32, n, n, BFloat16)) == BFloat16.(n)
+            # Integers that a `BFloat16` does not hold round to the nearest, with halves to even.
+            n = Int16[257, 259, 261, 383, 385, 387, 511, 513, 1001, 16385, 24575, -24577, 32639, 32641, -32641, 32767]
+            n = [n; -n; rand(Xoshiro(12), Int16, 32)]
+            @test only(on_lanes(((x, y) -> Vec{32, BFloat16}(x),), 32, n, n, BFloat16)) == BFloat16.(Float32.(n))
+            @test only(on_lanes(((x, y) -> Vec{16, BFloat16}(x),), 16, n, n, BFloat16)) == BFloat16.(Float32.(n))
         end
 
         @testset "integer lanes" begin
@@ -212,6 +235,9 @@ if npu_present()
             fs = ((x, y) -> clamp(x, Int16), (x, y) -> x % Int16)
             @test on_lanes(fs, 16, x, x, Int16)[2] == clamp.(x, Int16)
             x[1:2] .= (Int32(-16777216), Int32(16777215))
+            @test only(on_lanes(((x, y) -> Vec{16, Float32}(x),), 16, x, x, Float32)) == Float32.(x)
+            # And integers that a `Float32` does not hold, which round to the nearest.
+            x[1:16] .= (16777217, 16777219, -16777217, 33554434, 33554438, 2147483583, 2147483584, -2147483521, 99999999, 123456789, -123456789, typemax(Int32), typemin(Int32), 33554433, 33554435, 1 << 30 + 65)
             @test only(on_lanes(((x, y) -> Vec{16, Float32}(x),), 16, x, x, Float32)) == Float32.(x)
         end
     end
