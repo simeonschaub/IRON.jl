@@ -35,8 +35,8 @@ A kernel's IR is Julia code with these operations in it:
 | `nputile.bid` | `axis` | | the grid point along `axis`, from 1 |
 | `nputile.num_blocks` | `axis` | | the points of the grid along `axis` |
 | `nputile.size` | `array`, `axis` | | the size of the array along `axis` |
-| `nputile.load` | `array`, `index...` | `shape`, `step` | a tile |
-| `nputile.store` | `array`, `tile`, `index...` | `step` | |
+| `nputile.load` | `array`, `index...` | `shape`, `step`, `padding`, `edge` | a tile |
+| `nputile.store` | `array`, `tile`, `index...` | `step`, `edge` | |
 | `nputile.tile` | | | a new tile of the core's, of the result's type |
 | `nputile.copy` | `tile` | | a new tile of the core's with the elements of `tile` |
 | `nputile.move` | `tile`, `into...` | | the result of a broadcast: `tile`, which it was computed in, or the memory of one of its operands `into` |
@@ -177,6 +177,16 @@ The padding mode of a load is an attribute of `nputile.load` and a field of
 its `TileAccess`. Nothing on a core depends on it: `launch_parts` takes the
 mode of each array from the loads of the stages, and `make_launch` fills the
 padded copy of the array with its value.
+
+Nor does a core know of `edge`. `last_origins` finds the largest origin of a
+tile along every dimension, which is that of the tile that ends with the array
+where tiles overlap, and `tile_origin` stops there. The tiles of a loop up to
+that one are a dimension of a pattern, and it is a part of its own
+(`steps_evenly`). An array in which tiles overlap has no padded copy, which is
+what the templates of `@fuse` use it for: the rows and the columns of a
+product need not be whole tiles. A function with arguments that are arrays has
+padded rows in the templates over columns, whose cores hold the arguments
+whole: the last tile of rows would start within a vector of them.
 
 The program of a core is `tile_core`: it reads the header of a stage, whose
 first word is the kind of the kernel, and runs `run_stage!`, which calls the

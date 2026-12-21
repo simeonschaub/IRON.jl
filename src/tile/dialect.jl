@@ -27,8 +27,8 @@ when it is loaded.
 | `nputile.bid` | `axis` | | the grid point's index along `axis`, from 1 |
 | `nputile.num_blocks` | `axis` | | the extent of the grid along `axis` |
 | `nputile.size` | `array`, `axis` | | the size of a host array along `axis` |
-| `nputile.load` | `array`, `index...` | `shape`, `step`, `padding` | the tile of `shape` whose origin is `(index - 1) * step`; `padding` is what it holds past the end of the array, a member of `nt.PaddingMode` |
-| `nputile.store` | `array`, `tile`, `index...` | `step` | |
+| `nputile.load` | `array`, `index...` | `shape`, `step`, `padding`, `edge` | the tile of `shape` whose origin is `(index - 1) * step`; `padding` is what it holds past the end of the array, a member of `nt.PaddingMode`; `edge` says for every dimension whether it reaches past it (`:pad`) or ends with it (`:overlap`) |
+| `nputile.store` | `array`, `tile`, `index...` | `step`, `edge` | |
 | `nputile.tile` | | | a tile of the core's own |
 | `nputile.copy` | `tile` | | a tile of the core's own with the elements of `tile` |
 | `nputile.move` | `tile`, `into...` | | `tile`, a new tile computed from `into`, or the memory of one of `into` with its elements |
@@ -67,10 +67,11 @@ function register_nputile_dialect!()
     # their order, which is the default of a kind.
     RegionIR.register_kind!(
         :nputile, :load; operands = [:array, Symbol("index...")], results = 1,
-        attributes = [:shape => Tuple, :step => Tuple, :padding => Any],
+        attributes = [:shape => Tuple, :step => Tuple, :padding => Any, :edge => Tuple],
     )
     RegionIR.register_kind!(
-        :nputile, :store; operands = [:array, :tile, Symbol("index...")], attributes = [:step => Tuple],
+        :nputile, :store; operands = [:array, :tile, Symbol("index...")],
+        attributes = [:step => Tuple, :edge => Tuple],
     )
     RegionIR.register_kind!(
         :nputile, :tile; results = 1,
@@ -228,12 +229,14 @@ function convert_calls!(ir::RegionIR.IR)
             shape = val_parameter(ir, op, args[2], "shape of the tile that is loaded")
             step = val_parameter(ir, op, args[3], "step of the tiles that are loaded")
             padding = val_parameter(ir, op, args[4], "padding mode of the tiles that are loaded")
-            RegionIR.replace!(ir, op, k"nputile.load", args[1], args[5:end]...; attributes = (; shape, step, padding))
+            edge = val_parameter(ir, op, args[5], "`edge` of the tiles that are loaded")
+            RegionIR.replace!(ir, op, k"nputile.load", args[1], args[6:end]...; attributes = (; shape, step, padding, edge))
         elseif f === store_tile
             step = val_parameter(ir, op, args[3], "step of the tiles that are stored")
+            edge = val_parameter(ir, op, args[4], "`edge` of the tiles that are stored")
             RegionIR.replace!(
-                ir, op, k"nputile.store", args[1], args[2], args[4:end]...;
-                types = (), attributes = (; step),
+                ir, op, k"nputile.store", args[1], args[2], args[5:end]...;
+                types = (), attributes = (; step, edge),
             )
         elseif f === new_tile
             RegionIR.replace!(ir, op, k"nputile.tile")
@@ -278,6 +281,8 @@ function tile_problem(ir::RegionIR.IR, op::RegionIR.Op)
         (ndims(T) == ndims(A) == length(index)) || return "a $what of an array of $(ndims(A)) dimensions has a tile of as many and as many indices; got a tile of $(size(T)) and $(length(index)) indices"
         step = RegionIR.attributes(ir, op).step
         (length(step) == ndims(A) && all(>=(1), step)) || return "the step of a $what has a positive number for every dimension of its array"
+        edge = RegionIR.attributes(ir, op).edge
+        (length(edge) == ndims(A) && all(in((:pad, :overlap)), edge)) || return "the edge of a $what is `:pad` or `:overlap` for every dimension of its array"
         all(o -> type(o) === Int, index) || return "the indices of a $what are `Int`s"
     elseif k == k"nputile.tile"
         T = RegionIR.type(ir, RegionIR.result(ir, op))

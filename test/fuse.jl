@@ -318,6 +318,59 @@ end
     dense = layer(host(BFloat16, 512, N), W, x, biased(b))
     @test calls([dense]) == [[(IRON.fused_bands_parts!, (64, 16, 64, 0, 64), (4, 8))]]
     @test only(IRON.launches_of([dense])).tiles === nothing
+    # A result of one column is computed on the cores of four, and takes no
+    # more transfers than one of four columns.
+    function parts(stage, sizes...)
+        kernel = stage.kernel
+        plan = IRON.plan_launch(kernel; sizes, stage.grid, stage.integers, reach = IRON.grid_reach(stage.grid))
+        held = [maximum(prod(m.padded) for m in plan.mappings if m.access.arg == a) for a in kernel.arrays]
+        launch = IRON.StageLaunch(1, plan, Dict(a => b for (b, a) in enumerate(kernel.arrays)), Dict(a => 0 for a in kernel.arrays))
+        design = IRON.kernels_design([kernel])
+        return [
+            sum(length(IRON.stream_parts(IRON.StreamContext(design, launch, slot, share, held, 0))) for share in IRON.launch_shares(plan.reach))
+                for slot in 1:3
+        ]
+    end
+    for (M, K) in [(512, 784), (512, 128), (128, 512), (1000, 64)]
+        few = map((1, 4)) do n
+            statement = layer(host(BFloat16, M, n), host(BFloat16, M, K), host(BFloat16, K, n), biased(host(BFloat16, M)))
+            stage = only(only(launches([statement])).tiles.stages)
+            stage.kernel.f, parts(stage, (M, n), (M, K), (K, n), (M,))
+        end
+        first(few[1]) === first(few[2]) && @test last(few[1]) == last(few[2])
+        @test sum(last(few[1])) <= 64
+    end
+    # The sequence waits for the transfers of a channel in the order in which
+    # they were started, as the channel reports them, and never has more than
+    # a shim tile has descriptors for: also in the last round of a column with
+    # a tile that is moved back, whose transfers follow those of whole rounds
+    # in the order of the kernel.
+    M, K, N = 512, 784, 1001
+    statement = layer(host(BFloat16, M, N), host(BFloat16, M, K), host(BFloat16, K, N), biased(host(BFloat16, M)))
+    stage = only(only(launches([statement])).tiles.stages)
+    @test stage.kernel.f === IRON.fused_columns_parts!
+    plan = IRON.plan_launch(stage.kernel; sizes = ((M, N), (M, K), (K, N), (M,)), stage.grid, stage.integers)
+    @test any(IRON.has_overlap, plan.mappings) && all(m -> m.padded == m.dims, plan.mappings)
+    design = IRON.kernels_design([stage.kernel])
+    launch = IRON.StageLaunch(1, plan, Dict(a => b for (b, a) in enumerate(stage.kernel.arrays)), Dict(a => 0 for a in stage.kernel.arrays))
+    lengths = fill(IRON.header_layout(design, 1).length, IRON.TILE_BUFFERS)
+    lengths[1:4] = [M * N, M * K, K * N, M]
+    shims = Dict(string(name, c) => c - 1 for name in ("own_in", "shared_in", "out_out") for c in 1:8)
+    program = IRON.launch_program(design, [launch], lengths, Type[fill(BFloat16, IRON.TILE_BUFFERS)...]; shims)
+    outstanding = Dict{String, Vector{IRON.Transfer}}()
+    in_order, most = true, 0
+    for op in program.runtime.sequence
+        if op isa IRON.Transfer
+            push!(get!(() -> IRON.Transfer[], outstanding, op.endpoint.fifo.name), op)
+            column = last(op.endpoint.fifo.name)
+            most = max(most, sum(length(t.parts) for (name, ts) in outstanding if last(name) == column for t in ts))
+        else
+            queue = outstanding[op.transfer.endpoint.fifo.name]
+            op isa IRON.Await && (in_order &= first(filter(t -> t.wait, queue)) === op.transfer)
+            filter!(t -> t !== op.transfer, queue)
+        end
+    end
+    @test in_order && all(isempty, values(outstanding)) && most <= IRON.SHIM_DESCRIPTORS
     # The kernels of stages with the same code are one.
     again = layer(host(BFloat16, 512, N), host(BFloat16, 512, 128), x, biased(host(BFloat16, 512)))
     stages = only(launches([dense, again])).tiles.stages

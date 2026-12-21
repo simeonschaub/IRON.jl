@@ -52,6 +52,7 @@ function Base.:+(a::Affine, b::Affine)
     end
     return Affine(a.constant + b.constant, terms)
 end
+Base.:(==)(a::Affine, b::Affine) = a.constant == b.constant && a.terms == b.terms
 Base.:*(a::Affine, k::Integer) =
     k == 0 ? Affine(0) : Affine(a.constant * k, Dict{IndexVariable, Int}(v => c * k for (v, c) in a.terms))
 Base.:-(a::Affine, b::Affine) = a + b * -1
@@ -90,7 +91,8 @@ end
 One `nt.load` or `nt.store` of a kernel: `arg` is the position of the array among the
 kernel's arguments, `index` the tile index along every dimension, and `loops`
 the numbers of the loops around it, the outermost first. `padding` is the
-member of `nt.PaddingMode` that a load names, as a `Symbol`.
+member of `nt.PaddingMode` that a load names, as a `Symbol`, and `edge` is
+`:pad` or `:overlap` for every dimension (see [`nt.load`](@ref)).
 """
 struct TileAccess
     number::Int
@@ -100,6 +102,7 @@ struct TileAccess
     shape::Vector{Int}
     step::Vector{Int}
     padding::Symbol
+    edge::Vector{Symbol}
     index::Vector{Affine}
     loops::Vector{Int}
     op::RegionIR.Op
@@ -337,8 +340,22 @@ function read_access!(r::KernelReader, op::RegionIR.Op, kind::Symbol, nest::Vect
         "the load at $line has the padding mode `$padding`, which is for arrays of floats: the array is of $(eltype(A))",
     )
     number = length(r.accesses) + 1
-    push!(r.accesses, TileAccess(number, kind, root - 2, eltype(A), shape, step, padding, index, copy(nest), op, line))
+    push!(r.accesses, TileAccess(number, kind, root - 2, eltype(A), shape, step, padding, collect(Symbol, attributes.edge), index, copy(nest), op, line))
     return AccessNode(number)
+end
+
+# Tiles that have the same index along a dimension of their arrays belong
+# together, so the last of them are at the same elements: they have one `edge`.
+function check_edges!(r::KernelReader)
+    for (n, a) in enumerate(r.accesses), b in r.accesses[(n + 1):end], d in eachindex(a.index), e in eachindex(b.index)
+        (is_constant(a.index[d]) || a.index[d] != b.index[e] || a.edge[d] === b.edge[e]) && continue
+        push!(
+            r.problems,
+            "the $(a.kind) at $(a.line) has `edge = :$(a.edge[d])` along dimension $d, and the $(b.kind) at $(b.line) has \
+            `edge = :$(b.edge[e])` along dimension $e, for the same index $(a.index[d]): their last tiles would be of different elements",
+        )
+    end
+    return nothing
 end
 
 # Read the operations of `region`, inside the loops `nest`, and return the
@@ -491,6 +508,7 @@ function tile_kernel(@nospecialize(f), @nospecialize(argtypes); splice = nothing
             which are functions, types and what is wrapped in `nt.Constant`",
         )
     end
+    check_edges!(reader)
     any(a -> a.kind === :store, reader.accesses) ||
         push!(reader.problems, "it stores nothing: a kernel has a `nt.store` for what it computes")
     isempty(reader.problems) || throw(KernelError(kernel_problems(f, reader.problems)))
@@ -616,6 +634,9 @@ end
 One load or store of a launch: `values` are the numbers of the values its index
 has that are known when the launch starts, `trips` the iterations of the loops
 around it, and `padded` the size its array would need to hold every tile whole.
+`farthest` is where the farthest tile would start along every dimension, from
+0, and `last` where one starts at most: with `edge = :overlap` where the tile
+does that ends with the array.
 """
 struct TileMapping
     access::TileAccess
@@ -626,6 +647,8 @@ struct TileMapping
     counters::Vector{Int}       # the loops it steps along
     trips::Vector{Int}          # the iterations of the loops around it, the outermost first
     values::Dict{IndexVariable, Int}
+    farthest::Vector{Int}
+    last::Vector{Int}
 end
 
 """
@@ -643,6 +666,13 @@ struct LaunchPlan
     mappings::Vector{TileMapping}
     trips::Dict{Int, Int}
     values::LaunchValues
+end
+
+# The values that a variable of an index takes, from the one with the lowest
+# index to the one with the highest, for a coefficient `c`.
+function variable_range(v::IndexVariable, reach::Dims, trips::Dict{Int, Int}, c::Int)
+    low, high = v isa GridAxis ? (1, reach[v.axis]) : (0, trips[v.loop] - 1)
+    return c >= 0 ? (low, high) : (high, low)
 end
 
 function loop_trips(env::LaunchValues, loop::KernelLoop)
@@ -668,8 +698,55 @@ function taken!(loops::Set{Int}, accesses::Set{Int}, env::LaunchValues, nodes)
     return nothing
 end
 
+# Why the tiles of `a` along dimension `d` of an array of `size` elements are
+# padded although their `edge` is `:overlap`, or `nothing` if they need not be,
+# where the farthest of them starts after `farthest` elements.
+#
+# The four cores of a column load and store their tiles as one transfer where
+# those are a step apart, and as one each where a tile is moved back, for every
+# tile of a loop. So a tile past the end of the array, which only the cores
+# without a grid point have, is in the padding, and an array of one round of
+# tiles is padded, which is a small copy.
+function padded_edge(a::TileAccess, d::Int, size::Int, farthest::Int)
+    rest = size - a.shape[d]
+    rest < 0 && return "the array is shorter than a tile"
+    farthest > rest || return nothing
+    rest * sizeof(a.eltype) % 4 == 0 || d > 1 ||
+        return "the last tile would start at element $(rest + 1), which is not at a whole 32-bit word"
+    farthest >= size && return "there are more cores in a round than tiles"
+    (coefficient(a.index[d], GridAxis(1)) != 0 && cld(rest, a.step[d]) < CORE_ROWS) &&
+        return "the array is one round of tiles, or less"
+    return nothing
+end
+
+# The largest origin, from 0, of a tile of each of `accesses` along every
+# dimension, for arrays that end at `ends`, which are those of the arrays by
+# argument: that of the tile that ends with the array, where tiles overlap, and
+# no bound where they are padded. `farthest` gives where the farthest tile of an
+# access would start along every dimension. Where tiles are padded in spite of
+# their `edge` (see `padded_edge`), so are those that belong to them: with the
+# same index, or splitting a dimension alike.
+function last_origins(accesses::Vector{TileAccess}, ends::Dict{Int, Dims}, farthest::Dict{Int, Vector{Int}})
+    overlapping = [(a, d) for a in accesses for d in eachindex(a.shape) if a.edge[d] === :overlap]
+    split((a, d)) = (ends[a.arg][d], a.shape[d], a.step[d])
+    placed((a, d)) = padded_edge(a, d, ends[a.arg][d], farthest[a.number][d]) === nothing
+    together((a, d), (b, e)) = split((a, d)) == split((b, e)) || (!is_constant(a.index[d]) && a.index[d] == b.index[e])
+    padded = filter(!placed, overlapping)
+    for x in padded, y in overlapping
+        # Those that are found are looked at in turn.
+        !(y in padded) && together(x, y) && push!(padded, y)
+    end
+    last = Dict{Int, Vector{Int}}(a.number => fill(typemax(Int), length(a.shape)) for a in accesses)
+    for x in overlapping
+        x in padded && continue
+        a, d = x
+        last[a.number][d] = ends[a.arg][d] - a.shape[d]
+    end
+    return last
+end
+
 """
-    plan_launch(kernel; sizes, grid, integers = (), reach = grid) -> LaunchPlan
+    plan_launch(kernel; sizes, grid, integers = (), reach = grid, ends = sizes) -> LaunchPlan
 
 What a launch of the analyzed `kernel` moves, on arrays of `sizes` (one for
 every array argument, in order), with the grid `grid` and the values `integers`
@@ -678,8 +755,10 @@ those it is shared along, and the iterations of the loops around it. A tile
 that starts before its array is an error; one that ends past it makes the
 array's `padded` size larger than it is. `reach` gives the points along every
 grid axis that tiles are moved for, where those are more than the grid has.
+`ends` are the sizes of the arrays that tiles with `edge = :overlap` end with,
+where `sizes` are those of arrays that a launch pads.
 """
-function plan_launch(kernel::TileKernel; sizes, grid, integers = (), reach = grid)
+function plan_launch(kernel::TileKernel; sizes, grid, integers = (), reach = grid, ends = sizes)
     grid, reach = Dims(grid), Dims(reach)
     name = kernel.f
     length(sizes) == length(kernel.arrays) ||
@@ -704,32 +783,48 @@ function plan_launch(kernel::TileKernel; sizes, grid, integers = (), reach = gri
     taken!(loops, accesses, env, kernel.order)
     trips = Dict{Int, Int}(l => loop_trips(env, kernel.loops[l]) for l in loops)
     mappings = TileMapping[]
-    for a in kernel.accesses
-        (a.number in accesses && all(l -> trips[l] > 0, a.loops)) || continue
+    made = TileAccess[a for a in kernel.accesses if a.number in accesses && all(l -> trips[l] > 0, a.loops)]
+    # The values of what the index of an access has that is known when the
+    # launch starts, and where its farthest tile would start.
+    known, farthest = Dict{Int, Dict{IndexVariable, Int}}(), Dict{Int, Vector{Int}}()
+    for a in made
+        known[a.number] = Dict{IndexVariable, Int}(
+            v => Int(launch_value(env, v.value)) for i in a.index for v in keys(i.terms) if v isa LaunchValue
+        )
+        farthest[a.number] = map(enumerate(a.index)) do (d, i)
+            corner = Dict{IndexVariable, Int}(v => last(variable_range(v, reach, trips, c)) for (v, c) in i.terms if !(v isa LaunchValue))
+            (evaluate_affine(i, merge(known[a.number], corner)) - 1) * a.step[d]
+        end
+    end
+    lasts = last_origins(made, Dict{Int, Dims}(zip(kernel.arrays, map(Dims, ends))), farthest)
+    for a in made
         variables = unique!(collect(IndexVariable, Iterators.flatten(keys(i.terms) for i in a.index)))
         axes = sort!(Int[v.axis for v in variables if v isa GridAxis])
         counters = sort!(Int[v.loop for v in variables if v isa LoopCounter])
-        values = Dict{IndexVariable, Int}(v => Int(launch_value(env, v.value)) for v in variables if v isa LaunchValue)
+        values = known[a.number]
         dims = by_arg[a.arg]
         padded = collect(dims)
         # The corners of the index space reach the extremes of an affine index.
-        lows, highs = copy(values), copy(values)
+        lows = copy(values)
         for d in eachindex(a.shape)
             for v in variables
-                v isa LaunchValue && continue
-                low, high = v isa GridAxis ? (1, reach[v.axis]) : (0, trips[v.loop] - 1)
-                lows[v], highs[v] = coefficient(a.index[d], v) >= 0 ? (low, high) : (high, low)
+                v isa LaunchValue || (lows[v] = first(variable_range(v, reach, trips, coefficient(a.index[d], v))))
             end
-            first = (evaluate_affine(a.index[d], lows) - 1) * a.step[d] + 1
-            last = (evaluate_affine(a.index[d], highs) - 1) * a.step[d] + a.shape[d]
-            first >= 1 || throw(
-                KernelError("the $(a.kind) at $(a.line) starts at element $first along dimension $d of its array")
+            start = (evaluate_affine(a.index[d], lows) - 1) * a.step[d] + 1
+            start >= 1 || throw(
+                KernelError("the $(a.kind) at $(a.line) starts at element $start along dimension $d of its array")
             )
-            padded[d] = max(padded[d], last)
+            padded[d] = max(padded[d], min(farthest[a.number][d], lasts[a.number][d]) + a.shape[d])
         end
         shared = Int[axis for axis in eachindex(grid) if !(axis in axes)]
-        push!(mappings, TileMapping(a, dims, Dims(padded), axes, shared, counters, Int[trips[l] for l in a.loops], values))
+        push!(
+            mappings,
+            TileMapping(
+                a, dims, Dims(padded), axes, shared, counters, Int[trips[l] for l in a.loops], values, farthest[a.number], lasts[a.number],
+            )
+        )
     end
+    check_ends(mappings)
     # Every grid point stores its own tiles, or two cores would write the same elements.
     for m in mappings
         m.access.kind === :store || continue
@@ -744,6 +839,37 @@ function plan_launch(kernel::TileKernel; sizes, grid, integers = (), reach = gri
     return LaunchPlan(kernel, grid, reach, mappings, trips, env)
 end
 
+# Tiles that overlap and have the same index, shape and step belong together
+# if their arrays have the same size.
+function check_ends(mappings::Vector{TileMapping})
+    for (n, m) in enumerate(mappings), o in mappings[(n + 1):end]
+        a, b = m.access, o.access
+        for d in eachindex(a.shape), e in eachindex(b.shape)
+            (is_constant(a.index[d]) || a.index[d] != b.index[e]) && continue
+            (a.shape[d], a.step[d]) == (b.shape[e], b.step[e]) && m.last[d] != o.last[e] && throw(
+                KernelError(
+                    "the $(a.kind) at $(a.line) and the $(b.kind) at $(b.line) have tiles with `edge = :overlap` and the same \
+                    index, along dimensions of $(m.last[d] + a.shape[d]) and $(o.last[e] + b.shape[e]) elements: their last tiles \
+                    would be of different elements"
+                )
+            )
+        end
+    end
+    return nothing
+end
+
+"""
+    tile_start(mapping, d, values) -> Int
+
+The element along dimension `d` of its array, from 0, at which the tile of
+`mapping` starts for `values` of all variables of its index, if it is not past
+the last tile, as tiles with `edge = :overlap` never are.
+"""
+tile_start(m::TileMapping, d::Int, values) = (evaluate_affine(m.access.index[d], values) - 1) * m.access.step[d]
+
+# Whether a launch has a tile of `m` that is moved back to end with its array.
+has_overlap(m::TileMapping) = any(m.farthest .> m.last)
+
 """
     tile_origin(mapping, values) -> Int
 
@@ -755,7 +881,7 @@ function tile_origin(m::TileMapping, values)
     all_values = merge(m.values, values)
     origin, stride = 0, 1
     for d in eachindex(a.shape)
-        origin += (evaluate_affine(a.index[d], all_values) - 1) * a.step[d] * stride
+        origin += min(tile_start(m, d, all_values), m.last[d]) * stride
         stride *= m.padded[d]
     end
     return origin
@@ -766,7 +892,8 @@ end
 
 How many elements, in storage order of the padded array, the origin of the tile
 of `mapping` moves by when `variable` (a [`GridAxis`](@ref) or a
-[`LoopCounter`](@ref)) grows by one. In closed form from the coefficients.
+[`LoopCounter`](@ref)) grows by one, for tiles that are not past the last one.
+In closed form from the coefficients.
 """
 function tile_stride(m::TileMapping, v::IndexVariable)
     a = m.access
@@ -776,6 +903,17 @@ function tile_stride(m::TileMapping, v::IndexVariable)
         stride *= m.padded[d]
     end
     return moved
+end
+
+# What became of `edge = :overlap` along dimension `d` of the array of `m`, or
+# `nothing` where its tiles neither overlap nor are padded.
+function describe_edge(m::TileMapping, d::Int)
+    a = m.access
+    a.edge[d] === :overlap || return nothing
+    m.farthest[d] > m.last[d] && return "the last tile along dimension $d overlaps the one before it, from element $(m.last[d] + 1) on"
+    m.padded[d] > m.dims[d] || return nothing
+    why = something(padded_edge(a, d, m.dims[d], m.farthest[d]), "a tile that belongs to it is")
+    return "padded along dimension $d in spite of `edge = :overlap`: $why"
 end
 
 function describe_mapping(io::IO, m::TileMapping, name)
@@ -793,5 +931,9 @@ function describe_mapping(io::IO, m::TileMapping, name)
     end
     isempty(m.values) || print(io, "; with ", join(("$v = $x" for (v, x) in sort!(collect(m.values); by = p -> variable_order(p.first))), ", "))
     m.padded == m.dims || print(io, "; array padded ", m.dims, " -> ", m.padded)
+    for d in eachindex(a.shape)
+        edge = describe_edge(m, d)
+        edge === nothing || print(io, "; ", edge)
+    end
     return nothing
 end

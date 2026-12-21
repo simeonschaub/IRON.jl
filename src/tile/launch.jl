@@ -405,9 +405,10 @@ function launch_parts(design::CompiledTileDesign, kinds, stages::Vector{TileStag
     buffers = map(stages) do stage
         Dict{Int, Int}(arg => b for (arg, b) in zip(stage.kernel.arrays, stage.arrays))
     end
+    ends = Any[size(a) for a in arrays]
     plan(stage, of, sizes) = plan_launch(
         stage.kernel; sizes = [sizes[of[arg]] for arg in stage.kernel.arrays], stage.grid, stage.integers,
-        reach = grid_reach(stage.grid, in_place(stage.kernel, of)),
+        reach = grid_reach(stage.grid, in_place(stage.kernel, of)), ends = [ends[of[arg]] for arg in stage.kernel.arrays],
     )
     # The size every array needs to hold all tiles whole. A stage sees an
     # array as padded as any stage needs it, so plan until the sizes settle.
@@ -436,6 +437,17 @@ function launch_parts(design::CompiledTileDesign, kinds, stages::Vector{TileStag
             padded[b] = max.(padded[b], m.padded)
         end
         settled && break
+    end
+    for (planned, of) in zip(plans, buffers), m in planned.mappings
+        (m.access.kind === :store && has_overlap(m)) || continue
+        loaded = findfirst(a -> a.kind === :load && of[a.arg] == of[m.access.arg], planned.kernel.accesses)
+        loaded === nothing || throw(
+            KernelError(
+                "the store at $(m.access.line) has tiles that overlap, and the load at \
+                $(planned.kernel.accesses[loaded].line) is of the same array: a tile could be loaded after its neighbor was \
+                stored. Use `edge = :pad`, or store into another array"
+            )
+        )
     end
     # What the stages store into, and what they load that the arrays held
     # before the launch: not what an earlier stage stored all of.

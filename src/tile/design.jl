@@ -237,7 +237,7 @@ round_stride(grid::Dims, m::TileMapping) =
 The points along every axis of `grid` that the cores compute tiles for: the
 four cores of a column compute four points along the first axis, so a grid
 with fewer has points past its end, whose tiles are in the padding of the
-arrays.
+arrays, or the last tile where tiles overlap.
 
 A stage that is computed `in_place`, in an array that it loads from and stores
 into, must compute no point twice, as [`tile_shares`](@ref) deals out points
@@ -353,6 +353,37 @@ function shim_walks(pattern::AccessPattern, ::Type{T}) where {T}
     end
 end
 
+# The cores whose tiles are on the stream of `ctx`, and the iterations of loop
+# `l` of a column.
+cores_of(ctx::StreamContext) = per_core(ctx) ? CORE_ROWS : 1
+iterations(ctx::StreamContext, l::Int) = l == ROUND ? ctx.share.rounds : ctx.stage.plan.trips[l]
+
+# `values` for core `r` of the column, where those of the grid are of its first.
+function core_values(values::Dict{IndexVariable, Int}, r::Int)
+    r == 1 && return values
+    return merge(values, Dict{IndexVariable, Int}(GridAxis(1) => values[GridAxis(1)] + r - 1))
+end
+
+# How much the index `a` grows by from one iteration of loop `l` to the next.
+function index_step(ctx::StreamContext, a::Affine, l::Int)
+    l == ROUND || return coefficient(a, LoopCounter(l))
+    return length(ctx.stage.plan.reach) == 1 ? CORE_ROWS * coefficient(a, GridAxis(1)) : coefficient(a, GridAxis(2))
+end
+
+# Whether the tiles of `m` step evenly along the loops `free`, `extents` times
+# each, with the other variables of its index at `values`: a tile that is
+# moved back to end with its array (`edge = :overlap`) does not.
+function steps_evenly(ctx::StreamContext, m::TileMapping, values::Dict{IndexVariable, Int}, free::Vector{Int}, extents::Vector{Int})
+    a, values = m.access, merge(m.values, values)
+    return all(eachindex(a.shape)) do d
+        m.last[d] == typemax(Int) && return true
+        steps = [(n - 1) * index_step(ctx, a.index[d], l) * a.step[d] for (l, n) in zip(free, extents)]
+        all(==(0), steps) && return true
+        farthest = sum(s -> max(s, 0), steps)
+        return all(r -> tile_start(m, d, core_values(values, r)) + farthest <= m.last[d], 1:cores_of(ctx))
+    end
+end
+
 # The padding of an object of `ctx`'s stream, which holds `X` elements of `T`,
 # that has `elements` of a tile: a part of the header buffer of as many bytes
 # as are missing.
@@ -366,29 +397,31 @@ function filler_part(ctx::StreamContext, ::Type{T}, X::Int, elements::Int) where
 end
 
 """
-    access_parts(ctx, mapping, values, free) -> Union{Vector, Nothing}
+    access_parts(ctx, mapping, values, free, extents) -> Union{Vector, Nothing}
 
 The parts of a transfer, each a host buffer and an `AccessPattern`, that move
 the tiles of `mapping` for a column: for the loops `free` around the access
 (their numbers, the outermost first, `ROUND` being the rounds of the column) as
-dimensions of the patterns, and `values` of the grid axis and of the other loop
-counters. `nothing` if no pattern of a shim DMA walks the tiles that way: the
-caller then gives the loops values, one iteration at a time.
+dimensions of the patterns, `extents` iterations of each, and `values` of the
+grid axis and of the other loop counters. `nothing` if no pattern of a shim DMA
+walks the tiles that way, or if they do not step evenly (see `steps_evenly`):
+the caller then gives the loops values, one iteration at a time.
 
 The objects of the stream of a core's own, and of its results, pass the memory
 tile four at a time, one for each core of the column.
 """
-function access_parts(ctx::StreamContext, m::TileMapping, values::Dict{IndexVariable, Int}, free::Vector{Int})
-    a, share, stage = m.access, ctx.share, ctx.stage
+function access_parts(
+        ctx::StreamContext, m::TileMapping, values::Dict{IndexVariable, Int}, free::Vector{Int} = Int[],
+        extents::Vector{Int} = Int[iterations(ctx, l) for l in free],
+    )
+    a, stage = m.access, ctx.stage
     # An object in elements of the array, which a tile that is stored as its
     # bits does not share with the stream.
     T, len = a.eltype, prod(a.shape)
     X = stream_chunk(ctx) * sizeof(stream_eltype(ctx)) ÷ sizeof(T)
     buffer, base = stage.buffers[a.arg], stage.offsets[a.arg]
-    along = tile_stride(m, GridAxis(1))
     outer = Tuple{Int, Int}[]
-    for l in free
-        extent = l == ROUND ? share.rounds : stage.plan.trips[l]
+    for (l, extent) in zip(free, extents)
         stride = l == ROUND ? round_stride(stage.plan.reach, m) : tile_stride(m, LoopCounter(l))
         extent == 1 && continue
         stride >= 1 || return nothing
@@ -398,20 +431,23 @@ function access_parts(ctx::StreamContext, m::TileMapping, values::Dict{IndexVari
     for l in free
         l == ROUND || (at[LoopCounter(l)] = 0)
     end
-    origin = base + tile_origin(m, at)
+    steps_evenly(ctx, m, at, free, extents) || return nothing
+    # Where the tile of each core starts, and how far from that of the first.
+    cores = cores_of(ctx)
+    origins = Int[base + tile_origin(m, core_values(at, r)) for r in 1:cores]
+    origin, shifts = first(origins), origins .- first(origins)
     # The dimensions of the tile, the outermost first, and of the part of it
     # that one object holds.
     strides = cumprod(Int[1; collect(Int, m.padded)[1:(end - 1)]])
     tile = Tuple{Int, Int}[(a.shape[d], strides[d]) for d in length(a.shape):-1:1]
-    cores = per_core(ctx) ? CORE_ROWS : 1
     contiguous = length(merged_dims(tile)) == 1 && merged_dims(tile)[1][2] == 1
     pattern(offset, dims) = AccessPattern(offset, merged_dims(dims))
     part(offset, dims) = buffer => pattern(offset, dims)
     # The cores of a column as a dimension of a pattern, where their tiles are
     # a positive step apart; otherwise every core's object is a part of its own.
-    stepped = per_core(ctx) && along >= 1
-    core_dims = stepped ? Tuple{Int, Int}[(CORE_ROWS, along)] : Tuple{Int, Int}[]
-    core_offsets = (per_core(ctx) && !stepped) ? Int[(r - 1) * along for r in 1:CORE_ROWS] : Int[0]
+    stepped = per_core(ctx) && shifts[2] >= 1 && all(r -> shifts[r] == (r - 1) * shifts[2], 1:cores)
+    core_dims = stepped ? Tuple{Int, Int}[(cores, shifts[2])] : Tuple{Int, Int}[]
+    together = stepped || cores == 1
 
     if len >= X
         # Whole objects: `X` elements are `c` whole steps of dimension `d` of
@@ -430,7 +466,7 @@ function access_parts(ctx::StreamContext, m::TileMapping, values::Dict{IndexVari
         above = Tuple{Int, Int}[(a.shape[e], strides[e]) for e in length(a.shape):-1:(d + 1)]
         objects = (a.shape[d] ÷ c, c * strides[d])
         inner = Tuple{Int, Int}[(c, strides[d]); Tuple{Int, Int}[(a.shape[e], strides[e]) for e in (d - 1):-1:1]]
-        if length(core_offsets) == 1
+        if together
             p = part(origin, [outer; above; objects; core_dims; inner])
             shim_walks(p.second, T) && return Pair{Int, Any}[p]
         end
@@ -447,11 +483,10 @@ function access_parts(ctx::StreamContext, m::TileMapping, values::Dict{IndexVari
                 rest, k = divrem(rest, a.shape[e])
                 offset += k * strides[e]
             end
-            if length(core_offsets) == 1 && shim_walks(pattern(origin + offset, [core_dims; inner]), T)
+            if together && shim_walks(pattern(origin + offset, [core_dims; inner]), T)
                 push!(parts, part(origin + offset, [core_dims; inner]))
             else
-                for r in 1:cores
-                    shift = per_core(ctx) ? (r - 1) * along : 0
+                for shift in shifts
                     p = part(origin + offset + shift, inner)
                     shim_walks(p.second, T) || throw(
                         KernelError(
@@ -471,14 +506,13 @@ function access_parts(ctx::StreamContext, m::TileMapping, values::Dict{IndexVari
     # array takes the elements after it for the rest of the object, where the
     # buffer has them.
     reach = origin + sum(((extent, stride),) -> (extent - 1) * stride, [outer; core_dims]; init = 0) + X
-    if a.kind === :load && contiguous && length(core_offsets) == 1 && reach <= ctx.lengths[buffer]
+    if a.kind === :load && contiguous && together && reach <= ctx.lengths[buffer]
         p = part(origin, [outer; core_dims; (X, 1)])
         shim_walks(p.second, T) && return Pair{Int, Any}[p]
     end
     isempty(free) || return nothing
     parts = Pair{Int, Any}[]
-    for r in 1:cores
-        shift = per_core(ctx) ? (r - 1) * along : 0
+    for shift in shifts
         p = part(origin + shift, tile)
         shim_walks(p.second, T) || throw(
             KernelError("the $(a.kind) at $(a.line) moves a tile of $(join(a.shape, " x ")) that a transfer of the host does not walk")
@@ -494,20 +528,24 @@ end
 function stream_parts!(parts::Vector{Pair{Int, Any}}, ctx::StreamContext, nodes, values::Dict{IndexVariable, Int})
     for node in nodes
         if node isa AccessNode
-            append!(parts, access_parts(ctx, mapping_of(ctx, node.access), values, Int[])::Vector)
+            append!(parts, access_parts(ctx, mapping_of(ctx, node.access), values)::Vector)
             continue
         end
+        trips, started = iterations(ctx, node.loop), 0
         chain = loop_chain(node)
         if chain !== nothing
             loops, access = chain
-            whole = access_parts(ctx, mapping_of(ctx, access), values, loops)
+            m, extents = mapping_of(ctx, access), Int[iterations(ctx, l) for l in loops]
+            at = merge(values, Dict{IndexVariable, Int}(LoopCounter(l) => 0 for l in loops if l != ROUND))
+            # The iterations before the one with a tile that is moved back.
+            even = something(findlast(n -> steps_evenly(ctx, m, at, loops, [n; extents[2:end]]), 1:trips), 0)
+            whole = even > 0 ? access_parts(ctx, m, values, loops, [even; extents[2:end]]) : nothing
             if whole !== nothing
                 append!(parts, whole)
-                continue
+                started = even
             end
         end
-        trips = node.loop == ROUND ? ctx.share.rounds : ctx.stage.plan.trips[node.loop]
-        for iteration in 0:(trips - 1)
+        for iteration in started:(trips - 1)
             inner = copy(values)
             if node.loop == ROUND
                 merge!(inner, share_point(ctx.stage.plan.reach, ctx.share, 1, iteration))
@@ -588,7 +626,7 @@ function ordered_parts!(transfers, context, stage::StageLaunch, nodes, values::D
         if node isa AccessNode
             slot = access_slot(kernel.accesses[node.access])
             ctx = context(slot)
-            parts = access_parts(ctx, mapping_of(ctx, node.access), values, Int[])::Vector
+            parts = access_parts(ctx, mapping_of(ctx, node.access), values)::Vector
             if !isempty(transfers) && first(last(transfers)) == slot && length(last(last(transfers))) + length(parts) <= ROUND_PARTS
                 append!(last(last(transfers)), parts)
             else
@@ -806,7 +844,13 @@ function launch_program(design::TileDesign, stages::Vector{StageLaunch}, lengths
             # the sequence waits for on its stream: a channel reports its
             # transfers in the order in which they were started.
             started = [t == 0 ? Transfer[column.head] : Transfer[] for column in active]
-            waiting = [Tuple{Transfer, Int}[] for _ in active]
+            # A round in the order of the kernel awaits what is left of the
+            # rounds before it first, for the same reason.
+            waiting = map(active, scripts) do column, script
+                script.ordered || return Tuple{Transfer, Int}[]
+                earlier = reduce(vcat, column.rounds; init = Transfer[])
+                Tuple{Transfer, Int}[(h.transfer, h.count) for h in descriptors.held if any(x -> x === h.transfer, earlier)]
+            end
             for (column, script, held) in zip(active, scripts, waiting)
                 t == 0 || continue
                 ready!(descriptors, (column.head,))

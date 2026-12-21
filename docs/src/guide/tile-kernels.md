@@ -214,6 +214,30 @@ one array name one mode.
 A grid with fewer than four points along its first axis is computed as one of
 four, in such padding.
 
+With `edge = :overlap` nothing is copied: the last tile ends with the array,
+and overlaps the one before it. It is a keyword of `nt.load`, `nt.store` and
+`nt.eachtile`, which cuTile.jl does not have:
+
+```julia
+t = nt.load(x, (i, j), (64, 16); edge = :overlap)
+nt.store(y, (i, j), f.(t); edge = :overlap)
+```
+
+- The elements that two tiles both have are computed and stored twice, in no
+  order that is defined. The kernel must compute the same value for them in
+  either tile, as a function of the elements does. A sum over tiles counts them twice.
+- Loads and stores with the same index along a dimension have the same `edge`
+  there. `edge = (:overlap, :pad)` gives one for every dimension.
+- A kernel cannot store such tiles into an array that it also loads from: a
+  tile could be loaded after its neighbor was stored.
+- A load without padding takes no `padding_mode`.
+- Some arrays are padded all the same: one that is shorter than a tile, one
+  whose last tile would not start at a whole 32-bit word of a column (1001
+  rows of `BFloat16` in tiles of 64), and one of at most four tiles along
+  `nt.bid(1)`, where the copy is small and a tile that is moved back takes more
+  transfers. So are the arrays whose tiles belong to theirs. The report of `@device_code_tiles` says for every load and store whether the
+  last tile overlaps or the array is padded, and why.
+
 ## Library kernels
 
 The layers of a network are tile kernels in IRON, written like the one above.
@@ -387,7 +411,7 @@ that is fixed before the launch starts.
 | what blocks share | nothing: every block reads the arrays | what a load does not take from `nt.bid(1)` is sent once to a column of cores |
 | indices | any value | sums of constant multiples of `nt.bid`s, loop counters and values known when the launch starts ([What a kernel may contain](@ref)); no `gather`, `scatter` or atomic operations |
 | loads | in any order | streams: a core is sent its tiles in the order of the loads, which decides the speed and what fits ([Loads that take turns](@ref)) |
-| keywords of `load` and `store` | `order`, `padding_mode`, `latency`, `allow_tma`, `check_bounds` | `padding_mode`, with cuTile.jl's members of [`nt.PaddingMode`](@ref): the host pads, so the loads that a launch makes of one array have one mode, and the default is zeros ([Arrays that do not divide into tiles](@ref)). Any other is an error that names the keywords |
+| keywords of `load` and `store` | `order`, `padding_mode`, `latency`, `allow_tma`, `check_bounds` | `edge`, which is not cuTile.jl's, and `padding_mode`, with cuTile.jl's members of [`nt.PaddingMode`](@ref): the host pads, so the loads that a launch makes of one array have one mode, and the default is zeros ([Arrays that do not divide into tiles](@ref)). Any other is an error that names the keywords |
 | a stored tile | converted to the element type of the array | converted too, which costs a core time where the types differ |
 | what `store` returns | the tile | the tile, as it is stored |
 | tiles | values without storage | values too: a function without `!` returns a new tile and changes none. A new tile is a buffer of the core, or the memory of an operand that the kernel does not use afterwards; a loaded tile is the memory the data arrived in |

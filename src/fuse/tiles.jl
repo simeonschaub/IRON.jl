@@ -196,6 +196,13 @@ end
 # A number of the launch is what it is for every row.
 @inline rows_tile(a::Float32, ::Val) = a
 
+# The `edge` of the tiles of rows of a stage that is computed over its columns.
+# The tiles overlap where the rows are not whole tiles, unless the function of
+# the stage has arguments that are arrays: a core holds those whole, and has
+# the vectors of them only that start at whole vectors.
+@inline rows_edge(::Tuple{}) = :overlap
+@inline rows_edge(arguments::Tuple) = first(arguments) isa TileArray ? :pad : rows_edge(Base.tail(arguments))
+
 # The function of the stage of the tile `acc` of sums, as a tile of `O`.
 @inline function staged(acc::Tile{S, Tuple{tm, tn}}, ::Type{O}, offset::Int, held::Tuple) where {S, tm, tn, O}
     out = Tile{O}(undef, tm, tn)
@@ -215,15 +222,19 @@ tile of `x` and the arguments, and is sent the weights `tm` rows at a time.
 and `O` the element type of `y`. Only the tiles of the arguments depend on
 `M`: without arguments that are arrays it is 0, and the kernel is one for
 results of any number of rows.
+
+Columns that are not whole tiles are computed in tiles that overlap, as the
+rows are without arguments that are arrays (see `rows_edge`): an element of the
+result is the same in every tile, and no array is copied to be padded.
 """
 function fused_columns!(y, W, x, tiles, ::Type{O}, arguments::Vararg{Any, Q}) where {O, Q}
     tm, tn, K, M = tiles
-    j = nt.bid(1)
-    xs = nt.load(x, (1, j), (K, tn))
+    j, rows = nt.bid(1), rows_edge(arguments)
+    xs = nt.load(x, (1, j), (K, tn); edge = (:pad, :overlap))
     held = map(a -> rows_tile(a, Val(M)), arguments)
     for i in 1:nt.num_tiles(W, 1, (tm, K))
-        acc = muladd(nt.load(W, (i, 1), (tm, K)), xs, zeros(Float32, tm, tn))
-        nt.store(y, (i, j), staged(acc, O, (i - 1) * tm, held))
+        acc = muladd(nt.load(W, (i, 1), (tm, K); edge = (rows, :pad)), xs, zeros(Float32, tm, tn))
+        nt.store(y, (i, j), staged(acc, O, (i - 1) * tm, held); edge = (rows, :overlap))
     end
     return nothing
 end
@@ -315,11 +326,12 @@ tiles of `Kp`, as the tiles of the other stages of a launch are (see
 """
 function fused_columns_parts!(y, W, x, parts::Int, tiles, ::Type{O}, arguments::Vararg{Any, Q}) where {O, Q}
     tm, tn, Kp, M, step = tiles
-    j = nt.bid(1)
+    j, rows = nt.bid(1), rows_edge(arguments)
     held = map(a -> rows_tile(a, Val(M)), arguments)
-    sums = add_terms(zeros(Float32, tm, tn * (M ÷ tm)), y, j, (tm, tn), ((Kp, step, parts),), (W, x), part_muladd)
+    sums = add_terms(zeros(Float32, tm, tn * (M ÷ tm)), y, j, (tm, tn), rows, ((Kp, step, parts),), (W, x), part_muladd)
     for i in 1:nt.num_tiles(y, 1, (tm, tn))
-        nt.store(y, (i, j), staged(nt.subtile(sums, (1, (i - 1) * tn + 1), (tm, tn)), O, (i - 1) * tm, held))
+        out = staged(nt.subtile(sums, (1, (i - 1) * tn + 1), (tm, tn)), O, (i - 1) * tm, held)
+        nt.store(y, (i, j), out; edge = (rows, :overlap))
     end
     return nothing
 end
@@ -327,14 +339,16 @@ end
 # The products of the terms `forms`, each `(Kp, step, parts)`, added to `sums`:
 # `rest` starts with the weights and the `x` of each. A term is added as the
 # parts of [`fused_columns_parts!`](@ref) are, all of it as one part where a
-# core holds a tile of its weights. `add` is `part_muladd` or
+# core holds a tile of its weights. `rows` is the `edge` of the tiles of rows
+# (the parts of the columns of weights are added up, so they are padded), and
+# `add` is `part_muladd` or
 # `part_muladd_compact`.
-@inline add_terms(sums::Tile, y, j::Int, shape::NTuple{2, Int}, ::Tuple{}, rest::Tuple, add::F) where {F} = sums
-@inline function add_terms(sums::Tile, y, j::Int, shape::NTuple{2, Int}, forms::Tuple, rest::Tuple, add::F) where {F}
+@inline add_terms(sums::Tile, y, j::Int, shape::NTuple{2, Int}, rows::Symbol, ::Tuple{}, rest::Tuple, add::F) where {F} = sums
+@inline function add_terms(sums::Tile, y, j::Int, shape::NTuple{2, Int}, rows::Symbol, forms::Tuple, rest::Tuple, add::F) where {F}
     tm, tn = shape
     Kp, step, parts = first(forms)
-    weights = nt.eachtile(rest[1], (tm, Kp); step = (tm, step))
-    columns = nt.eachtile(rest[2], (Kp, tn); step = (step, tn))
+    weights = nt.eachtile(rest[1], (tm, Kp); step = (tm, step), edge = (rows, :pad))
+    columns = nt.eachtile(rest[2], (Kp, tn); step = (step, tn), edge = (:pad, :overlap))
     if step == Kp
         # Parts that do not overlap are all added whole: one loop, and its code once.
         for p in 1:parts
@@ -355,7 +369,7 @@ end
             sums = add(nt.load(weights, (i, parts)), xs, sums, (i - 1) * tn, Val(Kp))
         end
     end
-    return add_terms(sums, y, j, shape, Base.tail(forms), Base.tail(Base.tail(rest)), add)
+    return add_terms(sums, y, j, shape, rows, Base.tail(forms), Base.tail(Base.tail(rest)), add)
 end
 
 # What follows the weights and the `x` of the terms `forms` in `rest`.
@@ -375,18 +389,22 @@ sums, each as [`fused_columns_parts!`](@ref) adds its parts. `tiles` is
 """
 function fused_sum_columns!(y, tiles, ::Type{O}, operands::Vararg{Any, Q}) where {O, Q}
     tm, tn, M, forms = tiles
-    j = nt.bid(1)
-    held = map(a -> rows_tile(a, Val(M)), after_terms(forms, operands))
-    sums = add_terms(zeros(Float32, tm, tn * (M ÷ tm)), y, j, (tm, tn), forms, operands, part_muladd_compact)
+    j, arguments = nt.bid(1), after_terms(forms, operands)
+    rows = rows_edge(arguments)
+    held = map(a -> rows_tile(a, Val(M)), arguments)
+    sums = add_terms(zeros(Float32, tm, tn * (M ÷ tm)), y, j, (tm, tn), rows, forms, operands, part_muladd_compact)
     for i in 1:nt.num_tiles(y, 1, (tm, tn))
-        nt.store(y, (i, j), staged(nt.subtile(sums, (1, (i - 1) * tn + 1), (tm, tn)), O, (i - 1) * tm, held))
+        out = staged(nt.subtile(sums, (1, (i - 1) * tn + 1), (tm, tn)), O, (i - 1) * tm, held)
+        nt.store(y, (i, j), out; edge = (rows, :overlap))
     end
     return nothing
 end
 
-# The tile of an argument of the function of a stage for band `i` of `rows` rows.
-@inline band_tile(a::TileArray{T, 1}, i::Int, ::Val{rows}) where {T, rows} = nt.load(a, (i,), (rows,))
-@inline band_tile(a::TileArray{T, 2}, i::Int, ::Val{rows}) where {T, rows} = reshape(nt.load(a, (i, 1), (rows, 1)), rows)
+# The tile of an argument of the function of a stage for band `i` of `rows`
+# rows, of which the last overlaps the one before it.
+@inline band_tile(a::TileArray{T, 1}, i::Int, ::Val{rows}) where {T, rows} = nt.load(a, (i,), (rows,); edge = :overlap)
+@inline band_tile(a::TileArray{T, 2}, i::Int, ::Val{rows}) where {T, rows} =
+    reshape(nt.load(a, (i, 1), (rows, 1); edge = (:overlap, :pad)), rows)
 @inline band_tile(a::Float32, ::Int, ::Val) = a
 
 """
@@ -403,16 +421,19 @@ the result.
 A kernel is one for any number of columns: `groups` is a number of the
 launch. The stage for few columns, with one tile for each core, and the one
 of a shared design, whose launches differ in their columns.
+
+The bands, and the tiles of columns, overlap where the rows and columns of the
+result are not whole tiles.
 """
 function fused_bands!(y, W, x, groups::Int, tiles, ::Type{O}, arguments::Vararg{Any, Q}) where {O, Q}
     tm, tn, K, M = tiles
     j, i = nt.bid(1), nt.bid(2)
     held = map(a -> band_tile(a, i, Val(tm)), arguments)
-    w = nt.load(W, (i, 1), (tm, K))
+    w = nt.load(W, (i, 1), (tm, K); edge = (:overlap, :pad))
     for g in 1:groups
         c = CORE_ROWS * (g - 1) + j
-        acc = muladd(w, nt.load(x, (1, c), (K, tn)), zeros(Float32, tm, tn))
-        nt.store(y, (i, c), staged(acc, O, 0, held))
+        acc = muladd(w, nt.load(x, (1, c), (K, tn); edge = (:pad, :overlap)), zeros(Float32, tm, tn))
+        nt.store(y, (i, c), staged(acc, O, 0, held); edge = :overlap)
     end
     return nothing
 end
@@ -429,14 +450,14 @@ function fused_bands_parts!(y, W, x, parts::Int, tiles, ::Type{O}, arguments::Va
     tm, tn, Kp, M, step = tiles
     j, i = nt.bid(1), nt.bid(2)
     held = map(a -> band_tile(a, i, Val(tm)), arguments)
-    weights = nt.eachtile(W, (tm, Kp); step = (tm, step))
-    columns = nt.eachtile(x, (Kp, tn); step = (step, tn))
+    weights = nt.eachtile(W, (tm, Kp); step = (tm, step), edge = (:overlap, :pad))
+    columns = nt.eachtile(x, (Kp, tn); step = (step, tn), edge = (:pad, :overlap))
     sums = zeros(Float32, tm, tn)
     for p in 1:(parts - 1)
         sums = part_muladd(nt.load(weights, (i, p)), nt.load(columns, (p, j)), sums, 0, Val(step))
     end
     sums = part_muladd(nt.load(weights, (i, parts)), nt.load(columns, (parts, j)), sums, 0, Val(Kp))
-    nt.store(y, (i, j), staged(sums, O, 0, held))
+    nt.store(y, (i, j), staged(sums, O, 0, held); edge = :overlap)
     return nothing
 end
 
@@ -455,19 +476,20 @@ pooling, as a tile kernel: a grid point is the `G` images of `kernel`, a
 [`ConvKernel`](@ref) whose function is that of the stage. `x` and `y` are the
 arrays of `W x H x C x N` of the images and the results, and `w` the weights
 with the arguments of the function as [`pack_conv_weights!`](@ref) writes them.
+The last images of a batch that is not whole tiles are in two tiles.
 """
 function fused_conv!(y, w, x, kernel)
     image, result, columns, G = conv_tile_dims(kernel)
     O = kernel_output(kernel)
     j = nt.bid(1)
-    images = nt.load(x, (1, 1, 1, j), (image..., G))
+    images = nt.load(x, (1, 1, 1, j), (image..., G); edge = (:pad, :pad, :pad, :overlap))
     weights = nt.load(w, (1, 1), (16, columns))
     results = Tile{O}(undef, result..., G)
     conv_images!(
         reshape(images, prod(image) * G), weights, reshape(results, prod(result) * G),
         Tile{O}(undef, 16), Tile{BFloat16}(undef, 16, prod(image)), kernel,
     )
-    nt.store(y, (1, 1, 1, j), results)
+    nt.store(y, (1, 1, 1, j), results; edge = (:pad, :pad, :pad, :overlap))
     return nothing
 end
 
@@ -1012,10 +1034,11 @@ end
 
 # The stage `stage` of `ir` that is a convolution, whose `info` is given, as a
 # call of a tile kernel: see `fused_stages`. A core takes as many images at a
-# time as it has room for, of the numbers that the batch is padded least for.
+# time as it has room for, of the numbers that compute the fewest images
+# besides those of the batch.
 function fused_convolution(ir::RegionIR.IR, stage::RegionIR.Op, info::StageInfo, limit::Int)
     N, C = info.size[1][4], info.size[2][4]
-    # The images of the batch as a launch pads it: whole tiles, and four grid points.
+    # The images that a launch computes: whole tiles, and four grid points.
     batch(G) = max(cld(N, G), 4) * G
     for G in sort!(collect(CONV_IMAGES); by = G -> (batch(G), -G))
         packed = conv_kernel(info, G)
@@ -1379,6 +1402,10 @@ function arrays_share(infos::Vector{StageInfo}, calls::Vector{Vector{FusedStage}
             q > 0 && push!(get!(() -> Set{Int}(), on_buffer, b), q)
         end
         foreach(call -> union!(padded, Int[array(role) for role in call.padded]), stage)
+        # Tiles that overlap are not stored into a buffer that they are computed from.
+        if any(call -> any(m -> m.access.kind === :store && has_overlap(m), call.plan.mappings), stage)
+            s.buffers[3] in (s.buffers[1:2]..., s.argument_buffers..., s.more_buffers...) && return false
+        end
         # What the host packs before the launch is none of what the launch stores.
         if any(call -> call.packed !== nothing, stage)
             packed = Int[b for (q, b) in zip((s.arrays[2], s.arguments...), (s.buffers[2], s.argument_buffers...)) if q > 0]

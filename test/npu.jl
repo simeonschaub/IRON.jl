@@ -1075,10 +1075,10 @@ if npu_present()
             dense(W, x, b) = @fuse BFloat16.(relu.(W * x .+ b))
             # Tiles of many columns for each core; few columns dealt to the
             # cores of a column and the weights in bands, whole or in parts;
-            # rows and columns that are padded; weights in parts.
+            # rows and columns that are not whole tiles; weights in parts.
             for (M, K, N, template) in [
                     (512, 128, 1024, IRON.fused_columns!), (512, 128, 1, IRON.fused_bands!), (512, 128, 64, IRON.fused_bands_parts!),
-                    (100, 100, 100, IRON.fused_bands_parts!), (64, 787, 40, IRON.fused_columns_parts!),
+                    (100, 100, 100, IRON.fused_bands_parts!), (1000, 64, 64, IRON.fused_bands!), (64, 787, 40, IRON.fused_columns_parts!),
                 ]
                 old, new, launches = both(dense, noise(M, K), noise(K, N), noise(M))
                 @test old == new && launches == [[template]]
@@ -1114,14 +1114,21 @@ if npu_present()
             @test old == new && launches == [[IRON.fused_sum_columns!]]
             old, new, launches = both(attention, noise(128, 128), noise(128, 256), noise(128, 128), noise(128, 256))
             @test old == new && launches == [[IRON.fused_sum_columns!]]
-            # An array that does not hold whole tiles is run as a stand-in
-            # that does. What the product stores for the pass to load is not
-            # copied to its stand-in before the launch.
+            # The tiles of the product overlap where its rows are not whole
+            # tiles, and those of a pass in place, which holds whole columns,
+            # do not: the array of the result alone is run as a stand-in that
+            # holds whole tiles. What the product stores for the pass to load
+            # is not copied to it before the launch.
             W, x, b = map(NPUArray, (noise(200, 128), noise(128, 64), noise(200)))
             quiet(() -> on_tile_kernels(() -> soft(W, x, b)))
             launch = only(l.plan[] for l in Iterators.flatten(values(IRON.SCHEDULES))).launch
             stand_ins = findall(!isnothing, launch.padded)
-            @test launch.stores[stand_ins] == [false, true, false] && launch.loads[stand_ins] == [true, false, true]
+            @test launch.stores[stand_ins] == [true] && launch.loads[stand_ins] == [false]
+            IRON.empty_plans!()
+            # Without a pass no array is copied.
+            quiet(() -> on_tile_kernels(() -> dense(W, x, b)))
+            launch = only(l.plan[] for l in Iterators.flatten(values(IRON.SCHEDULES))).launch
+            @test all(isnothing, launch.padded)
             IRON.empty_plans!()
             # The layers of a network in one launch.
             mlp(x, W1, b1, W2, b2, W3, b3) = @fuse begin

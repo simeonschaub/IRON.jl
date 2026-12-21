@@ -68,8 +68,9 @@ module PaddingMode
 end
 
 # `nt.eachtile`'s result: tiles of `Shape` whose origins are `Step` elements
-# apart, loaded with the padding mode `Padding`.
-struct TiledView{A, Shape, Step, Padding}
+# apart, loaded with the padding mode `Padding`, with an `Edge` for every
+# dimension, `:pad` or `:overlap`.
+struct TiledView{A, Shape, Step, Padding, Edge}
     parent::A
 end
 
@@ -79,9 +80,9 @@ end
 @intrinsic block_count(axis::Int)::Int
 @intrinsic array_size(a::TileArray, axis::Int)::Int
 @intrinsic load_tile(
-    a::TileArray{T}, ::Val{Shape}, ::Val{Step}, ::Val{Padding}, index::Int...,
-)::Tile{T, Tuple{Shape...}} where {T, Shape, Step, Padding}
-@intrinsic store_tile(a::TileArray, tile::Tile, ::Val{Step}, index::Int...)::Nothing where {Step}
+    a::TileArray{T}, ::Val{Shape}, ::Val{Step}, ::Val{Padding}, ::Val{Edge}, index::Int...,
+)::Tile{T, Tuple{Shape...}} where {T, Shape, Step, Padding, Edge}
+@intrinsic store_tile(a::TileArray, tile::Tile, ::Val{Step}, ::Val{Edge}, index::Int...)::Nothing where {Step, Edge}
 @intrinsic new_tile(::Type{R})::R where {R <: Tile}
 
 """
@@ -151,8 +152,9 @@ The tiles of `shape` along `axis` of `A`: `cld(size(A, axis), shape[axis])`.
 # of which means anything on the NPU.
 @inline check_keywords(::@NamedTuple{}) = nothing
 @inline check_keywords(::NamedTuple) = kernel_problem(
-    "`nt.load` and `nt.store` take `index`, `shape`, `tile` and `padding_mode` of cuTile.jl's keywords and no \
-    other: there are no hints for a transfer"
+    "`nt.load` and `nt.store` take `index`, `shape`, `tile` and `padding_mode` of cuTile.jl's keywords, `edge`, \
+    and no other: there are no hints for a transfer. The tiles of `nt.eachtile` have the `padding_mode` and the \
+    `edge` it is given"
 )
 
 @inline padding(mode::PaddingMode.T) = mode
@@ -160,9 +162,26 @@ The tiles of `shape` along `axis` of `A`: `cld(size(A, axis), shape[axis])`.
     "`padding_mode` is a member of `nt.PaddingMode`, such as `nt.PaddingMode.Zero`"
 )
 
+# The keyword `edge` for an array of `N` dimensions, as one of each of them.
+@inline edges(edge::Symbol, n::Val) = checked_edges(ntuple(_ -> edge, n))
+@inline edges(edge::NTuple{N, Symbol}, ::Val{N}) where {N} = checked_edges(edge)
+@inline edges(edge, ::Val) = edge_problem()
+@inline checked_edges(edge::Tuple) = (check_edge(edge...); edge)
+@inline check_edge() = nothing
+@inline check_edge(e::Symbol, more...) = (e === :pad || e === :overlap) ? check_edge(more...) : edge_problem()
+@inline has_padding() = false
+@inline has_padding(e::Symbol, more...) = e === :pad || has_padding(more...)
+@inline edge_problem() = kernel_problem("`edge` is `:pad` or `:overlap`, or a tuple of one of them for every dimension of the array")
+
+# A mode is for what is padded, so it is an error where nothing is.
+@inline padding(mode::PaddingMode.T, edge::Tuple) =
+    (mode === PaddingMode.Zero || has_padding(edge...)) ? mode : kernel_problem(
+        "a load with `edge = :overlap` has no padding, so it takes no `padding_mode`: its last tile ends with the array"
+    )
+
 """
-    nt.load(A, index, shape; padding_mode = nt.PaddingMode.Zero) -> Tile
-    nt.load(nt.eachtile(A, shape; step, padding_mode), index) -> Tile
+    nt.load(A, index, shape; padding_mode = nt.PaddingMode.Zero, edge = :pad) -> Tile
+    nt.load(nt.eachtile(A, shape; step, padding_mode, edge), index) -> Tile
     nt.load(A; index, shape) -> Tile
 
 The tile of `shape` at tile index `index` of `A`: the elements
@@ -174,24 +193,54 @@ loops around the load, and of numbers that are known when the launch starts.
 The tile is the core's until the kernel returns. `index` and `shape` can be
 keywords, as in cuTile.jl. `padding_mode`, a member of [`nt.PaddingMode`](@ref),
 is what a tile holds past the end of `A`.
+
+`edge` says where the last tile along a dimension of `A` is that `shape` does
+not divide, and is `:pad`, `:overlap`, or a tuple of one for every dimension:
+
+- with `:pad` it starts where the one before it ends, and is padded past the
+  end of `A`: the host copies `A` to an array that holds whole tiles;
+- with `:overlap` it ends with `A`, and overlaps the one before it. Nothing is
+  copied.
+
+The loads and stores of a kernel that have the same index along a dimension
+move tiles that belong together, so they have the same `edge` there, and their
+arrays the same size; anything else is an error. Do not add up what is loaded
+in tiles that overlap: the elements in two of them would count twice.
+
+An array that does not hold whole tiles is padded although `edge` is `:overlap`
+
+- if it is shorter than a tile;
+- if its last tile would not start at a whole 32-bit word of a column, as with
+  1001 rows of `BFloat16` in tiles of 64;
+- if the index depends on `nt.bid(1)` and the array has at most four tiles
+  along the dimension, one for each core of a column, or if there are points
+  past its last tile, as on a grid of fewer than four: moving a tile back
+  would then take more transfers than the small copy takes time;
+- if its tiles belong to those of an array that is padded.
+
+The report of `@device_code_tiles` says for
+every load and store whether its last tile overlaps or its array is padded, and why.
 """
 @inline function load(
-        a::TileArray{T, N}, index, shape::NTuple{N, Integer}; padding_mode = PaddingMode.Zero, unsupported...,
+        a::TileArray{T, N}, index, shape::NTuple{N, Integer};
+        padding_mode = PaddingMode.Zero, edge = :pad, unsupported...,
     ) where {T, N}
     check_keywords(values(unsupported))
-    dims = map(Int, shape)
-    return load_tile(a, Val(dims), Val(dims), Val(padding(padding_mode)), tile_index(index)...)
+    dims, mode, ends = map(Int, shape), padding(padding_mode), edges(edge, Val(N))
+    return load_tile(a, Val(dims), Val(dims), Val(padding(mode, ends)), Val(ends), tile_index(index)...)
 end
-@inline function load(v::TiledView{A, Shape, Step, Padding}, index; unsupported...) where {A, Shape, Step, Padding}
+@inline function load(
+        v::TiledView{A, Shape, Step, Padding, Edge}, index; unsupported...,
+    ) where {A, Shape, Step, Padding, Edge}
     check_keywords(values(unsupported))
-    return load_tile(v.parent, Val(Shape), Val(Step), Val(Padding), tile_index(index)...)
+    return load_tile(v.parent, Val(Shape), Val(Step), Val(Padding), Val(Edge), tile_index(index)...)
 end
 @inline load(a::TileArray; index, shape, unsupported...) = load(a, index, shape; unsupported...)
 @inline load(v::TiledView; index, unsupported...) = load(v, index; unsupported...)
 
 """
-    nt.store(A, index, tile) -> tile
-    nt.store(nt.eachtile(A, shape; step), index, tile) -> tile
+    nt.store(A, index, tile; edge = :pad) -> tile
+    nt.store(nt.eachtile(A, shape; step, edge), index, tile) -> tile
     nt.store(A; index, tile) -> tile
 
 Store `tile` at tile index `index` of `A`, as [`nt.load`](@ref) reads one, and
@@ -200,35 +249,51 @@ axis of the grid that has more than one point, so that no two cores write the
 same elements. A tile of another element type than that of `A` is converted to
 it, as `convert(nt.Tile{eltype(A)}, tile)` does. `index` and `tile` can be
 keywords, as in cuTile.jl.
+
+`edge` is that of [`nt.load`](@ref), and `A` is padded in spite of `:overlap`
+where it says so. With `edge = :overlap` the elements that
+the last two tiles both have are stored twice, in no order that is defined, so
+a kernel must compute the same value for an element in either tile: one that
+depends on the elements it is computed from, not on where in the tile it is. A
+kernel cannot store tiles that overlap into an array that it also loads from,
+since a tile could then be loaded after its neighbor was stored; a launch of
+one is an error.
 """
-@inline function store(a::TileArray{T}, index, tile::Tile; unsupported...) where {T}
+@inline function store(a::TileArray{T, N}, index, tile::Tile; edge = :pad, unsupported...) where {T, N}
     check_keywords(values(unsupported))
     stored = convert(Tile{T}, tile)
-    store_tile(a, stored, Val(size(typeof(stored))), tile_index(index)...)
+    store_tile(a, stored, Val(size(typeof(stored))), Val(edges(edge, Val(N))), tile_index(index)...)
     return stored
 end
-@inline function store(v::TiledView{A, Shape, Step}, index, tile::Tile; unsupported...) where {A, Shape, Step}
+@inline function store(
+        v::TiledView{A, Shape, Step, Padding, Edge}, index, tile::Tile; unsupported...,
+    ) where {A, Shape, Step, Padding, Edge}
     check_keywords(values(unsupported))
     stored = convert(Tile{eltype(A)}, tile)
-    store_tile(v.parent, stored, Val(Step), tile_index(index)...)
+    store_tile(v.parent, stored, Val(Step), Val(Edge), tile_index(index)...)
     return stored
 end
 @inline store(a::TileArray; index, tile, unsupported...) = store(a, index, tile; unsupported...)
 @inline store(v::TiledView; index, tile, unsupported...) = store(v, index, tile; unsupported...)
 
 """
-    nt.eachtile(A, shape; step = shape, padding_mode = nt.PaddingMode.Zero)
+    nt.eachtile(A, shape; step = shape, padding_mode = nt.PaddingMode.Zero, edge = :pad)
 
 `A` as tiles of `shape` whose origins are `step` elements apart, for
 [`nt.load`](@ref) and [`nt.store`](@ref). With a `step` smaller than `shape`
 neighboring tiles overlap, and with a `step` of 1 along a dimension a tile can
 be placed at any element of it. `padding_mode`, a member of
 [`nt.PaddingMode`](@ref), is what a tile that is loaded holds past the end of
-`A`. The name and the keywords are cuTile.jl's.
+`A`, and `edge` says whether a tile reaches past it at all (see
+[`nt.load`](@ref)). The name and the keywords but `edge` are cuTile.jl's.
 """
-@inline eachtile(
-    a::TileArray{T, N}, shape::NTuple{N, Integer}; step::NTuple{N, Integer} = shape, padding_mode = PaddingMode.Zero,
-) where {T, N} = TiledView{typeof(a), map(Int, shape), map(Int, step), padding(padding_mode)}(a)
+@inline function eachtile(
+        a::TileArray{T, N}, shape::NTuple{N, Integer};
+        step::NTuple{N, Integer} = shape, padding_mode = PaddingMode.Zero, edge = :pad,
+    ) where {T, N}
+    mode, ends = padding(padding_mode), edges(edge, Val(N))
+    return TiledView{typeof(a), map(Int, shape), map(Int, step), padding(mode, ends), ends}(a)
+end
 
 # --- tiles as values --------------------------------------------------------------------
 

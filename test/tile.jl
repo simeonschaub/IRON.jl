@@ -139,6 +139,32 @@ module TileKernels
         return nothing
     end
 
+    # Tiles of rows and columns of which the last end with their arrays.
+    function overlapped!(y, x, tiles)
+        M, tn = tiles
+        j = nt.bid(1)
+        for i in 1:nt.num_tiles(x, 1, tiles)
+            nt.store(y, (i, j), Float32.(nt.load(x, (i, j), tiles; edge = :overlap)) .+ 1.0f0; edge = :overlap)
+        end
+        return nothing
+    end
+
+    function overlapped_in_place!(y, tiles)
+        at = (1, nt.bid(1))
+        nt.store(y, at, nt.load(y, at, tiles; edge = :overlap) .+ 1.0f0; edge = :overlap)
+        return nothing
+    end
+
+    static(::Val{X}) where {X} = X
+
+    # The tiles of `x` are padded along its rows or its columns only.
+    function edged!(y, x, edge, padding_mode, tiles)
+        at = (1, nt.bid(1))
+        x = nt.eachtile(x, tiles; edge = static(edge), padding_mode)
+        nt.store(y, at, nt.load(x, at); edge = :overlap)
+        return nothing
+    end
+
     # Numbers take the element type of a tile: the result is of `BFloat16`
     # here, and is stored as it is.
     function ruled_numbers!(y, x, tiles)
@@ -377,6 +403,36 @@ end
         padded = IRON.plan_launch(kernel; sizes = [(100, 200), (100, 128), (128, 200), (100,)], grid = (13,))
         @test [m.padded for m in padded.mappings] == [(128, 208), (128, 128), (128,), (128, 208)]
 
+        # Tiles that overlap: the last ends with its array.
+        C = typeof(nt.Constant((64, 16)))
+        kernel = IRON.tile_kernel(TileKernels.overlapped!, Tuple{nt.TileArray{Float32, 2}, A(2), C})
+        plan = IRON.plan_launch(kernel; sizes = [(200, 70), (200, 70)], grid = (5,))
+        for m in plan.mappings
+            origin(j, i) = IRON.tile_origin(m, Dict(IRON.GridAxis(1) => j, IRON.LoopCounter(1) => i - 1))
+            @test m.padded == (200, 70) && m.last == [136, 54] && IRON.has_overlap(m)
+            @test origin(4, 3) == 48 * 200 + 128 && origin(5, 3) == 54 * 200 + 128 && origin(5, 4) == 54 * 200 + 136
+        end
+        # A tile longer than its array, and one that would start within a
+        # 32-bit word, are padded, and so are those that belong to them.
+        padded(dims, grid) = [m.padded for m in IRON.plan_launch(kernel; sizes = [dims, dims], grid).mappings]
+        @test padded((40, 64), (4,)) == [(64, 64), (64, 64)]
+        @test padded((201, 64), (4,)) == [(256, 64), (256, 64)]
+        # The report says which of the two a launch got, and why.
+        told(dims, m) = sprint(IRON.describe_mapping, IRON.plan_launch(kernel; sizes = [dims, dims], grid = (cld(dims[2], 16),)).mappings[m], "x")
+        @test occursin("the last tile along dimension 1 overlaps the one before it, from element 137 on", told((200, 64), 1))
+        @test occursin("padded along dimension 1 in spite of `edge = :overlap`: the array is shorter", told((40, 64), 1))
+        @test occursin("would start at element 138, which is not at a whole 32-bit word", told((201, 64), 1))
+        @test occursin("a tile that belongs to it is", told((201, 64), 2))
+        @test occursin("along dimension 2 in spite of `edge = :overlap`: the array is one round of tiles, or less", told((64, 60), 1))
+        @test !occursin("overlap", told((128, 64), 1)) && !occursin("padded", told((128, 64), 1))
+        whole = IRON.plan_launch(kernel; sizes = [(128, 64), (128, 64)], grid = (4,))
+        @test !any(IRON.has_overlap, whole.mappings)
+        # So are one round of tiles, which a tile moved back would make more
+        # transfers of, and points past the last tile.
+        @test padded((200, 40), (4,)) == [(200, 64), (200, 64)] && padded((200, 16), (4,)) == [(200, 64), (200, 64)]
+        @test padded((200, 70), (8,)) == [(200, 128), (200, 128)] && padded((200, 70), (5,)) == [(200, 70), (200, 70)]
+        @test occursin("along dimensions of 136 and 200 elements", kernel_error(() -> IRON.plan_launch(kernel; sizes = [(200, 64), (136, 64)], grid = (4,))))
+
         # An integer argument is an offset that a launch knows.
         kernel = IRON.tile_kernel(TileKernels.doubled!, Tuple{A(2), A(2), Int, typeof(nt.Constant((64, 16)))})
         plan = IRON.plan_launch(kernel; sizes = [(64, 64), (64, 128)], grid = (4,), integers = (40,))
@@ -399,7 +455,7 @@ end
         # tiles are padded to them, no smaller than the smallest tile, and one
         # for a tile of another element type.
         stored(T, shape, loops) = IRON.TileAccess(
-            1, :store, 1, T, shape, shape, :Undetermined, IRON.Affine[], fill(1, loops), first(kernel.accesses).op, "",
+            1, :store, 1, T, shape, shape, :Undetermined, fill(:pad, length(shape)), IRON.Affine[], fill(1, loops), first(kernel.accesses).op, "",
         )
         object(stores...) = IRON.out_object_bytes(IRON.TileAccess[stores...], BFloat16)
         @test object(stored(BFloat16, [128, 4], 1)) == 1024
@@ -455,6 +511,32 @@ end
         @test_throws "outside the buffer" IRON.within_buffers([1 => padded], lengths)
         @test_throws "outside the buffer" IRON.within_buffers([2 => IRON.AccessPattern(0, [(17, 1)])], lengths)
         @test_throws "outside the buffer" IRON.within_buffers([2 => IRON.AccessPattern(-1, [(2, 1)])], lengths)
+
+        # The parts of a transfer move the tiles of every core in turn, and as
+        # one part up to a tile that is moved back to end with its array.
+        kernel = IRON.tile_kernel(TileKernels.overlapped!, Tuple{nt.TileArray{Float32, 2}, A(2), typeof(nt.Constant((64, 16)))})
+        design = IRON.kernels_design([kernel])
+        for dims in [(256, 128), (200, 128), (200, 70), (256, 10 * 16 + 2), (72, 40)]
+            grid = (cld(dims[2], 16),)
+            plan = IRON.plan_launch(kernel; sizes = [dims, dims], grid, reach = IRON.grid_reach(grid))
+            held = [m.padded for m in plan.mappings]
+            stage = IRON.StageLaunch(1, plan, Dict(1 => 1, 2 => 2), Dict(1 => 0, 2 => 0))
+            lengths = [prod(only(unique(held))), prod(only(unique(held))), 0]
+            for share in IRON.launch_shares(plan.reach), (slot, m) in ((IRON.OWN_STREAM, 1), (IRON.OUT_STREAM, 2))
+                mapping = plan.mappings[m]
+                parts = IRON.stream_parts(IRON.StreamContext(design, stage, slot, share, lengths, 0))
+                IRON.within_buffers(parts, lengths)
+                moved = reduce(vcat, [vec([p.offset + sum((i .- 1) .* reverse(last.(p.dims))) for i in Iterators.product(map(n -> 1:n, reverse(first.(p.dims)))...)]) for (_, p) in parts])
+                X = design.streams.chunks[slot] * sizeof(design.streams.eltypes[slot]) ÷ sizeof(mapping.access.eltype)
+                wanted = Int[]
+                for t in 0:(share.rounds - 1), i in 0:(plan.trips[1] - 1), q in 0:(64 * 16 ÷ X - 1), r in 1:4
+                    values = merge(IRON.share_point(plan.reach, share, r, t), Dict(IRON.LoopCounter(1) => i))
+                    tile = vec([IRON.tile_origin(mapping, values) + a + mapping.padded[1] * b for a in 0:63, b in 0:15])
+                    append!(wanted, tile[(q * X + 1):((q + 1) * X)])
+                end
+                @test moved == wanted
+            end
+        end
     end
 
     @testset "kernels that are rejected" begin
@@ -489,6 +571,18 @@ end
         message(f) = kernel_error(() -> IRON.tile_kernel(f, T))
         @test occursin("`nt.load` and `nt.store` take `index`, `shape`, `tile` and `padding_mode`", message(TileKernels.hinted_load!))
         @test occursin("`padding_mode` is a member of `nt.PaddingMode`", message(TileKernels.padded_load!))
+        # `edge` is one of two, takes no padding mode where nothing is
+        # padded, and is the same for tiles that belong together.
+        edged(edge, mode = nt.PaddingMode.Zero) = IRON.tile_kernel(
+            TileKernels.edged!, Tuple{A(2), A(2), Val{edge}, typeof(nt.Constant(mode)), typeof(nt.Constant((64, 16)))},
+        )
+        @test [a.edge for a in edged(:overlap).accesses] == [[:overlap, :overlap], [:overlap, :overlap]]
+        @test first(edged((:pad, :overlap), nt.PaddingMode.NegInf).accesses).edge == [:pad, :overlap]
+        @test occursin("takes no `padding_mode`", kernel_error(() -> edged(:overlap, nt.PaddingMode.NegInf)))
+        @test occursin("`edge` is `:pad` or `:overlap`", kernel_error(() -> edged(:clamp)))
+        @test occursin("`edge` is `:pad` or `:overlap`", kernel_error(() -> edged((:pad,))))
+        disagree = kernel_error(() -> edged((:overlap, :pad)))
+        @test occursin("`edge = :pad` along dimension 2", disagree) && occursin("for the same index nt.bid(1)", disagree)
         @test occursin("`log` has no method for a tile of Float32", message(TileKernels.log_of_tile!))
         I2 = nt.TileArray{Int32, 2}
         nan = typeof(nt.Constant(nt.PaddingMode.Nan))
@@ -938,6 +1032,24 @@ if npu_present()
             end
             message = kernel_error(() -> quiet(() -> @npu grid = (3,) TileKernels.padded_two_ways!(y, x, nt.Constant((64, 16)))))
             @test occursin("have the padding modes `Nan` and `PosInf`", message)
+        end
+
+        @testset "tiles that end with their array" begin
+            C = nt.Constant((64, 16))
+            for dims in [(64, 40), (200, 70), (72, 162), (201, 30), (40, 100)]
+                X = ints(dims...)
+                y, x = NPUArray{Float32}(undef, dims...), NPUArray(X)
+                quiet(() -> @npu grid = (cld(dims[2], 16),) TileKernels.overlapped!(y, x, C))
+                @test Array(y) == Float32.(X) .+ 1
+            end
+            # A store must not change what a neighbor is still to load. A grid that
+            # is not whole rounds has points past the tiles, which are padded then.
+            y = NPUArray(ones(Float32, 64, 72))
+            quiet(() -> @npu grid = (5,) TileKernels.overlapped_in_place!(y, C))
+            @test all(==(2), Array(y))
+            y = NPUArray(ones(Float32, 64, 120))
+            message = kernel_error(() -> quiet(() -> @npu grid = (8,) TileKernels.overlapped_in_place!(y, C)))
+            @test occursin("is of the same array", message)
         end
 
         @testset "kernels in place" begin
