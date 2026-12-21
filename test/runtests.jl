@@ -407,10 +407,10 @@ function copies_until_zero(a::Buf, b::Buf)
 end
 
 # A one-core design running `kernel` on two input tiles and one output tile.
-function kernel_program(kernel, A, B, C)
+function kernel_program(kernel, A, B, C; stack_size::Int = 1024)
     fa, fb, fc = ObjectFifo{A}("a"), ObjectFifo{B}("b"), ObjectFifo{C}("c")
     rt = Runtime()
-    start!(rt, Worker(kernel, [consumer(fa), consumer(fb), producer(fc)]))
+    start!(rt, Worker(kernel, [consumer(fa), consumer(fb), producer(fc)]; stack_size))
     fill!(rt, producer(fa), 1)
     fill!(rt, producer(fb), 2)
     drain!(rt, consumer(fc), 3)
@@ -1679,6 +1679,7 @@ end
         # crashes rather than reporting it. The scalar FP8 kernels below do run.
     end
 
+    include("elementwise.jl")
     include("loops.jl")
 
     @testset "undefined variables" begin

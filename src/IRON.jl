@@ -63,7 +63,7 @@ which `using NNlib` loads.
 module IRON
 
 using MLIR: IR, API
-using MLIR.Dialects: arith, scf, memref, vector
+using MLIR.Dialects: arith, math, scf, memref, vector
 import RegionIR
 using RegionIR: @k_str
 using Adapt: Adapt, adapt

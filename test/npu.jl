@@ -8,15 +8,23 @@ npu_present() = get(ENV, "IRON_TEST_NPU", "1") != "0" && isdir("/dev/accel") &&
 
 # What one core running `kernel` on the tiles `a` and `b` leaves in its output
 # tile, of type `C`.
-function run_on_npu(kernel, a::Array, b::Array, ::Type{C}) where {C <: Tile}
+function run_on_npu(kernel, a::Array, b::Array, ::Type{C}; stack_size::Int = 1024) where {C <: Tile}
     A, B = Tile{eltype(a), Tuple{size(a)...}}, Tile{eltype(b), Tuple{size(b)...}}
     compiled = redirect_stdio(; stdout = devnull, stderr = devnull) do
-        IRON.compile(kernel_program(kernel, A, B, C))
+        IRON.compile(kernel_program(kernel, A, B, C; stack_size))
     end
     c = NPUArray{eltype(C)}(undef, C)
     IRON.run!(compiled, NPUArray(a), NPUArray(b), c)
     IRON.close_design!(compiled)
     return Array(c)
+end
+
+# What a core gives for each function of `fs`, which capture nothing, of the
+# elements of `a` and `b`, as elements of type `O`.
+function on_core(fs::Tuple, a::Vector, b::Vector, ::Type{O} = eltype(a)) where {O}
+    n = length(a)
+    out = run_on_npu(OnElements{Tuple{map(typeof, fs)...}}(), a, b, Tile{O, Tuple{length(fs) * n}}; stack_size = 4096)
+    return [out[((j - 1) * n + 1):(j * n)] for j in eachindex(fs)]
 end
 
 function narrows_one!(a::Tile{Int32, Tuple{64}}, b::Tile{Int32, Tuple{64}}, o::Tile{Int8, Tuple{64}})
@@ -35,8 +43,8 @@ function sums_of_ranges!(a, b, o)
         t += b[i]
     end
     k, x = Int32(0), a[3]
-    while x < Int32(1000)
-        x = Int32(3) * x + Int32(1)
+    while x != Int32(1)
+        x = x % Int32(2) == Int32(0) ? x >> 1 : Int32(3) * x + Int32(1)
         k += Int32(1)
     end
     o[1], o[2], o[3] = s, t, k
@@ -100,6 +108,26 @@ if npu_present()
                 c = run_on_npu(shifts_right!, a, b, Tile{T, Tuple{N}})
                 @test c == @. xor(a >> 3, b >> 1)
             end
+        end
+
+        @testset "functions of single numbers" begin
+            x, y = FLOATS, reverse(FLOATS)
+            @test agrees(on_core(FLOAT_FUNCTIONS, x, y), FLOAT_FUNCTIONS, x, y)
+            # The product and the sum are rounded one after the other, by software
+            # routines that round correctly.
+            rng = Xoshiro(5)
+            x, y = 100 .* randn(rng, Float32, 256), randn(rng, Float32, 256)
+            @test only(on_core(((x, y) -> muladd(x, y, x),), x, y)) == x .* y .+ x
+            x, y = BFloat16.(FLOATS), BFloat16.(reverse(FLOATS))
+            fs = ((x, y) -> -x, (x, y) -> abs(x), (x, y) -> ifelse(x < y, x, y), (x, y) -> ifelse(x == y, x, -y))
+            @test agrees(on_core(fs, x, y), fs, x, y)
+            x, y = INTEGERS, COUNTS
+            @test agrees(on_core(INTEGER_FUNCTIONS, x, y), INTEGER_FUNCTIONS, x, y)
+            x, y = INTEGERS, Float32.(COUNTS) .- 0.5f0
+            @test agrees(on_core(INT_FUNCTIONS, x, y, Float32), INT_FUNCTIONS, x, y)
+            x, y = BFloat16.(COUNTS), Float32.(INTEGERS)
+            fs = ((x, y) -> Float32(Int(unsafe_trunc(Int32, x)) + 1),)
+            @test agrees(on_core(fs, x, y, Float32), fs, x, y)
         end
     end
 end

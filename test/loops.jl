@@ -73,7 +73,7 @@ function unsigned64!(a::Buf, b::Buf)
         b[i % Int] = Int32(3)
     end
     x = ~(Int(a[2]) % UInt64)
-    b[20] = (x ÷ 0x0000010000000000) % Int32
+    b[20] = (x >> 40) % Int32
     b[21] = (x % Int) % Int32
     b[22] = reinterpret(Int, xor(x, 0xffffffffffffffff)) % Int32
     return nothing

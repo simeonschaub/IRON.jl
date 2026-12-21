@@ -71,7 +71,7 @@ function jit_kernel(@nospecialize(f), @nospecialize(argtypes))
     IR.add_pipeline!(
         IR.OpPassManager(pm),
         "convert-scf-to-cf,convert-vector-to-llvm," *
-            "convert-arith-to-llvm,finalize-memref-to-llvm,convert-func-to-llvm," *
+            "convert-math-to-llvm,convert-arith-to-llvm,finalize-memref-to-llvm,convert-func-to-llvm," *
             "convert-cf-to-llvm,reconcile-unrealized-casts",
     )
     IR.run!(pm, mod)

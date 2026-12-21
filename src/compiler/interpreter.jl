@@ -92,3 +92,6 @@ Base.Experimental.@overlay IRONMethodTable function Base.steprange_last(
     remain = Core.Intrinsics.urem_int(absdiff, absstep)
     return stop > start ? stop - remain : stop + remain
 end
+
+# LLVM makes Base's two comparisons one `llvm.scmp`, which Peano cannot compile.
+Base.Experimental.@overlay IRONMethodTable Base.sign(x::Base.BitSigned) = max(min(x, one(x)), -one(x))
