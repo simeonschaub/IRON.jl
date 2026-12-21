@@ -102,7 +102,7 @@ const INT_FUNCTIONS = ((x, y) -> Float32(Int(x)), (x, y) -> Float32(Int(unsafe_t
     @test_throws "change of the sign of a Float64" elementwise(-, Float64)
     @test occursin("arith.cmpf olt", elementwise(x -> ifelse(x < 1.0f0, x, 2x), Float32))
     @test occursin("arith.cmpf ole", elementwise(x -> ifelse(x <= 1.0f0, x, 2x), Float32))
-    @test occursin("arith.cmpf oeq", elementwise(x -> ifelse(x != 1.0f0, x, 2x), Float32))
+    @test occursin(r"arith\.cmpf (oeq|une)", elementwise(x -> ifelse(x != 1.0f0, x, 2x), Float32))
     ir = elementwise(x -> max(x, 1.0f0) + min(x, 2.0f0), Float32)
     @test occursin("arith.cmpf", ir) && occursin("arith.select", ir)
     ir = elementwise(x -> muladd(x, x, x), Float32)

@@ -879,12 +879,15 @@ end
         @test occursin("callee = @__subsf3", generate_mlir(kernel_program(differences!, V(Float32), V(Float32), V(Float32))))
         # f64 is all compiler-rt calls in the core compiler already.
         @test occursin(r"arith\.subf .* : f64", generate_mlir(kernel_program(differences!, V(Float64), V(Float64), V(Float64))))
-        @test_throws "cannot convert Int32 to BFloat16 on a core" generate_mlir(
-            kernel_program(to_bf16!, V(Int32), V(Int32), V(BFloat16))
-        )
-        @test_throws "cannot convert UInt32 to BFloat16 on a core" generate_mlir(
-            kernel_program(to_bf16_unsigned!, V(UInt32), V(UInt32), V(BFloat16))
-        )
+        # Base computes them from the bits of the integer before Julia 1.13.
+        if VERSION >= v"1.13"
+            @test_throws "cannot convert Int32 to BFloat16 on a core" generate_mlir(
+                kernel_program(to_bf16!, V(Int32), V(Int32), V(BFloat16))
+            )
+            @test_throws "cannot convert UInt32 to BFloat16 on a core" generate_mlir(
+                kernel_program(to_bf16_unsigned!, V(UInt32), V(UInt32), V(BFloat16))
+            )
+        end
         # From bf16 to an unsigned integer: widened exactly, then converted.
         unsigned = generate_mlir(kernel_program(from_bf16_unsigned!, V(UInt32), V(UInt32), V(BFloat16)))
         @test occursin(r"arith\.extf .* : bf16 to f32", unsigned)
