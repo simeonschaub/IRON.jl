@@ -413,3 +413,18 @@ end
     end
     @test [launch.statements for launch in launches(wide)] == [1:3]
 end
+
+@testset "integers in a fused expression" begin
+    host(T, dims...) = NPUArray{T, length(dims)}(nothing, zeros(T, dims...))
+    y, W, x = host(BFloat16, 64, 64), host(BFloat16, 64, 128), host(BFloat16, 128, 64)
+    # The core's code converts them from Julia's `Int`, which is an `index`.
+    for f in (() -> @fuse(y .= max.(W * x, 0)), () -> @fuse(y .= (W * x) .* 2))
+        statements = task_local_storage(IRON.PENDING_KEY, IRON.Statement[]) do
+            f()
+            copy(IRON.pending())
+        end
+        layout, = IRON.generic_layout(only(IRON.schedule(statements)[3]).stages)
+        cols, header = IRON.generic_cols(layout.stages), IRON.buffers(layout) + 1
+        @test occursin("aie.core", generate_mlir(IRON.generic_program(layout; cols, header, canonical = true)))
+    end
+end

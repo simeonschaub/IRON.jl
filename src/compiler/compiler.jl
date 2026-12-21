@@ -443,6 +443,16 @@ function emit_call!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
                 fn in (Base.sext_int, Base.zext_int, Base.trunc_int)
             builder = fn === Base.zext_int ? arith.index_castui : arith.index_cast
         end
+        # The conversions between integers and floats take no `index`: it goes
+        # through the 64-bit integer that it is.
+        wide = IR.Type(Int64; context = kc.ctx)
+        if IR.type(source) == index && fn in (Base.sitofp, Base.uitofp)
+            source = push_result!(block, arith.index_cast(source; out = wide, location = loc(kc.ctx)))
+        elseif out == index && fn in (Base.fptosi, Base.fptoui)
+            whole = push_result!(block, builder(source; out = wide, location = loc(kc.ctx)))
+            kc.values[ssa] = push_result!(block, arith.index_cast(whole; out, location = loc(kc.ctx)))
+            return nothing
+        end
         mop = builder(source; out, location = loc(kc.ctx))
         kc.values[ssa] = push_result!(block, mop)
         return nothing
