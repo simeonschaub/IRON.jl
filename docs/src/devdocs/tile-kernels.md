@@ -114,8 +114,9 @@ The clues of the stores decide and have to agree; those of the loads are read
 only for an axis that no store has a clue for. The first axis of two is made
 the four points that `check_grid` asks for where the clues give fewer.
 `inferred_grid` keeps the grid by kernel, sizes and integers, so that a launch
-that is repeated does not evaluate it again. The stages of `@fuse` come with their grids
-(`dense_grid`).
+that is repeated does not evaluate it again. `ignored_loads` lists the loads
+whose clues give another extent than the stores, for `nt.report`. The stages
+of `@fuse` come with their grids (`dense_grid`).
 
 ## The code of a core
 

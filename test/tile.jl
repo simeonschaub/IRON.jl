@@ -494,6 +494,12 @@ end
         # The stores decide: a load may read a part of a larger array.
         T = Tuple{A(2), A(2), Int, C(64, 16)}
         @test all(shift -> grid_of(TileKernels.doubled!, T, [(64, 64), (64, 128)]; integers = (shift,)) == (4,), (0, 40, 64))
+        # `nt.report` says which loads are ignored.
+        ignored = IRON.ignored_loads(IRON.tile_kernel(TileKernels.doubled!, T); sizes = [(64, 64), (64, 128)], integers = (40,))
+        @test length(ignored) == 1
+        @test occursin(r"^the load at \S*tile.jl:\d+ gives 6, for the 128 elements along dimension 2", only(ignored))
+        @test endswith(only(ignored), "is ignored for the grid: the stores give axis 1 4 points, and the load reads a part of its array")
+        @test isempty(IRON.ignored_loads(IRON.tile_kernel(TileKernels.doubled!, T); sizes = [(64, 64), (64, 64)], integers = (0,)))
         # An index with the counter of a loop: a grid point is four tiles.
         T = Tuple{A(2), A(2), C(64, 16)}
         @test grid_of(TileKernels.four_tiles!, T, [(64, 256), (64, 256)]) == (4,)
@@ -796,6 +802,9 @@ if npu_present()
                 quiet(() -> @npu TileKernels.doubled!(y, x, shift, nt.Constant((64, 16))))
                 @test Array(y) == BFloat16.(2 .* Float32.(X[:, (1:64) .+ shift]))
             end
+            report = sprint(io -> nt.report(io, TileKernels.doubled!, y, x, 40, nt.Constant((64, 16))))
+            @test occursin("on the grid (4,)", report)
+            @test occursin(r"\n  the load at \S+ gives 6, .* is ignored for the grid: the stores give axis 1 4 points, and the load reads a part of its array\n", report)
             # Tiles of ones and of a number.
             quiet(() -> @npu grid = (4,) TileKernels.plus_one!(y, x, nt.Constant((64, 16))))
             @test Array(y) == BFloat16.(2 .* (Float32.(X[:, 1:64]) .+ 1))

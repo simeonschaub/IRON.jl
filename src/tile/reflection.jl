@@ -73,7 +73,9 @@ that `@npu program(args...)` runs: every load and store with the tiles it
 moves, as derived from its indices; the stream of a core each is on, and
 whether a core uses the tile where it arrives or keeps a copy; the memory of a
 core; every tile that a function such as `muladd` copies, because what it is
-computed from is used afterwards; and with `program = true`, the program memory its code takes, for which
+computed from is used afterwards; every load whose index says another number
+of grid points than the stores do, which the grid that follows from the
+stores ignores; and with `program = true`, the program memory its code takes, for which
 the design is built. [`@device_code_tiles`](@ref) is the same for a call that
 is written as for `@npu`.
 """
@@ -124,6 +126,9 @@ function NPUTile.report(io::IO, call::TileCall; program::Bool = false)
         tile_bytes(a) > object && print(io, "; in ", tile_bytes(a) ÷ object, " objects of ", object, " bytes")
         padding > 0 && print(io, "; ", padding, " bytes of padding to an object of ", object)
         println(io)
+    end
+    for line in ignored_loads(kernel; sizes = map(size, array_arguments(call)), integers = integer_values(call))
+        println(io, "  ", line)
     end
     shares = launch_shares(call.grid)
     println(io, "  the grid is dealt to ", length(shares), " columns of 4 cores, ", join(unique(s.rounds for s in shares), " or "), " rounds each")

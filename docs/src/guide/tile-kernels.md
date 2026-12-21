@@ -309,8 +309,10 @@ launch is an error.
 Only the stores count where any of them says how many points an axis has: a
 load may read a part of a larger array. Where none does, as for a store whose
 index is computed from `nt.num_blocks`, the loads that are indexed by
-`nt.bid(k)` are asked instead. A grid that does not follow is an error that
-names the lines, and the launch then needs its `grid`:
+`nt.bid(k)` are asked instead. [`nt.report`](@ref) prints a line for every
+load that would give an axis another number of points than the stores do. A
+grid that does not follow is an error that names the lines, and the launch
+then needs its `grid`:
 
 ```text
 IRON: the grid of the tile kernel `two_results!` does not follow from its loads and stores:

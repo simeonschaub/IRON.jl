@@ -238,6 +238,36 @@ function infer_grid(kernel::TileKernel; sizes, integers = ())
     return Dims(grid)
 end
 
+"""
+    ignored_loads(kernel; sizes, integers = ()) -> Vector{String}
+
+For a launch of the analyzed `kernel` on arrays of `sizes` with the values
+`integers` of its integer arguments: a line for every load whose index would
+give an axis another number of points than the stores give it. The stores
+decide the grid (see [`infer_grid`](@ref)), so such a load reads a part of its
+array, or past its end.
+"""
+function ignored_loads(kernel::TileKernel; sizes, integers = ())
+    clues = grid_clues(kernel)
+    env = clue_values(kernel, sizes, integers)
+    lines = String[]
+    for axis in 1:kernel.axes
+        stored = unique!(Int[clue_extent(c, env) for c in clues.stores if c.axis == axis && clue_applies(c, env)])
+        length(stored) == 1 || continue
+        for c in clues.loads
+            (c.axis == axis && clue_applies(c, env)) || continue
+            extent = clue_extent(c, env)
+            extent == only(stored) && continue
+            what = extent > only(stored) ? "reads a part of its array" : "reads tiles past the end of its array"
+            push!(
+                lines, "$(describe_clue(c, extent, env)), and is ignored for the grid: the stores give axis $axis \
+                $(only(stored)) points, and the load $what"
+            )
+        end
+    end
+    return lines
+end
+
 # The type that the kernel of a call is analyzed for with argument `a`, where
 # only its grid is asked for: the sizes are all that is read of an array.
 grid_argtype(::AbstractArray{T, N}) where {T, N} = TileArray{T, N}
