@@ -1019,6 +1019,9 @@ end
 # code of `f` and of what it calls; if there is none, it is the first call that
 # never returns, down to one that throws itself.
 function innermost_throw(@nospecialize(f), types::Vector{Any}, depth::Int = 0)
+    # The function that has no method: a singleton, or a type of which no constructor takes the arguments.
+    f === Core.throw_methoderror && length(types) > 1 && Base.isType(types[1]) &&
+        return types[1].parameters[1], types[2:end], true
     f === Core.throw_methoderror && length(types) > 1 && Base.issingletontype(types[1]) &&
         return types[1].instance, types[2:end], true
     here = (f, types, false)

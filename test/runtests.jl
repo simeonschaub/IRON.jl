@@ -303,6 +303,12 @@ function takes_logarithm!(a::Buf, b::Buf)
     return nothing
 end
 
+# A constructor of which no method takes the arguments.
+struct Halves
+    x::Int16
+end
+constructs_halves!(a::Buf, b::Buf) = (b[1] = Int32(Halves(a[1], a[2]).x); nothing)
+
 # A generated kernel, and a generated helper that is not inlined, each with a loop.
 @generated function generated_add!(a::Tile{T, Tuple{N}}, b::Tile{T, Tuple{N}}) where {T, N}
     return quote
@@ -779,6 +785,7 @@ end
         @test_throws ["always throws: `log` has no method for (Vec{16, Int32})", "at $here:$LOGARITHM_LINE"] lower(
             takes_logarithm!, Tuple{Buf, Buf}
         )
+        @test_throws "always throws: `Halves` has no method for (Int32, Int32)" lower(constructs_halves!, Tuple{Buf, Buf})
         # A check that throws on purpose is not what is wrong with the kernel.
         @test_throws "always throws: `log` has no method for (Vec{16, Int32})" lower(Tuple{Buf, Buf}) do a, b
             checked_logarithm(vload(Vec{16, Int32}, a, 1), a[1])
