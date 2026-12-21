@@ -176,9 +176,11 @@ A broadcast that a loop carries, `acc = acc .+ t`, is computed in the tile
 that is carried too. A loop has one tile for what it carries, so where that
 cannot be done a core copies, and the report names the copy as well: a
 broadcast that also reads another part of that tile, such as one column of it
-for every column; a new value whose old one is used after it is made, as in
-`next = acc .+ t` followed by a use of `acc`, which is copied at the end of
-every iteration; and a tile that a loop starts with and that is used after the
+for every column; a new value whose old one is stored, or read together with a tile
+that is loaded, after it is made, as in `next = acc .+ t` followed by
+`nt.store(y, index, acc)`, which is copied at the end of every iteration (a
+computation that only reads `acc` is done first, whatever the order of the
+two lines, and then nothing is copied); and a tile that a loop starts with and that is used after the
 loop, which is copied before it. Outside of a loop a broadcast makes a new
 tile. A tile that is loaded is the memory the data
 arrived in, and a tile that is stored right after it is made is the memory

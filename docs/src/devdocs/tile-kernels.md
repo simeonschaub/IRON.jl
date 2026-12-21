@@ -155,6 +155,34 @@ of an object, and the host pads it.
   it is the object of the output FIFO (it is stored once, in the region it is
   made in, with no other store in between) or a buffer of the core.
 
+Before the plan, `order_tiles!` changes the order of the code so that fewer
+of these copy. Two operations may take the memory of a tile `x`: the
+`nputile.copy` of `x` that a `muladd` adds to, and the `nputile.tile` of a
+value that an `nputile.carry` keeps in `x`. Either copies if `x` is used
+after it. So in each region such an operation waits until every operation
+that reads or writes `x`, and does not depend on it, has run:
+
+```julia
+next = acc .+ bias      # is computed in the tile of `acc` ...
+total = total .+ acc    # ... once this has read it
+acc = next
+```
+
+The rule is a greedy one. A region is cut at every operation that stays where
+it is: a load, a store, a carry, and any operation that is not known to do
+nothing but compute on tiles and numbers. So loads and stores keep their order
+among themselves and with the computations around them, which is the order of
+the streams. Between two cuts, the operations are taken in the order of the
+code, except that one that waits is passed over. An operation is taken only
+after those it depends on: one whose value it uses, and one that writes a tile
+it reads or writes, or reads a tile it writes. Tiles are those of
+`TileClasses`, so a view is the tile it is a view of, and what `.=`, `mul!`
+and `vstore!` change is read as before. A read is a `vload` or a copy; any
+other call that is given a tile may write it. If only operations that wait
+are left, as in `a, b = f.(a, b), g.(a, b)`, the first of them is taken, so
+that code keeps its order and its copy. The pass does not join two broadcasts
+into one loop.
+
 This is the bufferization of the tile language: tiles are values in what a
 kernel says, and buffers in what a core runs. It is done here because this is
 where buffers are given out and where views, loops and FIFO objects are known.
