@@ -105,7 +105,32 @@ function _npu_empty(::Type{T}, dims::Dims{N}) where {T, N}
     dev = _device!()
     bo = _bo_alloc(dev, prod(dims) * sizeof(T), 0, false)
     data = unsafe_wrap(Array, Ptr{T}(_bo_map(bo)), dims; own = false)
+    mapped!(bo, data)
     return NPUArray{T, N}(bo, data)
+end
+
+# An NPU buffer of the memory of `A`, which starts at a multiple of a page and
+# has at least one byte: a host-only buffer over the user's pointer, the one
+# kind that the driver takes one for. The driver pins the pages while the
+# buffer exists, so the buffer has to be freed before the memory is. The
+# finalizer registered here holds `A` until the buffer is finalized: an object
+# that a pending finalizer holds is not freed in the collection that finds the
+# buffer unreachable, whichever order the finalizers of the buffer run in.
+function _npu_wrap(A::Array{T, N}) where {T, N}
+    dev = _device!()
+    bo = Bo(dev, Ptr{Nothing}(pointer(A)), Csize_t(sizeof(A)), XRT.XRTWrap.BOFlags.HOST_ONLY, 0)
+    finalizer(HoldsArray(A), bo)
+    return NPUArray{T, N}(bo, A, Ref{Union{Nothing, String}}(nothing), true)
+end
+
+# Sync the buffers of `arrays` in the direction of `sync!` around a launch: all of
+# them with `sync`, and otherwise those of an `Array` of the user's, which the
+# host writes and reads without a sync of its own.
+function sync_for_launch(sync!, arrays, sync::Bool)
+    for a in arrays
+        (sync || a.wrapped) && sync!(buffer(a))
+    end
+    return nothing
 end
 
 # --- compiled program --------------------------------------------------------
@@ -530,6 +555,8 @@ read back after it, so data written straight into an array's host mapping is see
 by the design. An `NPUArray` is already flushed when it is constructed or written
 through `setindex!`, and `Array` reads it back, so `sync = false` is enough when
 the buffers are only touched that way; the call then costs the launch alone.
+An array made by `unsafe_wrap(NPUArray, A)` is synced both ways whatever `sync`
+is, since the host writes and reads `A` directly.
 
 Each array must have the element type and the number of elements of the
 [`Tile`](@ref) type the [`Program`](@ref) gives for its buffer; its shape may
@@ -548,9 +575,9 @@ function run!(c::CompiledProgram, arrays::NPUArray...; sync::Bool = true)
 
         # The design's resident buffers, in argument order.
         bos = Bo[buffer(a) for a in arrays]
-        sync && foreach(_bo_sync_to_device, bos)
+        sync_for_launch(_bo_sync_to_device, arrays, sync)
         _run(kernel, instr, length(c.insts), bos)
-        sync && foreach(_bo_sync_from_device, bos)
+        sync_for_launch(_bo_sync_from_device, arrays, sync)
     end
     return nothing
 end
@@ -575,9 +602,9 @@ function run!(s::Sequence, arrays::NPUArray...; sync::Bool = true)
             push!(s.design.sequences, WeakRef(s))
         end
         bos = Bo[buffer(a) for a in arrays]
-        sync && foreach(_bo_sync_to_device, bos)
+        sync_for_launch(_bo_sync_to_device, arrays, sync)
         _run(kernel, s.instr_bo, length(s.insts), bos)
-        sync && foreach(_bo_sync_from_device, bos)
+        sync_for_launch(_bo_sync_from_device, arrays, sync)
     end
     return nothing
 end

@@ -1770,4 +1770,5 @@ end
     include("linalg.jl")
     include("conv.jl")
     include("npu.jl")
+    include("wrap.jl")
 end

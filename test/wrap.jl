@@ -1,0 +1,215 @@
+# `NPUArray`s of the memory of an `Array`: what `unsafe_wrap` takes and refuses
+# and, on a machine with an NPU, launches on wrapped arrays, with a design of
+# `sequences.jl` that adds one to every word of its first buffer.
+
+@testset "arrays of the host's memory" begin
+    @testset "aligned arrays" begin
+        A = IRON.aligned_array(Float32, 3, 5)
+        @test A isa Matrix{Float32} && size(A) == (3, 5)
+        @test UInt(pointer(A)) % 4096 == 0
+        @test sum(fill!(A, 2)) == 30
+        @test IRON.aligned_array(Int16, (2, 3, 4)) isa Array{Int16, 3}
+        @test size(IRON.aligned_array(Int8, 0, 4)) == (0, 4)
+        @test_throws ArgumentError IRON.aligned_array(Any, 4)
+        @test_throws ArgumentError IRON.aligned_array(Int, -1)
+        # The collector frees them, as it does any array.
+        for _ in 1:200
+            fill!(IRON.aligned_array(UInt8, 2^20), 0x01)
+        end
+        GC.gc()
+        @test sum(A) == 30
+    end
+
+    @testset "what cannot be wrapped" begin
+        A = IRON.aligned_array(Float32, 2048)
+        GC.@preserve A begin
+            for offset in (4, 64, 2048)
+                unaligned = unsafe_wrap(Array, pointer(A) + offset, 1024; own = false)
+                @test_throws ArgumentError unsafe_wrap(NPUArray, unaligned)
+                @test_throws "starts $offset bytes after a multiple of 4096" unsafe_wrap(NPUArray, unaligned)
+                @test_throws "IRON.aligned_array" unsafe_wrap(NPUArray, unaligned)
+            end
+        end
+        @test_throws "no bytes" unsafe_wrap(NPUArray, Float32[])
+        @test_throws "no bytes" unsafe_wrap(NPUArray, IRON.aligned_array(Float32, 0, 4))
+        @test_throws ArgumentError unsafe_wrap(NPUArray, Any[1, 2])
+        @test !hasmethod(unsafe_wrap, Tuple{Type{NPUArray}, SubArray})
+    end
+
+    @testset "the host's array of an `NPUArray`" begin
+        a = NPUArray{Int32, 2}(nothing, zeros(Int32, 2, 3))
+        @test unsafe_wrap(Array, a) === a.data
+        @test !a.wrapped && !reshape(a, 6).wrapped
+    end
+
+    npu_present() && @testset "wrapped arrays on the NPU" begin
+        rng = Xoshiro(11)
+        words(dims...) = rand(rng, Int32(-100):Int32(100), dims...)
+        ints(dims...) = Float32.(rand(rng, -4:4, dims...))
+        compiled = IRON.compile(add_one_words_program(256); checkpoint = true)
+        add_one!(b, a; kwargs...) =
+            IRON.run!(IRON.instructions(compiled, add_one_words_program(length(a))), a, b; kwargs...)
+
+        @testset "a launch stores into the array" begin
+            A, B = IRON.aligned_array(Int32, 64, 512), IRON.aligned_array(Int32, 64, 512)
+            A .= words(64, 512)
+            fill!(B, 0)
+            a, b = unsafe_wrap(NPUArray, A), unsafe_wrap(NPUArray, B)
+            @test a isa NPUArray{Int32, 2} && size(a) == (64, 512) && a.wrapped
+            @test a.data === A && unsafe_wrap(Array, a) === A
+            # Wrapped again, the memory is an array of the same buffer, as a
+            # `reshape` is; another part of it, or the same bytes as another type,
+            # would be a second buffer.
+            again = unsafe_wrap(NPUArray{Int32}, A)
+            @test again.data === A && again.bo === a.bo && IRON.same_buffer(again, a)
+            @test unsafe_wrap(NPUArray{Int32, 2}, A).data === A
+            GC.@preserve A begin
+                @test_throws "overlaps the memory" unsafe_wrap(NPUArray, unsafe_wrap(Array, pointer(A), 1024; own = false))
+                @test_throws "overlaps the memory" unsafe_wrap(NPUArray, unsafe_wrap(Array, Ptr{Float32}(pointer(A)), size(A); own = false))
+            end
+            # So would the memory of a buffer that IRON allocated.
+            h = NPUArray{Int32}(undef, 64, 512)
+            @test_throws "that IRON allocated" unsafe_wrap(NPUArray, unsafe_wrap(Array, h))
+            add_one!(b, a)
+            @test B == A .+ 1
+            @test Array(b) == B
+            # What the host writes is what the next launch loads, and nothing
+            # is synced by hand, whatever `sync` is.
+            for sync in (true, false), k in 1:3
+                A .= words(64, 512)
+                fill!(B, -1)
+                add_one!(b, a; sync)
+                @test B == A .+ 1
+            end
+            # A wrapped array and one of a buffer of IRON's in one launch.
+            c = NPUArray{Int32}(undef, 64, 512)
+            add_one!(c, a)
+            @test Array(c) == A .+ 1
+            add_one!(b, c)
+            @test B == A .+ 2
+            # The other methods of an `NPUArray`.
+            fill!(a, 3)
+            @test all(==(3), A)
+            copyto!(a, B)
+            @test A == B
+            IRON.on_host(data -> (data[1, 1] = 7), a)
+            @test A[1, 1] == 7 && (@allowscalar a[1, 1]) == 7
+        end
+
+        @testset "sizes that are not whole pages" begin
+            # A quarter of a page, and a page and a quarter.
+            for n in (256, 1280), k in 1:3
+                A, B = IRON.aligned_array(Int32, n), IRON.aligned_array(Int32, n)
+                A .= words(n)
+                fill!(B, -1)
+                add_one!(unsafe_wrap(NPUArray, B), unsafe_wrap(NPUArray, A))
+                @test B == A .+ 1
+            end
+        end
+
+        @testset "`reshape`" begin
+            A, B = IRON.aligned_array(Int32, 64 * 64), IRON.aligned_array(Int32, 64 * 64)
+            a, b = unsafe_wrap(NPUArray, A), unsafe_wrap(NPUArray, B)
+            a2, b2 = reshape(a, 64, 64), reshape(b, 64, 64)
+            @test a2.wrapped && pointer(a2.data) == pointer(A)
+            for k in 1:3
+                A .= words(64 * 64)
+                fill!(B, -1)
+                add_one!(b2, a2)
+                @test B == A .+ 1
+            end
+            # The `reshape` alone keeps the memory.
+            a = b = nothing
+            GC.gc()
+            A .= words(64 * 64)
+            add_one!(b2, a2)
+            @test B == A .+ 1
+        end
+
+        @testset "products and `@fuse`" begin
+            relu(x) = max(x, zero(x))
+            for (M, K, N) in [(64, 128, 64), (100, 130, 77)]
+                W, X = IRON.aligned_array(BFloat16, M, K), IRON.aligned_array(BFloat16, K, N)
+                V, Y = IRON.aligned_array(BFloat16, M), IRON.aligned_array(Float32, M, N)
+                w, x, v, y = unsafe_wrap(NPUArray, W), unsafe_wrap(NPUArray, X), unsafe_wrap(NPUArray, V), unsafe_wrap(NPUArray, Y)
+                for k in 1:3
+                    W .= ints(M, K)
+                    X .= ints(K, N)
+                    V .= ints(M)
+                    fill!(Y, -1)
+                    expected = Float32.(W) * Float32.(X)
+                    mul!(y, w, x)
+                    @test Y == expected
+                    fill!(Y, -1)
+                    @fuse y .= relu.(w * x .+ v)
+                    @test Y == max.(expected .+ Float32.(V), 0)
+                    # A result that IRON allocates, of wrapped operands.
+                    c = @fuse relu.(w * x .+ v)
+                    @test !c.wrapped && Array(c) == Y
+                end
+                # Two statements of one expression: the second loads what the
+                # first stores into a wrapped array.
+                H, Z = IRON.aligned_array(BFloat16, M, N), IRON.aligned_array(Float32, M, N)
+                h, z = unsafe_wrap(NPUArray, H), unsafe_wrap(NPUArray, Z)
+                S = IRON.aligned_array(BFloat16, M, M)
+                s = unsafe_wrap(NPUArray, S)
+                S .= ints(M, M)
+                @fuse begin
+                    h .= BFloat16.(relu.(w * x .+ v))
+                    z .= s * h
+                end
+                hidden = BFloat16.(max.(Float32.(W) * Float32.(X) .+ Float32.(V), 0))
+                @test H == hidden
+                @test Z == Float32.(S) * Float32.(hidden)
+                # The same, with the second reading what the first stores through
+                # a `reshape` of it, and through the memory wrapped again.
+                for read in (reshape(reshape(h, M * N), M, N), unsafe_wrap(NPUArray, H))
+                    fill!(H, 1)
+                    fill!(Z, -1)
+                    @fuse begin
+                        h .= BFloat16.(relu.(w * x .+ v))
+                        z .= s * read
+                    end
+                    @test H == hidden && Z == Float32.(S) * Float32.(hidden)
+                end
+            end
+        end
+
+        @testset "the collector and the two arrays" begin
+            # The `NPUArray` goes and the array stays.
+            A, B = IRON.aligned_array(Int32, 64, 64), IRON.aligned_array(Int32, 64, 64)
+            A .= words(64, 64)
+            expected = A .+ 1
+            (() -> add_one!(unsafe_wrap(NPUArray, B), unsafe_wrap(NPUArray, A)))()
+            GC.gc()
+            GC.gc()
+            @test B == expected
+            B .= 5
+            @test all(==(5), B)
+            # The array can be wrapped again.
+            add_one!(unsafe_wrap(NPUArray, B), unsafe_wrap(NPUArray, A))
+            @test B == expected
+            # The user's array goes and the `NPUArray` stays.
+            wrapped(values) = unsafe_wrap(NPUArray, copyto!(IRON.aligned_array(Int32, size(values)), values))
+            values = words(64, 64)
+            a, b = wrapped(values), wrapped(zeros(Int32, 64, 64))
+            GC.gc()
+            # Allocations that would take the memory if it had been freed.
+            scratch = [fill!(IRON.aligned_array(Int32, 64, 64), typemin(Int32)) for _ in 1:64]
+            GC.gc()
+            add_one!(b, a)
+            @test Array(b) == values .+ 1
+            @test Array(a) == values
+            @test all(x -> all(==(typemin(Int32)), x), scratch)
+            # The buffer and the array go together.
+            for _ in 1:50
+                wrapped(values)
+            end
+            GC.gc()
+            GC.gc()
+            add_one!(b, a)
+            @test Array(b) == values .+ 1
+        end
+        IRON.close_design!(compiled)
+    end
+end

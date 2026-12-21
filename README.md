@@ -846,6 +846,40 @@ function that writes all of the array, which has defined contents after it. With
 `write = false` the NPU is not given the array again. Called with an `Array` it
 calls the function with that, so the same code runs on the CPU.
 
+### Arrays of the host's memory
+
+The NPU uses the memory of the system, so an `NPUArray` does not have to be a
+copy. `unsafe_wrap(NPUArray, A)`
+makes one of the memory of an `Array`, as `unsafe_wrap(CuArray, A)` of CUDA.jl
+does on a device with unified memory. The driver takes memory that starts at a
+multiple of 4096 bytes, a page, which `IRON.aligned_array` allocates;
+any other array is an `ArgumentError`, not a copy:
+
+```julia
+X = IRON.aligned_array(BFloat16, 784, 1024)   # an `Array`, contents not defined yet
+Y = IRON.aligned_array(Float32, 512, 1024)
+x, y = unsafe_wrap(NPUArray, X), unsafe_wrap(NPUArray, Y)
+
+X .= BFloat16.(randn(Float32, 784, 1024))    # the host writes X
+mul!(y, A, x)                                # the NPU loads from X and stores into Y
+sum(Y)                                       # the host reads Y
+```
+
+The host and the NPU take turns. What the host writes into the `Array` is what
+the next launch loads, and after a launch the `Array` holds what the launch
+stored: every launch syncs the wrapped arrays it is given, both ways, which
+costs about 0.01 ms per megabyte each way. Under `@fuse` the launches run when
+the expression is done, so the `Array` is read and written outside the
+expression. Reading or writing it from another task while a launch runs on it
+is undefined.
+
+The `NPUArray` holds on to the `Array`, so either can be dropped first. The
+number of bytes does not have to be a multiple of a page.
+
+In the other direction, `unsafe_wrap(Array, a)` is the host's `Array` of the
+memory of any `NPUArray`, with no sync: prefer `IRON.on_host`, which syncs
+around a function.
+
 ### Operands in lower precision
 
 The operands of `*`, `mul!` and of the products under `@fuse` need not be
