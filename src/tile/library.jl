@@ -5,7 +5,7 @@
 # an `nt.Constant`; a call without it gets the sizes of `nt.default_tiles`. The
 # file is part of the module `NPUTile`.
 
-using ..IRON: IRON, ConvKernel, conv_geometry, conv_images!, kernel_output, kernel_images, pack_conv_weights!
+using ..IRON: IRON, ConvKernel, conv_geometry, conv_images!, kernel_output, pack_conv_weights!
 using ..IRON: CORE_COLUMNS, CORE_ROWS, inverse_sqrt
 import ..IRON: layernorm
 
@@ -572,9 +572,7 @@ function conv!(y, w, x, kernel)
     return nothing
 end
 
-default_grid(::typeof(conv!), y, w, x, kernel::Constant) = (cld(size(x, 2), kernel_images(kernel[])),)
-
-# --- the tiles and the grid a library kernel takes by default -----------------------------
+# --- the tiles a library kernel takes by default --------------------------------------------
 
 const DenseKernel = Union{typeof(dense_columns!), typeof(dense!)}
 const DensePartsKernel = Union{typeof(dense_columns_parts!), typeof(dense_parts!)}
@@ -599,8 +597,6 @@ function default_tiles(f::DenseKernel, y, wb, x, pre, g)
     )
     return (tm, tile_columns(f, size(x, 2)), K)
 end
-default_grid(::typeof(dense_columns!), y, wb, x, pre, f, tiles) = (cld(size(x, 2), tiles[][2]),)
-default_grid(::typeof(dense!), y, wb, x, pre, f, tiles) = (size(wb, 2),)
 
 function default_tiles(f::DensePartsKernel, y, wb, x, r, g, parts)
     M, K = size(y, 1), size(x, 1)
@@ -614,15 +610,11 @@ function default_tiles(f::DensePartsKernel, y, wb, x, r, g, parts)
     )
     return (tm, tile_columns(f, size(x, 2)), Kp, M)
 end
-default_grid(::typeof(dense_parts!), y, wb, x, r, f, parts, tiles) = (size(y, 1) ÷ tiles[][1],)
-default_grid(::typeof(dense_columns_parts!), y, wb, x, r, f, parts, tiles) = (cld(size(x, 2), tiles[][2]),)
 
 # The columns of a tile of `M` rows that a core normalizes at a time.
 norm_columns(M::Integer) = clamp(prevpow(2, max(1, 2048 ÷ M)), 1, TILE_LANES)
 default_tiles(::typeof(layernorm!), y, x) = (size(x, 1), min(norm_columns(size(x, 1)), dealt_columns(size(x, 2))))
-default_grid(::typeof(layernorm!), y, x, tiles) = (cld(size(x, 2), tiles[][2]),)
 
-default_grid(::typeof(attention!), y, q, kv, x, bo, last, tiles) = (cld(size(q, 2), tiles[][2]),)
 # With a head for each core of a column, the heads are computed side by side:
 # faster for every number of queries that was measured (16 to 128).
 preferred_kernel(::typeof(attention!), y, q, kv, x, bo, last, tiles::Constant) =
@@ -639,7 +631,6 @@ function preferred_kernel(f::DensePartsKernel, y, wb, x, r, g, parts)
     N = size(x, 2)
     return cld(N, dealt_columns(N)) >= size(wb, 2) ÷ parts ? dense_columns_parts! : dense_parts!
 end
-default_grid(::typeof(attention_heads!), y, q, kv, x, bo, last, tiles) = (tiles[][4], cld(size(q, 2), tiles[][2]))
 
 # --- the tile sizes a library kernel can take -----------------------------------------------
 

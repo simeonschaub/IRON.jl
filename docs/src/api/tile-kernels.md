@@ -69,7 +69,6 @@ NPUTile.ATTENTION_HIDDEN
 NPUTile.conv!
 NPUTile.preferred_kernel
 NPUTile.default_tiles
-NPUTile.default_grid
 ```
 
 ## Reflection

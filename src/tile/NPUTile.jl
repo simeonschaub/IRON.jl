@@ -44,15 +44,6 @@ called with `args`, without its last argument: the first of
 function default_tiles end
 
 """
-    nt.default_grid(kernel, args...) -> Dims
-
-The grid that `@npu` and `@tile` launch the library kernel `kernel` on when
-none is given. `args` are all of its arguments, the tile sizes, an
-[`nt.Constant`](@ref), among them.
-"""
-function default_grid end
-
-"""
     nt.preferred_kernel(kernel, args...) -> kernel
 
 The library kernel that `@npu` and `@tile` launch for `kernel` with `args`
@@ -75,6 +66,6 @@ function design end
 function report end
 
 public Tile, TileArray, Constant, PaddingMode, bid, num_blocks, num_tiles, load, store, eachtile, subtile, rsqrt
-public default_tiles, default_grid, preferred_kernel, candidate_tiles, candidates, design, report
+public default_tiles, preferred_kernel, candidate_tiles, candidates, design, report
 
 end # module NPUTile

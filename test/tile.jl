@@ -312,7 +312,7 @@ module TileKernels
     end
 
     function below_largest_program!(y, x)
-        @tile grid = (cld(size(x, 2), 16),) below_largest!(y, x, nt.Constant((size(x, 1), 16)))
+        @tile below_largest!(y, x, nt.Constant((size(x, 1), 16)))
         return nothing
     end
 
@@ -728,12 +728,13 @@ end
         @test IRON.tile_call(nt.layernorm!, (y, x)).args == (y, x, nt.Constant((128, 2)))
         given = IRON.tile_call(nt.layernorm!, (y, x, nt.Constant((128, 4))))
         @test given.args == (y, x, nt.Constant((128, 4))) && given.grid == (16,)
-        # A kernel of the user's is called with all of its arguments, and on a grid.
-        call = IRON.tile_call(TileKernels.below_largest!, (y, x, nt.Constant((128, 16))); grid = (4,))
-        @test call.args == (y, x, nt.Constant((128, 16)))
+        # A kernel of the user's is called with all of its arguments, on the
+        # grid that is given or on the one that follows from its stores.
+        call = IRON.tile_call(TileKernels.below_largest!, (y, x, nt.Constant((128, 16))); grid = (2,))
+        @test call.args == (y, x, nt.Constant((128, 16))) && call.grid == (2,)
+        @test IRON.tile_call(TileKernels.below_largest!, (y, x, nt.Constant((128, 16)))).grid == (4,)
         @test IRON.is_kernel_call(TileKernels.below_largest!, (y, x, nt.Constant((128, 16))))
         @test !IRON.is_kernel_call(TileKernels.below_largest_program!, (y, x))
-        @test occursin("has no grid by default", kernel_error(() -> IRON.tile_call(TileKernels.below_largest!, (y, x, nt.Constant((128, 16))))))
         # `zeros`, `ones` and `fill` make tiles in a kernel, and arrays on the host.
         made = IRON.tile_kernel(TileKernels.plus_one!, Tuple{A(2), A(2), typeof(nt.Constant((64, 16)))})
         @test [(a.kind, a.shape) for a in made.accesses] == [(:load, [64, 16]), (:store, [64, 16])]
@@ -784,19 +785,43 @@ if npu_present()
             for (M, K, N) in [(64, 128, 256), (100, 128, 40), (32, 128, 16)]
                 W, X, B = ints(M, K), ints(K, N), ints(M)
                 y, w, x, b = NPUArray{BFloat16}(undef, M, N), NPUArray(W), NPUArray(X), NPUArray(B)
-                quiet(() -> @npu grid = (cld(N, 16),) TileKernels.dense_columns!(y, w, x, b, TileKernels.relu_bias, nt.Constant((32, 16, K))))
+                # The grid follows from the store: the tiles of the columns of `y`.
+                quiet(() -> @npu TileKernels.dense_columns!(y, w, x, b, TileKernels.relu_bias, nt.Constant((32, 16, K))))
                 @test Array(y) == BFloat16.(relu.(Float32.(W) * Float32.(X) .+ Float32.(B)))
             end
             # An integer argument moves the tiles that are loaded.
             X = ints(64, 128)
             y, x = NPUArray{BFloat16}(undef, 64, 64), NPUArray(X)
             for shift in (0, 40, 64)
-                quiet(() -> @npu grid = (4,) TileKernels.doubled!(y, x, shift, nt.Constant((64, 16))))
+                quiet(() -> @npu TileKernels.doubled!(y, x, shift, nt.Constant((64, 16))))
                 @test Array(y) == BFloat16.(2 .* Float32.(X[:, (1:64) .+ shift]))
             end
             # Tiles of ones and of a number.
             quiet(() -> @npu grid = (4,) TileKernels.plus_one!(y, x, nt.Constant((64, 16))))
             @test Array(y) == BFloat16.(2 .* (Float32.(X[:, 1:64]) .+ 1))
+            # A grid that is given may be a part of the one that follows from the stores.
+            half = NPUArray(zeros(BFloat16, 64, 128))
+            @test IRON.tile_call(TileKernels.four_tiles!, (half, x, nt.Constant((64, 4)))).grid == (8,)
+            quiet(() -> @npu grid = (4,) TileKernels.four_tiles!(half, x, nt.Constant((64, 4))))
+            @test Array(half)[:, 1:64] == X[:, 1:64] && all(iszero, Array(half)[:, 65:end])
+            # Four tiles to a grid point, and columns that are not whole grid points.
+            X = ints(64, 72)
+            y, x = NPUArray{BFloat16}(undef, 64, 72), NPUArray(X)
+            @test IRON.tile_call(TileKernels.four_tiles!, (y, x, nt.Constant((64, 4)))).grid == (5,)
+            quiet(() -> @npu TileKernels.four_tiles!(y, x, nt.Constant((64, 4))))
+            @test Array(y) == X
+            # Two axes, with tiles for two of the four cores of a column.
+            X = ints(64, 40)
+            y, x = NPUArray{BFloat16}(undef, 64, 40), NPUArray(X)
+            quiet(() -> @npu TileKernels.two_axes!(y, x, nt.Constant((32, 16))))
+            @test Array(y) == X
+            X = ints(64, 72)
+            y, x = NPUArray{BFloat16}(undef, 64, 72), NPUArray(X)
+            # A grid that follows from the loads: the tiles of columns in reverse order.
+            quiet(() -> @npu TileKernels.reversed!(y, x, nt.Constant((64, 8))))
+            @test Array(y) == reduce(hcat, [X[:, (8 * (10 - b) - 7):(8 * (10 - b))] for b in 1:9])
+            report = sprint(io -> IRON.@device_code_tiles io = io TileKernels.reversed!(y, x, nt.Constant((64, 8))))
+            @test occursin("tile kernel `reversed!` on the grid (9,)", report)
         end
 
         @testset "functions without `!` leave their arguments" begin

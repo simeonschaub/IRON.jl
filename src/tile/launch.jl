@@ -493,20 +493,16 @@ const PROGRAM = Base.ScopedValues.ScopedValue{Union{Nothing, Vector{TileCall}}}(
 
 The call of the tile kernel `f` that `@npu` and `@tile` make: a library kernel
 that is called without its tile sizes gets those it takes by default, as an
-[`nt.Constant`](@ref) after `args`, and the grid is `grid` or the one a
-library kernel has by default.
+[`nt.Constant`](@ref) after `args`, and the grid is `grid` or the one that
+follows from the kernel's stores and the sizes of the arrays (see
+[`infer_grid`](@ref)).
 """
 function tile_call(f, args::Tuple; grid = nothing)
     grid === nothing && (f = preferred_kernel(f, args...))
     if applicable(default_tiles, f, args...)
         args = (args..., Constant(default_tiles(f, args...)))
     end
-    if grid === nothing
-        applicable(default_grid, f, args...) || throw(
-            KernelError("`$f` has no grid by default: launch it with `grid = (...)`, the number of grid points along each axis")
-        )
-        grid = default_grid(f, args...)
-    end
+    grid === nothing && (grid = inferred_grid(f, args))
     return TileCall(f, args, Dims(grid))
 end
 
@@ -514,7 +510,7 @@ end
 # rather than runs the program `f`: `f` is a library kernel, or has a constant
 # among its arguments, which only a kernel takes.
 is_kernel_call(f, args::Tuple) =
-    any(a -> a isa Constant, args) || applicable(default_tiles, f, args...) || applicable(default_grid, f, args...)
+    any(a -> a isa Constant, args) || applicable(default_tiles, f, args...)
 
 """
     IRON.run_program(f, args...; design = nothing)
@@ -617,8 +613,16 @@ end
 Launch the tile kernel `kernel` on the NPU: once for every point of `grid`,
 on the 32 cores. `args` are the arguments of the kernel: `NPUArray`s,
 integers, functions and [`nt.Constant`](@ref)s, such as the tile sizes. A
-library kernel has a grid by default, and tile sizes if it is called without
-them.
+library kernel has tile sizes if it is called without them.
+
+Without `grid`, the grid is what the kernel's stores say: where the tile index
+of a store along a dimension is `nt.bid(k)`, axis `k` has as many points as
+the array has tiles along it, `cld(size, shape)`. The loads that are indexed
+by `nt.bid(k)` are asked where no store says anything about axis `k`. It is
+an error, which names the lines, if two of them disagree or none gives an
+axis its points: the launch then needs its `grid`. A call without `grid` is a
+launch of a kernel if it is a library kernel or has an `nt.Constant` among
+its arguments.
 
 The second form runs the function `program` on the host as a program: the tile
 kernels it calls with [`@tile`](@ref) are the stages of one launch, which runs
@@ -626,7 +630,8 @@ when `program` returns. A launch that does not fit the NPU is an error that
 says what does not fit. The launch is on the design of the program's kernels,
 or on `design`, one for several programs (see [`nt.design`](@ref)).
 
-    @npu grid = (cld(size(x, 2), 16),) my_kernel(y, w, x, nt.Constant((32, 16, 128)))
+    @npu my_kernel(y, w, x, nt.Constant((32, 16, 128)))
+    @npu grid = (4,) my_kernel(y, w, x, nt.Constant((32, 16, 128)))     # the first four grid points
 """
 macro npu(arguments...)
     return launch_expression("@npu", npu_call, arguments)
@@ -636,7 +641,8 @@ end
     @tile [grid = (...)] kernel(args...)
 
 In a program that [`@npu`](@ref) launches: call the tile kernel `kernel` as the
-next stage of the launch. A stage sees what the stages before it stored.
+next stage of the launch, on `grid` or on the grid that follows from its
+stores, as for `@npu`. A stage sees what the stages before it stored.
 """
 macro tile(arguments...)
     return launch_expression("@tile", stage_call, arguments)

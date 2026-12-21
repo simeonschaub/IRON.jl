@@ -10,7 +10,7 @@ A tile kernel goes through five steps, each a file of `src/tile`:
 |:--|:--|:--|:--|
 | inference | `analysis.jl` (`tile_kernel_ir`) | a Julia function and argument types | structured IR with calls of the tile intrinsics |
 | conversion | `dialect.jl` (`convert_calls!`) | those calls | `nputile` operations, checked by a layer |
-| index analysis | `analysis.jl` (`tile_kernel`, `plan_launch`) | the operands of loads and stores | affine indices; for a launch, what every access moves |
+| index analysis | `analysis.jl` (`tile_kernel`, `plan_launch`), `grid.jl` (`infer_grid`) | the operands of loads and stores | affine indices; for a launch, its grid and what every access moves |
 | core plan | `lower.jl` (`core_plan`) | the kernel's IR | where every tile is in a core, and the values a core is sent |
 | design and sequence | `design.jl`, `launch.jl` | the plans of the kernels of a program; the accesses of a launch | a design of 32 cores; a runtime sequence |
 
@@ -95,6 +95,27 @@ the loops for the sizes, the grid and the integer arguments, and gives a
 `TileMapping` for every access: the grid axes it depends on, the loops it
 steps along, and the padded size of its array. `tile_origin` and `tile_stride`
 are the closed forms that the transfers are built from.
+
+## The grid of a launch
+
+A call without a grid gets one from `infer_grid` (`grid.jl`). `grid_clues`
+reads a kernel once: a `GridClue` for every dimension of a load or store whose
+index is a positive multiple of one `GridAxis` plus what does not depend on
+the grid, with the conditions around the access. An index with two axes, one
+that falls as the axis grows, and one that is computed from
+`nputile.num_blocks` (`names_grid`), in itself or in the loops and conditions
+around it, say nothing, and are kept as the reasons that an error gives.
+
+For a launch, a clue of an access that the launch makes (its conditions hold,
+its loops run) gives its axis `cld(tiles - rest, c)` points, for the index
+`c * nt.bid(k) + rest`: `tiles` is `cld(size - shape, step) + 1`, the tiles
+that start within the array, and `rest` the largest value of the other terms.
+The clues of the stores decide and have to agree; those of the loads are read
+only for an axis that no store has a clue for. The first axis of two is made
+the four points that `check_grid` asks for where the clues give fewer.
+`inferred_grid` keeps the grid by kernel, sizes and integers, so that a launch
+that is repeated does not evaluate it again. The stages of `@fuse` come with their grids
+(`dense_grid`).
 
 ## The code of a core
 

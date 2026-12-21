@@ -267,7 +267,8 @@ go; none is built or launched.
 
 A library kernel has its own candidates, the first of which fits and is what
 `@npu` takes by default; for another kernel, pass `candidates`, a collection of
-tile sizes, and `grid`, a function of the tiles.
+tile sizes. The grid of each is the one that follows from the kernel's stores
+(see [`@npu`](@ref)), or `grid`, a grid or a function of the tiles.
 """
 function NPUTile.candidates(f, args...; grid = nothing, candidates = nothing)
     if candidates === nothing

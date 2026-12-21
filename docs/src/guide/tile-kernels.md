@@ -45,7 +45,7 @@ b = NPUArray(BFloat16.(randn(Float32, M)))
 y = NPUArray{BFloat16}(undef, M, N)
 
 tm, tn = 32, 16
-@npu grid = (cld(N, tn),) dense_columns!(y, W, x, b, nt.Constant((tm, tn, K)))
+@npu dense_columns!(y, W, x, b, nt.Constant((tm, tn, K)))
 
 expected = relu.(Float32.(Array(W)) * Float32.(Array(x)) .+ Float32.(Array(b)))
 maximum(abs.(Float32.(Array(y)) .- expected)) / maximum(abs.(expected))   # about 2e-3, from BFloat16
@@ -56,9 +56,12 @@ as cuTile.jl is used as `ct`. `nt.bid(axis)` is the grid point, from 1.
 `nt.load(A, index, shape)` is tile `index` of the array `A` cut into tiles of
 `shape`, and `nt.store(A, index, tile)` writes one.
 
-`grid = (64,)` says how many grid points there are: the kernel runs once for
-each of `nt.bid(1) = 1, ..., 64`, and each run computes 16 columns of `y`, all
-512 rows of them, in a loop of 16 tiles of 32 rows. Some tiles span a whole axis:
+The kernel runs once for each point of a grid, `nt.bid(1) = 1, ..., 64`. The
+grid follows from the store: it writes tile `j` of the columns of `y`, 16
+columns each, so 64 points cover the 1024 columns ([Grids](@ref) has the
+rule, and `@npu grid = (64,)` says it outright). Each run computes 16 columns
+of `y`, all 512 rows of them, in a loop of 16 tiles of 32 rows. Some tiles span
+a whole axis:
 the tile of `x` has all `K` rows, and the tile of `W` all `K` columns, so
 the products need no loop over `K`; a `K` too large for a core needs
 [`nt.dense_parts!`](@ref), which loops over it. The 64 points are dealt to the
@@ -81,7 +84,7 @@ From this kernel IRON derives that
 [`IRON.@device_code_tiles`](@ref) prints this without launching anything:
 
 ```julia
-IRON.@device_code_tiles grid = (64,) dense_columns!(y, W, x, b, nt.Constant((32, 16, 128)))
+IRON.@device_code_tiles dense_columns!(y, W, x, b, nt.Constant((32, 16, 128)))
 ```
 
 ```text
@@ -217,8 +220,8 @@ four, in such padding.
 ## Library kernels
 
 The layers of a network are tile kernels in IRON, written like the one above.
-They have a grid by default, and tile sizes if they are called without their
-last argument:
+They have tile sizes by default, if they are called without their last
+argument:
 
 ```julia
 wb = NPUArray(nt.pack_dense(W, b))             # weights and bias, a tile to a column
@@ -291,12 +294,42 @@ column, and the points of the second are dealt to the columns:
 @npu grid = (4, cld(n, 16)) nt.attention_heads!(y, q, cache, x, bo, last, nt.Constant((d, 16, 16, 4)))
 ```
 
+A launch without `grid` has the grid that follows from what the kernel
+stores. Where the tile index of a store along a dimension is `nt.bid(k)`,
+axis `k` has as many points as the array has tiles along that dimension,
+`cld(size, shape)`: the launch above has the grid `(4, cld(n, 16))` without
+being told, from `nt.store(y, (h, j), ...)` with tiles of `d ÷ 4` rows and 16
+columns. An index that is a multiple of `nt.bid(k)` plus loop counters and
+numbers that are known when the launch starts counts the same way: the last
+point of the axis is the one whose tiles reach the end of the array. The first
+axis of two always has four points: with fewer tiles along it, the other
+cores of a column compute in the padding of the arrays, and with more the
+launch is an error.
+
+Only the stores count where any of them says how many points an axis has: a
+load may read a part of a larger array. Where none does, as for a store whose
+index is computed from `nt.num_blocks`, the loads that are indexed by
+`nt.bid(k)` are asked instead. A grid that does not follow is an error that
+names the lines, and the launch then needs its `grid`:
+
+```text
+IRON: the grid of the tile kernel `two_results!` does not follow from its loads and stores:
+they give axis 1 different numbers of points. The store at kernel.jl:5 gives 4, for the 64
+elements along dimension 2 of its array in tiles of 16; the store at kernel.jl:6 gives 8, for
+the 128 elements along dimension 2 of its array in tiles of 16. Launch it with `grid = (...)`,
+the number of grid points along each axis
+```
+
+A `grid` that is given is taken as it is, for a launch that computes a part of
+an array, or more points than its tiles: the tiles past the end of an array
+are in its padding.
+
 [`nt.candidates`](@ref) lists the tile sizes a kernel could take, with
 the memory a core needs for each. The kernel is given without its tile sizes:
 
 ```julia
 nt.candidates(nt.layernorm!, y, x)
-nt.candidates(my_kernel, y, x; candidates = [(64, 16), (128, 16)], grid = t -> (cld(n, t[2]),))
+nt.candidates(my_kernel, y, x; candidates = [(64, 16), (128, 16)])
 ```
 
 ## Programs: several stages in one launch
@@ -382,7 +415,7 @@ that is fixed before the launch starts.
 
 | | cuTile.jl | here |
 |:--|:--|:--|
-| the launch | `@cuda backend=cuTile blocks=grid f(...)` | `@npu grid = grid f(...)`; several stages in one launch and several programs on a design ([Programs: several stages in one launch](@ref)) |
+| the launch | `@cuda backend=cuTile blocks=grid f(...)` | `@npu [grid = grid] f(...)`; several stages in one launch and several programs on a design ([Programs: several stages in one launch](@ref)) |
 | the grid | up to three axes; a block for every point | one or two axes, dealt to 8 columns of 4 cores, which compute their points one after the other ([Grids](@ref)) |
 | what blocks share | nothing: every block reads the arrays | what a load does not take from `nt.bid(1)` is sent once to a column of cores |
 | indices | any value | sums of constant multiples of `nt.bid`s, loop counters and values known when the launch starts ([What a kernel may contain](@ref)); no `gather`, `scatter` or atomic operations |
@@ -399,5 +432,5 @@ that is fixed before the launch starts.
 | functions of elements | many of those of `Base`, and `ct.rsqrt` | those that have a method for a [`Vec`](@ref) of 16 lanes, and [`nt.rsqrt`](@ref); any other is an error that names the function and the element type |
 | reductions | of any type, to a number without `dims` | `sum`, `maximum`, `minimum` of a `Float32` matrix with `dims = 1` or `dims = 2` |
 | arguments | arrays, numbers, `ct.Constant` | arrays, integers, `Float32` numbers, functions, `nt.Constant`; a number of another floating-point type is passed as an `nt.Constant`, and the kernel is compiled for its value |
-| grid and tile sizes | given | given; the kernels of the library have defaults for both |
+| grid and tile sizes | given | the grid follows from the stores of the kernel where it is not given ([Grids](@ref)); tile sizes are given, and the kernels of the library have them by default |
 | limits | those of a GPU | 15 arrays, 64 KiB and 16 KiB a core, one element type on a stream (see the list in [Programs: several stages in one launch](@ref)) |
