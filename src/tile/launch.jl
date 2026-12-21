@@ -67,12 +67,52 @@ function shared_object_bytes(sizes::Vector{Int}, depths::Vector{Int})
 end
 
 """
+    out_object_bytes(stores, T) -> Int
+
+The bytes of an object of the stream of results, which carries `T`, for the
+tile stores `stores`: those of the largest tile, or a part of it that fewer
+tiles are padded to, counted by the loops they are in. A tile smaller than an
+object is sent with a filler, and the sequence then moves the tiles of a loop
+one transfer each, where tiles of whole objects are one transfer.
+
+An object is no smaller than the smallest tile, and a larger tile is whole
+steps of one of its dimensions in objects, as a transfer moves it (see
+`access_parts`). A tile of another element type than `T` is one object (see
+[`core_plan`](@ref)).
+"""
+function out_object_bytes(stores::Vector{TileAccess}, ::Type{T}) where {T}
+    sizes = map(tile_bytes, stores)
+    largest = maximum(sizes)
+    least = max(minimum(sizes), maximum((s for (a, s) in zip(stores, sizes) if a.eltype !== T); init = 64))
+    padded(object) = sum((LOOP_TURNS^length(a.loops) for (a, s) in zip(stores, sizes) if s % object != 0); init = 0)
+    # Whether a tile of `a` of `s` bytes is whole steps of one of its dimensions in objects of `object` bytes.
+    function steps(a, s, object)
+        s <= object && return true
+        s % object == 0 || return false
+        X = object ÷ sizeof(a.eltype)
+        return any(eachindex(a.shape)) do e
+            below = prod(a.shape[1:(e - 1)]; init = 1)
+            X % below == 0 && X ÷ below <= a.shape[e] && a.shape[e] % (X ÷ below) == 0
+        end
+    end
+    best = largest
+    for parts in (2, 4, 8, 16)
+        object = largest ÷ parts
+        (largest % parts == 0 && object % 64 == 0 && object >= least) || continue
+        all(((a, s),) -> steps(a, s, object), zip(stores, sizes)) || continue
+        padded(object) < padded(best) && (best = object)
+    end
+    return best
+end
+
+"""
     design_streams(kernels) -> CoreStreams
 
 The streams of a core of a design that runs `kernels`: each carries the
 elements of the tiles that the kernels move on it, in objects as large as the
 largest of those tiles, or a part of it on the shared stream (see
-`shared_object_bytes`). A stream has the narrowest element type of the tiles
+`shared_object_bytes`) and the stream of results (see
+[`out_object_bytes`](@ref)). A stream has the narrowest element type of the tiles
 that are loaded on it, or stored for the stream of results; a tile of another
 type moves as its bits (see [`core_plan`](@ref)).
 """
@@ -87,6 +127,8 @@ function design_streams(kernels::Vector{TileKernel})
     end
     shared = filter(a -> access_slot(a) == SHARED_STREAM, accesses)
     isempty(shared) || (bytes[SHARED_STREAM] = shared_object_bytes(map(tile_bytes, shared), map(a -> length(a.loops), shared)))
+    stores = filter(a -> access_slot(a) == OUT_STREAM, accesses)
+    isempty(stores) || (bytes[OUT_STREAM] = out_object_bytes(stores, eltypes[OUT_STREAM]))
     chunks = Int[eltypes[slot] === nothing ? 0 : cld(bytes[slot], sizeof(eltypes[slot])) for slot in 1:3]
     # A stream that no kernel uses still carries objects: the header of a stage
     # arrives on a core's own.

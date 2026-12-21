@@ -316,7 +316,7 @@ end
     N = 64
     W, x, b = host(BFloat16, 512, 128), host(BFloat16, 128, N), host(BFloat16, 512)
     dense = layer(host(BFloat16, 512, N), W, x, biased(b))
-    @test calls([dense]) == [[(IRON.fused_bands_parts!, (64, 16, 64, 512, 64), (4, 8))]]
+    @test calls([dense]) == [[(IRON.fused_bands_parts!, (64, 16, 64, 0, 64), (4, 8))]]
     @test only(IRON.launches_of([dense])).tiles === nothing
     # The kernels of stages with the same code are one.
     again = layer(host(BFloat16, 512, N), host(BFloat16, 512, 128), x, biased(host(BFloat16, 512)))
@@ -329,7 +329,7 @@ end
     @test calls([soft(100)]) == [[(IRON.fused_columns_parts!, (112, 2, 64, 112, 64), (32,))]]
     # The product is stored in the tiles that are padded least to the objects
     # of the stream that they share with those of the pass.
-    @test calls([soft(200)]) == [[(IRON.fused_bands_parts!, (32, 16, 64, 224, 64), (4, 7)), (IRON.fused_column_pass!, (208, 2), (32,))]]
+    @test calls([soft(200)]) == [[(IRON.fused_bands_parts!, (32, 16, 64, 0, 64), (4, 7)), (IRON.fused_column_pass!, (208, 2), (32,))]]
 
     # The stages of a launch are made with smaller tiles where the cores of
     # one design have no room for the kernels otherwise.

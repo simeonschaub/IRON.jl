@@ -553,7 +553,9 @@ is used when:
 
 With tile kernels (`ON_TILES[]`), a shared design is a design of tile kernels
 ([`shared_tile_design`](@ref)): the kernels that the stages of the dry run
-are, over tiles of columns, in one design ([`SharedTiles`](@ref)). In
+are, over tiles of a few columns, in one design ([`SharedTiles`](@ref)). A
+core of a kernel over bands of the weights keeps its band and takes as many
+tiles of columns as the launch has for it ([`fused_bands!`](@ref)). In
 [`shared`](@ref) a stage is a call of one of those kernels, whatever tiles it
 would have on a design of its own, so a launch of more columns than the dry
 run had runs the same kernels on a larger grid, and a launch with a stage

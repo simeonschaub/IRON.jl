@@ -240,6 +240,12 @@ The objects of a stream are as large as the largest tile on it
 much smaller tile is loaded as often (`shared_object_bytes`, which weighs a
 load by the loops around it): the smaller tile is then not sent with many
 times its size of padding, and a core copies the larger from several objects.
+The objects of results are a part of the largest tile where fewer stores are
+then padded (`out_object_bytes`). A padded tile takes a transfer of its own,
+and the tiles of a loop that are whole objects take one together: with
+padding, the dense layers of a transformer on a shared design were measured
+to take up to three times as long. No transfer leaves its host buffer
+(`within_buffers`): what lies after the memory of an array may be something else.
 The stores of a copy or a fill are `vmove!`s, a `vector.store` marked
 nontemporal: the compiler of a core makes a loop of plain stores a call of
 `memcpy` or `memset`, which was measured to take about twenty times as long

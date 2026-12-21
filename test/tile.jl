@@ -388,6 +388,19 @@ end
         # A small tile that is loaded once does not make the objects smaller.
         @test IRON.shared_object_bytes([8192, 1024], [1, 0]) == 8192
         @test IRON.shared_object_bytes([8256], [1]) == 8256
+        # The objects of results are smaller than the largest tile where fewer
+        # tiles are padded to them, no smaller than the smallest tile, and one
+        # for a tile of another element type.
+        stored(T, shape, loops) = IRON.TileAccess(
+            1, :store, 1, T, shape, shape, :Undetermined, IRON.Affine[], fill(1, loops), first(kernel.accesses).op, "",
+        )
+        object(stores...) = IRON.out_object_bytes(IRON.TileAccess[stores...], BFloat16)
+        @test object(stored(BFloat16, [128, 4], 1)) == 1024
+        @test object(stored(BFloat16, [128, 4], 1), stored(BFloat16, [64, 4], 1)) == 512
+        @test object(stored(BFloat16, [128, 4], 1), stored(BFloat16, [64, 4], 1), stored(Float32, [64, 4], 1)) == 1024
+        @test object(stored(BFloat16, [128, 4], 1), stored(BFloat16, [64, 4], 1), stored(Float32, [32, 4], 1)) == 512
+        # 128 bytes would pad neither of these, and move a tile of 208 rows in parts of a column.
+        @test IRON.out_object_bytes([stored(Float32, [32, 16], 0), stored(Float32, [208, 2], 0)], Float32) == 2048
         core = IRON.core_plan(kernel, streams)
         # The tile of the input and that of the bias are used where they
         # arrive, the tile of the weights is copied from its 16 objects, and
