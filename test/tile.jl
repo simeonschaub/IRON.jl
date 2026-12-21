@@ -316,6 +316,67 @@ module TileKernels
         return nothing
     end
 
+    # Kernels whose grid is inferred. Two results from each tile of columns.
+    function two_results!(y, z, x, tiles)
+        M, tn = tiles
+        j = nt.bid(1)
+        t = nt.load(x, (1, j), (M, tn))
+        nt.store(y, (1, j), t)
+        nt.store(z, (1, j), t)
+        return nothing
+    end
+
+    # Four tiles of columns to a grid point.
+    function four_tiles!(y, x, tiles)
+        M, tn = tiles
+        j = nt.bid(1)
+        for t in 1:4
+            nt.store(y, (1, 4 * (j - 1) + t), nt.load(x, (1, 4 * (j - 1) + t), (M, tn)))
+        end
+        return nothing
+    end
+
+    # The tiles of columns in reverse order: the store does not say how many
+    # grid points there are, and the load does.
+    function reversed!(y, x, tiles)
+        M, tn = tiles
+        j = nt.bid(1)
+        nt.store(y, (1, nt.num_blocks(1) + 1 - j), nt.load(x, (1, j), (M, tn)))
+        return nothing
+    end
+    function reversed_both!(y, x, tiles)
+        M, tn = tiles
+        j = nt.num_blocks(1) + 1 - nt.bid(1)
+        nt.store(y, (1, j), nt.load(x, (1, j), (M, tn)))
+        return nothing
+    end
+
+    # The tiles of `x` stored into `y`, or into `z` if `second` is 1.
+    function either!(y, z, x, second::Int, tiles)
+        M, tn = tiles
+        j = nt.bid(1)
+        t = nt.load(x, (1, j), (M, tn))
+        if second == 1
+            nt.store(z, (1, j), t)
+        else
+            nt.store(y, (1, j), t)
+        end
+        return nothing
+    end
+
+    # A tile to every point of a grid of two axes.
+    function two_axes!(y, x, tiles)
+        i, j = nt.bid(1), nt.bid(2)
+        nt.store(y, (i, j), nt.load(x, (i, j), tiles))
+        return nothing
+    end
+
+    # A kernel that names no grid point.
+    function one_tile!(y, x, tiles)
+        nt.store(y, (1, 1), nt.load(x, (1, 1), tiles))
+        return nothing
+    end
+
     # A layer with its logits in `Float32`, after a normalization.
     function logits!(h, y, x, wb)
         @tile nt.layernorm!(h, x)
@@ -420,6 +481,66 @@ end
         @test occursin("has 4 points", kernel_error(() -> IRON.launch_shares((3, 5))))
         @test IRON.merged_dims([(4, 64), (2, 16), (16, 1)]) == [(4, 64), (32, 1)]
         @test IRON.merged_dims([(4, 32), (2, 16), (16, 1)]) == [(128, 1)]
+    end
+
+    @testset "the grid that follows from a kernel" begin
+        C(tiles...) = typeof(nt.Constant(tiles))
+        grid_of(f, T, sizes; integers = ()) = IRON.infer_grid(IRON.tile_kernel(f, T); sizes, integers)
+        # The tiles of the array that is stored, along the dimension that `nt.bid` indexes.
+        T = Tuple{A(2), A(2), A(2), A(1), typeof(TileKernels.relu_bias), C(32, 16, 128)}
+        @test grid_of(TileKernels.dense_columns!, T, [(512, 1024), (512, 128), (128, 1024), (512,)]) == (64,)
+        @test grid_of(TileKernels.dense_columns!, T, [(100, 200), (100, 128), (128, 200), (100,)]) == (13,)
+        @test grid_of(TileKernels.dense_columns!, T, [(100, 16), (100, 128), (128, 16), (100,)]) == (1,)
+        # The stores decide: a load may read a part of a larger array.
+        T = Tuple{A(2), A(2), Int, C(64, 16)}
+        @test all(shift -> grid_of(TileKernels.doubled!, T, [(64, 64), (64, 128)]; integers = (shift,)) == (4,), (0, 40, 64))
+        # An index with the counter of a loop: a grid point is four tiles.
+        T = Tuple{A(2), A(2), C(64, 16)}
+        @test grid_of(TileKernels.four_tiles!, T, [(64, 256), (64, 256)]) == (4,)
+        @test grid_of(TileKernels.four_tiles!, T, [(64, 272), (64, 272)]) == (5,)
+        # A kernel that names no grid point has one.
+        @test grid_of(TileKernels.one_tile!, T, [(64, 16), (64, 16)]) == (1,)
+        # Only the stores that a launch makes count.
+        T3 = Tuple{A(2), A(2), A(2), Int, C(64, 16)}
+        @test grid_of(TileKernels.either!, T3, [(64, 64), (64, 128), (64, 128)]; integers = (0,)) == (4,)
+        @test grid_of(TileKernels.either!, T3, [(64, 64), (64, 128), (64, 128)]; integers = (1,)) == (8,)
+        # Where no store says how many points an axis has, the loads do.
+        @test grid_of(TileKernels.reversed!, T, [(64, 64), (64, 64)]) == (4,)
+        message = kernel_error(() -> grid_of(TileKernels.reversed_both!, T, [(64, 64), (64, 64)]))
+        @test occursin("does not follow from its loads and stores: none has an index that says how many points axis 1 has", message)
+        @test occursin(r"the store at \S*tile.jl:\d+ has an index along dimension 2 that falls as `nt.bid\(1\)` grows", message)
+        @test occursin("Launch it with `grid = (...)`", message)
+        # Two stores that disagree are named, each with its line.
+        T3 = Tuple{A(2), A(2), A(2), C(64, 16)}
+        @test grid_of(TileKernels.two_results!, T3, [(64, 64), (64, 64), (64, 64)]) == (4,)
+        message = kernel_error(() -> grid_of(TileKernels.two_results!, T3, [(64, 64), (64, 128), (64, 128)]))
+        first_store = findfirst(contains("nt.store(y, (1, j), t)"), readlines(@__FILE__))
+        @test occursin("they give axis 1 different numbers of points", message)
+        @test occursin("The store at $(@__FILE__):$first_store gives 4, for the 64 elements along dimension 2 of its array in tiles of 16", message)
+        @test occursin("the store at $(@__FILE__):$(first_store + 1) gives 8, for the 128 elements", message)
+        # A grid of two axes has a point for each core of a column along the first.
+        heads(d, n, count) = (
+            zeros(BFloat16, d, n), zeros(BFloat16, d, n), zeros(BFloat16, nt.attention_block(d, 16), 4), zeros(BFloat16, d, n),
+            zeros(BFloat16, d), 40, nt.Constant((d, 16, 16, count)),
+        )
+        @test IRON.tile_call(nt.attention_heads!, heads(64, 40, 4)).grid == (4, 3)
+        T = Tuple{A(2), A(2), C(32, 16)}
+        @test grid_of(TileKernels.two_axes!, T, [(128, 64), (128, 64)]) == (4, 4)
+        # With fewer tiles than a column has cores, the other cores compute in the padding.
+        @test grid_of(TileKernels.two_axes!, T, [(64, 40), (64, 40)]) == (4, 3)
+        message = kernel_error(() -> grid_of(TileKernels.two_axes!, T, [(160, 64), (160, 64)]))
+        @test occursin("give the grid (5, 4), and the first axis of a grid of two axes has 4 points", message)
+        # A grid that is given is taken as it is.
+        @test IRON.tile_call(nt.attention!, heads(64, 40, 2); grid = (2,)).grid == (2,)
+        # The kernels of the library in parts, and a convolution.
+        y, x = zeros(BFloat16, 32, 8), zeros(BFloat16, 64, 8)
+        parts = (y, zeros(BFloat16, 16 * 17, 8), x, y, nt.plus_residual, 4)
+        @test IRON.tile_call(nt.dense_parts!, (parts..., nt.Constant((16, 16, 16, 32)))).grid == (2,)
+        @test IRON.tile_call(nt.dense_columns_parts!, (parts..., nt.Constant((16, 2, 16, 32)))).grid == (4,)
+        kernel = IRON.ConvKernel{2, (28, 28, 1), (5, 5), 6, Nothing, BFloat16}()
+        g = IRON.conv_geometry(kernel)
+        conv = (zeros(BFloat16, g.output, 30), zeros(BFloat16, 16, g.blocks * (g.K + g.Q)), zeros(BFloat16, g.input, 30), nt.Constant(kernel))
+        @test IRON.tile_call(nt.conv!, conv).grid == (15,)
     end
 
     @testset "kernels that are rejected" begin
