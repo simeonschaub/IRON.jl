@@ -677,6 +677,28 @@ end
         @test !occursin("arith.cmpi", ir)
     end
 
+    @testset "`BFloat16` without BFloat16s" begin
+        # Julia has the type, and its `zero`, `isequal` and `hash` are methods of
+        # a package that a kernel need not load.
+        script = """
+        using IRON
+        const T = Tile{Core.BFloat16, Tuple{16}}
+        function halves!(a, b)
+            b[1] = a[1]
+            half = reinterpret(Core.BFloat16, 0x3f00)
+            vstore!(vload(Vec{16, Core.BFloat16}, a, 1) * vbroadcast(Vec{16, Core.BFloat16}, half), b, 1)
+            return nothing
+        end
+        of_in, of_out, rt = ObjectFifo{T}("in"), ObjectFifo{T}("out"), Runtime()
+        start!(rt, Worker(halves!, [consumer(of_in), producer(of_out)]))
+        fill!(rt, producer(of_in), 1)
+        drain!(rt, consumer(of_out), 2)
+        print(generate_mlir(Program(npu2, rt, [T, T])))
+        """
+        ir = readchomp(`$(Base.julia_cmd()) --startup-file=no --project=$(Base.active_project()) -e $script`)
+        @test occursin("memref.load", ir) && occursin("dense<5.000000e-01> : vector<16xbf16>", ir)
+    end
+
     @testset "globals" begin
         ir = lower(adds_const_global, Tuple{Buf, Buf})
         @test occursin("arith.constant 77 : i32", ir)

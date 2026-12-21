@@ -108,12 +108,14 @@ struct KernelContext
     ctx::IR.Context
     ir::RegionIR.IR
     values::Dict{RegionIR.Value, IR.Value}
-    constants::Dict{Tuple{DataType, Any}, IR.Value}
+    # Keyed by identity: the same type and bits. A `Dict` would compare and hash
+    # the values, for which `BFloat16` has methods only with BFloat16s loaded.
+    constants::IdDict{Tuple{DataType, Any}, IR.Value}
     indices::Dict{Any, IR.Value}
 end
 
 KernelContext(ctx::IR.Context, ir::RegionIR.IR) = KernelContext(
-    ctx, ir, Dict{RegionIR.Value, IR.Value}(), Dict{Tuple{DataType, Any}, IR.Value}(), Dict{Any, IR.Value}()
+    ctx, ir, Dict{RegionIR.Value, IR.Value}(), IdDict{Tuple{DataType, Any}, IR.Value}(), Dict{Any, IR.Value}()
 )
 
 # Nested regions inherit the enclosing block's definitions. Keep local
@@ -161,7 +163,8 @@ function lookup!(kc::KernelContext, block::IR.Block, v)
     v isa Union{Integer, AbstractFloat, Bool} ||
         throw(KernelError("cannot materialize $(repr(v))::$(typeof(v)) as an MLIR value"))
     key = (typeof(v), v)
-    haskey(kc.constants, key) && return kc.constants[key]
+    known = get(kc.constants, key, nothing)
+    known === nothing || return known
     op = arith.constant(; value = float_or_int_attr(kc.ctx, v), location = loc(kc.ctx))
     push!(block, op)
     result = IR.result(op, 1)
@@ -219,8 +222,13 @@ function float_or_int_attr(ctx::IR.Context, v)
         )
         return IR.Attribute(API.mlirIntegerAttrGet(type, v % Int64))
     end
-    return IR.Attribute(API.mlirFloatAttrDoubleGet(ctx, type, Float64(v)))
+    return IR.Attribute(API.mlirFloatAttrDoubleGet(ctx, type, as_double(v)))
 end
+
+# A `BFloat16` is the upper half of a `Float32`; its own conversions are methods
+# of BFloat16s.
+as_double(v::AbstractFloat) = Float64(v)
+as_double(v::Core.BFloat16) = Float64(reinterpret(Float32, UInt32(reinterpret(UInt16, v)) << 16))
 
 # Tiles are indexed from 1 like any Julia array, memrefs from 0, so every subscript
 # loses one on the way down. A literal index folds here; a computed one costs one
