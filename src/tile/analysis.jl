@@ -111,6 +111,18 @@ end
 
 tile_bytes(a::TileAccess) = prod(a.shape) * sizeof(a.eltype)
 
+# A view of a tile whose first element is computed: `length` elements from
+# element `offset` (from 0) on, of a tile of `within`. Where the offset is
+# affine, a launch checks that every view lies within its tile (see
+# `check_views`): a core has no bounds checks, and a view past the end of a tile
+# is other memory of the core.
+struct TileView
+    offset::Affine
+    length::Int
+    within::Int
+    line::String
+end
+
 # The loads and stores of a kernel in the order it makes them, as a tree: the
 # accesses of a loop are in a `LoopNode`, and those under a condition that is
 # known when a launch starts in a `BranchNode`.
@@ -153,6 +165,7 @@ struct TileKernel
     integers::Vector{Int}
     floats::Vector{Int}
     axes::Int                   # the grid axes the kernel names
+    views::Vector{TileView}
 end
 
 # --- reading the code ------------------------------------------------------------------
@@ -494,8 +507,17 @@ function tile_kernel(@nospecialize(f), @nospecialize(argtypes); splice = nothing
         Dict{RegionIR.Value, Any}(), Dict{RegionIR.Value, Bool}(), TileAccess[], String[], 0,
     )
     order = read_region!(reader, RegionIR.ROOT, Int[])
+    views = TileView[]
     RegionIR.walk(ir) do op
         k = RegionIR.kind(ir, op)
+        if called(ir, op) === tile_view
+            args = collect(Any, RegionIR.operands(ir, op, :args))
+            T, S = RegionIR.type(ir, RegionIR.result(ir, op)), RegionIR.type(ir, args[2])
+            offset = affine(reader, args[3])
+            # A constant offset is checked as the core is compiled.
+            (offset isa Affine && !is_constant(offset) && T isa DataType && T <: Tile && S isa DataType && S <: Tile) &&
+                push!(views, TileView(offset, length(T), length(S), kernel_line(ir, op)))
+        end
         if k == k"nputile.bid" || k == k"nputile.num_blocks"
             axis = constant_operand(ir, RegionIR.operand(ir, op, :axis))
             axis isa Int && (reader.axes = max(reader.axes, axis))
@@ -517,7 +539,7 @@ function tile_kernel(@nospecialize(f), @nospecialize(argtypes); splice = nothing
         push!(reader.problems, "it stores nothing: a kernel has a `nt.store` for what it computes")
     isempty(reader.problems) || throw(KernelError(kernel_problems(f, reader.problems)))
     id = @atomic TILE_KERNEL_IDS.count += 1
-    kernel = TileKernel(id, f, argtypes, ir, reader.accesses, reader.loops, order, arrays, integers, floats, reader.axes)
+    kernel = TileKernel(id, f, argtypes, ir, reader.accesses, reader.loops, order, arrays, integers, floats, reader.axes, views)
     @lock KERNELS_BY_ID_LOCK (KERNELS_BY_ID[id] = kernel)
     return kernel
 end
@@ -833,6 +855,7 @@ function plan_launch(kernel::TileKernel; sizes, grid, integers = (), reach = gri
         )
     end
     check_ends(mappings)
+    check_views(env, reach, trips)
     # Every grid point stores its own tiles, or two cores would write the same elements.
     for m in mappings
         m.access.kind === :store || continue
@@ -845,6 +868,35 @@ function plan_launch(kernel::TileKernel; sizes, grid, integers = (), reach = gri
         )
     end
     return LaunchPlan(kernel, grid, reach, mappings, trips, env)
+end
+
+# Check that the views of the kernel of `env` with computed offsets lie within
+# their tiles for every grid point of `reach` and every iteration of the loops.
+# A loop that takes no tile has its iterations from the launch's values too.
+function check_views(env::LaunchValues, reach::Dims, trips::Dict{Int, Int})
+    kernel = env.kernel
+    trips = copy(trips)
+    for view in kernel.views
+        span(v, c) = v isa LaunchValue ? (n = Int(launch_value(env, v.value)); (n, n)) : variable_range(v, reach, trips, c)
+        loops = Int[v.loop for v in keys(view.offset.terms) if v isa LoopCounter]
+        for l in loops
+            haskey(trips, l) || (trips[l] = loop_trips(env, kernel.loops[l]))
+        end
+        # A view in a loop that a launch does not run is not made.
+        any(l -> trips[l] == 0, loops) && continue
+        terms = view.offset.terms
+        low = evaluate_affine(view.offset, Dict{IndexVariable, Int}(v => first(span(v, c)) for (v, c) in terms))
+        high = evaluate_affine(view.offset, Dict{IndexVariable, Int}(v => last(span(v, c)) for (v, c) in terms))
+        (low >= 0 && high + view.length <= view.within) || throw(
+            KernelError(
+                "the view at $(view.line) of $(view.length) elements reaches from element $low to $(high + view.length - 1) \
+                of a tile of $(view.within) in this launch: a loop of the kernel runs more often than its tile has room for. \
+                Count the iterations from what the tile holds, not from the size of an array, which a launch may pad for \
+                another stage"
+            )
+        )
+    end
+    return nothing
 end
 
 # Tiles that overlap and have the same index, shape and step belong together

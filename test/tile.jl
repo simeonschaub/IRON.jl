@@ -19,6 +19,16 @@ module TileKernels
     relu(x) = max(x, zero(x))
     relu_bias(acc, b) = BFloat16.(relu.(acc .+ Float32.(b)))
 
+    # Sums of `M` tiles of rows held side by side, stored for as many tiles as
+    # the result has: more than it holds if the result has more rows.
+    function held_columns!(y, M)
+        j, sums = nt.bid(1), zeros(BFloat16, 16, 16 * M)
+        for i in 1:nt.num_tiles(y, 1, (16, 16))
+            nt.store(y, (i, j), nt.subtile(sums, (1, 16 * (i - 1) + 1), (16, 16)))
+        end
+        return nothing
+    end
+
     # A dense layer with the weights and the bias as arrays of their own.
     function dense_columns!(y, W, x, b, f::F, tiles) where {F}
         tm, tn, K = tiles
@@ -582,6 +592,13 @@ end
         @test occursin("tile.jl:", message)
         shared = IRON.tile_kernel(TileKernels.shared_store!, T2)
         @test occursin("does not depend on `nt.bid(1)`", kernel_error(() -> IRON.plan_launch(shared; sizes = [(64, 16), (64, 64)], grid = (4,))))
+
+        # A view past the end of its tile, which a core does not check: a
+        # result padded for another stage has more tiles than are held.
+        held = IRON.tile_kernel(TileKernels.held_columns!, Tuple{A(2), typeof(nt.Constant(2))})
+        @test IRON.plan_launch(held; sizes = [(32, 32)], grid = (2,)) isa IRON.LaunchPlan
+        message = kernel_error(() -> IRON.plan_launch(held; sizes = [(48, 32)], grid = (2,)))
+        @test occursin("reaches from element 0 to 767 of a tile of 512", message) && occursin("tile.jl:", message)
 
         # Tiles that a core has no memory for.
         big = IRON.tile_kernel(nt.layernorm!, Tuple{A(2), A(2), typeof(nt.Constant((512, 16)))})
