@@ -91,6 +91,42 @@ NPUArray{T}(::UndefInitializer, dims::Dims) where {T} = _npu_empty(T, dims)
 NPUArray{T}(u::UndefInitializer, ::Type{Tile{T, Dims}}) where {T, Dims} =
     NPUArray{T}(u, size(Tile{T, Dims}))
 
+# --- arrays of the host's memory ------------------------------------------------
+
+# The alignment in bytes of the memory that the driver makes a buffer of: a page
+# of the system.
+const PAGE_SIZE = 4096
+
+"""
+    IRON.aligned_array(T, dims...) -> Array{T}
+
+An `Array{T}` of the size `dims` whose memory starts at a multiple of 4096
+bytes, a page of the system, with contents that are not defined: an array that
+[`unsafe_wrap(NPUArray, A)`](@ref Base.unsafe_wrap(::Type{NPUArray}, ::Array))
+takes. It is an ordinary `Array` in every other way, and the garbage collector
+frees its memory. `T` is a type whose values are stored as their bits
+(`isbitstype`).
+
+```julia
+A = IRON.aligned_array(Float32, 512, 1024)
+a = unsafe_wrap(NPUArray, A)
+```
+"""
+aligned_array(::Type{T}, dims::Integer...) where {T} = aligned_array(T, map(Int, dims))
+
+function aligned_array(::Type{T}, dims::Dims) where {T}
+    isbitstype(T) || throw(ArgumentError("an aligned array is of an `isbitstype` element type, and `$T` is not one"))
+    all(>=(0), dims) || throw(ArgumentError("the dimensions of an array are not negative, and these are $dims"))
+    nbytes = reduce(Base.checked_mul, dims; init = sizeof(T))
+    memory = Ref{Ptr{Cvoid}}(C_NULL)
+    # An allocation of no bytes may give no pointer, so there is always a byte.
+    status = @ccall posix_memalign(memory::Ptr{Ptr{Cvoid}}, PAGE_SIZE::Csize_t, max(nbytes, 1)::Csize_t)::Cint
+    status == 0 || throw(OutOfMemoryError())
+    # `posix_memalign` gives memory for `free`, which is what an array that owns
+    # its memory calls.
+    return unsafe_wrap(Array, Ptr{T}(memory[]), dims; own = true)
+end
+
 """
     buffer(a::NPUArray) -> XRT.XRTWrap.BO
 
