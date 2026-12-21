@@ -171,13 +171,54 @@ end
 
 read_operand!(kc, block, o) = lookup!(kc, block, julia_operand(kc.ir, o))
 
+# The values `os` that a region or a loop passes to `slots`, the results or
+# arguments that take them. One is absent on a path after which nothing reads the
+# slot, but MLIR has a value there, so it is zero: a variable that a path may read
+# before it is assigned has a check of its own, which is not compiled.
+function read_slots!(kc::KernelContext, block::IR.Block, os, slots)
+    return IR.Value[
+        o isa RegionIR.Absent ? emit_zero!(kc, block, mlir_type(kc.ctx, RegionIR.type(kc.ir, slot))) :
+            read_operand!(kc, block, o) for (o, slot) in zip(os, slots)
+    ]
+end
+
+# Whether `type` is one of the float types of MLIR that a kernel has. The MLIR of
+# Julia 1.12 has no `mlirTypeIsAFloat`.
+is_float_type(type::IR.Type) =
+    any(is -> is(type), (IR.isbf16, IR.isf16, IR.isf32, IR.isf64, IR.isf8e4m3fn, IR.isf8e5m2))
+
+# The zero of an MLIR type: of a number, or of each lane of a vector.
+function emit_zero!(kc::KernelContext, block::IR.Block, type::IR.Type)
+    value = zero_attr(kc.ctx, type)
+    value === nothing && throw(KernelError("a value of type $type that is undefined on some path"))
+    return push_result!(block, arith.constant(; value, location = loc(kc.ctx)))
+end
+function zero_attr(ctx::IR.Context, type::IR.Type)
+    is_float_type(type) && return IR.Attribute(API.mlirFloatAttrDoubleGet(ctx, type, 0.0))
+    (API.mlirTypeIsAInteger(type) || API.mlirTypeIsAIndex(type)) &&
+        return IR.Attribute(API.mlirIntegerAttrGet(type, 0))
+    API.mlirTypeIsAVector(type) || return nothing
+    lane = zero_attr(ctx, IR.Type(API.mlirShapedTypeGetElementType(type)))
+    return IR.Attribute(API.mlirDenseElementsAttrSplatGet(type, lane))
+end
+
 # MLIR.jl's float attribute constructor derives the MLIR type from the Julia type
 # itself, which does not reach the element types `mlir_eltype` adds (FP8 among
 # them), so the attribute is built against an explicit type instead. MLIR rounds
 # the double to the target format.
 function float_or_int_attr(ctx::IR.Context, v)
     type = mlir_type(ctx, typeof(v))
-    v isa AbstractFloat || return IR.Attribute(v, type)
+    if !(v isa AbstractFloat)
+        # MLIR takes 64 bits, those of an unsigned integer as those of a signed one, and
+        # extends them with zeros to a wider type.
+        sizeof(v) <= 8 || 0 <= v <= typemax(Int64) || throw(
+            KernelError(
+                "the constant $(repr(v)) of $(typeof(v)) cannot be compiled: of a type \
+                wider than 64 bits, only numbers from 0 to typemax(Int64) can"
+            )
+        )
+        return IR.Attribute(API.mlirIntegerAttrGet(type, v % Int64))
+    end
     return IR.Attribute(API.mlirFloatAttrDoubleGet(ctx, type, Float64(v)))
 end
 
@@ -375,6 +416,17 @@ function emit_call!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
     if fn === Core.Intrinsics.bitcast
         source = lookup!(kc, block, ops[2])
         out = mlir_type(kc.ctx, T)
+        # `Int` is an `index`, which only an integer is cast to and from.
+        index, wide = IR.IndexType(; context = kc.ctx), IR.Type(Int64; context = kc.ctx)
+        if (IR.type(source) == index) != (out == index)
+            cast(v, type) = push_result!(block, arith.index_cast(v; out = type, location = loc(kc.ctx)))
+            IR.type(source) == index && (source = cast(source, wide))
+            if out == index
+                IR.type(source) == wide ||
+                    (source = push_result!(block, arith.bitcast(source; out = wide, location = loc(kc.ctx))))
+                source = cast(source, index)
+            end
+        end
         kc.values[ssa] = IR.type(source) == out ? source :
             push_result!(block, arith.bitcast(source; out, location = loc(kc.ctx)))
         return nothing
@@ -515,6 +567,8 @@ function emit_op!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
                 kernel (a closure that captures variables is constructed unless it is inlined)"
             )
         )
+    elseif k == k"julia.throw_undef_if_not"
+        throw(KernelError("a variable may be read before it is assigned: assign it before the loop or the `if`"))
     elseif !RegionIR.isterminator(k)
         # Even an operation with no results can have effects, such as an undefined-variable check.
         throw(KernelError("no lowering for $k"))
@@ -537,8 +591,8 @@ function build_body!(kc::KernelContext, r::RegionIR.Region)
     return block, inner
 end
 
-# Emit the scf.yield closing a structured region, returning the yielded values.
-function emit_yield!(kc::KernelContext, block::IR.Block, r::RegionIR.Region)
+# Emit the scf.yield closing a structured region, which passes its values to `slots`.
+function emit_yield!(kc::KernelContext, block::IR.Block, r::RegionIR.Region, slots)
     ir = kc.ir
     term = RegionIR.terminator(ir, r)
     k = RegionIR.kind(ir, term)
@@ -547,9 +601,7 @@ function emit_yield!(kc::KernelContext, block::IR.Block, r::RegionIR.Region)
             "no lowering for $k (a kernel that returns early or throws)", source_at(ir, term)
         )
     )
-    values = IR.Value[
-        read_operand!(kc, block, o) for o in RegionIR.operands(ir, term, :values)
-    ]
+    values = read_slots!(kc, block, RegionIR.operands(ir, term, :values), slots)
     push!(block, scf.yield(values; location = loc(kc.ctx)))
     return values
 end
@@ -567,11 +619,12 @@ function emit_for!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
     ir = kc.ir
     bound(role) = read_operand!(kc, block, RegionIR.operand(ir, op, role))
     lower, upper, step = bound(:lower), bound(:upper), bound(:step)
-    inits = IR.Value[read_operand!(kc, block, o) for o in RegionIR.operands(ir, op, :init)]
+    results = RegionIR.results(ir, op)
+    inits = read_slots!(kc, block, RegionIR.operands(ir, op, :init), results)
 
     r = RegionIR.region(ir, op, :body)
     body, inner = build_body!(kc, r)
-    emit_yield!(inner, body, r)
+    emit_yield!(inner, body, r, results)
 
     mop = scf.for_(
         lower, upper, step, inits;
@@ -586,16 +639,17 @@ end
 # loop results on exit. Only the body's yield must match the initializers.
 function emit_while!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
     ir = kc.ir
-    inits = IR.Value[read_operand!(kc, block, o) for o in RegionIR.operands(ir, op, :init)]
     before = RegionIR.region(ir, op, :before)
     after = RegionIR.region(ir, op, :after)
+    carried = RegionIR.arguments(ir, before)
+    inits = read_slots!(kc, block, RegionIR.operands(ir, op, :init), carried)
     test, test_kc = build_body!(kc, before)
     term = RegionIR.terminator(ir, before)
     cond = read_operand!(test_kc, test, RegionIR.operand(ir, term, :cond))
-    payload = IR.Value[read_operand!(test_kc, test, o) for o in RegionIR.operands(ir, term, :payload)]
+    payload = read_slots!(test_kc, test, RegionIR.operands(ir, term, :payload), RegionIR.arguments(ir, after))
     push!(test, scf.condition(cond, payload; location = loc(kc.ctx)))
     body, body_kc = build_body!(kc, after)
-    emit_yield!(body_kc, body, after)
+    emit_yield!(body_kc, body, after, carried)
 
     mop = scf.while_(
         inits; results = IR.Type[IR.type(v) for v in payload],
@@ -612,9 +666,10 @@ function emit_if!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
     then_r, else_r = RegionIR.region(ir, op, :then), RegionIR.region(ir, op, :else)
 
     then_block, then_kc = build_body!(kc, then_r)
-    then_yields = emit_yield!(then_kc, then_block, then_r)
+    results = RegionIR.results(ir, op)
+    then_yields = emit_yield!(then_kc, then_block, then_r, results)
     else_block, else_kc = build_body!(kc, else_r)
-    emit_yield!(else_kc, else_block, else_r)
+    emit_yield!(else_kc, else_block, else_r, results)
 
     mop = scf.if_(
         cond_value;

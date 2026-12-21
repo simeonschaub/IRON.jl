@@ -227,7 +227,7 @@ function checked_counter!(a::Buf, b::Buf)
 end
 
 # Reading y on the false branch would throw. Testing `@isdefined(y)` is safe.
-const MAYBE_UNDEFINED_LINE = @__LINE__() + 2
+const MAYBE_UNDEFINED_LINE = @__LINE__() + 5
 function maybe_undefined(a::Buf, b::Buf)
     if a[1] > Int32(0)
         y = Int32(7)
@@ -1603,10 +1603,10 @@ end
     include("loops.jl")
 
     @testset "undefined variables" begin
-        @test_throws "undefined on some path at $(@__FILE__):$MAYBE_UNDEFINED_LINE" lower(
+        @test_throws ["may be read before it is assigned", "at $(@__FILE__):$MAYBE_UNDEFINED_LINE"] lower(
             maybe_undefined, Tuple{Buf, Buf}
         )
-        @test_throws "no lowering for julia.throw_undef_if_not at $(@__FILE__):$UNDEF_CHECK_LINE" lower(
+        @test_throws ["may be read before it is assigned", "at $(@__FILE__):$UNDEF_CHECK_LINE"] lower(
             maybe_undefined_nothing, Tuple{Buf, Buf}
         )
         for x in (-1, 0, 1)

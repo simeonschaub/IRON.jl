@@ -33,6 +33,91 @@ function square_ceiling!(a::Buf, b::Buf)
     return nothing
 end
 
+# Conditions with `&&` that choose a value: a path that leaves the first
+# condition assigns nothing to what only the other paths read.
+function chosen_values!(a::Buf, b::Buf)
+    s = Int32(0)
+    for i in 1:32
+        b[i] = (a[i] > Int32(4) && a[i] < Int32(9)) ? a[i] * Int32(2) : a[i] + Int32(100)
+        if a[i] > Int32(3) && a[i] < Int32(20) && a[i] != Int32(7)
+            s += a[i]
+        else
+            s -= Int32(1)
+        end
+    end
+    b[33] = s
+    return nothing
+end
+
+function chosen_lanes!(a::Buf, b::Buf)
+    for i in 1:16:64
+        v = vload(Vec{16, Int32}, a, i)
+        vstore!((a[i] > Int32(4) && a[i] < Int32(40)) ? v + v : v - Int32(1), b, i)
+    end
+    return nothing
+end
+
+# The range is not empty, so that `x` is assigned.
+function last_assigned!(a::Buf, b::Buf)
+    local x
+    for i in 1:4
+        x = a[i]
+    end
+    b[1] = x
+    return nothing
+end
+
+# `UInt64` constants above `typemax(Int64)`, and conversions between it and `Int`.
+function unsigned64!(a::Buf, b::Buf)
+    for i in UInt64(1):(a[1] % UInt64)
+        b[i % Int] = Int32(3)
+    end
+    x = ~(Int(a[2]) % UInt64)
+    b[20] = (x ÷ 0x0000010000000000) % Int32
+    b[21] = (x % Int) % Int32
+    b[22] = reinterpret(Int, xor(x, 0xffffffffffffffff)) % Int32
+    return nothing
+end
+
+# A value of the type `T` that a condition with `&&` chooses, of `x` and `y` of the
+# tile `t`, for each type that a slot can have.
+struct ChosenOf{T} end
+function (::ChosenOf{T})(a::Buf, t::Tile) where {T}
+    for i in 1:16:48
+        x, y = T <: Vec ? (vload(T, t, i), vload(T, t, i + 16)) : (t[i], t[i + 1])
+        v = (a[i] > Int32(4) && a[i] < Int32(9)) ? x : y
+        T <: Vec ? vstore!(v, t, i) : (t[i] = v)
+    end
+    return nothing
+end
+function chosen_bools!(a::Buf, b::Buf)
+    for i in 1:32
+        v = (a[i] > Int32(4) && a[i] < Int32(9)) ? a[i] > Int32(6) : a[i] < Int32(2)
+        b[i] = ifelse(v, Int32(1), Int32(0))
+    end
+    return nothing
+end
+
+# `Float64` and `Int` reinterpreted as each other.
+function reinterpreted64!(a::Buf, b::Buf)
+    x = reinterpret(Int, Float64(a[1]) * 2.0)
+    b[1] = ((x % UInt64) ÷ 0x0000000100000000) % Int32
+    b[2] = unsafe_trunc(Int32, reinterpret(Float64, Int(a[2]) % Int + 0x4000000000000000 % Int))
+    return nothing
+end
+
+# 128-bit constants: one of 64 bits, and one wider, which MLIR cannot take.
+function narrow128!(a::Buf, b::Buf)
+    b[1] = (UInt128(a[1] % UInt32) | UInt128(0x7000000000000000)) % Int32
+    return nothing
+end
+function wide128!(a::Buf, b::Buf)
+    x = UInt128(a[1] % UInt32) | 0x00000007000000000000000000000000
+    b[1] = (x ÷ 0x00000001000000000000000000000000) % Int32
+    return nothing
+end
+negative128!(a::Buf, b::Buf) = (b[1] = (Int128(a[1]) + Int128(-5)) % Int32; nothing)
+
 function last_step!(a::Buf, b::Buf)
     for i in (typemax(Int) - 9):3:typemax(Int)
         b[i - (typemax(Int) - 10)] = Int32(1)
@@ -343,6 +428,48 @@ end
         )
         @test b[1:18] == [w[i] % Int32 for w in walks for i in 1:2]
     end
+end
+
+@testset "values that some paths leave unassigned" begin
+    a = collect(Int32, 1:1024)
+    b = zeros(Int32, 1024)
+    run_kernel(chosen_values!, Tuple{Buf, Buf}, a, b)
+    @test b[1:32] == [4 < x < 9 ? 2x : x + 100 for x in 1:32]
+    @test b[33] == sum(3 < x < 20 && x != 7 ? x : -1 for x in 1:32)
+    run_kernel(chosen_lanes!, Tuple{Buf, Buf}, a, b)
+    @test b[1:64] == [16 < x <= 48 ? 2x : x - 1 for x in 1:64]
+    run_kernel(last_assigned!, Tuple{Buf, Buf}, a, b)
+    @test b[1] == 4
+end
+
+@testset "64-bit unsigned integers" begin
+    for (n, x) in ((5, 3), (0, -9))
+        a, b = Int32[n; x; 3:1024], zeros(Int32, 1024)
+        run_kernel(unsigned64!, Tuple{Buf, Buf}, a, b)
+        y = ~(x % UInt64)
+        @test b[1:19] == [i <= n ? 3 : 0 for i in 1:19]
+        @test b[20:22] == [(y >> 40) % Int32, y % Int32, x]
+    end
+end
+
+@testset "chosen values of each type" begin
+    for T in (Float32, Float64, BFloat16, Int, UInt64, Vec{16, Float32})
+        @test lower(ChosenOf{T}(), Tuple{Buf, Tile{T <: Vec ? Float32 : T, Tuple{64}}}) isa AbstractString
+    end
+    a, b = collect(Int32, 1:1024), zeros(Int32, 1024)
+    run_kernel(chosen_bools!, Tuple{Buf, Buf}, a, b)
+    @test b[1:32] == [(4 < x < 9 ? x > 6 : x < 2) for x in 1:32]
+end
+
+@testset "64-bit reinterpretations and 128-bit constants" begin
+    a, b = Int32[3; 1; 3:1024], zeros(Int32, 1024)
+    run_kernel(reinterpreted64!, Tuple{Buf, Buf}, a, b)
+    @test b[1] == reinterpret(Int, 6.0) >> 32
+    @test b[2] == unsafe_trunc(Int32, reinterpret(Float64, 1 + 0x4000000000000000 % Int))
+    run_kernel(narrow128!, Tuple{Buf, Buf}, a, b)
+    @test b[1] == 3
+    @test_throws ["0x00000007000000000000000000000000", "only numbers from 0 to typemax(Int64)"] lower(wide128!, Tuple{Buf, Buf})
+    @test_throws "the constant -5 of Int128" lower(negative128!, Tuple{Buf, Buf})
 end
 
 @testset "the last element of a stepped range" begin
