@@ -44,25 +44,40 @@ const OBJECT_COST = 48
 const LOOP_TURNS = 8
 
 """
-    shared_object_bytes(sizes, depths) -> Int
+    shared_object_bytes(sizes, depths; fits = Returns(true)) -> Int
 
 The bytes of an object of the stream that the cores of a column share, for
 loads of tiles of `sizes` bytes that are in `depths` loops of their kernels:
 those of the largest tile, or a part of it where that saves a quarter of what
 the stream moves. A smaller tile is sent as a whole object, so next to a much
 larger tile most of what is sent for it is padding; with smaller objects the
-larger tile is several, which a core copies into one tile.
+larger tile is several, which a core copies into one tile. `fits` says of the
+bytes of an object whether the tiles can be sent in such (see `whole_steps`).
 """
-function shared_object_bytes(sizes::Vector{Int}, depths::Vector{Int})
+function shared_object_bytes(sizes::Vector{Int}, depths::Vector{Int}; fits = Returns(true))
     largest = maximum(sizes)
     cost(object) = sum(((s, depth),) -> LOOP_TURNS^depth * cld(s, object) * (object + OBJECT_COST), zip(sizes, depths))
     best = largest
     for parts in (2, 4, 8, 16)
         object = largest ÷ parts
-        (largest % parts == 0 && object % 64 == 0 && all(s -> s <= object || s % object == 0, sizes)) || continue
+        (largest % parts == 0 && object % 64 == 0 && all(s -> s <= object || s % object == 0, sizes) && fits(object)) || continue
         cost(object) < cost(best) && (best = object)
     end
     return 4 * cost(best) <= 3 * cost(largest) ? best : largest
+end
+
+# Whether the tile of `a` is no larger than an object of `object` bytes, or
+# whole steps of one of its dimensions in such objects: a transfer moves it as
+# those (see `access_parts`).
+function whole_steps(a::TileAccess, object::Int)
+    bytes = tile_bytes(a)
+    bytes <= object && return true
+    bytes % object == 0 || return false
+    X = object ÷ sizeof(a.eltype)
+    return any(eachindex(a.shape)) do e
+        below = prod(a.shape[1:(e - 1)]; init = 1)
+        X % below == 0 && X ÷ below <= a.shape[e] && a.shape[e] % (X ÷ below) == 0
+    end
 end
 
 """
@@ -84,21 +99,11 @@ function out_object_bytes(stores::Vector{TileAccess}, ::Type{T}) where {T}
     largest = maximum(sizes)
     least = max(minimum(sizes), maximum((s for (a, s) in zip(stores, sizes) if a.eltype !== T); init = 64))
     padded(object) = sum((LOOP_TURNS^length(a.loops) for (a, s) in zip(stores, sizes) if s % object != 0); init = 0)
-    # Whether a tile of `a` of `s` bytes is whole steps of one of its dimensions in objects of `object` bytes.
-    function steps(a, s, object)
-        s <= object && return true
-        s % object == 0 || return false
-        X = object ÷ sizeof(a.eltype)
-        return any(eachindex(a.shape)) do e
-            below = prod(a.shape[1:(e - 1)]; init = 1)
-            X % below == 0 && X ÷ below <= a.shape[e] && a.shape[e] % (X ÷ below) == 0
-        end
-    end
     best = largest
     for parts in (2, 4, 8, 16)
         object = largest ÷ parts
         (largest % parts == 0 && object % 64 == 0 && object >= least) || continue
-        all(((a, s),) -> steps(a, s, object), zip(stores, sizes)) || continue
+        all(a -> whole_steps(a, object), stores) || continue
         padded(object) < padded(best) && (best = object)
     end
     return best
@@ -125,7 +130,11 @@ function design_streams(kernels::Vector{TileKernel})
         bytes[slot] = max(bytes[slot], tile_bytes(a))
     end
     shared = filter(a -> access_slot(a) == SHARED_STREAM, accesses)
-    isempty(shared) || (bytes[SHARED_STREAM] = shared_object_bytes(map(tile_bytes, shared), map(a -> length(a.loops), shared)))
+    isempty(shared) || (
+        bytes[SHARED_STREAM] = shared_object_bytes(
+            map(tile_bytes, shared), map(a -> length(a.loops), shared); fits = object -> all(a -> whole_steps(a, object), shared),
+        )
+    )
     stores = filter(a -> access_slot(a) == OUT_STREAM, accesses)
     isempty(stores) || (bytes[OUT_STREAM] = out_object_bytes(stores, eltypes[OUT_STREAM]))
     chunks = Int[eltypes[slot] === nothing ? 0 : cld(bytes[slot], sizeof(eltypes[slot])) for slot in 1:3]

@@ -482,6 +482,10 @@ end
         # A small tile that is loaded once does not make the objects smaller.
         @test IRON.shared_object_bytes([8192, 1024], [1, 0]) == 8192
         @test IRON.shared_object_bytes([8256], [1]) == 8256
+        # Nor are they a part of the larger tile that is not whole columns of
+        # it, which no transfer moves: 25 columns of 100, not 12 and a half.
+        T100 = Tuple{A(2), A(2), A(2), A(1), typeof(TileKernels.relu_bias), typeof(nt.Constant((64, 16, 100)))}
+        @test IRON.design_streams([IRON.tile_kernel(TileKernels.dense_columns!, T100)]).chunks[2] == 64 * 25
         # The objects of results are smaller than the largest tile where fewer
         # tiles are padded to them, no smaller than the smallest tile, and one
         # for a tile of another element type.
