@@ -524,8 +524,10 @@ const TILE_DRAFT = Base.ScopedValues.ScopedValue{Union{Nothing, Int}}(nothing)
 const DRAFT_COLUMNS = Base.ScopedValues.ScopedValue(4)
 draft_columns(N::Int) = min(DRAFT_COLUMNS[], prevpow(2, N))
 
-# The most columns of a tile that the kernel of a stage of `N` columns is tried with.
-most_columns(N::Int) = TILE_DRAFT[] === nothing ? NPUTile.dealt_columns(N) : draft_columns(N)
+# The most columns of a tile that the kernel of a stage of `N` columns is tried
+# with: as many as leave a grid point for each of the 32 cores, and at most a
+# vector of them.
+most_columns(N::Int) = TILE_DRAFT[] === nothing ? clamp(prevpow(2, max(1, N ÷ (CORE_COLUMNS * CORE_ROWS))), 1, NPUTile.TILE_LANES) : draft_columns(N)
 
 # Whether the stages of a run are made calls of tile kernels: not in a dry
 # run, which records them, and not on a shared design of kinds, which is one

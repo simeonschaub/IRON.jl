@@ -500,16 +500,19 @@ const PROGRAM = Base.ScopedValues.ScopedValue{Union{Nothing, Vector{TileCall}}}(
 """
     IRON.tile_call(f, args; grid = nothing) -> TileCall
 
-The call of the tile kernel `f` that `@npu` and `@tile` make: a library kernel
-that is called without its tile sizes gets those it takes by default, as an
-[`nt.Constant`](@ref) after `args`, and the grid is `grid` or the one that
-follows from the kernel's stores and the sizes of the arrays (see
-[`infer_grid`](@ref)).
+The call of the tile kernel `f` that `@npu` and `@tile` make. Tile sizes that
+are an [`nt.Search`](@ref), or those of a library kernel that is called
+without them (see [`nt.search`](@ref)), are the ones the cost model of a
+launch estimates to be fastest, as an [`nt.Constant`](@ref); where no grid is
+given, so is the library kernel, of those that compute the same (of
+`nt.attention!` also with its tile sizes given). The grid is
+`grid` or the one that follows from the kernel's stores and the sizes of the
+arrays (see [`infer_grid`](@ref)).
 """
 function tile_call(f, args::Tuple; grid = nothing)
-    grid === nothing && (f = preferred_kernel(f, args...))
-    if applicable(default_tiles, f, args...)
-        args = (args..., Constant(default_tiles(f, args...)))
+    if any(a -> a isa Search, args) || applicable(search, f, args...) ||
+            (grid === nothing && length(alternatives_given(f)) > 1)
+        return searched_call(f, args; grid)
     end
     grid === nothing && (grid = inferred_grid(f, args))
     return TileCall(f, args, Dims(grid))
@@ -517,9 +520,9 @@ end
 
 # Whether `@npu f(args...)` without options launches the tile kernel `f`,
 # rather than runs the program `f`: `f` is a library kernel, or has a constant
-# among its arguments, which only a kernel takes.
+# or a search of tile sizes among its arguments, which only a kernel takes.
 is_kernel_call(f, args::Tuple) =
-    any(a -> a isa Constant, args) || applicable(default_tiles, f, args...)
+    any(a -> a isa Constant || a isa Search, args) || applicable(search, f, args...)
 
 """
     IRON.run_program(f, args...; design = nothing)

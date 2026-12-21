@@ -23,6 +23,7 @@ import IRON.NPUTile as nt
 @tile
 NPUTile
 NPUTile.Constant
+NPUTile.Search
 NPUTile.TileArray
 NPUTile.design
 ```
@@ -67,8 +68,7 @@ NPUTile.attend_block
 NPUTile.attend_block!
 NPUTile.ATTENTION_HIDDEN
 NPUTile.conv!
-NPUTile.preferred_kernel
-NPUTile.default_tiles
+NPUTile.search
 ```
 
 ## Reflection
@@ -80,6 +80,5 @@ NPUTile.default_tiles
 @device_code_sequence
 NPUTile.report
 NPUTile.candidates
-NPUTile.candidate_tiles
 program_memory
 ```

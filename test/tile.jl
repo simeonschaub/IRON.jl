@@ -107,6 +107,18 @@ module TileKernels
         return nothing
     end
 
+    function scaled!(y, x, tiles)
+        j = nt.bid(1)
+        nt.store(y, (1, j), nt.load(x, (1, j), tiles) .* 2.0f0)
+        return nothing
+    end
+
+    function shifted_scale!(y, x, k, tiles)
+        j = nt.bid(1)
+        nt.store(y, (1, j), nt.load(x, (1, j), tiles) .* Float32(k))
+        return nothing
+    end
+
     function padded_load!(y, x, tiles)
         nt.store(y, (1, nt.bid(1)), nt.load(x, (1, nt.bid(1)), tiles; padding_mode = :zero))
         return nothing
@@ -669,25 +681,22 @@ end
 
     @testset "tile sizes" begin
         y, x = zeros(BFloat16, 128, 64), zeros(BFloat16, 128, 64)
-        # As many columns as a core normalizes at a time, or fewer where
-        # there are few columns, so that every core has a grid point.
-        @test nt.default_tiles(nt.layernorm!, y, x) == (128, 2)
-        @test nt.default_tiles(nt.layernorm!, zeros(BFloat16, 128, 1024), zeros(BFloat16, 128, 1024)) == (128, 16)
-        @test nt.default_tiles(nt.layernorm!, zeros(BFloat16, 512, 400), zeros(BFloat16, 512, 400)) == (512, 4)
-        @test nt.default_tiles(nt.layernorm!, zeros(BFloat16, 512, 4), zeros(BFloat16, 512, 4)) == (512, 1)
         @test nt.dense_rows(zeros(BFloat16, 512, 128)) == 64 && nt.dense_rows(zeros(BFloat16, 64, 16)) == 64 &&
             nt.dense_rows(zeros(BFloat16, 128, 512)) == 16
-        # A dense layer is dealt by its columns or by the rows of its weights:
-        # by what gives more grid points.
+        # A dense layer is dealt by its columns or by the rows of its weights,
+        # whichever of the two kernels is asked for.
         wb, relu_biased = zeros(BFloat16, 64 * 129, 8), nt.Biased(TileKernels.relu)
-        for (N, kernel, tiles, grid) in ((1024, nt.dense_columns!, (64, 16, 128), (64,)), (16, nt.dense_columns!, (64, 1, 128), (16,)), (2, nt.dense!, (64, 16, 128), (8,)))
-            args = (zeros(BFloat16, 512, N), wb, zeros(BFloat16, 128, N), identity, relu_biased)
-            for asked in (nt.dense!, nt.dense_columns!)
-                call = IRON.tile_call(asked, args)
-                @test call.f === kernel && call.args[end] === nt.Constant(tiles) && call.grid == grid
-            end
+        dense_args(N) = (zeros(BFloat16, 512, N), wb, zeros(BFloat16, 128, N), identity, relu_biased)
+        for N in (1024, 16, 1)
+            calls = [IRON.tile_call(asked, dense_args(N)) for asked in (nt.dense!, nt.dense_columns!)]
+            @test calls[1].f === calls[2].f && calls[1].args[end] === calls[2].args[end] && calls[1].grid == calls[2].grid
+            N == 1024 && @test calls[1].f === nt.dense_columns!
         end
-        @test IRON.tile_call(nt.dense!, (zeros(BFloat16, 512, 1024), wb, zeros(BFloat16, 128, 1024), identity, relu_biased, nt.Constant((64, 16, 128)))).f === nt.dense!
+        # With its tile sizes or a grid given, it is the kernel that is asked for.
+        given = IRON.tile_call(nt.dense!, (dense_args(1024)..., nt.Constant((64, 16, 128))); grid = (8, 64))
+        @test given.f === nt.dense! && given.grid == (8, 64)
+        @test IRON.tile_call(nt.dense!, (dense_args(1024)..., nt.Constant((64, 16, 128)))).f === nt.dense!
+        @test IRON.is_kernel_call(nt.layernorm!, (y, x)) && !IRON.is_kernel_call(TileKernels.scaled!, (y, x))
         W, b = BFloat16.(reshape(1:(48 * 16), 48, 16) .% 7), BFloat16.(1:48)
         packed = nt.pack_dense(W, b; rows = 32)
         @test size(packed) == (32 * 17, 2)
@@ -700,8 +709,57 @@ end
         @test reshape(parts[1:(16 * 16), 4], 16, 16) == W[17:32, 17:32] && all(iszero, parts[(16 * 16 + 1):end, 4])
         @test parts[(16 * 16 + 1):end, 2] == b[17:32]
         y, x = zeros(BFloat16, 32, 8), zeros(BFloat16, 64, 8)
-        @test nt.default_tiles(nt.dense_parts!, y, parts, x, y, nt.plus_residual, 4) == (16, 16, 16, 32)
-        @test occursin("in 2 parts", kernel_error(() -> nt.default_tiles(nt.dense_parts!, y, parts, x, y, nt.plus_residual, 2)))
+        @test nt.search(nt.dense_parts!, y, parts, x, y, nt.plus_residual, 4).fields == (tm = 16, tn = :, Kp = 16, M = 32)
+        @test occursin("in 2 parts", kernel_error(() -> nt.search(nt.dense_parts!, y, parts, x, y, nt.plus_residual, 2)))
+    end
+
+    @testset "the choice of tile sizes" begin
+        y, x = zeros(BFloat16, 64, 1000), zeros(BFloat16, 64, 1000)
+        @test IRON.search_candidates(nt.Search(; tm = (64, 32), tn = :, K = 5))[[1, 2, 10]] == [(32, 1, 5), (32, 2, 5), (64, 1, 5)]
+        space = nt.Search(; M = 64, tn = :)
+        call = IRON.tile_call(TileKernels.scaled!, (y, x, space))
+        M, tn = call.args[end][]
+        @test call.f === TileKernels.scaled! && M == 64 && call.grid == (cld(1000, tn),)
+        @test IRON.is_kernel_call(TileKernels.scaled!, (y, x, space))
+        candidates = nt.candidates(TileKernels.scaled!, y, x, space)
+        @test length(candidates) == 9 && issorted(c.time for c in candidates)
+        chosen = only(c for c in candidates if c.chosen)
+        @test chosen.tiles == (M, tn) && chosen.grid == call.grid && chosen.problem === nothing
+        # The estimates are of the fastest within the model's error; tiles that
+        # do not fit a core rule out the larger ones, unseen.
+        @test chosen.time <= first(candidates).time * (1 + IRON.SEARCH_TIE)
+        @test occursin("needs", only(c for c in candidates if c.tiles == (64, 128)).problem)
+        @test occursin("larger than", only(c for c in candidates if c.tiles == (64, 256)).problem)
+        message = kernel_error(() -> IRON.tile_call(TileKernels.scaled!, (y, x, nt.Search(; M = 64, tn = (128, 256)))))
+        @test occursin("none of the tile sizes", message) && occursin("needs", message)
+        @test occursin("`nt.Search`", kernel_error(() -> nt.candidates(TileKernels.scaled!, y, x)))
+        # Of launches as fast as each other, the smallest: in memory, then in grid points.
+        estimate(tasks, memory, points) = IRON.LaunchEstimate(tasks, 0, 0, 0.0, ntuple(_ -> 0.0, 6), memory, points)
+        @test IRON.fastest([estimate(0, 300, 1), estimate(1, 200, 9), estimate(1, 200, 8), estimate(100000, 1, 1)]) == 3
+
+        # The integers that the trips of a loop depend on are part of the
+        # choice, as powers of two; the others are not.
+        d = 64
+        cache = zeros(BFloat16, nt.attention_block(d, 16), 16)
+        attention(last) = (zeros(BFloat16, d, 8), zeros(BFloat16, d, 8), cache, zeros(BFloat16, d, 8), zeros(BFloat16, d), last)
+        tiles = nt.Search(; d = d, tn = :, kb = 16, heads = 4)
+        kernel = IRON.probed_kernel(nt.attention!, (attention(20)..., tiles), 7)
+        @test IRON.trip_arguments(kernel) == [6]
+        made = length(IRON.SEARCH_CHOICES)
+        for last in (17, 20, 32)
+            IRON.tile_call(nt.attention!, (attention(last)..., tiles))
+        end
+        @test length(IRON.SEARCH_CHOICES) == made + 1
+        IRON.tile_call(nt.attention!, (attention(33)..., tiles))
+        @test length(IRON.SEARCH_CHOICES) == made + 2
+        shifted = (y, x, 3, nt.Search(; M = 64, tn = (8, 16)))
+        @test isempty(IRON.trip_arguments(IRON.probed_kernel(TileKernels.shifted_scale!, shifted, 4)))
+
+        # What is kept on disk of a choice.
+        kernels = (nt.dense_columns!, nt.dense!)
+        choice = IRON.SearchChoice(nt.dense!, (64, 16, 128), (8, 1), 1.5e-4)
+        kept = IRON.unpack_choice(IRON.pack_choice(choice, kernels), kernels)
+        @test all(name -> getfield(kept, name) === getfield(choice, name), fieldnames(IRON.SearchChoice))
     end
 
     @testset "a kernel that is redefined" begin
@@ -731,7 +789,8 @@ end
         @test isempty(intersect(names(IRON), (:Constant, :TileArray, :bid, :num_blocks, :num_tiles, :load, :store, :eachtile, :subtile)))
         y, x = zeros(BFloat16, 128, 64), zeros(BFloat16, 128, 64)
         # A library kernel gets its tile sizes if the call has none.
-        @test IRON.tile_call(nt.layernorm!, (y, x)).args == (y, x, nt.Constant((128, 2)))
+        chosen = IRON.tile_call(nt.layernorm!, (y, x)).args
+        @test chosen[1] === y && chosen[2] === x && chosen[3] isa nt.Constant && chosen[3][][1] == 128
         given = IRON.tile_call(nt.layernorm!, (y, x, nt.Constant((128, 4))))
         @test given.args == (y, x, nt.Constant((128, 4))) && given.grid == (16,)
         # A kernel of the user's is called with all of its arguments, on the
@@ -1147,12 +1206,13 @@ if npu_present()
             sequence = sprint(io -> IRON.@device_code_sequence io = io @npu nt.layernorm!(y, x))
             @test occursin("aie.runtime_sequence", sequence) && !occursin("aie.device", sequence)
             @test occursin("aie.runtime_sequence", sprint(io -> IRON.@device_code_sequence io = io TileKernels.two_layers!(h, y2, x, wb)))
-            candidates = nt.candidates(nt.layernorm!, y, x)
-            # The first is the default: 2 columns a tile for 64 columns.
-            @test first(candidates).tiles == nt.default_tiles(nt.layernorm!, y, x) == (128, 2) && first(candidates).fits
-            @test (128, 16) in [c.tiles for c in candidates]
-            wide = only(nt.candidates(nt.layernorm!, y, x; candidates = [(128, 64)]))
-            @test !wide.fits && occursin("a core needs", wide.problem)
+            # A launch takes the candidate that is marked as chosen, and computes with it.
+            chosen = only(c for c in nt.candidates(nt.layernorm!, y, x) if c.chosen)
+            @test occursin("tile $(join(chosen.tiles, 'x')) at", sprint(io -> nt.report(io, nt.layernorm!, y, x)))
+            @npu nt.layernorm!(y, x)
+            z = NPUArray{BFloat16}(undef, size(x)...)
+            @npu nt.layernorm!(z, x, nt.Constant(chosen.tiles))
+            @test Array(y) == Array(z)
         end
     end
 end

@@ -260,50 +260,37 @@ end
 # --- tile sizes -----------------------------------------------------------------------------
 
 """
-    nt.candidates(kernel, args...; grid = nothing, candidates = nothing) -> Vector{NamedTuple}
+    nt.candidates(kernel, args...; grid = nothing) -> Vector{NamedTuple}
 
-The tile sizes that the tile kernel `kernel` could take for `args`, its
-arguments without the tile sizes, which it is passed after them, each with
-what it costs: `(; tiles, fits, memory, grid, problem)`. `fits` says whether a
-core has the memory for it, `memory` is the bytes a core needs without its
-stack, `grid` the grid of the launch, and `problem` why a candidate does not
-fit or compile. Every candidate is compiled as far as the checks of a kernel
-go; none is built or launched.
+The candidates that `@npu kernel(args...)` chooses its tile sizes among, the
+fastest first, without building or launching any: those of the
+[`nt.Search`](@ref) among `args`, or of a library kernel called without its
+tile sizes (see [`nt.search`](@ref)), for each kernel that computes the same
+where no `grid` is given. Each is `(; kernel, tiles, grid, time, memory,
+chosen, problem)`: the estimated seconds of the launch, the bytes a core
+takes, whether it is the one a launch takes, and why it is not a candidate
+(it does not fit a core, or the kernel rejects it), or `nothing`.
 
-A library kernel has its own candidates, the first of which fits and is what
-`@npu` takes by default; for another kernel, pass `candidates`, a collection of
-tile sizes. The grid of each is the one that follows from the kernel's stores
-(see [`@npu`](@ref)), or `grid`, a grid or a function of the tiles.
+    nt.candidates(nt.layernorm!, y, x)
+    nt.candidates(my_kernel, y, x, nt.Search(tm = 64, tn = :))
 """
-function NPUTile.candidates(f, args...; grid = nothing, candidates = nothing)
-    if candidates === nothing
-        applicable(candidate_tiles, f, args...) || throw(
-            KernelError("`$f` has no tile sizes of its own to choose from: pass `candidates`, a collection of tile sizes")
+function NPUTile.candidates(f, args...; grid = nothing)
+    kernels = grid === nothing ? alternatives(f) : (f,)
+    at = findfirst(a -> a isa Search, args)
+    if at === nothing
+        applicable(search, f, args...) || throw(
+            KernelError("`$f` has no tile sizes of its own to choose from: pass an `nt.Search` in the place of its tile sizes")
         )
-        candidates = candidate_tiles(f, args...)
+        args = (args..., search(f, args...))
+        at = length(args)
     end
-    Candidate = @NamedTuple{tiles::Any, fits::Bool, memory::Int, grid::Any, problem::Union{Nothing, String}}
-    found = Candidate[]
-    for tiles in candidates
-        try
-            call = tile_call(f, (args..., Constant(tiles)); grid = grid isa Function ? grid(tiles) : grid)
-            kernel = analyzed(call)
-            streams = design_streams(TileKernel[kernel])
-            core = core_plan(kernel, streams)
-            pool = core_pool([core])
-            shared = any(a -> access_slot(a) == SHARED_STREAM, kernel.accesses)
-            memory = core_bytes(streams, pool, HEADER_FIXED + length(core.fields); shared).total
-            fits = memory + TILE_STACK + TILE_CORE_DATA <= CORE_MEMORY
-            problem = fits ? nothing : "a core needs $(memory + TILE_STACK + TILE_CORE_DATA) bytes of its $CORE_MEMORY"
-            plan_launch(
-                kernel; sizes = map(size, array_arguments(call)), call.grid, integers = integer_values(call),
-                reach = grid_reach(call.grid),
-            )
-            push!(found, (; tiles, fits, memory, grid = call.grid, problem))
-        catch e
-            e isa KernelError || rethrow()
-            push!(found, (; tiles, fits = false, memory = 0, grid = nothing, problem = e.msg))
-        end
-    end
-    return found
+    found = search_estimates(kernels, args, at; grid)
+    best = choose(found)
+    sort!(found; by = c -> c.time)
+    return [
+        (;
+            kernel = c.f, c.tiles, c.grid, time = c.time, memory = c.estimate === nothing ? nothing : c.estimate.memory,
+            chosen = c === best, problem = isempty(c.why) ? nothing : c.why,
+        ) for c in found
+    ]
 end

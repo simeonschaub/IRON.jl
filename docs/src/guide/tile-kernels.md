@@ -220,8 +220,8 @@ four, in such padding.
 ## Library kernels
 
 The layers of a network are tile kernels in IRON, written like the one above.
-They have tile sizes by default, if they are called without their last
-argument:
+Called without their last argument, their tile sizes are chosen for the sizes
+of the arrays (see [Choosing the tile sizes](@ref)):
 
 ```julia
 wb = NPUArray(nt.pack_dense(W, b))             # weights and bias, a tile to a column
@@ -233,10 +233,9 @@ wb = NPUArray(nt.pack_dense(W, b))             # weights and bias, a tile to a c
 
 - [`nt.dense_columns!`](@ref) deals the columns of `x` to the cores, and
   [`nt.dense!`](@ref) the rows of the weights; the first is for a batch, the
-  second for a token at a time. Without a grid and tile sizes, `@npu` and `@tile`
-  launch whichever of the two has more grid points for the sizes of the
-  arrays ([`nt.preferred_kernel`](@ref)), so that more cores share the
-  layer. They take the weights with the bias packed into one array
+  second for a token at a time. Without a grid, `@npu` and `@tile` launch
+  whichever of the two is estimated to be faster for the sizes of the arrays.
+  They take the weights with the bias packed into one array
   ([`nt.pack_dense`](@ref)), so that a core gets all it needs for a tile of
   the result in one transfer.
 - [`nt.attention!`](@ref) computes attention over a cache of keys and values
@@ -326,13 +325,35 @@ A `grid` that is given is taken as it is, for a launch that computes a part of
 an array, or more points than its tiles: the tiles past the end of an array
 are in its padding.
 
-[`nt.candidates`](@ref) lists the tile sizes a kernel could take, with
-the memory a core needs for each. The kernel is given without its tile sizes:
+## Choosing the tile sizes
+
+An [`nt.Search`](@ref) in the place of the `nt.Constant` leaves the tile sizes
+to the launch. It names the sizes, in the order in which the kernel reads
+them, each with what it can be: a number, a collection of numbers, or `:` for
+the powers of two from 1 to 256.
 
 ```julia
-nt.candidates(nt.layernorm!, y, x)
-nt.candidates(my_kernel, y, x; candidates = [(64, 16), (128, 16)])
+@npu dense_columns!(y, W, x, b, nt.Search(tm = (32, 64), tn = :, K = size(x, 1)))
 ```
+
+The kernel is analyzed for every candidate, and the launch takes the one that
+a model of the time of a launch estimates to be fastest: the model counts the
+transfers, the bytes that the cores are sent and send, and the operations of a
+core, without building or running anything. Of candidates that are estimated
+to be equally fast, the one that takes the least memory of a core is taken.
+[`nt.candidates`](@ref) lists the candidates with their estimated times:
+
+```julia
+nt.candidates(my_kernel, y, x, nt.Search(tm = 64, tn = :))
+nt.candidates(nt.layernorm!, y, x)
+```
+
+The choice is made once for the sizes and element types of the arrays, and
+kept on disk. An integer argument that the number of iterations of a loop
+depends on, such as the number of keys that attention reads, counts as the
+next power of two: a loop that generates a text chooses anew when that number
+passes 16, 32, 64 and so on, and the kernel for the new tile sizes is built
+then. No other integer argument has a part in the choice.
 
 ## Programs: several stages in one launch
 

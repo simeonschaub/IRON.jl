@@ -35,13 +35,13 @@ Filter = Main.internal
 Pages = Main.sources("tile/grid.jl")
 ```
 
-## The time of a launch
+## The choice of tile sizes
 
 ```@autodocs
 Modules = [IRON, IRON.NPUTile]
 Public = false
 Filter = Main.internal
-Pages = Main.sources("tile/cost.jl")
+Pages = Main.sources("tile/cost.jl", "tile/search.jl")
 ```
 
 ## The code of a core

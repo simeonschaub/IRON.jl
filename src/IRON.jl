@@ -137,7 +137,7 @@ include("tile/NPUTile.jl")
 using .NPUTile: nt
 # What the compiler of tile kernels reads and emits of the language.
 using .NPUTile: TileArray, Constant, block_id, block_count, array_size, load_tile, store_tile, new_tile, tile_copy, tile_moved, tile_view
-using .NPUTile: copy_elements!, default_tiles, preferred_kernel, candidate_tiles
+using .NPUTile: copy_elements!, Search, search, alternatives, alternatives_given
 include("tile/dialect.jl")
 include("tile/analysis.jl")
 include("tile/lower.jl")
@@ -145,6 +145,7 @@ include("tile/design.jl")
 include("tile/grid.jl")
 include("tile/launch.jl")
 include("tile/cost.jl")
+include("tile/search.jl")
 include("tile/reflection.jl")
 include("fuse/tiles.jl")
 # The library kernels are part of `NPUTile`, and use what the files above define.

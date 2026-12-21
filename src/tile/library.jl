@@ -2,8 +2,9 @@
 #
 # Each is an ordinary tile kernel: a user's kernel is written the same way, and
 # these are the examples to start from. Their last argument is the tile sizes,
-# an `nt.Constant`; a call without it gets the sizes of `nt.default_tiles`. The
-# file is part of the module `NPUTile`.
+# an `nt.Constant`; a call without it gets the sizes that the cost model of a
+# launch chooses from those of `nt.search`. The file is part of the module
+# `NPUTile`.
 
 using ..IRON: IRON, ConvKernel, conv_geometry, conv_images!, kernel_output, pack_conv_weights!
 using ..IRON: CORE_COLUMNS, CORE_ROWS, inverse_sqrt
@@ -572,22 +573,24 @@ function conv!(y, w, x, kernel)
     return nothing
 end
 
-# --- the tiles a library kernel takes by default --------------------------------------------
+# --- the tiles a library kernel chooses among ---------------------------------------------
 
 const DenseKernel = Union{typeof(dense_columns!), typeof(dense!)}
 const DensePartsKernel = Union{typeof(dense_columns_parts!), typeof(dense_parts!)}
+const AttentionKernel = Union{typeof(attention!), typeof(attention_heads!)}
 
-# The columns of a tile of a kernel whose grid is over the tiles of `N`
-# columns: as many as leave a grid point for each of the 32 cores, and at most
-# a vector of them.
-dealt_columns(N::Integer) = clamp(prevpow(2, max(1, N ÷ (CORE_COLUMNS * CORE_ROWS))), 1, TILE_LANES)
+# The kernels of a layer over the columns of `x` and over the rows of the
+# weights compute the same: a launch without a grid and tile sizes takes the
+# faster. `attention!` is swapped with its tile sizes given, too, which mean the
+# same for `attention_heads!`.
+alternatives(::DenseKernel) = (dense_columns!, dense!)
+alternatives(::DensePartsKernel) = (dense_columns_parts!, dense_parts!)
+alternatives(::AttentionKernel) = (attention!, attention_heads!)
+alternatives_given(::typeof(attention!)) = (attention!, attention_heads!)
 
-# The columns of a tile of the dense kernel `f` for `N` columns.
-tile_columns(::Union{typeof(dense_columns!), typeof(dense_columns_parts!)}, N::Integer) = dealt_columns(N)
-tile_columns(::Union{typeof(dense!), typeof(dense_parts!)}, N::Integer) = TILE_LANES
-
-function default_tiles(f::DenseKernel, y, wb, x, pre, g)
-    K = size(x, 1)
+# The rows of a tile of the packed weights `wb` of a layer from `K` rows, and
+# their tiles: fixed by the packing.
+function packed_rows(wb, K::Integer)
     tm, extra = divrem(size(wb, 1), K + 1)
     (extra == 0 && tm % TILE_LANES == 0) || throw(
         KernelError(
@@ -595,10 +598,12 @@ function default_tiles(f::DenseKernel, y, wb, x, pre, g)
             input and tiles of a multiple of $TILE_LANES rows: see `nt.pack_dense`"
         )
     )
-    return (tm, tile_columns(f, size(x, 2)), K)
+    return tm
 end
 
-function default_tiles(f::DensePartsKernel, y, wb, x, r, g, parts)
+search(f::DenseKernel, y, wb, x, pre, g) = Search(; tm = packed_rows(wb, size(x, 1)), tn = :, K = size(x, 1))
+
+function search(f::DensePartsKernel, y, wb, x, r, g, parts)
     M, K = size(y, 1), size(x, 1)
     Kp = K ÷ parts
     tm = size(wb, 1) ÷ (Kp + 1)
@@ -608,40 +613,7 @@ function default_tiles(f::DensePartsKernel, y, wb, x, r, g, parts)
             with tiles of whole rows: see `nt.pack_dense`"
         )
     )
-    return (tm, tile_columns(f, size(x, 2)), Kp, M)
+    return Search(; tm = tm, tn = :, Kp = Kp, M = M)
 end
 
-# The columns of a tile of `M` rows that a core normalizes at a time.
-norm_columns(M::Integer) = clamp(prevpow(2, max(1, 2048 ÷ M)), 1, TILE_LANES)
-default_tiles(::typeof(layernorm!), y, x) = (size(x, 1), min(norm_columns(size(x, 1)), dealt_columns(size(x, 2))))
-
-# With a head for each core of a column, the heads are computed side by side:
-# faster for every number of queries that was measured (16 to 128).
-preferred_kernel(::typeof(attention!), y, q, kv, x, bo, last, tiles::Constant) =
-    tiles[][4] == CORE_ROWS ? attention_heads! : attention!
-
-# A dense layer that is called without tile sizes is dealt to the cores by the
-# tiles of its columns or by the tiles of rows of its weights: by whichever
-# there are more of, so that more cores share it.
-function preferred_kernel(f::DenseKernel, y, wb, x, pre, g)
-    N = size(x, 2)
-    return cld(N, dealt_columns(N)) >= size(wb, 2) ? dense_columns! : dense!
-end
-function preferred_kernel(f::DensePartsKernel, y, wb, x, r, g, parts)
-    N = size(x, 2)
-    return cld(N, dealt_columns(N)) >= size(wb, 2) ÷ parts ? dense_columns_parts! : dense_parts!
-end
-
-# --- the tile sizes a library kernel can take -----------------------------------------------
-
-function candidate_tiles(f::DenseKernel, y, wb, x, pre, g)
-    tm, tn, K = default_tiles(f, y, wb, x, pre, g)
-    return unique!([(tm, columns, K) for columns in (tn, 2tn, 4tn, tn ÷ 2, tn ÷ 4) if columns >= 1])
-end
-
-function candidate_tiles(::typeof(layernorm!), y, x)
-    M = size(x, 1)
-    widest = norm_columns(M)
-    first = default_tiles(layernorm!, y, x)[2]
-    return unique!([(M, columns) for columns in (first, widest, max(1, widest ÷ 2), max(1, widest ÷ 4), 2 * widest)])
-end
+search(::typeof(layernorm!), y, x) = Search(; M = size(x, 1), tn = :)

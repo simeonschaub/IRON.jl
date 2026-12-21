@@ -24,6 +24,7 @@ makedocs(;
         canonical = "https://simeonschaub.github.io/IRON.jl",
         edit_link = "main",
         assets = String[],
+        search_size_threshold_warn = 1000 * 2^10,
     ),
     pages = [
         "Home" => "index.md",

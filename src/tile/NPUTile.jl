@@ -35,37 +35,48 @@ include("language.jl")
 # `reflection.jl`) and, for the kernels of the library, in `library.jl`.
 
 """
-    nt.default_tiles(kernel, args...) -> Tuple
+    nt.Search(; fields...)
 
-The tile sizes that `@npu` and `@tile` pass to the library kernel `kernel`
-called with `args`, without its last argument: the first of
-[`nt.candidates`](@ref).
+The tile sizes of a kernel, to be chosen at the launch: passed to a kernel in
+the place of the [`nt.Constant`](@ref) of its tile sizes, it gives the kernel
+the tuple of its fields, in their order, for which a launch is estimated to
+take the least time. A field is a number, which it is in every candidate; a
+collection of numbers to choose from; or `:`, the powers of two from 1 to 256.
+
+    @npu my_kernel(y, x, nt.Search(tm = (32, 64), tn = :, K = size(x, 1)))
+
+The candidates are walked upward along each field, and a candidate that does
+not fit a core rules out those that are as large or larger in every field.
+The choice is made once for a kernel, the sizes and element types of its
+arrays, its other constants, the space and, for an integer argument that the
+trips of a loop depend on, the power of two it is rounded up to; it is kept
+on disk. The other integer arguments are not part of it: a launch with other
+values of them takes the tiles chosen for the first.
 """
-function default_tiles end
+struct Search{F <: NamedTuple}
+    fields::F
+end
+Search(; fields...) = Search(values(fields))
 
 """
-    nt.preferred_kernel(kernel, args...) -> kernel
+    nt.search(kernel, args...) -> nt.Search
 
-The library kernel that `@npu` and `@tile` launch for `kernel` with `args`
-where no grid is given: `kernel`, or one that computes the same on another
-grid and is faster for these arguments. `args` are as the call has them, with
-or without the tile sizes.
+The tile sizes that `@npu` and `@tile` choose among for the library kernel
+`kernel` called with `args`, without its last argument.
 """
-preferred_kernel(f, args...) = f
+function search end
 
-"""
-    nt.candidate_tiles(kernel, args...) -> Vector
-
-The tile sizes that [`nt.candidates`](@ref) tries for the library kernel
-`kernel` with `args`, the preferred first.
-"""
-function candidate_tiles end
+# The kernels that compute what `kernel` does, on another grid, of which a
+# launch without a grid takes the one estimated to be fastest; `kernel` among them.
+alternatives(kernel) = (kernel,)
+# The same for a call with its tile sizes given.
+alternatives_given(kernel) = (kernel,)
 
 function candidates end
 function design end
 function report end
 
-public Tile, TileArray, Constant, PaddingMode, bid, num_blocks, num_tiles, load, store, eachtile, subtile, rsqrt
-public default_tiles, preferred_kernel, candidate_tiles, candidates, design, report
+public Tile, TileArray, Constant, Search, PaddingMode, bid, num_blocks, num_tiles, load, store, eachtile, subtile, rsqrt
+public search, candidates, design, report
 
 end # module NPUTile
