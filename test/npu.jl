@@ -447,6 +447,21 @@ if npu_present()
             end
         end
 
+        @testset "integers in a fused expression" begin
+            A, B = ints(64, 128), ints(128, 64)
+            a, b = NPUArray(A), NPUArray(B)
+            product = exact(A) * exact(B)
+            # An integer among the arguments of a broadcast is converted to the
+            # element type of the vectors on the core, by either lowering.
+            for tiles in (false, true)
+                Base.ScopedValues.with(IRON.ON_TILES => tiles) do
+                    @test Array(quiet(() -> @fuse max.(a * b, 0))) == max.(product, 0)
+                    @test Array(quiet(() -> @fuse min.(a * b, 6) .* 2)) == min.(product, 6) .* 2
+                    @test Array(quiet(() -> @fuse a * b .+ 1)) == product .+ 1
+                end
+            end
+        end
+
         @testset "fused products of any size" begin
             IRON.empty_plans!()
             for (M, K, N) in [(512, 784, 1024), (130, 700, 300), (100, 130, 77), (16, 64, 16), (33, 65, 127)]

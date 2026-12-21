@@ -224,6 +224,9 @@ function launch_known_value(r::KernelReader, v::RegionIR.Value)
     if d isa RegionIR.ArgumentOf
         return d.region == RegionIR.ROOT && T isa Type && (T <: Integer || T === Float32)
     end
+    # A header has integers and the `Float32` arguments as they are: any other
+    # float, such as the conversion of a size, is computed by the cores.
+    T isa Type && T <: AbstractFloat && return false
     op = d.op
     k = RegionIR.kind(ir, op)
     (k == k"nputile.num_blocks" || k == k"nputile.size") && return true

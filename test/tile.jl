@@ -267,6 +267,14 @@ module TileKernels
         return nothing
     end
 
+    # Floats that are made of integers which are known when the launch starts.
+    function scaled!(y, x, n::Int, tiles)
+        j = nt.bid(1)
+        scale = n > 3 ? 2.0f0 : 0.5f0
+        nt.store(y, (1, j), Float32.(nt.load(x, (1, j), tiles)) .* scale .+ Float32(n) .+ Float32(size(x, 2)))
+        return nothing
+    end
+
     # Two tiles that a loop exchanges.
     function exchanged!(y, z, x, tiles)
         j = nt.bid(1)
@@ -1033,6 +1041,13 @@ if npu_present()
             # Two tiles that the three iterations of a loop exchange.
             quiet(() -> @npu grid = (4,) TileKernels.exchanged!(y, z, x, nt.Constant((32, 16))))
             @test all(iszero, Array(y)) && Array(z) == X[1:32, :]
+            # Floats made of an argument and of a size, on the core.
+            let sums = NPUArray{Float32}(undef, 32, 64), part = F[1:32, :]
+                for n in (3, 5, -7)
+                    quiet(() -> @npu grid = (4,) TileKernels.scaled!(sums, NPUArray(BFloat16.(part)), n, nt.Constant((32, 16))))
+                    @test Array(sums) == part .* (n > 3 ? 2.0f0 : 0.5f0) .+ n .+ 64
+                end
+            end
             # A sum and a difference of two tiles, three times over.
             quiet(() -> @npu grid = (4,) TileKernels.sum_and_difference!(y, z, x, nt.Constant((32, 16))))
             @test Array(y) == BFloat16.(2 .* (A1 .+ A2)) && Array(z) == BFloat16.(2 .* (A1 .- A2))
