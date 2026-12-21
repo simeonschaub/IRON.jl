@@ -1131,6 +1131,33 @@ if npu_present()
             end
             old, new, launches = both(mlp, noise(128, 256), noise(512, 128), noise(512), noise(128, 512), noise(128), noise(10, 128), noise(10))
             @test old == new && launches == [[IRON.fused_columns!, IRON.fused_columns_parts!, IRON.fused_columns!]]
+            # A shared design of tile kernels: the kernels of a dry run with
+            # few columns run the launches of more columns, on one design.
+            layers(x, W1, b1, W2, b2) = @fuse begin
+                h = BFloat16.(relu.(W1 * x .+ b1))
+                BFloat16.(W2 * h .+ b2)
+            end
+            weights = map(NPUArray, (noise(512, 128), noise(512), noise(128, 512), noise(128)))
+            inputs = Dict(N => NPUArray(noise(128, N)) for N in (16, 64))
+            expected = Dict(N => quiet(() -> Array(layers(inputs[N], weights...))) for N in (16, 64))
+            IRON.empty_plans!()
+            on_tile_kernels() do
+                design = quiet(() -> IRON.SharedDesign(() -> layers(inputs[16], weights...)))
+                @test occursin("tile kernels", sprint(show, design))
+                IRON.reset_run_counts!()
+                for N in (16, 64)
+                    @test quiet(() -> IRON.shared(() -> Array(layers(inputs[N], weights...)), design; strict = true)) == expected[N]
+                end
+                @test IRON.run_counts().fallbacks == 0
+                ran = [s.kernel.id for l in Iterators.flatten(values(IRON.SCHEDULES)) for s in l.tiles.stages]
+                @test length(ran) == 4 && issubset(ran, design.tiles.ids)
+                # A launch that the dry run did not record has no kernels in the design.
+                other(x, W) = @fuse BFloat16.(tanh.(W * x))
+                @test_throws "recorded no launch whose tile kernels" quiet() do
+                    IRON.shared(() -> other(inputs[16], weights[1]), design; strict = true)
+                end
+            end
+            IRON.empty_plans!()
             # Layers whose weights have no number of columns in common: tiles
             # of one size for all, in parts that overlap.
             for (N, templates) in [(1, [IRON.fused_bands_parts!, IRON.fused_bands_parts!, IRON.fused_columns_parts!]), (1024, fill(IRON.fused_columns_parts!, 3))]

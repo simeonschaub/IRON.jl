@@ -494,9 +494,59 @@ end
 # slower on tile kernels than on those designs.
 const ON_TILES = Base.ScopedValues.ScopedValue(false)
 
-# Whether the stages of a run are made calls of tile kernels. A shared design
-# is one of `src/linalg`, and so is what runs on it and the dry run that makes it.
-on_tiles() = ON_TILES[] && SHARED[] === nothing && DRY_RUN[] === nothing
+"""
+    SharedTiles
+
+The tile kernels of an [`IRON.SharedDesign`](@ref) of tile kernels, with what
+identifies each: the kernels that the stages of its dry run are, which are
+those of every launch on the design.
+"""
+struct SharedTiles
+    kernels::Vector{TileKernel}
+    ids::Set{UInt}
+end
+SharedTiles(kernels::Vector{TileKernel}) = SharedTiles(kernels, Set{UInt}(map(kernel_identity, kernels)))
+
+# The tile kernels of the shared design of the scope, if it is one of tile kernels.
+function shared_tiles()
+    design = SHARED[]
+    return design === nothing ? nothing : design.tiles::Union{Nothing, SharedTiles}
+end
+
+# Set while the stages of a dry run are made the kernels of a shared design,
+# to the first of `OWN_TILE_LIMITS` that their tiles are made for. Such
+# kernels are over tiles of columns, of which a launch of more columns has
+# more: a kernel over bands of the weights is one for a number of columns.
+const TILE_DRAFT = Base.ScopedValues.ScopedValue{Union{Nothing, Int}}(nothing)
+
+# The columns of a tile of a kernel that a shared design is given for a stage
+# of `N` columns, if a core has room for them.
+const DRAFT_COLUMNS = Base.ScopedValues.ScopedValue(4)
+draft_columns(N::Int) = min(DRAFT_COLUMNS[], prevpow(2, N))
+
+# The most columns of a tile that the kernel of a stage of `N` columns is tried with.
+most_columns(N::Int) = TILE_DRAFT[] === nothing ? NPUTile.dealt_columns(N) : draft_columns(N)
+
+# Whether the stages of a run are made calls of tile kernels: not in a dry
+# run, which records them, and not on a shared design of kinds, which is one
+# of `src/linalg`.
+function on_tiles()
+    (ON_TILES[] && DRY_RUN[] === nothing) || return false
+    design = SHARED[]
+    return design === nothing || design.tiles !== nothing
+end
+
+# The `tiles` of `kernel`, one made from a template: its constant.
+kernel_tiles(kernel::TileKernel) = only(q for q in kernel.argtypes.parameters if q <: Constant).parameters[2]
+
+# Whether a launch can have `kernels`: on the shared design of the scope if
+# they are kernels of it, and else if the cores of a design of their own have
+# room for them.
+function launch_takes(kernels::TileKernel...)
+    shared = shared_tiles()
+    shared === nothing && return kernels_fit(kernels...)
+    return all(kernel -> kernel_identity(kernel) in shared.ids, kernels)
+end
 
 # The outer values of the `npu.stage` `stage` of `ir`: its operands `a` and
 # `b`, its destination, the arguments of its function in order, and in `more`
@@ -595,6 +645,9 @@ columns need.
 function dense_forms(M::Int, K::Int, N::Int, f, limit::Int, common = nothing)
     override = DENSE_FORM[]
     override === nothing || return DenseForm[override]
+    shared = shared_tiles()
+    shared === nothing || return shared_forms(shared, M, K, N)
+    draft = TILE_DRAFT[] !== nothing
     forms = DenseForm[]
     # A function of whole columns has them in one tile.
     heights = has_reductions(f) ? (cld(column_rows(f), 16) * 16,) : filter(tm -> tm == 16 || tm < M + 16, (64, 32, 16))
@@ -605,7 +658,7 @@ function dense_forms(M::Int, K::Int, N::Int, f, limit::Int, common = nothing)
         (has_reductions(f) && wanted < first(heights)) || (heights = (wanted,))
         step = K <= Kp ? K : part_step(K, Kp)
         (step !== nothing && iseven(min(K, Kp)) && min(K, Kp) * tn * sizeof(BFloat16) <= limit) || return forms
-        kinds = (has_reductions(f) || cld(N, CORE_ROWS) != tn) ? (:columns,) : (:columns, :bands)
+        kinds = (draft || has_reductions(f) || cld(N, CORE_ROWS) != tn) ? (:columns,) : (:columns, :bands)
         for kind in kinds, tm in heights
             tm * min(K, Kp) <= WEIGHT_TILE_ELEMENTS && push!(forms, DenseForm(tm, tn, min(K, Kp), kind, step))
         end
@@ -617,7 +670,7 @@ function dense_forms(M::Int, K::Int, N::Int, f, limit::Int, common = nothing)
     for (tm, Kp) in parts
         # A grid point is a tile of columns: as many columns as leave one for
         # each core, and fewer where a core has no room for them.
-        tn = NPUTile.dealt_columns(N)
+        tn = most_columns(N)
         # A transfer of the host moves whole 32-bit words: columns of `x` of
         # an even number of elements.
         iseven(Kp) || continue
@@ -626,9 +679,25 @@ function dense_forms(M::Int, K::Int, N::Int, f, limit::Int, common = nothing)
             tn ÷= 2
         end
     end
-    has_reductions(f) || append!(forms, band_forms(M, K, N, limit))
+    (draft || has_reductions(f)) || append!(forms, band_forms(M, K, N, limit))
     # The one that is done first, and of those the first listed.
     return sort!(forms; by = form -> dense_time(form, M, K, N), alg = MergeSort)
+end
+
+# The forms of the kernels of `shared` that the product of `M x K` and `K x N`
+# can take, the one to prefer first.
+function shared_forms(shared::SharedTiles, M::Int, K::Int, N::Int)
+    forms = DenseForm[]
+    for kernel in shared.kernels
+        if kernel.f === fused_columns!
+            tm, tn, Kp, Mp = kernel_tiles(kernel)
+            (Kp == K && Mp in (0, cld(M, tm) * tm)) && push!(forms, DenseForm(tm, tn, Kp))
+        elseif kernel.f === fused_columns_parts!
+            tm, tn, Kp, Mp, step = kernel_tiles(kernel)
+            (Kp < K && (K - Kp) % step == 0 && Mp == cld(M, tm) * tm) && push!(forms, DenseForm(tm, tn, Kp, :columns, step))
+        end
+    end
+    return sort!(unique!(forms); by = form -> dense_time(form, M, K, N), alg = MergeSort)
 end
 
 # How far apart the parts of `Kp` columns of weights of `K > Kp` columns are
@@ -802,8 +871,8 @@ function fused_stages(ir::RegionIR.IR, stage::RegionIR.Op, limit::Int = typemax(
         argtypes = counted ? Tuple{arrays..., Int, tiles, Type{info.out}, arguments...} :
             Tuple{arrays..., tiles, Type{info.out}, arguments...}
         kernel = fused_kernel(dense_template(form, K), argtypes, f)
-        (kernel !== nothing && kernels_fit(kernel)) || continue
-        pass === nothing || kernels_fit(kernel, pass.kernel) || continue
+        (kernel !== nothing && launch_takes(kernel)) || continue
+        pass === nothing || launch_takes(kernel, pass.kernel) || continue
         roles = Any[:dest, :a, :b]
         counted && push!(roles, RegionIR.Literal(parts))
         product = FusedStage(kernel, dense_grid(form, M, N), append!(roles, eachindex(values.arguments)), sizes)
@@ -842,23 +911,36 @@ function fused_sum(ir::RegionIR.IR, info::StageInfo, values, limit::Int, common)
         type(v) <: Arr && (sizes[q] = type(v) <: Arr{<:Any, 1} ? (M,) : (M, 1))
     end
     roles = Any[:dest, :a, :b, (:more => q for q in eachindex(values.more))..., eachindex(values.arguments)...]
-    for tm in heights
-        Kp = part_columns(tm, maximum(Ks))
-        Kp === nothing && continue
-        steps = [Kt <= Kp ? Kt : part_step(Kt, Kp) for Kt in Ks]
-        (all(!isnothing, steps) && all(Kt -> iseven(min(Kt, Kp)), Ks)) || continue
-        forms = Tuple((min(Kt, Kp), step, Kt <= Kp ? 1 : (Kt - Kp) ÷ step + 1) for (Kt, step) in zip(Ks, steps))
-        tn = NPUTile.dealt_columns(N)
-        while tn >= 1
-            if min(maximum(Ks), Kp) * tn * sizeof(BFloat16) <= limit
-                tiles = typeof(Constant((tm, tn, cld(M, tm) * tm, forms)))
-                argtypes = Tuple{tile_type(values.dest), tiles, Type{info.out}, map(tile_type, operands)..., map(tile_type, values.arguments)...}
-                kernel = fused_kernel(fused_sum_columns!, argtypes, f)
-                if kernel !== nothing && kernels_fit(kernel)
-                    return FusedStage[FusedStage(kernel, (cld(N, tn),), copy(roles), sizes)]
-                end
+    # The tiles to try, `(tm, tn, forms)` each: those of the kernels of a
+    # shared design, or else what a core may hold.
+    tried = Tuple{Int, Int, Any}[]
+    shared = shared_tiles()
+    if shared !== nothing
+        for kernel in shared.kernels
+            kernel.f === fused_sum_columns! || continue
+            tm, tn, Mp, forms = kernel_tiles(kernel)
+            (Mp == cld(M, tm) * tm && length(forms) == length(Ks)) && push!(tried, (tm, tn, forms))
+        end
+    else
+        for tm in heights
+            Kp = part_columns(tm, maximum(Ks))
+            Kp === nothing && continue
+            steps = [Kt <= Kp ? Kt : part_step(Kt, Kp) for Kt in Ks]
+            (all(!isnothing, steps) && all(Kt -> iseven(min(Kt, Kp)), Ks)) || continue
+            forms = Tuple((min(Kt, Kp), step, Kt <= Kp ? 1 : (Kt - Kp) ÷ step + 1) for (Kt, step) in zip(Ks, steps))
+            tn = most_columns(N)
+            while tn >= 1
+                min(maximum(Ks), Kp) * tn * sizeof(BFloat16) <= limit && push!(tried, (tm, tn, forms))
+                tn ÷= 2
             end
-            tn ÷= 2
+        end
+    end
+    for (tm, tn, forms) in tried
+        tiles = typeof(Constant((tm, tn, cld(M, tm) * tm, forms)))
+        argtypes = Tuple{tile_type(values.dest), tiles, Type{info.out}, map(tile_type, operands)..., map(tile_type, values.arguments)...}
+        kernel = fused_kernel(fused_sum_columns!, argtypes, f)
+        if kernel !== nothing && launch_takes(kernel)
+            return FusedStage[FusedStage(kernel, (cld(N, tn),), copy(roles), sizes)]
         end
     end
     return nothing
@@ -877,7 +959,7 @@ function fused_convolution(ir::RegionIR.IR, stage::RegionIR.Op, info::StageInfo,
         max(G * g.input * sizeof(BFloat16), G * g.output * sizeof(info.out)) <= limit || continue
         argtypes = Tuple{TileArray{info.out, 4}, TileArray{BFloat16, 2}, TileArray{BFloat16, 4}, typeof(Constant(packed))}
         kernel = fused_kernel(fused_conv!, argtypes, info.fused)
-        (kernel !== nothing && kernels_fit(kernel)) || continue
+        (kernel !== nothing && launch_takes(kernel)) || continue
         sizes = Dict{Any, Dims}(:dest => (g.PW, g.PH, C, N), :weights => (16, weight_columns(packed)), :a => info.size[1])
         return FusedStage[FusedStage(kernel, (cld(N, G),), Any[:dest, :weights, :a], sizes, packed)]
     end
@@ -905,10 +987,11 @@ end
 function column_passes(f::Epilogue, M::Int, N::Int, limit::Int)
     Mp = cld(M, 16) * 16
     passes = Any[]
-    tn = NPUTile.dealt_columns(N)
+    # On a shared design the columns of a tile are those of a kernel of it.
+    tn = shared_tiles() === nothing ? most_columns(N) : NPUTile.TILE_LANES
     while tn >= 1
         kernel = fused_kernel(fused_column_pass!, Tuple{TileArray{Float32, 2}, typeof(Constant((Mp, tn)))}, f)
-        if Mp * tn * sizeof(Float32) <= limit && kernel !== nothing && kernels_fit(kernel)
+        if Mp * tn * sizeof(Float32) <= limit && kernel !== nothing && launch_takes(kernel)
             push!(passes, FusedStage(kernel, (cld(N, tn),), Any[:dest], Dict{Any, Dims}(:dest => (M, N))))
         end
         tn ÷= 2
@@ -1066,7 +1149,10 @@ function fused_launch(ir::RegionIR.IR, members::Vector{RegionIR.Op}, infos::Vect
         calls = Vector{FusedStage}[calls...]
         return arrays_share(infos, calls) ? calls : nothing
     end
+    # On a shared design the kernels are those of the design, whatever their tiles.
+    shared_tiles() === nothing || return launch_calls(typemax(Int), nothing)
     for (index, limit) in enumerate(OWN_TILE_LIMITS)
+        index < something(TILE_DRAFT[], 1) && continue
         calls = launch_calls(limit, nothing)
         calls === nothing && return nothing
         fit = kernels_fit(kernels_of(calls)...)
@@ -1254,19 +1340,59 @@ struct TilePlan
     packed::Vector{NPUArray}
 end
 
+"""
+    shared_tile_design(runs, base; compiling) -> SharedDesign
+
+The [`IRON.SharedDesign`](@ref) of tile kernels for the statements `runs` that
+a dry run recorded, with the kernels of `base` first: one design of the
+kernels of all their launches that tile kernels run (see `TILE_DRAFT`). The
+tiles are made smaller until the cores have room for those of all kernels. It
+is compiled here unless `compiling` is `nothing`; code that is too much for a
+core is an error.
+"""
+function shared_tile_design(runs::Vector{Vector{Statement}}, base::Union{Nothing, SharedDesign}; compiling)
+    (base === nothing || base.tiles !== nothing) || error(
+        "IRON: the design that this one adds to is none of tile kernels: it was made with `IRON.ON_TILES[]` off"
+    )
+    kept = base === nothing ? TileKernel[] : (base.tiles::SharedTiles).kernels
+    generic = shape_generic()
+    for index in eachindex(OWN_TILE_LIMITS)
+        kernels = copy(kept)
+        Base.ScopedValues.with(SHARED => nothing, TILE_DRAFT => index, RUN_SHAPE_GENERIC => generic) do
+            for statements in runs, launch in (@lock PLANS_LOCK launches_of(statements))
+                launch.tiles === nothing || append!(kernels, TileKernel[s.kernel for s in launch.tiles.stages])
+            end
+        end
+        unique!(kernel_identity, kernels)
+        isempty(kernels) && error("IRON: the dry run recorded no launch that tile kernels run")
+        try
+            kernels_design(kernels)
+        catch e
+            (e isa KernelError && index < length(OWN_TILE_LIMITS)) || rethrow()
+            continue
+        end
+        compiling === nothing || compiled_tile_design(kernels)
+        id = Threads.atomic_add!(SHARED_DESIGNS, 1) + 1
+        return SharedDesign(id, 0, false, DataType[], Union{Nothing, Epilogue}[], false, SharedTiles(kernels))
+    end
+    return error("unreachable")
+end
+
 # The plan of the launch `run` on `arrays`, or `nothing` if its kernels
 # turned out not to fit a core, by their code or by the stack it needs: the
 # stages are not this launch after all, which `kernels_fit` says from then on.
 function tile_plan(run::TileRun, arrays::Vector{NPUArray})
     stages = run.stages
+    shared = shared_tiles()
     key = (
         :tiles, map(s -> kernel_identity(s.kernel), stages), map(s -> s.grid, stages), map(s -> s.arrays, stages),
         map(size, arrays), map(eltype, arrays), map(p -> p.kernel, run.packed),
+        shared === nothing ? nothing : map(kernel_identity, shared.kernels),
     )
     return once!(PLANS, key; keep = !isnothing) do
         kernels = unique(kernel_identity, TileKernel[s.kernel for s in stages])
         design = try
-            built_tile_design(kernels)
+            shared === nothing ? built_tile_design(kernels) : compiled_tile_design(shared.kernels)
         catch e
             # One kernel that is too much code is an error: there is nothing to split.
             ((e isa ProgramOverflow && length(kernels) > 1) || e isa StackShortfall) || rethrow()

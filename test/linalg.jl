@@ -2270,7 +2270,8 @@ end
     @test IRON.shared_form_key(design, layout.n) != IRON.shared_form_key(more, layout.n)
     @test IRON.shared(() -> IRON.scope_form_key(Val(:matmul), stages(first!)), design) == IRON.shared_form_key(design, layout.n)
     @test IRON.scope_form_key(Val(:matmul), stages(first!)) === nothing
-    @test fieldnames(IRON.SharedDesign) == (:id, :rows, :remainder, :kinds, :functions, :draft)
+    @test fieldnames(IRON.SharedDesign) == (:id, :rows, :remainder, :kinds, :functions, :draft, :tiles)
+    @test design.tiles === nothing
 
     # A build that fails leaves nothing behind: the design is not made, and
     # the next one builds again.

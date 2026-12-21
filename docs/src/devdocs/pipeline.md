@@ -551,6 +551,17 @@ is used when:
   `nothing` for it, remembers that for the session and logs it at the debug
   level, and `make_plan` falls back.
 
+With tile kernels (`ON_TILES[]`), a shared design is a design of tile kernels
+([`shared_tile_design`](@ref)): the kernels that the stages of the dry run
+are, over tiles of columns, in one design ([`SharedTiles`](@ref)). In
+[`shared`](@ref) a stage is a call of one of those kernels, whatever tiles it
+would have on a design of its own, so a launch of more columns than the dry
+run had runs the same kernels on a larger grid, and a launch with a stage
+that none of them computes runs outside the design. The code of all kernels
+has to fit the program memory of a core, which is why the code of a stage's
+function is in loops over the vectors of a column
+(`UNROLLED_FUNCTION_ROWS`).
+
 A *shared* design ([`SharedDesign`](@ref)) is a third, which the user makes
 from a dry run of the program and asks for with [`shared`](@ref). It is a
 shape-generic design that is generic in the products as well: a core runs a

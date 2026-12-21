@@ -975,9 +975,15 @@ struct SharedDesign
     functions::Vector{Union{Nothing, Epilogue}}
     # While the products of a dry run are looked at, the design takes any kind.
     draft::Bool
+    # The tile kernels of a design of tile kernels, a `SharedTiles`, which has
+    # no kinds; `nothing` for a design of kinds.
+    tiles::Any
 end
+SharedDesign(id::Int, rows::Int, remainder::Bool, kinds, functions, draft::Bool) =
+    SharedDesign(id, rows, remainder, kinds, functions, draft, nothing)
 
 function Base.show(io::IO, d::SharedDesign)
+    d.tiles === nothing || return print(io, "IRON.SharedDesign of ", length(d.tiles.kernels), " tile kernels")
     count = length(d.kinds)
     return print(
         io, "IRON.SharedDesign of ", count, count == 1 ? " kind" : " kinds", " of products, in tiles of ",
@@ -1074,7 +1080,7 @@ end
 # compiled here, and a form is when the first launch needs it.
 function SharedDesign(f, base::Union{Nothing, SharedDesign} = nothing; compiling = missing)
     DRY_RUN[] === nothing || error("IRON: a dry run for an `IRON.SharedDesign` is in another's")
-    shape_generic() || error(
+    (ON_TILES[] || shape_generic()) || error(
         "IRON: a shared design is a shape-generic one, and `IRON.SHAPE_GENERIC[]` is off"
     )
     flush!()
@@ -1097,7 +1103,7 @@ function SharedDesign(f, base::Union{Nothing, SharedDesign} = nothing; compiling
         end
     end
     runs = @lock dry.lock copy(dry.runs)
-    return shared_design(runs, base; compiling)
+    return ON_TILES[] ? shared_tile_design(runs, base; compiling) : shared_design(runs, base; compiling)
 end
 
 # The products of the recorded `runs` that a draft of a shared design with
@@ -1291,7 +1297,7 @@ end
 # known not to fit. Called with `PLANS_LOCK` held.
 function shared_takes(products::Vector{StageInfo})
     design = SHARED[]
-    design === nothing && return nothing
+    (design === nothing || design.tiles !== nothing) && return nothing
     found = shared_layout(products, design)
     (found === nothing || design.draft) && return found
     get(GENERIC_DESIGNS, shared_form_key(design, first(found).n), missing) === nothing && return nothing
@@ -1321,6 +1327,7 @@ end
 
 # Why the launch of `products` does not run on `design`, for a message.
 function shared_refusal(products::Vector{StageInfo}, design::SharedDesign)
+    design.tiles === nothing || return "the dry run recorded no launch whose tile kernels compute these stages"
     shape_generic() || return "a shared design is a shape-generic one, and `IRON.SHAPE_GENERIC[]` is off"
     first(products).producer === :matmul || return "it is not one of matrix products"
     found = shared_layout(products, SharedDesign(design.id, design.rows, true, design.kinds, design.functions, true))
