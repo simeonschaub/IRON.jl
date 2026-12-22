@@ -904,13 +904,18 @@ Start the transfers of the rounds of `stage` of a design over rows a round at
 a time, where those of all of it do not fit the shim tiles. The cores of a
 column take the tiles of their rows only as fast as those of every other
 column do, so a transfer can complete only once every row and column has the
-transfers of what the kernel takes before its end. The transfers of every
-row and column are started in the order of the kernel, of at most
-`ROUND_PARTS` parts each, and the sequence may wait for each once all that
-the kernel takes up to its end is started.
+transfers of what the kernel takes before its end. Where the transfers of a
+round fit the shim tiles, they are started at once, and the sequence may wait
+for them once all are started. Otherwise those of every row and column, of at
+most `ROUND_PARTS` parts each, are started in the order of the kernel, and
+the sequence may wait for each once all that the kernel takes up to its end
+is started: of each stream, only the last that was started is one it may not
+wait for yet.
 """
 function rows_by_round!(issue, descriptors, issued, design::TileDesign, stage::StageLaunch, f, shares, lengths::Vector{Int}, filler::Int)
     kernel = stage.plan.kernel
+    # The shim tile of an endpoint, as far as the descriptors know.
+    shim_of(ep) = descriptors.shims === nothing ? 0 : descriptors.shims[ep.fifo.name]
     for t in 0:(maximum(share -> share.rounds, shares) - 1)
         # For every row and active column: its endpoint for each stream, how
         # to reach the parts of an access, and its transfers, each with the
@@ -929,22 +934,43 @@ function rows_by_round!(issue, descriptors, issued, design::TileDesign, stage::S
             values = share_point(stage.plan.reach, share, 1, t)
             push!(streams, (; slots = (SHARED_STREAM, OUT_STREAM), endpoint = slot -> ends[slot], context = slot -> contexts[slot], values))
         end
+        # Each stream's transfers of the round at once, where they fit the
+        # shim tiles, and the sequence waits for none of them before all are
+        # started.
+        whole = [[stream_parts(stream.context(slot); round = s <= CORE_ROWS ? 0 : t) for slot in stream.slots] for (s, stream) in enumerate(streams)]
+        held = Dict{Int, Int}()
+        for (stream, parts) in zip(streams, whole), (slot, some) in zip(stream.slots, parts)
+            tile = shim_of(stream.endpoint(slot))
+            held[tile] = get(held, tile, 0) + length(some)
+        end
+        if all(<=(WHOLE_STAGE_PARTS), values(held))
+            started = Transfer[]
+            for (stream, parts) in zip(streams, whole), (slot, some) in zip(stream.slots, parts)
+                isempty(some) || push!(started, issue(stream.endpoint(slot), some))
+            end
+            ready!(descriptors, started)
+            append!(issued, started)
+            continue
+        end
         pieces = Any[]
         for (s, stream) in enumerate(streams)
-            index, last_slot = 0, 0
+            index = 0
+            # The piece of each stream that the next parts may join.
+            open = Dict{Int, Int}()
             each_access(stage, kernel.order, stream.values) do access, values
                 index += 1
                 slot = access_slot(kernel.accesses[access])
                 slot in stream.slots || return
                 ctx = stream.context(slot)
                 parts = access_parts(ctx, mapping_of(ctx, access), values)::Vector
-                if !isempty(pieces) && last_slot == slot && last(pieces).stream == s && length(last(pieces).parts) + length(parts) <= ROUND_PARTS
-                    append!(last(pieces).parts, parts)
-                    pieces[end] = merge(last(pieces), (; last = index))
+                at = get(open, slot, 0)
+                if at > 0 && length(pieces[at].parts) + length(parts) <= ROUND_PARTS
+                    append!(pieces[at].parts, parts)
+                    pieces[at] = merge(pieces[at], (; last = index))
                 else
                     push!(pieces, (; stream = s, slot, parts = Pair{Int, Any}[parts...], first = index, last = index))
+                    open[slot] = length(pieces)
                 end
-                last_slot = slot
             end
         end
         sort!(pieces; by = piece -> piece.first, alg = Base.Sort.DEFAULT_STABLE)
@@ -1021,7 +1047,8 @@ function launch_program(design::TileDesign, stages::Vector{StageLaunch}, lengths
                 c = share.column
                 parts = sum(slot -> length(stream_parts(StreamContext(design, stage, slot, share, lengths, layout.filler))), (SHARED_STREAM, OUT_STREAM))
                 r = findfirst(r -> row_column(r) == c, 1:CORE_ROWS)
-                return 1 + parts + (r === nothing ? 0 : 1 + length(row_parts[r])) <= WHOLE_STAGE_PARTS
+                row = r === nothing ? 0 : 1 + length(row_parts[r])
+                return 1 + parts <= WHOLE_STAGE_PARTS && 1 + parts + row <= SHIM_DESCRIPTORS
             end
             # The header of each row, then the tiles of a round as often as the
             # most rounds, or a round at a time with those of the columns (see
@@ -1030,7 +1057,7 @@ function launch_program(design::TileDesign, stages::Vector{StageLaunch}, lengths
             for r in 1:CORE_ROWS
                 start, len = header_part(design, index, r)
                 head = TILE_HEADER_BUFFER => AccessPattern(start, [(len, 1)])
-                push!(issued, issue_within!(producer(f.own_in[r]), Pair{Int, Any}[head]))
+                push!(issued, issue_within!(producer(f.own_in[r]), Pair{Int, Any}[head]; wait = !whole_rows))
                 (whole_rows && !isempty(row_parts[r])) || continue
                 for rounds in Iterators.partition(1:most, 256)
                     push!(issued, issue_within!(producer(f.own_in[r]), row_parts[r]; repeat = length(rounds), wait = false))
