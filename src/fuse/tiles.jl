@@ -1023,20 +1023,21 @@ end
 # array take to start: as launches of dense stages were measured.
 const STREAM_RATE = 2.0e9
 const CORE_RATE = 2.0e10
-const INT8_RATE = 1.0e11
+const INT8_RATE = 2.0e11
 const ROUND_TIME = 2.5e-6
 
-# For `Int8` (see `int8_time`), as 93 forms of 13 stages took on NPU2 (Strix):
+# For `Int8` (see `int8_time`), as 131 forms of 16 stages took on NPU2 (Strix):
 # the bytes a column of the array is sent in a second, the seconds that the
 # host takes for each part of a transfer of a column (a buffer descriptor) and
 # for each transfer, and those of a launch, and those that a core takes for
-# each product of tiles besides its sums: to load and store them, and to put
-# its factors in blocks.
-const COLUMN_BYTE_RATE = 3.4e9
+# each product of tiles besides its sums, to load and store them, and for each
+# byte of its factors that it puts in blocks.
+const COLUMN_BYTE_RATE = 4.5e9
 const PART_TIME = 3.5e-7
 const TRANSFER_TIME = 7.0e-6
 const LAUNCH_TIME = 3.0e-5
-const INT8_PRODUCT_TIME = 2.0e-6
+const INT8_PRODUCT_TIME = 1.0e-6
+const INT8_BLOCK_BYTE_TIME = 1.0e-10
 
 # For an array that the host copies to one of whole tiles before a launch, or
 # from one after it (see `run_launch`), as 7 stages of `Int8` took on NPU2
@@ -1046,8 +1047,11 @@ const PAD_TIME = 2.0e-6
 const PAD_BYTE_RATE = 1.0e10
 
 # The rows of weights whose sums a core of `Int8` adds at once: 4 blocks of 8
-# (see `mac_blocked!`). With fewer it waits for the sums in between.
+# (see `mac_blocked!`). With fewer it waits for the sums in between. And the
+# rows for which it loads a block of `x` once at `INT8_RATE`: with fewer it
+# loads it for every tile of rows.
 const INT8_SUM_ROWS = 32
+const INT8_TILE_ROWS = 64
 
 """
     dense_time(form, M, K, N) -> Float64
@@ -1103,8 +1107,11 @@ more of. Those take longer than the bytes, which is why a form that has few
 of them is chosen, as one over bands with groups of columns
 ([`fused_bands_groups!`](@ref)). A core takes `INT8_PRODUCT_TIME` for every
 product of tiles, one for each part of the weights and tile of rows or group
-of columns, and with tiles of fewer than `INT8_SUM_ROWS` rows it adds as many
-fewer in a second. The host takes `PAD_TIME` and `PAD_BYTE_RATE` for each
+of columns, and `INT8_BLOCK_BYTE_TIME` for each byte of the factors of it, and
+with tiles of fewer than `INT8_SUM_ROWS` or `INT8_TILE_ROWS` rows it adds as
+many fewer in a second. Where the parts of the weights do not divide `K`, the
+last ends with them (see `parts_edge`), so a column is sent and a core adds
+the rows of every part. The host takes `PAD_TIME` and `PAD_BYTE_RATE` for each
 array that it copies to one of whole tiles (see [`padded_bytes`](@ref)).
 """
 function int8_time(form::DenseForm, M::Int, K::Int, N::Int, rounds::Int)
@@ -1124,9 +1131,12 @@ function int8_time(form::DenseForm, M::Int, K::Int, N::Int, rounds::Int)
         transfers = 3
         products = rounds * parts * groups
     end
-    sent = rounds * (weights + x_streams(form, M, N) * K * columns)
-    computed = rounds * rows * K * columns * INT8_SUM_ROWS / min(form.tm, INT8_SUM_ROWS)
-    moved = max(sent / COLUMN_BYTE_RATE, computed / INT8_RATE + products * INT8_PRODUCT_TIME)
+    covered = (parts == 1 ? K : parts * form.Kp) / K
+    sent = rounds * (weights + x_streams(form, M, N) * K * columns) * covered
+    slower = INT8_SUM_ROWS / min(form.tm, INT8_SUM_ROWS) * INT8_TILE_ROWS / min(form.tm, INT8_TILE_ROWS)
+    computed = rounds * rows * K * columns * covered * slower
+    blocked = form.tm * form.Kp + form.Kp * form.tn
+    moved = max(sent / COLUMN_BYTE_RATE, computed / INT8_RATE + products * (INT8_PRODUCT_TIME + blocked * INT8_BLOCK_BYTE_TIME))
     padded = padded_bytes(form, M, K, N)
     copied = length(padded) * PAD_TIME + sum(padded; init = 0) / PAD_BYTE_RATE
     return moved + descriptors * PART_TIME + transfers * TRANSFER_TIME + LAUNCH_TIME + copied
