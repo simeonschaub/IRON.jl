@@ -254,6 +254,22 @@ module TileKernels
         return nothing
     end
 
+    # Two sums, one after the other: they are in one buffer.
+    function sums_in_turn!(y, z, x, tiles)
+        j = nt.bid(1)
+        acc = zeros(Float32, tiles)
+        for i in 1:nt.num_tiles(x, 1, tiles)
+            acc = acc .+ Float32.(nt.load(x, (i, j), tiles))
+        end
+        nt.store(y, (1, j), acc)
+        other = zeros(Float32, tiles)
+        for i in 1:nt.num_tiles(x, 1, tiles)
+            other = other .+ 2 .* Float32.(nt.load(x, (i, j), tiles))
+        end
+        nt.store(z, (1, j), other)
+        return nothing
+    end
+
     # One that reads another part of the sum too: its first column, for every column.
     function summed_with_column!(y, x, tiles)
         j = nt.bid(1)
@@ -669,6 +685,12 @@ end
         summed = plan(TileKernels.summed!, S)
         @test length(summed.aliases) == 1 && !last(only(values(summed.moved)))
         @test count(T -> eltype(T) === Float32, summed.scratch) == 1
+        turns = plan(TileKernels.sums_in_turn!, Tuple{A(2), A(2), A(2), typeof(nt.Constant((32, 16)))})
+        @test count(T -> eltype(T) === Float32, turns.scratch) == 2
+        @test turns.buffers == Type[Tile{Float32, Tuple{32 * 16}}] && allequal(turns.buffer)
+        # The copies of the parts of a kernel one after the other share memory,
+        # but not with `base`, which is used to the end.
+        @test length(kept.buffers) == 4
         copied = plan(TileKernels.summed_with_column!, S)
         @test isempty(copied.aliases) && last(only(values(copied.moved)))
         @test count(T -> eltype(T) === Float32, copied.scratch) == 2

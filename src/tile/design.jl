@@ -30,6 +30,9 @@ const TILE_CORE_DATA = 256
 The cores of a design for tile kernels: `plans` are the kernels a core runs,
 the position of each being its kind in a header, `streams` the streams of a
 core, `words` the words of a header, and `pool` the buffers of a core.
+`results` is how many objects a core has on its stream of results: two, so that
+it computes the next while one is sent, or one where its memory has no room for
+two, and then it waits for each to be sent.
 """
 struct TileDesign
     plans::Vector{CorePlan}
@@ -38,20 +41,21 @@ struct TileDesign
     words::Int
     pool::Vector{Type}
     stack::Int
+    results::Int
 end
 
 aligned_bytes(bytes::Integer) = cld(bytes, 64) * 64
 chunk_bytes(s::CoreStreams, slot::Int) = s.chunks[slot] * sizeof(s.eltypes[slot])
 
 """
-    core_bytes(streams, pool, words; shared = true) -> NamedTuple
+    core_bytes(streams, pool, words; shared = true, results = 2) -> NamedTuple
 
 The memory a core of a tile design needs, in bytes: two objects on each of its
-three streams (`fifos`), its buffers (`buffers`) and the words of a header
+two streams of operands and `results` on that of results (`fifos`), its buffers (`buffers`) and the words of a header
 (`header`). Every buffer starts at a multiple of 64 bytes. The stack is not in it.
 """
-function core_bytes(streams::CoreStreams, pool::Vector{Type}, words::Int; shared::Bool = true)
-    fifos = sum(2 * aligned_bytes(chunk_bytes(streams, slot)) for slot in 1:3 if shared || slot != SHARED_STREAM)
+function core_bytes(streams::CoreStreams, pool::Vector{Type}, words::Int; shared::Bool = true, results::Int = 2)
+    fifos = sum((slot == OUT_STREAM ? results : 2) * aligned_bytes(chunk_bytes(streams, slot)) for slot in 1:3 if shared || slot != SHARED_STREAM)
     buffers = sum(aligned_bytes(length(T) * sizeof(eltype(T))) for T in pool; init = 0)
     header = aligned_bytes(4 * words)
     return (; fifos, buffers, header, total = fifos + buffers + header)
@@ -75,19 +79,21 @@ function TileDesign(plans::Vector{CorePlan})
         KernelError("the kernels of this tile design keep $(length(pool)) tiles at once in a core, which has at most $TILE_POOL")
     )
     shared = any(p -> any(a -> access_slot(a) == SHARED_STREAM, p.kernel.accesses), plans)
-    used = core_bytes(streams, pool, words; shared)
-    used.total + TILE_STACK + TILE_CORE_DATA <= CORE_MEMORY || throw(
+    fits(used) = used.total + TILE_STACK + TILE_CORE_DATA <= CORE_MEMORY
+    results = fits(core_bytes(streams, pool, words; shared)) ? 2 : 1
+    used = core_bytes(streams, pool, words; shared, results)
+    fits(used) || throw(
         KernelError(
             "a core of this tile design needs $(used.total + TILE_STACK + TILE_CORE_DATA) bytes of its $CORE_MEMORY: \
-            $(used.fifos) for two objects on each of its streams \
+            $(used.fifos) for two objects on each of its streams of operands and one on that of results \
             ($(join((string(chunk_bytes(streams, slot)) for slot in 1:3 if shared || slot != SHARED_STREAM), ", ")) bytes an object), \
             $(used.buffers) for the tiles its kernels keep \
-            ($(join((string(nameof(p.kernel.f), ": ", sum(sizeof, p.scratch; init = 0)) for p in plans), ", "))), \
+            ($(join((string(nameof(p.kernel.f), ": ", sum(sizeof, p.buffers; init = 0)) for p in plans), ", "))), \
             $(used.header) for a header, $TILE_STACK of stack and $TILE_CORE_DATA for constants. Use smaller tiles"
         )
     )
     stack = TILE_STACK + (CORE_MEMORY - used.total - TILE_STACK - TILE_CORE_DATA) ÷ 64 * 64
-    return TileDesign(plans, streams, shared, words, pool, stack)
+    return TileDesign(plans, streams, shared, words, pool, stack, results)
 end
 
 # The host buffers of a tile design: the arrays of a launch, and the last one,
@@ -105,7 +111,7 @@ function tile_fifos(design::TileDesign)
         own = ObjectFifo[ObjectFifo{stream_tile(s, OWN_STREAM)}("own$(r)_$c") for r in rows, c in cols],
         shared_in = ObjectFifo[ObjectFifo{stream_tile(s, SHARED_STREAM)}("shared_in$c") for c in cols if design.shared],
         shared = ObjectFifo[ObjectFifo{stream_tile(s, SHARED_STREAM)}("shared$c") for c in cols if design.shared],
-        out = ObjectFifo[ObjectFifo{stream_tile(s, OUT_STREAM)}("out$(r)_$c") for r in rows, c in cols],
+        out = ObjectFifo[ObjectFifo{stream_tile(s, OUT_STREAM)}("out$(r)_$c"; depth = design.results) for r in rows, c in cols],
         out_out = ObjectFifo[ObjectFifo{wide(OUT_STREAM)}("out_out$c") for c in cols],
     )
 end

@@ -139,12 +139,13 @@ function NPUTile.report(io::IO, call::TileCall; program::Bool = false)
     end
     shares = launch_shares(plan.reach)
     println(io, "  the grid is dealt to ", length(shares), " columns of 4 cores, ", join(unique(s.rounds for s in shares), " or "), " rounds each")
-    used = core_bytes(streams, design.pool, design.words; design.shared)
+    used = core_bytes(streams, design.pool, design.words; design.shared, design.results)
     println(
         io, "  a core: ", used.total, " of ", CORE_MEMORY, " bytes of memory (", used.fifos, " for its streams, ",
         used.buffers, " for ", length(design.pool), " tiles it keeps, ", used.header, " for the header) and ",
         design.stack, " of stack",
     )
+    design.results == 1 && println(io, "  a core has room for one object of results: it waits for each to be sent")
     isempty(core.fields) || println(io, "  a core is sent ", length(core.fields), " values with the header of a stage")
     describe_copies(io, core)
     if program
@@ -298,7 +299,9 @@ function NPUTile.candidates(f, args...; grid = nothing, candidates = nothing)
             core = core_plan(kernel, streams)
             pool = core_pool([core])
             shared = any(a -> access_slot(a) == SHARED_STREAM, kernel.accesses)
-            memory = core_bytes(streams, pool, HEADER_FIXED + length(core.fields); shared).total
+            needed(results) = core_bytes(streams, pool, HEADER_FIXED + length(core.fields); shared, results).total
+            # One object of results is enough where two do not fit (see `TileDesign`).
+            memory = needed(2) + TILE_STACK + TILE_CORE_DATA <= CORE_MEMORY ? needed(2) : needed(1)
             fits = memory + TILE_STACK + TILE_CORE_DATA <= CORE_MEMORY
             problem = fits ? nothing : "a core needs $(memory + TILE_STACK + TILE_CORE_DATA) bytes of its $CORE_MEMORY"
             plan_launch(

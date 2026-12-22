@@ -383,7 +383,8 @@ split behind your back:
 
 - more than 15 arrays, those in structs counted one by one (a launch has 16
   host buffers, one of which holds the headers);
-- a core's memory, 64 KiB, for two objects on each of its streams and the tiles
+- a core's memory, 64 KiB, for two objects on each of its streams (one on that of
+  results where two do not fit, and the core then waits for each to be sent) and the tiles
   its kernels keep;
 - a core's program memory, 16 KiB, for the code of all kernels of the design;
 - tiles of two element types that are loaded on one stream.

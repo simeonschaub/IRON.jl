@@ -157,7 +157,9 @@ that are not compiled: the host's arithmetic for those values, and what only
 the indices of loads and stores are computed from. `loads`, `tiles` and
 `stores` say where every tile is, `releases` after which operations the object
 of a stream that is used in place is given back, and `scratch` lists the
-buffers of its own that the core needs. `tiles` has the new tiles and the
+tiles of its own that the core needs. Tiles that are never in use at once
+share memory: `buffer` says which of `buffers` (flat tiles) each of `scratch`
+is in. `tiles` has the new tiles and the
 copies that are tiles of their own; a copy that is the memory of its operand
 is not in it. `kept` says of each copy that is a tile of its own which
 operation uses its operand afterwards. `moved` has the results of broadcasts
@@ -177,6 +179,8 @@ struct CorePlan
     stores::Dict{RegionIR.Op, StorePlan}
     releases::Dict{RegionIR.Op, Vector{Int}}
     scratch::Vector{Type}
+    buffer::Vector{Int}
+    buffers::Vector{Type}
     kept::Dict{RegionIR.Op, RegionIR.Op}
     moved::Dict{RegionIR.Op, Pair{RegionIR.Value, Bool}}
     aliases::Dict{RegionIR.Op, RegionIR.Value}
@@ -712,12 +716,75 @@ function core_plan(kernel::TileKernel, streams::CoreStreams)
         object = streams.chunks[OUT_STREAM] * sizeof(streams.eltypes[OUT_STREAM])
         stores[s] = StorePlan(cld(tile_bytes(access_of[s]), object), s in bound)
     end
+    # Where each tile of its own is made, which is what is in use of its memory.
+    made_at = Dict{Int, RegionIR.Op}()
+    for (op, l) in loads
+        l.hold > 0 && (made_at[l.hold] = op)
+    end
+    for (op, n) in tiles
+        n > 0 && (made_at[n] = op)
+    end
+    spans = UnitRange{Int}[
+        tile_span(layout, made_at[n], class(RegionIR.result(ir, made_at[n])), roots, users, carriers) for n in eachindex(scratch)
+    ]
+    buffer, buffers = shared_buffers(scratch, spans)
     plan = CorePlan(
-        core_plan_key(kernel, streams), kernel, streams, fields, skipped, loads, tiles, stores, releases, scratch, kept,
-        moved, aliases, readers,
+        core_plan_key(kernel, streams), kernel, streams, fields, skipped, loads, tiles, stores, releases, scratch,
+        buffer, buffers, kept, moved, aliases, readers,
     )
     @lock CORE_PLANS_LOCK CORE_PLANS[plan.key] = plan
     return plan
+end
+
+# The positions in the code from which to which the memory of the tile made at
+# `op`, of the class `c`, is in use: from where it or another tile of its class
+# is made until the last use, a use in a loop that the tile is made outside of
+# until the loop ends, and all of a loop that carries it.
+function tile_span(layout::CodeLayout, op::RegionIR.Op, c, roots, users, carriers)
+    first, last = layout.position[op], layout.last[op]
+    function reach!(u)
+        first = min(first, layout.position[u])
+        last = max(last, layout.last[u])
+        outer = layout.parent[u]
+        while outer !== nothing
+            # The use is made again in every iteration of a loop the tile is made before.
+            if !inside(layout, op, outer) && outer != op
+                first, last = min(first, layout.position[outer]), max(last, layout.last[outer])
+            end
+            outer = layout.parent[outer]
+        end
+        return nothing
+    end
+    foreach(reach!, get(roots, c, RegionIR.Op[]))
+    foreach(reach!, get(users, c, RegionIR.Op[]))
+    for loop in get(carriers, c, RegionIR.Op[])
+        first, last = min(first, layout.position[loop]), max(last, layout.last[loop])
+    end
+    return first:last
+end
+
+# The buffers of the tiles `scratch`, whose memory is in use over `spans`:
+# the largest tiles first, each in the first buffer of its element type whose
+# tiles are not in use when it is, or in one of its own. Which buffer each is
+# in, and the buffers as flat tiles.
+function shared_buffers(scratch::Vector{Type}, spans::Vector{UnitRange{Int}})
+    buffer = zeros(Int, length(scratch))
+    members = Vector{Int}[]
+    sizes, types = Int[], Type[]
+    for n in sort!(collect(eachindex(scratch)); by = n -> -length(scratch[n]), alg = MergeSort)
+        T = eltype(scratch[n])
+        b = findfirst(eachindex(members)) do b
+            types[b] === T && all(m -> isempty(intersect(spans[m], spans[n])), members[b])
+        end
+        if b === nothing
+            push!(members, Int[]); push!(sizes, 0); push!(types, T)
+            b = length(members)
+        end
+        push!(members[b], n)
+        sizes[b] = max(sizes[b], length(scratch[n]))
+        buffer[n] = b
+    end
+    return buffer, Type[Tile{T, Tuple{n}} for (T, n) in zip(types, sizes)]
 end
 
 # The plans of the cores, by key: the program of a core is made of singletons,
@@ -905,10 +972,11 @@ end
 const TILE_EMISSION = Base.ScopedValues.ScopedValue{Union{Nothing, TileEmission}}(nothing)
 
 """
-    pool_slots(scratch, pool) -> Vector{Int}
+    pool_slots(buffers, pool) -> Vector{Int}
 
-Which buffer of `pool` (flat tile types) each tile type of `scratch` is given:
-the largest of an element type the largest buffer of that type, and so on.
+Which buffer of `pool` (flat tile types) each of the buffers `scratch` of a
+plan is given: the largest of an element type the largest of the pool of that
+type, and so on.
 """
 function pool_slots(scratch::Vector{Type}, pool::Vector{Type})
     slots = zeros(Int, length(scratch))
@@ -932,10 +1000,10 @@ The buffers, flat tiles, that a core needs for the tiles of every one of
 """
 function core_pool(plans)
     pool = Type[]
-    for T in unique(Type[eltype(S) for p in plans for S in p.scratch])
+    for T in unique(Type[eltype(S) for p in plans for S in p.buffers])
         sizes = Int[]
         for p in plans
-            wanted = sort!(Int[length(S) for S in p.scratch if eltype(S) === T]; rev = true)
+            wanted = sort!(Int[length(S) for S in p.buffers if eltype(S) === T]; rev = true)
             for (rank, n) in enumerate(wanted)
                 rank > length(sizes) ? push!(sizes, n) : (sizes[rank] = max(sizes[rank], n))
             end
@@ -970,9 +1038,9 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(kernel_
     handle(o) = value_type(kc, o).instance
     pool = IR.Value[lookup!(kc, block, o) for o in ops[8:end]]
     pool_types = Type[value_type(kc, o) for o in ops[8:end]]
-    slots = pool_slots(plan.scratch, pool_types)
+    slots = pool_slots(plan.buffers, pool_types)
     scratch = IR.Value[
-        emit_view!(kc, block, S, pool[slot], 0) for (S, slot) in zip(plan.scratch, slots)
+        emit_view!(kc, block, S, pool[slots[b]], 0) for (S, b) in zip(plan.scratch, plan.buffer)
     ]
     emission = TileEmission(
         plan, (lookup!(kc, block, ops[2]), lookup!(kc, block, ops[3])), lookup!(kc, block, ops[4]), value_type(kc, ops[4]),
