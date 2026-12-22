@@ -454,6 +454,20 @@ end
     @test sort(padded) == sort(IRON.padded_bytes(IRON.DenseForm(32, 8, 256, :groups, 256), M, K, N)) == []
     @test isempty(IRON.padded_bytes(IRON.DenseForm(32, 32, 176, :groups, 176), 132, 704, 300))
     @test length(IRON.padded_bytes(IRON.DenseForm(16, 16, 112, :columns, 112), 10, 100, 1000)) == 3
+    # The launch has the first of the forms, in the order of their estimates,
+    # whose kernels fit the cores: the forms of larger parts that come first
+    # here need more memory than a core has.
+    let (M, K, N) = (512, 784, 256)
+        W8, h8 = host(Int8, M, K), host(Int8, K, N)
+        fused8, _, arguments8 = IRON.fuse(Broadcast.instantiate(lazy(identity, IRON.MatMul(W8, h8))))
+        product8 = IRON.Statement(fused8, host(Int32, M, N), IRON.MatMul(W8, h8), arguments8)
+        tiles_of(launch) = launch.tiles === nothing ? nothing : IRON.kernel_tiles(only(launch.tiles.stages).kernel)[1:3]
+        ranked = IRON.typed_forms(Int8, Int8, M, K, N, nothing, typemax(Int))
+        fitting = findfirst(ranked) do form
+            Base.ScopedValues.with(() -> tiles_of(only(launches([product8]))), IRON.DENSE_FORM => form) !== nothing
+        end
+        @test fitting > 1 && tiles_of(only(launches([product8]))) == (ranked[fitting].tm, ranked[fitting].tn, ranked[fitting].Kp)
+    end
     @test length(IRON.padded_bytes(IRON.DenseForm(32, 80, 88, :groups, 88), 132, 704, 300)) == 2
     design = IRON.kernels_design([stage.kernel])
     launch = IRON.StageLaunch(1, plan, Dict(a => b for (b, a) in enumerate(stage.kernel.arrays)), Dict(a => 0 for a in stage.kernel.arrays))
