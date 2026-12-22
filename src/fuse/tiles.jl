@@ -244,8 +244,32 @@ end
 @inline inner_edge(x) = :pad
 @inline inner_edge(::QuantizedTileArray{T, Chunk, State}) where {T, Chunk, State} = first(State) === :ended ? :overlap : :pad
 
-# The part `p` of `parts` of `x`, whose tile is `xs`, for `inner_edge(x)`.
+# The `edge` of `inner_edge` for a kernel that takes `x` in more than one part:
+# the last part of an `x` of `Int8` is its last rows too, as the host would
+# copy the weights and `x` to arrays of whole parts for every launch otherwise.
+@inline parts_edge(x) = inner_edge(x)
+@inline parts_edge(::TileArray{Int8}) = :overlap
+
+# The part `p` of `parts` of `x`, whose tile is `xs`, for its `edge` (see
+# `inner_edge` and `parts_edge`).
 @inline part_rows(xs::Tile, x, ::Val{:pad}, p::Int, parts::Int) = xs
+# A tile of `Int8` is made zeros where it is, as many whole vectors of each
+# column as there are, then the rest: a loop of plain stores would be a call of
+# `memset` (see `vmove!`). One part that reaches past `x` is padded instead.
+@inline function part_rows(xs::Tile{Int8, Tuple{Kp, tn}}, x, ::Val{:overlap}, p::Int, parts::Int) where {Kp, tn}
+    (p == parts && parts > 1) || return xs
+    twice = Kp * parts - size(x, 1)
+    lanes = Kp % ZERO_LANES == 0 ? twice ÷ ZERO_LANES * ZERO_LANES : 0
+    for c in 1:tn
+        for k in 1:ZERO_LANES:lanes
+            vmove!(zero(Vec{ZERO_LANES, Int8}), xs, k, c)
+        end
+        for k in (lanes + 1):twice
+            xs[k, c] = zero(Int8)
+        end
+    end
+    return xs
+end
 @inline function part_rows(xs::Tile{BFloat16, Tuple{Kp, tn}}, x, ::Val{:overlap}, p::Int, parts::Int) where {Kp, tn}
     twice = ifelse(p == parts, Kp * parts - size(x, 1), 0)
     out = tile_copy(xs)
@@ -254,6 +278,10 @@ end
     end
     return out
 end
+
+# The lanes of the vectors of zeros that `part_rows` stores: those of 256 bits
+# of `Int8`, which start at any multiple of as many elements.
+const ZERO_LANES = 32
 
 # The function of the stage of the tile `acc` of sums, as a tile of `O`.
 @inline function staged(acc::Tile{S, Tuple{tm, tn}}, ::Type{O}, offset::Int, held::Tuple) where {S, tm, tn, O}
@@ -311,7 +339,7 @@ function fused_columns_parts!(y, W, x, parts::Int, tiles, ::Type{O}, arguments::
     tm, tn, Kp, M, step = tiles
     j, rows = nt.bid(1), rows_edge(W, arguments)
     held = held_rows(W, arguments, Val(M))
-    sums = add_terms(zeros(sums_type(W), tm, tn * (M ÷ tm)), y, j, (tm, tn), rows, ((Kp, step, parts),), (W, x))
+    sums = add_terms(zeros(sums_type(W), tm, tn * (M ÷ tm)), y, j, (tm, tn), rows, ((Kp, step, parts),), (W, x), Val(true))
     for i in 1:nt.num_tiles(y, 1, (tm, tn))
         out = staged_rows(W, sums_rows(sums, i, (tm, tn)), O, i, held)
         nt.store(y, (i, j), out; edge = (rows, :overlap))
@@ -326,12 +354,14 @@ end
 # (the parts of the columns of weights are added up, so they are padded).
 # The product of a part is added to the columns of `sums` of its tile of rows
 # (`add_rows`), for the first `step` columns of the weights and as many rows
-# of `x` where the parts overlap.
-@inline add_terms(sums::Tile, y, j::Int, shape::NTuple{2, Int}, rows::Symbol, ::Tuple{}, rest::Tuple) = sums
-@inline function add_terms(sums::Tile, y, j::Int, shape::NTuple{2, Int}, rows::Symbol, forms::Tuple, rest::Tuple)
+# of `x` where the parts overlap. With `many`, every term is more than one
+# part (see `parts_edge`).
+@inline add_terms(sums::Tile, y, j::Int, shape::NTuple{2, Int}, rows::Symbol, ::Tuple{}, rest::Tuple, ::Val) = sums
+@inline function add_terms(sums::Tile, y, j::Int, shape::NTuple{2, Int}, rows::Symbol, forms::Tuple, rest::Tuple, many::Val{Many}) where {Many}
     tm, tn = shape
     Kp, step, parts = first(forms)
-    x, inner = rest[2], inner_edge(rest[2])
+    x = rest[2]
+    inner = Many ? parts_edge(x) : inner_edge(x)
     weights = nt.eachtile(rest[1], (tm, Kp); step = (tm, step), edge = (rows, inner))
     columns = nt.eachtile(x, (Kp, tn); step = (step, tn), edge = (inner, :overlap))
     if step == Kp
@@ -355,7 +385,7 @@ end
             sums = add_rows(sums, i, nt.load(weights, (i, parts)), xs)
         end
     end
-    return add_terms(sums, y, j, shape, rows, Base.tail(forms), Base.tail(Base.tail(rest)))
+    return add_terms(sums, y, j, shape, rows, Base.tail(forms), Base.tail(Base.tail(rest)), many)
 end
 
 # `sums` with the product `w * xs` added to its tile of rows `i`, the columns
@@ -387,7 +417,7 @@ function fused_sum_columns!(y, tiles, ::Type{O}, operands::Vararg{Any, Q}) where
     W = first(operands)
     rows = rows_edge(W, arguments)
     held = held_rows(W, arguments, Val(M))
-    sums = add_terms(zeros(sums_type(W), tm, tn * (M ÷ tm)), y, j, (tm, tn), rows, forms, operands)
+    sums = add_terms(zeros(sums_type(W), tm, tn * (M ÷ tm)), y, j, (tm, tn), rows, forms, operands, Val(false))
     for i in 1:nt.num_tiles(y, 1, (tm, tn))
         out = staged_rows(W, sums_rows(sums, i, (tm, tn)), O, i, held)
         nt.store(y, (i, j), out; edge = (rows, :overlap))
@@ -433,6 +463,11 @@ function fused_bands!(y, W, x, groups::Int, tiles, ::Type{O}, arguments::Vararg{
     return nothing
 end
 
+# The `edge` of the parts of `fused_bands_parts!`: those of `Int8`, which are
+# `Kp` apart, end with `x` as for `parts_edge`; the others are padded.
+@inline bands_edge(x) = :pad
+@inline bands_edge(::TileArray{Int8}) = :overlap
+
 """
     fused_bands_parts!(y, W, x, parts, tiles, O, arguments...)
 
@@ -445,14 +480,16 @@ function fused_bands_parts!(y, W, x, parts::Int, tiles, ::Type{O}, arguments::Va
     tm, tn, Kp, M, step = tiles
     j, i = nt.bid(1), nt.bid(2)
     held = map(a -> band_tile(a, i, Val(tm)), arguments)
-    weights = nt.eachtile(W, (tm, Kp); step = (tm, step), edge = (:overlap, :pad))
-    columns = nt.eachtile(x, (Kp, tn); step = (step, tn), edge = (:pad, :overlap))
+    inner = bands_edge(x)
+    weights = nt.eachtile(W, (tm, Kp); step = (tm, step), edge = (:overlap, inner))
+    columns = nt.eachtile(x, (Kp, tn); step = (step, tn), edge = (inner, :overlap))
     sums = zeros(sums_type(W), tm, tn)
     for p in 1:(parts - 1)
         w, xs = nt.load(weights, (i, p)), nt.load(columns, (p, j))
         sums = muladd(nt.extract(w, (1, 1), (tm, step)), nt.extract(xs, (1, 1), (step, tn)), sums)
     end
-    sums = muladd(nt.load(weights, (i, parts)), nt.load(columns, (parts, j)), sums)
+    last = part_rows(nt.load(columns, (parts, j)), x, Val(inner), parts, parts)
+    sums = muladd(nt.load(weights, (i, parts)), last, sums)
     nt.store(y, (i, j), staged(sums, O, 0, held); edge = :overlap)
     return nothing
 end
@@ -473,7 +510,7 @@ transfer. Columns of fewer than a group are tiles of their own.
 """
 function fused_bands_groups!(y, W, x, parts::Int, groups::Int, tiles, ::Type{O}, arguments::Vararg{Any, Q}) where {O, Q}
     tm, tn, Kp, M = tiles
-    j, i, inner = nt.bid(1), nt.bid(2), inner_edge(x)
+    j, i, inner = nt.bid(1), nt.bid(2), parts_edge(x)
     held = map(a -> band_tile(a, i, Val(tm)), arguments)
     N, wide = size(y, 2), CORE_ROWS * tn
     if moves_groups(x) && N >= wide
@@ -503,7 +540,7 @@ end
 # `ys`, from the tiles `xs` of `x`, which are those of its columns.
 @inline function group_tile!(ys, W, xs, x, i::Int, c::Int, parts::Int, tiles, ::Type{O}, held) where {O}
     tm, tn, Kp, M = tiles
-    inner = inner_edge(x)
+    inner = parts_edge(x)
     sums = zeros(sums_type(W), tm, tn)
     for p in 1:parts
         part = part_rows(decoded(nt.load(xs, (p, c))), x, Val(inner), p, parts)
@@ -1100,13 +1137,14 @@ end
 
 The bytes of the arrays of whole tiles that the host copies the weights, `x`
 and the sums of a product of `Int8` as `form` to or from, for a launch: the
-weights and `x` where the parts of the weights do not divide `K`, the weights
+weights and `x` where one part of the weights reaches past `K` (more parts
+end with it, see `parts_edge`), the weights
 and the sums where the tiles of rows reach past `M` or overlap at other than a
 whole 32-bit word, and `x` and the sums where those of columns of the cores of
 a column reach past their columns, or over bands do not divide them.
 """
 function padded_bytes(form::DenseForm, M::Int, K::Int, N::Int)
-    inner = K % form.Kp != 0
+    inner = K < form.Kp
     rows = M < form.tm || M * sizeof(Int8) % sizeof(UInt32) != 0
     own = cld(N, CORE_ROWS)
     columns = own < form.tn || (form.kind === :bands && own % form.tn != 0)

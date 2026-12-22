@@ -1130,6 +1130,26 @@ if npu_present()
             launch = only(l.plan[] for l in Iterators.flatten(values(IRON.SCHEDULES))).launch
             @test all(isnothing, launch.padded)
             IRON.empty_plans!()
+            # Products of `Int8` whose parts do not divide `K`: the last part is
+            # the last rows, the rows it has in common with the part before are
+            # zeros in it, and no array is copied.
+            product!(y, a, b) = @fuse y .= a * b
+            for (M, K, N, form, template) in [
+                    (128, 700, 256, IRON.DenseForm(32, 8, 256, :columns, 256), IRON.fused_columns_parts!),
+                    (132, 700, 300, IRON.DenseForm(32, 32, 256, :groups, 256), IRON.fused_bands_groups!),
+                    (64, 700, 128, IRON.DenseForm(32, 32, 256, :bands, 256), IRON.fused_bands_parts!),
+                    (64, 196, 128, IRON.DenseForm(32, 32, 96, :groups, 96), IRON.fused_bands_groups!),
+                ]
+                A, B = rand(rng, Int8(-9):Int8(9), M, K), rand(rng, Int8(-9):Int8(9), K, N)
+                y = NPUArray{Int32}(undef, M, N)
+                Base.ScopedValues.with(IRON.DENSE_FORM => form) do
+                    quiet(() -> on_tile_kernels(() -> product!(y, NPUArray(A), NPUArray(B))))
+                end
+                @test Array(y) == Int32.(A) * Int32.(B)
+                launch = only(Iterators.flatten(values(IRON.SCHEDULES)))
+                @test [s.kernel.f for s in launch.tiles.stages] == [template] && all(isnothing, launch.plan[].launch.padded)
+                IRON.empty_plans!()
+            end
             # The layers of a network in one launch.
             mlp(x, W1, b1, W2, b2, W3, b3) = @fuse begin
                 h1 = BFloat16.(relu.(W1 * x .+ b1))
