@@ -454,6 +454,11 @@ end
     @test sort(padded) == sort(IRON.padded_bytes(IRON.DenseForm(32, 8, 256, :groups, 256), M, K, N)) == []
     @test isempty(IRON.padded_bytes(IRON.DenseForm(32, 32, 176, :groups, 176), 132, 704, 300))
     @test length(IRON.padded_bytes(IRON.DenseForm(16, 16, 112, :columns, 112), 10, 100, 1000)) == 3
+    # Tiles of `Int8` weights have at most 64 rows, however many there are.
+    for (M, K, N) in [(1000, 1024, 10), (2048, 2048, 16), (2000, 256, 16)]
+        form = first(IRON.typed_forms(Int8, Int8, M, K, N, nothing, typemax(Int)))
+        @test form == IRON.DenseForm(64, 8, 128, :groups)
+    end
     # The launch has the first of the forms, in the order of their estimates,
     # whose kernels fit the cores: the forms of larger parts that come first
     # here need more memory than a core has.

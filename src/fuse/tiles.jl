@@ -939,12 +939,14 @@ whole_runs(::Type{TB}, n::Int) where {TB} = is_grouped(TB) || !is_decoded(TB) ||
 typed_widths(::Type{TB}, N::Int) where {TB} =
     unique!([cld(tn, column_unit(TB)) * column_unit(TB) for tn in (most_columns(N) .>> (0:6)) if tn >= 1])
 
-# The rows that a tile of weights of `TA` can have, of which there are `M`: see `dense_forms`.
+# The rows that a tile of weights of `TA` can have, of which there are `M`: see
+# `dense_forms`. Tiles of `Int8` have at most 64 as well: ones of 128 rows and
+# half the columns, which take as much memory, are slower on NPU2 (Strix).
 function typed_heights(::Type{TA}, M::Int, f) where {TA}
     is_grouped(TA) && return (BAND_ROWS,)
     lanes = is_decoded(TA) ? UNIT_LANES : 16
     has_reductions(f) && return (cld(column_rows(f), lanes) * lanes,)
-    return filter(tm -> tm == lanes || tm < M + 16, TA === Int8 ? (128, 64, 32, 16) : lanes == 16 ? (64, 32, 16) : (64, 32))
+    return filter(tm -> tm == lanes || tm < M + 16, lanes == 16 ? (64, 32, 16) : (64, 32))
 end
 
 # The columns that a part of weights of `TA` has a multiple of, for an `x` of `TB`.
