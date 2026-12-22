@@ -44,8 +44,10 @@ function stage_column_code!(b::RegionIR.Builder, f, acc, out, j, offset, argumen
     S, O = eltype(code_type(ir, acc)), eltype(code_type(ir, out))
     R = first(size(code_type(ir, acc)))
     V = Vec{16, S}
+    # The narrowing of a product of `Int8` is part of the store.
+    f, shift = O === Int8 ? narrowing(f) : (f, nothing)
     if R > (f === nothing ? UNROLLED_ROWS : UNROLLED_FUNCTION_ROWS)
-        return looped_stage_column_code!(b, f, V, O, acc, out, j, offset, arguments, R)
+        return looped_stage_column_code!(b, f, shift, V, O, acc, out, j, offset, arguments, R)
     end
     product, result = product_value(f), result_value(f)
     rows = 1:16:R
@@ -78,11 +80,17 @@ function stage_column_code!(b::RegionIR.Builder, f, acc, out, j, offset, argumen
     end
     for (chunk, row) in zip(chunks, rows)
         haskey(chunk, product) || (chunk[product] = sums_at(row))
-        value = apply!(b, convert_elements, literal(O), value!(b, f, result, chunk, argument(row)))
+        value = stored_value!(b, O, shift, value!(b, f, result, chunk, argument(row)))
         store!(b, value, out, literal(row), j)
     end
     return nothing
 end
+
+# The vector `value` of a result as elements of `O`: converted, or shifted right
+# by `shift` bits, rounded and saturated.
+stored_value!(b, ::Type{O}, ::Nothing, value) where {O} = apply!(b, convert_elements, literal(O), value)
+stored_value!(b, ::Type{O}, shift::Integer, value) where {O} =
+    call!(b, vsrs, Vec{16, O}, literal(Vec{16, O}), value, literal(Int32(shift)))
 
 # Whether the function `f` has sums or maxima of columns in it. The part of a
 # function that is split has the rows of the columns of all of it (see
@@ -118,7 +126,7 @@ end
 # `acc`, which nothing else reads after this code, and the result is computed
 # from them.
 function looped_stage_column_code!(
-        b::RegionIR.Builder, f, ::Type{V}, ::Type{O}, acc, out, j, offset, arguments::Vector{Any}, R::Int,
+        b::RegionIR.Builder, f, shift, ::Type{V}, ::Type{O}, acc, out, j, offset, arguments::Vector{Any}, R::Int,
     ) where {V, O}
     product, result = product_value(f), result_value(f)
     whole, rest = has_reductions(f) ? divrem(column_rows(f), 16) : (R ÷ 16, 0)
@@ -164,7 +172,7 @@ function looped_stage_column_code!(
         row = first_row(inner, i)
         values = copy(shared)
         values[something(kept, product)] = load!(inner, V, acc, row, j)
-        value = apply!(inner, convert_elements, literal(O), value!(inner, f, result, values, stage_argument(inner, arguments, offset, row)))
+        value = stored_value!(inner, O, shift, value!(inner, f, result, values, stage_argument(inner, arguments, offset, row)))
         store!(inner, value, out, row, j)
         nothing
     end
@@ -199,15 +207,56 @@ end
 # The `edge` of the tiles of rows of a stage that is computed over its columns.
 # The tiles overlap where the rows are not whole tiles, unless the function of
 # the stage has arguments that are arrays: a core holds those whole, and has
-# the vectors of them only that start at whole vectors.
+# the vectors of them only that start at whole vectors. Weights in low precision
+# may be stored with their last rows as the last band, and then the tiles
+# overlap, and a core is sent the arguments a tile of rows at a time. Or they
+# are stored with zeros after their last rows, and then the tiles are padded.
+@inline rows_edge(W, arguments::Tuple) = pads_rows(W) ? :pad : holds_rows(W) ? rows_edge(arguments) : :overlap
+@inline pads_rows(W) = false
+@inline pads_rows(::QuantizedTileArray{T, Chunk, State}) where {T, Chunk, State} = first(State) === :padded
 @inline rows_edge(::Tuple{}) = :overlap
 @inline rows_edge(arguments::Tuple) = first(arguments) isa TileArray ? :pad : rows_edge(Base.tail(arguments))
+@inline holds_rows(W) = true
+@inline holds_rows(::QuantizedTileArray{T, Chunk, State}) where {T, Chunk, State} = first(State) !== :ended
+
+# The arguments of a stage over columns that a core holds from the start, as
+# tiles of `M` rows, or as they are if it does not hold them.
+@inline held_rows(W, arguments::Tuple, ::Val{M}) where {M} = holds_rows(W) ? map(a -> rows_tile(a, Val(M)), arguments) : arguments
+
+# The function of the stage of the tile `acc` of sums for the tile `i` of rows.
+@inline staged_rows(W, acc::Tile{S, Tuple{tm, tn}}, ::Type{O}, i::Int, held::Tuple) where {S, tm, tn, O} =
+    holds_rows(W) ? staged(acc, O, (i - 1) * tm, held) : staged(acc, O, 0, map(a -> band_tile(a, i, Val(tm)), held))
+
+# The type that a core adds up the products of the weights `W` in.
+@inline sums_type(W) = Float32
+
+# The `edge` of the tiles of the inner dimension of a product, the columns of
+# the weights and the rows of `x`: they are added up, so the last ones are
+# padded, unless the last band of an `x` in low precision is stored as its last
+# rows (see `end_aligned`). Some of those are in the band before too, which
+# `part_rows` makes zeros.
+@inline inner_edge(x) = :pad
+@inline inner_edge(::QuantizedTileArray{T, Chunk, State}) where {T, Chunk, State} = first(State) === :ended ? :overlap : :pad
+
+# The part `p` of `parts` of `x`, whose tile is `xs`, for `inner_edge(x)`.
+@inline part_rows(xs::Tile, x, ::Val{:pad}, p::Int, parts::Int) = xs
+@inline function part_rows(xs::Tile{BFloat16, Tuple{Kp, tn}}, x, ::Val{:overlap}, p::Int, parts::Int) where {Kp, tn}
+    twice = ifelse(p == parts, Kp * parts - size(x, 1), 0)
+    out = tile_copy(xs)
+    for c in 1:tn, k in 1:twice
+        out[k, c] = zero(BFloat16)
+    end
+    return out
+end
+
+# The sums `acc` as the matrix they are.
+@inline as_columns(acc::Tile) = acc
 
 # The function of the stage of the tile `acc` of sums, as a tile of `O`.
 @inline function staged(acc::Tile{S, Tuple{tm, tn}}, ::Type{O}, offset::Int, held::Tuple) where {S, tm, tn, O}
-    out = Tile{O}(undef, tm, tn)
+    out, sums = Tile{O}(undef, tm, tn), as_columns(acc)
     for c in 1:tn
-        stage_column!(acc, out, c, offset, held...)
+        stage_column!(sums, out, c, offset, held...)
     end
     return out
 end
@@ -219,7 +268,9 @@ The template of a stage `y .= f.(W * x, arguments...)` as a tile kernel over
 the columns of `x`: a grid point is `tn` columns, for which a core holds the
 tile of `x` and the arguments, and is sent the weights `tm` rows at a time.
 `tiles` is `(tm, tn, K, M)`, with `M` the rows of the result in whole tiles,
-and `O` the element type of `y`. Only the tiles of the arguments depend on
+and `O` the element type of `y`. The weights and `x` may be in low precision:
+`x` is decoded once, and the weights as they are multiplied (see
+[`nt.QuantizedTile`](@ref)). Only the tiles of the arguments depend on
 `M`: without arguments that are arrays it is 0, and the kernel is one for
 results of any number of rows.
 
@@ -229,12 +280,12 @@ result is the same in every tile, and no array is copied to be padded.
 """
 function fused_columns!(y, W, x, tiles, ::Type{O}, arguments::Vararg{Any, Q}) where {O, Q}
     tm, tn, K, M = tiles
-    j, rows = nt.bid(1), rows_edge(arguments)
-    xs = nt.load(x, (1, j), (K, tn); edge = (:pad, :overlap))
-    held = map(a -> rows_tile(a, Val(M)), arguments)
+    j, rows = nt.bid(1), rows_edge(W, arguments)
+    xs = decoded(nt.load(x, (1, j), (K, tn); edge = (:pad, :overlap)))
+    held = held_rows(W, arguments, Val(M))
     for i in 1:nt.num_tiles(W, 1, (tm, K))
-        acc = muladd(nt.load(W, (i, 1), (tm, K); edge = (rows, :pad)), xs, zeros(Float32, tm, tn))
-        nt.store(y, (i, j), staged(acc, O, (i - 1) * tm, held); edge = (rows, :overlap))
+        acc = added(nt.load(W, (i, 1), (tm, K); edge = (rows, :pad)), xs, zeros(sums_type(W), tm, tn))
+        nt.store(y, (i, j), staged_rows(W, acc, O, i, held); edge = (rows, :overlap))
     end
     return nothing
 end
@@ -268,6 +319,19 @@ For a kernel with several of them that would not fit a core otherwise.
         column::Int, ::Val{U},
     ) where {M, C, K, N, S, U}
     return part_muladd_code(M, true)
+end
+
+# `w * xs` added to `sums`, all of them.
+@inline added(w, xs::Tile, sums::Tile) = muladd(w, xs, sums)
+
+# With weights in low precision, which are decoded as they are multiplied.
+@inline part_muladd_compact(w::Union{QuantizedTile, Tile}, xs::Tile, sums::Tile, column::Int, ::Val{U}) where {U} =
+    part_muladd(w, xs, sums, column, Val(U))
+@inline function part_muladd(
+        w::Union{QuantizedTile, Tile}, xs::Tile{BFloat16, Tuple{K, N}}, sums::Tile{Float32, Tuple{M, S}}, column::Int, ::Val{U},
+    ) where {K, N, M, S, U}
+    mac_decoded!(tile_view(Tile{Float32, Tuple{M, N}}, sums, column * M), w, xs, Val(U))
+    return sums
 end
 
 # The code of `part_muladd` for tiles of `M` rows, with the blocks of 64 rows
@@ -326,11 +390,11 @@ tiles of `Kp`, as the tiles of the other stages of a launch are (see
 """
 function fused_columns_parts!(y, W, x, parts::Int, tiles, ::Type{O}, arguments::Vararg{Any, Q}) where {O, Q}
     tm, tn, Kp, M, step = tiles
-    j, rows = nt.bid(1), rows_edge(arguments)
-    held = map(a -> rows_tile(a, Val(M)), arguments)
-    sums = add_terms(zeros(Float32, tm, tn * (M ÷ tm)), y, j, (tm, tn), rows, ((Kp, step, parts),), (W, x), part_muladd)
+    j, rows = nt.bid(1), rows_edge(W, arguments)
+    held = held_rows(W, arguments, Val(M))
+    sums = add_terms(zeros(sums_type(W), tm, tn * (M ÷ tm)), y, j, (tm, tn), rows, ((Kp, step, parts),), (W, x), part_muladd)
     for i in 1:nt.num_tiles(y, 1, (tm, tn))
-        out = staged(nt.subtile(sums, (1, (i - 1) * tn + 1), (tm, tn)), O, (i - 1) * tm, held)
+        out = staged_rows(W, nt.subtile(sums, (1, (i - 1) * tn + 1), (tm, tn)), O, i, held)
         nt.store(y, (i, j), out; edge = (rows, :overlap))
     end
     return nothing
@@ -347,12 +411,13 @@ end
 @inline function add_terms(sums::Tile, y, j::Int, shape::NTuple{2, Int}, rows::Symbol, forms::Tuple, rest::Tuple, add::F) where {F}
     tm, tn = shape
     Kp, step, parts = first(forms)
-    weights = nt.eachtile(rest[1], (tm, Kp); step = (tm, step), edge = (rows, :pad))
-    columns = nt.eachtile(rest[2], (Kp, tn); step = (step, tn), edge = (:pad, :overlap))
+    x, inner = rest[2], inner_edge(rest[2])
+    weights = nt.eachtile(rest[1], (tm, Kp); step = (tm, step), edge = (rows, inner))
+    columns = nt.eachtile(x, (Kp, tn); step = (step, tn), edge = (inner, :overlap))
     if step == Kp
         # Parts that do not overlap are all added whole: one loop, and its code once.
         for p in 1:parts
-            xs = nt.load(columns, (p, j))
+            xs = part_rows(decoded(nt.load(columns, (p, j))), x, Val(inner), p, parts)
             for i in 1:nt.num_tiles(y, 1, (tm, tn))
                 sums = add(nt.load(weights, (i, p)), xs, sums, (i - 1) * tn, Val(Kp))
             end
@@ -390,11 +455,12 @@ sums, each as [`fused_columns_parts!`](@ref) adds its parts. `tiles` is
 function fused_sum_columns!(y, tiles, ::Type{O}, operands::Vararg{Any, Q}) where {O, Q}
     tm, tn, M, forms = tiles
     j, arguments = nt.bid(1), after_terms(forms, operands)
-    rows = rows_edge(arguments)
-    held = map(a -> rows_tile(a, Val(M)), arguments)
-    sums = add_terms(zeros(Float32, tm, tn * (M ÷ tm)), y, j, (tm, tn), rows, forms, operands, part_muladd_compact)
+    W = first(operands)
+    rows = rows_edge(W, arguments)
+    held = held_rows(W, arguments, Val(M))
+    sums = add_terms(zeros(sums_type(W), tm, tn * (M ÷ tm)), y, j, (tm, tn), rows, forms, operands, part_muladd_compact)
     for i in 1:nt.num_tiles(y, 1, (tm, tn))
-        out = staged(nt.subtile(sums, (1, (i - 1) * tn + 1), (tm, tn)), O, (i - 1) * tm, held)
+        out = staged_rows(W, nt.subtile(sums, (1, (i - 1) * tn + 1), (tm, tn)), O, i, held)
         nt.store(y, (i, j), out; edge = (rows, :overlap))
     end
     return nothing
@@ -432,7 +498,7 @@ function fused_bands!(y, W, x, groups::Int, tiles, ::Type{O}, arguments::Vararg{
     w = nt.load(W, (i, 1), (tm, K); edge = (:overlap, :pad))
     for g in 1:groups
         c = CORE_ROWS * (g - 1) + j
-        acc = muladd(w, nt.load(x, (1, c), (K, tn); edge = (:pad, :overlap)), zeros(Float32, tm, tn))
+        acc = added(w, decoded(nt.load(x, (1, c), (K, tn); edge = (:pad, :overlap))), zeros(sums_type(W), tm, tn))
         nt.store(y, (i, c), staged(acc, O, 0, held); edge = :overlap)
     end
     return nothing
@@ -452,12 +518,68 @@ function fused_bands_parts!(y, W, x, parts::Int, tiles, ::Type{O}, arguments::Va
     held = map(a -> band_tile(a, i, Val(tm)), arguments)
     weights = nt.eachtile(W, (tm, Kp); step = (tm, step), edge = (:overlap, :pad))
     columns = nt.eachtile(x, (Kp, tn); step = (step, tn), edge = (:pad, :overlap))
-    sums = zeros(Float32, tm, tn)
+    sums = zeros(sums_type(W), tm, tn)
     for p in 1:(parts - 1)
         sums = part_muladd(nt.load(weights, (i, p)), nt.load(columns, (p, j)), sums, 0, Val(step))
     end
     sums = part_muladd(nt.load(weights, (i, parts)), nt.load(columns, (parts, j)), sums, 0, Val(Kp))
     nt.store(y, (i, j), staged(sums, O, 0, held); edge = :overlap)
+    return nothing
+end
+
+"""
+    fused_bands_groups!(y, W, x, parts, groups, tiles, O, arguments...)
+
+The stage of [`fused_bands!`](@ref) for weights of more columns than a core
+holds a tile of, which are loaded in `parts` tiles of `Kp` columns for each of
+the `groups` tiles of `tn` columns of the result. Such a kernel computes a
+stage of any size with tiles of any size. `tiles` is `(tm, tn, Kp, 0)`.
+
+A group is a tile of columns for each core of a column of the array. Where
+the columns are not whole groups, the last group is moved back as a whole to
+end with them, rather than its last tile alone: its four tiles are then a
+step apart, as those of the other groups are, and each part of them is one
+transfer. Columns of fewer than a group are tiles of their own.
+"""
+function fused_bands_groups!(y, W, x, parts::Int, groups::Int, tiles, ::Type{O}, arguments::Vararg{Any, Q}) where {O, Q}
+    tm, tn, Kp, M = tiles
+    j, i, inner = nt.bid(1), nt.bid(2), inner_edge(x)
+    held = map(a -> band_tile(a, i, Val(tm)), arguments)
+    N, wide = size(y, 2), CORE_ROWS * tn
+    if moves_groups(x) && N >= wide
+        # Tiles placed at any column: those of a group are `tn` apart.
+        xs = nt.eachtile(x, (Kp, tn); step = (Kp, 1), edge = (inner, :pad))
+        ys = nt.eachtile(y, (tm, tn); step = (tm, 1), edge = (:overlap, :pad))
+        for g in 1:(groups - 1)
+            group_tile!(ys, W, xs, x, i, wide * (g - 1) + tn * (j - 1) + 1, parts, tiles, O, held)
+        end
+        group_tile!(ys, W, xs, x, i, N - wide + tn * (j - 1) + 1, parts, tiles, O, held)
+    else
+        xs = nt.eachtile(x, (Kp, tn); edge = (inner, :overlap))
+        ys = nt.eachtile(y, (tm, tn); edge = :overlap)
+        for g in 1:groups
+            group_tile!(ys, W, xs, x, i, CORE_ROWS * (g - 1) + j, parts, tiles, O, held)
+        end
+    end
+    return nothing
+end
+
+# Whether the last group of columns of `x` can be moved back as a whole: a
+# matrix in low precision is placed in whole chunks only.
+@inline moves_groups(x) = true
+@inline moves_groups(::QuantizedTileArray) = false
+
+# The tile of the result of `fused_bands_groups!` at column `c` of the tiles
+# `ys`, from the tiles `xs` of `x`, which are those of its columns.
+@inline function group_tile!(ys, W, xs, x, i::Int, c::Int, parts::Int, tiles, ::Type{O}, held) where {O}
+    tm, tn, Kp, M = tiles
+    inner = inner_edge(x)
+    sums = zeros(sums_type(W), tm, tn)
+    for p in 1:parts
+        part = part_rows(decoded(nt.load(xs, (p, c))), x, Val(inner), p, parts)
+        sums = added(nt.load(W, (i, p), (tm, Kp); edge = (:overlap, inner)), part, sums)
+    end
+    nt.store(ys, (i, c), staged(sums, O, 0, held))
     return nothing
 end
 
@@ -636,7 +758,7 @@ end
 # Whether a template applies the function `f`: one of the elements, and of
 # whole columns.
 function template_applies(f::Epilogue)
-    return all(op -> RegionIR.kind(f.ir, op) in (k"npu.map", k"npu.reduce_cols", k"npu.input"), f.ops)
+    return all(op -> RegionIR.kind(f.ir, op) in (k"npu.map", k"npu.reduce_cols", k"npu.input", k"npu.narrow"), f.ops)
 end
 template_applies(::Nothing) = true
 
@@ -652,7 +774,9 @@ grid is:
   [`fused_columns_parts!`](@ref));
 - `:bands`: the grid is the bands of `tm` rows of the weights, for each of
   which the four cores of a column of the array have a tile of columns each
-  ([`fused_bands!`](@ref), [`fused_bands_parts!`](@ref)).
+  ([`fused_bands!`](@ref), [`fused_bands_parts!`](@ref));
+- `:groups`: as `:bands` with several tiles of columns for each core and the
+  weights in parts ([`fused_bands_groups!`](@ref)).
 """
 struct DenseForm
     tm::Int
@@ -667,10 +791,11 @@ DenseForm(tm::Int, tn::Int, Kp::Int, kind::Symbol = :columns) = DenseForm(tm, tn
 dense_parts(form::DenseForm, K::Int) = form.Kp >= K ? 1 : cld(K - form.Kp, form.step) + 1
 
 function dense_template(form::DenseForm, K::Int)
+    form.kind === :groups && return fused_bands_groups!
     form.kind === :bands && return dense_parts(form, K) == 1 ? fused_bands! : fused_bands_parts!
     return dense_parts(form, K) == 1 ? fused_columns! : fused_columns_parts!
 end
-dense_grid(form::DenseForm, M::Int, N::Int) = form.kind === :bands ? (CORE_ROWS, cld(M, form.tm)) : (cld(N, form.tn),)
+dense_grid(form::DenseForm, M::Int, N::Int) = form.kind !== :columns ? (CORE_ROWS, cld(M, form.tm)) : (cld(N, form.tn),)
 
 # The form that stages take instead of the one that is chosen for them: for
 # measuring one against another.
@@ -738,8 +863,7 @@ function dense_forms(M::Int, K::Int, N::Int, f, limit::Int, common = nothing)
         # A grid point is a tile of columns: as many columns as leave one for
         # each core, and fewer where a core has no room for them.
         tn = most_columns(N)
-        # A transfer of the host moves whole 32-bit words: columns of `x` of
-        # an even number of elements.
+        # Columns of `x` of an even number of elements, as those of parts have to be.
         iseven(Kp) || continue
         while tn >= 1
             Kp * tn * sizeof(BFloat16) <= limit && push!(forms, DenseForm(tm, tn, Kp))
@@ -752,22 +876,145 @@ function dense_forms(M::Int, K::Int, N::Int, f, limit::Int, common = nothing)
 end
 
 # The forms of the kernels of `shared` that the product of `M x K` and `K x N`
-# can take, the one to prefer first.
-function shared_forms(shared::SharedTiles, M::Int, K::Int, N::Int)
+# can take, the one to prefer first. Tiles of operands of other types
+# than `BFloat16` may have more columns than those.
+function shared_forms(shared::SharedTiles, M::Int, K::Int, N::Int, TA = BFloat16, TB = BFloat16)
     forms = DenseForm[]
+    decoded = !(TA === TB === BFloat16)
     for kernel in shared.kernels
-        if kernel.f === fused_columns!
+        template = written_kernel(kernel.f)
+        if template === fused_columns!
             tm, tn, Kp, Mp = kernel_tiles(kernel)
-            (Kp == K && Mp in (0, cld(M, tm) * tm)) && push!(forms, DenseForm(tm, tn, Kp))
-        elseif kernel.f === fused_bands!
+            ((Kp == K || (decoded && Kp > K)) && Mp in (0, cld(M, tm) * tm)) && push!(forms, DenseForm(tm, tn, Kp))
+        elseif template === fused_bands!
             tm, tn, Kp, Mp = kernel_tiles(kernel)
-            Kp == K && push!(forms, DenseForm(tm, tn, Kp, :bands))
-        elseif kernel.f === fused_columns_parts!
+            (Kp == K || (decoded && Kp > K)) && push!(forms, DenseForm(tm, tn, Kp, :bands))
+        elseif template === fused_columns_parts!
             tm, tn, Kp, Mp, step = kernel_tiles(kernel)
-            (Kp < K && (K - Kp) % step == 0 && Mp == cld(M, tm) * tm) && push!(forms, DenseForm(tm, tn, Kp, :columns, step))
+            (Kp < K && ((K - Kp) % step == 0 || (decoded && step == Kp)) && Mp == cld(M, tm) * tm) && push!(forms, DenseForm(tm, tn, Kp, :columns, step))
         end
     end
-    return sort!(unique!(forms); by = form -> dense_time(form, M, K, N), alg = MergeSort)
+    return sort!(unique!(forms); by = form -> dense_time(form, M, K, N, TA, TB), alg = MergeSort)
+end
+
+# The array that stores an operand of `dims` whose elements are `T`.
+function operand_size(::Type{T}, dims::Dims{2}) where {T}
+    is_grouped(T) || return dims
+    rows, columns = stored_size(T, dims)
+    return (rows ÷ BAND_ROWS * chunk_rows(T, BAND_ROWS), columns ÷ chunk_columns(T, BAND_ROWS))
+end
+
+# What an element of an operand of `T` is on a stream, as a share of a `BFloat16`.
+operand_bytes(::Type{T}) where {T} =
+    is_grouped(T) ? chunk_rows(T, BAND_ROWS) / (2 * BAND_ROWS * chunk_columns(T, BAND_ROWS)) : sizeof(T) / 2
+
+"""
+    typed_forms(TA, TB, M, K, N, f, limit, common = nothing) -> Vector{DenseForm}
+
+The forms of [`dense_forms`](@ref) for weights of `TA` and an `x` of `TB` that
+are not both `BFloat16`: in low precision, of which a tile is whole runs of
+$UNIT_LANES codes, or whole chunks (see [`nt.QuantizedTileArray`](@ref)), or
+`Int8`, of which a tile is whole blocks of 8x8. The parts of the weights do not overlap.
+"""
+function typed_forms(::Type{TA}, ::Type{TB}, M::Int, K::Int, N::Int, f, limit::Int, common = nothing) where {TA, TB}
+    override = DENSE_FORM[]
+    override === nothing || return DenseForm[override]
+    forms = DenseForm[]
+    # The last band of `x` starts anywhere in the columns of the weights, which
+    # have to be stored without padding then.
+    ends = is_grouped(TB) && end_aligned(TB, K)
+    (ends && is_grouped(TA) && last(stored_size(TA, (M, K))) != K) && return forms
+    shared = shared_tiles()
+    shared === nothing || return shared_forms(shared, M, K, N, TA, TB)
+    draft = TILE_DRAFT[] !== nothing
+    # The most elements of a tile of `x` and of one of the sums over bands.
+    most_x, most_sums = TB === Int8 ? (8 * BAND_COLUMN_ELEMENTS, 4 * BAND_COLUMN_ELEMENTS) :
+        (max(BAND_COLUMN_ELEMENTS, BAND_ROWS * column_unit(TB)), 4 * BAND_COLUMN_ELEMENTS)
+    function add!(tm, tn, Kp, kind)
+        whole_runs(TB, Kp * tn) && Kp * tn * sizeof(TB === Int8 ? Int8 : BFloat16) <= limit && push!(forms, DenseForm(tm, tn, Kp, kind))
+        return nothing
+    end
+    if common !== nothing
+        # The tiles of the stages of a launch are the objects of its streams.
+        Kp, tn, tm, low = common
+        heights = typed_heights(TA, M, f)
+        wanted = is_grouped(TA) || has_reductions(f) ? first(heights) : M <= low ? low : tm
+        unit = max(parts_unit(TA, TB), 16)
+        whole = min(cld(K, unit) * unit, Kp)
+        (wanted <= tm && wanted % (is_decoded(TA) ? UNIT_LANES : 16) == 0 && Kp % parts_unit(TA, TB) == 0 && tn % column_unit(TB) == 0) || return forms
+        (is_grouped(TB) && !(whole in typed_parts(TA, TB, K, wanted))) && return forms
+        add!(wanted, tn, whole, :columns)
+        return forms
+    end
+    for tm in typed_heights(TA, M, f)
+        parts = typed_parts(TA, TB, K, tm)
+        # Of forms that take as long, the one with the fewest parts.
+        for Kp in reverse(parts)
+            widths = typed_widths(TB, N)
+            Kp == maximum(parts) && foreach(tn -> add!(tm, tn, Kp, :columns), widths)
+            (has_reductions(f) || draft) && continue
+            quarter = cld(cld(N, CORE_ROWS), column_unit(TB)) * column_unit(TB)
+            for width in unique!([quarter; TB === Int8 ? [64, 32] : Int[]; widths])
+                (Kp * width <= most_x && tm * width <= most_sums) || continue
+                add!(tm, width, Kp, Kp >= K ? :bands : :groups)
+            end
+        end
+    end
+    return sort!(forms; by = form -> dense_time(form, M, K, N, TA, TB), alg = MergeSort)
+end
+
+# The columns that a tile of an `x` of `TB` has a multiple of, whether one of
+# `n` elements is whole runs of codes, and the numbers of columns to try for a
+# stage of `N`.
+column_unit(::Type{TB}) where {TB} = is_grouped(TB) ? chunk_columns(TB, BAND_ROWS) : TB === Int8 ? 8 : 1
+whole_runs(::Type{TB}, n::Int) where {TB} = is_grouped(TB) || !is_decoded(TB) || n % UNIT_LANES == 0
+typed_widths(::Type{TB}, N::Int) where {TB} =
+    unique!([cld(tn, column_unit(TB)) * column_unit(TB) for tn in (most_columns(N) .>> (0:6)) if tn >= 1])
+
+# The rows that a tile of weights of `TA` can have, of which there are `M`: see `dense_forms`.
+function typed_heights(::Type{TA}, M::Int, f) where {TA}
+    is_grouped(TA) && return (BAND_ROWS,)
+    lanes = is_decoded(TA) ? UNIT_LANES : 16
+    has_reductions(f) && return (cld(column_rows(f), lanes) * lanes,)
+    return filter(tm -> tm == lanes || tm < M + 16, TA === Int8 ? (128, 64, 32, 16) : lanes == 16 ? (64, 32, 16) : (64, 32))
+end
+
+# The columns that a part of weights of `TA` has a multiple of, for an `x` of `TB`.
+parts_unit(::Type{TA}, ::Type{TB}) where {TA, TB} =
+    lcm(is_grouped(TA) ? chunk_columns(TA, BAND_ROWS) : 1, is_grouped(TB) ? BAND_ROWS : TB === Int8 ? 8 : sizeof(TB) == 1 ? 4 : 2)
+
+# The columns that the parts of weights of `TA` of `K` columns can have in tiles
+# of `tm` rows, for an `x` of `TB`: divisors of `K`, or else padded ones, which
+# are all the columns if a core holds them, and else as many as it does. A tile
+# of an `x` in chunks of several columns has the rows of a band, and so has one
+# whose last band is its last rows.
+function typed_parts(::Type{TA}, ::Type{TB}, K::Int, tm::Int) where {TA, TB}
+    is_grouped(TB) && (end_aligned(TB, K) || chunk_columns(TB, BAND_ROWS) > 1) && return [BAND_ROWS]
+    inner = parts_unit(TA, TB)
+    most = WEIGHT_TILE_ELEMENTS ÷ tm ÷ inner * inner
+    parts = [d for d in inner:inner:min(most, K) if K % d == 0 && (d >= 16 || d == K)]
+    isempty(parts) || return parts
+    whole = cld(K, max(inner, 16)) * max(inner, 16)
+    return [whole <= most ? whole : max(most ÷ 16 * 16, inner)]
+end
+
+# The types that a template has its operand of `T` and size `dims` as, and the
+# roles of what the launch gives it for that: the array `role`, and with chunks
+# its size in values (see `RebuiltArguments`).
+function operand_argument(::Type{T}, dims::Dims{2}, role) where {T}
+    is_grouped(T) || return TileArray{T, 2}, Any[role]
+    return QuantizedTileArray{T, band_chunk(T), quantized_state(T, dims), 2}, Any[role, map(RegionIR.Literal, dims)...]
+end
+
+# The call of `template` with arguments of `types`, as its function and the
+# types of the arguments of that: see `flat_arguments`.
+function flat_template(template, types::Vector{Any})
+    any(T -> T <: QuantizedTileArray, types) || return template, Tuple{types...}
+    leaves = Any[]
+    for T in types
+        T <: QuantizedTileArray ? append!(leaves, Any[fieldtype(T, :codes), fill(Int, ndims(T))...]) : push!(leaves, T)
+    end
+    return RebuiltArguments{typeof(template), Tuple{types...}}(template), Tuple{leaves...}
 end
 
 # How far apart the parts of `Kp` columns of weights of `K > Kp` columns are
@@ -803,11 +1050,12 @@ end
 
 # What a stream moves in a second, in elements of `BFloat16`; what a core
 # multiplies and adds in a second with tiles of 64 rows of weights and 8
-# columns of `x` or more (with fewer it does fewer, see `dense_time`); and
-# the seconds that the transfers of a round of a column of the array take to
-# start: as launches of dense stages were measured.
+# columns of `x` or more (with fewer it does fewer, see `dense_time`), and with
+# `Int8`; and the seconds that the transfers of a round of a column of the
+# array take to start: as launches of dense stages were measured.
 const STREAM_RATE = 2.0e9
 const CORE_RATE = 2.0e10
+const INT8_RATE = 4.0e11
 const ROUND_TIME = 2.5e-6
 
 """
@@ -822,19 +1070,24 @@ over bands of the weights ([`fused_bands!`](@ref)) one band and all of `x`.
 A core adds the products of 64 rows and one column of `x` at a time, so with
 tiles of fewer rows it adds as many fewer, with tiles of fewer than 8 columns
 it waits for its accumulators, and it loads and stores them for every part of
-the weights, which takes it about as long as 8 columns of a part.
+the weights, which takes it about as long as 8 columns of a part, or with
+`Int8`, whose sums are put in blocks for that, as 128. The weights
+are of `TA` and `x` is of `TB`, which say what an element takes on a stream.
 """
-function dense_time(form::DenseForm, M::Int, K::Int, N::Int)
+function dense_time(form::DenseForm, M::Int, K::Int, N::Int, TA = BFloat16, TB = BFloat16)
     shares = launch_shares(dense_grid(form, M, N))
     rounds = maximum(share -> share.rounds, shares)
-    bands = form.kind === :bands
+    bands = form.kind !== :columns
     weights = bands ? form.tm * K : M * K
+    form.kind === :groups && (weights *= cld(N, CORE_ROWS * form.tn))
     # Over bands a core has all the tiles of columns that are its own.
     columns = bands ? cld(N, CORE_ROWS) : form.tn
-    sent = rounds * (weights + CORE_ROWS * K * columns)
+    sent = rounds * (weights * operand_bytes(TA) + CORE_ROWS * K * columns * operand_bytes(TB))
+    starts = sum(share -> share.rounds, shares) * ROUND_TIME
     computed = rounds * (bands ? form.tm : M) * K * columns
+    TA === Int8 && return max(sent / STREAM_RATE, computed / (INT8_RATE * form.Kp / (form.Kp + 128))) + starts
     rate = CORE_RATE * min(form.tm, 64) / 64 * min(form.tn, 8) / 8 * form.Kp / (form.Kp + 8)
-    return max(sent / STREAM_RATE, computed / rate) + sum(share -> share.rounds, shares) * ROUND_TIME
+    return max(sent / STREAM_RATE, computed / rate) + starts
 end
 
 # Whether the cores of one design have room for `kernels`: for their tiles,
@@ -889,17 +1142,19 @@ function fused_stages(ir::RegionIR.IR, stage::RegionIR.Op, limit::Int = typemax(
     info = stage_info(ir, stage)
     info.producer === :conv && return fused_convolution(ir, stage, info, limit)
     info.producer === :matmul || return nothing
-    info.operands == (BFloat16, BFloat16) || return nothing
+    TA, TB = info.operands
+    TA === Int8 && return nothing
     values = stage_values(ir, stage)
     type(v) = RegionIR.type(ir, v)
     all(v -> type(v) <: Arr{<:Any, 2}, (values.a, values.b, values.dest)) || return nothing
-    all(v -> type(v) <: Union{Arr{BFloat16, 1}, Arr{BFloat16, 2}, BFloat16, Float32}, values.arguments) || return nothing
+    A = TA === Int8 ? Int32 : BFloat16
+    all(v -> type(v) <: Union{Arr{A, 1}, Arr{A, 2}, BFloat16, Float32}, values.arguments) || return nothing
     f = info.fused
     template_applies(f) || return nothing
     isempty(info.more) || return fused_sum(ir, info, values, limit, common)
     M, K, N = info.size
     passes = Any[nothing]
-    if column_rows(f) > TALL_ROWS
+    if column_rows(f) > (is_grouped(TA) ? BAND_ROWS : TALL_ROWS)
         # The columns are too long for a tile of the product: the cores that
         # compute it apply what the function does to single elements, and the
         # rest is a pass over the columns of that.
@@ -914,13 +1169,19 @@ function fused_stages(ir::RegionIR.IR, stage::RegionIR.Op, limit::Int = typemax(
     end
     # An array is loaded in tiles, and a number is sent as a `Float32`.
     tile_type(v) = type(v) <: Arr ? TileArray{array_eltype(type(v)), type(v).parameters[2]} : Float32
-    arrays = map(tile_type, (values.dest, values.a, values.b))
+    weights, weight_roles = operand_argument(TA, (M, K), :a)
+    columns, column_roles = operand_argument(TB, (K, N), :b)
+    arrays = Any[tile_type(values.dest), weights, columns]
     arguments = map(tile_type, values.arguments)
-    sizes = Dict{Any, Dims}(:dest => (M, N), :a => (M, K), :b => (K, N))
+    sizes = Dict{Any, Dims}(:dest => (M, N), :a => operand_size(TA, (M, K)), :b => operand_size(TB, (K, N)))
     for (q, v) in enumerate(values.arguments)
         type(v) <: Arr && (sizes[q] = type(v) <: Arr{<:Any, 1} ? (M,) : (M, 1))
     end
-    forms = dense_forms(M, K, N, f, limit, common)
+    plain = TA === TB === BFloat16
+    # A transfer of the host moves whole 32-bit words, columns of `x` of an even
+    # number of elements: an odd number of them is padded.
+    plain && (K += isodd(K))
+    forms = plain ? dense_forms(M, K, N, f, limit, common) : typed_forms(TA, TB, M, K, N, f, limit, common)
     # The results of a shared design's kernels are whole objects of their
     # stream (see `out_object_bytes`): a tile of results of `Float32` has no
     # more bytes than one of the `BFloat16` results of the tallest bands.
@@ -937,30 +1198,29 @@ function fused_stages(ir::RegionIR.IR, stage::RegionIR.Op, limit::Int = typemax(
             passed = prod(only(q for q in pass.kernel.argtypes.parameters if q <: Constant).parameters[2]) * sizeof(Float32)
             object = max(stored, passed)
             padding = cld(M, form.tm) * cld(N, form.tn) * (object - stored) + prod(pass.grid) * (object - passed)
-            return dense_time(form, M, K, N) + padding / (STREAM_RATE * sizeof(BFloat16))
+            return dense_time(form, M, K, N, TA, TB) + padding / (STREAM_RATE * sizeof(BFloat16))
         end
         sort!(choices; by = padded_time, alg = MergeSort)
     end
     spare = nothing
     for (pass, form) in choices
         parts = dense_parts(form, K)
-        # The number of the launch that the kernel takes: the parts of its
-        # weights, or over bands the tiles of columns of a core.
-        counted = parts > 1 || form.kind === :bands
-        count = parts > 1 ? parts : cld(N, CORE_ROWS * form.tn)
+        # The numbers of the launch that the kernel takes: the parts of its
+        # weights, or over bands the tiles of columns of a core, or both.
+        groups = cld(N, CORE_ROWS * form.tn)
+        counts = form.kind === :groups ? [parts, groups] : parts > 1 ? [parts] : form.kind !== :columns ? [groups] : Int[]
         # A kernel over bands is one for results of any number of rows, and
         # so is the one over tiles of columns of a function without arrays
         # (see `fused_columns!`): their `M` is 0.
         whole = form.kind === :columns && (parts > 1 || any(v -> type(v) <: Arr, values.arguments))
         Mp = whole ? cld(M, form.tm) * form.tm : 0
-        tiles = typeof(Constant(parts > 1 ? (form.tm, form.tn, form.Kp, Mp, form.step) : (form.tm, form.tn, form.Kp, Mp)))
-        argtypes = counted ? Tuple{arrays..., Int, tiles, Type{info.out}, arguments...} :
-            Tuple{arrays..., tiles, Type{info.out}, arguments...}
-        kernel = fused_kernel(dense_template(form, K), argtypes, f)
+        steps = (parts > 1 && form.kind in (:columns, :bands)) ? (form.step,) : ()
+        tiles = typeof(Constant((form.tm, form.tn, form.Kp, Mp, steps...)))
+        types = Any[arrays..., map(_ -> Int, counts)..., tiles, Type{info.out}, arguments...]
+        kernel = fused_kernel(flat_template(dense_template(form, K), types)..., f)
         (kernel !== nothing && launch_takes(kernel)) || continue
         pass === nothing || launch_takes(kernel, pass.kernel) || continue
-        roles = Any[:dest, :a, :b]
-        counted && push!(roles, RegionIR.Literal(count))
+        roles = Any[:dest, weight_roles..., column_roles..., map(RegionIR.Literal, counts)...]
         product = FusedStage(kernel, dense_grid(form, M, N), append!(roles, eachindex(values.arguments)), sizes)
         pass === nothing && return FusedStage[product]
         # The first whose rounds take no more transfers than the interface has
@@ -983,48 +1243,66 @@ function fused_sum(ir::RegionIR.IR, info::StageInfo, values, limit::Int, common)
     # Tiles in common with other stages, and a pass over long columns, are
     # those of single products.
     (common === nothing && column_rows(f) <= TALL_ROWS) || return nothing
-    all(v -> type(v) <: Arr{BFloat16, 2}, values.more) || return nothing
+    all(v -> type(v) <: Arr{<:Any, 2}, values.more) || return nothing
     M, K, N = info.size[1:3]
     Ks = (K, info.terms...)
-    heights = has_reductions(f) ? (cld(column_rows(f), 16) * 16,) : filter(tm -> tm == 16 || tm < M + 16, (64, 32, 16))
+    # Columns of `x` of an odd number of elements are padded (see `fused_stages`).
+    wide = map(Kt -> Kt + isodd(Kt), Ks)
+    TA, TB = info.operands
+    plain = TA === TB === BFloat16
+    (is_grouped(TA) && column_rows(f) > BAND_ROWS) && return nothing
+    heights = !plain ? typed_heights(TA, M, f) : has_reductions(f) ? (cld(column_rows(f), 16) * 16,) :
+        filter(tm -> tm == 16 || tm < M + 16, (64, 32, 16))
     tile_type(v) = type(v) <: Arr ? TileArray{array_eltype(type(v)), type(v).parameters[2]} : Float32
-    operands = Any[values.a, values.b, values.more...]
-    sizes = Dict{Any, Dims}(:dest => (M, N), :a => (M, K), :b => (K, N))
-    for (t, Kt) in enumerate(Ks[2:end])
-        sizes[:more => 2 * t - 1], sizes[:more => 2 * t] = (M, Kt), (Kt, N)
+    operands, roles = Any[], Any[:dest]
+    sizes = Dict{Any, Dims}(:dest => (M, N))
+    for (t, Kt) in enumerate(Ks)
+        for (T, dims, role) in ((TA, (M, Kt), t == 1 ? :a : :more => 2 * t - 3), (TB, (Kt, N), t == 1 ? :b : :more => 2 * t - 2))
+            sizes[role] = operand_size(T, dims)
+            argument, given = operand_argument(T, dims, role)
+            push!(operands, argument)
+            append!(roles, given)
+        end
     end
+    append!(roles, eachindex(values.arguments))
     for (q, v) in enumerate(values.arguments)
         type(v) <: Arr && (sizes[q] = type(v) <: Arr{<:Any, 1} ? (M,) : (M, 1))
     end
-    roles = Any[:dest, :a, :b, (:more => q for q in eachindex(values.more))..., eachindex(values.arguments)...]
     # The tiles to try, `(tm, tn, forms)` each: those of the kernels of a
     # shared design, or else what a core may hold.
     tried = Tuple{Int, Int, Any}[]
     shared = shared_tiles()
     if shared !== nothing
         for kernel in shared.kernels
-            kernel.f === fused_sum_columns! || continue
+            written_kernel(kernel.f) === fused_sum_columns! || continue
             tm, tn, Mp, forms = kernel_tiles(kernel)
             (Mp == cld(M, tm) * tm && length(forms) == length(Ks)) && push!(tried, (tm, tn, forms))
         end
     else
-        for tm in heights
-            Kp = part_columns(tm, maximum(Ks))
+        for tm in (plain ? () : heights)
+            forms = Tuple((Kp, Kp, cld(Kt, Kp)) for Kt in Ks for Kp in (maximum(typed_parts(TA, TB, Kt, tm)),))
+            for tn in typed_widths(TB, N)
+                all(form -> whole_runs(TB, form[1] * tn), forms) || continue
+                maximum(first, forms) * tn * sizeof(BFloat16) <= limit && push!(tried, (tm, tn, forms))
+            end
+        end
+        for tm in (plain ? heights : ())
+            Kp = part_columns(tm, maximum(wide))
             Kp === nothing && continue
-            steps = [Kt <= Kp ? Kt : part_step(Kt, Kp) for Kt in Ks]
-            (all(!isnothing, steps) && all(Kt -> iseven(min(Kt, Kp)), Ks)) || continue
-            forms = Tuple((min(Kt, Kp), step, Kt <= Kp ? 1 : (Kt - Kp) ÷ step + 1) for (Kt, step) in zip(Ks, steps))
+            steps = [Kt <= Kp ? Kt : part_step(Kt, Kp) for Kt in wide]
+            (all(!isnothing, steps) && all(Kt -> iseven(min(Kt, Kp)), wide)) || continue
+            forms = Tuple((min(Kt, Kp), step, Kt <= Kp ? 1 : (Kt - Kp) ÷ step + 1) for (Kt, step) in zip(wide, steps))
             tn = most_columns(N)
             while tn >= 1
-                min(maximum(Ks), Kp) * tn * sizeof(BFloat16) <= limit && push!(tried, (tm, tn, forms))
+                min(maximum(wide), Kp) * tn * sizeof(BFloat16) <= limit && push!(tried, (tm, tn, forms))
                 tn ÷= 2
             end
         end
     end
     for (tm, tn, forms) in tried
         tiles = typeof(Constant((tm, tn, cld(M, tm) * tm, forms)))
-        argtypes = Tuple{tile_type(values.dest), tiles, Type{info.out}, map(tile_type, operands)..., map(tile_type, values.arguments)...}
-        kernel = fused_kernel(fused_sum_columns!, argtypes, f)
+        types = Any[tile_type(values.dest), tiles, Type{info.out}, operands..., map(tile_type, values.arguments)...]
+        kernel = fused_kernel(flat_template(fused_sum_columns!, types)..., f)
         if kernel !== nothing && launch_takes(kernel)
             return FusedStage[FusedStage(kernel, (cld(N, tn),), copy(roles), sizes)]
         end
@@ -1229,6 +1507,8 @@ than a shim tile has, if there is one (see [`launch_transfers`](@ref)), and
 of those the one whose transfers take the least time (see `transfer_time`).
 """
 function fused_launch(ir::RegionIR.IR, members::Vector{RegionIR.Op}, infos::Vector{StageInfo})
+    # A core that narrows `Int8` rounds all its results as that does.
+    allequal(info -> info.producer === :matmul && info.operands[1] === Int8, infos) || return nothing
     kernels_of(calls) = TileKernel[call.kernel for stage in calls for call in stage]
     function launch_calls(limit, common)
         calls = [fused_stages(ir, s, limit, common) for s in members]
@@ -1246,7 +1526,7 @@ function fused_launch(ir::RegionIR.IR, members::Vector{RegionIR.Op}, infos::Vect
         (fit && length(members) == 1) && return calls
         function cost(calls)
             transfers = launch_transfers(calls)
-            return (max(0, transfers.most - SHIM_DESCRIPTORS), transfer_time(calls, transfers.parts))
+            return (max(0, transfers.piece - SHIM_DESCRIPTORS), max(0, transfers.most - SHIM_DESCRIPTORS), transfer_time(calls, transfers.parts))
         end
         best, least = fit ? (calls, cost(calls)) : (nothing, nothing)
         for common in (length(members) == 1 ? () : common_tiles(calls))
@@ -1254,7 +1534,9 @@ function fused_launch(ir::RegionIR.IR, members::Vector{RegionIR.Op}, infos::Vect
             (others !== nothing && kernels_fit(kernels_of(others)...)) || continue
             (best === nothing || cost(others) < least) && ((best, least) = (others, cost(others)))
         end
-        best === nothing || return best
+        # Stages whose tiles differ too much for the streams are launches of their own.
+        best === nothing || (first(least) == 0 || length(members) == 1) && return best
+        best === nothing || return nothing
         # Smaller tiles make room for tiles, not for code.
         code_overflows(kernels_of(calls)...) && return nothing
         # Some of the stages with the tiles of the next limit, or all of
@@ -1285,18 +1567,22 @@ end
 
 # The `tiles` of `call`, if it is a call of a kernel that loads its weights in parts.
 function parts_tiles(call::FusedStage)
-    call.kernel.f in (fused_columns_parts!, fused_bands_parts!) || return nothing
+    written_kernel(call.kernel.f) in (fused_columns_parts!, fused_bands_parts!) || return nothing
     return only(q for q in call.kernel.argtypes.parameters if q <: Constant).parameters[2]
 end
 
-# The elements of the tiles of weights that the cores of a column load in a
-# round of `call`, if it is a call of a kernel that loads its weights in parts.
+# The bytes of the tiles of weights that the cores of a column load in a round
+# of `call`, if it is a call of a kernel that loads its weights in parts, and
+# those of one of them.
 function sent_weights(call::FusedStage)
     tiles = parts_tiles(call)
-    tiles === nothing && return 0
+    tiles === nothing && return 0, 0
     tm, _, Kp, M, _ = tiles
-    parts = only(role.value for role in call.roles if role isa RegionIR.Literal)
-    return (call.kernel.f === fused_bands_parts! ? tm : M) * Kp * parts
+    T = eltype(call.kernel.argtypes.parameters[call.kernel.arrays[2]])
+    tile = round(Int, tm * Kp * operand_bytes(T) * sizeof(BFloat16))
+    # The number of the launch after the operands.
+    parts = last(Int[role.value for role in call.roles if role isa RegionIR.Literal])
+    return (written_kernel(call.kernel.f) === fused_bands_parts! ? 1 : M ÷ tm) * tile * parts, tile
 end
 
 # What a part of a transfer takes, in the bytes a stream moves in that time:
@@ -1312,13 +1598,13 @@ const COPY_RATE = 8
 function transfer_time(calls::Vector{Vector{FusedStage}}, parts::Int)
     stages = FusedStage[call for stage in calls for call in stage]
     streams = kernels_design(unique(kernel_identity, TileKernel[call.kernel for call in stages])).streams
-    object = streams.chunks[SHARED_STREAM]
+    object = chunk_bytes(streams, SHARED_STREAM)
     moved = sum(stages; init = 0) do call
-        tiles = parts_tiles(call)
-        tiles === nothing && return 0
+        weights, tile = sent_weights(call)
+        weights == 0 && return 0
         shares = launch_shares(call.plan.reach)
-        sent = sent_weights(call) * length(shares) * first(shares).rounds * sizeof(BFloat16)
-        return tiles[1] * tiles[3] > object ? sent + sent ÷ COPY_RATE : sent
+        sent = weights * length(shares) * first(shares).rounds
+        return tile > object ? sent + sent ÷ COPY_RATE : sent
     end
     return parts * PART_COST + moved
 end
@@ -1340,7 +1626,7 @@ function common_tiles(calls::Vector{Vector{FusedStage}})
 end
 
 """
-    launch_transfers(calls) -> (; most, parts)
+    launch_transfers(calls) -> (; most, parts, piece)
 
 The parts of the transfers of a launch of `calls` on the three streams of the
 design of their kernels: `most` is the most that the first round of a column
@@ -1348,13 +1634,15 @@ of the array takes for one of the calls, each of which takes a buffer
 descriptor of a shim tile, and `parts` how many there are in all, with every
 round and column taken to be as the first. A tile that is less than an object
 of its stream is a part with another for its padding, and the tiles of a loop
-that are whole objects are one part together.
+that are whole objects are one part together. `piece` is the most parts that
+the sequence starts as one transfer, which are at most `SHIM_DESCRIPTORS` in a
+launch that runs.
 """
 function launch_transfers(calls::Vector{Vector{FusedStage}})
     stages = FusedStage[call for stage in calls for call in stage]
     design = kernels_design(unique(kernel_identity, TileKernel[call.kernel for call in stages]))
     layout = header_layout(design, length(stages))
-    most, parts = 0, 0
+    most, parts, piece = 0, 0, 0
     for call in stages
         # Every array of the call as a host buffer of its own, as large as its tiles need.
         arrays = call.kernel.arrays
@@ -1373,13 +1661,18 @@ function launch_transfers(calls::Vector{Vector{FusedStage}})
             catch e
                 # Tiles that no transfer moves this way: of no launch.
                 e isa KernelError || rethrow()
-                return (; most = typemax(Int), parts = typemax(Int) ÷ (2 * PART_COST))
+                return (; most = typemax(Int), parts = typemax(Int) ÷ (2 * PART_COST), piece = typemax(Int))
             end
         end
         most = max(most, taken)
+        if taken >= WHOLE_STAGE_PARTS
+            eltypes = Type[b <= length(arrays) ? eltype(call.kernel.argtypes.parameters[arrays[b]]) : design.streams.eltypes[OWN_STREAM] for b in 1:TILE_BUFFERS]
+            column = (; share, context = slot -> StreamContext(design, stage, slot, share, lengths, layout.filler))
+            piece = max(piece, maximum(t -> length(t[2]), round_script(design, stage, column, 0, eltypes).transfers; init = 0))
+        end
         parts += taken * share.rounds * length(shares)
     end
-    return (; most, parts)
+    return (; most, parts, piece)
 end
 
 # Whether the arrays of the stages `infos`, which are localized and whose calls

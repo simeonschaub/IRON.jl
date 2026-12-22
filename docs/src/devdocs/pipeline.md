@@ -427,7 +427,7 @@ program do. It is off (`ON_TILES`): the launches below are those of the
 designs of `src/linalg` and `src/nn`, which some sizes are still faster on.
 
 - [`fused_stages`](@ref) gives the calls of a stage, or `nothing` where there
-  is no kernel for it: a product of `BFloat16` matrices with its function,
+  is no kernel for it: a product of matrices with its function,
   followed by [`fused_column_pass!`](@ref) for a function of columns too long
   for a tile of the product, or a convolution ([`fused_conv!`](@ref)).
 - A product has two layouts. With many columns, a grid point is a tile of
@@ -438,7 +438,13 @@ designs of `src/linalg` and `src/nn`, which some sizes are still faster on.
   ([`fused_bands!`](@ref)). Weights of more columns than a core holds a tile
   of are loaded in parts ([`fused_columns_parts!`](@ref),
   [`fused_bands_parts!`](@ref)), which are a step apart and overlap where the
-  columns of a part do not divide those of the weights.
+  columns of a part do not divide those of the weights. Over bands, a core
+  that has several tiles of columns too is sent its weights for each of them
+  ([`fused_bands_groups!`](@ref)).
+- The templates are the same for operands in low precision, which they have as
+  [`nt.QuantizedTileArray`](@ref)s: `x` is decoded when it is loaded and the
+  weights as they are multiplied. [`typed_forms`](@ref) has the tile sizes of
+  these.
 - A sum of products, `W1 * x1 .+ W2 * x2`, is one kernel over tiles of
   columns that adds the terms to one tile of sums
   ([`fused_sum_columns!`](@ref)), each in parts where a core does not hold
