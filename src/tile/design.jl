@@ -99,6 +99,11 @@ function TileDesign(plans::Vector{CorePlan}; rows::Bool = false)
     return TileDesign(plans, streams, shared, rows, words, pool, stack, results)
 end
 
+# The column whose shim and memory tile carry the stream of row `r` of a
+# design over rows: one of the last four, which `launch_shares` gives the
+# fewest rounds, and so the fewest transfers.
+row_column(r::Int) = CORE_COLUMNS - CORE_ROWS + r
+
 """
     row_kernel(kernel) -> Bool
 
@@ -169,7 +174,7 @@ function tile_runtime(design::TileDesign)
         start!(rt, worker)
     end
     for r in 1:CORE_ROWS
-        design.rows && link!(rt, f.own_in[r] => f.own[r]; col = r - 1)
+        design.rows && link!(rt, f.own_in[r] => f.own[r]; col = row_column(r) - 1)
     end
     for c in 1:CORE_COLUMNS
         design.rows || link!(rt, f.own_in[c] => f.own[:, c]; col = c - 1)
@@ -873,6 +878,89 @@ function whole_objects(parts::Vector{Pair{Int, Any}}, bytes::Int, eltypes::Vecto
     return runs
 end
 
+# The accesses of the stage of `ctx` in the order of its kernel in a round,
+# with the values of the loop counters for each: `f(access, values)`.
+function each_access(f, stage::StageLaunch, nodes, values::Dict{IndexVariable, Int})
+    for node in nodes
+        if node isa AccessNode
+            f(node.access, values)
+        elseif node isa LoopNode
+            for iteration in 0:(stage.plan.trips[node.loop] - 1)
+                inner = copy(values)
+                inner[LoopCounter(node.loop)] = iteration
+                each_access(f, stage, node.body, inner)
+            end
+        else
+            each_access(f, stage, launch_value(stage.plan.values, node.condition)::Bool ? node.yes : node.no, values)
+        end
+    end
+    return nothing
+end
+
+"""
+    rows_by_round!(issue, descriptors, issued, design, stage, f, shares, lengths, filler)
+
+Start the transfers of the rounds of `stage` of a design over rows a round at
+a time, where those of all of it do not fit the shim tiles. The cores of a
+column take the tiles of their rows only as fast as those of every other
+column do, so a transfer can complete only once every row and column has the
+transfers of what the kernel takes before its end. The transfers of every
+row and column are started in the order of the kernel, of at most
+`ROUND_PARTS` parts each, and the sequence may wait for each once all that
+the kernel takes up to its end is started.
+"""
+function rows_by_round!(issue, descriptors, issued, design::TileDesign, stage::StageLaunch, f, shares, lengths::Vector{Int}, filler::Int)
+    kernel = stage.plan.kernel
+    for t in 0:(maximum(share -> share.rounds, shares) - 1)
+        # For every row and active column: its endpoint for each stream, how
+        # to reach the parts of an access, and its transfers, each with the
+        # first and last access of the round that it moves.
+        streams = Any[]
+        for r in 1:CORE_ROWS
+            ctx = StreamContext(design, stage, OWN_STREAM, (column = 1, base = 0, rounds = 1), lengths, filler, r)
+            values = share_point(stage.plan.reach, (column = 1, base = 0, rounds = 1), 1, 0)
+            push!(streams, (; slots = (OWN_STREAM,), endpoint = slot -> producer(f.own_in[r]), context = slot -> ctx, values))
+        end
+        for share in shares
+            t < share.rounds || continue
+            c = share.column
+            contexts = Dict(slot => StreamContext(design, stage, slot, share, lengths, filler) for slot in (SHARED_STREAM, OUT_STREAM))
+            ends = Dict(SHARED_STREAM => producer(f.shared_in[c]), OUT_STREAM => consumer(f.out_out[c]))
+            values = share_point(stage.plan.reach, share, 1, t)
+            push!(streams, (; slots = (SHARED_STREAM, OUT_STREAM), endpoint = slot -> ends[slot], context = slot -> contexts[slot], values))
+        end
+        pieces = Any[]
+        for (s, stream) in enumerate(streams)
+            index, last_slot = 0, 0
+            each_access(stage, kernel.order, stream.values) do access, values
+                index += 1
+                slot = access_slot(kernel.accesses[access])
+                slot in stream.slots || return
+                ctx = stream.context(slot)
+                parts = access_parts(ctx, mapping_of(ctx, access), values)::Vector
+                if !isempty(pieces) && last_slot == slot && last(pieces).stream == s && length(last(pieces).parts) + length(parts) <= ROUND_PARTS
+                    append!(last(pieces).parts, parts)
+                    pieces[end] = merge(last(pieces), (; last = index))
+                else
+                    push!(pieces, (; stream = s, slot, parts = Pair{Int, Any}[parts...], first = index, last = index))
+                end
+                last_slot = slot
+            end
+        end
+        sort!(pieces; by = piece -> piece.first, alg = Base.Sort.DEFAULT_STABLE)
+        started = Any[]
+        for (i, piece) in enumerate(pieces)
+            stream = streams[piece.stream]
+            push!(started, (piece, issue(stream.endpoint(piece.slot), piece.parts)))
+            # All that the kernel takes before the next piece is started.
+            upto = i == length(pieces) ? typemax(Int) : pieces[i + 1].first - 1
+            ready!(descriptors, Transfer[x for (p, x) in started if p.last <= upto])
+        end
+        append!(issued, (x for (_, x) in started))
+    end
+    return nothing
+end
+
 """
     within_buffers(parts, lengths) -> parts
 
@@ -919,28 +1007,40 @@ function launch_program(design::TileDesign, stages::Vector{StageLaunch}, lengths
         # last rounds.
         by_round = Any[]
         shares = launch_shares(stage.plan.reach)
+        # Over rows, the tiles of a round of each row, which every round of
+        # every column has, and whether each column's transfers of the stage
+        # fit its shim tile with those of the row it shares it with.
+        row_parts = Vector{Pair{Int, Any}}[]
+        whole_rows = true
         if design.rows
-            # Over rows: the header of each row and the tiles of one round, which
-            # every round of every column has, as often as the most rounds.
-            most = maximum(share -> share.rounds, shares)
             for r in 1:CORE_ROWS
                 ctx = StreamContext(design, stage, OWN_STREAM, (column = 1, base = 0, rounds = 1), lengths, layout.filler, r)
+                push!(row_parts, stream_parts(ctx; round = 0))
+            end
+            whole_rows = all(shares) do share
+                c = share.column
+                parts = sum(slot -> length(stream_parts(StreamContext(design, stage, slot, share, lengths, layout.filler))), (SHARED_STREAM, OUT_STREAM))
+                r = findfirst(r -> row_column(r) == c, 1:CORE_ROWS)
+                return 1 + parts + (r === nothing ? 0 : 1 + length(row_parts[r])) <= WHOLE_STAGE_PARTS
+            end
+            # The header of each row, then the tiles of a round as often as the
+            # most rounds, or a round at a time with those of the columns (see
+            # `rows_by_round!`).
+            most = maximum(share -> share.rounds, shares)
+            for r in 1:CORE_ROWS
                 start, len = header_part(design, index, r)
-                push!(issued, issue_within!(producer(f.own_in[r]), Pair{Int, Any}[TILE_HEADER_BUFFER => AccessPattern(start, [(len, 1)])]; wait = false))
-                parts = stream_parts(ctx; round = 0)
-                isempty(parts) && continue
-                length(parts) <= WHOLE_STAGE_PARTS || throw(
-                    KernelError("a round of the stream of a row of the tile kernel `$(stage.plan.kernel.f)` takes $(length(parts)) parts of transfers")
-                )
+                head = TILE_HEADER_BUFFER => AccessPattern(start, [(len, 1)])
+                push!(issued, issue_within!(producer(f.own_in[r]), Pair{Int, Any}[head]))
+                (whole_rows && !isempty(row_parts[r])) || continue
                 for rounds in Iterators.partition(1:most, 256)
-                    push!(issued, issue_within!(producer(f.own_in[r]), parts; repeat = length(rounds), wait = false))
+                    push!(issued, issue_within!(producer(f.own_in[r]), row_parts[r]; repeat = length(rounds), wait = false))
                 end
             end
             # A column with no rounds takes the header and what its row is sent.
             for c in 1:CORE_COLUMNS
                 any(share -> share.column == c, shares) && continue
                 rounds = TILE_HEADER_BUFFER => AccessPattern(column_part(design, index, c), [(column_elements(design), 1)])
-                push!(issued, issue_within!(producer(f.shared_in[c]), Pair{Int, Any}[rounds]; wait = false))
+                push!(issued, issue_within!(producer(f.shared_in[c]), Pair{Int, Any}[rounds]))
             end
         end
         for share in shares
@@ -954,7 +1054,7 @@ function launch_program(design::TileDesign, stages::Vector{StageLaunch}, lengths
                 TILE_HEADER_BUFFER => AccessPattern(first(header_part(design, index, c)), [(last(header_part(design, index, c)), 1)])
             endpoints = (design.rows ? nothing : producer(f.own_in[c]), design.shared ? producer(f.shared_in[c]) : nothing, consumer(f.out_out[c]))
             whole = [stream_parts(context(slot)) for slot in 1:3]
-            if design.rows && 1 + sum(length, whole) <= WHOLE_STAGE_PARTS
+            if design.rows && whole_rows
                 started = Transfer[]
                 wait = isempty(whole[OUT_STREAM])
                 push!(started, issue_within!(endpoints[SHARED_STREAM], Pair{Int, Any}[header]; wait))
@@ -968,8 +1068,7 @@ function launch_program(design::TileDesign, stages::Vector{StageLaunch}, lengths
                 ready!(descriptors, filter(t -> t.wait, started))
                 append!(issued, started)
             elseif design.rows
-                head = issue_within!(endpoints[SHARED_STREAM], Pair{Int, Any}[header])
-                push!(by_round, (; share, context, endpoints, head, rounds = Vector{Transfer}[]))
+                push!(issued, issue_within!(endpoints[SHARED_STREAM], Pair{Int, Any}[header]))
             elseif 1 + sum(length, whole) <= WHOLE_STAGE_PARTS
                 started = Transfer[]
                 # The results of the column are complete only after its cores
@@ -992,6 +1091,9 @@ function launch_program(design::TileDesign, stages::Vector{StageLaunch}, lengths
                 push!(by_round, (; share, context, endpoints, head, rounds = Vector{Transfer}[]))
             end
         end
+        # Over rows, the cores take their headers whatever else is sent.
+        design.rows && !whole_rows && ready!(descriptors, issued)
+        whole_rows || rows_by_round!(issue_within!, descriptors, issued, design, stage, f, shares, lengths, layout.filler)
         # A round at a time, each complete before the round that is
         # `QUEUED_ROUNDS` after it starts. The columns take turns to start
         # their transfers, so that none waits for another's.

@@ -410,7 +410,8 @@ end
         launch = IRON.StageLaunch(1, plan, Dict(a => b for (b, a) in enumerate(stage.kernel.arrays)), Dict(a => 0 for a in stage.kernel.arrays))
         lengths = fill(IRON.header_layout(design, 1).length, IRON.TILE_BUFFERS)
         lengths[1:4] .= map(prod, sizes)
-        shims = Dict(string(name, c) => c - 1 for name in ("row_in", "shared_in", "out_out") for c in 1:8)
+        shims = Dict(string(name, c) => c - 1 for name in ("shared_in", "out_out") for c in 1:8)
+        foreach(r -> shims["row_in$r"] = IRON.row_column(r) - 1, 1:4)
         program = IRON.launch_program(design, [launch], lengths, Type[fill(BFloat16, IRON.TILE_BUFFERS)...]; shims)
         transfers = filter(op -> op isa IRON.Transfer, program.runtime.sequence)
         shares = IRON.launch_shares(plan.reach)
@@ -429,6 +430,47 @@ end
         @test sum(first, columns) == plan.reach[2] && all(w -> w[1] * per_round + w[4] == most * per_round, columns)
         @test (M == 300) == any(w -> w[1] == 0, columns)
     end
+    # Where the transfers of a stage over rows do not fit the shim tiles at
+    # once, those of the rows and columns go in the order of the kernel, and
+    # the sequence waits for each, in the order of its channel, only once all
+    # that the kernel takes up to its end is started.
+    M, K, N = 132, 700, 300
+    W, h = host(Int8, M, K), host(Int8, K, N)
+    fused, _, arguments = IRON.fuse(Broadcast.instantiate(lazy(identity, IRON.MatMul(W, h))))
+    product = IRON.Statement(fused, host(Int32, M, N), IRON.MatMul(W, h), arguments)
+    stage = Base.ScopedValues.with(IRON.DENSE_FORM => IRON.DenseForm(32, 8, 256, :groups, 256)) do
+        only(only(launches([product])).tiles.stages)
+    end
+    sizes = ((M, N), (M, K), (K, N))
+    plan = IRON.plan_launch(stage.kernel; sizes, stage.grid, stage.integers)
+    design = IRON.kernels_design([stage.kernel])
+    launch = IRON.StageLaunch(1, plan, Dict(a => b for (b, a) in enumerate(stage.kernel.arrays)), Dict(a => 0 for a in stage.kernel.arrays))
+    lengths = fill(IRON.header_layout(design, 1).length, IRON.TILE_BUFFERS)
+    # The padded arrays of the launch.
+    for (b, a) in enumerate(stage.kernel.arrays)
+        lengths[b] = maximum(prod(m.padded) for m in plan.mappings if m.access.arg == a)
+    end
+    shims = Dict(string(name, c) => c - 1 for name in ("shared_in", "out_out") for c in 1:8)
+    foreach(r -> shims["row_in$r"] = IRON.row_column(r) - 1, 1:4)
+    program = IRON.launch_program(design, [launch], lengths, Type[Int32, Int8, Int8, fill(Int8, IRON.TILE_BUFFERS - 3)...]; shims)
+    transfers = filter(op -> op isa IRON.Transfer, program.runtime.sequence)
+    rows = filter(t -> startswith(t.endpoint.fifo.name, "row_in"), transfers)
+    @test design.rows && all(t -> t.wait && t.repeat == 1 && length(t.parts) <= IRON.ROUND_PARTS, rows) && length(rows) > 4
+    outstanding = Dict{String, Vector{IRON.Transfer}}()
+    in_order, most = true, Dict{Int, Int}()
+    for op in program.runtime.sequence
+        if op isa IRON.Transfer
+            push!(get!(() -> IRON.Transfer[], outstanding, op.endpoint.fifo.name), op)
+            tile = shims[op.endpoint.fifo.name]
+            held = sum(length(t.parts) for (name, ts) in outstanding if shims[name] == tile for t in ts)
+            most[tile] = max(get(most, tile, 0), held)
+        else
+            queue = outstanding[op.transfer.endpoint.fifo.name]
+            in_order &= first(queue) === op.transfer
+            filter!(t -> t !== op.transfer, queue)
+        end
+    end
+    @test in_order && all(isempty, values(outstanding)) && maximum(values(most)) <= IRON.SHIM_DESCRIPTORS
     # The kernels of stages with the same code are one.
     again = layer(host(BFloat16, 512, N), host(BFloat16, 512, 128), x, biased(host(BFloat16, 512)))
     stages = only(launches([dense, again])).tiles.stages
