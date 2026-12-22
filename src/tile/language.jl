@@ -100,18 +100,30 @@ A tile of the core's own of type `R` with every element `x`: what `zeros`,
 with `c` a copy that the core makes only where the kernel uses what it was
 copied from afterwards (see `tile_copy`). `a` is the codes of a tile in low
 precision of the type `coded`, a `QuantizedTile`, or else `coded` is
-`nothing`. `b` may be a part of a tile that is not contiguous (`tile_part`).
+`nothing`. `b` may be a part of a tile that is not contiguous (`tile_extract`).
 """
 @intrinsic tile_mac(a::Tile, b::Tile, c::R, ::Val{Coded})::R where {R <: Tile, Coded}
 
 """
-    tile_part(R, tile, origin...) -> R
+    tile_extract(R, tile, index...) -> R
 
-The part of `tile` of the shape of `R` from the indices `origin` on, which is
-not contiguous in its memory: a view that is only an operand of a product
-(`tile_mac`), which reads it where it is.
+The part of `tile` of the shape of `R` at `index`, which counts parts of that
+shape from 1 in every dimension (see [`nt.extract`](@ref)). It is a tile as
+any other, which a core keeps where it is in the memory of `tile` (see
+`core_plan`). A part that is not contiguous, as the first rows of a matrix,
+is the second factor of a product (`tile_mac`) only, which reads it where it
+is.
 """
-@intrinsic tile_part(::Type{R}, tile::Tile, origin::Int...)::R where {R <: Tile}
+@intrinsic tile_extract(::Type{R}, tile::Tile, index::Int...)::R where {R <: Tile}
+
+"""
+    tile_insert(tile, value, index...) -> tile
+
+`tile` with its part of the shape of `value` at `index` replaced by `value`
+(see [`nt.insert`](@ref)): in the memory of `tile` where nothing uses `tile`
+afterwards, and in a copy of it otherwise (see `core_plan`).
+"""
+@intrinsic tile_insert(tile::R, value::Tile, index::Int...)::R where {R <: Tile}
 
 """
     tile_copy(tile) -> Tile
@@ -392,6 +404,19 @@ Base.Experimental.@overlay IRONMethodTable @inline Base.fill(x, dims::NTuple{N, 
     return dest
 end
 
+# Copy the matrix `value` into the part of `dest` that starts at element
+# `offset` (0-based) of it, a column at a time: an `nt.insert` of a part that
+# is not contiguous.
+@inline function copy_part!(dest::Tile{T, Tuple{M, N}}, value::Tile{T, Tuple{U, V}}, offset::Int) where {T, M, N, U, V}
+    flat, from = tile_view(Tile{T, Tuple{M * N}}, dest, 0), tile_view(Tile{T, Tuple{U * V}}, value, 0)
+    for j in 1:V
+        copy_elements!(flat, offset + (j - 1) * M, from, (j - 1) * U, U)
+    end
+    return dest
+end
+@inline copy_part!(dest::Tile, value::Tile, offset::Int) =
+    kernel_problem("an `nt.insert` of a part that is not contiguous is of a matrix")
+
 # Copy `n` elements, a constant, from element `from` of `src` on to element `to`
 # of `dest` on, both 0-based: vectors where both start at a multiple of a vector.
 @inline function copy_elements!(dest::Tile{T, Tuple{D}}, to::Int, src::Tile{T, Tuple{S}}, from::Int, n::Int) where {T, D, S}
@@ -409,30 +434,42 @@ end
 end
 
 """
-    nt.subtile(tile, origin, shape) -> Tile
+    nt.extract(tile, index, shape) -> Tile
+    nt.extract(tile, Val(index), Val(shape)) -> Tile
 
-The elements of `tile` from `origin` (a tuple of indices from 1) on as a tile of
-the constant `shape`, without a copy. `origin` may be computed at run time. The
-part is a view, as `view` gives one of an array: what is written into it is
-written into `tile`. Writing into a tile in place is allowed for now and
-discouraged: a future version may restrict it.
+The part of `tile` of the constant `shape` at `index`, as in cuTile.jl: in
+every dimension, `tile` is divided into parts of `shape[d]` elements that do
+not overlap, and `index[d]` picks one of them, from 1, so the part starts
+after `(index[d] - 1) * shape[d]` elements. The result is a tile of its own:
+what is done to it does not change `tile`. A core keeps it where it is in the
+memory of `tile`, and copies nothing for it, where `tile` is not changed
+while the part is used.
+
+Beyond cuTile.jl, which takes a constant `index` and a `shape` that divides
+the size of `tile`, `index` may be computed, and `shape` need not divide
+`tile` if the part lies within it. A computed index is a sum of constant
+multiples of `nt.bid`s, loop counters and values known when the launch
+starts, or an `ifelse` of such sums, and a launch checks that the part lies
+within its tile for each of them; an index that depends on data otherwise is
+an error, since a core has no bounds checks. A kernel that uses either extension does not run with cuTile.jl.
 
 A part that is whole leading dimensions of `tile`, as columns of a matrix are,
 is contiguous, and is a tile as any other. Another part, as the first rows of a
 matrix, is an operand of `muladd` only, which reads it where it is.
 
-    nt.subtile(w, (1, k), (64, 16))      # columns k:k+15 of a tile of 64 rows
-    nt.subtile(xs, (1, 1), (16, 8))      # the first 16 rows of a tile of 8 columns
+    nt.extract(w, (1, 2), (64, 16))      # columns 17:32 of a tile of 64 x 32
+    nt.extract(xs, (1, 1), (16, 8))      # the first 16 rows of a tile of 32 x 8
+    nt.extract(sums, (1, i), (64, 16))   # columns 16i-15:16i of the sums, for a computed `i`
+    nt.extract(w, (1, 1), (64, 56))      # the first 56 columns of a tile of 64 x 64
 """
-@inline function subtile(t::Tile{T, D}, origin::NTuple{N, Integer}, shape::NTuple{N, Integer}) where {T, D, N}
+@inline function extract(t::Tile{T, D}, index::NTuple{N, Integer}, shape::NTuple{N, Integer}) where {T, D, N}
     dims = size(t)
-    length(dims) == N || throw(KernelError("`nt.subtile` of a tile of $(length(dims)) dimensions takes as many indices, not $N"))
-    part = map(Int, shape)
-    # All of the tile, of its own type.
-    part == dims && return tile_view(Tile{T, D}, t, element_offset(origin, dims, 1))
-    contiguous(part, dims) || return tile_part(Tile{T, Tuple{part...}}, t, map(Int, origin)...)
-    return tile_view(Tile{T, Tuple{part...}}, t, element_offset(origin, dims, 1))
+    length(dims) == N || throw(KernelError("a part of a tile of $(length(dims)) dimensions has as many indices, not $N"))
+    all(map((n, s) -> 1 <= s <= n, dims, shape)) ||
+        throw(KernelError("`nt.extract` of a tile of $dims takes a part of no more than that, not $shape"))
+    return tile_extract(Tile{T, Tuple{map(Int, shape)...}}, t, map(Int, index)...)
 end
+@inline extract(t, ::Val{Index}, ::Val{Shape}) where {Index, Shape} = extract(t, Index, Shape)
 
 # Whether a part of `shape` of a tile of `dims` is contiguous: whole leading
 # dimensions, a part of the next and one of each after it.
@@ -440,23 +477,37 @@ end
 @inline contiguous(shape::Tuple, dims::Tuple) =
     first(shape) == first(dims) ? contiguous(Base.tail(shape), Base.tail(dims)) : all(==(1), Base.tail(shape))
 
-# view(tile, ranges...) -> Tile
-#
-# `nt.subtile` with an index range or `:` for every dimension, of sizes that
-# are constants: `view(w, :, 1:U)` is the first `U` columns of `w`, and
-# `view(xs, 1:U, :)` its first `U` rows.
-@inline Base.view(t::Tile, I::Vararg{Union{Colon, AbstractUnitRange{<:Integer}}, N}) where {N} =
-    subtile(t, map(view_first, I), map(view_length, I, size(t)))
-@inline view_first(::Colon) = 1
-@inline view_first(r::AbstractUnitRange) = Int(first(r))
-@inline view_length(::Colon, n::Int) = n
-@inline view_length(r::AbstractUnitRange, ::Int) = Int(length(r))
+"""
+    nt.insert(tile, index, value) -> Tile
+    nt.insert(tile, Val(index), value) -> Tile
 
-# The element, from 0, that the indices `origin` name in a tile of `dims`
-# whose first dimension steps by `stride` elements.
-@inline element_offset(::Tuple{}, ::Tuple{}, stride::Int) = 0
-@inline element_offset(origin::Tuple, dims::Tuple, stride::Int) =
-    (Int(first(origin)) - 1) * stride + element_offset(Base.tail(origin), Base.tail(dims), stride * first(dims))
+`tile` with its part at `index` replaced by `value`, a tile of the shape of the
+part, as in cuTile.jl: the part that [`nt.extract`](@ref)`(tile, index,
+size(value))` is. `value` may also be a number, for the element at `index`.
+`index` may be computed, as for [`nt.extract`](@ref), and a launch checks
+that the part lies within `tile`. Beyond cuTile.jl, the shape of `value` need
+not divide `tile` if the part lies within it. The result is a new tile: `tile` is left as it is. A
+core computes it in the memory of `tile` where nothing uses `tile`
+afterwards, and where `value` is computed in that part, as in
+
+    sums = nt.insert(sums, (1, j), muladd(a, b, nt.extract(sums, (1, j), (M, N))))
+
+nothing is copied at all.
+"""
+@inline function insert(t::Tile{T}, index::NTuple{N, Integer}, value::Tile{T}) where {T, N}
+    (length(size(t)) == N == length(size(value)) && all(map(<=, size(value), size(t)))) || throw(
+        KernelError(
+            "`nt.insert` into a tile of $(size(t)) takes a part of no more than its size, at an index of as many \
+            dimensions, not one of $(size(value)) at $N"
+        )
+    )
+    return tile_insert(t, value, map(Int, index)...)
+end
+@inline insert(t::Tile, ::Val{Index}, value::Tile) where {Index} = insert(t, Index, value)
+@inline insert(t::Tile{T}, index::NTuple{N, Integer}, x::Number) where {T, N} =
+    insert(t, index, filled_tile(Tile{T, Tuple{ntuple(_ -> 1, Val(N))...}}, T(x)))
+@inline insert(t::Tile{T}, index::Tuple, value::Tile{S}) where {T, S} =
+    kernel_problem("`nt.insert` of a tile of $S into one of $T: a part has the element type of its tile")
 
 # reshape(tile, dims...) -> Tile
 #
@@ -507,11 +558,10 @@ const MUL_PROBLEM = "`mul!(c, a, b)` sets a tile to the product of two, and `mul
 # `a * b + c` for tiles that are matrices, as a new tile: `c` is not changed.
 # The types are those of `mul!`. It is the operation `nputile.mac`, and a core
 # computes the sum in the memory of `c` where the kernel does not use `c`
-# afterwards, as in `acc = muladd(a, b, acc)`. Into a part of a tile,
-# `muladd(a, b, nt.subtile(sums, ...))`, it adds the product to that part of
-# `sums`, in place. `b` may be the first rows of a tile, `nt.subtile(xs, (1,
-# 1), (U, N))`, which is not contiguous: such a part is an operand of `muladd`
-# only.
+# afterwards, as in `acc = muladd(a, b, acc)`, and in a part of a tile where
+# it is inserted there (see `nt.insert`). `b` may be the first rows of a
+# tile, `nt.extract(xs, (1, 1), (U, N))`, which is not contiguous: such a part
+# is an operand of `muladd` only.
 @inline Base.muladd(
     a::Tile{BFloat16, Tuple{M, K}}, b::Tile{BFloat16, Tuple{K, N}}, c::Tile{Float32, Tuple{M, N}},
 ) where {M, K, N} = tile_mac(a, b, tile_copy(c), Val(nothing))

@@ -184,18 +184,28 @@ tile. A tile that is loaded is the memory the data
 arrived in, and a tile that is stored right after it is made is the memory
 that is sent: for a kernel like the one at the top of this page, a core copies nothing.
 
-[`nt.subtile`](@ref)`(a, origin, shape)` is a part of a tile and
-`reshape(a, dims...)` the tile in another shape, both without a copy.
-`view(a, :, 1:U)` is `nt.subtile` with ranges of constant lengths. A part of
-whole columns is a tile as any other. The first rows of a matrix,
-`view(xs, 1:U, :)`, are not contiguous, and are the second factor of
-`muladd` only:
+Parts of tiles are cuTile.jl's: [`nt.extract`](@ref)`(a, index, shape)` is
+the part of `a` of the constant `shape` at `index`, which counts parts of that
+shape from 1 in every dimension, and [`nt.insert`](@ref)`(a, index, value)`
+is `a` with that part replaced by `value`. Both are values: an extract is a
+tile of its own and an insert a new tile, and neither changes `a`. A core
+copies nothing for them where it does not have to: a part is where it is in
+the memory of its tile, and an insert into a tile that is not used afterwards
+is made in its memory. A product added to a part and inserted back,
 
-    muladd(view(w, :, 1:U), view(xs, 1:U, :), acc)    # the first U columns of w and rows of xs
+    sums = nt.insert(sums, (1, c), muladd(a, b, nt.extract(sums, (1, c), (M, N))))
 
-`muladd` into a part of a tile, `muladd(a, b, nt.subtile(sums, (1, c), (M,
-N)))`, adds the product to that part of `sums`, which it changes (see
-[Changing a tile in place](@ref)).
+is computed where the part is, and nothing is copied. A part of whole columns
+is a tile as any other. The first rows of a matrix are not contiguous, and are
+the second factor of `muladd` only. Beyond cuTile.jl, the index of an
+extract may be computed at run time, as a loop over the parts of a tile
+needs, and the shape of a part need not divide its tile if the part lies
+within it, for an extract and for an insert; the part still starts after
+`(index .- 1) .* shape` elements:
+
+    muladd(nt.extract(w, (1, 1), (M, U)), nt.extract(xs, (1, 1), (U, N)), acc)   # the first U columns of w and rows of xs
+
+`reshape(a, dims...)` is the tile in another shape, without a copy.
 
 ### Changing a tile in place
 
@@ -218,9 +228,11 @@ first argument and nothing else. cuTile.jl has none of them.
 | `t[i, j] = x`, `vstore!(v, t, i, j)` | an element, or the elements of a vector | a broadcast |
 | [`nt.attend_block!`](@ref) | the sums of a softmax | [`nt.attend_block`](@ref) |
 
-A part of a tile and a tile in another shape are views, as `view` and
-`reshape` of an `Array` are: what is written into one is written into the tile
-it is of.
+A tile in another shape is a view, as `reshape` of an `Array` is: what is
+written into one is written into the tile it is of. A part of a tile is a tile
+of its own that a core keeps in the memory of its tile, so it is not changed
+in place, and its tile is not changed while the part is still read: either is
+an error that names the lines.
 
 ## Matrices in low precision
 
@@ -361,7 +373,7 @@ bias = nt.load(b, (1,), (M,))                         # all of it, with `M` in `
 for i in 1:nt.num_tiles(W, 1, (tm, K))
     w = nt.load(W, (i, 1), (tm, K))
     acc = muladd(w, xs, zeros(Float32, tm, tn))
-    nt.store(y, (i, j), BFloat16.(relu.(acc .+ Float32.(nt.subtile(bias, ((i - 1) * tm + 1,), (tm,))))))
+    nt.store(y, (i, j), BFloat16.(relu.(acc .+ Float32.(nt.extract(bias, (i,), (tm,))))))
 end
 ```
 
@@ -487,7 +499,8 @@ that is fixed before the launch starts.
 | a stored tile | converted to the element type of the array | converted too, which costs a core time where the types differ |
 | what `store` returns | the tile | the tile, as it is stored |
 | tiles | values without storage | values too: a function without `!` returns a new tile and changes none. A new tile is a buffer of the core, or the memory of an operand that the kernel does not use afterwards; a loaded tile is the memory the data arrived in |
-| changing a tile | not there; `Base.setindex(tile, x, i...)` returns a new one | allowed for now, discouraged, and may be restricted in a future version ([Changing a tile in place](@ref)): `dest .= ...`, `mul!`, `fill!`, `copyto!`, `t[i, j] = x`, `vstore!`, `Tile{T}(undef, dims...)`, [`nt.attend_block!`](@ref), each with the meaning Julia gives it for an `Array`, and writes through [`nt.subtile`](@ref) and `reshape`, which are views. Prefer the value forms, which cost nothing extra where an operand is not used afterwards |
+| changing a tile | not there; `Base.setindex(tile, x, i...)` returns a new one | allowed for now, discouraged, and may be restricted in a future version ([Changing a tile in place](@ref)): `dest .= ...`, `mul!`, `fill!`, `copyto!`, `t[i, j] = x`, `vstore!`, `Tile{T}(undef, dims...)`, [`nt.attend_block!`](@ref), each with the meaning Julia gives it for an `Array`, and writes through `reshape`, which is a view. Not of a part of a tile, nor of a tile while a part of it is read. Prefer the value forms, which cost nothing extra where an operand is not used afterwards |
+| parts of tiles | `extract(tile, index, shape)` at a constant index, `insert(tile, index, value)`, and `getindex` and `Base.setindex` of elements built on them | [`nt.extract`](@ref) and [`nt.insert`](@ref), with the same meaning for all that cuTile.jl takes, and more: the index of an extract may be computed at run time, and the shape of a part of either need not divide its tile if the part lies within it, which a launch checks for a computed index. A kernel that uses that does not run with cuTile.jl. A part that is not contiguous, as the first rows of a matrix, is the second factor of `muladd` only. `t[i, j]` is an element as it is of an `Array` |
 | `muladd(a, b, c)` | a new tile, of any element type | a new tile; `BFloat16` matrices and a `Float32` sum, of a multiple of 16 rows |
 | `a * b` | the product of matrices and vectors of any element type | of a `BFloat16` matrix of a multiple of 16 rows and a matrix or a vector: summed in `Float32` and converted, as in cuTile.jl |
 | numbers in a broadcast | take the element type of the first tile of their kind (floats, integers) among the operands of the function | the same: `t .* 2.0f0` of a tile of `BFloat16` is one of `BFloat16` |

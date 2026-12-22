@@ -136,8 +136,8 @@ include("fuse/record.jl")
 include("tile/NPUTile.jl")
 using .NPUTile: nt
 # What the compiler of tile kernels reads and emits of the language.
-using .NPUTile: TileArray, QuantizedTileArray, QuantizedTile, Constant, block_id, block_count, array_size, load_tile, store_tile, new_tile, filled_tile, tile_copy, tile_moved, tile_view, tile_mac, tile_part
-using .NPUTile: decoded, mac_decoded!, mac_code!, mac_work, layout_work, in_blocks!, in_columns!, copy_elements!, default_tiles, default_grid, preferred_kernel, candidate_tiles
+using .NPUTile: TileArray, QuantizedTileArray, QuantizedTile, Constant, block_id, block_count, array_size, load_tile, store_tile, new_tile, filled_tile, tile_copy, tile_moved, tile_view, tile_mac, tile_extract, tile_insert
+using .NPUTile: decoded, mac_decoded!, mac_code!, mac_work, layout_work, in_blocks!, in_columns!, copy_elements!, copy_part!, contiguous, default_tiles, default_grid, preferred_kernel, candidate_tiles
 include("tile/dialect.jl")
 include("tile/analysis.jl")
 include("tile/arguments.jl")

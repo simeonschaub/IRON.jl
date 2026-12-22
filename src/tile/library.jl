@@ -166,7 +166,7 @@ end
 # The tile of weights and the tile of the bias that the packed tile `p` holds.
 @inline function unpack_dense(p::Tile{T}, ::Val{tm}, ::Val{K}) where {T, tm, K}
     flat = reshape(p, tm * K + tm)
-    return reshape(subtile(flat, (1,), (tm * K,)), tm, K), subtile(flat, (tm * K + 1,), (tm,))
+    return reshape(tile_view(Tile{T, Tuple{tm * K}}, flat, 0), tm, K), tile_view(Tile{T, Tuple{tm}}, flat, tm * K)
 end
 
 """
@@ -272,15 +272,14 @@ function dense_columns_parts!(y, wb, x, r, f::F, parts::Int, tiles) where {F}
         xs = load(x, (p, j), (Kp, tn))
         for i in 1:num_tiles(y, 1, (tm, tn))
             w, bias = unpack_dense(load(wb, (1, (p - 1) * (M ÷ tm) + i), (tm * Kp + tm, 1)), Val(tm), Val(Kp))
-            # The sums of this tile of rows are a part of `sums`, which is this
-            # kernel's own: they are added to in place, through a view.
-            acc = subtile(sums, (1, (i - 1) * tn + 1), (tm, tn))
-            mul!(acc, w, xs, true, true)
-            acc .= acc .+ Float32.(bias)
+            # The sums of this tile of rows are a part of `sums`, which a core
+            # adds to where it is.
+            acc = muladd(w, xs, extract(sums, (1, i), (tm, tn)))
+            sums = insert(sums, (1, i), acc .+ Float32.(bias))
         end
     end
     for i in 1:num_tiles(y, 1, (tm, tn))
-        store(y, (i, j), f(subtile(sums, (1, (i - 1) * tn + 1), (tm, tn)), tile_rows(residual, (i - 1) * tm, Val(tm))))
+        store(y, (i, j), f(extract(sums, (1, i), (tm, tn)), tile_rows(residual, (i - 1) * tm, Val(tm))))
     end
     return nothing
 end
@@ -366,9 +365,10 @@ each, the values, a column each, and what is added to the scores of each key.
     d, _, kb, heads = tiles
     dh = d ÷ heads
     flat = reshape(block, length(block))
-    keys = reshape(subtile(flat, ((h - 1) * kb * dh + 1,), (kb * dh,)), kb, dh)
-    values = reshape(subtile(flat, (d * kb + (h - 1) * dh * kb + 1,), (dh * kb,)), dh, kb)
-    return keys, values, subtile(flat, (2 * d * kb + 1,), (kb,))
+    T = eltype(block)
+    keys = reshape(tile_view(Tile{T, Tuple{kb * dh}}, flat, (h - 1) * kb * dh), kb, dh)
+    values = reshape(tile_view(Tile{T, Tuple{dh * kb}}, flat, d * kb + (h - 1) * dh * kb), dh, kb)
+    return keys, values, tile_view(Tile{T, Tuple{kb}}, flat, 2 * d * kb)
 end
 
 """
@@ -402,8 +402,7 @@ end
     nt.attend_block!(weighted, largest, total, queries, keys, values, hidden)
 
 [`nt.attend_block`](@ref) in place: `weighted`, `largest` and `total` are
-changed to what they are after the block. They may be parts of larger tiles
-([`nt.subtile`](@ref)), as the state of each head in [`nt.attention!`](@ref) is.
+changed to what they are after the block.
 
 Changing a tile in place is allowed for now and discouraged: a future version may restrict it.
 Prefer [`nt.attend_block`](@ref), which costs the same where the three tiles
@@ -483,26 +482,26 @@ function attention!(y, q, kv, x, bo, last::Int, tiles)
     # The queries of each head, a tile of its rows.
     by_head = Tile{BFloat16}(undef, dh, tn * heads)
     for h in 1:heads
-        copyto!(subtile(by_head, (1, (h - 1) * tn + 1), (dh, tn)), tile_rows(queries, (h - 1) * dh, Val(dh)))
+        by_head = insert(by_head, (1, h), tile_rows(queries, (h - 1) * dh, Val(dh)))
     end
     for k in 1:cld(last, kb)
         block = load(kv, (1, k), (2 * d * kb + kb, 1))
         for h in 1:heads
             keys, values, hidden = cached(block, h, tiles)
             # The state of a head is a part of three tiles that are this
-            # kernel's own, and is changed in place, through views.
-            attend_block!(
-                subtile(weighted, (1, (h - 1) * tn + 1), (dh, tn)), subtile(largest, (1, (h - 1) * tn + 1), (1, tn)),
-                subtile(total, (1, (h - 1) * tn + 1), (1, tn)), subtile(by_head, (1, (h - 1) * tn + 1), (dh, tn)),
-                keys, values, hidden,
+            # kernel's own, which a core changes where it is.
+            w, l, t = attend_block(
+                extract(weighted, (1, h), (dh, tn)), extract(largest, (1, h), (1, tn)), extract(total, (1, h), (1, tn)),
+                extract(by_head, (1, h), (dh, tn)), keys, values, hidden,
             )
+            weighted, largest, total = insert(weighted, (1, h), w), insert(largest, (1, h), l), insert(total, (1, h), t)
         end
     end
     result = Tile{BFloat16}(undef, d, tn)
     for h in 1:heads
-        attended = subtile(weighted, (1, (h - 1) * tn + 1), (dh, tn))
+        attended = extract(weighted, (1, h), (dh, tn))
         before = tile_rows(residual, (h - 1) * dh, Val(dh))
-        added = subtile(bias, ((h - 1) * dh + 1,), (dh,))
+        added = extract(bias, (h,), (dh,))
         store_rows!(result, BFloat16.((attended .+ Float32.(before)) .+ Float32.(added)), (h - 1) * dh)
     end
     store(y, (1, j), result)

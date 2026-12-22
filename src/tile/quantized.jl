@@ -246,15 +246,12 @@ mac_work(::Type{<:Tile{Float32, Tuple{M}}}, A::Type, B::Type, ::Val{nothing}, ::
 @inline coded_tile(a::Tile, ::Val{Tile}) = a
 @inline coded_tile(a::Tile, ::Val{Q}) where {Q <: QuantizedTile} = Q(a)
 
-@inline Base.view(t::QuantizedTile, I::Vararg{Union{Colon, AbstractUnitRange{<:Integer}}, 2}) =
-    subtile(t, map(view_first, I), map(view_length, I, size(t)))
-
-# The first columns of a tile in low precision, `nt.subtile(q, (1, 1), (M,
-# U))`: those of its codes, where they are whole chunks.
-@inline function subtile(q::QuantizedTile{T, Shape, Tile{T, Tuple{P, Q}}}, origin::NTuple{2, Integer}, shape::NTuple{2, Integer}) where {T, Shape, P, Q}
+# Columns of a tile in low precision, `nt.extract(q, (1, p), (M, U))`: those
+# of its codes, where they are whole chunks.
+@inline function extract(q::QuantizedTile{T, Shape, Tile{T, Tuple{P, Q}}}, index::NTuple{2, Integer}, shape::NTuple{2, Integer}) where {T, Shape, P, Q}
     per = Shape[2] ÷ Q
-    (shape[1] == Shape[1] && first(origin) == 1 && (last(origin) - 1) % per == 0 && last(shape) % per == 0) ||
+    (shape[1] == Shape[1] && first(index) == 1 && last(shape) % per == 0 && last(shape) <= Shape[2]) ||
         kernel_problem("a part of a tile in low precision is whole columns of whole chunks of it, $per columns a chunk")
-    codes = subtile(q.codes, (1, (last(origin) - 1) ÷ per + 1), (P, last(shape) ÷ per))
+    codes = extract(q.codes, (1, last(index)), (P, last(shape) ÷ per))
     return QuantizedTile{T, (Shape[1], Int(last(shape)))}(codes)
 end

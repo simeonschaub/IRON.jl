@@ -118,7 +118,9 @@ tile_bytes(a::TileAccess) = prod(a.shape) * sizeof(a.eltype)
 # element `offset` (from 0) on, of a tile of `within`. Where the offset is
 # affine, a launch checks that every view lies within its tile (see
 # `check_views`): a core has no bounds checks, and a view past the end of a tile
-# is other memory of the core.
+# is other memory of the core. A part of a tile (`nputile.extract`,
+# `nputile.insert`) has a view for each value its index can take (see
+# `index_values`), and one at an index that is not such a value is refused.
 struct TileView
     offset::Affine
     length::Int
@@ -318,6 +320,37 @@ function affine_value(r::KernelReader, v::RegionIR.Value)
         return affine(r, args[end])
     end
     return "the result of `$f`"
+end
+
+# The values that the index `o` of a part of a tile can take, each affine (see
+# `affine`): those of both sides of an `ifelse`, whatever its condition, and
+# their sums; a `String` that says why where they are not. At most `MOST_INDEX_VALUES`.
+const MOST_INDEX_VALUES = 16
+function index_values(r::KernelReader, o)
+    a = affine(r, o)
+    a isa Affine && return Affine[a]
+    o isa RegionIR.Value || return a
+    d = RegionIR.def(r.ir, o)
+    d isa RegionIR.ArgumentOf && return a
+    op = d.op
+    k = RegionIR.kind(r.ir, op)
+    (k == k"julia.pi" || k == k"julia.value") && return index_values(r, RegionIR.operand(r.ir, op, :value))
+    f = called(r.ir, op)
+    f === nothing && return a
+    args = collect(Any, RegionIR.operands(r.ir, op, :args))
+    values = if f === Core.ifelse
+        x, y = index_values(r, args[2]), index_values(r, args[3])
+        x isa String ? x : y isa String ? y : unique!([x; y])
+    elseif f in ADDITIONS || f in SUBTRACTIONS
+        x, y = index_values(r, args[1]), index_values(r, args[2])
+        x isa String ? x : y isa String ? y : unique!([f in ADDITIONS ? u + v : u - v for u in x for v in y])
+    elseif f in WIDENINGS
+        index_values(r, args[end])
+    else
+        a
+    end
+    values isa String && return values
+    return length(values) <= MOST_INDEX_VALUES ? values : "one of more than $MOST_INDEX_VALUES values"
 end
 
 # What an array of `T` is padded with for the padding mode `mode`, or `nothing`
@@ -521,6 +554,32 @@ function tile_kernel(@nospecialize(f), @nospecialize(argtypes); splice = nothing
             # A constant offset is checked as the core is compiled.
             (offset isa Affine && !is_constant(offset) && T isa DataType && T <: Tile && S isa DataType && S <: Tile) &&
                 push!(views, TileView(offset, length(T), length(S), kernel_line(ir, op)))
+        elseif k == k"nputile.extract" || k == k"nputile.insert"
+            # A part at a computed index: the elements from its first to its last.
+            S = RegionIR.type(ir, RegionIR.operand(ir, op, :tile))
+            T = RegionIR.type(ir, k == k"nputile.insert" ? RegionIR.operand(ir, op, :value) : RegionIR.result(ir, op))
+            index = [index_values(reader, o) for o in RegionIR.operands(ir, op, :index)]
+            # A core has no bounds checks: an index that a launch cannot check
+            # is refused.
+            for i in index
+                i isa String || continue
+                push!(
+                    reader.problems,
+                    "the index of the part of a tile at $(kernel_line(ir, op)) is $i: an index of a part that is \
+                    computed is a sum of constant multiples of `nt.bid`s, loop counters and values known when the \
+                    launch starts, or an `ifelse` of such sums, so that a launch checks that the part lies within \
+                    its tile",
+                )
+                break
+            end
+            if !any(i -> i isa String, index) && !all(i -> all(is_constant, i), index)
+                strides = cumprod([1; collect(Int, size(S))[1:(end - 1)]])
+                spanned = sum((size(T)[d] - 1) * strides[d] for d in eachindex(index)) + 1
+                for choice in Iterators.product(index...)
+                    offset = sum((i - Affine(1)) * (size(T)[d] * strides[d]) for (d, i) in enumerate(choice))
+                    push!(views, TileView(offset, spanned, length(S), kernel_line(ir, op)))
+                end
+            end
         end
         if k == k"nputile.bid" || k == k"nputile.num_blocks"
             axis = constant_operand(ir, RegionIR.operand(ir, op, :axis))

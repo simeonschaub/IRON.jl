@@ -89,13 +89,13 @@ function attend_text!(y, qkv, kv, masks, blocks::Int, tiles)
     total = zeros(Float32, 1, tn)
     for k in 1:blocks
         keys, values, _ = nt.cached(nt.load(kv, (1, k), (rows, 1)), h, tiles)
-        which = ifelse(k < j, 0, tn) + ifelse(k > j, tn, 0)
-        hidden = nt.subtile(seen, (1, which + 1), (kb, tn))
+        which = 1 + ifelse(k < j, 0, 1) + ifelse(k > j, 1, 0)
+        hidden = nt.extract(seen, (1, which), (kb, tn))
         weighted, largest, total = nt.attend_block(weighted, largest, total, queries, keys, values, hidden)
     end
     result = BFloat16.(weighted)
     for q in 1:(tn ÷ part)
-        nt.store(y, (h, (tn ÷ part) * (j - 1) + q), nt.subtile(result, (1, (q - 1) * part + 1), (dh, part)))
+        nt.store(y, (h, (tn ÷ part) * (j - 1) + q), nt.extract(result, (1, q), (dh, part)))
     end
     return nothing
 end

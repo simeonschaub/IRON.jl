@@ -25,7 +25,7 @@ module TileKernels
     function held_columns!(y, M)
         j, sums = nt.bid(1), zeros(BFloat16, 16, 16 * M)
         for i in 1:nt.num_tiles(y, 1, (16, 16))
-            nt.store(y, (i, j), nt.subtile(sums, (1, 16 * (i - 1) + 1), (16, 16)))
+            nt.store(y, (i, j), nt.extract(sums, (1, i), (16, 16)))
         end
         return nothing
     end
@@ -101,19 +101,19 @@ module TileKernels
         # A product into the columns of a part of the sums, which are whole
         # blocks, and a part read.
         tm, tn = size(acc)
-        muladd(w, nt.subtile(xs, (1, 1), (size(xs, 1), 8)), nt.subtile(acc, (1, 9), (tm, 8)))
-        return acc .+ nt.subtile(acc, (1, 1), (tm, tn))
+        acc = nt.insert(acc, (1, 2), muladd(w, nt.extract(xs, (1, 1), (size(xs, 1), 8)), nt.extract(acc, (1, 2), (tm, 8))))
+        return acc .+ nt.extract(acc, (1, 1), (tm, tn))
     end
 
     # A part of a tile that is not contiguous, stored.
     function part_stored!(y, x, tiles)
         tm, tn, K = tiles
-        nt.store(y, (1, 1), nt.subtile(nt.load(x, (1, 1), (tm, tn)), (1, 1), (16, tn)))
+        nt.store(y, (1, 1), nt.extract(nt.load(x, (1, 1), (tm, tn)), (1, 1), (16, tn)))
         return nothing
     end
 
     # The first `U` columns of the weights times as many rows of `x`, into
-    # the columns of a part of the sums, with views. `U` is a constant.
+    # the columns of a part of the sums. `U` is a constant.
     function part_products!(y, W, x, U, tiles)
         tm, tn, K = tiles
         j = nt.bid(1)
@@ -121,9 +121,87 @@ module TileKernels
         for i in 1:nt.num_tiles(W, 1, (tm, K))
             w = nt.load(W, (i, 1), (tm, K))
             sums = zeros(Float32, tm, 2 * tn)
-            muladd(view(w, :, 1:U), view(xs, 1:U, :), nt.subtile(sums, (1, tn + 1), (tm, tn)))
-            nt.store(y, (i, j), nt.subtile(sums, (1, tn + 1), (tm, tn)))
+            product = muladd(nt.extract(w, (1, 1), (tm, U)), nt.extract(xs, (1, 1), (U, tn)), nt.extract(sums, (1, 2), (tm, tn)))
+            sums = nt.insert(sums, (1, 2), product)
+            nt.store(y, (i, j), nt.extract(sums, (1, 2), (tm, tn)))
         end
+        return nothing
+    end
+
+    # Parts at an index that counts parts, as in cuTile.jl: the quarters of
+    # a tile in another order, two elements of a column, with the forms of
+    # `Val` too, and an element inserted as a number.
+    function quadrants!(y, x)
+        t = nt.load(x, (1, 1), (16, 64))
+        out = zeros(BFloat16, 16, 64)
+        out = nt.insert(out, (1, 1), nt.extract(t, (1, 4), (16, 16)))
+        out = nt.insert(out, Val((1, 2)), nt.extract(t, Val((1, 3)), Val((16, 16))))
+        out = nt.insert(out, (1, 3), nt.extract(t, (1, 1), (16, 16)))
+        out = nt.insert(out, (1, 4), nt.extract(t, (1, 2), (16, 16)))
+        out = nt.insert(out, (2, 7), nt.extract(t, (5, 3), (2, 1)))
+        out = nt.insert(out, (3, 5), 7.0f0)
+        nt.store(y, (1, 1), out)
+        return nothing
+    end
+
+    # An insert into a tile that is used afterwards, which is left as it is.
+    function kept_insert!(y1, y2, x)
+        t = Float32.(nt.load(x, (1, 1), (16, 32)))
+        u = nt.insert(t, (1, 2), zeros(Float32, 16, 16))
+        nt.store(y2, (1, 1), BFloat16.(u))
+        nt.store(y1, (1, 1), BFloat16.(t))
+        return nothing
+    end
+
+    # A part at an index computed at run time.
+    function computed_extract!(y, x)
+        t = nt.load(x, (1, 1), (16, 32))
+        nt.store(y, (1, nt.bid(1)), nt.extract(t, (1, nt.bid(1)), (16, 16)))
+        return nothing
+    end
+
+    # An insert at an index computed at run time.
+    function computed_insert!(y, x)
+        u = nt.insert(zeros(BFloat16, 16, 32), (1, nt.bid(1)), nt.load(x, (1, 1), (16, 16)))
+        nt.store(y, (1, nt.bid(1)), u)
+        return nothing
+    end
+
+    # A part at one of two indices, whichever a branch on data picks: a launch
+    # checks both.
+    function chosen_extract!(y, x, a)
+        k = 1 + ifelse(nt.load(a, (1,), (16,))[1] > 0, 0, nt.bid(1))
+        t = nt.load(x, (1, 1), (16, 32))
+        nt.store(y, (1, 1), nt.extract(t, (1, k), (16, 16)))
+        return nothing
+    end
+
+    # Parts at an index read from data, which a launch cannot check.
+    function data_extract!(y, x, a)
+        k = Int(nt.load(a, (1,), (16,))[1])
+        t = nt.load(x, (1, 1), (16, 32))
+        nt.store(y, (1, 1), nt.extract(t, (1, k), (16, 16)))
+        return nothing
+    end
+    function data_insert!(y, x, a)
+        k = Int(nt.load(a, (1,), (16,))[1])
+        nt.store(y, (1, 1), nt.insert(zeros(BFloat16, 16, 32), (1, k), nt.load(x, (1, 1), (16, 16))))
+        return nothing
+    end
+
+    # A part that is changed in place, and a tile changed while its part is read.
+    function part_changed!(y, x)
+        t = Float32.(nt.load(x, (1, 1), (16, 32)))
+        p = nt.extract(t, (1, 1), (16, 16))
+        p[1, 1] = 1.0f0
+        nt.store(y, (1, 1), BFloat16.(p))
+        return nothing
+    end
+    function tile_changed!(y, x)
+        t = Float32.(nt.load(x, (1, 1), (16, 32)))
+        p = nt.extract(t, (1, 1), (16, 16))
+        t[1, 1] = 1.0f0
+        nt.store(y, (1, 1), BFloat16.(p))
         return nothing
     end
 
@@ -148,11 +226,11 @@ module TileKernels
         j = nt.bid(1)
         xs, sums = nt.load(x, (1, j), (32, 4); edge = (:pad, :overlap)), zeros(Float32, 64, 4 * M)
         for i in 1:nt.num_tiles(W, 1, (64, 32))
-            acc = muladd(nt.load(W, (i, 1), (64, 32); edge = (:overlap, :pad)), xs, nt.subtile(sums, (1, 4 * (i - 1) + 1), (64, 4)))
-            nt.subtile(sums, (1, 4 * (i - 1) + 1), (64, 4)) .= acc
+            acc = muladd(nt.load(W, (i, 1), (64, 32); edge = (:overlap, :pad)), xs, nt.extract(sums, (1, i), (64, 4)))
+            sums = nt.insert(sums, (1, i), acc)
         end
         for i in 1:nt.num_tiles(y, 1, (64, 4))
-            nt.store(y, (i, j), nt.subtile(sums, (1, 4 * (i - 1) + 1), (64, 4)); edge = :overlap)
+            nt.store(y, (i, j), nt.extract(sums, (1, i), (64, 4)); edge = :overlap)
         end
         return nothing
     end
@@ -398,7 +476,7 @@ module TileKernels
         j = nt.bid(1)
         acc = zeros(Float32, tiles)
         for i in 1:nt.num_tiles(x, 1, tiles)
-            acc = acc .+ Float32.(nt.load(x, (i, j), tiles)) .+ nt.subtile(acc, (1, 1), (tiles[1], 1))
+            acc = acc .+ Float32.(nt.load(x, (i, j), tiles)) .+ nt.extract(acc, (1, 1), (tiles[1], 1))
         end
         nt.store(y, (1, j), acc)
         return nothing
@@ -473,9 +551,8 @@ module TileKernels
         fill!(c, 7.0f0)
         nt.store(y2, (1, j), BFloat16.(s))
         c = zeros(Float32, tm, tn)
-        part = nt.subtile(c, (1, 2), (tm, 1))
         s = muladd(w, xs, c)
-        fill!(part, 5.0f0)
+        c = nt.insert(c, (1, 2), fill(5.0f0, tm, 1))
         c[1, 1] = 3.0f0
         nt.store(y3, (1, j), BFloat16.(s))
         for i in 1:2
@@ -812,8 +889,9 @@ end
         @test count(T -> eltype(T) === Float32, turns.scratch) == 2
         @test turns.buffers == Type[Tile{Float32, Tuple{32 * 16}}] && allequal(turns.buffer)
         # The copies of the parts of a kernel one after the other share memory,
-        # but not with `base`, which is used to the end.
-        @test length(kept.buffers) == 4
+        # but not with `base`, which is used to the end, nor with the column
+        # that is inserted into one of them.
+        @test length(kept.buffers) == 5
         copied = plan(TileKernels.summed_with_column!, S)
         @test isempty(copied.aliases) && last(only(values(copied.moved)))
         @test count(T -> eltype(T) === Float32, copied.scratch) == 2
@@ -836,17 +914,19 @@ end
         C = typeof(nt.Constant((32, 16, 64)))
         ir(p) = p.kernel.ir
         kind(p, op) = IRON.RegionIR.kind(ir(p), op)
-        # Views: the first `U` columns of the weights and rows of `x` are read
-        # where they are, and the product is added to a part of the sums in
-        # place.
+        # Parts: the first `U` columns of the weights and rows of `x` are read
+        # where they are, and the product is added to a part of the sums
+        # where it is, which is inserted with nothing copied.
         part = plan(TileKernels.part_products!, Tuple{B2, B2, B2, typeof(nt.Constant(48)), C})
         @test count(T -> eltype(T) === Float32, part.scratch) == 1
+        @test isempty(part.kept) && length(part.inserted) == 1 && !any(values(part.inserted))
         found = String[]
         IRON.RegionIR.walk(ir(part)) do op
-            kind(part, op) == IRON.k"nputile.view" && push!(found, "view")
+            kind(part, op) == IRON.k"nputile.extract" && push!(found, IRON.contiguous_part(ir(part), op) ? "part" : "rows")
             kind(part, op) == IRON.k"nputile.mac" && push!(found, "mac")
+            kind(part, op) == IRON.k"nputile.insert" && push!(found, "insert")
         end
-        @test found == ["view", "mac"]
+        @test found == ["part", "rows", "part", "mac", "insert", "part"]
         # A design whose code does not fit a core is built again with
         # products of `BFloat16` of more than 64 rows as less code.
         dense(tm) = IRON.tile_kernel(
@@ -859,6 +939,35 @@ end
         # A view that is not contiguous is an operand of a product only.
         message = kernel_error(() -> plan(TileKernels.part_stored!, Tuple{B2, B2, C}))
         @test occursin("the second factor of `muladd` only", message)
+        # Inserts into a tile that nothing uses afterwards are in its memory,
+        # with their parts copied there; one into a tile that is used
+        # afterwards is a copy of it.
+        quadrants = plan(TileKernels.quadrants!, Tuple{B2, B2})
+        @test isempty(quadrants.kept) && length(quadrants.inserted) == 6 && all(values(quadrants.inserted))
+        kept = plan(TileKernels.kept_insert!, Tuple{B2, B2, B2})
+        @test length(kept.kept) == 1 && kind(kept, only(keys(kept.kept))) == IRON.k"nputile.insert"
+        # Beyond cuTile.jl, a part may be at a computed index, which a launch
+        # checks to lie within its tile. A part is a tile of its own.
+        computed = IRON.tile_kernel(TileKernels.computed_extract!, Tuple{B2, B2})
+        @test length(computed.views) == 1
+        @test IRON.plan_launch(computed; sizes = [(16, 32), (16, 32)], grid = (2,)) isa Any
+        @test occursin("reaches from element", kernel_error(() -> IRON.plan_launch(computed; sizes = [(16, 48), (16, 32)], grid = (3,))))
+        inserted = IRON.tile_kernel(TileKernels.computed_insert!, Tuple{B2, B2})
+        @test length(inserted.views) == 1
+        @test IRON.plan_launch(inserted; sizes = [(16, 64), (16, 16)], grid = (2,)) isa Any
+        @test occursin("reaches from element", kernel_error(() -> IRON.plan_launch(inserted; sizes = [(16, 96), (16, 16)], grid = (3,))))
+        I1 = nt.TileArray{Int32, 1}
+        chosen = IRON.tile_kernel(TileKernels.chosen_extract!, Tuple{B2, B2, I1})
+        @test length(chosen.views) == 2
+        @test IRON.plan_launch(chosen; sizes = [(16, 16), (16, 32), (16,)], grid = (1,)) isa Any
+        @test occursin("reaches from element", kernel_error(() -> IRON.plan_launch(chosen; sizes = [(16, 16), (16, 32), (16,)], grid = (2,))))
+        # One that depends on data is refused: a core has no bounds checks.
+        for f in (TileKernels.data_extract!, TileKernels.data_insert!)
+            message = kernel_error(() -> IRON.tile_kernel(f, Tuple{B2, B2, I1}))
+            @test occursin("the index of the part of a tile at", message) && occursin("tile.jl:", message)
+        end
+        @test occursin("is changed in place", kernel_error(() -> plan(TileKernels.part_changed!, Tuple{B2, B2})))
+        @test occursin("while the part is still read", kernel_error(() -> plan(TileKernels.tile_changed!, Tuple{B2, B2})))
     end
 
     @testset "the layouts of tiles" begin
@@ -1002,7 +1111,7 @@ end
     @testset "the arguments of a launch" begin
         # The language is `IRON.NPUTile`'s, and none of it is exported from IRON.
         @test nt.Tile === Tile
-        @test isempty(intersect(names(IRON), (:Constant, :TileArray, :bid, :num_blocks, :num_tiles, :load, :store, :eachtile, :subtile)))
+        @test isempty(intersect(names(IRON), (:Constant, :TileArray, :bid, :num_blocks, :num_tiles, :load, :store, :eachtile, :extract, :insert, :part)))
         y, x = zeros(BFloat16, 128, 64), zeros(BFloat16, 128, 64)
         # A library kernel gets its tile sizes if the call has none.
         @test IRON.tile_call(nt.layernorm!, (y, x)).args == (y, x, nt.Constant((128, 2)))
@@ -1196,6 +1305,18 @@ if npu_present()
                 y = NPUArray{Float32}(undef, M, N)
                 quiet(() -> @npu grid = (2,) TileKernels.part_products!(y, NPUArray(W), NPUArray(X), nt.Constant(48), nt.Constant((32, 16, 64))))
                 @test Array(y) == Float32.(W[:, 1:48]) * Float32.(X[1:48, :])
+            end
+            # Parts and inserts as in cuTile.jl.
+            let x = BFloat16.(rand(-8:8, 16, 64))
+                y = NPUArray{BFloat16}(undef, 16, 64)
+                quiet(() -> @npu grid = (1,) TileKernels.quadrants!(y, NPUArray(x)))
+                expected = hcat(x[:, 49:64], x[:, 33:48], x[:, 1:16], x[:, 17:32])
+                expected[3:4, 7] = x[9:10, 3]
+                expected[3, 5] = 7
+                @test Array(y) == expected
+                y1, y2 = NPUArray{BFloat16}(undef, 16, 32), NPUArray{BFloat16}(undef, 16, 32)
+                quiet(() -> @npu grid = (1,) TileKernels.kept_insert!(y1, y2, NPUArray(x[:, 1:32])))
+                @test Array(y1) == x[:, 1:32] && Array(y2) == hcat(x[:, 1:16], zeros(BFloat16, 16, 16))
             end
             # Sums of `Int8` in blocks, and every use of them.
             let (M, K, N) = (64, 64, 32)

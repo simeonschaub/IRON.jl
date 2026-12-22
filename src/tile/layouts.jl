@@ -25,10 +25,15 @@ end
 
 # The layout that the operation `op` needs its tile operand `i` in, or
 # `nothing` if it takes either: the operations that pass a tile on, a view of
-# one, operations of regions and the terminators of regions.
-function needed_layout(ir::RegionIR.IR, op::RegionIR.Op, i::Int)
+# one, operations of regions and the terminators of regions. A tile with a
+# part replaced (`nputile.insert`) takes either where the part is computed in
+# it (`class` gives the classes of memory), and copies a part in columns
+# otherwise.
+function needed_layout(ir::RegionIR.IR, op::RegionIR.Op, i::Int, class)
     k = RegionIR.kind(ir, op)
-    (k == k"nputile.copy" || k == k"nputile.move" || k == k"nputile.carry" || k == k"nputile.view") && return nothing
+    (k == k"nputile.copy" || k == k"nputile.move" || k == k"nputile.carry" || k == k"nputile.extract") && return nothing
+    k == k"nputile.insert" &&
+        return class(RegionIR.operand(ir, op, :value)) == class(RegionIR.operand(ir, op, :tile)) ? nothing : IN_COLUMNS
     (RegionIR.isterminator(k) || !isempty(RegionIR.regions(ir, op))) && return nothing
     (k == k"julia.call" || k == k"julia.invoke") && called(ir, op) === tile_view && return nothing
     k == k"nputile.mac" && return (i == 3 && blocked_product(ir, op)) ? IN_BLOCKS : IN_COLUMNS
@@ -60,6 +65,9 @@ function made_layout(ir::RegionIR.IR, op::RegionIR.Op, state::Dict, class, alias
         return blocked_product(ir, op) ? IN_BLOCKS : IN_COLUMNS
     elseif k == k"nputile.copy" || k == k"nputile.move" || k == k"nputile.carry"
         return get(state, class(RegionIR.operand(ir, op, :tile)), IN_COLUMNS)
+    elseif k == k"nputile.insert"
+        tile = RegionIR.operand(ir, op, :tile)
+        return class(RegionIR.result(ir, op)) == class(tile) ? nothing : get(state, class(tile), IN_COLUMNS)
     end
     return nothing
 end
@@ -153,7 +161,7 @@ function layout_op!(w::LayoutWalk, op, s::LayoutState)
     for (i, o) in tile_operands(ir, op)
         c = w.class(o)
         see!(s, ir, c, o)
-        want = needed_layout(ir, op, i)
+        want = needed_layout(ir, op, i, w.class)
         want === nothing && continue
         to = conversion(layout_of(s, c), want)
         to === nothing || push!(w.placed, (op, o, to))
@@ -261,7 +269,7 @@ function check_layouts(ir::RegionIR.IR, class, skipped, aliases, conversions)
                 end
             end
             for (i, o) in tile_operands(ir, op)
-                want = needed_layout(ir, op, i)
+                want = needed_layout(ir, op, i, class)
                 want === nothing && continue
                 have = get(state, class(o), IN_COLUMNS)
                 (have === want || have === IN_EITHER) || fail(op, "operand $i is in $have, and is used in $want")
@@ -303,14 +311,18 @@ function check_layouts(ir::RegionIR.IR, class, skipped, aliases, conversions)
     return nothing
 end
 
-# Call `f` with every view (a call of `tile_view`) that the tile `v` is a part
-# of a tile through, as copies that are the memory of their operand pass it on.
+# Call `f` with every view (a call of `tile_view` or an `nputile.extract`)
+# that the tile `v` is a part of a tile through, as copies that are the memory
+# of their operand pass it on.
 function parts_of(f, ir::RegionIR.IR, class, v)
     while v isa RegionIR.Value && RegionIR.def(ir, v) isa RegionIR.ResultOf
         op = RegionIR.def(ir, v).op
         if called(ir, op) === tile_view
             f(op)
             v = collect(Any, RegionIR.operands(ir, op, :args))[2]
+        elseif RegionIR.kind(ir, op) == k"nputile.extract"
+            f(op)
+            v = RegionIR.operand(ir, op, :tile)
         elseif RegionIR.kind(ir, op) == k"nputile.copy" && class(RegionIR.operand(ir, op, :tile)) == class(v)
             v = RegionIR.operand(ir, op, :tile)
         else
@@ -320,17 +332,20 @@ function parts_of(f, ir::RegionIR.IR, class, v)
     return nothing
 end
 
-# Whether the view `op` (a call of `tile_view`) of a matrix is whole blocks of
-# 8x8 of it, as a part of a tile in blocks has to be: columns of the same rows,
-# from a multiple of 8 on, a multiple of 8 of them.
+# Whether the view `op` (a call of `tile_view`, or an `nputile.extract`) of a
+# matrix is whole blocks of 8x8 of it, as a part of a tile in blocks has to
+# be: columns of the same rows, from a multiple of 8 on, a multiple of 8 of
+# them. A part at an index is from a multiple of its columns on.
 function whole_blocks(ir::RegionIR.IR, op::RegionIR.Op)
+    if RegionIR.kind(ir, op) == k"nputile.extract"
+        T, S = RegionIR.type(ir, RegionIR.result(ir, op)), RegionIR.type(ir, RegionIR.operand(ir, op, :tile))
+        return ndims(T) == 2 && ndims(S) == 2 && size(T)[1] == size(S)[1] && size(T)[2] % 8 == 0
+    end
     args = collect(Any, RegionIR.operands(ir, op, :args))
     T, S = RegionIR.type(ir, RegionIR.result(ir, op)), RegionIR.type(ir, args[2])
     (ndims(T) == 2 && ndims(S) == 2 && size(T)[1] == size(S)[1] && size(T)[2] % 8 == 0) || return false
     offset = constant_operand(ir, args[3])
-    # An offset that is computed: the columns of a tile of rows of the sums,
-    # which the templates take whole blocks of.
-    offset === nothing && return true
+    offset === nothing && return false
     return offset % (8 * size(S)[1]) == 0
 end
 

@@ -41,7 +41,8 @@ A kernel's IR is Julia code with these operations in it:
 | `nputile.store` | `array`, `tile`, `index...` | `step`, `edge` | |
 | `nputile.tile` | `fill...` | | a new tile of the core's, of the result's type, with every element `fill` if it is given |
 | `nputile.mac` | `a`, `b`, `c` | `coded` | `c` with `a * b` added to it, in the memory of `c` |
-| `nputile.view` | `tile`, `origin...` | | the first rows of a matrix, where they are: a factor of `nputile.mac` |
+| `nputile.extract` | `tile`, `index...` | | the part of `tile` of the result's shape at `index`, in parts of that shape from 1, where it is in the memory of `tile`; one that is not contiguous, as the first rows of a matrix, is the second factor of `nputile.mac` only |
+| `nputile.insert` | `tile`, `value`, `index...` | | `tile` with that part replaced by `value`: in the memory of `tile` where `tile` is not used afterwards, in a copy otherwise |
 | `nputile.copy` | `tile` | | a new tile of the core's with the elements of `tile` |
 | `nputile.move` | `tile`, `into...` | | the result of a broadcast: `tile`, which it was computed in, or the memory of one of its operands `into` |
 | `nputile.carry` | `tile`, `into` | | what a loop keeps of `tile` for its next iteration, in the tile `into` that the iteration started with |
@@ -64,21 +65,26 @@ any element types, whose code the lowering chooses (`mac_code!`). `zeros`,
 `ones` and `fill` are `nputile.tile` with the element to fill it with, so that
 the plan knows a tile of zeros. `a` is the codes of a tile in low precision,
 and the attribute `coded` says of what (`QuantizedTile`, or a tile of
-microfloats). A product of parts of tiles is a product of views:
+microfloats). A product of parts of tiles is a product of `nputile.extract`s
+(`nt.extract`, here at a computed index and of parts that need not divide
+their tile), inserted back:
 
-    muladd(view(w, :, 1:U), view(xs, 1:U, :), nt.subtile(sums, (1, c), (M, N)))
+    sums = nt.insert(sums, (1, c), muladd(nt.extract(w, (1, 1), (M, U)), nt.extract(xs, (1, 1), (U, N)), nt.extract(sums, (1, c), (M, N))))
 
 The first `U` columns of `w` and the columns of `sums` are contiguous, and
-are `tile_view`s as any `nt.subtile` is. The first `U` rows of `xs` are not:
-they are `nputile.view`, which only a product takes as its second factor, and
-whose rows are what it multiplies. A copy whose only use is a product into a
-part of a tile is that part, so the product is added where the part is: the
-result is the memory of `sums`, which is changed, as `nt.subtile` documents.
-The code of a product so needs no keywords: `U` is the rows of the view, and
-the columns of the sums the offset of theirs.
+the plan keeps them where they are in the memory of their tiles. The first
+`U` rows of `xs` are not: only a product takes such a part, as its second
+factor, and its rows are what it multiplies. The copy that `muladd` makes of
+the part of `sums` is that part, because the only later use of `sums` is the
+insert of what is computed in that copy, into the same part (`insert_back`),
+and the insert is in the memory of `sums` and copies nothing, because its
+value is that part already (`part_memory`). The code of a product so needs no
+keywords: `U` is the rows of its second factor, and the columns of the sums
+the offset of theirs. A kernel does not change a part in place, nor its tile
+while the part is read (`check_part_writes`).
 
 Everything else that a kernel does with tiles (broadcasts, reductions,
-`nt.subtile`) is Julia code in `language.jl` that is inlined, down to the
+`reshape`) is Julia code in `language.jl` that is inlined, down to the
 vector intrinsics of the core compiler. That code writes into tiles, and a
 function without `!` writes only into a tile it made: a new one
 (`nputile.tile`), or a copy of an argument (`nputile.copy`, the intrinsic
@@ -232,7 +238,9 @@ walks the code in order with the layout of every class:
 - `nputile.mac` of `Int8` needs its sums in blocks and leaves them so; its
   factors, and every other use of a tile, need columns. A copy, a broadcast's
   result and a carry are in the layout of what they hold, and a view (a call
-  of `tile_view`) is in that of its tile, which it is a part of;
+  of `tile_view`) and a part (`nputile.extract`) are in that of their tile.
+  An insert of a part that is computed in its tile takes either layout; one
+  that copies its part needs both in columns;
 - a use that needs the other layout than its tile is in has a conversion
   before it (`in_blocks!`, `in_columns!`), of all of the tile's memory, in
   place;

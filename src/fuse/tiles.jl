@@ -223,6 +223,12 @@ end
 # tiles of `M` rows, or as they are if it does not hold them.
 @inline held_rows(W, arguments::Tuple, ::Val{M}) where {M} = holds_rows(W) ? map(a -> rows_tile(a, Val(M)), arguments) : arguments
 
+# The columns of `sums` of the tile `i` of rows, in its memory: the function of
+# a stage may change them in place (`stage_column!`), which `nt.extract` does
+# not allow, and nothing reads them afterwards.
+@inline sums_rows(sums::Tile{S}, i::Int, (tm, tn)::NTuple{2, Int}) where {S} =
+    tile_view(Tile{S, Tuple{tm, tn}}, sums, (i - 1) * tm * tn)
+
 # The function of the stage of the tile `acc` of sums for the tile `i` of rows.
 @inline staged_rows(W, acc::Tile{S, Tuple{tm, tn}}, ::Type{O}, i::Int, held::Tuple) where {S, tm, tn, O} =
     holds_rows(W) ? staged(acc, O, (i - 1) * tm, held) : staged(acc, O, 0, map(a -> band_tile(a, i, Val(tm)), held))
@@ -307,7 +313,7 @@ function fused_columns_parts!(y, W, x, parts::Int, tiles, ::Type{O}, arguments::
     held = held_rows(W, arguments, Val(M))
     sums = add_terms(zeros(sums_type(W), tm, tn * (M ÷ tm)), y, j, (tm, tn), rows, ((Kp, step, parts),), (W, x))
     for i in 1:nt.num_tiles(y, 1, (tm, tn))
-        out = staged_rows(W, nt.subtile(sums, (1, (i - 1) * tn + 1), (tm, tn)), O, i, held)
+        out = staged_rows(W, sums_rows(sums, i, (tm, tn)), O, i, held)
         nt.store(y, (i, j), out; edge = (rows, :overlap))
     end
     return nothing
@@ -318,9 +324,9 @@ end
 # parts of [`fused_columns_parts!`](@ref) are, all of it as one part where a
 # core holds a tile of its weights. `rows` is the `edge` of the tiles of rows
 # (the parts of the columns of weights are added up, so they are padded).
-# The product of a part is added to the columns of `sums` of its tile of rows,
-# in place, for the first `step` columns of the weights and as many rows of
-# `x` where the parts overlap.
+# The product of a part is added to the columns of `sums` of its tile of rows
+# (`add_rows`), for the first `step` columns of the weights and as many rows
+# of `x` where the parts overlap.
 @inline add_terms(sums::Tile, y, j::Int, shape::NTuple{2, Int}, rows::Symbol, ::Tuple{}, rest::Tuple) = sums
 @inline function add_terms(sums::Tile, y, j::Int, shape::NTuple{2, Int}, rows::Symbol, forms::Tuple, rest::Tuple)
     tm, tn = shape
@@ -333,7 +339,7 @@ end
         for p in 1:parts
             xs = part_rows(decoded(nt.load(columns, (p, j))), x, Val(inner), p, parts)
             for i in 1:nt.num_tiles(y, 1, (tm, tn))
-                muladd(nt.load(weights, (i, p)), xs, nt.subtile(sums, (1, (i - 1) * tn + 1), (tm, tn)))
+                sums = add_rows(sums, i, nt.load(weights, (i, p)), xs)
             end
         end
     else
@@ -341,15 +347,23 @@ end
             xs = nt.load(columns, (p, j))
             for i in 1:nt.num_tiles(y, 1, (tm, tn))
                 w = nt.load(weights, (i, p))
-                muladd(view(w, :, 1:step), view(xs, 1:step, :), nt.subtile(sums, (1, (i - 1) * tn + 1), (tm, tn)))
+                sums = add_rows(sums, i, nt.extract(w, (1, 1), (tm, step)), nt.extract(xs, (1, 1), (step, tn)))
             end
         end
         xs = nt.load(columns, (parts, j))
         for i in 1:nt.num_tiles(y, 1, (tm, tn))
-            muladd(nt.load(weights, (i, parts)), xs, nt.subtile(sums, (1, (i - 1) * tn + 1), (tm, tn)))
+            sums = add_rows(sums, i, nt.load(weights, (i, parts)), xs)
         end
     end
     return add_terms(sums, y, j, shape, rows, Base.tail(forms), Base.tail(Base.tail(rest)))
+end
+
+# `sums` with the product `w * xs` added to its tile of rows `i`, the columns
+# of the product's size after those of the tiles of rows before it. A core
+# adds it where it is, in the memory of `sums`.
+@inline function add_rows(sums::Tile, i::Int, w, xs)
+    shape = (size(w, 1), size(xs, 2))
+    return nt.insert(sums, (1, i), muladd(w, xs, nt.extract(sums, (1, i), shape)))
 end
 
 # What follows the weights and the `x` of the terms `forms` in `rest`.
@@ -375,7 +389,7 @@ function fused_sum_columns!(y, tiles, ::Type{O}, operands::Vararg{Any, Q}) where
     held = held_rows(W, arguments, Val(M))
     sums = add_terms(zeros(sums_type(W), tm, tn * (M ÷ tm)), y, j, (tm, tn), rows, forms, operands)
     for i in 1:nt.num_tiles(y, 1, (tm, tn))
-        out = staged_rows(W, nt.subtile(sums, (1, (i - 1) * tn + 1), (tm, tn)), O, i, held)
+        out = staged_rows(W, sums_rows(sums, i, (tm, tn)), O, i, held)
         nt.store(y, (i, j), out; edge = (rows, :overlap))
     end
     return nothing
@@ -436,7 +450,7 @@ function fused_bands_parts!(y, W, x, parts::Int, tiles, ::Type{O}, arguments::Va
     sums = zeros(sums_type(W), tm, tn)
     for p in 1:(parts - 1)
         w, xs = nt.load(weights, (i, p)), nt.load(columns, (p, j))
-        sums = muladd(view(w, :, 1:step), view(xs, 1:step, :), sums)
+        sums = muladd(nt.extract(w, (1, 1), (tm, step)), nt.extract(xs, (1, 1), (step, tn)), sums)
     end
     sums = muladd(nt.load(weights, (i, parts)), nt.load(columns, (parts, j)), sums)
     nt.store(y, (i, j), staged(sums, O, 0, held); edge = :overlap)

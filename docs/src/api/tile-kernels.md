@@ -39,7 +39,8 @@ NPUTile.load
 NPUTile.store
 NPUTile.eachtile
 NPUTile.PaddingMode
-NPUTile.subtile
+NPUTile.extract
+NPUTile.insert
 NPUTile.rsqrt
 ```
 

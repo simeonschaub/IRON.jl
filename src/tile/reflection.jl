@@ -183,6 +183,13 @@ function describe_copies(io::IO, core::CorePlan)
             reader === nothing ? "" : ", at $(kernel_line(ir, reader))",
         )
     end
+    for op in sort!(RegionIR.Op[op for (op, copied) in core.inserted if copied]; by = op -> layout.position[op])
+        T = RegionIR.type(ir, RegionIR.operand(ir, op, :value))
+        println(
+            io, "  the part of ", join(size(T), "x"), " of ", eltype(T), " inserted at ", kernel_line(ir, op),
+            " is copied, ", sizeof(T), " bytes: it is not computed where it is in the tile",
+        )
+    end
     return nothing
 end
 

@@ -15,9 +15,12 @@
 # FIFO if nothing else is stored in between; otherwise it is a buffer of the
 # core that the store copies. A copy of a tile (`nputile.copy`, what `muladd`
 # computes its sum in) is the memory of its operand where nothing that shares
-# that memory is used afterwards (`copy_blocker`). The core compiler then emits
-# the `nputile` operations from that plan (`emit_tile_op!`), among the Julia
-# code around them.
+# that memory is used afterwards (`copy_blocker`). A part of a tile
+# (`nputile.extract`) is where it is in the memory of the tile, and a tile with
+# a part replaced (`nputile.insert`) is in that of its operand where nothing
+# uses the operand afterwards, as the result of a broadcast is. The core
+# compiler then emits the `nputile` operations from that plan
+# (`emit_tile_op!`), among the Julia code around them.
 
 # --- views of tiles ---------------------------------------------------------------------
 
@@ -85,6 +88,37 @@ function emit_view!(kc::KernelContext, block::IR.Block, @nospecialize(T::Type{<:
     view = IR.result(op, 1)
     bases[view] = (base, total)
     return view
+end
+
+"""
+    emit_part_offset!(kc, block, op) -> Union{Int, IR.Value}
+
+The element (0-based, in storage order) of its tile that the part of
+`op`, an `nputile.extract` or an `nputile.insert`, starts at: an `Int`, or an
+MLIR value of type `index` where the index is computed.
+"""
+function emit_part_offset!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
+    ir, ctx = kc.ir, kc.ctx
+    S = RegionIR.type(ir, RegionIR.operand(ir, op, :tile))
+    T = RegionIR.type(ir, RegionIR.kind(ir, op) == k"nputile.insert" ? RegionIR.operand(ir, op, :value) : RegionIR.result(ir, op))
+    fixed, computed = 0, nothing
+    stride = 1
+    op_of(f, a, b) = push_result!(block, f(a, b; result = IR.type(a), location = loc(ctx)))
+    for (d, o) in enumerate(RegionIR.operands(ir, op, :index))
+        step = size(T)[d] * stride
+        i = constant_operand(ir, o)
+        if i !== nothing
+            fixed += (i - 1) * step
+        else
+            term = op_of(arith.subi, read_operand!(kc, block, o), lookup!(kc, block, 1))
+            term = op_of(arith.muli, term, lookup!(kc, block, size(T)[d]))
+            stride == 1 || (term = op_of(arith.muli, term, lookup!(kc, block, stride)))
+            computed = computed === nothing ? term : op_of(arith.addi, computed, term)
+        end
+        stride *= size(S)[d]
+    end
+    computed === nothing && return fixed
+    return fixed == 0 ? computed : op_of(arith.addi, computed, lookup!(kc, block, fixed))
 end
 
 function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(tile_view), ops)
@@ -169,7 +203,9 @@ memory, so that nothing is copied. `readers` says of a result that is copied
 which operation uses that memory after the new tile is made. `conversions`
 says before which operations which tiles are put in another layout (see
 `tile_layouts`), and `work` which of `scratch` the code of a product
-(`nputile.mac`), or of a conversion before an operation, works in. With
+(`nputile.mac`), or of a conversion before an operation, works in. `inserted`
+says of each tile with a part replaced (`nputile.insert`) whether the part's
+elements are copied there: not where they are computed in it. With
 `compact`, products are less code and slower (see `mac_part!`).
 """
 struct CorePlan
@@ -191,6 +227,7 @@ struct CorePlan
     readers::Dict{RegionIR.Op, RegionIR.Op}
     conversions::Dict{RegionIR.Op, Vector{Pair{RegionIR.Value, Symbol}}}
     work::Dict{Any, Vector{Int}}
+    inserted::Dict{RegionIR.Op, Bool}
     compact::Bool
 end
 
@@ -351,7 +388,7 @@ function TileClasses(ir::RegionIR.IR)
         elseif k == k"nputile.mac"
             # A product is added to its sums where they are.
             join!(Any[RegionIR.result(ir, op), RegionIR.operand(ir, op, :c)])
-        elseif k == k"nputile.view"
+        elseif k == k"nputile.extract"
             join!(Any[RegionIR.result(ir, op), RegionIR.operand(ir, op, :tile)])
         elseif k == k"scf.for"
             carried = collect(Any, RegionIR.operands(ir, op))[4:end]
@@ -421,11 +458,16 @@ it. A use in the other branch of a condition around the copy does not follow
 it. A tile that a loop around the copy was started with is used in the next
 iteration, by the copy itself. The results of the loops and branches around
 the copy are made after it, from it or from what follows it.
+
+A copy of a part of a tile (`nputile.extract`), or what is computed from one
+in its memory, is not kept from that memory by an `nputile.insert` into the
+same part that is computed in the memory of its tile (`insert_back`): it
+replaces all that the copy changes.
 """
 function copy_blocker(
         ir::RegionIR.IR, layout::CodeLayout, classes::TileClasses,
         members::Dict{RegionIR.Value, Vector{RegionIR.Value}}, op::RegionIR.Op,
-        source::RegionIR.Value = RegionIR.operand(ir, op, :tile),
+        source::RegionIR.Value = RegionIR.operand(ir, op, :tile); back::Bool = true,
     )
     position = layout.position
     # The result of a broadcast uses an operand only if it is kept in its
@@ -456,7 +498,8 @@ function copy_blocker(
         end
         users = RegionIR.Op[use.op for use in RegionIR.uses(ir, u) if !unused(use)]
         for user in users
-            position[user] > position[op] && !in_other_branch(ir, layout, user, op) && return user
+            position[user] > position[op] && !in_other_branch(ir, layout, user, op) &&
+                !(back && insert_back(ir, layout, classes, members, source, user)) && return user
         end
         for loop in loops
             # Made before the loop, or by it for all of its iterations.
@@ -475,27 +518,183 @@ end
 function mac_rows(ir::RegionIR.IR, op::RegionIR.Op)
     b = RegionIR.operand(ir, op, :b)
     T = RegionIR.type(ir, b)
-    part = defined_by(ir, b)
-    if part !== nothing && RegionIR.kind(ir, part) == k"nputile.view"
-        origin = map(o -> constant_operand(ir, o), collect(RegionIR.operands(ir, part, :origin)))
-        all(isequal(1), origin) || throw(
+    part = strided_part(ir, b)
+    if part !== nothing
+        index = map(o -> constant_operand(ir, o), collect(RegionIR.operands(ir, part, :index)))
+        all(isequal(1), index) || throw(
             KernelError(
                 "the part of a tile at $(kernel_line(ir, part)) that is a factor of a product and not contiguous is \
-                its first rows, from `(1, 1)`: other parts are not read where they are"
+                its first rows, at `(1, 1)`: other parts are not read where they are"
             )
         )
     end
     return first(size(T))
 end
 
-# Whether the copy `op` is the sums of a product (`muladd`) into a part of a
-# tile, `nt.subtile`: such a product adds to that part, where it is.
-function into_part(ir::RegionIR.IR, op::RegionIR.Op)
-    source = RegionIR.operand(ir, op, :tile)
-    (source isa RegionIR.Value && RegionIR.def(ir, source) isa RegionIR.ResultOf) || return false
-    called(ir, RegionIR.def(ir, source).op) === tile_view || return false
-    uses = RegionIR.uses(ir, RegionIR.result(ir, op))
-    return !isempty(uses) && all(u -> RegionIR.kind(ir, u.op) == k"nputile.mac" && u.index == 3, uses)
+# The part of a tile (`nputile.extract`) that is not contiguous that `v` is,
+# or `nothing`.
+function strided_part(ir::RegionIR.IR, v)
+    part = v isa RegionIR.Value ? defined_by(ir, v) : nothing
+    (part !== nothing && RegionIR.kind(ir, part) == k"nputile.extract" && !contiguous_part(ir, part)) || return nothing
+    return part
+end
+
+# Whether the part of a tile `op` (`nputile.extract`) is contiguous in its memory.
+contiguous_part(ir::RegionIR.IR, op::RegionIR.Op) =
+    contiguous(size(RegionIR.type(ir, RegionIR.result(ir, op))), size(RegionIR.type(ir, RegionIR.operand(ir, op, :tile))))
+
+# Whether the operations `a` and `b`, an `nputile.extract` or an
+# `nputile.insert` each, are of the same part of tiles of one class.
+function same_part(ir::RegionIR.IR, class, a::RegionIR.Op, b::RegionIR.Op)
+    part(op) = RegionIR.type(ir, RegionIR.kind(ir, op) == k"nputile.insert" ? RegionIR.operand(ir, op, :value) : RegionIR.result(ir, op))
+    class(RegionIR.operand(ir, a, :tile)) == class(RegionIR.operand(ir, b, :tile)) && part(a) === part(b) || return false
+    same(x, y) = x == y || (c = constant_operand(ir, x); c !== nothing && c == constant_operand(ir, y))
+    return all(splat(same), zip(RegionIR.operands(ir, a, :index), RegionIR.operands(ir, b, :index)))
+end
+
+# The part of a tile (`nputile.extract`) that `v` is computed in the memory
+# of: the part itself, the sums of products added to it, and copies of it and
+# results of broadcasts kept in it, as far as `kept` and `moved` have them in
+# that memory; or `nothing`.
+function part_memory(ir::RegionIR.IR, v, kept = nothing, moved = nothing)
+    while v isa RegionIR.Value && RegionIR.def(ir, v) isa RegionIR.ResultOf
+        op = RegionIR.def(ir, v).op
+        k = RegionIR.kind(ir, op)
+        if k == k"nputile.extract"
+            return op
+        elseif k == k"nputile.mac"
+            v = RegionIR.operand(ir, op, :c)
+        elseif k == k"nputile.copy" && (kept === nothing || !haskey(kept, op))
+            v = RegionIR.operand(ir, op, :tile)
+        elseif (k == k"nputile.move" || k == k"nputile.carry") && moved !== nothing && haskey(moved, op)
+            v = first(moved[op])
+        elseif k == k"julia.pi" || k == k"julia.value"
+            v = RegionIR.operand(ir, op, :value)
+        else
+            return nothing
+        end
+    end
+    return nothing
+end
+
+"""
+    insert_back(ir, layout, classes, members, source, user) -> Bool
+
+Whether `user` is an `nputile.insert` of a part of a tile that `source` is
+computed in the memory of (`part_memory`), into that part, and in the memory
+of its tile: nothing uses that tile afterwards. What is written into the part
+from `source` on is then replaced by the insert, and nothing else reads it.
+"""
+function insert_back(ir::RegionIR.IR, layout::CodeLayout, classes::TileClasses, members, source::RegionIR.Value, user::RegionIR.Op)
+    RegionIR.kind(ir, user) == k"nputile.insert" || return false
+    part = part_memory(ir, source)
+    part === nothing && return false
+    class(v) = class_of!(classes, v)
+    same_part(ir, class, part, user) || return false
+    return copy_blocker(ir, layout, classes, members, user; back = false) === nothing
+end
+
+# The tile that the operation `op` changes in place, if it changes one: a
+# store of an element or of a vector into a tile, or the product `mul!` adds
+# to the tile it is given.
+function changed_tile(ir::RegionIR.IR, op::RegionIR.Op)
+    RegionIR.kind(ir, op) == k"nputile.mac" && return RegionIR.operand(ir, op, :c)
+    f = called(ir, op)
+    f === nothing && return nothing
+    args = collect(Any, RegionIR.operands(ir, op, :args))
+    f === Base.setindex! && return args[1]
+    (f === vstore! || f === vmove!) && return args[2]
+    return nothing
+end
+
+# The tile that `v` is, or is a view of (`tile_view`, as `reshape` gives).
+function viewed(ir::RegionIR.IR, v)
+    while v isa RegionIR.Value && RegionIR.def(ir, v) isa RegionIR.ResultOf
+        op = RegionIR.def(ir, v).op
+        k = RegionIR.kind(ir, op)
+        if called(ir, op) === tile_view
+            v = collect(Any, RegionIR.operands(ir, op, :args))[2]
+        elseif k == k"julia.pi" || k == k"julia.value"
+            v = RegionIR.operand(ir, op, :value)
+        else
+            break
+        end
+    end
+    return v
+end
+
+"""
+    check_part_writes(ir, layout, classes)
+
+Throw an error where a kernel changes a part of a tile (`nputile.extract`) in
+place, or changes the tile while the part is still read: a part is a tile of
+its own, which a core keeps in the memory of its tile, so the one would change
+the other. A copy of a part, as a product computes its sums in, is planned by
+`core_plan` and may be changed. A product (`nputile.mac`) changes its sums
+only, which `muladd` copies.
+"""
+function check_part_writes(ir::RegionIR.IR, layout::CodeLayout, classes::TileClasses)
+    writes = Pair{RegionIR.Op, RegionIR.Value}[]
+    parts = RegionIR.Op[]
+    RegionIR.walk(ir) do op
+        RegionIR.kind(ir, op) == k"nputile.extract" && push!(parts, op)
+        t = changed_tile(ir, op)
+        t isa RegionIR.Value || return
+        # The sums of `muladd` are a copy, which the plan decides about.
+        RegionIR.kind(ir, op) == k"nputile.mac" && (d = defined_by(ir, t); d !== nothing && RegionIR.kind(ir, d) == k"nputile.copy") && return
+        push!(writes, op => t)
+    end
+    (isempty(parts) || isempty(writes)) && return nothing
+    position = layout.position
+    for part in parts
+        result = RegionIR.result(ir, part)
+        # What reads the part: its uses, and those of views of it.
+        readers = RegionIR.Op[]
+        pending = RegionIR.Value[result]
+        while !isempty(pending)
+            v = pop!(pending)
+            for use in RegionIR.uses(ir, v)
+                u = use.op
+                if called(ir, u) === tile_view || RegionIR.kind(ir, u) in (k"julia.pi", k"julia.value")
+                    append!(pending, RegionIR.results(ir, u))
+                else
+                    push!(readers, u)
+                end
+            end
+        end
+        tile = class_of!(classes, RegionIR.operand(ir, part, :tile))
+        for (op, t) in writes
+            if viewed(ir, t) == result
+                throw(
+                    KernelError(
+                        "the part of a tile made at $(kernel_line(ir, part)) is changed in place at $(kernel_line(ir, op)): \
+                        a part is a tile of its own, which a core keeps where it is in its tile. Change a copy of it, \
+                        `copyto!(zeros(T, dims...), part)`, or make a new tile with `nt.insert`"
+                    )
+                )
+            end
+            class_of!(classes, t) == tile || continue
+            position[op] > position[part] || continue
+            # Read after the change, or again in a loop around it.
+            stale = any(readers) do r
+                position[r] > position[op] && return true
+                o = layout.parent[op]
+                while o !== nothing
+                    is_loop(ir, o) && inside(layout, r, o) && !inside(layout, part, o) && return true
+                    o = layout.parent[o]
+                end
+                return false
+            end
+            stale && throw(
+                KernelError(
+                    "the tile that the part made at $(kernel_line(ir, part)) is of is changed in place at \
+                    $(kernel_line(ir, op)), while the part is still read: a part is a tile of its own, which a \
+                    core keeps where it is in its tile. Make a new tile with `nt.insert`, or copy the part first"
+                )
+            )
+        end
+    end
+    return nothing
 end
 
 core_plan_key(kernel::TileKernel, streams::CoreStreams, compact::Bool) =
@@ -547,6 +746,7 @@ function core_plan(kernel::TileKernel, streams::CoreStreams; compact::Bool = fal
     layout = CodeLayout(ir)
     classes = TileClasses(ir)
     class(v) = class_of!(classes, v)
+    check_part_writes(ir, layout, classes)
     # The copies and the results of broadcasts, in the order they are made:
     # one that is the memory of an operand is one tile with it from then on,
     # for those after it too.
@@ -554,7 +754,7 @@ function core_plan(kernel::TileKernel, streams::CoreStreams; compact::Bool = fal
     values = RegionIR.Value[]
     RegionIR.walk(ir) do op
         op in skipped && return
-        RegionIR.kind(ir, op) in (k"nputile.copy", k"nputile.move", k"nputile.carry") && push!(copies, op)
+        RegionIR.kind(ir, op) in (k"nputile.copy", k"nputile.move", k"nputile.carry", k"nputile.insert") && push!(copies, op)
         append!(values, (v for v in RegionIR.results(ir, op) if is_tile_type(RegionIR.type(ir, v))))
         for region in RegionIR.regions(ir, op)
             append!(values, (v for v in RegionIR.arguments(ir, region) if is_tile_type(RegionIR.type(ir, v))))
@@ -567,15 +767,33 @@ function core_plan(kernel::TileKernel, streams::CoreStreams; compact::Bool = fal
     refused = Dict{RegionIR.Op, RegionIR.Op}()
     uncarried = Set{RegionIR.Op}()
     exchanged = Dict{RegionIR.Op, Vector{RegionIR.Op}}()
+    inserted = Dict{RegionIR.Op, Bool}()
     for op in sort!(copies; by = op -> layout.position[op])
         members = Dict{RegionIR.Value, Vector{RegionIR.Value}}()
         foreach(v -> push!(get!(() -> RegionIR.Value[], members, class(v)), v), values)
         if RegionIR.kind(ir, op) == k"nputile.copy"
-            blocker = into_part(ir, op) ? nothing : copy_blocker(ir, layout, classes, members, op)
+            blocker = copy_blocker(ir, layout, classes, members, op)
             if blocker === nothing
                 merge_classes!(classes, RegionIR.result(ir, op), RegionIR.operand(ir, op, :tile))
             else
                 kept[op] = blocker
+            end
+            continue
+        end
+        if RegionIR.kind(ir, op) == k"nputile.insert"
+            # In the memory of its tile, or of a copy of it; the part is
+            # copied there unless it is computed where it is.
+            blocker = copy_blocker(ir, layout, classes, members, op; back = false)
+            if blocker === nothing
+                merge_classes!(classes, RegionIR.result(ir, op), RegionIR.operand(ir, op, :tile))
+                part = part_memory(ir, RegionIR.operand(ir, op, :value), kept, moved)
+                inserted[op] = !(
+                    part !== nothing && same_part(ir, class, part, op) &&
+                        class(RegionIR.operand(ir, op, :value)) == class(RegionIR.operand(ir, op, :tile))
+                )
+            else
+                kept[op] = blocker
+                inserted[op] = true
             end
             continue
         end
@@ -595,9 +813,19 @@ function core_plan(kernel::TileKernel, streams::CoreStreams; compact::Bool = fal
             class(RegionIR.operand(ir, use.op, :into)) for use in RegionIR.uses(ir, result)
                 if RegionIR.kind(ir, use.op) == k"nputile.carry" && use.index == 1
         )
+        # The parts of tiles that it is inserted into, which it may be
+        # computed in where an operand is that part (`insert_back`).
+        inserts = RegionIR.Op[
+            use.op for use in RegionIR.uses(ir, result) if RegionIR.kind(ir, use.op) == k"nputile.insert" && use.index == 2
+        ]
+        function inserted_there(o)
+            isempty(inserts) && return false
+            part = part_memory(ir, o, kept, moved)
+            return part !== nothing && any(u -> same_part(ir, class, part, u), inserts)
+        end
         choice, blocker = nothing, nothing
         for o in (carry ? Any[RegionIR.operand(ir, op, :into)] : RegionIR.operands(ir, op, :into))
-            (o isa RegionIR.Value && (class(o) == class(result) || class(o) in kept_in)) || continue
+            (o isa RegionIR.Value && (class(o) == class(result) || class(o) in kept_in || inserted_there(o))) || continue
             blocker = copy_blocker(ir, layout, classes, members, op, o)
             blocker === nothing || continue
             choice = o
@@ -797,7 +1025,7 @@ function core_plan(kernel::TileKernel, streams::CoreStreams; compact::Bool = fal
     check_layouts(ir, class, skipped, aliases, conversions)
     plan = CorePlan(
         core_plan_key(kernel, streams, compact), kernel, streams, fields, skipped, loads, tiles, stores, releases, scratch,
-        buffer, buffers, kept, moved, aliases, readers, conversions, work, compact,
+        buffer, buffers, kept, moved, aliases, readers, conversions, work, inserted, compact,
     )
     @lock CORE_PLANS_LOCK CORE_PLANS[plan.key] = plan
     return plan
@@ -1186,9 +1414,9 @@ function emit_tile_op!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
         v = RegionIR.result(ir, op)
         a, b, c = (RegionIR.operand(ir, op, name) for name in (:a, :b, :c))
         into = lookup!(kc, block, c)
-        # A part of a tile (`nputile.view`) is read where it is.
-        part = defined_by(ir, b)
-        B = (part !== nothing && RegionIR.kind(ir, part) == k"nputile.view") ? RegionIR.operand(ir, part, :tile) : b
+        # A part of a tile that is not contiguous is read where it is.
+        part = strided_part(ir, b)
+        B = part === nothing ? b : RegionIR.operand(ir, part, :tile)
         work = Pair[plan.scratch[n] => em.scratch[n] for n in plan.work[op]]
         emit_helper!(
             kc, block, mac_code!, RegionIR.type(ir, c) => into, RegionIR.type(ir, a) => lookup!(kc, block, a),
@@ -1196,9 +1424,35 @@ function emit_tile_op!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
             Val(RegionIR.attributes(ir, op).coded), Val(mac_rows(ir, op)), Val(plan.compact),
         )
         kc.values[v] = into
-    elseif k == k"nputile.view"
-        # Read where it is, by the product it is a factor of.
-        kc.values[RegionIR.result(ir, op)] = lookup!(kc, block, RegionIR.operand(ir, op, :tile))
+    elseif k == k"nputile.extract"
+        v = RegionIR.result(ir, op)
+        tile = lookup!(kc, block, RegionIR.operand(ir, op, :tile))
+        # One that is not contiguous is read where it is, by the product it
+        # is a factor of.
+        kc.values[v] = contiguous_part(ir, op) ? emit_view!(kc, block, RegionIR.type(ir, v), tile, emit_part_offset!(kc, block, op)) : tile
+    elseif k == k"nputile.insert"
+        v = RegionIR.result(ir, op)
+        T = RegionIR.type(ir, v)
+        source = lookup!(kc, block, RegionIR.operand(ir, op, :tile))
+        number = get(plan.tiles, op, nothing)
+        into = if number === nothing
+            source
+        else
+            buffer = number == 0 ? emit_view!(kc, block, T, acquire(OUT_STREAM), 0) : em.scratch[number]
+            emit_helper!(kc, block, copyto!, T => buffer, T => source)
+            buffer
+        end
+        if plan.inserted[op]
+            value = RegionIR.operand(ir, op, :value)
+            V = RegionIR.type(ir, value)
+            offset = emit_part_offset!(kc, block, op)
+            if contiguous(size(V), size(T))
+                emit_helper!(kc, block, copyto!, V => emit_view!(kc, block, V, into, offset), V => lookup!(kc, block, value))
+            else
+                emit_helper!(kc, block, copy_part!, T => into, V => lookup!(kc, block, value), offset isa Int ? offset : Int => offset)
+            end
+        end
+        kc.values[v] = into
     elseif k == k"nputile.tile" && haskey(plan.aliases, op)
         # The memory of the operand that the result is kept in.
         v = RegionIR.result(ir, op)

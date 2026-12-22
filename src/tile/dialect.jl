@@ -30,8 +30,9 @@ when it is loaded.
 | `nputile.load` | `array`, `index...` | `shape`, `step`, `padding`, `edge` | the tile of `shape` whose origin is `(index - 1) * step`; `padding` is what it holds past the end of the array, a member of `nt.PaddingMode`; `edge` says for every dimension whether it reaches past it (`:pad`) or ends with it (`:overlap`); of a matrix in low precision, whose storage is whole tiles, `:padded` and `:ended` are an `:overlap` whose last tile is stored padded, or ends with the matrix |
 | `nputile.store` | `array`, `tile`, `index...` | `step`, `edge` | |
 | `nputile.tile` | `fill...` | | a tile of the core's own, with every element `fill` if it is given |
-| `nputile.mac` | `a`, `b`, `c` | `coded` | `c` with the product `a * b` added to it, in the memory of `c`; `a` is the codes of a tile in low precision of the type `coded`, or `coded` is `nothing`; `b` may be an `nputile.view`, whose rows are those of the product |
-| `nputile.view` | `tile`, `origin...` | | the part of `tile` of the shape of the result from `origin` on, where it is, which is not contiguous: the first rows of a matrix, as the second factor of an `nputile.mac` only |
+| `nputile.mac` | `a`, `b`, `c` | `coded` | `c` with the product `a * b` added to it, in the memory of `c`; `a` is the codes of a tile in low precision of the type `coded`, or `coded` is `nothing`; `b` may be an `nputile.extract` that is not contiguous, whose rows are those of the product |
+| `nputile.extract` | `tile`, `index...` | | the part of `tile` of the shape of the result at `index`, which counts parts of that shape from 1, in the memory of `tile`; one that is not contiguous, as the first rows of a matrix, is the second factor of an `nputile.mac` only |
+| `nputile.insert` | `tile`, `value`, `index...` | | `tile` with its part of the shape of `value` at `index` replaced by `value`, in the memory of `tile` or of a copy of it |
 | `nputile.copy` | `tile` | | a tile of the core's own with the elements of `tile` |
 | `nputile.move` | `tile`, `into...` | | `tile`, a new tile computed from `into`, or the memory of one of `into` with its elements |
 | `nputile.carry` | `tile`, `into` | | what a loop keeps of `tile` for its next iteration: the memory of `into`, the tile the iteration started with, with the elements of `tile` |
@@ -85,10 +86,16 @@ function register_nputile_dialect!()
         :nputile, :mac; operands = [:a, :b, :c], results = 1, attributes = [:coded => Any],
         summary = (; removable = false, speculatable = false, repeatable = false, memory = :write),
     )
-    # A part of a tile that is not contiguous, where it is.
+    # A part of a tile, where it is.
     RegionIR.register_kind!(
-        :nputile, :view; operands = [:tile, Symbol("origin...")], results = 1,
+        :nputile, :extract; operands = [:tile, Symbol("index...")], results = 1,
         summary = (; removable = true, speculatable = true, repeatable = true, memory = :none),
+    )
+    # A tile with a part replaced: it may write the memory of its operand, as
+    # the result of a broadcast does.
+    RegionIR.register_kind!(
+        :nputile, :insert; operands = [:tile, :value, Symbol("index...")], results = 1,
+        summary = (; removable = true, speculatable = false, repeatable = false, memory = :write),
     )
     # A copy reads the elements its operand has where it is made, and is a
     # tile of its own to the code that follows.
@@ -258,8 +265,10 @@ function convert_calls!(ir::RegionIR.IR)
         elseif f === tile_mac
             coded = val_parameter(ir, op, args[4], "kind of the factor of a product")
             RegionIR.replace!(ir, op, k"nputile.mac", args[1], args[2], args[3]; attributes = (; coded))
-        elseif f === tile_part
-            RegionIR.replace!(ir, op, k"nputile.view", args[2:end]...)
+        elseif f === tile_extract
+            RegionIR.replace!(ir, op, k"nputile.extract", args[2:end]...)
+        elseif f === tile_insert
+            RegionIR.replace!(ir, op, k"nputile.insert", args...)
         elseif f === tile_copy
             RegionIR.replace!(ir, op, k"nputile.copy", args[1])
         elseif f === tile_moved
@@ -316,17 +325,26 @@ function tile_problem(ir::RegionIR.IR, op::RegionIR.Op)
         type(RegionIR.operand(ir, op, :c)) === T || return "the sum of a product has the type of its result, $T"
         all(o -> (S = type(o); S isa DataType && S <: Tile), (RegionIR.operand(ir, op, :a), RegionIR.operand(ir, op, :b))) ||
             return "the factors of a product are tiles"
-    elseif k == k"nputile.view"
-        T = RegionIR.type(ir, RegionIR.result(ir, op))
-        (T isa DataType && T <: Tile) || return "a part of a tile has constant sizes; got a $T"
+    elseif k == k"nputile.extract" || k == k"nputile.insert"
+        what = k == k"nputile.extract" ? "an extract" : "an insert"
         S = type(RegionIR.operand(ir, op, :tile))
-        (S isa DataType && S <: Tile && eltype(S) === eltype(T) && ndims(S) == ndims(T)) ||
-            return "a part of a tile is one of its element type and dimensions"
-        origin = RegionIR.operands(ir, op, :origin)
-        (length(origin) == ndims(T) && all(o -> type(o) === Int, origin)) || return "the origin of a part of a tile is an `Int` for every dimension"
-        users = RegionIR.uses(ir, RegionIR.result(ir, op))
-        all(u -> RegionIR.kind(ir, u.op) == k"nputile.mac" && u.index == 2, users) ||
-            return "a part of a tile that is not contiguous, as the first rows of a matrix, is the second factor of `muladd` only"
+        T = k == k"nputile.extract" ? RegionIR.type(ir, RegionIR.result(ir, op)) : type(RegionIR.operand(ir, op, :value))
+        (T isa DataType && T <: Tile && S isa DataType && S <: Tile) || return "$what is of a part of a tile of constant sizes, and a tile; got a $T and a $S"
+        (eltype(S) === eltype(T) && ndims(S) == ndims(T) && all(map(<=, size(T), size(S)))) ||
+            return "$what is of a part of a tile of its element type and dimensions, of no more than its sizes; got a $T and a $S"
+        k == k"nputile.insert" && RegionIR.type(ir, RegionIR.result(ir, op)) !== S && return "an insert has the type of its tile, $S"
+        index = RegionIR.operands(ir, op, :index)
+        (length(index) == ndims(S) && all(o -> type(o) === Int, index)) || return "the index of a part of a tile is an `Int` for every dimension"
+        for (d, o) in enumerate(index)
+            i = constant_operand(ir, o)
+            (i === nothing || 1 <= i && i * size(T)[d] <= size(S)[d]) ||
+                return "the part at $i in dimension $d is past the end of a tile of $(size(S)[d]), in parts of $(size(T)[d])"
+        end
+        if k == k"nputile.extract" && !contiguous(size(T), size(S))
+            users = RegionIR.uses(ir, RegionIR.result(ir, op))
+            all(u -> RegionIR.kind(ir, u.op) == k"nputile.mac" && u.index == 2, users) ||
+                return "a part of a tile that is not contiguous, as the first rows of a matrix, is the second factor of `muladd` only"
+        end
     elseif k == k"nputile.copy"
         T = RegionIR.type(ir, RegionIR.result(ir, op))
         (T isa DataType && T <: Tile) || return "a tile of a core has constant sizes; got a $T"
@@ -337,7 +355,7 @@ function tile_problem(ir::RegionIR.IR, op::RegionIR.Op)
         all(o -> type(o) === T, RegionIR.operands(ir, op)) || return "the result of a broadcast and what it may be kept in have one type, $T"
     elseif is_call(ir, op)
         f = called(ir, op)
-        f in (block_id, block_count, array_size, load_tile, store_tile, new_tile, filled_tile, tile_copy, tile_moved, tile_mac, tile_part) &&
+        f in (block_id, block_count, array_size, load_tile, store_tile, new_tile, filled_tile, tile_copy, tile_moved, tile_mac, tile_extract, tile_insert) &&
             return "a call of `$f` that is not an operation of the `nputile` dialect"
     end
     return nothing
@@ -358,4 +376,4 @@ RegionIR.check_clone(::TileKernelLayer, ::TileKernelLayer, dst, src, ops, map) =
 is_tile_kind(k::RegionIR.Kind) =
     k == k"nputile.bid" || k == k"nputile.num_blocks" || k == k"nputile.size" || k == k"nputile.load" ||
     k == k"nputile.store" || k == k"nputile.tile" || k == k"nputile.copy" || k == k"nputile.move" ||
-    k == k"nputile.carry" || k == k"nputile.mac" || k == k"nputile.view"
+    k == k"nputile.carry" || k == k"nputile.mac" || k == k"nputile.extract" || k == k"nputile.insert"
