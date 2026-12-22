@@ -981,6 +981,59 @@ function fusing(f, args...)
     end
 end
 
+"""
+    @device_code_npu [io = stdout] ex
+
+Print the IR of the launches that the expression `ex` queues, an `@fuse`
+expression or a call of a function with them, without running them: its
+`npu.launch`es with their `npu.stage`s, and with the stages that tile kernels
+run as `nputile.stage`s (see [`IRON.run_ir`](@ref)). What `ex` stores is left
+without defined contents, as nothing computed it. Reading an `NPUArray` on the
+host runs what is queued before, as it always does, so `ex` shows only what it
+queues after its last read.
+
+    julia> IRON.@device_code_npu @fuse y .= relu.(W * x .+ b)
+"""
+macro device_code_npu(arguments...)
+    isempty(arguments) && throw(ArgumentError("`@device_code_npu` takes an expression, `@device_code_npu [io = stdout] ex`"))
+    options = Expr[]
+    for option in arguments[1:(end - 1)]
+        (option isa Expr && option.head === :(=) && option.args[1] === :io) ||
+            throw(ArgumentError("`@device_code_npu` takes the option `io = ...`, got `$option`"))
+        push!(options, Expr(:kw, :io, esc(option.args[2])))
+    end
+    return :(device_code_npu(() -> $(esc(last(arguments))); $(options...)))
+end
+
+function device_code_npu(f; io::IO = stdout)
+    pending() === nothing || throw(
+        ArgumentError("`@device_code_npu` is in an `@fuse` expression, whose launches it would take apart: use it outside")
+    )
+    storage = task_local_storage()
+    queue = storage[PENDING_KEY] = Statement[]
+    statements = try
+        f()
+        copy(queue)
+    catch
+        abandon!(queue)
+        rethrow()
+    finally
+        delete!(storage, PENDING_KEY)
+    end
+    if isempty(statements)
+        println(io, "`@device_code_npu`: the expression queues no matrix products or convolutions")
+        return nothing
+    end
+    ir = @lock PLANS_LOCK lowered_run(statements).ir
+    for s in statements
+        dry_run() || (s.dest.undefined = "the $(producer_name(s.producer)) that was to store into it was not run: \
+            `@device_code_npu` printed it instead")
+    end
+    show(io, MIME"text/plain"(), ir)
+    println(io)
+    return nothing
+end
+
 # Mark what `statements` were to store as without defined contents: the
 # `@fuse` expression that queued them threw an error before they ran.
 function abandon!(statements::Vector{Statement})

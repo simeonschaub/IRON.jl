@@ -227,6 +227,14 @@ end
     # A tile kernel loads the arguments of a function as it loads the
     # operands: where the stage before left them.
     @test on_tile_kernels(() -> length(last(IRON.run_ir(dependent)))) == 1
+    # What an expression queues, as IR, without running it.
+    printed(f) = (io = IOBuffer(); IRON.@device_code_npu io = io f(); String(take!(io)))
+    shown = printed(() -> @fuse h1 .= fuse_relu.(W1 * x .+ b1))
+    @test occursin("npu.launch", shown) && occursin("npu.matmul", shown)
+    @test occursin("nputile.stage", on_tile_kernels(() -> printed(() -> @fuse h1 .= fuse_relu.(W1 * x .+ b1))))
+    @test_throws "has no defined contents" Array(h1)
+    @test occursin("queues no matrix products", printed(() -> nothing))
+    @test_throws "is in an `@fuse` expression" @fuse(printed(() -> nothing))
     function with(build, types...)
         ir = RegionIR.IR(Any[Nothing, types...])
         RegionIR.setlayer!(ir, NPUTypes())

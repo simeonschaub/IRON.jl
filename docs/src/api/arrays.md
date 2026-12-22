@@ -29,6 +29,7 @@ Base.copy(::MatMul{S}) where {S}
 
 ```@docs
 @fuse
+IRON.@device_code_npu
 shift_round_saturate
 layernorm
 Base.sum(::Union{IRON.ColumnReduction, MatMul, IRON.Unevaluated{<:Any, 2}})
