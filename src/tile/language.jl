@@ -467,10 +467,10 @@ const MUL_PROBLEM = "`mul!(c, a, b)` sets a tile to the product of two, and `mul
 @inline Base.muladd(
     a::Tile{BFloat16, Tuple{M, K}}, x::Tile{BFloat16, Tuple{K}}, c::Tile{Float32, Tuple{M}},
 ) where {M, K} = mul!(tile_copy(c), a, x, true, true)
-@inline Base.muladd(a::Tile, b::Tile, c::Tile) = kernel_problem(
-    "`muladd` of tiles takes matrices of `BFloat16`, `M x K` and `K x N`, and adds their product to one of \
-    `Float32`, `M x N`, with `M` a multiple of 16. The second may be a vector of `K`, and the sum is then one of `M`"
-)
+@inline Base.muladd(a::Tile, b::Tile, c::Tile) = kernel_problem(MULADD_PROBLEM)
+const MULADD_PROBLEM = "`muladd` of tiles takes matrices of `BFloat16`, `M x K` and `K x N`, and adds their product to one of \
+    `Float32`, `M x N`, with `M` a multiple of 16. The second may be a vector of `K`, and the sum is then one of `M`. \
+    Either may be in low precision: microfloats, or a tile of a `QuantizedMatrix`"
 
 # a::Tile * b::Tile -> Tile
 #

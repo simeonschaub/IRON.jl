@@ -36,23 +36,25 @@ bit coarser. That departs from the specification's conversion.
 `NPUArray(mx)` uploads the memory as it is, after [`check_bf16_exact`](@ref): a
 kernel decodes blocks to `BFloat16`, which cannot hold a nonzero value below
 `2^-126`. `NPUArray(parent(mx))` uploads without the check; such a value then
-decodes to zero.
+decodes to zero. `MXArray(x)` of an `NPUArray{MX{F}}` is what a tile kernel
+takes to load tiles of values with indices in values (see
+[`nt.QuantizedTileArray`](@ref)).
 """
-struct MXArray{F, N} <: AbstractArray{Float32, N}
-    data::Array{MX{F}, N}
+struct MXArray{F, N, A <: AbstractArray{MX{F}, N}} <: AbstractArray{Float32, N}
+    data::A
 
-    function MXArray{F, N}(data::Array{MX{F}, N}) where {F, N}
+    function MXArray{F, N}(data::A) where {F, N, A <: Union{Array{MX{F}, N}, NPUArray{MX{F}, N}}}
         superblock = mx_superblock_bytes(code_bits(check_mx(F)))
         N >= 1 || error("IRON: MX blocks need at least one dimension")
         size(data, 1) % superblock == 0 || error(
             "IRON: MX blocks of $F are stored in superblocks of $superblock bytes along \
             the first dimension, which $(size(data, 1)) is not a multiple of"
         )
-        return new{F, N}(data)
+        return new{F, N, A}(data)
     end
 end
 
-MXArray(data::Array{MX{F}, N}) where {F, N} = MXArray{F, N}(data)
+MXArray(data::Union{Array{MX{F}, N}, NPUArray{MX{F}, N}}) where {F, N} = MXArray{F, N}(data)
 MXArray{F}(::UndefInitializer, dims::Dims{N}) where {F, N} =
     MXArray{F, N}(fill!(Array{MX{F}, N}(undef, mx_size(F, dims)), zero(MX{F})))
 

@@ -20,15 +20,17 @@ from_code_byte(::Type{F}, byte::UInt8) where {F} = reinterpret(F, byte)
 An array of microfloats `F` narrower than a byte in packed storage. It indexes like
 an `Array{F,N}`, and its memory, `parent(p)`, is the `Array{Packed{F},N}` a
 packed [`Tile`](@ref) holds: `NPUArray(p)` uploads it as it is, and
-`PackedArray(Array(x))` reads an `NPUArray{Packed{F}}` back.
+`PackedArray(Array(x))` reads an `NPUArray{Packed{F}}` back. `PackedArray(x)` of
+such an array on the NPU is what a tile kernel takes to load tiles of codes with
+indices in codes (see [`nt.QuantizedTileArray`](@ref)).
 
 The first dimension is a multiple of 64 for a 4-bit `F` and of 128 for a 6-bit
 one. See [`Packed`](@ref) for the layout, and [`pack`](@ref) and [`unpack`](@ref).
 """
-struct PackedArray{F, N} <: AbstractArray{F, N}
-    data::Array{Packed{F}, N}
+struct PackedArray{F, N, A <: AbstractArray{Packed{F}, N}} <: AbstractArray{F, N}
+    data::A
 
-    function PackedArray{F, N}(data::Array{Packed{F}, N}) where {F, N}
+    function PackedArray{F, N}(data::A) where {F, N, A <: Union{Array{Packed{F}, N}, NPUArray{Packed{F}, N}}}
         bits = code_bits(check_packing(F))
         group = UNIT_LANES * bytes_per_unit(bits)
         N >= 1 || error("IRON: packed storage needs at least one dimension")
@@ -36,11 +38,11 @@ struct PackedArray{F, N} <: AbstractArray{F, N}
             "IRON: packed $F is stored in groups of $group bytes along the first \
             dimension, which $(size(data, 1)) is not a multiple of"
         )
-        return new{F, N}(data)
+        return new{F, N, A}(data)
     end
 end
 
-PackedArray(data::Array{Packed{F}, N}) where {F, N} = PackedArray{F, N}(data)
+PackedArray(data::Union{Array{Packed{F}, N}, NPUArray{Packed{F}, N}}) where {F, N} = PackedArray{F, N}(data)
 PackedArray{F}(::UndefInitializer, dims::Dims{N}) where {F, N} =
     PackedArray{F, N}(fill!(Array{Packed{F}, N}(undef, packed_size(F, dims)), zero(Packed{F})))
 PackedArray{F}(u::UndefInitializer, dims::Integer...) where {F} = PackedArray{F}(u, map(Int, dims))

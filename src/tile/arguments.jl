@@ -30,6 +30,27 @@ function Adapt.adapt_storage(to::TileAdaptor, a::NPUArray{T, N}) where {T, N}
     return TileArray{T, N}(length(to.arrays))
 end
 
+# A matrix in low precision: the array that stores it and its size. What a
+# kernel loads of it are chunks, `chunk_rows` elements of storage for `rows`
+# rows of `chunk_columns` columns.
+function Adapt.adapt_structure(to::TileAdaptor, q::QuantizedMatrix{T}) where {T}
+    return QuantizedTileArray{T, band_chunk(T), quantized_state(T, size(q)), 2}(adapt(to, q.data), size(q))
+end
+
+band_chunk(::Type{T}) where {T} = (BAND_ROWS, chunk_columns(T, BAND_ROWS), chunk_rows(T, BAND_ROWS))
+
+# What the storage of a `QuantizedMatrix` of `dims` holds past whole chunks.
+quantized_state(::Type{T}, dims::Dims{2}) where {T} = (
+    dims[1] % BAND_ROWS == 0 ? :whole : end_aligned(T, dims[1]) ? :ended : :padded,
+    last(stored_size(T, dims)) == dims[2] ? :whole : :padded,
+)
+
+# These hold groups of codes, or superblocks, along the first dimension.
+Adapt.adapt_structure(to::TileAdaptor, p::PackedArray{F, N, <:NPUArray}) where {F, N} =
+    QuantizedTileArray{Packed{F}, (group_codes(Packed{F}), 1, group_extent(Packed{F})), ntuple(_ -> :whole, N), N}(adapt(to, p.data), size(p))
+Adapt.adapt_structure(to::TileAdaptor, mx::MXArray{F, N, <:NPUArray}) where {F, N} =
+    QuantizedTileArray{MX{F}, (group_codes(MX{F}), 1, group_extent(MX{F})), ntuple(_ -> :whole, N), N}(adapt(to, mx.data), size(mx))
+
 """
     RebuiltArguments{F, D}(f)
 
@@ -55,7 +76,7 @@ is_plain(a) = a isa Union{NPUArray, Integer, Float32, Constant, Type} || Base.is
 
 # Whether the argument `a` of a launch is taken apart. A host array and a
 # number that no core is sent are errors of `kernel_argtype`.
-is_struct_argument(a) = !is_plain(a) && !(a isa Union{Number, AbstractArray, AbstractString, Symbol})
+is_struct_argument(a) = !is_plain(a) && (a isa Union{PackedArray, MXArray} || !(a isa Union{Number, AbstractArray, AbstractString, Symbol}))
 
 @generated function (k::RebuiltArguments{F, D})(leaves::Vararg{Any, L}) where {F, D, L}
     next = 0

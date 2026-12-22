@@ -15,7 +15,8 @@ A tile kernel goes through six steps, each a file of `src/tile`:
 | core plan | `lower.jl` (`core_plan`) | the kernel's IR | where every tile is in a core, and the values a core is sent |
 | design and sequence | `design.jl`, `launch.jl` | the plans of the kernels of a program; the accesses of a launch | a design of 32 cores; a runtime sequence |
 
-What a kernel is written with (`language.jl`) and the kernels of the library
+What a kernel is written with (`language.jl`, and `quantized.jl` for
+matrices in low precision) and the kernels of the library
 (`library.jl`) are the module [`IRON.NPUTile`](@ref), `nt` in what follows;
 the compiler and the launches are IRON's and import from it the intrinsics
 and the types they read. `NPUTile.jl` declares the functions that the

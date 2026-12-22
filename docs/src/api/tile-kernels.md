@@ -24,6 +24,8 @@ import IRON.NPUTile as nt
 NPUTile
 NPUTile.Constant
 NPUTile.TileArray
+NPUTile.QuantizedTileArray
+NPUTile.QuantizedTile
 NPUTile.design
 ```
 

@@ -7,6 +7,7 @@ using IRON
 import IRON.NPUTile as nt
 using BFloat16s: BFloat16
 import NNlib
+using Microfloats: Microfloats
 using Random: Xoshiro
 using Test
 
@@ -38,6 +39,43 @@ module TileKernels
             acc = muladd(nt.load(W, (i, 1), (tm, K)), xs, zeros(Float32, tm, tn))
             nt.store(y, (i, j), f(acc, nt.load(b, i, (tm,))))
         end
+        return nothing
+    end
+
+    # A product with the weights in tiles along both dimensions, of any element types.
+    function any_product!(y, W, x, ::Type{S}, tiles) where {S}
+        tm, tn, Kp = tiles
+        j = nt.bid(1)
+        for i in 1:nt.num_tiles(W, 1, (tm, Kp))
+            acc = zeros(S, tm, tn)
+            for p in 1:nt.num_tiles(W, 2, (tm, Kp))
+                w, xs = nt.load(W, (i, p), (tm, Kp); edge = (:overlap, :pad)), nt.load(x, (p, j), (Kp, tn); edge = (:pad, :overlap))
+                acc = muladd(w, xs, acc)
+            end
+            nt.store(y, (i, j), acc; edge = :overlap)
+        end
+        return nothing
+    end
+
+    # The same with one part of the weights, all rows of the result held at
+    # once, and a loop of its own to store them.
+    function held_product!(y, W, x, M)
+        j = nt.bid(1)
+        xs, sums = nt.load(x, (1, j), (32, 4); edge = (:pad, :overlap)), zeros(Float32, 64, 4 * M)
+        for i in 1:nt.num_tiles(W, 1, (64, 32))
+            acc = muladd(nt.load(W, (i, 1), (64, 32); edge = (:overlap, :pad)), xs, nt.subtile(sums, (1, 4 * (i - 1) + 1), (64, 4)))
+            nt.subtile(sums, (1, 4 * (i - 1) + 1), (64, 4)) .= acc
+        end
+        for i in 1:nt.num_tiles(y, 1, (64, 4))
+            nt.store(y, (i, j), nt.subtile(sums, (1, 4 * (i - 1) + 1), (64, 4)); edge = :overlap)
+        end
+        return nothing
+    end
+
+    # Tiles of a matrix in low precision as values, `edge` along the rows.
+    function decoded_tiles!(y, W, edge, tiles)
+        at = (1, nt.bid(1))
+        nt.store(y, at, BFloat16.(nt.load(W, at, tiles; edge = (edge, :pad))); edge = (edge, :pad))
         return nothing
     end
 
@@ -864,6 +902,58 @@ end
     @test occursin("does not hold it", error((typemax(UInt64), W)))
 end
 
+@testset "matrices in low precision in a tile kernel" begin
+    host(A) = NPUArray{eltype(A), ndims(A)}(nothing, collect(A))
+    quantized(T, W) = QuantizedMatrix{T}(host(parent(IRON.chunk_storage(T, W))), size(W))
+    F4, F6 = Microfloats.Float4_E2M1FN, Microfloats.Float6_E2M3FN
+    call(W, dims, tiles) = IRON.tile_call(
+        TileKernels.any_product!, (host(zeros(Float32, dims[1], 40)), W, host(zeros(BFloat16, dims[2], 40)), Float32, nt.Constant(tiles)); grid = (10,),
+    )
+    # One tile is whole chunks, and one transfer.
+    for (T, bytes) in ((Packed{F4}, 32), (Packed{F6}, 48), (MX{F6}, 50)), rows in (128, 160, 97)
+        W = quantized(T, ones(Float32, rows, 96))
+        launch = call(W, size(W), (64, 4, 32))
+        kernel = IRON.analyzed(launch)
+        w = only(a for a in kernel.accesses if a.kind === :load && a.eltype === T)
+        @test prod(w.shape) == 32 * bytes
+        mappings = IRON.plan_launch(kernel; sizes = map(size, IRON.array_arguments(launch)), grid = (10,), integers = [size(W)...]).mappings
+        stored = only(m for m in mappings if m.access.kind === :store)
+        loaded = only(m for m in mappings if m.access === w)
+        # The result overlaps or is padded as the weights are stored.
+        @test IRON.has_overlap(stored) == (rows == 160) && first(stored.padded) == (rows == 160 ? 160 : 128)
+        @test loaded.padded == size(W.data)
+        # The storage is whole tiles: it is never copied.
+        @test !IRON.has_overlap(loaded)
+    end
+    # So it is where the result is stored in another loop than the weights are loaded in.
+    for rows in (300, 320 - 32)
+        W = quantized(MX{F6}, ones(Float32, rows, 32))
+        launch = IRON.tile_call(TileKernels.held_product!, (host(zeros(Float32, rows, 40)), W, host(zeros(BFloat16, 32, 40)), nt.Constant(5)); grid = (10,))
+        stored = only(
+            m for m in IRON.plan_launch(
+                    IRON.analyzed(launch); sizes = map(size, IRON.array_arguments(launch)), grid = (10,), integers = [size(W)...],
+                ).mappings if m.access.kind === :store
+        )
+        @test IRON.has_overlap(stored) == (rows == 288) && first(stored.padded) == (rows == 288 ? 288 : 320)
+    end
+    # What cannot be loaded.
+    message(f) = kernel_error(() -> IRON.analyzed(f()))
+    six, blocks = quantized(Packed{F6}, ones(Float32, 128, 96)), quantized(MX{F6}, ones(Float32, 128, 96))
+    @test occursin("a tile of one has 64 rows and a multiple of 2 columns", message(() -> call(six, (128, 96), (64, 4, 31))))
+    @test occursin("a tile of 64 x 24 is not whole chunks", message(() -> call(blocks, (128, 96), (64, 4, 24))))
+    @test occursin("a tile of 32 x 32 is not whole chunks", message(() -> call(blocks, (128, 96), (32, 4, 32))))
+    tiles(W, edge) = IRON.tile_call(TileKernels.decoded_tiles!, (host(zeros(BFloat16, size(W)...)), W, nt.Constant(edge), nt.Constant((64, 16))); grid = (6,))
+    @test occursin("load it with `edge = :overlap`", message(() -> tiles(quantized(Packed{F4}, ones(Float32, 160, 96)), :pad)))
+    @test IRON.analyzed(tiles(six, :pad)) isa IRON.TileKernel
+    # Groups down the columns.
+    for (A, bytes) in ((PackedArray(host(parent(pack(ones(F6, 256, 96))))), 192), (MXArray(host(parent(MXArray{F6}(ones(Float32, 1024, 96))))), 800))
+        W = IRON.adapt(IRON.TileAdaptor(NPUArray[]), A)
+        @test W isa nt.QuantizedTileArray && size(W) == size(A) && nt.num_tiles(W, 2, (size(A, 1), 16)) == 6
+        launch = IRON.tile_call(TileKernels.decoded_tiles!, (host(zeros(BFloat16, size(A)...)), A, nt.Constant(:pad), nt.Constant((size(A, 1), 4))); grid = (24,))
+        bytes == 192 && @test first(only(a for a in IRON.analyzed(launch).accesses if a.kind === :load).shape) == bytes
+    end
+end
+
 include("npu_present.jl")
 
 if npu_present()
@@ -922,6 +1012,19 @@ if npu_present()
                 layer = TileKernels.Layer(w, b, scale, TileKernels.relu, parts)
                 quiet(() -> @npu grid = (16,) TileKernels.struct_layer!(y, layer, x, nt.Constant((64, 4, 64))))
                 @test Array(y) == BFloat16.(relu.(parts .* (Float32.(W) * Float32.(X)) .+ Float32.(B)) .* scale)
+            end
+            # Matrices in low precision, of any size.
+            for (M, K, N) in [(128, 64, 32), (160, 128, 40), (97, 80, 40), (40, 100, 64)]
+                small(dims...) = Float32.(rand(-2:2, dims...))
+                X, y = small(K, N), NPUArray{Float32}(undef, M, N)
+                for make in (
+                        W -> NPUArray(Microfloats.Float8_E4M3FN.(W)), QuantizedMatrix{Packed{Microfloats.Float4_E2M1FN}},
+                        QuantizedMatrix{Packed{Microfloats.Float6_E2M3FN}}, QuantizedMatrix{MX{Microfloats.Float6_E2M3FN}}, QuantizedMatrix{MX{Int8}},
+                    )
+                    W = make(small(M, K))
+                    quiet(() -> @npu grid = (cld(N, 4),) TileKernels.any_product!(y, W, NPUArray(BFloat16.(X)), Float32, nt.Constant((64, 4, 32))))
+                    @test Array(y) == Float32.(Array(W)) * X
+                end
             end
             message = kernel_error(() -> @npu grid = (16,) TileKernels.first_of!(y, ntuple(_ -> NPUArray(X), 15), nt.Constant((64, 4))))
             @test occursin("this launch has 16 arrays", message)

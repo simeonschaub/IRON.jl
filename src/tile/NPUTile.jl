@@ -20,7 +20,7 @@ module NPUTile
 
 using ..IRON: IRON, IRONMethodTable, @intrinsic, KernelError, kernel_problem, Vec, vload, vstore!, vmove!, vbroadcast, convert_elements, reduce_lanes, mac_columns!, inverse_sqrt
 import ..IRON: Tile
-using ..IRON: BFloat16
+using ..IRON: BFloat16, UNIT_LANES, decode_tile!
 using LinearAlgebra: LinearAlgebra, mul!
 
 # The name that docstrings and messages have for this module, here and in IRON:
@@ -28,6 +28,7 @@ using LinearAlgebra: LinearAlgebra, mul!
 const nt = NPUTile
 
 include("language.jl")
+include("quantized.jl")
 
 # --- what a launch asks of a kernel, and what it shows ------------------------------------
 #
@@ -74,7 +75,7 @@ function candidates end
 function design end
 function report end
 
-public Tile, TileArray, Constant, PaddingMode, bid, num_blocks, num_tiles, load, store, eachtile, subtile, rsqrt
+public Tile, TileArray, QuantizedTileArray, QuantizedTile, Constant, PaddingMode, bid, num_blocks, num_tiles, load, store, eachtile, subtile, rsqrt
 public default_tiles, default_grid, preferred_kernel, candidate_tiles, candidates, design, report
 
 end # module NPUTile

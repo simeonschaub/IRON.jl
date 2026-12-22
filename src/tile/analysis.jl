@@ -92,7 +92,10 @@ One `nt.load` or `nt.store` of a kernel: `arg` is the position of the array amon
 kernel's arguments, `index` the tile index along every dimension, and `loops`
 the numbers of the loops around it, the outermost first. `padding` is the
 member of `nt.PaddingMode` that a load names, as a `Symbol`, and `edge` is
-`:pad` or `:overlap` for every dimension (see [`nt.load`](@ref)).
+`:pad` or `:overlap` for every dimension (see [`nt.load`](@ref)), or for a
+matrix in low precision, which is stored as whole tiles, what an `:overlap` is
+in its storage: `:ended` if its last tile ends with the matrix, and `:padded`
+if that is padded.
 """
 struct TileAccess
     number::Int
@@ -359,10 +362,11 @@ function read_access!(r::KernelReader, op::RegionIR.Op, kind::Symbol, nest::Vect
 end
 
 # Tiles that have the same index along a dimension of their arrays belong
-# together, so the last of them are at the same elements: they have one `edge`.
+# together, so the last of them are at the same elements: they have one `edge`,
+# of which `:padded` and `:ended` are what `:overlap` is of a matrix in low precision.
 function check_edges!(r::KernelReader)
     for (n, a) in enumerate(r.accesses), b in r.accesses[(n + 1):end], d in eachindex(a.index), e in eachindex(b.index)
-        (is_constant(a.index[d]) || a.index[d] != b.index[e] || a.edge[d] === b.edge[e]) && continue
+        (is_constant(a.index[d]) || a.index[d] != b.index[e] || (a.edge[d] === :pad) == (b.edge[e] === :pad)) && continue
         push!(
             r.problems,
             "the $(a.kind) at $(a.line) has `edge = :$(a.edge[d])` along dimension $d, and the $(b.kind) at $(b.line) has \
@@ -733,12 +737,17 @@ end
 # tile of a loop. So a tile past the end of the array, which only the cores
 # without a grid point have, is in the padding, and an array of one round of
 # tiles is padded, which is a small copy.
-function padded_edge(a::TileAccess, d::Int, size::Int, farthest::Int)
+#
+# With `needed`, the tiles belong to some that overlap as they are stored, and
+# are only padded where they have to be.
+function padded_edge(a::TileAccess, d::Int, size::Int, farthest::Int, needed::Bool = false)
+    a.edge[d] === :padded && return "its last tile is stored with padding"
     rest = size - a.shape[d]
     rest < 0 && return "the array is shorter than a tile"
     farthest > rest || return nothing
     rest * sizeof(a.eltype) % 4 == 0 || d > 1 ||
         return "the last tile would start at element $(rest + 1), which is not at a whole 32-bit word"
+    needed && return nothing
     farthest >= size && return "there are more cores in a round than tiles"
     (coefficient(a.index[d], GridAxis(1)) != 0 && cld(rest, a.step[d]) < CORE_ROWS) &&
         return "the array is one round of tiles, or less"
@@ -751,16 +760,44 @@ end
 # no bound where they are padded. `farthest` gives where the farthest tile of an
 # access would start along every dimension. Where tiles are padded in spite of
 # their `edge` (see `padded_edge`), so are those that belong to them: with the
-# same index, or splitting a dimension alike.
-function last_origins(accesses::Vector{TileAccess}, ends::Dict{Int, Dims}, farthest::Dict{Int, Vector{Int}})
-    overlapping = [(a, d) for a in accesses for d in eachindex(a.shape) if a.edge[d] === :overlap]
+# same index, or splitting a dimension alike. `trips` are the iterations of the
+# loops.
+function last_origins(
+        accesses::Vector{TileAccess}, ends::Dict{Int, Dims}, farthest::Dict{Int, Vector{Int}}, trips::Dict{Int, Int},
+    )
+    overlapping = [(a, d) for a in accesses for d in eachindex(a.shape) if a.edge[d] !== :pad]
     split((a, d)) = (ends[a.arg][d], a.shape[d], a.step[d])
-    placed((a, d)) = padded_edge(a, d, ends[a.arg][d], farthest[a.number][d]) === nothing
-    together((a, d), (b, e)) = split((a, d)) == split((b, e)) || (!is_constant(a.index[d]) && a.index[d] == b.index[e])
-    padded = filter(!placed, overlapping)
-    for x in padded, y in overlapping
-        # Those that are found are looked at in turn.
-        !(y in padded) && together(x, y) && push!(padded, y)
+    # How a matrix in low precision is stored says nothing of others of its size.
+    together((a, d), (b, e)) = (a.edge[d] === b.edge[e] === :overlap && split((a, d)) == split((b, e))) ||
+        (!is_constant(a.index[d]) && a.index[d] == b.index[e])
+    # `found` with all that belong to those in it.
+    function with_others(found)
+        for x in found, y in overlapping
+            # Those that are found are looked at in turn.
+            !(y in found) && together(x, y) && push!(found, y)
+        end
+        return found
+    end
+    needed = with_others(filter(((a, d),) -> a.edge[d] === :ended, overlapping))
+    why((a, d)) = padded_edge(a, d, ends[a.arg][d], farthest[a.number][d], (a, d) in needed)
+    # The storage of a matrix in low precision does not say how many values a
+    # tile has, so where that is padded, so are the tiles that other loops of as
+    # many iterations step along: that is right for tiles that do not belong to
+    # it as well, and only takes a copy.
+    steps((a, d)) = all(v -> v isa LoopCounter, keys(a.index[d].terms)) && !is_constant(a.index[d]) ?
+        (a.index[d].constant, sort!([(c, trips[v.loop]) for (v, c) in a.index[d].terms])) : nothing
+    stored = Any[steps(x) for x in overlapping if x[1].edge[x[2]] === :padded]
+    alike(x) = x[1].edge[x[2]] === :overlap && !(x in needed) && steps(x) !== nothing && steps(x) in stored
+    padded = with_others(filter(x -> why(x) !== nothing || alike(x), overlapping))
+    for (a, d) in padded
+        a.edge[d] === :ended || continue
+        (b, e) = first(x for x in padded if why(x) !== nothing || alike(x))
+        throw(
+            KernelError(
+                "the load at $(a.line) is of a matrix in low precision that is stored with its last rows as its last tile, \
+                and the tiles of the $(b.kind) at $(b.line), which belong to those, are padded along dimension $e: $(something(why((b, e)), "a matrix that is stored with padding has as many"))"
+            )
+        )
     end
     last = Dict{Int, Vector{Int}}(a.number => fill(typemax(Int), length(a.shape)) for a in accesses)
     for x in overlapping
@@ -826,7 +863,7 @@ function plan_launch(kernel::TileKernel; sizes, grid, integers = (), reach = gri
             (evaluate_affine(i, merge(known[a.number], corner)) - 1) * a.step[d]
         end
     end
-    lasts = last_origins(made, by_arg, farthest)
+    lasts = last_origins(made, by_arg, farthest, trips)
     for a in made
         variables = unique!(collect(IndexVariable, Iterators.flatten(keys(i.terms) for i in a.index)))
         axes = sort!(Int[v.axis for v in variables if v isa GridAxis])
@@ -969,8 +1006,10 @@ end
 # `nothing` where its tiles neither overlap nor are padded.
 function describe_edge(m::TileMapping, d::Int)
     a = m.access
-    a.edge[d] === :overlap || return nothing
+    a.edge[d] === :pad && return nothing
+    a.edge[d] === :ended && return "the last tile along dimension $d is stored so that it overlaps the one before it"
     m.farthest[d] > m.last[d] && return "the last tile along dimension $d overlaps the one before it, from element $(m.last[d] + 1) on"
+    a.edge[d] === :padded && return "the last tile along dimension $d is stored with padding"
     m.padded[d] > m.dims[d] || return nothing
     why = something(padded_edge(a, d, m.dims[d], m.farthest[d]), "a tile that belongs to it is")
     return "padded along dimension $d in spite of `edge = :overlap`: $why"

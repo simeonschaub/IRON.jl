@@ -27,7 +27,7 @@ when it is loaded.
 | `nputile.bid` | `axis` | | the grid point's index along `axis`, from 1 |
 | `nputile.num_blocks` | `axis` | | the extent of the grid along `axis` |
 | `nputile.size` | `array`, `axis` | | the size of a host array along `axis` |
-| `nputile.load` | `array`, `index...` | `shape`, `step`, `padding`, `edge` | the tile of `shape` whose origin is `(index - 1) * step`; `padding` is what it holds past the end of the array, a member of `nt.PaddingMode`; `edge` says for every dimension whether it reaches past it (`:pad`) or ends with it (`:overlap`) |
+| `nputile.load` | `array`, `index...` | `shape`, `step`, `padding`, `edge` | the tile of `shape` whose origin is `(index - 1) * step`; `padding` is what it holds past the end of the array, a member of `nt.PaddingMode`; `edge` says for every dimension whether it reaches past it (`:pad`) or ends with it (`:overlap`); of a matrix in low precision, whose storage is whole tiles, `:padded` and `:ended` are an `:overlap` whose last tile is stored padded, or ends with the matrix |
 | `nputile.store` | `array`, `tile`, `index...` | `step`, `edge` | |
 | `nputile.tile` | | | a tile of the core's own |
 | `nputile.copy` | `tile` | | a tile of the core's own with the elements of `tile` |
@@ -282,7 +282,8 @@ function tile_problem(ir::RegionIR.IR, op::RegionIR.Op)
         step = RegionIR.attributes(ir, op).step
         (length(step) == ndims(A) && all(>=(1), step)) || return "the step of a $what has a positive number for every dimension of its array"
         edge = RegionIR.attributes(ir, op).edge
-        (length(edge) == ndims(A) && all(in((:pad, :overlap)), edge)) || return "the edge of a $what is `:pad` or `:overlap` for every dimension of its array"
+        (length(edge) == ndims(A) && all(in((:pad, :overlap, :padded, :ended)), edge)) ||
+            return "the edge of a $what is `:pad` or `:overlap`, or `:padded` or `:ended` of a matrix in low precision, for every dimension of its array"
         all(o -> type(o) === Int, index) || return "the indices of a $what are `Int`s"
     elseif k == k"nputile.tile"
         T = RegionIR.type(ir, RegionIR.result(ir, op))

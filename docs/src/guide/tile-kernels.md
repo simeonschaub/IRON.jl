@@ -147,7 +147,7 @@ new tile and leaves the tiles it is given as they are.
 | | |
 |:--|:--|
 | `zeros(T, dims...)`, `ones(T, dims...)`, `fill(x, dims...)` | a new tile of the core's, as in cuTile.jl |
-| `muladd(a, b, c)` | `a * b + c` as a new tile, for `BFloat16` matrices and a `Float32` sum `c`; `b` may be a vector, and `c` is then one |
+| `muladd(a, b, c)` | `a * b + c` as a new tile, for `BFloat16` matrices and a `Float32` sum `c`; `b` may be a vector, and `c` is then one. Also for matrices in low precision (see below) |
 | `a * b` | the product of a `BFloat16` matrix and a matrix or a vector, as one of `BFloat16` |
 | `f.(a, b, ...)` | a broadcast as a new tile, 16 rows at a time; operands are tiles of the result's shape, of one column, of one row, or numbers. A number takes the element type of the tile it is with, as in cuTile.jl: `t .* 2.0f0` of a tile of `BFloat16` is one of `BFloat16` |
 | `a + b`, `a - b`, `-a`, `a * s`, `s * a`, `a / s`, `map(f, a, b...)` | the broadcast each is, for tiles of one shape and a number `s` |
@@ -211,6 +211,52 @@ first argument and nothing else. cuTile.jl has none of them.
 A part of a tile and a tile in another shape are views, as `view` and
 `reshape` of an `Array` are: what is written into one is written into the tile
 it is of.
+
+## Matrices in low precision
+
+The weights of a product take less time to send in fewer bits. A kernel takes
+a [`QuantizedMatrix`](@ref), whose elements are packed codes or MX blocks (see
+[Operands in lower precision](@ref)), as it takes an array, and loads tiles
+of it with indices and shapes in values:
+
+```julia
+function dense!(y, W, x, tiles)
+    tm, tn, Kp = tiles
+    j = nt.bid(1)
+    for i in 1:nt.num_tiles(W, 1, (tm, Kp))
+        acc = zeros(Float32, tm, tn)
+        for p in 1:nt.num_tiles(W, 2, (tm, Kp))
+            w = nt.load(W, (i, p), (tm, Kp); edge = (:overlap, :pad))
+            acc = muladd(w, nt.load(x, (p, j), (Kp, tn)), acc)
+        end
+        nt.store(y, (i, j), acc; edge = (:overlap, :pad))
+    end
+    return nothing
+end
+
+W = QuantizedMatrix{MX{Float6_E2M3FN}}(weights)
+@npu grid = (cld(size(x, 2), 8),) dense!(y, W, x, nt.Constant((64, 8, 64)))
+```
+
+The same kernel runs with weights of `BFloat16`, or of a microfloat of one
+byte, which is an ordinary `NPUArray`. What `nt.load` gives for a
+`QuantizedMatrix` is a [`nt.QuantizedTile`](@ref): it is packed in the memory
+of a core too, and `muladd` decodes a few columns at a time as it multiplies.
+`BFloat16.(w)` decodes all of it, for a tile that is used several times.
+
+A tile is whole chunks of what is stored: 64 rows, and with `Packed` codes of 6
+bits an even number of columns, or with `MX` blocks a multiple of 16. With
+codes of 4 bits it is any number of columns, and any multiple of 64 rows.
+Another shape is an error that says so. Rows that are not whole tiles are
+stored with the last 64 rows as the last tile if there are more than 64 of them, an even number for packed codes and a
+multiple of 32 for `MX`. Then a load needs `edge = :overlap` along the rows, and
+so does the store of what is computed from it. With `:overlap` in both, the
+kernel is right for every number of rows.
+
+A [`PackedArray`](@ref) or an [`MXArray`](@ref) of an array on the NPU, as
+`MXArray(NPUArray(mx))`, is taken in the same way: its groups of codes go down
+its columns, so that a tile is 1024 rows of `MX` blocks and any number of
+columns.
 
 ## Arrays that do not divide into tiles
 

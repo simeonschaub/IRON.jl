@@ -851,7 +851,7 @@ function check_region_owners(ir::RegionIR.IR)
         k in (k"scf.for", k"scf.while", k"core.if") && return
         what = if k == k"core.loop"
             " (could not lower this loop to scf.for or scf.while; a loop that can exit \
-            early, through a `break`, a `return` or an error inside it, cannot be compiled)"
+            early, through a `break`, a `return` or an error inside it, cannot be compiled)" * throwing_call(ir)
         elseif k == k"core.try"
             " (cannot compile `try` in a kernel)"
         else
