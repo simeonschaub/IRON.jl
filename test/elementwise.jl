@@ -87,6 +87,8 @@ const INTEGER_FUNCTIONS = (
     (x, y) -> -x, (x, y) -> abs(x), (x, y) -> sign(x), (x, y) -> flipsign(y, x), (x, y) -> x ÷ Int32(7), (x, y) -> x ÷ (y + Int32(1)), (x, y) -> x << (y % UInt32),
     (x, y) -> x >> (y % UInt32), (x, y) -> x >>> (y % UInt32), (x, y) -> xor(x << 3, x >> 5),
     (x, y) -> count_ones(x) % Int32 + leading_zeros(y) % Int32 + trailing_zeros(x) % Int32,
+    # The sign of an `Int` in an `Int32`, which LLVM computes as a three-way comparison.
+    (x, y) -> sign(Int(x)) % Int32, (x, y) -> clamp(x, -1, 1) % Int32,
     # Shifts by signed counts, which shift the other way when negative, and the bits of 64-bit integers.
     (x, y) -> x << (y - Int32(8)), (x, y) -> x >> Int(y - Int32(8)),
     (x, y) -> (count_ones(Int(x)) + leading_zeros(x % UInt64) + trailing_zeros(Int(y))) % Int32,
@@ -175,10 +177,11 @@ end
     @test occursin("arith.mulf", ir) && occursin("arith.addf", ir)
 
     @test occursin("arith.shrsi", elementwise(abs, Int32))
-    # Not two comparisons that select one of three numbers, which Peano cannot compile.
-    @test count("arith.cmpi", elementwise(sign, Int32)) == 2 && count("arith.constant", elementwise(sign, Int32)) == 3
-    # Nor for `cmp`, which has no selection.
-    @test !occursin("arith.select", elementwise(x -> cmp(x, Int32(3)) % Int32, Int32))
+    # Base's `sign`, `clamp` and `cmp` of integers compile as they are: two comparisons
+    # that LLVM makes one three-way comparison, which Peano compiles.
+    @test count("arith.cmpi", elementwise(sign, Int32)) == 2
+    @test occursin("arith.cmpi", elementwise(x -> clamp(Int(x), -1, 1) % Int32, Int32))
+    @test occursin("arith.cmpi", elementwise(x -> cmp(x, Int32(3)) % Int32, Int32))
     # A `Bool` is one bit in MLIR and a byte in Julia.
     @test occursin(r"arith\.extui .* : i1 to i8", elementwise(x -> (x < Int32(3)) % Int8, Int32, Int8))
     # A count that is not a literal may be the width or more, which MLIR leaves
