@@ -1290,9 +1290,12 @@ end
 # besides those of the batch.
 function fused_convolution(ir::RegionIR.IR, stage::RegionIR.Op, info::StageInfo, limit::Int)
     N, C = info.size[1][4], info.size[2][4]
-    # The images that a launch computes: whole tiles, and four grid points.
+    # The images that a launch computes: whole tiles, and four grid points. Of
+    # those that compute as many, the most images a grid point that leave one
+    # for each core.
     batch(G) = max(cld(N, G), 4) * G
-    for G in sort!(collect(CONV_IMAGES); by = G -> (batch(G), -G))
+    idle(G) = cld(N, G) < CORE_ROWS * CORE_COLUMNS
+    for G in sort!(collect(CONV_IMAGES); by = G -> (batch(G), idle(G), -G))
         packed = conv_kernel(info, G)
         g = conv_geometry(packed)
         max(G * g.input * sizeof(BFloat16), G * g.output * sizeof(info.out)) <= limit || continue
