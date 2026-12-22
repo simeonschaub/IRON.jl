@@ -190,15 +190,48 @@ const CHECKPOINT_MANIFEST = "manifest.json"
 
 What `aiecc` saved of a build that was cut at the placed and routed design (see
 `aiecc --checkpoint` and `--cut` in `tools/aiecc/README.md` of MLIR-AIE):
-`design`, the placed design as MLIR text, `manifest`, the file `aiecc` wrote to
-resume the build from, kept as it is, and `insts`, the name the build gives its
-instructions. [`aiecc_instructions`](@ref) resumes it with another runtime
-sequence in the design.
+`design`, the placed design as MLIR text without the code of its cores (see
+[`without_cores`](@ref)), `manifest`, the file `aiecc` wrote to resume the build
+from, kept as it is, and `insts`, the name the build gives its instructions.
+[`aiecc_instructions`](@ref) resumes it with another runtime sequence in the
+design. `digest` is the hash of the three: what the instructions of a sequence
+depend on besides the sequence.
 """
 struct Checkpoint
     manifest::String
     design::String
     insts::String
+    digest::Vector{UInt8}
+    function Checkpoint(manifest::String, design::String, insts::String)
+        design = without_cores(design)
+        return new(manifest, design, insts, ObjCache.keyhash(1, manifest, design, insts))
+    end
+end
+
+"""
+    without_cores(design) -> String
+
+`design`, the MLIR text of a placed design, with empty cores and without source
+locations. The instructions of a runtime sequence are made from the tiles, the
+buffers, the locks and the routes of the design. The code of the cores is
+nearly all of its text, and `aiecc` would read it again for every sequence.
+"""
+function without_cores(design::AbstractString)
+    kept, core = SubString{String}[], nothing
+    for line in eachsplit(design, '\n')
+        if core !== nothing
+            # The body of a core ends at the brace that is indented as its op is.
+            startswith(line, core * "}") || continue
+            push!(kept, SubString(core * "  aie.end"))
+            core = nothing
+        end
+        startswith(line, "#loc") && continue
+        push!(kept, replace(line, r" +loc\(#loc\d*\)" => ""))
+        op = match(r"^( *)%[\w$.-]+ = aie\.core\(.*\{$", line)
+        op === nothing || (core = op.captures[1])
+    end
+    core === nothing || error("IRON: a core of the checkpointed design does not end")
+    return join(kept, '\n')
 end
 
 """

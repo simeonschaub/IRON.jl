@@ -451,7 +451,7 @@ function instructions(
     bytes = if cache && toolchain !== nothing
         ObjCache.get!(
             () -> collect(build()), "IRON/instructions", toolchain,
-            c.checkpoint.manifest, c.checkpoint.design, sequence; schema = 2, persistable = true,
+            c.checkpoint.digest, sequence; schema = 3, persistable = true,
         )
     else
         collect(build())

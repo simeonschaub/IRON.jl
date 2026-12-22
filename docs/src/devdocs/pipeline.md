@@ -833,7 +833,10 @@ saves the build as it stands at the placed and routed design
 generates only the runtime sequence ([`generate_sequence`](@ref)), puts it in
 place of the one in the placed design ([`splice_sequence`](@ref)) and resumes
 `aiecc` from the checkpoint ([`aiecc_instructions`](@ref)). No core is
-compiled and nothing is placed again. The instructions are cached on disk too,
+compiled and nothing is placed again. The code of the cores, nearly all of the
+placed design's text, is left out ([`without_cores`](@ref)): the instructions
+do not depend on it, and `aiecc` would read it for every sequence. The
+instructions are cached on disk too,
 and a [`Sequence`](@ref) pairs them with the design they run on.
 
 These two steps need the toolchain and no NPU. The first builds the design if

@@ -130,6 +130,42 @@ end
         @test_throws "does not end" splice_sequence(design[1:(findfirst("} loc(#loc3)", design).start - 1)], sequence)
     end
 
+    @testset "a placed design without its cores" begin
+        design = """
+        #loc1 = loc("aie.mlir":1:1)
+        module {
+          aie.device(npu2) {
+            %buffer = aie.buffer(%tile_0_2) {address = 1024 : i32} : memref<8xi32>  loc(#loc1)
+            %core_0_2 = aie.core(%tile_0_2) {
+              %c0 = arith.constant 0 : index loc(#loc1)
+              scf.if %c {
+                aie.use_lock(%lock, Release, 1) loc(#loc1)
+              } loc(#loc1)
+              aie.end loc(#loc1)
+            } {stack_size = 1024 : i32} loc(#loc1)
+            aie.shim_dma_allocation @in(%t, MM2S, 0) loc(#loc1)
+          } loc(#loc1)
+        } loc(#loc)
+        #loc = loc(unknown)"""
+        kept = """
+        module {
+          aie.device(npu2) {
+            %buffer = aie.buffer(%tile_0_2) {address = 1024 : i32} : memref<8xi32>
+            %core_0_2 = aie.core(%tile_0_2) {
+              aie.end
+            } {stack_size = 1024 : i32}
+            aie.shim_dma_allocation @in(%t, MM2S, 0)
+          }
+        }"""
+        @test IRON.without_cores(design) == kept
+        @test IRON.without_cores(kept) == kept
+        @test_throws "does not end" IRON.without_cores("%core_0_2 = aie.core(%tile_0_2) {\n  aie.end")
+        checkpoint(manifest, design) = IRON.Checkpoint(manifest, design, "insts.bin")
+        @test checkpoint("{}", design).digest == checkpoint("{}", kept).digest
+        @test checkpoint("{}", design).digest != checkpoint("{ }", design).digest
+        @test checkpoint("{}", design).digest != checkpoint("{}", replace(design, "1024" => "2048")).digest
+    end
+
     @testset "sequences that only a design checks" begin
         # A sequence on its own may leave a FIFO of the design unused, which a
         # whole program may not.
