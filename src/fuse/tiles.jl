@@ -1485,8 +1485,9 @@ function tile_plan(run::TileRun, arrays::Vector{NPUArray})
         design = try
             shared === nothing ? built_tile_design(kernels) : compiled_tile_design(shared.kernels)
         catch e
-            # One kernel that is too much code is an error: there is nothing to split.
-            ((e isa ProgramOverflow && length(kernels) > 1) || e isa StackShortfall) || rethrow()
+            # The stages are made again: of kernels that are too much code
+            # together, in launches of fewer, and of one, with other tiles.
+            (e isa ProgramOverflow || e isa StackShortfall) || rethrow()
             @debug "IRON: these tile kernels do not fit a core, so their stages are made again" exception = e
             @lock TILE_KERNELS_LOCK begin
                 push!(e isa ProgramOverflow ? PROGRAM_OVERFLOWS : STACK_SHORTFALLS, sort!(map(kernel_identity, kernels)))
