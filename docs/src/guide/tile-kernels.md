@@ -147,7 +147,7 @@ new tile and leaves the tiles it is given as they are.
 | | |
 |:--|:--|
 | `zeros(T, dims...)`, `ones(T, dims...)`, `fill(x, dims...)` | a new tile of the core's, as in cuTile.jl |
-| `muladd(a, b, c)` | `a * b + c` as a new tile, for `BFloat16` matrices and a `Float32` sum `c`; `b` may be a vector, and `c` is then one. Also for matrices in low precision (see below) |
+| `muladd(a, b, c)` | `a * b + c` as a new tile, for `BFloat16` matrices and a `Float32` sum `c`; `b` may be a vector, and `c` is then one. Also for matrices in low precision (see below), and for `Int8` matrices and an `Int32` sum |
 | `a * b` | the product of a `BFloat16` matrix and a matrix or a vector, as one of `BFloat16` |
 | `f.(a, b, ...)` | a broadcast as a new tile, 16 rows at a time; operands are tiles of the result's shape, of one column, of one row, or numbers. A number takes the element type of the tile it is with, as in cuTile.jl: `t .* 2.0f0` of a tile of `BFloat16` is one of `BFloat16` |
 | `a + b`, `a - b`, `-a`, `a * s`, `s * a`, `a / s`, `map(f, a, b...)` | the broadcast each is, for tiles of one shape and a number `s` |

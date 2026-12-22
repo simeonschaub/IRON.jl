@@ -1013,7 +1013,7 @@ if npu_present()
                 quiet(() -> @npu grid = (16,) TileKernels.struct_layer!(y, layer, x, nt.Constant((64, 4, 64))))
                 @test Array(y) == BFloat16.(relu.(parts .* (Float32.(W) * Float32.(X)) .+ Float32.(B)) .* scale)
             end
-            # Matrices in low precision, of any size.
+            # Matrices in low precision, of any size, and of `Int8`.
             for (M, K, N) in [(128, 64, 32), (160, 128, 40), (97, 80, 40), (40, 100, 64)]
                 small(dims...) = Float32.(rand(-2:2, dims...))
                 X, y = small(K, N), NPUArray{Float32}(undef, M, N)
@@ -1024,6 +1024,11 @@ if npu_present()
                     W = make(small(M, K))
                     quiet(() -> @npu grid = (cld(N, 4),) TileKernels.any_product!(y, W, NPUArray(BFloat16.(X)), Float32, nt.Constant((64, 4, 32))))
                     @test Array(y) == Float32.(Array(W)) * X
+                end
+                W, X, y = rand(Int8, M, K), rand(Int8, K, N), NPUArray{Int32}(undef, M, N)
+                for tiles in ((64, 8, 40), (32, 16, 72))
+                    quiet(() -> @npu grid = (cld(N, tiles[2]),) TileKernels.any_product!(y, NPUArray(W), NPUArray(X), Int32, nt.Constant(tiles)))
+                    @test Array(y) == Int32.(W) * Int32.(X)
                 end
             end
             message = kernel_error(() -> @npu grid = (16,) TileKernels.first_of!(y, ntuple(_ -> NPUArray(X), 15), nt.Constant((64, 4))))

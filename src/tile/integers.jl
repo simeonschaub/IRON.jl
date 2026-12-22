@@ -1,0 +1,151 @@
+# Products of tiles of `Int8`, for kernels that are written with `nt.load` and
+# `muladd`. The file is part of the module `NPUTile`.
+#
+# The vector unit multiplies blocks of 8x8 `Int8` and adds the product to a
+# block of `Int32` in one instruction. A block is 64 numbers one column after
+# another, and the tiles of a kernel are plain matrices, so a core puts them in
+# blocks first: 8 vectors with 64 rows of 8 columns are 8 blocks after three
+# rounds of shuffles. That takes less time than the tiles take to arrive.
+
+# The words of 8 bytes of 8 vectors as the rows of a matrix of 8x8, transposed.
+@inline function transposed_words(v::NTuple{8, Vec{64, Int8}})
+    return zipped_words(zipped_words(zipped_words(v)))
+end
+@inline zipped_words(v::NTuple{8, Vec{64, Int8}}) = (
+    vzip(v[1], v[5], Val(1)), vzip(v[1], v[5], Val(2)),
+    vzip(v[2], v[6], Val(1)), vzip(v[2], v[6], Val(2)),
+    vzip(v[3], v[7], Val(1)), vzip(v[3], v[7], Val(2)),
+    vzip(v[4], v[8], Val(1)), vzip(v[4], v[8], Val(2)),
+)
+
+"""
+    blocked!(out, tile, first, Val(C)) -> out
+
+Columns `first + 1` to `first + C` of `tile`, a matrix of `Int8`, in blocks of
+8x8: the blocks of a column of blocks one after another, and then the next. A
+column of a matrix whose rows are not whole vectors starts within one, at a
+place that repeats every 8 columns.
+"""
+@generated function blocked!(out::Tile{Int8, Tuple{L}}, tile::Tile{Int8, Tuple{M, N}}, first::Int, ::Val{C}) where {L, M, N, C}
+    (M % 8 == 0 && C % 8 == 0 && L == M * C) || return :(kernel_problem($INT8_PROBLEM))
+    # The vectors of the 64 rows from `row` (from 0) on, of which the matrix has `held`.
+    function rows(row, held)
+        columns = map(0:7) do c
+            q, r = divrem(c * M + row, 64)
+            a = :(vload(Vec{64, Int8}, flat, base + $(64 * q + 1)))
+            r == 0 && return a
+            b = r + held > 64 ? :(vload(Vec{64, Int8}, flat, base + $(64 * (q + 1) + 1))) : a
+            return :(vwindow($a, $b, $r))
+        end
+        stores = [:(vstore!(blocks[$(b + 1)], out, to + $(8 * (row + 8 * b) + 1))) for b in 0:(held ÷ 8 - 1)]
+        return quote
+            blocks = transposed_words(($(columns...),))
+            $(stores...)
+        end
+    end
+    # The last rows are the last 64 of the matrix, some of them twice.
+    starts = M < 64 ? [0] : unique([0:64:(M - 64); M - 64])
+    return quote
+        Base.@_inline_meta
+        flat = tile_view(Tile{Int8, Tuple{$(M * N)}}, tile, 0)
+        for g in 0:$(C ÷ 8 - 1)
+            base, to = $M * (first + 8 * g), $(8 * M) * g
+            $((rows(row, min(M, 64)) for row in starts)...)
+        end
+        return out
+    end
+end
+
+const INT8_PROBLEM = "a product of tiles of `Int8` is one of `M x K` and `K x N` that is added to `M x N` of `Int32`, \
+    with `M` a multiple of 16, and `K` and `N` multiples of 8"
+
+# The columns of the first factor that are put in blocks at a time.
+const BLOCKED_COLUMNS = 64
+
+"""
+    mac_held!(c, a, b, column) -> c
+
+`c[:, column+1:column+N] += a * b` for tiles of `Int8`, plain matrices of
+`M x K` and `K x N`, and one of `Int32` of `M` rows that is held in blocks (see
+[`in_blocks!`](@ref)). The second factor is put in blocks whole, and the first
+$BLOCKED_COLUMNS columns at a time.
+"""
+@inline function mac_held!(c::Tile{Int32}, a::Tile{Int8, Tuple{M, K}}, b::Tile{Int8, Tuple{K, N}}, column::Int) where {M, K, N}
+    (M % 16 == 0 && K % 8 == 0 && N % 8 == 0) || kernel_problem(INT8_PROBLEM)
+    C = min(K, BLOCKED_COLUMNS)
+    bs = blocked!(Tile{Int8}(undef, K * N), b, 0, Val(N))
+    as, cs = Tile{Int8}(undef, M * C), tile_view(Tile{Int32, Tuple{M * N}}, c, column * M)
+    for p in 1:(K ÷ C)
+        mac_blocked!(cs, blocked!(as, a, (p - 1) * C, Val(C)), bs, K ÷ 8, (p - 1) * (C ÷ 8), Val((M ÷ 8, N ÷ 8, C ÷ 8)))
+    end
+    rest = K % C
+    if rest != 0
+        part = blocked!(tile_view(Tile{Int8, Tuple{M * rest}}, as, 0), a, K - rest, Val(rest))
+        mac_blocked!(cs, part, bs, K ÷ 8, (K - rest) ÷ 8, Val((M ÷ 8, N ÷ 8, rest ÷ 8)))
+    end
+    return c
+end
+
+# The product of `a`, `KB` columns of `MB` blocks, and the blocks of `b` after
+# the first `first` of each of its `NB` columns of `strips`, added to the
+# blocks `c`. The sums of four blocks are computed at once, as the unit has a
+# sum some cycles after it was given the factors.
+@generated function mac_blocked!(c::Tile{Int32}, a::Tile{Int8}, b::Tile{Int8}, strips::Int, first::Int, ::Val{Blocks}) where {Blocks}
+    MB, NB, KB = Blocks
+    blocks = map(Iterators.partition(0:(MB - 1), 4)) do us
+        accs = [Symbol(:acc, u) for u in us]
+        quote
+            $((:($acc = vload(Mat{8, 8, Int32}, c, base + $(64 * u + 1))) for (acc, u) in zip(accs, us))...)
+            for k in 0:$(KB - 1)
+                bv = vload(Mat{8, 8, Int8}, b, 64 * (strips * g + first + k) + 1)
+                $((:($acc = vmatmul(vload(Mat{8, 8, Int8}, a, $(64 * MB) * k + $(64 * u + 1)), bv, $acc)) for (acc, u) in zip(accs, us))...)
+            end
+            $((:(vstore!($acc, c, base + $(64 * u + 1))) for (acc, u) in zip(accs, us))...)
+        end
+    end
+    return quote
+        Base.@_inline_meta
+        for g in 0:$(NB - 1)
+            base = $(64 * MB) * g
+            $(blocks...)
+        end
+        return nothing
+    end
+end
+
+"""
+    in_blocks!(c) -> c
+    in_columns!(c) -> c
+
+Put a matrix of `Int32` in blocks, or back: with `in_blocks!`, every 8 columns
+are blocks of 8x8 one below the other, as [`mac_held!`](@ref) adds products to
+them, and with `in_columns!` they are plain columns again. This takes about as
+long as the products of many columns of weights, so a kernel that adds up
+several products does it once. A matrix of zeros is the same either way.
+"""
+@inline in_blocks!(c::Tile{Int32, Tuple{M, N}}) where {M, N} = reordered!(c, Val(true))
+@inline in_columns!(c::Tile{Int32, Tuple{M, N}}) where {M, N} = reordered!(c, Val(false))
+@inline function reordered!(c::Tile{Int32, Tuple{M, N}}, ::Val{Blocks}) where {M, N, Blocks}
+    held, flat = Tile{Int32}(undef, M * 8), tile_view(Tile{Int32, Tuple{M * N}}, c, 0)
+    for g in 0:(N ÷ 8 - 1)
+        base = 8 * M * g
+        for v in 0:(M ÷ 2 - 1)
+            vstore!(vload(Vec{16, Int32}, flat, base + 16 * v + 1), held, 16 * v + 1)
+        end
+        for u in 0:(M ÷ 8 - 1), j in 0:7
+            block, column = 64 * u + 8 * j, 8 * u + M * j
+            from, to = Blocks ? (column, block) : (block, column)
+            vmove!(vload(Vec{8, Int32}, held, from + 1), flat, base + to + 1)
+        end
+    end
+    return c
+end
+
+@inline mac_blocks!(c::Tile{Int32}, a::Tile{Int8}, b::Tile{Int8}) = in_columns!(mac_held!(in_blocks!(c), a, b, 0))
+
+# muladd(a, b, c) and a * b of matrices of `Int8`, in `Int32`, as `muladd` of
+# tiles of `BFloat16` is in `Float32`. The sums wrap on overflow.
+@inline Base.muladd(a::MatrixTile{Int8, M, K}, b::MatrixTile{Int8, K, N}, c::MatrixTile{Int32, M, N}) where {M, K, N} =
+    mac_blocks!(tile_copy(c), a, b)
+@inline Base.:*(a::MatrixTile{Int8, M, K}, b::MatrixTile{Int8, K, N}) where {M, K, N} =
+    in_columns!(mac_held!(zeros(Int32, M, N), a, b, 0))

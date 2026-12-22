@@ -173,6 +173,13 @@ take the window.
 """
 @intrinsic vwindow(a::Vec{N, T}, b::Vec{N, T}, r::Int)::Vec{N, T} where {N, T}
 
+# vzip(a, b, Val(half)) -> Vec
+#
+# The pieces of 8 bytes of two vectors of 64 bytes in turn, one of `a` and one
+# of `b`: of what that gives, the first (`half = 1`) or the second (`half = 2`)
+# 64 bytes, as one shuffle instruction.
+@intrinsic vzip(a::Vec{N, T}, b::Vec{N, T}, ::Val{Half})::Vec{N, T} where {N, T, Half}
+
 # `&`, `|`, `xor`, `<<` and `>>` on integer vectors. The vector unit has them for
 # some lane widths and counts only; see `INTEGER_VECTORS`.
 for op in (:vand, :vor, :vxor, :vshl, :vshr)

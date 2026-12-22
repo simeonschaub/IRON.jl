@@ -443,8 +443,8 @@ designs of `src/linalg` and `src/nn`, which some sizes are still faster on.
   ([`fused_bands_groups!`](@ref)).
 - The templates are the same for operands in low precision, which they have as
   [`nt.QuantizedTileArray`](@ref)s: `x` is decoded when it is loaded and the
-  weights as they are multiplied. [`typed_forms`](@ref) has the tile sizes of
-  these.
+  weights as they are multiplied. They are the same for `Int8` too, whose sums
+  are `Int32`. [`typed_forms`](@ref) has the tile sizes of these.
 - A sum of products, `W1 * x1 .+ W2 * x2`, is one kernel over tiles of
   columns that adds the terms to one tile of sums
   ([`fused_sum_columns!`](@ref)), each in parts where a core does not hold

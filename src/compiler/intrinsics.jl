@@ -558,14 +558,25 @@ shuffle_transpose_mode(::Type{Mat{8, 8, Int8}}) = "t8_8x8"
 shuffle_transpose_mode(::Type{M}) where {M <: Mat} =
     error("IRON: the vector unit has no transpose for $M; only Mat{8, 8, Int8} is supported")
 
-function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vtranspose), ops)
-    mode = shuffle_transpose_mode(value_type(kc, ops[1]))
+emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vtranspose), ops) =
+    emit_shuffle!(kc, block, mlir_type(kc.ctx, T), IR.Value[lookup!(kc, block, ops[1])], shuffle_transpose_mode(value_type(kc, ops[1])))
+
+function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vzip), ops)
+    lanes(T) * sizeof(eltype(T)) == 64 || error("IRON: `vzip` takes vectors of 64 bytes, not $T")
+    # The mode is one of elements of 64 bits.
+    words = mlir_type(kc.ctx, Vec{8, Int64})
+    as(type, v) = push_result!(block, vector.bitcast(v; result = type, location = loc(kc.ctx)))
+    vectors = IR.Value[as(words, lookup!(kc, block, v)) for v in ops[1:2]]
+    mode = ops[3] === Val(1) ? "t64_2x8_lo" : "t64_2x8_hi"
+    return as(mlir_type(kc.ctx, T), emit_shuffle!(kc, block, words, vectors, mode))
+end
+
+function emit_shuffle!(kc::KernelContext, block::IR.Block, type::IR.Type, operands::Vector{IR.Value}, mode::String)
     return push_result!(
         block,
         create_op(
             "aievec.shuffle", loc(kc.ctx);
-            operands = IR.Value[lookup!(kc, block, ops[1])],
-            results = IR.Type[mlir_type(kc.ctx, T)],
+            operands, results = IR.Type[type],
             attributes = [
                 IR.NamedAttribute("mode", parse(IR.Attribute, "#aievec<mode[$mode]>"; context = kc.ctx)),
             ],

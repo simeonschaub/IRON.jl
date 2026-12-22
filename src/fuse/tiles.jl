@@ -228,7 +228,7 @@ end
     holds_rows(W) ? staged(acc, O, (i - 1) * tm, held) : staged(acc, O, 0, map(a -> band_tile(a, i, Val(tm)), held))
 
 # The type that a core adds up the products of the weights `W` in.
-@inline sums_type(W) = Float32
+@inline sums_type(W) = eltype(W) === Int8 ? Int32 : Float32
 
 # The `edge` of the tiles of the inner dimension of a product, the columns of
 # the weights and the rows of `x`: they are added up, so the last ones are
@@ -249,8 +249,9 @@ end
     return out
 end
 
-# The sums `acc` as the matrix they are.
+# The sums `acc` as the matrix they are: those of `Int8` are held in blocks.
 @inline as_columns(acc::Tile) = acc
+@inline as_columns(acc::Tile{Int32}) = in_columns!(acc)
 
 # The function of the stage of the tile `acc` of sums, as a tile of `O`.
 @inline function staged(acc::Tile{S, Tuple{tm, tn}}, ::Type{O}, offset::Int, held::Tuple) where {S, tm, tn, O}
@@ -321,8 +322,15 @@ For a kernel with several of them that would not fit a core otherwise.
     return part_muladd_code(M, true)
 end
 
+# Of `Int8`, for parts that do not overlap. The sums are held in blocks from the
+# first part on, which starts with zeros, and `staged` puts them in columns.
+@inline function part_muladd(w::Tile{Int8, Tuple{M, K}}, xs::Tile{Int8, Tuple{K, N}}, sums::Tile{Int32}, column::Int, ::Val{K}) where {M, K, N}
+    return mac_held!(sums, w, xs, column)
+end
+
 # `w * xs` added to `sums`, all of them.
 @inline added(w, xs::Tile, sums::Tile) = muladd(w, xs, sums)
+@inline added(w::Tile{Int8, Tuple{M, K}}, xs::Tile{Int8}, sums::Tile{Int32}) where {M, K} = part_muladd(w, xs, sums, 0, Val(K))
 
 # With weights in low precision, which are decoded as they are multiplied.
 @inline part_muladd_compact(w::Union{QuantizedTile, Tile}, xs::Tile, sums::Tile, column::Int, ::Val{U}) where {U} =
@@ -1143,7 +1151,6 @@ function fused_stages(ir::RegionIR.IR, stage::RegionIR.Op, limit::Int = typemax(
     info.producer === :conv && return fused_convolution(ir, stage, info, limit)
     info.producer === :matmul || return nothing
     TA, TB = info.operands
-    TA === Int8 && return nothing
     values = stage_values(ir, stage)
     type(v) = RegionIR.type(ir, v)
     all(v -> type(v) <: Arr{<:Any, 2}, (values.a, values.b, values.dest)) || return nothing
