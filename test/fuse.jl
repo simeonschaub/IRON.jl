@@ -407,6 +407,8 @@ end
         plan = IRON.plan_launch(stage.kernel; sizes, stage.grid, stage.integers)
         design = IRON.kernels_design([stage.kernel])
         @test design.rows && !Base.ScopedValues.with(() -> IRON.kernels_design([stage.kernel]).rows, IRON.TILE_ROWS => false)
+        # A launch over rows takes up most columns of the array.
+        @test IRON.rows_pay([stage.grid]) && !IRON.rows_pay([(4, 2)]) && !IRON.rows_pay([(4, 8), (40,)])
         launch = IRON.StageLaunch(1, plan, Dict(a => b for (b, a) in enumerate(stage.kernel.arrays)), Dict(a => 0 for a in stage.kernel.arrays))
         lengths = fill(IRON.header_layout(design, 1).length, IRON.TILE_BUFFERS)
         lengths[1:4] .= map(prod, sizes)

@@ -133,6 +133,13 @@ const TILE_ROWS = Base.ScopedValues.ScopedValue(true)
 over_rows(kernels) = TILE_ROWS[] && all(row_kernel, kernels) &&
     any(k -> any(a -> access_slot(a) == SHARED_STREAM, k.accesses), kernels)
 
+# Whether a design over rows pays for launches of `grids`: each takes up more
+# than half the columns of the array. A row's tiles reach the cores of all
+# columns, and with fewer what the objects of the rows take is more than they
+# save: on NPU2 (Strix), products of `BFloat16` over 1 and 2 columns took up to
+# a fifth longer over rows, and those of `Int8` over 5 columns a fifth less.
+rows_pay(grids) = all(grid -> length(grid) == 2 && 2 * grid[2] > CORE_COLUMNS, grids)
+
 # The host buffers of a tile design: the arrays of a launch, and the last one,
 # which holds the headers and what pads a tile to an object.
 const TILE_BUFFERS = HOST_BUFFERS

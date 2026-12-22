@@ -296,14 +296,17 @@ memory tile of one of the last four columns (`row_column`), which have the
 fewest rounds, broadcasts them to the 8 cores of a row instead. The host sends
 the tiles of a round once on each row's stream, repeated for as many rounds as
 the column with the most has, or where that does not fit the shim tiles' buffer
-descriptors, a round at a time with those of the columns, in the order of the
-kernel (`rows_by_round!`): a column takes its row's tiles only as fast as
-every other column does, so the sequence waits for a transfer only once all
-that the kernel takes before it ends is started. The header of a stage, which
+descriptors, a round at a time with those of the columns (`rows_by_round!`):
+a column takes its row's tiles only as fast as every other column does, so a
+round that does not fit either is started in the order of the kernel, and the
+sequence waits for a transfer only once all that the kernel takes before it
+ends is started. The header of a stage, which
 is the same for the cores of a row, goes on that stream too, and each column
 gets its rounds as one object on its shared stream (`COLUMN_WORDS`). A core
 of a column with fewer rounds takes and drops what its row is sent for the
-rest. `IRON.TILE_ROWS` switches this off, for measuring.
+rest. `@fuse` makes a design over rows only for launches that take up more
+than half the columns (`rows_pay`), as the objects of the rows take longer
+than they save over fewer. `IRON.TILE_ROWS` switches this off, for measuring.
 
 `launch_program` builds the runtime sequence of a launch stage by stage. For
 each column and stream, `stream_parts` turns the access tree into parts of a
