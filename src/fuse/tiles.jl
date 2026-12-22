@@ -1001,6 +1001,13 @@ const TRANSFER_TIME = 7.0e-6
 const LAUNCH_TIME = 3.0e-5
 const INT8_PRODUCT_TIME = 2.0e-6
 
+# For an array that the host copies to one of whole tiles before a launch, or
+# from one after it (see `run_launch`), as 7 stages of `Int8` took on NPU2
+# (Strix): the seconds of the copy besides its bytes, and the bytes it copies
+# in a second.
+const PAD_TIME = 2.0e-6
+const PAD_BYTE_RATE = 1.0e10
+
 # The rows of weights whose sums a core of `Int8` adds at once: 4 blocks of 8
 # (see `mac_blocked!`). With fewer it waits for the sums in between.
 const INT8_SUM_ROWS = 32
@@ -1060,7 +1067,8 @@ of them is chosen, as one over bands with groups of columns
 ([`fused_bands_groups!`](@ref)). A core takes `INT8_PRODUCT_TIME` for every
 product of tiles, one for each part of the weights and tile of rows or group
 of columns, and with tiles of fewer than `INT8_SUM_ROWS` rows it adds as many
-fewer in a second.
+fewer in a second. The host takes `PAD_TIME` and `PAD_BYTE_RATE` for each
+array that it copies to one of whole tiles (see [`padded_bytes`](@ref)).
 """
 function int8_time(form::DenseForm, M::Int, K::Int, N::Int, rounds::Int)
     parts = dense_parts(form, K)
@@ -1082,7 +1090,34 @@ function int8_time(form::DenseForm, M::Int, K::Int, N::Int, rounds::Int)
     sent = rounds * (weights + x_streams(form, M, N) * K * columns)
     computed = rounds * rows * K * columns * INT8_SUM_ROWS / min(form.tm, INT8_SUM_ROWS)
     moved = max(sent / COLUMN_BYTE_RATE, computed / INT8_RATE + products * INT8_PRODUCT_TIME)
-    return moved + descriptors * PART_TIME + transfers * TRANSFER_TIME + LAUNCH_TIME
+    padded = padded_bytes(form, M, K, N)
+    copied = length(padded) * PAD_TIME + sum(padded; init = 0) / PAD_BYTE_RATE
+    return moved + descriptors * PART_TIME + transfers * TRANSFER_TIME + LAUNCH_TIME + copied
+end
+
+"""
+    padded_bytes(form, M, K, N) -> Vector{Int}
+
+The bytes of the arrays of whole tiles that the host copies the weights, `x`
+and the sums of a product of `Int8` as `form` to or from, for a launch: the
+weights and `x` where the parts of the weights do not divide `K`, the weights
+and the sums where the tiles of rows reach past `M` or overlap at other than a
+whole 32-bit word, and `x` and the sums where those of columns of the cores of
+a column reach past their columns, or over bands do not divide them.
+"""
+function padded_bytes(form::DenseForm, M::Int, K::Int, N::Int)
+    inner = K % form.Kp != 0
+    rows = M < form.tm || M * sizeof(Int8) % sizeof(UInt32) != 0
+    own = cld(N, CORE_ROWS)
+    columns = own < form.tn || (form.kind === :bands && own % form.tn != 0)
+    Mp = rows ? cld(M, form.tm) * form.tm : M
+    Kp = inner ? cld(K, form.Kp) * form.Kp : K
+    Np = columns ? cld(own, form.tn) * form.tn * CORE_ROWS : N
+    bytes = Int[]
+    (inner || rows) && push!(bytes, Mp * Kp * sizeof(Int8))
+    (inner || columns) && push!(bytes, Kp * Np * sizeof(Int8))
+    (rows || columns) && push!(bytes, Mp * Np * sizeof(Int32))
+    return bytes
 end
 
 # Whether the cores of one design have room for `kernels`: for their tiles,

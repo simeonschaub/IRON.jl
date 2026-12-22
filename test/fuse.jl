@@ -445,6 +445,15 @@ end
     end
     sizes = ((M, N), (M, K), (K, N))
     plan = IRON.plan_launch(stage.kernel; sizes, stage.grid, stage.integers)
+    # The estimate copies the arrays that the launch pads: here the weights and
+    # `x`, whose rows the parts do not divide.
+    padded = [
+        maximum(prod(m.padded) for m in plan.mappings if m.access.arg == a) * sizeof(T)
+            for (a, s, T) in zip(stage.kernel.arrays, sizes, (Int32, Int8, Int8)) if any(m -> m.access.arg == a && m.padded != s, plan.mappings)
+    ]
+    @test sort(padded) == sort(IRON.padded_bytes(IRON.DenseForm(32, 8, 256, :groups, 256), M, K, N)) == [132 * 768, 768 * 300]
+    @test isempty(IRON.padded_bytes(IRON.DenseForm(32, 32, 176, :groups, 176), 132, 704, 300))
+    @test length(IRON.padded_bytes(IRON.DenseForm(32, 80, 88, :groups, 88), 132, 704, 300)) == 2
     design = IRON.kernels_design([stage.kernel])
     launch = IRON.StageLaunch(1, plan, Dict(a => b for (b, a) in enumerate(stage.kernel.arrays)), Dict(a => 0 for a in stage.kernel.arrays))
     lengths = fill(IRON.header_layout(design, 1).length, IRON.TILE_BUFFERS)
