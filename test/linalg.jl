@@ -1321,6 +1321,38 @@ end
     @test all(x -> x.undefined === nothing && all(==(1), Array(x)), (c, before, after))
 end
 
+# An array that nothing refers to but the call it is given to, and that counts
+# when the GC frees it.
+const FREED = Ref(0)
+@noinline function counted_array()
+    a = host_array(Float32, 1024)
+    finalizer(_ -> (FREED[] += 1), a)
+    return a
+end
+collected(_) = (GC.gc(); GC.gc(); FREED[])
+
+@testset "parts of an array on the host" begin
+    # The array is kept while the function has its memory, also where nothing
+    # else is done with it after the call. This passes without the `GC.@preserve`
+    # of `on_host` as well: no collection freed the array there either.
+    FREED[] = 0
+    kept() = @inline IRON.on_host(collected, counted_array(); read = false, write = false)
+    @test kept() == 0
+    a = host_array(Float32, 4, 3)
+    @test IRON.on_host(data -> (data[2, :] .= 5; sum(data)), a) == 15
+    @test Array(a)[2, :] == [5, 5, 5]
+    # The function gets the memory of the array and not a copy, and an `Array`
+    # itself, so that the same code runs on both.
+    @test IRON.on_host(identity, a; write = false) === a.data
+    A = zeros(3)
+    @test IRON.on_host(identity, A) === A
+    a.undefined = "test"
+    @test_throws "no defined contents" IRON.on_host(sum, a)
+    # One that is written whole without being read may have none, and has them after.
+    IRON.on_host(data -> fill!(data, 2), a; read = false)
+    @test a.undefined === nothing && all(==(2), Array(a))
+end
+
 @testset "vector arguments given as matrices of one column" begin
     # A bias may be an `M x 1` matrix; it is gathered like a vector.
     for (T, E, k) in ((BFloat16, BFloat16, 64), (Int8, Int32, 16))

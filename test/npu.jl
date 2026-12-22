@@ -293,6 +293,18 @@ if npu_present()
             @test Array(z) == vcat(x, y) .+ Int32(1)
         end
 
+        @testset "parts of an array on the host" begin
+            compiled = IRON.compile(add_one_words_program(256))
+            x, y = NPUArray(collect(Int32, 1:256)), NPUArray(zeros(Int32, 256))
+            # What the host writes, the NPU reads, with no sync of the launch.
+            IRON.on_host(data -> (data[1:2] .= -10; nothing), x)
+            IRON.run!(compiled, x, y; sync = false)
+            # What the NPU stored, the host reads.
+            @test IRON.on_host(copy, y; write = false) == [-9; -9; 4:257]
+            IRON.on_host(data -> (data[256] = 0; nothing), y)
+            @test Array(y) == [-9; -9; 4:256; 0]
+        end
+
         @testset "a destination of the buffer of an operand" begin
             # The launch reads `q` as it stores, which gave a wrong product.
             rng = Xoshiro(7)

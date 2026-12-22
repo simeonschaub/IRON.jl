@@ -829,6 +829,23 @@ padded, and a layer that reads a padded result runs as a launch of its own:
 784-300-100-10 at batch 1000 takes 5 ms as three launches, against 1.9 ms for
 its `BFloat16` version in one.
 
+### Parts of an array on the host
+
+`Array(a)` and `copyto!` move all of an array. `IRON.on_host` calls a
+function with the host's `Array` of the same memory, to read or write a part of
+it, such as a row that is appended to a cache:
+
+```julia
+IRON.on_host(keys) do data
+    data[t, :] .= key
+end
+```
+
+With `read = false` the host does not fetch what the NPU last stored: that is for a
+function that writes all of the array, which has defined contents after it. With
+`write = false` the NPU is not given the array again. Called with an `Array` it
+calls the function with that, so the same code runs on the CPU.
+
 ### Operands in lower precision
 
 The operands of `*`, `mul!` and of the products under `@fuse` need not be

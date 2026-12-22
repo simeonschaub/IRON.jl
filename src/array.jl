@@ -153,7 +153,7 @@ function Base.Array(a::NPUArray)
     flush!()
     check_defined(a)
     _bo_sync_from_device(a.bo)
-    return copy(a.data)
+    return GC.@preserve a copy(a.data)
 end
 Base.collect(a::NPUArray) = Array(a)
 
@@ -163,7 +163,7 @@ function Base.copyto!(dst::Array, src::NPUArray)
     flush!()
     check_defined(src)
     _bo_sync_from_device(src.bo)
-    copyto!(dst, src.data)
+    GC.@preserve src copyto!(dst, src.data)
     return dst
 end
 Base.copyto!(dst::AbstractArray, src::NPUArray) = copyto!(dst, Array(src))
@@ -176,6 +176,36 @@ function Base.copyto!(dst::NPUArray, src::Array)
     _bo_sync_to_device(dst.bo)
     return dst
 end
+
+"""
+    IRON.on_host(f, a::NPUArray; read = true, write = true)
+
+Call `f(data)` with the host's `Array` of the memory of `a` and return what it
+returns: the way to read or write a part of an array without copying all of it,
+such as a row that is appended to a cache. Products that a [`@fuse`](@ref) expression
+has collected run first. With `read`, the default, `data` has what the NPU last
+stored; with `write`, the default, the NPU is given what `f` leaves in it.
+Without `read`, `data` holds what the host last had of the array, so that is
+for an array that `f` writes whole, or that the NPU does not store into; such an
+array may be one without defined contents, which it has after `f` with `write`.
+`data` is not to be used after `f` returns. For an `Array`, `f` is called with
+the array itself, so that code written for either runs on both.
+"""
+function on_host(f, a::NPUArray; read::Bool = true, write::Bool = true)
+    flush!()
+    read && check_defined(a)
+    # `data` is of the buffer's memory, which `a` frees.
+    return GC.@preserve a begin
+        read && _bo_sync_from_device(a.bo)
+        result = f(a.data)
+        write && _bo_sync_to_device(a.bo)
+        # What `f` wrote without reading is all of the array, as for `fill!`.
+        write && !read && (a.undefined = nothing)
+        result
+    end
+end
+
+on_host(f, a::Array; read::Bool = true, write::Bool = true) = f(a)
 
 function Base.fill!(a::NPUArray{T}, v) where {T}
     flush!()

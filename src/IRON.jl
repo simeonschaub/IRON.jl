@@ -130,6 +130,7 @@ export shift_round_saturate
 export QuantizedMatrix
 
 public compile, run!, instructions, close_design!, CompiledProgram, Sequence
+public on_host
 public inverse_sqrt, logistic
 
 end # module
