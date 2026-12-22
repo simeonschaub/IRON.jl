@@ -998,6 +998,11 @@ const PART_TIME = 1.4e-6
 const TRANSFER_TIME = 1.4e-5
 const LAUNCH_TIME = 1.0e-5
 
+# The columns of a part of the weights that a core takes as long for as it
+# takes to load and store its sums for the part, with `Int8`: as 53 forms of
+# 11 stages over rows took on NPU2 (Strix) (see `int8_time`).
+const INT8_PART_COLUMNS = 128
+
 """
     dense_time(form, M, K, N) -> Float64
 
@@ -1021,15 +1026,22 @@ function dense_time(form::DenseForm, M::Int, K::Int, N::Int, TA = BFloat16, TB =
     bands = form.kind !== :columns
     weights = bands ? form.tm * K : M * K
     form.kind === :groups && (weights *= cld(N, CORE_ROWS * form.tn))
-    # Over bands a core has all the tiles of columns that are its own.
+    # Over bands a core has all the tiles of columns that are its own, which
+    # the cores of a row share (see `row_kernel`).
     columns = bands ? cld(N, CORE_ROWS) : form.tn
-    sent = rounds * (weights * operand_bytes(TA) + CORE_ROWS * K * columns * operand_bytes(TB))
+    sent = rounds * (weights * operand_bytes(TA) + x_streams(form) * K * columns * operand_bytes(TB))
     starts = sum(share -> share.rounds, shares) * ROUND_TIME
     computed = rounds * (bands ? form.tm : M) * K * columns
     TA === Int8 && return int8_time(form, M, K, N, rounds)
     rate = CORE_RATE * min(form.tm, 64) / 64 * min(form.tn, 8) / 8 * form.Kp / (form.Kp + 8)
     return max(sent / STREAM_RATE, computed / rate) + starts
 end
+
+# The streams of a column that carry the columns of `x` of the cores of the
+# column as `form`: those of its 4 cores, or over bands the stream of a row,
+# whose cores the 8 columns share (see `row_kernel`). That is so where the
+# stage is the only one of its design.
+x_streams(form::DenseForm) = form.kind !== :columns && TILE_ROWS[] ? 1 : CORE_ROWS
 
 """
     int8_time(form, M, K, N, rounds) -> Float64
@@ -1042,7 +1054,9 @@ result ([`fused_columns_parts!`](@ref)), one for every 4 parts of the
 weights, the parts that a tile of rows of weights that ends with them is one
 more of. Those take longer than the bytes, which is why a form that has few
 of them is chosen, as one over bands with groups of columns
-([`fused_bands_groups!`](@ref)).
+([`fused_bands_groups!`](@ref)). A core loads and stores its sums for every
+part of the weights, which takes as long as `INT8_PART_COLUMNS` columns of
+the part.
 """
 function int8_time(form::DenseForm, M::Int, K::Int, N::Int, rounds::Int)
     parts = dense_parts(form, K)
@@ -1059,8 +1073,8 @@ function int8_time(form::DenseForm, M::Int, K::Int, N::Int, rounds::Int)
         descriptors = form.kind === :groups ? 1 + 2 * rounds * groups + rounds : 2 + 2 * groups
         transfers = 3
     end
-    sent = rounds * (weights + CORE_ROWS * K * columns)
-    computed = rounds * rows * K * columns
+    sent = rounds * (weights + x_streams(form) * K * columns)
+    computed = rounds * rows * K * columns * (form.Kp + INT8_PART_COLUMNS) / form.Kp
     moved = max(sent / COLUMN_BYTE_RATE, computed / INT8_RATE)
     return moved + descriptors * PART_TIME + transfers * TRANSFER_TIME + LAUNCH_TIME
 end
