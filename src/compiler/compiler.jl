@@ -706,6 +706,7 @@ function emit_op!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
     k = RegionIR.kind(kc.ir, op)
     # The code of a tile kernel leaves out what the host computes for it.
     tile_skipped(kc, op) && return nothing
+    emit_tile_conversions!(kc, block, op)
     if k == k"scf.for"
         emit_for!(kc, block, op)
     elseif k == k"scf.while"

@@ -37,8 +37,9 @@ when it is loaded.
 | `nputile.carry` | `tile`, `into` | | what a loop keeps of `tile` for its next iteration: the memory of `into`, the tile the iteration started with, with the elements of `tile` |
 
 `array` is an argument of the kernel, a [`nt.TileArray`](@ref). The code of a
-core is compiled from these operations and a plan of where each tile is (see
-`lower.jl`); the IR itself is not changed for it.
+core is compiled from these operations and a plan of where each tile is, and
+of the layout each is in (see `lower.jl` and `layouts.jl`); the IR itself is
+not changed for it.
 
 One kind is of a program rather than of a kernel: a stage of a launch, which
 is a call of a tile kernel.

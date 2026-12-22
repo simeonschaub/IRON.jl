@@ -59,8 +59,8 @@ from, and tile sizes may follow the extents of the grid. The verifier takes
 that form; nothing makes or resolves it yet.
 
 A product of tiles, `muladd(a, b, c)` and `a * b`, is `nputile.mac` into a
-copy of `c` (the intrinsic `tile_mac` into `tile_copy(c)`): one operation,
-whose code the lowering chooses (`mac_code!`). `zeros`,
+copy of `c` (the intrinsic `tile_mac` into `tile_copy(c)`): one operation of
+any element types, whose code the lowering chooses (`mac_code!`). `zeros`,
 `ones` and `fill` are `nputile.tile` with the element to fill it with, so that
 the plan knows a tile of zeros. `a` is the codes of a tile in low precision,
 and the attribute `coded` says of what (`QuantizedTile`, or a tile of
@@ -176,9 +176,12 @@ of an object, and the host pads it.
   it is the object of the output FIFO (it is stored once, in the region it is
   made in, with no other store in between) or a buffer of the core.
 
-- for every `nputile.mac`, the tiles its code works in (`work`): those that
-  `mac_work` names, in use while it runs only, so that they share memory
-  with the tiles that are not.
+- for every `nputile.mac`, and every conversion of a layout (below), the
+  tiles its code works in (`work`): those that `mac_work` and `layout_work`
+  name, in use while it runs only, so that they share memory with the tiles
+  that are not;
+- the layout of every tile, and the conversions that keep it right
+  (`conversions`, see below).
 
 This is the bufferization of the tile language: tiles are values in what a
 kernel says, and buffers in what a core runs. It is done here because this is
@@ -214,9 +217,48 @@ product need not be whole tiles. A function with arguments that are arrays has
 padded rows in the templates over columns, whose cores hold the arguments
 whole: the last tile of rows would start within a vector of them.
 
+### The layouts of tiles
+
+A tile is in columns, as a matrix of Julia is, or in blocks of 8x8: every 8
+columns are blocks of 8 rows one below the other, each block one column after
+another. The vector unit multiplies blocks of `Int8` and adds the product to
+a block of `Int32` in one instruction, so the sums of products of `Int8` are
+in blocks. Everything else reads columns. The layout is a property of the
+memory of a tile, of its class in the plan, and `tile_layouts` (`layouts.jl`)
+walks the code in order with the layout of every class:
+
+- a load and a new tile are in columns, a tile of zeros in either: zeros are
+  the same in both, and take the layout of their first use;
+- `nputile.mac` of `Int8` needs its sums in blocks and leaves them so; its
+  factors, and every other use of a tile, need columns. A copy, a broadcast's
+  result and a carry are in the layout of what they hold, and a view (a call
+  of `tile_view`) is in that of its tile, which it is a part of;
+- a use that needs the other layout than its tile is in has a conversion
+  before it (`in_blocks!`, `in_columns!`), of all of the tile's memory, in
+  place;
+- a loop starts with every tile in the layout its body leaves it in: the
+  conversion is made once, before the loop, not in every iteration. A body
+  that still leaves a tile otherwise, as one that reads its sums in columns
+  and adds products to them, converts it at its end too;
+- where the arms of a branch leave a tile in different layouts, the arm that
+  leaves it in blocks puts it in columns at its end.
+
+So the sums of a product of the parts of the weights stay in blocks from the
+first part to the last, and are put in columns once, for the function of the
+stage; a sum that is stored and also added to a bias is put in columns once,
+before the first. A part of sums in blocks is whole blocks: columns from a
+multiple of 8, a multiple of 8 of them, which is what the templates take.
+
+`check_layouts` walks the code again with the conversions and checks that
+every use sees the layout it needs, that a loop's body leaves its tiles as
+it starts with them and that the arms of a branch agree; `core_plan` runs it
+on every kernel, so that a missing conversion is an error rather than wrong
+numbers.
+
 The code of a product (`mac_code!`) is chosen by the types: `mul!`'s for
-`BFloat16`, or that of the rows of a part (`mac_part!`); and decoding columns
-of a tile in low precision as they are multiplied (`mac_decoded!`).
+`BFloat16`, or that of the rows of a part (`mac_part!`); decoding columns of
+a tile in low precision as they are multiplied (`mac_decoded!`); and blocks
+of `Int8` (`mac_held!`), which puts the factors in blocks on the core.
 Products of `BFloat16` of more than 64 rows are compiled as less code where a
 design does not fit the program memory of a core otherwise: `built_tile_design`
 builds it again with `core_plan(...; compact = true)`.

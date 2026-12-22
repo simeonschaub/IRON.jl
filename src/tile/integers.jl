@@ -122,13 +122,20 @@ end
 Put a matrix of `Int32` in blocks, or back: with `in_blocks!`, every 8 columns
 are blocks of 8x8 one below the other, as [`mac_held!`](@ref) adds products to
 them, and with `in_columns!` they are plain columns again, through the tile
-`held` of 8 columns. This takes about as long as the
+`held` of 8 columns (see `layout_work`). This takes about as long as the
 products of many columns of weights, so a kernel that adds up several
 products does it once. A matrix of zeros is the same either way.
 """
 @inline in_blocks!(c::Tile{Int32, Tuple{M, N}}, held::Tile{Int32}) where {M, N} = reordered!(c, held, Val(true))
 @inline in_columns!(c::Tile{Int32, Tuple{M, N}}, held::Tile{Int32}) where {M, N} = reordered!(c, held, Val(false))
 
+"""
+    layout_work(T) -> Tuple
+
+The types of the tiles that `in_blocks!` and `in_columns!` work in for a tile
+of type `T`: one of 8 columns of it, which the elements are moved through.
+"""
+layout_work(::Type{<:Tile{Int32, Tuple{M, N}}}) where {M, N} = (Tile{Int32, Tuple{M * 8}},)
 @inline function reordered!(c::Tile{Int32, Tuple{M, N}}, held::Tile{Int32}, ::Val{Blocks}) where {M, N, Blocks}
     flat = tile_view(Tile{Int32, Tuple{M * N}}, c, 0)
     for g in 0:(N ÷ 8 - 1)
@@ -147,7 +154,7 @@ end
 
 # muladd(a, b, c) and a * b of matrices of `Int8`, in `Int32`, as `muladd` of
 # tiles of `BFloat16` is in `Float32`. The sums wrap on overflow. They are
-# `nputile.mac`.
+# `nputile.mac`, whose sums a core holds in blocks (see `tile_layouts`).
 @inline function Base.muladd(a::MatrixTile{Int8, M, K}, b::MatrixTile{Int8, K, N}, c::MatrixTile{Int32, M, N}) where {M, K, N}
     (M % 16 == 0 && K % 8 == 0 && N % 8 == 0) || kernel_problem(INT8_PROBLEM)
     return tile_mac(a, b, tile_copy(c), Val(nothing))
@@ -155,11 +162,9 @@ end
 @inline Base.:*(a::MatrixTile{Int8, M, K}, b::MatrixTile{Int8, K, N}) where {M, K, N} =
     muladd(a, b, filled_tile(Tile{Int32, Tuple{M, N}}, Int32(0)))
 
-# The code of `nputile.mac` of `Int8`: the sums are put in blocks for the
-# product, and back.
+# The code of `nputile.mac` of `Int8`: the sums `c` are in blocks.
 @inline mac_code!(
-    c::MatrixTile{Int32, M, N}, a::MatrixTile{Int8, M, K}, b::MatrixTile{Int8, K, N}, bs::Tile, as::Tile, held::Tile,
-    ::Val{nothing}, ::Val{K}, ::Val,
-) where {M, K, N} = in_columns!(mac_held!(in_blocks!(c, held), a, b, bs, as), held)
+    c::MatrixTile{Int32, M, N}, a::MatrixTile{Int8, M, K}, b::MatrixTile{Int8, K, N}, bs::Tile, as::Tile, ::Val{nothing}, ::Val{K}, ::Val,
+) where {M, K, N} = mac_held!(c, a, b, bs, as)
 mac_work(::Type{<:Tile{Int32, Tuple{M, N}}}, ::Type{<:Tile{Int8, Tuple{M, K}}}, ::Type{<:Tile{Int8}}, ::Val{nothing}, ::Val{K}) where {M, N, K} =
-    (Tile{Int8, Tuple{K * N}}, Tile{Int8, Tuple{M * min(K, BLOCKED_COLUMNS)}}, Tile{Int32, Tuple{M * 8}})
+    (Tile{Int8, Tuple{K * N}}, Tile{Int8, Tuple{M * min(K, BLOCKED_COLUMNS)}})

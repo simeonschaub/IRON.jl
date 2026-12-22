@@ -42,6 +42,69 @@ module TileKernels
         return nothing
     end
 
+    # Products of `Int8`, whose sums a core holds in blocks of 8x8, and what
+    # else uses them: `how`, a constant, says what.
+    function int8_uses!(y, s, W, x, b, how, tiles)
+        tm, tn, K = tiles
+        j = nt.bid(1)
+        xs = nt.load(x, (1, j), (K, tn))
+        for i in 1:nt.num_tiles(W, 1, (tm, K))
+            w = nt.load(W, (i, 1), (tm, K))
+            acc = int8_use(Val(how), w, xs, zeros(Int32, tm, tn), j)
+            if how === :stored_and_biased
+                # A sum stored and also added to: put in columns once.
+                nt.store(s, (i, j), acc)
+                nt.store(y, (i, j), acc .+ nt.load(b, i, (tm,)))
+            else
+                nt.store(y, (i, j), acc)
+            end
+        end
+        return nothing
+    end
+    @inline int8_use(::Val, w, xs, acc, j) = muladd(w, xs, acc)
+    # In a loop, which carries the sums in blocks.
+    @inline function int8_use(::Val{:loop}, w, xs, acc, j)
+        for _ in 1:3
+            acc = muladd(w, xs, acc)
+        end
+        return acc
+    end
+    # Products in one arm of a branch, and a broadcast in the other.
+    @inline function int8_use(::Val{:branch}, w, xs, acc, j)
+        if j & 1 == 1
+            acc = muladd(w, xs, acc)
+        else
+            acc = acc .+ Int32(1)
+        end
+        return acc
+    end
+    # The sums of products in the loop, read by a broadcast in it.
+    @inline function int8_use(::Val{:read_in_loop}, w, xs, acc, j)
+        for _ in 1:2
+            acc = muladd(w, xs, acc) .+ Int32(1)
+        end
+        return acc
+    end
+    # The functions of tiles, on sums in blocks.
+    @inline int8_use(::Val{:broadcast}, w, xs, acc, j) = muladd(w, xs, acc) .* Int32(2)
+    @inline function int8_use(::Val{:indexed}, w, xs, acc, j)
+        sums = muladd(w, xs, acc)
+        sums[2, 3] = sums[1, 1]
+        return sums
+    end
+    @inline int8_use(::Val{:copied}, w, xs, acc, j) = copyto!(zeros(Int32, size(acc)...), muladd(w, xs, acc))
+    @inline function int8_use(::Val{:reshaped}, w, xs, acc, j)
+        tm, tn = size(acc)
+        return reshape(reshape(muladd(w, xs, acc), tm * tn) .+ Int32(1), tm, tn)
+    end
+    @inline function int8_use(::Val{:part}, w, xs, acc, j)
+        # A product into the columns of a part of the sums, which are whole
+        # blocks, and a part read.
+        tm, tn = size(acc)
+        muladd(w, nt.subtile(xs, (1, 1), (size(xs, 1), 8)), nt.subtile(acc, (1, 9), (tm, 8)))
+        return acc .+ nt.subtile(acc, (1, 1), (tm, tn))
+    end
+
     # A part of a tile that is not contiguous, stored.
     function part_stored!(y, x, tiles)
         tm, tn, K = tiles
@@ -798,6 +861,49 @@ end
         @test occursin("the second factor of `muladd` only", message)
     end
 
+    @testset "the layouts of tiles" begin
+        plan(f, T) = (kernel = IRON.tile_kernel(f, T); IRON.core_plan(kernel, IRON.design_streams([kernel])))
+        I8, I32 = nt.TileArray{Int8, 2}, nt.TileArray{Int32, 2}
+        C = typeof(nt.Constant((32, 16, 64)))
+        uses(how) = plan(TileKernels.int8_uses!, Tuple{I32, I32, I8, I8, nt.TileArray{Int32, 1}, typeof(nt.Constant(how)), C})
+        ir(p) = p.kernel.ir
+        kind(p, op) = IRON.RegionIR.kind(ir(p), op)
+        converted(p) = [(op, to) for (op, list) in p.conversions for (_, to) in list]
+        # The sums are in blocks from the product on, which starts with
+        # zeros, and put in columns once, for the store.
+        for how in (:plain, :loop, :broadcast, :indexed, :copied, :reshaped, :stored_and_biased)
+            p = uses(how)
+            @test converted(p) == [(only(op for (op, _) in converted(p)), :columns)]
+            @test !any(((op, _),) -> kind(p, op) == IRON.k"nputile.mac", converted(p))
+        end
+        # In a loop that carries them, the sums stay in blocks: they are put
+        # in columns after it.
+        loop = uses(:loop)
+        @test !any(((op, _),) -> IRON.is_loop(ir(loop), op), converted(loop))
+        # A loop that reads them in columns in every iteration puts them in
+        # blocks for its product, and in columns for the broadcast after it.
+        read = uses(:read_in_loop)
+        @test sort(last.(converted(read))) == [:blocks, :columns]
+        # The arm with the product puts its sums in columns at its end, as
+        # the other leaves them.
+        branch = uses(:branch)
+        @test [(IRON.RegionIR.isterminator(kind(branch, op)), to) for (op, to) in converted(branch)] == [(true, :columns)]
+        # The code of conversions works in a tile of 8 columns.
+        @test Tile{Int32, Tuple{32 * 8}} in uses(:plain).scratch
+        # A product into a part of the sums that is whole blocks.
+        part = uses(:part)
+        @test !isempty(converted(part))
+        # Of `BFloat16`, nothing is in blocks.
+        B2 = nt.TileArray{BFloat16, 2}
+        @test isempty(plan(TileKernels.dense_columns!, Tuple{B2, B2, B2, nt.TileArray{BFloat16, 1}, typeof(TileKernels.relu_bias), C}).conversions)
+        # The verifier finds a use that does not see the layout it needs.
+        p = uses(:plain)
+        classes = IRON.TileClasses(ir(p))
+        class(v) = IRON.class_of!(classes, v)
+        @test_throws IRON.KernelError IRON.check_layouts(ir(p), class, p.skipped, p.aliases, Dict{IRON.RegionIR.Op, Vector{Pair{IRON.RegionIR.Value, Symbol}}}())
+        @test IRON.check_layouts(ir(p), class, p.skipped, p.aliases, p.conversions) === nothing
+    end
+
     @testset "numbers of a broadcast, and what has no dot" begin
         plan(f, T) = (kernel = IRON.tile_kernel(f, T); IRON.core_plan(kernel, IRON.design_streams([kernel])))
         C = typeof(nt.Constant((64, 16)))
@@ -1090,6 +1196,31 @@ if npu_present()
                 y = NPUArray{Float32}(undef, M, N)
                 quiet(() -> @npu grid = (2,) TileKernels.part_products!(y, NPUArray(W), NPUArray(X), nt.Constant(48), nt.Constant((32, 16, 64))))
                 @test Array(y) == Float32.(W[:, 1:48]) * Float32.(X[1:48, :])
+            end
+            # Sums of `Int8` in blocks, and every use of them.
+            let (M, K, N) = (64, 64, 32)
+                W, X, b = rand(Int8(-3):Int8(3), M, K), rand(Int8(-3):Int8(3), K, N), rand(Int32(-9):Int32(9), M)
+                S = Int32.(W) * Int32.(X)
+                y, s = NPUArray{Int32}(undef, M, N), NPUArray{Int32}(undef, M, N)
+                odd(j) = isodd(cld(j, 16))
+                indexed = copy(S)
+                for i in 1:32:M, j in 1:16:N
+                    indexed[i + 1, j + 2] = S[i, j]
+                end
+                part = zeros(Int32, M, N)
+                for j in 1:16:N
+                    part[:, (j + 8):(j + 15)] = 2 .* (Int32.(W) * Int32.(X[:, j:(j + 7)]))
+                end
+                wanted = Dict(
+                    :plain => S, :loop => 3 .* S, :broadcast => 2 .* S, :indexed => indexed, :copied => S, :reshaped => S .+ 1,
+                    :branch => [odd(j) ? S[i, j] : Int32(1) for i in 1:M, j in 1:N], :read_in_loop => 2 .* S .+ 2, :part => part,
+                    :stored_and_biased => S .+ b,
+                )
+                for (how, values) in wanted
+                    quiet(() -> @npu grid = (2,) TileKernels.int8_uses!(y, s, NPUArray(W), NPUArray(X), NPUArray(b), nt.Constant(how), nt.Constant((32, 16, 64))))
+                    @test Array(y) == values
+                    how === :stored_and_biased && @test Array(s) == S
+                end
             end
             message = kernel_error(() -> @npu grid = (16,) TileKernels.first_of!(y, ntuple(_ -> NPUArray(X), 15), nt.Constant((64, 4))))
             @test occursin("this launch has 16 arrays", message)

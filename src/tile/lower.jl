@@ -166,8 +166,10 @@ operation uses its operand afterwards. `moved` has the results of broadcasts
 (`nputile.move`) that are the memory of an operand, with whether the elements
 are copied there, and `aliases` the new tiles that are computed in that
 memory, so that nothing is copied. `readers` says of a result that is copied
-which operation uses that memory after the new tile is made. `work` says
-which of `scratch` the code of a product (`nputile.mac`) works in. With
+which operation uses that memory after the new tile is made. `conversions`
+says before which operations which tiles are put in another layout (see
+`tile_layouts`), and `work` which of `scratch` the code of a product
+(`nputile.mac`), or of a conversion before an operation, works in. With
 `compact`, products are less code and slower (see `mac_part!`).
 """
 struct CorePlan
@@ -187,7 +189,8 @@ struct CorePlan
     moved::Dict{RegionIR.Op, Pair{RegionIR.Value, Bool}}
     aliases::Dict{RegionIR.Op, RegionIR.Value}
     readers::Dict{RegionIR.Op, RegionIR.Op}
-    work::Dict{RegionIR.Op, Vector{Int}}
+    conversions::Dict{RegionIR.Op, Vector{Pair{RegionIR.Value, Symbol}}}
+    work::Dict{Any, Vector{Int}}
     compact::Bool
 end
 
@@ -755,8 +758,10 @@ function core_plan(kernel::TileKernel, streams::CoreStreams; compact::Bool = fal
         object = streams.chunks[OUT_STREAM] * sizeof(streams.eltypes[OUT_STREAM])
         stores[s] = StorePlan(cld(tile_bytes(access_of[s]), object), s in bound)
     end
-    # The tiles that the code of products works in, in use while it runs.
-    work = Dict{RegionIR.Op, Vector{Int}}()
+    # The tiles that the code of products and of conversions works in, in
+    # use while it runs.
+    conversions = tile_layouts(ir, class, skipped, aliases)
+    work = Dict{Any, Vector{Int}}()
     worked_at = Dict{Int, RegionIR.Op}()
     function work!(key, op, types)
         work[key] = Int[]
@@ -772,6 +777,9 @@ function core_plan(kernel::TileKernel, streams::CoreStreams; compact::Bool = fal
         operand_type(name) = RegionIR.type(ir, RegionIR.operand(ir, op, name))
         work!(op, op, mac_work(operand_type(:c), operand_type(:a), operand_type(:b), Val(RegionIR.attributes(ir, op).coded), Val(mac_rows(ir, op))))
     end
+    for (op, list) in conversions, (tile, _) in list
+        work!((op, tile), op, layout_work(RegionIR.type(ir, tile)))
+    end
     # Where each tile of its own is made, which is what is in use of its memory.
     made_at = Dict{Int, RegionIR.Op}()
     for (op, l) in loads
@@ -786,9 +794,10 @@ function core_plan(kernel::TileKernel, streams::CoreStreams; compact::Bool = fal
             for n in eachindex(scratch)
     ]
     buffer, buffers = shared_buffers(scratch, spans)
+    check_layouts(ir, class, skipped, aliases, conversions)
     plan = CorePlan(
         core_plan_key(kernel, streams, compact), kernel, streams, fields, skipped, loads, tiles, stores, releases, scratch,
-        buffer, buffers, kept, moved, aliases, readers, work, compact,
+        buffer, buffers, kept, moved, aliases, readers, conversions, work, compact,
     )
     @lock CORE_PLANS_LOCK CORE_PLANS[plan.key] = plan
     return plan
