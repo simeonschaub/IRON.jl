@@ -986,22 +986,24 @@ end
 # array take to start: as launches of dense stages were measured.
 const STREAM_RATE = 2.0e9
 const CORE_RATE = 2.0e10
-const INT8_RATE = 4.0e11
+const INT8_RATE = 1.0e11
 const ROUND_TIME = 2.5e-6
 
-# For `Int8` (see `int8_time`), as 23 forms of 7 stages took on NPU2 (Strix):
+# For `Int8` (see `int8_time`), as 93 forms of 13 stages took on NPU2 (Strix):
 # the bytes a column of the array is sent in a second, the seconds that the
 # host takes for each part of a transfer of a column (a buffer descriptor) and
-# for each transfer, and those of a launch.
+# for each transfer, and those of a launch, and those that a core takes for
+# each product of tiles besides its sums: to load and store them, and to put
+# its factors in blocks.
 const COLUMN_BYTE_RATE = 3.4e9
-const PART_TIME = 1.4e-6
-const TRANSFER_TIME = 1.4e-5
-const LAUNCH_TIME = 1.0e-5
+const PART_TIME = 3.5e-7
+const TRANSFER_TIME = 7.0e-6
+const LAUNCH_TIME = 3.0e-5
+const INT8_PRODUCT_TIME = 2.0e-6
 
-# The columns of a part of the weights that a core takes as long for as it
-# takes to load and store its sums for the part, with `Int8`: as 53 forms of
-# 11 stages over rows took on NPU2 (Strix) (see `int8_time`).
-const INT8_PART_COLUMNS = 128
+# The rows of weights whose sums a core of `Int8` adds at once: 4 blocks of 8
+# (see `mac_blocked!`). With fewer it waits for the sums in between.
+const INT8_SUM_ROWS = 32
 
 """
     dense_time(form, M, K, N) -> Float64
@@ -1015,8 +1017,7 @@ over bands of the weights ([`fused_bands!`](@ref)) one band and all of `x`.
 A core adds the products of 64 rows and one column of `x` at a time, so with
 tiles of fewer rows it adds as many fewer, with tiles of fewer than 8 columns
 it waits for its accumulators, and it loads and stores them for every part of
-the weights, which takes it about as long as 8 columns of a part, or with
-`Int8`, whose sums are put in blocks for that, as 128. The weights
+the weights, which takes it about as long as 8 columns of a part. The weights
 are of `TA` and `x` is of `TB`, which say what an element takes on a stream.
 For `Int8` the estimate is [`int8_time`](@ref).
 """
@@ -1056,9 +1057,10 @@ result ([`fused_columns_parts!`](@ref)), one for every 4 parts of the
 weights, the parts that a tile of rows of weights that ends with them is one
 more of. Those take longer than the bytes, which is why a form that has few
 of them is chosen, as one over bands with groups of columns
-([`fused_bands_groups!`](@ref)). A core loads and stores its sums for every
-part of the weights, which takes as long as `INT8_PART_COLUMNS` columns of
-the part.
+([`fused_bands_groups!`](@ref)). A core takes `INT8_PRODUCT_TIME` for every
+product of tiles, one for each part of the weights and tile of rows or group
+of columns, and with tiles of fewer than `INT8_SUM_ROWS` rows it adds as many
+fewer in a second.
 """
 function int8_time(form::DenseForm, M::Int, K::Int, N::Int, rounds::Int)
     parts = dense_parts(form, K)
@@ -1068,16 +1070,18 @@ function int8_time(form::DenseForm, M::Int, K::Int, N::Int, rounds::Int)
         held = parts == 1 ? 1 : parts * (M % form.tm == 0 ? 1 : 2)
         descriptors = rounds * (held + 3)
         transfers = rounds * ((held <= 8 ? 1 : cld(held, 4)) + 2)
+        products = rounds * parts * cld(M, form.tm)
     else
         groups = cld(cld(N, CORE_ROWS), form.tn)
         weights = (form.kind === :groups ? groups : 1) * form.tm * K
         columns, rows = groups * form.tn, form.tm
         descriptors = form.kind === :groups ? 1 + 2 * rounds * groups + rounds : 2 + 2 * groups
         transfers = 3
+        products = rounds * parts * groups
     end
     sent = rounds * (weights + x_streams(form, M, N) * K * columns)
-    computed = rounds * rows * K * columns * (form.Kp + INT8_PART_COLUMNS) / form.Kp
-    moved = max(sent / COLUMN_BYTE_RATE, computed / INT8_RATE)
+    computed = rounds * rows * K * columns * INT8_SUM_ROWS / min(form.tm, INT8_SUM_ROWS)
+    moved = max(sent / COLUMN_BYTE_RATE, computed / INT8_RATE + products * INT8_PRODUCT_TIME)
     return moved + descriptors * PART_TIME + transfers * TRANSFER_TIME + LAUNCH_TIME
 end
 
