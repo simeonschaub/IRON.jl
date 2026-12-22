@@ -158,14 +158,18 @@ that it is decoded to.
 """
     mac_decoded!(c, a, b, Val(U)) -> c
 
+    mac_decoded!(c, a, b, columns, Val(U)) -> c
+
 Add the product of the first `U` columns of `a`, a tile in low precision, and
 as many rows of `b` to `c`. The columns are decoded $DECODED_COLUMNS at a time,
-into a tile of that many, and then multiplied: a column is decoded once,
-however many columns `b` has.
+into a tile of that many, `columns`, and then multiplied: a column is decoded
+once, however many columns `b` has.
 """
-@inline function mac_decoded!(c::Tile{Float32, Tuple{M, N}}, a, b::Tile{BFloat16, Tuple{K, N}}, ::Val{U}) where {M, N, K, U}
-    C = min(U, DECODED_COLUMNS)
-    columns = Tile{BFloat16}(undef, M, C)
+@inline mac_decoded!(c::Tile{Float32, Tuple{M, N}}, a, b::Tile{BFloat16, Tuple{K, N}}, u::Val{U}) where {M, N, K, U} =
+    mac_decoded!(c, a, b, Tile{BFloat16}(undef, M, min(U, DECODED_COLUMNS)), u)
+@inline function mac_decoded!(
+        c::Tile{Float32, Tuple{M, N}}, a, b::Tile{BFloat16, Tuple{K, N}}, columns::Tile{BFloat16, Tuple{M, C}}, ::Val{U},
+    ) where {M, N, K, C, U}
     for p in 1:(U ÷ C)
         mac_rows!(c, decode_columns!(columns, a, (p - 1) * C), b, (p - 1) * C, Val(C))
     end
@@ -207,11 +211,15 @@ end
 @inline is_coded(::QuantizedTile) = true
 @inline is_coded(::Tile{T}) where {T} = sizeof(T) == 1
 @inline is_factor(t) = is_coded(t) || eltype(t) === BFloat16
+# The codes of a factor, and what they are the codes of (see `tile_mac`).
+@inline codes_of(a::QuantizedTile{T, Shape}) where {T, Shape} = a.codes, Val(QuantizedTile{T, Shape})
+@inline codes_of(a::Tile) = a, Val(Tile)
 @inline function coded_muladd(a, b, c::Tile{Float32, Tuple{M, N}}) where {M, N}
     (is_factor(a) && is_factor(b)) || kernel_problem(MULADD_PROBLEM)
     size(a) == (M, size(b, 1)) || kernel_problem(MULADD_PROBLEM)
     is_coded(a) || return muladd(a, decoded(b), c)
-    return mac_decoded!(tile_copy(c), a, decoded(b), Val(size(a, 2)))
+    codes, coded = codes_of(a)
+    return tile_mac(codes, decoded(b), tile_copy(c), coded)
 end
 const MatrixTile{T, M, N} = Tile{T, Tuple{M, N}}
 @inline Base.muladd(a::QuantizedTile, b::Union{MatrixTile{<:AbstractFloat}, QuantizedTile}, c::MatrixTile{Float32}) = coded_muladd(a, b, c)
@@ -222,4 +230,31 @@ const MatrixTile{T, M, N} = Tile{T, Tuple{M, N}}
 
 @inline Base.:*(a::QuantizedTile, b::Union{MatrixTile{<:AbstractFloat}, QuantizedTile}) = coded_product(a, b)
 @inline Base.:*(a::MatrixTile{<:AbstractFloat}, b::QuantizedTile) = coded_product(a, b)
-@inline coded_product(a, b) = BFloat16.(muladd(a, b, zeros(Float32, size(a, 1), size(b, 2))))
+@inline coded_product(a, b) = BFloat16.(muladd(a, b, filled_tile(Tile{Float32, Tuple{size(a, 1), size(b, 2)}}, 0.0f0)))
+
+# The code of `nputile.mac` for a factor in low precision: its codes `a` as
+# the tile they are of, `coded`, which is decoded into `columns`.
+@inline mac_code!(
+    c::Tile{Float32, Tuple{M, N}}, a::Tile, b::Tile{BFloat16, Tuple{K, N}}, columns::Tile, ::Val{Coded}, ::Val{U}, ::Val,
+) where {M, N, K, Coded, U} = mac_decoded!(c, coded_tile(a, Val(Coded)), b, columns, Val(U))
+mac_work(::Type{<:Tile{Float32, Tuple{M, N}}}, A::Type, B::Type, ::Val{Coded}, ::Val{U}) where {M, N, Coded, U} =
+    (Tile{BFloat16, Tuple{M, min(U, DECODED_COLUMNS)}},)
+mac_work(::Type{<:Tile{Float32, Tuple{M}}}, A::Type, B::Type, coded::Val{Coded}, u::Val) where {M, Coded} =
+    mac_work(Tile{Float32, Tuple{M, 1}}, A, B, coded, u)
+mac_work(::Type{<:Tile{Float32, Tuple{M, N}}}, A::Type, B::Type, ::Val{nothing}, ::Val) where {M, N} = ()
+mac_work(::Type{<:Tile{Float32, Tuple{M}}}, A::Type, B::Type, ::Val{nothing}, ::Val) where {M} = ()
+@inline coded_tile(a::Tile, ::Val{Tile}) = a
+@inline coded_tile(a::Tile, ::Val{Q}) where {Q <: QuantizedTile} = Q(a)
+
+@inline Base.view(t::QuantizedTile, I::Vararg{Union{Colon, AbstractUnitRange{<:Integer}}, 2}) =
+    subtile(t, map(view_first, I), map(view_length, I, size(t)))
+
+# The first columns of a tile in low precision, `nt.subtile(q, (1, 1), (M,
+# U))`: those of its codes, where they are whole chunks.
+@inline function subtile(q::QuantizedTile{T, Shape, Tile{T, Tuple{P, Q}}}, origin::NTuple{2, Integer}, shape::NTuple{2, Integer}) where {T, Shape, P, Q}
+    per = Shape[2] ÷ Q
+    (shape[1] == Shape[1] && first(origin) == 1 && (last(origin) - 1) % per == 0 && last(shape) % per == 0) ||
+        kernel_problem("a part of a tile in low precision is whole columns of whole chunks of it, $per columns a chunk")
+    codes = subtile(q.codes, (1, (last(origin) - 1) ÷ per + 1), (P, last(shape) ÷ per))
+    return QuantizedTile{T, (Shape[1], Int(last(shape)))}(codes)
+end

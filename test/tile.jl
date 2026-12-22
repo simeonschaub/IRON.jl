@@ -42,6 +42,28 @@ module TileKernels
         return nothing
     end
 
+    # A part of a tile that is not contiguous, stored.
+    function part_stored!(y, x, tiles)
+        tm, tn, K = tiles
+        nt.store(y, (1, 1), nt.subtile(nt.load(x, (1, 1), (tm, tn)), (1, 1), (16, tn)))
+        return nothing
+    end
+
+    # The first `U` columns of the weights times as many rows of `x`, into
+    # the columns of a part of the sums, with views. `U` is a constant.
+    function part_products!(y, W, x, U, tiles)
+        tm, tn, K = tiles
+        j = nt.bid(1)
+        xs = nt.load(x, (1, j), (K, tn))
+        for i in 1:nt.num_tiles(W, 1, (tm, K))
+            w = nt.load(W, (i, 1), (tm, K))
+            sums = zeros(Float32, tm, 2 * tn)
+            muladd(view(w, :, 1:U), view(xs, 1:U, :), nt.subtile(sums, (1, tn + 1), (tm, tn)))
+            nt.store(y, (i, j), nt.subtile(sums, (1, tn + 1), (tm, tn)))
+        end
+        return nothing
+    end
+
     # A product with the weights in tiles along both dimensions, of any element types.
     function any_product!(y, W, x, ::Type{S}, tiles) where {S}
         tm, tn, Kp = tiles
@@ -745,6 +767,37 @@ end
         @test isempty(parts.kept) && length(parts.aliases) == 1 && !any(last, values(parts.moved))
     end
 
+    @testset "products of parts of tiles" begin
+        plan(f, T) = (kernel = IRON.tile_kernel(f, T); IRON.core_plan(kernel, IRON.design_streams([kernel])))
+        B2 = nt.TileArray{BFloat16, 2}
+        C = typeof(nt.Constant((32, 16, 64)))
+        ir(p) = p.kernel.ir
+        kind(p, op) = IRON.RegionIR.kind(ir(p), op)
+        # Views: the first `U` columns of the weights and rows of `x` are read
+        # where they are, and the product is added to a part of the sums in
+        # place.
+        part = plan(TileKernels.part_products!, Tuple{B2, B2, B2, typeof(nt.Constant(48)), C})
+        @test count(T -> eltype(T) === Float32, part.scratch) == 1
+        found = String[]
+        IRON.RegionIR.walk(ir(part)) do op
+            kind(part, op) == IRON.k"nputile.view" && push!(found, "view")
+            kind(part, op) == IRON.k"nputile.mac" && push!(found, "mac")
+        end
+        @test found == ["view", "mac"]
+        # A design whose code does not fit a core is built again with
+        # products of `BFloat16` of more than 64 rows as less code.
+        dense(tm) = IRON.tile_kernel(
+            TileKernels.dense_columns!, Tuple{B2, B2, B2, nt.TileArray{BFloat16, 1}, typeof(TileKernels.relu_bias), typeof(nt.Constant((tm, 16, 64)))},
+        )
+        big = dense(128)
+        @test IRON.compacts(big) && !IRON.compacts(dense(64))
+        streams = IRON.design_streams([big])
+        @test IRON.core_plan(big, streams; compact = true).key != IRON.core_plan(big, streams).key
+        # A view that is not contiguous is an operand of a product only.
+        message = kernel_error(() -> plan(TileKernels.part_stored!, Tuple{B2, B2, C}))
+        @test occursin("the second factor of `muladd` only", message)
+    end
+
     @testset "numbers of a broadcast, and what has no dot" begin
         plan(f, T) = (kernel = IRON.tile_kernel(f, T); IRON.core_plan(kernel, IRON.design_streams([kernel])))
         C = typeof(nt.Constant((64, 16)))
@@ -837,7 +890,7 @@ end
         second_kernel = IRON.cached_tile_kernel(TileKernels.redefined!, T)
         @test second_kernel.id != first_kernel.id
         @test IRON.kernel_identity(second_kernel) != IRON.kernel_identity(first_kernel)
-        @test IRON.core_plan_key(second_kernel, streams) != IRON.core_plan_key(first_kernel, streams)
+        @test IRON.core_plan_key(second_kernel, streams, false) != IRON.core_plan_key(first_kernel, streams, false)
     end
 
     @testset "the arguments of a launch" begin
@@ -1030,6 +1083,13 @@ if npu_present()
                     quiet(() -> @npu grid = (cld(N, tiles[2]),) TileKernels.any_product!(y, NPUArray(W), NPUArray(X), Int32, nt.Constant(tiles)))
                     @test Array(y) == Int32.(W) * Int32.(X)
                 end
+            end
+            # The first columns of the weights and rows of `x`, as views.
+            let (M, K, N) = (64, 64, 32)
+                W, X = BFloat16.(rand(-2:2, M, K)), BFloat16.(rand(-2:2, K, N))
+                y = NPUArray{Float32}(undef, M, N)
+                quiet(() -> @npu grid = (2,) TileKernels.part_products!(y, NPUArray(W), NPUArray(X), nt.Constant(48), nt.Constant((32, 16, 64))))
+                @test Array(y) == Float32.(W[:, 1:48]) * Float32.(X[1:48, :])
             end
             message = kernel_error(() -> @npu grid = (16,) TileKernels.first_of!(y, ntuple(_ -> NPUArray(X), 15), nt.Constant((64, 4))))
             @test occursin("this launch has 16 arrays", message)

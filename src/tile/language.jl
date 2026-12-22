@@ -86,6 +86,34 @@ end
 @intrinsic new_tile(::Type{R})::R where {R <: Tile}
 
 """
+    filled_tile(R, x) -> R
+
+A tile of the core's own of type `R` with every element `x`: what `zeros`,
+`ones` and `fill` make.
+"""
+@intrinsic filled_tile(::Type{R}, x)::R where {R <: Tile}
+
+"""
+    tile_mac(a, b, c, Val(coded)) -> c
+
+`c` with `a * b` added to it, in the memory of `c`: what `muladd` of tiles is,
+with `c` a copy that the core makes only where the kernel uses what it was
+copied from afterwards (see `tile_copy`). `a` is the codes of a tile in low
+precision of the type `coded`, a `QuantizedTile`, or else `coded` is
+`nothing`. `b` may be a part of a tile that is not contiguous (`tile_part`).
+"""
+@intrinsic tile_mac(a::Tile, b::Tile, c::R, ::Val{Coded})::R where {R <: Tile, Coded}
+
+"""
+    tile_part(R, tile, origin...) -> R
+
+The part of `tile` of the shape of `R` from the indices `origin` on, which is
+not contiguous in its memory: a view that is only an operand of a product
+(`tile_mac`), which reads it where it is.
+"""
+@intrinsic tile_part(::Type{R}, tile::Tile, origin::Int...)::R where {R <: Tile}
+
+"""
     tile_copy(tile) -> Tile
 
 A tile of the core's own with the elements of `tile`: what a function without
@@ -346,11 +374,11 @@ end
 # are in the method table of IRON's interpreter, so on the host the functions
 # make arrays as ever.
 Base.Experimental.@overlay IRONMethodTable @inline Base.zeros(::Type{T}, dims::NTuple{N, Int}) where {T, N} =
-    fill!(Tile{T}(undef, dims...), zero(T))
+    filled_tile(Tile{T, Tuple{dims...}}, zero(T))
 Base.Experimental.@overlay IRONMethodTable @inline Base.ones(::Type{T}, dims::NTuple{N, Int}) where {T, N} =
-    fill!(Tile{T}(undef, dims...), one(T))
+    filled_tile(Tile{T, Tuple{dims...}}, one(T))
 Base.Experimental.@overlay IRONMethodTable @inline Base.fill(x, dims::NTuple{N, Int}) where {N} =
-    fill!(Tile{typeof(x)}(undef, dims...), x)
+    filled_tile(Tile{typeof(x), Tuple{dims...}}, x)
 
 # copyto!(dest::Tile, src::Tile) -> dest
 #
@@ -384,27 +412,45 @@ end
     nt.subtile(tile, origin, shape) -> Tile
 
 The elements of `tile` from `origin` (a tuple of indices from 1) on as a tile of
-the constant `shape`, without a copy: whole leading dimensions of `tile`, so that
-the part is contiguous, as columns of a matrix are. `origin` may be computed at
-run time. The part is a view, as `view` gives one of an array: what is written
-into it is written into `tile`. Writing into a tile in place is allowed for now
-and discouraged: a future version may restrict it.
+the constant `shape`, without a copy. `origin` may be computed at run time. The
+part is a view, as `view` gives one of an array: what is written into it is
+written into `tile`. Writing into a tile in place is allowed for now and
+discouraged: a future version may restrict it.
+
+A part that is whole leading dimensions of `tile`, as columns of a matrix are,
+is contiguous, and is a tile as any other. Another part, as the first rows of a
+matrix, is an operand of `muladd` only, which reads it where it is.
 
     nt.subtile(w, (1, k), (64, 16))      # columns k:k+15 of a tile of 64 rows
+    nt.subtile(xs, (1, 1), (16, 8))      # the first 16 rows of a tile of 8 columns
 """
 @inline function subtile(t::Tile{T, D}, origin::NTuple{N, Integer}, shape::NTuple{N, Integer}) where {T, D, N}
     dims = size(t)
     length(dims) == N || throw(KernelError("`nt.subtile` of a tile of $(length(dims)) dimensions takes as many indices, not $N"))
-    # All of the tile, which the search below does not fold to a constant.
-    map(Int, shape) == dims && return tile_view(Tile{T, D}, t, element_offset(origin, dims, 1))
-    partial = findlast(d -> shape[d] != dims[d], 1:N)
-    whole = partial === nothing ? N : partial - 1
-    all(d -> shape[d] == dims[d], 1:whole) || throw(KernelError("`nt.subtile` takes whole leading dimensions of a tile"))
-    all(d -> shape[d] == 1, (whole + 2):N) || throw(
-        KernelError("a part of $(shape) of a tile of $(dims) is not contiguous: `nt.subtile` takes whole leading dimensions")
-    )
-    return tile_view(Tile{T, Tuple{map(Int, shape)...}}, t, element_offset(origin, dims, 1))
+    part = map(Int, shape)
+    # All of the tile, of its own type.
+    part == dims && return tile_view(Tile{T, D}, t, element_offset(origin, dims, 1))
+    contiguous(part, dims) || return tile_part(Tile{T, Tuple{part...}}, t, map(Int, origin)...)
+    return tile_view(Tile{T, Tuple{part...}}, t, element_offset(origin, dims, 1))
 end
+
+# Whether a part of `shape` of a tile of `dims` is contiguous: whole leading
+# dimensions, a part of the next and one of each after it.
+@inline contiguous(::Tuple{}, ::Tuple{}) = true
+@inline contiguous(shape::Tuple, dims::Tuple) =
+    first(shape) == first(dims) ? contiguous(Base.tail(shape), Base.tail(dims)) : all(==(1), Base.tail(shape))
+
+# view(tile, ranges...) -> Tile
+#
+# `nt.subtile` with an index range or `:` for every dimension, of sizes that
+# are constants: `view(w, :, 1:U)` is the first `U` columns of `w`, and
+# `view(xs, 1:U, :)` its first `U` rows.
+@inline Base.view(t::Tile, I::Vararg{Union{Colon, AbstractUnitRange{<:Integer}}, N}) where {N} =
+    subtile(t, map(view_first, I), map(view_length, I, size(t)))
+@inline view_first(::Colon) = 1
+@inline view_first(r::AbstractUnitRange) = Int(first(r))
+@inline view_length(::Colon, n::Int) = n
+@inline view_length(r::AbstractUnitRange, ::Int) = Int(length(r))
 
 # The element, from 0, that the indices `origin` name in a tile of `dims`
 # whose first dimension steps by `stride` elements.
@@ -459,18 +505,99 @@ const MUL_PROBLEM = "`mul!(c, a, b)` sets a tile to the product of two, and `mul
 # muladd(a::Tile, b::Tile, c::Tile) -> Tile
 #
 # `a * b + c` for tiles that are matrices, as a new tile: `c` is not changed.
-# The types are those of `mul!`. A core computes the sum in the memory of `c`
-# where the kernel does not use `c` afterwards, as in `acc = muladd(a, b, acc)`.
+# The types are those of `mul!`. It is the operation `nputile.mac`, and a core
+# computes the sum in the memory of `c` where the kernel does not use `c`
+# afterwards, as in `acc = muladd(a, b, acc)`. Into a part of a tile,
+# `muladd(a, b, nt.subtile(sums, ...))`, it adds the product to that part of
+# `sums`, in place. `b` may be the first rows of a tile, `nt.subtile(xs, (1,
+# 1), (U, N))`, which is not contiguous: such a part is an operand of `muladd`
+# only.
 @inline Base.muladd(
     a::Tile{BFloat16, Tuple{M, K}}, b::Tile{BFloat16, Tuple{K, N}}, c::Tile{Float32, Tuple{M, N}},
-) where {M, K, N} = mul!(tile_copy(c), a, b, true, true)
+) where {M, K, N} = tile_mac(a, b, tile_copy(c), Val(nothing))
 @inline Base.muladd(
     a::Tile{BFloat16, Tuple{M, K}}, x::Tile{BFloat16, Tuple{K}}, c::Tile{Float32, Tuple{M}},
-) where {M, K} = mul!(tile_copy(c), a, x, true, true)
+) where {M, K} = tile_mac(a, x, tile_copy(c), Val(nothing))
 @inline Base.muladd(a::Tile, b::Tile, c::Tile) = kernel_problem(MULADD_PROBLEM)
 const MULADD_PROBLEM = "`muladd` of tiles takes matrices of `BFloat16`, `M x K` and `K x N`, and adds their product to one of \
     `Float32`, `M x N`, with `M` a multiple of 16. The second may be a vector of `K`, and the sum is then one of `M`. \
     Either may be in low precision: microfloats, or a tile of a `QuantizedMatrix`"
+
+"""
+    mac_code!(c, a, b, work..., Val(coded), Val(U), Val(compact)) -> c
+
+The code of `nputile.mac` (see `tile_mac`): `c += a * b[1:U, :]` in the
+memory of `c`, for the first `U` rows of `b`, all of them or the part that the
+product was given. `coded` is what `a` is the codes of, or `nothing`. `work`
+are the tiles that `mac_work` asks for. With `compact`, a column of more than
+64 rows is added up in a loop of 64 rows at a time, which is less code and
+slower.
+"""
+@inline mac_code!(
+    c::Tile{Float32, Tuple{M, N}}, a::Tile{BFloat16, Tuple{M, U}}, b::Tile{BFloat16, Tuple{K, N}}, ::Val{nothing}, ::Val{U}, ::Val{C},
+) where {M, U, K, N, C} = mac_part!(c, a, b, Val(U), Val(C))
+@inline function mac_code!(c::Tile{Float32, Tuple{M}}, a::Tile, x::Tile{BFloat16, Tuple{K}}, rest::Vararg{Any, R}) where {M, K, R}
+    mac_code!(reshape(c, M, 1), a, reshape(x, K, 1), rest...)
+    return c
+end
+
+"""
+    mac_work(C, A, B, Val(coded), Val(U)) -> Tuple
+
+The types of the tiles that `mac_code!` works in for sums of type `C`, the
+factors `A` and `B` and `coded` and `U` as it takes them: a core has them in
+its memory while the product runs.
+"""
+mac_work(C::Type, A::Type, B::Type, ::Val, ::Val) = ()
+
+"""
+    mac_part!(c, a, b, Val(U), Val(compact)) -> c
+
+`c += a * b[1:U, :]` for tiles of `BFloat16` and sums of `Float32`, a column
+of `c` at a time and 64 rows of it, as the vector unit holds no more
+accumulators. With `compact`, the blocks of 64 rows of a taller column are a
+loop: about 270 bytes less code for 128 rows, and a quarter slower, as
+measured.
+"""
+@generated function mac_part!(
+        c::Tile{Float32, Tuple{M, N}}, a::Tile{BFloat16, Tuple{M, C}}, b::Tile{BFloat16, Tuple{K, N}}, ::Val{U}, ::Val{compact},
+    ) where {M, N, C, K, U, compact}
+    # What accumulates the vectors `us` of 16 rows of a column, which start
+    # `base` rows down.
+    function block(us, base)
+        accs = [Symbol(:acc, u) for u in us]
+        rows = [base === 0 ? 16 * (u - 1) + 1 : :($base + $(16 * (u - 1) + 1)) for u in us]
+        return quote
+            for j in 1:N
+                $((:($acc = vload(Vec{16, Float32}, cs, $row, j, 1)) for (acc, row) in zip(accs, rows))...)
+                for k in 1:U
+                    xv = Vec{16, Float32}(Vec{16, BFloat16}(bs[k, j, 1]))
+                    $((:($acc = muladd(Vec{16, Float32}(vload(Vec{16, BFloat16}, as, $row, k, 1)), xv, $acc)) for (acc, row) in zip(accs, rows))...)
+                end
+                $((:(vstore!($acc, cs, $row, j, 1)) for (acc, row) in zip(accs, rows))...)
+            end
+        end
+    end
+    whole = M ÷ 64
+    blocks = if compact && whole > 1
+        looped = :(
+            for base in 0:64:$(64 * (whole - 1))
+                $(block(1:4, :base))
+            end
+        )
+        Any[looped; [block(us, 0) for us in Iterators.partition((4 * whole + 1):(M ÷ 16), 4)]]
+    else
+        Any[block(us, 0) for us in Iterators.partition(1:(M ÷ 16), 4)]
+    end
+    return quote
+        Base.@_inline_meta
+        as = tile_view(Tile{BFloat16, Tuple{M, C, 1}}, a, 0)
+        bs = tile_view(Tile{BFloat16, Tuple{K, N, 1}}, b, 0)
+        cs = tile_view(Tile{Float32, Tuple{M, N, 1}}, c, 0)
+        $(blocks...)
+        return c
+    end
+end
 
 # a::Tile * b::Tile -> Tile
 #
@@ -478,9 +605,9 @@ const MULADD_PROBLEM = "`muladd` of tiles takes matrices of `BFloat16`, `M x K` 
 # as one of `BFloat16`: the sum is made in `Float32` and converted, as in
 # cuTile.jl. `muladd` gives the sum as it is.
 @inline Base.:*(a::Tile{BFloat16, Tuple{M, K}}, b::Tile{BFloat16, Tuple{K, N}}) where {M, K, N} =
-    BFloat16.(mul!(Tile{Float32}(undef, M, N), a, b))
+    BFloat16.(tile_mac(a, b, filled_tile(Tile{Float32, Tuple{M, N}}, 0.0f0), Val(nothing)))
 @inline Base.:*(a::Tile{BFloat16, Tuple{M, K}}, x::Tile{BFloat16, Tuple{K}}) where {M, K} =
-    BFloat16.(mul!(Tile{Float32}(undef, M), a, x))
+    BFloat16.(tile_mac(a, x, filled_tile(Tile{Float32, Tuple{M}}, 0.0f0), Val(nothing)))
 @inline Base.:*(a::Tile, b::Tile) = kernel_problem(
     "`a * b` of tiles is the product of a matrix of `BFloat16`, `M x K` with `M` a multiple of 16, and a matrix \
     of `K x N` or a vector of `K` of `BFloat16`. The product of the elements is `a .* b`"

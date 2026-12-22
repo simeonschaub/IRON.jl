@@ -186,6 +186,16 @@ that is sent: for a kernel like the one at the top of this page, a core copies n
 
 [`nt.subtile`](@ref)`(a, origin, shape)` is a part of a tile and
 `reshape(a, dims...)` the tile in another shape, both without a copy.
+`view(a, :, 1:U)` is `nt.subtile` with ranges of constant lengths. A part of
+whole columns is a tile as any other. The first rows of a matrix,
+`view(xs, 1:U, :)`, are not contiguous, and are the second factor of
+`muladd` only:
+
+    muladd(view(w, :, 1:U), view(xs, 1:U, :), acc)    # the first U columns of w and rows of xs
+
+`muladd` into a part of a tile, `muladd(a, b, nt.subtile(sums, (1, c), (M,
+N)))`, adds the product to that part of `sums`, which it changes (see
+[Changing a tile in place](@ref)).
 
 ### Changing a tile in place
 

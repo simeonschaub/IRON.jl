@@ -166,7 +166,9 @@ operation uses its operand afterwards. `moved` has the results of broadcasts
 (`nputile.move`) that are the memory of an operand, with whether the elements
 are copied there, and `aliases` the new tiles that are computed in that
 memory, so that nothing is copied. `readers` says of a result that is copied
-which operation uses that memory after the new tile is made.
+which operation uses that memory after the new tile is made. `work` says
+which of `scratch` the code of a product (`nputile.mac`) works in. With
+`compact`, products are less code and slower (see `mac_part!`).
 """
 struct CorePlan
     key::UInt
@@ -185,6 +187,8 @@ struct CorePlan
     moved::Dict{RegionIR.Op, Pair{RegionIR.Value, Bool}}
     aliases::Dict{RegionIR.Op, RegionIR.Value}
     readers::Dict{RegionIR.Op, RegionIR.Op}
+    work::Dict{RegionIR.Op, Vector{Int}}
+    compact::Bool
 end
 
 is_tile_type(@nospecialize(T)) = T isa DataType && T <: Tile
@@ -341,6 +345,11 @@ function TileClasses(ir::RegionIR.IR)
             join!(Any[RegionIR.result(ir, op), RegionIR.operand(ir, op, :value)])
         elseif called(ir, op) === tile_view
             join!(Any[RegionIR.result(ir, op), collect(Any, RegionIR.operands(ir, op, :args))[2]])
+        elseif k == k"nputile.mac"
+            # A product is added to its sums where they are.
+            join!(Any[RegionIR.result(ir, op), RegionIR.operand(ir, op, :c)])
+        elseif k == k"nputile.view"
+            join!(Any[RegionIR.result(ir, op), RegionIR.operand(ir, op, :tile)])
         elseif k == k"scf.for"
             carried = collect(Any, RegionIR.operands(ir, op))[4:end]
             body = only(regions)
@@ -458,15 +467,45 @@ function copy_blocker(
     return nothing
 end
 
-core_plan_key(kernel::TileKernel, streams::CoreStreams) = hash((kernel.id, streams.eltypes, streams.chunks))
+# The rows of the second factor of the product `op` (`nputile.mac`) that it
+# multiplies: all of them, or those of the part of a tile that it is.
+function mac_rows(ir::RegionIR.IR, op::RegionIR.Op)
+    b = RegionIR.operand(ir, op, :b)
+    T = RegionIR.type(ir, b)
+    part = defined_by(ir, b)
+    if part !== nothing && RegionIR.kind(ir, part) == k"nputile.view"
+        origin = map(o -> constant_operand(ir, o), collect(RegionIR.operands(ir, part, :origin)))
+        all(isequal(1), origin) || throw(
+            KernelError(
+                "the part of a tile at $(kernel_line(ir, part)) that is a factor of a product and not contiguous is \
+                its first rows, from `(1, 1)`: other parts are not read where they are"
+            )
+        )
+    end
+    return first(size(T))
+end
+
+# Whether the copy `op` is the sums of a product (`muladd`) into a part of a
+# tile, `nt.subtile`: such a product adds to that part, where it is.
+function into_part(ir::RegionIR.IR, op::RegionIR.Op)
+    source = RegionIR.operand(ir, op, :tile)
+    (source isa RegionIR.Value && RegionIR.def(ir, source) isa RegionIR.ResultOf) || return false
+    called(ir, RegionIR.def(ir, source).op) === tile_view || return false
+    uses = RegionIR.uses(ir, RegionIR.result(ir, op))
+    return !isempty(uses) && all(u -> RegionIR.kind(ir, u.op) == k"nputile.mac" && u.index == 3, uses)
+end
+
+core_plan_key(kernel::TileKernel, streams::CoreStreams, compact::Bool) =
+    hash((kernel.id, streams.eltypes, streams.chunks, compact))
 
 """
-    core_plan(kernel, streams) -> CorePlan
+    core_plan(kernel, streams; compact = false) -> CorePlan
 
 The code of the analyzed `kernel` for a core whose streams are `streams`, and
-where each of its tiles is.
+where each of its tiles is. With `compact`, products of tiles are less code
+and slower, for a kernel whose code does not fit a core otherwise.
 """
-function core_plan(kernel::TileKernel, streams::CoreStreams)
+function core_plan(kernel::TileKernel, streams::CoreStreams; compact::Bool = false)
     name = kernel.f
     for a in kernel.accesses
         slot = access_slot(a)
@@ -529,7 +568,7 @@ function core_plan(kernel::TileKernel, streams::CoreStreams)
         members = Dict{RegionIR.Value, Vector{RegionIR.Value}}()
         foreach(v -> push!(get!(() -> RegionIR.Value[], members, class(v)), v), values)
         if RegionIR.kind(ir, op) == k"nputile.copy"
-            blocker = copy_blocker(ir, layout, classes, members, op)
+            blocker = into_part(ir, op) ? nothing : copy_blocker(ir, layout, classes, members, op)
             if blocker === nothing
                 merge_classes!(classes, RegionIR.result(ir, op), RegionIR.operand(ir, op, :tile))
             else
@@ -716,6 +755,23 @@ function core_plan(kernel::TileKernel, streams::CoreStreams)
         object = streams.chunks[OUT_STREAM] * sizeof(streams.eltypes[OUT_STREAM])
         stores[s] = StorePlan(cld(tile_bytes(access_of[s]), object), s in bound)
     end
+    # The tiles that the code of products works in, in use while it runs.
+    work = Dict{RegionIR.Op, Vector{Int}}()
+    worked_at = Dict{Int, RegionIR.Op}()
+    function work!(key, op, types)
+        work[key] = Int[]
+        for W in types
+            push!(scratch, W)
+            worked_at[length(scratch)] = op
+            push!(work[key], length(scratch))
+        end
+        return
+    end
+    RegionIR.walk(ir) do op
+        (!(op in skipped) && RegionIR.kind(ir, op) == k"nputile.mac") || return
+        operand_type(name) = RegionIR.type(ir, RegionIR.operand(ir, op, name))
+        work!(op, op, mac_work(operand_type(:c), operand_type(:a), operand_type(:b), Val(RegionIR.attributes(ir, op).coded), Val(mac_rows(ir, op))))
+    end
     # Where each tile of its own is made, which is what is in use of its memory.
     made_at = Dict{Int, RegionIR.Op}()
     for (op, l) in loads
@@ -725,12 +781,14 @@ function core_plan(kernel::TileKernel, streams::CoreStreams)
         n > 0 && (made_at[n] = op)
     end
     spans = UnitRange{Int}[
-        tile_span(layout, made_at[n], class(RegionIR.result(ir, made_at[n])), roots, users, carriers) for n in eachindex(scratch)
+        haskey(worked_at, n) ? (p = layout.position[worked_at[n]]; p:p) :
+            tile_span(layout, made_at[n], class(RegionIR.result(ir, made_at[n])), roots, users, carriers)
+            for n in eachindex(scratch)
     ]
     buffer, buffers = shared_buffers(scratch, spans)
     plan = CorePlan(
-        core_plan_key(kernel, streams), kernel, streams, fields, skipped, loads, tiles, stores, releases, scratch,
-        buffer, buffers, kept, moved, aliases, readers,
+        core_plan_key(kernel, streams, compact), kernel, streams, fields, skipped, loads, tiles, stores, releases, scratch,
+        buffer, buffers, kept, moved, aliases, readers, work, compact,
     )
     @lock CORE_PLANS_LOCK CORE_PLANS[plan.key] = plan
     return plan
@@ -1081,6 +1139,18 @@ function emit_tile_releases!(kc::KernelContext, block::IR.Block, op::RegionIR.Op
     return nothing
 end
 
+# Fill the new tile `op` (`nputile.tile`), whose memory is `tile`, with the
+# element it is made of, if it is made of one.
+function fill_tile!(kc::KernelContext, block::IR.Block, op::RegionIR.Op, tile::Pair)
+    ir = kc.ir
+    fill = RegionIR.operands(ir, op, :fill)
+    isempty(fill) && return nothing
+    x = only(fill)
+    value = constant_operand(ir, x)
+    emit_helper!(kc, block, fill!, tile, value === nothing ? RegionIR.type(ir, x) => lookup!(kc, block, x) : value)
+    return nothing
+end
+
 function emit_tile_op!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
     em = emitted_plan(kc)
     em === nothing && throw(KernelError("an operation of a tile kernel outside the program of a core of a tile design"))
@@ -1103,13 +1173,34 @@ function emit_tile_op!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
             emit_helper!(kc, block, receive!, T => buffer, em.handles[how.slot], Val(how.chunks))
             kc.values[v] = buffer
         end
+    elseif k == k"nputile.mac"
+        v = RegionIR.result(ir, op)
+        a, b, c = (RegionIR.operand(ir, op, name) for name in (:a, :b, :c))
+        into = lookup!(kc, block, c)
+        # A part of a tile (`nputile.view`) is read where it is.
+        part = defined_by(ir, b)
+        B = (part !== nothing && RegionIR.kind(ir, part) == k"nputile.view") ? RegionIR.operand(ir, part, :tile) : b
+        work = Pair[plan.scratch[n] => em.scratch[n] for n in plan.work[op]]
+        emit_helper!(
+            kc, block, mac_code!, RegionIR.type(ir, c) => into, RegionIR.type(ir, a) => lookup!(kc, block, a),
+            RegionIR.type(ir, B) => lookup!(kc, block, B), work...,
+            Val(RegionIR.attributes(ir, op).coded), Val(mac_rows(ir, op)), Val(plan.compact),
+        )
+        kc.values[v] = into
+    elseif k == k"nputile.view"
+        # Read where it is, by the product it is a factor of.
+        kc.values[RegionIR.result(ir, op)] = lookup!(kc, block, RegionIR.operand(ir, op, :tile))
     elseif k == k"nputile.tile" && haskey(plan.aliases, op)
         # The memory of the operand that the result is kept in.
-        kc.values[RegionIR.result(ir, op)] = lookup!(kc, block, plan.aliases[op])
+        v = RegionIR.result(ir, op)
+        kc.values[v] = lookup!(kc, block, plan.aliases[op])
+        fill_tile!(kc, block, op, RegionIR.type(ir, v) => kc.values[v])
     elseif k == k"nputile.tile"
         v = RegionIR.result(ir, op)
+        T = RegionIR.type(ir, v)
         number = plan.tiles[op]
-        kc.values[v] = number == 0 ? emit_view!(kc, block, RegionIR.type(ir, v), acquire(OUT_STREAM), 0) : em.scratch[number]
+        kc.values[v] = number == 0 ? emit_view!(kc, block, T, acquire(OUT_STREAM), 0) : em.scratch[number]
+        fill_tile!(kc, block, op, T => kc.values[v])
     elseif k == k"nputile.move" || k == k"nputile.carry"
         v = RegionIR.result(ir, op)
         T = RegionIR.type(ir, v)

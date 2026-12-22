@@ -205,14 +205,13 @@ function built_tile_design(kernels::Vector{TileKernel})
     return once!(TILE_DESIGNS, key) do
         streams = design_streams(kernels)
         design = TileDesign(CorePlan[core_plan(kernel, streams) for kernel in kernels])
-        compiled = in_workdir() do workdir
-            try
-                compile(canonical_program(design); workdir, checkpoint = true)
-            catch
-                short = stack_shortfall(joinpath(workdir, "aiecc.log"))
-                short === nothing && rethrow()
-                throw(StackShortfall(short.needed, short.given))
-            end
+        compiled = try
+            compiled_design(design)
+        catch e
+            # Products that are less code, and slower, where that is a choice.
+            (e isa ProgramOverflow && any(compacts, kernels)) || rethrow()
+            design = TileDesign(CorePlan[core_plan(kernel, streams; compact = true) for kernel in kernels])
+            compiled_design(design)
         end
         CompiledTileDesign(
             design, compiled, shim_columns(compiled.checkpoint.design),
@@ -220,6 +219,32 @@ function built_tile_design(kernels::Vector{TileKernel})
             Dict{Any, Any}(), ReentrantLock(),
         )
     end
+end
+
+# `design` compiled, with the `StackShortfall` of a build that does not fit a core.
+function compiled_design(design::TileDesign)
+    return in_workdir() do workdir
+        try
+            compile(canonical_program(design); workdir, checkpoint = true)
+        catch
+            short = stack_shortfall(joinpath(workdir, "aiecc.log"))
+            short === nothing && rethrow()
+            throw(StackShortfall(short.needed, short.given))
+        end
+    end
+end
+
+# Whether the products of `kernel` are less code with `compact` (see
+# `core_plan`): those of `BFloat16` of more than 64 rows.
+function compacts(kernel::TileKernel)
+    ir = kernel.ir
+    found = false
+    RegionIR.walk(ir) do op
+        RegionIR.kind(ir, op) == k"nputile.mac" || return
+        a, c = (RegionIR.type(ir, RegionIR.operand(ir, op, name)) for name in (:a, :c))
+        RegionIR.attributes(ir, op).coded === nothing && eltype(a) === BFloat16 && first(size(c)) > 64 && (found = true)
+    end
+    return found
 end
 
 # What a launch is made of that does not change from one run to the next.

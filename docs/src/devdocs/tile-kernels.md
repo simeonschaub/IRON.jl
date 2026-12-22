@@ -39,7 +39,9 @@ A kernel's IR is Julia code with these operations in it:
 | `nputile.size` | `array`, `axis` | | the size of the array along `axis` |
 | `nputile.load` | `array`, `index...` | `shape`, `step`, `padding`, `edge` | a tile |
 | `nputile.store` | `array`, `tile`, `index...` | `step`, `edge` | |
-| `nputile.tile` | | | a new tile of the core's, of the result's type |
+| `nputile.tile` | `fill...` | | a new tile of the core's, of the result's type, with every element `fill` if it is given |
+| `nputile.mac` | `a`, `b`, `c` | `coded` | `c` with `a * b` added to it, in the memory of `c` |
+| `nputile.view` | `tile`, `origin...` | | the first rows of a matrix, where they are: a factor of `nputile.mac` |
 | `nputile.copy` | `tile` | | a new tile of the core's with the elements of `tile` |
 | `nputile.move` | `tile`, `into...` | | the result of a broadcast: `tile`, which it was computed in, or the memory of one of its operands `into` |
 | `nputile.carry` | `tile`, `into` | | what a loop keeps of `tile` for its next iteration, in the tile `into` that the iteration started with |
@@ -56,15 +58,33 @@ unresolved: `kernel` is `nothing`, `template` the function to make the kernel
 from, and tile sizes may follow the extents of the grid. The verifier takes
 that form; nothing makes or resolves it yet.
 
-Everything else that a kernel does with tiles (`muladd`, broadcasts,
-reductions, `nt.subtile`) is Julia code in `language.jl` that is inlined, down to
-the vector intrinsics of the core compiler. That code writes into tiles, and a
+A product of tiles, `muladd(a, b, c)` and `a * b`, is `nputile.mac` into a
+copy of `c` (the intrinsic `tile_mac` into `tile_copy(c)`): one operation,
+whose code the lowering chooses (`mac_code!`). `zeros`,
+`ones` and `fill` are `nputile.tile` with the element to fill it with, so that
+the plan knows a tile of zeros. `a` is the codes of a tile in low precision,
+and the attribute `coded` says of what (`QuantizedTile`, or a tile of
+microfloats). A product of parts of tiles is a product of views:
+
+    muladd(view(w, :, 1:U), view(xs, 1:U, :), nt.subtile(sums, (1, c), (M, N)))
+
+The first `U` columns of `w` and the columns of `sums` are contiguous, and
+are `tile_view`s as any `nt.subtile` is. The first `U` rows of `xs` are not:
+they are `nputile.view`, which only a product takes as its second factor, and
+whose rows are what it multiplies. A copy whose only use is a product into a
+part of a tile is that part, so the product is added where the part is: the
+result is the memory of `sums`, which is changed, as `nt.subtile` documents.
+The code of a product so needs no keywords: `U` is the rows of the view, and
+the columns of the sums the offset of theirs.
+
+Everything else that a kernel does with tiles (broadcasts, reductions,
+`nt.subtile`) is Julia code in `language.jl` that is inlined, down to the
+vector intrinsics of the core compiler. That code writes into tiles, and a
 function without `!` writes only into a tile it made: a new one
 (`nputile.tile`), or a copy of an argument (`nputile.copy`, the intrinsic
-`tile_copy`), as `muladd(a, b, c)` is `mul!(tile_copy(c), a, b, true, true)`. A tile is a [`Tile`](@ref): the
-kernel compiler needs no second notion of one. The one new intrinsic of the
-core compiler is `tile_view`, a `memref.reinterpret_cast` with an offset that
-may be known at run time only.
+`tile_copy`). A tile is a [`Tile`](@ref): the kernel compiler needs no second
+notion of one. The one new intrinsic of the core compiler is `tile_view`, a
+`memref.reinterpret_cast` with an offset that may be known at run time only.
 
 The layer `TileKernelLayer` (`RegionIR.setlayer!`) checks what the later steps
 rely on: `array` operands are arguments of the kernel, `axis` and the
@@ -156,6 +176,10 @@ of an object, and the host pads it.
   it is the object of the output FIFO (it is stored once, in the region it is
   made in, with no other store in between) or a buffer of the core.
 
+- for every `nputile.mac`, the tiles its code works in (`work`): those that
+  `mac_work` names, in use while it runs only, so that they share memory
+  with the tiles that are not.
+
 This is the bufferization of the tile language: tiles are values in what a
 kernel says, and buffers in what a core runs. It is done here because this is
 where buffers are given out and where views, loops and FIFO objects are known.
@@ -189,6 +213,13 @@ what the templates of `@fuse` use it for: the rows and the columns of a
 product need not be whole tiles. A function with arguments that are arrays has
 padded rows in the templates over columns, whose cores hold the arguments
 whole: the last tile of rows would start within a vector of them.
+
+The code of a product (`mac_code!`) is chosen by the types: `mul!`'s for
+`BFloat16`, or that of the rows of a part (`mac_part!`); and decoding columns
+of a tile in low precision as they are multiplied (`mac_decoded!`).
+Products of `BFloat16` of more than 64 rows are compiled as less code where a
+design does not fit the program memory of a core otherwise: `built_tile_design`
+builds it again with `core_plan(...; compact = true)`.
 
 The program of a core is `tile_core`: it reads the header of a stage, whose
 first word is the kind of the kernel, and runs `run_stage!`, which calls the

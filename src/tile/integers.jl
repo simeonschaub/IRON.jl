@@ -63,18 +63,20 @@ const INT8_PROBLEM = "a product of tiles of `Int8` is one of `M x K` and `K x N`
 const BLOCKED_COLUMNS = 64
 
 """
-    mac_held!(c, a, b, column) -> c
+    mac_held!(c, a, b, bs, as) -> c
 
-`c[:, column+1:column+N] += a * b` for tiles of `Int8`, plain matrices of
-`M x K` and `K x N`, and one of `Int32` of `M` rows that is held in blocks (see
-[`in_blocks!`](@ref)). The second factor is put in blocks whole, and the first
-$BLOCKED_COLUMNS columns at a time.
+`c += a * b` for tiles of `Int8`, plain matrices of `M x K` and `K x N`, and
+one of `Int32` that is held in blocks (see [`in_blocks!`](@ref)). The second
+factor is put in blocks whole, into `bs`, and the first $BLOCKED_COLUMNS
+columns at a time, into `as` (see `mac_work`).
 """
-@inline function mac_held!(c::Tile{Int32}, a::Tile{Int8, Tuple{M, K}}, b::Tile{Int8, Tuple{K, N}}, column::Int) where {M, K, N}
+@inline function mac_held!(
+        c::Tile{Int32, Tuple{M, N}}, a::Tile{Int8, Tuple{M, K}}, b::Tile{Int8, Tuple{K, N}}, bs::Tile{Int8, Tuple{KN}}, as::Tile{Int8, Tuple{MC}},
+    ) where {M, K, N, KN, MC}
     (M % 16 == 0 && K % 8 == 0 && N % 8 == 0) || kernel_problem(INT8_PROBLEM)
-    C = min(K, BLOCKED_COLUMNS)
-    bs = blocked!(Tile{Int8}(undef, K * N), b, 0, Val(N))
-    as, cs = Tile{Int8}(undef, M * C), tile_view(Tile{Int32, Tuple{M * N}}, c, column * M)
+    C = MC ÷ M
+    blocked!(bs, b, 0, Val(N))
+    cs = tile_view(Tile{Int32, Tuple{M * N}}, c, 0)
     for p in 1:(K ÷ C)
         mac_blocked!(cs, blocked!(as, a, (p - 1) * C, Val(C)), bs, K ÷ 8, (p - 1) * (C ÷ 8), Val((M ÷ 8, N ÷ 8, C ÷ 8)))
     end
@@ -114,19 +116,21 @@ end
 end
 
 """
-    in_blocks!(c) -> c
-    in_columns!(c) -> c
+    in_blocks!(c, held) -> c
+    in_columns!(c, held) -> c
 
 Put a matrix of `Int32` in blocks, or back: with `in_blocks!`, every 8 columns
 are blocks of 8x8 one below the other, as [`mac_held!`](@ref) adds products to
-them, and with `in_columns!` they are plain columns again. This takes about as
-long as the products of many columns of weights, so a kernel that adds up
-several products does it once. A matrix of zeros is the same either way.
+them, and with `in_columns!` they are plain columns again, through the tile
+`held` of 8 columns. This takes about as long as the
+products of many columns of weights, so a kernel that adds up several
+products does it once. A matrix of zeros is the same either way.
 """
-@inline in_blocks!(c::Tile{Int32, Tuple{M, N}}) where {M, N} = reordered!(c, Val(true))
-@inline in_columns!(c::Tile{Int32, Tuple{M, N}}) where {M, N} = reordered!(c, Val(false))
-@inline function reordered!(c::Tile{Int32, Tuple{M, N}}, ::Val{Blocks}) where {M, N, Blocks}
-    held, flat = Tile{Int32}(undef, M * 8), tile_view(Tile{Int32, Tuple{M * N}}, c, 0)
+@inline in_blocks!(c::Tile{Int32, Tuple{M, N}}, held::Tile{Int32}) where {M, N} = reordered!(c, held, Val(true))
+@inline in_columns!(c::Tile{Int32, Tuple{M, N}}, held::Tile{Int32}) where {M, N} = reordered!(c, held, Val(false))
+
+@inline function reordered!(c::Tile{Int32, Tuple{M, N}}, held::Tile{Int32}, ::Val{Blocks}) where {M, N, Blocks}
+    flat = tile_view(Tile{Int32, Tuple{M * N}}, c, 0)
     for g in 0:(N ÷ 8 - 1)
         base = 8 * M * g
         for v in 0:(M ÷ 2 - 1)
@@ -141,11 +145,21 @@ several products does it once. A matrix of zeros is the same either way.
     return c
 end
 
-@inline mac_blocks!(c::Tile{Int32}, a::Tile{Int8}, b::Tile{Int8}) = in_columns!(mac_held!(in_blocks!(c), a, b, 0))
-
 # muladd(a, b, c) and a * b of matrices of `Int8`, in `Int32`, as `muladd` of
-# tiles of `BFloat16` is in `Float32`. The sums wrap on overflow.
-@inline Base.muladd(a::MatrixTile{Int8, M, K}, b::MatrixTile{Int8, K, N}, c::MatrixTile{Int32, M, N}) where {M, K, N} =
-    mac_blocks!(tile_copy(c), a, b)
+# tiles of `BFloat16` is in `Float32`. The sums wrap on overflow. They are
+# `nputile.mac`.
+@inline function Base.muladd(a::MatrixTile{Int8, M, K}, b::MatrixTile{Int8, K, N}, c::MatrixTile{Int32, M, N}) where {M, K, N}
+    (M % 16 == 0 && K % 8 == 0 && N % 8 == 0) || kernel_problem(INT8_PROBLEM)
+    return tile_mac(a, b, tile_copy(c), Val(nothing))
+end
 @inline Base.:*(a::MatrixTile{Int8, M, K}, b::MatrixTile{Int8, K, N}) where {M, K, N} =
-    in_columns!(mac_held!(zeros(Int32, M, N), a, b, 0))
+    muladd(a, b, filled_tile(Tile{Int32, Tuple{M, N}}, Int32(0)))
+
+# The code of `nputile.mac` of `Int8`: the sums are put in blocks for the
+# product, and back.
+@inline mac_code!(
+    c::MatrixTile{Int32, M, N}, a::MatrixTile{Int8, M, K}, b::MatrixTile{Int8, K, N}, bs::Tile, as::Tile, held::Tile,
+    ::Val{nothing}, ::Val{K}, ::Val,
+) where {M, K, N} = in_columns!(mac_held!(in_blocks!(c, held), a, b, bs, as), held)
+mac_work(::Type{<:Tile{Int32, Tuple{M, N}}}, ::Type{<:Tile{Int8, Tuple{M, K}}}, ::Type{<:Tile{Int8}}, ::Val{nothing}, ::Val{K}) where {M, N, K} =
+    (Tile{Int8, Tuple{K * N}}, Tile{Int8, Tuple{M * min(K, BLOCKED_COLUMNS)}}, Tile{Int32, Tuple{M * 8}})

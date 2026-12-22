@@ -29,7 +29,9 @@ when it is loaded.
 | `nputile.size` | `array`, `axis` | | the size of a host array along `axis` |
 | `nputile.load` | `array`, `index...` | `shape`, `step`, `padding`, `edge` | the tile of `shape` whose origin is `(index - 1) * step`; `padding` is what it holds past the end of the array, a member of `nt.PaddingMode`; `edge` says for every dimension whether it reaches past it (`:pad`) or ends with it (`:overlap`); of a matrix in low precision, whose storage is whole tiles, `:padded` and `:ended` are an `:overlap` whose last tile is stored padded, or ends with the matrix |
 | `nputile.store` | `array`, `tile`, `index...` | `step`, `edge` | |
-| `nputile.tile` | | | a tile of the core's own |
+| `nputile.tile` | `fill...` | | a tile of the core's own, with every element `fill` if it is given |
+| `nputile.mac` | `a`, `b`, `c` | `coded` | `c` with the product `a * b` added to it, in the memory of `c`; `a` is the codes of a tile in low precision of the type `coded`, or `coded` is `nothing`; `b` may be an `nputile.view`, whose rows are those of the product |
+| `nputile.view` | `tile`, `origin...` | | the part of `tile` of the shape of the result from `origin` on, where it is, which is not contiguous: the first rows of a matrix, as the second factor of an `nputile.mac` only |
 | `nputile.copy` | `tile` | | a tile of the core's own with the elements of `tile` |
 | `nputile.move` | `tile`, `into...` | | `tile`, a new tile computed from `into`, or the memory of one of `into` with its elements |
 | `nputile.carry` | `tile`, `into` | | what a loop keeps of `tile` for its next iteration: the memory of `into`, the tile the iteration started with, with the elements of `tile` |
@@ -74,8 +76,18 @@ function register_nputile_dialect!()
         attributes = [:step => Tuple, :edge => Tuple],
     )
     RegionIR.register_kind!(
-        :nputile, :tile; results = 1,
+        :nputile, :tile; operands = [Symbol("fill...")], results = 1,
         summary = (; removable = true, speculatable = true, repeatable = false, memory = :none),
+    )
+    # A product added to a tile, in the memory of that tile.
+    RegionIR.register_kind!(
+        :nputile, :mac; operands = [:a, :b, :c], results = 1, attributes = [:coded => Any],
+        summary = (; removable = false, speculatable = false, repeatable = false, memory = :write),
+    )
+    # A part of a tile that is not contiguous, where it is.
+    RegionIR.register_kind!(
+        :nputile, :view; operands = [:tile, Symbol("origin...")], results = 1,
+        summary = (; removable = true, speculatable = true, repeatable = true, memory = :none),
     )
     # A copy reads the elements its operand has where it is made, and is a
     # tile of its own to the code that follows.
@@ -240,6 +252,13 @@ function convert_calls!(ir::RegionIR.IR)
             )
         elseif f === new_tile
             RegionIR.replace!(ir, op, k"nputile.tile")
+        elseif f === filled_tile
+            RegionIR.replace!(ir, op, k"nputile.tile", args[2])
+        elseif f === tile_mac
+            coded = val_parameter(ir, op, args[4], "kind of the factor of a product")
+            RegionIR.replace!(ir, op, k"nputile.mac", args[1], args[2], args[3]; attributes = (; coded))
+        elseif f === tile_part
+            RegionIR.replace!(ir, op, k"nputile.view", args[2:end]...)
         elseif f === tile_copy
             RegionIR.replace!(ir, op, k"nputile.copy", args[1])
         elseif f === tile_moved
@@ -288,6 +307,25 @@ function tile_problem(ir::RegionIR.IR, op::RegionIR.Op)
     elseif k == k"nputile.tile"
         T = RegionIR.type(ir, RegionIR.result(ir, op))
         (T isa DataType && T <: Tile) || return "a tile of a core has constant sizes; got a $T"
+        fill = RegionIR.operands(ir, op, :fill)
+        (length(fill) <= 1 && all(o -> type(o) === eltype(T), fill)) || return "a tile is filled with an element of its type, $(eltype(T))"
+    elseif k == k"nputile.mac"
+        T = RegionIR.type(ir, RegionIR.result(ir, op))
+        (T isa DataType && T <: Tile) || return "a tile of a core has constant sizes; got a $T"
+        type(RegionIR.operand(ir, op, :c)) === T || return "the sum of a product has the type of its result, $T"
+        all(o -> (S = type(o); S isa DataType && S <: Tile), (RegionIR.operand(ir, op, :a), RegionIR.operand(ir, op, :b))) ||
+            return "the factors of a product are tiles"
+    elseif k == k"nputile.view"
+        T = RegionIR.type(ir, RegionIR.result(ir, op))
+        (T isa DataType && T <: Tile) || return "a part of a tile has constant sizes; got a $T"
+        S = type(RegionIR.operand(ir, op, :tile))
+        (S isa DataType && S <: Tile && eltype(S) === eltype(T) && ndims(S) == ndims(T)) ||
+            return "a part of a tile is one of its element type and dimensions"
+        origin = RegionIR.operands(ir, op, :origin)
+        (length(origin) == ndims(T) && all(o -> type(o) === Int, origin)) || return "the origin of a part of a tile is an `Int` for every dimension"
+        users = RegionIR.uses(ir, RegionIR.result(ir, op))
+        all(u -> RegionIR.kind(ir, u.op) == k"nputile.mac" && u.index == 2, users) ||
+            return "a part of a tile that is not contiguous, as the first rows of a matrix, is the second factor of `muladd` only"
     elseif k == k"nputile.copy"
         T = RegionIR.type(ir, RegionIR.result(ir, op))
         (T isa DataType && T <: Tile) || return "a tile of a core has constant sizes; got a $T"
@@ -298,7 +336,7 @@ function tile_problem(ir::RegionIR.IR, op::RegionIR.Op)
         all(o -> type(o) === T, RegionIR.operands(ir, op)) || return "the result of a broadcast and what it may be kept in have one type, $T"
     elseif is_call(ir, op)
         f = called(ir, op)
-        f in (block_id, block_count, array_size, load_tile, store_tile, new_tile, tile_copy, tile_moved) &&
+        f in (block_id, block_count, array_size, load_tile, store_tile, new_tile, filled_tile, tile_copy, tile_moved, tile_mac, tile_part) &&
             return "a call of `$f` that is not an operation of the `nputile` dialect"
     end
     return nothing
@@ -319,4 +357,4 @@ RegionIR.check_clone(::TileKernelLayer, ::TileKernelLayer, dst, src, ops, map) =
 is_tile_kind(k::RegionIR.Kind) =
     k == k"nputile.bid" || k == k"nputile.num_blocks" || k == k"nputile.size" || k == k"nputile.load" ||
     k == k"nputile.store" || k == k"nputile.tile" || k == k"nputile.copy" || k == k"nputile.move" ||
-    k == k"nputile.carry"
+    k == k"nputile.carry" || k == k"nputile.mac" || k == k"nputile.view"
