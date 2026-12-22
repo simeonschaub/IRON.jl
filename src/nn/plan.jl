@@ -40,8 +40,11 @@ function fused_conv!(y::NPUArray, fused, c::Conv, arguments)
         "IRON: a convolution on the NPU is stored as Float32, or as BFloat16 by a \
         conversion; got a destination of $(eltype(y))"
     )
-    (y === c.x || y === c.w || any(a -> a === y, arguments)) && error(
-        "IRON: the destination of a convolution cannot be one of its operands"
+    # As for a product (see `fused_matmul!`), no operand may be of the buffer of `y`.
+    aliases(x) = x isa NPUArray && same_buffer(x, y)
+    (aliases(c.x) || aliases(c.w) || any(aliases, arguments)) && error(
+        "IRON: the destination of a convolution cannot be one of its operands, \
+        or an array of the same buffer as one, such as a `reshape`"
     )
     fused === nothing && eltype(y) !== Float32 && (fused = Fused{Product, 0}())
     op = ConvOp(fused, y, c.x, c.w, c.flipped, collect(Any, arguments))
@@ -54,9 +57,15 @@ function fused_conv!(y::NPUArray, fused, c::Conv, arguments)
     return y
 end
 
-# Whether `op` can run in one launch with the ops `launch` (see `flush!`).
+# Whether `op` can run in one launch with the ops `launch` (see `flush!`). Its
+# weights and fused arrays are packed on the host before the launch, so none may be
+# what an op of the launch stores.
 shares_launch(launch, op::ConvOp) =
-    all(x -> x isa ConvOp, launch) && conv_layout(ConvOp[launch; op]) !== nothing
+    all(x -> x isa ConvOp, launch) && !reads_other_store(launch, op) &&
+    !any(x -> any(a -> same_buffer(a, x.y), packed_arrays(op)), launch) &&
+    conv_layout(ConvOp[launch; op]) !== nothing
+packed_arrays(op::ConvOp) = NPUArray[op.w, (x for x in op.arguments if x isa NPUArray)...]
+read_arrays(op::ConvOp) = NPUArray[op.x, op.w, (x for x in op.arguments if x isa NPUArray)...]
 
 # --- layout -----------------------------------------------------------------------
 

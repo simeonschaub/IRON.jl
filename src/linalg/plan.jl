@@ -361,7 +361,7 @@ function launch_layout(ops::AbstractVector{MatMulOp})
         p.c === nothing || push!(replaced, ic)
     end
     shared = any(i -> count(==(i), used) > 1, replaced) || any(
-        any(x -> x === op.c, later.arguments)
+        any(x -> x isa NPUArray && same_buffer(x, op.c), later.arguments)
             for (p, op) in enumerate(ops) for later in ops[(p + 1):end]
     )
     if shared
@@ -764,8 +764,12 @@ out of order.
 
 Consecutive products run as one launch where they can share a design: products of
 `BFloat16` matrices with the same number of columns, of which none takes a padded
-copy of another's result. Consecutive convolutions of batches of one size run as
-one launch of their own. Others run as launches of their own, in order.
+copy of another's result, reads one through another array of its buffer, such as
+a `reshape`, or stores into the buffer of another's result. Consecutive
+convolutions of batches of one size run as one launch of their own, under the same
+conditions, and none of their weights or fused arrays may be what another of the
+launch stores, since those are packed on the host before the launch. Others run as
+launches of their own, in order.
 
 If a launch fails, the destinations of its products and convolutions and of all
 those after it are left without defined contents, and using them is an error (see
@@ -804,7 +808,20 @@ end
 
 # Whether `op` can run in one launch with the ops `launch`.
 shares_launch(launch, op::MatMulOp) =
-    all(x -> x isa MatMulOp, launch) && launch_layout(MatMulOp[launch; op]) !== nothing
+    all(x -> x isa MatMulOp, launch) && !reads_other_store(launch, op) &&
+    launch_layout(MatMulOp[launch; op]) !== nothing
+
+# Whether `op` reads or stores a buffer that an op of `launch` stores into through
+# another array, such as a `reshape`: a launch knows what its ops store by the array,
+# reads a copy made before it starts of an array it pads, and stores the results of
+# its ops one after another, those that it pads from copies.
+function reads_other_store(launch, op)
+    stored = NPUArray[destination(x) for x in launch]
+    return any(push!(read_arrays(op), destination(op))) do r
+        any(c -> c !== r && same_buffer(c, r), stored)
+    end
+end
+read_arrays(op::MatMulOp) = NPUArray[storage(op.a), storage(op.b), (x for x in op.arguments if x isa NPUArray)...]
 
 destination(op::MatMulOp) = op.c
 op_name(::MatMulOp) = "matrix product"
@@ -848,8 +865,12 @@ function fused_matmul!(c::NPUArray, fused, p::MatMul{S, T}, arguments) where {S,
     size(c) == size(p) || throw(
         DimensionMismatch("the product has dimensions $(size(p)) but its destination has $(size(c))")
     )
-    (c === p.a || c === p.b || any(x -> x === c, arguments)) && error(
-        "IRON: the destination of a matrix product cannot be one of its operands"
+    # The launch reads its operands as it stores, so no operand may be of the
+    # destination's buffer: the array, a `reshape` of it, or one it is a `reshape` of.
+    aliases(x) = x isa NPUArray && same_buffer(x, c)
+    (aliases(storage(p.a)) || aliases(storage(p.b)) || any(aliases, arguments)) && error(
+        "IRON: the destination of a matrix product cannot be one of its operands, \
+        or an array of the same buffer as one, such as a `reshape`"
     )
     fused === nothing && eltype(c) !== S && (fused = Fused{Product, 0}())
     if T === Int8 && fused !== nothing

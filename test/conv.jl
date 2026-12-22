@@ -46,6 +46,9 @@ const NNlibExt = Base.get_extension(IRON, :IRONNNlibExt)
     @test_throws "pooled once" maxpool(maxpool(c, (2, 2)), (2, 2))
     @test_throws "as part of the convolution" maxpool(X, (2, 2))
     @test_throws ArgumentError maxpool(c, (25, 25))
+    # The destination of a convolution is no array of the buffer of an operand.
+    X, K = host_array(BFloat16, 8, 8, 1, 2), host_array(BFloat16, 5, 5, 1, 4)
+    @test_throws "cannot be one of its operands" IRON.fused_conv!(reshape(X, 4, 4, 4, 2), nothing, Conv(X, K), Any[])
 end
 
 @testset "@fuse and convolutions" begin
@@ -138,6 +141,24 @@ end
     @test conv_layout(ops) === nothing
     @test !shares_launch([lenet(64)[1]], lenet(128)[2])
     @test shares_launch([lenet(64)[1]], lenet(64)[2])
+    # A convolution that reads the result of one before it through a `reshape` of
+    # it runs after that one's launch.
+    first, second = lenet(64)
+    later = op(reshape(reshape(second.x, length(second.x)), size(second.x)), second.w, second.y; second.fused, second.arguments)
+    @test !shares_launch([first], later)
+    # Nor one whose weights are what one before it stores, which the launch packs on
+    # the host before it runs; the same array, or another of its buffer.
+    x1, w1, y1 = host_array(BFloat16, 9, 9, 1, 8), host_array(BFloat16, 5, 5, 1, 1), host_array(BFloat16, 5, 5, 1, 8)
+    x2, y2 = host_array(BFloat16, 9, 9, 1, 8), host_array(BFloat16, 5, 5, 8, 8)
+    @test conv_layout([op(x1, w1, y1), op(x2, w1, y2)]) !== nothing
+    @test !shares_launch([op(x1, w1, y1)], op(x2, y1, y2))
+    @test !shares_launch([op(x1, w1, y1)], op(x2, reshape(reshape(y1, length(y1)), size(y1)), y2))
+    # Nor one whose fused arrays are what one before it stores, which the launch also
+    # packs on the host with the weights.
+    biased = Fused{Apply{Type{BFloat16}, Tuple{Apply{typeof(relu), Tuple{Apply{typeof(+), Tuple{Product, Argument{1}}}}}}}, 1}()
+    w3, y3 = host_array(BFloat16, 5, 5, 1, 200), host_array(BFloat16, 5, 5, 200, 8)
+    @test shares_launch([op(x1, w1, y1)], op(x2, w3, y3; fused = biased, arguments = [host_array(BFloat16, 1, 1, 200)]))
+    @test !shares_launch([op(x1, w1, y1)], op(x2, w3, y3; fused = biased, arguments = [y1]))
     # A plan is built in a directory of its own, which is removed. Its buffers
     # are the NPU's.
     npu_present() && mktempdir() do dir

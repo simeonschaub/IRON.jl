@@ -155,6 +155,13 @@ end
     @test which(similar, Tuple{MatMul, Type{BFloat16}}).module === IRON
 end
 
+# The ops that `f` collects under `@fuse`, which are not run.
+function collected_ops(f)
+    queue = Any[]
+    task_local_storage(f, IRON.PENDING_KEY, queue)
+    return queue
+end
+
 @testset "fused functions" begin
     A, B = host_array(BFloat16, 64, 128), host_array(BFloat16, 128, 256)
     bias, other = host_array(BFloat16, 64), host_array(BFloat16, 64)
@@ -209,6 +216,15 @@ end
     @test_throws "only fused into a matrix product" relu.(bias)
     @test_throws "only fused into a matrix product" bias .+ other
     @test_throws "cannot be one of its operands" mul!(A, A, host_array(BFloat16, 128, 128))
+    # Nor an array of the buffer of one, which the launch would read as it stores into it.
+    @test_throws "cannot be one of its operands" mul!(reshape(reshape(A, length(A)), size(A)), A, host_array(BFloat16, 128, 128))
+    @test_throws "cannot be one of its operands" @fuse reshape(A, 64, 128) .= BFloat16.(A * host_array(BFloat16, 128, 128))
+    # A number fused into a product is no array of any buffer.
+    c, v = host_array(Float32, 64, 128), host_array(BFloat16, 64)
+    @test length(collected_ops(() -> (@fuse c .= (A * host_array(BFloat16, 128, 128)) .* BFloat16(0.5)))) == 1
+    @test length(collected_ops(() -> (@fuse c .= max.(A * host_array(BFloat16, 128, 128) .+ v, BFloat16(0.25))))) == 1
+    W8, x8, d8 = host_array(Int8, 64, 128), host_array(Int8, 128, 64), host_array(Int8, 64, 64)
+    @test length(collected_ops(() -> (@fuse d8 .= shift_round_saturate.(Int8, W8 * x8 .+ Int32(-3), 7)))) == 1
     @test_throws DimensionMismatch mul!(host_array(Float32, 64, 64), A, B)
 end
 
@@ -794,6 +810,28 @@ overlaid_activation(x) = overlaid_helper(x) - x
     IRON.empty_plans!()
     @test isempty(IRON.FUSED_WORLDS) && isempty(IRON.MATMUL_PLANS)
 
+    # A product that reads what one before it stores, through another array of
+    # its buffer, runs in a launch after it: a launch knows of its arrays, not of
+    # their buffers.
+    w, x, s, h = (host_array(BFloat16, 64, 64) for _ in 1:4)
+    z = host_array(Float32, 64, 64)
+    stores = MatMulOp(nothing, h, w, x, NPUArray[])
+    @test IRON.shares_launch([stores], MatMulOp(nothing, z, s, h, NPUArray[]))
+    @test !IRON.shares_launch([stores], MatMulOp(nothing, z, s, reshape(reshape(h, 64 * 64), 64, 64), NPUArray[]))
+    @test IRON.shares_launch([stores], MatMulOp(nothing, z, s, reshape(reshape(x, 64 * 64), 64, 64), NPUArray[]))
+    # Nor do two that store into one buffer through two arrays, since a launch stores
+    # its results one after another, some from copies it pads.
+    ops = collected_ops() do
+        a, b, h = host_array(BFloat16, 32, 64), host_array(BFloat16, 64, 64), host_array(BFloat16, 32, 64)
+        c = host_array(Float32, 32, 64)
+        @fuse begin
+            h .= BFloat16.(a * b)
+            mul!(c, host_array(BFloat16, 32, 64), host_array(BFloat16, 64, 64))
+            reshape(c, 32, 64) .= NNlib.softmax(host_array(BFloat16, 32, 64) * host_array(BFloat16, 64, 64); dims = 1)
+        end
+    end
+    @test length(ops) == 3 && IRON.shares_launch(ops[1:1], ops[2]) && !IRON.shares_launch(ops[1:2], ops[3])
+
     # A plan is built in a directory of its own, which is removed.
     mktempdir() do dir
         withenv("TMPDIR" => dir) do
@@ -1271,6 +1309,16 @@ end
     @test first.undefined === nothing && Array(first) == ones(Float32, 33, 33)
     copyto!(second, zeros(Float32, 64, 64))
     @test second.undefined === nothing && Array(second) == zeros(Float32, 64, 64)
+    # That the contents are not defined is known of the buffer: to a `reshape` made
+    # before a launch fails and to one made after it, until either is stored into.
+    c = host_array(Float32, 33, 33)
+    before = reshape(c, 33 * 33)
+    c.undefined = "test"
+    after = reshape(c, 11, 99)
+    @test_throws "no defined contents" Array(before)
+    @test_throws "no defined contents" Array(after)
+    fill!(before, 1)
+    @test all(x -> x.undefined === nothing && all(==(1), Array(x)), (c, before, after))
 end
 
 @testset "vector arguments given as matrices of one column" begin

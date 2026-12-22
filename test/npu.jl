@@ -293,6 +293,54 @@ if npu_present()
             @test Array(z) == vcat(x, y) .+ Int32(1)
         end
 
+        @testset "a destination of the buffer of an operand" begin
+            # The launch reads `q` as it stores, which gave a wrong product.
+            rng = Xoshiro(7)
+            Q = BFloat16.(rand(rng, -1:1, 64, 1024))
+            S = BFloat16.((rand(rng, 1024, 1024) .< 0.01) .* rand(rng, (-1, 1), 1024, 1024))
+            q, s = NPUArray(Q), NPUArray(S)
+            @test_throws "cannot be one of its operands" @fuse reshape(q, 64, 1024) .= BFloat16.(q * s)
+            d = NPUArray{BFloat16}(undef, 64, 1024)
+            @fuse d .= BFloat16.(q * s)
+            @test Array(q) == Q && Array(d) == BFloat16.(Float32.(Q) * Float32.(S))
+        end
+
+        @testset "numbers fused into products, and launches of one buffer" begin
+            rng = Xoshiro(8)
+            small(T, dims...) = T.(rand(rng, -2:2, dims...))
+            A, B, V = small(BFloat16, 64, 128), small(BFloat16, 128, 64), small(BFloat16, 64)
+            a, b, v = NPUArray(A), NPUArray(B), NPUArray(V)
+            P = Float32.(A) * Float32.(B)
+            c = NPUArray{Float32}(undef, 64, 64)
+            @fuse c .= (a * b) .* BFloat16(0.5)
+            @test Array(c) == P .* 0.5f0
+            @fuse c .= max.(a * b .+ v, BFloat16(0.25))
+            @test Array(c) == max.(P .+ Float32.(V), 0.25f0)
+            W8, X8 = small(Int8, 64, 128), small(Int8, 128, 64)
+            d8 = NPUArray{Int8}(undef, 64, 64)
+            @fuse d8 .= shift_round_saturate.(Int8, NPUArray(W8) * NPUArray(X8) .+ Int32(-3), 1)
+            @test Array(d8) == shift_round_saturate.(Int8, Int32.(W8) * Int32.(X8) .- Int32(3), 1)
+            # Two products that store into one buffer through two arrays: the last wins.
+            As, Bs = [small(BFloat16, 32, 64) for _ in 1:3], [small(BFloat16, 64, 64) for _ in 1:3]
+            h, c = NPUArray{BFloat16}(undef, 32, 64), NPUArray{Float32}(undef, 32, 64)
+            @fuse begin
+                h .= BFloat16.(NPUArray(As[1]) * NPUArray(Bs[1]))
+                mul!(c, NPUArray(As[2]), NPUArray(Bs[2]))
+                reshape(c, 32, 64) .= NNlib.softmax(NPUArray(As[3]) * NPUArray(Bs[3]); dims = 1)
+            end
+            @test Array(c) ≈ NNlib.softmax(Float32.(As[3]) * Float32.(Bs[3]); dims = 1) rtol = 1.0e-2
+            # A convolution whose weights are what the one before it stores.
+            X1, W1, X2 = small(BFloat16, 9, 9, 1, 8), small(BFloat16, 5, 5, 1, 1), small(BFloat16, 9, 9, 1, 8)
+            y1, y2 = NPUArray{BFloat16}(undef, 5, 5, 1, 8), NPUArray{Float32}(undef, 5, 5, 8, 8)
+            x2 = NPUArray(X2)
+            @fuse begin
+                y1 .= BFloat16.(NNlib.conv(NPUArray(X1), NPUArray(W1)))
+                y2 .= NNlib.conv(x2, y1)
+            end
+            Y1 = BFloat16.(NNlib.conv(Float32.(X1), Float32.(W1)))
+            @test Array(y1) == Y1 && Array(y2) == NNlib.conv(Float32.(X2), Float32.(Y1))
+        end
+
         @testset "narrowing saturates and rounds halves upwards" begin
             a = Int32[-1000, -514, -513, -512, -6, -2, -1, 0, 1, 2, 5, 6, 506, 509, 510, 1000]
             a = repeat(a, 4)
