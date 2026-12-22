@@ -786,9 +786,10 @@ function dense_forms(M::Int, K::Int, N::Int, f, limit::Int, common = nothing)
         end
         return sort!(forms; by = form -> dense_time(form, M, K, N), alg = MergeSort)
     end
-    parts = Tuple{Int, Int}[(tm, Kp) for tm in heights for Kp in (part_columns(tm, K),) if Kp !== nothing]
-    # Weights of a number of columns that has no such divisor are padded.
-    isempty(parts) && (parts = Tuple{Int, Int}[(tm, (WEIGHT_TILE_ELEMENTS ÷ tm) ÷ 16 * 16) for tm in heights])
+    # Weights of a number of columns that has no such divisor for a height
+    # are padded in tiles of that height.
+    padded(tm) = (WEIGHT_TILE_ELEMENTS ÷ tm) ÷ 16 * 16
+    parts = Tuple{Int, Int}[(tm, something(part_columns(tm, K), padded(tm))) for tm in heights]
     for (tm, Kp) in parts
         # A grid point is a tile of columns: as many columns as leave one for
         # each core, and fewer where a core has no room for them.
