@@ -1892,14 +1892,15 @@ end
 function pack_weights!(packed::Vector{NPUArray}, run::TileRun, arrays::Vector{NPUArray}, numbers::Vector{Any})
     for (p, columns) in zip(run.packed, packed)
         w = arrays[p.w]
-        _bo_sync_from_device(w.bo)
+        host_read!(w)
         values = map(p.arguments) do q
             q < 0 && return numbers[-q]
-            _bo_sync_from_device(arrays[q].bo)
+            host_read!(arrays[q])
             arrays[q].data
         end
+        host_write!(columns)
         pack_conv_weights!(columns.data, w.data, values, p.kernel; p.flipped)
-        _bo_sync_to_device(columns.bo)
+        host_wrote!(columns)
     end
     return nothing
 end

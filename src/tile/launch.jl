@@ -541,6 +541,7 @@ function run_launch(launch::TileLaunch, arrays::Vector{NPUArray}, floats::Vector
         throw(KernelError("this launch takes $(length(launch.floats)) `Float32` arguments, and $(length(floats)) are given"))
     if !isempty(floats)
         # Only the host writes the header, whose words are 32 bits whatever its elements are.
+        host_write!(launch.header)
         header = launch.header.data
         GC.@preserve header begin
             words = Ptr{Float32}(pointer(header))
@@ -548,7 +549,7 @@ function run_launch(launch::TileLaunch, arrays::Vector{NPUArray}, floats::Vector
                 unsafe_store!(words, x, place)
             end
         end
-        _bo_sync_to_device(launch.header.bo)
+        host_wrote!(launch.header)
     end
     # The host buffers that the launch has no array for stay unset.
     passed = Vector{Union{Nothing, NPUArray}}(nothing, TILE_BUFFERS)
@@ -564,7 +565,7 @@ function run_launch(launch::TileLaunch, arrays::Vector{NPUArray}, floats::Vector
         end
     end
     # The arrays have the sizes and the element types that the sequence was made for.
-    run_sequence!(launch.sequence, passed; sync = false)
+    run_sequence!(launch.sequence, passed, fill(true, TILE_BUFFERS), fill(true, TILE_BUFFERS); async = false)
     for (b, a) in enumerate(arrays)
         stand_in = launch.padded[b]
         (stand_in === nothing || !launch.stores[b]) && continue

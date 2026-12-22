@@ -14,6 +14,10 @@ NPUArray
 Base.Array(::NPUArray)
 Base.reshape(::NPUArray{T}, ::NTuple{N, Int}) where {T, N}
 on_host
+synchronize
+@sync
+stream
+Stream
 ```
 
 ## Matrix products

@@ -1,0 +1,565 @@
+# Asynchronous launches: what waits for what, the syncs of the caches, errors at the
+# wait and work kept alive. The first testsets run on the host, with a device of
+# their own (`FakeRun`, `FakeBuffer`); the last ones run on the NPU when the machine
+# has one (see `npu_present.jl`).
+#
+#     julia --project=test test/stream.jl
+
+using IRON
+using Random: Xoshiro
+using Test
+
+include("npu_present.jl")
+include("stream_designs.jl")
+
+# --- a device on the host ---------------------------------------------------------
+# It keeps the order of runs on one context and none across contexts, as the NPU
+# does. Nothing depends on how long anything takes: a slow run ends when it is
+# waited for, or when a test ends it, and any other as soon as those before it on
+# its context have. So a run that should have waited for a slow one computes with
+# what was there before.
+
+mutable struct FakeContext
+    queue::Vector{Any}
+end
+FakeContext() = FakeContext(Any[])
+
+mutable struct FakeRun
+    context::FakeContext
+    effect::Any      # what it does to the device's memory when it ends
+    slow::Bool
+    fail::Bool
+    on_wait::Any     # called at every wait for it
+    ended::Bool
+    released::Bool
+end
+
+function fake_start(context, effect; slow, fail, on_wait)
+    run = FakeRun(context, effect, slow, fail, on_wait, false, false)
+    push!(context.queue, run)
+    end_quick!(context)
+    return run
+end
+
+function end_first!(context)
+    run = popfirst!(context.queue)
+    run.fail || run.effect()
+    run.ended = true
+    return nothing
+end
+
+function end_quick!(context)
+    while !isempty(context.queue) && !first(context.queue).slow
+        end_first!(context)
+    end
+    return nothing
+end
+
+# End `run`, the runs before it on its context, and the quick ones after it.
+function end!(run::FakeRun)
+    while !run.ended
+        end_first!(run.context)
+    end
+    return end_quick!(run.context)
+end
+
+IRON.run_finished(run::FakeRun) = run.ended
+function IRON.run_wait(run::FakeRun)
+    run.released && error("waited for a run that was released")
+    run.on_wait()
+    end!(run)
+    return run.fail ? "the device reports ERT_CMD_STATE_ERROR" : nothing
+end
+IRON.run_release!(run::FakeRun) = (run.ended || error("released a run that has not ended"); run.released = true; nothing)
+
+# The device's memory of a buffer, which only a sync makes the same as the host's.
+mutable struct FakeBuffer <: IRON.SimulatedBuffer
+    memory::Vector{Int32}
+    host::Vector{Int32}
+    to_device::Int
+    from_device::Int
+end
+IRON._bo_sync_to_device(b::FakeBuffer) = (copyto!(b.memory, b.host); b.to_device += 1; nothing)
+IRON._bo_sync_from_device(b::FakeBuffer) = (copyto!(b.host, b.memory); b.from_device += 1; nothing)
+
+function fake_array(x::Vector{Int32})
+    data = copy(x)
+    a = IRON.NPUArray{Int32, 1}(FakeBuffer(fill(typemin(Int32), length(x)), data, 0, 0), data)
+    IRON.host_wrote!(a)
+    return a
+end
+fake_array() = fake_array(zeros(Int32, 16))
+syncs(a) = (a.bo.to_device, a.bo.from_device)
+
+# Submit a run on `context` that computes `f.(from)` into `to`.
+function fake_run!(f, context, to, from; slow = false, fail = false, on_wait = Returns(nothing), prepare = Returns(nothing))
+    start(_, (out, in)) = (fake_start(context, () -> (out.memory .= f.(in.memory)); slow, fail, on_wait), Any[])
+    return IRON.submit_run!(prepare, start, context, Any[to, from], [true, false], [false, true]; reason = "the fake run did not complete")
+end
+
+# Two launches with a buffer in common, each a design and the arrays it reads and
+# writes, the first of them long: in all orders of reads and writes. The other is on
+# the same design or on another one, for which the device keeps no order.
+hazards(second) = (
+    "read after write" => ((:long, :a, :b), (second, :b, :c)),
+    "write after read" => ((:long, :b, :c), (second, :a, :b)),
+    "write after write" => ((:long, :a, :b), (second, :a, :b)),
+    "read after read" => ((:long, :a, :b), (second, :a, :c)),
+)
+
+# Launch `launches` with `launch!(design, from, to)` on arrays that `array` makes, of
+# numbers that `seed` gives, and say whether the arrays end up as if the launches
+# had run one after the other.
+function in_order(launch!, array, n, launches, seed)
+    rng = Xoshiro(seed)
+    expected = Dict(name => rand(rng, Int32(-1000):Int32(1000), n) for name in (:a, :b, :c))
+    arrays = Dict(name => array(x) for (name, x) in expected)
+    for (design, from, to) in launches
+        launch!(design, arrays[from], arrays[to])
+        expected[to] = STREAM_FUNCTIONS[design].(expected[from])
+    end
+    IRON.synchronize()
+    return all(Array(arrays[name]) == expected[name] for name in (:a, :b, :c))
+end
+
+@testset "asynchronous launches" begin
+    one, two = FakeContext(), FakeContext()
+    x0 = collect(Int32, 1:16)
+    failed = "ERT_CMD_STATE_ERROR"
+
+    @testset "$name on $(second === :long ? "one design" : "two designs")" for second in (:long, :one), (name, launches) in hazards(second)
+        contexts = Dict(:long => FakeContext(), :one => FakeContext())
+        works = IRON.Work[]
+        waited = Bool[]
+        @test in_order(fake_array, 16, launches, 1) do design, from, to
+            push!(works, fake_run!(STREAM_FUNCTIONS[design], contexts[design], to, from; slow = design === :long))
+            push!(waited, IRON.isdone(first(works)))
+        end
+        # Only another design, and only with something to wait for, waits.
+        @test last(waited) == (second === :one && name != "read after read")
+    end
+
+    @testset "the host waits for runs" begin
+        a, b = fake_array(x0), fake_array()
+        # To write what a run reads, through a reshape as well.
+        writes = (
+            a -> copyto!(a, zero(x0)), a -> fill!(a, 0), a -> IRON.on_host(d -> fill!(d, 0), a),
+            a -> fill!(reshape(a, 4, 4), 0),
+        )
+        for write! in writes
+            copyto!(a, x0)
+            w = fake_run!(add_one, one, b, a; slow = true)
+            write!(a)
+            @test IRON.isdone(w)
+            @test Array(b) == x0 .+ 1 && all(iszero, Array(a))
+        end
+        # To write what a run writes, and to read it, but not to read what it reads.
+        fake_run!(add_one, one, b, a; slow = true)
+        fill!(b, -1)
+        @test all(==(-1), Array(b))
+        w = fake_run!(add_one, one, b, a; slow = true)
+        @test all(iszero, Array(a)) && !IRON.isdone(w)
+        @test all(==(1), Array(reshape(b, 4, 4))) && IRON.isdone(w)
+        fake_run!(add_one, one, b, a; slow = true)
+        IRON.synchronize(reshape(a, 4, 4))
+        @test isempty(IRON.UNFINISHED)
+    end
+
+    @testset "syncs of the caches" begin
+        a, b = fake_array(x0), fake_array()
+        # What the host wrote goes to the device once, before a run that uses it.
+        @test syncs(a) == (0, 0)
+        fake_run!(add_one, one, b, a)
+        fake_run!(add_one, one, b, a)
+        @test syncs(a) == (1, 0)
+        # What a run wrote comes back once, when the host reads it.
+        @test syncs(b)[2] == 0
+        @test Array(b) == Array(b) == x0 .+ 1
+        @test syncs(b)[2] == 1
+        # What a run wrote is not sent again for the next run.
+        sent = syncs(b)[1]
+        fake_run!(add_one, one, a, b)
+        @test syncs(b) == (sent, 1)
+        @test Array(a) == x0 .+ 2 && syncs(a) == (1, 1)
+        # A host write goes again, and one of a part of what a run wrote keeps the
+        # rest of it.
+        fake_run!(add_one, one, b, a)
+        IRON.on_host(d -> (d[1] = 100), b)
+        @test syncs(b) == (sent, 2)
+        fake_run!(add_one, one, a, b)
+        @test syncs(b) == (sent + 1, 2)
+        @test Array(a) == [101; x0[2:end] .+ 4]
+        # Only a read leaves the two in sync.
+        IRON.on_host(sum, a; write = false)
+        fake_run!(add_one, one, b, a)
+        @test syncs(a) == (1, 2)
+    end
+
+    @testset "work for the host after a run" begin
+        a, b, c, d = fake_array(x0), fake_array(), fake_array(), fake_array()
+        # The device has what c holds before the copy.
+        fake_run!(add_one, two, d, c)
+        w = fake_run!(add_one, one, b, a; slow = true)
+        from, to = b.data, c.data
+        host = IRON.defer_host!(() -> copyto!(to, from), b, c; reason = "the copy did not complete")
+        @test !IRON.isdone(host) && !IRON.isdone(w)
+        # A run that reads c has the copy made first, after the run.
+        fake_run!(add_two, two, d, c)
+        @test IRON.isdone(host) && Array(d) == x0 .+ 3
+        IRON.synchronize()
+    end
+
+    @testset "every task has a stream of its own" begin
+        @test IRON.stream() === IRON.stream()
+        results = map(1:4) do t
+            Threads.@spawn begin
+                local context, a, b = FakeContext(), fake_array(x0 .* Int32(t)), fake_array()
+                for _ in 1:10
+                    fake_run!(add_one, context, b, a; slow = true)
+                    fake_run!(identity, context, a, b; slow = true)
+                end
+                s = IRON.stream()
+                pending = length(s.pending)
+                IRON.synchronize()
+                (Array(a), pending, isempty(s.pending), s)
+            end
+        end
+        results = fetch.(results)
+        @test all(r[1] == x0 .* Int32(t) .+ 10 && r[2] == 20 && r[3] for (t, r) in enumerate(results))
+        @test allunique(objectid(r[4]) for r in results)
+    end
+
+    @testset "how much is unfinished" begin
+        # A run that a task left, and that has ended, is finished by the next
+        # submission of another.
+        a = fake_array(x0)
+        w = fetch(Threads.@spawn fake_run!(add_one, FakeContext(), fake_array(), a; slow = true))
+        end!(w.run)
+        @test !IRON.isdone(w)
+        fake_run!(add_one, one, fake_array(), a)
+        @test IRON.isdone(w)
+        IRON.synchronize()
+        # Beyond `MAX_PENDING`, a submission waits for the oldest run and no other.
+        works = [fake_run!(add_one, one, fake_array(), a; slow = true) for _ in 1:IRON.MAX_PENDING]
+        @test !any(IRON.isdone, works)
+        push!(works, fake_run!(add_one, one, fake_array(), a; slow = true))
+        @test IRON.isdone.(works) == [true; falses(IRON.MAX_PENDING)]
+        IRON.synchronize()
+        @test all(IRON.isdone, works)
+    end
+
+    @testset "an error is thrown where its result is used" begin
+        a, b, c = fake_array(x0), fake_array(), fake_array()
+        fail!(context, to, from) = fake_run!(add_one, context, to, from; slow = true, fail = true)
+        # By the reads of what the run was to store and of what follows from it,
+        # and not again by `synchronize`.
+        fail!(one, b, a)
+        fake_run!(add_one, one, c, b)
+        @test_throws "the fake run did not complete: the device reports $failed" Array(b)
+        @test_throws "as a launch whose result it reads failed: the device reports $failed" Array(c)
+        @test IRON.synchronize() === nothing
+        # The result of the later run alone reports it too.
+        fail!(one, b, a)
+        fake_run!(add_one, one, c, b)
+        @test_throws "as a launch whose result it reads failed" Array(c)
+        @test IRON.synchronize() === nothing
+        fail!(one, b, a)
+        w = fake_run!(add_one, one, c, b)
+        @test_throws "as a launch whose result it reads failed" IRON.finish!(w; throw = true)
+        @test IRON.synchronize() === nothing
+        # By `synchronize`, once, if nothing else did.
+        fail!(one, b, a)
+        fill!(b, 0)
+        @test_throws failed IRON.synchronize()
+        @test IRON.synchronize() === nothing
+        @test all(iszero, Array(b))
+        # By the wait for the run itself, once.
+        w = fail!(one, b, a)
+        @test_throws failed IRON.finish!(w; throw = true)
+        @test IRON.finish!(w; throw = true) === w && IRON.synchronize() === nothing
+        # In the task that submitted the run also if another one had it thrown.
+        for check in (w -> IRON.finish!(w; throw = true), _ -> IRON.synchronize())
+            w = fail!(one, b, a)
+            @test fetch(
+                Threads.@spawn try
+                    Array(b)
+                catch err
+                    err
+                end
+            ) isa ErrorException
+            @test_throws failed check(w)
+        end
+        @test IRON.synchronize() === nothing
+        # By a run on another design that reads the result, which is not started.
+        fail!(one, b, a)
+        @test_throws "has no defined contents: the fake run" fake_run!(add_one, two, c, b)
+        @test IRON.synchronize() === nothing
+        # So also if the failure is found only while the run is being submitted.
+        fill!(b, 0)
+        w = fail!(one, b, a)
+        @test_throws "has no defined contents: the fake run" fake_run!(add_one, one, c, b; prepare = () -> IRON.finish!(w))
+    end
+
+    @testset "what stores all of a buffer defines it" begin
+        a, b, c = fake_array(x0), fake_array(), fake_array()
+        # The run between the one that fails and the last one read what the first
+        # left.
+        for last_context in (one, two)
+            fake_run!(add_one, one, b, a; slow = true, fail = true)
+            last_context === one && fake_run!(add_one, one, c, b)
+            fake_run!(add_two, last_context, b, a)
+            @test Array(b) == x0 .+ 2
+            last_context === one && @test_throws "a launch whose result it reads failed" Array(c)
+            last_context === two && @test_throws failed IRON.synchronize()
+        end
+        # A copy of what a failed run stores is not made.
+        fake_run!(add_one, one, b, a; slow = true, fail = true)
+        called = Ref(false)
+        IRON.defer_host!(() -> (called[] = true), b, c; reason = "the copy did not complete")
+        @test_throws "the copy did not complete, as a launch" Array(c)
+        @test !called[]
+        # A copy that throws fails like a run.
+        IRON.defer_host!(() -> error("no copy"), a, c; reason = "the copy did not complete")
+        @test_throws "the copy did not complete: no copy" Array(c)
+        @test IRON.synchronize() === nothing
+    end
+
+    @testset "a wait that is cut short" begin
+        a, b, c = fake_array(x0), fake_array(), fake_array()
+        # The run is still under way: it stays registered and is not released, and
+        # the next wait takes it up.
+        armed = Ref(true)
+        w = fake_run!(add_one, one, b, a; slow = true, on_wait = () -> armed[] && (armed[] = false; throw(InterruptException())))
+        @test_throws InterruptException fill!(a, 0)
+        @test !IRON.isdone(w) && w in IRON.UNFINISHED && !w.run.released && b.undefined === nothing
+        @test Array(b) == x0 .+ 1
+        # So does a copy that is interrupted.
+        armed = Ref(true)
+        to, from = c.data, b.data
+        IRON.defer_host!(b, c; reason = "the copy did not complete") do
+            armed[] && (armed[] = false; throw(InterruptException()))
+            copyto!(to, from)
+        end
+        @test_throws InterruptException Array(c)
+        @test Array(c) == x0 .+ 1
+        # An error of the wait for a run that has ended is the run's.
+        w = fake_run!(add_one, one, b, a; on_wait = () -> error("no state"))
+        @test_throws "the fake run did not complete: no state" IRON.finish!(w; throw = true)
+        @test isempty(IRON.UNFINISHED)
+    end
+
+    @testset "a run that cannot be waited for" begin
+        a, b, c = fake_array(x0), fake_array(), fake_array()
+        context = FakeContext()
+        w = fake_run!(add_one, context, b, a; slow = true, on_wait = () -> error("device gone"))
+        fake_run!(add_one, context, c, b; slow = true, on_wait = () -> error("device gone"))
+        # It fails like any other, and nothing waits for it again.
+        @test_throws "cannot be used again, as the NPU may still write its memory: the fake run did not complete: device gone" Array(b)
+        @test_throws "Allocate a new array" Array(c)
+        @test isempty(IRON.UNFINISHED) && IRON.synchronize() === nothing
+        # What it writes is not used again, also through a reshape; what it reads is.
+        for write! in (b -> fill!(b, 0), b -> copyto!(b, x0), b -> IRON.on_host(first, reshape(b, 4, 4)))
+            @test_throws "Allocate a new array" write!(b)
+        end
+        @test_throws "Allocate a new array" fake_run!(add_one, one, b, a)
+        @test_throws "Allocate a new array" IRON.defer_host!(() -> nothing, a, b; reason = "")
+        @test all(iszero, Array(fill!(a, 0)))
+        # Its design is not used again, and other designs are.
+        d = fake_array()
+        @test_throws "Restart Julia" fake_run!(add_one, context, d, a)
+        fake_run!(add_one, one, d, a)
+        @test all(==(1), Array(d))
+        # It is kept with all it uses, and never released.
+        @test w in IRON.LOST && w.run isa FakeRun && !w.run.released && length(w.bos) == 2 && !isempty(w.keep)
+        empty!(IRON.LOST)
+    end
+
+    @testset "the end of the process" begin
+        a = fake_array(x0)
+        # It finishes what has ended, in any order, and gives up on what does not end.
+        stuck = fake_run!(add_one, two, fake_array(), a; slow = true)
+        ended = [fake_run!(add_one, one, fake_array(), a) for _ in 1:3]
+        @test !any(IRON.isdone, ended)
+        @test (@elapsed IRON.finish_at_exit(; seconds = 0.05)) < 5
+        @test all(IRON.isdone, ended) && !IRON.isdone(stuck)
+        # Runs may take longer together than one is waited for: here each ends 0.3 s
+        # after the one before it.
+        runs = [stuck; [fake_run!(add_one, two, fake_array(), a; slow = true) for _ in 1:3]]
+        ender = Threads.@spawn foreach(w -> (sleep(0.3); end!(w.run)), runs)
+        IRON.finish_at_exit(; seconds = 0.9)
+        @test all(IRON.isdone, runs)
+        wait(ender)
+        # It does not throw.
+        broken = fake_run!(add_one, one, fake_array(), a; on_wait = () -> throw(InterruptException()))
+        @test !IRON.isdone(broken)
+        @test IRON.finish_at_exit() === nothing && !IRON.isdone(broken)
+        broken.run.on_wait = Returns(nothing)
+        IRON.synchronize()
+    end
+
+    @testset "tasks that share an array" begin
+        # A run that is submitted while the host writes the array is waited for, and
+        # what the host wrote is the newer.
+        a, b = fake_array(x0), fake_array()
+        w = Ref{Any}()
+        IRON.on_host(b) do d
+            w[] = fake_run!(add_one, one, b, a; slow = true)
+            fill!(d, 5)
+        end
+        @test IRON.isdone(w[]) && IRON.buffer_state(b).newer == IRON.HOST_NEWER
+        # One that is submitted while the host waits to read is waited for too.
+        w[] = fake_run!(add_one, one, b, a; slow = true, on_wait = () -> (w[] = fake_run!(add_two, one, b, a; slow = true)))
+        @test Array(b) == x0 .+ 2 && IRON.isdone(w[])
+    end
+
+    @testset "unfinished work keeps what it uses alive" begin
+        finalized = Ref(0)
+        submit_dropped() = (a = fake_array(x0); finalizer(_ -> (finalized[] += 1), a); fake_run!(add_one, one, fake_array(), a; slow = true); nothing)
+        foreach(_ -> submit_dropped(), 1:5)
+        GC.gc(true)
+        @test finalized[] == 0
+        IRON.synchronize()
+        foreach(_ -> GC.gc(true), 1:2)
+        @test finalized[] == 5
+    end
+
+    @testset "closing a design waits for its runs" begin
+        a = fake_array(x0)
+        w1 = fake_run!(add_one, one, fake_array(), a; slow = true)
+        w2 = fake_run!(add_one, two, fake_array(), a; slow = true)
+        IRON.finish_context!(one)
+        @test IRON.isdone(w1) && !IRON.isdone(w2)
+        IRON.synchronize()
+    end
+
+    @testset "run counts" begin
+        a, first_design, second_design = fake_array(x0), FakeContext(), FakeContext()
+        local value, elapsed
+        # The first round compiles what the second one times.
+        for _ in 1:2
+            IRON.reset_run_counts!()
+            elapsed = @elapsed value = IRON.@sync begin
+                foreach(_ -> fake_run!(add_one, first_design, fake_array(), a; slow = true, on_wait = () -> sleep(0.1)), 1:2)
+                fake_run!(add_one, second_design, fake_array(), a)
+                7
+            end
+        end
+        @test value == 7 && isempty(IRON.UNFINISHED)
+        @test IRON.run_counts().runs == 3 && IRON.run_counts().switches == 2
+        # The time in which several runs are under way counts once.
+        @test 0.2 <= IRON.run_counts().seconds <= elapsed
+    end
+end
+
+if npu_present()
+    @testset "asynchronous launches on the NPU" begin
+        designs = map(stream_design, STREAM_FUNCTIONS)
+        (; one, two, long) = designs
+        x0 = rand(Xoshiro(1), Int32(-1000):Int32(1000), 1024)
+        a, b, c = NPUArray(x0), NPUArray(zero(x0)), NPUArray(zero(x0))
+        # All designs are open before anything counts on when their runs start.
+        foreach(design -> IRON.run!(design, a, b), designs)
+
+        @testset "$name on $(second === :long ? "one design" : "two designs")" for second in (:long, :one), (name, launches) in hazards(second)
+            launch!(design, from, to) = IRON.submit!(designs[design], Any[from, to], [false, true], [true, false])
+            # Other numbers every time: what a launch before left is not right. Without
+            # the wait across designs, the NPU gets some of them wrong, not all.
+            @test all(seed -> in_order(launch!, NPUArray, 1024, launches, seed), 1:100)
+        end
+
+        @testset "chains of runs" begin
+            for (other, sum) in ((one, 100), (two, 150))
+                copyto!(a, x0)
+                for _ in 1:50
+                    IRON.run!(one, a, b; sync = false, async = true)
+                    IRON.run!(other, b, a; sync = false, async = true)
+                end
+                @test Array(a) == x0 .+ sum
+            end
+        end
+
+        @testset "a host write while a run reads" begin
+            for write! in (a -> fill!(a, 7), a -> IRON.on_host(d -> fill!(d, 7), reshape(a, 32, 32)))
+                copyto!(a, x0)
+                IRON.run!(long, a, b; async = true)
+                write!(a)
+                @test Array(b) == steps.(x0) && all(==(7), Array(a))
+            end
+        end
+
+        @testset "several tasks" begin
+            tasks = map(1:4) do t
+                Threads.@spawn begin
+                    local x, y = NPUArray(x0 .* Int32(t)), NPUArray(zero(x0))
+                    for _ in 1:10
+                        IRON.run!(isodd(t) ? one : two, x, y; async = true)
+                        IRON.run!(one, y, x; async = true)
+                    end
+                    Array(x)
+                end
+            end
+            @test all(fetch(task) == x0 .* Int32(t) .+ Int32(isodd(t) ? 20 : 30) for (t, task) in enumerate(tasks))
+        end
+
+        @testset "arrays dropped while runs use them" begin
+            kept = NPUArray(zero(x0))
+            for i in 1:20
+                x, y = NPUArray(x0), NPUArray(zero(x0))
+                IRON.run!(long, x, y; async = true)
+                IRON.run!(one, y, i == 20 ? kept : NPUArray(zero(x0)); async = true)
+                GC.gc(false)
+            end
+            GC.gc(true)
+            @test Array(kept) == steps.(x0) .+ 1
+            IRON.synchronize()
+            @test isempty(IRON.UNFINISHED)
+        end
+
+        @testset "designs closed with runs under way" begin
+            copyto!(a, x0)
+            foreach(_ -> IRON.run!(long, a, b; async = true), 1:5)
+            IRON.close_design!(long)
+            @test all(w -> w.context !== long, IRON.UNFINISHED)
+            @test Array(b) == steps.(x0)
+            # It opens again, and `run!` waits by default.
+            IRON.run!(long, b, c)
+            @test isempty(IRON.stream().pending)
+            @test Array(c) == steps.(steps.(x0))
+            # More designs than stay open, twice, with the runs of all under way.
+            many = [stream_design(steps) for _ in 1:(IRON.MAX_OPEN_DESIGNS + 2)]
+            xs = [NPUArray(x0 .+ Int32(i)) for i in eachindex(many)]
+            ys = [NPUArray(zero(x0)) for _ in many]
+            for _ in 1:2
+                foreach((d, x, y) -> IRON.run!(d, x, y; async = true), many, xs, ys)
+            end
+            @test IRON.run_counts().designs <= IRON.MAX_OPEN_DESIGNS
+            @test all(Array(y) == steps.(x0 .+ Int32(i)) for (i, y) in enumerate(ys))
+            foreach(IRON.close_design!, (many..., designs...))
+            # One with a run that was given up on is not freed, and does not run again.
+            design = first(many)
+            IRON.run!(design, a, b; async = true)
+            w = last(IRON.stream().pending)
+            IRON.synchronize()
+            w.cause = "it was given up on"
+            push!(IRON.LOST, w)
+            IRON.close_design!(design)
+            @test design.kernel !== nothing
+            @test_throws "Restart Julia" IRON.run!(design, a, b)
+            empty!(IRON.LOST)
+            IRON.close_design!(design)
+            @test design.kernel === nothing
+        end
+
+        @testset "a process ends with runs under way" begin
+            script = """
+            include($(repr(joinpath(@__DIR__, "stream_designs.jl"))))
+            long, x = stream_design(steps), NPUArray(zeros(Int32, 1024))
+            foreach(_ -> IRON.run!(long, x, NPUArray{Int32}(undef, 1024); async = true), 1:20)
+            print(length(IRON.UNFINISHED) > 0)
+            """
+            process = `$(Base.julia_cmd()) --project=$(Base.active_project()) --startup-file=no -e $script`
+            out = IOBuffer()
+            @test success(pipeline(process; stdout = out)) && String(take!(out)) == "true"
+        end
+    end
+end

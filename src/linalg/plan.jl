@@ -1509,6 +1509,7 @@ end
 # of a design laid out as `layout`. Where A is decoded, they go into its tiles as
 # bytes (see `write_arguments!`).
 function gather_arguments!(gathered::Staged, arguments::Vector{Any}, product::StageInfo, layout::MatMulLayout, stage::MatMulStage)
+    host_write!(gathered.padded)
     decoded = is_decoded(layout.a)
     values = decoded ? zeros(operand_type(product), stage.M, length(arguments)) : nothing
     for (q, x) in enumerate(arguments)
@@ -1519,28 +1520,30 @@ function gather_arguments!(gathered::Staged, arguments::Vector{Any}, product::St
         column = if x isa Number
             fill(x, product.size[1])
         else
-            _bo_sync_from_device(x.bo)
+            host_read!(x)
             vec(x.data)
         end
         decoded ? copy_blocks!(view(values, :, q), column, gathered, false) :
             gather!(gathered, q, column)
     end
     decoded && write_arguments!(gathered.padded.data, values, layout.m, chunk_rows(layout.a, layout.m))
-    _bo_sync_to_device(gathered.padded.bo)
+    host_wrote!(gathered.padded)
     return nothing
 end
 
 function stage_in!(s::Staged, x::NPUArray)
-    _bo_sync_from_device(x.bo)
+    host_read!(x)
+    host_write!(s.padded)
     copy_blocks!(s.padded.data, x.data, s, false)
-    _bo_sync_to_device(s.padded.bo)
+    host_wrote!(s.padded)
     return nothing
 end
 
 function stage_out!(x::NPUArray, s::Staged)
-    _bo_sync_from_device(s.padded.bo)
+    host_read!(s.padded)
+    host_write!(x)
     copy_blocks!(s.padded.data, x.data, s, true)
-    _bo_sync_to_device(x.bo)
+    host_wrote!(x)
     return nothing
 end
 

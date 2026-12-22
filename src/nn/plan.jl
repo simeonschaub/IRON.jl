@@ -163,9 +163,10 @@ end
 function stage_images!(padded::Vector{NPUArray}, convolutions::AbstractVector{StageInfo}, arrays::Vector{Any})
     for i in Iterators.flatten(staged_images(convolutions))
         x = arrays[i]
-        _bo_sync_from_device(x.bo)
+        host_read!(x)
+        host_write!(padded[i])
         copyto!(padded[i].data, 1, x.data, 1, length(x.data))
-        _bo_sync_to_device(padded[i].bo)
+        host_wrote!(padded[i])
     end
     return nothing
 end
@@ -361,18 +362,19 @@ conv_buffers(convolutions::Vector{StageInfo}) = maximum(c -> max(c.arrays[1], c.
 design(plan::ConvPlan) = plan.sequence.design
 
 function launch!(plan::ConvPlan, convolutions::Vector{StageInfo}, arrays::Vector{Any}, numbers::Vector{Any})
+    host_write!(plan.weights)
     weights = plan.weights.data
     for (s, (c, kernel)) in enumerate(zip(convolutions, plan.layout.kernels))
         w = arrays[c.arrays[2]]
-        _bo_sync_from_device(w.bo)
+        host_read!(w)
         values = map(stage_arguments(c, arrays, numbers)) do a
             a isa NPUArray || return a
-            _bo_sync_from_device(a.bo)
+            host_read!(a)
             a.data
         end
         pack_conv_weights!(view(weights, :, :, s), w.data, values, kernel; flipped = c.size[3])
     end
-    _bo_sync_to_device(plan.weights.bo)
+    host_wrote!(plan.weights)
     padded = plan.padded
     if padded === nothing
         run!(plan.sequence, arrays[1:conv_buffers(convolutions)]..., plan.weights, plan.header; sync = false)
@@ -385,9 +387,10 @@ function launch!(plan::ConvPlan, convolutions::Vector{StageInfo}, arrays::Vector
     run!(plan.sequence, padded..., plan.weights, plan.header; sync = false)
     for i in results
         y = arrays[i]
-        _bo_sync_from_device(padded[i].bo)
+        host_read!(padded[i])
+        host_write!(y)
         copyto!(y.data, 1, padded[i].data, 1, length(y.data))
-        _bo_sync_to_device(y.bo)
+        host_wrote!(y)
     end
     return nothing
 end

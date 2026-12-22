@@ -30,31 +30,38 @@ Scalar indexing is disallowed by default -- touching one element still crosses t
 the device and back to keep the host mapping coherent -- so wrap any deliberate
 scalar access in `@allowscalar` (re-exported from GPUArraysCore).
 
-An array that a matrix product was to store into, in a launch that failed or
-was not run because the run of statements it was in failed, has no defined
-contents: reading it, or running a design on it, is an error until all of it is
-stored into again (with `fill!`, `copyto!` from an `Array`, or as the
-destination of a product).
+Launches run asynchronously, in the order of the task's stream (see
+[`IRON.synchronize`](@ref)): reading an array on the host (`Array`, `copyto!` to
+an `Array`, `getindex`, `show`, [`IRON.on_host`](@ref)) waits for the runs that
+write it, and writing it (`setindex!`, `fill!`, `copyto!` from an `Array`) for
+those that read or write it.
+
+An array that a launch was to store into, in a launch that failed or was not
+run because the run of statements it was in failed, has no defined contents:
+reading it, or running a design on it, is an error until all of it is stored
+into again (with `fill!`, `copyto!` from an `Array`, or as the destination of a
+product). A launch is found to have failed when it is waited for.
 That is so of the buffer: an array and its `reshape`s have defined contents
 together, whichever of them a launch was to store into and whenever the
 `reshape` was made.
 """
 mutable struct NPUArray{T, N} <: AbstractGPUArray{T, N}
-    bo::Union{XRT.XRTWrap.BO, Nothing}  # XRT buffer object (owned; freed with the array by the GC)
+    # XRT buffer object (owned; freed with the array by the GC)
+    bo::Union{XRT.XRTWrap.BO, SimulatedBuffer, Nothing}
     data::Array{T, N}   # host mapping of the buffer's memory (own = false)
-    # Why the contents are not defined, when a launch that was to store into the
-    # buffer failed; `nothing` otherwise. The arrays of one buffer share it, and
-    # it is read and set as the property `undefined`.
-    state::Base.RefValue{Union{Nothing, String}}
-    NPUArray{T, N}(bo, data::Array{T, N}, state = Ref{Union{Nothing, String}}(nothing)) where {T, N} =
+    # What the arrays of one buffer share (see `BufferState`): why the contents
+    # are not defined, read and set as the property `undefined`; which side wrote
+    # the buffer last; and the unfinished work that uses it.
+    state::BufferState
+    NPUArray{T, N}(bo, data::Array{T, N}, state::BufferState = BufferState()) where {T, N} =
         new{T, N}(bo, data, state)
 end
 
 Base.propertynames(::NPUArray) = (:bo, :data, :undefined)
 Base.getproperty(a::NPUArray, name::Symbol) =
-    name === :undefined ? getfield(a, :state)[] : getfield(a, name)
+    name === :undefined ? getfield(a, :state).undefined : getfield(a, name)
 function Base.setproperty!(a::NPUArray, name::Symbol, value)
-    name === :undefined && return getfield(a, :state)[] = value
+    name === :undefined && return (undefine!(getfield(a, :state), value); value)
     return setfield!(a, name, convert(fieldtype(typeof(a), name), value))
 end
 
@@ -66,9 +73,30 @@ buffer_key(x::NPUArray) = isempty(x.data) ? objectid(x) : UInt(pointer(x.data))
 # `reshape` of the other.
 same_buffer(x::NPUArray, y::NPUArray) = x === y || buffer_key(x) == buffer_key(y)
 
-# Fail if `a` has no defined contents (see `NPUArray`).
+# The error of the launch that left `a` undefined, if that is why, is being thrown.
+function report_failed!(a::NPUArray)
+    failed = buffer_state(a).failed
+    failed === nothing || @lock STATE_LOCK mark_reported!(failed)
+    return nothing
+end
+
+# Fail if the NPU may still write the buffer of `a`, for a launch that could not be
+# waited for (see `LOST`): it cannot be stored into again either.
+function check_memory(a::NPUArray)
+    buffer_state(a).lost || return nothing
+    report_failed!(a)
+    return error(
+        "IRON: this $(summary(a)) cannot be used again, as the NPU may still write its memory: \
+        $(a.undefined). Allocate a new array in its place"
+    )
+end
+
+# Fail if `a` has no defined contents (see `NPUArray`). If that is as a launch
+# failed, this is where its error is thrown.
 function check_defined(a::NPUArray)
     a.undefined === nothing && return nothing
+    check_memory(a)
+    report_failed!(a)
     return error(
         "IRON: this $(summary(a)) has no defined contents: $(a.undefined). Store into \
         all of it (`fill!`, `copyto!` from an `Array`, or as the destination of a \
@@ -79,7 +107,7 @@ end
 function NPUArray(A::AbstractArray{T, N}) where {T, N}
     a = _npu_empty(T, size(A))
     copyto!(a.data, A)
-    _bo_sync_to_device(a.bo)
+    host_wrote!(a)
     return a
 end
 
@@ -105,14 +133,14 @@ buffer(a::NPUArray) = a.bo
 Base.size(a::NPUArray) = size(a.data)
 Base.IndexStyle(::Type{<:NPUArray}) = IndexLinear()
 
-# Scalar access keeps the host mapping coherent with the device: a read syncs the
-# buffer back first, a write syncs it out after.
+# Scalar access keeps the host mapping coherent with the device: a read waits for
+# the runs that write the buffer and syncs it back, a write waits for those that
+# use it, and the device is given it before it next reads it.
 function Base.getindex(a::NPUArray, i::Int)
     @boundscheck checkbounds(a, i)
     GPUArraysCore.assertscalar("getindex")
     flush!()
-    check_defined(a)
-    _bo_sync_from_device(a.bo)
+    host_read!(a)
     return @inbounds a.data[i]
 end
 
@@ -120,9 +148,10 @@ function Base.setindex!(a::NPUArray{T}, v, i::Int) where {T}
     @boundscheck checkbounds(a, i)
     GPUArraysCore.assertscalar("setindex!")
     flush!()
+    host_write!(a)
     check_defined(a)
     @inbounds a.data[i] = convert(T, v)
-    _bo_sync_to_device(a.bo)
+    host_wrote!(a)
     return a
 end
 
@@ -155,8 +184,7 @@ Copy an NPU-resident buffer back to a host `Array`.
 """
 function Base.Array(a::NPUArray)
     flush!()
-    check_defined(a)
-    _bo_sync_from_device(a.bo)
+    host_read!(a)
     return copy(a.data)
 end
 Base.collect(a::NPUArray) = Array(a)
@@ -165,8 +193,7 @@ Base.collect(a::NPUArray) = Array(a)
 # direction needs and no intermediate array.
 function Base.copyto!(dst::Array, src::NPUArray)
     flush!()
-    check_defined(src)
-    _bo_sync_from_device(src.bo)
+    host_read!(src)
     copyto!(dst, src.data)
     return dst
 end
@@ -174,10 +201,11 @@ Base.copyto!(dst::AbstractArray, src::NPUArray) = copyto!(dst, Array(src))
 
 function Base.copyto!(dst::NPUArray, src::Array)
     flush!()
+    host_write!(dst)
     length(src) == length(dst) || check_defined(dst)
     copyto!(dst.data, src)
     dst.undefined = nothing
-    _bo_sync_to_device(dst.bo)
+    host_wrote!(dst)
     return dst
 end
 
@@ -187,29 +215,32 @@ end
 Call `f(data)` with the host's `Array` of the memory of `a` and return what it
 returns: the way to read or write a part of an array without copying all of it,
 such as a row that is appended to a cache. What a [`@fuse`](@ref) expression has
-collected runs first. With `read`, the default, `data` has what the NPU last
-stored; with `write`, the default, the NPU is given what `f` leaves in it.
-Without `read`, `data` holds what the host last had of the array, so that is
-for an array that `f` writes whole, or that the NPU does not store into.
+collected runs first, and the runs that write the array (and with `write`, also
+those that read it) are waited for. With `read`, the default, `data` has what the
+NPU last stored; with `write`, the default, the NPU is given what `f` leaves in it.
+Without `read`, `f` is not to use what `data` holds before it writes it.
 `data` is not to be used after `f` returns. For an `Array`, `f` is called with
 the array itself, so that code written for either runs on both.
 """
 function on_host(f, a::NPUArray; read::Bool = true, write::Bool = true)
     flush!()
+    host_sync!(a; write)
     check_defined(a)
-    read && _bo_sync_from_device(a.bo)
-    result = f(a.data)
-    write && _bo_sync_to_device(a.bo)
-    return result
+    try
+        return f(a.data)
+    finally
+        write && host_wrote!(a)
+    end
 end
 
 on_host(f, a::Array; read::Bool = true, write::Bool = true) = f(a)
 
 function Base.fill!(a::NPUArray{T}, v) where {T}
     flush!()
+    host_write!(a)
     fill!(a.data, convert(T, v))
     a.undefined = nothing
-    _bo_sync_to_device(a.bo)
+    host_wrote!(a)
     return a
 end
 

@@ -12,6 +12,7 @@
 # (an NPUArray built over a plain host array), which has nothing to sync or map.
 
 const Bo = XRT.XRTWrap.BO
+
 const _TO_DEVICE = XRT.XRTWrap.BOSyncDirection.TO_DEVICE
 const _FROM_DEVICE = XRT.XRTWrap.BOSyncDirection.FROM_DEVICE
 
@@ -49,10 +50,10 @@ end
 # The bank XRT assigns to a kernel argument.
 _group_id(kernel, argno::Integer) = XRT.XRTWrap.group_id(kernel, Cint(argno))
 
-# Launch: the fixed NPU argument layout is opcode (3), instruction BO, instruction
-# word count, then the data BOs in order. Scalars go as 64-bit; XRT copies only as
-# many bytes as the kernel's argument declares.
-function _run(kernel, instr::Bo, ninstr::Integer, args::Vector{<:Union{Nothing, Bo}})
+# Start a run: the fixed NPU argument layout is opcode (3), instruction BO,
+# instruction word count, then the data BOs in order. Scalars go as 64-bit; XRT
+# copies only as many bytes as the kernel's argument declares.
+function start_run(kernel, instr::Bo, ninstr::Integer, args::AbstractVector)
     run = XRT.Run(kernel)
     XRT.set_arg!(run, 0, UInt64(3))
     XRT.set_arg!(run, 1, instr)
@@ -61,16 +62,25 @@ function _run(kernel, instr::Bo, ninstr::Integer, args::Vector{<:Union{Nothing, 
         bo === nothing || XRT.set_arg!(run, 2 + i, bo)
     end
     XRT.start(run)
-    state = XRT.wait(run)
-    # The run holds on to the kernel's hardware context until it is released.
-    finalize(run)
-    # A launch that the driver gave up on has not written its results.
-    state == XRT.XRTWrap.ErtCmdState.COMPLETED || error(
-        "IRON: the launch did not complete: the device reports $state. The buffers \
-        of its results are not valid"
-    )
-    return nothing
+    return run
 end
+
+const ERT = XRT.XRTWrap.ErtCmdState
+const RUNNING_STATES = (ERT.NEW, ERT.QUEUED, ERT.SUBMITTED, ERT.RUNNING)
+
+run_finished(run::XRT.XRTWrap.Run) = XRT.XRTWrap.state(run) ∉ RUNNING_STATES
+
+# A run that the driver gave up on has not written its results.
+function run_wait(run::XRT.XRTWrap.Run)
+    state = XRT.wait(run)
+    return state == ERT.COMPLETED ? nothing : "the device reports $state"
+end
+
+# The run holds on to the kernel's hardware context until it is released.
+run_release!(run::XRT.XRTWrap.Run) = (finalize(run); nothing)
+
+# Why the buffers a launch was to store into have no defined contents when it fails.
+const LAUNCH_FAILED = "the launch that was to store into it did not complete"
 
 # --- process-wide device -----------------------------------------------------
 # One device handle, opened on first use and shared by every buffer and launch --
@@ -79,10 +89,9 @@ end
 
 const _DEVICE = Ref{Union{XRT.XRTWrap.Device, Nothing}}(nothing)
 
-# Held while the device is opened, while a design is opened or closed, and for the
-# whole of a launch. The array runs one design at a time in any case, so tasks
-# that launch lose nothing by taking turns, and a design is never closed to make
-# room for another while a launch of it is under way.
+# Held while the device is opened, while a design is opened or closed, and while
+# a run is submitted (see `submit_run!`); not while a run is waited for. A design
+# that is closed has its unfinished runs waited for first.
 const DEVICE_LOCK = ReentrantLock()
 
 function _device!()
@@ -469,9 +478,14 @@ const OPEN_DESIGNS = WeakRef[]
 Release the hardware context of `compiled` and what was opened with it: its
 instruction buffer and those of the [`Sequence`](@ref)s that ran on it. The
 design stays compiled, and opens again when it or one of them is next run.
+Unfinished runs on it are waited for first.
 """
 function close_design!(c::CompiledProgram)
     @lock DEVICE_LOCK begin
+        finish_context!(c)
+        filter!(w -> w.value !== nothing && w.value !== c, OPEN_DESIGNS)
+        # What a lost run may still use is not freed.
+        (@lock STATE_LOCK any(w -> w.context === c, LOST)) && return nothing
         for w in c.sequences
             sequence = w.value
             sequence === nothing && continue
@@ -484,7 +498,6 @@ function close_design!(c::CompiledProgram)
             object === nothing || finalize(object)
             setfield!(c, field, nothing)
         end
-        filter!(w -> w.value !== nothing && w.value !== c, OPEN_DESIGNS)
     end
     return nothing
 end
@@ -498,8 +511,12 @@ const MAX_OPEN_DESIGNS = 8
 # is skipped: its context went with it.
 function close_oldest_design!()
     while !isempty(OPEN_DESIGNS)
-        design = popfirst!(OPEN_DESIGNS).value
-        design === nothing && continue
+        design = first(OPEN_DESIGNS).value
+        if design === nothing
+            popfirst!(OPEN_DESIGNS)
+            continue
+        end
+        # This takes it out of the list, once its runs have ended.
         close_design!(design)
         return true
     end
@@ -554,8 +571,9 @@ function _instr_bo!(c::CompiledProgram, kernel)
     return c.instr_bo
 end
 
-# What the runs of this session add up to since `reset_run_counts!`, and the
-# design of the last one. Guarded by `DEVICE_LOCK`.
+# What the runs of this session add up to since `reset_run_counts!`, the design
+# of the last one submitted, and when the last one seen to end ended. Guarded by
+# `STATE_LOCK`.
 mutable struct RunCounts
     runs::Int
     switches::Int
@@ -563,28 +581,33 @@ mutable struct RunCounts
     last::WeakRef
     # The launches in `IRON.shared` that did not run on its design.
     fallbacks::Int
+    ended::UInt64
 end
-const RUN_COUNTS = RunCounts(0, 0, 0.0, WeakRef(nothing), 0)
+const RUN_COUNTS = RunCounts(0, 0, 0.0, WeakRef(nothing), 0, 0)
 
 """
     IRON.run_counts() -> (; runs, switches, designs, seconds, fallbacks)
 
 What this session has run on the NPU since [`IRON.reset_run_counts!`](@ref): the
-number of runs of a design, which is the number of launches; how many of them
-ran on another design than the run before, for which the NPU loads that design
-first; the number of designs that hold a hardware context now; and the time the
-runs took from their start to their end, in seconds. That includes the NPU's
-loading of a design that is not the one of the run before, and not what a
-design's first run does before it starts: opening the design and its hardware
-context. `fallbacks` is the number of launches in [`IRON.shared`](@ref) that
-did not run on its design, but on one of their own.
+number of runs of a design submitted, which is the number of launches; how many
+of them were submitted on another design than the run before, for which the NPU
+loads that design first; the number of designs that hold a hardware context now;
+and the time the runs that have been seen to end took, from their start until
+that was seen, in seconds, with a time when several runs were under way counted
+once: call [`IRON.synchronize`](@ref) first for all that were submitted. That
+includes the NPU's loading of a design that is not the one of the
+run before, and not what a design's first run does before it starts: opening
+the design and its hardware context. `fallbacks` is the number of launches in
+[`IRON.shared`](@ref) that did not run on its design, but on one of their own.
 """
-run_counts() = @lock DEVICE_LOCK (;
-    RUN_COUNTS.runs, RUN_COUNTS.switches, designs = count(w -> w.value !== nothing, OPEN_DESIGNS),
-    RUN_COUNTS.seconds, RUN_COUNTS.fallbacks,
-)
+function run_counts()
+    designs = @lock DEVICE_LOCK count(w -> w.value !== nothing, OPEN_DESIGNS)
+    return @lock STATE_LOCK (;
+        RUN_COUNTS.runs, RUN_COUNTS.switches, designs, RUN_COUNTS.seconds, RUN_COUNTS.fallbacks,
+    )
+end
 
-count_fallback!() = @lock DEVICE_LOCK (RUN_COUNTS.fallbacks += 1; nothing)
+count_fallback!() = @lock STATE_LOCK (RUN_COUNTS.fallbacks += 1; nothing)
 
 """
     IRON.reset_run_counts!()
@@ -592,21 +615,29 @@ count_fallback!() = @lock DEVICE_LOCK (RUN_COUNTS.fallbacks += 1; nothing)
 Start the counts of [`IRON.run_counts`](@ref) again from zero.
 """
 function reset_run_counts!()
-    @lock DEVICE_LOCK begin
+    @lock STATE_LOCK begin
         RUN_COUNTS.runs = RUN_COUNTS.switches = RUN_COUNTS.fallbacks = 0
         RUN_COUNTS.seconds = 0.0
     end
     return nothing
 end
 
-# `_run` of `design`, counted. Called with `DEVICE_LOCK` held.
-function counted_run(design::CompiledProgram, kernel, instr, ninstr, bos)
-    start = time_ns()
-    _run(kernel, instr, ninstr, bos)
-    RUN_COUNTS.seconds += 1.0e-9 * (time_ns() - start)
+# Count a run of `design` that is being submitted. With `STATE_LOCK` held.
+function count_run!(design)
     RUN_COUNTS.runs += 1
-    RUN_COUNTS.last.value === design || (RUN_COUNTS.switches += 1)
-    RUN_COUNTS.last = WeakRef(design)
+    if RUN_COUNTS.last.value !== design
+        RUN_COUNTS.switches += 1
+        RUN_COUNTS.last = WeakRef(design)
+    end
+    return nothing
+end
+
+# Add the time of a run that started at `started` and was seen to end at
+# `ended`, less what an earlier run seen to end counted of it. With `STATE_LOCK` held.
+function add_seconds!(started::UInt64, ended::UInt64)
+    from = max(started, RUN_COUNTS.ended)
+    ended > from && (RUN_COUNTS.seconds += 1.0e-9 * (ended - from))
+    RUN_COUNTS.ended = max(RUN_COUNTS.ended, ended)
     return nothing
 end
 
@@ -627,61 +658,80 @@ function check_arguments(p::Program, arrays)
 end
 
 """
-    run!(compiled, arrays...; sync = true) -> nothing
+    run!(compiled, arrays...; sync = true, async = false) -> nothing
 
 Run the design on the NPU and wait for it to finish. `arrays` are the NPU-resident
 [`NPUArray`](@ref)s -- one per runtime sequence argument, in order. Their buffers
 are used in place; copy results to the host with `Array`.
 
-With `sync = true` every buffer is flushed to the device before the launch and
-read back after it, so data written straight into an array's host mapping is seen
-by the design. An `NPUArray` is already flushed when it is constructed or written
-through `setindex!`, and `Array` reads it back, so `sync = false` is enough when
-the buffers are only touched that way; the call then costs the launch alone.
+With `async = true` the run is submitted to the task's stream and `run!`
+returns without waiting for it, as a CUDA launch does: reading one of the
+arrays on the host waits for it (see [`NPUArray`](@ref)), and
+[`IRON.synchronize`](@ref) waits for all of the task's runs. A run that fails
+then has the error thrown at the wait. The run counts as writing all of
+`arrays`, so a later run that uses one of them comes after it.
+
+An `NPUArray` keeps track of which side wrote it last, so its caches are synced
+only where that is needed. With `sync = true`, every buffer is synced to the
+device before the launch anyway, and, without `async`, read back after it, so
+data written straight into an array's host mapping (`a.data`) is seen by the
+design, and the other way. That is a cache flush per buffer; `sync = false`
+leaves it out.
 
 Each array must have the element type and the number of elements of the
 [`Tile`](@ref) type the [`Program`](@ref) gives for its buffer; its shape may
 differ, since the design sees only its column-major storage.
 
 The first call opens the device and loads the xclbin; later calls reuse them.
-Launches from several tasks run one after another.
 """
-function run!(c::CompiledProgram, arrays::NPUArray...; sync::Bool = true)
+function run!(c::CompiledProgram, arrays::NPUArray...; sync::Bool = true, async::Bool = false)
     check_arguments(c.program, arrays)
-    flush!()
-    foreach(check_defined, arrays)
-    @lock DEVICE_LOCK begin
-        kernel = _kernel!(c)
-        instr = _instr_bo!(c, kernel)
-
-        # The design's resident buffers, in argument order.
-        bos = Bo[buffer(a) for a in arrays]
-        sync && foreach(_bo_sync_to_device, bos)
-        counted_run(c, kernel, instr, length(c.insts), bos)
-        sync && foreach(_bo_sync_from_device, bos)
-    end
-    return nothing
+    all_used = fill(true, length(arrays))
+    return launch_design!(c, collect(Any, arrays), all_used, all_used; sync, async)
 end
 
 """
-    run!(sequence, arrays...; sync = true) -> nothing
+    run!(sequence, arrays...; sync = true, async = false) -> nothing
 
 Run the [`Sequence`](@ref) `sequence` on its design, as [`run!`](@ref) runs a
 compiled program: `arrays` are its program's host buffers.
 """
-function run!(s::Sequence, arrays::NPUArray...; sync::Bool = true)
+function run!(s::Sequence, arrays::NPUArray...; sync::Bool = true, async::Bool = false)
     check_arguments(s.program, arrays)
-    return run_sequence!(s, arrays; sync)
+    all_used = fill(true, length(arrays))
+    return run_sequence!(s, collect(Any, arrays), all_used, all_used; sync, async)
+end
+
+# Submit a run of `c` on `arrays`, which writes and reads those that `writes` and
+# `reads` say (see `submit_run!`), and without `async` wait for it.
+function launch_design!(
+        c::CompiledProgram, arrays::Vector{Any}, writes::AbstractVector{Bool}, reads::AbstractVector{Bool};
+        sync::Bool = false, async::Bool = true, reason::AbstractString = LAUNCH_FAILED,
+    )
+    flush!()
+    prepare() = (kernel = _kernel!(c); (kernel, _instr_bo!(c, kernel)))
+    start((kernel, instr), bos) = (start_run(kernel, instr, length(c.insts), bos), Any[kernel, instr])
+    work = submit_run!(prepare, start, c, arrays, writes, reads; reason, flush_all = sync)
+    return finish_launch(work, arrays, sync, async)
+end
+
+function finish_launch(work::Work, arrays, sync::Bool, async::Bool)
+    async && return nothing
+    finish!(work; throw = true)
+    sync && foreach(a -> a === nothing || host_sync!(a), arrays)
+    return nothing
 end
 
 # `run!` of `s` for `arrays` that are known to be those of its program's host
-# buffers: a tuple or a vector of them, with `nothing` for a buffer that the
-# sequence moves nothing from or to. The run is not given such a buffer, which
-# saves what the driver does for each.
-function run_sequence!(s::Sequence, arrays; sync::Bool = true)
+# buffers, with `nothing` for a buffer that the sequence moves nothing from or
+# to. The run is not given such a buffer, which saves what the driver does for
+# each. `writes` and `reads` are those of `launch_design!`.
+function run_sequence!(
+        s::Sequence, arrays::AbstractVector, writes::AbstractVector{Bool}, reads::AbstractVector{Bool};
+        sync::Bool = false, async::Bool = true, reason::AbstractString = LAUNCH_FAILED,
+    )
     flush!()
-    foreach(a -> a === nothing || check_defined(a), arrays)
-    @lock DEVICE_LOCK begin
+    function prepare()
         kernel = _kernel!(s.design)
         if s.instr_bo === nothing || s.kernel !== kernel
             s.instr_bo === nothing || finalize(s.instr_bo)
@@ -690,10 +740,14 @@ function run_sequence!(s::Sequence, arrays; sync::Bool = true)
             filter!(w -> w.value !== nothing && w.value !== s, s.design.sequences)
             push!(s.design.sequences, WeakRef(s))
         end
-        bos = Union{Nothing, Bo}[a === nothing ? nothing : buffer(a) for a in arrays]
-        sync && foreach(_bo_sync_to_device, bos)
-        counted_run(s.design, kernel, s.instr_bo, length(s.insts), bos)
-        sync && foreach(_bo_sync_from_device, bos)
+        return kernel, s.instr_bo
     end
-    return nothing
+    start((kernel, instr), bos) = (start_run(kernel, instr, length(s.insts), bos), Any[kernel, instr, s])
+    work = submit_run!(prepare, start, s.design, arrays, writes, reads; reason, flush_all = sync)
+    return finish_launch(work, arrays, sync, async)
 end
+
+# Submit a run of a compiled design or a sequence on `arrays`, writing and reading
+# those that `writes` and `reads` say, without waiting for it: how the plans launch.
+submit!(c::CompiledProgram, arrays, writes, reads) = launch_design!(c, collect(Any, arrays), writes, reads)
+submit!(s::Sequence, arrays, writes, reads) = run_sequence!(s, collect(Any, arrays), writes, reads)

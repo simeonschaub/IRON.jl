@@ -1,0 +1,676 @@
+# Asynchronous launches, in CUDA's model of streams.
+#
+# Every task has a stream of its own, and its launches behave as if they ran in
+# the order it submitted them. A launch does not wait for the one before it: the
+# device runs the runs of one hardware context in the order they were started,
+# so a run is started at once, unless it uses a buffer that unfinished work on
+# another context, or on the host, still writes or reads. That work is waited for
+# first: the device keeps no order across contexts, which run side by side.
+#
+# What a buffer waits for is in its `BufferState`, which the arrays of the buffer
+# (an array and its reshapes) share: the unfinished work that writes it last, and
+# the unfinished work since then that reads it. Host reads wait for the writer,
+# host writes for the writer and the readers. The state also says which side,
+# host or device, has written the buffer since the caches were last synced, so
+# that a sync happens only where one is needed.
+#
+# All of it changes under `STATE_LOCK`, which is never held while waiting for the
+# device. The locks are taken in the order `DEVICE_LOCK`, a work's own lock,
+# `STATE_LOCK`; finishing work never takes `DEVICE_LOCK`.
+#
+# Work leaves the lists only when it is known to have ended. A wait that is cut
+# short, as by Ctrl-C, leaves it where it is, with what it uses alive, and the
+# next wait takes it up again. A run whose wait fails with an error while it may
+# still be under way is `LOST`: it counts as failed, and what it uses is kept and
+# not used again.
+
+# Which side has written the buffer since the caches of the host were last synced
+# with the device.
+const IN_SYNC = 0x00
+const HOST_NEWER = 0x01
+const DEVICE_NEWER = 0x02
+
+"""
+    Work
+
+A run on the NPU, or a piece of host work that comes after runs, such as copying
+a padded result to its destination: what a stream has submitted and not yet seen
+finish. It holds what it uses until then, so that no buffer is freed while a run
+reads or writes it.
+"""
+mutable struct Work
+    # The device's handle of the run (an `XRT.Run`), `nothing` for host work and
+    # once the run has finished.
+    run::Any
+    # What the run's hardware context is: the `CompiledProgram` it runs on.
+    # `nothing` for host work.
+    context::Any
+    # Host work: the function it calls, with no arguments. `nothing` for a run.
+    host::Any
+    # The states of the buffers it uses, with their buffer objects, and whether it
+    # writes and reads each. It stores all of a buffer that it writes and does not
+    # read.
+    states::Vector{Any}
+    bos::Vector{Any}
+    writes::Vector{Bool}
+    reads::Vector{Bool}
+    # The unfinished work that writes what it reads: if one fails, so does this.
+    inputs::Vector{Work}
+    # What else is to stay alive until it finishes: the kernel, the instruction
+    # buffer.
+    keep::Vector{Any}
+    # Host work: the unfinished work it comes after.
+    deps::Vector{Work}
+    stream::Any
+    # Why the buffers it writes have no defined contents if it fails.
+    reason::String
+    # When the run started (`time_ns`).
+    started::UInt64
+    lock::ReentrantLock
+    @atomic done::Bool
+    # If it failed: what is said of the buffers it was to store into, and what
+    # went wrong, here or in the work whose result it read.
+    failure::Union{Nothing, String}
+    cause::String
+    # The work whose own error made it fail: itself, or one it reads from.
+    root::Union{Nothing, Work}
+    # Whether its error has been thrown in the task that submitted it.
+    reported::Bool
+    # Whether it may still be under way though the wait for it failed (see `LOST`).
+    lost::Bool
+end
+
+function Work(run, context, host, states, bos, writes, reads, inputs, keep, deps, stream, reason)
+    return Work(
+        run, context, host, states, bos, writes, reads, inputs, keep, deps, stream, reason, time_ns(), ReentrantLock(),
+        false, nothing, "", nothing, false, false,
+    )
+end
+
+isdone(w::Work) = @atomic :acquire w.done
+
+# In one line: what a work holds leads to all other work.
+Base.show(io::IO, w::Work) =
+    print(io, "IRON.Work(", w.context === nothing ? "for the host" : "a run", ", ", !isdone(w) ? "unfinished" : something(w.failure, "finished"), ")")
+
+"""
+    BufferState
+
+What the arrays of one buffer share: why its contents are not defined, if they
+are not (see [`NPUArray`](@ref)), with the work whose error that is, if it is
+one's; whether a lost run may still write it; which side has written it since the caches were
+synced; and the unfinished work that writes it last and that reads it since.
+"""
+mutable struct BufferState
+    undefined::Union{Nothing, String}
+    failed::Union{Nothing, Work}
+    lost::Bool
+    newer::UInt8
+    writer::Union{Nothing, Work}
+    readers::Vector{Work}
+end
+
+BufferState() = BufferState(nothing, nothing, false, IN_SYNC, nothing, Work[])
+
+# Say why the contents of the buffer are not defined, or with `nothing`, that they
+# are, and which work's error it is.
+function undefine!(st::BufferState, why, failed = nothing)
+    st.undefined, st.failed = why, failed
+    return nothing
+end
+
+"""
+    Stream
+
+The unfinished work of a task, in the order it was submitted, and that of it which
+failed and whose error has not been thrown yet. Every task has one of its own
+(see [`IRON.stream`](@ref)).
+"""
+mutable struct Stream
+    pending::Vector{Work}
+    failures::Vector{Work}
+end
+
+Stream() = Stream(Work[], Work[])
+
+# Guards the buffer states, the streams' lists, `UNFINISHED` and `RUN_COUNTS`.
+const STATE_LOCK = ReentrantLock()
+
+# All unfinished work, in the order it was submitted: what keeps it, and what it
+# uses, alive.
+const UNFINISHED = Work[]
+
+# The runs whose wait failed with an error though they may still be under way. They
+# are never released, and all they use stays alive with them: the NPU may still
+# write the buffers.
+const LOST = Work[]
+
+# No work, for the most common answer; nothing is ever added to it.
+const NO_WORK = Work[]
+
+# The most unfinished work a stream keeps; a submission beyond it waits for the
+# oldest first.
+const MAX_PENDING = 32
+
+const STREAM_KEY = :IRON_stream
+
+"""
+    IRON.stream() -> Stream
+
+The stream of the current task, made on first use.
+"""
+stream() = get!(Stream, task_local_storage(), STREAM_KEY)::Stream
+
+# --- the device's side of a run ---------------------------------------------------
+# A run is anything with these four methods; `runtime.jl` has them for an
+# `XRT.Run`, and the tests for runs of their own.
+
+# Whether the run has ended, without waiting.
+function run_finished end
+# Wait for the run to end: `nothing` if it completed, else what the device says.
+function run_wait end
+# Release what the device holds for the run.
+function run_release! end
+
+# The buffer object of a device that is not XRT's, which the tests of the streams
+# have, with methods of `_bo_sync_to_device` and `_bo_sync_from_device`.
+abstract type SimulatedBuffer end
+
+# --- the states of buffers -------------------------------------------------------
+
+# Remove from `st` work that has finished. With `STATE_LOCK` held.
+function prune!(st::BufferState)
+    st.writer === nothing || isdone(st.writer) && (st.writer = nothing)
+    filter!(!isdone, st.readers)
+    return st
+end
+
+# Whether unfinished work uses the buffer of `st`.
+busy(st::BufferState) = @lock STATE_LOCK (prune!(st); st.writer !== nothing || !isempty(st.readers))
+
+# The unfinished work that a use of the buffers of `states` comes after: their
+# writers, and of those it writes, their readers. With `STATE_LOCK` held.
+function dependencies(states, writes)
+    isempty(UNFINISHED) && return NO_WORK
+    deps = Work[]
+    for (st, w) in zip(states, writes)
+        prune!(st)
+        st.writer === nothing || push!(deps, st.writer)
+        w && append!(deps, st.readers)
+    end
+    return unique!(deps)
+end
+
+# The states and the buffer objects of the buffers that `arrays` are on, each once,
+# and whether `writes` and `reads` say that one of its arrays is written and read.
+function merged_buffers(arrays, writes, reads)
+    if !any(isnothing, arrays)
+        states = Any[buffer_state(a) for a in arrays]
+        allunique(states) && return states, Any[a.bo for a in arrays], writes, reads
+    end
+    states, bos, merged_writes, merged_reads = Any[], Any[], Bool[], Bool[]
+    for (a, w, r) in zip(arrays, writes, reads)
+        a === nothing && continue
+        st = buffer_state(a)
+        i = findfirst(s -> s === st, states)
+        if i === nothing
+            push!(states, st)
+            push!(bos, a.bo)
+            push!(merged_writes, w)
+            push!(merged_reads, r)
+        else
+            merged_writes[i] |= w
+            merged_reads[i] |= r
+        end
+    end
+    return states, bos, merged_writes, merged_reads
+end
+
+# The unfinished writers of the buffers of `states` that `reads` says are read.
+# With `STATE_LOCK` held.
+inputs(states, reads) = isempty(UNFINISHED) ? NO_WORK :
+    unique!(Work[st.writer for (st, r) in zip(states, reads) if r && st.writer !== nothing])
+
+# Record the new `work` in the states of its buffers and in its stream. With
+# `STATE_LOCK` held.
+function register!(work::Work)
+    for (st, w, r) in zip(work.states, work.writes, work.reads)
+        if w
+            # What stores all of a buffer defines it.
+            r || undefine!(st, nothing)
+            st.writer = work
+            empty!(st.readers)
+        else
+            push!(st.readers, work)
+        end
+    end
+    push!(UNFINISHED, work)
+    push!(work.stream.pending, work)
+    return work
+end
+
+# --- finishing work ---------------------------------------------------------------
+
+"""
+    finish!(work; throw = false) -> work
+
+Wait for `work` to end, if it has not, and record that it has: in the buffers it
+used and in its stream. Host work runs then, after what it comes after. If the
+work failed, the buffers it was the last to write have no defined contents, with
+the reason. With `throw`, its error is thrown if it failed and was not thrown
+before.
+
+An `InterruptException` is thrown in any case, and leaves the work unfinished: the
+device may still be running it.
+"""
+function finish!(w::Work; throw::Bool = false)
+    if !isdone(w)
+        # The device has finished the runs of the context that came before.
+        w.context === nothing || finish_before!(w)
+        @lock w.lock isdone(w) || complete!(w)
+    end
+    throw && report!(w)
+    return w
+end
+
+# Throw the error of `w`, if it failed and that was not thrown yet.
+function report!(w::Work)
+    (w.failure === nothing || w.reported) && return nothing
+    @lock STATE_LOCK mark_reported!(w)
+    throw(failure_error(w))
+end
+
+# Record that the error of `w` is being thrown, and with it that of the work it
+# comes from, so that the task does not throw it again. If another task submitted
+# them, that one still has it thrown. With `STATE_LOCK` held.
+function mark_reported!(w::Work)
+    s = stream()
+    for x in (w, w.root)
+        (x === nothing || x.stream !== s) && continue
+        x.reported = true
+        filter!(f -> f !== x, s.failures)
+    end
+    return nothing
+end
+
+failure_error(w::Work) = ErrorException("IRON: $(w.failure)")
+
+# Finish the unfinished runs on the context of `w` that were started before it.
+function finish_before!(w::Work)
+    earlier = @lock STATE_LOCK begin
+        i = something(findfirst(x -> x === w, UNFINISHED), 1)
+        i == 1 ? NO_WORK : filter(x -> x.context === w.context, UNFINISHED[1:(i - 1)])
+    end
+    foreach(finish!, earlier)
+    return nothing
+end
+
+# What `finish!` does with the lock of `w` held. If the wait is interrupted, nothing
+# is recorded. Ctrl-C is held off while the end of the work is.
+function complete!(w::Work)
+    wrong = w.host === nothing ? wait_run!(w) : finish_host!(w)
+    ended = time_ns()
+    disable_sigint() do
+        @lock STATE_LOCK record_end!(w, wrong, ended)
+        w.lost && return nothing
+        run = w.run
+        w.run = nothing
+        run === nothing || run_release!(run)
+    end
+    return nothing
+end
+
+# Wait for the run of `w`, and return what went wrong, if anything. An error of the
+# wait is the run's, which is lost unless it has ended.
+function wait_run!(w::Work)
+    try
+        return run_wait(w.run)
+    catch err
+        err isa InterruptException && rethrow()
+        w.lost = !has_ended(w.run)
+        return sprint(showerror, err)
+    end
+end
+
+function has_ended(run)
+    try
+        return run_finished(run)
+    catch err
+        err isa InterruptException && rethrow()
+        return false
+    end
+end
+
+# Do the host work `w` once what it comes after has finished, and return what went
+# wrong, if anything. If its inputs failed it is not done, and fails with them.
+function finish_host!(w::Work)
+    foreach(finish!, w.deps)
+    (isempty(w.cause) && all(input -> input.failure === nothing, w.inputs)) || return nothing
+    @lock STATE_LOCK foreach(sync_to_host!, w.states, w.bos)
+    try
+        w.host()
+        return nothing
+    catch err
+        err isa InterruptException && rethrow()
+        return sprint(showerror, err)
+    finally
+        @lock STATE_LOCK for (st, written) in zip(w.states, w.writes)
+            written && (st.newer = HOST_NEWER)
+        end
+    end
+end
+
+# Record that `w` has ended, at the time `ended`, and what went `wrong`, if
+# anything: in its buffers, its stream and the counts. With `STATE_LOCK` held.
+function record_end!(w::Work, wrong, ended::UInt64)
+    w.host === nothing && add_seconds!(w.started, ended)
+    if wrong !== nothing
+        w.cause, w.root = wrong, w
+        w.failure = "$(w.reason): $wrong"
+        push!(w.stream.failures, w)
+    else
+        i = findfirst(input -> input.failure !== nothing, w.inputs)
+        i === nothing || ((w.cause, w.root) = (w.inputs[i].cause, w.inputs[i].root))
+        isempty(w.cause) || (w.failure = "$(w.reason), as a launch whose result it reads failed: $(w.cause)")
+    end
+    for (st, written) in zip(w.states, w.writes)
+        # Of a buffer that later work writes, that work says what it holds, unless
+        # this one may still write it.
+        last = st.writer === w
+        last && (st.writer = nothing)
+        st.lost |= w.lost && written
+        (last || st.lost) && w.failure !== nothing && undefine!(st, w.failure, w)
+        filter!(r -> r !== w, st.readers)
+    end
+    filter!(x -> x !== w, UNFINISHED)
+    filter!(x -> x !== w, w.stream.pending)
+    w.host = nothing
+    w.deps = w.inputs = NO_WORK
+    w.lost ? push!(LOST, w) : foreach(empty!, (w.keep, w.states, w.bos))
+    @atomic :release w.done = true
+    return nothing
+end
+
+# Sync the buffer `bo` of `st` back from the device if that wrote it last. With
+# `STATE_LOCK` held.
+function sync_to_host!(st::BufferState, bo)
+    st.newer == DEVICE_NEWER || return nothing
+    _bo_sync_from_device(bo)
+    st.newer = IN_SYNC
+    return nothing
+end
+
+# Finish the oldest unfinished work, of any task, that has ended on the device: a
+# task may end without waiting for its own. Beyond `MAX_PENDING` unfinished in the
+# stream `s`, finish its oldest whether or not it has ended.
+function reap!(s::Stream)
+    while true
+        w = @lock STATE_LOCK isempty(UNFINISHED) ? nothing : first(UNFINISHED)
+        (w === nothing || !finished_now(w)) && break
+        finish!(w)
+    end
+    while true
+        w = @lock STATE_LOCK length(s.pending) < MAX_PENDING ? nothing : first(s.pending)
+        w === nothing && return nothing
+        finish!(w)
+    end
+    return
+end
+
+# Whether `w` can be finished without waiting: a run the device has ended, or
+# host work after work that has all finished.
+function finished_now(w::Work)
+    isdone(w) && return true
+    trylock(w.lock) || return false
+    try
+        return isdone(w) || (w.host === nothing ? run_finished(w.run) : all(isdone, w.deps))
+    finally
+        unlock(w.lock)
+    end
+end
+
+# Wait until the host may read the buffer of `st` (`write = false`) or write it, and
+# call `then()` before other work can be submitted.
+function wait_host!(then, st::BufferState, write::Bool)
+    while true
+        deps = @lock STATE_LOCK begin
+            found = dependencies((st,), (write,))
+            isempty(found) && then()
+            found
+        end
+        isempty(deps) && return nothing
+        foreach(finish!, deps)
+    end
+    return
+end
+
+wait_host!(st::BufferState, write::Bool) = wait_host!(Returns(nothing), st, write)
+
+# Wait for the unfinished runs on `context`.
+function finish_context!(context)
+    runs = @lock STATE_LOCK filter(w -> w.context === context, UNFINISHED)
+    foreach(finish!, runs)
+    return nothing
+end
+
+# Fail if a lost run used `context`: the NPU may be stuck in it. It is not closed
+# and opened again, as that would free what the run may still use.
+function check_context(context)
+    i = @lock STATE_LOCK findfirst(w -> w.context === context, LOST)
+    i === nothing || error(
+        "IRON: this design cannot run any more, as the NPU may still be running a launch of it that \
+        could not be waited for: $(LOST[i].cause). Restart Julia to use it again"
+    )
+    return nothing
+end
+
+# How long the end of the process waits for the next unfinished run to end, in
+# seconds.
+const EXIT_SECONDS = 10.0
+
+# Finish the unfinished runs before the process ends (see `__init__`), as XRT aborts
+# it when a run that has not ended is released. What is left for the host is not
+# done: nothing reads it any more. This gives up when no run has ended for
+# `seconds`, and never throws.
+function finish_at_exit(; seconds = EXIT_SECONDS)
+    deadline = time() + seconds
+    try
+        runs = @lock STATE_LOCK filter(w -> w.host === nothing, UNFINISHED)
+        while !isempty(runs) && time() < deadline
+            i = findfirst(finished_now, runs)
+            if i === nothing
+                # Another task may be the one that waits for a run.
+                yield()
+                Libc.systemsleep(1.0e-4)
+            else
+                finish!(popat!(runs, i))
+                deadline = time() + seconds
+            end
+        end
+    catch err
+        @debug "IRON: waiting for the unfinished runs failed" err
+    end
+    return nothing
+end
+
+# --- submitting -------------------------------------------------------------------
+
+"""
+    submit_run!(prepare, start, context, arrays, writes, reads; reason, flush_all = false) -> Work
+
+Submit a run on the hardware context `context` that uses the buffers of `arrays`
+(`nothing` for none), writing those for which `writes` is `true` and reading those
+for which `reads` is: one that it writes and does not read, it stores all of.
+Unfinished work that it depends on (it reads or writes what that writes, or writes
+what that reads) is waited for first, unless it is a run on the same context, which
+the device runs first. That what it reads has defined contents is checked then, and
+that no lost run may still write what it writes, or used the context.
+`prepare()` is called with `DEVICE_LOCK` held, to open the design;
+`start(prepared, bos)` with the buffer states locked too, to start the run on the
+buffer objects `bos` (in the order of `arrays`, `nothing` for none) and return it
+with a `Vector{Any}` of what else it is to keep alive. Buffers the host has written since
+are synced to the device first, and all of them with `flush_all`.
+"""
+function submit_run!(prepare, start, context, arrays, writes, reads; reason::AbstractString, flush_all::Bool = false)
+    s = stream()
+    reap!(s)
+    states, bos, written, read = merged_buffers(arrays, writes, reads)
+    arguments = Any[a === nothing ? nothing : a.bo for a in arrays]
+    others() = filter!(d -> d.context !== context, dependencies(states, written))
+    function check_uses()
+        check_context(context)
+        for (a, w, r) in zip(arrays, writes, reads)
+            a === nothing && continue
+            w && check_memory(a)
+            r && check_defined(a)
+        end
+        return nothing
+    end
+    # Start the run, unless another task has submitted work to wait for since; what
+    # it reads may also have been found to be undefined since.
+    function start_now(prepared)
+        isempty(others()) || return nothing
+        check_uses()
+        for (st, bo) in zip(states, bos)
+            (st.newer == HOST_NEWER || flush_all) && _bo_sync_to_device(bo)
+            st.newer == HOST_NEWER && (st.newer = IN_SYNC)
+        end
+        run, keep = start(prepared, arguments)
+        count_run!(context)
+        for (st, w) in zip(states, written)
+            w && (st.newer = DEVICE_NEWER)
+        end
+        push!(keep, arrays)
+        return register!(
+            Work(run, context, nothing, states, bos, written, read, inputs(states, read), keep, NO_WORK, s, reason)
+        )
+    end
+    while true
+        # Waiting on the host holds no lock.
+        while true
+            waits = @lock STATE_LOCK others()
+            isempty(waits) && break
+            foreach(finish!, waits)
+        end
+        check_uses()
+        work = @lock DEVICE_LOCK begin
+            prepared = prepare()
+            # Ctrl-C is held off: a run that is started is registered.
+            disable_sigint(() -> @lock STATE_LOCK start_now(prepared))
+        end
+        work === nothing || return work
+    end
+    return
+end
+
+"""
+    defer_host!(f, from, to; reason) -> Work
+
+Host work, `f()`, that reads the buffer of `from` and stores all of that of `to`,
+to run once the unfinished work it comes after has finished: when a later use of
+one of the buffers needs it, or the stream is synchronized. `f` uses the host
+arrays it captures, not the `NPUArray`s, whose buffers a plan may swap for others
+in the meantime (see `rotate!`). It is called again if it was interrupted.
+"""
+function defer_host!(f, from, to; reason::AbstractString)
+    check_memory(to)
+    s = stream()
+    arrays = Any[from, to]
+    states, bos, written, read = merged_buffers(arrays, [false, true], [true, false])
+    return @lock STATE_LOCK begin
+        deps = dependencies(states, written)
+        work = Work(
+            nothing, nothing, f, states, bos, written, read, inputs(states, read), Any[arrays], deps, s, reason,
+        )
+        st = buffer_state(from)
+        st.undefined === nothing || ((work.cause, work.root) = (st.undefined, st.failed === nothing ? nothing : st.failed.root))
+        register!(work)
+    end
+end
+
+# --- the host's side --------------------------------------------------------------
+
+buffer_state(a) = getfield(a, :state)::BufferState
+
+# Wait until the host may read `a`, or with `write`, write it, and make its host
+# mapping hold what the device stored last: also before a write, so that what the
+# host leaves as it is stays what the device has.
+function host_sync!(a; write::Bool = false)
+    st = buffer_state(a)
+    wait_host!(() -> sync_to_host!(st, a.bo), st, write)
+    write && check_memory(a)
+    return nothing
+end
+
+# What comes before the host reads `a`, which is to have defined contents, and
+# before it writes it.
+host_read!(a) = (host_sync!(a); check_defined(a))
+host_write!(a) = host_sync!(a; write = true)
+
+# Record that the host has written `a`: the device is given it before it next
+# reads it. A run that writes `a`, which only another task can have submitted since
+# `host_write!`, is waited for: when it ended, the host's side would be the older.
+function host_wrote!(a)
+    st = buffer_state(a)
+    return wait_host!(() -> (st.newer = HOST_NEWER), st, false)
+end
+
+"""
+    IRON.synchronize()
+
+Wait for the launches of the current task. [`run!`](@ref) with `async =
+true` returns when the run is submitted, before it has finished; reading its result
+waits for it, so this is needed only to time launches or to have their errors.
+Launches of other tasks are not waited for, also of tasks that this one has
+spawned: they call it themselves.
+
+What the current `@fuse` expression has collected is submitted first. If a run
+failed and its error was not thrown yet, it is thrown now; the buffers that the
+run was to store into have no defined contents (see [`NPUArray`](@ref)).
+
+See also [`IRON.@sync`](@ref).
+"""
+function synchronize()
+    flush!()
+    s = stream()
+    while true
+        w = @lock STATE_LOCK isempty(s.pending) ? nothing : first(s.pending)
+        w === nothing && break
+        finish!(w)
+    end
+    failed = @lock STATE_LOCK begin
+        found = copy(s.failures)
+        foreach(mark_reported!, found)
+        found
+    end
+    isempty(failed) || throw(failure_error(first(failed)))
+    return nothing
+end
+
+"""
+    IRON.synchronize(a::NPUArray)
+
+Wait for the unfinished work, of any task, that reads or writes the buffer of `a`.
+"""
+function synchronize(a)
+    flush!()
+    wait_host!(buffer_state(a), true)
+    return nothing
+end
+
+"""
+    IRON.@sync ex
+
+Evaluate `ex`, wait for the launches of the current task as
+[`IRON.synchronize`](@ref) does, and return the value of `ex`. A launch returns
+before it has finished, so this is how to time one:
+
+    @elapsed IRON.@sync IRON.run!(compiled, a, b; async = true)
+"""
+macro sync(ex)
+    return quote
+        local value = $(esc(ex))
+        synchronize()
+        value
+    end
+end
