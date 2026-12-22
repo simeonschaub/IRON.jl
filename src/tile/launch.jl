@@ -200,17 +200,18 @@ end
 # The design of `compiled_tile_design`, with the `ProgramOverflow` or the
 # `StackShortfall` of a build that does not fit a core as it is thrown.
 function built_tile_design(kernels::Vector{TileKernel})
-    key = Tuple(map(kernel_identity, kernels))
+    rows = over_rows(kernels)
+    key = (map(kernel_identity, kernels)..., rows)
     # A build takes `aiecc` a while: only the tasks that ask for this design wait for it.
     return once!(TILE_DESIGNS, key) do
         streams = design_streams(kernels)
-        design = TileDesign(CorePlan[core_plan(kernel, streams) for kernel in kernels])
+        design = TileDesign(CorePlan[core_plan(kernel, streams) for kernel in kernels]; rows)
         compiled = try
             compiled_design(design)
         catch e
             # Products that are less code, and slower, where that is a choice.
             (e isa ProgramOverflow && any(compacts, kernels)) || rethrow()
-            design = TileDesign(CorePlan[core_plan(kernel, streams; compact = true) for kernel in kernels])
+            design = TileDesign(CorePlan[core_plan(kernel, streams; compact = true) for kernel in kernels]; rows)
             compiled_design(design)
         end
         CompiledTileDesign(

@@ -395,6 +395,40 @@ end
         end
     end
     @test in_order && all(isempty, values(outstanding)) && most <= IRON.SHIM_DESCRIPTORS
+    # Over rows, each row of cores is sent its tiles on the shim tile of the
+    # column of its number, once for every round of the column with the most,
+    # and each column its rounds: a column with fewer takes the rest of what its
+    # rows are sent, and one with none only that.
+    for M in (512, 300)
+        statement = layer(host(BFloat16, M, 64), host(BFloat16, M, 784), host(BFloat16, 784, 64), biased(host(BFloat16, M)))
+        stage = only(only(launches([statement])).tiles.stages)
+        @test IRON.row_kernel(stage.kernel)
+        sizes = ((M, 64), (M, 784), (784, 64), (M,))
+        plan = IRON.plan_launch(stage.kernel; sizes, stage.grid, stage.integers)
+        design = IRON.kernels_design([stage.kernel])
+        @test design.rows && !Base.ScopedValues.with(() -> IRON.kernels_design([stage.kernel]).rows, IRON.TILE_ROWS => false)
+        launch = IRON.StageLaunch(1, plan, Dict(a => b for (b, a) in enumerate(stage.kernel.arrays)), Dict(a => 0 for a in stage.kernel.arrays))
+        lengths = fill(IRON.header_layout(design, 1).length, IRON.TILE_BUFFERS)
+        lengths[1:4] .= map(prod, sizes)
+        shims = Dict(string(name, c) => c - 1 for name in ("row_in", "shared_in", "out_out") for c in 1:8)
+        program = IRON.launch_program(design, [launch], lengths, Type[fill(BFloat16, IRON.TILE_BUFFERS)...]; shims)
+        transfers = filter(op -> op isa IRON.Transfer, program.runtime.sequence)
+        shares = IRON.launch_shares(plan.reach)
+        most = maximum(share -> share.rounds, shares)
+        rows = filter(t -> startswith(t.endpoint.fifo.name, "row_in"), transfers)
+        @test sort!(unique(t.endpoint.fifo.name for t in rows)) == ["row_in$r" for r in 1:4]
+        @test all(t -> first(first(t.parts)) == IRON.TILE_HEADER_BUFFER || t.repeat == most, rows)
+        @test Set(t.endpoint.fifo.name for t in transfers if startswith(t.endpoint.fifo.name, "shared_in")) == Set("shared_in$c" for c in 1:8)
+        words, _ = IRON.header_words(design, [launch])
+        T = design.streams.eltypes[IRON.OWN_STREAM]
+        per_round = IRON.row_objects(design, launch)
+        columns = map(1:8) do c
+            start = IRON.column_part(design, 1, c) * sizeof(T) ÷ 4
+            words[(start + 1):(start + IRON.COLUMN_WORDS)]
+        end
+        @test sum(first, columns) == plan.reach[2] && all(w -> w[1] * per_round + w[4] == most * per_round, columns)
+        @test (M == 300) == any(w -> w[1] == 0, columns)
+    end
     # The kernels of stages with the same code are one.
     again = layer(host(BFloat16, 512, N), host(BFloat16, 512, 128), x, biased(host(BFloat16, 512)))
     stages = only(launches([dense, again])).tiles.stages

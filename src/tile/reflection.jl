@@ -105,7 +105,7 @@ end
 # The design of `kernels` alone, not compiled.
 function kernels_design(kernels::Vector{TileKernel})
     streams = design_streams(kernels)
-    return TileDesign(CorePlan[core_plan(kernel, streams) for kernel in kernels])
+    return TileDesign(CorePlan[core_plan(kernel, streams) for kernel in kernels]; rows = over_rows(kernels))
 end
 
 function NPUTile.report(io::IO, call::TileCall; program::Bool = false)
@@ -131,6 +131,7 @@ function NPUTile.report(io::IO, call::TileCall; program::Bool = false)
             print(io, held == 0 ? ", used where it arrives" : ", copied to a buffer of the core")
         end
         slot == SHARED_STREAM && print(io, "; sent once to each column of cores")
+        slot == OWN_STREAM && design.rows && print(io, "; sent once to each row of cores")
         object = streams.chunks[slot] * sizeof(streams.eltypes[slot])
         padding = mod(-tile_bytes(a), object)
         tile_bytes(a) > object && print(io, "; in ", tile_bytes(a) ÷ object, " objects of ", object, " bytes")

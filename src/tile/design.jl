@@ -38,6 +38,7 @@ struct TileDesign
     plans::Vector{CorePlan}
     streams::CoreStreams
     shared::Bool                # whether a kernel loads tiles that the cores of a column share
+    rows::Bool                  # whether a core's own stream is that of its row (see `row_kernel`)
     words::Int
     pool::Vector{Type}
     stack::Int
@@ -61,7 +62,7 @@ function core_bytes(streams::CoreStreams, pool::Vector{Type}, words::Int; shared
     return (; fifos, buffers, header, total = fifos + buffers + header)
 end
 
-function TileDesign(plans::Vector{CorePlan})
+function TileDesign(plans::Vector{CorePlan}; rows::Bool = false)
     isempty(plans) && error("IRON: a tile design runs at least one kernel")
     streams = first(plans).streams
     all(p -> p.streams == streams, plans) || error("IRON: the kernels of a tile design are planned for the same streams")
@@ -79,6 +80,8 @@ function TileDesign(plans::Vector{CorePlan})
         KernelError("the kernels of this tile design keep $(length(pool)) tiles at once in a core, which has at most $TILE_POOL")
     )
     shared = any(p -> any(a -> access_slot(a) == SHARED_STREAM, p.kernel.accesses), plans)
+    (rows && !(shared && all(p -> row_kernel(p.kernel), plans))) &&
+        error("IRON: the kernels of a tile design over rows load tiles of the cores of a row and of a column (see `row_kernel`)")
     fits(used) = used.total + TILE_STACK + TILE_CORE_DATA <= CORE_MEMORY
     results = fits(core_bytes(streams, pool, words; shared)) ? 2 : 1
     used = core_bytes(streams, pool, words; shared, results)
@@ -93,8 +96,37 @@ function TileDesign(plans::Vector{CorePlan})
         )
     )
     stack = TILE_STACK + (CORE_MEMORY - used.total - TILE_STACK - TILE_CORE_DATA) ÷ 64 * 64
-    return TileDesign(plans, streams, shared, words, pool, stack, results)
+    return TileDesign(plans, streams, shared, rows, words, pool, stack, results)
 end
+
+"""
+    row_kernel(kernel) -> Bool
+
+Whether `kernel` can run on a tile design over rows: its grid has two axes,
+and each tile that it loads on a core's own stream depends on the first only,
+the core's row. Such a design sends those tiles once to each row of the array
+(the memory tile of column `r` broadcasts them to the cores of row `r`),
+instead of once to each column: in every round of every column, the cores of
+a row are sent the same tiles. The header of a stage is then the same for
+the cores of a row, and the rounds of each column arrive on the stream of the
+column (see `COLUMN_WORDS`).
+"""
+function row_kernel(kernel::TileKernel)
+    kernel.axes == 2 || return false
+    return all(kernel.accesses) do a
+        access_slot(a) == OWN_STREAM || return true
+        return !depends_on(a, GridAxis(2))
+    end
+end
+
+# Whether tile designs are made over rows where their kernels can run on one
+# (see `row_kernel`); `false` is for measuring one against the other.
+const TILE_ROWS = Base.ScopedValues.ScopedValue(true)
+
+# Whether the design of `kernels` is one over rows: all of them can run on one,
+# and some load tiles that the cores of a column share.
+over_rows(kernels) = TILE_ROWS[] && all(row_kernel, kernels) &&
+    any(k -> any(a -> access_slot(a) == SHARED_STREAM, k.accesses), kernels)
 
 # The host buffers of a tile design: the arrays of a launch, and the last one,
 # which holds the headers and what pads a tile to an object.
@@ -107,8 +139,10 @@ function tile_fifos(design::TileDesign)
     wide(slot) = Tile{s.eltypes[slot], Tuple{CORE_ROWS * s.chunks[slot]}}
     cols, rows = 1:CORE_COLUMNS, 1:CORE_ROWS
     return (;
-        own_in = ObjectFifo[ObjectFifo{wide(OWN_STREAM)}("own_in$c") for c in cols],
-        own = ObjectFifo[ObjectFifo{stream_tile(s, OWN_STREAM)}("own$(r)_$c") for r in rows, c in cols],
+        own_in = design.rows ? ObjectFifo[ObjectFifo{stream_tile(s, OWN_STREAM)}("row_in$r") for r in rows] :
+            ObjectFifo[ObjectFifo{wide(OWN_STREAM)}("own_in$c") for c in cols],
+        own = design.rows ? ObjectFifo[ObjectFifo{stream_tile(s, OWN_STREAM)}("row$r") for r in rows] :
+            ObjectFifo[ObjectFifo{stream_tile(s, OWN_STREAM)}("own$(r)_$c") for r in rows, c in cols],
         shared_in = ObjectFifo[ObjectFifo{stream_tile(s, SHARED_STREAM)}("shared_in$c") for c in cols if design.shared],
         shared = ObjectFifo[ObjectFifo{stream_tile(s, SHARED_STREAM)}("shared$c") for c in cols if design.shared],
         out = ObjectFifo[ObjectFifo{stream_tile(s, OUT_STREAM)}("out$(r)_$c"; depth = design.results) for r in rows, c in cols],
@@ -121,9 +155,12 @@ function tile_runtime(design::TileDesign)
     f = tile_fifos(design)
     rt = Runtime()
     keys = Tuple(p.key for p in design.plans)
+    # A core of a design over rows reads the rounds of its column from the shared stream.
+    design.rows && (keys = (:rows, keys...))
     for c in 1:CORE_COLUMNS, r in 1:CORE_ROWS
-        endpoints = design.shared ? [consumer(f.own[r, c]), consumer(f.shared[c]), producer(f.out[r, c])] :
-            [consumer(f.own[r, c]), producer(f.out[r, c])]
+        own = design.rows ? f.own[r] : f.own[r, c]
+        endpoints = design.shared ? [consumer(own), consumer(f.shared[c]), producer(f.out[r, c])] :
+            [consumer(own), producer(f.out[r, c])]
         worker = Worker(
             tile_core, endpoints, Val(keys);
             manual = true, tile = (c - 1, r + 1),
@@ -131,8 +168,11 @@ function tile_runtime(design::TileDesign)
         )
         start!(rt, worker)
     end
+    for r in 1:CORE_ROWS
+        design.rows && link!(rt, f.own_in[r] => f.own[r]; col = r - 1)
+    end
     for c in 1:CORE_COLUMNS
-        link!(rt, f.own_in[c] => f.own[:, c]; col = c - 1)
+        design.rows || link!(rt, f.own_in[c] => f.own[:, c]; col = c - 1)
         design.shared && link!(rt, f.shared_in[c] => f.shared[c]; col = c - 1)
         link!(rt, f.out[:, c] => f.out_out[c]; col = c - 1)
     end
@@ -148,8 +188,11 @@ is given to [`instructions`](@ref).
 """
 function canonical_program(design::TileDesign)
     rt, f = tile_runtime(design)
+    if design.rows
+        foreach(r -> fill!(rt, producer(f.own_in[r]), 1; wait = true), 1:CORE_ROWS)
+    end
     for c in 1:CORE_COLUMNS
-        fill!(rt, producer(f.own_in[c]), 1; wait = true)
+        design.rows || fill!(rt, producer(f.own_in[c]), 1; wait = true)
         drain!(rt, consumer(f.out_out[c]), 2)
         design.shared && fill!(rt, producer(f.shared_in[c]), 3; wait = true)
     end
@@ -315,7 +358,9 @@ struct StreamContext
     share::Any
     lengths::Vector{Int}        # the elements of the host buffers
     filler::Int                 # the element of the header buffer that the padding starts at
+    core::Int                   # over rows, the row of a core's own stream (0: the cores of a column; -1: none)
 end
+StreamContext(design, stage, slot, share, lengths, filler) = StreamContext(design, stage, slot, share, lengths, filler, 0)
 
 # The round of a column, as a loop around the kernel.
 const ROUND = 0
@@ -361,7 +406,9 @@ end
 
 # The cores whose tiles are on the stream of `ctx`, and the iterations of loop
 # `l` of a column.
-cores_of(ctx::StreamContext) = per_core(ctx) ? CORE_ROWS : 1
+cores_of(ctx::StreamContext) = per_core(ctx) && ctx.core == 0 ? CORE_ROWS : 1
+# The cores whose tiles an object of the stream of `ctx` has, by their row.
+core_rows(ctx::StreamContext) = ctx.core > 0 ? (ctx.core:ctx.core) : (1:cores_of(ctx))
 iterations(ctx::StreamContext, l::Int) = l == ROUND ? ctx.share.rounds : ctx.stage.plan.trips[l]
 
 # `values` for core `r` of the column, where those of the grid are of its first.
@@ -386,7 +433,7 @@ function steps_evenly(ctx::StreamContext, m::TileMapping, values::Dict{IndexVari
         steps = [(n - 1) * index_step(ctx, a.index[d], l) * a.step[d] for (l, n) in zip(free, extents)]
         all(==(0), steps) && return true
         farthest = sum(s -> max(s, 0), steps)
-        return all(r -> tile_start(m, d, core_values(values, r)) + farthest <= m.last[d], 1:cores_of(ctx))
+        return all(r -> tile_start(m, d, core_values(values, r)) + farthest <= m.last[d], core_rows(ctx))
     end
 end
 
@@ -440,7 +487,7 @@ function access_parts(
     steps_evenly(ctx, m, at, free, extents) || return nothing
     # Where the tile of each core starts, and how far from that of the first.
     cores = cores_of(ctx)
-    origins = Int[base + tile_origin(m, core_values(at, r)) for r in 1:cores]
+    origins = Int[base + tile_origin(m, core_values(at, r)) for r in core_rows(ctx)]
     origin, shifts = first(origins), origins .- first(origins)
     # The dimensions of the tile, the outermost first, and of the part of it
     # that one object holds.
@@ -451,7 +498,7 @@ function access_parts(
     part(offset, dims) = buffer => pattern(offset, dims)
     # The cores of a column as a dimension of a pattern, where their tiles are
     # a positive step apart; otherwise every core's object is a part of its own.
-    stepped = per_core(ctx) && shifts[2] >= 1 && all(r -> shifts[r] == (r - 1) * shifts[2], 1:cores)
+    stepped = cores > 1 && shifts[2] >= 1 && all(r -> shifts[r] == (r - 1) * shifts[2], 1:cores)
     core_dims = stepped ? Tuple{Int, Int}[(cores, shifts[2])] : Tuple{Int, Int}[]
     together = stepped || cores == 1
 
@@ -573,6 +620,7 @@ round of the stream is the same (see `same_rounds`), the parts are those of
 one round.
 """
 function stream_parts(ctx::StreamContext; round::Union{Nothing, Int} = nothing)
+    ctx.core < 0 && return Pair{Int, Any}[]
     nodes = stream_nodes(ctx.stage, ctx.slot, ctx.stage.plan.kernel.order)
     values = share_point(ctx.stage.plan.reach, ctx.share, 1, something(round, 0))
     parts = Pair{Int, Any}[]
@@ -632,6 +680,7 @@ function ordered_parts!(transfers, context, stage::StageLaunch, nodes, values::D
         if node isa AccessNode
             slot = access_slot(kernel.accesses[node.access])
             ctx = context(slot)
+            ctx.core < 0 && continue
             parts = access_parts(ctx, mapping_of(ctx, node.access), values)::Vector
             if !isempty(transfers) && first(last(transfers)) == slot && length(last(last(transfers))) + length(parts) <= ROUND_PARTS
                 append!(last(last(transfers)), parts)
@@ -666,12 +715,53 @@ function header_elements(design::TileDesign)
     return CORE_ROWS * header_objects(T, X, design.words) * X
 end
 
+# The elements of the header buffer that the words of the rounds of one column
+# of a design over rows take: an object of the shared stream (see `COLUMN_WORDS`).
+column_elements(design::TileDesign) = chunk_bytes(design.streams, SHARED_STREAM) ÷ sizeof(design.streams.eltypes[OWN_STREAM])
+
+# The elements of the header buffer that one stage takes: the headers of its
+# columns, or over rows those of its rows (as many elements) and the rounds of
+# its columns.
+stage_header_elements(design::TileDesign) =
+    design.rows ? header_elements(design) + CORE_COLUMNS * column_elements(design) : CORE_COLUMNS * header_elements(design)
+
+# Where the header of column `c` (or, over rows, row `c`) of stage `index`
+# starts in the header buffer, and how many elements it has.
+function header_part(design::TileDesign, index::Int, c::Int)
+    base = (index - 1) * stage_header_elements(design)
+    design.rows || return base + (c - 1) * header_elements(design), header_elements(design)
+    per = header_elements(design) ÷ CORE_ROWS
+    return base + (c - 1) * per, per
+end
+
+# Where the rounds of column `c` of stage `index` of a design over rows start in the header buffer.
+column_part(design::TileDesign, index::Int, c::Int) =
+    (index - 1) * stage_header_elements(design) + header_elements(design) + (c - 1) * column_elements(design)
+
+# The words of the rounds of a column of a design over rows, which its cores
+# read from the shared stream after the header of a stage: the rounds, the
+# band of the first round and the step to the next, and the objects of the
+# stream of the row that they take after their rounds, which the columns with
+# more rounds use.
+const COLUMN_WORDS = 4
+
+# The objects that a core takes from the stream of its row in one round of `stage`.
+function row_objects(design::TileDesign, stage::StageLaunch)
+    X = chunk_bytes(design.streams, OWN_STREAM)
+    kernel = stage.plan.kernel
+    count(nodes) = sum(nodes; init = 0) do node
+        node isa AccessNode && return max(1, cld(tile_bytes(kernel.accesses[node.access]), X))
+        return stage.plan.trips[node.loop] * count(node.body)
+    end
+    return count(stream_nodes(stage, OWN_STREAM, kernel.order))
+end
+
 # The elements of the header buffer of a launch of `stages` stages, and where
 # its padding starts: the headers of every column of every stage, then as many
 # bytes as the largest object of a stream has.
 function header_layout(design::TileDesign, stages::Int)
     T = design.streams.eltypes[OWN_STREAM]
-    filler = stages * CORE_COLUMNS * header_elements(design)
+    filler = stages * stage_header_elements(design)
     padding = cld(maximum(slot -> chunk_bytes(design.streams, slot), 1:3), sizeof(T))
     return (; filler, length = filler + padding)
 end
@@ -713,12 +803,35 @@ function header_words(design::TileDesign, stages::Vector{StageLaunch})
             Int32(x)
         end
         grid = stage.plan.reach
+        if design.rows
+            shares = launch_shares(grid)
+            most = maximum(share -> share.rounds, shares)
+            per_round = row_objects(design, stage)
+            for r in 1:CORE_ROWS
+                # The rounds are those of the column (see `COLUMN_WORDS`).
+                header = Int32[stage.kind, 0, r, 0, 0, 0, fields...]
+                start = first(header_part(design, index, r)) * sizeof(T) ÷ 4
+                for (w, word) in enumerate(header)
+                    words[start + w] = word
+                end
+                for (field, found) in zip(float_fields, places)
+                    field == 0 || push!(found, start + HEADER_FIXED + field)
+                end
+            end
+            for c in 1:CORE_COLUMNS
+                at = findfirst(share -> share.column == c, shares)
+                share = at === nothing ? (column = c, base = 0, rounds = 0) : shares[at]
+                start = column_part(design, index, c) * sizeof(T) ÷ 4
+                words[(start + 1):(start + COLUMN_WORDS)] .= Int32[share.rounds, share.base + 1, 1, (most - share.rounds) * per_round]
+            end
+            continue
+        end
         for share in launch_shares(grid), r in 1:CORE_ROWS
             here, next = share_point(grid, share, r, 0), share_point(grid, share, r, 1)
             point(axis) = get(here, GridAxis(axis), 1)
             step(axis) = get(next, GridAxis(axis), 1) - point(axis)
             header = Int32[stage.kind, share.rounds, point(1), step(1), point(2), step(2), fields...]
-            start = ((index - 1) * CORE_COLUMNS + share.column - 1) * CORE_ROWS * objects * per
+            start = first(header_part(design, index, share.column)) * sizeof(T) ÷ 4
             place(w) = ((o, k) = divrem(w - 1, per); start + (o * CORE_ROWS + (r - 1)) * per + k + 1)
             for (w, word) in enumerate(header)
                 words[place(w)] = word
@@ -805,17 +918,59 @@ function launch_program(design::TileDesign, stages::Vector{StageLaunch}, lengths
         # endpoints, the transfer of their header and the transfers of their
         # last rounds.
         by_round = Any[]
-        for share in launch_shares(stage.plan.reach)
+        shares = launch_shares(stage.plan.reach)
+        if design.rows
+            # Over rows: the header of each row and the tiles of one round, which
+            # every round of every column has, as often as the most rounds.
+            most = maximum(share -> share.rounds, shares)
+            for r in 1:CORE_ROWS
+                ctx = StreamContext(design, stage, OWN_STREAM, (column = 1, base = 0, rounds = 1), lengths, layout.filler, r)
+                start, len = header_part(design, index, r)
+                push!(issued, issue_within!(producer(f.own_in[r]), Pair{Int, Any}[TILE_HEADER_BUFFER => AccessPattern(start, [(len, 1)])]; wait = false))
+                parts = stream_parts(ctx; round = 0)
+                isempty(parts) && continue
+                length(parts) <= WHOLE_STAGE_PARTS || throw(
+                    KernelError("a round of the stream of a row of the tile kernel `$(stage.plan.kernel.f)` takes $(length(parts)) parts of transfers")
+                )
+                for rounds in Iterators.partition(1:most, 256)
+                    push!(issued, issue_within!(producer(f.own_in[r]), parts; repeat = length(rounds), wait = false))
+                end
+            end
+            # A column with no rounds takes the header and what its row is sent.
+            for c in 1:CORE_COLUMNS
+                any(share -> share.column == c, shares) && continue
+                rounds = TILE_HEADER_BUFFER => AccessPattern(column_part(design, index, c), [(column_elements(design), 1)])
+                push!(issued, issue_within!(producer(f.shared_in[c]), Pair{Int, Any}[rounds]; wait = false))
+            end
+        end
+        for share in shares
             c = share.column
             context = let share = share
-                slot -> StreamContext(design, stage, slot, share, lengths, layout.filler)
+                slot -> StreamContext(design, stage, slot, share, lengths, layout.filler, design.rows && slot == OWN_STREAM ? -1 : 0)
             end
-            header = TILE_HEADER_BUFFER => AccessPattern(
-                ((index - 1) * CORE_COLUMNS + c - 1) * header_elements(design), [(header_elements(design), 1)],
-            )
-            endpoints = (producer(f.own_in[c]), design.shared ? producer(f.shared_in[c]) : nothing, consumer(f.out_out[c]))
+            # Over rows, the header of a column is its rounds, on the shared stream.
+            header = design.rows ?
+                TILE_HEADER_BUFFER => AccessPattern(column_part(design, index, c), [(column_elements(design), 1)]) :
+                TILE_HEADER_BUFFER => AccessPattern(first(header_part(design, index, c)), [(last(header_part(design, index, c)), 1)])
+            endpoints = (design.rows ? nothing : producer(f.own_in[c]), design.shared ? producer(f.shared_in[c]) : nothing, consumer(f.out_out[c]))
             whole = [stream_parts(context(slot)) for slot in 1:3]
-            if 1 + sum(length, whole) <= WHOLE_STAGE_PARTS
+            if design.rows && 1 + sum(length, whole) <= WHOLE_STAGE_PARTS
+                started = Transfer[]
+                wait = isempty(whole[OUT_STREAM])
+                push!(started, issue_within!(endpoints[SHARED_STREAM], Pair{Int, Any}[header]; wait))
+                isempty(whole[OUT_STREAM]) || push!(started, issue_within!(endpoints[OUT_STREAM], whole[OUT_STREAM]))
+                if !isempty(whole[SHARED_STREAM])
+                    again = same_rounds(stage, SHARED_STREAM) ? share.rounds : 1
+                    for rounds in Iterators.partition(1:again, 256)
+                        push!(started, issue_within!(endpoints[SHARED_STREAM], whole[SHARED_STREAM]; repeat = length(rounds), wait))
+                    end
+                end
+                ready!(descriptors, filter(t -> t.wait, started))
+                append!(issued, started)
+            elseif design.rows
+                head = issue_within!(endpoints[SHARED_STREAM], Pair{Int, Any}[header])
+                push!(by_round, (; share, context, endpoints, head, rounds = Vector{Transfer}[]))
+            elseif 1 + sum(length, whole) <= WHOLE_STAGE_PARTS
                 started = Transfer[]
                 # The results of the column are complete only after its cores
                 # took all that they are sent, so the sequence waits for the

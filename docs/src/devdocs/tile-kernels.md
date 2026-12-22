@@ -289,6 +289,17 @@ a column computes point `base + r + 4 t` in round `t`. Of a grid of two axes
 the first has four points, the cores of a column, and a round is a point of
 the second (`launch_shares`).
 
+A design whose kernels have two grid axes and load on the cores' own stream
+only tiles that depend on the first (`row_kernel`) is one over rows: in every
+round of every column, the cores of a row are sent the same tiles, so the
+memory tile of column `r` broadcasts them to the 8 cores of row `r` instead.
+The host sends the tiles of a round once on each row's stream, repeated for
+as many rounds as the column with the most has. The header of a stage, which
+is the same for the cores of a row, goes on that stream too, and each column
+gets its rounds as one object on its shared stream (`COLUMN_WORDS`). A core
+of a column with fewer rounds takes and drops what its row is sent for the
+rest. `IRON.TILE_ROWS` switches this off, for measuring.
+
 `launch_program` builds the runtime sequence of a launch stage by stage. For
 each column and stream, `stream_parts` turns the access tree into parts of a
 transfer, each an `AccessPattern` on a host buffer: a loop around a single

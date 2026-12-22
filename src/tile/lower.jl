@@ -1130,6 +1130,27 @@ header_objects(::Type{T}, X::Int, words::Int) where {T} = cld(4 * words, X * siz
     return nothing
 end
 
+# Over rows, read the rounds of the column from the next object of `shared`
+# into `words` (see `COLUMN_WORDS`), and give the objects of the stream of the
+# row that the core takes after its rounds.
+@inline function read_rounds!(words::Tile{Int32}, shared::FifoHandle)
+    h = acquire!(shared)
+    words[2] = header_word(h, 1)
+    words[5], words[6] = header_word(h, 2), header_word(h, 3)
+    left = Int(header_word(h, 4))
+    release!(shared)
+    return left
+end
+
+# Take `n` objects of `own` that the core has no use for.
+@inline function drain!(own::FifoHandle, n::Int)
+    for _ in 1:n
+        acquire!(own)
+        release!(own)
+    end
+    return nothing
+end
+
 # Value `index` of a header as a `T`.
 @inline header_field(::Type{Bool}, words::Tile{Int32}, index::Int) = words[index] != Int32(0)
 @inline header_field(::Type{T}, words::Tile{Int32}, index::Int) where {T <: Integer} = words[index] % T
@@ -1224,11 +1245,17 @@ const TILE_POOL = 24
 
 # The body of `tile_core` for kernels with `keys` and the buffers `pool`.
 function tile_core_body(keys, pool)
-    body = Expr(:block, :(read_header!(words, own)), :(kind = words[1]))
+    # A design over rows (see `row_kernel`) sends the rounds on the shared stream.
+    rows = first(keys) === :rows
+    rows && (keys = Base.tail(keys))
+    body = Expr(:block, :(read_header!(words, own)))
+    rows && push!(body.args, :(left = read_rounds!(words, shared)))
+    push!(body.args, :(kind = words[1]))
     for (i, key) in enumerate(keys)
         stage = :(run_stage!(Val($key), words, own, shared, out, $(pool...)))
         push!(body.args, :(kind == $(Int32(i)) && $stage))
     end
+    rows && push!(body.args, :(drain!(own, left)))
     push!(body.args, :(return nothing))
     return body
 end
