@@ -254,8 +254,8 @@ Three things differ from the host and are worth knowing:
 
 There is no `log`, `sin` or `cos`, and no power with a float: neither the vector
 unit nor the tools have one for a vector. A function of numbers that has no
-method for a `Vec` stops the compilation with ``kernel ... always throws: `log`
-has no method for (Vec{16, Float32})``.
+method for a `Vec` stops the compilation with ```kernel ... always throws: `log`
+has no method for (Vec{16, Float32})```.
 
 Functions are inlined into the kernel whatever their size, so a helper may be as
 long as it needs to be. A long one needs stack for the vectors it keeps: the

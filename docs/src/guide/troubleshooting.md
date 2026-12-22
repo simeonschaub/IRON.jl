@@ -9,9 +9,9 @@ CurrentModule = IRON
 | Message | Cause | What to do |
 |---|---|---|
 | a [`KernelError`](@ref) naming an operation and a line | the kernel does something a core cannot run: allocation, dynamic dispatch, an operation without a lowering, a vector operation at a lane count the vector unit lacks | write the line with what [Writing kernels](@ref) lists; a kernel returns `nothing` and writes its results to tiles |
-| ``kernel ... always throws: `f` has no method for (Vec{16, Float32})`` | the kernel, or a function fused into a product, calls a function of numbers that a `Vec` does not have | use the functions that [Functions of numbers on lanes](@ref) lists, or build `f` from them |
+| ```kernel ... always throws: `f` has no method for (Vec{16, Float32})``` | the kernel, or a function fused into a product, calls a function of numbers that a `Vec` does not have | use the functions that [Functions of numbers on lanes](@ref) lists, or build `f` from them |
 | `failed to legalize operation 'vector.fma'` from `aiecc` | a vector width that the hardware does not have, or a `Float32` multiply whose operands are not widened from `BFloat16` | use 16 lanes of `Float32`, or 16 or 32 of `BFloat16`, and widen vectors, not scalars (see [Vector kernels](@ref)) |
-| ``IRON: `aiecc ...` failed`` | placement, routing or the compilation of a core failed; the message ends with the end of the log and its path | read the log; `IRON.compile(program; workdir = dir, verbose = true)` keeps `aie.mlir` and `aiecc.log` in `dir` |
+| ```IRON: `aiecc ...` failed``` | placement, routing or the compilation of a core failed; the message ends with the end of the log and its path | read the log; `IRON.compile(program; workdir = dir, verbose = true)` keeps `aie.mlir` and `aiecc.log` in `dir` |
 | `IRON: the code of core ... is ... bytes larger than the program memory of its tile` | the functions of a core are more than its 16 KiB of program memory hold; under `@fuse` those are the products or convolutions of a launch with what is fused into them | in a design of your own, fewer or smaller functions in the worker; under `@fuse`, simpler fused functions, or fewer products in one `@fuse` expression |
 | `IRON: the cores need ... bytes of stack` | a fused function keeps more vectors alive than the tiles of a core leave room for | fuse a smaller function, or compute a part of it in a second statement |
 
@@ -53,7 +53,7 @@ CurrentModule = IRON
 |---|---|---|
 | `Scalar indexing is disallowed` | code on the host indexes or iterates over an `NPUArray` | copy with `Array(x)`, or wrap a deliberate access in `@allowscalar` |
 | `IRON: elementwise functions of NPUArrays run on the NPU only fused into a matrix product ...` | a broadcast over `NPUArray`s without a matrix product or convolution in it; IRON does not loop on the host | compute it on `Array(x)`, or make it part of a product under `@fuse` |
-| ``IRON: `f` cannot be fused ...`` | `f` has no method for a `Vec`, or uses what the vector unit lacks | write `f` generically from what [Functions of a product](@ref) lists (`max(x, zero(x))`, not a method for `Real`) |
+| ```IRON: `f` cannot be fused ...``` | `f` has no method for a `Vec`, or uses what the vector unit lacks | write `f` generically from what [Functions of a product](@ref) lists (`max(x, zero(x))`, not a method for `Real`) |
 | `IRON: this ... has no defined contents` | an earlier launch that was to store into the array failed, or the array was never written | find the first error; store into the array again before reading it |
 | a `VerifierError` when an `@fuse` expression ends | the IR of the expression breaks a rule of IRON's own | this is a bug in IRON; please report it with the expression |
 
