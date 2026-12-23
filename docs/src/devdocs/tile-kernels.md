@@ -124,6 +124,36 @@ the loops for the sizes, the grid and the integer arguments, and gives a
 steps along, and the padded size of its array. `tile_origin` and `tile_stride`
 are the closed forms that the transfers are built from.
 
+### Loads that are moved out of loops
+
+A load in a loop whose counter its index does not use is of one tile, which a
+launch would send for every iteration. Between two readings of the kernel,
+`move_loads!` moves such a load before its loop with `RegionIR.licm!`
+(`src/tile/motion.jl`), so that the streams, the buffers and the transfers all
+follow from where the load is afterwards.
+
+- The summary of `nputile.load` (`load_summary`) says when that is right. A
+  load of an array that the kernel does not store into reads what the array
+  holds when the launch starts, wherever it is: it has no memory effect and
+  may run where it did not before. It is repeatable if its tile is only read
+  (`tile_changer`): not changed in place, copied, carried by a loop, or given
+  a part.
+- Two arguments may be one array, or share a buffer through `reshape`, which
+  only a call knows. A kernel is analyzed as if they did not
+  (`TileKernelLayer(true)`), and lists the arguments that a moved load takes
+  to be different (`TileKernel.apart`). For a call that gives one buffer for
+  two of those, `analyzed` returns the kernel with its loads where they are
+  written. The kernels of `@fuse` stages are analyzed that way always.
+- A load is moved only where that costs no memory: `licm!` is given a filter
+  that refuses a load if another load in the loop is on its stream, since its
+  tile would then be copied to a buffer for the time of the loop.
+- A loop whose range a launch computes is under a condition, that it runs at
+  all. A moved load stays under it, so a loop without iterations loads
+  nothing, and a load does not leave a second loop around such a loop.
+
+[`@device_code_tiles`](@ref) says of a load that it was moved, and of one that
+is still in a loop that does not change its tile, why.
+
 ## The code of a core
 
 A core has three streams: its own (`OWN_STREAM`: loads whose index depends on

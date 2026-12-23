@@ -67,11 +67,14 @@ function register_nputile_dialect!()
     RegionIR.register_kind!(:nputile, :bid; operands = [:axis], results = 1, summary = pure)
     RegionIR.register_kind!(:nputile, :num_blocks; operands = [:axis], results = 1, summary = pure)
     RegionIR.register_kind!(:nputile, :size; operands = [:array, :axis], results = 1, summary = pure)
-    # A load takes the next tile of a stream, and a store sends one: they keep
-    # their order, which is the default of a kind.
+    # A store sends a tile, and keeps its place, which is the default of a kind.
+    # A load of an array that the kernel does not store into may be anywhere
+    # (see `load_summary`): the transfers of a launch are read from the code
+    # after the passes that move it.
     RegionIR.register_kind!(
         :nputile, :load; operands = [:array, Symbol("index...")], results = 1,
         attributes = [:shape => Tuple, :step => Tuple, :padding => Any, :edge => Tuple],
+        summary = load_summary,
     )
     RegionIR.register_kind!(
         :nputile, :store; operands = [:array, :tile, Symbol("index...")],
@@ -140,8 +143,18 @@ function check_tile_stage(ir::RegionIR.IR, op::RegionIR.Op)
     return problems
 end
 
-"The layer of an IR that has operations of the `nputile` dialect among Julia's."
-struct TileKernelLayer end
+"""
+    TileKernelLayer(distinct = false)
+
+The layer of an IR that has operations of the `nputile` dialect among Julia's.
+With `distinct`, the arrays that are arguments of the kernel are taken to be
+different ones, which a launch checks (see `analyzed`): a load of an array that
+the kernel does not store into is then free to move.
+"""
+struct TileKernelLayer
+    distinct::Bool
+end
+TileKernelLayer() = TileKernelLayer(false)
 
 is_call(ir::RegionIR.IR, op::RegionIR.Op) = RegionIR.kind(ir, op) in (k"julia.call", k"julia.invoke")
 

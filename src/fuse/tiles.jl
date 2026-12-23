@@ -602,7 +602,8 @@ function fused_kernel(@nospecialize(template), @nospecialize(argtypes), f)
         kept = get(FUSED_KERNELS, key, nothing)
         (kept !== nothing && kept[1] == world) && return kept[2]
         kernel = try
-            interned_kernel(tile_kernel(template, argtypes; splice = ir -> splice_stage!(ir, f)))
+            # The arrays of a stage may be one, and its templates load outside of their loops.
+            interned_kernel(tile_kernel(template, argtypes; splice = ir -> splice_stage!(ir, f), distinct = false))
         catch e
             e isa KernelError || rethrow()
             @debug "no tile kernel for a stage" template argtypes exception = e
