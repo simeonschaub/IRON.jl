@@ -22,9 +22,9 @@ function npu_clock()
     return Int(reinterpret(UInt32, buffer[41:44])[1])
 end
 
-# The minimum and median time of `calls` calls of `f`, in ms, and the clock at
-# the minimum, after `warmup` seconds of calling it: the driver raises the NPU's
-# clock under load.
+# The minimum and median time of `calls` calls of `f` and the launches they submit,
+# in ms, and the clock at the minimum, after `warmup` seconds of calling it: the
+# driver raises the NPU's clock under load.
 function time_ms(f; calls = 20, warmup = 2.0, clock = () -> 0)
     start = time()
     while time() - start < warmup
@@ -32,7 +32,7 @@ function time_ms(f; calls = 20, warmup = 2.0, clock = () -> 0)
     end
     times, clocks = Float64[], Int[]
     for _ in 1:calls
-        push!(times, 1.0e3 * @elapsed f())
+        push!(times, 1.0e3 * @elapsed IRON.@sync f())
         push!(clocks, clock())
     end
     return (min = minimum(times), median = median(times), clock = clocks[argmin(times)])

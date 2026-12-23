@@ -618,8 +618,9 @@ end
 """
     IRON.synchronize()
 
-Wait for the launches of the current task. [`run!`](@ref) with `async =
-true` returns when the run is submitted, before it has finished; reading its result
+Wait for the launches of the current task. A launch (a product, an
+[`@fuse`](@ref) expression, an `@npu` launch, or [`run!`](@ref) with `async =
+true`) returns when it is submitted, before it has finished; reading its result
 waits for it, so this is needed only to time launches or to have their errors.
 Launches of other tasks are not waited for, also of tasks that this one has
 spawned: they call it themselves.
@@ -665,7 +666,7 @@ Evaluate `ex`, wait for the launches of the current task as
 [`IRON.synchronize`](@ref) does, and return the value of `ex`. A launch returns
 before it has finished, so this is how to time one:
 
-    @elapsed IRON.@sync IRON.run!(compiled, a, b; async = true)
+    @elapsed IRON.@sync mul!(C, A, B)
 """
 macro sync(ex)
     return quote

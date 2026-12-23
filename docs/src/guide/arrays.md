@@ -61,6 +61,25 @@ share a launch if they have the same number of columns and none of them reads a
 padded copy of another's result, through that array or a `reshape` of it;
 others run as launches of their own, in order.
 
+## Launches do not wait
+
+A product, an `@fuse` expression and an `@npu` launch return when their launches are
+submitted. They run in order, as those of a CUDA stream do: every task has a
+stream of its own. Reading an array on the host waits for the launches that store
+into it, and writing one for those that use it, so what a program computes is the
+same. To time launches, or to have the error of one that failed, wait for them:
+
+```julia
+@elapsed IRON.@sync @fuse y .= relu.(W * x .+ b)
+IRON.synchronize()     # what `IRON.@sync` does after the expression
+```
+
+Both wait for the launches of the task that calls them, not for those of tasks it
+has spawned. `IRON.synchronize(y)` waits for what uses `y`, of any task.
+
+`IRON.run!` waits for its run, unless it is called with `async = true`. Tasks that
+share an array order their own uses of it.
+
 ## Parts of an array on the host
 
 `Array(a)` and `copyto!` move all of an array. [`IRON.on_host`](@ref) calls a
@@ -73,7 +92,7 @@ IRON.on_host(keys; read = false) do data
 end
 ```
 
-With `read = false` the host does not fetch what the NPU last stored, and with
+With `read = false` the function does not use what the NPU last stored, and with
 `write = false` the NPU is not given the array again. Called with an `Array` it
 calls the function with that, so the same code runs on the CPU.
 

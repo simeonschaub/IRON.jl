@@ -1742,6 +1742,11 @@ end
     aliased = [stage((1, 2, 3)), stage((4, 6, 5); buffers = (4, 3, 5))]
     @test !reads_stale(chain, none, direct)
     @test !reads_stale(aliased, none, direct)
+    # What a launch stores and what it reads of what was there before it, for
+    # the work it comes after: the last stage reads what the first one stored.
+    @test IRON.launch_uses(chain, 5) == ([false, false, true, false, true], [true, true, false, true, false])
+    @test IRON.launch_uses(aliased, 6) == ([false, false, true, false, true, false], [true, true, false, true, false, false])
+    @test IRON.launch_uses([stage((1, 2, 1))], 2) == ([true, false], [true, true])
     # Not from a copy that the host makes before the launch.
     @test reads_stale(chain, [Int[], [3]], direct)
     @test reads_stale(aliased, [Int[], [6]], direct)

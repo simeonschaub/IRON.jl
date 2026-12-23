@@ -388,12 +388,12 @@ function time_batch(parameters, model, held_out, texts; design, steps = 16, whol
             prefill!(net, tokens[1:16, :])
             IRON.reset_run_counts!()
             net.attending = 0.0
-            return @elapsed foreach(t -> decode!(net, tokens[t, :]), 17:n)
+            return @elapsed IRON.@sync foreach(t -> decode!(net, tokens[t, :]), 17:n)
         end
         prefill!(net, tokens)
         IRON.reset_run_counts!()
         net.attending = 0.0
-        return @elapsed prefill!(net, tokens)
+        return @elapsed IRON.@sync prefill!(net, tokens)
     end
     count = whole === nothing ? texts * steps : texts * n
     calls = whole === nothing ? steps : 1

@@ -163,6 +163,7 @@ end
 function stage_images!(padded::Vector{NPUArray}, convolutions::AbstractVector{StageInfo}, arrays::Vector{Any})
     for i in Iterators.flatten(staged_images(convolutions))
         x = arrays[i]
+        rotate!(padded[i])
         host_read!(x)
         host_write!(padded[i])
         copyto!(padded[i].data, 1, x.data, 1, length(x.data))
@@ -362,6 +363,7 @@ conv_buffers(convolutions::Vector{StageInfo}) = maximum(c -> max(c.arrays[1], c.
 design(plan::ConvPlan) = plan.sequence.design
 
 function launch!(plan::ConvPlan, convolutions::Vector{StageInfo}, arrays::Vector{Any}, numbers::Vector{Any})
+    rotate!(plan.weights)
     host_write!(plan.weights)
     weights = plan.weights.data
     for (s, (c, kernel)) in enumerate(zip(convolutions, plan.layout.kernels))
@@ -375,22 +377,28 @@ function launch!(plan::ConvPlan, convolutions::Vector{StageInfo}, arrays::Vector
         pack_conv_weights!(view(weights, :, :, s), w.data, values, kernel; flipped = c.size[3])
     end
     host_wrote!(plan.weights)
+    results = Set(c.arrays[3] for c in convolutions)
+    n = conv_buffers(convolutions)
+    writes, reads = launch_uses(convolutions, n)
+    append!(writes, (false, false))
+    append!(reads, (true, true))
     padded = plan.padded
     if padded === nothing
-        run!(plan.sequence, arrays[1:conv_buffers(convolutions)]..., plan.weights, plan.header; sync = false)
+        submit!(plan.sequence, Any[arrays[1:n]..., plan.weights, plan.header], writes, reads)
         return nothing
     end
     # The images that no earlier convolution of the launch computes go to
-    # their stand-ins, and every result comes back from its own.
-    results = Set(c.arrays[3] for c in convolutions)
+    # their stand-ins, and every result comes back from its own once the launch
+    # has stored it (see `defer_host!`).
+    foreach(i -> rotate!(padded[i]), results)
     stage_images!(padded, convolutions, arrays)
-    run!(plan.sequence, padded..., plan.weights, plan.header; sync = false)
+    submit!(plan.sequence, Any[padded..., plan.weights, plan.header], writes, reads)
     for i in results
         y = arrays[i]
-        host_read!(padded[i])
-        host_write!(y)
-        copyto!(y.data, 1, padded[i].data, 1, length(y.data))
-        host_wrote!(y)
+        from, to = padded[i].data, y.data
+        defer_host!(padded[i], y; reason = LAUNCH_FAILED) do
+            copyto!(to, 1, from, 1, length(to))
+        end
     end
     return nothing
 end

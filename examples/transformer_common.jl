@@ -174,7 +174,7 @@ function time_prefill(parameters, tokens, npu; lengths = (16, 32, 64, 128))
             t = time_ms(() -> prefill!(npu, text); clock = npu_clock)
             IRON.reset_run_counts!()
             calls = 20
-            total = @elapsed for _ in 1:calls
+            total = @elapsed IRON.@sync for _ in 1:calls
                 prefill!(npu, text)
             end
             counts = IRON.run_counts()
@@ -206,7 +206,7 @@ function time_decode(parameters, tokens, npu, from, to)
         function npu_run()
             prefill!(npu, tokens[1:(from - 1)])
             IRON.reset_run_counts!()
-            return @elapsed foreach(token -> decode!(npu, token), @view tokens[from:to])
+            return @elapsed IRON.@sync foreach(token -> decode!(npu, token), @view tokens[from:to])
         end
         npu_run()
         times = [(npu_run(), IRON.run_counts(), npu_clock()) for _ in 1:5]

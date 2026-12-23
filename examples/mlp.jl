@@ -138,14 +138,15 @@ function parameters(sizes)
     return params
 end
 
-# The minimum and median time of `launches` calls of `f`, in ms, after `warmup`
-# seconds of calling it: the driver raises the NPU's clock under load.
+# The minimum and median time of `launches` calls of `f` and the launches they
+# submit, in ms, after `warmup` seconds of calling it: the driver raises the NPU's
+# clock under load.
 function time_ms(f; launches = 20, warmup = 2.0)
     start = time()
     while time() - start < warmup
         f()
     end
-    times = sort!([1.0e3 * @elapsed(f()) for _ in 1:launches])
+    times = sort!([1.0e3 * @elapsed(IRON.@sync f()) for _ in 1:launches])
     return first(times), times[(launches + 1) ÷ 2]
 end
 

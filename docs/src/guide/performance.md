@@ -138,12 +138,13 @@ it on the next call. Nothing has to be emptied by hand.
 
 [`IRON.run_counts`](@ref) says what a part of a program ran: the number of
 launches, how many of them had the NPU load another design than the launch
-before, and the time the launches took, so that what is left of the wall time
-is the host's.
+before, and the time in which launches that have ended were under way, so that
+what is left of the wall time is the host's alone. A launch returns before it
+ends, so wait for all of them first:
 
 ```julia
 IRON.reset_run_counts!()
-network!(a, x, p)
+@elapsed IRON.@sync network!(a, x, p)
 IRON.run_counts()   # (runs = 3, switches = 2, designs = 3, seconds = 0.0071)
 ```
 

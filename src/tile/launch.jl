@@ -256,6 +256,7 @@ struct TileLaunch
     padded::Vector{Any}         # for every host buffer, an array of the padded size or `nothing`
     stores::Vector{Bool}        # whether a stage stores into the buffer
     loads::Vector{Bool}         # whether a stage loads what the buffer holds before the launch
+    lock::ReentrantLock         # held while a launch is submitted: the header and the padded arrays are this one's
 end
 
 # The values of the integer arguments of `call`, in order.
@@ -524,6 +525,7 @@ function make_launch(design::CompiledTileDesign, kinds, stages::Vector{TileStage
     ]
     return TileLaunch(
         sequence, header, reduce(vcat, floats; init = Vector{Int}[]), stand_ins, collect(parts.stores), collect(parts.loads),
+        ReentrantLock(),
     )
 end
 
@@ -535,12 +537,18 @@ function copy_corner!(dest::AbstractArray, src::AbstractArray)
 end
 
 # Run `launch` on `arrays`, with `floats` the values of the `Float32` arguments
-# of its stages, in order.
-function run_launch(launch::TileLaunch, arrays::Vector{NPUArray}, floats::Vector{Float32} = Float32[])
+# of its stages, in order. With `whole_stores`, each array that a stage stores into
+# and none loads first is stored whole, so what it held does not matter.
+run_launch(launch::TileLaunch, arrays::Vector{NPUArray}, floats::Vector{Float32} = Float32[]; whole_stores::Bool = false) =
+    @lock launch.lock submit_launch!(launch, arrays, floats; whole_stores)
+
+function submit_launch!(launch::TileLaunch, arrays::Vector{NPUArray}, floats::Vector{Float32}; whole_stores::Bool)
     length(floats) == length(launch.floats) ||
         throw(KernelError("this launch takes $(length(launch.floats)) `Float32` arguments, and $(length(floats)) are given"))
     if !isempty(floats)
-        # Only the host writes the header, whose words are 32 bits whatever its elements are.
+        # Only the host writes the header, whose words are 32 bits whatever its
+        # elements are. A launch that still reads it has the spare one.
+        rotate!(launch.header)
         host_write!(launch.header)
         header = launch.header.data
         GC.@preserve header begin
@@ -553,23 +561,39 @@ function run_launch(launch::TileLaunch, arrays::Vector{NPUArray}, floats::Vector
     end
     # The host buffers that the launch has no array for stay unset.
     passed = Vector{Union{Nothing, NPUArray}}(nothing, TILE_BUFFERS)
+    writes, reads = fill(false, TILE_BUFFERS), fill(true, TILE_BUFFERS)
     passed[TILE_HEADER_BUFFER] = launch.header
     for (b, a) in enumerate(arrays)
         stand_in = launch.padded[b]
+        writes[b] = launch.stores[b]
+        reads[b] = launch.loads[b] || !(whole_stores && launch.stores[b])
+        reads[b] && check_defined(a)
         if stand_in === nothing
             passed[b] = a
         else
-            # An array that does not hold whole tiles is copied to one that does.
-            launch.loads[b] && on_host(dest -> on_host(src -> copy_corner!(dest, src), a; write = false), stand_in; read = false)
+            # An array that does not hold whole tiles is copied to one that
+            # does, which a launch before may still use.
+            rotate!(stand_in)
+            if launch.loads[b]
+                host_read!(a)
+                host_write!(stand_in)
+                copy_corner!(stand_in.data, a.data)
+                host_wrote!(stand_in)
+            end
             passed[b] = stand_in
         end
     end
     # The arrays have the sizes and the element types that the sequence was made for.
-    run_sequence!(launch.sequence, passed, fill(true, TILE_BUFFERS), fill(true, TILE_BUFFERS); async = false)
+    run_sequence!(launch.sequence, passed, writes, reads)
+    # What the launch stores into a stand-in is copied to its array once it has
+    # run, when the array is next used (see `defer_host!`).
     for (b, a) in enumerate(arrays)
         stand_in = launch.padded[b]
         (stand_in === nothing || !launch.stores[b]) && continue
-        on_host(src -> on_host(dest -> copy_corner!(dest, src), a; read = false), stand_in; write = false)
+        from, to = stand_in.data, a.data
+        defer_host!(stand_in, a; reason = LAUNCH_FAILED) do
+            copy_corner!(to, from)
+        end
     end
     return nothing
 end

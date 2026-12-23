@@ -771,6 +771,22 @@ function define_results!(stages::Vector{StageInfo}, arrays::Vector{Any})
     return nothing
 end
 
+# Which of the first `n` arrays of a launch of `stages` the launch stores into,
+# and which it reads: those that a stage computes on before one has stored into
+# their buffer, all of it.
+function launch_uses(stages::AbstractVector{StageInfo}, n::Integer)
+    writes, reads = fill(false, n), fill(false, n)
+    stored = Set{Int}()
+    for s in stages
+        for (q, b) in ((s.arrays[1], s.buffers[1]), (s.arrays[2], s.buffers[2]), zip(s.more, s.more_buffers)...)
+            q <= n && !(b in stored) && (reads[q] = true)
+        end
+        writes[s.arrays[3]] = true
+        push!(stored, s.buffers[3])
+    end
+    return writes, reads
+end
+
 # Run `launch` on the `arrays` and `numbers` of its run, and return whether it
 # ran: it did not if it has no plan (see `plan!`).
 function run_launch!(
@@ -816,7 +832,7 @@ function run_tiles!(launch::Launch, tiles, arrays::Vector{Any}, numbers::Vector{
     @lock plan.lock begin
         pack_weights!(plan.packed, tiles, given, mine_numbers)
         define_results!(launch.stages, mine)
-        run_launch(plan.launch, NPUArray[given; plan.packed], floats)
+        run_launch(plan.launch, NPUArray[given; plan.packed], floats; whole_stores = true)
     end
     return true
 end
@@ -857,8 +873,8 @@ stage_arguments(stage::StageInfo, arrays, numbers) = Any[q > 0 ? arrays[q] : num
 
 # Run the `statements` in order, as the launches of their `schedule`. A launch
 # that turns out to have no plan has the statements from it on scheduled again,
-# into other launches. If a launch fails, what the statements from it on were
-# to store is marked undefined, and so is everything the run was to store if
+# into other launches. If a launch cannot be submitted, what the statements from it
+# on were to store is marked undefined, and so is everything the run was to store if
 # it cannot be laid out, which is known before any of it runs.
 # `SHAPE_GENERIC[]` is read once, for all of the run: where the schedule and
 # the plans are worked out, which is the first time only, it is what
@@ -914,9 +930,12 @@ their own. Others run as launches of their own, in order.
 The statements are those of the current task: every task has a queue of its
 own, and a task does not run what another has queued.
 
-If a launch fails, the destinations of its products and convolutions and of all
-those after it are left without defined contents, and using them is an error (see
-[`NPUArray`](@ref)); the error of the launch is rethrown.
+The launches are submitted to the task's stream, and not waited for. One that
+fails on the NPU leaves the destinations of its products and convolutions, and of
+later ones that read those, without defined contents, and using them is an error
+(see [`NPUArray`](@ref)); [`IRON.synchronize`](@ref) throws the error itself. If a
+launch cannot be submitted, as one that cannot be compiled, that is so of the
+destinations of all the statements from it on, and the error is rethrown.
 """
 function flush!()
     queue = pending()
@@ -941,7 +960,9 @@ end
 
 Call `f(args...)` with the matrix products it computes collected into as few
 launches as possible; this is what [`@fuse`](@ref) wraps its expression in. The
-products have run when `fusing` returns.
+launches have been submitted to the task's stream when `fusing` returns, and run
+in its order: reading a result on the host waits for them (see
+[`IRON.synchronize`](@ref)).
 
 If `f` throws, the products and convolutions it had collected and that have
 not run are not run: their destinations are left without defined contents, as

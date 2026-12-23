@@ -33,11 +33,11 @@ function run_case(M, K, N; generic::Bool, launches = 20)
     IRON.SHAPE_GENERIC[] = generic
     A, B = operands(M, K, N)
     a, b, c = NPUArray(A), NPUArray(B), NPUArray{Float32}(undef, M, N)
-    first = @elapsed mul!(c, a, b)
+    first = @elapsed IRON.@sync mul!(c, a, b)
     Array(c) == Float32.(Float64.(A) * Float64.(B)) || error(
         "$(M)x$(K)x$(N): the NPU result differs from the host's"
     )
-    later = median(@elapsed(mul!(c, a, b)) for _ in 1:launches)
+    later = median(@elapsed(IRON.@sync mul!(c, a, b)) for _ in 1:launches)
     return first, later
 end
 

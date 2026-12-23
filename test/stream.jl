@@ -6,6 +6,9 @@
 #     julia --project=test test/stream.jl
 
 using IRON
+import IRON.NPUTile as nt
+using BFloat16s: BFloat16
+using NNlib: NNlib, conv, relu
 using Random: Xoshiro
 using Test
 
@@ -318,6 +321,8 @@ end
         IRON.defer_host!(() -> (called[] = true), b, c; reason = "the copy did not complete")
         @test_throws "the copy did not complete, as a launch" Array(c)
         @test !called[]
+        # The next launch of a plan writes its buffers again.
+        @test IRON.rotate!(b).undefined === nothing
         # A copy that throws fails like a run.
         IRON.defer_host!(() -> error("no copy"), a, c; reason = "the copy did not complete")
         @test_throws "the copy did not complete: no copy" Array(c)
@@ -432,6 +437,25 @@ end
         IRON.synchronize()
     end
 
+    @testset "rotate! keeps a plan's buffers apart from unfinished runs" begin
+        # On the host only, as the spare is a buffer of the same kind.
+        a, b = IRON.NPUArray{Int32, 1}(nothing, copy(x0)), fake_array()
+        first_data = a.data
+        start(_, _) = (fake_start(one, () -> (b.bo.memory .= first_data .+ 1); slow = true, fail = false, on_wait = Returns(nothing)), Any[])
+        w = IRON.submit_run!(Returns(nothing), start, one, Any[a, b], [false, true], [true, false]; reason = "it failed")
+        IRON.rotate!(a)
+        # The host writes the spare while the run reads the first.
+        @test a.data !== first_data && a.data == x0
+        fill!(a, 0)
+        @test !IRON.isdone(w) && Array(b) == x0 .+ 1
+        # With nothing unfinished, the buffer stays.
+        data = a.data
+        @test IRON.rotate!(a).data === data
+        # A buffer that a lost run may still write is not used again.
+        IRON.buffer_state(a).lost = true
+        @test IRON.rotate!(a).data !== data && fill!(a, 1) === a
+    end
+
     @testset "run counts" begin
         a, first_design, second_design = fake_array(x0), FakeContext(), FakeContext()
         local value, elapsed
@@ -451,8 +475,41 @@ end
     end
 end
 
+# Launches in a row of one kind: `launch!(y, x)` stores `right(h)` for the numbers `h`
+# of `x`, one of `inputs`, which are exact.
+function launches_in_a_row(launch!, right, inputs, ::Type{T}) where {T}
+    x, ys = NPUArray(first(inputs)), [NPUArray{T}(undef, size(right(first(inputs)))) for _ in inputs]
+    launch!(ys[1], x)
+    # Every launch has the numbers that `x` held at its time.
+    for (y, h) in zip(ys, inputs)
+        copyto!(x, h)
+        launch!(y, x)
+    end
+    @test all(Array(y) == right(h) for (y, h) in zip(ys, inputs))
+    # Launches that nothing waits for, whose plans and designs are then dropped.
+    xs = map(NPUArray, inputs)
+    IRON.synchronize()
+    foreach(launch!, ys, xs)
+    @test !isempty(IRON.stream().pending)
+    IRON.empty_plans!()
+    GC.gc()
+    @test all(Array(ys[i]) == right(inputs[i]) for i in reverse(eachindex(inputs)))
+    # The last of several into one array is what it holds.
+    foreach(x -> launch!(ys[1], x), xs)
+    @test Array(ys[1]) == right(last(inputs))
+    return nothing
+end
+
+function plus_one!(y, x, tiles)
+    M, tn = tiles
+    j = nt.bid(1)
+    nt.store(y, (1, j), BFloat16.(Float32.(nt.load(x, (1, j), (M, tn))) .+ ones(Float32, M, tn)))
+    return nothing
+end
+
 if npu_present()
     @testset "asynchronous launches on the NPU" begin
+        quiet(f) = redirect_stdio(f; stdout = devnull, stderr = devnull)
         designs = map(stream_design, STREAM_FUNCTIONS)
         (; one, two, long) = designs
         x0 = rand(Xoshiro(1), Int32(-1000):Int32(1000), 1024)
@@ -560,6 +617,40 @@ if npu_present()
             process = `$(Base.julia_cmd()) --project=$(Base.active_project()) --startup-file=no -e $script`
             out = IOBuffer()
             @test success(pipeline(process; stdout = out)) && String(take!(out)) == "true"
+        end
+
+        @testset "launches of every kind in a row" begin
+            rng = Xoshiro(2)
+            ints(dims...) = BFloat16.(rand(rng, -2:2, dims...))
+            on_tiles(f) = Base.ScopedValues.with(f, IRON.ON_TILES => true)
+            # Sizes that are taken as they are, and sizes whose arrays have padded
+            # stand-ins, which launches in a row use in turn.
+            for (M, K, N) in ((64, 64, 16), (13, 27, 7)), on in (f -> f(), on_tiles)
+                W, B = ints(M, K), ints(M)
+                w, b = NPUArray(W), NPUArray(B)
+                right(h) = Float32.(W) * Float32.(h) .+ Float32.(B)
+                product!(y, x) = quiet(() -> on(() -> (@fuse y .= w * x .+ b; nothing)))
+                launches_in_a_row(product!, right, [ints(K, N) for _ in 1:6], Float32)
+            end
+            # On a design that other launches share.
+            W, inputs = ints(64, 64), [ints(64, 16) for _ in 1:4]
+            w, x, y = NPUArray(W), NPUArray(inputs[1]), NPUArray{BFloat16}(undef, 64, 16)
+            relu!(y, x) = (@fuse y .= BFloat16.(relu.(w * x)); nothing)
+            design = quiet(() -> IRON.SharedDesign(() -> (relu!(y, x); @fuse y .= BFloat16.(w * x))))
+            shared!(y, x) = quiet(() -> IRON.shared(() -> relu!(y, x), design; strict = true))
+            launches_in_a_row(shared!, h -> BFloat16.(relu.(Float32.(W) * Float32.(h))), inputs, BFloat16)
+            # A convolution, and a tile kernel.
+            V = ints(5, 5, 1, 6)
+            v = NPUArray(V)
+            convolve!(y, x) = quiet(() -> (@fuse y .= conv(x, v); nothing))
+            launches_in_a_row(convolve!, h -> NNlib.conv(Float32.(h), Float32.(V)), [ints(28, 28, 1, 4) for _ in 1:4], Float32)
+            kernel!(y, x) = quiet(() -> (@npu grid = (4,) plus_one!(y, x, nt.Constant((64, 16))); nothing))
+            launches_in_a_row(kernel!, h -> h .+ BFloat16(1), [ints(64, 64) for _ in 1:4], BFloat16)
+            # One that takes the result of the last of several into one array.
+            hidden, z = NPUArray{BFloat16}(undef, 64, 16), NPUArray{Float32}(undef, 64, 16)
+            xs = map(NPUArray, inputs)
+            quiet(() -> (foreach(x -> (@fuse hidden .= BFloat16.(w * x)), xs); @fuse z .= w * hidden))
+            @test Array(z) == Float32.(W) * (Float32.(W) * Float32.(last(inputs)))
         end
     end
 end

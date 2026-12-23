@@ -53,8 +53,11 @@ mutable struct NPUArray{T, N} <: AbstractGPUArray{T, N}
     # are not defined, read and set as the property `undefined`; which side wrote
     # the buffer last; and the unfinished work that uses it.
     state::BufferState
+    # The other buffer of a plan's array that has two, to write one while a run
+    # still uses the other (see `rotate!`); `nothing` until it is needed.
+    spare::Union{Nothing, NPUArray{T, N}}
     NPUArray{T, N}(bo, data::Array{T, N}, state::BufferState = BufferState()) where {T, N} =
-        new{T, N}(bo, data, state)
+        new{T, N}(bo, data, state, nothing)
 end
 
 Base.propertynames(::NPUArray) = (:bo, :data, :undefined)
@@ -282,3 +285,43 @@ kernelconvert(x) = adapt(KernelAdaptor(), x)
 # `Tile` type. Complements the explicit `Vector{Type}` form in `dataflow.jl`.
 Program(device::AIEDevice, rt::Runtime, args::AbstractVector{<:NPUArray}; name::AbstractString = "main") =
     Program(device, rt, Type[kernelconvert(a) for a in args]; name)
+
+"""
+    rotate!(a::NPUArray) -> a
+
+Make `a`, an array of a plan's own that it writes on every launch (a padded
+stand-in, the packed weights, a header), a buffer that no unfinished work uses:
+if one does, `a` swaps buffers with its spare, which is made the first time as a
+copy of `a`. Back-to-back launches of a plan then use the two in turn, and the
+host writes one while a run reads the other. The spare holds what `a` held the
+last time it was the array's buffer, which is what a plan needs: what it does
+not write on every launch, padding, stays the same. That a launch that was to
+store into the buffer failed does not matter to the next one, and a buffer that a
+lost run may still write is not used again.
+"""
+function rotate!(a::NPUArray{T, N}) where {T, N}
+    st = buffer_state(a)
+    if !busy(st) && !st.lost
+        undefine!(st, nothing)
+        return a
+    end
+    spare = getfield(a, :spare)
+    if spare === nothing || buffer_state(spare).lost
+        spare = a.bo === nothing ? NPUArray{T, N}(nothing, similar(a.data)) : _npu_empty(T, size(a.data))
+        host_sync!(a)
+        copyto!(spare.data, a.data)
+        host_wrote!(spare)
+    else
+        wait_host!(buffer_state(spare), true)
+    end
+    bo, data = a.bo, a.data
+    setfield!(a, :bo, spare.bo)
+    setfield!(a, :data, spare.data)
+    setfield!(a, :state, buffer_state(spare))
+    setfield!(spare, :bo, bo)
+    setfield!(spare, :data, data)
+    setfield!(spare, :state, st)
+    setfield!(a, :spare, spare)
+    a.undefined = nothing
+    return a
+end

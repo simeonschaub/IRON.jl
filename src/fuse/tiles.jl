@@ -1898,6 +1898,8 @@ function pack_weights!(packed::Vector{NPUArray}, run::TileRun, arrays::Vector{NP
             host_read!(arrays[q])
             arrays[q].data
         end
+        # The plan's buffer, swapped for its spare if a launch still reads it.
+        rotate!(columns)
         host_write!(columns)
         pack_conv_weights!(columns.data, w.data, values, p.kernel; p.flipped)
         host_wrote!(columns)

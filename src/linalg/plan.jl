@@ -1509,6 +1509,7 @@ end
 # of a design laid out as `layout`. Where A is decoded, they go into its tiles as
 # bytes (see `write_arguments!`).
 function gather_arguments!(gathered::Staged, arguments::Vector{Any}, product::StageInfo, layout::MatMulLayout, stage::MatMulStage)
+    rotate!(gathered.padded)
     host_write!(gathered.padded)
     decoded = is_decoded(layout.a)
     values = decoded ? zeros(operand_type(product), stage.M, length(arguments)) : nothing
@@ -1531,7 +1532,9 @@ function gather_arguments!(gathered::Staged, arguments::Vector{Any}, product::St
     return nothing
 end
 
+# Copy `x` to its stand-in, which unfinished runs no longer use (see `rotate!`).
 function stage_in!(s::Staged, x::NPUArray)
+    rotate!(s.padded)
     host_read!(x)
     host_write!(s.padded)
     copy_blocks!(s.padded.data, x.data, s, false)
@@ -1539,11 +1542,13 @@ function stage_in!(s::Staged, x::NPUArray)
     return nothing
 end
 
+# Copy the stand-in of `x` back to it once the launch has stored into it: work
+# for the host that runs when `x` is next used (see `defer_host!`).
 function stage_out!(x::NPUArray, s::Staged)
-    host_read!(s.padded)
-    host_write!(x)
-    copy_blocks!(s.padded.data, x.data, s, true)
-    host_wrote!(x)
+    padded, data = s.padded.data, x.data
+    defer_host!(s.padded, x; reason = LAUNCH_FAILED) do
+        copy_blocks!(padded, data, s, true)
+    end
     return nothing
 end
 
@@ -1556,22 +1561,31 @@ function launch!(plan::MatMulPlan, products::Vector{StageInfo}, arrays::Vector{A
         buffers[s.index] = s.padded
     end
     for s in plan.outputs
+        # A stand-in that the copy back from the launch before still reads is
+        # swapped for its spare.
+        rotate!(s.padded)
         buffers[s.index] = s.padded
     end
+    writes, reads = launch_uses(products, length(buffers))
     for (product, stage, gathered) in zip(products, plan.layout.stages, plan.arguments)
         gathered === nothing && continue
         gather_arguments!(gathered, stage_arguments(product, arrays, numbers), product, plan.layout, stage)
         push!(buffers, gathered.padded)
+        push!(writes, false)
+        push!(reads, true)
     end
     append!(buffers, plan.intermediates)
+    append!(writes, fill(true, length(plan.intermediates)))
+    append!(reads, fill(false, length(plan.intermediates)))
     if plan.header !== nothing
         # The headers are the last buffer of the design, and stand in for those
         # of a shared design that the launch does not use.
         unused = length(plan.compiled.program.argtypes) - length(buffers) - 1
-        append!(buffers, fill(plan.header, unused))
-        push!(buffers, plan.header)
+        append!(buffers, fill(plan.header, unused + 1))
+        append!(writes, fill(false, unused + 1))
+        append!(reads, fill(true, unused + 1))
     end
-    run!(plan.compiled, buffers...; sync = false)
+    submit!(plan.compiled, buffers, writes, reads)
     for s in plan.outputs
         stage_out!(arrays[s.index], s)
     end
