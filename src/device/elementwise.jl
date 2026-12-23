@@ -34,6 +34,14 @@ lane_bits(::Type{BFloat16}) = Int16
 @intrinsic vneg(a::Vec{N, T})::Vec{N, T} where {N, T <: AbstractFloat}
 
 Base.:+(a::Vec) = a
+
+"""
+    -v
+
+The negation of each lane. Of float lanes it is an instruction of the vector unit, for
+16 lanes of `Float32` and 16 or 32 of `BFloat16`. A zero of either sign, and a
+subnormal number, give a positive zero.
+"""
 Base.:-(a::Vec{N, T}) where {N, T <: AbstractFloat} = vneg(a)
 Base.:-(a::Vec{N, T}) where {N, T <: Integer} = zero(a) - a
 
@@ -51,31 +59,21 @@ function with_sign(magnitude::Vec{N, T}, x::Vec{N, T}) where {N, T <: UnitFloat}
 end
 
 """
-    -v
     abs(v::Vec)
-    copysign(v, w)
-    sign(v)
 
-The negation and the magnitude of each lane, the magnitude of `v` with the sign
-of `w`, and the sign of each lane as `-1`, `0` or `1`.
-
-Of float lanes the negation is an instruction of the vector unit, for 16 lanes
-of `Float32` and 16 or 32 of `BFloat16`. It is exact for all but two kinds of
-numbers: a zero of either sign gives a positive zero, and a subnormal number a
-zero, as in the unit's other arithmetic. The magnitude is the larger of the bits
-of a lane and of its negation, taken as integers, and `copysign` selects between
-the two by the sign bit of `w`; both keep a NaN one, and neither gives a negative
-zero. `sign` keeps a zero as it is. Of `Float32` lanes it gives a NaN as `1` or
-`-1`, by its sign bit.
-
-For signed integer lanes `abs(v)` is `max(v, -v)` and `sign(v)` is `v` limited to
-`-1:1`, for the vectors that have `max` and `min`; like on the host, the smallest
-integer is its own magnitude.
+The magnitude of each lane. A NaN stays one, and the smallest signed integer is its own
+magnitude, as on the host. Signed integer lanes need the vectors that have `max`.
 """
 Base.abs(a::Vec{N, T}) where {N, T <: UnitFloat} = vreinterpret(Vec{N, T}, max(both_signs(a)...))
 Base.abs(a::Vec{N, T}) where {N, T <: Signed} = (a = ordered_lanes(a, Val(:abs)); max(a, -a))
 Base.abs(a::Vec{N, T}) where {N, T <: Unsigned} = a
 
+"""
+    copysign(v::Vec, w)
+
+The magnitude of each float lane of `v` with the sign of that of `w`, which may be a
+number. A zero comes out positive.
+"""
 function Base.copysign(a::Vec{N, T}, b::Vec{N, T}) where {N, T <: UnitFloat}
     I = Vec{N, lane_bits(T)}
     one_sign, other_sign = both_signs(a)
@@ -84,6 +82,12 @@ function Base.copysign(a::Vec{N, T}, b::Vec{N, T}) where {N, T <: UnitFloat}
 end
 Base.copysign(a::Vec{N, T}, b::Real) where {N, T <: UnitFloat} = copysign(a, Vec{N, T}(b))
 
+"""
+    sign(v::Vec)
+
+`-1`, `0` or `1` for each lane. A zero stays as it is, and a NaN of `Float32` lanes gives
+`-1` or `1` by its sign bit. Integer lanes need the vectors that have `max` and `min`.
+"""
 Base.sign(a::Vec{N, T}) where {N, T <: Signed} =
     min(max(ordered_lanes(a, Val(:sign)), Vec{N, T}(-1)), Vec{N, T}(1))
 Base.sign(a::Vec{N, T}) where {N, T <: Unsigned} = min(ordered_lanes(a, Val(:sign)), Vec{N, T}(1))
@@ -120,26 +124,16 @@ end
 @intrinsic vne(a::Vec{N, T}, b::Vec{N, T})::Vec{N, Bool} where {N, T}
 
 """
-    v < w,  v <= w,  v > w,  v >= w,  v == w,  v != w
-    ifelse(mask, v, w)
+    v < w
 
-The comparison of each lane of `v` with that of `w`, as the `Vec{N,Bool}` that
-[`vlt`](@ref) and `veq` give, and the lanes of `v` where `mask` holds and those of
-`w` elsewhere, as [`vselect`](@ref) gives. An operand may be a number, which is
-compared with or selected into every lane. Generic code that says
-`ifelse(x > 0, x, y)` so runs on the lanes of a vector; a `Vec{N,Bool}` is for
-`ifelse` and `vselect` only, and has no `!`, `&` or `|`.
-
-Integer lanes compare at 32 or 64 lanes of 16 bits and 16 of 32 (`==` and `!=`
-also at 16 lanes of 16 bits and 32 of 32), and `BFloat16` lanes at 16 or 32, as
-numbers: negative zero equals zero, and a NaN is neither less than nor equal to
-anything. There is no `!=` of `BFloat16` lanes, which the unit would give as
-false for a NaN; `ifelse(v == w, b, a)` selects by it.
+Whether each lane of `v` is less than that of `w`, as a `Vec{N,Bool}` for `ifelse` and
+[`vselect`](@ref); `<=`, `>`, `>=`, `==` and `!=` are alike. An operand may be a number,
+which is compared with every lane. [`vlt`](@ref) lists the vectors that compare.
 
 The unit does not compare `Float32` lanes. Sixteen of them are compared as the
-integers that are ordered like them (see [`reduce_lanes`](@ref)) and selected as
-their bits. The two zeros are equal; a NaN is ordered by its bits, above
-infinity or below negative infinity, and is equal to a NaN of the same bits.
+integers that are ordered like them (see [`reduce_lanes`](@ref)): the two zeros are
+equal, and a NaN is ordered by its bits and equal to one of the same bits. There is no
+`!=` of `BFloat16` lanes; `ifelse(v == w, b, a)` selects by it.
 """
 Base.:<(a::Vec{N, T}, b::Vec{N, T}) where {N, T} = vlt(a, b)
 Base.:<=(a::Vec{N, T}, b::Vec{N, T}) where {N, T} = vle(a, b)
@@ -172,6 +166,12 @@ for op in (:<, :<=, :(==), :!=)
     end
 end
 
+"""
+    ifelse(mask::Vec{N,Bool}, v, w)
+
+The lanes of `v` where `mask` holds and those of `w` elsewhere, as [`vselect`](@ref)
+gives, also of `Float32` lanes. A number stands for a vector with it in every lane.
+"""
 Base.ifelse(mask::Vec{N, Bool}, a::Vec{N, T}, b::Vec{N, T}) where {N, T} = vselect(mask, a, b)
 function Base.ifelse(mask::Vec{N, Bool}, a::Vec{N, Float32}, b::Vec{N, Float32}) where {N}
     I = Vec{N, Int32}
@@ -184,15 +184,19 @@ end
 
 """
     clamp(v::Vec, low, high)
-    clamp(v::Vec, T)
 
 The lanes of `v` limited to `low` and `high`, which are vectors or numbers:
-`min(max(v, low), high)`. With a signed integer type `T` narrower than the signed
-lanes of `v`, the lanes limited to the range of `T` and converted to it, which is
-[`vsrs`](@ref) without a shift and makes the core round as one with a `vsrs`
-does.
+`min(max(v, low), high)`.
 """
 Base.clamp(v::Vec, low, high) = min(max(v, low), high)
+
+"""
+    clamp(v::Vec, T)
+
+The signed lanes of `v` limited to the range of the narrower signed integer type `T` and
+converted to it: [`vsrs`](@ref) without a shift, which makes the core round as one with
+a `vsrs` does.
+"""
 Base.clamp(v::Vec{N, S}, ::Type{T}) where {N, S <: Signed, T <: Signed} = vsrs(Vec{N, T}, v, Int32(0))
 
 # --- what generic code asks of a number ---------------------------------------------
@@ -228,17 +232,21 @@ end
 
 """
     abs2(v::Vec)
-    v^p
 
-The square of each lane and its power with an integer `p`, as products: `v * v`
-for `v^2`, and for other `p` the squares of squares that the bits of `p` call for.
-`p` is known when the kernel is compiled, as a literal is. A negative power is
-the reciprocal of the positive one, for float lanes. The products are those of
-the lanes' type, so for `Float32` lanes each is eight multiply-accumulates within
-a relative $(FLOAT_PRODUCT_ERROR) (see [`*`](@ref Base.:*(::Vec{N, Float32}, ::Vec{N, Float32}) where {N})).
+`v * v`.
 """
 Base.abs2(a::Vec) = a * a
+
 Base.literal_pow(::typeof(^), a::Vec, ::Val{p}) where {p} = lane_power(a, Val(p))
+"""
+    v^p
+
+The power of each lane with an integer `p` that is known when the kernel is compiled, as
+a literal is: `v * v` for `v^2`, and for other `p` the squares of squares that the bits of
+`p` call for, each a product of the lanes' type (see
+[`*`](@ref Base.:*(::Vec{N, Float32}, ::Vec{N, Float32}) where {N})). A negative power is
+the reciprocal of the positive one, for float lanes.
+"""
 Base.@constprop :aggressive Base.:^(a::Vec, p::Integer) = lane_power(a, Val(p))
 
 function lane_power(a::Vec{N, T}, ::Val{p}) where {N, T, p}
@@ -258,17 +266,17 @@ end
 
 """
     muladd(a, b, c)
-    fma(a, b, c)
 
-`a * b + c` on the lanes of vectors; an operand that is a number is in every
-lane. Of `BFloat16` lanes, and of `Float32` lanes whose two factors were both
-widened from `BFloat16`, it is one multiply-accumulate of the vector unit
-([`vfma`](@ref)). Of other `Float32` lanes it is the eight of a product (see
-[`*`](@ref Base.:*(::Vec{N, Float32}, ::Vec{N, Float32}) where {N})) that starts
-from `c`, and neither function rounds only once. So `evalpoly` of a vector
-works, and costs a product per coefficient.
+`a * b + c` on the lanes of vectors, as [`vfma`](@ref) gives; an operand that is a number
+is in every lane. The product and the sum are not rounded as one.
 """
 Base.muladd(a::Vec{N}, b::Union{Vec{N}, Number}, c::Union{Vec{N}, Number}) where {N} = lanes_fma(Val(N), a, b, c)
+
+"""
+    fma(a, b, c)
+
+The same as `muladd(a, b, c)` for lanes, and so not rounded only once.
+"""
 Base.fma(a::Vec{N}, b::Union{Vec{N}, Number}, c::Union{Vec{N}, Number}) where {N} = lanes_fma(Val(N), a, b, c)
 for f in (:muladd, :fma)
     @eval begin
@@ -339,23 +347,20 @@ Base.:/(a::Vec{N, Float32}, b::LaneScalar) where {N} = a * inv(Float32(b))
 
 # --- rounding to integers ------------------------------------------------------------------
 
-# From here on a `Float32` is an integer: its last bit is worth one.
+# From here on a `Float32` is an integer: its last bit is worth at least one.
 const INTEGRAL = 8388608.0f0
 
+# The vector unit has no rounding as an instruction. Adding 2^23 to a magnitude below
+# it leaves an integer, which is the magnitude rounded by the unit's adder; the others
+# correct that by one where it went the wrong way, which they see by comparing the two.
 """
-    round(x::Vec{N,Float32})
-    floor(x),  ceil(x),  trunc(x)
+    round(x::Vec)
+    round(T, x::Vec)
 
-Each lane rounded to an integer, as a float: to the nearest, with a half going to
-the even one, down, up, and towards zero. All four are exact, for every value but
-a subnormal one, which is taken as zero; a result that is zero is a positive zero,
-where the host keeps the sign of `x`.
-
-The vector unit has none of them as an instruction. Adding 2^23 to a magnitude
-below it leaves an integer, which is the magnitude rounded by the unit's adder;
-the others correct that by one where it went the wrong way, which they see by
-comparing the two. They are for 16 lanes, of `Float32` or of `BFloat16`, which
-are rounded as `Float32`.
+Each of 16 float lanes rounded to the nearest integer, a half to the even one, as a float,
+or converted to the integer type `T`. The result is exact, but a subnormal number is
+taken as zero, and a zero comes out positive. A lane that `T` cannot hold gives an
+unspecified integer. `BFloat16` lanes are rounded as `Float32`.
 """
 function Base.round(x::Vec{N, Float32}) where {N}
     I = Vec{N, Int32}
@@ -372,6 +377,12 @@ Base.round(x::Vec{N, T}, ::RoundingMode{:Down}) where {N, T <: UnitFloat} = floo
 Base.round(x::Vec{N, T}, ::RoundingMode{:Up}) where {N, T <: UnitFloat} = ceil(x)
 Base.round(x::Vec{N, T}, ::RoundingMode{:ToZero}) where {N, T <: UnitFloat} = trunc(x)
 
+"""
+    floor(x::Vec)
+    floor(T, x::Vec)
+
+As [`round`](@ref Base.round(::Vec{N, Float32}) where {N}), but down.
+"""
 function Base.floor(x::Vec{N, Float32}) where {N}
     I = Vec{N, Int32}
     rounded = round(x)
@@ -381,16 +392,22 @@ function Base.floor(x::Vec{N, Float32}) where {N}
     above = vlt(float_order(x), float_order(rounded))
     return rounded - vreinterpret(Vec{N, Float32}, vselect(above, I(reinterpret(Int32, 1.0f0)), zero(I)))
 end
+"""
+    ceil(x::Vec)
+    ceil(T, x::Vec)
+
+As [`round`](@ref Base.round(::Vec{N, Float32}) where {N}), but up.
+"""
 Base.ceil(x::Vec{N, Float32}) where {N} = -floor(-x)
+"""
+    trunc(x::Vec)
+    trunc(T, x::Vec)
+
+As [`round`](@ref Base.round(::Vec{N, Float32}) where {N}), but towards zero.
+"""
 Base.trunc(x::Vec{N, Float32}) where {N} = with_sign(floor(abs(x)), x)
 
-"""
-    round(T, x::Vec),  floor(T, x),  ceil(T, x),  trunc(T, x),  unsafe_trunc(T, x)
-
-The float lanes of `x` rounded and converted to the integer type `T`, as
-`Vec{N,T}(round(x))` and so on are (see [`vconvert`](@ref)). Nothing is raised
-for a lane that `T` cannot hold, whose result is unspecified.
-"""
+# As integers of the type `T`.
 Base.round(::Type{T}, x::Vec{N, S}) where {T <: Integer, N, S <: UnitFloat} = Vec{N, T}(round(x))
 Base.floor(::Type{T}, x::Vec{N, S}) where {T <: Integer, N, S <: UnitFloat} = Vec{N, T}(floor(x))
 Base.ceil(::Type{T}, x::Vec{N, S}) where {T <: Integer, N, S <: UnitFloat} = Vec{N, T}(ceil(x))
