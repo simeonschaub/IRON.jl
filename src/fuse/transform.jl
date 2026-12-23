@@ -39,10 +39,10 @@ computed. A package defines one as an immutable struct whose fields are the
 arrays of the operation, in the order its kernel takes them, with
 
 - `Base.size(op)`, and `T`, the element type of what the kernel computes;
-- `IRON.kernel(op)`, a tile kernel `kernel!(dest, arrays..., f, numbers..., tiles)`
-  that stores `f(result, numbers...)`, where `result` is a tile of `T`, `f`
-  the function of the expression around the operation, and `numbers` the
-  `Float32` numbers that the function takes at run time;
+- `IRON.kernel(op)`, a tile kernel `kernel!(dest, arrays..., f, tiles)` that
+  stores `f(result)`, where `result` is a tile of `T` and `f` the function of
+  the expression around the operation, with the numbers it takes at run time
+  (see [`IRON.TreeFunction`](@ref));
 - for that kernel `nt.default_tiles` and `nt.default_grid`, as for any kernel
   that `@npu` launches without them.
 
@@ -82,51 +82,93 @@ Base.copy(op::Operation{T}) where {T} = store_stage!(_npu_empty(T, size(op)), op
 # --- the function of a stage ---------------------------------------------------------------
 
 # The expression around an operation as a type: the result of the operation,
-# a number that is compiled in, the run-time number `I`, and a call.
+# a number that is compiled in, the run-time number `I`, the array `I` that
+# has an element for every row of the result, and a call.
 struct Result end
 struct Lit{V} end
 struct Num{I} end
+struct Row{I} end
 struct Call{F, A <: Tuple} end
 
 """
-    TreeFunction{T}
+    TreeFunction{T}(numbers, arrays)
 
-The function of a stage as a kernel takes it, an ordinary argument: called with
-the tile of the operation's result and the run-time numbers, it is the
-broadcast expression `T` over them.
+The function of a stage as a kernel takes it, an ordinary argument: `f(result)`
+is the broadcast expression `T` over the tile `result` of an operation. The
+numbers that the expression takes at run time and its arrays (a bias) are
+fields of `f`: a launch takes them apart and the kernel has them together
+again, as any struct that a tile kernel takes.
+
+An expression with arrays is called as `f(result, index)`, with the index that
+`result` is stored at: the tile of an array along the rows is loaded at
+`index[1]`.
 """
-struct TreeFunction{T} <: Function end
+struct TreeFunction{T, N, A <: Tuple} <: Function
+    numbers::NTuple{N, Float32}
+    arrays::A
+    TreeFunction{T}(numbers::NTuple{N, Float32}, arrays::A) where {T, N, A <: Tuple} = new{T, N, A}(numbers, arrays)
+end
+Adapt.adapt_structure(to, f::TreeFunction{T}) where {T} = TreeFunction{T}(f.numbers, map(a -> adapt(to, a), f.arrays))
+
+# The tile of the rows of `result`, stored at `index`, of an array along the rows.
+@inline row_tile(a::TileArray{T, 1}, ::Tile{S, Tuple{tm, tn}}, index::Tuple) where {T, S, tm, tn} =
+    as_result(S, nt.load(a, (index[1],), (tm,)))
+@inline row_tile(a::TileArray{T, 2}, ::Tile{S, Tuple{tm, tn}}, index::Tuple) where {T, S, tm, tn} =
+    as_result(S, nt.load(a, (index[1], 1), (tm, 1)))
+@inline as_result(::Type{S}, t::Tile{S}) where {S} = t
+@inline as_result(::Type{S}, t::Tile) where {S} = S.(t)
 
 function tree_code(@nospecialize(T))
     T === Result && return :result
     T <: Lit && return QuoteNode(T.parameters[1])
-    T <: Num && return :(numbers[$(T.parameters[1])])
+    T <: Num && return :(f.numbers[$(T.parameters[1])])
+    T <: Row && return :(row_tile(f.arrays[$(T.parameters[1])], result, index))
     F, A = T.parameters
-    f = F <: Type ? F.parameters[1] : F.instance
-    return :(Base.Broadcast.broadcasted($f, $(map(tree_code, A.parameters)...)))
+    g = F <: Type ? F.parameters[1] : F.instance
+    return :(Base.Broadcast.broadcasted($g, $(map(tree_code, A.parameters)...)))
 end
-@generated (::TreeFunction{T})(result, numbers::Vararg{Any, N}) where {T, N} =
-    :(Base.Broadcast.materialize($(tree_code(T))))
+@generated (f::TreeFunction{T})(result, index::Tuple) where {T} = :(Base.Broadcast.materialize($(tree_code(T))))
+@inline (f::TreeFunction{T, N, Tuple{}})(result) where {T, N} = f(result, ())
+(f::TreeFunction)(result) = throw(
+    KernelError(
+        "the expression of this stage takes an array along the rows of the result, so the kernel has to say which \
+        tile the result is: call `f(result, index)` with the index it is stored at"
+    )
+)
 
-# The tree of the expression `x` around an operation, which is returned too.
-function tree_of!(found::Base.RefValue{Any}, count::Base.RefValue{Int}, @nospecialize(x), compiled::Bool)
+# What an expression takes besides its operation, as it is recorded.
+struct TreeLeaves
+    found::Base.RefValue{Any}
+    numbers::Vector{Float32}
+    arrays::Vector{NPUArray}
+end
+TreeLeaves() = TreeLeaves(Ref{Any}(nothing), Float32[], NPUArray[])
+
+# The tree of the expression `x` around an operation.
+function tree_of!(leaves::TreeLeaves, @nospecialize(x), compiled::Bool)
     if x isa Operation
-        (found[] === nothing || found[] === x) || error(
+        (leaves.found[] === nothing || leaves.found[] === x) || error(
             "IRON: an expression is fused into one operation, and this one has two"
         )
-        found[] = x
+        leaves.found[] = x
         return Result
     elseif x isa Broadcast.Broadcasted
         F = Core.Typeof(x.f)
         (x.f isa Type || Base.issingletontype(F)) || error("IRON: $(x.f) captures values, which a core cannot receive")
-        return Call{F, Tuple{Any[tree_of!(found, count, a, is_compiled(x.f, i)) for (i, a) in enumerate(x.args)]...}}
+        return Call{F, Tuple{Any[tree_of!(leaves, a, is_compiled(x.f, i)) for (i, a) in enumerate(x.args)]...}}
     elseif x isa Base.RefValue
-        return tree_of!(found, count, x[], compiled)
+        return tree_of!(leaves, x[], compiled)
     elseif x isa Type
         return Lit{x}
     elseif x isa Number
         runtime_number(x, compiled) || return Lit{x}
-        return Num{count[] += 1}
+        return Num{length(push!(leaves.numbers, Float32(x)))}
+    elseif x isa NPUArray
+        (ndims(x) == 1 || (ndims(x) == 2 && size(x, 2) == 1)) || error(
+            "IRON: an array broadcast with an operation is a vector along the rows of its result; got one of size $(size(x))"
+        )
+        i = findfirst(a -> a === x, leaves.arrays)
+        return Row{something(i, length(push!(leaves.arrays, x)))}
     end
     return error("IRON: cannot fuse a $(typeof(x)) into an operation")
 end
@@ -615,27 +657,24 @@ end
 
 # The call of the kernel of the stage `dest = x` over an operation.
 function operation_call(dest::NPUArray, @nospecialize(x))
-    found, count = Ref{Any}(nothing), Ref(0)
-    tree = tree_of!(found, count, x, false)
-    op = found[]::Operation
+    leaves = TreeLeaves()
+    tree = tree_of!(leaves, x, false)
+    op = leaves.found[]::Operation
     size(dest) == size(op) || throw(DimensionMismatch("the operation has the size $(size(op)) and its destination $(size(dest))"))
     O = x isa Operation ? eltype(op) : Broadcast.combine_eltypes(x.f, x.args)
     O === eltype(dest) || (tree = Call{Type{eltype(dest)}, Tuple{tree}})
-    f = tree === Result ? identity : TreeFunction{tree}()
+    f = tree === Result ? identity : TreeFunction{tree}(Tuple(leaves.numbers), Tuple(leaves.arrays))
     operands = Any[getfield(op, i) for i in 1:fieldcount(typeof(op))]
-    any(a -> a isa NPUArray && same_buffer(a, dest), operands) && error(
+    any(a -> a isa NPUArray && same_buffer(a, dest), Any[operands; leaves.arrays]) && error(
         "IRON: the destination of an operation cannot be one of its arrays"
     )
-    numbers = Float32[]
-    collect_numbers!(numbers, x, false)
-    return tile_call(kernel(op), (dest, operands..., f, numbers...))
+    for a in leaves.arrays
+        length(a) == size(op, 1) || error(
+            "IRON: a vector broadcast with this operation needs $(size(op, 1)) elements, one per row; got $(length(a))"
+        )
+    end
+    return tile_call(kernel(op), (dest, operands..., f))
 end
-
-collect_numbers!(numbers, @nospecialize(x), compiled::Bool) = nothing
-collect_numbers!(numbers, x::Base.RefValue, compiled::Bool) = collect_numbers!(numbers, x[], compiled)
-collect_numbers!(numbers, x::Number, compiled::Bool) = runtime_number(x, compiled) && push!(numbers, Float32(x))
-collect_numbers!(numbers, bc::Broadcast.Broadcasted, compiled::Bool) =
-    foreach(((i, a),) -> collect_numbers!(numbers, a, is_compiled(bc.f, i)), enumerate(bc.args))
 
 # The launch of the stages `group` of operations: see `product_launches`.
 function operation_launches(r::Recorder, group, before::Int)

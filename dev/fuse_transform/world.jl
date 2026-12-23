@@ -34,9 +34,11 @@ println("an operation defined later: ", length(seen), " launch of ", length(seen
 
 sites_time(g, args...) = @elapsed IRON.fused_sites(typeof(g), Tuple{map(Core.Typeof, args)...})
 for _ in 1:2
-    @printf("search for sites: dense %.3f s, mlp %.3f s, deep %.3f s\n",
+    @printf(
+        "search for sites: dense %.3f s, mlp %.3f s, deep %.3f s\n",
         sites_time(dense, n1.W1, n1.x, n1.b1), sites_time(mlp, n1.x, n1.W1, n1.b1, n1.W2, n1.b2, n1.W3, n1.b3),
-        sites_time(deep, n1.x128, n1.Ws, n1.bs, 0.75f0))
+        sites_time(deep, n1.x128, n1.Ws, n1.bs, 0.75f0)
+    )
 end
 
 untyped = Any[n1.Ws...]

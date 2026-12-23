@@ -45,27 +45,18 @@ function added!(y, a, b, f::F, tiles) where {F}
     M, tn = tiles
     j = nt.bid(1)
     sums = Float32.(nt.load(a, (1, j), (M, tn))) .+ Float32.(nt.load(b, (1, j), (M, tn)))
-    nt.store(y, (1, j), f(sums))
-    return nothing
-end
-function added_scaled!(y, a, b, f::F, s::Float32, tiles) where {F}
-    M, tn = tiles
-    j = nt.bid(1)
-    sums = Float32.(nt.load(a, (1, j), (M, tn))) .+ Float32.(nt.load(b, (1, j), (M, tn)))
-    nt.store(y, (1, j), f(sums, s))
+    nt.store(y, (1, j), f(sums, (1, j)))
     return nothing
 end
 IRON.kernel(::Added) = added!
-const AddedKernel = Union{typeof(added!), typeof(added_scaled!)}
-nt.default_tiles(::AddedKernel, y, a, b, f, numbers...) = (size(a, 1), 16)
-nt.default_grid(::AddedKernel, y, a, b, f, rest...) = (cld(size(a, 2), 16),)
-# With a run-time number, the kernel that takes one.
-nt.preferred_kernel(::typeof(added!), y, a, b, f, s::Float32) = added_scaled!
+nt.default_tiles(::typeof(added!), y, a, b, f) = (size(a, 1), 16)
+nt.default_grid(::typeof(added!), y, a, b, f, tiles) = (cld(size(a, 2), 16),)
 
 half_relu(x) = max(x, zero(x)) * 0.5f0
 
 @fuse custom(a, b) = BFloat16.(half_relu.(added(a, b)))
 @fuse custom_scaled(a, b, s) = BFloat16.(relu.(added(a, b)) .* s)
+@fuse custom_biased(a, b, bias, s) = BFloat16.(relu.(added(a, b) .+ bias) .* s)
 # The operation and a product in one function.
 @fuse function custom_then_dense(a, b, W, bias)
     h = BFloat16.(relu.(added(a, b)))
