@@ -451,27 +451,16 @@ applied to, and the products into as few launches as possible. `expr` is a
 function definition, an assignment, a `begin` block or any other expression, and
 means what it means without the macro. Two things change in how it is computed:
 
-- A product `A * B` of [`NPUArray`](@ref) matrices written as an operand of a
-  broadcast is not computed on its own: the broadcast and the product become one
-  design, in which the cores apply the function to each tile of the product before
-  sending it (see [`Epilogue`](@ref)).
+- A product `A * B` of [`NPUArray`](@ref) matrices that is an operand of a
+  broadcast is not computed on its own. The cores apply the function to each
+  tile of the product before they send it.
 - The products of the expression (of the body, for a function) are collected and
   run together when it ends, or as soon as the host needs one of their arrays.
-  Products that can share a design run as one launch, each as a stage of the cores'
-  programs (see [`flush!`](@ref)). Loading another design onto the array takes
-  about as long as a small product, so this is what makes a sequence of different
-  products, such as the layers of a network, cost little more than their sum.
-
-Memory is allocated as the expression says, too: a result assigned with `=` or
-returned is a new [`NPUArray`](@ref) every time, and `.=` and [`mul!`](@ref) store
-into an array that exists. Allocating takes about as long as launching for the
-megabyte it moves, so a function that is called again and again is better given
-its arrays, made once with `similar`:
+  Products that can share a design run as one launch.
 
       using NNlib: relu, softmax
 
-      h1 = similar(MatMul(W1, x), BFloat16)     # the size of W1 * x
-      @fuse h1 .= BFloat16.(relu.(W1 * x .+ b1))
+      @fuse C .= relu.(A * B .+ bias)
 
       @fuse function mlp(x, W1, b1, W2, b2, W3, b3)
           h1 = BFloat16.(relu.(W1 * x .+ b1))
@@ -479,66 +468,49 @@ its arrays, made once with `similar`:
           return softmax(W3 * h2 .+ b3; dims = 1)
       end
 
-      @fuse C .= relu.(A * B .+ bias)
+**What fuses.** A function of the product's elements, of numbers, and of
+`NPUArray` vectors with one element per row of the product (a bias). The
+vectors have the operands' element type for `BFloat16`, and are `Int32` for
+`Int8` operands, whose product is `Int32`; there
+`shift_round_saturate.(Int8, ..., shift)` around the expression stores it as
+`Int8`. The functions are called with [`Vec`](@ref)s. A number of the type such
+vectors carry, and a `Float32` with `BFloat16` operands, is passed when the
+product is computed, so a new value runs on the same design. Any other number,
+and the shift, is part of the design. A conversion written in the expression
+(`BFloat16.(...)`), or assigning into an array of another element type, narrows
+the product in the cores.
 
-What can be fused is a function of the product's elements, of numbers, and of
-`NPUArray` vectors with one element per row of the product (a bias), of the
-operands' element type for `BFloat16` and of `Int32` for `Int8` operands, whose
-product is `Int32`: there `shift_round_saturate.(Int8, ..., shift)` around the
-expression stores it as `Int8`, an operand for the next product. A number of the
-type such vectors carry, and a `Float32` with `BFloat16` operands, is passed
-when the product is computed, so a new value runs the same design; any other
-number, and the shift, is part of the design, and a new value compiles another
-(see [`runtime_arguments`](@ref)). The functions
-are called with [`Vec`](@ref)s, as described for [`Epilogue`](@ref). The element
-type of the result is the one Julia's broadcasting gives, so a conversion written
-in the expression (`BFloat16.(...)`) or assigning into an array of another
-element type narrows the product in the cores as well. Operands of a broadcast
-that are products of other things than `NPUArray`s are left as they are.
-
-A function that is called with a product or a broadcast expression over one,
-`f(A * B .+ bias)`, gets the expression before it is computed if it has a method
-for that ([`fuses`](@ref)), and its value like any function otherwise. Three do:
-NNlib's `softmax` with IRON's extension for NNlib loaded (`using NNlib`, see
-[`column_softmax`](@ref)), and `sum` and `maximum` with `dims = 1`, whose result
-is broadcast with the expression again. They are functions of whole columns of a
-product of `BFloat16` matrices:
+**Functions of columns.** `softmax` (with NNlib loaded), [`layernorm`](@ref),
+and `sum` and `maximum` with `dims = 1` are functions of whole columns of a
+product of `BFloat16` matrices, and are computed in the cores too:
 
       @fuse p .= softmax(W * h .+ b; dims = 1)
-      @fuse q = exp.(W * h) ./ sum(exp.(W * h); dims = 1)
 
-The core that holds a column computes them, which takes a product of at most 64
-rows. A taller one goes through the array a second time in the same launch,
-whole columns to a core where a tile holds them and in blocks otherwise (see
-[`ColumnPass`](@ref)); the result is then `Float32`, and what the function does
-to single elements comes before its reductions, as in `softmax(W * h .+ b)`.
+What the function does to single elements comes before its reductions, as in
+`softmax(W * h .+ b)`.
 
-The products are collected by the task that evaluates the expression and run
-when it ends, or before that where the host needs one of their arrays (see
-[`flush!`](@ref)). Every task has a queue of its own: a task that the
-expression spawns computes its products as if it were outside of `@fuse`,
-each a launch of its own, unless it has an `@fuse` of its own.
+**Memory** is allocated as the expression says: a result assigned with `=` or
+returned is a new `NPUArray` every time, and `.=` and [`mul!`](@ref) store into
+an array that exists, made for example with `similar(MatMul(W1, x), BFloat16)`.
 
-The launches are submitted to the task's stream, and the expression returns
-before they have finished. Reading a result on the host waits for the launch that
-stores it. To time them, use [`IRON.@sync`](@ref), as in
-`@elapsed IRON.@sync @fuse C .= relu.(A * B)`: like [`IRON.synchronize`](@ref) it
-waits for the launches of the calling task, and only for those.
+**Tasks.** The products are collected by the task that evaluates the
+expression. A task that the expression spawns needs an `@fuse` of its own.
 
-The expression is evaluated in a function of its own, which is what lets its
-products be collected whatever happens in it. For a function definition that is
-the body. Elsewhere, in a function as at top level, it shows in which variables
-are assigned afterwards:
+**Launches do not wait.** The launches are submitted to the task's stream, and
+the expression returns before they have finished. Reading a result on the host
+waits for the launch that stores it. To time them, use [`IRON.@sync`](@ref), as
+in `@elapsed IRON.@sync @fuse C .= relu.(A * B)`: like
+[`IRON.synchronize`](@ref) it waits for the launches of the calling task, and
+only for those.
 
-- `@fuse x = expr` assigns `x` where the macro stands, and so does `@fuse x .= expr`
-  store into the array `x`.
-- `@fuse begin ... end`, and a `begin` block on the right-hand side of an
-  assignment, assign the variables that the statements of the block assign
-  (`h = ...`, `a, b = ...`, `n += 1`), which have their values from before the
-  block in it.
+**Assignments.** The expression is evaluated in a function of its own. So:
+
+- `@fuse x = expr` assigns `x` where the macro stands, and `@fuse x .= expr`
+  stores into the array `x`.
+- `@fuse begin ... end` assigns the variables that the statements of the block
+  assign.
 - An assignment anywhere else in the expression, such as in a branch of an `if`,
-  and a `return` are errors when the macro is expanded: the variable would not be
-  assigned afterwards, and the `return` would not leave the enclosing function.
+  and a `return` are errors when the macro is expanded.
 """
 macro fuse(ex)
     if is_definition(ex)

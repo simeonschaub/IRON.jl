@@ -299,48 +299,14 @@ an operand: the launch waits for each product to be complete in its host buffer
 before it starts the next.
 
 All products share the design's FIFOs, tiles and routing, and each core runs the
-products in turn as stages of one program ([`CoreStage`](@ref)). What varies from
-one product to the next:
-
-- the sizes. `N` is a multiple of `rows * n`. `K` is at least `k`; where it is not
-  a multiple, the last tiles of A and B overlap the ones before, and the cores skip
-  what they have already added.
-- the number of rows, how much of the array is used for them and how much of a
-  tile: a product with few rows takes fewer columns of the array, or the first
-  `tilerows` rows of each tile. Blocks of rows overlap where `M` is not a
-  multiple of `m`.
-- the fused function and the element type of the result. The result FIFOs carry
-  `BFloat16` if any product stores that, and a `Float32` result then travels as
-  pairs of them, which takes `tilerows <= m ÷ 2`.
-- whether the result goes through a [`ColumnPass`](@ref), for a function of
-  columns that do not fit a tile. The design's result FIFOs then carry
-  `BFloat16`, and its tiles have 64 rows.
-
-For `Int8` operands the cores hold their tiles as strips of 8 rows and multiply
-them in 8 x 8 blocks, so the products are made of whole tiles, unless the design
-is shape-generic (see [`GenericLayout`](@ref)): `M` a multiple of
-`m`, itself a multiple of 16, `K` of `k`, a multiple of 8, and `n` a multiple of
-$(8 * BLOCKS). The results of a design are all `Int32` or all `Int8`, the latter
-by [`shift_round_saturate`](@ref). The vector arguments of a fused function are
-`Int32`, and their buffer holds them as described for `pack_arguments!`.
+products in turn as stages of one program ([`CoreStage`](@ref)). The products
+can differ in their sizes, in the fused function and the element type of the
+result, and in whether the result goes through a [`ColumnPass`](@ref).
 
 `a` and `b` are the element types the operands A and B of every product are stored
-in: `T`, or for `BFloat16` a type in lower precision that the cores decode to it,
-each tile into a buffer of the core's own before it is multiplied. That is a
-microfloat stored one code per byte, [`Packed`](@ref) codes or [`MX`](@ref)
-blocks. The buffers of such operands, and of the arguments of a function fused
-into a product whose A is one, are bytes:
-
-- A matrix of microfloats is the plain matrix, and the sizes are as for `BFloat16`.
-- Packed codes and MX blocks are stored in chunks of bands of `m` (for A) or `k`
-  (for B) rows, as [`QuantizedMatrix`](@ref) lays them out for 64: a band for
-  every block of rows of A, with `K` and `k` multiples of the columns of a chunk
-  of A, or a band for every tile along `K` of B, with `N` and `n` multiples of
-  the columns of a chunk of B. Where the rows are not whole bands, the last
-  band holds the last `m` (or `k`) rows.
-- The arguments take the first bytes of a tile of A: the buffer has a tile for
-  every block of rows, and in it argument `q` is the `2 m` bytes from byte
-  `2 m (q - 1)` on.
+in: `T`, or for `BFloat16` a type in lower precision that the cores decode to it:
+a microfloat stored one code per byte, [`Packed`](@ref) codes or [`MX`](@ref)
+blocks, laid out as [`QuantizedMatrix`](@ref) stores them.
 """
 function matmul_program(
         ::Type{T}, stages::AbstractVector{MatMulStage};

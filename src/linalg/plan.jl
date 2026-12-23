@@ -920,46 +920,37 @@ another design between them, which takes longer than most launches do (see
 `f()` is a dry run of the program: its matrix products and convolutions are
 recorded and not computed, and the design is made for the *kinds* of product
 among them. A kind is a fused function, the element type the result is stored
-as, and how many rows of the product a core computes at a time, which follows
-from the rows of the product; its other sizes are not part of it. The cores of
-the design run one program that reads, ahead of every product, which kind it
-is. With a `design`, the result has its kinds as well; its tiles have the rows
-of that design's, and it is an error if `f` has a product that needs taller
-ones.
+as, and how many rows of the product a core computes at a time. The other
+sizes are not part of it, and neither is how `f` groups its products into
+launches. With a `design`, the result has its kinds as well; its tiles have
+the rows of that design's, and it is an error if `f` has a product that needs
+taller ones.
 
-In the dry run the arrays keep what they held, and one that a recorded product
-would have stored into has no contents that the host can read: `Array(y)`,
-`copyto!` from it, indexing it or [`IRON.on_host`](@ref) is an error that says
-so, until the dry run ends or the host stores into all of the array. So `f`
-is not to read results: a program that reads them between its launches asks
-[`IRON.dry_run`](@ref) whether to. Everything else that `f` does it does for
-real: what the host computes, and a design written by hand that it runs with
-[`run!`](@ref), which runs on the NPU. Tasks that `f` starts are part of the
-dry run, and `f` has to wait for them: a launch that one of them queues after
-the dry run has ended is an error in that task, which nobody may look at, and
-what it was to store is left without defined contents. How `f` groups its products into launches
-does not matter, as a kind does not depend on the launch a product is in.
+In the dry run the arrays keep what they held, and reading one that a recorded
+product would have stored into is an error. A program that reads results
+between its launches asks [`IRON.dry_run`](@ref) whether to. Everything else
+that `f` does it does for real: what the host computes, and a design written by
+hand that it runs with [`run!`](@ref). Tasks that `f` starts are part of the
+dry run, and `f` has to wait for them.
 
 The design is compiled when it is made, once for each width of tile that a
-launch can have (3 to 5 of them), and what is compiled is kept on disk as
-other designs are. The code of all kinds has to fit the program memory of a
-core, 16 KiB: if it does not, making the design is an error that names the
-kinds. Then record fewer of them: leave the launches with the largest
-functions (those of whole columns, such as `softmax` and `layernorm`, or with
-`exp`) out of `f`, or make a second design for them.
+launch can have (3 to 5 of them), and kept on disk as other designs are. The
+code of all kinds has to fit the program memory of a core, 16 KiB: if it does
+not, making the design is an error that names the kinds. Then record fewer of
+them: leave the launches with the largest functions (those of whole columns,
+such as `softmax` and `layernorm`, or with `exp`) out of `f`, or make a second
+design for them.
 
-What a shared design computes are launches of products of matrices stored as
+A shared design computes launches of products of matrices stored as
 `BFloat16`, with results stored as `BFloat16` or `Float32`, that a
 shape-generic design computes too (see [`IRON.SHAPE_GENERIC`](@ref)), with a
-function of whole columns only where a tile holds the column. Its tiles have
-$(first(SHARED_ROWS)) rows, or $(last(SHARED_ROWS)) if a recorded product needs that many, on all columns of
-the array. The inner size of its products is whole tiles of $SHARED_K, unless
-that of a recorded product is not: the code for a last, shorter part of a
-product is about 3.7 KiB of a core's 16. Every other launch in
-[`IRON.shared`](@ref) runs as it does outside it: other products and
-convolutions, and a kind that was not recorded. So do a broadcast without a
-product, which the host computes, and designs written by hand that are run
-with [`run!`](@ref).
+function of whole columns only where a tile holds the column.
+Its tiles have $(first(SHARED_ROWS)) rows, or $(last(SHARED_ROWS)) if a recorded product needs that many. The
+inner size of its products is a multiple of $SHARED_K, unless that of a
+recorded product is not. Every other launch in [`IRON.shared`](@ref) runs as it
+does outside it: other products and convolutions, and a kind that was not
+recorded. So do a broadcast without a product, which the host computes, and
+designs written by hand that are run with [`run!`](@ref).
 """
 struct SharedDesign
     # What tells the design from every other of the session.
