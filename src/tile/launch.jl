@@ -36,7 +36,18 @@ kernel_argtype(a) = throw(
 
 kernel_argtypes(call::TileCall) = Tuple{map(kernel_argtype, call.args)...}
 
-analyzed(call::TileCall) = cached_tile_kernel(call.f, kernel_argtypes(call))
+# The kernel of `call`. A load that was moved out of a loop takes its array to
+# be another than those the kernel stores into (`TileKernel.apart`): for a call
+# that gives it one buffer for both, the kernel has its loads where they are
+# written.
+function analyzed(call::TileCall)
+    argtypes = kernel_argtypes(call)
+    kernel = cached_tile_kernel(call.f, argtypes)
+    isempty(kernel.apart) && return kernel
+    given = Dict{Int, NPUArray}(zip(kernel.arrays, array_arguments(call)))
+    any(((loaded, stored),) -> same_buffer(given[loaded], given[stored]), kernel.apart) || return kernel
+    return cached_tile_kernel(call.f, argtypes; distinct = false)
+end
 
 # What an object of a stream costs a core to take, in the bytes a stream moves
 # in that time, and how many times a loop of a kernel is taken to run.
@@ -285,9 +296,11 @@ TileStage(kernel::TileKernel, call::TileCall, arrays::Vector{NPUArray}) = TileSt
 )
 
 # What a launch depends on of an argument of a call: an array's place among the
-# arrays of the launch, its element type and its size; an integer; and
-# whatever else is part of the type of the kernel.
-argument_mark(a::NPUArray, arrays::Vector{NPUArray}) = (findfirst(b -> b === a, arrays)::Int, eltype(a), size(a))
+# arrays of the launch, its element type, its size, and the first of those
+# arrays that has its buffer, which the kernel of a call depends on (see
+# `analyzed`); an integer; and whatever else is part of the type of the kernel.
+argument_mark(a::NPUArray, arrays::Vector{NPUArray}) =
+    (findfirst(b -> b === a, arrays)::Int, eltype(a), size(a), findfirst(b -> same_buffer(b, a), arrays)::Int)
 argument_mark(a::Integer, ::Vector{NPUArray}) = Int(a)
 # A launch is the same for every value of a `Float32` argument.
 argument_mark(::Float32, ::Vector{NPUArray}) = Float32
@@ -295,8 +308,9 @@ argument_mark(@nospecialize(a), ::Vector{NPUArray}) = a
 
 # Whether `mark` is that of argument `a`: `argument_mark(a, arrays)` without
 # making it.
-same_mark(mark::Tuple{Int, DataType, Dims}, a::NPUArray, arrays::Vector{NPUArray}) =
-    mark[2] === eltype(a) && mark[3] == size(a) && arrays[mark[1]] === a
+same_mark(mark::Tuple{Int, DataType, Dims, Int}, a::NPUArray, arrays::Vector{NPUArray}) =
+    mark[2] === eltype(a) && mark[3] == size(a) && arrays[mark[1]] === a &&
+    findfirst(b -> same_buffer(b, a), arrays) == mark[4]
 same_mark(mark::Int, a::Integer, ::Vector{NPUArray}) = mark == a
 same_mark(mark::Type{Float32}, a::Float32, ::Vector{NPUArray}) = true
 same_mark(@nospecialize(mark), @nospecialize(a), ::Vector{NPUArray}) = !(a isa Union{NPUArray, Integer, Float32}) && mark === a

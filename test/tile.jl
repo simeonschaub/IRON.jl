@@ -1182,13 +1182,14 @@ end
     kernel = IRON.analyzed(together)
     @test [(a.kind, a.arg, a.shape) for a in kernel.accesses] ==
         [(:load, 6, [64, 4]), (:load, 2, [64, 64]), (:load, 3, [64]), (:store, 1, [64, 4])]
-    # An integer in a struct is known when a launch starts.
-    trips(n) = only(
-        values(
-            IRON.plan_launch(IRON.analyzed(together); sizes = map(size, IRON.array_arguments(together)), grid = (16,), integers = [n]).trips
-        )
-    )
-    @test trips(3) == 3 && trips(5) == 5
+    # An integer in a struct is known when a launch starts. The loop that it
+    # counts has no load: that of the weights does not depend on it, and is
+    # moved before it.
+    function trips(n)
+        plan = IRON.plan_launch(kernel; sizes = map(size, IRON.array_arguments(together)), grid = (16,), integers = [n])
+        return isempty(plan.trips) ? IRON.loop_trips(plan.values, first(kernel.loops)) : nothing
+    end
+    @test trips(3) == 3 && trips(5) == 5 && only(values(kernel.moved)) == [1]
     @test string(together.f) == string(TileKernels.struct_layer!)
     @test IRON.argument_names(kernel) == Dict(1 => "y", 2 => "l.W", 3 => "l.b", 6 => "x")
     # A function that captures values, and the kernels of a kind: one for every value.

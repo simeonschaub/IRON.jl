@@ -171,6 +171,9 @@ struct TileKernel
     floats::Vector{Int}
     axes::Int                   # the grid axes the kernel names
     views::Vector{TileView}
+    moved::Dict{RegionIR.Op, Vector{Int}}   # a load that was moved -> the loops it left, the innermost first
+    stays::Dict{RegionIR.Op, String}        # a load whose tile its loop does not change -> why it is still in it
+    apart::Vector{Tuple{Int, Int}}          # the arguments that a moved load and a store take to be different arrays
 end
 
 # --- reading the code ------------------------------------------------------------------
@@ -493,8 +496,10 @@ with the tile intrinsics as operations of the `nputile` dialect.
 
 `splice(ir)` changes the code before it is checked: a front end that builds a
 kernel from a template puts its own code where the template calls for it.
+`distinct` says that no two arguments are arrays of one buffer (see
+[`TileKernelLayer`](@ref)).
 """
-function tile_kernel_ir(@nospecialize(f), @nospecialize(argtypes); splice = nothing)
+function tile_kernel_ir(@nospecialize(f), @nospecialize(argtypes); splice = nothing, distinct::Bool = false)
     n = length(argtypes.parameters)
     n <= MAX_ARGUMENTS || throw(
         KernelError("a tile kernel takes at most $MAX_ARGUMENTS arguments, with those in structs counted one by one; `$f` is given $n")
@@ -518,7 +523,7 @@ function tile_kernel_ir(@nospecialize(f), @nospecialize(argtypes); splice = noth
     RegionIR.batch!(ir) do
         convert_calls!(ir)
         carry_tiles!(ir)
-        RegionIR.setlayer!(ir, TileKernelLayer())
+        RegionIR.setlayer!(ir, TileKernelLayer(distinct))
     end
     problems = String[string(problem, " (", kernel_line(ir, op), ")") for (op, problem) in RegionIR.layer_problems(ir.ext, ir)]
     isempty(problems) || throw(KernelError(kernel_problems(f, problems)))
@@ -528,22 +533,34 @@ end
 kernel_problems(@nospecialize(f), problems) =
     "the tile kernel `$f` cannot be compiled:\n" * join(("  - " * p for p in unique(problems)), "\n")
 
+# Read the loads, stores and loops of the kernel `ir` where they are.
+function read_kernel(ir::RegionIR.IR)
+    reader = KernelReader(
+        ir, KernelLoop[], Dict{RegionIR.Value, Int}(), Dict{Int, Tuple{Affine, Int}}(),
+        Dict{RegionIR.Value, Any}(), Dict{RegionIR.Value, Bool}(), TileAccess[], String[], 0,
+    )
+    return reader, read_region!(reader, RegionIR.ROOT, Int[])
+end
+
 """
-    tile_kernel(f, argtypes; splice = nothing) -> TileKernel
+    tile_kernel(f, argtypes; splice = nothing, distinct = true) -> TileKernel
 
 Infer and structure the tile kernel `f` for arguments of `argtypes` and read
 off its loads, stores and loops. It depends on the types only: tile shapes are
 constants of the kernel, and the sizes of the arrays and the grid are not known
 here. Everything that keeps the kernel from being compiled is collected and
 thrown as one [`KernelError`](@ref), with the lines of the kernel.
+
+With `distinct`, a load whose tile is the same in every iteration of a loop is
+moved before it where a core needs no more memory for it (see `move_loads!`),
+which takes the arrays of the kernel to be different ones: `apart` lists the
+pairs of arguments that a call must not give one buffer for.
 """
-function tile_kernel(@nospecialize(f), @nospecialize(argtypes); splice = nothing)
-    ir = tile_kernel_ir(f, argtypes; splice)
-    reader = KernelReader(
-        ir, KernelLoop[], Dict{RegionIR.Value, Int}(), Dict{Int, Tuple{Affine, Int}}(),
-        Dict{RegionIR.Value, Any}(), Dict{RegionIR.Value, Bool}(), TileAccess[], String[], 0,
-    )
-    order = read_region!(reader, RegionIR.ROOT, Int[])
+function tile_kernel(@nospecialize(f), @nospecialize(argtypes); splice = nothing, distinct::Bool = true)
+    ir = tile_kernel_ir(f, argtypes; splice, distinct)
+    reader, order = read_kernel(ir)
+    moved, stays = Dict{RegionIR.Op, Vector{Int}}(), Dict{RegionIR.Op, String}()
+    isempty(reader.problems) && ((reader, order, moved, stays) = move_loads!(f, argtypes, ir, reader, order))
     views = TileView[]
     RegionIR.walk(ir) do op
         k = RegionIR.kind(ir, op)
@@ -602,7 +619,11 @@ function tile_kernel(@nospecialize(f), @nospecialize(argtypes); splice = nothing
         push!(reader.problems, "it stores nothing: a kernel has a `nt.store` for what it computes")
     isempty(reader.problems) || throw(KernelError(kernel_problems(f, reader.problems)))
     id = @atomic TILE_KERNEL_IDS.count += 1
-    kernel = TileKernel(id, f, argtypes, ir, reader.accesses, reader.loops, order, arrays, integers, floats, reader.axes, views)
+    stored = unique!(Int[a.arg for a in reader.accesses if a.kind === :store])
+    apart = unique!(Tuple{Int, Int}[(a.arg, s) for a in reader.accesses if haskey(moved, a.op) for s in stored])
+    kernel = TileKernel(
+        id, f, argtypes, ir, reader.accesses, reader.loops, order, arrays, integers, floats, reader.axes, views, moved, stays, apart,
+    )
     @lock KERNELS_BY_ID_LOCK (KERNELS_BY_ID[id] = kernel)
     return kernel
 end
@@ -656,14 +677,14 @@ one is, the kernel is analyzed again: if its code is what it was
 was made of it; a kernel whose code changed, as one that was redefined, is a
 new kernel with an `id` of its own.
 """
-function cached_tile_kernel(@nospecialize(f), @nospecialize(argtypes))
+function cached_tile_kernel(@nospecialize(f), @nospecialize(argtypes); distinct::Bool = true)
     return @lock TILE_KERNELS_LOCK begin
         world = Base.get_world_counter()
-        kept = get(TILE_KERNELS, (f, argtypes), nothing)
+        kept = get(TILE_KERNELS, (f, argtypes, distinct), nothing)
         (kept !== nothing && kept[1] == world) && return kept[2]
-        kernel = tile_kernel(f, argtypes)
+        kernel = tile_kernel(f, argtypes; distinct)
         (kept !== nothing && RegionIR.isequivalent(kernel.ir, kept[2].ir)) && (kernel = kept[2])
-        TILE_KERNELS[(f, argtypes)] = (world, kernel)
+        TILE_KERNELS[(f, argtypes, distinct)] = (world, kernel)
         kernel
     end
 end

@@ -137,6 +137,7 @@ function NPUTile.report(io::IO, call::TileCall; program::Bool = false)
         tile_bytes(a) > object && print(io, "; in ", tile_bytes(a) ÷ object, " objects of ", object, " bytes")
         padding > 0 && print(io, "; ", padding, " bytes of padding to an object of ", object)
         println(io)
+        describe_motion(io, kernel, a)
     end
     shares = launch_shares(plan.reach)
     println(io, "  the grid is dealt to ", length(shares), " columns of 4 cores, ", join(unique(s.rounds for s in shares), " or "), " rounds each")
@@ -153,6 +154,20 @@ function NPUTile.report(io::IO, call::TileCall; program::Bool = false)
         bytes = program_memory(design)
         println(io, "  program memory: ", bytes, " of ", PROGRAM_MEMORY, " bytes")
     end
+    return nothing
+end
+
+# What became of a load whose tile is the same in every iteration of a loop:
+# the loops it was moved out of, or why it is still in one (see `move_loads!`).
+function describe_motion(io::IO, kernel::TileKernel, a::TileAccess)
+    left = get(kernel.moved, a.op, Int[])
+    isempty(left) || println(
+        io, "      moved before loop", length(left) == 1 ? " " : "s ", join(left, ", "),
+        ": its tile is the same in every iteration, and is loaded once",
+    )
+    haskey(kernel.stays, a.op) && println(
+        io, "      stays in loop ", last(a.loops), ", where its tile is the same in every iteration: ", kernel.stays[a.op],
+    )
     return nothing
 end
 

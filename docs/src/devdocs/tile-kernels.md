@@ -124,6 +124,42 @@ the loops for the sizes, the grid and the integer arguments, and gives a
 steps along, and the padded size of its array. `tile_origin` and `tile_stride`
 are the closed forms that the transfers are built from.
 
+### Loads that are moved out of loops
+
+A load in a loop whose counter its index does not use is of one tile, which a
+launch would send for every iteration. `move_loads!` (`src/tile/motion.jl`)
+moves such a load before its loop with `RegionIR.move!` and reads the kernel
+again, so that the streams, the buffers and the transfers all follow from
+where the load is afterwards.
+
+- The summary of `nputile.load` (`load_summary`) says when that is right. A
+  load of an array that the kernel does not store into reads what the array
+  holds when the launch starts, wherever it is: it has no memory effect and
+  may run where it did not before. It is repeatable if its tile is only read
+  (`tile_changer`): not changed in place, copied, carried by a loop, or given
+  a part.
+- Two arguments may be one array, or share a buffer through `reshape`, which
+  only a call knows. A kernel is analyzed as if they did not
+  (`TileKernelLayer(true)`), and lists the arguments that a moved load takes
+  to be different (`TileKernel.apart`). For a call that gives one buffer for
+  two of those, `analyzed` returns the kernel with its loads where they are
+  written. The kernels of `@fuse` stages are analyzed that way always.
+- A move can cost memory. Before the loop, the tile is in use for all of the
+  loop: it may need a buffer of its own where it took turns in one with other
+  tiles, or keep an object of its stream that another load of the loop then
+  has to leave for a buffer. It can also save some, since the objects of the
+  shared stream are sized for the loads in loops first
+  (`shared_object_bytes`). So every load is moved alone, a core is planned for
+  the kernel as it is then (`planned_bytes`: streams, kept tiles and header),
+  and the load is put back if the core is larger than before. A kernel is
+  planned once more for every loop that a load is tried on.
+- A loop whose range a launch computes is under a condition, that it runs at
+  all. A moved load stays under it, so a loop without iterations loads
+  nothing, and a load does not leave a second loop around such a loop.
+
+[`@device_code_tiles`](@ref) says of a load that it was moved, and of one that
+is still in a loop that does not change its tile, why.
+
 ## The code of a core
 
 A core has three streams: its own (`OWN_STREAM`: loads whose index depends on
