@@ -1288,7 +1288,7 @@ end
     ops = [MatMulOp(nothing, first, square, square, NPUArray[]), MatMulOp(nothing, second, W, x, NPUArray[])]
     @test_throws "both operands" IRON.run_ops!(ops)
     for c in (first, second)
-        @test occursin("did not complete", c.undefined)
+        @test occursin("did not complete", c.shared.undefined)
         @test_throws "no defined contents" Array(c)
         @test_throws "no defined contents" @allowscalar c[1]
         @test_throws "no defined contents" copyto!(zeros(Float32, size(c)), c)
@@ -1297,28 +1297,28 @@ end
     # A product that stores into such an array before another reads it in the
     # same launch defines it.
     h = host_array(BFloat16, 64, 64)
-    h.undefined = "test"
+    h.shared.undefined = "test"
     IRON.define_results!([MatMulOp(nothing, h, W, x, NPUArray[]), MatMulOp(nothing, host_array(Float32, 64, 64), W, h, NPUArray[])])
-    @test h.undefined === nothing
+    @test h.shared.undefined === nothing
     # Under `@fuse`, the products of the expression are run when it ends.
     c = host_array(Float32, 33, 33)
     @test_throws "both operands" @fuse c .= square * square
     @test_throws "no defined contents" Array(c)
     # Storing into all of an array defines it again.
     fill!(first, 1)
-    @test first.undefined === nothing && Array(first) == ones(Float32, 33, 33)
+    @test first.shared.undefined === nothing && Array(first) == ones(Float32, 33, 33)
     copyto!(second, zeros(Float32, 64, 64))
-    @test second.undefined === nothing && Array(second) == zeros(Float32, 64, 64)
+    @test second.shared.undefined === nothing && Array(second) == zeros(Float32, 64, 64)
     # That the contents are not defined is known of the buffer: to a `reshape` made
     # before a launch fails and to one made after it, until either is stored into.
     c = host_array(Float32, 33, 33)
     before = reshape(c, 33 * 33)
-    c.undefined = "test"
+    c.shared.undefined = "test"
     after = reshape(c, 11, 99)
     @test_throws "no defined contents" Array(before)
     @test_throws "no defined contents" Array(after)
     fill!(before, 1)
-    @test all(x -> x.undefined === nothing && all(==(1), Array(x)), (c, before, after))
+    @test all(x -> x.shared.undefined === nothing && all(==(1), Array(x)), (c, before, after))
 end
 
 # An array that nothing refers to but the call it is given to, and that counts
@@ -1346,11 +1346,11 @@ collected(_) = (GC.gc(); GC.gc(); FREED[])
     @test IRON.on_host(identity, a; write = false) === a.data
     A = zeros(3)
     @test IRON.on_host(identity, A) === A
-    a.undefined = "test"
+    a.shared.undefined = "test"
     @test_throws "no defined contents" IRON.on_host(sum, a)
     # One that is written whole without being read may have none, and has them after.
     IRON.on_host(data -> fill!(data, 2), a; read = false)
-    @test a.undefined === nothing && all(==(2), Array(a))
+    @test a.shared.undefined === nothing && all(==(2), Array(a))
 end
 
 @testset "vector arguments given as matrices of one column" begin

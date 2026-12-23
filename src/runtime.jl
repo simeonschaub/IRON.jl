@@ -111,16 +111,13 @@ end
 
 # An NPU buffer of the memory of `A`, which starts at a multiple of a page and
 # has at least one byte: a host-only buffer over the user's pointer, the one
-# kind that the driver takes one for. The driver pins the pages while the
-# buffer exists, so the buffer has to be freed before the memory is. The
-# finalizer registered here holds `A` until the buffer is finalized: an object
-# that a pending finalizer holds is not freed in the collection that finds the
-# buffer unreachable, whichever order the finalizers of the buffer run in.
+# kind that the driver takes one for. The array holds `A` as its `data`, so the
+# memory is there while the array is. The buffer may be freed after the memory:
+# that does not touch the memory.
 function _npu_wrap(A::Array{T, N}) where {T, N}
     dev = _device!()
     bo = Bo(dev, Ptr{Nothing}(pointer(A)), Csize_t(sizeof(A)), XRT.XRTWrap.BOFlags.HOST_ONLY, 0)
-    finalizer(HoldsArray(A), bo)
-    return NPUArray{T, N}(bo, A, Ref{Union{Nothing, String}}(nothing), true)
+    return NPUArray{T, N}(SharedBuffer(bo; wrapped = true), A)
 end
 
 # Sync the buffers of `arrays` in the direction of `sync!` around a launch: all of
@@ -128,7 +125,7 @@ end
 # host writes and reads without a sync of its own.
 function sync_for_launch(sync!, arrays, sync::Bool)
     for a in arrays
-        (sync || a.wrapped) && sync!(buffer(a))
+        (sync || a.shared.wrapped) && sync!(buffer(a))
     end
     return nothing
 end
@@ -576,7 +573,8 @@ function run!(c::CompiledProgram, arrays::NPUArray...; sync::Bool = true)
         # The design's resident buffers, in argument order.
         bos = Bo[buffer(a) for a in arrays]
         sync_for_launch(_bo_sync_to_device, arrays, sync)
-        _run(kernel, instr, length(c.insts), bos)
+        # A buffer does not hold the memory of an array that `unsafe_wrap` made.
+        GC.@preserve arrays _run(kernel, instr, length(c.insts), bos)
         sync_for_launch(_bo_sync_from_device, arrays, sync)
     end
     return nothing
@@ -603,7 +601,8 @@ function run!(s::Sequence, arrays::NPUArray...; sync::Bool = true)
         end
         bos = Bo[buffer(a) for a in arrays]
         sync_for_launch(_bo_sync_to_device, arrays, sync)
-        _run(kernel, s.instr_bo, length(s.insts), bos)
+        # A buffer does not hold the memory of an array that `unsafe_wrap` made.
+        GC.@preserve arrays _run(kernel, s.instr_bo, length(s.insts), bos)
         sync_for_launch(_bo_sync_from_device, arrays, sync)
     end
     return nothing

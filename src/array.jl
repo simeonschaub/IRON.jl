@@ -10,6 +10,20 @@
 # handle to it, its column-major storage mapped straight into host memory so the
 # contents can be synced each way.
 
+# What the arrays of one buffer share: an `NPUArray`, its `reshape`s, and the arrays
+# that `unsafe_wrap` gives of the same memory.
+mutable struct SharedBuffer
+    const bo::Union{XRT.XRTWrap.BO, Nothing}  # XRT buffer object (freed with this by the GC)
+    # Whether the buffer is of the memory of an `Array` of the user's (see
+    # `unsafe_wrap`), which the host writes and reads without telling IRON, so
+    # every launch syncs it.
+    const wrapped::Bool
+    # Why the contents are not defined, when a launch that was to store into the
+    # buffer failed; `nothing` otherwise.
+    undefined::Union{Nothing, String}
+end
+SharedBuffer(bo; wrapped::Bool = false) = SharedBuffer(bo, wrapped, nothing)
+
 """
     NPUArray{T,N} <: AbstractGPUArray{T,N}
 
@@ -44,40 +58,23 @@ memory of a page-aligned `Array` without a copy: see
 and [`IRON.aligned_array`](@ref).
 """
 mutable struct NPUArray{T, N} <: AbstractGPUArray{T, N}
-    bo::Union{XRT.XRTWrap.BO, Nothing}  # XRT buffer object (owned; freed with the array by the GC)
+    const shared::SharedBuffer
     # The host's array of the buffer's memory: over the mapping of the buffer
     # (own = false), or the array that `unsafe_wrap` made the buffer of.
-    data::Array{T, N}
-    # Why the contents are not defined, when a launch that was to store into the
-    # buffer failed; `nothing` otherwise. The arrays of one buffer share it, and
-    # it is read and set as the property `undefined`.
-    state::Base.RefValue{Union{Nothing, String}}
-    # Whether the buffer is of the memory of an `Array` of the user's (see
-    # `unsafe_wrap`), which the host writes and reads without telling IRON, so
-    # every launch syncs it.
-    wrapped::Bool
-    NPUArray{T, N}(
-        bo, data::Array{T, N}, state = Ref{Union{Nothing, String}}(nothing), wrapped::Bool = false,
-    ) where {T, N} = new{T, N}(bo, data, state, wrapped)
+    const data::Array{T, N}
+    NPUArray{T, N}(shared::SharedBuffer, data::Array{T, N}) where {T, N} = new{T, N}(shared, data)
 end
-
-Base.propertynames(::NPUArray) = (:bo, :data, :undefined, :wrapped)
-Base.getproperty(a::NPUArray, name::Symbol) =
-    name === :undefined ? getfield(a, :state)[] : getfield(a, name)
-function Base.setproperty!(a::NPUArray, name::Symbol, value)
-    name === :undefined && return getfield(a, :state)[] = value
-    return setfield!(a, name, convert(fieldtype(typeof(a), name), value))
-end
+NPUArray{T, N}(bo, data::Array{T, N}) where {T, N} = NPUArray{T, N}(SharedBuffer(bo), data)
 
 # Whether `a` and `b` are arrays of one buffer: one is a `reshape` of the other, both
 # are of a third, or both are of memory that `unsafe_wrap` was given twice.
-same_buffer(a::NPUArray, b::NPUArray) = getfield(a, :state) === getfield(b, :state)
+same_buffer(a::NPUArray, b::NPUArray) = a.shared === b.shared
 
 # Fail if `a` has no defined contents (see `NPUArray`).
 function check_defined(a::NPUArray)
-    a.undefined === nothing && return nothing
+    a.shared.undefined === nothing && return nothing
     return error(
-        "IRON: this $(summary(a)) has no defined contents: $(a.undefined). Store into \
+        "IRON: this $(summary(a)) has no defined contents: $(a.shared.undefined). Store into \
         all of it (`fill!`, `copyto!` from an `Array`, or as the destination of a \
         matrix product) to use it again"
     )
@@ -86,7 +83,7 @@ end
 function NPUArray(A::AbstractArray{T, N}) where {T, N}
     a = _npu_empty(T, size(A))
     copyto!(a.data, A)
-    _bo_sync_to_device(a.bo)
+    _bo_sync_to_device(buffer(a))
     return a
 end
 
@@ -134,12 +131,6 @@ function aligned_array(::Type{T}, dims::Dims) where {T}
     return unsafe_wrap(Array, Ptr{T}(memory[]), dims; own = true)
 end
 
-# A finalizer that does nothing but hold `array` until it has run.
-struct HoldsArray
-    array::Array
-end
-(::HoldsArray)(_) = nothing
-
 """
     unsafe_wrap(NPUArray, A::Array{T,N}) -> NPUArray{T,N}
 
@@ -156,8 +147,8 @@ bytes of `A` does not have to be a multiple of a page: the driver pins the pages
 that `A` is in, and the device sees the bytes of `A` only.
 
 The `NPUArray` holds on to `A`, so the memory is not freed while the
-`NPUArray`, a `reshape` of it or its buffer exists, and `A` remains valid when
-the `NPUArray` is dropped. This is `unsafe` for what Julia cannot check: memory
+`NPUArray` or a `reshape` of it exists, and `A` remains valid when the
+`NPUArray` is dropped. This is `unsafe` for what Julia cannot check: memory
 of `A` that Julia does not own (an `Array` that was itself made by
 `unsafe_wrap` with `own = false`) has to outlive the `NPUArray`, and `A` is not
 to be resized. The memory of an `NPUArray` that exists, wrapped again as an
@@ -208,7 +199,7 @@ function Base.unsafe_wrap(::Type{NPUArray}, A::Array{T, N}) where {T, N}
         )
     )
     return @lock WRAPPED_LOCK begin
-        filter!(w -> w.buffer.value !== nothing, WRAPPED)
+        filter!(w -> w.shared.value !== nothing, WRAPPED)
         first, last = UInt(pointer(A)), UInt(pointer(A)) + UInt(sizeof(A))
         filter!(m -> m[3].value !== nothing, MAPPED)
         j = findfirst(m -> m[1] < last && first < m[2], MAPPED)
@@ -221,28 +212,26 @@ function Base.unsafe_wrap(::Type{NPUArray}, A::Array{T, N}) where {T, N}
         i = findfirst(w -> w.first < last && first < w.last, WRAPPED)
         i === nothing || return wrapped_again(WRAPPED[i], A, first, last)
         a = _npu_wrap(A)
-        push!(WRAPPED, WrappedMemory(first, last, T, WeakRef(a.bo), getfield(a, :state)))
+        push!(WRAPPED, WrappedMemory(first, last, T, WeakRef(a.shared)))
         a
     end
 end
 
 # The memory that the buffers of `unsafe_wrap` are of, from `first` up to `last`
-# and of elements of type `eltype`, while the buffer exists, with the state that
-# the arrays of the buffer share.
+# and of elements of type `eltype`, while an array of the buffer exists.
 struct WrappedMemory
     first::UInt
     last::UInt
     eltype::Type
-    buffer::WeakRef
-    state::Base.RefValue{Union{Nothing, String}}
+    shared::WeakRef
 end
 
 # An array of the buffer of `w` for `A`, of the memory of `w` from `first` up to
 # `last`: a second buffer of the memory would be another array to the launches,
 # which order theirs by the arrays they store into and read.
 function wrapped_again(w::WrappedMemory, A::Array{T, N}, first, last) where {T, N}
-    bo = w.buffer.value
-    (bo !== nothing && (w.first, w.last, w.eltype) == (first, last, T)) && return NPUArray{T, N}(bo, A, w.state, true)
+    shared = w.shared.value
+    (shared !== nothing && (w.first, w.last, w.eltype) == (first, last, T)) && return NPUArray{T, N}(shared, A)
     throw(
         ArgumentError(
             "this $(summary(A)) overlaps the memory of an `NPUArray` that is not of its size and \
@@ -288,10 +277,10 @@ Base.unsafe_wrap(::Type{Array}, a::NPUArray) = a.data
 """
     buffer(a::NPUArray) -> XRT.XRTWrap.BO
 
-The underlying XRT buffer object, as passed to the launch. See
-[`run!`](@ref).
+The underlying XRT buffer object, as passed to the launch. It is not to be used
+after `a` and its `reshape`s are dropped. See [`run!`](@ref).
 """
-buffer(a::NPUArray) = a.bo
+buffer(a::NPUArray) = a.shared.bo
 
 # --- AbstractArray interface -------------------------------------------------
 # `eltype`, `ndims` and `length` come from `AbstractGPUArray{T,N} <: AbstractArray`.
@@ -306,7 +295,7 @@ function Base.getindex(a::NPUArray, i::Int)
     GPUArraysCore.assertscalar("getindex")
     flush!()
     check_defined(a)
-    _bo_sync_from_device(a.bo)
+    _bo_sync_from_device(buffer(a))
     return @inbounds a.data[i]
 end
 
@@ -316,7 +305,7 @@ function Base.setindex!(a::NPUArray{T}, v, i::Int) where {T}
     flush!()
     check_defined(a)
     @inbounds a.data[i] = convert(T, v)
-    _bo_sync_to_device(a.bo)
+    _bo_sync_to_device(buffer(a))
     return a
 end
 
@@ -337,7 +326,7 @@ function Base.reshape(a::NPUArray{T}, dims::Dims{N}) where {T, N}
     prod(dims) == length(a) || throw(
         DimensionMismatch("an array of size $(size(a)) cannot be reshaped to $dims")
     )
-    return NPUArray{T, N}(a.bo, reshape(a.data, dims), getfield(a, :state), a.wrapped)
+    return NPUArray{T, N}(a.shared, reshape(a.data, dims))
 end
 
 # --- host <-> device transfer ------------------------------------------------
@@ -350,7 +339,7 @@ Copy an NPU-resident buffer back to a host `Array`.
 function Base.Array(a::NPUArray)
     flush!()
     check_defined(a)
-    _bo_sync_from_device(a.bo)
+    _bo_sync_from_device(buffer(a))
     return GC.@preserve a copy(a.data)
 end
 Base.collect(a::NPUArray) = Array(a)
@@ -360,7 +349,7 @@ Base.collect(a::NPUArray) = Array(a)
 function Base.copyto!(dst::Array, src::NPUArray)
     flush!()
     check_defined(src)
-    _bo_sync_from_device(src.bo)
+    _bo_sync_from_device(buffer(src))
     GC.@preserve src copyto!(dst, src.data)
     return dst
 end
@@ -370,8 +359,8 @@ function Base.copyto!(dst::NPUArray, src::Array)
     flush!()
     length(src) == length(dst) || check_defined(dst)
     copyto!(dst.data, src)
-    dst.undefined = nothing
-    _bo_sync_to_device(dst.bo)
+    dst.shared.undefined = nothing
+    _bo_sync_to_device(buffer(dst))
     return dst
 end
 
@@ -394,11 +383,11 @@ function on_host(f, a::NPUArray; read::Bool = true, write::Bool = true)
     read && check_defined(a)
     # `data` is of the buffer's memory, which `a` frees.
     return GC.@preserve a begin
-        read && _bo_sync_from_device(a.bo)
+        read && _bo_sync_from_device(buffer(a))
         result = f(a.data)
-        write && _bo_sync_to_device(a.bo)
+        write && _bo_sync_to_device(buffer(a))
         # What `f` wrote without reading is all of the array, as for `fill!`.
-        write && !read && (a.undefined = nothing)
+        write && !read && (a.shared.undefined = nothing)
         result
     end
 end
@@ -408,8 +397,8 @@ on_host(f, a::Array; read::Bool = true, write::Bool = true) = f(a)
 function Base.fill!(a::NPUArray{T}, v) where {T}
     flush!()
     fill!(a.data, convert(T, v))
-    a.undefined = nothing
-    _bo_sync_to_device(a.bo)
+    a.shared.undefined = nothing
+    _bo_sync_to_device(buffer(a))
     return a
 end
 

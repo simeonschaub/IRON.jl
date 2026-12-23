@@ -39,7 +39,7 @@
     @testset "the host's array of an `NPUArray`" begin
         a = NPUArray{Int32, 2}(nothing, zeros(Int32, 2, 3))
         @test unsafe_wrap(Array, a) === a.data
-        @test !a.wrapped && !reshape(a, 6).wrapped
+        @test !a.shared.wrapped && !reshape(a, 6).shared.wrapped
     end
 
     npu_present() && @testset "wrapped arrays on the NPU" begin
@@ -55,13 +55,13 @@
             A .= words(64, 512)
             fill!(B, 0)
             a, b = unsafe_wrap(NPUArray, A), unsafe_wrap(NPUArray, B)
-            @test a isa NPUArray{Int32, 2} && size(a) == (64, 512) && a.wrapped
+            @test a isa NPUArray{Int32, 2} && size(a) == (64, 512) && a.shared.wrapped
             @test a.data === A && unsafe_wrap(Array, a) === A
             # Wrapped again, the memory is an array of the same buffer, as a
             # `reshape` is; another part of it, or the same bytes as another type,
             # would be a second buffer.
             again = unsafe_wrap(NPUArray{Int32}, A)
-            @test again.data === A && again.bo === a.bo && IRON.same_buffer(again, a)
+            @test again.data === A && IRON.same_buffer(again, a)
             @test unsafe_wrap(NPUArray{Int32, 2}, A).data === A
             GC.@preserve A begin
                 @test_throws "overlaps the memory" unsafe_wrap(NPUArray, unsafe_wrap(Array, pointer(A), 1024; own = false))
@@ -111,7 +111,7 @@
             A, B = IRON.aligned_array(Int32, 64 * 64), IRON.aligned_array(Int32, 64 * 64)
             a, b = unsafe_wrap(NPUArray, A), unsafe_wrap(NPUArray, B)
             a2, b2 = reshape(a, 64, 64), reshape(b, 64, 64)
-            @test a2.wrapped && pointer(a2.data) == pointer(A)
+            @test a2.shared.wrapped && pointer(a2.data) == pointer(A)
             for k in 1:3
                 A .= words(64 * 64)
                 fill!(B, -1)
@@ -145,7 +145,7 @@
                     @test Y == max.(expected .+ Float32.(V), 0)
                     # A result that IRON allocates, of wrapped operands.
                     c = @fuse relu.(w * x .+ v)
-                    @test !c.wrapped && Array(c) == Y
+                    @test !c.shared.wrapped && Array(c) == Y
                 end
                 # Two statements of one expression: the second loads what the
                 # first stores into a wrapped array.

@@ -682,28 +682,28 @@ function gather_arguments!(gathered::Staged, op::MatMulOp, layout::MatMulLayout,
         column = if x isa Number
             fill(x, size(op.c, 1))
         else
-            _bo_sync_from_device(x.bo)
+            _bo_sync_from_device(buffer(x))
             vec(x.data)
         end
         decoded ? copy_blocks!(view(values, :, q), column, gathered, false) :
             gather!(gathered, q, column)
     end
     decoded && write_arguments!(gathered.padded.data, values, layout.m, chunk_rows(layout.a, layout.m))
-    _bo_sync_to_device(gathered.padded.bo)
+    _bo_sync_to_device(buffer(gathered.padded))
     return nothing
 end
 
 function stage_in!(s::Staged, x::NPUArray)
-    _bo_sync_from_device(x.bo)
+    _bo_sync_from_device(buffer(x))
     copy_blocks!(s.padded.data, x.data, s, false)
-    _bo_sync_to_device(s.padded.bo)
+    _bo_sync_to_device(buffer(s.padded))
     return nothing
 end
 
 function stage_out!(x::NPUArray, s::Staged)
-    _bo_sync_from_device(s.padded.bo)
+    _bo_sync_from_device(buffer(s.padded))
     copy_blocks!(s.padded.data, x.data, s, true)
-    _bo_sync_to_device(x.bo)
+    _bo_sync_to_device(buffer(x))
     return nothing
 end
 
@@ -717,7 +717,7 @@ function define_results!(ops::AbstractVector{MatMulOp})
         check_defined(storage(op.a))
         check_defined(storage(op.b))
         foreach(x -> x isa NPUArray && check_defined(x), op.arguments)
-        op.c.undefined = nothing
+        op.c.shared.undefined = nothing
     end
     return nothing
 end
@@ -798,7 +798,7 @@ function run_ops!(ops::AbstractVector)
         end
     catch
         for op in ops[start:end]
-            destination(op).undefined = "the $(op_name(op)) that was to store into it \
+            destination(op).shared.undefined = "the $(op_name(op)) that was to store into it \
                 did not complete, as its launch, or one before it, failed"
         end
         rethrow()

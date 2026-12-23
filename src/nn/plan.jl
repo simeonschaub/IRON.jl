@@ -271,17 +271,17 @@ function launch!(plan::ConvPlan, ops::AbstractVector{ConvOp})
         check_defined(op.x)
         check_defined(op.w)
         foreach(a -> a isa NPUArray && check_defined(a), op.arguments)
-        op.y.undefined = nothing
+        op.y.shared.undefined = nothing
     end
     arrays, _ = conv_arrays(ops)
     weights = plan.weights.data
     for (s, (op, kernel)) in enumerate(zip(ops, plan.layout.kernels))
-        _bo_sync_from_device(op.w.bo)
-        foreach(a -> a isa NPUArray && _bo_sync_from_device(a.bo), op.arguments)
+        _bo_sync_from_device(buffer(op.w))
+        foreach(a -> a isa NPUArray && _bo_sync_from_device(buffer(a)), op.arguments)
         values = Any[a isa NPUArray ? a.data : a for a in op.arguments]
         pack_conv_weights!(view(weights, :, :, s), op.w.data, values, kernel; flipped = op.flipped)
     end
-    _bo_sync_to_device(plan.weights.bo)
+    _bo_sync_to_device(buffer(plan.weights))
     run!(plan.compiled, arrays..., plan.weights; sync = false)
     return nothing
 end
