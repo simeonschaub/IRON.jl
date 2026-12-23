@@ -5,7 +5,7 @@
 # and `tanh` give two significant digits. They are made here the way `exp` is in
 # `vec.jl`: the argument is reduced with the bits of the floats, and a polynomial
 # is evaluated with products of `BFloat16` limbs. The coefficients are minimax
-# fits made for this file with the Remez algorithm; the scripts are named at each
+# fits made for this file with the Remez algorithm; the script is named at each
 # set.
 #
 # Two things about the unit's arithmetic shape the code. Its adder rounds the
@@ -90,7 +90,7 @@ end
 
 # log(1 + r) = r + r^2 u(r) for r in [sqrt(1/2) - 1, sqrt(2) - 1], within a
 # relative 1.4e-6: u from its highest coefficient, a `BFloat16`, down.
-# (`coeffs/log.jl` in the logs of this work: Remez, degree 5, weight r^2 / log(1 + r).)
+# (`dev/transcendental_coefficients.jl`: Remez, degree 5, weight r^2 / log(1 + r).)
 const LOG_TOP = 0x3df5
 const LOG_POLY = (-0.18594834f0, 0.20448537f0, -0.24918447f0, 0.33319208f0, -0.5000086f0)
 
@@ -210,7 +210,7 @@ end
 # 2^f - 1 = f q(f) for |f| <= 1/2, within a relative 2.5e-8 with the
 # coefficients as they are rounded here: q from its highest coefficient, a
 # `BFloat16`, down.
-# (`coeffs/expm1.jl`: Remez, degree 5, weight f / (2^f - 1).)
+# (`dev/transcendental_coefficients.jl`: Remez, degree 5, weight f / (2^f - 1).)
 const EXPM1_TOP = 0x3922
 const EXPM1_POLY = (0.0013392236f0, 0.009618125f0, 0.055503547f0, 0.2402265f0, 0.6931472f0)
 
@@ -274,7 +274,7 @@ end
 # sin(f) = f + f z s(z) with z = f^2, for |f| <= pi/2 and a little more, within
 # a relative 1.9e-8 with the coefficients as they are rounded here: s from its
 # highest coefficient, a `BFloat16`, down.
-# (`coeffs/sin.jl`: Remez, degree 3, weight f z / sin(f).)
+# (`dev/transcendental_coefficients.jl`: Remez, degree 3, weight f z / sin(f).)
 const SIN_TOP = 0x362e
 const SIN_POLY = (-0.00019803428f0, 0.008332975f0, -0.16666655f0)
 
@@ -471,7 +471,7 @@ Base.Experimental.@overlay IRONMethodTable @inline Base.sincos(x::Union{Float32,
 # 3.6, so a result is limited to one. Beyond 3.6 the function is within 3.6e-7
 # of one. The first piece ends at one because Horner's rule with two limbs loses
 # accuracy fast where `z` is above it.
-# (`coeffs/erf3.jl`: Remez, degrees 4 and 10, weights x z / erf(x) and one.)
+# (`dev/transcendental_coefficients.jl`: Remez, degrees 4 and 10, weights x z / erf(x) and one.)
 const ERF_SLOPE = 1.1283792f0
 const ERF_NEAR_TOP = 0xba15
 const ERF_NEAR = (0.0049319323f0, -0.026725583f0, 0.11280794f0, -0.37612432f0)
@@ -703,7 +703,7 @@ end
 
 # atan(w) = w + w z p(z) with z = w^2, for 0 <= w <= 1, within a relative
 # 1.2e-7: p from its highest coefficient, a `BFloat16`, down.
-# (`coeffs/atan.jl`: Remez, degree 6, weight w z / atan(w).)
+# (`dev/transcendental_coefficients.jl`: Remez, degree 6, weight w z / atan(w).)
 const ATAN_TOP = 0xbb9d
 const ATAN_RANGE = (1.0f-30, 1.0f30)
 # Measured bound on the error of the inverse trigonometric functions of
@@ -826,7 +826,7 @@ end
 
 # log(1 + r) = r + r^2 u(r) for r in [sqrt(1/2) - 1, sqrt(2) - 1], within a
 # relative 6.1e-5: u from its highest coefficient, a `BFloat16`, down.
-# (`coeffs/log_short.jl`: Remez, degree 3, weight r^2 / log(1 + r).)
+# (`dev/transcendental_coefficients.jl`: Remez, degree 3, weight r^2 / log(1 + r).)
 const SHORT_LOG_TOP = 0x3e37
 const SHORT_LOG_POLY = (-0.27004477f0, 0.33569735f0, -0.4995304f0)
 
