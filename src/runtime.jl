@@ -124,6 +124,7 @@ const SMALL_PAGE = 4096
 # Of `mmap` and `madvise` on Linux.
 const PROT_READ_WRITE = Cint(0x03)
 const MAP_PRIVATE_ANONYMOUS = Cint(0x22)
+const MADV_DONTFORK = Cint(10)
 const MADV_HUGEPAGE = Cint(14)
 
 unmap(p::Ptr{Cvoid}, nbytes::Integer) = (@ccall munmap(p::Ptr{Cvoid}, nbytes::Csize_t)::Cint; nothing)
@@ -132,6 +133,10 @@ unmap(p::Ptr{Cvoid}, nbytes::Integer) = (@ccall munmap(p::Ptr{Cvoid}, nbytes::Cs
 # the advice to have them in large pages. Those lie within the mapping, so that its
 # last bytes are in small pages and no more memory is used than asked for. `nothing`
 # if the system does not do it.
+#
+# A child process does not get the mapping. With a child of `fork` that has it, a
+# write splits the large pages into small ones, which they stay after the child has
+# ended. (One that `run` starts was not seen to do that.)
 function map_large_pages(nbytes::Int)
     mapped = nbytes + LARGE_PAGE
     p = @ccall mmap(C_NULL::Ptr{Cvoid}, mapped::Csize_t, PROT_READ_WRITE::Cint, MAP_PRIVATE_ANONYMOUS::Cint, (-1)::Cint, 0::Clong)::Ptr{Cvoid}
@@ -141,7 +146,8 @@ function map_large_pages(nbytes::Int)
     before == 0 || unmap(p, before)
     start = p + before
     unmap(start + nbytes, LARGE_PAGE - before)
-    if (@ccall madvise(start::Ptr{Cvoid}, nbytes::Csize_t, MADV_HUGEPAGE::Cint)::Cint) != 0
+    for advice in (MADV_HUGEPAGE, MADV_DONTFORK)
+        (@ccall madvise(start::Ptr{Cvoid}, nbytes::Csize_t, advice::Cint)::Cint) == 0 && continue
         unmap(start, nbytes)
         return nothing
     end

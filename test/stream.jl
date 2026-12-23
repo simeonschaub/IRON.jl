@@ -20,6 +20,19 @@ is_mapped(p) = any(eachline("/proc/self/maps")) do line
     first, last = parse.(UInt, split(line[1:(findfirst(' ', line) - 1)], '-'); base = 16)
     first <= UInt(p) < last
 end
+# The flags that the system has for the memory at `p`, two letters each.
+function memory_flags(p)
+    inside = false
+    for line in eachline("/proc/self/smaps")
+        if (range = match(r"^([0-9a-f]+)-([0-9a-f]+) ", line)) !== nothing
+            first, last = parse.(UInt, range.captures; base = 16)
+            inside = first <= UInt(p) < last
+        elseif inside && startswith(line, "VmFlags:")
+            return split(line)[2:end]
+        end
+    end
+    return String[]
+end
 # Whether the system gives large pages to those that ask.
 function large_pages_given()
     file = "/sys/kernel/mm/transparent_hugepage/enabled"
@@ -474,6 +487,8 @@ end
             p === nothing && continue
             @test UInt(p) % IRON.LARGE_PAGE == 0
             @test is_mapped(p) && is_mapped(p + nbytes - 1)
+            # Large pages are asked for, and no child process gets the memory.
+            @test all(p -> ["hg", "dc"] ⊆ memory_flags(p), (p, p + nbytes - 1))
             bytes = unsafe_wrap(Array, Ptr{UInt8}(p), nbytes)
             @test all(iszero, bytes) && all(==(0x01), fill!(bytes, 0x01))
             IRON.unmap(p, nbytes)
