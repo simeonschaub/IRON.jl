@@ -16,6 +16,47 @@ const SRC = joinpath(dirname(@__DIR__), "src")
 sources(files...) = [joinpath(SRC, file) for file in files]
 internal(x) = !(x isa Union{Function, Type}) || parentmodule(x) in (IRON, IRON.NPUTile)
 
+# Julia's Markdown reads a span in double backticks, and text between dollar
+# signs, as LaTeX. Nothing here is mathematics, so such a span is a code span
+# that was written wrongly: one that contains a backtick takes three backticks.
+using Markdown
+function latex_spans!(found, x, where)
+    if x isa Markdown.LaTeX
+        push!(found, where => x.formula)
+    elseif x isa Union{Expr, Symbol}
+        push!(found, where => "\$" * string(x))
+    elseif x isa Union{AbstractVector, Tuple}
+        foreach(y -> latex_spans!(found, y, where), x)
+    elseif x isa Markdown.Table
+        latex_spans!(found, x.rows, where)
+    elseif parentmodule(typeof(x)) === Markdown
+        for field in fieldnames(typeof(x))
+            latex_spans!(found, getfield(x, field), where)
+        end
+    end
+    return found
+end
+function latex_spans()
+    found = Pair{String, String}[]
+    for (directory, _, files) in walkdir(joinpath(@__DIR__, "src")), file in files
+        endswith(file, ".md") || continue
+        path = joinpath(directory, file)
+        latex_spans!(found, Markdown.parse(read(path, String)), relpath(path, @__DIR__))
+    end
+    readme = joinpath(dirname(@__DIR__), "README.md")
+    latex_spans!(found, Markdown.parse(read(readme, String)), "README.md")
+    for mod in (IRON, IRON.NPUTile), (binding, docs) in Docs.meta(mod), doc in values(docs.docs)
+        latex_spans!(found, Markdown.parse(join(doc.text)), "the docstring of $binding")
+    end
+    return found
+end
+let found = latex_spans()
+    isempty(found) || error(
+        "these spans would be rendered as LaTeX:\n" *
+            join(("  $where: $span" for (where, span) in found), "\n")
+    )
+end
+
 makedocs(;
     modules = [IRON],
     authors = "Simeon David Schaub <simeon@schaub.rocks> and contributors",
