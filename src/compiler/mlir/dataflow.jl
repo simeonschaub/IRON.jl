@@ -857,7 +857,10 @@ function generate_mlir(p::Program; canonicalize::Bool = true, ctx::IR.Context = 
             IR.result(op, 1)
         end
         views = Dict{IR.Value, Tuple{IR.Value, Any}}()
-        body = Base.ScopedValues.with(EXTERNAL_FUNCTIONS => externals, STRUCTURED_KERNELS => structured, VIEW_BASES => views) do
+        body = Base.ScopedValues.with(
+            EXTERNAL_FUNCTIONS => externals, STRUCTURED_KERNELS => structured, VIEW_BASES => views,
+            ROUNDED_HALVES => Ref{Union{Nothing, Symbol}}(nothing),
+        ) do
             emit_core_body!(ctx, w, collect(IR.Value, scratch))
         end
         push!(device_body, core_op(ctx, tile, body; stack_size = w.stack_size))

@@ -200,6 +200,8 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vsrs), 
         "IRON: `vsrs` does not compile from $(value_type(kc, ops[2])) to $T: the vector \
         unit narrows 16, 32 or 64 lanes of Int32 to Int8 or Int16"
     )
+    # Without a shift nothing is rounded.
+    ops[3] === Int32(0) || round_halves!(:up)
     # `saturate` marks an SRS that is only right if it saturates, and `aiecc`
     # turns saturation on in a core that has one. It also sets the rounding of
     # every core with an SRS to nearest with halves upwards.
@@ -510,6 +512,8 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vmatmul
         Mat{8, 4, BFloat16}, or use `muladd` of 16 lanes of Float32 widened from \
         BFloat16, which is faster; both multiply exactly"
     )
+    # `aiecc` makes every core with a product of `BFloat16` round halves to even.
+    eltype(A) <: AbstractFloat && round_halves!(:even)
     # Each operand takes its matrix shape for the multiply. That shape is the
     # transpose of the `Mat` (see `matrix_type`), so `a * b` over the storage is
     # the contraction `b' * a'`, which yields `(a * b)'`: the operands are swapped

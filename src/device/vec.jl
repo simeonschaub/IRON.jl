@@ -136,6 +136,10 @@ everything the core rounds: its vector operations with `BFloat16` results round
 halves upwards as well, rather than to the nearest even value as in other cores.
 And a conversion of integer lanes to a narrower type, which elsewhere keeps the
 low bits, saturates in such a core.
+
+A product of `Mat{4,8,BFloat16}` by `Mat{8,4,BFloat16}` ([`vmatmul`](@ref)) makes
+its core round halves to even, so a core with one and a `vsrs` with a shift is an
+error.
 """
 @intrinsic vsrs(::Type{Vec{N, T}}, v::Vec{N, S}, shift::Int32)::Vec{N, T} where {N, T, S}
 
