@@ -547,6 +547,23 @@ end
         (IRON.fused_columns_parts!, (64, 8, 112, 512, 100), (128,)),
         (IRON.fused_columns_parts!, (32, 8, 112, 32, 100), (128,)),
     ]
+    # Where no stage has parts that suit the others, they are of a width that
+    # does: 112 columns of 784, 300 and, with the columns of the last stage in
+    # one part, 100. As `Int8`, parts of any width end with the weights.
+    rounded(b) = q -> lazy(IRON.shift_round_saturate, Int8, lazy(+, q, b), 7)
+    function network(T, sizes, N)
+        hs = [host(T, K, N) for K in sizes]
+        bias(M) = T === Int8 ? rounded(host(Int32, M)) : biased(host(BFloat16, M))
+        return [layer(hs[i + 1], host(T, sizes[i + 1], sizes[i]), hs[i], bias(sizes[i + 1])) for i in 1:(length(sizes) - 1)]
+    end
+    @test only(calls(network(BFloat16, (784, 300, 100, 10), 64))) == [
+        (IRON.fused_bands_parts!, (64, 16, 112, 0, 112), (4, 5)),
+        (IRON.fused_bands_parts!, (64, 16, 112, 0, 94), (4, 2)),
+        (IRON.fused_columns!, (64, 16, 100, 64), (4,)),
+    ]
+    @test only(calls(network(Int8, (784, 256, 64), 64))) == [
+        (IRON.fused_bands_groups!, (32, 16, 112, 0), (4, 8)), (IRON.fused_bands_groups!, (32, 16, 112, 0), (4, 2)),
+    ]
     # Kernels whose code a build found to be too much for a core together are
     # not in one launch from then on.
     try

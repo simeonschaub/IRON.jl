@@ -913,7 +913,11 @@ function typed_forms(::Type{TA}, ::Type{TB}, M::Int, K::Int, N::Int, f, limit::I
         (wanted <= tm && wanted % (is_decoded(TA) ? UNIT_LANES : 16) == 0 && Kp % parts_unit(TA, TB) == 0 && tn % column_unit(TB) == 0) || return forms
         (is_grouped(TB) && !(whole in typed_parts(TA, TB, K, wanted))) && return forms
         add!(wanted, tn, whole, :columns)
-        return forms
+        # Over bands, any number of parts of `Int8` end with the weights (see `parts_edge`).
+        if TA === TB === Int8 && !has_reductions(f) && !draft && whole * tn <= most_x && wanted * tn <= most_sums
+            add!(wanted, tn, whole, whole >= K ? :bands : :groups)
+        end
+        return sort!(forms; by = form -> dense_time(form, M, K, N, TA, TB), alg = MergeSort)
     end
     for tm in typed_heights(TA, M, f)
         parts = typed_parts(TA, TB, K, tm)
@@ -1593,7 +1597,8 @@ or only some where they are convolutions (see `MIXED_STAGES`).
 The streams of a design carry objects of one size, so of the tiles of
 several stages some are less than an object, and the host sends each of those
 with its padding. The stages are therefore also made with common tiles (see
-[`dense_forms`](@ref)), those of each stage that loads its weights in parts.
+[`dense_forms`](@ref)), those of each stage and ones that suit them all (see
+`common_tiles`).
 The launch is one whose transfers of a round take no more buffer descriptors
 than a shim tile has, if there is one (see [`launch_transfers`](@ref)), and
 of those the one whose transfers take the least time (see `transfer_time`).
@@ -1621,7 +1626,7 @@ function fused_launch(ir::RegionIR.IR, members::Vector{RegionIR.Op}, infos::Vect
             return (max(0, transfers.piece - SHIM_DESCRIPTORS), max(0, transfers.most - SHIM_DESCRIPTORS), transfer_time(calls, transfers.parts))
         end
         best, least = fit ? (calls, cost(calls)) : (nothing, nothing)
-        for common in (length(members) == 1 ? () : common_tiles(calls))
+        for common in (length(members) == 1 ? () : common_tiles(calls, infos))
             others = launch_calls(limit, common)
             (others !== nothing && kernels_fit(kernels_of(others)...)) || continue
             (best === nothing || cost(others) < least) && ((best, least) = (others, cost(others)))
@@ -1655,6 +1660,12 @@ function fused_launch(ir::RegionIR.IR, members::Vector{RegionIR.Op}, infos::Vect
         least === smaller || return least
     end
     return nothing
+end
+
+# The `tiles` of `call`, if it is a call of a kernel of a product.
+function product_tiles(call::FusedStage)
+    written_kernel(call.kernel.f) in (fused_columns!, fused_columns_parts!, fused_bands!, fused_bands_parts!, fused_bands_groups!) || return nothing
+    return only(q for q in call.kernel.argtypes.parameters if q <: Constant).parameters[2]
 end
 
 # The `tiles` of `call`, if it is a call of a kernel that loads its weights in parts.
@@ -1701,20 +1712,58 @@ function transfer_time(calls::Vector{Vector{FusedStage}}, parts::Int)
     return parts * PART_COST + moved
 end
 
-# The tiles of the calls of `calls` that load their weights in parts, as the
-# `common` of `dense_forms`: `(Kp, tn, tm, low)` of each, with every height
-# of a tile as `low`.
-function common_tiles(calls::Vector{Vector{FusedStage}})
+# The fewest columns of a common part of weights that are tried, and for how
+# many widths of a part a launch is made: those that the weights of all stages
+# are the fewest columns in, with `PART_COLUMNS` more for every part, which is
+# what a core takes for one besides its columns (see `dense_time`).
+const LEAST_COMMON_COLUMNS = 32
+const COMMON_WIDTHS = 2
+const PART_COLUMNS = 8
+
+# The tiles that the stages `infos` of a launch, whose calls are `calls`, are
+# tried with in common, as the `common` of `dense_forms`: `(Kp, tn, tm, low)`
+# for the `tm` and `tn` of each call of a product and every height of a tile as
+# `low`. `Kp` is what the call has, or the widths of a part that suit all of the
+# stages best: `Kp` columns of weights, or parts of them that end with the
+# weights, `part_step` apart for `BFloat16`.
+function common_tiles(calls::Vector{Vector{FusedStage}}, infos::Vector{StageInfo})
     found = Tuple{Int, Int, Int, Int}[]
-    for stage in calls, call in stage
-        tiles = parts_tiles(call)
-        tiles === nothing && continue
-        tm, tn, Kp = tiles
+    products = all(info -> info.producer === :matmul && info.operands in ((BFloat16, BFloat16), (Int8, Int8)), infos)
+    function add!(Kp, tn, tm)
         for low in (16, 32, 64)
             low <= tm && !((Kp, tn, tm, low) in found) && push!(found, (Kp, tn, tm, low))
         end
+        return nothing
+    end
+    for stage in calls, call in stage
+        tiles = product_tiles(call)
+        tiles === nothing && continue
+        tm, tn, Kp = tiles
+        call_in_parts = !(written_kernel(call.kernel.f) in (fused_columns!, fused_bands!))
+        call_in_parts && add!(Kp, tn, tm)
+        products && foreach(width -> add!(width, tn, tm), common_widths(infos, WEIGHT_TILE_ELEMENTS ÷ tm))
     end
     return found
+end
+
+# The `COMMON_WIDTHS` best widths of a part, of at most `most` columns, for
+# products of the sizes and operands of `infos` (see `common_tiles`).
+function common_widths(infos::Vector{StageInfo}, most::Int)
+    unit = first(infos).operands[1] === Int8 ? parts_unit(Int8, Int8) : 2
+    # The columns that the weights of a stage are sent as, and those of its parts.
+    function columns(info, Kp)
+        M, K = info.size
+        K += isodd(K)
+        K <= Kp && return M * (K + PART_COLUMNS)
+        step = unit == 2 ? part_step(K, Kp) : Kp
+        return step === nothing ? nothing : M * (cld(K - Kp, step) + 1) * (Kp + PART_COLUMNS)
+    end
+    widths = Tuple{Int, Int}[]
+    for Kp in (cld(LEAST_COMMON_COLUMNS, unit) * unit):unit:most
+        taken = map(info -> columns(info, Kp), infos)
+        any(isnothing, taken) || push!(widths, (sum(taken), Kp))
+    end
+    return map(last, first(sort!(widths), COMMON_WIDTHS))
 end
 
 """
