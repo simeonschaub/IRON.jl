@@ -17,10 +17,10 @@ lane_type(x::Number) = typeof(x)
 lane_bits(::Type{Float32}) = Int32
 lane_bits(::Type{BFloat16}) = Int16
 
-# `vrejected(Vec{N,T}, Val(why))` stops the compilation of its kernel with the
-# message `why`: what a method for `Vec`s is when the vector unit cannot do what
-# it was asked for, so that the kernel's author is told what and why.
-@intrinsic vrejected(::Type{V}, why::Val)::V where {V <: Vec}
+# `vrejected(V, message, Val(x)...)` stops the compilation of its kernel with the
+# error `message(V, x...)`: what a method for `Vec`s is when the vector unit cannot do
+# what it was asked for, so that the kernel's author is told what and why.
+@intrinsic vrejected(::Type{V}, message, args::Val...)::V where {V <: Vec}
 
 # --- signs ---------------------------------------------------------------------------
 #
@@ -95,12 +95,11 @@ Base.copysign(a::Vec{N, T}, b::Real) where {N, T <: UnitFloat} = copysign(a, Vec
 const ORDERED_VECTORS = ((8, 64), (16, 32), (16, 64), (32, 16))
 
 # `a`, if `f` of its integer lanes compiles; a kernel with another is rejected.
-@generated function ordered_lanes(a::Vec{N, T}, ::Val{f}) where {N, T, f}
-    inline = Expr(:meta, :inline)
-    (bitwidth(T), N) in ORDERED_VECTORS && return Expr(:block, inline, :(return a))
+ordered_lanes(a::Vec{N, T}, f::Val) where {N, T} =
+    (bitwidth(T), N) in ORDERED_VECTORS ? a : vrejected(Vec{N, T}, order_message, f)
+function order_message(V, f)
     shapes = join(("$n lanes of $b bits" for (b, n) in ORDERED_VECTORS), ", ")
-    why = "`$f` does not compile for Vec{$N, $T}: of integers, the vector unit has it for $shapes"
-    return Expr(:block, inline, :(return vrejected(Vec{N, T}, Val(Symbol($why)))))
+    return "`$f` does not compile for $V: of integers, the vector unit has it for $shapes"
 end
 @inline function Base.sign(a::Vec{N, BFloat16}) where {N}
     none, unit = zero(a), one(a)
@@ -150,27 +149,23 @@ Base.:!=(a::Vec{N, T}, b::Vec{N, T}) where {N, T} = vne(a, b)
 # a negative number is a large one: the host compares them as numbers instead.
 signs_differ(@nospecialize(T), @nospecialize(S)) =
     promote_type(T, S) <: Unsigned && (T <: Signed || S <: Signed)
-const SIGNS_DIFFER = Val(
-    Symbol(
-        "a signed and an unsigned integer are compared as numbers on the host, and lanes \
-        would compare them as unsigned: convert one to the type of the other, as in `x < y % Int32`"
-    )
-)
+signs_message(V) = "a signed and an unsigned integer are compared as numbers on the host, and lanes \
+    would compare them as unsigned: convert one to the type of the other, as in `x < y % Int32`"
 for op in (:<, :<=, :(==), :!=)
     @eval begin
         @inline Base.$op(a::Vec{N, Float32}, b::Vec{N, Float32}) where {N} = $op(float_order(a), float_order(b))
         @inline function Base.$op(a::Vec{N, T}, b::Vec{N, S}) where {N, T, S}
-            signs_differ(T, S) && return vrejected(Vec{N, Bool}, SIGNS_DIFFER)
+            signs_differ(T, S) && return vrejected(Vec{N, Bool}, signs_message)
             V = Vec{N, promote_type(T, S)}
             return $op(V(a), V(b))
         end
         @inline function Base.$op(a::Vec{N, T}, b::Number) where {N, T}
-            signs_differ(T, typeof(b)) && return vrejected(Vec{N, Bool}, SIGNS_DIFFER)
+            signs_differ(T, typeof(b)) && return vrejected(Vec{N, Bool}, signs_message)
             V = Vec{N, promote_type(T, typeof(b))}
             return $op(V(a), V(b))
         end
         @inline function Base.$op(a::Number, b::Vec{N, T}) where {N, T}
-            signs_differ(typeof(a), T) && return vrejected(Vec{N, Bool}, SIGNS_DIFFER)
+            signs_differ(typeof(a), T) && return vrejected(Vec{N, Bool}, signs_message)
             V = Vec{N, promote_type(typeof(a), T)}
             return $op(V(a), V(b))
         end
@@ -246,27 +241,19 @@ Base.abs2(a::Vec) = a * a
 @inline Base.literal_pow(::typeof(^), a::Vec, ::Val{p}) where {p} = lane_power(a, Val(p))
 Base.@constprop :aggressive @inline Base.:^(a::Vec, p::Integer) = lane_power(a, Val(p))
 
-@generated function lane_power(a::Vec{N, T}, ::Val{p}) where {N, T, p}
-    inline = Expr(:meta, :inline)
-    reject(why) = Expr(:block, inline, :(return vrejected(Vec{N, T}, Val(Symbol($why)))))
-    p isa Integer || return reject("a `Vec` has powers with integers that are known when the kernel is compiled, not `^` with $(repr(p))")
-    p == 0 && return Expr(:block, inline, :(return one(a)))
-    if p < 0
-        T <: AbstractFloat || return reject("`^` with the negative integer $p does not compile for $T lanes, which have no reciprocal")
-        return Expr(:block, inline, :(return inv(lane_power(a, Val($(-p))))))
-    end
-    # Square and multiply, from the lowest bit of `p`.
-    steps, started = Expr[], false
-    while true
-        if isodd(p)
-            push!(steps, started ? :(result = result * square) : :(result = square))
-            started = true
-        end
-        p >>= 1
-        p == 0 && break
-        push!(steps, :(square = square * square))
-    end
-    return Expr(:block, inline, :(square = a), steps..., :(return result))
+function lane_power(a::Vec{N, T}, ::Val{p}) where {N, T, p}
+    p == 0 && return one(a)
+    p > 0 && return positive_power(a, Val(p))
+    T <: AbstractFloat || return vrejected(Vec{N, T}, power_message, Val(p))
+    return inv(positive_power(a, Val(-p)))
+end
+power_message(V, p) = "`^` with the negative integer $p does not compile for $(eltype(V)) lanes, which have no reciprocal"
+
+# Squares of squares, of which those that the bits of `p` call for are multiplied.
+function positive_power(a::Vec, ::Val{p}) where {p}
+    p == 1 && return a
+    rest = positive_power(a * a, Val(p >> 1))
+    return isodd(p) ? a * rest : rest
 end
 
 """
@@ -468,13 +455,11 @@ end
 # The vector unit computes in `Float32` whatever it does to `BFloat16` lanes, and
 # rounds the result. These are computed there the same way, for the 16 lanes that
 # a vector of `Float32` has.
-@generated function as_float32(f, x::Vec{N, BFloat16}, more::Vec{N, BFloat16}...) where {N}
-    inline = Expr(:meta, :inline)
-    why = "`$(f.instance)` of BFloat16 lanes is computed as Float32, 16 lanes at a time, and is not for Vec{$N, BFloat16}"
-    N == 16 || return Expr(:block, inline, :(return vrejected(Vec{N, BFloat16}, Val(Symbol($why)))))
-    wide = :(Vec{16, Float32})
-    return Expr(:block, inline, :(return Vec{16, BFloat16}(f($wide(x), map($wide, more)...))))
+function as_float32(f, x::Vec{N, BFloat16}, more::Vec{N, BFloat16}...) where {N}
+    N == 16 || return vrejected(Vec{N, BFloat16}, width_message, Val(f))
+    return Vec{16, BFloat16}(f(Vec{16, Float32}(x), map(Vec{16, Float32}, more)...))
 end
+width_message(V, f) = "`$f` of BFloat16 lanes is computed as Float32, 16 lanes at a time, and is not for $V"
 for f in (:inv, :exp, :exp2, :tanh, :round, :floor, :ceil, :trunc)
     @eval @inline Base.$f(x::Vec{N, BFloat16}) where {N} = as_float32($f, x)
 end

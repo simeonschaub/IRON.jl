@@ -186,9 +186,10 @@ function check_lane_conversion(@nospecialize(from), @nospecialize(to))
     error("IRON: cannot convert $from to $to: float and integer lanes convert between $shapes")
 end
 
+only_parameter(::Val{x}) where {x} = x
 function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vrejected), ops)
-    why = ops[2] isa Val ? typeof(ops[2]) : value_type(kc, ops[2])
-    return error("IRON: $(why.parameters[1])")
+    message, args... = (value_type(kc, op).instance for op in ops[2:end])
+    return error("IRON: $(message(T, map(only_parameter, args)...))")
 end
 
 function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vsrs), ops)

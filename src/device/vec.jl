@@ -525,11 +525,13 @@ compare, is found among integers that are ordered like them.
 @inline combine_lanes(op, v::Vec, w::Vec, more::Vec...) = combine_lanes(op, op(v, w), more...)
 
 # `op` over the lanes of `v`, in every lane.
-@generated function spread(op, v::Vec{N}) where {N}
-    ispow2(N) || error("IRON: a reduction over the lanes of a vector needs a power of two of them, got $N")
-    steps = [:(v = op(v, vwindow(v, v, $(N >> s)))) for s in 1:trailing_zeros(N)]
-    return Expr(:block, Expr(:meta, :inline), steps..., :(return v))
+function spread(op, v::Vec{N}) where {N}
+    ispow2(N) || return vrejected(typeof(v), spread_message)
+    return spread(op, v, Val(N >> 1))
 end
+spread(op, v::Vec, ::Val{0}) = v
+spread(op, v::Vec, ::Val{r}) where {r} = spread(op, op(v, vwindow(v, v, r)), Val(r >> 1))
+spread_message(V) = "a reduction over the lanes of a vector needs a power of two of them, got $(lanes(V))"
 
 # An `Int32` for each `Float32` lane, ordered as the floats are, and back (see
 # `float_parts`). Both zeros give zero.
@@ -550,11 +552,11 @@ The first `count` lanes of `v` and, in the other lanes, what does not change a
 reduction with `op`: zero for `+`, the smallest value for `max`. The lanes are not
 in the order they have in `v`.
 """
-@generated function keep_lanes(op, v::Vec{N, T}, ::Val{C}) where {N, T, C}
-    0 < C <= N || error("IRON: cannot keep $C of $N lanes")
-    C == N && return Expr(:block, Expr(:meta, :inline), :(return v))
-    return Expr(:block, Expr(:meta, :inline), :(return vwindow(lane_neutral(op, v), v, $C)))
+function keep_lanes(op, v::Vec{N}, ::Val{C}) where {N, C}
+    0 < C <= N || return vrejected(typeof(v), keep_message, Val(C))
+    return C == N ? v : vwindow(lane_neutral(op, v), v, C)
 end
+keep_message(V, count) = "cannot keep $count of $(lanes(V)) lanes"
 @inline lane_neutral(::typeof(+), v::Vec) = zero(v)
 @inline lane_neutral(::typeof(max), v::Vec{N, T}) where {N, T} = Vec{N, T}(typemin(T))
 
