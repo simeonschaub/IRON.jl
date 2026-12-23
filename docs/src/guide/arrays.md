@@ -6,9 +6,8 @@ CurrentModule = IRON
 
 ## `NPUArray`
 
-An [`NPUArray`](@ref) is an array in memory that the NPU reads and writes, an
-XRT buffer. It is made from a host array or allocated, and copied back with
-`Array`:
+An [`NPUArray`](@ref) is an array in memory that the NPU reads and writes. Make
+one from a host array or allocate it, and copy it back with `Array`:
 
 ```julia
 using IRON, BFloat16s
@@ -19,44 +18,37 @@ fill!(C, 0)
 Array(C)                                            # back on the host
 ```
 
-It is for launches to compute on, not for loops on the host: indexing single
-elements is an error unless it is wrapped in `@allowscalar`, and broadcasting
-over `NPUArray`s without a matrix product in the expression is an error and not
-a loop on the host. `reshape` gives another array of the same buffer with other
-dimensions; what is stored through one is read through the other, under `@fuse`
-too.
+An `NPUArray` is for launches to compute on, not for loops on the host.
+Indexing single elements is an error unless you wrap it in `@allowscalar`.
+Broadcasting over `NPUArray`s without a matrix product in the expression is an
+error too, not a loop on the host. `reshape` gives another array of the same
+memory with other dimensions.
 
 ## Matrix products
 
-No design has to be written to multiply matrices. `*` and `mul!` on
-`NPUArray` matrices of `BFloat16` (accumulated in `Float32`) or `Int8` (in `Int32`)
-run a design on the whole array, compiled the first time and kept,
-in the session and on disk:
+`*` and `mul!` multiply `NPUArray` matrices of `BFloat16` (summed in
+`Float32`) or `Int8` (summed in `Int32`) on the NPU:
 
 ```julia
-using IRON, BFloat16s
-
-A = NPUArray(BFloat16.(randn(Float32, 512, 784)))
 B = NPUArray(BFloat16.(randn(Float32, 784, 1024)))
 C = A * B                        # NPUArray{Float32}, 512 x 1024
-mul!(C, A, B)
+mul!(C, A, B)                    # into an array that exists
 ```
 
+The first product of a kind compiles a design, which takes several seconds.
+The design is kept in the session and on disk, and serves products of other
+sizes too (see [Performance and caching](@ref)).
 
-The design is compiled the first time a product of its kind is computed, which
-takes `aiecc` several seconds, and most products need no design of their own
-sizes (see [Performance and caching](@ref)).
+To apply a function to a product, such as a bias and an activation, use
+[`@fuse`](@ref "`@fuse` and networks"): the cores then apply it before they
+send the result.
 
 ## Sizes
 
-Sizes are free. The design works on tiles of up to 64 x 64, with a product's rows
-spread over the columns of the array and the batch over its rows, and takes the
-matrices where they are whenever their sizes allow it: blocks of rows overlap when
-the number of rows is not a multiple of a tile's, the last tile along K overlaps
-the one before, and the tiles are made narrower to divide the batch. What is left
-(an odd number of rows or of K, fewer rows than a tile, a batch with no suitable
-divisor) is copied to and from a zero-padded buffer around the launch; in a
-network that is typically the last layer's few rows and nothing else. Products
+Any sizes work. Where an array does not divide into the tiles that the cores
+compute on, IRON either lets the last tiles overlap their neighbors or copies
+the array to a zero-padded buffer around the launch. In a network that copy is
+typically the last layer's few rows and nothing else. Products
 share a launch if they have the same number of columns and none of them reads a
 padded copy of another's result, through that array or a `reshape` of it;
 others run as launches of their own, in order.
@@ -87,8 +79,9 @@ function with the host's `Array` of the same memory, to read or write a part of
 it, such as a row that is appended to a cache:
 
 ```julia
+keys = NPUArray{BFloat16}(undef, 128, 16)
 IRON.on_host(keys; read = false) do data
-    data[t, :] .= key
+    data[3, :] .= 1                 # write row 3 only
 end
 ```
 
@@ -98,16 +91,11 @@ calls the function with that, so the same code runs on the CPU.
 
 ## Arithmetic
 
-Two properties of the arithmetic to know. The `Float32` accumulation of the vector
-unit does not always round to nearest: a sum can differ from IEEE arithmetic in
-its last bit, so results are compared with a tolerance unless every sum is exact.
-And `max` and `min` of `Float32` vectors compare bit patterns as integers, which
-orders NaNs by their bits rather than propagating them.
+- Products of `Int8` matrices are exact.
+- The vector unit's `Float32` sums do not always round to nearest. A sum can
+  differ from IEEE arithmetic in its last bit, so compare `BFloat16` results
+  with a tolerance.
+- `max` and `min` of `Float32` vectors compare bit patterns as integers. That
+  orders NaNs by their bits and does not propagate them.
 
-
-Products of `Int8` matrices are exact.
-
-## Elementwise functions
-
-Moving data costs more on this device than computing on it, so a function of a
-product is best computed where the product is: see [`@fuse` and networks](@ref).
+[Troubleshooting](@ref) lists the other differences from the host.

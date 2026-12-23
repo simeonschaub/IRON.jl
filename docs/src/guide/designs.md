@@ -4,14 +4,15 @@ CurrentModule = IRON
 
 # Designs on the whole array
 
-A design says which kernel runs on which core and how data moves between the
-host, the memory tiles and the cores. The types and functions are listed under
-[Designs](@ref) in the API reference.
+A design says which kernel runs on which core, and how data moves between the
+host, the memory tiles and the cores. This is the low level of IRON (see
+[Writing kernels](@ref) for a first design). The types and functions are
+listed under [Designs](@ref) in the API reference.
 
 ## Workers, links and transfers
 
-A design is not limited to one core. The pieces compose the way the hardware
-does:
+The fragments below show the pieces. `examples/matmul_whole_array.jl` uses all
+of them in one design.
 
 ```julia
 # Several workers, each on its own compute tile (optionally a specific one, as
@@ -74,17 +75,6 @@ b = ObjectFifo{Tile{Int8, Tuple{K, n}}}("b"; depth = 1, consumer_depth = 2,
 link!(rt, b_in => b; col = c)
 ```
 
-## Things to know
-
-A core's stack shares its 64 KiB
-with the FIFO buffers and nothing checks it: a kernel that keeps many vector
-registers live spills past the default 1 KiB and corrupts a buffer silently, so
-raise `stack_size` or shorten the unrolled code if results go wrong as a kernel
-grows. And a vector load or store must start on a multiple of the vector's size,
-because the hardware rounds the address down; IRON rejects a subscript it can see
-is misaligned.
-
-
 ## Running a design with another runtime sequence
 
 A design can run runtime sequences other than the one it was compiled with, as
@@ -100,38 +90,12 @@ sequence = IRON.instructions(compiled, other)   # same workers and FIFOs, anothe
 IRON.run!(sequence, x, y)
 ```
 
-## Two matrix products
+## Whole designs to read
 
-`matmul_program` and `matmul_transposed_program` build two matrix multiplies out of
-these on all 32 cores of an NPU2, and `examples/matmul_whole_array.jl` runs and
-times them. In the first, A is broadcast down the columns of the array, B
-along its rows, and each column's results are joined in its memory tile; the host
-buffers are the plain column-major matrices. The second is `Int8` only and takes
-the transpose of A (A stored row by row), so that both operands are read along K
-in long runs: the memory tiles re-tile them, each column's memory tile keeps its
-band of B for all bands of A, and the cores transpose the blocks of A back.
+[`matmul_program`](@ref) and [`matmul_transposed_program`](@ref) build matrix
+products out of these pieces on all 32 cores of an NPU2.
+`examples/matmul_whole_array.jl` runs and times them, and `examples/matmul.jl`
+compiles one kernel for several element types.
 
-Measured on the NPU of a Ryzen AI 7 PRO 360 (XDNA2, an NPU2, which XRT reports
-as "NPU Strix") with mlir_aie_jll 1.5.0 and AIE_LLVM_Toolchain_jll 22.0.0, result
-compared for equality with the host's, time per launch excluding compilation:
-
-| operands -> result      | size   | launch  | with host copies | throughput (launch) |
-|-------------------------|--------|---------|------------------|---------------------|
-| `Int8 -> Int32`         | 1024^3 | 0.38 ms | 0.71 ms          | 5.7 TOP/s           |
-| `Int8 -> Int32`         | 2048^3 | 1.9 ms  | 3.5 ms           | 8.9 TOP/s           |
-| `Int8 -> Int32`         | 4096^3 | 12.2 ms | 16.5 ms          | 11.3 TOP/s          |
-| `Int8 -> Int32` from A' | 2048^3 | 1.0 ms  | 2.2 ms           | 16.6 TOP/s          |
-| `Int8 -> Int32` from A' | 4096^3 | 5.7 ms  | 10.0 ms          | 23.9 TOP/s          |
-| `BFloat16 -> Float32`   | 2048^3 | 14.2 ms | 15.7 ms          | 1.21 TFLOP/s        |
-| `BFloat16 -> Float32`   | 4096^3 | 112 ms  | 119 ms           | 1.22 TFLOP/s        |
-
-One multiply-add counts as two operations. The times from A' do not include
-forming A', which costs the host far more than the multiply if it only has A. The
-first `Int8` design is limited by how fast the host's DMAs read A in runs of 128
-bytes; the one from A' moves its data in about the time its kernel needs, which
-runs about 260 of the 512 multiply-adds a cycle that the instruction allows. The
-`BFloat16` design is limited by its kernel.
-
-The driver scales the NPU's clock between about 1 and 1.8 GHz, and the times of
-the faster designs follow it. The table was measured with the clock at 1.65 to
-1.8 GHz, its `BFloat16` rows at 1.55 to 1.65 GHz.
+[Troubleshooting](@ref) lists what goes wrong most often in a design of your
+own: a stack that is too small, and vector loads that are not aligned.

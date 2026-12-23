@@ -29,8 +29,7 @@ makedocs(;
         "Home" => "index.md",
         "User guide" => [
             "guide/getting-started.md",
-            "guide/kernels.md",
-            "guide/designs.md",
+            "guide/npu.md",
             "guide/arrays.md",
             "guide/fuse.md",
             "guide/tile-kernels.md",
@@ -40,13 +39,17 @@ makedocs(;
             "guide/transformer.md",
             "guide/performance.md",
             "guide/troubleshooting.md",
+            "Low-level designs" => [
+                "guide/kernels.md",
+                "guide/designs.md",
+            ],
         ],
         "API reference" => [
             "api/index.md",
-            "api/kernels.md",
-            "api/designs.md",
             "api/arrays.md",
             "api/tile-kernels.md",
+            "api/kernels.md",
+            "api/designs.md",
         ],
         "Developer documentation" => [
             "devdocs/pipeline.md",

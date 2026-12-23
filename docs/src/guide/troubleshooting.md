@@ -4,49 +4,6 @@ CurrentModule = IRON
 
 # Troubleshooting
 
-## Errors when a kernel or a design is compiled
-
-| Message | Cause | What to do |
-|---|---|---|
-| a [`KernelError`](@ref) naming an operation and a line | the kernel does something a core cannot run: allocation, dynamic dispatch, an operation without a lowering, a vector operation at a lane count the vector unit lacks | write the line with what [Writing kernels](@ref) lists; a kernel returns `nothing` and writes its results to tiles |
-| ```kernel ... always throws: `f` has no method for (Vec{16, Float32})``` | the kernel, or a function fused into a product, calls a function of numbers that a `Vec` does not have | use the functions that [Functions of numbers on lanes](@ref) lists, or build `f` from them |
-| `failed to legalize operation 'vector.fma'` from `aiecc` | a vector width that the hardware does not have, or a `Float32` multiply whose operands are not widened from `BFloat16` | use 16 lanes of `Float32`, or 16 or 32 of `BFloat16`, and widen vectors, not scalars (see [Vector kernels](@ref)) |
-| ```IRON: `aiecc ...` failed``` | placement, routing or the compilation of a core failed; the message ends with the end of the log and its path | read the log; `IRON.compile(program; workdir = dir, verbose = true)` keeps `aie.mlir` and `aiecc.log` in `dir` |
-| `IRON: the code of core ... is ... bytes larger than the program memory of its tile` | the functions of a core are more than its 16 KiB of program memory hold; under `@fuse` those are the products or convolutions of a launch with what is fused into them | in a design of your own, fewer or smaller functions in the worker; under `@fuse`, simpler fused functions, or fewer products in one `@fuse` expression |
-| `IRON: the cores need ... bytes of stack` | a fused function keeps more vectors alive than the tiles of a core leave room for | fuse a smaller function, or compute a part of it in a second statement |
-
-## Wrong results from a kernel of your own
-
-- **Stack.** A core's stack shares its 64 KiB with the FIFO buffers and nothing
-  checks it. A kernel that keeps many vector registers live spills past the
-  default 1 KiB and corrupts a buffer silently. Raise `stack_size` of the
-  `Worker`, or shorten the unrolled code, if results go wrong as a kernel grows.
-- **Alignment.** A vector load or store must start on a multiple of the
-  vector's size, because the hardware rounds the address down. IRON rejects a
-  subscript it can see is misaligned, and cannot see one that is computed at
-  run time.
-- **Rounding of scalar floats.** IRON replaces the scalar float operations that
-  the compiler of the cores rounds wrongly (see
-  [Scalar floating point on a core](@ref)), so a scalar kernel computes what
-  the host computes.
-
-## Results that differ from the host's
-
-- The `Float32` accumulation of the vector unit does not always round to
-  nearest, so a sum can differ from the host's in its last bit. Compare with a
-  tolerance. Products of `Int8` matrices are exact.
-- `max` and `min` of `Float32` vectors compare bit patterns, which orders NaNs
-  by their bits and does not propagate them. So do `<`, `clamp` and `sign`.
-- The vector unit's negation gives a positive zero for a zero, so `-x`, `round`
-  and `copysign` never give a negative zero.
-- `tanh`, `exp`, `sqrt` and the other functions of `Float32` vectors are built
-  from `BFloat16` multiply-accumulates and are accurate to between 2e-7 and 1e-5;
-  [Functions of numbers on lanes](@ref) has the bound of each.
-- A fused `softmax` is within a relative 2e-5 of the exact one, and
-  probabilities below 1e-27 come out as about that.
-- An MX array clamps the largest values of a block as the specification says;
-  see [MX blocks](@ref) for `clamp = false`.
-
 ## Errors from arrays and `@fuse`
 
 | Message | Cause | What to do |
@@ -61,14 +18,65 @@ Errors of the products of an `@fuse` expression appear where the products run:
 at the end of the expression, or earlier where the host first reads one of
 their arrays.
 
+## Errors from tile kernels
+
+A tile kernel that cannot be compiled, or a launch that does not fit, is an
+error that names the line of the kernel and says what is wrong. A part from
+`nt.extract` cannot be changed in place, and its tile cannot be changed while
+the part is still read; either is such an error.
+
+| Message | Cause | What to do |
+|---|---|---|
+| `the load at ... has an index along dimension 2 that is not a sum of constant multiples of ...` | the index of a load or a store is computed from data, or is a product of two values that vary | compute the index from `nt.bid`, loop counters, integer arguments and sizes only (see [What a kernel may contain](@ref)) |
+| `a core of this tile design needs ... bytes of its 65536` | the tiles are too large: a core holds two buffers for each stream and the tiles the kernel keeps | choose smaller tiles; [`nt.candidates`](@ref) lists what fits |
+| `the code of the tile kernels ... does not fit the program memory of a core` | the kernels of a design are more than 16 KiB of code together | fewer kernels in one program or one [`nt.design`](@ref) |
+| `... has no method for a tile of Float32: a function of tiles is applied to ...` | a broadcast applies a function that the vector unit does not have | use the functions that [Functions of numbers on lanes](@ref) lists |
+| `this launch has ... arrays, and a launch has 15 host buffers besides ...` | a launch has 16 host buffers, one of which IRON uses | split the program into two launches |
+
+If a kernel is slow, read the report of [`IRON.@device_code_tiles`](@ref):
+it lists the pieces of each transfer, the padding and every copy that a core
+makes (see [Making a kernel fast](@ref)).
+
+## Results that differ from the host's
+
+Small differences are expected, and each page says which:
+
+- sums of `BFloat16` products can differ in the last bit, and `max` and `min`
+  do not propagate NaNs ([Arithmetic](@ref));
+- the functions of `Float32` vectors are accurate to between 2e-7 and 1e-5,
+  and nothing gives a negative zero ([Functions of numbers on lanes](@ref));
+- a fused `softmax` is within a relative 2e-5
+  ([Softmax and other functions of columns](@ref));
+- an MX array clamps the largest values of a block ([MX blocks](@ref)).
+
+Products of `Int8` matrices are exact.
+
 ## The first call is slow
 
-The first product of a kind compiles a design, which takes `aiecc` several
-seconds once per machine, and the first product of a process compiles the
-Julia code that plans it and emits its design: roughly 12 to 14 s with the
-design in the on-disk cache and 15 to 18 s without, on the machine these were
-measured on. See [Compiling ahead of time](@ref).
+The first launch of a kind compiles a design and the Julia code that plans
+it. See [The first call](@ref) for what it takes and what is cached.
 
+## Errors when a low-level kernel or a design is compiled
+
+| Message | Cause | What to do |
+|---|---|---|
+| a [`KernelError`](@ref) naming an operation and a line | the kernel does something a core cannot run: allocation, dynamic dispatch, an operation without a lowering, a vector operation at a lane count the vector unit lacks | write the line with what [Writing kernels](@ref) lists; a kernel returns `nothing` and writes its results to tiles |
+| ```kernel ... always throws: `f` has no method for (Vec{16, Float32})``` | the kernel, or a function fused into a product, calls a function of numbers that a `Vec` does not have | use the functions that [Functions of numbers on lanes](@ref) lists, or build `f` from them |
+| `failed to legalize operation 'vector.fma'` from `aiecc` | a vector width that the hardware does not have, or a `Float32` multiply whose operands are not widened from `BFloat16` | use 16 lanes of `Float32`, or 16 or 32 of `BFloat16`, and widen vectors, not scalars (see [Vector kernels](@ref)) |
+| ```IRON: `aiecc ...` failed``` | placement, routing or the compilation of a core failed; the message ends with the end of the log and its path | read the log; `IRON.compile(program; workdir = dir, verbose = true)` keeps `aie.mlir` and `aiecc.log` in `dir` |
+| `IRON: the code of core ... is ... bytes larger than the program memory of its tile` | the functions of a core are more than its 16 KiB of program memory hold; under `@fuse` those are the products or convolutions of a launch with what is fused into them | in a design of your own, fewer or smaller functions in the worker; under `@fuse`, simpler fused functions, or fewer products in one `@fuse` expression |
+| `IRON: the cores need ... bytes of stack` | a fused function keeps more vectors alive than the tiles of a core leave room for | fuse a smaller function, or compute a part of it in a second statement |
+
+## Wrong results from a low-level kernel of your own
+
+- **Stack.** A core's stack shares its 64 KiB with the FIFO buffers and nothing
+  checks it. A kernel that keeps many vector registers live spills past the
+  default 1 KiB and corrupts a buffer silently. Raise `stack_size` of the
+  `Worker`, or shorten the unrolled code, if results go wrong as a kernel grows.
+- **Alignment.** A vector load or store must start on a multiple of the
+  vector's size, because the hardware rounds the address down. IRON rejects a
+  subscript it can see is misaligned, and cannot see one that is computed at
+  run time.
 ## Ruling things out
 
 - `IRON.SHAPE_GENERIC[] = false` gives every launch a design made for its

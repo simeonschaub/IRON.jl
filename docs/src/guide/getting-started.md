@@ -4,9 +4,8 @@ CurrentModule = IRON
 
 # Getting started
 
-IRON programs the NPU of AMD's Ryzen AI processors from Julia, on top of
-[MLIR-AIE](https://github.com/Xilinx/mlir-aie). This page installs it, compiles
-a first kernel and runs it.
+This page installs IRON and runs a matrix product, a small network and a
+first tile kernel on the NPU.
 
 ## Installing
 
@@ -20,96 +19,118 @@ cd IRON.jl
 julia --project -e 'using Pkg; Pkg.instantiate()'
 ```
 
-## What runs where
+To run anything you need a Ryzen AI machine with an NPU2 (Strix) and its Linux
+driver. Everything else comes as Julia artifacts: the MLIR-AIE compiler
+`aiecc`, the LLVM backend for the cores, and XRT, which talks to the device.
+There is no Python to set up.
 
-Generating MLIR needs nothing but Julia. Compiling and running additionally need
-the MLIR-AIE toolchain, an NPU and XRT -- but no Python. The toolchain is shipped
-as JLL artifacts and driven directly: `mlir_aie_jll` and `AIE_LLVM_Toolchain_jll` provide the
-`aiecc` compile driver and the AIE LLVM backend, and `XRT.jl` drives the device
-using `xrt_jll` and `xrt_cxxwrap_jll`.
-There is nothing to set up beyond having those installed.
+Without an NPU you can still generate and inspect code
+([From Julia to the NPU](@ref)) and run the tests, with
+`julia --project -e 'using Pkg; Pkg.test()'`.
 
+## A matrix product
 
-An NPU is the array of cores that this documentation calls *the array*: on an
-NPU2 (`npu2`), 8 columns of 4 compute cores, a memory tile per column, and a
-shim tile per column through which the host's data enters and leaves. Each core
-runs a program of its own, and the cores, memory tiles and the host pass data
-through *object FIFOs*.
-
-## A first kernel
-
-A design is described with object FIFOs and workers, as in MLIR-AIE's Python
-IRON API, and the program of a core, its *kernel*, is an ordinary Julia
-function:
+An [`NPUArray`](@ref) is an array in memory that the NPU can read and write.
+Make one from a host array, and copy it back with `Array`:
 
 ```julia
-using IRON
+using IRON, BFloat16s
 
-const Buf = Tile{Int32, Tuple{1024}}
+A = NPUArray(BFloat16.(randn(Float32, 512, 784)))
+B = NPUArray(BFloat16.(randn(Float32, 784, 1024)))
+C = A * B                        # runs on the NPU; an NPUArray{Float32}, 512 x 1024
+Array(C)                         # back on the host
+```
 
-# Runs on a compute tile. An ordinary Julia function, compiled to MLIR.
-function add_one(a::Buf, b::Buf)
-    for i in 1:1024
-        b[i] = a[i] + Int32(1)
+The first product takes several seconds, because IRON compiles a design for
+it. The design is kept on disk, so later products, in this session and in
+later ones, start at once (see [Performance and caching](@ref)).
+
+## A layer and a network
+
+Moving data costs more on the NPU than computing on it (see
+[How the NPU works](@ref)). So apply the bias and the activation where the
+product is computed. [`@fuse`](@ref) does that:
+
+```julia
+using NNlib: relu, softmax
+
+npu(A) = NPUArray(BFloat16.(A))
+b = npu(randn(Float32, 512))
+
+@fuse H = BFloat16.(relu.(A * B .+ b))     # one launch; the result comes back as BFloat16
+```
+
+Around a function, `@fuse` runs all its products as one launch:
+
+```julia
+x = npu(randn(Float32, 784, 1024))                    # a batch is the columns of x
+W1, b1 = npu(randn(Float32, 512, 784) ./ 28), npu(randn(Float32, 512))
+W2, b2 = npu(randn(Float32, 512, 512) ./ 23), npu(randn(Float32, 512))
+W3, b3 = npu(randn(Float32, 10, 512) ./ 23), npu(randn(Float32, 10))
+
+@fuse function mlp(x, W1, b1, W2, b2, W3, b3)
+    h1 = BFloat16.(relu.(W1 * x .+ b1))
+    h2 = BFloat16.(relu.(W2 * h1 .+ b2))
+    return softmax(W3 * h2 .+ b3; dims = 1)
+end
+
+p = mlp(x, W1, b1, W2, b2, W3, b3)                    # three layers, one launch
+```
+
+The same function runs on host arrays, where `@fuse` changes nothing. That
+gives you a reference to compare with:
+
+```julia
+host = mlp(map(a -> Float32.(Array(a)), (x, W1, b1, W2, b2, W3, b3))...)
+maximum(abs.(Array(p) .- host))                       # small: the NPU stores BFloat16
+```
+
+## A first tile kernel
+
+With `@fuse`, IRON decides how the arrays are cut into pieces for the cores.
+A tile kernel decides that itself. It is a Julia function that says what one
+core computes for one grid point. This one computes a strip of 16 columns of
+`relu.(W * x .+ b)`:
+
+```julia
+import IRON.NPUTile as nt
+
+function dense!(y, W, x, b, tiles)
+    tm, tn, K = tiles
+    j = nt.bid(1)                                  # this grid point, from 1
+    xs = nt.load(x, (1, j), (K, tn))               # tile j of x: K rows, tn columns
+    for i in 1:nt.num_tiles(W, 1, (tm, K))         # down the rows, tm at a time
+        w = nt.load(W, (i, 1), (tm, K))            # tile i of W: tm rows, all K columns
+        acc = muladd(w, xs, zeros(Float32, tm, tn))
+        bias = Float32.(nt.load(b, i, (tm,)))
+        nt.store(y, (i, j), BFloat16.(relu.(acc .+ bias)))
     end
     return nothing
 end
 
-of_in = ObjectFifo{Buf}("in")
-of_out = ObjectFifo{Buf}("out")
+M, K, N = 512, 128, 1024
+W = NPUArray(BFloat16.(randn(Float32, M, K) ./ sqrt(K)))
+x = NPUArray(BFloat16.(randn(Float32, K, N)))
+b = NPUArray(BFloat16.(randn(Float32, M)))
+y = NPUArray{BFloat16}(undef, M, N)
 
-rt = Runtime()
-start!(rt, Worker(add_one, [consumer(of_in), producer(of_out)]))
-fill!(rt, producer(of_in), 1)    # host buffer 1 -> of_in
-drain!(rt, consumer(of_out), 2)  # of_out -> host buffer 2
-
-program = Program(npu2, rt, [Buf, Buf])
-println(generate_mlir(program))
+@npu grid = (64,) dense!(y, W, x, b, nt.Constant((32, 16, K)))   # 64 strips of 16 columns
 ```
 
-
-The function is compiled to MLIR after Julia's type inference
-(see [Writing kernels](@ref)), and `generate_mlir` returns the whole design as
-text. `examples/add_one.jl` is the same design end to end. It is the Julia port
-of the Python IRON vector-increment example.
-
-## Running it
-
-```julia
-using IRON
-
-compiled = IRON.compile(program)     # writes .mlir, runs aiecc -> xclbin + insts
-a = NPUArray(Int32.(0:1023))         # NPU-resident XRT buffers
-b = NPUArray{Int32}(undef, Buf)
-IRON.run!(compiled, a, b)
-Array(b) == Int32.(1:1024)           # copy the result back to the host
-```
-
-`compile` takes a `flags` keyword passed straight through to `aiecc`.
-
-
-The first `compile` of a design takes `aiecc` several seconds. The result is
-kept on disk, so the next one, in this session or a later one, takes none (see
-[Performance and caching](@ref)).
+[`@npu`](@ref) runs the kernel for the 64 grid points on the 32 cores. `relu`
+is NNlib's, loaded above.
+[Tile kernels](@ref) explains this example line by line.
 
 ## Where to go from here
 
-- [Writing kernels](@ref): what a kernel can do, element types, the vector
-  unit.
-- [Designs on the whole array](@ref): several cores, memory tiles, and how the
-  host's data is laid out on the way.
-- [Arrays and matrix products](@ref): `A * B` on `NPUArray`s without writing a
-  design.
-- [`@fuse` and networks](@ref): elementwise functions and whole networks in one
-  launch.
-- [Tile kernels](@ref): kernels over a grid of tiles of `NPUArray`s, launched
-  with `@npu`.
-- [Operands in lower precision](@ref) and [Convolutions](@ref).
-- [A character-level GPT](@ref): a transformer with `@fuse` and with tile
-  kernels.
-
-## Tests
-
-The tests run with `julia --project -e 'using Pkg; Pkg.test()'` and need no
-NPU. On a machine that has one they also run designs on it (`test/npu.jl`),
-unless `IRON_TEST_NPU=0` is set.
+- [How the NPU works](@ref): the model behind all of this, and what makes a
+  launch fast or slow.
+- [Arrays and matrix products](@ref) and [`@fuse` and networks](@ref).
+- [Tile kernels](@ref), and [From Julia to the NPU](@ref) for what one
+  compiles to.
+- [Operands in lower precision](@ref), [Convolutions](@ref) and
+  [A character-level GPT](@ref).
+- [Performance and caching](@ref) and [Troubleshooting](@ref).
+- [Writing kernels](@ref) and [Designs on the whole array](@ref): the low
+  level, where you place every kernel and FIFO yourself.
