@@ -43,10 +43,11 @@ Epilogue(leaky(x))
 julia> clamped(v::Real) = clamp(v, 0, 1);
 
 julia> try IRON.fuse(lazy(clamped, IRON.MatMul(W, x))) catch e; print(e.msg) end
-IRON: `clamped` cannot be fused into a matrix product: a core calls it with vectors, here (Vec{16, Float32}), for which it has no method or always throws. Fused functions are generic Julia functions made of what a `Vec` supports: `+`, `-`, `max`, `min`, conversions between Float32 and BFloat16, and `*`, `/`, `inv` and `exp` of Float32
+IRON: `clamped` cannot be fused into a matrix product: a core calls it with vectors, here (Vec{16, Float32}), for which it has no method or always throws. Fused functions are generic Julia functions made of what a `Vec` supports: `+`, `-`, `*`, powers, `abs`, `max`, `min`, `clamp`, comparisons with `ifelse`, conversions, and of Float32 also `/`, `inv`, `sqrt`, `exp`, `tanh` and rounding
 ```
 
-To make a function of another package fusable, give it a method for `Vec`, as
+`clamped` fails only because its method is for a `Real`, which a `Vec` is
+not. To make a function of another package fusable, give it a method for `Vec`, as
 IRON's extension for NNlib does for `relu`:
 
 ```julia
@@ -67,15 +68,10 @@ user's expression:
 | `typed_body` (`src/fuse/record.jl`) | what a call may return | a concrete `Vec{16}` or number; a conversion takes one value |
 | [`apply!`](@ref) and the kernel compiler (`src/fuse/lower.jl`, `src/compiler`) | what a core can run | at most 12 arguments; no allocation or dynamic dispatch; a [`KernelError`](@ref) with the source line |
 
-Two functions decide how a number is passed, and have a method per case:
-[`runtime_arguments`](@ref)`(T, x)` returns the arguments that carry `x` to
-the cores of a product of `T` at run time, or `nothing` to compile it in, and
-`is_compiled(f, i)` says that argument `i` of `f` is always compiled in (the
-shift of `shift_round_saturate`). A number written inside a named function,
-like the `0.125f0` above, is part of that function's code.
-
-Tests for these are in the test sets "fused functions" and "NNlib's functions
-fuse" of `test/linalg.jl`.
+Two functions decide how a number is passed: [`runtime_arguments`](@ref)`(T, x)`
+returns the arguments that carry `x` to the cores of a product of `T` at run
+time, or `nothing` to compile it in, and `is_compiled(f, i)` says that argument
+`i` of `f` is always compiled in (the shift of `shift_round_saturate`).
 
 ### Functions of a whole expression
 
@@ -109,35 +105,28 @@ that the cores compute differently, as `npu.pool` and `npu.narrow` are. The
 places to touch, with `npu.pool` as the model:
 
 1. **The lazy object** that stands for it in a broadcast tree ([`Pooled`](@ref)
-   in `src/nn/conv.jl`), its broadcast style, and the method that makes it
-   (`NNlib.maxpool` in the extension, with `fuses`).
+   in `src/nn/conv.jl`), and the method that makes it (`NNlib.maxpool` in the
+   extension, with `fuses`).
 2. **The kind** in [`register_npu_dialect!`](@ref): operands, attributes,
    `summary = PURE` if it has no effects, and a `check` function for what the
    schema cannot say. Add it to the table in that docstring and to
    [The `npu` dialect](@ref).
 3. **The type rule** in `type_problem` (`src/fuse/dialect.jl`).
-4. **Recording**: a method of `record_value!` that makes the operation
-   (`unique_value!` reuses an equal one) and sets the size of its result in
-   `e.shapes`; a method of `trace!` that adds what tells two such expressions
-   apart to the key of [`recorded`](@ref) (the window of a `Pooled`); and a
-   method of `find_producer`.
-5. **The `Epilogue`**: a branch in `show_value`, and accessors for what the
-   layout and the cores ask (`poolings`, `pool_window` in
-   `src/fuse/epilogue.jl`).
+4. **Recording** (`src/fuse/record.jl`): a method of `record_value!` that
+   makes the operation and sets the size of its result; a method of `trace!`
+   that adds what tells two such expressions apart to the key of
+   [`recorded`](@ref); and a method of `find_producer`.
+5. **The `Epilogue`** (`src/fuse/epilogue.jl`): a branch in `show_value`, and
+   accessors for what the layout and the cores ask (`poolings`,
+   `pool_window`).
 6. **The run IR**: add the kind to the list in `stage_ops`
-   (`src/fuse/launch.jl`). `copy_ops!` copies any operation without a region
-   as it is.
-7. **The layout**, if the operation changes sizes or what a core needs
-   (`pooled_size`, `conv_geometry`).
-8. **Core code**: [`value!`](@ref) computes maps and inputs and raises an error
+   (`src/fuse/launch.jl`).
+7. **Core code**: [`value!`](@ref) computes maps and inputs and raises an error
    for anything else, so the code of the new kind is built by the intrinsic
    that knows where its operand comes from ([`fused_value`](@ref) for
-   `npu.pool`, `strips_code!` for `npu.narrow`, `column_code!` for
-   `npu.reduce_cols`). It puts the result into the `values` dictionary before
-   it calls `value!` for the rest of the function.
-9. **Tests**: the rules in "the npu dialect" of `test/fuse.jl`, recording next
-   to "functions fused into a convolution" in `test/conv.jl` or "fused
-   functions" in `test/linalg.jl`, and a run on the NPU in `test/npu.jl`.
+   `npu.pool`).
+8. **Tests**: the rules in "the npu dialect" of `test/fuse.jl`, recording in
+   `test/conv.jl` or `test/linalg.jl`, and a run on the NPU in `test/npu.jl`.
 
 ## A new kind of producer
 
@@ -153,27 +142,14 @@ two sets of them:
 | `producer_operands(lazy)` | its two arrays |
 | `producer_shape(lazy)` | the `size` attribute of its operation |
 | `fits_launch(::Val{kind}, stages)` | whether these [`StageInfo`](@ref)s can be one launch |
-| `make_plan(::Val{kind}, stages)` | the plan of a launch: a layout, a design, buffers; it has a `lock`. `nothing` if the stages turn out to have no design together, which has them scheduled again: `fits_launch` must then refuse them |
+| `make_plan(::Val{kind}, stages)` | the plan of a launch; it has a `lock`. `nothing` if the stages turn out to have no design together, which has them scheduled again: `fits_launch` must then refuse them |
 | `launch!(plan, stages, arrays, numbers)` | runs the plan on the arrays and numbers of the launch |
 | `design(plan)` | the `CompiledProgram`, for [`empty_plans!`](@ref) to close |
 
-The shared code names the two kinds in a few places, which a third has to
-join:
-
-- `src/fuse/dialect.jl`: a kind `npu.<name>` with a `size` attribute, its
-  type rule, and `is_producer`.
-- `src/fuse/launch.jl`: the kind that `record_run` makes of a statement, the
-  `producer` attribute that `fuse!` sets, and in `localize` which arrays of a
-  stage are buffers of the design.
-- `src/fuse/record.jl`: the lazy type in `Expression`, `find_producer`,
-  `record_value!`, `trace!` and `body_leaf!`, with `argument_family` and
-  `check_argument` for its arguments.
-- The lazy type itself, with a broadcast style, `copyto!` for the style, and a
-  function like `fused_matmul!` that checks the destination and calls
-  `enqueue!`.
-
-The functions of the new producer are applied in the cores through an
-intrinsic of its own, as described under [Core code](@ref).
+The shared code also names the two kinds in `src/fuse/dialect.jl` (the kind,
+its type rule, `is_producer`), `src/fuse/launch.jl` (`record_run`, `fuse!`,
+`localize`) and `src/fuse/record.jl` (`Expression`, `find_producer`,
+`record_value!`, `trace!`, `body_leaf!`).
 
 ## A new verifier rule
 
@@ -186,9 +162,7 @@ Choose the place by what the rule reads:
 - The types of operands and results: a branch of `type_problem`, which returns
   one message or `nothing`. It runs only on IR that is otherwise well formed.
 - Sizes, memory of a core, anything that needs a layout: not the verifier.
-  These are answers of the layout (`launch_layout`, `conv_layout`), which
-  returns `nothing` when stages cannot share a launch and raises an error for
-  a stage that cannot run at all.
+  These are answers of `fits_launch`.
 
 A rule that the user can break needs an earlier check with a message about the
 user's expression, because `run_ir` verifies after the passes and a
@@ -207,27 +181,23 @@ and convolutions as IR" in `test/fuse.jl` do.
 | `FUSED_WORLDS` (`src/fuse/epilogue.jl`) | `Epilogue.key` | the world age of the code it calls | checked again after any new method definition; [`empty_plans!`](@ref) |
 | `SCHEDULES` (`src/fuse/launch.jl`) | `SHAPE_GENERIC[]`, [`shared_mode`](@ref) (in `IRON.shared`, the number of the design and the world ages of its functions) and, per statement, its `kind` and the positions of its arrays in the run, and which of the arrays share a buffer | the [`Launch`](@ref)es of a run | `empty_plans!` |
 | `PLANS` (`src/fuse/launch.jl`) | `SHAPE_GENERIC[]`, for a launch on a shared design the key of its compiled form, the columns of cores the launches of the run share (`Launch.cols`) and, per stage, `stage_kind`: producer, function key and world age, element types, sizes, positions of arrays and arguments in the launch | a `MatMulPlan` or `ConvPlan` | `empty_plans!` |
-| `GENERIC_DESIGNS` (`src/linalg/plan.jl`) | `generic_kind`: see [Shape-generic designs and designs for the sizes](@ref). For a compiled form of a shared design, `shared_form_key`: the rows and the width of the tiles, and the kinds of the design with the world ages of their functions | a [`GenericDesign`](@ref), or `nothing` if it did not fit | `empty_plans!` |
+| `GENERIC_DESIGNS` (`src/linalg/plan.jl`) | `generic_kind`: what a shape-generic design is compiled for. For a compiled form of a shared design, `shared_form_key` | a [`GenericDesign`](@ref), or `nothing` if it did not fit | `empty_plans!` |
 | `CONV_DESIGNS` (`src/nn/plan.jl`) | the `ConvKernel`s, object lengths, columns of weights, number of buffers, world ages of the functions (`conv_kind`) | a `CompiledProgram`, or `nothing` for several convolutions that did not fit | `empty_plans!` |
 | on disk, `IRON/design` and `IRON/checkpointed-design` | content hashes of the three toolchain artifacts, the `aiecc` flags, the MLIR text | xclbin and instructions, with the checkpoint for the second | never; a changed design is a new entry |
 | on disk, `IRON/program-overflow` | as `IRON/design` | the core whose code does not fit its program memory, and by how many bytes | never |
 | on disk, `IRON/instructions` | content hash of `mlir_aie_jll`, the checkpoint, the text of the runtime sequence | instructions | never |
 
-All but the last three live for the session. `PLANS_LOCK` guards the schedules,
-plans and designs: it is held while one of them is looked up or stored, and
-while a schedule is worked out. It is not held while a plan or a design is
-made, which can take `aiecc` a whole build. [`once!`](@ref) gives every key
-that is being made a lock of its own, so tasks that ask for the same plan or
-design wait for the one that makes it, and it is built once, while launches
-that have their plans, and builds of other designs, go on. A launch takes no
-lock at all for a plan it already has. Of a build, only the kernel compiler
-runs for one task at a time (`generate_mlir` and `generate_sequence`, under
-`GENERATE_LOCK`); the programs are made, the on-disk cache is looked up and
-`aiecc` runs for each task at the same time. The world ages
-have a lock of their own, `FUSED_WORLDS_LOCK`: a statement looks up the one of
-its function when it is queued, in whatever task queues it. A
-[`SharedDesign`](@ref) has no lock and no cache of its own: it does not change
-after it is made, and its compiled forms are entries of `GENERIC_DESIGNS`.
+All but the last three live for the session. The launches of tile kernels have
+caches of their own (see [The `nputile` dialect and its lowering](@ref)).
+
+Locks: `PLANS_LOCK` guards the schedules, plans and designs. It is held while
+one of them is looked up or stored, and while a schedule is worked out, but
+not while a plan or a design is made, which can take `aiecc` a whole build.
+[`once!`](@ref) gives every key that is being made a lock of its own, so tasks
+that ask for the same plan or design wait for the one that makes it, while
+other launches and builds go on. A launch takes no lock at all for a plan it
+already has. Of a build, only the kernel compiler runs for one task at a time
+(`GENERATE_LOCK`); `aiecc` runs for each task at the same time.
 
 Three points follow from the keys.
 
@@ -244,27 +214,8 @@ with [`IRONInterpreter`](@ref) holds for the call (`code_world`), which Julia
 replaces when a method the call reaches is redefined, overlays in
 `IRONMethodTable` included. That world age is in the `kind` of a statement and
 in the keys of plans and designs, so the next call makes a new plan from the
-new code, and a definition that the function does not reach changes nothing:
-
-```julia-repl
-julia> activation(v) = max(v, zero(v));
-
-julia> activate!(h, W, x) = @fuse h .= BFloat16.(activation.(W * x));
-
-julia> key() = only(queued(activate!, h, W, x)).kind[2:3];
-
-julia> before = key();
-
-julia> unrelated(v) = v + 1;
-
-julia> key() == before
-true
-
-julia> activation(v) = max(v, zero(v)) + zero(v);
-
-julia> key()[1] == before[1], key()[2] == before[2]
-(true, false)
-```
+new code, and a definition that the function does not reach changes nothing
+(tested in "plans, tasks and redefinitions" of `test/linalg.jl`).
 
 `RECORDED` and `STRUCTURED` are simply emptied when the world age moves, since
 a new method anywhere may change what a call returns, and filling them again
@@ -279,7 +230,8 @@ disk: it closes the designs on the device and drops the session's plans.
 ## Debugging
 
 Each step can be run by hand on arrays without device buffers, as the
-overview does. In order:
+overview does. For tile kernels, use the `@device_code_*` macros that
+[From Julia to the NPU](@ref) shows. For `@fuse`, in order:
 
 | To see | Call |
 |---|---|
@@ -291,8 +243,6 @@ overview does. In order:
 | the launches and their stages | `IRON.schedule(statements)[3]` |
 | the stages as if they were one launch | `IRON.launch_stages(statements)` |
 | the layout | `IRON.generic_layout(stages)`, `IRON.launch_layout(stages)`, `IRON.conv_layout(stages)`; `nothing` means "not on this kind of design" or "not one launch" |
-| the program of a design | `IRON.generic_program(layout; cols, header, canonical = true)`, or `IRON.matmul_program` and `IRON.conv_program` with what `make_plan` passes them |
-| the code of a fused function in a core | `column_ir` and `brief` from [Core code](@ref) |
 | the structured code of one Julia function | `IRON.structured_call(Tuple{typeof(f), Vec{16, Float32}})[1]` |
 | the MLIR | `IRON.generate_mlir(program)`; with `canonicalize = false`, as the kernel compiler emitted it |
 | the host's transfers | `IRON.generate_sequence(program)` |
@@ -301,18 +251,12 @@ overview does. In order:
 Do not `show` a `Statement` or a `Launch`'s arrays at the REPL: they hold
 `NPUArray`s, which print their contents.
 
-Switches:
-
-- `IRON.SHAPE_GENERIC[] = false` gives every launch a design for its sizes. If
-  a wrong result goes away, the problem is in the headers or the runtime
-  sequence of the shape-generic design, not in the function. Schedules and
-  plans are keyed by the switch, so it takes effect at once.
-- `IRON.empty_plans!()` drops the plans and designs of the session, so the
-  next launch makes them again.
-- `JULIA_OBJCACHE=0` in the environment turns the on-disk cache off, so every
-  design is built by `aiecc` again. `JULIA_OBJCACHE_PATH` moves it. Both are
-  read by CompilerCaching.
-- `IRON_TEST_NPU=0` makes the test suite skip the tests that run on an NPU.
+Switches: `IRON.SHAPE_GENERIC[] = false` gives every launch a design for its
+sizes (schedules and plans are keyed by the switch, so it takes effect at
+once); `IRON.empty_plans!()` drops the plans and designs of the session;
+`JULIA_OBJCACHE=0` turns the on-disk cache off and `JULIA_OBJCACHE_PATH` moves
+it (both are read by CompilerCaching); `IRON_TEST_NPU=0` makes the test suite
+skip the tests that run on an NPU.
 
 Where an error comes from tells which step failed:
 
@@ -323,19 +267,16 @@ Where an error comes from tells which step failed:
 | `VerifierError`, at the flush | `RegionIR.verify` in `run_ir` | the IR of the run breaks a rule of the dialect: a bug in IRON |
 | `IRON: ...` about tiles, columns, memory or padding, at the flush | the layouts (`src/linalg/plan.jl`, `src/nn/plan.jl`) and the checks of `matmul_program` and `conv_program` | the launch has no design |
 | [`KernelError`](@ref), at the flush | the kernel compiler in `generate_mlir` | a fused function, or a template, is not code a core can run; the message has the source line |
-| ``IRON: `aiecc ...` failed``, with the end of its output and the path of the log | `run_tool` (`src/compiler/aiecc.jl`) | placement, routing or the compilation of a core failed |
-| `IRON: the cores need ... bytes of stack` | `matmul_plan`, `conv_design` | `aiecc` measured a stack larger than the tiles leave |
+| ```IRON: `aiecc ...` failed```, with the end of its output and the path of the log | `run_tool` (`src/compiler/aiecc.jl`) | placement, routing or the compilation of a core failed |
+| `IRON: the cores need ... bytes of stack` | `make_plan` (`src/linalg/plan.jl`), `conv_design` | `aiecc` measured a stack larger than the tiles leave |
 | an XRT error, at the flush | `run!` (`src/runtime.jl`) | the device rejected or timed out on the launch; with a design that built, look at the runtime sequence first |
 | `IRON: this ... has no defined contents` | `check_defined` (`src/array.jl`) | an earlier launch that was to store into the array failed |
 
 A core whose code does not fit its program memory is a
-[`ProgramOverflow`](@ref) from [`compile`](@ref). It is not an error for a
-shape-generic design: the launch gets a design for its sizes instead (see
-[Shape-generic designs and designs for the sizes](@ref)). Nor is it one for
-several convolutions, whose design is made for their sizes already: they are
-scheduled again as shorter launches, each core holding the code of fewer of
-them (`conv_design`). `ENV["JULIA_DEBUG"] = "IRON"` shows the message that says
-so in both cases, and what `aiecc` printed in builds that succeeded.
+[`ProgramOverflow`](@ref) from [`compile`](@ref). Where a launch has another
+design to fall back to, or can be split, it is not an error:
+`ENV["JULIA_DEBUG"] = "IRON"` shows the message that says so, and what `aiecc`
+printed in builds that succeeded.
 
 Errors raised while a flush runs appear where the queue is flushed: at the end
 of the `@fuse` expression, or earlier where the host first reads one of the
@@ -350,10 +291,9 @@ julia --project -t4 -e 'using Pkg; Pkg.test()'
 ```
 
 `test/runtests.jl` has the tests of the kernel compiler and includes the files
-below. Those of `test/npu.jl` and the second half of `test/tile.jl` run on an
-NPU and are left out on a machine without one; the others need no NPU, and
-most of them no toolchain: they build IR, layouts, programs and MLIR and
-compare them.
+below. Those of `test/npu.jl` and the last part of `test/tile.jl` ("tile kernels on
+the NPU") run on an NPU and are left out on a machine without one. The others need no NPU, and
+most of them no toolchain.
 
 | File | Covers |
 |---|---|
@@ -369,9 +309,7 @@ compare them.
 | `test/tile.jl` | tile kernels: what the analysis derives and rejects, the code of a core, the transfers of a launch; on an NPU, the library kernels against the host |
 | `test/npu.jl` | results on an NPU against the host, for every kind of design; its tests run only if the machine has an NPU |
 
-After a change to recording or to the IR, `test/fuse.jl` and the "fused
-functions" and "plans, tasks and redefinitions" sets of `test/linalg.jl` are
-the first to look at. After a change to a layout or a design, the layout and
-design sets of `test/linalg.jl`, `test/conv.jl` and `test/shapes.jl` compare
-the generated programs, and `test/npu.jl` is the only check that the cores
-compute the right numbers.
+After a change to recording or to the IR, look at `test/fuse.jl` and the
+"fused functions" and "plans, tasks and redefinitions" sets of
+`test/linalg.jl` first. `test/npu.jl` and the NPU part of `test/tile.jl` are
+the only checks that the cores compute the right numbers.

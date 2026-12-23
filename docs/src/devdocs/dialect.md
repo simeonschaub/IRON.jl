@@ -23,23 +23,6 @@ The dialect is used at two levels:
   of the operations of the functions, and after the passes `npu.stage` and
   `npu.launch`. It returns `nothing`.
 
-The examples use the setup of [From `@fuse` to a launch](@ref):
-
-```julia
-using IRON, NNlib
-using IRON: RegionIR, Arr
-using IRON.RegionIR: @k_str
-using BFloat16s: BFloat16
-using Microfloats: Float6_E2M3FN
-using NNlib: relu
-
-host(T, dims...) = NPUArray{T, length(dims)}(nothing, zeros(T, dims...))
-queued(f, args...) = task_local_storage(IRON.PENDING_KEY, IRON.Statement[]) do
-    f(args...)
-    copy(IRON.pending())
-end
-```
-
 ## Values and types
 
 A value is a whole array or a number.
@@ -54,9 +37,8 @@ A value is a whole array or a number.
   time: a `Vec{16,T}` (`lanes(T)`), for an element of an array of `T` and for
   a number of type `T` alike.
 
-The first argument of the root of every IR has the type `Nothing`. RegionIR
-keeps that place for the function itself in the code of a Julia function, and
-nothing uses it here.
+The first argument of the root of every IR has the type `Nothing`: RegionIR
+keeps that place for the function itself, and nothing uses it here.
 
 ## Kinds of a function
 
@@ -75,10 +57,9 @@ or moved, so `RegionIR.dce!` drops one that nothing uses.
 
 Input 1 is the product or the convolution, an `Arr` of the accumulation type
 (`Float32`, or `Int32` for `Int8` operands). Input `q + 1` is argument `q` of
-the function: an `Arr` for a vector along the rows or an array along the
-channels, or a number type for a number that the cores take at run time. The
-kind has no rules of its own. It occurs only in the IR of a function; in the
-IR of a run the product's value and `npu.argument`s take its place.
+the function: an `Arr`, or a number type for a number that the cores take at
+run time. It occurs only in the IR of a function. In the IR of a run the
+product's value and `npu.argument`s take its place.
 
 ### `npu.map`
 
@@ -94,12 +75,9 @@ operand, and `bcast` says how each operand is broadcast against the result:
 | `:scalar` | a number | the number in every lane |
 
 The body is a list of `julia.call` operations, RegionIR's kind for a call of a
-Julia function, each with the function as a literal first operand, and ends in
-a `core.yield` of one value. The map applies its body (RegionIR's `applied`
-regions): the yield goes back to the map, which makes its result of the
-yielded vectors itself. A conversion `T.(x)` is recorded as a call of
-`convert_elements(T, x)`. The calls are not inlined or checked further at this
-level; their code is taken when a core is compiled.
+Julia function, and ends in a `core.yield` of one value. A conversion `T.(x)`
+is recorded as a call of `convert_elements(T, x)`. The calls are not inlined or
+checked further at this level: their code is taken when a core is compiled.
 
 Rules (`check_map` and the type rules):
 
@@ -144,7 +122,8 @@ lanes at a time after everything else is computed 16 lanes at a time
 | `npu.stage` | `inputs...` | `producer::Symbol`, `fused` | the array its body stores |
 | `npu.launch` | | | the arrays its stages store that are read after it |
 
-`npu.matmul`, `npu.conv` and `npu.argument` are pure. `npu.store`,
+`npu.matmul`, `npu.conv`, `npu.argument` and `npu.conv_weights` are pure.
+`npu.store`,
 `npu.stage` and `npu.launch` have the default effects of a kind: they write
 memory, and are never removed or reordered.
 
@@ -160,6 +139,8 @@ The *producers*: every statement has one. Type rules:
   operands and one more size for every term.
 - `npu.conv`: both operands are `Arr{BFloat16,4}` and the result is
   `Arr{Float32,4}`.
+- `npu.conv_weights`: `w` is `Arr{BFloat16,4}` and the result is
+  `Arr{BFloat16,2}`.
 
 The `size` attribute holds what the types leave out. It is part of what
 identifies a launch.
@@ -178,11 +159,8 @@ and every later operation that reads the array uses that result. So "this
 product reads what an earlier one stored" is a use of a value, which is what
 `partition!` and the rule on arguments below look at. `value`, `dest` and the
 result have the same type: a conversion to the element type of the destination
-is a map of the function. Where the expression has another element type than
-the destination and no conversion is written, `copyto!`, `fused_matmul!` and
-`fused_conv!` record the one that the store stands for (`as_eltype`), so
-`h .= relu.(W * x .+ b)` into a `BFloat16` array is the same function as
-`h .= BFloat16.(relu.(W * x .+ b))`.
+is a map of the function, which `copyto!` adds where the user wrote none
+(`as_eltype`).
 
 ### `npu.stage`
 
@@ -218,6 +196,10 @@ Rules (`check_launch_body`):
   stores. The host gathers the arguments of all functions before the launch
   starts.
 
+A launch that tile kernels run holds `nputile.stage`s and `npu.conv_weights`
+instead (see [The `nputile` dialect and its lowering](@ref)). Its one rule is
+that no `npu.conv_weights` reads what a stage of the launch stores.
+
 ## How things are represented
 
 **Arrays.** Each distinct `NPUArray` of a run is one root argument, in the
@@ -233,50 +215,13 @@ decode them to that.
 **Numbers.** [`runtime_arguments`](@ref) decides by type. A number that the
 cores take at run time is a root argument after the arrays, an `npu.argument`,
 and a `:scalar` operand of a map. Any other number is a literal operand of the
-call that uses it, and a different value is different IR. The `0.5f0` and the
-`3` below show both:
-
-```julia-repl
-julia> W = QuantizedMatrix{Packed{Float6_E2M3FN}}(Float6_E2M3FN.(zeros(Float32, 512, 784)));
-
-julia> x, b, h = host(BFloat16, 784, 256), host(BFloat16, 512), host(BFloat16, 512, 256);
-
-julia> scaled!(h, W, x, b) = @fuse h .= BFloat16.(relu.(W * x .+ b) .* 0.5f0 .* 3);
-
-julia> ir, arrays, numbers = IRON.record_run(queued(scaled!, h, W, x, b));
-
-julia> numbers
-1-element Vector{Any}:
- 0.5f0
-
-julia> ir
-IR ^1(%1::Nothing, %2::Arr{Packed{Float6_E2M3FN}, 2}, %3::Arr{BFloat16, 2}, %4::Arr{BFloat16, 1}, %5::Arr{BFloat16, 2}, %6::Float32) {
-  %7 = npu.matmul %2, %3 {size = (512, 784, 256)} :: Arr{Float32, 2}
-  %8 = npu.argument %4 {index = 2} :: Arr{BFloat16, 1}
-  %9 = npu.argument %6 {index = 3} :: Float32
-  #4: %10 = npu.map %7, %8, %9 {bcast = (:elem, :row, :scalar)} :: Arr{BFloat16, 2} {
-    ^2(%11::Vec{16, Float32}, %12::Vec{16, BFloat16}, %13::Vec{16, Float32}):
-      %14 = julia.call +, %11, %12 :: Vec{16, Float32}
-      %15 = julia.call relu, %14 :: Vec{16, Float32}
-      %16 = julia.call *, %15, %13 :: Vec{16, Float32}
-      %17 = julia.call *, %16, 3 :: Vec{16, Float32}
-      %18 = julia.call IRON.convert_elements, BFloat16, %17 :: Vec{16, BFloat16}
-      core.yield %18
-  }
-  %19 = npu.store %10, %5 :: Arr{BFloat16, 2}
-  core.return nothing
-}
-```
+call that uses it, and a different value is different IR.
 
 **Narrowing.** A quantized layer has its bias as an `Int32` vector, its
 function on `Int32` vectors, and the `npu.narrow` last. The shift is a literal:
 
 ```julia-repl
-julia> Wq, xq, bq, hq = host(Int8, 64, 128), host(Int8, 128, 256), host(Int32, 64), host(Int8, 64, 256);
-
-julia> quantized!(h, W, x, b) = @fuse h .= shift_round_saturate.(Int8, relu.(W * x .+ b), 7);
-
-julia> only(queued(quantized!, hq, Wq, xq, bq)).fused.ir
+julia> only(queued(quantized!, hq, Wq, xq, bq)).fused.ir   # h .= shift_round_saturate.(Int8, relu.(W * x .+ b), 7)
 IR ^1(%1::Nothing) {
   %2 = npu.input {index = 1} :: Arr{Int32, 2}
   %3 = npu.input {index = 2} :: Arr{Int32, 1}
@@ -291,6 +236,9 @@ IR ^1(%1::Nothing) {
 }
 ```
 
+`queued` is the helper of [From `@fuse` to a launch](@ref), which also shows
+the IR of a whole run.
+
 ## The verifier
 
 `RegionIR.verify(ir)` checks an IR in three steps. First the schema of every
@@ -303,25 +251,8 @@ rules above (`type_problem`).
 
 `run_ir` verifies the IR of a run after the passes. The IR of a function is
 checked as it is recorded, by the recording code itself, which gives the
-errors that a user sees. A broken rule looks like this:
-
-```julia-repl
-julia> ir = RegionIR.IR(Any[Nothing, Arr{BFloat16, 2}, Arr{Int8, 2}]);
-
-julia> RegionIR.setlayer!(ir, IRON.NPUTypes());
-
-julia> builder = RegionIR.Builder(ir);
-
-julia> a, b = RegionIR.arguments(ir, RegionIR.ROOT)[2:3];
-
-julia> RegionIR.value!(builder, k"npu.matmul", a, b; type = Arr{Float32, 2}, attributes = (; size = (8, 8, 8)));
-
-julia> RegionIR.return!(builder, RegionIR.Literal(nothing));
-
-julia> [issue.message for issue in RegionIR.verify(ir; throw = false)]
-1-element Vector{String}:
- "the matrices of a product are multiplied as one element type; got BFloat16 and Int8"
-```
+errors that a user sees. The tests build broken IR by hand and verify it with
+`RegionIR.verify(ir; throw = false)` ("the npu dialect" in `test/fuse.jl`).
 
 ## What IRON uses of RegionIR
 
