@@ -1031,8 +1031,9 @@ const ROUND_TIME = 2.5e-6
 # For `Int8` (see `int8_time`), as 131 forms of 16 stages took on NPU2 (Strix):
 # the bytes a column of the array is sent in a second, the seconds that the
 # host takes for each part of a transfer of a column (a buffer descriptor) and
-# for each transfer, and those of a launch, those that a column takes from one
-# band of the weights to the next, and those that a core takes for
+# for each transfer, and those of a launch, those that a column takes longer for
+# each band of the weights after the first, as the shim tile reads a column of
+# the weights in runs of the rows of a band, and those that a core takes for
 # each product of tiles besides its sums, to load and store them, and for each
 # byte of its factors that it puts in blocks.
 const COLUMN_BYTE_RATE = 4.5e9
@@ -1109,9 +1110,10 @@ result ([`fused_columns_parts!`](@ref)), one for every 4 parts of the
 weights, the parts that a tile of rows of weights that ends with them is one
 more of. Those take longer than the bytes, which is why a form that has few
 of them is chosen, as one over bands with groups of columns
-([`fused_bands_groups!`](@ref)). Over bands every round after the first takes `INT8_ROUND_TIME`
-besides, so of two forms that move as much the one of taller tiles is chosen.
-A core takes `INT8_PRODUCT_TIME` for every
+([`fused_bands_groups!`](@ref)). Over bands every round after the first takes
+`INT8_ROUND_TIME` besides: the more bands, the shorter are the runs of bytes
+that the weights are read from host memory in, and the longer that takes. So of
+two forms that move as much the one of taller tiles is chosen. A core takes `INT8_PRODUCT_TIME` for every
 product of tiles, one for each part of the weights and tile of rows or group
 of columns, and `INT8_BLOCK_BYTE_TIME` for each byte of the factors of it, and
 with tiles of fewer than `INT8_SUM_ROWS` or `INT8_TILE_ROWS` rows it adds as
