@@ -25,6 +25,9 @@ end
 
 _bo_map(bo::Bo) = XRT.XRTWrap.map(bo)
 
+# End the buffer object, as its finalizer does: it cannot be used after that.
+const _bo_destroy! = XRT.XRTWrap.CxxWrap.CxxWrapCore.delete
+
 _bo_sync_to_device(bo::Bo) = (XRT.XRTWrap.sync!(bo, _TO_DEVICE); nothing)
 _bo_sync_to_device(::Nothing) = nothing
 _bo_sync_from_device(bo::Bo) = (XRT.XRTWrap.sync!(bo, _FROM_DEVICE); nothing)
@@ -105,6 +108,72 @@ end
 
 # --- NPUArray allocation (used by array.jl) ----------------------------------
 
+# The NPU reads host memory a page at a time, and a transfer in short runs of bytes,
+# such as the rows of a tile of a tall matrix, takes much longer over pages of 4 KiB,
+# where every run may be in another page, than over large ones. The memory that XRT
+# allocates is in small pages. So the buffer of an array of `LARGE_PAGE` bytes or
+# more is of memory that is mapped here, for which the system is asked for large
+# pages. It may not give them, and the array is then in small ones. A smaller array
+# has no whole large page to be in, and measured on NPU2 (Strix), it gains nothing
+# from one.
+
+# The bytes of a large page, which starts at a multiple of them, and of a small one.
+const LARGE_PAGE = 2^21
+const SMALL_PAGE = 4096
+
+# Of `mmap` and `madvise` on Linux.
+const PROT_READ_WRITE = Cint(0x03)
+const MAP_PRIVATE_ANONYMOUS = Cint(0x22)
+const MADV_HUGEPAGE = Cint(14)
+
+unmap(p::Ptr{Cvoid}, nbytes::Integer) = (@ccall munmap(p::Ptr{Cvoid}, nbytes::Csize_t)::Cint; nothing)
+
+# Map `nbytes`, a multiple of `SMALL_PAGE`, from a multiple of `LARGE_PAGE` on, with
+# the advice to have them in large pages. Those lie within the mapping, so that its
+# last bytes are in small pages and no more memory is used than asked for. `nothing`
+# if the system does not do it.
+function map_large_pages(nbytes::Int)
+    mapped = nbytes + LARGE_PAGE
+    p = @ccall mmap(C_NULL::Ptr{Cvoid}, mapped::Csize_t, PROT_READ_WRITE::Cint, MAP_PRIVATE_ANONYMOUS::Cint, (-1)::Cint, 0::Clong)::Ptr{Cvoid}
+    p == Ptr{Cvoid}(-1) && return nothing
+    # What is mapped before and after is given back.
+    before = Int(mod(-UInt(p), LARGE_PAGE))
+    before == 0 || unmap(p, before)
+    start = p + before
+    unmap(start + nbytes, LARGE_PAGE - before)
+    if (@ccall madvise(start::Ptr{Cvoid}, nbytes::Csize_t, MADV_HUGEPAGE::Cint)::Cint) != 0
+        unmap(start, nbytes)
+        return nothing
+    end
+    return start
+end
+
+# A buffer object of `nbytes` in large pages, and where they are, or `nothing` if
+# there cannot be one: the driver may also limit how much memory of a process it
+# takes. The memory is unmapped when the buffer object ends, which is after every
+# run that uses it (see `Work`), and never for what a lost run may still use.
+function large_buffer(dev, nbytes::Int)
+    whole = cld(nbytes, SMALL_PAGE) * SMALL_PAGE
+    p = map_large_pages(whole)
+    p === nothing && return nothing
+    bo = try
+        Bo(dev, p, Csize_t(nbytes), XRT.XRTWrap.BOFlags.HOST_ONLY, 0)
+    catch err
+        unmap(p, whole)
+        err isa InterruptException && rethrow()
+        @debug "IRON: no buffer in large pages" nbytes err
+        return nothing
+    end
+    # Of the finalizers of an object the last one added runs first, so this one comes
+    # before the one that destroys the buffer object, and does that itself: the
+    # driver has the memory until then. What is destroyed is not destroyed again.
+    finalizer(bo) do b
+        _bo_destroy!(b)
+        unmap(p, whole)
+    end
+    return bo, p
+end
+
 # Allocate an NPU-resident, host-mapped buffer of shape `dims`, its contents left
 # uninitialized. Data buffers are host-only in bank 0, the default the Python
 # XRTTensor uses; the caller fills and syncs it. The mapping is wrapped as a
@@ -112,8 +181,10 @@ end
 # buffer object is owned by the NPUArray and freed with it by the GC.
 function _npu_empty(::Type{T}, dims::Dims{N}) where {T, N}
     dev = _device!()
-    bo = _bo_alloc(dev, prod(dims) * sizeof(T), 0, false)
-    data = unsafe_wrap(Array, Ptr{T}(_bo_map(bo)), dims; own = false)
+    nbytes = prod(dims) * sizeof(T)
+    large = nbytes >= LARGE_PAGE ? large_buffer(dev, nbytes) : nothing
+    bo, p = large === nothing ? (b = _bo_alloc(dev, nbytes, 0, false); (b, _bo_map(b))) : large
+    data = unsafe_wrap(Array, Ptr{T}(p), dims; own = false)
     return NPUArray{T, N}(bo, data)
 end
 

@@ -311,11 +311,14 @@ function complete!(w::Work)
     wrong = w.host === nothing ? wait_run!(w) : finish_host!(w)
     ended = time_ns()
     disable_sigint() do
-        @lock STATE_LOCK record_end!(w, wrong, ended)
-        w.lost && return nothing
+        # The run is released first, as it refers to the buffers: once its end is
+        # recorded, they may be freed.
         run = w.run
-        w.run = nothing
-        run === nothing || run_release!(run)
+        if !w.lost && run !== nothing
+            w.run = nothing
+            run_release!(run)
+        end
+        @lock STATE_LOCK record_end!(w, wrong, ended)
     end
     return nothing
 end

@@ -15,6 +15,17 @@ using Test
 include("npu_present.jl")
 include("stream_designs.jl")
 
+# Whether the address `p` is in memory of this process.
+is_mapped(p) = any(eachline("/proc/self/maps")) do line
+    first, last = parse.(UInt, split(line[1:(findfirst(' ', line) - 1)], '-'); base = 16)
+    first <= UInt(p) < last
+end
+# Whether the system gives large pages to those that ask.
+function large_pages_given()
+    file = "/sys/kernel/mm/transparent_hugepage/enabled"
+    return isfile(file) && !occursin("[never]", read(file, String))
+end
+
 # --- a device on the host ---------------------------------------------------------
 # It keeps the order of runs on one context and none across contexts, as the NPU
 # does. Nothing depends on how long anything takes: a slow run ends when it is
@@ -456,6 +467,22 @@ end
         @test IRON.rotate!(a).data !== data && fill!(a, 1) === a
     end
 
+    @testset "memory in large pages" begin
+        for nbytes in (IRON.LARGE_PAGE, IRON.LARGE_PAGE + IRON.SMALL_PAGE, 3 * IRON.LARGE_PAGE - IRON.SMALL_PAGE)
+            p = IRON.map_large_pages(nbytes)
+            # A system without large pages gives none.
+            p === nothing && continue
+            @test UInt(p) % IRON.LARGE_PAGE == 0
+            @test is_mapped(p) && is_mapped(p + nbytes - 1)
+            bytes = unsafe_wrap(Array, Ptr{UInt8}(p), nbytes)
+            @test all(iszero, bytes) && all(==(0x01), fill!(bytes, 0x01))
+            IRON.unmap(p, nbytes)
+            @test !is_mapped(p) && !is_mapped(p + nbytes - 1)
+        end
+        # More than there are addresses for.
+        @test IRON.map_large_pages(2^50) === nothing
+    end
+
     @testset "run counts" begin
         a, first_design, second_design = fake_array(x0), FakeContext(), FakeContext()
         local value, elapsed
@@ -570,6 +597,56 @@ if npu_present()
             @test Array(kept) == steps.(x0) .+ 1
             IRON.synchronize()
             @test isempty(IRON.UNFINISHED)
+        end
+
+        @testset "arrays in large pages" begin
+            rows = IRON.LARGE_PAGE ÷ sizeof(Int32)
+            # The first elements of `a`, on its buffer, for a design of that many.
+            part(a) = NPUArray{Int32, 1}(a.bo, unsafe_wrap(Array, pointer(a.data), length(x0)), IRON.buffer_state(a))
+            in_large_pages(a) = UInt(pointer(a.data)) % IRON.LARGE_PAGE == 0 && IRON.buffer(a) isa IRON.Bo && is_mapped(pointer(a.data))
+            values = rand(Xoshiro(2), Int32, rows, 3)
+            x = NPUArray(values)
+            @test Array(x) == values
+            # The system gives large pages only where it can, so this is of the memory
+            # it was asked for.
+            @test in_large_pages(x) skip = !large_pages_given()
+            copyto!(x, repeat(x0, rows ÷ length(x0), 3))
+            y = NPUArray(zeros(Int32, rows))
+            IRON.run!(one, part(x), part(y); async = true)
+            @test Array(y)[1:length(x0)] == x0 .+ 1 && all(iszero, Array(y)[(length(x0) + 1):end])
+
+            # Dropped with runs under way: its buffer is there until they have ended.
+            # Something else may be at its address after that, so `ended` tells.
+            function drop!()
+                local big, ended = NPUArray(repeat(x0, rows ÷ length(x0))), Ref(false)
+                finalizer(_ -> (ended[] = true), big.bo)
+                foreach(_ -> IRON.run!(long, a, b; async = true), 1:8)
+                IRON.run!(long, part(big), c; async = true)
+                return ended, last(IRON.stream().pending)
+            end
+            copyto!(a, x0)
+            ended, run = drop!()
+            GC.gc(true)
+            @test !ended[]
+            @test Array(c) == steps.(x0)
+            @test IRON.isdone(run)
+            foreach(_ -> GC.gc(true), 1:2)
+            @test ended[]
+            # What a lost run may still use stays.
+            ended, run = drop!()
+            bos = copy(run.bos)
+            IRON.synchronize()
+            append!(run.bos, bos)
+            empty!(bos)
+            push!(IRON.LOST, run)
+            foreach(_ -> GC.gc(true), 1:2)
+            @test !ended[]
+            empty!(IRON.LOST)
+            # The memory goes with the buffer object, which is ended once.
+            big = NPUArray(zeros(Int32, rows))
+            p = UInt(pointer(big.data))
+            finalize(big.bo)
+            @test !is_mapped(p) skip = !large_pages_given()
         end
 
         @testset "designs closed with runs under way" begin
