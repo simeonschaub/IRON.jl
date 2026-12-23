@@ -34,13 +34,10 @@ function descriptor(storage::Array{T, N}, dims::NTuple{N, Int}) where {T, N}
 end
 
 """
-    jit_kernel(f, argtypes) -> Ptr
+    jit_kernel(f, argtypes) -> (engine, fptr)
 
-Compile kernel `f` for the host and return a pointer to its C interface. The
-returned function takes one `MemRefDescriptor` pointer per argument.
-
-The engine is kept alive by the returned closure's captured reference; dropping it
-would free the code out from under the pointer.
+Compile `f` for the host. The C wrapper takes one `MemRefDescriptor` pointer
+per argument. Keep `engine` alive while calling `fptr`.
 """
 function jit_kernel(@nospecialize(f), @nospecialize(argtypes))
     API.mlirRegisterAllPasses()
@@ -67,15 +64,15 @@ function jit_kernel(@nospecialize(f), @nospecialize(argtypes))
     mod = IR.Module(loc)
     push!(IR.body(mod), fn)
 
-    # The pipeline is added to the top-level manager unnested. Wrapping it in
-    # `builtin.module(...)` would build a manager anchored at *contained* modules,
-    # of which there are none, and every pass would silently not run.
+    # Run the passes on the top-level module. A nested `builtin.module`
+    # pipeline would only visit submodules. Convert branches after their
+    # producers so `index` arguments from `scf.if` already have LLVM types.
     pm = IR.PassManager(; context = ctx)
     IR.add_pipeline!(
         IR.OpPassManager(pm),
-        "convert-scf-to-cf,convert-cf-to-llvm,convert-vector-to-llvm," *
+        "convert-scf-to-cf,convert-vector-to-llvm," *
             "convert-arith-to-llvm,finalize-memref-to-llvm,convert-func-to-llvm," *
-            "reconcile-unrealized-casts",
+            "convert-cf-to-llvm,reconcile-unrealized-casts",
     )
     IR.run!(pm, mod)
 

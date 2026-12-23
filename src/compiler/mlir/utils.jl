@@ -30,13 +30,15 @@ end
 
 Run `canonicalize` and `cse` over `mod`.
 
-Structurizing Julia's IR leaves a loop carrying values it never changes -- the
-enclosing loops' induction variables, threaded through as if they were
-accumulators. Canonicalization drops them, which brings the core body down to the
-one carried value the kernel actually has and folds the constant loop bounds. The
-`aie` ops pass through untouched: they are unregistered here, so they carry no
-patterns, and an unregistered op is assumed to have side effects and is not
-removed.
+This tidies the module text that [`generate_mlir`](@ref) returns: it folds
+constant arithmetic, such as the 1-based subscript adjustments of literal indices
+and the bounds of loops over constant ranges, into constants, turns branches that
+only select between two values into `arith.select`, and merges repeated
+subscripts and constants. The cores' code does not depend on it: `aiecc`
+simplifies the module again, and compiles the same core programs from it either
+way. The `aie` ops pass through untouched: they are unregistered here, so they
+carry no patterns, and an unregistered op is assumed to have side effects and is
+not removed.
 """
 function canonicalize!(mod::IR.Module, ctx::IR.Context)
     pm = IR.PassManager(; context = ctx)

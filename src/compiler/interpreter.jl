@@ -6,7 +6,8 @@
 # renormalizing, table lookups -- because a CPU has no such type, and none of that
 # is something a core should run. An overlay method table replaces just the scalar
 # conversions with an intrinsic whose lowering reports that a microfloat converts
-# only as a vector, and leaves everything else alone.
+# only as a vector. It also simplifies the last-element calculation of integer
+# step ranges, and leaves everything else alone.
 #
 # Nothing is needed for the standard formats: Julia lowers `Float16`, `Float32`,
 # `Float64` and `BFloat16` arithmetic to intrinsics already, since LLVM has all
@@ -70,4 +71,19 @@ struct IRONCacheToken end
 @static if !isdefined(CC, :InferenceCache)
     CC.lock_mi_inference(::IRONInterpreter, ::Core.MethodInstance) = nothing
     CC.unlock_mi_inference(::IRONInterpreter, ::Core.MethodInstance) = nothing
+end
+
+# If `stop - start` overflows, Base calls a helper that kernels cannot lower.
+# Both magnitudes fit in the corresponding unsigned type, even for a step of
+# `typemin(T)`. Interpret their bits as unsigned when taking the remainder.
+Base.Experimental.@overlay IRONMethodTable function Base.steprange_last(
+        start::T, step::T, stop::T
+    ) where {T <: Base.BitInteger}
+    z = zero(step)
+    step == z && throw(ArgumentError("step cannot be zero"))
+    stop == start && return stop
+    (step > z) != (stop > start) && return Base.steprange_last_empty(start, step, stop)
+    absdiff, absstep = stop > start ? (stop - start, step) : (start - stop, -step)
+    remain = Core.Intrinsics.urem_int(absdiff, absstep)
+    return stop > start ? stop - remain : stop + remain
 end

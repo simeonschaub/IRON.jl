@@ -196,6 +196,7 @@ decoded_bits(format, c::UInt8) =
     reinterpret(UInt16, IRON.bf16_bits(format, Int16(reinterpret(Int8, c))))
 
 # Too few subscripts for the tile's rank.
+const BAD_RANK_LINE = @__LINE__() + 3
 function bad_rank(a::Tile{Float32, Tuple{4, 4}}, b::Tile{Float32, Tuple{4, 4}})
     for i in 1:4
         b[i, i] = a[i]
@@ -214,14 +215,139 @@ end
 
 returns_value(a::Buf) = 1
 
+# The checked conversion can throw, which prevents loop promotion. Diagnose
+# the unsupported loop before trying to lower its undefined initial value.
+const CHECKED_COUNTER_LINE = @__LINE__() + 4     # the loop's body
+function checked_counter!(a::Buf, b::Buf)
+    n = Int(a[1])
+    for i in 0:(n - 1)
+        b[i + 1] = Int32(i)
+    end
+    return nothing
+end
+
+# Reading y on the false branch would throw. Testing `@isdefined(y)` is safe.
+const MAYBE_UNDEFINED_LINE = @__LINE__() + 5
+function maybe_undefined(a::Buf, b::Buf)
+    if a[1] > Int32(0)
+        y = Int32(7)
+    end
+    b[1] = y
+    return nothing
+end
+
+# Here the variable holds no data, so only the `UndefVarError` check is left.
+const UNDEF_CHECK_LINE = @__LINE__() + 5
+function maybe_undefined_nothing(a::Buf, b::Buf)
+    if a[1] > Int32(0)
+        y = nothing
+    end
+    y === nothing && (b[1] = Int32(7))
+    return nothing
+end
+
+function is_defined(a::Buf, b::Buf)
+    if a[1] > Int32(0)
+        y = Int32(7)
+    end
+    b[1] = Int32(@isdefined(y))
+    return nothing
+end
+
+# The callee comes from the tile and is unknown at compile time.
+struct Store end
+@noinline (x::Int32)(::Store, b::Buf) = (b[1] = x; nothing)
+const UNKNOWN_FUNCTION_LINE = @__LINE__() + 1
+calls_unknown_function(a::Buf, b::Buf) = (a[1](Store(), b); nothing)
+
+function counts_down(a::Buf, b::Buf)
+    for i in 10:-1:1
+        b[i] = a[i]
+    end
+    return nothing
+end
+
+# A step that may be zero, which the range checks.
+function steps_at_run_time(a::Buf, b::Buf)
+    for i in 1:(a[1] % Int):1024
+        b[i] = a[i]
+    end
+    return nothing
+end
+
+function while_and(a::Buf, b::Buf)
+    i = 1
+    while i <= 1024 && a[i] > Int32(0)
+        b[i] = a[i]
+        i += 1
+    end
+    return nothing
+end
+
+# A generated kernel, and a generated helper that is not inlined, each with a loop.
+@generated function generated_add!(a::Tile{T, Tuple{N}}, b::Tile{T, Tuple{N}}) where {T, N}
+    return quote
+        for i in 1:$N
+            b[i] = a[i] + $(one(T))
+        end
+        return nothing
+    end
+end
+@generated function generated_double!(b::Tile{T, Tuple{N}}, ::Val{K}) where {T, N, K}
+    return quote
+        $(Expr(:meta, :noinline))
+        for i in 1:$K
+            b[i] += b[i]
+        end
+        return nothing
+    end
+end
+function calls_generated(a::Buf, b::Buf)
+    generated_add!(a, b)
+    generated_double!(b, Val(512))
+    return nothing
+end
+
+# `~` of an integer and `!` of a `Bool`, both `Base.not_int`.
+function inverts(a::Buf, b::Buf)
+    for i in 1:1024
+        b[i] = ~a[i] + Int32(!(a[i] > Int32(0)))
+    end
+    return nothing
+end
+
+# The caller keeps the tile alive, so `GC.@preserve` needs no device code.
+function preserves(a::Buf, b::Buf)
+    GC.@preserve a begin
+        b[1] = a[1]
+    end
+    return nothing
+end
+
 # A call with no entry in the lowering table, to check the error rather than a
 # silently wrong kernel.
 @noinline unknown_op(x::Int32) = Base.inferencebarrier(x)::Int32
 
+const UNKNOWN_OP_LINE = @__LINE__() + 3
 function calls_unknown(a::Buf, b::Buf)
     for i in 1:1024
         b[i] = unknown_op(a[i])
     end
+    return nothing
+end
+
+# Report the call site in the kernel even when the failing operation was inlined.
+@inline apply_unknown_op(x) = unknown_op(x)
+const INLINED_UNKNOWN_OP_LINE = @__LINE__() + 1
+calls_unknown_inlined(a::Buf, b::Buf) = (b[1] = apply_unknown_op(a[1]); nothing)
+
+# A return from inside an `if`, which `scf.if` cannot express.
+const EARLY_RETURN_LINE = @__LINE__() + 3
+function returns_early(a::Buf, b::Buf)
+    if a[1] > Int32(0)
+        return nothing
+    end
+    b[1] = Int32(1)
     return nothing
 end
 
@@ -251,6 +377,7 @@ function breaks_early(a::Buf, b::Buf)
     return nothing
 end
 
+# The exit test is computed in the loop.
 function copies_until_zero(a::Buf, b::Buf)
     i = 1
     while a[i] != Int32(0)
@@ -558,15 +685,35 @@ end
 
     @testset "unsupported kernels are rejected" begin
         @test_throws "must return nothing" lower(returns_value, Tuple{Buf})
-        @test_throws "no lowering registered" lower(calls_unknown, Tuple{Buf, Buf})
+        here = @__FILE__
+        @test_throws ["no lowering registered for unknown_op", "at $here:$UNKNOWN_OP_LINE"] lower(
+            calls_unknown, Tuple{Buf, Buf}
+        )
+        @test_throws ["no lowering registered for unknown_op", "at $here:$INLINED_UNKNOWN_OP_LINE"] lower(
+            calls_unknown_inlined, Tuple{Buf, Buf}
+        )
+        @test_throws "not known when compiling at $here:$UNKNOWN_FUNCTION_LINE" lower(
+            calls_unknown_function, Tuple{Buf, Buf}
+        )
+        @test_throws ["no lowering for core.return", "at $here:$EARLY_RETURN_LINE"] lower(
+            returns_early, Tuple{Buf, Buf}
+        )
+        @test_throws ["no lowering for core.loop", "at $here:$CHECKED_COUNTER_LINE"] lower(
+            checked_counter!, Tuple{Buf, Buf}
+        )
         @test_throws "cannot construct a var\"#copies_through_closure" lower(
             copies_through_closure, Tuple{Buf, Buf}
         )
         @test_throws "cannot compile a call of a Tile{Int32, Tuple{1024}}" lower(
             calls_tile, Tuple{Buf, Buf}
         )
-        @test_throws "a loop that can exit early" lower(breaks_early, Tuple{Buf, Buf})
-        @test_throws "exit test is computed in the loop" lower(copies_until_zero, Tuple{Buf, Buf})
+        @test_throws ["no lowering for core.loop", "through a `break`"] lower(breaks_early, Tuple{Buf, Buf})
+        @test_throws ["no lowering for core.loop", "count up by a step that is a constant"] lower(counts_down, Tuple{Buf, Buf})
+        @test_throws ["no lowering for core.loop", "a step known only at run time"] lower(steps_at_run_time, Tuple{Buf, Buf})
+        @test_throws ["no lowering for core.loop", "`&&` in the condition of a `while`"] lower(while_and, Tuple{Buf, Buf})
+        @test_throws ["no lowering for core.loop", "`i % Int32` for `Int32(i)`"] lower(checked_counter!, Tuple{Buf, Buf})
+        # A `while` loop is supported.
+        @test occursin("scf.while", lower(copies_until_zero, Tuple{Buf, Buf}))
     end
 
     @testset "unsupported designs are rejected" begin
@@ -696,7 +843,7 @@ end
         # carries more than one result.
         @test occursin(r"memref\.store %[\w#]+, %\w+\[%\w+, %\w+\] : memref<2x4xf32>", ir)
 
-        @test_throws "takes 2 subscripts, got 1" lower(
+        @test_throws "takes 2 subscripts, got 1 at $(@__FILE__):$BAD_RANK_LINE" lower(
             bad_rank, Tuple{Tile{Float32, Tuple{4, 4}}, Tile{Float32, Tuple{4, 4}}}
         )
     end
@@ -1285,6 +1432,19 @@ end
         run_kernel(matmul!, Tuple{A, B, C}, x, y, z)
         @test z == x * y
 
+        a = Int32.(1:1024)
+        b = zeros(Int32, 1024)
+        run_kernel(preserves, Tuple{Buf, Buf}, a, b)
+        @test b[1] == 1
+
+        a = Int32.(1:1024)
+        run_kernel(calls_generated, Tuple{Buf, Buf}, a, b)
+        @test b == [2a[1:512] .+ 2; a[513:end] .+ 1]
+
+        a = Int32.(-512:511)
+        run_kernel(inverts, Tuple{Buf, Buf}, a, b)
+        @test b == (~).(a) .+ Int32.(a .<= 0)
+
         # bf16 operands into an f32 accumulator: the mixed precision the hardware
         # multiplies. Every value is a small integer, exact in bf16 and in f32.
         Abf = Tile{BFloat16, Tuple{4, 4}}
@@ -1464,6 +1624,22 @@ end
         # lowering `vector<16xf8E4M3FN>` to LLVM asks x86's DataLayout for the
         # alignment of an FP8 vector, which it has no answer for, and MLIR 18
         # crashes rather than reporting it. The scalar FP8 kernels below do run.
+    end
+
+    include("loops.jl")
+
+    @testset "undefined variables" begin
+        @test_throws ["may be read before it is assigned", "at $(@__FILE__):$MAYBE_UNDEFINED_LINE"] lower(
+            maybe_undefined, Tuple{Buf, Buf}
+        )
+        @test_throws ["may be read before it is assigned", "at $(@__FILE__):$UNDEF_CHECK_LINE"] lower(
+            maybe_undefined_nothing, Tuple{Buf, Buf}
+        )
+        for x in (-1, 0, 1)
+            b = zeros(Int32, 1024)
+            run_kernel(is_defined, Tuple{Buf, Buf}, Int32[x; 2:1024], b)
+            @test b[1] == (x > 0)
+        end
     end
 
     @testset "generated module round-trips" begin

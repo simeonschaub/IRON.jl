@@ -24,6 +24,25 @@ function narrows_one!(a::Tile{Int32, Tuple{64}}, b::Tile{Int32, Tuple{64}}, o::T
     return nothing
 end
 
+# A range of run-time bounds, one with a step, and a `while` loop.
+function sums_of_ranges!(a, b, o)
+    m, n = Int(a[1]), Int(a[2])
+    s = t = Int32(0)
+    for i in m:n
+        s += b[i]
+    end
+    for i in m:3:n
+        t += b[i]
+    end
+    k, x = Int32(0), a[3]
+    while x < Int32(1000)
+        x = Int32(3) * x + Int32(1)
+        k += Int32(1)
+    end
+    o[1], o[2], o[3] = s, t, k
+    return nothing
+end
+
 # 2 where `a < b`, 1 where `a == b` and 0 elsewhere.
 function orders!(a::Tile{BFloat16, Tuple{N}}, b::Tile{BFloat16, Tuple{N}}, o::Tile{BFloat16, Tuple{N}}) where {N}
     V = Vec{N, BFloat16}
@@ -60,6 +79,16 @@ if npu_present()
                 a, b = repeat(x, N ÷ 16), repeat(y, N ÷ 16)
                 c = run_on_npu(orders!, a, b, Tile{BFloat16, Tuple{N}})
                 @test c == BFloat16.(2 .* (a .< b) .+ (a .== b))
+            end
+        end
+
+        @testset "loops with bounds of the data" begin
+            b = collect(Int32, 1:16) .^ 2
+            for (m, n, x) in ((2, 16, 27), (5, 5, 1), (9, 3, 6))
+                got = run_on_npu(sums_of_ranges!, Int32[m; n; x; 4:16], b, Tile{Int32, Tuple{16}})
+                want = zeros(Int32, 16)
+                sums_of_ranges!(Int32[m; n; x; 4:16], b, want)
+                @test got[1:3] == want[1:3]
             end
         end
 
