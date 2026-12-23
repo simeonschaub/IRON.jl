@@ -419,38 +419,31 @@ limit.
     return exp2_scaled(none, min(max(x, EXP2_RANGE[1]), EXP2_RANGE[2]))
 end
 
-# The largest magnitude that `tanh` and `logistic` take an exponential of.
-const SATURATED = 40.0f0
+# The largest magnitude that `logistic` takes an exponential of: `exp` has no
+# result for a larger one. The reciprocal of an exponential beyond
+# `LOGISTIC_ACCURATE` is less accurate in relative terms.
+const LOGISTIC_LIMIT = 87.0f0
+const LOGISTIC_ACCURATE = 70.0f0
 
-# Measured bounds on the absolute error of `tanh` and `logistic` of `Float32`
-# lanes.
-const TANH_ERROR = 1.0e-5
+# Measured bounds on the error of `logistic` of `Float32` lanes: the absolute
+# one, and the relative one down to `-LOGISTIC_ACCURATE`.
 const LOGISTIC_ERROR = 5.0e-6
-
-"""
-    tanh(x::Vec{N,Float32})
-
-The hyperbolic tangent of each lane, as `1 - 2 / (exp(2x) + 1)`: within
-$(TANH_ERROR) of its value, which for a small `x` is less accurate in relative
-terms. A NaN gives an unspecified number.
-"""
-@inline function Base.tanh(x::Vec{N, Float32}) where {N}
-    x = min(max(x, -SATURATED / 2), SATURATED / 2)
-    half = inv(exp(x + x) + 1.0f0)
-    return 1.0f0 - (half + half)
-end
+const LOGISTIC_SMALL_ERROR = 1.5e-5
 
 """
     logistic(x)
 
 `1 / (1 + exp(-x))`, the logistic function, which NNlib calls `sigmoid`. For the
-`Float32` lanes of a [`Vec`](@ref) it is within $(LOGISTIC_ERROR) of its value; a NaN
+`Float32` lanes of a [`Vec`](@ref) it is within $(LOGISTIC_ERROR) of its value, and
+within a relative $(LOGISTIC_SMALL_ERROR) of it where it is small, down to `x = -$(LOGISTIC_ACCURATE)`,
+and within 6% down to `x = -$(LOGISTIC_LIMIT)`; a smaller `x` is taken as that. A NaN
 gives an unspecified number.
 """
 logistic(x::Real) = inv(one(x) + exp(-x))
 @inline function logistic(x::Vec{N, Float32}) where {N}
-    x = min(max(x, -SATURATED), SATURATED)
-    return inv(exp(-x) + 1.0f0)
+    # Limited here, a NaN too, so `exp` need not limit it again.
+    x = min(max(x, -LOGISTIC_LIMIT), LOGISTIC_LIMIT)
+    return inv(limited_exp(-x) + 1.0f0)
 end
 
 # --- BFloat16 lanes, computed as Float32 ----------------------------------------------------

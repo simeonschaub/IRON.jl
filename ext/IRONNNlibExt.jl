@@ -104,10 +104,13 @@ NNlib.relu(x::Vec) = max(x, zero(x))
 
 # NNlib's `sigmoid` takes the exponential of a magnitude it selects with a
 # comparison, and its `tanh_fast` is a rational function with a division of
-# lanes. Both are functions that a `Vec` has.
+# lanes. Of a `Vec` the first is `IRON.logistic`. The second is the hyperbolic
+# tangent that is accurate in absolute terms only, which is faster than `tanh`
+# of a `Vec`, as the name asks: NNlib's `gelu_tanh`, `lisht` and `tanhshrink` are
+# made of it.
 NNlib.sigmoid(x::Vec) = IRON.logistic(x)
 NNlib.sigmoid_fast(x::Vec) = IRON.logistic(x)
-NNlib.tanh_fast(x::Vec) = tanh(x)
+NNlib.tanh_fast(x::Vec) = IRON.fast_tanh(x)
 NNlib.relu6(x::Vec) = min(max(x, zero(x)), typeof(x)(6))
 
 # NNlib's `softplus` branches on the sign of a number. Of lanes it is the same

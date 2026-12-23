@@ -212,12 +212,16 @@ if npu_present()
             @test isapprox(got[2], Float32.(inv.(sqrt.(Float64.(x) .+ 1))); rtol = IRON.INVERSE_SQRT_ERROR)
             @test all(isnan, only(on_core(((x, y) -> sqrt(x),), 16, -small .- 9, small)))
             fs = ((x, y) -> exp2(x), (x, y) -> tanh(x), (x, y) -> IRON.logistic(x))
-            x = [small; -60.0f0; 60.0f0; 4 .* small[1:14]]
-            got = on_core(fs, 16, x, x)
+            # With three `x` at which `t / (t + 2)` is above one by its error,
+            # one at which `logistic` is small, and two tiny ones.
+            x = [small; -60.0f0; 60.0f0; 4 .* small[1:8]; 8.75f0; -15.25f0; 19.375f0; -69.72438f0; 1.0f-6; -3.0f-20]
+            got = on_core(fs, 16, x, x; stack_size = 8192)
             wide = Float64.(x)
             @test isapprox(got[1], Float32.(exp2.(wide)); rtol = 1.2e-5)
-            @test maximum(abs, got[2] .- tanh.(wide)) < IRON.TANH_ERROR
+            # Relative, for the small ones too, and not above one.
+            @test all(isapprox.(got[2], tanh.(wide); rtol = IRON.TANH_ERROR)) && all(abs.(got[2]) .<= 1)
             @test maximum(abs, got[3] .- IRON.logistic.(wide)) < IRON.LOGISTIC_ERROR
+            @test all(isapprox.(got[3], IRON.logistic.(wide); rtol = IRON.LOGISTIC_SMALL_ERROR))
         end
 
         @testset "logarithms, sines and their relatives" begin
@@ -410,11 +414,11 @@ if npu_present()
             got = on_core(fs, 16, x, reverse(x))
             @test agrees(got, fs, x, reverse(x))
             fs = ((x, y) -> sqrt(x), (x, y) -> x / y, (x, y) -> tanh(x), (x, y) -> inv(y))
-            x, y = h(abs.(small)), h(small .+ 9)
+            x, y = h([abs.(small[1:(end - 2)]); 1.0f-6; 3.0f-20]), h(small .+ 9)
             got = on_core(fs, 16, x, y)
             wanted = [f.(Float64.(x), Float64.(y)) for f in fs]
-            # Within one place of a `BFloat16`.
-            @test all(isapprox(Float64.(got[j]), wanted[j]; rtol = 2.0^-7) for j in eachindex(fs))
+            # Within one place of a `BFloat16`, the small ones too.
+            @test all(all(isapprox.(Float64.(got[j]), wanted[j]; rtol = 2.0^-7)) for j in eachindex(fs))
             # Integer lanes of the same width, 32 at a time. `x + x` has two
             # operands of one exponent, which the adder adds exactly.
             x = h(quarters)

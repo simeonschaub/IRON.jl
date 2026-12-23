@@ -261,6 +261,62 @@ It is `2^k * (2^f - 1) + (2^k - 1)` with the `k` and `f` of
     return bf16_muladd(scale, t[1], bf16_muladd(scale, t[2], bf16_muladd(scale, t[3], power - 1.0f0)))
 end
 
+# The largest magnitude that `tanh` takes an exponential of twice of: beyond it
+# the result is one.
+const TANH_LIMIT = 20.0f0
+
+# Measured bound on the relative error of `tanh` of `Float32` lanes, and so on
+# its absolute error, and on the absolute error of `fast_tanh`.
+const TANH_ERROR = 1.0e-5
+const FAST_TANH_ERROR = 5.0e-6
+
+"""
+    tanh(x::Vec{N,Float32})
+
+The hyperbolic tangent of each lane, as `t / (t + 2)` with `t = expm1(2x)` of the
+magnitude: within a relative $(TANH_ERROR) of its value, for a small `x` too, and
+never above one in magnitude. A NaN gives 1 or -1, by its sign bit.
+
+With NNlib loaded, `NNlib.tanh_fast` of a vector is `1 - 2 / (exp(2x) + 1)` of
+the magnitude instead, and so are the activations that NNlib makes of it. That
+is faster and within $(FAST_TANH_ERROR) of the value, with no relative accuracy for a
+small `x`.
+"""
+@inline function Base.tanh(x::Vec{N, Float32}) where {N}
+    I = Vec{N, Int32}
+    a = limited_magnitude(x, TANH_LIMIT)
+    t = limited_expm1(a + a)
+    # The quotient is above one by its error for some `x`: positive floats are
+    # ordered as their bits are.
+    quotient = min(vreinterpret(I, t * inv(t + 2.0f0)), I(reinterpret(Int32, 1.0f0)))
+    return with_sign(vreinterpret(Vec{N, Float32}, quotient), x)
+end
+
+# `1 - 2 / (exp(2a) + 1)` of the magnitude `a` of `x`, with its sign: the
+# hyperbolic tangent within `FAST_TANH_ERROR` of its value, for one exponential
+# and one reciprocal. Next to zero the difference is all error. The magnitude is
+# within the range of `exp`, a NaN's too.
+@inline function fast_tanh(x::Vec{N, Float32}) where {N}
+    a = limited_magnitude(x, TANH_LIMIT)
+    half = inv(limited_exp(a + a) + 1.0f0)
+    return with_sign(1.0f0 - (half + half), x)
+end
+@inline fast_tanh(x::Vec{N, Core.BFloat16}) where {N} = tanh(x)
+
+# Below this magnitude a `BFloat16` is its own hyperbolic tangent, to less than
+# half of its last place.
+const TANH_SAME = 0.0625f0
+
+# `BFloat16` lanes need no more than `fast_tanh`, which is within 5e-6 of the
+# value: that is far less than their last place for all `x` but the small ones,
+# which are the result themselves.
+@inline function Base.tanh(x::Vec{16, Core.BFloat16})
+    none = zero(Vec{16, Float32})
+    far = Vec{16, Core.BFloat16}(fast_tanh(Vec{16, Float32}(x)))
+    below, above = x < bf16_constant(none, bf16_bits(TANH_SAME)), bf16_constant(none, bf16_bits(-TANH_SAME)) < x
+    return vselect(below, vselect(above, x, far), far)
+end
+
 for f in (:log, :log2, :log10, :log1p, :expm1)
     @eval @inline Base.$f(x::Vec{N, Core.BFloat16}) where {N} = as_float32($f, x)
 end

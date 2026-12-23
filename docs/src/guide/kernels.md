@@ -203,7 +203,8 @@ except for the sign of a zero.
 | `round`, `floor`, `ceil`, `trunc` | the rounding of the unit's adder, `(abs(x) + 2^23) - 2^23`, corrected by one; exact | as `Float32`, 16 lanes |
 | `round(Int32, x)` and the like, `Vec{16,Int32}(x)`, `Vec{16,Float32}(n)` | the core compiler's conversion, lane after lane; exact | to and from `Int16`, 16 or 32 lanes |
 | `exp`, `exp2` | a polynomial and a power of two from the bits, 1.2e-5 | the same in one limb, 16 lanes; 0.75 units in the last place |
-| `tanh`, `logistic` | from `exp` and `inv`, within 1e-5 and 5e-6 of the value | as `Float32`, 16 lanes |
+| `tanh` | from `expm1` and `inv`, within a relative 1e-5, for a small `x` too | from `exp` and `inv`, within a last place, 16 lanes |
+| `logistic` | from `exp` and `inv`, within 5e-6 of the value, and a relative 1.5e-5 where it is small, down to `x = -70` | as `Float32`, 16 lanes |
 | `log`, `log2`, `log10`, `log1p` | the exponent from the bits and a polynomial of the rest, 3e-6, next to one too | as `Float32`, 16 lanes; `log` in one limb, 0.75 units in the last place |
 | `expm1` | `2^k * (2^f - 1) + (2^k - 1)`, 6e-6, for a small `x` too | as `Float32`, 16 lanes |
 | `sin`, `cos`, `sincos`, `tan` | `x` less the nearest multiple of pi, in five limbs, and a polynomial; within 2.5e-6 up to 2e5 in magnitude, and next to a zero within a relative 2e-3 up to 2e4; a NaN beyond 2e5 | as `Float32`, 16 lanes |
@@ -217,9 +218,10 @@ except for the sign of a zero.
 Powers take an integer that is known when the kernel is compiled, and are
 products: `x^8` is three. `IRON.inverse_sqrt(x)` is `1 / sqrt(x)` and
 `IRON.logistic(x)` is `1 / (1 + exp(-x))`, on the host too. With NNlib loaded,
-`NNlib.sigmoid` and `NNlib.tanh_fast` of a vector are `logistic` and `tanh`. A
-function of `BFloat16` lanes that is computed as `Float32` works for 16 lanes
-only.
+`NNlib.sigmoid` of a vector is `logistic`, and `NNlib.tanh_fast` is
+`1 - 2 / (exp(2x) + 1)`, which is faster than `tanh` and within 5e-6 of the
+value, not a relative 1e-5. A function of `BFloat16` lanes that is computed as
+`Float32` works for 16 lanes only.
 
 Three things differ from the host:
 
