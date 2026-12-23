@@ -242,14 +242,15 @@ for (f, float_kind, int_kind) in ((:vreduce_add, "add", "add"), (:vreduce_max, "
     end
 end
 
-# The integer vectors, as (bits, lanes), whose `arith.muli` `convert-vector-to-aievec`
-# turns into an `aievec.mul_elem` that `convert-aievec-to-llvm` has no lowering for
-# on AIE2P, so that `aiecc` stops. It leaves alone a product whose one use is an
-# addition, which the core compiler then multiplies one lane at a time.
+# The integer vectors, as (bits, lanes), whose plain product `aiecc` 1.5 cannot compile
+# for AIE2P (Xilinx/mlir-aie#4192). `convert-vector-to-aievec` rejects 32 lanes of 32
+# bits, and makes the others an `aievec.mul_elem`, which `convert-aievec-to-llvm` fails
+# to legalize. Both leave alone a product that only an addition uses, and that one the
+# core compiler can compile, one lane at a time.
 const UNCONVERTED_PRODUCTS = ((8, 32), (16, 32), (32, 16), (32, 32))
 
-# `a * b` as `(a * b + a) + (0 - a)`, which keeps the product an operand of an
-# addition until the core compiler, whose optimizer then drops the additions.
+# So `a * b` is written as `(a * b + a) + (0 - a)`. The additions are gone once the core
+# compiler has optimized it.
 function unconverted_product!(kc::KernelContext, block::IR.Block, a::IR.Value, b::IR.Value, result::IR.Type, @nospecialize(T))
     op(builder, x, y) = push_result!(block, builder(x, y; result, location = loc(kc.ctx)))
     none = lookup!(kc, block, zero(T))
