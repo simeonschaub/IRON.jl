@@ -316,10 +316,10 @@ end
     @test IRON.part_step(784, 128) == 82 && IRON.part_step(513, 112) === nothing
     # The forms with the tiles that the stages of a launch have in common:
     # weights of few rows in tiles of the low height.
-    @test forms(512, 512, 1024; common = (112, 8, 64, 32)) == [IRON.DenseForm(64, 8, 112, :columns, 100)]
-    @test forms(10, 512, 1024; common = (112, 8, 64, 32)) == [IRON.DenseForm(32, 8, 112, :columns, 100)]
-    @test forms(512, 64, 1024; common = (112, 8, 64, 32)) == [IRON.DenseForm(64, 8, 64, :columns, 64)]
-    @test Set(form.kind for form in forms(512, 512, 4; common = (112, 1, 64, 16))) == Set((:columns, :bands))
+    @test forms(512, 512, 1024; common = (112, 8, 64, 32, false)) == [IRON.DenseForm(64, 8, 112, :columns, 100)]
+    @test forms(10, 512, 1024; common = (112, 8, 64, 32, false)) == [IRON.DenseForm(32, 8, 112, :columns, 100)]
+    @test forms(512, 64, 1024; common = (112, 8, 64, 32, false)) == [IRON.DenseForm(64, 8, 64, :columns, 64)]
+    @test Set(form.kind for form in forms(512, 512, 4; common = (112, 1, 64, 16, false))) == Set((:columns, :bands))
 
     N = 64
     W, x, b = host(BFloat16, 512, 128), host(BFloat16, 128, N), host(BFloat16, 512)
@@ -408,7 +408,11 @@ end
         design = IRON.kernels_design([stage.kernel])
         @test design.rows && !Base.ScopedValues.with(() -> IRON.kernels_design([stage.kernel]).rows, IRON.TILE_ROWS => false)
         # A launch over rows takes up most columns of the array.
-        @test IRON.rows_pay([stage.grid]) && !IRON.rows_pay([(4, 2)]) && !IRON.rows_pay([(4, 8), (40,)])
+        @test IRON.rows_pay([stage.grid], [1], 1) && !IRON.rows_pay([(4, 2)], [10^6], 1) && !IRON.rows_pay([(4, 8), (40,)], [10^6, 1], 1)
+        # Where the stages differ, those over most columns have to save enough:
+        # nothing where the cores of a column share as much as they have.
+        @test IRON.rows_pay([(4, 8), (4, 1)], [10^6, 1], 1) && !IRON.rows_pay([(4, 8), (4, 1)], [10^5, 10^6], 1)
+        @test !IRON.rows_pay([(4, 8), (4, 1)], [10^6, 1], 4) && IRON.shared_weight(design.streams) == 4
         launch = IRON.StageLaunch(1, plan, Dict(a => b for (b, a) in enumerate(stage.kernel.arrays)), Dict(a => 0 for a in stage.kernel.arrays))
         lengths = fill(IRON.header_layout(design, 1).length, IRON.TILE_BUFFERS)
         lengths[1:4] .= map(prod, sizes)
@@ -563,6 +567,12 @@ end
     ]
     @test only(calls(network(Int8, (784, 256, 64), 64))) == [
         (IRON.fused_bands_groups!, (32, 16, 112, 0), (4, 8)), (IRON.fused_bands_groups!, (32, 16, 112, 0), (4, 2)),
+    ]
+    # The two wide layers save a design over rows more than the last costs it,
+    # which is over bands for that.
+    @test only(calls(network(Int8, (784, 512, 512, 10), 1024))) == [
+        (IRON.fused_bands_groups!, (64, 64, 112, 0), (4, 8)), (IRON.fused_bands_groups!, (64, 64, 112, 0), (4, 8)),
+        (IRON.fused_bands_groups!, (64, 64, 112, 0), (4, 1)),
     ]
     # No part of up to 129 columns suits these three. A launch of tiles that
     # are padded is still less than three designs in turns.

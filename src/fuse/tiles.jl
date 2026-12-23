@@ -625,7 +625,9 @@ arguments of a convolution as the host packs them for `packed`, its
 [`ConvKernel`](@ref) (see `npu.conv_weights`). `padded` has the roles of the
 arrays that do not hold whole tiles, which a launch reads and writes as a copy
 that does, and `plan` is what the call moves for arrays of the stage's sizes.
-`seconds` is the estimate of [`dense_time`](@ref) for the call of a product.
+`own` is the bytes that the cores load on their own streams (see `rows_pay`),
+and `seconds` the estimates of [`dense_time`](@ref) for the call of a product,
+in a design over columns and in one over rows.
 """
 struct FusedStage
     kernel::TileKernel
@@ -634,17 +636,19 @@ struct FusedStage
     padded::Vector{Any}
     packed::Union{Nothing, ConvKernel}
     plan::LaunchPlan
-    seconds::Float64
+    own::Int
+    seconds::NTuple{2, Float64}
 end
 
 # The call of `kernel` on `grid` for a stage whose arrays have `sizes`, by role.
-function FusedStage(kernel::TileKernel, grid::Dims, roles::Vector{Any}, sizes::Dict{Any, Dims}, packed = nothing; seconds = 0.0)
+function FusedStage(kernel::TileKernel, grid::Dims, roles::Vector{Any}, sizes::Dict{Any, Dims}, packed = nothing; seconds = (0.0, 0.0))
     arrays = Any[role for role in roles if haskey(sizes, role)]
     integers = Int[role.value for role in roles if role isa RegionIR.Literal]
     plan = plan_launch(kernel; sizes = Dims[sizes[role] for role in arrays], grid, integers, reach = grid_reach(grid, in_place(kernel)))
     of = Dict{Int, Any}(zip(kernel.arrays, arrays))
     padded = unique!(Any[of[m.access.arg] for m in plan.mappings if m.padded != m.dims])
-    return FusedStage(kernel, grid, roles, padded, packed, plan, seconds)
+    own = own_bytes(kernel, Dims[sizes[role] for role in arrays])
+    return FusedStage(kernel, grid, roles, padded, packed, plan, own, seconds)
 end
 
 # What `@fuse` runs on: the designs of `src/linalg` and `src/nn` only, or the
@@ -793,11 +797,12 @@ a tile kernel, the one to prefer first: the first whose kernel compiles and
 fits a core is taken (see [`fused_stages`](@ref)). A tile of `x` has at most
 `limit` bytes.
 
-With `common`, a tuple `(Kp, tn, tm, low)`, the forms are those whose tiles
-of `x` are `Kp x tn` and whose tiles of weights are `tm x Kp`, or of fewer
-columns for an `x` of fewer rows: the tiles of the stages of a launch that
-all have such a form are as large as the objects of the streams of its
-design, which a host sends without padding (see [`fused_launch`](@ref)).
+With `common`, a tuple `(Kp, tn, tm, low, bands)`, the forms are those whose
+tiles of `x` are `Kp x tn` and whose tiles of weights are `tm x Kp`, or of
+fewer columns for an `x` of fewer rows: the tiles of the stages of a launch
+that all have such a form are as large as the objects of the streams of its
+design, which a host sends without padding (see [`fused_launch`](@ref)). If
+`bands`, they are only those over bands of the weights.
 Weights of more columns are in parts that overlap where `Kp` does not divide
 them. Weights of at most `low` rows are in tiles of `low` rows, which is what
 a result of them of another element type may need to be as many bytes as the
@@ -814,7 +819,7 @@ function dense_forms(M::Int, K::Int, N::Int, f, limit::Int, common = nothing)
     # A function of whole columns has them in one tile.
     heights = has_reductions(f) ? (cld(column_rows(f), 16) * 16,) : filter(tm -> tm == 16 || tm < M + 16, (64, 32, 16))
     if common !== nothing
-        Kp, tn, tm, low = common
+        Kp, tn, tm, low, bands = common
         wanted = M <= low ? low : tm
         # A function of whole columns needs them in one tile.
         (has_reductions(f) && wanted < first(heights)) || (heights = (wanted,))
@@ -822,6 +827,7 @@ function dense_forms(M::Int, K::Int, N::Int, f, limit::Int, common = nothing)
         (step !== nothing && iseven(min(K, Kp)) && min(K, Kp) * tn * sizeof(BFloat16) <= limit) || return forms
         kinds = (draft || has_reductions(f) || cld(N, CORE_ROWS) != tn) ? (:columns,) : (:columns, :bands)
         for kind in kinds, tm in heights
+            bands && kind === :columns && continue
             tm * min(K, Kp) <= WEIGHT_TILE_ELEMENTS && push!(forms, DenseForm(tm, tn, min(K, Kp), kind, step))
         end
         return sort!(forms; by = form -> dense_time(form, M, K, N), alg = MergeSort)
@@ -907,14 +913,14 @@ function typed_forms(::Type{TA}, ::Type{TB}, M::Int, K::Int, N::Int, f, limit::I
     end
     if common !== nothing
         # The tiles of the stages of a launch are the objects of its streams.
-        Kp, tn, tm, low = common
+        Kp, tn, tm, low, bands = common
         heights = typed_heights(TA, M, f)
         wanted = is_grouped(TA) || has_reductions(f) ? first(heights) : M <= low ? low : tm
         unit = max(parts_unit(TA, TB), 16)
         whole = min(cld(K, unit) * unit, Kp)
         (wanted <= tm && wanted % (is_decoded(TA) ? UNIT_LANES : 16) == 0 && Kp % parts_unit(TA, TB) == 0 && tn % column_unit(TB) == 0) || return forms
         (is_grouped(TB) && !(whole in typed_parts(TA, TB, K, wanted))) && return forms
-        add!(wanted, tn, whole, :columns)
+        bands || add!(wanted, tn, whole, :columns)
         # Over bands, any number of parts of `Int8` end with the weights (see `parts_edge`).
         if TA === TB === Int8 && !has_reductions(f) && !draft && whole * tn <= most_x && wanted * tn <= most_sums
             add!(wanted, tn, whole, whole >= K ? :bands : :groups)
@@ -1066,7 +1072,7 @@ const INT8_SUM_ROWS = 32
 const INT8_TILE_ROWS = 64
 
 """
-    dense_time(form, M, K, N) -> Float64
+    dense_time(form, M, K, N, TA, TB; rows) -> Float64
 
 An estimate of the seconds that the cores take for the product of `M x K` and
 `K x N` as `form`, for comparing forms: the longer of what a column of the
@@ -1079,9 +1085,10 @@ tiles of fewer rows it adds as many fewer, with tiles of fewer than 8 columns
 it waits for its accumulators, and it loads and stores them for every part of
 the weights, which takes it about as long as 8 columns of a part. The weights
 are of `TA` and `x` is of `TB`, which say what an element takes on a stream.
-For `Int8` the estimate is [`int8_time`](@ref).
+For `Int8` the estimate is [`int8_time`](@ref). `rows` is whether the design is
+one over rows, by default as if the stage is the only one of its design.
 """
-function dense_time(form::DenseForm, M::Int, K::Int, N::Int, TA = BFloat16, TB = BFloat16)
+function dense_time(form::DenseForm, M::Int, K::Int, N::Int, TA = BFloat16, TB = BFloat16; rows::Bool = alone_over_rows(form, M, N))
     shares = launch_shares(dense_grid(form, M, N))
     rounds = maximum(share -> share.rounds, shares)
     bands = form.kind !== :columns
@@ -1092,27 +1099,28 @@ function dense_time(form::DenseForm, M::Int, K::Int, N::Int, TA = BFloat16, TB =
     columns = bands ? cld(N, CORE_ROWS) : form.tn
     # Parts that overlap are sent whole.
     covered = form.step < form.Kp < K ? dense_parts(form, K) * form.Kp / K : 1.0
-    sent = rounds * covered * (weights * operand_bytes(TA) + x_streams(form, M, N) * K * columns * operand_bytes(TB))
+    sent = rounds * covered * (weights * operand_bytes(TA) + x_streams(form, rows) * K * columns * operand_bytes(TB))
     starts = sum(share -> share.rounds, shares) * ROUND_TIME
     computed = rounds * (bands ? form.tm : M) * K * columns
-    TA === Int8 && return int8_time(form, M, K, N, rounds)
+    TA === Int8 && return int8_time(form, M, K, N, rounds, rows)
     rate = CORE_RATE * min(form.tm, 64) / 64 * min(form.tn, 8) / 8 * form.Kp / (form.Kp + 8)
     return max(sent / STREAM_RATE, computed / rate) + starts
 end
 
 # The streams of a column that carry the columns of `x` of the cores of the
-# column as `form`: those of its 4 cores, or over bands the stream of a row,
-# whose cores the 8 columns share where the launch takes up most of them (see
-# `row_kernel` and `rows_pay`). That is so where the stage is the only one of
-# its design.
-x_streams(form::DenseForm, M::Int, N::Int) =
-    form.kind !== :columns && TILE_ROWS[] && rows_pay((dense_grid(form, M, N),)) ? 1 : CORE_ROWS
+# column as `form`: those of its 4 cores, or in a design over `rows` the
+# stream of a row, whose cores the 8 columns share (see `row_kernel`).
+x_streams(form::DenseForm, rows::Bool) = form.kind !== :columns && rows ? 1 : CORE_ROWS
+
+# Whether the design of a product as `form` alone is one over rows.
+alone_over_rows(form::DenseForm, M::Int, N::Int) =
+    form.kind !== :columns && TILE_ROWS[] && rows_pay((dense_grid(form, M, N),), (1,), 1)
 
 """
-    int8_time(form, M, K, N, rounds) -> Float64
+    int8_time(form, M, K, N, rounds, over) -> Float64
 
 The estimate of [`dense_time`](@ref) for `Int8`, in `rounds` of every column
-of the array: the longer of what a column is sent and of what a core
+of the array and in a design `over` rows or not: the longer of what a column is sent and of what a core
 computes, and what the host takes for the transfers of a column. Of the
 latter, a column has a transfer for each stream and, over the columns of the
 result ([`fused_columns_parts!`](@ref)), one for every 4 parts of the
@@ -1132,7 +1140,7 @@ last ends with them (see `parts_edge`), so a column is sent and a core adds
 the rows of every part. The host takes `PAD_TIME` and `PAD_BYTE_RATE` for each
 array that it copies to one of whole tiles (see [`padded_bytes`](@ref)).
 """
-function int8_time(form::DenseForm, M::Int, K::Int, N::Int, rounds::Int)
+function int8_time(form::DenseForm, M::Int, K::Int, N::Int, rounds::Int, over::Bool)
     parts = dense_parts(form, K)
     if form.kind === :columns
         weights, columns, rows = M * K, form.tn, M
@@ -1152,7 +1160,7 @@ function int8_time(form::DenseForm, M::Int, K::Int, N::Int, rounds::Int)
         between = (rounds - 1) * INT8_ROUND_TIME
     end
     covered = (parts == 1 ? K : parts * form.Kp) / K
-    sent = rounds * (weights + x_streams(form, M, N) * K * columns) * covered
+    sent = rounds * (weights + x_streams(form, over) * K * columns) * covered
     slower = INT8_SUM_ROWS / min(form.tm, INT8_SUM_ROWS) * INT8_TILE_ROWS / min(form.tm, INT8_TILE_ROWS)
     computed = rounds * rows * K * columns * covered * slower
     blocked = form.tm * form.Kp + form.Kp * form.tn
@@ -1320,7 +1328,7 @@ function fused_stages(ir::RegionIR.IR, stage::RegionIR.Op, limit::Int = typemax(
         roles = Any[:dest, weight_roles..., column_roles..., map(RegionIR.Literal, counts)...]
         product = FusedStage(
             kernel, dense_grid(form, M, N), append!(roles, eachindex(values.arguments)), sizes;
-            seconds = dense_time(form, M, K, N, TA, TB),
+            seconds = map(rows -> dense_time(form, M, K, N, TA, TB; rows), (false, true)),
         )
         pass === nothing && return FusedStage[product]
         # The first whose rounds take no more transfers than the interface has
@@ -1636,8 +1644,15 @@ function fused_launch(ir::RegionIR.IR, members::Vector{RegionIR.Op}, infos::Vect
             return (max(0, transfers.piece - SHIM_DESCRIPTORS), launch_time(calls, transfers.parts))
         end
         best, least = fit ? (calls, cost(calls)) : (nothing, nothing)
-        for common in (length(members) == 1 ? () : common_tiles(calls, infos))
-            others = launch_calls(limit, common)
+        # One stage over the tiles of columns makes the design one over columns
+        # (see `rows_pay`), so where the stages differ in that they are tried
+        # with all over bands as well.
+        mixed_axes(calls) = !allequal(call -> length(call.grid), Iterators.flatten(calls))
+        differ = false
+        for tiles in (length(members) == 1 ? () : common_tiles(calls, infos)), bands in (false, true)
+            bands && !differ && continue
+            others = launch_calls(limit, (tiles..., bands))
+            differ = others !== nothing && mixed_axes(others)
             (others !== nothing && kernels_fit(kernels_of(others)...)) || continue
             (best === nothing || cost(others) < least) && ((best, least) = (others, cost(others)))
         end
@@ -1690,12 +1705,15 @@ function launch_time(calls::Vector{Vector{FusedStage}}, parts::Int)
     stages = FusedStage[call for stage in calls for call in stage]
     streams = kernels_design(unique(kernel_identity, TileKernel[call.kernel for call in stages])).streams
     object = chunk_bytes(streams, SHARED_STREAM)
+    rows = over_rows(TileKernel[call.kernel for call in stages]) &&
+        rows_pay(map(call -> call.grid, stages), map(call -> call.own, stages), shared_weight(streams))
     computed = sum(stages; init = 0.0) do call
         tiles = product_tiles(call)
-        tiles === nothing && return call.seconds
+        seconds = call.seconds[rows ? 2 : 1]
+        tiles === nothing && return seconds
         T = eltype(call.kernel.argtypes.parameters[call.kernel.arrays[2]])
         tile = tiles[1] * tiles[3] * operand_bytes(T) * sizeof(BFloat16)
-        return tile > object ? call.seconds * (1 + 1 / COPY_RATE) : call.seconds
+        return tile > object ? seconds * (1 + 1 / COPY_RATE) : seconds
     end
     return computed + parts * PART_TIME
 end
@@ -1720,7 +1738,7 @@ const COMMON_WIDTHS = 2
 const PART_COLUMNS = 8
 
 # The tiles that the stages `infos` of a launch, whose calls are `calls`, are
-# tried with in common, as the `common` of `dense_forms`: `(Kp, tn, tm, low)`
+# tried with in common, as the first of the `common` of `dense_forms`: `(Kp, tn, tm, low)`
 # for the `tm` and `tn` of each call of a product and every height of a tile as
 # `low`. `Kp` is what the call has, or the widths of a part that suit all of the
 # stages best: `Kp` columns of weights, or parts of them that end with the
@@ -1917,7 +1935,12 @@ function tile_plan(run::TileRun, arrays::Vector{NPUArray})
         kernels = unique(kernel_identity, TileKernel[s.kernel for s in stages])
         design = try
             if shared === nothing
-                built_tile_design(kernels; rows = over_rows(kernels) && rows_pay(map(s -> s.grid, stages)))
+                rows = over_rows(kernels) &&
+                    rows_pay(
+                    map(s -> s.grid, stages), map(s -> own_bytes(s.kernel, map(b -> size(arrays[b]), s.arrays)), stages),
+                    shared_weight(design_streams(kernels)),
+                )
+                built_tile_design(kernels; rows)
             else
                 compiled_tile_design(shared.kernels)
             end

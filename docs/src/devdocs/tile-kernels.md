@@ -268,7 +268,8 @@ and a round is a point of the second (`launch_shares`).
 on the cores' own stream only tiles that depend on the first (`row_kernel`),
 the memory tile of one column broadcasts those tiles to the 8 cores of a row,
 and the host sends them once per row. `@fuse` makes such a design only for
-launches that take up more than half the columns (`rows_pay`).
+launches whose stages take up more than half the columns, or of which those
+that do save enough bytes (`rows_pay`).
 `IRON.TILE_ROWS` switches this off, for measuring.
 
 **The sequence.** `launch_program` builds the runtime sequence of a launch

@@ -133,12 +133,39 @@ const TILE_ROWS = Base.ScopedValues.ScopedValue(true)
 over_rows(kernels) = TILE_ROWS[] && all(row_kernel, kernels) &&
     any(k -> any(a -> access_slot(a) == SHARED_STREAM, k.accesses), kernels)
 
-# Whether a design over rows pays for launches of `grids`: each takes up more
-# than half the columns of the array. A row's tiles reach the cores of all
-# columns, and with fewer what the objects of the rows take is more than they
-# save: on NPU2 (Strix), products of `BFloat16` over 1 and 2 columns took up to
-# a fifth longer over rows, and those of `Int8` over 5 columns a fifth less.
-rows_pay(grids) = all(grid -> length(grid) == 2 && 2 * grid[2] > CORE_COLUMNS, grids)
+# Whether a design over rows pays for a launch of stages of `grids`: if each
+# takes up more than half the columns of the array. A row's tiles reach the
+# cores of all columns, and with fewer what the objects of the rows take is more
+# than they save: on NPU2 (Strix), products of `BFloat16` over 1 and 2 columns
+# took up to a fifth longer over rows, and those of `Int8` over 5 columns a
+# fifth less. Where only some do, it pays if a column waits for enough fewer
+# bytes in those. Of the arrays of `bytes` that the cores of each stage load on
+# their own streams, a column is sent all in every round, and in a design over
+# rows the part of one core. It waits for the longer of that and what its cores
+# share, which is `shared` times as much as the tiles of one core.
+function rows_pay(grids, bytes, shared::Real)
+    all(grid -> length(grid) == 2, grids) || return false
+    wide(grid) = 2 * grid[2] > CORE_COLUMNS
+    all(wide, grids) && return true
+    saved = 1 - min(max(1, shared), CORE_ROWS) / CORE_ROWS
+    return saved * sum((cld(grid[2], CORE_COLUMNS) * n for (grid, n) in zip(grids, bytes) if wide(grid)); init = 0) > ROWS_BYTES
+end
+
+# The bytes that a stream moves in the time that a design over rows costs a
+# launch with stages of few columns: 13 to 23 us for networks of 2 to 4 layers on
+# NPU2 (Strix).
+const ROWS_BYTES = 100_000
+
+# How many times as large as an object of a core's own stream one of the shared
+# stream is (see `rows_pay`).
+shared_weight(streams::CoreStreams) = chunk_bytes(streams, SHARED_STREAM) / chunk_bytes(streams, OWN_STREAM)
+
+# The bytes of the arrays of `sizes`, in the order of `kernel.arrays`, that the
+# cores load on their own streams (see `rows_pay`).
+function own_bytes(kernel::TileKernel, sizes)
+    own(arg) = any(a -> a.arg == arg && access_slot(a) == OWN_STREAM, kernel.accesses)
+    return sum((prod(size) * sizeof(eltype(kernel.argtypes.parameters[arg])) for (arg, size) in zip(kernel.arrays, sizes) if own(arg)); init = 0)
+end
 
 # The host buffers of a tile design: the arrays of a launch, and the last one,
 # which holds the headers and what pads a tile to an object.
