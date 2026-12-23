@@ -241,7 +241,12 @@ The shapes and types are the hardware's. On AIE2P (`npu2`):
 | `Mat{8,8,Int8}` | `Mat{8,8,Int8}` | `Mat{8,8,Int32}` | 512     |
 | `Mat{4,8,BFloat16}` | `Mat{8,4,BFloat16}` | `Mat{4,4,Float32}` | 128 |
 
-Integer accumulation wraps on overflow.
+Integer accumulation wraps on overflow. A product of two `BFloat16` is exact in
+`Float32`, and the sums are rounded to `Float32`.
+
+A first factor `Mat{8,8,BFloat16}` is an error when the kernel is compiled. For
+that shape the multiplier rounds both factors to blocks of 8 numbers that share
+an exponent, which leaves an error of about 1% in the result.
 """
 @intrinsic vmatmul(
     a::Mat{R, K, T}, b::Mat{K, C, T}, acc::Mat{R, C, S}

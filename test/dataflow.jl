@@ -75,6 +75,9 @@ end
 wide_transpose(a::Tile{Int16, Tuple{8, 8}}, c::Tile{Int16, Tuple{8, 8}}) =
     vstore!(transpose(vload(Mat{8, 8, Int16}, a, 1, 1)), c, 1, 1)
 
+float_product(a::Tile{T, Tuple{R, K}}, b::Tile{T, Tuple{K, C}}, c::Tile{Float32, Tuple{R, C}}) where {T, R, K, C} =
+    vstore!(muladd(vload(Mat{R, K, T}, a, 1, 1), vload(Mat{K, C, T}, b, 1, 1), vload(Mat{R, C, Float32}, c, 1, 1)), c, 1, 1)
+
 # A 2x2 version of the whole-array multiply from A': the memory tiles take A' `run`
 # rows at a time and hold a whole band of B, replayed for each of the `bands` of A.
 function retiled_matmul_program(; m = 16, k = 16, n = 16, run = 32, K = 64, bands = 3)
@@ -278,6 +281,12 @@ end
     @test count("vector.contract", ir) == 1
     T16 = Tile{Int16, Tuple{8, 8}}
     @test_throws "no transpose for" lower(wide_transpose, Tuple{T16, T16})
+    # The multiplier rounds the factors of floats where the first is 8x8.
+    float_tiles(T, R, K, C) = Tuple{Tile{T, Tuple{R, K}}, Tile{T, Tuple{K, C}}, Tile{Float32, Tuple{R, C}}}
+    @test count("vector.contract", lower(float_product, float_tiles(BFloat16, 4, 8, 4))) == 1
+    for (T, C) in ((BFloat16, 8), (BFloat16, 4), (Float32, 8))
+        @test_throws "share an exponent" lower(float_product, float_tiles(T, 8, 8, C))
+    end
 end
 
 @testset "multi-tile designs" begin
