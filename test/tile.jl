@@ -440,6 +440,15 @@ module TileKernels
         return nothing
     end
 
+    # Functions of numbers that are polynomials in products of limbs.
+    function transcendental!(y, z, x, tiles)
+        j = nt.bid(1)
+        f = Float32.(nt.load(x, (1, j), tiles))
+        nt.store(y, (1, j), log1p.(abs.(f)) .+ sin.(f))
+        nt.store(z, (1, j), IRON.erf.(f ./ 4) .* atan.(f, f .* f .+ 1) .+ abs.(f) .^ 1.5f0)
+        return nothing
+    end
+
     # What cuTile.jl writes without a dot, and a store that converts.
     function undotted!(y, z, x, tiles)
         j = nt.bid(1)
@@ -1588,6 +1597,9 @@ if npu_present()
             quiet(() -> @npu grid = (4,) TileKernels.undotted!(y, z, x, nt.Constant((64, 16))))
             @test Array(y) == BFloat16.(F .* 0.5f0)
             @test close_to(Array(z), 1 ./ sqrt.(F .* F .+ 1); atol = 0)
+            quiet(() -> @npu grid = (4,) TileKernels.transcendental!(y, z, x, nt.Constant((64, 16))))
+            @test close_to(Array(y), log1p.(abs.(F)) .+ sin.(F); atol = 1.0f-5)
+            @test close_to(Array(z), IRON.erf.(F ./ 4) .* atan.(F, F .* F .+ 1) .+ abs.(F) .^ 1.5f0; atol = 1.0f-5)
         end
 
         @testset "products of tiles" begin

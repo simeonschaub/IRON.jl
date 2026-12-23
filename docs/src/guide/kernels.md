@@ -209,6 +209,10 @@ except for the sign of a zero.
 | `sin`, `cos`, `sincos`, `tan` | `x` less the nearest multiple of pi, in five limbs, and a polynomial; within 2.5e-6 up to 2e5 in magnitude, and next to a zero within a relative 2e-3 up to 2e4; a NaN beyond 2e5 | as `Float32`, 16 lanes |
 | `sinpi`, `cospi` | the same of `x` less the nearest integer; within 2.5e-6 up to 4e6 in magnitude | as `Float32`, 16 lanes |
 | `IRON.erf`, `IRON.erfc` | two polynomials, within 3e-6 of the value; `erfc` is `1 - erf(x)` | as `Float32`, 16 lanes |
+| `x^y` with a float | `exp2(y * log2(x))`, 1.2e-5 for `y` up to 4 in magnitude; a NaN for a negative `x` and for a NaN | as `Float32`, 16 lanes |
+| `sinh`, `cosh` | from `expm1`, `exp` and `inv`, 1.2e-5 | as `Float32`, 16 lanes |
+| `asinh`, `acosh`, `atanh` | from `log1p`, `sqrt` and `inv`, 3e-6; a NaN outside their domains | as `Float32`, 16 lanes |
+| `atan`, `atan(y, x)`, `asin`, `acos` | a quotient and a polynomial, within 3e-6 of the value | as `Float32`, 16 lanes |
 
 Powers take an integer that is known when the kernel is compiled, and are
 products: `x^8` is three. `IRON.inverse_sqrt(x)` is `1 / sqrt(x)` and
@@ -230,8 +234,8 @@ limbs: 1 to 3 KB of a core's 16 KB of program each, and 100 to 300 ns for a
 vector. Their docstrings say what a zero, an infinity or a number beyond their
 range gives. With SpecialFunctions loaded, its `erf` and `erfc` of a vector are
 IRON's. With NNlib loaded, its activations that are made of these functions
-take a vector. There is no power with a float. A function of numbers that has
-no method for a `Vec` stops the compilation with
+take a vector. A function of numbers that has no method for a `Vec` stops the
+compilation with
 ```kernel ... always throws: `cbrt` has no method for (Vec{16, Float32})```.
 
 A long function needs stack for the vectors it keeps. The `stack_size` of a

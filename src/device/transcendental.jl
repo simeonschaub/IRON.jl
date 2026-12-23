@@ -547,3 +547,232 @@ for f in (:erf, :erfc)
         @eval Base.Experimental.@overlay IRONMethodTable @inline $f(x::$T) = as_lane($f, x)
     end
 end
+
+# --- powers with a float ---------------------------------------------------------------------
+
+# What stands for the exponent of a zero, negated, and of an infinity: a power
+# of two, so that it is a `BFloat16`, whose product with any `y` that is not
+# tiny is beyond the range of `exp2`.
+const POWER_HUGE = 1.2676506f30
+
+# Measured bounds on the relative error of a power with a float: for a `y` next
+# to zero, and for one of up to 4 in magnitude, as each unit of the magnitude
+# adds 1e-6.
+const POWER_SMALL_ERROR = 8.0e-6
+const POWER_ERROR = 1.2e-5
+
+"""
+    x^y
+
+for `Float32` lanes and a float `y`, a number or lanes: `exp2(y * log2(x))`, with
+the product in limbs. It is within a relative `$(POWER_SMALL_ERROR) + 1e-6 * abs(y)` of its
+value while that is between 2^$(Int(EXP2_RANGE[1])) and 2^$(Int(EXP2_RANGE[2])), which are also the smallest and
+the largest result: a zero to a positive power gives 2^$(Int(EXP2_RANGE[1])), not zero, as
+[`exp`](@ref Base.exp(::Vec{N, Float32}) where {N}) does for a large negative
+number. A zero to a negative power and an infinity to a positive one give
+2^$(Int(EXP2_RANGE[2])), and `x^0` is one for every `x` that is not negative or a NaN. A negative `x` gives a NaN
+whatever `y` is, an integer too; a power with an integer literal, `x^3`, is a
+product and has no such limit. A NaN in either operand gives a NaN, also where
+Base has a one, `NaN^0` and `1^NaN`. An infinite `y` gives an unspecified
+number. For a number `x`, `x^y` of lanes `y` is the same.
+"""
+@inline function Base.:^(x::Vec{N, Float32}, y::Vec{N, Float32}) where {N}
+    I, F = Vec{N, Int32}, Vec{N, Float32}
+    none = zero(x)
+    e, r, bits = log_split(x)
+    field = bits & EXPONENT_FIELD
+    exponent = vselect(veq(field, zero(I)), I(reinterpret(Int32, -POWER_HUGE)), vreinterpret(I, e))
+    exponent = vselect(veq(field, I(EXPONENT_FIELD)), I(reinterpret(Int32, POWER_HUGE)), exponent)
+    k = Vec{N, Core.BFloat16}(vreinterpret(F, exponent))
+    l = limbs_muladd(bf16_limbs3(log_reduced(r)), vector_limbs(x, LOG2_E), none)
+    ylimbs = bf16_limbs3(y)
+    t = limbs_muladd(ylimbs, bf16_limbs3(l), none)
+    t = bf16_muladd(ylimbs[1], k, bf16_muladd(ylimbs[2], k, bf16_muladd(ylimbs[3], k, t)))
+    value = exp2_scaled(none, min(max(t, EXP2_RANGE[1]), EXP2_RANGE[2]))
+    # A negation makes both zeros a positive zero, so only negative numbers pass,
+    # a NaN with the sign bit among them.
+    nan = I(reinterpret(Int32, NaN32))
+    negative = vlt(zero(I), vreinterpret(I, -x))
+    result = vselect(negative, nan, vreinterpret(I, value))
+    # The other NaNs: their bits without the sign are above those of infinity.
+    # The bits of `x` as they are do for it.
+    magnitude = max(bits, vreinterpret(I, y) & typemax(Int32))
+    return vreinterpret(F, vselect(vlt(I(reinterpret(Int32, Inf32)), magnitude), nan, result))
+end
+const FloatPower = Union{Float16, Core.BFloat16, Float32, Float64}
+@inline Base.:^(x::Vec{N, Float32}, y::FloatPower) where {N} = x^Vec{N, Float32}(y)
+@inline Base.:^(x::Real, y::Vec{N, Float32}) where {N} = Vec{N, Float32}(x)^y
+@inline Base.:^(x::Vec{N, Core.BFloat16}, y::Vec{N, Core.BFloat16}) where {N} = as_float32(^, x, y)
+@inline Base.:^(x::Vec{16, Core.BFloat16}, y::FloatPower) =
+    Vec{16, Core.BFloat16}(Vec{16, Float32}(x)^Vec{16, Float32}(y))
+@inline Base.:^(x::Real, y::Vec{16, Core.BFloat16}) = Vec{16, Core.BFloat16}(Vec{16, Float32}(x)^Vec{16, Float32}(y))
+Base.Experimental.@overlay IRONMethodTable @inline Base.:^(x::Float32, y::Float32) =
+    lane_value(Vec{16, Float32}(x)^Vec{16, Float32}(y))
+Base.Experimental.@overlay IRONMethodTable @inline Base.:^(x::Core.BFloat16, y::Core.BFloat16) =
+    convert(Core.BFloat16, convert(Float32, x)^convert(Float32, y))
+
+# --- hyperbolic functions --------------------------------------------------------------------
+
+# The largest magnitude that `sinh` and `cosh` take an exponential of.
+const HYPERBOLIC_LIMIT = 87.0f0
+
+# Measured bounds on the relative error of `sinh` and `cosh`, and of their
+# inverses and `atanh`, of `Float32` lanes.
+const HYPERBOLIC_ERROR = 1.2e-5
+const INVERSE_HYPERBOLIC_ERROR = 3.0e-6
+
+# The magnitude of `x`, at most `limit`: positive floats are ordered as their
+# bits are.
+@inline function limited_magnitude(x::Vec{N, Float32}, limit::Float32) where {N}
+    I = Vec{N, Int32}
+    return vreinterpret(Vec{N, Float32}, min(max(both_signs(x)...), I(reinterpret(Int32, limit))))
+end
+
+# Half of `x`, which is not zero, subnormal or infinite: one less in its exponent.
+@inline halved(x::Vec{N, Float32}) where {N} =
+    vreinterpret(Vec{N, Float32}, vreinterpret(Vec{N, Int32}, x) - reinterpret(Int32, floatmin(Float32)))
+
+"""
+    sinh(x::Vec{N,Float32}),  cosh(x)
+
+The hyperbolic sine and cosine of each lane, within a relative $(HYPERBOLIC_ERROR) of their
+value, the sine for a small `x` too. They are made of
+[`expm1`](@ref Base.expm1(::Vec{N, Float32}) where {N}) and
+[`exp`](@ref Base.exp(::Vec{N, Float32}) where {N}) of the magnitude and a
+reciprocal: `t (1 + 1 / (t + 1)) / 2` with `t = expm1(|x|)`, and
+`(e + 1 / e) / 2`. A magnitude above $(HYPERBOLIC_LIMIT) is taken as that, so the result
+is finite; a NaN counts as such a magnitude.
+"""
+@inline function Base.sinh(x::Vec{N, Float32}) where {N}
+    # The magnitude is within the range of `expm1` and of `exp`, a NaN's too.
+    t = limited_expm1(limited_magnitude(x, HYPERBOLIC_LIMIT))
+    return with_sign(t * (halved(inv(t + 1.0f0)) + 0.5f0), x)
+end
+@inline function Base.cosh(x::Vec{N, Float32}) where {N}
+    e = limited_exp(limited_magnitude(x, HYPERBOLIC_LIMIT))
+    return halved(e) + halved(inv(e))
+end
+
+"""
+    asinh(x::Vec{N,Float32}),  acosh(x),  atanh(x)
+
+The inverse hyperbolic functions of each lane, made of
+[`log1p`](@ref Base.log1p(::Vec{N, Float32}) where {N}), `sqrt` and a
+reciprocal, within a relative $(INVERSE_HYPERBOLIC_ERROR) of their value, for arguments near zero
+(near one for `acosh`) too:
+
+- `asinh(x)` is `log1p(a + a^2 / (1 + sqrt(1 + a^2)))` of the magnitude `a`, for
+  `a` up to 1e15, whose square the product still holds;
+- `acosh(x)` is `log1p(t + sqrt(t * (t + 2)))` with `t = x - 1`, for `x` up to
+  1e15, and a NaN for `x` below one;
+- `atanh(x)` is `(log1p(x) - log1p(-x)) / 2`: infinite at `1` and `-1`, and a NaN
+  beyond them.
+
+Beyond 1e15, infinities included, `asinh` and `acosh` give an infinity or a NaN.
+A NaN gives a NaN.
+"""
+@inline function Base.asinh(x::Vec{N, Float32}) where {N}
+    a = abs(x)
+    square = a * a
+    return with_sign(log1p(a + square * inv(sqrt(square + 1.0f0) + 1.0f0)), x)
+end
+@inline function Base.acosh(x::Vec{N, Float32}) where {N}
+    I = Vec{N, Int32}
+    t = x - 1.0f0
+    value = log1p(t + sqrt(t * (t + 2.0f0)))
+    # A float below one has smaller bits than one has, a negative one too: the
+    # formula has a number for some of those, as the product is positive again
+    # below -1.
+    below = vlt(vreinterpret(I, x), I(reinterpret(Int32, 1.0f0)))
+    return vreinterpret(Vec{N, Float32}, vselect(below, I(reinterpret(Int32, NaN32)), vreinterpret(I, value)))
+end
+@inline function Base.atanh(x::Vec{N, Float32}) where {N}
+    difference = log1p(x) - log1p(-x)
+    # Half of it, by a multiply-accumulate with its limbs, which a zero survives.
+    high, middle, low = bf16_limbs3(difference)
+    half = bf16_constant(x, bf16_bits(0.5f0))
+    value = bf16_muladd(high, half, bf16_muladd(middle, half, bf16_muladd(low, half, zero(x))))
+    I = Vec{N, Int32}
+    bits, result = vreinterpret(I, x), vreinterpret(I, value)
+    result = vselect(veq(bits, I(reinterpret(Int32, 1.0f0))), I(reinterpret(Int32, Inf32)), result)
+    result = vselect(veq(bits, I(reinterpret(Int32, -1.0f0))), I(reinterpret(Int32, -Inf32)), result)
+    return vreinterpret(Vec{N, Float32}, result)
+end
+
+# --- inverse trigonometric functions ------------------------------------------------------------
+
+# atan(w) = w + w z p(z) with z = w^2, for 0 <= w <= 1, within a relative
+# 1.2e-7: p from its highest coefficient, a `BFloat16`, down.
+# (`coeffs/atan.jl`: Remez, degree 6, weight w z / atan(w).)
+const ATAN_TOP = 0xbb9d
+const ATAN_RANGE = (1.0f-30, 1.0f30)
+# Measured bound on the error of the inverse trigonometric functions of
+# `Float32` lanes: relative for `atan(x)` and `asin`, absolute for `atan(y, x)`
+# and `acos`.
+const ATAN_ERROR = 3.0e-6
+const ATAN_POLY = (0.024633804f0, -0.060078256f0, 0.099608794f0, -0.14039014f0, 0.19973893f0, -0.33332378f0)
+
+"""
+    atan(x::Vec{N,Float32}),  atan(y, x),  asin(x),  acos(x)
+
+The arctangent of each lane, the angle of the point `(x, y)`, between `-pi` and
+`pi`, and the arcsine and arccosine, each within $(ATAN_ERROR) of its value;
+`atan(x)` and `asin(x)` are within a relative $(ATAN_ERROR) of it, for a small `x` too.
+
+The smaller of the two magnitudes is divided by the larger, a polynomial gives
+the arctangent of the quotient, which is at most one, and the result is that or
+its complement to `pi/2` or to `pi`, by which is larger and by the signs.
+`asin(x)` is `atan(x, s)` and `acos(x)` is `atan(s, x)` with
+`s = sqrt((1 - x) * (1 + x))`; beyond `-1` and `1`, and for a NaN, both give a
+NaN.
+
+The larger magnitude is taken as at least $(ATAN_RANGE[1]), and both as at most
+$(ATAN_RANGE[2]), so that the reciprocal holds. So `atan(0, 0)` is zero, whatever
+the signs, and an infinity has the angle of a huge number. It also means that
+the result is not the angle of the point where both magnitudes are below
+$(ATAN_RANGE[1]), where the smaller one counts for less than it is
+(`atan(1f-31, 1f-31)` is 0.1, not `pi/4`), or both above $(ATAN_RANGE[2]), where they
+count as equal. A NaN gives an unspecified angle.
+"""
+@inline function Base.atan(y::Vec{N, Float32}, x::Vec{N, Float32}) where {N}
+    I, F = Vec{N, Int32}, Vec{N, Float32}
+    side, height = max(both_signs(x)...), max(both_signs(y)...)
+    steep = vlt(side, height)
+    # The reciprocal is of a magnitude between the limits of `ATAN_RANGE`, so
+    # that it holds: two zeros give a zero, and an infinity the right angle.
+    low, high = I(reinterpret(Int32, ATAN_RANGE[1])), I(reinterpret(Int32, ATAN_RANGE[2]))
+    small = vreinterpret(F, min(min(side, height), high))
+    large = vreinterpret(F, min(max(max(side, height), low), high))
+    angle = odd_polynomial(small * inv(large), ATAN_TOP, ATAN_POLY)
+    angle = vselect(steep, vreinterpret(I, Float32(pi / 2) - angle), vreinterpret(I, angle))
+    behind = vlt(zero(I), vreinterpret(I, -x))
+    angle = vselect(behind, vreinterpret(I, Float32(pi) - vreinterpret(F, angle)), angle)
+    return with_sign(vreinterpret(F, angle), y)
+end
+@inline Base.atan(x::Vec{N, Float32}) where {N} = atan(x, one(x))
+@inline Base.asin(x::Vec{N, Float32}) where {N} = within_one(atan(x, other_leg(x)), x)
+@inline Base.acos(x::Vec{N, Float32}) where {N} = within_one(atan(other_leg(x), x), x)
+
+# `value`, or a NaN where `x` is beyond one in magnitude or a NaN.
+@inline function within_one(value::Vec{N, Float32}, x::Vec{N, Float32}) where {N}
+    I = Vec{N, Int32}
+    beyond = vlt(I(reinterpret(Int32, 1.0f0)), max(both_signs(x)...))
+    return vreinterpret(Vec{N, Float32}, vselect(beyond, I(reinterpret(Int32, NaN32)), vreinterpret(I, value)))
+end
+
+# sqrt(1 - x^2). Each factor is summed in two steps, of which the first is exact
+# where the factor is small: the adder would round an `x` next to one to the last
+# place of one.
+@inline other_leg(x::Vec{N, Float32}) where {N} = sqrt(((0.5f0 - x) + 0.5f0) * ((0.5f0 + x) + 0.5f0))
+
+for f in (:sinh, :cosh, :asinh, :acosh, :atanh, :atan, :asin, :acos)
+    @eval @inline Base.$f(x::Vec{N, Core.BFloat16}) where {N} = as_float32($f, x)
+    for T in (Float32, Core.BFloat16)
+        @eval Base.Experimental.@overlay IRONMethodTable @inline Base.$f(x::$T) = as_lane($f, x)
+    end
+end
+@inline Base.atan(y::Vec{N, Core.BFloat16}, x::Vec{N, Core.BFloat16}) where {N} = as_float32(atan, y, x)
+Base.Experimental.@overlay IRONMethodTable @inline Base.atan(y::Float32, x::Float32) =
+    lane_value(atan(Vec{16, Float32}(y), Vec{16, Float32}(x)))
+Base.Experimental.@overlay IRONMethodTable @inline Base.atan(y::Core.BFloat16, x::Core.BFloat16) =
+    convert(Core.BFloat16, atan(convert(Float32, y), convert(Float32, x)))

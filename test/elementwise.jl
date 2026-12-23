@@ -32,7 +32,7 @@ elementwise(f, ::Type{T}, ::Type{O} = T) where {T, O} =
         # A negative power is a reciprocal, which integers do not have.
         @test occursin("vector.fma", lanewise(x -> x^-2, Float32, 16))
         @test_throws "`^` with the negative integer -1 does not compile for Int32 lanes" lanewise(x -> x^-1, Int32, 16)
-        @test_throws "`^` has no method for (Vec{16, Float32}, Float64)" lanewise(x -> x^2.5, Float32, 16)
+        @test_throws "`^` has no method for (Vec{16, Float32}, Rational{Int64})" lanewise(x -> x^(1 // 2), Float32, 16)
         # A power that is a constant of the kernel is known as a literal is.
         @test count("vector.fma", lanewise(x -> x^(2 + 1), Float32, 16)) == 16
     end
@@ -163,6 +163,8 @@ end
 const LOGARITHMS = (log, log2, log10, log1p, expm1)
 const SINES = (sin, cos, tan, sinpi, cospi, x -> +(sincos(x)...))
 const ERROR_FUNCTIONS = (IRON.erf, IRON.erfc, SpecialFunctions.erf, SpecialFunctions.erfc)
+const POWERS = (x -> x^x, x -> x^abs(x))
+const INVERSES = (sinh, cosh, asinh, acosh, atanh, atan, x -> atan(x, x + 1), asin, acos)
 # NNlib's activations that are made of them: those with a method for lanes of
 # their own, and some of those that NNlib's own code gives.
 const ACTIVATIONS = (
@@ -171,7 +173,7 @@ const ACTIVATIONS = (
 )
 
 @testset "logarithms, sines and their relatives" begin
-    for f in (LOGARITHMS..., SINES..., ERROR_FUNCTIONS..., ACTIVATIONS...)
+    for f in (LOGARITHMS..., SINES..., ERROR_FUNCTIONS..., POWERS..., INVERSES..., ACTIVATIONS...)
         # Products of limbs for `Float32` lanes; `BFloat16` lanes are computed as
         # `Float32` and rounded.
         @test occursin("vector.fma", lanewise(f, Float32, 16))
@@ -187,7 +189,12 @@ const ACTIVATIONS = (
     for f in (exp, exp2, tanh, sqrt, logistic, NNlib.σ)
         @test occursin("vector.reduction", elementwise(f, Float32))
     end
+    # A power with a float that is a number, of either operand.
+    for f in (x -> x^2.5f0, x -> x^0.5, x -> 2^x, x -> 1.5f0^x), T in (Float32, BFloat16)
+        @test occursin("vector.fma", lanewise(f, T, 16))
+    end
     @test_throws "`log` of BFloat16 lanes is computed as Float32" lanewise(log, BFloat16, 32)
+    @test_throws "`atan` of BFloat16 lanes is computed as Float32" lanewise(atan, BFloat16, 32)
 
     # On the host `IRON.erf` is the same polynomials in `Float64`.
     for x in (-4.0, -1.2, -0.3, 0.0, 1.0e-9, 0.5, 0.999, 1.0, 1.7, 3.5, 3.7, Inf)

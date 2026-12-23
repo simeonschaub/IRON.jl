@@ -61,6 +61,10 @@ Base.sin(::Vec{N, Float32}) where {N}
 Base.sinpi(::Vec{N, Float32}) where {N}
 IRON.erf
 IRON.erfc
+Base.:^(::Vec{N, Float32}, ::Vec{N, Float32}) where {N}
+Base.sinh(::Vec{N, Float32}) where {N}
+Base.asinh(::Vec{N, Float32}) where {N}
+Base.atan(::Vec{N, Float32}, ::Vec{N, Float32}) where {N}
 ```
 
 ## Small matrices
