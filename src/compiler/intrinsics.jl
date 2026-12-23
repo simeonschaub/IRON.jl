@@ -176,7 +176,7 @@ end
 # host does, as (float, integer, lanes). All but `Int16` to `BFloat16` go through
 # the core's scalar conversions, one lane after another.
 const LANE_CONVERSIONS = (
-    (Float32, Int32, 16), (Core.BFloat16, Int16, 16), (Core.BFloat16, Int16, 32),
+    (Float32, Int32, 16), (BFloat16, Int16, 16), (BFloat16, Int16, 32),
 )
 
 function check_lane_conversion(@nospecialize(from), @nospecialize(to))
@@ -354,7 +354,7 @@ end
 function check_float_compare(name, @nospecialize(V))
     T, N = eltype(V), lanes(V)
     T <: AbstractFloat || return nothing
-    (T === Core.BFloat16 && N in (16, 32)) || error(
+    (T === BFloat16 && N in (16, 32)) || error(
         "IRON: `$name` does not compile for $V: the vector unit compares 16 or 32 \
         lanes of BFloat16, and no other floats"
     )
@@ -449,7 +449,7 @@ is_widened(value::IR.Value) = IR.is_op_res(value) && IR.name(IR.op_owner(value))
 # The three `BFloat16` limbs of the `Float32` vector `x`, each widened again: what
 # `bf16_limbs3` gives.
 function widened_limbs!(kc::KernelContext, block::IR.Block, x::IR.Value, N::Int)
-    wide, narrow = mlir_type(kc.ctx, Vec{N, Float32}), mlir_type(kc.ctx, Vec{N, Core.BFloat16})
+    wide, narrow = mlir_type(kc.ctx, Vec{N, Float32}), mlir_type(kc.ctx, Vec{N, BFloat16})
     limbs = IR.Value[]
     for last in (false, false, true)
         limb = push_result!(block, arith.truncf(x; out = narrow, location = loc(kc.ctx)))
@@ -484,7 +484,7 @@ end
 # `arith.negf` is the vector unit's negation of an accumulator for these float
 # vectors, as (type, lanes). For any other it reaches the core compiler as a
 # negation of a vector, which that cannot compile.
-const NEGATED_VECTORS = ((Float32, 16), (Core.BFloat16, 16), (Core.BFloat16, 32))
+const NEGATED_VECTORS = ((Float32, 16), (BFloat16, 16), (BFloat16, 32))
 
 function emit_intrinsic!(kc::KernelContext, block::IR.Block, V, ::typeof(vneg), ops)
     (eltype(V), lanes(V)) in NEGATED_VECTORS || error(

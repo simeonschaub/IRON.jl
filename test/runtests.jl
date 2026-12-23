@@ -710,43 +710,6 @@ end
         @test !occursin("arith.cmpi", ir)
     end
 
-    @testset "`BFloat16` without BFloat16s" begin
-        # Julia has the type, and its `zero`, `isequal` and `hash` are methods of
-        # a package that a kernel need not load.
-        script = """
-        using IRON
-        const T = Tile{Core.BFloat16, Tuple{16}}
-        function halves!(a, b)
-            b[1] = a[1]
-            half = reinterpret(Core.BFloat16, 0x3f00)
-            vstore!(vload(Vec{16, Core.BFloat16}, a, 1) * vbroadcast(Vec{16, Core.BFloat16}, half), b, 1)
-            return nothing
-        end
-        # Integers with the lanes are of their type.
-        function bounded!(a, b)
-            x = vload(Vec{16, Core.BFloat16}, a, 1)
-            vstore!(clamp(ifelse(x > 1, x, 2) * 2, -1, 2) + max(x, 0), b, 1)
-            return nothing
-        end
-        # An unsigned integer of more than 32 bits.
-        wide!(a, b) = (vstore!(vload(Vec{16, Core.BFloat16}, a, 1) + UInt64(2)^40, b, 1); nothing)
-        # A float of another type, which has no common type with `BFloat16` here.
-        mixed!(a, b) = (vstore!(vload(Vec{16, Core.BFloat16}, a, 1) * 0.5f0, b, 1); nothing)
-        for kernel in (halves!, bounded!, wide!, mixed!)
-            of_in, of_out, rt = ObjectFifo{T}("in"), ObjectFifo{T}("out"), Runtime()
-            start!(rt, Worker(kernel, [consumer(of_in), producer(of_out)]))
-            fill!(rt, producer(of_in), 1)
-            drain!(rt, consumer(of_out), 2)
-            println(try generate_mlir(Program(npu2, rt, [T, T])) catch err sprint(showerror, err) end, "\n----")
-        end
-        """
-        halves, bounded, wide, mixed = split(readchomp(`$(Base.julia_cmd()) --startup-file=no --project=$(Base.active_project()) -e $script`), "\n----")
-        @test occursin("memref.load", halves) && occursin("dense<5.000000e-01> : vector<16xbf16>", halves)
-        @test occursin("dense<2.000000e+00> : vector<16xbf16>", bounded) && occursin("dense<-1.000000e+00> : vector<16xbf16>", bounded)
-        @test occursin("dense<1.099510e+12> : vector<16xbf16>", wide)
-        @test occursin("have no common type without BFloat16s: write the number as a `BFloat16`, such as `BFloat16(0.5)`", mixed)
-    end
-
     @testset "extents of a tile" begin
         # They are constants, so that a kernel need not take them as parameters.
         T = Tile{Int32, Tuple{6, 4}}

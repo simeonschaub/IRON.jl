@@ -114,15 +114,13 @@ struct KernelContext
     ctx::IR.Context
     ir::RegionIR.IR
     values::Dict{RegionIR.Value, IR.Value}
-    # Keyed by identity: the same type and bits. A `Dict` would compare and hash
-    # the values, for which `BFloat16` has methods only with BFloat16s loaded.
-    constants::IdDict{Tuple{DataType, Any}, IR.Value}
+    constants::Dict{Tuple{DataType, Any}, IR.Value}
     indices::Dict{Any, IR.Value}
     fifos::Vector{String}
 end
 
 KernelContext(ctx::IR.Context, ir::RegionIR.IR, fifos::Vector{String} = String[]) = KernelContext(
-    ctx, ir, Dict{RegionIR.Value, IR.Value}(), IdDict{Tuple{DataType, Any}, IR.Value}(), Dict{Any, IR.Value}(),
+    ctx, ir, Dict{RegionIR.Value, IR.Value}(), Dict{Tuple{DataType, Any}, IR.Value}(), Dict{Any, IR.Value}(),
     fifos,
 )
 
@@ -193,11 +191,6 @@ function read_slots!(kc::KernelContext, block::IR.Block, os, slots)
     ]
 end
 
-# Whether `type` is one of the float types of MLIR that a kernel has. The MLIR of
-# Julia 1.12 has no `mlirTypeIsAFloat`.
-is_float_type(type::IR.Type) =
-    any(is -> is(type), (IR.isbf16, IR.isf16, IR.isf32, IR.isf64, IR.isf8e4m3fn, IR.isf8e5m2))
-
 # The zero of an MLIR type: of a number, or of each lane of a vector.
 function emit_zero!(kc::KernelContext, block::IR.Block, type::IR.Type)
     value = zero_attr(kc.ctx, type)
@@ -205,7 +198,7 @@ function emit_zero!(kc::KernelContext, block::IR.Block, type::IR.Type)
     return push_result!(block, arith.constant(; value, location = loc(kc.ctx)))
 end
 function zero_attr(ctx::IR.Context, type::IR.Type)
-    is_float_type(type) && return IR.Attribute(API.mlirFloatAttrDoubleGet(ctx, type, 0.0))
+    API.mlirTypeIsAFloat(type) && return IR.Attribute(API.mlirFloatAttrDoubleGet(ctx, type, 0.0))
     (API.mlirTypeIsAInteger(type) || API.mlirTypeIsAIndex(type)) &&
         return IR.Attribute(API.mlirIntegerAttrGet(type, 0))
     API.mlirTypeIsAVector(type) || return nothing
@@ -230,13 +223,8 @@ function float_or_int_attr(ctx::IR.Context, v)
         )
         return IR.Attribute(API.mlirIntegerAttrGet(type, v % Int64))
     end
-    return IR.Attribute(API.mlirFloatAttrDoubleGet(ctx, type, as_double(v)))
+    return IR.Attribute(API.mlirFloatAttrDoubleGet(ctx, type, Float64(v)))
 end
-
-# A `BFloat16` is the upper half of a `Float32`; its own conversions are methods
-# of BFloat16s.
-as_double(v::AbstractFloat) = Float64(v)
-as_double(v::Core.BFloat16) = Float64(reinterpret(Float32, UInt32(reinterpret(UInt16, v)) << 16))
 
 # Tiles are indexed from 1 like any Julia array, memrefs from 0, so every subscript
 # loses one on the way down. A literal index folds here; a computed one costs one
@@ -292,7 +280,7 @@ end
 # integer of more than 24 bits to `BFloat16`, which LLVM makes one through `Float32`,
 # rounded twice.
 
-const NARROW_FLOATS = (Float16, Core.BFloat16)
+const NARROW_FLOATS = (Float16, BFloat16)
 const FLOAT_ARITH = (Base.add_float, Base.sub_float, Base.mul_float, Base.div_float)
 const FLOAT_CONVERSIONS = (Base.fpext, Base.fptrunc, Base.sitofp, Base.uitofp, Base.fptosi, Base.fptoui)
 
@@ -412,7 +400,7 @@ function convert_core_float!(kc::KernelContext, block::IR.Block, x::IR.Value, @n
     f32 = mlir_type(kc.ctx, Float32)
     if S === Float16
         x, S = external_call!(kc, block, "__extendhfsf2", IR.Value[x], f32), Float32
-    elseif S === Core.BFloat16
+    elseif S === BFloat16
         # Exact: a bf16 is the upper half of the f32 of the same value.
         x, S = push_result!(block, arith.extf(x; out = f32, location = loc(kc.ctx))), Float32
     end
@@ -569,7 +557,7 @@ function emit_call!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
 
     args = IR.Value[lookup!(kc, block, o) for o in ops]
     # `===` of floats compares their bits, as integers of their width.
-    if fn === Core.:(===) && all(x -> is_float_type(IR.type(x)), args)
+    if fn === Core.:(===) && all(x -> API.mlirTypeIsAFloat(IR.type(x)), args)
         bits = IR.Type(API.mlirIntegerTypeGet(kc.ctx, bitwidth(value_type(kc, ops[1]))))
         args = IR.Value[push_result!(block, arith.bitcast(x; out = bits, location = loc(kc.ctx))) for x in args]
     end

@@ -263,7 +263,7 @@ and selects on 16-bit lanes. The conversion is exact for every code.
     # Sign-extended; the masks of `bf16_bits` drop the copies of the top bit, and
     # the sign of a code that fills the byte is read from the last of them.
     x = vcast(Vec{N, Int16}, vreinterpret(Vec{N, Int8}, v))
-    return vreinterpret(Vec{N, Core.BFloat16}, bf16_bits(f, x, Val(0), extended_sign(code_bits(f) - 1)))
+    return vreinterpret(Vec{N, BFloat16}, bf16_bits(f, x, Val(0), extended_sign(code_bits(f) - 1)))
 end
 
 # The 16-bit integer operations of the decoder are all vector instructions at 32
@@ -278,4 +278,4 @@ const DECODE_LANES = 32
 @inline convert_lanes(f::MicrofloatFormat, ::Type{V}, v::Vec) where {V <: Vec} =
     decode_lanes(Val(is_bf16_subset(f)), f, V, v)
 @inline decode_lanes(::Val, f, ::Type{V}, v) where {V <: Vec} = vcast(V, v)
-@inline decode_lanes(::Val{true}, f, ::Type{Vec{DECODE_LANES, Core.BFloat16}}, v) = decode(f, v)
+@inline decode_lanes(::Val{true}, f, ::Type{Vec{DECODE_LANES, BFloat16}}, v) = decode(f, v)

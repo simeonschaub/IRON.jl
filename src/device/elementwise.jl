@@ -7,7 +7,7 @@
 # lanes: the bits of a float as integer lanes, and `BFloat16` multiply-accumulates.
 
 # The floats whose lanes the vector unit computes with.
-const UnitFloat = Union{Float32, Core.BFloat16}
+const UnitFloat = Union{Float32, BFloat16}
 
 # The element type of the lanes that an operand, a vector or a number, has or fills.
 lane_type(::Vec{N, T}) where {N, T} = T
@@ -15,7 +15,7 @@ lane_type(x::Number) = typeof(x)
 
 # The signed integer as wide as `T`, whose lanes hold the bits of lanes of `T`.
 lane_bits(::Type{Float32}) = Int32
-lane_bits(::Type{Core.BFloat16}) = Int16
+lane_bits(::Type{BFloat16}) = Int16
 
 # `vrejected(Vec{N,T}, Val(why))` stops the compilation of its kernel with the
 # message `why`: what a method for `Vec`s is when the vector unit cannot do what
@@ -102,7 +102,7 @@ const ORDERED_VECTORS = ((8, 64), (16, 32), (16, 64), (32, 16))
     why = "`$f` does not compile for Vec{$N, $T}: of integers, the vector unit has it for $shapes"
     return Expr(:block, inline, :(return vrejected(Vec{N, T}, Val(Symbol($why)))))
 end
-@inline function Base.sign(a::Vec{N, Core.BFloat16}) where {N}
+@inline function Base.sign(a::Vec{N, BFloat16}) where {N}
     none, unit = zero(a), one(a)
     return ifelse(a < none, -unit, ifelse(none < a, unit, a))
 end
@@ -161,17 +161,17 @@ for op in (:<, :<=, :(==), :!=)
         @inline Base.$op(a::Vec{N, Float32}, b::Vec{N, Float32}) where {N} = $op(float_order(a), float_order(b))
         @inline function Base.$op(a::Vec{N, T}, b::Vec{N, S}) where {N, T, S}
             signs_differ(T, S) && return vrejected(Vec{N, Bool}, SIGNS_DIFFER)
-            V = Vec{N, lanes_type(T, S)}
+            V = Vec{N, promote_type(T, S)}
             return $op(V(a), V(b))
         end
         @inline function Base.$op(a::Vec{N, T}, b::Number) where {N, T}
             signs_differ(T, typeof(b)) && return vrejected(Vec{N, Bool}, SIGNS_DIFFER)
-            V = Vec{N, lanes_type(T, typeof(b))}
+            V = Vec{N, promote_type(T, typeof(b))}
             return $op(V(a), V(b))
         end
         @inline function Base.$op(a::Number, b::Vec{N, T}) where {N, T}
             signs_differ(typeof(a), T) && return vrejected(Vec{N, Bool}, SIGNS_DIFFER)
-            V = Vec{N, lanes_type(typeof(a), T)}
+            V = Vec{N, promote_type(typeof(a), T)}
             return $op(V(a), V(b))
         end
     end
@@ -183,7 +183,7 @@ Base.ifelse(mask::Vec{N, Bool}, a::Vec{N, T}, b::Vec{N, T}) where {N, T} = vsele
     return vreinterpret(Vec{N, Float32}, vselect(mask, vreinterpret(I, a), vreinterpret(I, b)))
 end
 @inline function Base.ifelse(mask::Vec{N, Bool}, a::Union{Vec{N}, Number}, b::Union{Vec{N}, Number}) where {N}
-    V = Vec{N, lanes_type(lane_type(a), lane_type(b))}
+    V = Vec{N, promote_type(lane_type(a), lane_type(b))}
     return ifelse(mask, V(a), V(b))
 end
 
@@ -291,7 +291,7 @@ for f in (:muladd, :fma)
 end
 
 @inline function lanes_fma(::Val{N}, a, b, c) where {N}
-    V = Vec{N, lanes_type(lane_type(a), lane_type(b), lane_type(c))}
+    V = Vec{N, promote_type(lane_type(a), lane_type(b), lane_type(c))}
     return vfma(V(a), V(b), V(c))
 end
 
@@ -347,7 +347,7 @@ end
 end
 
 # A quotient by a number is a product with its reciprocal, which the host takes.
-const LaneScalar = Union{Float32, Core.BFloat16, Float16, Integer}
+const LaneScalar = Union{Float32, BFloat16, Float16, Integer}
 Base.:/(a::Vec{N, Float32}, b::LaneScalar) where {N} = a * inv(Float32(b))
 
 # --- rounding to integers ------------------------------------------------------------------
@@ -468,30 +468,30 @@ end
 # The vector unit computes in `Float32` whatever it does to `BFloat16` lanes, and
 # rounds the result. These are computed there the same way, for the 16 lanes that
 # a vector of `Float32` has.
-@generated function as_float32(f, x::Vec{N, Core.BFloat16}, more::Vec{N, Core.BFloat16}...) where {N}
+@generated function as_float32(f, x::Vec{N, BFloat16}, more::Vec{N, BFloat16}...) where {N}
     inline = Expr(:meta, :inline)
     why = "`$(f.instance)` of BFloat16 lanes is computed as Float32, 16 lanes at a time, and is not for Vec{$N, BFloat16}"
-    N == 16 || return Expr(:block, inline, :(return vrejected(Vec{N, Core.BFloat16}, Val(Symbol($why)))))
+    N == 16 || return Expr(:block, inline, :(return vrejected(Vec{N, BFloat16}, Val(Symbol($why)))))
     wide = :(Vec{16, Float32})
-    return Expr(:block, inline, :(return Vec{16, Core.BFloat16}(f($wide(x), map($wide, more)...))))
+    return Expr(:block, inline, :(return Vec{16, BFloat16}(f($wide(x), map($wide, more)...))))
 end
 for f in (:inv, :exp, :exp2, :tanh, :round, :floor, :ceil, :trunc)
-    @eval @inline Base.$f(x::Vec{N, Core.BFloat16}) where {N} = as_float32($f, x)
+    @eval @inline Base.$f(x::Vec{N, BFloat16}) where {N} = as_float32($f, x)
 end
 for f in (:inverse_sqrt, :logistic)
-    @eval @inline $f(x::Vec{N, Core.BFloat16}) where {N} = as_float32($f, x)
+    @eval @inline $f(x::Vec{N, BFloat16}) where {N} = as_float32($f, x)
 end
-@inline Base.:/(a::Vec{N, Core.BFloat16}, b::Vec{N, Core.BFloat16}) where {N} = as_float32(/, a, b)
-@inline Base.abs(a::Vec{16, Core.BFloat16}) = as_float32(abs, a)
-@inline Base.copysign(a::Vec{16, Core.BFloat16}, b::Vec{16, Core.BFloat16}) = as_float32(copysign, a, b)
+@inline Base.:/(a::Vec{N, BFloat16}, b::Vec{N, BFloat16}) where {N} = as_float32(/, a, b)
+@inline Base.abs(a::Vec{16, BFloat16}) = as_float32(abs, a)
+@inline Base.copysign(a::Vec{16, BFloat16}, b::Vec{16, BFloat16}) = as_float32(copysign, a, b)
 
 # The root of `BFloat16` lanes needs the reciprocal root in two limbs only.
-@inline function Base.sqrt(x::Vec{16, Core.BFloat16})
+@inline function Base.sqrt(x::Vec{16, BFloat16})
     wide = Vec{16, Float32}(x)
     inverse = inverse_sqrt(wide)
     high, low = bf16_limbs(inverse)
-    root = Vec{16, Core.BFloat16}(bf16_muladd(x, high, bf16_muladd(x, low, zero(inverse))))
+    root = Vec{16, BFloat16}(bf16_muladd(x, high, bf16_muladd(x, low, zero(inverse))))
     same = root_is_operand(wide)
     return vselect(same[2], x, vselect(same[1], x, root))
 end
-Base.sqrt(x::Vec{N, Core.BFloat16}) where {N} = as_float32(sqrt, x)
+Base.sqrt(x::Vec{N, BFloat16}) where {N} = as_float32(sqrt, x)

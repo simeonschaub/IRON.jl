@@ -67,7 +67,7 @@ only converts as a vector (see [`vconvert`](@ref)).
 The float types Julia and LLVM handle natively, and so the ones a microfloat's
 scalar conversions are overlaid for.
 """
-const STANDARD_FLOATS = (Float16, Core.BFloat16, Float32, Float64)
+const STANDARD_FLOATS = (Float16, BFloat16, Float32, Float64)
 
 # An extension adding a microfloat type routes both directions of scalar conversion
 # against STANDARD_FLOATS to `convert_float`, replacing the software conversions its

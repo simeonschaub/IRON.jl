@@ -296,29 +296,6 @@ Base.transpose(a::Mat) = vtranspose(a)
 Splat `x` across `N` lanes.
 """
 Vec{N, T}(x::Number) where {N, T} = vbroadcast(Vec{N, T}, convert(T, x))
-# An integer in `BFloat16` lanes, converted by Julia's intrinsic, for which a
-# kernel need not load BFloat16s.
-Vec{N, Core.BFloat16}(x::Base.BitSigned) where {N} = vbroadcast(Vec{N, Core.BFloat16}, Core.Intrinsics.sitofp(Core.BFloat16, x))
-Vec{N, Core.BFloat16}(x::Base.BitUnsigned) where {N} = vbroadcast(Vec{N, Core.BFloat16}, Core.Intrinsics.uitofp(Core.BFloat16, x))
-Vec{N, Core.BFloat16}(x::Bool) where {N} = vbroadcast(Vec{N, Core.BFloat16}, Core.Intrinsics.uitofp(Core.BFloat16, x % UInt8))
-
-# The element type of lanes of `T` with lanes or a number of `S`: what
-# `promote_type` gives, and for `BFloat16` and an integer `BFloat16`, which is
-# BFloat16s' rule as well, so that it holds without the package.
-lanes_type(@nospecialize(T), @nospecialize(S)) =
-    T === Core.BFloat16 && S <: Integer ? T : S === Core.BFloat16 && T <: Integer ? S : promote_type(T, S)
-lanes_type(@nospecialize(T), @nospecialize(S), @nospecialize(U)) = lanes_type(lanes_type(T, S), U)
-# Without BFloat16s, that of `BFloat16` and another float is `AbstractFloat`, which
-# lanes cannot have. The operation is rejected, and gives `BFloat16` lanes, so that
-# the rest of the kernel has its types until the compiler reaches the rejection.
-const NO_COMMON_LANES = Val(
-    Symbol(
-        "`BFloat16` lanes and a float of another type have no common type without \
-        BFloat16s: write the number as a `BFloat16`, such as `BFloat16(0.5)`, or load BFloat16s"
-    )
-)
-Vec{N, AbstractFloat}(x::Number) where {N} = vrejected(Vec{N, Core.BFloat16}, NO_COMMON_LANES)
-Vec{N, AbstractFloat}(v::Vec{N}) where {N} = vrejected(Vec{N, Core.BFloat16}, NO_COMMON_LANES)
 
 """
     Vec{N,T}(v::Vec{N,S}) -> Vec{N,T}
@@ -333,15 +310,15 @@ Convert `v` lane-wise to `T`.
 for op in (:+, :-, :*, :/, :max, :min)
     @eval begin
         @inline function Base.$op(a::Vec{N, T}, b::Vec{N, S}) where {N, T, S}
-            V = Vec{N, lanes_type(T, S)}
+            V = Vec{N, promote_type(T, S)}
             return $op(V(a), V(b))
         end
         @inline function Base.$op(a::Vec{N, T}, b::Number) where {N, T}
-            V = Vec{N, lanes_type(T, typeof(b))}
+            V = Vec{N, promote_type(T, typeof(b))}
             return $op(V(a), V(b))
         end
         @inline function Base.$op(a::Number, b::Vec{N, T}) where {N, T}
-            V = Vec{N, lanes_type(typeof(a), T)}
+            V = Vec{N, promote_type(typeof(a), T)}
             return $op(V(a), V(b))
         end
     end
@@ -381,19 +358,19 @@ end
 # to the product in `Float32`.
 
 # `a * b + acc` for `BFloat16` lanes, in `Float32`.
-@inline bf16_muladd(a::Vec{N, Core.BFloat16}, b::Vec{N, Core.BFloat16}, acc::Vec{N, Float32}) where {N} =
+@inline bf16_muladd(a::Vec{N, BFloat16}, b::Vec{N, BFloat16}, acc::Vec{N, Float32}) where {N} =
     muladd(Vec{N, Float32}(a), Vec{N, Float32}(b), acc)
 
 # The two limbs of `x`.
 @inline function bf16_limbs(x::Vec{N, Float32}) where {N}
-    high = Vec{N, Core.BFloat16}(x)
-    return high, Vec{N, Core.BFloat16}(x - Vec{N, Float32}(high))
+    high = Vec{N, BFloat16}(x)
+    return high, Vec{N, BFloat16}(x - Vec{N, Float32}(high))
 end
 
 # The constant with the bits `u` in every lane, made from a `Float32` vector so
 # that it is a `BFloat16` operand of a multiply like any other.
 @inline bf16_constant(x::Vec{N, Float32}, u::UInt16) where {N} =
-    Vec{N, Core.BFloat16}(zero(x) + reinterpret(Float32, UInt32(u) << 16))
+    Vec{N, BFloat16}(zero(x) + reinterpret(Float32, UInt32(u) << 16))
 
 # The limits of `exp` on `Float32` lanes, between which its result is finite and
 # not subnormal.
@@ -437,7 +414,7 @@ end
 # `2^y` for `y` between the limits of `EXP2_RANGE`, and `none`, a vector of zeros.
 @inline function exp2_scaled(none::Vec{N, Float32}, y::Vec{N, Float32}) where {N}
     rounded = y + 12582912.0f0
-    k = Vec{N, Core.BFloat16}(rounded - 12582912.0f0)
+    k = Vec{N, BFloat16}(rounded - 12582912.0f0)
     fhigh, flow = bf16_limbs(y - Vec{N, Float32}(k))
     # Horner's rule; the leading coefficient is a `BFloat16`.
     p = bf16_muladd(fhigh, bf16_constant(y, 0x3c1d), none + 0.0559063815f0)
@@ -460,12 +437,12 @@ const FLOAT_INVERSE_ERROR = 3.0e-7
 @inline function bf16_limbs3(x::Vec{N, Float32}) where {N}
     high, rest = bf16_limb(x)
     middle, rest = bf16_limb(rest)
-    return high, middle, Vec{N, Core.BFloat16}(rest)
+    return high, middle, Vec{N, BFloat16}(rest)
 end
 
 # `x` rounded to a `BFloat16`, and what the rounding left.
 @inline function bf16_limb(x::Vec{N, Float32}) where {N}
-    limb = Vec{N, Core.BFloat16}(x)
+    limb = Vec{N, BFloat16}(x)
     return limb, x - Vec{N, Float32}(limb)
 end
 
@@ -512,14 +489,14 @@ const INVERSE_ESTIMATE = 0x7ef2fc00 % Int32
     a = bf16_limbs3(zero(x) - vreinterpret(Vec{N, Float32}, magnitude))
     estimate = vreinterpret(Vec{N, Float32}, INVERSE_ESTIMATE - magnitude)
     # A Newton step, y + y * e with e = 1 - |x| * y, squares the error: to 0.3 %.
-    y0 = Vec{N, Core.BFloat16}(estimate)
+    y0 = Vec{N, BFloat16}(estimate)
     e = bf16_muladd(a[2], y0, bf16_muladd(a[1], y0, unit))
-    y = bf16_muladd(y0, Vec{N, Core.BFloat16}(e), Vec{N, Float32}(y0))
+    y = bf16_muladd(y0, Vec{N, BFloat16}(e), Vec{N, Float32}(y0))
     # The next, y + y * (e + e^2), cubes it. Here e is computed in full; the
     # correction is small and needs less.
     ylimbs = bf16_limbs3(y)
     e = limbs_muladd(a, ylimbs, unit)
-    ehigh = Vec{N, Core.BFloat16}(e)
+    ehigh = Vec{N, BFloat16}(e)
     thigh, tlow = bf16_limbs(bf16_muladd(ehigh, ehigh, e))
     y = bf16_muladd(ylimbs[1], tlow, bf16_muladd(ylimbs[2], thigh, bf16_muladd(ylimbs[1], thigh, y)))
     return vreinterpret(Vec{N, Float32}, vreinterpret(Vec{N, Int32}, y) + sign)

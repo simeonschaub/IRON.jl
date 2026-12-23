@@ -98,7 +98,7 @@ function packed_unpack_obstacle(f, @nospecialize(V), @nospecialize(T), k)
     why = packing_obstacle(F, f)
     why === nothing || return why
     bits = code_bits(f)
-    V === Vec{UNIT_LANES, Core.BFloat16} ||
+    V === Vec{UNIT_LANES, BFloat16} ||
         return "packed codes unpack to Vec{$UNIT_LANES, BFloat16}, not $V"
     group = UNIT_LANES * bytes_per_unit(bits)
     size(T)[1] % group == 0 || return "the first dimension of $T is not a multiple of \

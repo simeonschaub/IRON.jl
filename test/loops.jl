@@ -490,8 +490,7 @@ end
     end
 end
 
-# `invoke` accepts a Method starting in Julia 1.12.
-VERSION >= v"1.12" && @testset "steprange_last agrees with Base" begin
+@testset "steprange_last agrees with Base" begin
     # Check every 8-bit triple and sample wider types near zero and both limits.
     for T in (Int8, UInt8)
         @test steprange_last_mismatches(typemin(T):typemax(T)) == 0

@@ -3,7 +3,6 @@
 # lower precision to `BFloat16`, and the core programs that hold a tile of the
 # result while the operand tiles that contribute to it go by.
 
-const BFloat16 = Core.BFloat16
 
 """
     acctype(T) -> Type

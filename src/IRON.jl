@@ -67,6 +67,7 @@ using MLIR.Dialects: arith, math, scf, memref, vector
 import RegionIR
 using RegionIR: @k_str
 using Adapt: Adapt, adapt
+using BFloat16s: BFloat16
 using CompilerCaching: ObjCache
 using GPUArraysCore: GPUArraysCore, AbstractGPUArray, @allowscalar
 using LinearAlgebra: LinearAlgebra, mul!

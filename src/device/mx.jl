@@ -148,7 +148,7 @@ function mx_unpack_obstacle(f, @nospecialize(V), @nospecialize(T), k)
     why = mx_obstacle(F, f)
     why === nothing || return why
     bits = code_bits(f)
-    V === Vec{UNIT_LANES, Core.BFloat16} ||
+    V === Vec{UNIT_LANES, BFloat16} ||
         return "an MX block unpacks to Vec{$UNIT_LANES, BFloat16}, not $V"
     size(T)[1] % mx_superblock_bytes(bits) == 0 || return "the first dimension of $T is \
         not a multiple of the $(mx_superblock_bytes(bits)) bytes of a superblock"
