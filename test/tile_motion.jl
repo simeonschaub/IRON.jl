@@ -92,6 +92,30 @@ module MovedLoads
         return nothing
     end
 
+    # Tiles of `Float32` on streams of `Int8`, which a core keeps in buffers:
+    # those of `w` and `x` take turns in one. Found by the tile agent.
+    function turns!(y, w, x, a, b, tiles)
+        j = nt.bid(1)
+        nt.store(y, (1, j), Float32.(nt.load(a, (1, j), tiles) .+ nt.load(b, (1, 1), tiles)))
+        for i in 1:nt.num_tiles(w, 1, tiles)
+            nt.store(y, (i, j), nt.load(w, (i, 1), tiles) .+ 1.0f0)
+            nt.store(y, (i, j), nt.load(x, (1, j), tiles) .+ 1.0f0)
+        end
+        return nothing
+    end
+
+    # A small tile and a large one on the stream that a column shares: with
+    # the large one before the loop, the objects of that stream are smaller.
+    function objects!(y, z, u, v, x, tiles)
+        M, tn = tiles
+        j = nt.bid(1)
+        nt.store(z, (1, j), nt.load(v, (1, 1), (16, tn)) .+ 1.0f0)
+        for i in 1:nt.num_tiles(x, 1, (M, tn))
+            nt.store(y, (i, j), nt.load(x, (i, j), (M, tn)) .+ nt.load(u, (1, 1), (M, tn)))
+        end
+        return nothing
+    end
+
     # Two loads on the stream of a core's own grid points.
     function two_own!(y, w, x, z, tiles)
         M, tn = tiles
@@ -287,9 +311,27 @@ end
     end
 
     @testset "loads that stay, and why" begin
-        # Two loads on one stream in the loop: the tile of one would need a buffer.
-        x, z, w = loads(MovedLoads.two_own!, Tuple{A(2), A(2), A(2), A(2), tiles})
-        @test x[2] == z[2] == [1] && all(l -> occursin("could be moved at the price of a buffer of 2048 bytes", l[3]), (x, z))
+        # A tile that would hold a buffer for all of the loop, which it shares
+        # as the kernel is written: the load stays, and the kernel is as large as it was.
+        memory(kernel) = IRON.planned_bytes(kernel.f, kernel.argtypes, kernel.ir, IRON.read_kernel(kernel.ir)...).design
+        for (shape, bytes, more) in (((32, 16), 14400, 16448), ((64, 40), 61504, 71744))
+            types = Tuple{A(2), A(2), A(2), A(2, Int8), A(2, Int8), C(shape)}
+            kernel, written = IRON.tile_kernel(MovedLoads.turns!, types), IRON.tile_kernel(MovedLoads.turns!, types; distinct = false)
+            @test isempty(kernel.moved) && memory(kernel) == memory(written) == bytes
+            @test only(values(kernel.stays)) == "before that loop its tile is in use for all of the loop, and a core would need \
+                $more bytes of memory for $bytes now"
+            @test length(IRON.kernel_design(kernel).pool) == 1
+        end
+        # Two loads on one stream in the loop: the first is in a buffer wherever it is, so both move.
+        @test loads(MovedLoads.two_own!, Tuple{A(2), A(2), A(2), A(2), tiles}) == [(3, [], [1]), (4, [], [1]), (2, [1], nothing)]
+        own = Tuple{A(2), A(2), A(2), A(2), tiles}
+        @test memory(IRON.tile_kernel(MovedLoads.two_own!, own)) == memory(IRON.tile_kernel(MovedLoads.two_own!, own; distinct = false))
+        # Smaller objects of a stream may pay for a buffer.
+        types = Tuple{A(2), A(2), A(2), A(2), A(2), C((64, 32))}
+        kernel, written = IRON.tile_kernel(MovedLoads.objects!, types), IRON.tile_kernel(MovedLoads.objects!, types; distinct = false)
+        @test length(kernel.moved) == 1 && memory(kernel) < memory(written)
+        @test IRON.design_streams([kernel]).chunks[IRON.SHARED_STREAM] * 4 == 2048
+        @test IRON.design_streams([written]).chunks[IRON.SHARED_STREAM] * 4 == 8192
         # Under a condition.
         w, x = loads(MovedLoads.counted!, Tuple{A(2), A(2), A(2), Int, Int, tiles})
         @test x[2] == [1] && occursin("under a condition", x[3]) && w == (2, [1], nothing)
@@ -299,9 +341,10 @@ end
         moved = report(MovedLoads.used!, y, ws, xs, nt.Constant(:read), nt.Constant((32, 16)))
         @test occursin("moved before loop 1: its tile is the same in every iteration, and is loaded once", moved)
         @test !occursin("the same tile", moved) && !occursin("stays in loop", moved)
-        stays = report(MovedLoads.two_own!, y, ws, xs, host(zeros(Float32, 32, 64)), nt.Constant((32, 16)))
-        @test count("stays in loop 1, where its tile is the same in every iteration: the load at", stays) == 2
-        @test count("the same tile 3 times in loop 1", stays) == 2 && !occursin("moved before", stays)
+        stays = report(MovedLoads.turns!, y, ws, xs, host(zeros(Int8, 32, 64)), host(zeros(Int8, 32, 16)), nt.Constant((32, 16)))
+        @test occursin("stays in loop 3, where its tile is the same in every iteration: before that loop its tile is in use", stays)
+        @test occursin("a core would need 16448 bytes of memory for 14400 now", stays)
+        @test occursin("the same tile 3 times in loop 3", stays) && !occursin("moved before", stays)
         shared = report(MovedLoads.used!, xs, host(zeros(Float32, 32, 16)), xs, nt.Constant(:read), nt.Constant((32, 16)))
         @test occursin("stays in loop 1", shared) && occursin("two arrays of the call may share a buffer", shared)
     end
@@ -383,6 +426,20 @@ if npu_present()
             quiet(() -> @npu grid = (4,) MovedLoads.repeated!(y, NPUArray(W2), NPUArray(X2), parts, nt.Constant((32, 16, 64))))
             @test Array(y) == parts .* (Float32.(W2) * Float32.(X2))
         end
+        # A load that stays for the buffer it would hold, in a kernel that only fits that way.
+        # With streams of `Int32`, which a core can convert, it needs the same memory.
+        for (tm, tn) in ((32, 16), (64, 40))
+            X3 = Float32.(rand(rng, -4:4, tm, 4tn))
+            y, w = NPUArray{Float32}(undef, 3tm, 4tn), NPUArray(zeros(Float32, 3tm, tn))
+            a, b = NPUArray(ones(Int32, tm, 4tn)), NPUArray(ones(Int32, tm, tn))
+            quiet(() -> @npu grid = (4,) MovedLoads.turns!(y, w, NPUArray(X3), a, b, nt.Constant((tm, tn))))
+            @test Array(y) == repeat(X3 .+ 1, 3, 1)
+        end
+        # A large tile that is moved, and arrives in the smaller objects that its stream then has.
+        U, V, X4 = (Float32.(rand(rng, -4:4, m, n)) for (m, n) in ((64, 32), (16, 32), (192, 128)))
+        y, z = NPUArray{Float32}(undef, 192, 128), NPUArray{Float32}(undef, 16, 128)
+        quiet(() -> @npu grid = (4,) MovedLoads.objects!(y, z, NPUArray(U), NPUArray(V), NPUArray(X4), nt.Constant((64, 32))))
+        @test Array(y) == X4 .+ repeat(U, 3, 4) && Array(z) == repeat(V .+ 1, 1, 4)
         x = NPUArray(X)
         quiet(() -> @npu grid = (4,) MovedLoads.used!(x, NPUArray(W[1:32, :]), x, nt.Constant(:read), nt.Constant((32, 16))))
         @test Array(x) == X .+ repeat(W[1:32, :], 1, 4)

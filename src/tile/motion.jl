@@ -2,13 +2,13 @@
 #
 # A load in a loop whose counter its index does not use is of the same tile in
 # every iteration, and a launch sends that tile once for each. `move_loads!`
-# moves such a load before its loop (`RegionIR.licm!`), where that is right and
-# costs a core no memory. It runs between two readings of the kernel
-# (`read_kernel`): the first says which stream every load is on, and the
-# second reads the loads where they are afterwards, so that the streams, the
-# buffers and the transfers of a launch follow from the new places.
+# moves such a load before its loop where that is right and a core needs no
+# more memory for it. It moves one load at a time, reads the kernel again
+# (`read_kernel`) and plans a core for it (`planned_bytes`), so that the
+# streams, the buffers and the transfers of a launch follow from where the
+# loads are, and puts back a load whose move makes the core larger.
 #
-# What makes it right is the summary of `nputile.load` (`load_summary`). A
+# What makes a move right is the summary of `nputile.load` (`load_summary`). A
 # load reads its array as it is when the launch starts, unless the kernel
 # stores into that array, so a load of an array that is only loaded from has
 # no place among the other operations. Its tile is a new one each time, which
@@ -92,57 +92,136 @@ function load_summary(ir::RegionIR.IR, op::RegionIR.Op)
 end
 
 """
-    move_loads!(ir, accesses, loops) -> (moved, stays)
+    planned_bytes(f, argtypes, ir, reader, order) -> Union{NamedTuple, Nothing}
+
+The memory that a core of a design of this kernel alone needs for the kernel
+as `reader` read it from `ir`: its streams, the tiles it keeps and its header
+(see `core_bytes`). `full` is with two objects of results, and `design` with
+the one object that a design has where two do not fit (see `TileDesign`).
+`nothing` for a kernel that cannot be planned as it is.
+"""
+function planned_bytes(@nospecialize(f), @nospecialize(argtypes), ir::RegionIR.IR, reader::KernelReader, order::Vector{Any})
+    kernel = TileKernel(
+        UInt(0), f, argtypes, ir, reader.accesses, reader.loops, order, Int[], Int[], Int[], reader.axes, TileView[],
+        Dict{RegionIR.Op, Vector{Int}}(), Dict{RegionIR.Op, String}(), Tuple{Int, Int}[],
+    )
+    return try
+        streams = design_streams(TileKernel[kernel])
+        core = core_plan(kernel, streams)
+        shared = any(a -> access_slot(a) == SHARED_STREAM, kernel.accesses)
+        # The plan is of this reading only.
+        @lock CORE_PLANS_LOCK delete!(CORE_PLANS, core.key)
+        needed(results) = core_bytes(streams, core_pool([core]), HEADER_FIXED + length(core.fields); shared, results).total
+        full = needed(2)
+        (; full, design = full + TILE_STACK + TILE_CORE_DATA <= CORE_MEMORY ? full : needed(1))
+    catch e
+        e isa KernelError || rethrow()
+        nothing
+    end
+end
+
+# The operations that have to move before `loop` for the load `op` to be
+# there, in their order, with the load last: what its index is computed from
+# in the loop, if only indices are computed from that (`indices`) and it may
+# run before the loop; `nothing` if the load cannot be there.
+function moves_with(ir::RegionIR.IR, layout::CodeLayout, indices::Set{RegionIR.Op}, op::RegionIR.Op, loop::RegionIR.Op)
+    found = RegionIR.Op[]
+    function visit(o)
+        o in found && return true
+        layout.parent[o] == loop || return false
+        effects = RegionIR.effects(ir, o)
+        (effects.speculatable && effects.repeatable && effects.memory === :none) || return false
+        for x in RegionIR.operands(ir, o)
+            x isa RegionIR.Value || continue
+            d = RegionIR.def(ir, x)
+            maker = defined_by(ir, x)
+            (maker === nothing || !(maker == loop || inside(layout, maker, loop))) && continue
+            (d isa RegionIR.ResultOf && maker in indices && visit(maker)) || return false
+        end
+        push!(found, o)
+        return true
+    end
+    return visit(op) ? found : nothing
+end
+
+"""
+    move_loads!(f, argtypes, ir, reader, order) -> (reader, order, moved, stays)
 
 Move the loads of the tile kernel `ir` out of the loops that their tiles do
-not depend on, where that costs a core no memory: no other load in the loop is
-on the stream of the load, so that its tile can stay where it arrives for all
-of the loop. `accesses` and `loops` are those read from `ir` before.
+not depend on, where a core then needs no more memory than before. `reader`
+and `order` are what `read_kernel` gave for `ir`, and those returned are for
+`ir` as it is left.
+
+A load is moved before the innermost loop around it, alone, and the kernel is
+read and planned again. Its tile is in use for the whole loop from there: in a
+buffer of its own where it shared one before, or in an object of its stream
+that another load of the loop then has to leave for a buffer. If the core is
+larger for it (`planned_bytes`), the load is put back. One that stays moved is
+tried on the next loop. The kernel is planned once for every loop that a load
+is tried on, and not at all if it has no such load.
 
 `moved` has, for every load that was moved, the numbers of the loops it left,
 the innermost first. `stays` says of the other loads whose tile does not depend
 on the loop they are in why they are still in it.
 """
-function move_loads!(ir::RegionIR.IR, accesses::Vector{TileAccess}, loops::Vector{KernelLoop})
+function move_loads!(@nospecialize(f), @nospecialize(argtypes), ir::RegionIR.IR, reader::KernelReader, order::Vector{Any})
     moved, stays = Dict{RegionIR.Op, Vector{Int}}(), Dict{RegionIR.Op, String}()
-    any(a -> a.kind === :load && !isempty(a.loops) && !depends_on(a, LoopCounter(last(a.loops))), accesses) || return moved, stays
-    access_of = Dict{RegionIR.Op, TileAccess}(a.op => a for a in accesses)
-    number = Dict{RegionIR.Op, Int}(loop.op => loop.number for loop in loops)
+    stuck(a) = a.kind === :load && !isempty(a.loops) && !depends_on(a, LoopCounter(last(a.loops)))
+    any(stuck, reader.accesses) || return reader, order, moved, stays
     # What only indices are computed from is the host's: it may move with a load.
     indices = index_only_ops(ir)
+    bytes = planned_bytes(f, argtypes, ir, reader, order)
     priced = Dict{RegionIR.Op, String}()
-    function free(op, loop)
-        RegionIR.kind(ir, op) == k"nputile.load" || return op in indices
-        a = get(access_of, op, nothing)
-        l = get(number, loop, nothing)
-        (a === nothing || l === nothing) && return false
-        slot = access_slot(a)
-        other = findfirst(b -> b.kind === :load && b.op != op && l in b.loops && access_slot(b) == slot, accesses)
-        other === nothing && return true
-        priced[op] = "the load at $(accesses[other].line) is on its stream in that loop, so it could be moved at the price of \
-            a buffer of $(tile_bytes(a)) bytes"
-        return false
+    tried = Set{Tuple{RegionIR.Op, Int}}()
+    while bytes !== nothing
+        a = findfirst(a -> stuck(a) && !((a.op, last(a.loops)) in tried), reader.accesses)
+        a === nothing && break
+        a = reader.accesses[a]
+        push!(tried, (a.op, last(a.loops)))
+        loop = reader.loops[last(a.loops)].op
+        layout = CodeLayout(ir)
+        together = moves_with(ir, layout, indices, a.op, loop)
+        together === nothing && continue
+        # Where each was: before the operation that followed it.
+        places = map(together) do op
+            siblings = collect(RegionIR.ops(ir, layout.region[op]))
+            siblings[findfirst(==(op), siblings) + 1]
+        end
+        RegionIR.batch!(() -> foreach(op -> RegionIR.move!(ir, op, RegionIR.before(loop)), together), ir)
+        there, order_there = read_kernel(ir)
+        needed = planned_bytes(f, argtypes, ir, there, order_there)
+        if needed !== nothing && needed.full <= bytes.full
+            reader, order, bytes = there, order_there, needed
+            push!(get!(() -> Int[], moved, a.op), last(a.loops))
+        else
+            RegionIR.batch!(ir) do
+                for (op, next) in Iterators.reverse(collect(zip(together, places)))
+                    RegionIR.move!(ir, op, RegionIR.before(next))
+                end
+            end
+            priced[a.op] = needed === nothing ? "the kernel cannot be planned with it before that loop" :
+                "before that loop its tile is in use for all of the loop, and a core would need $(needed.design) bytes \
+                of memory for $(bytes.design) now"
+        end
     end
-    RegionIR.licm!(ir; filter = free)
     layout = CodeLayout(ir)
     classes = TileClasses(ir)
-    for a in accesses
-        (a.kind === :load && !isempty(a.loops)) || continue
-        around = Int[l for l in a.loops if inside(layout, a.op, loops[l].op)]
-        length(around) < length(a.loops) && (moved[a.op] = reverse(setdiff(a.loops, around)))
-        (isempty(around) || depends_on(a, LoopCounter(last(around)))) && continue
+    for a in reader.accesses
+        stuck(a) || continue
         changer = tile_changer(ir, a.op, classes)
         stays[a.op] = if (bound = load_bound(ir, a.op)) !== nothing
             bound
         elseif changer !== nothing
             "an iteration needs a tile of its own, because of what is done with it at $(kernel_line(ir, changer))"
+        elseif bytes === nothing
+            "the kernel cannot be planned for a design of its own, so no move was tried"
         elseif haskey(priced, a.op)
             priced[a.op]
-        elseif layout.parent[a.op] != loops[last(around)].op
+        elseif layout.parent[a.op] != reader.loops[last(a.loops)].op
             "it is under a condition in that loop, and would be loaded where the condition does not hold"
         else
             "its index is computed in that loop"
         end
     end
-    return moved, stays
+    return reader, order, moved, stays
 end

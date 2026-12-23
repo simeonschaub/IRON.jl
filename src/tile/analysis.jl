@@ -552,18 +552,15 @@ here. Everything that keeps the kernel from being compiled is collected and
 thrown as one [`KernelError`](@ref), with the lines of the kernel.
 
 With `distinct`, a load whose tile is the same in every iteration of a loop is
-moved before it where that is free (see `move_loads!`), which takes the arrays
-of the kernel to be different ones: `apart` lists the pairs of arguments that
-a call must not give one buffer for.
+moved before it where a core needs no more memory for it (see `move_loads!`),
+which takes the arrays of the kernel to be different ones: `apart` lists the
+pairs of arguments that a call must not give one buffer for.
 """
 function tile_kernel(@nospecialize(f), @nospecialize(argtypes); splice = nothing, distinct::Bool = true)
     ir = tile_kernel_ir(f, argtypes; splice, distinct)
     reader, order = read_kernel(ir)
     moved, stays = Dict{RegionIR.Op, Vector{Int}}(), Dict{RegionIR.Op, String}()
-    if isempty(reader.problems)
-        moved, stays = move_loads!(ir, reader.accesses, reader.loops)
-        isempty(moved) || ((reader, order) = read_kernel(ir))
-    end
+    isempty(reader.problems) && ((reader, order, moved, stays) = move_loads!(f, argtypes, ir, reader, order))
     views = TileView[]
     RegionIR.walk(ir) do op
         k = RegionIR.kind(ir, op)
