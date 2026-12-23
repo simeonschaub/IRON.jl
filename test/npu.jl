@@ -1211,6 +1211,17 @@ if npu_present()
             stages = only(l.tiles for l in Iterators.flatten(values(IRON.SCHEDULES))).stages
             @test old == new && [s.grid for s in stages] == [(250,), (250,)]
             IRON.empty_plans!()
+            # They hold eight images of one of these and two of the other. The
+            # numbers are small integers, so the host computes the same ones.
+            whole(dims...) = BFloat16.(rand(rng, -2:2, dims...))
+            arrays = (whole(16, 16, 1, 1000), whole(5, 5, 1, 16), whole(1, 1, 16), whole(5, 5, 16, 16), whole(1, 1, 16))
+            given = map(NPUArray, arrays)
+            new = quiet(() -> on_tile_kernels(() -> Array(lenet(given...))))
+            stages = only(l.tiles for l in Iterators.flatten(values(IRON.SCHEDULES))).stages
+            @test [s.grid for s in stages] == [(125,), (500,)]
+            @test new == lenet(map(exact, arrays)...)
+            @test any(!iszero, new)
+            IRON.empty_plans!()
         end
 
         @testset "parts of an array on the host, and what ran" begin
