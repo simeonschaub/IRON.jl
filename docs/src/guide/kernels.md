@@ -206,6 +206,8 @@ except for the sign of a zero.
 | `tanh`, `logistic` | from `exp` and `inv`, within 1e-5 and 5e-6 of the value | as `Float32`, 16 lanes |
 | `log`, `log2`, `log10`, `log1p` | the exponent from the bits and a polynomial of the rest, 3e-6, next to one too | as `Float32`, 16 lanes |
 | `expm1` | `2^k * (2^f - 1) + (2^k - 1)`, 6e-6, for a small `x` too | as `Float32`, 16 lanes |
+| `sin`, `cos`, `sincos`, `tan` | `x` less the nearest multiple of pi, in five limbs, and a polynomial; within 2.5e-6 up to 2e5 in magnitude, and next to a zero within a relative 2e-3 up to 2e4; a NaN beyond 2e5 | as `Float32`, 16 lanes |
+| `sinpi`, `cospi` | the same of `x` less the nearest integer; within 2.5e-6 up to 4e6 in magnitude | as `Float32`, 16 lanes |
 
 Powers take an integer that is known when the kernel is compiled, and are
 products: `x^8` is three. `IRON.inverse_sqrt(x)` is `1 / sqrt(x)` and
@@ -222,11 +224,11 @@ Three things differ from the host:
 - Nothing is an error: `sqrt` of a negative lane is a NaN, and a float that an
   integer type cannot hold converts to an unspecified integer.
 
-The logarithms and `expm1` are polynomials in products of `BFloat16` limbs:
-about 1 KB of a core's 16 KB of program each, and 100 to 120 ns for a vector.
-Their docstrings say what a zero, an infinity or a number beyond their range
-gives. There is no `sin` or `cos`, and no power with a float. A function of
-numbers that has no method for a `Vec` stops the compilation with
+The logarithms, `expm1` and the sines are polynomials in products of `BFloat16`
+limbs: 1 to 3 KB of a core's 16 KB of program each, and 100 to 300 ns for a
+vector. Their docstrings say what a zero, an infinity or a number beyond their
+range gives. There is no power with a float. A function of numbers that has no
+method for a `Vec` stops the compilation with
 ```kernel ... always throws: `cbrt` has no method for (Vec{16, Float32})```.
 
 A long function needs stack for the vectors it keeps. The `stack_size` of a

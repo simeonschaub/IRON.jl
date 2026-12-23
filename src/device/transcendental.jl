@@ -1,5 +1,5 @@
-# Logarithms and `expm1` of the lanes of a `Vec`, and of single numbers in a
-# kernel.
+# Logarithms, exponentials and trigonometric functions of the lanes of a `Vec`,
+# and of single numbers in a kernel.
 #
 # The vector unit has no instruction for any of them that is accurate: its `exp2`
 # and `tanh` give two significant digits. They are made here the way `exp` is in
@@ -268,3 +268,196 @@ end
 for f in (:exp, :exp2, :tanh, :sqrt, :log, :log2, :log10, :log1p, :expm1), T in (Float32, Core.BFloat16)
     @eval Base.Experimental.@overlay IRONMethodTable @inline Base.$f(x::$T) = as_lane($f, x)
 end
+
+# --- sines and cosines ---------------------------------------------------------------------
+
+# sin(f) = f + f z s(z) with z = f^2, for |f| <= pi/2 and a little more, within
+# a relative 1.9e-8 with the coefficients as they are rounded here: s from its
+# highest coefficient, a `BFloat16`, down.
+# (`coeffs/sin.jl`: Remez, degree 3, weight f z / sin(f).)
+const SIN_TOP = 0x362e
+const SIN_POLY = (-0.00019803428f0, 0.008332975f0, -0.16666655f0)
+
+# The limbs of pi, of pi / 2 and of their reciprocals. Those that are subtracted
+# are negative, for the multiply-accumulate, which adds.
+negated(limbs) = map(limb -> xor(limb, 0x8000), limbs)
+const MINUS_PI = negated(constant_limbs(big(pi), 5))
+const MINUS_HALF_PI = map(limb -> reinterpret(Float32, UInt32(limb) << 16), negated(constant_limbs(big(pi) / 2, 4)))
+const PI_LIMBS = constant_limbs(big(pi), 3)
+const INVERSE_PI = constant_limbs(1 / big(pi), 3)
+
+# The largest magnitude that has a sine: a larger one has more than 2^16 half
+# periods, which the reduction counts in two `BFloat16` limbs.
+const TRIG_RANGE = 200000.0f0
+
+# The bits that are kept of a `Float32` for its first `BFloat16` limb.
+const LIMB_BITS = 0xffff0000 % Int32
+
+# The three `BFloat16` limbs of `x` that add up to it with nothing left: each is
+# cut off, not rounded, so that it has the exponent of what it is taken from,
+# which the adder then subtracts it from exactly. They are `Float32` lanes.
+@inline function exact_limbs3(x::Vec{N, Float32}) where {N}
+    I, F = Vec{N, Int32}, Vec{N, Float32}
+    high = vreinterpret(F, vreinterpret(I, x) & LIMB_BITS)
+    rest = x - high
+    middle = vreinterpret(F, vreinterpret(I, rest) & LIMB_BITS)
+    return high, middle, rest - middle
+end
+
+# `x - (n + half / 2) * pi` for the integer `n` nearest to `x / pi - half / 2`,
+# with `half` zero or one, and the float whose last place is the last of `n`.
+# The largest terms, which cancel, are added first, each sum of them exact, and
+# pi is taken in five limbs, which leave 1.1e-14 of it out. Next to a zero of
+# the sine the difference is within `REDUCED_ERROR` of the exact one, measured
+# at the seven floats nearest to every zero in the range; elsewhere it is within
+# about its own last place.
+@inline function trig_reduce(x::Vec{N, Float32}, ::Val{Half}) where {N, Half}
+    B = Vec{N, Core.BFloat16}
+    none = zero(x)
+    xhigh, xmiddle, xlow = exact_limbs3(x)
+    y = short_product((B(xhigh), B(xmiddle), B(xlow)), vector_limbs(x, INVERSE_PI), none)
+    Half == 1 && (y = y - 0.5f0)
+    rounded = y + 12582912.0f0
+    n = rounded - 12582912.0f0
+    nhigh = B(n)
+    nlow = B(n - Vec{N, Float32}(nhigh))
+    p = vector_limbs(x, MINUS_PI)
+    h = MINUS_HALF_PI
+    f = bf16_muladd(nhigh, p[1], xhigh)
+    Half == 1 && (f = f + h[1])
+    f = bf16_muladd(nlow, p[1], f + xmiddle)
+    f = bf16_muladd(nhigh, p[2], f)
+    Half == 1 && (f = f + h[2])
+    f = bf16_muladd(nlow, p[2], f + xlow)
+    f = bf16_muladd(nhigh, p[3], f)
+    Half == 1 && (f = f + h[3])
+    f = bf16_muladd(nlow, p[3], f)
+    f = bf16_muladd(nhigh, p[4], f)
+    Half == 1 && (f = f + h[4])
+    f = bf16_muladd(nlow, p[4], f)
+    f = bf16_muladd(nhigh, p[5], f)
+    return f, rounded
+end
+
+# `first + z s(z)` with `z = f^2`, for the series `f (first + z s(z))` of an odd
+# function: `s` has the highest coefficient `top`, a `BFloat16`, and then `poly`.
+# Also the limbs of `f`. The product with `z` is a large part of the result, and
+# so is the one with `f` that follows: both have their factors in three limbs.
+# With two a sine is within 2e-5, with three within 2e-6.
+@inline function odd_series(f::Vec{N, Float32}, top::UInt16, poly::Tuple, first::Vec{N, Float32}) where {N}
+    none = zero(f)
+    flimbs = bf16_limbs3(f)
+    zlimbs = bf16_limbs3(limbs_muladd(flimbs, flimbs, none))
+    s = top_step(zlimbs, top, none + poly[1])
+    s = horner(s, zlimbs, none, Base.tail(poly), Val(0))
+    return limbs_muladd(bf16_limbs3(s), zlimbs, first), flimbs
+end
+
+# `f + f z s(z)`: sin(f) for |f| <= pi/2 with the coefficients of the sine.
+@inline function odd_polynomial(f::Vec{N, Float32}, top::UInt16, poly::Tuple) where {N}
+    q, flimbs = odd_series(f, top, poly, zero(f))
+    return limbs_muladd(bf16_limbs3(q), flimbs, f)
+end
+@inline sin_reduced(f::Vec{N, Float32}) where {N} = odd_polynomial(f, SIN_TOP, SIN_POLY)
+
+# `value` with the sign changed where the last bit of `bits` is set, and a NaN
+# where `x` is beyond `limit` in magnitude or a NaN.
+@inline function trig_result(value::Vec{N, Float32}, bits::Vec{N, Int32}, x::Vec{N, Float32}, limit::Float32) where {N}
+    I = Vec{N, Int32}
+    result = vreinterpret(I, value) + (bits << 31)
+    beyond = vlt(I(reinterpret(Int32, limit)), max(both_signs(x)...))
+    return vreinterpret(Vec{N, Float32}, vselect(beyond, I(reinterpret(Int32, NaN32)), result))
+end
+
+# Measured bound on the absolute error of the sines and cosines of `Float32`
+# lanes.
+const SIN_ERROR = 2.5e-6
+
+# Measured bound on the error of what `trig_reduce` leaves of `x` next to a
+# zero: the first of these, and the second for each unit of `abs(x)`. A sine or
+# cosine that is small has this error.
+const REDUCED_ERROR = (5.0e-12, 6.0e-14)
+
+# Measured bound on the relative error of a sine or cosine next to a zero, the
+# float nearest to the zero included, for `x` up to `SIN_ZERO_RANGE` in
+# magnitude. Beyond that there are floats too close to a zero for it.
+const SIN_ZERO_ERROR = 2.0e-3
+const SIN_ZERO_RANGE = 20000.0f0
+
+"""
+    sin(x::Vec{N,Float32}),  cos(x),  sincos(x),  tan(x)
+
+The sine and the cosine of each lane, both as a tuple, and the tangent, for `x`
+up to $(TRIG_RANGE) in magnitude. A sine or cosine is within $(SIN_ERROR) of its
+value over all that range, so it may be above one in magnitude, by up to 5e-7.
+The sine of a small `x` is as accurate as `x`. `cos(0)` is the float below one,
+and a result that is zero may be a negative zero.
+
+Next to a zero, where a sine or cosine is small, its error is that of `x` less
+the multiple of pi, which is within
+`$(REDUCED_ERROR[1]) + $(REDUCED_ERROR[2]) * abs(x)` of the exact difference. For `x` up to
+$(SIN_ZERO_RANGE) in magnitude that leaves the result within a relative $(SIN_ZERO_ERROR) of
+its value, even at the float nearest to the zero. For a larger `x` it does not
+at every float: some are within 4e-8 of a zero, and the relative error next to
+a zero is up to 6e-3 there. The tangent is the quotient of the two, so it has
+their relative errors, and next to a pole that of the cosine next to its zero.
+
+Beyond $(TRIG_RANGE), where more than 2^16 half periods would have to be taken
+off, the result is a NaN, as it is for an infinity and for a NaN.
+
+`x` is reduced by the nearest multiple of pi, which is taken in five `BFloat16`
+limbs and subtracted from the limbs of `x`, the largest first, so that the terms
+that cancel do so exactly. One polynomial then gives the sine of what is left,
+between `-pi/2` and `pi/2`; for a cosine it is left of `x - pi/2`.
+"""
+@inline function Base.sin(x::Vec{N, Float32}) where {N}
+    f, rounded = trig_reduce(x, Val(0))
+    return trig_result(sin_reduced(f), vreinterpret(Vec{N, Int32}, rounded), x, TRIG_RANGE)
+end
+@inline function Base.cos(x::Vec{N, Float32}) where {N}
+    f, rounded = trig_reduce(x, Val(1))
+    return trig_result(sin_reduced(f), vreinterpret(Vec{N, Int32}, rounded) + Int32(1), x, TRIG_RANGE)
+end
+@inline Base.sincos(x::Vec{N, Float32}) where {N} = (sin(x), cos(x))
+@inline Base.tan(x::Vec{N, Float32}) where {N} = sin(x) / cos(x)
+
+# The largest magnitude that has a `sinpi`: from 2^22 on the trick that rounds
+# to an integer does not hold its last place.
+const TRIGPI_RANGE = 4.0f6
+
+# Measured bound on the relative error of `sinpi` and `cospi` next to a zero.
+const SINPI_ZERO_ERROR = 2.0e-6
+
+"""
+    sinpi(x::Vec{N,Float32}),  cospi(x)
+
+`sin(pi * x)` and `cos(pi * x)` of each lane, for `x` up to $(TRIGPI_RANGE) in
+magnitude, as accurate as [`sin`](@ref Base.sin(::Vec{N, Float32}) where {N}).
+The nearest integer is subtracted from `x` exactly, so the result next to a zero
+is within a relative $(SINPI_ZERO_ERROR) of its value for every `x` in the range. Beyond
+the range the result is a NaN.
+"""
+@inline Base.sinpi(x::Vec{N, Float32}) where {N} = lanes_sinpi(x, Val(0))
+@inline Base.cospi(x::Vec{N, Float32}) where {N} = lanes_sinpi(x, Val(1))
+
+
+@inline function lanes_sinpi(x::Vec{N, Float32}, ::Val{Half}) where {N, Half}
+    I = Vec{N, Int32}
+    xhigh, xmiddle, xlow = exact_limbs3(x)
+    rounded = (Half == 1 ? x - 0.5f0 : x) + 12582912.0f0
+    n = rounded - 12582912.0f0
+    f = xhigh - n
+    Half == 1 && (f = f - 0.5f0)
+    f = (f + xmiddle) + xlow
+    turned = limbs_muladd(bf16_limbs3(f), vector_limbs(x, PI_LIMBS), zero(x))
+    return trig_result(sin_reduced(turned), vreinterpret(I, rounded) + Int32(Half), x, TRIGPI_RANGE)
+end
+
+for f in (:sin, :cos, :tan, :sinpi, :cospi)
+    @eval @inline Base.$f(x::Vec{N, Core.BFloat16}) where {N} = as_float32($f, x)
+    for T in (Float32, Core.BFloat16)
+        @eval Base.Experimental.@overlay IRONMethodTable @inline Base.$f(x::$T) = as_lane($f, x)
+    end
+end
+@inline Base.sincos(x::Vec{N, Core.BFloat16}) where {N} = (sin(x), cos(x))
+Base.Experimental.@overlay IRONMethodTable @inline Base.sincos(x::Union{Float32, Core.BFloat16}) = (sin(x), cos(x))

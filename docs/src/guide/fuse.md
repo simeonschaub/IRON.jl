@@ -26,7 +26,7 @@ method for `Real` does not. It can use `+`, `-`, `*`, powers such as `x^2`,
 `abs`, `sign`, `max`, `min`, `clamp`, comparisons with `ifelse`, and
 conversion between `Float32` and `BFloat16`. On `Float32` it can also use `/`,
 `inv`, `sqrt`, `exp`, `exp2`, `tanh`, `IRON.logistic`, rounding,
-the logarithms.
+the logarithms and sines.
 [Functions of numbers on lanes](@ref) lists them all with their accuracy.
 With NNlib loaded, `relu`, `sigmoid` and `softmax` fuse too.
 

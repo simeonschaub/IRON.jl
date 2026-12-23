@@ -160,9 +160,10 @@ end
 
 # The functions of `src/device/transcendental.jl`, by what they are made of.
 const LOGARITHMS = (log, log2, log10, log1p, expm1)
+const SINES = (sin, cos, tan, sinpi, cospi, x -> +(sincos(x)...))
 
-@testset "logarithms" begin
-    for f in (LOGARITHMS...,)
+@testset "logarithms and sines" begin
+    for f in (LOGARITHMS..., SINES...)
         # Products of limbs for `Float32` lanes; `BFloat16` lanes are computed as
         # `Float32` and rounded.
         @test occursin("vector.fma", lanewise(f, Float32, 16))

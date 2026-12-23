@@ -220,7 +220,7 @@ if npu_present()
             @test maximum(abs, got[3] .- IRON.logistic.(wide)) < IRON.LOGISTIC_ERROR
         end
 
-        @testset "logarithms" begin
+        @testset "logarithms and sines" begin
             # Whether what a core gives for the first function of each row is
             # within the row's bound of what the second gives on the host in
             # `Float64`: a bound on the relative error, or with `false` on the
@@ -261,6 +261,44 @@ if npu_present()
             got = on_core(((x, y) -> log(x), (x, y) -> log1p(x), (x, y) -> expm1(x)), 16, x, x; stack_size = 12288)
             @test isequal(got[1][1:8], Float32[-Inf, -Inf, NaN, Inf, NaN, -Inf, 0, NaN])
             @test isequal(got[2][[1, 3, 4, 5]], Float32[0, -Inf, Inf, NaN]) && got[3][[1, 8]] == [0, -1]
+            # Sines and cosines, of small arguments and of large ones up to the ends
+            # of the ranges, which are 20 times as far for `sinpi` and `cospi`.
+            large = Float32[(-1)^k * 2.0f5 * (k / 64)^2 for k in 1:64]
+            turns = Float32[range(-10.0f0, 10.0f0; length = 96); large]
+            @test within(
+                (
+                    ((x, y) -> sin(x), (x, y) -> sin(x), IRON.SIN_ERROR, false),
+                    ((x, y) -> cos(x), (x, y) -> cos(x), IRON.SIN_ERROR, false),
+                    ((x, y) -> sinpi(y), (x, y) -> sinpi(y), IRON.SIN_ERROR, false),
+                    ((x, y) -> cospi(y), (x, y) -> cospi(y), IRON.SIN_ERROR, false),
+                    ((x, y) -> +(sincos(x)...), (x, y) -> sin(x) + cos(x), 2 * IRON.SIN_ERROR, false),
+                ), turns, Float32[turns[1:96] ./ 4; 20 .* large],
+            )
+            # The floats nearest to eight zeros of the sine and to eight of the
+            # cosine, then a small number and the ends of the ranges.
+            x = Float32[
+                pi, 505.79642, 8092.7427, -16185.485, 40290.926, 96079.33, 105032.87, -192158.66,
+                pi / 2, 4.712389, 252.89821, 2238.3848, -12913.517, 48039.664, 52516.434, -153072.53,
+                1.0f-20, 2.0f5, -2.0f5, nextfloat(2.0f5), 3.0f5, Inf, -Inf, NaN,
+                4.0f6, nextfloat(4.0f6), 0.5, 0.5, 0.5, 0.5, 0.5, 0.5,
+            ]
+            got = on_core(((x, y) -> sin(x), (x, y) -> cos(x), (x, y) -> tan(x), (x, y) -> sinpi(y)), 16, x, x; stack_size = 12288)
+            for (j, f, part) in ((1, sin, 1:8), (2, cos, 9:16))
+                wide = Float64.(x[part])
+                want, errors = f.(wide), abs.(got[j][part] .- f.(wide))
+                # Next to a zero the error is that of the reduced argument, which
+                # is a relative one up to `SIN_ZERO_RANGE`.
+                @test all(errors .<= IRON.REDUCED_ERROR[1] .+ IRON.REDUCED_ERROR[2] .* abs.(wide) .+ 1.0e-6 .* abs.(want))
+                nearby = abs.(wide) .<= IRON.SIN_ZERO_RANGE
+                @test all(errors[nearby] .<= IRON.SIN_ZERO_ERROR .* abs.(want[nearby]))
+            end
+            # The tangent next to its zeros and its poles.
+            nearby = [1:4; 9:13]
+            @test each(got[3][nearby], tan.(Float64.(x[nearby])); rtol = 2 * IRON.SIN_ZERO_ERROR)
+            # A small `x` is its own sine, and beyond the ranges there is none.
+            @test got[1][17] == 1.0f-20 && all(j -> all(isfinite, got[j][17:19]), 1:3)
+            @test all(j -> all(isnan, got[j][20:26]), 1:3)
+            @test all(isfinite, got[4][[1:21; 25; 27:32]]) && all(isnan, got[4][[22, 23, 24, 26]])
             # BFloat16 lanes, within the last place, and single numbers.
             x = BFloat16.(positive[1:2:end])
             fs = ((x, y) -> log(x), (x, y) -> log1p(x), (x, y) -> expm1(-y), (x, y) -> exp(-y))
