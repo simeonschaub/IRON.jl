@@ -53,9 +53,8 @@ Base.axes(t::Tile) = map(Base.OneTo, size(t))
 # that consumes it, silently erasing the kernel. `inferencebarrier` keeps the
 # result typed as `T` while blocking constant propagation, and `@noinline` keeps
 # the call visible in the IR instead of being inlined into its (meaningless) body.
-# The value behind the barrier does not matter, and it is not one of `T`: that
-# would need a method of the element type, which for `BFloat16` only a package
-# that IRON does not load has.
+# The value behind the barrier does not matter. It is not one of `T`, which would
+# need a method for every element type.
 
 @noinline function Base.getindex(tile::Tile{T}, I::Int...) where {T}
     return Base.inferencebarrier(nothing)::T
