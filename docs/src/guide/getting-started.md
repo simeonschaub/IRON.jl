@@ -46,6 +46,10 @@ The first product takes several seconds, because IRON compiles a design for
 it. The design is kept on disk, so later products, in this session and in
 later ones, start at once (see [Performance and caching](@ref)).
 
+`A * B` returns as soon as the launch is submitted, and `Array(C)` waits for
+it. To time a launch, write `@elapsed IRON.@sync A * B` (see
+[Launches do not wait](@ref)).
+
 ## A layer and a network
 
 Moving data costs more on the NPU than computing on it (see

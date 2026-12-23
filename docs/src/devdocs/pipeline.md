@@ -402,9 +402,48 @@ arrays and numbers of the launch:
 3. The buffers are put in the order the design expects: the arrays or their
    stand-ins, then the buffers of arguments, then the products kept for a pass
    over their columns, then the headers.
-4. [`run!`](@ref) hands the buffers and the instructions to XRT, which loads
-   the xclbin if another design is on the array and runs the instructions.
-5. `stage_out!` copies the results that have a stand-in back.
+4. `submit!` hands the buffers and the instructions to XRT and returns without
+   waiting for the run (see [Streams](@ref)).
+5. `stage_out!` leaves the copy of each result that has a stand-in as work for
+   the host, which is done when the result is next used.
 
-If a launch fails, `run_statements!` marks the destinations of its statements
-and of all later ones as having no defined contents and rethrows.
+If a launch cannot be submitted, `run_statements!` marks the destinations of
+its statements and of all later ones as having no defined contents and
+rethrows.
+
+## Streams
+
+Every task has a stream of its own (`IRON.stream`), as in CUDA.jl. Its
+launches behave as if they ran in the order it submitted them, and none waits
+for the one before it. `src/stream.jl` has the unit of this, a `Work`: a run,
+or work left for the host. The arrays of one buffer share a `BufferState`. It
+says which unfinished work writes the buffer, which reads it, and which side,
+host or NPU, wrote it last.
+
+`submit_run!` looks up what the new run depends on: the unfinished work that
+writes a buffer it uses, or reads a buffer it writes. The NPU runs what is on
+one hardware context in the order it was started, so a run of the same design
+waits for nothing. Across designs the NPU keeps no order and runs them side by
+side. So work on another design, and work for the host, is waited for before
+the run starts. Without a buffer in common the run starts at once.
+`DEVICE_LOCK` is held to submit a run and to open or close a design, not to
+wait.
+
+`finish!` waits for work and takes it out of the states. Unfinished work is in
+the list `UNFINISHED`, which keeps its buffers alive. A host access waits for
+the writer of the buffer, and before a write for its readers as well, and
+syncs the caches if the NPU wrote the buffer last.
+
+Work that failed leaves the buffers it was the last to write without defined
+contents, and work that read what it was to store fails with it. The error is
+thrown once: by a use of such a buffer, or else by `synchronize`. A wait that
+is cut short, as by Ctrl-C, changes nothing: the run stays in `UNFINISHED`, as
+the NPU may still write its buffers. If the wait fails with an error although
+the run has not ended, the run is `LOST`: it is kept with its buffers for
+good, and using its results or its design is an error. When the process ends,
+`finish_at_exit` waits for the runs that are left, because XRT aborts the
+process if a run is released before it has ended.
+
+A plan writes its stand-ins, gathered arguments and packed weights on every
+launch. `rotate!` gives it the second of two buffers in place of one that a
+run still uses, so that launches of one plan overlap.

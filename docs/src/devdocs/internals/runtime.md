@@ -4,8 +4,9 @@ CurrentModule = IRON
 
 # Runtime and `aiecc` driver
 
-Arrays as XRT buffers, the build of a design and launching it (`src/array.jl`,
-`src/runtime.jl`, `src/compiler/aiecc.jl`).
+Arrays as XRT buffers, the build of a design, launching it and the streams of
+launches (`src/array.jl`, `src/runtime.jl`, `src/stream.jl`,
+`src/compiler/aiecc.jl`).
 
 ## Arrays and launches
 
@@ -14,6 +15,15 @@ Modules = [IRON]
 Public = false
 Filter = Main.internal
 Pages = Main.sources("array.jl", "runtime.jl")
+```
+
+## Streams of launches
+
+```@autodocs
+Modules = [IRON]
+Public = false
+Filter = Main.internal
+Pages = Main.sources("stream.jl")
 ```
 
 ## The `aiecc` driver

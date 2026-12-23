@@ -55,22 +55,27 @@ others run as launches of their own, in order.
 
 ## Launches do not wait
 
-A product, an `@fuse` expression and an `@npu` launch return when their launches are
-submitted. They run in order, as those of a CUDA stream do: every task has a
-stream of its own. Reading an array on the host waits for the launches that store
-into it, and writing one for those that use it, so what a program computes is the
-same. To time launches, or to have the error of one that failed, wait for them:
+A product, an `@fuse` expression and an `@npu` launch return as soon as their
+launches are submitted. The launches of a task run in the order it submitted
+them, like those of a stream in CUDA.jl. Reading an array on the host waits
+for the launches that store into it, and writing one waits for those that
+use it. So a program computes the same as if every launch waited.
+
+To time launches, wait for them with [`IRON.@sync`](@ref):
 
 ```julia
 @elapsed IRON.@sync @fuse y .= relu.(W * x .+ b)
 IRON.synchronize()     # what `IRON.@sync` does after the expression
 ```
 
-Both wait for the launches of the task that calls them, not for those of tasks it
-has spawned. `IRON.synchronize(y)` waits for what uses `y`, of any task.
+Without it, `@elapsed` measures only how long it takes to submit. Waiting
+also throws the error of a launch that failed.
 
-`IRON.run!` waits for its run, unless it is called with `async = true`. Tasks that
-share an array order their own uses of it.
+Both wait for the launches of the task that calls them, and not for those of
+other tasks, including tasks it has spawned.
+[`IRON.synchronize(y)`](@ref IRON.synchronize) waits for everything that uses
+`y`, of any task. `IRON.run!` waits for its run unless it is called with
+`async = true`.
 
 ## Parts of an array on the host
 

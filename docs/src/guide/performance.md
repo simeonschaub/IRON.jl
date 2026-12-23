@@ -23,13 +23,15 @@ and what a call costs besides its launch.
 - **The clock varies.** The driver scales the NPU's clock between about 1 and
   1.8 GHz, so timings vary with the load of the machine.
 
-[`IRON.run_counts`](@ref) says what a part of a program ran: the number of
-launches, how many of them loaded another design, and the time the launches
-took. What is left of the wall time is the host's.
+A launch returns before it ends (see [Launches do not wait](@ref)), so time
+with `@elapsed IRON.@sync ...`. [`IRON.run_counts`](@ref) says what a part of
+a program ran: the number of launches, how many of them loaded another design,
+and the time in which launches that have ended were under way. What is left of
+the wall time is the host's alone.
 
 ```julia
 IRON.reset_run_counts!()
-network!(a, x, p)
+@elapsed IRON.@sync network!(a, x, p)
 IRON.run_counts()   # (runs = 3, switches = 2, designs = 3, seconds = 0.0071, fallbacks = 0)
 ```
 
