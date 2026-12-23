@@ -99,11 +99,11 @@ end
 end
 
 @testset "convolutions of a launch with tiles of different sizes" begin
-    pooled(x, w, b) = queued(() -> @fuse BFloat16.(maxpool(relu.(conv(x, w) .+ b), (2, 2))))
-    two(x, w1, b1, w2, b2) = queued() do
+    pooled(y, x, w, b) = queued(() -> @fuse y .= BFloat16.(maxpool(relu.(conv(x, w) .+ b), (2, 2))))
+    two(y, h, x, w1, b1, w2, b2) = queued() do
         @fuse begin
-            h = BFloat16.(maxpool(relu.(conv(x, w1) .+ b1), (2, 2)))
-            BFloat16.(maxpool(relu.(conv(h, w2) .+ b2), (2, 2)))
+            h .= BFloat16.(maxpool(relu.(conv(x, w1) .+ b1), (2, 2)))
+            y .= BFloat16.(maxpool(relu.(conv(h, w2) .+ b2), (2, 2)))
         end
     end
     # The grid of each convolution, launch by launch.
@@ -117,8 +117,9 @@ end
     for (A, B, together) in ((1, 16, [125, 500]), (3, 8, [500, 125]))
         x, w1, b1 = host_array(BFloat16, 16, 16, A, N), host_array(BFloat16, 5, 5, A, B), host_array(BFloat16, 1, 1, B)
         h, w2, b2 = host_array(BFloat16, 6, 6, B, N), host_array(BFloat16, 5, 5, B, 16), host_array(BFloat16, 1, 1, 16)
-        @test grids(pooled(x, w1, b1)) == [[125]] == grids(pooled(h, w2, b2))
-        @test grids(two(x, w1, b1, w2, b2)) == [together]
+        y = host_array(BFloat16, 1, 1, 16, N)
+        @test grids(pooled(h, x, w1, b1)) == [[125]] == grids(pooled(y, h, w2, b2))
+        @test grids(two(y, h, x, w1, b1, w2, b2)) == [together]
     end
 end
 
