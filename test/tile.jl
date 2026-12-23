@@ -537,8 +537,8 @@ module TileKernels
         return nothing
     end
 
-    function log_of_tile!(y, x, tiles)
-        nt.store(y, (1, nt.bid(1)), BFloat16.(log.(Float32.(nt.load(x, (1, nt.bid(1)), tiles)))))
+    function cbrt_of_tile!(y, x, tiles)
+        nt.store(y, (1, nt.bid(1)), BFloat16.(cbrt.(Float32.(nt.load(x, (1, nt.bid(1)), tiles)))))
         return nothing
     end
 
@@ -885,7 +885,7 @@ end
         @test occursin("`edge` is `:pad` or `:overlap`", kernel_error(() -> edged((:pad,))))
         disagree = kernel_error(() -> edged((:overlap, :pad)))
         @test occursin("`edge = :pad` along dimension 2", disagree) && occursin("for the same index nt.bid(1)", disagree)
-        @test occursin("`log` has no method for a tile of Float32", message(TileKernels.log_of_tile!))
+        @test occursin("`cbrt` has no method for a tile of Float32", message(TileKernels.cbrt_of_tile!))
         I2 = nt.TileArray{Int32, 2}
         nan = typeof(nt.Constant(nt.PaddingMode.Nan))
         problem = kernel_error(() -> IRON.tile_kernel(TileKernels.padded!, Tuple{I2, I2, I2, nan, typeof(nt.Constant((64, 16)))}))

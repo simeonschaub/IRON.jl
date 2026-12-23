@@ -204,6 +204,8 @@ except for the sign of a zero.
 | `round(Int32, x)` and the like, `Vec{16,Int32}(x)`, `Vec{16,Float32}(n)` | the core compiler's conversion, lane after lane; exact | to and from `Int16`, 16 or 32 lanes |
 | `exp`, `exp2` | a polynomial and a power of two from the bits, 1.2e-5 | as `Float32`, 16 lanes |
 | `tanh`, `logistic` | from `exp` and `inv`, within 1e-5 and 5e-6 of the value | as `Float32`, 16 lanes |
+| `log`, `log2`, `log10`, `log1p` | the exponent from the bits and a polynomial of the rest, 3e-6, next to one too | as `Float32`, 16 lanes |
+| `expm1` | `2^k * (2^f - 1) + (2^k - 1)`, 6e-6, for a small `x` too | as `Float32`, 16 lanes |
 
 Powers take an integer that is known when the kernel is compiled, and are
 products: `x^8` is three. `IRON.inverse_sqrt(x)` is `1 / sqrt(x)` and
@@ -220,14 +222,17 @@ Three things differ from the host:
 - Nothing is an error: `sqrt` of a negative lane is a NaN, and a float that an
   integer type cannot hold converts to an unspecified integer.
 
-There is no `log`, `sin` or `cos`, and no power with a float: neither the vector
-unit nor the tools have one for a vector. A function of numbers that has no
-method for a `Vec` stops the compilation with ```kernel ... always throws: `log`
-has no method for (Vec{16, Float32})```.
+The logarithms and `expm1` are polynomials in products of `BFloat16` limbs:
+about 1 KB of a core's 16 KB of program each, and 100 to 120 ns for a vector.
+Their docstrings say what a zero, an infinity or a number beyond their range
+gives. There is no `sin` or `cos`, and no power with a float. A function of
+numbers that has no method for a `Vec` stops the compilation with
+```kernel ... always throws: `cbrt` has no method for (Vec{16, Float32})```.
 
 A long function needs stack for the vectors it keeps. The `stack_size` of a
 `Worker` is 1024 bytes unless it says otherwise, and `aiecc` names the size a
-core needs when that is too little.
+core needs when that is too little. One of the functions of the last rows
+needs 1 to 5 KB of it.
 
 ## Operations on single numbers
 
@@ -238,8 +243,10 @@ comparisons, `abs`, `flipsign`, `count_ones`, `leading_zeros`,
 `Float32` it has `+`, `-`, `*`, `/`, `muladd`, the comparisons, `abs`,
 `copysign`, `max`, `min`, powers with a literal, and conversions to and from
 integers. `BFloat16` has the same except `max`, `min` and the conversion from
-an integer. `sqrt`, `floor`, `round` and the other functions of
-[Functions of numbers on lanes](@ref) are for vectors.
+an integer. `floor`, `round` and the other functions of
+[Functions of numbers on lanes](@ref) are for vectors. `sqrt` and the rows
+from `exp` on take a single `Float32` or `BFloat16` too, which is computed as
+a lane of a vector is.
 
 ## Microfloats
 

@@ -51,8 +51,8 @@ elementwise(f, ::Type{T}, ::Type{O} = T) where {T, O} =
     end
 
     @testset "a kernel that always throws" begin
-        @test_throws "always throws: `log` has no method for (Vec{16, Float32})" lanewise(log, Float32, 16)
-        @test_throws "always throws: `sin` has no method for (Vec{32, BFloat16})" lanewise(x -> sin(x) + x, BFloat16, 32)
+        @test_throws "always throws: `cbrt` has no method for (Vec{16, Float32})" lanewise(cbrt, Float32, 16)
+        @test_throws "always throws: `exp10` has no method for (Vec{32, BFloat16})" lanewise(x -> exp10(x) + x, BFloat16, 32)
     end
 
     @testset "signs" begin
@@ -156,6 +156,29 @@ elementwise(f, ::Type{T}, ::Type{O} = T) where {T, O} =
         @test count("vector.fma", lanewise(x -> fma(2, x, x), Float32, 16)) == 8
         @test logistic(0.0f0) == 0.5f0 && inverse_sqrt(4.0f0) == 0.5f0
     end
+end
+
+# The functions of `src/device/transcendental.jl`, by what they are made of.
+const LOGARITHMS = (log, log2, log10, log1p, expm1)
+
+@testset "logarithms" begin
+    for f in (LOGARITHMS...,)
+        # Products of limbs for `Float32` lanes; `BFloat16` lanes are computed as
+        # `Float32` and rounded.
+        @test occursin("vector.fma", lanewise(f, Float32, 16))
+        @test occursin("arith.truncf", lanewise(f, BFloat16, 16))
+        # A single number is computed as a lane and read from the vector: no call
+        # of a routine is left.
+        for T in (Float32, BFloat16)
+            ir = elementwise(f, T)
+            @test occursin("vector.fma", ir) && occursin("vector.reduction", ir) && !occursin("call", ir)
+        end
+    end
+    # Functions that a single number already had are computed as lanes too.
+    for f in (exp, exp2, tanh, sqrt, logistic)
+        @test occursin("vector.reduction", elementwise(f, Float32))
+    end
+    @test_throws "`log` of BFloat16 lanes is computed as Float32" lanewise(log, BFloat16, 32)
 end
 
 @testset "scalar signs, shifts and comparisons" begin

@@ -220,6 +220,62 @@ if npu_present()
             @test maximum(abs, got[3] .- IRON.logistic.(wide)) < IRON.LOGISTIC_ERROR
         end
 
+        @testset "logarithms" begin
+            # Whether what a core gives for the first function of each row is
+            # within the row's bound of what the second gives on the host in
+            # `Float64`: a bound on the relative error, or with `false` on the
+            # absolute one. The functions of a table are one design.
+            function within(rows, x, y = x; stack_size = 12288, N = 16)
+                got = on_core(map(first, rows), N, x, y; stack_size)
+                return all(enumerate(rows)) do (j, (_, host, bound, relative))
+                    want = host.(Float64.(x), Float64.(y))
+                    errors = abs.(Float64.(got[j]) .- want)
+                    relative && (errors = [e == 0 ? 0.0 : e / abs(w) for (e, w) in zip(errors, want)])
+                    worst = maximum(errors)
+                    worst <= bound || @error "function $j is off by more than its bound" worst bound at = x[argmax(errors)]
+                    worst <= bound
+                end
+            end
+            # Whether every element is close to what is wanted: `isapprox` of two
+            # arrays compares their norms, which one wrong element of many passes.
+            each(got, want; kwargs...) = all(isapprox.(got, want; kwargs...))
+            # Magnitudes from 1e-27 to 1e27 and around one, where a logarithm is small.
+            positive = Float32[exp2.(range(-90.0f0, 90.0f0; length = 96)); range(0.5f0, 2.0f0; length = 96)]
+            signed = Float32[range(-20.0f0, 20.0f0; length = 128); 1.0f-20; -1.0f-20; exp2.(range(-60.0f0, 6.0f0; length = 30)); -exp2.(range(-60.0f0, 6.0f0; length = 32))]
+            @test within(
+                (
+                    ((x, y) -> log(x), (x, y) -> log(x), IRON.LOG_ERROR, true),
+                    ((x, y) -> log2(x), (x, y) -> log2(x), IRON.LOG_ERROR, true),
+                    ((x, y) -> log10(x), (x, y) -> log10(x), IRON.LOG_ERROR, true),
+                    ((x, y) -> log1p(x), (x, y) -> log1p(x), IRON.LOG_ERROR, true),
+                ), positive,
+            )
+            @test within(
+                (
+                    ((x, y) -> expm1(x), (x, y) -> expm1(x), IRON.EXPM1_ERROR, true),
+                    ((x, y) -> expm1(-abs(x)), (x, y) -> expm1(-abs(x)), IRON.EXPM1_ERROR, true),
+                ), signed,
+            )
+            # Zeros, negative numbers, infinities and a NaN.
+            x = Float32[0, -0.0, -1, Inf, NaN, 1.0f-40, 1, -Inf, 2, 2, 2, 2, 2, 2, 2, 2]
+            got = on_core(((x, y) -> log(x), (x, y) -> log1p(x), (x, y) -> expm1(x)), 16, x, x; stack_size = 12288)
+            @test isequal(got[1][1:8], Float32[-Inf, -Inf, NaN, Inf, NaN, -Inf, 0, NaN])
+            @test isequal(got[2][[1, 3, 4, 5]], Float32[0, -Inf, Inf, NaN]) && got[3][[1, 8]] == [0, -1]
+            # BFloat16 lanes, within the last place, and single numbers.
+            x = BFloat16.(positive[1:2:end])
+            fs = ((x, y) -> log(x), (x, y) -> log1p(x), (x, y) -> expm1(-y), (x, y) -> exp(-y))
+            got = on_core(fs, 16, x, BFloat16.(positive[97:192]); stack_size = 12288)
+            for (j, f) in enumerate((x -> log(x), x -> log1p(x), x -> expm1(-x), x -> exp(-x)))
+                want = f.(Float64.(j > 2 ? BFloat16.(positive[97:192]) : x))
+                @test all(abs.(Float64.(got[j]) .- want) .<= Float64.(eps.(BFloat16.(want))))
+            end
+            x, y = positive[81:96], signed[57:72]
+            fs = ((x, y) -> log(x), (x, y) -> expm1(y), (x, y) -> log2(x) + log10(x), (x, y) -> log1p(x))
+            got = on_core(fs, nothing, x, y; stack_size = 12288)
+            @test each(got[1], log.(Float64.(x)); rtol = IRON.LOG_ERROR) && each(got[2], expm1.(Float64.(y)); rtol = IRON.EXPM1_ERROR)
+            @test each(got[3], log2.(Float64.(x)) .+ log10.(Float64.(x)); rtol = 2 * IRON.LOG_ERROR) && each(got[4], log1p.(Float64.(x)); rtol = IRON.LOG_ERROR)
+        end
+
         @testset "BFloat16 lanes" begin
             h(v) = BFloat16.(v)
             fs = (

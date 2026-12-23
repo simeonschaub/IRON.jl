@@ -54,6 +54,9 @@ Base.round(::Type{T}, ::Vec{N, S}) where {T <: Integer, N, S <: IRON.UnitFloat}
 Base.exp2(::Vec{N, Float32}) where {N}
 Base.tanh(::Vec{N, Float32}) where {N}
 IRON.logistic
+Base.log(::Vec{N, Float32}) where {N}
+Base.log1p(::Vec{N, Float32}) where {N}
+Base.expm1(::Vec{N, Float32}) where {N}
 ```
 
 ## Small matrices
