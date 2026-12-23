@@ -57,6 +57,39 @@ half_relu(x) = max(x, zero(x)) * 0.5f0
 @fuse custom(a, b) = BFloat16.(half_relu.(added(a, b)))
 @fuse custom_scaled(a, b, s) = BFloat16.(relu.(added(a, b)) .* s)
 @fuse custom_biased(a, b, bias, s) = BFloat16.(relu.(added(a, b) .+ bias) .* s)
+
+# The same sum by a kernel that takes no function: the expression around it is
+# a stage of its own in the same launch.
+struct Summed{A <: NPUArray{BFloat16, 2}, B <: NPUArray{BFloat16, 2}} <: IRON.Operation{Float32, 2}
+    a::A
+    b::B
+end
+Base.size(op::Summed) = size(op.a)
+summed(a::NPUArray, b::NPUArray) = Summed(a, b)
+function summed!(y, a, b, tiles)
+    M, tn = tiles
+    j = nt.bid(1)
+    nt.store(y, (1, j), Float32.(nt.load(a, (1, j), (M, tn))) .+ Float32.(nt.load(b, (1, j), (M, tn))))
+    return nothing
+end
+IRON.kernel(::Summed) = summed!
+IRON.applies_function(::Summed) = false
+nt.default_tiles(::typeof(summed!), y, a, b) = (size(a, 1), 16)
+nt.default_grid(::typeof(summed!), y, a, b, tiles) = (cld(size(a, 2), 16),)
+@fuse without_function(a, b, bias, s) = BFloat16.(relu.(summed(a, b) .+ bias) .* s)
+@fuse without_function_alone(a, b) = copy(summed(a, b))
+
+# Broadcasts over arrays without an operation, and one over the result of a product.
+@fuse plain(a, b, bias, s) = BFloat16.(relu.(Float32.(a) .+ Float32.(b) .+ Float32.(bias)) .* s)
+@fuse plain_same_type(a, b) = max.(a, b)
+@fuse function plain_after_dense(W, x, b, c)
+    h = BFloat16.(relu.(W * x .+ b))
+    return max.(h, c)
+end
+
+# A convolution, pooled.
+@fuse convolved(x, w, b) = BFloat16.(NNlib.maxpool(relu.(NNlib.conv(x, w) .+ b), (2, 2)))
+
 # The operation and a product in one function.
 @fuse function custom_then_dense(a, b, W, bias)
     h = BFloat16.(relu.(added(a, b)))

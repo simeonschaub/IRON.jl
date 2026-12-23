@@ -20,6 +20,7 @@ end
 # other operations of the `@fuse` expression being evaluated. Without a function,
 # a `y` of `BFloat16` is a conversion, which is a fused function too.
 function fused_conv!(y::NPUArray, fused, c::Conv, arguments)
+    (fused === nothing && recorded_stage!(y, c)) && return y
     k = pool_window(fused)
     size(y) == pooled_size(size(c), k) || throw(
         DimensionMismatch("the convolution has dimensions $(pooled_size(size(c), k)) but its destination has $(size(y))")

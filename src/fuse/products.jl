@@ -1,0 +1,98 @@
+# Matrix products, convolutions and poolings as operations of `@fuse` (see
+# `src/fuse/operation.jl`). Their stages are planned together by the planner
+# of products (`schedule`, `src/fuse/tiles.jl`), which chooses among the
+# templates and puts the function of a stage into their code. So they have a
+# planner here and no `IRON.kernel`.
+
+"""
+    IRON.ProductPlanner()
+
+The planner of the stages of matrix products, convolutions and poolings: the
+launches that `@fuse` makes of them as statements of its queue.
+"""
+struct ProductPlanner <: StagePlanner end
+
+planner(::Union{MatMul, Conv, Pooled}) = ProductPlanner()
+
+# The numbers that the functions of these stages take at run time (see
+# `runtime_arguments`).
+function runtime_numbers(p::MatMul)
+    family = argument_family(p)
+    return family === BFloat16 ? Union{BFloat16, Float32} : family === Int8 ? Int32 : Union{}
+end
+runtime_numbers(::Conv) = BFloat16
+runtime_numbers(p::Pooled) = runtime_numbers(operation_of(p.x))
+
+# Store the stage `dest = x` the way the queue takes it.
+enqueue_stage!(dest::NPUArray, p::MatMul) = fused_matmul!(dest, nothing, p, NPUArray[])
+enqueue_stage!(dest::NPUArray, c::Conv) = fused_conv!(dest, nothing, c, Any[])
+enqueue_stage!(dest::NPUArray, p::Pooled) = copyto!(dest, Broadcast.broadcasted(identity, p))
+enqueue_stage!(dest::NPUArray, x::Unevaluated) = copyto!(dest, x.broadcast)
+enqueue_stage!(dest::NPUArray, bc::Broadcast.Broadcasted) = copyto!(dest, bc)
+
+# The statements that the queue has for `stages`.
+function queued_statements(stages)
+    storage = task_local_storage()
+    outer = get(storage, PENDING_KEY, nothing)
+    statements = storage[PENDING_KEY] = Statement[]
+    try
+        for (dest, x) in stages
+            enqueue_stage!(dest, x)
+        end
+    finally
+        outer === nothing ? delete!(storage, PENDING_KEY) : (storage[PENDING_KEY] = outer)
+    end
+    return statements
+end
+
+# The step on the host before a launch of convolutions: the weights and the
+# arguments of each are packed for its kernel.
+struct PackedStep
+    packed::Vector{NPUArray}
+    tiles::TileRun
+    # The arrays of the launch before those that are packed, and the numbers of
+    # the list that are the numbers of the launch.
+    arrays::Int
+    numbers::Vector{Int}
+    types::Vector{Any}
+end
+function (p::PackedStep)(arrays::Vector{NPUArray}, numbers::Vector{Float32})
+    mine = Any[T(numbers[q]) for (q, T) in zip(p.numbers, p.types)]
+    return pack_weights!(p.packed, p.tiles, arrays[1:p.arrays], mine)
+end
+
+function plan_stages(::ProductPlanner, stages, before::Int)
+    statements = queued_statements(stages)
+    arrays, numbers, launches = schedule(statements)
+    expected = Float32[]
+    for (_, x) in stages
+        append!(expected, stage_numbers(x))
+    end
+    if length(numbers) != length(expected) || !all(isequal.(Float32.(numbers), expected))
+        @debug "IRON: the planner of products has other numbers for these stages than their list" numbers expected
+        return nothing
+    end
+    planned = PlannedLaunch[]
+    for launch in launches
+        tiles = launch.tiles
+        tiles === nothing && return nothing
+        given = NPUArray[a for a in arrays[launch.arrays]]
+        floats = Int[before + launch.numbers[q] for q in tiles.floats]
+        checks = map(launch.stages) do s
+            (Int[s.arrays[1], s.arrays[2], s.more..., filter(>(0), s.arguments)...], s.arrays[3])
+        end
+        own = function ()
+            plan = tile_plan!(launch, given)
+            plan === nothing && return nothing
+            prepare = isempty(plan.packed) ? nothing : PackedStep(
+                    plan.packed, tiles, length(given), before .+ launch.numbers, Any[typeof(numbers[q]) for q in launch.numbers],
+                )
+            return ReadyLaunch(plan.launch, plan.lock, NPUArray[given; plan.packed], Int[], floats, checks, prepare)
+        end
+        push!(planned, PlannedLaunch(tiles.stages, given, Int[], floats, checks, !isempty(tiles.packed), own))
+    end
+    return planned
+end
+
+# Stages that tile kernels do not run are statements of the queue.
+unplanned!(::ProductPlanner, stages) = run_statements!(queued_statements(stages))

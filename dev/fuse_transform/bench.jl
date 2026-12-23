@@ -31,6 +31,7 @@ W2, b2 = bf(128, 256) ./ 8, bf(128)
 W3, b3 = bf(10, 128), bf(10)
 Ws, bs = [bf(128, 128 + l)[:, 1:128] ./ 4 for l in 1:3], [bf(128 + l)[1:128] for l in 1:3]
 A, B = bf(128, N), bf(128, N + 2)[:, 1:N]
+X, K, kb = bf(28, 28, 1, 8), bf(5, 5, 1, 6) ./ 4, bf(1, 1, 6)
 
 f32(a) = Float32.(a)
 ref_dense(W, x, b) = BFloat16.(relu.(f32(W) * f32(x) .+ f32(b)))
@@ -57,6 +58,15 @@ cases = [
         "custom_then_dense", () -> custom_then_dense(n1.A, n1.B, n1.Ws[1], n1.bs[1]),
         () -> ref_dense(Ws[1], BFloat16.(relu.(f32(A) .+ f32(B))), bs[1]),
     ),
+    ("without_function", () -> without_function(n1.A, n1.B, n1.bs[1], 0.25f0), () -> BFloat16.(relu.(f32(A) .+ f32(B) .+ f32(bs[1])) .* 0.25f0)),
+    ("without_function_alone", () -> without_function_alone(n1.A, n1.B), () -> f32(A) .+ f32(B)),
+    ("plain", () -> plain(n1.A, n1.B, n1.bs[1], 0.25f0), () -> BFloat16.(relu.(f32(A) .+ f32(B) .+ f32(bs[1])) .* 0.25f0)),
+    ("plain_same_type", () -> plain_same_type(n1.A, n1.B), () -> max.(A, B)),
+    ("plain_after_dense", () -> plain_after_dense(n1.Ws[1], n1.x128, n1.bs[1], n1.A), () -> max.(ref_dense(Ws[1], x128, bs[1]), A)),
+    (
+        "convolved", () -> convolved(n1.X, n1.K, n1.kb),
+        () -> BFloat16.(NNlib.maxpool(relu.(NNlib.conv(f32(X), f32(K)) .+ f32(kb)), (2, 2))),
+    ),
     (
         "read_between", () -> read_between(n1.x, n1.W1, n1.b1, n1.W2, n1.b2), () -> begin
             h = ref_dense(W1, x784, b1)
@@ -76,9 +86,9 @@ append!(
 const n1 = (;
     h1 = n(zeros(BFloat16, 256, N)), h2 = n(zeros(BFloat16, 128, N)), p = n(zeros(Float32, 10, N)),
     hs = [n(zeros(BFloat16, 128, N)) for _ in 1:3], y = n(zeros(BFloat16, 128, N)), y2 = n(zeros(BFloat16, 128, N)), x = n(x784), W1 = n(W1), b1 = n(b1), W2 = n(W2), b2 = n(b2), W3 = n(W3), b3 = n(b3),
-    x128 = n(x128), Ws = map(n, Ws), bs = map(n, bs), A = n(A), B = n(B),
+    x128 = n(x128), Ws = map(n, Ws), bs = map(n, bs), A = n(A), B = n(B), X = n(X), K = n(K), kb = n(kb),
 )
-products = ("dense", "mlp", "deep", "read_between", "dense!", "mlp!", "deep!")
+products = ("dense", "mlp", "deep", "read_between", "dense!", "mlp!", "deep!", "convolved")
 
 function launches_of(run, f)
     SEEN[] = Any[]
@@ -124,7 +134,7 @@ if MODE == "host"
         t = @elapsed on_path(f)
         again = @elapsed on_path(f)
         name in products && on_queue(f)
-        @printf("%-19s made in %.1f s, again %.2e s\n", name, t, again)
+        @printf("%-22s made in %.1f s, again %.2e s, lists without launches so far: %d\n", name, t, again, IRON.FALLBACKS[])
     end
 elseif MODE == "check"
     for (name, f, ref) in cases
@@ -132,7 +142,7 @@ elseif MODE == "check"
         got_path = Float32.(Array(on_path(f)))
         got_again = Float32.(Array(on_path(f)))
         err(a) = maximum(abs.(a .- want)) / max(maximum(abs.(want)), 1.0f-6)
-        line = @sprintf("%-19s error of the path %.2e, again %.2e", name, err(got_path), err(got_again))
+        line = @sprintf("%-22s error of the path %.2e, again %.2e", name, err(got_path), err(got_again))
         if name in products
             got_queue = Float32.(Array(on_queue(f)))
             line *= @sprintf(
@@ -149,7 +159,7 @@ elseif MODE == "time"
         q = name in products ? times(on_queue, f) : (NaN, NaN, 0)
         p = times(on_path, f)
         @printf(
-            "%-19s %s  queue %7.2f / %7.2f us %6d B   path %7.2f / %7.2f us %6d B\n", name,
+            "%-22s %s  queue %7.2f / %7.2f us %6d B   path %7.2f / %7.2f us %6d B\n", name,
             skip ? "host only " : "whole call", q..., p...
         )
     end
