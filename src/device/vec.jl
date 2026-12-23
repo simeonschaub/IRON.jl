@@ -116,7 +116,7 @@ A vector of a microfloat type (see [`microfloat_format`](@ref)) converts to
 lanes. Those are vector instructions at 32 lanes only, so the conversion is from
 a `Vec{32,T}` to a `Vec{32,BFloat16}`. Nothing converts to a microfloat.
 """
-@inline vconvert(::Type{Vec{N, T}}, v::Vec{N, S}) where {N, T, S} =
+vconvert(::Type{Vec{N, T}}, v::Vec{N, S}) where {N, T, S} =
     convert_lanes(microfloat_format(S), Vec{N, T}, v)
 
 # One conversion op over vectors: what `vconvert` is for all but microfloat lanes.
@@ -302,22 +302,22 @@ Vec{N, T}(x::Number) where {N, T} = vbroadcast(Vec{N, T}, convert(T, x))
 
 Convert `v` lane-wise to `T`.
 """
-@inline Vec{N, T}(v::Vec{N, S}) where {N, T, S} = vconvert(Vec{N, T}, v)
+Vec{N, T}(v::Vec{N, S}) where {N, T, S} = vconvert(Vec{N, T}, v)
 
 # Operands of different element types, or a vector and a number, are brought to
 # their common element type first, as scalars are: a number is splatted and a
 # narrower vector is widened.
 for op in (:+, :-, :*, :/, :max, :min)
     @eval begin
-        @inline function Base.$op(a::Vec{N, T}, b::Vec{N, S}) where {N, T, S}
+        function Base.$op(a::Vec{N, T}, b::Vec{N, S}) where {N, T, S}
             V = Vec{N, promote_type(T, S)}
             return $op(V(a), V(b))
         end
-        @inline function Base.$op(a::Vec{N, T}, b::Number) where {N, T}
+        function Base.$op(a::Vec{N, T}, b::Number) where {N, T}
             V = Vec{N, promote_type(T, typeof(b))}
             return $op(V(a), V(b))
         end
-        @inline function Base.$op(a::Number, b::Vec{N, T}) where {N, T}
+        function Base.$op(a::Number, b::Vec{N, T}) where {N, T}
             V = Vec{N, promote_type(typeof(a), T)}
             return $op(V(a), V(b))
         end
@@ -336,14 +336,14 @@ end
 # is treated by its bit pattern like any other value rather than propagated, and
 # a subnormal number comes out as zero, as it does from the unit's other
 # arithmetic.
-@inline function float_parts(x::Vec{N, Float32}) where {N}
+function float_parts(x::Vec{N, Float32}) where {N}
     nothing_below = zero(Vec{N, Int32})
     positive = max(vreinterpret(Vec{N, Int32}, x), nothing_below)
     negative = max(vreinterpret(Vec{N, Int32}, zero(x) - x), nothing_below)
     return positive, negative
 end
 for (op, other) in ((:max, :min), (:min, :max))
-    @eval @inline function Base.$op(a::Vec{N, Float32}, b::Vec{N, Float32}) where {N}
+    @eval function Base.$op(a::Vec{N, Float32}, b::Vec{N, Float32}) where {N}
         pa, na = float_parts(a)
         pb, nb = float_parts(b)
         return vreinterpret(Vec{N, Float32}, $op(pa, pb)) - vreinterpret(Vec{N, Float32}, $other(na, nb))
@@ -358,18 +358,18 @@ end
 # to the product in `Float32`.
 
 # `a * b + acc` for `BFloat16` lanes, in `Float32`.
-@inline bf16_muladd(a::Vec{N, BFloat16}, b::Vec{N, BFloat16}, acc::Vec{N, Float32}) where {N} =
+bf16_muladd(a::Vec{N, BFloat16}, b::Vec{N, BFloat16}, acc::Vec{N, Float32}) where {N} =
     muladd(Vec{N, Float32}(a), Vec{N, Float32}(b), acc)
 
 # The two limbs of `x`.
-@inline function bf16_limbs(x::Vec{N, Float32}) where {N}
+function bf16_limbs(x::Vec{N, Float32}) where {N}
     high = Vec{N, BFloat16}(x)
     return high, Vec{N, BFloat16}(x - Vec{N, Float32}(high))
 end
 
 # The constant with the bits `u` in every lane, made from a `Float32` vector so
 # that it is a `BFloat16` operand of a multiply like any other.
-@inline bf16_constant(x::Vec{N, Float32}, u::UInt16) where {N} =
+bf16_constant(x::Vec{N, Float32}, u::UInt16) where {N} =
     Vec{N, BFloat16}(zero(x) + reinterpret(Float32, UInt32(u) << 16))
 
 # The limits of `exp` on `Float32` lanes, between which its result is finite and
@@ -377,7 +377,7 @@ end
 const EXP_RANGE = (-87.0f0, 88.0f0)
 
 # One step of Horner's rule: `p * f + c`, with `p` and `f` in limbs.
-@inline function exp_step(p::Vec{N, Float32}, fhigh, flow, c::Vec{N, Float32}) where {N}
+function exp_step(p::Vec{N, Float32}, fhigh, flow, c::Vec{N, Float32}) where {N}
     phigh, plow = bf16_limbs(p)
     return bf16_muladd(plow, fhigh, bf16_muladd(phigh, flow, bf16_muladd(phigh, fhigh, c)))
 end
@@ -396,7 +396,7 @@ with every product made of `BFloat16` limbs. `k` comes from adding
 `1.5 * 2^23`, which rounds a `Float32` to an integer and leaves that integer in
 its low bits, where a shift moves it onto the exponent of `p(f)`.
 """
-@inline function Base.exp(x::Vec{N, Float32}) where {N}
+function Base.exp(x::Vec{N, Float32}) where {N}
     none = zero(x)
     x = min(max(x, EXP_RANGE[1]), EXP_RANGE[2])
     # x * log2(e), with both in three limbs.
@@ -412,7 +412,7 @@ its low bits, where a shift moves it onto the exponent of `p(f)`.
 end
 
 # `2^y` for `y` between the limits of `EXP2_RANGE`, and `none`, a vector of zeros.
-@inline function exp2_scaled(none::Vec{N, Float32}, y::Vec{N, Float32}) where {N}
+function exp2_scaled(none::Vec{N, Float32}, y::Vec{N, Float32}) where {N}
     rounded = y + 12582912.0f0
     k = Vec{N, BFloat16}(rounded - 12582912.0f0)
     fhigh, flow = bf16_limbs(y - Vec{N, Float32}(k))
@@ -434,21 +434,21 @@ const FLOAT_INVERSE_ERROR = 3.0e-7
 
 # The three `BFloat16` limbs of `x`, which add up to it exactly: 8 of its 24
 # significant bits each.
-@inline function bf16_limbs3(x::Vec{N, Float32}) where {N}
+function bf16_limbs3(x::Vec{N, Float32}) where {N}
     high, rest = bf16_limb(x)
     middle, rest = bf16_limb(rest)
     return high, middle, Vec{N, BFloat16}(rest)
 end
 
 # `x` rounded to a `BFloat16`, and what the rounding left.
-@inline function bf16_limb(x::Vec{N, Float32}) where {N}
+function bf16_limb(x::Vec{N, Float32}) where {N}
     limb = Vec{N, BFloat16}(x)
     return limb, x - Vec{N, Float32}(limb)
 end
 
 # `a * b + acc` with the factors in three limbs each, the smallest products
 # first. The product of the two lowest limbs is below the last bit and left out.
-@inline function limbs_muladd(a::NTuple{3}, b::NTuple{3}, acc::Vec{N, Float32}) where {N}
+function limbs_muladd(a::NTuple{3}, b::NTuple{3}, acc::Vec{N, Float32}) where {N}
     acc = bf16_muladd(a[1], b[1], acc)
     acc = bf16_muladd(a[1], b[2], acc)
     acc = bf16_muladd(a[2], b[1], acc)
@@ -472,15 +472,15 @@ a relative $(FLOAT_PRODUCT_ERROR) of the exact one, a reciprocal within $(FLOAT_
 which is `a * inv(b)`, within their sum. This holds while operands and results
 are between 1e-30 and 1e30 in magnitude; the reciprocal of zero is not infinite.
 """
-@inline Base.:*(a::Vec{N, Float32}, b::Vec{N, Float32}) where {N} =
+Base.:*(a::Vec{N, Float32}, b::Vec{N, Float32}) where {N} =
     limbs_muladd(bf16_limbs3(a), bf16_limbs3(b), zero(a))
-@inline Base.:/(a::Vec{N, Float32}, b::Vec{N, Float32}) where {N} = a * inv(b)
+Base.:/(a::Vec{N, Float32}, b::Vec{N, Float32}) where {N} = a * inv(b)
 
 # The bit pattern that the bits of a positive `Float32` are subtracted from for
 # an estimate of its reciprocal, which is then within 5.3 %.
 const INVERSE_ESTIMATE = 0x7ef2fc00 % Int32
 
-@inline function Base.inv(x::Vec{N, Float32}) where {N}
+function Base.inv(x::Vec{N, Float32}) where {N}
     positive, negative = float_parts(x)
     magnitude = positive + negative
     sign = vreinterpret(Vec{N, Int32}, x) - magnitude
@@ -517,12 +517,12 @@ The lanes are combined by rotating the vector by half its length, a quarter and
 so on down to one lane. The largest of `Float32` lanes, which the unit cannot
 compare, is found among integers that are ordered like them.
 """
-@inline reduce_lanes(op, v::Vec, more::Vec...) = spread(op, combine_lanes(op, v, more...))
-@inline reduce_lanes(::typeof(max), v::Vec{N, Float32}, more::Vec{N, Float32}...) where {N} =
+reduce_lanes(op, v::Vec, more::Vec...) = spread(op, combine_lanes(op, v, more...))
+reduce_lanes(::typeof(max), v::Vec{N, Float32}, more::Vec{N, Float32}...) where {N} =
     ordered_float(spread(max, combine_lanes(max, float_order(v), map(float_order, more)...)))
 
-@inline combine_lanes(op, v::Vec) = v
-@inline combine_lanes(op, v::Vec, w::Vec, more::Vec...) = combine_lanes(op, op(v, w), more...)
+combine_lanes(op, v::Vec) = v
+combine_lanes(op, v::Vec, w::Vec, more::Vec...) = combine_lanes(op, op(v, w), more...)
 
 # `op` over the lanes of `v`, in every lane.
 function spread(op, v::Vec{N}) where {N}
@@ -535,11 +535,11 @@ spread_message(V) = "a reduction over the lanes of a vector needs a power of two
 
 # An `Int32` for each `Float32` lane, ordered as the floats are, and back (see
 # `float_parts`). Both zeros give zero.
-@inline function float_order(x::Vec{N, Float32}) where {N}
+function float_order(x::Vec{N, Float32}) where {N}
     positive, negative = float_parts(x)
     return positive - negative
 end
-@inline function ordered_float(order::Vec{N, Int32}) where {N}
+function ordered_float(order::Vec{N, Int32}) where {N}
     nothing_below = zero(order)
     return vreinterpret(Vec{N, Float32}, max(order, nothing_below)) -
         vreinterpret(Vec{N, Float32}, max(nothing_below - order, nothing_below))
@@ -557,7 +557,7 @@ function keep_lanes(op, v::Vec{N}, ::Val{C}) where {N, C}
     return C == N ? v : vwindow(lane_neutral(op, v), v, C)
 end
 keep_message(V, count) = "cannot keep $count of $(lanes(V)) lanes"
-@inline lane_neutral(::typeof(+), v::Vec) = zero(v)
-@inline lane_neutral(::typeof(max), v::Vec{N, T}) where {N, T} = Vec{N, T}(typemin(T))
+lane_neutral(::typeof(+), v::Vec) = zero(v)
+lane_neutral(::typeof(max), v::Vec{N, T}) where {N, T} = Vec{N, T}(typemin(T))
 
 Base.maximum(v::Vec{N, T}) where {N, T} = vreduce_max(v)

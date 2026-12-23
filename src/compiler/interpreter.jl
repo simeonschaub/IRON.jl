@@ -52,7 +52,7 @@ end
 # A kernel is one function on the device: a call that returns a value has to be
 # inlined to be compiled at all. So every function is inlined whatever its size,
 # unless it is declared `@noinline`, as the intrinsics are, and the code of each
-# is kept for that.
+# is kept for that. No function that runs on a core needs an `@inline`.
 CC.may_discard_trees(::IRONInterpreter) = false
 function CC.src_inlining_policy(
         ::IRONInterpreter, @nospecialize(src), @nospecialize(info::CC.CallInfo), stmt_flag::UInt32,
