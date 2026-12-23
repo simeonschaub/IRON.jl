@@ -436,6 +436,17 @@ end
         @test sum(first, columns) == plan.reach[2] && all(w -> w[1] * per_round + w[4] == most * per_round, columns)
         @test (M == 300) == any(w -> w[1] == 0, columns)
     end
+    # The last part of the weights, which a kernel loads after its loop over
+    # the others, is in one part of a transfer with them: a band of 1024
+    # columns in one, and all 8 bands of 256 columns of a column of the array.
+    for (K, parts) in ((1024, 8), (256, 1))
+        plain = only(only(launches([layer(host(Float32, 4096, 16), host(BFloat16, 4096, K), host(BFloat16, K, 16), q -> lazy(identity, q))])).tiles.stages)
+        @test plain.kernel.f === IRON.fused_bands_parts!
+        plan = IRON.plan_launch(plain.kernel; sizes = ((4096, 16), (4096, K), (K, 16)), plain.grid, plain.integers)
+        launch = IRON.StageLaunch(1, plan, Dict(1 => 1, 2 => 2, 3 => 3), Dict(1 => 0, 2 => 0, 3 => 0))
+        context = IRON.StreamContext(IRON.kernels_design([plain.kernel]), launch, IRON.SHARED_STREAM, first(IRON.launch_shares(plan)), [4096 * 16, 4096 * K, K * 16], 0)
+        @test length(IRON.stream_parts(context)) == parts
+    end
     # Where the transfers of a stage over rows do not fit the shim tiles at
     # once, those of the rows and columns go in the order of the kernel, and
     # the sequence waits for each, in the order of its channel, only once all

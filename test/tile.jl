@@ -811,6 +811,18 @@ end
         @test occursin("has 4 points", kernel_error(() -> IRON.launch_shares((3, 5))))
         @test IRON.merged_dims([(4, 64), (2, 16), (16, 1)]) == [(4, 64), (32, 1)]
         @test IRON.merged_dims([(4, 32), (2, 16), (16, 1)]) == [(128, 1)]
+        # Patterns that follow each other are one where it walks the same
+        # elements in the same order: more columns, another step, or neither.
+        walked(p) = vec([p.offset + sum((i .- 1) .* reverse(last.(p.dims))) for i in Iterators.product(map(n -> 1:n, reverse(first.(p.dims)))...)])
+        columns(offset, n) = IRON.AccessPattern(offset, [(n, 256), (64, 1)])
+        for (p, q, dims) in [
+                (columns(0, 7), columns(7 * 256, 1), [(8, 256), (64, 1)]), (columns(0, 8), columns(512, 8), [(2, 512), (8, 256), (64, 1)]),
+                (columns(0, 4), IRON.AccessPattern(4 * 256, [(64, 1)]), [(5, 256), (64, 1)]), (columns(0, 7), columns(8 * 256, 1), nothing),
+                (columns(512, 8), columns(0, 8), nothing),
+            ]
+            whole = IRON.joined(p, q)
+            @test dims === nothing ? whole === nothing : whole.dims == dims && walked(whole) == [walked(p); walked(q)]
+        end
         # No transfer moves memory past the end of a host buffer, which may be a
         # user's array with other memory after it: a padded tile goes to a stand-in.
         lengths = [64 * 30, 16]

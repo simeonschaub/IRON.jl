@@ -280,6 +280,9 @@ stage by stage. For each column and stream, `stream_parts` turns the access
 tree into parts of a transfer, each an `AccessPattern` on a host buffer. A
 loop around a single access becomes a dimension of the pattern where a shim
 DMA can walk it (`access_parts`), and the four cores of a column another one.
+Parts that follow each other are joined where one pattern walks both, such as
+the last part of the weights with those that a loop loads before it
+(`joined_parts`).
 `Descriptors` keeps the count of buffer descriptors of the shim tiles. There
 are three shapes of sequence:
 

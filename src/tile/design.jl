@@ -715,6 +715,47 @@ function stream_parts(ctx::StreamContext; round::Union{Nothing, Int} = nothing)
     else
         stream_parts!(parts, ctx, nodes, values)
     end
+    return joined_parts(parts, ctx)
+end
+
+# The one pattern that walks what `p` and then `q` walk, or `nothing`: `q` goes
+# on along the outermost dimension of `p`, or is a step from it.
+function joined(p::AccessPattern, q::AccessPattern)
+    ((n, stride), inner), ((more, step), rest) = (first(p.dims), p.dims[2:end]), (first(q.dims), q.dims[2:end])
+    apart = q.offset - p.offset
+    inner == rest && stride == step && apart == n * stride && return AccessPattern(p.offset, merged_dims([(n + more, stride); inner]))
+    p.dims == q.dims && apart >= 1 && return AccessPattern(p.offset, merged_dims([(2, apart); p.dims]))
+    inner == q.dims && apart == n * stride && return AccessPattern(p.offset, merged_dims([(n + 1, stride); inner]))
+    return nothing
+end
+
+"""
+    joined_parts(parts, ctx) -> Vector{Pair{Int, Any}}
+
+`parts` with those that follow each other in one, where a shim DMA walks them
+as one pattern. A kernel that loads the last part of its weights after a loop
+over the others has them in one part of a transfer for that, as one that loads
+all of them in the loop has. The fewer parts a stage has, the more often all of
+it fits the buffer descriptors of the shim tiles at once.
+"""
+function joined_parts(parts::Vector{Pair{Int, Any}}, ctx::StreamContext)
+    eltypes = Dict{Int, Type}(ctx.stage.buffers[m.access.arg] => m.access.eltype for m in ctx.stage.plan.mappings)
+    # Each pass joins what the one before it made: the tiles of a round, then rounds.
+    count = 0
+    while length(parts) != count
+        count, out = length(parts), Pair{Int, Any}[]
+        for part in parts
+            if !isempty(out) && first(out[end]) == first(part) && haskey(eltypes, first(part))
+                whole = joined(out[end].second, part.second)
+                if whole !== nothing && shim_walks(whole, eltypes[first(part)])
+                    out[end] = first(part) => whole
+                    continue
+                end
+            end
+            push!(out, part)
+        end
+        parts = out
+    end
     return parts
 end
 
