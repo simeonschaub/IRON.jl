@@ -459,6 +459,11 @@ end
         form = first(IRON.typed_forms(Int8, Int8, M, K, N, nothing, typemax(Int)))
         @test form == IRON.DenseForm(64, 8, 128, :groups)
     end
+    # Of forms that move as much, the one with fewer rounds.
+    for (M, K, N) in [(3000, 256, 12), (3072, 256, 32)]
+        form = first(IRON.typed_forms(Int8, Int8, M, K, N, nothing, typemax(Int)))
+        @test form == IRON.DenseForm(64, 8, 128, :groups)
+    end
     # The launch has the first of the forms, in the order of their estimates,
     # whose kernels fit the cores: the forms of larger parts that come first
     # here need more memory than a core has.

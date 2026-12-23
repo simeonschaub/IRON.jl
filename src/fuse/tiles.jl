@@ -1031,13 +1031,15 @@ const ROUND_TIME = 2.5e-6
 # For `Int8` (see `int8_time`), as 131 forms of 16 stages took on NPU2 (Strix):
 # the bytes a column of the array is sent in a second, the seconds that the
 # host takes for each part of a transfer of a column (a buffer descriptor) and
-# for each transfer, and those of a launch, and those that a core takes for
+# for each transfer, and those of a launch, those that a column takes from one
+# band of the weights to the next, and those that a core takes for
 # each product of tiles besides its sums, to load and store them, and for each
 # byte of its factors that it puts in blocks.
 const COLUMN_BYTE_RATE = 4.5e9
 const PART_TIME = 3.5e-7
 const TRANSFER_TIME = 7.0e-6
 const LAUNCH_TIME = 3.0e-5
+const INT8_ROUND_TIME = 2.0e-6
 const INT8_PRODUCT_TIME = 1.0e-6
 const INT8_BLOCK_BYTE_TIME = 1.0e-10
 
@@ -1107,7 +1109,9 @@ result ([`fused_columns_parts!`](@ref)), one for every 4 parts of the
 weights, the parts that a tile of rows of weights that ends with them is one
 more of. Those take longer than the bytes, which is why a form that has few
 of them is chosen, as one over bands with groups of columns
-([`fused_bands_groups!`](@ref)). A core takes `INT8_PRODUCT_TIME` for every
+([`fused_bands_groups!`](@ref)). Over bands every round after the first takes `INT8_ROUND_TIME`
+besides, so of two forms that move as much the one of taller tiles is chosen.
+A core takes `INT8_PRODUCT_TIME` for every
 product of tiles, one for each part of the weights and tile of rows or group
 of columns, and `INT8_BLOCK_BYTE_TIME` for each byte of the factors of it, and
 with tiles of fewer than `INT8_SUM_ROWS` or `INT8_TILE_ROWS` rows it adds as
@@ -1125,6 +1129,7 @@ function int8_time(form::DenseForm, M::Int, K::Int, N::Int, rounds::Int)
         descriptors = rounds * (held + 3)
         transfers = rounds * ((held <= 8 ? 1 : cld(held, 4)) + 2)
         products = rounds * parts * cld(M, form.tm)
+        between = 0.0
     else
         groups = cld(cld(N, CORE_ROWS), form.tn)
         weights = (form.kind === :groups ? groups : 1) * form.tm * K
@@ -1132,6 +1137,7 @@ function int8_time(form::DenseForm, M::Int, K::Int, N::Int, rounds::Int)
         descriptors = form.kind === :groups ? 1 + 2 * rounds * groups + rounds : 2 + 2 * groups
         transfers = 3
         products = rounds * parts * groups
+        between = (rounds - 1) * INT8_ROUND_TIME
     end
     covered = (parts == 1 ? K : parts * form.Kp) / K
     sent = rounds * (weights + x_streams(form, M, N) * K * columns) * covered
@@ -1141,7 +1147,7 @@ function int8_time(form::DenseForm, M::Int, K::Int, N::Int, rounds::Int)
     moved = max(sent / COLUMN_BYTE_RATE, computed / INT8_RATE + products * (INT8_PRODUCT_TIME + blocked * INT8_BLOCK_BYTE_TIME))
     padded = padded_bytes(form, M, K, N)
     copied = length(padded) * PAD_TIME + sum(padded; init = 0) / PAD_BYTE_RATE
-    return moved + descriptors * PART_TIME + transfers * TRANSFER_TIME + LAUNCH_TIME + copied
+    return moved + descriptors * PART_TIME + transfers * TRANSFER_TIME + between + LAUNCH_TIME + copied
 end
 
 """
