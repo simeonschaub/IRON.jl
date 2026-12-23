@@ -5,7 +5,7 @@ function show_sites(f, args...)
     sites, problems = IRON.fused_sites(F, Tuple{map(Core.Typeof, args)...})
     println(f, ": ", length(sites), " sites, ", length(problems), " problems")
     foreach(s -> println("    ", basename(String(s.file)), ":", s.line, "  ", s.kind), sites)
-    foreach(p -> println("    problem: ", p), problems)
+    return foreach(p -> println("    problem: ", p), problems)
 end
 M, K, N = 64, 64, 32
 host(a) = NPUArray{eltype(a), ndims(a)}(nothing, a)

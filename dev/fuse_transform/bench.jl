@@ -45,28 +45,39 @@ end
 n(a) = npu(a)
 cases = [
     ("dense", () -> dense(n1.W1, n1.x, n1.b1), () -> ref_dense(W1, x784, b1)),
-    ("mlp", () -> mlp(n1.x, n1.W1, n1.b1, n1.W2, n1.b2, n1.W3, n1.b3),
-        () -> softmax(f32(W3) * f32(ref_dense(W2, ref_dense(W1, x784, b1), b2)) .+ f32(b3); dims = 1)),
+    (
+        "mlp", () -> mlp(n1.x, n1.W1, n1.b1, n1.W2, n1.b2, n1.W3, n1.b3),
+        () -> softmax(f32(W3) * f32(ref_dense(W2, ref_dense(W1, x784, b1), b2)) .+ f32(b3); dims = 1),
+    ),
     ("deep", () -> deep(n1.x128, n1.Ws, n1.bs, 0.75f0), () -> ref_deep(x128, Ws, bs, 0.75f0)),
     ("custom", () -> custom(n1.A, n1.B), () -> BFloat16.(half_relu.(f32(A) .+ f32(B)))),
     ("custom_scaled", () -> custom_scaled(n1.A, n1.B, 0.25f0), () -> BFloat16.(relu.(f32(A) .+ f32(B)) .* 0.25f0)),
-    ("custom_then_dense", () -> custom_then_dense(n1.A, n1.B, n1.Ws[1], n1.bs[1]),
-        () -> ref_dense(Ws[1], BFloat16.(relu.(f32(A) .+ f32(B))), bs[1])),
-    ("read_between", () -> read_between(n1.x, n1.W1, n1.b1, n1.W2, n1.b2), () -> begin
-        h = ref_dense(W1, x784, b1)
-        BFloat16.((f32(W2) * f32(h) .+ f32(b2)) .* inv(Float32(maximum(f32(h)))))
-    end),
+    ("custom_biased", () -> custom_biased(n1.A, n1.B, n1.bs[1], 0.25f0), () -> BFloat16.(relu.(f32(A) .+ f32(B) .+ f32(bs[1])) .* 0.25f0)),
+    (
+        "custom_then_dense", () -> custom_then_dense(n1.A, n1.B, n1.Ws[1], n1.bs[1]),
+        () -> ref_dense(Ws[1], BFloat16.(relu.(f32(A) .+ f32(B))), bs[1]),
+    ),
+    (
+        "read_between", () -> read_between(n1.x, n1.W1, n1.b1, n1.W2, n1.b2), () -> begin
+            h = ref_dense(W1, x784, b1)
+            BFloat16.((f32(W2) * f32(h) .+ f32(b2)) .* inv(Float32(maximum(f32(h)))))
+        end,
+    ),
 ]
-append!(cases, [
-    ("dense!", () -> dense!(n1.h1, n1.W1, n1.x, n1.b1), cases[1][3]),
-    ("mlp!", () -> mlp!(n1.p, n1.h1, n1.h2, n1.x, n1.W1, n1.b1, n1.W2, n1.b2, n1.W3, n1.b3), cases[2][3]),
-    ("deep!", () -> deep!(n1.hs, n1.x128, n1.Ws, n1.bs, 0.75f0), cases[3][3]),
-    ("custom!", () -> custom!(n1.y, n1.A, n1.B), cases[4][3]),
-    ("custom_then_dense!", () -> custom_then_dense!(n1.y, n1.y2, n1.A, n1.B, n1.Ws[1], n1.bs[1]), cases[6][3]),
-])
-const n1 = (; h1 = n(zeros(BFloat16, 256, N)), h2 = n(zeros(BFloat16, 128, N)), p = n(zeros(Float32, 10, N)),
+append!(
+    cases, [
+        ("dense!", () -> dense!(n1.h1, n1.W1, n1.x, n1.b1), cases[1][3]),
+        ("mlp!", () -> mlp!(n1.p, n1.h1, n1.h2, n1.x, n1.W1, n1.b1, n1.W2, n1.b2, n1.W3, n1.b3), cases[2][3]),
+        ("deep!", () -> deep!(n1.hs, n1.x128, n1.Ws, n1.bs, 0.75f0), cases[3][3]),
+        ("custom!", () -> custom!(n1.y, n1.A, n1.B), cases[4][3]),
+        ("custom_then_dense!", () -> custom_then_dense!(n1.y, n1.y2, n1.A, n1.B, n1.Ws[1], n1.bs[1]), cases[7][3]),
+    ]
+)
+const n1 = (;
+    h1 = n(zeros(BFloat16, 256, N)), h2 = n(zeros(BFloat16, 128, N)), p = n(zeros(Float32, 10, N)),
     hs = [n(zeros(BFloat16, 128, N)) for _ in 1:3], y = n(zeros(BFloat16, 128, N)), y2 = n(zeros(BFloat16, 128, N)), x = n(x784), W1 = n(W1), b1 = n(b1), W2 = n(W2), b2 = n(b2), W3 = n(W3), b3 = n(b3),
-    x128 = n(x128), Ws = map(n, Ws), bs = map(n, bs), A = n(A), B = n(B))
+    x128 = n(x128), Ws = map(n, Ws), bs = map(n, bs), A = n(A), B = n(B),
+)
 products = ("dense", "mlp", "deep", "read_between", "dense!", "mlp!", "deep!")
 
 function launches_of(run, f)
@@ -124,8 +135,10 @@ elseif MODE == "check"
         line = @sprintf("%-19s error of the path %.2e, again %.2e", name, err(got_path), err(got_again))
         if name in products
             got_queue = Float32.(Array(on_queue(f)))
-            line *= @sprintf(", of the queue %.2e; same values: %s; same launches: %s", err(got_queue),
-                got_path == got_queue && got_again == got_queue, same_launches(launches_of(on_queue, f), launches_of(on_path, f)))
+            line *= @sprintf(
+                ", of the queue %.2e; same values: %s; same launches: %s", err(got_queue),
+                got_path == got_queue && got_again == got_queue, same_launches(launches_of(on_queue, f), launches_of(on_path, f))
+            )
         end
         println(line, "; launches on the path: ", length(launches_of(on_path, f)))
     end
@@ -135,8 +148,10 @@ elseif MODE == "time"
         name == "read_between" && skip && continue
         q = name in products ? times(on_queue, f) : (NaN, NaN, 0)
         p = times(on_path, f)
-        @printf("%-19s %s  queue %7.2f / %7.2f us %6d B   path %7.2f / %7.2f us %6d B\n", name,
-            skip ? "host only " : "whole call", q..., p...)
+        @printf(
+            "%-19s %s  queue %7.2f / %7.2f us %6d B   path %7.2f / %7.2f us %6d B\n", name,
+            skip ? "host only " : "whole call", q..., p...
+        )
     end
 elseif MODE == "first"
     run = ARGS[2] == "queue" ? on_queue : on_path
