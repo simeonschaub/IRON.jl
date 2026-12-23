@@ -1113,8 +1113,9 @@ of them is chosen, as one over bands with groups of columns
 ([`fused_bands_groups!`](@ref)). Over bands every round after the first takes
 `INT8_ROUND_TIME` besides: the more bands, the shorter are the runs of bytes
 that the weights are read from host memory in, and the longer that takes. So of
-two forms that move as much the one of taller tiles is chosen. A core takes `INT8_PRODUCT_TIME` for every
-product of tiles, one for each part of the weights and tile of rows or group
+two forms that move as much the one of taller tiles is chosen. A core takes
+`INT8_PRODUCT_TIME` for every product of tiles, one for each part of the
+weights and tile of rows or group
 of columns, and `INT8_BLOCK_BYTE_TIME` for each byte of the factors of it, and
 with tiles of fewer than `INT8_SUM_ROWS` or `INT8_TILE_ROWS` rows it adds as
 many fewer in a second. Where the parts of the weights do not divide `K`, the
