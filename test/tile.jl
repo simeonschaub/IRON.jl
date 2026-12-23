@@ -802,6 +802,12 @@ end
         shares = IRON.launch_shares((4, 11))
         @test [(s.base, s.rounds) for s in shares] == [(0, 2), (2, 2), (4, 2), (6, 1), (7, 1), (8, 1), (9, 1), (10, 1)]
         @test IRON.share_point((4, 11), shares[2], 3, 1) == Dict(IRON.GridAxis(1) => 3, IRON.GridAxis(2) => 4)
+        # In turn, the columns compute neighboring points at the same time.
+        shares = IRON.launch_shares((4, 11); in_turn = true)
+        @test [(s.base, s.rounds) for s in shares] == [(0, 2), (1, 2), (2, 2), (3, 1), (4, 1), (5, 1), (6, 1), (7, 1)]
+        @test IRON.share_point((4, 11), shares[2], 3, 1) == Dict(IRON.GridAxis(1) => 3, IRON.GridAxis(2) => 10)
+        points(shares) = sort!([IRON.share_point((4, 11), s, 1, t)[IRON.GridAxis(2)] for s in shares for t in 0:(s.rounds - 1)])
+        @test points(shares) == points(IRON.launch_shares((4, 11))) == 1:11
         @test occursin("has 4 points", kernel_error(() -> IRON.launch_shares((3, 5))))
         @test IRON.merged_dims([(4, 64), (2, 16), (16, 1)]) == [(4, 64), (32, 1)]
         @test IRON.merged_dims([(4, 32), (2, 16), (16, 1)]) == [(128, 1)]
@@ -825,7 +831,7 @@ end
             held = [m.padded for m in plan.mappings]
             stage = IRON.StageLaunch(1, plan, Dict(1 => 1, 2 => 2), Dict(1 => 0, 2 => 0))
             lengths = [prod(only(unique(held))), prod(only(unique(held))), 0]
-            for share in IRON.launch_shares(plan.reach), (slot, m) in ((IRON.OWN_STREAM, 1), (IRON.OUT_STREAM, 2))
+            for share in IRON.launch_shares(plan), (slot, m) in ((IRON.OWN_STREAM, 1), (IRON.OUT_STREAM, 2))
                 mapping = plan.mappings[m]
                 parts = IRON.stream_parts(IRON.StreamContext(design, stage, slot, share, lengths, 0))
                 IRON.within_buffers(parts, lengths)

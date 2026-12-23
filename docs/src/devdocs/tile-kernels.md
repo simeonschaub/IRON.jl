@@ -262,7 +262,10 @@ into four, broadcasts the shared stream to the four cores, and joins their
 results. The grid's first axis is dealt to the columns four points a round
 (`tile_shares`): core `r` of a column computes point `base + r + 4 t` in round
 `t`. Of a grid of two axes the first has four points, the cores of a column,
-and a round is a point of the second (`launch_shares`).
+and a round is a point of the second (`launch_shares`). The rounds of a column
+are neighbors along it, unless enough of what the launch moves is in matrices
+with long columns: then the columns take the points in turn, so that the shim
+tiles access neighboring host memory at the same time (`deals_in_turn`).
 
 **Designs over rows.** In a design whose kernels have two grid axes and load
 on the cores' own stream only tiles that depend on the first (`row_kernel`),

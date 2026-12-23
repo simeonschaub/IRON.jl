@@ -1376,6 +1376,18 @@ if npu_present()
                 @test [s.kernel.f for s in launch.tiles.stages] == [template] && all(isnothing, launch.plan[].launch.padded)
                 IRON.empty_plans!()
             end
+            # Weights with long columns, whose bands of rows the columns of the
+            # array take in turn: 65 bands, the last of them moved back to end
+            # with the weights where they do not divide the rows.
+            for M in (4160, 4100)
+                A, B = rand(rng, Int8(-9):Int8(9), M, 128), rand(rng, Int8(-9):Int8(9), 128, 16)
+                y = NPUArray{Int32}(undef, M, 16)
+                quiet(() -> on_tile_kernels(() -> product!(y, NPUArray(A), NPUArray(B))))
+                @test Array(y) == Int32.(A) * Int32.(B)
+                stage = only(only(Iterators.flatten(values(IRON.SCHEDULES))).tiles.stages)
+                @test IRON.deals_in_turn(IRON.plan_launch(stage.kernel; sizes = ((M, 16), (M, 128), (128, 16)), stage.grid, stage.integers))
+                IRON.empty_plans!()
+            end
             # The layers of a network in one launch.
             mlp(x, W1, b1, W2, b2, W3, b3) = @fuse begin
                 h1 = BFloat16.(relu.(W1 * x .+ b1))

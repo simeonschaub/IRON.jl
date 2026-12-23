@@ -335,7 +335,7 @@ end
         launch = IRON.StageLaunch(1, plan, Dict(a => b for (b, a) in enumerate(kernel.arrays)), Dict(a => 0 for a in kernel.arrays))
         design = IRON.kernels_design([kernel])
         return [
-            sum(length(IRON.stream_parts(IRON.StreamContext(design, launch, slot, share, held, 0))) for share in IRON.launch_shares(plan.reach))
+            sum(length(IRON.stream_parts(IRON.StreamContext(design, launch, slot, share, held, 0))) for share in IRON.launch_shares(plan))
                 for slot in 1:3
         ]
     end
@@ -420,7 +420,7 @@ end
         foreach(r -> shims["row_in$r"] = IRON.row_column(r) - 1, 1:4)
         program = IRON.launch_program(design, [launch], lengths, Type[fill(BFloat16, IRON.TILE_BUFFERS)...]; shims)
         transfers = filter(op -> op isa IRON.Transfer, program.runtime.sequence)
-        shares = IRON.launch_shares(plan.reach)
+        shares = IRON.launch_shares(plan)
         most = maximum(share -> share.rounds, shares)
         rows = filter(t -> startswith(t.endpoint.fifo.name, "row_in"), transfers)
         @test sort!(unique(t.endpoint.fifo.name for t in rows)) == ["row_in$r" for r in 1:4]
@@ -492,6 +492,16 @@ end
         @test kernel8.f === IRON.fused_bands_groups! && IRON.repeated_code(plan8, first(repeated)).copies == 3
     end
     @test length(IRON.padded_bytes(IRON.DenseForm(32, 80, 88, :groups, 88), 132, 704, 300)) == 2
+    # The columns of the array take the bands of rows in turn where enough of
+    # the bytes are in matrices with columns of 4096 bytes or more: the
+    # weights of the first two, and the results of the third.
+    in_turn = map([(4096, 1024, 32), (5000, 512, 16), (2048, 1024, 256), (2048, 2048, 16), (1024, 1024, 64), (512, 512, 64)]) do (M, K, N)
+        W8, h8 = host(Int8, M, K), host(Int8, K, N)
+        fused8, _, arguments8 = IRON.fuse(Broadcast.instantiate(lazy(identity, IRON.MatMul(W8, h8))))
+        product = only(only(launches([IRON.Statement(fused8, host(Int32, M, N), IRON.MatMul(W8, h8), arguments8)])).tiles.stages)
+        IRON.deals_in_turn(IRON.plan_launch(product.kernel; sizes = ((M, N), (M, K), (K, N)), product.grid, product.integers))
+    end
+    @test in_turn == [true, true, true, false, false, false]
     design = IRON.kernels_design([stage.kernel])
     launch = IRON.StageLaunch(1, plan, Dict(a => b for (b, a) in enumerate(stage.kernel.arrays)), Dict(a => 0 for a in stage.kernel.arrays))
     lengths = fill(IRON.header_layout(design, 1).length, IRON.TILE_BUFFERS)

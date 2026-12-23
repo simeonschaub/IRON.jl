@@ -139,7 +139,7 @@ function NPUTile.report(io::IO, call::TileCall; program::Bool = false)
         println(io)
         describe_motion(io, kernel, a)
     end
-    shares = launch_shares(plan.reach)
+    shares = launch_shares(plan)
     println(io, "  the grid is dealt to ", length(shares), " columns of 4 cores, ", join(unique(s.rounds for s in shares), " or "), " rounds each")
     used = core_bytes(streams, design.pool, design.words; design.shared, design.results)
     println(
