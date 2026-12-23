@@ -311,10 +311,12 @@ lanes_type(@nospecialize(T), @nospecialize(S), @nospecialize(U)) = lanes_type(la
 # Without BFloat16s, that of `BFloat16` and another float is `AbstractFloat`, which
 # lanes cannot have. The operation is rejected, and gives `BFloat16` lanes, so that
 # the rest of the kernel has its types until the compiler reaches the rejection.
-const NO_COMMON_LANES = Val(Symbol(
-    "`BFloat16` lanes and a float of another type have no common type without \
-    BFloat16s: write the number as a `BFloat16`, such as `BFloat16(0.5)`, or load BFloat16s"
-))
+const NO_COMMON_LANES = Val(
+    Symbol(
+        "`BFloat16` lanes and a float of another type have no common type without \
+        BFloat16s: write the number as a `BFloat16`, such as `BFloat16(0.5)`, or load BFloat16s"
+    )
+)
 Vec{N, AbstractFloat}(x::Number) where {N} = vrejected(Vec{N, Core.BFloat16}, NO_COMMON_LANES)
 Vec{N, AbstractFloat}(v::Vec{N}) where {N} = vrejected(Vec{N, Core.BFloat16}, NO_COMMON_LANES)
 

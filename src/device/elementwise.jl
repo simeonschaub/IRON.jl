@@ -150,10 +150,12 @@ Base.:!=(a::Vec{N, T}, b::Vec{N, T}) where {N, T} = vne(a, b)
 # a negative number is a large one: the host compares them as numbers instead.
 signs_differ(@nospecialize(T), @nospecialize(S)) =
     promote_type(T, S) <: Unsigned && (T <: Signed || S <: Signed)
-const SIGNS_DIFFER = Val(Symbol(
-    "a signed and an unsigned integer are compared as numbers on the host, and lanes \
-    would compare them as unsigned: convert one to the type of the other, as in `x < y % Int32`"
-))
+const SIGNS_DIFFER = Val(
+    Symbol(
+        "a signed and an unsigned integer are compared as numbers on the host, and lanes \
+        would compare them as unsigned: convert one to the type of the other, as in `x < y % Int32`"
+    )
+)
 for op in (:<, :<=, :(==), :!=)
     @eval begin
         @inline Base.$op(a::Vec{N, Float32}, b::Vec{N, Float32}) where {N} = $op(float_order(a), float_order(b))
