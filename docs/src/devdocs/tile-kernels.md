@@ -223,6 +223,18 @@ product need not be whole tiles. A function with arguments that are arrays has
 padded rows in the templates over columns, whose cores hold the arguments
 whole: the last tile of rows would start within a vector of them.
 
+### Code that a kernel has more than once
+
+A kernel may place its last tiles otherwise than the ones before them, and all
+of them otherwise for few columns, as [`fused_bands_groups!`](@ref) does: the
+same code is then in a loop, after the loop, and in a loop of the other branch.
+Only the host computes where a tile is in its array, so a core does the same
+in all three, and has 16 KiB for its code. Where the operations of a branch of
+the kernel are the same but for the indices of loads and stores,
+[`repeated_code`](@ref) finds it, and the core has them once, in a loop that
+runs as often as all of them together (`repeats.jl`). The kernel, its accesses
+and the order of its transfers stay as they are.
+
 ### The layouts of tiles
 
 A tile is in columns, as a matrix of Julia is, or in blocks of 8x8: every 8

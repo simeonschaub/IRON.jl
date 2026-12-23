@@ -712,7 +712,8 @@ function emit_op!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
     elseif k == k"scf.while"
         emit_while!(kc, block, op)
     elseif k == k"core.if"
-        emit_if!(kc, block, op)
+        # The code of a tile kernel has what it does more than once in one loop.
+        emit_repeated!(kc, block, op) || emit_if!(kc, block, op)
     elseif k == k"julia.call" || k == k"julia.invoke"
         emit_call!(kc, block, op)
     elseif k == k"julia.value"

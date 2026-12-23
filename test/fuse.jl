@@ -472,6 +472,15 @@ end
             Base.ScopedValues.with(() -> tiles_of(only(launches([product8]))), IRON.DENSE_FORM => form) !== nothing
         end
         @test fitting > 1 && tiles_of(only(launches([product8]))) == (ranked[fitting].tm, ranked[fitting].tn, ranked[fitting].Kp)
+        # A core has the code of `fused_bands_groups!` once, which calls it in
+        # a loop, after the loop, and in another loop for few columns.
+        kernel8 = only(only(launches([product8])).tiles.stages).kernel
+        plan8 = IRON.core_plan(kernel8, IRON.design_streams([kernel8]))
+        repeated = IRON.RegionIR.Op[]
+        IRON.RegionIR.walk(kernel8.ir) do op
+            string(IRON.RegionIR.kind(kernel8.ir, op)) == "core.if" && !(op in plan8.skipped) && IRON.repeated_code(plan8, op) !== nothing && push!(repeated, op)
+        end
+        @test kernel8.f === IRON.fused_bands_groups! && IRON.repeated_code(plan8, first(repeated)).copies == 3
     end
     @test length(IRON.padded_bytes(IRON.DenseForm(32, 80, 88, :groups, 88), 132, 704, 300)) == 2
     design = IRON.kernels_design([stage.kernel])

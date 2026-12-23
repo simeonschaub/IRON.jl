@@ -30,6 +30,25 @@ module TileKernels
         return nothing
     end
 
+    # `x` times 2, and the last of `groups` tiles of columns times `last`: the
+    # tile is loaded and stored at three places in the code.
+    function doubled_groups!(y, x, groups::Int, tiles)
+        tm, tn, last = tiles
+        j = nt.bid(1)
+        place!(c, by) = nt.store(y, (1, c), BFloat16.(by .* Float32.(nt.load(x, (1, c), (tm, tn)))))
+        if groups >= 3
+            for g in 1:(groups - 1)
+                place!(4 * (g - 1) + j, 2.0f0)
+            end
+            place!(4 * (groups - 1) + j, Float32(last))
+        else
+            for g in 1:groups
+                place!(4 * (g - 1) + j, 2.0f0)
+            end
+        end
+        return nothing
+    end
+
     # A dense layer with the weights and the bias as arrays of their own.
     function dense_columns!(y, W, x, b, f::F, tiles) where {F}
         tm, tn, K = tiles
@@ -739,6 +758,20 @@ end
         # are marked, so that the compiler of a core keeps their loops.
         @test occursin(r"\"vector.store\"\(.*<\{nontemporal = true\}>", mlir) && !occursin("iron.moved_store", mlir)
 
+        # Code that a kernel has at several places is in a core once, if it is
+        # the same but for where the host has the tiles.
+        function copies(last)
+            groups = IRON.tile_kernel(TileKernels.doubled_groups!, Tuple{A(2), A(2), Int, typeof(nt.Constant((64, 4, last)))})
+            plan = IRON.core_plan(groups, IRON.design_streams([groups]))
+            branches = IRON.RegionIR.Op[]
+            IRON.RegionIR.walk(op -> string(IRON.RegionIR.kind(groups.ir, op)) == "core.if" && push!(branches, op), groups.ir)
+            found = filter(!isnothing, [IRON.repeated_code(plan, op) for op in branches if !(op in plan.skipped)])
+            loops = count("scf.for", generate_mlir(IRON.canonical_program(IRON.TileDesign([plan])))) ÷ 32
+            return maximum(f -> f.copies, found; init = 0), loops
+        end
+        (once, fewer), (apart, more) = copies(2), copies(3)
+        @test once == 3 && apart < 3 && fewer < more
+
         packed = IRON.tile_kernel(nt.dense_columns!, Tuple{A(2), A(2), A(2), typeof(identity), nt.Biased{typeof(TileKernels.relu)}, typeof(nt.Constant((32, 16, 128)))})
         @test only(IRON.design_streams([packed]).chunks[2:2]) == 32 * 128 + 32
     end
@@ -1272,6 +1305,14 @@ if npu_present()
             for shift in (0, 40, 64)
                 quiet(() -> @npu grid = (4,) TileKernels.doubled!(y, x, shift, nt.Constant((64, 16))))
                 @test Array(y) == BFloat16.(2 .* Float32.(X[:, (1:64) .+ shift]))
+            end
+            # Code at several places in the kernel, which a core has once if it is the same.
+            for last in (2, 3), groups in 1:5
+                X = ints(64, 16 * groups)
+                y, x = NPUArray{BFloat16}(undef, size(X)...), NPUArray(X)
+                quiet(() -> @npu grid = (4,) TileKernels.doubled_groups!(y, x, groups, nt.Constant((64, 4, last))))
+                by = [Float32(groups >= 3 && c > 16 * (groups - 1) ? last : 2) for _ in 1:1, c in axes(X, 2)]
+                @test Array(y) == BFloat16.(by .* Float32.(X))
             end
             # A struct of arrays and numbers, whose values are the launch's.
             W, X, B = ints(64, 64), ints(64, 64), ints(64)
