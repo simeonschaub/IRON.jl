@@ -134,6 +134,10 @@ How the vector unit rounds and whether it saturates are settings of the core, an
 a core whose program has a `vsrs` starts by making them these. They hold for
 everything the core rounds: its vector operations with `BFloat16` results round
 halves upwards as well, rather than to the nearest even value as in other cores.
+
+A product of `Mat{4,8,BFloat16}` by `Mat{8,4,BFloat16}` ([`vmatmul`](@ref)) makes
+its core round halves to even, so a core with one and a `vsrs` with a shift is an
+error.
 """
 @intrinsic vsrs(::Type{Vec{N, T}}, v::Vec{N, S}, shift::Int32)::Vec{N, T} where {N, T, S}
 

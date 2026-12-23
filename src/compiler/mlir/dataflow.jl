@@ -813,7 +813,9 @@ function generate_mlir(p::Program; canonicalize::Bool = true, ctx::IR.Context = 
             push!(device_body, op)
             IR.result(op, 1)
         end
-        body = Base.ScopedValues.with(EXTERNAL_FUNCTIONS => externals) do
+        body = Base.ScopedValues.with(
+            EXTERNAL_FUNCTIONS => externals, ROUNDED_HALVES => Ref{Union{Nothing, Symbol}}(nothing),
+        ) do
             emit_core_body!(ctx, w, collect(IR.Value, scratch))
         end
         push!(device_body, core_op(ctx, tile, body; stack_size = w.stack_size))

@@ -287,6 +287,33 @@ to their MLIR function types; `generate_mlir` declares them in the device. It is
 """
 const EXTERNAL_FUNCTIONS = Base.ScopedValues.ScopedValue{Union{Nothing, Dict{String, String}}}(nothing)
 
+"""
+    ROUNDED_HALVES
+
+While the body of a core is generated, how the operations emitted so far need the
+vector unit to round halves, `:up` or `:even`, and `nothing` before the first of
+them. The rounding is a setting that a core makes once, at its start.
+"""
+const ROUNDED_HALVES = Base.ScopedValues.ScopedValue{Union{Nothing, Ref{Union{Nothing, Symbol}}}}(nothing)
+
+"""
+    round_halves!(how::Symbol)
+
+Note that an operation of the core needs halves rounded `how`, `:up` or `:even`
+(see `ROUNDED_HALVES`). It is an error if another one needs the other way.
+"""
+function round_halves!(how::Symbol)
+    chosen = ROUNDED_HALVES[]
+    chosen === nothing && return nothing
+    chosen[] in (nothing, how) || error(
+        "IRON: a core cannot round halves in two ways: the shift of `vsrs` rounds them \
+        up, and a matrix product of floats needs them rounded to even. Give the two to \
+        different workers"
+    )
+    chosen[] = how
+    return nothing
+end
+
 # What a call of such a function is emitted as. It is a `func.call`, but the
 # verifier here cannot resolve the callee of one: the device that declares it is an
 # operation this context does not know, so not a symbol table to it. The module's
