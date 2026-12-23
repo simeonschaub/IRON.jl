@@ -954,6 +954,7 @@ launch cannot be submitted, as one that cannot be compiled, that is so of the
 destinations of all the statements from it on, and the error is rethrown.
 """
 function flush!()
+    RECORDING[] == 0 || flush_compiled!()
     queue = pending()
     (queue === nothing || isempty(queue)) && return nothing
     # Emptied first: running a launch reads arrays, which flushes.
@@ -989,6 +990,7 @@ it threw is not run, whether or not the outer one catches the error, and what
 the outer one had collected before stays queued.
 """
 function fusing(f, args...)
+    compiles_fused() && return compiled_fusing(f, args...)
     outer = pending()
     if outer !== nothing
         # Statements are added at the end of the queue, and a flush takes all

@@ -759,6 +759,7 @@ as_eltype(::Type{T}, bc::Broadcast.Broadcasted{<:Any, <:Any, typeof(identity), <
     as_eltype(T, only(bc.args))
 
 function Base.copyto!(dest::NPUArray, bc::Broadcast.Broadcasted{MatMulStyle})
+    recorded_stage!(dest, bc) && return dest
     fused, product, arguments = fuse(bc)
     # A product of `Int8` matrices is narrowed in its own way: see `fused_matmul!`.
     if argument_family(product) !== Int8 && result_eltype(fused, eltype(product)) !== eltype(dest)

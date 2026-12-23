@@ -1589,6 +1589,7 @@ end
 # `c` of another element type than the product's is a conversion, which is a fused
 # function too. What is queued computes elements of the type that `c` holds.
 function fused_matmul!(c::NPUArray, fused, p::MatMul{S, T}, arguments) where {S, T}
+    (fused === nothing && recorded_stage!(c, p)) && return c
     size(c) == size(p) || throw(
         DimensionMismatch("the product has dimensions $(size(p)) but its destination has $(size(c))")
     )
