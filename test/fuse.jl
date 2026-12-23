@@ -574,6 +574,13 @@ end
         (IRON.fused_bands_groups!, (64, 64, 112, 0), (4, 8)), (IRON.fused_bands_groups!, (64, 64, 112, 0), (4, 8)),
         (IRON.fused_bands_groups!, (64, 64, 112, 0), (4, 1)),
     ]
+    # Over columns a stream of a column is sent `x` for four cores, and a round
+    # of eight groups of columns has more parts than a shim tile has descriptors.
+    int8(form, M, K, N; over = true) = IRON.dense_time(form, M, K, N, Int8, Int8; rows = over)
+    groups = IRON.DenseForm(64, 64, 56, :groups)
+    @test int8(groups, 512, 784, 1024; over = false) > 1.25 * int8(groups, 512, 784, 1024)
+    @test int8(IRON.DenseForm(64, 32, 112, :groups), 512, 784, 1024) > 1.5 * int8(groups, 512, 784, 1024)
+    @test first(IRON.typed_forms(Int8, Int8, 128, 256, 32, nothing, typemax(Int))).tm == 32
     # No part of up to 129 columns suits these three. A launch of tiles that
     # are padded is still less than three designs in turns.
     @test [launch.statements for launch in launches(network(BFloat16, (792, 528, 730, 64), 64))] == [1:3]
