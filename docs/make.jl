@@ -34,6 +34,7 @@ makedocs(;
             "guide/arrays.md",
             "guide/fuse.md",
             "guide/tile-kernels.md",
+            "guide/lowering.md",
             "guide/low-precision.md",
             "guide/convolutions.md",
             "guide/transformer.md",
