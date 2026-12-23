@@ -1073,6 +1073,42 @@ if npu_present()
                 IRON.empty_plans!()
                 return old, new, [l.tiles === nothing ? nothing : [s.kernel.f for s in l.tiles.stages] for l in launches]
             end
+            # Networks whose layers have no parts of weights in common of their
+            # own: each is one launch of common tiles.
+            @testset "layers of common tiles" begin
+                rounded(q) = shift_round_saturate(Int8, q, 7)
+                function dense_bf(x, W1, b1, W2, b2, W3, b3)
+                    @fuse begin
+                        h1 = BFloat16.(relu.(W1 * x .+ b1))
+                        h2 = BFloat16.(relu.(W2 * h1 .+ b2))
+                        W3 * h2 .+ b3
+                    end
+                end
+                function dense_i8(x, W1, b1, W2, b2)
+                    @fuse begin
+                        h = shift_round_saturate.(Int8, relu.(W1 * x .+ b1), 7)
+                        shift_round_saturate.(Int8, W2 * h .+ b2, 7)
+                    end
+                end
+                for sizes in ((784, 300, 100, 10), (784, 500, 250, 10))
+                    weights = [BFloat16.(rand(rng, -4:4, sizes[i + 1], sizes[i])) ./ BFloat16(32) for i in 1:3]
+                    biases = [noise(M) for M in sizes[2:end]]
+                    x = noise(sizes[1], 64)
+                    _, new, launches = both(dense_bf, x, weights[1], biases[1], weights[2], biases[2], weights[3], biases[3])
+                    h = foldl(1:2; init = Float32.(x)) do h, i
+                        relu.(Float32.(weights[i]) * h .+ Float32.(biases[i]))
+                    end
+                    @test isapprox(new, Float32.(weights[3]) * h .+ Float32.(biases[3]); rtol = 2.0e-2)
+                    @test length(only(launches)) == 3
+                end
+                for (K, M, L) in ((784, 256, 64), (784, 300, 100))
+                    x, W1, W2 = (rand(rng, Int8(-7):Int8(7), size...) for size in ((K, 64), (M, K), (L, M)))
+                    b1, b2 = rand(rng, Int32(-99):Int32(99), M), rand(rng, Int32(-99):Int32(99), L)
+                    _, new, launches = both(dense_i8, x, W1, b1, W2, b2)
+                    h = rounded.(relu.(Int32.(W1) * Int32.(x) .+ b1))
+                    @test new == rounded.(Int32.(W2) * Int32.(h) .+ b2) && length(only(launches)) == 2
+                end
+            end
             dense(W, x, b) = @fuse BFloat16.(relu.(W * x .+ b))
             # Tiles of many columns for each core; few columns dealt to the
             # cores of a column and the weights in bands, whole or in parts;

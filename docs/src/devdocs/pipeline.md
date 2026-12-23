@@ -304,10 +304,11 @@ are the reference. In outline:
   of them.
 - [`dense_forms`](@ref) and [`typed_forms`](@ref) list the tile sizes of a
   product. [`fused_launch`](@ref) takes the first that compiles and fits a
-  core, and chooses among the launches it can make the one whose transfers
-  take the least time ([`launch_transfers`](@ref)): the streams of a design
-  carry objects of one size, and a tile that is smaller than an object is sent
-  with padding.
+  core, and chooses among the launches it can make the one with the shortest
+  estimate, which counts the parts of its transfers
+  ([`launch_transfers`](@ref)): the streams of a design carry objects of one
+  size, and a tile that is smaller than an object is a part of its own, with
+  padding.
 - `shares_launch` asks `fused_launch` for stages that all have kernels, so
   `partition!` still decides the launches. `lower_launch!` then replaces each
   `npu.stage` by its `nputile.stage`s, and [`read_launch`](@ref) reads those

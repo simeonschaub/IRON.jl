@@ -625,6 +625,7 @@ arguments of a convolution as the host packs them for `packed`, its
 [`ConvKernel`](@ref) (see `npu.conv_weights`). `padded` has the roles of the
 arrays that do not hold whole tiles, which a launch reads and writes as a copy
 that does, and `plan` is what the call moves for arrays of the stage's sizes.
+`seconds` is the estimate of [`dense_time`](@ref) for the call of a product.
 """
 struct FusedStage
     kernel::TileKernel
@@ -633,16 +634,17 @@ struct FusedStage
     padded::Vector{Any}
     packed::Union{Nothing, ConvKernel}
     plan::LaunchPlan
+    seconds::Float64
 end
 
 # The call of `kernel` on `grid` for a stage whose arrays have `sizes`, by role.
-function FusedStage(kernel::TileKernel, grid::Dims, roles::Vector{Any}, sizes::Dict{Any, Dims}, packed = nothing)
+function FusedStage(kernel::TileKernel, grid::Dims, roles::Vector{Any}, sizes::Dict{Any, Dims}, packed = nothing; seconds = 0.0)
     arrays = Any[role for role in roles if haskey(sizes, role)]
     integers = Int[role.value for role in roles if role isa RegionIR.Literal]
     plan = plan_launch(kernel; sizes = Dims[sizes[role] for role in arrays], grid, integers, reach = grid_reach(grid, in_place(kernel)))
     of = Dict{Int, Any}(zip(kernel.arrays, arrays))
     padded = unique!(Any[of[m.access.arg] for m in plan.mappings if m.padded != m.dims])
-    return FusedStage(kernel, grid, roles, padded, packed, plan)
+    return FusedStage(kernel, grid, roles, padded, packed, plan, seconds)
 end
 
 # What `@fuse` runs on: the designs of `src/linalg` and `src/nn` only, or the
@@ -1088,7 +1090,9 @@ function dense_time(form::DenseForm, M::Int, K::Int, N::Int, TA = BFloat16, TB =
     # Over bands a core has all the tiles of columns that are its own, which
     # the cores of a row share (see `row_kernel`).
     columns = bands ? cld(N, CORE_ROWS) : form.tn
-    sent = rounds * (weights * operand_bytes(TA) + x_streams(form, M, N) * K * columns * operand_bytes(TB))
+    # Parts that overlap are sent whole.
+    covered = form.step < form.Kp < K ? dense_parts(form, K) * form.Kp / K : 1.0
+    sent = rounds * covered * (weights * operand_bytes(TA) + x_streams(form, M, N) * K * columns * operand_bytes(TB))
     starts = sum(share -> share.rounds, shares) * ROUND_TIME
     computed = rounds * (bands ? form.tm : M) * K * columns
     TA === Int8 && return int8_time(form, M, K, N, rounds)
@@ -1314,7 +1318,10 @@ function fused_stages(ir::RegionIR.IR, stage::RegionIR.Op, limit::Int = typemax(
         (kernel !== nothing && launch_takes(kernel)) || continue
         pass === nothing || launch_takes(kernel, pass.kernel) || continue
         roles = Any[:dest, weight_roles..., column_roles..., map(RegionIR.Literal, counts)...]
-        product = FusedStage(kernel, dense_grid(form, M, N), append!(roles, eachindex(values.arguments)), sizes)
+        product = FusedStage(
+            kernel, dense_grid(form, M, N), append!(roles, eachindex(values.arguments)), sizes;
+            seconds = dense_time(form, M, K, N, TA, TB),
+        )
         pass === nothing && return FusedStage[product]
         # The first whose rounds take no more transfers than the interface has
         # descriptors for, or else the first.
@@ -1579,6 +1586,10 @@ end
 # launch are made for, from the first choice on.
 const OWN_TILE_LIMITS = (typemax(Int), 4096, 2048, 1024, 512)
 
+# The seconds that the NPU takes to load another design than the one of the run
+# before, as two launches in turns took on NPU2 (Strix).
+const SWITCH_TIME = 2.5e-3
+
 # The most stages of a launch for which every choice of the stages that are
 # made with smaller tiles is tried.
 const MIXED_STAGES = 4
@@ -1596,12 +1607,11 @@ or only some where they are convolutions (see `MIXED_STAGES`).
 
 The streams of a design carry objects of one size, so of the tiles of
 several stages some are less than an object, and the host sends each of those
-with its padding. The stages are therefore also made with common tiles (see
-[`dense_forms`](@ref)), those of each stage and ones that suit them all (see
-`common_tiles`).
-The launch is one whose transfers of a round take no more buffer descriptors
-than a shim tile has, if there is one (see [`launch_transfers`](@ref)), and
-of those the one whose transfers take the least time (see `transfer_time`).
+with its padding, one part of a transfer after the other. The stages are
+therefore also made with common tiles (see `common_tiles`), and the launch is
+the one with the shortest estimate, which counts those parts (see
+`launch_time`). Where even that has so many of them that the NPU loads a
+design for every stage in less time, the stages are launches of their own.
 """
 function fused_launch(ir::RegionIR.IR, members::Vector{RegionIR.Op}, infos::Vector{StageInfo})
     # A core that narrows `Int8` rounds all its results as that does.
@@ -1623,7 +1633,7 @@ function fused_launch(ir::RegionIR.IR, members::Vector{RegionIR.Op}, infos::Vect
         (fit && length(members) == 1) && return calls
         function cost(calls)
             transfers = launch_transfers(calls)
-            return (max(0, transfers.piece - SHIM_DESCRIPTORS), max(0, transfers.most - SHIM_DESCRIPTORS), transfer_time(calls, transfers.parts))
+            return (max(0, transfers.piece - SHIM_DESCRIPTORS), launch_time(calls, transfers.parts))
         end
         best, least = fit ? (calls, cost(calls)) : (nothing, nothing)
         for common in (length(members) == 1 ? () : common_tiles(calls, infos))
@@ -1632,7 +1642,7 @@ function fused_launch(ir::RegionIR.IR, members::Vector{RegionIR.Op}, infos::Vect
             (best === nothing || cost(others) < least) && ((best, least) = (others, cost(others)))
         end
         # Stages whose tiles differ too much for the streams are launches of their own.
-        best === nothing || (first(least) == 0 || length(members) == 1) && return best
+        best === nothing || (first(least) == 0 && !switches_pay(best) || length(members) == 1) && return best
         best === nothing || return nothing
         # Smaller tiles make room for tiles, not for code.
         code_overflows(kernels_of(calls)...) && return nothing
@@ -1668,49 +1678,38 @@ function product_tiles(call::FusedStage)
     return only(q for q in call.kernel.argtypes.parameters if q <: Constant).parameters[2]
 end
 
-# The `tiles` of `call`, if it is a call of a kernel that loads its weights in parts.
-function parts_tiles(call::FusedStage)
-    written_kernel(call.kernel.f) in (fused_columns_parts!, fused_bands_parts!) || return nothing
-    return only(q for q in call.kernel.argtypes.parameters if q <: Constant).parameters[2]
-end
-
-# The bytes of the tiles of weights that the cores of a column load in a round
-# of `call`, if it is a call of a kernel that loads its weights in parts, and
-# those of one of them.
-function sent_weights(call::FusedStage)
-    tiles = parts_tiles(call)
-    tiles === nothing && return 0, 0
-    tm, _, Kp, M, _ = tiles
-    T = eltype(call.kernel.argtypes.parameters[call.kernel.arrays[2]])
-    tile = round(Int, tm * Kp * operand_bytes(T) * sizeof(BFloat16))
-    # The number of the launch after the operands.
-    parts = last(Int[role.value for role in call.roles if role isa RegionIR.Literal])
-    return (written_kernel(call.kernel.f) === fused_bands_parts! ? 1 : M ÷ tm) * tile * parts, tile
-end
-
-# What a part of a transfer takes, in the bytes a stream moves in that time:
-# about a microsecond, as measured. And how many bytes a core copies in the
-# time a stream moves one, of a tile that is several objects of its stream.
-const PART_COST = 4096
+# How many times as fast as a stream moves them a core copies the bytes of a
+# tile that is several objects of its stream.
 const COPY_RATE = 8
 
-# What the transfers of a launch of `calls` take, of `parts` parts in all, in
-# the bytes a stream moves in that time: for the parts, for the weights that
-# are sent in parts, and for those of them that the cores copy, because their
-# tiles are several objects of the shared stream in the design of the kernels.
-function transfer_time(calls::Vector{Vector{FusedStage}}, parts::Int)
+# The seconds that a launch of `calls` takes whose transfers have `parts` parts
+# in all: those of the products, those of the host for the parts, and those of
+# the cores that copy tiles of weights, because they are several objects of the
+# shared stream in the design of the kernels.
+function launch_time(calls::Vector{Vector{FusedStage}}, parts::Int)
     stages = FusedStage[call for stage in calls for call in stage]
     streams = kernels_design(unique(kernel_identity, TileKernel[call.kernel for call in stages])).streams
     object = chunk_bytes(streams, SHARED_STREAM)
-    moved = sum(stages; init = 0) do call
-        weights, tile = sent_weights(call)
-        weights == 0 && return 0
-        shares = launch_shares(call.plan.reach)
-        sent = weights * length(shares) * first(shares).rounds
-        return tile > object ? sent + sent ÷ COPY_RATE : sent
+    computed = sum(stages; init = 0.0) do call
+        tiles = product_tiles(call)
+        tiles === nothing && return call.seconds
+        T = eltype(call.kernel.argtypes.parameters[call.kernel.arrays[2]])
+        tile = tiles[1] * tiles[3] * operand_bytes(T) * sizeof(BFloat16)
+        return tile > object ? call.seconds * (1 + 1 / COPY_RATE) : call.seconds
     end
-    return parts * PART_COST + moved
+    return computed + parts * PART_TIME
 end
+
+# Whether the launch of `calls` has so many more parts of transfers than the
+# stages have as launches of their own, for tiles that are padded to the
+# objects of its streams, that the NPU loads a design for each in less time.
+function switches_pay(calls::Vector{Vector{FusedStage}})
+    length(calls) > 1 || return false
+    parts = launch_transfers(calls).parts
+    switches_pay(parts, 0, length(calls)) || return false
+    return switches_pay(parts, sum(stage -> launch_transfers([stage]).parts, calls), length(calls))
+end
+switches_pay(parts::Int, alone::Int, stages::Int) = (parts - alone) * PART_TIME > stages * SWITCH_TIME
 
 # The fewest columns of a common part of weights that are tried, and for how
 # many widths of a part a launch is made: those that the weights of all stages
@@ -1802,7 +1801,7 @@ function launch_transfers(calls::Vector{Vector{FusedStage}})
             catch e
                 # Tiles that no transfer moves this way: of no launch.
                 e isa KernelError || rethrow()
-                return (; most = typemax(Int), parts = typemax(Int) ÷ (2 * PART_COST), piece = typemax(Int))
+                return (; most = typemax(Int), parts = typemax(Int) ÷ 2, piece = typemax(Int))
             end
         end
         most = max(most, taken)

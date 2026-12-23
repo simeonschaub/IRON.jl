@@ -564,6 +564,10 @@ end
     @test only(calls(network(Int8, (784, 256, 64), 64))) == [
         (IRON.fused_bands_groups!, (32, 16, 112, 0), (4, 8)), (IRON.fused_bands_groups!, (32, 16, 112, 0), (4, 2)),
     ]
+    # No part of up to 129 columns suits these three. A launch of tiles that
+    # are padded is still less than three designs in turns.
+    @test [launch.statements for launch in launches(network(BFloat16, (792, 528, 730, 64), 64))] == [1:3]
+    @test !IRON.switches_pay(700, 60, 3) && IRON.switches_pay(30_000, 60, 3) && !IRON.switches_pay(30_000, 29_000, 3)
     # Kernels whose code a build found to be too much for a core together are
     # not in one launch from then on.
     try
