@@ -9,8 +9,8 @@
 # nothing else: no `Statement`, no trace, no table lookup for each. When the
 # function ends, or the host reads an array, the list is compared with that of
 # the call before, and the launches that were made for it run. A list that was
-# not seen before makes its launches: from the lazy objects through
-# `schedule` for products, and from the kernel of the operation otherwise.
+# not seen before makes its launches: `ready_launches` of the stages, which
+# `src/fuse/stages.jl` makes of the list in the same way for any list.
 #
 #     fused_sites(F)                    once per function, from typed code
 #     make_entry(recorder)              once per list
@@ -29,40 +29,7 @@ const FUSE_TRANSFORM = Base.ScopedValues.ScopedValue(false)
 # an error at its first call, which names the lines.
 const FUSE_STRICT = Base.ScopedValues.ScopedValue(false)
 
-# --- operations ----------------------------------------------------------------------------
-
-"""
-    IRON.Operation{T, N} <: AbstractArray{T, N}
-
-The result of an operation on `NPUArray`s that a tile kernel computes, not yet
-computed. A package defines one as an immutable struct whose fields are the
-arrays of the operation, in the order its kernel takes them, with
-
-- `Base.size(op)`, and `T`, the element type of what the kernel computes;
-- `IRON.kernel(op)`, a tile kernel `kernel!(dest, arrays..., f, tiles)` that
-  stores `f(result)`, where `result` is a tile of `T` and `f` the function of
-  the expression around the operation, with the numbers it takes at run time
-  (see [`IRON.TreeFunction`](@ref));
-- for that kernel `nt.default_tiles` and `nt.default_grid`, as for any kernel
-  that `@npu` launches without them.
-
-`copy(op)`, `dest .= op` and a broadcast over `op` are then stages of the
-launch of the `@fuse` function they are in.
-"""
-abstract type Operation{T, N} <: AbstractArray{T, N} end
-
-"""
-    IRON.kernel(op::Operation)
-
-The tile kernel that computes `op`: see [`IRON.Operation`](@ref).
-"""
-function kernel end
-
-Base.getindex(::Operation, ::Int...) = error(
-    "IRON: an operation has no elements until it is computed; `copy` it, or store it with `.=`"
-)
-Base.show(io::IO, op::Operation) = print(io, nameof(typeof(op)), "{", eltype(op), "} of size ", size(op))
-Base.show(io::IO, ::MIME"text/plain", op::Operation) = show(io, op)
+# --- the stores of stages -------------------------------------------------------------------
 
 struct OperationStyle{N} <: Broadcast.AbstractArrayStyle{N} end
 OperationStyle{M}(::Val{N}) where {M, N} = OperationStyle{N}()
@@ -79,103 +46,16 @@ end
 Base.copyto!(dest::NPUArray, bc::OperationBroadcast) = store_stage!(dest, bc)
 Base.copy(op::Operation{T}) where {T} = store_stage!(_npu_empty(T, size(op)), op)
 
-# --- the function of a stage ---------------------------------------------------------------
-
-# The expression around an operation as a type: the result of the operation,
-# a number that is compiled in, the run-time number `I`, the array `I` that
-# has an element for every row of the result, and a call.
-struct Result end
-struct Lit{V} end
-struct Num{I} end
-struct Row{I} end
-struct Call{F, A <: Tuple} end
-
-"""
-    TreeFunction{T}(numbers, arrays)
-
-The function of a stage as a kernel takes it, an ordinary argument: `f(result)`
-is the broadcast expression `T` over the tile `result` of an operation. The
-numbers that the expression takes at run time and its arrays (a bias) are
-fields of `f`: a launch takes them apart and the kernel has them together
-again, as any struct that a tile kernel takes.
-
-An expression with arrays is called as `f(result, index)`, with the index that
-`result` is stored at: the tile of an array along the rows is loaded at
-`index[1]`.
-"""
-struct TreeFunction{T, N, A <: Tuple} <: Function
-    numbers::NTuple{N, Float32}
-    arrays::A
-    TreeFunction{T}(numbers::NTuple{N, Float32}, arrays::A) where {T, N, A <: Tuple} = new{T, N, A}(numbers, arrays)
+# A broadcast over `NPUArray`s without an operation: a stage of the function it
+# is in, and an error outside of one, as it is on the queue.
+function plain_broadcast(bc::Broadcast.Broadcasted)
+    r = recorder()
+    r === nothing && unfused_broadcast()
+    O = Broadcast.combine_eltypes(bc.f, bc.args)
+    isconcretetype(O) || error("IRON: the element type of this broadcast expression is not concrete ($O)")
+    return record_stage!(r, _npu_empty(O, map(length, axes(bc))), bc)
 end
-Adapt.adapt_structure(to, f::TreeFunction{T}) where {T} = TreeFunction{T}(f.numbers, map(a -> adapt(to, a), f.arrays))
-
-# The tile of the rows of `result`, stored at `index`, of an array along the rows.
-@inline row_tile(a::TileArray{T, 1}, ::Tile{S, Tuple{tm, tn}}, index::Tuple) where {T, S, tm, tn} =
-    as_result(S, nt.load(a, (index[1],), (tm,)))
-@inline row_tile(a::TileArray{T, 2}, ::Tile{S, Tuple{tm, tn}}, index::Tuple) where {T, S, tm, tn} =
-    as_result(S, nt.load(a, (index[1], 1), (tm, 1)))
-@inline as_result(::Type{S}, t::Tile{S}) where {S} = t
-@inline as_result(::Type{S}, t::Tile) where {S} = S.(t)
-
-function tree_code(@nospecialize(T))
-    T === Result && return :result
-    T <: Lit && return QuoteNode(T.parameters[1])
-    T <: Num && return :(f.numbers[$(T.parameters[1])])
-    T <: Row && return :(row_tile(f.arrays[$(T.parameters[1])], result, index))
-    F, A = T.parameters
-    g = F <: Type ? F.parameters[1] : F.instance
-    return :(Base.Broadcast.broadcasted($g, $(map(tree_code, A.parameters)...)))
-end
-@generated (f::TreeFunction{T})(result, index::Tuple) where {T} = :(Base.Broadcast.materialize($(tree_code(T))))
-@inline (f::TreeFunction{T, N, Tuple{}})(result) where {T, N} = f(result, ())
-(f::TreeFunction)(result) = throw(
-    KernelError(
-        "the expression of this stage takes an array along the rows of the result, so the kernel has to say which \
-        tile the result is: call `f(result, index)` with the index it is stored at"
-    )
-)
-
-# What an expression takes besides its operation, as it is recorded.
-struct TreeLeaves
-    found::Base.RefValue{Any}
-    numbers::Vector{Float32}
-    arrays::Vector{NPUArray}
-end
-TreeLeaves() = TreeLeaves(Ref{Any}(nothing), Float32[], NPUArray[])
-
-# The tree of the expression `x` around an operation.
-function tree_of!(leaves::TreeLeaves, @nospecialize(x), compiled::Bool)
-    if x isa Operation
-        (leaves.found[] === nothing || leaves.found[] === x) || error(
-            "IRON: an expression is fused into one operation, and this one has two"
-        )
-        leaves.found[] = x
-        return Result
-    elseif x isa Broadcast.Broadcasted
-        F = Core.Typeof(x.f)
-        (x.f isa Type || Base.issingletontype(F)) || error("IRON: $(x.f) captures values, which a core cannot receive")
-        return Call{F, Tuple{Any[tree_of!(leaves, a, is_compiled(x.f, i)) for (i, a) in enumerate(x.args)]...}}
-    elseif x isa Base.RefValue
-        return tree_of!(leaves, x[], compiled)
-    elseif x isa Type
-        return Lit{x}
-    elseif x isa Number
-        runtime_number(x, compiled) || return Lit{x}
-        return Num{length(push!(leaves.numbers, Float32(x)))}
-    elseif x isa NPUArray
-        (ndims(x) == 1 || (ndims(x) == 2 && size(x, 2) == 1)) || error(
-            "IRON: an array broadcast with an operation is a vector along the rows of its result; got one of size $(size(x))"
-        )
-        i = findfirst(a -> a === x, leaves.arrays)
-        return Row{something(i, length(push!(leaves.arrays, x)))}
-    end
-    return error("IRON: cannot fuse a $(typeof(x)) into an operation")
-end
-
-# Whether the number `x` of an expression is one the cores take at run time.
-# The prototype knows the rule of products of `BFloat16` matrices only.
-@inline runtime_number(x, compiled::Bool) = !compiled && x isa Union{BFloat16, Float32}
+plain_broadcast!(dest, bc::Broadcast.Broadcasted) = (dest isa NPUArray && recorded_stage!(dest, bc)) ? dest : unfused_broadcast()
 
 # --- what a call writes --------------------------------------------------------------------
 
@@ -184,7 +64,8 @@ mutable struct Recorder
     depth::Int
     # Set while the launches of a list are made or run: stores are not recorded then.
     busy::Bool
-    # For every stage, `Tuple{typeof(dest), typeof(expression)}`.
+    # For every stage, `Tuple{typeof(dest), typeof(expression), R}`, with `R` the
+    # type of its run-time numbers (see `IRON.runtime_numbers`).
     const kinds::Vector{Any}
     # The sizes of the arrays and the compiled numbers, stage by stage.
     const ints::Vector{Int}
@@ -237,39 +118,44 @@ number_from(::Type{T}, bits::Int) where {T <: Union{Int16, UInt16, BFloat16}} = 
 number_from(::Type{T}, bits::Int) where {T <: Union{Int8, UInt8, Bool}} = T(bits)
 
 # Write the leaves of the expression `x`: arrays, their sizes, and numbers.
-@inline record_tree!(r::Recorder, x::NPUArray, compiled::Bool) = record_array!(r, x)
-@inline record_tree!(r::Recorder, x::Type, compiled::Bool) = nothing
-@inline record_tree!(r::Recorder, x::Base.RefValue, compiled::Bool) = record_tree!(r, x[], compiled)
-@inline record_tree!(r::Recorder, x::Unevaluated, compiled::Bool) = record_tree!(r, x.broadcast, compiled)
-@inline record_tree!(r::Recorder, x::ColumnReduction, compiled::Bool) = record_tree!(r, x.x, compiled)
-@inline function record_tree!(r::Recorder, x::Number, compiled::Bool)
-    runtime_number(x, compiled) ? push!(r.floats, Float32(x)) : record_int!(r, number_bits(x))
-    return nothing
-end
-@inline function record_tree!(r::Recorder, p::MatMul, compiled::Bool)
-    record_array!(r, p.a::NPUArray)
-    record_array!(r, p.b::NPUArray)
-    record_int!(r, length(p.more))
-    for x in p.more
-        record_array!(r, x)
+# The numbers that a launch passes when it runs are those of `stage_numbers!`,
+# in its order; every other number is part of the key of the list.
+@inline record_tree!(r::Recorder, x::NPUArray, compiled::Bool, ::Type{R}) where {R} = record_array!(r, x)
+@inline function record_tree!(r::Recorder, x::Vector{NPUArray}, compiled::Bool, ::Type{R}) where {R}
+    record_int!(r, length(x))
+    for a in x
+        record_array!(r, a)
     end
     return nothing
 end
-@inline record_tree!(r::Recorder, bc::Broadcast.Broadcasted, compiled::Bool) = record_arguments!(r, bc.f, 1, bc.args...)
-@inline record_arguments!(r::Recorder, f, i::Int) = nothing
-@inline function record_arguments!(r::Recorder, f::F, i::Int, x, rest::Vararg{Any, N}) where {F, N}
-    record_tree!(r, x, is_compiled(f, i))
-    return record_arguments!(r, f, i + 1, rest...)
+@inline record_tree!(r::Recorder, x::Type, compiled::Bool, ::Type{R}) where {R} = nothing
+@inline record_tree!(r::Recorder, x::Base.RefValue, compiled::Bool, ::Type{R}) where {R} = record_tree!(r, x[], compiled, R)
+@inline function record_tree!(r::Recorder, x::Number, compiled::Bool, ::Type{R}) where {R}
+    (!compiled && x isa R) ? push!(r.floats, Float32(x)) : record_int!(r, number_bits(x))
+    return nothing
 end
-# An operation: its fields, which are its arrays.
-@inline record_tree!(r::Recorder, op::Operation, compiled::Bool) = record_fields!(r, op, Val(fieldcount(typeof(op))))
-@inline record_fields!(r::Recorder, op, ::Val{N}) where {N} =
-    (ntuple(i -> record_tree!(r, getfield(op, i), true), Val(N)); nothing)
+@inline function record_tree!(r::Recorder, bc::Broadcast.Broadcasted, compiled::Bool, ::Type{R}) where {R}
+    record_tree!(r, bc.f, true, R)
+    return record_arguments!(r, bc.f, 1, R, bc.args...)
+end
+@inline record_arguments!(r::Recorder, f, i::Int, ::Type{R}) where {R} = nothing
+@inline function record_arguments!(r::Recorder, f::F, i::Int, ::Type{R}, x, rest::Vararg{Any, N}) where {F, R, N}
+    record_tree!(r, x, is_compiled(f, i), R)
+    return record_arguments!(r, f, i + 1, R, rest...)
+end
+# An operation, and any other struct: its fields.
+@inline function record_tree!(r::Recorder, x::T, compiled::Bool, ::Type{R}) where {T, R}
+    (isstructtype(T) && !ismutabletype(T)) || error("IRON: a $T cannot be part of the expression of a stage")
+    return record_fields!(r, x, R, Val(fieldcount(T)))
+end
+@inline record_fields!(r::Recorder, x, ::Type{R}, ::Val{N}) where {R, N} =
+    (ntuple(i -> record_tree!(r, getfield(x, i), true, R), Val(N)); nothing)
 
-# The stage `dest = x`, where `x` is a product, an operation or an expression over one.
+# The stage `dest = x`, where `x` is an operation or an expression (see `src/fuse/stages.jl`).
 @inline function record_stage!(r::Recorder, dest::NPUArray, x)
-    push!(r.kinds, Tuple{typeof(dest), typeof(x)})
-    record_tree!(r, x, false)
+    R = runtime_numbers(operation_of(x))
+    push!(r.kinds, Tuple{typeof(dest), typeof(x), R})
+    record_tree!(r, x, false, R)
     record_array!(r, dest)
     return dest
 end
@@ -284,8 +170,12 @@ end
 
 function store_stage!(dest::NPUArray, x)
     r = recorder()
-    # Outside a function on this path, the stage is a launch of its own.
-    r === nothing && return compiled_fusing(store_stage!, dest, x)
+    # Outside a function on this path, the stage is a launch of its own, after
+    # what the queue holds.
+    if r === nothing
+        flush!()
+        return compiled_fusing(store_stage!, dest, x)
+    end
     return record_stage!(r, dest, x)
 end
 
@@ -306,39 +196,35 @@ function next_array!(c::Cursor, ::Type{A}) where {A <: NPUArray}
 end
 
 # The object of type `T` that `record_tree!` wrote the leaves of.
-rebuilt(::Type{A}, c::Cursor, compiled::Bool) where {A <: NPUArray} = next_array!(c, A)
-rebuilt(::Type{Type{T}}, c::Cursor, compiled::Bool) where {T} = T
-rebuilt(::Type{Base.RefValue{T}}, c::Cursor, compiled::Bool) where {T} = Ref{T}(rebuilt(T, c, compiled))
-rebuilt(::Type{Unevaluated{T, N, B}}, c::Cursor, compiled::Bool) where {T, N, B} = Unevaluated{T, N, B}(rebuilt(B, c, compiled))
-rebuilt(::Type{ColumnReduction{T, F, X}}, c::Cursor, compiled::Bool) where {T, F, X} =
-    ColumnReduction{T, F, X}(F.instance, rebuilt(X, c, compiled))
-function rebuilt(::Type{T}, c::Cursor, compiled::Bool) where {T <: Number}
-    (!compiled && T <: Union{BFloat16, Float32}) && return T(next_float!(c))
-    return number_from(T, next_int!(c))
+rebuilt(::Type{A}, c::Cursor, compiled::Bool, @nospecialize(R)) where {A <: NPUArray} = next_array!(c, A)
+rebuilt(::Type{Vector{NPUArray}}, c::Cursor, compiled::Bool, @nospecialize(R)) = NPUArray[next_array!(c, NPUArray) for _ in 1:next_int!(c)]
+rebuilt(::Type{Type{T}}, c::Cursor, compiled::Bool, @nospecialize(R)) where {T} = T
+rebuilt(::Type{Base.RefValue{T}}, c::Cursor, compiled::Bool, @nospecialize(R)) where {T} = Ref{T}(rebuilt(T, c, compiled, R))
+rebuilt(::Type{T}, c::Cursor, compiled::Bool, @nospecialize(R)) where {T <: Tuple} =
+    Tuple(Any[rebuilt(P, c, true, R) for P in T.parameters])::T
+function rebuilt(::Type{T}, c::Cursor, compiled::Bool, @nospecialize(R)) where {T <: Number}
+    (!compiled && T <: R) || return number_from(T, next_int!(c))
+    x = next_float!(c)
+    return T <: Integer ? unsafe_trunc(T, x) : T(x)
 end
-function rebuilt(::Type{MatMul{S, T, TA, TB}}, c::Cursor, compiled::Bool) where {S, T, TA, TB}
-    p = MatMul(next_array!(c, TA), next_array!(c, TB))
-    T === BFloat16 || error("IRON: the prototype of the compiled `@fuse` takes products of BFloat16 matrices")
-    for _ in 1:(next_int!(c) ÷ 2)
-        p = p + MatMul(next_array!(c, NPUArray), next_array!(c, NPUArray))
-    end
-    return p
-end
-function rebuilt(::Type{Broadcast.Broadcasted{Style, Axes, F, Args}}, c::Cursor, compiled::Bool) where {Style, Axes, F, Args}
-    f = F <: Type ? F.parameters[1] : F.instance
-    args = Tuple(Any[rebuilt(A, c, is_compiled(f, i)) for (i, A) in enumerate(Args.parameters)])
+function rebuilt(::Type{Broadcast.Broadcasted{Style, Axes, F, Args}}, c::Cursor, compiled::Bool, @nospecialize(R)) where {Style, Axes, F, Args}
+    f = rebuilt(F, c, true, R)
+    args = Tuple(Any[rebuilt(A, c, is_compiled(f, i), R) for (i, A) in enumerate(Args.parameters)])
     bc = Broadcast.Broadcasted{Style}(f, args)
     return Axes === Nothing ? bc : Broadcast.instantiate(bc)
 end
-function rebuilt(::Type{T}, c::Cursor, compiled::Bool) where {T <: Operation}
-    return T(Any[rebuilt(fieldtype(T, i), c, true) for i in 1:fieldcount(T)]...)
+function rebuilt(::Type{T}, c::Cursor, compiled::Bool, @nospecialize(R)) where {T}
+    Base.issingletontype(T) && return T.instance
+    (isconcretetype(T) && isstructtype(T) && !ismutabletype(T)) || error("IRON: a $T cannot be part of the expression of a stage")
+    fields = Any[rebuilt(fieldtype(T, i), c, true, R) for i in 1:fieldcount(T)]
+    return ccall(:jl_new_structv, Any, (Any, Ptr{Any}, UInt32), T, fields, length(fields))::T
 end
 
 # --- the launches of a list ----------------------------------------------------------------
 
-# One launch of a list: what runs, and which of the recorder's arrays and
-# numbers it takes. `checks` has, for every stage, the arrays it reads and the
-# one it stores, as places among those of the launch.
+# One launch of a list: what runs (see `IRON.ReadyLaunch`), and which of the
+# recorder's arrays and numbers it takes. An array of `given` is the recorder's
+# at its position, or with 0 the launch's own, or with -1 a new one every run.
 struct EntryLaunch
     launch::TileLaunch
     lock::ReentrantLock
@@ -347,6 +233,14 @@ struct EntryLaunch
     given::Vector{NPUArray}
     floats::Vector{Float32}
     checks::Vector{Tuple{Vector{Int}, Int}}
+    prepare::Any
+end
+function EntryLaunch(l::ReadyLaunch, r::Recorder)
+    positions = Int[something(findfirst(b -> b === a, r.arrays), 0) for a in l.arrays]
+    positions[l.fresh] .= -1
+    return EntryLaunch(
+        l.launch, l.lock, positions, l.floats, copy(l.arrays), Vector{Float32}(undef, length(l.floats)), l.checks, l.prepare,
+    )
 end
 
 struct Entry
@@ -464,11 +358,12 @@ function run_entry!(entry::Entry, r::Recorder)
         @lock l.lock begin
             given, floats = l.given, l.floats
             @inbounds for (i, q) in enumerate(l.positions)
-                given[i] = r.arrays[q]
+                q > 0 ? (given[i] = r.arrays[q]) : q < 0 && (given[i] = _npu_empty(eltype(given[i]), size(given[i])))
             end
             @inbounds for (i, q) in enumerate(l.float_positions)
                 floats[i] = r.floats[q]
             end
+            l.prepare === nothing || l.prepare(given, r.floats)
             for (reads, dest) in l.checks
                 for q in reads
                     check_defined(given[q])
@@ -486,217 +381,24 @@ end
 function recorded_stages(r::Recorder)
     c = Cursor(r, 0, 0, 0)
     return map(r.kinds) do kind
-        D, X = kind.parameters
-        x = rebuilt(X, c, false)
+        D, X, R = kind.parameters
+        x = rebuilt(X, c, false, R)
         (next_array!(c, D), x)
     end
 end
 
-is_operation_stage(@nospecialize(x)) = x isa Operation || x isa OperationBroadcast
+# Run the stages of `r` that have no launches here.
+run_queued!(r::Recorder) = run_unplanned!(recorded_stages(r))
 
-# The statements that the queue has for the stages `group` of products.
-function queued_statements(group)
-    storage = task_local_storage()
-    outer = get(storage, PENDING_KEY, nothing)
-    statements = storage[PENDING_KEY] = Statement[]
-    try
-        for (dest, x) in group
-            x isa MatMul ? fused_matmul!(dest, nothing, x, NPUArray[]) : copyto!(dest, x)
-        end
-    finally
-        outer === nothing ? delete!(storage, PENDING_KEY) : (storage[PENDING_KEY] = outer)
-    end
-    return statements
-end
-
-# Run the stages of `r` as the queue does: those of a list that has no launches here.
-function run_queued!(r::Recorder)
-    stages = recorded_stages(r)
-    any(((_, x),) -> is_operation_stage(x), stages) && error(
-        "IRON: the prototype of the compiled `@fuse` has no launch for these stages, and the queue runs products only"
-    )
-    run_statements!(queued_statements(stages))
-    return nothing
-end
-
-place(arrays::Vector{NPUArray}, a) = findfirst(b -> b === a, arrays)::Int
-
-"""
-    make_entry(r, world) -> Entry
-
-The launches of the list that `r` holds. Stages that follow each other and are
-of products are launches as `schedule` makes them, the planner of products;
-those of other operations are one launch of their kernels.
-"""
+# The launches of the list that `r` holds.
 function make_entry(r::Recorder, world::UInt)
-    stages = recorded_stages(r)
-    if !allequal(((_, x),) -> is_operation_stage(x), stages)
-        joint = joint_launch(r, stages)
-        joint === nothing || return Entry(world, copy(r.kinds), r.ints[1:r.n], EntryLaunch[joint])
-    end
-    launches = EntryLaunch[]
-    floats = 0
-    first = 1
-    while first <= length(stages)
-        operation = is_operation_stage(stages[first][2])
-        last = first
-        while last < length(stages) && is_operation_stage(stages[last + 1][2]) == operation
-            last += 1
-        end
-        made, taken = operation ? operation_launches(r, stages[first:last], floats) :
-            product_launches(r, stages[first:last], floats)
-        made === nothing && return Entry(world, copy(r.kinds), r.ints[1:r.n], nothing)
-        append!(launches, made)
-        floats += taken
-        first = last + 1
-    end
-    return Entry(world, copy(r.kinds), r.ints[1:r.n], launches)
+    launches = ready_launches(recorded_stages(r))
+    launches === nothing && (Threads.atomic_add!(FALLBACKS, 1))
+    return Entry(world, copy(r.kinds), r.ints[1:r.n], launches === nothing ? nothing : EntryLaunch[EntryLaunch(l, r) for l in launches])
 end
 
-# The groups of `stages` that follow each other and are all of products, or all
-# of other operations: `(operation, range)` each.
-function stage_groups(stages)
-    groups = Tuple{Bool, UnitRange{Int}}[]
-    first = 1
-    while first <= length(stages)
-        operation = is_operation_stage(stages[first][2])
-        last = first
-        while last < length(stages) && is_operation_stage(stages[last + 1][2]) == operation
-            last += 1
-        end
-        push!(groups, (operation, first:last))
-        first = last + 1
-    end
-    return groups
-end
-
-"""
-    joint_launch(r, stages) -> Union{Nothing, EntryLaunch}
-
-One launch of all of `stages`, products and other operations: the calls of
-tile kernels that the planner of products makes of its stages, and the calls of
-the kernels of the operations, in the order of the stages, on one design of
-all their kernels. `nothing` if they are not one launch: a stage of products
-that tile kernels do not run, or kernels that do not fit one design.
-"""
-function joint_launch(r::Recorder, stages)
-    arrays, tile_stages, float_positions = NPUArray[], TileStage[], Int[]
-    checks = Tuple{Vector{Int}, Int}[]
-    position(a) = (i = findfirst(b -> b === a, arrays); i === nothing ? length(push!(arrays, a)) : i)
-    floats = 0
-    for (operation, range) in stage_groups(stages)
-        if operation
-            calls = TileCall[operation_call(dest, x) for (dest, x) in stages[range]]
-            for call in calls
-                mine = Int[position(a) for a in array_arguments(call)]
-                push!(tile_stages, TileStage(analyzed(call), call.grid, integer_values(call), mine))
-                push!(checks, (mine[2:end], mine[1]))
-                numbers = float_values(TileCall[call])
-                append!(float_positions, floats .+ eachindex(numbers))
-                floats += length(numbers)
-            end
-        else
-            statements = queued_statements(stages[range])
-            run_arrays, numbers, launches = schedule(statements)
-            for launch in launches
-                launch.tiles === nothing && return nothing
-                isempty(launch.tiles.packed) || return nothing
-                given = Int[position(a) for a in run_arrays[launch.arrays]]
-                for s in launch.tiles.stages
-                    push!(tile_stages, TileStage(s.kernel, s.grid, s.integers, given[s.arrays]))
-                end
-                for s in launch.stages
-                    push!(checks, (given[Int[s.arrays[1], s.arrays[2], s.more..., filter(>(0), s.arguments)...]], given[s.arrays[3]]))
-                end
-                append!(float_positions, Int[floats + launch.numbers[q] for q in launch.tiles.floats])
-            end
-            floats += length(numbers)
-        end
-    end
-    launch = try
-        new_launch(tile_stages, arrays, nothing; whole_stores = true)
-    catch e
-        e isa Union{KernelError, ProgramOverflow, StackShortfall} || rethrow()
-        @debug "IRON: these stages are not one launch" exception = e
-        return nothing
-    end
-    return EntryLaunch(
-        launch, launch.lock, Int[place(r.arrays, a) for a in arrays], float_positions, copy(arrays),
-        Vector{Float32}(undef, length(float_positions)), checks,
-    )
-end
-
-# The launches of the stages `group` of products, whose run-time numbers
-# follow the first `before` of the recorder, and how many those are; `nothing`
-# for the launches if tile kernels do not run all of them.
-function product_launches(r::Recorder, group, before::Int)
-    statements = queued_statements(group)
-    arrays, numbers, launches = schedule(statements)
-    made = EntryLaunch[]
-    for launch in launches
-        launch.tiles === nothing && return nothing, 0
-        given = NPUArray[a for a in arrays[launch.arrays]]
-        plan = tile_plan!(launch, given)
-        (plan === nothing || !isempty(plan.packed)) && return nothing, 0
-        float_positions = Int[before + launch.numbers[q] for q in launch.tiles.floats]
-        all(q -> Float32(numbers[q - before]) == r.floats[q], float_positions) || error(
-            "IRON: the run-time numbers of a launch are not in the order they were recorded in; this is a bug in IRON"
-        )
-        checks = map(launch.stages) do s
-            (Int[s.arrays[1], s.arrays[2], s.more..., filter(>(0), s.arguments)...], s.arrays[3])
-        end
-        push!(
-            made, EntryLaunch(
-                plan.launch, plan.lock, Int[place(r.arrays, a) for a in given], float_positions,
-                given, Vector{Float32}(undef, length(float_positions)), checks,
-            )
-        )
-    end
-    return made, length(numbers)
-end
-
-# The call of the kernel of the stage `dest = x` over an operation.
-function operation_call(dest::NPUArray, @nospecialize(x))
-    leaves = TreeLeaves()
-    tree = tree_of!(leaves, x, false)
-    op = leaves.found[]::Operation
-    size(dest) == size(op) || throw(DimensionMismatch("the operation has the size $(size(op)) and its destination $(size(dest))"))
-    O = x isa Operation ? eltype(op) : Broadcast.combine_eltypes(x.f, x.args)
-    O === eltype(dest) || (tree = Call{Type{eltype(dest)}, Tuple{tree}})
-    f = tree === Result ? identity : TreeFunction{tree}(Tuple(leaves.numbers), Tuple(leaves.arrays))
-    operands = Any[getfield(op, i) for i in 1:fieldcount(typeof(op))]
-    any(a -> a isa NPUArray && same_buffer(a, dest), Any[operands; leaves.arrays]) && error(
-        "IRON: the destination of an operation cannot be one of its arrays"
-    )
-    for a in leaves.arrays
-        length(a) == size(op, 1) || error(
-            "IRON: a vector broadcast with this operation needs $(size(op, 1)) elements, one per row; got $(length(a))"
-        )
-    end
-    return tile_call(kernel(op), (dest, operands..., f))
-end
-
-# The launch of the stages `group` of operations: see `product_launches`.
-function operation_launches(r::Recorder, group, before::Int)
-    calls = TileCall[operation_call(dest, x) for (dest, x) in group]
-    arrays = NPUArray[]
-    for call in calls, a in array_arguments(call)
-        any(b -> b === a, arrays) || push!(arrays, a)
-    end
-    kernels = TileKernel[analyzed(call) for call in calls]
-    stages = TileStage[TileStage(k, c, arrays) for (k, c) in zip(kernels, calls)]
-    launch = new_launch(stages, arrays, nothing; whole_stores = true)
-    numbers = float_values(calls)
-    checks = map(calls) do call
-        mine = Int[place(arrays, a) for a in array_arguments(call)]
-        (mine[2:end], mine[1])
-    end
-    made = EntryLaunch(
-        launch, launch.lock, Int[place(r.arrays, a) for a in arrays], collect(before .+ eachindex(numbers)),
-        copy(arrays), copy(numbers), checks,
-    )
-    return EntryLaunch[made], length(numbers)
-end
+# How many lists had no launches of tile kernels and ran as their planners run them otherwise.
+const FALLBACKS = Threads.Atomic{Int}(0)
 
 # --- a call --------------------------------------------------------------------------------
 
@@ -768,14 +470,13 @@ struct FusedSite
     line::Int
 end
 
-const LAZY_TYPES = Union{MatMul, Unevaluated, ColumnReduction, Operation, Broadcast.Broadcasted{MatMulStyle}, OperationBroadcast}
 
 # Whether a value of type `T` may be or hold an array of the NPU, as far as its type says.
 function holds_arrays(@nospecialize(T), depth::Int = 0)
     T = Base.unwrap_unionall(T)
     T isa Union && return holds_arrays(T.a, depth) || holds_arrays(T.b, depth)
     T isa DataType || return true
-    (T <: NPUArray || T <: LAZY_TYPES) && return true
+    (T <: NPUArray || is_stage_type(T)) && return true
     (T <: Number || T <: AbstractString || T <: Symbol || T <: Type || T <: Function && fieldcount(T) == 0) && return false
     isconcretetype(T) || return !(T <: Union{Number, AbstractString, Symbol, AbstractRange})
     T <: Array && return holds_arrays(eltype(T), depth + 1)
@@ -855,8 +556,8 @@ function fused_sites!(sites, problems, seen::Set{Any}, @nospecialize(signature),
                 push!(problems, "the call of `$f` at $at has an argument of type $unknown, which may be an array of the NPU: its stages are not known before it runs")
                 continue
             end
-            if f in STORES && any(T -> T <: LAZY_TYPES, given)
-                lazy = given[findlast(T -> T <: LAZY_TYPES, given)]
+            if f in STORES && any(is_stage_type, given)
+                lazy = given[findlast(is_stage_type, given)]
                 dest = f in (Broadcast.materialize!, Base.copyto!, LinearAlgebra.mul!) ? given[1] : Nothing
                 push!(sites, FusedSite(Tuple{dest, lazy}, file, line))
                 continue

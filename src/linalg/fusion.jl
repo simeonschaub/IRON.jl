@@ -142,7 +142,7 @@ a mask added to the scores of an attention before their `softmax`. The terms
 are products of `BFloat16` matrices stored as such, of the same number of rows
 and of columns, on a shape-generic design (see [`generic_layout`](@ref)).
 """
-struct MatMul{S, T, TA <: MatrixOperand, TB <: MatrixOperand} <: AbstractMatrix{S}
+struct MatMul{S, T, TA <: MatrixOperand, TB <: MatrixOperand} <: Operation{S, 2}
     a::TA
     b::TB
     # The operands of the products that are added to `a * b`: `more[2i - 1] *
@@ -560,11 +560,11 @@ unfused_broadcast() = error(
     matrix product: write the product inside the broadcast expression, under \
     `@fuse`. To compute on the host, copy the arrays there with `Array`"
 )
-Base.copy(::Broadcast.Broadcasted{<:NPUArrayStyle}) = unfused_broadcast()
+Base.copy(bc::Broadcast.Broadcasted{<:NPUArrayStyle}) = plain_broadcast(bc)
 Base.copyto!(::AbstractArray, ::Broadcast.Broadcasted{NPUArrayStyle{0}}) = unfused_broadcast()
 function Base.copyto!(dest::AbstractArray, bc::Broadcast.Broadcasted{<:NPUArrayStyle})
     # `dest .= x` is a copy.
-    (bc.f === identity && bc.args isa Tuple{AbstractArray}) || unfused_broadcast()
+    (bc.f === identity && bc.args isa Tuple{AbstractArray}) || return plain_broadcast!(dest, bc)
     axes(dest) == axes(bc.args[1]) || throw(
         DimensionMismatch("cannot copy an array with axes $(axes(bc.args[1])) to one with $(axes(dest))")
     )
@@ -671,7 +671,7 @@ unevaluated_value(x) = Broadcast.materialize(x)
 
 # The value of `x`, computed if it was not.
 evaluated(x::LazyMatrix) = copy(x)
-evaluated(x) = x
+evaluated(x) = x isa Operation ? copy(x) : x
 
 """
     fuses(f) -> Bool

@@ -61,7 +61,7 @@ memory.
 `copy`, `NPUArray` and `Array` compute it, and `similar` allocates an `NPUArray`
 of its size without computing anything.
 """
-struct Conv{S, TX <: NPUArray, TW <: NPUArray} <: AbstractArray{S, 4}
+struct Conv{S, TX <: NPUArray, TW <: NPUArray} <: Operation{S, 4}
     x::TX
     w::TW
     flipped::Bool
@@ -83,7 +83,7 @@ Base.size(c::Conv) = conv_size(size(c.x), size(c.w))
 `NNlib.maxpool` of a [`Conv`](@ref) or of a broadcast expression over one, with
 square windows side by side, not yet computed.
 """
-struct Pooled{T, X <: AbstractArray{T, 4}} <: AbstractArray{T, 4}
+struct Pooled{T, X <: AbstractArray{T, 4}} <: Operation{T, 4}
     x::X
     window::Int
     function Pooled(x::AbstractArray{T, 4}, window::Integer) where {T}
@@ -204,6 +204,7 @@ function Base.copy(bc::Broadcast.Broadcasted{ConvStyle})
 end
 
 function Base.copyto!(dest::NPUArray, bc::Broadcast.Broadcasted{ConvStyle})
+    recorded_stage!(dest, bc) && return dest
     fused, product, arguments = fuse_conv(bc)
     if result_eltype(fused, Float32) !== eltype(dest)
         fused, product, arguments = fuse_conv(as_eltype(eltype(dest), bc))

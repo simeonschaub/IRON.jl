@@ -1,0 +1,126 @@
+# What a package defines to add an operation to `@fuse`: a type of the result
+# that is not computed yet, and methods of a few functions for it. Matrix
+# products, convolutions and poolings are such types (see
+# `src/fuse/products.jl`), and `src/fuse/stages.jl` makes the launches.
+
+"""
+    IRON.Operation{T, N} <: AbstractArray{T, N}
+
+The result of an operation on `NPUArray`s that tile kernels compute, not yet
+computed. A package defines one as an immutable struct whose fields are the
+arrays of the operation, in the order its kernel takes them, with
+
+- `Base.size(op)`, and `T`, the element type of what the kernel computes;
+- `IRON.kernel(op)`, a tile kernel `kernel!(dest, arrays..., f, tiles)` that
+  stores `f(result, index)`: `result` is a tile of `T`, `index` the index it is
+  stored at, and `f` the function of the expression around the operation (see
+  [`IRON.StageFunction`](@ref));
+- for that kernel `nt.default_tiles` and `nt.default_grid`, as for any kernel
+  that `@npu` launches without them.
+
+`copy(op)`, `dest .= op` and a broadcast over `op` are then stages of the
+launch of the `@fuse` function they are in, and a launch of their own outside
+of one.
+
+    struct Added{A <: NPUArray, B <: NPUArray} <: IRON.Operation{Float32, 2}
+        a::A
+        b::B
+    end
+    Base.size(op::Added) = size(op.a)
+    function added!(y, a, b, f::F, tiles) where {F}
+        j = nt.bid(1)
+        sums = Float32.(nt.load(a, (1, j), tiles)) .+ Float32.(nt.load(b, (1, j), tiles))
+        nt.store(y, (1, j), f(sums, (1, j)))
+        return nothing
+    end
+    IRON.kernel(::Added) = added!
+    nt.default_tiles(::typeof(added!), y, a, b, f) = (size(a, 1), 16)
+    nt.default_grid(::typeof(added!), y, a, b, f, tiles) = (cld(size(a, 2), 16),)
+
+    @fuse y .= relu.(Added(a, b) .+ bias) .* scale
+
+Further methods are optional: [`IRON.operands`](@ref),
+[`IRON.applies_function`](@ref), [`IRON.runtime_numbers`](@ref) and
+[`IRON.planner`](@ref).
+"""
+abstract type Operation{T, N} <: AbstractArray{T, N} end
+
+"""
+    IRON.kernel(op::Operation)
+
+The tile kernel that computes `op`: see [`IRON.Operation`](@ref).
+"""
+function kernel end
+
+"""
+    IRON.operands(op::Operation) -> Tuple
+
+The arguments of the kernel of `op` between the destination and the function:
+the fields of `op` unless a method says otherwise.
+"""
+operands(op::Operation) = ntuple(i -> getfield(op, i), Val(fieldcount(typeof(op))))
+
+"""
+    IRON.applies_function(op::Operation) -> Bool
+
+Whether the kernel of `op` takes the function of the expression around it and
+applies it to its tiles: `true` unless a method says otherwise. A kernel
+`kernel!(dest, arrays..., tiles)` of an operation that says `false` stores its
+result as it is, and an expression around the operation is a stage of its own
+in the same launch, which a core computes of the result an element at a time.
+"""
+applies_function(::Operation) = true
+
+"""
+    IRON.runtime_numbers(op::Operation) -> Type
+
+The type of the numbers in an expression around `op` that a launch passes when
+it runs, so that another value needs no other design: `Union{BFloat16,
+Float32}` unless a method says otherwise. A number of any other type is part
+of the kernel.
+"""
+runtime_numbers(::Operation) = Union{BFloat16, Float32}
+runtime_numbers(::Nothing) = Union{BFloat16, Float32}
+
+"""
+    IRON.StagePlanner
+
+What makes the calls of tile kernels of stages. Stages of a function that
+follow each other and have the same planner are planned together, with
+[`IRON.plan_stages`](@ref). The planner of an operation is that of
+[`IRON.planner`](@ref): [`IRON.KernelPlanner`](@ref) unless a method says
+otherwise.
+"""
+abstract type StagePlanner end
+
+"""
+    IRON.KernelPlanner()
+
+The planner of a stage that is one call of the kernel of its operation, with
+the tiles and the grid that the kernel has by default.
+"""
+struct KernelPlanner <: StagePlanner end
+
+"""
+    IRON.planner(op) -> StagePlanner
+
+The planner of the stages of the operation `op`, and of a broadcast over
+`NPUArray`s without an operation for `nothing`.
+"""
+planner(::Operation) = KernelPlanner()
+planner(::Nothing) = KernelPlanner()
+
+"""
+    IRON.plan_stages(planner, stages) -> Union{Nothing, Vector{PlannedLaunch}}
+
+The launches of `stages`, each a `(destination, expression)`, as `planner`
+makes them: see [`IRON.PlannedLaunch`](@ref). `nothing` if tile kernels do not
+run them.
+"""
+function plan_stages end
+
+Base.getindex(::Operation, ::Int...) = error(
+    "IRON: an operation has no elements until it is computed; `copy` it, or store it with `.=`"
+)
+Base.show(io::IO, op::Operation) = print(io, nameof(typeof(op)), "{", eltype(op), "} of size ", size(op))
+Base.show(io::IO, ::MIME"text/plain", op::Operation) = show(io, op)
