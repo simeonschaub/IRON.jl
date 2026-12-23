@@ -404,9 +404,12 @@ with every product made of `BFloat16` limbs. `k` comes from adding
 `1.5 * 2^23`, which rounds a `Float32` to an integer and leaves that integer in
 its low bits, where a shift moves it onto the exponent of `p(f)`.
 """
-@inline function Base.exp(x::Vec{N, Float32}) where {N}
+@inline Base.exp(x::Vec{N, Float32}) where {N} = limited_exp(min(max(x, EXP_RANGE[1]), EXP_RANGE[2]))
+
+# `exp(x)` for `x` between the limits of `EXP_RANGE`, which the caller has seen
+# to: any other `x`, a NaN among them, gives an unspecified number.
+@inline function limited_exp(x::Vec{N, Float32}) where {N}
     none = zero(x)
-    x = min(max(x, EXP_RANGE[1]), EXP_RANGE[2])
     # x * log2(e), with both in three limbs.
     high, middle, low = bf16_limbs3(x)
     e1, e2, e3 = bf16_constant(x, 0x3fb9), bf16_constant(x, 0xbb2c), bf16_constant(x, 0x36ec)

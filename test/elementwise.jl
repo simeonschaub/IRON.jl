@@ -2,6 +2,7 @@
 # as the MLIR they are lowered to. `npu.jl` runs them.
 
 using IRON: inverse_sqrt, logistic
+import NNlib, SpecialFunctions
 
 # A kernel that stores `F` of the `N` lanes of `T` at the start of its first tile.
 struct Lanewise{F, T, N} end
@@ -161,9 +162,16 @@ end
 # The functions of `src/device/transcendental.jl`, by what they are made of.
 const LOGARITHMS = (log, log2, log10, log1p, expm1)
 const SINES = (sin, cos, tan, sinpi, cospi, x -> +(sincos(x)...))
+const ERROR_FUNCTIONS = (IRON.erf, IRON.erfc, SpecialFunctions.erf, SpecialFunctions.erfc)
+# NNlib's activations that are made of them: those with a method for lanes of
+# their own, and some of those that NNlib's own code gives.
+const ACTIVATIONS = (
+    NNlib.softplus, NNlib.mish, NNlib.gelu_tanh, NNlib.gelu_erf, NNlib.swish, NNlib.elu, NNlib.selu,
+    NNlib.logσ, NNlib.logcosh, NNlib.celu, NNlib.lisht, NNlib.tanhshrink,
+)
 
-@testset "logarithms and sines" begin
-    for f in (LOGARITHMS..., SINES...)
+@testset "logarithms, sines and their relatives" begin
+    for f in (LOGARITHMS..., SINES..., ERROR_FUNCTIONS..., ACTIVATIONS...)
         # Products of limbs for `Float32` lanes; `BFloat16` lanes are computed as
         # `Float32` and rounded.
         @test occursin("vector.fma", lanewise(f, Float32, 16))
@@ -176,10 +184,19 @@ const SINES = (sin, cos, tan, sinpi, cospi, x -> +(sincos(x)...))
         end
     end
     # Functions that a single number already had are computed as lanes too.
-    for f in (exp, exp2, tanh, sqrt, logistic)
+    for f in (exp, exp2, tanh, sqrt, logistic, NNlib.σ)
         @test occursin("vector.reduction", elementwise(f, Float32))
     end
     @test_throws "`log` of BFloat16 lanes is computed as Float32" lanewise(log, BFloat16, 32)
+
+    # On the host `IRON.erf` is the same polynomials in `Float64`.
+    for x in (-4.0, -1.2, -0.3, 0.0, 1.0e-9, 0.5, 0.999, 1.0, 1.7, 3.5, 3.7, Inf)
+        @test isapprox(IRON.erf(x), SpecialFunctions.erf(x); atol = 2.0e-6, rtol = 2.0e-6)
+        @test isapprox(IRON.erfc(x), SpecialFunctions.erfc(x); atol = 2.0e-6)
+    end
+    @test IRON.erf(0.5f0) isa Float32 && IRON.erf(1) isa Float64 && IRON.erf(-Inf) == -1
+    # Not above one where the second polynomial is, by its error.
+    @test all(x -> abs(IRON.erf(x)) <= 1 && 0 <= IRON.erfc(x) <= 2, -3.7:0.001:3.7)
 end
 
 @testset "scalar signs, shifts and comparisons" begin

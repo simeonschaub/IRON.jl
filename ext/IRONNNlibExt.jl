@@ -110,4 +110,38 @@ NNlib.sigmoid_fast(x::Vec) = IRON.logistic(x)
 NNlib.tanh_fast(x::Vec) = tanh(x)
 NNlib.relu6(x::Vec) = min(max(x, zero(x)), typeof(x)(6))
 
+# NNlib's `softplus` branches on the sign of a number. Of lanes it is the same
+# sum without the branch, and `logσ` and `logcosh`, which call it, follow.
+NNlib.softplus(x::Vec) = max(x, zero(x)) + log1p(exp(-abs(x)))
+
+# `tanh(softplus(x))` is `n / (n + 2)` with `n = w * (w + 2)` and `w = exp(x)`:
+# one exponential and one reciprocal, where the two functions take three. From
+# `MISH_LIMIT` on the quotient is one, and `w` is kept from overflowing. Below
+# the range of `exp` the quotient no longer gets smaller, so `x` is taken as the
+# limit there, where the result is 1.4e-36 in magnitude: `mish(-1f30)` would be
+# -1.6e-8 otherwise. A NaN gives an unspecified number.
+const MISH_LIMIT = 20.0f0
+function NNlib.mish(x::Vec{N, Float32}) where {N}
+    low = max(x, IRON.EXP_RANGE[1])
+    w = IRON.limited_exp(min(low, MISH_LIMIT))
+    n = w * (w + 2.0f0)
+    return low * (n * inv(n + 2.0f0))
+end
+NNlib.mish(x::Vec{16, Core.BFloat16}) = Vec{16, Core.BFloat16}(NNlib.mish(Vec{16, Float32}(x)))
+
+# For single numbers NNlib has code of its own that rounds, takes exponentials
+# in software and so on, most of which a core cannot run. In a kernel these
+# activations of a number are computed as a lane is (see `IRON.as_lane`); a
+# `BFloat16` reaches them through NNlib's own methods, which compute in `Float32`.
+for f in (
+        :σ, :sigmoid_fast, :tanh_fast, :swish, :softplus, :logσ, :logcosh, :mish, :selu, :lisht, :tanhshrink,
+        :gelu_tanh, :gelu_sigmoid, :quick_gelu,
+    )
+    @eval Base.Experimental.@overlay IRON.IRONMethodTable @inline NNlib.$f(x::Float32) = IRON.as_lane(NNlib.$f, x)
+end
+for f in (:elu, :celu)
+    @eval Base.Experimental.@overlay IRON.IRONMethodTable @inline NNlib.$f(x::Float32, α = 1) =
+        IRON.lane_value(NNlib.$f(Vec{16, Float32}(x), α))
+end
+
 end

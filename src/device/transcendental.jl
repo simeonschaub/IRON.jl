@@ -461,3 +461,89 @@ for f in (:sin, :cos, :tan, :sinpi, :cospi)
 end
 @inline Base.sincos(x::Vec{N, Core.BFloat16}) where {N} = (sin(x), cos(x))
 Base.Experimental.@overlay IRONMethodTable @inline Base.sincos(x::Union{Float32, Core.BFloat16}) = (sin(x), cos(x))
+
+# --- the error function ---------------------------------------------------------------------
+
+# erf(x) = x (c0 + z p(z)) with z = x^2 for |x| <= 1, within a relative 9.9e-8,
+# and erf(2.3 + v) as a polynomial in v for 1 <= |x| <= 3.6, within 7.9e-7, both
+# with the coefficients as they are rounded here: each from its highest
+# coefficient, a `BFloat16`, down. The second is up to 2.5e-7 above one next to
+# 3.6, so a result is limited to one. Beyond 3.6 the function is within 3.6e-7
+# of one. The first piece ends at one because Horner's rule with two limbs loses
+# accuracy fast where `z` is above it.
+# (`coeffs/erf3.jl`: Remez, degrees 4 and 10, weights x z / erf(x) and one.)
+const ERF_SLOPE = 1.1283792f0
+const ERF_NEAR_TOP = 0xba15
+const ERF_NEAR = (0.0049319323f0, -0.026725583f0, 0.11280794f0, -0.37612432f0)
+const ERF_FAR_TOP = 0xb873
+const ERF_FAR = (
+    -0.00014153938f0, 0.0009663217f0, -0.0006700125f0, -0.003188223f0, 0.010021067f0,
+    -0.016482508f0, 0.018089332f0, -0.013092347f0, 0.0056954264f0, 0.998857f0,
+)
+const ERF_LONG = 3
+const ERF_SPLIT = 1.0f0
+const ERF_LIMIT = 3.6f0
+const ERF_MIDDLE = 2.3f0
+
+# Measured bound on the absolute error of `erf` and `erfc` of `Float32` lanes.
+const ERF_ERROR = 3.0e-6
+
+"""
+    IRON.erf(x)
+
+The error function. For the `Float32` lanes of a [`Vec`](@ref) it is within
+$(ERF_ERROR) of its value, and of a small `x` within a relative $(ERF_ERROR) of it. It is
+never above one in magnitude. A NaN gives 1 or -1, by its sign bit.
+
+Two polynomials, one in `x^2` up to a magnitude of $(ERF_SPLIT) and one for the rest up
+to $(ERF_LIMIT), from where on `erf` is exactly one. Both are evaluated for every lane, and
+one selected. For numbers on the host these are the same polynomials in the
+host's arithmetic. With SpecialFunctions loaded, its `erf` of a vector is this
+one, as it is of a single number in a kernel.
+"""
+function erf(x::Real)
+    u = min(abs(Float64(x)), Float64(ERF_LIMIT))
+    near = u * muladd(u^2, evalpoly(u^2, (reverse(ERF_NEAR)..., reinterpret(Float32, UInt32(ERF_NEAR_TOP) << 16))), ERF_SLOPE)
+    far = min(evalpoly(u - ERF_MIDDLE, (reverse(ERF_FAR)..., reinterpret(Float32, UInt32(ERF_FAR_TOP) << 16))), 1.0)
+    return oftype(float(x), copysign(u < ERF_SPLIT ? near : u < ERF_LIMIT ? far : 1.0, x))
+end
+
+"""
+    IRON.erfc(x)
+
+The complement of the error function, as the difference `1 - erf(x)` with
+[`IRON.erf`](@ref): within $(ERF_ERROR) of its value, and so with no relative accuracy
+where it is small. It is never negative, and zero from $(ERF_LIMIT) on. With
+SpecialFunctions loaded, its `erfc` of a vector is this one, as it is of a
+single number in a kernel.
+"""
+erfc(x::Real) = oftype(float(x), 1 - erf(Float64(x)))
+
+@inline function erf(x::Vec{N, Float32}) where {N}
+    I, F = Vec{N, Int32}, Vec{N, Float32}
+    none = zero(x)
+    # The magnitude, limited: positive floats are ordered as their bits are.
+    bits = min(max(both_signs(x)...), I(reinterpret(Int32, ERF_LIMIT)))
+    u = vreinterpret(F, bits)
+    q, ulimbs = odd_series(u, ERF_NEAR_TOP, ERF_NEAR, none + ERF_SLOPE)
+    near = limbs_muladd(bf16_limbs3(q), ulimbs, none)
+    v = bf16_limbs3(u - ERF_MIDDLE)
+    far = top_step(v, ERF_FAR_TOP, none + ERF_FAR[1])
+    far = horner(far, v, none, Base.tail(ERF_FAR), Val(ERF_LONG))
+    close = vlt(bits, I(reinterpret(Int32, ERF_SPLIT)))
+    value = vselect(close, vreinterpret(I, near), vreinterpret(I, far))
+    # Exactly one from the limit on, so that `1 - erf(x)` is zero there, and no
+    # more than one below it, where the second polynomial is above one by its
+    # error: positive floats are ordered as their bits are.
+    unit = I(reinterpret(Int32, 1.0f0))
+    value = min(vselect(vlt(bits, I(reinterpret(Int32, ERF_LIMIT))), value, unit), unit)
+    return with_sign(vreinterpret(F, value), x)
+end
+@inline erfc(x::Vec{N, Float32}) where {N} = 1.0f0 - erf(x)
+
+for f in (:erf, :erfc)
+    @eval @inline $f(x::Vec{N, Core.BFloat16}) where {N} = as_float32($f, x)
+    for T in (Float32, Core.BFloat16)
+        @eval Base.Experimental.@overlay IRONMethodTable @inline $f(x::$T) = as_lane($f, x)
+    end
+end

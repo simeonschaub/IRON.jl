@@ -59,6 +59,8 @@ Base.log1p(::Vec{N, Float32}) where {N}
 Base.expm1(::Vec{N, Float32}) where {N}
 Base.sin(::Vec{N, Float32}) where {N}
 Base.sinpi(::Vec{N, Float32}) where {N}
+IRON.erf
+IRON.erfc
 ```
 
 ## Small matrices

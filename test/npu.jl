@@ -11,7 +11,7 @@ using IRON
 using IRON: PLANS, MatMulPlan, ConvPlan, shift_round_saturate
 import Microfloats
 using BFloat16s: BFloat16
-import NNlib
+import NNlib, SpecialFunctions
 using NNlib: relu, softmax, conv, maxpool
 using Random: Xoshiro
 using Test
@@ -220,7 +220,7 @@ if npu_present()
             @test maximum(abs, got[3] .- IRON.logistic.(wide)) < IRON.LOGISTIC_ERROR
         end
 
-        @testset "logarithms and sines" begin
+        @testset "logarithms, sines and their relatives" begin
             # Whether what a core gives for the first function of each row is
             # within the row's bound of what the second gives on the host in
             # `Float64`: a bound on the relative error, or with `false` on the
@@ -299,6 +299,32 @@ if npu_present()
             @test got[1][17] == 1.0f-20 && all(j -> all(isfinite, got[j][17:19]), 1:3)
             @test all(j -> all(isnan, got[j][20:26]), 1:3)
             @test all(isfinite, got[4][[1:21; 25; 27:32]]) && all(isnan, got[4][[22, 23, 24, 26]])
+            # The error function.
+            @test within(
+                (
+                    ((x, y) -> IRON.erf(x), (x, y) -> SpecialFunctions.erf(x), IRON.ERF_ERROR, false),
+                    ((x, y) -> IRON.erfc(x), (x, y) -> SpecialFunctions.erfc(x), IRON.ERF_ERROR, false),
+                    ((x, y) -> SpecialFunctions.erf(y), (x, y) -> SpecialFunctions.erf(y), IRON.ERF_ERROR, true),
+                    ((x, y) -> NNlib.gelu_erf(x), (x, y) -> NNlib.gelu_erf(x), 5.0e-6, false),
+                ), signed, signed ./ 20,
+            )
+            # Where the second polynomial is above one by its error: `erf` is not,
+            # and so its complement is not negative.
+            x = Float32[isodd(k) ? -v : v for (k, v) in enumerate(range(3.45f0, 3.6f0; length = 16))]
+            got = on_core(((x, y) -> IRON.erf(x), (x, y) -> IRON.erfc(x)), 16, x, x; stack_size = 12288)
+            @test all(abs.(got[1]) .<= 1) && all(0 .<= got[2] .<= 2)
+            @test within(
+                (
+                    ((x, y) -> NNlib.softplus(x), (x, y) -> NNlib.softplus(x), 5.0e-6, false),
+                    ((x, y) -> NNlib.mish(x), (x, y) -> NNlib.mish(x), 5.0e-6, false),
+                ), signed,
+            )
+            @test within(
+                (
+                    ((x, y) -> NNlib.gelu_tanh(x), (x, y) -> NNlib.gelu_tanh(x), 6.0e-6, false),
+                    ((x, y) -> NNlib.swish(x) + NNlib.elu(x), (x, y) -> NNlib.swish(x) + NNlib.elu(x), 6.0e-6, false),
+                ), signed,
+            )
             # BFloat16 lanes, within the last place, and single numbers.
             x = BFloat16.(positive[1:2:end])
             fs = ((x, y) -> log(x), (x, y) -> log1p(x), (x, y) -> expm1(-y), (x, y) -> exp(-y))

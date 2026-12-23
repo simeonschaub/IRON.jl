@@ -191,7 +191,7 @@ export QuantizedMatrix
 # Names that users call or see without their being exported.
 public compile, run!, instructions, close_design!, CompiledProgram, Sequence, Endpoint, npu1
 public KernelError, FifoHandle, vreduce_add, vfma, reduce_lanes, on_host, run_counts, reset_run_counts!, SharedDesign, shared, dry_run, synchronize, @sync, stream, Stream
-public inverse_sqrt, logistic
+public inverse_sqrt, logistic, erf, erfc
 public MicrofloatFormat, microfloat_format, mlir_eltype
 public precompile_classes, SHAPE_GENERIC, empty_plans!
 export @npu, @tile
