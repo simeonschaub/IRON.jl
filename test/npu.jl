@@ -1059,6 +1059,7 @@ if npu_present()
 
         @testset "stages on tile kernels" begin
             IRON.empty_plans!()
+            on_tile_kernels(f) = Base.ScopedValues.with(f, IRON.ON_TILES => true)
             noise(dims...) = BFloat16.(randn(rng, Float32, dims...) ./ 4)
             # What `f` of the arrays gives on the designs of `src/linalg` and
             # `src/nn`, what it gives on tile kernels, and the launches of
@@ -1201,14 +1202,14 @@ if npu_present()
                 old, new, launches = both(lenet, noise(28, 28, 1, N), noise(5, 5, 1, 6), noise(1, 1, 6), noise(5, 5, 6, 16), noise(1, 1, 16))
                 @test old == new && launches == [[IRON.fused_conv!, IRON.fused_conv!]]
             end
-            # The cores of one design hold four images of one convolution
-            # and two of the other, not four of both.
+            # The cores of one design hold four images of both convolutions,
+            # whose tiles share memory.
             given = map(NPUArray, (noise(28, 28, 1, 1000), noise(5, 5, 1, 6), noise(1, 1, 6), noise(5, 5, 6, 16), noise(1, 1, 16)))
             old = quiet(() -> Array(lenet(given...)))
             IRON.empty_plans!()
             new = quiet(() -> on_tile_kernels(() -> Array(lenet(given...))))
             stages = only(l.tiles for l in Iterators.flatten(values(IRON.SCHEDULES))).stages
-            @test old == new && [s.grid for s in stages] == [(500,), (250,)]
+            @test old == new && [s.grid for s in stages] == [(250,), (250,)]
             IRON.empty_plans!()
         end
 
