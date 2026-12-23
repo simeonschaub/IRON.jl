@@ -175,7 +175,8 @@ const ACTIVATIONS = (
 @testset "logarithms, sines and their relatives" begin
     for f in (LOGARITHMS..., SINES..., ERROR_FUNCTIONS..., POWERS..., INVERSES..., ACTIVATIONS...)
         # Products of limbs for `Float32` lanes; `BFloat16` lanes are computed as
-        # `Float32` and rounded.
+        # `Float32` and rounded,
+        # or in one limb.
         @test occursin("vector.fma", lanewise(f, Float32, 16))
         @test occursin("arith.truncf", lanewise(f, BFloat16, 16))
         # A single number is computed as a lane and read from the vector: no call
@@ -195,6 +196,10 @@ const ACTIVATIONS = (
     end
     @test_throws "`log` of BFloat16 lanes is computed as Float32" lanewise(log, BFloat16, 32)
     @test_throws "`atan` of BFloat16 lanes is computed as Float32" lanewise(atan, BFloat16, 32)
+    # `exp`, `exp2` and `log` of 16 `BFloat16` lanes multiply one limb with one.
+    for f in (exp, exp2, log)
+        @test count("vector.fma", lanewise(f, BFloat16, 16)) <= 8 < count("vector.fma", lanewise(f, Float32, 16))
+    end
 
     # On the host `IRON.erf` is the same polynomials in `Float64`.
     for x in (-4.0, -1.2, -0.3, 0.0, 1.0e-9, 0.5, 0.999, 1.0, 1.7, 3.5, 3.7, Inf)

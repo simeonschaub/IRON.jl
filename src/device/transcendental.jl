@@ -776,3 +776,72 @@ Base.Experimental.@overlay IRONMethodTable @inline Base.atan(y::Float32, x::Floa
     lane_value(atan(Vec{16, Float32}(y), Vec{16, Float32}(x)))
 Base.Experimental.@overlay IRONMethodTable @inline Base.atan(y::Core.BFloat16, x::Core.BFloat16) =
     convert(Core.BFloat16, atan(convert(Float32, y), convert(Float32, x)))
+
+# --- BFloat16 lanes in one limb ----------------------------------------------------------------
+
+# A `BFloat16` has eight significant bits, so its exponential and its logarithm
+# need no product of more than one limb each: the polynomial is that of the
+# `Float32` lanes, or a shorter one, with what Horner's rule has so far rounded
+# to a `BFloat16` at every step. The result is within 0.75 units in the last
+# place of the value, where that of the `Float32` lanes, rounded, is within half
+# of one.
+
+# Measured bound on the error of `exp`, `exp2` and `log` of `BFloat16` lanes,
+# over all of them, in units in the last place of the result.
+const SHORT_ERROR = 0.75
+
+# `2^y` rounded to a `BFloat16`, for `y` between the limits of `EXP2_RANGE`, with
+# the polynomial of `exp2_scaled`.
+@inline function short_exp2(y::Vec{16, Float32})
+    B, I = Vec{16, Core.BFloat16}, Vec{16, Int32}
+    none = zero(y)
+    rounded = y + 12582912.0f0
+    k = B(rounded - 12582912.0f0)
+    f = B(bf16_muladd(k, bf16_constant(y, bf16_bits(-1.0f0)), y))
+    p = bf16_muladd(f, bf16_constant(y, 0x3c1d), none + 0.0559063815f0)
+    p = bf16_muladd(B(p), f, none + 0.240241051f0)
+    p = bf16_muladd(B(p), f, none + 0.693124175f0)
+    p = bf16_muladd(B(p), f, none + 1.0f0)
+    bits = vreinterpret(I, p) + (vreinterpret(I, rounded) << 23)
+    return B(vreinterpret(Vec{16, Float32}, bits))
+end
+
+# `x` between `limits`, which are `BFloat16`s: the unit compares those lanes,
+# which it does not for `Float32`.
+@inline function short_limited(x::Vec{16, Core.BFloat16}, none::Vec{16, Float32}, limits::NTuple{2, Float32})
+    low, high = bf16_constant(none, bf16_bits(limits[1])), bf16_constant(none, bf16_bits(limits[2]))
+    return min(max(x, low), high)
+end
+@inline function Base.exp2(x::Vec{16, Core.BFloat16})
+    none = zero(Vec{16, Float32})
+    one_limb = bf16_constant(none, bf16_bits(1.0f0))
+    return short_exp2(bf16_muladd(short_limited(x, none, EXP2_RANGE), one_limb, none))
+end
+@inline function Base.exp(x::Vec{16, Core.BFloat16})
+    none = zero(Vec{16, Float32})
+    limited = short_limited(x, none, EXP_RANGE)
+    e1, e2, e3 = vector_limbs(none, LOG2_E)
+    return short_exp2(bf16_muladd(limited, e1, bf16_muladd(limited, e2, bf16_muladd(limited, e3, none))))
+end
+
+# log(1 + r) = r + r^2 u(r) for r in [sqrt(1/2) - 1, sqrt(2) - 1], within a
+# relative 6.1e-5: u from its highest coefficient, a `BFloat16`, down.
+# (`coeffs/log_short.jl`: Remez, degree 3, weight r^2 / log(1 + r).)
+const SHORT_LOG_TOP = 0x3e37
+const SHORT_LOG_POLY = (-0.27004477f0, 0.33569735f0, -0.4995304f0)
+
+@inline function Base.log(x::Vec{16, Core.BFloat16})
+    B = Vec{16, Core.BFloat16}
+    wide = Vec{16, Float32}(x)
+    none = zero(wide)
+    e, r, bits = log_split(wide)
+    # `r` has the bits of `x` that follow its first, so it is a `BFloat16`.
+    f = B(r)
+    u = bf16_muladd(f, bf16_constant(wide, SHORT_LOG_TOP), none + SHORT_LOG_POLY[1])
+    u = bf16_muladd(B(u), f, none + SHORT_LOG_POLY[2])
+    u = bf16_muladd(B(u), f, none + SHORT_LOG_POLY[3])
+    u = bf16_muladd(B(u), f, none)
+    l = bf16_muladd(B(u), f, r)
+    k, step = B(e), vector_limbs(wide, LN2)
+    return B(log_special(bits, bf16_muladd(k, step[1], bf16_muladd(k, step[2], l))))
+end

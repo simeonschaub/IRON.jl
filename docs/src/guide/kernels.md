@@ -202,9 +202,9 @@ except for the sign of a zero.
 | `sqrt` | `x * inverse_sqrt(x)`, 5e-7; a NaN for a negative `x` | two multiply-accumulates with it, 16 lanes |
 | `round`, `floor`, `ceil`, `trunc` | the rounding of the unit's adder, `(abs(x) + 2^23) - 2^23`, corrected by one; exact | as `Float32`, 16 lanes |
 | `round(Int32, x)` and the like, `Vec{16,Int32}(x)`, `Vec{16,Float32}(n)` | the core compiler's conversion, lane after lane; exact | to and from `Int16`, 16 or 32 lanes |
-| `exp`, `exp2` | a polynomial and a power of two from the bits, 1.2e-5 | as `Float32`, 16 lanes |
+| `exp`, `exp2` | a polynomial and a power of two from the bits, 1.2e-5 | the same in one limb, 16 lanes; 0.75 units in the last place |
 | `tanh`, `logistic` | from `exp` and `inv`, within 1e-5 and 5e-6 of the value | as `Float32`, 16 lanes |
-| `log`, `log2`, `log10`, `log1p` | the exponent from the bits and a polynomial of the rest, 3e-6, next to one too | as `Float32`, 16 lanes |
+| `log`, `log2`, `log10`, `log1p` | the exponent from the bits and a polynomial of the rest, 3e-6, next to one too | as `Float32`, 16 lanes; `log` in one limb, 0.75 units in the last place |
 | `expm1` | `2^k * (2^f - 1) + (2^k - 1)`, 6e-6, for a small `x` too | as `Float32`, 16 lanes |
 | `sin`, `cos`, `sincos`, `tan` | `x` less the nearest multiple of pi, in five limbs, and a polynomial; within 2.5e-6 up to 2e5 in magnitude, and next to a zero within a relative 2e-3 up to 2e4; a NaN beyond 2e5 | as `Float32`, 16 lanes |
 | `sinpi`, `cospi` | the same of `x` less the nearest integer; within 2.5e-6 up to 4e6 in magnitude | as `Float32`, 16 lanes |
