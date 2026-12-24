@@ -203,12 +203,12 @@ function elementwise!(y, x, f::F, tiles) where {F}
 end
 const ELEMENTWISE_COLUMNS = 16
 const ELEMENTWISE_ROWS = 64
-# All rows if a tile holds them, or else as many as divide them, so that no
-# array is copied to be padded.
+# A broadcast over tiles computes 16 rows at a time, so a tile has a multiple
+# of 16 rows: all rows if a tile holds them, or else as many as divide them,
+# so that no array is copied to be padded where that can be avoided.
 function elementwise_rows(M::Int)
-    M <= ELEMENTWISE_ROWS && return M
-    tm = something(findlast(d -> M % d == 0, 1:ELEMENTWISE_ROWS))
-    return tm >= 16 ? tm : ELEMENTWISE_ROWS
+    M <= ELEMENTWISE_ROWS && return cld(M, 16) * 16
+    return something(findlast(tm -> M % tm == 0, 16:16:ELEMENTWISE_ROWS), div(ELEMENTWISE_ROWS, 16)) * 16
 end
 NPUTile.default_tiles(::typeof(elementwise!), y, x, f) = (elementwise_rows(size(x, 1)), min(ELEMENTWISE_COLUMNS, size(x, 2)))
 NPUTile.default_grid(::typeof(elementwise!), y, x, f, tiles) = (cld(size(x, 2), tiles[][2]),)

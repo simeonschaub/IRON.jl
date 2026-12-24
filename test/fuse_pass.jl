@@ -620,3 +620,10 @@ end
     result, lists = pass_lists(() -> pass_failing!(y, W, x, W))
     @test y.undefined === nothing && length(only(lists)) == 2 && result !== y
 end
+
+@testset "the tiles of a stage without an operation" begin
+    # A broadcast over tiles computes 16 rows at a time.
+    @test IRON.elementwise_rows.((1, 8, 16, 24, 64, 96, 100, 128, 784)) == (16, 16, 16, 32, 64, 48, 64, 64, 16)
+    y, x = pass_array(BFloat16, 8, 32), pass_array(Float32, 8, 32)
+    @test IRON.nt.default_tiles(IRON.elementwise!, y, x, identity) == (16, 16)
+end
