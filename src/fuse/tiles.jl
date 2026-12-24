@@ -1332,6 +1332,9 @@ function fused_stages(ir::RegionIR.IR, stage::RegionIR.Op, limit::Int = typemax(
     template_applies(f) || return nothing
     isempty(info.more) || return fused_sum(ir, info, values, limit, common)
     M, K, N = info.size
+    check_column_bytes(info.out, M, "rows")
+    is_grouped(TA) || check_column_bytes(TA, M, "rows")
+    is_grouped(TB) || check_column_bytes(TB, K, "columns of its first factor")
     passes = Any[nothing]
     if column_rows(f) > (is_grouped(TA) ? BAND_ROWS : TALL_ROWS)
         # The columns are too long for a tile of the product: the cores that
@@ -1413,6 +1416,15 @@ function fused_stages(ir::RegionIR.IR, stage::RegionIR.Op, limit::Int = typemax(
         spare === nothing && (spare = both)
     end
     return spare
+end
+
+# Throws where the columns of a matrix of `n` rows of `T` are further apart
+# than a transfer of the host steps from one to the next: a product with such a
+# factor or result has too many `what`.
+function check_column_bytes(::Type{T}, n::Int, what::String) where {T}
+    most = 4 * SHIM_DMA.max_stride ÷ sizeof(T)
+    n <= most || error("IRON: a product with a matrix of `$T` can have at most $most $what, got $n; multiply in several parts")
+    return nothing
 end
 
 # The stage of `ir` with the outer `values` that is a sum of products, whose

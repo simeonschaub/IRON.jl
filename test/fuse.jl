@@ -662,6 +662,14 @@ end
         form = first(IRON.typed_forms(Int8, Int8, M, K, N, nothing, typemax(Int)))
         @test IRON.takes_strips(form, K, true)
     end
+    # A transfer goes at most 4 MB from one column to the next.
+    function tall(M)
+        left, right = host(Int8, M, 8), host(Int8, 8, 1)
+        plain, _, none = IRON.fuse(Broadcast.instantiate(lazy(identity, IRON.MatMul(left, right))))
+        return launches([IRON.Statement(plain, host(Int32, M, 1), IRON.MatMul(left, right), none)])
+    end
+    @test only(tall(2^20)).tiles !== nothing
+    @test_throws "a matrix of `Int32` can have at most 1048576 rows, got 1048577; multiply in several parts" tall(2^20 + 1)
     # A small product is in tiles of more rows on fewer columns of the array,
     # which have fewer transfers to start.
     @test first(IRON.typed_forms(Int8, Int8, 128, 256, 32, nothing, typemax(Int))).tm == 64
