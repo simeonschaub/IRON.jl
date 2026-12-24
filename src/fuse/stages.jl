@@ -213,47 +213,6 @@ end
 NPUTile.default_tiles(::typeof(elementwise!), y, x, f) = (elementwise_rows(size(x, 1)), min(ELEMENTWISE_COLUMNS, size(x, 2)))
 NPUTile.default_grid(::typeof(elementwise!), y, x, f, tiles) = (cld(size(x, 2), tiles[][2]),)
 
-# --- the calls of a stage --------------------------------------------------------------------
-
-"""
-    stage_calls(dest, x) -> (calls, results)
-
-The stage `dest = x` as calls of tile kernels, for [`IRON.KernelPlanner`](@ref):
-one call of the kernel of the operation of `x` with the function of `x`, or of
-[`elementwise!`](@ref) for an expression without an operation. An operation
-whose kernel takes no function is two calls, with its result between them in
-an array of `results`.
-"""
-function stage_calls(dest::NPUArray, @nospecialize(x))
-    op = operation_of(x)
-    R = runtime_numbers(op)
-    (op === nothing || size(dest) == size(op)) || throw(
-        DimensionMismatch("the operation has the size $(size(op)) and its destination $(size(dest))")
-    )
-    leaves = StageLeaves(op, op === nothing, Float32[], NPUArray[])
-    tree = call_tree!(leaves, x, false, R, size(dest))
-    O = x isa Broadcast.Broadcasted ? Broadcast.combine_eltypes(x.f, x.args) : eltype(x)
-    O === eltype(dest) || (tree = Call{Type{eltype(dest)}, Tuple{tree}})
-    f = StageFunction{tree}(Tuple(leaves.numbers), Tuple(leaves.arrays))
-    given = op === nothing ? Any[leaves.result] : Any[operands(op)...]
-    any(a -> a isa NPUArray && same_buffer(a, dest), Any[given; leaves.arrays]) && error(
-        "IRON: the destination of a stage cannot be one of its arrays"
-    )
-    if op === nothing
-        first = leaves.result
-        first isa NPUArray || error("IRON: this broadcast has no `NPUArray` of the size of its result, $(join(size(dest), " x "))")
-        ndims(dest) == 2 || error("IRON: a broadcast over `NPUArray`s without an operation is one over matrices")
-        return TileCall[tile_call(elementwise!, (dest, first, f))], NPUArray[]
-    elseif applies_function(op)
-        return TileCall[tile_call(kernel(op), (dest, given..., f))], NPUArray[]
-    elseif tree === Result
-        return TileCall[tile_call(kernel(op), (dest, given...))], NPUArray[]
-    end
-    ndims(dest) == 2 || error("IRON: the expression around an operation whose kernel takes no function is one over matrices")
-    result = _npu_empty(eltype(op), size(op))
-    return TileCall[tile_call(kernel(op), (result, given...)), tile_call(elementwise!, (dest, result, f))], NPUArray[result]
-end
-
 # --- launches --------------------------------------------------------------------------------
 
 """
@@ -312,32 +271,7 @@ stage_planner(@nospecialize(x)) = planner(operation_of(x))::StagePlanner
 
 # `plan_stages(planner, stages, before)`: `before` numbers of the list precede
 # those of `stages`.
-function plan_stages(::KernelPlanner, stages, before::Int)
-    arrays, fresh, tile_stages, floats = NPUArray[], Int[], TileStage[], Int[]
-    checks = Tuple{Vector{Int}, Int}[]
-    position(a) = place!(arrays, a)
-    for (dest, x) in stages
-        calls, results = stage_calls(dest, x)
-        reads, stored, taken = Int[], 0, before
-        for call in calls
-            mine = Int[position(a) for a in array_arguments(call)]
-            push!(tile_stages, TileStage(analyzed(call), call.grid, integer_values(call), mine))
-            append!(reads, mine[2:end])
-            stored = mine[1]
-            numbers = float_values(TileCall[call])
-            append!(floats, before .+ eachindex(numbers))
-            before += length(numbers)
-        end
-        before - taken == length(stage_numbers(x)) || error(
-            "IRON: the kernel of this stage takes $(before - taken) `Float32` numbers and its expression has \
-            $(length(stage_numbers(x))): a `Float32` field of an operation is not passed to a kernel yet"
-        )
-        between = Int[position(a) for a in results]
-        append!(fresh, between)
-        push!(checks, (setdiff(reads, between), stored))
-    end
-    return PlannedLaunch[PlannedLaunch(tile_stages, arrays, fresh, floats, checks, false, nothing)]
-end
+plan_stages(::KernelPlanner, stages, before::Int) = plan_list(stages, before)
 
 # One launch of all of `planned`, or `nothing` if they are not one: a step on
 # the host, or kernels that do not fit one design.
@@ -368,7 +302,14 @@ end
 
 function ready(l::PlannedLaunch)
     l.own === nothing || return l.own()::Union{Nothing, ReadyLaunch}
-    launch = new_launch(l.stages, l.arrays, nothing; whole_stores = true)
+    launch = try
+        new_launch(l.stages, l.arrays, nothing; whole_stores = true)
+    catch e
+        e isa KernelError || rethrow()
+        # The one choice of every stage was tried, with the tiles that its
+        # kernel has by default.
+        rethrow(KernelError(string(e.msg, "\nTried as one launch: ", tried(l.stages)), e.at))
+    end
     return ReadyLaunch(launch, launch.lock, l.arrays, l.fresh, l.floats, l.checks, nothing)
 end
 
