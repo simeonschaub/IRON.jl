@@ -760,6 +760,40 @@ function joined_parts(parts::Vector{Pair{Int, Any}}, ctx::StreamContext)
 end
 
 """
+    repeated_parts(parts, again = 1) -> Vector{Tuple{Vector{Pair{Int, Any}}, Int}}
+
+The transfers that move `parts` `again` times over: each the parts of one and
+how many times it runs. Parts that recur one after the other, as those of the
+weights do for every group of columns, take their buffer descriptors only
+once. A DMA channel queues few transfers (see `QUEUED_ROUNDS`): where these
+would be more, they are one of all parts.
+"""
+function repeated_parts(parts::Vector{Pair{Int, Any}}, again::Int = 1)
+    runs, i, n = Tuple{Vector{Pair{Int, Any}}, Int}[], 1, length(parts)
+    while i <= n
+        width, times = 1, 1
+        for w in 1:((n - i + 1) ÷ 2)
+            same(t) = i + (t + 1) * w - 1 <= n && view(parts, (i + t * w):(i + (t + 1) * w - 1)) == view(parts, i:(i + w - 1))
+            t = 1
+            while same(t)
+                t += 1
+            end
+            w * (t - 1) > width * (times - 1) && ((width, times) = (w, t))
+        end
+        some = parts[i:(i + width - 1)]
+        if times == 1 && !isempty(runs) && last(last(runs)) == 1
+            append!(first(last(runs)), some)
+        else
+            push!(runs, (some, times))
+        end
+        i += width * times
+    end
+    isempty(runs) && return runs
+    length(runs) == 1 && return [(first(only(runs)), last(only(runs)) * again)]
+    return again == 1 && length(runs) <= QUEUED_ROUNDS ? runs : [(parts, again)]
+end
+
+"""
     round_script(design, stage, column, round, eltypes) -> (; ordered, transfers)
 
 The transfers of round `round` (from 0) of a column of `stage`, each a
@@ -831,6 +865,10 @@ end
 # `stage`: those that its cores share, where they depend on no grid axis.
 same_rounds(stage::StageLaunch, slot::Int) = slot == SHARED_STREAM &&
     !any(m -> access_slot(m.access) == slot && !isempty(m.axes), stage.plan.mappings)
+
+# How many times a column is sent its parts of `stage` on the shared stream:
+# once for all its rounds, or for every round where they are the same.
+sent_again(stage::StageLaunch, share) = same_rounds(stage, SHARED_STREAM) ? share.rounds : 1
 
 # --- the header buffer ----------------------------------------------------------------------
 
@@ -1166,7 +1204,8 @@ function launch_program(design::TileDesign, stages::Vector{StageLaunch}, lengths
             end
             whole_rows = all(shares) do share
                 c = share.column
-                parts = sum(slot -> length(stream_parts(StreamContext(design, stage, slot, share, lengths, layout.filler))), (SHARED_STREAM, OUT_STREAM))
+                shared, out = map(slot -> stream_parts(StreamContext(design, stage, slot, share, lengths, layout.filler)), (SHARED_STREAM, OUT_STREAM))
+                parts = sum(length ∘ first, repeated_parts(shared, sent_again(stage, share)); init = 0) + length(out)
                 r = findfirst(r -> row_column(r) == c, 1:CORE_ROWS)
                 row = r === nothing ? 0 : 1 + length(row_parts[r])
                 return 1 + parts <= WHOLE_STAGE_PARTS && 1 + parts + row <= SHIM_DESCRIPTORS
@@ -1202,22 +1241,23 @@ function launch_program(design::TileDesign, stages::Vector{StageLaunch}, lengths
                 TILE_HEADER_BUFFER => AccessPattern(first(header_part(design, index, c)), [(last(header_part(design, index, c)), 1)])
             endpoints = (design.rows ? nothing : producer(f.own_in[c]), design.shared ? producer(f.shared_in[c]) : nothing, consumer(f.out_out[c]))
             whole = [stream_parts(context(slot)) for slot in 1:3]
+            # The same tiles in every round are sent again, not listed again.
+            shared = repeated_parts(whole[SHARED_STREAM], sent_again(stage, share))
             if design.rows && whole_rows
                 started = Transfer[]
                 wait = isempty(whole[OUT_STREAM])
                 push!(started, issue_within!(endpoints[SHARED_STREAM], Pair{Int, Any}[header]; wait))
                 isempty(whole[OUT_STREAM]) || push!(started, issue_within!(endpoints[OUT_STREAM], whole[OUT_STREAM]))
                 if !isempty(whole[SHARED_STREAM])
-                    again = same_rounds(stage, SHARED_STREAM) ? share.rounds : 1
-                    for rounds in Iterators.partition(1:again, 256)
-                        push!(started, issue_within!(endpoints[SHARED_STREAM], whole[SHARED_STREAM]; repeat = length(rounds), wait))
+                    for (parts, times) in shared, rounds in Iterators.partition(1:times, 256)
+                        push!(started, issue_within!(endpoints[SHARED_STREAM], parts; repeat = length(rounds), wait))
                     end
                 end
                 ready!(descriptors, filter(t -> t.wait, started))
                 append!(issued, started)
             elseif design.rows
                 push!(issued, issue_within!(endpoints[SHARED_STREAM], Pair{Int, Any}[header]))
-            elseif 1 + sum(length, whole) <= WHOLE_STAGE_PARTS
+            elseif 1 + length(whole[OWN_STREAM]) + length(whole[OUT_STREAM]) + sum(length ∘ first, shared; init = 0) <= WHOLE_STAGE_PARTS
                 started = Transfer[]
                 # The results of the column are complete only after its cores
                 # took all that they are sent, so the sequence waits for the
@@ -1226,10 +1266,8 @@ function launch_program(design::TileDesign, stages::Vector{StageLaunch}, lengths
                 push!(started, issue_within!(endpoints[OWN_STREAM], Pair{Int, Any}[header; whole[OWN_STREAM]]; wait))
                 isempty(whole[OUT_STREAM]) || push!(started, issue_within!(endpoints[OUT_STREAM], whole[OUT_STREAM]))
                 if !isempty(whole[SHARED_STREAM])
-                    # The same tiles in every round are sent again, not listed again.
-                    again = same_rounds(stage, SHARED_STREAM) ? share.rounds : 1
-                    for rounds in Iterators.partition(1:again, 256)
-                        push!(started, issue_within!(endpoints[SHARED_STREAM], whole[SHARED_STREAM]; repeat = length(rounds), wait))
+                    for (parts, times) in shared, rounds in Iterators.partition(1:times, 256)
+                        push!(started, issue_within!(endpoints[SHARED_STREAM], parts; repeat = length(rounds), wait))
                     end
                 end
                 ready!(descriptors, filter(t -> t.wait, started))

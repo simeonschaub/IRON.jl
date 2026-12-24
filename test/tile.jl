@@ -823,6 +823,18 @@ end
             whole = IRON.joined(p, q)
             @test dims === nothing ? whole === nothing : whole.dims == dims && walked(whole) == [walked(p); walked(q)]
         end
+        # Parts that recur are listed once and sent several times, in the same
+        # order, unless that is more transfers than a channel queues.
+        a, b, c = [i => IRON.AccessPattern(64 * i, [(64, 1)]) for i in 1:3]
+        listed(parts, again) = IRON.repeated_parts(Pair{Int, Any}[parts...], again)
+        for (parts, again, runs) in [
+                ([a, b, a, b, a, b], 1, [([a, b], 3)]), ([a, a, b, b], 1, [([a], 2), ([b], 2)]), ([a, b, c], 1, [([a, b, c], 1)]),
+                ([c, a, a], 1, [([c], 1), ([a], 2)]), ([a, b, a, b], 3, [([a, b], 6)]), ([a, a, b, b], 2, [([a, a, b, b], 2)]),
+                ([a, a, b, b, c, c, a, a], 1, [([a, a, b, b, c, c, a, a], 1)]), ([], 2, []),
+            ]
+            @test listed(parts, again) == runs
+            @test [part for (some, times) in listed(parts, again) for _ in 1:times for part in some] == repeat(parts, again)
+        end
         # No transfer moves memory past the end of a host buffer, which may be a
         # user's array with other memory after it: a padded tile goes to a stand-in.
         lengths = [64 * 30, 16]
