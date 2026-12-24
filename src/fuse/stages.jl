@@ -306,9 +306,7 @@ function ready(l::PlannedLaunch)
         new_launch(l.stages, l.arrays, nothing; whole_stores = true)
     catch e
         e isa KernelError || rethrow()
-        # The one choice of every stage was tried, with the tiles that its
-        # kernel has by default.
-        rethrow(KernelError(string(e.msg, "\nTried as one launch: ", tried(l.stages)), e.at))
+        rethrow(unmade_launch(e, l.stages))
     end
     return ReadyLaunch(launch, launch.lock, l.arrays, l.fresh, l.floats, l.checks, nothing)
 end
