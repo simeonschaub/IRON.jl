@@ -313,7 +313,7 @@ Parts that follow each other are joined where one pattern walks both, such as
 the last part of the weights with those that a loop loads before it
 (`joined_parts`).
 `Descriptors` keeps the count of buffer descriptors of the shim tiles. There
-are three shapes of sequence:
+are four shapes of sequence:
 
 - Where a stage of a column has few parts, each stream is one transfer. The
   sequence waits for the transfer of the results only: the cores have taken
@@ -322,6 +322,12 @@ are three shapes of sequence:
   parts in pieces (`round_script`). The columns take turns to start the
   transfers of a round, so that the cores of all columns compute at the same
   time.
+- In a design over rows, what the columns are sent and store in a round is
+  started at once, two rounds at a time, and the tiles of the rows follow a few
+  parts at a time (`rows_ahead!`). The weights of a product are the same for
+  every group of columns, so a round has them as one transfer that is repeated.
+  Products of `Int8` of 4096 x 4096 x 4096 take 9.9 ms on NPU2 (Strix) this
+  way, and 24.2 ms where each round waits for the one before it.
 - Where a round has many parts on two streams, the transfers are made in the
   order in which the kernel loads and stores (`ordered_parts`). A transfer
   that is started needs only what was started before it, so the sequence can
