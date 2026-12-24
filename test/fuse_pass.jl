@@ -871,6 +871,14 @@ end
     @test map(c -> c.more.columns, found) == [32, 16] && map(c -> only(c.calls).grid, found) == [(1,), (2,)]
     @test IRON.seconds(found[1], IRON.LaunchDesign(found)) == 2 * 32 * 1.0e-6
     @test only(IRON.stage_choices(dest, x, IRON.Asked(; bytes = 1024))).more.columns == 16
+    # A launch that cannot be made says what was tried: the kernel and the
+    # grid of every stage.
+    stored, cube = pass_array(BFloat16, 16, 32), pass_array(BFloat16, 16, 32)
+    _, lists = pass_lists(() -> pass_cube!(stored, cube))
+    planned = only(IRON.plan_list(only(lists), 0))
+    unmade = IRON.unmade_launch(IRON.KernelError("the kernels do not fit", " at a place"), planned.stages)
+    @test unmade.at == " at a place" && startswith(unmade.msg, "the kernels do not fit\nTried as one launch")
+    @test occursin("`elementwise!` on a grid of 2", unmade.msg)
     # No choice is an error that says what was asked.
     @test_throws "`PassChosen` has no kernel for this stage (asked for tiles of at most 512 bytes, with other stages)" IRON.stage_choices(
         dest, x, IRON.Asked(; bytes = 512, alone = false),

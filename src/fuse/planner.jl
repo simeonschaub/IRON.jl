@@ -223,8 +223,14 @@ function plan_list(stages, before::Int)
     return PlannedLaunch[PlannedLaunch(tile_stages, arrays, fresh, floats, checks, false, nothing)]
 end
 
-# What was tried for the launch of `stages`, for the message of a launch that
-# cannot be made.
-function tried(stages::Vector{TileStage})
-    return join(("`$(written_kernel(s.kernel.f))` on a grid of $(join(s.grid, " x "))" for s in stages), ", then ")
+"""
+    unmade_launch(e::KernelError, stages) -> KernelError
+
+The error of a launch of `stages` that could not be made for the reason `e`:
+it names what was tried, the kernel and the grid of every stage. Each stage
+had one choice, with the tiles that its kernel has by default.
+"""
+function unmade_launch(e::KernelError, stages::Vector{TileStage})
+    tried = join(("`$(written_kernel(s.kernel.f))` on a grid of $(join(s.grid, " x "))" for s in stages), ", then ")
+    return KernelError(string(e.msg, "\nTried as one launch, with the tiles that each kernel has by default: ", tried), e.at)
 end
