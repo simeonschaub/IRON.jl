@@ -422,7 +422,7 @@ function compile(
     end
     # aiecc, the Peano tools it runs, and xclbinutil from XRT all shape the output.
     toolchain = map(artifact_identity, (mlir_aie_jll.artifact_dir, peano, xrt_jll.artifact_dir))
-    key = (toolchain..., join(flags, '\0'), mlir)
+    key = (toolchain..., join([CORE_FLAGS; flags], '\0'), mlir)
     cache &= !any(isnothing, toolchain)
     # Whether the cores hold the code is the same with and without a checkpoint.
     overflow_key = cache ? ObjCache.keyhash(1, key...) : nothing

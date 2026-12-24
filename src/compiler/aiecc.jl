@@ -23,6 +23,12 @@ const KERNEL_NAME = "MLIR_AIE"
 # How many lines of a failed tool's output its error shows.
 const TOOL_OUTPUT_TAIL = 40
 
+# The flags of every build. The optimizer of a core's code makes a loop that
+# copies memory a `memcpy`, and one of more than 2 KB becomes a call, which was
+# measured to take about twenty times as long as the loop with its vectors. So it
+# is told to keep the loop, as `aiecc` tells it for those that fill memory.
+const CORE_FLAGS = ["--Xopt=-disable-loop-idiom-memcpy"]
+
 """
     run_tool(cmd, log; show = false)
 
@@ -94,7 +100,8 @@ builtins (`libclang_rt.builtins.a`) are linked into every core, and the kernel
 compiler calls their floating-point routines by name. Override it to point at
 another llvm-aie.
 
-`flags` are passed through to `aiecc` verbatim.
+`flags` are passed through to `aiecc` verbatim, after those of every build
+(`CORE_FLAGS`).
 
 With `checkpoint`, a directory, `aiecc` also saves the build there as it stands
 at the placed and routed design (see [`read_checkpoint`](@ref)).
@@ -140,7 +147,7 @@ function aiecc_compile(
         )
     end
     verbose && push!(args, "--verbose")
-    append!(args, flags)
+    append!(args, CORE_FLAGS, flags)
     # `aiecc()` yields a Cmd carrying the JLL's library environment; the Peano tools
     # it spawns are found through `--peano` above. `xclbinutil`, the last step that
     # packages the xclbin, ships in `xrt_jll`, a different artifact. Without it

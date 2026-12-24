@@ -48,6 +48,20 @@ function narrows!(a::Tile{Int32, Tuple{64}}, o::Tile{Int8, Tuple{64}})
     return nothing
 end
 
+# Copies the first half of a tile, by vectors and by elements, and fills the other.
+function copies_and_fills!(a::Tile{Int32, Tuple{1024}}, o::Tile{Int32, Tuple{1024}})
+    for i in 0:15
+        vstore!(vload(Vec{16, Int32}, a, 16 * i + 1), o, 16 * i + 1)
+    end
+    for i in 257:512
+        o[i] = a[i]
+    end
+    for i in 32:63
+        vstore!(zero(Vec{16, Int32}), o, 16 * i + 1)
+    end
+    return nothing
+end
+
 function subtracts_widened!(a::Tile{Float32, Tuple{16}}, b::Tile{BFloat16, Tuple{16}}, o::Tile{Float32, Tuple{16}})
     vstore!(vload(Vec{16, Float32}, a, 1) - Vec{16, Float32}(vload(Vec{16, BFloat16}, b, 1)), o, 1)
     return nothing
@@ -1527,6 +1541,22 @@ end
             core = read(joinpath(dir, only(filter(startswith("peano-compat_"), readdir(dir)))), String)
             @test occursin("@llvm.aie2p.set.ctrl.reg(i32 0, i32 1)", core)
             @test occursin("@llvm.aie2p.set.ctrl.reg(i32 1, i32 9)", core)
+        end
+        # The loops of a kernel that copy or fill a tile stay loops, whether
+        # over vectors or elements: a core's `memcpy` and `memset` are slow.
+        mktempdir() do dir
+            T = Tile{Int32, Tuple{1024}}
+            fa, fo = ObjectFifo{T}("a"), ObjectFifo{T}("o")
+            rt = Runtime()
+            start!(rt, Worker(copies_and_fills!, [consumer(fa), producer(fo)]))
+            fill!(rt, producer(fa), 1)
+            drain!(rt, consumer(fo), 2)
+            redirect_stdio(; stdout = devnull, stderr = devnull) do
+                IRON.compile(Program(npu2, rt, [T, T]); workdir = dir, cache = false)
+            end
+            cores = filter(f -> startswith(f, "peano-opted_") && endswith(f, ".ll"), readdir(dir))
+            @test !isempty(cores)
+            @test !any(f -> occursin(r"call .*@(llvm\.)?mem(cpy|set|move)", read(joinpath(dir, f), String)), cores)
         end
         scalar = lower(unsigned_scalars!, Tuple{Tile{UInt32, Tuple{4}}, Tile{Float32, Tuple{4}}})
         @test occursin("arith.cmpi ult", scalar)

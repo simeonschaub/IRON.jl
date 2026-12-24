@@ -326,10 +326,10 @@ Three more facts that the code relies on:
 
 - No transfer leaves its host buffer (`within_buffers`): what lies after the
   memory of an array may be something else.
-- The stores of a copy or a fill are `vmove!`s, a `vector.store` marked
-  nontemporal. The compiler of a core makes a loop of plain stores a call of
-  `memcpy` or `memset`, which was measured to take about twenty times as long
-  as the loop.
+- A loop that copies or fills a tile stays a loop. The optimizer of a core's
+  code would make a copy of more than 2 KB a call of `memcpy`, which was measured
+  to take about twenty times as long as the loop, so every build turns that off
+  (`CORE_FLAGS`).
 - A core's stack is what its buffers leave of its memory, but for
   `TILE_CORE_DATA` bytes for the constants of its code.
 
