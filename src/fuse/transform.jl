@@ -348,6 +348,21 @@ function flush_recorded!(r::Recorder)
             found
         end
         entry.launches === nothing ? run_queued!(r) : run_entry!(entry, r)
+    catch err
+        # As a run of statements that fails: what it was to store has no
+        # defined contents.
+        failed = try
+            recorded_stages(r)
+        catch
+            ()
+        end
+        for (dest, _) in failed
+            dest.undefined === nothing && (
+                dest.undefined = "the stage that was to store into it did not complete, as the run of stages it is in \
+                    failed with: " * sprint(showerror, err)
+            )
+        end
+        rethrow()
     finally
         reset!(r)
         r.busy = false
