@@ -884,3 +884,20 @@ end
         dest, x, IRON.Asked(; bytes = 512, alone = false),
     )
 end
+
+# A function of whole columns uses its argument several times: the expression
+# is one value of the stage, and its number is passed once.
+@fuse pass_normed_scaled!(y, W, x, s) = (y .= BFloat16.(layernorm((W * x) .* s)); y)
+
+@testset "an expression that a function of columns uses again" begin
+    y, W, x = pass_array(BFloat16, 16, 32), pass_array(BFloat16, 16, 16), pass_array(BFloat16, 16, 32)
+    _, lists = pass_lists(() -> pass_normed_scaled!(y, W, x, 3.0f0))
+    list = only(lists)
+    dest, stage = only(list)
+    @test dest === y && IRON.stage_numbers(stage) == [3.0f0]
+    # The planner of products has the same numbers, so its launches are taken.
+    @test Float32.(IRON.schedule(IRON.queued_statements(list))[2]) == [3.0f0]
+    # Other numbers are another call of the same list.
+    _, again = pass_lists(() -> pass_normed_scaled!(y, W, x, 5.0f0))
+    @test IRON.stage_numbers(last(only(only(again)))) == [5.0f0]
+end
