@@ -840,14 +840,17 @@ end
 # no bound where they are padded. `farthest` gives where the farthest tile of an
 # access would start along every dimension. Where tiles are padded in spite of
 # their `edge` (see `padded_edge`), so are those that belong to them: with the
-# same index, or splitting a dimension alike. `trips` are the iterations of the
-# loops.
+# same index, or splitting the same dimension of the same array alike, as the
+# parts of a loop and the last one after it do. Dimensions that only have as
+# many elements do not belong together: a kernel that adds up what it loads in
+# tiles that overlap along one (see `part_rows`) could not know that another
+# made them padded. `trips` are the iterations of the loops.
 function last_origins(
         accesses::Vector{TileAccess}, ends::Dict{Int, Dims}, farthest::Dict{Int, Vector{Int}}, trips::Dict{Int, Int},
     )
     overlapping = [(a, d) for a in accesses for d in eachindex(a.shape) if a.edge[d] !== :pad]
-    split((a, d)) = (ends[a.arg][d], a.shape[d], a.step[d])
-    # How a matrix in low precision is stored says nothing of others of its size.
+    split((a, d)) = (a.arg, d, a.shape[d], a.step[d])
+    # How a matrix in low precision is stored says nothing of others.
     together((a, d), (b, e)) = (a.edge[d] === b.edge[e] === :overlap && split((a, d)) == split((b, e))) ||
         (!is_constant(a.index[d]) && a.index[d] == b.index[e])
     # `found` with all that belong to those in it.

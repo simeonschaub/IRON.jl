@@ -482,6 +482,23 @@ end
     @test isempty(IRON.padded_bytes(IRON.DenseForm(32, 32, 176, :groups, 176), 132, 704, 300))
     @test length(IRON.padded_bytes(IRON.DenseForm(16, 16, 112, :columns, 112), 10, 100, 1000)) == 3
     @test length(IRON.padded_bytes(IRON.DenseForm(32, 32, 256, :groups, 256), 132, 702, 300)) == 2
+    # A core makes the rows of `x` that its last part has in common with the
+    # part before zeros, so the launch moves that part back and does not pad
+    # them: also where other dimensions have as many elements, in tiles of as
+    # many, and are padded (the columns of one round of tiles are).
+    for (M, K, N) in ((64, 200, 200), (200, 200, 64), (200, 200, 200), (200, 200, 1000), (200, 64, 200)), kind in (:groups, :bands, :columns), tm in (32, 64)
+        form = IRON.DenseForm(tm, 64, 64, kind, 64)
+        W8, h8 = host(Int8, M, K), host(Int8, K, N)
+        fused8, _, arguments8 = IRON.fuse(Broadcast.instantiate(lazy(identity, IRON.MatMul(W8, h8))))
+        launch = Base.ScopedValues.with(IRON.DENSE_FORM => form) do
+            only(launches([IRON.Statement(fused8, host(Int32, M, N), IRON.MatMul(W8, h8), arguments8)]))
+        end
+        launch.tiles === nothing && continue
+        product8 = only(launch.tiles.stages)
+        mappings = IRON.plan_launch(product8.kernel; sizes = ((M, N), (M, K), (K, N)), product8.grid, product8.integers).mappings
+        parts_of_x = filter(m -> m.access.arg == product8.kernel.arrays[3] && m.access.shape[1] < K, mappings)
+        @test all(m -> m.last[1] == K - m.access.shape[1] && m.padded[1] == K, parts_of_x) && (K == 64 || !isempty(parts_of_x))
+    end
     # Weights of `Int8` of many rows are in tiles of 128, with which a column
     # is sent `x` and reads the weights in runs half as often as with 64, and
     # those of fewer in tiles that more columns have one of.

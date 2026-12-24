@@ -1376,6 +1376,18 @@ if npu_present()
                 @test [s.kernel.f for s in launch.tiles.stages] == [template] && all(isnothing, launch.plan[].launch.padded)
                 IRON.empty_plans!()
             end
+            # The same with as many columns as rows of `x`, whose columns the
+            # launch pads: the last rows count once and are not lost.
+            for (M, K, N) in ((64, 200, 200), (200, 200, 200), (200, 200, 1000))
+                A, B = rand(rng, Int8(-9):Int8(9), M, K), rand(rng, Int8(-9):Int8(9), K, N)
+                y = NPUArray{Int32}(undef, M, N)
+                Base.ScopedValues.with(IRON.DENSE_FORM => IRON.DenseForm(32, 64, 64, :groups, 64)) do
+                    quiet(() -> on_tile_kernels(() -> product!(y, NPUArray(A), NPUArray(B))))
+                end
+                @test Array(y) == Int32.(A) * Int32.(B)
+                @test [s.kernel.f for s in only(Iterators.flatten(values(IRON.SCHEDULES))).tiles.stages] == [IRON.fused_bands_groups!]
+                IRON.empty_plans!()
+            end
             # `BFloat16` products in groups of columns are also right for
             # rows that are not whole tiles.
             for (M, K, N) in ((512, 128, 256), (500, 128, 256))
