@@ -752,3 +752,21 @@ end
     @test result == pass_relu.(H * G) && isempty(lists)
     @test pass_code(pass_on_host, H, G).call === nothing
 end
+
+@testset "`return` in a loop of a fused expression" begin
+    # `return` in a loop of a fused expression is none of the function around
+    # it, as outside of a loop.
+    @test_throws "`return` in a fused expression" @macroexpand @fuse begin
+        for i in 1:n
+            i == 2 && return 42
+            y .= BFloat16.(W * x)
+        end
+    end
+    # A loop may still assign its own variables.
+    @test (
+        @macroexpand @fuse for i in 1:n
+            t = BFloat16.(W * x)
+            y .= t
+        end
+    ) isa Expr
+end
