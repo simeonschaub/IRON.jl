@@ -86,37 +86,37 @@ end
 @inline value_of(bc::Broadcast.Broadcasted{<:Broadcast.AbstractArrayStyle{N}}) where {N} =
     fuse_value(bc, Broadcast.combine_eltypes(bc.f, bc.args), Val(N))
 
-Base.Experimental.@overlay IRONMethodTable @inline Broadcast.materialize(
+Base.Experimental.@overlay FusedMethodTable @inline Broadcast.materialize(
     bc::Broadcast.Broadcasted{<:Union{NPUArrayStyle, OperationStyle}},
 ) = value_of(bc)
-Base.Experimental.@overlay IRONMethodTable @inline Broadcast.materialize!(dest::NPUArray, bc::Broadcast.Broadcasted{<:Any}) =
+Base.Experimental.@overlay FusedMethodTable @inline Broadcast.materialize!(dest::NPUArray, bc::Broadcast.Broadcasted{<:Any}) =
     fuse_store!(dest, bc)
-Base.Experimental.@overlay IRONMethodTable @inline Base.copy(op::Operation) = value_of(op)
-Base.Experimental.@overlay IRONMethodTable @inline Base.copyto!(dest::NPUArray, op::Operation) = fuse_store!(dest, op)
+Base.Experimental.@overlay FusedMethodTable @inline Base.copy(op::Operation) = value_of(op)
+Base.Experimental.@overlay FusedMethodTable @inline Base.copyto!(dest::NPUArray, op::Operation) = fuse_store!(dest, op)
 
 # The functions of a product that its cores compute with it.
 @inline column_value(f::F, x::NPUArray{T, 2}, dims) where {F, T} =
     dims == 1 ? fuse_value(keyworded(f, (; dims = 1), x), T, Val(2)) : program_reads(x)::NPUArray{T, 2}
-Base.Experimental.@overlay IRONMethodTable @inline Base.sum(x::NPUArray{<:Any, 2}; dims = :) = column_value(sum, x, dims)
-Base.Experimental.@overlay IRONMethodTable @inline Base.maximum(x::NPUArray{<:Any, 2}; dims = :) = column_value(maximum, x, dims)
-Base.Experimental.@overlay IRONMethodTable @inline layernorm(x::NPUArray{T, 2}; eps::Real = 1.0f-5) where {T <: AbstractFloat} =
+Base.Experimental.@overlay FusedMethodTable @inline Base.sum(x::NPUArray{<:Any, 2}; dims = :) = column_value(sum, x, dims)
+Base.Experimental.@overlay FusedMethodTable @inline Base.maximum(x::NPUArray{<:Any, 2}; dims = :) = column_value(maximum, x, dims)
+Base.Experimental.@overlay FusedMethodTable @inline layernorm(x::NPUArray{T, 2}; eps::Real = 1.0f-5) where {T <: AbstractFloat} =
     fuse_value(keyworded(layernorm, (; eps = Float32(eps)), x), T, Val(2))
 
 # What a fused function may not do: read what the NPU computes.
 @noinline program_reads(a::NPUArray) = PROGRAM_RESULT[]
-Base.Experimental.@overlay IRONMethodTable @inline Base.Array(a::NPUArray{T, N}) where {T, N} = program_reads(a)::Array{T, N}
-Base.Experimental.@overlay IRONMethodTable @inline Base.getindex(a::NPUArray{T}, i...) where {T} = program_reads(a)::T
-Base.Experimental.@overlay IRONMethodTable @inline Base.collect(a::NPUArray{T, N}) where {T, N} = program_reads(a)::Array{T, N}
+Base.Experimental.@overlay FusedMethodTable @inline Base.Array(a::NPUArray{T, N}) where {T, N} = program_reads(a)::Array{T, N}
+Base.Experimental.@overlay FusedMethodTable @inline Base.getindex(a::NPUArray{T}, i...) where {T} = program_reads(a)::T
+Base.Experimental.@overlay FusedMethodTable @inline Base.collect(a::NPUArray{T, N}) where {T, N} = program_reads(a)::Array{T, N}
 # Nor run what was collected or wait for the NPU, which every access from the
 # host does first. Without these, inference would go on into the code that
 # plans and builds launches.
 @noinline program_runs() = PROGRAM_RESULT[]
-Base.Experimental.@overlay IRONMethodTable @inline flush!() = (program_runs(); nothing)
-Base.Experimental.@overlay IRONMethodTable @inline synchronize() = (program_runs(); nothing)
-Base.Experimental.@overlay IRONMethodTable @inline synchronize(a) = (program_runs(); a)
-Base.Experimental.@overlay IRONMethodTable @inline host_sync!(a; write::Bool = false) = (program_runs(); nothing)
+Base.Experimental.@overlay FusedMethodTable @inline flush!() = (program_runs(); nothing)
+Base.Experimental.@overlay FusedMethodTable @inline synchronize() = (program_runs(); nothing)
+Base.Experimental.@overlay FusedMethodTable @inline synchronize(a) = (program_runs(); a)
+Base.Experimental.@overlay FusedMethodTable @inline host_sync!(a; write::Bool = false) = (program_runs(); nothing)
 # Another array on the buffer of `a`: nothing is read or computed.
-Base.Experimental.@overlay IRONMethodTable @inline Base.reshape(a::NPUArray{T}, dims::Dims{N}) where {T, N} =
+Base.Experimental.@overlay FusedMethodTable @inline Base.reshape(a::NPUArray{T}, dims::Dims{N}) where {T, N} =
     reshaped(a, dims)
 @noinline function reshaped(a::NPUArray{T}, dims::Dims{N}) where {T, N}
     data = getfield(a, :data)
@@ -125,8 +125,22 @@ Base.Experimental.@overlay IRONMethodTable @inline Base.reshape(a::NPUArray{T}, 
     )
     return NPUArray{T, N}(getfield(a, :bo), reshape(data, dims), getfield(a, :state))
 end
-Base.Experimental.@overlay IRONMethodTable @inline Base.size(a::NPUArray) = size(getfield(a, :data))
-Base.Experimental.@overlay IRONMethodTable @inline Base.size(a::NPUArray, d::Integer) = size(getfield(a, :data), d)
+# An array made of one of the host, and a new one, are code of the host that
+# runs when the list of stages is made: the stages take them as they take
+# the arguments.
+Base.Experimental.@overlay FusedMethodTable @inline NPUArray(A::Array{T, N}) where {T, N} = uploaded(A)
+# What `NPUArray(A)` does, written out: called here, it would be this method again.
+@noinline function uploaded(A::Array{T, N}) where {T, N}
+    a = _npu_empty(T, size(A))
+    copyto!(getfield(a, :data), A)
+    host_wrote!(a)
+    return a::NPUArray{T, N}
+end
+Base.Experimental.@overlay FusedMethodTable @inline (::Type{NPUArray{T}})(::UndefInitializer, dims::Dims{N}) where {T, N} = new_array(T, dims)
+@noinline new_array(::Type{T}, dims::Dims{N}) where {T, N} = _npu_empty(T, dims)::NPUArray{T, N}
+
+Base.Experimental.@overlay FusedMethodTable @inline Base.size(a::NPUArray) = size(getfield(a, :data))
+Base.Experimental.@overlay FusedMethodTable @inline Base.size(a::NPUArray, d::Integer) = size(getfield(a, :data), d)
 
 
 # --- expressions -------------------------------------------------------------------------------
@@ -534,7 +548,7 @@ function program_problems!(problems::Vector{String}, ir::RegionIR.IR, region::Re
             f = called(ir, op)
             args = collect(Any, RegionIR.operands(ir, op, :args))
             type(o) = o isa RegionIR.Value ? RegionIR.type(ir, o) : Core.Typeof(constant_operand(ir, o))
-            if f === site_value! || f === site_store! || f === split_value! || f === reshaped || f isa Core.IntrinsicFunction
+            if f === site_value! || f === site_store! || f === split_value! || f === reshaped || f === uploaded || f === new_array || f isa Core.IntrinsicFunction
             elseif f === program_reads || (f === Core.getfield && type(args[1]) <: NPUArray && !is_size_read(ir, op))
                 push!(
                     problems, "the code at $line reads the contents of an array: a fused function computes with sizes, \
@@ -977,7 +991,7 @@ fused_text(ir::RegionIR.IR) = join(map(named_leaves, split(sprint(show, MIME"tex
     FusedInterpreter(; world)
 
 The interpreter that infers a fused function, with the methods of
-[`IRONMethodTable`](@ref). A kernel is one function on a core, so
+[`FusedMethodTable`](@ref). A kernel is one function on a core, so
 `IRONInterpreter` inlines every call. A fused function is host code around
 operations on arrays: the pass has to see every one of those, so a call whose
 arguments have to do with arrays of the NPU is inlined whatever its size, and
@@ -993,7 +1007,7 @@ struct FusedInterpreter <: CC.AbstractInterpreter
     opt_params::CC.OptimizationParams
 end
 function FusedInterpreter(; world::UInt = Base.get_world_counter())
-    table = CC.CachedMethodTable(CC.OverlayMethodTable(world, IRONMethodTable))
+    table = CC.CachedMethodTable(CC.OverlayMethodTable(world, FusedMethodTable))
     return FusedInterpreter(world, table, FusedInferenceCache(), CC.InferenceParams(), CC.OptimizationParams())
 end
 CC.InferenceParams(interp::FusedInterpreter) = interp.inf_params
@@ -1248,7 +1262,7 @@ body as it is written, compiled by the pass with `IRON.FUSE_PASS`, and
 end
 
 # A fused function called by another is part of the caller's.
-Base.Experimental.@overlay IRONMethodTable @inline fused(raw::F, queued::Q, args::Vararg{Any, N}) where {F, Q, N} = raw(args...)
+Base.Experimental.@overlay FusedMethodTable @inline fused(raw::F, queued::Q, args::Vararg{Any, N}) where {F, Q, N} = raw(args...)
 
 # What a process compiles before its first fused function runs, for the
 # precompile workload: the pass over a layer that stores and over two layers

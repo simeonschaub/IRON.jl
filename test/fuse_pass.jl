@@ -328,3 +328,23 @@ pass_twiced!(y, x, s) = (y .= pass_doubled.(PassTwice(x) .* s); y)
     @test Base.invokelatest(passed, pass_twiced!, args) == [0.5f0]
     @test compiled() == before + 3
 end
+
+# Arrays that a fused function makes: of an array of the host, and new.
+pass_uploads!(y, W, x) = (y .= BFloat16.(pass_relu.(W * NPUArray(x))); y)
+function pass_allocates(W, x, n)
+    h = NPUArray{BFloat16}(undef, size(W, 1), size(x, 2))
+    h .= BFloat16.(W * x)
+    scale = Float32(n) / 2
+    return BFloat16.(h .* scale)
+end
+
+@testset "arrays made in a fused function" begin
+    y, W, x = pass_array(BFloat16, 8, 4), pass_array(BFloat16, 8, 16), pass_array(BFloat16, 16, 4)
+    # An array of the host is made one of the NPU where the code says so.
+    uploads = compile_fused(pass_uploads!, typeof((y, W, zeros(BFloat16, 16, 4))))
+    @test length(uploads.stages) == 1 && occursin("IRON.uploaded", uploads.lowered)
+    # A new array is stored into and used.
+    allocates = compile_fused(pass_allocates, typeof((W, x, 3)))
+    @test length(allocates.stages) == 2 && occursin("IRON.new_array", allocates.lowered)
+    @test occursin("into = true", allocates.stages[1])
+end
