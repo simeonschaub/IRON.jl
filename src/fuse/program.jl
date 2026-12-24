@@ -778,7 +778,8 @@ struct TypeArgument{T} end
     FusedCode
 
 A fused function compiled for the types of its arguments: `call`, the opaque
-closure of the code that the pass made, the `slots` of arrays it keeps between
+closure of the code that the pass made (`nothing` for code of the host only,
+which runs as it is written, see `host_code`), the `slots` of arrays it keeps between
 calls, its stages as text, and its IR as text: `before` the pass, with every
 computed array `marked` as a stage, `after` the stages were joined and the
 arrays that are kept were found, and `lowered` to the stores that a call runs.
@@ -1266,6 +1267,8 @@ function compile_fused(@nospecialize(f), @nospecialize(argtypes::Type{<:Tuple}))
             )
         )
     end
+    host = host_code(f, argtypes, world)
+    host === nothing || return host
     signature = Tuple{F, Recorder, Int, argtypes}
     # First, so that the typed code below is made from what this has inferred.
     entry = inferred_code(fused_entry, signature, world, FusedInterpreter())
@@ -1273,6 +1276,55 @@ function compile_fused(@nospecialize(f), @nospecialize(argtypes::Type{<:Tuple}))
     return Base.ScopedValues.with(FOLLOWED => followed) do
         compile_fused(f, signature, world, entry, followed)
     end
+end
+
+# Whether a value of the type `T` is, or is made of, an array of the NPU or an
+# expression over one that is not computed yet. Unlike `may_hold_arrays`, a
+# type that does not say what it holds shows none.
+function shows_arrays(@nospecialize(T), depth::Int)
+    T isa Union && return shows_arrays(T.a, depth) || shows_arrays(T.b, depth)
+    T isa UnionAll && return shows_arrays(Base.unwrap_unionall(T), depth)
+    T isa DataType || return false
+    T <: Union{NPUArray, Operation, Unevaluated, ColumnReduction, QuantizedMatrix} && return true
+    depth >= 6 && return false
+    any(P -> P isa Type && shows_arrays(P, depth + 1), T.parameters) && return true
+    (isconcretetype(T) && isstructtype(T)) || return false
+    return any(i -> shows_arrays(fieldtype(T, i), depth + 1), 1:fieldcount(T))
+end
+
+"""
+    host_code(f, argtypes, world) -> Union{Nothing, FusedCode}
+
+The code of a fused function that is code of the host only, without the pass:
+its arguments and what it captured hold no array of the NPU, and in its code
+as Julia infers it for the host nothing has the type of one, as a value or as
+a constant. Such a function, a network called with arrays of the host, is
+not inferred a second time for the pass, which would do that for all the host
+code it calls. `nothing` if it is not known to be such a function.
+"""
+function host_code(@nospecialize(f), @nospecialize(argtypes::Type{<:Tuple}), world::UInt)
+    given = Tuple{Any[P <: TypeArgument ? Type{P.parameters[1]} : P for P in argtypes.parameters]...}
+    may_hold_arrays(Tuple{Core.Typeof(f), given.parameters...}, 0) && return nothing
+    codes = Base.code_ircode(f, given; world)
+    length(codes) == 1 || return nothing
+    ir = first(only(codes))
+    function shown(@nospecialize(x))
+        x isa Union{Core.SSAValue, Core.Argument} && return false
+        x isa GlobalRef && return isdefined(x.mod, x.name) && isconst(x.mod, x.name) && shows_arrays(Core.Typeof(getglobal(x.mod, x.name)), 0)
+        return shows_arrays(Core.Typeof(x isa QuoteNode ? x.value : x), 0)
+    end
+    for i in 1:length(ir.stmts)
+        shows_arrays(CC.widenconst(ir.stmts[i][:type]), 0) && return nothing
+        for use in CC.userefs(ir.stmts[i][:stmt])
+            shown(use[]) && return nothing
+        end
+    end
+    code = inferred_code(f, given, world, CC.NativeInterpreter(world))
+    text = sprint(show, MIME"text/plain"(), ir)
+    return FusedCode(
+        nothing, FusedProgram(), 0, world, code === nothing ? Core.CodeInstance[] : Core.CodeInstance[code], Any[], code === nothing,
+        String[], text, text, text, text,
+    )
 end
 
 function compile_fused(@nospecialize(f), @nospecialize(signature), world::UInt, entry, followed::Vector{Any})
@@ -1285,6 +1337,11 @@ function compile_fused(@nospecialize(f), @nospecialize(signature), world::UInt, 
     problems = String[]
     mark_stages!(ir, problems)
     marked = fused_text(ir)
+    # Code of the host only, such as the function called with arrays of the
+    # host: it runs as it is written.
+    if isempty(stage_ops(ir)) && isempty(problems) && !may_hold_arrays(Tuple{signature.parameters[1], signature.parameters[4].parameters...}, 0)
+        return FusedCode(nothing, FusedProgram(), 0, world, followed_code(followed, entry, world)..., String[], before, marked, marked, before)
+    end
     join_stages!(ir)
     keep_arrays!(ir)
     stage_problems!(problems, ir)
@@ -1299,6 +1356,13 @@ function compile_fused(@nospecialize(f), @nospecialize(signature), world::UInt, 
     lowered = sprint(show, MIME"text/plain"(), ir)
     RegionIR.expand_loops!(ir)
     call = program_closure(CC.IRCode(ir))
+    return FusedCode(call, FusedProgram(), slots, world, followed_code(followed, entry, world)..., stages, before, marked, after, lowered)
+end
+
+# What the code of a fused function was made from, for `still_right`: the
+# records of the inferred code of its `entry` and of the calls `followed`, the
+# calls that had no method, and whether a record was missing.
+function followed_code(followed::Vector{Any}, entry, world::UInt)
     inferred, absent = Core.CodeInstance[], Any[]
     unknown = entry === nothing
     entry === nothing || push!(inferred, entry)
@@ -1360,8 +1424,6 @@ function may_hold_arrays(@nospecialize(T), depth::Int)
     (isabstracttype(T) || depth >= 6) && return true
     return any(i -> may_hold_arrays(fieldtype(T, i), depth + 1), 1:fieldcount(T))
 end
-# After `may_hold_arrays`: a generator sees the methods defined before it.
-@generated holds_no_arrays(::Type{T}) where {T} = !may_hold_arrays(T, 0)
 
 # The types of the arguments `args` as the compiled code takes them, where a
 # type that is an argument is itself known (see `TypeArgument`).
@@ -1441,10 +1503,17 @@ Run the fused function `f` as the code that the pass makes of its typed code
 (see [`compile_fused`](@ref)), and its stages as launches when it returns.
 """
 function run_fused(f::F, args::Vararg{Any, N}) where {F, N}
+    code = current_code(f, args)
+    return code.call === nothing ? f(args...) : run_code(code, f, args)
+end
+# The code of `f` for `args` in the current world.
+@inline function current_code(f::F, args::Tuple) where {F}
     slot = code_slot(Tuple{F, types_of(args)})
     code = slot[]
     (code === nothing || (@atomic (code::FusedCode).world) != Base.get_world_counter()) && (code = compiled_code(slot, f, args))
-    code = code::FusedCode
+    return code::FusedCode
+end
+function run_code(code::FusedCode, f::F, args::Tuple) where {F}
     storage = task_local_storage()
     r = get!(Recorder, storage, RECORDER_KEY)::Recorder
     r.depth == 0 || error("IRON: a fused function was called from another through a call that was not inlined")
@@ -1479,13 +1548,14 @@ body as it is written, compiled by the pass with `IRON.FUSE_PASS`, and
     (FUSE_PASS[] && on_tiles()) || return fusing(queued, args...)
     asked = FUSED_RAW[]
     asked === nothing || return (asked[] = (raw, args); nothing)
-    # Arrays of the host only: the function as it is written, on the host.
-    holds_no_arrays(Tuple{F, map(Core.Typeof, args)...}) && return fusing(queued, args...)
     # A queue that is being collected, by an `@fuse` on the queue around this
     # one, by `@device_code_npu` or by the dry run of a shared design, takes
     # the statements of this function as well.
     (pending() !== nothing || DRY_RUN[] !== nothing) && return fusing(queued, args...)
-    return run_fused(raw, args...)
+    code = current_code(raw, args)
+    # Code of the host only: on the queue, which has nothing to collect of it.
+    code.call === nothing && return fusing(queued, args...)
+    return run_code(code, raw, args)
 end
 
 # A fused function called by another is part of the caller's.

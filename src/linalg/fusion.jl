@@ -438,9 +438,9 @@ function fused_block(block, mod::Module, source)
     return :($first($(Expr(:(=), Expr(:tuple, :_, exported...), call))))
 end
 
-# The names of the arguments of a definition with the signature `head`, or
-# `nothing` if one of them has none that the body can be given under (it is
-# taken apart in the signature).
+# The names that the arguments of a definition with the signature `head` give
+# the body, those of an argument that the signature takes apart included, or
+# `nothing` if the signature is not understood.
 function argument_names(head)
     while Meta.isexpr(head, :where) || (Meta.isexpr(head, :(::), 2) && Meta.isexpr(head.args[1], (:call, :where, :tuple)))
         head = head.args[1]
@@ -448,7 +448,7 @@ function argument_names(head)
     given = Meta.isexpr(head, :call) ? head.args[2:end] : Meta.isexpr(head, :tuple) ? head.args : Any[head]
     names = Symbol[]
     function name!(arg)
-        Meta.isexpr(arg, :parameters) && return all(name!, arg.args)
+        (Meta.isexpr(arg, :parameters) || Meta.isexpr(arg, :tuple)) && return all(name!, arg.args)
         (Meta.isexpr(arg, :kw) || Meta.isexpr(arg, :...) || Meta.isexpr(arg, :(=))) && return name!(arg.args[1])
         Meta.isexpr(arg, :(::), 1) && return true
         Meta.isexpr(arg, :(::), 2) && return name!(arg.args[1])
@@ -465,7 +465,9 @@ end
 # definition, for the pass over typed code (see `fused`).
 function fused_definition(head, body, source)
     names = argument_names(head)
-    names === nothing && return :($fusing(() -> $(fused_body(body))))
+    # A signature that is not understood: the body takes its variables as a
+    # closure does.
+    names === nothing && return Expr(:block, source, :($fused(() -> $body, () -> $(fused_body(body)))))
     queued = Expr(:->, Expr(:tuple, names...), fused_body(body))
     # With the line of the definition: the calls in it are found by it.
     return Expr(:block, source, :($fused($(Expr(:->, Expr(:tuple, names...), body)), $queued, $(names...))))

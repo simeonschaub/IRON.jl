@@ -246,9 +246,9 @@ const PASS_GLOBAL_SCALE = 0.5f0
 
     # Arguments that hold no array of the NPU: the expression runs on the host
     # as it is written.
-    @test IRON.holds_no_arrays(Tuple{Matrix{Float32}, Float32, typeof(pass_relu), Type{BFloat16}, @NamedTuple{W::Matrix{Float32}}})
-    @test !IRON.holds_no_arrays(Tuple{typeof(y)}) && !IRON.holds_no_arrays(Tuple{@NamedTuple{W::typeof(W)}})
-    @test !IRON.holds_no_arrays(Tuple{Vector{Any}}) && !IRON.holds_no_arrays(Tuple{Core.Box})
+    @test !IRON.may_hold_arrays(Tuple{Matrix{Float32}, Float32, typeof(pass_relu), Type{BFloat16}, @NamedTuple{W::Matrix{Float32}}}, 0)
+    @test IRON.may_hold_arrays(Tuple{typeof(y)}, 0) && IRON.may_hold_arrays(Tuple{@NamedTuple{W::typeof(W)}}, 0)
+    @test IRON.may_hold_arrays(Tuple{Vector{Any}}, 0) && IRON.may_hold_arrays(Tuple{Core.Box}, 0)
     A, X = rand(Float32, 4, 4), rand(Float32, 4, 4)
     on_host = Base.ScopedValues.with(IRON.ON_TILES => true, IRON.FUSE_PASS => true) do
         @fuse pass_relu.(A * X .- 0.5f0)
@@ -720,4 +720,35 @@ end
         sprint(showerror, e)
     end
     @test occursin("one over matrices", message) && occursin("the stage at $(@__FILE__):", message)
+end
+
+# What ran on the queue with the pass on: arrays made inside of a matrix of
+# the host, global arrays, and a signature that takes an argument apart.
+const PASS_GLOBAL_W = pass_array(BFloat16, 8, 8)
+@fuse pass_uploads(A) = (v = NPUArray(A); BFloat16.(v * v))
+@fuse pass_of_globals() = BFloat16.(PASS_GLOBAL_W * PASS_GLOBAL_W)
+@fuse pass_of_globals(n::Int) = BFloat16.(PASS_GLOBAL_W * PASS_GLOBAL_W)
+@fuse pass_apart((W, x), b) = BFloat16.(pass_relu.(W * x .+ b))
+@fuse pass_apart_named((; W, x)) = BFloat16.(W * x)
+@fuse pass_on_host(A, B) = pass_relu.(A * B)
+struct PassModel{A}
+    W::A
+end
+@fuse (m::PassModel)(x) = BFloat16.(m.W * x)
+
+@testset "every fused function goes through the pass" begin
+    W, x, b = pass_array(BFloat16, 8, 8), pass_array(BFloat16, 8, 4), pass_array(BFloat16, 8)
+    A = zeros(BFloat16, 8, 8)
+    for f in (() -> pass_uploads(A), () -> pass_of_globals(), () -> pass_of_globals(1), () -> pass_apart((W, x), b), () -> pass_apart_named((; W, x)), () -> PassModel(W)(x))
+        result, lists = pass_lists(f)
+        @test result isa NPUArray{BFloat16, 2} && length(lists) == 1 && length(only(lists)) == 1
+    end
+    @test IRON.argument_names(:(f((W, x), b))) == [:W, :x, :b] && IRON.argument_names(:(f((; W, x)))) == [:W, :x]
+    code = pass_code(pass_apart, (W, x), b)
+    @test occursin("f = p -> BFloat16(pass_relu(p + %))", replace(only(code.stages), r"%\d+" => "%"))
+    # Code of the host only runs as it is written, and makes no list.
+    H, G = rand(Float32, 4, 4), rand(Float32, 4, 4)
+    result, lists = pass_lists(() -> pass_on_host(H, G))
+    @test result == pass_relu.(H * G) && isempty(lists)
+    @test pass_code(pass_on_host, H, G).call === nothing
 end
