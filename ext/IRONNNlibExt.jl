@@ -18,6 +18,19 @@ NNlib.softmax(x::NPUArray{<:AbstractFloat}; dims = 1) = NPUArray(NNlib.softmax(A
 
 IRON.fuses(::typeof(NNlib.softmax)) = true
 
+# In the typed code of a fused function (see `IRON.compile_fused`), the array
+# that a function of this file computes is a mark for the pass.
+Base.Experimental.@overlay IRON.IRONMethodTable @inline NNlib.softmax(x::NPUArray{T, 2}; dims = 1) where {T <: AbstractFloat} =
+    dims == 1 ? IRON.fuse_value(IRON.keyworded(NNlib.softmax, (; dims = 1), x), T, Val(2)) : IRON.program_reads(x)::NPUArray{T, 2}
+Base.Experimental.@overlay IRON.IRONMethodTable @inline NNlib.conv(x::NPUArray{<:Any, 4}, w::NPUArray{<:Any, 4}; kwargs...) =
+    IRON.fuse_value(IRON.keyworded(NNlib.conv, values(kwargs), x, w), Float32, Val(4))
+Base.Experimental.@overlay IRON.IRONMethodTable @inline NNlib.conv(
+    x::NPUArray{<:Any, 4}, w::NPUArray{<:Any, 4}, cdims::NNlib.ConvDims; kwargs...,
+) = IRON.fuse_value(IRON.keyworded(NNlib.conv, values(kwargs), x, w, cdims), Float32, Val(4))
+Base.Experimental.@overlay IRON.IRONMethodTable @inline NNlib.maxpool(
+    x::NPUArray{T, 4}, k::NTuple{N, Integer}; kwargs...,
+) where {T, N} = IRON.fuse_value(IRON.keyworded(NNlib.maxpool, values(kwargs), x, k), T, Val(4))
+
 # --- convolutions ------------------------------------------------------------------
 
 # `NNlib.conv` of `NPUArray`s of `BFloat16` on the NPU (see `IRON.Conv`): right away,
