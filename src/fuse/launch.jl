@@ -990,7 +990,6 @@ it threw is not run, whether or not the outer one catches the error, and what
 the outer one had collected before stays queued.
 """
 function fusing(f, args...)
-    compiles_fused() && return compiled_fusing(f, args...)
     outer = pending()
     if outer !== nothing
         # Statements are added at the end of the queue, and a flush takes all
