@@ -884,14 +884,15 @@ operand_bytes(::Type{T}) where {T} =
     is_grouped(T) ? chunk_rows(T, BAND_ROWS) / (2 * BAND_ROWS * chunk_columns(T, BAND_ROWS)) : sizeof(T) / 2
 
 """
-    typed_forms(TA, TB, M, K, N, f, limit, common = nothing) -> Vector{DenseForm}
+    typed_forms(TA, TB, M, K, N, f, limit, common = nothing; out = 4) -> Vector{DenseForm}
 
 The forms of [`dense_forms`](@ref) for weights of `TA` and an `x` of `TB` that
 are not both `BFloat16`: in low precision, of which a tile is whole runs of
 $UNIT_LANES codes, or whole chunks (see [`nt.QuantizedTileArray`](@ref)), or
-`Int8`, of which a tile is whole blocks of 8x8. The parts of the weights do not overlap.
+`Int8`, of which a tile is whole blocks of 8x8. The parts of the weights do not
+overlap. An element of the result takes `out` bytes.
 """
-function typed_forms(::Type{TA}, ::Type{TB}, M::Int, K::Int, N::Int, f, limit::Int, common = nothing) where {TA, TB}
+function typed_forms(::Type{TA}, ::Type{TB}, M::Int, K::Int, N::Int, f, limit::Int, common = nothing; out::Int = 4) where {TA, TB}
     override = DENSE_FORM[]
     override === nothing || return DenseForm[override]
     forms = DenseForm[]
@@ -923,7 +924,7 @@ function typed_forms(::Type{TA}, ::Type{TB}, M::Int, K::Int, N::Int, f, limit::I
         if TA === TB === Int8 && !has_reductions(f) && !draft && whole * tn <= most_x && wanted * tn <= most_sums
             add!(wanted, tn, whole, whole >= K ? :bands : :groups)
         end
-        return sort!(forms; by = form -> dense_time(form, M, K, N, TA, TB), alg = MergeSort)
+        return sort!(forms; by = form -> dense_time(form, M, K, N, TA, TB; out), alg = MergeSort)
     end
     for tm in typed_heights(TA, M, f)
         parts = typed_parts(TA, TB, K, tm)
@@ -939,7 +940,7 @@ function typed_forms(::Type{TA}, ::Type{TB}, M::Int, K::Int, N::Int, f, limit::I
             end
         end
     end
-    return sort!(forms; by = form -> dense_time(form, M, K, N, TA, TB), alg = MergeSort)
+    return sort!(forms; by = form -> dense_time(form, M, K, N, TA, TB; out), alg = MergeSort)
 end
 
 # The columns that a tile of an `x` of `TB` has a multiple of, whether one of
@@ -1085,6 +1086,13 @@ const INT8_ROUND_TIME = 2.0e-6
 const INT8_PRODUCT_TIME = 2.5e-7
 const INT8_BLOCK_BYTE_TIME = 1.0e-10
 
+# The bytes that all columns of the array together move from and to host memory
+# in a second while they are sent both factors of a product of `Int8` and send
+# its results: 1536x1024 by 1024x192 in tiles of 64 rows took nearly as long
+# without the multiplications, and less without either factor, though each has
+# streams of its own.
+const HOST_BYTE_RATE = 4.9e10
+
 # How many times as long the streams and the cores take for a round of a column
 # that has more parts of transfers than a shim tile has buffer descriptors, as
 # the streams then wait for the ones before: 2.6 to 4.3 for products of `Int8`
@@ -1103,7 +1111,7 @@ const PAD_BYTE_RATE = 4.0e10
 const INT8_SUM_ROWS = 32
 
 """
-    dense_time(form, M, K, N, TA, TB; rows) -> Float64
+    dense_time(form, M, K, N, TA, TB; rows, out) -> Float64
 
 An estimate of the seconds that the cores take for the product of `M x K` and
 `K x N` as `form`, for comparing forms: the longer of what a column of the
@@ -1118,10 +1126,11 @@ the weights, which takes it about as long as 8 columns of a part. The weights
 are of `TA` and `x` is of `TB`, which say what an element takes on a stream.
 For `Int8` the estimate is [`int8_time`](@ref). A core whose columns are in
 several groups ([`fused_bands_groups!`](@ref)) takes `GROUP_TIME` for each.
-`rows` is whether the design is
-one over rows, by default as if the stage is the only one of its design.
+`rows` is whether the design is one over rows, by default as if the stage is the
+only one of its design, and `out` the bytes of an element of the result, which
+the estimate for `Int8` counts.
 """
-function dense_time(form::DenseForm, M::Int, K::Int, N::Int, TA = BFloat16, TB = BFloat16; rows::Bool = alone_over_rows(form, M, N))
+function dense_time(form::DenseForm, M::Int, K::Int, N::Int, TA = BFloat16, TB = BFloat16; rows::Bool = alone_over_rows(form, M, N), out::Int = 4)
     shares = launch_shares(dense_grid(form, M, N))
     rounds = maximum(share -> share.rounds, shares)
     bands = form.kind !== :columns
@@ -1135,7 +1144,7 @@ function dense_time(form::DenseForm, M::Int, K::Int, N::Int, TA = BFloat16, TB =
     sent = rounds * covered * (weights * operand_bytes(TA) + x_streams(form, rows) * K * columns * operand_bytes(TB))
     starts = sum(share -> share.rounds, shares) * ROUND_TIME
     computed = rounds * (bands ? form.tm : M) * K * columns
-    TA === Int8 && return int8_time(form, M, K, N, length(shares), rounds, rows)
+    TA === Int8 && return int8_time(form, M, K, N, length(shares), rounds, rows, out)
     if form.kind === :groups && TA === TB === BFloat16
         starts += rounds * cld(N, CORE_ROWS * form.tn) * GROUP_TIME
     end
@@ -1158,7 +1167,7 @@ alone_over_rows(form::DenseForm, M::Int, N::Int) =
 takes_strips(form::DenseForm, K::Int) = form.kind !== :columns || dense_parts(form, K) == 1
 
 """
-    int8_time(form, M, K, N, cols, rounds, over) -> Float64
+    int8_time(form, M, K, N, cols, rounds, over, out) -> Float64
 
 The estimate of [`dense_time`](@ref) for `Int8`, in `rounds` of each of `cols`
 columns of the array and in a design `over` rows or not: the longest of what a
@@ -1173,7 +1182,10 @@ chosen, as one over bands with groups of columns
 ([`fused_bands_groups!`](@ref)). Every column of a tile of the weights takes
 `INT8_RUN_TIME` besides its bytes, as it is a run of bytes of its own in host
 memory, so of two forms that move as much the one of taller tiles is chosen.
-Over bands every round after the first takes `INT8_ROUND_TIME`. A core takes
+Over bands every round after the first takes `INT8_ROUND_TIME`. All columns
+together move the factors, as often as they are sent, and the results of `out`
+bytes an element at `HOST_BYTE_RATE`, so of two forms the one that sends `x` in
+fewer rounds may take less time although each column is sent more. A core takes
 `INT8_PRODUCT_TIME` for every product of tiles, one for each part of the weights
 and tile of rows or group of columns, and `INT8_BLOCK_BYTE_TIME` for each byte
 of the factors of it where they do not arrive in strips of 8 rows (see
@@ -1183,7 +1195,7 @@ them (see `parts_edge`), so a column is sent and a core adds the rows of every
 part. The host takes `PAD_TIME` and `PAD_BYTE_RATE` for each array that it
 copies to one of whole tiles (see [`padded_bytes`](@ref)).
 """
-function int8_time(form::DenseForm, M::Int, K::Int, N::Int, cols::Int, rounds::Int, over::Bool)
+function int8_time(form::DenseForm, M::Int, K::Int, N::Int, cols::Int, rounds::Int, over::Bool, out::Int)
     parts = dense_parts(form, K)
     groups = cld(cld(N, CORE_ROWS), form.tn)
     if form.kind === :columns
@@ -1194,6 +1206,7 @@ function int8_time(form::DenseForm, M::Int, K::Int, N::Int, cols::Int, rounds::I
         transfers = rounds * ((held <= 8 ? 1 : cld(held, 4)) + 2)
         products = rounds * parts * cld(M, form.tm)
         between, runs = 0.0, K * cld(M, form.tm)
+        read = cols * M * K + K * N
     else
         runs = (form.kind === :groups ? groups : 1) * K
         weights = runs * form.tm
@@ -1202,13 +1215,16 @@ function int8_time(form::DenseForm, M::Int, K::Int, N::Int, cols::Int, rounds::I
         transfers = 3
         products = rounds * parts * groups
         between = (rounds - 1) * INT8_ROUND_TIME
+        # `x` is sent in every round, to the rows of the array or to each column.
+        read = (form.kind === :groups ? groups : 1) * M * K + (over ? rounds : cld(M, form.tm)) * K * CORE_ROWS * columns
     end
     covered = (parts == 1 ? K : parts * form.Kp) / K
     sent = rounds * covered * max(weights / WEIGHT_BYTE_RATE + runs * INT8_RUN_TIME, x_streams(form, over) * K * columns / X_BYTE_RATE)
     slower = INT8_SUM_ROWS / min(form.tm, INT8_SUM_ROWS)
     computed = rounds * rows * K * columns * covered * slower
     blocked = takes_strips(form, K) ? 0 : form.tm * form.Kp + form.Kp * form.tn
-    moved = max(sent, computed / INT8_RATE + products * (INT8_PRODUCT_TIME + blocked * INT8_BLOCK_BYTE_TIME))
+    shared = (covered * read + out * M * N) / HOST_BYTE_RATE
+    moved = max(sent, shared, computed / INT8_RATE + products * (INT8_PRODUCT_TIME + blocked * INT8_BLOCK_BYTE_TIME))
     # The groups of the weights and of the result, `x`, and the header.
     form.kind === :groups && 2 * groups + 2 > SHIM_DESCRIPTORS && (moved *= INT8_STALL)
     padded = padded_bytes(form, M, K, N)
@@ -1333,7 +1349,7 @@ function fused_stages(ir::RegionIR.IR, stage::RegionIR.Op, limit::Int = typemax(
     # A transfer of the host moves whole 32-bit words, columns of `x` of an even
     # number of elements: an odd number of them is padded.
     plain && (K += isodd(K))
-    forms = plain ? dense_forms(M, K, N, f, limit, common; alone) : typed_forms(TA, TB, M, K, N, f, limit, common)
+    forms = plain ? dense_forms(M, K, N, f, limit, common; alone) : typed_forms(TA, TB, M, K, N, f, limit, common; out = sizeof(info.out))
     # The results of a shared design's kernels are whole objects of their
     # stream (see `out_object_bytes`): a tile of results of `Float32` has no
     # more bytes than one of the `BFloat16` results of the tallest bands.
@@ -1350,7 +1366,7 @@ function fused_stages(ir::RegionIR.IR, stage::RegionIR.Op, limit::Int = typemax(
             passed = prod(only(q for q in pass.kernel.argtypes.parameters if q <: Constant).parameters[2]) * sizeof(Float32)
             object = max(stored, passed)
             padding = cld(M, form.tm) * cld(N, form.tn) * (object - stored) + prod(pass.grid) * (object - passed)
-            return dense_time(form, M, K, N, TA, TB) + padding / (STREAM_RATE * sizeof(BFloat16))
+            return dense_time(form, M, K, N, TA, TB; out = sizeof(info.out)) + padding / (STREAM_RATE * sizeof(BFloat16))
         end
         sort!(choices; by = padded_time, alg = MergeSort)
     end
@@ -1376,7 +1392,7 @@ function fused_stages(ir::RegionIR.IR, stage::RegionIR.Op, limit::Int = typemax(
         roles = Any[:dest, weight_roles..., column_roles..., map(RegionIR.Literal, counts)...]
         product = FusedStage(
             kernel, dense_grid(form, M, N), append!(roles, eachindex(values.arguments)), sizes;
-            seconds = map(rows -> dense_time(form, M, K, N, TA, TB; rows), (false, true)),
+            seconds = map(rows -> dense_time(form, M, K, N, TA, TB; rows, out = sizeof(info.out)), (false, true)),
         )
         pass === nothing && return FusedStage[product]
         # The first whose rounds take no more transfers than the interface has
