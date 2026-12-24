@@ -348,3 +348,12 @@ end
     @test length(allocates.stages) == 2 && occursin("IRON.new_array", allocates.lowered)
     @test occursin("into = true", allocates.stages[1])
 end
+
+@testset "lists of launches are forgotten with the plans" begin
+    r = Recorder()
+    world = Base.get_world_counter()
+    entry = IRON.Entry(world, IRON.FORGOTTEN[], Any[], Int[], nothing)
+    @test IRON.is_entry_of(entry, r, world)
+    IRON.empty_plans!()
+    @test !IRON.is_entry_of(entry, r, world)
+end

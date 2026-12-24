@@ -248,8 +248,14 @@ function EntryLaunch(l::ReadyLaunch, r::Recorder)
     )
 end
 
+# How often the plans of the session were forgotten (see `empty_plans!`): the
+# lists of launches made before are then made again.
+const FORGOTTEN = Threads.Atomic{Int}(0)
+forget_lists!() = (Threads.atomic_add!(FORGOTTEN, 1); nothing)
+
 struct Entry
     world::UInt
+    forgotten::Int
     kinds::Vector{Any}
     ints::Vector{Int}
     # `nothing` if the stages do not run on this path: the queue runs them.
@@ -267,7 +273,7 @@ FusedProgram() = FusedProgram(ReentrantLock(), Entry[], Dict{UInt, Vector{Entry}
 @generated program_slot(::Type{F}) where {F} = FusedProgram()
 
 function is_entry_of(e::Entry, r::Recorder, world::UInt)
-    (e.world == world && length(e.ints) == r.n && length(e.kinds) == length(r.kinds)) || return false
+    (e.world == world && e.forgotten == FORGOTTEN[] && length(e.ints) == r.n && length(e.kinds) == length(r.kinds)) || return false
     @inbounds for i in eachindex(e.kinds)
         e.kinds[i] === r.kinds[i] || return false
     end
@@ -335,8 +341,9 @@ function flush_recorded!(r::Recorder)
             found = segment <= length(program.last) ? program.last[segment] : nothing
             if found === nothing || !is_entry_of(found, r, world)
                 known = get!(() -> Entry[], program.entries, list_hash(r))
-                # A method defined since makes the launches again.
-                filter!(e -> e.world == world, known)
+                # A method defined since makes the launches again, and so do
+                # plans that were forgotten.
+                filter!(e -> e.world == world && e.forgotten == FORGOTTEN[], known)
                 index = findfirst(e -> is_entry_of(e, r, world), known)
                 found = index === nothing ? nothing : known[index]
                 if found === nothing
@@ -410,9 +417,11 @@ run_queued!(r::Recorder) = run_unplanned!(recorded_stages(r))
 
 # The launches of the list that `r` holds.
 function make_entry(r::Recorder, world::UInt)
+    # Read first: plans that are forgotten while these are made make them old.
+    forgotten = FORGOTTEN[]
     launches = ready_launches(recorded_stages(r))
     launches === nothing && (Threads.atomic_add!(FALLBACKS, 1))
-    return Entry(world, copy(r.kinds), r.ints[1:r.n], launches === nothing ? nothing : EntryLaunch[EntryLaunch(l, r) for l in launches])
+    return Entry(world, forgotten, copy(r.kinds), r.ints[1:r.n], launches === nothing ? nothing : EntryLaunch[EntryLaunch(l, r) for l in launches])
 end
 
 # How many lists had no launches of tile kernels and ran as their planners run them otherwise.
