@@ -63,10 +63,11 @@ which `using NNlib` loads.
 module IRON
 
 using MLIR: IR, API
-using MLIR.Dialects: arith, scf, memref, vector
+using MLIR.Dialects: arith, math, scf, memref, vector
 import RegionIR
 using RegionIR: @k_str
 using Adapt: Adapt, adapt
+using BFloat16s: BFloat16
 using CompilerCaching: ObjCache
 using GPUArraysCore: GPUArraysCore, AbstractGPUArray, @allowscalar
 using LinearAlgebra: LinearAlgebra, mul!
@@ -82,6 +83,7 @@ include("device/intrinsics.jl")
 include("device/tile.jl")
 include("device/fifo.jl")
 include("device/vec.jl")
+include("device/elementwise.jl")
 include("device/microfloat.jl")
 include("device/packed.jl")
 include("device/mx.jl")
@@ -114,7 +116,7 @@ include("nn/plan.jl")
 
 export Tile, Vec, Mat
 export vload, vstore!, vbroadcast, vconvert, vmatmul, vtranspose, vwindow
-export vlt, veq, vselect, vreinterpret, vsrs
+export vlt, vle, veq, vne, vselect, vreinterpret, vsrs
 export Packed, PackedArray, pack, unpack, packed_size, vunpack
 export MX, MXArray, mx_size
 export AIEDevice, npu1, npu2
@@ -126,5 +128,7 @@ export NPUArray, @allowscalar
 export @fuse, MatMul, mul!, Fused, matmul_program, matmul_transposed_program
 export shift_round_saturate
 export QuantizedMatrix
+
+public inverse_sqrt, logistic
 
 end # module

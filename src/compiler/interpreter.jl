@@ -30,6 +30,7 @@ needed because `NativeInterpreter` fixes its method table.
 struct IRONInterpreter <: CC.AbstractInterpreter
     world::UInt
     method_table::CC.CachedMethodTable{CC.OverlayMethodTable}
+    # Julia 1.14 has a type for it.
     inf_cache::@static isdefined(CC, :InferenceCache) ? CC.InferenceCache :
         Vector{CC.InferenceResult}
     inf_params::CC.InferenceParams
@@ -43,13 +44,22 @@ function IRONInterpreter(; world::UInt = Base.get_world_counter())
     else
         Vector{CC.InferenceResult}()
     end
-    # A kernel is one function on the device: a call that returns a value has to be
-    # inlined to be compiled at all, so helpers are inlined well beyond the size at
-    # which Julia would call them.
     return IRONInterpreter(
-        world, table, inf_cache, CC.InferenceParams(),
-        CC.OptimizationParams(; inline_cost_threshold = 10_000),
+        world, table, inf_cache, CC.InferenceParams(), CC.OptimizationParams(),
     )
+end
+
+# A kernel is one function on the device: a call that returns a value has to be
+# inlined to be compiled at all. So every function is inlined whatever its size,
+# unless it is declared `@noinline`, as the intrinsics are, and the code of each
+# is kept for that. No function that runs on a core needs an `@inline`.
+CC.may_discard_trees(::IRONInterpreter) = false
+function CC.src_inlining_policy(
+        ::IRONInterpreter, @nospecialize(src), @nospecialize(info::CC.CallInfo), stmt_flag::UInt32,
+    )
+    src isa CC.OptimizationState && (src = src.src)
+    src isa CC.MaybeCompressed && return CC.is_stmt_inline(stmt_flag) || !CC.is_declared_noinline(src)
+    return src isa CC.IRCode
 end
 
 CC.InferenceParams(interp::IRONInterpreter) = interp.inf_params
@@ -58,11 +68,7 @@ CC.get_inference_cache(interp::IRONInterpreter) = interp.inf_cache
 CC.method_table(interp::IRONInterpreter) = interp.method_table
 CC.cache_owner(::IRONInterpreter) = IRONCacheToken()
 
-@static if isdefined(CC, :get_inference_world)
-    CC.get_inference_world(interp::IRONInterpreter) = interp.world
-else
-    CC.get_world_counter(interp::IRONInterpreter) = interp.world
-end
+CC.get_inference_world(interp::IRONInterpreter) = interp.world
 
 # Keeps inference results for kernels out of the native cache, which holds results
 # inferred without the overlay.
@@ -87,3 +93,26 @@ Base.Experimental.@overlay IRONMethodTable function Base.steprange_last(
     remain = Core.Intrinsics.urem_int(absdiff, absstep)
     return stop > start ? stop - remain : stop + remain
 end
+
+# Base shifts an integer by a count of another type than `Int` and the unsigned
+# integers in a way that keeps a branch for a count beyond `Int`, which converts -1
+# to the type of an unsigned integer and so throws, though no `Int8`, `Int16` or
+# `Int32` count takes it. A loop or a kernel with a call that may throw does not compile.
+Base.Experimental.@overlay IRONMethodTable Base.:<<(x::Base.BitUnsigned, c::Union{Int8, Int16, Int32}) = x << (c % Int)
+Base.Experimental.@overlay IRONMethodTable Base.:>>(x::Base.BitUnsigned, c::Union{Int8, Int16, Int32}) = x >> (c % Int)
+
+# Base's `cmp` of floats branches on NaNs; this form has no branches.
+Base.Experimental.@overlay IRONMethodTable Base.cmp(x::T, y::T) where {T <: Base.IEEEFloat} =
+    2 * isless(y, x) + isequal(x, y) - 1
+
+# Base's `isequal` is the intrinsic `fpiseq`, which has no operation in MLIR.
+Base.Experimental.@overlay IRONMethodTable Base.isequal(x::T, y::T) where {T <: Base.IEEEFloat} =
+    (isnan(x) & isnan(y)) | (Base._fpint(x) == Base._fpint(y))
+
+# Base's `isinf` compares the bits of `abs(x)` with those of an infinity, and so do
+# the `isinf` and `isfinite` of BFloat16s; LLVM makes that one `llvm.is.fpclass`,
+# and Peano cannot compile that; nor can it read the constant of an infinity that
+# `aiecc` writes for it. A subtraction and a comparison of floats are calls of
+# compiler-rt on a core.
+Base.Experimental.@overlay IRONMethodTable Base.isinf(x::Union{Base.IEEEFloat, BFloat16}) = !isnan(x) & isnan(x - x)
+Base.Experimental.@overlay IRONMethodTable Base.isfinite(x::Union{Base.IEEEFloat, BFloat16}) = !isnan(x - x)

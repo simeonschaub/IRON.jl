@@ -56,6 +56,7 @@ const ARITH_OPS = Dict{Any, Tuple{Any, Union{Nothing, Int}}}(
     Base.sub_int => (arith.subi, nothing),
     Base.mul_int => (arith.muli, nothing),
     Base.sdiv_int => (arith.divsi, nothing),
+    Base.checked_sdiv_int => (arith.divsi, nothing),
     Base.srem_int => (arith.remsi, nothing),
     Base.checked_srem_int => (arith.remsi, nothing),
     Base.udiv_int => (arith.divui, nothing),
@@ -73,6 +74,10 @@ const ARITH_OPS = Dict{Any, Tuple{Any, Union{Nothing, Int}}}(
     Base.sle_int => (arith.cmpi, 3),
     Base.ult_int => (arith.cmpi, 6),
     Base.ule_int => (arith.cmpi, 7),
+    Base.lt_float => (arith.cmpf, 4),
+    Base.le_float => (arith.cmpf, 5),
+    Base.eq_float => (arith.cmpf, 1),
+    Base.ne_float => (arith.cmpf, 13),
     Base.eq_int => (arith.cmpi, 0),
     Base.ne_int => (arith.cmpi, 1),
     Base.:(===) => (arith.cmpi, 0),
@@ -102,7 +107,8 @@ const CONVERT_OPS = Dict{Any, Any}(
 
 State for lowering a kernel. `values` maps RegionIR arguments and results to MLIR
 values. `constants` caches literals by type and value. `indices` caches zero-based
-subscripts.
+subscripts. `fifos` names the FIFOs of the worker's endpoints, which a
+[`FifoHandle`](@ref) gives the position of.
 """
 struct KernelContext
     ctx::IR.Context
@@ -110,16 +116,18 @@ struct KernelContext
     values::Dict{RegionIR.Value, IR.Value}
     constants::Dict{Tuple{DataType, Any}, IR.Value}
     indices::Dict{Any, IR.Value}
+    fifos::Vector{String}
 end
 
-KernelContext(ctx::IR.Context, ir::RegionIR.IR) = KernelContext(
-    ctx, ir, Dict{RegionIR.Value, IR.Value}(), Dict{Tuple{DataType, Any}, IR.Value}(), Dict{Any, IR.Value}()
+KernelContext(ctx::IR.Context, ir::RegionIR.IR, fifos::Vector{String} = String[]) = KernelContext(
+    ctx, ir, Dict{RegionIR.Value, IR.Value}(), Dict{Tuple{DataType, Any}, IR.Value}(), Dict{Any, IR.Value}(),
+    fifos,
 )
 
 # Nested regions inherit the enclosing block's definitions. Keep local
 # definitions out of sibling regions.
 Base.copy(kc::KernelContext) = KernelContext(
-    kc.ctx, kc.ir, copy(kc.values), copy(kc.constants), copy(kc.indices)
+    kc.ctx, kc.ir, copy(kc.values), copy(kc.constants), copy(kc.indices), kc.fifos
 )
 
 """
@@ -161,7 +169,8 @@ function lookup!(kc::KernelContext, block::IR.Block, v)
     v isa Union{Integer, AbstractFloat, Bool} ||
         throw(KernelError("cannot materialize $(repr(v))::$(typeof(v)) as an MLIR value"))
     key = (typeof(v), v)
-    haskey(kc.constants, key) && return kc.constants[key]
+    known = get(kc.constants, key, nothing)
+    known === nothing || return known
     op = arith.constant(; value = float_or_int_attr(kc.ctx, v), location = loc(kc.ctx))
     push!(block, op)
     result = IR.result(op, 1)
@@ -182,11 +191,6 @@ function read_slots!(kc::KernelContext, block::IR.Block, os, slots)
     ]
 end
 
-# Whether `type` is one of the float types of MLIR that a kernel has. The MLIR of
-# Julia 1.12 has no `mlirTypeIsAFloat`.
-is_float_type(type::IR.Type) =
-    any(is -> is(type), (IR.isbf16, IR.isf16, IR.isf32, IR.isf64, IR.isf8e4m3fn, IR.isf8e5m2))
-
 # The zero of an MLIR type: of a number, or of each lane of a vector.
 function emit_zero!(kc::KernelContext, block::IR.Block, type::IR.Type)
     value = zero_attr(kc.ctx, type)
@@ -194,7 +198,7 @@ function emit_zero!(kc::KernelContext, block::IR.Block, type::IR.Type)
     return push_result!(block, arith.constant(; value, location = loc(kc.ctx)))
 end
 function zero_attr(ctx::IR.Context, type::IR.Type)
-    is_float_type(type) && return IR.Attribute(API.mlirFloatAttrDoubleGet(ctx, type, 0.0))
+    API.mlirTypeIsAFloat(type) && return IR.Attribute(API.mlirFloatAttrDoubleGet(ctx, type, 0.0))
     (API.mlirTypeIsAInteger(type) || API.mlirTypeIsAIndex(type)) &&
         return IR.Attribute(API.mlirIntegerAttrGet(type, 0))
     API.mlirTypeIsAVector(type) || return nothing
@@ -272,9 +276,11 @@ end
 #
 # This applies to the cores of a design, so only while `generate_mlir` compiles
 # them (`EXTERNAL_FUNCTIONS` is set). A kernel compiled on its own, for the host,
-# keeps `arith`, which the host computes correctly.
+# keeps `arith`. The host computes that correctly but for the conversion of an
+# integer of more than 24 bits to `BFloat16`, which LLVM makes one through `Float32`,
+# rounded twice.
 
-const NARROW_FLOATS = (Float16, Core.BFloat16)
+const NARROW_FLOATS = (Float16, BFloat16)
 const FLOAT_ARITH = (Base.add_float, Base.sub_float, Base.mul_float, Base.div_float)
 const FLOAT_CONVERSIONS = (Base.fpext, Base.fptrunc, Base.sitofp, Base.uitofp, Base.fptosi, Base.fptoui)
 
@@ -315,36 +321,77 @@ end
 # `FLOAT_CONVERSIONS`), on a value of type `S` and with a result of type `T`, is
 # one that a core computes differently, through `emit_core_float!`.
 function is_core_float(@nospecialize(fn), @nospecialize(S), @nospecialize(T))
-    fn in FLOAT_ARITH && return T in NARROW_FLOATS || (T === Float32 && fn in (Base.add_float, Base.sub_float))
+    fn in FLOAT_ARITH && return T in NARROW_FLOATS || (T === Float32 && fn !== Base.mul_float)
     fn === Base.fpext && return S === Float16
     fn === Base.fptrunc && return T in NARROW_FLOATS
     return S in NARROW_FLOATS || T in NARROW_FLOATS
 end
 
 function emit_core_float!(kc::KernelContext, block::IR.Block, T, fn, ops)
-    f32 = mlir_type(kc.ctx, Float32)
-    if fn in FLOAT_ARITH
-        x, y = (convert_core_float!(kc, block, lookup!(kc, block, o), T, Float32) for o in ops)
-        routine = fn === Base.add_float ? "__addsf3" : fn === Base.sub_float ? "__subsf3" : nothing
-        z = if routine === nothing
-            push_result!(block, ARITH_OPS[fn][1](x, y; result = f32, location = loc(kc.ctx)))
-        else
-            external_call!(kc, block, routine, IR.Value[x, y], f32)
-        end
-        return convert_core_float!(kc, block, z, Float32, T)
-    end
+    fn in FLOAT_ARITH &&
+        return core_arithmetic!(kc, block, T, fn, lookup!(kc, block, ops[1]), lookup!(kc, block, ops[2]))
     # A conversion: `f(T, x)`.
     S = value_type(kc, ops[2])
     x = lookup!(kc, block, ops[2])
     (fn === Base.fpext || fn === Base.fptrunc) && return convert_core_float!(kc, block, x, S, T)
     if fn === Base.fptosi || fn === Base.fptoui
         x = convert_core_float!(kc, block, x, S, Float32)
-        return push_result!(block, CONVERT_OPS[fn](x; out = mlir_type(kc.ctx, T), location = loc(kc.ctx)))
+        return convert_number!(kc, block, fn, x, T)
     end
-    return error(
-        "IRON: cannot convert $S to $T on a core: the core compiler's conversion does \
-        not round correctly, and its runtime has no routine that does"
+    # An integer. One of more bits than a `Float32` has is first rounded to odd, so
+    # that the conversion to `T` is the only one that rounds to the nearest.
+    bitwidth(S) > 24 && (x = round_to_odd!(kc, block, x, S))
+    return convert_core_float!(kc, block, convert_number!(kc, block, fn, x, Float32), Float32, T)
+end
+
+# The integer `x`, of the type `S`, or where it has more than 24 bits one of its
+# neighbors of at most 24: with the low bits cleared, and the lowest that is left
+# set if any of them was. It has at least 13 bits, two more than a `Float16`, so it
+# is on the same side as `x` of every number that a narrow float rounds at.
+function round_to_odd!(kc::KernelContext, block::IR.Block, x::IR.Value, S)
+    IR.type(x) == IR.IndexType(; context = kc.ctx) &&
+        (x = push_result!(block, arith.index_cast(x; out = IR.Type(Int64; context = kc.ctx), location = loc(kc.ctx))))
+    type = IR.type(x)
+    constant(v) =
+        push_result!(block, arith.constant(; value = IR.Attribute(API.mlirIntegerAttrGet(type, v % Int64)), location = loc(kc.ctx)))
+    op(f, a, b) = push_result!(block, f(a, b; result = type, location = loc(kc.ctx)))
+    # Predicates of `arith.cmpi`: 1 is "not equal", 9 "at least", unsigned.
+    compare(predicate, a, b) = push_result!(
+        block, arith.cmpi(
+            a, b; result = IR.Type(Bool; context = kc.ctx),
+            predicate = IR.Attribute(predicate, IR.Type(Int64; context = kc.ctx)), location = loc(kc.ctx),
+        )
     )
+    choose(c, a, b) = push_result!(block, arith.select(c, a, b; result = type, location = loc(kc.ctx)))
+    odd = x
+    # Integers of `limit` bits or more, as many as the next limit, lose `low` bits.
+    for (limit, low) in ((24, 8), (32, 20), (44, 32), (56, 40))
+        limit < bitwidth(S) || break
+        rest = op(arith.andi, x, constant((one(S) << low) - one(S)))
+        kept = op(arith.xori, x, rest)
+        rounded = op(arith.ori, kept, choose(compare(1, rest, constant(0)), constant(one(S) << low), constant(0)))
+        # Of a signed integer, both signs: from `-2^limit` to `2^limit - 1`.
+        wide = S <: Signed ?
+            compare(9, op(arith.addi, x, constant(one(S) << limit)), constant(one(S) << (limit + 1))) :
+            compare(9, x, constant(one(S) << limit))
+        odd = choose(wide, rounded, odd)
+    end
+    return odd
+end
+
+# `x` and `y`, of the float type `T`, combined by the operation `fn` of
+# `FLOAT_ARITH` on a core: in `Float32`, rounded once to a narrower `T`.
+function core_arithmetic!(kc::KernelContext, block::IR.Block, T, fn, x::IR.Value, y::IR.Value)
+    f32 = mlir_type(kc.ctx, Float32)
+    x, y = (convert_core_float!(kc, block, v, T, Float32) for v in (x, y))
+    routine = fn === Base.add_float ? "__addsf3" : fn === Base.sub_float ? "__subsf3" :
+        fn === Base.div_float ? "__divsf3" : nothing
+    z = if routine === nothing
+        push_result!(block, ARITH_OPS[fn][1](x, y; result = f32, location = loc(kc.ctx)))
+    else
+        external_call!(kc, block, routine, IR.Value[x, y], f32)
+    end
+    return convert_core_float!(kc, block, z, Float32, T)
 end
 
 # Convert the float `x` from type `S` to type `T` on a core, rounding correctly.
@@ -353,7 +400,7 @@ function convert_core_float!(kc::KernelContext, block::IR.Block, x::IR.Value, @n
     f32 = mlir_type(kc.ctx, Float32)
     if S === Float16
         x, S = external_call!(kc, block, "__extendhfsf2", IR.Value[x], f32), Float32
-    elseif S === Core.BFloat16
+    elseif S === BFloat16
         # Exact: a bf16 is the upper half of the f32 of the same value.
         x, S = push_result!(block, arith.extf(x; out = f32, location = loc(kc.ctx))), Float32
     end
@@ -365,6 +412,29 @@ function convert_core_float!(kc::KernelContext, block::IR.Block, x::IR.Value, @n
     end
     builder = bitwidth(T) > bitwidth(S) ? arith.extf : arith.truncf
     return push_result!(block, builder(x; out, location = loc(kc.ctx)))
+end
+
+# `x` converted to the type `T` by the operation of `CONVERT_OPS` for `fn`. Julia's
+# `Int` is an `index`, which is not a fixed-width integer: another integer is
+# cast to and from it, and a float converts to and from the 64-bit integer that
+# it is.
+function convert_number!(kc::KernelContext, block::IR.Block, fn, x::IR.Value, T)
+    out, index = mlir_type(kc.ctx, T), IR.IndexType(; context = kc.ctx)
+    wide = IR.Type(Int64; context = kc.ctx)
+    cast(builder, v, type) = push_result!(block, builder(v; out = type, location = loc(kc.ctx)))
+    builder = CONVERT_OPS[fn]
+    if fn in (Base.sext_int, Base.zext_int, Base.trunc_int)
+        (out == index || IR.type(x) == index) || return cast(builder, x, out)
+        return cast(fn === Base.zext_int ? arith.index_castui : arith.index_cast, x, out)
+    end
+    # Peano's compiler-rt has no routine for this one.
+    EXTERNAL_FUNCTIONS[] !== nothing && fn in (Base.fptosi, Base.fptoui) && bitwidth(T) == 64 && error(
+        "IRON: a core cannot convert a float to a $T, which has 64 bits: convert it to an \
+        integer of 32 bits first, as `unsafe_trunc(Int32, x)` does"
+    )
+    IR.type(x) == index && (x = cast(arith.index_cast, x, wide))
+    out == index && return cast(arith.index_cast, cast(builder, x, wide), out)
+    return cast(builder, x, out)
 end
 
 function emit_call!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
@@ -427,8 +497,10 @@ function emit_call!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
                 source = cast(source, index)
             end
         end
+        # A `Bool` is one bit in MLIR and a byte in Julia.
+        builder = value_type(kc, ops[2]) === Bool ? arith.extui : T === Bool ? arith.trunci : arith.bitcast
         kc.values[ssa] = IR.type(source) == out ? source :
-            push_result!(block, arith.bitcast(source; out, location = loc(kc.ctx)))
+            push_result!(block, builder(source; out, location = loc(kc.ctx)))
         return nothing
     end
 
@@ -448,21 +520,10 @@ function emit_call!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
         end
     end
 
-    builder = get(CONVERT_OPS, fn, nothing)
-    if builder !== nothing
+    if haskey(CONVERT_OPS, fn)
         # Julia's conversion intrinsics are `f(T, x)`: the type comes first, so the
         # value is the second operand and the target is the inferred result type.
-        source = lookup!(kc, block, ops[2])
-        out = mlir_type(kc.ctx, T)
-        # `index` is not a fixed-width integer, so a conversion to or from Julia's
-        # `Int` is an index cast rather than an extension or truncation.
-        index = IR.IndexType(; context = kc.ctx)
-        if (out == index || IR.type(source) == index) &&
-                fn in (Base.sext_int, Base.zext_int, Base.trunc_int)
-            builder = fn === Base.zext_int ? arith.index_castui : arith.index_cast
-        end
-        mop = builder(source; out, location = loc(kc.ctx))
-        kc.values[ssa] = push_result!(block, mop)
+        kc.values[ssa] = convert_number!(kc, block, fn, lookup!(kc, block, ops[2]), T)
         return nothing
     end
 
@@ -484,11 +545,22 @@ function emit_call!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
         return nothing
     end
 
+    extra = emit_scalar!(kc, block, T, fn, ops)
+    if extra !== nothing
+        kc.values[ssa] = extra
+        return nothing
+    end
+
     entry = get(ARITH_OPS, fn, nothing)
     entry === nothing && return emit_nested_call!(kc, block, ssa, fn, ops)
     builder, predicate = entry
 
     args = IR.Value[lookup!(kc, block, o) for o in ops]
+    # `===` of floats compares their bits, as integers of their width.
+    if fn === Core.:(===) && all(x -> API.mlirTypeIsAFloat(IR.type(x)), args)
+        bits = IR.Type(API.mlirIntegerTypeGet(kc.ctx, bitwidth(value_type(kc, ops[1]))))
+        args = IR.Value[push_result!(block, arith.bitcast(x; out = bits, location = loc(kc.ctx))) for x in args]
+    end
     result = mlir_type(kc.ctx, T)
     mop = if predicate === nothing
         builder(args...; result, location = loc(kc.ctx))
@@ -501,6 +573,187 @@ function emit_call!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
     end
     kc.values[ssa] = push_result!(block, mop)
     return nothing
+end
+
+const FLOAT_COMPARISONS = (Base.lt_float, Base.le_float, Base.eq_float, Base.ne_float)
+
+# Julia's shifts of an integer, the MLIR operation of each, and whether a shift by
+# the width of the integer or more leaves the sign, as `>>` of a signed one does,
+# and not zero.
+const SHIFTS = Dict{Any, Tuple{Any, Bool}}(
+    Base.shl_int => (arith.shli, false),
+    Base.lshr_int => (arith.shrui, false),
+    Base.ashr_int => (arith.shrsi, true),
+)
+
+# The MLIR value of a scalar operation that is none of `ARITH_OPS` but made of
+# them: a negation, a magnitude, a change of sign, or a shift. `nothing` for any
+# other function.
+function emit_scalar!(kc::KernelContext, block::IR.Block, T, fn, ops)
+    type = () -> mlir_type(kc.ctx, T)
+    op(builder, x, y) = push_result!(block, builder(x, y; result = IR.type(x), location = loc(kc.ctx)))
+    if fn === Base.neg_int
+        return op(arith.subi, lookup!(kc, block, zero(T)), lookup!(kc, block, ops[1]))
+    elseif fn === Base.flipsign_int
+        # `x` negated where `y` is negative: with `s` all ones there, `(x ⊻ s) - s`.
+        x, y = lookup!(kc, block, ops[1]), lookup!(kc, block, ops[2])
+        S = value_type(kc, ops[2])
+        bitwidth(S) == bitwidth(T) || throw(KernelError("cannot compile `flipsign` of a $T by the sign of a $S"))
+        sign = op(arith.shrsi, y, lookup!(kc, block, S(bitwidth(S) - 1)))
+        return op(arith.subi, op(arith.xori, x, sign), sign)
+    elseif haskey(SHIFTS, fn)
+        return emit_shift!(kc, block, T, SHIFTS[fn]..., ops)
+    elseif haskey(BIT_COUNTS, fn)
+        # Of an `Int`, an `index`, the bits are those of the 64-bit integer it is.
+        x = lookup!(kc, block, ops[1])
+        index, wide = IR.IndexType(; context = kc.ctx), IR.Type(Int64; context = kc.ctx)
+        IR.type(x) == index || return push_result!(block, BIT_COUNTS[fn](x; result = type(), location = loc(kc.ctx)))
+        x = push_result!(block, arith.index_cast(x; out = wide, location = loc(kc.ctx)))
+        n = push_result!(block, BIT_COUNTS[fn](x; result = wide, location = loc(kc.ctx)))
+        return push_result!(block, arith.index_cast(n; out = index, location = loc(kc.ctx)))
+    elseif fn in FLOAT_COMPARISONS && EXTERNAL_FUNCTIONS[] !== nothing && value_type(kc, ops[1]) in ROUTINE_COMPARED
+        return core_comparison!(kc, block, fn, value_type(kc, ops[1]), lookup!(kc, block, ops[1]), lookup!(kc, block, ops[2]))
+    elseif fn === Base.max_float || fn === Base.min_float
+        return emit_float_order!(kc, block, T, fn === Base.max_float, ops)
+    elseif fn === Base.muladd_float
+        # A product and a sum, each rounded, as a kernel that says `x * y + z` has.
+        x, y, z = (lookup!(kc, block, o) for o in ops)
+        if EXTERNAL_FUNCTIONS[] !== nothing && (T === Float32 || T in NARROW_FLOATS)
+            return core_arithmetic!(kc, block, T, Base.add_float, core_arithmetic!(kc, block, T, Base.mul_float, x, y), z)
+        end
+        return op(arith.addf, op(arith.mulf, x, y), z)
+    elseif fn === Base.copysign_float
+        # A selection between the two signs of `x`, by the sign bit of `y`: the core
+        # compiler has no code for the two bits put together.
+        I = signed_bits(T)
+        integer(o) = push_result!(block, arith.bitcast(lookup!(kc, block, o); out = mlir_type(kc.ctx, I), location = loc(kc.ctx)))
+        x, y = integer(ops[1]), integer(ops[2])
+        negative = push_result!(
+            block,
+            arith.cmpi(
+                y, lookup!(kc, block, zero(I)); result = mlir_type(kc.ctx, Bool),
+                predicate = IR.Attribute(2, IR.Type(Int64; context = kc.ctx)), location = loc(kc.ctx),
+            ),
+        )
+        signed = push_result!(
+            block,
+            arith.select(
+                negative, op(arith.ori, x, lookup!(kc, block, typemin(I))), op(arith.andi, x, lookup!(kc, block, typemax(I)));
+                result = IR.type(x), location = loc(kc.ctx),
+            ),
+        )
+        return push_result!(block, arith.bitcast(signed; out = type(), location = loc(kc.ctx)))
+    elseif fn === Base.neg_float || fn === Base.abs_float
+        # The sign of a float is its highest bit. The core compiler has no code for
+        # a negation as such.
+        I = signed_bits(T)
+        bits = push_result!(block, arith.bitcast(lookup!(kc, block, ops[1]); out = mlir_type(kc.ctx, I), location = loc(kc.ctx)))
+        changed = fn === Base.neg_float ? op(arith.xori, bits, lookup!(kc, block, typemin(I))) :
+            op(arith.andi, bits, lookup!(kc, block, typemax(I)))
+        return push_result!(block, arith.bitcast(changed; out = type(), location = loc(kc.ctx)))
+    end
+    return nothing
+end
+
+const BIT_COUNTS = Dict{Any, Any}(
+    Base.ctpop_int => math.ctpop, Base.ctlz_int => math.ctlz, Base.cttz_int => math.cttz,
+)
+
+# compiler-rt's comparison of two `Float32` for each of Julia's, and the
+# predicate of `arith.cmpi` that its result has with zero where the comparison
+# holds: 0 eq, 1 ne, 2 slt, 3 sle. Each gives a result for which it does not hold
+# when an operand is a NaN.
+const COMPARISON_ROUTINES = Dict{Any, Tuple{String, Int}}(
+    Base.lt_float => ("__ltsf2", 2), Base.le_float => ("__lesf2", 3),
+    Base.eq_float => ("__eqsf2", 0), Base.ne_float => ("__nesf2", 1),
+)
+
+# The floats that a core compares with those routines.
+const ROUTINE_COMPARED = (Float32, NARROW_FLOATS...)
+
+# A comparison of floats on a core, as compiler-rt's routine for `Float32`, which
+# the narrow floats are widened to, exactly. It is called here and not left to the
+# core compiler, which narrows an `arith.cmpf` of widened operands to a comparison
+# of the narrow type again, and that one takes negative zero as less than zero.
+function core_comparison!(kc::KernelContext, block::IR.Block, fn, S, x::IR.Value, y::IR.Value)
+    x, y = (convert_core_float!(kc, block, v, S, Float32) for v in (x, y))
+    routine, predicate = COMPARISON_ROUTINES[fn]
+    order = external_call!(kc, block, routine, IR.Value[x, y], mlir_type(kc.ctx, Int32))
+    return push_result!(
+        block,
+        arith.cmpi(
+            order, lookup!(kc, block, Int32(0)); result = mlir_type(kc.ctx, Bool),
+            predicate = IR.Attribute(predicate, IR.Type(Int64; context = kc.ctx)), location = loc(kc.ctx),
+        ),
+    )
+end
+
+# `max` or `min` of two floats as IEEE 754 defines them, which is what Julia's
+# are: a NaN if either is one, and negative zero below zero. The core compiler
+# has neither, so they are made of comparisons, each a call of compiler-rt.
+function emit_float_order!(kc::KernelContext, block::IR.Block, T, largest::Bool, ops)
+    x, y = lookup!(kc, block, ops[1]), lookup!(kc, block, ops[2])
+    I = signed_bits(T)
+    bool, bits = mlir_type(kc.ctx, Bool), mlir_type(kc.ctx, I)
+    function compare(fn, a, b)
+        EXTERNAL_FUNCTIONS[] !== nothing && T in ROUTINE_COMPARED && return core_comparison!(kc, block, fn, T, a, b)
+        return push_result!(
+            block,
+            arith.cmpf(
+                a, b; result = bool,
+                predicate = IR.Attribute(ARITH_OPS[fn][2], IR.Type(Int64; context = kc.ctx)), location = loc(kc.ctx),
+            ),
+        )
+    end
+    select(c, a, b) = push_result!(block, arith.select(c, a, b; result = IR.type(a), location = loc(kc.ctx)))
+    integer(v) = push_result!(block, arith.bitcast(v; out = bits, location = loc(kc.ctx)))
+    less = compare(Base.lt_float, x, y)
+    ordered = largest ? select(less, y, x) : select(less, x, y)
+    # Equal operands are the same number or the two zeros, of which the bits of
+    # the larger are those that both have set.
+    merge = largest ? arith.andi : arith.ori
+    merged = push_result!(block, merge(integer(x), integer(y); result = bits, location = loc(kc.ctx)))
+    merged = push_result!(block, arith.bitcast(merged; out = IR.type(x), location = loc(kc.ctx)))
+    result = select(compare(Base.eq_float, x, y), merged, ordered)
+    # A NaN is unequal to itself; the result is then that operand.
+    result = select(compare(Base.ne_float, x, x), x, result)
+    return select(compare(Base.ne_float, y, y), y, result)
+end
+
+# The signed integer with the bits of the float `T`.
+signed_bits(@nospecialize(T)) = bitwidth(T) == 16 ? Int16 : bitwidth(T) == 32 ? Int32 :
+    throw(KernelError("cannot compile a change of the sign of a $T"))
+
+# `x << n` and the like. MLIR leaves a shift by the width of `x` or more
+# undefined, where Julia gives zero or, for `>>` of a signed integer, the sign.
+function emit_shift!(kc::KernelContext, block::IR.Block, T, builder, keeps_sign::Bool, ops)
+    x = lookup!(kc, block, ops[1])
+    width = bitwidth(T)
+    shift(n) = push_result!(block, builder(x, n; result = IR.type(x), location = loc(kc.ctx)))
+    if ops[2] isa Integer
+        ops[2] < width && return shift(lookup!(kc, block, T(ops[2])))
+        return keeps_sign ? shift(lookup!(kc, block, T(width - 1))) : lookup!(kc, block, zero(T))
+    end
+    S = value_type(kc, ops[2])
+    S <: Integer || throw(KernelError("cannot compile a shift of a $T by a $S"))
+    n = lookup!(kc, block, ops[2])
+    inside = push_result!(
+        block,
+        arith.cmpi(
+            n, lookup!(kc, block, S(width)); result = mlir_type(kc.ctx, Bool),
+            predicate = IR.Attribute(6, IR.Type(Int64; context = kc.ctx)), location = loc(kc.ctx),
+        ),
+    )
+    # The count in the type of `x`, which holds every count below its width.
+    if IR.type(n) != IR.type(x)
+        index = IR.IndexType(; context = kc.ctx)
+        cast = (IR.type(n) == index || IR.type(x) == index) ? arith.index_castui :
+            bitwidth(S) > width ? arith.trunci : arith.extui
+        n = push_result!(block, cast(n; out = IR.type(x), location = loc(kc.ctx)))
+    end
+    select(a, b) = push_result!(block, arith.select(inside, a, b; result = IR.type(x), location = loc(kc.ctx)))
+    keeps_sign && return shift(select(n, lookup!(kc, block, T(width - 1))))
+    return select(shift(n), lookup!(kc, block, zero(T)))
 end
 
 # Whether an argument of type `T` is known from its type alone, so that a kernel
@@ -523,7 +776,7 @@ function emit_nested_call!(kc::KernelContext, block::IR.Block, ssa, fn, ops)
         KernelError("no lowering registered for $fn (the kernel uses its result)")
     )
     values = IR.Value[lookup!(kc, block, o) for (o, T) in zip(ops, types) if !isghost(T)]
-    compile_kernel!(kc.ctx, block, fn, Tuple{types...}, values)
+    compile_kernel!(kc.ctx, block, fn, Tuple{types...}, values; kc.fifos)
     return nothing
 end
 
@@ -704,12 +957,114 @@ function check_region_owners(ir::RegionIR.IR)
     return nothing
 end
 
+# The structured IR of the kernels compiled so far for a design, by function
+# and argument types, while `generate_mlir` compiles its cores; `nothing`
+# outside it. The cores of a design mostly run the same few kernels, and
+# lowering a kernel only reads its IR.
+const STRUCTURED_KERNELS = Base.ScopedValues.ScopedValue{Union{Nothing, Dict{Tuple{Any, Any}, RegionIR.IR}}}(nothing)
+
+# The structured IR of `f` for `argtypes`, ready to lower.
+function structured_kernel(@nospecialize(f), @nospecialize(argtypes))
+    known = STRUCTURED_KERNELS[]
+    known === nothing && return structure_kernel(f, argtypes)
+    return get!(() -> structure_kernel(f, argtypes), known, (f, argtypes))
+end
+
+# The call in `ir` that never returns, with the types of its arguments and where
+# it is: what a kernel that always throws has. There may be several, one on each
+# way through the kernel, some of them checks that throw on purpose. So a call
+# of a function that has no method, most often one without a method for a
+# `Vec`, is named before any other, and otherwise the first one is.
+function throwing_call(ir::RegionIR.IR)
+    first = named = ""
+    RegionIR.walk(ir) do op
+        isempty(named) || return
+        k = RegionIR.kind(ir, op)
+        (k == k"julia.call" || k == k"julia.invoke") || return
+        RegionIR.type(ir, RegionIR.result(ir, op)) === Union{} || return
+        callee = RegionIR.callee(ir, op)
+        callee === nothing && return
+        types = Any[
+            o isa RegionIR.Value ? RegionIR.type(ir, o) : Core.Typeof(something(RegionIR.known_constant(ir, o), o))
+                for o in RegionIR.operands(ir, op, :args)
+        ]
+        f, types, missing_method = innermost_throw(something(callee), types)
+        arguments = join(types, ", ")
+        found = if missing_method
+            ": `$f` has no method for ($arguments)"
+        else
+            f === throw ? ": it throws a $arguments" : ": `$f` throws for ($arguments)"
+        end * source_at(ir, op)
+        missing_method && (named = found)
+        isempty(first) && (first = found)
+    end
+    return isempty(named) ? first : named
+end
+
+# The call that never returns inside the call of `f` with arguments of `types`,
+# which does not either: its function, the types of its arguments, and whether
+# the function has no method for them. Such a call is looked for in all of the
+# code of `f` and of what it calls; if there is none, it is the first call that
+# never returns, down to one that throws itself.
+function innermost_throw(@nospecialize(f), types::Vector{Any}, depth::Int = 0)
+    # The function that has no method: a singleton, or a type of which no constructor takes the arguments.
+    f === Core.throw_methoderror && length(types) > 1 && Base.isType(types[1]) &&
+        return types[1].parameters[1], types[2:end], true
+    f === Core.throw_methoderror && length(types) > 1 && Base.issingletontype(types[1]) &&
+        return types[1].instance, types[2:end], true
+    here = (f, types, false)
+    (depth < 32 && !(f isa Core.Builtin) && !(f isa Core.IntrinsicFunction)) || return here
+    typed = try
+        Base.code_typed_by_type(Tuple{Core.Typeof(f), types...}; interp = IRONInterpreter(), optimize = false)
+    catch
+        return here
+    end
+    isempty(typed) && return (f, types, true)
+    length(typed) == 1 || return here
+    code = first(only(typed))
+    code isa Core.CodeInfo || return here
+    type_of(x) = x isa Core.SSAValue ? CC.widenconst(code.ssavaluetypes[x.id]) :
+        x isa Core.SlotNumber ? CC.widenconst(code.slottypes[x.id]) :
+        x isa GlobalRef ? (isconst(x.mod, x.name) ? Core.Typeof(getglobal(x.mod, x.name)) : Any) :
+        x isa QuoteNode ? Core.Typeof(x.value) : Core.Typeof(x)
+    found = nothing
+    for (i, statement) in enumerate(code.code)
+        (Meta.isexpr(statement, :call) && code.ssavaluetypes[i] === Union{}) || continue
+        F = type_of(statement.args[1])
+        (isconcretetype(F) && Base.issingletontype(F)) || continue
+        inner = innermost_throw(F.instance, Any[type_of(x) for x in statement.args[2:end]], depth + 1)
+        inner[3] && return inner
+        found === nothing && (found = inner)
+    end
+    return something(found, here)
+end
+
+function structure_kernel(@nospecialize(f), @nospecialize(argtypes))
+    results = RegionIR.code_structured(f, argtypes; profile = :single_exit, interp = IRONInterpreter())
+    length(results) == 1 ||
+        throw(KernelError("expected exactly one method of $f for $argtypes, found $(length(results))"))
+    ir, rettype = only(results)
+    rettype === Union{} && throw(KernelError("kernel $f always throws$(throwing_call(ir))"))
+    rettype === Nothing ||
+        throw(KernelError("kernel $f must return nothing, got $rettype"))
+
+    # MLIR's `scf.for` is exclusive and signed. Its last increment must fit.
+    RegionIR.exclusive_loops!(ir)
+    # An empty range can leave the counter undefined. Prune unused results
+    # before lowering, since `scf.yield` needs a value for every result.
+    RegionIR.dce!(ir)
+
+    check_region_owners(ir)
+    return ir
+end
+
 """
-    compile_kernel!(ctx, block, f, argtypes, args)
+    compile_kernel!(ctx, block, f, argtypes, args; fifos = String[])
 
 Compile `f` for `argtypes` and emit its body directly into `block`. Supply one
 MLIR value in `args` for each runtime parameter. Singleton arguments such as
-FIFO handles and `Val`s are known at compile time.
+FIFO handles and `Val`s are known at compile time; `fifos` names the FIFO of
+every position a [`FifoHandle`](@ref) among them has.
 
 Kernels communicate through their tiles and must return `nothing`. IRON also
 applies these rules to Julia functions it inlines during lowering.
@@ -724,24 +1079,10 @@ expanding into the software implementation its package provides.
 """
 function compile_kernel!(
         ctx::IR.Context, block::IR.Block, @nospecialize(f), @nospecialize(argtypes),
-        args::Vector{IR.Value},
+        args::Vector{IR.Value}; fifos::Vector{String} = String[],
     )
-    results = RegionIR.code_structured(f, argtypes; profile = :single_exit, interp = IRONInterpreter())
-    length(results) == 1 ||
-        throw(KernelError("expected exactly one method of $f for $argtypes, found $(length(results))"))
-    ir, rettype = only(results)
-    rettype === Nothing ||
-        throw(KernelError("kernel $f must return nothing, got $rettype"))
-
-    # MLIR's `scf.for` is exclusive and signed. Its last increment must fit.
-    RegionIR.exclusive_loops!(ir)
-    # An empty range can leave the counter undefined. Prune unused results
-    # before lowering, since `scf.yield` needs a value for every result.
-    RegionIR.dce!(ir)
-
-    check_region_owners(ir)
-
-    kc = KernelContext(ctx, ir)
+    ir = structured_kernel(f, argtypes)
+    kc = KernelContext(ctx, ir, fifos)
     # RegionIR includes `#self#` before the explicit parameters.
     params = RegionIR.arguments(ir, RegionIR.ROOT)
     bound = [i for (i, T) in enumerate(argtypes.parameters) if !isghost(T)]

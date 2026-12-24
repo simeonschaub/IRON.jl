@@ -19,7 +19,9 @@ between host and device. See [`memref_type`](@ref) and `subscripts!`.
 
 A `Tile` has no host representation and is never constructed: it exists so that a
 kernel can be type-inferred against it, and its `getindex`/`setindex!` are markers
-that the kernel compiler rewrites into `memref.load`/`memref.store`.
+that the kernel compiler rewrites into `memref.load`/`memref.store`. A kernel reads
+its extents with `size`, `length`, `ndims` and `axes`, which are constants of its
+type.
 
 Indexing is 1-based as everywhere else in Julia, and takes one subscript per
 dimension; the compiler subtracts the offset when lowering to the underlying
@@ -38,15 +40,24 @@ Base.size(::Type{Tile{T, Dims}}) where {T, Dims} = tuple(Dims.parameters...)
 Base.ndims(::Type{Tile{T, Dims}}) where {T, Dims} = length(Dims.parameters)
 Base.length(T::Type{<:Tile}) = prod(size(T))
 
+# A tile in a kernel has the size of its type.
+Base.size(t::Tile) = size(typeof(t))
+Base.size(t::Tile, d::Integer) = size(typeof(t))[d]
+Base.ndims(t::Tile) = ndims(typeof(t))
+Base.length(t::Tile) = length(typeof(t))
+Base.axes(t::Tile) = map(Base.OneTo, size(t))
+
 # These two bodies are never executed and never lowered; only the call itself is
 # meaningful. But they must be opaque to inference: a body that returns a literal
 # lets inference conclude the load is `Const(0)` and constant-fold the arithmetic
 # that consumes it, silently erasing the kernel. `inferencebarrier` keeps the
 # result typed as `T` while blocking constant propagation, and `@noinline` keeps
 # the call visible in the IR instead of being inlined into its (meaningless) body.
+# The value behind the barrier does not matter. It is not one of `T`, which would
+# need a method for every element type.
 
 @noinline function Base.getindex(tile::Tile{T}, I::Int...) where {T}
-    return Base.inferencebarrier(zero(T))::T
+    return Base.inferencebarrier(nothing)::T
 end
 
 @noinline function Base.setindex!(tile::Tile{T}, v::T, I::Int...) where {T}
@@ -89,7 +100,10 @@ contiguous (identity-layout) one, so the fast Julia dimension stays unit-stride 
 `vector.load`/`vector.store` -- which walk the memref's minor dimension -- read and
 write down a column.
 """
-function memref_type(ctx::IR.Context, ::Type{Tile{T, Dims}}) where {T, Dims}
+function memref_type(ctx::IR.Context, @nospecialize(tile::Type{<:Tile}))
+    # Read from the parameters, so that this is compiled once and not for
+    # every size of tile.
+    T, Dims = tile.parameters[1]::Type, tile.parameters[2]::Type
     dims = reverse(Int[Dims.parameters...])
     element = mlir_eltype(ctx, T)
     return IR.Type(API.mlirMemRefTypeContiguousGet(element, length(dims), dims, IR.Attribute()))
@@ -100,5 +114,5 @@ end
 
 The `!aie.objectfifo<memref<...>>` type for a FIFO carrying this tile.
 """
-objectfifo_type(ctx::IR.Context, T::Type{<:Tile}) =
-    opaque_type("!aie.objectfifo<$(memref_type(ctx, T))>"; context = ctx)
+objectfifo_type(ctx::IR.Context, @nospecialize(T::Type{<:Tile})) =
+    parse(IR.Type, "!aie.objectfifo<$(memref_type(ctx, T))>"; context = ctx)

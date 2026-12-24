@@ -122,8 +122,8 @@ nargs(::Fused{Tree, Q}) where {Tree, Q} = Q
 nargs(::Type{Fused{Tree, Q}}) where {Tree, Q} = Q
 
 # Convert the lanes of a vector, or a number, to element type `T`.
-@inline convert_elements(::Type{T}, v::Vec{N}) where {T, N} = Vec{N, T}(v)
-@inline convert_elements(::Type{T}, x::Number) where {T} = T(x)
+convert_elements(::Type{T}, v::Vec{N}) where {T, N} = Vec{N, T}(v)
+convert_elements(::Type{T}, x::Number) where {T} = T(x)
 
 # Append to `code` the statements computing the node `Tree`, and return the
 # variable or literal that holds its value. `product` is the variable holding an
@@ -332,7 +332,7 @@ end
     # A design whose result tiles have the product's element type accumulates in
     # them, so the product itself is already where it goes.
     (Tree === Product && O === S === OC) &&
-        return Expr(:block, Expr(:meta, :inline), :(return nothing))
+        return Expr(:block, :(return nothing))
     (O === OC || (O === Float32 && OC === BFloat16 && 2 * R <= M)) || error(
         "IRON: a result of $O cannot be sent through a tile of $OC with $M rows, of \
         which $R are used"
@@ -365,7 +365,7 @@ end
         end
         return nothing
     end
-    return Expr(:block, Expr(:meta, :inline), body.args...)
+    return Expr(:block, body.args...)
 end
 
 # --- functions of columns longer than a tile ----------------------------------------
@@ -380,7 +380,7 @@ end
 
 # Copy the block in the FIFO object `tile`, in which the values are pairs of
 # `BFloat16`, to `work`.
-@inline function load_block!(
+function load_block!(
         work::Tile{Float32, Tuple{64, N, 1}}, tile::Tile{BFloat16, Tuple{64, N, 1}},
     ) where {N}
     for j in 1:N
@@ -420,7 +420,7 @@ no_argument(q) = error("IRON: a function of columns computed in a pass of its ow
         end
         return nothing
     end
-    return Expr(:block, Expr(:meta, :inline), body.args...)
+    return Expr(:block, body.args...)
 end
 
 # Whether `Tree` takes the elements of the product only as the node `X` and in
@@ -477,7 +477,7 @@ end
         end
         return nothing
     end
-    return Expr(:block, Expr(:meta, :inline), body.args...)
+    return Expr(:block, body.args...)
 end
 
 # Write `f` of the block in `work` to the FIFO object `out`, as pairs of
@@ -509,7 +509,7 @@ end
         end
         return nothing
     end
-    return Expr(:block, Expr(:meta, :inline), body.args...)
+    return Expr(:block, body.args...)
 end
 
 # The tree under the outermost `shift_round_saturate` to `O` of `Tree`, and its
@@ -539,7 +539,7 @@ narrowing(Tree, O) = error(
         O === Int8 || error("IRON: a product of Int8 matrices is stored as Int32 or Int8, not $O")
         Tree, shift = narrowing(Tree, O)
     end
-    body = Expr(:block, Expr(:meta, :inline))
+    body = Expr(:block)
     if Tree !== Product
         code = Any[:(product = vload(Vec{16, Int32}, acc, 1, j, bi))]
         argument(q) = :(vreinterpret(Vec{16, Int32}, vload(Vec{64, Int8}, ev, 1, $q, bi)))
@@ -580,7 +580,7 @@ end
         ev::Tile{T, Tuple{M, QQ, 1}}, ::Val{R},
     ) where {Name, Port, TA, P, KA, T, M, QQ, R}
     Q = f === Nothing ? 0 : nargs(f)
-    Q == 0 && return Expr(:block, Expr(:meta, :inline), :(return nothing))
+    Q == 0 && return Expr(:block, :(return nothing))
     copies = map([(q, row) for q in 1:Q for row in 1:16:R]) do (q, row)
         TA === T && return :(vstore!(vload(Vec{16, $T}, et, $row, $q, 1), ev, $row, $q, 1))
         byte = sizeof(T) * (M * (q - 1) + row - 1)
@@ -596,7 +596,7 @@ end
         release!(a)
         return nothing
     end
-    return Expr(:block, Expr(:meta, :inline), body.args...)
+    return Expr(:block, body.args...)
 end
 
 # For `Int8` operands the object is a tile of A's in strips of 8 rows, and holds
@@ -608,7 +608,7 @@ end
         ev::Tile{Int8, Tuple{64, QQ, MB}}, ::Val{R},
     ) where {Name, Port, K, MB, QQ, R}
     Q = f === Nothing ? 0 : nargs(f)
-    Q == 0 && return Expr(:block, Expr(:meta, :inline), :(return nothing))
+    Q == 0 && return Expr(:block, :(return nothing))
     copies = [
         :(vstore!(vload(Vec{64, Int8}, et, 1, $(8 * (q - 1) + 1), $bi), ev, 1, $q, $bi))
             for q in 1:Q for bi in 1:MB
@@ -619,7 +619,7 @@ end
         release!(a)
         return nothing
     end
-    return Expr(:block, Expr(:meta, :inline), body.args...)
+    return Expr(:block, body.args...)
 end
 
 # --- the lazy product -------------------------------------------------------------

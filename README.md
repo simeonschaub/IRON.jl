@@ -87,8 +87,8 @@ offset when lowering to the 0-based memref, and memoizes the adjustment so that
 `a[i]` and `b[i]` share one `arith.subi`.
 
 Kernels support `for` loops over integer ranges, `while` loops, `if`/`else` and
-integer and floating-point arithmetic on tile elements (see `ARITH_OPS` in
-`src/compiler/compiler.jl`).
+integer and floating-point arithmetic on tile elements (see [Scalar floating point on
+a core](#scalar-floating-point-on-a-core)).
 Range bounds can come from tile elements at run time.
 For stepped ranges, use a positive step known at compile time.
 A loop can end at one place only. So it cannot have a `break`, a `return`, or an
@@ -124,22 +124,40 @@ compared bit for bit with IEEE round-to-nearest-even:
 
 | operation, as Peano compiles it | result |
 |---|---|
-| f32 multiply, divide; i32 -> f32 | correct (calls of compiler-rt) |
+| f32 multiply; i32 -> f32 | correct (calls of compiler-rt) |
+| f32 divide | correct, but for `1 / x` (`inv(x)`, `x^-1`), which is the vector unit's approximate inverse: 12 of 64 results 1 ulp off, subnormal results zero |
 | f32 add, subtract | 2-9% of results, depending on the operands, 1 to 8 ulp off; subnormals flushed to zero (the vector unit's adder) |
 | f32 -> bf16 | truncated, about half the results 1 ulp off |
 | f16 <-> f32 | wrong: converted as if f16 were bf16 |
 | bf16 add, multiply | 13% (add) and 37% (multiply) of results 1 ulp off, through the two above |
 
 So the kernel compiler does not leave these to Peano. In the cores of a design,
-f32 add and subtract are calls of compiler-rt's `__addsf3` and `__subsf3`, and
-conversions to bf16 and f16 and from f16 are calls of `__truncsfbf2`,
+f32 add, subtract and divide are calls of compiler-rt's `__addsf3`, `__subsf3`
+and `__divsf3`, and conversions to bf16 and f16 and from f16 are calls of `__truncsfbf2`,
 `__truncsfhf2` and `__extendhfsf2`; all of these measure correct. Arithmetic on
 bf16 and f16 is done in f32 and rounded once to the narrow type, which gives the
 correctly rounded result, since f32 has more than twice their precision. A scalar
 float kernel therefore computes what the same Julia code computes on the host,
-bit for bit, at the cost of a function call per operation. A conversion from an
-integer to bf16 or f16 has no correctly rounding routine and is rejected; f64 is
-all compiler-rt calls in Peano already.
+bit for bit, at the cost of a function call per operation. An integer becomes
+bf16 or f16 through f32 as well, and one of more than 24 bits is first rounded to
+odd, so that the result is rounded once. f64 is all compiler-rt calls in Peano
+already.
+
+A comparison of floats is a call of compiler-rt as well, on numbers widened to f32:
+the core's own bf16 comparison takes negative zero as less than zero.
+
+What a kernel can do with single numbers: of integers it has `+`, `-`, `*`, `÷`,
+`%`, `&`, `|`, `xor`, `~`, the comparisons, `cmp`, `abs`, `sign`, `flipsign`,
+`count_ones`, `leading_zeros`, `trailing_zeros`, also of `Int`, and shifts by any
+integer count, which shift the other way when negative, as in Julia. Of `Float32` it
+has `+`, `-`, `*`, `/`, `muladd` (a rounded product and a rounded sum), the
+comparisons, `cmp`, `isless`, `isequal`, `isnan`, `isinf`, `isfinite`, `abs`,
+`sign`, `copysign`, `max` and `min`, powers with a literal integer from -2 to 3, and
+conversions to and from integers (to those of 32 bits or fewer); of `BFloat16` the
+same but `max` and `min`. Of `Float64` it has the comparisons, but not `-x`, `abs`,
+`max`, `min` or `copysign`. `sqrt`, `exp` and the rounding functions are not among
+them. A kernel that calls a function without a method for its arguments is rejected
+with an error that names the function and the line.
 
 `_MM_COMBOS` in `aie/iron/kernels/linalg.py` lists every type combination the
 accelerator multiplies in hardware -- `(i8,i8) (i8,i16) (i8,i32) (i16,i16)
@@ -180,19 +198,20 @@ through the MAC: the MAC widens i16 internally, so there is no i32 vector
 multiply for an aievec op to sit on, and the core compiler multiplies the 32-bit
 lanes one at a time.
 
-Two rules shape the kernel, and both fail loudly rather than silently:
+Two rules shape the kernel. Breaking the first is an error, and the second costs time:
 
 **The vector width is the hardware's, not the algorithm's.** `vector.fma` lowers
 only for f32 at 16 lanes, and bf16 at 16 or 32 -- AIE2's vector registers are 512
 bits. A `vector<8xf32>` matches no pattern and aiecc stops with `failed to
 legalize operation 'vector.fma'`.
 
-**An f32 `vector.fma` lowers only when both operands come from an `arith.extf` on
-bf16.** The MAC multiplies bf16 and accumulates into f32; there is no f32
+**An f32 product is one instruction only when both operands come from an `arith.extf`
+on bf16.** The MAC multiplies bf16 and accumulates into f32; there is no f32
 multiplier in the vector unit. This is the same fact `_MM_COMBOS`
-states as `(bfloat16, float32)`, enforced at the instruction level. So the
-operands are bf16 and the accumulator is f32, and `Vec{N,Float32}(av)` is the
-`arith.extf` that makes the multiply legal.
+states as `(bfloat16, float32)`, enforced at the instruction level. So where the
+factors are bf16 numbers, `Vec{N,Float32}(av)` is the `arith.extf` that makes the
+multiply one instruction. IRON splits other f32 factors into bf16 limbs, and takes
+eight instructions for their product.
 
 `vector.fma` is floating-point only, so an integer multiply-accumulate lowers to
 `arith.muli` + `arith.addi` over vectors instead, which need no widening.
@@ -201,7 +220,7 @@ operands are bf16 and the accumulator is f32, and `Vec{N,Float32}(av)` is the
 the `lhs` and `rhs` operands", so each must be an `arith.extf`/`extsi` over a
 vector. Broadcasting `a[i,k]` straight into the accumulator's type widens the
 scalar and then splats it, leaving the multiply in a type no hardware multiplier
-has. For floats that fails to compile, as above.
+has. For floats that takes the eight instructions of an f32 product.
 
 `Vec` is IRON's own rather than `SIMD.Vec`, whose element type must come from a
 fixed list that `BFloat16` is not on -- and bf16 is not incidental here but the
@@ -246,6 +265,72 @@ decodes a tile into a `BFloat16` buffer of its own (a `scratch` tile of its
 The types are attached through package extensions in `ext/`, which define
 `mlir_eltype` and `microfloat_format` for them. Another package's type needs the
 same two methods.
+
+### Functions of numbers on lanes
+
+A `Vec` has methods for the functions that code written for numbers calls, so
+that a kernel, or a function fused into a product with `@fuse`, says
+`x^2`, `abs(x)` or `ifelse(x > 0, x, y)` of a vector as it would of a number.
+Each works on whole vectors and none can throw. The comparisons `<`, `<=`, `>`,
+`>=`, `==` and `!=` give the `Vec{N,Bool}` of `vlt` and its like, for `ifelse`;
+an operand that is a number is in every lane, converted to the common type first.
+So `x > 0` of float lanes compares in the type of `x`. That is not always what the
+host does, which compares an integer and a float exactly: `x < 16777217` of
+`Float32` lanes compares with `16777216`, and `x <= typemax(Int32)` with `2^31`.
+An integer with `BFloat16` lanes is a `BFloat16`. `x > 0` or `x + 1` of `Int32` lanes
+asks for lanes of `Int64`, which there are none of: integer lanes take a number of
+their own type, `x > Int32(0)`. A signed integer compared with an unsigned one of
+the same width or wider is an error.
+
+Few of these are instructions of the vector unit. The others are made of what it
+has, and the table says how, with the largest error measured on an NPU2 against
+the host. "Exact" is the host's result for every value but in the sign of a zero.
+
+| function | 16 lanes of `Float32` | `BFloat16` lanes |
+|:---------|:----------------------|:-----------------|
+| `-x` | the unit's negation of an accumulator; exact | the same, 16 or 32 lanes |
+| `abs`, `copysign` | the larger or smaller of the bits of `x` and `-x`, as integers; exact | the same, 16 or 32 lanes |
+| `sign` | selects by the integers ordered like the floats; a NaN gives `1` or `-1` | compares, 16 or 32 lanes; exact |
+| `<`, `<=`, `==`, `!=` with `ifelse` | compare integers that are ordered like the floats, select bits; a NaN is ordered by its bits | the unit's comparisons, 16 or 32 lanes; no `!=` |
+| `max`, `min`, `clamp` | integer `max` and `min` of the same integers; do not propagate a NaN | the unit's, 16 or 32 lanes |
+| `x * y`, `x^2`, `abs2`, `x^p` | eight `BFloat16` multiply-accumulates a product, within a relative 3e-7 | one multiplication, rounded to `BFloat16`, 16 or 32 lanes |
+| `muladd`, `fma`, `evalpoly` | a product that starts from the third operand | one multiply-accumulate |
+| `inv`, `x / y` | Newton's iteration and a product, 3e-7; a quotient by a number is one product | as `Float32`, 16 lanes |
+| `inverse_sqrt` | the core's instruction for one number, lane after lane; 2e-7 | as `Float32`, 16 lanes |
+| `sqrt` | `x * inverse_sqrt(x)`, 5e-7; a NaN for a negative `x` | two multiply-accumulates with it, 16 lanes |
+| `round`, `floor`, `ceil`, `trunc` | the rounding of the unit's adder, `(abs(x) + 2^23) - 2^23`, corrected by one; exact | as `Float32`, 16 lanes |
+| `round(Int32, x)` and the like, `Vec{16,Int32}(x)`, `Vec{16,Float32}(n)` | the core compiler's conversion, lane after lane; exact | to and from `Int16`, 16 or 32 lanes |
+| `exp`, `exp2` | a polynomial and a power of two from the bits, 1.2e-5 | as `Float32`, 16 lanes |
+| `tanh`, `logistic` | from `exp` and `inv`, within 1e-5 and 5e-6 of the value | as `Float32`, 16 lanes |
+
+Powers are with an integer that is known when the kernel is compiled, and are
+products: `x^8` is three. `IRON.inverse_sqrt(x)` and `IRON.logistic(x)` are
+functions of numbers too, `1 / sqrt(x)` and `1 / (1 + exp(-x))`, so that one
+function serves the host and the cores; with NNlib loaded, `NNlib.sigmoid` and
+`NNlib.tanh_fast` of a vector are `logistic` and `tanh`. A function of
+`BFloat16` lanes that is computed as `Float32` is for the 16 lanes that a vector
+of `Float32` has, and is rejected by name at 32.
+
+Four things differ from the host and are worth knowing:
+
+- The negation of a zero is a positive zero, so nothing here gives a negative
+  zero, where the host's `round(-0.2f0)` or `copysign(0.0f0, -1.0f0)` does.
+- The unit's arithmetic takes a subnormal number as zero, so `ceil` of one that
+  is positive is zero, where the host gives one.
+- An infinity does not stay one through a product: `x / 4` of an infinite lane,
+  and a product of `Float32` lanes with an infinity, are a NaN.
+- Nothing is an error: `sqrt` of a negative lane is a NaN, and a float that an
+  integer type cannot hold converts to an unspecified integer.
+
+There is no `log`, `sin` or `cos`, and no power with a float: neither the vector
+unit nor the tools have one for a vector. A function of numbers that has no
+method for a `Vec` stops the compilation with ``kernel ... always throws: `log`
+has no method for (Vec{16, Float32})``.
+
+Functions are inlined into the kernel whatever their size, so a helper may be as
+long as it needs to be. A long one needs stack for the vectors it keeps: the
+`stack_size` of a `Worker` is 1024 bytes unless it says otherwise, and `aiecc`
+names the size a core needs when that is too little.
 
 ### Packed storage
 
@@ -407,12 +492,13 @@ are stored row by row.
 starting at lane `r` of `a` followed by `b`, which is how a kernel reads a vector
 that does not start on a register boundary.
 
-Integer vectors also have `&`, `|`, `xor`, `<<` and `>>` by a literal, the
-comparisons `vlt(a, b)` and `veq(a, b)`, `vselect(mask, a, b)` and `vreinterpret(Vec{N,T}, v)`.
+Integer vectors also have `&`, `|`, `xor`, `~`, `<<` and `>>` by a literal, the
+comparisons `vlt(a, b)`, `vle(a, b)`, `veq(a, b)` and `vne(a, b)`,
+`vselect(mask, a, b)` and `vreinterpret(Vec{N,T}, v)`.
 The vector unit has an instruction for each at some lane widths and counts only.
 This is what compiles and computes the right result on AIE2p, out of 8-, 16- and
 32-bit lanes at 8 to 64 lanes; IRON rejects the rest of `<<`, `>>`, `&`, `|`,
-`vlt` and `veq` by name when the kernel is compiled:
+`abs`, `sign` and the comparisons by name when the kernel is compiled:
 
 | operation | 8-bit lanes | 16-bit lanes | 32-bit lanes |
 |:----------|:------------|:-------------|:-------------|
@@ -420,11 +506,14 @@ This is what compiles and computes the right result on AIE2p, out of 8-, 16- and
 | `>>`, signed | 64 | 32 | 16 |
 | `>>`, unsigned, and `>>>` | none | none | none |
 | `&`, `\|` | 32, 64 | 16, 32, 64 | 8, 16, 32 |
-| `xor`, `+`, `-` | 16, 32, 64 | 16, 32, 64 | 8, 16, 32 |
-| `vlt` with `vselect` | none | 32, 64 (64 signed only) | 16 |
-| `veq` with `vselect` | none | 16, 32, 64 | 16, 32 |
-| `max`, `min` | 64, signed only | 32, 64 (64 signed only) | 16 |
+| `xor`, `~`, `+`, `-` | 16, 32, 64 | 16, 32, 64 | 8, 16, 32 |
+| `*` and powers | 16, 32, 64 | 16, 32, 64 | 8, 16, 32 |
+| `vlt`, `vle` with `vselect` | none | 32, 64 (64 signed only) | 16 |
+| `veq`, `vne` with `vselect` | none | 16, 32, 64 | 16, 32 |
+| `max`, `min`, `clamp` | 64, signed only | 32, 64 (64 signed only) | 16 |
+| `abs`, `sign` | 64 | 32, 64 | 16 |
 | `vreinterpret` to the float of the same width | | 16, 32, 64 | 8, 16, 32 |
+| conversion to and from the float of the same width | | 16, 32 (`BFloat16`) | 16 (`Float32`) |
 
 `>>` shifts the signed lanes of a vector that fills a register, through an
 accumulator and the narrowing of `vsrs`, which makes the core round as one with a
@@ -434,10 +523,18 @@ layout does. A left shift is not an instruction either: `<<` by `n` compiles to
 `n` additions, so short shifts are worth arranging for too.
 There is no integer division.
 
-Of float vectors, 16 or 32 lanes of `BFloat16` compare with `vlt` and `veq`, as
-numbers: negative zero is equal to zero, and a NaN is neither less than nor equal
-to anything. `Float32` lanes neither compare nor select; their bits do, as `Int32`
-lanes.
+The tools have no lowering for a product of 32 lanes of 8 or 16 bits, or of 16 or
+32 lanes of 32 bits, unless a sum takes it, so IRON writes `a * b` of those as
+`a * b + a - a`, of which the core compiler keeps the product.
+Signed lanes narrow with saturation, `clamp(v, Int8)` or `clamp(v, Int16)` of 16,
+32 or 64 lanes of `Int32`, which is `vsrs` without a shift; `v % T` keeps the low
+bits instead. A core that has a `vsrs`, a `>>` or such a `clamp` saturates in
+every narrowing, `v % T` included.
+
+Of float vectors, 16 or 32 lanes of `BFloat16` compare with `vlt`, `vle` and
+`veq`, as numbers: negative zero is equal to zero, and a NaN is neither less than
+nor equal to anything. `Float32` lanes neither compare nor select; their bits do,
+as `Int32` lanes.
 
 A memory tile can also change the size of what it relays. A FIFO with a `consumer`
 tile type carries large objects, which the host fills in long contiguous runs, and
@@ -910,7 +1007,7 @@ writing its results, one element at a time.
 
 MLIR.jl links against upstream MLIR, which has no `aie`/`aiex` dialect. Rather
 than build bindings for them, the context allows unregistered dialects and the
-ops are constructed generically in `src/dialects.jl`. MLIR keeps an opaque
+ops are constructed generically in `src/compiler/mlir`. MLIR keeps an opaque
 properties slot on unregistered ops, so `<{...}>` inherent attributes, and
 `#aie<...>` attributes and `!aie.<...>` types, all round-trip through the textual
 form for `aie-opt` to parse with the real dialects registered.

@@ -73,7 +73,7 @@ function unsigned64!(a::Buf, b::Buf)
         b[i % Int] = Int32(3)
     end
     x = ~(Int(a[2]) % UInt64)
-    b[20] = (x ÷ 0x0000010000000000) % Int32
+    b[20] = (x >> 40) % Int32
     b[21] = (x % Int) % Int32
     b[22] = reinterpret(Int, xor(x, 0xffffffffffffffff)) % Int32
     return nothing
@@ -490,8 +490,7 @@ end
     end
 end
 
-# `invoke` accepts a Method starting in Julia 1.12.
-VERSION >= v"1.12" && @testset "steprange_last agrees with Base" begin
+@testset "steprange_last agrees with Base" begin
     # Check every 8-bit triple and sample wider types near zero and both limits.
     for T in (Int8, UInt8)
         @test steprange_last_mismatches(typemin(T):typemax(T)) == 0

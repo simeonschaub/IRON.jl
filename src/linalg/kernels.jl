@@ -3,7 +3,6 @@
 # lower precision to `BFloat16`, and the core programs that hold a tile of the
 # result while the operand tiles that contribute to it go by.
 
-const BFloat16 = Core.BFloat16
 
 """
     acctype(T) -> Type
@@ -58,7 +57,7 @@ end
 function mac_blocks_body(KB, transposed)
     acc = [Symbol(:acc, u) for u in 1:BLOCKS]
     col = [:(j + $(8 * (u - 1))) for u in 1:BLOCKS]
-    body = Expr(:block, Expr(:meta, :inline))
+    body = Expr(:block)
     for u in 1:BLOCKS
         push!(body.args, :($(acc[u]) = vload(Mat{8, 8, Int32}, c, 1, $(col[u]), bi)))
     end
@@ -146,7 +145,7 @@ matmul_tile!(
         end
         return nothing
     end
-    return Expr(:block, Expr(:meta, :inline), body.args...)
+    return Expr(:block, body.args...)
 end
 
 # --- decoding -------------------------------------------------------------------
@@ -168,7 +167,7 @@ of `dst` end to end (see `chunk_columns`): `Q = E` columns of `D` codes for a
 microfloat stored one per byte, and chunks of whole groups of packed codes or of
 whole MX superblocks otherwise.
 """
-@inline decode_tile!(src::Tile{T}, dst::Tile{BFloat16}) where {T} = decode_runs!(src, dst, runs(T))
+decode_tile!(src::Tile{T}, dst::Tile{BFloat16}) where {T} = decode_runs!(src, dst, runs(T))
 
 # The loop body is written out for a span of whole groups and whole columns, in
 # which every run of 32 codes has a fixed place.
@@ -204,21 +203,21 @@ whole MX superblocks otherwise.
         end
         return nothing
     end
-    return Expr(:block, Expr(:meta, :inline), loop.args...)
+    return Expr(:block, loop.args...)
 end
 
 # The tile of an operand to multiply with: the next object of its FIFO, or for an
 # operand in lower precision the core's buffer `decoded`, into which the object is
 # decoded. The FIFO's object is released then, so the next one arrives during the
 # multiply, and `finish!` releases it otherwise.
-@inline operand!(fifo, ::Nothing) = acquire!(fifo)
-@inline function operand!(fifo, decoded::Tile)
+operand!(fifo, ::Nothing) = acquire!(fifo)
+function operand!(fifo, decoded::Tile)
     decode_tile!(acquire!(fifo), decoded)
     release!(fifo)
     return decoded
 end
-@inline finish!(fifo, ::Nothing) = release!(fifo)
-@inline finish!(fifo, ::Tile) = nothing
+finish!(fifo, ::Nothing) = release!(fifo)
+finish!(fifo, ::Tile) = nothing
 
 # --- core programs --------------------------------------------------------------
 
@@ -295,7 +294,7 @@ struct CoreStage{Active, Tiles, Full, K0, R, F, O} end
 
 # Add one pair of operand tiles into `tile`. `da` and `db` are the buffers that
 # operands in lower precision are decoded into, or `nothing`.
-@inline function accumulate!(a, b, da, db, tile, r::Val, k0::Val)
+function accumulate!(a, b, da, db, tile, r::Val, k0::Val)
     at = operand!(a, da)
     bt = operand!(b, db)
     mac_columns!(at, bt, tile, r, k0)
@@ -350,7 +349,7 @@ struct ColumnStage{Take, Cores, Rounds, Blocks, MB, Q, M, F} end
 
 # Take objects off B's FIFO up to this core's block, which is copied so that the
 # object is free for the cores behind this one, and on to the last for this step.
-@inline function take_block!(b, work, ::Val{Take}, ::Val{Cores}) where {Take, Cores}
+function take_block!(b, work, ::Val{Take}, ::Val{Cores}) where {Take, Cores}
     for _ in 1:(Take - 1)
         acquire!(b)
         release!(b)
@@ -458,5 +457,5 @@ end
 
 @generated function run_stages!(a, b, c, acc, ev, da, db, ::Stages) where {Stages <: Tuple}
     code = Any[stage_code(S, acc === Nothing) for S in Stages.parameters]
-    return Expr(:block, Expr(:meta, :inline), code..., :(return nothing))
+    return Expr(:block, code..., :(return nothing))
 end

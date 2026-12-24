@@ -196,19 +196,19 @@ microfloat stored one code per byte, [`Packed`](@ref) codes and [`MX`](@ref)
 blocks.
 """
 operand_family(::Type{Int8}) = Int8
-operand_family(::Type{Core.BFloat16}) = Core.BFloat16
-operand_family(::Type{<:Union{Packed, MX}}) = Core.BFloat16
+operand_family(::Type{BFloat16}) = BFloat16
+operand_family(::Type{<:Union{Packed, MX}}) = BFloat16
 function operand_family(::Type{T}) where {T}
     why = microfloat_format(T) === nothing ? "$T is not one of them" : bf16_obstacle(microfloat_format(T))
     why === nothing || error(
         "IRON: the NPU multiplies matrices of Int8, of BFloat16 and of what decodes \
         to BFloat16 (microfloats, Packed codes and MX blocks): $why"
     )
-    return Core.BFloat16
+    return BFloat16
 end
 
 # Whether operand elements `T` are stored in groups, and so in chunks.
 is_grouped(::Type{T}) where {T} = T <: Union{Packed, MX}
 
 # Whether a core decodes operand tiles of `T` before it multiplies them.
-is_decoded(::Type{T}) where {T} = T !== Int8 && T !== Core.BFloat16
+is_decoded(::Type{T}) where {T} = T !== Int8 && T !== BFloat16

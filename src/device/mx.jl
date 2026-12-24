@@ -78,7 +78,7 @@ bit of the significand, in three steps of 4, 2 and 1 bits, each a compare and
 selects; the exponent field is 127 less the bits shifted, plus the 1 that the
 leading one adds.
 """
-@inline function bf16_bits(::ScaledInt8, x)
+function bf16_bits(::ScaledInt8, x)
     mag = max(x, lit(x, 0) - x)
     one = 1 << BF16_SIGNIFICAND_BITS
     # 127 for a leading one in bit 7, which is worth 2^(7 - 6) with a field of 128.
@@ -148,7 +148,7 @@ function mx_unpack_obstacle(f, @nospecialize(V), @nospecialize(T), k)
     why = mx_obstacle(F, f)
     why === nothing || return why
     bits = code_bits(f)
-    V === Vec{UNIT_LANES, Core.BFloat16} ||
+    V === Vec{UNIT_LANES, BFloat16} ||
         return "an MX block unpacks to Vec{$UNIT_LANES, BFloat16}, not $V"
     size(T)[1] % mx_superblock_bytes(bits) == 0 || return "the first dimension of $T is \
         not a multiple of the $(mx_superblock_bytes(bits)) bytes of a superblock"
@@ -163,27 +163,27 @@ end
 # result is zero and from which it is not finite, and for those the magnitude
 # below which an element is replaced and what by. With a NaN scale every lane
 # takes the last route and is replaced by NaN, unless it is one already.
-@inline mx_addend(x::Int16) = (x - Int16(MX_SCALE_BIAS)) * Int16(1 << BF16_SIGNIFICAND_BITS)
-@inline function mx_underflow(x::Int16)
+mx_addend(x::Int16) = (x - Int16(MX_SCALE_BIAS)) * Int16(1 << BF16_SIGNIFICAND_BITS)
+function mx_underflow(x::Int16)
     d = x - Int16(MX_SCALE_BIAS)
     # The smallest exponent field that stays at least 1 when `d` is added.
     least = ifelse(d > Int16(0), Int16(1), Int16(1) - d)
     return ifelse(x == Int16(MX_SCALE_NAN), Int16(0), least * Int16(1 << BF16_SIGNIFICAND_BITS))
 end
-@inline function mx_overflow(x::Int16)
+function mx_overflow(x::Int16)
     d = x - Int16(MX_SCALE_BIAS)
     # The smallest exponent field that reaches 255 when `d` is added.
     first = ifelse(d < Int16(0), Int16(255), Int16(255) - d)
     return ifelse(x == Int16(MX_SCALE_NAN), Int16(0), first * Int16(1 << BF16_SIGNIFICAND_BITS))
 end
-@inline mx_replaced(x::Int16) = ifelse(x == Int16(MX_SCALE_NAN), Int16(0x7fff), Int16(BF16_INF + 1))
-@inline mx_replacement(x::Int16) = ifelse(x == Int16(MX_SCALE_NAN), Int16(BF16_NAN), Int16(BF16_INF))
+mx_replaced(x::Int16) = ifelse(x == Int16(MX_SCALE_NAN), Int16(0x7fff), Int16(BF16_INF + 1))
+mx_replacement(x::Int16) = ifelse(x == Int16(MX_SCALE_NAN), Int16(BF16_NAN), Int16(BF16_INF))
 
 # What a lane becomes when it is not finite after scaling. A format with
 # infinities or NaNs keeps an element that is a NaN.
-@inline not_finite(::Union{ScaledInt8, MicrofloatFormat{S, E, M, B, :none}}, mag, x) where {S, E, M, B} =
+not_finite(::Union{ScaledInt8, MicrofloatFormat{S, E, M, B, :none}}, mag, x) where {S, E, M, B} =
     lit(mag, mx_replacement(x))
-@inline not_finite(::MicrofloatFormat, mag, x) =
+not_finite(::MicrofloatFormat, mag, x) =
     select(less(mag, lit(mag, mx_replaced(x))), lit(mag, mx_replacement(x)), mag)
 
 """
@@ -193,7 +193,7 @@ The bf16 bits of the value of an MX element, given the bf16 bits `r` of the
 element and the scale code `x` of its block as an `Int16`: `r` is an `Int16` or a
 `Vec{N,Int16}`.
 """
-@inline function mx_scaled(f, r, x::Int16)
+function mx_scaled(f, r, x::Int16)
     mag = r & lit(r, 0x7fff)
     scaled = select(less(mag, lit(r, mx_overflow(x))), mag + lit(r, mx_addend(x)), not_finite(f, mag, x))
     scaled = select(less(mag, lit(r, mx_underflow(x))), lit(r, 0), scaled)
@@ -201,13 +201,13 @@ element and the scale code `x` of its block as an `Int16`: `r` is an `Int16` or 
 end
 
 # The decoded elements of block `k` of the group at byte `i`.
-@inline mx_elements(f::ScaledInt8, ::Val{8}, tile, k, i::Int, I::Int...) = bf16_bits(f, unit_bytes(tile, 0, i, I...))
-@inline mx_elements(f::MicrofloatFormat, ::Val{8}, tile, k, i::Int, I::Int...) =
+mx_elements(f::ScaledInt8, ::Val{8}, tile, k, i::Int, I::Int...) = bf16_bits(f, unit_bytes(tile, 0, i, I...))
+mx_elements(f::MicrofloatFormat, ::Val{8}, tile, k, i::Int, I::Int...) =
     bf16_bits(f, unit_bytes(tile, 0, i, I...), Val(0), extended_sign(7))
-@inline mx_elements(f, ::Val, tile, k, i::Int, I::Int...) = unpacked_bits(f, tile, k, i, I...)
+mx_elements(f, ::Val, tile, k, i::Int, I::Int...) = unpacked_bits(f, tile, k, i, I...)
 
 # Block `k` of group `g` (from 1) of the superblock at byte `i`, decoded and scaled.
-@inline function mx_block_bits(f, tile, ::Val{k}, g::Int, i::Int, I::Int...) where {k}
+function mx_block_bits(f, tile, ::Val{k}, g::Int, i::Int, I::Int...) where {k}
     bits = code_bits(f)
     scale = tile[i + mx_group_blocks(bits) * (g - 1) + (k - 1), I...]
     x = reinterpret(UInt8, scale) % Int16
