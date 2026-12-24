@@ -49,6 +49,33 @@ module TileKernels
         return nothing
     end
 
+    # A product over bands of the weights and `groups` of columns, with `x` in
+    # tiles that a memory tile holds `hold` rows of. `which` is how it is loaded:
+    # in a loop of its own, or `:shared` by the cores of a column too, `:late`
+    # from the second part on, with a bias of the core's `:own` before it, or
+    # `:twice` in the loop.
+    function held_product!(y, W, x, b, parts::Int, groups::Int, tiles, ::Val{which} = Val(:alone)) where {which}
+        tm, tn, Kp, hold = tiles
+        j, i = nt.bid(1), nt.bid(2)
+        xs = nt.eachtile(x, (Kp, tn); edge = (:overlap, :pad), hold)
+        for g in 1:groups
+            c = which === :shared ? g : 4 * (g - 1) + j
+            sums = zeros(eltype(W) === Int8 ? Int32 : Float32, tm, tn)
+            if which === :own
+                sums = sums .+ nt.load(b, (1, c), (1, tn))
+            end
+            for p in (which === :late ? 2 : 1):parts
+                w = nt.load(W, (i, p), (tm, Kp); edge = :overlap)
+                sums = muladd(w, nt.load(xs, (p, c)), sums)
+                if which === :twice
+                    sums = muladd(w, nt.load(xs, (p, c + 4)), sums)
+                end
+            end
+            nt.store(y, (i, 4 * (g - 1) + j), sums; edge = (:overlap, :pad))
+        end
+        return nothing
+    end
+
     # A dense layer with the weights and the bias as arrays of their own.
     function dense_columns!(y, W, x, b, f::F, tiles) where {F}
         tm, tn, K = tiles
@@ -792,7 +819,7 @@ end
         # tiles are padded to them, no smaller than the smallest tile, and one
         # for a tile of another element type.
         stored(T, shape, loops) = IRON.TileAccess(
-            1, :store, 1, T, shape, shape, :Undetermined, fill(:pad, length(shape)), IRON.Affine[], fill(1, loops), first(kernel.accesses).op, "",
+            1, :store, 1, T, shape, shape, :Undetermined, fill(:pad, length(shape)), 0, IRON.Affine[], fill(1, loops), first(kernel.accesses).op, "",
         )
         object(stores...) = IRON.out_object_bytes(IRON.TileAccess[stores...], BFloat16)
         @test object(stored(BFloat16, [128, 4], 1)) == 1024
@@ -915,6 +942,77 @@ end
                 @test moved == wanted
             end
         end
+    end
+
+    @testset "tiles that a memory tile holds" begin
+        product(T, tiles, which = :alone) = IRON.tile_kernel(
+            TileKernels.held_product!, Tuple{
+                nt.TileArray{T === Int8 ? Int32 : Float32, 2}, nt.TileArray{T, 2}, nt.TileArray{T, 2}, nt.TileArray{T === Int8 ? Int32 : Float32, 2},
+                Int, Int, typeof(nt.Constant(tiles)), Val{which},
+            }
+        )
+        plan(kernel, M, K, N, tiles) = IRON.plan_launch(
+            kernel; sizes = ((M, N), (M, K), (K, N), (1, N)), grid = (4, cld(M, tiles[1])), integers = (cld(K, tiles[3]), N ÷ (4 * tiles[2])),
+        )
+        held(kernel) = IRON.held_tiles([kernel], IRON.kernel_design(kernel).streams)
+        # The elements of its buffer that a pattern moves, in order, from 0.
+        elements(p) = vec([p.offset + sum((i .- 1) .* reverse(last.(p.dims))) for i in Iterators.product((1:n for n in reverse(first.(p.dims)))...)])
+        for T in (Int8, BFloat16), (M, K, N, tiles) in ((64, 256, 128, (32, 16, 32, 128)), (64, 256, 128, (32, 16, 32, 256)), (100, 192, 64, (32, 8, 64, 192)))
+            tm, tn, Kp, H = tiles
+            kernel = product(T, tiles)
+            launched = plan(kernel, M, K, N, tiles)
+            design = IRON.kernel_design(launched)
+            @test design.rows && design.held == H ÷ Kp == held(kernel)
+            strips = IRON.in_strips(design.streams, IRON.OWN_STREAM)
+            @test strips == (T === Int8)
+            # A column of the matrix, and a memory tile's order of an object of it.
+            fifo = first(IRON.tile_fifos(design).own)
+            @test length(IRON.tiletype(fifo)) == H * tn && length(fifo.consumer) == Kp * tn
+            sent(object) = vec(collect(fifo.to_stream(object)))
+            # What a row is sent in a round is the tiles that its cores load, in
+            # the order of the kernel, in runs of `H` rows of `x`.
+            stage = IRON.StageLaunch(1, launched, Dict(a => i for (i, a) in enumerate(kernel.arrays)), Dict(a => 0 for a in kernel.arrays))
+            x = reshape(0:(K * N - 1), K, N)
+            for r in (1, 4)
+                context = IRON.StreamContext(design, stage, IRON.OWN_STREAM, IRON.FIRST_ROUND, [M * N, M * K, K * N, N], 0, r)
+                parts = IRON.stream_parts(context; round = 0)
+                @test all(((b, p),) -> b == 3 && (last(p.dims)[2] == 1 && last(p.dims)[1] % H == 0), parts)
+                moved = reduce(vcat, elements(p) for (_, p) in parts)
+                arrived = reduce(vcat, sent(collect(object)) for object in Iterators.partition(moved, H * tn))
+                tile(p, g) = x[(Kp * (p - 1) + 1):(Kp * p), (tn * (4 * (g - 1) + r - 1) + 1):(tn * (4 * (g - 1) + r))]
+                own = strips ? IRON.strip_view((Kp, tn), IRON.OWN_STREAM) : identity
+                @test arrived == reduce(vcat, vec(collect(own(tile(p, g)))) for g in 1:(N ÷ (4 * tn)) for p in 1:(K ÷ Kp))
+            end
+            # The header of a row is where its cores read it, in the first tile.
+            words, _ = IRON.header_words(design, [stage])
+            bytes = H * tn * sizeof(T) ÷ 4
+            for r in 1:4
+                start = first(IRON.header_part(design, 1, r)) * sizeof(T) ÷ 4
+                object = reinterpret(T, words[(start + 1):(start + bytes)])
+                got = reinterpret(Int32, sent(collect(object)))
+                @test got[1] == 1 && got[3] == r && got[7:(6 + length(only(design.plans).fields))] == Int32[
+                    IRON.launch_value(launched.values, v) for v in only(design.plans).fields
+                ]
+            end
+        end
+        # The sizes of a launch may have no whole objects, and a kernel may load
+        # other than whole columns of tiles, or more than those of its own: the
+        # tiles are then sent as without `hold`, and so where a memory tile has
+        # no room for two objects.
+        tiles = (32, 16, 32, 128)
+        for (K, whole) in ((128, true), (384, true), (160, false), (127, false), (129, false), (132, false), (96, false))
+            @test (IRON.kernel_design(plan(product(Int8, tiles), 64, K, 64, tiles)).held > 1) == whole
+        end
+        for which in (:shared, :late, :own, :twice)
+            @test held(product(BFloat16, tiles, which)) == 1
+        end
+        @test held(product(Int8, (128, 64, 64, 1024))) == 16 && held(product(Int8, (128, 64, 64, 2048))) == 1
+        @test_throws "the `hold` of a load is the rows of whole tiles" product(Int8, (32, 16, 32, 100))
+        # Kernels of one design hold the same, or none does.
+        both(a, b) = IRON.held_tiles([a, b], IRON.kernels_design([a, b]).streams)
+        @test both(product(Int8, tiles), product(Int8, (64, 16, 32, 128))) == 4
+        @test both(product(Int8, tiles), product(Int8, (64, 16, 32, 256))) == 1
+        @test both(product(Int8, tiles), product(Int8, (64, 16, 32, 0))) == 1
     end
 
     @testset "kernels that are rejected" begin
@@ -1736,6 +1834,21 @@ if npu_present()
             columns = product[:, 1:16:64]
             @test Array(v) == BFloat16.(columns)
             @test Array(u) == BFloat16.(2 .* columns .+ Float32.(BFloat16.(columns)))
+        end
+
+        @testset "tiles that a memory tile holds" begin
+            small(T, dims...) = T === Int8 ? rand(rng, Int8(-9):Int8(9), dims...) : ints(dims...)
+            # Whole objects of 128 rows, and sizes that have none. A stage with
+            # more bands than the array has columns, and rows that are not whole.
+            for T in (Int8, BFloat16), (M, K, N) in ((64, 256, 128), (300, 128, 64), (100, 160, 64), (32, 132, 64))
+                S = T === Int8 ? Int32 : Float32
+                W, X = small(T, M, K), small(T, K, N)
+                y = NPUArray{S}(undef, M, N)
+                tiles, b = nt.Constant((32, 16, 32, 128)), NPUArray(zeros(S, 1, N))
+                K % 32 == 0 || (W[:, 129:end] .= 0)
+                quiet(() -> @npu grid = (4, cld(M, 32)) TileKernels.held_product!(y, NPUArray(W), NPUArray(X), b, K ÷ 32, N ÷ 64, tiles))
+                @test Array(y) == S.(W) * S.(X)
+            end
         end
 
         @testset "what a tile holds past the end of its array" begin

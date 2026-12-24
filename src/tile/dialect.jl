@@ -27,7 +27,7 @@ when it is loaded.
 | `nputile.bid` | `axis` | | the grid point's index along `axis`, from 1 |
 | `nputile.num_blocks` | `axis` | | the extent of the grid along `axis` |
 | `nputile.size` | `array`, `axis` | | the size of a host array along `axis` |
-| `nputile.load` | `array`, `index...` | `shape`, `step`, `padding`, `edge` | the tile of `shape` whose origin is `(index - 1) * step`; `padding` is what it holds past the end of the array, a member of `nt.PaddingMode`; `edge` says for every dimension whether it reaches past it (`:pad`) or ends with it (`:overlap`); of a matrix in low precision, whose storage is whole tiles, `:padded` and `:ended` are an `:overlap` whose last tile is stored padded, or ends with the matrix |
+| `nputile.load` | `array`, `index...` | `shape`, `step`, `padding`, `edge`, `hold` | the tile of `shape` whose origin is `(index - 1) * step`; `padding` is what it holds past the end of the array, a member of `nt.PaddingMode`; `edge` says for every dimension whether it reaches past it (`:pad`) or ends with it (`:overlap`); of a matrix in low precision, whose storage is whole tiles, `:padded` and `:ended` are an `:overlap` whose last tile is stored padded, or ends with the matrix |
 | `nputile.store` | `array`, `tile`, `index...` | `step`, `edge` | |
 | `nputile.tile` | `fill...` | | a tile of the core's own, with every element `fill` if it is given |
 | `nputile.mac` | `a`, `b`, `c` | `coded` | `c` with the product `a * b` added to it, in the memory of `c`; `a` is the codes of a tile in low precision of the type `coded`, or `coded` is `nothing`; `b` may be an `nputile.extract` that is not contiguous, whose rows are those of the product |
@@ -73,7 +73,7 @@ function register_nputile_dialect!()
     # after the passes that move it.
     RegionIR.register_kind!(
         :nputile, :load; operands = [:array, Symbol("index...")], results = 1,
-        attributes = [:shape => Tuple, :step => Tuple, :padding => Any, :edge => Tuple],
+        attributes = [:shape => Tuple, :step => Tuple, :padding => Any, :edge => Tuple, :hold => Int],
         summary = load_summary,
     )
     RegionIR.register_kind!(
@@ -263,7 +263,8 @@ function convert_calls!(ir::RegionIR.IR)
             step = val_parameter(ir, op, args[3], "step of the tiles that are loaded")
             padding = val_parameter(ir, op, args[4], "padding mode of the tiles that are loaded")
             edge = val_parameter(ir, op, args[5], "`edge` of the tiles that are loaded")
-            RegionIR.replace!(ir, op, k"nputile.load", args[1], args[6:end]...; attributes = (; shape, step, padding, edge))
+            hold = val_parameter(ir, op, args[6], "`hold` of the tiles that are loaded")
+            RegionIR.replace!(ir, op, k"nputile.load", args[1], args[7:end]...; attributes = (; shape, step, padding, edge, hold))
         elseif f === store_tile
             step = val_parameter(ir, op, args[3], "step of the tiles that are stored")
             edge = val_parameter(ir, op, args[4], "`edge` of the tiles that are stored")
@@ -327,6 +328,9 @@ function tile_problem(ir::RegionIR.IR, op::RegionIR.Op)
         (length(edge) == ndims(A) && all(in((:pad, :overlap, :padded, :ended)), edge)) ||
             return "the edge of a $what is `:pad` or `:overlap`, or `:padded` or `:ended` of a matrix in low precision, for every dimension of its array"
         all(o -> type(o) === Int, index) || return "the indices of a $what are `Int`s"
+        hold = k == k"nputile.load" ? RegionIR.attributes(ir, op).hold : 0
+        (hold == 0 || (hold > 0 && ndims(A) == 2 && step[1] == first(size(T)) && hold % first(size(T)) == 0)) ||
+            return "the `hold` of a load is the rows of whole tiles of a matrix that do not overlap; got $hold for a tile of $(size(T)), $(step) apart"
     elseif k == k"nputile.tile"
         T = RegionIR.type(ir, RegionIR.result(ir, op))
         (T isa DataType && T <: Tile) || return "a tile of a core has constant sizes; got a $T"

@@ -197,15 +197,16 @@ const TILE_DESIGNS = Dict{Any, CompiledTileDesign}()
 kernel_identity(kernel::TileKernel) = kernel.id
 
 """
-    compiled_tile_design(kernels) -> CompiledTileDesign
+    compiled_tile_design(kernels; held = 1) -> CompiledTileDesign
 
-The design that runs `kernels` (analyzed tile kernels), compiled. A design
+The design that runs `kernels` (analyzed tile kernels), compiled, whose memory
+tiles hold `held` tiles of a row (see [`held_tiles`](@ref)). A design
 that does not fit a core is an error that names what does not fit.
 """
-function compiled_tile_design(kernels::Vector{TileKernel})
+function compiled_tile_design(kernels::Vector{TileKernel}; held::Int = 1)
     names = join(("`$(k.f)`" for k in kernels), ", ")
     return try
-        built_tile_design(kernels)
+        built_tile_design(kernels; held)
     catch e
         e isa ProgramOverflow && throw(
             KernelError("the code of the tile kernels $names does not fit the program memory of a core: $(sprint(showerror, e))")
@@ -230,17 +231,17 @@ end
 # The design of `compiled_tile_design`, with the `ProgramOverflow` or the
 # `StackShortfall` of a build that does not fit a core as it is thrown, over
 # rows if `rows` (see `over_rows`).
-function built_tile_design(kernels::Vector{TileKernel}; rows::Bool = over_rows(kernels))
-    key = (map(kernel_identity, kernels)..., rows)
+function built_tile_design(kernels::Vector{TileKernel}; rows::Bool = over_rows(kernels), held::Int = 1)
+    key = (map(kernel_identity, kernels)..., rows, held)
     # A build takes `aiecc` a while: only the tasks that ask for this design wait for it.
     return once!(TILE_DESIGNS, key) do
-        design = TileDesign(core_plans(kernels); rows)
+        design = TileDesign(core_plans(kernels); rows, held)
         compiled = try
             compiled_design(design)
         catch e
             # Products that are less code, and slower, where that is a choice.
             (e isa ProgramOverflow && any(compacts, kernels)) || rethrow()
-            design = TileDesign(core_plans(kernels; compact = true); rows)
+            design = TileDesign(core_plans(kernels; compact = true); rows, held)
             compiled_design(design)
         end
         CompiledTileDesign(
@@ -446,15 +447,36 @@ function new_launch(
             launches of it"
         )
     )
-    if design === nothing
-        design = compiled_tile_design(unique(kernel_identity, TileKernel[s.kernel for s in stages]))
-    end
+    design === nothing && (design = launch_design(stages, arrays))
     kinds = stage_kinds(design, stages)
     key = (
         kinds, map(s -> s.grid, stages), map(s -> s.integers, stages), map(size, arrays), map(eltype, arrays),
         map(s -> s.arrays, stages), whole_stores,
     )
     return @lock design.lock get!(() -> make_launch(design, kinds, stages, arrays; whole_stores), design.sequences, key)
+end
+
+# The design made for the kernels of a launch of `stages` on `arrays`.
+function launch_design(stages::Vector{TileStage}, arrays::Vector{NPUArray})
+    kernels = unique(kernel_identity, TileKernel[s.kernel for s in stages])
+    return compiled_tile_design(kernels; held = held_tiles(kernels, stages, map(size, arrays)))
+end
+
+# How many tiles of a row the memory tiles hold in the design of `kernels` for a
+# launch of `stages` on arrays of `sizes`: as many as the design can, or 1 if a
+# stage does not have whole objects of them.
+function held_tiles(kernels::Vector{TileKernel}, stages::Vector{TileStage}, sizes::Vector)
+    (over_rows(kernels) && any(kernel -> any(a -> a.hold > 0, kernel.accesses), kernels)) || return 1
+    held = held_tiles(kernels, first(core_plans(kernels)).streams)
+    held == 1 && return 1
+    whole = all(stages) do stage
+        plan = plan_launch(
+            stage.kernel; sizes = [sizes[b] for b in stage.arrays], stage.grid, stage.integers,
+            reach = grid_reach(stage.grid, in_place(stage.kernel)),
+        )
+        holds_whole(plan, held)
+    end
+    return whole ? held : 1
 end
 
 # The kind that the kernel of each of `stages` is in `design`.
@@ -532,6 +554,9 @@ function launch_parts(design::CompiledTileDesign, kinds, stages::Vector{TileStag
             for (kind, planned, of) in zip(kinds, plans, buffers)
     ]
     d = design.design
+    d.held == 1 || all(planned -> holds_whole(planned, d.held), plans) || throw(
+        KernelError("the memory tiles of the design of this launch hold $(d.held) tiles of a row at a time, and an array of it does not have whole objects of them")
+    )
     H = d.streams.eltypes[OWN_STREAM]
     layout = header_layout(d, length(launched))
     lengths = fill(layout.length, TILE_BUFFERS)

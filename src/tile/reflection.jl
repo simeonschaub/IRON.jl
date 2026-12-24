@@ -49,8 +49,13 @@ end
 
 # --- what a call compiles to ----------------------------------------------------------------
 
-# The design of one kernel alone, not compiled.
+# The design of one kernel alone, not compiled, and of its launch `plan`.
 kernel_design(kernel::TileKernel) = kernels_design(TileKernel[kernel])
+function kernel_design(plan::LaunchPlan)
+    kernels = TileKernel[plan.kernel]
+    held = over_rows(kernels) ? held_tiles(kernels, first(core_plans(kernels)).streams) : 1
+    return kernels_design(kernels; held = held > 1 && holds_whole(plan, held) ? held : 1)
+end
 
 # The names that the method of `kernel` has for its array arguments, for a
 # report; an array that is one of a method's trailing `args...` is `arg` with
@@ -103,8 +108,8 @@ function launched_calls(f, args::Tuple; grid = nothing)
 end
 
 # The design of `kernels` alone, not compiled.
-function kernels_design(kernels::Vector{TileKernel})
-    return TileDesign(core_plans(kernels); rows = over_rows(kernels))
+function kernels_design(kernels::Vector{TileKernel}; held::Int = 1)
+    return TileDesign(core_plans(kernels); rows = over_rows(kernels), held)
 end
 
 function NPUTile.report(io::IO, call::TileCall; program::Bool = false)
@@ -113,7 +118,7 @@ function NPUTile.report(io::IO, call::TileCall; program::Bool = false)
         kernel; sizes = map(size, array_arguments(call)), call.grid, integers = integer_values(call),
         reach = grid_reach(call.grid, in_place(kernel)),
     )
-    design = kernel_design(kernel)
+    design = kernel_design(plan)
     core = only(design.plans)
     streams = design.streams
     names = argument_names(kernel)
@@ -131,6 +136,10 @@ function NPUTile.report(io::IO, call::TileCall; program::Bool = false)
         end
         slot == SHARED_STREAM && print(io, "; sent once to each column of cores")
         slot == OWN_STREAM && design.rows && print(io, "; sent once to each row of cores")
+        a.hold > 0 && print(
+            io, design.held > 1 ? "; a memory tile holds $(a.hold) rows of them" :
+                "; `hold = $(a.hold)` is not used, as the tiles are not those of a row, or not whole runs of them",
+        )
         object = streams.chunks[slot] * sizeof(streams.eltypes[slot])
         padding = mod(-tile_bytes(a), object)
         tile_bytes(a) > object && print(io, "; in ", tile_bytes(a) ÷ object, " objects of ", object, " bytes")
@@ -221,9 +230,18 @@ function structured_call(f, args::Tuple; io::IO = stdout, grid = nothing, design
     return nothing
 end
 
+# The stages that the calls of `f(args...)` launch, and the arrays of the launch.
+function launched_stages(f, args::Tuple; grid = nothing)
+    calls = launched_calls(f, args; grid)
+    arrays = NPUArray[a for a in unique(objectid, reduce(vcat, map(array_arguments, calls)))]
+    return TileStage[TileStage(analyzed(call), call, arrays) for call in calls], arrays
+end
+
 function mlir_call(f, args::Tuple; io::IO = stdout, grid = nothing, design = nothing)
     if design === nothing
-        design = kernels_design(unique(kernel_identity, map(analyzed, launched_calls(f, args; grid))))
+        stages, arrays = launched_stages(f, args; grid)
+        kernels = unique(kernel_identity, TileKernel[s.kernel for s in stages])
+        design = kernels_design(kernels; held = held_tiles(kernels, stages, map(size, arrays)))
     else
         design = design.design
     end
@@ -232,11 +250,8 @@ function mlir_call(f, args::Tuple; io::IO = stdout, grid = nothing, design = not
 end
 
 function sequence_call(f, args::Tuple; io::IO = stdout, grid = nothing, design = nothing)
-    calls = launched_calls(f, args; grid)
-    kernels = TileKernel[analyzed(call) for call in calls]
-    design === nothing && (design = compiled_tile_design(unique(kernel_identity, kernels)))
-    arrays = unique(objectid, reduce(vcat, map(array_arguments, calls)))
-    stages = TileStage[TileStage(kernel, call, arrays) for (kernel, call) in zip(kernels, calls)]
+    stages, arrays = launched_stages(f, args; grid)
+    design === nothing && (design = launch_design(stages, arrays))
     println(io, generate_sequence(launch_parts(design, stage_kinds(design, stages), stages, arrays).program))
     return nothing
 end

@@ -1128,11 +1128,12 @@ Word `i` of an object of a stream as 32 bits, the low elements first.
     end
 end
 
-# The objects of a stream of `T` in chunks of `X` that a header of `words` words takes.
-header_objects(::Type{T}, X::Int, words::Int) where {T} = cld(4 * words, X * sizeof(T))
+# The objects of a stream of `T` in chunks of `X` that a header of `words` words
+# takes, where the host sends `held` of them at a time (see `held_tiles`).
+header_objects(::Type{T}, X::Int, words::Int, held::Int = 1) where {T} = cld(cld(4 * words, X * sizeof(T)), held) * held
 
 # Read the header of a stage, which is the next objects of `own`, into `words`.
-@inline function read_header!(words::Tile{Int32, Tuple{W}}, own::FifoHandle{P, Port, Tile{T, Tuple{X}}}) where {W, P, Port, T, X}
+@inline function read_header!(words::Tile{Int32, Tuple{W}}, own::FifoHandle{P, Port, Tile{T, Tuple{X}}}, ::Val{Held}) where {W, P, Port, T, X, Held}
     per = X * sizeof(T) ÷ 4
     for o in 0:(header_objects(T, X, W) - 1)
         h = acquire!(own)
@@ -1141,6 +1142,8 @@ header_objects(::Type{T}, X::Int, words::Int) where {T} = cld(4 * words, X * siz
         end
         release!(own)
     end
+    # What the host sends with them.
+    drain!(own, header_objects(T, X, W, Held) - header_objects(T, X, W))
     return nothing
 end
 
@@ -1273,10 +1276,12 @@ const TILE_POOL = 24
 
 # The body of `tile_core` for kernels with `keys` and the buffers `pool`.
 function tile_core_body(keys, pool)
-    # A design over rows (see `row_kernel`) sends the rounds on the shared stream.
-    rows = first(keys) === :rows
+    # A design over rows (see `row_kernel`) sends the rounds on the shared
+    # stream, and its keys start with how many tiles a memory tile holds.
+    rows = first(keys) isa Int
+    held = rows ? first(keys) : 1
     rows && (keys = Base.tail(keys))
-    body = Expr(:block, :(read_header!(words, own)))
+    body = Expr(:block, :(read_header!(words, own, Val($held))))
     rows && push!(body.args, :(left = read_rounds!(words, shared)))
     push!(body.args, :(kind = words[1]))
     for (i, key) in enumerate(keys)

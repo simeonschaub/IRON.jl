@@ -98,14 +98,15 @@ end
 
 @inline function eachtile(
         a::QuantizedTileArray{T, Chunk, State, N}, shape::NTuple{N, Integer};
-        step::NTuple{N, Integer} = shape, padding_mode = PaddingMode.Zero, edge = :pad,
+        step::NTuple{N, Integer} = shape, padding_mode = PaddingMode.Zero, edge = :pad, hold::Integer = 0,
     ) where {T, Chunk, State, N}
+    hold == 0 || kernel_problem("a memory tile does not hold several tiles of a matrix in low precision: load it without `hold`")
     dims, steps, ends = map(Int, shape), map(Int, step), edges(edge, Val(N))
     mode = padding(padding(padding_mode), ends)
     mode === PaddingMode.Zero || kernel_problem("a matrix in low precision is padded with zeros, so its tiles take no `padding_mode`")
     view = TiledView{
         TileArray{T, N}, chunk_size(Chunk, dims), chunk_size(Chunk, steps), PaddingMode.Zero,
-        stored_edges(a, Val(dims), Val(steps), Val(ends)),
+        stored_edges(a, Val(dims), Val(steps), Val(ends)), 0,
     }(a.codes)
     return QuantizedTiles{T, dims, typeof(view)}(view)
 end

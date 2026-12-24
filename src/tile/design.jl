@@ -32,7 +32,9 @@ the position of each being its kind in a header, `streams` the streams of a
 core, `words` the words of a header, and `pool` the buffers of a core.
 `results` is how many objects a core has on its stream of results: two, so that
 it computes the next while one is sent, or one where its memory has no room for
-two, and then it waits for each to be sent.
+two, and then it waits for each to be sent. `held` is how many tiles of a core's
+own an object of the host's has, which a memory tile holds: 1, or more in a
+design over rows (see [`held_tiles`](@ref)).
 """
 struct TileDesign
     plans::Vector{CorePlan}
@@ -43,6 +45,7 @@ struct TileDesign
     pool::Vector{Type}
     stack::Int
     results::Int
+    held::Int
 end
 
 aligned_bytes(bytes::Integer) = cld(bytes, 64) * 64
@@ -62,7 +65,7 @@ function core_bytes(streams::CoreStreams, pool::Vector{Type}, words::Int; shared
     return (; fifos, buffers, header, total = fifos + buffers + header)
 end
 
-function TileDesign(plans::Vector{CorePlan}; rows::Bool = false)
+function TileDesign(plans::Vector{CorePlan}; rows::Bool = false, held::Int = 1)
     isempty(plans) && error("IRON: a tile design runs at least one kernel")
     streams = first(plans).streams
     all(p -> p.streams == streams, plans) || error("IRON: the kernels of a tile design are planned for the same streams")
@@ -96,7 +99,80 @@ function TileDesign(plans::Vector{CorePlan}; rows::Bool = false)
         )
     )
     stack = TILE_STACK + (CORE_MEMORY - used.total - TILE_STACK - TILE_CORE_DATA) ÷ 64 * 64
-    return TileDesign(plans, streams, shared, rows, words, pool, stack, results)
+    held == 1 || rows || error("IRON: only a design over rows has several tiles in an object of the host's")
+    return TileDesign(plans, streams, shared, rows, words, pool, stack, results, held)
+end
+
+# The memory of a memory tile, in bytes.
+const MEMORY_TILE_BYTES = 512 * 1024
+
+# The bytes that a memory tile needs which has the stream of a row, in objects of
+# `row` bytes, besides those of its column: two objects of each, of `shared` bytes
+# and of `out` bytes from every core.
+memory_tile_bytes(row::Int, shared::Int, out::Int) = 2 * (row + shared + CORE_ROWS * out)
+memory_tile_bytes(s::CoreStreams, held::Int) =
+    memory_tile_bytes(held * chunk_bytes(s, OWN_STREAM), chunk_bytes(s, SHARED_STREAM), chunk_bytes(s, OUT_STREAM))
+
+# How a memory tile puts an object of `held` tiles of a core's own, each a
+# matrix of `rows x columns`, whose columns are those of all tiles, in the order
+# of the tiles.
+held_view((rows, columns)::Tuple{Int, Int}, held::Int) =
+    x -> PermutedDimsArray(reshape(x, rows, held, columns), (1, 3, 2))
+
+"""
+    held_tiles(kernels, streams) -> Int
+
+How many tiles of a core's own an object of the host's can have in a design over
+rows for `kernels` with `streams`, which a memory tile then holds and sends one
+after the other: as many as the `hold` of the loads on that stream has (see
+[`nt.load`](@ref)), or 1 if the design cannot. All those loads have to have
+the same tiles, each an object of the stream, and the same `hold`, and each
+is alone in the innermost loop around it, which goes over the tiles of rows
+from the first; and the memory tile needs room for two such objects. Whether
+the sizes of a launch allow it is up to [`holds_whole`](@ref).
+"""
+function held_tiles(kernels::Vector{TileKernel}, streams::CoreStreams)
+    found = Set{Tuple{Int, Vector{Int}, Type}}()
+    for kernel in kernels
+        own = filter(a -> access_slot(a) == OWN_STREAM, kernel.accesses)
+        for a in own
+            (a.hold > 0 && !isempty(a.loops) && tile_bytes(a) == chunk_bytes(streams, OWN_STREAM)) || return 1
+            loop = last(a.loops)
+            steps(i) = coefficient(i, LoopCounter(loop))
+            (a.index[1] == Affine(1, Dict{IndexVariable, Int}(LoopCounter(loop) => 1)) && steps(a.index[2]) == 0) || return 1
+            any(b -> b.number != a.number && loop in b.loops, own) && return 1
+            push!(found, (a.hold, a.shape, a.eltype))
+        end
+    end
+    length(found) == 1 || return 1
+    hold, shape, T = only(found)
+    held = hold ÷ first(shape)
+    memory_tile_bytes(streams, held) <= MEMORY_TILE_BYTES || return 1
+    order = in_strips(streams, OWN_STREAM) ? strip_view((hold, shape[2]), OWN_STREAM) : held_view(Tuple(shape), held)
+    return memory_tile_walks(order, held * prod(shape), T) ? held : 1
+end
+
+# Whether the DMA of a memory tile reads an object of `len` elements of `T` as `order` has it.
+function memory_tile_walks(order, len::Int, ::Type{T}) where {T}
+    return try
+        hardware_dims(access_pattern(order, (len,)), T, MEMTILE_DMA; what = "an object of several tiles")
+        true
+    catch e
+        e isa ErrorException || rethrow()
+        false
+    end
+end
+
+"""
+    holds_whole(plan, held) -> Bool
+
+Whether the tiles that a core loads of its own in the launch `plan` are whole
+objects of `held` tiles, none of which reaches past its array.
+"""
+holds_whole(plan::LaunchPlan, held::Int) = all(plan.mappings) do m
+    a = m.access
+    access_slot(a) == OWN_STREAM || return true
+    return last(m.trips) % held == 0 && last(m.trips) * a.shape[1] <= m.dims[1]
 end
 
 # The column whose shim and memory tile carry the stream of row `r` of a
@@ -181,10 +257,16 @@ function tile_fifos(design::TileDesign)
     # starts at, of a memory tile or for results of the core, reorders them.
     order(slot) = in_strips(s, slot) ? strip_view(s.strips[slot], slot) : nothing
     own, shared, out = map(order, (OWN_STREAM, SHARED_STREAM, OUT_STREAM))
+    # What the host sends a row at a time.
+    row = Tile{s.eltypes[OWN_STREAM], Tuple{design.held * s.chunks[OWN_STREAM]}}
+    if design.held > 1
+        tile = own_shape(design)
+        own = in_strips(s, OWN_STREAM) ? strip_view((design.held * tile[1], tile[2]), OWN_STREAM) : held_view(tile, design.held)
+    end
     return (;
-        own_in = design.rows ? ObjectFifo[ObjectFifo{stream_tile(s, OWN_STREAM)}("row_in$r") for r in rows] :
+        own_in = design.rows ? ObjectFifo[ObjectFifo{row}("row_in$r") for r in rows] :
             ObjectFifo[ObjectFifo{wide(OWN_STREAM)}("own_in$c") for c in cols],
-        own = design.rows ? ObjectFifo[ObjectFifo{stream_tile(s, OWN_STREAM)}("row$r"; to_stream = own) for r in rows] :
+        own = design.rows ? ObjectFifo[ObjectFifo{row}("row$r"; consumer = stream_tile(s, OWN_STREAM), to_stream = own) for r in rows] :
             ObjectFifo[ObjectFifo{stream_tile(s, OWN_STREAM)}("own$(r)_$c"; to_stream = own) for r in rows, c in cols],
         shared_in = ObjectFifo[ObjectFifo{stream_tile(s, SHARED_STREAM)}("shared_in$c") for c in cols if design.shared],
         shared = ObjectFifo[ObjectFifo{stream_tile(s, SHARED_STREAM)}("shared$c"; to_stream = shared) for c in cols if design.shared],
@@ -193,13 +275,18 @@ function tile_fifos(design::TileDesign)
     )
 end
 
+# The rows and columns of the tiles of a core's own in a design whose memory
+# tiles hold several of them, which are all the same.
+own_shape(design::TileDesign) =
+    Tuple{Int, Int}(first(a for p in design.plans for a in p.kernel.accesses if access_slot(a) == OWN_STREAM).shape)
+
 # The workers and links of a tile design, in a new runtime.
 function tile_runtime(design::TileDesign)
     f = tile_fifos(design)
     rt = Runtime()
     keys = Tuple(p.key for p in design.plans)
     # A core of a design over rows reads the rounds of its column from the shared stream.
-    design.rows && (keys = (:rows, keys...))
+    design.rows && (keys = (design.held, keys...))
     for c in 1:CORE_COLUMNS, r in 1:CORE_ROWS
         own = design.rows ? f.own[r] : f.own[r, c]
         endpoints = design.shared ? [consumer(own), consumer(f.shared[c]), producer(f.out[r, c])] :
@@ -455,14 +542,30 @@ StreamContext(design, stage, slot, share, lengths, filler) = StreamContext(desig
 const ROUND = 0
 
 stream_eltype(ctx::StreamContext) = ctx.design.streams.eltypes[ctx.slot]
-stream_chunk(ctx::StreamContext) = ctx.design.streams.chunks[ctx.slot]
+# The elements that an object of the host's has for a core.
+stream_chunk(ctx::StreamContext) = ctx.design.streams.chunks[ctx.slot] * tiles_held(ctx)
+# The tiles of a core's own that a memory tile holds, on the stream of `ctx`.
+tiles_held(ctx::StreamContext) = ctx.slot == OWN_STREAM ? ctx.design.held : 1
 per_core(ctx::StreamContext) = ctx.slot != SHARED_STREAM
 
 function mapping_of(ctx::StreamContext, access::Int)
     for m in ctx.stage.plan.mappings
-        m.access.number == access && return m
+        m.access.number == access && return tiles_held(ctx) == 1 ? m : held_mapping(m, tiles_held(ctx))
     end
     error("IRON: a launch has no mapping for an access it makes")
+end
+
+# `m`, a load of tiles of a matrix one after another, as one of tiles of as many
+# rows as `held` of them have.
+function held_mapping(m::TileMapping, held::Int)
+    a = m.access
+    taller(dims) = [held * dims[1]; dims[2:end]]
+    access = TileAccess(
+        a.number, a.kind, a.arg, a.eltype, taller(a.shape), taller(a.step), a.padding, a.edge, a.hold, a.index, a.loops, a.op, a.line,
+    )
+    # They are whole (see `holds_whole`).
+    ends = [typemax(Int); m.last[2:end]]
+    return TileMapping(access, m.dims, m.padded, m.axes, m.shared, m.counters, m.trips, m.values, m.farthest, ends)
 end
 
 # Merge the dimensions of a pattern, the outermost first: one that steps over
@@ -498,7 +601,10 @@ end
 cores_of(ctx::StreamContext) = per_core(ctx) && ctx.core == 0 ? CORE_ROWS : 1
 # The cores whose tiles an object of the stream of `ctx` has, by their row.
 core_rows(ctx::StreamContext) = ctx.core > 0 ? (ctx.core:ctx.core) : (1:cores_of(ctx))
-iterations(ctx::StreamContext, l::Int) = l == ROUND ? ctx.share.rounds : ctx.stage.plan.trips[l]
+iterations(ctx::StreamContext, l::Int) = l == ROUND ? ctx.share.rounds : ctx.stage.plan.trips[l] ÷ (goes_over_held(ctx, l) ? tiles_held(ctx) : 1)
+# Whether loop `l` goes over the tiles that a memory tile holds on the stream of `ctx`.
+goes_over_held(ctx::StreamContext, l::Int) =
+    tiles_held(ctx) > 1 && any(a -> access_slot(a) == OWN_STREAM && last(a.loops) == l, ctx.stage.plan.kernel.accesses)
 
 # `values` for core `r` of the column, where those of the grid are of its first.
 function core_values(values::Dict{IndexVariable, Int}, r::Int)
@@ -880,7 +986,7 @@ sent_again(stage::StageLaunch, share) = same_rounds(stage, SHARED_STREAM) ? shar
 # take: the objects of a header for each of its four cores.
 function header_elements(design::TileDesign)
     T, X = design.streams.eltypes[OWN_STREAM], design.streams.chunks[OWN_STREAM]
-    return CORE_ROWS * header_objects(T, X, design.words) * X
+    return CORE_ROWS * header_objects(T, X, design.words, design.held) * X
 end
 
 # The elements of the header buffer that the words of the rounds of one column
@@ -959,6 +1065,15 @@ function header_words(design::TileDesign, stages::Vector{StageLaunch})
     objects = header_objects(T, X, design.words)
     # Where the host puts word `w` of an object of the stream `slot`.
     placed(slot, w) = in_strips(design.streams, slot) ? column_word(design.streams.strips[slot]..., w) : w
+    # The same of the headers of a row, whose objects may have several tiles.
+    row_word(w) = w
+    if design.held > 1
+        rows, columns = own_shape(design)
+        row_word = in_strips(design.streams, OWN_STREAM) ? w -> column_word(design.held * rows, columns, w) :
+            w -> held_word(rows * sizeof(T) ÷ 4, columns, design.held, w)
+    elseif design.rows
+        row_word = w -> placed(OWN_STREAM, w)
+    end
     floats = Vector{Vector{Int}}[]
     for (index, stage) in enumerate(stages)
         plan = design.plans[stage.kind]
@@ -984,7 +1099,8 @@ function header_words(design::TileDesign, stages::Vector{StageLaunch})
                 # The rounds are those of the column (see `COLUMN_WORDS`).
                 header = Int32[stage.kind, 0, r, 0, 0, 0, fields...]
                 start = first(header_part(design, index, r)) * sizeof(T) ÷ 4
-                place(w) = ((o, k) = divrem(w - 1, per); start + o * per + placed(OWN_STREAM, k + 1))
+                sent = design.held * per
+                place(w) = ((o, k) = divrem(w - 1, sent); start + o * sent + row_word(k + 1))
                 for (w, word) in enumerate(header)
                     words[place(w)] = word
                 end
@@ -1021,6 +1137,14 @@ function header_words(design::TileDesign, stages::Vector{StageLaunch})
 end
 
 # --- the runtime sequence of a launch -----------------------------------------------------
+
+# The word that a memory tile sends as word `w` of an object of `held` tiles, each
+# with `columns` columns of `rows` words (see `held_view`).
+function held_word(rows::Int, columns::Int, held::Int, w::Int)
+    tile, rest = divrem(w - 1, rows * columns)
+    c, r = divrem(rest, rows)
+    return c * rows * held + tile * rows + r + 1
+end
 
 # The most parts of the transfers of one column of a stage that are started
 # together: a shim tile has `SHIM_DESCRIPTORS` buffer descriptors.
@@ -1124,12 +1248,12 @@ function rows_by_round!(issue, descriptors, issued, design::TileDesign, stage::S
         # shim tiles, and the sequence waits for none of them before all are
         # started.
         whole = [[stream_parts(stream.context(slot); round = s <= CORE_ROWS ? 0 : t) for slot in stream.slots] for (s, stream) in enumerate(streams)]
-        held = Dict{Int, Int}()
+        used = Dict{Int, Int}()
         for (stream, parts) in zip(streams, whole), (slot, some) in zip(stream.slots, parts)
             tile = shim_of(stream.endpoint(slot))
-            held[tile] = get(held, tile, 0) + length(some)
+            used[tile] = get(used, tile, 0) + length(some)
         end
-        if all(<=(WHOLE_STAGE_PARTS), values(held))
+        if all(<=(WHOLE_STAGE_PARTS), values(used))
             started = Transfer[]
             for (stream, parts) in zip(streams, whole), (slot, some) in zip(stream.slots, parts)
                 isempty(some) || push!(started, issue(stream.endpoint(slot), some))
@@ -1148,8 +1272,16 @@ function rows_by_round!(issue, descriptors, issued, design::TileDesign, stage::S
                 slot = access_slot(kernel.accesses[access])
                 slot in stream.slots || return
                 ctx = stream.context(slot)
-                parts = access_parts(ctx, mapping_of(ctx, access), values)::Vector
                 at = get(open, slot, 0)
+                held = tiles_held(ctx)
+                if held > 1
+                    # The first of the tiles of an object is the one it is started for.
+                    counter = LoopCounter(last(kernel.accesses[access].loops))
+                    object, tile = divrem(values[counter], held)
+                    tile == 0 || (pieces[at] = merge(pieces[at], (; last = index)); return)
+                    values = merge(values, Dict{IndexVariable, Int}(counter => object))
+                end
+                parts = access_parts(ctx, mapping_of(ctx, access), values)::Vector
                 if at > 0 && length(pieces[at].parts) + length(parts) <= ROUND_PARTS
                     append!(pieces[at].parts, parts)
                     pieces[at] = merge(pieces[at], (; last = index))

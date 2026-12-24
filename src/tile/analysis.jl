@@ -95,7 +95,8 @@ member of `nt.PaddingMode` that a load names, as a `Symbol`, and `edge` is
 `:pad` or `:overlap` for every dimension (see [`nt.load`](@ref)), or for a
 matrix in low precision, which is stored as whole tiles, what an `:overlap` is
 in its storage: `:ended` if its last tile ends with the matrix, and `:padded`
-if that is padded.
+if that is padded. `hold` is how many rows a memory tile holds of a matrix that
+is loaded, or 0.
 """
 struct TileAccess
     number::Int
@@ -106,6 +107,7 @@ struct TileAccess
     step::Vector{Int}
     padding::Symbol
     edge::Vector{Symbol}
+    hold::Int
     index::Vector{Affine}
     loops::Vector{Int}
     op::RegionIR.Op
@@ -399,8 +401,8 @@ function read_access!(r::KernelReader, op::RegionIR.Op, kind::Symbol, nest::Vect
         r.problems,
         "the load at $line has the padding mode `$padding`, which is for arrays of floats: the array is of $(eltype(A))",
     )
-    number = length(r.accesses) + 1
-    push!(r.accesses, TileAccess(number, kind, root - 2, eltype(A), shape, step, padding, collect(Symbol, attributes.edge), index, copy(nest), op, line))
+    number, hold = length(r.accesses) + 1, kind === :load ? Int(attributes.hold) : 0
+    push!(r.accesses, TileAccess(number, kind, root - 2, eltype(A), shape, step, padding, collect(Symbol, attributes.edge), hold, index, copy(nest), op, line))
     return AccessNode(number)
 end
 

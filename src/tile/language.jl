@@ -69,8 +69,9 @@ end
 
 # `nt.eachtile`'s result: tiles of `Shape` whose origins are `Step` elements
 # apart, loaded with the padding mode `Padding`, with an `Edge` for every
-# dimension, `:pad` or `:overlap`.
-struct TiledView{A, Shape, Step, Padding, Edge}
+# dimension, `:pad` or `:overlap`, and `Hold` rows at a time in a memory tile
+# (0: as they are loaded).
+struct TiledView{A, Shape, Step, Padding, Edge, Hold}
     parent::A
 end
 
@@ -80,8 +81,8 @@ end
 @intrinsic block_count(axis::Int)::Int
 @intrinsic array_size(a::TileArray, axis::Int)::Int
 @intrinsic load_tile(
-    a::TileArray{T}, ::Val{Shape}, ::Val{Step}, ::Val{Padding}, ::Val{Edge}, index::Int...,
-)::Tile{T, Tuple{Shape...}} where {T, Shape, Step, Padding, Edge}
+    a::TileArray{T}, ::Val{Shape}, ::Val{Step}, ::Val{Padding}, ::Val{Edge}, ::Val{Hold}, index::Int...,
+)::Tile{T, Tuple{Shape...}} where {T, Shape, Step, Padding, Edge, Hold}
 @intrinsic store_tile(a::TileArray, tile::Tile, ::Val{Step}, ::Val{Edge}, index::Int...)::Nothing where {Step, Edge}
 @intrinsic new_tile(::Type{R})::R where {R <: Tile}
 
@@ -193,8 +194,8 @@ The tiles of `shape` along `axis` of `A`: `cld(size(A, axis), shape[axis])`.
 @inline check_keywords(::@NamedTuple{}) = nothing
 @inline check_keywords(::NamedTuple) = kernel_problem(
     "`nt.load` and `nt.store` take `index`, `shape`, `tile` and `padding_mode` of cuTile.jl's keywords, `edge`, \
-    and no other: there are no hints for a transfer. The tiles of `nt.eachtile` have the `padding_mode` and the \
-    `edge` it is given"
+    for a load `hold`, and no other: there are no hints for a transfer. The tiles of `nt.eachtile` have the \
+    `padding_mode`, the `edge` and the `hold` it is given"
 )
 
 @inline padding(mode::PaddingMode.T) = mode
@@ -220,8 +221,8 @@ The tiles of `shape` along `axis` of `A`: `cld(size(A, axis), shape[axis])`.
     )
 
 """
-    nt.load(A, index, shape; padding_mode = nt.PaddingMode.Zero, edge = :pad) -> Tile
-    nt.load(nt.eachtile(A, shape; step, padding_mode, edge), index) -> Tile
+    nt.load(A, index, shape; padding_mode = nt.PaddingMode.Zero, edge = :pad, hold = 0) -> Tile
+    nt.load(nt.eachtile(A, shape; step, padding_mode, edge, hold), index) -> Tile
     nt.load(A; index, shape) -> Tile
 
 The tile of `shape` at tile index `index` of `A`: the elements
@@ -260,20 +261,31 @@ An array that does not hold whole tiles is padded although `edge` is `:overlap`
 
 The report of `@device_code_tiles` says for
 every load and store whether its last tile overlaps or its array is padded, and why.
+
+`hold` is for a loop over the tiles of rows of a matrix, and makes a launch
+faster that waits for them: the host sends `hold` rows of the columns of a tile
+at a time, in longer runs of memory, and a memory tile of the array holds them
+and sends the cores their tiles. It is a number of rows that whole tiles have.
+It changes no value, and is used where the cores of each row of the array share
+the tiles (the index depends on `nt.bid(1)` and not on `nt.bid(2)`), the loop
+is the innermost one around the load and goes over the tiles from the first,
+all that a core loads of its own has the same tiles and `hold`, and `hold`
+divides the rows; otherwise the tiles are sent as without it. The report says
+which.
 """
 @inline function load(
         a::TileArray{T, N}, index, shape::NTuple{N, Integer};
-        padding_mode = PaddingMode.Zero, edge = :pad, unsupported...,
+        padding_mode = PaddingMode.Zero, edge = :pad, hold::Integer = 0, unsupported...,
     ) where {T, N}
     check_keywords(values(unsupported))
     dims, mode, ends = map(Int, shape), padding(padding_mode), edges(edge, Val(N))
-    return load_tile(a, Val(dims), Val(dims), Val(padding(mode, ends)), Val(ends), tile_index(index)...)
+    return load_tile(a, Val(dims), Val(dims), Val(padding(mode, ends)), Val(ends), Val(Int(hold)), tile_index(index)...)
 end
 @inline function load(
-        v::TiledView{A, Shape, Step, Padding, Edge}, index; unsupported...,
-    ) where {A, Shape, Step, Padding, Edge}
+        v::TiledView{A, Shape, Step, Padding, Edge, Hold}, index; unsupported...,
+    ) where {A, Shape, Step, Padding, Edge, Hold}
     check_keywords(values(unsupported))
-    return load_tile(v.parent, Val(Shape), Val(Step), Val(Padding), Val(Edge), tile_index(index)...)
+    return load_tile(v.parent, Val(Shape), Val(Step), Val(Padding), Val(Edge), Val(Hold), tile_index(index)...)
 end
 @inline load(a::TileArray; index, shape, unsupported...) = load(a, index, shape; unsupported...)
 @inline load(v::TiledView; index, unsupported...) = load(v, index; unsupported...)
@@ -317,22 +329,23 @@ end
 @inline store(v::TiledView; index, tile, unsupported...) = store(v, index, tile; unsupported...)
 
 """
-    nt.eachtile(A, shape; step = shape, padding_mode = nt.PaddingMode.Zero, edge = :pad)
+    nt.eachtile(A, shape; step = shape, padding_mode = nt.PaddingMode.Zero, edge = :pad, hold = 0)
 
 `A` as tiles of `shape` whose origins are `step` elements apart, for
 [`nt.load`](@ref) and [`nt.store`](@ref). With a `step` smaller than `shape`
 neighboring tiles overlap, and with a `step` of 1 along a dimension a tile can
 be placed at any element of it. `padding_mode`, a member of
 [`nt.PaddingMode`](@ref), is what a tile that is loaded holds past the end of
-`A`, and `edge` says whether a tile reaches past it at all (see
-[`nt.load`](@ref)). The name and the keywords but `edge` are cuTile.jl's.
+`A`, `edge` says whether a tile reaches past it at all, and `hold` how many rows
+a memory tile holds of what is loaded (see [`nt.load`](@ref)). The name and the
+keywords but `edge` and `hold` are cuTile.jl's.
 """
 @inline function eachtile(
         a::TileArray{T, N}, shape::NTuple{N, Integer};
-        step::NTuple{N, Integer} = shape, padding_mode = PaddingMode.Zero, edge = :pad,
+        step::NTuple{N, Integer} = shape, padding_mode = PaddingMode.Zero, edge = :pad, hold::Integer = 0,
     ) where {T, N}
     mode, ends = padding(padding_mode), edges(edge, Val(N))
-    return TiledView{typeof(a), map(Int, shape), map(Int, step), padding(mode, ends), ends}(a)
+    return TiledView{typeof(a), map(Int, shape), map(Int, step), padding(mode, ends), ends, Int(hold)}(a)
 end
 
 # --- tiles as values --------------------------------------------------------------------
