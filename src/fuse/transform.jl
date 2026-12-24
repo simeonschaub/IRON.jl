@@ -141,9 +141,23 @@ end
 @inline record_tree!(r::Recorder, x::Type, compiled::Bool, ::Type{R}) where {R} = nothing
 @inline record_tree!(r::Recorder, x::Base.RefValue, compiled::Bool, ::Type{R}) where {R} = record_tree!(r, x[], compiled, R)
 @inline function record_tree!(r::Recorder, x::Number, compiled::Bool, ::Type{R}) where {R}
-    (!compiled && x isa R) ? push!(r.floats, Float32(x)) : record_int!(r, number_bits(x))
+    (!compiled && x isa R) ? push!(r.floats, launch_number(r, x)) : record_int!(r, number_bits(x))
     return nothing
 end
+# The number `x` of a stage as a launch passes it. An integer that no
+# `Float32` equals would reach the cores as another number.
+@inline launch_number(r::Recorder, x) = Float32(x)
+@inline function launch_number(r::Recorder, x::Integer)
+    y = Float32(x)
+    y == x || inexact_number(x, isempty(r.lines) ? Symbol("") : last(r.lines))
+    return y
+end
+@noinline inexact_number(x, line::Symbol) = throw(
+    ArgumentError(
+        "IRON: the number $x of the stage$(line === Symbol("") ? "" : " at $line") is passed to the cores when the stage \
+        runs, as a `Float32`, and no `Float32` equals it: such an integer is one of up to 2^24, or a constant of the code"
+    )
+)
 @inline function record_tree!(r::Recorder, bc::Broadcast.Broadcasted, compiled::Bool, ::Type{R}) where {R}
     record_tree!(r, bc.f, true, R)
     return record_arguments!(r, bc.f, 1, R, bc.args...)
