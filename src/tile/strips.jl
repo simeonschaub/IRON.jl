@@ -9,33 +9,71 @@
 # and its DMA sends that as columns. Which tiles are in strips is a choice of
 # the compiler (see `strip_uses`): the code of a kernel does not show it.
 
+# How many steps along K, products of 8 columns by 8 rows, are written out in
+# the loop of a product of strips. A loop of fewer waits longer for the first
+# products and the last sums.
+const STRIP_STEPS = 8
+
 """
     mac_strips!(c, a, b) -> c
 
 `c += a * b` for `a` and `b` of `Int8` and `c` of `Int32`, all in strips.
+
+The sums of four blocks are computed at once, as many as the vector unit has
+registers for: of two rows and two columns of blocks, whose products take two
+blocks of each factor, where one row or column of four would take five. The
+tiles are used as arrays of three dimensions, a strip each, so that a core
+steps from block to block rather than compute where each one is.
 """
 @generated function mac_strips!(c::Tile{Int32, Tuple{M, N}}, a::Tile{Int8, Tuple{M, K}}, b::Tile{Int8, Tuple{K, N}}) where {M, N, K}
     MB, NB, KB = M ÷ 8, N ÷ 8, K ÷ 8
-    # The sums of four blocks are computed at once, as in `mac_blocked!`.
-    blocks = map(Iterators.partition(0:(MB - 1), 4)) do us
-        accs = [Symbol(:acc, u) for u in us]
-        quote
-            $((:($acc = vload(Mat{8, 8, Int32}, cs, 64 * g + $(64 * NB * u + 1))) for (acc, u) in zip(accs, us))...)
-            for k in 0:$(KB - 1)
-                bv = vload(Mat{8, 8, Int8}, bs, 64 * ($NB * k + g) + 1)
-                $((:($acc = vmatmul(vload(Mat{8, 8, Int8}, as, 64 * k + $(64 * KB * u + 1)), bv, $acc)) for (acc, u) in zip(accs, us))...)
-            end
-            $((:(vstore!($acc, cs, 64 * g + $(64 * NB * u + 1))) for (acc, u) in zip(accs, us))...)
+    # The sums of `U` rows of blocks after the first `i` in `G` columns of them
+    # after the first `g`.
+    function blocks(U, G)
+        us, gs = 1:U, 1:G
+        acc(u, v) = Symbol(:acc_, u, :_, v)
+        column(v) = :(8 * (g + $(v - 1)) + 1)
+        step(k) = quote
+            $((:($(Symbol(:a, u)) = vload(Mat{8, 8, Int8}, as, 1, 8 * $k + 1, i + $u)) for u in us)...)
+            $((:($(Symbol(:b, v)) = vload(Mat{8, 8, Int8}, bs, 1, $(column(v)), $k + 1)) for v in gs)...)
+            $((:($(acc(u, v)) = vmatmul($(Symbol(:a, u)), $(Symbol(:b, v)), $(acc(u, v)))) for u in us for v in gs)...)
+        end
+        loops, rest = divrem(KB, STRIP_STEPS)
+        steps = Any[step(k) for k in (KB - rest):(KB - 1)]
+        if loops == 1
+            prepend!(steps, [step(k) for k in 0:(STRIP_STEPS - 1)])
+        elseif loops > 1
+            loop = :(
+                for q in 0:$(loops - 1)
+                    $((step(:($STRIP_STEPS * q + $k)) for k in 0:(STRIP_STEPS - 1))...)
+                end
+            )
+            pushfirst!(steps, loop)
+        end
+        return quote
+            $((:($(acc(u, v)) = vload(Mat{8, 8, Int32}, cs, 1, $(column(v)), i + $u)) for u in us for v in gs)...)
+            $(steps...)
+            $((:(vstore!($(acc(u, v)), cs, 1, $(column(v)), i + $u)) for u in us for v in gs)...)
         end
     end
+    # All rows of blocks, in the columns of blocks `from` to `to`, from 0.
+    function columns(U, G, from, to)
+        from > to && return nothing
+        return quote
+            for i in 0:$U:$(MB - 1), g in $from:$G:$to
+                $(blocks(U, G))
+            end
+        end
+    end
+    # A last column of blocks, or the only one, is computed on its own.
+    pairs = NB ÷ 2
     return quote
         Base.@_inline_meta
-        cs = tile_view(Tile{Int32, Tuple{$(M * N)}}, c, 0)
-        as = tile_view(Tile{Int8, Tuple{$(M * K)}}, a, 0)
-        bs = tile_view(Tile{Int8, Tuple{$(K * N)}}, b, 0)
-        for g in 0:$(NB - 1)
-            $(blocks...)
-        end
+        cs = tile_view(Tile{Int32, Tuple{8, N, $MB}}, c, 0)
+        as = tile_view(Tile{Int8, Tuple{8, K, $MB}}, a, 0)
+        bs = tile_view(Tile{Int8, Tuple{8, N, $KB}}, b, 0)
+        $(columns(2, 2, 0, 2 * pairs - 1))
+        $(columns(MB % 4 == 0 ? 4 : 2, 1, 2 * pairs, NB - 1))
         return c
     end
 end

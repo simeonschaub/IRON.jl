@@ -1377,11 +1377,19 @@ if npu_present()
                 IRON.empty_plans!()
             end
             # The same with as many columns as rows of `x`, whose columns the
-            # launch pads: the last rows count once and are not lost.
-            for (M, K, N) in ((64, 200, 200), (200, 200, 200), (200, 200, 1000))
+            # launch pads: the last rows count once and are not lost. In 204 rows
+            # the last part of 64 has 52 that count already, which are not whole
+            # strips of 8. Then tiles of which a core computes a last column of
+            # blocks alone, with other steps along `K` than those in its loop.
+            groups(tn) = IRON.DenseForm(32, tn, 64, :groups, 64)
+            for (M, K, N, form) in (
+                    (64, 200, 200, groups(64)), (200, 200, 200, groups(64)), (200, 200, 1000, groups(64)), (64, 204, 256, groups(16)),
+                    (96, 208, 96, IRON.DenseForm(48, 24, 104, :groups, 104)), (64, 80, 64, IRON.DenseForm(16, 8, 40, :groups, 40)),
+                    (128, 144, 96, IRON.DenseForm(64, 24, 72, :groups, 72)),
+                )
                 A, B = rand(rng, Int8(-9):Int8(9), M, K), rand(rng, Int8(-9):Int8(9), K, N)
                 y = NPUArray{Int32}(undef, M, N)
-                Base.ScopedValues.with(IRON.DENSE_FORM => IRON.DenseForm(32, 64, 64, :groups, 64)) do
+                Base.ScopedValues.with(IRON.DENSE_FORM => form) do
                     quiet(() -> on_tile_kernels(() -> product!(y, NPUArray(A), NPUArray(B))))
                 end
                 @test Array(y) == Int32.(A) * Int32.(B)
