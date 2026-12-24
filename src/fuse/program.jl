@@ -1,33 +1,34 @@
-# `@fuse` as a pass over typed code: a prototype, off by default
-# (`IRON.FUSE_PASS`).
+# `@fuse` as a pass over typed code, with `IRON.FUSE_PASS` (off by default).
 #
-# A fused function is inferred with the interpreter of the kernels, in which a
-# product of `NPUArray`s and a broadcast over them are calls of `fuse_value`:
-# they mean what they mean on the host, a new array with the result, and
-# `fuse_store!` is `.=`. The pass
+# A fused function is inferred with an interpreter of its own
+# (`FusedInterpreter`), under whose overlays an operation on `NPUArray`s and a
+# broadcast over them are calls of `fuse_value`: they mean what they mean on
+# the host, a new array with the result, and `fuse_store!` is `.=`. The pass
 #
-#   - reads, for every such call, the expression it computes from the IR;
-#   - puts an expression whose array nothing else uses into the one that uses
-#     it, so that the two are one stage (also across a function that was
-#     inlined);
+#   - makes every such call a stage with the expression it computes
+#     (`mark_stages!`);
+#   - puts a stage whose array nothing else uses into the stage that uses it,
+#     where that changes no value (`join_stages!`);
 #   - gives a result that never leaves the function an array that is kept
-#     between calls;
-#   - checks that the code between the stages only computes sizes, integers
-#     and numbers that a launch takes when it runs;
+#     between calls (`keep_arrays!`);
+#   - calls host code that may have effects as the session defines it when it
+#     runs (`lower_host_calls!`), and checks that all other code computes
+#     sizes, integers and numbers only (`program_problems!`);
 #   - replaces every stage by a call that writes it to the list of the task
-#     (`record_stage!`), and compiles the result as an opaque closure.
+#     (`lower_stages!`, `record_stage!`), and makes an opaque closure of the
+#     result (`program_closure`).
 #
 # What a list of stages runs as is not decided here: see `src/fuse/stages.jl`.
 #
 #     compile_fused(f, argtypes)        once per argument types
 #     ready_launches(stages)            once per list
-#     run_fused(f, args...)           every call
+#     run_fused(f, args...)             every call
 
 """
     IRON.FUSE_PASS
 
 Whether a function defined with [`@fuse`](@ref) runs as the code that the pass
-over its typed code makes (a prototype). Tile kernels run its launches.
+over its typed code makes, which is off by default. Tile kernels run its launches.
 """
 const FUSE_PASS = Base.ScopedValues.ScopedValue(false)
 
@@ -408,11 +409,11 @@ end
 # The type of the operation that `tree` is, or `nothing`: an operation, a call
 # that makes one of leaves, whose types `leaf_type` gives, or a sum of
 # operations, which is of the type of its first term.
-function operation_type(tree, leaf_type)
+function tree_operation(tree, leaf_type)
     tree[1] === :op && return tree[2]
     (tree[1] === :lz && !(tree[2] <: Keyworded)) || return nothing
     f = lazy_function(tree[2])
-    first_term = f === (+) ? operation_type(tree[3][1], leaf_type) : nothing
+    first_term = f === (+) ? tree_operation(tree[3][1], leaf_type) : nothing
     first_term === nothing || return first_term
     types = Any[]
     for c in tree[3]
@@ -432,12 +433,12 @@ function add_operations(tree, leaf_type)
     (kind === :bc || kind === :fz) || return tree
     children = Any[add_operations(c, leaf_type) for c in tree[3]]
     if kind === :bc && tree[2] === typeof(+)
-        i = findfirst(c -> operation_type(c, leaf_type) !== nothing, children)
+        i = findfirst(c -> tree_operation(c, leaf_type) !== nothing, children)
         added = false
         j = i === nothing ? length(children) + 1 : i + 1
         while j <= length(children)
-            B = operation_type(children[j], leaf_type)
-            A = operation_type(children[i], leaf_type)
+            B = tree_operation(children[j], leaf_type)
+            A = tree_operation(children[i], leaf_type)
             B === nothing || follows!(adds, Tuple{Type{A}, Type{B}})
             if B !== nothing && !isequal(children[i], children[j]) && adds(A, B)
                 children[i] = (:lz, typeof(+), Any[children[i], children[j]])
@@ -495,12 +496,12 @@ function expression_tree(ir::RegionIR.IR, o, problems::Vector{String}, line::Str
 end
 
 # The tree of the expression `T` of a stage whose leaves are `leaves`.
-function tree_of(@nospecialize(T), leaves::Vector{Any})
+function site_tree(@nospecialize(T), leaves::Vector{Any})
     T <: Leaf && return (:leaf, leaves[T.parameters[1]])
     T <: Lit && return (:lit, T.parameters[1])
-    T <: Rf && return (:ref, tree_of(T.parameters[1], leaves))
+    T <: Rf && return (:ref, site_tree(T.parameters[1], leaves))
     F, A = T.parameters
-    return (T <: Bc ? :bc : T <: Lz ? :lz : T <: Fz ? :fz : :op, F, Any[tree_of(C, leaves) for C in A.parameters])
+    return (T <: Bc ? :bc : T <: Lz ? :lz : T <: Fz ? :fz : :op, F, Any[site_tree(C, leaves) for C in A.parameters])
 end
 
 # The elements of the tuple that the operand `o` is.
@@ -682,8 +683,7 @@ function program_problems!(problems::Vector{String}, ir::RegionIR.IR, region::Re
             f = called(ir, op)
             args = collect(Any, RegionIR.operands(ir, op, :args))
             type(o) = o isa RegionIR.Value ? RegionIR.type(ir, o) : Core.Typeof(constant_operand(ir, o))
-            if f === site_value! || f === site_store! || f === split_value! || f === whole_value! || f === joined_store! || f === latest_call ||
-                    f === reshaped || f === uploaded || f === new_array || f isa Core.IntrinsicFunction
+            if f === latest_call || f === reshaped || f === uploaded || f === new_array || f isa Core.IntrinsicFunction
             elseif f === program_reads || (f === Core.getfield && type(args[1]) <: NPUArray && !is_size_read(ir, op))
                 push!(
                     problems, "the code at $line reads the contents of an array: a fused function computes with sizes, \
@@ -695,8 +695,6 @@ function program_problems!(problems::Vector{String}, ir::RegionIR.IR, region::Re
                     function computes with sizes, integers and numbers only, and its launches are fixed before the NPU \
                     has computed. End the fused function before it, and begin another after it"
                 )
-            elseif f === fuse_value || f === fuse_store!
-                push!(problems, "the expression at $line is not one that the pass can read: its type is $(type(args[1]))")
             elseif f in PURE_BUILTINS || thrown
             elseif f === nothing
                 push!(
@@ -923,7 +921,7 @@ function stage_parts(ir::RegionIR.IR, op::RegionIR.Op)
     attributes = RegionIR.attributes(ir, op)
     given = collect(Any, RegionIR.operands(ir, op))
     dest = attributes.into ? popfirst!(given) : nothing
-    return tree_of(expression(attributes.f), given), dest, attributes
+    return site_tree(expression(attributes.f), given), dest, attributes
 end
 function set_stage!(ir::RegionIR.IR, op::RegionIR.Op, tree, dest, kept::Bool, joined::Bool = false)
     leaves = Any[]
@@ -1021,7 +1019,7 @@ function join_stages!(ir::RegionIR.IR)
                 earlier === nothing && continue
                 inner = first(stage_parts(ir, earlier))
                 # One operation that is added to itself would be computed twice.
-                (operation_type(inner, leaf_type) !== nothing && adds_twice(tree, o)) && continue
+                (tree_operation(inner, leaf_type) !== nothing && adds_twice(tree, o)) && continue
                 trial = add_operations(join_tree(x -> x === o ? inner : nothing, tree), leaf_type)
                 operations(trial) <= 1 || continue
                 set_stage!(ir, later, trial, dest, attributes.kept, attributes.joined || dest !== nothing)

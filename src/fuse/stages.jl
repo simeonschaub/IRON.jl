@@ -1,8 +1,8 @@
 # The launches of a list of stages. A stage is `(destination, expression)`: the
 # expression is an `IRON.Operation`, a broadcast over one, or a broadcast over
 # `NPUArray`s without one. Nothing here depends on how the list was made:
-# `src/fuse/transform.jl` writes one while a function runs, and a pass over
-# typed code could make the same.
+# the code that the pass over typed code makes of a fused function writes one
+# while it runs (`src/fuse/program.jl`, `src/fuse/transform.jl`).
 
 # --- what an expression is made of ----------------------------------------------------------
 
@@ -148,16 +148,16 @@ mutable struct StageLeaves
 end
 
 # The tree of the expression `x` of a stage whose result has the size `dims`.
-function tree_of!(leaves::StageLeaves, @nospecialize(x), compiled::Bool, @nospecialize(R), dims::Dims)
+function call_tree!(leaves::StageLeaves, @nospecialize(x), compiled::Bool, @nospecialize(R), dims::Dims)
     if x isa Operation
         leaves.result === x || error("IRON: an expression is fused into one operation, and this one has two")
         return Result
     elseif x isa Broadcast.Broadcasted
         F = Core.Typeof(x.f)
         (x.f isa Type || Base.issingletontype(F)) || error("IRON: $(x.f) captures values, which a core cannot receive")
-        return Call{F, Tuple{Any[tree_of!(leaves, a, is_compiled(x.f, i), R, dims) for (i, a) in enumerate(x.args)]...}}
+        return Call{F, Tuple{Any[call_tree!(leaves, a, is_compiled(x.f, i), R, dims) for (i, a) in enumerate(x.args)]...}}
     elseif x isa Base.RefValue
-        return tree_of!(leaves, x[], compiled, R, dims)
+        return call_tree!(leaves, x[], compiled, R, dims)
     elseif x isa Type
         return Lit{x}
     elseif x isa Number
@@ -231,7 +231,7 @@ function stage_calls(dest::NPUArray, @nospecialize(x))
         DimensionMismatch("the operation has the size $(size(op)) and its destination $(size(dest))")
     )
     leaves = StageLeaves(op, op === nothing, Float32[], NPUArray[])
-    tree = tree_of!(leaves, x, false, R, size(dest))
+    tree = call_tree!(leaves, x, false, R, size(dest))
     O = x isa Broadcast.Broadcasted ? Broadcast.combine_eltypes(x.f, x.args) : eltype(x)
     O === eltype(dest) || (tree = Call{Type{eltype(dest)}, Tuple{tree}})
     f = StageFunction{tree}(Tuple(leaves.numbers), Tuple(leaves.arrays))
