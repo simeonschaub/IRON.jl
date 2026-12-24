@@ -4,6 +4,7 @@
 # several sizes.
 #   stream_time.jl build   NPU hidden: builds the designs, launches nothing
 #   stream_time.jl npu     measures (make the file QUIET for it)
+# A second argument names the one kernel to run.
 using IRON, BFloat16s, Printf, Statistics
 import IRON.NPUTile as nt
 const MODE = get(ARGS, 1, "build")
@@ -66,17 +67,43 @@ function added!(y, a, b, tiles)
     return nothing
 end
 
-host(dims...) = BFloat16.(rand(Float32, dims...) .- 0.5f0)
+# Kernels that the estimate was not fitted to: three arrays read, and
+# `Float32` narrowed, which sends twice the bytes that it receives.
+function mixed!(y, a, b, c, tiles)
+    j = nt.bid(1)
+    for i in 1:nt.num_tiles(a, 1, tiles)
+        product = Float32.(nt.load(b, (i, j), tiles)) .* Float32.(nt.load(c, (i, j), tiles))
+        nt.store(y, (i, j), BFloat16.(Float32.(nt.load(a, (i, j), tiles)) .+ product))
+    end
+    return nothing
+end
+function narrow!(y, x, tiles)
+    j = nt.bid(1)
+    for i in 1:nt.num_tiles(x, 1, tiles)
+        nt.store(y, (i, j), BFloat16.(nt.load(x, (i, j), tiles)))
+    end
+    return nothing
+end
+
+host(T, dims...) = T.(rand(Float32, dims...) .- 0.5f0)
+const FITTED = ((64, 256), (64, 4096), (256, 4096), (1024, 4096))
+# Grids of 128 and 512, and of 2 and 8: few columns of the array.
+const CHECKED = ((128, 2048), (512, 8192), (4096, 32), (4096, 128))
 const KERNELS = (
-    ("copy", copy!, 1, x -> x), ("scale", scale!, 1, x -> BFloat16.(Float32.(x) .* 2.0f0)),
-    ("polynomial", polynomial!, 1, nothing), ("added", added!, 2, (a, b) -> BFloat16.(Float32.(a) .+ Float32.(b))),
+    ("copy", copy!, (BFloat16,), x -> x, FITTED),
+    ("scale", scale!, (BFloat16,), x -> BFloat16.(Float32.(x) .* 2.0f0), FITTED),
+    ("polynomial", polynomial!, (BFloat16,), nothing, FITTED),
+    ("added", added!, (BFloat16, BFloat16), (a, b) -> BFloat16.(Float32.(a) .+ Float32.(b)), FITTED),
+    ("mixed", mixed!, (BFloat16, BFloat16, BFloat16), nothing, CHECKED),
+    ("narrow", narrow!, (Float32,), x -> BFloat16.(x), CHECKED),
 )
-const SIZES = ((64, 256), (64, 4096), (256, 4096), (1024, 4096))
 const TILES = (64, 16)
+const ONLY = get(ARGS, 2, "")
 
 println("kernel       size          grid   estimate ms   measured ms (min, median)   measured / estimate   values")
-for (name, kernel, inputs, reference) in KERNELS, (M, N) in SIZES
-    given = [host(M, N) for _ in 1:inputs]
+for (name, kernel, types, reference, sizes) in KERNELS, (M, N) in sizes
+    ONLY in ("", name) || continue
+    given = [host(T, M, N) for T in types]
     arrays = map(NPUArray, given)
     y = NPUArray{BFloat16}(undef, M, N)
     grid = (cld(N, TILES[2]),)

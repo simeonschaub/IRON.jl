@@ -857,10 +857,13 @@ end
     call = only(choice.calls)
     @test IRON.written_kernel(call.f) === pass_added! && call.grid == (2,) && isempty(choice.between) && choice.placement === nothing
     @test all(splat(===), zip(IRON.array_arguments(call), (dest, a, b, bias))) && length(IRON.array_arguments(call)) == 4
-    # The default estimate: the bytes of the arrays over the streams, and a round.
+    # The default estimate: the bytes of the direction that has more of them,
+    # over the streams of the columns that the grid of 2 uses.
     bytes = 16 * 32 * 2
-    @test IRON.seconds(choice, IRON.LaunchDesign([choice])) == IRON.stream_time(2 * bytes + sizeof(bias), bytes, 1)
-    @test IRON.stream_time(0, 0, 0) == IRON.LAUNCH_TIME && IRON.stream_time(2 * bytes, 0, 0) > IRON.stream_time(bytes, 0, 0)
+    @test IRON.seconds(choice, IRON.LaunchDesign([choice])) == IRON.stream_time(2 * bytes + sizeof(bias), bytes, 2)
+    @test IRON.stream_time(0, 0) == IRON.STAGE_FIXED_TIME && IRON.stream_time(2 * bytes, 0) > IRON.stream_time(bytes, 0)
+    @test IRON.stream_time(bytes, 2 * bytes) == IRON.stream_time(2 * bytes, bytes) == IRON.stream_time(2 * bytes, 0, 100)
+    @test IRON.stream_time(8 * bytes, 0, 2) - IRON.STAGE_FIXED_TIME ≈ 4 * (IRON.stream_time(8 * bytes, 0) - IRON.STAGE_FIXED_TIME)
     @test isempty(IRON.common(PassAdded, Any[(dest, IRON.operation_of(x), nothing)], [choice]))
 
     # Choices of an operation's own, in its order, with an estimate that

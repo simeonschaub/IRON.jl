@@ -8,17 +8,35 @@
 # convolutions and poolings still have a planner of their own
 # (`src/fuse/products.jl`), until their choices are made here too.
 
-"""
-    IRON.stream_time(bytes_in, bytes_out, rounds) -> Float64
+# What the streams of one column of the array move in a second in one
+# direction, in bytes, and the seconds of a launch that do not depend on its
+# size: fitted to launches of a kernel that copies its tiles, `BFloat16` arrays
+# of 64 x 256 to 1024 x 4096 in tiles of 64 x 16 on all 8 columns of an NPU2
+# (Strix), which took 0.06 to 0.61 ms (`dev/fuse_transform/stream_time.jl`,
+# December 2026). The estimates of products have constants of their own
+# (`STREAM_RATE`, `LAUNCH_TIME`), fitted to launches of dense stages.
+const COLUMN_BYTE_RATE = 1.9e9
+const STAGE_FIXED_TIME = 4.5e-5
 
-The seconds that a launch takes whose cores do little but move data: the bytes
-that the host sends and receives over the streams of the array, and the
-rounds of transfers that its columns start. The default estimate of a stage,
-and a base for the estimate of an operation of one's own, in the planner's
-units: the estimates of all stages of a list are compared with each other.
 """
-stream_time(bytes_in::Integer, bytes_out::Integer, rounds::Integer) =
-    LAUNCH_TIME + (bytes_in + bytes_out) / (STREAM_RATE * sizeof(BFloat16)) + rounds * ROUND_TIME
+    IRON.stream_time(bytes_in, bytes_out, columns = 8) -> Float64
+
+The seconds that a launch takes whose cores do little but move data: a fixed
+part, and the bytes that the host sends or those that it receives, whichever
+are more, over the streams of the `columns` of the array that the launch
+uses. The two directions run at the same time, and the arrays of one
+direction share the streams of a column.
+
+This is the default estimate of a stage, and a base for the estimate of an
+operation of one's own, in the planner's units: the estimates of all stages
+of a list are compared with each other. It has no part for what the cores
+compute, which is not known before the kernel is compiled for a core: twelve
+multiplications and additions for an element took 2.5 times this estimate.
+A kernel that computes that much gives a time of its own in the
+[`IRON.StageChoice`](@ref)s of its operation (see [`IRON.choices`](@ref)).
+"""
+stream_time(bytes_in::Integer, bytes_out::Integer, columns::Integer = CORE_COLUMNS) =
+    STAGE_FIXED_TIME + max(bytes_in, bytes_out) / (COLUMN_BYTE_RATE * clamp(columns, 1, CORE_COLUMNS))
 
 """
     IRON.Placement(host, core, transfers, tile)
@@ -71,8 +89,7 @@ function default_seconds(calls::Vector{TileCall})
     for call in calls
         arrays = array_arguments(call)
         isempty(arrays) && continue
-        rounds = cld(prod(call.grid), CORE_ROWS * CORE_COLUMNS)
-        total += stream_time(sum(bytes, arrays[2:end]; init = 0), bytes(arrays[1]), rounds)
+        total += stream_time(sum(bytes, arrays[2:end]; init = 0), bytes(arrays[1]), prod(call.grid))
     end
     return total
 end
