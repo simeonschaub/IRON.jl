@@ -1969,8 +1969,8 @@ const PART_COLUMNS = 8
 
 # The tiles that the stages `infos` of a launch, whose calls are `calls`, are
 # tried with in common, as the first of the `common` of `dense_forms`: `(Kp, tn, tm, low)`
-# for the `tm` and `tn` of each call of a product and every height of a tile as
-# `low`. `Kp` is what the call has, or the widths of a part that suit all of the
+# for the `tm` and `tn` of each call of a product, for `BFloat16` also with a `tm`
+# of `BAND_ROWS`, and every height of a tile as `low`. `Kp` is what the call has, or the widths of a part that suit all of the
 # stages best: `Kp` columns of weights, or parts of them that end with the
 # weights, `part_step` apart for `BFloat16`.
 function common_tiles(calls::Vector{Vector{FusedStage}}, infos::Vector{StageInfo})
@@ -1987,8 +1987,13 @@ function common_tiles(calls::Vector{Vector{FusedStage}}, infos::Vector{StageInfo
         tiles === nothing && continue
         tm, tn, Kp = tiles
         call_in_parts = !(written_kernel(call.kernel.f) in (fused_columns!, fused_bands!))
-        call_in_parts && add!(Kp, tn, tm)
-        products && foreach(width -> add!(width, tn, tm), common_widths(infos, WEIGHT_TILE_ELEMENTS ÷ tm))
+        # Alone, a stage of few columns is fastest in low tiles, of which more
+        # cores have one. In a launch of `BFloat16`, tall ones are often faster,
+        # as fewer columns of the array are sent `x`.
+        for tall in (products && first(infos).operands[1] === BFloat16 && tm < BAND_ROWS ? (tm, BAND_ROWS) : (tm,))
+            call_in_parts && Kp * tall <= WEIGHT_TILE_ELEMENTS && add!(Kp, tn, tall)
+            products && foreach(width -> add!(width, tn, tall), common_widths(infos, WEIGHT_TILE_ELEMENTS ÷ tall))
+        end
     end
     return found
 end

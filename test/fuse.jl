@@ -637,17 +637,22 @@ end
     @test only(calls(network(Int8, (784, 256, 64), 64))) == [
         (IRON.fused_bands_groups!, (64, 16, 112, 0), (4, 4)), (IRON.fused_bands_groups!, (64, 16, 112, 0), (4, 1)),
     ]
-    # So have layers of `BFloat16` all 128 columns of the last weights, which
-    # each core copies from several objects. With few columns of `x` that costs
-    # less than a last stage over bands does, and with many it costs more.
+    # So have layers of `BFloat16` all 96 columns of the last weights. With few
+    # columns of `x`, copying a tile from several objects costs less than a last
+    # stage over bands does, and with many it costs more. The tiles have 64 rows,
+    # with which half as many columns of the array are sent `x`, although the
+    # first stage alone has tiles of 32.
     function sums_last(sizes, N)
         K, b = sizes[end - 1], host(BFloat16, sizes[end])
         first_ones = network(BFloat16, sizes[1:(end - 1)], N)
         sums = layer(host(Float32, sizes[end], N), host(BFloat16, sizes[end], K), last(first_ones).dest, q -> lazy(+, q, b))
         return only(calls([first_ones; sums]))
     end
-    @test sums_last((784, 128, 10), 1) == [
-        (IRON.fused_bands_parts!, (32, 1, 128, 0, 82), (4, 4)), (IRON.fused_columns!, (16, 1, 128, 16), (1,)),
+    @test sums_last((600, 96, 24), 1) == [
+        (IRON.fused_bands_parts!, (64, 1, 96, 0, 84), (4, 2)), (IRON.fused_columns!, (32, 1, 96, 32), (1,)),
+    ]
+    @test sums_last((512, 128, 32), 16) == [
+        (IRON.fused_bands_parts!, (64, 4, 128, 0, 128), (4, 2)), (IRON.fused_bands!, (32, 4, 128, 0), (4, 1)),
     ]
     @test last(sums_last((784, 256, 128, 10), 100))[1] === IRON.fused_bands_parts!
     # Layers with weights of 784, 72 and 72 columns have the 72 of the last two
