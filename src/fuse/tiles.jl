@@ -107,7 +107,11 @@ function stage_argument(b::RegionIR.Builder, arguments::Vector{Any}, offset, row
         T = code_type(ir, x)
         if T === Float32
             # A number of the launch, in every lane: as the `Float32` it is
-            # sent as, or as the `BFloat16` it was given as.
+            # sent as, as the `BFloat16` it was given as, or as the `Int32` whose
+            # bits were sent (see `sent_number`).
+            X === Int32 && return call!(
+                b, vbroadcast, Vec{16, Int32}, literal(Vec{16, Int32}), call!(b, Base.bitcast, Int32, literal(Int32), x),
+            )
             lanes = call!(b, vbroadcast, Vec{16, Float32}, literal(Vec{16, Float32}), x)
             return X === Float32 ? lanes : apply!(b, convert_elements, literal(X), lanes)
         end
@@ -115,6 +119,11 @@ function stage_argument(b::RegionIR.Builder, arguments::Vector{Any}, offset, row
         return load!(b, Vec{16, eltype(T)}, x, call!(b, Base.add_int, Int, offset, row))
     end
 end
+
+# A number of a launch as the `Float32` that it is sent as: an `Int32` by its
+# bits, as a `Float32` does not have all of them.
+sent_number(x::Int32) = reinterpret(Float32, x)
+sent_number(x) = Float32(x)
 
 # The code of `stage_column_code!` for a column of `R` rows as loops over its
 # vectors of 16: one for every reduction, which is carried from vector to
@@ -1450,7 +1459,8 @@ function fused_stages(ir::RegionIR.IR, stage::RegionIR.Op, limit::Int = typemax(
     type(v) = RegionIR.type(ir, v)
     all(v -> type(v) <: Arr{<:Any, 2}, (values.a, values.b, values.dest)) || return nothing
     A = TA === Int8 ? Int32 : BFloat16
-    all(v -> type(v) <: Union{Arr{A, 1}, Arr{A, 2}, BFloat16, Float32}, values.arguments) || return nothing
+    numbers = TA === Int8 ? Int32 : Union{BFloat16, Float32}
+    all(v -> type(v) <: Union{Arr{A, 1}, Arr{A, 2}, numbers}, values.arguments) || return nothing
     f = info.fused
     template_applies(f) || return nothing
     isempty(info.more) || return fused_sum(ir, info, values, limit, common)
@@ -1472,7 +1482,7 @@ function fused_stages(ir::RegionIR.IR, stage::RegionIR.Op, limit::Int = typemax(
         end
         passes = column_passes(columns, M, N, limit)
     end
-    # An array is loaded in tiles, and a number is sent as a `Float32`.
+    # An array is loaded in tiles, and a number is sent as a `Float32` (see `sent_number`).
     tile_type(v) = type(v) <: Arr ? TileArray{array_eltype(type(v)), type(v).parameters[2]} : Float32
     weights, weight_roles = operand_argument(TA, (M, K), :a)
     columns, column_roles = operand_argument(TB, (K, N), :b)

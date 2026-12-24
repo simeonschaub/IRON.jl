@@ -844,7 +844,7 @@ function run_tiles!(launch::Launch, tiles, arrays::Vector{Any}, numbers::Vector{
     plan = tile_plan!(launch, given)
     plan === nothing && return false
     mine_numbers = numbers[launch.numbers]
-    floats = Float32[mine_numbers[q] for q in tiles.floats]
+    floats = Float32[sent_number(mine_numbers[q]) for q in tiles.floats]
     @lock plan.lock begin
         pack_weights!(plan.packed, tiles, given, mine_numbers)
         define_results!(launch.stages, mine)

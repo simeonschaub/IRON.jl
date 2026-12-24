@@ -1466,6 +1466,25 @@ if npu_present()
                 @test all(l -> l.tiles !== nothing, Iterators.flatten(values(IRON.SCHEDULES)))
                 IRON.empty_plans!()
             end
+            # A number of `Int32` is one of the launch, sent by its bits: also
+            # those of a `NaN`, and more of them than a `Float32` has. The
+            # design is the same for all of them.
+            shifted!(y, a, b, t) = @fuse y .= a * b .+ t
+            times!(y, a, b, s) = @fuse y .= shift_round_saturate.(Int8, (a * b) .* s, 6)
+            let (M, K, N) = (130, 96, 40)
+                A, B = rand(rng, Int8(-9):Int8(9), M, K), rand(rng, Int8(-9):Int8(9), K, N)
+                sums = Int32.(A) * Int32.(B)
+                y, z = NPUArray{Int32}(undef, M, N), NPUArray{Int8}(undef, M, N)
+                for t in Int32[-8388607, 2143289345, 16777217, 0], s in Int32[3, -5]
+                    quiet(() -> on_tile_kernels(() -> shifted!(y, NPUArray(A), NPUArray(B), t)))
+                    quiet(() -> on_tile_kernels(() -> times!(z, NPUArray(A), NPUArray(B), s)))
+                    @test Array(y) == sums .+ t
+                    @test Array(z) == shift_round_saturate.(Int8, sums .* s, 6)
+                end
+                @test all(l -> l.tiles !== nothing && l.tiles.floats == [1], Iterators.flatten(values(IRON.SCHEDULES)))
+                @test length(IRON.TILE_DESIGNS) == 2
+                IRON.empty_plans!()
+            end
             # Weights with long columns, whose bands of rows the columns of the
             # array take in turn: 65 bands, the last of them moved back to end
             # with the weights where they do not divide the rows.
