@@ -1,5 +1,5 @@
 # The character-level GPT of `transformer.jl` with tile kernels: a token is
-# three launches, where the functions under `@fuse` take five. The network is
+# three launches, where the functions under `@fuse` take seven. The network is
 # checked against the one that was trained, in `Float32` on the CPU, and timed
 # against it.
 #

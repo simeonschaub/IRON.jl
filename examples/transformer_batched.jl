@@ -206,15 +206,14 @@ function activations!(net::Batch, n)
 end
 
 # The activations of the columns of `a.x`, `n` tokens of each text from the
-# position `first` on, through all blocks and to the logits. Under `@fuse` the
-# products after the attention of a block run in one launch with the first ones
-# of the next block, up to where the host needs the queries.
-@fuse function batch_blocks!(net::Batch, a, n, first)
+# position `first` on, through all blocks and to the logits. Plain code of the
+# host that calls the functions under `@fuse`, with the attention, which the
+# host computes, in between.
+function batch_blocks!(net::Batch, a, n, first)
     x = a.x
     for (s, w, keys, values) in zip(a.blocks, net.weights.blocks, net.keys, net.values)
         batch_project!(s, x, w, net.units, net.round)
-        # The host needs the queries: what is collected so far runs here. A
-        # dry run has no queries to read.
+        # The host needs the queries. A dry run has no queries to read.
         IRON.dry_run() || on_host(s.qkv; write = false) do qkv
             on_host(s.att; read = false) do att
                 start = time()
