@@ -427,6 +427,17 @@ module TileKernels
         return nothing
     end
 
+    # A product of tiles of `Int8`, whose sizes the launch gives.
+    function int8_product!(y, w, x, tiles)
+        rows, columns, parts = tiles
+        j = nt.bid(1)
+        xs = nt.load(x, (1, j), (parts, columns))
+        for i in 1:nt.num_tiles(w, 1, (rows, parts))
+            nt.store(y, (i, j), nt.load(w, (i, 1), (rows, parts)) * xs)
+        end
+        return nothing
+    end
+
     # Tiles of rows and columns of which the last end with their arrays.
     function overlapped!(y, x, tiles)
         M, tn = tiles
@@ -744,6 +755,16 @@ end
         @test padded((200, 40), (4,)) == [(200, 64), (200, 64)] && padded((200, 16), (4,)) == [(200, 64), (200, 64)]
         @test padded((200, 70), (8,)) == [(200, 128), (200, 128)] && padded((200, 70), (5,)) == [(200, 70), (200, 70)]
         @test occursin("along dimensions of 136 and 200 elements", kernel_error(() -> IRON.plan_launch(kernel; sizes = [(200, 64), (136, 64)], grid = (4,))))
+
+        # Nothing is left of a kernel after a call that throws, its stores
+        # neither: the message is that of the call, and its line.
+        I8, I32 = nt.TileArray{Int8, 2}, nt.TileArray{Int32, 2}
+        for rows in (24, 8)
+            message = kernel_error(() -> IRON.tile_kernel(TileKernels.int8_product!, Tuple{I32, I8, I8, typeof(nt.Constant((rows, 16, 64)))}))
+            @test occursin("throws before it stores anything: a product of tiles of `Int8` is one of", message)
+            @test occursin("with `M` a multiple of 16", message) && occursin("tile.jl", message) && !occursin("stores nothing", message)
+        end
+        @test IRON.tile_kernel(TileKernels.int8_product!, Tuple{I32, I8, I8, typeof(nt.Constant((16, 16, 64)))}) isa IRON.TileKernel
 
         # An integer argument is an offset that a launch knows.
         kernel = IRON.tile_kernel(TileKernels.doubled!, Tuple{A(2), A(2), Int, typeof(nt.Constant((64, 16)))})

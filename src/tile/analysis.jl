@@ -615,8 +615,15 @@ function tile_kernel(@nospecialize(f), @nospecialize(argtypes); splice = nothing
         )
     end
     check_edges!(reader)
-    any(a -> a.kind === :store, reader.accesses) ||
-        push!(reader.problems, "it stores nothing: a kernel has a `nt.store` for what it computes")
+    if !any(a -> a.kind === :store, reader.accesses)
+        # Nothing after a call that throws is left of a kernel, its stores
+        # neither: the call is the problem then.
+        thrown = throwing_call(ir, (ir, op) -> " ($(kernel_line(ir, op)))")
+        push!(
+            reader.problems,
+            isempty(thrown) ? "it stores nothing: a kernel has a `nt.store` for what it computes" : "it throws before it stores anything$thrown",
+        )
+    end
     isempty(reader.problems) || throw(KernelError(kernel_problems(f, reader.problems)))
     id = @atomic TILE_KERNEL_IDS.count += 1
     stored = unique!(Int[a.arg for a in reader.accesses if a.kind === :store])

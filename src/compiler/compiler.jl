@@ -879,8 +879,8 @@ end
 
 # The first call in `ir` that never returns, with the types of its arguments and
 # where it is: what a kernel that always throws has, most often a function that
-# has no method for a `Vec`.
-function throwing_call(ir::RegionIR.IR)
+# has no method for a `Vec`. `at` tells the place of an operation.
+function throwing_call(ir::RegionIR.IR, at = source_at)
     found = ""
     RegionIR.walk(ir) do op
         isempty(found) || return
@@ -891,7 +891,7 @@ function throwing_call(ir::RegionIR.IR)
         callee === nothing && return
         if something(callee) === kernel_problem
             message = RegionIR.known_constant(ir, only(RegionIR.operands(ir, op, :args)))
-            found = ": " * something(message, "a function is called with arguments it does not take") * source_at(ir, op)
+            found = ": " * something(message, "a function is called with arguments it does not take") * at(ir, op)
             return
         end
         types = Any[
@@ -903,7 +903,7 @@ function throwing_call(ir::RegionIR.IR)
             ": `$(types[1].instance)` has no method for ($(join(types[2:end], ", ")))"
         else
             ": `$f` of ($(join(types, ", "))) has no method or throws"
-        end * source_at(ir, op)
+        end * at(ir, op)
     end
     return found
 end
