@@ -656,11 +656,15 @@ function lower_host_calls!(ir::RegionIR.IR, problems::Vector{String})
         line = program_line(ir, op)
         if !(native <: T) && typeintersect(native, T) === Union{}
             push!(
-                problems, "the call of `$f` at $line returns a $native when it runs, and under `@fuse`, where reading                 an array of the NPU is not allowed, its code has the type $T: it reads or indexes an array of the NPU.                 Do that outside of the fused function"
+                problems, "the call of `$f` at $line returns a $native when it runs, and under `@fuse`, where reading an \
+                array of the NPU is not allowed, its code has the type $T: it reads or indexes an array of the NPU. Do \
+                that outside of the fused function"
             )
             continue
         end
-        (T === Union{} || !has_effects(ir, op)) && continue
+        # A call without effects whose result Julia's own inference knows to be
+        # of the type the code was made for stays as it is.
+        (T === Union{} || (native <: T && !has_effects(ir, op))) && continue
         call = Any[RegionIR.Literal(T), RegionIR.Literal(Val(Symbol(line))), RegionIR.operand(ir, op, :callee), RegionIR.operands(ir, op, :args)...]
         signature = Tuple{Type{T}, Val{Symbol(line)}, Core.Typeof(f), types...}
         precompile(latest_call, Tuple(signature.parameters))

@@ -627,3 +627,21 @@ end
     y, x = pass_array(BFloat16, 8, 32), pass_array(Float32, 8, 32)
     @test IRON.nt.default_tiles(IRON.elementwise!, y, x, identity) == (16, 16)
 end
+
+# Host code whose result has another type when it runs than in the code of
+# the pass, which is inferred with the overlays: here by an overlay of the
+# test's own.
+pass_inner(n::Int) = n
+Base.Experimental.@overlay IRON.FusedMethodTable pass_inner(n::Int) = 1.0f0
+@noinline pass_outer(n::Int) = n > 0 ? pass_inner(n) : 2.0f0
+@fuse pass_typed_host(W, x, n) = BFloat16.((W * x) .* pass_outer(n))
+
+@testset "the type of host code when it runs" begin
+    W, x = pass_array(BFloat16, 8, 8), pass_array(BFloat16, 8, 4)
+    @test Base.infer_effects(pass_outer, (Int,)).effect_free === Core.Compiler.ALWAYS_TRUE
+    # The call has no effects, and is still one that asserts its result.
+    @test occursin("latest_call", pass_code(pass_typed_host, W, x, 0).lowered)
+    _, lists = pass_lists(() -> pass_typed_host(W, x, 0))
+    @test length(only(lists)) == 1
+    @test_throws "returned a Int64, and the fused function was compiled for a Float32" pass_lists(() -> pass_typed_host(W, x, 1))
+end
