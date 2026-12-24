@@ -52,8 +52,10 @@ of one.
     @fuse y .= relu.(Added(a, b) .+ bias) .* scale
 
 Further methods are optional: [`IRON.operands`](@ref),
-[`IRON.applies_function`](@ref), [`IRON.runtime_numbers`](@ref) and
-[`IRON.planner`](@ref).
+[`IRON.applies_function`](@ref), [`IRON.runtime_numbers`](@ref),
+[`IRON.takes_expression`](@ref), [`IRON.adds`](@ref) and
+[`IRON.planner`](@ref). A field may also be a number, which is part of the
+kernel, or a vector of arrays.
 """
 abstract type Operation{T, N} <: AbstractArray{T, N} end
 
@@ -115,6 +117,19 @@ stage holds both, as `f.(a .+ b .+ rest)`. Products of `BFloat16` matrices do;
 the default is `false`, and each operation is a stage of its own.
 """
 adds(@nospecialize(A::Type{<:Operation}), @nospecialize(B::Type{<:Operation})) = false
+
+"""
+    IRON.computes(O, f) -> Bool
+
+Whether the cores of an operation of the type `O` compute the function `f` of
+its whole result with it: one that is no function of single elements, such as
+a `softmax` or a sum of columns (see `fuses`). Matrix products, convolutions
+and poolings do. For every other operation it is `false`, and such a function
+around the operation is an error where the fused function is compiled: the
+function that a kernel is given computes with elements, and has no way yet to
+say that it needs whole columns.
+"""
+computes(@nospecialize(O::Type{<:Operation}), @nospecialize(f)) = false
 
 """
     IRON.StagePlanner
