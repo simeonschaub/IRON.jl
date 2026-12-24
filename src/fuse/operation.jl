@@ -95,6 +95,16 @@ takes_expression(::Operation, @nospecialize(x)) = true
 takes_expression(::Nothing, @nospecialize(x)) = true
 
 """
+    IRON.adds(A, B) -> Bool
+
+Whether an operation of the type `A` takes one of the type `B` as a further
+term: `a + b` is then an operation again (define `Base.:+` for them), and a
+stage holds both, as `f.(a .+ b .+ rest)`. Products of `BFloat16` matrices do;
+the default is `false`, and each operation is a stage of its own.
+"""
+adds(@nospecialize(A::Type{<:Operation}), @nospecialize(B::Type{<:Operation})) = false
+
+"""
     IRON.StagePlanner
 
 What makes the calls of tile kernels of stages. Stages of a function that

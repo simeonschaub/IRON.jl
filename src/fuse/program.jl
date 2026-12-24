@@ -333,6 +333,62 @@ function operations!(found::Vector{Any}, tree)
     return found
 end
 
+# The type of the operation that `tree` is, or `nothing`: an operation, a call
+# that makes one of leaves, whose types `leaf_type` gives, or a sum of
+# operations, which is of the type of its first term.
+function operation_type(tree, leaf_type)
+    tree[1] === :op && return tree[2]
+    (tree[1] === :lz && !(tree[2] <: Keyworded)) || return nothing
+    f = lazy_function(tree[2])
+    first_term = f === (+) ? operation_type(tree[3][1], leaf_type) : nothing
+    first_term === nothing || return first_term
+    types = Any[]
+    for c in tree[3]
+        c[1] in (:leaf, :lit) || return nothing
+        push!(types, c[1] === :leaf ? leaf_type(c[2]) : Core.Typeof(c[2]))
+    end
+    T = Base.promote_op(lazy_call, Core.Typeof(f), types...)
+    return (isconcretetype(T) && T <: Operation) ? T : nothing
+end
+
+# `tree` with the operations that a broadcast `+` adds made one operation,
+# where the first takes the others (see `adds`).
+function add_operations(tree, leaf_type)
+    kind = tree[1]
+    kind === :ref && return (:ref, add_operations(tree[2], leaf_type))
+    (kind === :bc || kind === :fz) || return tree
+    children = Any[add_operations(c, leaf_type) for c in tree[3]]
+    if kind === :bc && tree[2] === typeof(+)
+        i = findfirst(c -> operation_type(c, leaf_type) !== nothing, children)
+        added = false
+        j = i === nothing ? length(children) + 1 : i + 1
+        while j <= length(children)
+            B = operation_type(children[j], leaf_type)
+            A = operation_type(children[i], leaf_type)
+            if B !== nothing && !isequal(children[i], children[j]) && adds(A, B)
+                children[i] = (:lz, typeof(+), Any[children[i], children[j]])
+                deleteat!(children, j)
+                added = true
+            else
+                j += 1
+            end
+        end
+        (added && length(children) == 1) && return children[1]
+    end
+    return (kind, tree[2], children)
+end
+
+# The leaves of `tree` that a function of the elements takes.
+function function_leaves!(found::Vector{Any}, tree)
+    kind = tree[1]
+    if kind === :leaf
+        any(o -> o === tree[2], found) || push!(found, tree[2])
+    elseif kind === :bc || kind === :fz
+        foreach(c -> function_leaves!(found, c), tree[3])
+    end
+    return found
+end
+
 is_literal(@nospecialize(c)) = c isa Type || c isa Symbol || (isbits(c) && !(c isa Ptr))
 
 # The expression that the operand `o` of a mark is.
@@ -741,7 +797,9 @@ end
 
 Make one stage of two where a stage computes an array that one later stage
 uses as a function of its elements and nothing else uses: the later stage gets
-the expression in place of the array. The result has one operation at most.
+the expression in place of the array. The result has one operation at most,
+which may be a sum of operations where the first takes the others (see
+[`IRON.adds`](@ref)).
 The two run equally often, and no stage between them stores into an array
 that exists, which may be one that the expression reads.
 """
@@ -752,29 +810,35 @@ function join_stages!(ir::RegionIR.IR)
     for later in stages
         RegionIR.isalive(ir, later) || continue
         region = RegionIR.def_region(ir, RegionIR.result(ir, later))
+        leaf_type(o) = o isa RegionIR.Value ? RegionIR.type(ir, o) : Core.Typeof(constant_operand(ir, o))
+        # The stage that computes the leaf `o`, if `later` may take its expression.
+        function joins(o)
+            o isa RegionIR.Value || return nothing
+            earlier = RegionIR.defining_op(ir, o)
+            (earlier !== nothing && is_stage(ir, earlier) && earlier != later) || return nothing
+            RegionIR.attributes(ir, earlier).into && return nothing
+            all(==(later), RegionIR.users(ir, o)) || return nothing
+            runs_once_before(ir, RegionIR.def_region(ir, o), region) || return nothing
+            any(i -> position[earlier] < i < position[later], stores) && return nothing
+            return earlier
+        end
         # Again after every join: a stage that two stages used may then be used
         # by one, as in `x ./ sum(x; dims = 1)`.
-        while true
+        joined = true
+        while joined
+            joined = false
             tree, dest, attributes = stage_parts(ir, later)
-            own = operations(tree)
-            gone = Dict{RegionIR.Op, Any}()
-            tree = join_tree(tree) do o
-                o isa RegionIR.Value || return nothing
-                earlier = RegionIR.defining_op(ir, o)
-                (earlier !== nothing && is_stage(ir, earlier) && earlier != later) || return nothing
-                haskey(gone, earlier) && return gone[earlier]
-                RegionIR.attributes(ir, earlier).into && return nothing
-                all(==(later), RegionIR.users(ir, o)) || return nothing
-                runs_once_before(ir, RegionIR.def_region(ir, o), region) || return nothing
-                any(i -> position[earlier] < i < position[later], stores) && return nothing
+            for o in function_leaves!(Any[], tree)
+                earlier = joins(o)
+                earlier === nothing && continue
                 inner = first(stage_parts(ir, earlier))
-                own + operations(inner) <= 1 || return nothing
-                own += operations(inner)
-                return gone[earlier] = inner
+                trial = add_operations(join_tree(x -> x === o ? inner : nothing, tree), leaf_type)
+                operations(trial) <= 1 || continue
+                set_stage!(ir, later, trial, dest, attributes.kept)
+                RegionIR.erase!(ir, earlier)
+                joined = true
+                break
             end
-            isempty(gone) && break
-            set_stage!(ir, later, tree, dest, attributes.kept)
-            foreach(op -> RegionIR.erase!(ir, op), keys(gone))
         end
     end
     return ir
@@ -1027,7 +1091,6 @@ end
 # Whether values of the type `T` are known to hold no array of the NPU:
 # numbers, arrays of the host, and what is made of them. A type that does not
 # say what it holds (`Any`, an abstract type, a boxed variable) may hold one.
-@generated holds_no_arrays(::Type{T}) where {T} = !may_hold_arrays(T, 0)
 function may_hold_arrays(@nospecialize(T), depth::Int)
     T isa Union && return may_hold_arrays(T.a, depth) || may_hold_arrays(T.b, depth)
     T isa UnionAll && return may_hold_arrays(Base.unwrap_unionall(T), depth)
@@ -1041,6 +1104,8 @@ function may_hold_arrays(@nospecialize(T), depth::Int)
     (isabstracttype(T) || depth >= 6) && return true
     return any(i -> may_hold_arrays(fieldtype(T, i), depth + 1), 1:fieldcount(T))
 end
+# After `may_hold_arrays`: a generator sees the methods defined before it.
+@generated holds_no_arrays(::Type{T}) where {T} = !may_hold_arrays(T, 0)
 
 # The types of the arguments `args` as the compiled code takes them, where a
 # type that is an argument is itself known (see `TypeArgument`).
