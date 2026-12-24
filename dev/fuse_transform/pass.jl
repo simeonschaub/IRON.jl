@@ -3,6 +3,7 @@
 #   pass.jl check           values against a reference on the host and against the queue, on the NPU
 #   pass.jl time            times per call against the queue, on the NPU
 #   pass.jl first <queue|pass>   the first call of `three` in a fresh process
+#   pass.jl wide            where `three` with 128 columns differs from the host; `widehost` builds its launches
 #   pass.jl errors          what the pass refuses, NPU hidden
 #   pass.jl profile [flat]  where the first call of `three` spends its time, NPU hidden (designs built before)
 using IRON, NNlib, BFloat16s, Microfloats, Random, LinearAlgebra, Statistics, Printf, Profile
@@ -14,6 +15,7 @@ const MODE = get(ARGS, 1, "host")
 
 # A dense layer.
 @fuse dense(W, x, b) = BFloat16.(relu.(W * x .+ b))
+@fuse unrounded(W, x, b) = relu.(W * x .+ b)
 
 # A helper without `@fuse`, whose result the caller computes further.
 layer(W, x, b) = relu.(W * x .+ b)
@@ -123,7 +125,7 @@ f32(a) = Float32.(a)
 # --- the harness ---------------------------------------------------------------------------
 
 const SEEN = Ref{Any}(nothing)
-const SKIP = Ref(MODE in ("host", "errors", "profile"))
+const SKIP = Ref(MODE in ("host", "errors", "profile", "widehost"))
 @eval IRON function run_launch(launch::TileLaunch, arrays::Vector{NPUArray}, floats::Vector{Float32} = Float32[]; whole_stores::Bool = false)
     Main.SEEN[] === nothing || push!(Main.SEEN[], (launch, copy(arrays), copy(floats)))
     Main.SKIP[] && return nothing
@@ -244,7 +246,7 @@ if !SKIP[]
     push!(cases, ("lowp", () -> dense(Wm, n.x128, n.bs[1]), () -> ref_dense(Array(Wm), x128, bs[1]), true))
 end
 # `pass.jl <mode> name,name` runs only those.
-MODE in ("first", "profile") || isempty(get(ARGS, 2, "")) || filter!(c -> c[1] in split(ARGS[2], ','), cases)
+MODE in ("first", "profile", "wide", "widehost") || isempty(get(ARGS, 2, "")) || filter!(c -> c[1] in split(ARGS[2], ','), cases)
 signatures = Dict(
     "dense" => (dense, (n.W1, n.x, n.b1)), "residual" => (residual, (n.Ws[1], n.x128, n.bs[1])),
     "scaled" => (scaled, (n.Ws[1], n.x128, n.bs[1], 0.75f0)), "three" => (three, (n.x, n.W1, n.b1, n.W2, n.b2, n.W3, n.b3)),
@@ -398,6 +400,32 @@ elseif MODE == "time"
         q = queued ? times(on_queue, f) : (NaN, NaN, 0)
         p = times(on_pass, f)
         @printf("%-9s %s  queue %7.2f / %7.2f us %6d B   pass %7.2f / %7.2f us %6d B\n", name, skip ? "host only " : "whole call", q..., p...)
+    end
+elseif MODE in ("wide", "widehost")
+    # The first layer with 128 columns, with and without the rounding to
+    # `BFloat16`, against the host in `Float32` and in `Float64`.
+    xw = bf(784, 2N)
+    nx = npu(xw)
+    rounded_layer = on_queue(() -> dense(n.W1, nx, n.b1))
+    plain_layer = on_queue(() -> unrounded(n.W1, nx, n.b1))
+    all_layers = on_queue(() -> three(nx, n.W1, n.b1, n.W2, n.b2, n.W3, n.b3))
+    if MODE == "wide"
+        got16, got32 = Array(rounded_layer), Array(plain_layer)
+        host32 = relu.(f32(W1) * f32(xw) .+ f32(b1))
+        host64 = relu.(Float64.(W1) * Float64.(xw) .+ Float64.(b1))
+        ulp(v) = Float32(nextfloat(BFloat16(v))) - Float32(BFloat16(v))
+        differ = findall(got16 .!= BFloat16.(host32))
+        @printf("first layer in Float32: largest difference from the host's Float32 %.2e, from Float64: NPU %.2e, host %.2e\n", maximum(abs.(got32 .- host32)), maximum(abs.(got32 .- host64)), maximum(abs.(host32 .- host64)))
+        @printf("first layer rounded: %d of %d elements differ from the host's; all by one step of BFloat16: %s\n", length(differ), length(got16), all(i -> abs(Float32(got16[i]) - Float32(BFloat16(host32[i]))) <= ulp(host32[i]), differ))
+        # How far the exact value of a differing element is from the middle
+        # between two `BFloat16`, in units of the difference of the two sums.
+        middles = [abs(host64[i] - (Float64(Float32(got16[i])) + Float64(Float32(BFloat16(host32[i])))) / 2) for i in differ]
+        @printf("the exact values of those elements are within %.2e of the middle between two BFloat16 (a step there is %.2e)\n", maximum(middles; init = 0.0), isempty(differ) ? 0.0 : maximum(ulp(host32[i]) for i in differ))
+        @printf("each NPU value is the rounding of the NPU's own Float32 sum: %s\n", got16 == BFloat16.(got32))
+        # The three layers on the host from the NPU's first layer.
+        rest = ref_dense(W3, ref_dense(W2, got16, b2), b3)
+        final = Array(all_layers)
+        @printf("three layers: %d of %d elements differ from the host's; from a host that starts with the NPU's first layer: %d\n", count(final .!= ref_dense(W3, ref_dense(W2, ref_dense(W1, xw, b1), b2), b3)), length(final), count(final .!= rest))
     end
 elseif MODE == "profile"
     g, args = signatures["three"]
