@@ -30,6 +30,20 @@ functions whose launches tile kernels run (`IRON.ON_TILES`), outside
 """
 const FUSE_TRANSFORM = Base.ScopedValues.ScopedValue(false)
 
+"""
+    IRON.LISTS_ONLY
+
+For tests without a device: with a vector here, the stages of a fused function
+or of a store are written to their list and the list is added to the vector
+as its stages, `(destination, expression)` each, where its launches would be
+made and run. New arrays are then arrays of the host.
+"""
+const LISTS_ONLY = Ref{Union{Nothing, Vector{Any}}}(nothing)
+
+# A new array for the result of a stage.
+@inline fresh_array(::Type{T}, dims::Dims{N}) where {T, N} =
+    LISTS_ONLY[] === nothing ? _npu_empty(T, dims)::NPUArray{T, N} : NPUArray{T, N}(nothing, Array{T}(undef, dims))
+
 # --- the stores of stages -------------------------------------------------------------------
 
 struct OperationStyle{N} <: Broadcast.AbstractArrayStyle{N} end
@@ -42,10 +56,10 @@ const OperationBroadcast = Broadcast.Broadcasted{<:OperationStyle}
 function Base.copy(bc::OperationBroadcast)
     O = Broadcast.combine_eltypes(bc.f, bc.args)
     isconcretetype(O) || error("IRON: the element type of this broadcast expression is not concrete ($O)")
-    return store_stage!(_npu_empty(O, map(length, axes(bc))), bc)
+    return store_stage!(fresh_array(O, map(length, axes(bc))), bc)
 end
 Base.copyto!(dest::NPUArray, bc::OperationBroadcast) = store_stage!(dest, bc)
-Base.copy(op::Operation{T}) where {T} = store_stage!(_npu_empty(T, size(op)), op)
+Base.copy(op::Operation{T}) where {T} = store_stage!(fresh_array(T, size(op)), op)
 
 # A broadcast over `NPUArray`s without an operation: a stage of the function it
 # is in, and an error outside of one, as it is on the queue.
@@ -54,7 +68,7 @@ function plain_broadcast(bc::Broadcast.Broadcasted)
     r === nothing && unfused_broadcast()
     O = Broadcast.combine_eltypes(bc.f, bc.args)
     isconcretetype(O) || error("IRON: the element type of this broadcast expression is not concrete ($O)")
-    return record_stage!(r, _npu_empty(O, map(length, axes(bc))), bc)
+    return record_stage!(r, fresh_array(O, map(length, axes(bc))), bc)
 end
 plain_broadcast!(dest, bc::Broadcast.Broadcasted) = (dest isa NPUArray && recorded_stage!(dest, bc)) ? dest : unfused_broadcast()
 
@@ -378,12 +392,19 @@ function flush_recorded!(r::Recorder)
 end
 
 function run_entry!(entry::Entry, r::Recorder)
+    only = LISTS_ONLY[]
+    if only !== nothing
+        stages = recorded_stages(r)
+        foreach(((dest, _),) -> dest.undefined = nothing, stages)
+        push!(only, stages)
+        return nothing
+    end
     log = TRANSFORM_LOG[]
     for l in entry.launches::Vector{EntryLaunch}
         @lock l.lock begin
             given, floats = l.given, l.floats
             @inbounds for (i, q) in enumerate(l.positions)
-                q > 0 ? (given[i] = r.arrays[q]) : q < 0 && (given[i] = _npu_empty(eltype(given[i]), size(given[i])))
+                q > 0 ? (given[i] = r.arrays[q]) : q < 0 && (given[i] = fresh_array(eltype(given[i]), size(given[i])))
             end
             @inbounds for (i, q) in enumerate(l.float_positions)
                 floats[i] = r.floats[q]
@@ -419,6 +440,7 @@ run_queued!(r::Recorder) = run_unplanned!(recorded_stages(r))
 function make_entry(r::Recorder, world::UInt)
     # Read first: plans that are forgotten while these are made make them old.
     forgotten = FORGOTTEN[]
+    LISTS_ONLY[] === nothing || return Entry(world, forgotten, copy(r.kinds), r.ints[1:r.n], EntryLaunch[])
     launches = ready_launches(recorded_stages(r))
     launches === nothing && (Threads.atomic_add!(FALLBACKS, 1))
     return Entry(world, forgotten, copy(r.kinds), r.ints[1:r.n], launches === nothing ? nothing : EntryLaunch[EntryLaunch(l, r) for l in launches])

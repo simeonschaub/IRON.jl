@@ -131,13 +131,13 @@ end
 Base.Experimental.@overlay FusedMethodTable @inline NPUArray(A::Array{T, N}) where {T, N} = uploaded(A)
 # What `NPUArray(A)` does, written out: called here, it would be this method again.
 @noinline function uploaded(A::Array{T, N}) where {T, N}
-    a = _npu_empty(T, size(A))
+    a = fresh_array(T, size(A))
     copyto!(getfield(a, :data), A)
     host_wrote!(a)
     return a::NPUArray{T, N}
 end
 Base.Experimental.@overlay FusedMethodTable @inline (::Type{NPUArray{T}})(::UndefInitializer, dims::Dims{N}) where {T, N} = new_array(T, dims)
-@noinline new_array(::Type{T}, dims::Dims{N}) where {T, N} = _npu_empty(T, dims)::NPUArray{T, N}
+@noinline new_array(::Type{T}, dims::Dims{N}) where {T, N} = fresh_array(T, dims)::NPUArray{T, N}
 
 Base.Experimental.@overlay FusedMethodTable @inline Base.size(a::NPUArray) = size(getfield(a, :data))
 Base.Experimental.@overlay FusedMethodTable @inline Base.size(a::NPUArray, d::Integer) = size(getfield(a, :data), d)
@@ -235,9 +235,9 @@ function kept!(k::Kept, slot::Int, ::Type{T}, dims::Dims{N}) where {T, N}
         (a isa NPUArray{T, N} && size(a) == dims) && return a
         # Another size than the call before: the old array stays with the
         # launches that still use it.
-        return list[n] = _npu_empty(T, dims)
+        return list[n] = fresh_array(T, dims)
     end
-    a = _npu_empty(T, dims)
+    a = fresh_array(T, dims)
     push!(list, a)
     return a
 end
@@ -247,7 +247,7 @@ end
 @inline function site_value!(r::Recorder, site::Site, slot::Int, ::Type{T}, ::Val{N}, leaves::Vararg{Any, L}) where {T, N, L}
     x = instantiated(site(leaves...))
     dims = result_size(x)::Dims{N}
-    dest = slot == 0 ? _npu_empty(T, dims) : kept!(r.kept::Kept, slot, T, dims)
+    dest = slot == 0 ? fresh_array(T, dims) : kept!(r.kept::Kept, slot, T, dims)
     record_stage!(r, dest, x)
     return dest::NPUArray{T, N}
 end
@@ -273,7 +273,7 @@ struct Split{T, I, O} end
     x = instantiated(Site{T}()(leaves...))
     if takes_expression(operation_of(x), x)
         dims = result_size(x)::Dims{N}
-        into = dest === nothing ? (slot == 0 ? _npu_empty(E, dims) : kept!(r.kept::Kept, slot, E, dims)) : dest
+        into = dest === nothing ? (slot == 0 ? fresh_array(E, dims) : kept!(r.kept::Kept, slot, E, dims)) : dest
         record_stage!(r, into, x)
         return into::NPUArray{E, N}
     end
@@ -293,7 +293,7 @@ end
     x = instantiated(site(leaves...))
     takes_expression(operation_of(x), x) || refused(site, operation_of(x), line)
     dims = result_size(x)::Dims{N}
-    into = dest === nothing ? (slot == 0 ? _npu_empty(E, dims) : kept!(r.kept::Kept, slot, E, dims)) : dest
+    into = dest === nothing ? (slot == 0 ? fresh_array(E, dims) : kept!(r.kept::Kept, slot, E, dims)) : dest
     record_stage!(r, into, x)
     return into::NPUArray{E, N}
 end
