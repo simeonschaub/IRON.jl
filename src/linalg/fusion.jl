@@ -436,6 +436,38 @@ function fused_block(block)
     return :($first($(Expr(:(=), Expr(:tuple, :_, exported...), :($fusing($inner, $(inputs...)))))))
 end
 
+# The names of the arguments of a definition with the signature `head`, or
+# `nothing` if one of them has none that the body can be given under (it is
+# taken apart in the signature).
+function argument_names(head)
+    while Meta.isexpr(head, :where) || (Meta.isexpr(head, :(::), 2) && Meta.isexpr(head.args[1], (:call, :where, :tuple)))
+        head = head.args[1]
+    end
+    given = Meta.isexpr(head, :call) ? head.args[2:end] : Meta.isexpr(head, :tuple) ? head.args : Any[head]
+    names = Symbol[]
+    function name!(arg)
+        Meta.isexpr(arg, :parameters) && return all(name!, arg.args)
+        (Meta.isexpr(arg, :kw) || Meta.isexpr(arg, :...) || Meta.isexpr(arg, :(=))) && return name!(arg.args[1])
+        Meta.isexpr(arg, :(::), 1) && return true
+        Meta.isexpr(arg, :(::), 2) && return name!(arg.args[1])
+        arg isa Symbol || return false
+        arg === :_ || push!(names, arg)
+        return true
+    end
+    all(name!, given) || return nothing
+    return allunique(names) ? names : nothing
+end
+
+# The body of a definition under `@fuse`: as the macro rewrites it, for the
+# queue, and as it is written, as a function of the arguments of the
+# definition, for the pass over typed code (see `fused`).
+function fused_definition(head, body)
+    queued = :(() -> $(fused_body(body)))
+    names = argument_names(head)
+    names === nothing && return :($fusing($queued))
+    return :($fused($(Expr(:->, Expr(:tuple, names...), body)), $queued, $(names...)))
+end
+
 # An expression that is not a definition as `@fuse` evaluates it.
 function fused_expression(ex)
     Meta.isexpr(ex, :block) && return fused_block(ex)
@@ -514,7 +546,7 @@ only for those.
 """
 macro fuse(ex)
     if is_definition(ex)
-        return esc(Expr(ex.head, ex.args[1], :($fusing(() -> $(fused_body(ex.args[2]))))))
+        return esc(Expr(ex.head, ex.args[1], fused_definition(ex.args[1], ex.args[2])))
     elseif Meta.isexpr(ex, :(=), 2)
         return esc(Expr(:(=), ex.args[1], fused_expression(ex.args[2])))
     elseif is_assignment(ex)

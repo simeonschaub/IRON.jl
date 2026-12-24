@@ -1,20 +1,25 @@
-# `@fuse` without the queue of lazy statements: a prototype, off by default
-# (`IRON.FUSE_TRANSFORM`). See `/workspace/.worktrees/fuse-transform-DESIGN.md`.
+# The list that the stages of `@fuse` are written to, and what is kept for a
+# list. See `/workspace/.worktrees/fuse-transform-DESIGN.md`.
 #
 # A stage is one store of an expression over an operation: `dest = f(op)`. What
-# a stage is, is the type of its expression and of its destination, which
-# typed code has for every place a function stores one (`fused_sites`). A call
-# runs the function as Julia compiles it. A store writes the stage's type, the
-# sizes of its arrays and its compiled numbers to a list (`Recorder`), and
-# nothing else: no `Statement`, no trace, no table lookup for each. When the
-# function ends, or the host reads an array, the list is compared with that of
-# the call before, and the launches that were made for it run. A list that was
-# not seen before makes its launches: `ready_launches` of the stages, which
-# `src/fuse/stages.jl` makes of the list in the same way for any list.
+# a stage is, is the type of its expression and of its destination. A store
+# writes the stage's type, the sizes of its arrays and its compiled numbers to
+# a list (`Recorder`), and nothing else: no `Statement`, no trace, no table
+# lookup for each. When the function ends, or the host reads an array, the list
+# is compared with that of the call before, and the launches that were made
+# for it run. A list that was not seen before makes its launches:
+# `ready_launches` of the stages, which `src/fuse/stages.jl` makes of the list
+# in the same way for any list.
 #
-#     fused_sites(F)                    once per function, from typed code
 #     make_entry(recorder)              once per list
 #     record_stage!, run_entry!         every call
+#
+# Two things write stages to the list. The pass over typed code
+# (`src/fuse/program.jl`, `IRON.FUSE_PASS`) is the route: its code holds the
+# stores and nothing of the lazy objects. With `IRON.FUSE_TRANSFORM` alone the
+# function runs as Julia compiles it and the lazy objects store themselves
+# (`compiled_fusing`), which is what still covers `conv`, pooling and the
+# reductions until the pass reads them.
 
 """
     IRON.FUSE_TRANSFORM
@@ -24,10 +29,6 @@ functions whose launches tile kernels run (`IRON.ON_TILES`), outside
 `IRON.shared` and dry runs.
 """
 const FUSE_TRANSFORM = Base.ScopedValues.ScopedValue(false)
-
-# With `true`, a function whose typed code has problems (see `fused_sites`) is
-# an error at its first call, which names the lines.
-const FUSE_STRICT = Base.ScopedValues.ScopedValue(false)
 
 # --- the stores of stages -------------------------------------------------------------------
 
@@ -75,10 +76,14 @@ mutable struct Recorder
     const floats::Vector{Float32}
     const buffers::Vector{UInt}
     program::Any
+    # The arrays that the fused functions of the task keep between calls, by
+    # function, and those of the one that runs (see `src/fuse/program.jl`).
+    const keeps::IdDict{Any, Any}
+    kept::Any
     # Which part of the function's stages this is: the host reads between parts.
     segment::Int
 end
-Recorder() = Recorder(0, false, Any[], Vector{Int}(undef, 256), 0, NPUArray[], Float32[], UInt[], nothing, 0)
+Recorder() = Recorder(0, false, Any[], Vector{Int}(undef, 256), 0, NPUArray[], Float32[], UInt[], nothing, IdDict{Any, Any}(), nothing, 0)
 
 const RECORDER_KEY = :IRON_fuse_recorder
 # The number of tasks that run a function on this path. While it is 0, the
@@ -256,10 +261,8 @@ mutable struct FusedProgram
     # The entry of the call before, for every part of the function.
     const last::Vector{Entry}
     const entries::Dict{UInt, Vector{Entry}}
-    # What typed code says of the function (see `fused_sites`), once it was asked.
-    sites::Any
 end
-FusedProgram() = FusedProgram(ReentrantLock(), Entry[], Dict{UInt, Vector{Entry}}(), nothing)
+FusedProgram() = FusedProgram(ReentrantLock(), Entry[], Dict{UInt, Vector{Entry}}())
 
 @generated program_slot(::Type{F}) where {F} = FusedProgram()
 
@@ -416,7 +419,6 @@ function compiled_fusing(f::F, args::Vararg{Any, N}) where {F, N}
     r = get!(Recorder, storage, RECORDER_KEY)::Recorder
     r.depth > 0 && return f(args...)
     program = program_slot(F)
-    program.sites === nothing && (program.sites = checked_sites(F, Tuple{map(Core.Typeof, args)...}))
     r.program, r.segment, r.depth = program, 0, 1
     Threads.atomic_add!(RECORDING, 1)
     try
@@ -453,133 +455,4 @@ end
     r = recorder()
     r === nothing || flush_recorded!(r)
     return nothing
-end
-
-# --- what typed code says of a function ------------------------------------------------------
-
-"""
-    FusedSite
-
-A place in the typed code of a function where a stage is stored: its `kind`
-(`Tuple{destination, expression}`, with `Nothing` for a destination that the
-store allocates), and the file and line.
-"""
-struct FusedSite
-    kind::Any
-    file::Symbol
-    line::Int
-end
-
-
-# Whether a value of type `T` may be or hold an array of the NPU, as far as its type says.
-function holds_arrays(@nospecialize(T), depth::Int = 0)
-    T = Base.unwrap_unionall(T)
-    T isa Union && return holds_arrays(T.a, depth) || holds_arrays(T.b, depth)
-    T isa DataType || return true
-    (T <: NPUArray || is_stage_type(T)) && return true
-    (T <: Number || T <: AbstractString || T <: Symbol || T <: Type || T <: Function && fieldcount(T) == 0) && return false
-    isconcretetype(T) || return !(T <: Union{Number, AbstractString, Symbol, AbstractRange})
-    T <: Array && return holds_arrays(eltype(T), depth + 1)
-    depth > 4 && return false
-    return any(i -> holds_arrays(fieldtype(T, i), depth + 1), 1:fieldcount(T))
-end
-
-function site_line(ir::CC.IRCode, i::Int)
-    stack = Base.IRShow.buildLineInfoNode(ir.debuginfo, nothing, i)
-    isempty(stack) && return :unknown, 0
-    # The line of the user's code: not that of the macro that wrapped it.
-    own = findfirst(node -> !endswith(String(node.file), joinpath("linalg", "fusion.jl")), stack)
-    node = stack[something(own, length(stack))]
-    return Symbol(node.file), Int(node.line)
-end
-
-"""
-    fused_sites(F, argtypes) -> (sites, problems)
-
-The stages of the function of type `F` called with `argtypes`, from its typed
-code before anything is inlined: every call that stores a product, an
-operation or an expression over one, in the function and in the functions it
-calls with arrays of the NPU. `problems` are the calls whose stages typed code
-cannot give, each with its line: those of a function or with an argument
-whose type is not concrete where it may be an array of the NPU.
-"""
-function fused_sites(@nospecialize(F), @nospecialize(argtypes = Tuple{}))
-    sites, problems = FusedSite[], String[]
-    fused_sites!(sites, problems, Set{Any}(), Tuple{F, argtypes.parameters...}, 0)
-    return sites, problems
-end
-
-const STORES = (Broadcast.materialize, Broadcast.materialize!, Base.copy, Base.copyto!, LinearAlgebra.mul!, evaluated)
-
-function fused_sites!(sites, problems, seen::Set{Any}, @nospecialize(signature), depth::Int)
-    (signature in seen || depth > 12) && return nothing
-    push!(seen, signature)
-    found = try
-        Base.code_ircode_by_type(signature; optimize_until = "CC: SLOT2REG")
-    catch
-        return nothing
-    end
-    for (ir, _) in found
-        for i in 1:length(ir.stmts)
-            stmt = ir.stmts[i][:stmt]
-            Meta.isexpr(stmt, :call) || continue
-            types = Any[CC.widenconst(CC.argextype(a, ir)) for a in stmt.args]
-            callee = CC.argextype(stmt.args[1], ir)
-            f = callee isa Core.Const ? callee.val : CC.singleton_type(callee)
-            file, line = site_line(ir, i)
-            at = "$file:$line"
-            if f === nothing && !isconcretetype(types[1])
-                any(holds_arrays, types[2:end]) &&
-                    push!(problems, "the call at $at is of a function that the types do not give ($(types[1]))")
-                continue
-            end
-            if f === Core._apply_iterate
-                # `g(args...)`: the call of `g` with the elements of the tuples.
-                spread = Any[]
-                for T in types[4:end]
-                    (T <: Tuple && isconcretetype(T)) || (T <: NamedTuple && isconcretetype(T)) || (spread = nothing; break)
-                    append!(spread, fieldtypes(T))
-                end
-                if spread === nothing
-                    any(holds_arrays, types[4:end]) &&
-                        push!(problems, "the call at $at passes on arguments whose number or types are not known")
-                    continue
-                end
-                callee = CC.argextype(stmt.args[3], ir)
-                f = callee isa Core.Const ? callee.val : CC.singleton_type(callee)
-                types = Any[types[3], spread...]
-            end
-            f isa Core.Builtin && continue
-            given = types[2:end]
-            if any(T -> !isconcretetype(T) && !(T <: Type) && holds_arrays(T), given)
-                unknown = join((string(T) for T in given if !isconcretetype(T) && !(T <: Type) && holds_arrays(T)), ", ")
-                push!(problems, "the call of `$f` at $at has an argument of type $unknown, which may be an array of the NPU: its stages are not known before it runs")
-                continue
-            end
-            if f in STORES && any(is_stage_type, given)
-                lazy = given[findlast(is_stage_type, given)]
-                dest = f in (Broadcast.materialize!, Base.copyto!, LinearAlgebra.mul!) ? given[1] : Nothing
-                push!(sites, FusedSite(Tuple{dest, lazy}, file, line))
-                continue
-            end
-            # A function of the user's that is given arrays: its stages are the caller's.
-            mod = f === nothing ? parentmodule(types[1]) : parentmodule(f)
-            inner = f === fusing || f === compiled_fusing
-            (inner || !(mod in (Base, Core, Base.Broadcast, LinearAlgebra, CC))) || f === Core.kwcall || continue
-            any(holds_arrays, types) || continue
-            fused_sites!(sites, problems, seen, inner ? Tuple{given...} : Tuple{types...}, depth + 1)
-        end
-    end
-    return nothing
-end
-
-# The sites of a function at its first call: an error with `FUSE_STRICT` if
-# typed code does not give all of them.
-function checked_sites(@nospecialize(F), @nospecialize(argtypes))
-    sites, problems = fused_sites(F, argtypes)
-    (FUSE_STRICT[] && !isempty(problems)) && error(
-        "IRON: the stages of this `@fuse` function are not known when it is compiled:\n" *
-            join(("  - " * p for p in unique(problems)), "\n")
-    )
-    return (; sites, problems)
 end

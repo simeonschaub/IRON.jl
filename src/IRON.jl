@@ -156,6 +156,7 @@ include("fuse/tiles.jl")
 include("fuse/stages.jl")
 include("fuse/products.jl")
 include("fuse/transform.jl")
+include("fuse/program.jl")
 # The library kernels are part of `NPUTile`, and use what the files above define.
 Base.include(NPUTile, joinpath(@__DIR__, "tile", "library.jl"))
 

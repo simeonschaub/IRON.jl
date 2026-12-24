@@ -14,6 +14,17 @@ struct ProductPlanner <: StagePlanner end
 
 planner(::Union{MatMul, Conv, Pooled}) = ProductPlanner()
 
+# In the typed code of a fused function (see `src/fuse/program.jl`), a product
+# of matrices of the NPU is a new array with the product, which the pass makes
+# a stage of or puts into the expression that uses it.
+lazy_call(::typeof(*), a::MatrixOperand, b::MatrixOperand) = MatMul(a, b)
+@inline product_value(a, b, ::Type{T}) where {T} = fuse_value(Lazy(*, (a, b)), acctype(operand_family(T)), Val(2))
+Base.Experimental.@overlay IRONMethodTable @inline Base.:*(a::NPUArray{T, 2}, b::NPUArray{<:Any, 2}) where {T} = product_value(a, b, T)
+Base.Experimental.@overlay IRONMethodTable @inline Base.:*(a::QuantizedMatrix{T}, b::NPUArray{<:Any, 2}) where {T} = product_value(a, b, T)
+Base.Experimental.@overlay IRONMethodTable @inline Base.:*(a::NPUArray{T, 2}, b::QuantizedMatrix) where {T} = product_value(a, b, T)
+Base.Experimental.@overlay IRONMethodTable @inline LinearAlgebra.mul!(c::NPUArray{<:Any, 2}, a::MatrixOperand, b::MatrixOperand) =
+    fuse_store!(c, Lazy(*, (a, b)))
+
 # The numbers that the functions of these stages take at run time (see
 # `runtime_arguments`).
 function runtime_numbers(p::MatMul)
@@ -22,6 +33,13 @@ function runtime_numbers(p::MatMul)
 end
 runtime_numbers(::Conv) = BFloat16
 runtime_numbers(p::Pooled) = runtime_numbers(operation_of(p.x))
+
+# The templates of products take the function of a stage with numbers and
+# vectors along the rows of the product, not with arrays of its size.
+takes_expression(p::MatMul, x) = only_row_vectors(x, size(p, 2))
+only_row_vectors(x::NPUArray, columns::Int) = ndims(x) == 1 || size(x, 2) == 1
+only_row_vectors(x::Broadcast.Broadcasted, columns::Int) = all(a -> only_row_vectors(a, columns), x.args)
+only_row_vectors(@nospecialize(x), columns::Int) = true
 
 # Store the stage `dest = x` the way the queue takes it.
 enqueue_stage!(dest::NPUArray, p::MatMul) = fused_matmul!(dest, nothing, p, NPUArray[])
