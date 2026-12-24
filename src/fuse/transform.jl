@@ -71,6 +71,8 @@ mutable struct Recorder
     # For every stage, `Tuple{typeof(dest), typeof(expression), R}`, with `R` the
     # type of its run-time numbers (see `IRON.runtime_numbers`).
     const kinds::Vector{Any}
+    # The line of the fused function that each stage is on, or an empty name.
+    const lines::Vector{Symbol}
     # The sizes of the arrays and the compiled numbers, stage by stage.
     const ints::Vector{Int}
     n::Int
@@ -86,7 +88,7 @@ mutable struct Recorder
     # Which part of the function's stages this is: the host reads between parts.
     segment::Int
 end
-Recorder() = Recorder(0, false, Any[], Vector{Int}(undef, 256), 0, NPUArray[], Float32[], UInt[], nothing, IdDict{Any, Any}(), nothing, 0)
+Recorder() = Recorder(0, false, Any[], Symbol[], Vector{Int}(undef, 256), 0, NPUArray[], Float32[], UInt[], nothing, IdDict{Any, Any}(), nothing, 0)
 
 const RECORDER_KEY = :IRON_fuse_recorder
 # The number of tasks that run a function on this path. While it is 0, the
@@ -129,7 +131,7 @@ number_from(::Type{T}, bits::Int) where {T <: Union{Int8, UInt8, Bool}} = T(bits
 # The numbers that a launch passes when it runs are those of `stage_numbers!`,
 # in its order; every other number is part of the key of the list.
 @inline record_tree!(r::Recorder, x::NPUArray, compiled::Bool, ::Type{R}) where {R} = record_array!(r, x)
-@inline function record_tree!(r::Recorder, x::Vector{NPUArray}, compiled::Bool, ::Type{R}) where {R}
+@inline function record_tree!(r::Recorder, x::Vector{<:NPUArray}, compiled::Bool, ::Type{R}) where {R}
     record_int!(r, length(x))
     for a in x
         record_array!(r, a)
@@ -160,9 +162,10 @@ end
     (ntuple(i -> record_tree!(r, getfield(x, i), true, R), Val(N)); nothing)
 
 # The stage `dest = x`, where `x` is an operation or an expression (see `src/fuse/stages.jl`).
-@inline function record_stage!(r::Recorder, dest::NPUArray, x)
+@inline function record_stage!(r::Recorder, dest::NPUArray, x, line::Symbol = Symbol(""))
     R = runtime_numbers(operation_of(x))
     push!(r.kinds, Tuple{typeof(dest), typeof(x), R})
+    push!(r.lines, line)
     record_tree!(r, x, false, R)
     record_array!(r, dest)
     return dest
@@ -205,7 +208,7 @@ end
 
 # The object of type `T` that `record_tree!` wrote the leaves of.
 rebuilt(::Type{A}, c::Cursor, compiled::Bool, @nospecialize(R)) where {A <: NPUArray} = next_array!(c, A)
-rebuilt(::Type{Vector{NPUArray}}, c::Cursor, compiled::Bool, @nospecialize(R)) = NPUArray[next_array!(c, NPUArray) for _ in 1:next_int!(c)]
+rebuilt(::Type{Vector{A}}, c::Cursor, compiled::Bool, @nospecialize(R)) where {A <: NPUArray} = A[next_array!(c, A) for _ in 1:next_int!(c)]
 rebuilt(::Type{Type{T}}, c::Cursor, compiled::Bool, @nospecialize(R)) where {T} = T
 rebuilt(::Type{Base.RefValue{T}}, c::Cursor, compiled::Bool, @nospecialize(R)) where {T} = Ref{T}(rebuilt(T, c, compiled, R))
 rebuilt(::Type{T}, c::Cursor, compiled::Bool, @nospecialize(R)) where {T <: Tuple} =
@@ -319,6 +322,7 @@ end
 
 function reset!(r::Recorder)
     empty!(r.kinds)
+    empty!(r.lines)
     empty!(r.arrays)
     empty!(r.floats)
     r.n = 0
@@ -431,9 +435,22 @@ function make_entry(r::Recorder, world::UInt)
     # Read first: plans that are forgotten while these are made make them old.
     forgotten = FORGOTTEN[]
     LISTS_ONLY[] === nothing || return Entry(world, forgotten, copy(r.kinds), r.ints[1:r.n], EntryLaunch[])
-    launches = ready_launches(recorded_stages(r))
+    launches = try
+        ready_launches(recorded_stages(r))
+    catch e
+        rethrow(at_lines(e, r.lines))
+    end
     launches === nothing && (Threads.atomic_add!(FALLBACKS, 1))
     return Entry(world, forgotten, copy(r.kinds), r.ints[1:r.n], launches === nothing ? nothing : EntryLaunch[EntryLaunch(l, r) for l in launches])
+end
+
+# The error `e` of planning the stages of the lines `lines` with those lines
+# in its message, for the kinds of errors that planning throws.
+function at_lines(e, lines::Vector{Symbol})
+    named = unique!(String[string(l) for l in lines if l !== Symbol("")])
+    (isempty(named) || !(e isa Union{ErrorException, KernelError, ProgramError, DimensionMismatch, ArgumentError})) && return e
+    where = length(named) == 1 ? "the stage at $(only(named))" : "the stages at $(join(named, ", "))"
+    return typeof(e)(string(e.msg, "\nThis is an error of planning $where of a fused function"))
 end
 
 # How many lists had no launches of tile kernels and ran as their planners run them otherwise.

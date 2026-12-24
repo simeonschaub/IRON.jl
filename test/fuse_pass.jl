@@ -645,3 +645,79 @@ Base.Experimental.@overlay IRON.FusedMethodTable pass_inner(n::Int) = 1.0f0
     @test length(only(lists)) == 1
     @test_throws "returned a Int64, and the fused function was compiled for a Float32" pass_lists(() -> pass_typed_host(W, x, 1))
 end
+
+# An operation of a user with a kernel, a sum of two of it, and one of any
+# number of arrays.
+struct PassAdded{A <: NPUArray{BFloat16, 2}} <: IRON.Operation{Float32, 2}
+    a::A
+    b::A
+end
+Base.size(p::PassAdded) = size(p.a)
+struct PassAddedTwice{A <: NPUArray{BFloat16, 2}} <: IRON.Operation{Float32, 2}
+    terms::NTuple{4, A}
+end
+Base.size(p::PassAddedTwice) = size(p.terms[1])
+Base.:+(p::PassAdded, q::PassAdded) = PassAddedTwice((p.a, p.b, q.a, q.b))
+IRON.adds(::Type{<:PassAdded}, ::Type{<:PassAdded}) = true
+struct PassMany{A <: NPUArray} <: IRON.Operation{Float32, 2}
+    terms::Vector{A}
+end
+Base.size(p::PassMany) = size(p.terms[1])
+pass_added!(y, operands...) = nothing
+IRON.kernel(::Union{PassAdded, PassAddedTwice, PassMany}) = pass_added!
+@fuse pass_added_normed(a, b) = BFloat16.(layernorm(PassAdded(a, b)))
+@fuse function pass_added_sums(a, b)
+    s = PassAdded(a, b)
+    return BFloat16.(s ./ sum(s; dims = 1))
+end
+@fuse function pass_added_copied(a, b)
+    s = copy(PassAdded(a, b))
+    return BFloat16.(s ./ maximum(s; dims = 1))
+end
+@fuse pass_added_twice(a, b, bias) = BFloat16.(pass_relu.(PassAdded(a, b) .+ PassAdded(b, a) .+ bias))
+@fuse pass_many(terms) = BFloat16.(PassMany(terms))
+@fuse pass_cube!(y, x) = (y .= x .+ x; y)
+
+@testset "a user's operation is planned like a product" begin
+    a, b, bias = pass_array(BFloat16, 8, 32), pass_array(BFloat16, 8, 32), pass_array(BFloat16, 8)
+    W, x = pass_array(BFloat16, 8, 8), pass_array(BFloat16, 8, 32)
+    # A function of whole columns is computed by the cores of an operation
+    # that says so, as products do; otherwise it is an error with the line,
+    # and nothing of it runs on the host.
+    @test IRON.computes(typeof(IRON.MatMul(W, x)), layernorm) && !IRON.computes(typeof(PassAdded(a, b)), layernorm)
+    @test !IRON.computes(typeof(IRON.MatMul(W, x)), pass_relu)
+    for (f, name) in ((pass_added_normed, "layernorm"), (pass_added_sums, "sum"), (pass_added_copied, "maximum"))
+        message = try
+            pass_lists(() -> f(a, b))
+            ""
+        catch e
+            sprint(showerror, e)
+        end
+        @test occursin("`$name` at $(@__FILE__):", message) && occursin("over a `PassAdded`", message)
+        @test !occursin("product", message) && !occursin("convolution", message)
+    end
+    # Operations that one broadcast adds are one operation, with the rest of
+    # the broadcast as its function.
+    twice = pass_code(pass_added_twice, a, b, bias)
+    @test occursin("of = PassAdded(%, %) + PassAdded(%, %), f = p -> BFloat16(pass_relu(p + %))", replace(only(twice.stages), r"%\d+" => "%"))
+    _, lists = pass_lists(() -> pass_added_twice(a, b, bias))
+    summed = IRON.operation_of(last(only(only(lists))))
+    @test summed isa PassAddedTwice && summed.terms === (a, b, b, a)
+
+    # A field that is a vector of arrays, of one concrete type or of any.
+    for terms in ([a, b], NPUArray[a, b], [a, b, x])
+        _, lists = pass_lists(() -> pass_many(terms))
+        many = IRON.operation_of(last(only(only(lists))))
+        @test many isa PassMany{eltype(terms)} && length(many.terms) == length(terms) && all(many.terms .=== terms)
+    end
+
+    # An error of planning names the line of the stage.
+    cube, stored = pass_array(BFloat16, 4, 4, 4), pass_array(BFloat16, 4, 4, 4)
+    message = try
+        Base.ScopedValues.with(() -> pass_cube!(stored, cube), IRON.ON_TILES => true, IRON.FUSE_PASS => true)
+        ""
+    catch e
+        sprint(showerror, e)
+    end
+    @test occursin("one over matrices", message) && occursin("the stage at $(@__FILE__):", message)
+end

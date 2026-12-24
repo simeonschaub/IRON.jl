@@ -95,16 +95,18 @@ Base.Experimental.@overlay FusedMethodTable @inline Broadcast.materialize!(dest:
 Base.Experimental.@overlay FusedMethodTable @inline Base.copy(op::Operation) = value_of(op)
 Base.Experimental.@overlay FusedMethodTable @inline Base.copyto!(dest::NPUArray, op::Operation) = fuse_store!(dest, op)
 
-# The functions of a product that its cores compute with it.
-@inline column_value(f::F, x::NPUArray{T, 2}, dims) where {F, T} =
+# The functions of an operation that its cores compute with it (see
+# `IRON.computes`), of the array that holds its result or of the operation itself.
+const Computed{T, N} = Union{NPUArray{T, N}, Operation{T, N}}
+@inline column_value(f::F, x::Computed{T, 2}, dims) where {F, T} =
     dims == 1 ? fuse_value(keyworded(f, (; dims = 1), x), T, Val(2)) : program_reads(x)::NPUArray{T, 2}
-Base.Experimental.@overlay FusedMethodTable @inline Base.sum(x::NPUArray{<:Any, 2}; dims = :) = column_value(sum, x, dims)
-Base.Experimental.@overlay FusedMethodTable @inline Base.maximum(x::NPUArray{<:Any, 2}; dims = :) = column_value(maximum, x, dims)
-Base.Experimental.@overlay FusedMethodTable @inline layernorm(x::NPUArray{T, 2}; eps::Real = 1.0f-5) where {T <: AbstractFloat} =
+Base.Experimental.@overlay FusedMethodTable @inline Base.sum(x::Computed{<:Any, 2}; dims = :) = column_value(sum, x, dims)
+Base.Experimental.@overlay FusedMethodTable @inline Base.maximum(x::Computed{<:Any, 2}; dims = :) = column_value(maximum, x, dims)
+Base.Experimental.@overlay FusedMethodTable @inline layernorm(x::Computed{T, 2}; eps::Real = 1.0f-5) where {T <: AbstractFloat} =
     fuse_value(keyworded(layernorm, (; eps = Float32(eps)), x), T, Val(2))
 
 # What a fused function may not do: read what the NPU computes.
-@noinline program_reads(a::NPUArray) = PROGRAM_RESULT[]
+@noinline program_reads(a) = PROGRAM_RESULT[]
 Base.Experimental.@overlay FusedMethodTable @inline Base.Array(a::NPUArray{T, N}) where {T, N} = program_reads(a)::Array{T, N}
 Base.Experimental.@overlay FusedMethodTable @inline Base.getindex(a::NPUArray{T}, i...) where {T} = program_reads(a)::T
 Base.Experimental.@overlay FusedMethodTable @inline Base.collect(a::NPUArray{T, N}) where {T, N} = program_reads(a)::Array{T, N}
@@ -158,13 +160,17 @@ struct Op{T, A <: Tuple} end
 struct Rf{C} end
 
 """
-    IRON.Site{T}()
+    IRON.Site{T, L}()
 
-A stage of a fused function as its typed code has it: called with the leaves
-of the stage, it gives the expression `T` as the object that a store of
-`@fuse` takes, an [`IRON.Operation`](@ref) or a broadcast over one.
+A stage of a fused function as its typed code has it, at the line `L` of the
+function: called with the leaves of the stage, it gives the expression `T` as
+the object that a store of `@fuse` takes, an [`IRON.Operation`](@ref) or a
+broadcast over one.
 """
-struct Site{T} end
+struct Site{T, L} end
+Site{T}() where {T} = Site{T, Symbol("")}()
+# The line of the fused function that the stage is on, for messages.
+site_line(::Site{T, L}) where {T, L} = L
 
 function site_code(@nospecialize(T))
     T <: Leaf && return :(leaves[$(T.parameters[1])])
@@ -186,7 +192,7 @@ function site_code(@nospecialize(T))
     F <: Keyworded && return :(lazy_call($f, $(children[2:end]...); $(children[1])...))
     return :(lazy_call($f, $(children...)))
 end
-@generated (::Site{T})(leaves::Vararg{Any, N}) where {T, N} = site_code(T)
+@generated (::Site{T, L})(leaves::Vararg{Any, N}) where {T, L, N} = site_code(T)
 
 function show_tree(io::IO, @nospecialize(T))
     if T <: Leaf
@@ -208,7 +214,7 @@ function show_tree(io::IO, @nospecialize(T))
     end
     return nothing
 end
-Base.show(io::IO, ::Site{T}) where {T} = (print(io, "stage "); show_tree(io, T))
+Base.show(io::IO, ::Site{T, L}) where {T, L} = (print(io, "stage "); show_tree(io, T))
 
 # The object and its size.
 @inline instantiated(x::Broadcast.Broadcasted) = Broadcast.instantiate(x)
@@ -249,40 +255,41 @@ end
     x = instantiated(site(leaves...))
     dims = result_size(x)::Dims{N}
     dest = slot == 0 ? fresh_array(T, dims) : kept!(r.kept::Kept, slot, T, dims)
-    record_stage!(r, dest, x)
+    record_stage!(r, dest, x, site_line(site))
     return dest::NPUArray{T, N}
 end
 @inline function site_store!(r::Recorder, site::Site, dest::NPUArray, leaves::Vararg{Any, L}) where {L}
-    record_stage!(r, dest, instantiated(site(leaves...)))
+    record_stage!(r, dest, instantiated(site(leaves...)), site_line(site))
     return dest
 end
 
 """
-    IRON.Split{T, I, O}()
+    IRON.Split{T, I, O, L}()
 
-A stage that the pass made of two: the expression `T`, in which the
+A stage at the line `L` that the pass made of two: the expression `T`, in which the
 expression `I` of an operation is. Whether the operation takes all of `T` is
 known when the sizes are (see [`IRON.takes_expression`](@ref)): if not, the
 two are stages as they were written, `I` with its result in an array that is
 kept, and `O`, which is `T` with that array as its first leaf in place of `I`.
 """
-struct Split{T, I, O} end
+struct Split{T, I, O, L} end
+site_line(::Split{T, I, O, L}) where {T, I, O, L} = L
 
 @inline function split_value!(
-        r::Recorder, ::Split{T, I, O}, dest, slot::Int, between::Int, ::Type{E}, ::Val{N}, leaves::Vararg{Any, L},
-    ) where {T, I, O, E, N, L}
+        r::Recorder, ::Split{T, I, O, line}, dest, slot::Int, between::Int, ::Type{E}, ::Val{N}, leaves::Vararg{Any, L},
+    ) where {T, I, O, line, E, N, L}
     x = instantiated(Site{T}()(leaves...))
     if takes_expression(operation_of(x), x)
         dims = result_size(x)::Dims{N}
         into = dest === nothing ? (slot == 0 ? fresh_array(E, dims) : kept!(r.kept::Kept, slot, E, dims)) : dest
-        record_stage!(r, into, x)
+        record_stage!(r, into, x, line)
         return into::NPUArray{E, N}
     end
     operation = Site{I}()(leaves...)
     inner = kept!(r.kept::Kept, between, eltype(operation), size(operation))
-    record_stage!(r, inner, operation)
-    dest === nothing && return site_value!(r, Site{O}(), slot, E, Val(N), inner, leaves...)
-    return site_store!(r, Site{O}(), dest, inner, leaves...)::NPUArray{E, N}
+    record_stage!(r, inner, operation, line)
+    dest === nothing && return site_value!(r, Site{O, line}(), slot, E, Val(N), inner, leaves...)
+    return site_store!(r, Site{O, line}(), dest, inner, leaves...)::NPUArray{E, N}
 end
 
 # A stage with a function that the cores of its operation compute with it
@@ -295,7 +302,7 @@ end
     takes_expression(operation_of(x), x) || refused(site, operation_of(x), line)
     dims = result_size(x)::Dims{N}
     into = dest === nothing ? (slot == 0 ? fresh_array(E, dims) : kept!(r.kept::Kept, slot, E, dims)) : dest
-    record_stage!(r, into, x)
+    record_stage!(r, into, x, line)
     return into::NPUArray{E, N}
 end
 @noinline function refused(site::Site{T}, operation, line::Symbol) where {T}
@@ -312,11 +319,12 @@ end
 end
 
 """
-    IRON.Whole{T}()
+    IRON.Whole{T, L}()
 
-A stage with the expression `T` that cannot be two: see `whole_value!`.
+A stage at the line `L` with the expression `T` that cannot be two: see `whole_value!`.
 """
-struct Whole{T} end
+struct Whole{T, L} end
+site_line(::Whole{T, L}) where {T, L} = L
 
 # The stage that `how` says (a `Site`, a `Split` or a `Whole`), stored into
 # `dest`, or with `nothing` into a new array or the kept one of `slot`.
@@ -326,8 +334,8 @@ struct Whole{T} end
     site_store!(r, site, dest, leaves...)
 @inline stage_value!(r::Recorder, split::Split, dest, slot::Int, between::Int, line::Val, ::Type{E}, n::Val, leaves::Vararg{Any, L}) where {E, L} =
     split_value!(r, split, dest, slot, between, E, n, leaves...)
-@inline stage_value!(r::Recorder, ::Whole{T}, dest, slot::Int, between::Int, line::Val, ::Type{E}, n::Val, leaves::Vararg{Any, L}) where {T, E, L} =
-    whole_value!(r, Site{T}(), dest, slot, line, E, n, leaves...)
+@inline stage_value!(r::Recorder, ::Whole{T, S}, dest, slot::Int, between::Int, line::Val, ::Type{E}, n::Val, leaves::Vararg{Any, L}) where {T, S, E, L} =
+    whole_value!(r, Site{T, S}(), dest, slot, line, E, n, leaves...)
 
 # Whether one of `leaves`, the arrays and numbers of a stage, is an array on
 # the buffer of `dest`.
@@ -352,10 +360,10 @@ copies it to `dest`.
     ) where {H, E, N, L}
     reads_buffer(dest, leaves...) || return stage_value!(r, how, dest, 0, between, line, E, n, leaves...)::NPUArray{E, N}
     result = stage_value!(r, how, nothing, spare, between, line, E, n, leaves...)::NPUArray{E, N}
-    return site_store!(r, Site{Bc{typeof(identity), Tuple{Leaf{1}}}}(), dest, result)::NPUArray{E, N}
+    return site_store!(r, Site{Bc{typeof(identity), Tuple{Leaf{1}}}, site_line(how)}(), dest, result)::NPUArray{E, N}
 end
 
-function Base.show(io::IO, ::Split{T, I, O}) where {T, I, O}
+function Base.show(io::IO, ::Split{T, I, O, L}) where {T, I, O, L}
     print(io, "stage ")
     show_tree(io, T)
     print(io, ", or ")
@@ -948,6 +956,8 @@ function mark_stages!(ir::RegionIR.IR, problems::Vector{String})
         args = collect(Any, RegionIR.operands(ir, op, :args))
         store = called(ir, op) === fuse_store!
         tree = expression_tree(ir, args[store ? 2 : 1], problems, program_line(ir, op))
+        # Operations that one broadcast adds are one operation (see `adds`).
+        tree = add_operations(tree, o -> operand_type(ir, o))
         set_stage!(ir, op, tree, store ? args[1] : nothing, false)
     end
     # What made the expressions is not used any more.
@@ -1045,26 +1055,42 @@ function adds_twice(tree, o)
     return any(c -> adds_twice(c, o), tree[3])
 end
 
-# A function of an operation (see `fuses`) that has no operation to run with.
+# A function of an operation (see `fuses`) that has no operation to run with,
+# or one whose cores do not compute it (see `computes`).
 function stage_problems!(problems::Vector{String}, ir::RegionIR.IR)
     for op in stage_ops(ir)
-        lonely_calls!(problems, first(stage_parts(ir, op)), program_line(ir, op))
+        tree = first(stage_parts(ir, op))
+        found = operations!(Any[], tree)
+        O = isempty(found) ? nothing : tree_operation(found[1], o -> operand_type(ir, o))
+        whole_functions!(problems, tree, O, program_line(ir, op))
     end
     return problems
 end
-function lonely_calls!(problems::Vector{String}, tree, line::String)
+function whole_functions!(problems::Vector{String}, tree, @nospecialize(O), line::String)
     kind = tree[1]
-    kind === :ref && return lonely_calls!(problems, tree[2], line)
+    kind === :ref && return whole_functions!(problems, tree[2], O, line)
     (kind === :bc || kind === :fz) || return problems
-    if kind === :fz && operations(tree) == 0
-        push!(
-            problems, "`$(nameof(lazy_function(tree[2])))` at $line is applied to an array: under `@fuse` the cores of a \
-            product or a convolution compute it with their operation, so its argument has to be an expression over one \
-            that this function computes and uses nowhere else"
-        )
-        return problems
+    if kind === :fz
+        f = lazy_function(tree[2])
+        if operations(tree) == 0
+            push!(
+                problems, "`$(nameof(f))` at $line is applied to an array: under `@fuse` the cores of an operation \
+                compute it with the operation, so its argument has to be an expression over an operation that this \
+                function computes and uses nowhere else"
+            )
+            return problems
+        end
+        O === nothing || follows!(computes, Tuple{Type{O}, Core.Typeof(f)})
+        if O !== nothing && !computes(O, f)
+            push!(
+                problems, "`$(nameof(f))` at $line is applied to an expression over a `$(nameof(O))`, whose cores do not \
+                compute it: it is no function of single elements, and only the cores of an operation can compute it \
+                with the operation (see `IRON.computes`)"
+            )
+            return problems
+        end
     end
-    foreach(c -> lonely_calls!(problems, c, line), tree[3])
+    foreach(c -> whole_functions!(problems, c, O, line), tree[3])
     return problems
 end
 
@@ -1115,22 +1141,23 @@ function lower_stages!(ir::RegionIR.IR, recorder)
         slot = attributes.kept ? (slots += 1) : 0
         E, N = RegionIR.Literal(eltype(A)), RegionIR.Literal(Val(ndims(A)))
         inner = operation_node(T)
-        line = RegionIR.Literal(Val(Symbol(program_line(ir, op))))
+        at = Symbol(program_line(ir, op))
+        line = RegionIR.Literal(Val(at))
         whole = inner !== nothing && calls_function(T)
         split = !whole && inner !== nothing && inner !== T
         between = split ? (slots += 1) : 0
         if attributes.into && attributes.joined
-            how = whole ? Whole{T}() : split ? Split{T, inner, around(T, inner)}() : Site{T}()
+            how = whole ? Whole{T, at}() : split ? Split{T, inner, around(T, inner), at}() : Site{T, at}()
             target = joined_store!
             call = Any[recorder, RegionIR.Literal(how), dest, RegionIR.Literal(slots += 1), RegionIR.Literal(between), line, E, N, given...]
         elseif whole
             target = whole_value!
-            call = Any[recorder, RegionIR.Literal(Site{T}()), dest, RegionIR.Literal(slot), line, E, N, given...]
+            call = Any[recorder, RegionIR.Literal(Site{T, at}()), dest, RegionIR.Literal(slot), line, E, N, given...]
         elseif split
             target = split_value!
-            call = Any[recorder, RegionIR.Literal(Split{T, inner, around(T, inner)}()), dest, RegionIR.Literal(slot), RegionIR.Literal(between), E, N, given...]
+            call = Any[recorder, RegionIR.Literal(Split{T, inner, around(T, inner), at}()), dest, RegionIR.Literal(slot), RegionIR.Literal(between), E, N, given...]
         else
-            site = RegionIR.Literal(Site{T}())
+            site = RegionIR.Literal(Site{T, at}())
             target = attributes.into ? site_store! : site_value!
             call = attributes.into ? Any[recorder, site, dest, given...] : Any[recorder, site, RegionIR.Literal(slot), E, N, given...]
         end
@@ -1283,7 +1310,7 @@ function compile_fused(@nospecialize(f), @nospecialize(signature), world::UInt, 
             code === nothing ? (unknown = true) : push!(inferred, code)
         end
     end
-    return FusedCode(call, FusedProgram(), slots, world, inferred, absent, unknown, stages, before, marked, after, lowered)
+    return inferred, absent, unknown
 end
 
 # What inference with `interp` keeps for the call of `f` with `types` in the
