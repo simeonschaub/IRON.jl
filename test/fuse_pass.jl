@@ -17,6 +17,12 @@ function pass_layers!(y, x, Ws, bs)
     return y
 end
 pass_typed(W, x, T) = T.(W * x)
+pass_chain(W, x, V) = BFloat16.(V * BFloat16.(pass_relu.(W * x)))
+function pass_given_on(W, x, V)
+    h = BFloat16.(pass_relu.(W * x))
+    mul!(h, V, BFloat16.(h .+ h))
+    return h
+end
 pass_reads(W, x) = Array(W * x)
 const PASS_CALLS = Ref(0)
 pass_counts(W, x) = (PASS_CALLS[] += 1; BFloat16.(W * x))
@@ -29,8 +35,12 @@ pass_counts(W, x) = (PASS_CALLS[] += 1; BFloat16.(W * x))
     code = compile_fused(pass_dense!, typeof((y, W, x, b)))
     # The product, the helper's broadcast and the caller's are one stage.
     @test length(code.stages) == 1
-    @test occursin("BFloat16.(pass_relu.(+.(*(#1, #2), #3)))", only(code.stages))
-    @test occursin("fuse_value", code.before) && !occursin("fuse_value", code.after)
+    @test occursin("of = %7 * %8, f = p -> BFloat16(pass_relu(p + %9)), into = true", only(code.stages))
+    @test occursin("fuse_value", code.before) && !occursin("fuse_value", code.marked)
+    # Every computed array is a stage at first: the product, the helper's
+    # broadcast and the store. Joined, they are one, which is lowered to a call.
+    @test count("npu.fused", code.marked) == 3 && count("npu.fused", code.after) == 1
+    @test occursin("split_value!", code.lowered) && !occursin("npu.fused", code.lowered)
 
     # Compiled code that calls the closure passes it its arguments rightly. All
     # of them are boxed, which goes wrong on Julia 1.13 without the argument
@@ -53,8 +63,15 @@ pass_counts(W, x) = (PASS_CALLS[] += 1; BFloat16.(W * x))
 
     # A type that is an argument is known to the pass.
     typed = compile_fused(pass_typed, Tuple{typeof(W), typeof(x), Type{BFloat16}})
-    @test occursin("BFloat16.(*(#1, #2))", only(typed.stages))
+    @test occursin("f = p -> BFloat16(p), into = false, kept = false", only(typed.stages))
     @test IRON.types_of((W, BFloat16)) == Tuple{typeof(W), Type{BFloat16}}
+
+    # An array that only stages use is kept, the one that is returned is not;
+    # one that a store gives on to the caller is not either.
+    chain = compile_fused(pass_chain, typeof((W, x, pass_array(BFloat16, 8, 8))))
+    @test occursin("kept = true", chain.stages[1]) && occursin("kept = false", chain.stages[2]) && chain.slots == 3
+    given_on = compile_fused(pass_given_on, typeof((W, x, pass_array(BFloat16, 8, 8))))
+    @test occursin("kept = false", given_on.stages[1]) && occursin("into = true", given_on.stages[end])
 
     # What a fused function may not do is an error that names the line.
     @test_throws "reads the contents of an array" compile_fused(pass_reads, typeof((W, x)))
