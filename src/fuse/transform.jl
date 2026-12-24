@@ -14,21 +14,10 @@
 #     make_entry(recorder)              once per list
 #     record_stage!, run_entry!         every call
 #
-# Two things write stages to the list. The pass over typed code
-# (`src/fuse/program.jl`, `IRON.FUSE_PASS`) is the route: its code holds the
-# stores and nothing of the lazy objects. With `IRON.FUSE_TRANSFORM` alone the
-# function runs as Julia compiles it and the lazy objects store themselves
-# (`compiled_fusing`), which is what still covers `conv`, pooling and the
-# reductions until the pass reads them.
-
-"""
-    IRON.FUSE_TRANSFORM
-
-Whether [`@fuse`](@ref) runs on the prototype of the compiled path. It does for
-functions whose launches tile kernels run (`IRON.ON_TILES`), outside
-`IRON.shared` and dry runs.
-"""
-const FUSE_TRANSFORM = Base.ScopedValues.ScopedValue(false)
+# The pass over typed code (`src/fuse/program.jl`, `IRON.FUSE_PASS`) writes the
+# stages of a fused function to the list: its code holds the stores and
+# nothing of the lazy objects. An operation that is stored outside of a fused
+# function is a list of one stage (`store_stage!`).
 
 """
     IRON.LISTS_ONLY
@@ -130,7 +119,7 @@ end
 @inline number_bits(x::Union{Int32, UInt32, Float32}) = Int(reinterpret(Int32, x))
 @inline number_bits(x::Union{Int16, UInt16, BFloat16}) = Int(reinterpret(Int16, x))
 @inline number_bits(x::Union{Int8, UInt8, Bool}) = Int(x)
-number_bits(x) = error("IRON: the prototype of the compiled `@fuse` has no key for a $(typeof(x)) in an expression")
+number_bits(x) = error("IRON: a $(typeof(x)) cannot be a number in the expression of a stage")
 number_from(::Type{T}, bits::Int) where {T <: Union{Int64, UInt64, Float64}} = reinterpret(T, bits)
 number_from(::Type{T}, bits::Int) where {T <: Union{Int32, UInt32, Float32}} = reinterpret(T, Int32(bits))
 number_from(::Type{T}, bits::Int) where {T <: Union{Int16, UInt16, BFloat16}} = reinterpret(T, Int16(bits))
@@ -193,7 +182,7 @@ function store_stage!(dest::NPUArray, x)
     # what the queue holds.
     if r === nothing
         flush!()
-        return compiled_fusing(store_stage!, dest, x)
+        return lone_stage(store_stage!, dest, x)
     end
     return record_stage!(r, dest, x)
 end
@@ -284,7 +273,8 @@ mutable struct FusedProgram
 end
 FusedProgram() = FusedProgram(ReentrantLock(), Entry[], Dict{UInt, Vector{Entry}}())
 
-@generated program_slot(::Type{F}) where {F} = FusedProgram()
+# The lists of the stages that are stored outside of a fused function, one each.
+const LONE_STAGES = FusedProgram()
 
 function is_entry_of(e::Entry, r::Recorder, world::UInt)
     (e.world == world && e.forgotten == FORGOTTEN[] && length(e.ints) == r.n && length(e.kinds) == length(r.kinds)) || return false
@@ -451,21 +441,13 @@ const FALLBACKS = Threads.Atomic{Int}(0)
 
 # --- a call --------------------------------------------------------------------------------
 
-# Whether `fusing` takes this path.
-compiles_fused() = FUSE_TRANSFORM[] && on_tiles() && SHARED[] === nothing
-
-"""
-    compiled_fusing(f, args...)
-
-What [`fusing`](@ref) is on the compiled path: `f(args...)` with its stages
-written to the task's list, which runs when `f` returns or the host reads.
-"""
-function compiled_fusing(f::F, args::Vararg{Any, N}) where {F, N}
+# Run `f(args...)`, a store of one stage outside of a fused function, with the
+# stage written to the task's list, which runs when `f` returns.
+function lone_stage(f::F, args::Vararg{Any, N}) where {F, N}
     storage = task_local_storage()
     r = get!(Recorder, storage, RECORDER_KEY)::Recorder
     r.depth > 0 && return f(args...)
-    program = program_slot(F)
-    r.program, r.segment, r.depth = program, 0, 1
+    r.program, r.segment, r.depth = LONE_STAGES, 0, 1
     Threads.atomic_add!(RECORDING, 1)
     try
         result = f(args...)
