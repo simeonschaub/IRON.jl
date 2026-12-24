@@ -1466,6 +1466,18 @@ if npu_present()
                 @test all(l -> l.tiles !== nothing, Iterators.flatten(values(IRON.SCHEDULES)))
                 IRON.empty_plans!()
             end
+            # The same in the forms that `@fuse` picks itself, with the weights
+            # in parts over the columns: an odd number of rows of `BFloat16`,
+            # and one of `Int8` that is not a multiple of 4.
+            for (T, M, K, N) in ((BFloat16, 83, 641, 30), (BFloat16, 101, 272, 333), (Int8, 61, 810, 333))
+                A, B = T.(rand(rng, -4:4, M, K)), T.(rand(rng, -4:4, K, N))
+                y = NPUArray{T === Int8 ? Int32 : Float32}(undef, M, N)
+                quiet(() -> on_tile_kernels(() -> product!(y, NPUArray(A), NPUArray(B))))
+                @test Array(y) == Int32.(A) * Int32.(B)
+                launch = only(Iterators.flatten(values(IRON.SCHEDULES)))
+                @test only(launch.tiles.stages).kernel.f == IRON.fused_columns_parts!
+                IRON.empty_plans!()
+            end
             # A number of `Int32` is one of the launch, sent by its bits: also
             # those of a `NaN`, and more of them than a `Float32` has. The
             # design is the same for all of them.
