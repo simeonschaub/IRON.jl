@@ -4,7 +4,7 @@
 #   pass.jl time            times per call against the queue, on the NPU
 #   pass.jl first <queue|pass>   the first call of `three` in a fresh process
 #   pass.jl errors          what the pass refuses, NPU hidden
-using IRON, NNlib, BFloat16s, Random, LinearAlgebra, Statistics, Printf
+using IRON, NNlib, BFloat16s, Microfloats, Random, LinearAlgebra, Statistics, Printf
 using IRON: nt, NPUArray
 using NNlib: relu, softmax
 const MODE = get(ARGS, 1, "host")
@@ -151,7 +151,6 @@ cases = [
 ]
 # Weights of 6 bits in MX blocks, on the NPU only.
 if !SKIP[]
-    using Microfloats
     const Wm = IRON.QuantizedMatrix{MX{Float6_E2M3FN}}(f32(Ws[1]))
     push!(cases, ("lowp", () -> dense(Wm, n.x128, n.bs[1]), () -> ref_dense(Array(Wm), x128, bs[1]), true))
 end
@@ -320,12 +319,14 @@ const LOG = Float64[]
     push!(LOG, time())
     return BFloat16.(W * x)
 end
+@fuse refused(W, x, full) = softmax(W * x .+ full; dims = 1)
 if MODE == "errors"
     for (name, f) in [
             ("a host read between two stages", () -> reads_between(n.Ws[1], n.x128, n.bs[1])),
             ("layers in a Vector{Any}", () -> of_unknown_types(n.x128, Any[n.Ws...])),
             ("printing", () -> prints(n.Ws[1], n.x128)),
             ("a store into host memory", () -> times_itself(n.Ws[1], n.x128)),
+            ("`softmax` of a product with an array of its size", () -> refused(n.Ws[1], n.x128, n.A)),
         ]
         println("=== ", name)
         try

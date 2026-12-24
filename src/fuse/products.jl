@@ -39,6 +39,8 @@ runtime_numbers(p::Pooled) = runtime_numbers(operation_of(p.x))
 takes_expression(p::MatMul, x) = only_row_vectors(x, size(p, 2))
 only_row_vectors(x::NPUArray, columns::Int) = ndims(x) == 1 || size(x, 2) == 1
 only_row_vectors(x::Broadcast.Broadcasted, columns::Int) = all(a -> only_row_vectors(a, columns), x.args)
+only_row_vectors(x::Unevaluated, columns::Int) = only_row_vectors(x.broadcast, columns)
+only_row_vectors(x::ColumnReduction, columns::Int) = only_row_vectors(x.x, columns)
 only_row_vectors(@nospecialize(x), columns::Int) = true
 
 # Store the stage `dest = x` the way the queue takes it.

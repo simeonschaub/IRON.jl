@@ -238,6 +238,32 @@ struct Split{T, I, O} end
     return site_store!(r, Site{O}(), dest, inner, leaves...)::NPUArray{E, N}
 end
 
+# A stage with a function that the cores of its operation compute with it
+# (see `fuses`), which cannot be made two stages: the operation has to take all
+# of the expression.
+@inline function whole_value!(
+        r::Recorder, site::Site, dest, slot::Int, ::Val{line}, ::Type{E}, ::Val{N}, leaves::Vararg{Any, L},
+    ) where {line, E, N, L}
+    x = instantiated(site(leaves...))
+    takes_expression(operation_of(x), x) || refused(site, operation_of(x), line)
+    dims = result_size(x)::Dims{N}
+    into = dest === nothing ? (slot == 0 ? _npu_empty(E, dims) : kept!(r.kept::Kept, slot, E, dims)) : dest
+    record_stage!(r, into, x)
+    return into::NPUArray{E, N}
+end
+@noinline function refused(site::Site{T}, operation, line::Symbol) where {T}
+    throw(
+        ProgramError(
+            "the stage at $line cannot run with arrays of these sizes: its cores compute \
+            `$(replace(sprint(show_expression, T, operation_node(T)), r"\$\d+" => "_"))`, where `p` is the \
+            $(nameof(typeof(operation))) of size $(join(size(operation), " x ")) and `_` an argument, and a function \
+            that is computed with `p` takes numbers and \
+            arrays with one element for each row only. Take the other arrays out of the expression: add or multiply \
+            them in a statement after it, or on the host"
+        )
+    )
+end
+
 function Base.show(io::IO, ::Split{T, I, O}) where {T, I, O}
     print(io, "stage ")
     show_tree(io, T)
@@ -250,6 +276,7 @@ end
 # --- the pass ----------------------------------------------------------------------------------
 
 const IRON_SOURCE = dirname(@__DIR__)
+const IRON_EXTENSIONS = joinpath(dirname(IRON_SOURCE), "ext")
 
 # The line of the fused function that `op` is on: the outermost frame that is
 # code of the user's, and after it those of the functions it was inlined from.
@@ -258,7 +285,7 @@ function program_line(ir::RegionIR.IR, op::RegionIR.Op)
     lines = String[]
     for frame in RegionIR.source_location(ir, op)
         file = string(frame.file)
-        (frame.line <= 0 || startswith(file, IRON_SOURCE) || !isabspath(file) || occursin("/share/julia/", file)) && continue
+        (frame.line <= 0 || startswith(file, IRON_SOURCE) || startswith(file, IRON_EXTENSIONS) || !isabspath(file) || occursin("/share/julia/", file)) && continue
         line = string(file, ":", frame.line)
         (isempty(lines) || last(lines) != line) && push!(lines, line)
     end
@@ -479,11 +506,14 @@ calls, its stages as text, and its IR as text: `before` the pass, with every
 computed array `marked` as a stage, `after` the stages were joined and the
 arrays that are kept were found, and `lowered` to the stores that a call runs.
 """
-struct FusedCode
-    call::Any
-    program::FusedProgram
-    slots::Int
-    world::UInt
+mutable struct FusedCode
+    const call::Any
+    const program::FusedProgram
+    const slots::Int
+    # The world age that the code was last found to be right in, and Julia's
+    # record of what its typed code was inferred from (see `inferred_code`).
+    @atomic world::UInt
+    const inferred::Union{Nothing, Core.CodeInstance}
     stages::Vector{String}
     before::String
     marked::String
@@ -776,7 +806,11 @@ function lower_stages!(ir::RegionIR.IR, recorder)
         slot = attributes.kept ? (slots += 1) : 0
         E, N = RegionIR.Literal(eltype(A)), RegionIR.Literal(Val(ndims(A)))
         inner = operation_node(T)
-        if inner === nothing || inner === T || calls_function(T)
+        if inner !== nothing && calls_function(T)
+            target = whole_value!
+            line = RegionIR.Literal(Val(Symbol(program_line(ir, op))))
+            call = Any[recorder, RegionIR.Literal(Site{T}()), dest, RegionIR.Literal(slot), line, E, N, given...]
+        elseif inner === nothing || inner === T
             site = RegionIR.Literal(Site{T}())
             target = attributes.into ? site_store! : site_value!
             call = attributes.into ? Any[recorder, site, dest, given...] : Any[recorder, site, RegionIR.Literal(slot), E, N, given...]
@@ -840,7 +874,36 @@ function compile_fused(@nospecialize(f), @nospecialize(argtypes::Type{<:Tuple}))
     lowered = sprint(show, MIME"text/plain"(), ir)
     RegionIR.expand_loops!(ir)
     call = program_closure(CC.IRCode(ir))
-    return FusedCode(call, FusedProgram(), slots, world, stages, before, marked, after, lowered)
+    return FusedCode(call, FusedProgram(), slots, world, inferred_code(fused_entry, signature, world), stages, before, marked, after, lowered)
+end
+
+# What inference with `IRONInterpreter` keeps for the call of `f` with `types`
+# in the world age `world`: Julia ends its validity when a method that the
+# code was inferred from is defined again, overlays included, or when a new
+# method changes what one of its calls means.
+function inferred_code(@nospecialize(f), @nospecialize(types::Type{<:Tuple}), world::UInt)
+    interp = IRONInterpreter()
+    Base.return_types(f, types; interp)
+    instance = Base.method_instance(f, types; world)
+    (instance === nothing || !isdefined(instance, :cache)) && return nothing
+    owner = CC.cache_owner(interp)
+    code = instance.cache
+    while !(code.owner === owner && code.min_world <= world <= code.max_world)
+        isdefined(code, :next) || return nothing
+        code = code.next
+    end
+    return code
+end
+
+# Whether `code` is still the code of its function in the world age `world`:
+# nothing that it was inferred from has changed since. Methods defined since
+# that it does not use leave it as it is.
+function still_right(code::FusedCode, world::UInt)
+    (@atomic code.world) == world && return true
+    inferred = code.inferred
+    (inferred !== nothing && inferred.max_world >= world) || return false
+    @atomic code.world = world
+    return true
 end
 
 # The types of the arguments `args`, where a type that is an argument is
@@ -850,12 +913,16 @@ end
 # The compiled code of a signature, one place for each.
 @generated code_slot(::Type{S}) where {S} = Ref{Any}(nothing)
 const COMPILE_LOCK = ReentrantLock()
+# How often a fused function was compiled, for tests.
+const COMPILED_FUSED = Ref(0)
 
 @noinline function compiled_code(slot::Base.RefValue{Any}, f::F, args::Tuple) where {F}
     return @lock COMPILE_LOCK begin
         code = slot[]
-        if code === nothing || (code::FusedCode).world != Base.get_world_counter()
+        world = Base.get_world_counter()
+        if code === nothing || !still_right(code::FusedCode, world)
             code = slot[] = Base.invokelatest(compile_fused, f, types_of(args))
+            COMPILED_FUSED[] += 1
         end
         code::FusedCode
     end
@@ -892,7 +959,7 @@ Run the fused function `f` as the code that the pass makes of its typed code
 function run_fused(f::F, args::Vararg{Any, N}) where {F, N}
     slot = code_slot(Tuple{F, types_of(args)})
     code = slot[]
-    (code === nothing || (code::FusedCode).world != Base.get_world_counter()) && (code = compiled_code(slot, f, args))
+    (code === nothing || (@atomic (code::FusedCode).world) != Base.get_world_counter()) && (code = compiled_code(slot, f, args))
     code = code::FusedCode
     storage = task_local_storage()
     r = get!(Recorder, storage, RECORDER_KEY)::Recorder

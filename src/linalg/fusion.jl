@@ -461,11 +461,12 @@ end
 # The body of a definition under `@fuse`: as the macro rewrites it, for the
 # queue, and as it is written, as a function of the arguments of the
 # definition, for the pass over typed code (see `fused`).
-function fused_definition(head, body)
+function fused_definition(head, body, source)
     queued = :(() -> $(fused_body(body)))
     names = argument_names(head)
     names === nothing && return :($fusing($queued))
-    return :($fused($(Expr(:->, Expr(:tuple, names...), body)), $queued, $(names...)))
+    # With the line of the definition: the calls in it are found by it.
+    return Expr(:block, source, :($fused($(Expr(:->, Expr(:tuple, names...), body)), $queued, $(names...))))
 end
 
 # An expression that is not a definition as `@fuse` evaluates it.
@@ -546,7 +547,7 @@ only for those.
 """
 macro fuse(ex)
     if is_definition(ex)
-        return esc(Expr(ex.head, ex.args[1], fused_definition(ex.args[1], ex.args[2])))
+        return esc(Expr(ex.head, ex.args[1], fused_definition(ex.args[1], ex.args[2], __source__)))
     elseif Meta.isexpr(ex, :(=), 2)
         return esc(Expr(:(=), ex.args[1], fused_expression(ex.args[2])))
     elseif is_assignment(ex)
