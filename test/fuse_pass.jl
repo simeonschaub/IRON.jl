@@ -777,13 +777,20 @@ end
     W8, x8 = pass_array(Int8, 8, 8), pass_array(Int8, 8, 4)
     _, lists = pass_lists(() -> pass_scaled8(W8, x8, Int32(16777216)))
     @test length(only(lists)) == 1
-    @test_throws "no `Float32` equals it" pass_lists(() -> pass_scaled8(W8, x8, Int32(16777217)))
-    message = try
-        pass_lists(() -> pass_scaled8(W8, x8, Int32(-16777219)))
-    catch e
-        sprint(showerror, e)
+    # An `Int32` is passed by its bits, as the tile kernels take it: every one
+    # of them arrives, and the stage that is read back has the same number.
+    for s in Int32[16777217, -16777219, 3]
+        _, lists = pass_lists(() -> pass_scaled8(W8, x8, s))
+        _, x = only(only(lists))
+        @test IRON.stage_numbers!(Float32[], x, false, Int32) == [reinterpret(Float32, s)]
     end
-    @test occursin("the stage at $(@__FILE__):", message)
+    # Another integer is passed as the `Float32` that equals it, or is an
+    # error that names the line of the stage.
+    r = IRON.Recorder()
+    @test IRON.launch_number(r, Int64(16777216)) === 1.6777216f7
+    @test_throws "no `Float32` equals it" IRON.launch_number(r, Int64(16777217))
+    push!(r.lines, Symbol("network.jl:7"))
+    @test_throws "the stage at network.jl:7 is passed to the cores" IRON.launch_number(r, Int64(-16777219))
 end
 
 # Host code that reads memory which a stage or other host code writes keeps
