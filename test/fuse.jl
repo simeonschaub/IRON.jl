@@ -296,6 +296,18 @@ end
     # the columns that leave each core one, and the weights in parts where a
     # core does not hold a tile of all their columns.
     forms(M, K, N; limit = typemax(Int), common = nothing) = IRON.dense_forms(M, K, N, nothing, limit, common)
+    # Many columns are in groups over bands of the weights, in tiles whose parts
+    # are as long as fit; few columns are one tile for each core, and weights
+    # of few bands are sent whole.
+    groups(M, K, N) = first(filter(form -> form.kind === :groups, forms(M, K, N)))
+    @test groups(1024, 1024, 1024) == groups(1024, 1024, 256) == IRON.DenseForm(64, 32, 64, :groups)
+    @test groups(1024, 2048, 512) == IRON.DenseForm(64, 16, 128, :groups)
+    @test first(forms(1024, 1024, 256)).kind === :groups
+    @test first(forms(256, 1024, 1024)).kind === :columns
+    @test first(forms(2048, 512, 64)).kind === :bands
+    # The groups divide the columns, and their parts those of the weights.
+    @test !any(form -> form.kind === :groups, forms(1024, 1024, 250))
+    @test !any(form -> form.kind === :groups && 1000 % form.Kp != 0, forms(1024, 1000, 256))
     @test first(forms(512, 128, 1024)) == IRON.DenseForm(64, 16, 128)
     @test first(forms(512, 784, 1024)) == IRON.DenseForm(64, 16, 112)
     @test first(forms(64, 787, 1024)) == IRON.DenseForm(64, 16, 128)

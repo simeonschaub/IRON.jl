@@ -792,12 +792,14 @@ function part_columns(tm::Int, K::Int)
 end
 
 """
-    dense_forms(M, K, N, f, limit, common = nothing) -> Vector{DenseForm}
+    dense_forms(M, K, N, f, limit, common = nothing; alone = true) -> Vector{DenseForm}
 
 The forms the product of `M x K` and `K x N` with the function `f` can take as
 a tile kernel, the one to prefer first: the first whose kernel compiles and
 fits a core is taken (see [`fused_stages`](@ref)). A tile of `x` has at most
-`limit` bytes.
+`limit` bytes. Tiles in groups of columns are only for a stage that is `alone`
+in its launch: next to larger tiles of other stages each would be sent with
+padding, of which a launch then has several times as many parts.
 
 With `common`, a tuple `(Kp, tn, tm, low, bands)`, the forms are those whose
 tiles of `x` are `Kp x tn` and whose tiles of weights are `tm x Kp`, or of
@@ -811,7 +813,7 @@ a result of them of another element type may need to be as many bytes as the
 other results. A function of columns of more rows keeps the height its
 columns need.
 """
-function dense_forms(M::Int, K::Int, N::Int, f, limit::Int, common = nothing)
+function dense_forms(M::Int, K::Int, N::Int, f, limit::Int, common = nothing; alone::Bool = true)
     override = DENSE_FORM[]
     override === nothing || return DenseForm[override]
     shared = shared_tiles()
@@ -849,7 +851,7 @@ function dense_forms(M::Int, K::Int, N::Int, f, limit::Int, common = nothing)
             tn ÷= 2
         end
     end
-    has_reductions(f) || append!(forms, band_forms(M, K, N, limit))
+    has_reductions(f) || append!(forms, band_forms(M, K, N, limit), alone ? group_forms(M, K, N, limit) : DenseForm[])
     # The one that is done first, and of those the first listed.
     return sort!(forms; by = form -> dense_time(form, M, K, N), alg = MergeSort)
 end
@@ -1034,6 +1036,26 @@ function band_forms(M::Int, K::Int, N::Int, limit::Int)
     return forms
 end
 
+# The most elements of a tile of `x` of a kernel over bands of the weights and
+# groups of columns.
+const GROUP_COLUMN_ELEMENTS = 2048
+
+# The forms of `dense_forms` over bands of the weights whose cores have several
+# tiles of columns each ([`fused_bands_groups!`](@ref)): for every width that
+# divides the columns of a core, the largest parts of the weights of which a
+# tile of `x` is small enough. With shorter parts a core waits for its streams.
+function group_forms(M::Int, K::Int, N::Int, limit::Int)
+    forms = DenseForm[]
+    TILE_DRAFT[] === nothing || return forms
+    for tm in filter(tm -> tm == 16 || tm < M + 16, (64, 32, 16)), tn in (32, 16, 8)
+        (N % (CORE_ROWS * tn) == 0 && N > CORE_ROWS * tn) || continue
+        most = min(min(GROUP_COLUMN_ELEMENTS, limit ÷ sizeof(BFloat16)) ÷ tn, WEIGHT_TILE_ELEMENTS ÷ tm, K)
+        parts = [d for d in 16:2:most if K % d == 0]
+        isempty(parts) || push!(forms, DenseForm(tm, tn, maximum(parts), :groups))
+    end
+    return forms
+end
+
 # What a stream moves in a second, in elements of `BFloat16`; what a core
 # multiplies and adds in a second with tiles of 64 rows of weights and 8
 # columns of `x` or more (with fewer it does fewer, see `dense_time`), and with
@@ -1043,6 +1065,11 @@ const STREAM_RATE = 2.0e9
 const CORE_RATE = 2.0e10
 const INT8_RATE = 2.0e11
 const ROUND_TIME = 2.5e-6
+
+# The seconds that a column of the array takes longer for each group of columns
+# of a round, as 13 products of `BFloat16` took on NPU2 (Strix) with tiles of 16
+# and of 32 columns: 2 to 15 microseconds.
+const GROUP_TIME = 7.0e-6
 
 # For `Int8` (see `int8_time`), as 230 forms of 31 products took on NPU2 (Strix)
 # in launches in a row, with the host idle: the bytes a stream of a column of
@@ -1093,7 +1120,9 @@ tiles of fewer rows it adds as many fewer, with tiles of fewer than 8 columns
 it waits for its accumulators, and it loads and stores them for every part of
 the weights, which takes it about as long as 8 columns of a part. The weights
 are of `TA` and `x` is of `TB`, which say what an element takes on a stream.
-For `Int8` the estimate is [`int8_time`](@ref). `rows` is whether the design is
+For `Int8` the estimate is [`int8_time`](@ref). A core whose columns are in
+several groups ([`fused_bands_groups!`](@ref)) takes `GROUP_TIME` for each.
+`rows` is whether the design is
 one over rows, by default as if the stage is the only one of its design.
 """
 function dense_time(form::DenseForm, M::Int, K::Int, N::Int, TA = BFloat16, TB = BFloat16; rows::Bool = alone_over_rows(form, M, N))
@@ -1111,6 +1140,9 @@ function dense_time(form::DenseForm, M::Int, K::Int, N::Int, TA = BFloat16, TB =
     starts = sum(share -> share.rounds, shares) * ROUND_TIME
     computed = rounds * (bands ? form.tm : M) * K * columns
     TA === Int8 && return int8_time(form, M, K, N, length(shares), rounds, rows)
+    if form.kind === :groups && TA === TB === BFloat16
+        starts += rounds * cld(N, CORE_ROWS * form.tn) * GROUP_TIME
+    end
     rate = CORE_RATE * min(form.tm, 64) / 64 * min(form.tn, 8) / 8 * form.Kp / (form.Kp + 8)
     return max(sent / STREAM_RATE, computed / rate) + starts
 end
@@ -1245,7 +1277,7 @@ function code_overflows(kernels::TileKernel...)
 end
 
 """
-    fused_stages(ir, stage, limit = typemax(Int), common = nothing) -> Union{Nothing, Vector{FusedStage}}
+    fused_stages(ir, stage, limit = typemax(Int), common = nothing; alone = true) -> Union{Nothing, Vector{FusedStage}}
 
 The `npu.stage` `stage` of `ir` as calls of tile kernels, one after the other,
 or `nothing` if there are no tile kernels for it. Most stages are one call; a
@@ -1253,10 +1285,10 @@ function of columns of more rows than a tile of the product holds is a second
 one, over the columns of what the first stores (see
 [`fused_column_pass!`](@ref)). The tiles that a core loads on its own stream
 have at most `limit` bytes: the smaller they are, the more kernels a design
-has room for (see [`fused_launch`](@ref)). `common` is that of
+has room for (see [`fused_launch`](@ref)). `common` and `alone` are those of
 [`dense_forms`](@ref).
 """
-function fused_stages(ir::RegionIR.IR, stage::RegionIR.Op, limit::Int = typemax(Int), common = nothing)
+function fused_stages(ir::RegionIR.IR, stage::RegionIR.Op, limit::Int = typemax(Int), common = nothing; alone::Bool = true)
     on_tiles() || return nothing
     info = stage_info(ir, stage)
     info.producer === :conv && return fused_convolution(ir, stage, info, limit)
@@ -1299,7 +1331,7 @@ function fused_stages(ir::RegionIR.IR, stage::RegionIR.Op, limit::Int = typemax(
     # A transfer of the host moves whole 32-bit words, columns of `x` of an even
     # number of elements: an odd number of them is padded.
     plain && (K += isodd(K))
-    forms = plain ? dense_forms(M, K, N, f, limit, common) : typed_forms(TA, TB, M, K, N, f, limit, common)
+    forms = plain ? dense_forms(M, K, N, f, limit, common; alone) : typed_forms(TA, TB, M, K, N, f, limit, common)
     # The results of a shared design's kernels are whole objects of their
     # stream (see `out_object_bytes`): a tile of results of `Float32` has no
     # more bytes than one of the `BFloat16` results of the tallest bands.
@@ -1639,7 +1671,7 @@ function fused_launch(ir::RegionIR.IR, members::Vector{RegionIR.Op}, infos::Vect
     allequal(info -> info.producer === :matmul && info.operands[1] === Int8, infos) || return nothing
     kernels_of(calls) = TileKernel[call.kernel for stage in calls for call in stage]
     function launch_calls(limit, common)
-        calls = [fused_stages(ir, s, limit, common) for s in members]
+        calls = [fused_stages(ir, s, limit, common; alone = length(members) == 1) for s in members]
         any(isnothing, calls) && return nothing
         calls = Vector{FusedStage}[calls...]
         return arrays_share(infos, calls) ? calls : nothing

@@ -1376,6 +1376,19 @@ if npu_present()
                 @test [s.kernel.f for s in launch.tiles.stages] == [template] && all(isnothing, launch.plan[].launch.padded)
                 IRON.empty_plans!()
             end
+            # `BFloat16` products in groups of columns are also right for
+            # rows that are not whole tiles.
+            for (M, K, N) in ((512, 128, 256), (500, 128, 256))
+                A, B = BFloat16.(rand(rng, -4:4, M, K) ./ 8), BFloat16.(rand(rng, -4:4, K, N) ./ 8)
+                y = NPUArray{Float32}(undef, M, N)
+                Base.ScopedValues.with(IRON.DENSE_FORM => IRON.DenseForm(64, 32, 64, :groups)) do
+                    quiet(() -> on_tile_kernels(() -> product!(y, NPUArray(A), NPUArray(B))))
+                end
+                @test Array(y) == Float32.(A) * Float32.(B)
+                launch = only(Iterators.flatten(values(IRON.SCHEDULES)))
+                @test only(launch.tiles.stages).kernel.f == IRON.fused_bands_groups!
+                IRON.empty_plans!()
+            end
             # Sizes that are not multiples of 4, so that parts, tiles of rows and
             # groups of columns that end with an array would start at other than
             # a whole 32-bit word, and the launch pads some of the arrays.
