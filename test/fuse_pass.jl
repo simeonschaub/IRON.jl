@@ -281,3 +281,50 @@ pass_mixed!(y, A, x, W8, x8) = (y .= Float32.(A * x .+ W8 * x8); y)
     mixed = compile_fused(pass_mixed!, typeof((pass_array(Float32, 8, 4), A, x, pass_array(Int8, 8, 16), pass_array(Int8, 16, 4))))
     @test length(mixed.stages) == 2
 end
+
+# An operation of a package that uses IRON, whose methods for planning are
+# defined again below, as in a session at the REPL.
+struct PassTwice{T, A <: NPUArray{T, 2}} <: IRON.Operation{T, 2}
+    x::A
+end
+Base.size(p::PassTwice) = size(p.x)
+pass_twice!(y, x, f, tiles) = nothing
+IRON.kernel(::PassTwice) = pass_twice!
+pass_doubled(x) = 2 * x
+pass_twiced!(y, x, s) = (y .= pass_doubled.(PassTwice(x) .* s); y)
+
+@testset "methods for planning that are defined again" begin
+    y, x = pass_array(Float32, 8, 4), pass_array(Float32, 8, 4)
+    args = (y, x, 0.5f0)
+    # What a call does: the code of the signature, made again if it is not right any more.
+    code_of(f, args) = IRON.compiled_code(IRON.code_slot(Tuple{typeof(f), IRON.types_of(args)}), f, args)
+    # The numbers of the stages that a launch passes when it runs.
+    function passed(f, args)
+        r = Recorder()
+        code = code_of(f, args)
+        r.kept = Kept(code.slots)
+        call_compiled_code(code.call, f, r, args)
+        return copy(r.floats)
+    end
+    compiled() = IRON.COMPILED_FUSED[]
+    before = compiled()
+    @test passed(pass_twiced!, args) == [0.5f0]
+    @test compiled() == before + 1 && !code_of(pass_twiced!, args).unknown
+    # A method that the code does not go by leaves it as it is.
+    @eval pass_unrelated(x) = x
+    @test Base.invokelatest(passed, pass_twiced!, args) == [0.5f0]
+    @test compiled() == before + 1
+    # The operation takes no numbers at run time from now on.
+    @eval IRON.runtime_numbers(::PassTwice) = BFloat16
+    @test Base.invokelatest(passed, pass_twiced!, args) == Float32[]
+    @test compiled() == before + 2
+    @eval IRON.runtime_numbers(::PassTwice) = Float32
+    @test Base.invokelatest(passed, pass_twiced!, args) == [0.5f0]
+    @test compiled() == before + 3
+    # The function of the expression is compiled with the kernels of the
+    # launches, which are made again after any new method: the code that
+    # records the stages stays.
+    @eval pass_doubled(x) = 3 * x
+    @test Base.invokelatest(passed, pass_twiced!, args) == [0.5f0]
+    @test compiled() == before + 3
+end

@@ -3,7 +3,7 @@
 #   world.jl host     builds the designs, NPU hidden (first, outside the NPU lock)
 #   world.jl          on the NPU
 using IRON, NNlib, BFloat16s, Random, LinearAlgebra, Printf
-using IRON: NPUArray
+using IRON: NPUArray, nt
 
 bf(dims...) = BFloat16.(rand(MersenneTwister(sum(dims)), Float32, dims...) .- 0.5f0)
 f32(a) = Float32.(a)
@@ -11,6 +11,25 @@ bent(x) = max(x, zero(x))
 helper(W, x, b) = bent.(W * x .+ b)
 @fuse two(x, W1, b1, W2, b2) = BFloat16.(helper(W2, BFloat16.(helper(W1, x, b1)), b2))
 @fuse convolved(x, w, b) = BFloat16.(NNlib.maxpool(NNlib.relu.(NNlib.conv(x, w) .+ b), (2, 2)))
+
+# An operation defined here, whose tiles are chosen again below.
+struct Added{A <: NPUArray{BFloat16, 2}, B <: NPUArray{BFloat16, 2}} <: IRON.Operation{Float32, 2}
+    a::A
+    b::B
+end
+Base.size(op::Added) = size(op.a)
+function added!(y, a, b, f::F, tiles) where {F}
+    M, tn = tiles
+    j = nt.bid(1)
+    sums = Float32.(nt.load(a, (1, j), (M, tn))) .+ Float32.(nt.load(b, (1, j), (M, tn)))
+    nt.store(y, (1, j), f(sums, (1, j)))
+    return nothing
+end
+IRON.kernel(::Added) = added!
+const TILES_ASKED = Int[]
+nt.default_tiles(::typeof(added!), y, a, b, f) = (push!(TILES_ASKED, 16); (size(a, 1), 16))
+nt.default_grid(::typeof(added!), y, a, b, f, tiles) = (cld(size(a, 2), tiles[][2]),)
+@fuse custom(a, b, bias) = BFloat16.(bent.(Added(a, b) .+ bias))
 
 on_pass(f) = Base.ScopedValues.with(f, IRON.ON_TILES => true, IRON.FUSE_PASS => true)
 x, W1, b1, W2, b2 = bf(128, 64), bf(128, 128) ./ 8, bf(128), bf(64, 128) ./ 8, bf(64)
@@ -56,3 +75,22 @@ before = compiles()
 t = @elapsed y = run_two()
 g2 = v -> (max(v, 0.0f0) + 1.0f0) * 0.5f0
 @printf("after `helper` was defined again: %.2f s, error %.2e against the new function, compiled again: %d\n", t, err(y, reference(g2)), compiles() - before)
+
+# The tiles of an operation's kernel are chosen by another method: the launch
+# is made again with them. `bent` is the function that was defined again above.
+A, B, bias = bf(64, 64), bf(64, 63), bf(64)
+B = hcat(B, bf(64, 1))
+na, nb, nbias = npu(A), npu(B), npu(bias)
+run_custom() = on_pass(() -> Array(custom(na, nb, nbias)))
+want = BFloat16.(max.(f32(A) .+ f32(B) .+ f32(bias), 0.0f0) .+ 1.0f0)
+println("custom: error ", err(run_custom(), want), ", tiles asked for: ", unique(TILES_ASKED))
+empty!(TILES_ASKED)
+before = compiles()
+@eval nt.default_tiles(::typeof(added!), y, a, b, f) = (push!(TILES_ASKED, 8); (size(a, 1), 8))
+t = @elapsed y = run_custom()
+@printf("after `default_tiles` was defined again: %.2f s, error %.2e, tiles asked for: %s, compiled again: %d\n", t, err(y, want), unique(TILES_ASKED), compiles() - before)
+# The operation takes no numbers at run time from now on: its stages are other stages.
+before = compiles()
+@eval IRON.runtime_numbers(::Added) = BFloat16
+t = @elapsed y = run_custom()
+@printf("after `runtime_numbers` was defined again: %.2f s, error %.2e, compiled again: %d\n", t, err(y, want), compiles() - before)
