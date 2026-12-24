@@ -663,9 +663,9 @@ Broadcast.BroadcastStyle(::Type{<:NPUArray{T, N}}) where {T, N} = NPUArrayStyle{
 Broadcast.BroadcastStyle(::MatMulStyle, ::NPUArrayStyle{N}) where {N} = MatMulStyle(Val(N))
 
 unfused_broadcast() = error(
-    "IRON: elementwise functions of NPUArrays run on the NPU only fused into a \
-    matrix product: write the product inside the broadcast expression, under \
-    `@fuse`. To compute on the host, copy the arrays there with `Array`"
+    "IRON: a broadcast over NPUArrays runs on the NPU only under `@fuse`, as part \
+    of the expression around a matrix product, a convolution or another \
+    operation. To compute on the host, copy the arrays there with `Array`"
 )
 Base.copy(bc::Broadcast.Broadcasted{<:NPUArrayStyle}) = plain_broadcast(bc)
 Base.copyto!(::AbstractArray, ::Broadcast.Broadcasted{NPUArrayStyle{0}}) = unfused_broadcast()

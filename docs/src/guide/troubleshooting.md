@@ -9,7 +9,7 @@ CurrentModule = IRON
 | Message | Cause | What to do |
 |---|---|---|
 | `Scalar indexing is disallowed` | code on the host indexes or iterates over an `NPUArray` | copy with `Array(x)`, or wrap a deliberate access in `@allowscalar` |
-| `IRON: elementwise functions of NPUArrays run on the NPU only fused into a matrix product ...` | a broadcast over `NPUArray`s without a matrix product or convolution in it; IRON does not loop on the host | compute it on `Array(x)`, or make it part of a product under `@fuse` |
+| `IRON: a broadcast over NPUArrays runs on the NPU only under @fuse ...` | a broadcast over `NPUArray`s without a matrix product or convolution in it; IRON does not loop on the host | compute it on `Array(x)`, or make it part of a product under `@fuse` |
 | ```IRON: `f` cannot be fused ...``` | `f` has no method for a `Vec`, or uses what the vector unit lacks | write `f` generically from what [Functions of a product](@ref) lists (`max(x, zero(x))`, not a method for `Real`) |
 | `IRON: this ... has no defined contents` | an earlier launch that was to store into the array failed, or the array was never written | find the first error; store into the array again before reading it |
 | a `VerifierError` when an `@fuse` expression ends | the IR of the expression breaks a rule of IRON's own | this is a bug in IRON; please report it with the expression |

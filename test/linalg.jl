@@ -289,8 +289,8 @@ end
     @test string(fuse(lazy(*, p, 2.0f0))[1]) == "Epilogue(*(x, a1))"
     @test string(fuse(lazy(/, p, bias))[1]) == "Epilogue(/(x, a1))"
     # Without a product there is nothing to fuse into, and no loop on the host.
-    @test_throws "only fused into a matrix product" relu.(bias)
-    @test_throws "only fused into a matrix product" bias .+ other
+    @test_throws "runs on the NPU only under `@fuse`" relu.(bias)
+    @test_throws "runs on the NPU only under `@fuse`" bias .+ other
     @test_throws "cannot be one of its operands" mul!(A, A, host_array(BFloat16, 128, 128))
     @test_throws DimensionMismatch mul!(host_array(Float32, 64, 64), A, B)
 end
