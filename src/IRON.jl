@@ -87,6 +87,12 @@ using LinearAlgebra: LinearAlgebra, mul!
 import AIE_LLVM_Toolchain_jll
 using mlir_aie_jll: mlir_aie_jll, aiecc
 import XRT
+# Loaded for its methods only: REPL defines an interpreter of its own, and the
+# compiler's code that is precompiled here for IRON's interpreters is
+# compiled again in every session where those methods are defined later,
+# which is every session with a prompt (5 to 9 s for the first kernel or
+# fused function). With them defined before, it stays.
+import REPL
 using xrt_jll: xrt_jll
 
 const CC = Core.Compiler
