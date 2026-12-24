@@ -498,17 +498,21 @@ function strip_streams(kernels::Vector{TileKernel}, streams::CoreStreams; result
         length(shapes) == 1 && length(only(shapes)) == 2 && prod(only(shapes)) == streams.chunks[slot] || return NO_STRIPS
         shape = only(shapes)
         all(n -> n % 8 == 0, shape) || return NO_STRIPS
-        what = "a stream of tiles in strips"
-        takes = try
-            hardware_dims(access_pattern(strip_view(shape, slot), (prod(shape),)), streams.eltypes[slot], slot == OUT_STREAM ? CORE_DMA : MEMTILE_DMA; what)
-            true
-        catch e
-            e isa ErrorException || rethrow()
-            false
-        end
-        return takes ? shape : NO_STRIPS
+        return strips_walk(shape, streams.eltypes[slot], slot) ? shape : NO_STRIPS
     end
     return all(==(NO_STRIPS), strips) ? nothing : CoreStreams(streams.eltypes, streams.chunks, strips)
+end
+
+# Whether the DMA of the stream `slot` puts tiles of `shape` of `T` in strips,
+# or back in columns: that of a core walks at most 255 columns.
+function strips_walk(shape::Dims{2}, ::Type{T}, slot::Int) where {T}
+    return try
+        hardware_dims(access_pattern(strip_view(shape, slot), (prod(shape),)), T, slot == OUT_STREAM ? CORE_DMA : MEMTILE_DMA; what = "a stream of tiles in strips")
+        true
+    catch e
+        e isa ErrorException || rethrow()
+        false
+    end
 end
 
 function has_blocked_product(ir::RegionIR.IR)

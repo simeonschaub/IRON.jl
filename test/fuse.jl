@@ -643,12 +643,25 @@ end
         (IRON.fused_bands_groups!, (64, 64, 128, 0), (4, 8)), (IRON.fused_bands_groups!, (64, 64, 128, 0), (4, 8)),
         (IRON.fused_bands_groups!, (64, 64, 128, 0), (4, 1)),
     ]
-    # Over columns a stream of a column is sent `x` for four cores, and a round
-    # of eight groups of columns has more parts than a shim tile has descriptors.
-    int8(form, M, K, N; over = true) = IRON.dense_time(form, M, K, N, Int8, Int8; rows = over)
+    # Over columns a stream of a column is sent `x` for four cores. A round of
+    # more groups of columns than a shim tile has descriptors for waits for the
+    # one before it there, and is queued over rows.
+    int8(form, M, K, N; over = true, sums = true) = IRON.dense_time(form, M, K, N, Int8, Int8; rows = over, sums)
     groups = IRON.DenseForm(64, 64, 56, :groups)
     @test int8(groups, 512, 784, 1024; over = false) > 1.25 * int8(groups, 512, 784, 1024)
-    @test int8(IRON.DenseForm(64, 32, 112, :groups), 512, 784, 1024) > 1.5 * int8(groups, 512, 784, 1024)
+    many = IRON.DenseForm(128, 64, 64, :groups)
+    @test int8(many, 512, 512, 4096; over = false) > 4 * int8(many, 512, 512, 2048; over = false)
+    @test int8(many, 4096, 512, 4096) < 2.2 * int8(many, 4096, 512, 2048)
+    # Sums that are stored as they are do not leave a core from strips in tiles
+    # of more than 255 columns, so a product that is wide is in narrower ones.
+    strips(form; sums) = IRON.takes_strips(form, 512, sums)
+    broad = IRON.DenseForm(32, 256, 32, :groups)
+    @test !strips(broad; sums = true) && strips(broad; sums = false) && strips(many; sums = true)
+    @test int8(broad, 512, 512, 1024) > int8(broad, 512, 512, 1024; sums = false)
+    for (M, K, N) in ((512, 512, 1024), (256, 256, 1024), (512, 512, 2048), (1024, 512, 2048), (256, 1024, 4096), (512, 512, 4096))
+        form = first(IRON.typed_forms(Int8, Int8, M, K, N, nothing, typemax(Int)))
+        @test IRON.takes_strips(form, K, true)
+    end
     # A small product is in tiles of more rows on fewer columns of the array,
     # which have fewer transfers to start.
     @test first(IRON.typed_forms(Int8, Int8, 128, 256, 32, nothing, typemax(Int))).tm == 64
