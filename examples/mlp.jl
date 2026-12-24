@@ -43,17 +43,15 @@ end
 # `mlp` allocates its results, as the same code does on host arrays: two hidden
 # arrays and the probabilities on every call. Allocating on the device takes
 # time, about as much as launching for the megabyte it moves, so a network that
-# is called again and again stores into arrays made once. `MatMul(W, x)` is the
-# product not yet computed, and `similar` of it an array of its size.
+# is called again and again stores into arrays made once.
 struct Activations{H, P}
     h1::H
     h2::H
     p::P
 end
 function Activations(x, W1, W2, W3)
-    h1 = similar(MatMul(W1, x), BFloat16)
-    h2 = similar(MatMul(W2, h1), BFloat16)
-    return Activations(h1, h2, similar(MatMul(W3, h2)))
+    new(T, W) = similar(x, T, size(W, 1), size(x, 2))
+    return Activations(new(BFloat16, W1), new(BFloat16, W2), new(Float32, W3))
 end
 
 @fuse function mlp!(a::Activations, x, W1, b1, W2, b2, W3, b3)

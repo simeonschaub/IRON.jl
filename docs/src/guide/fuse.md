@@ -76,9 +76,10 @@ megabyte it moves. A network that is called again and again should store into
 arrays that are made once, with `.=`:
 
 ```julia
-h1 = similar(MatMul(W1, x), BFloat16)     # MatMul(W1, x) is W1 * x, not yet computed
-h2 = similar(MatMul(W2, h1), BFloat16)
-p = similar(MatMul(W3, h2))               # Float32, the type of the product
+batch = size(x, 2)
+h1 = NPUArray{BFloat16}(undef, size(W1, 1), batch)
+h2 = NPUArray{BFloat16}(undef, size(W2, 1), batch)
+p = NPUArray{Float32}(undef, size(W3, 1), batch)   # Float32, the type of the product
 
 @fuse function mlp!(p, h1, h2, x, W1, b1, W2, b2, W3, b3)
     h1 .= BFloat16.(relu.(W1 * x .+ b1))
@@ -199,22 +200,22 @@ activations in between (`record!`, `batches` and `predictions` stand for the
 program's own code):
 
 ```julia
-@fuse hidden!(h, x) = (h .= BFloat16.(relu.(W1 * x .+ b1)); nothing)
-@fuse classify!(y, h) = (y .= softmax(W2 * h .+ b2; dims = 1); nothing)
+@fuse hidden!(h, x, W1, b1) = (h .= BFloat16.(relu.(W1 * x .+ b1)); nothing)
+@fuse classify!(y, h, W2, b2) = (y .= softmax(W2 * h .+ b2; dims = 1); nothing)
 
-function forward!(y, h, x)
-    hidden!(h, x)
+function forward!(y, h, x, W1, b1, W2, b2)
+    hidden!(h, x, W1, b1)
     IRON.dry_run() || record!(statistics, Array(h))   # the host reads `h`: two launches
-    classify!(y, h)
+    classify!(y, h, W2, b2)
     return y
 end
 
-design = IRON.SharedDesign(() -> forward!(y, h, x))   # a dry run: nothing is computed
+design = IRON.SharedDesign(() -> forward!(y, h, x, W1, b1, W2, b2))   # a dry run: nothing is computed
 
 IRON.shared(design) do
     for batch in batches
         copyto!(x, batch)
-        forward!(y, h, x)           # both launches run on `design`
+        forward!(y, h, x, W1, b1, W2, b2)   # both launches run on `design`
         push!(predictions, map(argmax, eachcol(Array(y))))
     end
 end
