@@ -372,14 +372,23 @@ end
         end
         @test IRON.staged_images(launch_stages(twice)) == [[1], Int[]]
         # A `reshape` of what an earlier convolution stores is another array,
-        # whose stand-in would be filled before the launch.
+        # whose stand-in would be filled before the launch. One to the size it
+        # has is the array itself.
+        D = host_array(BFloat16, 24, 6, 1, 1)
         alias = queued() do
+            @fuse begin
+                B .= BFloat16.(conv(A, W1))
+                D .= BFloat16.(conv(reshape(B, 24, 6, 4, 1), W2))
+            end
+        end
+        @test launch_ranges(alias) == [1:1, 2:2]
+        same = queued() do
             @fuse begin
                 B .= BFloat16.(conv(A, W1))
                 A .= BFloat16.(conv(reshape(B, 12, 12, 4, 1), W2))
             end
         end
-        @test launch_ranges(alias) == [1:1, 2:2]
+        @test launch_ranges(same) == [1:2] && IRON.staged_images(launch_stages(same)) == [[1], Int[]]
         # Batches that are run as they are read the buffer itself.
         A64, B64 = host_array(BFloat16, 12, 12, 1, 64), host_array(BFloat16, 12, 12, 4, 64)
         direct = queued() do
