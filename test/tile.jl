@@ -672,6 +672,28 @@ module TileKernels
         return nothing
     end
 
+    # Products of factors that are rounded to block floating point.
+    function fast_product!(y, a, b, parts::Int, tiles)
+        tm, tn, Kp = tiles
+        j = nt.bid(1)
+        acc = zeros(Float32, tm, tn)
+        for p in 1:parts
+            acc = nt.muladd_fast(nt.load(a, (1, p), (tm, Kp)), nt.load(b, (p, j), (Kp, tn)), acc)
+        end
+        nt.store(y, (1, j), acc)
+        return nothing
+    end
+    # With `vsrs` in the same core, which rounds halves up.
+    function fast_and_shifted!(y, z, a, b, tiles)
+        tm, tn, K = tiles
+        j = nt.bid(1)
+        nt.store(y, (1, j), nt.muladd_fast(nt.load(a, (1, 1), (tm, K)), nt.load(b, (1, j), (K, tn)), zeros(Float32, tm, tn)))
+        t = Tile{Int8}(undef, 32, 1)
+        vstore!(vsrs(Vec{32, Int8}, Vec{32, Int32}(Int32(3)), Int32(1)), t, 1)
+        nt.store(z, (1, j), t)
+        return nothing
+    end
+
     function muladd_of_floats_in_loop!(y, x, n::Int, tiles)
         t = Float32.(nt.load(x, (1, nt.bid(1)), tiles))
         for _ in 1:n
@@ -1262,6 +1284,24 @@ end
         end
         @test occursin("is changed in place", kernel_error(() -> plan(TileKernels.part_changed!, Tuple{B2, B2})))
         @test occursin("while the part is still read", kernel_error(() -> plan(TileKernels.tile_changed!, Tuple{B2, B2})))
+    end
+
+    @testset "`nt.muladd_fast` takes some tiles only" begin
+        B2, F2 = A(2), nt.TileArray{Float32, 2}
+        kernel(tiles, y = F2, a = B2, b = B2) = IRON.tile_kernel(TileKernels.fast_product!, Tuple{y, a, b, Int, typeof(nt.Constant(tiles))})
+        allowed = "`M` and `N` multiples of 16 and `K` a multiple of 8"
+        for tiles in ((24, 16, 32), (16, 8, 32), (16, 16, 36))
+            @test occursin(allowed, kernel_error(() -> kernel(tiles)))
+        end
+        @test occursin("matrices of `BFloat16`", kernel_error(() -> kernel((16, 16, 32), F2, F2)))
+        # The sums are in blocks from the product on, and in columns for the store.
+        made = kernel((32, 16, 24))
+        core = IRON.core_plan(made, IRON.design_streams([made]))
+        @test [to for (_, list) in core.conversions for (_, to) in list] == [:columns]
+        shifted = IRON.tile_kernel(
+            TileKernels.fast_and_shifted!, Tuple{F2, nt.TileArray{Int8, 2}, B2, B2, typeof(nt.Constant((16, 16, 32)))},
+        )
+        @test_throws "round halves in two ways" IRON.generate_mlir(IRON.canonical_program(IRON.kernels_design([shifted])))
     end
 
     @testset "the layouts of tiles" begin
@@ -1941,6 +1981,44 @@ if npu_present()
                 K % 32 == 0 || (W[:, 129:end] .= 0)
                 quiet(() -> @npu grid = (4, cld(M, 32)) TileKernels.held_product!(y, NPUArray(W), NPUArray(X), b, K ÷ 32, N ÷ 64, tiles))
                 @test Array(y) == S.(W) * S.(X)
+            end
+        end
+
+        @testset "products in block floating point" begin
+            # Every 8 numbers along the first dimension as multiples of 1/64 of
+            # the power of two at or below the largest, of 8 bits.
+            function blocks(X)
+                out = zeros(size(X))
+                for r in Iterators.partition(axes(X, 1), 8), j in axes(X, 2)
+                    group = Float64.(X[r, j])
+                    unit = 2.0^(exponent(maximum(abs, group)) - 6)
+                    any(v -> round(v / unit) > 127 || round(v / unit) < -128, group) && (unit *= 2)
+                    out[r, j] = round.(group ./ unit) .* unit
+                end
+                return out
+            end
+            function fast(X, Y, tiles)
+                M, N = size(X, 1), size(Y, 2)
+                y = NPUArray{Float32}(undef, M, N)
+                parts, grid = size(X, 2) ÷ tiles[3], (N ÷ tiles[2],)
+                quiet(() -> @npu grid = grid TileKernels.fast_product!(y, NPUArray(X), NPUArray(Y), parts, nt.Constant(tiles)))
+                return Array(y)
+            end
+            for (tiles, parts) in (((32, 32, 72), 1), ((48, 16, 40), 2))
+                M, tn, Kp = tiles
+                K, N = parts * Kp, 4 * tn
+                # Small integers are the same numbers in blocks.
+                X, Y = ints(M, K), ints(K, N)
+                @test fast(X, Y, tiles) == Float32.(X) * Float32.(Y)
+                # Others are rounded, some of them to 0 for an outlier.
+                X, Y = BFloat16.(randn(rng, Float32, M, K)), BFloat16.(randn(rng, Float32, K, N))
+                X[3, 5], Y[K, 2] = 1000, -300
+                want = permutedims(blocks(permutedims(X))) * blocks(Y)
+                @test all(isapprox.(fast(X, Y, tiles), want; rtol = 1.0e-5, atol = 1.0e-2))
+                @test !isapprox(want, Float64.(X) * Float64.(Y); rtol = 1.0e-3)
+                X[M, 9] = Inf
+                got = fast(X, Y, tiles)
+                @test all(isnan, got[M, :]) && all(isfinite, got[1:(M - 1), :])
             end
         end
 

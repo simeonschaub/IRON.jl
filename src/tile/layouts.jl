@@ -20,8 +20,10 @@ const IN_COLUMNS = :columns
 const IN_BLOCKS = :blocks
 const IN_EITHER = :either
 
-# Whether the product `op` (`nputile.mac`) is of `Int8`, whose sums are in blocks.
+# Whether the sums of the product `op` (`nputile.mac`) are in blocks: those of
+# `Int8`, and those of `muladd_fast`.
 function blocked_product(ir::RegionIR.IR, op::RegionIR.Op)
+    RegionIR.attributes(ir, op).coded === BlockFloat && return true
     eltype(RegionIR.type(ir, RegionIR.operand(ir, op, :a))) === Int8 || return false
     return eltype(RegionIR.type(ir, RegionIR.operand(ir, op, :c))) === Int32
 end
@@ -266,8 +268,8 @@ function check_layouts(ir::RegionIR.IR, class, skipped, aliases, conversions)
             if RegionIR.kind(ir, op) == k"nputile.mac" && blocked_product(ir, op)
                 parts_of(ir, class, RegionIR.operand(ir, op, :c)) do view
                     whole_blocks(ir, view) || fail(
-                        op, "a product of `Int8` adds to sums in blocks of 8x8, and to a part of them that is whole \
-                        blocks: columns from a multiple of 8 on, a multiple of 8 of them"
+                        op, "a product of `Int8` or of `muladd_fast` adds to sums in blocks of 8x8, and to a part of them \
+                        that is whole blocks: columns from a multiple of 8 on, a multiple of 8 of them"
                     )
                 end
             end

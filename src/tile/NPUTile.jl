@@ -31,6 +31,7 @@ include("language.jl")
 include("quantized.jl")
 include("integers.jl")
 include("strips.jl")
+include("blockfloat.jl")
 
 # --- what a launch asks of a kernel, and what it shows ------------------------------------
 #
@@ -77,7 +78,7 @@ function candidates end
 function design end
 function report end
 
-public Tile, TileArray, QuantizedTileArray, QuantizedTile, Constant, PaddingMode, bid, num_blocks, num_tiles, load, store, eachtile, extract, insert, rsqrt
+public Tile, TileArray, QuantizedTileArray, QuantizedTile, Constant, PaddingMode, bid, num_blocks, num_tiles, load, store, eachtile, extract, insert, rsqrt, muladd_fast
 public default_tiles, default_grid, preferred_kernel, candidate_tiles, candidates, design, report
 
 end # module NPUTile
