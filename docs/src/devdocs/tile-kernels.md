@@ -17,8 +17,8 @@ A tile kernel goes through six steps, each a file of `src/tile`:
 
 [From Julia to the NPU](@ref) shows what each step produces for one kernel.
 
-What a kernel is written with (`language.jl`, `quantized.jl`, `integers.jl`)
-and the kernels of the library (`library.jl`) are the module
+What a kernel is written with (`language.jl`, `quantized.jl`, `integers.jl`,
+`strips.jl`) and the kernels of the library (`library.jl`) are the module
 [`IRON.NPUTile`](@ref), `nt` in what follows. The compiler and the launches
 are IRON's. `NPUTile.jl` declares the functions that the compiler gives their
 methods, such as `nt.report`.
@@ -237,6 +237,35 @@ with the layout of every tile:
 `check_layouts` walks the code again with the conversions and checks that
 every use sees the layout it needs. `core_plan` runs it on every kernel, so
 that a missing conversion is an error and not wrong numbers.
+
+Where the code of a kernel allows it, nothing is converted at all. The tiles
+of its products of `Int8` are then in strips of 8 rows: blocks of 8x8 one after
+another along the first 8 rows, then along the next. A DMA writes a matrix in
+this order with three counters, one for each of its dimensions, so the memory
+tile puts the factors in strips on their way to the cores (`strip_view`), a core
+multiplies them where they arrive (`mac_strips!`), and its stream of results
+puts the sums back in columns. `core_plans` tries this first for the kernels of
+a design:
+
+- `strip_streams` finds the streams whose objects are such tiles: the matrices
+  of `Int8` on a stream of operands, and those that are stored, all of one size
+  and each a whole object;
+- `strip_uses` checks the code. A factor or the sums of a product, and what is
+  copied from or to them, are in strips from where they are made until their
+  last use. So every use has to take strips: a product, a load or a store on
+  such a stream, zeros, a copy, or a vector of 16 rows of a column of `Int32` or
+  `Float32` that starts with a strip, as those of broadcasts and of the
+  functions of `@fuse` do. That vector is loaded as two halves (`strip_load`);
+- the result of a function of the sums is a tile of its own in columns, and
+  the stream of results leaves it as it is;
+- everything else on a stream in strips goes through the same DMA: the host
+  puts the words of headers where it takes them from (`column_word`), and a
+  core copies a vector, such as a bias, out of its object word by word
+  (`receive_strips!`).
+
+A kernel with a use that needs columns is planned as before, with its sums in
+blocks, and so are the other kernels of its design. `JULIA_DEBUG=IRON` shows
+which use that was.
 
 ### The program of a core
 

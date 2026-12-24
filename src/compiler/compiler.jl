@@ -715,7 +715,7 @@ function emit_op!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
         # The code of a tile kernel has what it does more than once in one loop.
         emit_repeated!(kc, block, op) || emit_if!(kc, block, op)
     elseif k == k"julia.call" || k == k"julia.invoke"
-        emit_call!(kc, block, op)
+        emit_strip_access!(kc, block, op) || emit_call!(kc, block, op)
     elseif k == k"julia.value"
         value = RegionIR.operand(kc.ir, op, :value)
         kc.values[RegionIR.result(kc.ir, op)] = read_operand!(kc, block, value)

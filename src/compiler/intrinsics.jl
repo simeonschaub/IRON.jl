@@ -571,6 +571,20 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vzip), 
     return as(mlir_type(kc.ctx, T), emit_shuffle!(kc, block, words, vectors, mode))
 end
 
+function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vjoined), ops)
+    lanes(T) * sizeof(eltype(T)) == 64 || error("IRON: `vjoined` makes a vector of 64 bytes, not $T")
+    operands = IR.Value[lookup!(kc, block, v) for v in ops[1:2]]
+    return push_result!(block, create_op("aievec.concat", loc(kc.ctx); operands, results = IR.Type[mlir_type(kc.ctx, T)]))
+end
+
+function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vhalf), ops)
+    lanes(T) * sizeof(eltype(T)) == 32 || error("IRON: `vhalf` takes a vector of 64 bytes, whose half is not $T")
+    attributes = [IR.NamedAttribute("index", parse(IR.Attribute, "$(ops[2] === Val(1) ? 0 : 1) : i8"; context = kc.ctx))]
+    return push_result!(
+        block, create_op("aievec.ext", loc(kc.ctx); operands = IR.Value[lookup!(kc, block, ops[1])], results = IR.Type[mlir_type(kc.ctx, T)], attributes),
+    )
+end
+
 function emit_shuffle!(kc::KernelContext, block::IR.Block, type::IR.Type, operands::Vector{IR.Value}, mode::String)
     return push_result!(
         block,

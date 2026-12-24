@@ -6,6 +6,8 @@
 # another, and the tiles of a kernel are plain matrices, so a core puts them in
 # blocks first: 8 vectors with 64 rows of 8 columns are 8 blocks after three
 # rounds of shuffles. That takes less time than the tiles take to arrive.
+# Where the code of a kernel allows it, a memory tile puts them in another order
+# of blocks on their way instead (`strips.jl`).
 
 # The words of 8 bytes of 8 vectors as the rows of a matrix of 8x8, transposed.
 @inline function transposed_words(v::NTuple{8, Vec{64, Int8}})

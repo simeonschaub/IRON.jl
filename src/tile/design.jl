@@ -177,14 +177,18 @@ function tile_fifos(design::TileDesign)
     s = design.streams
     wide(slot) = Tile{s.eltypes[slot], Tuple{CORE_ROWS * s.chunks[slot]}}
     cols, rows = 1:CORE_COLUMNS, 1:CORE_ROWS
+    # Tiles in strips are columns for the host: the DMA that a core's stream
+    # starts at, of a memory tile or for results of the core, reorders them.
+    order(slot) = in_strips(s, slot) ? strip_view(s.strips[slot], slot) : nothing
+    own, shared, out = map(order, (OWN_STREAM, SHARED_STREAM, OUT_STREAM))
     return (;
         own_in = design.rows ? ObjectFifo[ObjectFifo{stream_tile(s, OWN_STREAM)}("row_in$r") for r in rows] :
             ObjectFifo[ObjectFifo{wide(OWN_STREAM)}("own_in$c") for c in cols],
-        own = design.rows ? ObjectFifo[ObjectFifo{stream_tile(s, OWN_STREAM)}("row$r") for r in rows] :
-            ObjectFifo[ObjectFifo{stream_tile(s, OWN_STREAM)}("own$(r)_$c") for r in rows, c in cols],
+        own = design.rows ? ObjectFifo[ObjectFifo{stream_tile(s, OWN_STREAM)}("row$r"; to_stream = own) for r in rows] :
+            ObjectFifo[ObjectFifo{stream_tile(s, OWN_STREAM)}("own$(r)_$c"; to_stream = own) for r in rows, c in cols],
         shared_in = ObjectFifo[ObjectFifo{stream_tile(s, SHARED_STREAM)}("shared_in$c") for c in cols if design.shared],
-        shared = ObjectFifo[ObjectFifo{stream_tile(s, SHARED_STREAM)}("shared$c") for c in cols if design.shared],
-        out = ObjectFifo[ObjectFifo{stream_tile(s, OUT_STREAM)}("out$(r)_$c"; depth = design.results) for r in rows, c in cols],
+        shared = ObjectFifo[ObjectFifo{stream_tile(s, SHARED_STREAM)}("shared$c"; to_stream = shared) for c in cols if design.shared],
+        out = ObjectFifo[ObjectFifo{stream_tile(s, OUT_STREAM)}("out$(r)_$c"; depth = design.results, to_stream = out) for r in rows, c in cols],
         out_out = ObjectFifo[ObjectFifo{wide(OUT_STREAM)}("out_out$c") for c in cols],
     )
 end
@@ -943,6 +947,9 @@ The `Float32` arguments of the kernels are not among those: they are given
 when the launch runs, and may differ from one run to the next. `floats` has,
 for every stage, the words that hold each of its `Float32` arguments, in the
 order of the arguments.
+
+A header goes through the DMA that puts the objects of its stream in strips,
+where there is one, so its words are where that DMA takes them from.
 """
 function header_words(design::TileDesign, stages::Vector{StageLaunch})
     T, X = design.streams.eltypes[OWN_STREAM], design.streams.chunks[OWN_STREAM]
@@ -950,6 +957,8 @@ function header_words(design::TileDesign, stages::Vector{StageLaunch})
     words = zeros(Int32, cld(layout.length * sizeof(T), 4))
     per = X * sizeof(T) ÷ 4
     objects = header_objects(T, X, design.words)
+    # Where the host puts word `w` of an object of the stream `slot`.
+    placed(slot, w) = in_strips(design.streams, slot) ? column_word(design.streams.strips[slot]..., w) : w
     floats = Vector{Vector{Int}}[]
     for (index, stage) in enumerate(stages)
         plan = design.plans[stage.kind]
@@ -975,18 +984,21 @@ function header_words(design::TileDesign, stages::Vector{StageLaunch})
                 # The rounds are those of the column (see `COLUMN_WORDS`).
                 header = Int32[stage.kind, 0, r, 0, 0, 0, fields...]
                 start = first(header_part(design, index, r)) * sizeof(T) ÷ 4
+                place(w) = ((o, k) = divrem(w - 1, per); start + o * per + placed(OWN_STREAM, k + 1))
                 for (w, word) in enumerate(header)
-                    words[start + w] = word
+                    words[place(w)] = word
                 end
                 for (field, found) in zip(float_fields, places)
-                    field == 0 || push!(found, start + HEADER_FIXED + field)
+                    field == 0 || push!(found, place(HEADER_FIXED + field))
                 end
             end
             for c in 1:CORE_COLUMNS
                 at = findfirst(share -> share.column == c, shares)
                 share = at === nothing ? TileShare((c, 0, 0, 1)) : shares[at]
                 start = column_part(design, index, c) * sizeof(T) ÷ 4
-                words[(start + 1):(start + COLUMN_WORDS)] .= Int32[share.rounds, share.base + 1, share.step, (most - share.rounds) * per_round]
+                for (w, word) in enumerate(Int32[share.rounds, share.base + 1, share.step, (most - share.rounds) * per_round])
+                    words[start + placed(SHARED_STREAM, w)] = word
+                end
             end
             continue
         end
@@ -996,7 +1008,7 @@ function header_words(design::TileDesign, stages::Vector{StageLaunch})
             step(axis) = get(next, GridAxis(axis), 1) - point(axis)
             header = Int32[stage.kind, share.rounds, point(1), step(1), point(2), step(2), fields...]
             start = first(header_part(design, index, share.column)) * sizeof(T) ÷ 4
-            place(w) = ((o, k) = divrem(w - 1, per); start + (o * CORE_ROWS + (r - 1)) * per + k + 1)
+            place(w) = ((o, k) = divrem(w - 1, per); start + (o * CORE_ROWS + (r - 1)) * per + placed(OWN_STREAM, k + 1))
             for (w, word) in enumerate(header)
                 words[place(w)] = word
             end

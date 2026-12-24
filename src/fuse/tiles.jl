@@ -253,23 +253,12 @@ end
 # The part `p` of `parts` of `x`, whose tile is `xs`, for its `edge` (see
 # `inner_edge` and `parts_edge`).
 @inline part_rows(xs::Tile, x, ::Val{:pad}, p::Int, parts::Int) = xs
-# A tile of `Int8` is made zeros where it is, as many whole vectors of each
-# column as there are, then the rest: a loop of plain stores would be a call of
-# `memset` (see `vmove!`). One part that reaches past `x` is padded instead, and
-# so is the last of several that would start at other than a whole 32-bit word
-# (see `padded_edge`).
+# A tile of `Int8` is made zeros where it is. One part that reaches past `x` is
+# padded instead, and so is the last of several that would start at other than a
+# whole 32-bit word (see `padded_edge`).
 @inline function part_rows(xs::Tile{Int8, Tuple{Kp, tn}}, x, ::Val{:overlap}, p::Int, parts::Int) where {Kp, tn}
     (p == parts && parts > 1 && (size(x, 1) - Kp) % sizeof(UInt32) == 0) || return xs
-    twice = Kp * parts - size(x, 1)
-    lanes = Kp % ZERO_LANES == 0 ? twice ÷ ZERO_LANES * ZERO_LANES : 0
-    for c in 1:tn
-        for k in 1:ZERO_LANES:lanes
-            vmove!(zero(Vec{ZERO_LANES, Int8}), xs, k, c)
-        end
-        for k in (lanes + 1):twice
-            xs[k, c] = zero(Int8)
-        end
-    end
+    clear_rows!(xs, Kp * parts - size(x, 1))
     return xs
 end
 @inline function part_rows(xs::Tile{BFloat16, Tuple{Kp, tn}}, x, ::Val{:overlap}, p::Int, parts::Int) where {Kp, tn}
@@ -281,11 +270,9 @@ end
     return out
 end
 
-# The lanes of the vectors of zeros that `part_rows` stores: those of 256 bits
-# of `Int8`, which start at any multiple of as many elements.
-const ZERO_LANES = 32
-
-# The function of the stage of the tile `acc` of sums, as a tile of `O`.
+# The function of the stage of the tile `acc` of sums, as a tile of `O`, or the
+# sums as they are for an `O` of `Nothing` (see `results_type`).
+@inline staged(acc::Tile{S, Tuple{tm, tn}}, ::Type{Nothing}, offset::Int, held::Tuple{}) where {S, tm, tn} = acc
 @inline function staged(acc::Tile{S, Tuple{tm, tn}}, ::Type{O}, offset::Int, held::Tuple) where {S, tm, tn, O}
     out = Tile{O}(undef, tm, tn)
     for c in 1:tn
@@ -583,6 +570,13 @@ function fused_conv!(y, w, x, kernel)
     nt.store(y, (1, 1, 1, j), results; edge = (:pad, :pad, :pad, :overlap))
     return nothing
 end
+
+# The type that the template of a stage with weights of `T`, results of `O` and
+# the function `f` is given for its results: `Nothing` where they are the sums of
+# products of `Int8` themselves, which a core then adds up in the tile that it
+# stores. `fused_columns_parts!` keeps those of several tiles side by side.
+results_type(template, @nospecialize(T), @nospecialize(O), f) =
+    f === nothing && T === Int8 && O === Int32 && template !== fused_columns_parts! ? Nothing : O
 
 # --- the kernel of a stage -------------------------------------------------------------------
 
@@ -1366,7 +1360,8 @@ function fused_stages(ir::RegionIR.IR, stage::RegionIR.Op, limit::Int = typemax(
         Mp = whole ? cld(M, form.tm) * form.tm : 0
         steps = (parts > 1 && form.kind in (:columns, :bands)) ? (form.step,) : ()
         tiles = typeof(Constant((form.tm, form.tn, form.Kp, Mp, steps...)))
-        types = Any[arrays..., map(_ -> Int, counts)..., tiles, Type{info.out}, arguments...]
+        results = results_type(dense_template(form, K), first(info.operands), info.out, f)
+        types = Any[arrays..., map(_ -> Int, counts)..., tiles, Type{results}, arguments...]
         kernel = fused_kernel(flat_template(dense_template(form, K), types)..., f)
         (kernel !== nothing && launch_takes(kernel)) || continue
         pass === nothing || launch_takes(kernel, pass.kernel) || continue

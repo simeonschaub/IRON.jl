@@ -145,15 +145,22 @@ const OWN_STREAM, SHARED_STREAM, OUT_STREAM = 1, 2, 3
 const STREAM_NAMES = ("of its own grid points", "shared by the cores of a column", "of results")
 
 """
-    CoreStreams(eltypes, chunks)
+    CoreStreams(eltypes, chunks, strips = no strips)
 
 The three streams of a core of a tile design, in the order `OWN_STREAM`, `SHARED_STREAM`,
 `OUT_STREAM`: the element type of each, and the elements of one of its objects.
+`strips` has the rows and the columns of the matrix that an object is, where a
+core has it in strips of 8 rows and a DMA puts it in that order, or back in
+columns: `NO_STRIPS` for a stream whose objects are as the host has them.
 """
 struct CoreStreams
     eltypes::NTuple{3, Type}
     chunks::NTuple{3, Int}
+    strips::NTuple{3, Tuple{Int, Int}}
 end
+const NO_STRIPS = (0, 0)
+CoreStreams(eltypes, chunks) = CoreStreams(eltypes, chunks, (NO_STRIPS, NO_STRIPS, NO_STRIPS))
+in_strips(s::CoreStreams, slot::Int) = s.strips[slot] != NO_STRIPS
 
 stream_tile(s::CoreStreams, slot::Int) = Tile{s.eltypes[slot], Tuple{s.chunks[slot]}}
 
@@ -205,7 +212,8 @@ says before which operations which tiles are put in another layout (see
 `tile_layouts`), and `work` which of `scratch` the code of a product
 (`nputile.mac`), or of a conversion before an operation, works in. `inserted`
 says of each tile with a part replaced (`nputile.insert`) whether the part's
-elements are copied there: not where they are computed in it. With
+elements are copied there: not where they are computed in it. `strips` has the
+operations on tiles that are in strips of 8 rows (see `strip_uses`). With
 `compact`, products are less code and slower (see `mac_part!`).
 """
 struct CorePlan
@@ -228,6 +236,7 @@ struct CorePlan
     conversions::Dict{RegionIR.Op, Vector{Pair{RegionIR.Value, Symbol}}}
     work::Dict{Any, Vector{Int}}
     inserted::Dict{RegionIR.Op, Bool}
+    strips::Set{RegionIR.Op}
     compact::Bool
 end
 
@@ -604,6 +613,7 @@ function changed_tile(ir::RegionIR.IR, op::RegionIR.Op)
     args = collect(Any, RegionIR.operands(ir, op, :args))
     f === Base.setindex! && return args[1]
     (f === vstore! || f === vmove!) && return args[2]
+    f === clear_rows! && return args[1]
     return nothing
 end
 
@@ -698,13 +708,14 @@ function check_part_writes(ir::RegionIR.IR, layout::CodeLayout, classes::TileCla
 end
 
 core_plan_key(kernel::TileKernel, streams::CoreStreams, compact::Bool) =
-    hash((kernel.id, streams.eltypes, streams.chunks, compact))
+    hash((kernel.id, streams.eltypes, streams.chunks, streams.strips, compact))
 
 """
-    core_plan(kernel, streams; compact = false) -> CorePlan
+    core_plan(kernel, streams; compact = false) -> CorePlan or nothing
 
 The code of the analyzed `kernel` for a core whose streams are `streams`, and
-where each of its tiles is. With `compact`, products of tiles are less code
+where each of its tiles is. `nothing` if the streams have objects in strips
+that the kernel does not take in strips (see `strip_uses`). With `compact`, products of tiles are less code
 and slower, for a kernel whose code does not fit a core otherwise.
 """
 function core_plan(kernel::TileKernel, streams::CoreStreams; compact::Bool = false)
@@ -988,7 +999,10 @@ function core_plan(kernel::TileKernel, streams::CoreStreams; compact::Bool = fal
     end
     # The tiles that the code of products and of conversions works in, in
     # use while it runs.
-    conversions = tile_layouts(ir, class, skipped, aliases)
+    strips = any(!=(NO_STRIPS), streams.strips) ? strip_uses(ir, class, skipped, streams, access_of, loads) : Set{RegionIR.Op}()
+    strips === nothing && return nothing
+    # Tiles in strips are only used where they are taken in strips.
+    conversions = isempty(strips) ? tile_layouts(ir, class, skipped, aliases) : Dict{RegionIR.Op, Vector{Pair{RegionIR.Value, Symbol}}}()
     work = Dict{Any, Vector{Int}}()
     worked_at = Dict{Int, RegionIR.Op}()
     function work!(key, op, types)
@@ -1001,7 +1015,7 @@ function core_plan(kernel::TileKernel, streams::CoreStreams; compact::Bool = fal
         return
     end
     RegionIR.walk(ir) do op
-        (!(op in skipped) && RegionIR.kind(ir, op) == k"nputile.mac") || return
+        (!(op in skipped) && !(op in strips) && RegionIR.kind(ir, op) == k"nputile.mac") || return
         operand_type(name) = RegionIR.type(ir, RegionIR.operand(ir, op, name))
         work!(op, op, mac_work(operand_type(:c), operand_type(:a), operand_type(:b), Val(RegionIR.attributes(ir, op).coded), Val(mac_rows(ir, op))))
     end
@@ -1022,10 +1036,10 @@ function core_plan(kernel::TileKernel, streams::CoreStreams; compact::Bool = fal
             for n in eachindex(scratch)
     ]
     buffer, buffers = shared_buffers(scratch, spans)
-    check_layouts(ir, class, skipped, aliases, conversions)
+    isempty(strips) && check_layouts(ir, class, skipped, aliases, conversions)
     plan = CorePlan(
         core_plan_key(kernel, streams, compact), kernel, streams, fields, skipped, loads, tiles, stores, releases, scratch,
-        buffer, buffers, kept, moved, aliases, readers, conversions, work, inserted, compact,
+        buffer, buffers, kept, moved, aliases, readers, conversions, work, inserted, strips, compact,
     )
     @lock CORE_PLANS_LOCK CORE_PLANS[plan.key] = plan
     return plan
@@ -1183,6 +1197,20 @@ end
         end
         release!(fifo)
     end
+    return nothing
+end
+
+# Copy the next object of `fifo` to `dest`, a tile of elements of 32 bits that
+# the DMA has put in the order of a tile of `rows` rows and `columns` columns in
+# strips.
+@inline function receive_strips!(dest::Tile{S}, fifo::FifoHandle, ::Val{Shape}) where {S, Shape}
+    L = length(dest)
+    flat = tile_view(Tile{S, Tuple{L}}, dest, 0)
+    object = acquire!(fifo)
+    for w in 1:L
+        flat[w] = reinterpret(S, header_word(object, strip_word(Shape..., w)))
+    end
+    release!(fifo)
     return nothing
 end
 
@@ -1434,13 +1462,22 @@ function emit_tile_op!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
             kc.values[v] = emit_view!(kc, block, T, acquire(how.slot), 0)
         else
             buffer = em.scratch[how.hold]
-            emit_helper!(kc, block, receive!, T => buffer, em.handles[how.slot], Val(how.chunks))
+            if in_strips(plan.streams, how.slot) && !(op in plan.strips)
+                emit_helper!(kc, block, receive_strips!, T => buffer, em.handles[how.slot], Val(plan.streams.strips[how.slot]))
+            else
+                emit_helper!(kc, block, receive!, T => buffer, em.handles[how.slot], Val(how.chunks))
+            end
             kc.values[v] = buffer
         end
     elseif k == k"nputile.mac"
         v = RegionIR.result(ir, op)
         a, b, c = (RegionIR.operand(ir, op, name) for name in (:a, :b, :c))
         into = lookup!(kc, block, c)
+        if op in plan.strips
+            emit_helper!(kc, block, mac_strips!, (RegionIR.type(ir, o) => lookup!(kc, block, o) for o in (c, a, b))...)
+            kc.values[v] = into
+            return nothing
+        end
         # A part of a tile that is not contiguous is read where it is.
         part = strided_part(ir, b)
         B = part === nothing ? b : RegionIR.operand(ir, part, :tile)

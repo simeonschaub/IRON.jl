@@ -180,6 +180,13 @@ take the window.
 # 64 bytes, as one shuffle instruction.
 @intrinsic vzip(a::Vec{N, T}, b::Vec{N, T}, ::Val{Half})::Vec{N, T} where {N, T, Half}
 
+# vjoined(a, b) -> Vec, vhalf(v, Val(half)) -> Vec
+#
+# The 64 bytes of two vectors of 32 one after the other, and the first
+# (`half = 1`) or the second (`half = 2`) 32 bytes of a vector of 64.
+@intrinsic vjoined(a::Vec{8, T}, b::Vec{8, T})::Vec{16, T} where {T}
+@intrinsic vhalf(v::Vec{16, T}, ::Val{Half})::Vec{8, T} where {T, Half}
+
 # `&`, `|`, `xor`, `<<` and `>>` on integer vectors. The vector unit has them for
 # some lane widths and counts only; see `INTEGER_VECTORS`.
 for op in (:vand, :vor, :vxor, :vshl, :vshr)

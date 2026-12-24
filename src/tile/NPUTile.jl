@@ -18,7 +18,7 @@ The launches, [`@npu`](@ref IRON.@npu) and [`@tile`](@ref IRON.@tile), are IRON'
 """
 module NPUTile
 
-using ..IRON: IRON, IRONMethodTable, @intrinsic, KernelError, kernel_problem, Vec, vload, vstore!, vmove!, vbroadcast, vwindow, vzip, vmatmul, Mat, convert_elements, reduce_lanes, mac_columns!, inverse_sqrt
+using ..IRON: IRON, IRONMethodTable, @intrinsic, KernelError, kernel_problem, Vec, vload, vstore!, vmove!, vbroadcast, vwindow, vzip, vjoined, vhalf, vmatmul, Mat, convert_elements, reduce_lanes, mac_columns!, inverse_sqrt
 import ..IRON: Tile
 using ..IRON: BFloat16, UNIT_LANES, decode_tile!
 using LinearAlgebra: LinearAlgebra, mul!
@@ -30,6 +30,7 @@ const nt = NPUTile
 include("language.jl")
 include("quantized.jl")
 include("integers.jl")
+include("strips.jl")
 
 # --- what a launch asks of a kernel, and what it shows ------------------------------------
 #

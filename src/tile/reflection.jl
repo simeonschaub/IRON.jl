@@ -104,8 +104,7 @@ end
 
 # The design of `kernels` alone, not compiled.
 function kernels_design(kernels::Vector{TileKernel})
-    streams = design_streams(kernels)
-    return TileDesign(CorePlan[core_plan(kernel, streams) for kernel in kernels]; rows = over_rows(kernels))
+    return TileDesign(core_plans(kernels); rows = over_rows(kernels))
 end
 
 function NPUTile.report(io::IO, call::TileCall; program::Bool = false)
@@ -318,8 +317,8 @@ function NPUTile.candidates(f, args...; grid = nothing, candidates = nothing)
         try
             call = tile_call(f, (args..., Constant(tiles)); grid = grid isa Function ? grid(tiles) : grid)
             kernel = analyzed(call)
-            streams = design_streams(TileKernel[kernel])
-            core = core_plan(kernel, streams)
+            core = only(core_plans(TileKernel[kernel]))
+            streams = core.streams
             pool = core_pool([core])
             shared = any(a -> access_slot(a) == SHARED_STREAM, kernel.accesses)
             needed(results) = core_bytes(streams, pool, HEADER_FIXED + length(core.fields); shared, results).total

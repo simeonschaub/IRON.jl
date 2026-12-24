@@ -495,9 +495,9 @@ end
     # The launch has the first of the forms, in the order of their estimates,
     # whose kernels fit the cores: the forms of larger parts that come first
     # here need more memory than a core has.
-    let (M, K, N) = (512, 784, 256)
+    let (M, K, N) = (512, 1024, 256)
         W8, h8 = host(Int8, M, K), host(Int8, K, N)
-        fused8, _, arguments8 = IRON.fuse(Broadcast.instantiate(lazy(identity, IRON.MatMul(W8, h8))))
+        fused8, _, arguments8 = IRON.fuse(Broadcast.instantiate(lazy(q -> max(q, Int32(0)), IRON.MatMul(W8, h8))))
         product8 = IRON.Statement(fused8, host(Int32, M, N), IRON.MatMul(W8, h8), arguments8)
         tiles_of(launch) = launch.tiles === nothing ? nothing : IRON.kernel_tiles(only(launch.tiles.stages).kernel)[1:3]
         ranked = IRON.typed_forms(Int8, Int8, M, K, N, nothing, typemax(Int))
@@ -605,8 +605,8 @@ end
     # The two wide layers save a design over rows more than the last costs it,
     # which is over bands for that.
     @test only(calls(network(Int8, (784, 512, 512, 10), 1024))) == [
-        (IRON.fused_bands_groups!, (64, 64, 112, 0), (4, 8)), (IRON.fused_bands_groups!, (64, 64, 112, 0), (4, 8)),
-        (IRON.fused_bands_groups!, (64, 64, 112, 0), (4, 1)),
+        (IRON.fused_bands_groups!, (64, 64, 128, 0), (4, 8)), (IRON.fused_bands_groups!, (64, 64, 128, 0), (4, 8)),
+        (IRON.fused_bands_groups!, (64, 64, 128, 0), (4, 1)),
     ]
     # Over columns a stream of a column is sent `x` for four cores, and a round
     # of eight groups of columns has more parts than a shim tile has descriptors.

@@ -173,6 +173,7 @@ function same_plan(plan::CorePlan, x::RegionIR.Op, y::RegionIR.Op, same)
     both(table) = (get(table, x, nothing), get(table, y, nothing))
     agree(f, table) = ((a, b) = both(table); a === nothing ? b === nothing : b !== nothing && f(a, b))
     matches(v, w) = same_operand(plan, v, w, same)
+    (x in plan.strips) == (y in plan.strips) || return false
     return agree((a, b) -> a.slot == b.slot && a.chunks == b.chunks && (a.hold == 0) == (b.hold == 0), plan.loads) &&
         agree((a, b) -> (a == 0) == (b == 0), plan.tiles) &&
         agree((a, b) -> a.chunks == b.chunks && a.bound == b.bound, plan.stores) &&

@@ -167,7 +167,7 @@ tile kernel `dense!` on the grid (32,):
   store y         tile 32x8 at (t1 + 1, nt.bid(1)); depends on nt.bid(1); 8 tiles along loop 1
       at dense.jl:10; on the stream of results
   the grid is dealt to 8 columns of 4 cores, 1 rounds each
-  a core: 10816 of 65536 bytes of memory (7168 for its streams, 3584 for 3 tiles it keeps, 64 for the header) and 54464 of stack
+  a core: 7232 of 65536 bytes of memory (7168 for its streams, 0 for 0 tiles it keeps, 64 for the header) and 58048 of stack
   a core is sent 2 values with the header of a stage
 ```
 
@@ -190,7 +190,7 @@ IRON.@device_code_design grid = (32,) dense!(y, W, x, T)     # the cores and FIF
 IRON.@device_code_sequence grid = (32,) dense!(y, W, x, T)   # the transfers of this launch; builds the design
 ```
 
-The design has 8700 lines for this kernel. Its structure, for the first
+The design has 4400 lines for this kernel. Its structure, for the first
 column of the array:
 
 ```text
@@ -201,35 +201,38 @@ column of the array:
 
 These three links are the memory tile of the column. It splits the stream of
 tiles of `x` among the four cores, sends the stream of `W` to all four, and
-joins their results.
+joins their results. It also changes the order of the elements on the way: the
+FIFO `own1_1` has `dimensionsToStream` with `<size = 8, stride = 8>, <size = 8,
+stride = 64>, <size = 8, stride = 1>`, which reads 8 rows of every column, then
+the next 8 rows. The reason is the product below.
 
 Every core runs the same program. This is the first one, with most lines
 left out:
 
 ```text
-%84 = "aie.core"(%0) <{stack_size = 54464 : i32}> ({
+%81 = "aie.core"(%0) <{stack_size = 58048 : i32}> ({
   ...
   scf.for %arg0 = %c0 to %c9223372036854775807 step %c1 {          // forever: one launch after the other
-    %240 = "aie.objectfifo.acquire"() <{objFifo_name = @own1_1, port = 1 : i32}> : () -> memref<512xi8>
+    %144 = "aie.objectfifo.acquire"() <{objFifo_name = @own1_1, port = 1 : i32}> : () -> memref<512xi8>
     ...                                                             // read the header of the stage
-    scf.for %arg1 = %c-1 to %247 step %c1 {                         // the grid points of this core
-      %253 = "aie.objectfifo.acquire"() <{objFifo_name = @own1_1, port = 1 : i32}> : () -> memref<512xi8>
-      scf.if %250 {
-        scf.for %arg2 = %c0 to %252 step %c1 {                      // the loop of the kernel
-          %254 = "aie.objectfifo.acquire"() <{objFifo_name = @shared1, port = 1 : i32}> : () -> memref<2048xi8>
-          %255 = "aie.objectfifo.acquire"() <{objFifo_name = @out1_1, port = 0 : i32}> : () -> memref<256xi32>
-          ...                                                       // zeros into %255; x and W into blocks of 8 x 8
-          %308:4 = scf.for %arg3 = %c0 to %c8 step %c1 iter_args(%arg4 = %307, %arg5 = %306, %arg6 = %305, %arg7 = %304) -> (vector<64xi32>, vector<64xi32>, vector<64xi32>, vector<64xi32>) {
-            %310 = vector.load %82[%309] : memref<512xi8>, vector<64xi8>
-            %312 = vector.load %81[%311] : memref<2048xi8>, vector<64xi8>
-            %313 = vector.shape_cast %312 : vector<64xi8> to vector<8x8xi8>
-            %314 = vector.shape_cast %310 : vector<64xi8> to vector<8x8xi8>
-            %315 = vector.shape_cast %arg7 : vector<64xi32> to vector<8x8xi32>
-            %316 = vector.contract {...} %314, %313, %315 : vector<8x8xi8>, vector<8x8xi8> into vector<8x8xi32>
+    scf.for %arg1 = %c-1 to %151 step %c1 {                         // the grid points of this core
+      %157 = "aie.objectfifo.acquire"() <{objFifo_name = @own1_1, port = 1 : i32}> : () -> memref<512xi8>
+      scf.if %154 {
+        scf.for %arg2 = %c0 to %156 step %c1 {                      // the loop of the kernel
+          %158 = "aie.objectfifo.acquire"() <{objFifo_name = @shared1, port = 1 : i32}> : () -> memref<2048xi8>
+          %159 = "aie.objectfifo.acquire"() <{objFifo_name = @out1_1, port = 0 : i32}> : () -> memref<256xi32>
+          ...                                                       // zeros into %159, and its four blocks loaded
+          %164:4 = scf.for %arg3 = %c0 to %c8 step %c1 iter_args(%arg4 = %163, %arg5 = %162, %arg6 = %161, %arg7 = %160) -> (vector<64xi32>, vector<64xi32>, vector<64xi32>, vector<64xi32>) {
+            %166 = vector.load %157[%165] : memref<512xi8>, vector<64xi8>
+            %167 = vector.load %158[%165] : memref<2048xi8>, vector<64xi8>
+            %168 = vector.shape_cast %167 : vector<64xi8> to vector<8x8xi8>
+            %169 = vector.shape_cast %166 : vector<64xi8> to vector<8x8xi8>
+            %170 = vector.shape_cast %arg7 : vector<64xi32> to vector<8x8xi32>
+            %171 = vector.contract {...} %169, %168, %170 : vector<8x8xi8>, vector<8x8xi8> into vector<8x8xi32>
             ...                                                     // three more blocks of W
-            scf.yield %335, %329, %323, %317 : vector<64xi32>, vector<64xi32>, vector<64xi32>, vector<64xi32>
+            scf.yield %190, %184, %178, %172 : vector<64xi32>, vector<64xi32>, vector<64xi32>, vector<64xi32>
           }
-          ...                                                       // the sums back into columns
+          ...                                                       // the four blocks stored
           "aie.objectfifo.release"() <{objFifo_name = @shared1, port = 1 : i32, size = 1 : i32}> : () -> ()
           "aie.objectfifo.release"() <{objFifo_name = @out1_1, port = 0 : i32, size = 1 : i32}> : () -> ()
         }
@@ -245,13 +248,16 @@ left out:
   `acquire` of the next buffer of a stream, and the tile is that buffer.
   Nothing is copied to load it. The `nputile.tile 0` is the buffer of the
   result stream, filled with zeros, and `nputile.store` is its `release`.
-- **The kernel's loop is the inner `scf.for`.** Its trip count `%252` comes
+- **The kernel's loop is the inner `scf.for`.** Its trip count `%156` comes
   from the header, not from arithmetic on the core.
 - **The product is `vector.contract`.** The vector unit multiplies an 8 x 8
   block of `Int8` by another and adds the result to an 8 x 8 block of `Int32`
-  in one instruction. So the core first rearranges the tiles of `x` and `W`
-  into such blocks, multiplies block by block with the sums in registers, and
-  puts the sums back into columns at the end.
+  in one instruction. Here the memory tile has put `x` and `W` in the order of
+  such blocks, 8 rows at a time, so the core multiplies them where they
+  arrive, with the sums in registers. The stream of results puts the sums back
+  into columns. A kernel that uses the sums in a way that needs columns, such as
+  `nt.extract`, gets its tiles in columns, and the core rearranges them itself
+  (see [The layouts of tiles](@ref)).
 
 ## LLVM IR
 
@@ -272,18 +278,18 @@ workdir = dir)` does the same with public functions. The directory then has
 file:
 
 ```text
-291:                                              ; preds = %243, %291
-  %292 = phi <32 x i64> [ %287, %243 ], [ %305, %291 ]
-  ...                                             ; three more sums, and the counter %296
-  %299 = getelementptr i8, ptr @__aiecc_canon_1, i20 %298
-  %300 = load <16 x i32>, ptr %299, align 64
-  %303 = getelementptr i8, ptr @__aiecc_canon_2, i20 %302
-  %304 = load <32 x i16>, ptr %303, align 64
-  %305 = tail call <32 x i64> @llvm.aie2p.I512.I512.ACC2048.mac.conf(<16 x i32> %300, <32 x i16> %304, <32 x i64> %292, i32 776)
+211:                                              ; preds = %163, %211
+  %212 = phi <32 x i64> [ %207, %163 ], [ %223, %211 ]
+  ...                                             ; three more sums, and the counter %216
+  %219 = getelementptr i8, ptr %.sroa.7.1232, i20 %218
+  %220 = load <16 x i32>, ptr %219, align 64
+  %221 = getelementptr i8, ptr %.sroa.492.3225, i20 %218
+  %222 = load <32 x i16>, ptr %221, align 64
+  %223 = tail call <32 x i64> @llvm.aie2p.I512.I512.ACC2048.mac.conf(<16 x i32> %220, <32 x i16> %222, <32 x i64> %212, i32 776)
   ...                                             ; three more loads and calls of mac.conf
-  %321 = add nuw nsw i32 %296, 1
-  %exitcond249.not = icmp eq i32 %321, 8
-  br i1 %exitcond249.not, label %.preheader.preheader, label %291
+  %239 = add nuw nsw i32 %216, 1
+  %exitcond.not = icmp eq i32 %239, 8
+  br i1 %exitcond.not, label %240, label %211
 ```
 
 Each `vector.contract` has become one call of the `mac.conf` intrinsic of the
@@ -307,17 +313,16 @@ run(llc)
 The multiply loop:
 
 ```text
-.LBB0_11:
-	nopa	;		nopb	;		movs	dj0, r9;		nopxm	;		nopv
-	nopa	;		vldb	 x1, [p2, dj0];		nops	;		nopx	;		mov	dj0, r8;		nopv
-	nopa	;		vldb	 x10, [p1, dj0];		nops	;		add	 r12, r9, r18;		vmov	x2, x10;		vmac	dm1, dm1, x2, x3,r21
-	nopa	;		nopb	;		nopx	;		mov	dj0, r12;		vmac	dm4, dm4, x2, x8,r21
-	vldb	 x4, [p2, dj0];		add	 r11, r9, r17;		vmov	x3, x4
-	mov	dj1, r11
-	vlda	 x6, [p2, dj1];		add	 r11, r9, r19;		vmov	x7, x6
-	add	 r8, r8, r17;		mov	dj1, r11;		vmac	dm2, dm2, x10, x1,r21
-.L_LEnd1:
-	nopa	;		vldb	 x11, [p2, dj1];		nops	;		add	 r9, r9, r20;		vmov	x8, x11;		vmac	dm3, dm3, x2, x7,r21
+.LBB0_9:
+	nopa	;		nopb	;		movs	dj0, r28;		nopx	;		vmov	x3, x1;		nopv
+	nopa	;		vldb	 x1, [p4, dj0];		nops	;		add	 r30, r28, r17;		vmov	x2, x10;		vmac	dm1, dm1, x2, x3,r16
+	vlda	 x10, [p3, dj0];		nopb	;		nops	;		nopx	;		mov	dj1, r30;		vmac	dm4, dm4, x2, x4,r16
+	nopa	;		vldb	 x8, [p4, dj1];		nops	;		add	 r31, r28, r3;		vmov	x7, x8;		nopv
+	nopa	;		nopb	;		add	 r8, r28, r5;		mov	dj0, r31;		nops
+	vldb	 x6, [p4, dj0];		mov	dj0, r8
+	vldb	 x11, [p4, dj0];		add	 r29, r28, r18;		vmov	x4, x11;		vmac	dm2, dm2, x10, x3,r16
+.L_LEnd0:
+	nopa	;		nopb	;		nops	;		or	 r28, r29, r29;		vmov	x3, x6;		vmac	dm3, dm3, x2, x7,r16
 ```
 
 How to read it:
@@ -325,12 +330,12 @@ How to read it:
 - A line is one instruction word. It holds several operations that the core
   runs together, each in a slot of its own, separated by `;`. `nopa`, `nopb`
   and their like are empty slots.
-- `vmac dm1, dm1, x2, x3, r21` is the multiply-accumulate: the blocks in the
+- `vmac dm1, dm1, x2, x3, r16` is the multiply-accumulate: the blocks in the
   registers `x2` and `x3` are multiplied and added to the sums in `dm1`. The
   four `vmac`s of an iteration are the four `mac.conf` calls above.
 - `vlda` and `vldb` load the next blocks while the products run.
-- `.L_LEnd1` marks the end of a hardware loop: the core repeats the lines
-  from `.LBB0_11` to the one after `.L_LEnd1` without a branch instruction.
+- `.L_LEnd0` marks the end of a hardware loop: the core repeats the lines
+  from `.LBB0_9` to the one after `.L_LEnd0` without a branch instruction.
 
 That is the whole path: the `muladd` of the Julia function is the four
 `vmac`s of this loop.

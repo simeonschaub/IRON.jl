@@ -11,6 +11,9 @@
 # not changed for it. `tile_layouts` gives the plan of a core the conversions
 # that the code needs, each in place before an operation, and `check_layouts`
 # checks that every use of a tile sees the layout it needs with them.
+#
+# Where every use allows it, the tiles of such products are in strips of 8 rows
+# instead, and then nothing is converted on a core at all (`strip_streams`).
 
 # The layouts, and what a tile of zeros is in: either.
 const IN_COLUMNS = :columns
@@ -359,4 +362,188 @@ function emit_tile_conversions!(kc::KernelContext, block::IR.Block, op::RegionIR
         emit_helper!(kc, block, to === IN_BLOCKS ? in_blocks! : in_columns!, RegionIR.type(kc.ir, tile) => lookup!(kc, block, tile), work...)
     end
     return nothing
+end
+
+# --- tiles in strips ----------------------------------------------------------------------
+
+# Whether the `Int` value `v` of a core is one more than a multiple of 8, as
+# the first row of a strip is.
+starts_strip(ir::RegionIR.IR, v) = strip_residue(ir, v) == 1
+
+# What the `Int` value `v` is modulo 8, or `nothing` if that is not known: a
+# constant, sums and products, and the counter of a loop over whole strips.
+function strip_residue(ir::RegionIR.IR, v)
+    c = constant_operand(ir, v)
+    c isa Integer && return mod(c, 8)
+    v isa RegionIR.Value || return nothing
+    d = RegionIR.def(ir, v)
+    if !(d isa RegionIR.ResultOf)
+        loop = defined_by(ir, v)
+        (loop !== nothing && RegionIR.kind(ir, loop) == k"scf.for" && v == RegionIR.arguments(ir, RegionIR.region(ir, loop, :body))[1]) || return nothing
+        step = constant_operand(ir, RegionIR.operand(ir, loop, :step))
+        return step isa Integer && step % 8 == 0 ? strip_residue(ir, RegionIR.operand(ir, loop, :lower)) : nothing
+    end
+    k = RegionIR.kind(ir, d.op)
+    (k == k"julia.value" || k == k"julia.pi") && return strip_residue(ir, RegionIR.operand(ir, d.op, :value))
+    f = called(ir, d.op)
+    (f === Core.Intrinsics.add_int || f === Core.Intrinsics.sub_int || f === Core.Intrinsics.mul_int) || return nothing
+    a, b = (strip_residue(ir, o) for o in RegionIR.operands(ir, d.op, :args))
+    f === Core.Intrinsics.mul_int && (a == 0 || b == 0) && return 0
+    (a === nothing || b === nothing) && return nothing
+    return mod(f === Core.Intrinsics.add_int ? a + b : f === Core.Intrinsics.sub_int ? a - b : a * b, 8)
+end
+
+# Whether the call `op` loads or stores 16 rows of a column of the matrix `T`
+# as a vector, of which a tile in strips has 8 in each of two strips: of
+# elements of 32 bits, so that each half is a vector of its own.
+function strip_access(ir::RegionIR.IR, op::RegionIR.Op, @nospecialize(T))
+    f = called(ir, op)
+    args = collect(Any, RegionIR.operands(ir, op, :args))
+    f === vload || f === vstore! || f === vmove! || return false
+    V = f === vload ? RegionIR.type(ir, RegionIR.result(ir, op)) : RegionIR.type(ir, args[1])
+    return V === Vec{16, eltype(T)} && sizeof(eltype(T)) == 4 && length(args) == 4 && starts_strip(ir, args[3])
+end
+
+"""
+    strip_uses(ir, class, skipped, streams, access_of, loads) -> Set{RegionIR.Op} or nothing
+
+The operations of the code of a core that use tiles in strips of 8 rows, for
+`streams` with objects in strips; `nothing` if the code does not take them so.
+The tiles in strips are the factors and the sums of every product of `Int8`,
+and what shares memory with them or is copied from or to them. Each is in
+strips from where it is made until its last use, so every use has to be one
+that takes strips: such a product, a load or a store on a stream in strips, a
+vector of 16 rows of a column of `Int32` or `Float32` from the start of a strip
+on, zeros, or a copy. A tile of anything else on a stream in strips is one of
+32-bit elements that a core copies out of its object.
+
+It is one choice for all of a kernel, and nothing is converted: a tile that is
+also used in another way leaves the kernel as it is without strips.
+"""
+function strip_uses(ir::RegionIR.IR, class, skipped, streams::CoreStreams, access_of, loads)
+    ops = RegionIR.Op[]
+    function refused(op)
+        @debug "a use that a tile in strips does not allow" line = kernel_line(ir, op) operation = RegionIR.kind(ir, op) called = called(ir, op)
+        return nothing
+    end
+    RegionIR.walk(op -> op in skipped || push!(ops, op), ir)
+    found = Set{Any}(class(o) for op in ops if RegionIR.kind(ir, op) == k"nputile.mac" && blocked_product(ir, op) for o in RegionIR.operands(ir, op))
+    # What the elements of a tile are copied to is in the same order.
+    copying(k) = k == k"nputile.copy" || k == k"nputile.move" || k == k"nputile.carry"
+    copied = [Any[class(v) for v in (RegionIR.results(ir, op)..., (o for (_, o) in tile_operands(ir, op))...)] for op in ops if copying(RegionIR.kind(ir, op))]
+    while true
+        before = length(found)
+        foreach(classes -> any(in(found), classes) && union!(found, classes), copied)
+        length(found) == before && break
+    end
+    shapes = Dict{Any, Type}()
+    # Every name of a tile in strips is of the whole of it, as one matrix.
+    function whole(v)
+        T = RegionIR.type(ir, v)
+        return ndims(T) == 2 && all(n -> n % 8 == 0, size(T)) && get!(shapes, class(v), T) === T
+    end
+    uses = Set{RegionIR.Op}()
+    for op in ops
+        k = RegionIR.kind(ir, op)
+        tiles = RegionIR.Value[o for (_, o) in tile_operands(ir, op)]
+        append!(tiles, (v for v in RegionIR.results(ir, op) if is_tile_type(RegionIR.type(ir, v))))
+        for region in RegionIR.regions(ir, op)
+            append!(tiles, (v for v in RegionIR.arguments(ir, region) if is_tile_type(RegionIR.type(ir, v))))
+        end
+        strips = filter(v -> class(v) in found, tiles)
+        if k == k"nputile.load" || k == k"nputile.store"
+            slot = access_slot(access_of[op])
+            object = streams.strips[slot]
+            if isempty(strips)
+                object == NO_STRIPS && continue
+                # Copied out of the object, a word at a time.
+                (k == k"nputile.load" && loads[op].hold > 0 && loads[op].chunks == 1 && sizeof(access_of[op].eltype) == 4) || return refused(op)
+                continue
+            end
+            T = RegionIR.type(ir, only(strips))
+            (size(T) == object && eltype(T) === streams.eltypes[slot] && length(T) == streams.chunks[slot]) || return refused(op)
+        end
+        isempty(strips) && continue
+        all(whole, strips) || return refused(op)
+        push!(uses, op)
+        f = called(ir, op)
+        takes = k in (k"nputile.load", k"nputile.store", k"nputile.tile", k"julia.pi", k"julia.value") || copying(k) ||
+            RegionIR.isterminator(k) || !isempty(RegionIR.regions(ir, op)) || (k == k"nputile.mac" && blocked_product(ir, op)) ||
+            f === clear_rows! || (f === tile_view && constant_operand(ir, collect(Any, RegionIR.operands(ir, op, :args))[3]) == 0) ||
+            (f !== nothing && length(strips) == 1 && strip_access(ir, op, RegionIR.type(ir, only(strips))))
+        takes || return refused(op)
+    end
+    return uses
+end
+
+"""
+    strip_streams(kernels, streams) -> CoreStreams or nothing
+
+`streams` with the objects in strips that the products of `Int8` of `kernels`
+would take so: on a stream of operands the matrices of `Int8`, all of one size,
+and on that of results the matrices that are stored, each a whole object.
+`nothing` if there are none, or if a DMA cannot put them in that order. Whether
+the code of the kernels takes them is up to `strip_uses`.
+"""
+function strip_streams(kernels::Vector{TileKernel}, streams::CoreStreams; results::Bool)
+    any(kernel -> has_blocked_product(kernel.ir), kernels) || return nothing
+    strips = map((OWN_STREAM, SHARED_STREAM, OUT_STREAM)) do slot
+        slot == OUT_STREAM && !results && return NO_STRIPS
+        shapes = unique!(
+            [
+                Tuple(a.shape) for kernel in kernels for a in kernel.accesses
+                    if access_slot(a) == slot && (slot == OUT_STREAM || a.eltype === Int8)
+            ]
+        )
+        length(shapes) == 1 && length(only(shapes)) == 2 && prod(only(shapes)) == streams.chunks[slot] || return NO_STRIPS
+        shape = only(shapes)
+        all(n -> n % 8 == 0, shape) || return NO_STRIPS
+        what = "a stream of tiles in strips"
+        takes = try
+            hardware_dims(access_pattern(strip_view(shape, slot), (prod(shape),)), streams.eltypes[slot], slot == OUT_STREAM ? CORE_DMA : MEMTILE_DMA; what)
+            true
+        catch e
+            e isa ErrorException || rethrow()
+            false
+        end
+        return takes ? shape : NO_STRIPS
+    end
+    return all(==(NO_STRIPS), strips) ? nothing : CoreStreams(streams.eltypes, streams.chunks, strips)
+end
+
+function has_blocked_product(ir::RegionIR.IR)
+    found = false
+    RegionIR.walk(op -> RegionIR.kind(ir, op) == k"nputile.mac" && blocked_product(ir, op) && (found = true), ir)
+    return found
+end
+
+# How a DMA reads an object that is a matrix of `shape`: from columns into
+# strips for the operands of a core, and back for its results.
+function strip_view((rows, columns)::Tuple{Int, Int}, slot::Int)
+    slot == OUT_STREAM && return x -> PermutedDimsArray(reshape(x, 8, columns, rows ÷ 8), (1, 3, 2))
+    return x -> PermutedDimsArray(reshape(x, 8, rows ÷ 8, columns), (1, 3, 2))
+end
+
+# Emit the vector load or store `op` of a tile in strips, or its rows of zeros;
+# false if `op` is any other call, or its tile is in columns.
+function emit_strip_access!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
+    em = emitted_plan(kc)
+    em === nothing && return false
+    ir, f = kc.ir, called(kc.ir, op)
+    strips = op in em.plan.strips
+    (f === clear_rows! || (strips && (f === vload || f === vstore! || f === vmove!))) || return false
+    args = collect(Any, RegionIR.operands(ir, op, :args))
+    function given(o)
+        c = constant_operand(ir, o)
+        return c === nothing ? RegionIR.type(ir, o) => lookup!(kc, block, o) : c
+    end
+    if f === clear_rows!
+        emit_helper!(kc, block, strips ? clear_strip_rows! : clear_column_rows!, map(given, args)...)
+    elseif f === vload
+        v = RegionIR.result(ir, op)
+        kc.values[v] = emit_helper!(kc, block, strip_load, RegionIR.type(ir, v), map(given, args[2:end])...)
+    else
+        emit_helper!(kc, block, strip_store!, map(given, args)...)
+    end
+    return true
 end

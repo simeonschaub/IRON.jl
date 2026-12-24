@@ -124,6 +124,33 @@ module TileKernels
         return acc .+ nt.extract(acc, (1, 1), (tm, tn))
     end
 
+    # A function to `Int8` of the sums of a product.
+    function int8_narrowed!(y, W, x, tiles)
+        tm, tn, K = tiles
+        j = nt.bid(1)
+        acc = muladd(nt.load(W, (1, 1), (tm, K)), nt.load(x, (1, j), (K, tn)), zeros(Int32, tm, tn))
+        nt.store(y, (1, j), Int8.(max.(acc, Int32(0))))
+        return nothing
+    end
+
+    # Vectors of a tile from rows that are the first of a strip of 8, but for
+    # the last one.
+    function rows_loaded!(y, x)
+        t, out = nt.load(x, (1, 1), (64, 16)), zeros(Int32, 64, 16)
+        for j in 1:16
+            IRON.vstore!(IRON.vload(IRON.Vec{16, Int32}, t, 17, j), out, 1, j)
+            for i in 1:16:64
+                IRON.vstore!(IRON.vload(IRON.Vec{16, Int32}, t, i, j), out, i, j)
+            end
+            for i in 1:4
+                IRON.vstore!(IRON.vload(IRON.Vec{16, Int32}, t, 16 * (i - 1) + 1, j), out, 16 * (i - 1) + 1, j)
+                IRON.vstore!(IRON.vload(IRON.Vec{16, Int32}, t, 12 * (i - 1) + 1, j), out, 1, j)
+            end
+        end
+        nt.store(y, (1, 1), out)
+        return nothing
+    end
+
     # A part of a tile that is not contiguous, stored.
     function part_stored!(y, x, tiles)
         tm, tn, K = tiles
@@ -1083,6 +1110,47 @@ end
         class(v) = IRON.class_of!(classes, v)
         @test_throws IRON.KernelError IRON.check_layouts(ir(p), class, p.skipped, p.aliases, Dict{IRON.RegionIR.Op, Vector{Pair{IRON.RegionIR.Value, Symbol}}}())
         @test IRON.check_layouts(ir(p), class, p.skipped, p.aliases, p.conversions) === nothing
+
+        # The design of a kernel whose every use allows it has its tiles in
+        # strips of 8 rows instead, and nothing is converted on a core.
+        kernel(how) = IRON.tile_kernel(TileKernels.int8_uses!, Tuple{I32, I32, I8, I8, nt.TileArray{Int32, 1}, typeof(nt.Constant(how)), C})
+        whole = ((64, 16), (32, 64), (32, 16))
+        for how in (:plain, :loop, :broadcast, :branch, :read_in_loop)
+            design = IRON.kernels_design([kernel(how)])
+            p = only(design.plans)
+            @test design.streams.strips == whole && !isempty(p.strips) && isempty(p.conversions) && isempty(p.work)
+            @test all(op -> op in p.strips, (op for op in keys(p.loads) if length(IRON.RegionIR.type(ir(p), IRON.RegionIR.result(ir(p), op))) > 32))
+        end
+        # One that uses the sums otherwise, or stores them and a new tile
+        # computed from them, is as it is without strips, and so are the
+        # kernels of one design where one of them does.
+        none = (IRON.NO_STRIPS, IRON.NO_STRIPS, IRON.NO_STRIPS)
+        for how in (:indexed, :copied, :reshaped, :part, :stored_and_biased)
+            design = IRON.kernels_design([kernel(how)])
+            @test design.streams.strips == none && !isempty(only(design.plans).conversions)
+        end
+        @test IRON.kernels_design([kernel(:plain), kernel(:loop)]).streams.strips == whole
+        @test IRON.kernels_design([kernel(:plain), kernel(:indexed)]).streams.strips == none
+        # A stream of results that a function makes of the sums is in columns.
+        narrowed = IRON.tile_kernel(TileKernels.int8_narrowed!, Tuple{I8, I8, I8, C})
+        @test IRON.kernels_design([narrowed]).streams.strips == ((64, 16), (32, 64), IRON.NO_STRIPS)
+        # The words of an object in columns, and where they are in strips.
+        for (rows, columns) in ((64, 16), (112, 64), (8, 8), (128, 64))
+            n = rows * columns ÷ 4
+            strips = map(w -> IRON.strip_word(rows, columns, w), 1:n)
+            @test isperm(strips) && map(w -> IRON.column_word(rows, columns, w), strips) == 1:n
+            order = vec(collect(IRON.strip_view((rows, columns), IRON.OWN_STREAM)(collect(1:(rows * columns)))))
+            @test [cld(order[4 * w], 4) for w in 1:n] == map(w -> IRON.column_word(rows, columns, w), 1:n)
+            @test vec(collect(IRON.strip_view((rows, columns), IRON.OUT_STREAM)(order))) == 1:(rows * columns)
+        end
+        # Rows that a strip starts at, as constants, sums and products of them
+        # and the counter of a loop.
+        starts = Bool[]
+        code = IRON.tile_kernel(TileKernels.rows_loaded!, Tuple{I32, I32})
+        IRON.RegionIR.walk(code.ir) do op
+            IRON.called(code.ir, op) === IRON.vload && push!(starts, IRON.starts_strip(code.ir, collect(Any, IRON.RegionIR.operands(code.ir, op, :args))[3]))
+        end
+        @test starts == [true, true, true, false]
     end
 
     @testset "numbers of a broadcast, and what has no dot" begin

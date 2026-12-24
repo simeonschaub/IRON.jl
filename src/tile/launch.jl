@@ -158,6 +158,25 @@ function design_streams(kernels::Vector{TileKernel})
 end
 
 """
+    core_plans(kernels; compact = false) -> Vector{CorePlan}
+
+The plans of the cores of a design that runs `kernels`, with their streams (see
+[`design_streams`](@ref)). The tiles of products of `Int8` are in strips of 8
+rows where the code of all kernels takes them so (see `strip_uses`), with the
+results in strips too, or put in columns by the function of a stage.
+"""
+function core_plans(kernels::Vector{TileKernel}; compact::Bool = false)
+    streams = design_streams(kernels)
+    for results in (true, false)
+        strips = strip_streams(kernels, streams; results)
+        strips === nothing && continue
+        plans = Union{Nothing, CorePlan}[core_plan(kernel, strips; compact) for kernel in kernels]
+        any(isnothing, plans) || return CorePlan[plans...]
+    end
+    return CorePlan[core_plan(kernel, streams; compact) for kernel in kernels]
+end
+
+"""
     CompiledTileDesign
 
 A [`TileDesign`](@ref) that is compiled: `kinds` gives the kind of each of its
@@ -215,14 +234,13 @@ function built_tile_design(kernels::Vector{TileKernel}; rows::Bool = over_rows(k
     key = (map(kernel_identity, kernels)..., rows)
     # A build takes `aiecc` a while: only the tasks that ask for this design wait for it.
     return once!(TILE_DESIGNS, key) do
-        streams = design_streams(kernels)
-        design = TileDesign(CorePlan[core_plan(kernel, streams) for kernel in kernels]; rows)
+        design = TileDesign(core_plans(kernels); rows)
         compiled = try
             compiled_design(design)
         catch e
             # Products that are less code, and slower, where that is a choice.
             (e isa ProgramOverflow && any(compacts, kernels)) || rethrow()
-            design = TileDesign(CorePlan[core_plan(kernel, streams; compact = true) for kernel in kernels]; rows)
+            design = TileDesign(core_plans(kernels; compact = true); rows)
             compiled_design(design)
         end
         CompiledTileDesign(
