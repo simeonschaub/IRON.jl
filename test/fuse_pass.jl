@@ -3,6 +3,8 @@
 
 using IRON: Recorder, Kept, compile_fused
 
+include("npu_present.jl")
+
 pass_array(T, dims...) = NPUArray{T, length(dims)}(nothing, zeros(T, dims...))
 pass_relu(x) = max(x, zero(x))
 # A helper that is no fused function itself.
