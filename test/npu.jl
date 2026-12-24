@@ -1014,9 +1014,12 @@ if npu_present()
                     fill(1000.0f0, M, 16), fill(3.3f0, M, 16), zeros(Float32, M, 16),
                     1000 .+ 8 .* randn(Float32, M, 16), 1 .+ 1.0f-3 .* randn(Float32, M, 16), randn(Float32, M, 16),
                 ]
+                # Made outside of `@fuse`: under it, a call that returns an
+                # array of the NPU has to be a stage.
+                unit = identity(M)
                 for column in columns
                     X = BFloat16.(column)
-                    y = Array(quiet(() -> @fuse layernorm(identity(M) * NPUArray(X))))
+                    y = Array(quiet(() -> @fuse layernorm(unit * NPUArray(X))))
                     expected, root = exactly(Float64.(X))
                     bound = IRON.LAYERNORM_ERROR .* maximum(abs, Float64.(X); dims = 1) ./ root .+
                         IRON.INVERSE_SQRT_ERROR .* abs.(expected)
@@ -1026,7 +1029,8 @@ if npu_present()
 
             # `inverse_sqrt` over the range it is documented for.
             X = BFloat16.(10.0f0 .^ reshape(range(-30, 30; length = 64 * 16), 64, 16))
-            roots = Array(quiet(() -> @fuse IRON.inverse_sqrt.(identity(64) * NPUArray(X))))
+            unit64 = identity(64)
+            roots = Array(quiet(() -> @fuse IRON.inverse_sqrt.(unit64 * NPUArray(X))))
             expected = 1 ./ sqrt.(Float64.(X))
             @test eltype(roots) === Float32 && all(abs.(roots .- expected) .<= IRON.INVERSE_SQRT_ERROR .* expected)
             IRON.empty_plans!()
