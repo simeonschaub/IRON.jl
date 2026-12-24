@@ -48,20 +48,26 @@ of the expression, an argument of a broadcast after the one before it. Such a
 number is of the type `R` (see [`IRON.runtime_numbers`](@ref)) and an argument
 of a broadcast function that does not compile it in (`is_compiled`). A number
 that is a field of an operation, or of any other struct, is part of the kernel.
+An expression of a whole array (`Unevaluated`) that occurs again, in `seen`,
+has its numbers once.
 """
-function stage_numbers!(out::Vector{Float32}, @nospecialize(x), compiled::Bool, @nospecialize(R))
+function stage_numbers!(out::Vector{Float32}, @nospecialize(x), compiled::Bool, @nospecialize(R), seen::Vector{Any} = Any[])
     if x isa Number
         (!compiled && x isa R) && push!(out, Float32(x))
     elseif x isa Broadcast.Broadcasted
         for (i, a) in enumerate(x.args)
-            stage_numbers!(out, a, is_compiled(x.f, i), R)
+            stage_numbers!(out, a, is_compiled(x.f, i), R, seen)
         end
     elseif x isa Base.RefValue
-        stage_numbers!(out, x[], compiled, R)
+        stage_numbers!(out, x[], compiled, R, seen)
     elseif x isa NPUArray || x isa Array || x isa Type || x isa Function
+    elseif x isa Unevaluated
+        any(y -> y === x, seen) && return out
+        push!(seen, x)
+        stage_numbers!(out, x.broadcast, true, R, seen)
     elseif isstructtype(typeof(x)) && !ismutabletype(typeof(x))
         for i in 1:fieldcount(typeof(x))
-            stage_numbers!(out, getfield(x, i), true, R)
+            stage_numbers!(out, getfield(x, i), true, R, seen)
         end
     end
     return out

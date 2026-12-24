@@ -80,6 +80,9 @@ mutable struct Recorder
     const arrays::Vector{NPUArray}
     const floats::Vector{Float32}
     const buffers::Vector{UInt}
+    # The expressions of whole arrays (`Unevaluated`) of the stage that is
+    # being written: one that occurs again is written as its number.
+    const shared::Vector{Any}
     program::Any
     # The arrays that the fused functions of the task keep between calls, by
     # function, and those of the one that runs (see `src/fuse/program.jl`).
@@ -88,7 +91,7 @@ mutable struct Recorder
     # Which part of the function's stages this is: the host reads between parts.
     segment::Int
 end
-Recorder() = Recorder(0, false, Any[], Symbol[], Vector{Int}(undef, 256), 0, NPUArray[], Float32[], UInt[], nothing, IdDict{Any, Any}(), nothing, 0)
+Recorder() = Recorder(0, false, Any[], Symbol[], Vector{Int}(undef, 256), 0, NPUArray[], Float32[], UInt[], Any[], nothing, IdDict{Any, Any}(), nothing, 0)
 
 const RECORDER_KEY = :IRON_fuse_recorder
 # The number of tasks that run a function on this path. While it is 0, the
@@ -167,6 +170,17 @@ end
     record_tree!(r, x, is_compiled(f, i), R)
     return record_arguments!(r, f, i + 1, R, rest...)
 end
+# An expression of a whole array, such as the argument of a `softmax`, occurs
+# in what the function of columns makes of it as often as that uses it. It is
+# one value, computed once and with its numbers passed once: where it occurs
+# again, only which one it is is written, which is part of the key of the list.
+@inline function record_tree!(r::Recorder, x::Unevaluated, compiled::Bool, ::Type{R}) where {R}
+    k = findfirst(y -> y === x, r.shared)
+    k === nothing || return record_int!(r, k)
+    record_int!(r, 0)
+    push!(r.shared, x)
+    return record_tree!(r, x.broadcast, true, R)
+end
 # An operation, and any other struct: its fields.
 @inline function record_tree!(r::Recorder, x::T, compiled::Bool, ::Type{R}) where {T, R}
     (isstructtype(T) && !ismutabletype(T)) || error("IRON: a $T cannot be part of the expression of a stage")
@@ -180,6 +194,7 @@ end
     R = runtime_numbers(operation_of(x))
     push!(r.kinds, Tuple{typeof(dest), typeof(x), R})
     push!(r.lines, line)
+    empty!(r.shared)
     record_tree!(r, x, false, R)
     record_array!(r, dest)
     return dest
@@ -211,6 +226,8 @@ mutable struct Cursor
     int::Int
     array::Int
     float::Int
+    # The expressions of whole arrays of the stage that is being read.
+    const shared::Vector{Any}
 end
 next_int!(c::Cursor) = c.r.ints[c.int += 1]
 next_float!(c::Cursor) = c.r.floats[c.float += 1]
@@ -237,6 +254,15 @@ function rebuilt(::Type{Broadcast.Broadcasted{Style, Axes, F, Args}}, c::Cursor,
     args = Tuple(Any[rebuilt(A, c, is_compiled(f, i), R) for (i, A) in enumerate(Args.parameters)])
     bc = Broadcast.Broadcasted{Style}(f, args)
     return Axes === Nothing ? bc : Broadcast.instantiate(bc)
+end
+# The same object where the expression occurred again: the planner of products
+# knows an expression that it has seen by the object.
+function rebuilt(::Type{U}, c::Cursor, compiled::Bool, @nospecialize(R)) where {B, U <: Unevaluated{<:Any, <:Any, B}}
+    k = next_int!(c)
+    k == 0 || return c.shared[k]::U
+    # Numbered as they were written: before what they are made of.
+    i = length(push!(c.shared, nothing))
+    return c.shared[i] = U(rebuilt(B, c, true, R))
 end
 function rebuilt(::Type{T}, c::Cursor, compiled::Bool, @nospecialize(R)) where {T}
     Base.issingletontype(T) && return T.instance
@@ -433,9 +459,10 @@ end
 
 # The stages of `r` as their objects: `(dest, expression)` each.
 function recorded_stages(r::Recorder)
-    c = Cursor(r, 0, 0, 0)
+    c = Cursor(r, 0, 0, 0, Any[])
     return map(r.kinds) do kind
         D, X, R = kind.parameters
+        empty!(c.shared)
         x = rebuilt(X, c, false, R)
         (next_array!(c, D), x)
     end
