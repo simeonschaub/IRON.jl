@@ -34,6 +34,12 @@ function queued(f)
     end
 end
 launch_ranges(statements) = [launch.statements for launch in last(IRON.schedule(statements))]
+# What the designs of products do where tile kernels do something else,
+# whatever the session's switch says.
+on_old_designs(f) = Base.ScopedValues.with(f, IRON.ON_TILES => false)
+# Whether tile kernels run every launch of `statements`.
+on_tiles_only(statements) =
+    Base.ScopedValues.with(() -> all(launch -> launch.tiles !== nothing, last(IRON.schedule(statements))), IRON.ON_TILES => true)
 
 # The conversion of a product to `BFloat16`, as a destination of `BFloat16`
 # records it.
@@ -1457,7 +1463,10 @@ end
     ops = [statement(nothing, first, square, square, NPUArray[]), statement(nothing, second, W, x, NPUArray[])]
     # What a launch of `statements` checks and marks before it runs.
     define_results!(statements) = IRON.define_results!(launch_stages(statements), Base.first(IRON.run_slots(statements)))
-    @test_throws "both operands" IRON.run_statements!(ops)
+    # The designs of products refuse a square product of 33 rows, for which
+    # tile kernels have a kernel.
+    on_old_designs(() -> @test_throws "both operands" IRON.run_statements!(ops))
+    @test on_tiles_only(ops)
     for c in (first, second)
         @test occursin("did not complete", c.undefined)
         @test_throws "no defined contents" Array(c)
@@ -1799,16 +1808,18 @@ end
     # given `h` or a `reshape` of it.
     try
         empty!(IRON.SCHEDULES)
-        @test launch_ranges(run(h)) == [1:1, 2:2]
-        @test launch_ranges(run(reshape(h, :, 256))) == [1:1, 2:2]
-        @test launch_ranges(resized()) == [1:1, 2:2]
-        stages = launch_stages(resized())
-        @test stages[2].arrays == (4, 5, 6) && stages[2].buffers == (4, 3, 6)
-        @test IRON.launch_layout(stages) === nothing && IRON.generic_layout(stages) === nothing
-        # Matrices of whole tiles are read where they are, and the two share a
-        # launch: the cores read the buffer after they have written it.
-        @test launch_ranges(whole(g)) == [1:2]
-        @test launch_ranges(whole(reshape(g, 64, 256))) == [1:2]
+        on_old_designs() do
+            @test launch_ranges(run(h)) == [1:1, 2:2]
+            @test launch_ranges(run(reshape(h, :, 256))) == [1:1, 2:2]
+            @test launch_ranges(resized()) == [1:1, 2:2]
+            stages = launch_stages(resized())
+            @test stages[2].arrays == (4, 5, 6) && stages[2].buffers == (4, 3, 6)
+            @test IRON.launch_layout(stages) === nothing && IRON.generic_layout(stages) === nothing
+            # Matrices of whole tiles are read where they are, and the two share a
+            # launch: the cores read the buffer after they have written it.
+            @test launch_ranges(whole(g)) == [1:2]
+            @test launch_ranges(whole(reshape(g, 64, 256))) == [1:2]
+        end
         # A launch of tile kernels has one stand-in for an array, which its
         # stages read and write one after the other: only a `reshape` of `h` to
         # another size, whose tiles are others, is read in a launch of its own.
@@ -1905,15 +1916,19 @@ end
     end
     @test flushed == 0 && occursin("threw an error first", c.undefined)
     # A run that cannot be laid out stores nothing, and what it was to store
-    # says why: no launch of it failed.
+    # says why: no launch of it failed. The designs of products cannot lay out
+    # the square of a matrix of 50 rows, which tile kernels compute.
     e, f = host_array(Float32, 64, 64), host_array(Float32, 50, 50)
     Q = host_array(BFloat16, 50, 50)
-    @test_throws "needs padding" IRON.fusing() do
-        mul!(e, W, x)
-        mul!(f, Q, Q)
+    on_old_designs() do
+        @test_throws "needs padding" IRON.fusing() do
+            mul!(e, W, x)
+            mul!(f, Q, Q)
+        end
+        @test occursin("the run of statements it is in failed with: IRON: ", e.undefined)
+        @test occursin("needs padding", e.undefined) && !occursin("one before it", e.undefined)
     end
-    @test occursin("the run of statements it is in failed with: IRON: ", e.undefined)
-    @test occursin("needs padding", e.undefined) && !occursin("one before it", e.undefined)
+    @test on_tiles_only(queued(() -> (mul!(e, W, x); mul!(f, Q, Q))))
 end
 
 @testset "statements queued by several tasks" begin
@@ -2161,7 +2176,9 @@ end
     more = IRON.SharedDesign(() -> (first!(); doubled!()), design; compiling = unbuilt)
     @test more.kinds[1:4] == design.kinds && length(more.kinds) == 5 && more.id == design.id + 1 && more.rows == 128
     @test length(design.kinds) == 4
-    @test_throws "recorded no product" IRON.SharedDesign(() -> nothing; compiling = unbuilt)
+    @test_throws (IRON.ON_TILES[] ? "recorded no launch that tile kernels run" : "recorded no product") IRON.SharedDesign(
+        () -> nothing; compiling = unbuilt,
+    )
     # Without a function of tall columns the tiles have 64 rows.
     small = IRON.SharedDesign(doubled!; compiling = unbuilt)
     @test small.rows == 64 && first(IRON.shared_layout(stages(doubled!), small)).m == 64
