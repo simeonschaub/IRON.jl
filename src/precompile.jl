@@ -16,6 +16,7 @@ workload_bias(x::Vec{N, Float32}, b::Vec{N, BFloat16}) where {N} = x + Vec{N, Fl
 function precompile_workload()
     # The module is not initialized while it is precompiled.
     register_npu_dialect!()
+    register_fused_kind!()
     register_nputile_dialect!()
     array(T, dims...) = NPUArray{T, length(dims)}(nothing, Array{T}(undef, dims...))
     lazy(f, args...) = Broadcast.broadcasted(f, args...)

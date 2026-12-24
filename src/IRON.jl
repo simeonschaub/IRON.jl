@@ -164,6 +164,7 @@ function __init__()
     # Kinds are registered in the running session: RegionIR does not keep what a
     # package registers while it is precompiled.
     register_npu_dialect!()
+    register_fused_kind!()
     register_nputile_dialect!()
     atexit(finish_at_exit)
     return nothing

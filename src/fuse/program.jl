@@ -186,8 +186,8 @@ kept, and `O`, which is `T` with that array as its first leaf in place of `I`.
 struct Split{T, I, O} end
 
 @inline function split_value!(
-        r::Recorder, ::Split{T, I, O}, dest, slot::Int, between::Int, ::Type{E}, ::Val{N}, ::Type{E1}, ::Val{N1}, leaves::Vararg{Any, L},
-    ) where {T, I, O, E, N, E1, N1, L}
+        r::Recorder, ::Split{T, I, O}, dest, slot::Int, between::Int, ::Type{E}, ::Val{N}, leaves::Vararg{Any, L},
+    ) where {T, I, O, E, N, L}
     x = instantiated(Site{T}()(leaves...))
     if takes_expression(operation_of(x), x)
         dims = result_size(x)::Dims{N}
@@ -195,7 +195,9 @@ struct Split{T, I, O} end
         record_stage!(r, into, x)
         return into::NPUArray{E, N}
     end
-    inner = site_value!(r, Site{I}(), between, E1, Val(N1), leaves...)
+    operation = Site{I}()(leaves...)
+    inner = kept!(r.kept::Kept, between, eltype(operation), size(operation))
+    record_stage!(r, inner, operation)
     dest === nothing && return site_value!(r, Site{O}(), slot, E, Val(N), inner, leaves...)
     return site_store!(r, Site{O}(), dest, inner, leaves...)::NPUArray{E, N}
 end
@@ -233,44 +235,16 @@ struct ProgramError <: Exception
 end
 Base.showerror(io::IO, e::ProgramError) = print(io, "IRON: ", e.msg)
 
-# A stage while the pass works on it: the call, the expression with values of
-# the IR as its leaves, and whether it is a store into an array that exists.
-mutable struct SiteDraft
-    op::RegionIR.Op
-    tree::Any
-    store::Bool
-    line::String
-end
-
-# Nodes of a draft: `(:bc, F, children)`, `(:lz, F, children)`, `(:op, T, children)`,
-# `(:ref, child)`, `(:lit, value)`, `(:leaf, operand)`.
-# `(:inner, tree, draft)` is the expression of a stage with an operation that
-# was put into the expression around it.
+# The expression of a stage while a pass works on it, with operands of the IR
+# as its leaves: `(:bc, F, children)`, `(:lz, F, children)`,
+# `(:op, T, children)`, `(:ref, child)`, `(:lit, value)`, `(:leaf, operand)`.
 operations(tree) = tree[1] in (:lz, :op) ? 1 : tree[1] === :bc ? sum(operations, tree[3]; init = 0) :
-    tree[1] in (:ref, :inner) ? operations(tree[2]) : 0
-
-# The first `:inner` of `tree`, or `nothing`.
-function inner_of(tree)
-    tree[1] === :inner && return tree
-    tree[1] === :ref && return inner_of(tree[2])
-    tree[1] === :bc || return nothing
-    for c in tree[3]
-        found = inner_of(c)
-        found === nothing || return found
-    end
-    return nothing
-end
-# `tree` with `inner` replaced by `leaf`.
-function without_inner(tree, inner, leaf)
-    tree === inner && return leaf
-    tree[1] === :ref && return (:ref, without_inner(tree[2], inner, leaf))
-    tree[1] === :bc && return (:bc, tree[2], Any[without_inner(c, inner, leaf) for c in tree[3]])
-    return tree
-end
+    tree[1] === :ref ? operations(tree[2]) : 0
 
 is_literal(@nospecialize(c)) = c isa Type || c isa Symbol || (isbits(c) && !(c isa Ptr))
 
-function draft_tree(ir::RegionIR.IR, o, drafts::Dict{RegionIR.Value, SiteDraft}, elementwise::Bool, problems::Vector{String}, line::String)
+# The expression that the operand `o` of a mark is.
+function expression_tree(ir::RegionIR.IR, o, problems::Vector{String}, line::String)
     if !(o isa RegionIR.Value)
         c = constant_operand(ir, o)
         return is_literal(c) ? (:lit, c) : (:leaf, o)
@@ -279,7 +253,7 @@ function draft_tree(ir::RegionIR.IR, o, drafts::Dict{RegionIR.Value, SiteDraft},
     op = RegionIR.defining_op(ir, o)
     if op !== nothing && RegionIR.kind(ir, op) == k"julia.new"
         fields = collect(Any, RegionIR.operands(ir, op))[2:end]
-        children(os, into) = Any[draft_tree(ir, c, drafts, into, problems, line) for c in os]
+        children(os) = Any[expression_tree(ir, c, problems, line) for c in os]
         if T <: Broadcast.Broadcasted || T <: Lazy
             f = constant_operand(ir, fields[T <: Lazy ? 1 : 2])
             F = Core.Typeof(f)
@@ -288,20 +262,23 @@ function draft_tree(ir::RegionIR.IR, o, drafts::Dict{RegionIR.Value, SiteDraft},
             )
             args = tuple_elements(ir, fields[T <: Lazy ? 2 : 3])
             args === nothing && (push!(problems, "the arguments of the expression at $line are not known"); args = Any[])
-            return (T <: Lazy ? :lz : :bc, F, children(args, !(T <: Lazy)))
+            return (T <: Lazy ? :lz : :bc, F, children(args))
         elseif T <: Operation
-            return (:op, T, children(fields, false))
+            return (:op, T, children(fields))
         elseif T <: Base.RefValue
-            return (:ref, draft_tree(ir, fields[1], drafts, elementwise, problems, line))
+            return (:ref, expression_tree(ir, fields[1], problems, line))
         end
     end
-    # An array that a stage before computes and nothing else uses is that
-    # stage's expression, if a function of its elements is what is asked.
-    draft = get(drafts, o, nothing)
-    if draft !== nothing && elementwise && RegionIR.nuses(ir, o) == 1
-        return (:fused, draft, o)
-    end
     return (:leaf, o)
+end
+
+# The tree of the expression `T` of a stage whose leaves are `leaves`.
+function tree_of(@nospecialize(T), leaves::Vector{Any})
+    T <: Leaf && return (:leaf, leaves[T.parameters[1]])
+    T <: Lit && return (:lit, T.parameters[1])
+    T <: Rf && return (:ref, tree_of(T.parameters[1], leaves))
+    F, A = T.parameters
+    return (T <: Bc ? :bc : T <: Lz ? :lz : :op, F, Any[tree_of(C, leaves) for C in A.parameters])
 end
 
 # The elements of the tuple that the operand `o` is.
@@ -320,7 +297,6 @@ function tree_type!(leaves::Vector{Any}, tree)
     kind = tree[1]
     kind === :lit && return Lit{tree[2]}
     kind === :ref && return Rf{tree_type!(leaves, tree[2])}
-    kind === :inner && return tree_type!(leaves, tree[2])
     if kind === :leaf
         return Leaf{place!(leaves, tree[2])}
     end
@@ -341,15 +317,13 @@ function runs_once_before(ir::RegionIR.IR, from::RegionIR.Region, to::RegionIR.R
 end
 
 # Whether everything that uses the array `v` is a stage or reads its size: it
-# does not leave the function.
-function stays_inside(ir::RegionIR.IR, v::RegionIR.Value, sites::Set{RegionIR.Op})
+# does not leave the function. A stage that stores into it gives it on.
+function stays_inside(ir::RegionIR.IR, v::RegionIR.Value)
     for user in RegionIR.users(ir, v)
-        user in sites && continue
-        k = RegionIR.kind(ir, user)
-        if k == k"julia.new" || called(ir, user) === Core.tuple
-            stays_inside(ir, RegionIR.result(ir, user), sites) || return false
-        elseif is_size_read(ir, user)
-        else
+        if is_stage(ir, user)
+            into = RegionIR.attributes(ir, user).into && first(RegionIR.operands(ir, user)) == v
+            (into && !stays_inside(ir, RegionIR.result(ir, user))) && return false
+        elseif !is_size_read(ir, user)
             return false
         end
     end
@@ -420,6 +394,7 @@ function program_problems!(problems::Vector{String}, ir::RegionIR.IR, region::Re
                     problems, "the call of `$f` at $line is neither a stage nor arithmetic on sizes, integers and numbers"
                 )
             end
+        elseif is_stage(ir, op)
         elseif RegionIR.kind(ir, op) == k"julia.foreigncall"
             push!(problems, "the code at $line calls C: a fused function computes with sizes, integers and numbers only")
         end
@@ -452,7 +427,9 @@ fused_name(f) = replace(string(nameof(f)), r"^#(.+?)##\d+$" => s"\1")
 
 A fused function compiled for the types of its arguments: `call`, the opaque
 closure of the code that the pass made, the `slots` of arrays it keeps between
-calls, its stages as text, and the IR before and after the pass, as text.
+calls, its stages as text, and its IR as text: `before` the pass, with every
+computed array `marked` as a stage, `after` the stages were joined and the
+arrays that are kept were found, and `lowered` to the stores that a call runs.
 """
 struct FusedCode
     call::Any
@@ -461,7 +438,9 @@ struct FusedCode
     world::UInt
     stages::Vector{String}
     before::String
+    marked::String
     after::String
+    lowered::String
 end
 
 # `code` as an opaque closure of its arguments: the one place that makes
@@ -481,6 +460,261 @@ function program_closure(code::CC.IRCode)
     return Core.OpaqueClosure(code; do_compile = true)
 end
 
+# --- the stage as an operation of the IR ------------------------------------------------------
+
+"""
+    npu.fused
+
+A stage of a fused function in its IR: `leaves...` are the arrays and numbers of
+its expression, after the array it stores into if `into` is set. The
+attribute `of` is the operation and `f` the function of its elements, which
+are shown with `\$i` for the leaf `i`; `kept` says that the result is an array
+that the function keeps between calls, as no other code sees it. The result is
+the array that holds the stage's values.
+
+The passes that join stages and keep arrays work on these operations.
+`lower_stages!` turns them into the stores that a call runs.
+"""
+function register_fused_kind!()
+    RegionIR.register_kind!(
+        :npu, :fused; operands = [Symbol("leaves...")], results = 1,
+        attributes = [:of => ShownOperation, :f => ShownFunction, :into => Bool, :kept => Bool],
+    )
+    return nothing
+end
+
+# The two attributes that show a stage. Both hold the whole expression `T`.
+struct ShownOperation{T} end
+struct ShownFunction{T} end
+expression(::ShownOperation{T}) where {T} = T
+expression(::ShownFunction{T}) where {T} = T
+
+# The operation in the expression `T`, or `nothing`.
+function operation_node(@nospecialize(T))
+    (T <: Lz || T <: Op) && return T
+    T <: Rf && return operation_node(T.parameters[1])
+    T <: Bc || return nothing
+    for C in T.parameters[2].parameters
+        found = operation_node(C)
+        found === nothing || return found
+    end
+    return nothing
+end
+
+const INFIX = (:+, :-, :*, :/)
+function show_expression(io::IO, @nospecialize(T), inner, nested::Bool = false)
+    if T === inner
+        print(io, "p")
+    elseif T <: Leaf
+        print(io, "\$", T.parameters[1])
+    elseif T <: Lit
+        show(io, T.parameters[1])
+    elseif T <: Rf
+        show_expression(io, T.parameters[1], inner, nested)
+    else
+        F, A = T.parameters
+        name = T <: Op ? nameof(F) : F <: Type ? nameof(F.parameters[1]) : nameof(F.instance)
+        children = A.parameters
+        if name in INFIX && length(children) == 2
+            nested && print(io, "(")
+            show_expression(io, children[1], inner, true)
+            print(io, " ", name, " ")
+            show_expression(io, children[2], inner, true)
+            nested && print(io, ")")
+        else
+            print(io, name, "(")
+            for (i, C) in enumerate(children)
+                i > 1 && print(io, ", ")
+                show_expression(io, C, inner)
+            end
+            print(io, ")")
+        end
+    end
+    return nothing
+end
+function Base.show(io::IO, ::ShownOperation{T}) where {T}
+    node = operation_node(T)
+    return node === nothing ? print(io, "nothing") : show_expression(io, node, nothing)
+end
+function Base.show(io::IO, ::ShownFunction{T}) where {T}
+    node = operation_node(T)
+    node === T && return print(io, "identity")
+    node === nothing || print(io, "p -> ")
+    return show_expression(io, T, node)
+end
+
+is_stage(ir::RegionIR.IR, op::RegionIR.Op) = RegionIR.kind(ir, op) == k"npu.fused"
+function stage_ops(ir::RegionIR.IR)
+    found = RegionIR.Op[]
+    RegionIR.walk(op -> is_stage(ir, op) && push!(found, op), ir)
+    return found
+end
+# The expression of the stage `op` as a tree, and the array it stores into.
+function stage_parts(ir::RegionIR.IR, op::RegionIR.Op)
+    attributes = RegionIR.attributes(ir, op)
+    given = collect(Any, RegionIR.operands(ir, op))
+    dest = attributes.into ? popfirst!(given) : nothing
+    return tree_of(expression(attributes.f), given), dest, attributes
+end
+function set_stage!(ir::RegionIR.IR, op::RegionIR.Op, tree, dest, kept::Bool)
+    leaves = Any[]
+    T = tree_type!(leaves, tree)
+    dest === nothing || pushfirst!(leaves, dest)
+    RegionIR.replace!(
+        ir, op, k"npu.fused", leaves...;
+        attributes = (; of = ShownOperation{T}(), f = ShownFunction{T}(), into = dest !== nothing, kept),
+    )
+    return op
+end
+
+# Every mark of the front end becomes a stage.
+function mark_stages!(ir::RegionIR.IR, problems::Vector{String})
+    found = RegionIR.Op[]
+    RegionIR.walk(ir) do op
+        called(ir, op) in (fuse_value, fuse_store!) && push!(found, op)
+    end
+    for op in found
+        args = collect(Any, RegionIR.operands(ir, op, :args))
+        store = called(ir, op) === fuse_store!
+        tree = expression_tree(ir, args[store ? 2 : 1], problems, program_line(ir, op))
+        set_stage!(ir, op, tree, store ? args[1] : nothing, false)
+    end
+    # What made the expressions is not used any more.
+    RegionIR.dce!(ir)
+    return ir
+end
+
+# `tree` with the leaves that `joined` gives an expression for replaced by it,
+# where a function of the elements is what is asked of them.
+function join_tree(joined, tree)
+    kind = tree[1]
+    if kind === :leaf
+        found = joined(tree[2])
+        return found === nothing ? tree : found
+    end
+    kind === :bc && return (:bc, tree[2], Any[join_tree(joined, c) for c in tree[3]])
+    return tree
+end
+
+"""
+    join_stages!(ir)
+
+Make one stage of two where a stage computes an array that one later stage
+uses as a function of its elements and nothing else uses: the later stage gets
+the expression in place of the array. The result has one operation at most.
+The two run equally often, and no stage between them stores into an array
+that exists, which may be one that the expression reads.
+"""
+function join_stages!(ir::RegionIR.IR)
+    stages = stage_ops(ir)
+    position = Dict{RegionIR.Op, Int}(op => i for (i, op) in enumerate(stages))
+    stores = Int[i for (i, op) in enumerate(stages) if RegionIR.attributes(ir, op).into]
+    for later in stages
+        tree, dest, attributes = stage_parts(ir, later)
+        own = operations(tree)
+        gone = RegionIR.Op[]
+        region = RegionIR.def_region(ir, RegionIR.result(ir, later))
+        tree = join_tree(tree) do o
+            o isa RegionIR.Value || return nothing
+            earlier = RegionIR.defining_op(ir, o)
+            (earlier !== nothing && is_stage(ir, earlier) && earlier != later) || return nothing
+            RegionIR.attributes(ir, earlier).into && return nothing
+            RegionIR.nuses(ir, o) == 1 || return nothing
+            runs_once_before(ir, RegionIR.def_region(ir, o), region) || return nothing
+            any(i -> position[earlier] < i < position[later], stores) && return nothing
+            inner = first(stage_parts(ir, earlier))
+            own + operations(inner) <= 1 || return nothing
+            own += operations(inner)
+            push!(gone, earlier)
+            return inner
+        end
+        isempty(gone) && continue
+        set_stage!(ir, later, tree, dest, attributes.kept)
+        foreach(op -> RegionIR.erase!(ir, op), gone)
+    end
+    return ir
+end
+
+"""
+    keep_arrays!(ir)
+
+Mark the stages whose array no code but stages and reads of sizes uses: the
+array does not leave the function, so a call can use that of the call before.
+"""
+function keep_arrays!(ir::RegionIR.IR)
+    for op in stage_ops(ir)
+        tree, dest, attributes = stage_parts(ir, op)
+        (dest === nothing && stays_inside(ir, RegionIR.result(ir, op))) || continue
+        set_stage!(ir, op, tree, dest, true)
+    end
+    return ir
+end
+
+# `T` with the expression `inner` in it replaced by the leaf 1 and the other
+# leaves moved one up.
+function around(@nospecialize(T), @nospecialize(inner))
+    T === inner && return Leaf{1}
+    T <: Leaf && return Leaf{T.parameters[1] + 1}
+    T <: Lit && return T
+    T <: Rf && return Rf{around(T.parameters[1], inner)}
+    F, A = T.parameters
+    children = Tuple{Any[around(C, inner) for C in A.parameters]...}
+    return T <: Bc ? Bc{F, children} : T <: Lz ? Lz{F, children} : Op{F, children}
+end
+
+"""
+    lower_stages!(ir, recorder) -> (slots, stages)
+
+Replace every stage of `ir` by the call that writes it to the list of the task
+(`recorder`). A stage whose array is kept gets a slot. A function around an
+operation gets a second form, as the operation may not take all of the
+function for the sizes of a call (see [`IRON.takes_expression`](@ref)): the
+operation into an array that is kept, and the function of that array.
+"""
+function lower_stages!(ir::RegionIR.IR, recorder)
+    slots, stages = 0, String[]
+    for op in stage_ops(ir)
+        attributes = RegionIR.attributes(ir, op)
+        given = collect(Any, RegionIR.operands(ir, op))
+        dest = attributes.into ? popfirst!(given) : RegionIR.Literal(nothing)
+        T = expression(attributes.f)
+        A = RegionIR.type(ir, RegionIR.result(ir, op))
+        slot = attributes.kept ? (slots += 1) : 0
+        E, N = RegionIR.Literal(eltype(A)), RegionIR.Literal(Val(ndims(A)))
+        inner = operation_node(T)
+        if inner === nothing || inner === T
+            site = RegionIR.Literal(Site{T}())
+            target = attributes.into ? site_store! : site_value!
+            call = attributes.into ? Any[recorder, site, dest, given...] : Any[recorder, site, RegionIR.Literal(slot), E, N, given...]
+        else
+            target = split_value!
+            split = Split{T, inner, around(T, inner)}()
+            call = Any[recorder, RegionIR.Literal(split), dest, RegionIR.Literal(slot), RegionIR.Literal(slots += 1), E, N, given...]
+        end
+        push!(stages, string(program_line(ir, op), ": ", stage_text(ir, op)))
+        type(o) = o isa RegionIR.Value ? RegionIR.type(ir, o) : Core.Typeof(constant_operand(ir, o))
+        types = Tuple{map(type, call)...}
+        precompile(target, Tuple(types.parameters))
+        mi = Base.method_instance(target, types)
+        RegionIR.replace!(ir, op, k"julia.invoke", RegionIR.Literal(target), call...; attributes = (; target = mi))
+    end
+    return slots, stages
+end
+
+# The printed IR with the leaves of every stage named in its expression.
+function stage_text(ir::RegionIR.IR, op::RegionIR.Op)
+    return named_leaves(sprint(RegionIR.print_op_line, ir, op))
+end
+function named_leaves(line::AbstractString)
+    m = match(r"^(.*npu\.fused )(.*?)( \{of = .*)$", line)
+    m === nothing && return String(line)
+    names = split(m[2], ", ")
+    occursin("into = true", m[3]) && popfirst!(names)
+    rest = replace(m[3], r"\$(\d+)" => x -> (i = parse(Int, x[2:end]); i <= length(names) ? names[i] : x))
+    return string(m[1], m[2], rest)
+end
+fused_text(ir::RegionIR.IR) = join(map(named_leaves, split(sprint(show, MIME"text/plain"(), ir), '\n')), '\n')
+
 """
     compile_fused(f, argtypes) -> FusedCode
 
@@ -497,128 +731,22 @@ function compile_fused(@nospecialize(f), @nospecialize(argtypes::Type{<:Tuple}))
     before = sprint(show, MIME"text/plain"(), ir)
     recorder = RegionIR.arguments(ir, RegionIR.ROOT)[3]
     problems = String[]
-    found = RegionIR.Op[]
-    RegionIR.walk(ir) do op
-        called(ir, op) in (fuse_value, fuse_store!) && push!(found, op)
-    end
-    # The stages in the order of the code. `open` are those whose array a later
-    # stage of the same region may take the expression of: none across a store
-    # into an array that exists, which may be one that the expression reads.
-    drafts = SiteDraft[]
-    open = Dict{RegionIR.Value, SiteDraft}()
-    fused = Set{SiteDraft}()
-    for op in found
-        args = collect(Any, RegionIR.operands(ir, op, :args))
-        store = called(ir, op) === fuse_store!
-        line = program_line(ir, op)
-        region = RegionIR.def_region(ir, RegionIR.result(ir, op))
-        here = filter(((v, d),) -> runs_once_before(ir, RegionIR.def_region(ir, v), region), open)
-        tree = draft_tree(ir, args[store ? 2 : 1], here, true, problems, line)
-        tree = splice_fused(tree, fused)
-        draft = SiteDraft(op, tree, store, line)
-        push!(drafts, draft)
-        store ? empty!(open) : (open[RegionIR.result(ir, op)] = draft)
-    end
-    drafts = filter(d -> !(d in fused), drafts)
-    sites = Set{RegionIR.Op}(d.op for d in drafts)
-    union!(sites, (d.op for d in fused))
-    stages, slots = String[], 0
-    RegionIR.batch!(ir) do
-        for draft in drafts
-            op = draft.op
-            leaves = Any[]
-            T = tree_type!(leaves, draft.tree)
-            type(o) = o isa RegionIR.Value ? RegionIR.type(ir, o) : Core.Typeof(constant_operand(ir, o))
-            A = RegionIR.type(ir, RegionIR.result(ir, op))
-            dest = draft.store ? first(RegionIR.operands(ir, op, :args)) : RegionIR.Literal(nothing)
-            slot = (draft.store || !stays_inside(ir, RegionIR.result(ir, op), sites)) ? 0 : (slots += 1)
-            where = draft.store ? "stored into an array of the caller" : slot == 0 ? "in a new array" : "in an array that is kept (slot $slot)"
-            inner = inner_of(draft.tree)
-            if inner === nothing
-                site = Site{T}()
-                given = draft.store ? Any[recorder, RegionIR.Literal(site), dest, leaves...] : Any[
-                        recorder, RegionIR.Literal(site), RegionIR.Literal(slot), RegionIR.Literal(eltype(A)), RegionIR.Literal(Val(ndims(A))), leaves...,
-                    ]
-                target = draft.store ? site_store! : site_value!
-                push!(stages, "$(draft.line): $(sprint(show, site)), $where")
-            else
-                # The expression of the operation, and the one around it with
-                # the array of the operation as its first leaf.
-                I = tree_type!(leaves, inner[2])
-                mark = RegionIR.Literal(:between)
-                O = tree_type!(Any[mark; leaves], without_inner(draft.tree, inner, (:leaf, mark)))
-                B = RegionIR.type(ir, RegionIR.result(ir, inner[3].op))
-                between = (slots += 1)
-                given = Any[
-                    recorder, RegionIR.Literal(Split{T, I, O}()), dest, RegionIR.Literal(slot), RegionIR.Literal(between),
-                    RegionIR.Literal(eltype(A)), RegionIR.Literal(Val(ndims(A))), RegionIR.Literal(eltype(B)), RegionIR.Literal(Val(ndims(B))), leaves...,
-                ]
-                target = split_value!
-                push!(
-                    stages, "$(draft.line): $(sprint(show, Site{T}())), $where; or, if the operation does not take all of it for \
-                    the sizes of a call, $(sprint(show, Site{I}())) in an array that is kept (slot $between) and then \
-                    $(sprint(show, Site{O}())), where #1 is that array"
-                )
-            end
-            types = Tuple{map(type, given)...}
-            precompile(target, Tuple(types.parameters))
-            mi = Base.method_instance(target, types)
-            RegionIR.replace!(ir, op, k"julia.invoke", RegionIR.Literal(target), given...; attributes = (; target = mi))
-        end
-    end
-    # What made the expressions of the stages is not used any more, and with
-    # it the arrays of the stages that went into others.
-    RegionIR.dce!(ir)
-    for draft in sort!(collect(fused); by = d -> RegionIR.order(ir, d.op), rev = true)
-        RegionIR.erase!(ir, draft.op)
-        RegionIR.dce!(ir)
-    end
+    mark_stages!(ir, problems)
+    marked = fused_text(ir)
+    join_stages!(ir)
+    keep_arrays!(ir)
     program_problems!(problems, ir, RegionIR.ROOT)
-    (isempty(drafts) && isempty(problems)) && push!(problems, "it has no stage: no product, operation or broadcast of `NPUArray`s")
+    (isempty(stage_ops(ir)) && isempty(problems)) && push!(problems, "it has no stage: no product, operation or broadcast of `NPUArray`s")
     isempty(problems) || throw(
         ProgramError("the fused function `$(fused_name(f))` cannot be compiled:\n" * join(("  - " * p for p in first_of_lines(problems)), "\n"))
     )
-    after = sprint(show, MIME"text/plain"(), ir)
+    after = fused_text(ir)
+    slots, stages = lower_stages!(ir, recorder)
+    lowered = sprint(show, MIME"text/plain"(), ir)
     RegionIR.expand_loops!(ir)
     call = program_closure(CC.IRCode(ir))
-    return FusedCode(call, FusedProgram(), slots, world, stages, before, after)
+    return FusedCode(call, FusedProgram(), slots, world, stages, before, marked, after, lowered)
 end
-
-# Replace the marks of `draft_tree` by the expressions of the stages they
-# name, which are then no stages of their own (`fused`), where the result has
-# one operation at most.
-function splice_fused(tree, fused::Set{SiteDraft})
-    marks = SiteDraft[]
-    collect_marks!(marks, tree)
-    own = operations_without_marks(tree)
-    for draft in marks
-        if own + operations(draft.tree) <= 1
-            own += operations(draft.tree)
-            push!(fused, draft)
-        end
-    end
-    return resolve_marks(tree, fused)
-end
-function collect_marks!(marks::Vector{SiteDraft}, tree)
-    tree[1] === :fused && return push!(marks, tree[2])
-    tree[1] === :ref && return collect_marks!(marks, tree[2])
-    tree[1] === :bc && foreach(c -> collect_marks!(marks, c), tree[3])
-    return marks
-end
-operations_without_marks(tree) = tree[1] === :fused ? 0 : operations(tree)
-function resolve_marks(tree, fused::Set{SiteDraft})
-    kind = tree[1]
-    if kind === :fused
-        tree[2] in fused || return (:leaf, tree[3])
-        inner = tree[2].tree
-        return (operations(inner) == 1 && inner[1] !== :inner) ? (:inner, inner, tree[2]) : inner
-    end
-    kind === :ref && return (:ref, resolve_marks(tree[2], fused))
-    kind === :bc && return (kind, tree[2], Any[resolve_marks(c, fused) for c in tree[3]])
-    return tree
-end
-
-# --- a call --------------------------------------------------------------------------------------
 
 # The types of the arguments `args`, where a type that is an argument is
 # itself known: `Type{BFloat16}` and not `DataType`.
