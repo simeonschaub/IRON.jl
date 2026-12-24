@@ -1395,7 +1395,7 @@ if npu_present()
             narrowed!(y, a, b, c) = @fuse y .= shift_round_saturate.(Int8, relu.(a * b .+ c), 7)
             for form in (
                         IRON.DenseForm(32, 8, 256, :columns, 256), IRON.DenseForm(32, 32, 256, :groups, 256),
-                        IRON.DenseForm(32, 32, 256, :bands, 256),
+                        IRON.DenseForm(32, 32, 256, :bands, 256), IRON.DenseForm(128, 32, 64, :groups, 64),
                     ), (M, K, N) in ((129, 701, 125), (130, 702, 126), (131, 703, 127), (128, 702, 128), (130, 254, 126))
                 form.kind === :bands && K > form.Kp && continue
                 A, B, c = rand(rng, Int8(-9):Int8(9), M, K), rand(rng, Int8(-9):Int8(9), K, N), rand(rng, Int32(-999):Int32(999), M)
