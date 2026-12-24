@@ -637,6 +637,12 @@ end
     @test only(calls(network(Int8, (784, 256, 64), 64))) == [
         (IRON.fused_bands_groups!, (64, 16, 112, 0), (4, 4)), (IRON.fused_bands_groups!, (64, 16, 112, 0), (4, 1)),
     ]
+    # Layers with weights of 784, 72 and 72 columns have the 72 of the last two
+    # in common: only equal tiles are in strips on the streams of one design.
+    stages = only(launches(network(Int8, (784, 72, 72, 10), 72))).tiles.stages
+    @test allequal(stage -> IRON.kernel_tiles(stage.kernel)[1:3], stages)
+    streams = IRON.kernels_design(unique(IRON.kernel_identity, [stage.kernel for stage in stages])).streams
+    @test IRON.in_strips(streams, IRON.OWN_STREAM) && IRON.in_strips(streams, IRON.SHARED_STREAM)
     # The two wide layers save a design over rows more than the last costs it,
     # which is over bands for that.
     @test only(calls(network(Int8, (784, 512, 512, 10), 1024))) == [

@@ -623,7 +623,8 @@ arrays that do not hold whole tiles, which a launch reads and writes as a copy
 that does, and `plan` is what the call moves for arrays of the stage's sizes.
 `own` is the bytes that the cores load on their own streams (see `rows_pay`),
 and `seconds` the estimates of [`dense_time`](@ref) for the call of a product,
-in a design over columns and in one over rows.
+in a design over columns and in one over rows; `apart` is the same where the
+streams of the design have no tiles in strips (see `strip_streams`).
 """
 struct FusedStage
     kernel::TileKernel
@@ -634,17 +635,18 @@ struct FusedStage
     plan::LaunchPlan
     own::Int
     seconds::NTuple{2, Float64}
+    apart::NTuple{2, Float64}
 end
 
 # The call of `kernel` on `grid` for a stage whose arrays have `sizes`, by role.
-function FusedStage(kernel::TileKernel, grid::Dims, roles::Vector{Any}, sizes::Dict{Any, Dims}, packed = nothing; seconds = (0.0, 0.0))
+function FusedStage(kernel::TileKernel, grid::Dims, roles::Vector{Any}, sizes::Dict{Any, Dims}, packed = nothing; seconds = (0.0, 0.0), apart = seconds)
     arrays = Any[role for role in roles if haskey(sizes, role)]
     integers = Int[role.value for role in roles if role isa RegionIR.Literal]
     plan = plan_launch(kernel; sizes = Dims[sizes[role] for role in arrays], grid, integers, reach = grid_reach(grid, in_place(kernel)))
     of = Dict{Int, Any}(zip(kernel.arrays, arrays))
     padded = unique!(Any[of[m.access.arg] for m in plan.mappings if m.padded != m.dims])
     own = own_bytes(kernel, Dims[sizes[role] for role in arrays])
-    return FusedStage(kernel, grid, roles, padded, packed, plan, own, seconds)
+    return FusedStage(kernel, grid, roles, padded, packed, plan, own, seconds, apart)
 end
 
 # What `@fuse` runs on: the designs of `src/linalg` and `src/nn` only, or the
@@ -1114,7 +1116,7 @@ const PAD_BYTE_RATE = 4.0e10
 const INT8_SUM_ROWS = 32
 
 """
-    dense_time(form, M, K, N, TA, TB; rows, out, sums) -> Float64
+    dense_time(form, M, K, N, TA, TB; rows, out, sums, strips) -> Float64
 
 An estimate of the seconds that the cores take for the product of `M x K` and
 `K x N` as `form`, for comparing forms: the longer of what a column of the
@@ -1131,9 +1133,11 @@ For `Int8` the estimate is [`int8_time`](@ref). A core whose columns are in
 several groups ([`fused_bands_groups!`](@ref)) takes `GROUP_TIME` for each.
 `rows` is whether the design is one over rows, by default as if the stage is the
 only one of its design. Of the result, `out` is the bytes of an element and
-`sums` whether it is the sums as they are, which the estimate for `Int8` counts.
+`sums` whether it is the sums as they are, and `strips` is whether the streams
+have tiles in strips where the form takes them so, which the estimate for `Int8`
+counts.
 """
-function dense_time(form::DenseForm, M::Int, K::Int, N::Int, TA = BFloat16, TB = BFloat16; rows::Bool = alone_over_rows(form, M, N), out::Int = 4, sums::Bool = true)
+function dense_time(form::DenseForm, M::Int, K::Int, N::Int, TA = BFloat16, TB = BFloat16; rows::Bool = alone_over_rows(form, M, N), out::Int = 4, sums::Bool = true, strips::Bool = true)
     shares = launch_shares(dense_grid(form, M, N))
     rounds = maximum(share -> share.rounds, shares)
     bands = form.kind !== :columns
@@ -1147,7 +1151,7 @@ function dense_time(form::DenseForm, M::Int, K::Int, N::Int, TA = BFloat16, TB =
     sent = rounds * covered * (weights * operand_bytes(TA) + x_streams(form, rows) * K * columns * operand_bytes(TB))
     starts = sum(share -> share.rounds, shares) * ROUND_TIME
     computed = rounds * (bands ? form.tm : M) * K * columns
-    TA === Int8 && return int8_time(form, M, K, N, length(shares), rounds, rows, out, sums)
+    TA === Int8 && return int8_time(form, M, K, N, length(shares), rounds, rows, out, strips && takes_strips(form, K, sums))
     if form.kind === :groups && TA === TB === BFloat16
         starts += rounds * cld(N, CORE_ROWS * form.tn) * GROUP_TIME
     end
@@ -1172,7 +1176,7 @@ takes_strips(form::DenseForm, K::Int, sums::Bool) = (form.kind !== :columns || d
     (!sums || strips_walk((form.tm, form.tn), Int32, OUT_STREAM))
 
 """
-    int8_time(form, M, K, N, cols, rounds, over, out, sums) -> Float64
+    int8_time(form, M, K, N, cols, rounds, over, out, strips) -> Float64
 
 The estimate of [`dense_time`](@ref) for `Int8`, in `rounds` of each of `cols`
 columns of the array and in a design `over` rows or not: the longest of what a
@@ -1195,15 +1199,15 @@ bytes an element at `HOST_BYTE_RATE`, so of two forms the one that sends `x` in
 fewer rounds may take less time although each column is sent more. A core takes
 `INT8_PRODUCT_TIME` for every product of tiles, one for each part of the weights
 and tile of rows or group of columns, and `INT8_BLOCK_BYTE_TIME` for each byte
-of the factors and the sums of it where they are not in strips of 8 rows (see
-`takes_strips`; `sums` is whether the result is the sums as they are), and with
+of the factors and the sums of it where they are not in `strips` of 8 rows (see
+`takes_strips`), and with
 tiles of fewer than `INT8_SUM_ROWS` rows it adds as
 many fewer in a second. Where the parts of the weights do not divide `K`, the last ends with
 them (see `parts_edge`), so a column is sent and a core adds the rows of every
 part. The host takes `PAD_TIME` and `PAD_BYTE_RATE` for each array that it
 copies to one of whole tiles (see [`padded_bytes`](@ref)).
 """
-function int8_time(form::DenseForm, M::Int, K::Int, N::Int, cols::Int, rounds::Int, over::Bool, out::Int, sums::Bool)
+function int8_time(form::DenseForm, M::Int, K::Int, N::Int, cols::Int, rounds::Int, over::Bool, out::Int, strips::Bool)
     parts = dense_parts(form, K)
     groups = cld(cld(N, CORE_ROWS), form.tn)
     if form.kind === :columns
@@ -1233,7 +1237,7 @@ function int8_time(form::DenseForm, M::Int, K::Int, N::Int, cols::Int, rounds::I
     sent = rounds * covered * max(weights / WEIGHT_BYTE_RATE + runs * INT8_RUN_TIME, x_streams(form, over) * K * columns / x_rate)
     slower = INT8_SUM_ROWS / min(form.tm, INT8_SUM_ROWS)
     computed = rounds * rows * columns * K * covered * slower
-    blocked = takes_strips(form, K, sums) ? 0 : form.tm * form.Kp + form.Kp * form.tn + sizeof(Int32) * form.tm * form.tn
+    blocked = strips ? 0 : form.tm * form.Kp + form.Kp * form.tn + sizeof(Int32) * form.tm * form.tn
     shared = (covered * read + out * M * N) / HOST_BYTE_RATE
     moved = max(sent, shared, computed / INT8_RATE + products * (INT8_PRODUCT_TIME + blocked * INT8_BLOCK_BYTE_TIME))
     # The groups of `x`, the weights, the result and the header of a column.
@@ -1404,9 +1408,10 @@ function fused_stages(ir::RegionIR.IR, stage::RegionIR.Op, limit::Int = typemax(
         (kernel !== nothing && launch_takes(kernel)) || continue
         pass === nothing || launch_takes(kernel, pass.kernel) || continue
         roles = Any[:dest, weight_roles..., column_roles..., map(RegionIR.Literal, counts)...]
+        seconds(strips) = map(rows -> dense_time(form, M, K, N, TA, TB; rows, out = sizeof(info.out), sums = f === nothing, strips), (false, true))
         product = FusedStage(
             kernel, dense_grid(form, M, N), append!(roles, eachindex(values.arguments)), sizes;
-            seconds = map(rows -> dense_time(form, M, K, N, TA, TB; rows, out = sizeof(info.out), sums = f === nothing), (false, true)),
+            seconds = seconds(true), apart = seconds(false),
         )
         pass === nothing && return FusedStage[product]
         # The first whose rounds take no more transfers than the interface has
@@ -1794,9 +1799,11 @@ function launch_time(calls::Vector{Vector{FusedStage}}, parts::Int)
     object = chunk_bytes(streams, SHARED_STREAM)
     rows = over_rows(TileKernel[call.kernel for call in stages]) &&
         rows_pay(map(call -> call.grid, stages), map(call -> call.own, stages), shared_weight(streams))
+    # The tiles of a stream are in strips where those of all stages are equal.
+    strips = in_strips(streams, OWN_STREAM) && in_strips(streams, SHARED_STREAM)
     computed = sum(stages; init = 0.0) do call
         tiles = product_tiles(call)
-        seconds = call.seconds[rows ? 2 : 1]
+        seconds = (strips ? call.seconds : call.apart)[rows ? 2 : 1]
         tiles === nothing && return seconds
         T = eltype(call.kernel.argtypes.parameters[call.kernel.arrays[2]])
         tile = tiles[1] * tiles[3] * operand_bytes(T) * sizeof(BFloat16)
@@ -1851,7 +1858,9 @@ function common_tiles(calls::Vector{Vector{FusedStage}}, infos::Vector{StageInfo
 end
 
 # The `COMMON_WIDTHS` best widths of a part, of at most `most` columns, for
-# products of the sizes and operands of `infos` (see `common_tiles`).
+# products of the sizes and operands of `infos` (see `common_tiles`), and for
+# `Int8` those that all weights of one of them are: with these the stages have
+# equal tiles, which the streams need for strips (see `strip_streams`).
 function common_widths(infos::Vector{StageInfo}, most::Int)
     unit = first(infos).operands[1] === Int8 ? parts_unit(Int8, Int8) : 2
     # The columns that the weights of a stage are sent as, and those of its parts.
@@ -2037,7 +2046,9 @@ function tile_plan(run::TileRun, arrays::Vector{NPUArray})
         catch e
             # The stages are made again: of kernels that are too much code
             # together, in launches of fewer, and of one, with other tiles.
-            (e isa ProgramOverflow || e isa StackShortfall) || rethrow()
+            # On a shared design, the code of a function that was defined again is
+            # too much for it, which other tiles of this launch do not change.
+            (shared === nothing && (e isa ProgramOverflow || e isa StackShortfall)) || rethrow()
             @debug "IRON: these tile kernels do not fit a core, so their stages are made again" exception = e
             @lock TILE_KERNELS_LOCK begin
                 push!(e isa ProgramOverflow ? PROGRAM_OVERFLOWS : STACK_SHORTFALLS, sort!(map(kernel_identity, kernels)))
