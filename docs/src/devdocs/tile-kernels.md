@@ -304,6 +304,15 @@ launches whose stages take up more than half the columns, or of which those
 that do save enough bytes (`rows_pay`).
 `IRON.TILE_ROWS` switches this off, for measuring.
 
+With the `hold` of a load, an object that the host sends for a row is several
+tiles of a core, which are `hold` rows of the matrix, and the memory tile cuts
+it into them (`held_view`, `strip_view`). Host memory is then read in fewer
+and longer runs. It is part of a design, `TileDesign.held`, and used where
+every stage of the launch has whole such objects (`held_tiles`,
+`holds_whole`); the header of a stage is one of them, of which the cores drop
+all after its first tile. `@fuse` chooses it for products of `Int8` by its
+estimate of their time (`held_forms`).
+
 **The sequence.** `launch_program` builds the runtime sequence of a launch
 stage by stage. For each column and stream, `stream_parts` turns the access
 tree into parts of a transfer, each an `AccessPattern` on a host buffer. A
@@ -326,8 +335,9 @@ are four shapes of sequence:
   started at once, two rounds at a time, and the tiles of the rows follow a few
   parts at a time (`rows_ahead!`). The weights of a product are the same for
   every group of columns, so a round has them as one transfer that is repeated.
-  Products of `Int8` of 4096 x 4096 x 4096 take 9.9 ms on NPU2 (Strix) this
-  way, and 24.2 ms where each round waits for the one before it.
+  Products of `Int8` of 4096 x 4096 x 4096 took 9.9 ms on NPU2 (Strix) this
+  way, and 24.2 ms where each round waited for the one before it, both without
+  tiles that a memory tile holds.
 - Where a round has many parts on two streams, the transfers are made in the
   order in which the kernel loads and stores (`ordered_parts`). A transfer
   that is started needs only what was started before it, so the sequence can
@@ -346,7 +356,8 @@ a time.
 core the kind, the rounds, the first grid point and the step, and the fields
 (`header_words`), and after them the zeros that pad tiles to objects. A
 `Float32` argument of a kernel is a field that the host writes each time the
-launch runs.
+launch runs. `@fuse` sends a number of `Int32` as one too, by its bits
+(`sent_number`).
 
 **Object sizes** (`design_streams`). The objects of a stream are as large as
 the largest tile on it. On the shared stream they are a part of that tile

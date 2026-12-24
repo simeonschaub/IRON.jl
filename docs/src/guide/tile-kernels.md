@@ -258,6 +258,20 @@ The first kernel takes 1.3 to 1.7 times as long as this one.
 tile on it, and a smaller tile is padded. The report lists the padding of
 every load.
 
+**Hold several tiles of a large matrix in the memory tiles.** The host reads a
+matrix in tiles as many short runs of memory, a run of `Kp` elements for each
+column of a tile. In a kernel whose rows of cores share the tiles of `x`, `hold`
+makes the runs longer: a memory tile takes in several tiles at once and cuts
+them up for the cores.
+
+```julia
+xs = nt.eachtile(x, (Kp, tn); hold = 512)      # 512 rows of `x` at a time
+```
+
+The product of two 1024 x 1024 matrices of `Int8` takes 179 us on NPU2 (Strix)
+with it and 199 without. The rows of `x` have to be a multiple of `hold` for
+that, and the report says whether it is used (see [`nt.load`](@ref)).
+
 **Use the library kernels** for the standard layers (see below). They take
 the weights and the bias packed into one array, so that a core gets all it
 needs for a tile of the result in one transfer.
