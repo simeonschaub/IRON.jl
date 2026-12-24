@@ -391,7 +391,7 @@ function check_expression(ex, exported)
         "@fuse: `return` in a fused expression would not return from the function \
         the expression is in. Apply `@fuse` to the function definition instead"
     )
-    if is_assignment(ex)
+    if exported !== nothing && is_assignment(ex)
         hidden = setdiff(assigned_variables(ex.args[1]), exported)
         isempty(hidden) || error(
             "@fuse: the assignment to `$(first(hidden))` is nested in the fused \
@@ -401,7 +401,13 @@ function check_expression(ex, exported)
             definition"
         )
     end
-    ex.head in (:for, :while, :let, :try) || foreach(arg -> check_expression(arg, exported), ex.args)
+    if ex.head in (:for, :while, :let, :try)
+        # What these assign is their own; a `return` in them is none of the
+        # enclosing function all the same.
+        foreach(arg -> check_expression(arg, nothing), ex.args)
+    else
+        foreach(arg -> check_expression(arg, exported), ex.args)
+    end
     return nothing
 end
 
