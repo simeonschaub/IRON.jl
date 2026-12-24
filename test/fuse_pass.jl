@@ -827,3 +827,52 @@ end
     @test last(last(lists)[end]).args[1].args[2] == 3.0f0
     PASS_FACTOR[] = 1.0f0
 end
+
+# All that a user's operation needs: a kernel and its tiles. The planner asks
+# it for nothing else, and estimates it by the data that it moves.
+IRON.nt.default_tiles(::typeof(pass_added!), y, operands...) = (size(y, 1), 16)
+IRON.nt.default_grid(::typeof(pass_added!), y, operands...) = (cld(size(y, 2), 16),)
+@fuse pass_added_biased(a, b, bias) = BFloat16.(pass_relu.(PassAdded(a, b) .+ bias))
+# An operation that gives choices of its own.
+struct PassChosen{A <: NPUArray{BFloat16, 2}} <: IRON.Operation{Float32, 2}
+    a::A
+    wide::Bool
+end
+Base.size(p::PassChosen) = size(p.a)
+function IRON.choices(p::PassChosen, dest::NPUArray, f::IRON.StageFunction, asked::IRON.Asked)
+    size(p, 1) == 16 || return IRON.StageChoice[]
+    call(columns) = IRON.tile_call(pass_added!, (dest, p.a, f); grid = (cld(size(p, 2), columns),))
+    return [
+        IRON.StageChoice(IRON.TileCall[call(columns)]; seconds = design -> length(design.choices) * columns * 1.0e-6, more = (; columns))
+            for columns in (32, 16) if columns * 64 <= asked.bytes
+    ]
+end
+@fuse pass_chosen(a) = BFloat16.(PassChosen(a, true))
+
+@testset "the choices of a stage" begin
+    a, b, bias = pass_array(BFloat16, 16, 32), pass_array(BFloat16, 16, 32), pass_array(BFloat16, 16)
+    _, lists = pass_lists(() -> pass_added_biased(a, b, bias))
+    dest, x = only(only(lists))
+    choice = only(IRON.stage_choices(dest, x))
+    call = only(choice.calls)
+    @test IRON.written_kernel(call.f) === pass_added! && call.grid == (2,) && isempty(choice.between) && choice.placement === nothing
+    @test all(splat(===), zip(IRON.array_arguments(call), (dest, a, b, bias))) && length(IRON.array_arguments(call)) == 4
+    # The default estimate: the bytes of the arrays over the streams, and a round.
+    bytes = 16 * 32 * 2
+    @test IRON.seconds(choice, IRON.LaunchDesign([choice])) == IRON.stream_time(2 * bytes + sizeof(bias), bytes, 1)
+    @test IRON.stream_time(0, 0, 0) == IRON.LAUNCH_TIME && IRON.stream_time(2 * bytes, 0, 0) > IRON.stream_time(bytes, 0, 0)
+    @test isempty(IRON.common(PassAdded, Any[(dest, IRON.operation_of(x), nothing)], [choice]))
+
+    # Choices of an operation's own, in its order, with an estimate that
+    # depends on the launch, and what the planner asks.
+    _, lists = pass_lists(() -> pass_chosen(a))
+    dest, x = only(only(lists))
+    found = IRON.stage_choices(dest, x)
+    @test map(c -> c.more.columns, found) == [32, 16] && map(c -> only(c.calls).grid, found) == [(1,), (2,)]
+    @test IRON.seconds(found[1], IRON.LaunchDesign(found)) == 2 * 32 * 1.0e-6
+    @test only(IRON.stage_choices(dest, x, IRON.Asked(; bytes = 1024))).more.columns == 16
+    # No choice is an error that says what was asked.
+    @test_throws "`PassChosen` has no kernel for this stage (asked for tiles of at most 512 bytes, with other stages)" IRON.stage_choices(
+        dest, x, IRON.Asked(; bytes = 512, alone = false),
+    )
+end
