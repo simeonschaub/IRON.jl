@@ -888,6 +888,24 @@ end
     )
 end
 
+# An operation without a tile kernel is an error that says which method is
+# missing, where its stage is planned.
+struct PassKernelless{A <: NPUArray{BFloat16, 2}} <: IRON.Operation{Float32, 2}
+    a::A
+end
+Base.size(p::PassKernelless) = size(p.a)
+@fuse pass_kernelless!(y, a) = (y .= BFloat16.(PassKernelless(a)); y)
+
+@testset "an operation without a kernel" begin
+    y, a = pass_array(BFloat16, 16, 32), pass_array(BFloat16, 16, 32)
+    @test_throws "the operation `PassKernelless` has no tile kernel: define `IRON.kernel(::PassKernelless) = kernel!`" IRON.kernel(
+        PassKernelless(a),
+    )
+    _, lists = pass_lists(() -> pass_kernelless!(y, a))
+    dest, x = only(only(lists))
+    @test_throws "the operation `PassKernelless` has no tile kernel" IRON.stage_choices(dest, x)
+end
+
 # A function of whole columns uses its argument several times: the expression
 # is one value of the stage, and its number is passed once.
 @fuse pass_normed_scaled!(y, W, x, s) = (y .= BFloat16.(layernorm((W * x) .* s)); y)
