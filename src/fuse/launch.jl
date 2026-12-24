@@ -65,23 +65,39 @@ function position!(arrays::Vector, x)
     return length(arrays)
 end
 
+# The position of `x` among the distinct `arrays` of a run, whose buffers are
+# told apart by `keys` (see `buffer_key`): it is added if it is not one of them.
+# An array of the same buffer, elements, and size as one of them is that one,
+# as a `reshape` to the size that an array has is.
+function position!(arrays::Vector{Any}, keys::Vector{UInt}, x)
+    i = findfirst(y -> y === x, arrays)
+    i === nothing || return i
+    key = buffer_key(x)::UInt
+    for (i, k) in enumerate(keys)
+        k == key && typeof(arrays[i]) === typeof(x) && size(arrays[i]) == size(x) && return i
+    end
+    push!(keys, key)
+    push!(arrays, x)
+    return length(arrays)
+end
+
 # The distinct arrays of the run of `statements` in the order they are first
 # used, the numbers that the cores take at run time, which of them each
 # statement takes (a number is counted among the numbers, as a negative
 # position), and the buffer of every array: the position of the first array of
-# the run on it, which is another array if one is a `reshape` of the other.
+# the run on it, which is another array if one is a `reshape` of the other to
+# another size.
 function run_slots(statements::Vector{Statement})
-    arrays, numbers = Any[], Any[]
+    # One typed key an array: this is on the way of every run.
+    arrays, numbers, keys = Any[], Any[], UInt[]
     slots = map(statements) do s
         (
-            operands = (position!(arrays, s.operands[1]), position!(arrays, s.operands[2])),
-            more = Int[position!(arrays, x) for x in s.more],
-            arguments = Int[a isa NPUArray ? position!(arrays, a) : -length(push!(numbers, a)) for a in s.arguments],
-            destination = position!(arrays, s.dest),
+            operands = (position!(arrays, keys, s.operands[1]), position!(arrays, keys, s.operands[2])),
+            more = Int[position!(arrays, keys, x) for x in s.more],
+            arguments = Int[a isa NPUArray ? position!(arrays, keys, a) : -length(push!(numbers, a)) for a in s.arguments],
+            destination = position!(arrays, keys, s.dest),
         )
     end
-    # One typed key an array: this is on the way of every run.
-    keys = UInt[buffer_key(x)::UInt for x in arrays]
     buffers = Int[findfirst(==(key), keys) for key in keys]
     return arrays, numbers, slots, buffers
 end

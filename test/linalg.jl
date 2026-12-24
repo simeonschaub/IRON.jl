@@ -1773,9 +1773,19 @@ end
             y .= W2 * second
         end
     end
-    @test last(IRON.run_slots(run(reshape(h, :, 256)))) == [1, 2, 3, 4, 3, 6]
+    # One to the size that the array has is that array.
+    @test last(IRON.run_slots(run(reshape(h, :, 256)))) == [1, 2, 3, 4, 5]
     @test IRON.run_key(run(reshape(h, :, 256))) != IRON.run_key(run(host_array(BFloat16, 50, 256)))
-    @test IRON.run_key(run(reshape(h, :, 256))) == IRON.run_key(run(reshape(h, 50, :)))
+    @test IRON.run_key(run(reshape(h, :, 256))) == IRON.run_key(run(h))
+    # One to another size is not.
+    W3, y3 = host_array(BFloat16, 32, 25), host_array(Float32, 32, 512)
+    resized() = queued() do
+        @fuse begin
+            h .= W1 * X
+            y3 .= W3 * reshape(h, 25, 512)
+        end
+    end
+    @test last(IRON.run_slots(resized())) == [1, 2, 3, 4, 3, 6]
     V1, V2, g = host_array(BFloat16, 64, 64), host_array(BFloat16, 64, 64), host_array(BFloat16, 64, 256)
     y64 = host_array(Float32, 64, 256)
     whole(second) = queued() do
@@ -1791,7 +1801,8 @@ end
         empty!(IRON.SCHEDULES)
         @test launch_ranges(run(h)) == [1:1, 2:2]
         @test launch_ranges(run(reshape(h, :, 256))) == [1:1, 2:2]
-        stages = launch_stages(run(reshape(h, :, 256)))
+        @test launch_ranges(resized()) == [1:1, 2:2]
+        stages = launch_stages(resized())
         @test stages[2].arrays == (4, 5, 6) && stages[2].buffers == (4, 3, 6)
         @test IRON.launch_layout(stages) === nothing && IRON.generic_layout(stages) === nothing
         # Matrices of whole tiles are read where they are, and the two share a
@@ -1799,11 +1810,12 @@ end
         @test launch_ranges(whole(g)) == [1:2]
         @test launch_ranges(whole(reshape(g, 64, 256))) == [1:2]
         # A launch of tile kernels has one stand-in for an array, which its
-        # stages read and write one after the other: only a `reshape` of `h`,
-        # another array of the buffer, is read in a launch of its own.
+        # stages read and write one after the other: only a `reshape` of `h` to
+        # another size, whose tiles are others, is read in a launch of its own.
         on_tile_kernels() do
             @test launch_ranges(run(h)) == [1:2]
-            @test launch_ranges(run(reshape(h, :, 256))) == [1:1, 2:2]
+            @test launch_ranges(run(reshape(h, :, 256))) == [1:2]
+            @test launch_ranges(resized()) == [1:1, 2:2]
             @test launch_ranges(whole(g)) == [1:2]
             @test launch_ranges(whole(reshape(g, 64, 256))) == [1:2]
             @test all(launch -> launch.tiles !== nothing, last(IRON.schedule(whole(reshape(g, 64, 256)))))
