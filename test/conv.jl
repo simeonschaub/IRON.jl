@@ -208,17 +208,18 @@ end
     @test conv_shares(7, 2) == [[(first = i, rounds = 1, spread = false)] for i in (0, 2, 4, 5)]
     @test conv_shares(1, 1) == [[(first = 0, rounds = 1, spread = false)]]
     @test_throws "take 2 images at a time" conv_shares(1, 2)
-    # Batches of other sizes, and results of other types, are other launches.
+    # Batches of other sizes, and results of other types, are other launches
+    # of the design of convolutions. Tile kernels run them in one.
     ops = [lenet(64)[1], lenet(128)[2]]
     @test conv_layout(ops) === nothing
     launches(statements) = [launch.statements for launch in last(IRON.schedule(statements))]
-    @test launches([lenet(64)[1], lenet(128)[2]]) == [1:1, 2:2]
+    @test launches([lenet(64)[1], lenet(128)[2]]) == (IRON.ON_TILES[] ? [1:2] : [1:1, 2:2])
     @test launches(lenet(64)) == [1:2]
     product = Statement(
         nothing, host_array(Float32, 64, 64),
         IRON.MatMul(host_array(BFloat16, 64, 64), host_array(BFloat16, 64, 64)), Any[],
     )
-    @test launches([lenet(64)[1], product, lenet(64)[2]]) == [1:1, 2:2, 3:3]
+    @test launches([lenet(64)[1], product, lenet(64)[2]]) == (IRON.ON_TILES[] ? [1:3] : [1:1, 2:2, 3:3])
     @test object_length(784 * 4, BFloat16) == 448
     @test object_length(864 * 2, BFloat16) == 864
     @test object_length(17, BFloat16) === nothing && object_length(34, BFloat16) == 34
