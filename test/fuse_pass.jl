@@ -770,3 +770,18 @@ end
         end
     ) isa Expr
 end
+
+@fuse pass_scaled8(W, x, s) = IRON.shift_round_saturate.(Int8, (W * x) .* s, 4)
+
+@testset "numbers of a stage that a launch passes" begin
+    W8, x8 = pass_array(Int8, 8, 8), pass_array(Int8, 8, 4)
+    _, lists = pass_lists(() -> pass_scaled8(W8, x8, Int32(16777216)))
+    @test length(only(lists)) == 1
+    @test_throws "no `Float32` equals it" pass_lists(() -> pass_scaled8(W8, x8, Int32(16777217)))
+    message = try
+        pass_lists(() -> pass_scaled8(W8, x8, Int32(-16777219)))
+    catch e
+        sprint(showerror, e)
+    end
+    @test occursin("the stage at $(@__FILE__):", message)
+end
