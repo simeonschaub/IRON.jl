@@ -206,6 +206,7 @@ end
 end
 
 const PASS_GLOBAL_SCALE = 0.5f0
+pass_shadowed(n) = n
 
 @testset "@fuse on an expression" begin
     using IRON: free_variables
@@ -222,6 +223,10 @@ const PASS_GLOBAL_SCALE = 0.5f0
         ), @__MODULE__
     ) == [:n, :f, :Ws]
     @test free_variables(:(x[end] + map(v -> v + c, y)), @__MODULE__) == [:x, :y]
+    # A function of the module that is used as a value is passed: a variable
+    # of the code around the macro may have its name.
+    @test free_variables(:(pass_relu.(W * pass_relu)), @__MODULE__) == [:pass_relu, :W]
+    @test free_variables(:(pass_relu.(W * x) .* PASS_GLOBAL_SCALE), @__MODULE__) == [:W, :x]
 
     # The function of an expression has the variables as arguments, and
     # captures none.
@@ -243,6 +248,14 @@ const PASS_GLOBAL_SCALE = 0.5f0
     @test given === (y, W, x, b) && fieldcount(typeof(g)) == 0
     code = compile_fused(g, IRON.types_of(given))
     @test occursin("f = p -> BFloat16(pass_relu(p + %)), into = true", replace(only(code.stages), r"%\d+" => "%"))
+    # A variable that has the name of a function of the module and is assigned
+    # twice is passed like any other, and not captured in a box.
+    let
+        pass_shadowed = pass_array(BFloat16, 8, 4)
+        pass_shadowed = W
+        g, given = (() -> asked(() -> @fuse y .= BFloat16.(pass_shadowed * x)))()
+        @test given === (y, W, x) && fieldcount(typeof(g)) == 0
+    end
 
     # Arguments that hold no array of the NPU: the expression runs on the host
     # as it is written.

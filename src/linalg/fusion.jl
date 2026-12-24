@@ -484,13 +484,30 @@ end
 # expression takes as arguments, so that the pass over typed code knows their
 # types. Names that are constants of the module `mod` (functions, types,
 # modules) are left out, and so is what a function, a macro call or a quote
-# inside `ex` names: those the function captures as any closure does.
+# inside `ex` names: those the function captures as any closure does. A name
+# of a function of the module that `ex` uses as a value, not only to call it,
+# is an argument all the same: it may be a variable of the code around the
+# macro that has the name of the function, which the macro cannot see, and
+# captured, such a variable can be one that Julia keeps in a box.
 function free_variables(ex, mod::Module)
-    read, bound = Symbol[], Symbol[]
+    read, bound, values = Symbol[], Symbol[], Symbol[]
     free_variables!(read, bound, ex)
+    value_names!(values, ex)
     return filter(unique(read)) do name
-        !(name in bound) && !(isdefined(mod, name) && isconst(mod, name))
+        name in bound && return false
+        (isdefined(mod, name) && isconst(mod, name)) || return true
+        return getglobal(mod, name) isa Function && name in values
     end
+end
+# The names in `ex` that are not the function of a call or of a broadcast.
+function value_names!(values::Vector{Symbol}, ex)
+    ex isa Symbol && return push!(values, ex)
+    (ex isa Expr && !is_opaque(ex)) || return values
+    called = ex.head === :call || (ex.head === :. && length(ex.args) == 2 && Meta.isexpr(ex.args[2], :tuple))
+    for (i, a) in enumerate(ex.args)
+        (called && i == 1 && a isa Symbol) || value_names!(values, a)
+    end
+    return values
 end
 function free_variables!(read::Vector{Symbol}, bound::Vector{Symbol}, ex)
     if ex isa Symbol
