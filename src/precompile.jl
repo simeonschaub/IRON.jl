@@ -52,4 +52,71 @@ function precompile_workload()
     return nothing
 end
 
-ccall(:jl_generating_output, Cint, ()) == 1 && precompile_workload()
+# What a process compiles between the list of stages of a fused function and
+# its first launch on tile kernels: the launches of a layer and of three layers
+# as the planner of products makes them, their tile kernels, the MLIR of the
+# design of each launch, and the runtime sequence and the header of the launch.
+# The placed design is `aiecc`'s, so the columns of the shim tiles are made up.
+function tile_workload()
+    array(T, dims...) = NPUArray{T, length(dims)}(nothing, Array{T}(undef, dims...))
+    lazy(f, args...) = Broadcast.broadcasted(f, args...)
+    function layer(T, W, x, b)
+        logits = lazy(workload_bias, MatMul(W, x), b)
+        bc = T === Float32 ? logits : lazy(T, lazy(workload_activation, logits))
+        fused, _, arguments = fuse(Broadcast.instantiate(bc))
+        h = array(T, size(W, 1), size(x, 2))
+        return Statement(fused, h, MatMul(W, x), arguments), h
+    end
+    x = array(BFloat16, 784, 64)
+    first, h1 = layer(BFloat16, array(BFloat16, 512, 784), x, array(BFloat16, 512))
+    second, h2 = layer(BFloat16, array(BFloat16, 512, 512), h1, array(BFloat16, 512))
+    third, _ = layer(Float32, array(BFloat16, 10, 512), h2, array(BFloat16, 10))
+    for statements in ([first], [first, second, third])
+        arrays, _, launches = schedule(statements)
+        for launch in launches
+            run = launch.tiles
+            run === nothing && continue
+            stages = run.stages
+            given = NPUArray[a for a in arrays[launch.arrays]]
+            kernels = unique(kernel_identity, TileKernel[s.kernel for s in stages])
+            rows = over_rows(kernels) &&
+                rows_pay(
+                map(s -> s.grid, stages), map(s -> own_bytes(s.kernel, map(b -> size(given[b]), s.arrays)), stages),
+                shared_weight(design_streams(kernels)),
+            )
+            design = TileDesign(core_plans(kernels); rows)
+            program = canonical_program(design)
+            generate_mlir(program)
+            shims = Dict{String, Int}(f.name => (i - 1) % 8 for (i, f) in enumerate(fifos(program)))
+            compiled = CompiledTileDesign(
+                design, CompiledProgram(program, UInt8[], UInt32[], nothing, nothing, nothing, nothing, nothing), shims,
+                Dict{UInt, Int}(kernel_identity(k) => i for (i, k) in enumerate(kernels)), Dict{Any, Any}(), ReentrantLock(),
+            )
+            packed = NPUArray[array(BFloat16, 16, weight_columns(p.kernel)) for p in run.packed]
+            all = NPUArray[given; packed]
+            parts = launch_parts(compiled, stage_kinds(compiled, stages), stages, all; whole_stores = true)
+            generate_sequence(parts.program)
+            header_words(design, parts.stages)
+        end
+    end
+    empty!(SCHEDULES)
+    # The kernels and plans are of the session that precompiled.
+    foreach(empty!, (FUSED_KERNELS, KERNELS_FIT, TILE_KERNELS, KERNELS_BY_ID, INTERNED_KERNELS, CORE_PLANS, PROGRAM_BYTES))
+    return nothing
+end
+
+# Julia keeps the code that a workload compiles for methods of other packages,
+# such as Base's for IRON's types, only if a method of this package calls it
+# with types that are known. Most of the code that plans and emits designs is
+# reached by dispatch instead (see `@max_methods` in `IRON.jl`), so everything
+# that is inferred while the workload runs is marked to be kept, as
+# PrecompileTools does it.
+if ccall(:jl_generating_output, Cint, ()) == 1
+    ccall(:jl_tag_newly_inferred_enable, Cvoid, ())
+    try
+        precompile_workload()
+        Base.ScopedValues.with(tile_workload, ON_TILES => true)
+    finally
+        ccall(:jl_tag_newly_inferred_disable, Cvoid, ())
+    end
+end
