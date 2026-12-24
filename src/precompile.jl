@@ -44,6 +44,8 @@ function precompile_workload()
     foreach(statement -> schedule([statement]), (plain, layer, head))
     schedule([layer, Statement(nothing, array(Float32, 16, 20), MatMul(array(BFloat16, 16, 16), h), Any[])])
     empty!(SCHEDULES)
+    # The pass over typed code (`fuse/program.jl`).
+    fused_workload()
     # What was recorded is of the session that precompiled.
     forget_fused!()
     return nothing

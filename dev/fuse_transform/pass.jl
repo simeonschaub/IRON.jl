@@ -228,7 +228,7 @@ if !SKIP[]
     push!(cases, ("lowp", () -> dense(Wm, n.x128, n.bs[1]), () -> ref_dense(Array(Wm), x128, bs[1]), true))
 end
 # `pass.jl <mode> name,name` runs only those.
-MODE == "first" || isempty(get(ARGS, 2, "")) || filter!(c -> c[1] in split(ARGS[2], ','), cases)
+MODE in ("first", "profile") || isempty(get(ARGS, 2, "")) || filter!(c -> c[1] in split(ARGS[2], ','), cases)
 signatures = Dict(
     "dense" => (dense, (n.W1, n.x, n.b1)), "residual" => (residual, (n.Ws[1], n.x128, n.bs[1])),
     "scaled" => (scaled, (n.Ws[1], n.x128, n.bs[1], 0.75f0)), "three" => (three, (n.x, n.W1, n.b1, n.W2, n.b2, n.W3, n.b3)),

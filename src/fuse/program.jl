@@ -968,6 +968,8 @@ function compile_fused(@nospecialize(f), @nospecialize(argtypes::Type{<:Tuple}))
         )
     end
     signature = Tuple{F, Recorder, Int, argtypes}
+    # First, so that the typed code below is made from what this has inferred.
+    inferred = inferred_code(fused_entry, signature, world)
     results = RegionIR.code_structured(fused_entry, signature; profile = :single_exit, interp = FusedInterpreter())
     length(results) == 1 || throw(ProgramError("expected one method of `$f` for $argtypes, found $(length(results))"))
     ir, rettype = only(results)
@@ -990,7 +992,7 @@ function compile_fused(@nospecialize(f), @nospecialize(argtypes::Type{<:Tuple}))
     lowered = sprint(show, MIME"text/plain"(), ir)
     RegionIR.expand_loops!(ir)
     call = program_closure(CC.IRCode(ir))
-    return FusedCode(call, FusedProgram(), slots, world, inferred_code(fused_entry, signature, world), stages, before, marked, after, lowered)
+    return FusedCode(call, FusedProgram(), slots, world, inferred, stages, before, marked, after, lowered)
 end
 
 # What inference with `FusedInterpreter` keeps for the call of `f` with `types`
@@ -1140,3 +1142,18 @@ end
 
 # A fused function called by another is part of the caller's.
 Base.Experimental.@overlay IRONMethodTable @inline fused(raw::F, queued::Q, args::Vararg{Any, N}) where {F, Q, N} = raw(args...)
+
+# What a process compiles before its first fused function runs, for the
+# precompile workload: the pass over a layer that stores and over two layers
+# with an array between them. Only types are needed.
+workload_layer!(y, W, x, b) = (y .= BFloat16.(workload_activation.(W * x .+ b)); y)
+function workload_layers(x, W1, b1, W2, b2)
+    h = BFloat16.(workload_activation.(W1 * x .+ b1))
+    return W2 * h .+ b2
+end
+function fused_workload()
+    M, B = NPUArray{BFloat16, 2}, NPUArray{Float32, 1}
+    compile_fused(workload_layer!, Tuple{M, M, M, B})
+    compile_fused(workload_layers, Tuple{M, M, B, M, B})
+    return nothing
+end
