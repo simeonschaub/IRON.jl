@@ -1087,11 +1087,13 @@ const INT8_PRODUCT_TIME = 2.5e-7
 const INT8_BLOCK_BYTE_TIME = 1.0e-10
 
 # The bytes that all columns of the array together move from and to host memory
-# in a second while they are sent both factors of a product of `Int8` and send
-# its results: 1536x1024 by 1024x192 in tiles of 64 rows took nearly as long
-# without the multiplications, and less without either factor, though each has
-# streams of its own.
-const HOST_BYTE_RATE = 4.9e10
+# in a second for a product of `Int8`: its weights and `x`, as often as they are
+# sent, and its results. Each column could move more on its own. 1536x1024 by
+# 1024x192 in tiles of 64 rows takes 105 us, as long without the multiplications,
+# and 77 without the weights. With any rate from 36 to 49 GB in a second the
+# estimate chooses the same forms for 66 sizes, and with more it misses those
+# that send less in all.
+const HOST_BYTE_RATE = 4.4e10
 
 # How many times as long the streams and the cores take for a round of a column
 # that has more parts of transfers than a shim tile has buffer descriptors, as
