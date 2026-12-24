@@ -539,6 +539,93 @@ function throws(ir::RegionIR.IR, region::RegionIR.Region)
     return length(results) == 1 && RegionIR.type(ir, results[1]) === Union{}
 end
 
+# The types of the operand `o`, and of the arguments of the call `op`.
+operand_type(ir::RegionIR.IR, o) = o isa RegionIR.Value ? RegionIR.type(ir, o) : Core.Typeof(constant_operand(ir, o))
+argument_types(ir::RegionIR.IR, op::RegionIR.Op) = Any[operand_type(ir, o) for o in RegionIR.operands(ir, op, :args)]
+
+# Whether `op` is a call of host code that stays in a fused function: of a
+# method that was not inlined and that neither takes nor returns arrays of
+# the NPU.
+function is_host_call(ir::RegionIR.IR, op::RegionIR.Op)
+    RegionIR.kind(ir, op) == k"julia.invoke" || return false
+    f = called(ir, op)
+    (f === nothing || f isa Core.Builtin || f isa Core.IntrinsicFunction || any(g -> g === f, PASS_FUNCTIONS)) && return false
+    given = Any[argument_types(ir, op)..., (RegionIR.type(ir, r) for r in RegionIR.results(ir, op))...]
+    return !any(T -> concerns_arrays(T, 0), given)
+end
+
+# Whether the host call `op` may do more than compute its result, as Julia's
+# own inference of the method says: write an array or a global, print, or call
+# a function that is known only when it runs. Such a call may write an array
+# that a stage reads, and is called as the session defines it at that time
+# (see `latest_call`).
+function has_effects(ir::RegionIR.IR, op::RegionIR.Op)
+    f, types = called(ir, op), Tuple{argument_types(ir, op)...}
+    follows!(f, types)
+    return !CC.is_effect_free(Base.infer_effects(f, types))
+end
+
+"""
+    latest_call(T, Val(line), f, args...)
+
+What a call of host code with effects is in the code of a fused function:
+`f(args...)` with the methods that are defined when it runs, as a function
+that host code reaches by dispatch may be defined after the fused function
+was compiled. The result is of the type `T`, which is what the code after it
+was compiled for.
+"""
+@noinline function latest_call(::Type{T}, ::Val{line}, f::F, args::Vararg{Any, N}) where {T, line, F, N}
+    result = Base.invokelatest(f, args...)
+    result isa T || throw(
+        ProgramError(
+            "the call of `$f` at $line returned a $(typeof(result)), and the fused function was compiled for a $T"
+        )
+    )
+    return result
+end
+
+# The functions that the pass puts into the code or leaves there as they are.
+const PASS_FUNCTIONS = (
+    fuse_value, fuse_store!, program_reads, program_runs, reshaped, uploaded, new_array, site_value!, site_store!,
+    split_value!, whole_value!, latest_call,
+)
+
+"""
+    lower_host_calls!(ir, problems)
+
+Make every call of host code with effects in `ir` a [`latest_call`](@ref). The
+pass infers a fused function with its own methods for arrays of the NPU, and
+the call runs the methods of the host: where the two do not return the same
+type, the code after the call would be wrong, which is a problem that names
+the line.
+"""
+function lower_host_calls!(ir::RegionIR.IR, problems::Vector{String})
+    found = RegionIR.Op[]
+    RegionIR.walk(op -> is_host_call(ir, op) && push!(found, op), ir)
+    for op in found
+        f, types = called(ir, op), argument_types(ir, op)
+        results = RegionIR.results(ir, op)
+        length(results) == 1 || continue
+        T = RegionIR.type(ir, results[1])
+        native = Base.infer_return_type(f, Tuple{types...})
+        line = program_line(ir, op)
+        if !(native <: T) && typeintersect(native, T) === Union{}
+            push!(
+                problems, "the call of `$f` at $line returns a $native when it runs, and under `@fuse`, where reading                 an array of the NPU is not allowed, its code has the type $T: it reads or indexes an array of the NPU.                 Do that outside of the fused function"
+            )
+            continue
+        end
+        (T === Union{} || !has_effects(ir, op)) && continue
+        call = Any[RegionIR.Literal(T), RegionIR.Literal(Val(Symbol(line))), RegionIR.operand(ir, op, :callee), RegionIR.operands(ir, op, :args)...]
+        signature = Tuple{Type{T}, Val{Symbol(line)}, Core.Typeof(f), types...}
+        precompile(latest_call, Tuple(signature.parameters))
+        follows!(latest_call, signature)
+        mi = Base.method_instance(latest_call, signature)
+        RegionIR.replace!(ir, op, k"julia.invoke", RegionIR.Literal(latest_call), call...; attributes = (; target = mi))
+    end
+    return ir
+end
+
 # What keeps the code of `region` from being a fused function, as messages.
 function program_problems!(problems::Vector{String}, ir::RegionIR.IR, region::RegionIR.Region)
     throws(ir, region) && return problems
@@ -548,7 +635,8 @@ function program_problems!(problems::Vector{String}, ir::RegionIR.IR, region::Re
             f = called(ir, op)
             args = collect(Any, RegionIR.operands(ir, op, :args))
             type(o) = o isa RegionIR.Value ? RegionIR.type(ir, o) : Core.Typeof(constant_operand(ir, o))
-            if f === site_value! || f === site_store! || f === split_value! || f === reshaped || f === uploaded || f === new_array || f isa Core.IntrinsicFunction
+            if f === site_value! || f === site_store! || f === split_value! || f === whole_value! || f === latest_call ||
+                    f === reshaped || f === uploaded || f === new_array || f isa Core.IntrinsicFunction
             elseif f === program_reads || (f === Core.getfield && type(args[1]) <: NPUArray && !is_size_read(ir, op))
                 push!(
                     problems, "the code at $line reads the contents of an array: a fused function computes with sizes, \
@@ -835,13 +923,24 @@ uses as a function of its elements and nothing else uses: the later stage gets
 the expression in place of the array. The result has one operation at most,
 which may be a sum of operations where the first takes the others (see
 [`IRON.adds`](@ref)).
-The two run equally often, and no stage between them stores into an array
-that exists, which may be one that the expression reads.
+The two run equally often, and nothing between them writes an array that
+exists, which may be one that the expression reads: no stage stores into one,
+and no host code is called that has effects (see `has_effects`).
 """
 function join_stages!(ir::RegionIR.IR)
     stages = stage_ops(ir)
-    position = Dict{RegionIR.Op, Int}(op => i for (i, op) in enumerate(stages))
-    stores = Int[i for (i, op) in enumerate(stages) if RegionIR.attributes(ir, op).into]
+    # Where every stage is in the code, and what no join goes across: a store
+    # into an array that exists, and a call of host code that may write one.
+    position, stores, count = Dict{RegionIR.Op, Int}(), Int[], 0
+    RegionIR.walk(ir) do op
+        count += 1
+        if is_stage(ir, op)
+            position[op] = count
+            RegionIR.attributes(ir, op).into && push!(stores, count)
+        elseif is_host_call(ir, op) && has_effects(ir, op)
+            push!(stores, count)
+        end
+    end
     for later in stages
         RegionIR.isalive(ir, later) || continue
         region = RegionIR.def_region(ir, RegionIR.result(ir, later))
@@ -1089,6 +1188,7 @@ function compile_fused(@nospecialize(f), @nospecialize(signature), world::UInt, 
     join_stages!(ir)
     keep_arrays!(ir)
     stage_problems!(problems, ir)
+    lower_host_calls!(ir, problems)
     program_problems!(problems, ir, RegionIR.ROOT)
     (isempty(stage_ops(ir)) && isempty(problems)) && push!(problems, "it has no stage: no product, operation or broadcast of `NPUArray`s")
     isempty(problems) || throw(
