@@ -255,9 +255,11 @@ end
 @inline part_rows(xs::Tile, x, ::Val{:pad}, p::Int, parts::Int) = xs
 # A tile of `Int8` is made zeros where it is, as many whole vectors of each
 # column as there are, then the rest: a loop of plain stores would be a call of
-# `memset` (see `vmove!`). One part that reaches past `x` is padded instead.
+# `memset` (see `vmove!`). One part that reaches past `x` is padded instead, and
+# so is the last of several that would start at other than a whole 32-bit word
+# (see `padded_edge`).
 @inline function part_rows(xs::Tile{Int8, Tuple{Kp, tn}}, x, ::Val{:overlap}, p::Int, parts::Int) where {Kp, tn}
-    (p == parts && parts > 1) || return xs
+    (p == parts && parts > 1 && (size(x, 1) - Kp) % sizeof(UInt32) == 0) || return xs
     twice = Kp * parts - size(x, 1)
     lanes = Kp % ZERO_LANES == 0 ? twice ÷ ZERO_LANES * ZERO_LANES : 0
     for c in 1:tn
@@ -1186,13 +1188,14 @@ end
 The bytes of the arrays of whole tiles that the host copies the weights, `x`
 and the sums of a product of `Int8` as `form` to or from, for a launch: the
 weights and `x` where one part of the weights reaches past `K` (more parts
-end with it, see `parts_edge`), the weights
+end with it, see `parts_edge`) or the last of more would start at other than a
+whole 32-bit word, the weights
 and the sums where the tiles of rows reach past `M` or overlap at other than a
 whole 32-bit word, and `x` and the sums where those of columns of the cores of
 a column reach past their columns, or over bands do not divide them.
 """
 function padded_bytes(form::DenseForm, M::Int, K::Int, N::Int)
-    inner = K < form.Kp
+    inner = K < form.Kp || (K - form.Kp) * sizeof(Int8) % sizeof(UInt32) != 0
     rows = M < form.tm || M * sizeof(Int8) % sizeof(UInt32) != 0
     own = cld(N, CORE_ROWS)
     columns = own < form.tn || (form.kind === :bands && own % form.tn != 0)

@@ -1376,6 +1376,27 @@ if npu_present()
                 @test [s.kernel.f for s in launch.tiles.stages] == [template] && all(isnothing, launch.plan[].launch.padded)
                 IRON.empty_plans!()
             end
+            # Sizes that are not multiples of 4, so that parts, tiles of rows and
+            # groups of columns that end with an array would start at other than
+            # a whole 32-bit word, and the launch pads some of the arrays.
+            narrowed!(y, a, b, c) = @fuse y .= shift_round_saturate.(Int8, relu.(a * b .+ c), 7)
+            for form in (
+                        IRON.DenseForm(32, 8, 256, :columns, 256), IRON.DenseForm(32, 32, 256, :groups, 256),
+                        IRON.DenseForm(32, 32, 256, :bands, 256),
+                    ), (M, K, N) in ((129, 701, 125), (130, 702, 126), (131, 703, 127), (128, 702, 128), (130, 254, 126))
+                form.kind === :bands && K > form.Kp && continue
+                A, B, c = rand(rng, Int8(-9):Int8(9), M, K), rand(rng, Int8(-9):Int8(9), K, N), rand(rng, Int32(-999):Int32(999), M)
+                sums = Int32.(A) * Int32.(B)
+                y, z = NPUArray{Int32}(undef, M, N), NPUArray{Int8}(undef, M, N)
+                Base.ScopedValues.with(IRON.DENSE_FORM => form) do
+                    quiet(() -> on_tile_kernels(() -> product!(y, NPUArray(A), NPUArray(B))))
+                    quiet(() -> on_tile_kernels(() -> narrowed!(z, NPUArray(A), NPUArray(B), NPUArray(c))))
+                end
+                @test Array(y) == sums
+                @test Array(z) == shift_round_saturate.(Int8, max.(sums .+ c, Int32(0)), 7)
+                @test all(l -> l.tiles !== nothing, Iterators.flatten(values(IRON.SCHEDULES)))
+                IRON.empty_plans!()
+            end
             # Weights with long columns, whose bands of rows the columns of the
             # array take in turn: 65 bands, the last of them moved back to end
             # with the weights where they do not divide the rows.
