@@ -357,3 +357,70 @@ end
     IRON.empty_plans!()
     @test !IRON.is_entry_of(entry, r, world)
 end
+
+# Run `f()` with the pass on and its stages written to their lists, which are
+# returned with the result, in place of launches.
+function pass_lists(f)
+    lists = Any[]
+    IRON.LISTS_ONLY[] = lists
+    try
+        result = Base.ScopedValues.with(f, IRON.ON_TILES => true, IRON.FUSE_PASS => true)
+        return result, lists
+    finally
+        IRON.LISTS_ONLY[] = nothing
+    end
+end
+@fuse pass_called!(y, W, x) = (y .= BFloat16.(W * x); y)
+
+@testset "compiled fused code is of the session" begin
+    y, W, x = pass_array(BFloat16, 8, 4), pass_array(BFloat16, 8, 16), pass_array(BFloat16, 16, 4)
+    before = IRON.COMPILED_FUSED[]
+    result, lists = pass_lists(() -> (pass_called!(y, W, x); pass_called!(y, W, x)))
+    @test result === y && length(lists) == 2 && IRON.COMPILED_FUSED[] == before + 1
+    @test first(only(lists[1])) === y
+    # The code is in a table that a session can empty, and no method holds it.
+    @test !isempty(@atomic IRON.CODE_TABLE.slots)
+    IRON.forget_compiled!()
+    @test isempty(@atomic IRON.CODE_TABLE.slots)
+    pass_lists(() -> pass_called!(y, W, x))
+    @test IRON.COMPILED_FUSED[] == before + 2
+
+    # A package that calls a fused function while it is precompiled does not
+    # keep the compiled code in its image: loaded in a new process, the
+    # function is compiled there. Without a device only, as the process loads IRON.
+    if !npu_present()
+        mktempdir() do dir
+            mkpath(joinpath(dir, "FusedInImage", "src"))
+            write(
+                joinpath(dir, "FusedInImage", "src", "FusedInImage.jl"), """
+                module FusedInImage
+                using IRON, BFloat16s
+                array(dims...) = IRON.NPUArray{BFloat16, length(dims)}(nothing, zeros(BFloat16, dims...))
+                @fuse layer!(y, W, x) = (y .= BFloat16.(W * x); y)
+                function work()
+                    y, W, x = array(8, 4), array(8, 16), array(16, 4)
+                    IRON.LISTS_ONLY[] = Any[]
+                    try
+                        Base.ScopedValues.with(IRON.ON_TILES => true, IRON.FUSE_PASS => true) do
+                            layer!(y, W, x) === y && layer!(y, W, x) === y
+                        end
+                    finally
+                        IRON.LISTS_ONLY[] = nothing
+                    end
+                end
+                work() || error("the fused function did not return its array")
+                end
+                """
+            )
+            script = """
+            push!(LOAD_PATH, $(repr(dir)))
+            using IRON
+            before = IRON.COMPILED_FUSED[]
+            using FusedInImage
+            print(FusedInImage.work() && FusedInImage.work(), " ", IRON.COMPILED_FUSED[] - before)
+            """
+            command = `$(Base.julia_cmd()) --startup-file=no --project=$(Base.active_project()) -e $script`
+            @test read(pipeline(command; stderr = devnull), String) == "true 1"
+        end
+    end
+end
