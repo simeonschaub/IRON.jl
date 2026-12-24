@@ -1298,12 +1298,21 @@ end
 """
     host_code(f, argtypes, world) -> Union{Nothing, FusedCode}
 
-The code of a fused function that is code of the host only, without the pass:
-its arguments and what it captured hold no array of the NPU, and in its code
-as Julia infers it for the host nothing has the type of one, as a value or as
-a constant. Such a function, a network called with arrays of the host, is
-not inferred a second time for the pass, which would do that for all the host
-code it calls. `nothing` if it is not known to be such a function.
+The code of a fused function that is code of the host only, without the pass.
+Host code is a call for which both hold:
+
+- the types of its arguments, and of what the function captured, say that
+  they hold no array of the NPU (`may_hold_arrays`: a type that does not say
+  what it holds, such as `Any` or `Vector{Any}`, may hold one);
+- in the function's code as Julia infers it for the host, no value and no
+  constant has the type of an array of the NPU or of an expression over one
+  (`shows_arrays`). What a function that is called and not inlined does
+  inside is not looked at, and a value of unknown type shows nothing.
+
+Such a function, a network called with arrays of the host, is not inferred a
+second time for the pass, which would do that for all the host code it
+calls. It runs on the queue, which has nothing to collect of it. `nothing`
+if the call is not known to be host code: then the pass decides.
 """
 function host_code(@nospecialize(f), @nospecialize(argtypes::Type{<:Tuple}), world::UInt)
     given = Tuple{Any[P <: TypeArgument ? Type{P.parameters[1]} : P for P in argtypes.parameters]...}
