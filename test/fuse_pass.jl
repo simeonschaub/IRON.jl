@@ -250,3 +250,34 @@ const PASS_GLOBAL_SCALE = 0.5f0
     end
     @test occursin("@isdefined", string(block)) || occursin("isdefined", string(block))
 end
+
+# A sum of products under a function: one stage, as the queue has it.
+function pass_summed!(y, A, x, B, z, b)
+    y .= BFloat16.(pass_relu.(A * x .+ B * z .+ b))
+    return y
+end
+pass_summed_normed!(y, A, x, B, z) = (y .= BFloat16.(layernorm(A * x .+ B * z)); y)
+pass_mixed!(y, A, x, W8, x8) = (y .= Float32.(A * x .+ W8 * x8); y)
+
+@testset "sums of operations in a stage" begin
+    y, A, x, b = pass_array(BFloat16, 8, 4), pass_array(BFloat16, 8, 16), pass_array(BFloat16, 16, 4), pass_array(BFloat16, 8)
+    B, z = pass_array(BFloat16, 8, 32), pass_array(BFloat16, 32, 4)
+    text(stage) = replace(stage, r"%\d+" => "%")
+    summed = compile_fused(pass_summed!, typeof((y, A, x, B, z, b)))
+    @test occursin("of = (% * %) + (% * %), f = p -> BFloat16(pass_relu(p + %)), into = true", text(only(summed.stages))) ||
+        occursin("of = % * % + % * %, f = p -> BFloat16(pass_relu(p + %)), into = true", text(only(summed.stages)))
+    r = Recorder()
+    r.kept = Kept(summed.slots)
+    @test call_compiled_code(summed.call, pass_summed!, r, (y, A, x, B, z, b)) === y
+    # One stage, whose product has the other as a further term.
+    @test length(r.kinds) == 1
+    recorded = only(IRON.recorded_stages(r))
+    product = IRON.operation_of(recorded[2])
+    @test product.a === A && product.b === x && length(product.more) == 2 && product.more[1] === B && product.more[2] === z
+    normed = compile_fused(pass_summed_normed!, typeof((y, A, x, B, z)))
+    @test length(normed.stages) == 1 && occursin("f = p -> BFloat16(layernorm(p; eps = 1.0f-5))", only(normed.stages))
+    # Operations that do not take each other stay a stage each.
+    @test !IRON.adds(typeof(IRON.MatMul(A, x)), typeof(IRON.MatMul(pass_array(Int8, 8, 16), pass_array(Int8, 16, 4))))
+    mixed = compile_fused(pass_mixed!, typeof((pass_array(Float32, 8, 4), A, x, pass_array(Int8, 8, 16), pass_array(Int8, 16, 4))))
+    @test length(mixed.stages) == 2
+end

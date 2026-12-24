@@ -95,8 +95,24 @@ function mix_body!(a, x, cache, w, unit, T)
     a.out .= T.(unit * a.x .+ w.W2 * a.h .+ w.c2)
     return a.out
 end
-@fuse attend!(a, x, cache, mask, w, unit, T) = attend_body!(a, x, cache, mask, w, unit, T)
-@fuse mix!(a, x, cache, w, unit, T) = mix_body!(a, x, cache, w, unit, T)
+# Written out, since the queue takes the products from the syntax of the
+# function that `@fuse` is applied to.
+@fuse function attend!(a, x, cache, mask, w, unit, T)
+    queries = reshape(a.q, 128, :)
+    a.p .= T.(softmax(cache.keys * queries .+ unit * mask; dims = 1))
+    a.x .= T.(unit * x .+ cache.values * reshape(a.p, :, size(x, 2)) .+ w.bo)
+    a.z .= T.(layernorm(unit * a.x))
+    a.h .= T.(quick_gelu.(w.W1 * a.z .+ w.c1))
+    a.out .= T.(unit * a.x .+ w.W2 * a.h .+ w.c2)
+    return a.out
+end
+@fuse function mix!(a, x, cache, w, unit, T)
+    a.x .= T.(unit * x .+ cache.values * reshape(a.p, :, size(x, 2)) .+ w.bo)
+    a.z .= T.(layernorm(unit * a.x))
+    a.h .= T.(quick_gelu.(w.W1 * a.z .+ w.c1))
+    a.out .= T.(unit * a.x .+ w.W2 * a.h .+ w.c2)
+    return a.out
+end
 rounded(x) = Float32(BFloat16(x))
 
 on_pass(f) = Base.ScopedValues.with(f, IRON.ON_TILES => true, IRON.FUSE_PASS => true)
@@ -212,14 +228,14 @@ cases = [
         () -> (
             h = deep_map(f32, attend_host);
             attend_body!(attend_arrays(identity, Float32), h.x, h.cache, h.mask, h.w, h.unit, rounded)
-        ), false,
+        ), true,
     ),
     (
         "mix", () -> mix!(mix_a, attend_npu.x, attend_npu.cache, attend_npu.w, attend_npu.unit, BFloat16),
         () -> (
             h = deep_map(f32, attend_host);
             mix_body!(attend_arrays(identity, Float32), h.x, h.cache, h.w, h.unit, rounded)
-        ), false,
+        ), true,
     ),
 ]
 # Weights of 6 bits in MX blocks, on the NPU only.
@@ -304,18 +320,6 @@ if MODE == "host"
         t = @elapsed code = on_pass(() -> IRON.fused_code(g, args...))
         # The launches of the queue, which `check` compares with.
         queued && on_queue(f)
-        if name == "attend"
-            # The pass refuses it when it runs; the queue's launches are built.
-            foreach(s -> println("  ", s), code.stages)
-            println(
-                try
-                    on_pass(f)
-                catch err
-                    sprint(showerror, err)
-                end
-            )
-            continue
-        end
         println("=== ", name, " ===  (pass: ", round(t; digits = 2), " s)")
         println("--- typed code, before the pass")
         print(short(code.before))
