@@ -1293,6 +1293,10 @@ function tile_core_body(keys, pool)
     return body
 end
 
+# Before the generated methods that call it: while IRON itself is precompiled,
+# their code is made in the world of their definition.
+unval(::Type{Val{X}}) where {X} = X
+
 # The program takes its buffers one by one: a core's program has no tuples.
 # A core of a design none of whose kernels loads a shared tile has no stream
 # for them.
@@ -1310,7 +1314,6 @@ for n in 0:TILE_POOL
         return tile_core_body(unval(keys), $(QuoteNode(pool)))
     end
 end
-unval(::Type{Val{X}}) where {X} = X
 
 # --- emitting the operations ------------------------------------------------------------
 
