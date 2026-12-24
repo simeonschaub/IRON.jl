@@ -671,8 +671,11 @@ function lower_host_calls!(ir::RegionIR.IR, problems::Vector{String})
 end
 
 # What keeps the code of `region` from being a fused function, as messages.
-function program_problems!(problems::Vector{String}, ir::RegionIR.IR, region::RegionIR.Region)
-    throws(ir, region) && return problems
+# Code that ends by throwing (`thrown`) makes the message of an error from
+# values of any type, with calls that are known only when it runs: it may do
+# that, and like all other code it may not read an array of the NPU.
+function program_problems!(problems::Vector{String}, ir::RegionIR.IR, region::RegionIR.Region, thrown::Bool = false)
+    thrown |= throws(ir, region)
     for op in RegionIR.ops(ir, region)
         line = program_line(ir, op)
         if is_call(ir, op)
@@ -694,7 +697,7 @@ function program_problems!(problems::Vector{String}, ir::RegionIR.IR, region::Re
                 )
             elseif f === fuse_value || f === fuse_store!
                 push!(problems, "the expression at $line is not one that the pass can read: its type is $(type(args[1]))")
-            elseif f in PURE_BUILTINS
+            elseif f in PURE_BUILTINS || thrown
             elseif f === nothing
                 push!(
                     problems, "the call at $line is of a function that the types of the arguments do not give: a fused \
@@ -723,10 +726,10 @@ function program_problems!(problems::Vector{String}, ir::RegionIR.IR, region::Re
                 end
             end
         elseif is_stage(ir, op)
-        elseif RegionIR.kind(ir, op) == k"julia.foreigncall"
+        elseif RegionIR.kind(ir, op) == k"julia.foreigncall" && !thrown
             push!(problems, "the code at $line calls C: a fused function computes with sizes, integers and numbers only")
         end
-        foreach(sub -> program_problems!(problems, ir, sub), RegionIR.regions(ir, op))
+        foreach(sub -> program_problems!(problems, ir, sub, thrown), RegionIR.regions(ir, op))
     end
     return problems
 end

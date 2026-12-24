@@ -530,3 +530,24 @@ end
     _, lists = pass_lists(() -> pass_doubled_int(W8, x8))
     @test length(only(lists)) == 2 && only(lists)[1][2] isa IRON.MatMul
 end
+
+# Code that makes the message of an error.
+@fuse function pass_sized!(y, W, x)
+    size(W, 2) == size(x, 1) || error("sizes: ", size(W), " and ", size(x), " in ", typeof(y))
+    y .= BFloat16.(W * x)
+    return y
+end
+@fuse function pass_shown!(y, W, x)
+    size(W, 2) == size(x, 1) || error("sizes, and an element: ", Array(W)[1])
+    y .= BFloat16.(W * x)
+    return y
+end
+
+@testset "branches that throw" begin
+    y, W, x = pass_array(BFloat16, 8, 4), pass_array(BFloat16, 8, 8), pass_array(BFloat16, 8, 4)
+    # The message of an error is made of values of any type.
+    @test first(pass_lists(() -> pass_sized!(y, W, x))) === y
+    @test_throws "sizes: (8, 8) and (4, 4) in " pass_lists(() -> pass_sized!(y, W, pass_array(BFloat16, 4, 4)))
+    # Reading an array of the NPU for it is refused with the line, as it is everywhere.
+    @test_throws r"the code at .*fuse_pass.jl:\d+ reads the contents of an array" pass_lists(() -> pass_shown!(y, W, x))
+end
