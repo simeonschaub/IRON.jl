@@ -6,7 +6,7 @@
 #   pass.jl errors          what the pass refuses, NPU hidden
 using IRON, NNlib, BFloat16s, Random, LinearAlgebra, Statistics, Printf
 using IRON: nt, NPUArray
-using NNlib: relu
+using NNlib: relu, softmax
 const MODE = get(ARGS, 1, "host")
 
 # --- the examples --------------------------------------------------------------------------
@@ -55,6 +55,19 @@ nt.default_tiles(::typeof(added!), y, a, b, f) = (size(a, 1), 16)
 nt.default_grid(::typeof(added!), y, a, b, f, tiles) = (cld(size(a, 2), 16),)
 @fuse custom(a, b, bias, s) = BFloat16.(relu.(added(a, b) .+ bias) .* s .+ a)
 
+# What else the cores of a product or a convolution compute with it.
+@fuse convolved(x, w, b) = BFloat16.(NNlib.maxpool(relu.(NNlib.conv(x, w) .+ b), (2, 2)))
+@fuse classify(W, x, b) = softmax(W * x .+ b; dims = 1)
+@fuse normed(W, x, b) = BFloat16.(layernorm(W * x .+ b))
+@fuse function shares(W, x, b)
+    h = relu.(W * x .+ b)
+    return h ./ sum(h; dims = 1)
+end
+# `Int8` matrices, with the sums scaled back by a shift.
+@fuse quantized(W, x, b, shift) = shift_round_saturate.(Int8, relu.(W * x .+ b), shift)
+# A fused function that calls fused functions.
+@fuse nested(x, W1, b1, W2, b2) = dense(W2, dense(W1, x, b1), b2)
+
 on_pass(f) = Base.ScopedValues.with(f, IRON.ON_TILES => true, IRON.FUSE_PASS => true)
 on_queue(f) = Base.ScopedValues.with(f, IRON.ON_TILES => true)
 bf(dims...) = BFloat16.(rand(MersenneTwister(sum(dims)), Float32, dims...) .- 0.5f0)
@@ -91,7 +104,11 @@ function ref_deep(x, Ws, bs, s)
     end
     return h
 end
+X4, K4, kb = bf(28, 28, 1, 8), bf(5, 5, 1, 6) ./ 4, bf(1, 1, 6)
+i8(dims...) = rand(MersenneTwister(sum(dims)), Int8(-8):Int8(8), dims...)
+W8, x8, b8 = i8(64, 128), i8(128, N), Int32.(i8(64))
 const n = (;
+    X4 = npu(X4), K4 = npu(K4), kb = npu(kb), W8 = npu(W8), x8 = npu(x8), b8 = npu(b8),
     x = npu(x784), x128 = npu(x128), W1 = npu(W1), b1 = npu(b1), W2 = npu(W2), b2 = npu(b2), W3 = npu(W3), b3 = npu(b3),
     Ws = map(npu, Ws), bs = map(npu, bs), A = npu(A), B = npu(B),
 )
@@ -116,11 +133,37 @@ cases = [
         "custom", () -> custom(n.A, n.B, n.bs[1], 0.25f0),
         () -> BFloat16.(relu.(f32(A) .+ f32(B) .+ f32(bs[1])) .* 0.25f0 .+ f32(A)), false,
     ),
+    (
+        "convolved", () -> convolved(n.X4, n.K4, n.kb),
+        () -> BFloat16.(NNlib.maxpool(relu.(NNlib.conv(f32(X4), f32(K4)) .+ f32(kb)), (2, 2))), true,
+    ),
+    ("classify", () -> classify(n.W3, n.x128, n.b3), () -> softmax(f32(W3) * f32(x128) .+ f32(b3); dims = 1), true),
+    ("normed", () -> normed(n.Ws[1], n.x128, n.bs[1]), () -> BFloat16.(layernorm(f32(Ws[1]) * f32(x128) .+ f32(bs[1]))), true),
+    (
+        "shares", () -> shares(n.Ws[1], n.x128, n.bs[1]),
+        () -> (h = relu.(f32(Ws[1]) * f32(x128) .+ f32(bs[1])); h ./ sum(h; dims = 1)), false,
+    ),
+    (
+        "quantized", () -> quantized(n.W8, n.x8, n.b8, 4),
+        () -> shift_round_saturate.(Int8, relu.(Int32.(W8) * Int32.(x8) .+ b8), 4), true,
+    ),
+    ("nested", () -> nested(n.x, n.W1, n.b1, n.W2, n.b2), () -> ref_dense(W2, ref_dense(W1, x784, b1), b2), true),
 ]
+# Weights of 6 bits in MX blocks, on the NPU only.
+if !SKIP[]
+    using Microfloats
+    const Wm = IRON.QuantizedMatrix{MX{Float6_E2M3FN}}(f32(Ws[1]))
+    push!(cases, ("lowp", () -> dense(Wm, n.x128, n.bs[1]), () -> ref_dense(Array(Wm), x128, bs[1]), true))
+end
+# `pass.jl <mode> name,name` runs only those.
+MODE == "first" || isempty(get(ARGS, 2, "")) || filter!(c -> c[1] in split(ARGS[2], ','), cases)
 signatures = Dict(
     "dense" => (dense, (n.W1, n.x, n.b1)), "residual" => (residual, (n.Ws[1], n.x128, n.bs[1])),
     "scaled" => (scaled, (n.Ws[1], n.x128, n.bs[1], 0.75f0)), "three" => (three, (n.x, n.W1, n.b1, n.W2, n.b2, n.W3, n.b3)),
     "deep" => (deep, (n.x128, n.Ws, n.bs, 0.75f0)), "custom" => (custom, (n.A, n.B, n.bs[1], 0.25f0)),
+    "convolved" => (convolved, (n.X4, n.K4, n.kb)), "classify" => (classify, (n.W3, n.x128, n.b3)),
+    "normed" => (normed, (n.Ws[1], n.x128, n.bs[1])), "shares" => (shares, (n.Ws[1], n.x128, n.bs[1])),
+    "quantized" => (quantized, (n.W8, n.x8, n.b8, 4)), "nested" => (nested, (n.x, n.W1, n.b1, n.W2, n.b2)),
 )
 
 function launches_of(run, f)

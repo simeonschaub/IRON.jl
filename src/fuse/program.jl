@@ -53,6 +53,21 @@ struct Lazy{F, A <: Tuple}
     args::A
 end
 
+"""
+    IRON.Keyworded{F}()
+
+In a [`IRON.Lazy`](@ref), the function of type `F` called with keyword
+arguments, which are the first of the arguments, as a `NamedTuple`.
+"""
+struct Keyworded{F} end
+@inline keyworded(f::F, keywords::NamedTuple, args::Vararg{Any, N}) where {F, N} = Lazy(Keyworded{Core.Typeof(f)}(), (keywords, args...))
+
+# The function that a `Lazy` of the function type `F` calls.
+lazy_function(@nospecialize(F)) = F <: Keyworded ? lazy_function(F.parameters[1]) : F <: Type ? F.parameters[1] : F.instance
+# Whether it is a function of an operation that runs in the cores of the
+# operation (see `fuses`), and no operation itself.
+fuses_lazily(@nospecialize(F)) = fuses(lazy_function(F))
+
 @inline value_of(x::Operation{T, N}) where {T, N} = fuse_value(x, T, Val(N))
 @inline value_of(bc::Broadcast.Broadcasted{<:Broadcast.AbstractArrayStyle{N}}) where {N} =
     fuse_value(bc, Broadcast.combine_eltypes(bc.f, bc.args), Val(N))
@@ -64,6 +79,14 @@ Base.Experimental.@overlay IRONMethodTable @inline Broadcast.materialize!(dest::
     fuse_store!(dest, bc)
 Base.Experimental.@overlay IRONMethodTable @inline Base.copy(op::Operation) = value_of(op)
 Base.Experimental.@overlay IRONMethodTable @inline Base.copyto!(dest::NPUArray, op::Operation) = fuse_store!(dest, op)
+
+# The functions of a product that its cores compute with it.
+@inline column_value(f::F, x::NPUArray{T, 2}, dims) where {F, T} =
+    dims == 1 ? fuse_value(keyworded(f, (; dims = 1), x), T, Val(2)) : program_reads(x)::NPUArray{T, 2}
+Base.Experimental.@overlay IRONMethodTable @inline Base.sum(x::NPUArray{<:Any, 2}; dims = :) = column_value(sum, x, dims)
+Base.Experimental.@overlay IRONMethodTable @inline Base.maximum(x::NPUArray{<:Any, 2}; dims = :) = column_value(maximum, x, dims)
+Base.Experimental.@overlay IRONMethodTable @inline layernorm(x::NPUArray{T, 2}; eps::Real = 1.0f-5) where {T <: AbstractFloat} =
+    fuse_value(keyworded(layernorm, (; eps = Float32(eps)), x), T, Val(2))
 
 # What a fused function may not do: read what the NPU computes.
 @noinline program_reads(a::NPUArray) = PROGRAM_RESULT[]
@@ -78,10 +101,12 @@ Base.Experimental.@overlay IRONMethodTable @inline Base.size(a::NPUArray, d::Int
 
 # The expression of a stage as a type: the leaf `I` of the stage (an array or a
 # number), a constant (`Lit`), a broadcast call, a `Lazy` call, the fields of
-# an operation or another struct, and a `Ref`.
+# an operation or another struct, and a `Ref`. `Fz` is a `Lazy` call of a function
+# of an operation that the cores of the operation compute with it (see `fuses`).
 struct Leaf{I} end
 struct Bc{F, A <: Tuple} end
 struct Lz{F, A <: Tuple} end
+struct Fz{F, A <: Tuple} end
 struct Op{T, A <: Tuple} end
 struct Rf{C} end
 
@@ -97,12 +122,22 @@ struct Site{T} end
 function site_code(@nospecialize(T))
     T <: Leaf && return :(leaves[$(T.parameters[1])])
     T <: Lit && return QuoteNode(T.parameters[1])
-    T <: Rf && return :(Ref($(site_code(T.parameters[1]))))
+    if T <: Rf
+        C = T.parameters[1]
+        # A type keeps its name in the type of the expression.
+        (C <: Lit && C.parameters[1] isa Type) && return :(Base.RefValue{Type{$(C.parameters[1])}}($(C.parameters[1])))
+        return :(Ref($(site_code(C))))
+    end
     F, A = T.parameters
     children = map(site_code, A.parameters)
     T <: Op && return Expr(:new, F, children...)
-    f = F <: Type ? F.parameters[1] : F.instance
-    return T <: Bc ? :(Broadcast.broadcasted($f, $(children...))) : :(lazy_call($f, $(children...)))
+    f = lazy_function(F)
+    T <: Bc && return :(Broadcast.broadcasted($f, $(children...)))
+    # A function of an operation takes an expression over the operation as
+    # one that is not computed.
+    T <: Fz && (children = Any[C <: Bc ? :(unevaluated_value($c)) : c for (C, c) in zip(A.parameters, children)])
+    F <: Keyworded && return :(lazy_call($f, $(children[2:end]...); $(children[1])...))
+    return :(lazy_call($f, $(children...)))
 end
 @generated (::Site{T})(leaves::Vararg{Any, N}) where {T, N} = site_code(T)
 
@@ -117,7 +152,7 @@ function show_tree(io::IO, @nospecialize(T))
         print(io, ")")
     else
         F, A = T.parameters
-        print(io, T <: Op ? nameof(F) : F <: Type ? F.parameters[1] : nameof(F.instance), T <: Bc ? ".(" : "(")
+        print(io, T <: Op ? nameof(F) : nameof(lazy_function(F)), T <: Bc ? ".(" : "(")
         for (i, C) in enumerate(A.parameters)
             i > 1 && print(io, ", ")
             show_tree(io, C)
@@ -130,6 +165,7 @@ Base.show(io::IO, ::Site{T}) where {T} = (print(io, "stage "); show_tree(io, T))
 
 # The object and its size.
 @inline instantiated(x::Broadcast.Broadcasted) = Broadcast.instantiate(x)
+@inline instantiated(x::Unevaluated) = x.broadcast
 @inline instantiated(x) = x
 @inline result_size(x::Broadcast.Broadcasted) = map(length, axes(x))
 @inline result_size(x) = size(x)
@@ -238,8 +274,19 @@ Base.showerror(io::IO, e::ProgramError) = print(io, "IRON: ", e.msg)
 # The expression of a stage while a pass works on it, with operands of the IR
 # as its leaves: `(:bc, F, children)`, `(:lz, F, children)`,
 # `(:op, T, children)`, `(:ref, child)`, `(:lit, value)`, `(:leaf, operand)`.
-operations(tree) = tree[1] in (:lz, :op) ? 1 : tree[1] === :bc ? sum(operations, tree[3]; init = 0) :
-    tree[1] === :ref ? operations(tree[2]) : 0
+# The operations in it are counted, the same one twice as one.
+operations(tree) = length(operations!(Any[], tree))
+function operations!(found::Vector{Any}, tree)
+    kind = tree[1]
+    if kind === :op || kind === :lz
+        any(isequal(tree), found) || push!(found, tree)
+    elseif kind === :bc || kind === :fz
+        foreach(c -> operations!(found, c), tree[3])
+    elseif kind === :ref
+        operations!(found, tree[2])
+    end
+    return found
+end
 
 is_literal(@nospecialize(c)) = c isa Type || c isa Symbol || (isbits(c) && !(c isa Ptr))
 
@@ -262,7 +309,7 @@ function expression_tree(ir::RegionIR.IR, o, problems::Vector{String}, line::Str
             )
             args = tuple_elements(ir, fields[T <: Lazy ? 2 : 3])
             args === nothing && (push!(problems, "the arguments of the expression at $line are not known"); args = Any[])
-            return (T <: Lazy ? :lz : :bc, F, children(args))
+            return (T <: Lazy ? (fuses_lazily(F) ? :fz : :lz) : :bc, F, children(args))
         elseif T <: Operation
             return (:op, T, children(fields))
         elseif T <: Base.RefValue
@@ -278,7 +325,7 @@ function tree_of(@nospecialize(T), leaves::Vector{Any})
     T <: Lit && return (:lit, T.parameters[1])
     T <: Rf && return (:ref, tree_of(T.parameters[1], leaves))
     F, A = T.parameters
-    return (T <: Bc ? :bc : T <: Lz ? :lz : :op, F, Any[tree_of(C, leaves) for C in A.parameters])
+    return (T <: Bc ? :bc : T <: Lz ? :lz : T <: Fz ? :fz : :op, F, Any[tree_of(C, leaves) for C in A.parameters])
 end
 
 # The elements of the tuple that the operand `o` is.
@@ -301,7 +348,8 @@ function tree_type!(leaves::Vector{Any}, tree)
         return Leaf{place!(leaves, tree[2])}
     end
     children = Tuple{Any[tree_type!(leaves, c) for c in tree[3]]...}
-    return kind === :bc ? Bc{tree[2], children} : kind === :lz ? Lz{tree[2], children} : Op{tree[2], children}
+    return kind === :bc ? Bc{tree[2], children} : kind === :lz ? Lz{tree[2], children} :
+        kind === :fz ? Fz{tree[2], children} : Op{tree[2], children}
 end
 
 # Whether code of the region `to` runs once at most for every time that code of
@@ -491,14 +539,22 @@ expression(::ShownFunction{T}) where {T} = T
 
 # The operation in the expression `T`, or `nothing`.
 function operation_node(@nospecialize(T))
-    (T <: Lz || T <: Op) && return T
+    (T <: Op || T <: Lz) && return T
     T <: Rf && return operation_node(T.parameters[1])
-    T <: Bc || return nothing
+    (T <: Bc || T <: Fz) || return nothing
     for C in T.parameters[2].parameters
         found = operation_node(C)
         found === nothing || return found
     end
     return nothing
+end
+
+# Whether a function of an operation (see `fuses`) is in `T`.
+function calls_function(@nospecialize(T))
+    T <: Rf && return calls_function(T.parameters[1])
+    T <: Fz && return true
+    T <: Bc || return false
+    return any(calls_function, T.parameters[2].parameters)
 end
 
 const INFIX = (:+, :-, :*, :/)
@@ -513,8 +569,9 @@ function show_expression(io::IO, @nospecialize(T), inner, nested::Bool = false)
         show_expression(io, T.parameters[1], inner, nested)
     else
         F, A = T.parameters
-        name = T <: Op ? nameof(F) : F <: Type ? nameof(F.parameters[1]) : nameof(F.instance)
-        children = A.parameters
+        name = T <: Op ? nameof(F) : nameof(lazy_function(F))
+        children = collect(Any, A.parameters)
+        keywords = F <: Keyworded ? popfirst!(children) : nothing
         if name in INFIX && length(children) == 2
             nested && print(io, "(")
             show_expression(io, children[1], inner, true)
@@ -526,6 +583,15 @@ function show_expression(io::IO, @nospecialize(T), inner, nested::Bool = false)
             for (i, C) in enumerate(children)
                 i > 1 && print(io, ", ")
                 show_expression(io, C, inner)
+            end
+            if keywords !== nothing && keywords <: Lit
+                for (i, (k, v)) in enumerate(pairs(keywords.parameters[1]))
+                    print(io, i == 1 ? "; " : ", ", k, " = ", repr(v))
+                end
+            elseif keywords !== nothing
+                print(io, "; ")
+                show_expression(io, keywords, inner)
+                print(io, "...")
             end
             print(io, ")")
         end
@@ -592,7 +658,7 @@ function join_tree(joined, tree)
         found = joined(tree[2])
         return found === nothing ? tree : found
     end
-    kind === :bc && return (:bc, tree[2], Any[join_tree(joined, c) for c in tree[3]])
+    (kind === :bc || kind === :fz) && return (kind, tree[2], Any[join_tree(joined, c) for c in tree[3]])
     return tree
 end
 
@@ -610,29 +676,57 @@ function join_stages!(ir::RegionIR.IR)
     position = Dict{RegionIR.Op, Int}(op => i for (i, op) in enumerate(stages))
     stores = Int[i for (i, op) in enumerate(stages) if RegionIR.attributes(ir, op).into]
     for later in stages
-        tree, dest, attributes = stage_parts(ir, later)
-        own = operations(tree)
-        gone = RegionIR.Op[]
+        RegionIR.isalive(ir, later) || continue
         region = RegionIR.def_region(ir, RegionIR.result(ir, later))
-        tree = join_tree(tree) do o
-            o isa RegionIR.Value || return nothing
-            earlier = RegionIR.defining_op(ir, o)
-            (earlier !== nothing && is_stage(ir, earlier) && earlier != later) || return nothing
-            RegionIR.attributes(ir, earlier).into && return nothing
-            RegionIR.nuses(ir, o) == 1 || return nothing
-            runs_once_before(ir, RegionIR.def_region(ir, o), region) || return nothing
-            any(i -> position[earlier] < i < position[later], stores) && return nothing
-            inner = first(stage_parts(ir, earlier))
-            own + operations(inner) <= 1 || return nothing
-            own += operations(inner)
-            push!(gone, earlier)
-            return inner
+        # Again after every join: a stage that two stages used may then be used
+        # by one, as in `x ./ sum(x; dims = 1)`.
+        while true
+            tree, dest, attributes = stage_parts(ir, later)
+            own = operations(tree)
+            gone = Dict{RegionIR.Op, Any}()
+            tree = join_tree(tree) do o
+                o isa RegionIR.Value || return nothing
+                earlier = RegionIR.defining_op(ir, o)
+                (earlier !== nothing && is_stage(ir, earlier) && earlier != later) || return nothing
+                haskey(gone, earlier) && return gone[earlier]
+                RegionIR.attributes(ir, earlier).into && return nothing
+                all(==(later), RegionIR.users(ir, o)) || return nothing
+                runs_once_before(ir, RegionIR.def_region(ir, o), region) || return nothing
+                any(i -> position[earlier] < i < position[later], stores) && return nothing
+                inner = first(stage_parts(ir, earlier))
+                own + operations(inner) <= 1 || return nothing
+                own += operations(inner)
+                return gone[earlier] = inner
+            end
+            isempty(gone) && break
+            set_stage!(ir, later, tree, dest, attributes.kept)
+            foreach(op -> RegionIR.erase!(ir, op), keys(gone))
         end
-        isempty(gone) && continue
-        set_stage!(ir, later, tree, dest, attributes.kept)
-        foreach(op -> RegionIR.erase!(ir, op), gone)
     end
     return ir
+end
+
+# A function of an operation (see `fuses`) that has no operation to run with.
+function stage_problems!(problems::Vector{String}, ir::RegionIR.IR)
+    for op in stage_ops(ir)
+        lonely_calls!(problems, first(stage_parts(ir, op)), program_line(ir, op))
+    end
+    return problems
+end
+function lonely_calls!(problems::Vector{String}, tree, line::String)
+    kind = tree[1]
+    kind === :ref && return lonely_calls!(problems, tree[2], line)
+    (kind === :bc || kind === :fz) || return problems
+    if kind === :fz && operations(tree) == 0
+        push!(
+            problems, "`$(nameof(lazy_function(tree[2])))` at $line is applied to an array: under `@fuse` the cores of a \
+            product or a convolution compute it with their operation, so its argument has to be an expression over one \
+            that this function computes and uses nowhere else"
+        )
+        return problems
+    end
+    foreach(c -> lonely_calls!(problems, c, line), tree[3])
+    return problems
 end
 
 """
@@ -659,7 +753,7 @@ function around(@nospecialize(T), @nospecialize(inner))
     T <: Rf && return Rf{around(T.parameters[1], inner)}
     F, A = T.parameters
     children = Tuple{Any[around(C, inner) for C in A.parameters]...}
-    return T <: Bc ? Bc{F, children} : T <: Lz ? Lz{F, children} : Op{F, children}
+    return T <: Bc ? Bc{F, children} : T <: Lz ? Lz{F, children} : T <: Fz ? Fz{F, children} : Op{F, children}
 end
 
 """
@@ -682,7 +776,7 @@ function lower_stages!(ir::RegionIR.IR, recorder)
         slot = attributes.kept ? (slots += 1) : 0
         E, N = RegionIR.Literal(eltype(A)), RegionIR.Literal(Val(ndims(A)))
         inner = operation_node(T)
-        if inner === nothing || inner === T
+        if inner === nothing || inner === T || calls_function(T)
             site = RegionIR.Literal(Site{T}())
             target = attributes.into ? site_store! : site_value!
             call = attributes.into ? Any[recorder, site, dest, given...] : Any[recorder, site, RegionIR.Literal(slot), E, N, given...]
@@ -735,6 +829,7 @@ function compile_fused(@nospecialize(f), @nospecialize(argtypes::Type{<:Tuple}))
     marked = fused_text(ir)
     join_stages!(ir)
     keep_arrays!(ir)
+    stage_problems!(problems, ir)
     program_problems!(problems, ir, RegionIR.ROOT)
     (isempty(stage_ops(ir)) && isempty(problems)) && push!(problems, "it has no stage: no product, operation or broadcast of `NPUArray`s")
     isempty(problems) || throw(

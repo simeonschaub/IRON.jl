@@ -23,6 +23,17 @@ function pass_given_on(W, x, V)
     mul!(h, V, BFloat16.(h .+ h))
     return h
 end
+# Functions of a product that its cores compute with it.
+function pass_shares(W, x, b)
+    h = pass_relu.(W * x .+ b)
+    return h ./ sum(h; dims = 1)
+end
+pass_normed(W, x, b) = BFloat16.(layernorm(W * x .+ b))
+pass_sums(x) = x ./ sum(x; dims = 1)
+pass_quantized!(y, W, x, b, shift) = (y .= shift_round_saturate.(Int8, pass_relu.(W * x .+ b), shift); y)
+# Fused functions that a fused function calls are part of it.
+@fuse pass_fused_layer(W, x, b) = BFloat16.(pass_relu.(W * x .+ b))
+@fuse pass_fused_two(W, V, x, b) = pass_fused_layer(V, pass_fused_layer(W, x, b), b)
 pass_reads(W, x) = Array(W * x)
 const PASS_CALLS = Ref(0)
 pass_counts(W, x) = (PASS_CALLS[] += 1; BFloat16.(W * x))
@@ -72,6 +83,32 @@ pass_counts(W, x) = (PASS_CALLS[] += 1; BFloat16.(W * x))
     @test occursin("kept = true", chain.stages[1]) && occursin("kept = false", chain.stages[2]) && chain.slots == 3
     given_on = compile_fused(pass_given_on, typeof((W, x, pass_array(BFloat16, 8, 8))))
     @test occursin("kept = false", given_on.stages[1]) && occursin("into = true", given_on.stages[end])
+
+    # The sums of the columns are part of the stage of the product, which is
+    # then in it twice and is one operation.
+    shares = compile_fused(pass_shares, typeof((W, x, b)))
+    @test count("npu.fused", shares.marked) == 4
+    @test occursin("of = %6 * %7, f = p -> pass_relu(p + %8) / sum(pass_relu(p + %8); dims = 1)", only(shares.stages))
+    @test occursin("site_value!", shares.lowered)
+    normed = compile_fused(pass_normed, typeof((W, x, b)))
+    @test occursin("f = p -> BFloat16(layernorm(p + %8; eps = 1.0f-5))", only(normed.stages))
+    # Of an array that no operation of the function computes, they are an error.
+    @test_throws "`sum` at" compile_fused(pass_sums, typeof((x,)))
+
+    # A type among the arguments of a broadcast is part of the stage's type.
+    W8, x8, b32 = pass_array(Int8, 8, 16), pass_array(Int8, 16, 4), pass_array(Int32, 8)
+    y8 = pass_array(Int8, 8, 4)
+    quantized = compile_fused(pass_quantized!, typeof((y8, W8, x8, b32, 4)))
+    @test occursin("f = p -> shift_round_saturate(Int8, pass_relu(p + %9), %10)", only(quantized.stages))
+    r8 = Recorder()
+    r8.kept = Kept(quantized.slots)
+    @test call_compiled_code(quantized.call, pass_quantized!, r8, (y8, W8, x8, b32, 4)) === y8
+    @test occursin("RefValue{Type{Int8}}", string(only(r8.kinds)))
+
+    two = Base.ScopedValues.with(IRON.ON_TILES => true, IRON.FUSE_PASS => true) do
+        IRON.fused_code(pass_fused_two, W, pass_array(BFloat16, 8, 8), x, b)
+    end
+    @test length(two.stages) == 2 && occursin("kept = true", two.stages[1])
 
     # What a fused function may not do is an error that names the line.
     @test_throws "reads the contents of an array" compile_fused(pass_reads, typeof((W, x)))
