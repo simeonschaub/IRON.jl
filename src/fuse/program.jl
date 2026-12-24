@@ -1193,44 +1193,28 @@ fused_text(ir::RegionIR.IR) = join(map(named_leaves, split(sprint(show, MIME"tex
 """
     FusedInterpreter(; world)
 
-The interpreter that infers a fused function, with the methods of
-[`FusedMethodTable`](@ref). A kernel is one function on a core, so
-`IRONInterpreter` inlines every call. A fused function is host code around
+The interpreter that infers a fused function: an [`IRONInterpreter`](@ref) with
+the methods of [`FusedMethodTable`](@ref) and `fused` set. A kernel is one
+function on a core, so its interpreter inlines every call. A fused function is host code around
 operations on arrays: the pass has to see every one of those, so a call whose
 arguments have to do with arrays of the NPU is inlined whatever its size, and
 every other call as Julia inlines it. Inlining all of them makes the code of a
 function that prints or iterates over untyped containers too large to compile.
 """
-const FusedInferenceCache = isdefined(CC, :InferenceCache) ? CC.InferenceCache : Vector{CC.InferenceResult}
-struct FusedInterpreter <: CC.AbstractInterpreter
-    world::UInt
-    method_table::CC.CachedMethodTable{CC.OverlayMethodTable}
-    inf_cache::FusedInferenceCache
-    inf_params::CC.InferenceParams
-    opt_params::CC.OptimizationParams
-end
 function FusedInterpreter(; world::UInt = Base.get_world_counter())
     table = CC.CachedMethodTable(CC.OverlayMethodTable(world, FusedMethodTable))
-    return FusedInterpreter(world, table, FusedInferenceCache(), CC.InferenceParams(), CC.OptimizationParams())
+    cache = isdefined(CC, :InferenceCache) ? CC.InferenceCache() : CC.InferenceResult[]
+    return IRONInterpreter(true, world, table, cache, CC.InferenceParams(), CC.OptimizationParams())
 end
-CC.InferenceParams(interp::FusedInterpreter) = interp.inf_params
-CC.OptimizationParams(interp::FusedInterpreter) = interp.opt_params
-CC.get_inference_cache(interp::FusedInterpreter) = interp.inf_cache
-CC.method_table(interp::FusedInterpreter) = interp.method_table
-CC.cache_owner(::FusedInterpreter) = FusedCacheToken()
-CC.get_inference_world(interp::FusedInterpreter) = interp.world
-CC.may_discard_trees(::FusedInterpreter) = false
+# Keeps what is inferred for fused functions apart from the kernels' and the host's.
 struct FusedCacheToken end
-@static if !isdefined(CC, :InferenceCache)
-    CC.lock_mi_inference(::FusedInterpreter, ::Core.MethodInstance) = nothing
-    CC.unlock_mi_inference(::FusedInterpreter, ::Core.MethodInstance) = nothing
-end
 
 function CC.src_inlining_policy(
-        ::FusedInterpreter, mi::Core.MethodInstance, @nospecialize(src), @nospecialize(info::CC.CallInfo),
+        interp::IRONInterpreter, mi::Core.MethodInstance, @nospecialize(src), @nospecialize(info::CC.CallInfo),
         stmt_flag::UInt32,
     )
     mi.def isa Method && CC.hasgenerator(mi) && !CC.may_invoke_generator(mi) && return false
+    interp.fused || return CC.src_inlining_policy(interp, src, info, stmt_flag)
     src isa CC.OptimizationState && (src = src.src)
     src isa CC.MaybeCompressed || return src isa CC.IRCode
     CC.is_stmt_inline(stmt_flag) && return true

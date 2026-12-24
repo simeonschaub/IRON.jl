@@ -26,8 +26,15 @@ Base.Experimental.@MethodTable IRONMethodTable
 
 An `AbstractInterpreter` that applies [`IRONMethodTable`](@ref). A custom type is
 needed because `NativeInterpreter` fixes its method table.
+
+The interpreter of fused functions (`FusedInterpreter` in `fuse/program.jl`)
+is of this type too, with `fused` set, another method table and a cache of
+its own: Julia compiles its inference anew for every type of interpreter, and
+again when a package that is loaded later brings an interpreter of its own, so
+one type costs a session half of what two do.
 """
 struct IRONInterpreter <: CC.AbstractInterpreter
+    fused::Bool
     world::UInt
     method_table::CC.CachedMethodTable{CC.OverlayMethodTable}
     inf_cache::@static isdefined(CC, :InferenceCache) ? CC.InferenceCache :
@@ -44,7 +51,7 @@ function IRONInterpreter(; world::UInt = Base.get_world_counter())
         Vector{CC.InferenceResult}()
     end
     return IRONInterpreter(
-        world, table, inf_cache, CC.InferenceParams(),
+        false, world, table, inf_cache, CC.InferenceParams(),
         CC.OptimizationParams(; inline_cost_threshold = 10_000),
     )
 end
@@ -66,7 +73,7 @@ CC.InferenceParams(interp::IRONInterpreter) = interp.inf_params
 CC.OptimizationParams(interp::IRONInterpreter) = interp.opt_params
 CC.get_inference_cache(interp::IRONInterpreter) = interp.inf_cache
 CC.method_table(interp::IRONInterpreter) = interp.method_table
-CC.cache_owner(::IRONInterpreter) = IRONCacheToken()
+CC.cache_owner(interp::IRONInterpreter) = interp.fused ? FusedCacheToken() : IRONCacheToken()
 
 CC.get_inference_world(interp::IRONInterpreter) = interp.world
 
