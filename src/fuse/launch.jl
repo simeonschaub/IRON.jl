@@ -1120,6 +1120,8 @@ function empty_plans!()
         @lock FUSED_WORLDS_LOCK empty!(FUSED_WORLDS)
         @lock RECORDED_LOCK empty!(RECORDED)
         @lock STRUCTURED_LOCK empty!(STRUCTURED)
+        # The lists of launches of compiled fused functions (`fuse/transform.jl`).
+        forget_lists!()
     end
     return nothing
 end
