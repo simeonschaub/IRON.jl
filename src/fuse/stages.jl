@@ -179,7 +179,7 @@ function tree_of!(leaves::StageLeaves, @nospecialize(x), compiled::Bool, @nospec
 end
 function leaf!(leaves::StageLeaves, x::NPUArray)
     i = findfirst(a -> a === x, leaves.arrays)
-    return something(i, length(push!(leaves.arrays, x)))
+    return i === nothing ? length(push!(leaves.arrays, x)) : i
 end
 
 # --- the general stage: a function of every element ------------------------------------------
@@ -301,6 +301,12 @@ struct ReadyLaunch
     prepare::Any
 end
 
+# The place of `x` in `list`, which it is added to if it is not in it.
+function place!(list::Vector, @nospecialize(x))
+    i = findfirst(y -> y === x, list)
+    return i === nothing ? length(push!(list, x)) : i
+end
+
 # The planner of the stage `dest = x`.
 stage_planner(@nospecialize(x)) = planner(operation_of(x))::StagePlanner
 
@@ -309,7 +315,7 @@ stage_planner(@nospecialize(x)) = planner(operation_of(x))::StagePlanner
 function plan_stages(::KernelPlanner, stages, before::Int)
     arrays, fresh, tile_stages, floats = NPUArray[], Int[], TileStage[], Int[]
     checks = Tuple{Vector{Int}, Int}[]
-    position(a) = something(findfirst(b -> b === a, arrays), length(push!(arrays, a)))
+    position(a) = place!(arrays, a)
     for (dest, x) in stages
         calls, results = stage_calls(dest, x)
         reads, stored, taken = Int[], 0, before
@@ -340,7 +346,7 @@ function joined(planned::Vector{PlannedLaunch})
     arrays, fresh, tile_stages, floats = NPUArray[], Int[], TileStage[], Int[]
     checks = Tuple{Vector{Int}, Int}[]
     for l in planned
-        places = Int[something(findfirst(b -> b === a, arrays), length(push!(arrays, a))) for a in l.arrays]
+        places = Int[place!(arrays, a) for a in l.arrays]
         for s in l.stages
             push!(tile_stages, TileStage(s.kernel, s.grid, s.integers, places[s.arrays]))
         end

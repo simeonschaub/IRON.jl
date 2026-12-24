@@ -83,6 +83,18 @@ runtime_numbers(::Operation) = Union{BFloat16, Float32}
 runtime_numbers(::Nothing) = Union{BFloat16, Float32}
 
 """
+    IRON.takes_expression(op::Operation, x) -> Bool
+
+Whether the stage of `op` computes all of the expression `x` around it:
+`true` unless a method says otherwise. The pass over the typed code of a fused
+function asks this where it put the expression of an operation into the one
+that uses its result, with the sizes of a call; with `false` the two are
+stages as they were written.
+"""
+takes_expression(::Operation, @nospecialize(x)) = true
+takes_expression(::Nothing, @nospecialize(x)) = true
+
+"""
     IRON.StagePlanner
 
 What makes the calls of tile kernels of stages. Stages of a function that
