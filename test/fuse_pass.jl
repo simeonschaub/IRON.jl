@@ -34,6 +34,25 @@ pass_quantized!(y, W, x, b, shift) = (y .= shift_round_saturate.(Int8, pass_relu
 # Fused functions that a fused function calls are part of it.
 @fuse pass_fused_layer(W, x, b) = BFloat16.(pass_relu.(W * x .+ b))
 @fuse pass_fused_two(W, V, x, b) = pass_fused_layer(V, pass_fused_layer(W, x, b), b)
+# A product that two stages use, one after the other or one in a branch.
+function pass_twice(W, x, b)
+    h = W * x
+    return BFloat16.(h .+ b), BFloat16.(pass_relu.(h))
+end
+function pass_branch(W, x, b, n)
+    h = W * x
+    y = BFloat16.(h .+ b)
+    if n > 1
+        y = BFloat16.(pass_relu.(h) .+ y)
+    end
+    return y
+end
+function pass_later(W, x, b)
+    h = pass_relu.(W * x .+ b)
+    p = h ./ sum(h; dims = 1)
+    return p, BFloat16.(h)
+end
+pass_refused!(y, W, x, full) = (y .= layernorm(W * x .+ full); y)
 pass_reads(W, x) = Array(W * x)
 const PASS_CALLS = Ref(0)
 pass_counts(W, x) = (PASS_CALLS[] += 1; BFloat16.(W * x))
@@ -89,11 +108,32 @@ pass_counts(W, x) = (PASS_CALLS[] += 1; BFloat16.(W * x))
     shares = compile_fused(pass_shares, typeof((W, x, b)))
     @test count("npu.fused", shares.marked) == 4
     @test occursin("of = %6 * %7, f = p -> pass_relu(p + %8) / sum(pass_relu(p + %8); dims = 1)", only(shares.stages))
-    @test occursin("site_value!", shares.lowered)
+    @test occursin("whole_value!", shares.lowered)
     normed = compile_fused(pass_normed, typeof((W, x, b)))
     @test occursin("f = p -> BFloat16(layernorm(p + %8; eps = 1.0f-5))", only(normed.stages))
     # Of an array that no operation of the function computes, they are an error.
     @test_throws "`sum` at" compile_fused(pass_sums, typeof((x,)))
+
+    # A product that more than one stage uses, or one stage and other code,
+    # is a stage of its own and is computed once.
+    for code in (compile_fused(pass_twice, typeof((W, x, b))), compile_fused(pass_branch, typeof((W, x, b, 2))))
+        @test count(" * ", code.after) == 1
+        @test occursin(r"of = %\d+ \* %\d+, f = (identity|p -> pass_relu\(p \+ %\d+\)), into = false, kept = true", code.after)
+    end
+    # The column sums of an array that is used again later have no operation
+    # to run with.
+    @test_throws "`sum` at" compile_fused(pass_later, typeof((W, x, b)))
+
+    # A function that is computed with a product cannot be split from it: a
+    # product that does not take the expression for its sizes is an error
+    # that names the line.
+    refused = compile_fused(pass_refused!, typeof((pass_array(Float32, 8, 4), W, x, pass_array(BFloat16, 8, 4))))
+    @test occursin("whole_value!", refused.lowered)
+    rr = Recorder()
+    rr.kept = Kept(refused.slots)
+    @test_throws r"the stage at .*fuse_pass.jl:\d+ cannot run with arrays of these sizes" call_compiled_code(
+        refused.call, pass_refused!, rr, (pass_array(Float32, 8, 4), W, x, pass_array(BFloat16, 8, 4)),
+    )
 
     # A type among the arguments of a broadcast is part of the stage's type.
     W8, x8, b32 = pass_array(Int8, 8, 16), pass_array(Int8, 16, 4), pass_array(Int32, 8)
