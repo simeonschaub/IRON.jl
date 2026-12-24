@@ -1167,9 +1167,36 @@ end
 # type that is an argument is itself known (see `TypeArgument`).
 @inline types_of(args::Tuple) = Tuple{map(a -> Core.Typeof(entry_argument(a)), args)...}
 
-# The compiled code of a signature, one place for each.
-@generated code_slot(::Type{S}) where {S} = Ref{Any}(nothing)
+# The compiled code of every signature, in a place of its own each. The code
+# is a closure and holds launches, which are of the session: the table starts
+# empty in each, and nothing of it is part of compiled code, which a package
+# that calls a fused function while it is precompiled would keep in its image.
+# The table is replaced and never changed, so that a call reads it without a lock.
+mutable struct CodeTable
+    @atomic slots::IdDict{Any, Base.RefValue{Any}}
+end
+const CODE_TABLE = CodeTable(IdDict{Any, Base.RefValue{Any}}())
 const COMPILE_LOCK = ReentrantLock()
+@inline function code_slot(@nospecialize(S::Type))
+    slot = get((@atomic CODE_TABLE.slots), S, nothing)
+    return slot === nothing ? new_code_slot(S) : slot
+end
+@noinline function new_code_slot(@nospecialize(S::Type))
+    return @lock COMPILE_LOCK begin
+        slots = @atomic CODE_TABLE.slots
+        get(slots, S, nothing) === nothing || return slots[S]
+        slots = copy(slots)
+        slot = slots[S] = Ref{Any}(nothing)
+        @atomic CODE_TABLE.slots = slots
+        slot
+    end
+end
+# Forget all compiled code and the lists of launches: when a session begins.
+function forget_compiled!()
+    @lock COMPILE_LOCK (@atomic CODE_TABLE.slots = IdDict{Any, Base.RefValue{Any}}())
+    @lock LONE_STAGES.lock (empty!(LONE_STAGES.last); empty!(LONE_STAGES.entries))
+    return nothing
+end
 # How often a fused function was compiled, for tests.
 const COMPILED_FUSED = Ref(0)
 

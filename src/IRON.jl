@@ -172,6 +172,7 @@ function __init__()
     register_npu_dialect!()
     register_fused_kind!()
     register_nputile_dialect!()
+    forget_compiled!()
     atexit(finish_at_exit)
     return nothing
 end

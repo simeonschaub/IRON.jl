@@ -46,6 +46,7 @@ function precompile_workload()
     empty!(SCHEDULES)
     # The pass over typed code (`fuse/program.jl`).
     fused_workload()
+    forget_compiled!()
     # What was recorded is of the session that precompiled.
     forget_fused!()
     return nothing
