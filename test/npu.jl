@@ -1396,6 +1396,42 @@ if npu_present()
                 @test [s.kernel.f for s in only(Iterators.flatten(values(IRON.SCHEDULES))).tiles.stages] == [IRON.fused_bands_groups!]
                 IRON.empty_plans!()
             end
+            # Tiles of `x` that a memory tile holds, where `K` is a multiple of
+            # what it does, and next to that; with a bias and results of `Int8`
+            # too, and as two stages of a launch.
+            scaled!(y, a, b, c) = @fuse y .= shift_round_saturate.(Int8, relu.(a * b .+ c), 7)
+            held = IRON.DenseForm(32, 16, 32, :groups, 32, 128)
+            for (M, K, N, whole) in ((256, 256, 128, true), (129, 128, 125, true), (255, 384, 131, true), (300, 256, 66, true), (160, 255, 128, false), (164, 260, 124, false), (192, 129, 64, false), (200, 160, 72, false))
+                A, B, c = rand(rng, Int8(-9):Int8(9), M, K), rand(rng, Int8(-9):Int8(9), K, N), rand(rng, Int32(-999):Int32(999), M)
+                sums = Int32.(A) * Int32.(B)
+                y, z = NPUArray{Int32}(undef, M, N), NPUArray{Int8}(undef, M, N)
+                Base.ScopedValues.with(IRON.DENSE_FORM => held) do
+                    quiet(() -> on_tile_kernels(() -> product!(y, NPUArray(A), NPUArray(B))))
+                    quiet(() -> on_tile_kernels(() -> scaled!(z, NPUArray(A), NPUArray(B), NPUArray(c))))
+                end
+                @test Array(y) == sums
+                @test Array(z) == shift_round_saturate.(Int8, max.(sums .+ c, Int32(0)), 7)
+                @test all(l -> l.tiles !== nothing, Iterators.flatten(values(IRON.SCHEDULES)))
+                @test all(key -> last(key) == (whole ? 4 : 1), keys(IRON.TILE_DESIGNS))
+                IRON.empty_plans!()
+            end
+            two_layers!(z, h, A, x, b, C, c) = @fuse begin
+                h .= shift_round_saturate.(Int8, relu.(A * x .+ b), 7)
+                z .= shift_round_saturate.(Int8, C * h .+ c, 5)
+            end
+            for (M, whole) in ((256, true), (160, false))
+                A, x, C = (rand(rng, Int8(-9):Int8(9), dims) for dims in ((M, 128), (128, 128), (200, M)))
+                b, c = rand(rng, Int32(-999):Int32(999), M), rand(rng, Int32(-99):Int32(99), 200)
+                h, z = NPUArray{Int8}(undef, M, 128), NPUArray{Int8}(undef, 200, 128)
+                Base.ScopedValues.with(IRON.DENSE_FORM => held) do
+                    quiet(() -> on_tile_kernels(() -> two_layers!(z, h, NPUArray(A), NPUArray(x), NPUArray(b), NPUArray(C), NPUArray(c))))
+                end
+                want = shift_round_saturate.(Int8, max.(Int32.(A) * Int32.(x) .+ b, Int32(0)), 7)
+                @test Array(h) == want && Array(z) == shift_round_saturate.(Int8, Int32.(C) * Int32.(want) .+ c, 5)
+                @test length(only(Iterators.flatten(values(IRON.SCHEDULES))).tiles.stages) == 2
+                @test last(only(keys(IRON.TILE_DESIGNS))) == (whole ? 4 : 1)
+                IRON.empty_plans!()
+            end
             # `BFloat16` products in groups of columns are also right for
             # rows that are not whole tiles.
             for (M, K, N) in ((512, 128, 256), (500, 128, 256))

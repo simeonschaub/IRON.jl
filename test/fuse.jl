@@ -508,7 +508,7 @@ end
     end
     # A tile of the last columns of `x` for each core of a column, in tiles of
     # fewer rows, rather than a second group that is sent the weights again.
-    @test first(IRON.typed_forms(Int8, Int8, 1152, 512, 384, nothing, typemax(Int))) == IRON.DenseForm(64, 96, 64, :groups)
+    @test first(filter(form -> form.hold == 0, IRON.typed_forms(Int8, Int8, 1152, 512, 384, nothing, typemax(Int)))) == IRON.DenseForm(64, 96, 64, :groups)
     # The launch has the first of the forms, in the order of their estimates,
     # whose kernels fit the cores: the forms of larger parts that come first
     # here need more memory than a core has.
@@ -680,6 +680,31 @@ end
     for (M, K, N) in ((512, 512, 1024), (256, 256, 1024), (512, 512, 2048), (1024, 512, 2048), (256, 1024, 4096), (512, 512, 4096))
         form = first(IRON.typed_forms(Int8, Int8, M, K, N, nothing, typemax(Int)))
         @test IRON.takes_strips(form, K, true)
+    end
+    # Where it pays, a memory tile holds several tiles of `x`, which `@fuse` has
+    # to say for all loads of its template for the design to do so.
+    for (hold, sizes) in ((512, (1024, 1024, 1024)), (256, (512, 1280, 768)), (256, (64, 256, 64)))
+        M, K, N = sizes
+        left, right, sums = host(Int8, M, K), host(Int8, K, N), host(Int32, M, N)
+        plain, _, none = IRON.fuse(Broadcast.instantiate(lazy(identity, IRON.MatMul(left, right))))
+        launch = Base.ScopedValues.with(IRON.DENSE_FORM => IRON.DenseForm(64, 64, 64, :groups, 64, hold)) do
+            only(launches([IRON.Statement(plain, sums, IRON.MatMul(left, right), none)]))
+        end
+        stage = only(launch.tiles.stages)
+        @test IRON.kernel_tiles(stage.kernel) == (64, 64, 64, 0, hold)
+        @test IRON.held_tiles(IRON.TileKernel[stage.kernel], [stage], [map(size, (sums, left, right))[findfirst(==(b), stage.arrays)] for b in 1:3]) == hold ÷ 64
+    end
+    # Such a form goes right before the one without, where the estimate says that
+    # it pays and the rows of `x` are whole objects of the memory tile.
+    held(M, K, N; out = 4) = [form.hold for form in IRON.typed_forms(Int8, Int8, M, K, N, nothing, typemax(Int); out)]
+    @test first(held(1024, 1024, 1024)) == first(held(2048, 2048, 2048)) == 512
+    @test all(iszero, held(1024, 1000, 1024))
+    @test all(iszero, held(128, 256, 32))
+    let forms = IRON.typed_forms(Int8, Int8, 1024, 1024, 1024, nothing, typemax(Int))
+        plain = filter(form -> form.hold == 0, forms)
+        @test issorted(plain; by = form -> IRON.dense_time(form, 1024, 1024, 1024, Int8, Int8))
+        tiles(form) = (form.tm, form.tn, form.Kp, form.kind)
+        @test all(i -> forms[i].hold == 0 || tiles(forms[i]) == tiles(forms[i + 1]), eachindex(forms))
     end
     # A transfer goes at most 4 MB from one column to the next.
     function tall(M)

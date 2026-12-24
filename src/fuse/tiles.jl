@@ -489,7 +489,9 @@ end
 The stage of [`fused_bands!`](@ref) for weights of more columns than a core
 holds a tile of, which are loaded in `parts` tiles of `Kp` columns for each of
 the `groups` tiles of `tn` columns of the result. Such a kernel computes a
-stage of any size with tiles of any size. `tiles` is `(tm, tn, Kp, 0)`.
+stage of any size with tiles of any size. `tiles` is `(tm, tn, Kp, 0)`, or
+`(tm, tn, Kp, 0, hold)` for tiles of `x` that a memory tile holds `hold` rows of
+(see [`nt.load`](@ref)).
 
 A group is a tile of columns for each core of a column of the array. Where
 the columns are not whole groups, the last group is moved back as a whole to
@@ -501,17 +503,17 @@ function fused_bands_groups!(y, W, x, parts::Int, groups::Int, tiles, ::Type{O},
     tm, tn, Kp, M = tiles
     j, i, inner = nt.bid(1), nt.bid(2), parts_edge(x)
     held = map(a -> band_tile(a, i, Val(tm)), arguments)
-    N, wide = size(y, 2), CORE_ROWS * tn
+    N, wide, hold = size(y, 2), CORE_ROWS * tn, held_rows(tiles...)
     if moves_groups(x) && N >= wide
         # Tiles placed at any column: those of a group are `tn` apart.
-        xs = nt.eachtile(x, (Kp, tn); step = (Kp, 1), edge = (inner, :pad))
+        xs = nt.eachtile(x, (Kp, tn); step = (Kp, 1), edge = (inner, :pad), hold)
         ys = nt.eachtile(y, (tm, tn); step = (tm, 1), edge = (:overlap, :pad))
         for g in 1:(groups - 1)
             group_tile!(ys, W, xs, x, i, wide * (g - 1) + tn * (j - 1) + 1, parts, tiles, O, held)
         end
         group_tile!(ys, W, xs, x, i, N - wide + tn * (j - 1) + 1, parts, tiles, O, held)
     else
-        xs = nt.eachtile(x, (Kp, tn); edge = (inner, :overlap))
+        xs = nt.eachtile(x, (Kp, tn); edge = (inner, :overlap), hold)
         ys = nt.eachtile(y, (tm, tn); edge = :overlap)
         for g in 1:groups
             group_tile!(ys, W, xs, x, i, CORE_ROWS * (g - 1) + j, parts, tiles, O, held)
@@ -519,6 +521,10 @@ function fused_bands_groups!(y, W, x, parts::Int, groups::Int, tiles, ::Type{O},
     end
     return nothing
 end
+
+# The `hold` of the tiles of `x` in the `tiles` of `fused_bands_groups!`.
+@inline held_rows(tm, tn, Kp, M) = 0
+@inline held_rows(tm, tn, Kp, M, hold) = hold
 
 # Whether the last group of columns of `x` can be moved back as a whole: a
 # matrix in low precision is placed in whole chunks only.
@@ -804,6 +810,10 @@ grid is:
   ([`fused_bands!`](@ref), [`fused_bands_parts!`](@ref));
 - `:groups`: as `:bands` with several tiles of columns for each core and the
   weights in parts ([`fused_bands_groups!`](@ref)).
+
+`hold` is the rows of `x` that a memory tile holds of the tiles of a row of
+cores, a multiple of `Kp` that divides `K` (see [`nt.load`](@ref)), or 0. Only
+`:groups` have it.
 """
 struct DenseForm
     tm::Int
@@ -811,8 +821,9 @@ struct DenseForm
     Kp::Int
     kind::Symbol
     step::Int
+    hold::Int
 end
-DenseForm(tm::Int, tn::Int, Kp::Int, kind::Symbol = :columns) = DenseForm(tm, tn, Kp, kind, Kp)
+DenseForm(tm::Int, tn::Int, Kp::Int, kind::Symbol = :columns, step::Int = Kp) = DenseForm(tm, tn, Kp, kind, step, 0)
 
 # The parts that weights of `K` columns are loaded in as `form`.
 dense_parts(form::DenseForm, K::Int) = form.Kp >= K ? 1 : cld(K - form.Kp, form.step) + 1
@@ -997,7 +1008,29 @@ function typed_forms(::Type{TA}, ::Type{TB}, M::Int, K::Int, N::Int, f, limit::I
             end
         end
     end
-    return sort!(forms; by = form -> dense_time(form, M, K, N, TA, TB; out, sums = f === nothing), alg = MergeSort)
+    seconds(form) = dense_time(form, M, K, N, TA, TB; out, sums = f === nothing)
+    sort!(forms; by = seconds, alg = MergeSort)
+    (isempty(forms) || !(TA === TB === Int8)) && return forms
+    # A form with a memory tile that holds tiles of `x` goes right before the one
+    # without: the estimate says what that saves, not how forms with other tiles
+    # compare that send in as many runs of bytes.
+    return DenseForm[choice for form in forms for choice in (held_forms(form, seconds, K, out)..., form)]
+end
+
+# `form` with a memory tile that holds tiles of an `x` of `K` rows, for each number
+# of `HELD_ROWS` that is whole tiles, divides `K`, leaves the memory tile room for
+# results of `out` bytes an element and pays by the estimate `seconds`, the
+# fastest first.
+function held_forms(form::DenseForm, seconds, K::Int, out::Int)
+    held = DenseForm[]
+    form.kind === :groups || return held
+    for hold in HELD_ROWS
+        (hold > form.Kp && hold % form.Kp == 0 && K % hold == 0) || continue
+        memory_tile_bytes(hold * form.tn, form.tm * form.Kp, form.tm * form.tn * out) <= MEMORY_TILE_BYTES || continue
+        choice = DenseForm(form.tm, form.tn, form.Kp, form.kind, form.step, hold)
+        seconds(choice) * (1 + HOLD_GAIN) < seconds(form) && push!(held, choice)
+    end
+    return sort!(held; by = seconds, alg = MergeSort)
 end
 
 # The columns that a tile of an `x` of `TB` has a multiple of, whether one of
@@ -1152,6 +1185,26 @@ const INT8_BLOCK_BYTE_TIME = 1.0e-10
 # that send less in all.
 const HOST_BYTE_RATE = 4.4e10
 
+# The seconds that host memory takes for each run of bytes that `x` is read in
+# besides its bytes, where a memory tile holds several tiles of it (see
+# `DenseForm`): 1024x1024x1024 took 1.1 to 1.8 ns less for each run less on NPU2
+# (Strix), with runs of 128 to 512 bytes in place of 64, and as much less where the
+# cores multiplied nothing. The other rates here are those of runs of
+# `HOST_RUN_BYTES` bytes and more.
+const HOST_RUN_TIME = 1.5e-9
+const HOST_RUN_BYTES = 64
+
+# The rows of `x` that a memory tile holds at a time, those tried first where they
+# divide it. Longer runs save ever less, and the header of a stage is one object of
+# as many rows, which the cores wait for: 1024x1024x1024 took 187 us with 256
+# rows on NPU2 (Strix), 179 with 512 and 182 with 1024, and 200 without.
+const HELD_ROWS = (512, 256)
+
+# How much less a product has to take by the estimate for a memory tile to hold
+# tiles of `x`: a design of its own is built for that, which takes most of a
+# minute, and the one without it runs `x` of any number of rows.
+const HOLD_GAIN = 0.04
+
 # How many times as long the streams and the cores take for a round of a column
 # that has more parts of transfers than a shim tile has buffer descriptors, as
 # the streams then wait for the ones before. 512x512 by 512x4096 on 4 columns of
@@ -1260,7 +1313,10 @@ tiles of fewer than `INT8_SUM_ROWS` rows it adds as
 many fewer in a second. Where the parts of the weights do not divide `K`, the last ends with
 them (see `parts_edge`), so a column is sent and a core adds the rows of every
 part. The host takes `PAD_TIME` and `PAD_BYTE_RATE` for each array that it
-copies to one of whole tiles (see [`padded_bytes`](@ref)).
+copies to one of whole tiles (see [`padded_bytes`](@ref)). Where a memory tile
+of a design over rows holds several tiles of `x`, that is read and sent in
+fewer runs of bytes, which take `HOST_RUN_TIME` and `INT8_RUN_TIME` each, and the
+header of the stage is as large as what the memory tile holds.
 """
 function int8_time(form::DenseForm, M::Int, K::Int, N::Int, cols::Int, rounds::Int, over::Bool, out::Int, strips::Bool)
     parts = dense_parts(form, K)
@@ -1289,7 +1345,10 @@ function int8_time(form::DenseForm, M::Int, K::Int, N::Int, cols::Int, rounds::I
     covered = (parts == 1 ? K : parts * form.Kp) / K
     # Whole columns of `x` are one run of bytes, which a stream moves at its rate.
     x_rate = parts == 1 ? WEIGHT_BYTE_RATE : X_BYTE_RATE
-    sent = rounds * covered * max(weights / WEIGHT_BYTE_RATE + runs * INT8_RUN_TIME, x_streams(form, over) * K * columns / x_rate)
+    # What a memory tile holds comes in runs of its rows.
+    held = over ? form.hold : 0
+    x_sent = held == 0 ? x_streams(form, over) * K * columns / x_rate : K * columns / WEIGHT_BYTE_RATE + K ÷ held * columns * INT8_RUN_TIME
+    sent = rounds * covered * max(weights / WEIGHT_BYTE_RATE + runs * INT8_RUN_TIME, x_sent)
     slower = INT8_SUM_ROWS / min(form.tm, INT8_SUM_ROWS)
     computed = rounds * rows * columns * K * covered * slower
     blocked = strips ? 0 : form.tm * form.Kp + form.Kp * form.tn + sizeof(Int32) * form.tm * form.tn
@@ -1299,6 +1358,11 @@ function int8_time(form::DenseForm, M::Int, K::Int, N::Int, cols::Int, rounds::I
     form.kind === :groups && !over && groups + 3 > WHOLE_STAGE_PARTS && (moved *= INT8_STALL)
     padded = padded_bytes(form, M, K, N)
     copied = length(padded) * PAD_TIME + sum(padded; init = 0) / PAD_BYTE_RATE
+    if held > 0
+        # The runs that are saved, and the header of the stage, which is an object of a row.
+        saved = rounds * CORE_ROWS * columns * max(K / max(form.Kp, HOST_RUN_BYTES) - K / held, 0)
+        moved += held * form.tn / WEIGHT_BYTE_RATE - saved * HOST_RUN_TIME
+    end
     return moved + descriptors * PART_TIME + cols * transfers * TRANSFER_TIME + between + LAUNCH_TIME + copied
 end
 
@@ -1455,7 +1519,7 @@ function fused_stages(ir::RegionIR.IR, stage::RegionIR.Op, limit::Int = typemax(
         # (see `fused_columns!`): their `M` is 0.
         whole = form.kind === :columns && (parts > 1 || any(v -> type(v) <: Arr, values.arguments))
         Mp = whole ? cld(M, form.tm) * form.tm : 0
-        steps = (parts > 1 && form.kind in (:columns, :bands)) ? (form.step,) : ()
+        steps = (parts > 1 && form.kind in (:columns, :bands)) ? (form.step,) : form.hold > 0 ? (form.hold,) : ()
         tiles = typeof(Constant((form.tm, form.tn, form.Kp, Mp, steps...)))
         results = results_type(dense_template(form, K), first(info.operands), info.out, f)
         types = Any[arrays..., map(_ -> Int, counts)..., tiles, Type{results}, arguments...]
@@ -2112,7 +2176,7 @@ function tile_plan(run::TileRun, arrays::Vector{NPUArray})
                     map(s -> s.grid, stages), map(s -> own_bytes(s.kernel, map(b -> size(arrays[b]), s.arrays)), stages),
                     shared_weight(design_streams(kernels)),
                 )
-                built_tile_design(kernels; rows)
+                built_tile_design(kernels; rows, held = rows ? held_tiles(kernels, stages, map(size, arrays)) : 1)
             else
                 compiled_tile_design(shared.kernels)
             end
