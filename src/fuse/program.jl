@@ -607,15 +607,18 @@ function is_host_call(ir::RegionIR.IR, op::RegionIR.Op)
     return !any(T -> concerns_arrays(T, 0), given)
 end
 
-# Whether the host call `op` may do more than compute its result, as Julia's
-# own inference of the method says: write an array or a global, print, or call
-# a function that is known only when it runs. Such a call may write an array
-# that a stage reads, and is called as the session defines it at that time
-# (see `latest_call`).
+# Whether the host call `op` keeps its place among the stages, as Julia's own
+# inference of the method says: it may write an array or a global, print, or
+# call a function that is known only when it runs, or it may read memory that
+# such a call or a stage writes (a `Ref`, a global array). Only a call that
+# computes its result from its arguments alone does not. A call that keeps
+# its place is called as the session defines it at that time (see
+# `latest_call`), and no stage is joined across it.
 function has_effects(ir::RegionIR.IR, op::RegionIR.Op)
     f, types = called(ir, op), Tuple{argument_types(ir, op)...}
     follows!(f, types)
-    return !CC.is_effect_free(Base.infer_effects(f, types))
+    effects = Base.infer_effects(f, types)
+    return !(CC.is_effect_free(effects) && (CC.is_consistent(effects) || CC.is_inaccessiblememonly(effects)))
 end
 
 """
