@@ -62,9 +62,15 @@ abstract type Operation{T, N} <: AbstractArray{T, N} end
 """
     IRON.kernel(op::Operation)
 
-The tile kernel that computes `op`: see [`IRON.Operation`](@ref).
+The tile kernel that computes `op`: see [`IRON.Operation`](@ref). Every type
+of operation needs a method; without one a stage of `op` is an error that says
+so.
 """
-function kernel end
+kernel(op::Operation) = error(
+    "IRON: the operation `$(nameof(typeof(op)))` has no tile kernel: define \
+    `IRON.kernel(::$(nameof(typeof(op)))) = kernel!`, with `kernel!(dest, arrays..., f, tiles)` \
+    as the docstring of `IRON.Operation` describes it"
+)
 
 """
     IRON.operands(op::Operation) -> Tuple
