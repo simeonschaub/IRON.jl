@@ -147,9 +147,11 @@ end
     (!compiled && x isa R) ? push!(r.floats, launch_number(r, x)) : record_int!(r, number_bits(x))
     return nothing
 end
-# The number `x` of a stage as a launch passes it. An integer that no
-# `Float32` equals would reach the cores as another number.
-@inline launch_number(r::Recorder, x) = Float32(x)
+# The number `x` of a stage as a launch passes it (see `sent_number`): an
+# `Int32` by its bits. Another integer that no `Float32` equals would reach
+# the cores as another number.
+@inline launch_number(r::Recorder, x) = sent_number(x)
+@inline launch_number(r::Recorder, x::Int32) = sent_number(x)
 @inline function launch_number(r::Recorder, x::Integer)
     y = Float32(x)
     y == x || inexact_number(x, isempty(r.lines) ? Symbol("") : last(r.lines))
@@ -158,7 +160,8 @@ end
 @noinline inexact_number(x, line::Symbol) = throw(
     ArgumentError(
         "IRON: the number $x of the stage$(line === Symbol("") ? "" : " at $line") is passed to the cores when the stage \
-        runs, as a `Float32`, and no `Float32` equals it: such an integer is one of up to 2^24, or a constant of the code"
+        runs, as a `Float32`, and no `Float32` equals it: such an integer is one of up to 2^24, an `Int32`, or a constant \
+        of the code"
     )
 )
 @inline function record_tree!(r::Recorder, bc::Broadcast.Broadcasted, compiled::Bool, ::Type{R}) where {R}
@@ -247,6 +250,7 @@ rebuilt(::Type{T}, c::Cursor, compiled::Bool, @nospecialize(R)) where {T <: Tupl
 function rebuilt(::Type{T}, c::Cursor, compiled::Bool, @nospecialize(R)) where {T <: Number}
     (!compiled && T <: R) || return number_from(T, next_int!(c))
     x = next_float!(c)
+    T === Int32 && return reinterpret(Int32, x)
     return T <: Integer ? unsafe_trunc(T, x) : T(x)
 end
 function rebuilt(::Type{Broadcast.Broadcasted{Style, Axes, F, Args}}, c::Cursor, compiled::Bool, @nospecialize(R)) where {Style, Axes, F, Args}

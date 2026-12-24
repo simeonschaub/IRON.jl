@@ -53,7 +53,7 @@ has its numbers once.
 """
 function stage_numbers!(out::Vector{Float32}, @nospecialize(x), compiled::Bool, @nospecialize(R), seen::Vector{Any} = Any[])
     if x isa Number
-        (!compiled && x isa R) && push!(out, Float32(x))
+        (!compiled && x isa R) && push!(out, sent_number(x))
     elseif x isa Broadcast.Broadcasted
         for (i, a) in enumerate(x.args)
             stage_numbers!(out, a, is_compiled(x.f, i), R, seen)
@@ -168,7 +168,7 @@ function call_tree!(leaves::StageLeaves, @nospecialize(x), compiled::Bool, @nosp
         return Lit{x}
     elseif x isa Number
         (!compiled && x isa R) || return Lit{x}
-        return Num{length(push!(leaves.numbers, Float32(x))), typeof(x)}
+        return Num{length(push!(leaves.numbers, sent_number(x))), typeof(x)}
     elseif x isa NPUArray
         if size(x) == dims
             (leaves.plain && leaves.result === nothing) && (leaves.result = x)
