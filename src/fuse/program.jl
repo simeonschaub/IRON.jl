@@ -748,9 +748,11 @@ end
 fused_name(f) = replace(string(nameof(f)), r"^#(.+?)##\d+$" => s"\1")
 
 # The entry that is compiled: the fused function `f` with the recorder of the
-# task before its arguments. `pad` is an argument that is not boxed, without
-# which a compiled call of an opaque closure whose arguments are all boxed
-# reads them wrongly (JuliaLang/julia#65933, fixed in 1.14).
+# task before its arguments. A compiled call of an opaque closure reads its
+# arguments wrongly on Julia 1.13 if three or more of them are boxed and none
+# is not (JuliaLang/julia#65933, fixed in 1.14). The arguments of `f` are one
+# tuple here, which leaves `f` and the recorder as boxed arguments of their
+# own, and `pad` is an argument that is never boxed.
 @inline fused_entry(f::F, r::Recorder, pad::Int, args::Tuple) where {F} = f(map(given_type, args)...)
 
 # A type that is an argument of a fused function, as the compiled code takes

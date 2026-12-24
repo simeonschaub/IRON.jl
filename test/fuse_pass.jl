@@ -66,6 +66,11 @@ pass_reads(W, x) = Array(W * x)
 const PASS_CALLS = Ref(0)
 pass_counts(W, x) = (PASS_CALLS[] += 1; BFloat16.(W * x))
 
+# A function that holds an array.
+struct PassHolding{B}
+    b::B
+end
+(h::PassHolding)(y, W, x) = (y .= BFloat16.(pass_relu.(W * x .+ h.b)); y)
 # A call from compiled code, with the type of the closure known.
 @noinline call_compiled_code(call::C, f::F, r::Recorder, args::Tuple) where {C, F} = call(f, r, 0, args)
 
@@ -83,9 +88,13 @@ pass_counts(W, x) = (PASS_CALLS[] += 1; BFloat16.(W * x))
     @test count("npu.fused", code.marked) == 3 && count("npu.fused", code.after) == 1
     @test occursin("joined_store!", code.lowered) && !occursin("npu.fused", code.lowered)
 
-    # Compiled code that calls the closure passes it its arguments rightly. All
-    # of them are boxed, which goes wrong on Julia 1.13 without the argument
-    # that `fused_entry` adds (JuliaLang/julia#65933).
+    # Compiled code that calls the closure passes it its arguments rightly.
+    # On Julia 1.13 a compiled call of an opaque closure reads its arguments
+    # wrongly if three or more are boxed and none is not
+    # (JuliaLang/julia#65933). The closure takes the arguments of the fused
+    # function in one tuple, so only the function and the recorder can be
+    # boxed arguments of their own, and it takes an `Int` besides.
+    @test Tuple(typeof(code.call).parameters[1].parameters[2:3]) == (Recorder, Int)
     r = Recorder()
     r.kept = Kept(code.slots)
     for _ in 1:3
@@ -93,6 +102,15 @@ pass_counts(W, x) = (PASS_CALLS[] += 1; BFloat16.(W * x))
         @test call_compiled_code(code.call, pass_dense!, r, (y, W, x, b)) === y
         @test length(r.arrays) == 4 && all(map(===, r.arrays, (W, x, b, y)))
         @test length(r.kinds) == 1
+    end
+    # The same with a function that holds a value and is boxed itself.
+    holding = PassHolding(b)
+    held = compile_fused(holding, typeof((y, W, x)))
+    r.kept = Kept(held.slots)
+    for _ in 1:3
+        IRON.reset!(r)
+        @test call_compiled_code(held.call, holding, r, (y, W, x)) === y
+        @test length(r.arrays) == 4 && all(map(===, r.arrays, (W, x, b, y)))
     end
 
     # A loop: a stage every time around, with the arrays between the layers,
@@ -550,4 +568,53 @@ end
     @test_throws "sizes: (8, 8) and (4, 4) in " pass_lists(() -> pass_sized!(y, W, pass_array(BFloat16, 4, 4)))
     # Reading an array of the NPU for it is refused with the line, as it is everywhere.
     @test_throws r"the code at .*fuse_pass.jl:\d+ reads the contents of an array" pass_lists(() -> pass_shown!(y, W, x))
+end
+
+# What a fused function keeps and uses again from call to call.
+@fuse function pass_kept(W, x)
+    h = BFloat16.(W * x)
+    return BFloat16.(W * h)
+end
+@fuse function pass_two!(y, z, W, x)
+    y .= BFloat16.(W * x)
+    z .= BFloat16.(pass_relu.(W * x))
+    return z
+end
+@fuse function pass_failing!(y, W, x, V)
+    y .= BFloat16.(W * x)
+    return BFloat16.(V * x)
+end
+
+@testset "a fused function that is called again" begin
+    y, W, x = pass_array(BFloat16, 8, 4), pass_array(BFloat16, 8, 8), pass_array(BFloat16, 8, 4)
+    entries(code) = sum(length, values(code.program.entries); init = 0)
+    # The second call finds the list of the first, and writes the same stages.
+    (first_result, second_result), lists = pass_lists(() -> (pass_kept(W, x), pass_kept(W, x)))
+    code = pass_code(pass_kept, W, x)
+    @test length(lists) == 2 && entries(code) == 1
+    # The array between the stages is kept, the result is new in every call.
+    @test first(lists[1][1]) === first(lists[2][1]) && first_result !== second_result
+    @test lists[2][2][2].args[1].b === first(lists[1][1])
+    # Other sizes are another list, and another array between the stages.
+    wide = pass_array(BFloat16, 8, 6)
+    _, lists = pass_lists(() -> pass_kept(W, wide))
+    @test entries(code) == 2 && size(first(only(lists)[1])) == (8, 6)
+
+    # Which arrays share a buffer is part of a list: its launches are made
+    # for arrays that do, or that do not.
+    z = pass_array(BFloat16, 8, 4)
+    two = pass_code(pass_two!, y, z, W, x)
+    pass_lists(() -> (pass_two!(y, z, W, x), pass_two!(y, z, W, x)))
+    @test entries(two) == 1
+    pass_lists(() -> pass_two!(y, reshape(y, 8, 4), W, x))
+    @test entries(two) == 2
+
+    # A call that fails leaves what it was to store without defined contents,
+    # and a call that succeeds after it defines them again.
+    @test_throws DimensionMismatch pass_lists(() -> pass_failing!(y, W, x, pass_array(BFloat16, 8, 5)))
+    @test occursin("threw an error first", y.undefined)
+    recorder = task_local_storage(IRON.RECORDER_KEY)
+    @test recorder.depth == 0 && isempty(recorder.kinds) && IRON.RECORDING[] == 0
+    result, lists = pass_lists(() -> pass_failing!(y, W, x, W))
+    @test y.undefined === nothing && length(only(lists)) == 2 && result !== y
 end
