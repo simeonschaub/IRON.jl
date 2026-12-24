@@ -19,10 +19,10 @@ planner(::Union{MatMul, Conv, Pooled}) = ProductPlanner()
 # a stage of or puts into the expression that uses it.
 lazy_call(::typeof(*), a::MatrixOperand, b::MatrixOperand) = MatMul(a, b)
 @inline product_value(a, b, ::Type{T}) where {T} = fuse_value(Lazy(*, (a, b)), acctype(operand_family(T)), Val(2))
-Base.Experimental.@overlay IRONMethodTable @inline Base.:*(a::NPUArray{T, 2}, b::NPUArray{<:Any, 2}) where {T} = product_value(a, b, T)
-Base.Experimental.@overlay IRONMethodTable @inline Base.:*(a::QuantizedMatrix{T}, b::NPUArray{<:Any, 2}) where {T} = product_value(a, b, T)
-Base.Experimental.@overlay IRONMethodTable @inline Base.:*(a::NPUArray{T, 2}, b::QuantizedMatrix) where {T} = product_value(a, b, T)
-Base.Experimental.@overlay IRONMethodTable @inline LinearAlgebra.mul!(c::NPUArray{<:Any, 2}, a::MatrixOperand, b::MatrixOperand) =
+Base.Experimental.@overlay FusedMethodTable @inline Base.:*(a::NPUArray{T, 2}, b::NPUArray{<:Any, 2}) where {T} = product_value(a, b, T)
+Base.Experimental.@overlay FusedMethodTable @inline Base.:*(a::QuantizedMatrix{T}, b::NPUArray{<:Any, 2}) where {T} = product_value(a, b, T)
+Base.Experimental.@overlay FusedMethodTable @inline Base.:*(a::NPUArray{T, 2}, b::QuantizedMatrix) where {T} = product_value(a, b, T)
+Base.Experimental.@overlay FusedMethodTable @inline LinearAlgebra.mul!(c::NPUArray{<:Any, 2}, a::MatrixOperand, b::MatrixOperand) =
     fuse_store!(c, Lazy(*, (a, b)))
 
 # The numbers that the functions of these stages take at run time (see
