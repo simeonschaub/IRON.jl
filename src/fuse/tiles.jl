@@ -592,6 +592,16 @@ the function `f` of a stage in it, or `nothing` if that is no tile kernel.
 Kernels with the same code are one (see [`interned_kernel`](@ref)).
 """
 function fused_kernel(@nospecialize(template), @nospecialize(argtypes), f)
+    kernel = made_kernel(template, argtypes, f)
+    sources = KERNEL_SOURCES[]
+    if sources !== nothing && kernel !== nothing
+        made = get!(() -> KernelSource[], sources, kernel_identity(kernel))
+        any(source -> source_key(source) == source_key((template, argtypes, f)), made) || push!(made, (template, argtypes, f))
+    end
+    return kernel
+end
+
+function made_kernel(@nospecialize(template), @nospecialize(argtypes), f)
     key = (template, argtypes, fused_key(f), fused_world(f))
     return @lock TILE_KERNELS_LOCK begin
         world = Base.get_world_counter()
@@ -654,23 +664,68 @@ end
 # slower on tile kernels than on those designs.
 const ON_TILES = Base.ScopedValues.ScopedValue(false)
 
-"""
-    SharedTiles
+# What `fused_kernel` made a kernel of: its template, argument types, and function.
+const KernelSource = Tuple{Any, Any, Union{Nothing, Epilogue}}
 
-The tile kernels of an [`IRON.SharedDesign`](@ref) of tile kernels, with what
-identifies each: the kernels that the stages of its dry run are, which are
-those of every launch on the design.
+# What tells a source from another, whatever the code of its function is now.
+source_key((template, argtypes, f)) = (template, argtypes, fused_key(f))
+
+# Where `fused_kernel` adds what it makes kernels of, by kernel: set for a dry run.
+const KERNEL_SOURCES = Base.ScopedValues.ScopedValue{Union{Nothing, Dict{UInt, Vector{KernelSource}}}}(nothing)
+
 """
-struct SharedTiles
+    SharedTiles(sources)
+
+The tile kernels of an [`IRON.SharedDesign`](@ref) of tile kernels: those that
+the stages of its dry run are, each with the `sources` that it was made of,
+which are those of every launch on the design. `ids` is what identifies them.
+They are made again where a function of theirs is defined again (see
+`shared_tiles`), of which `worlds` tells the definitions they have.
+"""
+mutable struct SharedTiles
+    const sources::Vector{Pair{TileKernel, Vector{KernelSource}}}
     kernels::Vector{TileKernel}
     ids::Set{UInt}
+    worlds::Vector{UInt}
 end
-SharedTiles(kernels::Vector{TileKernel}) = SharedTiles(kernels, Set{UInt}(map(kernel_identity, kernels)))
+function SharedTiles(sources::Vector{Pair{TileKernel, Vector{KernelSource}}})
+    kernels = map(first, sources)
+    # Those of another design may be of functions as they were: no `worlds` yet.
+    shared = SharedTiles(sources, kernels, Set{UInt}(map(kernel_identity, kernels)), UInt[])
+    kernels_now!(shared)
+    return shared
+end
 
-# The tile kernels of the shared design of the scope, if it is one of tile kernels.
+source_worlds(sources) = UInt[fused_world(f) for (_, made) in sources for (_, _, f) in made]
+
+# Make the kernels of `shared` again if a function of theirs was defined again since
+# they were made, and give the definitions that they have.
+function kernels_now!(shared::SharedTiles)
+    return @lock TILE_KERNELS_LOCK begin
+        worlds = source_worlds(shared.sources)
+        if worlds != shared.worlds
+            kernels = TileKernel[]
+            for (kernel, made) in shared.sources
+                isempty(made) && push!(kernels, kernel)
+                # One that is no tile kernel any more is not on the design.
+                append!(kernels, Iterators.filter(!isnothing, (fused_kernel(source...) for source in made)))
+            end
+            shared.kernels = unique!(kernel_identity, kernels)
+            shared.ids = Set{UInt}(map(kernel_identity, shared.kernels))
+            shared.worlds = worlds
+        end
+        worlds
+    end
+end
+
+# The tile kernels of the shared design of the scope, if it is one of tile
+# kernels, with the functions that they apply as they are defined now.
 function shared_tiles()
     design = SHARED[]
-    return design === nothing ? nothing : design.tiles::Union{Nothing, SharedTiles}
+    (design === nothing || design.tiles === nothing) && return nothing
+    shared = design.tiles::SharedTiles
+    kernels_now!(shared)
+    return shared
 end
 
 # Set while the stages of a dry run are made the kernels of a shared design,
@@ -1876,7 +1931,10 @@ function common_widths(infos::Vector{StageInfo}, most::Int)
         taken = map(info -> columns(info, Kp), infos)
         any(isnothing, taken) || push!(widths, (sum(taken), Kp))
     end
-    return map(last, first(sort!(widths), COMMON_WIDTHS))
+    best = map(last, first(sort!(widths), COMMON_WIDTHS))
+    unit == 2 && return best
+    whole = Int[cld(info.size[2], unit) * unit for info in infos]
+    return union!(best, filter!(Kp -> LEAST_COMMON_COLUMNS <= Kp <= most, whole))
 end
 
 """
@@ -1995,26 +2053,34 @@ function shared_tile_design(runs::Vector{Vector{Statement}}, base::Union{Nothing
     (base === nothing || base.tiles !== nothing) || error(
         "IRON: the design that this one adds to is none of tile kernels: it was made with `IRON.ON_TILES[]` off"
     )
-    kept = base === nothing ? TileKernel[] : (base.tiles::SharedTiles).kernels
+    kept = base === nothing ? Pair{TileKernel, Vector{KernelSource}}[] : (base.tiles::SharedTiles).sources
     generic = shape_generic()
     for index in eachindex(OWN_TILE_LIMITS)
-        kernels = copy(kept)
-        Base.ScopedValues.with(SHARED => nothing, TILE_DRAFT => index, RUN_SHAPE_GENERIC => generic) do
+        kernels = TileKernel[]
+        sources = Dict{UInt, Vector{KernelSource}}()
+        Base.ScopedValues.with(SHARED => nothing, TILE_DRAFT => index, RUN_SHAPE_GENERIC => generic, KERNEL_SOURCES => sources) do
             for statements in runs, launch in (@lock PLANS_LOCK launches_of(statements))
                 launch.tiles === nothing || append!(kernels, TileKernel[s.kernel for s in launch.tiles.stages])
             end
         end
-        unique!(kernel_identity, kernels)
-        isempty(kernels) && error("IRON: the dry run recorded no launch that tile kernels run")
+        isempty(kernels) && isempty(kept) && error("IRON: the dry run recorded no launch that tile kernels run")
+        # Two functions with the same code are one kernel until one of them changes.
+        found = copy(kept)
+        for kernel in unique!(kernel_identity, kernels)
+            made = get(() -> KernelSource[], sources, kernel_identity(kernel))
+            known = findfirst(((other, _),) -> kernel_identity(other) == kernel_identity(kernel), found)
+            known === nothing ? push!(found, kernel => made) : (found[known] = kernel => unique(source_key, [last(found[known]); made]))
+        end
+        shared = SharedTiles(found)
         try
-            kernels_design(kernels)
+            kernels_design(shared.kernels)
         catch e
             (e isa KernelError && index < length(OWN_TILE_LIMITS)) || rethrow()
             continue
         end
-        compiling === nothing || compiled_tile_design(kernels)
+        compiling === nothing || compiled_tile_design(shared.kernels)
         id = Threads.atomic_add!(SHARED_DESIGNS, 1) + 1
-        return SharedDesign(id, 0, false, DataType[], Union{Nothing, Epilogue}[], false, SharedTiles(kernels))
+        return SharedDesign(id, 0, false, DataType[], Union{Nothing, Epilogue}[], false, shared)
     end
     return error("unreachable")
 end

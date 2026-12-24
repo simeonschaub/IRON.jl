@@ -2546,4 +2546,24 @@ shared_scale(x) = 2.0f0 * x
     @test before[1][1] == after[1][1] == design.id && before[1][2] != after[1][2]
     @test before[2] != after[2] && before[2][1:4] == after[2][1:4]
     @eval shared_scale(x) = 2.0f0 * x
+    # A design of tile kernels has the kernel of that function made again, and
+    # its launches stay on it.
+    on_tile_kernels() do
+        tiles = Base.invokelatest(() -> IRON.SharedDesign(() -> (scaled!(); plain!()); compiling = nothing))
+        function kernels_of(f)
+            launch = only(IRON.shared(() -> last(IRON.schedule(queued(f))), tiles))
+            return map(s -> IRON.kernel_identity(s.kernel), launch.tiles.stages)
+        end
+        old = Base.invokelatest(() -> map(kernels_of, (scaled!, plain!)))
+        mode = Base.invokelatest(() -> IRON.shared(IRON.shared_mode, tiles))
+        @eval shared_scale(x) = 3.0f0 * x
+        new = Base.invokelatest(() -> map(kernels_of, (scaled!, plain!)))
+        @test old[1] != new[1] && old[2] == new[2]
+        @test tiles.tiles.ids == Set([new[1]; new[2]]) && length(tiles.tiles.kernels) == 2
+        @test Base.invokelatest(() -> IRON.shared(IRON.shared_mode, tiles)) != mode
+        # A design that adds to this one has the function as it is now.
+        more = Base.invokelatest(() -> IRON.SharedDesign(() -> plain!(), tiles; compiling = nothing))
+        @test more.tiles.ids == tiles.tiles.ids
+        @eval shared_scale(x) = 2.0f0 * x
+    end
 end

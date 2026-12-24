@@ -1307,12 +1307,13 @@ end
 
 What tells the schedules of the launches of this scope from those of another:
 `nothing` outside [`IRON.shared`](@ref), and in it the shared design with the
-code that the functions of its kinds have now, which a compiled form of it is
-made of.
+code that the functions of its kinds or of its tile kernels have now, which a
+compiled form of it is made of.
 """
 function shared_mode()
     design = SHARED[]
     design === nothing && return nothing
+    design.tiles === nothing || return (design.id, kernels_now!(design.tiles)::Vector{UInt})
     return (design.id, UInt[fused_world(f) for f in design.functions])
 end
 
