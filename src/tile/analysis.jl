@@ -857,17 +857,26 @@ end
 # access would start along every dimension. Where tiles are padded in spite of
 # their `edge` (see `padded_edge`), so are those that belong to them: with the
 # same index, or splitting the same dimension of the same array alike, as the
-# parts of a loop and the last one after it do. Dimensions that only have as
-# many elements do not belong together: a kernel that adds up what it loads in
-# tiles that overlap along one (see `part_rows`) could not know that another
-# made them padded. `trips` are the iterations of the loops.
+# parts of a loop and the last one after it do, or splitting as many elements
+# alike in the same steps, as a loop that loads tiles of rows and a later one
+# that stores what became of them do. Dimensions that only have as many
+# elements do not belong together: a kernel that adds up what it loads in tiles
+# that overlap along one (see `part_rows`) could not know that another made them
+# padded. `trips` are the iterations of the loops.
 function last_origins(
         accesses::Vector{TileAccess}, ends::Dict{Int, Dims}, farthest::Dict{Int, Vector{Int}}, trips::Dict{Int, Int},
     )
     overlapping = [(a, d) for a in accesses for d in eachindex(a.shape) if a.edge[d] !== :pad]
     split((a, d)) = (a.arg, d, a.shape[d], a.step[d])
+    # An index with loops of as many iterations taken to be the same.
+    function walk((a, d))
+        loops = sort!([(c, trips[v.loop]) for (v, c) in a.index[d].terms if v isa LoopCounter])
+        return a.index[d].constant, loops, filter(((v, _),) -> !(v isa LoopCounter), a.index[d].terms)
+    end
+    in_step((a, d), (b, e)) = !is_constant(a.index[d]) && ends[a.arg][d] == ends[b.arg][e] &&
+        (a.shape[d], a.step[d]) == (b.shape[e], b.step[e]) && walk((a, d)) == walk((b, e))
     # How a matrix in low precision is stored says nothing of others.
-    together((a, d), (b, e)) = (a.edge[d] === b.edge[e] === :overlap && split((a, d)) == split((b, e))) ||
+    together((a, d), (b, e)) = (a.edge[d] === b.edge[e] === :overlap && (split((a, d)) == split((b, e)) || in_step((a, d), (b, e)))) ||
         (!is_constant(a.index[d]) && a.index[d] == b.index[e])
     # `found` with all that belong to those in it.
     function with_others(found)

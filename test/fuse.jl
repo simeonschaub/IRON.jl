@@ -499,6 +499,21 @@ end
         parts_of_x = filter(m -> m.access.arg == product8.kernel.arrays[3] && m.access.shape[1] < K, mappings)
         @test all(m -> m.last[1] == K - m.access.shape[1] && m.padded[1] == K, parts_of_x) && (K == 64 || !isempty(parts_of_x))
     end
+    # The last tiles of rows of the weights and of the result are the same rows,
+    # padded or moved back: a last tile of `Int8` may only start at a whole
+    # 32-bit word, and one of the sums may start at any row.
+    for (M, K, N) in ((129, 701, 125), (130, 702, 126), (131, 703, 127), (132, 704, 128), (129, 256, 64), (200, 200, 200), (201, 201, 201)),
+            (tm, tn, Kp, kind) in ((32, 8, 256, :columns), (32, 8, 64, :columns), (32, 32, 64, :groups), (128, 32, 64, :groups))
+        W8, h8 = host(Int8, M, K), host(Int8, K, N)
+        fused8, _, arguments8 = IRON.fuse(Broadcast.instantiate(lazy(identity, IRON.MatMul(W8, h8))))
+        launch = Base.ScopedValues.with(IRON.DENSE_FORM => IRON.DenseForm(tm, tn, Kp, kind, Kp)) do
+            only(launches([IRON.Statement(fused8, host(Int32, M, N), IRON.MatMul(W8, h8), arguments8)]))
+        end
+        product8 = only(launch.tiles.stages)
+        mappings = IRON.plan_launch(product8.kernel; sizes = ((M, N), (M, K), (K, N)), product8.grid, product8.integers).mappings
+        rows = [m.last[1] for m in mappings if m.access.arg in product8.kernel.arrays[1:2]]
+        @test length(rows) >= 2 && allequal(rows)
+    end
     # Weights of `Int8` of many rows are in tiles of 128, with which a column
     # is sent `x` and reads the weights in runs half as often as with 64, and
     # those of fewer in tiles that more columns have one of.
