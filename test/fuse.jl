@@ -470,16 +470,16 @@ end
     @test isempty(IRON.padded_bytes(IRON.DenseForm(32, 32, 176, :groups, 176), 132, 704, 300))
     @test length(IRON.padded_bytes(IRON.DenseForm(16, 16, 112, :columns, 112), 10, 100, 1000)) == 3
     @test length(IRON.padded_bytes(IRON.DenseForm(32, 32, 256, :groups, 256), 132, 702, 300)) == 2
-    # Tiles of `Int8` weights have at most 64 rows, however many there are.
-    for (M, K, N) in [(1000, 1024, 10), (2048, 2048, 16), (2000, 256, 16)]
+    # Weights of `Int8` of many rows are in tiles of 128, with which a column
+    # is sent `x` and reads the weights in runs half as often as with 64, and
+    # those of fewer in tiles that more columns have one of.
+    for (M, K, N, tm) in [(1000, 1024, 10, 128), (2048, 2048, 16, 128), (3000, 256, 12, 128), (4096, 1024, 32, 128), (500, 700, 30, 64)]
         form = first(IRON.typed_forms(Int8, Int8, M, K, N, nothing, typemax(Int)))
-        @test form == IRON.DenseForm(64, 8, 128, :groups)
+        @test form == IRON.DenseForm(tm, 8, 8192 ÷ tm, :groups)
     end
-    # Of forms that move as much, the one with fewer rounds.
-    for (M, K, N) in [(3000, 256, 12), (3072, 256, 32)]
-        form = first(IRON.typed_forms(Int8, Int8, M, K, N, nothing, typemax(Int)))
-        @test form == IRON.DenseForm(64, 8, 128, :groups)
-    end
+    # A tile of the last columns of `x` for each core of a column, in tiles of
+    # fewer rows, rather than a second group that is sent the weights again.
+    @test first(IRON.typed_forms(Int8, Int8, 1152, 512, 384, nothing, typemax(Int))) == IRON.DenseForm(32, 96, 64, :groups)
     # The launch has the first of the forms, in the order of their estimates,
     # whose kernels fit the cores: the forms of larger parts that come first
     # here need more memory than a core has.
@@ -588,7 +588,7 @@ end
         (IRON.fused_columns!, (64, 16, 100, 64), (4,)),
     ]
     @test only(calls(network(Int8, (784, 256, 64), 64))) == [
-        (IRON.fused_bands_groups!, (32, 16, 112, 0), (4, 8)), (IRON.fused_bands_groups!, (32, 16, 112, 0), (4, 2)),
+        (IRON.fused_bands_groups!, (64, 16, 112, 0), (4, 4)), (IRON.fused_columns_parts!, (64, 16, 112, 64, 112), (4,)),
     ]
     # The two wide layers save a design over rows more than the last costs it,
     # which is over bands for that.
@@ -602,7 +602,9 @@ end
     groups = IRON.DenseForm(64, 64, 56, :groups)
     @test int8(groups, 512, 784, 1024; over = false) > 1.25 * int8(groups, 512, 784, 1024)
     @test int8(IRON.DenseForm(64, 32, 112, :groups), 512, 784, 1024) > 1.5 * int8(groups, 512, 784, 1024)
-    @test first(IRON.typed_forms(Int8, Int8, 128, 256, 32, nothing, typemax(Int))).tm == 32
+    # A small product is in tiles of more rows on fewer columns of the array,
+    # which have fewer transfers to start.
+    @test first(IRON.typed_forms(Int8, Int8, 128, 256, 32, nothing, typemax(Int))).tm == 64
     # No part of up to 129 columns suits these three. A launch of tiles that
     # are padded is still less than three designs in turns.
     @test [launch.statements for launch in launches(network(BFloat16, (792, 528, 730, 64), 64))] == [1:3]

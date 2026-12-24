@@ -955,13 +955,14 @@ typed_widths(::Type{TB}, N::Int) where {TB} =
     unique!([cld(tn, column_unit(TB)) * column_unit(TB) for tn in (most_columns(N) .>> (0:6)) if tn >= 1])
 
 # The rows that a tile of weights of `TA` can have, of which there are `M`: see
-# `dense_forms`. Tiles of `Int8` have at most 64 as well: ones of 128 rows and
-# half the columns, which take as much memory, are slower on NPU2 (Strix).
+# `dense_forms`. Those of `Int8` can have 128: the taller they are, the fewer
+# times a column is sent `x`, and the longer the runs of bytes that it reads
+# the weights and writes the result in.
 function typed_heights(::Type{TA}, M::Int, f) where {TA}
     is_grouped(TA) && return (BAND_ROWS,)
     lanes = is_decoded(TA) ? UNIT_LANES : 16
     has_reductions(f) && return (cld(column_rows(f), lanes) * lanes,)
-    return filter(tm -> tm == lanes || tm < M + 16, lanes == 16 ? (64, 32, 16) : (64, 32))
+    return filter(tm -> tm == lanes || tm < M + 16, TA === Int8 ? (128, 64, 32, 16) : lanes == 16 ? (64, 32, 16) : (64, 32))
 end
 
 # The columns that a part of weights of `TA` has a multiple of, for an `x` of `TB`.
@@ -1045,16 +1046,17 @@ const ROUND_TIME = 2.5e-6
 
 # For `Int8` (see `int8_time`), as 230 forms of 31 products took on NPU2 (Strix)
 # in launches in a row, with the host idle: the bytes a stream of a column of
-# the array moves in a second, the seconds that the host takes for each part of a transfer
-# of a column (a buffer descriptor) and for each transfer, and those of a
-# launch, those that a column takes longer for each band of the weights after
-# the first, as the shim tile reads a column of the weights in runs of the rows
-# of a band, and those that a core takes for each product of tiles besides its
-# sums, to load and store them, and for each byte of its factors that it puts in
-# blocks.
+# the array moves in a second; the seconds that the host takes for each part of
+# a transfer of a column (a buffer descriptor), for each transfer of every
+# column, and for a launch; those that a column takes longer for each band of the
+# weights after the first; and those that a core takes for each product of tiles
+# besides its sums, to load and store them, and for each byte of its factors that
+# it puts in blocks. And, as 71 forms of 24 products took, the seconds for each
+# run of bytes that a shim tile reads the weights in, a column of a band.
 const COLUMN_BYTE_RATE = 4.5e9
+const INT8_RUN_TIME = 5.0e-9
 const PART_TIME = 3.5e-7
-const TRANSFER_TIME = 4.0e-6
+const TRANSFER_TIME = 5.0e-7
 const LAUNCH_TIME = 1.5e-5
 const INT8_ROUND_TIME = 2.0e-6
 const INT8_PRODUCT_TIME = 2.5e-7
@@ -1074,11 +1076,8 @@ const PAD_TIME = 2.0e-6
 const PAD_BYTE_RATE = 4.0e10
 
 # The rows of weights whose sums a core of `Int8` adds at once: 4 blocks of 8
-# (see `mac_blocked!`). With fewer it waits for the sums in between. And the
-# rows for which it loads a block of `x` once at `INT8_RATE`: with fewer it
-# loads it for every tile of rows.
+# (see `mac_blocked!`). With fewer it waits for the sums in between.
 const INT8_SUM_ROWS = 32
-const INT8_TILE_ROWS = 64
 
 """
     dense_time(form, M, K, N, TA, TB; rows) -> Float64
@@ -1111,7 +1110,7 @@ function dense_time(form::DenseForm, M::Int, K::Int, N::Int, TA = BFloat16, TB =
     sent = rounds * covered * (weights * operand_bytes(TA) + x_streams(form, rows) * K * columns * operand_bytes(TB))
     starts = sum(share -> share.rounds, shares) * ROUND_TIME
     computed = rounds * (bands ? form.tm : M) * K * columns
-    TA === Int8 && return int8_time(form, M, K, N, rounds, rows)
+    TA === Int8 && return int8_time(form, M, K, N, length(shares), rounds, rows)
     rate = CORE_RATE * min(form.tm, 64) / 64 * min(form.tn, 8) / 8 * form.Kp / (form.Kp + 8)
     return max(sent / STREAM_RATE, computed / rate) + starts
 end
@@ -1126,31 +1125,31 @@ alone_over_rows(form::DenseForm, M::Int, N::Int) =
     form.kind !== :columns && TILE_ROWS[] && rows_pay((dense_grid(form, M, N),), (1,), 1)
 
 """
-    int8_time(form, M, K, N, rounds, over) -> Float64
+    int8_time(form, M, K, N, cols, rounds, over) -> Float64
 
-The estimate of [`dense_time`](@ref) for `Int8`, in `rounds` of every column
-of the array and in a design `over` rows or not: the longest of what a column
-is sent of the weights, of what it is sent of `x`, and of what a core
-computes, and what the host takes for the transfers of a column. Of the
-latter, a column has a transfer for each stream and, over the columns of the
-result ([`fused_columns_parts!`](@ref)), one for every 4 parts of the
-weights, the parts that a tile of rows of weights that ends with them is one
-more of. A round of more parts than a shim tile has buffer descriptors, as of
-many groups of columns, takes `INT8_STALL` times as long. A form that has few
-of them is chosen, as one over bands with groups of columns
+The estimate of [`dense_time`](@ref) for `Int8`, in `rounds` of each of `cols`
+columns of the array and in a design `over` rows or not: the longest of what a
+column is sent of the weights, of what it is sent of `x`, and of what a core
+computes, and what the host takes for the transfers of a column. Of the latter,
+a column has a transfer for each stream and, over the columns of the result
+([`fused_columns_parts!`](@ref)), one for every 4 parts of the weights, the
+parts that a tile of rows of weights that ends with them is one more of. A
+round of more parts than a shim tile has buffer descriptors, as of many groups
+of columns, takes `INT8_STALL` times as long. A form that has few of them is
+chosen, as one over bands with groups of columns
 ([`fused_bands_groups!`](@ref)). Over bands every round after the first takes
-`INT8_ROUND_TIME` besides: the more bands, the shorter are the runs of bytes
-that the weights are read from host memory in, and the longer that takes. So of
-two forms that move as much the one of taller tiles is chosen. A core takes
-`INT8_PRODUCT_TIME` for every product of tiles, one for each part of the
-weights and tile of rows or group of columns, and `INT8_BLOCK_BYTE_TIME` for each byte of the factors of it, and
-with tiles of fewer than `INT8_SUM_ROWS` or `INT8_TILE_ROWS` rows it adds as
-many fewer in a second. Where the parts of the weights do not divide `K`, the
-last ends with them (see `parts_edge`), so a column is sent and a core adds
-the rows of every part. The host takes `PAD_TIME` and `PAD_BYTE_RATE` for each
-array that it copies to one of whole tiles (see [`padded_bytes`](@ref)).
+`INT8_ROUND_TIME` besides, and every column of a band `INT8_RUN_TIME`, as it is
+a run of bytes of its own in host memory. So of two forms that move as much the
+one of taller tiles is chosen. A core takes `INT8_PRODUCT_TIME` for every
+product of tiles, one for each part of the weights and tile of rows or group of
+columns, and `INT8_BLOCK_BYTE_TIME` for each byte of the factors of it, and
+with tiles of fewer than `INT8_SUM_ROWS` rows it adds as many fewer in a
+second. Where the parts of the weights do not divide `K`, the last ends with
+them (see `parts_edge`), so a column is sent and a core adds the rows of every
+part. The host takes `PAD_TIME` and `PAD_BYTE_RATE` for each array that it
+copies to one of whole tiles (see [`padded_bytes`](@ref)).
 """
-function int8_time(form::DenseForm, M::Int, K::Int, N::Int, rounds::Int, over::Bool)
+function int8_time(form::DenseForm, M::Int, K::Int, N::Int, cols::Int, rounds::Int, over::Bool)
     parts = dense_parts(form, K)
     groups = cld(cld(N, CORE_ROWS), form.tn)
     if form.kind === :columns
@@ -1160,9 +1159,10 @@ function int8_time(form::DenseForm, M::Int, K::Int, N::Int, rounds::Int, over::B
         descriptors = rounds * (held + 3)
         transfers = rounds * ((held <= 8 ? 1 : cld(held, 4)) + 2)
         products = rounds * parts * cld(M, form.tm)
-        between = 0.0
+        between, runs = 0.0, 0
     else
-        weights = (form.kind === :groups ? groups : 1) * form.tm * K
+        runs = (form.kind === :groups ? groups : 1) * K
+        weights = runs * form.tm
         columns, rows = groups * form.tn, form.tm
         descriptors = form.kind === :groups ? 1 + 2 * rounds * groups + rounds : 2 + 2 * groups
         transfers = 3
@@ -1170,16 +1170,16 @@ function int8_time(form::DenseForm, M::Int, K::Int, N::Int, rounds::Int, over::B
         between = (rounds - 1) * INT8_ROUND_TIME
     end
     covered = (parts == 1 ? K : parts * form.Kp) / K
-    sent = rounds * max(weights, x_streams(form, over) * K * columns) * covered
-    slower = INT8_SUM_ROWS / min(form.tm, INT8_SUM_ROWS) * INT8_TILE_ROWS / min(form.tm, INT8_TILE_ROWS)
+    sent = rounds * covered * max(weights / COLUMN_BYTE_RATE + runs * INT8_RUN_TIME, x_streams(form, over) * K * columns / COLUMN_BYTE_RATE)
+    slower = INT8_SUM_ROWS / min(form.tm, INT8_SUM_ROWS)
     computed = rounds * rows * K * columns * covered * slower
     blocked = form.tm * form.Kp + form.Kp * form.tn
-    moved = max(sent / COLUMN_BYTE_RATE, computed / INT8_RATE + products * (INT8_PRODUCT_TIME + blocked * INT8_BLOCK_BYTE_TIME))
+    moved = max(sent, computed / INT8_RATE + products * (INT8_PRODUCT_TIME + blocked * INT8_BLOCK_BYTE_TIME))
     # The groups of the weights and of the result, `x`, and the header.
     form.kind === :groups && 2 * groups + 2 > SHIM_DESCRIPTORS && (moved *= INT8_STALL)
     padded = padded_bytes(form, M, K, N)
     copied = length(padded) * PAD_TIME + sum(padded; init = 0) / PAD_BYTE_RATE
-    return moved + descriptors * PART_TIME + transfers * TRANSFER_TIME + between + LAUNCH_TIME + copied
+    return moved + descriptors * PART_TIME + cols * transfers * TRANSFER_TIME + between + LAUNCH_TIME + copied
 end
 
 """
@@ -1187,12 +1187,12 @@ end
 
 The bytes of the arrays of whole tiles that the host copies the weights, `x`
 and the sums of a product of `Int8` as `form` to or from, for a launch: the
-weights and `x` where one part of the weights reaches past `K` (more parts
-end with it, see `parts_edge`) or the last of more would start at other than a
-whole 32-bit word, the weights
-and the sums where the tiles of rows reach past `M` or overlap at other than a
-whole 32-bit word, and `x` and the sums where those of columns of the cores of
-a column reach past their columns, or over bands do not divide them.
+weights and `x` where one part of the weights reaches past `K` (more parts end
+with it, see `parts_edge`) or the last of more would start at other than a
+whole 32-bit word, the weights and the sums where the tiles of rows reach past
+`M` or overlap at other than a whole 32-bit word, and `x` and the sums where
+those of columns of the cores of a column reach past their columns, or over
+bands do not divide them.
 """
 function padded_bytes(form::DenseForm, M::Int, K::Int, N::Int)
     inner = K < form.Kp || (K - form.Kp) * sizeof(Int8) % sizeof(UInt32) != 0
