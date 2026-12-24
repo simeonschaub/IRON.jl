@@ -1,5 +1,5 @@
 # The list that the stages of `@fuse` are written to, and what is kept for a
-# list. See `/workspace/.worktrees/fuse-transform-DESIGN.md`.
+# list.
 #
 # A stage is one store of an expression over an operation: `dest = f(op)`. What
 # a stage is, is the type of its expression and of its destination. A store
