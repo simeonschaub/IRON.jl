@@ -957,6 +957,10 @@ end
         message(f) = kernel_error(() -> IRON.tile_kernel(f, T))
         @test occursin("`nt.load` and `nt.store` take `index`, `shape`, `tile` and `padding_mode`", message(TileKernels.hinted_load!))
         @test occursin("`padding_mode` is a member of `nt.PaddingMode`", message(TileKernels.padded_load!))
+        # The padding of `BFloat16` is given as bits, as it is without BFloat16s.
+        for (mode, value) in (:Zero => 0, :Undetermined => 0, :NegZero => -0.0, :Nan => NaN, :PosInf => Inf, :NegInf => -Inf)
+            @test IRON.padding_value(BFloat16, mode) === BFloat16(value) && IRON.padding_value(Float32, mode) === Float32(value)
+        end
         # `edge` is one of two, takes no padding mode where nothing is
         # padded, and is the same for tiles that belong together.
         edged(edge, mode = nt.PaddingMode.Zero) = IRON.tile_kernel(

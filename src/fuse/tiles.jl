@@ -2122,7 +2122,7 @@ function tile_plan(run::TileRun, arrays::Vector{NPUArray})
             end
             return nothing
         end
-        packed = NPUArray[fill!(NPUArray{BFloat16}(undef, 16, weight_columns(p.kernel)), zero(BFloat16)) for p in run.packed]
+        packed = NPUArray[fill!(NPUArray{BFloat16}(undef, 16, weight_columns(p.kernel)), padding_value(BFloat16, :Zero)) for p in run.packed]
         TilePlan(ReentrantLock(), new_launch(stages, NPUArray[arrays; packed], design; whole_stores = true), packed)
     end
 end

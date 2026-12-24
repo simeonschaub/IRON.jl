@@ -364,6 +364,13 @@ function padding_value(::Type{T}, mode::Symbol) where {T}
     return mode === :NegZero ? -zero(T) : mode === :Nan ? T(NaN) : mode === :PosInf ? T(Inf) : T(-Inf)
 end
 
+# `BFloat16` has no arithmetic or conversions without the package BFloat16s, so
+# these are its bits.
+function padding_value(::Type{BFloat16}, mode::Symbol)
+    mode in (:Zero, :Undetermined) && return reinterpret(BFloat16, 0x0000)
+    return reinterpret(BFloat16, mode === :NegZero ? 0x8000 : mode === :Nan ? 0x7fc0 : mode === :PosInf ? 0x7f80 : 0xff80)
+end
+
 function read_access!(r::KernelReader, op::RegionIR.Op, kind::Symbol, nest::Vector{Int})
     ir = r.ir
     line = kernel_line(ir, op)
