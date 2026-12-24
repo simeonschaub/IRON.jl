@@ -66,7 +66,21 @@ struct Keyworded{F} end
 lazy_function(@nospecialize(F)) = F <: Keyworded ? lazy_function(F.parameters[1]) : F <: Type ? F.parameters[1] : F.instance
 # Whether it is a function of an operation that runs in the cores of the
 # operation (see `fuses`), and no operation itself.
-fuses_lazily(@nospecialize(F)) = fuses(lazy_function(F))
+function fuses_lazily(@nospecialize(F))
+    f = lazy_function(F)
+    follows!(fuses, Tuple{Core.Typeof(f)})
+    return fuses(f)
+end
+
+# The calls whose methods the pass that runs went by, as function and types
+# of the arguments: the code it makes is right for as long as those methods
+# are what they were (see `still_right`).
+const FOLLOWED = Base.ScopedValues.ScopedValue{Union{Nothing, Vector{Any}}}(nothing)
+function follows!(@nospecialize(f), @nospecialize(types::Type{<:Tuple}))
+    followed = FOLLOWED[]
+    followed === nothing || push!(followed, (f, types))
+    return nothing
+end
 
 @inline value_of(x::Operation{T, N}) where {T, N} = fuse_value(x, T, Val(N))
 @inline value_of(bc::Broadcast.Broadcasted{<:Broadcast.AbstractArrayStyle{N}}) where {N} =
@@ -347,6 +361,7 @@ function operation_type(tree, leaf_type)
         c[1] in (:leaf, :lit) || return nothing
         push!(types, c[1] === :leaf ? leaf_type(c[2]) : Core.Typeof(c[2]))
     end
+    follows!(lazy_call, Tuple{Core.Typeof(f), types...})
     T = Base.promote_op(lazy_call, Core.Typeof(f), types...)
     return (isconcretetype(T) && T <: Operation) ? T : nothing
 end
@@ -365,6 +380,7 @@ function add_operations(tree, leaf_type)
         while j <= length(children)
             B = operation_type(children[j], leaf_type)
             A = operation_type(children[i], leaf_type)
+            B === nothing || follows!(adds, Tuple{Type{A}, Type{B}})
             if B !== nothing && !isequal(children[i], children[j]) && adds(A, B)
                 children[i] = (:lz, typeof(+), Any[children[i], children[j]])
                 deleteat!(children, j)
@@ -610,10 +626,15 @@ mutable struct FusedCode
     const call::Any
     const program::FusedProgram
     const slots::Int
-    # The world age that the code was last found to be right in, and Julia's
-    # record of what its typed code was inferred from (see `inferred_code`).
+    # The world age that the code was last found to be right in, and what it
+    # was made from: Julia's records of the inferred code of the function and
+    # of the calls that the pass went by or put in (see `inferred_code`), and
+    # the calls among them that had no method.
     @atomic world::UInt
-    const inferred::Union{Nothing, Core.CodeInstance}
+    const inferred::Vector{Core.CodeInstance}
+    const absent::Vector{Any}
+    # Whether a record was missing: the code is then made again after any new method.
+    const unknown::Bool
     stages::Vector{String}
     before::String
     marked::String
@@ -931,6 +952,7 @@ function lower_stages!(ir::RegionIR.IR, recorder)
         type(o) = o isa RegionIR.Value ? RegionIR.type(ir, o) : Core.Typeof(constant_operand(ir, o))
         types = Tuple{map(type, call)...}
         precompile(target, Tuple(types.parameters))
+        follows!(target, types)
         mi = Base.method_instance(target, types)
         RegionIR.replace!(ir, op, k"julia.invoke", RegionIR.Literal(target), call...; attributes = (; target = mi))
     end
@@ -1033,9 +1055,16 @@ function compile_fused(@nospecialize(f), @nospecialize(argtypes::Type{<:Tuple}))
     end
     signature = Tuple{F, Recorder, Int, argtypes}
     # First, so that the typed code below is made from what this has inferred.
-    inferred = inferred_code(fused_entry, signature, world)
+    entry = inferred_code(fused_entry, signature, world, FusedInterpreter())
+    followed = Any[]
+    return Base.ScopedValues.with(FOLLOWED => followed) do
+        compile_fused(f, signature, world, entry, followed)
+    end
+end
+
+function compile_fused(@nospecialize(f), @nospecialize(signature), world::UInt, entry, followed::Vector{Any})
     results = RegionIR.code_structured(fused_entry, signature; profile = :single_exit, interp = FusedInterpreter())
-    length(results) == 1 || throw(ProgramError("expected one method of `$f` for $argtypes, found $(length(results))"))
+    length(results) == 1 || throw(ProgramError("expected one method of `$f` for $(signature.parameters[4]), found $(length(results))"))
     ir, rettype = only(results)
     RegionIR.dce!(ir)
     before = sprint(show, MIME"text/plain"(), ir)
@@ -1056,15 +1085,25 @@ function compile_fused(@nospecialize(f), @nospecialize(argtypes::Type{<:Tuple}))
     lowered = sprint(show, MIME"text/plain"(), ir)
     RegionIR.expand_loops!(ir)
     call = program_closure(CC.IRCode(ir))
-    return FusedCode(call, FusedProgram(), slots, world, inferred, stages, before, marked, after, lowered)
+    inferred, absent = Core.CodeInstance[], Any[]
+    unknown = entry === nothing
+    entry === nothing || push!(inferred, entry)
+    for (g, types) in unique!(followed)
+        if Base.method_instance(g, types; world) === nothing
+            push!(absent, (g, types))
+        else
+            code = inferred_code(g, types, world, CC.NativeInterpreter(world))
+            code === nothing ? (unknown = true) : push!(inferred, code)
+        end
+    end
+    return FusedCode(call, FusedProgram(), slots, world, inferred, absent, unknown, stages, before, marked, after, lowered)
 end
 
-# What inference with `FusedInterpreter` keeps for the call of `f` with `types`
-# in the world age `world`: Julia ends its validity when a method that the
-# code was inferred from is defined again, overlays included, or when a new
-# method changes what one of its calls means.
-function inferred_code(@nospecialize(f), @nospecialize(types::Type{<:Tuple}), world::UInt)
-    interp = FusedInterpreter()
+# What inference with `interp` keeps for the call of `f` with `types` in the
+# world age `world`: Julia ends its validity when a method that the code was
+# inferred from is defined again, overlays included, or when a new method
+# changes what one of its calls means.
+function inferred_code(@nospecialize(f), @nospecialize(types::Type{<:Tuple}), world::UInt, interp::CC.AbstractInterpreter)
     Base.return_types(f, types; interp)
     instance = Base.method_instance(f, types; world)
     (instance === nothing || !isdefined(instance, :cache)) && return nothing
@@ -1078,12 +1117,15 @@ function inferred_code(@nospecialize(f), @nospecialize(types::Type{<:Tuple}), wo
 end
 
 # Whether `code` is still the code of its function in the world age `world`:
-# nothing that it was inferred from has changed since. Methods defined since
-# that it does not use leave it as it is.
+# nothing that it was made from has changed since, which includes the methods
+# that say how operations are planned (`fuses`, `takes_expression`,
+# `runtime_numbers` and the like). Methods defined since that it does not use
+# leave it as it is.
 function still_right(code::FusedCode, world::UInt)
     (@atomic code.world) == world && return true
-    inferred = code.inferred
-    (inferred !== nothing && inferred.max_world >= world) || return false
+    code.unknown && return false
+    all(c -> c.max_world >= world, code.inferred) || return false
+    all(((g, types),) -> Base.method_instance(g, types; world) === nothing, code.absent) || return false
     @atomic code.world = world
     return true
 end
