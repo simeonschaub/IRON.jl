@@ -330,13 +330,15 @@ function forward!(net::Network, bucket, mask, n, first)
     return IRON.shared(() -> blocks!(net, bucket, mask, n, first), net.design)
 end
 
-# Plain code of the host that calls the functions under `@fuse`: a block is two
-# of them, with the host's copy of the keys and the values in between.
-function blocks!(net::Network, bucket, mask, n, first)
+# Under `@fuse` the products of the functions it calls are collected as well:
+# those after the attention of a block run in one launch with the first ones of
+# the next block, up to where the host reads the keys and the values.
+@fuse function blocks!(net::Network, bucket, mask, n, first)
     x = bucket.x
     for (a, cache, w) in zip(bucket.blocks, net.caches, net.weights.blocks)
         project!(a, x, w, net.unit, net.round)
-        # The host reads the keys and the values. A dry run has nothing to read.
+        # The host reads the keys and the values, which ends a launch. A dry
+        # run has nothing to read.
         IRON.dry_run() || remember!(cache, a, 1:n, first:(first + n - 1), w)
         (w.plain ? attend! : attend_stored!)(a, x, cache, mask, w, net.unit, net.round)
         x = a.out

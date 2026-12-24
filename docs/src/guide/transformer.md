@@ -72,8 +72,7 @@ compiled after the first one.
 ## One design for all launches
 
 A token is 20 products. The host needs the keys and values in the middle of
-each block, so a block is two functions under `@fuse`, and a launch takes at
-most 15 arrays, so they are 7 launches.
+each block, and a launch takes at most 15 arrays, so they are 5 launches.
 With a design for each kind of launch, every launch loads another design,
 which takes about 1.5 ms, far longer than the products. The example therefore
 runs them on one [`IRON.SharedDesign`](@ref) (see
@@ -89,10 +88,11 @@ text of 128 tokens as a whole:
 | | a token | tokens/s | launches | loads of a design | 128 tokens as a whole |
 |:--|--:|--:|--:|--:|--:|
 | a design for each kind of launch | 18.1 ms | 55 | 11 | 11 | 19.8 ms |
-| one shared design | 0.83 ms | 1200 | 7 | 0 | 2.98 ms |
+| one shared design | 1.02 ms | 980 | 7 | 0 | 3.12 ms |
+| and `@fuse` around the blocks | 0.89 ms | 1120 | 5 | 0 | 3.4 ms |
 | CPU, `Float32`, 6 threads | 0.04 ms | 27000 | | | 2.6 to 4.2 ms |
 
-Of the 0.83 ms, 0.71 ms are the launches and 0.12 ms the host. The network
+Of the 0.89 ms, 0.77 ms are the launches and 0.12 ms the host. The network
 is far too small for the NPU to beat the CPU token by token: the cost is the
 launches, not the arithmetic. For a text of 128 tokens as a whole the two
 take about the same time.
@@ -186,14 +186,14 @@ and a text have a design each ([`nt.design`](@ref)).
 
 | | launches | ms a token | in launches | on the host |
 |:--|--:|--:|--:|--:|
-| `@fuse`, tokens 17 to 64 | 7 a token | 0.83 | 0.71 | 0.12 |
+| `@fuse`, tokens 17 to 64 | 5 a token | 0.93 to 0.95 | 0.79 | 0.14 |
 | tile kernels, tokens 17 to 64 | 3 a token | 0.38 | 0.35 | 0.03 |
 
-| a text as a whole | `@fuse`, 7 launches | tile kernels, 3 launches |
+| a text as a whole | `@fuse`, 5 launches | tile kernels, 3 launches |
 |:--|--:|--:|
-| 16 tokens | 0.89 ms | 0.53 ms |
-| 64 tokens | 1.78 ms | 0.70 ms |
-| 128 tokens | 2.98 ms | 0.90 ms |
+| 16 tokens | 1.04 ms | 0.53 ms |
+| 64 tokens | 1.92 ms | 0.70 ms |
+| 128 tokens | 3.13 ms | 0.90 ms |
 
 The tile kernels are more than twice as fast, with three launches for a token
 instead of five. Their logits are within 0.113 of the `Float32`
