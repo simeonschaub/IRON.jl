@@ -370,6 +370,8 @@ function pass_lists(f)
         IRON.LISTS_ONLY[] = nothing
     end
 end
+# The code that the pass makes of the fused function `f` for `args`.
+pass_code(f, args...) = Base.ScopedValues.with(() -> IRON.fused_code(f, args...), IRON.ON_TILES => true, IRON.FUSE_PASS => true)
 @fuse pass_called!(y, W, x) = (y .= BFloat16.(W * x); y)
 
 @testset "compiled fused code is of the session" begin
@@ -423,4 +425,60 @@ end
             @test read(pipeline(command; stderr = devnull), String) == "true 1"
         end
     end
+end
+
+# Host code that a fused function calls and that is not inlined.
+const PASS_GLOBAL = pass_array(BFloat16, 16, 4)
+@noinline pass_poke!() = (copyto!(PASS_GLOBAL, fill(BFloat16(1), 16, 4)); nothing)
+@fuse function pass_poked!(y, W, b)
+    t = W * PASS_GLOBAL
+    pass_poke!()
+    y .= BFloat16.(pass_relu.(t .+ b))
+    return y
+end
+# Without effects: only its result matters.
+@noinline pass_steps(n::Int) = (n * 7) % 5 + 1
+@fuse function pass_computed!(y, W, x, b, n)
+    t = W * x
+    m = pass_steps(n)
+    y .= BFloat16.(pass_relu.(t .+ b) .* Float32(m))
+    return y
+end
+pass_hook() = 1.0f0
+const PASS_HOOK = Ref{Any}(pass_hook)
+@noinline pass_hooked() = (PASS_HOOK[])()::Float32
+@fuse pass_scaled!(y, W, x) = (y .= BFloat16.((W * x) .* pass_hooked()); y)
+# The method that runs returns an array, and under `@fuse` indexing gives an element.
+@noinline pass_pick() = IRON.GPUArraysCore.@allowscalar PASS_GLOBAL[1:2]
+@fuse pass_picked!(y, W, x) = (v = pass_pick(); y .= BFloat16.(W * x); v)
+
+@testset "host code that a fused function calls" begin
+    y, W, x, b = pass_array(BFloat16, 8, 4), pass_array(BFloat16, 8, 16), pass_array(BFloat16, 16, 4), pass_array(BFloat16, 8)
+    # A call that may write an array is a barrier: the product before it reads
+    # the array as it was, in a stage of its own, which runs before the write.
+    _, lists = pass_lists(() -> pass_poked!(y, W, b))
+    @test length(lists) == 2
+    (t, product), (dest, rest) = only(lists[1]), only(lists[2])
+    @test product isa IRON.MatMul && product.b === PASS_GLOBAL && dest === y
+    @test t !== y && any(a -> a === t, rest.args[1].args[1].args)
+    code = pass_code(pass_poked!, y, W, b)
+    @test length(code.stages) == 2 && occursin("IRON.latest_call", code.lowered)
+    # A call that only computes is none.
+    computed = pass_code(pass_computed!, y, W, x, b, 1)
+    @test length(computed.stages) == 1 && !occursin("latest_call", computed.lowered)
+
+    # Host code with effects runs with the methods of the time of the call:
+    # a function that it reaches by dispatch may be newer than the compiled code.
+    number(lists) = last(only(lists))[2].args[1].args[2]
+    before = IRON.COMPILED_FUSED[]
+    @test number(pass_lists(() -> pass_scaled!(y, W, x))[2]) == 1.0f0
+    @eval pass_hook() = 2.0f0
+    @test number(Base.invokelatest(pass_lists, () -> pass_scaled!(y, W, x))[2]) == 2.0f0
+    @eval pass_other_hook() = 7.0f0
+    PASS_HOOK[] = Base.invokelatest(getglobal, @__MODULE__, :pass_other_hook)
+    @test number(Base.invokelatest(pass_lists, () -> pass_scaled!(y, W, x))[2]) == 7.0f0
+    @test IRON.COMPILED_FUSED[] == before + 1
+
+    # A call whose code means something else under `@fuse` is an error with the line.
+    @test_throws r"the call of `pass_pick` at .*fuse_pass.jl:\d+ returns a" pass_lists(() -> pass_picked!(y, W, x))
 end
