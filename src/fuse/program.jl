@@ -851,7 +851,18 @@ type. What it may not do is an error that names the lines.
 """
 function compile_fused(@nospecialize(f), @nospecialize(argtypes::Type{<:Tuple}))
     world = Base.get_world_counter()
-    signature = Tuple{Core.Typeof(f), Recorder, Int, argtypes}
+    F = Core.Typeof(f)
+    for i in 1:fieldcount(F)
+        fieldtype(F, i) === Core.Box && throw(
+            ProgramError(
+                "the `@fuse` expression in `$(fused_name(f))` assigns the variable `$(fieldname(F, i))` in a loop or a \
+                branch, and code around the expression has the variable too: the expression cannot be compiled on its \
+                own. Apply `@fuse` to a function definition that holds the loop, or assign the variable in a statement \
+                of a `begin` block that `@fuse` is applied to"
+            )
+        )
+    end
+    signature = Tuple{F, Recorder, Int, argtypes}
     results = RegionIR.code_structured(fused_entry, signature; profile = :single_exit, interp = IRONInterpreter())
     length(results) == 1 || throw(ProgramError("expected one method of `$f` for $argtypes, found $(length(results))"))
     ir, rettype = only(results)
@@ -989,10 +1000,10 @@ end
 
 What a function definition under [`@fuse`](@ref) calls: `raw(args...)`, the
 body as it is written, compiled by the pass with `IRON.FUSE_PASS`, and
-`queued()`, the body as the macro rewrote it, otherwise.
+`queued(args...)`, the body as the macro rewrote it, on the queue otherwise.
 """
 @inline function fused(raw::F, queued::Q, args::Vararg{Any, N}) where {F, Q, N}
-    (FUSE_PASS[] && on_tiles()) || return fusing(queued)
+    (FUSE_PASS[] && on_tiles()) || return fusing(queued, args...)
     asked = FUSED_RAW[]
     asked === nothing || return (asked[] = (raw, args); nothing)
     return run_fused(raw, args...)

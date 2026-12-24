@@ -412,7 +412,7 @@ struct Unassigned end
 # A `begin` block as `@fuse` evaluates it. The variables that its statements
 # assign go into the function it is evaluated in as arguments, with the values
 # they have, and come out of it next to the block's value.
-function fused_block(block)
+function fused_block(block, mod::Module, source)
     statements = filter(arg -> !(arg isa LineNumberNode), block.args)
     exported = unique(
         reduce(
@@ -421,19 +421,21 @@ function fused_block(block)
         )
     )
     check_expression(block, exported)
-    isempty(exported) && return :($fusing(() -> $(fused_body(block))))
+    names = setdiff(free_variables(block, mod), exported)
     value = gensym(:value)
-    inner = Expr(
-        :->, Expr(:tuple, exported...),
-        Expr(:block, :($value = $(fused_body(block))), Expr(:tuple, value, exported...)),
-    )
+    parameters = Expr(:tuple, names..., exported...)
+    result(body) = isempty(exported) ? body : Expr(:block, :($value = $body), Expr(:tuple, value, exported...))
+    raw = Expr(:->, parameters, Expr(:block, source, result(block)))
+    queued = Expr(:->, parameters, result(fused_body(block)))
     inputs = [
         Expr(:if, Expr(:macrocall, Symbol("@isdefined"), LineNumberNode(0), v), v, Unassigned())
             for v in exported
     ]
+    call = :($fused($raw, $queued, $(names...), $(inputs...)))
+    isempty(exported) && return call
     # An assignment evaluates to its right-hand side, whose first element is the
     # block's value.
-    return :($first($(Expr(:(=), Expr(:tuple, :_, exported...), :($fusing($inner, $(inputs...)))))))
+    return :($first($(Expr(:(=), Expr(:tuple, :_, exported...), call))))
 end
 
 # The names of the arguments of a definition with the signature `head`, or
@@ -462,18 +464,82 @@ end
 # queue, and as it is written, as a function of the arguments of the
 # definition, for the pass over typed code (see `fused`).
 function fused_definition(head, body, source)
-    queued = :(() -> $(fused_body(body)))
     names = argument_names(head)
-    names === nothing && return :($fusing($queued))
+    names === nothing && return :($fusing(() -> $(fused_body(body))))
+    queued = Expr(:->, Expr(:tuple, names...), fused_body(body))
     # With the line of the definition: the calls in it are found by it.
     return Expr(:block, source, :($fused($(Expr(:->, Expr(:tuple, names...), body)), $queued, $(names...))))
 end
 
-# An expression that is not a definition as `@fuse` evaluates it.
-function fused_expression(ex)
-    Meta.isexpr(ex, :block) && return fused_block(ex)
+# The variables that the expression `ex` reads and that are not its own, in
+# the order it names them: what the function that `@fuse` makes of an
+# expression takes as arguments, so that the pass over typed code knows their
+# types. Names that are constants of the module `mod` (functions, types,
+# modules) are left out, and so is what a function, a macro call or a quote
+# inside `ex` names: those the function captures as any closure does.
+function free_variables(ex, mod::Module)
+    read, bound = Symbol[], Symbol[]
+    free_variables!(read, bound, ex)
+    return filter(unique(read)) do name
+        !(name in bound) && !(isdefined(mod, name) && isconst(mod, name))
+    end
+end
+function free_variables!(read::Vector{Symbol}, bound::Vector{Symbol}, ex)
+    if ex isa Symbol
+        (ex in (:_, :end, :begin) || Base.isoperator(ex) || isdotted(ex)) || push!(read, ex)
+        return nothing
+    end
+    (ex isa Expr && !is_opaque(ex)) || return nothing
+    head, args = ex.head, ex.args
+    recurse(x) = free_variables!(read, bound, x)
+    if head === :. && length(args) == 2 && args[2] isa QuoteNode
+        recurse(args[1])
+    elseif head === :kw
+        recurse(args[2])
+    elseif head === :(=) || is_assignment(ex)
+        binds!(read, bound, args[1])
+        # An updating assignment reads the variable as well.
+        head === :(=) || recurse(args[1])
+        recurse(args[2])
+    elseif head === :local || head === :global
+        foreach(a -> binds!(read, bound, a isa Expr && a.head === :(=) ? a.args[1] : a), args)
+        foreach(a -> a isa Expr && a.head === :(=) && recurse(a.args[2]), args)
+    elseif head === :try
+        # try body, the variable of `catch`, its body, and `finally`.
+        length(args) >= 2 && args[2] isa Symbol && push!(bound, args[2])
+        foreach(i -> i == 2 || recurse(args[i]), eachindex(args))
+    else
+        foreach(recurse, args)
+    end
+    return nothing
+end
+# What the left-hand side `lhs` of an assignment makes a variable of the
+# expression, and what it reads.
+function binds!(read::Vector{Symbol}, bound::Vector{Symbol}, lhs)
+    if lhs isa Symbol
+        push!(bound, lhs)
+    elseif Meta.isexpr(lhs, :(::), 2)
+        binds!(read, bound, lhs.args[1])
+        free_variables!(read, bound, lhs.args[2])
+    elseif Meta.isexpr(lhs, :tuple) || Meta.isexpr(lhs, :parameters)
+        foreach(a -> binds!(read, bound, a), lhs.args)
+    else
+        # `a[i] = x`, `a.f = x`: nothing is bound.
+        free_variables!(read, bound, lhs)
+    end
+    return nothing
+end
+
+# An expression that is not a definition as `@fuse` evaluates it: as the body
+# of a function of the variables that it reads, which are passed to it and not
+# captured.
+function fused_expression(ex, mod::Module, source)
+    Meta.isexpr(ex, :block) && return fused_block(ex, mod, source)
     check_expression(ex, Symbol[])
-    return :($fusing(() -> $(fused_body(ex))))
+    names = free_variables(ex, mod)
+    raw = Expr(:->, Expr(:tuple, names...), Expr(:block, source, ex))
+    queued = Expr(:->, Expr(:tuple, names...), fused_body(ex))
+    return :($fused($raw, $queued, $(names...)))
 end
 
 """
@@ -549,11 +615,11 @@ macro fuse(ex)
     if is_definition(ex)
         return esc(Expr(ex.head, ex.args[1], fused_definition(ex.args[1], ex.args[2], __source__)))
     elseif Meta.isexpr(ex, :(=), 2)
-        return esc(Expr(:(=), ex.args[1], fused_expression(ex.args[2])))
+        return esc(Expr(:(=), ex.args[1], fused_expression(ex.args[2], __module__, __source__)))
     elseif is_assignment(ex)
-        return esc(fused_block(Expr(:block, ex)))
+        return esc(fused_block(Expr(:block, ex), __module__, __source__))
     end
-    return esc(fused_expression(ex))
+    return esc(fused_expression(ex, __module__, __source__))
 end
 
 # --- broadcasting -----------------------------------------------------------------
