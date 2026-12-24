@@ -637,6 +637,19 @@ end
     @test only(calls(network(Int8, (784, 256, 64), 64))) == [
         (IRON.fused_bands_groups!, (64, 16, 112, 0), (4, 4)), (IRON.fused_bands_groups!, (64, 16, 112, 0), (4, 1)),
     ]
+    # So have layers of `BFloat16` all 128 columns of the last weights, which
+    # each core copies from several objects. With few columns of `x` that costs
+    # less than a last stage over bands does, and with many it costs more.
+    function sums_last(sizes, N)
+        K, b = sizes[end - 1], host(BFloat16, sizes[end])
+        first_ones = network(BFloat16, sizes[1:(end - 1)], N)
+        sums = layer(host(Float32, sizes[end], N), host(BFloat16, sizes[end], K), last(first_ones).dest, q -> lazy(+, q, b))
+        return only(calls([first_ones; sums]))
+    end
+    @test sums_last((784, 128, 10), 1) == [
+        (IRON.fused_bands_parts!, (32, 1, 128, 0, 82), (4, 4)), (IRON.fused_columns!, (16, 1, 128, 16), (1,)),
+    ]
+    @test last(sums_last((784, 256, 128, 10), 100))[1] === IRON.fused_bands_parts!
     # Layers with weights of 784, 72 and 72 columns have the 72 of the last two
     # in common: only equal tiles are in strips on the streams of one design.
     stages = only(launches(network(Int8, (784, 72, 72, 10), 72))).tiles.stages

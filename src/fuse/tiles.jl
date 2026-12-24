@@ -1843,6 +1843,12 @@ end
 # How many times as fast as a stream moves them a core copies the bytes of a
 # tile that is several objects of its stream.
 const COPY_RATE = 8
+# The columns of a tile from which on the copies count in full: a core with
+# fewer waits for its streams, and copies meanwhile. In networks of `BFloat16`
+# on NPU2 (Strix), stages over columns with tiles of several objects took about
+# as long as others or less with tiles of 1 and 2 columns, and made a launch 13%
+# slower with 25. The value is one between those.
+const COPY_COLUMNS = 8
 
 # The seconds that a launch of `calls` takes whose transfers have `parts` parts
 # in all: those of the products, those of the host for the parts, and those of
@@ -1862,7 +1868,8 @@ function launch_time(calls::Vector{Vector{FusedStage}}, parts::Int)
         tiles === nothing && return seconds
         T = eltype(call.kernel.argtypes.parameters[call.kernel.arrays[2]])
         tile = tiles[1] * tiles[3] * operand_bytes(T) * sizeof(BFloat16)
-        return tile > object ? seconds * (1 + 1 / COPY_RATE) : seconds
+        tile > object || return seconds
+        return seconds * (1 + min(tiles[2], COPY_COLUMNS) / COPY_COLUMNS / COPY_RATE)
     end
     return computed + parts * PART_TIME
 end
@@ -1913,9 +1920,10 @@ function common_tiles(calls::Vector{Vector{FusedStage}}, infos::Vector{StageInfo
 end
 
 # The `COMMON_WIDTHS` best widths of a part, of at most `most` columns, for
-# products of the sizes and operands of `infos` (see `common_tiles`), and for
-# `Int8` those that all weights of one of them are: with these the stages have
-# equal tiles, which the streams need for strips (see `strip_streams`).
+# products of the sizes and operands of `infos` (see `common_tiles`), and those
+# that all weights of one of them are: with these the stages have equal tiles,
+# which the streams need for strips (see `strip_streams`), and no core copies
+# a tile from several objects.
 function common_widths(infos::Vector{StageInfo}, most::Int)
     unit = first(infos).operands[1] === Int8 ? parts_unit(Int8, Int8) : 2
     # The columns that the weights of a stage are sent as, and those of its parts.
@@ -1931,10 +1939,9 @@ function common_widths(infos::Vector{StageInfo}, most::Int)
         taken = map(info -> columns(info, Kp), infos)
         any(isnothing, taken) || push!(widths, (sum(taken), Kp))
     end
-    best = map(last, first(sort!(widths), COMMON_WIDTHS))
-    unit == 2 && return best
     whole = Int[cld(info.size[2], unit) * unit for info in infos]
-    return union!(best, filter!(Kp -> LEAST_COMMON_COLUMNS <= Kp <= most, whole))
+    tried = map(last, widths)
+    return union!(map(last, first(sort!(widths), COMMON_WIDTHS)), filter!(in(tried), whole))
 end
 
 """
