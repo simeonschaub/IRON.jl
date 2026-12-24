@@ -51,6 +51,8 @@ function precompile_workload()
     precompile(Core.kwcall, (@NamedTuple{flags::Vector{String}}, typeof(close_locks_message), String, String))
     precompile(checked_compile, (String,))
     precompile_tile_kernels(array, lazy)
+    # The pass over typed code (`fuse/program.jl`).
+    fused_workload()
     # What was recorded is of the session that precompiled.
     forget_fused!()
     return nothing
