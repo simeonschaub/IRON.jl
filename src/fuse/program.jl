@@ -310,6 +310,50 @@ end
     )
 end
 
+"""
+    IRON.Whole{T}()
+
+A stage with the expression `T` that cannot be two: see `whole_value!`.
+"""
+struct Whole{T} end
+
+# The stage that `how` says (a `Site`, a `Split` or a `Whole`), stored into
+# `dest`, or with `nothing` into a new array or the kept one of `slot`.
+@inline stage_value!(r::Recorder, site::Site, dest::Nothing, slot::Int, between::Int, line::Val, ::Type{E}, n::Val, leaves::Vararg{Any, L}) where {E, L} =
+    site_value!(r, site, slot, E, n, leaves...)
+@inline stage_value!(r::Recorder, site::Site, dest::NPUArray, slot::Int, between::Int, line::Val, ::Type{E}, n::Val, leaves::Vararg{Any, L}) where {E, L} =
+    site_store!(r, site, dest, leaves...)
+@inline stage_value!(r::Recorder, split::Split, dest, slot::Int, between::Int, line::Val, ::Type{E}, n::Val, leaves::Vararg{Any, L}) where {E, L} =
+    split_value!(r, split, dest, slot, between, E, n, leaves...)
+@inline stage_value!(r::Recorder, ::Whole{T}, dest, slot::Int, between::Int, line::Val, ::Type{E}, n::Val, leaves::Vararg{Any, L}) where {T, E, L} =
+    whole_value!(r, Site{T}(), dest, slot, line, E, n, leaves...)
+
+# Whether one of `leaves`, the arrays and numbers of a stage, is an array on
+# the buffer of `dest`.
+@inline reads_buffer(dest::NPUArray) = false
+@inline reads_buffer(dest::NPUArray, leaf, rest::Vararg{Any, L}) where {L} = on_buffer(dest, leaf) || reads_buffer(dest, rest...)
+@inline on_buffer(dest::NPUArray, leaf::NPUArray) = same_buffer(dest, leaf)
+@inline on_buffer(dest::NPUArray, leaves::AbstractVector{<:NPUArray}) = any(a -> same_buffer(dest, a), leaves)
+@inline on_buffer(dest::NPUArray, leaf) = false
+
+"""
+    joined_store!(recorder, how, dest, spare, between, Val(line), E, Val(N), leaves...)
+
+A stage that stores into `dest` and that the pass made of that store and of
+earlier stages. As it was written, the earlier stages read their arrays before
+`dest` was stored into. If one of those arrays is on the buffer of `dest`,
+which is known only now, the joined stage would read what it writes: its
+result then goes into the kept array of the slot `spare`, and a second stage
+copies it to `dest`.
+"""
+@inline function joined_store!(
+        r::Recorder, how::H, dest::NPUArray, spare::Int, between::Int, line::Val, ::Type{E}, n::Val{N}, leaves::Vararg{Any, L},
+    ) where {H, E, N, L}
+    reads_buffer(dest, leaves...) || return stage_value!(r, how, dest, 0, between, line, E, n, leaves...)::NPUArray{E, N}
+    result = stage_value!(r, how, nothing, spare, between, line, E, n, leaves...)::NPUArray{E, N}
+    return site_store!(r, Site{Bc{typeof(identity), Tuple{Leaf{1}}}}(), dest, result)::NPUArray{E, N}
+end
+
 function Base.show(io::IO, ::Split{T, I, O}) where {T, I, O}
     print(io, "stage ")
     show_tree(io, T)
@@ -587,7 +631,7 @@ end
 # The functions that the pass puts into the code or leaves there as they are.
 const PASS_FUNCTIONS = (
     fuse_value, fuse_store!, program_reads, program_runs, reshaped, uploaded, new_array, site_value!, site_store!,
-    split_value!, whole_value!, latest_call,
+    split_value!, whole_value!, joined_store!, latest_call,
 )
 
 """
@@ -635,7 +679,7 @@ function program_problems!(problems::Vector{String}, ir::RegionIR.IR, region::Re
             f = called(ir, op)
             args = collect(Any, RegionIR.operands(ir, op, :args))
             type(o) = o isa RegionIR.Value ? RegionIR.type(ir, o) : Core.Typeof(constant_operand(ir, o))
-            if f === site_value! || f === site_store! || f === split_value! || f === whole_value! || f === latest_call ||
+            if f === site_value! || f === site_store! || f === split_value! || f === whole_value! || f === joined_store! || f === latest_call ||
                     f === reshaped || f === uploaded || f === new_array || f isa Core.IntrinsicFunction
             elseif f === program_reads || (f === Core.getfield && type(args[1]) <: NPUArray && !is_size_read(ir, op))
                 push!(
@@ -770,8 +814,9 @@ A stage of a fused function in its IR: `leaves...` are the arrays and numbers of
 its expression, after the array it stores into if `into` is set. The
 attribute `of` is the operation and `f` the function of its elements, which
 are shown with `\$i` for the leaf `i`; `kept` says that the result is an array
-that the function keeps between calls, as no other code sees it. The result is
-the array that holds the stage's values.
+that the function keeps between calls, as no other code sees it, and `joined`
+that the stage stores into an array and has the expression of an earlier
+stage in it. The result is the array that holds the stage's values.
 
 The passes that join stages and keep arrays work on these operations.
 `lower_stages!` turns them into the stores that a call runs.
@@ -779,7 +824,7 @@ The passes that join stages and keep arrays work on these operations.
 function register_fused_kind!()
     RegionIR.register_kind!(
         :npu, :fused; operands = [Symbol("leaves...")], results = 1,
-        attributes = [:of => ShownOperation, :f => ShownFunction, :into => Bool, :kept => Bool],
+        attributes = [:of => ShownOperation, :f => ShownFunction, :into => Bool, :kept => Bool, :joined => Bool],
     )
     return nothing
 end
@@ -875,13 +920,13 @@ function stage_parts(ir::RegionIR.IR, op::RegionIR.Op)
     dest = attributes.into ? popfirst!(given) : nothing
     return tree_of(expression(attributes.f), given), dest, attributes
 end
-function set_stage!(ir::RegionIR.IR, op::RegionIR.Op, tree, dest, kept::Bool)
+function set_stage!(ir::RegionIR.IR, op::RegionIR.Op, tree, dest, kept::Bool, joined::Bool = false)
     leaves = Any[]
     T = tree_type!(leaves, tree)
     dest === nothing || pushfirst!(leaves, dest)
     RegionIR.replace!(
         ir, op, k"npu.fused", leaves...;
-        attributes = (; of = ShownOperation{T}(), f = ShownFunction{T}(), into = dest !== nothing, kept),
+        attributes = (; of = ShownOperation{T}(), f = ShownFunction{T}(), into = dest !== nothing, kept, joined),
     )
     return op
 end
@@ -923,6 +968,10 @@ uses as a function of its elements and nothing else uses: the later stage gets
 the expression in place of the array. The result has one operation at most,
 which may be a sum of operations where the first takes the others (see
 [`IRON.adds`](@ref)).
+A join never changes a value: an array that a sum adds to itself stays an
+array, as its operation would be computed once for each term, and a stage that
+stores into an array which its expression then reads does so by way of
+another array (see `joined_store!`).
 The two run equally often, and nothing between them writes an array that
 exists, which may be one that the expression reads: no stage stores into one,
 and no host code is called that has effects (see `has_effects`).
@@ -966,9 +1015,11 @@ function join_stages!(ir::RegionIR.IR)
                 earlier = joins(o)
                 earlier === nothing && continue
                 inner = first(stage_parts(ir, earlier))
+                # One operation that is added to itself would be computed twice.
+                (operation_type(inner, leaf_type) !== nothing && adds_twice(tree, o)) && continue
                 trial = add_operations(join_tree(x -> x === o ? inner : nothing, tree), leaf_type)
                 operations(trial) <= 1 || continue
-                set_stage!(ir, later, trial, dest, attributes.kept)
+                set_stage!(ir, later, trial, dest, attributes.kept, attributes.joined || dest !== nothing)
                 RegionIR.erase!(ir, earlier)
                 joined = true
                 break
@@ -976,6 +1027,15 @@ function join_stages!(ir::RegionIR.IR)
         end
     end
     return ir
+end
+
+# Whether a broadcast `+` in `tree` has the leaf `o` as two of its terms.
+function adds_twice(tree, o)
+    kind = tree[1]
+    kind === :ref && return adds_twice(tree[2], o)
+    (kind === :bc || kind === :fz) || return false
+    (kind === :bc && tree[2] === typeof(+) && count(c -> c[1] === :leaf && c[2] === o, tree[3]) > 1) && return true
+    return any(c -> adds_twice(c, o), tree[3])
 end
 
 # A function of an operation (see `fuses`) that has no operation to run with.
@@ -1011,7 +1071,7 @@ function keep_arrays!(ir::RegionIR.IR)
     for op in stage_ops(ir)
         tree, dest, attributes = stage_parts(ir, op)
         (dest === nothing && stays_inside(ir, RegionIR.result(ir, op))) || continue
-        set_stage!(ir, op, tree, dest, true)
+        set_stage!(ir, op, tree, dest, true, attributes.joined)
     end
     return ir
 end
@@ -1048,18 +1108,24 @@ function lower_stages!(ir::RegionIR.IR, recorder)
         slot = attributes.kept ? (slots += 1) : 0
         E, N = RegionIR.Literal(eltype(A)), RegionIR.Literal(Val(ndims(A)))
         inner = operation_node(T)
-        if inner !== nothing && calls_function(T)
+        line = RegionIR.Literal(Val(Symbol(program_line(ir, op))))
+        whole = inner !== nothing && calls_function(T)
+        split = !whole && inner !== nothing && inner !== T
+        between = split ? (slots += 1) : 0
+        if attributes.into && attributes.joined
+            how = whole ? Whole{T}() : split ? Split{T, inner, around(T, inner)}() : Site{T}()
+            target = joined_store!
+            call = Any[recorder, RegionIR.Literal(how), dest, RegionIR.Literal(slots += 1), RegionIR.Literal(between), line, E, N, given...]
+        elseif whole
             target = whole_value!
-            line = RegionIR.Literal(Val(Symbol(program_line(ir, op))))
             call = Any[recorder, RegionIR.Literal(Site{T}()), dest, RegionIR.Literal(slot), line, E, N, given...]
-        elseif inner === nothing || inner === T
+        elseif split
+            target = split_value!
+            call = Any[recorder, RegionIR.Literal(Split{T, inner, around(T, inner)}()), dest, RegionIR.Literal(slot), RegionIR.Literal(between), E, N, given...]
+        else
             site = RegionIR.Literal(Site{T}())
             target = attributes.into ? site_store! : site_value!
             call = attributes.into ? Any[recorder, site, dest, given...] : Any[recorder, site, RegionIR.Literal(slot), E, N, given...]
-        else
-            target = split_value!
-            split = Split{T, inner, around(T, inner)}()
-            call = Any[recorder, RegionIR.Literal(split), dest, RegionIR.Literal(slot), RegionIR.Literal(slots += 1), E, N, given...]
         end
         push!(stages, string(program_line(ir, op), ": ", stage_text(ir, op)))
         type(o) = o isa RegionIR.Value ? RegionIR.type(ir, o) : Core.Typeof(constant_operand(ir, o))

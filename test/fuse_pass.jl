@@ -81,7 +81,7 @@ pass_counts(W, x) = (PASS_CALLS[] += 1; BFloat16.(W * x))
     # Every computed array is a stage at first: the product, the helper's
     # broadcast and the store. Joined, they are one, which is lowered to a call.
     @test count("npu.fused", code.marked) == 3 && count("npu.fused", code.after) == 1
-    @test occursin("split_value!", code.lowered) && !occursin("npu.fused", code.lowered)
+    @test occursin("joined_store!", code.lowered) && !occursin("npu.fused", code.lowered)
 
     # Compiled code that calls the closure passes it its arguments rightly. All
     # of them are boxed, which goes wrong on Julia 1.13 without the argument
@@ -139,7 +139,7 @@ pass_counts(W, x) = (PASS_CALLS[] += 1; BFloat16.(W * x))
     # product that does not take the expression for its sizes is an error
     # that names the line.
     refused = compile_fused(pass_refused!, typeof((pass_array(Float32, 8, 4), W, x, pass_array(BFloat16, 8, 4))))
-    @test occursin("whole_value!", refused.lowered)
+    @test occursin("IRON.Whole", refused.lowered)
     rr = Recorder()
     rr.kept = Kept(refused.slots)
     @test_throws r"the stage at .*fuse_pass.jl:\d+ cannot run with arrays of these sizes" call_compiled_code(
@@ -481,4 +481,52 @@ const PASS_HOOK = Ref{Any}(pass_hook)
 
     # A call whose code means something else under `@fuse` is an error with the line.
     @test_throws r"the call of `pass_pick` at .*fuse_pass.jl:\d+ returns a" pass_lists(() -> pass_picked!(y, W, x))
+end
+
+# Stages that the pass joins, where a join could change what is computed.
+@fuse function pass_into!(y, W, x)
+    t = W * x
+    y .= BFloat16.(pass_relu.(t))
+    return y
+end
+@fuse function pass_doubled(W, x)
+    t = W * x
+    return BFloat16.(t .+ t)
+end
+@fuse function pass_squared(W, x)
+    t = W * x
+    return BFloat16.(t .* t)
+end
+@fuse function pass_doubled_int(W, x)
+    t = W * x
+    return shift_round_saturate.(Int8, t .+ t, 4)
+end
+
+@testset "joins keep the values" begin
+    y, W, x = pass_array(BFloat16, 8, 4), pass_array(BFloat16, 8, 8), pass_array(BFloat16, 8, 4)
+    # A store into another array than the product reads is one stage.
+    result, lists = pass_lists(() -> pass_into!(y, W, x))
+    @test result === y && length(only(lists)) == 1 && first(only(only(lists))) === y
+    # Into an operand of the product, which is known when it runs, it is the
+    # stage into another array and a copy: the product reads `x` as it was.
+    result, lists = pass_lists(() -> pass_into!(x, W, x))
+    (between, expression), (dest, copied) = only(lists)
+    @test result === x && dest === x && between !== x && size(between) == size(x)
+    @test copied.f === identity && only(copied.args) === between
+    @test expression.args[1].args[1].b === x
+    # The array between is kept: the same one in the next call.
+    _, again = pass_lists(() -> pass_into!(x, W, x))
+    @test first(only(again)[1]) === between
+
+    # A product that is added to itself is computed once: the sum is a stage
+    # of its own over the array of the product. Multiplied with itself, it is
+    # one value of the function of the product.
+    _, lists = pass_lists(() -> pass_doubled(W, x))
+    (t, product), (_, sum) = only(lists)
+    @test product isa IRON.MatMul && isempty(product.more) && all(a -> a === t, sum.args[1].args)
+    @test length(pass_code(pass_squared, W, x).stages) == 1
+    # For `Int8` matrices too, where products are not added in one stage.
+    W8, x8 = pass_array(Int8, 8, 8), pass_array(Int8, 8, 4)
+    _, lists = pass_lists(() -> pass_doubled_int(W8, x8))
+    @test length(only(lists)) == 2 && only(lists)[1][2] isa IRON.MatMul
 end
