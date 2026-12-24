@@ -785,3 +785,45 @@ end
     end
     @test occursin("the stage at $(@__FILE__):", message)
 end
+
+# Host code that reads memory which a stage or other host code writes keeps
+# its place among them.
+const PASS_FACTOR = Ref(1.0f0)
+@noinline pass_factor() = PASS_FACTOR[]
+@noinline pass_set_factor!(v::Float32) = (PASS_FACTOR[] = v; nothing)
+const PASS_SEEN = pass_array(BFloat16, 16, 4)
+@noinline pass_peek() = Float32(Array(PASS_SEEN)[1]) + 2.0f0
+@fuse function pass_read_between!(y, W)
+    PASS_SEEN .= BFloat16.(W * PASS_GLOBAL)
+    s = pass_peek()
+    y .= BFloat16.((W * PASS_GLOBAL) .* s)
+    return y
+end
+@fuse function pass_ref_between!(y, W, x)
+    t = W * x
+    pass_set_factor!(3.0f0)
+    s = pass_factor()
+    y .= BFloat16.(t .* s)
+    return y
+end
+
+@testset "host code that reads what was written" begin
+    y, W, x = pass_array(BFloat16, 16, 4), pass_array(BFloat16, 16, 16), pass_array(BFloat16, 16, 4)
+    effects = Base.infer_effects(pass_factor, ())
+    @test Core.Compiler.is_effect_free(effects) && !Core.Compiler.is_consistent(effects)
+    # A stage stores into a global array, host code reads the array, and a
+    # second stage takes the number: the first stage is a list of its own,
+    # which runs before the read.
+    code = pass_code(pass_read_between!, y, W)
+    @test length(code.stages) == 2 && occursin("IRON.latest_call", code.lowered)
+    _, lists = pass_lists(() -> pass_read_between!(y, W))
+    @test length(lists) == 2 && first(only(lists[1])) === PASS_SEEN && first(only(lists[2])) === y
+    @test last(only(lists[2])).args[1].args[2] == 2.0f0
+    # A `Ref` that other host code writes: read at its place, after the write.
+    PASS_FACTOR[] = 1.0f0
+    code = pass_code(pass_ref_between!, y, W, x)
+    @test count("pass_set_factor!", code.lowered) >= 1 && count("IRON.latest_call", code.lowered) >= 2
+    _, lists = pass_lists(() -> pass_ref_between!(y, W, x))
+    @test last(last(lists)[end]).args[1].args[2] == 3.0f0
+    PASS_FACTOR[] = 1.0f0
+end
