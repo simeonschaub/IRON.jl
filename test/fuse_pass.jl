@@ -156,3 +156,50 @@ pass_counts(W, x) = (PASS_CALLS[] += 1; BFloat16.(W * x))
     @test_throws "neither a stage nor arithmetic" compile_fused(pass_counts, typeof((W, x)))
     @test_throws "needs concrete types" compile_fused(pass_layers!, typeof((y2, x, Any[Ws...], bs)))
 end
+
+const PASS_GLOBAL_SCALE = 0.5f0
+
+@testset "@fuse on an expression" begin
+    using IRON: free_variables
+    # What an expression reads and does not make itself is what the function of
+    # the expression takes. Constants of the module are left to it.
+    @test free_variables(:(y .= BFloat16.(pass_relu.(W * x .+ b)) .* PASS_GLOBAL_SCALE), @__MODULE__) == [:y, :W, :x, :b]
+    @test free_variables(:(a.h .= Base.max.(p.W * x, 0)), @__MODULE__) == [:a, :p, :x]
+    @test free_variables(:(defined_later(W * x; dims = 1)), @__MODULE__) == [:defined_later, :W, :x]
+    @test free_variables(
+        :(
+            for l in 1:n
+                h = f(Ws[l], h)
+            end
+        ), @__MODULE__
+    ) == [:n, :f, :Ws]
+    @test free_variables(:(x[end] + map(v -> v + c, y)), @__MODULE__) == [:x, :y]
+
+    # The function of an expression has the variables as arguments, and
+    # captures none.
+    expansion = @macroexpand @fuse y .= BFloat16.(pass_relu.(W * x .+ b))
+    raw = expansion.args[2]
+    @test Meta.isexpr(raw, :->) && raw.args[1] == :((y, W, x, b)) && expansion.args[4:end] == [:y, :W, :x, :b]
+
+    y, W, x, b = pass_array(BFloat16, 8, 4), pass_array(BFloat16, 8, 16), pass_array(BFloat16, 16, 4), pass_array(BFloat16, 8)
+    function asked(f)
+        raw = Ref{Any}(nothing)
+        Base.ScopedValues.with(f, IRON.ON_TILES => true, IRON.FUSE_PASS => true, IRON.FUSED_RAW => raw)
+        return raw[]
+    end
+    # An expression in a function: the variables are those of the function.
+    function in_function(y, W, x, b)
+        return asked(() -> @fuse y .= BFloat16.(pass_relu.(W * x .+ b)))
+    end
+    g, given = in_function(y, W, x, b)
+    @test given === (y, W, x, b) && fieldcount(typeof(g)) == 0
+    code = compile_fused(g, IRON.types_of(given))
+    @test occursin("f = p -> BFloat16(pass_relu(p + %9)), into = true", only(code.stages))
+
+    # A block: the variables that its statements assign are assigned after it.
+    block = @macroexpand @fuse begin
+        h = BFloat16.(pass_relu.(W * x .+ b))
+        y .= h
+    end
+    @test occursin("@isdefined", string(block)) || occursin("isdefined", string(block))
+end
