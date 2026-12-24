@@ -612,7 +612,7 @@ function changed_tile(ir::RegionIR.IR, op::RegionIR.Op)
     f === nothing && return nothing
     args = collect(Any, RegionIR.operands(ir, op, :args))
     f === Base.setindex! && return args[1]
-    (f === vstore! || f === vmove!) && return args[2]
+    f === vstore! && return args[2]
     f === clear_rows! && return args[1]
     return nothing
 end
@@ -1193,7 +1193,7 @@ end
     for q in 0:(N - 1)
         object = acquire!(fifo)
         for i in 0:(per - 1)
-            vmove!(vreinterpret(Vec{to, S}, vload(Vec{from, T}, object, i * from + 1)), flat, (q * per + i) * to + 1)
+            vstore!(vreinterpret(Vec{to, S}, vload(Vec{from, T}, object, i * from + 1)), flat, (q * per + i) * to + 1)
         end
         release!(fifo)
     end
@@ -1234,7 +1234,7 @@ end
     from, to = 64 ÷ sizeof(S), 64 ÷ sizeof(T)
     object = acquire!(fifo)
     for i in 0:(L ÷ from - 1)
-        vmove!(vreinterpret(Vec{to, T}, vload(Vec{from, S}, flat, i * from + 1)), object, i * to + 1)
+        vstore!(vreinterpret(Vec{to, T}, vload(Vec{from, S}, flat, i * from + 1)), object, i * to + 1)
     end
     release!(fifo)
     return nothing

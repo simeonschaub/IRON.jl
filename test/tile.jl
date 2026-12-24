@@ -811,9 +811,6 @@ end
         design = IRON.TileDesign([core])
         mlir = generate_mlir(IRON.canonical_program(design))
         @test count("aie.core", mlir) == 32 && occursin("memref.reinterpret_cast", mlir)
-        # The stores of the copy of the weights and of the fill of the sums
-        # are marked, so that the compiler of a core keeps their loops.
-        @test occursin(r"\"vector.store\"\(.*<\{nontemporal = true\}>", mlir) && !occursin("iron.moved_store", mlir)
 
         # Code that a kernel has at several places is in a core once, if it is
         # the same but for where the host has the tiles.

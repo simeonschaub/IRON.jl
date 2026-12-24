@@ -368,7 +368,7 @@ tiles.
     if n % L == 0
         v = vbroadcast(Vec{L, T}, convert(T, x))
         for i in 1:L:n
-            vmove!(v, flat, i)
+            vstore!(v, flat, i)
         end
     else
         for i in 1:n
@@ -423,7 +423,7 @@ end
     L = copy_lanes(T)
     if n % L == 0 && to % L == 0 && from % L == 0
         for i in 1:L:n
-            vmove!(vload(Vec{L, T}, src, from + i), dest, to + i)
+            vstore!(vload(Vec{L, T}, src, from + i), dest, to + i)
         end
     else
         for i in 1:n

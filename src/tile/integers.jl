@@ -148,7 +148,7 @@ layout_work(::Type{<:Tile{Int32, Tuple{M, N}}}) where {M, N} = (Tile{Int32, Tupl
         for u in 0:(M ÷ 8 - 1), j in 0:7
             block, column = 64 * u + 8 * j, 8 * u + M * j
             from, to = Blocks ? (column, block) : (block, column)
-            vmove!(vload(Vec{8, Int32}, held, from + 1), flat, base + to + 1)
+            vstore!(vload(Vec{8, Int32}, held, from + 1), flat, base + to + 1)
         end
     end
     return c

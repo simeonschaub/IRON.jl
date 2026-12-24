@@ -93,13 +93,6 @@ Write the lanes of the [`Vec`](@ref) or [`Mat`](@ref) `v` to `tile` starting at
 """
 @intrinsic vstore!(v::Union{Vec, Mat}, tile::Tile, I::Int...)::Nothing
 
-# vmove!(v, tile, I...)
-#
-# `vstore!` for the loop of a copy or a fill: a store that the compiler of a
-# core keeps a store. It makes a loop of plain stores a call of `memcpy` or
-# `memset`, which was measured to take about twenty times as long as the loop.
-@intrinsic vmove!(v::Union{Vec, Mat}, tile::Tile, I::Int...)::Nothing
-
 """
     vbroadcast(Vec{N,T}, x) -> Vec{N,T}
     vbroadcast(Mat{R,C,T}, x) -> Mat{R,C,T}

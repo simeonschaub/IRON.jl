@@ -52,8 +52,8 @@ end
 end
 @inline function strip_store!(v::Vec{16, T}, x::Tile{T, Tuple{M, N}}, i::Int, j::Int) where {T, M, N}
     flat, at = tile_view(Tile{T, Tuple{M * N}}, x, 0), strip_place(N, i, j)
-    vmove!(vhalf(v, Val(1)), flat, at + 1)
-    vmove!(vhalf(v, Val(2)), flat, at + 8 * N + 1)
+    vstore!(vhalf(v, Val(1)), flat, at + 1)
+    vstore!(vhalf(v, Val(2)), flat, at + 8 * N + 1)
     return nothing
 end
 
@@ -70,13 +70,12 @@ of its own because its code depends on how `x` is in memory.
 const ZERO_LANES = 32
 
 # `clear_rows!` of a tile in columns: as many whole vectors of each column as
-# there are, then the rest. A loop of plain stores would be a call of `memset`
-# (see `vmove!`).
+# there are, then the rest.
 @inline function clear_column_rows!(x::Tile{Int8, Tuple{M, N}}, n::Int) where {M, N}
     lanes = M % ZERO_LANES == 0 ? n ÷ ZERO_LANES * ZERO_LANES : 0
     for c in 1:N
         for k in 1:ZERO_LANES:lanes
-            vmove!(zero(Vec{ZERO_LANES, Int8}), x, k, c)
+            vstore!(zero(Vec{ZERO_LANES, Int8}), x, k, c)
         end
         for k in (lanes + 1):n
             x[k, c] = zero(Int8)
@@ -91,7 +90,7 @@ end
     flat = tile_view(Tile{Int8, Tuple{M * N}}, x, 0)
     whole = 8 * N * (n ÷ 8)
     for e in 1:ZERO_LANES:whole
-        vmove!(zero(Vec{ZERO_LANES, Int8}), flat, e)
+        vstore!(zero(Vec{ZERO_LANES, Int8}), flat, e)
     end
     for k in 1:(n % 8), c in 0:(N - 1)
         flat[whole + 8 * c + k] = zero(Int8)

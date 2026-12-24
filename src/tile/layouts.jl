@@ -399,7 +399,7 @@ end
 function strip_access(ir::RegionIR.IR, op::RegionIR.Op, @nospecialize(T))
     f = called(ir, op)
     args = collect(Any, RegionIR.operands(ir, op, :args))
-    f === vload || f === vstore! || f === vmove! || return false
+    f === vload || f === vstore! || return false
     V = f === vload ? RegionIR.type(ir, RegionIR.result(ir, op)) : RegionIR.type(ir, args[1])
     return V === Vec{16, eltype(T)} && sizeof(eltype(T)) == 4 && length(args) == 4 && starts_strip(ir, args[3])
 end
@@ -535,7 +535,7 @@ function emit_strip_access!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
     em === nothing && return false
     ir, f = kc.ir, called(kc.ir, op)
     strips = op in em.plan.strips
-    (f === clear_rows! || (strips && (f === vload || f === vstore! || f === vmove!))) || return false
+    (f === clear_rows! || (strips && (f === vload || f === vstore!))) || return false
     args = collect(Any, RegionIR.operands(ir, op, :args))
     function given(o)
         c = constant_operand(ir, o)
