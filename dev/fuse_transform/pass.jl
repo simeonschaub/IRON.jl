@@ -4,7 +4,8 @@
 #   pass.jl time            times per call against the queue, on the NPU
 #   pass.jl first <queue|pass>   the first call of `three` in a fresh process
 #   pass.jl errors          what the pass refuses, NPU hidden
-using IRON, NNlib, BFloat16s, Microfloats, Random, LinearAlgebra, Statistics, Printf
+#   pass.jl profile [flat]  where the first call of `three` spends its time, NPU hidden (designs built before)
+using IRON, NNlib, BFloat16s, Microfloats, Random, LinearAlgebra, Statistics, Printf, Profile
 using IRON: nt, NPUArray
 using NNlib: relu, softmax
 const MODE = get(ARGS, 1, "host")
@@ -68,6 +69,36 @@ end
 # A fused function that calls fused functions.
 @fuse nested(x, W1, b1, W2, b2) = dense(W2, dense(W1, x, b1), b2)
 
+# `lenet!` of `examples/mnist.jl`: stores into arrays, and a `reshape` of one.
+function lenet_body!(a, x, p, T)
+    a.h1 .= T.(NNlib.maxpool(relu.(NNlib.conv(x, p.w1) .+ p.b1), (2, 2)))
+    a.h2 .= T.(NNlib.maxpool(relu.(NNlib.conv(a.h1, p.w2) .+ p.b2), (2, 2)))
+    a.h3 .= T.(relu.(p.W3 * reshape(a.h2, 256, :) .+ p.b3))
+    a.h4 .= T.(relu.(p.W4 * a.h3 .+ p.b4))
+    a.p .= softmax(p.W5 * a.h4 .+ p.b5; dims = 1)
+    return a.p
+end
+@fuse lenet!(a, x, p, T) = lenet_body!(a, x, p, T)
+# `attend!` of `examples/transformer.jl`: sums of two products, and arrays
+# that a launch stores and reads again through a `reshape`.
+quick_gelu(x) = x * inv(1 + exp(-1.702f0 * x))
+function attend_body!(a, x, cache, mask, w, unit, T)
+    queries = reshape(a.q, 128, :)
+    a.p .= T.(softmax(cache.keys * queries .+ unit * mask; dims = 1))
+    return mix_body!(a, x, cache, w, unit, T)
+end
+# What follows the attention weights `a.p`.
+function mix_body!(a, x, cache, w, unit, T)
+    a.x .= T.(unit * x .+ cache.values * reshape(a.p, :, size(x, 2)) .+ w.bo)
+    a.z .= T.(layernorm(unit * a.x))
+    a.h .= T.(quick_gelu.(w.W1 * a.z .+ w.c1))
+    a.out .= T.(unit * a.x .+ w.W2 * a.h .+ w.c2)
+    return a.out
+end
+@fuse attend!(a, x, cache, mask, w, unit, T) = attend_body!(a, x, cache, mask, w, unit, T)
+@fuse mix!(a, x, cache, w, unit, T) = mix_body!(a, x, cache, w, unit, T)
+rounded(x) = Float32(BFloat16(x))
+
 on_pass(f) = Base.ScopedValues.with(f, IRON.ON_TILES => true, IRON.FUSE_PASS => true)
 on_queue(f) = Base.ScopedValues.with(f, IRON.ON_TILES => true)
 bf(dims...) = BFloat16.(rand(MersenneTwister(sum(dims)), Float32, dims...) .- 0.5f0)
@@ -76,7 +107,7 @@ f32(a) = Float32.(a)
 # --- the harness ---------------------------------------------------------------------------
 
 const SEEN = Ref{Any}(nothing)
-const SKIP = Ref(MODE in ("host", "errors"))
+const SKIP = Ref(MODE in ("host", "errors", "profile"))
 @eval IRON function run_launch(launch::TileLaunch, arrays::Vector{NPUArray}, floats::Vector{Float32} = Float32[]; whole_stores::Bool = false)
     Main.SEEN[] === nothing || push!(Main.SEEN[], (launch, copy(arrays), copy(floats)))
     Main.SKIP[] && return nothing
@@ -113,6 +144,30 @@ const n = (;
     Ws = map(npu, Ws), bs = map(npu, bs), A = npu(A), B = npu(B),
 )
 
+# The arrays of `lenet!` and `attend!`, on the host and on the NPU.
+empty_like(make, T, dims...) = make(zeros(T, dims...))
+lenet_arrays(make, T) = (
+    h1 = empty_like(make, T, 12, 12, 6, 8), h2 = empty_like(make, T, 4, 4, 16, 8), h3 = empty_like(make, T, 120, 8),
+    h4 = empty_like(make, T, 84, 8), p = empty_like(make, Float32, 10, 8),
+)
+const lenet_host = (
+    w1 = K4, b1 = kb, w2 = bf(5, 5, 6, 16) ./ 8, b2 = bf(1, 1, 16), W3 = bf(120, 256) ./ 8, b3 = bf(120),
+    W4 = bf(84, 120) ./ 4, b4 = bf(84), W5 = bf(10, 84), b5 = bf(10),
+)
+const lenet_npu, lenet_a = map(npu, lenet_host), lenet_arrays(npu, BFloat16)
+attend_arrays(make, T) = (
+    z = empty_like(make, T, 128, 16), q = make(T.(bf(512, 16))), p = make(T.(bf(128, 64))),
+    x = empty_like(make, T, 128, 16), h = empty_like(make, T, 512, 16), out = empty_like(make, T, 128, 16),
+)
+const attend_host = (;
+    x = bf(128, 16), cache = (; keys = bf(128, 128) ./ 8, values = bf(128, 512) ./ 8), mask = bf(128, 64),
+    w = (; bo = bf(128), W1 = bf(512, 128) ./ 8, c1 = bf(512), W2 = bf(128, 512) ./ 16, c2 = bf(128)),
+    unit = BFloat16.(Matrix{Float32}(I, 128, 128)),
+)
+deep_map(f, x::NamedTuple) = map(v -> deep_map(f, v), x)
+deep_map(f, x) = f(x)
+const attend_npu, attend_a, mix_a = deep_map(npu, attend_host), attend_arrays(npu, BFloat16), attend_arrays(npu, BFloat16)
+
 # name, the call, the reference on the host, and whether the queue runs the same function.
 cases = [
     ("dense", () -> dense(n.W1, n.x, n.b1), () -> ref_dense(W1, x784, b1), true),
@@ -148,6 +203,24 @@ cases = [
         () -> shift_round_saturate.(Int8, relu.(Int32.(W8) * Int32.(x8) .+ b8), 4), true,
     ),
     ("nested", () -> nested(n.x, n.W1, n.b1, n.W2, n.b2), () -> ref_dense(W2, ref_dense(W1, x784, b1), b2), true),
+    (
+        "lenet", () -> lenet!(lenet_a, n.X4, lenet_npu, BFloat16),
+        () -> lenet_body!(lenet_arrays(identity, Float32), f32(X4), map(f32, lenet_host), rounded), false,
+    ),
+    (
+        "attend", () -> attend!(attend_a, attend_npu.x, attend_npu.cache, attend_npu.mask, attend_npu.w, attend_npu.unit, BFloat16),
+        () -> (
+            h = deep_map(f32, attend_host);
+            attend_body!(attend_arrays(identity, Float32), h.x, h.cache, h.mask, h.w, h.unit, rounded)
+        ), false,
+    ),
+    (
+        "mix", () -> mix!(mix_a, attend_npu.x, attend_npu.cache, attend_npu.w, attend_npu.unit, BFloat16),
+        () -> (
+            h = deep_map(f32, attend_host);
+            mix_body!(attend_arrays(identity, Float32), h.x, h.cache, h.w, h.unit, rounded)
+        ), false,
+    ),
 ]
 # Weights of 6 bits in MX blocks, on the NPU only.
 if !SKIP[]
@@ -163,6 +236,9 @@ signatures = Dict(
     "convolved" => (convolved, (n.X4, n.K4, n.kb)), "classify" => (classify, (n.W3, n.x128, n.b3)),
     "normed" => (normed, (n.Ws[1], n.x128, n.bs[1])), "shares" => (shares, (n.Ws[1], n.x128, n.bs[1])),
     "quantized" => (quantized, (n.W8, n.x8, n.b8, 4)), "nested" => (nested, (n.x, n.W1, n.b1, n.W2, n.b2)),
+    "lenet" => (lenet!, (lenet_a, n.X4, lenet_npu, BFloat16)),
+    "attend" => (attend!, (attend_a, attend_npu.x, attend_npu.cache, attend_npu.mask, attend_npu.w, attend_npu.unit, BFloat16)),
+    "mix" => (mix!, (mix_a, attend_npu.x, attend_npu.cache, attend_npu.w, attend_npu.unit, BFloat16)),
 )
 
 function launches_of(run, f)
@@ -223,9 +299,23 @@ end
 if MODE == "host"
     println("In the IR below, Matrix16 is NPUArray{BFloat16, 2}, Matrix32 is NPUArray{Float32, 2}, Vector16 is NPUArray{BFloat16, 1},")
     println("the type parameters of a `Broadcasted` are left out, and so is the target of an `invoke`.\n")
-    for (name, f, _, _) in cases
+    for (name, f, _, queued) in cases
         g, args = signatures[name]
         t = @elapsed code = on_pass(() -> IRON.fused_code(g, args...))
+        # The launches of the queue, which `check` compares with.
+        queued && on_queue(f)
+        if name == "attend"
+            # The pass refuses it when it runs; the queue's launches are built.
+            foreach(s -> println("  ", s), code.stages)
+            println(
+                try
+                    on_pass(f)
+                catch err
+                    sprint(showerror, err)
+                end
+            )
+            continue
+        end
         println("=== ", name, " ===  (pass: ", round(t; digits = 2), " s)")
         println("--- typed code, before the pass")
         print(short(code.before))
@@ -242,9 +332,26 @@ if MODE == "host"
         seen = launches_of(on_pass, f)
         @printf("--- launches: %d (of %s arrays); made in %.1f s, again %.2e s; lists without launches so far: %d\n\n", length(seen), join((length(l[2]) for l in seen), ", "), t, again, IRON.FALLBACKS[])
     end
+    # The launches of `three` with twice the columns, which `check` runs too.
+    if any(c -> c[1] == "three", cases)
+        wide_x = npu(bf(784, 2N))
+        foreach(run -> run(() -> three(wide_x, n.W1, n.b1, n.W2, n.b2, n.W3, n.b3)), (on_queue, on_pass))
+        println("three with $(2N) columns: launches made")
+    end
 elseif MODE == "check"
     for (name, f, ref, queued) in cases
         want = Float32.(ref())
+        refused = try
+            on_pass(f)
+            nothing
+        catch err
+            err isa IRON.ProgramError || rethrow()
+            first(split(sprint(showerror, err), ": its cores"))
+        end
+        if refused !== nothing
+            @printf("%-9s refused by the pass (%s)\n", name, refused)
+            continue
+        end
         got = Float32.(Array(on_pass(f)))
         again = Float32.(Array(on_pass(f)))
         third = Float32.(Array(on_pass(f)))
@@ -287,6 +394,22 @@ elseif MODE == "time"
         q = queued ? times(on_queue, f) : (NaN, NaN, 0)
         p = times(on_pass, f)
         @printf("%-9s %s  queue %7.2f / %7.2f us %6d B   pass %7.2f / %7.2f us %6d B\n", name, skip ? "host only " : "whole call", q..., p...)
+    end
+elseif MODE == "profile"
+    g, args = signatures["three"]
+    f = cases[4][2]
+    if get(ARGS, 2, "") == "flat"
+        Profile.init(; n = 10^7, delay = 0.005)
+        @profile on_pass(f)
+        Profile.print(IOContext(stdout, :displaysize => (200, 220)); format = :flat, sortedby = :count, mincount = 150, noisefloor = 0)
+    else
+        t0 = @elapsed code = on_pass(() -> IRON.fused_code(g, args...))
+        t1 = @elapsed on_pass(f)
+        t2 = @elapsed on_pass(f)
+        g2, args2 = signatures["dense"]
+        t3 = @elapsed on_pass(() -> IRON.fused_code(g2, args2...))
+        t4 = @elapsed on_pass(cases[1][2])
+        @printf("three: the pass %.2f s, then the first call %.2f s, the second %.6f s; dense after it: the pass %.2f s, the first call %.2f s\n", t0, t1, t2, t3, t4)
     end
 elseif MODE == "first"
     run = ARGS[2] == "queue" ? on_queue : on_pass

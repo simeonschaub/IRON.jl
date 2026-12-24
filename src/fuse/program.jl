@@ -93,6 +93,24 @@ Base.Experimental.@overlay IRONMethodTable @inline layernorm(x::NPUArray{T, 2}; 
 Base.Experimental.@overlay IRONMethodTable @inline Base.Array(a::NPUArray{T, N}) where {T, N} = program_reads(a)::Array{T, N}
 Base.Experimental.@overlay IRONMethodTable @inline Base.getindex(a::NPUArray{T}, i...) where {T} = program_reads(a)::T
 Base.Experimental.@overlay IRONMethodTable @inline Base.collect(a::NPUArray{T, N}) where {T, N} = program_reads(a)::Array{T, N}
+# Nor run what was collected or wait for the NPU, which every access from the
+# host does first. Without these, inference would go on into the code that
+# plans and builds launches.
+@noinline program_runs() = PROGRAM_RESULT[]
+Base.Experimental.@overlay IRONMethodTable @inline flush!() = (program_runs(); nothing)
+Base.Experimental.@overlay IRONMethodTable @inline synchronize() = (program_runs(); nothing)
+Base.Experimental.@overlay IRONMethodTable @inline synchronize(a) = (program_runs(); a)
+Base.Experimental.@overlay IRONMethodTable @inline host_sync!(a; write::Bool = false) = (program_runs(); nothing)
+# Another array on the buffer of `a`: nothing is read or computed.
+Base.Experimental.@overlay IRONMethodTable @inline Base.reshape(a::NPUArray{T}, dims::Dims{N}) where {T, N} =
+    reshaped(a, dims)
+@noinline function reshaped(a::NPUArray{T}, dims::Dims{N}) where {T, N}
+    data = getfield(a, :data)
+    prod(dims) == length(data) || throw(
+        DimensionMismatch("an array of size $(size(data)) cannot be reshaped to $dims")
+    )
+    return NPUArray{T, N}(getfield(a, :bo), reshape(data, dims), getfield(a, :state))
+end
 Base.Experimental.@overlay IRONMethodTable @inline Base.size(a::NPUArray) = size(getfield(a, :data))
 Base.Experimental.@overlay IRONMethodTable @inline Base.size(a::NPUArray, d::Integer) = size(getfield(a, :data), d)
 
@@ -444,11 +462,17 @@ function program_problems!(problems::Vector{String}, ir::RegionIR.IR, region::Re
             f = called(ir, op)
             args = collect(Any, RegionIR.operands(ir, op, :args))
             type(o) = o isa RegionIR.Value ? RegionIR.type(ir, o) : Core.Typeof(constant_operand(ir, o))
-            if f === site_value! || f === site_store! || f === split_value! || f isa Core.IntrinsicFunction
+            if f === site_value! || f === site_store! || f === split_value! || f === reshaped || f isa Core.IntrinsicFunction
             elseif f === program_reads || (f === Core.getfield && type(args[1]) <: NPUArray && !is_size_read(ir, op))
                 push!(
                     problems, "the code at $line reads the contents of an array: a fused function computes with sizes, \
                     integers and numbers only, and its launches are fixed before the NPU has computed"
+                )
+            elseif f === program_runs
+                push!(
+                    problems, "the code at $line reads or writes an array on the host, or waits for the NPU: a fused \
+                    function computes with sizes, integers and numbers only, and its launches are fixed before the NPU \
+                    has computed. End the fused function before it, and begin another after it"
                 )
             elseif f === fuse_value || f === fuse_store!
                 push!(problems, "the expression at $line is not one that the pass can read: its type is $(type(args[1]))")
@@ -464,10 +488,21 @@ function program_problems!(problems::Vector{String}, ir::RegionIR.IR, region::Re
                     give the method: a fused function needs concrete types"
                 )
             else
+                # A call that was not inlined and has nothing to do with arrays
+                # is code of the host, which runs at every call of the fused
+                # function.
                 results = RegionIR.results(ir, op)
-                (length(results) == 1 && RegionIR.type(ir, results[1]) === Union{}) || push!(
-                    problems, "the call of `$f` at $line is neither a stage nor arithmetic on sizes, integers and numbers"
-                )
+                given = Any[map(type, args)..., (RegionIR.type(ir, r) for r in results)...]
+                if f isa Core.Builtin
+                    (length(results) == 1 && RegionIR.type(ir, results[1]) === Union{}) || push!(
+                        problems, "the call of `$f` at $line is neither a stage nor arithmetic on sizes, integers and numbers"
+                    )
+                elseif any(T -> concerns_arrays(T, 0), given)
+                    push!(
+                        problems, "the call of `$f` at $line takes or returns arrays of the NPU and is not a stage: the \
+                        pass cannot see what it does with them (a function declared `@noinline`, or one that recurs)"
+                    )
+                end
             end
         elseif is_stage(ir, op)
         elseif RegionIR.kind(ir, op) == k"julia.foreigncall"
@@ -495,7 +530,16 @@ fused_name(f) = replace(string(nameof(f)), r"^#(.+?)##\d+$" => s"\1")
 # task before its arguments. `pad` is an argument that is not boxed, without
 # which a compiled call of an opaque closure whose arguments are all boxed
 # reads them wrongly (JuliaLang/julia#65933, fixed in 1.14).
-@inline fused_entry(f::F, r::Recorder, pad::Int, args::Tuple) where {F} = f(args...)
+@inline fused_entry(f::F, r::Recorder, pad::Int, args::Tuple) where {F} = f(map(given_type, args)...)
+
+# A type that is an argument of a fused function, as the compiled code takes
+# it: a tuple that holds `BFloat16` has the type `Tuple{DataType}`, which does
+# not say which type, and no value has the type `Tuple{Type{BFloat16}}`.
+struct TypeArgument{T} end
+@inline entry_argument(x) = x
+@inline entry_argument(::Type{T}) where {T} = TypeArgument{T}()
+@inline given_type(x) = x
+@inline given_type(::TypeArgument{T}) where {T} = T
 
 """
     FusedCode
@@ -844,6 +888,67 @@ end
 fused_text(ir::RegionIR.IR) = join(map(named_leaves, split(sprint(show, MIME"text/plain"(), ir), '\n')), '\n')
 
 """
+    FusedInterpreter(; world)
+
+The interpreter that infers a fused function, with the methods of
+[`IRONMethodTable`](@ref). A kernel is one function on a core, so
+`IRONInterpreter` inlines every call. A fused function is host code around
+operations on arrays: the pass has to see every one of those, so a call whose
+arguments have to do with arrays of the NPU is inlined whatever its size, and
+every other call as Julia inlines it. Inlining all of them makes the code of a
+function that prints or iterates over untyped containers too large to compile.
+"""
+const FusedInferenceCache = isdefined(CC, :InferenceCache) ? CC.InferenceCache : Vector{CC.InferenceResult}
+struct FusedInterpreter <: CC.AbstractInterpreter
+    world::UInt
+    method_table::CC.CachedMethodTable{CC.OverlayMethodTable}
+    inf_cache::FusedInferenceCache
+    inf_params::CC.InferenceParams
+    opt_params::CC.OptimizationParams
+end
+function FusedInterpreter(; world::UInt = Base.get_world_counter())
+    table = CC.CachedMethodTable(CC.OverlayMethodTable(world, IRONMethodTable))
+    return FusedInterpreter(world, table, FusedInferenceCache(), CC.InferenceParams(), CC.OptimizationParams())
+end
+CC.InferenceParams(interp::FusedInterpreter) = interp.inf_params
+CC.OptimizationParams(interp::FusedInterpreter) = interp.opt_params
+CC.get_inference_cache(interp::FusedInterpreter) = interp.inf_cache
+CC.method_table(interp::FusedInterpreter) = interp.method_table
+CC.cache_owner(::FusedInterpreter) = FusedCacheToken()
+CC.get_inference_world(interp::FusedInterpreter) = interp.world
+CC.may_discard_trees(::FusedInterpreter) = false
+struct FusedCacheToken end
+@static if !isdefined(CC, :InferenceCache)
+    CC.lock_mi_inference(::FusedInterpreter, ::Core.MethodInstance) = nothing
+    CC.unlock_mi_inference(::FusedInterpreter, ::Core.MethodInstance) = nothing
+end
+
+function CC.src_inlining_policy(
+        ::FusedInterpreter, mi::Core.MethodInstance, @nospecialize(src), @nospecialize(info::CC.CallInfo),
+        stmt_flag::UInt32,
+    )
+    mi.def isa Method && CC.hasgenerator(mi) && !CC.may_invoke_generator(mi) && return false
+    src isa CC.OptimizationState && (src = src.src)
+    src isa CC.MaybeCompressed || return src isa CC.IRCode
+    CC.is_stmt_inline(stmt_flag) && return true
+    CC.is_declared_noinline(src) && return false
+    return CC.is_inlineable(src) || concerns_arrays(mi.specTypes, 0)
+end
+
+# Whether the type `T` has to do with arrays of the NPU: it is one of this
+# package's or of an operation, or is made of such types.
+function concerns_arrays(@nospecialize(T), depth::Int)
+    T isa Union && return concerns_arrays(T.a, depth) || concerns_arrays(T.b, depth)
+    T isa UnionAll && return concerns_arrays(Base.unwrap_unionall(T), depth)
+    T isa DataType || return false
+    (T.name.module === IRON || T.name.wrapper <: Operation) && return true
+    depth >= 6 && return false
+    any(P -> concerns_arrays(P, depth + 1), T.parameters) && return true
+    (isconcretetype(T) && isstructtype(T) && !(T <: Tuple || T <: NamedTuple)) || return false
+    return any(i -> concerns_arrays(fieldtype(T, i), depth + 1), 1:fieldcount(T))
+end
+
+"""
     compile_fused(f, argtypes) -> FusedCode
 
 Compile the fused function `f` for arguments of the types `argtypes`, a tuple
@@ -855,15 +960,15 @@ function compile_fused(@nospecialize(f), @nospecialize(argtypes::Type{<:Tuple}))
     for i in 1:fieldcount(F)
         fieldtype(F, i) === Core.Box && throw(
             ProgramError(
-                "the `@fuse` expression in `$(fused_name(f))` assigns the variable `$(fieldname(F, i))` in a loop or a \
-                branch, and code around the expression has the variable too: the expression cannot be compiled on its \
-                own. Apply `@fuse` to a function definition that holds the loop, or assign the variable in a statement \
-                of a `begin` block that `@fuse` is applied to"
+                "`@fuse` in `$(fused_name(f))` assigns the variable `$(fieldname(F, i))`, which the code around it has \
+                too (in a loop, a branch or a function defined there): Julia keeps such a variable in a box of unknown \
+                type, so the code cannot be compiled on its own. Apply `@fuse` to a function definition that holds all \
+                uses of the variable, or assign it in a statement of a `begin` block that `@fuse` is applied to"
             )
         )
     end
     signature = Tuple{F, Recorder, Int, argtypes}
-    results = RegionIR.code_structured(fused_entry, signature; profile = :single_exit, interp = IRONInterpreter())
+    results = RegionIR.code_structured(fused_entry, signature; profile = :single_exit, interp = FusedInterpreter())
     length(results) == 1 || throw(ProgramError("expected one method of `$f` for $argtypes, found $(length(results))"))
     ir, rettype = only(results)
     RegionIR.dce!(ir)
@@ -888,12 +993,12 @@ function compile_fused(@nospecialize(f), @nospecialize(argtypes::Type{<:Tuple}))
     return FusedCode(call, FusedProgram(), slots, world, inferred_code(fused_entry, signature, world), stages, before, marked, after, lowered)
 end
 
-# What inference with `IRONInterpreter` keeps for the call of `f` with `types`
+# What inference with `FusedInterpreter` keeps for the call of `f` with `types`
 # in the world age `world`: Julia ends its validity when a method that the
 # code was inferred from is defined again, overlays included, or when a new
 # method changes what one of its calls means.
 function inferred_code(@nospecialize(f), @nospecialize(types::Type{<:Tuple}), world::UInt)
-    interp = IRONInterpreter()
+    interp = FusedInterpreter()
     Base.return_types(f, types; interp)
     instance = Base.method_instance(f, types; world)
     (instance === nothing || !isdefined(instance, :cache)) && return nothing
@@ -917,9 +1022,27 @@ function still_right(code::FusedCode, world::UInt)
     return true
 end
 
-# The types of the arguments `args`, where a type that is an argument is
-# itself known: `Type{BFloat16}` and not `DataType`.
-@inline types_of(args::Tuple) = Tuple{map(Core.Typeof, args)...}
+# Whether values of the type `T` are known to hold no array of the NPU:
+# numbers, arrays of the host, and what is made of them. A type that does not
+# say what it holds (`Any`, an abstract type, a boxed variable) may hold one.
+@generated holds_no_arrays(::Type{T}) where {T} = !may_hold_arrays(T, 0)
+function may_hold_arrays(@nospecialize(T), depth::Int)
+    T isa Union && return may_hold_arrays(T.a, depth) || may_hold_arrays(T.b, depth)
+    T isa UnionAll && return may_hold_arrays(Base.unwrap_unionall(T), depth)
+    T isa DataType || return !(T isa Core.TypeofBottom)
+    T <: Union{Number, AbstractString, AbstractChar, Symbol, Nothing, Missing} && return false
+    Base.issingletontype(T) && return false
+    (T.name.module === IRON || T.name.wrapper <: Operation || T === Core.Box) && return true
+    T <: Type && return false
+    any(P -> P isa Type && may_hold_arrays(P, depth + 1), T.parameters) && return true
+    (T <: Tuple || T <: NamedTuple || T <: Array) && return false
+    (isabstracttype(T) || depth >= 6) && return true
+    return any(i -> may_hold_arrays(fieldtype(T, i), depth + 1), 1:fieldcount(T))
+end
+
+# The types of the arguments `args` as the compiled code takes them, where a
+# type that is an argument is itself known (see `TypeArgument`).
+@inline types_of(args::Tuple) = Tuple{map(a -> Core.Typeof(entry_argument(a)), args)...}
 
 # The compiled code of a signature, one place for each.
 @generated code_slot(::Type{S}) where {S} = Ref{Any}(nothing)
@@ -982,7 +1105,7 @@ function run_fused(f::F, args::Vararg{Any, N}) where {F, N}
     r.program, r.segment, r.depth = code.program, 0, 1
     Threads.atomic_add!(RECORDING, 1)
     try
-        result = call_compiled(code.call, f, r, args)
+        result = call_compiled(code.call, f, r, map(entry_argument, args))
         flush_recorded!(r)
         return result
     catch
@@ -1006,6 +1129,12 @@ body as it is written, compiled by the pass with `IRON.FUSE_PASS`, and
     (FUSE_PASS[] && on_tiles()) || return fusing(queued, args...)
     asked = FUSED_RAW[]
     asked === nothing || return (asked[] = (raw, args); nothing)
+    # Arrays of the host only: the function as it is written, on the host.
+    holds_no_arrays(Tuple{F, map(Core.Typeof, args)...}) && return fusing(queued, args...)
+    # A queue that is being collected, by an `@fuse` on the queue around this
+    # one, by `@device_code_npu` or by the dry run of a shared design, takes
+    # the statements of this function as well.
+    (pending() !== nothing || DRY_RUN[] !== nothing) && return fusing(queued, args...)
     return run_fused(raw, args...)
 end
 

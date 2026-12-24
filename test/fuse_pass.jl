@@ -53,6 +53,15 @@ function pass_later(W, x, b)
     return p, BFloat16.(h)
 end
 pass_refused!(y, W, x, full) = (y .= layernorm(W * x .+ full); y)
+# Another array on the buffer of one that a stage stores.
+function pass_reshaped!(y, h, W, x, b)
+    h .= BFloat16.(pass_relu.(W * x .+ b))
+    y .= BFloat16.(W * reshape(h, 16, :))
+    return y
+end
+# Code that is not about arrays and too large to inline: a call.
+@noinline pass_note(n) = n > 100 ? error("too many: ", n, " of ", string(n; base = 2)) : n + 1
+pass_noted!(y, W, x, b, n) = (m = pass_note(n); y .= BFloat16.(pass_relu.(W * x .+ b) .* Float32(m)); y)
 pass_reads(W, x) = Array(W * x)
 const PASS_CALLS = Ref(0)
 pass_counts(W, x) = (PASS_CALLS[] += 1; BFloat16.(W * x))
@@ -65,7 +74,9 @@ pass_counts(W, x) = (PASS_CALLS[] += 1; BFloat16.(W * x))
     code = compile_fused(pass_dense!, typeof((y, W, x, b)))
     # The product, the helper's broadcast and the caller's are one stage.
     @test length(code.stages) == 1
-    @test occursin("of = %7 * %8, f = p -> BFloat16(pass_relu(p + %9)), into = true", only(code.stages))
+    # The text of a stage with the numbers of its values left out.
+    text(stage) = replace(stage, r"%\d+" => "%")
+    @test occursin("of = % * %, f = p -> BFloat16(pass_relu(p + %)), into = true", text(only(code.stages)))
     @test occursin("fuse_value", code.before) && !occursin("fuse_value", code.marked)
     # Every computed array is a stage at first: the product, the helper's
     # broadcast and the store. Joined, they are one, which is lowered to a call.
@@ -92,9 +103,9 @@ pass_counts(W, x) = (PASS_CALLS[] += 1; BFloat16.(W * x))
     @test length(looped.stages) == 2
 
     # A type that is an argument is known to the pass.
-    typed = compile_fused(pass_typed, Tuple{typeof(W), typeof(x), Type{BFloat16}})
+    typed = compile_fused(pass_typed, IRON.types_of((W, x, BFloat16)))
     @test occursin("f = p -> BFloat16(p), into = false, kept = false", only(typed.stages))
-    @test IRON.types_of((W, BFloat16)) == Tuple{typeof(W), Type{BFloat16}}
+    @test IRON.types_of((W, BFloat16)) == Tuple{typeof(W), IRON.TypeArgument{BFloat16}}
 
     # An array that only stages use is kept, the one that is returned is not;
     # one that a store gives on to the caller is not either.
@@ -107,10 +118,10 @@ pass_counts(W, x) = (PASS_CALLS[] += 1; BFloat16.(W * x))
     # then in it twice and is one operation.
     shares = compile_fused(pass_shares, typeof((W, x, b)))
     @test count("npu.fused", shares.marked) == 4
-    @test occursin("of = %6 * %7, f = p -> pass_relu(p + %8) / sum(pass_relu(p + %8); dims = 1)", only(shares.stages))
+    @test occursin("of = % * %, f = p -> pass_relu(p + %) / sum(pass_relu(p + %); dims = 1)", text(only(shares.stages)))
     @test occursin("whole_value!", shares.lowered)
     normed = compile_fused(pass_normed, typeof((W, x, b)))
-    @test occursin("f = p -> BFloat16(layernorm(p + %8; eps = 1.0f-5))", only(normed.stages))
+    @test occursin("f = p -> BFloat16(layernorm(p + %; eps = 1.0f-5))", text(only(normed.stages)))
     # Of an array that no operation of the function computes, they are an error.
     @test_throws "`sum` at" compile_fused(pass_sums, typeof((x,)))
 
@@ -135,11 +146,28 @@ pass_counts(W, x) = (PASS_CALLS[] += 1; BFloat16.(W * x))
         refused.call, pass_refused!, rr, (pass_array(Float32, 8, 4), W, x, pass_array(BFloat16, 8, 4)),
     )
 
+    # `reshape` of an array makes another one on its buffer and reads nothing.
+    h3, x2 = pass_array(BFloat16, 8, 8), pass_array(BFloat16, 16, 8)
+    reshaped = compile_fused(pass_reshaped!, typeof((y, h3, W, x2, b)))
+    @test length(reshaped.stages) == 2 && occursin("IRON.reshaped", reshaped.lowered)
+    rs = Recorder()
+    rs.kept = Kept(reshaped.slots)
+    @test call_compiled_code(reshaped.call, pass_reshaped!, rs, (y, h3, W, x2, b)) === y
+    @test length(rs.kinds) == 2 && size(rs.arrays[end - 1]) == (16, 4)
+
+    # A call of code that is not about arrays stays a call.
+    noted = compile_fused(pass_noted!, typeof((y, W, x, b, 2)))
+    @test occursin("pass_note", noted.lowered)
+    rn = Recorder()
+    rn.kept = Kept(noted.slots)
+    @test call_compiled_code(noted.call, pass_noted!, rn, (y, W, x, b, 2)) === y
+    @test rn.floats == Float32[3]
+
     # A type among the arguments of a broadcast is part of the stage's type.
     W8, x8, b32 = pass_array(Int8, 8, 16), pass_array(Int8, 16, 4), pass_array(Int32, 8)
     y8 = pass_array(Int8, 8, 4)
     quantized = compile_fused(pass_quantized!, typeof((y8, W8, x8, b32, 4)))
-    @test occursin("f = p -> shift_round_saturate(Int8, pass_relu(p + %9), %10)", only(quantized.stages))
+    @test occursin("f = p -> shift_round_saturate(Int8, pass_relu(p + %), %)", text(only(quantized.stages)))
     r8 = Recorder()
     r8.kept = Kept(quantized.slots)
     @test call_compiled_code(quantized.call, pass_quantized!, r8, (y8, W8, x8, b32, 4)) === y8
@@ -194,7 +222,26 @@ const PASS_GLOBAL_SCALE = 0.5f0
     g, given = in_function(y, W, x, b)
     @test given === (y, W, x, b) && fieldcount(typeof(g)) == 0
     code = compile_fused(g, IRON.types_of(given))
-    @test occursin("f = p -> BFloat16(pass_relu(p + %9)), into = true", only(code.stages))
+    @test occursin("f = p -> BFloat16(pass_relu(p + %)), into = true", replace(only(code.stages), r"%\d+" => "%"))
+
+    # Arguments that hold no array of the NPU: the expression runs on the host
+    # as it is written.
+    @test IRON.holds_no_arrays(Tuple{Matrix{Float32}, Float32, typeof(pass_relu), Type{BFloat16}, @NamedTuple{W::Matrix{Float32}}})
+    @test !IRON.holds_no_arrays(Tuple{typeof(y)}) && !IRON.holds_no_arrays(Tuple{@NamedTuple{W::typeof(W)}})
+    @test !IRON.holds_no_arrays(Tuple{Vector{Any}}) && !IRON.holds_no_arrays(Tuple{Core.Box})
+    A, X = rand(Float32, 4, 4), rand(Float32, 4, 4)
+    on_host = Base.ScopedValues.with(IRON.ON_TILES => true, IRON.FUSE_PASS => true) do
+        @fuse pass_relu.(A * X .- 0.5f0)
+    end
+    @test on_host == pass_relu.(A * X .- 0.5f0)
+
+    # A list whose launches cannot be made leaves what it was to store without
+    # defined contents, as a run of statements that fails does.
+    square, c33 = pass_array(BFloat16, 33, 33), pass_array(Float32, 33, 33)
+    Base.ScopedValues.with(IRON.ON_TILES => true, IRON.FUSE_PASS => true) do
+        @test_throws "both operands" @fuse c33 .= square * square
+    end
+    @test occursin("did not complete", something(c33.undefined, ""))
 
     # A block: the variables that its statements assign are assigned after it.
     block = @macroexpand @fuse begin
