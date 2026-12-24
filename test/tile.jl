@@ -1131,6 +1131,10 @@ end
         end
         @test IRON.kernels_design([kernel(:plain), kernel(:loop)]).streams.strips == whole
         @test IRON.kernels_design([kernel(:plain), kernel(:indexed)]).streams.strips == none
+        # The DMA of a core counts to 255, so it takes no strips of 256 columns.
+        wide(tn) = IRON.tile_kernel(TileKernels.int8_uses!, Tuple{I32, I32, I8, I8, nt.TileArray{Int32, 1}, typeof(nt.Constant(:plain)), typeof(nt.Constant((32, tn, 16)))})
+        @test last(IRON.kernels_design([wide(128)]).streams.strips) == (32, 128)
+        @test last(IRON.kernels_design([wide(256)]).streams.strips) == IRON.NO_STRIPS
         # A stream of results that a function makes of the sums is in columns.
         narrowed = IRON.tile_kernel(TileKernels.int8_narrowed!, Tuple{I8, I8, I8, C})
         @test IRON.kernels_design([narrowed]).streams.strips == ((64, 16), (32, 64), IRON.NO_STRIPS)

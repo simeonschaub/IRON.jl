@@ -266,6 +266,10 @@ end
         access_pattern(A -> PermutedDimsArray(reshape(A, 4, 2048, 2048), (1, 3, 2)), (8192, 2048)),
         Int8, SHIM_DMA; what = "x",
     )
+    # The outermost dimension of a compute tile is limited as well.
+    strips(n) = access_pattern(A -> PermutedDimsArray(reshape(A, 8, n, 4), (1, 3, 2)), (32 * n,))
+    @test hardware_dims(strips(128), Int32, CORE_DMA; what = "x") == [(128, 8), (4, 1024), (8, 1)]
+    @test_throws "outermost dimension" hardware_dims(strips(256), Int32, CORE_DMA; what = "x")
     @test_throws "nested dimensions" hardware_dims(
         access_pattern(A -> PermutedDimsArray(A, (1, 3, 2, 4)), (4, 4, 4, 4)), Int32,
         CORE_DMA; what = "x",

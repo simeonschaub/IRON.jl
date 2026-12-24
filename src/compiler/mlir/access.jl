@@ -190,21 +190,23 @@ end
 What a tile's DMA address generator supports: `ndims` nested dimensions, of which
 the inner `length(wraps)` are limited to the given extents (in 32-bit words for
 the innermost, in iterations for the others). The outermost dimension's extent
-follows from the transfer length and is not limited. No stride may exceed
-`max_stride` words.
+follows from the transfer length; it is limited to `outermost`, where the
+compiler of a design takes no more. No stride may exceed `max_stride` words.
 """
 struct DMALimits
     ndims::Int
     wraps::Vector{Int}
     max_stride::Int
+    outermost::Int
 end
+DMALimits(ndims, wraps, max_stride) = DMALimits(ndims, wraps, max_stride, typemax(Int))
 
 # Field widths from the AIE-ML register map: 10-bit wraps on shim and memory tiles,
 # 8-bit on compute tiles; three dimensions, four on a memory tile; step sizes of
 # 20, 17 and 13 bits.
 const SHIM_DMA = DMALimits(3, [1023, 1023], 2^20)
 const MEMTILE_DMA = DMALimits(4, [1023, 1023, 1023], 2^17)
-const CORE_DMA = DMALimits(3, [255, 255], 2^13)
+const CORE_DMA = DMALimits(3, [255, 255], 2^13, 255)
 
 # The largest divisor of `n` that is at most `limit` and a multiple of `unit`.
 function largest_divisor(n::Int, limit::Int, unit::Int)
@@ -285,6 +287,10 @@ function hardware_dims(pattern::AccessPattern, ::Type{T}, limits::DMALimits; wha
     length(dims) <= limits.ndims || error(
         "IRON: $what needs $(length(dims)) nested dimensions; the DMA has \
         $(limits.ndims)"
+    )
+    (length(dims) < limits.ndims || last(dims)[1] <= limits.outermost) || error(
+        "IRON: $what needs an outermost dimension of extent $(last(dims)[1]); the DMA \
+        allows at most $(limits.outermost)"
     )
     for (_, stride) in dims
         stride <= limits.max_stride || error(
