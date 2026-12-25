@@ -52,16 +52,15 @@ _group_id(kernel, argno::Integer) = XRT.XRTWrap.group_id(kernel, Cint(argno))
 # Launch: the fixed NPU argument layout is opcode (3), instruction BO, instruction
 # word count, then the data BOs in order. Scalars go as 64-bit; XRT copies only as
 # many bytes as the kernel's argument declares.
-function _run(kernel, instr::Bo, ninstr::Integer, args::Vector{Bo})
+function _run(kernel, instr::Bo, ninstr::Integer, arrays)
     run = XRT.Run(kernel)
     XRT.set_arg!(run, 0, UInt64(3))
     XRT.set_arg!(run, 1, instr)
     XRT.set_arg!(run, 2, UInt64(ninstr))
-    for (i, bo) in enumerate(args)
-        XRT.set_arg!(run, 2 + i, bo)
+    for (i, a) in enumerate(arrays)
+        XRT.set_arg!(run, 2 + i, buffer(a))
     end
-    XRT.start(run)
-    state = XRT.wait(run)
+    state = _wait_for(run, arrays)
     # The run holds on to the kernel's hardware context until it is released.
     finalize(run)
     # A launch that the driver gave up on has not written its results.
@@ -70,6 +69,22 @@ function _run(kernel, instr::Bo, ninstr::Integer, args::Vector{Bo})
         of its results are not valid"
     )
     return nothing
+end
+
+# The arrays made by `unsafe_wrap` of launches that are not known to have ended. The
+# driver keeps the memory of its own buffers while the NPU uses it, but not that of
+# an `Array`, so they are kept for as long as the process runs.
+const UNFINISHED = NPUArray[]
+
+# Start `run`, a launch on `arrays`, and wait until it ends.
+function _wait_for(run, arrays)
+    return GC.@preserve arrays try
+        XRT.start(run)
+        XRT.wait(run)
+    catch
+        append!(UNFINISHED, filter(a -> a.shared.wrapped, collect(NPUArray, arrays)))
+        rethrow()
+    end
 end
 
 # --- process-wide device -----------------------------------------------------
@@ -124,12 +139,10 @@ end
 # it: all of them with `sync`, and otherwise those of an `Array` of the user's, which
 # the host writes and reads without a sync of its own.
 function _launch(kernel, instr::Bo, ninstr::Integer, arrays, sync::Bool)
-    bos = Bo[buffer(a) for a in arrays]
     synced = filter(a -> sync || a.shared.wrapped, arrays)
     foreach(a -> _bo_sync_to_device(buffer(a)), synced)
     foreach(a -> a.shared.current = false, arrays)
-    # A buffer does not hold the memory of an array that `unsafe_wrap` made.
-    GC.@preserve arrays _run(kernel, instr, ninstr, bos)
+    _run(kernel, instr, ninstr, arrays)
     foreach(sync_from_device!, synced)
     return nothing
 end

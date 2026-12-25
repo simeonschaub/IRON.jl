@@ -336,7 +336,7 @@ function Base.getindex(a::NPUArray, i::Int)
     flush!()
     check_defined(a)
     sync_from_device!(a)
-    return @inbounds a.data[i]
+    return GC.@preserve a @inbounds a.data[i]
 end
 
 function Base.setindex!(a::NPUArray{T}, v, i::Int) where {T}

@@ -9,6 +9,11 @@ function add_one_250_words(a, b)
     return nothing
 end
 
+# A launch whose wait fails.
+struct LostRun end
+IRON.XRT.start(::LostRun) = nothing
+IRON.XRT.wait(::LostRun) = error("device lost")
+
 @testset "arrays of the host's memory" begin
     @testset "aligned arrays" begin
         A = IRON.aligned_array(Float32, 3, 5)
@@ -65,9 +70,25 @@ end
         @test length(v) == 6
     end
 
+    # Without a device: the buffer is `nothing`.
+    wrap(A) = NPUArray{Int32, 1}(IRON.SharedBuffer(nothing; wrapped = true), reshape(A, size(A)), A)
+
+    @testset "a launch that is not known to have ended" begin
+        # The NPU may still use the memory of a wrapped array, so it is kept.
+        @noinline function launch()
+            A = IRON.aligned_array(Int32, 256)
+            a, b = wrap(A), NPUArray{Int32, 1}(nothing, zeros(Int32, 256))
+            @test_throws "device lost" IRON._wait_for(LostRun(), (a, b))
+            return WeakRef(A.ref.mem), WeakRef(b)
+        end
+        wrapped, other = launch()
+        GC.gc()
+        GC.gc()
+        @test wrapped.value !== nothing && other.value === nothing
+        empty!(IRON.UNFINISHED)
+    end
+
     @testset "a wrapped array that is resized" begin
-        # Without a device: the buffer is `nothing`.
-        wrap(A) = NPUArray{Int32, 1}(IRON.SharedBuffer(nothing; wrapped = true), reshape(A, size(A)), A)
         for resize in (A -> push!(A, 1), A -> resize!(A, 100), A -> resize!(resize!(A, 4096), 256), popfirst!)
             A = fill!(IRON.aligned_array(Int32, 256), 3)
             a = wrap(A)
