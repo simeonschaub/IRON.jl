@@ -1570,37 +1570,39 @@ end
     # A shape-generic design has all three in one launch.
     launches(statements) = [launch.statements for launch in last(IRON.schedule(statements))]
     @test launches(ops) == [1:3]
-    if IRON.ON_TILES[]
-        # Tile kernels are no design of a kind that holds three arguments at
-        # most: the layers stay one launch without the shape-generic design.
-        IRON.SHAPE_GENERIC[] = false
-        @test launches(ops) == [1:3]
-        IRON.SHAPE_GENERIC[] = true
-    else
-        IRON.SHAPE_GENERIC[] = false
-        kinds = length(IRON.SCHEDULES)
-        @test launches(ops) == [1:1, 2:3] && length(IRON.SCHEDULES) == kinds + 1
-        # The launches know their arrays among those of the run, and their stages
-        # know theirs among those of the launch.
-        arrays, numbers, (first_launch, second_launch) = IRON.schedule(ops)
-        @test isempty(numbers) && all(splat(===), zip(arrays, (W1, x, b1, b2, b3, h1, W2, h2, W3, y)))
-        @test first_launch.arrays == [1, 2, 6, 3, 4, 5] && second_launch.arrays == [7, 6, 8, 9, 10, 3, 4]
-        @test [(s.arrays, s.arguments) for s in second_launch.stages] == [((1, 2, 3), [6]), ((4, 3, 5), [7])]
-        again = [
-            layer(host_array(Int8, 512, N), W1, x, p -> bc(shift_round_saturate, Int8, bc(-, bc(+, p, b1, b2), b3), 7)),
-            ops[2], ops[3],
-        ]
-        @test launches(again) == [1:1, 2:3] && length(IRON.SCHEDULES) == kinds + 2
-        again[2] = layer(h2, W2, again[1].dest, p -> bc(shift_round_saturate, Int8, bc(+, p, b1), 7))
-        @test last(IRON.schedule(again)) === last(IRON.schedule(ops)) && length(IRON.SCHEDULES) == kinds + 2
-        # A function's arguments are gathered before the launch, so that one that
-        # an earlier product stores takes the product a launch of its own.
-        v = host_array(Int32, 512, 1)
-        dependent = [
-            statement(nothing, v, W2, host_array(Int8, 512, 1), Any[]),
-            layer(h2, W2, h1, p -> bc(shift_round_saturate, Int8, bc(+, p, v), 7)),
-        ]
-        @test launches(dependent) == [1:1, 2:2]
+    # Without the shape-generic design, which is on again whatever happens.
+    IRON.SHAPE_GENERIC[] = false
+    try
+        if IRON.ON_TILES[]
+            # Tile kernels are no design of a kind that holds three arguments at
+            # most: the layers stay one launch without the shape-generic design.
+            @test launches(ops) == [1:3]
+        else
+            kinds = length(IRON.SCHEDULES)
+            @test launches(ops) == [1:1, 2:3] && length(IRON.SCHEDULES) == kinds + 1
+            # The launches know their arrays among those of the run, and their stages
+            # know theirs among those of the launch.
+            arrays, numbers, (first_launch, second_launch) = IRON.schedule(ops)
+            @test isempty(numbers) && all(splat(===), zip(arrays, (W1, x, b1, b2, b3, h1, W2, h2, W3, y)))
+            @test first_launch.arrays == [1, 2, 6, 3, 4, 5] && second_launch.arrays == [7, 6, 8, 9, 10, 3, 4]
+            @test [(s.arrays, s.arguments) for s in second_launch.stages] == [((1, 2, 3), [6]), ((4, 3, 5), [7])]
+            again = [
+                layer(host_array(Int8, 512, N), W1, x, p -> bc(shift_round_saturate, Int8, bc(-, bc(+, p, b1, b2), b3), 7)),
+                ops[2], ops[3],
+            ]
+            @test launches(again) == [1:1, 2:3] && length(IRON.SCHEDULES) == kinds + 2
+            again[2] = layer(h2, W2, again[1].dest, p -> bc(shift_round_saturate, Int8, bc(+, p, b1), 7))
+            @test last(IRON.schedule(again)) === last(IRON.schedule(ops)) && length(IRON.SCHEDULES) == kinds + 2
+            # A function's arguments are gathered before the launch, so that one that
+            # an earlier product stores takes the product a launch of its own.
+            v = host_array(Int32, 512, 1)
+            dependent = [
+                statement(nothing, v, W2, host_array(Int8, 512, 1), Any[]),
+                layer(h2, W2, h1, p -> bc(shift_round_saturate, Int8, bc(+, p, v), 7)),
+            ]
+            @test launches(dependent) == [1:1, 2:2]
+        end
+    finally
         IRON.SHAPE_GENERIC[] = true
     end
     @test first(launch_layout(ops[1:1])).k == 56
