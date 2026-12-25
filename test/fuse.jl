@@ -326,11 +326,12 @@ end
     @test IRON.dense_parts(IRON.DenseForm(64, 16, 112), 784) == 7
     @test IRON.part_step(512, 112) == 100 && IRON.dense_parts(IRON.DenseForm(64, 8, 112, :columns, 100), 512) == 5
     @test IRON.part_step(784, 128) == 82 && IRON.part_step(513, 112) === nothing
-    # The forms with the tiles that the stages of a launch have in common:
-    # weights of few rows in tiles of the low height.
-    @test forms(512, 512, 1024; common = (112, 8, 64, 32, false)) == [IRON.DenseForm(64, 8, 112, :columns, 100)]
-    @test forms(10, 512, 1024; common = (112, 8, 64, 32, false)) == [IRON.DenseForm(32, 8, 112, :columns, 100)]
-    @test forms(512, 64, 1024; common = (112, 8, 64, 32, false)) == [IRON.DenseForm(64, 8, 64, :columns, 64)]
+    # The forms with the tiles that the stages of a launch have in common, over
+    # columns and over bands: weights of few rows in tiles of the low height.
+    both(tm, Kp, step) = [IRON.DenseForm(tm, 8, Kp, kind, step) for kind in (:columns, :groups)]
+    @test forms(512, 512, 1024; common = (112, 8, 64, 32, false)) == both(64, 112, 100)
+    @test forms(10, 512, 1024; common = (112, 8, 64, 32, false)) == both(32, 112, 100)
+    @test forms(512, 64, 1024; common = (112, 8, 64, 32, false)) == both(64, 64, 64)
     @test Set(form.kind for form in forms(512, 512, 4; common = (112, 1, 64, 16, false))) == Set((:columns, :bands))
 
     N = 64
@@ -660,7 +661,8 @@ end
     @test calls(wide[3:3]) == [[(IRON.fused_columns!, (16, 8, 512, 0), (128,))]]
     # The stages of a launch have tiles in common, which the host sends
     # without padding: the same tiles of `x`, and weights in parts of as many
-    # columns, of a height that makes the results as many bytes.
+    # columns, of a height that makes the results as many bytes. Parts of 64 do
+    # not divide 784, and are 60 apart there.
     @test only(calls(wide)) == [
         (IRON.fused_columns_parts!, (64, 8, 112, 512, 112), (128,)),
         (IRON.fused_columns_parts!, (64, 8, 112, 512, 100), (128,)),
