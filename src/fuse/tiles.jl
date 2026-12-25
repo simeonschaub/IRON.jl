@@ -2102,7 +2102,7 @@ function fused_launch(ir::RegionIR.IR, members::Vector{RegionIR.Op}, infos::Vect
         # `BFloat16` leave cores without work.
         own_widths = [product_tiles(call)[2] for stage in calls for call in stage if product_tiles(call) !== nothing]
         plain = all(info -> info.operands === (BFloat16, BFloat16), infos)
-        busy(tn) = all(info -> cld(last(info.size), tn) >= CORE_ROWS * CORE_COLUMNS, infos)
+        busy(tn) = all(info -> info.producer !== :matmul || cld(last(info.size), tn) >= CORE_ROWS * CORE_COLUMNS, infos)
         # The tiles whose stages take the least by the estimate first: a launch takes
         # longer than its stages, so those after the best one found need no kernels.
         tried = length(members) == 1 ? () : common_tiles(calls, infos)
@@ -2239,7 +2239,7 @@ function common_tiles(calls::Vector{Vector{FusedStage}}, infos::Vector{StageInfo
     function add!(Kp, tn, tm)
         # A `low` that no stage has fewer rows than is the same launch as `tm`.
         for low in (16, 32, 64)
-            low < tm && all(info -> info.size[1] > low, infos) && continue
+            low < tm && !any(info -> info.producer === :matmul && info.size[1] <= low, infos) && continue
             low <= tm && !((Kp, tn, tm, low) in found) && push!(found, (Kp, tn, tm, low))
         end
         return nothing

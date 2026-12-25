@@ -121,6 +121,24 @@ end
         @test grids(pooled(h, x, w1, b1)) == [[125]] == grids(pooled(y, h, w2, b2))
         @test grids(two(y, h, x, w1, b1, w2, b2)) == [together]
     end
+    # Dense layers after a convolution are planned with it, for batches of
+    # which a core has one tile of images or none.
+    network(p, h, d, x, w, b, W1, c1, W2, c2) = queued() do
+        @fuse begin
+            h .= BFloat16.(maxpool(relu.(conv(x, w) .+ b), (2, 2)))
+            d .= BFloat16.(relu.(W1 * reshape(h, 576, :) .+ c1))
+            p .= W2 * d .+ c2
+        end
+    end
+    for N in (16, 1024)
+        arrays = (
+            host_array(Float32, 10, N), host_array(BFloat16, 6, 6, 16, N), host_array(BFloat16, 120, N),
+            host_array(BFloat16, 16, 16, 1, N), host_array(BFloat16, 5, 5, 1, 16), host_array(BFloat16, 1, 1, 16),
+            host_array(BFloat16, 120, 576), host_array(BFloat16, 120), host_array(BFloat16, 10, 120), host_array(BFloat16, 10),
+        )
+        planned = Base.ScopedValues.with(() -> IRON.launches_of(network(arrays...)), IRON.ON_TILES => true)
+        @test sum(launch -> length(launch.tiles.stages), planned) == 3
+    end
 end
 
 @testset "functions fused into a convolution" begin
