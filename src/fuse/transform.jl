@@ -203,7 +203,28 @@ end
     empty!(r.shared)
     record_tree!(r, x, false, R)
     record_array!(r, dest)
+    # Until the list is launched, only this task finds in the buffer what
+    # the stage stores (see `check_pending`).
+    buffer_state(dest).pending = r
     return dest
+end
+
+# The array `a` is used while the list `pending` holds a stage that is to
+# store into its buffer.
+@noinline function pending_use(a, pending)
+    r = get(task_local_storage(), RECORDER_KEY, nothing)
+    if r === pending
+        # The task's own list: launched now, unless that is what uses the array.
+        (r::Recorder).busy || flush_recorded!(r)
+        return nothing
+    end
+    return error(
+        "IRON: this $(summary(a)) is used by a task while a fused function that another task runs has \
+        collected a stage that is to store into it and has not run yet. A function under `@fuse` runs \
+        what it collected when it returns or when its own task reads an array on the host, so a task \
+        that it starts, or hands the array to, would find the old contents. Call `IRON.synchronize()` \
+        in the function before the other task uses the array, or start the task outside of it"
+    )
 end
 
 # The hook in the stores of products: whether the stage was recorded.
@@ -369,6 +390,11 @@ function record_arrays!(r::Recorder)
 end
 
 function reset!(r::Recorder)
+    # No stage of the list is pending any more: launched, failed or dropped.
+    for a in r.arrays
+        st = buffer_state(a)
+        st.pending === r && (st.pending = nothing)
+    end
     empty!(r.kinds)
     empty!(r.lines)
     empty!(r.arrays)
@@ -393,6 +419,11 @@ function flush_recorded!(r::Recorder)
     world = Base.get_world_counter()
     r.busy = true
     try
+        # None of the arrays waits for a stage of another task's list.
+        for a in r.arrays
+            pending = buffer_state(a).pending
+            (pending === nothing || pending === r) || pending_use(a, pending)
+        end
         entry = @lock program.lock begin
             found = segment <= length(program.last) ? program.last[segment] : nothing
             if found === nothing || !is_entry_of(found, r, world)
