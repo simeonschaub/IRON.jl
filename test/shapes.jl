@@ -154,6 +154,13 @@ end
         drain!(rt, consumer(of_out), 3)
         halves = Program(npu2, rt, [Tile{Int32, Tuple{128}}, Tile{Int32, Tuple{128}}, Words])
         @test count("aie.dma_bd", generate_mlir(halves)) >= 2
+        # The parts of an object may also be transfers of their own.
+        rt = Runtime()
+        start!(rt, Worker(add_one_words, [consumer(of_in), producer(of_out)]))
+        foreach(arg -> fill!(rt, producer(of_in), [arg => nothing]), 1:2)
+        drain!(rt, consumer(of_out), 3)
+        halves = Program(npu2, rt, [Tile{Int32, Tuple{128}}, Tile{Int32, Tuple{128}}, Words])
+        @test count("aiex.dma_configure_task_for", generate_mlir(halves)) == 3
         # Together they must still be whole objects.
         rt = Runtime()
         start!(rt, Worker(add_one_words, [consumer(of_in), producer(of_out)]))

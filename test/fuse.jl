@@ -616,6 +616,25 @@ end
     @test [(length(t.parts), t.repeat) for t in weights] == [(1, 1); fill((1, 16), 4)]
     awaited(t) = findfirst(op -> op isa IRON.Await && op.transfer === t, sequence)
     @test all(findfirst(==(weights[i + 1]), sequence) < awaited(weights[i]) for i in 2:4)
+    # A result of few bands is of few columns of the array. The others have no
+    # rounds, and one of them shares its shim tile with a row of cores, whose
+    # tiles are as many transfers as for any result.
+    for M in (10, 100)
+        few = Base.ScopedValues.with(IRON.DENSE_FORM => IRON.DenseForm(64, 64, 64, :groups, 64)) do
+            W8, h8 = host(Int8, M, 128), host(Int8, 128, 4096)
+            fused8, _, arguments8 = IRON.fuse(Broadcast.instantiate(lazy(identity, IRON.MatMul(W8, h8))))
+            only(only(launches([IRON.Statement(fused8, host(Int32, M, 4096), IRON.MatMul(W8, h8), arguments8)])).tiles.stages)
+        end
+        plan = IRON.plan_launch(few.kernel; sizes = ((M, 4096), (M, 128), (128, 4096)), few.grid, few.integers)
+        @test few.grid == (4, cld(M, 64)) && length(IRON.launch_shares(plan)) == cld(M, 64)
+        checked_sequence(few, plan)
+    end
+    # One object of many parts, as the padded tiles of the cores of a column, is
+    # moved by several transfers.
+    pattern(n) = Pair{Int, Any}[1 => IRON.AccessPattern(4i, [(4, 1)]) for i in 0:(n - 1)]
+    @test map(length, IRON.whole_objects(pattern(32), 32 * 16, Type[Int32])) == fill(IRON.ROUND_PARTS, 8)
+    @test map(length, IRON.whole_objects(pattern(12), 2 * 16, Type[Int32])) == [4, 4, 4]
+    @test map(length, IRON.whole_objects(pattern(12), 6 * 16, Type[Int32])) == [6, 6]
     # The kernels of stages with the same code are one.
     again = layer(host(BFloat16, 512, N), host(BFloat16, 512, 128), x, biased(host(BFloat16, 512)))
     stages = only(launches([dense, again])).tiles.stages

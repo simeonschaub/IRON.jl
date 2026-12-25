@@ -707,6 +707,9 @@ function emit_runtime_sequence!(ctx::IR.Context, p::Program)
     tasks = Dict{Transfer, IR.Value}()
     outstanding = Transfer[]
     retire!(t) = filter!(!=(t), outstanding)
+    # The bytes that the transfers of each endpoint move. One object may take
+    # several of them, but they end with a whole one.
+    moved = Dict{Any, Int}()
     for step in p.runtime.sequence
         if step isa Transfer
             # One block per part, each handing over to the next.
@@ -715,11 +718,7 @@ function emit_runtime_sequence!(ctx::IR.Context, p::Program)
             bytes = sum(step.parts) do (arg, pattern)
                 length(access_pattern(pattern, size(p.argtypes[arg]))) * sizeof(eltype(p.argtypes[arg]))
             end
-            object_bytes = length(tiletype(step.endpoint)) * sizeof(eltype(tiletype(step.endpoint)))
-            bytes % object_bytes == 0 || error(
-                "IRON: the transfer on \"$(step.endpoint.fifo.name)\" moves $bytes bytes, \
-                which is not a whole number of the FIFO's $object_bytes-byte objects"
-            )
+            moved[step.endpoint] = get(moved, step.endpoint, 0) + bytes * step.repeat
             for (i, part) in enumerate(step.parts)
                 offset, len, dims = transfer_bd(p, step, part)
                 push!(blocks[i], dma_bd_op(ctx, IR.argument(body, part.first), dims, len; offset))
@@ -742,6 +741,14 @@ function emit_runtime_sequence!(ctx::IR.Context, p::Program)
             push!(body, dma_free_task_op(ctx, tasks[step.transfer]))
             retire!(step.transfer)
         end
+    end
+
+    for (endpoint, bytes) in moved
+        object_bytes = length(tiletype(endpoint)) * sizeof(eltype(tiletype(endpoint)))
+        bytes % object_bytes == 0 || error(
+            "IRON: the transfers on \"$(endpoint.fifo.name)\" move $bytes bytes, \
+            which is not a whole number of the FIFO's $object_bytes-byte objects"
+        )
     end
 
     # Await the outstanding tasks that asked for it, every drain among them, then

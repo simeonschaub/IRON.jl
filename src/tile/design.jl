@@ -935,7 +935,8 @@ end
 The parts that the cores of the column of `share` load and store in round
 `round` (from 0) of `stage`, in the order the kernel does: a stream and the
 parts of a transfer on it, for every load and store, with those that follow
-each other on one stream as one transfer of at most `ROUND_PARTS` parts.
+each other on one stream as one transfer of at most `ROUND_PARTS` parts. A
+load or store of many more is several transfers (see `cut_parts`).
 `context` gives the `StreamContext` of a stream.
 """
 function ordered_parts(context, stage::StageLaunch, share, round::Int)
@@ -955,7 +956,7 @@ function ordered_parts!(transfers, context, stage::StageLaunch, nodes, values::D
             if !isempty(transfers) && first(last(transfers)) == slot && length(last(last(transfers))) + length(parts) <= ROUND_PARTS
                 append!(last(last(transfers)), parts)
             else
-                push!(transfers, slot => Pair{Int, Any}[parts...])
+                append!(transfers, [slot => some for some in cut_parts(Pair{Int, Any}[parts...])])
             end
         elseif node isa LoopNode
             for iteration in 0:(stage.plan.trips[node.loop] - 1)
@@ -1151,7 +1152,9 @@ end
 const WHOLE_STAGE_PARTS = SHIM_DESCRIPTORS - 2
 
 # The transfers of a column that a sequence leaves outstanding per stream while
-# it starts the next: a DMA channel queues four.
+# it starts the next: a DMA channel queues four. A shim tile may have no
+# descriptors for as many, and the sequence then waits for the oldest sooner
+# (see `issue!`).
 const QUEUED_ROUNDS = 3
 
 # The most often that one transfer runs: a task of a DMA channel.
@@ -1168,19 +1171,27 @@ const COLUMN_ROUNDS = 2
 const COLUMN_ROUND_PARTS = (SHIM_DESCRIPTORS - 2 * ROUND_PARTS) ÷ COLUMN_ROUNDS
 
 # Cut `parts` into runs of at least `ROUND_PARTS` parts, where there are as
-# many, that each move a whole number of objects of `bytes` bytes.
+# many, that each move a whole number of objects of `bytes` bytes, unless one
+# object is too many parts (see `cut_parts`).
 function whole_objects(parts::Vector{Pair{Int, Any}}, bytes::Int, eltypes::Vector{Type})
     runs, run, moved = Vector{Pair{Int, Any}}[], Pair{Int, Any}[], 0
     for part in parts
         push!(run, part)
         moved += prod(first, part.second.dims) * sizeof(eltypes[part.first])
         if moved % bytes == 0 && length(run) >= ROUND_PARTS
-            push!(runs, run)
+            append!(runs, cut_parts(run))
             run, moved = Pair{Int, Any}[], 0
         end
     end
-    isempty(run) || push!(runs, run)
+    isempty(run) || append!(runs, cut_parts(run))
     return runs
+# `parts` as those of transfers that a shim tile has the descriptors for beside
+# the transfers of its other streams: all of them, or `ROUND_PARTS` at a time.
+# The tiles of all cores of a column can be far more parts than that where each
+# is moved with padding. Such a transfer need not move whole objects.
+cut_parts(parts::Vector{Pair{Int, Any}}) = length(parts) < 2 * ROUND_PARTS ? [parts] :
+    [Pair{Int, Any}[some...] for some in Iterators.partition(parts, ROUND_PARTS)]
+
 end
 
 # The accesses of the stage of `ctx` in the order of its kernel in a round,
@@ -1286,7 +1297,12 @@ function rows_by_round!(issue, descriptors, issued, design::TileDesign, stage::S
                     append!(pieces[at].parts, parts)
                     pieces[at] = merge(pieces[at], (; last = index))
                 else
-                    push!(pieces, (; stream = s, slot, parts = Pair{Int, Any}[parts...], first = index, last = index))
+                    # Of the transfers of one tile, all but the last are over
+                    # when what the kernel takes before the tile is started.
+                    cuts = cut_parts(Pair{Int, Any}[parts...])
+                    for (n, cut) in enumerate(cuts)
+                        push!(pieces, (; stream = s, slot, parts = cut, first = index, last = n < length(cuts) ? index - 1 : index))
+                    end
                     open[slot] = length(pieces)
                 end
             end
@@ -1407,8 +1423,9 @@ function launch_program(design::TileDesign, stages::Vector{StageLaunch}, lengths
         by_round = Any[]
         shares = launch_shares(stage.plan)
         # Over rows, the tiles of a round of each row, which every round of
-        # every column has, and whether each column's transfers of the stage
-        # fit its shim tile with those of the row it shares it with.
+        # every column has, and whether the transfers of the stage of each
+        # column, which may have no rounds, fit its shim tile with those of the
+        # row it shares it with.
         row_parts = Vector{Pair{Int, Any}}[]
         whole_rows = true
         if design.rows
@@ -1416,10 +1433,13 @@ function launch_program(design::TileDesign, stages::Vector{StageLaunch}, lengths
                 ctx = StreamContext(design, stage, OWN_STREAM, FIRST_ROUND, lengths, layout.filler, r)
                 push!(row_parts, stream_parts(ctx; round = 0))
             end
-            whole_rows = all(shares) do share
-                c = share.column
-                shared, out = map(slot -> stream_parts(StreamContext(design, stage, slot, share, lengths, layout.filler)), (SHARED_STREAM, OUT_STREAM))
-                parts = sum(length ∘ first, repeated_parts(shared, sent_again(stage, share)); init = 0) + length(out)
+            whole_rows = all(1:CORE_COLUMNS) do c
+                parts = 0
+                for share in shares
+                    share.column == c || continue
+                    shared, out = map(slot -> stream_parts(StreamContext(design, stage, slot, share, lengths, layout.filler)), (SHARED_STREAM, OUT_STREAM))
+                    parts += sum(length ∘ first, repeated_parts(shared, sent_again(stage, share)); init = 0) + length(out)
+                end
                 r = findfirst(r -> row_column(r) == c, 1:CORE_ROWS)
                 row = r === nothing ? 0 : 1 + length(row_parts[r])
                 return 1 + parts <= WHOLE_STAGE_PARTS && 1 + parts + row <= SHIM_DESCRIPTORS

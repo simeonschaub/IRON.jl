@@ -1396,6 +1396,36 @@ if npu_present()
                 @test [s.kernel.f for s in only(Iterators.flatten(values(IRON.SCHEDULES))).tiles.stages] == [IRON.fused_bands_groups!]
                 IRON.empty_plans!()
             end
+            # Results of so few bands that most columns of the array have none, and
+            # layers whose results are padded to the objects of their stream,
+            # each core's in many parts.
+            for M in (10, 100)
+                A, B = rand(rng, Int8(-9):Int8(9), M, 128), rand(rng, Int8(-9):Int8(9), 128, 4096)
+                y = NPUArray{Int32}(undef, M, 4096)
+                Base.ScopedValues.with(IRON.DENSE_FORM => IRON.DenseForm(64, 64, 64, :groups, 64)) do
+                    quiet(() -> on_tile_kernels(() -> product!(y, NPUArray(A), NPUArray(B))))
+                end
+                @test Array(y) == Int32.(A) * Int32.(B)
+                @test [s.grid for s in only(Iterators.flatten(values(IRON.SCHEDULES))).tiles.stages] == [(4, cld(M, 64))]
+                IRON.empty_plans!()
+            end
+            three_layers!(h1, h2, h3, W1, W2, W3, x) = @fuse begin
+                h1 .= shift_round_saturate.(Int8, W1 * x, 7)
+                h2 .= shift_round_saturate.(Int8, W2 * h1, 5)
+                h3 .= shift_round_saturate.(Int8, W3 * h2, 7)
+            end
+            let sizes = (621, 16, 256, 128), N = 41
+                weights = [rand(rng, Int8(-9):Int8(9), sizes[i + 1], sizes[i]) for i in 1:3]
+                x = rand(rng, Int8(-9):Int8(9), sizes[1], N)
+                results = [NPUArray{Int8}(undef, n, N) for n in sizes[2:4]]
+                quiet(() -> on_tile_kernels(() -> three_layers!(results..., map(NPUArray, weights)..., NPUArray(x))))
+                @test all(l -> l.tiles !== nothing, Iterators.flatten(values(IRON.SCHEDULES)))
+                for (W, result, shift) in zip(weights, results, (7, 5, 7))
+                    x = shift_round_saturate.(Int8, Int32.(W) * Int32.(x), shift)
+                    @test Array(result) == x
+                end
+                IRON.empty_plans!()
+            end
             # Tiles of `x` that a memory tile holds, where `K` is a multiple of
             # what it does, and next to that; with a bias and results of `Int8`
             # too, and as two stages of a launch.
