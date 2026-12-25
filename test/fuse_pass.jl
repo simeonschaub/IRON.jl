@@ -1083,6 +1083,96 @@ pass_same(a, b) = length(a) == length(b) && all(splat(===), zip(a, b))
     @test pass_same(map(first, only(again)), map(first, stages))
 end
 
+# Two objects of one buffer in the stages of a list.
+@fuse function pass_through_reshape(x, z)
+    r = reshape(x, size(x))
+    r .= z .+ z
+    return x .+ z
+end
+@fuse function pass_other_size(x, z)
+    r = reshape(x, 8, :)
+    r .= z .+ z
+    return x .+ x
+end
+@fuse pass_stored_twice!(y, a, b) = (y .= a .+ b; y .+ a)
+@fuse pass_in_place!(y) = (y .= pass_relu.(y); y)
+@fuse pass_updated!(y, x) = (y .+= x; y)
+# An operation with a kernel that tile kernels can run.
+struct PassDiff{A <: NPUArray{BFloat16, 2}} <: IRON.Operation{Float32, 2}
+    a::A
+    b::A
+end
+Base.size(p::PassDiff) = size(p.a)
+function pass_diff!(y, a, b, f::F, tiles) where {F}
+    j = IRON.nt.bid(1)
+    for i in 1:IRON.nt.num_tiles(a, 1, tiles)
+        d = Float32.(IRON.nt.load(a, (i, j), tiles)) .- Float32.(IRON.nt.load(b, (i, j), tiles))
+        IRON.nt.store(y, (i, j), f(d, (i, j)))
+    end
+    return nothing
+end
+IRON.kernel(::PassDiff) = pass_diff!
+IRON.nt.default_tiles(::typeof(pass_diff!), y, a, b, f) = (16, 16)
+IRON.nt.default_grid(::typeof(pass_diff!), y, a, b, f, tiles) = (cld(size(a, 2), 16),)
+@fuse pass_diff_in_place!(a, b) = (a .= BFloat16.(PassDiff(a, b)); a)
+@fuse pass_diff_two(a, b) = BFloat16.(pass_relu.(PassDiff(a, b) .+ PassDiff(b, a)))
+
+@testset "arrays of one buffer in a launch" begin
+    x, z, wide = pass_array(BFloat16, 16, 32), pass_array(BFloat16, 16, 32), pass_array(BFloat16, 8, 64)
+    @test IRON.same_place(x, x) && IRON.same_place(x, reshape(x, 16, 32)) && !IRON.same_place(x, z)
+    @test !IRON.same_place(x, reshape(x, 8, 64)) && IRON.may_overlap(x, reshape(x, 8, 64))
+    @test !IRON.may_overlap(x, reshape(x, 16, 32)) && !IRON.may_overlap(x, z)
+
+    # A `reshape` to the size that the array has is the array: the second
+    # stage reads what the first stores.
+    result, lists = pass_lists(() -> pass_through_reshape(x, z))
+    planned = only(IRON.plan_list(only(lists), 0))
+    @test length(planned.arrays) == 3 && planned.arrays[1] !== x && IRON.same_place(planned.arrays[1], x)
+    @test [s.arrays for s in planned.stages] == [[1, 2], [3, 1, 2]]
+    @test planned.checks == [([2], 1), ([1, 2], 3)]
+    # So is an array that the caller gives twice by two objects.
+    _, lists = pass_lists(() -> pass_stored_twice!(reshape(x, 16, 32), x, z))
+    planned = only(IRON.plan_list(only(lists), 0))
+    @test length(planned.arrays) == 3 && [s.arrays[1:2] for s in planned.stages] == [[1, 1], [3, 1]]
+
+    # A `reshape` to another size overlaps the array: the launch ends before
+    # the stage that reads it, and the two are not joined to one.
+    _, lists = pass_lists(() -> pass_other_size(x, wide))
+    planned = IRON.plan_list(only(lists), 0)
+    @test length(planned) == 2 && map(l -> length(l.stages), planned) == [1, 1]
+    @test size(planned[1].arrays[1]) == (8, 64) && planned[2].arrays[2] === x
+    @test IRON.joined(planned) === nothing
+
+    # A broadcast that stores into an array it reads does so in place: every
+    # element needs its own place only.
+    _, lists = pass_lists(() -> pass_in_place!(x))
+    planned = only(IRON.plan_list(only(lists), 0))
+    @test only(planned.arrays) === x && only(planned.stages).arrays == [1, 1] && isempty(planned.fresh)
+    _, lists = pass_lists(() -> pass_updated!(x, z))
+    planned = only(IRON.plan_list(only(lists), 0))
+    @test length(planned.arrays) == 2 && only(planned.stages).arrays[1:2] == [1, 1] && planned.checks == [([1, 2], 1)]
+    # An operation that reads its destination stores into an array of the
+    # launch, which a second stage copies.
+    a, b = pass_array(BFloat16, 16, 32), pass_array(BFloat16, 16, 32)
+    _, lists = pass_lists(() -> pass_diff_in_place!(a, b))
+    planned = only(IRON.plan_list(only(lists), 0))
+    spare = only(planned.fresh)
+    @test spare == 1 && [s.arrays for s in planned.stages] == [[1, 2, 3], [2, 1]]
+    @test planned.arrays[2] === a && planned.arrays[3] === b && planned.checks == [([2, 3], 2)]
+    @test IRON.written_kernel(planned.stages[2].kernel.f) === IRON.elementwise!
+
+    # Two operations in one expression, of which neither takes the other
+    # (see `IRON.adds`): the second is a stage of its own, and the expression
+    # takes its result as an array.
+    two = compile_fused(pass_diff_two, typeof((a, b)))
+    @test length(two.stages) == 2 && occursin("of = PassDiff(", two.stages[1]) && occursin("f = identity", two.stages[1])
+    @test occursin("of = PassDiff(", two.stages[2]) && occursin("f = p -> BFloat16(pass_relu(p + ", two.stages[2])
+    _, lists = pass_lists(() -> pass_diff_two(a, b))
+    planned = only(IRON.plan_list(only(lists), 0))
+    @test [IRON.written_kernel(s.kernel.f) for s in planned.stages] == [pass_diff!, pass_diff!]
+    @test planned.stages[2].arrays[4] == planned.stages[1].arrays[1]
+end
+
 # An array that a later stage stores into, or gives its operation, is not
 # joined into that stage.
 pass_stored_relu(W, x, b) = (h = W * x .+ b; h .= pass_relu.(h); x)

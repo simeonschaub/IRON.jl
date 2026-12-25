@@ -198,46 +198,101 @@ function stage_choices(dest::NPUArray, @nospecialize(x), asked::Asked = Asked())
     of = op === nothing ? leaves.result : op
     of isa Union{NPUArray, Operation} || error("IRON: this broadcast has no `NPUArray` of the size of its result, $(join(size(dest), " x "))")
     given = of isa NPUArray ? Any[of] : Any[operands(of)...]
-    any(a -> a isa NPUArray && same_buffer(a, dest), Any[given; leaves.arrays]) && error(
-        "IRON: the destination of a stage cannot be one of its arrays"
-    )
+    in_place(dest, of, leaves) === :spare && throw(ReadsDestination())
     found = choices(of, dest, f, asked)::Vector{StageChoice}
     isempty(found) && error("IRON: $(stage_name(of)) has no kernel for this stage (asked for $asked)")
     return found
 end
 
+# The stage reads the buffer that it stores into, and not each element for
+# itself alone: `plan_list` gives it another array to store into.
+struct ReadsDestination <: Exception end
+Base.showerror(io::IO, ::ReadsDestination) = print(
+    io, "IRON: the destination of this stage is one of the arrays that it reads, and its kernel cannot store where it reads",
+)
+
+# How the stage `dest = f(of)` with the arrays of `leaves` stores into `dest`:
+# `:apart` from all that it reads, `:same` for a broadcast without an operation
+# that reads `dest` itself, where every element needs only its own place, or
+# by way of a `:spare` array: an operation reads it, whose kernel may read an
+# element after its place was stored, or it is read as an array of another
+# size on the buffer.
+function in_place(dest::NPUArray, of, leaves::StageLeaves)
+    given = of isa NPUArray ? NPUArray[of] : NPUArray[a for a in operands(of) if a isa NPUArray]
+    read = NPUArray[a for a in NPUArray[given; leaves.arrays] if same_buffer(a, dest)]
+    isempty(read) && return :apart
+    return (of isa NPUArray && all(a -> same_place(a, dest), read)) ? :same : :spare
+end
+
+# The stage `dest = x` as the stages of a launch: itself, or, if it reads what
+# it stores into in another order (see `in_place`), a stage into an array
+# `spare` that every run makes anew and one that copies that into `dest`.
+function stage_steps(dest::NPUArray, @nospecialize(x), alone::Bool)
+    try
+        return Any[(dest, x, first(stage_choices(dest, x, Asked(; alone))))], nothing
+    catch e
+        e isa ReadsDestination || rethrow()
+    end
+    spare = getfield(dest, :bo) === nothing ? typeof(dest)(nothing, similar(getfield(dest, :data))) : _npu_empty(eltype(dest), size(dest))
+    copy = Broadcast.instantiate(Broadcast.broadcasted(identity, spare))
+    asked = Asked(; alone = false)
+    return Any[(spare, x, first(stage_choices(spare, x, asked))), (dest, copy, first(stage_choices(dest, copy, asked)))], spare
+end
+
 """
     plan_list(stages, before) -> Vector{PlannedLaunch}
 
-The launch of `stages`, each a `(destination, expression)` without a planner
+The launches of `stages`, each a `(destination, expression)` without a planner
 of its own: for every stage the first of its choices. `before` numbers of
-the list precede those of `stages`.
+the list precede those of `stages`. They are one launch, unless an array of a
+stage overlaps one of the stages before it (see [`IRON.may_overlap`](@ref)):
+that stage begins another launch. Arrays that are the same place are one
+array of a launch (see [`IRON.same_place`](@ref)).
 """
 function plan_list(stages, before::Int)
+    planned = PlannedLaunch[]
     arrays, fresh, tile_stages, floats = NPUArray[], Int[], TileStage[], Int[]
     checks = Tuple{Vector{Int}, Int}[]
-    position(a) = place!(arrays, a)
     for (dest, x) in stages
-        choice = first(stage_choices(dest, x, Asked(; alone = length(stages) == 1)))
-        reads, stored, taken = Int[], 0, before
-        for call in choice.calls
-            mine = Int[position(a) for a in array_arguments(call)]
-            push!(tile_stages, TileStage(analyzed(call), call.grid, integer_values(call), mine))
-            append!(reads, mine[2:end])
-            stored = mine[1]
-            numbers = float_values(TileCall[call])
-            append!(floats, before .+ eachindex(numbers))
-            before += length(numbers)
+        steps, spare = stage_steps(dest, x, length(stages) == 1)
+        mine = NPUArray[a for (_, _, choice) in steps for call in choice.calls for a in array_arguments(call)]
+        if any(a -> any(b -> may_overlap(a, b), arrays), mine)
+            # An array of this stage overlaps one of the launch: what the
+            # launch stores is in the buffer when it has ended.
+            push!(planned, PlannedLaunch(tile_stages, arrays, fresh, floats, checks, false, nothing))
+            arrays, fresh, tile_stages, floats = NPUArray[], Int[], TileStage[], Int[]
+            checks = Tuple{Vector{Int}, Int}[]
         end
-        before - taken == length(stage_numbers(x)) || error(
-            "IRON: the kernel of this stage takes $(before - taken) `Float32` numbers and its expression has \
-            $(length(stage_numbers(x))): a `Float32` field of an operation is not passed to a kernel yet"
+        any(a -> any(b -> may_overlap(a, b), mine), mine) && error(
+            "IRON: this stage takes two arrays of one buffer that have different sizes or element types, \
+            $(join(unique!(String[string(eltype(a), " ", join(size(a), " x ")) for a in mine if any(b -> may_overlap(a, b), mine)]), " and ")): \
+            a launch cannot hold both. Store into an array of another buffer"
         )
-        between = Int[position(a) for a in choice.between]
+        position(a) = array_place!(arrays, a)
+        reads, between, stored = Int[], Int[], 0
+        spare === nothing || push!(between, position(spare))
+        for (_, part, choice) in steps
+            taken = before
+            for call in choice.calls
+                places = Int[position(a) for a in array_arguments(call)]
+                push!(tile_stages, TileStage(analyzed(call), call.grid, integer_values(call), places))
+                append!(reads, places[2:end])
+                stored = places[1]
+                numbers = float_values(TileCall[call])
+                append!(floats, before .+ eachindex(numbers))
+                before += length(numbers)
+            end
+            before - taken == length(stage_numbers(part)) || error(
+                "IRON: the kernel of this stage takes $(before - taken) `Float32` numbers and its expression has \
+                $(length(stage_numbers(part))): a `Float32` field of an operation is not passed to a kernel yet"
+            )
+            append!(between, Int[position(a) for a in choice.between])
+        end
         append!(fresh, between)
         push!(checks, (setdiff(reads, between), stored))
     end
-    return PlannedLaunch[PlannedLaunch(tile_stages, arrays, fresh, floats, checks, false, nothing)]
+    push!(planned, PlannedLaunch(tile_stages, arrays, fresh, floats, checks, false, nothing))
+    return planned
 end
 
 """
