@@ -82,6 +82,19 @@ runs them on one [`IRON.SharedDesign`](@ref) (see
 net.design = IRON.SharedDesign(() -> blocks!(net, buckets[first(BUCKETS)], mask, 1, 1))
 ```
 
+A function under `@fuse` runs its launches when it returns, so two functions
+that are called one after the other share none. Where the host has nothing
+to do between two of them, the example calls one fused function that calls
+both, which makes the attention of a block and the projections of the next
+one function:
+
+```julia
+@fuse function attend_project!(attention!, a, x, cache, mask, w, next, w_next, unit, T)
+    attention!(a, x, cache, mask, w, unit, T)
+    return project!(next, a.out, w_next, unit, T)
+end
+```
+
 Time for a token, for the tokens 17 to 64 of a text one at a time, and for a
 text of 128 tokens as a whole:
 
@@ -89,7 +102,7 @@ text of 128 tokens as a whole:
 |:--|--:|--:|--:|--:|--:|
 | a design for each kind of launch | 18.1 ms | 55 | 11 | 11 | 19.8 ms |
 | one shared design | 1.02 ms | 980 | 7 | 0 | 3.12 ms |
-| and `@fuse` around the blocks | 0.89 ms | 1120 | 5 | 0 | 3.4 ms |
+| and what the host does not interrupt in one fused function | 0.89 ms | 1120 | 5 | 0 | 3.4 ms |
 | CPU, `Float32`, 6 threads | 0.04 ms | 27000 | | | 2.6 to 4.2 ms |
 
 Of the 0.89 ms, 0.77 ms are the launches and 0.12 ms the host. The network

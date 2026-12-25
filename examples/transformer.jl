@@ -330,20 +330,39 @@ function forward!(net::Network, bucket, mask, n, first)
     return IRON.shared(() -> blocks!(net, bucket, mask, n, first), net.design)
 end
 
-# Under `@fuse` the products of the functions it calls are collected as well:
-# those after the attention of a block run in one launch with the first ones of
-# the next block, up to where the host reads the keys and the values.
-@fuse function blocks!(net::Network, bucket, mask, n, first)
+# A call of a function under `@fuse` is one launch. The host reads the keys and
+# the values of a block between its projections and its attention, so a launch
+# is the attention of a block with what follows up to the next read: the
+# projections of the next block, or the logits.
+function blocks!(net::Network, bucket, mask, n, first)
+    blocks, weights = bucket.blocks, net.weights.blocks
     x = bucket.x
-    for (a, cache, w) in zip(bucket.blocks, net.caches, net.weights.blocks)
-        project!(a, x, w, net.unit, net.round)
-        # The host reads the keys and the values, which ends a launch. A dry
-        # run has nothing to read.
+    project!(blocks[1], x, weights[1], net.unit, net.round)
+    for (i, (a, cache, w)) in enumerate(zip(blocks, net.caches, weights))
+        # A dry run has nothing to read.
         IRON.dry_run() || remember!(cache, a, 1:n, first:(first + n - 1), w)
-        (w.plain ? attend! : attend_stored!)(a, x, cache, mask, w, net.unit, net.round)
+        attention! = w.plain ? attend! : attend_stored!
+        if i < length(blocks)
+            attend_project!(attention!, a, x, cache, mask, w, blocks[i + 1], weights[i + 1], net.unit, net.round)
+        else
+            return attend_head!(attention!, a, x, cache, mask, w, bucket, net.weights, net.unit, net.round)
+        end
         x = a.out
     end
-    return head!(bucket, x, net.weights, net.unit, net.round)
+    return
+end
+
+# The attention of a block, with `attention!` one of `attend!` and
+# `attend_stored!`, and the projections of the next block.
+@fuse function attend_project!(attention!, a, x, cache, mask, w, next, w_next, unit, T)
+    attention!(a, x, cache, mask, w, unit, T)
+    return project!(next, a.out, w_next, unit, T)
+end
+
+# The attention of the last block, and the logits.
+@fuse function attend_head!(attention!, a, x, cache, mask, w, bucket, weights, unit, T)
+    attention!(a, x, cache, mask, w, unit, T)
+    return head!(bucket, a.out, weights, unit, T)
 end
 
 """

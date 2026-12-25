@@ -206,15 +206,15 @@ function activations!(net::Batch, n)
 end
 
 # The activations of the columns of `a.x`, `n` tokens of each text from the
-# position `first` on, through all blocks and to the logits. Under `@fuse` the
-# products after the attention of a block run in one launch with the first ones
-# of the next block, up to where the host needs the queries.
-@fuse function batch_blocks!(net::Batch, a, n, first)
+# position `first` on, through all blocks and to the logits. The host needs
+# the queries of a block for its attention, so a launch is what follows the
+# attention of a block up to the queries of the next, or to the logits.
+function batch_blocks!(net::Batch, a, n, first)
+    blocks, weights = a.blocks, net.weights.blocks
     x = a.x
-    for (s, w, keys, values) in zip(a.blocks, net.weights.blocks, net.keys, net.values)
-        batch_project!(s, x, w, net.units, net.round)
-        # The host needs the queries: what is collected so far runs here. A
-        # dry run has no queries to read.
+    batch_project!(blocks[1], x, weights[1], net.units, net.round)
+    for (i, (s, w, keys, values)) in enumerate(zip(blocks, weights, net.keys, net.values))
+        # A dry run has no queries to read.
         IRON.dry_run() || on_host(s.qkv; write = false) do qkv
             on_host(s.att; read = false) do att
                 start = time()
@@ -222,10 +222,24 @@ end
                 net.attending += time() - start
             end
         end
-        batch_mix!(s, x, w, net.units, net.round)
+        if i < length(blocks)
+            batch_mix_project!(s, x, w, blocks[i + 1], weights[i + 1], net.units, net.round)
+        else
+            return batch_mix_head!(s, x, w, a, net.weights, net.units, net.round)
+        end
         x = s.out
     end
-    return batch_head!(a, x, net.weights, net.units, net.round)
+    return
+end
+
+@fuse function batch_mix_project!(s, x, w, next, w_next, units, T)
+    batch_mix!(s, x, w, units, T)
+    return batch_project!(next, s.out, w_next, units, T)
+end
+
+@fuse function batch_mix_head!(s, x, w, a, weights, units, T)
+    batch_mix!(s, x, w, units, T)
+    return batch_head!(a, s.out, weights, units, T)
 end
 
 function batch_forward!(net::Batch, tokens::AbstractMatrix{<:Integer}, first)

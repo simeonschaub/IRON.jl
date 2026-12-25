@@ -1094,7 +1094,13 @@ function SharedDesign(f, base::Union{Nothing, SharedDesign} = nothing; compiling
         end
     end
     runs = @lock dry.lock copy(dry.runs)
-    return ON_TILES[] ? shared_tile_design(runs, base; compiling) : shared_design(runs, base; compiling)
+    # The design of tile kernels is made of all that was recorded as one run
+    # of statements, however `f` grouped its products into launches: the
+    # kernels of a launch are chosen for the stages that are in it, and a
+    # run for every fused function that `f` calls would give more kinds of
+    # kernel than the program needs, which may not fit a core together.
+    ON_TILES[] && return shared_tile_design(isempty(runs) ? runs : [reduce(vcat, runs)], base; compiling)
+    return shared_design(runs, base; compiling)
 end
 
 # The products of the recorded `runs` that a draft of a shared design with
