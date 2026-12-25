@@ -68,6 +68,13 @@ of their arrays. Errors appear there too. Products are collected for each
 task: a task that is spawned inside the expression needs an `@fuse` of its
 own.
 
+A function under `@fuse` that calls other functions under `@fuse` collects
+their products as well. Put `@fuse` on a function that only calls others when
+what the calls compute should share launches: a loop over the layers of a
+network that are stored in a vector, with work on the host between two of
+them, is one such function. Without it every function that is called runs its
+own launches when it returns.
+
 ## Storing into existing arrays
 
 `mlp` allocates its results on every call, like the same code on host arrays.

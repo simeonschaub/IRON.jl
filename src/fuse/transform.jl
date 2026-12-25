@@ -90,8 +90,11 @@ mutable struct Recorder
     kept::Any
     # Which part of the function's stages this is: the host reads between parts.
     segment::Int
+    # The kept arrays of the fused functions that were called for the list
+    # that is open (see `run_nested`).
+    const nested::Vector{Any}
 end
-Recorder() = Recorder(0, false, Any[], Symbol[], Vector{Int}(undef, 256), 0, NPUArray[], Float32[], UInt[], Any[], nothing, IdDict{Any, Any}(), nothing, 0)
+Recorder() = Recorder(0, false, Any[], Symbol[], Vector{Int}(undef, 256), 0, NPUArray[], Float32[], UInt[], Any[], nothing, IdDict{Any, Any}(), nothing, 0, Any[])
 
 const RECORDER_KEY = :IRON_fuse_recorder
 # The number of tasks that run a function on this path. While it is 0, the
