@@ -1238,3 +1238,57 @@ end
     end
     @test lists[1][1][1] !== lists[2][1][1]
 end
+
+# A fused function that calls itself by a way that its code does not show.
+const PASS_AGAIN = Ref{Any}(nothing)
+@noinline pass_again(n::Int) = (PASS_AGAIN[](n); nothing)
+@fuse function pass_hidden!(y, W, x, n)
+    t = BFloat16.(W * x)
+    u = t .+ t
+    n > 0 && pass_again(n - 1)
+    y .= u .+ t
+    return nothing
+end
+@fuse pass_two(W, x) = (t = BFloat16.(W * x); BFloat16.(W * t))
+@fuse function pass_grows(c::Vector{Any}, x, n, reads)
+    for _ in 1:n
+        x = pass_two(c[1], x)
+        reads && Array(x)
+    end
+    return x
+end
+# The arrays that the task keeps for the fused function `f` with `args`.
+pass_kept(f, args...) = sum(length, task_local_storage(IRON.RECORDER_KEY).keeps[pass_code(f, args...).program].arrays; init = 0)
+
+@testset "the kept arrays of calls inside a call" begin
+    W, x = pass_array(BFloat16, 16, 16), pass_array(BFloat16, 16, 16)
+    ys = [pass_array(BFloat16, 16, 16) for _ in 1:3]
+    apart(lists) = (dests = [dest for list in lists for (dest, _) in list if !any(y -> y === dest, ys)]; allunique(map(objectid, dests)))
+    # A call of the function inside its own call has arrays of its own: the
+    # stages of both are on one list, and those of the outer call have not run.
+    PASS_AGAIN[] = n -> pass_hidden!(ys[n + 1], W, x, n)
+    _, lists = pass_lists(() -> pass_hidden!(ys[3], W, x, 2))
+    @test length(lists) == 1 && length(only(lists)) == 9 && apart(lists)
+    @test pass_same([dest for (dest, _) in only(lists) if any(y -> y === dest, ys)], ys)
+    # So has a call that comes after the host has read, which launches the
+    # list, while the outer call still runs with its own.
+    PASS_AGAIN[] = n -> (pass_hidden!(ys[n + 1], W, x, 0); Array(ys[n + 1]); pass_hidden!(ys[n + 1], W, x, 0))
+    _, lists = pass_lists(() -> pass_hidden!(ys[3], W, x, 2))
+    @test length(lists) == 2 && sum(length, lists) == 9 && apart(lists)
+    # The calls of one list take arrays of their own, which are free again
+    # when the list has been launched: with a host read after each call,
+    # however many calls there are, the function keeps one array.
+    for n in (1, 20, 200)
+        pass_lists(() -> pass_grows(Any[W], x, n, true))
+        @test pass_kept(pass_two, W, x) == 1
+    end
+    # A function keeps what the largest list of the last call of the
+    # outermost function took, so that the same call again allocates none.
+    pass_lists(() -> pass_grows(Any[W], x, 20, false))
+    @test pass_kept(pass_two, W, x) == 20
+    pass_lists(() -> pass_grows(Any[W], x, 2, false))
+    @test pass_kept(pass_two, W, x) == 2
+    _, lists = pass_lists(() -> pass_grows(Any[W], x, 3, false))
+    @test length(only(lists)) == 6 && allunique(map(((dest, _),) -> objectid(dest), only(lists)))
+    PASS_AGAIN[] = nothing
+end

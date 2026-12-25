@@ -228,13 +228,58 @@ Base.show(io::IO, ::Site{T, L}) where {T, L} = (print(io, "stage "); show_tree(i
 # --- what the compiled code calls ---------------------------------------------------------------
 
 # The arrays that a function keeps between calls, of one task: for every slot
-# those of the times the code came by it in one call, and how often it has in
-# this one.
-struct Kept
-    arrays::Vector{Vector{NPUArray}}
-    counts::Vector{Int}
+# those of the times the code came by it, and how often it has for the list
+# that is open. `active` calls of the function are running, and `peak[slot]`
+# is the most that one list has taken since the outermost fused function of
+# the task was called.
+mutable struct Kept
+    const arrays::Vector{Vector{NPUArray}}
+    const counts::Vector{Int}
+    const peak::Vector{Int}
+    active::Int
 end
-Kept(slots::Int) = Kept([NPUArray[] for _ in 1:slots], zeros(Int, slots))
+Kept(slots::Int) = Kept([NPUArray[] for _ in 1:slots], zeros(Int, slots), zeros(Int, slots), 0)
+
+# A call of the function of `k` begins: what it takes of the kept arrays
+# comes after what the calls before it took for the list that is open, whose
+# stages have not run. That is so of a call of the function inside its own
+# call too.
+function entered!(r::Recorder, k::Kept)
+    if !any(other -> other === k, r.nested)
+        fill!(k.counts, 0)
+        fill!(k.peak, 0)
+        push!(r.nested, k)
+    end
+    k.active += 1
+    return nothing
+end
+
+# The list of `r` has been launched: the kept arrays of the functions that
+# were called for it are free again, but for those of a call that is still
+# running, which has them in its variables.
+function release_kept!(r::Recorder)
+    for k in r.nested
+        k = k::Kept
+        map!(max, k.peak, k.peak, k.counts)
+        k.active == 0 && fill!(k.counts, 0)
+    end
+    return nothing
+end
+
+# The outermost fused function of the task has ended: a function keeps what
+# the largest list took of its arrays, so that the next call allocates none,
+# and the others are released.
+function finish_kept!(r::Recorder)
+    release_kept!(r)
+    for k in r.nested
+        k = k::Kept
+        for (slot, list) in enumerate(k.arrays)
+            length(list) > k.peak[slot] && resize!(list, k.peak[slot])
+        end
+    end
+    empty!(r.nested)
+    return nothing
+end
 
 function kept!(k::Kept, slot::Int, ::Type{T}, dims::Dims{N}) where {T, N}
     n = (k.counts[slot] += 1)
@@ -1599,9 +1644,11 @@ function run_code(code::FusedCode, f::F, args::Tuple) where {F}
     r.depth == 0 || return run_nested(code, f, args, r)
     flush!()
     kept = get!(() -> Kept(code.slots), r.keeps, code.program)::Kept
-    fill!(kept.counts, 0)
     r.kept = kept
+    # The call is one of those of the list: a call of the same function
+    # inside it, which the code may not show, takes other arrays.
     empty!(r.nested)
+    entered!(r, kept)
     r.program, r.segment, r.depth = code.program, 0, 1
     Threads.atomic_add!(RECORDING, 1)
     try
@@ -1612,8 +1659,10 @@ function run_code(code::FusedCode, f::F, args::Tuple) where {F}
         abandon_recorded!(r)
         rethrow()
     finally
+        kept.active -= 1
         r.depth = 0
         reset!(r)
+        finish_kept!(r)
         Threads.atomic_sub!(RECORDING, 1)
     end
 end
@@ -1625,16 +1674,14 @@ end
 # others, as the stages of the first have not run.
 function run_nested(code::FusedCode, f::F, args::Tuple, r::Recorder) where {F}
     kept = get!(() -> Kept(code.slots), r.keeps, code.program)::Kept
-    if !any(k -> k === kept, r.nested)
-        fill!(kept.counts, 0)
-        push!(r.nested, kept)
-    end
+    entered!(r, kept)
     outer = r.kept
     r.kept = kept
     r.depth += 1
     try
         return call_compiled(code.call, f, r, map(entry_argument, args))
     finally
+        kept.active -= 1
         r.kept = outer
         r.depth -= 1
     end
@@ -1675,6 +1722,7 @@ function run_scope(code::FusedCode, f::F, args::Tuple) where {F}
     finally
         r.depth = 0
         reset!(r)
+        finish_kept!(r)
         Threads.atomic_sub!(RECORDING, 1)
     end
 end
