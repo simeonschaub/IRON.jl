@@ -43,6 +43,11 @@ function precompile_workload()
     foreach(statement -> schedule([statement]), (plain, layer, head))
     schedule([layer, Statement(nothing, array(Float32, 16, 20), MatMul(array(BFloat16, 16, 16), h), Any[])])
     empty!(SCHEDULES)
+    # The check of the lock instructions, but for the run of `llc`.
+    close_locks("core:\n\tnop\t\n\tjnz\tr2, #core\n\trel\t#50, r1\n\tnop\t\n\tacq\t#51, r0\n")
+    precompile(close_locks_message, (String, String))
+    precompile(Core.kwcall, (@NamedTuple{flags::Vector{String}}, typeof(close_locks_message), String, String))
+    precompile(checked_compile, (String,))
     # What was recorded is of the session that precompiled.
     forget_fused!()
     return nothing

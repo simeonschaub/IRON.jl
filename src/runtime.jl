@@ -384,7 +384,8 @@ this design.
 With `cache = true` the compiled design is kept in Julia's on-disk object cache
 (see `CompilerCaching.ObjCache`), keyed on the MLIR, `flags` and the toolchain
 artifacts, and a later `compile` of the same design in any session returns it
-without running `aiecc`. A toolchain that is not a package-manager artifact has no
+without running `aiecc`, and without the check of the cores' lock instructions
+that every build has (see `checked_compile`). A toolchain that is not a package-manager artifact has no
 content hash to key on, so a design compiled with one is never stored.
 
 A design with a core whose code does not fit its program memory throws a
@@ -413,7 +414,7 @@ function compile(
     xclbin_file = joinpath(workdir, "design.xclbin")
     build = function ()
         saved = checkpoint ? joinpath(workdir, "checkpoint") : nothing
-        xclbin, insts = aiecc_compile(
+        xclbin, insts = checked_compile(
             mlir_file; workdir, xclbin = xclbin_file, peano, flags, verbose, checkpoint = saved,
         )
         checkpoint || return pack_design(read(xclbin), read(insts))

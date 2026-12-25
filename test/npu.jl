@@ -1262,6 +1262,29 @@ if npu_present()
                 IRON.empty_plans!()
                 return old, new, [l.tiles === nothing ? nothing : [s.kernel.f for s in l.tiles.stages] for l in launches]
             end
+            # A core for which Peano puts two lock instructions too close (see
+            # `close_locks`): the network's design is built with the flag that
+            # keeps them apart, or its results are wrong.
+            @testset "lock instructions that are too close" begin
+                floor(x) = IRON.above_softmax_floor(x)
+                @fuse function scaled(x, W1, b1, W2, b2, W3, b3, s1, s2, s3, s4)
+                    h1 = BFloat16.(relu.(W1 * x .+ b1))
+                    h2 = BFloat16.(relu.(W2 * h1 .+ b2))
+                    return exp.(floor.((W3 * h2 .+ b3) .* s1 .- maximum((W3 * h2 .+ b3) .* s2; dims = 1))) .*
+                        inv.(sum(exp.(floor.((W3 * h2 .+ b3) .* s3 .- maximum((W3 * h2 .+ b3) .* s4; dims = 1))); dims = 1))
+                end
+                arrays = (noise(128, 128), noise(64, 128), noise(64, 1), noise(64, 64), noise(64, 1), noise(10, 64), noise(10, 1))
+                given = map(NPUArray, arrays)
+                factors = (0.5f0, 0.5000001f0, 0.5000002f0, 0.5000003f0)
+                x, W1, b1, W2, b2, W3, b3 = map(exact, arrays)
+                h = exact(BFloat16.(relu.(W1 * x .+ b1)))
+                h = exact(BFloat16.(relu.(W2 * h .+ b2)))
+                expected = softmax((W3 * h .+ b3) .* 0.5f0; dims = 1)
+                for _ in 1:4
+                    @test isapprox(quiet(() -> on_tile_kernels(() -> Array(scaled(given..., factors...)))), expected; rtol = 2.0e-2)
+                end
+                IRON.empty_plans!()
+            end
             # Networks whose layers have no parts of weights in common of their
             # own: each is one launch of common tiles.
             @testset "layers of common tiles" begin

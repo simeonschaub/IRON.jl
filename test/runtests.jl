@@ -1557,6 +1557,17 @@ end
             cores = filter(f -> startswith(f, "peano-opted_") && endswith(f, ".ll"), readdir(dir))
             @test !isempty(cores)
             @test !any(f -> occursin(r"call .*@(llvm\.)?mem(cpy|set|move)", read(joinpath(dir, f), String)), cores)
+            # The check of the lock instructions reads the code that is in the
+            # design: `llc` as it runs it makes the object file of `aiecc`.
+            peano = IRON.AIE_LLVM_Toolchain_jll.artifact_dir
+            for core in cores
+                name = first(splitext(chopprefix(core, "peano-opted_")))
+                object = joinpath(dir, "again.o")
+                run(IRON.llc_command(peano, joinpath(dir, core), object; kind = "obj"))
+                @test read(object) == read(joinpath(dir, name, "$name.o"))
+                @test occursin(r"\bacq\b", read(joinpath(dir, "peano-opted_$name.s"), String))
+            end
+            @test IRON.close_locks_message(dir, peano) === nothing
         end
         scalar = lower(unsigned_scalars!, Tuple{Tile{UInt32, Tuple{4}}, Tile{Float32, Tuple{4}}})
         @test occursin("arith.cmpi ult", scalar)

@@ -1,0 +1,164 @@
+# A check of the finished code of a design's cores for a fault of Peano.
+#
+# Two lock instructions of a core, `acq` or `rel`, of one lock or of two, have to
+# start at least `LOCK_CYCLES` cycles apart; an acquire that comes sooner can pass
+# without its object, and the core then computes with old data or waits for ever.
+# Peano's scheduler knows the distance, but not across every border of blocks: a
+# block is laid out before a loop's header that it goes back to, and what follows
+# a header shorter than the pipeline is taken to be free (`initializeBotScoreBoard`
+# in `AIEMachineScheduler.cpp`). A release in the last delay slots of the branch
+# back can then be too close to the acquire that follows the header.
+#
+# So a design is checked once it is built, and built again with `LOCK_FLAGS` if it
+# has such a pair. All of this file can go once the toolchain has a Peano that
+# keeps the distance there too.
+const LOCK_CYCLES = 4
+
+# How many cycles after a branch still run before what it goes to.
+const BRANCH_DELAY = 5
+
+# What keeps the distance: the last delay slots of a branch stay empty, so what
+# follows it is `LOCK_CYCLES` from the last instruction before it that can be a
+# lock's. It is not the flag of every build, as every loop has a branch.
+const LOCK_FLAGS = ["--Xllc=--aie-reserved-delay-slots=$(LOCK_CYCLES - 1)"]
+
+# How `aiecc` runs Peano's `llc` on the optimized code of a core, other than for
+# the kind of file it writes and what its own flags ask for (see `llc_flags`).
+const LLC_FLAGS = [
+    "--march=aie2p", "--function-sections", "-stack-size-section", "-aie-stack-addrspace=5",
+    "--aie2pprelegalizercombiner-disable-rule=combine_concat_unmerge_phis",
+]
+
+# The names of the files `aiecc` keeps in its directory: the code of a core, the
+# code shared by the cores that differ in names alone, and the latter optimized.
+const CORE_CODE = "peano-compat_"
+const OPTIMIZED_CODE = "peano-opted_"
+
+"""
+    close_locks(assembly) -> Vector{@NamedTuple{cycles, first, second, line}}
+
+The pairs of lock instructions in the `assembly` of a core, as `llc` prints it,
+of which the second can start fewer than `LOCK_CYCLES` cycles after the first, on
+any path: through the delay slots of a branch, to where it goes and past it, and
+from the end of a hardware loop to its start. `line` is that of the first.
+"""
+function close_locks(assembly::AbstractString)
+    bundles, lines, labels = String[], Int[], Dict{String, Int}()
+    for (number, line) in enumerate(eachline(IOBuffer(assembly)))
+        line = strip(first(split(line, "//"; limit = 2)))
+        label = match(r"^([.\w$]+):$", line)
+        if label !== nothing
+            labels[label[1]] = length(bundles) + 1
+        elseif !isempty(line) && !startswith(line, '.')
+            push!(bundles, line)
+            push!(lines, number)
+        end
+    end
+    n = length(bundles)
+    next = [i < n ? [i + 1] : Int[] for i in 1:n]
+    starts, ends = Int[], Int[]
+    for (i, bundle) in enumerate(bundles), part in eachsplit(bundle, ';')
+        loop = match(r"\b(ls|le)\s*,\s*#([.\w$]+)", part)
+        if loop !== nothing && haskey(labels, loop[2])
+            push!(loop[1] == "ls" ? starts : ends, labels[loop[2]])
+        end
+        branch = match(r"^\s*(jz|jnzd|jnz|jl|j|ret)\b(.*)", part)
+        (branch === nothing || i + BRANCH_DELAY > n) && continue
+        target = match(r"#([.\w$]+)", branch[2])
+        to = target === nothing ? nothing : get(labels, target[1], nothing)
+        # A call takes longer than the distance, and so does what is after a return.
+        after = branch[1] in ("j", "jl", "ret") ? Int[] : next[i + BRANCH_DELAY]
+        next[i + BRANCH_DELAY] = to === nothing || to > n ? after : [after; to]
+    end
+    # The label of a hardware loop's end is at its last bundle.
+    for (from, to) in zip(starts, ends)
+        max(from, to) <= n && push!(next[to], from)
+    end
+    locks = [[replace(m.match, r"\s+" => " ") for m in eachmatch(r"\b(?:acq|rel)(?:\.cond)?\s+#?\w+", b)] for b in bundles]
+    pairs = @NamedTuple{cycles::Int, first::String, second::String, line::Int}[]
+    for i in 1:n
+        isempty(locks[i]) && continue
+        reached = [i]
+        for cycles in 1:(LOCK_CYCLES - 1)
+            reached = unique(reduce(vcat, next[reached]; init = Int[]))
+            for j in reached, second in locks[j]
+                push!(pairs, (; cycles, first = last(locks[i]), second, line = lines[i]))
+            end
+        end
+    end
+    return pairs
+end
+
+# `ir` without what `aiecc` changes in the code of a core to share it with others.
+shared_code(ir) =
+    replace(ir, r"^; ModuleID.*"m => "", r"@[\w.$]+" => "@", r", align \d+" => "", r"!\d+" => "!")
+
+# What `llc` is told by the `flags` of `aiecc`.
+function llc_flags(flags)
+    level = findlast(startswith("-O"), flags)
+    passed = [chopprefix(f, r"^--?Xllc=") for f in flags if occursin(r"^--?Xllc=", f)]
+    return [level === nothing ? "-O2" : flags[level]; LLC_FLAGS; passed]
+end
+
+"""
+    close_locks_message(workdir, peano; flags = String[]) -> Union{Nothing, String}
+
+What is wrong with the lock instructions of the cores that `aiecc` built in
+`workdir` with the Peano in `peano` (see [`close_locks`](@ref)): the core and the
+place in its assembly, which is written into `workdir`. `nothing` if every pair
+keeps its distance. `aiecc` leaves no assembly, so `llc` is run once more on the
+optimized code of each different core; `flags` are those `aiecc` had.
+"""
+function close_locks_message(workdir, peano; flags = String[])
+    files = filter(f -> startswith(f, OPTIMIZED_CODE) && endswith(f, ".ll"), readdir(workdir))
+    isempty(files) && error("IRON: aiecc left no optimized code of the cores in $workdir")
+    found = asyncmap(files; ntasks = 4) do file
+        code = joinpath(workdir, file)
+        assembly = string(first(splitext(code)), ".s")
+        run_tool(llc_command(peano, code, assembly; kind = "asm", flags), string(assembly, ".log"))
+        return assembly, close_locks(read(assembly, String))
+    end
+    at = findfirst(!isempty ∘ last, found)
+    at === nothing && return nothing
+    assembly, pairs = found[at]
+    close = first(pairs)
+    shared = joinpath(workdir, chopprefix(files[at], OPTIMIZED_CODE))
+    cores = filter(f -> startswith(f, CORE_CODE) && endswith(f, ".ll"), readdir(workdir))
+    isfile(shared) || empty!(cores)
+    filter!(f -> shared_code(read(joinpath(workdir, f), String)) == shared_code(read(shared, String)), cores)
+    names = [chopsuffix(chopprefix(core, CORE_CODE), ".ll") for core in cores]
+    return "`$(close.second)` can start $(close.cycles) cycles after `$(close.first)` in core \
+        $(isempty(names) ? basename(shared) : join(names, ", ")), line $(close.line) of $assembly"
+end
+
+# The command that makes `output`, assembly (`"asm"`) or an object file (`"obj"`),
+# of the optimized code of a core in `input`, as `aiecc` with `flags` does.
+function llc_command(peano, input, output; kind, flags = String[])
+    # `aiecc()` carries the libraries that Peano's tools need as well.
+    return Cmd(`$(joinpath(peano, "bin", "llc")) $(llc_flags(flags)) --filetype=$kind $input -o $output`; env = aiecc().env)
+end
+
+"""
+    checked_compile(mlir_file; workdir, peano, flags, kwargs...) -> (xclbin, insts)
+
+[`aiecc_compile`](@ref), with a check that the lock instructions of every core
+keep their distance. A design in which they do not is built again with
+`LOCK_FLAGS`, which costs it a few cycles at each branch and some code; it is an
+error if they still do not.
+"""
+function checked_compile(mlir_file; workdir, peano, flags, kwargs...)
+    built = aiecc_compile(mlir_file; workdir, peano, flags, kwargs...)
+    close_locks_message(workdir, peano; flags) === nothing && return built
+    @debug "IRON: lock instructions of a core are too close; building the design again"
+    # Only the code of this build may be there to be checked.
+    foreach(f -> startswith(f, OPTIMIZED_CODE) && rm(joinpath(workdir, f)), readdir(workdir))
+    flags = [flags; LOCK_FLAGS]
+    built = aiecc_compile(mlir_file; workdir, peano, flags, kwargs...)
+    message = close_locks_message(workdir, peano; flags)
+    message === nothing || error(
+        "IRON: Peano placed two lock instructions fewer than $LOCK_CYCLES cycles apart, with which \
+        the core can compute wrong values or hang: $message. This is a fault of the \
+        compiler; a change of the kernel's code around its loops can avoid it."
+    )
+    return built
+end

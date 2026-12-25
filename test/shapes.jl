@@ -101,6 +101,44 @@ function add_one_words_program(n; drain = true)
     return Program(npu2, rt, [Tile{Int32, Tuple{n}}, Tile{Int32, Tuple{n}}])
 end
 
+@testset "the distance of lock instructions" begin
+    close(assembly) = [(p.cycles, p.first, p.second) for p in IRON.close_locks(assembly)]
+    nops(n) = "\tnop\t\n"^n
+    # In a row, in one block, and with other parts in the bundles.
+    @test close("\trel\t#50, r1\n$(nops(2))\tmova\tr0, #1;\t\tacq\t#51, r0\n") == [(3, "rel #50", "acq #51")]
+    @test isempty(close("\trel\t#50, r1\n$(nops(3))\tacq\t#51, r0\n"))
+    # From the delay slots of a branch back to the loop's header, which is one
+    # bundle long here, and not past a branch that is always taken.
+    loop(slots) = """
+    core:
+    // %bb.0:
+    \tnop\t
+    .LBB0_1:                                // =>This Loop Header: Depth=1
+    \tnop\t
+    .LBB0_2:
+    \tacq\t#51, r9
+    $(nops(8))\tj\t#.LBB0_1
+    $(slots)\tacq\t#48, r9
+    """
+    @test close(loop("$(nops(2))\trel\t#50, r1\n$(nops(2))")) == [] # four cycles
+    @test close(loop("$(nops(3))\trel\t#50, r1\n$(nops(1))")) == [(3, "rel #50", "acq #51")]
+    @test close(replace(loop("$(nops(3))\trel\t#50, r1\n$(nops(1))"), "\tj\t#" => "\tjnz\tr2, #")) ==
+        [(2, "rel #50", "acq #48"), (3, "rel #50", "acq #51")]
+    # From the last bundle of a hardware loop, which has the label of its end, to
+    # the first.
+    hardware = """
+    \tmovxm\tls, #.LBB0_1
+    \tmovxm\tle, #.L_LEnd0
+    .LBB0_1:
+    \tnop\t
+    \tacq\t#51, r9
+    $(nops(6))\trel\t#50, r1
+    .L_LEnd0:
+    \tnop\t
+    $(nops(5))"""
+    @test close(hardware) == [(3, "rel #50", "acq #51")]
+end
+
 @testset "runtime sequences for another program's design" begin
     @testset "splicing a sequence into a placed design" begin
         design = """
