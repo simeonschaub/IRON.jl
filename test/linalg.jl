@@ -850,6 +850,30 @@ end
     @test top("@fuse sum(@inbounds relu.(a * b))") ≈ sum(relu.(a * b))
     # A definition that a macro call gives is a definition.
     @test top("@fuse @inline macro_made(a, b) = relu.(a * b); macro_made(a, b)") == relu.(a * b)
+    # A named tuple names fields and assigns nothing, also where a macro
+    # makes one, as `@timed` does. A variable of the code around the
+    # expression with the name of a field stays that variable.
+    @test top("@fuse begin\n named = (value = 1, time = 2)\n h = relu.(a * b)\n end; (named, h)") == ((value = 1, time = 2), relu.(a * b))
+    @test top("value = 3f0; @fuse ((value = 1, product = (a * b) .* value)).product") == (a * b) .* 3.0f0
+    @test top("(@fuse @timed relu.(a * b)).value") == relu.(a * b)
+    # `ccall` is no variable of the expression.
+    @test top("@fuse begin\n h = relu.(a * b)\n threads = ccall(:jl_cpu_threads, Cint, ())\n end; (h, threads > 0)") == (relu.(a * b), true)
+    # An expression that the macro of another module puts under `@fuse` has
+    # the names of the code that calls that macro.
+    wrapping = Module()
+    Core.eval(wrapping, :(using IRON))
+    Core.eval(
+        wrapping, :(
+            macro fused(ex)
+                return quote
+                    @fuse $(esc(ex))
+                end
+            end
+        )
+    )
+    Core.eval(m, :(wrapping = $wrapping))
+    @test top("wrapping.@fused relu.(a * b)") == relu.(a * b)
+    @test top("c .= 0; wrapping.@fused c .= relu.(a * b); c") == relu.(a * b)
     # Keyword arguments, comparisons and definitions are not assignments.
     @test expand(:(@fuse sum(a * b .+ e; dims = 1))) isa Expr
     @test expand(:(@fuse (a * b .+ e) == c)) isa Expr
