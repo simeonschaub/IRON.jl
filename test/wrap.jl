@@ -9,10 +9,13 @@ function add_one_250_words(a, b)
     return nothing
 end
 
-# A launch whose wait fails.
+# A launch whose wait fails, and one that the driver gave up on.
 struct LostRun end
 IRON.XRT.start(::LostRun) = nothing
 IRON.XRT.wait(::LostRun) = error("device lost")
+struct AbortedRun end
+IRON.XRT.start(::AbortedRun) = nothing
+IRON.XRT.wait(::AbortedRun) = IRON.XRT.XRTWrap.ErtCmdState.ABORT
 
 @testset "arrays of the host's memory" begin
     @testset "aligned arrays" begin
@@ -75,17 +78,23 @@ IRON.XRT.wait(::LostRun) = error("device lost")
 
     @testset "a launch that is not known to have ended" begin
         # The NPU may still use the memory of a wrapped array, so it is kept.
-        @noinline function launch()
+        @noinline function launch(wait)
             A = IRON.aligned_array(Int32, 256)
             a, b = wrap(A), NPUArray{Int32, 1}(nothing, zeros(Int32, 256))
-            @test_throws "device lost" IRON._wait_for(LostRun(), (a, b))
+            foreach(_ -> wait((a, b)), 1:2)
             return WeakRef(A.ref.mem), WeakRef(b)
         end
-        wrapped, other = launch()
-        GC.gc()
-        GC.gc()
-        @test wrapped.value !== nothing && other.value === nothing
-        empty!(IRON.UNFINISHED)
+        for wait in (
+                arrays -> @test_throws("device lost", IRON._wait_for(LostRun(), arrays)),
+                arrays -> IRON._wait_for(AbortedRun(), arrays),
+            )
+            wrapped, other = launch(wait)
+            GC.gc()
+            GC.gc()
+            @test wrapped.value !== nothing && other.value === nothing
+            @test length(IRON.UNFINISHED) == 1
+            empty!(IRON.UNFINISHED)
+        end
     end
 
     @testset "a wrapped array that is resized" begin

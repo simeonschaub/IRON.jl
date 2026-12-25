@@ -76,15 +76,21 @@ end
 # an `Array`, so they are kept for as long as the process runs.
 const UNFINISHED = NPUArray[]
 
-# Start `run`, a launch on `arrays`, and wait until it ends.
+# Start `run`, a launch on `arrays`, and wait until it ends. The caller holds
+# `DEVICE_LOCK`, so one task at a time adds to `UNFINISHED`.
 function _wait_for(run, arrays)
-    return GC.@preserve arrays try
-        XRT.start(run)
-        XRT.wait(run)
-    catch
-        append!(UNFINISHED, filter(a -> a.shared.wrapped, collect(NPUArray, arrays)))
-        rethrow()
+    state = nothing
+    try
+        GC.@preserve arrays begin
+            XRT.start(run)
+            state = XRT.wait(run)
+        end
+    finally
+        state == XRT.XRTWrap.ErtCmdState.COMPLETED || foreach(arrays) do a
+            a.shared.wrapped && !any(b -> b === a, UNFINISHED) && push!(UNFINISHED, a)
+        end
     end
+    return state
 end
 
 # --- process-wide device -----------------------------------------------------
