@@ -995,7 +995,7 @@ stores into an array which its expression then reads does so by way of
 another array (see `joined_store!`).
 The two run equally often, and nothing between them writes an array that
 exists, which may be one that the expression reads: no stage stores into one,
-and no host code is called that has effects (see `has_effects`).
+and no host code is called that has effects (see `has_effects`) and returns.
 """
 function join_stages!(ir::RegionIR.IR)
     stages = stage_ops(ir)
@@ -1007,7 +1007,7 @@ function join_stages!(ir::RegionIR.IR)
         if is_stage(ir, op)
             position[op] = count
             RegionIR.attributes(ir, op).into && push!(stores, count)
-        elseif is_host_call(ir, op) && has_effects(ir, op)
+        elseif is_host_call(ir, op) && has_effects(ir, op) && !never_returns(ir, op)
             push!(stores, count)
         end
     end
@@ -1049,6 +1049,11 @@ function join_stages!(ir::RegionIR.IR)
     end
     return ir
 end
+
+# Whether the call `op` always throws, as its type says. No stage after it
+# runs then, so a stage may be joined across it: its array is one that only
+# the later stage uses.
+never_returns(ir::RegionIR.IR, op::RegionIR.Op) = !isempty(RegionIR.results(ir, op)) && all(r -> RegionIR.type(ir, r) === Union{}, RegionIR.results(ir, op))
 
 # Whether a broadcast `+` in `tree` has the leaf `o` as two of its terms.
 function adds_twice(tree, o)
