@@ -516,13 +516,18 @@ end
 # Whether the stages `members` of `ir` can run as one launch: all are products
 # or all convolutions, and their kind has a layout for them together, which it
 # has not if one would read stale contents (see `reads_stale`). `buffers` has
-# the buffer of every array of the run.
-function shares_launch(ir::RegionIR.IR, members::Vector{RegionIR.Op}, buffers::Union{Nothing, Vector{Int}} = nothing)
+# the buffer of every array of the run, and `found` keeps what is found out on the
+# way, which is most of the work: whether tile kernels run a stage, and the
+# launch of some.
+function shares_launch(
+        ir::RegionIR.IR, members::Vector{RegionIR.Op}, buffers::Union{Nothing, Vector{Int}} = nothing,
+        found::Dict{Vector{RegionIR.Op}, Any} = Dict{Vector{RegionIR.Op}, Any}(),
+    )
     infos = first(localize([stage_info(ir, s) for s in members], buffers))
     # Stages that tile kernels run share a launch with each other only.
-    fused = [fused_stages(ir, s) for s in members]
-    all(!isnothing, fused) && return fused_launch(ir, members, infos) !== nothing
-    any(!isnothing, fused) && return false
+    fused = [get!(() -> fused_stages(ir, s) !== nothing, found, [s]) for s in members]
+    all(fused) && return get!(() -> fused_launch(ir, members, infos), found, copy(members)) !== nothing
+    any(fused) && return false
     kind = first(infos).producer
     all(s -> s.producer === kind, infos) || return false
     return fits_launch(Val(kind), infos)
@@ -670,10 +675,11 @@ function lowered_run(statements::Vector{Statement})
     ir, = record_run(statements)
     fuse!(ir)
     buffers = last(run_slots(statements))
-    launches = partition!((ir, members) -> shares_launch(ir, members, buffers), ir)
+    found = Dict{Vector{RegionIR.Op}, Any}()
+    launches = partition!((ir, members) -> shares_launch(ir, members, buffers, found), ir)
     members = [stages(ir, RegionIR.region(ir, launch, :body)) for launch in launches]
     localized = [localize([stage_info(ir, s) for s in group], buffers) for group in members]
-    tiles = Any[lower_launch!(ir, group, parts...) for (group, parts) in zip(members, localized)]
+    tiles = Any[lower_launch!(ir, group, parts...; found) for (group, parts) in zip(members, localized)]
     RegionIR.verify(ir)
     return (; ir, launches, localized, tiles)
 end
@@ -738,8 +744,9 @@ end
 # Make calls of tile kernels of the stages `group` of a launch of `ir` if tile
 # kernels run it, and return them as the stages of the launch, whose arrays
 # are `arrays` of the run; `nothing` if the launch is not one of tile kernels.
-function lower_launch!(ir::RegionIR.IR, group::Vector{RegionIR.Op}, infos::Vector{StageInfo}, arrays::Vector{Int}, numbers::Vector{Int})
-    fused = fused_launch(ir, group, infos)
+function lower_launch!(ir::RegionIR.IR, group::Vector{RegionIR.Op}, infos::Vector{StageInfo}, arrays::Vector{Int}, numbers::Vector{Int}; found)
+    # The launch that `shares_launch` found for more than one stage.
+    fused = length(group) > 1 && haskey(found, group) ? found[group] : fused_launch(ir, group, infos)
     fused === nothing && return nothing
     lowered = RegionIR.Op[op for (s, calls) in zip(group, fused) for op in lower_stage!(ir, s, calls)]
     return read_launch(ir, lowered, arrays, numbers)

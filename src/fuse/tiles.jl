@@ -298,7 +298,7 @@ the columns of `x`: a grid point is `tn` columns, for which a core holds the
 tile of `x` and the arguments, and is sent the weights `tm` rows at a time.
 `tiles` is `(tm, tn, K, M)`, with `M` the rows of the result in whole tiles,
 and `O` the element type of `y`. The weights and `x` may be in low precision:
-`x` is decoded once, and the weights as they are multiplied (see
+`x` is decoded once, and so is a tile of the weights, before it is multiplied (see
 [`nt.QuantizedTile`](@ref)). Only the tiles of the arguments depend on
 `M`: without arguments that are arrays it is 0, and the kernel is one for
 results of any number of rows.
@@ -313,7 +313,7 @@ function fused_columns!(y, W, x, tiles, ::Type{O}, arguments::Vararg{Any, Q}) wh
     xs = decoded(nt.load(x, (1, j), (K, tn); edge = (:pad, :overlap)))
     held = held_rows(W, arguments, Val(M))
     for i in 1:nt.num_tiles(W, 1, (tm, K))
-        acc = muladd(nt.load(W, (i, 1), (tm, K); edge = (rows, :pad)), xs, zeros(sums_type(W), tm, tn))
+        acc = muladd(decoded(nt.load(W, (i, 1), (tm, K); edge = (rows, :pad))), xs, zeros(sums_type(W), tm, tn))
         nt.store(y, (i, j), staged_rows(W, acc, O, i, held); edge = (rows, :overlap))
     end
     return nothing
@@ -367,7 +367,7 @@ end
         for p in 1:parts
             xs = part_rows(decoded(nt.load(columns, (p, j))), x, Val(inner), p, parts)
             for i in 1:nt.num_tiles(y, 1, (tm, tn))
-                sums = add_rows(sums, i, nt.load(weights, (i, p)), xs)
+                sums = add_rows(sums, i, decoded(nt.load(weights, (i, p))), xs)
             end
         end
     else
@@ -380,7 +380,7 @@ end
         end
         xs = nt.load(columns, (parts, j))
         for i in 1:nt.num_tiles(y, 1, (tm, tn))
-            sums = add_rows(sums, i, nt.load(weights, (i, parts)), xs)
+            sums = add_rows(sums, i, decoded(nt.load(weights, (i, parts))), xs)
         end
     end
     return add_terms(sums, y, j, shape, rows, Base.tail(forms), Base.tail(Base.tail(rest)), many)
@@ -452,7 +452,7 @@ function fused_bands!(y, W, x, groups::Int, tiles, ::Type{O}, arguments::Vararg{
     tm, tn, K, M = tiles
     j, i = nt.bid(1), nt.bid(2)
     held = map(a -> band_tile(a, i, Val(tm)), arguments)
-    w = nt.load(W, (i, 1), (tm, K); edge = (:overlap, :pad))
+    w = decoded(nt.load(W, (i, 1), (tm, K); edge = (:overlap, :pad)))
     for g in 1:groups
         c = CORE_ROWS * (g - 1) + j
         acc = muladd(w, decoded(nt.load(x, (1, c), (K, tn); edge = (:pad, :overlap))), zeros(sums_type(W), tm, tn))
@@ -548,7 +548,7 @@ end
     sums = zeros(sums_type(W), tm, tn)
     for p in 1:parts
         part = part_rows(decoded(nt.load(xs, (p, c))), x, Val(inner), p, parts)
-        sums = muladd(nt.load(W, (i, p), (tm, Kp); edge = (:overlap, inner)), part, sums)
+        sums = muladd(decoded(nt.load(W, (i, p), (tm, Kp); edge = (:overlap, inner))), part, sums)
     end
     nt.store(ys, (i, c), staged(sums, O, 0, held))
     return nothing
