@@ -98,6 +98,102 @@ julia> only(queued(normalize!, q, W, x)).fused
 Epilogue(/(relu(x), sum(relu(x))))
 ```
 
+## An operation with a tile kernel
+
+With tile kernels and the pass over typed code (`IRON.ON_TILES`,
+`IRON.FUSE_PASS`), a package adds an operation without touching IRON: an
+[`IRON.Operation`](@ref) and a tile kernel. A kernel, its tiles and its grid
+are all that is needed.
+
+```julia
+struct Added{A <: NPUArray, B <: NPUArray} <: IRON.Operation{Float32, 2}
+    a::A
+    b::B
+end
+Base.size(op::Added) = size(op.a)
+
+# kernel!(dest, arrays..., f, tiles): `f` is the function of the expression
+# around the operation, called with a tile of the result and its index.
+function added!(y, a, b, f::F, tiles) where {F}
+    j = nt.bid(1)
+    for i in 1:nt.num_tiles(a, 1, tiles)
+        sums = Float32.(nt.load(a, (i, j), tiles)) .+ Float32.(nt.load(b, (i, j), tiles))
+        nt.store(y, (i, j), f(sums, (i, j)))
+    end
+    return nothing
+end
+IRON.kernel(::Added) = added!
+nt.default_tiles(::typeof(added!), y, a, b, f) = (16, 16)
+nt.default_grid(::typeof(added!), y, a, b, f, tiles) = (cld(size(a, 2), 16),)
+
+@fuse scaled(a, b, bias, s) = BFloat16.(relu.(Added(a, b) .+ bias) .* s)
+```
+
+The fields of the struct are the arrays of the operation in the order the
+kernel takes them. A field may be an integer, which is part of the kernel, or
+a vector of arrays; a `Float32` field is not passed to a kernel yet. The
+expression around the operation is the function `f` of its stage
+([`IRON.StageFunction`](@ref)): it holds the arrays of the size of the result,
+the vectors along its rows, and the numbers, of which those of the types of
+[`IRON.runtime_numbers`](@ref) are passed when the launch runs.
+
+What a stage is made of, and what an operation may say about it:
+
+| Method | Says | Default |
+|---|---|---|
+| [`IRON.operands`](@ref)`(op)` | the arguments of the kernel between the destination and `f` | the fields |
+| [`IRON.applies_function`](@ref)`(op)` | whether the kernel takes `f`; if not, the kernel is `kernel!(dest, arrays..., tiles)` and the expression is a stage over the elements after it, in the same launch | `true` |
+| [`IRON.runtime_numbers`](@ref)`(op)` | the types of the numbers that a launch passes | `Union{BFloat16, Float32}` |
+| [`IRON.takes_expression`](@ref)`(op, x)` | whether the stage computes all of the expression `x`, asked with the sizes of a call | `true` |
+| [`IRON.adds`](@ref)`(A, B)` | whether `a + b` of two operations is one operation | `false`: the second is a stage of its own before, and the expression takes its array |
+| [`IRON.computes`](@ref)`(O, f)` | whether the cores compute a function of whole columns with the operation | `false`: such a function is an error |
+| [`IRON.choices`](@ref)`(op, dest, f, asked)` | the ways to run the stage | one: the kernel with its default tiles and grid |
+
+**Choices.** An operation that can run with other tiles or another kernel
+gives a [`IRON.StageChoice`](@ref) for each, in the order it prefers them; the
+planner takes the first for now. A choice is the calls of tile kernels of the
+stage. A call says its tiles as the last argument, an `nt.Constant`, and its
+grid by keyword; without them `IRON.tile_call` takes those of
+`nt.default_tiles` and `nt.default_grid`:
+
+```julia
+function IRON.choices(op::Added, dest::NPUArray, f::IRON.StageFunction, asked::IRON.Asked)
+    found = IRON.StageChoice[]
+    for rows in (32, 16)
+        (size(op, 1) % rows == 0 && rows * 16 * 4 <= asked.bytes) || continue
+        columns = cld(size(op, 2), 16)
+        call = IRON.tile_call(added!, (dest, op.a, op.b, f, nt.Constant((rows, 16))); grid = (columns,))
+        push!(found, IRON.StageChoice(IRON.TileCall[call]; more = (; rows)))
+    end
+    return found
+end
+```
+
+[`IRON.Asked`](@ref) is what the planner asks of every stage of the launch it
+tries (tiles of at most `asked.bytes`, whether the stage is `alone`); an empty
+vector says that there is no kernel for it, which is an error that names what
+was asked. A choice may also give its own estimate (`seconds`, by default
+[`IRON.stream_time`](@ref) of the arrays of its calls), arrays `between` its
+calls, which every run makes anew, and a step `prepare` on the host before
+every run.
+
+**Arrays of one buffer.** A stage may store into an array that it reads. A
+broadcast without an operation does so in place; for an operation the planner
+gives the kernel another array to store into and adds a stage that copies it,
+since a kernel may read an element after its place was stored. Two arrays of
+one buffer with the same size and element type are one array of a launch
+([`IRON.same_place`](@ref)); with different sizes they are not in one launch
+([`IRON.may_overlap`](@ref)).
+
+A fused function that is called by another one with arguments whose types the
+caller's code gives is part of the caller. For this, `fused` has a method in
+the method table of the pass (`FusedMethodTable`) that calls the body in
+place of compiling it again; with other arguments the call stays one and adds
+to the list that is open (see `run_nested`).
+
+The sections below describe the queue and the designs of products and
+convolutions, which run when the switches are off.
+
 ## A new kind of operation
 
 A new kind is needed when a function has a part that is not elementwise and
