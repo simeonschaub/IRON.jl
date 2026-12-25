@@ -868,7 +868,9 @@ overlaid_activation(x) = overlaid_helper(x) - x
         return Base.invokelatest(IRON.run_key, [statement(f, host_array(Float32, 64, 64), a, b, args)])
     end
     @test scaled(BFloat16(0.5)) == scaled(BFloat16(3)) && scaled(0.5f0) == scaled(3.0f0)
-    @test scaled(0.5) != scaled(3.0)
+    # So is one that differs in a `Float64`, which is taken as a `Float32`; an integer is compiled in.
+    @test scaled(0.5) == scaled(3.0) == scaled(3.0f0)
+    @test scaled(1) != scaled(3)
     # Forgetting the plans forgets what was looked up for them.
     @test !isempty(IRON.FUSED_WORLDS)
     IRON.empty_plans!()
@@ -1925,7 +1927,7 @@ end
     # their functions together: each function is looked at once, and all of
     # them are found.
     W, x = host_array(BFloat16, 64, 128), host_array(BFloat16, 128, 256)
-    scaled(i) = first(fuse(Broadcast.instantiate(Broadcast.broadcasted(*, MatMul(W, x), 1.0 + i))))
+    scaled(i) = first(fuse(Broadcast.instantiate(Broadcast.broadcasted(*, MatMul(W, x), 1 + i))))
     functions = [scaled(i) for i in 1:200]
     @test allunique(f.key for f in functions)
     @lock IRON.FUSED_WORLDS_LOCK empty!(IRON.FUSED_WORLDS)
