@@ -81,6 +81,11 @@ contents then, and reading it is an error rather than an old value. A function
 that only calls others runs what was collected first, so what the calls
 before the error stored is there.
 
+What a function under `@fuse` has collected is known to its task alone. A
+task that the function starts, or gives an array to, gets an error when it
+uses an array that a collected stage is still to store into; call
+`IRON.synchronize()` before the other task uses the array.
+
 ## Storing into existing arrays
 
 `mlp` allocates its results on every call, like the same code on host arrays.

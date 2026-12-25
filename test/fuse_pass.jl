@@ -1292,3 +1292,44 @@ pass_kept(f, args...) = sum(length, task_local_storage(IRON.RECORDER_KEY).keeps[
     @test length(only(lists)) == 6 && allunique(map(((dest, _),) -> objectid(dest), only(lists)))
     PASS_AGAIN[] = nothing
 end
+
+# A fused function that starts a task while a stage it collected waits.
+@fuse pass_once(W, x) = BFloat16.(W * x)
+@fuse function pass_starts_task(c::Vector{Any}, x, how)
+    a = pass_once(c[1], x)
+    how === :synchronized && IRON.synchronize()
+    t = how === :reads ? (@async Array(a)) : (@async pass_once(c[1], a))
+    return a, try
+            fetch(t)
+    catch e
+            e.task.exception
+    end
+end
+
+@testset "a task that uses an array with a collected store" begin
+    W, x = pass_array(BFloat16, 16, 16), pass_array(BFloat16, 16, 16)
+    # The stage that stores `a` is on the list of the task that runs the
+    # function: another task cannot launch it and would read the old
+    # contents, so a launch on it and a read of it there are errors.
+    for how in (:launches, :reads)
+        (a, thrown), lists = pass_lists(() -> pass_starts_task(Any[W], x, how))
+        @test thrown isa ErrorException && occursin("a fused function that another task runs", thrown.msg)
+        # The function's own list is launched as ever.
+        @test any(list -> any(((dest, _),) -> dest === a, list), lists)
+        @test getfield(a, :state).pending === nothing
+    end
+    # After the function has run what it collected, the task may use it.
+    (a, b), lists = pass_lists(() -> pass_starts_task(Any[W], x, :synchronized))
+    @test b isa NPUArray && length(lists) == 2
+    # The task that collected the stage launches it when it uses the array.
+    y = pass_array(BFloat16, 16, 16)
+    _, lists = pass_lists() do
+        IRON.lone_stage(y, W, x) do y, W, x
+            IRON.store_stage!(y, Broadcast.instantiate(Broadcast.broadcasted(BFloat16, IRON.MatMul(W, x))))
+            @test getfield(y, :state).pending !== nothing
+            IRON.check_pending(y)
+            @test getfield(y, :state).pending === nothing
+        end
+    end
+    @test length(lists) == 1
+end
