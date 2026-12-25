@@ -1569,6 +1569,21 @@ end
             end
             @test IRON.close_locks_message(dir, peano) === nothing
         end
+        # Each of several cores is checked by its own code, though `llc` runs for
+        # some of them at the same time.
+        mktempdir() do dir
+            peano = IRON.AIE_LLVM_Toolchain_jll.artifact_dir
+            code(lock, gap) = "target triple = \"aie2p\"\nmodule asm \"rel #$lock, r1\"\n" * "module asm \"nop\"\n"^gap * "module asm \"acq #$lock, r1\"\n"
+            foreach(i -> write(joinpath(dir, "peano-opted_core$i.ll"), code(40 + i, 5)), 1:9)
+            @test IRON.close_locks_message(dir, peano) === nothing
+            for i in (1, 5, 9)
+                write(joinpath(dir, "peano-opted_core$i.ll"), code(40 + i, 1))
+                message = IRON.close_locks_message(dir, peano)
+                @test occursin("`acq #$(40 + i)` can start 2 cycles after `rel #$(40 + i)`", message)
+                @test occursin("peano-opted_core$i.s", message)
+                write(joinpath(dir, "peano-opted_core$i.ll"), code(40 + i, 5))
+            end
+        end
         scalar = lower(unsigned_scalars!, Tuple{Tile{UInt32, Tuple{4}}, Tile{Float32, Tuple{4}}})
         @test occursin("arith.cmpi ult", scalar)
         @test occursin("arith.divui", scalar) && occursin("arith.remui", scalar)

@@ -112,23 +112,26 @@ optimized code of each different core; `flags` are those `aiecc` had.
 function close_locks_message(workdir, peano; flags = String[])
     files = filter(f -> startswith(f, OPTIMIZED_CODE) && endswith(f, ".ll"), readdir(workdir))
     isempty(files) && error("IRON: aiecc left no optimized code of the cores in $workdir")
-    found = asyncmap(files; ntasks = 4) do file
-        code = joinpath(workdir, file)
-        assembly = string(first(splitext(code)), ".s")
-        run_tool(llc_command(peano, code, assembly; kind = "asm", flags), string(assembly, ".log"))
-        return assembly, close_locks(read(assembly, String))
-    end
-    at = findfirst(!isempty ∘ last, found)
+    found = asyncmap(file -> close_locks(core_assembly(joinpath(workdir, file), peano; flags)), files; ntasks = 4)
+    at = findfirst(!isempty, found)
     at === nothing && return nothing
-    assembly, pairs = found[at]
-    close = first(pairs)
+    close = first(found[at])
     shared = joinpath(workdir, chopprefix(files[at], OPTIMIZED_CODE))
     cores = filter(f -> startswith(f, CORE_CODE) && endswith(f, ".ll"), readdir(workdir))
     isfile(shared) || empty!(cores)
     filter!(f -> shared_code(read(joinpath(workdir, f), String)) == shared_code(read(shared, String)), cores)
     names = [chopsuffix(chopprefix(core, CORE_CODE), ".ll") for core in cores]
     return "`$(close.second)` can start $(close.cycles) cycles after `$(close.first)` in core \
-        $(isempty(names) ? basename(shared) : join(names, ", ")), line $(close.line) of $assembly"
+        $(isempty(names) ? basename(shared) : join(names, ", ")), line $(close.line) of $(assembly_file(joinpath(workdir, files[at])))"
+end
+
+# The assembly of the optimized code of a core in the file `code`, which `llc`
+# writes next to it.
+assembly_file(code) = string(first(splitext(code)), ".s")
+function core_assembly(code, peano; flags)
+    file = assembly_file(code)
+    run_tool(llc_command(peano, code, file; kind = "asm", flags), string(file, ".log"))
+    return read(file, String)
 end
 
 # The command that makes `output`, assembly (`"asm"`) or an object file (`"obj"`),
