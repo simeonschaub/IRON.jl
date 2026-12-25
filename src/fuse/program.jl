@@ -789,6 +789,9 @@ arrays that are kept were found, and `lowered` to the stores that a call runs.
 """
 mutable struct FusedCode
     const call::Any
+    # Whether the function has no stage of its own and may hold arrays: it
+    # runs as it is written, with the list of the task open (see `run_scope`).
+    const scope::Bool
     const program::FusedProgram
     const slots::Int
     # The world age that the code was last found to be right in, and what it
@@ -1323,7 +1326,7 @@ function host_code(@nospecialize(f), @nospecialize(argtypes::Type{<:Tuple}), wor
     code = inferred_code(f, given, world, CC.NativeInterpreter(world))
     text = sprint(show, MIME"text/plain"(), ir)
     return FusedCode(
-        nothing, FusedProgram(), 0, world, code === nothing ? Core.CodeInstance[] : Core.CodeInstance[code], Any[], code === nothing,
+        nothing, false, FusedProgram(), 0, world, code === nothing ? Core.CodeInstance[] : Core.CodeInstance[code], Any[], code === nothing,
         String[], text, text, text, text,
     )
 end
@@ -1339,16 +1342,21 @@ function compile_fused(@nospecialize(f), @nospecialize(signature), world::UInt, 
     mark_stages!(ir, problems)
     marked = fused_text(ir)
     # Code of the host only, such as the function called with arrays of the
-    # host: it runs as it is written.
-    if isempty(stage_ops(ir)) && isempty(problems) && !may_hold_arrays(Tuple{signature.parameters[1], signature.parameters[4].parameters...}, 0)
-        return FusedCode(nothing, FusedProgram(), 0, world, followed_code(followed, entry, world)..., String[], before, marked, marked, before)
+    # host: it runs as it is written. So does a function that may hold arrays
+    # and has no stage of its own, as one that only calls fused functions with
+    # values whose types its code does not give: it is a scope, in which the
+    # stages of what it calls are one list.
+    if isempty(stage_ops(ir))
+        scope = may_hold_arrays(Tuple{signature.parameters[1], signature.parameters[4].parameters...}, 0)
+        (scope || isempty(problems)) && return FusedCode(
+            nothing, scope, FusedProgram(), 0, world, followed_code(followed, entry, world)..., String[], before, marked, marked, before,
+        )
     end
     join_stages!(ir)
     keep_arrays!(ir)
     stage_problems!(problems, ir)
     lower_host_calls!(ir, problems)
     program_problems!(problems, ir, RegionIR.ROOT)
-    (isempty(stage_ops(ir)) && isempty(problems)) && push!(problems, "it has no stage: no product, operation or broadcast of `NPUArray`s")
     isempty(problems) || throw(
         ProgramError("the fused function `$(fused_name(f))` cannot be compiled:\n" * join(("  - " * p for p in first_of_lines(problems)), "\n"))
     )
@@ -1357,7 +1365,7 @@ function compile_fused(@nospecialize(f), @nospecialize(signature), world::UInt, 
     lowered = sprint(show, MIME"text/plain"(), ir)
     RegionIR.expand_loops!(ir)
     call = program_closure(CC.IRCode(ir))
-    return FusedCode(call, FusedProgram(), slots, world, followed_code(followed, entry, world)..., stages, before, marked, after, lowered)
+    return FusedCode(call, false, FusedProgram(), slots, world, followed_code(followed, entry, world)..., stages, before, marked, after, lowered)
 end
 
 # What the code of a fused function was made from, for `still_right`: the
@@ -1505,6 +1513,7 @@ Run the fused function `f` as the code that the pass makes of its typed code
 """
 function run_fused(f::F, args::Vararg{Any, N}) where {F, N}
     code = current_code(f, args)
+    code.scope && return run_scope(code, f, args)
     return code.call === nothing ? f(args...) : run_code(code, f, args)
 end
 # The code of `f` for `args` in the current world.
@@ -1517,11 +1526,12 @@ end
 function run_code(code::FusedCode, f::F, args::Tuple) where {F}
     storage = task_local_storage()
     r = get!(Recorder, storage, RECORDER_KEY)::Recorder
-    r.depth == 0 || error("IRON: a fused function was called from another through a call that was not inlined")
+    r.depth == 0 || return run_nested(code, f, args, r)
     flush!()
     kept = get!(() -> Kept(code.slots), r.keeps, code.program)::Kept
     fill!(kept.counts, 0)
     r.kept = kept
+    empty!(r.nested)
     r.program, r.segment, r.depth = code.program, 0, 1
     Threads.atomic_add!(RECORDING, 1)
     try
@@ -1530,6 +1540,67 @@ function run_code(code::FusedCode, f::F, args::Tuple) where {F}
         return result
     catch
         abandon_recorded!(r)
+        rethrow()
+    finally
+        r.depth = 0
+        reset!(r)
+        Threads.atomic_sub!(RECORDING, 1)
+    end
+end
+
+# A fused function that is called while the task has a list open, by a fused
+# function that did not inline it: its stages go to that list, which is
+# launched where the one that opened it ends or the host reads. Its kept
+# arrays are those of this call alone: a second call for the same list takes
+# others, as the stages of the first have not run.
+function run_nested(code::FusedCode, f::F, args::Tuple, r::Recorder) where {F}
+    kept = get!(() -> Kept(code.slots), r.keeps, code.program)::Kept
+    if !any(k -> k === kept, r.nested)
+        fill!(kept.counts, 0)
+        push!(r.nested, kept)
+    end
+    outer = r.kept
+    r.kept = kept
+    r.depth += 1
+    try
+        return call_compiled(code.call, f, r, map(entry_argument, args))
+    finally
+        r.kept = outer
+        r.depth -= 1
+    end
+end
+
+"""
+    run_scope(code, f, args)
+
+Run `f(args...)`, a fused function without a stage of its own, as it is
+written, with the list of the task open: the stages of the fused functions
+that it calls, and of the stores of operations in it, are one list. The list
+is launched where the host reads an array, when `f` returns, and when it
+throws: what was stored before an error is computed.
+"""
+function run_scope(code::FusedCode, f::F, args::Tuple) where {F}
+    storage = task_local_storage()
+    r = get!(Recorder, storage, RECORDER_KEY)::Recorder
+    # In a list that is open already, it is part of that one.
+    r.depth == 0 || return f(args...)
+    flush!()
+    empty!(r.nested)
+    r.program, r.segment, r.depth = code.program, 0, 1
+    Threads.atomic_add!(RECORDING, 1)
+    returned = false
+    try
+        result = f(args...)
+        returned = true
+        flush_recorded!(r)
+        return result
+    catch
+        # The error of `f` is the one that is thrown: a list that cannot be
+        # launched after it leaves its arrays without defined contents.
+        returned || try
+            flush_recorded!(r)
+        catch
+        end
         rethrow()
     finally
         r.depth = 0
@@ -1554,13 +1625,24 @@ body as it is written, compiled by the pass with `IRON.FUSE_PASS`, and
     # the statements of this function as well.
     (pending() !== nothing || DRY_RUN[] !== nothing) && return fusing(queued, args...)
     code = current_code(raw, args)
+    code.scope && return run_scope(code, raw, args)
     # Code of the host only: on the queue, which has nothing to collect of it.
     code.call === nothing && return fusing(queued, args...)
     return run_code(code, raw, args)
 end
 
-# A fused function called by another is part of the caller's.
-Base.Experimental.@overlay FusedMethodTable @inline fused(raw::F, queued::Q, args::Vararg{Any, N}) where {F, Q, N} = raw(args...)
+# A fused function called by another is part of the caller's, where the code
+# of the caller gives the types of the arguments: a generated function has a
+# body for those only. Where it does not, the call stays one, and what it
+# calls when it runs is the method for all types: the function is then
+# compiled for the types it gets, and adds its stages to the list that is open
+# (see `run_nested`).
+inlined_call(raw::F, args::Vararg{Any, N}) where {F, N} = run_fused(raw, args...)
+Base.Experimental.@overlay FusedMethodTable @generated function inlined_call(raw::F, args::Vararg{Any, N}) where {F, N}
+    return :(raw(args...))
+end
+Base.Experimental.@overlay FusedMethodTable @inline fused(raw::F, queued::Q, args::Vararg{Any, N}) where {F, Q, N} =
+    inlined_call(raw, args...)
 
 # What a process compiles before its first fused function runs, for the
 # precompile workload: the pass over a layer that stores and over two layers

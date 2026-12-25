@@ -18,6 +18,7 @@ function pass_layers!(y, x, Ws, bs)
     y .= h .+ x
     return y
 end
+pass_half_typed!(y, x, W, Ws) = (y .= BFloat16.(W * x) .+ x; y .= BFloat16.(Ws[1] * y); y)
 pass_typed(W, x, T) = T.(W * x)
 pass_chain(W, x, V) = BFloat16.(V * BFloat16.(pass_relu.(W * x)))
 function pass_given_on(W, x, V)
@@ -209,7 +210,11 @@ end
     @test_throws "reads the contents of an array" compile_fused(pass_reads, typeof((W, x)))
     @test_throws "fuse_pass.jl:" compile_fused(pass_reads, typeof((W, x)))
     @test_throws "neither a stage nor arithmetic" compile_fused(pass_counts, typeof((W, x)))
-    @test_throws "needs concrete types" compile_fused(pass_layers!, typeof((y2, x, Any[Ws...], bs)))
+    # A call that the types do not give is an error next to a stage that they
+    # give. A function with no such stage runs as it is written, and what it
+    # stores is on the list of the task (see the tests of such functions).
+    @test_throws "needs concrete types" compile_fused(pass_half_typed!, typeof((y2, x, Ws[1], Any[Ws...])))
+    @test compile_fused(pass_layers!, typeof((y2, x, Any[Ws...], bs))).scope
 end
 
 const PASS_GLOBAL_SCALE = 0.5f0
@@ -948,4 +953,126 @@ end
     # Other numbers are another call of the same list.
     _, again = pass_lists(() -> pass_normed_scaled!(y, W, x, 5.0f0))
     @test IRON.stage_numbers(last(only(only(again)))) == [5.0f0]
+end
+
+# A fused function without a stage of its own: it calls fused functions with
+# values whose types its code does not give. It runs as it is written, and
+# the stages of what it calls are one list, which is launched where the host
+# reads, where the function returns and where it throws.
+@fuse pass_inner!(y, W, x) = (y .= BFloat16.(pass_relu.(W * x)); y)
+@fuse pass_inner(W, x) = BFloat16.(pass_relu.(W * x))
+@fuse pass_inner_chain!(y, W, V, x) = (y .= BFloat16.(V * BFloat16.(pass_relu.(W * x))); y)
+@fuse function pass_scope!(layers::Vector{Any}, x)
+    h = x
+    for (y, W) in layers
+        pass_inner!(y, W, h)
+        h = y
+    end
+    return h
+end
+@fuse function pass_scope_read!(layers::Vector{Any}, x, seen::Vector{Any})
+    y, W = layers[1]
+    pass_inner!(y, W, x)
+    # The host reads what the first call stored: its list is launched before.
+    push!(seen, Array(y), length(IRON.LISTS_ONLY[]))
+    z, V = layers[2]
+    return pass_inner!(z, V, y)
+end
+@fuse function pass_scope_throws!(layers::Vector{Any}, x)
+    y, W = layers[1]
+    pass_inner!(y, W, x)
+    length(layers) == 2 && throw(ArgumentError("between the calls"))
+    return y
+end
+@fuse function pass_scope_returned(layers::Vector{Any}, x, seen::Vector{Any})
+    _, W = layers[1]
+    h = pass_inner(W, x)
+    push!(seen, Array(h), length(IRON.LISTS_ONLY[]))
+    z, V = layers[2]
+    return pass_inner!(z, V, h)
+end
+@fuse function pass_scope_task!(layers::Vector{Any}, x, other)
+    y, W = layers[1]
+    pass_inner!(y, W, x)
+    fetch(Threads.@spawn pass_inner!(other, W, x))
+    z, V = layers[2]
+    return pass_inner!(z, V, y)
+end
+@fuse function pass_scope_twice!(layers::Vector{Any}, x)
+    y, W = layers[1]
+    z, V = layers[2]
+    pass_inner_chain!(y, W, V, x)
+    return pass_inner_chain!(z, W, V, x)
+end
+@fuse pass_scope_sizes(layers::Vector{Any}) = size(first(first(layers)))
+
+# Whether two lists hold the same arrays.
+pass_same(a, b) = length(a) == length(b) && all(splat(===), zip(a, b))
+
+@testset "a fused function that only calls others" begin
+    x = pass_array(BFloat16, 16, 32)
+    y, z, other = pass_array(BFloat16, 16, 32), pass_array(BFloat16, 16, 32), pass_array(BFloat16, 16, 32)
+    W, V = pass_array(BFloat16, 16, 16), pass_array(BFloat16, 16, 16)
+    layers = Any[(y, W), (z, V)]
+    code = Base.ScopedValues.with(() -> IRON.fused_code(pass_scope!, layers, x), IRON.ON_TILES => true, IRON.FUSE_PASS => true)
+    @test code.scope && code.call === nothing && isempty(code.stages)
+    # The function called is compiled for the types it gets, and is no scope.
+    inner = Base.ScopedValues.with(() -> IRON.fused_code(pass_inner!, y, W, x), IRON.ON_TILES => true, IRON.FUSE_PASS => true)
+    @test !inner.scope && length(inner.stages) == 1
+
+    # The stages of both calls are one list, launched when the function returns.
+    result, lists = pass_lists(() -> pass_scope!(layers, x))
+    @test result === z && pass_same(map(first, only(lists)), [y, z])
+    @test IRON.operation_of(last(only(lists)[2])).b === y
+    # On its own, the function called launches at its end, and so does a
+    # function without arrays.
+    _, lists = pass_lists(() -> (pass_inner!(y, W, x); pass_inner!(z, V, y)))
+    @test pass_same(map(l -> first(only(l)), lists), [y, z])
+    sizes, lists = pass_lists(() -> pass_scope_sizes(layers))
+    @test sizes == (16, 32) && isempty(lists)
+
+    # A read of the host between two calls: the list of the first is launched
+    # before it, and what the second stores when the function returns.
+    seen = Any[]
+    result, lists = pass_lists(() -> pass_scope_read!(layers, x, seen))
+    @test result === z && seen[2] == 1 && pass_same(map(l -> first(only(l)), lists), [y, z])
+    @test y.undefined === nothing && z.undefined === nothing
+    # So is the list of a function that returns a new array, which the outer
+    # one reads and passes on.
+    seen = Any[]
+    result, lists = pass_lists(() -> pass_scope_returned(layers, x, seen))
+    @test result === z && seen[2] == 1 && size(seen[1]) == (16, 32) && length(lists) == 2
+    @test IRON.operation_of(last(only(lists[2]))).b === first(only(lists[1]))
+
+    # An error between two calls: what the first stored is launched, and the
+    # error is the function's.
+    lists = Any[]
+    IRON.LISTS_ONLY[] = lists
+    try
+        Base.ScopedValues.with(IRON.ON_TILES => true, IRON.FUSE_PASS => true) do
+            @test_throws "between the calls" pass_scope_throws!(layers, x)
+        end
+    finally
+        IRON.LISTS_ONLY[] = nothing
+    end
+    @test first(only(only(lists))) === y && y.undefined === nothing
+    # The task has no list open afterwards.
+    _, lists = pass_lists(() -> pass_inner!(z, V, y))
+    @test first(only(only(lists))) === z
+
+    # The list belongs to the task that opened it: a fused function that runs
+    # in a task started inside launches its own, when it ends.
+    result, lists = pass_lists(() -> pass_scope_task!(layers, x, other))
+    @test result === z && length(lists) == 2
+    @test first(only(lists[1])) === other && pass_same(map(first, lists[2]), [y, z])
+
+    # A function that is called twice for one list has arrays of its own for
+    # each call, as the stages of the first have not run when the second is
+    # called.
+    _, lists = pass_lists(() -> pass_scope_twice!(layers, x))
+    stages = only(lists)
+    @test length(stages) == 4 && pass_same(map(first, stages)[[2, 4]], [y, z]) && first(stages[1]) !== first(stages[3])
+    # The next call has the same arrays again.
+    _, again = pass_lists(() -> pass_scope_twice!(layers, x))
+    @test pass_same(map(first, only(again)), map(first, stages))
 end
