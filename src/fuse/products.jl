@@ -82,7 +82,7 @@ struct PackedStep
     types::Vector{Any}
 end
 function (p::PackedStep)(arrays::Vector{NPUArray}, numbers::Vector{Float32})
-    mine = Any[T(numbers[q]) for (q, T) in zip(p.numbers, p.types)]
+    mine = Any[received_number(T, numbers[q]) for (q, T) in zip(p.numbers, p.types)]
     return pack_weights!(p.packed, p.tiles, arrays[1:p.arrays], mine)
 end
 
@@ -93,7 +93,9 @@ function plan_stages(::ProductPlanner, stages, before::Int)
     for (_, x) in stages
         append!(expected, stage_numbers(x))
     end
-    if length(numbers) != length(expected) || !all(isequal.(Float32.(numbers), expected))
+    # Compared as they are sent, by their bits: an `Int32` is sent by its own.
+    sent = Float32[sent_number(n) for n in numbers]
+    if length(sent) != length(expected) || reinterpret(UInt32, sent) != reinterpret(UInt32, expected)
         @debug "IRON: the planner of products has other numbers for these stages than their list" numbers expected
         return nothing
     end
