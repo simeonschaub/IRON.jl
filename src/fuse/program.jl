@@ -734,6 +734,10 @@ function lower_host_calls!(ir::RegionIR.IR, problems::Vector{String})
     return ir
 end
 
+# What to do about a call that the types do not give, next to stages.
+const TYPED_PART = "Move the part whose types are known, with its stages, into a function under `@fuse` of its own, \
+    and call it from this one, which then only calls others"
+
 # What keeps the code of `region` from being a fused function, as messages.
 # Code that ends by throwing (`thrown`) makes the message of an error from
 # values of any type, with calls that are known only when it runs: it may do
@@ -764,12 +768,12 @@ function program_problems!(problems::Vector{String}, ir::RegionIR.IR, region::Re
             elseif f === nothing
                 push!(
                     problems, "the call at $line is of a function that the types of the arguments do not give: a fused \
-                    function needs concrete types"
+                    function needs concrete types. $TYPED_PART"
                 )
             elseif RegionIR.kind(ir, op) == k"julia.call" && !(f isa Core.Builtin)
                 push!(
                     problems, "the call of `$f` at $line has arguments of the types ($(join(map(type, args), ", "))), which do not \
-                    give the method: a fused function needs concrete types"
+                    give the method: a fused function needs concrete types. $TYPED_PART"
                 )
             else
                 # A call that was not inlined and has nothing to do with arrays
