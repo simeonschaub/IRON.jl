@@ -539,6 +539,24 @@ end
         # Parts that are not evenly apart are of no such kernel.
         @test (K - 112) % (step + 8) != 0 && overlapping(step + 8) === nothing
     end
+    # A group of columns is one tile of `x`, or its halves or quarters.
+    for tn in (8, 16, 32, 40, 48, 64), Kp in 16:2:128
+        n = IRON.loaded_columns(tn, Kp)
+        @test tn % n == 0 && (Kp * n <= IRON.GROUP_COLUMN_ELEMENTS || tn == IRON.LOADS_OF_GROUP * n)
+    end
+    # A core has its columns in the fewest groups, of no more columns than those take.
+    @test map(IRON.group_width, (1024, 1000, 300, 257, 100, 10)) == (64, 64, 40, 40, 32, 8)
+    @test all(1:3000) do N
+        tn, own = IRON.group_width(N), cld(N, IRON.CORE_ROWS)
+        tn % 8 == 0 && tn <= 64 && cld(own, tn) == cld(own, 64) && (tn == 8 || cld(own, tn - 8) > cld(own, tn))
+    end
+    # Weights in low precision are decoded once for every group of columns,
+    # which are wide for that.
+    for T in (Float8_E4M3FN, IRON.MX{Float8_E4M3FN})
+        for (K, N, tn, Kp) in ((512, 1024, 64, 128), (784, 1024, 64, 112), (512, 300, 40, 128), (784, 300, 40, 112))
+            @test first(IRON.typed_forms(T, BFloat16, 512, K, N, nothing, typemax(Int))) == IRON.DenseForm(64, tn, Kp, :groups)
+        end
+    end
     # The last tiles of rows of the weights and of the result are the same rows,
     # padded or moved back: a last tile of `Int8` may only start at a whole
     # 32-bit word, and one of the sums may start at any row.

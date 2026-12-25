@@ -552,10 +552,10 @@ end
 @inline moves_groups(x) = true
 @inline moves_groups(::QuantizedTileArray) = false
 
-# The columns that a tile of `x` has of the `tn` of a group: all, or half of them
-# where that is more than a core has room for two such tiles of.
+# The columns that a tile of `x` has of the `tn` of a group: all, or the half or the
+# quarter of them that a core has room for two such tiles of.
 @inline loaded_columns(x, tn::Int, Kp::Int) = eltype(x) === Int8 ? tn : loaded_columns(tn, Kp)
-@inline loaded_columns(tn::Int, Kp::Int) = Kp * tn <= GROUP_COLUMN_ELEMENTS ? tn : tn ÷ 2
+@inline loaded_columns(tn::Int, Kp::Int) = Kp * tn <= GROUP_COLUMN_ELEMENTS ? tn : Kp * tn <= 2 * GROUP_COLUMN_ELEMENTS ? tn ÷ 2 : tn ÷ 4
 
 # The tile of the result of `fused_bands_groups!` at column `c` of the tiles
 # `ys`, from the tiles `xs` of `x`, which are those of its columns. Where a tile
@@ -1135,7 +1135,8 @@ function typed_forms(::Type{TA}, ::Type{TB}, M::Int, K::Int, N::Int, f, limit::I
         (is_grouped(TB) && !(whole in typed_parts(TA, TB, K, wanted))) && return forms
         bands || add!(wanted, tn, whole, :columns)
         # Over bands, any number of parts of `Int8` end with the weights (see `parts_edge`).
-        if (TA === TB === Int8 || !is_grouped(TB)) && !has_reductions(f) && !draft && whole * tn <= (TB === Int8 ? most_x : GROUP_COLUMN_ELEMENTS) && wanted * tn <= most_sums
+        most = TB === Int8 ? most_x : is_decoded(TA) && whole < K ? LOADS_OF_GROUP * GROUP_COLUMN_ELEMENTS : GROUP_COLUMN_ELEMENTS
+        if (TA === TB === Int8 || !is_grouped(TB)) && !has_reductions(f) && !draft && whole * tn <= most && wanted * tn <= most_sums
             step = TB === Int8 && whole < K ? block_step(K, whole) : whole
             step < whole ? push!(forms, DenseForm(wanted, tn, whole, :groups, step)) : add!(wanted, tn, whole, whole >= K ? :bands : :groups)
         end
@@ -1155,8 +1156,8 @@ function typed_forms(::Type{TA}, ::Type{TB}, M::Int, K::Int, N::Int, f, limit::I
             # Weights in low precision are decoded for every group: wide ones, whose
             # columns of `x` are several tiles (see `loaded_columns`), are fewer.
             several = is_decoded(TA) && !is_grouped(TB) && TB !== Int8
-            for width in unique!([quarter; TB === Int8 || several ? [64, 32] : Int[]; several ? [16] : Int[]; widths])
-                most = several && iseven(width) && Kp < K && N > CORE_ROWS * width ? 2 * GROUP_COLUMN_ELEMENTS : most_x
+            for width in unique!([quarter; TB === Int8 || several ? [64, 32] : Int[]; several ? [16, group_width(N)] : Int[]; widths])
+                most = several && iseven(width) && Kp < K && N > CORE_ROWS * width ? LOADS_OF_GROUP * GROUP_COLUMN_ELEMENTS : most_x
                 (Kp * width <= most && tm * width <= most_sums) || continue
                 add!(tm, width, Kp, Kp >= K ? :bands : :groups)
             end
@@ -1286,6 +1287,17 @@ end
 # The most elements of a tile of `x` of a kernel over bands of the weights and
 # groups of columns.
 const GROUP_COLUMN_ELEMENTS = 2048
+
+# The most tiles that a core loads the columns of `x` of a group in where it decodes
+# weights (see `loaded_columns`), the most columns of a group, and what the columns
+# of one are a multiple of.
+const LOADS_OF_GROUP = 4
+const WIDEST_GROUP = 64
+const GROUP_UNIT = 8
+
+# The columns of a group with which the cores of a column have `N` columns in the
+# fewest groups, and no more columns than they need.
+group_width(N::Int) = GROUP_UNIT * cld(N, CORE_ROWS * GROUP_UNIT * cld(N, CORE_ROWS * WIDEST_GROUP))
 
 # The forms of `dense_forms` over bands of the weights whose cores have several
 # tiles of columns each ([`fused_bands_groups!`](@ref)): for every width that
@@ -1423,8 +1435,8 @@ function dense_time(form::DenseForm, M::Int, K::Int, N::Int, TA = BFloat16, TB =
     weights = bands ? form.tm * K : M * K
     form.kind === :groups && (weights *= cld(N, CORE_ROWS * form.tn))
     # Over bands a core has all the tiles of columns that are its own, which
-    # the cores of a row share (see `row_kernel`).
-    columns = bands ? cld(N, CORE_ROWS) : form.tn
+    # the cores of a row share (see `row_kernel`), in groups whole ones.
+    columns = !bands ? form.tn : form.kind === :groups ? form.tn * cld(N, CORE_ROWS * form.tn) : cld(N, CORE_ROWS)
     # Parts that overlap are sent whole.
     covered = form.step < form.Kp < K ? dense_parts(form, K) * form.Kp / K : 1.0
     sent = rounds * covered * (weights * operand_bytes(TA) + x_streams(form, rows) * K * columns * operand_bytes(TB))
@@ -2241,8 +2253,9 @@ function common_tiles(calls::Vector{Vector{FusedStage}}, infos::Vector{StageInfo
             products && foreach(width -> add!(width, tn, tall), common_widths(infos, WEIGHT_TILE_ELEMENTS ÷ tall))
             # Tiles for several groups of columns, as wide as a core has them.
             if !products && all(info -> info.producer === :matmul, infos)
-                for wide in (32, 16, 8), width in (Kp, Kp ÷ 2)
-                    all(info -> info.size[3] > CORE_ROWS * wide, infos) && width * wide <= GROUP_COLUMN_ELEMENTS && add!(width, wide, tall)
+                most = (is_decoded(first(infos).operands[1]) ? LOADS_OF_GROUP : 1) * GROUP_COLUMN_ELEMENTS
+                for wide in unique((group_width(first(infos).size[3]), 32, 16, 8)), width in (Kp, Kp ÷ 2)
+                    all(info -> info.size[3] > CORE_ROWS * wide, infos) && width * wide <= most && add!(width, wide, tall)
                 end
             end
             if products && first(infos).operands[1] === BFloat16

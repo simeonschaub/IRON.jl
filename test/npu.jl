@@ -1540,6 +1540,20 @@ if npu_present()
                 @test all(l -> l.tiles !== nothing, Iterators.flatten(values(IRON.SCHEDULES)))
                 IRON.empty_plans!()
             end
+            # Weights in low precision, a tile of which is decoded for the columns
+            # of `x` of a group in one tile, in two or in four, and batches that are not whole groups.
+            for W in (Microfloats.Float8_E4M3FN, MX{Microfloats.Float8_E4M3FN}), (K, Kp, tn) in ((256, 32, 64), (256, 64, 64), (392, 56, 64), (392, 112, 64), (256, 128, 40)), N in (512, 300)
+                A = W <: MX ? IRON.QuantizedMatrix{W}(noise(128, K)) : NPUArray(W.(noise(128, K)))
+                B = BFloat16.(rand(rng, -4:4, K, N) ./ 4)
+                y = NPUArray{Float32}(undef, 128, N)
+                W <: MX && Kp == 56 && continue # not whole chunks
+                Base.ScopedValues.with(IRON.DENSE_FORM => IRON.DenseForm(64, tn, Kp, :groups)) do
+                    quiet(() -> on_tile_kernels(() -> product!(y, A, NPUArray(B))))
+                end
+                @test isapprox(Array(y), Float32.(Float64.(Array(A)) * Float64.(B)); rtol = 1.0e-5)
+                @test only(only(Iterators.flatten(values(IRON.SCHEDULES))).tiles.stages).kernel.f == IRON.fused_bands_groups!
+                IRON.empty_plans!()
+            end
             # Sizes that are not multiples of 4, so that parts, tiles of rows and
             # groups of columns that end with an array would start at other than
             # a whole 32-bit word, and the launch pads some of the arrays.
