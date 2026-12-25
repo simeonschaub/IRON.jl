@@ -631,9 +631,9 @@ function fused_spread_columns!(y, W, x, parts::Int, groups::Int, tiles, ::Type{O
         xs = nt.eachtile(x, (Kp, tn); step = (apart, 1), edge = (inner, :pad))
         ys = nt.eachtile(y, (tm, tn); step = (tm, 1), edge = :pad)
         for g in 1:(groups - 1)
-            spread_tile!(ys, weights, xs, W, wide * (g - 1) + CORE_COLUMNS * tn * (j - 1) + 1, tn, c, parts, tiles, O, held)
+            spread_tile!(ys, weights, xs, W, wide * (g - 1) + tn * (CORE_COLUMNS * (j - 1)) + 1, tn, c, parts, tiles, O, held)
         end
-        spread_tile!(ys, weights, xs, W, N - wide + CORE_COLUMNS * tn * (j - 1) + 1, tn, c, parts, tiles, O, held)
+        spread_tile!(ys, weights, xs, W, N - wide + tn * (CORE_COLUMNS * (j - 1)) + 1, tn, c, parts, tiles, O, held)
     else
         xs = nt.eachtile(x, (Kp, tn); step = (apart, tn), edge = (inner, :overlap))
         ys = nt.eachtile(y, (tm, tn); edge = (:pad, :overlap))
@@ -2090,14 +2090,21 @@ function fused_launch(ir::RegionIR.IR, members::Vector{RegionIR.Op}, infos::Vect
         # leave cores without work.
         own_widths = [product_tiles(call)[2] for stage in calls for call in stage if product_tiles(call) !== nothing]
         plain = all(info -> info.operands === (BFloat16, BFloat16), infos)
-        for tiles in (length(members) == 1 ? () : common_tiles(calls, infos)), bands in (false, true)
+        # The tiles whose stages take the least by the estimate first: a launch takes
+        # longer than its stages, so those after the best one found need no kernels.
+        tried = length(members) == 1 ? () : common_tiles(calls, infos)
+        bounds = Dict(tiles => sum(info -> stage_bound(info, limit, (tiles..., false)), infos) for tiles in tried)
+        for tiles in sort!(collect(tried); by = tiles -> bounds[tiles], alg = MergeSort), bands in (false, true)
             bands && !differ && rows !== true && continue
+            bound = bands ? sum(info -> stage_bound(info, limit, (tiles..., true)), infos) : bounds[tiles]
+            (isinf(bound) || (best !== nothing && first(least) == 0 && bound >= last(least))) && continue
             others = launch_calls(limit, (tiles..., bands))
-            differ = others !== nothing && mixed_axes(others)
+            bands || (differ = others !== nothing && mixed_axes(others))
             (others !== nothing && kernels_fit(kernels_of(others)...)) || continue
             asked(others) || continue
             (!plain || tiles[2] in own_widths || over_rows(kernels_of(others))) || continue
-            (best === nothing || cost(others) < least) && ((best, least) = (others, cost(others)))
+            taken = cost(others)
+            (best === nothing || taken < least) && ((best, least) = (others, taken))
         end
         # Stages whose tiles differ too much for the streams are launches of their own.
         best === nothing || (first(least) == 0 && !switches_pay(best) || length(members) == 1) && return best
@@ -2128,6 +2135,23 @@ function fused_launch(ir::RegionIR.IR, members::Vector{RegionIR.Op}, infos::Vect
         least === smaller || return least
     end
     return nothing
+end
+
+# The least that a stage of a product takes by the estimate (see `dense_time`) with
+# the tiles `common` of its launch, in seconds, from its sizes alone: `Inf` where
+# there is no form with those.
+function stage_bound(info::StageInfo, limit::Int, common)
+    (info.producer === :matmul && isempty(info.more)) || return 0.0
+    TA, TB = info.operands
+    M, K, N = info.size
+    # The product of a function of longer columns has none of whole ones.
+    f = column_rows(info.fused) > (is_grouped(TA) ? BAND_ROWS : TALL_ROWS) ? nothing : info.fused
+    plain = TA === TB === BFloat16
+    plain && (K += isodd(K))
+    forms = plain ? dense_forms(M, K, N, f, limit, common; alone = false) : typed_forms(TA, TB, M, K, N, f, limit, common; out = sizeof(info.out))
+    return minimum(((form, rows) for form in forms for rows in (false, true)); init = Inf) do (form, rows)
+        dense_time(form, M, K, N, TA, TB; rows, out = sizeof(info.out), sums = f === nothing)
+    end
 end
 
 # The `tiles` of `call`, if it is a call of a kernel of a product.
