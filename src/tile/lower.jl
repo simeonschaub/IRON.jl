@@ -1318,7 +1318,7 @@ for n in 0:TILE_POOL
             own::FifoHandle, shared::FifoHandle, out::FifoHandle, words::Tile{Int32},
             $((:($p::Tile) for p in pool)...), keys::Val,
         )
-        return tile_core_body(unval(keys), $(QuoteNode(pool)))
+        return tile_core_body(only(keys.parameters), $(QuoteNode(pool)))
     end
 end
 unval(::Type{Val{X}}) where {X} = X
