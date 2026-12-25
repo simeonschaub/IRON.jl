@@ -79,7 +79,9 @@ If a function under `@fuse` throws, what it collected and has not run yet is
 dropped: an array that one of those stages was to store into has no defined
 contents then, and reading it is an error rather than an old value. A function
 that only calls others runs what was collected first, so what the calls
-before the error stored is there.
+before the error stored is there. That includes what the function that
+throws stored before it threw, when a function that only calls others called
+it: its stages are on that function's list.
 
 What a function under `@fuse` has collected is known to its task alone. A
 task that the function starts, or gives an array to, gets an error when it
