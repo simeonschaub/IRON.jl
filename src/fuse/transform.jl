@@ -429,6 +429,7 @@ function flush_recorded!(r::Recorder)
     finally
         reset!(r)
         r.busy = false
+        release_kept!(r)
     end
     return nothing
 end
