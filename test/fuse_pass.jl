@@ -55,6 +55,9 @@ function pass_later(W, x, b)
     return p, BFloat16.(h)
 end
 pass_refused!(y, W, x, full) = (y .= layernorm(W * x .+ full); y)
+# A sum of two products, with a `reshape` to a size of the other operand
+# between them, whose check of the size can only throw.
+pass_reshaped_sum!(y, U, x, V, p) = (y .= BFloat16.(U * x .+ V * reshape(p, :, size(x, 2))); y)
 # Another array on the buffer of one that a stage stores.
 function pass_reshaped!(y, h, W, x, b)
     h .= BFloat16.(pass_relu.(W * x .+ b))
@@ -174,6 +177,10 @@ end
     rs.kept = Kept(reshaped.slots)
     @test call_compiled_code(reshaped.call, pass_reshaped!, rs, (y, h3, W, x2, b)) === y
     @test length(rs.kinds) == 2 && size(rs.arrays[end - 1]) == (16, 4)
+    # Its check of the size, which only throws, is not between two stages
+    # that belong together: the sum of two products stays one stage.
+    summed = compile_fused(pass_reshaped_sum!, typeof((h3, h3, h3, h3, pass_array(BFloat16, 16, 4))))
+    @test length(summed.stages) == 1 && occursin("IRON.reshaped", summed.lowered)
 
     # A call of code that is not about arrays stays a call.
     noted = compile_fused(pass_noted!, typeof((y, W, x, b, 2)))
