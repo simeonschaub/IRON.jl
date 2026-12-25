@@ -724,7 +724,10 @@ if npu_present()
             y = quiet(() -> quantized(arrays..., 7))
             @test Array(y) == expected
             @test generic_plans() == length(matmul_plans()) == 2
-            @test [l.statements for l in last(IRON.schedule(queued(() -> quantized(arrays..., 7))))] == [1:2, 3:3]
+            # The launch is split for the design that does not fit; tile
+            # kernels have no such design, and keep the three layers together.
+            @test [l.statements for l in last(IRON.schedule(queued(() -> quantized(arrays..., 7))))] ==
+                (IRON.ON_TILES[] ? [1:3] : [1:2, 3:3])
             IRON.empty_plans!()
         end
 
@@ -934,7 +937,7 @@ if npu_present()
                 map(fetch, [Threads.@spawn Array(a * b) for _ in 1:4])
             end
             @test all(==(exact(A) * exact(B)), products)
-            @test length(matmul_plans()) == 1
+            @test (IRON.ON_TILES[] ? length(IRON.TILE_DESIGNS) : length(matmul_plans())) == 1
             IRON.empty_plans!()
         end
 
@@ -1182,7 +1185,10 @@ if npu_present()
             @test Array(doubled) == T.(2 .* exact(X))
             counts = IRON.run_counts()
             @test counts.runs == 2 && counts.fallbacks == 1 && counts.switches == 2
-            @test_throws "the dry run did not record a product with the function" IRON.shared(double!, design; strict = true)
+            @test_throws (
+                IRON.ON_TILES[] ? "the dry run recorded no launch whose tile kernels compute these stages" :
+                    "the dry run did not record a product with the function"
+            ) IRON.shared(double!, design; strict = true)
             # So does what the tiles of the design do not hold: a `softmax` of
             # 100 rows that is stored as `Float32`.
             W4, Y4 = ints(100, d) ./ T(8), ints(d, N) ./ T(8)

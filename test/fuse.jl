@@ -337,7 +337,8 @@ end
     W, x, b = host(BFloat16, 512, 128), host(BFloat16, 128, N), host(BFloat16, 512)
     dense = layer(host(BFloat16, 512, N), W, x, biased(b))
     @test calls([dense]) == [[(IRON.fused_bands_parts!, (64, 16, 64, 0, 64), (4, 8))]]
-    @test only(IRON.launches_of([dense])).tiles === nothing
+    # Its launch has stages of tile kernels where those compute the products.
+    @test (only(IRON.launches_of([dense])).tiles === nothing) == !IRON.ON_TILES[]
     # A result of one column is computed on the cores of four, and takes no
     # more transfers than one of four columns.
     function parts(stage, sizes...)

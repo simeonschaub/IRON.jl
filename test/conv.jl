@@ -441,7 +441,9 @@ end
         plans = length(IRON.PLANS)
         @test IRON.plan!(launch) === nothing && !isassigned(launch.plan)
         @test isempty(IRON.SCHEDULES) && length(IRON.PLANS) == plans
-        @test launch_ranges(pair) == [1:1, 2:2]
+        # Tile kernels have no design of a kind that could be too much code:
+        # the two stay one launch.
+        @test launch_ranges(pair) == (IRON.ON_TILES[] ? [1:2] : [1:1, 2:2])
     finally
         empty!(IRON.CONV_DESIGNS)
         merge!(IRON.CONV_DESIGNS, saved)
