@@ -188,8 +188,8 @@ one buffer with the same size and element type are one array of a launch
 A fused function that is called by another one with arguments whose types the
 caller's code gives is part of the caller. For this, `fused` has a method in
 the method table of the pass (`FusedMethodTable`) that calls the body in
-place of compiling it again; with other arguments the call stays one and adds
-to the list that is open (see `run_nested`).
+place of compiling it again; with other arguments the call is an error that
+names its line.
 
 The sections below describe the queue and the designs of products and
 convolutions, which run when the switches are off.
