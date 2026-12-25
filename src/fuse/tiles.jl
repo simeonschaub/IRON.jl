@@ -2097,11 +2097,12 @@ function fused_launch(ir::RegionIR.IR, members::Vector{RegionIR.Op}, infos::Vect
         # with all over bands as well.
         mixed_axes(calls) = !allequal(call -> length(call.grid), Iterators.flatten(calls))
         differ = false
-        # Tiles of `x` wider than a stage has alone are for designs over rows, where
-        # they save the launch weights: over columns the wide tiles of `BFloat16` only
-        # leave cores without work.
+        # Tiles of `x` wider than a stage has alone save the launch weights, over
+        # columns only if there is one for every core: with fewer the wide tiles of
+        # `BFloat16` leave cores without work.
         own_widths = [product_tiles(call)[2] for stage in calls for call in stage if product_tiles(call) !== nothing]
         plain = all(info -> info.operands === (BFloat16, BFloat16), infos)
+        busy(tn) = all(info -> cld(last(info.size), tn) >= CORE_ROWS * CORE_COLUMNS, infos)
         # The tiles whose stages take the least by the estimate first: a launch takes
         # longer than its stages, so those after the best one found need no kernels.
         tried = length(members) == 1 ? () : common_tiles(calls, infos)
@@ -2114,7 +2115,7 @@ function fused_launch(ir::RegionIR.IR, members::Vector{RegionIR.Op}, infos::Vect
             bands || (differ = others !== nothing && mixed_axes(others))
             (others !== nothing && kernels_fit(kernels_of(others)...)) || continue
             asked(others) || continue
-            (!plain || tiles[2] in own_widths || over_rows(kernels_of(others))) || continue
+            (!plain || tiles[2] in own_widths || busy(tiles[2]) || over_rows(kernels_of(others))) || continue
             taken = cost(others)
             (best === nothing || taken < least) && ((best, least) = (others, taken))
         end
@@ -2228,14 +2229,17 @@ const PART_COLUMNS = 8
 # The tiles that the stages `infos` of a launch, whose calls are `calls`, are
 # tried with in common, as the first of the `common` of `dense_forms`: `(Kp, tn, tm, low)`
 # for the `tm` and `tn` of each call of a product, for `BFloat16` also with a `tm`
-# of `BAND_ROWS`, and every height of a tile as `low`. `Kp` is what the call has, or the widths of a part that suit all of the
-# stages best: `Kp` columns of weights, or parts of them that end with the
+# of `BAND_ROWS`, and as `low` every height of a tile that a stage has no more
+# rows than, and `tm`. `Kp` is what the call has, or the widths of a part that suit
+# all of the stages best: `Kp` columns of weights, or parts of them that end with the
 # weights, `part_step` apart for `BFloat16`.
 function common_tiles(calls::Vector{Vector{FusedStage}}, infos::Vector{StageInfo})
     found = Tuple{Int, Int, Int, Int}[]
     products = all(info -> info.producer === :matmul && info.operands in ((BFloat16, BFloat16), (Int8, Int8)), infos)
     function add!(Kp, tn, tm)
+        # A `low` that no stage has fewer rows than is the same launch as `tm`.
         for low in (16, 32, 64)
+            low < tm && all(info -> info.size[1] > low, infos) && continue
             low <= tm && !((Kp, tn, tm, low) in found) && push!(found, (Kp, tn, tm, low))
         end
         return nothing

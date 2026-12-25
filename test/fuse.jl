@@ -709,10 +709,51 @@ end
     # columns, of a height that makes the results as many bytes. Parts of 64 do
     # not divide 784, and are 60 apart there.
     @test only(calls(wide)) == [
-        (IRON.fused_columns_parts!, (64, 8, 112, 512, 112), (128,)),
-        (IRON.fused_columns_parts!, (64, 8, 112, 512, 100), (128,)),
-        (IRON.fused_columns_parts!, (32, 8, 112, 32, 100), (128,)),
+        (IRON.fused_bands_groups!, (64, 32, 64, 60), (4, 8)), (IRON.fused_bands_groups!, (64, 32, 64, 0), (4, 8)),
+        (IRON.fused_columns_parts!, (32, 32, 64, 32, 64), (32,)),
     ]
+    # A launch over columns has tiles of more columns than a stage has alone
+    # only if there is one for every core.
+    for N in (256, 1024)
+        first_h = host(BFloat16, 128, N)
+        few = [
+            layer(first_h, host(BFloat16, 128, 784), host(BFloat16, 784, N), biased(host(BFloat16, 128))),
+            IRON.Statement(nothing, host(Float32, 10, N), IRON.MatMul(host(BFloat16, 10, 128), first_h), Any[]),
+        ]
+        @test all(call -> length(last(call)) == 2 || prod(last(call)) >= 32, only(calls(few)))
+    end
+    # A last stage that takes whole columns runs on that design over rows as
+    # well: each core is sent the columns of its row. Batches need not be whole
+    # rounds of tiles, and with fewer columns than one it is over columns.
+    function whole_columns(M, N)
+        first_h, second_h = host(BFloat16, 512, N), host(BFloat16, 512, N)
+        return [
+            layer(first_h, host(BFloat16, 512, 784), host(BFloat16, 784, N), biased(b)),
+            layer(second_h, host(BFloat16, 512, 512), first_h, biased(b)),
+            layer(host(Float32, M, N), host(BFloat16, M, 512), second_h, p -> IRON.column_softmax(p).broadcast),
+        ]
+    end
+    spread(form) = form.kind === :spread
+    soft = first(IRON.fuse(Broadcast.instantiate(IRON.column_softmax(IRON.MatMul(host(BFloat16, 10, 512), h2)).broadcast)))
+    for N in (1024, 1000, 10000)
+        found = filter(spread, IRON.dense_forms(10, 512, N, soft, typemax(Int), (64, 16, 64, 32, false)))
+        @test only(found) == IRON.DenseForm(32, 16, 64, :spread) && IRON.dense_grid(only(found), 10, N) == (4, 8)
+    end
+    @test !any(spread, IRON.dense_forms(10, 512, 480, soft, typemax(Int), (64, 16, 64, 32, false)))
+    # A softmax of columns that no tile of a product holds is a pass of its own,
+    # over rows with any number of columns: the host pads the last ones.
+    for N in (1000, 1024)
+        @test last(only(calls(whole_columns(1000, N)))) == (IRON.fused_spread_pass!, (1008, 1), (4, 8))
+    end
+    # The stages of a launch are over rows or over columns, which can be asked for.
+    asked = map((true, false)) do rows
+        ir, = IRON.record_run(whole_columns(10, 1024))
+        IRON.fuse!(ir)
+        members = IRON.stages(ir)
+        found = on_tile_kernels(() -> IRON.fused_launch(ir, members, first(IRON.localize([IRON.stage_info(ir, s) for s in members])); rows))
+        return IRON.over_rows(IRON.TileKernel[only(stage).kernel for stage in found])
+    end
+    @test asked == (true, false)
     # Where no stage has parts that suit the others, they are of a width that
     # does: 112 columns of 784, 300 and, with the columns of the last stage in
     # one part, 100. As `Int8`, parts of any width end
