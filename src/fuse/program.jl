@@ -11,9 +11,8 @@
 #     where that changes no value (`join_stages!`);
 #   - gives a result that never leaves the function an array that is kept
 #     between calls (`keep_arrays!`);
-#   - calls host code that may have effects as the session defines it when it
-#     runs (`lower_host_calls!`), and checks that all other code computes
-#     sizes, integers and numbers only (`program_problems!`);
+#   - checks that all other code computes sizes, integers and numbers only
+#     and has no effects (`program_problems!`);
 #   - replaces every stage by a call that writes it to the list of the task
 #     (`lower_stages!`, `record_stage!`), and makes an opaque closure of the
 #     result (`program_closure`).
@@ -228,58 +227,13 @@ Base.show(io::IO, ::Site{T, L}) where {T, L} = (print(io, "stage "); show_tree(i
 # --- what the compiled code calls ---------------------------------------------------------------
 
 # The arrays that a function keeps between calls, of one task: for every slot
-# those of the times the code came by it, and how often it has for the list
-# that is open. `active` calls of the function are running, and `peak[slot]`
-# is the most that one list has taken since the outermost fused function of
-# the task was called.
-mutable struct Kept
-    const arrays::Vector{Vector{NPUArray}}
-    const counts::Vector{Int}
-    const peak::Vector{Int}
-    active::Int
+# those of the times the code came by it in one call, and how often it has in
+# this one.
+struct Kept
+    arrays::Vector{Vector{NPUArray}}
+    counts::Vector{Int}
 end
-Kept(slots::Int) = Kept([NPUArray[] for _ in 1:slots], zeros(Int, slots), zeros(Int, slots), 0)
-
-# A call of the function of `k` begins: what it takes of the kept arrays
-# comes after what the calls before it took for the list that is open, whose
-# stages have not run. That is so of a call of the function inside its own
-# call too.
-function entered!(r::Recorder, k::Kept)
-    if !any(other -> other === k, r.nested)
-        fill!(k.counts, 0)
-        fill!(k.peak, 0)
-        push!(r.nested, k)
-    end
-    k.active += 1
-    return nothing
-end
-
-# The list of `r` has been launched: the kept arrays of the functions that
-# were called for it are free again, but for those of a call that is still
-# running, which has them in its variables.
-function release_kept!(r::Recorder)
-    for k in r.nested
-        k = k::Kept
-        map!(max, k.peak, k.peak, k.counts)
-        k.active == 0 && fill!(k.counts, 0)
-    end
-    return nothing
-end
-
-# The outermost fused function of the task has ended: a function keeps what
-# the largest list took of its arrays, so that the next call allocates none,
-# and the others are released.
-function finish_kept!(r::Recorder)
-    release_kept!(r)
-    for k in r.nested
-        k = k::Kept
-        for (slot, list) in enumerate(k.arrays)
-            length(list) > k.peak[slot] && resize!(list, k.peak[slot])
-        end
-    end
-    empty!(r.nested)
-    return nothing
-end
+Kept(slots::Int) = Kept([NPUArray[] for _ in 1:slots], zeros(Int, slots))
 
 function kept!(k::Kept, slot::Int, ::Type{T}, dims::Dims{N}) where {T, N}
     n = (k.counts[slot] += 1)
@@ -625,19 +579,20 @@ const PURE_BUILTINS = (
     Core.memoryrefnew, Core.memoryrefget, Core.typeassert, Core.throw, Core.isdefined, Core.apply_type,
 )
 
-# Whether `region` ends by throwing: its code is that of an error message.
+# Whether `region` only throws: every way through it ends at a call that
+# never returns, so its code is that of an error message. A region that
+# returns, or that goes on after it, is ordinary code.
 function throws(ir::RegionIR.IR, region::RegionIR.Region)
-    t = RegionIR.terminator(ir, region)
-    (t !== nothing && RegionIR.kind(ir, t) == k"core.unreachable") || return false
-    # The call before it does not return. A region whose branches all return
-    # ends the same way, and is ordinary code.
-    last = nothing
     for op in RegionIR.ops(ir, region)
-        op == t || (last = op)
+        if is_call(ir, op)
+            results = RegionIR.results(ir, op)
+            length(results) == 1 && RegionIR.type(ir, results[1]) === Union{} && return true
+        elseif RegionIR.kind(ir, op) in (k"core.if", k"core.block")
+            inner = RegionIR.regions(ir, op)
+            !isempty(inner) && all(r -> throws(ir, r), inner) && return true
+        end
     end
-    (last !== nothing && is_call(ir, last)) || return false
-    results = RegionIR.results(ir, last)
-    return length(results) == 1 && RegionIR.type(ir, results[1]) === Union{}
+    return false
 end
 
 # The types of the operand `o`, and of the arguments of the call `op`.
@@ -655,13 +610,12 @@ function is_host_call(ir::RegionIR.IR, op::RegionIR.Op)
     return !any(T -> concerns_arrays(T, 0), given)
 end
 
-# Whether the host call `op` keeps its place among the stages, as Julia's own
-# inference of the method says: it may write an array or a global, print, or
-# call a function that is known only when it runs, or it may read memory that
-# such a call or a stage writes (a `Ref`, a global array). Only a call that
-# computes its result from its arguments alone does not. A call that keeps
-# its place is called as the session defines it at that time (see
-# `latest_call`), and no stage is joined across it.
+# Whether the host call `op` has effects, as Julia's own inference of the
+# method says: it may write an array or a global, print, start a task or call
+# a function that is known only when it runs, or it reads memory that such a
+# call may write (a `Ref`, a global array). Only a call that computes its
+# result from its arguments alone has none, and only such a call may be in a
+# fused function.
 function has_effects(ir::RegionIR.IR, op::RegionIR.Op)
     f, types = called(ir, op), Tuple{argument_types(ir, op)...}
     follows!(f, types)
@@ -669,74 +623,48 @@ function has_effects(ir::RegionIR.IR, op::RegionIR.Op)
     return !(CC.is_effect_free(effects) && (CC.is_consistent(effects) || CC.is_inaccessiblememonly(effects)))
 end
 
-"""
-    latest_call(T, Val(line), f, args...)
-
-What a call of host code with effects is in the code of a fused function:
-`f(args...)` with the methods that are defined when it runs, as a function
-that host code reaches by dispatch may be defined after the fused function
-was compiled. The result is of the type `T`, which is what the code after it
-was compiled for.
-"""
-@noinline function latest_call(::Type{T}, ::Val{line}, f::F, args::Vararg{Any, N}) where {T, line, F, N}
-    result = Base.invokelatest(f, args...)
-    result isa T || throw(
-        ProgramError(
-            "the call of `$f` at $line returned a $(typeof(result)), and the fused function was compiled for a $T"
-        )
-    )
-    return result
-end
-
 # The functions that the pass puts into the code or leaves there as they are.
 const PASS_FUNCTIONS = (
     fuse_value, fuse_store!, program_reads, program_runs, other_dims, reshaped, uploaded, new_array, site_value!, site_store!,
-    split_value!, whole_value!, joined_store!, latest_call,
+    split_value!, whole_value!, joined_store!,
 )
 
-"""
-    lower_host_calls!(ir, problems)
-
-Make every call of host code with effects in `ir` a [`latest_call`](@ref). The
-pass infers a fused function with its own methods for arrays of the NPU, and
-the call runs the methods of the host: where the two do not return the same
-type, the code after the call would be wrong, which is a problem that names
-the line.
-"""
-function lower_host_calls!(ir::RegionIR.IR, problems::Vector{String})
-    found = RegionIR.Op[]
-    RegionIR.walk(op -> is_host_call(ir, op) && push!(found, op), ir)
-    for op in found
-        f, types = called(ir, op), argument_types(ir, op)
-        results = RegionIR.results(ir, op)
-        length(results) == 1 || continue
-        T = RegionIR.type(ir, results[1])
-        native = Base.infer_return_type(f, Tuple{types...})
-        line = program_line(ir, op)
-        if !(native <: T) && typeintersect(native, T) === Union{}
-            push!(
-                problems, "the call of `$f` at $line returns a $native when it runs, and under `@fuse`, where reading an \
-                array of the NPU is not allowed, its code has the type $T: it reads or indexes an array of the NPU. Do \
-                that outside of the fused function"
-            )
-            continue
-        end
-        # A call without effects whose result Julia's own inference knows to be
-        # of the type the code was made for stays as it is.
-        (T === Union{} || (native <: T && !has_effects(ir, op))) && continue
-        call = Any[RegionIR.Literal(T), RegionIR.Literal(Val(Symbol(line))), RegionIR.operand(ir, op, :callee), RegionIR.operands(ir, op, :args)...]
-        signature = Tuple{Type{T}, Val{Symbol(line)}, Core.Typeof(f), types...}
-        precompile(latest_call, Tuple(signature.parameters))
-        follows!(latest_call, signature)
-        mi = Base.method_instance(latest_call, signature)
-        RegionIR.replace!(ir, op, k"julia.invoke", RegionIR.Literal(latest_call), call...; attributes = (; target = mi))
+# A call of host code that stays in a fused function, one that was not
+# inlined and takes no arrays, computes its result from its arguments alone:
+# a call with effects is a problem that names the line. So is one whose code
+# reads an array of the NPU: the pass infers a fused function with its own
+# methods for those, and the call runs the methods of the host, which return
+# another type.
+function host_call_problem!(problems::Vector{String}, ir::RegionIR.IR, op::RegionIR.Op, line::String)
+    is_host_call(ir, op) || return problems
+    f, types = called(ir, op), argument_types(ir, op)
+    results = RegionIR.results(ir, op)
+    length(results) == 1 || return problems
+    T = RegionIR.type(ir, results[1])
+    # A call that never returns is on the way to an error.
+    T === Union{} && return problems
+    native = Base.infer_return_type(f, Tuple{types...})
+    if !(native <: T)
+        push!(
+            problems, "the call of `$f` at $line returns a $native when it runs, and under `@fuse`, where reading an \
+            array of the NPU is not allowed, its code has the type $T: it reads or indexes an array of the NPU, or \
+            calls a function that means something else for one. Do that outside of the fused function"
+        )
+    elseif has_effects(ir, op)
+        push!(
+            problems, "the call of `$f` at $line has effects: it may print, change memory of the host, read \
+            memory that changes, start a task, or call a function that is known only when it runs. A function \
+            under `@fuse` holds stages and code that computes with sizes, integers and numbers and changes \
+            nothing. Call `$f` before or after the fused function, in the function that calls it"
+        )
     end
-    return ir
+    return problems
 end
 
 # What to do about a call that the types do not give, next to stages.
-const TYPED_PART = "Move the part whose types are known, with its stages, into a function under `@fuse` of its own, \
-    and call it from this one, which then only calls others"
+const UNTYPED = "a fused function needs concrete types"
+const TYPED_PART = "Take `@fuse` off this function, and put it on functions that hold the stages and are called with \
+    the values: where they are called, their types are known"
 
 # What keeps the code of `region` from being a fused function, as messages.
 # Code that ends by throwing (`thrown`) makes the message of an error from
@@ -750,30 +678,31 @@ function program_problems!(problems::Vector{String}, ir::RegionIR.IR, region::Re
             f = called(ir, op)
             args = collect(Any, RegionIR.operands(ir, op, :args))
             type(o) = o isa RegionIR.Value ? RegionIR.type(ir, o) : Core.Typeof(constant_operand(ir, o))
-            if f === latest_call || f === reshaped || f === uploaded || f === new_array || f isa Core.IntrinsicFunction
+            if f === reshaped || f === uploaded || f === new_array || f isa Core.IntrinsicFunction
             elseif f === other_dims
                 # Said by `dims_problems!`, before what follows from it.
             elseif f === program_reads || (f === Core.getfield && type(args[1]) <: NPUArray && !is_size_read(ir, op))
                 push!(
                     problems, "the code at $line reads the contents of an array: a fused function computes with sizes, \
-                    integers and numbers only, and its launches are fixed before the NPU has computed"
+                    integers and numbers only, and its launches are fixed before the NPU has computed. Read the array \
+                    after the fused function has returned, in the function that calls it"
                 )
             elseif f === program_runs
                 push!(
                     problems, "the code at $line reads or writes an array on the host, or waits for the NPU: a fused \
                     function computes with sizes, integers and numbers only, and its launches are fixed before the NPU \
-                    has computed. End the fused function before it, and begin another after it"
+                    has computed. End the fused function before it, and call another after it"
                 )
             elseif f in PURE_BUILTINS || thrown
             elseif f === nothing
                 push!(
-                    problems, "the call at $line is of a function that the types of the arguments do not give: a fused \
-                    function needs concrete types. $TYPED_PART"
+                    problems, "the call at $line is of a function that the types of the arguments do not give: $UNTYPED. \
+                    $TYPED_PART"
                 )
             elseif RegionIR.kind(ir, op) == k"julia.call" && !(f isa Core.Builtin)
                 push!(
                     problems, "the call of `$f` at $line has arguments of the types ($(join(map(type, args), ", "))), which do not \
-                    give the method: a fused function needs concrete types. $TYPED_PART"
+                    give the method: $UNTYPED. $TYPED_PART"
                 )
             else
                 # A call that was not inlined and has nothing to do with arrays
@@ -790,11 +719,17 @@ function program_problems!(problems::Vector{String}, ir::RegionIR.IR, region::Re
                         problems, "the call of `$f` at $line takes or returns arrays of the NPU and is not a stage: the \
                         pass cannot see what it does with them (a function declared `@noinline`, or one that recurs)"
                     )
+                else
+                    host_call_problem!(problems, ir, op, line)
                 end
             end
         elseif is_stage(ir, op)
         elseif RegionIR.kind(ir, op) == k"julia.foreigncall" && !thrown
-            push!(problems, "the code at $line calls C: a fused function computes with sizes, integers and numbers only")
+            push!(
+                problems, "the code at $line calls C, as starting a task, taking the time and printing do: a fused \
+                function computes with sizes, integers and numbers only. Do that before or after the fused \
+                function, in the function that calls it"
+            )
         end
         foreach(sub -> program_problems!(problems, ir, sub, thrown), RegionIR.regions(ir, op))
     end
@@ -843,9 +778,9 @@ arrays that are kept were found, and `lowered` to the stores that a call runs.
 """
 mutable struct FusedCode
     const call::Any
-    # Whether the function has no stage of its own and may hold arrays: it
-    # runs as it is written, with the list of the task open (see `run_scope`).
-    const scope::Bool
+    # Whether the function has no stage, and calls that the types of its
+    # code do not give: it runs as it is written (see `run_untyped`).
+    const untyped::Bool
     const program::FusedProgram
     const slots::Int
     # The world age that the code was last found to be right in, and what it
@@ -1089,15 +1024,13 @@ and no host code is called that has effects (see `has_effects`) and returns.
 function join_stages!(ir::RegionIR.IR)
     stages = stage_ops(ir)
     # Where every stage is in the code, and what no join goes across: a store
-    # into an array that exists, and a call of host code that may write one.
+    # into an array that exists.
     position, stores, count = Dict{RegionIR.Op, Int}(), Int[], 0
     RegionIR.walk(ir) do op
         count += 1
         if is_stage(ir, op)
             position[op] = count
             RegionIR.attributes(ir, op).into && push!(stores, count)
-        elseif is_host_call(ir, op) && has_effects(ir, op) && !never_returns(ir, op)
-            push!(stores, count)
         end
     end
     for later in stages
@@ -1460,21 +1393,23 @@ function compile_fused(@nospecialize(f), @nospecialize(signature), world::UInt, 
     dims_problems!(problems, ir)
     mark_stages!(ir, problems)
     marked = fused_text(ir)
-    # Code of the host only, such as the function called with arrays of the
-    # host: it runs as it is written. So does a function that may hold arrays
-    # and has no stage of its own, as one that only calls fused functions with
-    # values whose types its code does not give: it is a scope, in which the
-    # stages of what it calls are one list.
-    if isempty(stage_ops(ir))
-        scope = may_hold_arrays(Tuple{signature.parameters[1], signature.parameters[4].parameters...}, 0)
-        (scope || isempty(problems)) && return FusedCode(
-            nothing, scope, FusedProgram(), 0, world, followed_code(followed, entry, world)..., String[], before, marked, marked, before,
-        )
-    end
     join_stages!(ir)
     keep_arrays!(ir)
     stage_problems!(problems, ir)
-    lower_host_calls!(ir, problems)
+    if isempty(stage_ops(ir)) && isempty(problems)
+        # No stage in the code as the types give it. If the types show no
+        # array of the NPU, the function runs as it is written: it is code
+        # of the host, or its types say nothing of the values, as those of a
+        # network in a `Vector{Any}`, which may be arrays of the host (see
+        # `run_untyped`). With arrays of the NPU among its types it runs as
+        # it is written if nothing in it is a problem.
+        given = Tuple{signature.parameters[1], signature.parameters[4].parameters...}
+        shown = shows_arrays(given, 0)
+        (!shown || isempty(program_problems!(String[], ir, RegionIR.ROOT))) && return FusedCode(
+            nothing, !shown && may_hold_arrays(given, 0), FusedProgram(), 0, world, followed_code(followed, entry, world)..., String[],
+            before, marked, marked, before,
+        )
+    end
     program_problems!(problems, ir, RegionIR.ROOT)
     isempty(problems) || throw(
         ProgramError("the fused function `$(fused_name(f))` cannot be compiled:\n" * join(("  - " * p for p in first_of_lines(problems)), "\n"))
@@ -1632,8 +1567,7 @@ Run the fused function `f` as the code that the pass makes of its typed code
 """
 function run_fused(f::F, args::Vararg{Any, N}) where {F, N}
     code = current_code(f, args)
-    code.scope && return run_scope(code, f, args)
-    return code.call === nothing ? f(args...) : run_code(code, f, args)
+    return code.call === nothing ? run_untyped(code, f, args) : run_code(code, f, args)
 end
 # The code of `f` for `args` in the current world.
 @inline function current_code(f::F, args::Tuple) where {F}
@@ -1645,14 +1579,11 @@ end
 function run_code(code::FusedCode, f::F, args::Tuple) where {F}
     storage = task_local_storage()
     r = get!(Recorder, storage, RECORDER_KEY)::Recorder
-    r.depth == 0 || return run_nested(code, f, args, r)
+    (r.depth == 0 && r.untyped === nothing) || called_inside(r, f)
     flush!()
     kept = get!(() -> Kept(code.slots), r.keeps, code.program)::Kept
+    fill!(kept.counts, 0)
     r.kept = kept
-    # The call is one of those of the list: a call of the same function
-    # inside it, which the code may not show, takes other arrays.
-    empty!(r.nested)
-    entered!(r, kept)
     r.program, r.segment, r.depth = code.program, 0, 1
     Threads.atomic_add!(RECORDING, 1)
     try
@@ -1663,70 +1594,46 @@ function run_code(code::FusedCode, f::F, args::Tuple) where {F}
         abandon_recorded!(r)
         rethrow()
     finally
-        kept.active -= 1
         r.depth = 0
         reset!(r)
-        finish_kept!(r)
         Threads.atomic_sub!(RECORDING, 1)
     end
 end
 
-# A fused function that is called while the task has a list open, by a fused
-# function that did not inline it: its stages go to that list, which is
-# launched where the one that opened it ends or the host reads. Its kept
-# arrays are those of this call alone: a second call for the same list takes
-# others, as the stages of the first have not run.
-function run_nested(code::FusedCode, f::F, args::Tuple, r::Recorder) where {F}
-    kept = get!(() -> Kept(code.slots), r.keeps, code.program)::Kept
-    entered!(r, kept)
-    outer = r.kept
-    r.kept = kept
-    r.depth += 1
-    try
-        return call_compiled(code.call, f, r, map(entry_argument, args))
-    finally
-        kept.active -= 1
-        r.kept = outer
-        r.depth -= 1
-    end
+# A fused function with stages is called while another runs: by a function
+# under `@fuse` whose code does not give the types of what it calls, or by
+# host code that a fused function calls.
+@noinline function called_inside(r::Recorder, f)
+    outer = r.untyped === nothing ? "a fused function" : "`$(fused_name(r.untyped))`, a function under `@fuse`"
+    throw(
+        ProgramError(
+            "the fused function `$(fused_name(f))` was called by $outer whose code does not give the types of the \
+            arguments: a fused function calls fused functions with arguments of known types only, and their \
+            stages are then its own. Take `@fuse` off the function that calls it, so that `$(fused_name(f))` \
+            runs its launches when it returns, or pass it values whose types are known where it is called"
+        )
+    )
 end
 
 """
-    run_scope(code, f, args)
+    run_untyped(code, f, args)
 
-Run `f(args...)`, a fused function without a stage of its own, as it is
-written, with the list of the task open: the stages of the fused functions
-that it calls, and of the stores of operations in it, are one list. The list
-is launched where the host reads an array, when `f` returns, and when it
-throws: what was stored before an error is computed.
+Run `f(args...)`, a function under `@fuse` without a stage in its typed code,
+as it is written. With known types that is code of the host. If the types
+say nothing of the values (`code.untyped`), it may be a function for arrays
+of the host that keeps them in containers without types; if it does reach a
+fused function with stages, that is an error which names both.
 """
-function run_scope(code::FusedCode, f::F, args::Tuple) where {F}
-    storage = task_local_storage()
-    r = get!(Recorder, storage, RECORDER_KEY)::Recorder
-    # In a list that is open already, it is part of that one.
-    r.depth == 0 || return f(args...)
-    flush!()
-    empty!(r.nested)
-    r.program, r.segment, r.depth = code.program, 0, 1
+function run_untyped(code::FusedCode, f::F, args::Tuple) where {F}
+    code.untyped || return f(args...)
+    r = get!(Recorder, task_local_storage(), RECORDER_KEY)::Recorder
+    (r.depth == 0 && r.untyped === nothing) || return f(args...)
+    r.untyped = f
     Threads.atomic_add!(RECORDING, 1)
-    returned = false
     try
-        result = f(args...)
-        returned = true
-        flush_recorded!(r)
-        return result
-    catch
-        # The error of `f` is the one that is thrown: a list that cannot be
-        # launched after it leaves its arrays without defined contents.
-        returned || try
-            flush_recorded!(r)
-        catch
-        end
-        rethrow()
+        return f(args...)
     finally
-        r.depth = 0
-        reset!(r)
-        finish_kept!(r)
+        r.untyped = nothing
         Threads.atomic_sub!(RECORDING, 1)
     end
 end
@@ -1747,18 +1654,16 @@ body as it is written, compiled by the pass with `IRON.FUSE_PASS`, and
     # the statements of this function as well.
     (pending() !== nothing || DRY_RUN[] !== nothing) && return fusing(queued, args...)
     code = current_code(raw, args)
-    code.scope && return run_scope(code, raw, args)
+    code.call === nothing || return run_code(code, raw, args)
+    code.untyped && return run_untyped(code, raw, args)
     # Code of the host only: on the queue, which has nothing to collect of it.
-    code.call === nothing && return fusing(queued, args...)
-    return run_code(code, raw, args)
+    return fusing(queued, args...)
 end
 
 # A fused function called by another is part of the caller's, where the code
 # of the caller gives the types of the arguments: a generated function has a
-# body for those only. Where it does not, the call stays one, and what it
-# calls when it runs is the method for all types: the function is then
-# compiled for the types it gets, and adds its stages to the list that is open
-# (see `run_nested`).
+# body for those only. Where it does not, the call stays one, which is a
+# problem of the caller that names the line (see `program_problems!`).
 inlined_call(raw::F, args::Vararg{Any, N}) where {F, N} = run_fused(raw, args...)
 Base.Experimental.@overlay FusedMethodTable @generated function inlined_call(raw::F, args::Vararg{Any, N}) where {F, N}
     return :(raw(args...))

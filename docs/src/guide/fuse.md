@@ -63,30 +63,53 @@ The softmax is part of the last layer: `p` is an `NPUArray` of probabilities
 that the cores computed. The same function works on host arrays, where
 `@fuse` changes nothing.
 
-The products run when the expression ends, or earlier if the host reads one
-of their arrays. Errors appear there too. Products are collected for each
-task: a task that is spawned inside the expression needs an `@fuse` of its
-own.
+The products run when the function returns. Errors appear there too.
 
-A function under `@fuse` that calls other functions under `@fuse` collects
-their products as well. Put `@fuse` on a function that only calls others when
-what the calls compute should share launches: a loop over the layers of a
-network that are stored in a vector, with work on the host between two of
-them, is one such function. Without it every function that is called runs its
-own launches when it returns.
+## What a fused function holds
 
-If a function under `@fuse` throws, what it collected and has not run yet is
-dropped: an array that one of those stages was to store into has no defined
-contents then, and reading it is an error rather than an old value. A function
-that only calls others runs what was collected first, so what the calls
-before the error stored is there. That includes what the function that
-throws stored before it threw, when a function that only calls others called
-it: its stages are on that function's list.
+A function under `@fuse` holds:
 
-What a function under `@fuse` has collected is known to its task alone. A
-task that the function starts, or gives an array to, gets an error when it
-uses an array that a collected stage is still to store into; call
-`IRON.synchronize()` before the other task uses the array.
+- stores of matrix products, convolutions and broadcasts over arrays of the
+  NPU, the stages;
+- reads of fields and sizes, and arithmetic on integers and numbers;
+- checks that only throw, such as `size(x, 1) == n || error("...")`;
+- calls of other functions under `@fuse`, whose stages are then its own.
+
+It holds nothing else. Reading or writing an array on the host (`Array(x)`,
+`x[1]`, `IRON.on_host`), printing, starting a task and changing memory of the
+host are errors when the function is first called, which name the line. Do
+these in the function that calls the fused one, before or after the call: a
+call is one list of stages, launched when it returns.
+
+The types of what a fused function computes with must be known from the
+types of its arguments. Pass the arrays themselves, or a tuple, a named tuple
+or a typed structure of them. A network is a tuple of its layers:
+
+```julia
+@fuse layer!(y, l, x) = (y .= BFloat16.(relu.(l.W * x .+ l.b)); y)
+
+@fuse function forward!(hs, layers, x)
+    for (h, l) in zip(hs, layers)   # tuples: the loop is one stage for each layer
+        x = layer!(h, l, x)
+    end
+    return x
+end
+
+layers = ((W = W1, b = b1), (W = W2, b = b2), (W = W3, b = b3))
+forward!((h1, h2, y), layers, x)    # one launch
+```
+
+A function that keeps its layers in a `Vector{Any}`, or in a field without a
+type, is no fused function: take `@fuse` off it and leave it on the functions
+that it calls with the layers, where their types are known. Each of those
+calls runs its launches when it returns.
+
+If a function under `@fuse` throws, what it collected is dropped: an array
+that one of its stages was to store into has no defined contents then, and
+reading it is an error rather than an old value.
+
+A function under `@fuse` that is called with arrays of the host only runs as
+it is written.
 
 ## Storing into existing arrays
 

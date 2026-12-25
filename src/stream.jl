@@ -100,13 +100,8 @@ What the arrays of one buffer share: why its contents are not defined, if they
 are not (see [`NPUArray`](@ref)), with the work whose error that is, if it is
 one's; whether a lost run may still write it; which side has written it since the caches were
 synced; and the unfinished work that writes it last and that reads it since.
-`pending` is the list of stages of a task (see `src/fuse/transform.jl`) that
-holds a stage which is to store into the buffer and has not been launched,
-or `nothing`: only that task can launch it, so another task that uses the
-buffer would find what it held before (see [`IRON.check_pending`](@ref)).
 """
 mutable struct BufferState
-    pending::Any
     undefined::Union{Nothing, String}
     failed::Union{Nothing, Work}
     lost::Bool
@@ -115,7 +110,7 @@ mutable struct BufferState
     readers::Vector{Work}
 end
 
-BufferState() = BufferState(nothing, nothing, nothing, false, IN_SYNC, nothing, Work[])
+BufferState() = BufferState(nothing, nothing, false, IN_SYNC, nothing, Work[])
 
 # Say why the contents of the buffer are not defined, or with `nothing`, that they
 # are, and which work's error it is.
@@ -529,7 +524,6 @@ function submit_run!(prepare, start, context, arrays, writes, reads; reason::Abs
         check_context(context)
         for (a, w, r) in zip(arrays, writes, reads)
             a === nothing && continue
-            check_pending(a)
             w && check_memory(a)
             r && check_defined(a)
         end
@@ -601,27 +595,10 @@ end
 
 buffer_state(a) = getfield(a, :state)::BufferState
 
-"""
-    IRON.check_pending(a)
-
-Before the host or a launch uses the array `a`: if a stage that a fused
-function has collected, and that has not been launched, is to store into its
-buffer, the task that collected it launches its list now, and any other task
-gets an error. The stage is on the list of the task that runs the function,
-which another task cannot launch, so that task would read what the buffer
-held before the store. One load when nothing is pending.
-"""
-@inline function check_pending(a)
-    pending = buffer_state(a).pending
-    pending === nothing && return nothing
-    return pending_use(a, pending)
-end
-
 # Wait until the host may read `a`, or with `write`, write it, and make its host
 # mapping hold what the device stored last: also before a write, so that what the
 # host leaves as it is stays what the device has.
 function host_sync!(a; write::Bool = false)
-    check_pending(a)
     st = buffer_state(a)
     wait_host!(() -> sync_to_host!(st, a.bo), st, write)
     write && check_memory(a)
