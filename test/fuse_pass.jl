@@ -37,7 +37,7 @@ pass_quantized!(y, W, x, b, shift) = (y .= shift_round_saturate.(Int8, pass_relu
 # Fused functions that a fused function calls are part of it.
 @fuse pass_fused_layer(W, x, b) = BFloat16.(pass_relu.(W * x .+ b))
 @fuse pass_fused_two(W, V, x, b) = pass_fused_layer(V, pass_fused_layer(W, x, b), b)
-# A product that two stages use, one after the other or one in a branch.
+# A product that two stages use, and a stage in a branch.
 function pass_twice(W, x, b)
     h = W * x
     return BFloat16.(h .+ b), BFloat16.(pass_relu.(h))
@@ -119,12 +119,10 @@ end
         @test length(r.arrays) == 4 && all(map(===, r.arrays, (W, x, b, y)))
     end
 
-    # A loop: a stage every time around, with the arrays between the layers,
-    # and the last store reads the first argument again.
+    # A stage in a loop is an error: a function is one list of stages.
     Ws, bs = [pass_array(BFloat16, 16, 16) for _ in 1:3], [pass_array(BFloat16, 16) for _ in 1:3]
     y2 = pass_array(BFloat16, 16, 4)
-    looped = compile_fused(pass_layers!, typeof((y2, x, Ws, bs)))
-    @test length(looped.stages) == 2
+    @test_throws r"the stage at .*fuse_pass.jl:\d+.* is in a loop" compile_fused(pass_layers!, typeof((y2, x, Ws, bs)))
 
     # A type that is an argument is known to the pass.
     typed = compile_fused(pass_typed, IRON.types_of((W, x, BFloat16)))
@@ -151,10 +149,10 @@ end
 
     # A product that more than one stage uses, or one stage and other code,
     # is a stage of its own and is computed once.
-    for code in (compile_fused(pass_twice, typeof((W, x, b))), compile_fused(pass_branch, typeof((W, x, b, 2))))
-        @test count(" * ", code.after) == 1
-        @test occursin(r"of = %\d+ \* %\d+, f = (identity|p -> pass_relu\(p \+ %\d+\)), into = false, kept = true", code.after)
-    end
+    code = compile_fused(pass_twice, typeof((W, x, b)))
+    @test count(" * ", code.after) == 1
+    @test occursin(r"of = %\d+ \* %\d+, f = (identity|p -> pass_relu\(p \+ %\d+\)), into = false, kept = true", code.after)
+    @test_throws r"the stage at .*fuse_pass.jl:\d+ is in a branch" compile_fused(pass_branch, typeof((W, x, b, 2)))
     # The column sums of an array that is used again later have no operation
     # to run with.
     @test_throws "`sum` at" compile_fused(pass_later, typeof((W, x, b)))
@@ -1019,7 +1017,7 @@ pass_same(a, b) = length(a) == length(b) && all(splat(===), zip(a, b))
     @test_throws r"the fused function `pass_inner!` was called by `pass_all_untyped!`, a function under `@fuse` whose code does not give" pass_lists(() -> pass_all_untyped!(Any[layers, x]))
     # With an array of the NPU among its arguments, that is an error when
     # the function is compiled, which names the lines.
-    @test_throws r"the call of `pass_inner!` at .*fuse_pass.jl:\d+ has arguments of the types \(Any, Any, Any\)" pass_lists(() -> pass_untyped!(layers, x))
+    @test_throws r"the body of the `for` loop, or the function without a name, at .*fuse_pass.jl:\d+ is called with .* \(Tuple{Any}, Any\).*Loop over a tuple"s pass_lists(() -> pass_untyped!(layers, x))
     host = Any[(zeros(Float32, 16, 32), rand(Float32, 16, 16)), (zeros(Float32, 16, 32), rand(Float32, 16, 16))]
     hx = rand(Float32, 16, 32)
     result, lists = pass_lists(() -> pass_all_untyped!(Any[host, hx]))
@@ -1194,4 +1192,199 @@ end
     @test length(only(lists)) == 2
     launch = only(planned(only(lists)))
     @test length(launch.stages) == 2 && length(launch.arrays) == 6
+end
+
+# A fused function is one list of stages for the types of its arguments.
+@fuse pass_layer!(h, l, x) = (h .= BFloat16.(pass_relu.(l.W * x .+ l.b)); h)
+@fuse function pass_network!(hs, layers, x)
+    for (h, l) in zip(hs, layers)
+        x = pass_layer!(h, l, x)
+    end
+    return x
+end
+@fuse function pass_counted!(hs, layers, x)
+    last = 0
+    for (i, l) in enumerate(layers)
+        x = pass_layer!(hs[i], l, x)
+        last = i
+    end
+    return x, last
+end
+@fuse function pass_counted_zip!(hs, layers, x)
+    last = 0
+    for (i, (h, l)) in enumerate(zip(hs, layers))
+        x = pass_layer!(h, l, x)
+        last += i - last
+    end
+    return x, last
+end
+@fuse function pass_nested_loops!(hs, layers, x)
+    for h in hs
+        for l in layers
+            h .= BFloat16.(l.W * x)
+        end
+    end
+    return x
+end
+@fuse function pass_vector_loop!(hs::Vector, layers::Vector, x)
+    for (h, l) in zip(hs, layers)
+        x = pass_layer!(h, l, x)
+    end
+    return x
+end
+@fuse function pass_range_loop!(h, l, x, n)
+    for _ in 1:n
+        pass_layer!(h, l, x)
+    end
+    return h
+end
+@fuse function pass_broken_loop!(hs, layers, x)
+    for (h, l) in zip(hs, layers)
+        x = pass_layer!(h, l, x)
+        size(x, 1) > 8 && break
+    end
+    return x
+end
+@fuse function pass_branch!(y, W, x, flag)
+    if flag
+        y .= BFloat16.(W * x)
+    else
+        y .= BFloat16.(pass_relu.(W * x))
+    end
+    return y
+end
+@fuse pass_branch_number!(y, W, x, n) = (y .= BFloat16.((W * x) .* Float32(n > 2 ? n : 2 * n)); y)
+@fuse pass_by_type!(y, W, x, f::F) where {F} = (f === identity ? (y .= BFloat16.(W * x)) : (y .= BFloat16.(f.(W * x))); y)
+
+@testset "one list of stages for a call" begin
+    x = pass_array(BFloat16, 16, 32)
+    hs = (pass_array(BFloat16, 16, 32), pass_array(BFloat16, 16, 32), pass_array(BFloat16, 16, 32))
+    layer(T = BFloat16) = (W = pass_array(T, 16, 16), b = pass_array(BFloat16, 16))
+    same = (layer(), layer(), layer())
+    # A `for` loop over tuples is a stage for each element: with layers of
+    # one type, and of different types.
+    for layers in (same, (layer(), (W = pass_array(BFloat16, 16, 16), b = 2.0f0), layer()))
+        code = pass_code(pass_network!, hs, layers, x)
+        @test length(code.stages) == 3 && !occursin("core.loop", code.lowered)
+        result, lists = pass_lists(() -> pass_network!(hs, layers, x))
+        @test result === hs[3] && pass_same(map(first, only(lists)), collect(hs))
+        @test IRON.operation_of(last(only(lists)[3])).a === layers[3].W
+        @test IRON.operation_of(last(only(lists)[2])).b === hs[1]
+    end
+    # A network of many layers.
+    many, outs = ntuple(_ -> layer(), 40), ntuple(_ -> pass_array(BFloat16, 16, 32), 40)
+    result, lists = pass_lists(() -> pass_network!(outs, many, x))
+    @test result === outs[40] && pass_same(map(first, only(lists)), collect(outs))
+    # `enumerate` of `zip`, as stages.
+    (result, n), lists = pass_lists(() -> pass_counted_zip!(hs, same, x))
+    @test result === hs[3] && n == 3 && length(only(lists)) == 3
+    # A variable that the loop assigns is one of the function afterwards.
+    (result, n), lists = pass_lists(() -> pass_counted!(hs, same, x))
+    @test result === hs[3] && n == 3 && length(only(lists)) == 3
+    # A loop in a loop.
+    _, lists = pass_lists(() -> pass_nested_loops!(hs[1:2], same, x))
+    @test length(only(lists)) == 6
+    # The same function with arrays of the host.
+    host = ((W = rand(Float32, 4, 4), b = rand(Float32, 4)), (W = rand(Float32, 4, 4), b = rand(Float32, 4)))
+    hx, hh = rand(Float32, 4, 2), (zeros(Float32, 4, 2), zeros(Float32, 4, 2))
+    result, lists = pass_lists(() -> pass_network!(hh, host, hx))
+    rounded(a) = Float32.(BFloat16.(a))
+    @test isempty(lists) && result == rounded(pass_relu.(host[2].W * rounded(pass_relu.(host[1].W * hx .+ host[1].b)) .+ host[2].b))
+
+    # A loop over anything else, and one that is left early, is an error
+    # that says which loops are stages.
+    @test_throws r"the stage at .*fuse_pass.jl:\d+.* is in a loop.*make the layers a tuple"s pass_lists(() -> pass_vector_loop!(collect(hs), collect(same), x))
+    @test_throws r"the stage at .*fuse_pass.jl:\d+.* is in a loop" pass_lists(() -> pass_range_loop!(hs[1], same[1], x, 2))
+    @test_throws r"the stage at .*fuse_pass.jl:\d+.* is in a loop" pass_lists(() -> pass_broken_loop!(hs, same, x))
+    # So is a stage in a branch on a value of the call.
+    y, W = hs[1], same[1].W
+    @test_throws r"the stage at .*fuse_pass.jl:\d+ is in a branch on a value that is known only when the function runs" pass_lists(() -> pass_branch!(y, W, x, true))
+    # A branch that computes a number, and one that a type decides, are none.
+    _, lists = pass_lists(() -> pass_branch_number!(y, W, x, 3))
+    @test length(only(lists)) == 1
+    for f in (identity, pass_relu)
+        _, lists = pass_lists(() -> pass_by_type!(y, W, x, f))
+        @test length(only(lists)) == 1
+    end
+end
+
+@testset "`for` loops as calls for each element" begin
+    unrolled(ex, names...) = Core.eval(@__MODULE__, Expr(:->, Expr(:tuple, names...), IRON.unrolled_loops(ex, collect(Symbol, names))))
+    # What a loop assigns is assigned after it, and what is its own is not.
+    f = unrolled(
+        :(
+            for v in vs
+                s += v; t = 2v
+            end; s
+        ), :vs, :s
+    )
+    @test Base.invokelatest(f, (1, 2.0, 3), 0) === 6.0 && Base.invokelatest(f, [1, 2, 3], 0) === 6
+    f = unrolled(
+        :(
+            n = 0; for (i, (a, b)) in enumerate(zip(as, bs))
+                n += i * (a + b)
+            end; n
+        ), :as, :bs
+    )
+    @test Base.invokelatest(f, (1, 2), (3.0, 4)) === 16.0
+    # `zip` ends with the shortest, and a long tuple is no other case.
+    @test Base.invokelatest(f, (1, 2, 5), (3.0, 4)) === 16.0 && Base.invokelatest(f, (), (3.0, 4)) === 0
+    @test Base.invokelatest(f, ntuple(identity, 40), ntuple(identity, 40)) === sum(2i^2 for i in 1:40)
+    # A variable that is only read, and assigned again after the loop.
+    f = unrolled(
+        :(
+            k = 2; for v in vs
+                s += k * v
+            end; k = 5; s + k
+        ), :vs, :s
+    )
+    @test Base.invokelatest(f, (1, 2), 0) === 11
+    # Loops that stay as they are written: left early, over two variables,
+    # and with a variable that has no value before.
+    for ex in (
+            :(
+                for v in vs
+                    v > 1 && break; s += v
+                end
+            ), :(
+                for v in vs, w in vs
+                    s += v
+                end
+            ), :(
+                for v in vs
+                    z = v
+                end; z = 1
+            ),
+        )
+        @test IRON.unrolled_loops(ex, [:vs, :s]) == ex
+    end
+    f = unrolled(
+        :(
+            for v in vs
+                v > 1 && break; s += v
+            end; s
+        ), :vs, :s
+    )
+    @test Base.invokelatest(f, (1, 2, 3), 0) === 1
+    # A loop in a loop, and one in a branch.
+    f = unrolled(
+        :(
+            for v in vs
+                for w in v
+                    s += w
+                end
+            end; s
+        ), :vs, :s
+    )
+    @test Base.invokelatest(f, ((1, 2), (3.0,)), 0) === 6.0
+    f = unrolled(
+        :(
+            if c
+                for v in vs
+                    s += v
+                end
+            end; s
+        ), :vs, :s, :c
+    )
+    @test Base.invokelatest(f, (1, 2), 0, true) === 3 && Base.invokelatest(f, (1, 2), 0, false) === 0
 end

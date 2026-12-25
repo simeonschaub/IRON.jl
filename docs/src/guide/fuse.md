@@ -81,6 +81,16 @@ host are errors when the function is first called, which name the line. Do
 these in the function that calls the fused one, before or after the call: a
 call is one list of stages, launched when it returns.
 
+A fused function is one list of stages, which the types of its arguments
+give. A stage can therefore not stand in a branch on a value (`if training`),
+in a `while` loop, in a loop over a `Vector` or a range, or in a loop with
+`break` or `continue`. A `for` loop over a tuple, or over `zip` or `enumerate`
+of tuples, that is written in the fused function itself is a stage for each
+element, whether the elements have one type or several. What a type decides,
+such as a method for each kind of layer or a function passed as an argument,
+is no branch. Anything else is decided in the function that calls the fused
+one.
+
 The types of what a fused function computes with must be known from the
 types of its arguments. Pass the arrays themselves, or a tuple, a named tuple
 or a typed structure of them. A network is a tuple of its layers:
@@ -99,7 +109,7 @@ layers = ((W = W1, b = b1), (W = W2, b = b2), (W = W3, b = b3))
 forward!((h1, h2, y), layers, x)    # one launch
 ```
 
-A function that keeps its layers in a `Vector{Any}`, or in a field without a
+A function that keeps its layers in a `Vector`, or in a field without a
 type, is no fused function: take `@fuse` off it and leave it on the functions
 that it calls with the layers, where their types are known. Each of those
 calls runs its launches when it returns.

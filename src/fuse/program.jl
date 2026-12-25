@@ -226,28 +226,19 @@ Base.show(io::IO, ::Site{T, L}) where {T, L} = (print(io, "stage "); show_tree(i
 
 # --- what the compiled code calls ---------------------------------------------------------------
 
-# The arrays that a function keeps between calls, of one task: for every slot
-# those of the times the code came by it in one call, and how often it has in
-# this one.
+# The arrays that a function keeps between calls, of one task: one for every
+# slot, as a stage runs once in a call.
 struct Kept
-    arrays::Vector{Vector{NPUArray}}
-    counts::Vector{Int}
+    arrays::Vector{Union{Nothing, NPUArray}}
 end
-Kept(slots::Int) = Kept([NPUArray[] for _ in 1:slots], zeros(Int, slots))
+Kept(slots::Int) = Kept(Union{Nothing, NPUArray}[nothing for _ in 1:slots])
 
 function kept!(k::Kept, slot::Int, ::Type{T}, dims::Dims{N}) where {T, N}
-    n = (k.counts[slot] += 1)
-    list = k.arrays[slot]
-    if n <= length(list)
-        a = list[n]
-        (a isa NPUArray{T, N} && size(a) == dims) && return a
-        # Another size than the call before: the old array stays with the
-        # launches that still use it.
-        return list[n] = fresh_array(T, dims)
-    end
-    a = fresh_array(T, dims)
-    push!(list, a)
-    return a
+    a = k.arrays[slot]
+    (a isa NPUArray{T, N} && size(a) == dims) && return a
+    # Another size than the call before: the old array stays with the
+    # launches that still use it.
+    return k.arrays[slot] = fresh_array(T, dims)
 end
 
 # The stage of `site` with the result in a new array, or with `slot > 0` in one
@@ -380,8 +371,24 @@ const IRON_EXTENSIONS = joinpath(dirname(IRON_SOURCE), "ext")
 
 # The line of the fused function that `op` is on: the outermost frame that is
 # code of the user's, and after it those of the functions it was inlined from.
+# Code of a fused function that this one calls has no frames: its line is that
+# of the code before it.
 function program_line(ir::RegionIR.IR, op::RegionIR.Op)
     ir.ext isa RegionIR.JuliaInfo || return "an unknown line"
+    lines = user_lines(ir, op)
+    if isempty(lines)
+        passed = false
+        RegionIR.walk(ir) do other
+            passed |= other == op
+            before = passed ? String[] : user_lines(ir, other)
+            isempty(before) || (lines = before[1:1])
+            return nothing
+        end
+    end
+    isempty(lines) && return "an unknown line"
+    return length(lines) == 1 ? only(lines) : string(first(lines), " (in the function called there, at ", join(lines[2:end], ", "), ")")
+end
+function user_lines(ir::RegionIR.IR, op::RegionIR.Op)
     lines = String[]
     for frame in RegionIR.source_location(ir, op)
         file = string(frame.file)
@@ -389,8 +396,7 @@ function program_line(ir::RegionIR.IR, op::RegionIR.Op)
         line = string(file, ":", frame.line)
         (isempty(lines) || last(lines) != line) && push!(lines, line)
     end
-    isempty(lines) && return "an unknown line"
-    return length(lines) == 1 ? only(lines) : string(first(lines), " (in the function called there, at ", join(lines[2:end], ", "), ")")
+    return lines
 end
 
 struct ProgramError <: Exception
@@ -536,18 +542,6 @@ function tree_type!(leaves::Vector{Any}, tree)
     children = Tuple{Any[tree_type!(leaves, c) for c in tree[3]]...}
     return kind === :bc ? Bc{tree[2], children} : kind === :lz ? Lz{tree[2], children} :
         kind === :fz ? Fz{tree[2], children} : Op{tree[2], children}
-end
-
-# Whether code of the region `to` runs once at most for every time that code of
-# `from` runs: `to` is `from` or inside it, and in no loop that `from` is not in.
-function runs_once_before(ir::RegionIR.IR, from::RegionIR.Region, to::RegionIR.Region)
-    r = to
-    while r != from
-        r == RegionIR.ROOT && return false
-        RegionIR.kind(ir, RegionIR.owner(ir, r)) in (k"core.if", k"core.block") || return false
-        r = RegionIR.parent_region(ir, r)
-    end
-    return true
 end
 
 # Whether everything that uses the array `v` is a stage or reads its size: it
@@ -698,6 +692,13 @@ function program_problems!(problems::Vector{String}, ir::RegionIR.IR, region::Re
                 push!(
                     problems, "the call at $line is of a function that the types of the arguments do not give: $UNTYPED. \
                     $TYPED_PART"
+                )
+            elseif RegionIR.kind(ir, op) == k"julia.call" && f isa Function && startswith(string(nameof(f)), "#")
+                push!(
+                    problems, "the body of the `for` loop, or the function without a name, at $line is called with the \
+                    variables of the function and an element of the types ($(join(map(type, args), ", "))), which do not give its stages: \
+                    $UNTYPED. Loop over a tuple, whose elements each have a type, or loop in the function that \
+                    calls the fused one"
                 )
             elseif RegionIR.kind(ir, op) == k"julia.call" && !(f isa Core.Builtin)
                 push!(
@@ -1017,9 +1018,9 @@ twice, as in `t .* 2 .+ t`, where the operation would be computed for each
 computed once).
 A stage that stores into an array which its expression then reads does so by
 way of another array (see `joined_store!`).
-The two run equally often, and nothing between them writes an array that
-exists, which may be one that the expression reads: no stage stores into one,
-and no host code is called that has effects (see `has_effects`) and returns.
+No stage between the two stores into an array that exists, which may be one
+that the expression reads. The two run equally often, as all stages of a
+function do (see `fixed_problems!`).
 """
 function join_stages!(ir::RegionIR.IR)
     stages = stage_ops(ir)
@@ -1044,7 +1045,6 @@ function join_stages!(ir::RegionIR.IR)
             (earlier !== nothing && is_stage(ir, earlier) && earlier != later) || return nothing
             RegionIR.attributes(ir, earlier).into && return nothing
             all(==(later), RegionIR.users(ir, o)) || return nothing
-            runs_once_before(ir, RegionIR.def_region(ir, o), region) || return nothing
             any(i -> position[earlier] < i < position[later], stores) && return nothing
             return earlier
         end
@@ -1081,11 +1081,6 @@ function join_stages!(ir::RegionIR.IR)
     return ir
 end
 
-# Whether the call `op` always throws, as its type says. No stage after it
-# runs then, so a stage may be joined across it: its array is one that only
-# the later stage uses.
-never_returns(ir::RegionIR.IR, op::RegionIR.Op) = !isempty(RegionIR.results(ir, op)) && all(r -> RegionIR.type(ir, r) === Union{}, RegionIR.results(ir, op))
-
 # Whether `tree` has a function of whole columns (see `fuses`).
 function has_columns(tree)
     kind = tree[1]
@@ -1116,6 +1111,54 @@ function dims_problems!(problems::Vector{String}, ir::RegionIR.IR)
         )
     end
     return problems
+end
+
+# A fused function is one list of stages for the types of its arguments:
+# every stage runs once in a call that does not throw. A stage in a loop, or
+# in a branch whose other side does more than throw, is a problem.
+function fixed_problems!(problems::Vector{String}, ir::RegionIR.IR)
+    # The regions around each stage, from the innermost out, with the
+    # operations that own them.
+    around = map(stage_ops(ir)) do op
+        found = Tuple{RegionIR.Op, RegionIR.Region}[]
+        region = RegionIR.def_region(ir, RegionIR.result(ir, op))
+        while region != RegionIR.ROOT
+            push!(found, (RegionIR.owner(ir, region), region))
+            region = RegionIR.parent_region(ir, region)
+        end
+        op => found
+    end
+    is_loop(owner) = RegionIR.kind(ir, owner) in (k"core.loop", k"scf.for", k"scf.while")
+    for (op, found) in around
+        line = program_line(ir, op)
+        at = findfirst(found) do (owner, region)
+            is_loop(owner) || (RegionIR.kind(ir, owner) == k"core.if" && any(other -> other != region && !throws(ir, other), RegionIR.regions(ir, owner)))
+        end
+        at === nothing && continue
+        # A loop is a branch on whether it runs at all, with the code of its
+        # first time round, and the loop in it.
+        looped = any(o -> is_loop(o[1]), found) || any(around) do (_, others)
+            i = findfirst(==(found[at]), others)
+            i !== nothing && any(o -> is_loop(o[1]), others[1:(i - 1)])
+        end
+        if looped
+            push!(
+                problems, "the stage at $line is in a loop: a fused function is one list of stages, which the \
+                types of its arguments give. A `for` loop over a tuple, or over `zip` or `enumerate` of tuples, \
+                that is written in the fused function itself is a stage for each element. A loop over a \
+                `Vector` or a range, a `while` loop and one with `break` or `continue` are not: make the layers \
+                a tuple, or loop in the function that calls the fused one"
+            )
+        else
+            push!(
+                problems, "the stage at $line is in a branch on a value that is known only when the function \
+                runs: a fused function is one list of stages, which the types of its arguments give. Decide by \
+                a type (a method for each, or a function passed as an argument), or branch in the function \
+                that calls the fused one. A check that only throws may stay"
+            )
+        end
+    end
+    return unique!(problems)
 end
 
 # A function of an operation (see `fuses`) that has no operation to run with,
@@ -1392,6 +1435,7 @@ function compile_fused(@nospecialize(f), @nospecialize(signature), world::UInt, 
     problems = String[]
     dims_problems!(problems, ir)
     mark_stages!(ir, problems)
+    fixed_problems!(problems, ir)
     marked = fused_text(ir)
     join_stages!(ir)
     keep_arrays!(ir)
@@ -1519,7 +1563,7 @@ end
 # Forget all compiled code and the lists of launches: when a session begins.
 function forget_compiled!()
     @lock COMPILE_LOCK (@atomic CODE_TABLE.slots = IdDict{Any, Base.RefValue{Any}}())
-    @lock LONE_STAGES.lock (empty!(LONE_STAGES.last); empty!(LONE_STAGES.entries))
+    @lock LONE_STAGES.lock (LONE_STAGES.last = nothing; empty!(LONE_STAGES.entries))
     return nothing
 end
 # How often a fused function was compiled, for tests.
@@ -1581,10 +1625,8 @@ function run_code(code::FusedCode, f::F, args::Tuple) where {F}
     r = get!(Recorder, storage, RECORDER_KEY)::Recorder
     (r.depth == 0 && r.untyped === nothing) || called_inside(r, f)
     flush!()
-    kept = get!(() -> Kept(code.slots), r.keeps, code.program)::Kept
-    fill!(kept.counts, 0)
-    r.kept = kept
-    r.program, r.segment, r.depth = code.program, 0, 1
+    r.kept = get!(() -> Kept(code.slots), r.keeps, code.program)::Kept
+    r.program, r.depth = code.program, 1
     Threads.atomic_add!(RECORDING, 1)
     try
         result = call_compiled(code.call, f, r, map(entry_argument, args))
