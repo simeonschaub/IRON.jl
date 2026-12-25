@@ -379,6 +379,12 @@ build that was just stored is such an entry, so it would go before every
 design that any session has loaded, and the session after this one would
 build it again. So a build is read once after it is stored, which makes it
 the entry that was read last.
+
+That holds for the store that CompilerCaching keeps itself, which Julia 1.13
+and earlier use: it has written an entry when `put!` returns. The store of a
+Julia that has one of its own queues its writes and has no way to wait for
+them, so the read may come before the entry is there, and then changes
+nothing.
 """
 function cached_build(build, namespace::AbstractString, fields...; schema::Integer)
     built = false
