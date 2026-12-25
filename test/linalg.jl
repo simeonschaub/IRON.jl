@@ -819,6 +819,16 @@ overlaid_activation(x) = overlaid_helper(x) - x
     @test IRON.shares_launch([stores], MatMulOp(nothing, z, s, h, NPUArray[]))
     @test !IRON.shares_launch([stores], MatMulOp(nothing, z, s, reshape(reshape(h, 64 * 64), 64, 64), NPUArray[]))
     @test IRON.shares_launch([stores], MatMulOp(nothing, z, s, reshape(reshape(x, 64 * 64), 64, 64), NPUArray[]))
+    # So does one that stores into what one before it reads, in either operand or an
+    # argument, and through the same array or another of the buffer: a launch reads
+    # its operands as it stores.
+    v = host_array(BFloat16, 64)
+    fused, _, arguments = fuse(Broadcast.instantiate(Broadcast.broadcasted(+, lazy_product(w, x), v)))
+    reads = MatMulOp(fused, z, w, x, arguments)
+    for y in (w, x), c in (y, reshape(reshape(y, 64 * 64), 64, 64))
+        @test !IRON.shares_launch([reads], MatMulOp(nothing, c, s, h, NPUArray[]))
+    end
+    @test IRON.clashes([reads], MatMulOp(nothing, reshape(v, 64, 1), s, host_array(BFloat16, 64, 1), NPUArray[]))
     # Nor do two that store into one buffer through two arrays, since a launch stores
     # its results one after another, some from copies it pads.
     ops = collected_ops() do

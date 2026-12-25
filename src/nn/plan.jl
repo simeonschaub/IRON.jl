@@ -61,7 +61,7 @@ end
 # weights and fused arrays are packed on the host before the launch, so none may be
 # what an op of the launch stores.
 shares_launch(launch, op::ConvOp) =
-    all(x -> x isa ConvOp, launch) && !reads_other_store(launch, op) &&
+    all(x -> x isa ConvOp, launch) && !clashes(launch, op) &&
     !any(x -> any(a -> same_buffer(a, x.y), packed_arrays(op)), launch) &&
     conv_layout(ConvOp[launch; op]) !== nothing
 packed_arrays(op::ConvOp) = NPUArray[op.w, (x for x in op.arguments if x isa NPUArray)...]

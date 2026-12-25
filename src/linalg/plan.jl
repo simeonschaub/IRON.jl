@@ -765,7 +765,8 @@ out of order.
 Consecutive products run as one launch where they can share a design: products of
 `BFloat16` matrices with the same number of columns, of which none takes a padded
 copy of another's result, reads one through another array of its buffer, such as
-a `reshape`, or stores into the buffer of another's result. Consecutive
+a `reshape`, or stores into the buffer of another's result or of an operand of one
+before it. Consecutive
 convolutions of batches of one size run as one launch of their own, under the same
 conditions, and none of their weights or fused arrays may be what another of the
 launch stores, since those are packed on the host before the launch. Others run as
@@ -808,17 +809,20 @@ end
 
 # Whether `op` can run in one launch with the ops `launch`.
 shares_launch(launch, op::MatMulOp) =
-    all(x -> x isa MatMulOp, launch) && !reads_other_store(launch, op) &&
+    all(x -> x isa MatMulOp, launch) && !clashes(launch, op) &&
     launch_layout(MatMulOp[launch; op]) !== nothing
 
-# Whether `op` reads or stores a buffer that an op of `launch` stores into through
-# another array, such as a `reshape`: a launch knows what its ops store by the array,
-# reads a copy made before it starts of an array it pads, and stores the results of
-# its ops one after another, those that it pads from copies.
-function reads_other_store(launch, op)
+# Whether `op` stores into a buffer that an op of `launch` reads, or reads or stores
+# one that an op of `launch` stores into through another array, such as a `reshape`.
+# A launch reads the operands of its ops as it stores the results of others. It knows
+# what its ops store by the array, reads a copy made before it starts of an array it
+# pads, and stores the results that it pads from copies, one after another.
+function clashes(launch, op)
+    c = destination(op)
+    any(x -> any(r -> same_buffer(r, c), read_arrays(x)), launch) && return true
     stored = NPUArray[destination(x) for x in launch]
-    return any(push!(read_arrays(op), destination(op))) do r
-        any(c -> c !== r && same_buffer(c, r), stored)
+    return any(push!(read_arrays(op), c)) do r
+        any(s -> s !== r && same_buffer(s, r), stored)
     end
 end
 read_arrays(op::MatMulOp) = NPUArray[storage(op.a), storage(op.b), (x for x in op.arguments if x isa NPUArray)...]

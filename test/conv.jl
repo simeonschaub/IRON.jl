@@ -159,6 +159,10 @@ end
     w3, y3 = host_array(BFloat16, 5, 5, 1, 200), host_array(BFloat16, 5, 5, 200, 8)
     @test shares_launch([op(x1, w1, y1)], op(x2, w3, y3; fused = biased, arguments = [host_array(BFloat16, 1, 1, 200)]))
     @test !shares_launch([op(x1, w1, y1)], op(x2, w3, y3; fused = biased, arguments = [y1]))
+    # Nor one that stores into the images or the weights that one before it reads.
+    for read in (x1, w1), c in (read, reshape(read, size(read)))
+        @test IRON.clashes([op(x1, w1, y1)], op(x2, w3, c))
+    end
     # A plan is built in a directory of its own, which is removed. Its buffers
     # are the NPU's.
     npu_present() && mktempdir() do dir
