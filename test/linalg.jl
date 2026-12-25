@@ -1343,8 +1343,7 @@ collected(_) = (GC.gc(); GC.gc(); FREED[])
 
 @testset "parts of an array on the host" begin
     # The array is kept while the function has its memory, also where nothing
-    # else is done with it after the call. This passes without the `GC.@preserve`
-    # of `on_host` as well: no collection freed the array there either.
+    # else is done with it after the call.
     FREED[] = 0
     kept() = @inline IRON.on_host(collected, counted_array(); read = false, write = false)
     @test kept() == 0
