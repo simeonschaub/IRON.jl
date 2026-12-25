@@ -155,6 +155,13 @@ end
     @test which(similar, Tuple{MatMul, Type{BFloat16}}).module === IRON
 end
 
+# The ops that `f` collects under `@fuse`, which are not run.
+function collected_ops(f)
+    queue = Any[]
+    task_local_storage(f, IRON.PENDING_KEY, queue)
+    return queue
+end
+
 @testset "fused functions" begin
     A, B = host_array(BFloat16, 64, 128), host_array(BFloat16, 128, 256)
     bias, other = host_array(BFloat16, 64), host_array(BFloat16, 64)
@@ -209,6 +216,15 @@ end
     @test_throws "only fused into a matrix product" relu.(bias)
     @test_throws "only fused into a matrix product" bias .+ other
     @test_throws "cannot be one of its operands" mul!(A, A, host_array(BFloat16, 128, 128))
+    # Nor an array of the buffer of one, which the launch would read as it stores into it.
+    @test_throws "cannot be one of its operands" mul!(reshape(reshape(A, length(A)), size(A)), A, host_array(BFloat16, 128, 128))
+    @test_throws "cannot be one of its operands" @fuse reshape(A, 64, 128) .= BFloat16.(A * host_array(BFloat16, 128, 128))
+    # A number fused into a product is no array of any buffer.
+    c, v = host_array(Float32, 64, 128), host_array(BFloat16, 64)
+    @test length(collected_ops(() -> (@fuse c .= (A * host_array(BFloat16, 128, 128)) .* BFloat16(0.5)))) == 1
+    @test length(collected_ops(() -> (@fuse c .= max.(A * host_array(BFloat16, 128, 128) .+ v, BFloat16(0.25))))) == 1
+    W8, x8, d8 = host_array(Int8, 64, 128), host_array(Int8, 128, 64), host_array(Int8, 64, 64)
+    @test length(collected_ops(() -> (@fuse d8 .= shift_round_saturate.(Int8, W8 * x8 .+ Int32(-3), 7)))) == 1
     @test_throws DimensionMismatch mul!(host_array(Float32, 64, 64), A, B)
 end
 
@@ -794,6 +810,47 @@ overlaid_activation(x) = overlaid_helper(x) - x
     IRON.empty_plans!()
     @test isempty(IRON.FUSED_WORLDS) && isempty(IRON.MATMUL_PLANS)
 
+    # A product that reads what one before it stores, through another array of
+    # its buffer, runs in a launch after it: a launch knows of its arrays, not of
+    # their buffers.
+    w, x, s, h = (host_array(BFloat16, 64, 64) for _ in 1:4)
+    z = host_array(Float32, 64, 64)
+    stores = MatMulOp(nothing, h, w, x, NPUArray[])
+    @test IRON.shares_launch([stores], MatMulOp(nothing, z, s, h, NPUArray[]))
+    @test !IRON.shares_launch([stores], MatMulOp(nothing, z, s, reshape(reshape(h, 64 * 64), 64, 64), NPUArray[]))
+    @test IRON.shares_launch([stores], MatMulOp(nothing, z, s, reshape(reshape(x, 64 * 64), 64, 64), NPUArray[]))
+    # So does one that stores into what one before it reads, in either operand or an
+    # argument, and through the same array or another of the buffer: a launch reads
+    # its operands as it stores.
+    v = host_array(BFloat16, 64)
+    fused, _, arguments = fuse(Broadcast.instantiate(Broadcast.broadcasted(+, lazy_product(w, x), v)))
+    reads = MatMulOp(fused, z, w, x, arguments)
+    for y in (w, x), c in (y, reshape(reshape(y, 64 * 64), 64, 64))
+        @test !IRON.shares_launch([reads], MatMulOp(nothing, c, s, h, NPUArray[]))
+    end
+    @test IRON.clashes([reads], MatMulOp(nothing, reshape(v, 64, 1), s, host_array(BFloat16, 64, 1), NPUArray[]))
+    # Nor do two that store into one buffer through two arrays, since a launch stores
+    # its results one after another, some from copies it pads.
+    ops = collected_ops() do
+        a, b, h = host_array(BFloat16, 32, 64), host_array(BFloat16, 64, 64), host_array(BFloat16, 32, 64)
+        c = host_array(Float32, 32, 64)
+        @fuse begin
+            h .= BFloat16.(a * b)
+            mul!(c, host_array(BFloat16, 32, 64), host_array(BFloat16, 64, 64))
+            reshape(c, 32, 64) .= NNlib.softmax(host_array(BFloat16, 32, 64) * host_array(BFloat16, 64, 64); dims = 1)
+        end
+    end
+    @test length(ops) == 3 && IRON.shares_launch(ops[1:1], ops[2]) && !IRON.shares_launch(ops[1:2], ops[3])
+
+    # A plan is built in a directory of its own, which is removed.
+    mktempdir() do dir
+        withenv("TMPDIR" => dir) do
+            product = MatMulOp(nothing, (host_array(BFloat16, 64, 64) for _ in 1:3)..., NPUArray[])
+            redirect_stdio(() -> IRON.matmul_plan([product]); stdout = devnull, stderr = devnull)
+        end
+        @test isempty(readdir(dir))
+    end
+
     # The products an expression collects are its task's own.
     seen = Threads.Atomic{Int}(0)
     @sync for _ in 1:16
@@ -1241,7 +1298,7 @@ end
     ops = [MatMulOp(nothing, first, square, square, NPUArray[]), MatMulOp(nothing, second, W, x, NPUArray[])]
     @test_throws "both operands" IRON.run_ops!(ops)
     for c in (first, second)
-        @test occursin("did not complete", c.undefined)
+        @test occursin("did not complete", c.shared.undefined)
         @test_throws "no defined contents" Array(c)
         @test_throws "no defined contents" @allowscalar c[1]
         @test_throws "no defined contents" copyto!(zeros(Float32, size(c)), c)
@@ -1250,18 +1307,65 @@ end
     # A product that stores into such an array before another reads it in the
     # same launch defines it.
     h = host_array(BFloat16, 64, 64)
-    h.undefined = "test"
+    h.shared.undefined = "test"
     IRON.define_results!([MatMulOp(nothing, h, W, x, NPUArray[]), MatMulOp(nothing, host_array(Float32, 64, 64), W, h, NPUArray[])])
-    @test h.undefined === nothing
+    @test h.shared.undefined === nothing
     # Under `@fuse`, the products of the expression are run when it ends.
     c = host_array(Float32, 33, 33)
     @test_throws "both operands" @fuse c .= square * square
     @test_throws "no defined contents" Array(c)
     # Storing into all of an array defines it again.
     fill!(first, 1)
-    @test first.undefined === nothing && Array(first) == ones(Float32, 33, 33)
+    @test first.shared.undefined === nothing && Array(first) == ones(Float32, 33, 33)
     copyto!(second, zeros(Float32, 64, 64))
-    @test second.undefined === nothing && Array(second) == zeros(Float32, 64, 64)
+    @test second.shared.undefined === nothing && Array(second) == zeros(Float32, 64, 64)
+    # That the contents are not defined is known of the buffer: to a `reshape` made
+    # before a launch fails and to one made after it, until either is stored into.
+    c = host_array(Float32, 33, 33)
+    before = reshape(c, 33 * 33)
+    c.shared.undefined = "test"
+    after = reshape(c, 11, 99)
+    @test_throws "no defined contents" Array(before)
+    @test_throws "no defined contents" Array(after)
+    fill!(before, 1)
+    @test all(x -> x.shared.undefined === nothing && all(==(1), Array(x)), (c, before, after))
+end
+
+# An array that nothing refers to but the call it is given to, and that counts
+# when the GC frees it.
+const FREED = Ref(0)
+@noinline function counted_array()
+    a = host_array(Float32, 1024)
+    finalizer(_ -> (FREED[] += 1), a)
+    return a
+end
+collected(_) = (GC.gc(); GC.gc(); FREED[])
+
+@testset "parts of an array on the host" begin
+    # The array is kept while the function has its memory, also where nothing
+    # else is done with it after the call.
+    FREED[] = 0
+    kept() = @inline IRON.on_host(collected, counted_array(); read = false, write = false)
+    @test kept() == 0
+    a = host_array(Float32, 4, 3)
+    @test IRON.on_host(data -> (data[2, :] .= 5; sum(data)), a) == 15
+    @test Array(a)[2, :] == [5, 5, 5]
+    # The function gets the memory of the array and not a copy, and an `Array`
+    # itself, so that the same code runs on both.
+    @test pointer(IRON.on_host(identity, a; write = false)) == pointer(a.data)
+    A = zeros(3)
+    @test IRON.on_host(identity, A) === A
+    a.shared.undefined = "test"
+    @test_throws "no defined contents" IRON.on_host(sum, a)
+    # One that is written whole without being read may have none, and has them after.
+    IRON.on_host(data -> fill!(data, 2), a; read = false)
+    @test a.shared.undefined === nothing && all(==(2), Array(a))
+    # The first write of a part after a launch syncs from the device.
+    for write! in (a -> (@allowscalar a[2] = 1), a -> copyto!(a, ones(Float32, 3)))
+        a.shared.current = false
+        write!(a)
+        @test a.shared.current
+    end
 end
 
 @testset "vector arguments given as matrices of one column" begin

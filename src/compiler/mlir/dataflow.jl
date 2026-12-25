@@ -361,8 +361,10 @@ number of them. `repeat` sends the same pattern that many times.
 
 The second form sends several parts one after another as a single transfer, each a
 host buffer and its pattern (or `nothing` for the whole buffer), and `repeat`
-repeats the whole succession. Every part is a whole number of FIFO objects. This is
-how objects from different buffers alternate on one FIFO.
+repeats the whole succession. Together the parts are a whole number of FIFO
+objects, and each is a whole number of 32-bit words; an object may start in one
+part and end in the next. This is how objects from different buffers alternate
+on one FIFO, and how an object is put together from pieces of several buffers.
 
 The shim DMA generates three nested dimensions, so the pattern is limited to
 that after contiguous dimensions are merged (see [`hardware_dims`](@ref)).
@@ -588,6 +590,14 @@ function check_supported(p::Program)
         )
     end
 
+    check_sequence(p)
+    return nothing
+end
+
+# The checks of `check_supported` on the runtime sequence alone: every step refers
+# to a host buffer and a transfer that exist.
+function check_sequence(p::Program)
+    rt = p.runtime
     started = Set{Transfer}()
     retired = Set{Transfer}()
     for step in rt.sequence
@@ -677,10 +687,9 @@ function transfer_bd(p::Program, t::Transfer, (arg, pattern)::Pair)
     name = t.endpoint.fifo.name
     what = "the transfer between host buffer $arg and \"$name\""
     pattern = access_pattern(pattern, size(A))
-    object_bytes = length(tiletype(t.endpoint)) * sizeof(eltype(tiletype(t.endpoint)))
-    (length(pattern) * sizeof(T)) % object_bytes == 0 || error(
+    (length(pattern) * sizeof(T)) % 4 == 0 || error(
         "IRON: $what moves $(length(pattern) * sizeof(T)) bytes, which is not a whole \
-        number of the FIFO's $object_bytes-byte objects"
+        number of 32-bit words"
     )
     dims = hardware_dims(pattern, T, SHIM_DMA; what)
     # A contiguous transfer is one run; the three outer dimensions are degenerate.
@@ -703,6 +712,14 @@ function emit_runtime_sequence!(ctx::IR.Context, p::Program)
             # One block per part, each handing over to the next.
             bds = IR.Region()
             blocks = [IR.Block(IR.Type[], IR.Location[]) for _ in step.parts]
+            bytes = sum(step.parts) do (arg, pattern)
+                length(access_pattern(pattern, size(p.argtypes[arg]))) * sizeof(eltype(p.argtypes[arg]))
+            end
+            object_bytes = length(tiletype(step.endpoint)) * sizeof(eltype(tiletype(step.endpoint)))
+            bytes % object_bytes == 0 || error(
+                "IRON: the transfer on \"$(step.endpoint.fifo.name)\" moves $bytes bytes, \
+                which is not a whole number of the FIFO's $object_bytes-byte objects"
+            )
             for (i, part) in enumerate(step.parts)
                 offset, len, dims = transfer_bd(p, step, part)
                 push!(blocks[i], dma_bd_op(ctx, IR.argument(body, part.first), dims, len; offset))
@@ -738,6 +755,21 @@ function emit_runtime_sequence!(ctx::IR.Context, p::Program)
     end
 
     return runtime_sequence_op(ctx, "sequence", region(body))
+end
+
+"""
+    generate_sequence(program; ctx = IRON.context()) -> String
+
+The runtime sequence of `program` alone, as the text of its
+`aie.runtime_sequence` op: the host's DMA program, without compiling a core. This
+is what changes between programs that differ only in their host transfers and the
+sizes of their buffers (see [`instructions`](@ref)).
+"""
+function generate_sequence(p::Program; ctx::IR.Context = context())
+    check_sequence(p)
+    op = emit_runtime_sequence!(ctx, p)
+    IR.verify(op) || error("IRON: generated an invalid runtime sequence (see the diagnostics above)")
+    return string(op)
 end
 
 """

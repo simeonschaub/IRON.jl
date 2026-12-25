@@ -72,6 +72,19 @@ flags and the toolchain artifacts, so compiling the same design again, in this
 session or a later one, does not run `aiecc`. Pass `cache = false` to compile
 regardless.
 
+The host's part of a design, its runtime sequence, can be replaced without compiling
+the cores again. A design compiled with `checkpoint = true` keeps what `aiecc` made of
+it up to the placed and routed cores, and `IRON.instructions` makes the instructions of
+another program's sequence from that, in a fraction of a second. The two programs have
+the same workers and FIFOs, and may differ in the sizes of the host's buffers and in
+what is transferred when, for example to process more data with the same cores:
+
+```julia
+compiled = IRON.compile(program(1024); checkpoint = true)
+sequence = IRON.instructions(compiled, program(4096))
+IRON.run!(sequence, a, b)            # on the design of `compiled`
+```
+
 ## How kernels are compiled
 
 `Tile{T,Dims}` is an empty marker type standing for a `memref<...>`. It is never
@@ -815,6 +828,58 @@ though, so layers whose sizes are not multiples of 16 rows and 32 columns are
 padded, and a layer that reads a padded result runs as a launch of its own:
 784-300-100-10 at batch 1000 takes 5 ms as three launches, against 1.9 ms for
 its `BFloat16` version in one.
+
+### Parts of an array on the host
+
+`Array(a)` and `copyto!` move all of an array. `IRON.on_host` calls a
+function with the host's `Array` of the same memory, to read or write a part of
+it, such as a row that is appended to a cache:
+
+```julia
+IRON.on_host(keys) do data
+    data[t, :] .= key
+end
+```
+
+With `read = false` the host does not fetch what the NPU last stored: that is for a
+function that writes all of the array, which has defined contents after it. With
+`write = false` the NPU is not given the array again. Called with an `Array` it
+calls the function with that, so the same code runs on the CPU.
+
+### Arrays of the host's memory
+
+The NPU uses the memory of the system, so an `NPUArray` does not have to be a
+copy. `unsafe_wrap(NPUArray, A)`
+makes one of the memory of an `Array`, as `unsafe_wrap(CuArray, A)` of CUDA.jl
+does on a device with unified memory. The driver takes memory that starts at a
+multiple of 4096 bytes, a page, and nothing else may be in its last cache line of
+64 bytes. `IRON.aligned_array` allocates such an array of any size; any other is
+an `ArgumentError`, not a copy:
+
+```julia
+X = IRON.aligned_array(BFloat16, 784, 1024)   # an `Array`, contents not defined yet
+Y = IRON.aligned_array(Float32, 512, 1024)
+x, y = unsafe_wrap(NPUArray, X), unsafe_wrap(NPUArray, Y)
+
+X .= BFloat16.(randn(Float32, 784, 1024))    # the host writes X
+mul!(y, A, x)                                # the NPU loads from X and stores into Y
+sum(Y)                                       # the host reads Y
+```
+
+The host and the NPU take turns. What the host writes into the `Array` is what
+the next launch loads, and after a launch the `Array` holds what the launch
+stored: every launch syncs the wrapped arrays it is given, both ways, which
+costs about 0.01 ms per megabyte each way. Under `@fuse` the launches run when
+the expression is done, so the `Array` is read and written outside the
+expression. Reading or writing it from another task while a launch runs on it
+is undefined.
+
+The `NPUArray` holds on to the `Array`, so either can be dropped first. The `Array`
+is not to be resized: launches on the `NPUArray` are errors then.
+
+In the other direction, `unsafe_wrap(Array, a)` is the host's `Array` of the
+memory of any `NPUArray`, with no sync: prefer `IRON.on_host`, which syncs
+around a function.
 
 ### Operands in lower precision
 

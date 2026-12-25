@@ -361,7 +361,7 @@ function launch_layout(ops::AbstractVector{MatMulOp})
         p.c === nothing || push!(replaced, ic)
     end
     shared = any(i -> count(==(i), used) > 1, replaced) || any(
-        any(x -> x === op.c, later.arguments)
+        any(x -> x isa NPUArray && same_buffer(x, op.c), later.arguments)
             for (p, op) in enumerate(ops) for later in ops[(p + 1):end]
     )
     if shared
@@ -572,18 +572,19 @@ function make_plan(ops::AbstractVector{MatMulOp})
             layout.m, layout.k, layout.n, layout.rows, s.cols,
         )
     end
-    workdir = mktempdir()
-    compiled = try
-        compile(program; workdir)
-    catch
-        short = stack_shortfall(joinpath(workdir, "aiecc.log"))
-        short === nothing && rethrow()
-        error(
-            "IRON: the cores need $(short.needed) bytes of stack for the functions \
-            fused into this launch, and its tiles of $(layout.m) x $(layout.k) of $TA, \
-            $(layout.k) x $(layout.n) of $TB and $(layout.m) x $(layout.n) leave \
-            $(short.given) of a core's $CORE_MEMORY bytes"
-        )
+    compiled = in_workdir() do workdir
+        try
+            compile(program; workdir)
+        catch
+            short = stack_shortfall(joinpath(workdir, "aiecc.log"))
+            short === nothing && rethrow()
+            error(
+                "IRON: the cores need $(short.needed) bytes of stack for the functions \
+                fused into this launch, and its tiles of $(layout.m) x $(layout.k) of $TA, \
+                $(layout.k) x $(layout.n) of $TB and $(layout.m) x $(layout.n) leave \
+                $(short.given) of a core's $CORE_MEMORY bytes"
+            )
+        end
     end
     return MatMulPlan(
         MatMulLayout(layout.m, layout.k, layout.n, layout.rows, stages, TA, TB), compiled,
@@ -681,28 +682,28 @@ function gather_arguments!(gathered::Staged, op::MatMulOp, layout::MatMulLayout,
         column = if x isa Number
             fill(x, size(op.c, 1))
         else
-            _bo_sync_from_device(x.bo)
+            _bo_sync_from_device(buffer(x))
             vec(x.data)
         end
         decoded ? copy_blocks!(view(values, :, q), column, gathered, false) :
             gather!(gathered, q, column)
     end
     decoded && write_arguments!(gathered.padded.data, values, layout.m, chunk_rows(layout.a, layout.m))
-    _bo_sync_to_device(gathered.padded.bo)
+    _bo_sync_to_device(buffer(gathered.padded))
     return nothing
 end
 
 function stage_in!(s::Staged, x::NPUArray)
-    _bo_sync_from_device(x.bo)
+    _bo_sync_from_device(buffer(x))
     copy_blocks!(s.padded.data, x.data, s, false)
-    _bo_sync_to_device(s.padded.bo)
+    _bo_sync_to_device(buffer(s.padded))
     return nothing
 end
 
 function stage_out!(x::NPUArray, s::Staged)
-    _bo_sync_from_device(s.padded.bo)
+    _bo_sync_from_device(buffer(s.padded))
     copy_blocks!(s.padded.data, x.data, s, true)
-    _bo_sync_to_device(x.bo)
+    _bo_sync_to_device(buffer(x))
     return nothing
 end
 
@@ -716,7 +717,7 @@ function define_results!(ops::AbstractVector{MatMulOp})
         check_defined(storage(op.a))
         check_defined(storage(op.b))
         foreach(x -> x isa NPUArray && check_defined(x), op.arguments)
-        op.c.undefined = nothing
+        op.c.shared.undefined = nothing
     end
     return nothing
 end
@@ -763,8 +764,13 @@ out of order.
 
 Consecutive products run as one launch where they can share a design: products of
 `BFloat16` matrices with the same number of columns, of which none takes a padded
-copy of another's result. Consecutive convolutions of batches of one size run as
-one launch of their own. Others run as launches of their own, in order.
+copy of another's result, reads one through another array of its buffer, such as
+a `reshape`, or stores into the buffer of another's result or of an operand of one
+before it. Consecutive
+convolutions of batches of one size run as one launch of their own, under the same
+conditions, and none of their weights or fused arrays may be what another of the
+launch stores, since those are packed on the host before the launch. Others run as
+launches of their own, in order.
 
 If a launch fails, the destinations of its products and convolutions and of all
 those after it are left without defined contents, and using them is an error (see
@@ -793,7 +799,7 @@ function run_ops!(ops::AbstractVector)
         end
     catch
         for op in ops[start:end]
-            destination(op).undefined = "the $(op_name(op)) that was to store into it \
+            destination(op).shared.undefined = "the $(op_name(op)) that was to store into it \
                 did not complete, as its launch, or one before it, failed"
         end
         rethrow()
@@ -803,7 +809,23 @@ end
 
 # Whether `op` can run in one launch with the ops `launch`.
 shares_launch(launch, op::MatMulOp) =
-    all(x -> x isa MatMulOp, launch) && launch_layout(MatMulOp[launch; op]) !== nothing
+    all(x -> x isa MatMulOp, launch) && !clashes(launch, op) &&
+    launch_layout(MatMulOp[launch; op]) !== nothing
+
+# Whether `op` stores into a buffer that an op of `launch` reads, or reads or stores
+# one that an op of `launch` stores into through another array, such as a `reshape`.
+# A launch reads the operands of its ops as it stores the results of others. It knows
+# what its ops store by the array, reads a copy made before it starts of an array it
+# pads, and stores the results that it pads from copies, one after another.
+function clashes(launch, op)
+    c = destination(op)
+    any(x -> any(r -> same_buffer(r, c), read_arrays(x)), launch) && return true
+    stored = NPUArray[destination(x) for x in launch]
+    return any(push!(read_arrays(op), c)) do r
+        any(s -> s !== r && same_buffer(s, r), stored)
+    end
+end
+read_arrays(op::MatMulOp) = NPUArray[storage(op.a), storage(op.b), (x for x in op.arguments if x isa NPUArray)...]
 
 destination(op::MatMulOp) = op.c
 op_name(::MatMulOp) = "matrix product"
@@ -847,8 +869,12 @@ function fused_matmul!(c::NPUArray, fused, p::MatMul{S, T}, arguments) where {S,
     size(c) == size(p) || throw(
         DimensionMismatch("the product has dimensions $(size(p)) but its destination has $(size(c))")
     )
-    (c === p.a || c === p.b || any(x -> x === c, arguments)) && error(
-        "IRON: the destination of a matrix product cannot be one of its operands"
+    # The launch reads its operands as it stores, so no operand may be of the
+    # destination's buffer: the array, a `reshape` of it, or one it is a `reshape` of.
+    aliases(x) = x isa NPUArray && same_buffer(x, c)
+    (aliases(storage(p.a)) || aliases(storage(p.b)) || any(aliases, arguments)) && error(
+        "IRON: the destination of a matrix product cannot be one of its operands, \
+        or an array of the same buffer as one, such as a `reshape`"
     )
     fused === nothing && eltype(c) !== S && (fused = Fused{Product, 0}())
     if T === Int8 && fused !== nothing

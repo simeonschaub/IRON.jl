@@ -1,11 +1,6 @@
 # Tests that run designs on an NPU, each result against the host. They are skipped
 # on a machine without one.
 
-# Whether an NPU is there to run on: the accelerator device of the driver, unless
-# `IRON_TEST_NPU=0` asks to leave it alone.
-npu_present() = get(ENV, "IRON_TEST_NPU", "1") != "0" && isdir("/dev/accel") &&
-    any(startswith("accel"), readdir("/dev/accel"))
-
 # What one core running `kernel` on the tiles `a` and `b` leaves in its output
 # tile, of type `C`.
 function run_on_npu(kernel, a::Array, b::Array, ::Type{C}; stack_size::Int = 1024) where {C <: Tile}
@@ -251,6 +246,124 @@ if npu_present()
             b = BFloat16[7 - i for i in 1:16]
             c = run_on_npu(subtracts_widened!, a, b, Tile{Float32, Tuple{16}})
             @test c == a .- Float32.(b)
+        end
+
+        @testset "another sequence on a compiled design" begin
+            rng = Xoshiro(23)
+            compiled = IRON.compile(add_one_words_program(256); checkpoint = true)
+            for n in (256, 1024, 4096)
+                sequence = IRON.instructions(compiled, add_one_words_program(n))
+                x = NPUArray(rand(rng, Int32(-100):Int32(100), n))
+                y = NPUArray(zeros(Int32, n))
+                IRON.run!(sequence, x, y)
+                @test Array(y) == Array(x) .+ Int32(1)
+            end
+            # Closing the design releases the instruction buffers of its
+            # sequences with its own, and a sequence opens it again.
+            sequence = IRON.instructions(compiled, add_one_words_program(1024))
+            x, y = NPUArray(rand(rng, Int32(-100):Int32(100), 1024)), NPUArray(zeros(Int32, 1024))
+            IRON.run!(sequence, x, y)
+            @test sequence.instr_bo !== nothing
+            @test any(w -> w.value === sequence, compiled.sequences)
+            IRON.close_design!(compiled)
+            @test sequence.instr_bo === nothing && sequence.kernel === nothing
+            @test isempty(compiled.sequences) && compiled.kernel === nothing
+            fill!(y, 0)
+            IRON.run!(sequence, x, y)
+            @test Array(y) == Array(x) .+ Int32(1)
+            @test sequence.instr_bo !== nothing && length(compiled.sequences) == 1
+            IRON.close_design!(compiled)
+        end
+
+        @testset "objects of pieces of two buffers" begin
+            rng = Xoshiro(29)
+            of_in, of_out = ObjectFifo{Words}("in"), ObjectFifo{Words}("out")
+            rt = Runtime()
+            start!(rt, Worker(add_one_words, [consumer(of_in), producer(of_out)]))
+            # The first 100 words of an object are of one buffer and the other 156 of
+            # the other.
+            parts = [i => A -> view(A, :, j) for j in 1:4 for i in 1:2]
+            fill!(rt, producer(of_in), parts)
+            drain!(rt, consumer(of_out), 3)
+            shapes = ((100, 4), (156, 4), (256, 4))
+            compiled = IRON.compile(Program(npu2, rt, [Tile{Int32, Tuple{s...}} for s in shapes]))
+            x, y = (rand(rng, Int32(-100):Int32(100), s) for s in shapes)
+            z = NPUArray(zeros(Int32, 256, 4))
+            IRON.run!(compiled, NPUArray(x), NPUArray(y), z)
+            @test Array(z) == vcat(x, y) .+ Int32(1)
+        end
+
+        @testset "parts of an array on the host" begin
+            compiled = IRON.compile(add_one_words_program(256))
+            x, y = NPUArray(collect(Int32, 1:256)), NPUArray(zeros(Int32, 256))
+            # What the host writes, the NPU reads, with no sync of the launch.
+            IRON.on_host(data -> (data[1:2] .= -10; nothing), x)
+            IRON.run!(compiled, x, y; sync = false)
+            # What the NPU stored, the host reads.
+            @test IRON.on_host(copy, y; write = false) == [-9; -9; 4:257]
+            IRON.on_host(data -> (data[256] = 0; nothing), y)
+            @test Array(y) == [-9; -9; 4:256; 0]
+            # Nor does a write of a part undo what the NPU stored next to it, in the
+            # cache line that the host has had since it read the array.
+            for write! in (y -> (@allowscalar y[100] = 5), y -> copyto!(y, Int32[5]))
+                for k in 1:10
+                    fill!(x, k)
+                    IRON.run!(compiled, x, y; sync = false)
+                    @test all(==(k + 1), Array(y))
+                    fill!(x, 1000 + k)
+                    IRON.run!(compiled, x, y; sync = false)
+                    write!(y)
+                    @test count(==(1001 + k), Array(y)) == 255
+                end
+            end
+        end
+
+        @testset "a destination of the buffer of an operand" begin
+            # The launch reads `q` as it stores, which gave a wrong product.
+            rng = Xoshiro(7)
+            Q = BFloat16.(rand(rng, -1:1, 64, 1024))
+            S = BFloat16.((rand(rng, 1024, 1024) .< 0.01) .* rand(rng, (-1, 1), 1024, 1024))
+            q, s = NPUArray(Q), NPUArray(S)
+            @test_throws "cannot be one of its operands" @fuse reshape(q, 64, 1024) .= BFloat16.(q * s)
+            d = NPUArray{BFloat16}(undef, 64, 1024)
+            @fuse d .= BFloat16.(q * s)
+            @test Array(q) == Q && Array(d) == BFloat16.(Float32.(Q) * Float32.(S))
+        end
+
+        @testset "numbers fused into products, and launches of one buffer" begin
+            rng = Xoshiro(8)
+            small(T, dims...) = T.(rand(rng, -2:2, dims...))
+            A, B, V = small(BFloat16, 64, 128), small(BFloat16, 128, 64), small(BFloat16, 64)
+            a, b, v = NPUArray(A), NPUArray(B), NPUArray(V)
+            P = Float32.(A) * Float32.(B)
+            c = NPUArray{Float32}(undef, 64, 64)
+            @fuse c .= (a * b) .* BFloat16(0.5)
+            @test Array(c) == P .* 0.5f0
+            @fuse c .= max.(a * b .+ v, BFloat16(0.25))
+            @test Array(c) == max.(P .+ Float32.(V), 0.25f0)
+            W8, X8 = small(Int8, 64, 128), small(Int8, 128, 64)
+            d8 = NPUArray{Int8}(undef, 64, 64)
+            @fuse d8 .= shift_round_saturate.(Int8, NPUArray(W8) * NPUArray(X8) .+ Int32(-3), 1)
+            @test Array(d8) == shift_round_saturate.(Int8, Int32.(W8) * Int32.(X8) .- Int32(3), 1)
+            # Two products that store into one buffer through two arrays: the last wins.
+            As, Bs = [small(BFloat16, 32, 64) for _ in 1:3], [small(BFloat16, 64, 64) for _ in 1:3]
+            h, c = NPUArray{BFloat16}(undef, 32, 64), NPUArray{Float32}(undef, 32, 64)
+            @fuse begin
+                h .= BFloat16.(NPUArray(As[1]) * NPUArray(Bs[1]))
+                mul!(c, NPUArray(As[2]), NPUArray(Bs[2]))
+                reshape(c, 32, 64) .= NNlib.softmax(NPUArray(As[3]) * NPUArray(Bs[3]); dims = 1)
+            end
+            @test Array(c) ≈ NNlib.softmax(Float32.(As[3]) * Float32.(Bs[3]); dims = 1) rtol = 1.0e-2
+            # A convolution whose weights are what the one before it stores.
+            X1, W1, X2 = small(BFloat16, 9, 9, 1, 8), small(BFloat16, 5, 5, 1, 1), small(BFloat16, 9, 9, 1, 8)
+            y1, y2 = NPUArray{BFloat16}(undef, 5, 5, 1, 8), NPUArray{Float32}(undef, 5, 5, 8, 8)
+            x2 = NPUArray(X2)
+            @fuse begin
+                y1 .= BFloat16.(NNlib.conv(NPUArray(X1), NPUArray(W1)))
+                y2 .= NNlib.conv(x2, y1)
+            end
+            Y1 = BFloat16.(NNlib.conv(Float32.(X1), Float32.(W1)))
+            @test Array(y1) == Y1 && Array(y2) == NNlib.conv(Float32.(X2), Float32.(Y1))
         end
 
         @testset "narrowing saturates and rounds halves upwards" begin
