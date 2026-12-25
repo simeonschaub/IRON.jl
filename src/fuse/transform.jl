@@ -252,10 +252,11 @@ rebuilt(::Type{T}, c::Cursor, compiled::Bool, @nospecialize(R)) where {T <: Tupl
     Tuple(Any[rebuilt(P, c, true, R) for P in T.parameters])::T
 function rebuilt(::Type{T}, c::Cursor, compiled::Bool, @nospecialize(R)) where {T <: Number}
     (!compiled && T <: R) || return number_from(T, next_int!(c))
-    x = next_float!(c)
-    T === Int32 && return reinterpret(Int32, x)
-    return T <: Integer ? unsafe_trunc(T, x) : T(x)
+    return received_number(T, next_float!(c))
 end
+# The number of type `T` that a launch passes as `x` (see `sent_number`).
+received_number(::Type{Int32}, x::Float32) = reinterpret(Int32, x)
+received_number(::Type{T}, x::Float32) where {T <: Number} = T <: Integer ? unsafe_trunc(T, x) : T(x)
 function rebuilt(::Type{Broadcast.Broadcasted{Style, Axes, F, Args}}, c::Cursor, compiled::Bool, @nospecialize(R)) where {Style, Axes, F, Args}
     f = rebuilt(F, c, true, R)
     args = Tuple(Any[rebuilt(A, c, is_compiled(f, i), R) for (i, A) in enumerate(Args.parameters)])

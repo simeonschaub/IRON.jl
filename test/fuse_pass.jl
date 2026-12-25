@@ -808,9 +808,15 @@ end
         _, lists = pass_lists(() -> pass_scaled8(W8, x8, s))
         _, x = only(only(lists))
         @test IRON.stage_numbers!(Float32[], x, false, Int32) == [reinterpret(Float32, s)]
+        # The planner of products has the same number for the stage, by its
+        # bits, so the stage is a launch of tile kernels and no fallback.
+        planned = Base.ScopedValues.with(() -> IRON.plan_stages(IRON.ProductPlanner(), only(lists), 0), IRON.ON_TILES => true)
+        @test planned !== nothing && only(planned).floats == [1]
     end
     # Another integer is passed as the `Float32` that equals it, or is an
     # error that names the line of the stage.
+    @test IRON.received_number(Int32, reinterpret(Float32, Int32(-16777219))) === Int32(-16777219)
+    @test IRON.received_number(BFloat16, 0.5f0) === BFloat16(0.5) && IRON.received_number(Int64, 3.0f0) === 3
     r = IRON.Recorder()
     @test IRON.launch_number(r, Int64(16777216)) === 1.6777216f7
     @test_throws "no `Float32` equals it" IRON.launch_number(r, Int64(16777217))
