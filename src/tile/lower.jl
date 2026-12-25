@@ -1168,10 +1168,21 @@ end
     return nothing
 end
 
-# Value `index` of a header as a `T`.
+# A value of the tile kernel `f` that is known at launch is one 32-bit word of the
+# header: the host writes it with `header_word(T, x, f)`, and the core reads word
+# `index` as a `T` with `header_field`. A float is sent as its bits, and an integer
+# as its value.
+header_word(::Type{Float32}, x::Float32, f) = reinterpret(Int32, x)
+header_word(::Type{UInt32}, x::UInt32, f) = x % Int32
+function header_word(::Type{T}, x::T, f) where {T <: Integer}
+    typemin(Int32) <= x <= typemax(Int32) ||
+        throw(KernelError("a value of the tile kernel `$f` that is known at launch is $x: a core is sent 32-bit integers"))
+    return Int32(x)
+end
+
+@inline header_field(::Type{Float32}, words::Tile{Int32}, index::Int) = reinterpret(Float32, words[index])
 @inline header_field(::Type{Bool}, words::Tile{Int32}, index::Int) = words[index] != Int32(0)
 @inline header_field(::Type{T}, words::Tile{Int32}, index::Int) where {T <: Integer} = words[index] % T
-@inline header_field(::Type{Float32}, words::Tile{Int32}, index::Int) = reinterpret(Float32, words[index])
 
 # Copy the next `N` objects of `fifo` to `dest`: a tile of as many elements, or
 # of the first elements of one object.

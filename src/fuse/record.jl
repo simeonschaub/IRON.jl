@@ -204,6 +204,10 @@ function body_leaf!(e::Expression, operands::MapOperands, x::Number)
     return body_argument!(operands, v, :scalar, typeof(x))
 end
 
+# The cores have no `Float64`, which a number written with a point is: it is
+# taken as the `Float32` next to it, as one in a broadcast of a tile kernel is.
+body_leaf!(e::Expression, operands::MapOperands, x::Float64) = body_leaf!(e, operands, Float32(x))
+
 body_leaf!(e::Expression, operands::MapOperands, x::Base.RefValue) = body_leaf!(e, operands, x[])
 body_leaf!(e::Expression, operands::MapOperands, x) = error(
     "IRON: cannot fuse a $(typeof(x)) into a matrix product; its operands are the \
@@ -446,6 +450,8 @@ function trace!(t::Trace, x::Number)
     end
     return nothing
 end
+
+trace!(t::Trace, x::Float64) = trace!(t, Float32(x)) # as `body_leaf!` takes it
 
 function trace!(t::Trace, x::NPUArray)
     i, first = seen!(t, x)

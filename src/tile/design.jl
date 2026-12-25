@@ -1099,11 +1099,7 @@ function header_words(design::TileDesign, stages::Vector{StageLaunch})
         push!(floats, places)
         fields = map(enumerate(plan.fields)) do (i, v)
             i in float_fields && return Int32(0)
-            x = launch_value(stage.plan.values, v)
-            typemin(Int32) <= x <= typemax(Int32) || throw(
-                KernelError("a value of the tile kernel `$(plan.kernel.f)` that is known at launch is $x: a core is sent 32-bit integers")
-            )
-            Int32(x)
+            header_word(RegionIR.type(ir, v), launch_value(stage.plan.values, v), plan.kernel.f)
         end
         grid = stage.plan.reach
         if design.rows

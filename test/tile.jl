@@ -405,6 +405,15 @@ module TileKernels
         return nothing
     end
 
+    # What a launch computes of its integers and sends as numbers of other types:
+    # `n`, and a size with it, as a `Float32`, and the bits of `n` as an `Int32`.
+    function launch_numbers!(y, z, x, i, n)
+        j = nt.bid(1)
+        nt.store(y, (1, j), BFloat16.(Float32.(nt.load(x, (1, j), (64, 16))) .* Float32(n) .+ Float32(size(x, 1) + n)))
+        nt.store(z, (1, j), nt.load(i, (1, j), (64, 16)) .+ n % Int32)
+        return nothing
+    end
+
     # The counter of a loop as a number.
     function loop_number!(y, x)
         j = nt.bid(1)
@@ -1878,6 +1887,17 @@ if npu_present()
             quiet(() -> @npu grid = (4,) TileKernels.transcendental!(y, z, x, nt.Constant((64, 16))))
             @test close_to(Array(y), log1p.(abs.(F)) .+ sin.(F); atol = 1.0f-5)
             @test close_to(Array(z), IRON.erf.(F ./ 4) .* atan.(F, F .* F .+ 1) .+ abs.(F) .^ 1.5f0; atol = 1.0f-5)
+        end
+
+        @testset "integers known at launch, and what is computed of them" begin
+            x, X = NPUArray(ints(64, 64)), rand(rng, Int32(-99):Int32(99), 64, 64)
+            F = Float32.(Array(x))
+            y, z, i = NPUArray{BFloat16}(undef, 64, 64), NPUArray{Int32}(undef, 64, 64), NPUArray(X)
+            for n in (3, -7, Int8(-5), Int16(-300), 0xfe, true, UInt32(70000))
+                quiet(() -> @npu grid = (4,) TileKernels.launch_numbers!(y, z, x, i, n))
+                @test Array(y) == BFloat16.(F .* Float32(n) .+ Float32(64 + n))
+                @test Array(z) == X .+ n % Int32
+            end
         end
 
         @testset "the counter of a loop as a number" begin

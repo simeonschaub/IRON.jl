@@ -784,6 +784,30 @@ if npu_present()
             IRON.empty_plans!()
         end
 
+        @testset "numbers of every type in fused functions" begin
+            for on_tiles in (false, true)
+                run(f) = Base.ScopedValues.with(() -> Array(quiet(f)), IRON.ON_TILES => on_tiles)
+                IRON.empty_plans!()
+                A, B = ints(32, 48), ints(48, 16)
+                a, b = NPUArray(A), NPUArray(B)
+                product = exact(A) * exact(B)
+                # A `Float64` is taken as a `Float32`.
+                for v in (-3, Int32(-3), Int16(3), 0x03, true, BFloat16(3), 0.3f0, 0.1)
+                    want = product .* Float32(v) .+ Float32(v)
+                    @test isapprox(run(() -> @fuse Float32.(a * b .* v .+ v)), want; rtol = 1.0e-5)
+                end
+                @test run(() -> @fuse BFloat16.(a * b ./ size(b, 2))) == BFloat16.(product ./ 16)
+                @test run(() -> @fuse BFloat16.(relu.(a * b .* 3) .- 2)) == BFloat16.(relu.(product .* 3) .- 2)
+                @test_throws "Float64" run(() -> @fuse a * b .* 0.1)
+                A, B = rand(rng, Int8(-5):Int8(5), 32, 48), rand(rng, Int8(-5):Int8(5), 48, 16)
+                a, b = NPUArray(A), NPUArray(B)
+                product = Int32.(A) * Int32.(B)
+                for v in (Int32(-3), Int16(-3), 0x03, true)
+                    @test run(() -> @fuse a * b .* v .+ v) == product .* v .+ v
+                end
+            end
+            IRON.empty_plans!()
+        end
         @testset "destinations of another element type" begin
             # A destination of `BFloat16` stores what the expression computes
             # converted, in the cores: with a function, without one, by `mul!`,

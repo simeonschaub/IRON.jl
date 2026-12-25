@@ -476,7 +476,9 @@ vectors have the operands' element type for `BFloat16`, and are `Int32` for
 `Int8`. The functions are called with [`Vec`](@ref)s. A number of the type such
 vectors carry, and a `Float32` with `BFloat16` operands, is passed when the
 product is computed, so a new value runs on the same design. Any other number,
-and the shift, is part of the design. A conversion written in the expression
+and the shift, is part of the design. A `Float64` is taken as the nearest
+`Float32`, so `BFloat16.(A * B .* 0.1)` is computed in `Float32` and not, as by
+Julia, in `Float64`; a result of `Float64` is an error. A conversion written in the expression
 (`BFloat16.(...)`), or assigning into an array of another element type, narrows
 the product in the cores.
 

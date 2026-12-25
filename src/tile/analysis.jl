@@ -736,7 +736,8 @@ function launch_value_of(env::LaunchValues, v::RegionIR.Value)
     c === nothing || return something(c)
     d = RegionIR.def(ir, v)
     if d isa RegionIR.ArgumentOf
-        return env.integers[d.k - 2]
+        # An integer argument, given as an `Int`, in its own type.
+        return env.integers[d.k - 2] % RegionIR.type(ir, v)
     end
     op = d.op
     k = RegionIR.kind(ir, op)
