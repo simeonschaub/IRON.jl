@@ -1610,7 +1610,7 @@ function kernels_fit(kernels::TileKernel...)
     return @lock TILE_KERNELS_LOCK get!(KERNELS_FIT, ids) do
         (code_overflows(kernels...) || collect(ids) in STACK_SHORTFALLS) && return false
         try
-            kernels_design(unique(kernel_identity, TileKernel[kernels...]))
+            planned_design(TileKernel[kernels...])
             true
         catch e
             e isa KernelError || rethrow()
@@ -1620,6 +1620,14 @@ function kernels_fit(kernels::TileKernel...)
     end
 end
 const KERNELS_FIT = Dict{Any, Bool}()
+
+# The design of `kernels` as the estimates of a launch read it, in any order of
+# the kernels: a launch that is tried has it looked at several times.
+function planned_design(kernels::Vector{TileKernel})
+    ids = sort!(unique!(UInt[kernel.id for kernel in kernels]))
+    return @lock TILE_KERNELS_LOCK get!(() -> kernels_design(unique(kernel_identity, kernels)), PLANNED_DESIGNS, (ids, over_rows(kernels)))
+end
+const PLANNED_DESIGNS = Dict{Tuple{Vector{UInt}, Bool}, TileDesign}()
 
 # The kernels, by `id`, whose code a build found to be too much for the program
 # memory of a core together. That is known only once `aiecc` has linked the
@@ -2106,16 +2114,27 @@ function fused_launch(ir::RegionIR.IR, members::Vector{RegionIR.Op}, infos::Vect
         # The tiles whose stages take the least by the estimate first: a launch takes
         # longer than its stages, so those after the best one found need no kernels.
         tried = length(members) == 1 ? () : common_tiles(calls, infos)
-        bounds = Dict(tiles => sum(info -> stage_bound(info, limit, (tiles..., false)), infos) for tiles in tried)
+        stage_forms_of(tiles, bands) = map(info -> stage_forms(info, limit, (tiles..., bands)), infos)
+        bound_of(forms) = sum(map(stage_bound, infos, forms))
+        bounds = Dict(tiles => bound_of(stage_forms_of(tiles, false)) for tiles in tried)
+        # Whether a launch that takes `seconds` at least is longer than the best one.
+        longer(seconds) = best !== nothing && first(least) == 0 && seconds >= last(least)
+        seen = Set{Any}()
         for tiles in sort!(collect(tried); by = tiles -> bounds[tiles], alg = MergeSort), bands in (false, true)
             bands && !differ && rows !== true && continue
-            bound = bands ? sum(info -> stage_bound(info, limit, (tiles..., true)), infos) : bounds[tiles]
-            (isinf(bound) || (best !== nothing && first(least) == 0 && bound >= last(least))) && continue
+            (!bands && (isinf(bounds[tiles]) || longer(bounds[tiles]))) && continue
+            # Tiles that leave every stage the same forms are the same launch.
+            forms = stage_forms_of(tiles, bands)
+            (forms, bands) in seen && continue
+            push!(seen, (forms, bands))
+            bound = bound_of(forms)
+            (isinf(bound) || longer(bound)) && continue
             others = launch_calls(limit, (tiles..., bands))
             bands || (differ = others !== nothing && mixed_axes(others))
             (others !== nothing && kernels_fit(kernels_of(others)...)) || continue
             asked(others) || continue
             (!plain || tiles[2] in own_widths || busy(tiles[2]) || over_rows(kernels_of(others))) || continue
+            longer(launch_time(others, 0)) && continue
             taken = cost(others)
             (best === nothing || taken < least) && ((best, least) = (others, taken))
         end
@@ -2150,20 +2169,30 @@ function fused_launch(ir::RegionIR.IR, members::Vector{RegionIR.Op}, infos::Vect
     return nothing
 end
 
-# The least that a stage of a product takes by the estimate (see `dense_time`) with
-# the tiles `common` of its launch, in seconds, from its sizes alone: `Inf` where
-# there is no form with those.
-function stage_bound(info::StageInfo, limit::Int, common)
-    (info.producer === :matmul && isempty(info.more)) || return 0.0
+# The function that the kernel of the product of the stage `info` applies to whole
+# columns or elements: that of a function of longer columns has none of whole ones.
+product_function(info::StageInfo) = column_rows(info.fused) > (is_grouped(first(info.operands)) ? BAND_ROWS : TALL_ROWS) ? nothing : info.fused
+
+# The forms that the stage `info` of a launch can have with the tiles `common` of the
+# launch, from its sizes alone; `nothing` for a stage that is not one product.
+function stage_forms(info::StageInfo, limit::Int, common)
+    (info.producer === :matmul && isempty(info.more)) || return nothing
     TA, TB = info.operands
     M, K, N = info.size
-    # The product of a function of longer columns has none of whole ones.
-    f = column_rows(info.fused) > (is_grouped(TA) ? BAND_ROWS : TALL_ROWS) ? nothing : info.fused
-    plain = TA === TB === BFloat16
-    plain && (K += isodd(K))
-    forms = plain ? dense_forms(M, K, N, f, limit, common; alone = false) : typed_forms(TA, TB, M, K, N, f, limit, common; out = sizeof(info.out))
+    f = product_function(info)
+    TA === TB === BFloat16 && return dense_forms(M, K + isodd(K), N, f, limit, common; alone = false)
+    return typed_forms(TA, TB, M, K, N, f, limit, common; out = sizeof(info.out))
+end
+
+# The least that the stage `info` takes by the estimate (see `dense_time`) in one of
+# `forms`, in seconds: `Inf` if there is none, and 0 if it is not one product.
+stage_bound(::StageInfo, ::Nothing) = 0.0
+function stage_bound(info::StageInfo, forms::Vector{DenseForm})
+    TA, TB = info.operands
+    M, K, N = info.size
+    TA === TB === BFloat16 && (K += isodd(K))
     return minimum(((form, rows) for form in forms for rows in (false, true)); init = Inf) do (form, rows)
-        dense_time(form, M, K, N, TA, TB; rows, out = sizeof(info.out), sums = f === nothing)
+        dense_time(form, M, K, N, TA, TB; rows, out = sizeof(info.out), sums = product_function(info) === nothing)
     end
 end
 
@@ -2189,7 +2218,7 @@ const COPY_COLUMNS = 8
 # shared stream in the design of the kernels.
 function launch_time(calls::Vector{Vector{FusedStage}}, parts::Int, waits::Float64 = 0.0)
     stages = FusedStage[call for stage in calls for call in stage]
-    streams = kernels_design(unique(kernel_identity, TileKernel[call.kernel for call in stages])).streams
+    streams = planned_design(TileKernel[call.kernel for call in stages]).streams
     object = chunk_bytes(streams, SHARED_STREAM)
     rows = over_rows(TileKernel[call.kernel for call in stages]) &&
         rows_pay(map(call -> call.grid, stages), map(call -> call.own, stages), shared_weight(streams))
@@ -2323,7 +2352,7 @@ columns waits for transfers.
 """
 function launch_transfers(calls::Vector{Vector{FusedStage}})
     stages = FusedStage[call for stage in calls for call in stage]
-    design = kernels_design(unique(kernel_identity, TileKernel[call.kernel for call in stages]))
+    design = planned_design(TileKernel[call.kernel for call in stages])
     layout = header_layout(design, length(stages))
     most, parts, piece = 0, 0, 0
     waits = 0.0

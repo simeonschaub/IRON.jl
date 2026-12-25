@@ -89,7 +89,7 @@ function precompile_tile_kernels(array, lazy)
         end
     end
     empty_plans!()
-    foreach(empty!, (FUSED_KERNELS, TILE_KERNELS, INTERNED_KERNELS, KERNELS_BY_ID, CORE_PLANS))
+    foreach(empty!, (FUSED_KERNELS, TILE_KERNELS, INTERNED_KERNELS, KERNELS_BY_ID, CORE_PLANS, KERNELS_FIT, PLANNED_DESIGNS))
     return nothing
 end
 
