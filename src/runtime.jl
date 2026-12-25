@@ -111,13 +111,13 @@ end
 
 # An NPU buffer of the memory of `A`, which starts at a multiple of a page and
 # has at least one byte: a host-only buffer over the user's pointer, the one
-# kind that the driver takes one for. The array holds `A` as its `data`, so the
-# memory is there while the array is. The buffer may be freed after the memory:
+# kind that the driver takes one for. The array's `data` is an array of the memory of
+# `A`, so the memory is there while the array is. The buffer may be freed after the memory:
 # that does not touch the memory.
 function _npu_wrap(A::Array{T, N}) where {T, N}
     dev = _device!()
     bo = Bo(dev, Ptr{Nothing}(pointer(A)), Csize_t(sizeof(A)), XRT.XRTWrap.BOFlags.HOST_ONLY, 0)
-    return NPUArray{T, N}(SharedBuffer(bo; wrapped = true), A)
+    return NPUArray{T, N}(SharedBuffer(bo; wrapped = true), reshape(A, size(A)), A)
 end
 
 # Sync the buffers of `arrays` in the direction of `sync!` around a launch: all of

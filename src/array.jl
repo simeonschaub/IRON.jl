@@ -60,9 +60,12 @@ and [`IRON.aligned_array`](@ref).
 mutable struct NPUArray{T, N} <: AbstractGPUArray{T, N}
     const shared::SharedBuffer
     # The host's array of the buffer's memory: over the mapping of the buffer
-    # (own = false), or the array that `unsafe_wrap` made the buffer of.
+    # (own = false), or over the memory of `host`, which it keeps.
     const data::Array{T, N}
-    NPUArray{T, N}(shared::SharedBuffer, data::Array{T, N}) where {T, N} = new{T, N}(shared, data)
+    # The `Array` that `unsafe_wrap` was given, also in a `reshape`; `nothing` for a
+    # buffer that IRON allocated. If the user resizes it, `data` stays as it is.
+    const host::Union{Nothing, Array{T}}
+    NPUArray{T, N}(shared::SharedBuffer, data::Array{T, N}, host = nothing) where {T, N} = new{T, N}(shared, data, host)
 end
 NPUArray{T, N}(bo, data::Array{T, N}) where {T, N} = NPUArray{T, N}(SharedBuffer(bo), data)
 
@@ -157,8 +160,9 @@ The `NPUArray` holds on to `A`, so the memory is not freed while the
 `NPUArray` or a `reshape` of it exists, and `A` remains valid when the
 `NPUArray` is dropped. This is `unsafe` for what Julia cannot check: memory
 of `A` that Julia does not own (an `Array` that was itself made by
-`unsafe_wrap` with `own = false`) has to outlive the `NPUArray`, and `A` is not
-to be resized. The memory of an `NPUArray` that exists, wrapped again as an
+`unsafe_wrap` with `own = false`) has to outlive the `NPUArray`. `A` is not to be
+resized: the `NPUArray` keeps the memory and the size that `A` had, and using it is
+an error then. The memory of an `NPUArray` that exists, wrapped again as an
 array of the same element type and size, gives an array of its buffer, as a
 `reshape` does; memory that overlaps it otherwise is an `ArgumentError`, and so
 is memory of an `NPUArray` that IRON allocated, which `unsafe_wrap(Array, a)`
@@ -246,7 +250,7 @@ end
 # which order theirs by the arrays they store into and read.
 function wrapped_again(w::WrappedMemory, A::Array{T, N}, first, last) where {T, N}
     shared = w.shared.value
-    (shared !== nothing && (w.first, w.last, w.eltype) == (first, last, T)) && return NPUArray{T, N}(shared, A)
+    (shared !== nothing && (w.first, w.last, w.eltype) == (first, last, T)) && return NPUArray{T, N}(shared, reshape(A, size(A)), A)
     throw(
         ArgumentError(
             "this $(summary(A)) overlaps the memory of an `NPUArray` that is not of its size and \
@@ -277,8 +281,8 @@ Base.unsafe_wrap(::Type{NPUArray{T, N}}, A::Array{T, N}) where {T, N} = unsafe_w
 """
     unsafe_wrap(Array, a::NPUArray{T,N}) -> Array{T,N}
 
-The host's `Array` of the memory of `a`, without a copy and without a sync: for
-an array made by `unsafe_wrap(NPUArray, A)`, that is `A`. For any other
+An `Array` of the memory of `a`, without a copy and without a sync: for an array
+made by `unsafe_wrap(NPUArray, A)`, that is the memory of `A`. For any other
 `NPUArray` nothing keeps the host and the device coherent through it: read it
 only after `IRON.on_host(identity, a; write = false)` or `Array(a)` has synced
 from the device, and after writing it, sync with `IRON.on_host(identity, a; read
@@ -287,15 +291,24 @@ and is the way to prefer. The `Array` is not to be used after `a` and its
 `reshape`s are dropped, and the products that a `@fuse` expression has collected
 have not run yet.
 """
-Base.unsafe_wrap(::Type{Array}, a::NPUArray) = a.data
+Base.unsafe_wrap(::Type{Array}, a::NPUArray) = reshape(a.data, size(a))
 
 """
     buffer(a::NPUArray) -> XRT.XRTWrap.BO
 
 The underlying XRT buffer object, as passed to the launch. It is not to be used
-after `a` and its `reshape`s are dropped. See [`run!`](@ref).
+after `a` and its `reshape`s are dropped. It is an error if `a` was made by
+`unsafe_wrap(NPUArray, A)` and `A` was resized since. See [`run!`](@ref).
 """
-buffer(a::NPUArray) = a.shared.bo
+function buffer(a::NPUArray)
+    A = a.host
+    (A === nothing || (A.ref === a.data.ref && length(A) == length(a))) || error(
+        "IRON: the `Array` that this $(summary(a)) was made of by `unsafe_wrap` was resized since, \
+        and the NPU has the memory it had before. Allocate an array of the new size with \
+        `IRON.aligned_array` and wrap that"
+    )
+    return a.shared.bo
+end
 
 # --- AbstractArray interface -------------------------------------------------
 # `eltype`, `ndims` and `length` come from `AbstractGPUArray{T,N} <: AbstractArray`.
@@ -341,7 +354,7 @@ function Base.reshape(a::NPUArray{T}, dims::Dims{N}) where {T, N}
     prod(dims) == length(a) || throw(
         DimensionMismatch("an array of size $(size(a)) cannot be reshaped to $dims")
     )
-    return NPUArray{T, N}(a.shared, reshape(a.data, dims))
+    return NPUArray{T, N}(a.shared, reshape(a.data, dims), a.host)
 end
 
 # --- host <-> device transfer ------------------------------------------------
@@ -399,7 +412,7 @@ function on_host(f, a::NPUArray; read::Bool = true, write::Bool = true)
     # `data` is of the buffer's memory, which `a` frees.
     return GC.@preserve a begin
         read && _bo_sync_from_device(buffer(a))
-        result = f(a.data)
+        result = f(unsafe_wrap(Array, a))
         write && _bo_sync_to_device(buffer(a))
         # What `f` wrote without reading is all of the array, as for `fill!`.
         write && !read && (a.shared.undefined = nothing)

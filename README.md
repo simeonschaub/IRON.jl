@@ -874,7 +874,8 @@ the expression is done, so the `Array` is read and written outside the
 expression. Reading or writing it from another task while a launch runs on it
 is undefined.
 
-The `NPUArray` holds on to the `Array`, so either can be dropped first.
+The `NPUArray` holds on to the `Array`, so either can be dropped first. The `Array`
+is not to be resized: launches on the `NPUArray` are errors then.
 
 In the other direction, `unsafe_wrap(Array, a)` is the host's `Array` of the
 memory of any `NPUArray`, with no sync: prefer `IRON.on_host`, which syncs

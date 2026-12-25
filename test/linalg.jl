@@ -1343,7 +1343,7 @@ collected(_) = (GC.gc(); GC.gc(); FREED[])
     @test Array(a)[2, :] == [5, 5, 5]
     # The function gets the memory of the array and not a copy, and an `Array`
     # itself, so that the same code runs on both.
-    @test IRON.on_host(identity, a; write = false) === a.data
+    @test pointer(IRON.on_host(identity, a; write = false)) == pointer(a.data)
     A = zeros(3)
     @test IRON.on_host(identity, A) === A
     a.shared.undefined = "test"

@@ -56,8 +56,39 @@ end
 
     @testset "the host's array of an `NPUArray`" begin
         a = NPUArray{Int32, 2}(nothing, zeros(Int32, 2, 3))
-        @test unsafe_wrap(Array, a) === a.data
+        @test pointer(unsafe_wrap(Array, a)) == pointer(a.data)
         @test !a.shared.wrapped && !reshape(a, 6).shared.wrapped
+        # Resizing the host's array leaves the `NPUArray` as it is.
+        v = NPUArray{Int32, 1}(nothing, zeros(Int32, 6))
+        push!(unsafe_wrap(Array, v), 1)
+        IRON.on_host(data -> (push!(data, 1); nothing), v)
+        @test length(v) == 6
+    end
+
+    @testset "a wrapped array that is resized" begin
+        # Without a device: the buffer is `nothing`.
+        wrap(A) = NPUArray{Int32, 1}(IRON.SharedBuffer(nothing; wrapped = true), reshape(A, size(A)), A)
+        for resize in (A -> push!(A, 1), A -> resize!(A, 100), A -> resize!(resize!(A, 4096), 256), popfirst!)
+            A = fill!(IRON.aligned_array(Int32, 256), 3)
+            a = wrap(A)
+            b = reshape(a, 16, 16)
+            @test Array(a) == A
+            memory = pointer(A)
+            resize(A)
+            @test length(a) == 256 && size(b) == (16, 16) && pointer(a.data) == memory
+            for x in (a, b)
+                @test_throws "was resized" Array(x)
+                @test_throws "was resized" fill!(x, 1)
+                @test_throws "was resized" IRON.on_host(identity, x)
+                @test_throws "was resized" IRON.sync_for_launch(identity, (x,), false)
+            end
+        end
+        # Its size and memory again, it is the array that was wrapped.
+        A = fill!(IRON.aligned_array(Int32, 256), 3)
+        a = wrap(A)
+        push!(A, 1)
+        pop!(A)
+        @test Array(a) == A
     end
 
     npu_present() && @testset "wrapped arrays on the NPU" begin
@@ -74,13 +105,13 @@ end
             fill!(B, 0)
             a, b = unsafe_wrap(NPUArray, A), unsafe_wrap(NPUArray, B)
             @test a isa NPUArray{Int32, 2} && size(a) == (64, 512) && a.shared.wrapped
-            @test a.data === A && unsafe_wrap(Array, a) === A
+            @test pointer(a.data) == pointer(A) && unsafe_wrap(Array, a) == A
             # Wrapped again, the memory is an array of the same buffer, as a
             # `reshape` is; another part of it, or the same bytes as another type,
             # would be a second buffer.
             again = unsafe_wrap(NPUArray{Int32}, A)
-            @test again.data === A && IRON.same_buffer(again, a)
-            @test unsafe_wrap(NPUArray{Int32, 2}, A).data === A
+            @test pointer(again.data) == pointer(A) && IRON.same_buffer(again, a)
+            @test pointer(unsafe_wrap(NPUArray{Int32, 2}, A).data) == pointer(A)
             GC.@preserve A begin
                 @test_throws "overlaps the memory" unsafe_wrap(NPUArray, unsafe_wrap(Array, pointer(A), 1024; own = false))
                 @test_throws "overlaps the memory" unsafe_wrap(NPUArray, unsafe_wrap(Array, Ptr{Float32}(pointer(A)), size(A); own = false))
@@ -166,6 +197,20 @@ end
             A .= words(64 * 64)
             add_one!(b2, a2)
             @test B == A .+ 1
+        end
+
+        @testset "a resized array" begin
+            A = IRON.aligned_array(Int32, 256)
+            A .= words(256)
+            a, b = unsafe_wrap(NPUArray, A), NPUArray(zeros(Int32, 256))
+            add_one!(b, a)
+            @test Array(b) == A .+ 1
+            resize!(resize!(A, 4096), 256)
+            GC.gc()
+            for sync in (true, false)
+                @test_throws "was resized" add_one!(b, a; sync)
+                @test_throws "was resized" add_one!(a, b; sync)
+            end
         end
 
         @testset "products and `@fuse`" begin
