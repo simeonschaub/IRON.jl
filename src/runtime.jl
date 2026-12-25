@@ -366,6 +366,31 @@ function in_workdir(f)
 end
 
 """
+    cached_build(build, namespace, fields...; schema) -> Vector{UInt8}
+
+What the object cache holds under `fields` in `namespace`, or the bytes that
+`build()` returns, which are stored there then.
+
+The cache has a budget of bytes that it shares with Julia's compiled code
+(`JULIA_OBJCACHE_CAPACITY`). When a write goes over it, entries are removed
+until a quarter of the budget is free: first those that were never read
+since they were stored, oldest first, then the others by their last read. A
+build that was just stored is such an entry, so it would go before every
+design that any session has loaded, and the session after this one would
+build it again. So a build is read once after it is stored, which makes it
+the entry that was read last.
+"""
+function cached_build(build, namespace::AbstractString, fields...; schema::Integer)
+    built = false
+    bytes = ObjCache.get!(namespace, fields...; schema, persistable = true) do
+        built = true
+        build()
+    end
+    built && ObjCache.enabled() && ObjCache.get(namespace, ObjCache.keyhash(schema, fields...))
+    return bytes
+end
+
+"""
     compile(program; path = nothing, workdir = nothing, flags = String[], verbose = false,
             cache = true, checkpoint = false) -> CompiledProgram
 
@@ -435,10 +460,7 @@ function compile(
     overflow = nothing
     packed = try
         if cache
-            ObjCache.get!(
-                build, checkpoint ? "IRON/checkpointed-design" : "IRON/design", key...;
-                schema = checkpoint ? 2 : 1, persistable = true,
-            )
+            cached_build(build, checkpoint ? "IRON/checkpointed-design" : "IRON/design", key...; schema = checkpoint ? 2 : 1)
         else
             build()
         end
@@ -535,9 +557,9 @@ function instructions(
     build() = reinterpret(UInt8, aiecc_instructions(c.checkpoint, sequence; workdir))
     toolchain = artifact_identity(mlir_aie_jll.artifact_dir)
     bytes = if cache && toolchain !== nothing
-        ObjCache.get!(
+        cached_build(
             () -> collect(build()), "IRON/instructions", toolchain,
-            c.checkpoint.manifest, c.checkpoint.design, sequence; schema = 2, persistable = true,
+            c.checkpoint.manifest, c.checkpoint.design, sequence; schema = 2,
         )
     else
         collect(build())

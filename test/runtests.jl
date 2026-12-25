@@ -1694,6 +1694,31 @@ end
         @test occursin("aie.objectfifo", string(IR.Operation(mod)))
     end
 
+    @testset "a build that is stored outlasts entries that were never read" begin
+        # In a process of its own, since the cache reads its folder and its
+        # budget once: a small budget, an entry that is only stored, a build,
+        # and then writes that go over the budget.
+        mktempdir() do dir
+            script = """
+            using IRON
+            using IRON: ObjCache
+            filler(i) = fill(UInt8(i), 256 * 1024)
+            ObjCache.put!("IRON/test", ObjCache.keyhash(1, "stored"), filler(0))
+            IRON.cached_build(() -> filler(1), "IRON/test", "built"; schema = 1)
+            for i in 2:40
+                ObjCache.put!("IRON/test", ObjCache.keyhash(1, "filler", i), filler(i))
+            end
+            held(fields...) = ObjCache.get("IRON/test", ObjCache.keyhash(1, fields...)) !== nothing
+            print(ObjCache.enabled(), " ", held("stored"), " ", held("built"), " ", held("filler", 40))
+            """
+            command = addenv(
+                `$(Base.julia_cmd()) --startup-file=no --project=$(Base.active_project()) -e $script`,
+                "JULIA_OBJCACHE_PATH" => dir, "JULIA_OBJCACHE_CAPACITY" => string(4 * 1024 * 1024),
+            )
+            @test read(pipeline(command; stderr = devnull), String) == "true false true true"
+        end
+    end
+
     include("dataflow.jl")
     include("fuse.jl")
     include("fuse_pass.jl")

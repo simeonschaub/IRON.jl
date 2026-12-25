@@ -80,6 +80,11 @@ Compiling the same design again, in this session or a later one, does not run
 | `JULIA_OBJCACHE_PATH` | the directory of the cache |
 | `JULIA_OBJCACHE_CAPACITY` | its size in bytes, 512 MiB by default; the entries used least recently are dropped when it is full |
 
+The size is shared with the compiled code that Julia itself keeps there. When
+a write goes over it, a quarter of it is freed at once, so a session that
+builds more designs than fit builds some of them again the next time: give
+the cache more room then, or a directory of its own.
+
 A design built with a toolchain that is not an artifact of the package
 manager (a development override of `mlir_aie_jll`) has no content hash to be
 kept under, and is built in every session.
