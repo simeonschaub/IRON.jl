@@ -1210,3 +1210,31 @@ pass_dims(W, x, d) = BFloat16.(sum(W * x; dims = d))
     # So are `dims` in a variable.
     @test_throws r"`sum` at .*fuse_pass.jl:\d+ has `dims` that are not the constant 1" compile_fused(pass_dims, typeof((W, x, 1)))
 end
+
+# A fused function that lets other tasks run between two of its stages.
+@fuse function pass_yields!(y, W, x)
+    h = BFloat16.(W * x)
+    yield()
+    y .= h .+ x
+    return y
+end
+
+@testset "two tasks at once" begin
+    W = pass_array(BFloat16, 16, 16)
+    given = [(pass_array(BFloat16, 16, 32), pass_array(BFloat16, 16, 32)) for _ in 1:2]
+    # Each task has its own list: while one waits between two stages, the
+    # other writes its stages, and neither list has a stage of the other.
+    results, lists = pass_lists() do
+        tasks = map(given) do (y, x)
+            @async pass_yields!(y, W, x)
+        end
+        map(fetch, tasks)
+    end
+    @test all(splat(===), zip(results, first.(given))) && length(lists) == 2 && all(l -> length(l) == 2, lists)
+    for list in lists
+        y, x = given[findfirst(((y, _),) -> y === list[2][1], given)]
+        product, sum = list[1][2], list[2][2]
+        @test IRON.operation_of(product).b === x && sum.args[1] === list[1][1] && sum.args[2] === x
+    end
+    @test lists[1][1][1] !== lists[2][1][1]
+end
