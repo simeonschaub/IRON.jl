@@ -1606,7 +1606,8 @@ function fused_matmul!(c::NPUArray, fused, p::MatMul{S, T}, arguments) where {S,
         inner = eltype(c) === Int8 ? first(narrowing(fused)) : fused
         result_eltype(inner, S) === S || error(
             "IRON: the function fused into a product of Int8 matrices computes \
-            Int32 values from it, which `shift_round_saturate` can then narrow"
+            Int32 values from it, which `shift_round_saturate` can then narrow. This one \
+            computes $(result_eltype(inner, S)): a number in it is an `Int32`, as in `.+ Int32(7)`"
         )
     elseif fused === nothing && eltype(c) !== S
         fused, _, arguments = fuse(as_eltype(eltype(c), p))

@@ -1035,6 +1035,10 @@ end
     @test_throws "computes Int32 values" IRON.fused_matmul!(
         host_array(Int32, 64, 256), fuse(Broadcast.broadcasted(Float32, MatMul(W, x)))[1], MatMul(W, x), (),
     )
+    # Julia's numbers are `Int64`, and so would be the results.
+    @test_throws "computes Int64: a number in it is an `Int32`" IRON.fused_matmul!(
+        host_array(Int32, 64, 256), fuse(Broadcast.broadcasted(+, MatMul(W, x), 7))[1], MatMul(W, x), (),
+    )
 
     # The bytes of the arguments as a core finds them: a strip's 8 values twice,
     # down the 8 rows of the strip and along 8 columns.
