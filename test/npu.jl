@@ -1554,6 +1554,24 @@ if npu_present()
                 @test only(only(Iterators.flatten(values(IRON.SCHEDULES))).tiles.stages).kernel.f == IRON.fused_bands_groups!
                 IRON.empty_plans!()
             end
+            # `softmax` in the design over rows of the layer before it: of columns
+            # that a tile holds and of longer ones, with batches that are whole
+            # rounds of tiles or not, a factor known when it is launched, and
+            # inputs so large or so alike that only their differences count.
+            classes!(p, h, x, W1, b1, W2, b2, s) = @fuse begin
+                h .= BFloat16.(relu.(W1 * x .+ b1))
+                p .= softmax((W2 * h .+ b2) .* s; dims = 1)
+            end
+            for (M, N, template) in ((10, 1024, IRON.fused_spread_columns!), (10, 1000, IRON.fused_spread_columns!), (1, 1024, nothing), (1000, 256, IRON.fused_spread_pass!), (1000, 100, nothing)), s in (1.7f0, 2000.0f0, 0.0f0)
+                W1, b1, W2, b2, x = noise(256, 256), noise(256), noise(M, 256), noise(M), noise(256, N)
+                h, p = NPUArray{BFloat16}(undef, 256, N), NPUArray{Float32}(undef, M, N)
+                quiet(() -> on_tile_kernels(() -> classes!(p, h, map(NPUArray, (x, W1, b1, W2, b2))..., s)))
+                want = softmax((Float64.(W2) * Float64.(Array(h)) .+ Float64.(b2)) .* s; dims = 1)
+                @test isapprox(Array(p), want; atol = 2.0e-3)
+                found = [stage.kernel.f for l in Iterators.flatten(values(IRON.SCHEDULES)) for stage in l.tiles.stages]
+                @test template === nothing || template in found
+                IRON.empty_plans!()
+            end
             # Sizes that are not multiples of 4, so that parts, tiles of rows and
             # groups of columns that end with an array would start at other than
             # a whole 32-bit word, and the launch pads some of the arrays.

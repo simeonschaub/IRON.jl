@@ -1036,7 +1036,7 @@ function dense_forms(M::Int, K::Int, N::Int, f, limit::Int, common = nothing; al
         # Over bands a core has the tiles of its columns, one or several: the
         # latter in whole parts of the weights.
         over = cld(N, CORE_ROWS) == tn ? :bands : (N > CORE_ROWS * tn && min(K, Kp) * tn <= GROUP_COLUMN_ELEMENTS) ? :groups : nothing
-        spread = !draft && has_reductions(f) && M <= tm && N >= CORE_ROWS * CORE_COLUMNS * tn
+        spread = !draft && has_reductions(f) && M <= tm && cld(N, tn) >= CORE_ROWS * CORE_COLUMNS
         kinds = spread ? (:columns, :spread) : (draft || has_reductions(f) || over === nothing) ? (:columns,) : (:columns, over)
         for kind in kinds, tm in heights
             bands && kind === :columns && continue
@@ -1140,7 +1140,7 @@ function typed_forms(::Type{TA}, ::Type{TB}, M::Int, K::Int, N::Int, f, limit::I
             step = TB === Int8 && whole < K ? block_step(K, whole) : whole
             step < whole ? push!(forms, DenseForm(wanted, tn, whole, :groups, step)) : add!(wanted, tn, whole, whole >= K ? :bands : :groups)
         end
-        if !is_grouped(TB) && has_reductions(f) && !draft && M <= wanted && N >= CORE_ROWS * CORE_COLUMNS * tn
+        if !is_grouped(TB) && has_reductions(f) && !draft && M <= wanted && cld(N, tn) >= CORE_ROWS * CORE_COLUMNS
             add!(wanted, tn, whole, :spread)
         end
         return sort!(forms; by = form -> dense_time(form, M, K, N, TA, TB; out, sums = f === nothing), alg = MergeSort)
@@ -1910,7 +1910,7 @@ function spread_passes(f::Epilogue, M::Int, N::Int, limit::Int)
     Mp = cld(M, 16) * 16
     passes = Any[]
     for tn in (8, 4, 2, 1)
-        (N % (CORE_ROWS * CORE_COLUMNS * tn) == 0 && Mp * tn * sizeof(Float32) <= limit) || continue
+        Mp * tn * sizeof(Float32) <= limit || continue
         kernel = fused_kernel(fused_spread_pass!, Tuple{TileArray{Float32, 2}, Int, typeof(Constant((Mp, tn)))}, f)
         (kernel !== nothing && launch_takes(kernel)) || continue
         push!(passes, FusedStage(kernel, (CORE_ROWS, CORE_COLUMNS), Any[:dest, RegionIR.Literal(cld(N, CORE_ROWS * CORE_COLUMNS * tn))], Dict{Any, Dims}(:dest => (M, N))))
