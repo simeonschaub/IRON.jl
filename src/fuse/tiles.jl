@@ -2054,7 +2054,7 @@ const SWITCH_TIME = 2.5e-3
 const MIXED_STAGES = 4
 
 """
-    fused_launch(ir, members, infos; rows = nothing) -> Union{Nothing, Vector{Vector{FusedStage}}}
+    fused_launch(ir, members, infos; rows = nothing, before = nothing) -> Union{Nothing, Vector{Vector{FusedStage}}}
 
 The stages `members` of `ir`, whose localized `infos` are given, as the calls
 of tile kernels of one launch, stage by stage; `nothing` if they are not one
@@ -2073,9 +2073,11 @@ the one with the shortest estimate, which counts those parts (see
 design for every stage in less time, the stages are launches of their own.
 
 With `rows` only launches on a design over rows are considered, or with `false`
-only those over columns: `nothing` if there is none of that kind.
+only those over columns: `nothing` if there is none of that kind. `before` is the
+launch of all of `members` but the last, if that is known: its tiles are tried first,
+as they are often the best ones here, which then leaves out most of the others.
 """
-function fused_launch(ir::RegionIR.IR, members::Vector{RegionIR.Op}, infos::Vector{StageInfo}; rows::Union{Nothing, Bool} = nothing)
+function fused_launch(ir::RegionIR.IR, members::Vector{RegionIR.Op}, infos::Vector{StageInfo}; rows::Union{Nothing, Bool} = nothing, before = nothing)
     # A core that narrows `Int8` rounds all its results as that does.
     allequal(info -> info.producer === :matmul && info.operands[1] === Int8, infos) || return nothing
     kernels_of(calls) = TileKernel[call.kernel for stage in calls for call in stage]
@@ -2095,8 +2097,8 @@ function fused_launch(ir::RegionIR.IR, members::Vector{RegionIR.Op}, infos::Vect
         # Whether the design of `calls` is one of those asked for.
         asked(calls) = rows === nothing || over_rows(kernels_of(calls)) == rows
         (fit && length(members) == 1) && return asked(calls) ? calls : nothing
-        function cost(calls)
-            transfers = launch_transfers(calls)
+        function cost(calls, most = typemax(Int))
+            transfers = launch_transfers(calls, most)
             return (max(0, transfers.piece - SHIM_DESCRIPTORS), launch_time(calls, transfers.parts, transfers.waits))
         end
         best, least = fit && asked(calls) ? (calls, cost(calls)) : (nothing, nothing)
@@ -2117,10 +2119,16 @@ function fused_launch(ir::RegionIR.IR, members::Vector{RegionIR.Op}, infos::Vect
         stage_forms_of(tiles, bands) = map(info -> stage_forms(info, limit, (tiles..., bands)), infos)
         bound_of(forms) = sum(map(stage_bound, infos, forms))
         bounds = Dict(tiles => bound_of(stage_forms_of(tiles, false)) for tiles in tried)
+        # Low-precision weights have parts of the widths of all stages: of two that are
+        # close, only the wider one is tried if its bound is not larger.
+        near(a, b) = a[2:end] == b[2:end] && first(a) < first(b) <= CLOSE_WIDTHS * first(a) && bounds[b] <= bounds[a]
+        low_precision = all(info -> info.producer === :matmul && is_grouped(first(info.operands)), infos)
+        low_precision && (tried = filter(a -> !any(b -> near(a, b), tried), tried))
         # Whether a launch that takes `seconds` at least is longer than the best one.
         longer(seconds) = best !== nothing && first(least) == 0 && seconds >= last(least)
         seen = Set{Any}()
-        for tiles in sort!(collect(tried); by = tiles -> bounds[tiles], alg = MergeSort), bands in (false, true)
+        first_tiles = before === nothing ? () : [(Kp, tn, tm) for (tm, tn, Kp) in (product_tiles(call) for stage in before for call in stage if product_tiles(call) !== nothing)]
+        for tiles in sort!(collect(tried); by = tiles -> (!(tiles[1:3] in first_tiles), bounds[tiles]), alg = MergeSort), bands in (false, true)
             bands && !differ && rows !== true && continue
             (!bands && (isinf(bounds[tiles]) || longer(bounds[tiles]))) && continue
             # Tiles that leave every stage the same forms are the same launch.
@@ -2134,8 +2142,11 @@ function fused_launch(ir::RegionIR.IR, members::Vector{RegionIR.Op}, infos::Vect
             (others !== nothing && kernels_fit(kernels_of(others)...)) || continue
             asked(others) || continue
             (!plain || tiles[2] in own_widths || busy(tiles[2]) || over_rows(kernels_of(others))) || continue
-            longer(launch_time(others, 0)) && continue
-            taken = cost(others)
+            alone = launch_time(others, 0)
+            longer(alone) && continue
+            # More parts than these make the launch longer than the best one.
+            most = best === nothing || first(least) > 0 ? typemax(Int) : ceil(Int, (last(least) - alone) / PART_TIME)
+            taken = cost(others, most)
             (best === nothing || taken < least) && ((best, least) = (others, taken))
         end
         # Stages whose tiles differ too much for the streams are launches of their own.
@@ -2255,6 +2266,11 @@ const LEAST_COMMON_COLUMNS = 32
 const COMMON_WIDTHS = 2
 const PART_COLUMNS = 8
 
+# Up to how many times as wide as another a part of low-precision weights is close to
+# it (see `fused_launch`): in 24 networks the narrower of two such parts was never the
+# better one, but one of half the width often is.
+const CLOSE_WIDTHS = 1.25
+
 # The tiles that the stages `infos` of a launch, whose calls are `calls`, are
 # tried with in common, as the first of the `common` of `dense_forms`: `(Kp, tn, tm, low)`
 # for the `tm` and `tn` of each call of a product, for `BFloat16` also with a `tm`
@@ -2336,7 +2352,7 @@ const ORDERED_TIME = 5.0e-5
 const QUEUED_TRANSFERS = 8
 
 """
-    launch_transfers(calls) -> (; most, parts, piece, waits)
+    launch_transfers(calls, enough = typemax(Int)) -> (; most, parts, piece, waits)
 
 The parts of the transfers of a launch of `calls` on the three streams of the
 design of their kernels: `most` is the most that the first round of a column
@@ -2348,9 +2364,10 @@ that are whole objects are one part together, and so are those of parts that
 recur in a round (see [`repeated_parts`](@ref)). `piece` is the most parts that
 the sequence starts as one transfer, which are at most `SHIM_DESCRIPTORS` in a
 launch that runs. `waits` is the seconds that the sequence of a launch over
-columns waits for transfers.
+columns waits for transfers. Of a launch with more than `enough` parts the rest is not
+counted: it takes too long whatever that is.
 """
-function launch_transfers(calls::Vector{Vector{FusedStage}})
+function launch_transfers(calls::Vector{Vector{FusedStage}}, enough::Int = typemax(Int))
     stages = FusedStage[call for stage in calls for call in stage]
     design = planned_design(TileKernel[call.kernel for call in stages])
     layout = header_layout(design, length(stages))
@@ -2383,6 +2400,9 @@ function launch_transfers(calls::Vector{Vector{FusedStage}})
             end
         end
         most = max(most, taken)
+        # Over rows, each row is sent its tiles once for all columns.
+        parts += rows ? (taken - own) * share.rounds * length(shares) + own * CORE_ROWS * share.rounds : taken * share.rounds * length(shares)
+        parts > enough && break
         if taken >= WHOLE_STAGE_PARTS
             eltypes = Type[b <= length(arrays) ? eltype(call.kernel.argtypes.parameters[arrays[b]]) : design.streams.eltypes[OWN_STREAM] for b in 1:TILE_BUFFERS]
             column = (; share, context = slot -> StreamContext(design, stage, slot, share, lengths, layout.filler))
@@ -2391,8 +2411,6 @@ function launch_transfers(calls::Vector{Vector{FusedStage}})
             started = share.rounds * length(script.transfers)
             (script.ordered && !rows && started > QUEUED_TRANSFERS) && (waits += ORDERED_TIME * started)
         end
-        # Over rows, each row is sent its tiles once for all columns.
-        parts += rows ? (taken - own) * share.rounds * length(shares) + own * CORE_ROWS * share.rounds : taken * share.rounds * length(shares)
     end
     return (; most, parts, piece, waits)
 end

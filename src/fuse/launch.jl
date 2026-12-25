@@ -526,7 +526,10 @@ function shares_launch(
     infos = first(localize([stage_info(ir, s) for s in members], buffers))
     # Stages that tile kernels run share a launch with each other only.
     fused = [get!(() -> fused_stages(ir, s) !== nothing, found, [s]) for s in members]
-    all(fused) && return get!(() -> fused_launch(ir, members, infos), found, copy(members)) !== nothing
+    if all(fused)
+        before = length(members) > 2 ? get(found, members[1:(end - 1)], nothing) : nothing
+        return get!(() -> fused_launch(ir, members, infos; before), found, copy(members)) !== nothing
+    end
     any(fused) && return false
     kind = first(infos).producer
     all(s -> s.producer === kind, infos) || return false
