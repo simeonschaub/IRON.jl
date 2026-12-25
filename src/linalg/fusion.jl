@@ -411,6 +411,11 @@ function check_expression(ex, exported)
         # What these assign is their own; a `return` in them is none of the
         # enclosing function all the same.
         foreach(arg -> check_expression(arg, nothing), ex.args)
+    elseif ex.head === :tuple && any(arg -> Meta.isexpr(arg, :(=), 2) || Meta.isexpr(arg, :parameters), ex.args)
+        # A named tuple: `name = value` in it names a field.
+        for arg in ex.args
+            check_expression(Meta.isexpr(arg, :(=), 2) ? arg.args[2] : arg, exported)
+        end
     else
         foreach(arg -> check_expression(arg, exported), ex.args)
     end
@@ -517,7 +522,8 @@ function value_names!(values::Vector{Symbol}, ex)
 end
 function free_variables!(read::Vector{Symbol}, bound::Vector{Symbol}, ex)
     if ex isa Symbol
-        (ex in (:_, :end, :begin) || Base.isoperator(ex) || isdotted(ex)) || push!(read, ex)
+        # `ccall` is a word of the language, not a function that can be passed.
+        (ex in (:_, :end, :begin, :ccall) || Base.isoperator(ex) || isdotted(ex)) || push!(read, ex)
         return nothing
     end
     (ex isa Expr && !is_opaque(ex)) || return nothing
@@ -527,6 +533,9 @@ function free_variables!(read::Vector{Symbol}, bound::Vector{Symbol}, ex)
         recurse(args[1])
     elseif head === :kw
         recurse(args[2])
+    elseif head === :tuple && any(a -> Meta.isexpr(a, :(=), 2), args)
+        # A named tuple: `name = value` in it names a field and binds nothing.
+        foreach(a -> recurse(Meta.isexpr(a, :(=), 2) ? a.args[2] : a), args)
     elseif head === :(=) || is_assignment(ex)
         binds!(read, bound, args[1])
         # An updating assignment reads the variable as well.
@@ -644,17 +653,30 @@ only for those.
   macro call in the expression expands to as well, as in `@inbounds x = expr`.
 """
 macro fuse(ex)
+    # An expression that the macro of another module wrote under `@fuse` with
+    # `esc` has the names of the code that called that macro: what `@fuse`
+    # makes of it is escaped as often.
+    escapes = 1
+    while Meta.isexpr(ex, :escape, 1)
+        ex = ex.args[1]
+        escapes += 1
+    end
     # What a macro call in the expression assigns or returns is seen as what
     # it expands to. A definition keeps its body as it is written.
     is_definition(ex) || (ex = macroexpand(__module__, ex))
-    if is_definition(ex)
-        return esc(Expr(ex.head, ex.args[1], fused_definition(ex.args[1], ex.args[2], __source__)))
+    made = if is_definition(ex)
+        Expr(ex.head, ex.args[1], fused_definition(ex.args[1], ex.args[2], __source__))
     elseif Meta.isexpr(ex, :(=), 2)
-        return esc(Expr(:(=), ex.args[1], fused_expression(ex.args[2], __module__, __source__)))
+        Expr(:(=), ex.args[1], fused_expression(ex.args[2], __module__, __source__))
     elseif is_assignment(ex)
-        return esc(fused_block(Expr(:block, ex), __module__, __source__))
+        fused_block(Expr(:block, ex), __module__, __source__)
+    else
+        fused_expression(ex, __module__, __source__)
     end
-    return esc(fused_expression(ex, __module__, __source__))
+    for _ in 1:escapes
+        made = Expr(:escape, made)
+    end
+    return made
 end
 
 # --- broadcasting -----------------------------------------------------------------
