@@ -1288,7 +1288,7 @@ if npu_present()
                 new = quiet(() -> on_tile_kernels(() -> Array(f(given...))))
                 launches = collect(Iterators.flatten(values(IRON.SCHEDULES)))
                 IRON.empty_plans!()
-                return old, new, [l.tiles === nothing ? nothing : [s.kernel.f for s in l.tiles.stages] for l in launches]
+                return old, new, [l.tiles === nothing ? nothing : [IRON.written_kernel(s.kernel.f) for s in l.tiles.stages] for l in launches]
             end
             # A core for which Peano puts two lock instructions too close (see
             # `close_locks`): the network's design is built with the flag that
@@ -1358,14 +1358,16 @@ if npu_present()
                     (100, 100, 100, IRON.fused_bands_parts!), (1000, 64, 64, IRON.fused_bands!), (64, 787, 40, IRON.fused_columns_parts!),
                 ]
                 old, new, launches = both(dense, noise(M, K), noise(K, N), noise(M))
-                @test old == new && launches == [[template]]
+                @test old == new
+                @test launches == [[template]]
             end
             # A number is given when a launch runs: one launch for all of them.
             scaled(W, x, b, s) = @fuse BFloat16.((W * x .+ b) .* s)
             W, x, b = noise(96, 128), noise(128, 64), noise(96)
             for s in (0.37f0, BFloat16(-1.5))
                 old, new, launches = both(scaled, W, x, b, s)
-                @test old == new && launches == [[IRON.fused_bands_parts!]]
+                @test old == new
+                @test launches == [[IRON.fused_bands_parts!]]
             end
             # Functions of columns: in the tile of the product, and of longer
             # columns in a pass of their own.
@@ -1380,7 +1382,8 @@ if npu_present()
                     (1000, 64, passed(IRON.fused_bands_parts!)), (1024, 1024, passed(IRON.fused_columns!)),
                 ]
                 old, new, launches = both(soft, noise(M, 128), noise(128, N), noise(M))
-                @test old == new && launches == [templates]
+                @test old == new
+                @test launches == [templates]
             end
             # Sums of products, whose terms a core adds to one tile of sums:
             # with weights that a core holds whole and in parts, an argument
@@ -1388,9 +1391,11 @@ if npu_present()
             residual(U, x, V, p, b) = @fuse BFloat16.(U * x .+ V * p .+ b)
             attention(U, x, V, p) = @fuse BFloat16.(softmax(U * x .+ V * p; dims = 1))
             old, new, launches = both(residual, noise(128, 128), noise(128, 64), noise(128, 512), noise(512, 64), noise(128))
-            @test old == new && launches == [[IRON.fused_sum_columns!]]
+            @test old == new
+            @test launches == [[IRON.fused_sum_columns!]]
             old, new, launches = both(attention, noise(128, 128), noise(128, 256), noise(128, 128), noise(128, 256))
-            @test old == new && launches == [[IRON.fused_sum_columns!]]
+            @test old == new
+            @test launches == [[IRON.fused_sum_columns!]]
             # The tiles of the product overlap where its rows are not whole
             # tiles, and those of a pass in place, which holds whole columns,
             # do not: the array of the result alone is run as a stand-in that
@@ -1523,7 +1528,7 @@ if npu_present()
                 end
                 @test Array(y) == Float32.(A) * Float32.(B)
                 launch = only(Iterators.flatten(values(IRON.SCHEDULES)))
-                @test only(launch.tiles.stages).kernel.f == IRON.fused_bands_groups!
+                @test IRON.written_kernel(only(launch.tiles.stages).kernel.f) == IRON.fused_bands_groups!
                 IRON.empty_plans!()
             end
             # Parts of `Int8` that overlap: the rows they have in common count
@@ -1555,7 +1560,7 @@ if npu_present()
                     quiet(() -> on_tile_kernels(() -> product!(y, A, NPUArray(B))))
                 end
                 @test isapprox(Array(y), Float32.(Float64.(Array(A)) * Float64.(B)); rtol = 1.0e-5)
-                @test only(only(Iterators.flatten(values(IRON.SCHEDULES))).tiles.stages).kernel.f == IRON.fused_bands_groups!
+                @test IRON.written_kernel(only(only(Iterators.flatten(values(IRON.SCHEDULES))).tiles.stages).kernel.f) == IRON.fused_bands_groups!
                 IRON.empty_plans!()
             end
             # `softmax` in the design over rows of the layer before it: of columns
@@ -1572,7 +1577,7 @@ if npu_present()
                 quiet(() -> on_tile_kernels(() -> classes!(p, h, map(NPUArray, (x, W1, b1, W2, b2))..., s)))
                 want = softmax((Float64.(W2) * Float64.(Array(h)) .+ Float64.(b2)) .* s; dims = 1)
                 @test isapprox(Array(p), want; atol = 2.0e-3)
-                found = [stage.kernel.f for l in Iterators.flatten(values(IRON.SCHEDULES)) for stage in l.tiles.stages]
+                found = [IRON.written_kernel(stage.kernel.f) for l in Iterators.flatten(values(IRON.SCHEDULES)) for stage in l.tiles.stages]
                 @test template === nothing || template in found
                 IRON.empty_plans!()
             end
@@ -1647,7 +1652,8 @@ if npu_present()
                 softmax(W3 * h2 .+ b3; dims = 1)
             end
             old, new, launches = both(mlp, noise(128, 256), noise(512, 128), noise(512), noise(128, 512), noise(128), noise(10, 128), noise(10))
-            @test old == new && launches == [[IRON.fused_columns!, IRON.fused_columns_parts!, IRON.fused_columns!]]
+            @test old == new
+            @test launches == [[IRON.fused_columns!, IRON.fused_columns_parts!, IRON.fused_spread_columns!]]
             # A shared design of tile kernels: the kernels of a dry run with
             # few columns run the launches of more columns, on one design.
             layers(x, W1, b1, W2, b2) = @fuse begin
@@ -1677,9 +1683,10 @@ if npu_present()
             IRON.empty_plans!()
             # Layers whose weights have no number of columns in common: tiles
             # of one size for all, in parts that overlap.
-            for (N, templates) in [(1, [IRON.fused_bands_parts!, IRON.fused_bands_parts!, IRON.fused_columns_parts!]), (1024, fill(IRON.fused_columns_parts!, 3))]
+            for (N, templates) in [(1, [IRON.fused_bands_parts!, IRON.fused_bands_parts!, IRON.fused_columns_parts!]), (1024, [IRON.fused_bands_groups!, IRON.fused_bands_groups!, IRON.fused_columns_parts!])]
                 old, new, launches = both(mlp, noise(784, N), noise(512, 784), noise(512), noise(512, 512), noise(512), noise(10, 512), noise(10))
-                @test old == new && launches == [templates]
+                @test old == new
+                @test launches == [templates]
             end
             # Convolutions with their functions and pooling, whose weights the
             # host packs before the launch.
@@ -1689,7 +1696,8 @@ if npu_present()
             end
             for N in (3, 64)
                 old, new, launches = both(lenet, noise(28, 28, 1, N), noise(5, 5, 1, 6), noise(1, 1, 6), noise(5, 5, 6, 16), noise(1, 1, 16))
-                @test old == new && launches == [[IRON.fused_conv!, IRON.fused_conv!]]
+                @test old == new
+                @test launches == [[IRON.fused_conv!, IRON.fused_conv!]]
             end
             # The cores of one design hold four images of both convolutions,
             # whose tiles share memory.
@@ -1698,7 +1706,8 @@ if npu_present()
             IRON.empty_plans!()
             new = quiet(() -> on_tile_kernels(() -> Array(lenet(given...))))
             stages = only(l.tiles for l in Iterators.flatten(values(IRON.SCHEDULES))).stages
-            @test old == new && [s.grid for s in stages] == [(250,), (250,)]
+            @test old == new
+            @test [s.grid for s in stages] == [(250,), (250,)]
             IRON.empty_plans!()
             # They hold eight images of one of these and two of the other. The
             # numbers are small integers, so the host computes the same ones.
