@@ -852,8 +852,9 @@ The NPU uses the memory of the system, so an `NPUArray` does not have to be a
 copy. `unsafe_wrap(NPUArray, A)`
 makes one of the memory of an `Array`, as `unsafe_wrap(CuArray, A)` of CUDA.jl
 does on a device with unified memory. The driver takes memory that starts at a
-multiple of 4096 bytes, a page, which `IRON.aligned_array` allocates;
-any other array is an `ArgumentError`, not a copy:
+multiple of 4096 bytes, a page, and nothing else may be in its last cache line of
+64 bytes. `IRON.aligned_array` allocates such an array of any size; any other is
+an `ArgumentError`, not a copy:
 
 ```julia
 X = IRON.aligned_array(BFloat16, 784, 1024)   # an `Array`, contents not defined yet
@@ -873,8 +874,7 @@ the expression is done, so the `Array` is read and written outside the
 expression. Reading or writing it from another task while a launch runs on it
 is undefined.
 
-The `NPUArray` holds on to the `Array`, so either can be dropped first. The
-number of bytes does not have to be a multiple of a page.
+The `NPUArray` holds on to the `Array`, so either can be dropped first.
 
 In the other direction, `unsafe_wrap(Array, a)` is the host's `Array` of the
 memory of any `NPUArray`, with no sync: prefer `IRON.on_host`, which syncs

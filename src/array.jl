@@ -100,12 +100,14 @@ NPUArray{T}(u::UndefInitializer, ::Type{Tile{T, Dims}}) where {T, Dims} =
 # The alignment in bytes of the memory that the driver makes a buffer of: a page
 # of the system.
 const PAGE_SIZE = 4096
+# The bytes of a cache line, the least that a sync writes back or drops.
+const LINE_SIZE = 64
 
 """
     IRON.aligned_array(T, dims...) -> Array{T}
 
-An `Array{T}` of the size `dims` whose memory starts at a multiple of 4096
-bytes, a page of the system, with contents that are not defined: an array that
+An `Array{T}` of the size `dims` whose memory is whole pages of the system, of
+4096 bytes, with contents that are not defined: an array that
 [`unsafe_wrap(NPUArray, A)`](@ref Base.unsafe_wrap(::Type{NPUArray}, ::Array))
 takes. It is an ordinary `Array` in every other way, and the garbage collector
 frees its memory. `T` is a type whose values are stored as their bits
@@ -122,13 +124,15 @@ function aligned_array(::Type{T}, dims::Dims) where {T}
     isbitstype(T) || throw(ArgumentError("an aligned array is of an `isbitstype` element type, and `$T` is not one"))
     all(>=(0), dims) || throw(ArgumentError("the dimensions of an array are not negative, and these are $dims"))
     nbytes = reduce(Base.checked_mul, dims; init = sizeof(T))
+    # At least one page, as an allocation of no bytes may give no pointer.
+    n = cld(max(cld(nbytes, PAGE_SIZE), 1) * PAGE_SIZE, max(sizeof(T), 1))
     memory = Ref{Ptr{Cvoid}}(C_NULL)
-    # An allocation of no bytes may give no pointer, so there is always a byte.
-    status = @ccall posix_memalign(memory::Ptr{Ptr{Cvoid}}, PAGE_SIZE::Csize_t, max(nbytes, 1)::Csize_t)::Cint
+    status = @ccall posix_memalign(memory::Ptr{Ptr{Cvoid}}, PAGE_SIZE::Csize_t, (n * max(sizeof(T), 1))::Csize_t)::Cint
     status == 0 || throw(OutOfMemoryError())
     # `posix_memalign` gives memory for `free`, which is what an array that owns
-    # its memory calls.
-    return unsafe_wrap(Array, Ptr{T}(memory[]), dims; own = true)
+    # its memory calls. The array has the first elements of that memory.
+    whole = unsafe_wrap(Array, Ptr{T}(memory[]), n; own = true)
+    return reshape(resize!(whole, prod(dims)), dims)
 end
 
 """
@@ -141,10 +145,13 @@ of that memory.
 
 `A` has to start at a multiple of 4096 bytes, a page of the system, which an
 `Array` that Julia allocates does not in general, and to have at least one
-element; anything else is an `ArgumentError`, and nothing is copied to make it
-fit. [`IRON.aligned_array`](@ref) allocates an array that does. The number of
-bytes of `A` does not have to be a multiple of a page: the driver pins the pages
-that `A` is in, and the device sees the bytes of `A` only.
+element. It also has to end at a multiple of 64 bytes, a cache line, or to own the
+memory up to there: a sync moves whole lines, so what something else keeps in
+the last one could undo what the NPU stored there. Anything else is an
+`ArgumentError`, and nothing is copied to make it fit.
+[`IRON.aligned_array`](@ref) allocates an array that fits, of any size. What an
+`Array` owns is the `Memory` it is of (`A.ref.mem`), which can be longer than the
+array; an `Array` made of a pointer owns what it was given.
 
 The `NPUArray` holds on to `A`, so the memory is not freed while the
 `NPUArray` or a `reshape` of it exists, and `A` remains valid when the
@@ -196,6 +203,14 @@ function Base.unsafe_wrap(::Type{NPUArray}, A::Array{T, N}) where {T, N}
         ArgumentError(
             "the memory of this $(summary(A)) starts $offset bytes after a multiple of $PAGE_SIZE, and the NPU \
             takes memory that starts at one. $hint"
+        )
+    )
+    line_end = cld(UInt(pointer(A)) + sizeof(A), LINE_SIZE) * LINE_SIZE
+    owned = A.ref.mem
+    (sizeof(A) % LINE_SIZE == 0 || line_end <= UInt(pointer(owned)) + sizeof(owned)) || throw(
+        ArgumentError(
+            "this $(summary(A)) has $(sizeof(A)) bytes, not a multiple of $LINE_SIZE, and does not own the rest \
+            of its last cache line, where another write could undo what the NPU stores. $hint"
         )
     )
     return @lock WRAPPED_LOCK begin

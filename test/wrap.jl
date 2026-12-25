@@ -2,6 +2,13 @@
 # and, on a machine with an NPU, launches on wrapped arrays, with a design of
 # `sequences.jl` that adds one to every word of its first buffer.
 
+function add_one_250_words(a, b)
+    for i in 1:250
+        b[i] = a[i] + Int32(1)
+    end
+    return nothing
+end
+
 @testset "arrays of the host's memory" begin
     @testset "aligned arrays" begin
         A = IRON.aligned_array(Float32, 3, 5)
@@ -10,6 +17,10 @@
         @test sum(fill!(A, 2)) == 30
         @test IRON.aligned_array(Int16, (2, 3, 4)) isa Array{Int16, 3}
         @test size(IRON.aligned_array(Int8, 0, 4)) == (0, 4)
+        # They own whole pages, whatever their size.
+        for A in (IRON.aligned_array(Int32, 250), IRON.aligned_array(Int32, 25, 10), IRON.aligned_array(NTuple{3, Int32}, 341), IRON.aligned_array(Int8, 0))
+            @test sizeof(A.ref.mem) >= 4096
+        end
         @test_throws ArgumentError IRON.aligned_array(Any, 4)
         @test_throws ArgumentError IRON.aligned_array(Int, -1)
         # The collector frees them, as it does any array.
@@ -33,6 +44,13 @@
         @test_throws "no bytes" unsafe_wrap(NPUArray, Float32[])
         @test_throws "no bytes" unsafe_wrap(NPUArray, IRON.aligned_array(Float32, 0, 4))
         @test_throws ArgumentError unsafe_wrap(NPUArray, Any[1, 2])
+        # Something else may be in the last cache line of 250 words.
+        GC.@preserve A begin
+            part = unsafe_wrap(Array, Ptr{Int32}(pointer(A)), 250; own = false)
+            @test_throws ArgumentError unsafe_wrap(NPUArray, part)
+            @test_throws "1000 bytes, not a multiple of 64" unsafe_wrap(NPUArray, part)
+            @test_throws "IRON.aligned_array" unsafe_wrap(NPUArray, part)
+        end
         @test !hasmethod(unsafe_wrap, Tuple{Type{NPUArray}, SubArray})
     end
 
@@ -105,6 +123,30 @@
                 add_one!(unsafe_wrap(NPUArray, B), unsafe_wrap(NPUArray, A))
                 @test B == A .+ 1
             end
+            # Whole cache lines of memory that has more, and part of one that the
+            # array owns the rest of.
+            A, B = IRON.aligned_array(Int32, 1024), IRON.aligned_array(Int32, 1024)
+            GC.@preserve A B begin
+                X, Y = (unsafe_wrap(Array, pointer(x), 256; own = false) for x in (A, B))
+                X .= words(256)
+                add_one!(unsafe_wrap(NPUArray, Y), unsafe_wrap(NPUArray, X))
+                @test Y == X .+ 1
+            end
+            of_in, of_out = ObjectFifo{Tile{Int32, Tuple{250}}}("in"), ObjectFifo{Tile{Int32, Tuple{250}}}("out")
+            rt = Runtime()
+            start!(rt, Worker(add_one_250_words, [consumer(of_in), producer(of_out)]))
+            fill!(rt, producer(of_in), 1)
+            drain!(rt, consumer(of_out), 2)
+            parts = IRON.compile(Program(npu2, rt, [Tile{Int32, Tuple{250}}, Tile{Int32, Tuple{250}}]))
+            A, B = IRON.aligned_array(Int32, 250), IRON.aligned_array(Int32, 250)
+            a, b = unsafe_wrap(NPUArray, A), unsafe_wrap(NPUArray, B)
+            for k in 1:3
+                A .= words(250)
+                fill!(B, -1)
+                IRON.run!(parts, a, b)
+                @test B == A .+ 1
+            end
+            IRON.close_design!(parts)
         end
 
         @testset "`reshape`" begin
