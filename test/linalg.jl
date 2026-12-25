@@ -820,6 +820,30 @@ end
         )
     )
     @test_throws "would not return" expand(:(@fuse n > 0 && return a * b))
+    # A macro call in the expression is checked as what it expands to.
+    @test_throws "would not return" expand(
+        :(
+            @fuse begin
+                @inbounds if n > 0
+                    return 7
+                end
+            end
+        )
+    )
+    @test_throws "nested in the fused expression" expand(:(@fuse @inbounds h = relu.(a * b)))
+    @test_throws "nested in the fused expression" expand(
+        :(
+            @fuse begin
+                @inbounds h = relu.(a * b)
+            end
+        )
+    )
+    # A store in a macro call is none of these, and a variable that the macro
+    # makes for itself is its own.
+    @test top("c .= 0; @fuse @inbounds c .= relu.(a * b); c") == relu.(a * b)
+    @test top("@fuse sum(@inbounds relu.(a * b))") ≈ sum(relu.(a * b))
+    # A definition that a macro call gives is a definition.
+    @test top("@fuse @inline macro_made(a, b) = relu.(a * b); macro_made(a, b)") == relu.(a * b)
     # Keyword arguments, comparisons and definitions are not assignments.
     @test expand(:(@fuse sum(a * b .+ e; dims = 1))) isa Expr
     @test expand(:(@fuse (a * b .+ e) == c)) isa Expr

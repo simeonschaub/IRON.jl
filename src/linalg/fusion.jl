@@ -353,10 +353,15 @@ function is_definition(ex)
     return Meta.isexpr(head, :call)
 end
 
+# The heads of what a macro expands to that names no variable: its symbols
+# are words of the compiler, as `pop` in `Expr(:inbounds, :pop)`.
+const COMPILER_FORMS = (:inbounds, :meta, :boundscheck, :loopinfo, :symbolicgoto, :symboliclabel, :isdefined, :static_parameter, :copyast)
+
 # Whether what `ex` assigns or reads is in a scope of its own, or cannot be seen.
 is_opaque(ex) = is_definition(ex) || (
-    ex isa Expr &&
-        ex.head in (:do, :generator, :comprehension, :typed_comprehension, :macrocall, :quote)
+    ex isa Expr && (
+        ex.head in (:do, :generator, :comprehension, :typed_comprehension, :macrocall, :quote) || ex.head in COMPILER_FORMS
+    )
 )
 
 # Whether `ex` is an assignment to variables, plain (`=`) or updating (`+=`), and
@@ -392,7 +397,8 @@ function check_expression(ex, exported)
         the expression is in. Apply `@fuse` to the function definition instead"
     )
     if exported !== nothing && is_assignment(ex)
-        hidden = setdiff(assigned_variables(ex.args[1]), exported)
+        # A variable that a macro made for itself has a name of its own.
+        hidden = filter(v -> !startswith(string(v), '#'), setdiff(assigned_variables(ex.args[1]), exported))
         isempty(hidden) || error(
             "@fuse: the assignment to `$(first(hidden))` is nested in the fused \
             expression, which is evaluated in a function of its own, so the variable \
@@ -634,9 +640,13 @@ only for those.
 - `@fuse begin ... end` assigns the variables that the statements of the block
   assign.
 - An assignment anywhere else in the expression, such as in a branch of an `if`,
-  and a `return` are errors when the macro is expanded.
+  and a `return` are errors when the macro is expanded. This holds for what a
+  macro call in the expression expands to as well, as in `@inbounds x = expr`.
 """
 macro fuse(ex)
+    # What a macro call in the expression assigns or returns is seen as what
+    # it expands to. A definition keeps its body as it is written.
+    is_definition(ex) || (ex = macroexpand(__module__, ex))
     if is_definition(ex)
         return esc(Expr(ex.head, ex.args[1], fused_definition(ex.args[1], ex.args[2], __source__)))
     elseif Meta.isexpr(ex, :(=), 2)
