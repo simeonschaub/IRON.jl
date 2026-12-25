@@ -88,13 +88,11 @@ mutable struct Recorder
     # function, and those of the one that runs (see `src/fuse/program.jl`).
     const keeps::IdDict{Any, Any}
     kept::Any
-    # Which part of the function's stages this is: the host reads between parts.
-    segment::Int
     # The function under `@fuse` without typed code that the task runs as
     # it is written (see `run_untyped`), or `nothing`.
     untyped::Any
 end
-Recorder() = Recorder(0, false, Any[], Symbol[], Vector{Int}(undef, 256), 0, NPUArray[], Float32[], UInt[], Any[], nothing, IdDict{Any, Any}(), nothing, 0, nothing)
+Recorder() = Recorder(0, false, Any[], Symbol[], Vector{Int}(undef, 256), 0, NPUArray[], Float32[], UInt[], Any[], nothing, IdDict{Any, Any}(), nothing, nothing)
 
 const RECORDER_KEY = :IRON_fuse_recorder
 # The number of tasks that run a function on this path. While it is 0, the
@@ -318,11 +316,11 @@ end
 
 mutable struct FusedProgram
     const lock::ReentrantLock
-    # The entry of the call before, for every part of the function.
-    const last::Vector{Entry}
+    # The entry of the call before.
+    last::Union{Nothing, Entry}
     const entries::Dict{UInt, Vector{Entry}}
 end
-FusedProgram() = FusedProgram(ReentrantLock(), Entry[], Dict{UInt, Vector{Entry}}())
+FusedProgram() = FusedProgram(ReentrantLock(), nothing, Dict{UInt, Vector{Entry}}())
 
 # The lists of the stages that are stored outside of a fused function, one each.
 const LONE_STAGES = FusedProgram()
@@ -388,13 +386,12 @@ Run the stages that `r` holds: the launches of their list.
 function flush_recorded!(r::Recorder)
     isempty(r.kinds) && return nothing
     program = r.program::FusedProgram
-    segment = (r.segment += 1)
     record_arrays!(r)
     world = Base.get_world_counter()
     r.busy = true
     try
         entry = @lock program.lock begin
-            found = segment <= length(program.last) ? program.last[segment] : nothing
+            found = program.last
             if found === nothing || !is_entry_of(found, r, world)
                 known = get!(() -> Entry[], program.entries, list_hash(r))
                 # A method defined since makes the launches again, and so do
@@ -406,7 +403,7 @@ function flush_recorded!(r::Recorder)
                     found = make_entry(r, world)
                     push!(known, found)
                 end
-                segment <= length(program.last) ? (program.last[segment] = found) : push!(program.last, found)
+                program.last = found
             end
             found
         end
@@ -513,7 +510,7 @@ function lone_stage(f::F, args::Vararg{Any, N}) where {F, N}
     storage = task_local_storage()
     r = get!(Recorder, storage, RECORDER_KEY)::Recorder
     r.depth > 0 && return f(args...)
-    r.program, r.segment, r.depth = LONE_STAGES, 0, 1
+    r.program, r.depth = LONE_STAGES, 1
     Threads.atomic_add!(RECORDING, 1)
     try
         result = f(args...)
