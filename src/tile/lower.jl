@@ -1129,7 +1129,7 @@ Word `i` of an object of a stream as 32 bits, the low elements first.
 end
 
 # The objects of a stream of `T` in chunks of `X` that a header of `words` words
-# takes, where the host sends `held` of them at a time (see `held_tiles`).
+# takes, where the host sends `held` of them at a time (see `launch_held`).
 header_objects(::Type{T}, X::Int, words::Int, held::Int = 1) where {T} = cld(cld(4 * words, X * sizeof(T)), held) * held
 
 # Read the header of a stage, which is the next objects of `own`, into `words`.

@@ -285,10 +285,12 @@ at a time, in longer runs of memory, and a memory tile of the array holds them
 and sends the cores their tiles. It is a number of rows that whole tiles have.
 It changes no value, and is used where the cores of each row of the array share
 the tiles (the index depends on `nt.bid(1)` and not on `nt.bid(2)`), the loop
-is the innermost one around the load and goes over the tiles from the first,
-all that a core loads of its own has the same tiles and `hold`, and `hold`
-divides the rows; otherwise the tiles are sent as without it. The report says
-which.
+is the innermost one around the load, goes over the tiles from the first and
+loads nothing else of the core's own, all that a core loads of its own in the
+launch has the same tiles and `hold`, a column of a tile is whole 32-bit words,
+`hold` divides the rows that the loop goes over and none of them is past the
+end of the matrix, and a memory tile has room for `hold` rows of two tiles;
+otherwise the tiles are sent as without it. The report says which.
 """
 @inline function load(
         a::TileArray{T, N}, index, shape::NTuple{N, Integer};

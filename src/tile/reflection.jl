@@ -53,8 +53,7 @@ end
 kernel_design(kernel::TileKernel) = kernels_design(TileKernel[kernel])
 function kernel_design(plan::LaunchPlan)
     kernels = TileKernel[plan.kernel]
-    held = over_rows(kernels) ? held_tiles(kernels, first(core_plans(kernels)).streams) : 1
-    return kernels_design(kernels; held = held > 1 && holds_whole(plan, held) ? held : 1)
+    return kernels_design(kernels; held = launch_held(kernels, [plan]))
 end
 
 # The names that the method of `kernel` has for its array arguments, for a
@@ -241,7 +240,7 @@ function mlir_call(f, args::Tuple; io::IO = stdout, grid = nothing, design = not
     if design === nothing
         stages, arrays = launched_stages(f, args; grid)
         kernels = unique(kernel_identity, TileKernel[s.kernel for s in stages])
-        design = kernels_design(kernels; held = held_tiles(kernels, stages, map(size, arrays)))
+        design = kernels_design(kernels; held = stages_held(kernels, stages, map(size, arrays)))
     else
         design = design.design
     end

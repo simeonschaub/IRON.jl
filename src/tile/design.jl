@@ -34,7 +34,7 @@ core, `words` the words of a header, and `pool` the buffers of a core.
 it computes the next while one is sent, or one where its memory has no room for
 two, and then it waits for each to be sent. `held` is how many tiles of a core's
 own an object of the host's has, which a memory tile holds: 1, or more in a
-design over rows (see [`held_tiles`](@ref)).
+design over rows (see [`most_held`](@ref)).
 """
 struct TileDesign
     plans::Vector{CorePlan}
@@ -120,18 +120,18 @@ held_view((rows, columns)::Tuple{Int, Int}, held::Int) =
     x -> PermutedDimsArray(reshape(x, rows, held, columns), (1, 3, 2))
 
 """
-    held_tiles(kernels, streams) -> Int
+    most_held(kernels, streams) -> Int
 
 How many tiles of a core's own an object of the host's can have in a design over
 rows for `kernels` with `streams`, which a memory tile then holds and sends one
 after the other: as many as the `hold` of the loads on that stream has (see
 [`nt.load`](@ref)), or 1 if the design cannot. All those loads have to have
-the same tiles, each an object of the stream, and the same `hold`, and each
-is alone in the innermost loop around it, which goes over the tiles of rows
+the same tiles, each an object of the stream with columns of whole 32-bit
+words, and the same `hold`, and each is alone in the innermost loop around it, which goes over the tiles of rows
 from the first; and the memory tile needs room for two such objects. Whether
-the sizes of a launch allow it is up to [`holds_whole`](@ref).
+the sizes of a launch allow it is up to [`launch_held`](@ref).
 """
-function held_tiles(kernels::Vector{TileKernel}, streams::CoreStreams)
+function most_held(kernels::Vector{TileKernel}, streams::CoreStreams)
     found = Set{Tuple{Int, Vector{Int}, Type}}()
     for kernel in kernels
         own = filter(a -> access_slot(a) == OWN_STREAM, kernel.accesses)
@@ -146,6 +146,7 @@ function held_tiles(kernels::Vector{TileKernel}, streams::CoreStreams)
     end
     length(found) == 1 || return 1
     hold, shape, T = only(found)
+    first(shape) * sizeof(T) % 4 == 0 || return 1
     held = hold ÷ first(shape)
     memory_tile_bytes(streams, held) <= MEMORY_TILE_BYTES || return 1
     order = in_strips(streams, OWN_STREAM) ? strip_view((hold, shape[2]), OWN_STREAM) : held_view(Tuple(shape), held)
@@ -173,6 +174,19 @@ holds_whole(plan::LaunchPlan, held::Int) = all(plan.mappings) do m
     a = m.access
     access_slot(a) == OWN_STREAM || return true
     return last(m.trips) % held == 0 && last(m.trips) * a.shape[1] <= m.dims[1]
+end
+
+"""
+    launch_held(kernels, plans) -> Int
+
+How many tiles of a row the memory tiles hold in the design over rows of
+`kernels` for the launches `plans`: as many as the design can (see
+[`most_held`](@ref)), or 1 if one of them does not have whole objects of them.
+"""
+function launch_held(kernels::Vector{TileKernel}, plans)
+    (over_rows(kernels) && any(kernel -> any(a -> a.hold > 0, kernel.accesses), kernels)) || return 1
+    held = most_held(kernels, first(core_plans(kernels)).streams)
+    return held > 1 && all(plan -> holds_whole(plan, held), plans) ? held : 1
 end
 
 # The column whose shim and memory tile carry the stream of row `r` of a
@@ -1170,6 +1184,13 @@ const ROUND_PARTS = 4
 const COLUMN_ROUNDS = 2
 const COLUMN_ROUND_PARTS = (SHIM_DESCRIPTORS - 2 * ROUND_PARTS) ÷ COLUMN_ROUNDS
 
+# `parts` as those of transfers that a shim tile has the descriptors for beside
+# the transfers of its other streams: all of them, or `ROUND_PARTS` at a time.
+# The tiles of all cores of a column can be far more parts than that where each
+# is moved with padding. Such a transfer need not move whole objects.
+cut_parts(parts::Vector{Pair{Int, Any}}) = length(parts) < 2 * ROUND_PARTS ? [parts] :
+    [Pair{Int, Any}[some...] for some in Iterators.partition(parts, ROUND_PARTS)]
+
 # Cut `parts` into runs of at least `ROUND_PARTS` parts, where there are as
 # many, that each move a whole number of objects of `bytes` bytes, unless one
 # object is too many parts (see `cut_parts`).
@@ -1185,13 +1206,6 @@ function whole_objects(parts::Vector{Pair{Int, Any}}, bytes::Int, eltypes::Vecto
     end
     isempty(run) || append!(runs, cut_parts(run))
     return runs
-# `parts` as those of transfers that a shim tile has the descriptors for beside
-# the transfers of its other streams: all of them, or `ROUND_PARTS` at a time.
-# The tiles of all cores of a column can be far more parts than that where each
-# is moved with padding. Such a transfer need not move whole objects.
-cut_parts(parts::Vector{Pair{Int, Any}}) = length(parts) < 2 * ROUND_PARTS ? [parts] :
-    [Pair{Int, Any}[some...] for some in Iterators.partition(parts, ROUND_PARTS)]
-
 end
 
 # The accesses of the stage of `ctx` in the order of its kernel in a round,

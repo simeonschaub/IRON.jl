@@ -998,7 +998,7 @@ end
         plan(kernel, M, K, N, tiles) = IRON.plan_launch(
             kernel; sizes = ((M, N), (M, K), (K, N), (1, N)), grid = (4, cld(M, tiles[1])), integers = (cld(K, tiles[3]), N ÷ (4 * tiles[2])),
         )
-        held(kernel) = IRON.held_tiles([kernel], IRON.kernel_design(kernel).streams)
+        held(kernel) = IRON.most_held([kernel], IRON.kernel_design(kernel).streams)
         # The elements of its buffer that a pattern moves, in order, from 0.
         elements(p) = vec([p.offset + sum((i .- 1) .* reverse(last.(p.dims))) for i in Iterators.product((1:n for n in reverse(first.(p.dims)))...)])
         for T in (Int8, BFloat16), (M, K, N, tiles) in ((64, 256, 128, (32, 16, 32, 128)), (64, 256, 128, (32, 16, 32, 256)), (100, 192, 64, (32, 8, 64, 192)))
@@ -1053,7 +1053,7 @@ end
         @test held(product(Int8, (128, 64, 64, 1024))) == 16 && held(product(Int8, (128, 64, 64, 2048))) == 1
         @test_throws "the `hold` of a load is the rows of whole tiles" product(Int8, (32, 16, 32, 100))
         # Kernels of one design hold the same, or none does.
-        both(a, b) = IRON.held_tiles([a, b], IRON.kernels_design([a, b]).streams)
+        both(a, b) = IRON.most_held([a, b], IRON.kernels_design([a, b]).streams)
         @test both(product(Int8, tiles), product(Int8, (64, 16, 32, 128))) == 4
         @test both(product(Int8, tiles), product(Int8, (64, 16, 32, 256))) == 1
         @test both(product(Int8, tiles), product(Int8, (64, 16, 32, 0))) == 1

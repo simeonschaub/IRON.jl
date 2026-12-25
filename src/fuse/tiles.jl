@@ -512,7 +512,7 @@ function fused_bands_groups!(y, W, x, parts::Int, groups::Int, tiles, ::Type{O},
     tm, tn, Kp, M = tiles
     j, i, inner = nt.bid(1), nt.bid(2), parts_edge(x)
     held = map(a -> band_tile(a, i, Val(tm)), arguments)
-    N, wide, hold = size(y, 2), CORE_ROWS * tn, held_rows(tiles...)
+    N, wide, hold = size(y, 2), CORE_ROWS * tn, tiles_hold(tiles...)
     if moves_groups(x) && N >= wide
         # Tiles placed at any column: those of a group are `tn` apart.
         xs = nt.eachtile(x, (Kp, tn); step = (Kp, 1), edge = (inner, :pad), hold)
@@ -532,8 +532,8 @@ function fused_bands_groups!(y, W, x, parts::Int, groups::Int, tiles, ::Type{O},
 end
 
 # The `hold` of the tiles of `x` in the `tiles` of `fused_bands_groups!`.
-@inline held_rows(tm, tn, Kp, M) = 0
-@inline held_rows(tm, tn, Kp, M, hold) = hold
+@inline tiles_hold(tm, tn, Kp, M) = 0
+@inline tiles_hold(tm, tn, Kp, M, hold) = hold
 
 # Whether the last group of columns of `x` can be moved back as a whole: a
 # matrix in low precision is placed in whole chunks only.
@@ -2200,7 +2200,7 @@ function tile_plan(run::TileRun, arrays::Vector{NPUArray})
                     map(s -> s.grid, stages), map(s -> own_bytes(s.kernel, map(b -> size(arrays[b]), s.arrays)), stages),
                     shared_weight(design_streams(kernels)),
                 )
-                built_tile_design(kernels; rows, held = rows ? held_tiles(kernels, stages, map(size, arrays)) : 1)
+                built_tile_design(kernels; rows, held = rows ? stages_held(kernels, stages, map(size, arrays)) : 1)
             else
                 compiled_tile_design(shared.kernels)
             end

@@ -309,7 +309,7 @@ With the `hold` of a load, an object that the host sends for a row is several
 tiles of a core, which are `hold` rows of the matrix, and the memory tile cuts
 it into them (`held_view`, `strip_view`). Host memory is then read in fewer
 and longer runs. It is part of a design, `TileDesign.held`, and used where
-every stage of the launch has whole such objects (`held_tiles`,
+every stage of the launch has whole such objects (`launch_held`,
 `holds_whole`); the header of a stage is one of them, of which the cores drop
 all after its first tile. `@fuse` chooses it for products of `Int8` by its
 estimate of their time (`held_forms`).

@@ -200,7 +200,7 @@ kernel_identity(kernel::TileKernel) = kernel.id
     compiled_tile_design(kernels; held = 1) -> CompiledTileDesign
 
 The design that runs `kernels` (analyzed tile kernels), compiled, whose memory
-tiles hold `held` tiles of a row (see [`held_tiles`](@ref)). A design
+tiles hold `held` tiles of a row (see [`launch_held`](@ref)). A design
 that does not fit a core is an error that names what does not fit.
 """
 function compiled_tile_design(kernels::Vector{TileKernel}; held::Int = 1)
@@ -459,25 +459,18 @@ end
 # The design made for the kernels of a launch of `stages` on `arrays`.
 function launch_design(stages::Vector{TileStage}, arrays::Vector{NPUArray})
     kernels = unique(kernel_identity, TileKernel[s.kernel for s in stages])
-    return compiled_tile_design(kernels; held = held_tiles(kernels, stages, map(size, arrays)))
+    return compiled_tile_design(kernels; held = stages_held(kernels, stages, map(size, arrays)))
 end
 
-# How many tiles of a row the memory tiles hold in the design of `kernels` for a
-# launch of `stages` on arrays of `sizes`: as many as the design can, or 1 if a
-# stage does not have whole objects of them.
-function held_tiles(kernels::Vector{TileKernel}, stages::Vector{TileStage}, sizes::Vector)
-    (over_rows(kernels) && any(kernel -> any(a -> a.hold > 0, kernel.accesses), kernels)) || return 1
-    held = held_tiles(kernels, first(core_plans(kernels)).streams)
-    held == 1 && return 1
-    whole = all(stages) do stage
-        plan = plan_launch(
+# How many tiles of a row the memory tiles hold for `stages` on arrays of `sizes`.
+stages_held(kernels::Vector{TileKernel}, stages::Vector{TileStage}, sizes::Vector) = launch_held(
+    kernels, (
+        plan_launch(
             stage.kernel; sizes = [sizes[b] for b in stage.arrays], stage.grid, stage.integers,
             reach = grid_reach(stage.grid, in_place(stage.kernel)),
-        )
-        holds_whole(plan, held)
-    end
-    return whole ? held : 1
-end
+        ) for stage in stages
+    ),
+)
 
 # The kind that the kernel of each of `stages` is in `design`.
 function stage_kinds(design::CompiledTileDesign, stages::Vector{TileStage})

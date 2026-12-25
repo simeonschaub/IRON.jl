@@ -21,12 +21,15 @@ const STRIP_STEPS = 8
 
 The sums of four blocks are computed at once, as many as the vector unit has
 registers for: of two rows and two columns of blocks, whose products take two
-blocks of each factor, where one row or column of four would take five. The
+blocks of each factor, where one row or column of four would take five. So `c`
+has an even number of rows of blocks. The
 tiles are used as arrays of three dimensions, a strip each, so that a core
 steps from block to block rather than compute where each one is.
 """
 @generated function mac_strips!(c::Tile{Int32, Tuple{M, N}}, a::Tile{Int8, Tuple{M, K}}, b::Tile{Int8, Tuple{K, N}}) where {M, N, K}
     MB, NB, KB = M ÷ 8, N ÷ 8, K ÷ 8
+    (iseven(MB) && (M, N, K) == 8 .* (MB, NB, KB)) ||
+        error("IRON: a product in strips has rows in multiples of 16, and columns in multiples of 8; got $M x $K by $K x $N")
     # The sums of `U` rows of blocks after the first `i` in `G` columns of them
     # after the first `g`.
     function blocks(U, G)

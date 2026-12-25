@@ -743,7 +743,7 @@ end
         end
         stage = only(launch.tiles.stages)
         @test IRON.kernel_tiles(stage.kernel) == (64, 64, 64, 0, hold)
-        @test IRON.held_tiles(IRON.TileKernel[stage.kernel], [stage], [map(size, (sums, left, right))[findfirst(==(b), stage.arrays)] for b in 1:3]) == hold ÷ 64
+        @test IRON.stages_held(IRON.TileKernel[stage.kernel], [stage], [map(size, (sums, left, right))[findfirst(==(b), stage.arrays)] for b in 1:3]) == hold ÷ 64
     end
     # Such a form goes right before the one without, where the estimate says that
     # it pays and the rows of `x` are whole objects of the memory tile.
