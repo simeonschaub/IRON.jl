@@ -1333,3 +1333,35 @@ end
     end
     @test length(lists) == 1
 end
+
+# What the test of the queue's run as IR stated of lists of stages.
+@fuse function pass_dependent!(h, W, u, x)
+    v = BFloat16.(W * u)
+    h .= BFloat16.(W * x .+ v)
+    return h
+end
+@fuse function pass_conv_after!(h, y, x, K, W, z)
+    y .= W * z
+    h .= NNlib.conv(x, K)
+    return h
+end
+
+@testset "stages that tile kernels run in one launch" begin
+    planned(list) = Base.ScopedValues.with(() -> IRON.plan_stages(IRON.ProductPlanner(), list, 0), IRON.ON_TILES => true)
+    # A function of a product takes what the product before it stores: a tile
+    # kernel loads it where the stage before left it.
+    W, u = pass_array(BFloat16, 512, 512), pass_array(BFloat16, 512, 1)
+    x, h = pass_array(BFloat16, 512, 64), pass_array(BFloat16, 512, 64)
+    _, lists = pass_lists(() -> pass_dependent!(h, W, u, x))
+    @test length(only(lists)) == 2
+    launch = only(planned(only(lists)))
+    @test length(launch.stages) == 2 && length(launch.arrays) == 5
+    # A convolution after a product.
+    N = 64
+    x4, K, h4 = pass_array(BFloat16, 28, 28, 1, N), pass_array(BFloat16, 5, 5, 1, 6), pass_array(BFloat16, 24, 24, 6, N)
+    V, z, y = pass_array(BFloat16, 64, 64), pass_array(BFloat16, 64, 64), pass_array(Float32, 64, 64)
+    _, lists = pass_lists(() -> pass_conv_after!(h4, y, x4, K, V, z))
+    @test length(only(lists)) == 2
+    launch = only(planned(only(lists)))
+    @test length(launch.stages) == 2 && length(launch.arrays) == 6
+end
