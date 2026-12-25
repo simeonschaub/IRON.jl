@@ -249,7 +249,7 @@ function launch_known_value(r::KernelReader, v::RegionIR.Value)
     end
     op = d.op
     k = RegionIR.kind(ir, op)
-    (k == k"nputile.num_blocks" || k == k"nputile.size") && return true
+    (k == k"nputile.num_blocks" || k == k"nputile.size" || k == k"nputile.overlap") && return true
     (k == k"julia.pi" || k == k"julia.value") && return launch_known(r, RegionIR.operand(ir, op, :value))
     if k == k"core.if"
         launch_known(r, RegionIR.operand(ir, op, :cond)) || return false
@@ -717,6 +717,11 @@ struct LaunchValues
     grid::Dims
     integers::Dict{Int, Int}    # kernel argument -> its value
     memo::Dict{RegionIR.Value, Any}
+    # How many elements the last tile along a dimension shares with the one
+    # before (see `tile_overlap`), by the kernel argument that is the array, the
+    # dimension and the length of the tiles: `nothing` until the launch has
+    # placed its tiles.
+    overlaps::Base.RefValue{Union{Nothing, Dict{NTuple{3, Int}, Int}}}
 end
 
 function launch_value(env::LaunchValues, o)
@@ -738,6 +743,17 @@ function launch_value_of(env::LaunchValues, v::RegionIR.Value)
     if k == k"nputile.size"
         arg = root_argument(ir, RegionIR.operand(ir, op, :array)) - 2
         return env.sizes[arg][constant_operand(ir, RegionIR.operand(ir, op, :axis))]
+    elseif k == k"nputile.overlap"
+        overlaps = env.overlaps[]
+        overlaps === nothing && throw(
+            KernelError(
+                "an index, a loop or a branch of the tile kernel `$(env.kernel.f)` depends on how many elements its last tiles \
+                share, which is known only when the tiles are placed"
+            )
+        )
+        arg = root_argument(ir, RegionIR.operand(ir, op, :array)) - 2
+        axis, len = (constant_operand(ir, RegionIR.operand(ir, op, o)) for o in (:axis, :length))
+        return get(overlaps, (arg, axis, len), 0)
     elseif k == k"nputile.num_blocks"
         axis = constant_operand(ir, RegionIR.operand(ir, op, :axis))
         return axis <= length(env.grid) ? env.grid[axis] : 1
@@ -854,29 +870,23 @@ end
 # dimension, for arrays that end at `ends`, which are those of the arrays by
 # argument: that of the tile that ends with the array, where tiles overlap, and
 # no bound where they are padded. `farthest` gives where the farthest tile of an
-# access would start along every dimension. Where tiles are padded in spite of
-# their `edge` (see `padded_edge`), so are those that belong to them: with the
-# same index, or splitting the same dimension of the same array alike, as the
-# parts of a loop and the last one after it do, or splitting as many elements
-# alike in the same steps, as a loop that loads tiles of rows and a later one
-# that stores what became of them do. Dimensions that only have as many
-# elements do not belong together: a kernel that adds up what it loads in tiles
-# that overlap along one (see `part_rows`) could not know that another made them
-# padded. `trips` are the iterations of the loops.
-function last_origins(
-        accesses::Vector{TileAccess}, ends::Dict{Int, Dims}, farthest::Dict{Int, Vector{Int}}, trips::Dict{Int, Int},
-    )
+# access would start along every dimension.
+#
+# Where tiles are padded in spite of their `edge` (see `padded_edge`), so are
+# those that may belong to them: tiles that overlap along a dimension of as many
+# elements, of the same length and as far apart, whatever their indices are. A
+# kernel may load tiles in one loop and store what became of them in another,
+# or one by one, and which belong together does not follow from the indices.
+# Tiles that do not belong together are only copied, as when a matrix has as
+# many rows as columns, and a kernel that adds up tiles that overlap is told
+# whether they do (see `tile_overlap`).
+function last_origins(accesses::Vector{TileAccess}, ends::Dict{Int, Dims}, farthest::Dict{Int, Vector{Int}})
     overlapping = [(a, d) for a in accesses for d in eachindex(a.shape) if a.edge[d] !== :pad]
-    split((a, d)) = (a.arg, d, a.shape[d], a.step[d])
-    # An index with loops of as many iterations taken to be the same.
-    function walk((a, d))
-        loops = sort!([(c, trips[v.loop]) for (v, c) in a.index[d].terms if v isa LoopCounter])
-        return a.index[d].constant, loops, filter(((v, _),) -> !(v isa LoopCounter), a.index[d].terms)
-    end
-    in_step((a, d), (b, e)) = !is_constant(a.index[d]) && ends[a.arg][d] == ends[b.arg][e] &&
-        (a.shape[d], a.step[d]) == (b.shape[e], b.step[e]) && walk((a, d)) == walk((b, e))
-    # How a matrix in low precision is stored says nothing of others.
-    together((a, d), (b, e)) = (a.edge[d] === b.edge[e] === :overlap && (split((a, d)) == split((b, e)) || in_step((a, d), (b, e)))) ||
+    split((a, d)) = (ends[a.arg][d], a.shape[d], a.step[d])
+    # A matrix in low precision has tiles of another length in its storage, and
+    # whole ones, which `split` does not compare: only the same index says that
+    # tiles belong to its.
+    together((a, d), (b, e)) = (a.edge[d] === b.edge[e] === :overlap && split((a, d)) == split((b, e))) ||
         (!is_constant(a.index[d]) && a.index[d] == b.index[e])
     # `found` with all that belong to those in it.
     function with_others(found)
@@ -886,16 +896,15 @@ function last_origins(
         end
         return found
     end
-    needed = with_others(filter(((a, d),) -> a.edge[d] === :ended, overlapping))
+    # Its last tile is stored with padding or as the last rows. So tiles that
+    # are as many as its are padded as well, or not unless they have to be: that
+    # is right for those that do not belong to it too.
+    tiles((a, d)) = maximum(farthest[b.number][d] ÷ b.step[d] for b in accesses if b.arg == a.arg && b.step[d] == a.step[d]) + 1
+    many(edge) = Set(tiles(x) for x in overlapping if x[1].edge[x[2]] === edge)
+    ended, stored = many(:ended), many(:padded)
+    needed = with_others(filter(x -> x[1].edge[x[2]] === :ended || (x[1].edge[x[2]] === :overlap && tiles(x) in ended), overlapping))
     why((a, d)) = padded_edge(a, d, ends[a.arg][d], farthest[a.number][d], (a, d) in needed)
-    # The storage of a matrix in low precision does not say how many values a
-    # tile has, so where that is padded, so are the tiles that other loops of as
-    # many iterations step along: that is right for tiles that do not belong to
-    # it as well, and only takes a copy.
-    steps((a, d)) = all(v -> v isa LoopCounter, keys(a.index[d].terms)) && !is_constant(a.index[d]) ?
-        (a.index[d].constant, sort!([(c, trips[v.loop]) for (v, c) in a.index[d].terms])) : nothing
-    stored = Any[steps(x) for x in overlapping if x[1].edge[x[2]] === :padded]
-    alike(x) = x[1].edge[x[2]] === :overlap && !(x in needed) && steps(x) !== nothing && steps(x) in stored
+    alike(x) = x[1].edge[x[2]] === :overlap && !(x in needed) && tiles(x) in stored
     padded = with_others(filter(x -> why(x) !== nothing || alike(x), overlapping))
     for (a, d) in padded
         a.edge[d] === :ended || continue
@@ -952,7 +961,7 @@ function plan_launch(kernel::TileKernel; sizes, grid, integers = (), reach = gri
     end
     env = LaunchValues(
         kernel, by_arg, grid, Dict{Int, Int}(arg => Int(v) for (arg, v) in zip(kernel.integers, integers)),
-        Dict{RegionIR.Value, Any}(),
+        Dict{RegionIR.Value, Any}(), Ref{Union{Nothing, Dict{NTuple{3, Int}, Int}}}(nothing),
     )
     loops, accesses = Set{Int}(), Set{Int}()
     taken!(loops, accesses, env, kernel.order)
@@ -971,7 +980,13 @@ function plan_launch(kernel::TileKernel; sizes, grid, integers = (), reach = gri
             (evaluate_affine(i, merge(known[a.number], corner)) - 1) * a.step[d]
         end
     end
-    lasts = last_origins(made, by_arg, farthest, trips)
+    lasts = last_origins(made, by_arg, farthest)
+    overlaps = Dict{NTuple{3, Int}, Int}()
+    for a in made, d in eachindex(a.shape)
+        shared = max(farthest[a.number][d] - lasts[a.number][d], 0)
+        overlaps[(a.arg, d, a.shape[d])] = max(get(overlaps, (a.arg, d, a.shape[d]), 0), shared)
+    end
+    env.overlaps[] = overlaps
     for a in made
         variables = unique!(collect(IndexVariable, Iterators.flatten(keys(i.terms) for i in a.index)))
         axes = sort!(Int[v.axis for v in variables if v isa GridAxis])
@@ -1045,13 +1060,27 @@ function check_views(env::LaunchValues, reach::Dims, trips::Dict{Int, Int})
 end
 
 # Tiles that overlap and have the same index, shape and step belong together
-# if their arrays have the same size.
+# if their arrays have the same size. The index of a tile that is written out as
+# a number says that only for arrays of the same size, where it is an error if
+# one of the two is padded and the other moved back, as `check_edges!` finds for
+# other indices.
 function check_ends(mappings::Vector{TileMapping})
     for (n, m) in enumerate(mappings), o in mappings[(n + 1):end]
         a, b = m.access, o.access
         for d in eachindex(a.shape), e in eachindex(b.shape)
-            (is_constant(a.index[d]) || a.index[d] != b.index[e]) && continue
-            (a.shape[d], a.step[d]) == (b.shape[e], b.step[e]) && m.last[d] != o.last[e] && throw(
+            (a.index[d] == b.index[e] && (a.shape[d], a.step[d]) == (b.shape[e], b.step[e])) || continue
+            if is_constant(a.index[d])
+                start = (a.index[d].constant - 1) * a.step[d]
+                m.dims[d] == o.dims[e] && min(start, m.last[d]) != min(start, o.last[e]) && throw(
+                    KernelError(
+                        "the $(a.kind) at $(a.line) has `edge = :$(a.edge[d])` along dimension $d, and the $(b.kind) at $(b.line) has \
+                        `edge = :$(b.edge[e])` along dimension $e, for the same tile $(a.index[d]) of as many elements: \
+                        they would be different ones"
+                    )
+                )
+                continue
+            end
+            m.last[d] != o.last[e] && throw(
                 KernelError(
                     "the $(a.kind) at $(a.line) and the $(b.kind) at $(b.line) have tiles with `edge = :overlap` and the same \
                     index, along dimensions of $(m.last[d] + a.shape[d]) and $(o.last[e] + b.shape[e]) elements: their last tiles \

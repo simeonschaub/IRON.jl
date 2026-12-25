@@ -291,7 +291,7 @@ function launch_values(ir::RegionIR.IR, dead::Set{RegionIR.Op})
         RegionIR.isterminator(k) && return true
         results = RegionIR.results(ir, op)
         (!isempty(results) && all(known, results)) || return false
-        (is_call(ir, op) || k in (k"julia.pi", k"julia.value", k"core.if", k"nputile.size", k"nputile.num_blocks")) || return false
+        (is_call(ir, op) || k in (k"julia.pi", k"julia.value", k"core.if", k"nputile.size", k"nputile.overlap", k"nputile.num_blocks")) || return false
         return all(region -> all(host_op, RegionIR.ops(ir, region)), RegionIR.regions(ir, op))
     end
     needed = RegionIR.Value[]

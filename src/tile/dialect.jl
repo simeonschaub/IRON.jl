@@ -27,6 +27,7 @@ when it is loaded.
 | `nputile.bid` | `axis` | | the grid point's index along `axis`, from 1 |
 | `nputile.num_blocks` | `axis` | | the extent of the grid along `axis` |
 | `nputile.size` | `array`, `axis` | | the size of a host array along `axis` |
+| `nputile.overlap` | `array`, `axis`, `length` | | the elements that the last tile of `length` along `axis` of a host array shares with the one before, 0 where a launch pads it |
 | `nputile.load` | `array`, `index...` | `shape`, `step`, `padding`, `edge`, `hold` | the tile of `shape` whose origin is `(index - 1) * step`; `padding` is what it holds past the end of the array, a member of `nt.PaddingMode`; `edge` says for every dimension whether it reaches past it (`:pad`) or ends with it (`:overlap`); of a matrix in low precision, whose storage is whole tiles, `:padded` and `:ended` are an `:overlap` whose last tile is stored padded, or ends with the matrix |
 | `nputile.store` | `array`, `tile`, `index...` | `step`, `edge` | |
 | `nputile.tile` | `fill...` | | a tile of the core's own, with every element `fill` if it is given |
@@ -67,6 +68,7 @@ function register_nputile_dialect!()
     RegionIR.register_kind!(:nputile, :bid; operands = [:axis], results = 1, summary = pure)
     RegionIR.register_kind!(:nputile, :num_blocks; operands = [:axis], results = 1, summary = pure)
     RegionIR.register_kind!(:nputile, :size; operands = [:array, :axis], results = 1, summary = pure)
+    RegionIR.register_kind!(:nputile, :overlap; operands = [:array, :axis, :length], results = 1, summary = pure)
     # A store sends a tile, and keeps its place, which is the default of a kind.
     # A load of an array that the kernel does not store into may be anywhere
     # (see `load_summary`): the transfers of a launch are read from the code
@@ -258,6 +260,8 @@ function convert_calls!(ir::RegionIR.IR)
             RegionIR.replace!(ir, op, k"nputile.num_blocks", args[1])
         elseif f === array_size
             RegionIR.replace!(ir, op, k"nputile.size", args[1], args[2])
+        elseif f === tile_overlap
+            RegionIR.replace!(ir, op, k"nputile.overlap", args[1], args[2], args[3])
         elseif f === load_tile
             shape = val_parameter(ir, op, args[2], "shape of the tile that is loaded")
             step = val_parameter(ir, op, args[3], "step of the tiles that are loaded")
@@ -306,12 +310,13 @@ function tile_problem(ir::RegionIR.IR, op::RegionIR.Op)
     if k == k"nputile.bid" || k == k"nputile.num_blocks"
         axis = constant_operand(ir, RegionIR.operand(ir, op, :axis))
         (axis isa Int && axis >= 1) || return "the axis of a grid is a constant from 1, not $(something(axis, "a value computed at run time"))"
-    elseif k == k"nputile.size"
+    elseif k == k"nputile.size" || k == k"nputile.overlap"
         A = type(RegionIR.operand(ir, op, :array))
         A <: TileArray || return "`size` is of an array of the kernel, not of a $A"
         root_argument(ir, RegionIR.operand(ir, op, :array)) === nothing && return "the array of a `size` is an argument of the kernel"
         axis = constant_operand(ir, RegionIR.operand(ir, op, :axis))
         (axis isa Int && 1 <= axis <= ndims(A)) || return "the dimension of a `size` of an array of $(ndims(A)) dimensions is a constant from 1 to $(ndims(A))"
+        k == k"nputile.overlap" && !(constant_operand(ir, RegionIR.operand(ir, op, :length)) isa Int) && return "the length of tiles is a constant"
     elseif k == k"nputile.load" || k == k"nputile.store"
         what = k == k"nputile.load" ? "load" : "store"
         A = type(RegionIR.operand(ir, op, :array))
@@ -372,7 +377,7 @@ function tile_problem(ir::RegionIR.IR, op::RegionIR.Op)
         all(o -> type(o) === T, RegionIR.operands(ir, op)) || return "the result of a broadcast and what it may be kept in have one type, $T"
     elseif is_call(ir, op)
         f = called(ir, op)
-        f in (block_id, block_count, array_size, load_tile, store_tile, new_tile, filled_tile, tile_copy, tile_moved, tile_mac, tile_extract, tile_insert) &&
+        f in (block_id, block_count, array_size, tile_overlap, load_tile, store_tile, new_tile, filled_tile, tile_copy, tile_moved, tile_mac, tile_extract, tile_insert) &&
             return "a call of `$f` that is not an operation of the `nputile` dialect"
     end
     return nothing
@@ -391,6 +396,6 @@ RegionIR.check_clone(::TileKernelLayer, ::TileKernelLayer, dst, src, ops, map) =
 
 "Whether `k` is a kind of the `nputile` dialect."
 is_tile_kind(k::RegionIR.Kind) =
-    k == k"nputile.bid" || k == k"nputile.num_blocks" || k == k"nputile.size" || k == k"nputile.load" ||
+    k == k"nputile.bid" || k == k"nputile.num_blocks" || k == k"nputile.size" || k == k"nputile.overlap" || k == k"nputile.load" ||
     k == k"nputile.store" || k == k"nputile.tile" || k == k"nputile.copy" || k == k"nputile.move" ||
     k == k"nputile.carry" || k == k"nputile.mac" || k == k"nputile.extract" || k == k"nputile.insert"

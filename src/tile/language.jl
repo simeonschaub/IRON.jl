@@ -80,6 +80,18 @@ end
 @intrinsic block_id(axis::Int)::Int
 @intrinsic block_count(axis::Int)::Int
 @intrinsic array_size(a::TileArray, axis::Int)::Int
+
+"""
+    tile_overlap(a, axis, length) -> Int
+
+How many elements the last tile of `length` elements along dimension `axis` of
+`a` shares with the one before it in this launch: 0 where the tiles are padded,
+or none reaches past the end of `a`. The launch decides that (see
+`last_origins`) and sends the number, so a kernel that adds up what it loads
+in tiles that overlap leaves out as many. It is of the loads and stores of the
+kernel in tiles of `length`, and no index, loop or branch depends on it.
+"""
+@intrinsic tile_overlap(a::TileArray, axis::Int, length::Int)::Int
 @intrinsic load_tile(
     a::TileArray{T}, ::Val{Shape}, ::Val{Step}, ::Val{Padding}, ::Val{Edge}, ::Val{Hold}, index::Int...,
 )::Tile{T, Tuple{Shape...}} where {T, Shape, Step, Padding, Edge, Hold}
@@ -245,8 +257,10 @@ not divide, and is `:pad`, `:overlap`, or a tuple of one for every dimension:
 
 The loads and stores of a kernel that have the same index along a dimension
 move tiles that belong together, so they have the same `edge` there, and their
-arrays the same size; anything else is an error. Do not add up what is loaded
-in tiles that overlap: the elements in two of them would count twice.
+arrays the same size; anything else is an error. Tiles that belong together
+and have other indices, as those that one loop loads and another one stores,
+need the same `edge` as well, which is not checked. Do not add up what is
+loaded in tiles that overlap: the elements in two of them would count twice.
 
 An array that does not hold whole tiles is padded although `edge` is `:overlap`
 
@@ -257,7 +271,10 @@ An array that does not hold whole tiles is padded although `edge` is `:overlap`
   along the dimension, one for each core of a column, or if there are points
   past its last tile, as on a grid of fewer than four: moving a tile back
   would then take more transfers than the small copy takes time;
-- if its tiles belong to those of an array that is padded.
+- if an array that is padded has as many elements along any of its dimensions,
+  in tiles of the same length and as far apart: whatever their indices are, the
+  tiles may belong together. So tiles with `edge = :overlap` along dimensions
+  of the same size are all padded or all moved back.
 
 The report of `@device_code_tiles` says for
 every load and store whether its last tile overlaps or its array is padded, and why.

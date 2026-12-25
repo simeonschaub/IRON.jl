@@ -483,9 +483,9 @@ end
     @test length(IRON.padded_bytes(IRON.DenseForm(16, 16, 112, :columns, 112), 10, 100, 1000)) == 3
     @test length(IRON.padded_bytes(IRON.DenseForm(32, 32, 256, :groups, 256), 132, 702, 300)) == 2
     # A core makes the rows of `x` that its last part has in common with the
-    # part before zeros, so the launch moves that part back and does not pad
-    # them: also where other dimensions have as many elements, in tiles of as
-    # many, and are padded (the columns of one round of tiles are).
+    # part before zeros, and is sent how many those are: none where the launch
+    # pads the parts, as it does if other dimensions with as many elements, in
+    # tiles of as many, are padded (the columns of one round of tiles are).
     for (M, K, N) in ((64, 200, 200), (200, 200, 64), (200, 200, 200), (200, 200, 1000), (200, 64, 200)), kind in (:groups, :bands, :columns), tm in (32, 64)
         form = IRON.DenseForm(tm, 64, 64, kind, 64)
         W8, h8 = host(Int8, M, K), host(Int8, K, N)
@@ -495,9 +495,21 @@ end
         end
         launch.tiles === nothing && continue
         product8 = only(launch.tiles.stages)
-        mappings = IRON.plan_launch(product8.kernel; sizes = ((M, N), (M, K), (K, N)), product8.grid, product8.integers).mappings
-        parts_of_x = filter(m -> m.access.arg == product8.kernel.arrays[3] && m.access.shape[1] < K, mappings)
-        @test all(m -> m.last[1] == K - m.access.shape[1] && m.padded[1] == K, parts_of_x) && (K == 64 || !isempty(parts_of_x))
+        plan = IRON.plan_launch(product8.kernel; sizes = ((M, N), (M, K), (K, N)), product8.grid, product8.integers)
+        inner = product8.kernel.arrays[2:3]
+        parts_of_x = filter(m -> m.access.arg == inner[2] && m.access.shape[1] < K, plan.mappings)
+        @test K == 64 || !isempty(parts_of_x)
+        # The size of an array that all of its tiles are in.
+        padded_to(arg, d) = maximum(m.padded[d] for m in plan.mappings if m.access.arg == arg)
+        for m in parts_of_x
+            Kp = m.access.shape[1]
+            whole = padded_to(inner[2], 1) == cld(K, Kp) * Kp
+            @test whole ? m.last[1] == typemax(Int) : padded_to(inner[2], 1) == K && m.last[1] == K - Kp
+            @test whole == (K == N && Kp == m.access.shape[2] && padded_to(inner[2], 2) > N)
+            @test plan.values.overlaps[][(inner[2], 1, Kp)] == (whole ? 0 : cld(K, Kp) * Kp - K)
+            # The parts of the weights are the same columns.
+            @test padded_to(inner[1], 2) == padded_to(inner[2], 1) && all(w -> w.last[2] == m.last[1], filter(w -> w.access.arg == inner[1], plan.mappings))
+        end
     end
     # The last tiles of rows of the weights and of the result are the same rows,
     # padded or moved back: a last tile of `Int8` may only start at a whole

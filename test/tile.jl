@@ -308,6 +308,35 @@ module TileKernels
         return nothing
     end
 
+    # Two tiles of rows written out, and tiles that one loop loads and another
+    # stores, with the last one after it.
+    widened(t) = eltype(t) === Int8 ? Int32.(t) : Float32.(t)
+    function two_tiles!(y, x, tiles)
+        j = nt.bid(1)
+        first, second = nt.load(x, (1, j), tiles; edge = :overlap), nt.load(x, (2, j), tiles; edge = :overlap)
+        nt.store(y, (1, j), widened(first); edge = :overlap)
+        nt.store(y, (2, j), widened(second); edge = :overlap)
+        return nothing
+    end
+    function split_stores!(y, x, n::Int, tiles)
+        tm, tn, most = tiles
+        j, kept = nt.bid(1), zeros(eltype(y), tm, tn * most)
+        for i in 1:n
+            kept = nt.insert(kept, (1, i), widened(nt.load(x, (i, j), (tm, tn); edge = :overlap)))
+        end
+        for i in 1:(n - 1)
+            nt.store(y, (i, j), nt.extract(kept, (1, i), (tm, tn)); edge = :overlap)
+        end
+        nt.store(y, (n, j), nt.extract(kept, (1, n), (tm, tn)); edge = :overlap)
+        return nothing
+    end
+    # The second tile is moved back where it is loaded, and padded where it is stored.
+    function mixed_edges!(y, x, tiles)
+        j = nt.bid(1)
+        nt.store(y, (2, j), widened(nt.load(x, (2, j), tiles; edge = :overlap)); edge = (:pad, :overlap))
+        return nothing
+    end
+
     # Tiles of a matrix in low precision as values, `edge` along the rows.
     function decoded_tiles!(y, W, edge, tiles)
         at = (1, nt.bid(1))
@@ -782,6 +811,21 @@ end
         @test padded((200, 40), (4,)) == [(200, 64), (200, 64)] && padded((200, 16), (4,)) == [(200, 64), (200, 64)]
         @test padded((200, 70), (8,)) == [(200, 128), (200, 128)] && padded((200, 70), (5,)) == [(200, 70), (200, 70)]
         @test occursin("along dimensions of 136 and 200 elements", kernel_error(() -> IRON.plan_launch(kernel; sizes = [(200, 64), (136, 64)], grid = (4,))))
+
+        # Tiles of as many elements along a dimension are padded or moved back
+        # together, whatever their indices are.
+        for (f, integers, tiles) in ((TileKernels.two_tiles!, (), (64, 16)), (TileKernels.split_stores!, (2,), (64, 16, 2)))
+            S, T = nt.TileArray{Int32, 2}, nt.TileArray{Int8, 2}
+            kernel = IRON.tile_kernel(f, Tuple{S, T, map(_ -> Int, integers)..., typeof(nt.Constant(tiles))})
+            for (M, padded) in ((102, 128), (100, 100), (128, 128))
+                plan = IRON.plan_launch(kernel; sizes = [(M, 128), (M, 128)], grid = (8,), integers)
+                long(arg) = maximum(m.padded[1] for m in plan.mappings if m.access.arg == arg)
+                @test long(kernel.arrays[1]) == long(kernel.arrays[2]) == padded && allequal(m.last[1] for m in plan.mappings)
+            end
+        end
+        kernel = IRON.tile_kernel(TileKernels.mixed_edges!, Tuple{A(2), A(2), C})
+        @test occursin("for the same tile 2 of as many elements", kernel_error(() -> IRON.plan_launch(kernel; sizes = [(100, 64), (100, 64)], grid = (4,))))
+        @test IRON.plan_launch(kernel; sizes = [(128, 64), (128, 64)], grid = (4,)) isa IRON.LaunchPlan
 
         # Nothing is left of a kernel after a call that throws, its stores
         # neither: the message is that of the call, and its line.
@@ -1877,6 +1921,17 @@ if npu_present()
                 y, x = NPUArray{Float32}(undef, dims...), NPUArray(X)
                 quiet(() -> @npu grid = (cld(dims[2], 16),) TileKernels.overlapped!(y, x, C))
                 @test Array(y) == Float32.(X) .+ 1
+            end
+            # Tiles written out one by one, and a last one stored after a loop:
+            # of 102 rows, those of `Int8` are padded, and so are those of the result.
+            for T in (Int8, BFloat16), M in (100, 101, 102, 128)
+                X = rand(1:99, M, 128)
+                y, x = NPUArray(fill(T === Int8 ? Int32(-1) : -1.0f0, M, 128)), NPUArray(T.(X))
+                quiet(() -> @npu grid = (8,) TileKernels.two_tiles!(y, x, C))
+                @test Array(y) == X
+                fill!(y, -1)
+                quiet(() -> @npu grid = (8,) TileKernels.split_stores!(y, x, 2, nt.Constant((64, 16, 2))))
+                @test Array(y) == X
             end
             # A store must not change what a neighbor is still to load. A grid that
             # is not whole rounds has points past the tiles, which are padded then.

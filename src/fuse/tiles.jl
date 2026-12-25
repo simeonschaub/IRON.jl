@@ -262,14 +262,14 @@ end
 # The part `p` of `parts` of `x`, whose tile is `xs`, for its `edge` (see
 # `inner_edge` and `parts_edge`).
 @inline part_rows(xs::Tile, x, ::Val{:pad}, p::Int, parts::Int) = xs
-# A tile of `Int8` is made zeros where it is. One part that reaches past `x` is
-# padded instead, and so is the last of several that would start at other than a
-# whole 32-bit word (see `padded_edge`).
+# A tile of `Int8` is made zeros where it is. The launch says how many rows the
+# last part shares with the one before, none where it is padded.
 @inline function part_rows(xs::Tile{Int8, Tuple{Kp, tn}}, x, ::Val{:overlap}, p::Int, parts::Int) where {Kp, tn}
-    (p == parts && parts > 1 && (size(x, 1) - Kp) % sizeof(UInt32) == 0) || return xs
-    clear_rows!(xs, Kp * parts - size(x, 1))
+    p == parts || return xs
+    clear_rows!(xs, tile_overlap(x, 1, Kp))
     return xs
 end
+# An `x` in low precision is stored so, whatever the launch does.
 @inline function part_rows(xs::Tile{BFloat16, Tuple{Kp, tn}}, x, ::Val{:overlap}, p::Int, parts::Int) where {Kp, tn}
     twice = ifelse(p == parts, Kp * parts - size(x, 1), 0)
     out = tile_copy(xs)
@@ -1385,13 +1385,22 @@ with it, see `parts_edge`) or the last of more would start at other than a
 whole 32-bit word, the weights and the sums where the tiles of rows reach past
 `M` or overlap at other than a whole 32-bit word, and `x` and the sums where
 those of columns of the cores of a column reach past their columns, or over
-bands do not divide them.
+bands do not divide them. Dimensions of as many elements in tiles of as many
+are padded together (see `last_origins`).
 """
 function padded_bytes(form::DenseForm, M::Int, K::Int, N::Int)
     inner = K < form.Kp || (K - form.Kp) * sizeof(Int8) % sizeof(UInt32) != 0
     rows = M < form.tm || M * sizeof(Int8) % sizeof(UInt32) != 0
     own = cld(N, CORE_ROWS)
     columns = own < form.tn || (form.kind === :bands && own % form.tn != 0)
+    # The tiles of rows overlap, as do those of the parts where there is more
+    # than one, and of the columns unless whole groups are moved back.
+    parts, moved = K > form.Kp, form.kind === :groups && N >= CORE_ROWS * form.tn
+    for _ in 1:2
+        alike = (parts && M == K && form.tm == form.Kp, !moved && M == N && form.tm == form.tn, parts && !moved && K == N && form.Kp == form.tn)
+        rows, inner, columns = rows || (alike[1] && inner) || (alike[2] && columns), inner || (alike[1] && rows) || (alike[3] && columns),
+            columns || (alike[2] && rows) || (alike[3] && inner)
+    end
     Mp = rows ? cld(M, form.tm) * form.tm : M
     Kp = inner ? cld(K, form.Kp) * form.Kp : K
     Np = columns ? cld(own, form.tn) * form.tn * CORE_ROWS : N
