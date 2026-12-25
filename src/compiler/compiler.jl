@@ -420,6 +420,12 @@ function emit_call!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
         return nothing
     end
 
+    # An integer that is part of the code is converted here.
+    if fn in (Base.sitofp, Base.uitofp) && !(ops[2] isa RegionIR.Value)
+        kc.values[ssa] = lookup!(kc, block, fn(T, ops[2]))
+        return nothing
+    end
+
     if EXTERNAL_FUNCTIONS[] !== nothing && (fn in FLOAT_ARITH || fn in FLOAT_CONVERSIONS)
         # The value operand: the first of an operation, the second of a conversion
         # `f(T, x)`.
@@ -437,8 +443,12 @@ function emit_call!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
         source = lookup!(kc, block, ops[2])
         out = mlir_type(kc.ctx, T)
         # `index` is not a fixed-width integer, so a conversion to or from Julia's
-        # `Int` is an index cast rather than an extension or truncation.
+        # `Int` is an index cast rather than an extension or truncation, and one
+        # to a float takes the `Int32` that every `Int` of a core fits.
         index = IR.IndexType(; context = kc.ctx)
+        if IR.type(source) == index && fn in (Base.sitofp, Base.uitofp)
+            source = push_result!(block, arith.index_cast(source; out = mlir_type(kc.ctx, Int32), location = loc(kc.ctx)))
+        end
         if (out == index || IR.type(source) == index) &&
                 fn in (Base.sext_int, Base.zext_int, Base.trunc_int)
             builder = fn === Base.zext_int ? arith.index_castui : arith.index_cast

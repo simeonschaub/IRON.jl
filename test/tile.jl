@@ -405,6 +405,18 @@ module TileKernels
         return nothing
     end
 
+    # The counter of a loop as a number.
+    function loop_number!(y, x)
+        j = nt.bid(1)
+        t = Float32.(nt.load(x, (1, j), (64, 16)))
+        s = zeros(Float32, 64, 16)
+        for i in 1:4
+            s = s .+ t .* Float32(i)
+        end
+        nt.store(y, (1, j), BFloat16.(s))
+        return nothing
+    end
+
     # A number that is given when the launch runs.
     function scaled!(y, x, s::Float32, tiles)
         M, tn = tiles
@@ -1866,6 +1878,13 @@ if npu_present()
             quiet(() -> @npu grid = (4,) TileKernels.transcendental!(y, z, x, nt.Constant((64, 16))))
             @test close_to(Array(y), log1p.(abs.(F)) .+ sin.(F); atol = 1.0f-5)
             @test close_to(Array(z), IRON.erf.(F ./ 4) .* atan.(F, F .* F .+ 1) .+ abs.(F) .^ 1.5f0; atol = 1.0f-5)
+        end
+
+        @testset "the counter of a loop as a number" begin
+            X = ints(64, 64)
+            y = NPUArray{BFloat16}(undef, 64, 64)
+            quiet(() -> @npu grid = (4,) TileKernels.loop_number!(y, NPUArray(X)))
+            @test Array(y) == BFloat16.(10 .* Float32.(X))
         end
 
         @testset "products of tiles" begin
