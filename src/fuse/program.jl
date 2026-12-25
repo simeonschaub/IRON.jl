@@ -99,7 +99,9 @@ Base.Experimental.@overlay FusedMethodTable @inline Base.copyto!(dest::NPUArray,
 # `IRON.computes`), of the array that holds its result or of the operation itself.
 const Computed{T, N} = Union{NPUArray{T, N}, Operation{T, N}}
 @inline column_value(f::F, x::Computed{T, 2}, dims) where {F, T} =
-    dims == 1 ? fuse_value(keyworded(f, (; dims = 1), x), T, Val(2)) : program_reads(x)::NPUArray{T, 2}
+    dims == 1 ? fuse_value(keyworded(f, (; dims = 1), x), T, Val(2)) : other_dims(f, x)::NPUArray{T, 2}
+# A function of whole columns with `dims` that are not the constant 1.
+@noinline other_dims(f, x) = PROGRAM_RESULT[]
 Base.Experimental.@overlay FusedMethodTable @inline Base.sum(x::Computed{<:Any, 2}; dims = :) = column_value(sum, x, dims)
 Base.Experimental.@overlay FusedMethodTable @inline Base.maximum(x::Computed{<:Any, 2}; dims = :) = column_value(maximum, x, dims)
 Base.Experimental.@overlay FusedMethodTable @inline layernorm(x::Computed{T, 2}; eps::Real = 1.0f-5) where {T <: AbstractFloat} =
@@ -205,7 +207,7 @@ function show_tree(io::IO, @nospecialize(T))
         print(io, ")")
     else
         F, A = T.parameters
-        print(io, T <: Op ? nameof(F) : nameof(lazy_function(F)), T <: Bc ? ".(" : "(")
+        print(io, T <: Op ? nameof(F) : F === Nothing ? :f : nameof(lazy_function(F)), T <: Bc ? ".(" : "(")
         for (i, C) in enumerate(A.parameters)
             i > 1 && print(io, ", ")
             show_tree(io, C)
@@ -488,7 +490,8 @@ function expression_tree(ir::RegionIR.IR, o, problems::Vector{String}, line::Str
         if T <: Broadcast.Broadcasted || T <: Lazy
             f = constant_operand(ir, fields[T <: Lazy ? 1 : 2])
             F = Core.Typeof(f)
-            (f isa Type || Base.issingletontype(F)) || push!(
+            # A function that is no constant has `nothing` in its place.
+            (f !== nothing && (f isa Type || Base.issingletontype(F))) || push!(
                 problems, "the function of the expression at $line is not a constant: a core cannot be passed a function that holds values"
             )
             args = tuple_elements(ir, fields[T <: Lazy ? 2 : 3])
@@ -642,7 +645,7 @@ end
 
 # The functions that the pass puts into the code or leaves there as they are.
 const PASS_FUNCTIONS = (
-    fuse_value, fuse_store!, program_reads, program_runs, reshaped, uploaded, new_array, site_value!, site_store!,
+    fuse_value, fuse_store!, program_reads, program_runs, other_dims, reshaped, uploaded, new_array, site_value!, site_store!,
     split_value!, whole_value!, joined_store!, latest_call,
 )
 
@@ -699,6 +702,8 @@ function program_problems!(problems::Vector{String}, ir::RegionIR.IR, region::Re
             args = collect(Any, RegionIR.operands(ir, op, :args))
             type(o) = o isa RegionIR.Value ? RegionIR.type(ir, o) : Core.Typeof(constant_operand(ir, o))
             if f === latest_call || f === reshaped || f === uploaded || f === new_array || f isa Core.IntrinsicFunction
+            elseif f === other_dims
+                # Said by `dims_problems!`, before what follows from it.
             elseif f === program_reads || (f === Core.getfield && type(args[1]) <: NPUArray && !is_size_read(ir, op))
                 push!(
                     problems, "the code at $line reads the contents of an array: a fused function computes with sizes, \
@@ -889,7 +894,9 @@ function show_expression(io::IO, @nospecialize(T), inner, nested::Bool = false)
         show_expression(io, T.parameters[1], inner, nested)
     else
         F, A = T.parameters
-        name = T <: Op ? nameof(F) : nameof(lazy_function(F))
+        # `Nothing` is in the place of a function that is no constant, which
+        # is an error of the fused function (see `expression_tree`).
+        name = T <: Op ? nameof(F) : F === Nothing ? :f : nameof(lazy_function(F))
         children = collect(Any, A.parameters)
         keywords = F <: Keyworded ? popfirst!(children) : nothing
         if name in INFIX && length(children) == 2
@@ -953,6 +960,18 @@ function set_stage!(ir::RegionIR.IR, op::RegionIR.Op, tree, dest, kept::Bool, jo
     return op
 end
 
+# The array that holds the result of an operation of the type `O`.
+array_of(::Type{<:Operation{T, N}}) where {T, N} = NPUArray{T, N}
+# `tree` with the leaf `value` where the function of its elements has the
+# expression `part`.
+function with_leaf(tree, part, value)
+    isequal(tree, part) && return (:leaf, value)
+    kind = tree[1]
+    kind === :ref && return (:ref, with_leaf(tree[2], part, value))
+    (kind === :bc || kind === :fz) && return (kind, tree[2], Any[with_leaf(c, part, value) for c in tree[3]])
+    return tree
+end
+
 # Every mark of the front end becomes a stage.
 function mark_stages!(ir::RegionIR.IR, problems::Vector{String})
     found = RegionIR.Op[]
@@ -965,6 +984,20 @@ function mark_stages!(ir::RegionIR.IR, problems::Vector{String})
         tree = expression_tree(ir, args[store ? 2 : 1], problems, program_line(ir, op))
         # Operations that one broadcast adds are one operation (see `adds`).
         tree = add_operations(tree, o -> operand_type(ir, o))
+        # A stage has one operation: every other of the expression is a stage
+        # of its own before it, whose array the expression takes.
+        for extra in operations!(Any[], tree)[2:end]
+            O = tree_operation(extra, o -> operand_type(ir, o))
+            O === nothing && continue
+            leaves = Any[]
+            T = tree_type!(leaves, extra)
+            made = RegionIR.add!(
+                RegionIR.Builder(ir, RegionIR.before(op); loc = RegionIR.location(ir, op)), k"npu.fused", leaves...;
+                types = (array_of(O),),
+                attributes = (; of = ShownOperation{T}(), f = ShownFunction{T}(), into = false, kept = false, joined = false),
+            )
+            tree = with_leaf(tree, extra, RegionIR.result(ir, made))
+        end
         set_stage!(ir, op, tree, store ? args[1] : nothing, false)
     end
     # What made the expressions is not used any more.
@@ -992,10 +1025,14 @@ uses as a function of its elements and nothing else uses: the later stage gets
 the expression in place of the array. The result has one operation at most,
 which may be a sum of operations where the first takes the others (see
 [`IRON.adds`](@ref)).
-A join never changes a value: an array that a sum adds to itself stays an
-array, as its operation would be computed once for each term, and a stage that
-stores into an array which its expression then reads does so by way of
-another array (see `joined_store!`).
+A join never changes a value, and computes nothing twice: an array that the
+later stage also stores into or gives its operation as an operand stays an
+array, and so does the result of an operation that the later stage takes
+twice, as in `t .* 2 .+ t`, where the operation would be computed for each
+(but for an expression with a function of whole columns, whose argument is
+computed once).
+A stage that stores into an array which its expression then reads does so by
+way of another array (see `joined_store!`).
 The two run equally often, and nothing between them writes an array that
 exists, which may be one that the expression reads: no stage stores into one,
 and no host code is called that has effects (see `has_effects`) and returns.
@@ -1039,10 +1076,19 @@ function join_stages!(ir::RegionIR.IR)
                 earlier = joins(o)
                 earlier === nothing && continue
                 inner = first(stage_parts(ir, earlier))
-                # One operation that is added to itself would be computed twice.
-                (tree_operation(inner, leaf_type) !== nothing && adds_twice(tree, o)) && continue
+                # An operation whose result the stage takes twice would be in
+                # its expression twice, and computed twice. With a function of
+                # whole columns it is one all the same: the argument of such a
+                # function is written once and computed once, as in
+                # `x ./ sum(x; dims = 1)`.
+                (operations(inner) > 0 && leaf_count(tree, o) > 1 && !has_columns(tree)) && continue
                 trial = add_operations(join_tree(x -> x === o ? inner : nothing, tree), leaf_type)
                 operations(trial) <= 1 || continue
+                # The array stays one where the later stage needs it besides:
+                # as an operand of its operation, or to store into.
+                left = Any[]
+                tree_type!(left, trial)
+                (o === dest || any(l -> l === o, left)) && continue
                 set_stage!(ir, later, trial, dest, attributes.kept, attributes.joined || dest !== nothing)
                 RegionIR.erase!(ir, earlier)
                 joined = true
@@ -1058,13 +1104,36 @@ end
 # the later stage uses.
 never_returns(ir::RegionIR.IR, op::RegionIR.Op) = !isempty(RegionIR.results(ir, op)) && all(r -> RegionIR.type(ir, r) === Union{}, RegionIR.results(ir, op))
 
-# Whether a broadcast `+` in `tree` has the leaf `o` as two of its terms.
-function adds_twice(tree, o)
+# Whether `tree` has a function of whole columns (see `fuses`).
+function has_columns(tree)
     kind = tree[1]
-    kind === :ref && return adds_twice(tree[2], o)
-    (kind === :bc || kind === :fz) || return false
-    (kind === :bc && tree[2] === typeof(+) && count(c -> c[1] === :leaf && c[2] === o, tree[3]) > 1) && return true
-    return any(c -> adds_twice(c, o), tree[3])
+    kind === :fz && return true
+    kind === :ref && return has_columns(tree[2])
+    return kind === :bc && any(has_columns, tree[3])
+end
+# How often the leaf `o` is in the function of `tree`.
+function leaf_count(tree, o)
+    kind = tree[1]
+    kind === :leaf && return Int(tree[2] === o)
+    kind === :ref && return leaf_count(tree[2], o)
+    (kind === :bc || kind === :fz) || return 0
+    return sum(c -> leaf_count(c, o), tree[3]; init = 0)
+end
+
+# A function of whole columns whose `dims` are not the constant 1 (see
+# `column_value`): with a variable, the code has both ways, and the other
+# problems of the line follow from that.
+function dims_problems!(problems::Vector{String}, ir::RegionIR.IR)
+    RegionIR.walk(ir) do op
+        (is_call(ir, op) && called(ir, op) === other_dims) || return
+        f = constant_operand(ir, first(RegionIR.operands(ir, op, :args)))
+        push!(
+            problems, "`$(f === nothing ? "a function of whole columns" : nameof(f))` at $(program_line(ir, op)) has `dims` \
+            that are not the constant 1: under `@fuse` the cores compute such a function along the columns, which the \
+            code has to say as `dims = 1`, not by a variable"
+        )
+    end
+    return problems
 end
 
 # A function of an operation (see `fuses`) that has no operation to run with,
@@ -1339,6 +1408,7 @@ function compile_fused(@nospecialize(f), @nospecialize(signature), world::UInt, 
     before = sprint(show, MIME"text/plain"(), ir)
     recorder = RegionIR.arguments(ir, RegionIR.ROOT)[3]
     problems = String[]
+    dims_problems!(problems, ir)
     mark_stages!(ir, problems)
     marked = fused_text(ir)
     # Code of the host only, such as the function called with arrays of the

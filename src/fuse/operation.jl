@@ -54,8 +54,10 @@ of one.
 Further methods are optional: [`IRON.operands`](@ref),
 [`IRON.applies_function`](@ref), [`IRON.runtime_numbers`](@ref),
 [`IRON.takes_expression`](@ref), [`IRON.adds`](@ref) and
-[`IRON.planner`](@ref). A field may also be a number, which is part of the
-kernel, or a vector of arrays.
+[`IRON.planner`](@ref). A field may also be an integer, which is part of the
+kernel, or a vector of arrays. A `Float32` field is not passed to a kernel
+yet, and is an error where the stage is planned: a number that a launch is to
+pass belongs in the expression around the operation.
 """
 abstract type Operation{T, N} <: AbstractArray{T, N} end
 
@@ -119,8 +121,10 @@ takes_expression(::Nothing, @nospecialize(x)) = true
 
 Whether an operation of the type `A` takes one of the type `B` as a further
 term: `a + b` is then an operation again (define `Base.:+` for them), and a
-stage holds both, as `f.(a .+ b .+ rest)`. Products of `BFloat16` matrices do;
-the default is `false`, and each operation is a stage of its own.
+stage holds both, as `f.(a .+ b .+ rest)`. Products of `BFloat16` matrices do.
+The default is `false`: of the operations of one expression the first is the
+operation of its stage, and each of the others is a stage of its own before
+it, whose result the expression takes as an array.
 """
 adds(@nospecialize(A::Type{<:Operation}), @nospecialize(B::Type{<:Operation})) = false
 

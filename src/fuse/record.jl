@@ -513,7 +513,7 @@ end
 function forget_fused!()
     @lock EPILOGUES_LOCK empty!(EPILOGUES)
     @lock FUSED_WORLDS_LOCK empty!(FUSED_WORLDS)
-    @lock RECORDED_LOCK empty!(RECORDED)
-    @lock STRUCTURED_LOCK empty!(STRUCTURED)
+    @lock RECORDED_LOCK (empty!(RECORDED); RECORDED_WORLD[] = 0)
+    @lock STRUCTURED_LOCK (empty!(STRUCTURED); STRUCTURED_WORLD[] = 0)
     return nothing
 end

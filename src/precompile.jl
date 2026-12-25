@@ -102,6 +102,8 @@ function tile_workload()
     empty!(SCHEDULES)
     # The kernels and plans are of the session that precompiled.
     foreach(empty!, (FUSED_KERNELS, KERNELS_FIT, TILE_KERNELS, KERNELS_BY_ID, INTERNED_KERNELS, CORE_PLANS, PROGRAM_BYTES))
+    # So is what the layers above recorded.
+    forget_fused!()
     return nothing
 end
 

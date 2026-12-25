@@ -564,12 +564,12 @@ end
     @test first(only(again)[1]) === between
 
     # A product that is added to itself is computed once: the sum is a stage
-    # of its own over the array of the product. Multiplied with itself, it is
-    # one value of the function of the product.
+    # of its own over the array of the product. So is one that is multiplied
+    # with itself.
     _, lists = pass_lists(() -> pass_doubled(W, x))
     (t, product), (_, sum) = only(lists)
     @test product isa IRON.MatMul && isempty(product.more) && all(a -> a === t, sum.args[1].args)
-    @test length(pass_code(pass_squared, W, x).stages) == 1
+    @test length(pass_code(pass_squared, W, x).stages) == 2
     # For `Int8` matrices too, where products are not added in one stage.
     W8, x8 = pass_array(Int8, 8, 8), pass_array(Int8, 8, 4)
     _, lists = pass_lists(() -> pass_doubled_int(W8, x8))
@@ -1081,4 +1081,42 @@ pass_same(a, b) = length(a) == length(b) && all(splat(===), zip(a, b))
     # The next call has the same arrays again.
     _, again = pass_lists(() -> pass_scope_twice!(layers, x))
     @test pass_same(map(first, only(again)), map(first, stages))
+end
+
+# An array that a later stage stores into, or gives its operation, is not
+# joined into that stage.
+pass_stored_relu(W, x, b) = (h = W * x .+ b; h .= pass_relu.(h); x)
+pass_used_twice(W, x) = (h = pass_relu.(x); BFloat16.(W * h .+ h))
+pass_taken_twice(W, x) = (t = W * x; BFloat16.(t .* 2.0f0 .+ t))
+pass_multiplied(W, x) = (t = W * x; t .* t)
+pass_shifted_twice(x) = (t = pass_relu.(x); BFloat16.(t .* 2.0f0 .+ t))
+pass_captures(W, x, s) = (v -> v * s).(W * x)
+pass_dims(W, x, d) = BFloat16.(sum(W * x; dims = d))
+
+@testset "what the review of the pass found" begin
+    W, x, b = pass_array(BFloat16, 16, 16), pass_array(BFloat16, 16, 32), pass_array(BFloat16, 16)
+    stored = compile_fused(pass_stored_relu, typeof((W, x, b)))
+    @test length(stored.stages) == 2 && occursin("into = true", stored.stages[2]) && occursin("f = pass_relu(", stored.stages[2])
+    twice = compile_fused(pass_used_twice, typeof((W, x)))
+    @test length(twice.stages) == 2 && occursin("kept = true", twice.stages[1]) && occursin("f = p -> BFloat16(p + ", twice.stages[2])
+    # The result of an operation that a stage takes twice is computed once:
+    # it stays an array. A broadcast without an operation is joined.
+    for f in (pass_taken_twice, pass_multiplied)
+        code = compile_fused(f, typeof((W, x)))
+        @test length(code.stages) == 2 && occursin("f = identity", code.stages[1]) && occursin("of = nothing", code.stages[2])
+    end
+    @test length(compile_fused(pass_shifted_twice, typeof((x,))).stages) == 1
+    # What a session recorded of fused expressions is forgotten as a whole,
+    # the world ages it was recorded in included: the precompile workload
+    # leaves none of it in the package image.
+    IRON.RECORDED_WORLD[] = IRON.STRUCTURED_WORLD[] = 7
+    @lock IRON.PLANS_LOCK IRON.forget_fused!()
+    @test isempty(IRON.RECORDED) && isempty(IRON.STRUCTURED) && isempty(IRON.EPILOGUES) && isempty(IRON.FUSED_WORLDS)
+    @test IRON.RECORDED_WORLD[] == 0 && IRON.STRUCTURED_WORLD[] == 0
+    # A function that holds a value is an error that names the line.
+    @test_throws r"the function of the expression at .*fuse_pass.jl:\d+ is not a constant" compile_fused(
+        pass_captures, typeof((W, x, 2.0f0)),
+    )
+    # So are `dims` in a variable.
+    @test_throws r"`sum` at .*fuse_pass.jl:\d+ has `dims` that are not the constant 1" compile_fused(pass_dims, typeof((W, x, 1)))
 end
