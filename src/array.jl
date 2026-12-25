@@ -76,6 +76,26 @@ buffer_key(x::NPUArray) = isempty(x.data) ? objectid(x) : UInt(pointer(x.data))
 # `reshape` of the other.
 same_buffer(x::NPUArray, y::NPUArray) = x === y || buffer_key(x) == buffer_key(y)
 
+"""
+    same_place(x, y)
+
+Whether the arrays `x` and `y` are the same elements in the same order: one
+array, or two of one buffer, element type and size, as an array and its
+`reshape` to the size it has. What is stored into one is read from the other,
+so a launch takes them as one array.
+"""
+same_place(x::NPUArray, y::NPUArray) = x === y || (eltype(x) === eltype(y) && size(x) == size(y) && same_buffer(x, y))
+
+"""
+    may_overlap(x, y)
+
+Whether the arrays `x` and `y` share elements without being the same place
+(see [`IRON.same_place`](@ref)): two arrays of one buffer of different sizes
+or element types. A launch does not hold both: what it stores into one is in
+the buffer for the other only when the launch has ended.
+"""
+may_overlap(x::NPUArray, y::NPUArray) = same_buffer(x, y) && !same_place(x, y)
+
 # The error of the launch that left `a` undefined, if that is why, is being thrown.
 function report_failed!(a::NPUArray)
     failed = buffer_state(a).failed

@@ -272,6 +272,14 @@ function place!(list::Vector, @nospecialize(x))
     return i === nothing ? length(push!(list, x)) : i
 end
 
+# The place of the array `a` among `arrays`, the arrays of a launch: that of
+# the first of them that is the same place (see `same_place`). It is added if
+# there is none.
+function array_place!(arrays::Vector{NPUArray}, a::NPUArray)
+    i = findfirst(b -> same_place(b, a), arrays)
+    return i === nothing ? length(push!(arrays, a)) : i
+end
+
 # The planner of the stage `dest = x`.
 stage_planner(@nospecialize(x)) = planner(operation_of(x))::StagePlanner
 
@@ -280,13 +288,16 @@ stage_planner(@nospecialize(x)) = planner(operation_of(x))::StagePlanner
 plan_stages(::KernelPlanner, stages, before::Int) = plan_list(stages, before)
 
 # One launch of all of `planned`, or `nothing` if they are not one: a step on
-# the host, or kernels that do not fit one design.
+# the host, kernels that do not fit one design, or arrays of two of them that
+# overlap (see `may_overlap`).
 function joined(planned::Vector{PlannedLaunch})
     any(l -> l.host, planned) && return nothing
     arrays, fresh, tile_stages, floats = NPUArray[], Int[], TileStage[], Int[]
     checks = Tuple{Vector{Int}, Int}[]
     for l in planned
-        places = Int[place!(arrays, a) for a in l.arrays]
+        # Not one launch, if an array of this one overlaps one of those before.
+        any(a -> any(b -> may_overlap(a, b), arrays), l.arrays) && return nothing
+        places = Int[array_place!(arrays, a) for a in l.arrays]
         for s in l.stages
             push!(tile_stages, TileStage(s.kernel, s.grid, s.integers, places[s.arrays]))
         end
