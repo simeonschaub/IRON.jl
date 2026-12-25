@@ -1351,6 +1351,12 @@ collected(_) = (GC.gc(); GC.gc(); FREED[])
     # One that is written whole without being read may have none, and has them after.
     IRON.on_host(data -> fill!(data, 2), a; read = false)
     @test a.shared.undefined === nothing && all(==(2), Array(a))
+    # The first write of a part after a launch syncs from the device.
+    for write! in (a -> (@allowscalar a[2] = 1), a -> copyto!(a, ones(Float32, 3)))
+        a.shared.current = false
+        write!(a)
+        @test a.shared.current
+    end
 end
 
 @testset "vector arguments given as matrices of one column" begin

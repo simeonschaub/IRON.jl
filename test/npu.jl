@@ -303,6 +303,19 @@ if npu_present()
             @test IRON.on_host(copy, y; write = false) == [-9; -9; 4:257]
             IRON.on_host(data -> (data[256] = 0; nothing), y)
             @test Array(y) == [-9; -9; 4:256; 0]
+            # Nor does a write of a part undo what the NPU stored next to it, in the
+            # cache line that the host has had since it read the array.
+            for write! in (y -> (@allowscalar y[100] = 5), y -> copyto!(y, Int32[5]))
+                for k in 1:10
+                    fill!(x, k)
+                    IRON.run!(compiled, x, y; sync = false)
+                    @test all(==(k + 1), Array(y))
+                    fill!(x, 1000 + k)
+                    IRON.run!(compiled, x, y; sync = false)
+                    write!(y)
+                    @test count(==(1001 + k), Array(y)) == 255
+                end
+            end
         end
 
         @testset "a destination of the buffer of an operand" begin

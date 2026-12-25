@@ -120,13 +120,17 @@ function _npu_wrap(A::Array{T, N}) where {T, N}
     return NPUArray{T, N}(SharedBuffer(bo; wrapped = true), reshape(A, size(A)), A)
 end
 
-# Sync the buffers of `arrays` in the direction of `sync!` around a launch: all of
-# them with `sync`, and otherwise those of an `Array` of the user's, which the
-# host writes and reads without a sync of its own.
-function sync_for_launch(sync!, arrays, sync::Bool)
-    for a in arrays
-        (sync || a.shared.wrapped) && sync!(buffer(a))
-    end
+# Launch on `arrays`, the buffers of the design in argument order, and sync around
+# it: all of them with `sync`, and otherwise those of an `Array` of the user's, which
+# the host writes and reads without a sync of its own.
+function _launch(kernel, instr::Bo, ninstr::Integer, arrays, sync::Bool)
+    bos = Bo[buffer(a) for a in arrays]
+    synced = filter(a -> sync || a.shared.wrapped, arrays)
+    foreach(a -> _bo_sync_to_device(buffer(a)), synced)
+    foreach(a -> a.shared.current = false, arrays)
+    # A buffer does not hold the memory of an array that `unsafe_wrap` made.
+    GC.@preserve arrays _run(kernel, instr, ninstr, bos)
+    foreach(sync_from_device!, synced)
     return nothing
 end
 
@@ -569,13 +573,7 @@ function run!(c::CompiledProgram, arrays::NPUArray...; sync::Bool = true)
     @lock DEVICE_LOCK begin
         kernel = _kernel!(c)
         instr = _instr_bo!(c, kernel)
-
-        # The design's resident buffers, in argument order.
-        bos = Bo[buffer(a) for a in arrays]
-        sync_for_launch(_bo_sync_to_device, arrays, sync)
-        # A buffer does not hold the memory of an array that `unsafe_wrap` made.
-        GC.@preserve arrays _run(kernel, instr, length(c.insts), bos)
-        sync_for_launch(_bo_sync_from_device, arrays, sync)
+        _launch(kernel, instr, length(c.insts), arrays, sync)
     end
     return nothing
 end
@@ -599,11 +597,7 @@ function run!(s::Sequence, arrays::NPUArray...; sync::Bool = true)
             filter!(w -> w.value !== nothing && w.value !== s, s.design.sequences)
             push!(s.design.sequences, WeakRef(s))
         end
-        bos = Bo[buffer(a) for a in arrays]
-        sync_for_launch(_bo_sync_to_device, arrays, sync)
-        # A buffer does not hold the memory of an array that `unsafe_wrap` made.
-        GC.@preserve arrays _run(kernel, s.instr_bo, length(s.insts), bos)
-        sync_for_launch(_bo_sync_from_device, arrays, sync)
+        _launch(kernel, s.instr_bo, length(s.insts), arrays, sync)
     end
     return nothing
 end

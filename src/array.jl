@@ -21,8 +21,12 @@ mutable struct SharedBuffer
     # Why the contents are not defined, when a launch that was to store into the
     # buffer failed; `nothing` otherwise.
     undefined::Union{Nothing, String}
+    # Whether the host reads what the NPU stored: false from a launch on the buffer
+    # until the next sync from the device. What the host then writes of a cache line
+    # would take the old rest of the line with it.
+    current::Bool
 end
-SharedBuffer(bo; wrapped::Bool = false) = SharedBuffer(bo, wrapped, nothing)
+SharedBuffer(bo; wrapped::Bool = false) = SharedBuffer(bo, wrapped, nothing, true)
 
 """
     NPUArray{T,N} <: AbstractGPUArray{T,N}
@@ -316,14 +320,22 @@ end
 Base.size(a::NPUArray) = size(a.data)
 Base.IndexStyle(::Type{<:NPUArray}) = IndexLinear()
 
+# Give the host what the NPU stored into `a`.
+function sync_from_device!(a::NPUArray)
+    _bo_sync_from_device(buffer(a))
+    a.shared.current = true
+    return nothing
+end
+
 # Scalar access keeps the host mapping coherent with the device: a read syncs the
-# buffer back first, a write syncs it out after.
+# buffer back first, and so does the first write after a launch; a write syncs it
+# out after.
 function Base.getindex(a::NPUArray, i::Int)
     @boundscheck checkbounds(a, i)
     GPUArraysCore.assertscalar("getindex")
     flush!()
     check_defined(a)
-    _bo_sync_from_device(buffer(a))
+    sync_from_device!(a)
     return @inbounds a.data[i]
 end
 
@@ -332,6 +344,7 @@ function Base.setindex!(a::NPUArray{T}, v, i::Int) where {T}
     GPUArraysCore.assertscalar("setindex!")
     flush!()
     check_defined(a)
+    a.shared.current || sync_from_device!(a)
     @inbounds a.data[i] = convert(T, v)
     _bo_sync_to_device(buffer(a))
     return a
@@ -367,7 +380,7 @@ Copy an NPU-resident buffer back to a host `Array`.
 function Base.Array(a::NPUArray)
     flush!()
     check_defined(a)
-    _bo_sync_from_device(buffer(a))
+    sync_from_device!(a)
     return GC.@preserve a copy(a.data)
 end
 Base.collect(a::NPUArray) = Array(a)
@@ -377,7 +390,7 @@ Base.collect(a::NPUArray) = Array(a)
 function Base.copyto!(dst::Array, src::NPUArray)
     flush!()
     check_defined(src)
-    _bo_sync_from_device(buffer(src))
+    sync_from_device!(src)
     GC.@preserve src copyto!(dst, src.data)
     return dst
 end
@@ -385,7 +398,10 @@ Base.copyto!(dst::AbstractArray, src::NPUArray) = copyto!(dst, Array(src))
 
 function Base.copyto!(dst::NPUArray, src::Array)
     flush!()
-    length(src) == length(dst) || check_defined(dst)
+    if length(src) != length(dst)
+        check_defined(dst)
+        dst.shared.current || sync_from_device!(dst)
+    end
     copyto!(dst.data, src)
     dst.shared.undefined = nothing
     _bo_sync_to_device(buffer(dst))
@@ -400,9 +416,10 @@ returns: the way to read or write a part of an array without copying all of it,
 such as a row that is appended to a cache. Products that a [`@fuse`](@ref) expression
 has collected run first. With `read`, the default, `data` has what the NPU last
 stored; with `write`, the default, the NPU is given what `f` leaves in it.
-Without `read`, `data` holds what the host last had of the array, so that is
-for an array that `f` writes whole, or that the NPU does not store into; such an
-array may be one without defined contents, which it has after `f` with `write`.
+Without `read`, `data` holds what the host last had of the array, and writing a
+part of it can undo what the NPU stored next to it, so that is for an array that
+`f` writes whole, or that the NPU does not store into; such an array may be one
+without defined contents, which it has after `f` with `write`.
 `data` is not to be used after `f` returns. For an `Array`, `f` is called with
 the array itself, so that code written for either runs on both.
 """
@@ -411,7 +428,7 @@ function on_host(f, a::NPUArray; read::Bool = true, write::Bool = true)
     read && check_defined(a)
     # `data` is of the buffer's memory, which `a` frees.
     return GC.@preserve a begin
-        read && _bo_sync_from_device(buffer(a))
+        read && sync_from_device!(a)
         result = f(unsafe_wrap(Array, a))
         write && _bo_sync_to_device(buffer(a))
         # What `f` wrote without reading is all of the array, as for `fill!`.

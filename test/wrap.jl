@@ -80,7 +80,7 @@ end
                 @test_throws "was resized" Array(x)
                 @test_throws "was resized" fill!(x, 1)
                 @test_throws "was resized" IRON.on_host(identity, x)
-                @test_throws "was resized" IRON.sync_for_launch(identity, (x,), false)
+                @test_throws "was resized" IRON.buffer(x)
             end
         end
         # Its size and memory again, it is the array that was wrapped.
