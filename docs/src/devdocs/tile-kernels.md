@@ -306,6 +306,12 @@ launches whose stages take up more than half the columns, or of which those
 that do save enough bytes (`rows_pay`).
 `IRON.TILE_ROWS` switches this off, for measuring.
 
+A stage whose function takes whole columns, such as `softmax`, has no bands to
+give the columns of the array. On such a design every core of a row is sent
+the columns of `x` of all eight, and computes an eighth of them
+([`fused_spread_columns!`](@ref), and [`fused_spread_pass!`](@ref) for columns
+that are longer than a tile of the product).
+
 With the `hold` of a load, an object that the host sends for a row is several
 tiles of a core, which are `hold` rows of the matrix, and the memory tile cuts
 it into them (`held_view`, `strip_view`). Host memory is then read in fewer

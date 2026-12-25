@@ -599,6 +599,82 @@ end
     return nothing
 end
 
+"""
+    fused_spread_columns!(y, W, x, parts, groups, tiles, O, arguments...)
+
+The template of a stage whose function takes whole columns, as a tile kernel
+that can run on a design over rows: the grid is `(4, 8)`, every core of a row
+is sent the same tiles of `x`, those of all 8 cores, and computes the columns
+of its own. The weights are one tile of `tm` rows, the whole columns, in
+`parts`. `tiles` is `(tm, tn, Kp, 0)`.
+"""
+function fused_spread_columns!(y, W, x, parts::Int, groups::Int, tiles, ::Type{O}, arguments::Vararg{Any, Q}) where {O, Q}
+    tm, tn, Kp, M = tiles
+    apart = parts_apart(tiles)
+    j, c, inner = nt.bid(1), nt.bid(2), parts_edge(x)
+    held = held_rows(W, arguments, Val(tm))
+    weights = nt.eachtile(W, (tm, Kp); step = (tm, apart), edge = (:pad, inner))
+    N, wide = size(y, 2), CORE_ROWS * CORE_COLUMNS * tn
+    if moves_groups(x) && N >= wide
+        # Tiles placed at any column: the last group ends with the columns.
+        xs = nt.eachtile(x, (Kp, tn); step = (apart, 1), edge = (inner, :pad))
+        ys = nt.eachtile(y, (tm, tn); step = (tm, 1), edge = :pad)
+        for g in 1:(groups - 1)
+            spread_tile!(ys, weights, xs, W, wide * (g - 1) + CORE_COLUMNS * tn * (j - 1) + 1, tn, c, parts, tiles, O, held)
+        end
+        spread_tile!(ys, weights, xs, W, N - wide + CORE_COLUMNS * tn * (j - 1) + 1, tn, c, parts, tiles, O, held)
+    else
+        xs = nt.eachtile(x, (Kp, tn); step = (apart, tn), edge = (inner, :overlap))
+        ys = nt.eachtile(y, (tm, tn); edge = (:pad, :overlap))
+        for g in 1:groups
+            spread_tile!(ys, weights, xs, W, CORE_COLUMNS * (CORE_ROWS * (g - 1) + j - 1) + 1, 1, c, parts, tiles, O, held)
+        end
+    end
+    return nothing
+end
+
+# The tile of the result of `fused_spread_columns!` of the core in column `c` of
+# the array: the tiles of `x` of its row are `next` apart, from column `first` on.
+@inline function spread_tile!(ys, weights, xs, W, first::Int, next::Int, c::Int, parts::Int, tiles, ::Type{O}, held) where {O}
+    tm, tn, Kp, M = tiles
+    sums = zeros(sums_type(W), tm, tn)
+    for p in 1:parts
+        w = decoded(nt.load(weights, (1, p)))
+        for q in 1:CORE_COLUMNS
+            part = decoded(nt.load(xs, (p, first + next * (q - 1))))
+            q == c && (sums = add_part(sums, w, part, p, parts, Val(parts_apart(tiles))))
+        end
+    end
+    nt.store(ys, (1, first + next * (c - 1)), staged(sums, O, 0, held))
+    return nothing
+end
+@inline add_part(sums, w::Tile{A, Tuple{tm, Kp}}, part, p::Int, parts::Int, ::Val{Kp}) where {A, tm, Kp} = muladd(w, part, sums)
+@inline function add_part(sums, w::Tile{A, Tuple{tm, Kp}}, part::Tile{B, Tuple{Kp, tn}}, p::Int, parts::Int, ::Val{step}) where {A, B, tm, Kp, tn, step}
+    p == parts && return muladd(w, part, sums)
+    return muladd(nt.extract(w, (1, 1), (tm, step)), nt.extract(part, (1, 1), (step, tn)), sums)
+end
+
+"""
+    fused_spread_pass!(y, groups, tiles)
+
+[`fused_column_pass!`](@ref) for a design over rows: the grid is `(4, 8)`, and
+every core of a row is sent the columns of all 8, as in
+[`fused_spread_columns!`](@ref).
+"""
+function fused_spread_pass!(y, groups::Int, tiles)
+    M, tn = tiles
+    j, c = nt.bid(1), nt.bid(2)
+    for g in 1:groups
+        own = Tile{Float32}(undef, M, tn)
+        for q in 1:CORE_COLUMNS
+            columns = nt.load(y, (1, CORE_COLUMNS * (CORE_ROWS * (g - 1) + j - 1) + q), (M, tn))
+            q == c && copyto!(own, columns)
+        end
+        nt.store(y, (1, CORE_COLUMNS * (CORE_ROWS * (g - 1) + j - 1) + c), staged(own, Float32, 0, ()))
+    end
+    return nothing
+end
+
 # The size of an image and of its result, the columns of the weights and the
 # images of a tile of the convolution `kernel`, as constants of a kernel.
 @generated function conv_tile_dims(::ConvKernel{G, D, KS, C, F, O}) where {G, D, KS, C, F, O}
@@ -884,10 +960,11 @@ dense_parts(form::DenseForm, K::Int) = form.Kp >= K ? 1 : cld(K - form.Kp, form.
 
 function dense_template(form::DenseForm, K::Int)
     form.kind === :groups && return fused_bands_groups!
+    form.kind === :spread && return fused_spread_columns!
     form.kind === :bands && return dense_parts(form, K) == 1 ? fused_bands! : fused_bands_parts!
     return dense_parts(form, K) == 1 ? fused_columns! : fused_columns_parts!
 end
-dense_grid(form::DenseForm, M::Int, N::Int) = form.kind !== :columns ? (CORE_ROWS, cld(M, form.tm)) : (cld(N, form.tn),)
+dense_grid(form::DenseForm, M::Int, N::Int) = form.kind === :spread ? (CORE_ROWS, CORE_COLUMNS) : form.kind !== :columns ? (CORE_ROWS, cld(M, form.tm)) : (cld(N, form.tn),)
 
 # The form that stages take instead of the one that is chosen for them: for
 # measuring one against another.
@@ -948,7 +1025,8 @@ function dense_forms(M::Int, K::Int, N::Int, f, limit::Int, common = nothing; al
         # Over bands a core has the tiles of its columns, one or several: the
         # latter in whole parts of the weights.
         over = cld(N, CORE_ROWS) == tn ? :bands : (N > CORE_ROWS * tn && min(K, Kp) * tn <= GROUP_COLUMN_ELEMENTS) ? :groups : nothing
-        kinds = (draft || has_reductions(f) || over === nothing) ? (:columns,) : (:columns, over)
+        spread = !draft && has_reductions(f) && M <= tm && N >= CORE_ROWS * CORE_COLUMNS * tn
+        kinds = spread ? (:columns, :spread) : (draft || has_reductions(f) || over === nothing) ? (:columns,) : (:columns, over)
         for kind in kinds, tm in heights
             bands && kind === :columns && continue
             tm * min(K, Kp) <= WEIGHT_TILE_ELEMENTS && push!(forms, DenseForm(tm, tn, min(K, Kp), kind, step))
@@ -1048,6 +1126,9 @@ function typed_forms(::Type{TA}, ::Type{TB}, M::Int, K::Int, N::Int, f, limit::I
         # Over bands, any number of parts of `Int8` end with the weights (see `parts_edge`).
         if (TA === TB === Int8 || !is_grouped(TB)) && !has_reductions(f) && !draft && whole * tn <= (TB === Int8 ? most_x : GROUP_COLUMN_ELEMENTS) && wanted * tn <= most_sums
             add!(wanted, tn, whole, whole >= K ? :bands : :groups)
+        end
+        if !is_grouped(TB) && has_reductions(f) && !draft && M <= wanted && N >= CORE_ROWS * CORE_COLUMNS * tn
+            add!(wanted, tn, whole, :spread)
         end
         return sort!(forms; by = form -> dense_time(form, M, K, N, TA, TB; out, sums = f === nothing), alg = MergeSort)
     end
@@ -1312,6 +1393,7 @@ counts.
 function dense_time(form::DenseForm, M::Int, K::Int, N::Int, TA = BFloat16, TB = BFloat16; rows::Bool = alone_over_rows(form, M, N), out::Int = 4, sums::Bool = true, strips::Bool = true)
     shares = launch_shares(dense_grid(form, M, N))
     rounds = maximum(share -> share.rounds, shares)
+    form.kind === :spread && return spread_time(form, M, K, N, TA, TB)
     bands = form.kind !== :columns
     weights = bands ? form.tm * K : M * K
     form.kind === :groups && (weights *= cld(N, CORE_ROWS * form.tn))
@@ -1334,6 +1416,14 @@ end
 # The seconds that a core takes to decode an element of weights of type `T`: in
 # chunks, whose elements share an exponent, or each on its own.
 decode_time(::Type{T}) where {T} = !is_decoded(T) ? 0.0 : is_grouped(T) ? CHUNK_DECODE_TIME : DECODE_TIME
+
+function spread_time(form::DenseForm, M::Int, K::Int, N::Int, TA, TB)
+    groups = cld(N, CORE_ROWS * CORE_COLUMNS * form.tn)
+    sent = max(groups * form.tm * K * operand_bytes(TA), K * cld(N, CORE_ROWS) * operand_bytes(TB))
+    computed = groups * form.tm * K * form.tn
+    rate = CORE_RATE * min(form.tm, 64) / 64 * min(form.tn, 8) / 8 * form.Kp / (form.Kp + 8)
+    return max(sent / STREAM_RATE, computed / rate + groups * form.tm * K * decode_time(TA)) + ROUND_TIME
+end
 
 # The streams of a column that carry the columns of `x` of the cores of the
 # column as `form`: those of its 4 cores, or in a design over `rows` the
@@ -1548,7 +1638,8 @@ function fused_stages(ir::RegionIR.IR, stage::RegionIR.Op, limit::Int = typemax(
             e isa ErrorException || rethrow()
             return nothing
         end
-        passes = column_passes(columns, M, N, limit)
+        passes = common !== nothing && last(common) === true ? spread_passes(columns, M, N, limit) : column_passes(columns, M, N, limit)
+        isempty(passes) && return nothing
     end
     # An array is loaded in tiles, and a number is sent as a `Float32` (see `sent_number`).
     tile_type(v) = type(v) <: Arr ? TileArray{array_eltype(type(v)), type(v).parameters[2]} : Float32
@@ -1581,6 +1672,11 @@ function fused_stages(ir::RegionIR.IR, stage::RegionIR.Op, limit::Int = typemax(
             passed = prod(only(q for q in pass.kernel.argtypes.parameters if q <: Constant).parameters[2]) * sizeof(Float32)
             object = max(stored, passed)
             padding = cld(M, form.tm) * cld(N, form.tn) * (object - stored) + prod(pass.grid) * (object - passed)
+            if length(pass.grid) == 2
+                # Over rows, the pass loads its columns on the stream of `x`.
+                xs = form.Kp * loaded_columns(form.tn, form.Kp) * sizeof(BFloat16)
+                padding += cld(M, form.tm) * dense_parts(form, K) * cld(N * form.Kp * sizeof(BFloat16), xs) * max(0, passed - xs)
+            end
             return dense_time(form, M, K, N, TA, TB; out = sizeof(info.out), sums = f === nothing) + padding / (STREAM_RATE * sizeof(BFloat16))
         end
         sort!(choices; by = padded_time, alg = MergeSort)
@@ -1591,12 +1687,12 @@ function fused_stages(ir::RegionIR.IR, stage::RegionIR.Op, limit::Int = typemax(
         # The numbers of the launch that the kernel takes: the parts of its
         # weights, or over bands the tiles of columns of a core, or both.
         groups = cld(N, CORE_ROWS * form.tn)
-        counts = form.kind === :groups ? [parts, groups] : parts > 1 ? [parts] : form.kind !== :columns ? [groups] : Int[]
+        counts = form.kind === :spread ? [parts, cld(N, CORE_ROWS * CORE_COLUMNS * form.tn)] : form.kind === :groups ? [parts, groups] : parts > 1 ? [parts] : form.kind !== :columns ? [groups] : Int[]
         # A kernel over bands is one for results of any number of rows, and
         # so is the one over tiles of columns of a function without arrays
         # (see `fused_columns!`): their `M` is 0.
         whole = form.kind === :columns && (parts > 1 || any(v -> type(v) <: Arr, values.arguments))
-        Mp = whole ? cld(M, form.tm) * form.tm : form.kind === :groups && form.step != form.Kp ? form.step : 0
+        Mp = whole ? cld(M, form.tm) * form.tm : form.kind in (:groups, :spread) && form.step != form.Kp ? form.step : 0
         steps = (parts > 1 && form.kind in (:columns, :bands)) ? (form.step,) : form.hold > 0 ? (form.hold,) : ()
         tiles = typeof(Constant((form.tm, form.tn, form.Kp, Mp, steps...)))
         results = results_type(dense_template(form, K), first(info.operands), info.out, f)
@@ -1760,6 +1856,18 @@ function column_passes(f::Epilogue, M::Int, N::Int, limit::Int)
             push!(passes, FusedStage(kernel, (cld(N, tn),), Any[:dest], Dict{Any, Dims}(:dest => (M, N))))
         end
         tn ÷= 2
+    end
+    return passes
+end
+
+function spread_passes(f::Epilogue, M::Int, N::Int, limit::Int)
+    Mp = cld(M, 16) * 16
+    passes = Any[]
+    for tn in (8, 4, 2, 1)
+        (N % (CORE_ROWS * CORE_COLUMNS * tn) == 0 && Mp * tn * sizeof(Float32) <= limit) || continue
+        kernel = fused_kernel(fused_spread_pass!, Tuple{TileArray{Float32, 2}, Int, typeof(Constant((Mp, tn)))}, f)
+        (kernel !== nothing && launch_takes(kernel)) || continue
+        push!(passes, FusedStage(kernel, (CORE_ROWS, CORE_COLUMNS), Any[:dest, RegionIR.Literal(cld(N, CORE_ROWS * CORE_COLUMNS * tn))], Dict{Any, Dims}(:dest => (M, N))))
     end
     return passes
 end
@@ -1984,7 +2092,7 @@ end
 
 # The `tiles` of `call`, if it is a call of a kernel of a product.
 function product_tiles(call::FusedStage)
-    written_kernel(call.kernel.f) in (fused_columns!, fused_columns_parts!, fused_bands!, fused_bands_parts!, fused_bands_groups!) || return nothing
+    written_kernel(call.kernel.f) in (fused_columns!, fused_columns_parts!, fused_bands!, fused_bands_parts!, fused_bands_groups!, fused_spread_columns!) || return nothing
     return only(q for q in call.kernel.argtypes.parameters if q <: Constant).parameters[2]
 end
 
