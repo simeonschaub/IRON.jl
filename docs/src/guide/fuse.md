@@ -75,6 +75,12 @@ network that are stored in a vector, with work on the host between two of
 them, is one such function. Without it every function that is called runs its
 own launches when it returns.
 
+If a function under `@fuse` throws, what it collected and has not run yet is
+dropped: an array that one of those stages was to store into has no defined
+contents then, and reading it is an error rather than an old value. A function
+that only calls others runs what was collected first, so what the calls
+before the error stored is there.
+
 ## Storing into existing arrays
 
 `mlp` allocates its results on every call, like the same code on host arrays.
