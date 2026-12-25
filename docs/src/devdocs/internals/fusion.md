@@ -60,12 +60,3 @@ Public = false
 Filter = Main.internal
 Pages = Main.sources("fuse/lower.jl")
 ```
-
-## Operations, their stages and the pass over typed code
-
-```@autodocs
-Modules = [IRON]
-Public = false
-Filter = Main.internal
-Pages = Main.sources("fuse/operation.jl", "fuse/stages.jl", "fuse/planner.jl", "fuse/products.jl", "fuse/transform.jl", "fuse/program.jl")
-```
