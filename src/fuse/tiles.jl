@@ -512,7 +512,7 @@ Parts that are `step` columns of the weights apart, fewer than `Kp`, are the
 fourth of `tiles`: `(tm, tn, Kp, step)`. They are then evenly apart where whole
 ones are not, which the launch sends as one transfer. The rows of `x` that a
 part has in common with the one before count once: they are left out of the
-product.
+product, or zeros in it for `Int8`.
 """
 function fused_bands_groups!(y, W, x, parts::Int, groups::Int, tiles, ::Type{O}, arguments::Vararg{Any, Q}) where {O, Q}
     tm, tn, Kp, M = tiles
@@ -566,7 +566,7 @@ end
     inner = parts_edge(x)
     sums = zeros(sums_type(W), tm, tn)
     step = parts_apart(tiles)
-    if step != Kp
+    if step != Kp && eltype(x) !== Int8
         # Parts that overlap: each but the last is multiplied in its first columns.
         weights = nt.eachtile(W, (tm, Kp); step = (tm, step), edge = (:overlap, inner))
         for p in 1:(parts - 1)
@@ -589,6 +589,17 @@ end
         for q in 1:(tn ÷ n)
             nt.store(ys, (i, c + next * (q - 1)), staged(sums_rows(sums, q, (tm, n)), O, 0, held))
         end
+        return nothing
+    end
+    if step != Kp
+        # `Int8` in blocks of 8x8: the rows that a part shares with the one before are zeros in it.
+        weights = nt.eachtile(W, (tm, Kp); step = (tm, step), edge = (:overlap, inner))
+        for p in 1:parts
+            part = nt.load(xs, (p, c))
+            p == 1 || clear_rows!(part, Kp - step)
+            sums = muladd(nt.load(weights, (i, p)), part, sums)
+        end
+        nt.store(ys, (i, c), staged(sums, O, 0, held))
         return nothing
     end
     for p in 1:parts
@@ -1125,7 +1136,8 @@ function typed_forms(::Type{TA}, ::Type{TB}, M::Int, K::Int, N::Int, f, limit::I
         bands || add!(wanted, tn, whole, :columns)
         # Over bands, any number of parts of `Int8` end with the weights (see `parts_edge`).
         if (TA === TB === Int8 || !is_grouped(TB)) && !has_reductions(f) && !draft && whole * tn <= (TB === Int8 ? most_x : GROUP_COLUMN_ELEMENTS) && wanted * tn <= most_sums
-            add!(wanted, tn, whole, whole >= K ? :bands : :groups)
+            step = TB === Int8 && whole < K ? block_step(K, whole) : whole
+            step < whole ? push!(forms, DenseForm(wanted, tn, whole, :groups, step)) : add!(wanted, tn, whole, whole >= K ? :bands : :groups)
         end
         if !is_grouped(TB) && has_reductions(f) && !draft && M <= wanted && N >= CORE_ROWS * CORE_COLUMNS * tn
             add!(wanted, tn, whole, :spread)
@@ -1165,7 +1177,7 @@ end
 # fastest first.
 function held_forms(form::DenseForm, seconds, K::Int, out::Int)
     held = DenseForm[]
-    form.kind === :groups || return held
+    (form.kind === :groups && form.step == form.Kp) || return held
     for hold in HELD_ROWS
         (hold > form.Kp && hold % form.Kp == 0 && K % hold == 0) || continue
         memory_tile_bytes(hold * form.tn, form.tm * form.Kp, form.tm * form.tn * out) <= MEMORY_TILE_BYTES || continue
@@ -1238,6 +1250,14 @@ end
 function part_step(K::Int, Kp::Int)
     steps = [s for s in (Kp ÷ 2):Kp if iseven(s) && (K - Kp) % s == 0]
     return isempty(steps) ? nothing : maximum(steps)
+end
+
+# `part_step` for `Int8`, whose tiles are blocks of 8 rows: `Kp` where the parts
+# are evenly apart with none, or cannot be.
+function block_step(K::Int, Kp::Int)
+    K % Kp == 0 && return Kp
+    steps = [s for s in (cld(Kp, 16) * 8):8:Kp if (K - Kp) % s == 0]
+    return isempty(steps) ? Kp : maximum(steps)
 end
 
 # The most elements of a tile of `x` of a kernel over bands of the weights:
@@ -1514,6 +1534,9 @@ function int8_time(form::DenseForm, M::Int, K::Int, N::Int, cols::Int, rounds::I
     moved = max(sent, shared, computed / INT8_RATE + products * (INT8_PRODUCT_TIME + blocked * INT8_BLOCK_BYTE_TIME))
     # The groups of `x`, the weights, the result and the header of a column.
     form.kind === :groups && !over && groups + 3 > WHOLE_STAGE_PARTS && (moved *= INT8_STALL)
+    # Parts that are not evenly apart are two transfers for every group.
+    uneven = form.kind === :groups && over && K > form.Kp && (K - form.Kp) % form.step != 0
+    uneven && 2 * groups + 2 > WHOLE_STAGE_PARTS && (moved *= INT8_STALL)
     padded = padded_bytes(form, M, K, N)
     copied = length(padded) * PAD_TIME + sum(padded; init = 0) / PAD_BYTE_RATE
     if held > 0
@@ -1684,6 +1707,9 @@ function fused_stages(ir::RegionIR.IR, stage::RegionIR.Op, limit::Int = typemax(
     spare = nothing
     for (pass, form) in choices
         parts = dense_parts(form, K)
+        # Parts of `Int8` that overlap have the same rows in common everywhere,
+        # which the kernel takes from its tiles.
+        TB === Int8 && form.step != form.Kp && (K - form.Kp) % form.step != 0 && continue
         # The numbers of the launch that the kernel takes: the parts of its
         # weights, or over bands the tiles of columns of a core, or both.
         groups = cld(N, CORE_ROWS * form.tn)
@@ -2204,7 +2230,7 @@ function common_widths(infos::Vector{StageInfo}, most::Int)
         M, K = info.size
         K += isodd(K)
         K <= Kp && return M * (K + PART_COLUMNS)
-        step = unit == 2 ? part_step(K, Kp) : Kp
+        step = unit == 2 ? part_step(K, Kp) : block_step(K, Kp)
         return step === nothing ? nothing : M * (cld(K - Kp, step) + 1) * (Kp + PART_COLUMNS)
     end
     widths = Tuple{Int, Int}[]

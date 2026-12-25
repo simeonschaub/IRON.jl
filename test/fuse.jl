@@ -512,6 +512,33 @@ end
             @test padded_to(inner[1], 2) == padded_to(inner[2], 1) && all(w -> w.last[2] == m.last[1], filter(w -> w.access.arg == inner[1], plan.mappings))
         end
     end
+    # Parts of `Int8` that overlap: the rows that a part has in common with the
+    # one before are zeros in it, so every row of `x` counts once.
+    @test all(Iterators.product(8:8:2048, (56, 64, 112, 128))) do (K, Kp)
+        step = IRON.block_step(K, Kp)
+        (K <= Kp || step == Kp) && return true
+        counted = zeros(Int, K)
+        for p in 1:IRON.dense_parts(IRON.DenseForm(64, 64, Kp, :groups, step), K)
+            counted[(step * (p - 1)) .+ ((p == 1 ? 1 : Kp - step + 1):Kp)] .+= 1
+        end
+        return step % 8 == 0 && 2 * step >= Kp && all(==(1), counted)
+    end
+    @test IRON.block_step(512, 112) == 80 && IRON.block_step(512, 128) == 128 && IRON.block_step(700, 112) == 112
+    for (M, K, N) in ((256, 512, 256), (200, 272, 272), (260, 184, 300))
+        W8, h8 = host(Int8, M, K), host(Int8, K, N)
+        fused8, _, arguments8 = IRON.fuse(Broadcast.instantiate(lazy(identity, IRON.MatMul(W8, h8))))
+        statement = IRON.Statement(fused8, host(Int32, M, N), IRON.MatMul(W8, h8), arguments8)
+        step = IRON.block_step(K, 112)
+        overlapping(step) = Base.ScopedValues.with(() -> only(launches([statement])).tiles, IRON.DENSE_FORM => IRON.DenseForm(64, 64, 112, :groups, step))
+        product8 = only(overlapping(step).stages)
+        @test IRON.kernel_tiles(product8.kernel) == (64, 64, 112, step)
+        # The launch has every part as it is, without padding `K`.
+        mappings = IRON.plan_launch(product8.kernel; sizes = ((M, N), (M, K), (K, N)), product8.grid, product8.integers).mappings
+        inner = product8.kernel.arrays[2:3]
+        @test all(m -> m.access.arg != inner[1] || m.padded[2] == K, mappings) && all(m -> m.access.arg != inner[2] || m.padded[1] == K, mappings)
+        # Parts that are not evenly apart are of no such kernel.
+        @test (K - 112) % (step + 8) != 0 && overlapping(step + 8) === nothing
+    end
     # The last tiles of rows of the weights and of the result are the same rows,
     # padded or moved back: a last tile of `Int8` may only start at a whole
     # 32-bit word, and one of the sums may start at any row.
@@ -670,7 +697,8 @@ end
     ]
     # Where no stage has parts that suit the others, they are of a width that
     # does: 112 columns of 784, 300 and, with the columns of the last stage in
-    # one part, 100. As `Int8`, parts of any width end with the weights.
+    # one part, 100. As `Int8`, parts of any width end
+    # with the weights: 112 columns of 256 are 72 apart.
     rounded(b) = q -> lazy(IRON.shift_round_saturate, Int8, lazy(+, q, b), 7)
     function network(T, sizes, N)
         hs = [host(T, K, N) for K in sizes]
@@ -683,7 +711,7 @@ end
         (IRON.fused_columns!, (64, 16, 100, 64), (4,)),
     ]
     @test only(calls(network(Int8, (784, 256, 64), 64))) == [
-        (IRON.fused_bands_groups!, (64, 16, 112, 0), (4, 4)), (IRON.fused_bands_groups!, (64, 16, 112, 0), (4, 1)),
+        (IRON.fused_bands_groups!, (64, 16, 112, 0), (4, 4)), (IRON.fused_bands_groups!, (64, 16, 112, 72), (4, 1)),
     ]
     # So have layers of `BFloat16` all 96 columns of the last weights. With few
     # columns of `x`, copying a tile from several objects costs less than a last

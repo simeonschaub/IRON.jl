@@ -1522,6 +1522,24 @@ if npu_present()
                 @test only(launch.tiles.stages).kernel.f == IRON.fused_bands_groups!
                 IRON.empty_plans!()
             end
+            # Parts of `Int8` that overlap: the rows they have in common count
+            # once, also with the largest products there are and with as many
+            # columns as rows of `x`.
+            overlapping = IRON.DenseForm(64, 32, 112, :groups, 80)
+            for (M, K, N) in ((128, 512, 256), (100, 272, 272), (64, 192, 133)), x in (nothing, Int8(-128))
+                A, B = (x === nothing ? rand(rng, Int8, dims) : fill(x, dims) for dims in ((M, K), (K, N)))
+                c = rand(rng, Int32(-99999):Int32(99999), M)
+                sums = Int32.(A) * Int32.(B)
+                y, z = NPUArray{Int32}(undef, M, N), NPUArray{Int8}(undef, M, N)
+                Base.ScopedValues.with(IRON.DENSE_FORM => overlapping) do
+                    quiet(() -> on_tile_kernels(() -> product!(y, NPUArray(A), NPUArray(B))))
+                    quiet(() -> on_tile_kernels(() -> scaled!(z, NPUArray(A), NPUArray(B), NPUArray(c))))
+                end
+                @test Array(y) == sums
+                @test Array(z) == shift_round_saturate.(Int8, max.(sums .+ c, Int32(0)), 7)
+                @test all(l -> l.tiles !== nothing, Iterators.flatten(values(IRON.SCHEDULES)))
+                IRON.empty_plans!()
+            end
             # Sizes that are not multiples of 4, so that parts, tiles of rows and
             # groups of columns that end with an array would start at other than
             # a whole 32-bit word, and the launch pads some of the arrays.
