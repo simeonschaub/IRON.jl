@@ -792,11 +792,15 @@ if npu_present()
                 a, b = NPUArray(A), NPUArray(B)
                 product = exact(A) * exact(B)
                 # A `Float64` is taken as a `Float32`.
-                for v in (-3, Int32(-3), Int16(3), 0x03, true, BFloat16(3), 0.3f0, 0.1)
+                for v in (-3, Int32(-3), Int16(-5), Int8(-128), 0x03, 0xffff, UInt64(3), true, BFloat16(3), 0.3f0, 0.1)
                     want = product .* Float32(v) .+ Float32(v)
                     @test isapprox(run(() -> @fuse Float32.(a * b .* v .+ v)), want; rtol = 1.0e-5)
                 end
                 @test run(() -> @fuse BFloat16.(a * b ./ size(b, 2))) == BFloat16.(product ./ 16)
+                # The function of a layer, with the number in it twice.
+                for v in (-7, Int8(-5), 0xff, true)
+                    @test run(() -> @fuse BFloat16.(relu.(a * b .+ v) .* v)) == BFloat16.(relu.(product .+ v) .* v)
+                end
                 @test run(() -> @fuse BFloat16.(relu.(a * b .* 3) .- 2)) == BFloat16.(relu.(product .* 3) .- 2)
                 @test_throws "Float64" run(() -> @fuse a * b .* 0.1)
                 A, B = rand(rng, Int8(-5):Int8(5), 32, 48), rand(rng, Int8(-5):Int8(5), 48, 16)
