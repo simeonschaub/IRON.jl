@@ -310,7 +310,9 @@ A stage whose function takes whole columns, such as `softmax`, has no bands to
 give the columns of the array. On such a design every core of a row is sent
 the columns of `x` of all eight, and computes an eighth of them
 ([`fused_spread_columns!`](@ref), and [`fused_spread_pass!`](@ref) for columns
-that are longer than a tile of the product).
+that are longer than a tile of the product). Whether a launch is over rows or
+over columns is a comparison of their times (`launch_time`), and
+`fused_launch(...; rows)` asks for one of the two.
 
 With the `hold` of a load, an object that the host sends for a row is several
 tiles of a core, which are `hold` rows of the matrix, and the memory tile cuts

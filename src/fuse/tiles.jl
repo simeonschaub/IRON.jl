@@ -1309,6 +1309,11 @@ end
 # `Int8`; and the seconds that the transfers of a round of a column of the
 # array take to start: as launches of dense stages were measured.
 const STREAM_RATE = 2.0e9
+# The seconds that a shim tile takes for a run of rows of a part of `x` whose
+# columns are at least so many bytes apart, a page of host memory: 4096x4096 by
+# 4096x1024 over columns, with 524288 runs, took 88 ms on NPU2 (Strix).
+const FAR_RUN_TIME = 1.7e-7
+const FAR_COLUMN_BYTES = 4096
 const CORE_RATE = 2.0e10
 # As layers of 512x512 by 512x1024 were measured in tiles of 8 to 64 columns.
 const DECODE_TIME = 4.9e-10
@@ -1430,7 +1435,10 @@ function dense_time(form::DenseForm, M::Int, K::Int, N::Int, TA = BFloat16, TB =
         starts += rounds * cld(N, CORE_ROWS * form.tn) * GROUP_TIME
     end
     rate = CORE_RATE * min(form.tm, 64) / 64 * min(form.tn, 8) / 8 * form.Kp / (form.Kp + 8)
-    return max(sent / STREAM_RATE, computed / rate + rounds * weights * decode_time(TA)) + starts
+    # The runs of rows of `x` that a column reads, where they are far apart.
+    far = bands && !rows && form.Kp < K && K * sizeof(BFloat16) >= FAR_COLUMN_BYTES
+    read = far ? rounds * dense_parts(form, K) * N * FAR_RUN_TIME : 0.0
+    return max(sent / STREAM_RATE, computed / rate + rounds * weights * decode_time(TA), read) + starts
 end
 
 # The seconds that a core takes to decode an element of weights of type `T`: in
@@ -2026,7 +2034,7 @@ const SWITCH_TIME = 2.5e-3
 const MIXED_STAGES = 4
 
 """
-    fused_launch(ir, members, infos) -> Union{Nothing, Vector{Vector{FusedStage}}}
+    fused_launch(ir, members, infos; rows = nothing) -> Union{Nothing, Vector{Vector{FusedStage}}}
 
 The stages `members` of `ir`, whose localized `infos` are given, as the calls
 of tile kernels of one launch, stage by stage; `nothing` if they are not one
@@ -2043,8 +2051,11 @@ therefore also made with common tiles (see `common_tiles`), and the launch is
 the one with the shortest estimate, which counts those parts (see
 `launch_time`). Where even that has so many of them that the NPU loads a
 design for every stage in less time, the stages are launches of their own.
+
+With `rows` only launches on a design over rows are considered, or with `false`
+only those over columns: `nothing` if there is none of that kind.
 """
-function fused_launch(ir::RegionIR.IR, members::Vector{RegionIR.Op}, infos::Vector{StageInfo})
+function fused_launch(ir::RegionIR.IR, members::Vector{RegionIR.Op}, infos::Vector{StageInfo}; rows::Union{Nothing, Bool} = nothing)
     # A core that narrows `Int8` rounds all its results as that does.
     allequal(info -> info.producer === :matmul && info.operands[1] === Int8, infos) || return nothing
     kernels_of(calls) = TileKernel[call.kernel for stage in calls for call in stage]
@@ -2061,12 +2072,14 @@ function fused_launch(ir::RegionIR.IR, members::Vector{RegionIR.Op}, infos::Vect
         calls = launch_calls(limit, nothing)
         calls === nothing && return nothing
         fit = kernels_fit(kernels_of(calls)...)
-        (fit && length(members) == 1) && return calls
+        # Whether the design of `calls` is one of those asked for.
+        asked(calls) = rows === nothing || over_rows(kernels_of(calls)) == rows
+        (fit && length(members) == 1) && return asked(calls) ? calls : nothing
         function cost(calls)
             transfers = launch_transfers(calls)
-            return (max(0, transfers.piece - SHIM_DESCRIPTORS), launch_time(calls, transfers.parts))
+            return (max(0, transfers.piece - SHIM_DESCRIPTORS), launch_time(calls, transfers.parts, transfers.waits))
         end
-        best, least = fit ? (calls, cost(calls)) : (nothing, nothing)
+        best, least = fit && asked(calls) ? (calls, cost(calls)) : (nothing, nothing)
         # One stage over the tiles of columns makes the design one over columns
         # (see `rows_pay`), so where the stages differ in that they are tried
         # with all over bands as well.
@@ -2078,10 +2091,11 @@ function fused_launch(ir::RegionIR.IR, members::Vector{RegionIR.Op}, infos::Vect
         own_widths = [product_tiles(call)[2] for stage in calls for call in stage if product_tiles(call) !== nothing]
         plain = all(info -> info.operands === (BFloat16, BFloat16), infos)
         for tiles in (length(members) == 1 ? () : common_tiles(calls, infos)), bands in (false, true)
-            bands && !differ && continue
+            bands && !differ && rows !== true && continue
             others = launch_calls(limit, (tiles..., bands))
             differ = others !== nothing && mixed_axes(others)
             (others !== nothing && kernels_fit(kernels_of(others)...)) || continue
+            asked(others) || continue
             (!plain || tiles[2] in own_widths || over_rows(kernels_of(others))) || continue
             (best === nothing || cost(others) < least) && ((best, least) = (others, cost(others)))
         end
@@ -2136,7 +2150,7 @@ const COPY_COLUMNS = 8
 # in all: those of the products, those of the host for the parts, and those of
 # the cores that copy tiles of weights, because they are several objects of the
 # shared stream in the design of the kernels.
-function launch_time(calls::Vector{Vector{FusedStage}}, parts::Int)
+function launch_time(calls::Vector{Vector{FusedStage}}, parts::Int, waits::Float64 = 0.0)
     stages = FusedStage[call for stage in calls for call in stage]
     streams = kernels_design(unique(kernel_identity, TileKernel[call.kernel for call in stages])).streams
     object = chunk_bytes(streams, SHARED_STREAM)
@@ -2153,7 +2167,7 @@ function launch_time(calls::Vector{Vector{FusedStage}}, parts::Int)
         tile > object || return seconds
         return seconds * (1 + min(tiles[2], COPY_COLUMNS) / COPY_COLUMNS / COPY_RATE)
     end
-    return computed + parts * PART_TIME
+    return computed + parts * PART_TIME + waits
 end
 
 # Whether the launch of `calls` has so many more parts of transfers than the
@@ -2243,8 +2257,16 @@ function common_widths(infos::Vector{StageInfo}, most::Int)
     return union!(map(last, first(sort!(widths), COMMON_WIDTHS)), filter!(in(tried), whole))
 end
 
+# The seconds that a launch over columns takes longer for each transfer that the
+# sequence starts in the order of the kernel (see `round_script`): it waits for
+# the ones before, and the cores with it. 16 to 64 of them took 50 to 53 us each
+# on NPU2 (Strix). As many as the queues of the two channels of a shim tile that
+# send take, four each, are started without waiting.
+const ORDERED_TIME = 5.0e-5
+const QUEUED_TRANSFERS = 8
+
 """
-    launch_transfers(calls) -> (; most, parts, piece)
+    launch_transfers(calls) -> (; most, parts, piece, waits)
 
 The parts of the transfers of a launch of `calls` on the three streams of the
 design of their kernels: `most` is the most that the first round of a column
@@ -2255,13 +2277,15 @@ of its stream is a part with another for its padding, and the tiles of a loop
 that are whole objects are one part together, and so are those of parts that
 recur in a round (see [`repeated_parts`](@ref)). `piece` is the most parts that
 the sequence starts as one transfer, which are at most `SHIM_DESCRIPTORS` in a
-launch that runs.
+launch that runs. `waits` is the seconds that the sequence of a launch over
+columns waits for transfers.
 """
 function launch_transfers(calls::Vector{Vector{FusedStage}})
     stages = FusedStage[call for stage in calls for call in stage]
     design = kernels_design(unique(kernel_identity, TileKernel[call.kernel for call in stages]))
     layout = header_layout(design, length(stages))
     most, parts, piece = 0, 0, 0
+    waits = 0.0
     rows = over_rows(TileKernel[call.kernel for call in stages]) &&
         rows_pay(map(call -> call.grid, stages), map(call -> call.own, stages), shared_weight(design.streams))
     for call in stages
@@ -2285,19 +2309,22 @@ function launch_transfers(calls::Vector{Vector{FusedStage}})
             catch e
                 # Tiles that no transfer moves this way: of no launch.
                 e isa KernelError || rethrow()
-                return (; most = typemax(Int), parts = typemax(Int) ÷ 2, piece = typemax(Int))
+                return (; most = typemax(Int), parts = typemax(Int) ÷ 2, piece = typemax(Int), waits = Inf)
             end
         end
         most = max(most, taken)
         if taken >= WHOLE_STAGE_PARTS
             eltypes = Type[b <= length(arrays) ? eltype(call.kernel.argtypes.parameters[arrays[b]]) : design.streams.eltypes[OWN_STREAM] for b in 1:TILE_BUFFERS]
             column = (; share, context = slot -> StreamContext(design, stage, slot, share, lengths, layout.filler))
-            piece = max(piece, maximum(t -> length(t[2]), round_script(design, stage, column, 0, eltypes).transfers; init = 0))
+            script = round_script(design, stage, column, 0, eltypes)
+            piece = max(piece, maximum(t -> length(t[2]), script.transfers; init = 0))
+            started = share.rounds * length(script.transfers)
+            (script.ordered && !rows && started > QUEUED_TRANSFERS) && (waits += ORDERED_TIME * started)
         end
         # Over rows, each row is sent its tiles once for all columns.
         parts += rows ? (taken - own) * share.rounds * length(shares) + own * CORE_ROWS * share.rounds : taken * share.rounds * length(shares)
     end
-    return (; most, parts, piece)
+    return (; most, parts, piece, waits)
 end
 
 # Whether the arrays of the stages `infos`, which are localized and whose calls
