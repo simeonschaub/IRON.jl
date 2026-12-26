@@ -1771,13 +1771,15 @@ body as it is written, compiled by the pass with `IRON.FUSE_PASS`, and
 `queued(args...)`, the body as the macro rewrote it, on the queue otherwise.
 """
 @inline function fused(raw::F, queued::Q, args::Vararg{Any, N}) where {F, Q, N}
-    (FUSE_PASS[] && on_tiles()) || return fusing(queued, args...)
+    # Also in the dry run of a shared design, which records the list of the
+    # function where it would launch it (see `flush_recorded!`).
+    (FUSE_PASS[] && tile_scope()) || return fusing(queued, args...)
     asked = FUSED_RAW[]
     asked === nothing || return (asked[] = (raw, args); nothing)
     # A queue that is being collected, by an `@fuse` on the queue around this
-    # one, by `@device_code_npu` or by the dry run of a shared design, takes
-    # the statements of this function as well.
-    (pending() !== nothing || DRY_RUN[] !== nothing) && return fusing(queued, args...)
+    # one or by `@device_code_npu`, takes the statements of this function as
+    # well.
+    pending() === nothing || return fusing(queued, args...)
     code = current_code(raw, args)
     code.call === nothing || return run_code(code, raw, args)
     code.untyped && return run_untyped(code, raw, args)

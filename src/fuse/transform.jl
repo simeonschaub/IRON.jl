@@ -289,10 +289,15 @@ forget_lists!() = (Threads.atomic_add!(FORGOTTEN, 1); nothing)
 struct Entry
     world::UInt
     forgotten::Int
+    # The scope that the launches were made in: see `list_mode`.
+    mode::Any
     kinds::Vector{Any}
     ints::Vector{Int}
     # `nothing` if the stages do not run on this path: the queue runs them.
     launches::Union{Nothing, Vector{EntryLaunch}}
+    # Whether the launches are on designs of their own in the scope of a
+    # shared design, which does not take the stages.
+    fallback::Bool
 end
 
 mutable struct FusedProgram
@@ -306,8 +311,13 @@ FusedProgram() = FusedProgram(ReentrantLock(), nothing, Dict{UInt, Vector{Entry}
 # The lists of the stages that are stored outside of a fused function, one each.
 const LONE_STAGES = FusedProgram()
 
-function is_entry_of(e::Entry, r::Recorder, world::UInt)
+# What of the scope the launches of a list depend on: the shared design as it is
+# now, and what `schedule` keeps launches by.
+list_mode() = (shared_mode(), tile_switches())
+
+function is_entry_of(e::Entry, r::Recorder, world::UInt, @nospecialize(mode))
     (e.world == world && e.forgotten == FORGOTTEN[] && length(e.ints) == r.n && length(e.kinds) == length(r.kinds)) || return false
+    isequal(e.mode, mode) || return false
     @inbounds for i in eachindex(e.kinds)
         e.kinds[i] === r.kinds[i] || return false
     end
@@ -371,23 +381,30 @@ function flush_recorded!(r::Recorder)
     world = Base.get_world_counter()
     r.busy = true
     try
+        # The dry run of a shared design records the list and launches nothing.
+        dry = DRY_RUN[]
+        dry === nothing || return record_dry_list!(dry, recorded_stages(r))
+        mode = list_mode()
         entry = @lock program.lock begin
             found = program.last
-            if found === nothing || !is_entry_of(found, r, world)
+            if found === nothing || !is_entry_of(found, r, world, mode)
                 known = get!(() -> Entry[], program.entries, list_hash(r))
                 # A method defined since makes the launches again, and so do
                 # plans that were forgotten.
                 filter!(e -> e.world == world && e.forgotten == FORGOTTEN[], known)
-                index = findfirst(e -> is_entry_of(e, r, world), known)
+                index = findfirst(e -> is_entry_of(e, r, world, mode), known)
                 found = index === nothing ? nothing : known[index]
                 if found === nothing
-                    found = make_entry(r, world)
+                    found = make_entry(r, world, mode)
                     push!(known, found)
                 end
                 program.last = found
             end
             found
         end
+        # Launches that were made without `strict` are refused with it: the
+        # error is that of making them.
+        (entry.fallback && SHARED_STRICT[]) && scope_launches(recorded_stages(r))
         entry.launches === nothing ? run_queued!(r) : run_entry!(entry, r)
     catch err
         # As a run of statements that fails: what it was to store has no
@@ -421,13 +438,14 @@ function run_entry!(entry::Entry, r::Recorder)
     end
     log = TRANSFORM_LOG[]
     for l in entry.launches::Vector{EntryLaunch}
+        entry.fallback && count_fallback!()
         @lock l.lock begin
             given, floats = l.given, l.floats
             @inbounds for (i, q) in enumerate(l.positions)
                 q > 0 ? (given[i] = r.arrays[q]) : q < 0 && (given[i] = fresh_array(eltype(given[i]), size(given[i])))
             end
             @inbounds for (i, q) in enumerate(l.float_positions)
-                floats[i] = r.floats[q]
+                floats[i] = q == 0 ? 0.0f0 : r.floats[q]
             end
             l.prepare === nothing || l.prepare(given, r.floats)
             for (reads, dest) in l.checks
@@ -457,18 +475,68 @@ end
 # Run the stages of `r` that have no launches here.
 run_queued!(r::Recorder) = run_unplanned!(recorded_stages(r))
 
-# The launches of the list that `r` holds.
-function make_entry(r::Recorder, world::UInt)
+# The launches of the list that `r` holds, in the scope `mode` (see `Entry`).
+function make_entry(r::Recorder, world::UInt, @nospecialize(mode))
     # Read first: plans that are forgotten while these are made make them old.
     forgotten = FORGOTTEN[]
-    LISTS_ONLY[] === nothing || return Entry(world, forgotten, copy(r.kinds), r.ints[1:r.n], EntryLaunch[])
-    launches = try
-        ready_launches(recorded_stages(r))
+    LISTS_ONLY[] === nothing || return Entry(world, forgotten, mode, copy(r.kinds), r.ints[1:r.n], EntryLaunch[], false)
+    launches, fallback = try
+        scope_launches(recorded_stages(r))
     catch e
         rethrow(at_lines(e, r.lines))
     end
     launches === nothing && (Threads.atomic_add!(FALLBACKS, 1))
-    return Entry(world, forgotten, copy(r.kinds), r.ints[1:r.n], launches === nothing ? nothing : EntryLaunch[EntryLaunch(l, r) for l in launches])
+    return Entry(
+        world, forgotten, mode, copy(r.kinds), r.ints[1:r.n],
+        launches === nothing ? nothing : EntryLaunch[EntryLaunch(l, r) for l in launches], fallback,
+    )
+end
+
+"""
+    scope_launches(stages) -> (launches, fallback)
+
+The launches of the list `stages` (see [`ready_launches`](@ref)) in the scope
+they are made in. In [`IRON.shared`](@ref) with a design of tile kernels they
+are launches on that design if its kernels compute all stages of the list.
+Otherwise the list runs as outside of the scope, on designs of its own, which
+`fallback` says and [`IRON.run_counts`](@ref) counts; with `strict` that is an
+error which says why, before anything is compiled.
+"""
+function scope_launches(stages)
+    shared_tiles() === nothing && return ready_launches(stages), false
+    # A shared design has the kernels of products and convolutions.
+    others = findfirst(((_, x),) -> !(stage_planner(x) isa ProductPlanner), stages)
+    if others === nothing
+        launches = ready_launches(stages)
+        launches === nothing || return launches, false
+    end
+    if SHARED_STRICT[]
+        why = "the dry run recorded no launch whose tile kernels compute its stages"
+        if others !== nothing
+            op = operation_of(last(stages[others]))
+            why = "it has $(op === nothing ? "a broadcast without an operation" : stage_name(op)), and a shared design \
+                computes matrix products and convolutions with their functions"
+        end
+        error("IRON: in `IRON.shared` with `strict`, a fused function does not run on the shared design: $why")
+    end
+    return Base.ScopedValues.with(() -> ready_launches(stages), SHARED => nothing), true
+end
+
+# Record the list `stages` of a fused function for the dry run `dry` in place
+# of launching it: the statements of its products and convolutions, which a
+# shared design is made of. Nothing of the list is computed, so what any of its
+# stages was to store cannot be read until the dry run is over.
+function record_dry_list!(dry::DryRun, stages)
+    statements = Statement[]
+    others = NPUArray[]
+    for (p, range) in stage_runs(stages)
+        if p isa ProductPlanner
+            append!(statements, queued_statements(stages[range]))
+        else
+            append!(others, NPUArray[dest for (dest, _) in stages[range]])
+        end
+    end
+    return record_dry!(dry, statements, others)
 end
 
 # The error `e` of planning the stages of the lines `lines` with those lines

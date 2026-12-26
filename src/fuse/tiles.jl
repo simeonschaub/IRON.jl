@@ -1139,14 +1139,17 @@ draft_columns(N::Int) = min(DRAFT_COLUMNS[], prevpow(2, N))
 # The most columns of a tile that the kernel of a stage of `N` columns is tried with.
 most_columns(N::Int) = TILE_DRAFT[] === nothing ? NPUTile.dealt_columns(N) : draft_columns(N)
 
-# Whether the stages of a run are made calls of tile kernels: not in a dry
-# run, which records them, and not on a shared design of kinds, which is one
-# of `src/linalg`.
-function on_tiles()
-    (ON_TILES[] && DRY_RUN[] === nothing) || return false
+# Whether tile kernels run the stages of this scope: not on a shared design of
+# kinds, which is one of `src/linalg`.
+function tile_scope()
+    ON_TILES[] || return false
     design = SHARED[]
     return design === nothing || design.tiles !== nothing
 end
+
+# Whether the stages of a run are made calls of tile kernels: not in a dry
+# run, which records them.
+on_tiles() = tile_scope() && DRY_RUN[] === nothing
 
 # The `tiles` of `kernel`, one made from a template: its constant.
 kernel_tiles(kernel::TileKernel) = only(q for q in kernel.argtypes.parameters if q <: Constant).parameters[2]
@@ -2992,7 +2995,8 @@ function shared_tile_design(runs::Vector{Vector{Statement}}, base::Union{Nothing
         try
             stack = kernels_design(shared.design).stack
             (stack < SHARED_STACK && !last_choice) && continue
-            compiling === nothing || built_tile_design(shared.design; small = true)
+            # A function in place of the build is for tests of what a build throws.
+            compiling === nothing || (compiling isa Function ? compiling(shared.design) : built_tile_design(shared.design; small = true))
         catch e
             e isa ProgramOverflow && throw(unfit_error(shared.design, e))
             e isa Union{KernelError, StackShortfall} || rethrow()
@@ -3005,9 +3009,6 @@ function shared_tile_design(runs::Vector{Vector{Statement}}, base::Union{Nothing
     return error("unreachable")
 end
 
-# The plan of the launch `run` on `arrays`, or `nothing` if its kernels
-# turned out not to fit a core, by their code or by the stack it needs: the
-# stages are not this launch after all, which `kernels_fit` says from then on.
 # What a plan of the launch `run` on `arrays` is kept under: a plan is one
 # launch of a design (see `stages_key`), so what tells two launches of a
 # design apart tells their plans apart.
@@ -3019,6 +3020,10 @@ function plan_key(run::TileRun, arrays::Vector{NPUArray})
         shared === nothing ? nothing : map(kernel_identity, shared.design),
     )
 end
+
+# The plan of the launch `run` on `arrays`, or `nothing` if its kernels
+# turned out not to fit a core, by their code or by the stack it needs: the
+# stages are not this launch after all, which `kernels_fit` says from then on.
 tile_plan(run::TileRun, arrays::Vector{NPUArray}) = Base.ScopedValues.@with TILE_COLUMNS => run.cols columns_plan(run, arrays)
 function columns_plan(run::TileRun, arrays::Vector{NPUArray})
     stages = run.stages

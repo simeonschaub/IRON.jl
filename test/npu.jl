@@ -1287,6 +1287,70 @@ if npu_present()
             @test shared_forms() == 0
         end
 
+        @testset "fused functions on a shared design of tile kernels" begin
+            IRON.empty_plans!()
+            Base.ScopedValues.with(IRON.ON_TILES => true, IRON.FUSE_PASS => true) do
+                T = BFloat16
+                d, N = 128, 16
+                X, W1, B1, W2 = ints(d, N), ints(d, d) ./ T(8), ints(d), ints(d, d) ./ T(8)
+                x, w1, b1, w2 = NPUArray(X), NPUArray(W1), NPUArray(B1), NPUArray(W2)
+                h, o, t = NPUArray{T}(undef, d, N), NPUArray{T}(undef, d, N), NPUArray{T}(undef, d, N)
+                hidden!() = @fuse h .= T.(relu.(w1 * x .+ b1))
+                out!() = @fuse o .= T.(w2 * h)
+                other!() = @fuse t .= T.(tanh.(w1 * x))
+                run!() = (hidden!(); out!(); Array(o))
+                # Outside of a scope, each on a design of its own.
+                separate = quiet(run!)
+                H = T.(max.(exact(W1) * exact(X) .+ exact(B1), 0))
+                @test isapprox(Float32.(separate), exact(W2) * exact(H); rtol = 1.0e-2, atol = 1.0e-2)
+                # The dry run launches nothing.
+                fill!(o, -1)
+                IRON.reset_run_counts!()
+                design = quiet(() -> IRON.SharedDesign(() -> (hidden!(); out!())))
+                @test design.tiles !== nothing && IRON.run_counts().runs == 0 && all(==(-1), Array(o))
+                # In the scope both run on the design, although their launches
+                # outside of it were made before: the same values, no other design.
+                @test quiet(() -> IRON.shared(run!, design; strict = true)) == separate
+                IRON.reset_run_counts!()
+                for _ in 1:3
+                    @test quiet(() -> IRON.shared(run!, design; strict = true)) == separate
+                end
+                counts = IRON.run_counts()
+                @test counts.runs == 6 && counts.switches == 0 && counts.fallbacks == 0
+                # Outside again they have their own designs again.
+                IRON.reset_run_counts!()
+                @test quiet(run!) == separate && IRON.run_counts().switches >= 1
+                # A function that the dry run did not record runs as outside
+                # of the scope and is counted; with `strict` it is an error.
+                IRON.reset_run_counts!()
+                quiet(() -> IRON.shared(() -> (other!(); hidden!()), design))
+                @test isapprox(Float32.(Array(t)), tanh.(exact(W1) * exact(X)); rtol = 2.0e-2, atol = 2.0e-2)
+                @test IRON.run_counts().fallbacks == 1
+                alone = Array(t)
+                @test_throws "does not run on the shared design" IRON.shared(other!, design; strict = true)
+                # The other way round: a function that first runs in a scope
+                # has a design of its own outside of it, and the shared one
+                # again in the scope.
+                u = NPUArray{T}(undef, d, N)
+                fresh!() = @fuse u .= T.(w2 * x)
+                single = quiet(() -> IRON.SharedDesign(fresh!))
+                inside = quiet(() -> IRON.shared(() -> (fresh!(); fresh!(); Array(u)), single; strict = true))
+                @test isapprox(Float32.(inside), exact(W2) * exact(X); rtol = 1.0e-2, atol = 1.0e-2)
+                IRON.reset_run_counts!()
+                @test quiet(() -> (fresh!(); fresh!(); Array(u))) == inside
+                @test IRON.run_counts().switches == 1 && IRON.run_counts().fallbacks == 0
+                IRON.reset_run_counts!()
+                @test quiet(() -> IRON.shared(() -> (fresh!(); fresh!(); Array(u)), single; strict = true)) == inside
+                @test IRON.run_counts().switches == 1
+                # Tasks that need the same new design wait for the one that builds it.
+                built = length(IRON.TILE_DESIGNS)
+                made = fetch.([Threads.@spawn quiet(() -> IRON.SharedDesign(() -> (other!(); hidden!()))) for _ in 1:2])
+                @test made[1].tiles.ids == made[2].tiles.ids && length(IRON.TILE_DESIGNS) == built + 1
+                @test quiet(() -> IRON.shared(() -> (fill!(t, 0); other!(); Array(t)), made[2]; strict = true)) == alone
+            end
+            IRON.empty_plans!()
+        end
+
         @testset "a matrix that is both factors of a product, on tile kernels" begin
             IRON.empty_plans!()
             # The designs of `src/linalg` refuse this where the size is not whole tiles.
@@ -1325,27 +1389,31 @@ if npu_present()
             results(N) = (NPUArray{BFloat16}(undef, K, N), NPUArray{BFloat16}(undef, K, N))
             # Element by element, to a step of `BFloat16`: see the layers of a network above.
             near(got, want) = all(abs.(Float32.(Array(got)) .- want) .<= abs.(want) ./ 128 .+ 1.0f-5 * maximum(abs, want))
-            Base.ScopedValues.with(IRON.ON_TILES => true) do
-                design = quiet() do
-                    IRON.SharedDesign() do
-                        h, (l, m) = NPUArray(noise(M, 16)), results(16)
-                        plain!(l, h)
-                        scaled!(m, h, 1.0f0)
+            # As statements of the queue, and as lists of stages of the pass over typed code.
+            for pass in (false, true)
+                Base.ScopedValues.with(IRON.ON_TILES => true, IRON.FUSE_PASS => pass) do
+                    design = quiet() do
+                        IRON.SharedDesign() do
+                            h, (l, m) = NPUArray(noise(M, 16)), results(16)
+                            plain!(l, h)
+                            scaled!(m, h, 1.0f0)
+                        end
+                    end
+                    @test length(design.tiles.design) == 1
+                    for (N, plain_first) in ((16, true), (48, false), (128, true), (256, false))
+                        h, (l, m) = NPUArray(noise(M, N)), results(N)
+                        runs = (() -> plain!(l, h), () -> scaled!(m, h, 0.5f0))
+                        product = Float32.(Array(W2)) * Float32.(Array(h))
+                        # Once more when both have their plans.
+                        for order in (plain_first ? runs : reverse(runs), runs)
+                            fill!(l, 0); fill!(m, 0)
+                            quiet(() -> IRON.shared(() -> foreach(f -> f(), order), design; strict = true))
+                            @test near(l, max.(product, 0))
+                            @test near(m, 0.5f0 .* product)
+                        end
                     end
                 end
-                @test length(design.tiles.design) == 1
-                for (N, plain_first) in ((16, true), (48, false), (128, true), (256, false))
-                    h, (l, m) = NPUArray(noise(M, N)), results(N)
-                    runs = (() -> plain!(l, h), () -> scaled!(m, h, 0.5f0))
-                    product = Float32.(Array(W2)) * Float32.(Array(h))
-                    # Once more when both have their plans.
-                    for order in (plain_first ? runs : reverse(runs), runs)
-                        fill!(l, 0); fill!(m, 0)
-                        quiet(() -> IRON.shared(() -> foreach(f -> f(), order), design; strict = true))
-                        @test near(l, max.(product, 0))
-                        @test near(m, 0.5f0 .* product)
-                    end
-                end
+                IRON.empty_plans!()
             end
             IRON.empty_plans!()
         end

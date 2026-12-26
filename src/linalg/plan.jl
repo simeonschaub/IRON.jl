@@ -927,7 +927,9 @@ the rows of that design's, and it is an error if `f` has a product that needs
 taller ones.
 
 In the dry run the arrays keep what they held, and reading one that a recorded
-product would have stored into is an error. A program that reads results
+product would have stored into is an error. With `IRON.FUSE_PASS` and
+`IRON.ON_TILES` on, nothing of a fused function is computed in the dry run,
+also not its stages without a product, of which the design has nothing. A program that reads results
 between its launches asks [`IRON.dry_run`](@ref) whether to. Everything else
 that `f` does it does for real: what the host computes, and a design written by
 hand that it runs with [`run!`](@ref). Tasks that `f` starts are part of the
@@ -1001,6 +1003,11 @@ it is strict too unless it says otherwise.
 What is no such launch is neither counted nor refused: a broadcast without a
 product, which the host computes, and a design written by hand that
 [`run!`](@ref) runs.
+
+With `IRON.FUSE_PASS` and `IRON.ON_TILES` on, a fused function is one list of
+stages, and it runs on `design` if the kernels of the design compute all of
+them. Otherwise all of it runs as outside of `IRON.shared`, which is counted
+for each of its launches, and with `strict` is an error that names the line.
 """
 shared(f, design::SharedDesign; strict::Bool = SHARED_STRICT[]) =
     Base.ScopedValues.with(f, SHARED => design, SHARED_STRICT => strict)
@@ -1044,24 +1051,27 @@ const DRY_RUN_LATE = "a task started in the dry run for an `IRON.SharedDesign` q
     matrix product or convolution that was to store into it after the dry run had \
     ended, so it was not computed"
 
-# Record `statements` for the dry run `dry` instead of running them.
-function record_dry!(dry::DryRun, statements::Vector{Statement})
+# Record `statements` for the dry run `dry` instead of running them. `others`
+# are destinations of stages that are not computed either and of which the
+# design has nothing.
+function record_dry!(dry::DryRun, statements::Vector{Statement}, others::Vector{NPUArray} = NPUArray[])
+    dests = NPUArray[NPUArray[s.dest for s in statements]; others]
     @lock dry.lock begin
         if @atomic dry.closed
             # Nobody may look at the error of such a task: what it was to
             # store is not left to be read as if it had.
-            foreach(s -> s.dest.undefined = DRY_RUN_LATE, statements)
+            foreach(dest -> dest.undefined = DRY_RUN_LATE, dests)
             error(
                 "IRON: a task started in the dry run for an `IRON.SharedDesign` queued a \
                 matrix product or convolution after the dry run had ended, so it is not \
                 computed. Wait for the tasks of a dry run before it ends"
             )
         end
-        push!(dry.runs, copy(statements))
-        for s in statements
-            s.dest.undefined === DRY_RUN_MARK && continue
-            push!(dry.marked, (s.dest, s.dest.undefined))
-            s.dest.undefined = DRY_RUN_MARK
+        isempty(statements) || push!(dry.runs, copy(statements))
+        for dest in dests
+            dest.undefined === DRY_RUN_MARK && continue
+            push!(dry.marked, (dest, dest.undefined))
+            dest.undefined = DRY_RUN_MARK
         end
     end
     return nothing
@@ -1094,13 +1104,10 @@ function SharedDesign(f, base::Union{Nothing, SharedDesign} = nothing; compiling
         end
     end
     runs = @lock dry.lock copy(dry.runs)
-    # The design of tile kernels is made of all that was recorded as one run
-    # of statements, however `f` grouped its products into launches: the
-    # kernels of a launch are chosen for the stages that are in it, and a
-    # run for every fused function that `f` calls would give more kinds of
-    # kernel than the program needs, which may not fit a core together.
-    ON_TILES[] && return shared_tile_design(isempty(runs) ? runs : [reduce(vcat, runs)], base; compiling)
-    return shared_design(runs, base; compiling)
+    # The design of tile kernels has the kernels of each recorded run as the
+    # launches of that run choose them in `IRON.shared`: the kernels of a
+    # launch are chosen for the stages that are in it.
+    return ON_TILES[] ? shared_tile_design(runs, base; compiling) : shared_design(runs, base; compiling)
 end
 
 # The products of the recorded `runs` that a draft of a shared design with

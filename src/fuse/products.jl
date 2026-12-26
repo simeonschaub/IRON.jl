@@ -104,7 +104,8 @@ function plan_stages(::ProductPlanner, stages, before::Int)
         tiles = launch.tiles
         tiles === nothing && return nothing
         given = NPUArray[a for a in arrays[launch.arrays]]
-        floats = Int[before + launch.numbers[q] for q in tiles.floats]
+        # An argument that the function of this stage does not have is sent as zero.
+        floats = Int[q == 0 ? 0 : before + launch.numbers[q] for q in tiles.floats]
         checks = map(launch.stages) do s
             (Int[s.arrays[1], s.arrays[2], s.more..., filter(>(0), s.arguments)...], s.arrays[3])
         end

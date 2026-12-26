@@ -228,7 +228,7 @@ A launch as a planner makes it of stages: the calls `stages` of tile kernels
 on `arrays`, the arrays of the stages by identity. `fresh` are the places of
 arrays that every run of the launch makes anew (results between its calls),
 `floats` the numbers of the list of stages that the `Float32` arguments of the
-calls are, in order, and `checks` for every stage of the list the places of
+calls are, in order, 0 for one that is sent as zero, and `checks` for every stage of the list the places of
 the arrays it reads and of the one it stores.
 
 `own` is `nothing` for a launch on a design of its kernels. A planner that

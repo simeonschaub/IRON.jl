@@ -398,10 +398,18 @@ end
 @testset "lists of launches are forgotten with the plans" begin
     r = Recorder()
     world = Base.get_world_counter()
-    entry = IRON.Entry(world, IRON.FORGOTTEN[], Any[], Int[], nothing)
-    @test IRON.is_entry_of(entry, r, world)
+    entry = IRON.Entry(world, IRON.FORGOTTEN[], nothing, Any[], Int[], nothing, false)
+    @test IRON.is_entry_of(entry, r, world, nothing)
+    # Launches made in the scope of a shared design are not those of another scope.
+    @test !IRON.is_entry_of(entry, r, world, (1, UInt[]))
+    # Nor are those for other columns of the array, or without tile kernels over its rows.
+    Base.ScopedValues.with(IRON.ON_TILES => true) do
+        usual = IRON.list_mode()
+        @test isequal(usual, IRON.list_mode())
+        @test all(s -> !isequal(usual, Base.ScopedValues.with(IRON.list_mode, s)), (IRON.TILE_ROWS => false, IRON.TILE_COLUMNS => 4))
+    end
     IRON.empty_plans!()
-    @test !IRON.is_entry_of(entry, r, world)
+    @test !IRON.is_entry_of(entry, r, world, nothing)
 end
 
 # Run `f()` with the pass on and its stages written to their lists, which are
@@ -1506,4 +1514,122 @@ pass_grow(l, x, acc, n) = n == 0 ? foldl((h, _) -> l(h), acc; init = x) : pass_g
     # signature that grows and with one that stays.
     @test_throws r"the fused function `pass_growing` cannot be compiled" pass_code(pass_growing, d1, x)
     @test_throws r"the fused function `pass_recurring` cannot be compiled" pass_code(pass_recurring, (d1, d2), x)
+end
+
+# Shared designs of fused functions (`IRON.SharedDesign`): the dry run records
+# the lists of the functions that the pass compiled, and makes one design of
+# the tile kernels of their products.
+@fuse pass_shared_layer!(h, l, x) = (h .= BFloat16.(l.f.(l.w * x)); h)
+@fuse pass_shared_net!(hs, ls, x) = foldl((x, (h, l)) -> pass_shared_layer!(h, l, x), zip(hs, ls); init = x)
+@fuse pass_shared_tanh!(y, W, x) = (y .= BFloat16.(tanh.(W * x)); y)
+@fuse pass_shared_plain!(y, x) = (y .= BFloat16.(pass_relu0.(x)); y)
+
+@testset "shared designs of fused functions" begin
+    switches(f) = Base.ScopedValues.with(f, IRON.ON_TILES => true, IRON.FUSE_PASS => true)
+    N = 16
+    x, W = pass_array(BFloat16, 64, N), pass_array(BFloat16, 64, 64)
+    ls = (PassDense(W, pass_relu0), PassDense(pass_array(BFloat16, 64, 64), identity), PassDense(W, pass_relu0))
+    hs = ntuple(_ -> pass_array(BFloat16, 64, N), 3)
+    y, z = pass_array(BFloat16, 64, N), pass_array(BFloat16, 64, N)
+    net!() = pass_shared_net!(hs, ls, x)
+    kernel_ids(design) = design.tiles.ids
+    IRON.empty_plans!()
+
+    # The dry run goes through the pass, with its folds, and launches nothing:
+    # what the stages were to store cannot be read until it is over.
+    compiled = IRON.COMPILED_FUSED[]
+    hs[1].undefined = "not stored yet"
+    design = switches() do
+        IRON.SharedDesign(; compiling = nothing) do
+            @test IRON.dry_run() && IRON.SHARED[] === nothing
+            @test net!() === hs[3]
+            @test_throws "dry run for an `IRON.SharedDesign`" IRON.check_defined(hs[3])
+            @test_throws "dry run for an `IRON.SharedDesign`" IRON.check_defined(hs[1])
+            IRON.check_defined(x)
+            @test_throws "is in another's" IRON.SharedDesign(net!; compiling = nothing)
+        end
+    end
+    @test IRON.COMPILED_FUSED[] > compiled && !IRON.dry_run()
+    @test hs[1].undefined == "not stored yet" && hs[2].undefined === nothing && hs[3].undefined === nothing
+    hs[1].undefined = nothing
+    @test design.tiles !== nothing && !isempty(kernel_ids(design))
+    @test occursin("tile kernels", sprint(show, design))
+    # A stage without a product is not computed in the dry run either, and
+    # the design has nothing of it; a dry run of such stages only is an error.
+    switches() do
+        same = IRON.SharedDesign(; compiling = nothing) do
+            net!()
+            pass_shared_plain!(z, x)
+            @test_throws "dry run for an `IRON.SharedDesign`" IRON.check_defined(z)
+        end
+        @test kernel_ids(same) == kernel_ids(design) && z.undefined === nothing
+        @test_throws "recorded no launch that tile kernels run" IRON.SharedDesign(() -> pass_shared_plain!(z, x); compiling = nothing)
+        @test z.undefined === nothing
+        # A second dry run adds to the kernels of a design, in a new one.
+        more = IRON.SharedDesign(() -> pass_shared_tanh!(y, W, x), design; compiling = nothing)
+        @test issubset(kernel_ids(design), kernel_ids(more)) && length(kernel_ids(more)) > length(kernel_ids(design))
+        @test more.id > design.id
+    end
+
+    # An error in the dry run leaves the arrays as they were.
+    y.undefined = "before"
+    switches() do
+        @test_throws "stop" IRON.SharedDesign(; compiling = nothing) do
+            pass_shared_tanh!(y, W, x)
+            error("stop")
+        end
+    end
+    @test y.undefined == "before" && !IRON.dry_run()
+    y.undefined = nothing
+
+    # A task started in the dry run records too. One that calls a fused
+    # function after the dry run has ended fails, and what it was to store
+    # cannot be read.
+    go = Channel{Nothing}(1)
+    late = Ref{Task}()
+    tasked = switches() do
+        IRON.SharedDesign(; compiling = nothing) do
+            wait(Threads.@spawn net!())
+            late[] = Threads.@spawn (take!(go); pass_shared_tanh!(y, W, x))
+        end
+    end
+    @test kernel_ids(tasked) == kernel_ids(design)
+    put!(go, nothing)
+    @test_throws "after the dry run had ended" fetch(late[])
+    @test occursin("after the dry run had ended", something(y.undefined, ""))
+    y.undefined = nothing
+
+    # What a build throws. Code that is too much for a core is an error
+    # that names the kernels, where the design is made; a stack that does
+    # not fit has the tiles made smaller first, and is that error at last.
+    builds = Ref(0)
+    fails(err) = _ -> (builds[] += 1; throw(err))
+    switches() do
+        @test_throws r"the code of the tile kernels `.*` does not fit the program memory of a core" IRON.SharedDesign(
+            net!; compiling = fails(IRON.ProgramOverflow("core_0_2", 100)),
+        )
+        @test builds[] == 1
+        @test_throws r"needs 6000 bytes of stack" IRON.SharedDesign(net!; compiling = fails(IRON.StackShortfall(6000, 1000)))
+        @test builds[] > 2
+        # Any other failure of a build is its error, and leaves nothing
+        # behind: the next design is built again.
+        builds[] = 0
+        @test_throws "no toolchain" IRON.SharedDesign(net!; compiling = fails(ErrorException("no toolchain")))
+        built = IRON.SharedDesign(net!; compiling = _ -> (builds[] += 1; nothing))
+        @test builds[] == 2 && kernel_ids(built) == kernel_ids(design)
+    end
+
+    # In `IRON.shared` with `strict`, a fused function that the design does
+    # not take is an error that says why and names the line, before anything
+    # is compiled: one whose kernels the dry run did not record, and one
+    # with a stage that is no product.
+    switches() do
+        IRON.shared(design; strict = true) do
+            @test_throws r"with `strict`, a fused function does not run on the shared design: the dry run recorded no launch whose tile kernels compute its stages.*fuse_pass.jl:\d+"s pass_shared_tanh!(y, W, x)
+            @test occursin("did not complete", something(y.undefined, ""))
+            @test_throws r"does not run on the shared design: it has a broadcast without an operation.*fuse_pass.jl:\d+"s pass_shared_plain!(z, x)
+        end
+    end
+    y.undefined = z.undefined = nothing
+    IRON.empty_plans!()
 end
