@@ -1,0 +1,508 @@
+# One loop for broadcasts that follow each other.
+#
+# A dotted expression over tiles is a loop over the vectors of its result
+# (`copyto!` of a broadcast, in `language.jl`), and a kernel that is written as
+# a sequence of them,
+#
+#     t = x .+ s .* w
+#     u = t .* x .- w
+#
+# is a sequence of loops, each of which stores its tile for the next to load.
+# `fuse_broadcasts!` makes one loop of such neighbors: the second computes from
+# the vectors that the first has computed, and a tile that nothing else reads
+# is not made at all. A core then has the work of several expressions in one
+# loop body, which fills its vector unit better than a short body does, and
+# what the expressions share, as the limbs of a `Float32` factor, is computed
+# once.
+#
+# Two loops are made one where that changes nothing but the order in which
+# the elements are computed:
+#
+# - both run over the same vectors, and are nothing but loads, stores and
+#   functions of vectors (`lane_loop`);
+# - the second loads what the first stores only at the place the first stores
+#   it in the same iteration;
+# - the second stores into no tile that the first uses;
+# - between them, there is only what can be computed before the first, and
+#   the tiles that the first has made (`nputile.move`), which are then made
+#   after the loop.
+#
+# In an iteration of the loop, all loads come before all stores. A core may
+# keep a result in the memory of an operand of its type (`nputile.move`), and
+# then an element is read before it is replaced. An operand of another shape,
+# as the column that a broadcast repeats, is read in other iterations too: the
+# loops are made one only if it is a tile of its own, which a result is never
+# kept in (`own_tile`).
+
+# The bounds of the loop `op` if it is an `scf.for` over constants that carries
+# nothing, or `nothing`.
+function constant_loop(ir::RegionIR.IR, op::RegionIR.Op)
+    RegionIR.kind(ir, op) == k"scf.for" || return nothing
+    operands = RegionIR.operands(ir, op)
+    (length(operands) == 3 && isempty(RegionIR.results(ir, op))) || return nothing
+    bounds = map(o -> constant_operand(ir, o), operands)
+    all(b -> b isa Int, bounds) || return nothing
+    return (bounds..., RegionIR.attributes(ir, op).inclusive)
+end
+
+is_tile_value(ir::RegionIR.IR, o) = o isa RegionIR.Value && (T = RegionIR.type(ir, o); T isa DataType && T <: Tile)
+
+# What a loop of a broadcast is made of.
+struct LaneLoop
+    loops::Vector{RegionIR.Op}      # the nest, from the outermost
+    bounds::Vector{Any}
+    loads::Vector{RegionIR.Op}      # `vload`s and reads of elements, anywhere in the nest
+    stores::Vector{RegionIR.Op}     # `vstore!`s, in the innermost loop
+end
+
+"""
+    lane_loop(ir, op) -> Union{LaneLoop, Nothing}
+
+The loop `op` as the loop of a broadcast: a nest of loops over constants, one
+in the other, with nothing else in them than loads from tiles, functions of
+what was loaded, and, in the innermost one, stores of vectors; or `nothing`.
+"""
+function lane_loop(ir::RegionIR.IR, op::RegionIR.Op)
+    found = LaneLoop(RegionIR.Op[], Any[], RegionIR.Op[], RegionIR.Op[])
+    while true
+        bounds = constant_loop(ir, op)
+        bounds === nothing && return nothing
+        push!(found.loops, op)
+        push!(found.bounds, bounds)
+        body = only(RegionIR.regions(ir, op))
+        inner = nothing
+        last = RegionIR.terminator(ir, body)
+        for o in RegionIR.ops(ir, body)
+            o == last && continue
+            if RegionIR.kind(ir, o) == k"scf.for"
+                (inner === nothing && isempty(found.stores)) || return nothing
+                inner = o
+                continue
+            end
+            f = called(ir, o)
+            f === nothing && return nothing
+            args = RegionIR.operands(ir, o, :args)
+            if f === vload || (f === Base.getindex && is_tile_value(ir, args[1]))
+                push!(found.loads, o)
+            elseif f === vstore!
+                inner === nothing || return nothing
+                push!(found.stores, o)
+            else
+                # A function of vectors and numbers.
+                any(a -> is_tile_value(ir, a), args) && return nothing
+                results = RegionIR.results(ir, o)
+                (length(results) == 1 && RegionIR.type(ir, only(results)) <: Union{Vec, Number}) || return nothing
+            end
+        end
+        if inner === nothing
+            isempty(found.stores) && return nothing
+            return found
+        end
+        # Loads next to an inner loop are of what a broadcast repeats; stores are in the innermost.
+        isempty(found.stores) || return nothing
+        op = inner
+    end
+    return
+end
+
+# The tile that the store or load `op` of a loop is of, and its index.
+function accessed(ir::RegionIR.IR, op::RegionIR.Op)
+    args = RegionIR.operands(ir, op, :args)
+    f = called(ir, op)
+    f === vstore! && return args[2], args[3:end]
+    f === vload && return args[2], args[3:end]
+    return args[1], args[2:end]
+end
+
+# The tile that `v` is a view of the whole of (`tile_view` from its start), or `v`.
+function viewed_tile(ir::RegionIR.IR, v)
+    while v isa RegionIR.Value
+        d = RegionIR.def(ir, v)
+        d isa RegionIR.ResultOf || break
+        called(ir, d.op) === tile_view || break
+        args = RegionIR.operands(ir, d.op, :args)
+        constant_operand(ir, args[3]) === 0 || break
+        v = args[2]
+    end
+    return v
+end
+
+"""
+    own_tile(ir, v) -> Bool
+
+Whether the tile `v` is memory that no tile of another shape shares: a loaded
+tile, a new one, or the result of a broadcast over such tiles.
+"""
+function own_tile(ir::RegionIR.IR, v, depth::Int = 0)
+    (v isa RegionIR.Value && depth < 16) || return false
+    d = RegionIR.def(ir, v)
+    d isa RegionIR.ResultOf || return false
+    k = RegionIR.kind(ir, d.op)
+    k == k"nputile.load" && return true
+    k == k"nputile.tile" && return true
+    k == k"nputile.move" && return all(o -> own_tile(ir, o, depth + 1), RegionIR.operands(ir, d.op))
+    return false
+end
+
+# The values that are the tile a loop stores into: the tile, its views and the
+# results of broadcasts that it is (`nputile.move`), with the moves.
+function stored_values(ir::RegionIR.IR, tile::RegionIR.Value)
+    values, moves = RegionIR.Value[tile], RegionIR.Op[]
+    i = 0
+    while i < length(values)
+        v = values[i += 1]
+        for use in RegionIR.uses(ir, v)
+            u = use.op
+            if RegionIR.kind(ir, u) == k"nputile.move" && use.index == 1
+                push!(moves, u)
+                push!(values, RegionIR.result(ir, u))
+            elseif called(ir, u) === tile_view && viewed_tile(ir, RegionIR.result(ir, u)) != RegionIR.result(ir, u)
+                r = RegionIR.result(ir, u)
+                r in values || push!(values, r)
+            end
+        end
+    end
+    return values, moves
+end
+
+same_operand(a, b) = a == b || (a isa RegionIR.Literal && b isa RegionIR.Literal && isequal(a, b))
+
+"""
+    fusion_plan(ir, head, second, between) -> Union{NamedTuple, Nothing}
+
+How the loops `head` and `second` of broadcasts (`LaneLoop`s) with the
+operations `between` them become one loop, or `nothing` if they do not (see
+the head of this file): the operations to move before the first loop
+(`hoisted`) and after the second (`sunk`), and the loads of the second that are
+of what the first stores, each with the stored vector (`forwarded`).
+"""
+function fusion_plan(ir::RegionIR.IR, head::LaneLoop, second::LaneLoop, between::Vector{RegionIR.Op})
+    head.bounds == second.bounds || return nothing
+    constant(o) = (c = constant_operand(ir, o); c === nothing ? o : c)
+    counters(l) = RegionIR.Value[RegionIR.arguments(ir, only(RegionIR.regions(ir, o)))[1] for o in l.loops]
+    renamed = Dict{Any, Any}(zip(counters(second), counters(head)))
+    index(op, l) = Any[(i = constant(o); l === second ? get(renamed, i, i) : i) for o in accessed(ir, op)[2]]
+
+    # What the first loop stores, by tile.
+    stored = Dict{RegionIR.Value, RegionIR.Op}()
+    moves = RegionIR.Op[]
+    tiles = RegionIR.Value[]
+    for s in head.stores
+        tile = viewed_tile(ir, accessed(ir, s)[1])
+        tile isa RegionIR.Value || return nothing
+        push!(tiles, tile)
+        values, ms = stored_values(ir, tile)
+        append!(moves, ms)
+        for v in values
+            haskey(stored, v) && return nothing
+            stored[v] = s
+        end
+    end
+
+    # Between the loops: what can run before the first, and the tiles it made.
+    hoisted, sunk = RegionIR.Op[], RegionIR.Op[]
+    late = Set{RegionIR.Value}()        # values that are there only after the first loop
+    for o in between
+        k = RegionIR.kind(ir, o)
+        operands = RegionIR.operands(ir, o)
+        if k == k"nputile.move" && o in moves
+            # The other operands of a move are what the result may be kept in:
+            # they are not read by it.
+            push!(sunk, o)
+            push!(late, RegionIR.result(ir, o))
+            continue
+        end
+        any(x -> x in late || haskey(stored, x), operands) && return nothing
+        f = called(ir, o)
+        pure = if k == k"nputile.tile"
+            isempty(operands)
+        elseif f === tile_view
+            true
+        elseif f !== nothing && f !== vload && f !== vstore!
+            results = RegionIR.results(ir, o)
+            !any(a -> is_tile_value(ir, a), RegionIR.operands(ir, o, :args)) &&
+                length(results) == 1 && RegionIR.type(ir, only(results)) <: Number
+        else
+            false
+        end
+        pure || return nothing
+        push!(hoisted, o)
+    end
+
+    # The second loop reads what the first stored only where it was stored.
+    forwarded = Pair{RegionIR.Op, Any}[]
+    for l in second.loads
+        tile, _ = accessed(ir, l)
+        s = get(stored, viewed_tile(ir, tile), get(stored, tile, nothing))
+        s === nothing && continue
+        (called(ir, l) === vload && index(l, second) == index(s, head)) || return nothing
+        V = RegionIR.type(ir, RegionIR.result(ir, l))
+        value = RegionIR.operands(ir, s, :args)[1]
+        (value isa RegionIR.Value && RegionIR.type(ir, value) === V) || return nothing
+        push!(forwarded, l => value)
+    end
+    # Nothing else in the second loop uses what the first stored, and it
+    # stores into nothing that the first uses.
+    forwarded_loads = Set(first(p) for p in forwarded)
+    inside_second = Set{RegionIR.Op}()
+    for loop in second.loops, o in RegionIR.ops(ir, only(RegionIR.regions(ir, loop)))
+        push!(inside_second, o)
+    end
+    for (v, _) in stored, use in RegionIR.uses(ir, v)
+        (use.op in inside_second && !(use.op in forwarded_loads)) && return nothing
+    end
+    used_by_first = Set{Any}()
+    for loop in head.loops, o in RegionIR.ops(ir, only(RegionIR.regions(ir, loop))), x in RegionIR.operands(ir, o)
+        is_tile_value(ir, x) && push!(used_by_first, viewed_tile(ir, x))
+    end
+    for s in second.stores
+        tile = viewed_tile(ir, accessed(ir, s)[1])
+        tile isa RegionIR.Value || return nothing
+        values, _ = stored_values(ir, tile)
+        any(v -> v in used_by_first || haskey(stored, v), values) && return nothing
+    end
+    # An operand of another shape is a tile of its own.
+    shape = size(RegionIR.type(ir, accessed(ir, head.stores[1])[1]))
+    for l in (head, second), o in l.loads
+        tile, _ = accessed(ir, o)
+        haskey(stored, tile) && continue
+        size(RegionIR.type(ir, tile)) == shape || own_tile(ir, tile) || return nothing
+    end
+    for l in (head, second), s in l.stores
+        size(RegionIR.type(ir, accessed(ir, s)[1])) == shape || return nothing
+    end
+    return (; hoisted, sunk, forwarded)
+end
+
+# Make the nest of `head` part of that of `second`, loop by loop.
+function merge_loops!(ir::RegionIR.IR, head::LaneLoop, second::LaneLoop)
+    for (a, b) in zip(reverse(head.loops), reverse(second.loops))
+        from, to = only(RegionIR.regions(ir, a)), only(RegionIR.regions(ir, b))
+        RegionIR.move_body!(ir, from, RegionIR.at_start(to))
+        RegionIR.replace_uses!(ir, RegionIR.arguments(ir, from)[1] => RegionIR.arguments(ir, to)[1])
+    end
+    # The loops of `head` are now empty, the inner ones moved into `second`.
+    for loop in head.loops
+        RegionIR.erase!(ir, loop)
+    end
+    return nothing
+end
+
+# Remove the tile of the store `s` if nothing reads it: the store, the tile,
+# its views and what it is as the result of a broadcast. The tiles that the
+# result might have been kept in are what a broadcast computed from it may be
+# kept in instead.
+function drop_unread!(ir::RegionIR.IR, s::RegionIR.Op)
+    tile = viewed_tile(ir, accessed(ir, s)[1])
+    d = RegionIR.def(ir, tile)
+    (d isa RegionIR.ResultOf && RegionIR.kind(ir, d.op) == k"nputile.tile") || return false
+    values, moves = stored_values(ir, tile)
+    hints = Tuple{RegionIR.Op, RegionIR.Value}[]
+    for v in values, use in RegionIR.uses(ir, v)
+        u = use.op
+        u == s && continue
+        u in moves && use.index == 1 && continue
+        (called(ir, u) === tile_view && RegionIR.result(ir, u) in values) && continue
+        if RegionIR.kind(ir, u) == k"nputile.move" && use.index >= 2 && !(u in moves)
+            push!(hints, (u, v))
+            continue
+        end
+        return false
+    end
+    into = Any[]
+    for m in moves, o in RegionIR.operands(ir, m)[2:end]
+        (o in values || o in into) || push!(into, o)
+    end
+    for (u, _) in unique(first, hints)
+        operands = collect(Any, RegionIR.operands(ir, u))
+        kept = Any[o for o in operands[2:end] if !(o in values)]
+        for o in into
+            (o in kept || o == operands[1] || RegionIR.type(ir, o) !== RegionIR.type(ir, RegionIR.result(ir, u))) && continue
+            push!(kept, o)
+        end
+        if isempty(kept)
+            RegionIR.replace!(ir, u => (operands[1],))
+        else
+            RegionIR.replace!(ir, u, k"nputile.move", operands[1], kept...)
+        end
+    end
+    views = RegionIR.Op[]
+    for v in values
+        v == tile && continue
+        d = RegionIR.def(ir, v)
+        d isa RegionIR.ResultOf && called(ir, d.op) === tile_view && push!(views, d.op)
+    end
+    RegionIR.erase!(ir, RegionIR.Op[s; views; moves; RegionIR.def(ir, tile).op])
+    return true
+end
+
+# Whether the loops of broadcasts that follow each other are made one: a switch
+# for measurements and tests.
+const FUSE_BROADCASTS = Ref(true)
+
+"""
+    fuse_broadcasts!(ir) -> Int
+
+Make one loop of the loops of broadcasts in the kernel `ir` that follow each
+other where that only changes the order in which elements are computed (see
+the head of this file), and return how many loops that removed.
+"""
+function fuse_broadcasts!(ir::RegionIR.IR, region::RegionIR.Region = RegionIR.ROOT)
+    FUSE_BROADCASTS[] || return 0
+    fused = fuse_region!(ir, region)
+    for op in collect(RegionIR.ops(ir, region)), inner in collect(RegionIR.regions(ir, op))
+        fused += fuse_broadcasts!(ir, inner)
+    end
+    return fused
+end
+
+function fuse_region!(ir::RegionIR.IR, region::RegionIR.Region)
+    fused = 0
+    again = true
+    while again
+        again = false
+        ops = collect(RegionIR.ops(ir, region))
+        i = 1
+        while i <= length(ops)
+            head = lane_loop(ir, ops[i])
+            if head === nothing
+                i += 1
+                continue
+            end
+            j = i + 1
+            while j <= length(ops) && RegionIR.kind(ir, ops[j]) != k"scf.for"
+                j += 1
+            end
+            second = j <= length(ops) ? lane_loop(ir, ops[j]) : nothing
+            plan = second === nothing ? nothing : fusion_plan(ir, head, second, ops[(i + 1):(j - 1)])
+            if plan === nothing
+                i = j
+                continue
+            end
+            fuse_pair!(ir, head, second, plan)
+            fused += 1
+            again = true
+            break
+        end
+    end
+    return fused
+end
+
+function fuse_pair!(ir::RegionIR.IR, head::LaneLoop, second::LaneLoop, plan)
+    for o in plan.hoisted
+        RegionIR.move!(ir, o, RegionIR.before(head.loops[1]))
+    end
+    at = second.loops[1]
+    for o in plan.sunk
+        RegionIR.move!(ir, o, RegionIR.after(at))
+        at = o
+    end
+    stores = RegionIR.Op[head.stores; second.stores]
+    merge_loops!(ir, head, second)
+    for (load, value) in plan.forwarded
+        RegionIR.replace!(ir, load => (value,))
+    end
+    # All stores after all loads.
+    body = only(RegionIR.regions(ir, second.loops[end]))
+    for s in stores
+        RegionIR.move!(ir, s, RegionIR.before(RegionIR.terminator(ir, body)))
+    end
+    for s in head.stores
+        drop_unread!(ir, s)
+    end
+    return nothing
+end
+
+# --- a broadcast that is inserted into a tile ---------------------------------------------
+#
+#     out = nt.insert(out, (1, c), f.(nt.extract(x, (1, c), (M, 1))))
+#
+# The broadcast computes a new tile, which the insert then copies into its
+# part of `out`. `insert_in_place!` has the broadcast start from that part
+# instead, as `muladd` starts from its third argument: a copy of the part
+# (`nputile.copy` of an `nputile.extract`), all of which the loop replaces. A
+# core keeps that copy where the part is if nothing else uses `out` meanwhile,
+# and then neither it nor the insert copies anything.
+
+# Whether `v` is there before `op`, which is in `region`: made outside it, or earlier in it.
+function made_before(ir::RegionIR.IR, v, op::RegionIR.Op, order::Dict{RegionIR.Op, Int})
+    v isa RegionIR.Value || return true
+    d = RegionIR.def(ir, v)
+    d isa RegionIR.ResultOf || return true
+    haskey(order, d.op) || return true
+    return order[d.op] < order[op]
+end
+
+# Whether an operation in `ops`, or in what they hold, uses the tile `tile` or a part or view of it.
+function uses_tile(ir::RegionIR.IR, ops, tile::RegionIR.Value)
+    base(v) = begin
+        while v isa RegionIR.Value
+            d = RegionIR.def(ir, v)
+            d isa RegionIR.ResultOf || break
+            if called(ir, d.op) === tile_view
+                v = RegionIR.operands(ir, d.op, :args)[2]
+            elseif RegionIR.kind(ir, d.op) == k"nputile.extract"
+                v = RegionIR.operand(ir, d.op, :tile)
+            else
+                break
+            end
+        end
+        v
+    end
+    target = base(tile)
+    found = false
+    visit(o) = begin
+        found && return
+        any(x -> is_tile_value(ir, x) && base(x) == target, RegionIR.operands(ir, o)) && (found = true)
+        for r in RegionIR.regions(ir, o), inner in RegionIR.ops(ir, r)
+            visit(inner)
+        end
+    end
+    foreach(visit, ops)
+    return found
+end
+
+"""
+    insert_in_place!(ir) -> Int
+
+Have every broadcast of the kernel `ir` whose result is only inserted into a
+tile compute it from a copy of the part it is inserted into (see above), and
+return how many there were.
+"""
+function insert_in_place!(ir::RegionIR.IR, region::RegionIR.Region = RegionIR.ROOT)
+    FUSE_BROADCASTS[] || return 0
+    changed = 0
+    ops = collect(RegionIR.ops(ir, region))
+    order = Dict{RegionIR.Op, Int}(o => i for (i, o) in enumerate(ops))
+    for insert in ops
+        RegionIR.kind(ir, insert) == k"nputile.insert" || continue
+        whole, value = RegionIR.operand(ir, insert, :tile), RegionIR.operand(ir, insert, :value)
+        index = collect(Any, RegionIR.operands(ir, insert, :index))
+        (whole isa RegionIR.Value && value isa RegionIR.Value) || continue
+        V, W = RegionIR.type(ir, value), RegionIR.type(ir, whole)
+        contiguous(size(V), size(W)) || continue
+        d = RegionIR.def(ir, value)
+        d isa RegionIR.ResultOf || continue
+        move = RegionIR.kind(ir, d.op) == k"nputile.move" ? d.op : nothing
+        made = move === nothing ? value : RegionIR.operand(ir, move, :tile)
+        made isa RegionIR.Value || continue
+        m = RegionIR.def(ir, made)
+        (m isa RegionIR.ResultOf && RegionIR.kind(ir, m.op) == k"nputile.tile" && isempty(RegionIR.operands(ir, m.op))) || continue
+        haskey(order, m.op) || continue
+        RegionIR.nuses(ir, value) == 1 || continue
+        # The new tile is only what a loop fills and the insert takes.
+        values, moves = stored_values(ir, made)
+        (move === nothing ? isempty(moves) : moves == [move]) || continue
+        all(x -> made_before(ir, x, m.op, order), Any[whole; index]) || continue
+        uses_tile(ir, ops[(order[m.op] + 1):(order[insert] - 1)], whole) && continue
+        part = RegionIR.insert!(ir, RegionIR.before(m.op), k"nputile.extract", whole, index...; types = (V,), loc = RegionIR.location(ir, insert))
+        copy = RegionIR.insert!(ir, RegionIR.before(m.op), k"nputile.copy", RegionIR.result(ir, part); types = (V,), loc = RegionIR.location(ir, insert))
+        move === nothing || RegionIR.replace!(ir, move => (made,))
+        RegionIR.replace!(ir, m.op => (RegionIR.result(ir, copy),))
+        changed += 1
+    end
+    for op in collect(RegionIR.ops(ir, region)), inner in collect(RegionIR.regions(ir, op))
+        changed += insert_in_place!(ir, inner)
+    end
+    return changed
+end

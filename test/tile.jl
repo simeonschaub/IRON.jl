@@ -637,6 +637,40 @@ module TileKernels
         return nothing
     end
 
+    # Three broadcasts one after the other: the first is read by the other
+    # two, and the second also takes a number for each column.
+    function chained!(y, a, b, c, s::Float32, tiles)
+        j = nt.bid(1)
+        x, w = nt.load(a, (1, j), tiles), nt.load(b, (1, j), tiles)
+        r = nt.load(c, (1, j), (1, tiles[2]))
+        t = x .+ w
+        u = max.(t, x) .- r .+ s
+        nt.store(y, (1, j), u .* t)
+        return nothing
+    end
+
+    # A broadcast after another that repeats a column of an operand of the
+    # first, which shares its memory.
+    function chained_column!(y, a, tiles)
+        j = nt.bid(1)
+        x = nt.load(a, (1, j), tiles)
+        t = x .+ 1.0f0
+        nt.store(y, (1, j), t .* nt.extract(x, (1, 1), (tiles[1], 1)))
+        return nothing
+    end
+
+    # Broadcasts that are inserted into a tile, a column each.
+    function doubled_columns!(y, a, tiles)
+        j = nt.bid(1)
+        x = nt.load(a, (1, j), tiles)
+        out = zeros(Float32, tiles)
+        for c in 1:tiles[2]
+            out = nt.insert(out, (1, c), nt.extract(x, (1, c), (tiles[1], 1)) .* 2.0f0)
+        end
+        nt.store(y, (1, j), out)
+        return nothing
+    end
+
     # One whose sum of before is used after the new one is made.
     function summed_and_used!(y, x, tiles)
         j = nt.bid(1)
@@ -1193,8 +1227,13 @@ end
         @test count(T -> eltype(T) === Float32, copied.scratch) == 2
         # One whose sum of before is used after the new one is made is a
         # tile of its own, copied at the end of an iteration.
-        used = plan(TileKernels.summed_and_used!, S)
+        used = plan(TileKernels.summed_and_used!, Tuple{nt.TileArray{Float32, 2}, A(2), typeof(nt.Constant((32, 16)))})
         @test isempty(used.aliases) && last(only(values(used.moved)))
+        # Where the sum of before is used by another broadcast, the two are
+        # one loop that reads an element before it replaces it: the sum is
+        # computed in the tile that is carried after all.
+        converted = plan(TileKernels.summed_and_used!, S)
+        @test length(converted.aliases) == 1 && !last(only(values(converted.moved)))
         # A loop that exchanges tiles carries the tiles and copies nothing.
         @test isempty(plan(TileKernels.exchanged!, Tuple{A(2), A(2), A(2), typeof(nt.Constant((32, 16)))}).moved)
         both = plan(TileKernels.exchanged_sum!, Tuple{A(2), A(2), A(2), C})
@@ -1202,6 +1241,35 @@ end
         # The sum of `nt.dense_parts!` is such a broadcast.
         parts = plan(nt.dense_parts!, Tuple{A(2), A(2), A(2), A(2), typeof(nt.plus_residual), Int, typeof(nt.Constant((32, 16, 64, 64)))})
         @test isempty(parts.kept) && length(parts.aliases) == 1 && !any(last, values(parts.moved))
+    end
+
+    @testset "broadcasts one after the other" begin
+        F2 = nt.TileArray{Float32, 2}
+        C = typeof(nt.Constant((32, 16)))
+        count_of(kernel, kind) = (n = Ref(0); IRON.RegionIR.walk(op -> n[] += string(IRON.RegionIR.kind(kernel.ir, op)) == kind, kernel.ir); n[])
+        # Three broadcasts are one loop over the columns with one over the
+        # vectors of a column in it, and only the last makes a tile.
+        chained = IRON.tile_kernel(TileKernels.chained!, Tuple{F2, F2, F2, F2, Float32, C})
+        @test count_of(chained, "scf.for") == 2 && count_of(chained, "nputile.tile") == 1
+        # The result may be kept in the memory of an operand of any of them.
+        move = only(op for op in IRON.RegionIR.ops(chained.ir, IRON.RegionIR.ROOT) if string(IRON.RegionIR.kind(chained.ir, op)) == "nputile.move")
+        @test length(IRON.RegionIR.operands(chained.ir, move)) == 3
+        # A column that is a part of an operand is read in every iteration:
+        # the loops stay two.
+        column = IRON.tile_kernel(TileKernels.chained_column!, Tuple{F2, F2, C})
+        @test count_of(column, "scf.for") == 4 && count_of(column, "nputile.tile") == 2
+        # Without the pass, a loop and a tile for every broadcast.
+        IRON.FUSE_BROADCASTS[] = false
+        try
+            apart = IRON.tile_kernel(TileKernels.chained!, Tuple{F2, F2, F2, F2, Float32, C})
+            @test count_of(apart, "scf.for") == 6 && count_of(apart, "nputile.tile") == 3
+        finally
+            IRON.FUSE_BROADCASTS[] = true
+        end
+        # A broadcast that is inserted is computed where it is inserted.
+        columns = IRON.tile_kernel(TileKernels.doubled_columns!, Tuple{F2, F2, C})
+        plan = IRON.core_plan(columns, IRON.design_streams([columns]))
+        @test !any(values(plan.inserted)) && length(plan.tiles) == 1
     end
 
     @testset "products of parts of tiles" begin
@@ -1787,6 +1855,18 @@ if npu_present()
             @test Array(y) == BFloat16.(a .+ b)
             quiet(() -> @npu grid = (4,) TileKernels.carried_and_kept!(y, w, x, nt.Constant((32, 16, 64))))
             @test Array(y) == BFloat16.(Float32.(W) * Float32.(X))
+        end
+
+        @testset "broadcasts one after the other" begin
+            A, B, R = Float32.(ints(32, 64)), Float32.(ints(32, 64)), Float32.(ints(1, 64))
+            y, a, b, r = NPUArray{Float32}(undef, 32, 64), NPUArray(A), NPUArray(B), NPUArray(R)
+            quiet(() -> @npu grid = (4,) TileKernels.chained!(y, a, b, r, 3.0f0, nt.Constant((32, 16))))
+            T = A .+ B
+            @test isapprox(Array(y), (max.(T, A) .- R .+ 3.0f0) .* T; rtol = 1.0f-6)
+            quiet(() -> @npu grid = (4,) TileKernels.chained_column!(y, a, nt.Constant((32, 16))))
+            @test isapprox(Array(y), (A .+ 1.0f0) .* repeat(A[:, 1:16:end]; inner = (1, 16)); rtol = 1.0f-6)
+            quiet(() -> @npu grid = (4,) TileKernels.doubled_columns!(y, a, nt.Constant((32, 16))))
+            @test isapprox(Array(y), 2 .* A; rtol = 1.0f-6)
         end
 
         @testset "tiles of two element types, and numbers" begin

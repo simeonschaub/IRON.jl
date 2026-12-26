@@ -222,9 +222,27 @@ function and the element type.
 where an old value is still used afterwards. A loaded tile is the memory the
 data arrived in. `acc = muladd(w, x, acc)` and `acc = acc .+ t` compute in the
 memory of `acc`. `nt.extract` gives a part where it is in its tile, and
-`nt.insert` into a tile that is not used afterwards writes into it. The
-report of [`IRON.@device_code_tiles`](@ref) names every copy a core does make,
-and the line that makes it necessary.
+`nt.insert` into a tile that is not used afterwards writes into it, and a
+broadcast that is only inserted is computed in the part it is inserted into.
+The report of [`IRON.@device_code_tiles`](@ref) names every copy a core does
+make, and the line that makes it necessary.
+
+**Broadcasts that follow each other are one loop.** A kernel may name its
+intermediate results:
+
+```julia
+t = x .+ s .* w
+u = t .* x .- w
+```
+
+costs what `u = (x .+ s .* w) .* x .- w` costs. A core computes both lines in
+one loop over the vectors of the tiles, `t` is not stored unless something
+else reads it, and what the lines share, such as the parts that a `Float32`
+factor is split into for a product, is computed once. This holds for
+broadcasts over tiles of one shape with nothing but other broadcasts, new
+tiles and numbers between them. An operand that a broadcast repeats, a column
+or a row, has to be a tile of its own for that: a loaded one or the result of
+a broadcast, not a part of another tile.
 
 ## Making a kernel fast
 
