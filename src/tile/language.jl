@@ -812,9 +812,10 @@ end
 
 # What the function of a broadcast is applied to for an operand: the lanes
 # of a tile, and anything else as it is.
-@inline lanes_of(::Tile{T}) where {T} = Vec{TILE_LANES, T}
-@inline lanes_of(::Splat{U}) where {U} = Vec{TILE_LANES, U}
-@inline lanes_of(x) = typeof(x)
+@inline lanes_of(x) = lanes_of(x, Val(TILE_LANES))
+@inline lanes_of(::Tile{T}, ::Val{L}) where {T, L} = Vec{L, T}
+@inline lanes_of(::Splat{U}, ::Val{L}) where {U, L} = Vec{L, U}
+@inline lanes_of(x, ::Val) = typeof(x)
 
 # The element type of an operand that is a tile, and `Nothing` of any other.
 @inline tile_eltype(::Tile{T}) where {T} = T
@@ -855,11 +856,44 @@ const UNRULED = Union{typeof(<<), typeof(>>), typeof(>>>), typeof(copysign), typ
 # the kernel that names it.
 @generated ruled(bc::Base.Broadcast.Broadcasted{TileStyle}) = ruled_code(bc)
 
+# broadcast_lanes(bc) -> Val
+#
+# The rows of a column that a broadcast computes at a time: as many lanes as
+# fill a vector register with the widest element type of the expression, so
+# 64 of `Int8`, 32 of `Int16` and of `BFloat16`, and 16 of the others. The
+# operands, what every function of the expression gives, and both types of a
+# number that is converted count. It is $TILE_LANES if the rows of the result
+# are no multiple of more, or if a function has a method for `Vec`s of
+# $TILE_LANES lanes only.
+@generated broadcast_lanes(bc::Base.Broadcast.Broadcasted{TileStyle}) = ruled_code(bc; lanes = true)
+
+# The lanes of a broadcast to `M` rows over values and element types `xs`.
+@generated function widest_lanes(::Val{M}, xs::Vararg{Any, A}) where {M, A}
+    bits = 0
+    for X in xs
+        types = X <: Tile ? (eltype(X),) : X <: Splat ? (X.parameters...,) : (X <: Type && X isa DataType && !isempty(X.parameters)) ? (X.parameters[1],) : ()
+        for T in types
+            (T isa DataType && isbitstype(T) && T <: Number) && (bits = max(bits, 8 * sizeof(T)))
+        end
+    end
+    for L in (64, 32)
+        bits > 0 && L * bits <= 512 && M % L == 0 && return :(Val($L))
+    end
+    return :(Val(TILE_LANES))
+end
+
+# Whether `V`, what a function gives for vectors of `L` lanes, is such a
+# vector of `E`, as it is for vectors of $TILE_LANES.
+same_lanes(@nospecialize(V), ::Val{L}, @nospecialize(E)) where {L} = V !== Union{} && V <: Vec{L} && vec_eltype(V) === E
+
 # The code of `ruled` for a broadcast of type `BC`: a line for every function
 # of the expression, the innermost first, so that inference follows no
 # recursion.
-function ruled_code(@nospecialize(BC))
+function ruled_code(@nospecialize(BC); lanes::Bool = false)
     code = Expr(:block)
+    # For the lanes: the types of the tiles, what types the lanes depend on,
+    # and the functions with their operands, the innermost first.
+    tiles, widths, applied = Any[], Any[], Any[]
     names = 0
     name(prefix) = Symbol(prefix, names += 1)
     operands(@nospecialize(X)) = X.parameters[4].parameters
@@ -872,34 +906,54 @@ function ruled_code(@nospecialize(BC))
     # The variables of the broadcast, of the element type and of the lanes of
     # the function at `at`.
     function node(@nospecialize(X), at)
-        values, eltypes, nested = Any[], Any[], Any[]
+        values, eltypes, nested, wide = Any[], Any[], Any[], Any[]
         for (i, Y) in enumerate(operands(X))
             y = :($at.args[$i])
             if Y <: Base.Broadcast.Broadcasted{TileStyle}
-                b, E, V = node(Y, y)
-                push!(values, b); push!(eltypes, E); push!(nested, V)
+                b, E, V, W = node(Y, y)
+                push!(values, b); push!(eltypes, E); push!(nested, V); push!(wide, W)
             else
                 v = name(:x)
+                Y <: Tile && push!(tiles, Y)
                 push!(code.args, :($v = $(Y <: Base.Broadcast.Broadcasted ? scalar(Y, y) : y)))
-                push!(values, v); push!(eltypes, :(tile_eltype($v))); push!(nested, nothing)
+                push!(values, v); push!(eltypes, :(tile_eltype($v))); push!(nested, nothing); push!(wide, nothing)
             end
         end
-        f, args, lanes, V, b, E = name(:f), name(:args), name(:lanes), name(:V), name(:b), name(:E)
+        f, args, operand_lanes, V, b, E, W = name(:f), name(:args), name(:lanes), name(:V), name(:b), name(:E), name(:W)
         lane(i) = nested[i] === nothing ? :(lanes_of($args[$i])) : nested[i]
         append!(
             code.args, (
                 :($f = $at.f),
                 :($args = ruled_args($f, ($(values...),), ($(eltypes...),))),
-                :($lanes = ($(map(lane, eachindex(values))...),)),
-                :($V = Base.promote_op($f, $lanes...)),
-                :($V === Union{} && return no_lanes($f, $lanes...)),
+                :($operand_lanes = ($(map(lane, eachindex(values))...),)),
+                :($V = Base.promote_op($f, $operand_lanes...)),
+                :($V === Union{} && return $(lanes ? :(Val(TILE_LANES)) : :(no_lanes($f, $operand_lanes...)))),
                 :($b = Base.Broadcast.Broadcasted{TileStyle}($f, $args)),
                 :($E = vec_eltype($V)),
             )
         )
-        return b, E, V
+        append!(widths, (:($args[$i]) for i in eachindex(values) if nested[i] === nothing))
+        push!(widths, E)
+        push!(applied, (; f, args, wide, E, W))
+        return b, E, V, W
     end
-    push!(code.args, :(return $(node(BC, :bc)[1])))
+    top = node(BC, :bc)
+    lanes || (push!(code.args, :(return $(top[1]))); return code)
+    # The rows of the result, if the tiles broadcast: `copy` reports those
+    # that do not.
+    M = try
+        first(broadcast_matrix(tiles))
+    catch
+        0
+    end
+    l = name(:l)
+    push!(code.args, :($l = widest_lanes(Val($M), $(widths...))))
+    for a in applied
+        operand(i) = a.wide[i] === nothing ? :(lanes_of($(a.args)[$i], $l)) : a.wide[i]
+        push!(code.args, :($(a.W) = Base.promote_op($(a.f), $(map(operand, eachindex(a.wide))...))))
+        push!(code.args, :(same_lanes($(a.W), $l, $(a.E)) || return Val(TILE_LANES)))
+    end
+    push!(code.args, :(return $l))
     return code
 end
 
@@ -910,7 +964,8 @@ function no_lanes_message(@nospecialize(F), lanes)
     operand(@nospecialize(V)) = V <: Vec ? "a tile of $(eltype(V))" : "a $V"
     operands = Any[L.parameters[1] for L in lanes if !(L.parameters[1] <: Base.RefValue)]
     return "$(function_name(F)) has no method for $(join(map(operand, operands), ", ")): a function of tiles is \
-        applied to `Vec`s of $TILE_LANES of their elements at a time, and has to have a method for them"
+        applied to `Vec`s of $TILE_LANES of their elements at a time, or of more of them that fill a vector \
+        register, and has to have a method for them"
 end
 function_name(@nospecialize(F)) = Base.issingletontype(F) ? "`$(F.instance)`" : "a `$F`"
 function_name(::Type{ConvertTo{T}}) where {T} = "the conversion to `$T`"
@@ -939,17 +994,18 @@ lane_type(::Type{<:Tile{T}}) where {T} = T
 lane_type(::Type{T}) where {T <: Number} = T
 lane_type(@nospecialize(T)) = throw(KernelError("a broadcast over tiles takes tiles and numbers, not a $T"))
 
-# The vector of 16 lanes that argument `x` of a broadcast to `M x N` has for the
-# rows from `i` on of column `j`.
-@inline function lanes_at(x::Tile{T, Tuple{M, N}}, ::Val{M}, i::Int, j::Int) where {T, M, N}
-    return N == 1 ? vload(Vec{TILE_LANES, T}, x, i, 1) : vload(Vec{TILE_LANES, T}, x, i, j)
+# The vector of `L` lanes that argument `x` of a broadcast to `M x N` has for
+# the rows from `i` on of column `j`.
+@inline function lanes_at(x::Tile{T, Tuple{M, N}}, ::Val{M}, ::Val{L}, i::Int, j::Int) where {T, M, N, L}
+    return N == 1 ? vload(Vec{L, T}, x, i, 1) : vload(Vec{L, T}, x, i, j)
 end
-@inline lanes_at(x::Tile{T, Tuple{M}}, ::Val{M}, i::Int, j::Int) where {T, M} = vload(Vec{TILE_LANES, T}, x, i)
-@inline lanes_at(x::Tile{T, Tuple{1, N}}, ::Val{M}, i::Int, j::Int) where {T, M, N} = vbroadcast(Vec{TILE_LANES, T}, x[1, j])
-@inline lanes_at(x::Tile{T, Tuple{1}}, ::Val{M}, i::Int, j::Int) where {T, M} = vbroadcast(Vec{TILE_LANES, T}, x[1])
-@inline lanes_at(x::Number, ::Val, i::Int, j::Int) = x
-@inline lanes_at(s::Splat{U, T}, ::Val, i::Int, j::Int) where {U, T} =
-    convert_elements(U, vbroadcast(Vec{TILE_LANES, T}, s.x))
+@inline lanes_at(x::Tile{T, Tuple{M}}, ::Val{M}, ::Val{L}, i::Int, j::Int) where {T, M, L} = vload(Vec{L, T}, x, i)
+@inline lanes_at(x::Tile{T, Tuple{1, N}}, ::Val{M}, ::Val{L}, i::Int, j::Int) where {T, M, N, L} = vbroadcast(Vec{L, T}, x[1, j])
+@inline lanes_at(x::Tile{T, Tuple{1}}, ::Val{M}, ::Val{L}, i::Int, j::Int) where {T, M, L} = vbroadcast(Vec{L, T}, x[1])
+@inline lanes_at(x::Number, ::Val, ::Val, i::Int, j::Int) = x
+@inline lanes_at(s::Splat{U, T}, ::Val, ::Val{L}, i::Int, j::Int) where {U, T, L} =
+    convert_elements(U, vbroadcast(Vec{L, T}, s.x))
+@inline lanes_at(x, m::Val, i::Int, j::Int) = lanes_at(x, m, Val(TILE_LANES), i, j)
 
 # The shape of the result of a broadcast over these arguments: a vector if every
 # tile among them is one.
@@ -960,9 +1016,9 @@ end
 end
 
 # The element type of the vectors that the function of a broadcast returns.
-lanes_eltype(::Type{Vec{TILE_LANES, T}}) where {T} = T
-lanes_eltype(@nospecialize(V)) = throw(
-    KernelError("the function of a broadcast over tiles has to return a `Vec` of $TILE_LANES lanes for vectors of the elements; it returns a $V")
+lanes_eltype(::Type{Vec{L, T}}, ::Val{L}) where {L, T} = T
+lanes_eltype(@nospecialize(V), ::Val{L}) where {L} = throw(
+    KernelError("the function of a broadcast over tiles has to return a `Vec` of $L lanes for vectors of the elements; it returns a $V")
 )
 
 @inline flat(bc::Base.Broadcast.Broadcasted{TileStyle}) = Base.Broadcast.flatten(ruled(bc))
@@ -970,8 +1026,9 @@ lanes_eltype(@nospecialize(V)) = throw(
 @inline function Base.copy(bc::Base.Broadcast.Broadcasted{TileStyle})
     f = flat(bc)
     shape = broadcast_shape(f.args...)
-    V = Base.promote_op(apply_lanes, typeof(f.f), Val{shape[1]}, Int, Int, map(typeof, f.args)...)
-    return broadcast_result(copyto!(new_tile(Tile{lanes_eltype(V), Tuple{shape...}}), bc), f.args...)
+    l = broadcast_lanes(bc)
+    V = Base.promote_op(apply_lanes, typeof(f.f), Val{shape[1]}, typeof(l), Int, Int, map(typeof, f.args)...)
+    return broadcast_result(copyto!(new_tile(Tile{lanes_eltype(V, l), Tuple{shape...}}), bc), f.args...)
 end
 
 # The result of a broadcast over `args` that was computed in the new tile
@@ -984,8 +1041,8 @@ end
 # dest .= f.(tiles...)
 #
 # A dotted expression over tiles and numbers, computed into the tile `dest`, 16
-# rows of a column at a time: the functions are applied to [`Vec`](@ref)s, as
-# under [`@fuse`](@ref). Without `dest`, the result is a new tile of the core's.
+# rows of a column at a time, or the 32 or 64 that `broadcast_lanes` gives: the
+# functions are applied to [`Vec`](@ref)s, as under [`@fuse`](@ref). Without `dest`, the result is a new tile of the core's.
 # `dest` may be an argument of the expression that has its shape. `dest .= ...`
 # is discouraged in a kernel, as all that changes a tile in place is.
 @inline function Base.copyto!(dest::Tile{T}, bc::Base.Broadcast.Broadcasted{TileStyle}) where {T}
@@ -997,8 +1054,9 @@ end
         KernelError("a broadcast over tiles computes $TILE_LANES rows at a time: the result has $M rows")
     )
     out = tile_view(Tile{T, Tuple{M, N}}, dest, 0)
-    for j in 1:N, i in 1:TILE_LANES:M
-        vstore!(apply_lanes(f.f, Val(M), i, j, f.args...), out, i, j)
+    l = broadcast_lanes(bc)
+    for j in 1:N, i in 1:lane_count(l):M
+        vstore!(apply_lanes(f.f, Val(M), l, i, j, f.args...), out, i, j)
     end
     return dest
 end
@@ -1006,8 +1064,9 @@ end
 @inline Base.Broadcast.materialize!(dest::Tile, bc::Base.Broadcast.Broadcasted{<:Any}) =
     throw(KernelError("a broadcast into a tile has a tile among its arguments"))
 
-@inline apply_lanes(f::F, m::Val, i::Int, j::Int, args::Vararg{Any, A}) where {F, A} =
-    f(map(x -> lanes_at(x, m, i, j), args)...)
+@inline apply_lanes(f::F, m::Val, l::Val, i::Int, j::Int, args::Vararg{Any, A}) where {F, A} =
+    f(map(x -> lanes_at(x, m, l, i, j), args)...)
+lane_count(::Val{L}) where {L} = L
 
 # --- reductions ---------------------------------------------------------------------------
 
