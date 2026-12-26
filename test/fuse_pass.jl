@@ -1017,7 +1017,7 @@ pass_same(a, b) = length(a) == length(b) && all(splat(===), zip(a, b))
     @test_throws r"the fused function `pass_inner!` was called by `pass_all_untyped!`, a function under `@fuse` whose code does not give" pass_lists(() -> pass_all_untyped!(Any[layers, x]))
     # With an array of the NPU among its arguments, that is an error when
     # the function is compiled, which names the lines.
-    @test_throws r"the body of the `for` loop, or the function without a name, at .*fuse_pass.jl:\d+ is called with .* \(Tuple{Any}, Any\).*Loop over a tuple"s pass_lists(() -> pass_untyped!(layers, x))
+    @test_throws r"the call of `[^`]*` at .*fuse_pass.jl:\d+ has arguments of the types \(Any.*which do not give.*Take `@fuse` off this function"s pass_lists(() -> pass_untyped!(layers, x))
     host = Any[(zeros(Float32, 16, 32), rand(Float32, 16, 16)), (zeros(Float32, 16, 32), rand(Float32, 16, 16))]
     hx = rand(Float32, 16, 32)
     result, lists = pass_lists(() -> pass_all_untyped!(Any[host, hx]))
@@ -1303,11 +1303,11 @@ end
     rounded(a) = Float32.(BFloat16.(a))
     @test isempty(lists) && result == rounded(pass_relu.(host[2].W * rounded(pass_relu.(host[1].W * hx .+ host[1].b)) .+ host[2].b))
 
-    # A loop over anything else, and one that is left early, is an error
-    # that says which loops are stages.
+    # A loop over anything else is an error that says which loops are stages.
     @test_throws r"the stage at .*fuse_pass.jl:\d+.* is in a loop.*make the layers a tuple"s pass_lists(() -> pass_vector_loop!(collect(hs), collect(same), x))
     @test_throws r"the stage at .*fuse_pass.jl:\d+.* is in a loop" pass_lists(() -> pass_range_loop!(hs[1], same[1], x, 2))
-    @test_throws r"the stage at .*fuse_pass.jl:\d+.* is in a loop" pass_lists(() -> pass_broken_loop!(hs, same, x))
+    # A loop over a tuple that a value of the call ends early has its stages in branches.
+    @test_throws r"the stage at .*fuse_pass.jl:\d+.* is in a branch on a value" pass_lists(() -> pass_broken_loop!(hs, same, x))
     # So is a stage in a branch on a value of the call.
     y, W = hs[1], same[1].W
     @test_throws r"the stage at .*fuse_pass.jl:\d+ is in a branch on a value that is known only when the function runs" pass_lists(() -> pass_branch!(y, W, x, true))
@@ -1320,83 +1320,330 @@ end
     end
 end
 
-@testset "`for` loops as calls for each element" begin
-    unrolled(ex, names...) = Core.eval(@__MODULE__, Expr(:->, Expr(:tuple, names...), IRON.unrolled_loops(ex, collect(Symbol, names))))
-    # What a loop assigns is assigned after it, and what is its own is not.
-    f = unrolled(
-        :(
+# `body`, a function of `names`, as it is written and with its loops peeled:
+# what both return or throw for `args`, and whether the peeled code is longer.
+function pass_peeled(body, names, args...)
+    plain = Core.eval(@__MODULE__, Expr(:->, Expr(:tuple, names...), body))
+    types = Tuple{map(Core.Typeof, args)...}
+    outcome(f) =
+    try
+        Base.invokelatest(f, map(deepcopy, args)...)
+    catch e
+        typeof(e)
+    end
+    code = Base.invokelatest(IRON.peeled_code, plain, types)
+    grown = length(code.code) > length(only(Base.invokelatest(code_lowered, plain, types)).code)
+    return outcome(plain), outcome(Base.invokelatest(IRON.peeled_function, plain, types)), grown, code
+end
+
+@testset "loops over tuples are peeled in the lowered code" begin
+    # A copy of the body for each element, in front of the loop.
+    a, b, _, code = pass_peeled(
+        quote
             for v in vs
                 s += v; t = 2v
-            end; s
-        ), :vs, :s
+            end
+            s
+        end, (:vs, :s), (1, 2.0, 3), 0
     )
-    @test Base.invokelatest(f, (1, 2.0, 3), 0) === 6.0 && Base.invokelatest(f, [1, 2, 3], 0) === 6
-    f = unrolled(
-        :(
-            n = 0; for (i, (a, b)) in enumerate(zip(as, bs))
-                n += i * (a + b)
-            end; n
-        ), :as, :bs
+    @test a === b === 6.0
+    @test count(stmt -> Meta.isexpr(stmt, :(=)) && Meta.isexpr(stmt.args[2], :call) && IRON.is_iterate(stmt.args[2].args[1]), code.code) == 5
+    # The lines of the copies are those of the body.
+    lines = [IRON.code_lines(code)[3i - 2] for i in eachindex(code.code) if Meta.isexpr(code.code[i], :(=)) && Meta.isexpr(code.code[i].args[2], :call, 3) && code.code[i].args[2].args[1] isa Core.SSAValue]
+    @test length(lines) == 8 && allequal(lines) && lines[1] > 0
+    # A loop over anything else is left as it is.
+    a, b, _, code = pass_peeled(
+        quote
+            for v in vs
+                s += v
+            end
+            s
+        end, (:vs, :s), [1, 2, 3], 0
     )
-    @test Base.invokelatest(f, (1, 2), (3.0, 4)) === 16.0
-    # `zip` ends with the shortest, and a long tuple is no other case.
-    @test Base.invokelatest(f, (1, 2, 5), (3.0, 4)) === 16.0 && Base.invokelatest(f, (), (3.0, 4)) === 0
-    @test Base.invokelatest(f, ntuple(identity, 40), ntuple(identity, 40)) === sum(2i^2 for i in 1:40)
-    # A variable that is only read, and assigned again after the loop.
-    f = unrolled(
-        :(
-            k = 2; for v in vs
-                s += k * v
-            end; k = 5; s + k
-        ), :vs, :s
-    )
-    @test Base.invokelatest(f, (1, 2), 0) === 11
-    # Loops that stay as they are written: left early, over two variables,
-    # and with a variable that has no value before.
-    for ex in (
-            :(
-                for v in vs
-                    v > 1 && break; s += v
+    @test a === b === 6 && length(IRON.tuple_loops(code.code)) == 1 && length(code.code) < 30
+    cases = Any[
+        # `zip`, `enumerate`, a `NamedTuple`, `pairs` and `Iterators.reverse`.
+        (
+            quote
+                n = 0
+                for (i, (a, b)) in enumerate(zip(as, bs))
+                    n += i * (a + b)
                 end
-            ), :(
-                for v in vs, w in vs
+                n
+            end, (:as, :bs), ((1, 2, 5), (3.0, 4)),
+        ),
+        (
+            quote
+                n = 0
+                for (i, (a, b)) in enumerate(zip(as, bs))
+                    n += i * (a + b)
+                end
+                n
+            end, (:as, :bs), ((), (3.0, 4)),
+        ),
+        (
+            quote
+                for (i, (a, (j, b)), c) in zip(ls, enumerate(enumerate(ms)), ks)
+                    s += i * a * j * b * c
+                end
+                s
+            end, (:ls, :ms, :ks, :s), ((1, 2, 3), (4.0, 5), (6, 7, 8, 9), 0),
+        ),
+        (
+            quote
+                for v in nt
                     s += v
                 end
-            ), :(
+                for (k, v) in pairs(nt)
+                    s += v * length(string(k))
+                end
+                for v in Iterators.reverse(nt)
+                    s = 2s + v
+                end
+                s
+            end, (:nt, :s), ((a = 1, bb = 2.0, c = 3), 0),
+        ),
+        # Loops that are left early, and loops in loops.
+        (
+            quote
                 for v in vs
-                    z = v
-                end; z = 1
-            ),
-        )
-        @test IRON.unrolled_loops(ex, [:vs, :s]) == ex
+                    v > 1 && break
+                    s += v
+                end
+                s
+            end, (:vs, :s), ((1, 2, 3), 0),
+        ),
+        (
+            quote
+                for v in vs
+                    v == 2 && continue
+                    s += v
+                end
+                s
+            end, (:vs, :s), ((1, 2, 3.0), 0),
+        ),
+        (
+            quote
+                for v in vs
+                    v > 1 && return (s, v)
+                    s += v
+                end
+                s
+            end, (:vs, :s), ((1, 2, 3), 0),
+        ),
+        (
+            quote
+                for v in vs
+                    for w in v
+                        w > 2 && break
+                        s += w
+                    end
+                end
+                s
+            end, (:vs, :s), (((1, 2), (3.0, 1), (2,)), 0),
+        ),
+        (
+            quote
+                for a in ls, b in ls
+                    s += a * b
+                end
+                s
+            end, (:ls, :s), ((1, 2, 3.0), 0),
+        ),
+        (
+            quote
+                @inbounds for l in ls
+                    s += l
+                end
+                s
+            end, (:ls, :s), ((1, 2.0), 0),
+        ),
+        (
+            quote
+                if c
+                    for v in vs
+                        s += v
+                    end
+                end
+                s
+            end, (:vs, :s, :c), ((1, 2.0), 0, true),
+        ),
+        # What a body assigns in ways that its syntax does not show.
+        (
+            quote
+                for l in ls
+                    y = x + l
+                    @inbounds x = y
+                end
+                x
+            end, (:ls, :x), ((1, 2.0), 0),
+        ),
+        (
+            quote
+                for l in ls
+                    (; h) = (h = h + l,)
+                end
+                h
+            end, (:ls, :h), ((1, 2.0), 0),
+        ),
+        (
+            quote
+                for l in ls
+                    s = s + 0
+                    foreach(l) do v
+                        s += v
+                    end
+                end
+                s
+            end, (:ls, :s), (((1, 2), (3.0,)), 0),
+        ),
+        (
+            quote
+                for l in ls
+                    n > 100 && nothing
+                    bump() = (n += 1)
+                    bump()
+                end
+                n
+            end, (:ls, :n), ((1, 2.0), 0),
+        ),
+        (
+            quote
+                for l in (n = 5; ls)
+                    s += l + n
+                end
+                (s, n)
+            end, (:ls, :s, :n), ((1, 2), 0, 0),
+        ),
+        # Variables without a value, and variables of the loop alone.
+        (
+            quote
+                local h
+                for l in ls
+                    h = l
+                end
+                h
+            end, (:ls,), ((1, 2.0),),
+        ),
+        (
+            quote
+                local h
+                for l in ls
+                    h = l
+                end
+                h
+            end, (:ls,), ((),),
+        ),
+        (
+            quote
+                if c
+                    h = 0
+                end
+                for l in ls
+                    h = l
+                end
+                h
+            end, (:ls, :c), ((1, 2.0), false),
+        ),
+        (
+            quote
+                for l in ls
+                    local x = l
+                    s += x
+                end
+                (s, x)
+            end, (:ls, :s, :x), ((1, 2.0), 0, 7),
+        ),
+        (
+            quote
+                for x in ls
+                    s += x
+                end
+                (s, x)
+            end, (:ls, :s, :x), ((1, 2), 0, 7),
+        ),
+        (
+            quote
+                n::Int = 0
+                for l in ls
+                    n = n + l
+                    push!(L, n)
+                end
+                (n, L)
+            end, (:ls, :L), ((1, 2.0), Any[]),
+        ),
+        (
+            quote
+                for l::Int in ls
+                    s += l
+                end
+                s
+            end, (:ls, :s), ((1, 2.5), 0),
+        ),
+        (
+            quote
+                v = for l in ls
+                    s += l
+                end
+                (v, s)
+            end, (:ls, :s), ((1, 2), 0),
+        ),
+        # Closures that are made in a loop.
+        (
+            quote
+                fs = ()
+                for l in ls
+                    s += l
+                    fs = (fs..., () -> s)
+                end
+                map(f -> f(), fs)
+            end, (:ls, :s), ((1, 2, 3), 0),
+        ),
+        (
+            quote
+                fs = ()
+                for l in ls
+                    t = s + l
+                    fs = (fs..., () -> s + t)
+                end
+                s = 100
+                map(f -> f(), fs)
+            end, (:ls, :s), ((1, 2, 3), 0),
+        ),
+        # A `try` around a loop and in one.
+        (
+            quote
+                try
+                    for l in ls
+                        s += l
+                        s > 2 && error("stop")
+                    end
+                catch
+                end
+                s
+            end, (:ls, :s), ((1, 2, 3), 0),
+        ),
+        (
+            quote
+                for l in ls
+                    try
+                        s += l
+                        l == 2 && error("stop")
+                        s += 10
+                    catch
+                        s += 100
+                    finally
+                        s += 1000
+                    end
+                end
+                s
+            end, (:ls, :s), ((1, 2, 3.0), 0),
+        ),
+    ]
+    for (body, names, args) in cases
+        a, b, grown, _ = pass_peeled(body, names, args...)
+        @test isequal(a, b) && typeof(a) === typeof(b)
+        # A loop over elements whose number the type gives was peeled.
+        @test grown == !isempty(args[1])
     end
-    f = unrolled(
-        :(
-            for v in vs
-                v > 1 && break; s += v
-            end; s
-        ), :vs, :s
-    )
-    @test Base.invokelatest(f, (1, 2, 3), 0) === 1
-    # A loop in a loop, and one in a branch.
-    f = unrolled(
-        :(
-            for v in vs
-                for w in v
-                    s += w
-                end
-            end; s
-        ), :vs, :s
-    )
-    @test Base.invokelatest(f, ((1, 2), (3.0,)), 0) === 6.0
-    f = unrolled(
-        :(
-            if c
-                for v in vs
-                    s += v
-                end
-            end; s
-        ), :vs, :s, :c
-    )
-    @test Base.invokelatest(f, (1, 2), 0, true) === 3 && Base.invokelatest(f, (1, 2), 0, false) === 0
 end
