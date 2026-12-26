@@ -557,6 +557,15 @@ end
 @inline loaded_columns(x, tn::Int, Kp::Int) = eltype(x) === Int8 ? tn : loaded_columns(tn, Kp)
 @inline loaded_columns(tn::Int, Kp::Int) = Kp * tn <= GROUP_COLUMN_ELEMENTS ? tn : Kp * tn <= 2 * GROUP_COLUMN_ELEMENTS ? tn ÷ 2 : tn ÷ 4
 
+# Whether tiles of `x` of `TB` make up the group of `form` whole: the columns of the
+# result that are left over otherwise would not be stored.
+whole_groups(form, ::Type{TB}) where {TB} = whole_groups(form.kind, form.tn, form.Kp, TB)
+function whole_groups(kind::Symbol, tn::Int, Kp::Int, ::Type{TB}) where {TB}
+    (kind === :groups && TB !== Int8) || return true
+    n = loaded_columns(tn, Kp)
+    return n > 0 && tn % n == 0
+end
+
 # The tile of the result of `fused_bands_groups!` at column `c` of the tiles
 # `ys`, from the tiles `xs` of `x`, which are those of its columns. Where a tile
 # of `x` has fewer columns than the group, the tiles of it are `next` apart, and
@@ -1133,6 +1142,7 @@ function typed_forms(::Type{TA}, ::Type{TB}, M::Int, K::Int, N::Int, f, limit::I
     most_x, most_sums = TB === Int8 ? (8 * BAND_COLUMN_ELEMENTS, 8 * BAND_COLUMN_ELEMENTS) :
         (max(BAND_COLUMN_ELEMENTS, BAND_ROWS * column_unit(TB)), 4 * BAND_COLUMN_ELEMENTS)
     function add!(tm, tn, Kp, kind)
+        whole_groups(kind, tn, Kp, TB) || return nothing
         whole_runs(TB, Kp * tn) && Kp * tn * sizeof(TB === Int8 ? Int8 : BFloat16) <= limit && push!(forms, DenseForm(tm, tn, Kp, kind))
         return nothing
     end
@@ -1725,6 +1735,10 @@ function fused_stages(ir::RegionIR.IR, stage::RegionIR.Op, limit::Int = typemax(
     if TILE_DRAFT[] !== nothing && sizeof(info.out) > sizeof(BFloat16) && !has_reductions(f)
         filter!(form -> form.tm * sizeof(info.out) <= 64 * sizeof(BFloat16), forms)
     end
+    forced = findfirst(form -> !whole_groups(form, TB), forms)
+    forced === nothing || throw(
+        KernelError("the groups of `$(forms[forced])` have $(forms[forced].tn) columns, which are not whole tiles of the columns that a core loads at a time")
+    )
     choices = [(pass, form) for pass in passes for form in forms]
     # With a pass, the product and the pass store tiles of `Float32` on one
     # stream, in objects of the larger of the two: the smaller tiles are

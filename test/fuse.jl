@@ -523,6 +523,20 @@ end
         end
         return step % 8 == 0 && 2 * step >= Kp && all(==(1), counted)
     end
+    # The tiles of `x` that a core loads of a group make it up whole, or columns of the
+    # result would not be stored.
+    whole(form) = form.kind !== :groups || form.tn % IRON.loaded_columns(form.tn, form.Kp) == 0
+    for W in (Microfloats.Float8_E4M3FN, IRON.MX{Microfloats.Float8_E4M3FN}), K in (256, 512, 1024), N in (100, 200, 202, 300, 400, 808, 1000)
+        @test all(whole, IRON.typed_forms(W, BFloat16, 512, K, N, nothing, typemax(Int)))
+        @test all(whole(form) for Kp in (32, 64, 128), tn in 1:128 for form in IRON.typed_forms(W, BFloat16, 512, K, N, nothing, typemax(Int), (Kp, tn, 64, 64, false)))
+    end
+    let W = host(Microfloats.Float8_E4M3FN, 128, 512), x = host(BFloat16, 512, 400)
+        fused, _, arguments = IRON.fuse(Broadcast.instantiate(lazy(identity, IRON.MatMul(W, x))))
+        statement = IRON.Statement(fused, host(Float32, 128, 400), IRON.MatMul(W, x), arguments)
+        forced(tn) = Base.ScopedValues.with(() -> only(launches([statement])).tiles, IRON.DENSE_FORM => IRON.DenseForm(64, tn, 128, :groups))
+        @test forced(48) !== nothing
+        @test_throws "not whole tiles" forced(50)
+    end
     @test IRON.block_step(512, 112) == 80 && IRON.block_step(512, 128) == 128 && IRON.block_step(700, 112) == 112
     for (M, K, N) in ((256, 512, 256), (200, 272, 272), (260, 184, 300))
         W8, h8 = host(Int8, M, K), host(Int8, K, N)
