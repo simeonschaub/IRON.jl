@@ -69,7 +69,7 @@ lazy_function(@nospecialize(F)) = F <: Keyworded ? lazy_function(F.parameters[1]
 function fuses_lazily(@nospecialize(F))
     f = lazy_function(F)
     follows!(fuses, Tuple{Core.Typeof(f)})
-    return fuses(f)
+    return extended(fuses, f)::Bool
 end
 
 # The calls whose methods the pass that runs went by, as function and types
@@ -456,7 +456,7 @@ function tree_operation(tree, leaf_type)
         push!(types, c[1] === :leaf ? leaf_type(c[2]) : Core.Typeof(c[2]))
     end
     follows!(lazy_call, Tuple{Core.Typeof(f), types...})
-    T = Base.promote_op(lazy_call, Core.Typeof(f), types...)
+    T = extended(Base.promote_op, lazy_call, Core.Typeof(f), types...)
     return (isconcretetype(T) && T <: Operation) ? T : nothing
 end
 
@@ -475,7 +475,7 @@ function add_operations(tree, leaf_type)
             B = tree_operation(children[j], leaf_type)
             A = tree_operation(children[i], leaf_type)
             B === nothing || follows!(adds, Tuple{Type{A}, Type{B}})
-            if B !== nothing && !isequal(children[i], children[j]) && adds(A, B)
+            if B !== nothing && !isequal(children[i], children[j]) && extended(adds, A, B)::Bool
                 children[i] = (:lz, typeof(+), Any[children[i], children[j]])
                 deleteat!(children, j)
                 added = true
@@ -1275,7 +1275,7 @@ function whole_functions!(problems::Vector{String}, tree, @nospecialize(O), line
             return problems
         end
         O === nothing || follows!(computes, Tuple{Type{O}, Core.Typeof(f)})
-        if O !== nothing && !computes(O, f)
+        if O !== nothing && !(extended(computes, O, f)::Bool)
             push!(
                 problems, "`$(nameof(f))` at $line is applied to an expression over a `$(nameof(O))`, whose cores do not \
                 compute it: it is no function of single elements, and only the cores of an operation can compute it \
@@ -1555,7 +1555,8 @@ function compile_fused(@nospecialize(f), @nospecialize(signature), world::UInt, 
     slots, stages = lower_stages!(ir, recorder)
     lowered = sprint(show, MIME"text/plain"(), ir)
     RegionIR.expand_loops!(ir)
-    call = program_closure(CC.IRCode(ir))
+    # In the latest world, which is the one the closure runs in: it calls the functions of the host.
+    call = extended(program_closure, CC.IRCode(ir))
     return FusedCode(call, false, FusedProgram(), slots, world, followed_code(followed, entry, world)..., stages, before, marked, after, lowered)
 end
 
@@ -1667,7 +1668,7 @@ const COMPILED_FUSED = Ref(0)
         code = slot[]
         world = Base.get_world_counter()
         if code === nothing || !still_right(code::FusedCode, world)
-            code = slot[] = Base.invokelatest(compile_fused, f, types_of(args))
+            code = slot[] = invoke_compiler(compile_fused, f, types_of(args))::FusedCode
             COMPILED_FUSED[] += 1
         end
         code::FusedCode

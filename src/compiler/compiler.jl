@@ -8,8 +8,10 @@ function mlir_type(ctx::IR.Context, T)
     T <: Tile && return memref_type(ctx, T)
     T <: Vec && return vector_type(ctx, T)
     T <: Mat && return vector_type(ctx, T)
-    return mlir_eltype(ctx, T)
+    return element_type(ctx, T)
 end
+# `mlir_eltype`, which packages add methods to for their element types.
+element_type(ctx::IR.Context, @nospecialize(T)) = extended(mlir_eltype, ctx, T)::IR.Type
 
 """
     vector_type(ctx, ::Type{Vec{N,T}}) -> IR.Type
@@ -26,7 +28,7 @@ by lane; a rank-1 vector is one register.
 """
 function vector_type(ctx::IR.Context, ::Type{Vec{N, T}}) where {N, T}
     return IR.Type(
-        API.mlirVectorTypeGet(1, Int64[N], mlir_eltype(ctx, T))
+        API.mlirVectorTypeGet(1, Int64[N], element_type(ctx, T))
     )
 end
 
@@ -43,7 +45,7 @@ matrix.
 """
 function matrix_type(ctx::IR.Context, ::Type{Mat{R, C, T}}) where {R, C, T}
     return IR.Type(
-        API.mlirVectorTypeGet(2, Int64[C, R], mlir_eltype(ctx, T))
+        API.mlirVectorTypeGet(2, Int64[C, R], element_type(ctx, T))
     )
 end
 
@@ -200,7 +202,7 @@ read_operand!(kc, block, o) = lookup!(kc, block, julia_operand(kc.ir, o))
 Base.@nospecializeinfer function float_or_int_attr(ctx::IR.Context, @nospecialize(v))
     type = mlir_type(ctx, typeof(v))
     v isa AbstractFloat || return IR.Attribute(v, type)
-    return IR.Attribute(API.mlirFloatAttrDoubleGet(ctx, type, Float64(v)))
+    return IR.Attribute(API.mlirFloatAttrDoubleGet(ctx, type, extended(Float64, v)::Float64))
 end
 
 # Tiles are indexed from 1 like any Julia array, memrefs from 0, so every subscript
@@ -414,7 +416,7 @@ function emit_call!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
         return nothing
     end
 
-    if isintrinsic(fn)
+    if extended(isintrinsic, fn)::Bool
         value = emit_intrinsic!(kc, block, T, fn, ops)
         value === nothing || (kc.values[ssa] = value)
         return nothing

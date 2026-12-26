@@ -56,6 +56,8 @@ MXArray
 precompile_classes
 SHAPE_GENERIC
 empty_plans!
+unfreeze_compiler!
+freeze_compiler!
 run_counts
 reset_run_counts!
 SharedDesign

@@ -102,6 +102,7 @@ using xrt_jll: xrt_jll
 
 const CC = Core.Compiler
 
+include("compiler/world.jl")
 include("device/npu2.jl")
 include("device/intrinsics.jl")
 include("device/tile.jl")
@@ -181,6 +182,9 @@ function __init__()
     register_nputile_dialect!()
     forget_compiled!()
     atexit(finish_at_exit)
+    # Last, and not while a package is precompiled: the world age is the one
+    # of the process that precompiles, and means nothing in another session.
+    ccall(:jl_generating_output, Cint, ()) == 0 && freeze!(COMPILER_WORLD)
     return nothing
 end
 
@@ -214,6 +218,7 @@ public KernelError, FifoHandle, vreduce_add, vfma, reduce_lanes, on_host, run_co
 public inverse_sqrt, logistic, erf, erfc
 public MicrofloatFormat, microfloat_format, mlir_eltype
 public precompile_classes, SHAPE_GENERIC, empty_plans!
+public unfreeze_compiler!, freeze_compiler!
 export @npu, @tile
 public NPUTile, @device_code_tiles, @device_code_structured, @device_code_design, @device_code_sequence, @device_code_npu, program_memory
 

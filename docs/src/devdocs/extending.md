@@ -323,6 +323,57 @@ package-manager artifact (a development override) has no content hash, and
 designs built with it are not stored. `IRON.empty_plans!()` does not touch the
 disk: it closes the designs on the device and drops the session's plans.
 
+## The world age of the compilers
+
+A method that is defined in a session ends the compiled code of every function
+whose inferred code could have called it. A package that defines
+`Base.show(io::IO, ::Type{T})` for a type of its own does that to all code
+that prints a type or a value of unknown type, and a package with an
+interpreter of its own to Julia's inference as it is compiled for
+[`IRONInterpreter`](@ref). Such code is compiled again at its next call, and a
+first kernel or fused function then takes several times as long. Two things
+keep that from the compilers of this package.
+
+**Messages are printed in the latest world.** A type, a function or a value
+of unknown type in an error message goes through `latest_string`, a call that
+inference does not follow, so that the code around it depends on no `show`
+method. Use it in new messages of the compilers; a name (`nameof(f)`) or a
+number needs none. Vectors that are joined with `vcat` or filled in a
+comprehension have their element type written out for the same reason. This
+helps whatever the order in which packages are loaded. `test/latency.jl`
+defines such a method in a new session, before and after IRON is loaded, and
+checks that the compiled code of the compilers is still valid.
+
+**The compilers run in the world age IRON was loaded in.** The pass over a
+fused function (`compile_fused`), the analysis of a tile kernel
+(`tile_kernel`), the structured code of a call (`structured_call`) and
+[`generate_mlir`](@ref) are entered with `invoke_compiler`, which calls them
+in the world age that `IRON.__init__` recorded: there the code that was
+precompiled for them stays valid, whatever is loaded or defined afterwards.
+The code that they compile is looked up in the latest world age, as before:
+the interpreters are made with it, so a kernel, a fused function, an
+operation or an overlay in [`IRONMethodTable`](@ref) or `FusedMethodTable`
+that is defined later, or defined again, is found.
+
+What runs in the frozen world sees no method that was defined after it. So
+inside the compilers, a function that packages and users add methods to is
+called with `extended`, in the latest world age: [`fuses`](@ref),
+[`IRON.adds`](@ref), [`IRON.computes`](@ref), `lazy_call`, `isintrinsic`,
+[`mlir_eltype`](@ref) and [`microfloat_format`](@ref) are, and so is a
+function of Base that is called with a value of a user's type (`Float64(x)`
+of a constant). A new function of that kind needs the same: called directly,
+it would give its default for the types of a package that was loaded after
+IRON, without an error. The planner, recording and the launches run in the
+world age of their caller and need none of this.
+
+An opaque closure runs in the world age it was made in, so the one of a fused
+function is made with `extended` too.
+
+With Revise, call [`IRON.unfreeze_compiler!()`](@ref unfreeze_compiler!) once:
+the compilers then run in the world age of their caller and changes to them
+apply. [`IRON.freeze_compiler!()`](@ref freeze_compiler!) freezes them again,
+as they are at that point.
+
 ## Debugging
 
 Each step can be run by hand on arrays without device buffers, as the

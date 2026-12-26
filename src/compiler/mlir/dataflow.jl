@@ -786,7 +786,9 @@ The upstream ops print with their custom assembly, while the `aie` ops print in
 generic form because this context does not have the dialect registered. `aie-opt`,
 which does, accepts either.
 """
-function generate_mlir(p::Program; canonicalize::Bool = true, ctx::IR.Context = context())
+generate_mlir(p::Program; canonicalize::Bool = true, ctx::IR.Context = context()) =
+    invoke_compiler(module_text, p, canonicalize, ctx)::String
+function module_text(p::Program, canonicalize::Bool, ctx::IR.Context)
     check_supported(p)
     rt = p.runtime
     device_body = IR.Block(IR.Type[], IR.Location[])

@@ -565,7 +565,9 @@ moved before it where a core needs no more memory for it (see `move_loads!`),
 which takes the arrays of the kernel to be different ones: `apart` lists the
 pairs of arguments that a call must not give one buffer for.
 """
-function tile_kernel(@nospecialize(f), @nospecialize(argtypes); splice = nothing, distinct::Bool = true)
+tile_kernel(@nospecialize(f), @nospecialize(argtypes); splice = nothing, distinct::Bool = true) =
+    invoke_compiler(analyzed_kernel, f, argtypes, splice, distinct)::TileKernel
+function analyzed_kernel(@nospecialize(f), @nospecialize(argtypes), splice, distinct::Bool)
     ir = tile_kernel_ir(f, argtypes; splice, distinct)
     reader, order = read_kernel(ir)
     moved, stays = Dict{RegionIR.Op, Vector{Int}}(), Dict{RegionIR.Op, String}()

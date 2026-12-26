@@ -14,7 +14,7 @@ How the Julia function of a core becomes the body of an `aie.core`
 Modules = [IRON]
 Public = false
 Filter = Main.internal
-Pages = Main.sources("compiler/compiler.jl", "compiler/interpreter.jl", "compiler/intrinsics.jl", "device/intrinsics.jl")
+Pages = Main.sources("compiler/compiler.jl", "compiler/interpreter.jl", "compiler/intrinsics.jl", "compiler/world.jl", "device/intrinsics.jl")
 ```
 
 ## Tiles, FIFO handles and vectors

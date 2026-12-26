@@ -22,7 +22,7 @@ end
 # reaches a conversion op.
 function reject_microfloat(types...)
     for T in types
-        format = microfloat_format(T)
+        format = extended(microfloat_format, T)::Union{Nothing, MicrofloatFormat}
         format === nothing && continue
         check_bf16_subset(format)
         error(

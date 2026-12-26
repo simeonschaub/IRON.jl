@@ -61,8 +61,8 @@ Julia does not inline have to be what a kernel can be made of.
 function apply!(b::RegionIR.Builder, @nospecialize(f), args...)
     ir = b.ir
     types = Any[code_type(ir, x) for x in args]
-    isintrinsic(f) && return call!(b, f, Base.promote_op(f, types...), args...)
-    length(args) <= 12 || throw(KernelError("a call of `$f` in a fused function takes $(length(args)) arguments; at most 12 are inlined"))
+    extended(isintrinsic, f)::Bool && return call!(b, f, extended(Base.promote_op, f, types...), args...)
+    length(args) <= 12 || throw(KernelError("a call of `$(latest_string(f))` in a fused function takes $(length(args)) arguments; at most 12 are inlined"))
     code, T = structured_call(Tuple{Core.Typeof(f), types...})
     (isconcretetype(T) && T !== Union{}) || throw(
         KernelError("`$(latest_string(f))` of ($(join(map(latest_string, types), ", "))) in a fused function returns a $(latest_string(T))")
@@ -86,14 +86,17 @@ function structured_call(@nospecialize(signature))
             empty!(STRUCTURED)
             STRUCTURED_WORLD[] = world
         end
-        get!(STRUCTURED, signature) do
-            code, T = only(RegionIR.code_structured(inlined_call, signature; profile = :single_exit, interp = IRONInterpreter()))
-            RegionIR.exclusive_loops!(code)
-            RegionIR.dce!(code)
-            check_region_owners(code)
-            (code, T)
-        end
+        get!(() -> invoke_compiler(structure_call, signature)::Tuple{RegionIR.IR, Any}, STRUCTURED, signature)::Tuple{RegionIR.IR, Any}
     end
+end
+
+# The entry of the compiler for it (see `invoke_compiler`).
+function structure_call(@nospecialize(signature))
+    code, T = only(RegionIR.code_structured(inlined_call, signature; profile = :single_exit, interp = IRONInterpreter()))
+    RegionIR.exclusive_loops!(code)
+    RegionIR.dce!(code)
+    check_region_owners(code)
+    return (code, T)
 end
 
 """

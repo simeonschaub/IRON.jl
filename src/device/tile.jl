@@ -110,7 +110,7 @@ function memref_type(ctx::IR.Context, @nospecialize(tile::Type{<:Tile}))
     # every size of tile.
     T, Dims = tile.parameters[1]::Type, tile.parameters[2]::Type
     dims = reverse(Int[Dims.parameters...])
-    element = mlir_eltype(ctx, T)
+    element = element_type(ctx, T)
     return IR.Type(API.mlirMemRefTypeContiguousGet(element, length(dims), dims, IR.Attribute()))
 end
 

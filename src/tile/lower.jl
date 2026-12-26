@@ -34,7 +34,7 @@ function view_type(ctx::IR.Context, @nospecialize(T::Type{<:Tile}), offset::Unio
     strides = reverse(cumprod(Int[1; collect(Int, size(T))[1:(end - 1)]]))
     return parse(
         IR.Type,
-        "memref<$(join(dims, "x"))x$(mlir_eltype(ctx, eltype(T))), \
+        "memref<$(join(dims, "x"))x$(element_type(ctx, eltype(T))), \
         strided<[$(join(strides, ", "))], offset: $(something(offset, "?"))>>";
         context = ctx,
     )
