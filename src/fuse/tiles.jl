@@ -1358,6 +1358,10 @@ const STREAM_RATE = 2.0e9
 const FAR_RUN_TIME = 1.7e-7
 const FAR_COLUMN_BYTES = 4096
 const CORE_RATE = 2.0e10
+# What a stream moves of `x` in a second for a stage whose groups of columns are on
+# all cores ([`fused_spread_columns!`](@ref)), as 7 products of 10 to 64 rows took on
+# NPU2 (Strix) over rows, in parts of 64 and of 128 rows alike.
+const SPREAD_RATE = 8.0e8
 # As layers of 512x512 by 512x1024 were measured in tiles of 8 to 64 columns.
 const DECODE_TIME = 4.9e-10
 const CHUNK_DECODE_TIME = 9.2e-10
@@ -1497,10 +1501,10 @@ decode_time(::Type{T}) where {T} = !is_decoded(T) ? 0.0 : is_grouped(T) ? CHUNK_
 
 function spread_time(form::DenseForm, M::Int, K::Int, N::Int, TA, TB)
     groups = cld(N, CORE_ROWS * tile_columns() * form.tn)
-    sent = max(groups * form.tm * K * operand_bytes(TA), K * cld(N, CORE_ROWS) * operand_bytes(TB))
+    weights, x = groups * form.tm * K * operand_bytes(TA), K * cld(N, CORE_ROWS) * operand_bytes(TB)
     computed = groups * form.tm * K * form.tn
     rate = CORE_RATE * min(form.tm, 64) / 64 * min(form.tn, 8) / 8 * form.Kp / (form.Kp + 8)
-    return max(sent / STREAM_RATE, computed / rate + groups * form.tm * K * decode_time(TA)) + ROUND_TIME
+    return max(weights / STREAM_RATE, x / SPREAD_RATE, computed / rate + groups * form.tm * K * decode_time(TA)) + ROUND_TIME
 end
 
 # The streams of a column that carry the columns of `x` of the cores of the
@@ -2425,6 +2429,9 @@ end
 # send take, four each, are started without waiting.
 const ORDERED_TIME = 5.0e-5
 const QUEUED_TRANSFERS = 8
+# The same for a stage whose groups of columns are on all cores
+# ([`fused_spread_columns!`](@ref)): 32 to 784 transfers took 13 to 14 us each.
+const SPREAD_ORDERED_TIME = 1.33e-5
 
 """
     launch_transfers(calls, enough = typemax(Int)) -> (; most, parts, piece, waits)
@@ -2475,8 +2482,11 @@ function launch_transfers(calls::Vector{Vector{FusedStage}}, enough::Int = typem
             end
         end
         most = max(most, taken)
-        # Over rows, each row is sent its tiles once for all columns.
-        parts += rows ? (taken - own) * share.rounds * length(shares) + own * CORE_ROWS * share.rounds : taken * share.rounds * length(shares)
+        # Over rows, each row is sent its tiles once for all columns. Those of a stage
+        # on all cores took no longer for being more parts.
+        spread = written_kernel(call.kernel.f) === fused_spread_columns!
+        counted = rows ? (taken - own) * share.rounds * length(shares) + (spread ? 0 : own * CORE_ROWS * share.rounds) : taken * share.rounds * length(shares)
+        parts += counted
         parts > enough && break
         if taken >= WHOLE_STAGE_PARTS
             eltypes = Type[b <= length(arrays) ? eltype(call.kernel.argtypes.parameters[arrays[b]]) : design.streams.eltypes[OWN_STREAM] for b in 1:TILE_BUFFERS]
@@ -2484,7 +2494,11 @@ function launch_transfers(calls::Vector{Vector{FusedStage}}, enough::Int = typem
             script = round_script(design, stage, column, 0, eltypes)
             piece = max(piece, maximum(t -> length(t[2]), script.transfers; init = 0))
             started = share.rounds * length(script.transfers)
-            (script.ordered && !rows && started > QUEUED_TRANSFERS) && (waits += ORDERED_TIME * started)
+            if script.ordered && !rows && started > QUEUED_TRANSFERS
+                waits += (spread ? SPREAD_ORDERED_TIME : ORDERED_TIME) * started
+                # This time of a stage on all cores has that of its parts in it.
+                spread && (parts -= counted)
+            end
         end
     end
     return (; most, parts, piece, waits)

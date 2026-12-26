@@ -785,6 +785,22 @@ end
         return IRON.over_rows(IRON.TileKernel[only(stage).kernel for stage in found])
     end
     @test asked == (true, false)
+    # The estimate of a stage on all cores is that of what is sent of `x` over rows,
+    # whatever its parts, and that of its transfers over columns.
+    let W = host(BFloat16, 10, 512), x = host(BFloat16, 512, 4096)
+        fused, _, arguments = IRON.fuse(Broadcast.instantiate(IRON.column_softmax(IRON.MatMul(W, x)).broadcast))
+        ir, = IRON.record_run([IRON.Statement(fused, host(Float32, 10, 4096), IRON.MatMul(W, x), arguments)])
+        IRON.fuse!(ir)
+        members = IRON.stages(ir)
+        infos = first(IRON.localize([IRON.stage_info(ir, s) for s in members]))
+        seconds(Kp, rows) = on_tile_kernels() do
+            Base.ScopedValues.with(IRON.DENSE_FORM => IRON.DenseForm(16, 16, Kp, :spread), IRON.TILE_ROWS => rows) do
+                IRON.launch_seconds(IRON.fused_launch(ir, members, infos))
+            end
+        end
+        @test seconds(64, true) < 1.1 * seconds(128, true)
+        @test seconds(64, false) > 1.5 * seconds(128, false) > 1.5 * seconds(128, true)
+    end
     # Where no stage has parts that suit the others, they are of a width that
     # does: 112 columns of 784, 300 and, with the columns of the last stage in
     # one part, 100. As `Int8`, parts of any width end
