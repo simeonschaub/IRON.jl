@@ -2163,6 +2163,8 @@ function fused_launch(ir::RegionIR.IR, members::Vector{RegionIR.Op}, infos::Vect
         seen = Set{Any}()
         first_tiles = before === nothing ? () : [(Kp, tn, tm) for (tm, tn, Kp) in (product_tiles(call) for stage in before for call in stage if product_tiles(call) !== nothing)]
         for tiles in sort!(collect(tried); by = tiles -> (!(tiles[1:3] in first_tiles), bounds[tiles]), alg = MergeSort), bands in (false, true)
+            # What the tiles before these found says nothing of them.
+            bands || (differ = false)
             bands && !differ && rows !== true && continue
             (!bands && (isinf(bounds[tiles]) || longer(bounds[tiles]))) && continue
             # Tiles that leave every stage the same forms are the same launch.
