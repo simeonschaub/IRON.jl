@@ -2611,6 +2611,10 @@ end
                 end
             end
             @test IRON.over_rows(design.tiles.design) == rows
+            # Tile kernels also take a sum of products along 512 and 200, which no other design does.
+            V, v = host_array(T, 512, 200), host_array(T, 200, 16)
+            uneven!(a) = @fuse a.z .= T.(D * a.x .+ V * v .+ c2)
+            @test length(IRON.SharedDesign(() -> uneven!(N[16]); compiling = nothing).tiles.kernels) == 1
             # The cores of a row are sent the same `x` over rows, which has the columns in blocks.
             many = (x = host_array(T, 512, 2048), y = host_array(T, 1536, 2048))
             rows && @test first(last(IRON.kernel_tiles(stage_of(() -> biased!(many)).kernel)))

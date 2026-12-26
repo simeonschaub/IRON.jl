@@ -757,7 +757,10 @@ end
 # The launches of the run of `statements`, from its IR.
 function launches_of(statements::Vector{Statement})
     run = lowered_run(statements)
-    cols = shared_columns(map(first, run.localized))
+    # Tile kernels take the columns of their stages, also of products that no other design takes.
+    others = findall(isnothing, run.tiles)
+    cols = zeros(Int, length(run.tiles))
+    cols[others] = shared_columns(map(first, run.localized[others]))
     done = 0
     return map(run.localized, cols, run.tiles) do parts, cols, tiles
         first = done + 1
