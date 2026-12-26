@@ -828,19 +828,24 @@ function stream_parts!(parts::Vector{Pair{Int, Any}}, ctx::StreamContext, nodes,
 end
 
 """
-    stream_parts(ctx; round = nothing) -> Vector{Pair{Int, Any}}
+    stream_parts(ctx; round = nothing, iteration = nothing) -> Vector{Pair{Int, Any}}
 
 The parts of the transfer of a column on the stream of `ctx` for a stage: for
 all rounds of the column, or for round `round` (from 0) alone. Where every
 round of the stream is the same (see `same_rounds`), the parts are those of
-one round.
+one round. With `iteration` (from 0), of a kernel that is one loop, they are
+those of that iteration of it.
 """
-function stream_parts(ctx::StreamContext; round::Union{Nothing, Int} = nothing)
+function stream_parts(ctx::StreamContext; round::Union{Nothing, Int} = nothing, iteration::Union{Nothing, Int} = nothing)
     ctx.core < 0 && return Pair{Int, Any}[]
     nodes = stream_nodes(ctx.stage, ctx.slot, ctx.stage.plan.kernel.order)
     values = share_point(ctx.stage.plan.reach, ctx.share, 1, something(round, 0))
     parts = Pair{Int, Any}[]
     isempty(nodes) && return parts
+    if iteration !== nothing
+        loop = only(nodes)::LoopNode
+        nodes, values = loop.body, merge(values, Dict{IndexVariable, Int}(LoopCounter(loop.loop) => iteration))
+    end
     if round === nothing && !same_rounds(ctx.stage, ctx.slot)
         stream_parts!(parts, ctx, Any[LoopNode(ROUND, nodes)], values)
     else
@@ -932,14 +937,16 @@ stream, its parts and whether the sequence may wait for it as soon as it is
 started. The stream with the most parts is started last, a few parts at a
 time: the sequence can wait for those, since what the cores need on the other
 streams is started. Where a second stream has many parts, the transfers are
-`ordered` instead, as the kernel loads and stores (see `ordered_parts`), and
-the sequence can wait for any of them once it is started.
+`ordered` instead, and the sequence can wait for any of them once it is
+started: an iteration of the kernel's outermost loop after the other, if that
+is few parts on every stream (see `iteration_parts`), and else as the kernel
+loads and stores (see `ordered_parts`).
 """
 function round_script(design::TileDesign, stage::StageLaunch, column, round::Int, eltypes::Vector{Type})
     parts = [stream_parts(column.context(slot); round) for slot in 1:3]
     long = argmax(map(length, parts))
     if any(slot -> slot != long && length(parts[slot]) > ROUND_PARTS, 1:3)
-        ordered = ordered_parts(column.context, stage, column.share, round)
+        ordered = @something iteration_parts(column.context, stage, round) ordered_parts(column.context, stage, column.share, round)
         return (; ordered = true, transfers = Any[(slot, some, true) for (slot, some) in ordered])
     end
     transfers = Any[(slot, parts[slot], false) for slot in 1:3 if slot != long && !isempty(parts[slot])]
@@ -948,6 +955,30 @@ function round_script(design::TileDesign, stage::StageLaunch, column, round::Int
         push!(transfers, (long, some, true))
     end
     return (; ordered = false, transfers)
+end
+
+"""
+    iteration_parts(context, stage, round) -> Union{Nothing, Vector{Pair{Int, Vector}}}
+
+The parts of round `round` (from 0) of a kernel that is a loop around all of its loads
+and stores, in the order of the loop's iterations: for each a transfer on every stream,
+of all that the iteration moves there, that of the results first. The sequence may wait
+for the transfers of an iteration once all of them are started, so they fit the
+descriptors of a shim tile together. `nothing` for another kernel, or for more parts.
+"""
+function iteration_parts(context, stage::StageLaunch, round::Int)
+    nodes = filter!(!isempty, [stream_nodes(stage, slot, stage.plan.kernel.order) for slot in 1:3])
+    all(some -> length(some) == 1 && only(some) isa LoopNode, nodes) || return nothing
+    loops = unique(only(some).loop for some in nodes)
+    length(loops) == 1 || return nothing
+    transfers = Pair{Int, Vector{Pair{Int, Any}}}[]
+    for iteration in 0:(stage.plan.trips[only(loops)] - 1)
+        some = [slot => stream_parts(context(slot); round, iteration) for slot in (OUT_STREAM, OWN_STREAM, SHARED_STREAM)]
+        filter!(!isempty ∘ last, some)
+        (all(p -> length(last(p)) <= ROUND_PARTS, some) && sum(length ∘ last, some; init = 0) <= WHOLE_STAGE_PARTS) || return nothing
+        append!(transfers, some)
+    end
+    return transfers
 end
 
 """
@@ -1502,6 +1533,13 @@ function launch_program(design::TileDesign, stages::Vector{StageLaunch}, lengths
             whole = [stream_parts(context(slot)) for slot in 1:3]
             # The same tiles in every round are sent again, not listed again.
             shared = repeated_parts(whole[SHARED_STREAM], sent_again(stage, share))
+            # So are those of a core's own where the stage takes too many descriptors otherwise.
+            others = length(whole[OUT_STREAM]) + sum(length ∘ first, shared; init = 0)
+            own, most = [(whole[OWN_STREAM], 1)], WHOLE_STAGE_PARTS
+            if !design.rows && 1 + length(whole[OWN_STREAM]) + others > WHOLE_STAGE_PARTS
+                again = repeated_parts(whole[OWN_STREAM])
+                sum(((_, times),) -> cld(times, MOST_REPEATS), again; init = 1) <= QUEUED_ROUNDS && ((own, most) = (again, SHIM_DESCRIPTORS))
+            end
             if design.rows && whole_rows
                 started = Transfer[]
                 wait = isempty(whole[OUT_STREAM])
@@ -1516,13 +1554,21 @@ function launch_program(design::TileDesign, stages::Vector{StageLaunch}, lengths
                 append!(issued, started)
             elseif design.rows
                 push!(issued, issue_within!(endpoints[SHARED_STREAM], Pair{Int, Any}[header]))
-            elseif 1 + length(whole[OWN_STREAM]) + length(whole[OUT_STREAM]) + sum(length ∘ first, shared; init = 0) <= WHOLE_STAGE_PARTS
+            elseif 1 + others + sum(length ∘ first, own; init = 0) <= most
                 started = Transfer[]
                 # The results of the column are complete only after its cores
                 # took all that they are sent, so the sequence waits for the
                 # results alone and frees what was sent after them.
                 wait = isempty(whole[OUT_STREAM])
-                push!(started, issue_within!(endpoints[OWN_STREAM], Pair{Int, Any}[header; whole[OWN_STREAM]]; wait))
+                for (n, (parts, times)) in enumerate(own)
+                    # The header comes first, with the parts after it if those are sent once.
+                    alone = n == 1 && times > 1
+                    alone && push!(started, issue_within!(endpoints[OWN_STREAM], Pair{Int, Any}[header]; wait))
+                    parts = n == 1 && !alone ? Pair{Int, Any}[header; parts] : parts
+                    for rounds in Iterators.partition(1:times, MOST_REPEATS)
+                        push!(started, issue_within!(endpoints[OWN_STREAM], parts; repeat = length(rounds), wait))
+                    end
+                end
                 isempty(whole[OUT_STREAM]) || push!(started, issue_within!(endpoints[OUT_STREAM], whole[OUT_STREAM]))
                 if !isempty(whole[SHARED_STREAM])
                     for (parts, times) in shared, rounds in Iterators.partition(1:times, MOST_REPEATS)
