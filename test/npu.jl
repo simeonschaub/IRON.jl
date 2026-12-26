@@ -1500,7 +1500,7 @@ if npu_present()
                 @test Array(y) == sums
                 @test Array(z) == shift_round_saturate.(Int8, max.(sums .+ c, Int32(0)), 7)
                 @test all(l -> l.tiles !== nothing, Iterators.flatten(values(IRON.SCHEDULES)))
-                @test all(key -> key[end - 1] == (whole ? 4 : 1), keys(IRON.TILE_DESIGNS))
+                @test all(key -> key[end - 2] == (whole ? 4 : 1), keys(IRON.TILE_DESIGNS))
                 IRON.empty_plans!()
             end
             two_layers!(z, h, A, x, b, C, c) = @fuse begin
@@ -1517,7 +1517,7 @@ if npu_present()
                 want = shift_round_saturate.(Int8, max.(Int32.(A) * Int32.(x) .+ b, Int32(0)), 7)
                 @test Array(h) == want && Array(z) == shift_round_saturate.(Int8, Int32.(C) * Int32.(want) .+ c, 5)
                 @test length(only(Iterators.flatten(values(IRON.SCHEDULES))).tiles.stages) == 2
-                @test only(keys(IRON.TILE_DESIGNS))[end - 1] == (whole ? 4 : 1)
+                @test only(keys(IRON.TILE_DESIGNS))[end - 2] == (whole ? 4 : 1)
                 IRON.empty_plans!()
             end
             # `BFloat16` products in groups of columns are also right for
@@ -1573,9 +1573,12 @@ if npu_present()
                 h .= BFloat16.(relu.(W1 * x .+ b1))
                 p .= softmax((W2 * h .+ b2) .* s; dims = 1)
             end
-            for (M, N, template) in ((10, 1024, IRON.fused_spread_columns!), (10, 1000, IRON.fused_spread_columns!), (1, 1024, nothing), (1000, 256, IRON.fused_spread_pass!), (1000, 100, nothing)), s in (1.7f0, 2000.0f0, 0.0f0)
-                W1, b1, W2, b2, x = noise(256, 256), noise(256), noise(M, 256), noise(M), noise(256, N)
-                h, p = NPUArray{BFloat16}(undef, 256, N), NPUArray{Float32}(undef, M, N)
+            for (K, H, M, N, template) in (
+                        (784, 512, 10, 4096, IRON.fused_spread_columns!), (784, 512, 10, 4000, IRON.fused_spread_columns!), (256, 256, 10, 1000, nothing),
+                        (256, 256, 1, 1024, nothing), (256, 256, 1000, 256, IRON.fused_spread_pass!), (256, 256, 1000, 100, nothing),
+                    ), s in (1.7f0, 2000.0f0, 0.0f0)
+                W1, b1, W2, b2, x = noise(H, K), noise(H), noise(M, H), noise(M), noise(K, N)
+                h, p = NPUArray{BFloat16}(undef, H, N), NPUArray{Float32}(undef, M, N)
                 quiet(() -> on_tile_kernels(() -> classes!(p, h, map(NPUArray, (x, W1, b1, W2, b2))..., s)))
                 want = softmax((Float64.(W2) * Float64.(Array(h)) .+ Float64.(b2)) .* s; dims = 1)
                 @test isapprox(Array(p), want; atol = 2.0e-3)
@@ -1694,14 +1697,21 @@ if npu_present()
             for (K, M) in ((128, 512), (512, 200))
                 given = map(NPUArray, (noise(M, K), noise(M), noise(K, M), noise(K, K), noise(K)))
                 batches = Dict(N => NPUArray(noise(K, N)) for N in (4, 16, 48, 128, 256))
-                expected = Dict(N => quiet(() -> map(Array, stages(x, given..., 0.5f0))) for (N, x) in batches)
-                IRON.empty_plans!()
+                W1, b1, W2, W3, b3 = map(a -> Float32.(Array(a)), given)
+                expected = Dict(
+                    map(collect(batches)) do (N, x)
+                        X = Float32.(Array(x))
+                        h = max.(W1 * X .+ b1, 0)
+                        l = 0.5f0 .* (W2 * h)
+                        N => (h, l, W3 * X .+ W2 * h .+ b3, W3 * l)
+                    end
+                )
                 on_tile_kernels() do
                     design = quiet(() -> IRON.SharedDesign(() -> stages(batches[16], given..., 1.0f0)))
                     for (N, x) in batches
                         ys = quiet(() -> IRON.shared(() -> map(Array, stages(x, given..., 0.5f0)), design; strict = true))
                         for (y, e) in zip(ys, expected[N])
-                            @test y ≈ e rtol = 0.01
+                            @test Float32.(y) ≈ e rtol = 0.01
                         end
                     end
                 end
