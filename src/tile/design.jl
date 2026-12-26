@@ -687,7 +687,7 @@ function access_parts(
     # An object in elements of the array, which a tile that is stored as its
     # bits does not share with the stream.
     T, len = a.eltype, prod(a.shape)
-    X = stream_chunk(ctx) * sizeof(stream_eltype(ctx)) ÷ sizeof(T)
+    X::Int = stream_chunk(ctx) * sizeof(stream_eltype(ctx)) ÷ sizeof(T)
     buffer, base = stage.buffers[a.arg], stage.offsets[a.arg]
     outer = Tuple{Int, Int}[]
     for (l, extent) in zip(free, extents)
@@ -733,7 +733,7 @@ function access_parts(
         )
         c = X ÷ prod(a.shape[1:(d - 1)]; init = 1)
         above = Tuple{Int, Int}[(a.shape[e], strides[e]) for e in length(a.shape):-1:(d + 1)]
-        objects = (a.shape[d] ÷ c, c * strides[d])
+        objects = Tuple{Int, Int}[(a.shape[d] ÷ c, c * strides[d])]
         inner = Tuple{Int, Int}[(c, strides[d]); Tuple{Int, Int}[(a.shape[e], strides[e]) for e in (d - 1):-1:1]]
         if together
             p = part(origin, [outer; above; objects; core_dims; inner])
@@ -776,7 +776,7 @@ function access_parts(
     # buffer has them.
     reach = origin + sum(((extent, stride),) -> (extent - 1) * stride, [outer; core_dims]; init = 0) + X
     if a.kind === :load && contiguous && together && reach <= ctx.lengths[buffer]
-        p = part(origin, [outer; core_dims; (X, 1)])
+        p = part(origin, [outer; core_dims; Tuple{Int, Int}[(X, 1)]])
         shim_walks(p.second, T) && return Pair{Int, Any}[p]
     end
     isempty(free) || return nothing

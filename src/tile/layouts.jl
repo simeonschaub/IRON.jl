@@ -44,7 +44,7 @@ function needed_layout(ir::RegionIR.IR, op::RegionIR.Op, i::Int, class)
 end
 
 # The tile operands of `op`, with their positions.
-tile_operands(ir::RegionIR.IR, op::RegionIR.Op) = [
+tile_operands(ir::RegionIR.IR, op::RegionIR.Op) = Tuple{Int, RegionIR.Value}[
     (i, o) for (i, o) in enumerate(RegionIR.operands(ir, op)) if o isa RegionIR.Value && is_tile_type(RegionIR.type(ir, o))
 ]
 
