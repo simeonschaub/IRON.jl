@@ -676,6 +676,18 @@ end
     @test [(length(t.parts), t.repeat) for t in weights] == [(1, 1); fill((1, 16), 4)]
     awaited(t) = findfirst(op -> op isa IRON.Await && op.transfer === t, sequence)
     @test all(findfirst(==(weights[i + 1]), sequence) < awaited(weights[i]) for i in 2:4)
+    # Columns that are no whole groups make the results two parts, with which a
+    # round of a column still is queued ahead: its weights are one transfer for all groups.
+    for (M, rounds) in ((512, 1), (1024, 2))
+        rest = Base.ScopedValues.with(IRON.DENSE_FORM => IRON.DenseForm(64, 64, 112, :groups, 80)) do
+            W8, h8 = host(Int8, M, 512), host(Int8, 512, 4040)
+            fused8, _, arguments8 = IRON.fuse(Broadcast.instantiate(lazy(identity, IRON.MatMul(W8, h8))))
+            only(only(launches([IRON.Statement(fused8, host(Int32, M, 4040), IRON.MatMul(W8, h8), arguments8)])).tiles.stages)
+        end
+        sequence = checked_sequence(rest, IRON.plan_launch(rest.kernel; sizes = ((M, 4040), (M, 512), (512, 4040)), rest.grid, rest.integers))
+        @test count(t -> t.repeat == 16, of_fifo(sequence, "shared_in1")) == rounds
+        @test [length(t.parts) for t in of_fifo(sequence, "out_out1")] == fill(2, rounds)
+    end
     # A result of few bands is of few columns of the array. The others have no
     # rounds, and one of them shares its shim tile with a row of cores, whose
     # tiles are as many transfers as for any result.

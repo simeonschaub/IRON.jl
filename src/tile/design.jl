@@ -1187,6 +1187,10 @@ const ROUND_PARTS = 4
 const COLUMN_ROUNDS = 2
 const COLUMN_ROUND_PARTS = (SHIM_DESCRIPTORS - 2 * ROUND_PARTS) ÷ COLUMN_ROUNDS
 
+# The most parts of a round of a column that is started alone: those that also leave
+# the descriptors of the headers of the column and of its row.
+const COLUMN_ALONE_PARTS = SHIM_DESCRIPTORS - 2 * ROUND_PARTS - 2
+
 # `parts` as those of transfers that a shim tile has the descriptors for beside
 # the transfers of its other streams: all of them, or `ROUND_PARTS` at a time.
 # The tiles of all cores of a column can be far more parts than that where each
@@ -1343,8 +1347,9 @@ end
 
 Start the transfers of the rounds of `stage` of a design over rows with those
 of the next round queued before a round is over, and return whether that is
-done: it is not where a column has more than `COLUMN_ROUND_PARTS` parts in a
-round. All that a column is sent and stores in a round is started first, with
+done: it is not where a column has more than `COLUMN_ALONE_PARTS` parts in a
+round, and where it has more than `COLUMN_ROUND_PARTS` the next round waits for the one
+before, as with results whose last tiles overlap others. All that a column is sent and stores in a round is started first, with
 parts that recur as one transfer that runs as often, and then the tiles of the
 rows, `ROUND_PARTS` parts at a time. The cores take those as soon as every row
 has them, so the sequence waits for the oldest where the next needs its buffer
@@ -1361,7 +1366,10 @@ function rows_ahead!(issue, descriptors, issued, design::TileDesign, stage::Stag
             isempty(out) ? sent : push!(sent, (consumer(f.out_out[c]), out, 1))
         end
     end
-    all(round -> all(sent -> sum(x -> length(x[2]), sent; init = 0) <= COLUMN_ROUND_PARTS && all(x -> x[3] <= MOST_REPEATS, sent), round), columns) || return false
+    parts_of(sent) = sum(x -> length(x[2]), sent; init = 0)
+    widest = maximum(round -> maximum(parts_of, round; init = 0), columns)
+    (widest <= COLUMN_ALONE_PARTS && all(round -> all(sent -> all(x -> x[3] <= MOST_REPEATS, sent), round), columns)) || return false
+    ahead = widest <= COLUMN_ROUND_PARTS ? COLUMN_ROUNDS : 1
     rows = map(1:CORE_ROWS) do r
         parts = stream_parts(StreamContext(design, stage, OWN_STREAM, FIRST_ROUND, lengths, filler, r); round = 0)
         collect(Iterators.partition(parts, ROUND_PARTS))
@@ -1374,7 +1382,7 @@ function rows_ahead!(issue, descriptors, issued, design::TileDesign, stage::Stag
     queued = [headers(f.own_in[r]) for r in 1:CORE_ROWS]
     before = reduce(vcat, map(headers, f.shared_in))
     for round in columns
-        length(running) >= COLUMN_ROUNDS && foreach(x -> retire!(descriptors, rt, x), popfirst!(running))
+        length(running) >= ahead && foreach(x -> retire!(descriptors, rt, x), popfirst!(running))
         started = Transfer[issue(endpoint, parts; repeat) for sent in round for (endpoint, parts, repeat) in sent]
         isempty(running) && prepend!(started, before)
         for piece in eachindex(first(rows))
