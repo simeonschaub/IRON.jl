@@ -30,8 +30,9 @@ stay finite.
 The size is a multiple of 8 along `Dim` and of 16 along the other dimension. In
 memory, 16 rows (columns for `Dim = 1`) lie together, as pairs of blocks of 8x8 one
 after the other along `Dim`. A tile of any size is thus whole runs of memory that a
-kernel can load, as long as it has a multiple of 32 numbers along `Dim` and of 16
-along the other dimension.
+kernel can load, as long as it has a multiple of 8 numbers along `Dim` and of 16
+along the other dimension (a multiple of 32 along `Dim` with an `mlir_aie_jll` older
+than 1.5.0+3).
 
 It differs from the MX formats ([`MXArray`](@ref)) in what it is for. The MX formats are
 a standard for storage: 32 numbers along the first dimension share a scale, and a

@@ -378,8 +378,10 @@ W = BFP16Array(NPUArray(blocks))               # what a launch is given
 w = nt.load(W, (i, p), (64, 64))               # in the kernel: an `nt.BFP16Tile`
 ```
 
-Tiles of a [`BFP16Array`](@ref) have a multiple of 32 numbers along `dims` and of 16
-along the other dimension. Fill a matrix up with zeros to whole tiles on the host:
+Tiles of a [`BFP16Array`](@ref) have a multiple of 8 numbers along `dims` and of 16
+along the other dimension. With an `mlir_aie_jll` older than 1.5.0+3 it is a multiple
+of 32 along `dims`: its compiler loads other tiles wrong, so launching them is an
+error. Fill a matrix up with zeros to whole tiles on the host:
 arrays that tiles reach past are copied to padded ones in every launch, which can
 take longer than the product. This is not one of the MX formats of
 [Operands in lower precision](@ref): those are for storage, with 32 numbers to a

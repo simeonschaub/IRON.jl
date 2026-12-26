@@ -185,8 +185,9 @@ What a tile kernel has of a [`BFP16Array`](@ref IRON.BFP16Array) that is on the 
 `size` and [`nt.num_tiles`](@ref) apply to it as to a [`nt.TileArray`](@ref), in
 numbers; there is no `nt.store`.
 
-A tile has a multiple of 32 numbers along `Dim` and a multiple of 16 along the other
-dimension, and `step` a multiple of 8 and of 16. Past the end of the array a
+A tile has a multiple of 8 numbers along `Dim` and a multiple of 16 along the other
+dimension, and `step` a multiple of 8 and of 16. With an `mlir_aie_jll` older than
+1.5.0+3, a tile has a multiple of 32 numbers along `Dim`. Past the end of the array a
 tile holds zeros.
 """
 struct BFP16TileArray{Dim}
@@ -206,12 +207,10 @@ Base.ndims(a::BFP16TileArray) = 2
 Base.eltype(::Type{<:BFP16TileArray}) = BFloat16
 @inline num_tiles(a::BFP16TileArray, axis::Integer, shape::Tuple) = cld(size(a, axis), shape[axis])
 
-# A run of a loaded tile starts where the one before it ends, and each has to start
-# at a multiple of 64 bytes: from other places `aiecc` of mlir-aie 1.5.0 makes loads
-# of the wrong bytes (see `run_bytes`). 8 is enough with an `mlir_aie_jll` that has
-# "[AIEVec] AIE2P: fill before every pop of a bfp16 load stream that may be
-# unaligned".
-const LOADED_ALONG = 32
+# A run of a loaded tile starts where the one before it ends, which is any multiple
+# of 16 bytes. An older `mlir_aie_jll` needs multiples of 32 numbers, which a launch
+# checks (see `check_block_loads`).
+const LOADED_ALONG = 8
 block_load_problem(Dim, along, across) = "the exponents of this `BFP16Array{$Dim}` are shared along dimension $Dim, so a tile of it \
     has a multiple of $LOADED_ALONG $along and a multiple of 16 $across, and the tiles of `nt.eachtile` are a multiple of 8 $along and of \
     16 $across apart. The first factor of a product is from a `BFP16Array{2}`, and the second from a `BFP16Array{1}`"

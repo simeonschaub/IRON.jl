@@ -43,10 +43,41 @@ kernel_argtypes(call::TileCall) = Tuple{map(kernel_argtype, call.args)...}
 function analyzed(call::TileCall)
     argtypes = kernel_argtypes(call)
     kernel = cached_tile_kernel(call.f, argtypes)
+    check_block_loads(kernel)
     isempty(kernel.apart) && return kernel
     given = Dict{Int, NPUArray}(zip(kernel.arrays, array_arguments(call)))
     any(((loaded, stored),) -> same_buffer(given[loaded], given[stored]), kernel.apart) || return kernel
     return cached_tile_kernel(call.f, argtypes; distinct = false)
+end
+
+# The first `mlir_aie_jll` whose `aiecc` loads blocks from any place on. Those before
+# it read the wrong bytes, and no error, in a loop over a run that does not start at
+# a multiple of 64 bytes.
+const ANY_BLOCK_LOADS = v"1.5.0+3"
+
+# Whether `aiecc` loads runs of blocks from any place on; not if its version is unknown.
+loads_any_blocks(version = aiecc_version()) = version !== nothing && version >= ANY_BLOCK_LOADS
+
+# The runs of a tile in blocks lie one after the other, so each starts at a multiple
+# of 64 bytes if their length is one: 32 numbers along the exponents are 576 bytes.
+# This is checked when a kernel is launched and not when it is compiled, as its code
+# may be precompiled with another version than the one that is loaded.
+function check_block_loads(kernel::TileKernel)
+    problems = String[]
+    for a in kernel.accesses
+        (a.kind === :load && a.eltype <: BFP16 && a.shape[1] % 64 != 0) || continue
+        loads_any_blocks() && return nothing
+        dim, along, version = only(a.eltype.parameters), a.shape[1] ÷ 2BLOCK_BYTES * 8, aiecc_version()
+        push!(
+            problems,
+            "the load at $(a.line) has a tile of a `BFP16Array{$dim}` with $along numbers along \
+            dimension $dim, and the loaded `mlir_aie_jll` $(something(version, "of an unknown version")) loads \
+            only multiples of 32 right. Other multiples of 8 need `mlir_aie_jll` $ANY_BLOCK_LOADS or later: update it, or take tiles \
+            of a multiple of 32",
+        )
+    end
+    isempty(problems) || throw(KernelError(kernel_problems(kernel.f, problems)))
+    return nothing
 end
 
 # What an object of a stream costs a core to take, in the bytes a stream moves

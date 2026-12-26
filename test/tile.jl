@@ -1402,15 +1402,37 @@ end
         core = IRON.core_plan(loaded, IRON.design_streams([loaded]))
         @test all(T -> eltype(T) === Float32, core.buffers) && conversions(core) == 0
         @test sort!([a.shape for a in loaded.accesses if a.kind === :load]) == [[96 ÷ 8 * 144, 1], [96 ÷ 8 * 144, 2]]
-        # A tile of 48 numbers along the exponents, and one of 24 columns.
+        # A tile of 36 numbers along the exponents, and one of 24 columns.
         problem(a, b, tiles) = kernel_error(() -> IRON.analyzed(call(a, b, tiles)))
-        @test occursin("a multiple of 32 columns and a multiple of 16 rows", problem(blocks(2, 32, 96), blocks(1, 96, 32), (32, 16, 48)))
-        @test occursin("a multiple of 32 rows and a multiple of 16 columns", problem(blocks(2, 32, 96), blocks(1, 96, 32), (32, 24, 96)))
+        @test occursin("a multiple of 8 columns and a multiple of 16 rows", problem(blocks(2, 32, 96), blocks(1, 96, 32), (32, 16, 36)))
+        @test occursin("a multiple of 8 rows and a multiple of 16 columns", problem(blocks(2, 32, 96), blocks(1, 96, 32), (32, 24, 96)))
+        # Multiples of 8 need an `aiecc` that loads blocks from any place on, whatever
+        # version the kernel was analyzed with before. An unset version is the JLL's.
+        @test IRON.AIECC_VERSION[] !== nothing || IRON.aiecc_version() === pkgversion(IRON.mlir_aie_jll)
+        of_eight() = IRON.analyzed(call(blocks(2, 32, 96), blocks(1, 96, 32), (32, 16, 24)))
+        of_32() = IRON.analyzed(call(blocks(2, 32, 96), blocks(1, 96, 32), (32, 16, 96)))
+        set = IRON.AIECC_VERSION[]
+        try
+            for version in (v"1.5.0+3", v"1.5.0+10", v"1.5.1", v"1.6.0", v"1.5.0", v"1.5.0+1", v"1.5.0+2")
+                IRON.AIECC_VERSION[] = version
+                @test of_32() isa IRON.TileKernel
+                if version in (v"1.5.0", v"1.5.0+1", v"1.5.0+2")
+                    old = kernel_error(of_eight)
+                    @test occursin("24 numbers along dimension 2, and the loaded `mlir_aie_jll` $version", old)
+                    @test occursin("24 numbers along dimension 1", old) && occursin("need `mlir_aie_jll` 1.5.0+3 or later", old)
+                else
+                    @test of_eight() isa IRON.TileKernel
+                end
+            end
+        finally
+            IRON.AIECC_VERSION[] = set
+        end
+        @test !IRON.loads_any_blocks(nothing)
         # Arrays whose exponents are along the wrong dimension.
-        wrong = problem(blocks(1, 64, 32), blocks(1, 32, 32), (16, 16, 32))
+        wrong = problem(blocks(1, 64, 48), blocks(1, 48, 32), (16, 16, 24))
         @test occursin("shared along dimension 1", wrong) && occursin("The first factor of a product is from a `BFP16Array{2}`", wrong)
         @test occursin("the first factor of a product", problem(blocks(1, 64, 32), blocks(1, 32, 32), (32, 16, 32)))
-        @test occursin("shared along dimension 2", problem(blocks(2, 32, 32), blocks(2, 32, 32), (32, 16, 32)))
+        @test occursin("shared along dimension 2", problem(blocks(2, 32, 32), blocks(2, 48, 32), (32, 16, 24)))
 
         function message(f, tiles = (16, 16, 32))
             return kernel_error(() -> IRON.tile_kernel(TileKernels.with_tiles!, Tuple{F2, B2, B2, typeof(f), typeof(nt.Constant(tiles))}))
@@ -2209,6 +2231,20 @@ if npu_present()
                 parts, grid = cld(K, tiles[3]), (4, N ÷ tiles[2])
                 quiet(() -> @npu grid = grid TileKernels.loaded_blocks!(y, a, b, parts, nt.Constant(tiles)))
                 @test all(isapprox.(Array(y), want[rows, :]; rtol = 1.0e-5, atol = 1.0e-5))
+            end
+            # Runs of blocks that start anywhere but at a multiple of 64 bytes: 112, 72,
+            # 40 and 8 numbers along the exponents, as both factors and as one.
+            X8, Y8 = BFloat16.(randn(rng, Float32, M, 360)), BFloat16.(randn(rng, Float32, 360, N))
+            for Kp in (IRON.loads_any_blocks() ? (112, 72, 40, 8) : ())
+                n = Kp == 112 ? 224 : 5 * Kp
+                x16, y16 = X8[:, 1:n], Y8[1:n, :]
+                A8, B8 = BFP16Array{2}(x16), BFP16Array{1}(y16)
+                a8, b8, x8, y8 = BFP16Array(NPUArray(A8)), BFP16Array(NPUArray(B8)), NPUArray(x16), NPUArray(y16)
+                y, tiles = NPUArray{Float32}(undef, M, N), nt.Constant((32, 32, Kp))
+                for (p, q) in ((a8, b8), (a8, y8), (x8, b8))
+                    quiet(() -> @npu grid = (4, 2) TileKernels.loaded_blocks!(y, p, q, n ÷ Kp, tiles))
+                    @test all(isapprox.(Array(y), Float64.(A8) * Float64.(B8); rtol = 1.0e-5, atol = 1.0e-5))
+                end
             end
             # One factor in blocks, and the other converted.
             y = NPUArray{Float32}(undef, M, N)

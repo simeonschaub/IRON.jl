@@ -82,6 +82,19 @@ function run_tool(cmd::Cmd, log::AbstractString; show::Bool = false)
     )
 end
 
+# The version that `aiecc` is taken to have where that is not the version of
+# `mlir_aie_jll`: for one that is put in its place by hand.
+const AIECC_VERSION = Ref{Union{Nothing, VersionNumber}}(nothing)
+
+"""
+    aiecc_version() -> Union{VersionNumber, Nothing}
+
+The version of the loaded `mlir_aie_jll`, with its build number (`1.5.0+2`), as
+that is what a patch to `aiecc` changes, or `AIECC_VERSION[]` if it is set. It is
+looked up at each call: a constant would be the version IRON was precompiled with.
+"""
+aiecc_version() = @something(AIECC_VERSION[], pkgversion(mlir_aie_jll), Some(nothing))
+
 """
     aiecc_compile(mlir_file; workdir, xclbin, insts, flags = String[], verbose = false,
                   checkpoint = nothing) -> (xclbin, insts)
