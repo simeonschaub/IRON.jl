@@ -1289,6 +1289,12 @@ end
 # with larger ones a launch was measured to take longer.
 const BAND_COLUMN_ELEMENTS = 1024
 
+# The columns of a part of weights that a tile over bands has at least where they
+# divide the weights, with as many elements of `x` as a tile of a group: narrower parts
+# take a core longer (see `dense_time`). 1000x1024 by 1024x100 takes 192 us in parts
+# of 64 columns on NPU2 (Strix) and 212 in parts of 32.
+const LEAST_BAND_PART = 64
+
 # The forms of `dense_forms` that are over bands of the weights: each core of
 # a column has a quarter of the columns, and `x` is in the largest parts that
 # divide it of which a tile is small enough.
@@ -1300,7 +1306,8 @@ function band_forms(M::Int, K::Int, N::Int, limit::Int)
     for tm in filter(tm -> tm == 16 || tm < M + 16, (64, 32, 16))
         # The sums of a band are a tile of the core's.
         tm * tn <= 4 * BAND_COLUMN_ELEMENTS || continue
-        parts = [d for d in 16:2:min(most, WEIGHT_TILE_ELEMENTS ÷ tm, K) if K % d == 0]
+        wide = most < LEAST_BAND_PART && !draft && K % LEAST_BAND_PART == 0 && LEAST_BAND_PART * tn <= min(GROUP_COLUMN_ELEMENTS, limit ÷ sizeof(BFloat16))
+        parts = [d for d in 16:2:min(wide ? LEAST_BAND_PART : most, WEIGHT_TILE_ELEMENTS ÷ tm, K) if K % d == 0]
         # A kernel of a shared design has a core load several tiles of `x`
         # for a band, which it has with weights that are not in parts.
         (isempty(parts) || (draft && maximum(parts) < K)) || push!(forms, DenseForm(tm, tn, maximum(parts), :bands))

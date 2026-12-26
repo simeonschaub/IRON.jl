@@ -309,6 +309,8 @@ end
     @test !any(form -> form.kind === :groups, forms(1024, 1024, 250))
     @test !any(form -> form.kind === :groups && 1000 % form.Kp != 0, forms(1024, 1000, 256))
     @test first(forms(512, 128, 1024)) == IRON.DenseForm(64, 16, 128)
+    # A part over bands has at least 64 columns where they divide the weights.
+    @test first(forms(1000, 1024, 100)) == IRON.DenseForm(64, 25, 64, :bands)
     # A part has an even number of columns: of 790 the largest divisor up to 129 is 79,
     # and the parts are 128 columns then, the last with padding.
     @test first(forms(235, 790, 333)) == IRON.DenseForm(64, 8, 128)
