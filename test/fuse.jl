@@ -869,8 +869,10 @@ end
     # it pays and the rows of `x` are whole objects of the memory tile.
     held(M, K, N; out = 4) = [form.hold for form in IRON.typed_forms(Int8, Int8, M, K, N, nothing, typemax(Int); out)]
     @test first(held(1024, 1024, 1024)) == first(held(2048, 2048, 2048)) == 512
+    # Few columns gain from it too, but those of 128 a tile lose with 512 rows.
+    @test first(held(1024, 1024, 128)) == 512 && first(held(512, 512, 512)) != 512
     @test all(iszero, held(1024, 1000, 1024))
-    @test all(iszero, held(128, 256, 32))
+    @test first(held(128, 256, 32)) == 0
     let forms = IRON.typed_forms(Int8, Int8, 1024, 1024, 1024, nothing, typemax(Int))
         plain = filter(form -> form.hold == 0, forms)
         @test issorted(plain; by = form -> IRON.dense_time(form, 1024, 1024, 1024, Int8, Int8))

@@ -1198,8 +1198,8 @@ end
 
 # `form` with a memory tile that holds tiles of an `x` of `K` rows, for each number
 # of `HELD_ROWS` that is whole tiles, divides `K`, leaves the memory tile room for
-# results of `out` bytes an element and pays by the estimate `seconds`, the
-# fastest first.
+# results of `out` bytes an element and pays by the estimate `seconds`, in the
+# order of those.
 function held_forms(form::DenseForm, seconds, K::Int, out::Int)
     held = DenseForm[]
     (form.kind === :groups && form.step == form.Kp) || return held
@@ -1209,7 +1209,7 @@ function held_forms(form::DenseForm, seconds, K::Int, out::Int)
         choice = DenseForm(form.tm, form.tn, form.Kp, form.kind, form.step, hold)
         seconds(choice) * (1 + HOLD_GAIN) < seconds(form) && push!(held, choice)
     end
-    return sort!(held; by = seconds, alg = MergeSort)
+    return held
 end
 
 # The columns that a tile of an `x` of `TB` has a multiple of, whether one of
@@ -1413,10 +1413,17 @@ const HOST_RUN_BYTES = 64
 # rows on NPU2 (Strix), 179 with 512 and 182 with 1024, and 200 without.
 const HELD_ROWS = (512, 256)
 
+# The bytes in a second of the header of a stage that is as large as what a memory
+# tile holds, which the cores wait for. Of 17 products that were timed with 256 and 512
+# rows on NPU2 (Strix), 16 were as fast or faster with 512, and the one with tiles
+# of 128 columns 7% slower: at this rate the estimate has 512 for the former alone
+# where it saves more than `HOLD_GAIN`.
+const HEADER_BYTE_RATE = 1.44e10
+
 # How much less a product has to take by the estimate for a memory tile to hold
 # tiles of `x`: a design of its own is built for that, which takes most of a
 # minute, and the one without it runs `x` of any number of rows.
-const HOLD_GAIN = 0.04
+const HOLD_GAIN = 0.02
 
 # How many times as long the streams and the cores take for a round of a column
 # that has more parts of transfers than a shim tile has buffer descriptors, as
@@ -1593,7 +1600,7 @@ function int8_time(form::DenseForm, M::Int, K::Int, N::Int, cols::Int, rounds::I
     if held > 0
         # The runs that are saved, and the header of the stage, which is an object of a row.
         saved = rounds * CORE_ROWS * columns * max(K / max(form.Kp, HOST_RUN_BYTES) - K / held, 0)
-        moved += held * form.tn / WEIGHT_BYTE_RATE - saved * HOST_RUN_TIME
+        moved += held * form.tn / HEADER_BYTE_RATE - saved * HOST_RUN_TIME
     end
     return moved + descriptors * PART_TIME + cols * transfers * TRANSFER_TIME + between + LAUNCH_TIME + copied
 end
