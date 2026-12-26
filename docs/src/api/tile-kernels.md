@@ -26,6 +26,8 @@ NPUTile.Constant
 NPUTile.TileArray
 NPUTile.QuantizedTileArray
 NPUTile.QuantizedTile
+NPUTile.BFP16TileArray
+NPUTile.BFP16Tile
 NPUTile.design
 ```
 
@@ -42,7 +44,7 @@ NPUTile.PaddingMode
 NPUTile.extract
 NPUTile.insert
 NPUTile.rsqrt
-NPUTile.muladd_fast
+NPUTile.bfp16
 ```
 
 `nt.Tile` is IRON's [`Tile`](@ref).

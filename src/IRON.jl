@@ -143,11 +143,12 @@ include("tile/NPUTile.jl")
 using .NPUTile: nt
 # What the compiler of tile kernels reads and emits of the language.
 using .NPUTile: TileArray, QuantizedTileArray, QuantizedTile, Constant, block_id, block_count, array_size, tile_overlap, load_tile, store_tile, new_tile, filled_tile, tile_copy, tile_moved, tile_view, tile_mac, tile_extract, tile_insert
-using .NPUTile: BlockFloat, decoded, mac_decoded!, mac_code!, mac_work, layout_work, in_blocks!, in_columns!, mac_strips!, strip_load, strip_store!, strip_word, column_word, clear_rows!, clear_column_rows!, clear_strip_rows!, copy_elements!, copy_part!, contiguous, default_tiles, default_grid, preferred_kernel, candidate_tiles
+using .NPUTile: BFP16TileArray, BlockFloat, convert_blocks!, converted_blocks!, decoded, mac_decoded!, mac_code!, mac_work, layout_work, in_blocks!, in_columns!, mac_strips!, strip_load, strip_store!, strip_word, column_word, clear_rows!, clear_column_rows!, clear_strip_rows!, copy_elements!, copy_part!, contiguous, default_tiles, default_grid, preferred_kernel, candidate_tiles
 include("tile/dialect.jl")
 include("tile/analysis.jl")
 include("tile/arguments.jl")
 include("tile/lower.jl")
+include("tile/blocks.jl")
 include("tile/motion.jl")
 include("tile/repeats.jl")
 include("tile/layouts.jl")

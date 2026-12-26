@@ -532,6 +532,7 @@ function tile_kernel_ir(@nospecialize(f), @nospecialize(argtypes); splice = noth
     RegionIR.batch!(ir) do
         convert_calls!(ir)
         carry_tiles!(ir)
+        join_conversions!(ir)
         RegionIR.setlayer!(ir, TileKernelLayer(distinct))
     end
     problems = String[string(problem, " (", kernel_line(ir, op), ")") for (op, problem) in RegionIR.layer_problems(ir.ext, ir)]

@@ -203,7 +203,7 @@ its arguments as they are.
 |:--|:--|
 | `zeros(T, dims...)`, `ones(T, dims...)`, `fill(x, dims...)` | a new tile |
 | `muladd(a, b, c)` | `a * b + c`, for `BFloat16` matrices with a `Float32` sum, and for `Int8` matrices with an `Int32` sum. `b` and `c` may be vectors. `a` may be a tile in low precision (see below) |
-| [`nt.muladd_fast`](@ref)`(a, b, c)` | `a * b + c` of `BFloat16` matrices with a `Float32` sum, many times faster and off by about 1%: groups of 8 numbers of `a` and `b` are rounded to one exponent. For products that tolerate that |
+| [`nt.bfp16`](@ref)`(a; dims)` | a `BFloat16` matrix rounded to block floating point, a factor of much faster products that are off by about 1% (see [Products in block floating point](@ref)) |
 | `a * b` | the product of a `BFloat16` matrix and a matrix or a vector, as `BFloat16` |
 | `f.(a, b, ...)` | a broadcast. Operands are tiles of the result's shape, of one column, of one row, or numbers. A number takes the element type of the tile it is with: `t .* 2.0f0` of a `BFloat16` tile is `BFloat16` |
 | `a + b`, `a - b`, `-a`, `a * s`, `a / s`, `map(f, a, b...)` | the broadcast each is, for a number `s` |
@@ -332,6 +332,57 @@ A matrix whose rows are not a multiple of 64 is stored with its last 64 rows
 as the last tile. Load it with `edge = :overlap` along the rows, and store
 what is computed from it in the same way.
 [`nt.dense_parts!`](@ref) is such a kernel.
+
+## Products in block floating point
+
+The vector unit multiplies much faster if 8 numbers share an exponent, a format
+called `bfp16ebs8`. A kernel rounds its tiles to it with [`nt.bfp16`](@ref):
+
+```julia
+for p in 1:nt.num_tiles(W, 2, (M, K))
+    w = nt.bfp16(nt.load(W, (i, p), (M, K)); dims = 2)
+    xs = nt.bfp16(nt.load(x, (p, j), (K, N)); dims = 1)
+    acc = muladd(w, xs, acc)
+end
+```
+
+Each group of 8 lies along the dimension that the product sums over, so `dims` is 2
+for the first factor and 1 for the second. The result is an
+[`nt.BFP16Tile`](@ref). `muladd`, `*` and `mul!` take two of them, and it is an
+error to multiply one by a tile that is not converted: nothing but `nt.bfp16`
+rounds. The sums are in `Float32`. One core multiplies tiles of 64 x 64 by 64 x 64
+in about 2,600 cycles, both conversions included, and in about 26,000 without
+blocks. A kernel is only faster by that much if it waits for the products, and not
+for its tiles to arrive.
+
+The largest of 8 numbers sets their exponent, and each keeps 7 bits and a sign:
+
+- For normally distributed factors the result is off by about 1%, as the norm of
+  the error over the norm of the result.
+- An outlier takes the precision of the 7 numbers next to it. Those smaller than
+  1/256 of it become zero.
+- An infinity, a NaN or the largest `BFloat16` makes all 8 NaN.
+
+A conversion that only the next product uses costs little memory. One that several
+products use, or that is written before a loop, is made once and kept.
+`BFloat16.(t)` converts back without rounding; only numbers below `2^-126` become
+zero.
+
+Weights can be converted ahead of time, on the host, which saves the conversion on
+the core and nearly half of the transfer:
+
+```julia
+blocks = BFP16Array(weights; dims = 2)         # indexes as the rounded values
+W = BFP16Array(NPUArray(blocks))               # what a launch is given
+w = nt.load(W, (i, p), (64, 64))               # in the kernel: an `nt.BFP16Tile`
+```
+
+Tiles of a [`BFP16Array`](@ref) have a multiple of 32 numbers along `dims` and of 16
+along the other dimension. Fill a matrix up with zeros to whole tiles on the host:
+arrays that tiles reach past are copied to padded ones in every launch, which can
+take longer than the product. This is not one of the MX formats of
+[Operands in lower precision](@ref): those are for storage, with 32 numbers to a
+scale, and are decoded to `BFloat16` before they are multiplied.
 
 ## Library kernels
 

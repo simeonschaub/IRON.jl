@@ -78,7 +78,7 @@ function candidates end
 function design end
 function report end
 
-public Tile, TileArray, QuantizedTileArray, QuantizedTile, Constant, PaddingMode, bid, num_blocks, num_tiles, load, store, eachtile, extract, insert, rsqrt, muladd_fast
+public Tile, TileArray, QuantizedTileArray, QuantizedTile, BFP16TileArray, Constant, PaddingMode, bid, num_blocks, num_tiles, load, store, eachtile, extract, insert, rsqrt, bfp16, BFP16Tile
 public default_tiles, default_grid, preferred_kernel, candidate_tiles, candidates, design, report
 
 end # module NPUTile

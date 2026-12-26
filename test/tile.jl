@@ -673,21 +673,92 @@ module TileKernels
     end
 
     # Products of factors that are rounded to block floating point.
-    function fast_product!(y, a, b, parts::Int, tiles)
+    function block_product!(y, a, b, parts::Int, tiles)
         tm, tn, Kp = tiles
         j = nt.bid(1)
         acc = zeros(Float32, tm, tn)
         for p in 1:parts
-            acc = nt.muladd_fast(nt.load(a, (1, p), (tm, Kp)), nt.load(b, (p, j), (Kp, tn)), acc)
+            A = nt.bfp16(nt.load(a, (1, p), (tm, Kp)); dims = 2)
+            B = nt.bfp16(nt.load(b, (p, j), (Kp, tn)); dims = 1)
+            acc = muladd(A, B, acc)
         end
         nt.store(y, (1, j), acc)
         return nothing
     end
-    # With `vsrs` in the same core, which rounds halves up.
-    function fast_and_shifted!(y, z, a, b, tiles)
+    # The second factor is converted once for the tiles of rows of the first, which
+    # two products use.
+    function kept_blocks!(y, z, a, b, bands::Int, tiles)
         tm, tn, K = tiles
         j = nt.bid(1)
-        nt.store(y, (1, j), nt.muladd_fast(nt.load(a, (1, 1), (tm, K)), nt.load(b, (1, j), (K, tn)), zeros(Float32, tm, tn)))
+        B = nt.bfp16(nt.load(b, (1, j), (K, tn)); dims = 1)
+        for i in 1:bands
+            A = nt.bfp16(nt.load(a, (i, 1), (tm, K)); dims = 2)
+            c = mul!(zeros(Float32, tm, tn), A, B)
+            nt.store(y, (i, j), c .* 2.0f0)
+            nt.store(z, (i, j), A * B)
+        end
+        return nothing
+    end
+    # What is converted is changed before the product, in a kernel that converts first.
+    function changed_after_blocks!(y, a, b, tiles)
+        tm, tn, K = tiles
+        j = nt.bid(1)
+        t = nt.load(b, (1, j), (K, tn))
+        B = nt.bfp16(t; dims = 1)
+        t[1, 1] = BFloat16(0)
+        acc = muladd(nt.bfp16(nt.load(a, (1, 1), (tm, K)); dims = 2), B, zeros(Float32, tm, tn))
+        nt.store(y, (1, j), acc)
+        return nothing
+    end
+    # The first rows of a tile, which are not contiguous.
+    function blocks_of_part!(y, a, b, tiles)
+        tm, tn, K, U = tiles
+        j = nt.bid(1)
+        A = nt.bfp16(nt.extract(nt.load(a, (1, 1), (tm, K)), (1, 1), (tm, U)); dims = 2)
+        B = nt.bfp16(nt.extract(nt.load(b, (1, j), (K, tn)), (1, 1), (U, tn)); dims = 1)
+        nt.store(y, (1, j), muladd(A, B, zeros(Float32, tm, tn)))
+        return nothing
+    end
+    # The bytes of the blocks, and the numbers that they are.
+    function rounded_to_blocks!(y, z, x, D, tiles)
+        i = nt.bid(1)
+        at = D == 1 ? (1, i) : (i, 1)
+        t = nt.bfp16(nt.load(x, at, tiles); dims = D)
+        nt.store(y, (1, i), t.blocks)
+        nt.store(z, at, BFloat16.(t))
+        return nothing
+    end
+    # Factors that are in blocks already, or converted.
+    function loaded_blocks!(y, a, b, parts::Int, tiles)
+        tm, tn, Kp = tiles
+        in_blocks(t::nt.BFP16Tile, dims) = t
+        in_blocks(t, dims) = nt.bfp16(t; dims)
+        i, j = nt.bid(1), nt.bid(2)
+        acc = zeros(Float32, tm, tn)
+        for p in 1:parts
+            A = in_blocks(nt.load(a, (i, p), (tm, Kp)), 2)
+            acc = muladd(A, in_blocks(nt.load(b, (p, j), (Kp, tn)), 1), acc)
+        end
+        nt.store(y, (i, j), acc)
+        return nothing
+    end
+    function numbers_of_blocks!(y, x, D, tiles)
+        at = D == 1 ? (1, nt.bid(1)) : (nt.bid(1), 1)
+        nt.store(y, at, BFloat16.(nt.load(x, at, tiles)))
+        return nothing
+    end
+    # `f` of tiles of `M x K`, `K x N` and `M x N`, for calls that are errors.
+    function with_tiles!(y, a, b, f::F, tiles) where {F}
+        tm, tn, K = tiles
+        f(nt.load(a, (1, 1), (tm, K)), nt.load(b, (1, nt.bid(1)), (K, tn)), zeros(Float32, tm, tn))
+        nt.store(y, (1, nt.bid(1)), zeros(Float32, tm, tn))
+        return nothing
+    end
+    # With `vsrs` in the same core, which rounds halves up.
+    function blocks_and_shifted!(y, z, a, b, tiles)
+        tm, tn, K = tiles
+        j = nt.bid(1)
+        nt.store(y, (1, j), muladd(nt.bfp16(nt.load(a, (1, 1), (tm, K)); dims = 2), nt.bfp16(nt.load(b, (1, j), (K, tn)); dims = 1), zeros(Float32, tm, tn)))
         t = Tile{Int8}(undef, 32, 1)
         vstore!(vsrs(Vec{32, Int8}, Vec{32, Int32}(Int32(3)), Int32(1)), t, 1)
         nt.store(z, (1, j), t)
@@ -1286,22 +1357,70 @@ end
         @test occursin("while the part is still read", kernel_error(() -> plan(TileKernels.tile_changed!, Tuple{B2, B2})))
     end
 
-    @testset "`nt.muladd_fast` takes some tiles only" begin
+    @testset "tiles in block floating point" begin
         B2, F2 = A(2), nt.TileArray{Float32, 2}
-        kernel(tiles, y = F2, a = B2, b = B2) = IRON.tile_kernel(TileKernels.fast_product!, Tuple{y, a, b, Int, typeof(nt.Constant(tiles))})
-        allowed = "`M` and `N` multiples of 16 and `K` a multiple of 8"
-        for tiles in ((24, 16, 32), (16, 8, 32), (16, 16, 36))
-            @test occursin(allowed, kernel_error(() -> kernel(tiles)))
-        end
-        @test occursin("matrices of `BFloat16`", kernel_error(() -> kernel((16, 16, 32), F2, F2)))
+        plan(f, T) = (kernel = IRON.tile_kernel(f, T); IRON.core_plan(kernel, IRON.design_streams([kernel])))
+        sizes(core) = sort!([(eltype(T), length(T)) for T in core.buffers]; by = string)
         # The sums are in blocks from the product on, and in columns for the store.
-        made = kernel((32, 16, 24))
-        core = IRON.core_plan(made, IRON.design_streams([made]))
+        product(tiles...) = plan(TileKernels.block_product!, Tuple{F2, B2, B2, Int, typeof(nt.Constant(tiles))})
+        core = product(32, 16, 24)
         @test [to for (_, list) in core.conversions for (_, to) in list] == [:columns]
+        # The product converts both factors, the first in parts of 64 columns.
+        @test sizes(product(32, 32, 128)) == [(Float32, 32 * 8), (Int8, 64 * 32 * 9 ÷ 8), (Int8, 128 * 32 * 9 ÷ 8)]
+        # A tile that several products use is converted once, and so is one before a loop.
+        kept = plan(TileKernels.kept_blocks!, Tuple{F2, B2, B2, B2, Int, typeof(nt.Constant((32, 16, 128)))})
+        found = sizes(kept)
+        @test (BFP16{1}, 16 * 128 * 9 ÷ 8) in found && (BFP16{2}, 32 * 128 * 9 ÷ 8) in found && all(n -> first(n) !== Int8, found)
+        conversions(core) = (n = Ref(0); IRON.RegionIR.walk(op -> n[] += IRON.called(core.kernel.ir, op) === IRON.convert_blocks!, core.kernel.ir); n[])
+        @test conversions(kept) == 2 && conversions(core) == 0
+        @test conversions(plan(TileKernels.changed_after_blocks!, Tuple{F2, B2, B2, typeof(nt.Constant((16, 16, 32)))})) == 1
+        @test conversions(plan(TileKernels.blocks_of_part!, Tuple{F2, B2, B2, typeof(nt.Constant((16, 16, 64, 40)))})) == 0
         shifted = IRON.tile_kernel(
-            TileKernels.fast_and_shifted!, Tuple{F2, nt.TileArray{Int8, 2}, B2, B2, typeof(nt.Constant((16, 16, 32)))},
+            TileKernels.blocks_and_shifted!, Tuple{F2, nt.TileArray{Int8, 2}, B2, B2, typeof(nt.Constant((16, 16, 32)))},
         )
         @test_throws "round halves in two ways" IRON.generate_mlir(IRON.canonical_program(IRON.kernels_design([shifted])))
+        # Blocks of the host are used where the stream has them.
+        host(A) = NPUArray{eltype(A), ndims(A)}(nothing, collect(A))
+        blocks(D, dims...) = BFP16Array(host(parent(BFP16Array(ones(Float32, dims...); dims = D))))
+        call(a, b, tiles) = IRON.tile_call(TileKernels.loaded_blocks!, (host(zeros(Float32, 32, 32)), a, b, 1, nt.Constant(tiles)); grid = (1, 2))
+        loaded = IRON.analyzed(call(blocks(2, 32, 96), blocks(1, 96, 32), (32, 16, 96)))
+        core = IRON.core_plan(loaded, IRON.design_streams([loaded]))
+        @test all(T -> eltype(T) === Float32, core.buffers) && conversions(core) == 0
+        @test sort!([a.shape for a in loaded.accesses if a.kind === :load]) == [[96 ÷ 8 * 144, 1], [96 ÷ 8 * 144, 2]]
+        # A tile of 48 numbers along the exponents, and one of 24 columns.
+        for tiles in ((32, 16, 48), (32, 24, 96))
+            @test occursin("a multiple of 32 numbers along `Dim`", kernel_error(() -> IRON.analyzed(call(blocks(2, 32, 96), blocks(1, 96, 32), tiles))))
+        end
+
+        function message(f, tiles = (16, 16, 32))
+            return kernel_error(() -> IRON.tile_kernel(TileKernels.with_tiles!, Tuple{F2, B2, B2, typeof(f), typeof(nt.Constant(tiles))}))
+        end
+        first_of(a) = nt.bfp16(a; dims = 2)
+        second_of(b) = nt.bfp16(b; dims = 1)
+        @test occursin("`dims = 1` or `dims = 2`", message((a, b, c) -> nt.bfp16(a)))
+        @test occursin("`dims = 1` or `dims = 2`", message((a, b, c) -> nt.bfp16(a; dims = 3)))
+        @test occursin("known when the kernel is compiled", message((a, b, c) -> nt.bfp16(a; dims = nt.bid(1))))
+        @test occursin("matrix of `BFloat16`", message((a, b, c) -> nt.bfp16(c; dims = 1)))
+        @test occursin("matrix of `BFloat16`", message((a, b, c) -> nt.bfp16(second_of(b); dims = 1)))
+        for tiles in ((24, 16, 32), (16, 16, 36))
+            @test occursin("a multiple of 8 numbers along `dims`", message((a, b, c) -> first_of(a), tiles))
+        end
+        # Exponents along the wrong dimension, of either factor.
+        @test occursin("the first factor", message((a, b, c) -> muladd(nt.bfp16(a; dims = 1), second_of(b), c), (16, 16, 32)))
+        @test occursin("the second factor", message((a, b, c) -> muladd(first_of(a), nt.bfp16(b; dims = 2), c)))
+        @test occursin("the second factor", message((a, b, c) -> first_of(a) * nt.bfp16(b; dims = 2)))
+        # No factor is converted unasked.
+        for f in (muladd, (a, b, c) -> a * b, (a, b, c) -> mul!(c, a, b), (a, b, c) -> mul!(c, a, b, true, true))
+            @test occursin("rounds none by itself", message((a, b, c) -> f(first_of(a), b, c)))
+            @test occursin("rounds none by itself", message((a, b, c) -> f(a, second_of(b), c)))
+        end
+        # Sizes that do not fit, and sums that are not of `Float32`.
+        @test occursin("`M x K` and `K x N`", message((a, b, c) -> muladd(first_of(a), second_of(a), c), (16, 16, 32)))
+        @test occursin("`M x K` and `K x N`", message((a, b, c) -> muladd(first_of(a), second_of(b), zeros(Float32, 32, 16))))
+        @test occursin("`M x K` and `K x N`", message((a, b, c) -> muladd(first_of(a), second_of(b), BFloat16.(c))))
+        # Nothing else is done with the numbers in it.
+        @test occursin("has no parts and no elements", message((a, b, c) -> first_of(a)[1, 1]))
+        @test occursin("has no parts and no elements", message((a, b, c) -> nt.extract(first_of(a), (1, 1), (16, 16))))
     end
 
     @testset "the layouts of tiles" begin
@@ -1984,41 +2103,99 @@ if npu_present()
             end
         end
 
-        @testset "products in block floating point" begin
-            # Every 8 numbers along the first dimension as multiples of 1/64 of
-            # the power of two at or below the largest, of 8 bits.
-            function blocks(X)
-                out = zeros(size(X))
-                for r in Iterators.partition(axes(X, 1), 8), j in axes(X, 2)
-                    group = Float64.(X[r, j])
-                    unit = 2.0^(exponent(maximum(abs, group)) - 6)
-                    any(v -> round(v / unit) > 127 || round(v / unit) < -128, group) && (unit *= 2)
-                    out[r, j] = round.(group ./ unit) .* unit
-                end
-                return out
+        @testset "tiles in block floating point" begin
+            # The core rounds as the host does, bit for bit, and back exactly, but for
+            # what is below `2^-126`: numbers of any magnitude, halves, outliers and
+            # what is special.
+            flushed(v) = abs(v) < floatmin(Float32) ? 0.0f0 : v
+            any_bits(n) = reinterpret.(Core.BFloat16, rand(rng, UInt16, n))
+            special = Core.BFloat16[0, -0.0f0, Inf32, NaN32, 1, prevfloat(BFloat16(2)), floatmax(BFloat16), -floatmax(BFloat16), floatmin(BFloat16), nextfloat(BFloat16(0))]
+            groups = Any[
+                vec(BFloat16.(randn(rng, Float32, 64, 32) .* 2.0f0 .^ rand(rng, -9:9, 64, 32))),
+                BFloat16.(vec([i == 1 ? 1.0f0 + g / 128 : rand(rng, (-1, 1)) * (2 * rand(rng, 0:63) + 1) / 2.0f0^rand(rng, 7:9) for i in 1:8, g in 0:127])),
+                any_bits(2048), rand(rng, special[1:6], 512), rand(rng, special[[1, 2, 5, 7, 8, 9, 10]], 512),
+            ]
+            # NaNs whose mantissas round up, as their bits: a conversion would change them.
+            nans = zeros(UInt16, 8, 128)
+            nans[3, :] = rand(rng, UInt16[0x7fff, 0xffff, 0x7f81, 0xffc0], 128)
+            nans[5, 65:128] = rand(rng, UInt16[0x7fff, 0xffff, 0x3f80], 64)
+            push!(groups, collect(reinterpret(Core.BFloat16, vec(nans))))
+            values = reshape(reduce(vcat, groups), 64, :)
+            count = size(values, 2) ÷ 16
+            for D in (1, 2)
+                x = D == 1 ? values : permutedims(values)
+                want, tiles = BFP16Array{2, D}(x), D == 1 ? (64, 16) : (16, 64)
+                y, z = NPUArray{BFP16{D}}(undef, size(parent(want))...), NPUArray{BFloat16}(undef, size(x)...)
+                quiet(() -> @npu grid = (count,) TileKernels.rounded_to_blocks!(y, z, NPUArray(x), nt.Constant(D), nt.Constant(tiles)))
+                @test reinterpret(UInt8, Array(y)) == reinterpret(UInt8, parent(want))
+                @test isequal(flushed.(Float32.(Array(z))), flushed.(Float32.(BFloat16.(want))))
             end
-            function fast(X, Y, tiles)
-                M, N = size(X, 1), size(Y, 2)
-                y = NPUArray{Float32}(undef, M, N)
-                parts, grid = size(X, 2) ÷ tiles[3], (N ÷ tiles[2],)
-                quiet(() -> @npu grid = grid TileKernels.fast_product!(y, NPUArray(X), NPUArray(Y), parts, nt.Constant(tiles)))
+
+            ints16(dims...) = BFloat16.(rand(rng, -9:9, dims...))
+            # The product of the rounded factors, up to how the sums are rounded.
+            close(got, X, Y) = all(isapprox.(got, Float64.(X) * Float64.(Y); rtol = 1.0e-5, atol = 1.0e-2))
+            function blocked(X, Y, tiles)
+                y = NPUArray{Float32}(undef, size(X, 1), size(Y, 2))
+                parts, grid = size(X, 2) ÷ tiles[3], (size(Y, 2) ÷ tiles[2],)
+                quiet(() -> @npu grid = grid TileKernels.block_product!(y, NPUArray(X), NPUArray(Y), parts, nt.Constant(tiles)))
                 return Array(y)
             end
             for (tiles, parts) in (((32, 32, 72), 1), ((48, 16, 40), 2))
                 M, tn, Kp = tiles
                 K, N = parts * Kp, 4 * tn
                 # Small integers are the same numbers in blocks.
-                X, Y = ints(M, K), ints(K, N)
-                @test fast(X, Y, tiles) == Float32.(X) * Float32.(Y)
+                X, Y = ints16(M, K), ints16(K, N)
+                @test blocked(X, Y, tiles) == Float32.(X) * Float32.(Y)
                 # Others are rounded, some of them to 0 for an outlier.
                 X, Y = BFloat16.(randn(rng, Float32, M, K)), BFloat16.(randn(rng, Float32, K, N))
                 X[3, 5], Y[K, 2] = 1000, -300
-                want = permutedims(blocks(permutedims(X))) * blocks(Y)
-                @test all(isapprox.(fast(X, Y, tiles), want; rtol = 1.0e-5, atol = 1.0e-2))
-                @test !isapprox(want, Float64.(X) * Float64.(Y); rtol = 1.0e-3)
+                @test close(blocked(X, Y, tiles), BFP16Array(X; dims = 2), BFP16Array(Y; dims = 1))
+                @test !isapprox(Float64.(BFP16Array(X; dims = 2)) * Float64.(BFP16Array(Y; dims = 1)), Float64.(X) * Float64.(Y); rtol = 1.0e-3)
                 X[M, 9] = Inf
-                got = fast(X, Y, tiles)
+                got = blocked(X, Y, tiles)
                 @test all(isnan, got[M, :]) && all(isfinite, got[1:(M - 1), :])
+            end
+
+            # A conversion that is kept, one of a tile that changes afterwards, and of a part.
+            X, Y = ints16(64, 128), ints16(128, 64)
+            product = Float32.(X) * Float32.(Y)
+            y, z = NPUArray{Float32}(undef, 64, 64), NPUArray{BFloat16}(undef, 64, 64)
+            quiet(() -> @npu grid = (4,) TileKernels.kept_blocks!(y, z, NPUArray(X), NPUArray(Y), 2, nt.Constant((32, 16, 128))))
+            @test Array(y) == 2 .* product && Array(z) == BFloat16.(product)
+            X, Y = ints16(16, 32), ints16(32, 64)
+            y = NPUArray{Float32}(undef, 16, 64)
+            quiet(() -> @npu grid = (4,) TileKernels.changed_after_blocks!(y, NPUArray(X), NPUArray(Y), nt.Constant((16, 16, 32))))
+            @test Array(y) == Float32.(X) * Float32.(Y)
+            X, Y = ints16(16, 64), ints16(64, 64)
+            quiet(() -> @npu grid = (4,) TileKernels.blocks_of_part!(y, NPUArray(X), NPUArray(Y), nt.Constant((16, 16, 64, 40))))
+            @test Array(y) == Float32.(X[:, 1:40]) * Float32.(Y[1:40, :])
+        end
+
+        @testset "arrays in block floating point" begin
+            M, K, N = 128, 192, 64
+            X, Y = randn(rng, Float32, M, K), randn(rng, Float32, K, N)
+            A, B = BFP16Array{2, 2}(X), BFP16Array{2, 1}(Y)
+            a, b = BFP16Array(NPUArray(A)), BFP16Array(NPUArray(B))
+            want = Float64.(A) * Float64.(B)
+            # Tiles of several sizes of one array, and past its end.
+            for tiles in ((32, 16, 96), (16, 32, 64), (32, 64, 32), (32, 32, 128))
+                rows = 1:(4 * tiles[1])
+                y = NPUArray{Float32}(undef, length(rows), N)
+                parts, grid = cld(K, tiles[3]), (4, N ÷ tiles[2])
+                quiet(() -> @npu grid = grid TileKernels.loaded_blocks!(y, a, b, parts, nt.Constant(tiles)))
+                @test all(isapprox.(Array(y), want[rows, :]; rtol = 1.0e-5, atol = 1.0e-5))
+            end
+            # One factor in blocks, and the other converted.
+            y = NPUArray{Float32}(undef, M, N)
+            tiles, x16, y16 = (32, 16, 96), BFloat16.(X), BFloat16.(Y)
+            quiet(() -> @npu grid = (4, 4) TileKernels.loaded_blocks!(y, a, NPUArray(y16), 2, nt.Constant(tiles)))
+            @test all(isapprox.(Array(y), Float64.(A) * Float64.(BFP16Array(y16; dims = 1)); rtol = 1.0e-5, atol = 1.0e-5))
+            quiet(() -> @npu grid = (4, 4) TileKernels.loaded_blocks!(y, NPUArray(x16), b, 2, nt.Constant(tiles)))
+            @test all(isapprox.(Array(y), Float64.(BFP16Array(x16; dims = 2)) * Float64.(B); rtol = 1.0e-5, atol = 1.0e-5))
+            for (D, x, all_of, tiles, grid) in ((1, b, B, (192, 16), (4,)), (2, a, A, (16, 192), (8,)))
+                z = NPUArray{BFloat16}(undef, size(x)...)
+                quiet(() -> @npu grid = grid TileKernels.numbers_of_blocks!(z, x, nt.Constant(D), nt.Constant(tiles)))
+                @test Array(z) == BFloat16.(all_of)
             end
         end
 
