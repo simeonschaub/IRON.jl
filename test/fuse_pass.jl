@@ -1196,31 +1196,13 @@ end
 
 # A fused function is one list of stages for the types of its arguments.
 @fuse pass_layer!(h, l, x) = (h .= BFloat16.(pass_relu.(l.W * x .+ l.b)); h)
-@fuse function pass_network!(hs, layers, x)
-    for (h, l) in zip(hs, layers)
-        x = pass_layer!(h, l, x)
-    end
-    return x
-end
-@fuse function pass_counted!(hs, layers, x)
-    last = 0
-    for (i, l) in enumerate(layers)
-        x = pass_layer!(hs[i], l, x)
-        last = i
-    end
-    return x, last
-end
-@fuse function pass_counted_zip!(hs, layers, x)
-    last = 0
-    for (i, (h, l)) in enumerate(zip(hs, layers))
-        x = pass_layer!(h, l, x)
-        last += i - last
-    end
-    return x, last
-end
-@fuse function pass_nested_loops!(hs, layers, x)
-    for h in hs
-        for l in layers
+@fuse pass_network!(hs, layers, x) = foldl((x, (h, l)) -> pass_layer!(h, l, x), zip(hs, layers); init = x)
+# Several values: the state is a tuple.
+@fuse pass_counted_zip!(hs, layers, x) =
+    foldl(((x, last), (i, (h, l))) -> (pass_layer!(h, l, x), i), enumerate(zip(hs, layers)); init = (x, 0))
+@fuse function pass_nested_folds!(hs, layers, x)
+    foreach(hs) do h
+        foreach(layers) do l
             h .= BFloat16.(l.W * x)
         end
     end
@@ -1238,10 +1220,9 @@ end
     end
     return h
 end
-@fuse function pass_broken_loop!(hs, layers, x)
+@fuse function pass_tuple_loop!(hs, layers, x)
     for (h, l) in zip(hs, layers)
         x = pass_layer!(h, l, x)
-        size(x, 1) > 8 && break
     end
     return x
 end
@@ -1261,8 +1242,8 @@ end
     hs = (pass_array(BFloat16, 16, 32), pass_array(BFloat16, 16, 32), pass_array(BFloat16, 16, 32))
     layer(T = BFloat16) = (W = pass_array(T, 16, 16), b = pass_array(BFloat16, 16))
     same = (layer(), layer(), layer())
-    # A `for` loop over tuples is a stage for each element: with layers of
-    # one type, and of different types.
+    # `foldl` over tuples is a stage for each element: with layers of one
+    # type, and of different types.
     for layers in (same, (layer(), (W = pass_array(BFloat16, 16, 16), b = 2.0f0), layer()))
         code = pass_code(pass_network!, hs, layers, x)
         @test length(code.stages) == 3 && !occursin("core.loop", code.lowered)
@@ -1278,23 +1259,17 @@ end
     # `enumerate` of `zip`, as stages.
     (result, n), lists = pass_lists(() -> pass_counted_zip!(hs, same, x))
     @test result === hs[3] && n == 3 && length(only(lists)) == 3
-    # A loop in a fused block, which assigns a variable of the code around it.
+    # A fold in a fused block.
     x1 = let hs = hs, same = same, x = x
         () -> @fuse begin
-            h = x
-            for (y, l) in zip(hs, same)
-                h = pass_layer!(y, l, h)
-            end
+            h = foldl((h, (y, l)) -> pass_layer!(y, l, h), zip(hs, same); init = x)
             h
         end
     end
     result, lists = pass_lists(x1)
     @test result === hs[3] && length(only(lists)) == 3
-    # A variable that the loop assigns is one of the function afterwards.
-    (result, n), lists = pass_lists(() -> pass_counted!(hs, same, x))
-    @test result === hs[3] && n == 3 && length(only(lists)) == 3
-    # A loop in a loop.
-    _, lists = pass_lists(() -> pass_nested_loops!(hs[1:2], same, x))
+    # `foreach` in `foreach`.
+    _, lists = pass_lists(() -> pass_nested_folds!(hs[1:2], same, x))
     @test length(only(lists)) == 6
     # The same function with arrays of the host.
     host = ((W = rand(Float32, 4, 4), b = rand(Float32, 4)), (W = rand(Float32, 4, 4), b = rand(Float32, 4)))
@@ -1303,11 +1278,12 @@ end
     rounded(a) = Float32.(BFloat16.(a))
     @test isempty(lists) && result == rounded(pass_relu.(host[2].W * rounded(pass_relu.(host[1].W * hx .+ host[1].b)) .+ host[2].b))
 
-    # A loop over anything else is an error that says which loops are stages.
-    @test_throws r"the stage at .*fuse_pass.jl:\d+.* is in a loop.*make the layers a tuple"s pass_lists(() -> pass_vector_loop!(collect(hs), collect(same), x))
-    @test_throws r"the stage at .*fuse_pass.jl:\d+.* is in a loop" pass_lists(() -> pass_range_loop!(hs[1], same[1], x, 2))
-    # A loop over a tuple that a value of the call ends early has its stages in branches.
-    @test_throws r"the stage at .*fuse_pass.jl:\d+.* is in a branch on a value" pass_lists(() -> pass_broken_loop!(hs, same, x))
+    # A stage in a loop is an error that shows the form to write: over a
+    # tuple, a `Vector` and a range.
+    in_loop = r"the stage at .*fuse_pass.jl:\d+.* is in a loop.*`x = foldl\(\(x, l\) -> l\(x\), layers; init = x\)`"s
+    @test_throws in_loop pass_lists(() -> pass_tuple_loop!(hs, same, x))
+    @test_throws in_loop pass_lists(() -> pass_vector_loop!(collect(hs), collect(same), x))
+    @test_throws in_loop pass_lists(() -> pass_range_loop!(hs[1], same[1], x, 2))
     # So is a stage in a branch on a value of the call.
     y, W = hs[1], same[1].W
     @test_throws r"the stage at .*fuse_pass.jl:\d+ is in a branch on a value that is known only when the function runs" pass_lists(() -> pass_branch!(y, W, x, true))
@@ -1342,9 +1318,7 @@ end
 end
 @fuse function pass_tried(ws, x)
     try
-        for w in ws
-            x = BFloat16.(pass_relu0.(w * x))
-        end
+        x = foldl((h, w) -> BFloat16.(pass_relu0.(w * h)), ws; init = x)
     catch
     end
     return x
@@ -1358,34 +1332,14 @@ end
     return BFloat16.((w * x) .* Float32(n))
 end
 @fuse pass_folded(ws, x) = foldl((h, w) -> BFloat16.(pass_relu0.(w * h)), ws; init = x)
-function pass_for_alone!(y, ws, x)
-    @fuse for w in ws
-        y .= BFloat16.(pass_relu0.(w * x))
-    end
-    return y
-end
 @noinline pass_first(a) = Array(a)[1]
 @fuse function pass_helper(w, x)
     y = BFloat16.(w * x)
     size(x, 2) == 32 || error("an element: ", pass_first(w))
     return y
 end
-@fuse function pass_stepped(ws, x)
-    for (i, w) in enumerate(ws)
-        i == 2 && continue
-        i > 3 && break
-        x = BFloat16.(pass_relu0.(w * x))
-    end
-    return x
-end
-
 pass_step(w, h) = BFloat16.(pass_relu0.(w * h))
-@fuse function pass_steps(ws, x)
-    for w in ws
-        x = pass_step(w, x)
-    end
-    return x
-end
+@fuse pass_steps(ws, x) = foldl((h, w) -> pass_step(w, h), ws; init = x)
 
 @testset "what the review of the strict rule found" begin
     W, x, b = pass_array(BFloat16, 16, 16), pass_array(BFloat16, 16, 32), pass_array(BFloat16, 16)
@@ -1410,29 +1364,17 @@ end
     @test_throws r"reads the global variable `Main\.(\w+\.)*PassGlobals.R` when the function runs" pass_code(pass_ref, W, x)
     @test length(pass_code(pass_constant, W, x).stages) == 1
     # A variable in a box is named.
-    @test_throws r"the variable `h` is assigned more than once and used by a function that is defined in the fused function" pass_code(pass_boxed, (W, W), x)
+    @test_throws r"the variable `h` is assigned more than once and used by a function that is defined in the fused function.*`foldl` returns the new value"s pass_code(pass_boxed, (W, W), x)
     # A `try` around stages is refused, and one without stages is not.
     @test_throws r"the stage at .*fuse_pass.jl:\d+ is in a `try`.*Catch errors in the function that calls"s pass_code(pass_tried, (W, W), x)
     @test length(pass_code(pass_tried_before, W, x).stages) == 1
-    # `foldl` over a few elements is a list, as inference unrolls it.
     @test length(pass_code(pass_folded, (W, W, W), x).stages) == 3
-    # A loop under `@fuse` without a block around it.
-    y = pass_array(BFloat16, 16, 32)
-    result, lists = pass_lists(() -> pass_for_alone!(y, (W, W), x))
-    @test result === y && length(only(lists)) == 2
-    # The copies of a loop are made anew when a method that they call is.
+    # The calls of a fold are made anew when a method that they call is.
     @test length(pass_code(pass_steps, (W, W, W), x).stages) == 3
     @eval pass_step(w, h) = BFloat16.(pass_relu0.(w * BFloat16.(w * h)))
     @test length(Base.invokelatest(pass_code, pass_steps, (W, W, W), x).stages) == 6
-    @eval @fuse function pass_steps(ws, x)
-        for w in Base.tail(ws)
-            x = pass_step(w, x)
-        end
-        return x
-    end
+    @eval @fuse pass_steps(ws, x) = foldl((h, w) -> pass_step(w, h), Base.tail(ws); init = x)
     @test length(Base.invokelatest(pass_code, pass_steps, (W, W, W), x).stages) == 4
-    # `continue` and `break` that the place in the tuple decides.
-    @test length(pass_code(pass_stepped, (W, W, W, W, W), x).stages) == 2
     # Code that the pass does not see, on the way to an error, reads an
     # array: that is an error which says so, and nothing was launched.
     @test length(pass_code(pass_helper, W, x).stages) == 1
@@ -1450,9 +1392,7 @@ struct PassDense{A, F}
 end
 (d::PassDense)(x) = BFloat16.(d.f.(d.w * x))
 @fuse function pass_keyword_branch(ls, x; flag = true)
-    for l in ls
-        flag && (x = l(x))
-    end
+    flag && (x = ls[1](x))
     return x
 end
 @fuse function pass_other_box(ls, x, flag::Bool)
@@ -1478,330 +1418,89 @@ end
     @test_throws r"the fused function `pass_keyword_branch` cannot be compiled" pass_code((ls, x) -> pass_keyword_branch(ls, x; flag = true), (d1, d2), x)
 end
 
-# `body`, a function of `names`, as it is written and with its loops peeled:
-# what both return or throw for `args`, and whether the peeled code is longer.
-function pass_peeled(body, names, args...)
-    plain = Core.eval(@__MODULE__, Expr(:->, Expr(:tuple, names...), body))
-    types = Tuple{map(Core.Typeof, args)...}
-    outcome(f) =
-    try
-        Base.invokelatest(f, map(deepcopy, args)...)
-    catch e
-        typeof(e)
-    end
-    code = Base.invokelatest(IRON.peeled_code, plain, types)
-    grown = length(code.code) > length(only(Base.invokelatest(code_lowered, plain, types)).code)
-    return outcome(plain), outcome(Base.invokelatest(IRON.peeled_function, plain, types)), grown, code
-end
+# Folds over tuples (see `src/fuse/folds.jl`).
+@fuse pass_fold(ls, x) = foldl((h, l) -> l(h), ls; init = x)
+@fuse pass_fold_first(xs) = foldl((h, l) -> l(h), xs)
+@fuse pass_fold_zip(ws, fs, x) = foldl((h, (w, f)) -> BFloat16.(f.(w * h)), zip(ws, fs); init = x)
+@fuse pass_fold_odd(ls, x) = foldl((h, (i, l)) -> isodd(i) ? l(h) : h, enumerate(ls); init = x)
+@fuse pass_fold_back(ls, x) = foldl((h, l) -> l(h), Iterators.reverse(ls); init = x)
+@fuse pass_fold_pairs(ls, x) = foldl((h, (name, l)) -> name === :skip ? h : l(h), pairs(ls); init = x)
+@fuse pass_map(ls, x) = last(map(l -> l(x), ls))
+@fuse pass_each!(hs, ls, x) = (foreach((h, l) -> (h .= BFloat16.(l.f.(l.w * x)); nothing), hs, ls); hs)
+@fuse pass_fold_twice(ls, x) = foldl((h, l) -> l(l(h)), ls; init = x)
+@fuse pass_fold_blocks(blocks, x) = foldl((h, block) -> foldl((h, l) -> l(h), block; init = h), blocks; init = x)
+pass_again(ls, x, n) = (x = foldl((h, l) -> l(h), ls; init = x); n <= 1 ? x : pass_again(ls, x, n - 1))
+@fuse pass_recurring(ls, x) = pass_again(ls, x, 2)
+pass_grow(l, x, acc, n) = n == 0 ? foldl((h, _) -> l(h), acc; init = x) : pass_grow(l, x, (acc, 1), n - 1)
+@fuse pass_growing(l, x) = pass_grow(l, x, (), 3)
 
-@testset "loops over tuples are peeled in the lowered code" begin
-    # A copy of the body for each element, in front of the loop.
-    a, b, _, code = pass_peeled(
-        quote
-            for v in vs
-                s += v; t = 2v
-            end
-            s
-        end, (:vs, :s), (1, 2.0, 3), 0
-    )
-    @test a === b === 6.0
-    @test count(stmt -> Meta.isexpr(stmt, :(=)) && Meta.isexpr(stmt.args[2], :call) && IRON.is_iterate(stmt.args[2].args[1]), code.code) == 5
-    # The lines of the copies are those of the body.
-    lines = [IRON.code_lines(code)[3i - 2] for i in eachindex(code.code) if Meta.isexpr(code.code[i], :(=)) && Meta.isexpr(code.code[i].args[2], :call, 3) && code.code[i].args[2].args[1] isa Core.SSAValue]
-    @test length(lines) == 8 && allequal(lines) && lines[1] > 0
-    # A loop over anything else is left as it is.
-    a, b, _, code = pass_peeled(
-        quote
-            for v in vs
-                s += v
-            end
-            s
-        end, (:vs, :s), [1, 2, 3], 0
-    )
-    @test a === b === 6 && length(IRON.tuple_loops(code.code)) == 1 && length(code.code) < 30
-    cases = Any[
-        # `zip`, `enumerate`, a `NamedTuple`, `pairs` and `Iterators.reverse`.
-        (
-            quote
-                n = 0
-                for (i, (a, b)) in enumerate(zip(as, bs))
-                    n += i * (a + b)
-                end
-                n
-            end, (:as, :bs), ((1, 2, 5), (3.0, 4)),
-        ),
-        (
-            quote
-                n = 0
-                for (i, (a, b)) in enumerate(zip(as, bs))
-                    n += i * (a + b)
-                end
-                n
-            end, (:as, :bs), ((), (3.0, 4)),
-        ),
-        (
-            quote
-                for (i, (a, (j, b)), c) in zip(ls, enumerate(enumerate(ms)), ks)
-                    s += i * a * j * b * c
-                end
-                s
-            end, (:ls, :ms, :ks, :s), ((1, 2, 3), (4.0, 5), (6, 7, 8, 9), 0),
-        ),
-        (
-            quote
-                for v in nt
-                    s += v
-                end
-                for (k, v) in pairs(nt)
-                    s += v * length(string(k))
-                end
-                for v in Iterators.reverse(nt)
-                    s = 2s + v
-                end
-                s
-            end, (:nt, :s), ((a = 1, bb = 2.0, c = 3), 0),
-        ),
-        # Loops that are left early, and loops in loops.
-        (
-            quote
-                for v in vs
-                    v > 1 && break
-                    s += v
-                end
-                s
-            end, (:vs, :s), ((1, 2, 3), 0),
-        ),
-        (
-            quote
-                for v in vs
-                    v == 2 && continue
-                    s += v
-                end
-                s
-            end, (:vs, :s), ((1, 2, 3.0), 0),
-        ),
-        (
-            quote
-                for v in vs
-                    v > 1 && return (s, v)
-                    s += v
-                end
-                s
-            end, (:vs, :s), ((1, 2, 3), 0),
-        ),
-        (
-            quote
-                for v in vs
-                    for w in v
-                        w > 2 && break
-                        s += w
-                    end
-                end
-                s
-            end, (:vs, :s), (((1, 2), (3.0, 1), (2,)), 0),
-        ),
-        (
-            quote
-                for a in ls, b in ls
-                    s += a * b
-                end
-                s
-            end, (:ls, :s), ((1, 2, 3.0), 0),
-        ),
-        (
-            quote
-                @inbounds for l in ls
-                    s += l
-                end
-                s
-            end, (:ls, :s), ((1, 2.0), 0),
-        ),
-        (
-            quote
-                if c
-                    for v in vs
-                        s += v
-                    end
-                end
-                s
-            end, (:vs, :s, :c), ((1, 2.0), 0, true),
-        ),
-        # What a body assigns in ways that its syntax does not show.
-        (
-            quote
-                for l in ls
-                    y = x + l
-                    @inbounds x = y
-                end
-                x
-            end, (:ls, :x), ((1, 2.0), 0),
-        ),
-        (
-            quote
-                for l in ls
-                    (; h) = (h = h + l,)
-                end
-                h
-            end, (:ls, :h), ((1, 2.0), 0),
-        ),
-        (
-            quote
-                for l in ls
-                    s = s + 0
-                    foreach(l) do v
-                        s += v
-                    end
-                end
-                s
-            end, (:ls, :s), (((1, 2), (3.0,)), 0),
-        ),
-        (
-            quote
-                for l in ls
-                    n > 100 && nothing
-                    bump() = (n += 1)
-                    bump()
-                end
-                n
-            end, (:ls, :n), ((1, 2.0), 0),
-        ),
-        (
-            quote
-                for l in (n = 5; ls)
-                    s += l + n
-                end
-                (s, n)
-            end, (:ls, :s, :n), ((1, 2), 0, 0),
-        ),
-        # Variables without a value, and variables of the loop alone.
-        (
-            quote
-                local h
-                for l in ls
-                    h = l
-                end
-                h
-            end, (:ls,), ((1, 2.0),),
-        ),
-        (
-            quote
-                local h
-                for l in ls
-                    h = l
-                end
-                h
-            end, (:ls,), ((),),
-        ),
-        (
-            quote
-                if c
-                    h = 0
-                end
-                for l in ls
-                    h = l
-                end
-                h
-            end, (:ls, :c), ((1, 2.0), false),
-        ),
-        (
-            quote
-                for l in ls
-                    local x = l
-                    s += x
-                end
-                (s, x)
-            end, (:ls, :s, :x), ((1, 2.0), 0, 7),
-        ),
-        (
-            quote
-                for x in ls
-                    s += x
-                end
-                (s, x)
-            end, (:ls, :s, :x), ((1, 2), 0, 7),
-        ),
-        (
-            quote
-                n::Int = 0
-                for l in ls
-                    n = n + l
-                    push!(L, n)
-                end
-                (n, L)
-            end, (:ls, :L), ((1, 2.0), Any[]),
-        ),
-        (
-            quote
-                for l::Int in ls
-                    s += l
-                end
-                s
-            end, (:ls, :s), ((1, 2.5), 0),
-        ),
-        (
-            quote
-                v = for l in ls
-                    s += l
-                end
-                (v, s)
-            end, (:ls, :s), ((1, 2), 0),
-        ),
-        # Closures that are made in a loop.
-        (
-            quote
-                fs = ()
-                for l in ls
-                    s += l
-                    fs = (fs..., () -> s)
-                end
-                map(f -> f(), fs)
-            end, (:ls, :s), ((1, 2, 3), 0),
-        ),
-        (
-            quote
-                fs = ()
-                for l in ls
-                    t = s + l
-                    fs = (fs..., () -> s + t)
-                end
-                s = 100
-                map(f -> f(), fs)
-            end, (:ls, :s), ((1, 2, 3), 0),
-        ),
-        # A `try` around a loop and in one.
-        (
-            quote
-                try
-                    for l in ls
-                        s += l
-                        s > 2 && error("stop")
-                    end
-                catch
-                end
-                s
-            end, (:ls, :s), ((1, 2, 3), 0),
-        ),
-        (
-            quote
-                for l in ls
-                    try
-                        s += l
-                        l == 2 && error("stop")
-                        s += 10
-                    catch
-                        s += 100
-                    finally
-                        s += 1000
-                    end
-                end
-                s
-            end, (:ls, :s), ((1, 2, 3.0), 0),
-        ),
-    ]
-    for (body, names, args) in cases
-        a, b, grown, _ = pass_peeled(body, names, args...)
-        @test isequal(a, b) && typeof(a) === typeof(b)
-        # A loop over elements whose number the type gives was peeled.
-        @test grown == !isempty(args[1])
+@testset "folds over tuples are a stage for each element" begin
+    # The overlays do what Base does: the calls in their order, as many
+    # as the shortest tuple has elements, and Base's own method for what
+    # has no length in its type.
+    calls = Any[]
+    seen(xs...) = (push!(calls, xs); length(calls))
+    for ts in (((1, 2.0, :a),), ((1, 2.0, :a), (4, 5)), ((1, 2), (), (3,)), ((),), ntuple(_ -> ntuple(identity, 40), 2))
+        empty!(calls)
+        ours, ourcalls = IRON.map_fixed(seen, ts...), copy(calls)
+        empty!(calls)
+        @test ours === map(seen, ts...) && ourcalls == calls
+        empty!(calls)
+        @test IRON.foreach_fixed(seen, ts...) === nothing && calls == ourcalls
     end
+    for itr in (
+            (1, 2.0, 3), (), (a = 1, b = 2.0), zip((1, 2, 3), (4.0, 5)), enumerate((1, 2.0)), Iterators.reverse((1, 2.0, 3)),
+            enumerate(zip((1, 2), Iterators.reverse((3.0, 4)))), zip((1, 2), [3, 4, 5]), ntuple(i -> isodd(i) ? i : Float64(i), 40),
+        )
+        @test IRON.fold_fixed(=>, 0, itr) === foldl(=>, itr; init = 0)
+        isempty(itr) || @test IRON.fold_fixed(=>, IRON.NoInit(), itr) === foldl(=>, itr)
+    end
+    @test_throws ArgumentError IRON.fold_fixed(=>, IRON.NoInit(), ())
+    # `pairs` of a `NamedTuple`, and of a tuple, which is left to Base.
+    named = (a = 1, b = 2.0)
+    @test IRON.fold_fixed((s, (k, v)) -> (s..., k, v), (), pairs(named)) === foldl((s, (k, v)) -> (s..., k, v), pairs(named); init = ())
+    @test IRON.fold_fixed(=>, 0, pairs((1, 2.0))) === foldl(=>, pairs((1, 2.0)); init = 0)
+
+    x = pass_array(BFloat16, 16, 32)
+    d1, d2 = PassDense(pass_array(BFloat16, 16, 16), pass_relu0), PassDense(pass_array(BFloat16, 16, 16), identity)
+    W1, W2 = d1.w, d2.w
+    # The matrices of the products of the only list of `lists`.
+    weights(lists) = [IRON.operation_of(last(stage)).a for stage in only(lists)]
+    # Each form with 3 and with 40 layers of two types: one list, with the
+    # products in the order of plain Julia.
+    for n in (3, 40)
+        ls = ntuple(i -> isodd(i) ? d1 : d2, n)
+        ws = collect(Any, map(l -> l.w, ls))
+        hs = ntuple(_ -> pass_array(BFloat16, 16, 32), n)
+        for (f, args, expected) in (
+                (pass_fold, (ls, x), ws), (pass_fold_first, ((x, ls...),), ws), (pass_fold_back, (ls, x), reverse(ws)),
+                (pass_fold_zip, (map(l -> l.w, ls), map(l -> l.f, ls), x), ws), (pass_fold_odd, (ls, x), ws[1:2:end]),
+                (pass_map, (ls, x), ws), (pass_each!, (hs, ls, x), ws), (pass_fold_twice, (ls, x), repeat(ws; inner = 2)),
+            )
+            result, lists = pass_lists(() -> f(args...))
+            @test pass_same(weights(lists), expected)
+            f === pass_each! && @test result === hs && pass_same(map(first, only(lists)), collect(hs))
+        end
+    end
+    # A `NamedTuple`, a fold in a fold, tuples of different lengths, and no element.
+    _, lists = pass_lists(() -> pass_fold((a = d1, b = d2), x))
+    @test pass_same(weights(lists), [W1, W2])
+    _, lists = pass_lists(() -> pass_fold_pairs((a = d1, skip = d1, b = d2), x))
+    @test pass_same(weights(lists), [W1, W2])
+    _, lists = pass_lists(() -> pass_fold_blocks(((d1, d2), (d2,), (), (d1,)), x))
+    @test pass_same(weights(lists), [W1, W2, W2, W1])
+    hs = (pass_array(BFloat16, 16, 32), pass_array(BFloat16, 16, 32))
+    _, lists = pass_lists(() -> pass_each!(hs, (d1, d2, d1), x))
+    @test pass_same(weights(lists), [W1, W2])
+    result, lists = pass_lists(() -> pass_fold((), x))
+    @test result === x && isempty(lists)
+    # The same functions with arrays of the host are plain Julia.
+    h1, h2 = PassDense(rand(Float32, 4, 4), pass_relu0), PassDense(rand(Float32, 4, 4), identity)
+    hx = rand(Float32, 4, 2)
+    result, lists = pass_lists(() -> pass_fold_twice((h1, h2), hx))
+    @test isempty(lists) && result == h2(h2(h1(h1(hx))))
+    # A function that calls itself is refused as recursion is, with a
+    # signature that grows and with one that stays.
+    @test_throws r"the fused function `pass_growing` cannot be compiled" pass_code(pass_growing, d1, x)
+    @test_throws r"the fused function `pass_recurring` cannot be compiled" pass_code(pass_recurring, (d1, d2), x)
 end

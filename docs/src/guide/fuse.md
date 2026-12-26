@@ -87,31 +87,43 @@ call is one list of stages, launched when it returns.
 
 A fused function is one list of stages, which the types of its arguments
 give. A stage can therefore not stand in a branch on a value (`if training`),
-in a `try`, in a `while` loop, or in a loop over a `Vector` or a range. A
-`for` loop over a tuple or a named tuple, or over `zip`, `enumerate` or
-`pairs` of those, is a stage for each element, whether the elements have one
-type or several, as the body is compiled once for each element. `foreach`,
-`foldl` and `map` are that for a few elements only, so write the loop. What a
-type decides, such as a method for each kind of layer or a function passed as
-an argument, is no branch. Anything else is decided in the function that calls
-the fused one.
+in a `try`, or in a `for` or `while` loop. What a type decides, such as a
+method for each kind of layer or a function passed as an argument, is no
+branch. Anything else is decided in the function that calls the fused one.
 
 The types of what a fused function computes with must be known from the
 types of its arguments. Pass the arrays themselves, or a tuple, a named tuple
-or a typed structure of them. A network is a tuple of its layers:
+or a typed structure of them. A network is a tuple of its layers, and
+`foldl`, `map` and `foreach` over tuples are a stage for each element,
+whether the layers have one type or several and however many there are:
+
+```julia
+@fuse layer(l, x) = BFloat16.(relu.(l.W * x .+ l.b))
+@fuse forward(layers, x) = foldl((x, l) -> layer(l, x), layers; init = x)
+
+layers = ((W = W1, b = b1), (W = W2, b = b2), (W = W3, b = b3))
+forward(layers, x)                  # one launch
+```
+
+The function of `foldl` returns the new value: a variable of the fused
+function that it assigned would have no known type. For several values the
+state is a tuple, and several tuples go through `zip`, also under
+`enumerate` or `Iterators.reverse`:
 
 ```julia
 @fuse layer!(y, l, x) = (y .= BFloat16.(relu.(l.W * x .+ l.b)); y)
+@fuse forward!(hs, layers, x) = foldl((x, (h, l)) -> layer!(h, l, x), zip(hs, layers); init = x)
+```
 
-@fuse function forward!(hs, layers, x)
-    for (h, l) in zip(hs, layers)   # tuples: the loop is one stage for each layer
-        x = layer!(h, l, x)
+`foreach` is for stores in place that need nothing of the layer before:
+
+```julia
+@fuse function heads!(ys, layers, x)
+    foreach(ys, layers) do y, l
+        y .= BFloat16.(l.W * x .+ l.b)
     end
-    return x
+    return ys
 end
-
-layers = ((W = W1, b = b1), (W = W2, b = b2), (W = W3, b = b3))
-forward!((h1, h2, y), layers, x)    # one launch
 ```
 
 An array of the host among those of the NPU is an error that names the line:

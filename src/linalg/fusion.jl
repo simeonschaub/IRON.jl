@@ -677,9 +677,9 @@ only for those.
 **With `IRON.FUSE_PASS` and `IRON.ON_TILES` both on**, which they are not by
 default, a function under `@fuse` is one list of stages that the types of its
 arguments give, launched when it returns: it holds stages, sizes and
-arithmetic, checks that only throw, `for` loops over tuples and calls of other
-functions under `@fuse`, and anything else is an error that names the line.
-The guide lists what that is.
+arithmetic, checks that only throw, `foldl`, `map` and `foreach` over tuples
+and calls of other functions under `@fuse`, and anything else is an error
+that names the line. The guide lists what that is.
 """
 macro fuse(ex)
     # An expression that the macro of another module wrote under `@fuse` with

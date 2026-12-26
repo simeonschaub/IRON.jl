@@ -1189,7 +1189,8 @@ function boxed_problem(names::Vector{Symbol})
     return "$which assigned more than once and used by a function that is defined in the fused function (a \
         closure, a `do` block or a generator): Julia keeps such a variable in a box of unknown type, and \
         $UNTYPED. Assign it once, under a new name where it changes, or pass its value to that function as \
-        an argument"
+        an argument. The function of a `foldl` returns the new value instead of assigning it: \
+        `x = foldl((x, l) -> l(x), layers; init = x)`"
 end
 
 # A fused function is one list of stages for the types of its arguments:
@@ -1231,10 +1232,10 @@ function fixed_problems!(problems::Vector{String}, ir::RegionIR.IR)
         if looped
             push!(
                 problems, "the stage at $line is in a loop: a fused function is one list of stages, which the \
-                types of its arguments give. A `for` loop over a tuple or a `NamedTuple`, or over `zip`, \
-                `enumerate` or `pairs` of those, is a stage for each element. A loop over a `Vector` or a \
-                range, a `while` loop, and `foreach`, `foldl` or `map` over many elements are not: make the \
-                layers a tuple and write a `for` loop, or loop in the function that calls the fused one"
+                types of its arguments give, and a `for` or `while` loop is none. Keep the layers in a tuple and \
+                fold over it, which is a stage for each element: `x = foldl((x, l) -> l(x), layers; init = x)`, \
+                with a tuple as the state for several values, `zip` for several tuples, and `foreach` for stores \
+                in place. Or loop in the function that calls the fused one"
             )
         else
             push!(
