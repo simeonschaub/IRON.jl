@@ -92,7 +92,12 @@ import XRT
 # compiled again in every session where those methods are defined later,
 # which is every session with a prompt (5 to 9 s for the first kernel or
 # fused function). With them defined before, it stays.
-import REPL
+# This is temporary, for Julia 1.13: it goes, with the entry in `Project.toml`,
+# once IRON runs on Julia 1.14 and the time of a first compile there is
+# confirmed.
+@static if VERSION < v"1.14-"
+    import REPL
+end
 using xrt_jll: xrt_jll
 
 const CC = Core.Compiler
