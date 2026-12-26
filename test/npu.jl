@@ -1760,21 +1760,18 @@ if npu_present()
                 given = map(NPUArray, (noise(M, K), noise(M), noise(K, M), noise(K, K), noise(K)))
                 batches = Dict(N => NPUArray(noise(K, N)) for N in (4, 16, 48, 128, 256))
                 W1, b1, W2, W3, b3 = map(a -> Float32.(Array(a)), given)
-                expected = Dict(
-                    map(collect(batches)) do (N, x)
-                        X = Float32.(Array(x))
-                        h = max.(W1 * X .+ b1, 0)
-                        l = 0.5f0 .* (W2 * h)
-                        N => (h, l, W3 * X .+ W2 * h .+ b3, W3 * l)
-                    end
-                )
+                # Each element of each stage against the host's on what the device
+                # stored of the stages before it, to a step of `BFloat16`.
+                near(got, want) = all(abs.(Float32.(got) .- want) .<= abs.(want) ./ 128 .+ 1.0f-5 * maximum(abs, want))
                 on_tile_kernels() do
                     design = quiet(() -> IRON.SharedDesign(() -> stages(batches[16], given..., 1.0f0)))
                     for (N, x) in batches
-                        ys = quiet(() -> IRON.shared(() -> map(Array, stages(x, given..., 0.5f0)), design; strict = true))
-                        for (y, e) in zip(ys, expected[N])
-                            @test Float32.(y) ≈ e rtol = 0.01
-                        end
+                        h, l, added, product = quiet(() -> IRON.shared(() -> map(Array, stages(x, given..., 0.5f0)), design; strict = true))
+                        X, H, L = Float32.(Array(x)), Float32.(h), Float32.(l)
+                        @test near(h, max.(W1 * X .+ b1, 0))
+                        @test near(l, 0.5f0 .* (W2 * H))
+                        @test near(added, W3 * X .+ W2 * H .+ b3)
+                        @test near(product, W3 * L)
                     end
                 end
                 IRON.empty_plans!()
