@@ -93,6 +93,22 @@ function product_by_rows!(y, W, x, parts::Int, groups::Int, tiles)
     return nothing
 end
 
+# The same of the transpose of `W`. With `indexed`, the sums are used so that the tiles are not in strips.
+function product_transposed!(y, Wt, x, parts::Int, groups::Int, tiles, indexed)
+    tm, tn, Kp = tiles
+    j, i = nt.bid(1), nt.bid(2)
+    for g in 1:groups
+        sums = zeros(Int32, tm, tn)
+        for p in 1:parts
+            w = nt.load(Wt, (p, i), (Kp, tm); edge = :overlap)
+            sums = muladd(w', nt.load(x, (p, 4 * (g - 1) + j), (Kp, tn); edge = (:overlap, :pad)), sums)
+        end
+        indexed && (sums[1, 1] += Int32(1))
+        nt.store(y, (i, 4 * (g - 1) + j), sums; edge = (:overlap, :pad))
+    end
+    return nothing
+end
+
 # 2 where `a < b`, 1 where `a == b` and 0 elsewhere.
 function orders!(a::Tile{BFloat16, Tuple{N}}, b::Tile{BFloat16, Tuple{N}}, o::Tile{BFloat16, Tuple{N}}) where {N}
     V = Vec{N, BFloat16}
@@ -1681,6 +1697,16 @@ if npu_present()
                     quiet(() -> @npu grid = (4, cld(M, 64)) product_by_rows!(y, a, b, cld(K, 64), cld(N, 4 * 32), nt.Constant((64, 32, 64))))
                 end
                 @test Array(y) == Int32.(A) * Int32.(B) && length(IRON.TILE_DESIGNS) == 1 + kept
+                IRON.empty_plans!()
+            end
+            # The first factor given as its transpose.
+            for (M, K, N, indexed) in ((512, 1024, 2048, false), (500, 1024, 250, false), (128, 192, 256, true))
+                A, B = rand(rng, Int8, M, K), rand(rng, Int8, K, N)
+                y, a, b = NPUArray{Int32}(undef, M, N), NPUArray(permutedims(A)), NPUArray(B)
+                quiet(() -> @npu grid = (4, cld(M, 64)) product_transposed!(y, a, b, cld(K, 64), cld(N, 4 * 32), nt.Constant((64, 32, 64)), nt.Constant(indexed)))
+                want = Int32.(A) * Int32.(B)
+                indexed && (want[1:64:end, 1:32:end] .+= Int32(1))
+                @test Array(y) == want
                 IRON.empty_plans!()
             end
             two_layers!(z, h, A, x, b, C, c) = @fuse begin

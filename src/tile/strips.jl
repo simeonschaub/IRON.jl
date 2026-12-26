@@ -18,8 +18,10 @@ const BLOCK = 64
 
 """
     mac_strips!(c, a, b) -> c
+    mac_strips!(c, a, b, Val(true)) -> c
 
-`c += a * b` for `a` and `b` of `Int8` and `c` of `Int32`, all in strips.
+`c += a * b`, or `c += transpose(a) * b` with `Val(true)`, for `a` and `b` of `Int8` and `c`
+of `Int32`, all in strips.
 
 The sums of four blocks are computed at once, as many as the vector unit has
 registers for: of two rows and two columns of blocks, whose products take two
@@ -30,10 +32,15 @@ The loop along the columns of `a` is a step an iteration, 4 products in 4 cycles
 (see [`Cursor`](@ref)). Its first and last `STRIP_EDGE` steps are written out: the core
 loads and stores the sums meanwhile, which a loop does not overlap with what is around it.
 """
-@generated function mac_strips!(c::Tile{Int32, Tuple{M, N}}, a::Tile{Int8, Tuple{M, K}}, b::Tile{Int8, Tuple{K, N}}) where {M, N, K}
+@inline mac_strips!(c::Tile, a::Tile, b::Tile) = mac_strips!(c, a, b, Val(false))
+@generated function mac_strips!(c::Tile{Int32, Tuple{M, N}}, a::Tile{Int8, Tuple{P, Q}}, b::Tile{Int8, Tuple{K, N}}, ::Val{Turned}) where {M, N, K, P, Q, Turned}
+    (Turned ? (Q, P) : (P, Q)) == (M, K) || error("IRON: a product of $M x $N in strips has no factor of $P x $Q, and one of $K x $N")
     MB, NB, KB = M ÷ 8, N ÷ 8, K ÷ 8
     (iseven(MB) && (M, N, K) == 8 .* (MB, NB, KB)) ||
         error("IRON: a product in strips has rows in multiples of 16, and columns in multiples of 8; got $M x $K by $K x $N")
+    # The elements from a block of `a` to the next one along K, and to that in the next rows.
+    along, down = Turned ? (8 * M, BLOCK) : (BLOCK, 8 * K)
+    turned(block) = Turned ? :(vtranspose($block)) : block
     row(u) = Symbol(:as_, u)
     # The sums of `U` rows of blocks in `G` columns of them, at the cursor `cs`, with the
     # blocks of `a` from a cursor for each row on and those of `b` from `bs` on.
@@ -43,7 +50,7 @@ loads and stores the sums meanwhile, which a loop does not overlap with what is 
         place(u, g) = :(stepped(cs, $(BLOCK * (NB * u + g))))
         # The factors of the step `k` after the cursors, and its products for a sum. Two loads
         # a cycle are of one block of each.
-        left(u, k) = :($(Symbol(:a_, u, :_, k)) = vload(Mat{8, 8, Int8}, stepped($(row(u)), $(BLOCK * k))))
+        left(u, k) = :($(Symbol(:a_, u, :_, k)) = $(turned(:(vload(Mat{8, 8, Int8}, stepped($(row(u)), $(along * k)))))))
         right(g, k) = :($(Symbol(:b_, g, :_, k)) = vload(Mat{8, 8, Int8}, stepped(bs, $(BLOCK * (NB * k + g)))))
         factors(k) = Any[left(0, k); (right(g, k) for g in 0:(G - 1))...; (left(u, k) for u in 1:(U - 1))...]
         product(u, g, k) = :($(acc(u, g)) = vmatmul($(Symbol(:a_, u, :_, k)), $(Symbol(:b_, g, :_, k)), $(acc(u, g))))
@@ -51,7 +58,7 @@ loads and stores the sums meanwhile, which a loop does not overlap with what is 
         load(sum) = :($(acc(sum...)) = vload(Mat{8, 8, Int32}, $(place(sum...))))
         store(sum) = :(vstore!($(acc(sum...)), $(place(sum...))))
         advance(n) = quote
-            $((:($(row(u)) = stepped($(row(u)), $(BLOCK * n))) for u in 0:(U - 1))...)
+            $((:($(row(u)) = stepped($(row(u)), $(along * n))) for u in 0:(U - 1))...)
             bs = stepped(bs, $(BLOCK * NB * n))
         end
         # A short product has no loop.
@@ -84,7 +91,7 @@ loads and stores the sums meanwhile, which a loop does not overlap with what is 
             for i in 0:$U:$(MB - 1)
                 cs = cursor(c, $(BLOCK * NB) * i + $(BLOCK * from))
                 for g in $from:$G:$to
-                    $((:($(row(u)) = cursor(a, $(BLOCK * KB) * i + $(BLOCK * KB * u))) for u in 0:(U - 1))...)
+                    $((:($(row(u)) = cursor(a, $down * i + $(down * u))) for u in 0:(U - 1))...)
                     bs = cursor(b, $BLOCK * g)
                     $(blocks(U, G))
                     cs = stepped(cs, $(BLOCK * G))

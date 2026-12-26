@@ -152,6 +152,18 @@ module TileKernels
     end
 
     # A function to `Int8` of the sums of a product.
+    function int8_transposed!(y, Wt, x, how, tiles)
+        tm, tn, K = tiles
+        j = nt.bid(1)
+        xs = nt.load(x, (1, j), (K, tn))
+        for i in 1:nt.num_tiles(Wt, 2, (K, tm))
+            w = nt.load(Wt, (1, i), (K, tm))
+            acc = muladd(how === :transpose ? transpose(w) : w', xs, zeros(Int32, tm, tn))
+            how === :indexed && (acc[1, 1] += Int32(1))
+            nt.store(y, (i, j), acc)
+        end
+        return
+    end
     function int8_narrowed!(y, W, x, tiles)
         tm, tn, K = tiles
         j = nt.bid(1)
@@ -1323,6 +1335,13 @@ end
         # A stream of results that a function makes of the sums is in columns.
         narrowed = IRON.tile_kernel(TileKernels.int8_narrowed!, Tuple{I8, I8, I8, C})
         @test IRON.kernels_design([narrowed]).streams.strips == ((64, 16), (32, 64), IRON.NO_STRIPS)
+        # A first factor that is given as its transpose, in strips or not.
+        turned(how, tiles = (32, 16, 64)) = IRON.tile_kernel(TileKernels.int8_transposed!, Tuple{I32, I8, I8, typeof(nt.Constant(how)), typeof(nt.Constant(tiles))})
+        for (how, strips) in ((:adjoint, ((64, 16), (64, 32), (32, 16))), (:transpose, ((64, 16), (64, 32), (32, 16))), (:indexed, none))
+            design = IRON.kernels_design([turned(how)])
+            @test design.streams.strips == strips && isempty(only(design.plans).work) == (how !== :indexed)
+        end
+        @test_throws "a multiple of 16" turned(:adjoint, (24, 16, 64))
         # The words of an object in columns, and where they are in strips.
         for (rows, columns) in ((64, 16), (112, 64), (8, 8), (128, 64))
             n = rows * columns ÷ 4

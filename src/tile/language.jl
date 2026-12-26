@@ -112,8 +112,9 @@ A tile of the core's own of type `R` with every element `x`: what `zeros`,
 `c` with `a * b` added to it, in the memory of `c`: what `muladd` of tiles is,
 with `c` a copy that the core makes only where the kernel uses what it was
 copied from afterwards (see `tile_copy`). `a` is the codes of a tile in low
-precision of the type `coded`, a `QuantizedTile`, or else `coded` is
-`nothing`. `b` may be a part of a tile that is not contiguous (`tile_extract`).
+precision of the type `coded`, a `QuantizedTile`, or the transpose of the first
+factor if `coded` is `TransposedTile`, and else `coded` is `nothing`. `b` may
+be a part of a tile that is not contiguous (`tile_extract`).
 """
 @intrinsic tile_mac(a::Tile, b::Tile, c::R, ::Val{Coded})::R where {R <: Tile, Coded}
 

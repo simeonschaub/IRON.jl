@@ -1493,7 +1493,10 @@ function emit_tile_op!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
         a, b, c = (RegionIR.operand(ir, op, name) for name in (:a, :b, :c))
         into = lookup!(kc, block, c)
         if op in plan.strips
-            emit_helper!(kc, block, mac_strips!, (RegionIR.type(ir, o) => lookup!(kc, block, o) for o in (c, a, b))...)
+            emit_helper!(
+                kc, block, mac_strips!, (RegionIR.type(ir, o) => lookup!(kc, block, o) for o in (c, a, b))...,
+                Val(RegionIR.attributes(ir, op).coded === NPUTile.TransposedTile),
+            )
             kc.values[v] = into
             return nothing
         end

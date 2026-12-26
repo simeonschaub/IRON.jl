@@ -117,6 +117,31 @@ end
     end
 end
 
+# The product of the transpose of the blocks `a`, `MB` columns of `KB` blocks, and the `NB` columns
+# of `KB` blocks `b`, added to the blocks `c` as `mac_blocked!` does.
+@generated function mac_transposed!(c::Tile{Int32}, a::Tile{Int8}, b::Tile{Int8}, ::Val{Blocks}) where {Blocks}
+    MB, NB, KB = Blocks
+    blocks = map(Iterators.partition(0:(MB - 1), 4)) do us
+        accs = [Symbol(:acc, u) for u in us]
+        quote
+            $((:($acc = vload(Mat{8, 8, Int32}, c, base + $(64 * u + 1))) for (acc, u) in zip(accs, us))...)
+            for k in 0:$(KB - 1)
+                bv = vload(Mat{8, 8, Int8}, b, 64 * ($KB * g + k) + 1)
+                $((:($acc = vmatmul(vtranspose(vload(Mat{8, 8, Int8}, a, 64 * k + $(64 * KB * u + 1))), bv, $acc)) for (acc, u) in zip(accs, us))...)
+            end
+            $((:(vstore!($acc, c, base + $(64 * u + 1))) for (acc, u) in zip(accs, us))...)
+        end
+    end
+    return quote
+        Base.@_inline_meta
+        for g in 0:$(NB - 1)
+            base = $(64 * MB) * g
+            $(blocks...)
+        end
+        return nothing
+    end
+end
+
 """
     in_blocks!(c, held) -> c
     in_columns!(c, held) -> c
@@ -163,6 +188,44 @@ end
 end
 @inline Base.:*(a::MatrixTile{Int8, M, K}, b::MatrixTile{Int8, K, N}) where {M, K, N} =
     muladd(a, b, filled_tile(Tile{Int32, Tuple{M, N}}, Int32(0)))
+
+"""
+    TransposedTile
+
+The transpose of a tile of `Int8`, `a'` or `transpose(a)`, not computed: the first factor of a
+product, which a core turns a block at a time while it multiplies.
+"""
+struct TransposedTile{T <: Tile{Int8}}
+    tile::T
+end
+@inline Base.adjoint(t::MatrixTile{Int8}) = TransposedTile(t)
+@inline Base.transpose(t::MatrixTile{Int8}) = TransposedTile(t)
+@inline Base.adjoint(t::TransposedTile) = t.tile
+@inline Base.transpose(t::TransposedTile) = t.tile
+Base.size(t::TransposedTile) = reverse(size(t.tile))
+Base.size(t::TransposedTile, d::Int) = size(t)[d]
+Base.eltype(::TransposedTile) = Int8
+
+@inline function Base.muladd(a::TransposedTile{<:MatrixTile{Int8, K, M}}, b::MatrixTile{Int8, K, N}, c::MatrixTile{Int32, M, N}) where {M, K, N}
+    (M % 16 == 0 && K % 8 == 0 && N % 8 == 0) || kernel_problem(INT8_PROBLEM)
+    return tile_mac(a.tile, b, tile_copy(c), Val(TransposedTile))
+end
+@inline Base.muladd(::TransposedTile, ::Tile, ::Tile) = kernel_problem(INT8_PROBLEM)
+@inline Base.:*(a::TransposedTile{<:MatrixTile{Int8, K, M}}, b::MatrixTile{Int8, K, N}) where {M, K, N} =
+    muladd(a, b, filled_tile(Tile{Int32, Tuple{M, N}}, Int32(0)))
+
+# With a first factor that is transposed, `K x M`, both factors are put in blocks whole, which are
+# those of strips but for the order of the sums.
+@inline function mac_code!(
+        c::MatrixTile{Int32, M, N}, a::MatrixTile{Int8, K, M}, b::MatrixTile{Int8, K, N}, bs::Tile, as::Tile, ::Val{TransposedTile}, ::Val{K}, ::Val,
+    ) where {M, K, N}
+    blocked!(bs, b, 0, Val(N))
+    blocked!(as, a, 0, Val(M))
+    mac_transposed!(tile_view(Tile{Int32, Tuple{M * N}}, c, 0), as, bs, Val((M ÷ 8, N ÷ 8, K ÷ 8)))
+    return c
+end
+mac_work(::Type{<:Tile{Int32, Tuple{M, N}}}, ::Type{<:Tile{Int8, Tuple{K, M}}}, ::Type{<:Tile{Int8}}, ::Val{TransposedTile}, ::Val{K}) where {M, N, K} =
+    (Tile{Int8, Tuple{K * N}}, Tile{Int8, Tuple{K * M}})
 
 # The code of `nputile.mac` of `Int8`: the sums `c` are in blocks.
 @inline mac_code!(
