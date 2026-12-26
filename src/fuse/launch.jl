@@ -954,7 +954,7 @@ launch cannot be submitted, as one that cannot be compiled, that is so of the
 destinations of all the statements from it on, and the error is rethrown.
 """
 function flush!()
-    RECORDING[] == 0 || flush_compiled!()
+    RECORDING[] == 0 || host_access()
     queue = pending()
     (queue === nothing || isempty(queue)) && return nothing
     # Emptied first: running a launch reads arrays, which flushes.

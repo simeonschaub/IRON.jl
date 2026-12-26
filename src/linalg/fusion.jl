@@ -715,11 +715,11 @@ unfused_broadcast() = error(
     of the expression around a matrix product, a convolution or another \
     operation. To compute on the host, copy the arrays there with `Array`"
 )
-Base.copy(bc::Broadcast.Broadcasted{<:NPUArrayStyle}) = plain_broadcast(bc)
+Base.copy(bc::Broadcast.Broadcasted{<:NPUArrayStyle}) = unfused_broadcast()
 Base.copyto!(::AbstractArray, ::Broadcast.Broadcasted{NPUArrayStyle{0}}) = unfused_broadcast()
 function Base.copyto!(dest::AbstractArray, bc::Broadcast.Broadcasted{<:NPUArrayStyle})
     # `dest .= x` is a copy.
-    (bc.f === identity && bc.args isa Tuple{AbstractArray}) || return plain_broadcast!(dest, bc)
+    (bc.f === identity && bc.args isa Tuple{AbstractArray}) || return unfused_broadcast()
     axes(dest) == axes(bc.args[1]) || throw(
         DimensionMismatch("cannot copy an array with axes $(axes(bc.args[1])) to one with $(axes(dest))")
     )
@@ -914,7 +914,6 @@ as_eltype(::Type{T}, bc::Broadcast.Broadcasted{<:Any, <:Any, typeof(identity), <
     as_eltype(T, only(bc.args))
 
 function Base.copyto!(dest::NPUArray, bc::Broadcast.Broadcasted{MatMulStyle})
-    recorded_stage!(dest, bc) && return dest
     fused, product, arguments = fuse(bc)
     # A product of `Int8` matrices is narrowed in its own way: see `fused_matmul!`.
     if argument_family(product) !== Int8 && result_eltype(fused, eltype(product)) !== eltype(dest)

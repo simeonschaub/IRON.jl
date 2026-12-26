@@ -50,17 +50,6 @@ end
 Base.copyto!(dest::NPUArray, bc::OperationBroadcast) = store_stage!(dest, bc)
 Base.copy(op::Operation{T}) where {T} = store_stage!(fresh_array(T, size(op)), op)
 
-# A broadcast over `NPUArray`s without an operation: a stage of the function it
-# is in, and an error outside of one, as it is on the queue.
-function plain_broadcast(bc::Broadcast.Broadcasted)
-    r = recorder()
-    r === nothing && unfused_broadcast()
-    O = Broadcast.combine_eltypes(bc.f, bc.args)
-    isconcretetype(O) || error("IRON: the element type of this broadcast expression is not concrete ($O)")
-    return record_stage!(r, fresh_array(O, map(length, axes(bc))), bc)
-end
-plain_broadcast!(dest, bc::Broadcast.Broadcasted) = (dest isa NPUArray && recorded_stage!(dest, bc)) ? dest : unfused_broadcast()
-
 # --- what a call writes --------------------------------------------------------------------
 
 mutable struct Recorder
@@ -202,14 +191,6 @@ end
     record_tree!(r, x, false, R)
     record_array!(r, dest)
     return dest
-end
-
-# The hook in the stores of products: whether the stage was recorded.
-@inline function recorded_stage!(dest::NPUArray, x)
-    r = recorder()
-    r === nothing && return false
-    record_stage!(r, dest, x)
-    return true
 end
 
 function store_stage!(dest::NPUArray, x)
@@ -541,9 +522,17 @@ function abandon_recorded!(r::Recorder)
     return nothing
 end
 
-# The hook in `flush!`: the host is about to read or write an array.
-@inline function flush_compiled!()
+# The hook in `flush!`: the host is about to read or write an array. While a
+# fused function runs, its stages have not run, and those after this point
+# are not known: code that the pass did not see reads an array, as a function
+# does that is called on the way to an error.
+@inline function host_access()
     r = recorder()
-    r === nothing || flush_recorded!(r)
+    r === nothing || host_access_error()
     return nothing
 end
+@noinline host_access_error() = error(
+    "IRON: the host reads or writes an array of the NPU, or waits for the NPU, while a fused function runs: its \
+    stages run together when it returns, so their results are not there yet. Read the array before or after \
+    the fused function, in the function that calls it"
+)

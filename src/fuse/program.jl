@@ -21,7 +21,7 @@
 #
 #     compile_fused(f, argtypes)        once per argument types
 #     ready_launches(stages)            once per list
-#     run_fused(f, args...)             every call
+#     run_code(code, f, args)           every call
 
 """
     IRON.FUSE_PASS
@@ -119,6 +119,13 @@ Base.Experimental.@overlay FusedMethodTable @inline flush!() = (program_runs(); 
 Base.Experimental.@overlay FusedMethodTable @inline synchronize() = (program_runs(); nothing)
 Base.Experimental.@overlay FusedMethodTable @inline synchronize(a) = (program_runs(); a)
 Base.Experimental.@overlay FusedMethodTable @inline host_sync!(a; write::Bool = false) = (program_runs(); nothing)
+# Nor compute with an array of the host and one of the NPU: without this,
+# the product would be the generic one of the host, element by element.
+@noinline mixed_arrays(a, b) = PROGRAM_RESULT[]
+Base.Experimental.@overlay FusedMethodTable @inline Base.:*(a::Array{<:Number, 2}, b::NPUArray{T, N}) where {T, N} =
+    mixed_arrays(a, b)::NPUArray{T, N}
+Base.Experimental.@overlay FusedMethodTable @inline Base.:*(a::NPUArray{T, 2}, b::Array{<:Number, N}) where {T, N} =
+    mixed_arrays(b, a)::NPUArray{T, N}
 # Another array on the buffer of `a`: nothing is read or computed.
 Base.Experimental.@overlay FusedMethodTable @inline Base.reshape(a::NPUArray{T}, dims::Dims{N}) where {T, N} =
     reshaped(a, dims)
@@ -399,6 +406,15 @@ function user_lines(ir::RegionIR.IR, op::RegionIR.Op)
     return lines
 end
 
+# The line of an operation in a message: looked for when the message is
+# made, as that reads the source locations of the code before it, and the
+# code of a fused function may be long.
+struct OpLine
+    ir::RegionIR.IR
+    op::RegionIR.Op
+end
+Base.print(io::IO, l::OpLine) = print(io, program_line(l.ir, l.op))
+
 struct ProgramError <: Exception
     msg::String
 end
@@ -485,9 +501,11 @@ is_literal(@nospecialize(c)) = c isa Type || c isa Symbol || (isbits(c) && !(c i
 function expression_tree(ir::RegionIR.IR, o, problems::Vector{String}, line::String)
     if !(o isa RegionIR.Value)
         c = constant_operand(ir, o)
+        c isa Array{<:Number} && push!(problems, "the expression at $line holds an array of the host, a $(typeof(c)): $WRAP_ARRAY")
         return is_literal(c) ? (:lit, c) : (:leaf, o)
     end
     T = RegionIR.type(ir, o)
+    T <: Array{<:Number} && push!(problems, "the expression at $line holds an array of the host, a $T: $WRAP_ARRAY")
     op = RegionIR.defining_op(ir, o)
     if op !== nothing && RegionIR.kind(ir, op) == k"julia.new"
         fields = collect(Any, RegionIR.operands(ir, op))[2:end]
@@ -619,7 +637,7 @@ end
 
 # The functions that the pass puts into the code or leaves there as they are.
 const PASS_FUNCTIONS = (
-    fuse_value, fuse_store!, program_reads, program_runs, other_dims, reshaped, uploaded, new_array, site_value!, site_store!,
+    fuse_value, fuse_store!, program_reads, program_runs, other_dims, mixed_arrays, reshaped, uploaded, new_array, site_value!, site_store!,
     split_value!, whole_value!, joined_store!,
 )
 
@@ -629,7 +647,7 @@ const PASS_FUNCTIONS = (
 # reads an array of the NPU: the pass infers a fused function with its own
 # methods for those, and the call runs the methods of the host, which return
 # another type.
-function host_call_problem!(problems::Vector{String}, ir::RegionIR.IR, op::RegionIR.Op, line::String)
+function host_call_problem!(problems::Vector{String}, ir::RegionIR.IR, op::RegionIR.Op, line::OpLine)
     is_host_call(ir, op) || return problems
     f, types = called(ir, op), argument_types(ir, op)
     results = RegionIR.results(ir, op)
@@ -660,6 +678,21 @@ const UNTYPED = "a fused function needs concrete types"
 const TYPED_PART = "Take `@fuse` off this function, and put it on functions that hold the stages and are called with \
     the values: where they are called, their types are known"
 
+# A call whose method the types `types` of its arguments do not give, of the
+# function `f` if that is known, for a message. A fused function that is
+# called has its name, not that of the function that stands for the call.
+function untyped_call(@nospecialize(f), types::Vector{Any}, line)
+    if f === inlined_call && !isempty(types)
+        m = match(r"^#(.+?)##\d+", string(nameof(types[1])))
+        name = m === nothing ? string(nameof(types[1])) : String(m[1])
+        return "the call of the fused function `$name` at $line has arguments of the types ($(join(types[2:end], ", "))), which do not give its stages"
+    elseif f === nothing
+        return "the call at $line is of a function that the types of the arguments do not give"
+    end
+    name = f isa Function && startswith(string(nameof(f)), "#") ? "a function without a name" : "`$f`"
+    return "the call of $name at $line has arguments of the types ($(join(types, ", "))), which do not give the method"
+end
+
 # What keeps the code of `region` from being a fused function, as messages.
 # Code that ends by throwing (`thrown`) makes the message of an error from
 # values of any type, with calls that are known only when it runs: it may do
@@ -667,13 +700,13 @@ const TYPED_PART = "Take `@fuse` off this function, and put it on functions that
 function program_problems!(problems::Vector{String}, ir::RegionIR.IR, region::RegionIR.Region, thrown::Bool = false)
     thrown |= throws(ir, region)
     for op in RegionIR.ops(ir, region)
-        line = program_line(ir, op)
+        line = OpLine(ir, op)
         if is_call(ir, op)
             f = called(ir, op)
             args = collect(Any, RegionIR.operands(ir, op, :args))
             type(o) = o isa RegionIR.Value ? RegionIR.type(ir, o) : Core.Typeof(constant_operand(ir, o))
             if f === reshaped || f === uploaded || f === new_array || f isa Core.IntrinsicFunction
-            elseif f === other_dims
+            elseif f === other_dims || f === mixed_arrays
                 # Said by `dims_problems!`, before what follows from it.
             elseif f === program_reads || (f === Core.getfield && type(args[1]) <: NPUArray && !is_size_read(ir, op))
                 push!(
@@ -688,30 +721,23 @@ function program_problems!(problems::Vector{String}, ir::RegionIR.IR, region::Re
                     has computed. End the fused function before it, and call another after it"
                 )
             elseif f in PURE_BUILTINS || thrown
-            elseif f === nothing
-                push!(
-                    problems, "the call at $line is of a function that the types of the arguments do not give: $UNTYPED. \
-                    $TYPED_PART"
-                )
-            elseif RegionIR.kind(ir, op) == k"julia.call" && f isa Function && startswith(string(nameof(f)), "#")
-                push!(
-                    problems, "the body of the `for` loop, or the function without a name, at $line is called with the \
-                    variables of the function and an element of the types ($(join(map(type, args), ", "))), which do not give its stages: \
-                    $UNTYPED. Loop over a tuple, whose elements each have a type, or loop in the function that \
-                    calls the fused one"
-                )
-            elseif RegionIR.kind(ir, op) == k"julia.call" && !(f isa Core.Builtin)
-                push!(
-                    problems, "the call of `$f` at $line has arguments of the types ($(join(map(type, args), ", "))), which do not \
-                    give the method: $UNTYPED. $TYPED_PART"
-                )
+            elseif f === nothing || (RegionIR.kind(ir, op) == k"julia.call" && !(f isa Core.Builtin))
+                push!(problems, "$(untyped_call(f, Any[type(a) for a in args], line)): $UNTYPED. $TYPED_PART")
             else
                 # A call that was not inlined and has nothing to do with arrays
                 # is code of the host, which runs at every call of the fused
                 # function.
                 results = RegionIR.results(ir, op)
                 given = Any[map(type, args)..., (RegionIR.type(ir, r) for r in results)...]
-                if f isa Core.Builtin
+                if f === Core.getglobal
+                    name = join((string(constant_operand(ir, a)) for a in args[1:min(2, end)] if !(a isa RegionIR.Value)), ".")
+                    push!(
+                        problems, "the code at $line reads the global variable `$name` when the function runs: a global \
+                        variable that is no constant may change at any time, and so may what a `const` global holds \
+                        that can be changed, as a `Ref`. Pass the value to the fused function as an argument, or \
+                        declare a number `const`"
+                    )
+                elseif f isa Core.Builtin
                     (length(results) == 1 && RegionIR.type(ir, results[1]) === Union{}) || push!(
                         problems, "the call of `$f` at $line is neither a stage nor arithmetic on sizes, integers and numbers"
                     )
@@ -1113,6 +1139,44 @@ function dims_problems!(problems::Vector{String}, ir::RegionIR.IR)
     return problems
 end
 
+const WRAP_ARRAY = "a stage computes with arrays of the NPU and numbers. Make the array one of the NPU before \
+    the fused function is called, with `NPUArray(a)`"
+function mixed_problems!(problems::Vector{String}, ir::RegionIR.IR)
+    RegionIR.walk(ir) do op
+        (is_call(ir, op) && called(ir, op) === mixed_arrays) || return
+        a = first(RegionIR.operands(ir, op, :args))
+        T = a isa RegionIR.Value ? RegionIR.type(ir, a) : Core.Typeof(constant_operand(ir, a))
+        push!(problems, "the product at $(program_line(ir, op)) is of an array of the host, a $T, and an array of the NPU: $WRAP_ARRAY")
+    end
+    return problems
+end
+
+# A variable that is assigned more than once and used by a function defined
+# in the fused function is kept in a `Core.Box`, whose contents have no type.
+# The typed code may show nothing of the box, only calls without types, so
+# the variables are those of the code as it was lowered.
+function boxed_variables(@nospecialize(f), @nospecialize(argtypes), world::UInt)
+    names = Symbol[]
+    m = Base._which(Tuple{Core.Typeof(f), argtypes.parameters...}; world, raise = false)
+    m === nothing && return names
+    src = Base.uncompressed_ir(m.method)
+    is_box(x) = x === Core.Box || (x isa GlobalRef && x.mod === Core && x.name === :Box)
+    for stmt in src.code
+        (Meta.isexpr(stmt, :(=), 2) && stmt.args[1] isa Core.SlotNumber) || continue
+        made = stmt.args[2]
+        (made isa Expr && made.head in (:call, :new) && !isempty(made.args) && is_box(made.args[1])) || continue
+        push!(names, src.slotnames[stmt.args[1].id])
+    end
+    return unique!(names)
+end
+function boxed_problem(names::Vector{Symbol})
+    which = length(names) == 1 ? "the variable `$(only(names))` is" : "the variables " * join(("`$n`" for n in names), ", ", " and ") * " are"
+    return "$which assigned more than once and used by a function that is defined in the fused function (a \
+        closure, a `do` block or a generator): Julia keeps such a variable in a box of unknown type, and \
+        $UNTYPED. Assign it once, under a new name where it changes, or pass its value to that function as \
+        an argument"
+end
+
 # A fused function is one list of stages for the types of its arguments:
 # every stage runs once in a call that does not throw. A stage in a loop, or
 # in a branch whose other side does more than throw, is a problem.
@@ -1129,6 +1193,14 @@ function fixed_problems!(problems::Vector{String}, ir::RegionIR.IR)
         op => found
     end
     is_loop(owner) = RegionIR.kind(ir, owner) in (k"core.loop", k"scf.for", k"scf.while")
+    for (op, found) in around
+        # A `try` around a stage: an error that is caught would leave the
+        # stages before it in the list and skip those after it.
+        any(o -> RegionIR.kind(ir, o[1]) == k"core.try", found) && push!(
+            problems, "the stage at $(program_line(ir, op)) is in a `try`: a fused function is one list of stages \
+            that all run, or none of them if it throws. Catch errors in the function that calls the fused one"
+        )
+    end
     for (op, found) in around
         line = program_line(ir, op)
         at = findfirst(found) do (owner, region)
@@ -1434,6 +1506,7 @@ function compile_fused(@nospecialize(f), @nospecialize(signature), world::UInt, 
     recorder = RegionIR.arguments(ir, RegionIR.ROOT)[3]
     problems = String[]
     dims_problems!(problems, ir)
+    mixed_problems!(problems, ir)
     mark_stages!(ir, problems)
     fixed_problems!(problems, ir)
     marked = fused_text(ir)
@@ -1455,6 +1528,10 @@ function compile_fused(@nospecialize(f), @nospecialize(signature), world::UInt, 
         )
     end
     program_problems!(problems, ir, RegionIR.ROOT)
+    if !isempty(problems)
+        boxed = boxed_variables(f, signature.parameters[4], world)
+        isempty(boxed) || pushfirst!(problems, boxed_problem(boxed))
+    end
     isempty(problems) || throw(
         ProgramError("the fused function `$(fused_name(f))` cannot be compiled:\n" * join(("  - " * p for p in first_of_lines(problems)), "\n"))
     )
@@ -1603,16 +1680,6 @@ const FUSED_RAW = Base.ScopedValues.ScopedValue{Union{Nothing, Base.RefValue{Any
 # The call of the compiled code, with its type known.
 @inline call_compiled(call::C, f::F, r::Recorder, args::Tuple) where {C, F} = call(f, r, 0, args)
 
-"""
-    run_fused(f, args...)
-
-Run the fused function `f` as the code that the pass makes of its typed code
-(see [`compile_fused`](@ref)), and its stages as launches when it returns.
-"""
-function run_fused(f::F, args::Vararg{Any, N}) where {F, N}
-    code = current_code(f, args)
-    return code.call === nothing ? run_untyped(code, f, args) : run_code(code, f, args)
-end
 # The code of `f` for `args` in the current world.
 @inline function current_code(f::F, args::Tuple) where {F}
     slot = code_slot(Tuple{F, types_of(args)})
@@ -1706,7 +1773,6 @@ end
 # of the caller gives the types of the arguments: a generated function has a
 # body for those only. Where it does not, the call stays one, which is a
 # problem of the caller that names the line (see `program_problems!`).
-inlined_call(raw::F, args::Vararg{Any, N}) where {F, N} = run_fused(raw, args...)
 Base.Experimental.@overlay FusedMethodTable @generated function inlined_call(raw::F, args::Vararg{Any, N}) where {F, N}
     return :(raw(args...))
 end
