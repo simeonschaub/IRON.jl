@@ -483,6 +483,19 @@ end
     stage = Base.ScopedValues.with(IRON.DENSE_FORM => IRON.DenseForm(32, 8, 256, :groups, 256)) do
         only(only(launches([product])).tiles.stages)
     end
+    # The launches of a run are kept for the columns and rows of the array that
+    # the scope gives them and for a form that it sets: each of these changes them.
+    on_tile_kernels() do
+        kept() = last(IRON.schedule([product]))
+        usual = kept()
+        @test kept() === usual
+        for switch in (IRON.TILE_ROWS => false, IRON.TILE_COLUMNS => 4, IRON.DENSE_FORM => IRON.DenseForm(32, 8, 256, :groups, 256))
+            other = Base.ScopedValues.with(kept, switch)
+            @test other !== usual && Base.ScopedValues.with(kept, switch) === other
+        end
+        @test only(only(Base.ScopedValues.with(kept, IRON.DENSE_FORM => IRON.DenseForm(32, 8, 256, :groups, 256))).tiles.stages).kernel === stage.kernel
+        @test kept() === usual
+    end
     sizes = ((M, N), (M, K), (K, N))
     plan = IRON.plan_launch(stage.kernel; sizes, stage.grid, stage.integers)
     # The estimate copies the arrays that the launch pads: none here, as the

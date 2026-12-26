@@ -740,10 +740,15 @@ function schedule(statements::Vector{Statement}, generic::Bool = shape_generic()
     # Two keys of concrete types, so that the lookup outside `IRON.shared`
     # costs what it does without shared designs.
     # Outside, tile kernels run what they have kernels for, but for a dry run.
-    launches = mode === nothing ? scheduled!(statements, generic, (generic, on_tiles(), run_key(statements, slots))) :
-        scheduled!(statements, generic, (generic, mode, run_key(statements, slots)))
+    launches = mode === nothing ? scheduled!(statements, generic, (generic, tile_switches(), run_key(statements, slots))) :
+        scheduled!(statements, generic, (generic, (mode, tile_switches()), run_key(statements, slots)))
     return arrays, numbers, launches
 end
+
+# What of the scope the launches of tile kernels depend on besides the shared
+# design: the columns and rows of the array they may take, and a form that
+# is set for their products. `nothing` where tile kernels run nothing.
+tile_switches() = on_tiles() ? (TILE_COLUMNS[], TILE_ROWS[], DENSE_FORM[]) : nothing
 
 # The launches of the run of `statements`, kept under `key`.
 function scheduled!(statements::Vector{Statement}, generic::Bool, key)

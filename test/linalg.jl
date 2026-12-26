@@ -2444,12 +2444,13 @@ end
     # A run has a schedule for each design it runs on, and one outside
     # `IRON.shared`, whose key is what it is without shared designs.
     IRON.schedule(queued(first!))
-    @test only(keys(IRON.SCHEDULES)) isa Tuple{Bool, Bool, Any} && isconcretetype(typeof(only(keys(IRON.SCHEDULES))))
+    @test only(keys(IRON.SCHEDULES)) isa Tuple{Bool, Union{Nothing, Tuple{Int, Bool, Nothing}}, Any}
+    @test isconcretetype(typeof(only(keys(IRON.SCHEDULES))))
     IRON.shared(() -> IRON.schedule(queued(first!)), design)
     IRON.shared(() -> IRON.schedule(queued(first!)), twin)
     IRON.shared(() -> IRON.schedule(queued(first!)), twin)
     @test length(IRON.SCHEDULES) == 3
-    @test count(key -> key isa Tuple{Bool, Tuple{Int, Vector{UInt}}, Any}, collect(keys(IRON.SCHEDULES))) == 2
+    @test count(key -> key isa Tuple{Bool, Tuple{Tuple{Int, Vector{UInt}}, Any}, Any}, collect(keys(IRON.SCHEDULES))) == 2
     IRON.empty_plans!()
 
     # A design that adds to one of shorter tiles cannot take what needs taller
