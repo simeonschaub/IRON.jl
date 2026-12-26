@@ -61,8 +61,8 @@ struct RebuiltArguments{F, D <: Tuple} <: Function
     f::F
 end
 
-Base.show(io::IO, k::RebuiltArguments) = print(io, k.f)
-Base.show(io::IO, ::MIME"text/plain", k::RebuiltArguments) = print(io, k.f)
+Base.show(io::IO, k::RebuiltArguments) = print(io, latest_string(k.f))
+Base.show(io::IO, ::MIME"text/plain", k::RebuiltArguments) = print(io, latest_string(k.f))
 Base.nameof(k::RebuiltArguments) = nameof(k.f)
 
 # The function that a kernel was written as.

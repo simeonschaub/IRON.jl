@@ -250,8 +250,8 @@ function launch_layout(
     limits = map(products) do product
         O = product.out
         (O === OC || O === S) || quiet || error(
-            "IRON: a product of $T matrices is stored as $S, or as $T by a fused \
-            conversion; got a destination of $O"
+            "IRON: a product of $(latest_string(T)) matrices is stored as $(latest_string(S)), or as \
+            $(latest_string(T)) by a fused conversion; got a destination of $(latest_string(O))"
         )
         O === OC ? last(choices.m) : last(choices.m) ÷ 2
     end

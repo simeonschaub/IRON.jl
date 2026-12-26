@@ -142,7 +142,7 @@ function access_pattern(f, dims::Dims)
     if f isa AccessPattern
         (f.offset >= 0 && all(((extent, stride),) -> extent >= 1 && stride >= 1, f.dims)) || error(
             "IRON: an access pattern starts at an element of its buffer and walks every \
-            dimension forwards; got $f"
+            dimension forwards; got $(latest_string(f))"
         )
         last = f.offset + sum(((extent, stride),) -> (extent - 1) * stride, f.dims; init = 0)
         last < prod(dims) || error(
@@ -153,7 +153,7 @@ function access_pattern(f, dims::Dims)
     view = f(LinearIndices(dims))
     (view isa AbstractArray{<:Integer} && !isempty(view)) || error(
         "IRON: an access pattern function must return a non-empty view of the array \
-        it is given, got $(typeof(view))"
+        it is given, got $(latest_string(typeof(view)))"
     )
     origin = Int(first(view))
     N = ndims(view)
@@ -232,7 +232,7 @@ generator's wrap counter is split in two when a spare dimension is left for it.
 function hardware_dims(pattern::AccessPattern, ::Type{T}, limits::DMALimits; what) where {T}
     bytes = sizeof(T)
     (pattern.offset * bytes) % 4 == 0 || error(
-        "IRON: $what starts at element $(pattern.offset) of a $T buffer, which is \
+        "IRON: $what starts at element $(pattern.offset) of a $(latest_string(T)) buffer, which is \
         not on a 32-bit word boundary"
     )
     is_linear(pattern) && return Tuple{Int, Int}[]
@@ -244,19 +244,19 @@ function hardware_dims(pattern::AccessPattern, ::Type{T}, limits::DMALimits; wha
     for (i, (extent, stride)) in enumerate(reverse(pattern.dims))
         if i == 1 && stride == 1
             (extent * bytes) % 4 == 0 || error(
-                "IRON: $what moves runs of $extent $T elements, which is not a whole \
+                "IRON: $what moves runs of $extent $(latest_string(T)) elements, which is not a whole \
                 number of 32-bit words"
             )
             push!(dims, (extent * bytes ÷ 4, 1))
         elseif i == 1
             bytes == 4 || error(
                 "IRON: $what has an innermost stride of $stride elements; a stride \
-                other than 1 there needs 32-bit elements, not $T"
+                other than 1 there needs 32-bit elements, not $(latest_string(T))"
             )
             push!(dims, (extent, stride))
         else
             (stride * bytes) % 4 == 0 || error(
-                "IRON: $what has a stride of $stride $T elements, which is not a \
+                "IRON: $what has a stride of $stride $(latest_string(T)) elements, which is not a \
                 whole number of 32-bit words"
             )
             push!(dims, (extent, stride * bytes ÷ 4))

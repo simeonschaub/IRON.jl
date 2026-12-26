@@ -273,7 +273,7 @@ yielded(ir::RegionIR.IR, region::RegionIR.Region) = collect(Any, RegionIR.operan
 function affine(r::KernelReader, o)
     if !(o isa RegionIR.Value)
         c = constant_operand(r.ir, o)
-        return c isa Integer ? Affine(c) : "a $(typeof(c))"
+        return c isa Integer ? Affine(c) : "a $(latest_string(typeof(c)))"
     end
     return get!(() -> affine_value(r, o), r.affine, o)
 end
@@ -289,7 +289,7 @@ function affine_value(r::KernelReader, v::RegionIR.Value)
         return lower + Affine(LoopCounter(number)) * step
     end
     T = RegionIR.type(ir, v)
-    (T isa Type && T <: Integer) || return "a $T"
+    (T isa Type && T <: Integer) || return "a $(latest_string(T))"
     launch_known(r, v) && return Affine(LaunchValue(v))
     d = RegionIR.def(ir, v)
     d isa RegionIR.ArgumentOf && return "a value carried around a loop"
@@ -324,7 +324,7 @@ function affine_value(r::KernelReader, v::RegionIR.Value)
     elseif f in WIDENINGS
         return affine(r, args[end])
     end
-    return "the result of `$f`"
+    return "the result of `$(latest_string(f))`"
 end
 
 # The values that the index `o` of a part of a tile can take, each affine (see
@@ -511,14 +511,14 @@ kernel from a template puts its own code where the template calls for it.
 function tile_kernel_ir(@nospecialize(f), @nospecialize(argtypes); splice = nothing, distinct::Bool = false)
     n = length(argtypes.parameters)
     n <= MAX_ARGUMENTS || throw(
-        KernelError("a tile kernel takes at most $MAX_ARGUMENTS arguments, with those in structs counted one by one; `$f` is given $n")
+        KernelError("a tile kernel takes at most $MAX_ARGUMENTS arguments, with those in structs counted one by one; `$(latest_string(f))` is given $n")
     )
     signature = Tuple{Core.Typeof(f), argtypes.parameters...}
     results = RegionIR.code_structured(kernel_entry, signature; profile = :single_exit, interp = IRONInterpreter())
-    length(results) == 1 || throw(KernelError("expected one method of `$f` for $argtypes, found $(length(results))"))
+    length(results) == 1 || throw(KernelError("expected one method of `$(latest_string(f))` for $(latest_string(argtypes)), found $(length(results))"))
     ir, rettype = only(results)
-    rettype === Union{} && throw(KernelError("the tile kernel `$f` always throws$(throwing_call(ir))"))
-    rettype === Nothing || throw(KernelError("the tile kernel `$f` must return nothing, got $rettype"))
+    rettype === Union{} && throw(KernelError("the tile kernel `$(latest_string(f))` always throws$(throwing_call(ir))"))
+    rettype === Nothing || throw(KernelError("the tile kernel `$(latest_string(f))` must return nothing, got $rettype"))
     RegionIR.exclusive_loops!(ir)
     RegionIR.dce!(ir)
     if splice !== nothing
@@ -540,7 +540,7 @@ function tile_kernel_ir(@nospecialize(f), @nospecialize(argtypes); splice = noth
 end
 
 kernel_problems(@nospecialize(f), problems) =
-    "the tile kernel `$f` cannot be compiled:\n" * join(("  - " * p for p in unique(problems)), "\n")
+    "the tile kernel `$(latest_string(f))` cannot be compiled:\n" * join(("  - " * p for p in unique(problems)), "\n")
 
 # Read the loads, stores and loops of the kernel `ir` where they are.
 function read_kernel(ir::RegionIR.IR)

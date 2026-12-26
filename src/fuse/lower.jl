@@ -65,7 +65,7 @@ function apply!(b::RegionIR.Builder, @nospecialize(f), args...)
     length(args) <= 12 || throw(KernelError("a call of `$f` in a fused function takes $(length(args)) arguments; at most 12 are inlined"))
     code, T = structured_call(Tuple{Core.Typeof(f), types...})
     (isconcretetype(T) && T !== Union{}) || throw(
-        KernelError("`$f` of ($(join(types, ", "))) in a fused function returns a $T")
+        KernelError("`$(latest_string(f))` of ($(join(map(latest_string, types), ", "))) in a fused function returns a $(latest_string(T))")
     )
     return RegionIR.inline!(b, code, Any[literal(inlined_call), literal(f), args...])
 end

@@ -109,7 +109,7 @@ function check_memory(a::NPUArray)
     buffer_state(a).lost || return nothing
     report_failed!(a)
     return error(
-        "IRON: this $(summary(a)) cannot be used again, as the NPU may still write its memory: \
+        "IRON: this $(Base.invokelatest(summary, a)::String) cannot be used again, as the NPU may still write its memory: \
         $(a.undefined). Allocate a new array in its place"
     )
 end
@@ -121,7 +121,7 @@ function check_defined(a::NPUArray)
     check_memory(a)
     report_failed!(a)
     return error(
-        "IRON: this $(summary(a)) has no defined contents: $(a.undefined). Store into \
+        "IRON: this $(Base.invokelatest(summary, a)::String) has no defined contents: $(a.undefined). Store into \
         all of it (`fill!`, `copyto!` from an `Array`, or as the destination of a \
         matrix product) to use it again"
     )
