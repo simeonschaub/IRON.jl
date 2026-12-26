@@ -1446,6 +1446,20 @@ if npu_present()
             old, new, launches = both(attention, noise(128, 128), noise(128, 256), noise(128, 128), noise(128, 256))
             @test old == new
             @test launches == [[IRON.fused_sum_columns!]]
+            # Terms whose weights have 784 and 512 columns, for which parts of
+            # the first alone leave the second without a step: no other
+            # design computes this sum. Each element is the host's to a step
+            # of `BFloat16`.
+            for N in (16, 1000)
+                given = (noise(10, 784), noise(784, N), noise(10, 512), noise(512, N), noise(10))
+                z = quiet(() -> on_tile_kernels(() -> Array(residual(map(NPUArray, given)...))))
+                launches = collect(Iterators.flatten(values(IRON.SCHEDULES)))
+                @test [[IRON.written_kernel(s.kernel.f) for s in l.tiles.stages] for l in launches] == [[IRON.fused_sum_columns!]]
+                U, x, V, p, b = map(a -> Float32.(a), given)
+                want = U * x .+ V * p .+ b
+                @test all(abs.(Float32.(z) .- want) .<= abs.(want) ./ 128 .+ 1.0f-5 * maximum(abs, want))
+                IRON.empty_plans!()
+            end
             # The tiles of the product overlap where its rows are not whole
             # tiles, and those of a pass in place, which holds whole columns,
             # do not: the array of the result alone is run as a stand-in that

@@ -350,6 +350,12 @@ end
     @test IRON.dense_parts(IRON.DenseForm(64, 16, 112), 784) == 7
     @test IRON.part_step(512, 112) == 100 && IRON.dense_parts(IRON.DenseForm(64, 8, 112, :columns, 100), 512) == 5
     @test IRON.part_step(784, 128) == 82 && IRON.part_step(513, 112) === nothing
+    # The terms of a sum have parts of the same columns, those of the widest
+    # where the others have a step for them, or else the most that all have one for.
+    @test IRON.sum_parts(64, (784, 512)) == (112, [112, 100])
+    @test IRON.sum_parts(16, (784, 300)) == (392, [392, 300])
+    @test IRON.part_step(512, 392) === nothing && IRON.sum_parts(16, (784, 512)) == (516, [268, 512])
+    @test IRON.sum_parts(16, (512, 784)) == (516, [512, 268])
     # The forms with the tiles that the stages of a launch have in common, over
     # columns and over bands: weights of few rows in tiles of the low height.
     both(tm, Kp, step) = [IRON.DenseForm(tm, 8, Kp, kind, step) for kind in (:columns, :groups)]

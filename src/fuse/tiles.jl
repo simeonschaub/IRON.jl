@@ -2170,6 +2170,23 @@ function draft_tiles(::Type{TA}, ::Type{TB}, M::Int, Ks::Tuple, N::Int, f, ::Typ
     return tried
 end
 
+# The columns of the parts of the weights of a sum whose terms have `Ks`
+# columns of weights, all even, in tiles of `tm` rows, and how far apart the
+# parts of each term are (see `part_step`); `nothing` if there are none. The
+# parts are those of the widest term alone (see `part_columns`), or, where a
+# narrower term has no step for these, of the most columns that a core holds
+# for which every term has one: along 784 and 512, parts of 392 columns leave
+# the second without one, and parts of 512 are two of the first.
+function sum_parts(tm::Int, Ks)
+    most = WEIGHT_TILE_ELEMENTS ÷ tm
+    widest = part_columns(tm, maximum(Ks))
+    for Kp in Iterators.flatten((widest === nothing ? () : (widest,), (most - isodd(most)):-2:16))
+        steps = [Kt <= Kp ? Kt : part_step(Kt, Kp) for Kt in Ks]
+        all(!isnothing, steps) && return Kp, steps
+    end
+    return nothing
+end
+
 # The stage of `ir` with the outer `values` that is a sum of products, whose
 # `info` is given, as a call of [`fused_sum_columns!`](@ref): see
 # `fused_stages`. The tiles of weights of all terms have the rows that the
@@ -2225,10 +2242,9 @@ function fused_sum(ir::RegionIR.IR, info::StageInfo, values, limit::Int, common)
             end
         end
         for tm in (plain ? heights : ())
-            Kp = part_columns(tm, maximum(wide))
-            Kp === nothing && continue
-            steps = [Kt <= Kp ? Kt : part_step(Kt, Kp) for Kt in wide]
-            (all(!isnothing, steps) && all(Kt -> iseven(min(Kt, Kp)), wide)) || continue
+            found = sum_parts(tm, wide)
+            found === nothing && continue
+            Kp, steps = found
             forms = Tuple((min(Kt, Kp), step, Kt <= Kp ? 1 : (Kt - Kp) ÷ step + 1) for (Kt, step) in zip(wide, steps))
             tn = most_columns(N)
             while tn >= 1
