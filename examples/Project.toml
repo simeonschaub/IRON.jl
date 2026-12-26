@@ -3,6 +3,7 @@ BFloat16s = "ab4f0b2a-ad5b-11e8-123f-65d77653426b"
 CodecZlib = "944b1d66-785c-5afd-91f1-9de20f533193"
 DLFP8Types = "f4c16678-4a16-415b-82ef-ed337c5d6c7c"
 Downloads = "f43a241f-c20a-4ad4-852c-f6b1247861c6"
+FFTW = "7a1cc6ca-52ef-59f5-83cd-3a7055c09341"
 Flux = "587475ba-b771-5e3f-ad9e-33799f191a9c"
 IRON = "d4957cf2-1973-4b5b-8ba8-222f49ed34ed"
 LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
@@ -19,5 +20,6 @@ IRON = {path = ".."}
 
 [compat]
 CodecZlib = "0.7"
+FFTW = "1"
 Flux = "0.16"
 NNlib = "0.9"
