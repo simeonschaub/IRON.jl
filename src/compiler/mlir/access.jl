@@ -150,7 +150,8 @@ function access_pattern(f, dims::Dims)
         )
         return f
     end
-    view = f(LinearIndices(dims))
+    # A function of the user, which may be newer than the world of the compiler.
+    view = extended(f, LinearIndices(dims))
     (view isa AbstractArray{<:Integer} && !isempty(view)) || error(
         "IRON: an access pattern function must return a non-empty view of the array \
         it is given, got $(latest_string(typeof(view)))"
