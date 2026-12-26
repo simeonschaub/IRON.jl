@@ -1569,6 +1569,21 @@ end
             end
             @test IRON.close_locks_message(dir, peano) === nothing
         end
+        # That a design has lock instructions that are too close in all of its builds is
+        # kept, and it is not built again. `aiecc` would fail with this flag.
+        mktempdir() do dir
+            T = Tile{Int32, Tuple{1024}}
+            fa, fo = ObjectFifo{T}("a"), ObjectFifo{T}("o")
+            rt = Runtime()
+            start!(rt, Worker(copies_and_fills!, [consumer(fa), producer(fo)]))
+            fill!(rt, producer(fa), 1)
+            drain!(rt, consumer(fo), 2)
+            program, peano, flags = Program(npu2, rt, [T, T]), IRON.AIE_LLVM_Toolchain_jll.artifact_dir, ["--no-such-flag"]
+            key = IRON.design_key(IRON.generate_mlir(program), peano, flags)
+            IRON.ObjCache.put!(IRON.LOCKS_NAMESPACE, IRON.ObjCache.keyhash(1, key...), Vector{UInt8}("`acq` after `rel`"))
+            @test_throws "cycles apart, with which the core can compute wrong values or hang: `acq` after `rel`" IRON.compile(program; workdir = dir, flags)
+            @test !isfile(joinpath(dir, "aiecc.log"))
+        end
         # Each of several cores is checked by its own code, though `llc` runs for
         # some of them at the same time.
         mktempdir() do dir

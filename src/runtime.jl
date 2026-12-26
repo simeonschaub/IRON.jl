@@ -390,6 +390,15 @@ function cached_build(build, namespace::AbstractString, fields...; schema::Integ
     return bytes
 end
 
+# What identifies the design that `aiecc` builds of `mlir` with `flags` and the Peano
+# in `peano`, in the on-disk cache; `nothing` if part of the toolchain has no identity.
+function design_key(mlir::AbstractString, peano, flags)
+    # aiecc, the Peano tools it runs, and xclbinutil from XRT all shape the output.
+    toolchain = map(artifact_identity, (mlir_aie_jll.artifact_dir, peano, xrt_jll.artifact_dir))
+    any(isnothing, toolchain) && return nothing
+    return (toolchain..., join([CORE_FLAGS; flags], '\0'), mlir)
+end
+
 """
     compile(program; path = nothing, workdir = nothing, flags = String[], verbose = false,
             cache = true, checkpoint = false) -> CompiledProgram
@@ -417,7 +426,8 @@ A design with a core whose code does not fit its program memory throws a
 [`ProgramOverflow`](@ref). That is known only once `aiecc` has compiled and
 linked the cores, which is most of a build, so with `cache = true` it is kept
 in the object cache as well, under the key of the design: a later `compile` of
-the same design throws without running `aiecc`.
+the same design throws without running `aiecc`. So is the [`CloseLocks`](@ref) of a
+design whose lock instructions are too close in both builds that are made of it.
 """
 function compile(
         p::Program;
@@ -446,14 +456,15 @@ function compile(
         kept = read_checkpoint(saved, basename(insts))
         return pack_parts([read(xclbin), read(insts), map(Vector{UInt8}, (kept.manifest, kept.design, kept.insts))...])
     end
-    # aiecc, the Peano tools it runs, and xclbinutil from XRT all shape the output.
-    toolchain = map(artifact_identity, (mlir_aie_jll.artifact_dir, peano, xrt_jll.artifact_dir))
-    key = (toolchain..., join([CORE_FLAGS; flags], '\0'), mlir)
-    cache &= !any(isnothing, toolchain)
-    # Whether the cores hold the code is the same with and without a checkpoint.
-    overflow_key = cache ? ObjCache.keyhash(1, key...) : nothing
-    known = cache ? ObjCache.get(OVERFLOW_NAMESPACE, overflow_key) : nothing
+    key = design_key(mlir, peano, flags)
+    cache &= key !== nothing
+    # Whether the cores hold the code and their lock instructions keep their distance
+    # is the same with and without a checkpoint.
+    failure_key = cache ? ObjCache.keyhash(1, key...) : nothing
+    known = cache ? ObjCache.get(OVERFLOW_NAMESPACE, failure_key) : nothing
     known === nothing || throw(unpack_overflow(known))
+    close = cache ? ObjCache.get(LOCKS_NAMESPACE, failure_key) : nothing
+    close === nothing || throw(CloseLocks(String(copy(close))))
     # What `aiecc` says of this build is read from its log, and thrown outside
     # the `catch`, so that the failed tool is not shown as the cause.
     log = joinpath(workdir, "aiecc.log")
@@ -465,13 +476,14 @@ function compile(
         else
             build()
         end
-    catch
-        overflow = program_overflow(log)
+    catch err
+        err isa CloseLocks && cache && ObjCache.put!(LOCKS_NAMESPACE, failure_key, Vector{UInt8}(err.message))
+        overflow = err isa CloseLocks ? nothing : program_overflow(log)
         overflow === nothing && rethrow()
         UInt8[]
     end
     if overflow !== nothing
-        cache && ObjCache.put!(OVERFLOW_NAMESPACE, overflow_key, pack_overflow(overflow))
+        cache && ObjCache.put!(OVERFLOW_NAMESPACE, failure_key, pack_overflow(overflow))
         throw(overflow)
     end
     if checkpoint

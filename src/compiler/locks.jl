@@ -158,10 +158,26 @@ function checked_compile(mlir_file; workdir, peano, flags, kwargs...)
     flags = [flags; LOCK_FLAGS]
     built = aiecc_compile(mlir_file; workdir, peano, flags, kwargs...)
     message = close_locks_message(workdir, peano; flags)
-    message === nothing || error(
-        "IRON: Peano placed two lock instructions fewer than $LOCK_CYCLES cycles apart, with which \
-        the core can compute wrong values or hang: $message. This is a fault of the \
-        compiler; a change of the kernel's code around its loops can avoid it."
-    )
+    message === nothing || throw(CloseLocks(message))
     return built
 end
+
+"""
+    CloseLocks <: Exception
+
+Two lock instructions of a core are too close together, also in the build with
+`LOCK_FLAGS`; `message` says which (see [`close_locks_message`](@ref)). [`compile`](@ref)
+throws it for such a design.
+"""
+struct CloseLocks <: Exception
+    message::String
+end
+Base.showerror(io::IO, err::CloseLocks) = print(
+    io, "IRON: Peano placed two lock instructions fewer than $LOCK_CYCLES cycles apart, with which \
+    the core can compute wrong values or hang: $(err.message). This is a fault of the \
+    compiler; a change of the kernel's code around its loops can avoid it."
+)
+
+# The on-disk record that the lock instructions of a design are too close: the
+# namespace of the object cache, for the message of a `CloseLocks`.
+const LOCKS_NAMESPACE = "IRON/close-locks"
