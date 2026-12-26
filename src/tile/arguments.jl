@@ -50,7 +50,7 @@ Adapt.adapt_structure(to::TileAdaptor, p::PackedArray{F, N, <:NPUArray}) where {
     QuantizedTileArray{Packed{F}, (group_codes(Packed{F}), 1, group_extent(Packed{F})), ntuple(_ -> :whole, N), N}(adapt(to, p.data), size(p))
 Adapt.adapt_structure(to::TileAdaptor, mx::MXArray{F, N, <:NPUArray}) where {F, N} =
     QuantizedTileArray{MX{F}, (group_codes(MX{F}), 1, group_extent(MX{F})), ntuple(_ -> :whole, N), N}(adapt(to, mx.data), size(mx))
-Adapt.adapt_structure(to::TileAdaptor, b::BFP16Array{2, Dim, <:NPUArray}) where {Dim} = BFP16TileArray{Dim}(adapt(to, b.data), size(b))
+Adapt.adapt_structure(to::TileAdaptor, b::BFP16Array{Dim, <:NPUArray}) where {Dim} = BFP16TileArray{Dim}(adapt(to, b.data), size(b))
 
 """
     RebuiltArguments{F, D}(f)

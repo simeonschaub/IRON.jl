@@ -1408,7 +1408,7 @@ end
         @test occursin("a multiple of 32 rows and a multiple of 16 columns", problem(blocks(2, 32, 96), blocks(1, 96, 32), (32, 24, 96)))
         # Arrays whose exponents are along the wrong dimension.
         wrong = problem(blocks(1, 64, 32), blocks(1, 32, 32), (16, 16, 32))
-        @test occursin("shared along dimension 1", wrong) && occursin("The first factor of a product is from an array with `Dim = 2`", wrong)
+        @test occursin("shared along dimension 1", wrong) && occursin("The first factor of a product is from a `BFP16Array{2}`", wrong)
         @test occursin("the first factor of a product", problem(blocks(1, 64, 32), blocks(1, 32, 32), (32, 16, 32)))
         @test occursin("shared along dimension 2", problem(blocks(2, 32, 32), blocks(2, 32, 32), (32, 16, 32)))
 
@@ -2149,7 +2149,7 @@ if npu_present()
             count = size(values, 2) ÷ 16
             for D in (1, 2)
                 x = D == 1 ? values : permutedims(values)
-                want, tiles = BFP16Array{2, D}(x), D == 1 ? (64, 16) : (16, 64)
+                want, tiles = BFP16Array{D}(x), D == 1 ? (64, 16) : (16, 64)
                 y, z = NPUArray{BFP16{D}}(undef, size(parent(want))...), NPUArray{BFloat16}(undef, size(x)...)
                 quiet(() -> @npu grid = (count,) TileKernels.rounded_to_blocks!(y, z, NPUArray(x), nt.Constant(D), nt.Constant(tiles)))
                 @test reinterpret(UInt8, Array(y)) == reinterpret(UInt8, parent(want))
@@ -2199,7 +2199,7 @@ if npu_present()
         @testset "arrays in block floating point" begin
             M, K, N = 128, 192, 64
             X, Y = randn(rng, Float32, M, K), randn(rng, Float32, K, N)
-            A, B = BFP16Array{2, 2}(X), BFP16Array{2, 1}(Y)
+            A, B = BFP16Array{2}(X), BFP16Array{1}(Y)
             a, b = BFP16Array(NPUArray(A)), BFP16Array(NPUArray(B))
             want = Float64.(A) * Float64.(B)
             # Tiles of several sizes of one array, and past its end.

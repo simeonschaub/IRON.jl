@@ -128,9 +128,9 @@ it a part of the product that uses the blocks (see `join_conversions!`).
 # --- products -------------------------------------------------------------------------------
 
 const FIRST_DIM_PROBLEM = "the first factor of a product in block floating point has an exponent for every 8 numbers of a row, \
-    and this one has them for columns: make it with `nt.bfp16(a; dims = 2)`, or load it from a `BFP16Array{2, 2}`"
+    and this one has them for columns: make it with `nt.bfp16(a; dims = 2)`, or load it from a `BFP16Array{2}`"
 const SECOND_DIM_PROBLEM = "the second factor of a product in block floating point has an exponent for every 8 numbers of a \
-    column, and this one has them for rows: make it with `nt.bfp16(b; dims = 1)`, or load it from a `BFP16Array{2, 1}`"
+    column, and this one has them for rows: make it with `nt.bfp16(b; dims = 1)`, or load it from a `BFP16Array{1}`"
 const PLAIN_FACTOR_PROBLEM = "a product of a tile in block floating point takes both factors in blocks, and rounds none by \
     itself: convert the other one with `nt.bfp16(a; dims = 2)` if it is the first or `nt.bfp16(b; dims = 1)` if it is the \
     second, or this one back with `BFloat16.(t)`"
@@ -209,9 +209,9 @@ Base.eltype(::Type{<:BFP16TileArray}) = BFloat16
 # A run of a loaded tile starts where the one before it ends, and each starts at a
 # multiple of 64 bytes (see `run_bytes`).
 const LOADED_ALONG = 32
-block_load_problem(Dim, along, across) = "the exponents of this `BFP16Array` are shared along dimension $Dim, its `Dim`, so a tile of it \
+block_load_problem(Dim, along, across) = "the exponents of this `BFP16Array{$Dim}` are shared along dimension $Dim, so a tile of it \
     has a multiple of $LOADED_ALONG $along and a multiple of 16 $across, and the tiles of `nt.eachtile` are a multiple of 8 $along and of \
-    16 $across apart. The first factor of a product is from an array with `Dim = 2`, and the second from one with `Dim = 1`"
+    16 $across apart. The first factor of a product is from a `BFP16Array{2}`, and the second from a `BFP16Array{1}`"
 const COLUMN_LOAD_PROBLEM = block_load_problem(1, "rows", "columns")
 const ROW_LOAD_PROBLEM = block_load_problem(2, "columns", "rows")
 const BLOCK_EDGE_PROBLEM = "the tiles of a `BFP16Array` are padded with zeros past its end: they take no `padding_mode`, no \

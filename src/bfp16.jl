@@ -3,14 +3,14 @@
 # `compiler/blockfloat.jl` and `tile/blockfloat.jl`).
 
 """
-    BFP16Array{N, Dim} <: AbstractArray{Float32, N}
-    BFP16Array{2, Dim}(values::AbstractMatrix{<:Real})
+    BFP16Array{Dim} <: AbstractMatrix{Float32}
+    BFP16Array{Dim}(values::AbstractMatrix{<:Real})
     BFP16Array(values::AbstractMatrix{<:Real}; dims)
 
 A matrix in the block floating-point format of the vector unit, `bfp16ebs8`: every
 8 numbers that follow each other along dimension `Dim` share an exponent of 8 bits,
-and each has a mantissa of 8 bits with its sign, so 8 numbers take 9 bytes. `N` is
-2. `Dim` is 2 for the first factor of a product and 1 for the second.
+and each has a mantissa of 8 bits with its sign, so 8 numbers take 9 bytes. `Dim`
+is 2 for the first factor of a product and 1 for the second.
 
 It indexes as the rounded values, in `Float32`, which holds each of them exactly.
 `NPUArray(b)` uploads its memory, `parent(b)`, an `Array{BFP16{Dim}, 2}`, and
@@ -39,35 +39,32 @@ core decodes them to `BFloat16` to multiply. These blocks are the format of the
 multiplier itself, with 8 numbers to an exponent, along the dimension that the
 product sums over.
 """
-struct BFP16Array{N, Dim, A <: AbstractArray{BFP16{Dim}, N}} <: AbstractArray{Float32, N}
+struct BFP16Array{Dim, A <: AbstractMatrix{BFP16{Dim}}} <: AbstractMatrix{Float32}
     data::A
 
-    function BFP16Array{N, Dim}(data::A) where {N, Dim, A <: Union{Array{BFP16{Dim}, N}, NPUArray{BFP16{Dim}, N}}}
-        check_bfp16(N, Dim)
+    function BFP16Array{Dim}(data::A) where {Dim, A <: Union{Matrix{BFP16{Dim}}, NPUArray{BFP16{Dim}, 2}}}
+        check_bfp16(Dim)
         size(data, 1) % BLOCK_PAIR == 0 || error(
             "IRON: the memory of a `BFP16Array` has pairs of blocks of $BLOCK_PAIR bytes along the first dimension, \
             which $(size(data, 1)) is not a multiple of"
         )
-        return new{N, Dim, A}(data)
+        return new{Dim, A}(data)
     end
 end
 
 # The bytes of two blocks, which hold 8 numbers along `Dim` and 16 across.
 const BLOCK_PAIR = 2 * BLOCK_BYTES
 
-check_bfp16(N, Dim) = (N == 2 && Dim in (1, 2)) || error(
-    "IRON: a `BFP16Array{N, Dim}` is a matrix, `N = 2`, whose exponents are shared along dimension `Dim`, 1 or 2; \
-    got `N = $N` and `Dim = $Dim`"
-)
+check_bfp16(Dim) = Dim in (1, 2) || error("IRON: the exponents of a `BFP16Array{Dim}` are shared along dimension 1 or 2, not $Dim")
 
-BFP16Array(data::Union{Array{BFP16{Dim}, N}, NPUArray{BFP16{Dim}, N}}) where {N, Dim} = BFP16Array{N, Dim}(data)
-BFP16Array(values::AbstractArray{<:Real, N}; dims::Integer) where {N} = BFP16Array{N, Int(dims)}(values)
+BFP16Array(data::Union{Matrix{BFP16{Dim}}, NPUArray{BFP16{Dim}, 2}}) where {Dim} = BFP16Array{Dim}(data)
+BFP16Array(values::AbstractMatrix{<:Real}; dims::Integer) = BFP16Array{Int(dims)}(values)
 
-function BFP16Array{N, Dim}(values::AbstractArray{<:Real, N}) where {N, Dim}
-    check_bfp16(N, Dim)
+function BFP16Array{Dim}(values::AbstractMatrix{<:Real}) where {Dim}
+    check_bfp16(Dim)
     along, across = size(values, Dim), size(values, 3 - Dim)
     (along % 8 == 0 && across % 16 == 0) || error(
-        "IRON: a `BFP16Array{2, $Dim}` has a multiple of 8 numbers along dimension $Dim and a multiple of 16 along \
+        "IRON: a `BFP16Array{$Dim}` has a multiple of 8 numbers along dimension $Dim and a multiple of 16 along \
         dimension $(3 - Dim), not $(size(values, 1)) x $(size(values, 2)): fill the matrix up with zeros"
     )
     data = Array{BFP16{Dim}, 2}(undef, along ÷ 8 * BLOCK_PAIR, across ÷ 16)
@@ -79,11 +76,11 @@ function BFP16Array{N, Dim}(values::AbstractArray{<:Real, N}) where {N, Dim}
         run, byte = block_line(g, j)
         encode_line!(view(data, byte:(byte + 8), run), line)
     end
-    return BFP16Array{N, Dim}(data)
+    return BFP16Array{Dim}(data)
 end
 
 Base.parent(b::BFP16Array) = b.data
-function Base.size(b::BFP16Array{2, Dim}) where {Dim}
+function Base.size(b::BFP16Array{Dim}) where {Dim}
     along, across = size(b.data, 1) ÷ BLOCK_PAIR * 8, size(b.data, 2) * 16
     return Dim == 1 ? (along, across) : (across, along)
 end
@@ -117,7 +114,7 @@ function encode_line!(bytes, x::Vector{Float32})
     return nothing
 end
 
-@inline function Base.getindex(b::BFP16Array{2, Dim}, i::Int, j::Int) where {Dim}
+@inline function Base.getindex(b::BFP16Array{Dim}, i::Int, j::Int) where {Dim}
     @boundscheck checkbounds(b, i, j)
     k, across = Dim == 1 ? (i, j) : (j, i)
     g, lane = divrem(k - 1, 8)

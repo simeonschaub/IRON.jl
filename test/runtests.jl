@@ -1140,14 +1140,14 @@ end
             # Rounded numbers stay as they are, but for a group with the mantissa -128:
             # that is a power of two, which takes the next exponent.
             @test BFP16Array(x; dims = D) == x && BFP16Array(parent(x)) == x
-            @test typeof(x) === typeof(BFP16Array{2, D}(v))
+            @test typeof(x) === typeof(BFP16Array{D}(v))
         end
         @test BFP16Array(permutedims(values); dims = 2) == permutedims(BFP16Array(values; dims = 1))
 
         @test_throws "a multiple of 8 numbers along dimension 2 and a multiple of 16" BFP16Array(zeros(8, 8); dims = 2)
         @test_throws "a multiple of 8 numbers along dimension 1" BFP16Array(zeros(12, 16); dims = 1)
-        @test_throws "is a matrix" BFP16Array(zeros(8, 16); dims = 3)
-        @test_throws "is a matrix" BFP16Array(zeros(16); dims = 1)
+        @test_throws "along dimension 1 or 2, not 3" BFP16Array(zeros(8, 16); dims = 3)
+        @test_throws MethodError BFP16Array(zeros(16); dims = 1)
         @test_throws "pairs of blocks of 144 bytes" BFP16Array(zeros(IRON.BFP16{1}, 72, 1))
         @test_throws BoundsError group(1)[9, 1]
     end
