@@ -120,6 +120,7 @@ include("array.jl")
 include("runtime.jl")
 include("packed.jl")
 include("mx.jl")
+include("bfp16.jl")
 
 include("fuse/dialect.jl")
 include("fuse/epilogue.jl")
@@ -179,7 +180,7 @@ export Tile, Vec, Mat
 export vload, vstore!, vbroadcast, vconvert, vmatmul, vtranspose, vwindow
 export vlt, vle, veq, vne, vselect, vreinterpret, vsrs
 export Packed, PackedArray, pack, unpack, packed_size, vunpack
-export MX, MXArray, mx_size
+export MX, MXArray, mx_size, BFP16, BFP16Array
 export AIEDevice, npu2
 export ObjectFifo, producer, consumer
 export Worker, acquire!, release!

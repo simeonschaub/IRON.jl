@@ -11,11 +11,24 @@
 
 const BLOCK_BYTES = 72
 
-# The block at byte `offset` (from 0) of `tile`.
-@intrinsic load_floats(tile::Tile{Int8}, offset::Int)::Vec{64, Int8}
+"""
+    BFP16{Dim}
+
+One byte of blocks in block floating point (`bfp16ebs8`), the element type of the
+memory of a [`BFP16Array`](@ref): the numbers of a matrix share exponents by 8 along
+its dimension `Dim`. Its dimensions count bytes.
+"""
+primitive type BFP16{Dim} 8 end
+
+Base.zero(::Type{BFP16{Dim}}) where {Dim} = reinterpret(BFP16{Dim}, 0x00)
+
+mlir_eltype(ctx::IR.Context, ::Type{<:BFP16}) = mlir_eltype(ctx, Int8)
+
+# The block at byte `offset` (from 0) of `tile`, one of bytes.
+@intrinsic load_floats(tile::Tile, offset::Int)::Vec{64, Int8}
 
 # Store the block `b` at byte `offset` (from 0) of `tile`.
-@intrinsic store_floats!(b::Vec{64, Int8}, tile::Tile{Int8}, offset::Int)::Nothing
+@intrinsic store_floats!(b::Vec{64, Int8}, tile::Tile, offset::Int)::Nothing
 
 # A matrix of 8x8 as a block, from the vectors of its first and its last 4 columns.
 # The 8 numbers of a column share an exponent, or those of a row with `Val(true)`.
