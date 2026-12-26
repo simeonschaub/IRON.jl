@@ -1440,6 +1440,11 @@ end
         @test occursin("`M x K` and `K x N`", message((a, b, c) -> muladd(first_of(a), second_of(b), BFloat16.(c))))
         # Nothing else is done with the numbers in it.
         @test occursin("has no parts and no elements", message((a, b, c) -> first_of(a)[1, 1]))
+        for f in ((a, t) -> t .* 2.0f0, (a, t) -> a .+ t, (a, t) -> Float32.(t), (a, t) -> (a .= t))
+            @test occursin("in no broadcast but `BFloat16.(t)`", message((a, b, c) -> f(a, first_of(a))))
+        end
+        backs(f) = IRON.tile_kernel(TileKernels.with_tiles!, Tuple{F2, B2, B2, typeof(f), typeof(nt.Constant((16, 16, 32)))})
+        @test backs((a, b, c) -> BFloat16.(first_of(a)) .* 2.0f0 .+ a) isa IRON.TileKernel
         @test occursin("has no parts and no elements", message((a, b, c) -> nt.extract(first_of(a), (1, 1), (16, 16))))
     end
 

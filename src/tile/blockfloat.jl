@@ -34,6 +34,7 @@ a tile to blocks.
 
 `size` counts numbers. The tile has no elements to read or write one at a time:
 `BFloat16.(t)` converts all of it back, and rounds nothing (see [`nt.bfp16`](@ref)).
+No other broadcast takes one: write `BFloat16.(t) .* 2` for `t .* 2`.
 """
 struct BFP16Tile{Shape, Dim, S}
     # The blocks in the order that a product reads them (see `run_bytes`): a
@@ -470,9 +471,10 @@ end
 
 # --- back to `BFloat16` ---------------------------------------------------------------------
 
-@inline Base.Broadcast.broadcastable(t::BFP16Tile) = decoded(t)
+const BLOCK_BROADCAST_PROBLEM = "a tile in block floating point is in no broadcast but `BFloat16.(t)`, which converts it back: write \
+    `BFloat16.(t) .* 2` for `t .* 2`"
 @inline Base.Broadcast.broadcasted(::Type{BFloat16}, t::BFP16Tile) = decoded(t)
-@inline Base.convert(::Type{Tile{BFloat16}}, t::BFP16Tile) = decoded(t)
+@inline Base.Broadcast.broadcastable(::BFP16Tile) = kernel_problem(BLOCK_BROADCAST_PROBLEM)
 
 """
     decoded(t::BFP16Tile) -> Tile{BFloat16}
