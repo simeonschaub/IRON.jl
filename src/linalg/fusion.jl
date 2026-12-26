@@ -652,7 +652,14 @@ only for those.
   assign.
 - An assignment anywhere else in the expression, such as in a branch of an `if`,
   and a `return` are errors when the macro is expanded. This holds for what a
-  macro call in the expression expands to as well, as in `@inbounds x = expr`."""
+  macro call in the expression expands to as well, as in `@inbounds x = expr`.
+**With `IRON.FUSE_PASS` and `IRON.ON_TILES` both on**, which they are not by
+default, a function under `@fuse` is one list of stages that the types of its
+arguments give, launched when it returns: it holds stages, sizes and
+arithmetic, checks that only throw, `for` loops over tuples and calls of other
+functions under `@fuse`, and anything else is an error that names the line.
+The guide lists what that is.
+"""
 macro fuse(ex)
     # An expression that the macro of another module wrote under `@fuse` with
     # `esc` has the names of the code that called that macro: what `@fuse`
