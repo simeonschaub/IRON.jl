@@ -719,6 +719,18 @@ module TileKernels
         nt.store(y, (1, j), muladd(A, B, zeros(Float32, tm, tn)))
         return nothing
     end
+    # That for two products, converted once or in each of them.
+    function part_of_two!(y, a, b, once, tiles)
+        tm, tn, K, U = tiles
+        j = nt.bid(1)
+        A = nt.bfp16(nt.extract(nt.load(a, (1, 1), (tm, K)), (1, 1), (tm, U)); dims = 2)
+        t = nt.load(b, (1, j), (K, tn))
+        part() = nt.bfp16(nt.extract(t, (1, 1), (U, tn)); dims = 1)
+        B = part()
+        acc = muladd(A, B, zeros(Float32, tm, tn))
+        nt.store(y, (1, j), muladd(A, once ? B : part(), acc))
+        return nothing
+    end
     # The bytes of the blocks, and the numbers that they are.
     function rounded_to_blocks!(y, z, x, D, tiles)
         i = nt.bid(1)
@@ -1375,6 +1387,9 @@ end
         @test conversions(kept) == 2 && conversions(core) == 0
         @test conversions(plan(TileKernels.changed_after_blocks!, Tuple{F2, B2, B2, typeof(nt.Constant((16, 16, 32)))})) == 1
         @test conversions(plan(TileKernels.blocks_of_part!, Tuple{F2, B2, B2, typeof(nt.Constant((16, 16, 64, 40)))})) == 0
+        two(once) = plan(TileKernels.part_of_two!, Tuple{F2, B2, B2, typeof(nt.Constant(once)), typeof(nt.Constant((16, 16, 64, 40)))})
+        @test conversions(two(false)) == 1
+        @test occursin("write `nt.bfp16(nt.extract(...); dims = 1)` in each of them", kernel_error(() -> two(true)))
         shifted = IRON.tile_kernel(
             TileKernels.blocks_and_shifted!, Tuple{F2, nt.TileArray{Int8, 2}, B2, B2, typeof(nt.Constant((16, 16, 32)))},
         )

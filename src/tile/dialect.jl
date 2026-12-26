@@ -364,6 +364,10 @@ function tile_problem(ir::RegionIR.IR, op::RegionIR.Op)
         end
         if k == k"nputile.extract" && !contiguous(size(T), size(S))
             users = RegionIR.uses(ir, RegionIR.result(ir, op))
+            # A conversion with a single product is a part of that by now.
+            any(u -> called(ir, u.op) === convert_blocks!, users) && return "`nt.bfp16` takes a part of a tile that is not contiguous, \
+                as the first rows of a matrix, only for the second factor of one product. For several products, write \
+                `nt.bfp16(nt.extract(...); dims = 1)` in each of them, or `nt.load` the part as a tile of its own"
             all(u -> RegionIR.kind(ir, u.op) == k"nputile.mac" && u.index == 2, users) ||
                 return "a part of a tile that is not contiguous, as the first rows of a matrix, is the second factor of `muladd` only"
         end
