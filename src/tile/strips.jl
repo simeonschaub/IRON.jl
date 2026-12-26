@@ -9,10 +9,12 @@
 # and its DMA sends that as columns. Which tiles are in strips is a choice of
 # the compiler (see `strip_uses`): the code of a kernel does not show it.
 
-# How many steps along K, products of 8 columns by 8 rows, are written out in
-# the loop of a product of strips. A loop of fewer waits longer for the first
-# products and the last sums.
-const STRIP_STEPS = 8
+# How many steps along K, products of 8 columns by 8 rows, are written out before and after
+# the loop of a product of strips: of 0 to 5 each, 3 and 3 took the fewest cycles.
+const STRIP_EDGE = 3
+
+# The elements of a block.
+const BLOCK = 64
 
 """
     mac_strips!(c, a, b) -> c
@@ -22,49 +24,71 @@ const STRIP_STEPS = 8
 The sums of four blocks are computed at once, as many as the vector unit has
 registers for: of two rows and two columns of blocks, whose products take two
 blocks of each factor, where one row or column of four would take five. So `c`
-has an even number of rows of blocks. The
-tiles are used as arrays of three dimensions, a strip each, so that a core
-steps from block to block rather than compute where each one is.
+has an even number of rows of blocks.
+
+The loop along the columns of `a` is a step an iteration, 4 products in 4 cycles of a core
+(see [`Cursor`](@ref)). Its first and last `STRIP_EDGE` steps are written out: the core
+loads and stores the sums meanwhile, which a loop does not overlap with what is around it.
 """
 @generated function mac_strips!(c::Tile{Int32, Tuple{M, N}}, a::Tile{Int8, Tuple{M, K}}, b::Tile{Int8, Tuple{K, N}}) where {M, N, K}
     MB, NB, KB = M ÷ 8, N ÷ 8, K ÷ 8
     (iseven(MB) && (M, N, K) == 8 .* (MB, NB, KB)) ||
         error("IRON: a product in strips has rows in multiples of 16, and columns in multiples of 8; got $M x $K by $K x $N")
-    # The sums of `U` rows of blocks after the first `i` in `G` columns of them
-    # after the first `g`.
+    row(u) = Symbol(:as_, u)
+    # The sums of `U` rows of blocks in `G` columns of them, at the cursor `cs`, with the
+    # blocks of `a` from a cursor for each row on and those of `b` from `bs` on.
     function blocks(U, G)
-        us, gs = 1:U, 1:G
-        acc(u, v) = Symbol(:acc_, u, :_, v)
-        column(v) = :(8 * (g + $(v - 1)) + 1)
-        step(k) = quote
-            $((:($(Symbol(:a, u)) = vload(Mat{8, 8, Int8}, as, 1, 8 * $k + 1, i + $u)) for u in us)...)
-            $((:($(Symbol(:b, v)) = vload(Mat{8, 8, Int8}, bs, 1, $(column(v)), $k + 1)) for v in gs)...)
-            $((:($(acc(u, v)) = vmatmul($(Symbol(:a, u)), $(Symbol(:b, v)), $(acc(u, v)))) for u in us for v in gs)...)
+        sums = [(u, g) for u in 0:(U - 1) for g in 0:(G - 1)]
+        acc(u, g) = Symbol(:acc_, u, :_, g)
+        place(u, g) = :(stepped(cs, $(BLOCK * (NB * u + g))))
+        # The factors of the step `k` after the cursors, and its products for a sum. Two loads
+        # a cycle are of one block of each.
+        left(u, k) = :($(Symbol(:a_, u, :_, k)) = vload(Mat{8, 8, Int8}, stepped($(row(u)), $(BLOCK * k))))
+        right(g, k) = :($(Symbol(:b_, g, :_, k)) = vload(Mat{8, 8, Int8}, stepped(bs, $(BLOCK * (NB * k + g)))))
+        factors(k) = Any[left(0, k); (right(g, k) for g in 0:(G - 1))...; (left(u, k) for u in 1:(U - 1))...]
+        product(u, g, k) = :($(acc(u, g)) = vmatmul($(Symbol(:a_, u, :_, k)), $(Symbol(:b_, g, :_, k)), $(acc(u, g))))
+        products(sum, steps) = Any[product(sum..., k) for k in steps]
+        load(sum) = :($(acc(sum...)) = vload(Mat{8, 8, Int32}, $(place(sum...))))
+        store(sum) = :(vstore!($(acc(sum...)), $(place(sum...))))
+        advance(n) = quote
+            $((:($(row(u)) = stepped($(row(u)), $(BLOCK * n))) for u in 0:(U - 1))...)
+            bs = stepped(bs, $(BLOCK * NB * n))
         end
-        loops, rest = divrem(KB, STRIP_STEPS)
-        steps = Any[step(k) for k in (KB - rest):(KB - 1)]
-        if loops == 1
-            prepend!(steps, [step(k) for k in 0:(STRIP_STEPS - 1)])
-        elseif loops > 1
-            loop = :(
-                for q in 0:$(loops - 1)
-                    $((step(:($STRIP_STEPS * q + $k)) for k in 0:(STRIP_STEPS - 1))...)
+        # A short product has no loop.
+        loop = KB > 2 * STRIP_EDGE
+        first_steps = 0:((loop ? STRIP_EDGE : cld(KB, 2)) - 1)
+        last_steps = loop ? first_steps : (length(first_steps):(KB - 1))
+        body = nothing
+        if loop
+            body = quote
+                $(advance(STRIP_EDGE))
+                for _ in 1:$(KB - 2 * STRIP_EDGE)
+                    $(factors(0)...)
+                    $((product(sum..., 0) for sum in sums)...)
+                    $(advance(1))
                 end
-            )
-            pushfirst!(steps, loop)
+            end
         end
         return quote
-            $((:($(acc(u, v)) = vload(Mat{8, 8, Int32}, cs, 1, $(column(v)), i + $u)) for u in us for v in gs)...)
-            $(steps...)
-            $((:(vstore!($(acc(u, v)), cs, 1, $(column(v)), i + $u)) for u in us for v in gs)...)
+            $((f for k in first_steps for f in factors(k))...)
+            $((e for sum in sums for e in Any[load(sum); products(sum, first_steps)])...)
+            $body
+            $((f for k in last_steps for f in factors(k))...)
+            $((e for sum in sums for e in Any[products(sum, last_steps); store(sum)])...)
         end
     end
     # All rows of blocks, in the columns of blocks `from` to `to`, from 0.
     function columns(U, G, from, to)
         from > to && return nothing
         return quote
-            for i in 0:$U:$(MB - 1), g in $from:$G:$to
-                $(blocks(U, G))
+            for i in 0:$U:$(MB - 1)
+                cs = cursor(c, $(BLOCK * NB) * i + $(BLOCK * from))
+                for g in $from:$G:$to
+                    $((:($(row(u)) = cursor(a, $(BLOCK * KB) * i + $(BLOCK * KB * u))) for u in 0:(U - 1))...)
+                    bs = cursor(b, $BLOCK * g)
+                    $(blocks(U, G))
+                    cs = stepped(cs, $(BLOCK * G))
+                end
             end
         end
     end
@@ -72,9 +96,6 @@ steps from block to block rather than compute where each one is.
     pairs = NB ÷ 2
     return quote
         Base.@_inline_meta
-        cs = tile_view(Tile{Int32, Tuple{8, N, $MB}}, c, 0)
-        as = tile_view(Tile{Int8, Tuple{8, K, $MB}}, a, 0)
-        bs = tile_view(Tile{Int8, Tuple{8, N, $KB}}, b, 0)
         $(columns(2, 2, 0, 2 * pairs - 1))
         $(columns(MB % 4 == 0 ? 4 : 2, 1, 2 * pairs, NB - 1))
         return c

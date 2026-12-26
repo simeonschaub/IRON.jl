@@ -33,6 +33,25 @@ function descriptor(storage::Array{T, N}, dims::NTuple{N, Int}) where {T, N}
     return MemRefDescriptor{T, N}(ptr, ptr, 0, Int64.(rdims), Int64.(strides))
 end
 
+# `mod` with the `Int8` factors of its products as `Int32`, the type of the sums. The vector
+# unit of a core multiplies the two types, which the passes for the host do not.
+function widened_products(mod::IR.Module, ctx::IR.Context)
+    text = string(mod)
+    occursin(r"vector\.contract.* : vector<\w+xi8>", text) || return mod
+    count = 0
+    product = r"^(.* = vector\.contract .*\} )(%\w+), (%\w+), (%\w+) : vector<(\w+)xi8>, vector<(\w+)xi8> into (vector<\w+xi32>)"m
+    wide = replace(
+        text, product => function (line)
+            start, a, b, sums, A, B, C = match(product, line)
+            count += 1
+            return """%wide_a$count = arith.extsi $a : vector<$(A)xi8> to vector<$(A)xi32>
+            %wide_b$count = arith.extsi $b : vector<$(B)xi8> to vector<$(B)xi32>
+            $start%wide_a$count, %wide_b$count, $sums : vector<$(A)xi32>, vector<$(B)xi32> into $C"""
+        end
+    )
+    return parse(IR.Module, wide; context = ctx)
+end
+
 """
     jit_kernel(f, argtypes) -> (engine, fptr)
 
@@ -64,6 +83,8 @@ function jit_kernel(@nospecialize(f), @nospecialize(argtypes))
     mod = IR.Module(loc)
     push!(IR.body(mod), fn)
 
+    mod = widened_products(mod, ctx)
+
     # Run the passes on the top-level module. A nested `builtin.module`
     # pipeline would only visit submodules. Convert branches after their
     # producers so `index` arguments from `scf.if` already have LLVM types.
@@ -82,6 +103,18 @@ function jit_kernel(@nospecialize(f), @nospecialize(argtypes))
     return engine, fptr
 end
 
+# The bytes that the address of a tile is a multiple of: those of the longest vector, so that
+# loads through a `Cursor` are aligned as on a core.
+const TILE_ALIGNMENT = 256
+
+# A copy of `A` at such an address, and the memory that it is in, which has to be kept.
+function aligned_copy(A::AbstractArray{T}) where {T}
+    memory = Vector{UInt8}(undef, sizeof(T) * length(A) + TILE_ALIGNMENT)
+    start = pointer(memory) + mod(-Int(pointer(memory)), TILE_ALIGNMENT)
+    copied = unsafe_wrap(Array, Ptr{T}(start), size(A))
+    return copyto!(copied, A), memory
+end
+
 """
     run_kernel(f, argtypes, arrays...) -> nothing
 
@@ -90,12 +123,13 @@ logical layout. Outputs are updated in place.
 """
 function run_kernel(@nospecialize(f), @nospecialize(argtypes), arrays::AbstractArray...)
     engine, fptr = jit_kernel(f, argtypes)
-    storage = [copy(A) for A in arrays]
+    copies = map(aligned_copy, arrays)
+    storage = map(first, copies)
     descriptors = [
         Ref(descriptor(s, size(A))) for (s, A) in zip(storage, arrays)
     ]
 
-    GC.@preserve engine storage descriptors begin
+    GC.@preserve engine copies descriptors begin
         ptrs = [Base.unsafe_convert(Ptr{Cvoid}, d) for d in descriptors]
         if length(ptrs) == 2
             @ccall $fptr(ptrs[1]::Ptr{Cvoid}, ptrs[2]::Ptr{Cvoid})::Cvoid

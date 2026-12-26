@@ -29,6 +29,8 @@ function max_window!(a::Tile{Int32, Tuple{64}}, o::Tile{Int32, Tuple{64}})
     return nothing
 end
 
+product_of_strips!(a, b, c) = (IRON.NPUTile.mac_strips!(c, a, b); nothing)
+
 # The operations whose signed and unsigned forms differ, on unsigned lanes.
 function unsigned_lanes!(a::Tile{T, Tuple{128}}, o::Tile{T, Tuple{128}}) where {T}
     V = Vec{64 ÷ sizeof(T), T}
@@ -1486,6 +1488,23 @@ end
         r = zeros(Float32, 4, 4)
         run_kernel(matmul_mixed!, Tuple{Abf, Abf, Cf}, p, q, r)
         @test r == Float32.(p) * Float32.(q)
+    end
+
+    @testset "products of tiles in strips of 8 rows" begin
+        # The blocks of a strip lie one after another, then those of the next one.
+        in_strips(x) = reshape(permutedims(reshape(x, 8, size(x, 1) ÷ 8, size(x, 2)), (1, 3, 2)), size(x))
+        # Steps along K without a loop and with one, and a last column of blocks alone.
+        for (M, K, N) in ((16, 40, 8), (16, 64, 24), (32, 56, 8))
+            a, b = rand(Int8, M, K), rand(Int8, K, N)
+            c = rand(Int32(-9):Int32(9), M, N)
+            sums = in_strips(c)
+            tile(x) = Tile{eltype(x), Tuple{size(x)...}}
+            run_kernel(product_of_strips!, Tuple{tile(a), tile(b), tile(c)}, in_strips(a), in_strips(b), sums)
+            @test sums == in_strips(c .+ Int32.(a) * Int32.(b))
+        end
+        A, B, C = Tile{Int8, Tuple{64, 128}}, Tile{Int8, Tuple{128, 64}}, Tile{Int32, Tuple{64, 64}}
+        # The address of a block is a step from that of the one before it.
+        @test occursin("llvm.getelementptr", lower(product_of_strips!, Tuple{A, B, C}))
     end
 
     @testset "vector max and window" begin

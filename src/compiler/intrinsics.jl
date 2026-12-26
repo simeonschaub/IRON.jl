@@ -115,7 +115,58 @@ function check_vector_alignment(@nospecialize(tile), @nospecialize(V), indices)
     return nothing
 end
 
+# --- cursors ------------------------------------------------------------------
+
+function pointer_type(ctx::IR.Context)
+    IR.get_or_load_dialect!("llvm"; context = ctx)
+    return parse(IR.Type, "!llvm.ptr"; context = ctx)
+end
+
+# `n` as the 64-bit integer that pointers are computed with.
+pointer_offset!(ctx::IR.Context, block::IR.Block, n::IR.Value) =
+    push_result!(block, arith.index_cast(n; out = parse(IR.Type, "i64"; context = ctx), location = loc(ctx)))
+
+# The pointer `n` elements of `T` after `p`. A constant is part of the operation, which is
+# what makes a load and the step after it one instruction.
+function pointer_step!(kc::KernelContext, block::IR.Block, p::IR.Value, n, ::Type{T}) where {T}
+    ctx = kc.ctx
+    constant = n isa Integer
+    # The smallest `Int32` stands for the operand.
+    index = constant ? Int32(n * sizeof(T)) : typemin(Int32)
+    operands = constant ? IR.Value[p] : IR.Value[p, pointer_offset!(ctx, block, lookup!(kc, block, n))]
+    step = create_op(
+        "llvm.getelementptr", loc(ctx); operands, results = IR.Type[pointer_type(ctx)],
+        properties = [
+            "rawConstantIndices" => parse(IR.Attribute, "array<i32: $index>"; context = ctx),
+            "elem_type" => parse(IR.Attribute, constant ? "i8" : "i$(8 * sizeof(T))"; context = ctx),
+        ],
+    )
+    return push_result!(block, step)
+end
+
+function emit_intrinsic!(kc::KernelContext, block::IR.Block, C, ::typeof(cursor), ops)
+    ctx = kc.ctx
+    address = push_result!(
+        block, memref.extract_aligned_pointer_as_index(
+            lookup!(kc, block, ops[1]); aligned_pointer = IR.IndexType(; context = ctx), location = loc(ctx),
+        )
+    )
+    start = push_result!(
+        block, create_op("llvm.inttoptr", loc(ctx); operands = IR.Value[pointer_offset!(ctx, block, address)], results = IR.Type[pointer_type(ctx)])
+    )
+    return pointer_step!(kc, block, start, ops[2], C.parameters[1])
+end
+
+emit_intrinsic!(kc::KernelContext, block::IR.Block, C, ::typeof(stepped), ops) =
+    pointer_step!(kc, block, lookup!(kc, block, ops[1]), ops[2], C.parameters[1])
+
+# --- vector memory ------------------------------------------------------------
+
 function emit_intrinsic!(kc::KernelContext, block::IR.Block, V, ::typeof(vload), ops)
+    if value_type(kc, ops[2]) <: Cursor
+        operands = IR.Value[lookup!(kc, block, ops[2])]
+        return push_result!(block, create_op("llvm.load", loc(kc.ctx); operands, results = IR.Type[mlir_type(kc.ctx, V)]))
+    end
     # The first operand is the vector type, known from the result.
     tile = lookup!(kc, block, ops[2])
     check_vector_alignment(value_type(kc, ops[2]), V, @view ops[3:end])
@@ -129,6 +180,10 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vstore!
     value = lookup!(kc, block, ops[1])
     tile = lookup!(kc, block, ops[2])
     V, stored = value_type(kc, ops[1]), value_type(kc, ops[2])
+    if stored <: Cursor
+        push!(block, create_op("llvm.store", loc(kc.ctx); operands = IR.Value[value, tile]))
+        return nothing
+    end
     mlir_type(kc.ctx, eltype(V)) == mlir_type(kc.ctx, eltype(stored)) || error(
         "IRON: `vstore!` of a $(latest_string(V)) into a tile of $(latest_string(eltype(stored))): convert the lanes first, as `Vec{$(lanes(V)), $(latest_string(eltype(stored)))}(v)` does"
     )

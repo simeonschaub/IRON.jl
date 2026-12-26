@@ -8,6 +8,7 @@ function mlir_type(ctx::IR.Context, T)
     T <: Tile && return memref_type(ctx, T)
     T <: Vec && return vector_type(ctx, T)
     T <: Mat && return vector_type(ctx, T)
+    T <: Cursor && return pointer_type(ctx)
     return mlir_eltype(ctx, T)
 end
 
