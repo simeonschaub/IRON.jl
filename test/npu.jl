@@ -529,6 +529,9 @@ if npu_present()
     end
 end
 
+# The floor of a softmax written out, in "lock instructions that are too close".
+softmax_floor(x) = IRON.above_softmax_floor(x)
+
 if npu_present()
     @testset "on the NPU" begin
         rng = Xoshiro(7)
@@ -676,8 +679,7 @@ if npu_present()
             IRON.empty_plans!()
         end
 
-        # States the designs of `src/linalg` and `src/nn`.
-        Base.ScopedValues.@with IRON.ON_TILES => false IRON.FUSE_PASS => false @testset "Int8 products of any size" begin
+        @testset "Int8 products of any size" begin
             IRON.empty_plans!()
             small(T, dims...) = rand(rng, T(-9):T(9), dims...)
             layer(A, B, v, shift; f = relu) = shift_round_saturate.(Int8, f.(Int32.(A) * Int32.(B) .+ v), shift)
@@ -693,8 +695,8 @@ if npu_present()
             end
             A, B = small(Int8, 132, 700), small(Int8, 700, 300)
             @test Array(quiet(() -> NPUArray(A) * NPUArray(B))) == Int32.(A) * Int32.(B)
-            @test generic_plans() == length(matmul_plans()) == length(shapes) + 1
-            @test stand_ins() == 2
+            IRON.ON_TILES[] || @test generic_plans() == length(matmul_plans()) == length(shapes) + 1
+            IRON.ON_TILES[] || @test stand_ins() == 2
             # A network whose layers are not whole tiles is one launch.
             IRON.empty_plans!()
             @fuse function quantized(x, W1, b1, W2, b2, W3, b3, shift)
@@ -708,27 +710,29 @@ if npu_present()
             y = quiet(() -> quantized(map(NPUArray, (X, W[1], b[1], W[2], b[2], W[3], b[3]))..., 7))
             expected = layer(W[3], layer(W[2], layer(W[1], X, b[1], 7), b[2], 7), b[3], 7; f = identity)
             @test Array(y) == expected
-            @test generic_plans() == length(matmul_plans()) == 1
+            IRON.ON_TILES[] || @test generic_plans() == length(matmul_plans()) == 1
             # If the design of the three layers did not fit its cores, which is
             # what `generic_design` then holds for its kind, the launch has no
             # plan, as no design made for the sizes takes the layers together.
             # The run that was scheduled as that launch is scheduled again: the
             # first two layers on the shape-generic design of two, then the last.
-            arrays = map(NPUArray, (X, W[1], b[1], W[2], b[2], W[3], b[3]))
-            launch = only(last(IRON.schedule(queued(() -> quantized(arrays..., 7)))))
-            layout = first(IRON.generic_layout(launch.stages))
-            kind = IRON.generic_kind(layout; cols = IRON.generic_cols(layout.stages), header = IRON.buffers(layout) + 1)
-            IRON.empty_plans!()
-            scheduled = last(IRON.schedule(queued(() -> quantized(arrays..., 7))))
-            @test only(scheduled).statements == 1:3
-            IRON.GENERIC_DESIGNS[kind] = nothing
-            y = quiet(() -> quantized(arrays..., 7))
-            @test Array(y) == expected
-            @test generic_plans() == length(matmul_plans()) == 2
-            # The launch is split for the design that does not fit; tile
-            # kernels have no such design, and keep the three layers together.
-            @test [l.statements for l in last(IRON.schedule(queued(() -> quantized(arrays..., 7))))] ==
-                (IRON.ON_TILES[] ? [1:3] : [1:2, 3:3])
+            if !IRON.ON_TILES[]
+                arrays = map(NPUArray, (X, W[1], b[1], W[2], b[2], W[3], b[3]))
+                launch = only(last(IRON.schedule(queued(() -> quantized(arrays..., 7)))))
+                layout = first(IRON.generic_layout(launch.stages))
+                kind = IRON.generic_kind(layout; cols = IRON.generic_cols(layout.stages), header = IRON.buffers(layout) + 1)
+                IRON.empty_plans!()
+                scheduled = last(IRON.schedule(queued(() -> quantized(arrays..., 7))))
+                @test only(scheduled).statements == 1:3
+                IRON.GENERIC_DESIGNS[kind] = nothing
+                y = quiet(() -> quantized(arrays..., 7))
+                @test Array(y) == expected
+                @test generic_plans() == length(matmul_plans()) == 2
+                # The launch is split for the design that does not fit; tile
+                # kernels have no such design, and keep the three layers together.
+                @test [l.statements for l in last(IRON.schedule(queued(() -> quantized(arrays..., 7))))] ==
+                    (IRON.ON_TILES[] ? [1:3] : [1:2, 3:3])
+            end
             IRON.empty_plans!()
         end
 
@@ -843,8 +847,7 @@ if npu_present()
             IRON.empty_plans!()
         end
 
-        # States the designs of `src/linalg` and `src/nn`.
-        Base.ScopedValues.@with IRON.ON_TILES => false IRON.FUSE_PASS => false @testset "operands in lower precision of any size" begin
+        @testset "operands in lower precision of any size" begin
             IRON.empty_plans!()
             F6 = Microfloats.Float6_E2M3FN
             kinds = [
@@ -864,9 +867,9 @@ if npu_present()
                 W, X = Float32.(rand(rng, -2:2, 96, 64)), ints(64, 16)
                 @test Array(quiet(() -> make(W) * NPUArray(X))) == W * exact(X)
             end
-            @test generic_plans() == length(matmul_plans()) == 2 * length(kinds)
+            IRON.ON_TILES[] || @test generic_plans() == length(matmul_plans()) == 2 * length(kinds)
             # No matrix was copied to a padded buffer.
-            @test stand_ins() == 0
+            IRON.ON_TILES[] || @test stand_ins() == 0
             IRON.empty_plans!()
         end
 
@@ -905,8 +908,7 @@ if npu_present()
             IRON.empty_plans!()
         end
 
-        # States the designs of `src/linalg` and `src/nn`.
-        Base.ScopedValues.@with IRON.ON_TILES => false IRON.FUSE_PASS => false @testset "stages that read what their run stores" begin
+        @testset "stages that read what their run stores" begin
             IRON.empty_plans!()
             # A product that reads a `reshape` of what the one before it
             # stores, from a padded stand-in (50 rows along `K`) and where it
@@ -924,7 +926,7 @@ if npu_present()
                 H = BFloat16.(exact(W1) * exact(X))
                 @test Array(h) == H
                 @test Array(y) == exact(W2) * exact(H)
-                @test length(matmul_plans()) == (M == 50 ? 2 : 1)
+                IRON.ON_TILES[] || @test length(matmul_plans()) == (M == 50 ? 2 : 1)
                 IRON.empty_plans!()
             end
             # A batch of one image, run as one of four on stand-ins: the first
@@ -941,7 +943,7 @@ if npu_present()
             B = BFloat16.(conv(exact(A0), exact(V1)))
             @test Array(b) == B
             @test Array(a) == BFloat16.(conv(exact(B), exact(V2)))
-            @test only(p for p in values(PLANS) if p isa IRON.ConvPlan).padded !== nothing
+            IRON.ON_TILES[] || @test only(p for p in values(PLANS) if p isa IRON.ConvPlan).padded !== nothing
             # Kernels that the convolution before computes.
             X0, U, I0 = ints(3, 3, 1, 4), ints(1, 1, 1, 2), ints(8, 8, 2, 4)
             x0, u, images = map(NPUArray, (X0, U, I0))
@@ -1443,15 +1445,13 @@ if npu_present()
             end
             # A core for which Peano puts two lock instructions too close (see
             # `close_locks`): the network's design is built with the flag that
-            # keeps them apart, or its results are wrong. The design is that of
-            # the statements of the queue.
-            Base.ScopedValues.@with IRON.FUSE_PASS => false @testset "lock instructions that are too close" begin
-                floor(x) = IRON.above_softmax_floor(x)
+            # keeps them apart, or its results are wrong.
+            @testset "lock instructions that are too close" begin
                 @fuse function scaled(x, W1, b1, W2, b2, W3, b3, s1, s2, s3, s4)
                     h1 = BFloat16.(relu.(W1 * x .+ b1))
                     h2 = BFloat16.(relu.(W2 * h1 .+ b2))
-                    return exp.(floor.((W3 * h2 .+ b3) .* s1 .- maximum((W3 * h2 .+ b3) .* s2; dims = 1))) .*
-                        inv.(sum(exp.(floor.((W3 * h2 .+ b3) .* s3 .- maximum((W3 * h2 .+ b3) .* s4; dims = 1))); dims = 1))
+                    return exp.(softmax_floor.((W3 * h2 .+ b3) .* s1 .- maximum((W3 * h2 .+ b3) .* s2; dims = 1))) .*
+                        inv.(sum(exp.(softmax_floor.((W3 * h2 .+ b3) .* s3 .- maximum((W3 * h2 .+ b3) .* s4; dims = 1))); dims = 1))
                 end
                 arrays = (noise(128, 128), noise(64, 128), noise(64, 1), noise(64, 64), noise(64, 1), noise(10, 64), noise(10, 1))
                 given = map(NPUArray, arrays)
