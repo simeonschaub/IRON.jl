@@ -1777,6 +1777,7 @@ end
     include("dataflow.jl")
     include("fuse.jl")
     include("fuse_pass.jl")
+    include("latency.jl")
     include("linalg.jl")
     include("conv.jl")
     include("shapes.jl")

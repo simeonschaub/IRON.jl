@@ -26,7 +26,7 @@ function reject_microfloat(types...)
         format === nothing && continue
         check_bf16_subset(format)
         error(
-            "IRON: $T is stored as bytes, and its only conversion is from a \
+            "IRON: $(latest_string(T)) is stored as bytes, and its only conversion is from a \
             `Vec{$DECODE_LANES}` of it to a `Vec{$DECODE_LANES}` of BFloat16, which \
             decodes it. It has no scalar conversion, and nothing converts to it"
         )
@@ -102,13 +102,13 @@ function check_vector_alignment(@nospecialize(tile), @nospecialize(V), indices)
         offset = offset * dims[d] + (Int(indices[d]) - 1)
     end
     0 <= offset && offset + lanes(V) <= length(tile) || error(
-        "IRON: vector access of $V at subscript $(Tuple(Int.(indices))) of a $tile \
+        "IRON: vector access of $(latest_string(V)) at subscript $(Tuple(Int.(indices))) of a $tile \
         covers elements $(offset + 1) to $(offset + lanes(V)), outside the tile's \
         $(length(tile))"
     )
     align = min(lanes(V), 512 ÷ bitwidth(eltype(V)))
     offset % align == 0 || error(
-        "IRON: vector access of $V at subscript $(Tuple(Int.(indices))) of a $tile \
+        "IRON: vector access of $(latest_string(V)) at subscript $(Tuple(Int.(indices))) of a $tile \
         starts at element offset $offset, which is not a multiple of $align; the \
         hardware would round the address down"
     )
@@ -130,7 +130,7 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vstore!
     tile = lookup!(kc, block, ops[2])
     V, stored = value_type(kc, ops[1]), value_type(kc, ops[2])
     mlir_type(kc.ctx, eltype(V)) == mlir_type(kc.ctx, eltype(stored)) || error(
-        "IRON: `vstore!` of a $V into a tile of $(eltype(stored)): convert the lanes first, as `Vec{$(lanes(V)), $(eltype(stored))}(v)` does"
+        "IRON: `vstore!` of a $(latest_string(V)) into a tile of $(latest_string(eltype(stored))): convert the lanes first, as `Vec{$(lanes(V)), $(latest_string(eltype(stored)))}(v)` does"
     )
     check_vector_alignment(stored, V, @view ops[3:end])
     indices = subscripts!(kc, block, tile, @view ops[3:end])
@@ -165,7 +165,7 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vcast),
         check_lane_conversion(value_type(kc, ops[2]), T)
         to <: Signed ? arith.fptosi : arith.fptoui
     else
-        error("IRON: unsupported vector conversion from $from to $to")
+        error("IRON: unsupported vector conversion from $(latest_string(from)) to $(latest_string(to))")
     end
     return push_result!(
         block, builder(source; out = mlir_type(kc.ctx, T), location = loc(kc.ctx))
@@ -183,7 +183,7 @@ function check_lane_conversion(@nospecialize(from), @nospecialize(to))
     F, I = eltype(from) <: AbstractFloat ? (from, to) : (to, from)
     (eltype(F), eltype(I), lanes(F)) in LANE_CONVERSIONS && return nothing
     shapes = join(("$n lanes of $f and $i" for (f, i, n) in LANE_CONVERSIONS), ", ")
-    error("IRON: cannot convert $from to $to: float and integer lanes convert between $shapes")
+    error("IRON: cannot convert $(latest_string(from)) to $(latest_string(to)): float and integer lanes convert between $shapes")
 end
 
 function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vrejected), ops)
@@ -194,10 +194,10 @@ end
 function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vsrs), ops)
     from, to = eltype(value_type(kc, ops[2])), eltype(T)
     (from <: Signed && to <: Signed) || error(
-        "IRON: `vsrs` narrows signed integers, not $from to $to"
+        "IRON: `vsrs` narrows signed integers, not $(latest_string(from)) to $(latest_string(to))"
     )
     (from === Int32 && to in (Int8, Int16) && lanes(T) in (16, 32, 64)) || error(
-        "IRON: `vsrs` does not compile from $(value_type(kc, ops[2])) to $T: the vector \
+        "IRON: `vsrs` does not compile from $(latest_string(value_type(kc, ops[2]))) to $(latest_string(T)): the vector \
         unit narrows 16, 32 or 64 lanes of Int32 to Int8 or Int16"
     )
     # `saturate` marks an SRS that is only right if it saturates, and `aiecc`
@@ -269,12 +269,12 @@ for (f, float_op, int_op, unsigned_op) in (
     @eval function emit_intrinsic!(kc::KernelContext, block::IR.Block, R, ::typeof($f), ops)
         T = eltype(R)
         (T === UInt8 && $(f in (:vmax, :vmin))) && error(
-            "IRON: `max` and `min` do not compile for $R: 8-bit lanes compare \
+            "IRON: `max` and `min` do not compile for $(latest_string(R)): 8-bit lanes compare \
             as signed only"
         )
         $(f in (:vmax, :vmin)) && check_unsigned_order("`max` and `min` do", R)
         (T <: Integer && $(f === :vdiv)) && error(
-            "IRON: `/` does not compile for $R: the vector unit has no \
+            "IRON: `/` does not compile for $(latest_string(R)): the vector unit has no \
             integer division"
         )
         builder = T <: AbstractFloat ? $float_op : T <: Unsigned ? $unsigned_op : $int_op
@@ -334,7 +334,7 @@ function check_integer_vector(f::Symbol, @nospecialize(V))
     supported === nothing && return nothing
     shapes = join(("$n lanes of $b bits" for (b, n) in supported), ", ")
     (bitwidth(T), N) in supported ||
-        error("IRON: $name does not compile for $V: the vector unit has it for $shapes")
+        error("IRON: $name does not compile for $(latest_string(V)): the vector unit has it for $shapes")
     return nothing
 end
 
@@ -343,7 +343,7 @@ end
 # only.
 function check_unsigned_order(does, @nospecialize(V))
     (eltype(V) === UInt16 && lanes(V) == 64) && error(
-        "IRON: $does not compile for $V: 64 lanes of 16 bits compare as signed only"
+        "IRON: $does not compile for $(latest_string(V)): 64 lanes of 16 bits compare as signed only"
     )
     return nothing
 end
@@ -354,7 +354,7 @@ function check_float_compare(name, @nospecialize(V))
     T, N = eltype(V), lanes(V)
     T <: AbstractFloat || return nothing
     (T === Core.BFloat16 && N in (16, 32)) || error(
-        "IRON: `$name` does not compile for $V: the vector unit compares 16 or 32 \
+        "IRON: `$name` does not compile for $(latest_string(V)): the vector unit compares 16 or 32 \
         lanes of BFloat16, and no other floats"
     )
     return nothing
@@ -375,7 +375,7 @@ end
 
 function emit_intrinsic!(kc::KernelContext, block::IR.Block, V, ::typeof(vshr), ops)
     eltype(V) <: Signed || error(
-        "IRON: `>>` does not compile for $V: the vector unit shifts signed lanes \
+        "IRON: `>>` does not compile for $(latest_string(V)): the vector unit shifts signed lanes \
         right, and no others"
     )
     check_integer_vector(:vshr, V)
@@ -419,7 +419,7 @@ end
 function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vreinterpret), ops)
     from, to = value_type(kc, ops[2]), T
     lanes(from) * bitwidth(eltype(from)) == lanes(to) * bitwidth(eltype(to)) ||
-        error("IRON: vreinterpret needs vectors of equal size in bits, got $from and $to")
+        error("IRON: vreinterpret needs vectors of equal size in bits, got $(latest_string(from)) and $(latest_string(to))")
     source = lookup!(kc, block, ops[2])
     out = mlir_type(kc.ctx, to)
     IR.type(source) == out && return source
@@ -435,7 +435,7 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, V, ::typeof(vunpack
     K = value_type(kc, ops[3])
     k = K <: Val && !isempty(K.parameters) ? K.parameters[1] : "one that is not a literal"
     why = unpack_obstacle(T <: Tile ? packed_format(eltype(T)) : nothing, V, T, k)
-    return error("IRON: cannot `vunpack` $V from a $T: $(something(why, "unsupported"))")
+    return error("IRON: cannot `vunpack` $(latest_string(V)) from a $(latest_string(T)): $(something(why, "unsupported"))")
 end
 
 # Whether `value` is a vector of `Float32` lanes that an `arith.extf` widened.
@@ -483,7 +483,7 @@ const NEGATED_VECTORS = ((Float32, 16), (Core.BFloat16, 16), (Core.BFloat16, 32)
 
 function emit_intrinsic!(kc::KernelContext, block::IR.Block, V, ::typeof(vneg), ops)
     (eltype(V), lanes(V)) in NEGATED_VECTORS || error(
-        "IRON: `-` does not compile for $V: the vector unit negates 16 lanes of \
+        "IRON: `-` does not compile for $(latest_string(V)): the vector unit negates 16 lanes of \
         Float32 and 16 or 32 lanes of BFloat16"
     )
     return push_result!(
@@ -493,7 +493,7 @@ end
 
 function emit_intrinsic!(kc::KernelContext, block::IR.Block, V, ::typeof(vrsqrt), ops)
     V === Vec{16, Float32} || error(
-        "IRON: `inverse_sqrt` does not compile for $V: it is for 16 lanes of Float32"
+        "IRON: `inverse_sqrt` does not compile for $(latest_string(V)): it is for 16 lanes of Float32"
     )
     return push_result!(
         block, math.rsqrt(lookup!(kc, block, ops[1]); result = mlir_type(kc.ctx, V), location = loc(kc.ctx))
@@ -549,7 +549,7 @@ emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vtranspose), ops
     emit_shuffle!(kc, block, mlir_type(kc.ctx, T), IR.Value[lookup!(kc, block, ops[1])], shuffle_transpose_mode(value_type(kc, ops[1])))
 
 function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vzip), ops)
-    lanes(T) * sizeof(eltype(T)) == 64 || error("IRON: `vzip` takes vectors of 64 bytes, not $T")
+    lanes(T) * sizeof(eltype(T)) == 64 || error("IRON: `vzip` takes vectors of 64 bytes, not $(latest_string(T))")
     # The mode is one of elements of 64 bits.
     words = mlir_type(kc.ctx, Vec{8, Int64})
     as(type, v) = push_result!(block, vector.bitcast(v; result = type, location = loc(kc.ctx)))
@@ -559,13 +559,13 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vzip), 
 end
 
 function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vjoined), ops)
-    lanes(T) * sizeof(eltype(T)) == 64 || error("IRON: `vjoined` makes a vector of 64 bytes, not $T")
+    lanes(T) * sizeof(eltype(T)) == 64 || error("IRON: `vjoined` makes a vector of 64 bytes, not $(latest_string(T))")
     operands = IR.Value[lookup!(kc, block, v) for v in ops[1:2]]
     return push_result!(block, create_op("aievec.concat", loc(kc.ctx); operands, results = IR.Type[mlir_type(kc.ctx, T)]))
 end
 
 function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vhalf), ops)
-    lanes(T) * sizeof(eltype(T)) == 32 || error("IRON: `vhalf` takes a vector of 64 bytes, whose half is not $T")
+    lanes(T) * sizeof(eltype(T)) == 32 || error("IRON: `vhalf` takes a vector of 64 bytes, whose half is not $(latest_string(T))")
     attributes = [IR.NamedAttribute("index", parse(IR.Attribute, "$(ops[2] === Val(1) ? 0 : 1) : i8"; context = kc.ctx))]
     return push_result!(
         block, create_op("aievec.ext", loc(kc.ctx); operands = IR.Value[lookup!(kc, block, ops[1])], results = IR.Type[mlir_type(kc.ctx, T)], attributes),

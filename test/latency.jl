@@ -1,0 +1,65 @@
+# Tests for what keeps a first compilation short in a session with other
+# packages: compiled code of the compilers that a method of another package
+# does not end (`latest_string`). None of them needs the toolchain or an NPU.
+
+using IRON
+using Test
+
+# In a new session with a `show` method for a type, defined before or after
+# IRON is loaded as `order` says: the functions among `names` that have
+# compiled code which is not valid any more, and those that have none at all.
+function ended_code(order::Symbol, names::Vector{Symbol})
+    method = "struct Shown end; Base.show(io::IO, ::Type{Shown}) = print(io, \"Shown\")"
+    script = """
+    $(order === :before ? method : "")
+    using IRON
+    $(order === :after ? method : "")
+    function code_of(f)
+        valid = ended = 0
+        world = Base.get_world_counter()
+        for m in methods(f), instance in Base.specializations(m)
+            isdefined(instance, :cache) || continue
+            code = instance.cache
+            while true
+                code.owner === nothing && (code.max_world >= world ? (valid += 1) : (ended += 1))
+                isdefined(code, :next) || break
+                code = code.next
+            end
+        end
+        return valid, ended
+    end
+    for name in $(repr(names))
+        valid, ended = code_of(getfield(IRON, name))
+        ended > 0 ? println("ended ", name) : valid == 0 && println("none ", name)
+    end
+    """
+    command = `$(Base.julia_cmd()) --startup-file=no --project=$(Base.active_project()) -e $script`
+    errors = IOBuffer()
+    printed = read(pipeline(command; stderr = errors), String)
+    said = String(take!(errors))
+    isempty(printed) || println(stderr, said)
+    return sort!(String.(split(printed, '\n'; keepempty = false)))
+end
+
+@testset "a `show` method for a type ends no compiled code" begin
+    # Functions of the pass, of the reading of a tile kernel and of the
+    # transfers of a design. Each had code that printed a type in a message.
+    ours = [
+        :mark_stages!, :join_stages!, :keep_arrays!, :lower_stages!, :program_problems!, :record_stage!, :kernel_problems,
+        :read_region!, :affine, :access_pattern, :access_parts, :link!, :transfer!,
+    ]
+    # The entries of the compilers. They call RegionIR and MLIR.jl, whose
+    # released versions print types in their messages, so their code is ended
+    # until those are changed; with them changed, it is not.
+    entries = [:compile_fused, :apply!, :emit_intrinsic!]
+    for order in (:before, :after)
+        @test ended_code(order, ours) == String[]
+        left = ended_code(order, entries)
+        if isempty(left)
+            @test left == String[]
+        else
+            @test all(startswith("ended "), left)
+            @test_broken left == String[]
+        end
+    end
+end

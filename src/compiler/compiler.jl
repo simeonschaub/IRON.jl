@@ -335,7 +335,7 @@ function emit_core_float!(kc::KernelContext, block::IR.Block, T, fn, ops)
         return push_result!(block, CONVERT_OPS[fn](x; out = mlir_type(kc.ctx, T), location = loc(kc.ctx)))
     end
     return error(
-        "IRON: cannot convert $S to $T on a core: the core compiler's conversion does \
+        "IRON: cannot convert $(latest_string(S)) to $(latest_string(T)) on a core: the core compiler's conversion does \
         not round correctly, and its runtime has no routine that does"
     )
 end
@@ -524,7 +524,7 @@ function emit_scalar!(kc::KernelContext, block::IR.Block, T, fn, ops)
         # `x` negated where `y` is negative: with `s` all ones there, `(x ⊻ s) - s`.
         x, y = lookup!(kc, block, ops[1]), lookup!(kc, block, ops[2])
         S = value_type(kc, ops[2])
-        bitwidth(S) == bitwidth(T) || throw(KernelError("cannot compile `flipsign` of a $T by the sign of a $S"))
+        bitwidth(S) == bitwidth(T) || throw(KernelError("cannot compile `flipsign` of a $(latest_string(T)) by the sign of a $(latest_string(S))"))
         sign = op(arith.shrsi, y, lookup!(kc, block, S(bitwidth(S) - 1)))
         return op(arith.subi, op(arith.xori, x, sign), sign)
     elseif haskey(SHIFTS, fn)
@@ -651,7 +651,7 @@ function emit_shift!(kc::KernelContext, block::IR.Block, T, builder, keeps_sign:
         return keeps_sign ? shift(lookup!(kc, block, T(width - 1))) : lookup!(kc, block, zero(T))
     end
     S = value_type(kc, ops[2])
-    S <: Integer || throw(KernelError("cannot compile a shift of a $T by a $S"))
+    S <: Integer || throw(KernelError("cannot compile a shift of a $(latest_string(T)) by a $(latest_string(S))"))
     n = lookup!(kc, block, ops[2])
     inside = push_result!(
         block,
