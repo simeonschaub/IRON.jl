@@ -152,6 +152,9 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vcast),
     from, to = eltype(value_type(kc, ops[2])), eltype(T)
     reject_microfloat(from, to)
     from === to && return source
+    if to <: Signed && from <: Signed && bitwidth(to) > bitwidth(from) && is_narrowed(source)
+        return widen_narrowed!(kc, block, source, value_type(kc, ops[2]), T)
+    end
     builder = if to <: Signed && from <: Signed
         bitwidth(to) > bitwidth(from) ? arith.extsi : arith.trunci
     elseif to <: Unsigned && from <: Unsigned
@@ -169,6 +172,31 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vcast),
     end
     return push_result!(
         block, builder(source; out = mlir_type(kc.ctx, T), location = loc(kc.ctx))
+    )
+end
+
+# Whether an `aievec.srs` or an `arith.trunci` made `value`: lanes that were
+# narrowed.
+is_narrowed(value::IR.Value) =
+    IR.is_op_res(value) && IR.name(IR.op_owner(value)) in ("aievec.srs", "arith.trunci")
+
+# The signed lanes of `source`, which were narrowed, widened to those of `T`.
+# `aie-opt` of mlir-aie 1.5.0 takes a sign extension of narrowed lanes for the
+# widening that undoes the narrowing and replaces the two by the wide lanes
+# from before, without the shift, the rounding, the saturation or the wrapping
+# of the narrowing. The complement of the lanes is widened instead and
+# complemented again, which is the same lanes and which `aie-opt` leaves alone.
+function widen_narrowed!(kc::KernelContext, block::IR.Block, source::IR.Value, @nospecialize(V), @nospecialize(T))
+    narrow, wide = mlir_type(kc.ctx, V), mlir_type(kc.ctx, T)
+    ones(type, E) = push_result!(
+        block, vector.broadcast(lookup!(kc, block, E(-1)); vector = type, location = loc(kc.ctx))
+    )
+    flipped = push_result!(
+        block, arith.xori(source, ones(narrow, eltype(V)); result = narrow, location = loc(kc.ctx))
+    )
+    widened = push_result!(block, arith.extsi(flipped; out = wide, location = loc(kc.ctx)))
+    return push_result!(
+        block, arith.xori(widened, ones(wide, eltype(T)); result = wide, location = loc(kc.ctx))
     )
 end
 

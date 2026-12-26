@@ -48,6 +48,16 @@ function narrows_one!(a::Tile{Int32, Tuple{64}}, b::Tile{Int32, Tuple{64}}, o::T
     return nothing
 end
 
+# Lanes that are narrowed in one of three ways (`how` is the shift of a `vsrs`,
+# `:clamp` or `:wrap`) and widened again in the same core.
+struct NarrowedAndWidened{N, T, W, how} end
+@inline narrowed(::NarrowedAndWidened{N, T, W, how}, v) where {N, T, W, how} =
+    how === :clamp ? clamp(v, T) : how === :wrap ? v % T : vsrs(Vec{N, T}, v, Int32(how))
+function (k::NarrowedAndWidened{N, T, W})(a::Tile{S, Tuple{N}}, b::Tile{S, Tuple{N}}, o::Tile{W, Tuple{N}}) where {N, T, W, S}
+    vstore!(Vec{N, W}(narrowed(k, vload(Vec{N, S}, a, 1))), o, 1)
+    return nothing
+end
+
 # A fused function that shifts its `Int32` lanes right.
 halved(v) = v >> 1
 
@@ -504,6 +514,21 @@ if npu_present()
             c = run_on_core(narrows_one!, a, a, Tile{Int8, Tuple{64}})
             @test c == [IRON.shift_round_saturate(Int8, x, 2) for x in a]
             @test extrema(c) == (-128, 127)
+        end
+
+        @testset "narrowed lanes that are widened again" begin
+            # `aie-opt` of mlir-aie 1.5.0 gives the lanes from before the
+            # narrowing for these, unless IRON hides the narrowing from it.
+            values = Int32[2, -2, 6, -6, 200000, -200000, 131, -131, 510, -514, 32767, -32768, 32768, 127, -129, 0]
+            narrow(x, T, how) = how === :clamp ? clamp(x, T) : how === :wrap ? x % T : IRON.shift_round_saturate(T, x, how)
+            for (N, T, W) in ((16, Int16, Int32), (64, Int8, Int32), (32, Int8, Int16)), how in (2, :clamp, :wrap)
+                a = repeat(values, N ÷ 16)
+                c = run_on_core(NarrowedAndWidened{N, T, W, how}(), a, a, Tile{W, Tuple{N}})
+                @test c == [W(narrow(x, T, how)) for x in a]
+            end
+            # `Int16` lanes, which only wrap.
+            a = repeat(Int16[1, -1, 127, 128, -128, -129, 300, -300], 4)
+            @test run_on_core(NarrowedAndWidened{32, Int8, Int16, :wrap}(), a, a, Tile{Int16, Tuple{32}}) == Int16.(a .% Int8)
         end
 
         @testset "BFloat16 lanes compare as numbers" begin

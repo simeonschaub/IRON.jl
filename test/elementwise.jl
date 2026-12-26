@@ -107,6 +107,17 @@ elementwise(f, ::Type{T}, ::Type{O} = T) where {T, O} =
         @test_throws "`vsrs` does not compile from Vec{32, Int16} to Vec{32, Int8}" lanewise(x -> clamp(x, Int8), Int16, 32, Int8)
         @test_throws "`vsrs` does not compile from Vec{8, Int32} to Vec{8, Int16}" lanewise(x -> clamp(x, Int16), Int32, 8, Int16)
         @test occursin(r"arith\.trunci .*to vector<16xi16>", lanewise(x -> x % Int16, Int32, 16, Int16))
+        # Narrowed lanes that are widened again are not what they were before.
+        # `aie-opt` takes the sign extension of an `aievec.srs` or a truncation
+        # for the wide lanes, so their complement is widened instead.
+        for ir in (
+                lanewise(x -> Vec{16, Int32}(clamp(x, Int16)), Int32, 16),
+                lanewise(x -> Vec{16, Int32}(vsrs(Vec{16, Int16}, x, Int32(3))), Int32, 16),
+                lanewise(x -> Vec{16, Int32}(x % Int16), Int32, 16),
+            )
+            @test count("arith.xori", ir) == 2 && count("arith.extsi", ir) == 1
+        end
+        @test !occursin("arith.xori", lanewise(x -> Vec{16, Int32}(x), Int16, 16, Int32))
         @test occursin(r"arith\.extsi .*to vector<16xi32>", lanewise(x -> x % UInt32, Int16, 16, UInt32))
         ir = lanewise(x -> xor(~x & 0x0f, 1) | Int8(2), Int16, 32)
         @test all(occursin(ir), ("arith.xori", "arith.andi", "arith.ori"))
