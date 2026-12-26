@@ -11,6 +11,7 @@
 using IRON
 using IRON: PLANS, shift_round_saturate
 import Microfloats
+import IRON.NPUTile as nt
 using BFloat16s: BFloat16
 import NNlib, SpecialFunctions
 using NNlib: relu, softmax, conv, maxpool
@@ -74,6 +75,21 @@ gelu_like(x) = 0.5f0 * x * (1 + tanh(0.7978846f0 * (x + 0.044715f0 * x^3)))
 
 function shifted_right!(a::Tile{T, Tuple{N}}, b::Tile{T, Tuple{N}}, o::Tile{T, Tuple{N}}) where {T, N}
     vstore!(xor(vload(Vec{N, T}, a, 1) >> 3, vload(Vec{N, T}, b, 1) >> 1), o, 1)
+    return nothing
+end
+
+# A product whose rows of cores share the tiles of `x`, and whose columns share those of `W`.
+function product_by_rows!(y, W, x, parts::Int, groups::Int, tiles)
+    tm, tn, Kp = tiles
+    j, i = nt.bid(1), nt.bid(2)
+    for g in 1:groups
+        sums = zeros(Int32, tm, tn)
+        for p in 1:parts
+            w = nt.load(W, (i, p), (tm, Kp); edge = :overlap)
+            sums = muladd(w, nt.load(x, (p, 4 * (g - 1) + j), (Kp, tn); edge = (:overlap, :pad)), sums)
+        end
+        nt.store(y, (i, 4 * (g - 1) + j), sums; edge = (:overlap, :pad))
+    end
     return nothing
 end
 
@@ -1622,6 +1638,49 @@ if npu_present()
                 @test Array(y) == sums
                 @test Array(z) == shift_round_saturate.(Int8, max.(sums .+ c, Int32(0)), 7)
                 @test all(key -> key[end - 2] == (whole ? 4 : 1), keys(IRON.TILE_DESIGNS))
+                IRON.empty_plans!()
+            end
+            # Memory tiles that keep the weights and send them again. The sequence of a launch
+            # says how much and how often, so launches of several sizes run on one
+            # design in turns: with bands of half of what a memory tile has for them and of
+            # all of it, sent twice to 64 times, in one round and in several, of which two send
+            # as often as the locks count.
+            Base.ScopedValues.with(IRON.KEEP_SHARED => true, IRON.DENSE_FORM => IRON.DenseForm(32, 32, 64, :groups, 64)) do
+                launches = map(((512, 256, 384), (256, 128, 512), (768, 4096, 256), (256, 8192, 256), (300, 256, 250), (256, 64, 4096), (512, 64, 8192))) do (M, K, N)
+                    A, B = rand(rng, Int8(-9):Int8(9), M, K), rand(rng, Int8(-9):Int8(9), K, N)
+                    (y = NPUArray{Int32}(undef, M, N), a = NPUArray(A), b = NPUArray(B), want = Int32.(A) * Int32.(B))
+                end
+                for (y, a, b, want) in (launches..., reverse(launches)..., launches...)
+                    fill!(y, 0)
+                    quiet(() -> product!(y, a, b))
+                    @test Array(y) == want
+                end
+                @test all(key -> key[end - 3], keys(IRON.TILE_DESIGNS)) && length(IRON.TILE_DESIGNS) == 1
+                IRON.empty_plans!()
+                # With a bias, which goes to the cores once for each round, before the weights.
+                for (M, K, N) in ((512, 256, 384), (300, 256, 250))
+                    A, B, c = rand(rng, Int8(-9):Int8(9), M, K), rand(rng, Int8(-9):Int8(9), K, N), rand(rng, Int32(-999):Int32(999), M)
+                    z = NPUArray{Int8}(undef, M, N)
+                    quiet(() -> scaled!(z, NPUArray(A), NPUArray(B), NPUArray(c)))
+                    @test Array(z) == shift_round_saturate.(Int8, max.(Int32.(A) * Int32.(B) .+ c, Int32(0)), 7)
+                    @test all(key -> key[end - 3], keys(IRON.TILE_DESIGNS))
+                    IRON.empty_plans!()
+                end
+            end
+            # So do those of a kernel written by hand, where a launch is worth it.
+            @test IRON.KEEP_SHARED[] === nothing
+            for (M, K, N, kept) in ((512, 1024, 2048, true), (512, 256, 512, false), (500, 1024, 2048, true), (1024, 64, 8192, true))
+                A, B = rand(rng, Int8(-9):Int8(9), M, K), rand(rng, Int8(-9):Int8(9), K, N)
+                y, a, b = NPUArray{Int32}(undef, M, N), NPUArray(A), NPUArray(B)
+                quiet(() -> @npu grid = (4, cld(M, 64)) product_by_rows!(y, a, b, cld(K, 64), cld(N, 4 * 32), nt.Constant((64, 32, 64))))
+                @test Array(y) == Int32.(A) * Int32.(B)
+                @test only(keys(IRON.TILE_DESIGNS))[end - 3] == kept
+                # The same launch without that is another one.
+                fill!(y, 0)
+                Base.ScopedValues.with(IRON.KEEP_SHARED => false) do
+                    quiet(() -> @npu grid = (4, cld(M, 64)) product_by_rows!(y, a, b, cld(K, 64), cld(N, 4 * 32), nt.Constant((64, 32, 64))))
+                end
+                @test Array(y) == Int32.(A) * Int32.(B) && length(IRON.TILE_DESIGNS) == 1 + kept
                 IRON.empty_plans!()
             end
             two_layers!(z, h, A, x, b, C, c) = @fuse begin

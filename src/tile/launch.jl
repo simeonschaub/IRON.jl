@@ -220,15 +220,16 @@ function same_core_code(a::TileKernel, b::TileKernel)
 end
 
 """
-    compiled_tile_design(kernels; held = 1) -> CompiledTileDesign
+    compiled_tile_design(kernels; held = 1, kept = false) -> CompiledTileDesign
 
 The design that runs `kernels` (analyzed tile kernels), compiled, whose memory
-tiles hold `held` tiles of a row (see [`launch_held`](@ref)). A design
+tiles hold `held` tiles of a row (see [`launch_held`](@ref)), and, with `kept`, keep what the
+cores of a column share (see [`launch_kept`](@ref)). A design
 that does not fit a core is an error that names what does not fit.
 """
-function compiled_tile_design(kernels::Vector{TileKernel}; held::Int = 1)
+function compiled_tile_design(kernels::Vector{TileKernel}; held::Int = 1, kept::Bool = false)
     return try
-        built_tile_design(kernels; held, small = true)
+        built_tile_design(kernels; held, kept, small = true)
     catch e
         e isa Union{ProgramOverflow, StackShortfall} || rethrow()
         throw(unfit_error(kernels, e))
@@ -253,11 +254,11 @@ end
 # `StackShortfall` of a build that does not fit a core as it is thrown, over
 # rows if `rows` (see `over_rows`), on `tile_columns()` columns. With `small`, code
 # that does not fit is made smaller, and slower, before that is thrown.
-function built_tile_design(kernels::Vector{TileKernel}; rows::Bool = over_rows(kernels), held::Int = 1, small::Bool = false)
-    key = (map(kernel_identity, kernels)..., rows, held, tile_columns(), small)
+function built_tile_design(kernels::Vector{TileKernel}; rows::Bool = over_rows(kernels), held::Int = 1, kept::Bool = false, small::Bool = false)
+    key = (map(kernel_identity, kernels)..., rows, kept, held, tile_columns(), small)
     # A build takes `aiecc` a while: only the tasks that ask for this design wait for it.
     return once!(TILE_DESIGNS, key) do
-        design, compiled = fitting_design(kernels, small; rows, held)
+        design, compiled = fitting_design(kernels, small; rows, held, kept)
         CompiledTileDesign(
             design, compiled, shim_columns(compiled.checkpoint.design),
             Dict{UInt, Int}(kernel_identity(k) => i for (i, k) in enumerate(kernels)),
@@ -269,13 +270,13 @@ end
 # The design of `kernels` and its build. Where the code does not fit a core: with
 # products that are less code, and slower, if that is a choice, and with `small` then
 # with all of it as small as the compiler makes it.
-function fitting_design(kernels::Vector{TileKernel}, small::Bool; rows::Bool, held::Int)
+function fitting_design(kernels::Vector{TileKernel}, small::Bool; rows::Bool, held::Int, kept::Bool)
     compact = any(compacts, kernels)
     tries = [(false, String[])]
     compact && push!(tries, (true, String[]))
     small && push!(tries, (compact, SMALL_CODE_FLAGS))
     for (n, (compact, flags)) in enumerate(tries)
-        design = TileDesign(core_plans(kernels; compact); rows, held)
+        design = TileDesign(core_plans(kernels; compact); rows, held, kept)
         try
             return design, compiled_design(design; flags)
         catch e
@@ -374,12 +375,13 @@ same_mark(@nospecialize(mark), @nospecialize(a), ::Vector{NPUArray}) = !(a isa U
 # A launch that was made, and what it was made for: the design that was asked
 # for, and the function, grid and argument marks of each call. `kernels` are
 # the `id`s of the kernels that the functions were in the world age `world`,
-# the last one the launch was found to be of.
+# the last one the launch was found to be of. `keep` is what `KEEP_SHARED` was.
 mutable struct MadeLaunch
     const design::Union{Nothing, CompiledTileDesign}
     const calls::Vector{Tuple{Any, Dims, Vector{Any}}}
     const kernels::Vector{UInt}
     const launch::TileLaunch
+    const keep::Union{Nothing, Bool}
     @atomic world::UInt
 end
 
@@ -400,7 +402,7 @@ function launch_hash(calls::Vector{TileCall})
 end
 
 function is_launch_of(made::MadeLaunch, calls::Vector{TileCall}, arrays::Vector{NPUArray}, design)
-    made.design === design && length(made.calls) == length(calls) || return false
+    made.design === design && made.keep === KEEP_SHARED[] && length(made.calls) == length(calls) || return false
     for ((f, grid, marks), call) in zip(made.calls, calls)
         f === call.f && grid == call.grid && length(marks) == length(call.args) || return false
         for (mark, a) in zip(marks, call.args)
@@ -444,7 +446,7 @@ function launch_tiles(calls::Vector{TileCall}; design::Union{Nothing, CompiledTi
             stale = made
             made = MadeLaunch(
                 design, Tuple{Any, Dims, Vector{Any}}[(c.f, c.grid, Any[argument_mark(a, arrays) for a in c.args]) for c in calls],
-                ids, new_launch(TileStage[TileStage(k, c, arrays) for (k, c) in zip(kernels, calls)], arrays, design), world,
+                ids, new_launch(TileStage[TileStage(k, c, arrays) for (k, c) in zip(kernels, calls)], arrays, design), KEEP_SHARED[], world,
             )
             @lock MADE_LAUNCHES_LOCK begin
                 known = get!(() -> MadeLaunch[], MADE_LAUNCHES, key)
@@ -501,18 +503,28 @@ stages_key(stages::Vector{TileStage}, arrays::Vector{NPUArray}) = (
 # The design made for the kernels of a launch of `stages` on `arrays`.
 function launch_design(stages::Vector{TileStage}, arrays::Vector{NPUArray})
     kernels = unique(kernel_identity, TileKernel[s.kernel for s in stages])
-    return compiled_tile_design(kernels; held = stages_held(kernels, stages, map(size, arrays)))
+    return compiled_tile_design(kernels; stages_memory(kernels, stages, map(size, arrays))...)
 end
 
-# How many tiles of a row the memory tiles hold for `stages` on arrays of `sizes`.
-stages_held(kernels::Vector{TileKernel}, stages::Vector{TileStage}, sizes::Vector) = launch_held(
-    kernels, (
-        plan_launch(
-            stage.kernel; sizes = [sizes[b] for b in stage.arrays], stage.grid, stage.integers,
-            reach = grid_reach(stage.grid, in_place(stage.kernel)),
-        ) for stage in stages
-    ),
-)
+# What the memory tiles hold of a row, and whether they keep what a column shares, for `stages` on
+# arrays of `sizes`: the keywords `held` and `kept` of a design.
+function stages_memory(kernels::Vector{TileKernel}, stages::Vector{TileStage}, sizes::Vector)
+    held = launch_held(
+        kernels, (
+            plan_launch(
+                stage.kernel; sizes = [sizes[b] for b in stage.arrays], stage.grid, stage.integers,
+                reach = grid_reach(stage.grid, in_place(stage.kernel)),
+            ) for stage in stages
+        ),
+    )
+    keeps_shared(kernels) || return (; held, kept = false)
+    buffers = map(stage_buffers, stages)
+    plans, padded = padded_plans(stages, buffers, sizes)
+    launched = StageLaunch[
+        StageLaunch(1, plan, of, Dict{Int, Int}(arg => 0 for arg in keys(of))) for (plan, of) in zip(plans, buffers)
+    ]
+    return (; held, kept = launch_kept(kernels, launched, Int[prod(dims) for dims in padded], held))
+end
 
 # The kind that the kernel of each of `stages` is in `design`.
 function stage_kinds(design::CompiledTileDesign, stages::Vector{TileStage})
@@ -524,20 +536,36 @@ function stage_kinds(design::CompiledTileDesign, stages::Vector{TileStage})
     end
 end
 
+# The plans of `stages` on arrays of `sizes`, and the size every array needs to hold all tiles
+# whole; `buffers` has the array of each argument of each stage. A stage sees an array as
+# padded as any stage needs it, so they are planned until the sizes settle.
+function padded_plans(stages::Vector{TileStage}, buffers::Vector{Dict{Int, Int}}, sizes::Vector)
+    padded = Any[sizes...]
+    while true
+        plans = LaunchPlan[
+            plan_launch(
+                stage.kernel; sizes = [sizes[of[arg]] for arg in stage.kernel.arrays], stage.grid, stage.integers,
+                reach = grid_reach(stage.grid, in_place(stage.kernel, of)), buffers = [padded[of[arg]] for arg in stage.kernel.arrays],
+            ) for (stage, of) in zip(stages, buffers)
+        ]
+        settled = true
+        for (planned, of) in zip(plans, buffers), m in planned.mappings
+            b = of[m.access.arg]
+            padded[b] == max.(padded[b], m.padded) || (settled = false)
+            padded[b] = max.(padded[b], m.padded)
+        end
+        settled && return plans, padded
+    end
+    return error("unreachable")
+end
+
+# The array of a launch that each array argument of `stage` is.
+stage_buffers(stage::TileStage) = Dict{Int, Int}(arg => b for (arg, b) in zip(stage.kernel.arrays, stage.arrays))
+
 # The program of the launch of `stages` on `design`, and what its host buffers
 # are: see `make_launch`.
 function launch_parts(design::CompiledTileDesign, kinds, stages::Vector{TileStage}, arrays; whole_stores::Bool = false)
-    buffers = map(stages) do stage
-        Dict{Int, Int}(arg => b for (arg, b) in zip(stage.kernel.arrays, stage.arrays))
-    end
-    ends = Any[size(a) for a in arrays]
-    plan(stage, of, laid_out) = plan_launch(
-        stage.kernel; sizes = [ends[of[arg]] for arg in stage.kernel.arrays], stage.grid, stage.integers,
-        reach = grid_reach(stage.grid, in_place(stage.kernel, of)), buffers = [laid_out[of[arg]] for arg in stage.kernel.arrays],
-    )
-    # The size every array needs to hold all tiles whole. A stage sees an
-    # array as padded as any stage needs it, so plan until the sizes settle.
-    padded = Any[size(a) for a in arrays]
+    buffers = map(stage_buffers, stages)
     # What the loads of each array say it is padded with: one mode for a launch,
     # since the host pads an array once.
     padding = fill(:Undetermined, length(arrays))
@@ -552,17 +580,7 @@ function launch_parts(design::CompiledTileDesign, kinds, stages::Vector{TileStag
         )
         padding[b] = mode
     end
-    plans = LaunchPlan[]
-    while true
-        plans = LaunchPlan[plan(stage, of, padded) for (stage, of) in zip(stages, buffers)]
-        settled = true
-        for (planned, of) in zip(plans, buffers), m in planned.mappings
-            b = of[m.access.arg]
-            padded[b] == max.(padded[b], m.padded) || (settled = false)
-            padded[b] = max.(padded[b], m.padded)
-        end
-        settled && break
-    end
+    plans, padded = padded_plans(stages, buffers, map(size, arrays))
     for (planned, of) in zip(plans, buffers), m in planned.mappings
         (m.access.kind === :store && has_overlap(m)) || continue
         loaded = findfirst(a -> a.kind === :load && of[a.arg] == of[m.access.arg], planned.kernel.accesses)

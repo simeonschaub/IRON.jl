@@ -332,6 +332,18 @@ every stage of the launch has whole such objects (`launch_held`,
 all after its first tile. `@fuse` chooses it for products of `Int8` by its
 estimate of their time (`held_forms`).
 
+Memory tiles of such a design can also keep what the cores of a column share,
+the weights of a product, and send it for every group of columns while the host
+sends it once (`TileDesign.kept`, and [`link!`](@ref) with `kept`). Their buffer is what
+the other streams leave, in two halves in memory banks of their own: a band of
+weights arrives in one while the band before it is sent from the other. How
+long a band is and how often it is sent is not part of the design, since the
+sequence of a launch programs the memory tiles. `launch_kept` compares what that
+costs with the time that the host takes to send the weights again, which is
+that of the runs of a column of a tile in host memory. `@fuse` has the same
+comparison in its estimate (`int8_kept`, `groups_time`). `IRON.KEEP_SHARED` turns it off or on
+for a measurement.
+
 **The sequence.** `launch_program` builds the runtime sequence of a launch
 stage by stage. For each column and stream, `stream_parts` turns the access
 tree into parts of a transfer, each an `AccessPattern` on a host buffer. A

@@ -898,21 +898,77 @@ end
         end
         stage = only(launch.tiles.stages)
         @test IRON.kernel_tiles(stage.kernel) == (64, 64, 64, 0, hold)
-        @test IRON.stages_held(IRON.TileKernel[stage.kernel], [stage], [map(size, (sums, left, right))[findfirst(==(b), stage.arrays)] for b in 1:3]) == hold ÷ 64
+        @test IRON.stages_memory(IRON.TileKernel[stage.kernel], [stage], [map(size, (sums, left, right))[findfirst(==(b), stage.arrays)] for b in 1:3]).held == hold ÷ 64
     end
+    # The weights stay in the memory tiles where sending them again for every group of
+    # columns would take longer, which the estimate tells as the launch does.
+    for (M, K, N, form, kept) in (
+            (1024, 1024, 1024, (64, 64, 128, 1024), true), (2048, 2048, 2048, (64, 64, 128, 1024), true),
+            (1024, 2048, 512, (64, 64, 128, 512), true), (512, 512, 512, (64, 64, 128, 512), false),
+            (3000, 512, 200, (128, 32, 64, 512), false), (1984, 256, 512, (128, 16, 64, 256), true),
+            (1000, 1000, 1000, (128, 32, 40, 0), true), (256, 1024, 4096, (32, 32, 256, 1024), true),
+        )
+        tm, tn, Kp, hold = form
+        wanted = IRON.DenseForm(tm, tn, Kp, :groups, Kp, hold)
+        left, right, sums = host(Int8, M, K), host(Int8, K, N), host(Int32, M, N)
+        plain, _, none = IRON.fuse(Broadcast.instantiate(lazy(identity, IRON.MatMul(left, right))))
+        launch = Base.ScopedValues.with(IRON.DENSE_FORM => wanted) do
+            only(launches([IRON.Statement(plain, sums, IRON.MatMul(left, right), none)]))
+        end
+        # So does that of a layer, whose bias is of other elements than its weights.
+        layer8, _, bias = IRON.fuse(Broadcast.instantiate(lazy(IRON.shift_round_saturate, Int8, lazy(+, IRON.MatMul(left, right), host(Int32, M)), 9)))
+        narrow = host(Int8, M, N)
+        with_bias = Base.ScopedValues.with(IRON.DENSE_FORM => wanted) do
+            only(launches([IRON.Statement(layer8, narrow, IRON.MatMul(left, right), bias)]))
+        end
+        @test with_bias.tiles !== nothing
+        for (given, some, out) in ((launch, (sums, left, right), 4), (with_bias, (narrow, left, right, only(bias)), 1))
+            stage = only(given.tiles.stages)
+            arrays = [map(size, some)[findfirst(==(b), stage.arrays)] for b in eachindex(some)]
+            memory(keep) = Base.ScopedValues.with(() -> IRON.stages_memory(IRON.TileKernel[stage.kernel], [stage], arrays), IRON.KEEP_SHARED => keep)
+            @test memory(nothing).kept == IRON.int8_kept(wanted, M, K, N, true, out, length(some) > 3)
+            @test memory(true).kept && !memory(false).kept
+        end
+    end
+    # The tasks of a launch take no more descriptors than the memory tile has left.
+    let form = IRON.DenseForm(64, 64, 128, :groups, 128, 0), room = IRON.int8_kept_bytes(form, 1)
+        used(K, beside) = IRON.int8_kept_descriptors(form, 2048, K, 2048, room, beside)
+        @test used(2048, false) == (received = 7, sent = 5) && used(2048, true) == (received = 5, sent = 6)
+        @test all(K -> IRON.descriptors_fit(used(K, true)) && IRON.descriptors_fit(used(K, false)), 128:128:(room ÷ 64))
+        @test IRON.descriptors_fit((received = 12, sent = 8)) && !IRON.descriptors_fit((received = 13, sent = 1))
+        @test !IRON.descriptors_fit((received = 2, sent = 17)) && !IRON.descriptors_fit((received = 12, sent = 9))
+    end
+    # Parts in host memory are as many runs as they have elements apart.
+    @test IRON.part_runs([(128, 2048), (64, 1)]) == 128 && IRON.part_runs([(2, 100000), (128, 64), (64, 1)]) == 2
+    @test IRON.part_runs([(4, 9), (8, 1), (1, 5)]) == 4 && IRON.part_runs([(64, 2)]) == 64 && IRON.part_runs([(3, 999), (256, 1)], 128) == 6
     # Such a form goes right before the one without, where the estimate says that
     # it pays and the rows of `x` are whole objects of the memory tile.
-    held(M, K, N; out = 4) = [form.hold for form in IRON.typed_forms(Int8, Int8, M, K, N, nothing, typemax(Int); out)]
+    of_bytes(M, K, N; out = 4) = IRON.typed_forms(Int8, Int8, M, K, N, nothing, typemax(Int); out)
+    sent(f) = Base.ScopedValues.with(f, IRON.KEEP_SHARED => false)
+    held(M, K, N; out = 4) = [form.hold for form in sent(() -> of_bytes(M, K, N; out))]
     @test first(held(1024, 1024, 1024)) == first(held(2048, 2048, 2048)) == 512
     # Few columns gain from it too, but those of 128 a tile lose with 512 rows.
     @test first(held(1024, 1024, 128)) == 512 && first(held(512, 512, 512)) != 512
     @test all(iszero, held(1024, 1000, 1024))
     @test first(held(128, 256, 32)) == 0
-    let forms = IRON.typed_forms(Int8, Int8, 1024, 1024, 1024, nothing, typemax(Int))
+    sent() do
+        forms = IRON.typed_forms(Int8, Int8, 1024, 1024, 1024, nothing, typemax(Int))
         plain = filter(form -> form.hold == 0, forms)
         @test issorted(plain; by = form -> IRON.dense_time(form, 1024, 1024, 1024, Int8, Int8))
         tiles(form) = (form.tm, form.tn, form.Kp, form.kind)
         @test all(i -> forms[i].hold == 0 || tiles(forms[i]) == tiles(forms[i + 1]), eachindex(forms))
+    end
+    # Those whose memory tiles keep the weights come first where they pay, in the order of the
+    # estimate, and nowhere else.
+    keeps(form, dims...) = IRON.int8_kept(form, dims..., IRON.alone_over_rows(form, dims[1], dims[3]), 4)
+    for (dims, pays) in (((2048, 2048, 2048), true), ((4096, 4096, 4096), true), ((256, 1024, 4096), true), ((512, 512, 512), false), ((1984, 256, 512), false), ((1024, 4096, 512), false))
+        all_forms = of_bytes(dims...)
+        @test keeps(first(all_forms), dims...) == pays
+        n = pays ? count(form -> keeps(form, dims...), all_forms) : 0
+        @test all(form -> keeps(form, dims...), all_forms[1:n])
+        @test issorted(all_forms[1:n]; by = form -> IRON.groups_time(form, dims..., 4; kept = true))
+        # Else the forms are those of launches that all send their weights.
+        @test pays || all_forms == sent(() -> of_bytes(dims...))
     end
     # A transfer goes at most 4 MB from one column to the next.
     function tall(M)

@@ -107,8 +107,8 @@ function launched_calls(f, args::Tuple; grid = nothing)
 end
 
 # The design of `kernels` alone, not compiled.
-function kernels_design(kernels::Vector{TileKernel}; held::Int = 1)
-    return TileDesign(core_plans(kernels); rows = over_rows(kernels), held)
+function kernels_design(kernels::Vector{TileKernel}; held::Int = 1, kept::Bool = false)
+    return TileDesign(core_plans(kernels); rows = over_rows(kernels), held, kept)
 end
 
 function NPUTile.report(io::IO, call::TileCall; program::Bool = false)
@@ -117,7 +117,8 @@ function NPUTile.report(io::IO, call::TileCall; program::Bool = false)
         kernel; sizes = map(size, array_arguments(call)), call.grid, integers = integer_values(call),
         reach = grid_reach(call.grid, in_place(kernel)),
     )
-    design = kernel_design(plan)
+    kernels, arrays = TileKernel[kernel], NPUArray[a for a in unique(objectid, array_arguments(call))]
+    design = kernels_design(kernels; stages_memory(kernels, TileStage[TileStage(kernel, call, arrays)], map(size, arrays))...)
     core = only(design.plans)
     streams = design.streams
     names = argument_names(kernel)
@@ -240,7 +241,7 @@ function mlir_call(f, args::Tuple; io::IO = stdout, grid = nothing, design = not
     if design === nothing
         stages, arrays = launched_stages(f, args; grid)
         kernels = unique(kernel_identity, TileKernel[s.kernel for s in stages])
-        design = kernels_design(kernels; held = stages_held(kernels, stages, map(size, arrays)))
+        design = kernels_design(kernels; stages_memory(kernels, stages, map(size, arrays))...)
     else
         design = design.design
     end

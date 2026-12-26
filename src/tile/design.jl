@@ -33,7 +33,8 @@ core, `words` the words of a header, and `pool` the buffers of a core.
 it computes the next while one is sent, or one where its memory has no room for
 two, and then it waits for each to be sent. `held` is how many tiles of a core's
 own an object of the host's has, which a memory tile holds: 1, or more in a
-design over rows (see [`most_held`](@ref)).
+design over rows (see [`most_held`](@ref)). `kept` is how many bytes of the memory tile of a
+column keep what its cores share, to send it again (see [`launch_kept`](@ref)), or 0.
 """
 struct TileDesign
     plans::Vector{CorePlan}
@@ -45,6 +46,7 @@ struct TileDesign
     stack::Int
     results::Int
     held::Int
+    kept::Int
     cols::Int                   # the columns of the array that it takes up, from the first on
 end
 
@@ -65,7 +67,7 @@ function core_bytes(streams::CoreStreams, pool::Vector{Type}, words::Int; shared
     return (; fifos, buffers, header, total = fifos + buffers + header)
 end
 
-function TileDesign(plans::Vector{CorePlan}; rows::Bool = false, held::Int = 1)
+function TileDesign(plans::Vector{CorePlan}; rows::Bool = false, held::Int = 1, kept::Bool = false)
     isempty(plans) && error("IRON: a tile design runs at least one kernel")
     streams = first(plans).streams
     all(p -> p.streams == streams, plans) || error("IRON: the kernels of a tile design are planned for the same streams")
@@ -100,11 +102,14 @@ function TileDesign(plans::Vector{CorePlan}; rows::Bool = false, held::Int = 1)
     )
     stack = TILE_STACK + (CORE_MEMORY - used.total - TILE_STACK - TILE_CORE_DATA) ÷ 64 * 64
     held == 1 || rows || error("IRON: only a design over rows has several tiles in an object of the host's")
-    return TileDesign(plans, streams, shared, rows, words, pool, stack, results, held, tile_columns())
+    kept && !rows && error("IRON: only a design over rows keeps what the cores of a column share in memory tiles")
+    return TileDesign(plans, streams, shared, rows, words, pool, stack, results, held, kept ? kept_bytes(streams, held) : 0, tile_columns())
 end
 
 # The memory of a memory tile, in bytes.
 const MEMORY_TILE_BYTES = 512 * 1024
+# A bank of it: a transfer that writes one does not wait for those of the others.
+const MEMORY_TILE_BANK = 64 * 1024
 
 # The bytes that a memory tile needs which has the stream of a row, in objects of
 # `row` bytes, besides those of its column: two objects of each, of `shared` bytes
@@ -112,6 +117,16 @@ const MEMORY_TILE_BYTES = 512 * 1024
 memory_tile_bytes(row::Int, shared::Int, out::Int) = 2 * (row + shared + CORE_ROWS * out)
 memory_tile_bytes(s::CoreStreams, held::Int) =
     memory_tile_bytes(held * chunk_bytes(s, OWN_STREAM), chunk_bytes(s, SHARED_STREAM), chunk_bytes(s, OUT_STREAM))
+
+# The bytes that a memory tile has for what the cores of a column share, beside the stream of
+# a row and the results: two halves of whole banks, since one half is written while the other is
+# read, or 0 if there is no room for them or a half does not have an object.
+kept_bytes(s::CoreStreams, held::Int) =
+    kept_bytes(held * chunk_bytes(s, OWN_STREAM), chunk_bytes(s, SHARED_STREAM), chunk_bytes(s, OUT_STREAM))
+function kept_bytes(row::Int, shared::Int, out::Int)
+    half = max(MEMORY_TILE_BYTES - memory_tile_bytes(row, 0, out), 0) ÷ (2 * MEMORY_TILE_BANK) * MEMORY_TILE_BANK
+    return half < shared ? 0 : 2 * half
+end
 
 # How a memory tile puts an object of `held` tiles of a core's own, each a
 # matrix of `rows x columns`, whose columns are those of all tiles, in the order
@@ -188,6 +203,33 @@ function launch_held(kernels::Vector{TileKernel}, plans)
     held = most_held(kernels, first(core_plans(kernels)).streams)
     return held > 1 && all(plan -> holds_whole(plan, held), plans) ? held : 1
 end
+
+# The seconds that a launch takes longer for each stage whose sequence programs the memory tiles, and
+# what sending again what they could keep takes: the seconds for each run of elements next
+# to each other in host memory, of up to so many bytes. A band of more than half of what a
+# memory tile has for it arrives before any of it is sent, so many bytes in a second.
+# Of 222 pairs of launches of one product of `Int8` on NPU2 (Strix), with and without, the faster
+# one is chosen but for nine, which lose 2 to 7%. Runs of 64 and 128 bytes were measured, no longer ones.
+const KEPT_TIME = 2.4e-5
+const KEPT_RUN_TIME = 1.0e-9
+const KEPT_RUN_BYTES = 128
+const KEPT_BAND_RATE = 1.1e11
+# The buffer descriptors that the rings of a design over rows leave to the sequence of a launch.
+# In a column whose memory tile also has the tiles of a row, receiving and sending are on channels
+# with descriptors of their own, of which the rings of the results take 12 and 8. In the others
+# they share those of one kind of channel, of which the rings take 4.
+const KEPT_RECEIVE_DESCRIPTORS = MEMORY_CHANNEL_DESCRIPTORS - 12
+const KEPT_SEND_DESCRIPTORS = MEMORY_CHANNEL_DESCRIPTORS - 8
+const KEPT_SHARED_DESCRIPTORS = MEMORY_CHANNEL_DESCRIPTORS - 4
+descriptors_fit((; received, sent)) =
+    received <= KEPT_RECEIVE_DESCRIPTORS && sent <= KEPT_SEND_DESCRIPTORS && received + sent <= KEPT_SHARED_DESCRIPTORS
+# The seconds that every round takes longer in which a column is sent something else before its
+# band, as a bias, which takes a half of the buffer: the band of the next round arrives later.
+const KEPT_BESIDE_TIME = 1.4e-5
+
+# Whether memory tiles keep what a column shares: where that pays (`nothing`), wherever they can, or
+# not at all. For measurements and tests.
+const KEEP_SHARED = Base.ScopedValues.ScopedValue{Union{Nothing, Bool}}(nothing)
 
 # The column whose shim and memory tile carry the stream of row `r` of a
 # design over rows on `cols` columns: one of the last four, which `launch_shares` gives the
@@ -323,7 +365,7 @@ function tile_runtime(design::TileDesign)
     end
     for c in 1:design.cols
         design.rows || link!(rt, f.own_in[c] => f.own[:, c]; col = c - 1)
-        design.shared && link!(rt, f.shared_in[c] => f.shared[c]; col = c - 1)
+        design.shared && link!(rt, f.shared_in[c] => f.shared[c]; col = c - 1, design.kept)
         link!(rt, f.out[:, c] => f.out_out[c]; col = c - 1)
     end
     return rt, f
@@ -1290,6 +1332,7 @@ before it (see [`rows_ahead!`](@ref)).
 """
 function rows_by_round!(issue, descriptors, issued, design::TileDesign, stage::StageLaunch, f, shares, lengths::Vector{Int}, filler::Int, rt::Runtime)
     rows_ahead!(issue, descriptors, issued, design, stage, f, shares, lengths, filler, rt) && return nothing
+    design.kept == 0 || throw(KernelError("the memory tiles of the design of this launch keep what a column shares, and the transfers of this launch are more than they queue"))
     kernel = stage.plan.kernel
     # The shim tile of an endpoint, as far as the descriptors know.
     shim_of(ep) = descriptors.shims === nothing ? 0 : descriptors.shims[ep.fifo.name]
@@ -1377,6 +1420,125 @@ function rows_by_round!(issue, descriptors, issued, design::TileDesign, stage::S
     return nothing
 end
 
+# For every round of `stage`, the transfers of the active columns: the parts that the cores of
+# a column share, each with how often they run, and those of the results.
+function round_transfers(design::TileDesign, stage::StageLaunch, shares, lengths::Vector{Int}, filler::Int)
+    return map(0:(maximum(share -> share.rounds, shares) - 1)) do t
+        map(filter(share -> t < share.rounds, shares)) do share
+            shared, out = (stream_parts(StreamContext(design, stage, slot, share, lengths, filler); round = t) for slot in (SHARED_STREAM, OUT_STREAM))
+            (; share.column, shared = repeated_parts(shared), out)
+        end
+    end
+end
+
+# The parts of the transfers of every row in a round of `stage`, or `nothing` if those of the rows
+# are not alike.
+function row_transfers(design::TileDesign, stage::StageLaunch, lengths::Vector{Int}, filler::Int)
+    rows = map(1:CORE_ROWS) do r
+        parts = stream_parts(StreamContext(design, stage, OWN_STREAM, FIRST_ROUND, lengths, filler, r); round = 0)
+        collect(Iterators.partition(parts, ROUND_PARTS))
+    end
+    return allequal(map(row -> map(length, row), rows)) ? rows : nothing
+end
+
+# How many rounds of `columns` (see `round_transfers`) can be queued at once, or 0 if a shim tile
+# does not have the descriptors for one.
+function rounds_ahead(columns)
+    parts_of(c) = sum(length ∘ first, c.shared; init = 0) + length(c.out)
+    widest = maximum(round -> maximum(parts_of, round; init = 0), columns)
+    (widest <= COLUMN_ALONE_PARTS && all(round -> all(c -> all(x -> x[2] <= MOST_REPEATS, c.shared), round), columns)) || return 0
+    return widest <= COLUMN_ROUND_PARTS ? COLUMN_ROUNDS : 1
+end
+
+# A link of the stream that a column shares.
+function shared_link(design::TileDesign)
+    (; shared_in, shared) = tile_fifos(design)
+    return Link([first(shared_in)], [first(shared)], Int[], Int[], nothing, design.kept)
+end
+
+# How many elements of that stream the `parts` of a transfer of `stage` are, of arrays that can have
+# others: a bias of `Int32` is on the stream of weights of `Int8`.
+function shared_elements(design::TileDesign, stage::StageLaunch, parts)
+    types = Dict{Int, Type}(stage.buffers[m.access.arg] => m.access.eltype for m in stage.plan.mappings)
+    types[TILE_HEADER_BUFFER] = design.streams.eltypes[OWN_STREAM]
+    return sum(((b, p),) -> prod(first, p.dims) * sizeof(types[b]), parts) ÷ sizeof(design.streams.eltypes[SHARED_STREAM])
+end
+
+# How many runs of elements next to each other in host memory a part with `dims`, innermost
+# last, is, where a run is at most `longest` elements.
+function part_runs(dims, longest::Int = typemax(Int))
+    run = 1
+    for (n, step) in reverse(dims)
+        (n == 1 || step == run) || break
+        run *= n
+    end
+    return prod(first, dims) ÷ run * cld(run, longest)
+end
+
+"""
+    kept_schedule(design, stage, columns) -> Int
+
+How many rounds of `stage`, `columns` (see `round_transfers`), can be queued at once in a design whose
+memory tiles keep what a column shares, or 0 if one is too much: each transfer of the host's is
+one or more of the memory tile's (see `kept_sends`), whose channel queues `CHANNEL_QUEUE`
+besides the one that it runs, which is that of the header at first.
+"""
+function kept_schedule(design::TileDesign, stage::StageLaunch, columns)
+    link = shared_link(design)
+    sends(c) = kept_sends(link, Tuple{Int, Int}[(shared_elements(design, stage, parts), times) for (parts, times) in c.shared])
+    widest = maximum(round -> maximum(sends, round; init = 0), columns)
+    return min(rounds_ahead(columns), widest == 0 ? COLUMN_ROUNDS : CHANNEL_QUEUE ÷ widest)
+end
+
+# Whether a design of `kernels` can have memory tiles that keep what a column shares.
+keeps_shared(kernels::Vector{TileKernel}) = KEEP_SHARED[] !== false && over_rows(kernels)
+
+"""
+    launch_kept(kernels, stages, lengths, held) -> Bool
+
+Whether the memory tiles should keep what the cores of a column share in a launch of `stages`,
+on arrays of `lengths` elements, of a design over rows of `kernels`, and send it again: the
+weights of a product for every group of columns, which the host then sends once. They can where
+the transfers of every stage go by [`kept_schedule`](@ref) and take no more
+buffer descriptors than there are (`descriptors_fit`), and it pays where what the host does
+not send, `KEPT_RUN_TIME` for each run, would take it longer than `KEPT_TIME` for each stage,
+`KEPT_BESIDE_TIME` for each round with a bias and the wait for bands that are more than half of
+what the memory tile has for them.
+"""
+function launch_kept(kernels::Vector{TileKernel}, stages::Vector{StageLaunch}, lengths::Vector{Int}, held::Int)
+    keeps_shared(kernels) || return false
+    design = TileDesign(core_plans(kernels); rows = true, held)
+    streams = design.streams
+    # A strip of a tile is one run in what is kept.
+    (kept_bytes(streams, held) > 0 && (!in_strips(streams, SHARED_STREAM) || kept_walks(chunk_bytes(streams, SHARED_STREAM) * 8 ÷ first(streams.strips[SHARED_STREAM])))) || return false
+    design = TileDesign(core_plans(kernels); rows = true, held, kept = true)
+    layout = header_layout(design, length(stages))
+    lengths = [lengths; fill(layout.length, TILE_BUFFERS - length(lengths))]
+    link, saved, repeats = shared_link(design), 0.0, false
+    # What each column is sent: the header of a stage, and its rounds.
+    sent = [Tuple{Int, Int}[] for _ in 1:design.cols]
+    for stage in stages
+        columns = round_transfers(design, stage, launch_shares(stage.plan; most = design.cols), lengths, layout.filler)
+        kept_schedule(design, stage, columns) > 0 || return false
+        row_transfers(design, stage, lengths, layout.filler) === nothing && return false
+        foreach(some -> push!(some, (design.streams.chunks[SHARED_STREAM], 1)), sent)
+        for round in columns, c in round, (parts, times) in c.shared
+            push!(sent[c.column], (shared_elements(design, stage, parts), times))
+        end
+        saved -= count(round -> any(c -> length(c.shared) > 1, round), columns) * KEPT_BESIDE_TIME
+        for round in columns, c in round, (parts, times) in c.shared
+            elements = shared_elements(design, stage, parts)
+            again, bytes = times - kept_host_repeat(link, elements, times), sizeof(design.streams.eltypes[SHARED_STREAM])
+            again > 0 || continue
+            repeats = true
+            saved += again * sum(((_, p),) -> part_runs(p.dims, KEPT_RUN_BYTES ÷ bytes), parts) * KEPT_RUN_TIME
+            elements <= kept_half(link) || (saved -= elements * bytes / KEPT_BAND_RATE)
+        end
+    end
+    (KEEP_SHARED[] === true ? repeats : saved > length(stages) * KEPT_TIME) || return false
+    return all(some -> descriptors_fit(kept_descriptors_used(link, some)), sent)
+end
+
 """
     rows_ahead!(issue, descriptors, issued, design, stage, f, shares, lengths, filler, rt) -> Bool
 
@@ -1391,25 +1553,12 @@ has them, so the sequence waits for the oldest where the next needs its buffer
 descriptors.
 """
 function rows_ahead!(issue, descriptors, issued, design::TileDesign, stage::StageLaunch, f, shares, lengths::Vector{Int}, filler::Int, rt::Runtime)
-    most = maximum(share -> share.rounds, shares)
-    # For every round, the transfers of the active columns: an endpoint, the parts and how often they run.
-    columns = map(0:(most - 1)) do t
-        map(filter(share -> t < share.rounds, shares)) do share
-            c = share.column
-            shared, out = (stream_parts(StreamContext(design, stage, slot, share, lengths, filler); round = t) for slot in (SHARED_STREAM, OUT_STREAM))
-            sent = Any[(producer(f.shared_in[c]), parts, times) for (parts, times) in repeated_parts(shared)]
-            isempty(out) ? sent : push!(sent, (consumer(f.out_out[c]), out, 1))
-        end
-    end
-    parts_of(sent) = sum(x -> length(x[2]), sent; init = 0)
-    widest = maximum(round -> maximum(parts_of, round; init = 0), columns)
-    (widest <= COLUMN_ALONE_PARTS && all(round -> all(sent -> all(x -> x[3] <= MOST_REPEATS, sent), round), columns)) || return false
-    ahead = widest <= COLUMN_ROUND_PARTS ? COLUMN_ROUNDS : 1
-    rows = map(1:CORE_ROWS) do r
-        parts = stream_parts(StreamContext(design, stage, OWN_STREAM, FIRST_ROUND, lengths, filler, r); round = 0)
-        collect(Iterators.partition(parts, ROUND_PARTS))
-    end
-    allequal(map(row -> map(length, row), rows)) || return false
+    columns = round_transfers(design, stage, shares, lengths, filler)
+    ahead = rounds_ahead(columns)
+    design.kept > 0 && (ahead = min(ahead, kept_schedule(design, stage, columns)))
+    ahead > 0 || return false
+    rows = row_transfers(design, stage, lengths, filler)
+    rows === nothing && return false
     # A channel gives descriptors back in the order in which its transfers were
     # started, so the headers that were started before are awaited first.
     headers(fifo) = filter(x -> x.endpoint.fifo === fifo, issued)
@@ -1418,7 +1567,11 @@ function rows_ahead!(issue, descriptors, issued, design::TileDesign, stage::Stag
     before = reduce(vcat, map(headers, f.shared_in))
     for round in columns
         length(running) >= ahead && foreach(x -> retire!(descriptors, rt, x), popfirst!(running))
-        started = Transfer[issue(endpoint, parts; repeat) for sent in round for (endpoint, parts, repeat) in sent]
+        started = Transfer[]
+        for (; column, shared, out) in round
+            append!(started, (issue(producer(f.shared_in[column]), parts; repeat) for (parts, repeat) in shared))
+            isempty(out) || push!(started, issue(consumer(f.out_out[column]), out))
+        end
         isempty(running) && prepend!(started, before)
         for piece in eachindex(first(rows))
             for (r, row) in enumerate(rows)
@@ -1504,6 +1657,8 @@ function launch_program(design::TileDesign, stages::Vector{StageLaunch}, lengths
                 row = r === nothing ? 0 : 1 + length(row_parts[r])
                 return 1 + parts <= WHOLE_STAGE_PARTS && 1 + parts + row <= SHIM_DESCRIPTORS
             end
+            # Memory tiles that keep what they are sent have a round at a time to queue.
+            whole_rows &= design.kept == 0
             # The header of each row, then the tiles of a round as often as the
             # most rounds, or a round at a time with those of the columns (see
             # `rows_by_round!`).

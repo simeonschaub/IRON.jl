@@ -272,6 +272,12 @@ The product of two 1024 x 1024 matrices of `Int8` takes 179 us on NPU2 (Strix)
 with it and 199 without. The rows of `x` have to be a multiple of `hold` for
 that, and the report says whether it is used (see [`nt.load`](@ref)).
 
+**What a column shares is sent once.** Where the cores of a column load the same tiles again
+in every iteration of a loop, as a product loads the weights for every group of
+columns, the memory tiles keep them if they have the room, and the host sends them once.
+IRON does that by itself where it saves time; nothing in the kernel asks for it. The
+product of two 2048 x 2048 matrices of `Int8` takes 0.67 ms with it and 0.94 without.
+
 **Use the library kernels** for the standard layers (see below). They take
 the weights and the bias packed into one array, so that a core gets all it
 needs for a tile of the result in one transfer.
