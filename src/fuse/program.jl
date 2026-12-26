@@ -510,11 +510,11 @@ host_array(@nospecialize(T)) = T <: Array{<:Number} ||
 function expression_tree(ir::RegionIR.IR, o, problems::Vector{String}, line::String)
     if !(o isa RegionIR.Value)
         c = constant_operand(ir, o)
-        host_array(typeof(c)) && push!(problems, "the expression at $line holds an array of the host, a $(typeof(c)): $WRAP_ARRAY")
+        host_array(typeof(c)) && push!(problems, "the expression at $line holds an array of the host, a $(latest_string(typeof(c))): $WRAP_ARRAY")
         return is_literal(c) ? (:lit, c) : (:leaf, o)
     end
     T = RegionIR.type(ir, o)
-    host_array(T) && push!(problems, "the expression at $line holds an array of the host, a $T: $WRAP_ARRAY")
+    host_array(T) && push!(problems, "the expression at $line holds an array of the host, a $(latest_string(T)): $WRAP_ARRAY")
     op = RegionIR.defining_op(ir, o)
     if op !== nothing && RegionIR.kind(ir, op) == k"julia.new"
         fields = collect(Any, RegionIR.operands(ir, op))[2:end]
@@ -667,16 +667,16 @@ function host_call_problem!(problems::Vector{String}, ir::RegionIR.IR, op::Regio
     native = Base.infer_return_type(f, Tuple{types...})
     if !(native <: T)
         push!(
-            problems, "the call of `$f` at $line returns a $native when it runs, and under `@fuse`, where reading an \
-            array of the NPU is not allowed, its code has the type $T: it reads or indexes an array of the NPU, or \
+            problems, "the call of `$(latest_string(f))` at $line returns a $(latest_string(native)) when it runs, and under `@fuse`, where reading an \
+            array of the NPU is not allowed, its code has the type $(latest_string(T)): it reads or indexes an array of the NPU, or \
             calls a function that means something else for one. Do that outside of the fused function"
         )
     elseif has_effects(ir, op)
         push!(
-            problems, "the call of `$f` at $line has effects: it may print, change memory of the host, read \
+            problems, "the call of `$(latest_string(f))` at $line has effects: it may print, change memory of the host, read \
             memory that changes, start a task, or call a function that is known only when it runs. A function \
             under `@fuse` holds stages and code that computes with sizes, integers and numbers and changes \
-            nothing. Call `$f` before or after the fused function, in the function that calls it"
+            nothing. Call `$(latest_string(f))` before or after the fused function, in the function that calls it"
         )
     end
     return problems
@@ -694,12 +694,12 @@ function untyped_call(@nospecialize(f), types::Vector{Any}, line)
     if f === inlined_call && !isempty(types)
         m = match(r"^#(.+?)##\d+", string(nameof(types[1])))
         name = m === nothing ? string(nameof(types[1])) : String(m[1])
-        return "the call of the fused function `$name` at $line has arguments of the types ($(join(types[2:end], ", "))), which do not give its stages"
+        return "the call of the fused function `$name` at $line has arguments of the types ($(join(map(latest_string, types[2:end]), ", "))), which do not give its stages"
     elseif f === nothing
         return "the call at $line is of a function that the types of the arguments do not give"
     end
-    name = f isa Function && startswith(string(nameof(f)), "#") ? "a function without a name" : "`$f`"
-    return "the call of $name at $line has arguments of the types ($(join(types, ", "))), which do not give the method"
+    name = f isa Function && startswith(string(nameof(f)), "#") ? "a function without a name" : "`$(latest_string(f))`"
+    return "the call of $name at $line has arguments of the types ($(join(map(latest_string, types), ", "))), which do not give the method"
 end
 
 # What keeps the code of `region` from being a fused function, as messages.
@@ -748,11 +748,11 @@ function program_problems!(problems::Vector{String}, ir::RegionIR.IR, region::Re
                     )
                 elseif f isa Core.Builtin
                     (length(results) == 1 && RegionIR.type(ir, results[1]) === Union{}) || push!(
-                        problems, "the call of `$f` at $line is neither a stage nor arithmetic on sizes, integers and numbers"
+                        problems, "the call of `$(latest_string(f))` at $line is neither a stage nor arithmetic on sizes, integers and numbers"
                     )
                 elseif any(T -> concerns_arrays(T, 0), given)
                     push!(
-                        problems, "the call of `$f` at $line takes or returns arrays of the NPU and is not a stage: the \
+                        problems, "the call of `$(latest_string(f))` at $line takes or returns arrays of the NPU and is not a stage: the \
                         pass cannot see what it does with them (a function declared `@noinline`, or one that recurs)"
                     )
                 else
@@ -1158,8 +1158,8 @@ function mixed_problems!(problems::Vector{String}, ir::RegionIR.IR)
         T, other = map(type, collect(Any, RegionIR.operands(ir, op, :args))[1:2])
         push!(
             problems, host_array(T) ?
-                "the product at $(program_line(ir, op)) is of an array of the host, a $T, and an array of the NPU: $WRAP_ARRAY" :
-                "the product at $(program_line(ir, op)) is of a $T and a $other, which is no stage: a product of arrays \
+                "the product at $(program_line(ir, op)) is of an array of the host, a $(latest_string(T)), and an array of the NPU: $WRAP_ARRAY" :
+                "the product at $(program_line(ir, op)) is of a $(latest_string(T)) and a $(latest_string(other)), which is no stage: a product of arrays \
                 of the NPU is one if both are matrices"
         )
     end
@@ -1515,7 +1515,7 @@ end
 
 function compile_fused(@nospecialize(f), @nospecialize(signature), world::UInt, entry, followed::Vector{Any})
     results = RegionIR.code_structured(fused_entry, signature; profile = :single_exit, interp = FusedInterpreter())
-    length(results) == 1 || throw(ProgramError("expected one method of `$f` for $(signature.parameters[4]), found $(length(results))"))
+    length(results) == 1 || throw(ProgramError("expected one method of `$(latest_string(f))` for $(latest_string(signature.parameters[4])), found $(length(results))"))
     ir, rettype = only(results)
     RegionIR.dce!(ir)
     before = sprint(show, MIME"text/plain"(), ir)
