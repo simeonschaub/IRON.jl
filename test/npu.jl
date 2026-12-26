@@ -49,6 +49,12 @@ function narrows_one!(a::Tile{Int32, Tuple{64}}, b::Tile{Int32, Tuple{64}}, o::T
     return nothing
 end
 
+# Sums that are narrowed to `Int16`, in "narrowed lanes that are widened again".
+clamped_to_16(x) = clamp(x, Int16)
+wrapped_to_16(x) = x % Int16
+@fuse clamped_sums(a, b) = Int32.(clamped_to_16.(a * b))
+@fuse wrapped_sums(a, b) = Int32.(wrapped_to_16.(a * b))
+
 # Lanes that are narrowed in one of three ways (`how` is the shift of a `vsrs`,
 # `:clamp` or `:wrap`) and widened again in the same core.
 struct NarrowedAndWidened{N, T, W, how} end
@@ -530,6 +536,14 @@ if npu_present()
             # `Int16` lanes, which only wrap.
             a = repeat(Int16[1, -1, 127, 128, -128, -129, 300, -300], 4)
             @test run_on_core(NarrowedAndWidened{32, Int8, Int16, :wrap}(), a, a, Tile{Int16, Tuple{32}}) == Int16.(a .% Int8)
+            # The same in one stage of a fused function: the sums of a product
+            # of `Int8`, most of which are not an `Int16`.
+            A, B = rand(Xoshiro(5), Int8, 64, 128), rand(Xoshiro(6), Int8, 128, 128)
+            sums = Int32.(A) * Int32.(B)
+            @test count(sums .!= clamped_to_16.(sums)) > 2000
+            @test Array(clamped_sums(NPUArray(A), NPUArray(B))) == Int32.(clamped_to_16.(sums))
+            @test Array(wrapped_sums(NPUArray(A), NPUArray(B))) == Int32.(wrapped_to_16.(sums))
+            IRON.empty_plans!()
         end
 
         @testset "BFloat16 lanes compare as numbers" begin
