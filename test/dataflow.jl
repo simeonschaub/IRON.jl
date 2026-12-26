@@ -520,3 +520,62 @@ end
     fill!(rt, producer(f), 1); drain!(rt, consumer(g), 2)
     @test_throws "must return nothing" generate_mlir(program(rt))
 end
+
+@testset "memory tiles that send what they keep" begin
+    object, strips = Tile{Int8, Tuple{16, 32}}, x -> PermutedDimsArray(reshape(x, 8, 2, 32), (1, 3, 2))
+    pass_on!(y, x) = (copyto!(y, x); nothing)
+    # What a memory tile keeps is sent by the host once, if it fits, and to the cores as often as it says.
+    function kept(K, times; bytes = 65536)
+        rt = Runtime()
+        a_in, a, c = ObjectFifo{object}("a_in"), ObjectFifo{object}("a"; to_stream = strips), ObjectFifo{object}("c")
+        start!(rt, Worker(pass_on!, [producer(c), consumer(a)]))
+        link!(rt, a_in => a; kept = bytes, col = 0)
+        fill!(rt, producer(a_in), 1; repeat = times, wait = true)
+        drain!(rt, consumer(c), 2; repeat = times)
+        return Program(npu2, rt, [Tile{Int8, Tuple{16, K}}, Tile{Int8, Tuple{16, K}}])
+    end
+    design = IRON.generate_mlir(kept(1024, 5))
+    @test occursin(r"%a_in_kept = aie.buffer\(%\d+\) \{sym_name = \"a_in_kept\"\} : memref<65536xi8>", design)
+    @test occursin("aie.route from @a_in_send to [@a_core1_dma]", design) && !occursin("iron.text", design)
+    @test !occursin("aie.objectfifo.link", design)
+    repeats(p) = (s = IRON.generate_sequence(p); [parse(Int, m[1]) + 1 for m in eachmatch(r"repeat_count = (\d+) : i32", s)])
+    # Half of the buffer: four times, and a last time that frees it.
+    @test repeats(kept(1024, 5)) == [4, 5]
+    # More times than a lock can count are several transfers of the host's.
+    @test repeats(kept(1024, 100)) == [24, 24, 4, 100]
+    # At what a lock counts to for two pieces, and one more.
+    @test repeats(kept(1024, 32)) == [31, 32] && repeats(kept(1024, 33)) == [10, 10, 3, 33]
+    let program = IRON.KeptProgram(only(kept(1024, 5).runtime.links))
+        foreach(_ -> IRON.count_full!(program, IRON.KEPT_REPEATS), 1:3)
+        @test_throws "would send two pieces 32 and 33 times, and its lock counts to 63" IRON.count_full!(program, IRON.KEPT_REPEATS + 1)
+    end
+    # What is sent once is in the task that sends the piece before for the last time, so rounds of
+    # one such piece and one that is sent again start two tasks each.
+    let link = only(kept(1024, 5).runtime.links), program = IRON.KeptProgram(link), round = [(512, 1), (1024 * 16, 4)]
+        transfers = [(512, 1); repeat(round, 3)]
+        tasks = map(eachindex(transfers)) do i
+            text = join(IRON.kept_transfer!(program, transfers[i]..., transfers[(i + 1):end]), '\n')
+            count(r"dma_start_task", text), count(r"_send \{", text), count(r"aie.dma_bd", text)
+        end
+        # The header with the first piece, whose own transfer is only received.
+        @test map(first, tasks) == [2, 1, 3, 1, 3, 1, 3] && tasks[1] == (2, 1, 3)
+        @test program.chained == 0 && IRON.kept_sends(link, round) == 2 && IRON.kept_sends(link, [(512, 1)]) == 1
+        @test IRON.kept_sends(link, [(512, 1), (1024 * 128, 4)]) == 1 + IRON.kept_sends(link, 1024 * 128, 4)
+    end
+    # The descriptors of a memory tile's channel, and more of them.
+    let several(n) = begin
+            p = kept(1024, 5)
+            fill = only(filter(t -> t isa IRON.Transfer && t.endpoint.fifo.name == "a_in", p.runtime.sequence))
+            again = [IRON.Transfer(fill.endpoint, fill.parts, i, fill.wait) for i in 5:(4 + n)]
+            splice!(p.runtime.sequence, findfirst(==(fill), p.runtime.sequence), again)
+            p, maximum(IRON.kept_descriptors_used(only(p.runtime.links), [(1024 * 16, i) for i in 5:(4 + n)]))
+        end
+        fits = last(filter(n -> last(several(n)) <= IRON.MEMORY_CHANNEL_DESCRIPTORS, 1:20))
+        @test occursin("a_in_send", IRON.generate_sequence(first(several(fits))))
+        @test_throws "buffer descriptors, and a channel has 24" IRON.generate_sequence(first(several(fits + 1)))
+    end
+    # More than the buffer goes through it, and is sent again by the host.
+    @test repeats(kept(8192, 3)) == [6, 6, 3, 3]
+    @test !IRON.kept_walks(4096) && IRON.kept_walks(8 * 256)
+    @test_throws "less than two objects" kept(1024, 5; bytes = 1000)
+end

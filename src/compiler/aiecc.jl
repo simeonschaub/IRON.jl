@@ -273,6 +273,25 @@ function relocate_manifest(
     )
 end
 
+# `sequence` with the memory tiles' transfers of links that keep what they are sent (see
+# `kept.jl`) on the tiles and channels that `design` was placed with.
+function placed_tasks(design::AbstractString, sequence::AbstractString)
+    endpoint = r"aiex\.dma_configure_task_for @([\w$.-]+)_(recv|send) "
+    occursin(endpoint, sequence) || return sequence
+    tiles = Dict(m[1] => m[2] for m in eachmatch(r"%([\w$.-]+)_kept = aie\.buffer\((%[\w$.-]+)\)", design))
+    channels = Dict((m[1], m[2]) => m[3] for m in eachmatch(r"aiex\.dma_configure_task\((%[\w$.-]+), (S2MM|MM2S), (\d+)\)", design))
+    return replace(
+        sequence, endpoint => function (task)
+            name, way = match(endpoint, task)
+            direction = way == "recv" ? "S2MM" : "MM2S"
+            tile = get(tiles, name, nothing)
+            channel = get(channels, (tile, direction), nothing)
+            channel === nothing && error("IRON: the runtime sequence programs the memory tile of \"$name\", which the checkpointed design does not")
+            return "aiex.dma_configure_task($tile, $direction, $channel) "
+        end
+    )
+end
+
 """
     splice_sequence(design, sequence) -> String
 
@@ -311,7 +330,7 @@ function splice_sequence(design::AbstractString, sequence::AbstractString)
     last === nothing && error("IRON: the runtime sequence of the checkpointed design does not end")
     allocations = Set(m.captures[1] for m in eachmatch(r"aie\.shim_dma_allocation @([\w$.-]+)\(", design))
     renamed = replace(
-        sequence, r"@([\w$.-]+)" => function (ref)
+        placed_tasks(design, sequence), r"@([\w$.-]+)" => function (ref)
             name = ref[2:end]
             name in allocations && return ref
             "$(name)__shim_alloc" in allocations && return "@$(name)__shim_alloc"

@@ -184,19 +184,24 @@ function objectfifo_acquire_op(
         "aie.objectfifo.acquire", loc(ctx);
         results = [memref_type],
         properties = [
-            "objFifo_name" => IR.FlatSymbolRefAttribute(String(fifo); context = ctx),
-            "port" => i32(Integer(port), ctx),
+            "objFifo_name" => IR.FlatSymbolRefAttribute(get(KEPT_ENDPOINTS[], fifo, String(fifo)); context = ctx),
+            port_property(ctx, fifo, port)...,
         ],
     )
 end
+
+# The end of a FIFO that a core works on. The endpoint of a core that a memory tile's program
+# feeds has only one.
+port_property(ctx, fifo::AbstractString, port::ObjectFifoPort) =
+    haskey(KEPT_ENDPOINTS[], fifo) ? Pair{String, IR.Attribute}[] : ["port" => i32(Integer(port), ctx)]
 
 # `aie.objectfifo.release`: hand `size` objects back to the FIFO.
 function objectfifo_release_op(ctx, fifo::AbstractString, port::ObjectFifoPort, size::Integer)
     return create_op(
         "aie.objectfifo.release", loc(ctx);
         properties = [
-            "objFifo_name" => IR.FlatSymbolRefAttribute(String(fifo); context = ctx),
-            "port" => i32(Integer(port), ctx),
+            "objFifo_name" => IR.FlatSymbolRefAttribute(get(KEPT_ENDPOINTS[], fifo, String(fifo)); context = ctx),
+            port_property(ctx, fifo, port)...,
             "size" => i32(size, ctx),
         ],
     )

@@ -208,7 +208,10 @@ struct Link
     src_offsets::Vector{Int}
     dst_offsets::Vector{Int}
     col::Union{Nothing, Int}
+    # The bytes of the memory tile for what is sent again, or 0 (see `kept.jl`).
+    kept::Int
 end
+Link(inputs, outputs, src_offsets, dst_offsets, col) = Link(inputs, outputs, src_offsets, dst_offsets, col, 0)
 
 # A DMA between host buffers and a FIFO endpoint. Each part is a host buffer
 # (identified by its index among the sequence arguments) and its access-pattern
@@ -259,7 +262,7 @@ Register `worker` to run on the device for the lifetime of the sequence.
 start!(rt::Runtime, w::Worker) = (push!(rt.workers, w); rt)
 
 """
-    link!(rt, input => output; col)
+    link!(rt, input => output; col, kept = 0)
     link!(rt, input => outputs; offsets, col)
     link!(rt, inputs => output; offsets, col)
 
@@ -281,8 +284,22 @@ stream from the host is staged, fanned out and re-laid-out on its way to the cor
 `col` is the column of the memory tile to use. Without it `aiecc` chooses, by DMA
 channels alone; give it when the objects of several links would not fit in one
 memory tile's 512 KiB together.
+
+With `kept`, for one input that the host fills and one output, the memory tile has a buffer of
+that many bytes instead of the objects of the two FIFOs, and the sequence of each launch
+programs it: what a [`fill!`](@ref) with `repeat` sends is kept, if it fits, and sent to the
+cores that many times, and the host sends it once. How much that is and how often can
+differ between the sequences of one design (see [`instructions`](@ref)). The next transfer
+is received into one half of the buffer while the other half is sent, if each fits a half.
+`output` has the order of its objects or sends them in strips of rows.
+
+The memory tile has two limits. A channel queues four transfers besides the one that it runs,
+and one of the host's is one or two of the memory tile's, so a sequence should not start many
+ahead; what is sent once goes with the transfer before it. And transfers that differ in size,
+`repeat` or half of the buffer have buffer descriptors of their own, of which a sequence
+can use 24 at most, less those of other links: more than that is an error.
 """
-function link!(rt::Runtime, p::Pair; offsets = nothing, col::Union{Nothing, Integer} = nothing)
+function link!(rt::Runtime, p::Pair; offsets = nothing, col::Union{Nothing, Integer} = nothing, kept::Integer = 0)
     inputs = p.first isa ObjectFifo ? ObjectFifo[p.first] : collect(ObjectFifo, p.first)
     outputs = p.second isa ObjectFifo ? ObjectFifo[p.second] : collect(ObjectFifo, p.second)
     (isempty(inputs) || isempty(outputs)) && error("IRON: a link needs an input and an output")
@@ -299,9 +316,15 @@ function link!(rt::Runtime, p::Pair; offsets = nothing, col::Union{Nothing, Inte
             "IRON: cannot link \"$(inputs[1].name)\" ($(nbytes(inputs[1])) bytes per \
             object) to \"$(outputs[1].name)\" ($(nbytes(outputs[1])) bytes per object)"
         )
-        push!(rt.links, Link(inputs, outputs, Int[], Int[], col))
+        link = Link(inputs, outputs, Int[], Int[], col, kept)
+        if is_kept(link)
+            kept_order(link)
+            kept_room(link, 1) > 0 || error("IRON: the $kept bytes that a memory tile keeps for \"$(inputs[1].name)\" are less than two objects")
+        end
+        push!(rt.links, link)
         return rt
     end
+    kept == 0 || error("IRON: a memory tile keeps what one FIFO sends to one other, and this link has $(length(parts)) at one end")
     T = eltype(tiletype(whole))
     for f in parts
         eltype(tiletype(f)) === T || error(
@@ -704,21 +727,35 @@ function emit_runtime_sequence!(ctx::IR.Context, p::Program)
     arg_types = IR.Type[memref_type(ctx, T) for T in p.argtypes]
     body = IR.Block(arg_types, [loc(ctx) for _ in arg_types])
 
+    programs = Dict{String, KeptProgram}(only(l.inputs).name => KeptProgram(l) for l in p.runtime.links if is_kept(l))
     tasks = Dict{Transfer, IR.Value}()
     outstanding = Transfer[]
     retire!(t) = filter!(!=(t), outstanding)
     # The bytes that the transfers of each endpoint move. One object may take
     # several of them, but they end with a whole one.
     moved = Dict{Any, Int}()
+    part_bytes((arg, pattern)) = length(access_pattern(pattern, size(p.argtypes[arg]))) * sizeof(eltype(p.argtypes[arg]))
+    # What is sent on the links whose memory tile keeps it, `(elements, repeat)`, and was not started yet.
+    coming = Dict{String, Vector{Tuple{Int, Int}}}(name => Tuple{Int, Int}[] for name in keys(programs))
+    for step in p.runtime.sequence
+        step isa Transfer && haskey(coming, step.endpoint.fifo.name) || continue
+        push!(coming[step.endpoint.fifo.name], (sum(part_bytes, step.parts) ÷ sizeof(eltype(tiletype(step.endpoint))), step.repeat))
+    end
     for step in p.runtime.sequence
         if step isa Transfer
             # One block per part, each handing over to the next.
             bds = IR.Region()
             blocks = [IR.Block(IR.Type[], IR.Location[]) for _ in step.parts]
-            bytes = sum(step.parts) do (arg, pattern)
-                length(access_pattern(pattern, size(p.argtypes[arg]))) * sizeof(eltype(p.argtypes[arg]))
-            end
+            bytes = sum(part_bytes, step.parts)
             moved[step.endpoint] = get(moved, step.endpoint, 0) + bytes * step.repeat
+            repeat = step.repeat
+            program = get(programs, step.endpoint.fifo.name, nothing)
+            if program !== nothing
+                next = coming[step.endpoint.fifo.name]
+                elements, _ = popfirst!(next)
+                repeat = kept_host_repeat(program.link, elements, repeat)
+                push!(body, text_op(ctx, join(kept_transfer!(program, elements, step.repeat, next), '\n')))
+            end
             for (i, part) in enumerate(step.parts)
                 offset, len, dims = transfer_bd(p, step, part)
                 push!(blocks[i], dma_bd_op(ctx, IR.argument(body, part.first), dims, len; offset))
@@ -728,7 +765,7 @@ function emit_runtime_sequence!(ctx::IR.Context, p::Program)
             # A task only needs a completion token when the sequence may wait on it.
             task = dma_configure_task_for_op(
                 ctx, step.endpoint.fifo.name, bds;
-                issue_token = step.wait, repeat = step.repeat,
+                issue_token = step.wait, repeat,
             )
             push!(body, task)
             push!(body, dma_start_task_op(ctx, IR.result(task, 1)))
@@ -751,6 +788,14 @@ function emit_runtime_sequence!(ctx::IR.Context, p::Program)
         )
     end
 
+    for (name, program) in programs
+        most = max(program.received, program.sent)
+        most <= MEMORY_CHANNEL_DESCRIPTORS || error(
+            "IRON: the transfers of the memory tile of \"$name\" in one direction take $most buffer descriptors, \
+            and a channel has $MEMORY_CHANNEL_DESCRIPTORS"
+        )
+    end
+
     # Await the outstanding tasks that asked for it, every drain among them, then
     # release the ones that did not: awaiting a task also frees it, so freeing it
     # again would be a double free.
@@ -759,6 +804,9 @@ function emit_runtime_sequence!(ctx::IR.Context, p::Program)
     end
     for t in outstanding
         t.wait || push!(body, dma_free_task_op(ctx, tasks[t]))
+    end
+    for name in sort!(collect(keys(programs))), task in sort!(collect(values(programs[name].tasks)))
+        push!(body, text_op(ctx, "aiex.dma_free_task($task)"))
     end
 
     return runtime_sequence_op(ctx, "sequence", region(body))
@@ -776,7 +824,7 @@ function generate_sequence(p::Program; ctx::IR.Context = context())
     check_sequence(p)
     op = emit_runtime_sequence!(ctx, p)
     IR.verify(op) || error("IRON: generated an invalid runtime sequence (see the diagnostics above)")
-    return string(op)
+    return expand_text(string(op))
 end
 
 """
@@ -821,7 +869,9 @@ function generate_mlir(p::Program; canonicalize::Bool = true, ctx::IR.Context = 
         h.kind === :worker ? core_tiles[h.index] :
         h.kind === :link ? link_tiles[h.index] : shim_tiles[name]
 
+    kept = Set(f.name for l in rt.links if is_kept(l) for f in (only(l.inputs), only(l.outputs)))
     for fifo in all_fifos
+        fifo.name in kept && continue
         producers, consumers = holders(p, fifo.name)
         push!(
             device_body, objectfifo_op(
@@ -837,7 +887,14 @@ function generate_mlir(p::Program; canonicalize::Bool = true, ctx::IR.Context = 
         )
     end
 
-    for l in rt.links
+    for (l, tile) in zip(rt.links, link_tiles)
+        if is_kept(l)
+            from, to = only(l.inputs).name, only(l.outputs).name
+            haskey(shim_tiles, from) || error("IRON: a memory tile keeps what the host sends, and \"$from\" has another producer")
+            workers = Int[h.index for h in last(holders(p, to)) if h.kind === :worker]
+            push!(device_body, text_op(ctx, kept_design(l, workers), IR.Value[tile, shim_tiles[from], core_tiles[workers]...]))
+            continue
+        end
         push!(
             device_body, objectfifo_link_op(
                 ctx, String[f.name for f in l.inputs], String[f.name for f in l.outputs],
@@ -857,7 +914,8 @@ function generate_mlir(p::Program; canonicalize::Bool = true, ctx::IR.Context = 
             IR.result(op, 1)
         end
         views = Dict{IR.Value, Tuple{IR.Value, Any}}()
-        body = Base.ScopedValues.with(EXTERNAL_FUNCTIONS => externals, STRUCTURED_KERNELS => structured, VIEW_BASES => views) do
+        endpoints = Dict{String, String}(ep.fifo.name => kept_endpoint(ep.fifo, i) for ep in w.endpoints if ep.fifo.name in kept)
+        body = Base.ScopedValues.with(EXTERNAL_FUNCTIONS => externals, STRUCTURED_KERNELS => structured, VIEW_BASES => views, KEPT_ENDPOINTS => endpoints) do
             emit_core_body!(ctx, w, collect(IR.Value, scratch))
         end
         push!(device_body, core_op(ctx, tile, body; stack_size = w.stack_size))
@@ -891,5 +949,5 @@ function generate_mlir(p::Program; canonicalize::Bool = true, ctx::IR.Context = 
     )
     canonicalize && canonicalize!(mod, ctx)
 
-    return replace(string(IR.Operation(mod)), "\"$EXTERNAL_CALL\"" => "\"func.call\"")
+    return expand_text(replace(string(IR.Operation(mod)), "\"$EXTERNAL_CALL\"" => "\"func.call\""))
 end

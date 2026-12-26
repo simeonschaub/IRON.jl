@@ -29,7 +29,7 @@ this context lacks the dialect; `aie-opt` accepts either.
 Modules = [IRON]
 Public = false
 Filter = Main.internal
-Pages = Main.sources("compiler/mlir/aie.jl", "compiler/mlir/dataflow.jl")
+Pages = Main.sources("compiler/mlir/aie.jl", "compiler/mlir/dataflow.jl", "compiler/mlir/kept.jl")
 ```
 
 ## Access patterns

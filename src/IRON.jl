@@ -117,6 +117,7 @@ include("compiler/mlir/utils.jl")
 include("compiler/mlir/aie.jl")
 include("compiler/mlir/access.jl")
 include("compiler/mlir/dataflow.jl")
+include("compiler/mlir/kept.jl")
 include("compiler/interpreter.jl")
 # After the interpreter, whose method table it adds to.
 include("device/transcendental.jl")
