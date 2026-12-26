@@ -442,7 +442,7 @@ function fused_block(block, mod::Module, source)
     value = gensym(:value)
     parameters = Expr(:tuple, names..., exported...)
     result(body) = isempty(exported) ? body : Expr(:block, :($value = $body), Expr(:tuple, value, exported...))
-    raw = Expr(:->, parameters, Expr(:block, source, result(block)))
+    raw = written_function(parameters, Expr(:block, source, result(block)))
     queued = Expr(:->, parameters, result(fused_body(block)))
     inputs = [
         Expr(:if, Expr(:macrocall, Symbol("@isdefined"), LineNumberNode(0), v), v, Unassigned())
@@ -477,6 +477,25 @@ function argument_names(head)
     return allunique(names) ? names : nothing
 end
 
+# The function that an expression under `@fuse` is as it is written, for the
+# pass over typed code. An anonymous function in the body of a function with
+# keyword arguments is named by a number only, so there it gets the name that
+# one in `name` would have.
+function written_function(parameters, body, name = nothing)
+    name === nothing && return Expr(:->, parameters, body)
+    return Expr(:function, Expr(:call, Symbol("#", name, "##0"), parameters.args...), body)
+end
+
+# The name of the function that the signature `head` defines, if it takes
+# keyword arguments and has a plain name.
+function keyword_function(head)
+    while Meta.isexpr(head, :where) || (Meta.isexpr(head, :(::), 2) && Meta.isexpr(head.args[1], (:call, :where)))
+        head = head.args[1]
+    end
+    (Meta.isexpr(head, :call) && length(head.args) >= 2 && Meta.isexpr(head.args[2], :parameters)) || return nothing
+    return head.args[1] isa Symbol ? head.args[1] : nothing
+end
+
 # The body of a definition under `@fuse`: as the macro rewrites it, for the
 # queue, and as it is written, as a function of the arguments of the
 # definition, for the pass over typed code (see `fused`).
@@ -487,7 +506,8 @@ function fused_definition(head, body, source)
     names === nothing && return Expr(:block, source, :($fused(() -> $body, () -> $(fused_body(body)))))
     queued = Expr(:->, Expr(:tuple, names...), fused_body(body))
     # With the line of the definition: the calls in it are found by it.
-    return Expr(:block, source, :($fused($(Expr(:->, Expr(:tuple, names...), body)), $queued, $(names...))))
+    raw = written_function(Expr(:tuple, names...), body, keyword_function(head))
+    return Expr(:block, source, :($fused($raw, $queued, $(names...))))
 end
 
 # The variables that the expression `ex` reads and that are not its own, in
@@ -577,7 +597,7 @@ function fused_expression(ex, mod::Module, source)
     Meta.isexpr(ex, :block) && return fused_block(ex, mod, source)
     check_expression(ex, Symbol[])
     names = free_variables(ex, mod)
-    raw = Expr(:->, Expr(:tuple, names...), Expr(:block, source, ex))
+    raw = written_function(Expr(:tuple, names...), Expr(:block, source, ex))
     queued = Expr(:->, Expr(:tuple, names...), fused_body(ex))
     return :($fused($raw, $queued, $(names...)))
 end
@@ -651,6 +671,7 @@ only for those.
 - An assignment anywhere else in the expression, such as in a branch of an `if`,
   and a `return` are errors when the macro is expanded. This holds for what a
   macro call in the expression expands to as well, as in `@inbounds x = expr`.
+
 **With `IRON.FUSE_PASS` and `IRON.ON_TILES` both on**, which they are not by
 default, a function under `@fuse` is one list of stages that the types of its
 arguments give, launched when it returns: it holds stages, sizes and
