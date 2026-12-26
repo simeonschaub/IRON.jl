@@ -361,7 +361,8 @@ The largest of 8 numbers sets their exponent, and each keeps 7 bits and a sign:
   the error over the norm of the result.
 - An outlier takes the precision of the 7 numbers next to it. Those smaller than
   1/256 of it become zero.
-- An infinity, a NaN or the largest `BFloat16` makes all 8 NaN.
+- An infinity, a NaN or the largest `BFloat16` makes all 8 NaN. The most negative
+  `BFloat16` becomes `-Inf` alone.
 
 A conversion that only the next product uses costs little memory. One that several
 products use, or that is written before a loop, is made once and kept.

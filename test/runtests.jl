@@ -1125,6 +1125,9 @@ end
             x = group(1, v)
             @test all(isnan, x[:, 1]) && all(iszero, x[:, 2:16])
         end
+        # The mantissas reach -128, so the most negative number keeps its exponent.
+        x = group(2.0f0^125, -floatmax(BFloat16))
+        @test bytes(x) == [-2, 16, -128, 0, 0, 0, 0, 0, 0] && x[1:3, 1] == [2.0f0^125, -Inf32, 0]
 
         # Every number is within half a unit of its group, and is where it was.
         values = randn(Xoshiro(1), Float32, 32, 48)
@@ -1134,7 +1137,8 @@ end
             peak = repeat(maximum(abs, reshape(D == 1 ? x : permutedims(x), 8, :); dims = 1); inner = (8, 1))
             off = reshape(abs.(D == 1 ? x .- v : permutedims(x .- v)), 8, :)
             @test all(off .<= 2.0f0 .^ exponent.(peak) ./ 128)
-            # Rounded numbers stay as they are.
+            # Rounded numbers stay as they are, but for a group with the mantissa -128:
+            # that is a power of two, which takes the next exponent.
             @test BFP16Array(x; dims = D) == x && BFP16Array(parent(x)) == x
             @test typeof(x) === typeof(BFP16Array{2, D}(v))
         end

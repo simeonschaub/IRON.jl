@@ -79,7 +79,8 @@ neural networks do. `muladd` of tiles of `BFloat16` is exact in its products.
     of it become zero.
   - Halves are rounded to even, and subnormal numbers become zero.
   - If one of the 8 is infinite or NaN, or the largest `BFloat16`, all 8 count as
-    NaN, and so does every sum that one of them is a part of.
+    NaN, and so does every sum that one of them is a part of. The most negative
+    `BFloat16` becomes `-2^128`, which reads as `-Inf`, and the other 7 stay finite.
 
 `BFloat16.(t)` converts the result back. This is exact for all numbers from
 `2^-126` up in magnitude, below which a core has none: they become zero.

@@ -23,7 +23,9 @@ rounded to `BFloat16` in between. The exponent of a group is that of its largest
 magnitude, one more if that rounds up past 127; the others are multiples of 1/64 of
 that power of two, rounded to nearest with halves to even. Subnormal numbers become
 zero. A group with an infinity or a NaN is NaN, and so is one with the largest
-`BFloat16`, which rounds up past the largest exponent.
+`BFloat16`, which rounds up past the largest exponent. The most negative `BFloat16`
+does not: it becomes `-2^128`, which reads as `-Inf`, and the others of its group
+stay finite.
 
 The size is a multiple of 8 along `Dim` and of 16 along the other dimension. In
 memory, 16 rows (columns for `Dim = 1`) lie together, as pairs of blocks of 8x8 one
