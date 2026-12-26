@@ -310,7 +310,7 @@ function link!(rt::Runtime, p::Pair; offsets = nothing, col::Union{Nothing, Inte
         )
     end
     if offsets === nothing
-        offsets = cumsum([0; [length(tiletype(f)) for f in parts[1:(end - 1)]]])
+        offsets = cumsum(Int[0; Int[length(tiletype(f)) for f in parts[1:(end - 1)]]])
     end
     offsets = collect(Int, offsets)
     length(offsets) == length(parts) || error(

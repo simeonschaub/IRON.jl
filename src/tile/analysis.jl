@@ -345,10 +345,10 @@ function index_values(r::KernelReader, o)
     args = collect(Any, RegionIR.operands(r.ir, op, :args))
     values = if f === Core.ifelse
         x, y = index_values(r, args[2]), index_values(r, args[3])
-        x isa String ? x : y isa String ? y : unique!([x; y])
+        x isa String ? x : y isa String ? y : unique!(Affine[x::Vector{Affine}; y::Vector{Affine}])
     elseif f in ADDITIONS || f in SUBTRACTIONS
         x, y = index_values(r, args[1]), index_values(r, args[2])
-        x isa String ? x : y isa String ? y : unique!([f in ADDITIONS ? u + v : u - v for u in x for v in y])
+        x isa String ? x : y isa String ? y : unique!(Affine[f in ADDITIONS ? u + v : u - v for u in x::Vector{Affine} for v in y::Vector{Affine}])
     elseif f in WIDENINGS
         index_values(r, args[end])
     else
@@ -438,7 +438,7 @@ function read_region!(r::KernelReader, region::RegionIR.Region, nest::Vector{Int
             counted = launch_known(r, lower) && launch_known(r, RegionIR.operand(ir, op, :upper)) && step isa Integer
             r.counter[RegionIR.arguments(ir, body)[1]] = number
             counted && (r.lower[number] = (affine(r, lower)::Affine, Int(step)))
-            inner = read_region!(r, body, [nest; number])
+            inner = read_region!(r, body, push!(copy(nest), number))
             isempty(inner) && continue
             counted || push!(
                 r.problems,

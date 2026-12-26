@@ -254,7 +254,7 @@ function launch_layout(
             $(latest_string(T)) by a fused conversion; got a destination of $(latest_string(O))"
         )
         O === OC ? last(choices.m) : last(choices.m) ÷ 2
-    end
+    end::Vector{Int}
     all(product -> product.out === OC || product.out === S, products) || return nothing
     # A function of columns that fit a tile is computed by the core that holds
     # the column, so the product is one tile high, which may take a launch of
