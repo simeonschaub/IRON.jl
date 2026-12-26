@@ -1287,6 +1287,31 @@ if npu_present()
             @test shared_forms() == 0
         end
 
+        @testset "a matrix that is both factors of a product, on tile kernels" begin
+            IRON.empty_plans!()
+            # The designs of `src/linalg` refuse this where the size is not whole tiles.
+            for pass in (false, true), n in (33, 64)
+                Base.ScopedValues.with(IRON.ON_TILES => true, IRON.FUSE_PASS => pass) do
+                    S = ints(n, n)
+                    s, c = NPUArray(S), NPUArray{BFloat16}(undef, n, n)
+                    product = exact(S) * exact(S)
+                    @test Array(quiet(() -> @fuse s * s)) == product
+                    quiet(() -> @fuse c .= BFloat16.(relu.(s * s)))
+                    @test Array(c) == BFloat16.(max.(product, 0))
+                    # The product of the result with itself, in the same list.
+                    twice = quiet() do
+                        @fuse begin
+                            p = BFloat16.(s * s)
+                            p * p
+                        end
+                    end
+                    @test Array(twice) == exact(BFloat16.(product)) * exact(BFloat16.(product))
+                    n == 64 && @test Array(quiet(() -> @fuse s * s .+ s * s)) == 2 .* product
+                end
+            end
+            IRON.empty_plans!()
+        end
+
         # Launches of a shared design whose stages are the same kernel on
         # arrays of the same sizes, with another function each: each runs its
         # own function, whichever of them was run first.

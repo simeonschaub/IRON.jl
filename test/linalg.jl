@@ -1541,9 +1541,13 @@ end
     define_results!([statement(nothing, h, W, x, NPUArray[]), statement(nothing, host_array(Float32, 64, 64), W, h, NPUArray[])])
     @test h.undefined === nothing
     # Under `@fuse`, the products of the expression are run when it ends.
+    # The designs of `src/linalg` refuse a matrix that is both operands where
+    # it is not whole tiles; tile kernels compute it (see `test/npu.jl`).
     c = host_array(Float32, 33, 33)
-    @test_throws "both operands" @fuse c .= square * square
-    @test_throws "no defined contents" Array(c)
+    if !IRON.ON_TILES[]
+        @test_throws "both operands" @fuse c .= square * square
+        @test_throws "no defined contents" Array(c)
+    end
     # Storing into all of an array defines it again.
     fill!(first, 1)
     @test first.undefined === nothing && Array(first) == ones(Float32, 33, 33)
