@@ -206,7 +206,15 @@ end
 
 # The cores have no `Float64`, which a number written with a point is: it is
 # taken as the `Float32` next to it, as one in a broadcast of a tile kernel is.
-body_leaf!(e::Expression, operands::MapOperands, x::Float64) = body_leaf!(e, operands, Float32(x))
+body_leaf!(e::Expression, operands::MapOperands, x::Float64) = body_leaf!(e, operands, single(x))
+
+# The `Float32` next to `x`, which has to have one: a number that is too large would
+# be infinite.
+function single(x::Float64)
+    y = Float32(x)
+    isfinite(x) && !isfinite(y) && error("IRON: the number $x is too large for a `Float32`, which the cores compute with")
+    return y
+end
 
 body_leaf!(e::Expression, operands::MapOperands, x::Base.RefValue) = body_leaf!(e, operands, x[])
 body_leaf!(e::Expression, operands::MapOperands, x) = error(
@@ -451,7 +459,7 @@ function trace!(t::Trace, x::Number)
     return nothing
 end
 
-trace!(t::Trace, x::Float64) = trace!(t, Float32(x)) # as `body_leaf!` takes it
+trace!(t::Trace, x::Float64) = trace!(t, single(x)) # as `body_leaf!` takes it
 
 function trace!(t::Trace, x::NPUArray)
     i, first = seen!(t, x)

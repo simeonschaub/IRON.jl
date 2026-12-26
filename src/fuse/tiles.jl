@@ -124,6 +124,7 @@ end
 # bits, as a `Float32` does not have all of them.
 sent_number(x::Int32) = reinterpret(Float32, x)
 sent_number(x) = Float32(x)
+sent_number(x::Float64) = single(x)
 
 # The code of `stage_column_code!` for a column of `R` rows as loops over its
 # vectors of 16: one for every reduction, which is carried from vector to

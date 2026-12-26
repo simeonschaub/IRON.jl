@@ -797,6 +797,8 @@ if npu_present()
                     @test isapprox(run(() -> @fuse Float32.(a * b .* v .+ v)), want; rtol = 1.0e-5)
                 end
                 @test run(() -> @fuse BFloat16.(a * b ./ size(b, 2))) == BFloat16.(product ./ 16)
+                # One that a `Float32` is too small for is not taken as infinite.
+                @test_throws "too large for a `Float32`" run(() -> @fuse a * b .* 1.0e300)
                 # The function of a layer, with the number in it twice.
                 for v in (-7, Int8(-5), 0xff, true)
                     @test run(() -> @fuse BFloat16.(relu.(a * b .+ v) .* v)) == BFloat16.(relu.(product .+ v) .* v)
