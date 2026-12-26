@@ -442,7 +442,7 @@ function fused_block(block, mod::Module, source)
     value = gensym(:value)
     parameters = Expr(:tuple, names..., exported...)
     result(body) = isempty(exported) ? body : Expr(:block, :($value = $body), Expr(:tuple, value, exported...))
-    raw = Expr(:->, parameters, Expr(:block, source, result(block)))
+    raw = Expr(:->, parameters, Expr(:block, source, result(unrolled_loops(block, Symbol[names..., exported...]))))
     queued = Expr(:->, parameters, result(fused_body(block)))
     inputs = [
         Expr(:if, Expr(:macrocall, Symbol("@isdefined"), LineNumberNode(0), v), v, Unassigned())
