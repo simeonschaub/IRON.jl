@@ -10,25 +10,18 @@ include(joinpath(@__DIR__, "nearest.jl"))
 include(joinpath(@__DIR__, "blur.jl"))
 include(joinpath(@__DIR__, "fft.jl"))
 
-# `what` chooses the part of `nearest!` that is repeated: the `:product`, also
-# the `:norms` of the points, or `:all` with the search for the smallest.
+# `what` chooses the part of `nearest!` that is repeated: the `:product`, or
+# `:all` with the search for the smallest.
 function nearest_rate!(distance, index, q, p, repeats::Int, what, tiles)
-    tq, tp, d = tiles
+    tq, tp, k = tiles
     j = nt.bid(1)
-    qs = nt.load(q, (j, 1), (tq, d))
-    q2 = sum(Float32.(qs) .* Float32.(qs); dims = 2)
-    minus2q = qs .* -2.0f0
+    qs = nt.load(q, (j, 1), (tq, k))
     best = fill(floatmax(Float32), tq, 1)
     where = zeros(Int32, tq, 1)
-    ps = nt.load(p, (1, 1), (d, tp))
+    ps = nt.load(p, (1, 1), (k, tp))
     dist = zeros(Float32, tq, tp)
     for i in 1:repeats
-        if what === :product
-            dist = muladd(minus2q, ps, dist)
-        else
-            p2 = sum(Float32.(ps) .* Float32.(ps); dims = 1)
-            dist = muladd(minus2q, ps, dist .+ p2)
-        end
+        dist = muladd(qs, ps, dist)
         if what === :all
             for c in 1:tp
                 column = nt.extract(dist, (1, c), (tq, 1))
@@ -37,7 +30,7 @@ function nearest_rate!(distance, index, q, p, repeats::Int, what, tiles)
             end
         end
     end
-    nt.store(distance, (j, 1), best .+ q2 .+ nt.extract(dist, (1, 1), (tq, 1)))
+    nt.store(distance, (j, 1), best .+ nt.extract(dist, (1, 1), (tq, 1)))
     nt.store(index, (j, 1), where)
     return nothing
 end
@@ -108,12 +101,12 @@ function rates(which = ("lorenz", "nearest", "blur", "fft"))
         launch(n) = @npu grid = (32,) lorenz_rk4!(arrays..., 10.0f0, 8.0f0 / 3, h, h / 2, h / 6, n, nt.Constant(tiles))
         rate("lorenz, 256 trajectories", launch, 100, 600; unit = "step of 16 trajectories", per = 16)
     end
-    "nearest" in which && let (tq, tp, d) = (32, 64, 64)
+    "nearest" in which && let (tq, tp, k) = (64, 16, 67)
         distance, index = NPUArray{Float32}(undef, 32 * tq, 1), NPUArray{Int32}(undef, 32 * tq, 1)
-        q, p = NPUArray(BFloat16.(randn(rng, Float32, 32 * tq, d))), NPUArray(BFloat16.(randn(rng, Float32, d, tp)))
-        for what in (:product, :norms, :all)
-            launch(n) = @npu grid = (32,) nearest_rate!(distance, index, q, p, n, nt.Constant(what), nt.Constant((tq, tp, d)))
-            rate("nearest $what, 32 x 64 pairs of 64", launch, 20, 220; unit = "pair of a query and a point", per = tq * tp)
+        q, p = NPUArray(BFloat16.(randn(rng, Float32, 32 * tq, k))), NPUArray(BFloat16.(randn(rng, Float32, k, tp)))
+        for what in (:product, :all)
+            launch(n) = @npu grid = (32,) nearest_rate!(distance, index, q, p, n, nt.Constant(what), nt.Constant((tq, tp, k)))
+            rate("nearest $what, 64 x 16 pairs of 64", launch, 20, 220; unit = "pair of a query and a point", per = tq * tp)
         end
     end
     "blur" in which && let r = 2, weights = binomial_weights(r)
