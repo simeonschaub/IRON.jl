@@ -1320,6 +1320,120 @@ end
     end
 end
 
+# What the review of the strict rule found.
+pass_relu0(x) = max(x, zero(x))
+@fuse pass_mixed(w, x, b) = BFloat16.(pass_relu0.(w * x .+ b))
+@fuse pass_lay!(y, w, x) = (y .= BFloat16.(pass_relu0.(w * x)); y)
+@fuse pass_any_outer!(ys::Vector{Any}, w, x) = (pass_lay!(ys[1], w, x); pass_lay!(ys[1], w, x); ys[1])
+module PassGlobals
+    SHIFT::Float32 = 1.0f0
+    const R = Ref(2.0f0)
+    const SCALE = 2.0f0
+end
+@fuse pass_global(w, x) = BFloat16.((w * x) .* PassGlobals.SHIFT)
+@fuse pass_ref(w, x) = BFloat16.((w * x) .* PassGlobals.R[])
+@fuse pass_constant(w, x) = BFloat16.((w * x) .* PassGlobals.SCALE)
+@fuse function pass_boxed(ws, x)
+    h = x
+    foreach(ws) do w
+        h = BFloat16.(pass_relu0.(w * h))
+    end
+    return h
+end
+@fuse function pass_tried(ws, x)
+    try
+        for w in ws
+            x = BFloat16.(pass_relu0.(w * x))
+        end
+    catch
+    end
+    return x
+end
+@fuse function pass_tried_before(w, x)
+    n = try
+        size(w, 1) > 3 ? 1 : error("small")
+    catch
+        0
+    end
+    return BFloat16.((w * x) .* Float32(n))
+end
+@fuse pass_folded(ws, x) = foldl((h, w) -> BFloat16.(pass_relu0.(w * h)), ws; init = x)
+function pass_for_alone!(y, ws, x)
+    @fuse for w in ws
+        y .= BFloat16.(pass_relu0.(w * x))
+    end
+    return y
+end
+@noinline pass_first(a) = Array(a)[1]
+@fuse function pass_helper(w, x)
+    y = BFloat16.(w * x)
+    size(x, 2) == 32 || error("an element: ", pass_first(w))
+    return y
+end
+@fuse function pass_stepped(ws, x)
+    for (i, w) in enumerate(ws)
+        i == 2 && continue
+        i > 3 && break
+        x = BFloat16.(pass_relu0.(w * x))
+    end
+    return x
+end
+
+pass_step(w, h) = BFloat16.(pass_relu0.(w * h))
+@fuse function pass_steps(ws, x)
+    for w in ws
+        x = pass_step(w, x)
+    end
+    return x
+end
+
+@testset "what the review of the strict rule found" begin
+    W, x, b = pass_array(BFloat16, 16, 16), pass_array(BFloat16, 16, 32), pass_array(BFloat16, 16)
+    # An array of the host among arrays of the NPU is an error with the
+    # line, which is found at once.
+    for args in ((W, x, zeros(BFloat16, 16)), (zeros(BFloat16, 16, 16), x, b), (W, zeros(BFloat16, 16, 32), b))
+        seconds = @elapsed @test_throws r"at .*fuse_pass.jl:\d+ .* an array of the host, a (Vector|Matrix)\{BFloat16\}.*with `NPUArray\(a\)`"s pass_code(pass_mixed, args...)
+        @test seconds < 60
+    end
+    @test length(pass_code(pass_mixed, W, x, b).stages) == 1
+    # A fused function whose call has no types is named.
+    @test_throws r"the call of the fused function `pass_lay!` at .*fuse_pass.jl:\d+.* has arguments of the types \(Any, " pass_code(pass_any_outer!, Any[x], W, x)
+    # A global variable that is no constant, and what a `Ref` holds.
+    @test_throws r"reads the global variable `Main\.(\w+\.)*PassGlobals.SHIFT` when the function runs.*Pass the value"s pass_code(pass_global, W, x)
+    @test_throws r"reads the global variable `Main\.(\w+\.)*PassGlobals.R` when the function runs" pass_code(pass_ref, W, x)
+    @test length(pass_code(pass_constant, W, x).stages) == 1
+    # A variable in a box is named.
+    @test_throws r"the variable `h` is assigned more than once and used by a function that is defined in the fused function" pass_code(pass_boxed, (W, W), x)
+    # A `try` around stages is refused, and one without stages is not.
+    @test_throws r"the stage at .*fuse_pass.jl:\d+ is in a `try`.*Catch errors in the function that calls"s pass_code(pass_tried, (W, W), x)
+    @test length(pass_code(pass_tried_before, W, x).stages) == 1
+    # `foldl` over a few elements is a list, as inference unrolls it.
+    @test length(pass_code(pass_folded, (W, W, W), x).stages) == 3
+    # A loop under `@fuse` without a block around it.
+    y = pass_array(BFloat16, 16, 32)
+    result, lists = pass_lists(() -> pass_for_alone!(y, (W, W), x))
+    @test result === y && length(only(lists)) == 2
+    # The copies of a loop are made anew when a method that they call is.
+    @test length(pass_code(pass_steps, (W, W, W), x).stages) == 3
+    @eval pass_step(w, h) = BFloat16.(pass_relu0.(w * BFloat16.(w * h)))
+    @test length(Base.invokelatest(pass_code, pass_steps, (W, W, W), x).stages) == 6
+    @eval @fuse function pass_steps(ws, x)
+        for w in Base.tail(ws)
+            x = pass_step(w, x)
+        end
+        return x
+    end
+    @test length(Base.invokelatest(pass_code, pass_steps, (W, W, W), x).stages) == 4
+    # `continue` and `break` that the place in the tuple decides.
+    @test length(pass_code(pass_stepped, (W, W, W, W, W), x).stages) == 2
+    # Code that the pass does not see, on the way to an error, reads an
+    # array: that is an error which says so, and nothing was launched.
+    @test length(pass_code(pass_helper, W, x).stages) == 1
+    @test_throws "the host reads or writes an array of the NPU, or waits for the NPU, while a fused function runs" pass_lists(() -> pass_helper(W, pass_array(BFloat16, 16, 8)))
+    _, lists = pass_lists(() -> pass_helper(W, x))
+    @test length(only(lists)) == 1
+end
+
 # `body`, a function of `names`, as it is written and with its loops peeled:
 # what both return or throw for `args`, and whether the peeled code is longer.
 function pass_peeled(body, names, args...)
