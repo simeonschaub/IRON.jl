@@ -1388,9 +1388,14 @@ end
         @test all(T -> eltype(T) === Float32, core.buffers) && conversions(core) == 0
         @test sort!([a.shape for a in loaded.accesses if a.kind === :load]) == [[96 ÷ 8 * 144, 1], [96 ÷ 8 * 144, 2]]
         # A tile of 48 numbers along the exponents, and one of 24 columns.
-        for tiles in ((32, 16, 48), (32, 24, 96))
-            @test occursin("a multiple of 32 numbers along `Dim`", kernel_error(() -> IRON.analyzed(call(blocks(2, 32, 96), blocks(1, 96, 32), tiles))))
-        end
+        problem(a, b, tiles) = kernel_error(() -> IRON.analyzed(call(a, b, tiles)))
+        @test occursin("a multiple of 32 columns and a multiple of 16 rows", problem(blocks(2, 32, 96), blocks(1, 96, 32), (32, 16, 48)))
+        @test occursin("a multiple of 32 rows and a multiple of 16 columns", problem(blocks(2, 32, 96), blocks(1, 96, 32), (32, 24, 96)))
+        # Arrays whose exponents are along the wrong dimension.
+        wrong = problem(blocks(1, 64, 32), blocks(1, 32, 32), (16, 16, 32))
+        @test occursin("shared along dimension 1", wrong) && occursin("The first factor of a product is from an array with `Dim = 2`", wrong)
+        @test occursin("the first factor of a product", problem(blocks(1, 64, 32), blocks(1, 32, 32), (32, 16, 32)))
+        @test occursin("shared along dimension 2", problem(blocks(2, 32, 32), blocks(2, 32, 32), (32, 16, 32)))
 
         function message(f, tiles = (16, 16, 32))
             return kernel_error(() -> IRON.tile_kernel(TileKernels.with_tiles!, Tuple{F2, B2, B2, typeof(f), typeof(nt.Constant(tiles))}))

@@ -208,8 +208,11 @@ Base.eltype(::Type{<:BFP16TileArray}) = BFloat16
 # A run of a loaded tile starts where the one before it ends, and each starts at a
 # multiple of 64 bytes (see `run_bytes`).
 const LOADED_ALONG = 32
-const BLOCK_LOAD_PROBLEM = "a tile of a `BFP16Array{2, Dim}` has a multiple of $LOADED_ALONG numbers along `Dim` and a multiple of 16 along \
-    the other dimension, and the tiles of `nt.eachtile` are a multiple of 8 and of 16 numbers apart"
+block_load_problem(Dim, along, across) = "the exponents of this `BFP16Array` are shared along dimension $Dim, its `Dim`, so a tile of it \
+    has a multiple of $LOADED_ALONG $along and a multiple of 16 $across, and the tiles of `nt.eachtile` are a multiple of 8 $along and of \
+    16 $across apart. The first factor of a product is from an array with `Dim = 2`, and the second from one with `Dim = 1`"
+const COLUMN_LOAD_PROBLEM = block_load_problem(1, "rows", "columns")
+const ROW_LOAD_PROBLEM = block_load_problem(2, "columns", "rows")
 const BLOCK_EDGE_PROBLEM = "the tiles of a `BFP16Array` are padded with zeros past its end: they take no `padding_mode`, no \
     `hold` and no `edge` but `:pad`"
 
@@ -224,7 +227,7 @@ const BLOCK_EDGE_PROBLEM = "the tiles of a `BFP16Array` are padded with zeros pa
     dims, steps, ends = map(Int, shape), map(Int, step), edges(edge, Val(2))
     (hold == 0 && padding_mode === PaddingMode.Zero && ends === (:pad, :pad)) || kernel_problem(BLOCK_EDGE_PROBLEM)
     (all(>(0), dims) && all(>(0), steps) && dims[Dim] % LOADED_ALONG == 0 && dims[3 - Dim] % 16 == 0 && steps[Dim] % 8 == 0 && steps[3 - Dim] % 16 == 0) ||
-        kernel_problem(BLOCK_LOAD_PROBLEM)
+        kernel_problem(Dim == 1 ? COLUMN_LOAD_PROBLEM : ROW_LOAD_PROBLEM)
     view = TiledView{TileArray{BFP16{Dim}, 2}, block_size(Val(Dim), dims), block_size(Val(Dim), steps), PaddingMode.Zero, ends, 0}(a.blocks)
     return BFP16Tiles{Dim, dims, typeof(view)}(view)
 end
