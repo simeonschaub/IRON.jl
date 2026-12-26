@@ -204,21 +204,19 @@ tiles hold `held` tiles of a row (see [`launch_held`](@ref)). A design
 that does not fit a core is an error that names what does not fit.
 """
 function compiled_tile_design(kernels::Vector{TileKernel}; held::Int = 1)
-    names = join(("`$(k.f)`" for k in kernels), ", ")
     return try
-        built_tile_design(kernels; held)
+        built_tile_design(kernels; held, small = true)
     catch e
-        e isa ProgramOverflow && throw(
-            KernelError("the code of the tile kernels $names does not fit the program memory of a core: $(sprint(showerror, e))")
-        )
-        e isa StackShortfall && throw(
-            KernelError(
-                "the code of the tile kernels $names needs $(e.needed) bytes of stack, and the tiles of a core \
-                leave it $(e.given). Use smaller tiles"
-            )
-        )
-        rethrow()
+        e isa Union{ProgramOverflow, StackShortfall} || rethrow()
+        throw(unfit_error(kernels, e))
     end
+end
+
+# The error that says what of `kernels` does not fit a core, where a build of them threw `e`.
+function unfit_error(kernels::Vector{TileKernel}, e)
+    code = string("the code of the tile kernels ", join(("`$(k.f)`" for k in kernels), ", "))
+    e isa ProgramOverflow && return KernelError("$code does not fit the program memory of a core: $(sprint(showerror, e))")
+    return KernelError("$code needs $(e.needed) bytes of stack, and the tiles of a core leave it $(e.given). Use smaller tiles")
 end
 
 # What a build of a tile design throws whose cores need `needed` bytes of
@@ -230,20 +228,13 @@ end
 
 # The design of `compiled_tile_design`, with the `ProgramOverflow` or the
 # `StackShortfall` of a build that does not fit a core as it is thrown, over
-# rows if `rows` (see `over_rows`), on `tile_columns()` columns.
-function built_tile_design(kernels::Vector{TileKernel}; rows::Bool = over_rows(kernels), held::Int = 1)
-    key = (map(kernel_identity, kernels)..., rows, held, tile_columns())
+# rows if `rows` (see `over_rows`), on `tile_columns()` columns. With `small`, code
+# that does not fit is made smaller, and slower, before that is thrown.
+function built_tile_design(kernels::Vector{TileKernel}; rows::Bool = over_rows(kernels), held::Int = 1, small::Bool = false)
+    key = (map(kernel_identity, kernels)..., rows, held, tile_columns(), small)
     # A build takes `aiecc` a while: only the tasks that ask for this design wait for it.
     return once!(TILE_DESIGNS, key) do
-        design = TileDesign(core_plans(kernels); rows, held)
-        compiled = try
-            compiled_design(design)
-        catch e
-            # Products that are less code, and slower, where that is a choice.
-            (e isa ProgramOverflow && any(compacts, kernels)) || rethrow()
-            design = TileDesign(core_plans(kernels; compact = true); rows, held)
-            compiled_design(design)
-        end
+        design, compiled = fitting_design(kernels, small; rows, held)
         CompiledTileDesign(
             design, compiled, shim_columns(compiled.checkpoint.design),
             Dict{UInt, Int}(kernel_identity(k) => i for (i, k) in enumerate(kernels)),
@@ -252,11 +243,34 @@ function built_tile_design(kernels::Vector{TileKernel}; rows::Bool = over_rows(k
     end
 end
 
+# The design of `kernels` and its build. Where the code does not fit a core: with
+# products that are less code, and slower, if that is a choice, and with `small` then
+# with all of it as small as the compiler makes it.
+function fitting_design(kernels::Vector{TileKernel}, small::Bool; rows::Bool, held::Int)
+    compact = any(compacts, kernels)
+    tries = [(false, String[])]
+    compact && push!(tries, (true, String[]))
+    small && push!(tries, (compact, SMALL_CODE_FLAGS))
+    for (n, (compact, flags)) in enumerate(tries)
+        design = TileDesign(core_plans(kernels; compact); rows, held)
+        try
+            return design, compiled_design(design; flags)
+        catch e
+            (e isa ProgramOverflow && n < length(tries)) || rethrow()
+        end
+    end
+    return error("unreachable")
+end
+
+# What has the compiler of the cores' code prefer less of it: 14% less for a shared
+# design of five kernels.
+const SMALL_CODE_FLAGS = ["--Xopt=-force-attribute=minsize", "--Xopt=-force-attribute=optsize"]
+
 # `design` compiled, with the `StackShortfall` of a build that does not fit a core.
-function compiled_design(design::TileDesign)
+function compiled_design(design::TileDesign; flags = String[])
     return in_workdir() do workdir
         try
-            compile(canonical_program(design); workdir, checkpoint = true)
+            compile(canonical_program(design); workdir, checkpoint = true, flags)
         catch
             short = stack_shortfall(joinpath(workdir, "aiecc.log"))
             short === nothing && rethrow()
