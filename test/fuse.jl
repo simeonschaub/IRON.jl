@@ -489,6 +489,9 @@ end
     stage = Base.ScopedValues.with(IRON.DENSE_FORM => IRON.DenseForm(32, 8, 256, :groups, 256)) do
         only(only(launches([product])).tiles.stages)
     end
+    # The cores have no elements of 64 bits: a result of them is an error that says so.
+    wide, _, given = IRON.fuse(Broadcast.instantiate(lazy(*, IRON.MatMul(W, h), 0.1)))
+    @test_throws "at most 32 bits" launches([IRON.Statement(wide, host(Float64, M, N), IRON.MatMul(W, h), given)])
     # The launches of a run are kept for the columns and rows of the array that
     # the scope gives them and for a form that it sets: each of these changes them.
     on_tile_kernels() do

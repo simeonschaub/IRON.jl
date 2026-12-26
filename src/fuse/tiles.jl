@@ -1921,6 +1921,9 @@ function code_overflows(kernels::TileKernel...)
     return @lock TILE_KERNELS_LOCK any(known -> issubset(known, ids), PROGRAM_OVERFLOWS)
 end
 
+# Whether elements of `T` are more bits than the cores compute with.
+wide_result(@nospecialize(T)) = T isa DataType && isbitstype(T) && sizeof(T) > 4
+
 """
     fused_stages(ir, stage, limit = typemax(Int), common = nothing; alone = true) -> Union{Nothing, Vector{FusedStage}}
 
@@ -1936,6 +1939,11 @@ has room for (see [`fused_launch`](@ref)). `common` and `alone` are those of
 function fused_stages(ir::RegionIR.IR, stage::RegionIR.Op, limit::Int = typemax(Int), common = nothing; alone::Bool = true)
     on_tiles() || return nothing
     info = stage_info(ir, stage)
+    wide_result(info.out) && error(
+        "IRON: a stage stores elements of `$(latest_string(info.out))`, and the cores compute with at most 32 bits. \
+        A number written as `0.1` is a `Float64` and makes the result one: write `0.1f0`, or convert in \
+        the expression, as in `Float32.(...)`"
+    )
     info.producer === :conv && return fused_convolution(ir, stage, info, limit)
     info.producer === :matmul || return nothing
     TA, TB = info.operands
