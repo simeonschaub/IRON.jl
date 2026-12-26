@@ -306,6 +306,15 @@ launches whose stages take up more than half the columns, or of which those
 that do save enough bytes (`rows_pay`).
 `IRON.TILE_ROWS` switches this off, for measuring.
 
+A design takes up all columns of the array, or the first few of them
+(`IRON.TILE_COLUMNS`, which its planning reads and it then keeps). The NPU loads
+a design again whenever the launch before ran on another one, which takes it about
+80 µs for every core of the design, whatever their code. A launch of `@fuse` whose
+neighbors in the run have other designs is therefore planned on 4 columns as well,
+and runs there if that is estimated to take less with the loading
+(`narrow_launch`): in LeNet the convolutions run on 32 cores and the dense layers
+on 16.
+
 A stage whose function takes whole columns, such as `softmax`, has no bands to
 give the columns of the array. On such a design every core of a row is sent
 the columns of `x` of all eight, and computes an eighth of them

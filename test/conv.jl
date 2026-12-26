@@ -139,6 +139,26 @@ end
         planned = Base.ScopedValues.with(() -> IRON.launches_of(network(arrays...)), IRON.ON_TILES => true)
         @test sum(launch -> length(launch.tiles.stages), planned) == 3
     end
+    # In LeNet the convolutions and the dense layers have a design each, which every
+    # run loads: that of the dense layers is on half of the array, which is loaded in
+    # less time. Alone, it is on all of it.
+    N = 1024
+    images, weights = host_array(BFloat16, 4, 4, 16, N), host_array(BFloat16, 120, 256)
+    convolutions = two(
+        images, host_array(BFloat16, 12, 12, 6, N), host_array(BFloat16, 28, 28, 1, N), host_array(BFloat16, 5, 5, 1, 6),
+        host_array(BFloat16, 1, 1, 6), host_array(BFloat16, 5, 5, 6, 16), host_array(BFloat16, 1, 1, 16),
+    )
+    hidden, result = host_array(BFloat16, 120, N), host_array(Float32, 10, N)
+    b1, weights2, b2 = host_array(BFloat16, 120), host_array(BFloat16, 10, 120), host_array(BFloat16, 10)
+    dense = queued() do
+        @fuse begin
+            hidden .= BFloat16.(relu.(weights * reshape(images, 256, :) .+ b1))
+            result .= weights2 * hidden .+ b2
+        end
+    end
+    columns(run) = Base.ScopedValues.with(() -> [launch.tiles.cols for launch in IRON.launches_of(run)], IRON.ON_TILES => true)
+    @test columns([convolutions; dense]) == [IRON.CORE_COLUMNS, IRON.NARROW_COLUMNS]
+    @test columns(dense) == [IRON.CORE_COLUMNS]
 end
 
 @testset "functions fused into a convolution" begin

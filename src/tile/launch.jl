@@ -230,9 +230,9 @@ end
 
 # The design of `compiled_tile_design`, with the `ProgramOverflow` or the
 # `StackShortfall` of a build that does not fit a core as it is thrown, over
-# rows if `rows` (see `over_rows`).
+# rows if `rows` (see `over_rows`), on `tile_columns()` columns.
 function built_tile_design(kernels::Vector{TileKernel}; rows::Bool = over_rows(kernels), held::Int = 1)
-    key = (map(kernel_identity, kernels)..., rows, held)
+    key = (map(kernel_identity, kernels)..., rows, held, tile_columns())
     # A build takes `aiecc` a while: only the tasks that ask for this design wait for it.
     return once!(TILE_DESIGNS, key) do
         design = TileDesign(core_plans(kernels); rows, held)

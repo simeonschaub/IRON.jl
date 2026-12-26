@@ -1498,7 +1498,7 @@ if npu_present()
                 @test Array(y) == sums
                 @test Array(z) == shift_round_saturate.(Int8, max.(sums .+ c, Int32(0)), 7)
                 @test all(l -> l.tiles !== nothing, Iterators.flatten(values(IRON.SCHEDULES)))
-                @test all(key -> last(key) == (whole ? 4 : 1), keys(IRON.TILE_DESIGNS))
+                @test all(key -> key[end - 1] == (whole ? 4 : 1), keys(IRON.TILE_DESIGNS))
                 IRON.empty_plans!()
             end
             two_layers!(z, h, A, x, b, C, c) = @fuse begin
@@ -1515,7 +1515,7 @@ if npu_present()
                 want = shift_round_saturate.(Int8, max.(Int32.(A) * Int32.(x) .+ b, Int32(0)), 7)
                 @test Array(h) == want && Array(z) == shift_round_saturate.(Int8, Int32.(C) * Int32.(want) .+ c, 5)
                 @test length(only(Iterators.flatten(values(IRON.SCHEDULES))).tiles.stages) == 2
-                @test last(only(keys(IRON.TILE_DESIGNS))) == (whole ? 4 : 1)
+                @test only(keys(IRON.TILE_DESIGNS))[end - 1] == (whole ? 4 : 1)
                 IRON.empty_plans!()
             end
             # `BFloat16` products in groups of columns are also right for
@@ -1687,6 +1687,19 @@ if npu_present()
                 old, new, launches = both(mlp, noise(784, N), noise(512, 784), noise(512), noise(512, 512), noise(512), noise(10, 512), noise(10))
                 @test old == new
                 @test launches == [templates]
+            end
+            # Designs on some of the columns of the array, over its columns and
+            # over its rows, for tiles of columns that all cores of a row are sent,
+            # and batches that are not whole rounds.
+            for cols in (4, 6), (sizes, N, template) in (
+                        ((128, 512, 128, 10), 256, IRON.fused_columns!), ((784, 512, 512, 10), 1000, IRON.fused_columns_parts!),
+                        ((256, 256, 256, 1000), 300, IRON.fused_spread_pass!),
+                    )
+                K, M1, M2, M3 = sizes
+                arrays = (noise(K, N), noise(M1, K), noise(M1), noise(M2, M1), noise(M2), noise(M3, M2), noise(M3))
+                old, new, launches = Base.ScopedValues.with(() -> both(mlp, arrays...), IRON.TILE_COLUMNS => cols)
+                @test old == new
+                @test template in reduce(vcat, launches)
             end
             # Convolutions with their functions and pooling, whose weights the
             # host packs before the launch.

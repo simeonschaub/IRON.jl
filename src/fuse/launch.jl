@@ -682,9 +682,31 @@ function lowered_run(statements::Vector{Statement})
     launches = partition!((ir, members) -> shares_launch(ir, members, buffers, found), ir)
     members = [stages(ir, RegionIR.region(ir, launch, :body)) for launch in launches]
     localized = [localize([stage_info(ir, s) for s in group], buffers) for group in members]
-    tiles = Any[lower_launch!(ir, group, parts...; found) for (group, parts) in zip(members, localized)]
+    # The launch that `shares_launch` found for more than one stage.
+    calls = Any[
+        length(group) > 1 && haskey(found, group) ? found[group] : fused_launch(ir, group, first(parts))
+            for (group, parts) in zip(members, localized)
+    ]
+    narrow = narrow_launches(ir, members, map(first, localized), calls)
+    tiles = Any[
+        Base.ScopedValues.@with TILE_COLUMNS => (few === nothing ? tile_columns() : NARROW_COLUMNS) lower_launch!(ir, group, something(few, Some(wide)), parts...)
+            for (group, parts, wide, few) in zip(members, localized, calls, narrow)
+    ]
     RegionIR.verify(ir)
     return (; ir, launches, localized, tiles)
+end
+
+# For each launch of a run, of the stages `members` whose calls of tile kernels are
+# `calls`, those of a launch on fewer columns of the array, or `nothing` where it stays
+# (see `narrow_launch`): of the launches whose design is loaded in every run, as
+# those before and after them, the first after the last one, are on others.
+function narrow_launches(ir::RegionIR.IR, members, infos, calls)
+    designs = [c === nothing ? nothing : sort!(unique(call.kernel.id for stage in c for call in stage)) for c in calls]
+    n = length(calls)
+    return Any[
+        calls[i] === nothing || designs[i] in (designs[mod1(i - 1, n)], designs[mod1(i + 1, n)]) ? nothing :
+            narrow_launch(ir, members[i], infos[i], calls[i]) for i in 1:n
+    ]
 end
 
 # What identifies a run: the kind of every statement, which it was given when
@@ -744,12 +766,10 @@ function launches_of(statements::Vector{Statement})
     end
 end
 
-# Make calls of tile kernels of the stages `group` of a launch of `ir` if tile
-# kernels run it, and return them as the stages of the launch, whose arrays
-# are `arrays` of the run; `nothing` if the launch is not one of tile kernels.
-function lower_launch!(ir::RegionIR.IR, group::Vector{RegionIR.Op}, infos::Vector{StageInfo}, arrays::Vector{Int}, numbers::Vector{Int}; found)
-    # The launch that `shares_launch` found for more than one stage.
-    fused = length(group) > 1 && haskey(found, group) ? found[group] : fused_launch(ir, group, infos)
+# Make the calls `fused` of tile kernels of the stages `group` of a launch of `ir`, and
+# return them as the stages of the launch, whose arrays are `arrays` of the run;
+# `nothing` if the launch is not one of tile kernels, and `fused` is `nothing`.
+function lower_launch!(ir::RegionIR.IR, group::Vector{RegionIR.Op}, fused, infos::Vector{StageInfo}, arrays::Vector{Int}, numbers::Vector{Int})
     fused === nothing && return nothing
     lowered = RegionIR.Op[op for (s, calls) in zip(group, fused) for op in lower_stage!(ir, s, calls)]
     return read_launch(ir, lowered, arrays, numbers)

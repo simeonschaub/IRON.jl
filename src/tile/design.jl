@@ -46,6 +46,7 @@ struct TileDesign
     stack::Int
     results::Int
     held::Int
+    cols::Int                   # the columns of the array that it takes up, from the first on
 end
 
 aligned_bytes(bytes::Integer) = cld(bytes, 64) * 64
@@ -100,7 +101,7 @@ function TileDesign(plans::Vector{CorePlan}; rows::Bool = false, held::Int = 1)
     )
     stack = TILE_STACK + (CORE_MEMORY - used.total - TILE_STACK - TILE_CORE_DATA) ÷ 64 * 64
     held == 1 || rows || error("IRON: only a design over rows has several tiles in an object of the host's")
-    return TileDesign(plans, streams, shared, rows, words, pool, stack, results, held)
+    return TileDesign(plans, streams, shared, rows, words, pool, stack, results, held, tile_columns())
 end
 
 # The memory of a memory tile, in bytes.
@@ -190,9 +191,9 @@ function launch_held(kernels::Vector{TileKernel}, plans)
 end
 
 # The column whose shim and memory tile carry the stream of row `r` of a
-# design over rows: one of the last four, which `launch_shares` gives the
+# design over rows on `cols` columns: one of the last four, which `launch_shares` gives the
 # fewest rounds, and so the fewest transfers.
-row_column(r::Int) = CORE_COLUMNS - CORE_ROWS + r
+row_column(r::Int, cols::Int = tile_columns()) = cols - CORE_ROWS + r
 
 """
     row_kernel(kernel) -> Bool
@@ -218,6 +219,11 @@ end
 # (see `row_kernel`); `false` is for measuring one against the other.
 const TILE_ROWS = Base.ScopedValues.ScopedValue(true)
 
+# The columns of the array that the launches being planned take up. A design keeps
+# those that it was made for (see `TileDesign`).
+const TILE_COLUMNS = Base.ScopedValues.ScopedValue(CORE_COLUMNS)
+tile_columns() = TILE_COLUMNS[]
+
 # Whether the design of `kernels` is one over rows: all of them can run on one,
 # and some load tiles that the cores of a column share.
 over_rows(kernels) = TILE_ROWS[] && all(row_kernel, kernels) &&
@@ -235,10 +241,11 @@ over_rows(kernels) = TILE_ROWS[] && all(row_kernel, kernels) &&
 # share, which is `shared` times as much as the tiles of one core.
 function rows_pay(grids, bytes, shared::Real)
     all(grid -> length(grid) == 2, grids) || return false
-    wide(grid) = 2 * grid[2] > CORE_COLUMNS
+    cols = tile_columns()
+    wide(grid) = 2 * grid[2] > cols
     all(wide, grids) && return true
     saved = 1 - min(max(1, shared), CORE_ROWS) / CORE_ROWS
-    return saved * sum((cld(grid[2], CORE_COLUMNS) * n for (grid, n) in zip(grids, bytes) if wide(grid)); init = 0) > ROWS_BYTES
+    return saved * sum((cld(grid[2], cols) * n for (grid, n) in zip(grids, bytes) if wide(grid)); init = 0) > ROWS_BYTES
 end
 
 # The bytes that a stream moves in the time that a design over rows costs a
@@ -266,7 +273,7 @@ const TILE_HEADER_BUFFER = HOST_BUFFERS
 function tile_fifos(design::TileDesign)
     s = design.streams
     wide(slot) = Tile{s.eltypes[slot], Tuple{CORE_ROWS * s.chunks[slot]}}
-    cols, rows = 1:CORE_COLUMNS, 1:CORE_ROWS
+    cols, rows = 1:design.cols, 1:CORE_ROWS
     # Tiles in strips are columns for the host: the DMA that a core's stream
     # starts at, of a memory tile or for results of the core, reorders them.
     order(slot) = in_strips(s, slot) ? strip_view(s.strips[slot], slot) : nothing
@@ -301,7 +308,7 @@ function tile_runtime(design::TileDesign)
     keys = Tuple(p.key for p in design.plans)
     # A core of a design over rows reads the rounds of its column from the shared stream.
     design.rows && (keys = (design.held, keys...))
-    for c in 1:CORE_COLUMNS, r in 1:CORE_ROWS
+    for c in 1:design.cols, r in 1:CORE_ROWS
         own = design.rows ? f.own[r] : f.own[r, c]
         endpoints = design.shared ? [consumer(own), consumer(f.shared[c]), producer(f.out[r, c])] :
             [consumer(own), producer(f.out[r, c])]
@@ -313,9 +320,9 @@ function tile_runtime(design::TileDesign)
         start!(rt, worker)
     end
     for r in 1:CORE_ROWS
-        design.rows && link!(rt, f.own_in[r] => f.own[r]; col = row_column(r) - 1)
+        design.rows && link!(rt, f.own_in[r] => f.own[r]; col = row_column(r, design.cols) - 1)
     end
-    for c in 1:CORE_COLUMNS
+    for c in 1:design.cols
         design.rows || link!(rt, f.own_in[c] => f.own[:, c]; col = c - 1)
         design.shared && link!(rt, f.shared_in[c] => f.shared[c]; col = c - 1)
         link!(rt, f.out[:, c] => f.out_out[c]; col = c - 1)
@@ -335,7 +342,7 @@ function canonical_program(design::TileDesign)
     if design.rows
         foreach(r -> fill!(rt, producer(f.own_in[r]), 1; wait = true), 1:CORE_ROWS)
     end
-    for c in 1:CORE_COLUMNS
+    for c in 1:design.cols
         design.rows || fill!(rt, producer(f.own_in[c]), 1; wait = true)
         drain!(rt, consumer(f.out_out[c]), 2)
         design.shared && fill!(rt, producer(f.shared_in[c]), 3; wait = true)
@@ -355,9 +362,9 @@ const TileShare = @NamedTuple{column::Int, base::Int, rounds::Int, step::Int}
 const FIRST_ROUND = TileShare((1, 0, 1, 1))
 
 """
-    tile_shares(points) -> Vector{NamedTuple}
+    tile_shares(points, most = tile_columns()) -> Vector{NamedTuple}
 
-How the `points` of a grid axis are dealt out to the columns of a tile design:
+How the `points` of a grid axis are dealt out to the columns of a tile design, `most` at most:
 for every column that has any, `(column, base, rounds, step)`. Core `r` of the
 column computes point `base + r + 4 step t` in round `t` (from 0), so that a
 round of the column is four neighboring points. `step` is 1 here.
@@ -368,10 +375,10 @@ so it overlaps the one before it where the points are not whole rounds: those
 points are computed twice, and stored twice with the same values. An axis of
 fewer than four points is computed as one of four (see `grid_reach`).
 """
-function tile_shares(points::Integer)
+function tile_shares(points::Integer, most::Int = tile_columns())
     points = max(points, CORE_ROWS)
     rounds = cld(points, CORE_ROWS)
-    cols = min(CORE_COLUMNS, rounds)
+    cols = min(most, rounds)
     shares = TileShare[]
     given = 0
     for c in 1:cols
@@ -383,8 +390,8 @@ function tile_shares(points::Integer)
 end
 
 """
-    launch_shares(grid; in_turn = false) -> Vector{NamedTuple}
-    launch_shares(plan::LaunchPlan) -> Vector{NamedTuple}
+    launch_shares(grid; in_turn = false, most = tile_columns()) -> Vector{NamedTuple}
+    launch_shares(plan::LaunchPlan; most = tile_columns()) -> Vector{NamedTuple}
 
 How the points of `grid` are dealt out to the columns of a tile design, as
 [`tile_shares`](@ref) gives it. The four cores of a column have points that
@@ -396,11 +403,11 @@ or, `in_turn`, the columns take the points one after the other, so that those
 that they compute at the same time are neighbors. For a launch, see
 [`deals_in_turn`](@ref).
 """
-function launch_shares(grid::Dims; in_turn::Bool = false)
-    length(grid) == 1 && return tile_shares(first(grid))
+function launch_shares(grid::Dims; in_turn::Bool = false, most::Int = tile_columns())
+    length(grid) == 1 && return tile_shares(first(grid), most)
     check_grid(grid)
     points = grid[2]
-    cols = min(CORE_COLUMNS, points)
+    cols = min(most, points)
     given = 0
     return map(1:cols) do c
         rounds = points ÷ cols + (c <= points % cols)
@@ -409,7 +416,7 @@ function launch_shares(grid::Dims; in_turn::Bool = false)
         share
     end
 end
-launch_shares(plan::LaunchPlan) = launch_shares(plan.reach; in_turn = deals_in_turn(plan))
+launch_shares(plan::LaunchPlan; most::Int = tile_columns()) = launch_shares(plan.reach; in_turn = deals_in_turn(plan, most), most)
 
 # The bytes from which on the columns of a matrix are long, and one in how many
 # of the bytes that a launch moves have to be in such columns for its points to
@@ -419,9 +426,9 @@ const LONG_COLUMN_BYTES = 4096
 const LONG_COLUMN_SHARE = 4
 
 """
-    deals_in_turn(plan) -> Bool
+    deals_in_turn(plan, cols = tile_columns()) -> Bool
 
-Whether the columns of the array take the points of the second grid axis of
+Whether the `cols` columns of a design take the points of the second grid axis of
 the launch in turn (see [`launch_shares`](@ref)). Where that axis goes down
 the columns of a matrix, a shim tile that moves a tile of rows takes a short
 run of bytes from every column of the matrix. In turn, the runs that the shim
@@ -432,8 +439,8 @@ of memory, and it is faster to have all shim tiles in the same pages. Where
 its columns are short, a page has several runs of each shim tile, and
 neighboring rounds are as fast or faster.
 """
-function deals_in_turn(plan::LaunchPlan)
-    length(plan.reach) == 2 && plan.reach[2] > CORE_COLUMNS || return false
+function deals_in_turn(plan::LaunchPlan, cols::Int = tile_columns())
+    length(plan.reach) == 2 && plan.reach[2] > cols || return false
     long, all = 0, 0
     for m in plan.mappings
         a = m.access
@@ -1012,7 +1019,7 @@ column_elements(design::TileDesign) = chunk_bytes(design.streams, SHARED_STREAM)
 # columns, or over rows those of its rows (as many elements) and the rounds of
 # its columns.
 stage_header_elements(design::TileDesign) =
-    design.rows ? header_elements(design) + CORE_COLUMNS * column_elements(design) : CORE_COLUMNS * header_elements(design)
+    design.rows ? header_elements(design) + design.cols * column_elements(design) : design.cols * header_elements(design)
 
 # Where the header of column `c` (or, over rows, row `c`) of stage `index`
 # starts in the header buffer, and how many elements it has.
@@ -1103,7 +1110,7 @@ function header_words(design::TileDesign, stages::Vector{StageLaunch})
         end
         grid = stage.plan.reach
         if design.rows
-            shares = launch_shares(stage.plan)
+            shares = launch_shares(stage.plan; most = design.cols)
             most = maximum(share -> share.rounds, shares)
             per_round = row_objects(design, stage)
             for r in 1:CORE_ROWS
@@ -1119,7 +1126,7 @@ function header_words(design::TileDesign, stages::Vector{StageLaunch})
                     field == 0 || push!(found, place(HEADER_FIXED + field))
                 end
             end
-            for c in 1:CORE_COLUMNS
+            for c in 1:design.cols
                 at = findfirst(share -> share.column == c, shares)
                 share = at === nothing ? TileShare((c, 0, 0, 1)) : shares[at]
                 start = column_part(design, index, c) * sizeof(T) ÷ 4
@@ -1129,7 +1136,7 @@ function header_words(design::TileDesign, stages::Vector{StageLaunch})
             end
             continue
         end
-        for share in launch_shares(stage.plan), r in 1:CORE_ROWS
+        for share in launch_shares(stage.plan; most = design.cols), r in 1:CORE_ROWS
             here, next = share_point(grid, share, r, 0), share_point(grid, share, r, 1)
             point(axis) = get(here, GridAxis(axis), 1)
             step(axis) = get(next, GridAxis(axis), 1) - point(axis)
@@ -1431,7 +1438,7 @@ function launch_program(design::TileDesign, stages::Vector{StageLaunch}, lengths
         # endpoints, the transfer of their header and the transfers of their
         # last rounds.
         by_round = Any[]
-        shares = launch_shares(stage.plan)
+        shares = launch_shares(stage.plan; most = design.cols)
         # Over rows, the tiles of a round of each row, which every round of
         # every column has, and whether the transfers of the stage of each
         # column, which may have no rounds, fit its shim tile with those of the
@@ -1443,14 +1450,14 @@ function launch_program(design::TileDesign, stages::Vector{StageLaunch}, lengths
                 ctx = StreamContext(design, stage, OWN_STREAM, FIRST_ROUND, lengths, layout.filler, r)
                 push!(row_parts, stream_parts(ctx; round = 0))
             end
-            whole_rows = all(1:CORE_COLUMNS) do c
+            whole_rows = all(1:design.cols) do c
                 parts = 0
                 for share in shares
                     share.column == c || continue
                     shared, out = map(slot -> stream_parts(StreamContext(design, stage, slot, share, lengths, layout.filler)), (SHARED_STREAM, OUT_STREAM))
                     parts += sum(length ∘ first, repeated_parts(shared, sent_again(stage, share)); init = 0) + length(out)
                 end
-                r = findfirst(r -> row_column(r) == c, 1:CORE_ROWS)
+                r = findfirst(r -> row_column(r, design.cols) == c, 1:CORE_ROWS)
                 row = r === nothing ? 0 : 1 + length(row_parts[r])
                 return 1 + parts <= WHOLE_STAGE_PARTS && 1 + parts + row <= SHIM_DESCRIPTORS
             end
@@ -1468,7 +1475,7 @@ function launch_program(design::TileDesign, stages::Vector{StageLaunch}, lengths
                 end
             end
             # A column with no rounds takes the header and what its row is sent.
-            for c in 1:CORE_COLUMNS
+            for c in 1:design.cols
                 any(share -> share.column == c, shares) && continue
                 rounds = TILE_HEADER_BUFFER => AccessPattern(column_part(design, index, c), [(column_elements(design), 1)])
                 push!(issued, issue_within!(producer(f.shared_in[c]), Pair{Int, Any}[rounds]))
