@@ -34,3 +34,17 @@ Public = false
 Filter = Main.internal
 Pages = Main.sources("compiler/aiecc.jl")
 ```
+
+### Lock instructions that are too close
+
+Peano sometimes places two lock instructions of a core so close to each other
+that the second one doesn't wait for its data. IRON looks for such pairs in the
+assembly of every new design, and builds a design that has one again with other
+flags (`src/compiler/locks.jl`).
+
+```@autodocs
+Modules = [IRON]
+Public = false
+Filter = Main.internal
+Pages = Main.sources("compiler/locks.jl")
+```
