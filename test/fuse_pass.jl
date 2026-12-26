@@ -1391,10 +1391,17 @@ end
     W, x, b = pass_array(BFloat16, 16, 16), pass_array(BFloat16, 16, 32), pass_array(BFloat16, 16)
     # An array of the host among arrays of the NPU is an error with the
     # line, which is found at once.
-    for args in ((W, x, zeros(BFloat16, 16)), (zeros(BFloat16, 16, 16), x, b), (W, zeros(BFloat16, 16, 32), b))
-        seconds = @elapsed @test_throws r"at .*fuse_pass.jl:\d+ .* an array of the host, a (Vector|Matrix)\{BFloat16\}.*with `NPUArray\(a\)`"s pass_code(pass_mixed, args...)
-        @test seconds < 60
+    # An adjoint and a view are arrays of the host too.
+    host = zeros(BFloat16, 16, 16)
+    for args in (
+            (W, x, zeros(BFloat16, 16)), (host, x, b), (W, zeros(BFloat16, 16, 32), b), (host', x, b), (view(host, :, :), x, b),
+            (W, view(zeros(BFloat16, 16, 32), :, 1:32), b), (W, x, zeros(BFloat16, 16)'),
+        )
+        seconds = @elapsed @test_throws r"at .*fuse_pass.jl:\d+ .* an array of the host, a [^:]*BFloat16[^:]*: .*with `NPUArray\(a\)`"s pass_code(pass_mixed, args...)
+        @test seconds < 10
     end
+    # A product of arrays of the NPU that are not two matrices is no stage.
+    @test_throws r"the product at .*fuse_pass.jl:\d+ is of a .*, which is no stage" pass_code(pass_mixed, W, pass_array(BFloat16, 16), b)
     @test length(pass_code(pass_mixed, W, x, b).stages) == 1
     # A fused function whose call has no types is named.
     @test_throws r"the call of the fused function `pass_lay!` at .*fuse_pass.jl:\d+.* has arguments of the types \(Any, " pass_code(pass_any_outer!, Any[x], W, x)
@@ -1430,8 +1437,45 @@ end
     # array: that is an error which says so, and nothing was launched.
     @test length(pass_code(pass_helper, W, x).stages) == 1
     @test_throws "the host reads or writes an array of the NPU, or waits for the NPU, while a fused function runs" pass_lists(() -> pass_helper(W, pass_array(BFloat16, 16, 8)))
+    recorder = task_local_storage(IRON.RECORDER_KEY)
+    @test IRON.RECORDING[] == 0 && recorder.depth == 0 && isempty(recorder.kinds)
     _, lists = pass_lists(() -> pass_helper(W, x))
     @test length(only(lists)) == 1
+end
+
+# What the second review found beside the loops.
+struct PassDense{A, F}
+    w::A
+    f::F
+end
+(d::PassDense)(x) = BFloat16.(d.f.(d.w * x))
+@fuse function pass_keyword_branch(ls, x; flag = true)
+    for l in ls
+        flag && (x = l(x))
+    end
+    return x
+end
+@fuse function pass_other_box(ls, x, flag::Bool)
+    n = 0
+    bump() = (n += 1)
+    if flag
+        x = ls[1](x)
+    end
+    return x
+end
+
+@testset "what the second review found beside the loops" begin
+    x = pass_array(BFloat16, 16, 32)
+    d1, d2 = PassDense(pass_array(BFloat16, 16, 16), pass_relu0), PassDense(pass_array(BFloat16, 16, 16), identity)
+    # A box that is not the problem is not named.
+    message = try
+        pass_code(pass_other_box, (d1, d2), x, true)
+    catch e
+        sprint(showerror, e)
+    end
+    @test occursin("is in a branch on a value", message) && !occursin("assigned more than once", message)
+    # A function with keyword arguments has its name in a message.
+    @test_throws r"the fused function `pass_keyword_branch` cannot be compiled" pass_code((ls, x) -> pass_keyword_branch(ls, x; flag = true), (d1, d2), x)
 end
 
 # `body`, a function of `names`, as it is written and with its loops peeled:

@@ -122,10 +122,14 @@ Base.Experimental.@overlay FusedMethodTable @inline host_sync!(a; write::Bool = 
 # Nor compute with an array of the host and one of the NPU: without this,
 # the product would be the generic one of the host, element by element.
 @noinline mixed_arrays(a, b) = PROGRAM_RESULT[]
-Base.Experimental.@overlay FusedMethodTable @inline Base.:*(a::Array{<:Number, 2}, b::NPUArray{T, N}) where {T, N} =
+# The third method is for a product of arrays of the NPU that is no stage, as
+# of a matrix and a vector, and keeps the first two from being ambiguous.
+Base.Experimental.@overlay FusedMethodTable @inline Base.:*(a::AbstractVecOrMat{<:Number}, b::NPUArray{T, N}) where {T, N} =
     mixed_arrays(a, b)::NPUArray{T, N}
-Base.Experimental.@overlay FusedMethodTable @inline Base.:*(a::NPUArray{T, 2}, b::Array{<:Number, N}) where {T, N} =
+Base.Experimental.@overlay FusedMethodTable @inline Base.:*(a::NPUArray{T, N}, b::AbstractVecOrMat{<:Number}) where {T, N} =
     mixed_arrays(b, a)::NPUArray{T, N}
+Base.Experimental.@overlay FusedMethodTable @inline Base.:*(a::NPUArray{T, N}, b::NPUArray) where {T, N} =
+    mixed_arrays(a, b)::NPUArray{T, N}
 # Another array on the buffer of `a`: nothing is read or computed.
 Base.Experimental.@overlay FusedMethodTable @inline Base.reshape(a::NPUArray{T}, dims::Dims{N}) where {T, N} =
     reshaped(a, dims)
@@ -497,15 +501,20 @@ end
 
 is_literal(@nospecialize(c)) = c isa Type || c isa Symbol || (isbits(c) && !(c isa Ptr))
 
+# Whether `T` is an array of numbers of the host, or one around such an
+# array, as its adjoint or a view of it.
+host_array(@nospecialize(T)) = T <: Array{<:Number} ||
+    (T <: AbstractArray{<:Number} && isconcretetype(T) && !ismutabletype(T) && any(i -> host_array(fieldtype(T, i)), 1:fieldcount(T)))
+
 # The expression that the operand `o` of a mark is.
 function expression_tree(ir::RegionIR.IR, o, problems::Vector{String}, line::String)
     if !(o isa RegionIR.Value)
         c = constant_operand(ir, o)
-        c isa Array{<:Number} && push!(problems, "the expression at $line holds an array of the host, a $(typeof(c)): $WRAP_ARRAY")
+        host_array(typeof(c)) && push!(problems, "the expression at $line holds an array of the host, a $(typeof(c)): $WRAP_ARRAY")
         return is_literal(c) ? (:lit, c) : (:leaf, o)
     end
     T = RegionIR.type(ir, o)
-    T <: Array{<:Number} && push!(problems, "the expression at $line holds an array of the host, a $T: $WRAP_ARRAY")
+    host_array(T) && push!(problems, "the expression at $line holds an array of the host, a $T: $WRAP_ARRAY")
     op = RegionIR.defining_op(ir, o)
     if op !== nothing && RegionIR.kind(ir, op) == k"julia.new"
         fields = collect(Any, RegionIR.operands(ir, op))[2:end]
@@ -1145,8 +1154,14 @@ function mixed_problems!(problems::Vector{String}, ir::RegionIR.IR)
     RegionIR.walk(ir) do op
         (is_call(ir, op) && called(ir, op) === mixed_arrays) || return
         a = first(RegionIR.operands(ir, op, :args))
-        T = a isa RegionIR.Value ? RegionIR.type(ir, a) : Core.Typeof(constant_operand(ir, a))
-        push!(problems, "the product at $(program_line(ir, op)) is of an array of the host, a $T, and an array of the NPU: $WRAP_ARRAY")
+        type(o) = o isa RegionIR.Value ? RegionIR.type(ir, o) : Core.Typeof(constant_operand(ir, o))
+        T, other = map(type, collect(Any, RegionIR.operands(ir, op, :args))[1:2])
+        push!(
+            problems, host_array(T) ?
+                "the product at $(program_line(ir, op)) is of an array of the host, a $T, and an array of the NPU: $WRAP_ARRAY" :
+                "the product at $(program_line(ir, op)) is of a $T and a $other, which is no stage: a product of arrays \
+                of the NPU is one if both are matrices"
+        )
     end
     return problems
 end
@@ -1528,9 +1543,9 @@ function compile_fused(@nospecialize(f), @nospecialize(signature), world::UInt, 
         )
     end
     program_problems!(problems, ir, RegionIR.ROOT)
-    if !isempty(problems)
+    if any(p -> occursin(": $UNTYPED", p), problems)
         boxed = boxed_variables(f, signature.parameters[4], world)
-        isempty(boxed) || pushfirst!(problems, boxed_problem(boxed))
+        isempty(boxed) || push!(problems, boxed_problem(boxed))
     end
     isempty(problems) || throw(
         ProgramError("the fused function `$(fused_name(f))` cannot be compiled:\n" * join(("  - " * p for p in first_of_lines(problems)), "\n"))
