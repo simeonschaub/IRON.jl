@@ -195,12 +195,13 @@ end
 Put the code of the function `f` of a stage, an [`Epilogue`](@ref) or `nothing`
 for none, where the code `ir` of a template calls [`stage_column!`](@ref).
 """
-function splice_stage!(ir::RegionIR.IR, f)
+splice_stage!(ir::RegionIR.IR, f) = splice_stage!((b, code...) -> stage_column_code!(b, f, code...), ir)
+function splice_stage!(code!, ir::RegionIR.IR)
     calls = RegionIR.Op[]
     RegionIR.walk(op -> called(ir, op) === stage_column! && push!(calls, op), ir)
     for op in calls
         acc, out, j, offset, arguments... = collect(Any, RegionIR.operands(ir, op, :args))
-        stage_column_code!(RegionIR.Builder(ir, RegionIR.before(op)), f, acc, out, j, offset, collect(Any, arguments))
+        code!(RegionIR.Builder(ir, RegionIR.before(op)), acc, out, j, offset, collect(Any, arguments))
         RegionIR.erase!(ir, op)
     end
     return ir
@@ -429,7 +430,7 @@ end
 @inline band_tile(a::TileArray{T, 1}, i::Int, ::Val{rows}) where {T, rows} = nt.load(a, (i,), (rows,); edge = :overlap)
 @inline band_tile(a::TileArray{T, 2}, i::Int, ::Val{rows}) where {T, rows} =
     reshape(nt.load(a, (i, 1), (rows, 1); edge = (:overlap, :pad)), rows)
-@inline band_tile(a::Float32, ::Int, ::Val) = a
+@inline band_tile(a::Union{Float32, Int}, ::Int, ::Val) = a
 
 """
     fused_bands!(y, W, x, groups, tiles, O, arguments...)
@@ -539,6 +540,62 @@ function fused_bands_groups!(y, W, x, parts::Int, groups::Int, tiles, ::Type{O},
         end
     end
     return nothing
+end
+
+"""
+    fused_shared!(y, blocks, wide, tiles, O, operands...)
+
+The template of a stage of a shared design that is a product, or a sum of them, whose
+function has no whole columns: `blocks` times, a core computes `wide` tiles of `tn` columns
+of a tile of `tm` rows, of which it holds the sums, so that each part of the weights is sent
+once for all of them. `operands` are the weights, `x` and the number of parts of each term,
+then the arguments of the function. `tiles` is `(tm, tn, held, forms, place)`: a core has
+room for `held` tiles of columns, and `forms` has the columns of a part of each term.
+
+`place` says which tiles those are, and only that: kernels that differ in it have the same
+code. It is `(over_bands, step)`, with `step = 4 * wide` tiles of columns for the cores of a
+column of the array. Over bands the grid is `(4, M / tm)`, so a column of the array has one
+band of the weights, and each block is the next columns. Otherwise it is
+`(4, N / (tn * step))`: all cores are sent all weights, a band each block. The tiles that
+the cores of a column compute at the same time are next to one another in both, so that the
+host sends `x` and takes the result in runs of columns.
+"""
+function fused_shared!(y, blocks::Int, wide::Int, tiles, ::Type{O}, operands::Vararg{Any, Q}) where {O, Q}
+    tm, tn, held, forms, place = tiles
+    over_bands, step = first(place), last(place)
+    W, arguments = first(operands), after_shared_terms(forms, operands)
+    for q in 1:blocks
+        i = over_bands ? nt.bid(2) : q
+        j = step * ((over_bands ? q : nt.bid(2)) - 1) + nt.bid(1)
+        given = map(a -> band_tile(a, i, Val(tm)), arguments)
+        sums = add_shared_terms(zeros(sums_type(W), tm, tn * held), i, j, wide, (tm, tn), forms, operands)
+        for c in 1:wide
+            nt.store(y, (i, j + CORE_ROWS * (c - 1)), staged(sums_rows(sums, c, (tm, tn)), O, 0, given); edge = :overlap)
+        end
+    end
+    return nothing
+end
+
+# What follows the weights, `x` and parts of the terms `forms` in `rest`.
+@inline after_shared_terms(::Tuple{}, rest::Tuple) = rest
+@inline after_shared_terms(forms::Tuple, rest::Tuple) = after_shared_terms(Base.tail(forms), Base.tail(Base.tail(Base.tail(rest))))
+
+# The products of the terms `forms` for the band `i` and the `wide` tiles of columns from `j` on,
+# `CORE_ROWS` apart, added to `sums`.
+@inline add_shared_terms(sums::Tile, i::Int, j::Int, wide::Int, shape, ::Tuple{}, rest::Tuple) = sums
+@inline function add_shared_terms(sums::Tile, i::Int, j::Int, wide::Int, shape, forms::Tuple, rest::Tuple)
+    tm, tn = shape
+    Kp = first(forms)
+    W, x, parts = rest[1], rest[2], rest[3]
+    inner = parts_edge(x)
+    for p in 1:parts
+        w = decoded(nt.load(W, (i, p), (tm, Kp); edge = (:overlap, inner)))
+        for c in 1:wide
+            xs = decoded(nt.load(x, (p, j + CORE_ROWS * (c - 1)), (Kp, tn); edge = (inner, :overlap)))
+            sums = add_rows(sums, c, w, part_rows(xs, x, Val(inner), p, parts))
+        end
+    end
+    return add_shared_terms(sums, i, j, wide, shape, Base.tail(forms), Base.tail(Base.tail(Base.tail(rest))))
 end
 
 # The `hold` of the tiles of `x` in the `tiles` of `fused_bands_groups!`.
@@ -820,7 +877,7 @@ end
 # The call of `kernel` on `grid` for a stage whose arrays have `sizes`, by role.
 function FusedStage(kernel::TileKernel, grid::Dims, roles::Vector{Any}, sizes::Dict{Any, Dims}, packed = nothing; seconds = (0.0, 0.0), apart = seconds)
     arrays = Any[role for role in roles if haskey(sizes, role)]
-    integers = Int[role.value for role in roles if role isa RegionIR.Literal]
+    integers = Int[role.value for role in roles if role isa RegionIR.Literal && role.value isa Int]
     plan = plan_launch(kernel; sizes = Dims[sizes[role] for role in arrays], grid, integers, reach = grid_reach(grid, in_place(kernel)))
     of = Dict{Int, Any}(zip(kernel.arrays, arrays))
     padded = unique!(Any[of[m.access.arg] for m in plan.mappings if m.padded != m.dims])
@@ -843,11 +900,177 @@ source_key((template, argtypes, f)) = (template, argtypes, fused_key(f))
 const KERNEL_SOURCES = Base.ScopedValues.ScopedValue{Union{Nothing, Dict{UInt, Vector{KernelSource}}}}(nothing)
 
 """
+    SharedFunctions(functions, slots)
+
+The functions of several stages of a shared design as the function of one kernel, the
+template of whose product is the same for all: of its arguments the first is the number
+of the function that a launch wants, and those of `functions[k]` are at `slots[k]` of the
+others. A core picks the function for every column, and has the code of the product once.
+"""
+struct SharedFunctions
+    functions::Vector{Any}
+    slots::Vector{Vector{Int}}
+end
+fused_key(f::SharedFunctions) = (map(fused_key, f.functions), f.slots)
+fused_world(f::SharedFunctions) = maximum(fused_world, f.functions)
+
+function splice_stage!(ir::RegionIR.IR, f::SharedFunctions)
+    return splice_stage!(ir) do b, acc, out, j, offset, (which, arguments...)
+        function pick!(b, k)
+            code!(b) = stage_column_code!(b, f.functions[k], acc, out, j, offset, Any[arguments[slot] for slot in f.slots[k]])
+            k == length(f.functions) && return code!(b)
+            wanted = call!(b, ===, Bool, which, literal(k))
+            RegionIR.if!(b, wanted) do this, others, _
+                code!(this)
+                RegionIR.yield!(this)
+                pick!(others, k + 1)
+                RegionIR.yield!(others)
+            end
+            return nothing
+        end
+        pick!(b, 1)
+    end
+end
+
+"""
+    UnusedArgument(T, size)
+
+What a launch gives a kernel of [`SharedFunctions`](@ref) for an array of `T` that only
+other functions of it take: the role of an argument of another stage (see `stand_ins`),
+or of an array of zeros of the launch's own. It has the rows of the stage, as its tiles
+are placed as those of the result are.
+"""
+struct UnusedArgument
+    type::DataType
+    size::Dims
+end
+
+"""
+    SharedCall
+
+How a stage of a shared design runs on the kernel of [`SharedFunctions`](@ref) that it is
+part of, which is made of `source`: the number `which` of its function there, and for every
+argument of all functions the number of the stage's own that it is, or the type of one that
+the stage does not have. A kernel of one function has no `which`.
+"""
+struct SharedCall
+    source::Tuple{Any, Any, Any}
+    which::Union{Nothing, Int}
+    arguments::Vector{Any}
+end
+
+# The types of the arguments of the `template` of a source as it is written (see `flat_template`).
+source_types(template, argtypes) = Any[(template isa RebuiltArguments ? typeof(template).parameters[2] : argtypes).parameters...]
+
+kernel_forms((tm, tn, held, forms, place)) = forms
+
+# How many of the arguments of `types` of `template` come before those of the function
+# of its stage, or `nothing` for one whose kernels stay one for each function.
+function leading_arguments(template, types::Vector{Any})
+    template === fused_shared! && return 5 + 3 * length(kernel_forms(types[4].parameters[2]))
+    return nothing
+end
+
+"""
+    shared_kernels(sources) -> (kernels, stages)
+
+The kernels of the design for the kernels of `sources`: those that differ in the
+functions of their stages only are one, and `stages` says for the identity of each which
+it is of that (see [`SharedCall`](@ref)).
+"""
+function shared_kernels(sources::Vector{Pair{TileKernel, KernelSource}})
+    kernels, stages = TileKernel[], Dict{UInt, SharedCall}()
+    products = map(sources) do (_, (template, argtypes, _))
+        types = source_types(template, argtypes)
+        leading = leading_arguments(written_kernel(template), types)
+        leading === nothing ? nothing : (written_kernel(template), types[1:leading])
+    end
+    for (n, product) in enumerate(products)
+        together = product === nothing ? [n] : findall(==(product), products)
+        # They are where the first of them is.
+        first(together) == n || continue
+        made = product === nothing ? nothing : shared_functions_kernel(sources[together], first(product), last(product))
+        if made === nothing
+            append!(kernels, map(m -> first(sources[m]), together))
+        else
+            push!(kernels, first(made))
+            for (m, stage) in zip(together, last(made))
+                stages[kernel_identity(first(sources[m]))] = stage
+            end
+        end
+    end
+    return unique!(kernel_identity, kernels), stages
+end
+
+# The kernel of the functions of all `sources`, whose `template` and types of `leading`
+# arguments are the same, and the `SharedCall` of each; `nothing` if that is no tile kernel.
+function shared_functions_kernel(sources::Vector{Pair{TileKernel, KernelSource}}, template, leading::Vector{Any})
+    slots, taken = Any[], Vector{Int}[]
+    for (_, (given, argtypes, _)) in sources
+        mine = Int[]
+        for T in source_types(given, argtypes)[(length(leading) + 1):end]
+            slot = findfirst(s -> slots[s] === T && !(s in mine), eachindex(slots))
+            push!(mine, slot === nothing ? length(push!(slots, T)) : slot)
+        end
+        push!(taken, mine)
+    end
+    alone = length(sources) == 1
+    types = alone ? Any[leading..., slots...] : Any[leading..., Int, slots...]
+    f = alone ? last(last(only(sources))) : SharedFunctions(Any[f for (_, (_, _, f)) in sources], taken)
+    source = (flat_template(template, types)..., f)
+    kernel = made_kernel(source...)
+    kernel === nothing && return nothing
+    own(mine) = Any[something(findfirst(==(s), mine), slots[s]) for s in eachindex(slots)]
+    return kernel, [SharedCall(source, alone ? nothing : k, own(mine)) for (k, mine) in enumerate(taken)]
+end
+
+# The kernel of a source, one of `fused_shared!`, with its tiles at `place`, or `nothing` if
+# its code would not be that of the source: a design runs both as one program.
+function placed_kernel((template, argtypes, f)::Tuple{Any, Any, Any}, place::Tuple{Bool, Int})
+    kernel = made_kernel(template, argtypes, f)
+    types = source_types(template, argtypes)
+    tiles = types[4].parameters[2]
+    last(tiles) == place && return kernel
+    types[4] = typeof(Constant((Base.front(tiles)..., place)))
+    other = (flat_template(fused_shared!, types)..., f)
+    placed = made_kernel(other...)
+    placed === nothing && return nothing
+    same = @lock TILE_KERNELS_LOCK get!(SAME_PROGRAM, kernel_identity(placed)) do
+        codes = map(((t, argtypes, f),) -> tile_kernel(t, argtypes; splice = ir -> splice_stage!(ir, f), distinct = false), ((template, argtypes, f), other))
+        same_core_code(codes...) ? kernel_identity(kernel) : kernel_identity(placed)
+    end
+    return same == kernel_identity(kernel) ? placed : nothing
+end
+
+# The roles that a stage of `M` rows adds to those of its operands for its function with
+# `count` arguments, on the kernel of `stage` or, with `nothing`, on its own. `sizes` has
+# those of what the stage does not have added.
+function function_roles!(sizes::Dict{Any, Dims}, stage::Union{Nothing, SharedCall}, count::Int, M::Int)
+    stage === nothing && return Any[1:count;]
+    roles = stage.which === nothing ? Any[] : Any[RegionIR.Literal(stage.which)]
+    for argument in stage.arguments
+        if argument isa Int
+            push!(roles, argument)
+        elseif argument === Float32
+            push!(roles, RegionIR.Literal(0.0f0))
+        else
+            T, rank = argument.parameters
+            role = UnusedArgument(T, ntuple(d -> d == 1 ? M : 1, rank))
+            push!(roles, role)
+            sizes[role] = role.size
+        end
+    end
+    return roles
+end
+
+"""
     SharedTiles(sources)
 
 The tile kernels of an [`IRON.SharedDesign`](@ref) of tile kernels: those that
 the stages of its dry run are, each with the `sources` that it was made of,
-which are those of every launch on the design. `ids` is what identifies them.
+which are those of every launch on the design. `ids` is what identifies them, and
+`design` the kernels that the cores have for them: `stages` says which of those a kernel
+is part of (see [`shared_kernels`](@ref)).
 They are made again where a function of theirs is defined again (see
 `shared_tiles`), of which `worlds` tells the definitions they have.
 """
@@ -856,11 +1079,13 @@ mutable struct SharedTiles
     kernels::Vector{TileKernel}
     ids::Set{UInt}
     worlds::Vector{UInt}
+    design::Vector{TileKernel}
+    stages::Dict{UInt, SharedCall}
 end
 function SharedTiles(sources::Vector{Pair{TileKernel, Vector{KernelSource}}})
     kernels = map(first, sources)
     # Those of another design may be of functions as they were: no `worlds` yet.
-    shared = SharedTiles(sources, kernels, Set{UInt}(map(kernel_identity, kernels)), UInt[])
+    shared = SharedTiles(sources, kernels, Set{UInt}(map(kernel_identity, kernels)), UInt[], kernels, Dict{UInt, SharedCall}())
     kernels_now!(shared)
     return shared
 end
@@ -873,14 +1098,16 @@ function kernels_now!(shared::SharedTiles)
     return @lock TILE_KERNELS_LOCK begin
         worlds = source_worlds(shared.sources)
         if worlds != shared.worlds
-            kernels = TileKernel[]
-            for (kernel, made) in shared.sources
-                isempty(made) && push!(kernels, kernel)
+            made = Pair{TileKernel, KernelSource}[]
+            for (_, sources) in shared.sources, source in sources
+                kernel = fused_kernel(source...)
                 # One that is no tile kernel any more is not on the design.
-                append!(kernels, Iterators.filter(!isnothing, (fused_kernel(source...) for source in made)))
+                kernel === nothing || push!(made, kernel => source)
             end
-            shared.kernels = unique!(kernel_identity, kernels)
+            unique!(kernel_identity ∘ first, made)
+            shared.kernels = map(first, made)
             shared.ids = Set{UInt}(map(kernel_identity, shared.kernels))
+            shared.design, shared.stages = shared_kernels(made)
             shared.worlds = worlds
         end
         worlds
@@ -1074,7 +1301,10 @@ function dense_forms(M::Int, K::Int, N::Int, f, limit::Int, common = nothing; al
     for (tm, Kp) in parts
         # A grid point is a tile of columns: as many columns as leave one for
         # each core, and fewer where a core has no room for them.
-        tn = most_columns(N)
+        # In a draft tiles of more than a band of rows, whose parts of the weights
+        # are of fewer columns, have more columns, so that their tiles of `x` are
+        # as large as those of a band: smaller ones are sent with filler.
+        tn = draft ? min(DRAFT_COLUMNS[] * cld(tm, BAND_ROWS), prevpow(2, N)) : most_columns(N)
         # Columns of `x` of an even number of elements, as those of parts have to be.
         iseven(Kp) || continue
         while tn >= 1
@@ -1714,6 +1944,10 @@ function fused_stages(ir::RegionIR.IR, stage::RegionIR.Op, limit::Int = typemax(
     all(v -> type(v) <: Union{Arr{A, 1}, Arr{A, 2}, numbers}, values.arguments) || return nothing
     f = info.fused
     template_applies(f) || return nothing
+    if TILE_DRAFT[] !== nothing || shared_tiles() !== nothing
+        shared = fused_shared(ir, info, values, limit)
+        shared === nothing || return shared
+    end
     isempty(info.more) || return fused_sum(ir, info, values, limit, common)
     M, K, N = info.size
     check_column_bytes(info.out, M, "rows")
@@ -1751,9 +1985,10 @@ function fused_stages(ir::RegionIR.IR, stage::RegionIR.Op, limit::Int = typemax(
     forms = plain ? dense_forms(M, K, N, f, limit, common; alone) : typed_forms(TA, TB, M, K, N, f, limit, common; out = sizeof(info.out))
     # The results of a shared design's kernels are whole objects of their
     # stream (see `out_object_bytes`): a tile of results of `Float32` has no
-    # more bytes than one of the `BFloat16` results of the tallest bands.
+    # more bytes than one of the `BFloat16` results of the tallest bands, with
+    # fewer rows or, of weights in groups of rows, fewer columns.
     if TILE_DRAFT[] !== nothing && sizeof(info.out) > sizeof(BFloat16) && !has_reductions(f)
-        filter!(form -> form.tm * sizeof(info.out) <= 64 * sizeof(BFloat16), forms)
+        filter!(form -> form.tm * form.tn * sizeof(info.out) <= 64 * draft_columns(N) * sizeof(BFloat16), forms)
     end
     forced = findfirst(form -> !whole_groups(form, TB), forms)
     forced === nothing || throw(
@@ -1823,6 +2058,116 @@ function check_column_bytes(::Type{T}, n::Int, what::String) where {T}
     most = 4 * SHIM_DMA.max_stride ÷ sizeof(T)
     n <= most || error("IRON: a product with a matrix of `$T` can have at most $most $what, got $n; multiply in several parts")
     return nothing
+end
+
+# The most tiles of columns that a core holds the sums of for a stage of a shared design.
+const HELD_COLUMN_TILES = 8
+
+# The parts of `K` columns of weights of `TA` in tiles of `Kp`, for an `x` of `TB`, or `nothing`
+# if the parts have to be whole and are not.
+shared_parts(::Type{TA}, ::Type{TB}, K::Int, Kp::Int) where {TA, TB} =
+    K % Kp == 0 ? K ÷ Kp : TA === TB === BFloat16 ? nothing : cld(K, Kp)
+
+# The stage of `ir` with the outer `values`, whose `info` is given, as a call of
+# [`fused_shared!`](@ref): the kernel of a shared design for it, or one that a shared design
+# is to have. `nothing` where that template does not take it.
+function fused_shared(ir::RegionIR.IR, info::StageInfo, values, limit::Int)
+    f = info.fused
+    has_reductions(f) && return nothing
+    type(v) = RegionIR.type(ir, v)
+    M, K, N = info.size[1:3]
+    TA, TB = info.operands
+    plain = TA === TB === BFloat16
+    # Bands of groups of rows are stored whole only if the rows are whole bands.
+    (is_grouped(TA) && M % BAND_ROWS != 0) && return nothing
+    # Columns of `x` of an odd number of elements are padded (see `fused_stages`).
+    Ks = map(Kt -> plain ? Kt + isodd(Kt) : Kt, (K, info.terms...))
+    operands, roles = Any[], Any[:dest, nothing, nothing]
+    sizes = Dict{Any, Dims}(:dest => (M, N))
+    counted = Int[]
+    for (t, Kt) in enumerate((K, info.terms...))
+        for (T, dims, role) in ((TA, (M, Kt), t == 1 ? :a : :more => 2 * t - 3), (TB, (Kt, N), t == 1 ? :b : :more => 2 * t - 2))
+            sizes[role] = operand_size(T, dims)
+            argument, given = operand_argument(T, dims, role)
+            push!(operands, argument)
+            append!(roles, given)
+        end
+        push!(operands, Int)
+        push!(counted, length(push!(roles, nothing)))
+    end
+    tile_type(v) = type(v) <: Arr ? TileArray{array_eltype(type(v)), type(v).parameters[2]} : Float32
+    for (q, v) in enumerate(values.arguments)
+        type(v) <: Arr && (sizes[q] = type(v) <: Arr{<:Any, 1} ? (M,) : (M, 1))
+    end
+    shared = shared_tiles()
+    tried = shared === nothing ? draft_tiles(TA, TB, M, Ks, N, f, info.out, limit) :
+        Any[kernel_tiles(kernel) for kernel in shared.kernels if written_kernel(kernel.f) === fused_shared!]
+    for tiles in tried
+        tm, tn, held, forms, _ = tiles
+        length(forms) == length(Ks) || continue
+        parts = map((Kt, Kp) -> shared_parts(TA, TB, Kt, Kp), Ks, forms)
+        (any(isnothing, parts) || !(tm == 16 || tm < M + 16)) && continue
+        types = Any[tile_type(values.dest), Int, Int, typeof(Constant(tiles)), Type{info.out}, operands..., map(tile_type, values.arguments)...]
+        kernel = fused_kernel(flat_template(fused_shared!, types)..., f)
+        (kernel !== nothing && launch_takes(kernel)) || continue
+        stage = shared === nothing ? nothing : shared.stages[kernel_identity(kernel)]
+        over_bands, wide = shared === nothing ? (true, 1) :
+            shared_place(tiles, M, sum(parts .* forms), N; bands_only = over_rows(shared.design))
+        placed = stage === nothing ? kernel : placed_kernel(stage.source, (over_bands, CORE_ROWS * wide))
+        placed === nothing && continue
+        rows, groups = cld(M, tm), cld(N, CORE_ROWS * tn * wide)
+        roles[2:3] = Any[RegionIR.Literal(n) for n in (over_bands ? groups : rows, wide)]
+        roles[counted] = Any[RegionIR.Literal(n) for n in parts]
+        append!(roles, function_roles!(sizes, stage, length(values.arguments), M))
+        return FusedStage[FusedStage(placed, (CORE_ROWS, over_bands ? rows : groups), roles, sizes)]
+    end
+    return nothing
+end
+
+# Where the tiles of `fused_shared!` are for `M` rows, `K` columns of weights in all terms and `N`
+# columns, as its `(over_bands, wide)`: the place that takes the least time for the products and
+# for what is sent to a column of the array, the weights of a band on one stream and `x` for each
+# core on the other. A design over rows sends the cores of a row the same `x`, so that its
+# stages are over bands only.
+function shared_place((tm, tn, held, _, _), M::Int, K::Int, N::Int; bands_only::Bool)
+    rows, cols = cld(M, tm), tile_columns()
+    places = Tuple{Float64, Tuple{Bool, Int}}[]
+    # The most tiles for a core first: of places that take as long, that is the fewest transfers.
+    for wide in Iterators.reverse(filter(ispow2, 1:held))
+        groups = cld(N, CORE_ROWS * tn * wide)
+        # A core has several tiles only where that computes no more columns past the last one.
+        wide == 1 || groups * wide == cld(N, CORE_ROWS * tn) || continue
+        sent = max(tm, CORE_ROWS * tn * wide) / STREAM_RATE
+        time = max(sent, tm * tn * wide / CORE_RATE) * K + ROUND_TIME
+        push!(places, (cld(rows, cols) * groups * time, (true, wide)))
+        bands_only || push!(places, (rows * cld(groups, cols) * time, (false, wide)))
+    end
+    return last(argmin(first, places))
+end
+
+# The tiles of `fused_shared!` to try for a stage whose terms have `Ks` columns of weights:
+# those that stages of most sizes have in common. Parts are whole tiles for 64 rows.
+function draft_tiles(::Type{TA}, ::Type{TB}, M::Int, Ks::Tuple, N::Int, f, ::Type{O}, limit::Int) where {TA, TB, O}
+    tried = Any[]
+    plain = TA === TB === BFloat16
+    unit = column_unit(TB)
+    tn = cld(draft_columns(N), unit) * unit
+    heights = plain ? filter(tm -> tm == 16 || tm < M + 16, (64, 32, 16)) : typed_heights(TA, M, f)
+    held = clamp(limit ÷ 512, 1, HELD_COLUMN_TILES)
+    for tm in heights
+        # Results of `Float32` have no more bytes a tile than those of `BFloat16` (see `fused_stages`).
+        wide = tm * tn * sizeof(O) > BAND_ROWS * tn * sizeof(BFloat16) && O === Float32
+        columns = !wide ? tn : is_grouped(TA) ? max(tn ÷ 2, 1) : continue
+        columns % unit == 0 || continue
+        forms = map(Ks) do K
+            most = min(WEIGHT_TILE_ELEMENTS ÷ BAND_ROWS, limit ÷ (sizeof(TB === Int8 ? Int8 : BFloat16) * columns))
+            parts = plain ? [d for d in 2:2:min(most, K) if K % d == 0 && (d >= 16 || d == K)] :
+                [d for d in typed_parts(TA, TB, K, tm) if d <= most && whole_runs(TB, d * columns)]
+            isempty(parts) ? nothing : maximum(parts)
+        end
+        any(isnothing, forms) || push!(tried, (tm, columns, held, forms, (true, CORE_ROWS)))
+    end
+    return tried
 end
 
 # The stage of `ir` with the outer `values` that is a sum of products, whose
@@ -1977,6 +2322,7 @@ role_value(values, role::Symbol) = getproperty(values, role)
 role_value(values, role::Int) = values.arguments[role]
 role_value(values, role::Pair{Symbol, Int}) = values.more[role.second]
 role_value(values, role::RegionIR.Literal) = role
+role_value(values, role::UnusedArgument) = RegionIR.Literal(role)
 
 """
     lower_stage!(ir, stage, calls) -> Vector{RegionIR.Op}
@@ -2043,30 +2389,35 @@ end
 A launch of `@fuse` that tile kernels run: its `stages`, the numbers of the
 launch that their `Float32` arguments are, stage by stage in order, and what
 the host packs for it. The arrays of the stages are those of the launch, and
-after them the arrays of what is `packed`.
+after them the arrays of what is `packed`, or has no use (see [`UnusedArgument`](@ref)).
 """
 struct TileRun
     stages::Vector{TileStage}
     floats::Vector{Int}
-    packed::Vector{PackedWeights}
+    packed::Vector{Union{PackedWeights, UnusedArgument}}
     cols::Int                   # the columns of the array of its design
 end
 
 """
-    read_launch(ir, ops, arrays, numbers) -> TileRun
+    read_launch(ir, ops, arrays, numbers, stand_ins) -> TileRun
 
 The `nputile.stage`s `ops` of `ir` as the stages of a launch whose arrays and
 numbers are `arrays` and `numbers`, positions among those of the run, on a design on
-`tile_columns()` columns.
+`tile_columns()` columns. `stand_ins` are those of the function of that name.
 """
-function read_launch(ir::RegionIR.IR, ops::Vector{RegionIR.Op}, arrays::Vector{Int}, numbers::Vector{Int})
+function read_launch(ir::RegionIR.IR, ops::Vector{RegionIR.Op}, arrays::Vector{Int}, numbers::Vector{Int}, stand_ins::Dict{UnusedArgument, Int})
     is_array(v) = v isa RegionIR.Value && RegionIR.type(ir, v) <: Arr
     # The numbers of a run are the arguments of its IR after the arrays.
     count = Base.count(a -> RegionIR.type(ir, a) <: Arr, RegionIR.arguments(ir, RegionIR.ROOT))
     array(v) = findfirst(==(array_position(ir, v)), arrays)::Int
     number(v) = findfirst(==(array_position(ir, v) - count), numbers)::Int
-    run = TileRun(TileStage[], Int[], PackedWeights[], tile_columns())
-    function place(v)
+    run = TileRun(TileStage[], Int[], Union{PackedWeights, UnusedArgument}[], tile_columns())
+    function place(unused::UnusedArgument)
+        haskey(stand_ins, unused) && return stand_ins[unused]
+        at = findfirst(==(unused), run.packed)
+        return length(arrays) + something(at, length(at === nothing ? push!(run.packed, unused) : run.packed))
+    end
+    function place(v::RegionIR.Value)
         packing = RegionIR.defining_op(ir, v)
         (packing !== nothing && RegionIR.kind(ir, packing) == k"npu.conv_weights") || return array(v)
         w, arguments... = RegionIR.operands(ir, packing)
@@ -2080,9 +2431,12 @@ function read_launch(ir::RegionIR.IR, ops::Vector{RegionIR.Op}, arrays::Vector{I
         operands = collect(Any, RegionIR.operands(ir, op))
         given = operands[1:attributes.arguments]
         grid = Dims(constant_operand(ir, o)::Int for o in operands[(attributes.arguments + 1):(attributes.arguments + attributes.axes)])
-        integers = Int[constant_operand(ir, v)::Int for v in given if !(v isa RegionIR.Value)]
-        push!(run.stages, TileStage(kernel_of(attributes.kernel::UInt), grid, integers, Int[place(v) for v in given if is_array(v)]))
-        append!(run.floats, Int[number(v) for v in given if v isa RegionIR.Value && !is_array(v)])
+        constant(v, T) = !(v isa RegionIR.Value) && constant_operand(ir, v) isa T
+        integers = Int[constant_operand(ir, v) for v in given if constant(v, Int)]
+        placed = Int[place(v isa RegionIR.Value ? v : constant_operand(ir, v)) for v in given if is_array(v) || constant(v, UnusedArgument)]
+        push!(run.stages, TileStage(kernel_of(attributes.kernel::UInt), grid, integers, placed))
+        # A number that the function of the stage does not take is the one at 0.
+        append!(run.floats, Int[constant(v, Float32) ? 0 : number(v) for v in given if constant(v, Float32) || (v isa RegionIR.Value && !is_array(v))])
     end
     return run
 end
@@ -2507,6 +2861,25 @@ function launch_transfers(calls::Vector{Vector{FusedStage}}, enough::Int = typem
     return (; most, parts, piece, waits)
 end
 
+# The arrays of the launch of `calls`, whose localized stages are `infos`, that have the
+# type and the size of what a stage does not have (see [`UnusedArgument`](@ref)): arguments of
+# others that no stage stores. A launch has few arrays, and the cores do not use this one.
+function stand_ins(infos::Vector{StageInfo}, calls::Vector{Vector{FusedStage}})
+    found = Dict{UnusedArgument, Int}()
+    any(role -> role isa UnusedArgument, (role for stage in calls for call in stage for role in call.roles)) || return found
+    stored = Set{Int}(s.buffers[3] for s in infos)
+    for (s, stage) in zip(infos, calls), call in stage
+        types = source_types(call.kernel.f, call.kernel.argtypes)
+        for (q, T) in zip(Iterators.reverse(call.roles), Iterators.reverse(types))
+            # The arguments of the function come last.
+            (q isa Int && T <: TileArray && !(s.argument_buffers[q] in stored)) || continue
+            element, rank = T.parameters
+            get!(found, UnusedArgument(element, ntuple(d -> d == 1 ? first(s.size) : 1, rank)), s.arguments[q])
+        end
+    end
+    return found
+end
+
 # Whether the arrays of the stages `infos`, which are localized and whose calls
 # of tile kernels are `calls`, can be those of one launch: it has a host buffer
 # for each, none that the launch pads is on a buffer with another array, and
@@ -2526,7 +2899,7 @@ function arrays_share(infos::Vector{StageInfo}, calls::Vector{Vector{FusedStage}
         for (q, b) in zip((s.arrays..., s.arguments..., s.more...), (s.buffers..., s.argument_buffers..., s.more_buffers...))
             q > 0 && push!(get!(() -> Set{Int}(), on_buffer, b), q)
         end
-        foreach(call -> union!(padded, Int[array(role) for role in call.padded]), stage)
+        foreach(call -> union!(padded, Int[array(role) for role in call.padded if !(role isa UnusedArgument)]), stage)
         # Tiles that overlap are not stored into a buffer that they are computed from.
         if any(call -> any(m -> m.access.kind === :store && has_overlap(m), call.plan.mappings), stage)
             s.buffers[3] in (s.buffers[1:2]..., s.argument_buffers..., s.more_buffers...) && return false
@@ -2538,7 +2911,8 @@ function arrays_share(infos::Vector{StageInfo}, calls::Vector{Vector{FusedStage}
         end
         push!(stored, s.buffers[3])
     end
-    packs = count(call -> call.packed !== nothing, Iterators.flatten(calls))
+    packs = count(call -> call.packed !== nothing, Iterators.flatten(calls)) +
+        length(setdiff(Any[role for call in Iterators.flatten(calls) for role in call.roles if role isa UnusedArgument], keys(stand_ins(infos, calls))))
     sum(length, values(on_buffer); init = 0) + packs < TILE_BUFFERS || return false
     return all(arrays -> length(arrays) == 1 || isdisjoint(arrays, padded), values(on_buffer))
 end
@@ -2556,13 +2930,17 @@ struct TilePlan
     packed::Vector{NPUArray}
 end
 
+# The bytes of stack that a core is to have on a shared design, whose code of several functions
+# keeps more there than that of one launch: 4032 for the example with weights in low precision.
+const SHARED_STACK = 4608
+
 """
     shared_tile_design(runs, base; compiling) -> SharedDesign
 
 The [`IRON.SharedDesign`](@ref) of tile kernels for the statements `runs` that
 a dry run recorded, with the kernels of `base` first: one design of the
 kernels of all their launches that tile kernels run (see `TILE_DRAFT`). The
-tiles are made smaller until the cores have room for those of all kernels. It
+tiles are made smaller until the cores have room for those of all kernels and the stack. It
 is compiled here unless `compiling` is `nothing`; code that is too much for a
 core is an error.
 """
@@ -2572,6 +2950,7 @@ function shared_tile_design(runs::Vector{Vector{Statement}}, base::Union{Nothing
     )
     kept = base === nothing ? Pair{TileKernel, Vector{KernelSource}}[] : (base.tiles::SharedTiles).sources
     generic = shape_generic()
+    tried = UInt[]
     for index in eachindex(OWN_TILE_LIMITS)
         kernels = TileKernel[]
         sources = Dict{UInt, Vector{KernelSource}}()
@@ -2589,13 +2968,21 @@ function shared_tile_design(runs::Vector{Vector{Statement}}, base::Union{Nothing
             known === nothing ? push!(found, kernel => made) : (found[known] = kernel => unique(source_key, [last(found[known]); made]))
         end
         shared = SharedTiles(found)
+        last_choice = index == length(OWN_TILE_LIMITS)
+        # The same kernels as those of the choice before, which did not fit.
+        ids = map(kernel_identity, shared.design)
+        (ids == tried && !last_choice) && continue
+        tried = ids
         try
-            kernels_design(shared.kernels)
+            stack = kernels_design(shared.design).stack
+            (stack < SHARED_STACK && !last_choice) && continue
+            compiling === nothing || built_tile_design(shared.design; small = true)
         catch e
-            (e isa KernelError && index < length(OWN_TILE_LIMITS)) || rethrow()
+            e isa ProgramOverflow && throw(unfit_error(shared.design, e))
+            e isa Union{KernelError, StackShortfall} || rethrow()
+            last_choice && (e isa StackShortfall ? throw(unfit_error(shared.design, e)) : rethrow())
             continue
         end
-        compiling === nothing || compiled_tile_design(shared.kernels)
         id = Threads.atomic_add!(SHARED_DESIGNS, 1) + 1
         return SharedDesign(id, 0, false, DataType[], Union{Nothing, Epilogue}[], false, shared)
     end
@@ -2611,8 +2998,8 @@ function columns_plan(run::TileRun, arrays::Vector{NPUArray})
     shared = shared_tiles()
     key = (
         :tiles, map(s -> kernel_identity(s.kernel), stages), map(s -> s.grid, stages), map(s -> s.arrays, stages),
-        map(size, arrays), map(eltype, arrays), map(p -> p.kernel, run.packed), run.cols,
-        shared === nothing ? nothing : map(kernel_identity, shared.kernels),
+        map(size, arrays), map(eltype, arrays), map(p -> p isa PackedWeights ? p.kernel : p, run.packed), run.cols,
+        shared === nothing ? nothing : map(kernel_identity, shared.design),
     )
     return once!(PLANS, key; keep = !isnothing) do
         kernels = unique(kernel_identity, TileKernel[s.kernel for s in stages])
@@ -2625,7 +3012,7 @@ function columns_plan(run::TileRun, arrays::Vector{NPUArray})
                 )
                 built_tile_design(kernels; rows, held = rows ? stages_held(kernels, stages, map(size, arrays)) : 1)
             else
-                compiled_tile_design(shared.kernels)
+                compiled_tile_design(shared.design)
             end
         catch e
             # The stages are made again: of kernels that are too much code
@@ -2640,15 +3027,20 @@ function columns_plan(run::TileRun, arrays::Vector{NPUArray})
             end
             return nothing
         end
-        packed = NPUArray[fill!(NPUArray{BFloat16}(undef, 16, weight_columns(p.kernel)), padding_value(BFloat16, :Zero)) for p in run.packed]
+        packed = NPUArray[packed_array(p) for p in run.packed]
         TilePlan(ReentrantLock(), new_launch(stages, NPUArray[arrays; packed], design; whole_stores = true), packed)
     end
 end
+
+# The array of a launch's own for what is packed, or for no use.
+packed_array(p::PackedWeights) = fill!(NPUArray{BFloat16}(undef, 16, weight_columns(p.kernel)), padding_value(BFloat16, :Zero))
+packed_array(p::UnusedArgument) = fill!(NPUArray{p.type}(undef, p.size...), zero(p.type))
 
 # Pack the weights of the launch `run` into the arrays `packed` of its plan,
 # from the `arrays` and the `numbers` of the launch.
 function pack_weights!(packed::Vector{NPUArray}, run::TileRun, arrays::Vector{NPUArray}, numbers::Vector{Any})
     for (p, columns) in zip(run.packed, packed)
+        p isa PackedWeights || continue
         w = arrays[p.w]
         host_read!(w)
         values = map(p.arguments) do q

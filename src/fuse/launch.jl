@@ -772,7 +772,7 @@ end
 function lower_launch!(ir::RegionIR.IR, group::Vector{RegionIR.Op}, fused, infos::Vector{StageInfo}, arrays::Vector{Int}, numbers::Vector{Int})
     fused === nothing && return nothing
     lowered = RegionIR.Op[op for (s, calls) in zip(group, fused) for op in lower_stage!(ir, s, calls)]
-    return read_launch(ir, lowered, arrays, numbers)
+    return read_launch(ir, lowered, arrays, numbers, stand_ins(infos, fused))
 end
 
 # The plan of `launch`, which is compiled the first time one of its kind is
@@ -874,7 +874,7 @@ function run_tiles!(launch::Launch, tiles, arrays::Vector{Any}, numbers::Vector{
     plan = tile_plan!(launch, given)
     plan === nothing && return false
     mine_numbers = numbers[launch.numbers]
-    floats = Float32[sent_number(mine_numbers[q]) for q in tiles.floats]
+    floats = Float32[q == 0 ? 0.0f0 : sent_number(mine_numbers[q]) for q in tiles.floats]
     @lock plan.lock begin
         pack_weights!(plan.packed, tiles, given, mine_numbers)
         define_results!(launch.stages, mine)

@@ -2564,12 +2564,94 @@ shared_scale(x) = 2.0f0 * x
         mode = Base.invokelatest(() -> IRON.shared(IRON.shared_mode, tiles))
         @eval shared_scale(x) = 3.0f0 * x
         new = Base.invokelatest(() -> map(kernels_of, (scaled!, plain!)))
-        @test old[1] != new[1] && old[2] == new[2]
-        @test tiles.tiles.ids == Set([new[1]; new[2]]) && length(tiles.tiles.kernels) == 2
+        # Both functions are in the one kernel of the design.
+        @test old[1] == old[2] && new[1] == new[2] && old[1] != new[1]
+        @test map(IRON.kernel_identity, tiles.tiles.design) == new[1] && length(tiles.tiles.kernels) == 2
         @test Base.invokelatest(() -> IRON.shared(IRON.shared_mode, tiles)) != mode
         # A design that adds to this one has the function as it is now.
         more = Base.invokelatest(() -> IRON.SharedDesign(() -> plain!(), tiles; compiling = nothing))
         @test more.tiles.ids == tiles.tiles.ids
         @eval shared_scale(x) = 2.0f0 * x
     end
+end
+
+@testset "one kernel for the stages of a shared design" begin
+    T = BFloat16
+    N = Dict(n => (x = host_array(T, 512, n), y = host_array(T, 1536, n), z = host_array(T, 512, n), u = host_array(T, 128, n)) for n in (16, 64, 128, 256))
+    W1, b1, W2, c2, D = host_array(T, 1536, 512), host_array(T, 1536), host_array(T, 512, 1536), host_array(T, 512), host_array(T, 512, 512)
+    W3 = host_array(T, 128, 512)
+    biased!(a) = @fuse a.y .= T.(relu.(W1 * a.x .+ b1))
+    plain!(a) = @fuse a.u .= T.(tanh.(W3 * a.x))
+    scaled!(a, s) = @fuse a.u .= T.(s .* (W3 * a.x))
+    added!(a) = @fuse a.z .= T.(D * a.x .+ W2 * a.y .+ c2)
+    # Over rows, where all kernels can be, and over columns.
+    for rows in (true, false)
+        Base.ScopedValues.with(IRON.ON_TILES => true, IRON.TILE_ROWS => rows) do
+            design = IRON.SharedDesign(; compiling = nothing) do
+                biased!(N[16]); plain!(N[16]); scaled!(N[16], 2.0f0); added!(N[16])
+            end
+            # Four stages on two kernels: one for a product, one for a sum of two.
+            @test length(design.tiles.kernels) == 4 && length(design.tiles.design) == 2
+            @test all(k -> IRON.written_kernel(k.f) === IRON.fused_shared!, design.tiles.design)
+            stage_of(f) = only(only(IRON.shared(() -> last(IRON.schedule(queued(f))), design)).tiles.stages)
+            ids = map(IRON.kernel_identity, design.tiles.design)
+            program(stage) = get(IRON.SAME_PROGRAM, IRON.kernel_identity(stage.kernel), IRON.kernel_identity(stage.kernel))
+            for (n, a) in N
+                stages = map(stage_of, (() -> biased!(a), () -> plain!(a), () -> scaled!(a, 2.0f0), () -> added!(a)))
+                @test all(s -> program(s) in ids, stages)
+                @test program(stages[1]) == program(stages[2]) == program(stages[3]) != program(stages[4])
+                # The number of its function is the last integer of a launch.
+                @test sort([last(s.integers) for s in stages[1:3]]) == [1, 2, 3]
+                # The tiles that a core has of the columns make up all of them.
+                for s in stages
+                    tm, tn, held, forms, (over_bands, step) = IRON.kernel_tiles(s.kernel)
+                    blocks = s.integers[1]
+                    @test s.integers[2] * IRON.CORE_ROWS == step <= held * IRON.CORE_ROWS
+                    @test tn * step * (over_bands ? blocks : s.grid[2]) == n
+                end
+            end
+            @test IRON.over_rows(design.tiles.design) == rows
+            # The cores of a row are sent the same `x` over rows, which has the columns in blocks.
+            many = (x = host_array(T, 512, 2048), y = host_array(T, 1536, 2048))
+            rows && @test first(last(IRON.kernel_tiles(stage_of(() -> biased!(many)).kernel)))
+            # More columns are more tiles for a core.
+            @test last(last(IRON.kernel_tiles(stage_of(() -> biased!(N[16])).kernel))) == IRON.CORE_ROWS
+            @test last(last(IRON.kernel_tiles(stage_of(() -> biased!(N[128])).kernel))) > IRON.CORE_ROWS
+            # What a function has no argument for is sent as zeros of the size of the stage.
+            launch = only(IRON.shared(() -> last(IRON.schedule(queued(() -> plain!(N[16])))), design))
+            @test any(p -> p isa IRON.UnusedArgument && first(p.size) == 128, launch.tiles.packed)
+            rows && return
+            # Many groups of columns are three transfers each, that of the results first, and what a
+            # column is sent again for every band is one transfer that repeats.
+            tiles = IRON.kernels_design(design.tiles.design)
+            function transfers(f, sizes)
+                stage = stage_of(f)
+                plan = IRON.plan_launch(stage.kernel; sizes, stage.grid, stage.integers)
+                of = Dict(a => b for (b, a) in enumerate(stage.kernel.arrays))
+                launch = IRON.StageLaunch(findfirst(==(program(stage)), ids), plan, of, Dict(a => 0 for a in keys(of)))
+                lengths = fill(IRON.header_layout(tiles, 1).length, IRON.TILE_BUFFERS)
+                foreach(((b, size),) -> lengths[b] = prod(size), enumerate(sizes))
+                shims = Dict(string(name, c) => c - 1 for name in ("own_in", "shared_in", "out_out") for c in 1:8)
+                sequence = IRON.launch_program(tiles, [launch], lengths, Type[fill(T, IRON.TILE_BUFFERS)...]; shims).runtime.sequence
+                @test waits_in_order(sequence)
+                return stage, filter(op -> op isa IRON.Transfer && endswith(op.endpoint.fifo.name, "1"), sequence)
+            end
+            stage, found = transfers(() -> biased!(many), ((1536, 2048), (1536, 512), (512, 2048), (1536,)))
+            groups = stage.integers[1] * 3
+            @test length(found) == 1 + 3 * groups && found[2].endpoint.fifo.name == "out_out1"
+            tall = (W = host_array(T, 2048, 512), b = host_array(T, 2048), y = host_array(T, 2048, 16))
+            _, found = transfers(() -> (@fuse tall.y .= T.(relu.(tall.W * N[16].x .+ tall.b))), ((2048, 16), (2048, 512), (512, 16), (2048,)))
+            @test length(found) == 4 && [t.repeat for t in found if t.endpoint.fifo.name == "own_in1"] == [1, 4]
+        end
+    end
+end
+
+@testset "kernels that are the same program" begin
+    first_tile(y, x, tiles) = (IRON.NPUTile.store(y, (IRON.NPUTile.bid(1),), IRON.NPUTile.load(x, (IRON.NPUTile.bid(1),), (64,)) .+ 1.0f0); nothing)
+    next_tile(y, x, tiles) = (IRON.NPUTile.store(y, (IRON.NPUTile.bid(1),), IRON.NPUTile.load(x, (IRON.NPUTile.bid(1) + 1,), (64,)) .+ 1.0f0); nothing)
+    other_sum(y, x, tiles) = (IRON.NPUTile.store(y, (IRON.NPUTile.bid(1),), IRON.NPUTile.load(x, (IRON.NPUTile.bid(1),), (64,)) .+ 2.0f0); nothing)
+    kernel(f, tiles) = IRON.tile_kernel(f, Tuple{IRON.NPUTile.TileArray{Float32, 1}, IRON.NPUTile.TileArray{Float32, 1}, typeof(IRON.Constant(tiles))})
+    @test IRON.same_core_code(kernel(first_tile, 1), kernel(first_tile, 2))
+    @test IRON.same_core_code(kernel(first_tile, 1), kernel(next_tile, 1))
+    @test !IRON.same_core_code(kernel(first_tile, 1), kernel(other_sum, 1))
 end

@@ -196,6 +196,29 @@ const TILE_DESIGNS = Dict{Any, CompiledTileDesign}()
 
 kernel_identity(kernel::TileKernel) = kernel.id
 
+# Kernels that differ from another one in the indices of their tiles only, which the cores do not
+# compute (see `same_core_code`): the identities of both. A design that runs the other one runs
+# these. Used with `TILE_KERNELS_LOCK` held.
+const SAME_PROGRAM = Dict{UInt, UInt}()
+
+# Whether two kernels are the same code but for the indices of their loads and stores, which are
+# the host's to compute. Changes the IR of both.
+function same_core_code(a::TileKernel, b::TileKernel)
+    for ir in (a.ir, b.ir)
+        uses = RegionIR.Use[]
+        RegionIR.walk(ir) do op
+            append!(uses, Iterators.filter(u -> is_index_use(ir, u), (RegionIR.Use(op, i) for i in eachindex(collect(RegionIR.operands(ir, op))))))
+        end
+        foreach(u -> RegionIR.setoperand!(ir, u, RegionIR.Literal(1)), uses)
+        RegionIR.dce!(ir)
+        # What the tiles are is in the type of an argument that nothing uses.
+        for v in RegionIR.arguments(ir, RegionIR.ROOT)
+            isempty(RegionIR.uses(ir, v)) && RegionIR.settype!(ir, v, Nothing)
+        end
+    end
+    return RegionIR.isequivalent(a.ir, b.ir)
+end
+
 """
     compiled_tile_design(kernels; held = 1) -> CompiledTileDesign
 
@@ -489,7 +512,8 @@ stages_held(kernels::Vector{TileKernel}, stages::Vector{TileStage}, sizes::Vecto
 # The kind that the kernel of each of `stages` is in `design`.
 function stage_kinds(design::CompiledTileDesign, stages::Vector{TileStage})
     return map(stages) do stage
-        get(design.kinds, kernel_identity(stage.kernel)) do
+        id = kernel_identity(stage.kernel)
+        get(design.kinds, @lock(TILE_KERNELS_LOCK, get(SAME_PROGRAM, id, id))) do
             throw(KernelError("the design of this launch was not made for the tile kernel `$(stage.kernel.f)` with these argument types"))
         end
     end

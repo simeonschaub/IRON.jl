@@ -1675,7 +1675,8 @@ if npu_present()
                 end
                 @test IRON.run_counts().fallbacks == 0
                 ran = [s.kernel.id for l in Iterators.flatten(values(IRON.SCHEDULES)) for s in l.tiles.stages]
-                @test length(ran) == 4 && issubset(ran, design.tiles.ids)
+                programs = map(id -> get(IRON.SAME_PROGRAM, id, id), ran)
+                @test length(ran) == 4 && issubset(programs, map(IRON.kernel_identity, design.tiles.design))
                 # A launch that the dry run did not record has no kernels in the design.
                 other(x, W) = @fuse BFloat16.(tanh.(W * x))
                 @test_throws "recorded no launch whose tile kernels" quiet() do
@@ -1683,6 +1684,29 @@ if npu_present()
                 end
             end
             IRON.empty_plans!()
+            # Functions with and without arguments, and sums of products, on
+            # one design, for batches of other sizes than those of its dry run.
+            stages(x, W1, b1, W2, W3, b3, s) = begin
+                h = @fuse BFloat16.(relu.(W1 * x .+ b1))
+                l = @fuse BFloat16.(s .* (W2 * h))
+                h, l, @fuse(BFloat16.(W3 * x .+ W2 * h .+ b3)), @fuse(W3 * l)
+            end
+            for (K, M) in ((128, 512), (512, 200))
+                given = map(NPUArray, (noise(M, K), noise(M), noise(K, M), noise(K, K), noise(K)))
+                batches = Dict(N => NPUArray(noise(K, N)) for N in (4, 16, 48, 128, 256))
+                expected = Dict(N => quiet(() -> map(Array, stages(x, given..., 0.5f0))) for (N, x) in batches)
+                IRON.empty_plans!()
+                on_tile_kernels() do
+                    design = quiet(() -> IRON.SharedDesign(() -> stages(batches[16], given..., 1.0f0)))
+                    for (N, x) in batches
+                        ys = quiet(() -> IRON.shared(() -> map(Array, stages(x, given..., 0.5f0)), design; strict = true))
+                        for (y, e) in zip(ys, expected[N])
+                            @test y ≈ e rtol = 0.01
+                        end
+                    end
+                end
+                IRON.empty_plans!()
+            end
             # Layers whose weights have no number of columns in common: tiles
             # of one size for all, in parts that overlap.
             for (N, templates) in [(1, [IRON.fused_bands_parts!, IRON.fused_bands_parts!, IRON.fused_columns_parts!]), (1024, [IRON.fused_bands_groups!, IRON.fused_bands_groups!, IRON.fused_columns_parts!])]

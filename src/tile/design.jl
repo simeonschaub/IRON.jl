@@ -1130,14 +1130,19 @@ function header_words(design::TileDesign, stages::Vector{StageLaunch})
     floats = Vector{Vector{Int}}[]
     for (index, stage) in enumerate(stages)
         plan = design.plans[stage.kind]
-        ir = plan.kernel.ir
+        # The stage may be on another kernel with the same program (see `SAME_PROGRAM`).
+        kernel = stage.plan.kernel
+        ir = kernel.ir
+        values = kernel === plan.kernel ? plan.fields : first(launch_values(ir, index_only_ops(ir)))
+        map(v -> RegionIR.type(ir, v), values) == map(v -> RegionIR.type(plan.kernel.ir, v), plan.fields) ||
+            throw(KernelError("the tile kernel `$(kernel.f)` is not the program that its design has for it"))
         # The field that each `Float32` argument of the kernel is, if the cores use it.
-        float_fields = Int[something(findfirst(v -> root_argument(ir, v) == arg + 2, plan.fields), 0) for arg in plan.kernel.floats]
+        float_fields = Int[something(findfirst(v -> root_argument(ir, v) == arg + 2, values), 0) for arg in kernel.floats]
         places = [Int[] for _ in float_fields]
         push!(floats, places)
-        fields = map(enumerate(plan.fields)) do (i, v)
+        fields = map(enumerate(values)) do (i, v)
             i in float_fields && return Int32(0)
-            header_word(RegionIR.type(ir, v), launch_value(stage.plan.values, v), plan.kernel.f)
+            header_word(RegionIR.type(ir, v), launch_value(stage.plan.values, v), kernel.f)
         end
         grid = stage.plan.reach
         if design.rows

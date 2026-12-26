@@ -319,7 +319,11 @@ are the reference. In outline:
   launches.
 - With `ON_TILES[]` on, a [`SharedDesign`](@ref) is a design of tile kernels
   ([`shared_tile_design`](@ref)): the kernels that the stages of the dry run
-  are, in one design.
+  are, in one design. Stages that differ in their functions only are one kernel
+  ([`SharedFunctions`](@ref)), whose header says which function a launch wants,
+  so that the code of the product is there once
+  ([`fused_shared!`](@ref)). Where its tiles are, over bands of rows or over
+  groups of columns, is the choice of each launch.
 
 ## The designs of products and convolutions
 
