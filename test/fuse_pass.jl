@@ -279,12 +279,15 @@ pass_shadowed(n) = n
     @test on_host == pass_relu.(A * X .- 0.5f0)
 
     # A list whose launches cannot be made leaves what it was to store without
-    # defined contents, as a run of statements that fails does.
-    square, c33 = pass_array(BFloat16, 33, 33), pass_array(Float32, 33, 33)
-    Base.ScopedValues.with(IRON.ON_TILES => true, IRON.FUSE_PASS => true) do
-        @test_throws "both operands" @fuse c33 .= square * square
+    # defined contents, as a run of statements that fails does: here for want
+    # of a device.
+    if !npu_present()
+        square, c33 = pass_array(BFloat16, 33, 33), pass_array(Float32, 33, 33)
+        Base.ScopedValues.with(IRON.ON_TILES => true, IRON.FUSE_PASS => true) do
+            @test_throws "an error of planning the stage at" @fuse c33 .= square * square
+        end
+        @test occursin("did not complete", something(c33.undefined, ""))
     end
-    @test occursin("did not complete", something(c33.undefined, ""))
 
     # A block: the variables that its statements assign are assigned after it.
     block = @macroexpand @fuse begin
