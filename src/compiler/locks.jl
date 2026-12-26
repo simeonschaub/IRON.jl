@@ -181,3 +181,11 @@ Base.showerror(io::IO, err::CloseLocks) = print(
 # The on-disk record that the lock instructions of a design are too close: the
 # namespace of the object cache, for the message of a `CloseLocks`.
 const LOCKS_NAMESPACE = "IRON/close-locks"
+
+# The number of the check, counted up when it changes what it finds.
+const LOCKS_CHECK = 1
+
+# What the record of the design of `key` (see `design_key`) is kept under: it is
+# that of this check and of the flags of the second build, so that a design is
+# built and checked again once either changes. Built designs keep their keys.
+locks_key(key) = ObjCache.keyhash(1, LOCKS_CHECK, LOCK_CYCLES, join(LOCK_FLAGS, '\0'), key...)

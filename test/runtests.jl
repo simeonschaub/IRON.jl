@@ -1580,7 +1580,9 @@ end
             drain!(rt, consumer(fo), 2)
             program, peano, flags = Program(npu2, rt, [T, T]), IRON.AIE_LLVM_Toolchain_jll.artifact_dir, ["--no-such-flag"]
             key = IRON.design_key(IRON.generate_mlir(program), peano, flags)
-            IRON.ObjCache.put!(IRON.LOCKS_NAMESPACE, IRON.ObjCache.keyhash(1, key...), Vector{UInt8}("`acq` after `rel`"))
+            # The record is one of the check as it is: another check builds the design again.
+            @test IRON.locks_key(key) != IRON.ObjCache.keyhash(1, key...)
+            IRON.ObjCache.put!(IRON.LOCKS_NAMESPACE, IRON.locks_key(key), Vector{UInt8}("`acq` after `rel`"))
             @test_throws "cycles apart, with which the core can compute wrong values or hang: `acq` after `rel`" IRON.compile(program; workdir = dir, flags)
             @test !isfile(joinpath(dir, "aiecc.log"))
         end

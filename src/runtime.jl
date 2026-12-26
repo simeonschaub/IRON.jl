@@ -465,11 +465,11 @@ function compile(
     key = design_key(mlir, peano, flags)
     cache &= key !== nothing
     # Whether the cores hold the code and their lock instructions keep their distance
-    # is the same with and without a checkpoint.
+    # is the same with and without a checkpoint. The latter is kept under `locks_key`.
     failure_key = cache ? ObjCache.keyhash(1, key...) : nothing
     known = cache ? ObjCache.get(OVERFLOW_NAMESPACE, failure_key) : nothing
     known === nothing || throw(unpack_overflow(known))
-    close = cache ? ObjCache.get(LOCKS_NAMESPACE, failure_key) : nothing
+    close = cache ? ObjCache.get(LOCKS_NAMESPACE, locks_key(key)) : nothing
     close === nothing || throw(CloseLocks(String(copy(close))))
     # What `aiecc` says of this build is read from its log, and thrown outside
     # the `catch`, so that the failed tool is not shown as the cause.
@@ -483,7 +483,7 @@ function compile(
             build()
         end
     catch err
-        err isa CloseLocks && cache && ObjCache.put!(LOCKS_NAMESPACE, failure_key, Vector{UInt8}(err.message))
+        err isa CloseLocks && cache && ObjCache.put!(LOCKS_NAMESPACE, locks_key(key), Vector{UInt8}(err.message))
         overflow = err isa CloseLocks ? nothing : program_overflow(log)
         overflow === nothing && rethrow()
         UInt8[]
