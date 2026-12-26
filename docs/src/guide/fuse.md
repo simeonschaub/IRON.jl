@@ -67,6 +67,10 @@ The products run when the function returns. Errors appear there too.
 
 ## What a fused function holds
 
+This section holds with `IRON.FUSE_PASS` and `IRON.ON_TILES` both on, which
+they are not by default; without them a function under `@fuse` holds any code,
+and what it collected also runs as soon as the host needs one of the arrays.
+
 A function under `@fuse` holds:
 
 - stores of matrix products, convolutions and broadcasts over arrays of the
@@ -83,14 +87,14 @@ call is one list of stages, launched when it returns.
 
 A fused function is one list of stages, which the types of its arguments
 give. A stage can therefore not stand in a branch on a value (`if training`),
-in a `while` loop, in a loop over a `Vector` or a range, or in a loop with
-`break` or `continue`. A `for` loop over a tuple, or over `zip` or `enumerate`
-of tuples, that is written in the fused function itself is a stage for each
-element, whether the elements have one type or several; `foreach`, `foldl`
-and `map` are not, so write the loop. What a type decides,
-such as a method for each kind of layer or a function passed as an argument,
-is no branch. Anything else is decided in the function that calls the fused
-one.
+in a `try`, in a `while` loop, or in a loop over a `Vector` or a range. A
+`for` loop over a tuple or a named tuple, or over `zip`, `enumerate` or
+`pairs` of those, is a stage for each element, whether the elements have one
+type or several, as the body is compiled once for each element. `foreach`,
+`foldl` and `map` are that for a few elements only, so write the loop. What a
+type decides, such as a method for each kind of layer or a function passed as
+an argument, is no branch. Anything else is decided in the function that calls
+the fused one.
 
 The types of what a fused function computes with must be known from the
 types of its arguments. Pass the arrays themselves, or a tuple, a named tuple
@@ -109,6 +113,11 @@ end
 layers = ((W = W1, b = b1), (W = W2, b = b2), (W = W3, b = b3))
 forward!((h1, h2, y), layers, x)    # one launch
 ```
+
+An array of the host among those of the NPU is an error that names the line:
+wrap it in `NPUArray` before the call. So is a variable that is assigned more
+than once and used by a closure or a `do` block, whose type Julia does not
+know, and reading a global variable that is no constant.
 
 A function that keeps its layers in a `Vector`, or in a field without a
 type, is no fused function: take `@fuse` off it and leave it on the functions
