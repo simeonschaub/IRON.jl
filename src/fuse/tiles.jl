@@ -2430,7 +2430,9 @@ end
 const ORDERED_TIME = 5.0e-5
 const QUEUED_TRANSFERS = 8
 # The same for a stage whose groups of columns are on all cores
-# ([`fused_spread_columns!`](@ref)): 32 to 784 transfers took 13 to 14 us each.
+# ([`fused_spread_columns!`](@ref)): 32 to 784 transfers took 13 to 14 us each. A sum of
+# products takes no more: with 50 us each, launches of 128 columns were on 8 columns of the
+# array, where 4 took 10.5 ms rather than 16.7 with the time to load their designs.
 const SPREAD_ORDERED_TIME = 1.33e-5
 
 """
@@ -2495,7 +2497,8 @@ function launch_transfers(calls::Vector{Vector{FusedStage}}, enough::Int = typem
             piece = max(piece, maximum(t -> length(t[2]), script.transfers; init = 0))
             started = share.rounds * length(script.transfers)
             if script.ordered && !rows && started > QUEUED_TRANSFERS
-                waits += (spread ? SPREAD_ORDERED_TIME : ORDERED_TIME) * started
+                quick = spread || written_kernel(call.kernel.f) === fused_sum_columns!
+                waits += (quick ? SPREAD_ORDERED_TIME : ORDERED_TIME) * started
                 # This time of a stage on all cores has that of its parts in it.
                 spread && (parts -= counted)
             end
