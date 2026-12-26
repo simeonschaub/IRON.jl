@@ -230,9 +230,13 @@ for a vector that fills a 512-bit register: 64 lanes of 8 bits, 32 of 16 or 16 o
 32. Other vectors and unsigned lanes are rejected when the kernel is compiled,
 and there is no `>>>`.
 
-The shift is a pair of vector instructions, through an accumulator and the
-narrowing of [`vsrs`](@ref). A core with one therefore has the rounding of a core
-with a `vsrs`, also for its `BFloat16` results.
+The result is rounded down, as that of `>>` on a number is: `-1 >> 1` is `-1`.
+The shift is three vector instructions: the bits that it drops are cleared, and
+the rest goes through an accumulator and the narrowing of [`vsrs`](@ref), which
+then has nothing to round. So `>>` gives the same values next to a `vsrs` or a
+saturating `clamp`, which round halves upwards. A core with a `>>` has the
+rounding of a core with a `vsrs` for all else it rounds, its `BFloat16` results
+included.
 """
 Base.:>>(a::Vec{N, T}, n::Integer) where {N, T} = vshr(a, Vec{N, T}(n))
 

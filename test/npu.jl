@@ -138,6 +138,19 @@ function product_of_parts!(y, W, x, turned)
     return nothing
 end
 
+# `a >> 3` in a core that also narrows `b` with `vsrs`, which rounds halves
+# upwards: the shifted lanes first, then the narrowed ones.
+function shifted_and_narrowed!(a::Tile{T, Tuple{N}}, b::Tile{Int32, Tuple{N}}, o::Tile{T, Tuple{M}}) where {T, N, M}
+    vstore!(vload(Vec{N, T}, a, 1) >> 3, o, 1)
+    vstore!(vsrs(Vec{N, T}, vload(Vec{N, Int32}, b, 1), Int32(2)), o, N + 1)
+    return nothing
+end
+function shifted_and_narrowed!(a::Tile{Int32, Tuple{16}}, b::Tile{Int32, Tuple{16}}, o::Tile{Int16, Tuple{32}})
+    vstore!(clamp(vload(Vec{16, Int32}, a, 1) >> 3, Int16), o, 1)
+    vstore!(vsrs(Vec{16, Int16}, vload(Vec{16, Int32}, b, 1), Int32(2)), o, 17)
+    return nothing
+end
+
 # 2 where `a < b`, 1 where `a == b` and 0 elsewhere.
 function orders!(a::Tile{BFloat16, Tuple{N}}, b::Tile{BFloat16, Tuple{N}}, o::Tile{BFloat16, Tuple{N}}) where {N}
     V = Vec{N, BFloat16}
@@ -631,6 +644,16 @@ if npu_present()
                 a[1:4] .= (typemin(T), typemax(T), T(-1), T(7))
                 c = run_on_core(shifted_right!, a, b, Tile{T, Tuple{N}})
                 @test c == @. xor(a >> 3, b >> 1)
+            end
+            # A shift rounds down next to a narrowing that rounds halves upwards.
+            for (T, N) in ((Int8, 64), (Int16, 32), (Int32, 16))
+                a, b = rand(rng, T(-100):T(100), N), rand(rng, Int32(-100):Int32(100), N)
+                a[1:4] .= (4, -4, 12, -12)
+                b[1:4] .= (2, -2, 6, -6)
+                O = T === Int32 ? Int16 : T
+                c = run_on_core(shifted_and_narrowed!, a, b, Tile{O, Tuple{2N}})
+                @test c[1:N] == a .>> 3
+                @test c[(N + 1):end] == (b .+ 2) .>> 2
             end
         end
     end
