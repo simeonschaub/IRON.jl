@@ -219,6 +219,15 @@ The functions that a broadcast can apply are those that work on vectors
 ([Functions of numbers on lanes](@ref)). Any other is an error that names the
 function and the element type.
 
+A broadcast computes as many rows of a column at a time as fill a vector
+register with its widest element type: 64 of `Int8`, 32 of `Int16` and of
+`BFloat16`, 16 of the others. Every operand, every intermediate result and a
+number before and after its conversion count, so `Int8.(sums .>> 8)` of
+`Int32` sums takes 16. It takes fewer where the rows of the tile are no
+multiple of that, and 16 where a function has a method for a `Vec` of 16 lanes
+only. With narrow elements, give a tile 64 rows, or 32, and keep the widening
+out of the expressions that do not need it.
+
 **New tiles are usually free.** Tiles are values, but a core copies only
 where an old value is still used afterwards. A loaded tile is the memory the
 data arrived in. `acc = muladd(w, x, acc)` and `acc = acc .+ t` compute in the

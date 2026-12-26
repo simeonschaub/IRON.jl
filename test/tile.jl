@@ -662,6 +662,19 @@ module TileKernels
         return nothing
     end
 
+    # A broadcast over tiles of any element type, by a function of two tiles.
+    function broadcast_of!(y, a, b, f, tiles)
+        j = nt.bid(1)
+        nt.store(y, (1, j), f(nt.load(a, (1, j), tiles), nt.load(b, (1, j), tiles)))
+        return nothing
+    end
+    relu_sum(a, b) = max.(a .+ b, zero(eltype(a)))
+    difference(a, b) = abs.(a .- b)
+    scaled_sum(a, b) = a .* 0.5f0 .+ b
+    narrowed_sum(a, b) = Int8.(a .+ b)
+    doubled16(a, b) = twice16.(a) .+ b
+    twice16(v::IRON.Vec{16}) = v + v
+
     # Three broadcasts one after the other: the first is read by the other
     # two, and the second also takes a number for each column.
     function chained!(y, a, b, c, s::Float32, tiles)
@@ -1299,6 +1312,40 @@ end
         @test !any(values(plan.inserted)) && length(plan.tiles) == 1
     end
 
+    @testset "lanes of a broadcast" begin
+        # The lanes of the vectors of the broadcast of `f` over tiles of `T`.
+        function lanes(f, T, shape; O = T)
+            A = nt.TileArray{T, 2}
+            kernel = IRON.tile_kernel(
+                TileKernels.broadcast_of!, Tuple{nt.TileArray{O, 2}, A, A, typeof(nt.Constant(f)), typeof(nt.Constant(shape))}
+            )
+            found = Int[]
+            IRON.RegionIR.walk(kernel.ir) do op
+                for result in IRON.RegionIR.results(kernel.ir, op)
+                    V = IRON.RegionIR.type(kernel.ir, result)
+                    V isa DataType && V <: IRON.Vec && push!(found, IRON.lanes(V))
+                end
+            end
+            return only(unique(found))
+        end
+        # As many as fill a vector register with the widest element type.
+        @test lanes(TileKernels.relu_sum, Int8, (64, 16)) == 64
+        @test lanes(TileKernels.relu_sum, Int16, (64, 16)) == 32
+        @test lanes(TileKernels.relu_sum, BFloat16, (64, 16)) == 32
+        @test lanes(TileKernels.relu_sum, Float32, (64, 16)) == 16
+        @test lanes(TileKernels.relu_sum, Int32, (64, 16)) == 16
+        @test lanes(TileKernels.difference, Int16, (32, 16)) == 32
+        # Not more than the rows of the tile are a multiple of.
+        @test lanes(TileKernels.relu_sum, Int8, (32, 16)) == 32
+        @test lanes(TileKernels.relu_sum, Int8, (48, 16)) == 16
+        @test lanes(TileKernels.relu_sum, BFloat16, (16, 16)) == 16
+        # A number that is converted and the result count too.
+        @test lanes(TileKernels.scaled_sum, BFloat16, (64, 16)) == 16
+        @test lanes(TileKernels.narrowed_sum, Int32, (64, 16); O = Int8) == 16
+        # A function with a method for 16 lanes only is applied to 16.
+        @test lanes(TileKernels.doubled16, Int8, (64, 16)) == 16
+    end
+
     @testset "products of parts of tiles" begin
         plan(f, T) = (kernel = IRON.tile_kernel(f, T); IRON.core_plan(kernel, IRON.design_streams([kernel])))
         B2 = nt.TileArray{BFloat16, 2}
@@ -1884,6 +1931,16 @@ if npu_present()
             @test isapprox(Array(y), (A .+ 1.0f0) .* repeat(A[:, 1:16:end]; inner = (1, 16)); rtol = 1.0f-6)
             quiet(() -> @npu grid = (4,) TileKernels.doubled_columns!(y, a, nt.Constant((32, 16))))
             @test isapprox(Array(y), 2 .* A; rtol = 1.0f-6)
+        end
+
+        @testset "lanes of a broadcast" begin
+            # 64 lanes of `Int8`, 32 of `Int16` and of `BFloat16`.
+            for (T, f) in ((Int8, TileKernels.relu_sum), (Int16, TileKernels.difference), (BFloat16, TileKernels.relu_sum), (BFloat16, TileKernels.scaled_sum))
+                A, B = T.(rand(rng, -9:9, 64, 64)), T.(rand(rng, -9:9, 64, 64))
+                y, a, b = NPUArray{T}(undef, 64, 64), NPUArray(A), NPUArray(B)
+                quiet(() -> @npu grid = (4,) TileKernels.broadcast_of!(y, a, b, nt.Constant(f), nt.Constant((64, 16))))
+                @test Array(y) == (f === TileKernels.scaled_sum ? BFloat16.(Float32.(A) .* 0.5f0 .+ Float32.(B)) : f(A, B))
+            end
         end
 
         @testset "tiles of two element types, and numbers" begin
