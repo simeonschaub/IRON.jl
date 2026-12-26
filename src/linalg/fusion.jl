@@ -442,7 +442,7 @@ function fused_block(block, mod::Module, source)
     value = gensym(:value)
     parameters = Expr(:tuple, names..., exported...)
     result(body) = isempty(exported) ? body : Expr(:block, :($value = $body), Expr(:tuple, value, exported...))
-    raw = Expr(:->, parameters, Expr(:block, source, result(unrolled_loops(block, Symbol[names..., exported...]))))
+    raw = Expr(:->, parameters, Expr(:block, source, result(block)))
     queued = Expr(:->, parameters, result(fused_body(block)))
     inputs = [
         Expr(:if, Expr(:macrocall, Symbol("@isdefined"), LineNumberNode(0), v), v, Unassigned())
@@ -477,167 +477,9 @@ function argument_names(head)
     return allunique(names) ? names : nothing
 end
 
-# --- loops over tuples --------------------------------------------------------------
-
-"""
-    IRON.unrolled(f, state, iterable) -> state
-
-`state = f(state, x)` for every `x` of `iterable`, which is what `@fuse`
-makes of a `for` loop in the body of a function for the pass over typed code:
-`state` are the variables of the function that the loop uses. For a tuple,
-and for `zip` and `enumerate` of tuples, the calls are written out one after
-another, so that each has the type of its element and a fused function has a
-stage for each; anything else is the loop it was.
-"""
-@generated function unrolled(f::F, state, iterable) where {F}
-    elements = unrolled_elements(iterable, :iterable)
-    body = Expr(:block, Expr(:meta, :inline))
-    if elements === nothing
-        push!(
-            body.args, :(
-                for x in iterable
-                    state = f(state, x)
-                end
-            )
-        )
-    else
-        for x in elements
-            push!(body.args, :(state = f(state, $x)))
-        end
-    end
-    push!(body.args, :(return state))
-    return body
-end
-
-# An expression for each element of `ex`, a value of the type `T`, if the
-# type gives their number.
-function unrolled_elements(@nospecialize(T), ex)
-    if T <: Tuple
-        (T isa DataType && !any(Base.isvarargtype, T.parameters)) || return nothing
-        return Any[:($ex[$i]) for i in 1:fieldcount(T)]
-    elseif T <: Base.Iterators.Enumerate && T isa DataType
-        inner = unrolled_elements(fieldtype(T, :itr), :($ex.itr))
-        inner === nothing && return nothing
-        return Any[:(($i, $(inner[i]))) for i in eachindex(inner)]
-    elseif T <: Base.Iterators.Zip && T isa DataType
-        types = fieldtype(T, :is)
-        (types isa DataType && fieldcount(types) > 0) || return nothing
-        parts = Any[unrolled_elements(fieldtype(types, j), :($ex.is[$j])) for j in 1:fieldcount(types)]
-        any(isnothing, parts) && return nothing
-        # `zip` ends with the shortest.
-        return Any[Expr(:tuple, (part[i] for part in parts)...) for i in 1:minimum(length, parts)]
-    end
-    return nothing
-end
-
-# Whether `ex` leaves a loop or the function, or is a place to jump to.
-function leaves_loop(ex)
-    ex isa Expr || return false
-    ex.head in (:break, :continue, :return, :symbolicgoto, :symboliclabel) && return true
-    ex.head in (:->, :function, :macro, :quote, :inert) && return false
-    Meta.isexpr(ex, :macrocall) && ex.args[1] in (Symbol("@goto"), Symbol("@label")) && return true
-    return any(leaves_loop, ex.args)
-end
-
-# The variables that `ex` assigns in the scope it is in: not those of a
-# loop, a `let`, a `try` or a function inside it, which are their own unless
-# the scope has them already.
-function scope_assigned!(found::Vector{Symbol}, ex, inner::Bool)
-    (ex isa Expr && !is_opaque(ex)) || return found
-    head = ex.head
-    head in (:->, :function, :macro, :generator, :comprehension, :typed_comprehension, :do) && return found
-    if head in (:for, :while, :let, :try)
-        inner && foreach(a -> scope_assigned!(found, a, inner), ex.args)
-        return found
-    elseif head === :local
-        foreach(a -> append!(found, assigned_variables(a isa Expr && a.head === :(=) ? a.args[1] : a)), ex.args)
-    elseif head === :tuple && any(a -> Meta.isexpr(a, :(=), 2), ex.args)
-        foreach(a -> scope_assigned!(found, Meta.isexpr(a, :(=), 2) ? a.args[2] : a, inner), ex.args)
-        return found
-    elseif head === :kw
-        return scope_assigned!(found, ex.args[2], inner)
-    elseif is_assignment(ex)
-        append!(found, assigned_variables(ex.args[1]))
-    end
-    foreach(a -> scope_assigned!(found, a, inner), ex.args)
-    return found
-end
-
-"""
-    unrolled_loops(body, names) -> Expr
-
-`body`, the body of a function with the arguments `names`, with every `for`
-loop made a call of [`IRON.unrolled`](@ref): `for x in xs ... end` becomes
-
-    (a, b) = IRON.unrolled((a, b), xs) do (a, b), x
-        ...
-        (a, b)
-    end
-
-with `a` and `b` the variables of the function that the loop uses, of which
-those that it assigns are assigned from the result. A loop
-stays as it is written if it has a `break`, `continue` or `return`, more than
-one variable to iterate (`for i in a, j in b`), or assigns a variable of the
-function that has no value before the loop.
-"""
-function unrolled_loops(body, names::Vector{Symbol})
-    locals = unique!(vcat(names, scope_assigned!(Symbol[], body, false)))
-    return unrolled_loops!(copy(names), locals, body)
-end
-# `defined` are the variables that have a value where `ex` stands, `locals`
-# all those of the scopes around it.
-function unrolled_loops!(defined::Vector{Symbol}, locals::Vector{Symbol}, ex)
-    (ex isa Expr && !is_opaque(ex)) || return ex
-    head = ex.head
-    head in (:->, :function, :macro, :generator, :comprehension, :typed_comprehension, :do) && return ex
-    if head === :for && length(ex.args) == 2 && Meta.isexpr(ex.args[1], :(=), 2) && !Meta.isexpr(ex.args[1].args[1], :outer)
-        pattern, iterable = ex.args[1].args
-        body = ex.args[2]
-        own = assigned_variables(pattern)
-        # What the loop assigns and a scope around it has: carried from one
-        # time round to the next.
-        carried = filter(v -> v in locals && !(v in own), unique(scope_assigned!(Symbol[], body, true)))
-        inner_locals = unique!(vcat(locals, own, scope_assigned!(Symbol[], body, false)))
-        if !leaves_loop(body) && all(in(defined), carried)
-            iterable = unrolled_loops!(defined, locals, iterable)
-            inside = unrolled_loops!(unique!(vcat(defined, own)), inner_locals, body)
-            # All variables that the loop uses are passed to its body, also
-            # those it only reads: a function that captured one which is
-            # assigned again elsewhere would not know its type.
-            read, bound = Symbol[], Symbol[]
-            free_variables!(read, bound, body)
-            passed = filter(v -> (v in read || v in carried) && !(v in own), unique(defined))
-            state, result, names = gensym(:state), gensym(:state), Expr(:tuple, passed...)
-            f = Expr(:->, Expr(:tuple, state, pattern), Expr(:block, Expr(:local, passed...), :($names = $state), inside, names))
-            isempty(passed) && (f = Expr(:->, Expr(:tuple, state, pattern), Expr(:block, inside, names)))
-            out = Expr(:block, :($result = $unrolled($f, $names, $iterable)))
-            for v in carried
-                push!(out.args, :($v = $result[$(findfirst(==(v), passed))]))
-            end
-            push!(out.args, nothing)
-            return out
-        end
-        return Expr(:for, ex.args[1], unrolled_loops!(unique!(vcat(defined, own)), inner_locals, body))
-    end
-    if head in (:for, :while, :let, :try)
-        # A scope of its own: what it assigns is not the function's afterwards.
-        inner_locals = unique!(vcat(locals, scope_assigned!(Symbol[], ex, true)))
-        inner = copy(defined)
-        return Expr(head, map(a -> unrolled_loops!(inner, inner_locals, a), ex.args)...)
-    end
-    out = Expr(head)
-    for a in ex.args
-        push!(out.args, unrolled_loops!(defined, locals, a))
-        # In order: what a statement assigns has a value for those after it.
-        append!(defined, scope_assigned!(Symbol[], a, false))
-    end
-    return out
-end
-
 # The body of a definition under `@fuse`: as the macro rewrites it, for the
-# queue, and as it is written but for its loops (see `unrolled_loops`), as a
-# function of the arguments of the definition, for the pass over typed code
-# (see `fused`).
+# queue, and as it is written, as a function of the arguments of the
+# definition, for the pass over typed code (see `fused`).
 function fused_definition(head, body, source)
     names = argument_names(head)
     # A signature that is not understood: the body takes its variables as a
@@ -645,7 +487,7 @@ function fused_definition(head, body, source)
     names === nothing && return Expr(:block, source, :($fused(() -> $body, () -> $(fused_body(body)))))
     queued = Expr(:->, Expr(:tuple, names...), fused_body(body))
     # With the line of the definition: the calls in it are found by it.
-    return Expr(:block, source, :($fused($(Expr(:->, Expr(:tuple, names...), unrolled_loops(body, names))), $queued, $(names...))))
+    return Expr(:block, source, :($fused($(Expr(:->, Expr(:tuple, names...), body)), $queued, $(names...))))
 end
 
 # The variables that the expression `ex` reads and that are not its own, in
@@ -810,8 +652,7 @@ only for those.
   assign.
 - An assignment anywhere else in the expression, such as in a branch of an `if`,
   and a `return` are errors when the macro is expanded. This holds for what a
-  macro call in the expression expands to as well, as in `@inbounds x = expr`.
-"""
+  macro call in the expression expands to as well, as in `@inbounds x = expr`."""
 macro fuse(ex)
     # An expression that the macro of another module wrote under `@fuse` with
     # `esc` has the names of the code that called that macro: what `@fuse`
