@@ -1278,6 +1278,18 @@ end
     # `enumerate` of `zip`, as stages.
     (result, n), lists = pass_lists(() -> pass_counted_zip!(hs, same, x))
     @test result === hs[3] && n == 3 && length(only(lists)) == 3
+    # A loop in a fused block, which assigns a variable of the code around it.
+    x1 = let hs = hs, same = same, x = x
+        () -> @fuse begin
+            h = x
+            for (y, l) in zip(hs, same)
+                h = pass_layer!(y, l, h)
+            end
+            h
+        end
+    end
+    result, lists = pass_lists(x1)
+    @test result === hs[3] && length(only(lists)) == 3
     # A variable that the loop assigns is one of the function afterwards.
     (result, n), lists = pass_lists(() -> pass_counted!(hs, same, x))
     @test result === hs[3] && n == 3 && length(only(lists)) == 3

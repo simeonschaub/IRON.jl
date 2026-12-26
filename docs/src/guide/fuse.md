@@ -86,7 +86,8 @@ give. A stage can therefore not stand in a branch on a value (`if training`),
 in a `while` loop, in a loop over a `Vector` or a range, or in a loop with
 `break` or `continue`. A `for` loop over a tuple, or over `zip` or `enumerate`
 of tuples, that is written in the fused function itself is a stage for each
-element, whether the elements have one type or several. What a type decides,
+element, whether the elements have one type or several; `foreach`, `foldl`
+and `map` are not, so write the loop. What a type decides,
 such as a method for each kind of layer or a function passed as an argument,
 is no branch. Anything else is decided in the function that calls the fused
 one.

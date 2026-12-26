@@ -1146,8 +1146,9 @@ function fixed_problems!(problems::Vector{String}, ir::RegionIR.IR)
                 problems, "the stage at $line is in a loop: a fused function is one list of stages, which the \
                 types of its arguments give. A `for` loop over a tuple, or over `zip` or `enumerate` of tuples, \
                 that is written in the fused function itself is a stage for each element. A loop over a \
-                `Vector` or a range, a `while` loop and one with `break` or `continue` are not: make the layers \
-                a tuple, or loop in the function that calls the fused one"
+                `Vector` or a range, a `while` loop, one with `break` or `continue`, and `foreach`, `foldl` or \
+                `map` over many elements are not: make the layers a tuple and write a `for` loop, or loop in \
+                the function that calls the fused one"
             )
         else
             push!(

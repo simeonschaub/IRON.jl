@@ -1115,12 +1115,13 @@ if npu_present()
             # launches, of which the second reads what the first stored.
             d, N = 128, 16
             Ws, X0 = [ints(d, d) ./ BFloat16(64) for _ in 1:8], ints(d, N)
-            u, ws, x0 = NPUArray(unit(d)), map(NPUArray, Ws), NPUArray(X0)
-            ys = [NPUArray{BFloat16}(undef, d, N) for _ in 1:8]
+            # Tuples: under `@fuse` a loop over them is a stage for each element.
+            u, ws, x0 = NPUArray(unit(d)), Tuple(map(NPUArray, Ws)), NPUArray(X0)
+            ys = ntuple(_ -> NPUArray{BFloat16}(undef, d, N), 8)
             chain() = @fuse begin
                 ys[1] .= BFloat16.(u * x0 .+ ws[1] * x0)
-                for i in 2:8
-                    ys[i] .= BFloat16.(u * ys[i - 1] .+ ws[i] * ys[i - 1])
+                for (y, w, x) in zip(Base.tail(ys), Base.tail(ws), Base.front(ys))
+                    y .= BFloat16.(u * x .+ w * x)
                 end
             end
             IRON.reset_run_counts!()
