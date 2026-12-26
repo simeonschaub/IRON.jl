@@ -885,10 +885,9 @@ function FusedStage(kernel::TileKernel, grid::Dims, roles::Vector{Any}, sizes::D
     return FusedStage(kernel, grid, roles, padded, packed, plan, own, seconds, apart)
 end
 
-# What `@fuse` runs on: the designs of `src/linalg` and `src/nn` only, or the
-# tile kernels where they have a kernel for a stage. Off until no launch is
-# slower on tile kernels than on those designs.
-const ON_TILES = Base.ScopedValues.ScopedValue(false)
+# What `@fuse` runs on: the tile kernels where they have a kernel for a stage,
+# or, with this off, the designs of `src/linalg` and `src/nn` only.
+const ON_TILES = Base.ScopedValues.ScopedValue(true)
 
 # What `fused_kernel` made a kernel of: its template, argument types, and function.
 const KernelSource = Tuple{Any, Any, Union{Nothing, Epilogue}}

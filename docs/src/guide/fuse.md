@@ -68,7 +68,7 @@ The products run when the function returns. Errors appear there too.
 ## What a fused function holds
 
 This section holds with `IRON.FUSE_PASS` and `IRON.ON_TILES` both on, which
-they are not by default; without them a function under `@fuse` holds any code,
+they are by default; without them a function under `@fuse` holds any code,
 and what it collected also runs as soon as the host needs one of the arrays.
 
 A function under `@fuse` holds:

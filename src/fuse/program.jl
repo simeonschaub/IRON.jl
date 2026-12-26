@@ -27,9 +27,9 @@
     IRON.FUSE_PASS
 
 Whether a function defined with [`@fuse`](@ref) runs as the code that the pass
-over its typed code makes, which is off by default. Tile kernels run its launches.
+over its typed code makes, which is on by default. Tile kernels run its launches.
 """
-const FUSE_PASS = Base.ScopedValues.ScopedValue(false)
+const FUSE_PASS = Base.ScopedValues.ScopedValue(true)
 
 # --- the front end ---------------------------------------------------------------------------
 

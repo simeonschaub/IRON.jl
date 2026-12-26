@@ -1770,7 +1770,8 @@ end
     end
 end
 
-@testset "launches of a run that share a design" begin
+# States the designs of `src/linalg` and `src/nn` and the queue of statements.
+Base.ScopedValues.@with IRON.ON_TILES => false IRON.FUSE_PASS => false @testset "launches of a run that share a design" begin
     # The layers of this network are a launch each. The first two differ in
     # the columns of cores they need and in nothing else that their design is
     # compiled for, so both are planned on the columns of the first: one
@@ -2202,7 +2203,8 @@ end
     @test sixth in scheduled[1].arrays && sixth in scheduled[2].arrays
 end
 
-@testset "shared designs" begin
+# States the designs of `src/linalg` and `src/nn` and the queue of statements.
+Base.ScopedValues.@with IRON.ON_TILES => false IRON.FUSE_PASS => false @testset "shared designs" begin
     d, N = 128, 16
     T = BFloat16
     unit, x, z, q, h, out = host_array(T, d, d), host_array(T, d, N), host_array(T, d, N), host_array(T, 4d, N),
@@ -2622,7 +2624,8 @@ end
 # A function of a kind of a shared design, defined again below.
 shared_scale(x) = 2.0f0 * x
 
-@testset "another definition under a shared design" begin
+# States the designs of `src/linalg` and `src/nn` and the queue of statements.
+Base.ScopedValues.@with IRON.ON_TILES => false IRON.FUSE_PASS => false @testset "another definition under a shared design" begin
     T = BFloat16
     W, x, y, z = host_array(T, 64, 64), host_array(T, 64, 16), host_array(T, 64, 16), host_array(T, 64, 16)
     scaled!() = @fuse y .= T.(shared_scale.(W * x))

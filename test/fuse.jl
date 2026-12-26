@@ -132,7 +132,8 @@ end
     @test RegionIR.kind(scratch, RegionIR.defining_op(scratch, y)) == k"core.if"
 end
 
-@testset "a run of products and convolutions as IR" begin
+# States the designs of `src/linalg` and `src/nn` and the queue of statements.
+Base.ScopedValues.@with IRON.ON_TILES => false IRON.FUSE_PASS => false @testset "a run of products and convolutions as IR" begin
     host(T, dims...) = IRON.NPUArray{T, length(dims)}(nothing, zeros(T, dims...))
     lazy(f, args...) = Broadcast.broadcasted(f, args...)
     function layer(c, W, h, f)

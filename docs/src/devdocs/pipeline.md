@@ -285,10 +285,10 @@ the design first.
 
 `src/fuse/tiles.jl` makes the stages of a launch calls of tile kernels (see
 [The `nputile` dialect and its lowering](@ref)), which then run as the stages
-of an `@npu` program do. It is off by default (`ON_TILES`): the launches of the
-next section are those of the designs of `src/linalg` and `src/nn`, which some
-sizes are still faster on. This code changes often; the docstrings of the file
-are the reference. In outline:
+of an `@npu` program do. It is on by default; with `ON_TILES` off, the
+launches of the next section are those of the designs of `src/linalg` and
+`src/nn`. This code changes often; the docstrings of the file are the
+reference. In outline:
 
 - [`fused_stages`](@ref) gives the calls of a stage, or `nothing` where there
   is no kernel for it. The kernels are templates, Julia functions written in

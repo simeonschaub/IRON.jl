@@ -608,7 +608,7 @@ if npu_present()
                 C = quiet(() -> NPUArray(A) * NPUArray(B))
                 @test Array(C) == exact(A) * exact(B)
             end
-            @test generic_plans() == length(shapes)
+            IRON.ON_TILES[] || @test generic_plans() == length(shapes)
             # Sizes with the same tiles share a design.
             @test designs() < length(shapes)
             # Each size has a design of its own with the shape-generic ones off,
@@ -618,7 +618,7 @@ if npu_present()
                 A, B = ints(130, 700), ints(700, 300)
                 C = quiet(() -> NPUArray(A) * NPUArray(B))
                 @test Array(C) == exact(A) * exact(B)
-                @test generic_plans() == length(shapes)
+                IRON.ON_TILES[] || @test generic_plans() == length(shapes)
             finally
                 IRON.SHAPE_GENERIC[] = true
             end
@@ -641,7 +641,7 @@ if npu_present()
                     @test Array(s) ≈ x .* (exact(A) * exact(B))
                 end
             end
-            @test generic_plans() == length(matmul_plans()) == 15
+            IRON.ON_TILES[] || @test generic_plans() == length(matmul_plans()) == 15
             # The softmax of columns that a tile holds.
             for (M, K, N) in [(10, 512, 1000), (64, 100, 77), (3, 70, 16)]
                 A, B, v = ints(M, K) ./ BFloat16(8), ints(K, N) ./ BFloat16(8), ints(M)
@@ -649,7 +649,7 @@ if npu_present()
                 p = quiet(() -> @fuse softmax(a * b .+ bias; dims = 1))
                 @test isapprox(Array(p), softmax(exact(A) * exact(B) .+ exact(v); dims = 1); rtol = 1.0e-4, atol = 1.0e-7)
             end
-            @test generic_plans() == length(matmul_plans()) == 18
+            IRON.ON_TILES[] || @test generic_plans() == length(matmul_plans()) == 18
         end
 
         @testset "networks of any size" begin
@@ -671,12 +671,13 @@ if npu_present()
             end
             # Every network was one launch on a shape-generic design, and the
             # first two, whose layers have the same tiles, shared theirs.
-            @test generic_plans() == length(matmul_plans()) == 4
+            IRON.ON_TILES[] || @test generic_plans() == length(matmul_plans()) == 4
             @test designs() <= 3
             IRON.empty_plans!()
         end
 
-        @testset "Int8 products of any size" begin
+        # States the designs of `src/linalg` and `src/nn`.
+        Base.ScopedValues.@with IRON.ON_TILES => false IRON.FUSE_PASS => false @testset "Int8 products of any size" begin
             IRON.empty_plans!()
             small(T, dims...) = rand(rng, T(-9):T(9), dims...)
             layer(A, B, v, shift; f = relu) = shift_round_saturate.(Int8, f.(Int32.(A) * Int32.(B) .+ v), shift)
@@ -834,7 +835,7 @@ if npu_present()
             quiet(() -> mul!(h, a, b))
             @test Array(h) == BFloat16.(product)
             # Three launches of two kinds: the conversion alone is one function.
-            @test generic_plans() == length(matmul_plans()) == 2
+            IRON.ON_TILES[] || @test generic_plans() == length(matmul_plans()) == 2
             x, w = ints(16, 16, 1, 8), ints(5, 5, 1, 6)
             y = NPUArray{BFloat16}(undef, 12, 12, 6, 8)
             quiet(() -> @fuse y .= conv(NPUArray(x), NPUArray(w)))
@@ -842,7 +843,8 @@ if npu_present()
             IRON.empty_plans!()
         end
 
-        @testset "operands in lower precision of any size" begin
+        # States the designs of `src/linalg` and `src/nn`.
+        Base.ScopedValues.@with IRON.ON_TILES => false IRON.FUSE_PASS => false @testset "operands in lower precision of any size" begin
             IRON.empty_plans!()
             F6 = Microfloats.Float6_E2M3FN
             kinds = [
@@ -895,15 +897,16 @@ if npu_present()
             @test near(h1, layer(1, x; f = v -> max(v, 0)))
             @test near(h2, layer(2, h1; f = v -> max(v, 0)))
             @test near(y, layer(3, h2))
-            @test length(matmul_plans()) == 3
-            @test length(unique(IRON.design, matmul_plans())) == 2
+            IRON.ON_TILES[] || @test length(matmul_plans()) == 3
+            IRON.ON_TILES[] || @test length(unique(IRON.design, matmul_plans())) == 2
             alone = quiet(() -> @fuse BFloat16.(relu.(w[2] * h1 .+ b[2])))
             @test Array(alone) == Array(h2)
-            @test length(unique(IRON.design, matmul_plans())) == 3
+            IRON.ON_TILES[] || @test length(unique(IRON.design, matmul_plans())) == 3
             IRON.empty_plans!()
         end
 
-        @testset "stages that read what their run stores" begin
+        # States the designs of `src/linalg` and `src/nn`.
+        Base.ScopedValues.@with IRON.ON_TILES => false IRON.FUSE_PASS => false @testset "stages that read what their run stores" begin
             IRON.empty_plans!()
             # A product that reads a `reshape` of what the one before it
             # stores, from a padded stand-in (50 rows along `K`) and where it
@@ -991,18 +994,23 @@ if npu_present()
             # A plan for every batch. The plain convolutions share a design, and
             # so do the batches of each number of images that the cores take of
             # the two fused ones at a time: 1, 2, 4 and, from 32 images on, 8.
-            @test count(p -> p isa ConvPlan, values(PLANS)) == 2 * length(batches)
-            @test length(IRON.CONV_DESIGNS) == 5
+            IRON.ON_TILES[] || @test count(p -> p isa ConvPlan, values(PLANS)) == 2 * length(batches)
+            IRON.ON_TILES[] || @test length(IRON.CONV_DESIGNS) == 5
             # The batches of 1, 2 and 3 images of the two fused convolutions ran
             # as batches of 4, on stand-ins of the images and the two results.
             stood_in = [p for p in values(PLANS) if p isa ConvPlan && p.padded !== nothing]
-            @test length(stood_in) == 3
-            @test all(p -> length.(p.padded) == [4 * 16 * 16, 4 * 6 * 6 * 6, 4 * 4], stood_in)
+            IRON.ON_TILES[] || @test length(stood_in) == 3
+            IRON.ON_TILES[] || @test all(p -> length.(p.padded) == [4 * 16 * 16, 4 * 6 * 6 * 6, 4 * 4], stood_in)
             # A core takes two images at a time where one is not whole 32-bit
             # words.
             odd, kernels = ints(5, 5, 1, 10), ints(2, 2, 1, 3)
             @test Array(quiet(() -> conv(NPUArray(odd), NPUArray(kernels)))) == conv(exact(odd), exact(kernels))
-            @test_throws "an even number at a time" conv(NPUArray(odd[:, :, :, 1:3]), NPUArray(kernels))
+            if IRON.ON_TILES[]
+                few = odd[:, :, :, 1:3]
+                @test Array(quiet(() -> conv(NPUArray(few), NPUArray(kernels)))) == conv(exact(few), exact(kernels))
+            else
+                @test_throws "an even number at a time" conv(NPUArray(odd[:, :, :, 1:3]), NPUArray(kernels))
+            end
             IRON.empty_plans!()
             @test isempty(PLANS) && isempty(IRON.CONV_DESIGNS)
         end
@@ -1184,7 +1192,7 @@ if npu_present()
             @test !IRON.dry_run()
             @test IRON.run_counts().runs == 0 && all(==(-1), Array(p)) && Array(z) == Z
             # It is compiled for every width of tile its launches can have.
-            @test length(design.kinds) == 4 && design.rows == 128 && shared_forms() == 3
+            IRON.ON_TILES[] || @test length(design.kinds) == 4 && design.rows == 128 && shared_forms() == 3
             @test quiet(() -> IRON.shared(run!, design)) == separate
             IRON.reset_run_counts!()
             for _ in 1:3
@@ -1193,7 +1201,7 @@ if npu_present()
             counts = IRON.run_counts()
             @test counts.runs == 9 && counts.switches == 0 && counts.fallbacks == 0
             # A launch has one plan, on a compiled form of the design.
-            @test length(PLANS) == 6 && count(IRON.on_shared, values(PLANS)) == 3 && shared_forms() == 3
+            IRON.ON_TILES[] || @test length(PLANS) == 6 && count(IRON.on_shared, values(PLANS)) == 3 && shared_forms() == 3
             # Another size of the same kinds is another sequence on the design,
             # and tiles of another width another compiled form of it, which is
             # there since the design was made.
@@ -1205,7 +1213,7 @@ if npu_present()
             x3, z3 = NPUArray(X3), NPUArray{T}(undef, d, 40)
             quiet(() -> IRON.shared(() -> (@fuse z3 .= T.(layernorm(unit * x3))), design; strict = true))
             @test isapprox(Float32.(Array(z3)), layernorm(exact(X3)); rtol = 1.0e-2, atol = 1.0e-2)
-            @test shared_forms() == 3 && count(IRON.on_shared, values(PLANS)) == 5
+            IRON.ON_TILES[] || @test shared_forms() == 3 && count(IRON.on_shared, values(PLANS)) == 5
 
             # A kind that was not recorded runs as outside the scope, on a
             # design of its own, and is counted; with `strict` it is an error.
@@ -1217,7 +1225,7 @@ if npu_present()
             counts = IRON.run_counts()
             @test counts.runs == 2 && counts.fallbacks == 1 && counts.switches == 2
             @test_throws (
-                IRON.ON_TILES[] ? "the dry run recorded no launch whose tile kernels compute these stages" :
+                IRON.ON_TILES[] ? "the dry run recorded no launch whose tile kernels compute" :
                     "the dry run did not record a product with the function"
             ) IRON.shared(double!, design; strict = true)
             # So does what the tiles of the design do not hold: a `softmax` of
@@ -1234,7 +1242,7 @@ if npu_present()
             @test isapprox(outside, softmax(exact(W4) * exact(Y4); dims = 1); rtol = 1.0e-3, atol = 1.0e-6)
             # A design with the kinds of both takes the new kind too.
             more = quiet(() -> IRON.SharedDesign(double!, design))
-            @test length(more.kinds) == 5 && length(design.kinds) == 4
+            IRON.ON_TILES[] || @test length(more.kinds) == 5 && length(design.kinds) == 4
             fill!(doubled, 0)
             IRON.reset_run_counts!()
             @test quiet(() -> IRON.shared(() -> (double!(); run!()), more; strict = true)) == separate
@@ -1247,7 +1255,7 @@ if npu_present()
             a5, b5, c5, o5 = NPUArray(A5), NPUArray(B5), NPUArray(v5), NPUArray{T}(undef, 64, 32)
             partial!() = @fuse o5 .= T.(relu.(a5 * b5 .+ c5))
             small = quiet(() -> IRON.SharedDesign(partial!))
-            @test small.rows == 64 && small.remainder && !design.remainder
+            IRON.ON_TILES[] || @test small.rows == 64 && small.remainder && !design.remainder
             # The first design has no code for such a size, so there the
             # launch runs on a design of its own.
             IRON.reset_run_counts!()
@@ -1260,7 +1268,7 @@ if npu_present()
             # The same in a design with tiles of 128 rows, next to a kind of
             # that many.
             tall = quiet(() -> IRON.SharedDesign(() -> (partial!(); normalize!())))
-            @test tall.rows == 128 && tall.remainder
+            IRON.ON_TILES[] || @test tall.rows == 128 && tall.remainder
             fill!(o5, zero(T))
             fill!(z, zero(T))
             quiet(() -> IRON.shared(() -> (partial!(); normalize!()), tall; strict = true))
@@ -1282,7 +1290,7 @@ if npu_present()
                     end for _ in 1:2
                 ]
             )
-            @test all(results) && length(fetch(making).kinds) == 6
+            @test all(results) && (IRON.ON_TILES[] || length(fetch(making).kinds) == 6)
             IRON.empty_plans!()
             @test shared_forms() == 0
         end
@@ -1435,8 +1443,9 @@ if npu_present()
             end
             # A core for which Peano puts two lock instructions too close (see
             # `close_locks`): the network's design is built with the flag that
-            # keeps them apart, or its results are wrong.
-            @testset "lock instructions that are too close" begin
+            # keeps them apart, or its results are wrong. The design is that of
+            # the statements of the queue.
+            Base.ScopedValues.@with IRON.FUSE_PASS => false @testset "lock instructions that are too close" begin
                 floor(x) = IRON.above_softmax_floor(x)
                 @fuse function scaled(x, W1, b1, W2, b2, W3, b3, s1, s2, s3, s4)
                     h1 = BFloat16.(relu.(W1 * x .+ b1))
