@@ -486,12 +486,17 @@ function new_launch(
     )
     design === nothing && (design = launch_design(stages, arrays))
     kinds = stage_kinds(design, stages)
-    key = (
-        kinds, map(s -> s.grid, stages), map(s -> s.integers, stages), map(size, arrays), map(eltype, arrays),
-        map(s -> s.arrays, stages), whole_stores,
-    )
+    key = (kinds, stages_key(stages, arrays), whole_stores)
     return @lock design.lock get!(() -> make_launch(design, kinds, stages, arrays; whole_stores), design.sequences, key)
 end
+
+# What tells apart two launches of the same kernels on `arrays` of the same
+# kinds: the tiles of each stage, its integers, among them the number of its
+# function in a kernel that has several, and which arrays are whose.
+stages_key(stages::Vector{TileStage}, arrays::Vector{NPUArray}) = (
+    map(s -> s.grid, stages), map(s -> s.integers, stages), map(s -> s.arrays, stages),
+    map(size, arrays), map(eltype, arrays),
+)
 
 # The design made for the kernels of a launch of `stages` on `arrays`.
 function launch_design(stages::Vector{TileStage}, arrays::Vector{NPUArray})

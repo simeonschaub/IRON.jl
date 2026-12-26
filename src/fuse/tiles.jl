@@ -2992,16 +2992,22 @@ end
 # The plan of the launch `run` on `arrays`, or `nothing` if its kernels
 # turned out not to fit a core, by their code or by the stack it needs: the
 # stages are not this launch after all, which `kernels_fit` says from then on.
+# What a plan of the launch `run` on `arrays` is kept under: a plan is one
+# launch of a design (see `stages_key`), so what tells two launches of a
+# design apart tells their plans apart.
+function plan_key(run::TileRun, arrays::Vector{NPUArray})
+    shared = shared_tiles()
+    return (
+        :tiles, map(s -> kernel_identity(s.kernel), run.stages), stages_key(run.stages, arrays),
+        map(p -> p isa PackedWeights ? p.kernel : p, run.packed), run.cols,
+        shared === nothing ? nothing : map(kernel_identity, shared.design),
+    )
+end
 tile_plan(run::TileRun, arrays::Vector{NPUArray}) = Base.ScopedValues.@with TILE_COLUMNS => run.cols columns_plan(run, arrays)
 function columns_plan(run::TileRun, arrays::Vector{NPUArray})
     stages = run.stages
     shared = shared_tiles()
-    key = (
-        :tiles, map(s -> kernel_identity(s.kernel), stages), map(s -> s.grid, stages), map(s -> s.arrays, stages),
-        map(size, arrays), map(eltype, arrays), map(p -> p isa PackedWeights ? p.kernel : p, run.packed), run.cols,
-        shared === nothing ? nothing : map(kernel_identity, shared.design),
-    )
-    return once!(PLANS, key; keep = !isnothing) do
+    return once!(PLANS, plan_key(run, arrays); keep = !isnothing) do
         kernels = unique(kernel_identity, TileKernel[s.kernel for s in stages])
         design = try
             if shared === nothing
