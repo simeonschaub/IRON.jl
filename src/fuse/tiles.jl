@@ -1008,12 +1008,13 @@ const DENSE_FORM = Base.ScopedValues.ScopedValue{Union{Nothing, DenseForm}}(noth
 const WEIGHT_TILE_ELEMENTS = 8256
 
 # The columns of a part of weights of `K` columns in tiles of `tm` rows: all
-# of them if a core holds such a tile, or the largest divisor of `K` that it
-# holds; `nothing` if that is less than a vector of columns.
+# of them if a core holds such a tile, or the largest even divisor of `K` that it
+# holds; `nothing` if that is less than a vector of columns. A column of a part of `x`
+# has an even number of elements, which are whole 32-bit words.
 function part_columns(tm::Int, K::Int)
     most = WEIGHT_TILE_ELEMENTS ÷ tm
     K <= most && return K
-    Kp = maximum(d for d in 1:most if K % d == 0)
+    Kp = maximum(d for d in 2:2:most if K % d == 0; init = 0)
     return Kp >= 16 ? Kp : nothing
 end
 
