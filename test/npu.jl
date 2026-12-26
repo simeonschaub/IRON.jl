@@ -1287,6 +1287,43 @@ if npu_present()
             @test shared_forms() == 0
         end
 
+        # Launches of a shared design whose stages are the same kernel on
+        # arrays of the same sizes, with another function each: each runs its
+        # own function, whichever of them was run first.
+        @testset "functions of one kernel on a shared design" begin
+            IRON.empty_plans!()
+            noise(dims...) = BFloat16.(randn(rng, Float32, dims...) ./ 4)
+            K, M = 512, 200
+            W2 = NPUArray(noise(K, M))
+            plain!(l, h) = @fuse l .= BFloat16.(relu.(W2 * h))
+            scaled!(l, h, s) = @fuse l .= BFloat16.(s .* (W2 * h))
+            results(N) = (NPUArray{BFloat16}(undef, K, N), NPUArray{BFloat16}(undef, K, N))
+            # Element by element, to a step of `BFloat16`: see the layers of a network above.
+            near(got, want) = all(abs.(Float32.(Array(got)) .- want) .<= abs.(want) ./ 128 .+ 1.0f-5 * maximum(abs, want))
+            Base.ScopedValues.with(IRON.ON_TILES => true) do
+                design = quiet() do
+                    IRON.SharedDesign() do
+                        h, (l, m) = NPUArray(noise(M, 16)), results(16)
+                        plain!(l, h)
+                        scaled!(m, h, 1.0f0)
+                    end
+                end
+                @test length(design.tiles.design) == 1
+                for (N, plain_first) in ((16, true), (48, false), (128, true), (256, false))
+                    h, (l, m) = NPUArray(noise(M, N)), results(N)
+                    runs = (() -> plain!(l, h), () -> scaled!(m, h, 0.5f0))
+                    product = Float32.(Array(W2)) * Float32.(Array(h))
+                    # Once more when both have their plans.
+                    for order in (plain_first ? runs : reverse(runs), runs)
+                        fill!(l, 0); fill!(m, 0)
+                        quiet(() -> IRON.shared(() -> foreach(f -> f(), order), design; strict = true))
+                        @test near(l, max.(product, 0))
+                        @test near(m, 0.5f0 .* product)
+                    end
+                end
+            end
+            IRON.empty_plans!()
+        end
         @testset "stages on tile kernels" begin
             IRON.empty_plans!()
             on_tile_kernels(f) = Base.ScopedValues.with(f, IRON.ON_TILES => true)

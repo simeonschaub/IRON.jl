@@ -2693,6 +2693,16 @@ end
                 end
             end
             @test IRON.over_rows(design.tiles.design) == rows
+            # Launches whose stages are the same kernel on arrays of the same sizes, with another
+            # function each, are different plans: a plan sends the number of one function.
+            function plan_key(f)
+                arrays, _, launches = IRON.shared(() -> IRON.schedule(queued(f)), design)
+                launch = only(launches)
+                return IRON.shared(() -> IRON.plan_key(launch.tiles, IRON.NPUArray[arrays[launch.arrays]...]), design)
+            end
+            plans = map(plan_key, (() -> plain!(N[16]), () -> scaled!(N[16], 2.0f0), () -> scaled!(N[16], 3.0f0)))
+            @test plans[1] != plans[2] == plans[3]
+            @test plans[1][[2; 4:end]] == plans[2][[2; 4:end]]
             # Tile kernels also take a sum of products along 512 and 200, which no other design does.
             V, v = host_array(T, 512, 200), host_array(T, 200, 16)
             uneven!(a) = @fuse a.z .= T.(D * a.x .+ V * v .+ c2)
