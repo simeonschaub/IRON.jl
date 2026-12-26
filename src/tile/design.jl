@@ -73,7 +73,7 @@ function TileDesign(plans::Vector{CorePlan}; rows::Bool = false, held::Int = 1)
         chunk_bytes(streams, slot) % 4 == 0 || throw(
             KernelError(
                 "an object of the stream $(STREAM_NAMES[slot]) of a core has $(streams.chunks[slot]) \
-                elements of $(streams.eltypes[slot]), which is not a whole number of 32-bit words"
+                elements of $(latest_string(streams.eltypes[slot])), which is not a whole number of 32-bit words"
             )
         )
     end
@@ -639,7 +639,7 @@ function filler_part(ctx::StreamContext, ::Type{T}, X::Int, elements::Int) where
     H = ctx.design.streams.eltypes[OWN_STREAM]
     bytes = (X - elements) * sizeof(T)
     (bytes % 4 == 0 && elements * sizeof(T) % 4 == 0) || throw(
-        KernelError("a tile of $elements elements of $T is not a whole number of 32-bit words")
+        KernelError("a tile of $elements elements of $(latest_string(T)) is not a whole number of 32-bit words")
     )
     return TILE_HEADER_BUFFER => AccessPattern(ctx.filler, [(bytes ÷ sizeof(H), 1)])
 end

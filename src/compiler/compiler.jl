@@ -177,7 +177,7 @@ value_type(kc::KernelContext, x) = x isa RegionIR.Value ? RegionIR.type(kc.ir, x
 function lookup!(kc::KernelContext, block::IR.Block, v)
     v isa RegionIR.Value && return kc.values[v]
     v isa Union{Integer, AbstractFloat, Bool} ||
-        throw(KernelError("cannot materialize $(repr(v))::$(typeof(v)) as an MLIR value"))
+        throw(KernelError("cannot materialize $(latest_string(v))::$(latest_string(typeof(v))) as an MLIR value"))
     key = (typeof(v), v)
     known = get(kc.constants, key, nothing)
     known === nothing || return known
@@ -628,7 +628,7 @@ end
 
 # The signed integer with the bits of the float `T`.
 signed_bits(@nospecialize(T)) = bitwidth(T) == 16 ? Int16 : bitwidth(T) == 32 ? Int32 :
-    throw(KernelError("cannot compile a change of the sign of a $T"))
+    throw(KernelError("cannot compile a change of the sign of a $(latest_string(T))"))
 
 # `x << n` and the like. MLIR leaves a shift by the width of `x` or more
 # undefined, where Julia gives zero or, for `>>` of a signed integer, the sign.
@@ -673,13 +673,13 @@ isghost(@nospecialize(T)) = Base.issingletontype(T) || Base.isType(T)
 # like a kernel the callee communicates through its tiles and returns `nothing`.
 function emit_nested_call!(kc::KernelContext, block::IR.Block, ssa, fn, ops)
     (fn isa Core.Builtin || fn isa Core.IntrinsicFunction) &&
-        throw(KernelError("no lowering registered for $fn"))
+        throw(KernelError("no lowering registered for $(latest_string(fn))"))
     types = Any[value_type(kc, o) for o in ops]
-    hasmethod(fn, Tuple{types...}) || throw(KernelError("no lowering registered for $fn"))
+    hasmethod(fn, Tuple{types...}) || throw(KernelError("no lowering registered for $(latest_string(fn))"))
     # Optimized IR can lose the precise type of an unused result.
     # Let `compile_kernel!` check that the callee returns nothing.
     RegionIR.nuses(kc.ir, ssa) == 0 || throw(
-        KernelError("no lowering registered for $fn (the kernel uses its result)")
+        KernelError("no lowering registered for $(latest_string(fn)) (the kernel uses its result)")
     )
     values = IR.Value[lookup!(kc, block, o) for (o, T) in zip(ops, types) if !isghost(T)]
     compile_kernel!(kc.ctx, block, fn, Tuple{types...}, values; kc.fifos)

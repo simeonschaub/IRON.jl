@@ -65,16 +65,16 @@ function ObjectFifo{T}(
         consumer::Type = T, consumer_depth::Integer = depth, repeat::Integer = 1,
     ) where {T <: Tile}
     (depth >= 1 && consumer_depth >= 1) || error(
-        "IRON: object FIFO \"$name\" needs depths of at least 1, got $depth and \
-        $consumer_depth"
+        "IRON: object FIFO \"$name\" needs depths of at least 1, got $(latest_string(depth)) and \
+        $(latest_string(consumer_depth))"
     )
     (consumer <: Tile && isconcretetype(consumer)) ||
-        error("IRON: the consumer type of object FIFO \"$name\" must be a tile type, got $consumer")
+        error("IRON: the consumer type of object FIFO \"$name\" must be a tile type, got $(latest_string(consumer))")
     (eltype(consumer) === eltype(T) && length(T) % length(consumer) == 0) || error(
-        "IRON: object FIFO \"$name\" carries $T, which is not a whole number of its \
-        consumer type $consumer"
+        "IRON: object FIFO \"$name\" carries $(latest_string(T)), which is not a whole number of its \
+        consumer type $(latest_string(consumer))"
     )
-    repeat >= 1 || error("IRON: object FIFO \"$name\" needs repeat >= 1, got $repeat")
+    repeat >= 1 || error("IRON: object FIFO \"$name\" needs repeat >= 1, got $(latest_string(repeat))")
     return ObjectFifo{T}(
         String(name), Int(depth), to_stream, from_stream, consumer, Int(consumer_depth),
         Int(repeat),
@@ -177,12 +177,12 @@ function Worker(
     )
     for T in scratch
         (T isa Type && T <: Tile) ||
-            error("IRON: a worker's scratch buffers are given as tile types, got $T")
+            error("IRON: a worker's scratch buffers are given as tile types, got $(latest_string(T))")
     end
     for arg in args
         Base.issingletontype(typeof(arg)) || error(
-            "IRON: worker argument $(repr(arg)) is not a compile-time constant; pass \
-            a singleton such as `Val($(repr(arg)))`"
+            "IRON: worker argument $(latest_string(arg)) is not a compile-time constant; pass \
+            a singleton such as `Val($(latest_string(arg)))`"
         )
     end
     col, row = tile === nothing ? (nothing, nothing) : tile
@@ -305,8 +305,8 @@ function link!(rt::Runtime, p::Pair; offsets = nothing, col::Union{Nothing, Inte
     T = eltype(tiletype(whole))
     for f in parts
         eltype(tiletype(f)) === T || error(
-            "IRON: \"$(f.name)\" carries $(eltype(tiletype(f))) but is split from or \
-            joined into \"$(whole.name)\", which carries $T"
+            "IRON: \"$(f.name)\" carries $(latest_string(eltype(tiletype(f)))) but is split from or \
+            joined into \"$(whole.name)\", which carries $(latest_string(T))"
         )
     end
     if offsets === nothing
@@ -331,7 +331,7 @@ end
 
 function transfer!(rt::Runtime, ep::Endpoint, parts, repeat::Integer, wait::Bool)
     1 <= repeat <= 256 ||
-        error("IRON: a transfer can run between 1 and 256 times, got repeat = $repeat")
+        error("IRON: a transfer can run between 1 and 256 times, got repeat = $(latest_string(repeat))")
     isempty(parts) && error("IRON: a transfer on \"$(ep.fifo.name)\" needs at least one part")
     t = Transfer(ep, Pair{Int, Any}[Int(arg) => pattern for (arg, pattern) in parts], Int(repeat), wait)
     push!(rt.sequence, t)

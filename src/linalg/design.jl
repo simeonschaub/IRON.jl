@@ -276,7 +276,7 @@ end
 # matrices stored as such.
 function check_shared(stages, kinds; a, b, k, remainder)
     (a === BFloat16 && b === BFloat16) || error(
-        "IRON: a shared design computes products of BFloat16 matrices stored as such; got $a and $b"
+        "IRON: a shared design computes products of BFloat16 matrices stored as such; got $(latest_string(a)) and $(latest_string(b))"
     )
     for s in stages
         shared_kind(s) in kinds || error(
@@ -531,7 +531,7 @@ function matmul_program(
     end
     held = Dict{Int, Type}()
     buffer!(i, tile) = get!(held, i, tile) === tile || error(
-        "IRON: buffer $i of the design is used as a $(held[i]) and as a $tile"
+        "IRON: buffer $i of the design is used as a $(latest_string(held[i])) and as a $(latest_string(tile))"
     )
     if kinds !== nothing
         buffer!(generic.header, Tile{TB, Tuple{k, n * length(stages)}})
@@ -688,7 +688,7 @@ header_tiles(::Type{T}, cols::Integer, products::Integer) where {T} = cols * pro
 # in.
 function check_generic(::Type{T}, stages, g::GenericLayout; a, b, m, k, n, rows) where {T}
     is_grouped(b) && error(
-        "IRON: a shape-generic design takes a B that is not stored in chunks; got $b"
+        "IRON: a shape-generic design takes a B that is not stored in chunks; got $(latest_string(b))"
     )
     for s in stages
         s.columns === nothing || error(
@@ -1027,8 +1027,8 @@ end
 function check_columns(::Type{T}, s::MatMulStage, pass::ColumnPass; m, k, n, rows) where {T}
     (T === BFloat16 && s.out === Float32 && m == 64 && k == 64) || error(
         "IRON: a pass over columns takes the Float32 result of a product of \
-        BFloat16 matrices in a design with tiles of 64 rows; got a product of $T \
-        stored as $(s.out) and tiles of $m x $k"
+        BFloat16 matrices in a design with tiles of 64 rows; got a product of $(latest_string(T)) \
+        stored as $(latest_string(s.out)) and tiles of $m x $k"
     )
     Mc = s.M ÷ 2
     q, mb = pass.columns, pass.block

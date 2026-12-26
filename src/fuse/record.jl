@@ -177,9 +177,9 @@ function check_argument(p::MatMul, x::NPUArray)
     T = operand_family(eltype(p.a))
     E = argument_eltype(T)
     (length(x) == M && eltype(x) === E) || error(
-        "IRON: a vector broadcast with this product of $T matrices needs $M \
-        elements of $E, one per row of the product; got $(length(x)) of \
-        $(eltype(x))"
+        "IRON: a vector broadcast with this product of $(latest_string(T)) matrices needs $M \
+        elements of $(latest_string(E)), one per row of the product; got $(length(x)) of \
+        $(latest_string(eltype(x)))"
     )
     return nothing
 end
@@ -189,7 +189,7 @@ function check_argument(c::Conv, x::NPUArray)
     (eltype(x) === BFloat16 && (size(x) == (1, 1, channels) || size(x) == (1, 1, channels, 1))) || error(
         "IRON: an array broadcast with this convolution needs a BFloat16 element \
         per output channel, as an array of 1 x 1 x $channels; got one of \
-        $(eltype(x)) of size $(size(x))"
+        $(latest_string(eltype(x))) of size $(latest_string(size(x)))"
     )
     return nothing
 end
@@ -241,15 +241,15 @@ function typed_body(node::BodyCall, operands::MapOperands)
     types = Any[body_type(arg, operands) for arg in args]
     f = node.f
     T = if f isa Type
-        length(args) == 1 || error("IRON: cannot fuse the conversion $f of $(length(args)) values")
+        length(args) == 1 || error("IRON: cannot fuse the conversion $(latest_string(f)) of $(length(args)) values")
         inferred_type(convert_elements, Any[Type{f}, types...])
     else
         inferred_type(f, types)
     end
     (isconcretetype(T) && T <: Union{Vec{MAP_LANES}, Number}) || error(
-        "IRON: `$f` cannot be fused into a matrix product: a core calls it with \
-        vectors, here ($(join(types, ", "))), for which it " *
-            (T === Union{} ? "has no method or always throws" : "returns a $T") *
+        "IRON: `$(latest_string(f))` cannot be fused into a matrix product: a core calls it with \
+        vectors, here ($(join(map(latest_string, types), ", "))), for which it " *
+            (T === Union{} ? "has no method or always throws" : "returns a $(latest_string(T))") *
             ". Fused functions are generic Julia functions made of what a `Vec` \
         supports: `+`, `-`, `*`, powers, `abs`, `max`, `min`, `clamp`, comparisons \
         with `ifelse`, conversions, and of Float32 also `/`, `inv`, `sqrt`, `exp`, \
