@@ -206,8 +206,11 @@ Base.ndims(a::BFP16TileArray) = 2
 Base.eltype(::Type{<:BFP16TileArray}) = BFloat16
 @inline num_tiles(a::BFP16TileArray, axis::Integer, shape::Tuple) = cld(size(a, axis), shape[axis])
 
-# A run of a loaded tile starts where the one before it ends, and each starts at a
-# multiple of 64 bytes (see `run_bytes`).
+# A run of a loaded tile starts where the one before it ends, and each has to start
+# at a multiple of 64 bytes: from other places `aiecc` of mlir-aie 1.5.0 makes loads
+# of the wrong bytes (see `run_bytes`). 8 is enough with an `mlir_aie_jll` that has
+# "[AIEVec] AIE2P: fill before every pop of a bfp16 load stream that may be
+# unaligned".
 const LOADED_ALONG = 32
 block_load_problem(Dim, along, across) = "the exponents of this `BFP16Array{$Dim}` are shared along dimension $Dim, so a tile of it \
     has a multiple of $LOADED_ALONG $along and a multiple of 16 $across, and the tiles of `nt.eachtile` are a multiple of 8 $along and of \
