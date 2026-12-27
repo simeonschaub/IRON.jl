@@ -476,6 +476,7 @@ end
 """
     nt.extract(tile, index, shape) -> Tile
     nt.extract(tile, Val(index), Val(shape)) -> Tile
+    nt.extract(tile, index, shape; step) -> Window
 
 The part of `tile` of the constant `shape` at `index`, as in cuTile.jl: in
 every dimension, `tile` is divided into parts of `shape[d]` elements that do
@@ -501,8 +502,23 @@ matrix, is an operand of `muladd` only, which reads it where it is.
     nt.extract(xs, (1, 1), (16, 8))      # the first 16 rows of a tile of 32 x 8
     nt.extract(sums, (1, i), (64, 16))   # columns 16i-15:16i of the sums, for a computed `i`
     nt.extract(w, (1, 1), (64, 56))      # the first 56 columns of a tile of 64 x 64
+
+With `step`, a tuple of constants, the parts are `step[d]` elements apart in
+dimension `d` in place of `shape[d]`, so they may overlap and may start at any
+row, as the rows that a stencil reads above and below its own. cuTile.jl has
+no such parts. The index along the rows is a constant, and that along the
+columns may be computed as above. Such a part is an operand of broadcasts
+only, which read it where it is in `tile`; `identity.(part)` is a tile of its
+own. The rows of `tile` are a multiple of the rows that the broadcast takes at
+a time.
+
+    nt.extract(t, (2, 1), (64, 16); step = (1, 16))   # rows 2:65 of a tile of 68 x 16
+    nt.extract(t, (1, c), (64, 8); step = (64, 1))    # columns c:c+7, for a computed `c`
 """
-@inline function extract(t::Tile{T, D}, index::NTuple{N, Integer}, shape::NTuple{N, Integer}) where {T, D, N}
+@inline function extract(
+        t::Tile{T, D}, index::NTuple{N, Integer}, shape::NTuple{N, Integer}; step::Union{Nothing, Tuple} = nothing,
+    ) where {T, D, N}
+    step === nothing || return window(t, map(Int, index), map(Int, shape), map(Int, step))
     dims = size(t)
     length(dims) == N || throw(KernelError("a part of a tile of $(length(dims)) dimensions has as many indices, not $N"))
     all(map((n, s) -> 1 <= s <= n, dims, shape)) ||
@@ -889,15 +905,18 @@ const UNRULED = Union{typeof(<<), typeof(>>), typeof(>>>), typeof(copysign), typ
 
 # The lanes of a broadcast to `M` rows over values and element types `xs`.
 @generated function widest_lanes(::Val{M}, xs::Vararg{Any, A}) where {M, A}
-    bits = 0
+    bits, rows = 0, M
     for X in xs
-        types = X <: Tile ? (eltype(X),) : X <: Splat ? (X.parameters...,) : (X <: Type && X isa DataType && !isempty(X.parameters)) ? (X.parameters[1],) : ()
+        types = X <: Union{Tile, Window} ? (eltype(X),) : X <: Splat ? (X.parameters...,) :
+            (X <: Type && X isa DataType && !isempty(X.parameters)) ? (X.parameters[1],) : ()
+        # A window is read where it is in its tile, whose rows count too.
+        X <: Window && (rows = gcd(rows, X.parameters[3]))
         for T in types
             (T isa DataType && isbitstype(T) && T <: Number) && (bits = max(bits, 8 * sizeof(T)))
         end
     end
     for L in (64, 32)
-        bits > 0 && L * bits <= 512 && M % L == 0 && return :(Val($L))
+        bits > 0 && L * bits <= 512 && rows % L == 0 && return :(Val($L))
     end
     return :(Val(TILE_LANES))
 end
@@ -934,7 +953,7 @@ function ruled_code(@nospecialize(BC); lanes::Bool = false)
                 push!(values, b); push!(eltypes, E); push!(nested, V); push!(wide, W)
             else
                 v = name(:x)
-                Y <: Tile && push!(tiles, Y)
+                Y <: Union{Tile, Window} && push!(tiles, Y)
                 push!(code.args, :($v = $(Y <: Base.Broadcast.Broadcasted ? scalar(Y, y) : y)))
                 push!(values, v); push!(eltypes, :(tile_eltype($v))); push!(nested, nothing); push!(wide, nothing)
             end
@@ -1000,7 +1019,7 @@ matrix_shape(@nospecialize(T::Type{<:Tile})) =
 
 # The shape of the result of a broadcast over arguments of these types, as a matrix.
 function broadcast_matrix(types)
-    shapes = Tuple{Int, Int}[matrix_shape(T) for T in types if T <: Tile]
+    shapes = Tuple{Int, Int}[matrix_shape(T) for T in types if T <: Union{Tile, Window}]
     isempty(shapes) && throw(KernelError("a broadcast over tiles has a tile among its arguments"))
     M, N = maximum(first, shapes), maximum(last, shapes)
     for (m, n) in shapes
@@ -1032,7 +1051,7 @@ end
 # tile among them is one.
 @generated function broadcast_shape(args::Vararg{Any, A}) where {A}
     M, N = broadcast_matrix(args)
-    vector = all(X -> !(X <: Tile) || ndims(X) == 1, args)
+    vector = all(X -> !(X <: Union{Tile, Window}) || ndims(X) == 1, args)
     return vector ? :(($M,)) : :(($M, $N))
 end
 
@@ -1048,6 +1067,7 @@ lanes_eltype(@nospecialize(V), ::Val{L}) where {L} = throw(
     f = flat(bc)
     shape = broadcast_shape(f.args...)
     l = broadcast_lanes(bc)
+    check_windows(Val(shape[1]), l, f.args...)
     V = Base.promote_op(apply_lanes, typeof(f.f), Val{shape[1]}, typeof(l), Int, Int, map(typeof, f.args)...)
     return broadcast_result(copyto!(new_tile(Tile{lanes_eltype(V, l), Tuple{shape...}}), bc), f.args...)
 end
@@ -1077,6 +1097,7 @@ end
     )
     out = tile_view(Tile{T, Tuple{M, N}}, dest, 0)
     l = broadcast_lanes(bc)
+    check_windows(Val(M), l, f.args...)
     for j in 1:N, i in 1:lane_count(l):M
         vstore!(apply_lanes(f.f, Val(M), l, i, j, f.args...), out, i, j)
     end

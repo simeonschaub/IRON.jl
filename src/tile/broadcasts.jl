@@ -144,8 +144,9 @@ function own_tile(ir::RegionIR.IR, v, depth::Int = 0)
     return false
 end
 
-# The values that are the tile a loop stores into: the tile, its views and the
-# results of broadcasts that it is (`nputile.move`), with the moves.
+# The values that are the tile a loop stores into: the tile, its views, of the
+# whole and of parts, and the results of broadcasts that it is
+# (`nputile.move`), with the moves.
 function stored_values(ir::RegionIR.IR, tile::RegionIR.Value)
     values, moves = RegionIR.Value[tile], RegionIR.Op[]
     i = 0
@@ -156,7 +157,7 @@ function stored_values(ir::RegionIR.IR, tile::RegionIR.Value)
             if RegionIR.kind(ir, u) == k"nputile.move" && use.index == 1
                 push!(moves, u)
                 push!(values, RegionIR.result(ir, u))
-            elseif called(ir, u) === tile_view && viewed_tile(ir, RegionIR.result(ir, u)) != RegionIR.result(ir, u)
+            elseif called(ir, u) === tile_view
                 r = RegionIR.result(ir, u)
                 r in values || push!(values, r)
             end

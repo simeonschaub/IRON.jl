@@ -28,6 +28,7 @@ using LinearAlgebra: LinearAlgebra, mul!
 const nt = NPUTile
 
 include("language.jl")
+include("windows.jl")
 include("quantized.jl")
 include("integers.jl")
 include("strips.jl")

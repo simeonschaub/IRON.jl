@@ -41,16 +41,23 @@ function blur_rate!(y, x, band, weights, scale, repeats::Int, what, tiles)
     j = nt.bid(1)
     b = nt.load(band, (1, 1), (tm, km))
     t = nt.load(nt.eachtile(x, (km, kn); step = (tm, tn)), (1, j))
-    down = zeros(eltype(y) <: Integer ? Int32 : Float32, tm, kn)
-    out = zeros(eltype(down), tm, tn)
+    S = eltype(y) <: Integer ? Int32 : Float32
+    nt.store(y, (1, j), scale(blur_repeated(Val(what), b, t, weights, repeats, S, tm, tn, kn)))
+    return nothing
+end
+@inline function blur_repeated(::Val{:all}, b, t, weights, repeats, ::Type{S}, tm, tn, kn) where {S}
+    out = zeros(S, tm, tn)
+    for _ in 1:repeats
+        out = out .+ along_rows(muladd(b, t, zeros(S, tm, kn)), weights, tm, tn)
+    end
+    return out
+end
+@inline function blur_repeated(::Val{:product}, b, t, weights, repeats, ::Type{S}, tm, tn, kn) where {S}
+    down = zeros(S, tm, kn)
     for _ in 1:repeats
         down = muladd(b, t, down)
-        if what === :all
-            out = out .+ along_rows(down, weights, tm, tn)
-        end
     end
-    nt.store(y, (1, j), scale(out .+ nt.extract(down, (1, 1), (tm, tn))))
-    return nothing
+    return nt.extract(down, (1, 1), (tm, tn))
 end
 
 # The transform of the first signal of a grid point, and then of its result, `repeats` times.
