@@ -237,7 +237,7 @@ end
             # The streams, the buffers and the transfers are those of the kernel moved by hand.
             same(a, b) = (a.kind, a.arg, a.shape, a.loops, string.(a.index)) == (b.kind, b.arg, b.shape, b.loops, string.(b.index))
             @test all(splat(same), zip(moved.accesses, by_hand.accesses))
-            designs = map(IRON.kernel_design, (moved, by_hand))
+            designs = map(k -> IRON.kernels_design([k]), (moved, by_hand))
             @test designs[1].streams == designs[2].streams && designs[1].pool == designs[2].pool
             @test only(designs[1].plans).loads[x.op].hold == 0
             sizes = [(96, 64), (96, K), (K, 64)]
@@ -248,7 +248,7 @@ end
             written = IRON.tile_kernel(MovedLoads.naive!, types; distinct = false)
             @test isempty(written.moved) && first(written.accesses).loops == [1]
             @test any(contains("the same tile 3 times in loop 1"), told(IRON.plan_launch(written; sizes, grid = (4,))))
-            @test sum(sizeof, IRON.kernel_design(written).pool; init = 0) >= sum(sizeof, designs[1].pool; init = 0)
+            @test sum(sizeof, IRON.kernels_design([written]).pool; init = 0) >= sum(sizeof, designs[1].pool; init = 0)
         end
         # A copy of the tile, a part of it, and what a broadcast computes from it.
         for how in (:read, :copied, :part)
@@ -258,7 +258,7 @@ end
         repeated = IRON.tile_kernel(MovedLoads.repeated!, Tuple{A(2), A(2, BFloat16), A(2, BFloat16), Int, C((32, 16, 64))})
         @test [a.loops for a in repeated.accesses] == [[], [], []] && sort!(collect(values(repeated.moved))) == [[1], [1]]
         @test isempty(IRON.plan_launch(repeated; sizes = [(32, 64), (32, 64), (64, 64)], grid = (4,), integers = (3,)).trips)
-        @test all(l -> l.hold == 0, values(only(IRON.kernel_design(repeated).plans).loads))
+        @test all(l -> l.hold == 0, values(only(IRON.kernels_design([repeated]).plans).loads))
         # Tiles of `nt.eachtile`, whose index is computed in the loop.
         @test loads(MovedLoads.each!, Tuple{A(2), A(2), A(2), tiles}) == [(3, [], [1]), (2, [1], nothing)]
         # A tile in low precision.
@@ -320,7 +320,7 @@ end
             @test isempty(kernel.moved) && memory(kernel) == memory(written) == bytes
             @test only(values(kernel.stays)) == "before that loop its tile is in use for all of the loop, and a core would need \
                 $more bytes of memory for $bytes now"
-            @test length(IRON.kernel_design(kernel).pool) == 1
+            @test length(IRON.kernels_design([kernel]).pool) == 1
         end
         # Two loads on one stream in the loop: the first is in a buffer wherever it is, so both move.
         @test loads(MovedLoads.two_own!, Tuple{A(2), A(2), A(2), A(2), tiles}) == [(3, [], [1]), (4, [], [1]), (2, [1], nothing)]

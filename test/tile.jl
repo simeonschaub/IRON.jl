@@ -1049,14 +1049,16 @@ end
         plan(kernel, M, K, N, tiles) = IRON.plan_launch(
             kernel; sizes = ((M, N), (M, K), (K, N), (1, N)), grid = (4, cld(M, tiles[1])), integers = (cld(K, tiles[3]), N ÷ (4 * tiles[2])),
         )
-        held(kernel) = IRON.most_held([kernel], IRON.kernel_design(kernel).streams)
+        held(kernel) = IRON.most_held([kernel], IRON.kernels_design([kernel]).streams)
+        # The design of the kernel of a launch alone, with the tiles its memory tiles hold.
+        launch_design(p) = IRON.kernels_design([p.kernel]; held = IRON.launch_held([p.kernel], [p]))
         # The elements of its buffer that a pattern moves, in order, from 0.
         elements(p) = vec([p.offset + sum((i .- 1) .* reverse(last.(p.dims))) for i in Iterators.product((1:n for n in reverse(first.(p.dims)))...)])
         for T in (Int8, BFloat16), (M, K, N, tiles) in ((64, 256, 128, (32, 16, 32, 128)), (64, 256, 128, (32, 16, 32, 256)), (100, 192, 64, (32, 8, 64, 192)))
             tm, tn, Kp, H = tiles
             kernel = product(T, tiles)
             launched = plan(kernel, M, K, N, tiles)
-            design = IRON.kernel_design(launched)
+            design = launch_design(launched)
             @test design.rows && design.held == H ÷ Kp == held(kernel)
             strips = IRON.in_strips(design.streams, IRON.OWN_STREAM)
             @test strips == (T === Int8)
@@ -1096,7 +1098,7 @@ end
         # no room for two objects.
         tiles = (32, 16, 32, 128)
         for (K, whole) in ((128, true), (384, true), (160, false), (127, false), (129, false), (132, false), (96, false))
-            @test (IRON.kernel_design(plan(product(Int8, tiles), 64, K, 64, tiles)).held > 1) == whole
+            @test (launch_design(plan(product(Int8, tiles), 64, K, 64, tiles)).held > 1) == whole
         end
         for which in (:shared, :late, :own, :twice)
             @test held(product(BFloat16, tiles, which)) == 1

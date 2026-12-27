@@ -49,13 +49,6 @@ end
 
 # --- what a call compiles to ----------------------------------------------------------------
 
-# The design of one kernel alone, not compiled, and of its launch `plan`.
-kernel_design(kernel::TileKernel) = kernels_design(TileKernel[kernel])
-function kernel_design(plan::LaunchPlan)
-    kernels = TileKernel[plan.kernel]
-    return kernels_design(kernels; held = launch_held(kernels, [plan]))
-end
-
 # The names that the method of `kernel` has for its array arguments, for a
 # report; an array that is one of a method's trailing `args...` is `arg` with
 # its position.
