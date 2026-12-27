@@ -213,8 +213,7 @@ says before which operations which tiles are put in another layout (see
 (`nputile.mac`), or of a conversion before an operation, works in. `inserted`
 says of each tile with a part replaced (`nputile.insert`) whether the part's
 elements are copied there: not where they are computed in it. `strips` has the
-operations on tiles that are in strips of 8 rows (see `strip_uses`). With
-`compact`, products are less code and slower (see `mac_part!`).
+operations on tiles that are in strips of 8 rows (see `strip_uses`).
 """
 struct CorePlan
     key::UInt
@@ -237,7 +236,6 @@ struct CorePlan
     work::Dict{Any, Vector{Int}}
     inserted::Dict{RegionIR.Op, Bool}
     strips::Set{RegionIR.Op}
-    compact::Bool
 end
 
 is_tile_type(@nospecialize(T)) = T isa DataType && T <: Tile
@@ -707,18 +705,17 @@ function check_part_writes(ir::RegionIR.IR, layout::CodeLayout, classes::TileCla
     return nothing
 end
 
-core_plan_key(kernel::TileKernel, streams::CoreStreams, compact::Bool) =
-    hash((kernel.id, streams.eltypes, streams.chunks, streams.strips, compact))
+core_plan_key(kernel::TileKernel, streams::CoreStreams) =
+    hash((kernel.id, streams.eltypes, streams.chunks, streams.strips))
 
 """
-    core_plan(kernel, streams; compact = false) -> CorePlan or nothing
+    core_plan(kernel, streams) -> CorePlan or nothing
 
 The code of the analyzed `kernel` for a core whose streams are `streams`, and
 where each of its tiles is. `nothing` if the streams have objects in strips
-that the kernel does not take in strips (see `strip_uses`). With `compact`, products of tiles are less code
-and slower, for a kernel whose code does not fit a core otherwise.
+that the kernel does not take in strips (see `strip_uses`).
 """
-function core_plan(kernel::TileKernel, streams::CoreStreams; compact::Bool = false)
+function core_plan(kernel::TileKernel, streams::CoreStreams)
     name = kernel.f
     for a in kernel.accesses
         slot = access_slot(a)
@@ -1038,8 +1035,8 @@ function core_plan(kernel::TileKernel, streams::CoreStreams; compact::Bool = fal
     buffer, buffers = shared_buffers(scratch, spans)
     isempty(strips) && check_layouts(ir, class, skipped, aliases, conversions)
     plan = CorePlan(
-        core_plan_key(kernel, streams, compact), kernel, streams, fields, skipped, loads, tiles, stores, releases, scratch,
-        buffer, buffers, kept, moved, aliases, readers, conversions, work, inserted, strips, compact,
+        core_plan_key(kernel, streams), kernel, streams, fields, skipped, loads, tiles, stores, releases, scratch,
+        buffer, buffers, kept, moved, aliases, readers, conversions, work, inserted, strips,
     )
     @lock CORE_PLANS_LOCK CORE_PLANS[plan.key] = plan
     return plan
@@ -1507,7 +1504,7 @@ function emit_tile_op!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
         emit_helper!(
             kc, block, mac_code!, RegionIR.type(ir, c) => into, RegionIR.type(ir, a) => lookup!(kc, block, a),
             RegionIR.type(ir, B) => lookup!(kc, block, B), work...,
-            Val(RegionIR.attributes(ir, op).coded), Val(mac_rows(ir, op)), Val(plan.compact),
+            Val(RegionIR.attributes(ir, op).coded), Val(mac_rows(ir, op)),
         )
         kc.values[v] = into
     elseif k == k"nputile.extract"

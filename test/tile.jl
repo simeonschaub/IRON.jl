@@ -1223,15 +1223,6 @@ end
             kind(part, op) == IRON.k"nputile.insert" && push!(found, "insert")
         end
         @test found == ["part", "rows", "part", "mac", "insert", "part"]
-        # A design whose code does not fit a core is built again with
-        # products of `BFloat16` of more than 64 rows as less code.
-        dense(tm) = IRON.tile_kernel(
-            TileKernels.dense_columns!, Tuple{B2, B2, B2, nt.TileArray{BFloat16, 1}, typeof(TileKernels.relu_bias), typeof(nt.Constant((tm, 16, 64)))},
-        )
-        big = dense(128)
-        @test IRON.compacts(big) && !IRON.compacts(dense(64))
-        streams = IRON.design_streams([big])
-        @test IRON.core_plan(big, streams; compact = true).key != IRON.core_plan(big, streams).key
         # A view that is not contiguous is an operand of a product only.
         message = kernel_error(() -> plan(TileKernels.part_stored!, Tuple{B2, B2, C}))
         @test occursin("the second factor of `muladd` only", message)
@@ -1453,7 +1444,7 @@ end
         second_kernel = IRON.cached_tile_kernel(TileKernels.redefined!, T)
         @test second_kernel.id != first_kernel.id
         @test IRON.kernel_identity(second_kernel) != IRON.kernel_identity(first_kernel)
-        @test IRON.core_plan_key(second_kernel, streams, false) != IRON.core_plan_key(first_kernel, streams, false)
+        @test IRON.core_plan_key(second_kernel, streams) != IRON.core_plan_key(first_kernel, streams)
     end
 
     @testset "the arguments of a launch" begin

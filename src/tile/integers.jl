@@ -217,7 +217,7 @@ end
 # With a first factor that is transposed, `K x M`, both factors are put in blocks whole, which are
 # those of strips but for the order of the sums.
 @inline function mac_code!(
-        c::MatrixTile{Int32, M, N}, a::MatrixTile{Int8, K, M}, b::MatrixTile{Int8, K, N}, bs::Tile, as::Tile, ::Val{TransposedTile}, ::Val{K}, ::Val,
+        c::MatrixTile{Int32, M, N}, a::MatrixTile{Int8, K, M}, b::MatrixTile{Int8, K, N}, bs::Tile, as::Tile, ::Val{TransposedTile}, ::Val{K},
     ) where {M, K, N}
     blocked!(bs, b, 0, Val(N))
     blocked!(as, a, 0, Val(M))
@@ -229,7 +229,7 @@ mac_work(::Type{<:Tile{Int32, Tuple{M, N}}}, ::Type{<:Tile{Int8, Tuple{K, M}}}, 
 
 # The code of `nputile.mac` of `Int8`: the sums `c` are in blocks.
 @inline mac_code!(
-    c::MatrixTile{Int32, M, N}, a::MatrixTile{Int8, M, K}, b::MatrixTile{Int8, K, N}, bs::Tile, as::Tile, ::Val{nothing}, ::Val{K}, ::Val,
+    c::MatrixTile{Int32, M, N}, a::MatrixTile{Int8, M, K}, b::MatrixTile{Int8, K, N}, bs::Tile, as::Tile, ::Val{nothing}, ::Val{K},
 ) where {M, K, N} = mac_held!(c, a, b, bs, as)
 mac_work(::Type{<:Tile{Int32, Tuple{M, N}}}, ::Type{<:Tile{Int8, Tuple{M, K}}}, ::Type{<:Tile{Int8}}, ::Val{nothing}, ::Val{K}) where {M, N, K} =
     (Tile{Int8, Tuple{K * N}}, Tile{Int8, Tuple{M * min(K, BLOCKED_COLUMNS)}})

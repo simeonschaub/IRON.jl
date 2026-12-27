@@ -172,37 +172,11 @@ once, however many columns `b` has.
         c::Tile{Float32, Tuple{M, N}}, a, b::Tile{BFloat16, Tuple{K, N}}, columns::Tile{BFloat16, Tuple{M, C}}, ::Val{U},
     ) where {M, N, K, C, U}
     for p in 1:(U ÷ C)
-        mac_rows!(c, decode_columns!(columns, a, (p - 1) * C), b, (p - 1) * C, Val(C))
+        mac_part!(c, decode_columns!(columns, a, (p - 1) * C), b, (p - 1) * C, Val(C))
     end
     rest = U % C
-    rest == 0 || mac_rows!(c, decode_columns!(tile_view(Tile{BFloat16, Tuple{M, rest}}, columns, 0), a, U - rest), b, U - rest, Val(rest))
+    rest == 0 || mac_part!(c, decode_columns!(tile_view(Tile{BFloat16, Tuple{M, rest}}, columns, 0), a, U - rest), b, U - rest, Val(rest))
     return c
-end
-
-# `c += a[:, 1:U] * b[(first + 1):(first + U), :]`, a column of `c` at a time,
-# and 64 rows of it.
-@generated function mac_rows!(
-        c::Tile{Float32, Tuple{M, N}}, a::Tile{BFloat16, Tuple{M, C}}, b::Tile{BFloat16, Tuple{K, N}}, first::Int, ::Val{U},
-    ) where {M, N, C, K, U}
-    blocks = map(Iterators.partition(1:(M ÷ 16), 4)) do us
-        accs = [Symbol(:acc, u) for u in us]
-        rows = [16 * (u - 1) + 1 for u in us]
-        quote
-            for j in 1:N
-                $((:($acc = vload(Vec{16, Float32}, c, $row, j)) for (acc, row) in zip(accs, rows))...)
-                for k in 1:U
-                    xv = Vec{16, Float32}(Vec{16, BFloat16}(b[first + k, j]))
-                    $((:($acc = muladd(Vec{16, Float32}(vload(Vec{16, BFloat16}, a, $row, k)), xv, $acc)) for (acc, row) in zip(accs, rows))...)
-                end
-                $((:(vstore!($acc, c, $row, j)) for (acc, row) in zip(accs, rows))...)
-            end
-        end
-    end
-    return quote
-        Base.@_inline_meta
-        $(blocks...)
-        return nothing
-    end
 end
 
 # muladd(a, b, c) and a * b with a factor in low precision: a `QuantizedTile`,
@@ -236,7 +210,7 @@ const MatrixTile{T, M, N} = Tile{T, Tuple{M, N}}
 # The code of `nputile.mac` for a factor in low precision: its codes `a` as
 # the tile they are of, `coded`, which is decoded into `columns`.
 @inline mac_code!(
-    c::Tile{Float32, Tuple{M, N}}, a::Tile, b::Tile{BFloat16, Tuple{K, N}}, columns::Tile, ::Val{Coded}, ::Val{U}, ::Val,
+    c::Tile{Float32, Tuple{M, N}}, a::Tile, b::Tile{BFloat16, Tuple{K, N}}, columns::Tile, ::Val{Coded}, ::Val{U},
 ) where {M, N, K, Coded, U} = mac_decoded!(c, coded_tile(a, Val(Coded)), b, columns, Val(U))
 mac_work(::Type{<:Tile{Float32, Tuple{M, N}}}, A::Type, B::Type, ::Val{Coded}, ::Val{U}) where {M, N, Coded, U} =
     (Tile{BFloat16, Tuple{M, min(U, DECODED_COLUMNS)}},)

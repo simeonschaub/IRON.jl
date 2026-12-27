@@ -158,22 +158,22 @@ function design_streams(kernels::Vector{TileKernel})
 end
 
 """
-    core_plans(kernels; compact = false) -> Vector{CorePlan}
+    core_plans(kernels) -> Vector{CorePlan}
 
 The plans of the cores of a design that runs `kernels`, with their streams (see
 [`design_streams`](@ref)). The tiles of products of `Int8` are in strips of 8
 rows where the code of all kernels takes them so (see `strip_uses`), with the
 results in strips too, or put in columns by the function of a stage.
 """
-function core_plans(kernels::Vector{TileKernel}; compact::Bool = false)
+function core_plans(kernels::Vector{TileKernel})
     streams = design_streams(kernels)
     for results in (true, false)
         strips = strip_streams(kernels, streams; results)
         strips === nothing && continue
-        plans = Union{Nothing, CorePlan}[core_plan(kernel, strips; compact) for kernel in kernels]
+        plans = Union{Nothing, CorePlan}[core_plan(kernel, strips) for kernel in kernels]
         any(isnothing, plans) || return CorePlan[plans...]
     end
-    return CorePlan[core_plan(kernel, streams; compact) for kernel in kernels]
+    return CorePlan[core_plan(kernel, streams) for kernel in kernels]
 end
 
 """
@@ -267,23 +267,16 @@ function built_tile_design(kernels::Vector{TileKernel}; rows::Bool = over_rows(k
     end
 end
 
-# The design of `kernels` and its build. Where the code does not fit a core: with
-# products that are less code, and slower, if that is a choice, and with `small` then
-# with all of it as small as the compiler makes it.
+# The design of `kernels` and its build. Where the code does not fit a core, and with `small`,
+# it is built again with all of it as small as the compiler makes it.
 function fitting_design(kernels::Vector{TileKernel}, small::Bool; rows::Bool, held::Int, kept::Bool)
-    compact = any(compacts, kernels)
-    tries = [(false, String[])]
-    compact && push!(tries, (true, String[]))
-    small && push!(tries, (compact, SMALL_CODE_FLAGS))
-    for (n, (compact, flags)) in enumerate(tries)
-        design = TileDesign(core_plans(kernels; compact); rows, held, kept)
-        try
-            return design, compiled_design(design; flags)
-        catch e
-            (e isa ProgramOverflow && n < length(tries)) || rethrow()
-        end
+    design = TileDesign(core_plans(kernels); rows, held, kept)
+    try
+        return design, compiled_design(design)
+    catch e
+        (e isa ProgramOverflow && small) || rethrow()
     end
-    return error("unreachable")
+    return design, compiled_design(design; flags = SMALL_CODE_FLAGS)
 end
 
 # What has the compiler of the cores' code prefer less of it: 14% less for a shared
@@ -301,19 +294,6 @@ function compiled_design(design::TileDesign; flags = String[])
             throw(StackShortfall(short.needed, short.given))
         end
     end
-end
-
-# Whether the products of `kernel` are less code with `compact` (see
-# `core_plan`): those of `BFloat16` of more than 64 rows.
-function compacts(kernel::TileKernel)
-    ir = kernel.ir
-    found = false
-    RegionIR.walk(ir) do op
-        RegionIR.kind(ir, op) == k"nputile.mac" || return
-        a, c = (RegionIR.type(ir, RegionIR.operand(ir, op, name)) for name in (:a, :c))
-        RegionIR.attributes(ir, op).coded === nothing && eltype(a) === BFloat16 && first(size(c)) > 64 && (found = true)
-    end
-    return found
 end
 
 # What a launch is made of that does not change from one run to the next.

@@ -607,18 +607,16 @@ const MULADD_PROBLEM = "`muladd` of tiles takes matrices of `BFloat16`, `M x K` 
     Either may be in low precision: microfloats, or a tile of a `QuantizedMatrix`"
 
 """
-    mac_code!(c, a, b, work..., Val(coded), Val(U), Val(compact)) -> c
+    mac_code!(c, a, b, work..., Val(coded), Val(U)) -> c
 
 The code of `nputile.mac` (see `tile_mac`): `c += a * b[1:U, :]` in the
 memory of `c`, for the first `U` rows of `b`, all of them or the part that the
 product was given. `coded` is what `a` is the codes of, or `nothing`. `work`
-are the tiles that `mac_work` asks for. With `compact`, a column of more than
-64 rows is added up in a loop of 64 rows at a time, which is less code and
-slower.
+are the tiles that `mac_work` asks for.
 """
 @inline mac_code!(
-    c::Tile{Float32, Tuple{M, N}}, a::Tile{BFloat16, Tuple{M, U}}, b::Tile{BFloat16, Tuple{K, N}}, ::Val{nothing}, ::Val{U}, ::Val{C},
-) where {M, U, K, N, C} = mac_part!(c, a, b, Val(U), Val(C))
+    c::Tile{Float32, Tuple{M, N}}, a::Tile{BFloat16, Tuple{M, U}}, b::Tile{BFloat16, Tuple{K, N}}, ::Val{nothing}, ::Val{U},
+) where {M, U, K, N} = mac_part!(c, a, b, 0, Val(U))
 @inline function mac_code!(c::Tile{Float32, Tuple{M}}, a::Tile, x::Tile{BFloat16, Tuple{K}}, rest::Vararg{Any, R}) where {M, K, R}
     mac_code!(reshape(c, M, 1), a, reshape(x, K, 1), rest...)
     return c
@@ -633,51 +631,96 @@ its memory while the product runs.
 """
 mac_work(C::Type, A::Type, B::Type, ::Val, ::Val) = ()
 
-"""
-    mac_part!(c, a, b, Val(U), Val(compact)) -> c
-
-`c += a * b[1:U, :]` for tiles of `BFloat16` and sums of `Float32`, a column
-of `c` at a time and 64 rows of it, as the vector unit holds no more
-accumulators. With `compact`, the blocks of 64 rows of a taller column are a
-loop: about 270 bytes less code for 128 rows, and a quarter slower, as
-measured.
-"""
-@generated function mac_part!(
-        c::Tile{Float32, Tuple{M, N}}, a::Tile{BFloat16, Tuple{M, C}}, b::Tile{BFloat16, Tuple{K, N}}, ::Val{U}, ::Val{compact},
-    ) where {M, N, C, K, U, compact}
-    # What accumulates the vectors `us` of 16 rows of a column, which start
-    # `base` rows down.
-    function block(us, base)
-        accs = [Symbol(:acc, u) for u in us]
-        rows = [base === 0 ? 16 * (u - 1) + 1 : :($base + $(16 * (u - 1) + 1)) for u in us]
+# The code of `mac_part!` for `count` blocks of `rows` rows from row `top` on (from 0), in
+# vectors of `lanes`. A loop has two steps in every iteration, but for
+# one with four sums of two or more vectors of 32 lanes: more gains nothing there.
+function mac_blocks(M::Int, N::Int, K::Int, U::Int; top::Int, count::Int, rows::Int, lanes::Int)
+    vectors = rows ÷ lanes
+    V(T) = :(Vec{$lanes, $T})
+    sum(j, v) = Symbol(:sum_, j, :_, v)
+    # The products of the step `k` after the place that the loop is at.
+    step(J, k) = Any[
+        (:($(Symbol(:x_, j)) = $(V(Float32))($(V(BFloat16))(bs[ib + $(k + K * j)]))) for j in 0:(J - 1))...,
+        (:($(Symbol(:w_, v)) = $(V(Float32))(vload($(V(BFloat16)), stepped(pa, $(M * k + lanes * v))))) for v in 0:(vectors - 1))...,
+        (:($(sum(j, v)) = muladd($(Symbol(:w_, v)), $(Symbol(:x_, j)), $(sum(j, v)))) for j in 0:(J - 1) for v in 0:(vectors - 1))...,
+    ]
+    # The sums of the next `J` columns, which `pc` is at the first of, and `at` at that of `b`.
+    function columns(J)
+        steps = (vectors * J < 4 || vectors == 1 || lanes == 16) && U > 1 ? 2 : 1
+        place(j, v) = :(stepped(pc, $(M * j + lanes * v)))
         return quote
-            for j in 1:N
-                $((:($acc = vload(Vec{16, Float32}, cs, $row, j, 1)) for (acc, row) in zip(accs, rows))...)
-                for k in 1:U
-                    xv = Vec{16, Float32}(Vec{16, BFloat16}(bs[k, j, 1]))
-                    $((:($acc = muladd(Vec{16, Float32}(vload(Vec{16, BFloat16}, as, $row, k, 1)), xv, $acc)) for (acc, row) in zip(accs, rows))...)
-                end
-                $((:(vstore!($acc, cs, $row, j, 1)) for (acc, row) in zip(accs, rows))...)
-            end
+            $((:($(sum(j, v)) = vload($(V(Float32)), $(place(j, v)))) for j in 0:(J - 1) for v in 0:(vectors - 1))...)
+            pa, ib = cursor(as, base), at
+            $(
+                turns(
+                    U ÷ steps, quote
+                        $((x for k in 0:(steps - 1) for x in step(J, k))...)
+                        pa, ib = stepped(pa, $(M * steps)), ib + $steps
+                    end
+                )
+            )
+            $((U % steps == 0 ? () : step(J, 0))...)
+            $((:(vstore!($(sum(j, v)), $(place(j, v)))) for j in 0:(J - 1) for v in 0:(vectors - 1))...)
+            pc, at = stepped(pc, $(M * J)), at + $(K * J)
         end
     end
-    whole = M ÷ 64
-    blocks = if compact && whole > 1
-        looped = :(
-            for base in 0:64:$(64 * (whole - 1))
-                $(block(1:4, :base))
-            end
-        )
-        Any[looped; [block(us, 0) for us in Iterators.partition((4 * whole + 1):(M ÷ 16), 4)]]
-    else
-        Any[block(us, 0) for us in Iterators.partition(1:(M ÷ 16), 4)]
+    together = min(N, vectors == 1 ? 4 : vectors == 2 ? 2 : 1)
+    block = quote
+        pc, at = cursor(cs, base), first + 1
+        $(turns(N ÷ together, columns(together)))
+        $(N % together == 0 ? nothing : turns(N % together, columns(1)))
+    end
+    count == 1 && return :(base = $top; $block)
+    return :(
+        for base in $top:$rows:$(top + rows * (count - 1))
+            $block
+        end
+    )
+end
+
+# `body` as often as `n` says: a loop of one turn is more code than its body.
+function turns(n::Int, body::Expr)
+    n == 1 && return body
+    return quote
+        for _ in 1:$n
+            $body
+        end
+    end
+end
+
+"""
+    mac_part!(c, a, b, first, Val(U)) -> c
+
+`c += a[:, 1:U] * b[(first + 1):(first + U), :]` for tiles of `BFloat16` and
+sums of `Float32`. A core multiplies and adds up to 32 lanes a cycle, and an
+addition takes several, so the loop has several sums of 32 lanes under way:
+those of two columns for blocks of 64 rows, of four columns for 32 rows, and
+of up to 128 rows where there is one column. It reads `a` through a cursor
+(see [`Cursor`](@ref)). With tiles of 64 columns that is 29 products a cycle as
+measured for 64 rows, 25 for 32 rows and 9 for 16; with subscripts and 16
+lanes it is 12, 7 and 4. Rows that are not a multiple of 32 take 16 lanes,
+which is 9 to 11 products a cycle.
+"""
+@generated function mac_part!(
+        c::Tile{Float32, Tuple{M, N}}, a::Tile{BFloat16, Tuple{M, C}}, b::Tile{BFloat16, Tuple{K, N}}, first::Int, ::Val{U},
+    ) where {M, N, C, K, U}
+    parts = Any[]
+    top = 0
+    # A load of 32 lanes starts at a multiple of 64 bytes, so all columns of `a` have to.
+    shapes = M % 32 != 0 ? ((64, 16), (32, 16), (16, 16)) :
+        N == 1 ? ((128, 32), (96, 32), (64, 32), (32, 32)) : ((64, 32), (32, 32))
+    for (rows, lanes) in shapes
+        count = (M - top) ÷ rows
+        count == 0 && continue
+        push!(parts, mac_blocks(M, N, K, U; top, count, rows, lanes))
+        top += count * rows
     end
     return quote
         Base.@_inline_meta
-        as = tile_view(Tile{BFloat16, Tuple{M, C, 1}}, a, 0)
-        bs = tile_view(Tile{BFloat16, Tuple{K, N, 1}}, b, 0)
-        cs = tile_view(Tile{Float32, Tuple{M, N, 1}}, c, 0)
-        $(blocks...)
+        as = tile_view(Tile{BFloat16, Tuple{$(M * C)}}, a, 0)
+        bs = tile_view(Tile{BFloat16, Tuple{$(K * N)}}, b, 0)
+        cs = tile_view(Tile{Float32, Tuple{$(M * N)}}, c, 0)
+        $(parts...)
         return c
     end
 end

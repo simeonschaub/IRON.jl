@@ -274,10 +274,7 @@ The code of a product (`mac_code!`) is chosen by the types: `mul!`'s for
 `BFloat16`, or that of the rows of a part (`mac_part!`); decoding columns of
 a tile in low precision as they are multiplied (`mac_decoded!`); and blocks
 of `Int8` (`mac_held!`). The kernels of `@fuse` decode a whole tile of weights
-before they multiply it (`decoded`), once for all the columns of a group. Products of `BFloat16` of more than 64 rows are
-compiled as less code where a design does not fit the program memory of a core
-otherwise: `built_tile_design` builds it again with
-`core_plan(...; compact = true)`.
+before they multiply it (`decoded`), once for all the columns of a group.
 
 The program of a core is `tile_core`. It reads the header of a stage, whose
 first word is the kind of the kernel, and runs `run_stage!`, which calls the
