@@ -447,11 +447,13 @@ end
 
 # What identifies the design that `aiecc` builds of `mlir` with `flags` and the Peano
 # in `peano`, in the on-disk cache; `nothing` if part of the toolchain has no identity.
+# The number of the checks of its assembly is part of it: a design from the cache has
+# passed the checks there are.
 function design_key(mlir::AbstractString, peano, flags)
     # aiecc, the Peano tools it runs, and xclbinutil from XRT all shape the output.
     toolchain = map(artifact_identity, (mlir_aie_jll.artifact_dir, peano, xrt_jll.artifact_dir))
     any(isnothing, toolchain) && return nothing
-    return (toolchain..., join([CORE_FLAGS; flags], '\0'), mlir)
+    return (toolchain..., join([CORE_FLAGS; flags; "assembly-checks-$ASSEMBLY_CHECKS"], '\0'), mlir)
 end
 
 """
@@ -483,7 +485,9 @@ a [`StackShortfall`](@ref). Both are known only once `aiecc` has compiled
 the cores, which is most of a build, so with `cache = true` the error is kept
 in the object cache as well, under the key of the design: a later `compile` of
 the same design throws without running `aiecc`. So is the [`CloseLocks`](@ref) of a
-design whose lock instructions are too close in both builds that are made of it.
+design whose lock instructions are too close in both builds that are made of it,
+and the [`WrongModes`](@ref) of one with an instruction of the vector unit under
+a wrong mode in both.
 """
 function compile(
         p::Program;
@@ -514,8 +518,9 @@ function compile(
     end
     key = design_key(mlir, peano, flags)
     cache &= key !== nothing
-    # Whether the cores hold the code and their lock instructions keep their distance
-    # is the same with and without a checkpoint. The latter is kept under `locks_key`.
+    # Whether the cores hold the code, their lock instructions keep their distance and
+    # their instructions find their modes is the same with and without a checkpoint.
+    # The last two are kept under `locks_key` and `modes_key`.
     failure_key = cache ? ObjCache.keyhash(1, key...) : nothing
     known = cache ? ObjCache.get(OVERFLOW_NAMESPACE, failure_key) : nothing
     known === nothing || throw(unpack_overflow(known))
@@ -523,6 +528,8 @@ function compile(
     short === nothing || throw(unpack_shortfall(short))
     close = cache ? ObjCache.get(LOCKS_NAMESPACE, locks_key(key)) : nothing
     close === nothing || throw(CloseLocks(String(copy(close))))
+    wrong = cache ? ObjCache.get(MODES_NAMESPACE, modes_key(key)) : nothing
+    wrong === nothing || throw(WrongModes(String(copy(wrong))))
     # What `aiecc` says of this build is read from its log, and thrown outside
     # the `catch`, so that the failed tool is not shown as the cause.
     log = joinpath(workdir, "aiecc.log")
@@ -536,7 +543,8 @@ function compile(
         end
     catch err
         err isa CloseLocks && cache && ObjCache.put!(LOCKS_NAMESPACE, locks_key(key), Vector{UInt8}(err.message))
-        unfit = err isa CloseLocks ? nothing : something(program_overflow(log), stack_shortfall(log), Some(nothing))
+        err isa WrongModes && cache && ObjCache.put!(MODES_NAMESPACE, modes_key(key), Vector{UInt8}(err.message))
+        unfit = err isa Union{CloseLocks, WrongModes} ? nothing : something(program_overflow(log), stack_shortfall(log), Some(nothing))
         unfit === nothing && rethrow()
         UInt8[]
     end

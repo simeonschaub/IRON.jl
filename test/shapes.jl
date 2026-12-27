@@ -95,6 +95,64 @@ end
     @test close(hardware) == [(3, "rel #50", "acq #51")]
 end
 
+@testset "the mode that a narrowing instruction finds" begin
+    call(name) = "  %r = tail call <16 x i32> @llvm.aie2p.$name(<16 x i64> %a, i32 1, i32 1)\n"
+    # A shift of 64-bit lanes and a narrowing of 32-bit lanes: `vsrs.2x x, cm` needs 1, `vsrs.4x w, cm` needs 0.
+    ir = call("I512.v16.acc64.srs") * call("I256.v32.acc32.srs")
+    found(assembly, code = ir) = [(f.instruction, f.needed, f.found) for f in IRON.mode_faults(assembly, code)]
+    wide, narrow = "\tvsrs.2x\tx3, cml1, s0, srssign1", "\tvsrs.4x\twh0, cml0, s1, srssign1"
+    set(mode) = "mov\tcrsrsmode, #$mode"
+    @test isempty(found("\t$(set(1))\n$wide;\t\t$(set(0))\n$narrow\n"))
+    # A write counts from the next cycle on, and a write of a register is no known value.
+    @test found("\t$(set(1))\n$wide\n$narrow;\t\t$(set(0))\n") == [("vsrs.4x wh0, cml0, s1, srssign1", 0, ["1"])]
+    @test found("\tmov\tcrsrsmode, r3\n$narrow\n") == [("vsrs.4x wh0, cml0, s1, srssign1", 0, ["?"])]
+    @test found("$wide\n") == [("vsrs.2x x3, cml1, s0, srssign1", 1, ["?"])]
+    # Around a hardware loop: the last write of the body reaches its first instruction.
+    loop(last) = """
+    \t$(set(0))
+    \tmovxm\tls, #.LBB0_1
+    \tmovxm\tle, #.L_LEnd0
+    .LBB0_1:
+    $narrow;\t\t$(set(1))
+    $wide
+    \tnop\t
+    .L_LEnd0:
+    \tnop\t;\t\t$last
+    """
+    @test isempty(found(loop(set(0))))
+    @test found(loop("nopv")) == [("vsrs.4x wh0, cml0, s1, srssign1", 0, ["0", "1"])]
+    # After a call the mode is not known, and through the loop its first instruction finds that too.
+    called = "\t$(set(0))\n\tmovxm\tls, #.LBB0_1\n\tmovxm\tle, #.L_LEnd0\n.LBB0_1:\n$narrow\n\tjl\t#f\n" *
+        "\tnop\t\n"^IRON.BRANCH_DELAY * ".L_LEnd0:\n\tnop\t\n"
+    @test found(called) == [("vsrs.4x wh0, cml0, s1, srssign1", 0, ["0", "?"])]
+    # A store that narrows, and the way into an accumulator with its own register.
+    @test found("\t$(set(1))\n\tvst.srs.4x\tcml0, s1, srssign1, [p0, dj0]\n") ==
+        [("vst.srs.4x cml0, s1, srssign1, [p0, dj0]", 0, ["1"])]
+    ups = "  %u = tail call <16 x i64> @llvm.aie2p.acc64.v16.I512.ups(<16 x i32> %m, i32 0, i32 1)\n"
+    @test found("\tmov\tcrupsmode, #0\n\tvups.2x\tcml0, x2, s2, upssign1\n", ups) == [("vups.2x cml0, x2, s2, upssign1", 1, ["0"])]
+    @test isempty(found("\tmov\tcrupsmode, #1\n\tvups.2x\tcml0, x2, s2, upssign1\n", ups))
+    # Two intrinsics that are one instruction: which of them an instruction is cannot be told.
+    both = call("I512.v16.acc64.srs") * call("I512.v32.acc32.srs")
+    @test found("\t$(set(1))\n$wide\n", both) == [("vsrs.2x x3, cml1, s0, srssign1", nothing, ["1"])]
+    # The cores of a build, by the assembly that the lock check leaves next to their code.
+    mktempdir() do dir
+        triple = "target triple = \"aie2p\"\n"
+        write(joinpath(dir, "peano-opted_core.ll"), triple * ir)
+        write(joinpath(dir, "peano-opted_core.s"), "\t$(set(1))\n$wide;\t\t$(set(0))\n$narrow\n")
+        @test IRON.mode_faults_message(dir) === nothing
+        write(joinpath(dir, "peano-opted_core.s"), "\t$(set(1))\n$wide\n$narrow\n")
+        fault = IRON.mode_faults_message(dir)
+        @test fault.wrong && occursin("`vsrs.4x wh0, cml0, s1, srssign1` needs `crsrsmode` to be 0 and finds 1, line 3 of", fault.message)
+        write(joinpath(dir, "peano-opted_core.ll"), triple * both)
+        fault = IRON.mode_faults_message(dir)
+        @test !fault.wrong && occursin("may need either value of `crsrsmode`", fault.message)
+        # The code of another architecture is not read.
+        write(joinpath(dir, "peano-opted_core.ll"), replace(triple, "aie2p" => "aie2") * both)
+        @test IRON.mode_faults_message(dir) === nothing
+        @test_throws "computes wrong values: here" throw(IRON.WrongModes("here"))
+    end
+end
+
 @testset "builds and transfers of a design" begin
     @testset "designs too large for a core" begin
         # What `aiecc` and the linker say of such a core, of which the one that

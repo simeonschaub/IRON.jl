@@ -61,15 +61,12 @@ end
 const CORE_CODE = "peano-compat_"
 const OPTIMIZED_CODE = "peano-opted_"
 
-"""
-    close_locks(assembly) -> Vector{@NamedTuple{cycles, first, second, line}}
-
-The pairs of lock instructions in the `assembly` of a core, as `llc` prints it,
-of which the second can start fewer than `LOCK_CYCLES` cycles after the first, on
-any path: through the delay slots of a branch, to where it goes and past it, and
-from the end of a hardware loop to its start. `line` is that of the first.
-"""
-function close_locks(assembly::AbstractString)
+# The bundles of the `assembly` of a core, as `llc` prints it, the line of each, and for each
+# those that can run next: the one after it, through the delay slots of a branch what the
+# branch goes to, and from the end of a hardware loop its start. `resumed` are the bundles
+# that run after a call returns: nothing leads to them here, as a call takes its time and
+# what it runs is not followed.
+function assembly_paths(assembly::AbstractString)
     bundles, lines, labels = String[], Int[], Dict{String, Int}()
     for (number, line) in enumerate(eachline(IOBuffer(assembly)))
         line = strip(first(split(line, "//"; limit = 2)))
@@ -83,7 +80,7 @@ function close_locks(assembly::AbstractString)
     end
     n = length(bundles)
     next = [i < n ? [i + 1] : Int[] for i in 1:n]
-    starts, ends = Int[], Int[]
+    starts, ends, resumed = Int[], Int[], Int[]
     for (i, bundle) in enumerate(bundles), part in eachsplit(bundle, ';')
         loop = match(r"\b(ls|le)\s*,\s*#([.\w$]+)", part)
         if loop !== nothing && haskey(labels, loop[2])
@@ -95,12 +92,27 @@ function close_locks(assembly::AbstractString)
         to = target === nothing ? nothing : get(labels, target[1], nothing)
         # A call takes longer than the distance, and so does what is after a return.
         after = branch[1] in ("j", "jl", "ret") ? Int[] : next[i + BRANCH_DELAY]
+        branch[1] == "jl" && i + BRANCH_DELAY < n && push!(resumed, i + BRANCH_DELAY + 1)
         next[i + BRANCH_DELAY] = to === nothing || to > n ? after : [after; to]
     end
     # The label of a hardware loop's end is at its last bundle.
     for (from, to) in zip(starts, ends)
         max(from, to) <= n && push!(next[to], from)
     end
+    return (; bundles, lines, next, resumed)
+end
+
+"""
+    close_locks(assembly) -> Vector{@NamedTuple{cycles, first, second, line}}
+
+The pairs of lock instructions in the `assembly` of a core, as `llc` prints it,
+of which the second can start fewer than `LOCK_CYCLES` cycles after the first, on
+any path: through the delay slots of a branch, to where it goes and past it, and
+from the end of a hardware loop to its start. `line` is that of the first.
+"""
+function close_locks(assembly::AbstractString)
+    (; bundles, lines, next) = assembly_paths(assembly)
+    n = length(bundles)
     locks = [[replace(m.match, r"\s+" => " ") for m in eachmatch(r"\b(?:acq|rel)(?:\.cond)?\s+#?\w+", b)] for b in bundles]
     pairs = @NamedTuple{cycles::Int, first::String, second::String, line::Int}[]
     for i in 1:n
@@ -178,23 +190,42 @@ end
 """
     checked_compile(mlir_file; workdir, peano, flags, kwargs...) -> (xclbin, insts)
 
-[`aiecc_compile`](@ref), with a check that the lock instructions of every core
-keep their distance. A design in which they do not is built again with
-`LOCK_FLAGS`, which costs it a few cycles at each branch and some code; it is an
-error if they still do not.
+[`aiecc_compile`](@ref), with two checks of the code of every core: that its lock
+instructions keep their distance ([`close_locks`](@ref)), and that each
+instruction of the vector unit finds the mode it needs ([`mode_faults`](@ref)). A
+design that fails one is built again with `LOCK_FLAGS` or `MODE_FLAGS`, which
+cost it some cycles; it is an error if it still fails.
 """
 function checked_compile(mlir_file; workdir, peano, flags, kwargs...)
     built = aiecc_compile(mlir_file; workdir, peano, flags, kwargs...)
-    close_locks_message(workdir, peano; flags) === nothing && return built
-    @debug "IRON: lock instructions of a core are too close; building the design again"
-    # Only the code of this build may be there to be checked.
-    foreach(f -> startswith(f, OPTIMIZED_CODE) && rm(joinpath(workdir, f)), readdir(workdir))
-    flags = [flags; LOCK_FLAGS]
-    built = aiecc_compile(mlir_file; workdir, peano, flags, kwargs...)
-    message = close_locks_message(workdir, peano; flags)
-    message === nothing || throw(CloseLocks(message))
-    return built
+    added = String[]
+    while true
+        close = close_locks_message(workdir, peano; flags = [flags; added])
+        # The lock check has written the assembly of the cores.
+        modes = mode_faults_message(workdir)
+        more = String[]
+        close === nothing || LOCK_FLAGS ⊆ added || append!(more, LOCK_FLAGS)
+        modes === nothing || MODE_FLAGS ⊆ added || append!(more, MODE_FLAGS)
+        if isempty(more)
+            # Of a design that fails both checks, both is said.
+            close === nothing || throw(CloseLocks(modes === nothing || !modes.wrong ? close : "$close; also, $(modes.message)"))
+            # What cannot be told from the code is taken to be right without the
+            # pass that was seen to break it.
+            (modes === nothing || !modes.wrong) && return built
+            throw(WrongModes(modes.message))
+        end
+        @debug "IRON: building the design again" close modes
+        # Only the code of this build may be there to be checked.
+        foreach(f -> startswith(f, OPTIMIZED_CODE) && rm(joinpath(workdir, f)), readdir(workdir))
+        append!(added, more)
+        built = aiecc_compile(mlir_file; workdir, peano, flags = [flags; added], kwargs...)
+    end
 end
+
+# The number of the checks that `checked_compile` makes of the assembly of every design,
+# counted up when one is added or finds more. It is in the key of every design (see
+# `design_key`), so that designs built before are built, and checked, once more.
+const ASSEMBLY_CHECKS = 1
 
 """
     CloseLocks <: Exception

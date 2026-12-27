@@ -48,3 +48,20 @@ Public = false
 Filter = Main.internal
 Pages = Main.sources("compiler/locks.jl")
 ```
+
+### Instructions under the wrong mode
+
+Registers of the vector unit say if a narrowing shift reads accumulator lanes of
+32 or of 64 bits. Peano writes them before each such instruction, but where a
+loop body narrows in both ways it can order the instructions of overlapping
+iterations so that one runs under the mode of the other. IRON follows the mode
+through the assembly of every new design, and builds a design in which an
+instruction doesn't find its mode again with other flags
+(`src/compiler/modes.jl`).
+
+```@autodocs
+Modules = [IRON]
+Public = false
+Filter = Main.internal
+Pages = Main.sources("compiler/modes.jl")
+```
