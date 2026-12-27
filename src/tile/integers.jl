@@ -321,8 +321,9 @@ to 4608 rows and columns took 12 to 17% less time than with the best tiles for e
 `Int16`. `a` may be the transpose of a tile, and no factor may be a part of one (`nt.extract`). To add a bias, start with it in place of zeros, divided by
 the same `2^shift`: `c .+ shift_round_saturate.(Int8, bias, 7)` for `c = zeros(Int8, tm, tn)`.
 
-In a kernel that uses it with a `shift` other than 0, results stored as `BFloat16` round halves upwards,
-not to even: how the vector unit rounds is a setting of the whole core.
+With a `shift` other than 0, `BFloat16` results of the whole program or design round halves upwards,
+not to even, also those of its other kernels: how the vector unit rounds is a setting of a core, which
+all kernels on it share.
 """
 @inline muladd_rounded(a, b, c; shift) = kernel_problem(ROUNDED_PROBLEM)
 @inline muladd_rounded(a::MatrixTile{Int8, M, K}, b::MatrixTile{Int8, K, N}, c::MatrixTile{T, M, N}; shift) where {M, K, N, T <: Union{Int8, Int16}} =

@@ -24,6 +24,10 @@ instruction ([`vsrs`](@ref)), with the same rounding, and the result is stored a
 `T = Int8`:
 
     @fuse h = shift_round_saturate.(Int8, relu.(W * x .+ bias), 7)
+
+Where a kernel of a program or design broadcasts it over tiles or lanes with a `shift` other than 0,
+the `BFloat16` results of all kernels of that program or design round halves upwards, not to even: how the
+vector unit rounds is a setting of a core, which all kernels on it share.
 """
 function shift_round_saturate(::Type{T}, x::Integer, shift::Integer) where {T <: Integer}
     0 <= shift < 8 * sizeof(x) || throw(DomainError(shift, "the shift of a $(typeof(x)) is between 0 and $(8 * sizeof(x) - 1)"))
