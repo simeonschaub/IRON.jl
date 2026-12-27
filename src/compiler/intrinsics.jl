@@ -276,7 +276,7 @@ end
 # host does, as (float, integer, lanes). All but `Int16` to `BFloat16` go through
 # the core's scalar conversions, one lane after another.
 const LANE_CONVERSIONS = (
-    (Float32, Int32, 16), (Core.BFloat16, Int16, 16), (Core.BFloat16, Int16, 32),
+    (Float32, Int32, 16), (BFloat16, Int16, 16), (BFloat16, Int16, 32),
 )
 
 function check_lane_conversion(@nospecialize(from), @nospecialize(to))
@@ -286,9 +286,10 @@ function check_lane_conversion(@nospecialize(from), @nospecialize(to))
     error("IRON: cannot convert $(latest_string(from)) to $(latest_string(to)): float and integer lanes convert between $shapes")
 end
 
+only_parameter(::Val{x}) where {x} = x
 function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vrejected), ops)
-    why = ops[2] isa Val ? typeof(ops[2]) : value_type(kc, ops[2])
-    return error("IRON: $(why.parameters[1])")
+    message, args... = (value_type(kc, op).instance for op in ops[2:end])
+    return error("IRON: $(message(T, map(only_parameter, args)...))")
 end
 
 function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vsrs), ops)
@@ -296,9 +297,10 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vsrs), 
     (from <: Signed && to <: Signed) || error(
         "IRON: `vsrs` narrows signed integers, not $(latest_string(from)) to $(latest_string(to))"
     )
-    (from === Int32 && to in (Int8, Int16) && lanes(T) in (16, 32, 64)) || error(
+    ((from === Int32 && to in (Int8, Int16) && lanes(T) in (16, 32, 64)) || (from === Int64 && to in (Int16, Int32) && lanes(T) == 16)) || error(
         "IRON: `vsrs` does not compile from $(latest_string(value_type(kc, ops[2]))) to $(latest_string(T)): the vector \
-        unit narrows 16, 32 or 64 lanes of Int32 to Int8 or Int16"
+        unit narrows 16, 32 or 64 lanes of Int32 to Int8 or Int16, and 16 lanes of Int64 \
+        to Int16 or Int32"
     )
     # `saturate` marks an SRS that is only right if it saturates, and `aiecc`
     # turns saturation on in a core that has one. It also sets the rounding of
@@ -344,14 +346,15 @@ for (f, float_kind, int_kind) in ((:vreduce_add, "add", "add"), (:vreduce_max, "
     end
 end
 
-# The integer vectors, as (bits, lanes), whose `arith.muli` `convert-vector-to-aievec`
-# turns into an `aievec.mul_elem` that `convert-aievec-to-llvm` has no lowering for
-# on AIE2P, so that `aiecc` stops. It leaves alone a product whose one use is an
-# addition, which the core compiler then multiplies one lane at a time.
+# The integer vectors, as (bits, lanes), whose plain product `aiecc` 1.5 cannot compile
+# for AIE2P (Xilinx/mlir-aie#4192). `convert-vector-to-aievec` rejects 32 lanes of 32
+# bits, and makes the others an `aievec.mul_elem`, which `convert-aievec-to-llvm` fails
+# to legalize. Both leave alone a product that only an addition uses, and that one the
+# core compiler can compile, one lane at a time.
 const UNCONVERTED_PRODUCTS = ((8, 32), (16, 32), (32, 16), (32, 32))
 
-# `a * b` as `(a * b + a) + (0 - a)`, which keeps the product an operand of an
-# addition until the core compiler, whose optimizer then drops the additions.
+# So `a * b` is written as `(a * b + a) + (0 - a)`. The additions are gone once the core
+# compiler has optimized it.
 function unconverted_product!(kc::KernelContext, block::IR.Block, a::IR.Value, b::IR.Value, result::IR.Type, @nospecialize(T))
     op(builder, x, y) = push_result!(block, builder(x, y; result, location = loc(kc.ctx)))
     none = lookup!(kc, block, zero(T))
@@ -457,9 +460,13 @@ end
 function check_float_compare(name, @nospecialize(V))
     T, N = eltype(V), lanes(V)
     T <: AbstractFloat || return nothing
-    (T === Core.BFloat16 && N in (16, 32)) || error(
+    (T === BFloat16 && N in (16, 32)) || error(
         "IRON: `$name` does not compile for $(latest_string(V)): the vector unit compares 16 or 32 \
         lanes of BFloat16, and no other floats"
+    )
+    name === :vne && error(
+        "IRON: `!=` does not compile for BFloat16 lanes, for which the vector unit gives \
+        it as false of a NaN: select by `==`, with the two values the other way round"
     )
     return nothing
 end
@@ -548,7 +555,7 @@ is_widened(value::IR.Value) = IR.is_op_res(value) && IR.name(IR.op_owner(value))
 # The three `BFloat16` limbs of the `Float32` vector `x`, each widened again: what
 # `bf16_limbs3` gives.
 function widened_limbs!(kc::KernelContext, block::IR.Block, x::IR.Value, N::Int)
-    wide, narrow = mlir_type(kc.ctx, Vec{N, Float32}), mlir_type(kc.ctx, Vec{N, Core.BFloat16})
+    wide, narrow = mlir_type(kc.ctx, Vec{N, Float32}), mlir_type(kc.ctx, Vec{N, BFloat16})
     limbs = IR.Value[]
     for last in (false, false, true)
         limb = push_result!(block, arith.truncf(x; out = narrow, location = loc(kc.ctx)))
@@ -583,7 +590,7 @@ end
 # `arith.negf` is the vector unit's negation of an accumulator for these float
 # vectors, as (type, lanes). For any other it reaches the core compiler as a
 # negation of a vector, which that cannot compile.
-const NEGATED_VECTORS = ((Float32, 16), (Core.BFloat16, 16), (Core.BFloat16, 32))
+const NEGATED_VECTORS = ((Float32, 16), (BFloat16, 16), (BFloat16, 32))
 
 function emit_intrinsic!(kc::KernelContext, block::IR.Block, V, ::typeof(vneg), ops)
     (eltype(V), lanes(V)) in NEGATED_VECTORS || error(

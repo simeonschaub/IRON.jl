@@ -995,7 +995,7 @@ end
     # The default estimate: the bytes of the direction that has more of them,
     # over the streams of the columns that the grid of 2 uses.
     bytes = 16 * 32 * 2
-    @test IRON.seconds(choice, IRON.LaunchDesign([choice])) == IRON.stream_time(2 * bytes + sizeof(bias), bytes, 2)
+    @test IRON.seconds(choice, IRON.LaunchDesign([choice])) == IRON.stream_time(2 * bytes + sizeof(BFloat16) * length(bias), bytes, 2)
     @test IRON.stream_time(0, 0) == IRON.STAGE_FIXED_TIME && IRON.stream_time(2 * bytes, 0) > IRON.stream_time(bytes, 0)
     @test IRON.stream_time(bytes, 2 * bytes) == IRON.stream_time(2 * bytes, bytes) == IRON.stream_time(2 * bytes, 0, 100)
     @test IRON.stream_time(8 * bytes, 0, 2) - IRON.STAGE_FIXED_TIME ≈ 4 * (IRON.stream_time(8 * bytes, 0) - IRON.STAGE_FIXED_TIME)

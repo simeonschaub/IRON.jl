@@ -266,6 +266,8 @@ end
     @test_throws "runs on the NPU only under `@fuse`" relu.(bias)
     @test_throws "runs on the NPU only under `@fuse`" bias .+ other
     @test_throws "cannot be one of its operands" mul!(A, A, host_array(BFloat16, 128, 128))
+    # Nor an array of the buffer of one, which the launch would read as it stores into it.
+    @test_throws "cannot be one of its operands" mul!(reshape(reshape(A, length(A)), size(A)), A, host_array(BFloat16, 128, 128))
     @test_throws DimensionMismatch mul!(host_array(Float32, 64, 64), A, B)
 end
 
@@ -961,6 +963,53 @@ end
     @test first.undefined === nothing && Array(first) == ones(Float32, 33, 33)
     copyto!(second, zeros(Float32, 64, 64))
     @test second.undefined === nothing && Array(second) == zeros(Float32, 64, 64)
+    # That the contents are not defined is known of the buffer: to a `reshape` made
+    # before a launch fails and to one made after it, until either is stored into.
+    c = host_array(Float32, 33, 33)
+    before = reshape(c, 33 * 33)
+    c.undefined = "test"
+    after = reshape(c, 11, 99)
+    @test_throws "no defined contents" Array(before)
+    @test_throws "no defined contents" Array(after)
+    fill!(before, 1)
+    @test all(x -> x.undefined === nothing && all(==(1), Array(x)), (c, before, after))
+end
+
+# An array that nothing refers to but the call it is given to, and that counts
+# when the GC frees it.
+const FREED = Ref(0)
+@noinline function counted_array()
+    a = host_array(Float32, 1024)
+    finalizer(_ -> (FREED[] += 1), a)
+    return a
+end
+collected(_) = (GC.gc(); GC.gc(); FREED[])
+
+@testset "parts of an array on the host" begin
+    # The array is kept while the function has its memory, also where nothing
+    # else is done with it after the call.
+    FREED[] = 0
+    kept() = @inline IRON.on_host(collected, counted_array(); read = false, write = false)
+    @test kept() == 0
+    a = host_array(Float32, 4, 3)
+    @test IRON.on_host(data -> (data[2, :] .= 5; sum(data)), a) == 15
+    @test Array(a)[2, :] == [5, 5, 5]
+    # The function gets the memory of the array and not a copy, and an `Array`
+    # itself, so that the same code runs on both.
+    @test pointer(IRON.on_host(identity, a; write = false)) == pointer(a.data)
+    A = zeros(3)
+    @test IRON.on_host(identity, A) === A
+    a.undefined = "test"
+    @test_throws "no defined contents" IRON.on_host(sum, a)
+    # One that is written whole without being read may have none, and has them after.
+    IRON.on_host(data -> fill!(data, 2), a; read = false)
+    @test a.undefined === nothing && all(==(2), Array(a))
+    # The first write of a part after a launch syncs from the device.
+    for write! in (a -> (@allowscalar a[2] = 1), a -> copyto!(a, ones(Float32, 3)))
+        IRON.buffer_state(a).newer = IRON.DEVICE_NEWER
+        write!(a)
+        @test IRON.buffer_state(a).newer == IRON.HOST_NEWER
+    end
 end
 
 @testset "vector arguments given as matrices of one column" begin

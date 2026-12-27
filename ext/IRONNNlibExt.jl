@@ -3,6 +3,7 @@ module IRONNNlibExt
 import IRON
 import NNlib
 
+using BFloat16s: BFloat16
 using IRON: MatMul, Unevaluated, NPUArray, Vec, Conv, Pooled
 
 # The softmax of a matrix product, or of an expression over one, that is not
@@ -143,7 +144,7 @@ function NNlib.mish(x::Vec{N, Float32}) where {N}
     n = w * (w + 2.0f0)
     return low * (n * inv(n + 2.0f0))
 end
-NNlib.mish(x::Vec{16, Core.BFloat16}) = Vec{16, Core.BFloat16}(NNlib.mish(Vec{16, Float32}(x)))
+NNlib.mish(x::Vec{16, BFloat16}) = Vec{16, BFloat16}(NNlib.mish(Vec{16, Float32}(x)))
 
 # For single numbers NNlib has code of its own that rounds, takes exponentials
 # in software and so on, most of which a core cannot run. In a kernel these
@@ -153,10 +154,10 @@ for f in (
         :σ, :sigmoid_fast, :tanh_fast, :swish, :softplus, :logσ, :logcosh, :mish, :selu, :lisht, :tanhshrink,
         :gelu_tanh, :gelu_sigmoid, :quick_gelu,
     )
-    @eval Base.Experimental.@overlay IRON.IRONMethodTable @inline NNlib.$f(x::Float32) = IRON.as_lane(NNlib.$f, x)
+    @eval Base.Experimental.@overlay IRON.IRONMethodTable NNlib.$f(x::Float32) = IRON.as_lane(NNlib.$f, x)
 end
 for f in (:elu, :celu)
-    @eval Base.Experimental.@overlay IRON.IRONMethodTable @inline NNlib.$f(x::Float32, α = 1) =
+    @eval Base.Experimental.@overlay IRON.IRONMethodTable NNlib.$f(x::Float32, α = 1) =
         IRON.lane_value(NNlib.$f(Vec{16, Float32}(x), α))
 end
 

@@ -194,7 +194,19 @@ function _npu_empty(::Type{T}, dims::Dims{N}) where {T, N}
     large = nbytes >= LARGE_PAGE ? large_buffer(dev, nbytes) : nothing
     bo, p = large === nothing ? (b = _bo_alloc(dev, nbytes, 0, false); (b, _bo_map(b))) : large
     data = unsafe_wrap(Array, Ptr{T}(p), dims; own = false)
+    mapped!(bo, data)
     return NPUArray{T, N}(bo, data)
+end
+
+# An NPU buffer of the memory of `A`, which starts at a multiple of a page and
+# has at least one byte: a host-only buffer over the user's pointer, the one
+# kind that the driver takes one for. The array's `data` is an array of the memory of
+# `A`, so the memory is there while the array is. The buffer may be freed after the memory:
+# that does not touch the memory.
+function _npu_wrap(A::Array{T, N}) where {T, N}
+    dev = _device!()
+    bo = Bo(dev, Ptr{Nothing}(pointer(A)), Csize_t(sizeof(A)), XRT.XRTWrap.BOFlags.HOST_ONLY, 0)
+    return NPUArray{T, N}(SharedBuffer(bo; wrapped = true), reshape(A, size(A)), A)
 end
 
 # --- compiled program --------------------------------------------------------
@@ -232,8 +244,9 @@ mutable struct CompiledProgram
     sequences::Vector{WeakRef}
 end
 
-CompiledProgram(program, xclbin, insts, checkpoint, xclbin_obj, hwctx, kernel, instr_bo) =
-    CompiledProgram(program, xclbin, insts, checkpoint, xclbin_obj, hwctx, kernel, instr_bo, WeakRef[])
+# A design that is not open.
+CompiledProgram(program, xclbin, insts, checkpoint = nothing) =
+    CompiledProgram(program, xclbin, insts, checkpoint, nothing, nothing, nothing, nothing, WeakRef[])
 
 # The identity of an artifact directory is its content hash, which is the name the
 # package manager stores it under. Any other directory (a development override, a
@@ -385,15 +398,16 @@ unpack_shortfall(bytes::Vector{UInt8}) = StackShortfall(reinterpret(Int64, bytes
     in_workdir(f)
 
 `f(dir)` for a new temporary directory `dir`, which is removed when `f` returns
-or throws. Only after an error whose message names something in the directory,
-the log of a tool that failed, is it left there, until the process exits.
+or throws. Only after a tool failed whose log is in the directory (a
+[`ToolFailure`](@ref IRON.ToolFailure), whose message names the log) is it left
+there, until the process exits.
 """
 function in_workdir(f)
     dir = mktempdir()
     result = try
         f(dir)
     catch err
-        occursin(dir, sprint(showerror, err)) || rm(dir; recursive = true, force = true)
+        (err isa ToolFailure && startswith(err.log, dir)) || rm(dir; recursive = true, force = true)
         rethrow()
     end
     rm(dir; recursive = true, force = true)
@@ -536,12 +550,11 @@ function compile(
         length(insts) % sizeof(UInt32) == 0 ||
             error("IRON: instruction stream is not a whole number of 32-bit words")
         return CompiledProgram(
-            p, xclbin, collect(reinterpret(UInt32, insts)), Checkpoint(map(String, kept)...),
-            nothing, nothing, nothing, nothing,
+            p, xclbin, collect(reinterpret(UInt32, insts)), Checkpoint(map(String, kept)...)
         )
     end
     xclbin, insts = unpack_design(packed)
-    return CompiledProgram(p, xclbin, insts, nothing, nothing, nothing, nothing, nothing)
+    return CompiledProgram(p, xclbin, insts)
 end
 
 """
@@ -564,7 +577,7 @@ mutable struct Sequence
 end
 
 """
-    instructions(compiled, program; cache = true) -> Sequence
+    instructions(compiled, program; cache = true, workdir = nothing) -> Sequence
 
 The instructions of `program`'s runtime sequence for the design `compiled`, which
 was compiled with `checkpoint = true` for another program: the two must be the
@@ -572,9 +585,10 @@ same but for the host's transfers and the sizes of the host buffers, which is to
 say the same workers, links and FIFOs, and as many buffers. Only the runtime
 sequence is generated and lowered to instructions; no core is compiled and the
 xclbin is `compiled`'s, so this takes a fraction of a second where compiling the
-program would take aiecc's whole build. That the workers are the same is the
-caller's to know: they are not compiled to compare them. `aiecc` makes the
-instructions with the flags and the toolchain `compiled` was built with.
+program would take aiecc's whole build. The workers are compared as they are
+given, not compiled: the same kernels with the same arguments and endpoints, so a
+kernel that is defined again with other code is the caller's to know of. `aiecc`
+makes the instructions with the flags and the toolchain `compiled` was built with.
 
 With `cache = true` the instructions are kept in the on-disk object cache, keyed
 on what `aiecc` saved of the design and on the sequence, as [`compile`](@ref)
@@ -611,6 +625,8 @@ function instructions(
             \"$(f.name)\", which the host does not $(t.endpoint.port === Produce ? "fill" : "drain") in the design"
         )
     end
+    difference = design_difference(q, p)
+    difference === nothing || error("IRON: the sequence's program is not the design's: $difference")
     sequence = @lock GENERATE_LOCK generate_sequence(p)
     build() = reinterpret(UInt8, aiecc_instructions(c.checkpoint, sequence; workdir))
     toolchain = artifact_identity(mlir_aie_jll.artifact_dir)
@@ -623,6 +639,40 @@ function instructions(
         collect(build())
     end
     return Sequence(c, p, collect(reinterpret(UInt32, bytes)), nothing, nothing)
+end
+
+# What differs between the designs of the programs `q` and `p`, outside of their
+# runtime sequences and host buffers, as far as it is seen without compiling them:
+# their workers, links and FIFOs; or `nothing`.
+function design_difference(q::Program, p::Program)
+    a, b = q.runtime, p.runtime
+    length(a.workers) == length(b.workers) ||
+        return "the design and the program have $(length(a.workers)) and $(length(b.workers)) workers"
+    ends(w) = [(e.fifo.name, e.port) for e in w.endpoints]
+    for (i, (v, w)) in enumerate(zip(a.workers, b.workers))
+        for (what, f) in (
+                ("kernel", w -> w.kernel), ("arguments", w -> w.args), ("endpoints", ends), ("`manual`", w -> w.manual),
+                ("scratch tiles", w -> w.scratch), ("stack size", w -> w.stack_size), ("tile", w -> w.tile),
+            )
+            isequal(f(v), f(w)) || return "worker $i has other $what"
+        end
+    end
+    length(a.links) == length(b.links) ||
+        return "the design has $(length(a.links)) links, the program $(length(b.links))"
+    names(fs) = map(f -> f.name, fs)
+    for (i, (k, l)) in enumerate(zip(a.links, b.links))
+        (names(k.inputs), names(k.outputs), k.src_offsets, k.dst_offsets, k.col) ==
+            (names(l.inputs), names(l.outputs), l.src_offsets, l.dst_offsets, l.col) || return "link $i is another"
+    end
+    known = Dict(f.name => f for f in fifos(q))
+    for f in fifos(p)
+        g = get(known, f.name, nothing)
+        g === nothing && return "the design has no FIFO \"$(f.name)\""
+        fields = (:depth, :to_stream, :from_stream, :consumer, :consumer_depth, :repeat)
+        (tiletype(g) === tiletype(f) && all(x -> isequal(getfield(g, x), getfield(f, x)), fields)) ||
+            return "FIFO \"$(f.name)\" is another"
+    end
+    return nothing
 end
 
 # The designs of this session that hold a hardware context, least recently run
@@ -833,7 +883,9 @@ only where that is needed. With `sync = true`, every buffer is synced to the
 device before the launch anyway, and, without `async`, read back after it, so
 data written straight into an array's host mapping (`a.data`) is seen by the
 design, and the other way. That is a cache flush per buffer; `sync = false`
-leaves it out.
+leaves it out. An array made by `unsafe_wrap(NPUArray, A)` is synced both ways
+whatever `sync` is, since the host writes and reads `A` directly, and a run that
+is given one is waited for, also with `async`.
 
 Each array must have the element type and the number of elements of the
 [`Tile`](@ref) type the [`Program`](@ref) gives for its buffer; its shape may

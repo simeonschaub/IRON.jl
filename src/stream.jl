@@ -206,7 +206,7 @@ end
 function merged_buffers(arrays, writes, reads)
     if !any(isnothing, arrays)
         states = Any[buffer_state(a) for a in arrays]
-        allunique(states) && return states, Any[a.bo for a in arrays], writes, reads
+        allunique(states) && return states, Any[buffer(a) for a in arrays], writes, reads
     end
     states, bos, merged_writes, merged_reads = Any[], Any[], Bool[], Bool[]
     for (a, w, r) in zip(arrays, writes, reads)
@@ -215,7 +215,7 @@ function merged_buffers(arrays, writes, reads)
         i = findfirst(s -> s === st, states)
         if i === nothing
             push!(states, st)
-            push!(bos, a.bo)
+            push!(bos, buffer(a))
             push!(merged_writes, w)
             push!(merged_reads, r)
         else
@@ -519,6 +519,8 @@ function submit_run!(prepare, start, context, arrays, writes, reads; reason::Abs
     reap!(s)
     states, bos, written, read = merged_buffers(arrays, writes, reads)
     arguments = Any[a === nothing ? nothing : a.bo for a in arrays]
+    # The arrays of the host's own memory, which it writes and reads without telling.
+    wrapped = Any[a for a in arrays if a !== nothing && is_wrapped(a)]
     others() = filter!(d -> d.context !== context, dependencies(states, written))
     function check_uses()
         check_context(context)
@@ -538,6 +540,7 @@ function submit_run!(prepare, start, context, arrays, writes, reads; reason::Abs
             (st.newer == HOST_NEWER || flush_all) && _bo_sync_to_device(bo)
             st.newer == HOST_NEWER && (st.newer = IN_SYNC)
         end
+        flush_all || foreach(a -> _bo_sync_to_device(a.bo), wrapped)
         run, keep = start(prepared, arguments)
         count_run!(context)
         for (st, w) in zip(states, written)
@@ -561,9 +564,25 @@ function submit_run!(prepare, start, context, arrays, writes, reads; reason::Abs
             # Ctrl-C is held off: a run that is started is registered.
             disable_sigint(() -> @lock STATE_LOCK start_now(prepared))
         end
-        work === nothing || return work
+        work === nothing && continue
+        isempty(wrapped) || finish_wrapped!(work, wrapped)
+        return work
     end
     return
+end
+
+is_wrapped(a) = getfield(a, :shared).wrapped
+
+# Wait for `work`, which uses the arrays `wrapped` of the host's own memory (see
+# `unsafe_wrap`), and give the host what it stored into them: the host reads such
+# an array without telling. An error of the work is thrown here.
+function finish_wrapped!(work::Work, wrapped)
+    finish!(work; throw = true)
+    foreach(wrapped) do a
+        st = buffer_state(a)
+        wait_host!(() -> (_bo_sync_from_device(a.bo); st.newer == DEVICE_NEWER && (st.newer = IN_SYNC)), st, false)
+    end
+    return work
 end
 
 """
@@ -580,7 +599,7 @@ function defer_host!(f, from, to; reason::AbstractString)
     s = stream()
     arrays = Any[from, to]
     states, bos, written, read = merged_buffers(arrays, [false, true], [true, false])
-    return @lock STATE_LOCK begin
+    work = @lock STATE_LOCK begin
         deps = dependencies(states, written)
         work = Work(
             nothing, nothing, f, states, bos, written, read, inputs(states, read), Any[arrays], deps, s, reason,
@@ -589,18 +608,21 @@ function defer_host!(f, from, to; reason::AbstractString)
         st.undefined === nothing || ((work.cause, work.root) = (st.undefined, st.failed === nothing ? nothing : st.failed.root))
         register!(work)
     end
+    # The host reads an array of its own memory without telling.
+    is_wrapped(to) && finish!(work; throw = true)
+    return work
 end
 
 # --- the host's side --------------------------------------------------------------
 
-buffer_state(a) = getfield(a, :state)::BufferState
+buffer_state(a) = getfield(a, :shared).state
 
 # Wait until the host may read `a`, or with `write`, write it, and make its host
 # mapping hold what the device stored last: also before a write, so that what the
 # host leaves as it is stays what the device has.
 function host_sync!(a; write::Bool = false)
-    st = buffer_state(a)
-    wait_host!(() -> sync_to_host!(st, a.bo), st, write)
+    st, bo = buffer_state(a), buffer(a)
+    wait_host!(() -> sync_to_host!(st, bo), st, write)
     write && check_memory(a)
     return nothing
 end

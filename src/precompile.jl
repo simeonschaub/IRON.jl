@@ -120,7 +120,7 @@ function tile_workload()
             generate_mlir(program)
             shims = Dict{String, Int}(f.name => (i - 1) % 8 for (i, f) in enumerate(fifos(program)))
             compiled = CompiledTileDesign(
-                design, CompiledProgram(program, UInt8[], UInt32[], nothing, nothing, nothing, nothing, nothing), shims,
+                design, CompiledProgram(program, UInt8[], UInt32[]), shims,
                 Dict{UInt, Int}(kernel_identity(k) => i for (i, k) in enumerate(kernels)), Dict{Any, Any}(), ReentrantLock(),
             )
             packed = NPUArray[array(BFloat16, 16, weight_columns(p.kernel)) for p in run.packed]

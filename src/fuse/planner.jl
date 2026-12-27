@@ -233,7 +233,7 @@ function stage_steps(dest::NPUArray, @nospecialize(x), alone::Bool)
     catch e
         e isa ReadsDestination || rethrow()
     end
-    spare = getfield(dest, :bo) === nothing ? typeof(dest)(nothing, similar(getfield(dest, :data))) : _npu_empty(eltype(dest), size(dest))
+    spare = getfield(dest, :shared).bo === nothing ? typeof(dest)(nothing, similar(getfield(dest, :data))) : _npu_empty(eltype(dest), size(dest))
     copy = Broadcast.instantiate(Broadcast.broadcasted(identity, spare))
     asked = Asked(; alone = false)
     return Any[(spare, x, first(stage_choices(spare, x, asked))), (dest, copy, first(stage_choices(dest, copy, asked)))], spare

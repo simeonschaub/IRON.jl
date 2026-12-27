@@ -157,7 +157,7 @@ Base.Experimental.@overlay FusedMethodTable @inline Base.reshape(a::NPUArray{T},
     prod(dims) == length(data) || throw(
         DimensionMismatch("an array of size $(size(data)) cannot be reshaped to $dims")
     )
-    return NPUArray{T, N}(getfield(a, :bo), reshape(data, dims), getfield(a, :state))
+    return NPUArray{T, N}(getfield(a, :shared), reshape(data, dims), getfield(a, :host))
 end
 # An array made of one of the host, and a new one, are code of the host that
 # runs when the list of stages is made: the stages take them as they take

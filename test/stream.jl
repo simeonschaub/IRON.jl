@@ -617,7 +617,7 @@ if npu_present()
         @testset "arrays in large pages" begin
             rows = IRON.LARGE_PAGE ÷ sizeof(Int32)
             # The first elements of `a`, on its buffer, for a design of that many.
-            part(a) = NPUArray{Int32, 1}(a.bo, unsafe_wrap(Array, pointer(a.data), length(x0)), IRON.buffer_state(a))
+            part(a) = NPUArray{Int32, 1}(a.shared, unsafe_wrap(Array, pointer(a.data), length(x0)))
             in_large_pages(a) = UInt(pointer(a.data)) % IRON.LARGE_PAGE == 0 && IRON.buffer(a) isa IRON.Bo && is_mapped(pointer(a.data))
             values = rand(Xoshiro(2), Int32, rows, 3)
             x = NPUArray(values)

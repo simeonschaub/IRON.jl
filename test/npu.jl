@@ -19,10 +19,12 @@ using Random: Xoshiro
 using Test
 
 include("npu_present.jl")
+# The kernels of functions of numbers, with `test/elementwise.jl`.
+@isdefined(OnElements) || include("core_functions.jl")
 
 # What one core running `kernel` on the tiles `a` and `b` leaves in its output
 # tile, of type `C`.
-function run_on_core(kernel, a::Array, b::Array, ::Type{C}; stack_size::Int = 1024) where {C <: Tile}
+function run_on_npu(kernel, a::Array, b::Array, ::Type{C}; stack_size::Int = 1024) where {C <: Tile}
     A, B = Tile{eltype(a), Tuple{size(a)...}}, Tile{eltype(b), Tuple{size(b)...}}
     fa, fb, fc = ObjectFifo{A}("a"), ObjectFifo{B}("b"), ObjectFifo{C}("c")
     rt = Runtime()
@@ -174,74 +176,42 @@ function orders!(a::Tile{BFloat16, Tuple{N}}, b::Tile{BFloat16, Tuple{N}}, o::Ti
     return nothing
 end
 
-# A value that the core compiler sees as computed: it compiles some operations on
-# what a kernel loaded that it cannot compile on what the kernel computed.
-@inline computed(x::Vec{N, T}) where {N, T <: AbstractFloat} = -(-x)
-@inline computed(x::Vec) = x
-@inline computed(x::AbstractFloat) = x * one(x)
-@inline computed(x) = x
-
-# A kernel that calls each function of `Fs` with `N` lanes at a time of its two
-# tiles, and stores their results one after another.
-struct OnLanes{Fs <: Tuple, N} end
-@generated function (::OnLanes{Fs, N})(a::Tile{S}, b::Tile{T}, o::Tile) where {Fs, N, S, T}
-    stores = [:(vstore!($(F.instance)(x, y), o, i + $(j - 1) * n)) for (j, F) in enumerate(Fs.parameters)]
-    return quote
-        n = length(typeof(a))
-        for i in 1:$N:n
-            x, y = computed(vload(Vec{$N, S}, a, i)), computed(vload(Vec{$N, T}, b, i))
-            $(stores...)
-        end
-        return nothing
-    end
-end
-
-# The same of one element at a time.
-struct OnElements{Fs <: Tuple} end
-@generated function (::OnElements{Fs})(a::Tile, b::Tile, o::Tile) where {Fs}
-    stores = [:(o[i + $(j - 1) * n] = $(F.instance)(x, y)) for (j, F) in enumerate(Fs.parameters)]
-    return quote
-        n = length(typeof(a))
-        for i in 1:n
-            x, y = computed(a[i]), computed(b[i])
-            $(stores...)
-        end
-        return nothing
-    end
-end
-
 # What a core gives for each function of `fs`, which capture nothing, of the
-# elements of `a` and `b`, as elements of type `O`: `N` lanes at a time, or one
-# element at a time without `N`.
-function on_core(fs::Tuple, N::Union{Int, Nothing}, a::Vector, b::Vector, ::Type{O} = eltype(a); stack_size::Int = 4096) where {O}
-    kernel = N === nothing ? OnElements{Tuple{map(typeof, fs)...}}() : OnLanes{Tuple{map(typeof, fs)...}, N}()
+# elements of `a` and `b`, as elements of type `O`: one element at a time, or `N`
+# lanes.
+on_core(fs::Tuple, a, b, O::Type = eltype(a); kwargs...) =
+    split_results(OnElements{Tuple{map(typeof, fs)...}}(), fs, a, b, O; kwargs...)
+on_lanes(fs::Tuple, N::Int, a, b, O::Type = eltype(a); kwargs...) =
+    split_results(OnLanes{Tuple{map(typeof, fs)...}, N}(), fs, a, b, O; kwargs...)
+function split_results(kernel, fs::Tuple, a::Vector, b::Vector, ::Type{O}; stack_size::Int = 4096) where {O}
     n = length(a)
-    out = run_on_core(kernel, a, b, Tile{O, Tuple{length(fs) * n}}; stack_size)
+    out = run_on_npu(kernel, a, b, Tile{O, Tuple{length(fs) * n}}; stack_size)
     return [out[((j - 1) * n + 1):(j * n)] for j in eachindex(fs)]
 end
 
-# Whether the core's results `got` are what the host gives for each function of
-# `fs`: the same numbers, and a NaN where the host has one. A zero may have the
-# other sign, which the vector unit's negation does not keep. The first element
-# that differs is shown.
-#
-# The comparison is exact, so it is for functions that a core computes without
-# rounding. The vector unit's `Float32` adder is not one in general: it aligns
-# the operand with the smaller exponent to the last place of the other without
-# guard bits, so a sum or difference is exact only where that drops no bits, and
-# is otherwise off by up to `1.5 * eps(max(abs(a), abs(b)))`. It also reads a
-# subnormal number as zero. The tests that call this say why their functions
-# are exact for their inputs, none of which is subnormal.
-function agrees(got, fs::Tuple, a::Vector, b::Vector)
-    agreed = true
-    for j in eachindex(fs)
-        want = fs[j].(a, b)
-        i = findfirst(k -> !(isequal(got[j][k], want[k]) || got[j][k] == want[k]), eachindex(want))
-        i === nothing && continue
-        @error "function $j of $(length(fs)) differs from the host" a = a[i] b = b[i] core = got[j][i] host = want[i]
-        agreed = false
+# 16 lanes of `Int64` narrowed to `T`.
+function narrows_wide!(a::Tile{Int64, Tuple{16}}, b::Tile{Int64, Tuple{16}}, o::Tile{T, Tuple{16}}) where {T}
+    vstore!(vsrs(Vec{16, T}, vload(Vec{16, Int64}, a, 1), Int32(3)), o, 1)
+    return nothing
+end
+
+# A range of run-time bounds, one with a step, and a `while` loop.
+function sums_of_ranges!(a, b, o)
+    m, n = Int(a[1]), Int(a[2])
+    s = t = Int32(0)
+    for i in m:n
+        s += b[i]
     end
-    return agreed
+    for i in m:3:n
+        t += b[i]
+    end
+    k, x = Int32(0), a[3]
+    while x != Int32(1)
+        x = x % Int32(2) == Int32(0) ? x >> 1 : Int32(3) * x + Int32(1)
+        k += Int32(1)
+    end
+    o[1], o[2], o[3] = s, t, k
+    return nothing
 end
 
 if npu_present()
@@ -265,14 +235,14 @@ if npu_present()
             # negation is of one accumulator, `max` and `min` subtract a zero or
             # from a zero, and the others compare and select bits.
             fs = ((x, y) -> -x, (x, y) -> abs(x), (x, y) -> copysign(x, y))
-            got = on_core(fs, 16, a, b)
+            got = on_lanes(fs, 16, a, b)
             @test agrees(got, fs, a, b)
             fs = (
                 (x, y) -> max(x, y), (x, y) -> min(x, y),
                 (x, y) -> sign(x), (x, y) -> clamp(x, -1, 1.5f0), (x, y) -> ifelse(x < y, x, y),
                 (x, y) -> ifelse(x <= y, y, x), (x, y) -> ifelse(x == y, x, -y), (x, y) -> ifelse(x != y, 2.0f0, y),
             )
-            got = on_core(fs, 16, c, d)
+            got = on_lanes(fs, 16, c, d)
             @test agrees(got, fs, c, d)
         end
 
@@ -283,18 +253,18 @@ if npu_present()
             # integers below 2^24, which lose no bits when aligned.
             fs = ((x, y) -> round(x), (x, y) -> floor(x), (x, y) -> ceil(x), (x, y) -> trunc(x))
             for x in ([special; spread(48)], quarters, edges)
-                got = on_core(fs, 16, x, x)
+                got = on_lanes(fs, 16, x, x)
                 @test agrees(got, fs, x, x)
             end
             fs = ((x, y) -> round(Int32, x), (x, y) -> floor(Int32, x), (x, y) -> ceil(Int32, x), (x, y) -> trunc(Int32, x))
             x = [quarters; 1000 .* small]
-            got = on_core(fs, 16, x, x, Int32)
+            got = on_lanes(fs, 16, x, x, Int32)
             @test agrees(got, fs, x, x)
             # With a narrowing in the same core, which sets how the core rounds
             # what it narrows: the float adder rounds as before. The sum is of
             # two integers below 2^24, so it is exact.
             wide = rand(rng, Int32(-70000):Int32(70000), 64)
-            narrowed = on_core(((x, y) -> round(x) + Vec{16, Float32}(Vec{16, Int32}(clamp(y >> 1, Int16))),), 16, quarters, wide)
+            narrowed = on_lanes(((x, y) -> round(x) + Vec{16, Float32}(Vec{16, Int32}(clamp(y >> 1, Int16))),), 16, quarters, wide)
             @test only(narrowed) == round.(quarters) .+ clamp.(wide .>> 1, Int16)
         end
 
@@ -304,7 +274,7 @@ if npu_present()
                 (x, y) -> evalpoly(x, (0.5f0, -1.0f0, 0.25f0)), (x, y) -> x / 3 + inv(y),
             )
             x, y = small, small[end:-1:1] .+ 9
-            got = on_core(fs, 16, x, y)
+            got = on_lanes(fs, 16, x, y)
             wanted = [Float32.(f.(Float64.(x), Float64.(y))) for f in fs]
             @test all(isapprox(got[j], wanted[j]; rtol = 5.0e-6) for j in eachindex(fs))
             @test isapprox(got[1], wanted[1]; rtol = 3.0e-7)
@@ -312,16 +282,16 @@ if npu_present()
 
         @testset "roots and exponentials of Float32 lanes" begin
             x = abs.(c)
-            got = on_core(((x, y) -> sqrt(x), (x, y) -> IRON.inverse_sqrt(x + 1)), 16, x, x)
+            got = on_lanes(((x, y) -> sqrt(x), (x, y) -> IRON.inverse_sqrt(x + 1)), 16, x, x)
             @test isapprox(got[1], sqrt.(x); rtol = IRON.SQRT_ERROR)
             @test got[1][findall(v -> v == 0 || isinf(v), x)] == filter(v -> v == 0 || isinf(v), x)
             @test isapprox(got[2], Float32.(inv.(sqrt.(Float64.(x) .+ 1))); rtol = IRON.INVERSE_SQRT_ERROR)
-            @test all(isnan, only(on_core(((x, y) -> sqrt(x),), 16, -small .- 9, small)))
+            @test all(isnan, only(on_lanes(((x, y) -> sqrt(x),), 16, -small .- 9, small)))
             fs = ((x, y) -> exp2(x), (x, y) -> tanh(x), (x, y) -> IRON.logistic(x))
             # With three `x` at which `t / (t + 2)` is above one by its error,
             # one at which `logistic` is small, and two tiny ones.
             x = [small; -60.0f0; 60.0f0; 4 .* small[1:8]; 8.75f0; -15.25f0; 19.375f0; -69.72438f0; 1.0f-6; -3.0f-20]
-            got = on_core(fs, 16, x, x; stack_size = 8192)
+            got = on_lanes(fs, 16, x, x; stack_size = 8192)
             wide = Float64.(x)
             @test isapprox(got[1], Float32.(exp2.(wide)); rtol = 1.2e-5)
             # Relative, for the small ones too, and not above one.
@@ -336,7 +306,7 @@ if npu_present()
             # `Float64`: a bound on the relative error, or with `false` on the
             # absolute one. The functions of a table are one design.
             function within(rows, x, y = x; stack_size = 12288, N = 16)
-                got = on_core(map(first, rows), N, x, y; stack_size)
+                got = on_lanes(map(first, rows), N, x, y; stack_size)
                 return all(enumerate(rows)) do (j, (_, host, bound, relative))
                     want = host.(Float64.(x), Float64.(y))
                     errors = abs.(Float64.(got[j]) .- want)
@@ -368,7 +338,7 @@ if npu_present()
             )
             # Zeros, negative numbers, infinities and a NaN.
             x = Float32[0, -0.0, -1, Inf, NaN, 1.0f-40, 1, -Inf, 2, 2, 2, 2, 2, 2, 2, 2]
-            got = on_core(((x, y) -> log(x), (x, y) -> log1p(x), (x, y) -> expm1(x)), 16, x, x; stack_size = 12288)
+            got = on_lanes(((x, y) -> log(x), (x, y) -> log1p(x), (x, y) -> expm1(x)), 16, x, x; stack_size = 12288)
             @test isequal(got[1][1:8], Float32[-Inf, -Inf, NaN, Inf, NaN, -Inf, 0, NaN])
             @test isequal(got[2][[1, 3, 4, 5]], Float32[0, -Inf, Inf, NaN]) && got[3][[1, 8]] == [0, -1]
             # Sines and cosines, of small arguments and of large ones up to the ends
@@ -392,7 +362,7 @@ if npu_present()
                 1.0f-20, 2.0f5, -2.0f5, nextfloat(2.0f5), 3.0f5, Inf, -Inf, NaN,
                 4.0f6, nextfloat(4.0f6), 0.5, 0.5, 0.5, 0.5, 0.5, 0.5,
             ]
-            got = on_core(((x, y) -> sin(x), (x, y) -> cos(x), (x, y) -> tan(x), (x, y) -> sinpi(y)), 16, x, x; stack_size = 12288)
+            got = on_lanes(((x, y) -> sin(x), (x, y) -> cos(x), (x, y) -> tan(x), (x, y) -> sinpi(y)), 16, x, x; stack_size = 12288)
             for (j, f, part) in ((1, sin, 1:8), (2, cos, 9:16))
                 wide = Float64.(x[part])
                 want, errors = f.(wide), abs.(got[j][part] .- f.(wide))
@@ -421,7 +391,7 @@ if npu_present()
             # Where the second polynomial is above one by its error: `erf` is not,
             # and so its complement is not negative.
             x = Float32[isodd(k) ? -v : v for (k, v) in enumerate(range(3.45f0, 3.6f0; length = 16))]
-            got = on_core(((x, y) -> IRON.erf(x), (x, y) -> IRON.erfc(x)), 16, x, x; stack_size = 12288)
+            got = on_lanes(((x, y) -> IRON.erf(x), (x, y) -> IRON.erfc(x)), 16, x, x; stack_size = 12288)
             @test all(abs.(got[1]) .<= 1) && all(0 .<= got[2] .<= 2)
             @test within(
                 (
@@ -467,8 +437,8 @@ if npu_present()
                 ), unit,
             )
             x = Float32[0, -0.0, -1, 1, Inf, -Inf, 2, -2, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]
-            got = on_core(((x, y) -> atan(x), (x, y) -> atan(x, y), (x, y) -> asin(x)), 16, x, zero(x); stack_size = 12288)
-            append!(got, on_core(((x, y) -> atanh(x), (x, y) -> x^0.5f0), 16, x, x; stack_size = 12288))
+            got = on_lanes(((x, y) -> atan(x), (x, y) -> atan(x, y), (x, y) -> asin(x)), 16, x, zero(x); stack_size = 12288)
+            append!(got, on_lanes(((x, y) -> atanh(x), (x, y) -> x^0.5f0), 16, x, x; stack_size = 12288))
             quarter = Float32(pi / 2)
             @test got[1][1:6] == [0, 0, -quarter / 2, quarter / 2, quarter, -quarter]
             @test got[2][1:8] == [0, 0, -quarter, quarter, quarter, -quarter, quarter, -quarter]
@@ -478,29 +448,47 @@ if npu_present()
             # `acosh` below one, and a power with a NaN in either operand.
             x = Float32[2, NaN, -NaN, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2]
             y = Float32[NaN, 2, 2, -NaN, 0.5, 0, -0.0, -1, -1.0f6, -1.0f8, -1.0f20, -Inf, prevfloat(1.0f0), 1, 3, 3]
-            got = on_core(((x, y) -> acosh(y), (x, y) -> x^y), 16, x, y; stack_size = 12288)
+            got = on_lanes(((x, y) -> acosh(y), (x, y) -> x^y), 16, x, y; stack_size = 12288)
             @test all(isnan, got[1][5:13]) && got[1][14] == 0 && all(isnan, got[2][1:4]) && got[2][15] ≈ 8
             # BFloat16 lanes, within the last place, and single numbers.
             x = BFloat16.(positive[1:2:end])
             fs = ((x, y) -> log(x), (x, y) -> log1p(x), (x, y) -> expm1(-y), (x, y) -> exp(-y))
-            got = on_core(fs, 16, x, BFloat16.(positive[97:192]); stack_size = 12288)
+            got = on_lanes(fs, 16, x, BFloat16.(positive[97:192]); stack_size = 12288)
             for (j, f) in enumerate((x -> log(x), x -> log1p(x), x -> expm1(-x), x -> exp(-x)))
                 want = f.(Float64.(j > 2 ? BFloat16.(positive[97:192]) : x))
                 @test all(abs.(Float64.(got[j]) .- want) .<= Float64.(eps.(BFloat16.(want))))
             end
             x, y = positive[81:96], signed[57:72]
             fs = ((x, y) -> log(x), (x, y) -> expm1(y), (x, y) -> log2(x) + log10(x), (x, y) -> log1p(x))
-            got = on_core(fs, nothing, x, y; stack_size = 12288)
+            got = on_core(fs, x, y; stack_size = 12288)
             @test each(got[1], log.(Float64.(x)); rtol = IRON.LOG_ERROR) && each(got[2], expm1.(Float64.(y)); rtol = IRON.EXPM1_ERROR)
             @test each(got[3], log2.(Float64.(x)) .+ log10.(Float64.(x)); rtol = 2 * IRON.LOG_ERROR) && each(got[4], log1p.(Float64.(x)); rtol = IRON.LOG_ERROR)
             # Single numbers of the other functions.
             x = bases[41:56]
-            got = on_core(((x, y) -> sin(y), (x, y) -> IRON.erf(y), (x, y) -> x^y), nothing, x, y; stack_size = 12288)
-            append!(got, on_core(((x, y) -> atan(y, x), (x, y) -> NNlib.swish(y)), nothing, x, y; stack_size = 12288))
+            got = on_core(((x, y) -> sin(y), (x, y) -> IRON.erf(y), (x, y) -> x^y), x, y; stack_size = 12288)
+            append!(got, on_core(((x, y) -> atan(y, x), (x, y) -> NNlib.swish(y)), x, y; stack_size = 12288))
             wide = (Float64.(x), Float64.(y))
             @test each(got[1], sin.(wide[2]); atol = IRON.SIN_ERROR) && each(got[2], SpecialFunctions.erf.(wide[2]); atol = IRON.ERF_ERROR)
             @test each(got[3], wide[1] .^ wide[2]; rtol = 5 * IRON.POWER_ERROR) && each(got[4], atan.(wide[2], wide[1]); atol = IRON.ATAN_ERROR)
             @test each(got[5], NNlib.swish.(wide[2]); atol = 5.0e-6)
+        end
+
+        @testset "errors of Float32 lanes over the range of the guide's table" begin
+            # Relative to the value in `BigFloat`, over 60 decades for the roots,
+            # 28 for the factors of a product, and the exponents of normal results.
+            r = Xoshiro(11)
+            relative(got, f, x...) = maximum(abs.(Float64.(got) ./ Float64.(f.(map(v -> big.(v), x)...)) .- 1))
+            w = Float32[10.0f0^(60 * rand(r) - 30) for _ in 1:512]
+            got = on_lanes(((x, y) -> sqrt(x), (x, y) -> IRON.inverse_sqrt(x)), 16, w, w)
+            @test relative(got[1], sqrt, w) < 5.0e-7 && relative(got[2], x -> 1 / sqrt(x), w) < 2.0e-7
+            e = Float32[[254 * rand(r, Float32) - 126.5f0 for _ in 1:500]; -126; 127; 0; 1; -1; 0.5; -0.5; 126.99; -125.99; 10; 64; -64]
+            e = clamp.(e, -126, 127)
+            @test relative(only(on_lanes(((x, y) -> exp2(x),), 16, e, e)), exp2, e) < 1.2e-5
+            p = Float32[10.0f0^(28 * rand(r) - 14) * rand(r, (-1, 1)) for _ in 1:512]
+            q = reverse(p)
+            got = on_lanes(((x, y) -> x * y, (x, y) -> x^2, (x, y) -> inv(x), (x, y) -> x / y), 16, p, q)
+            @test relative(got[1], *, p, q) < 3.0e-7 && relative(got[2], x -> x^2, p) < 3.0e-7
+            @test relative(got[3], inv, p) < 3.0e-7 && relative(got[4], /, p, q) < 3.0e-7
         end
 
         @testset "BFloat16 lanes" begin
@@ -512,26 +500,31 @@ if npu_present()
             # Exact: the square is one product, which `Float32` holds whole, and
             # is rounded once to `BFloat16`; the others add nothing.
             x, y = h([c; c]), h([d; d])
-            got = on_core(fs, 32, x, y)
+            got = on_lanes(fs, 32, x, y)
             @test agrees(got, fs, x, y)
             # Sixteen lanes go through `Float32`.
-            fs = ((x, y) -> round(x), (x, y) -> floor(x), (x, y) -> abs(x), (x, y) -> copysign(x, y))
+            fs = ((x, y) -> round(x), (x, y) -> floor(x), (x, y) -> abs(x), (x, y) -> copysign(x, y), (x, y) -> sign(x))
             x = h([quarters[1:48]; special])
-            got = on_core(fs, 16, x, reverse(x))
+            got = on_lanes(fs, 16, x, reverse(x))
             @test agrees(got, fs, x, reverse(x))
             fs = ((x, y) -> sqrt(x), (x, y) -> x / y, (x, y) -> tanh(x), (x, y) -> inv(y))
             x, y = h([abs.(small[1:(end - 2)]); 1.0f-6; 3.0f-20]), h(small .+ 9)
-            got = on_core(fs, 16, x, y)
+            got = on_lanes(fs, 16, x, y)
             wanted = [f.(Float64.(x), Float64.(y)) for f in fs]
             # Within one place of a `BFloat16`, the small ones too.
             @test all(all(isapprox.(Float64.(got[j]), wanted[j]; rtol = 2.0^-7)) for j in eachindex(fs))
             # Integer lanes of the same width, 32 at a time. `x + x` has two
             # operands of one exponent, which the adder adds exactly.
             x = h(quarters)
-            got = on_core(((x, y) -> trunc(Int16, x), (x, y) -> Vec{32, Int16}(x + x)), 32, x, x, Int16)
+            got = on_lanes(((x, y) -> trunc(Int16, x), (x, y) -> Vec{32, Int16}(x + x)), 32, x, x, Int16)
             @test got[1] == trunc.(Int16, x) && got[2] == trunc.(Int16, x .+ x)
             n = rand(rng, Int16(-200):Int16(200), 64)
-            @test only(on_core(((x, y) -> Vec{32, BFloat16}(x),), 32, n, n, BFloat16)) == BFloat16.(n)
+            @test only(on_lanes(((x, y) -> Vec{32, BFloat16}(x),), 32, n, n, BFloat16)) == BFloat16.(n)
+            # Integers that a `BFloat16` does not hold round to the nearest, with halves to even.
+            n = Int16[257, 259, 261, 383, 385, 387, 511, 513, 1001, 16385, 24575, -24577, 32639, 32641, -32641, 32767]
+            n = [n; -n; rand(Xoshiro(12), Int16, 32)]
+            @test only(on_lanes(((x, y) -> Vec{32, BFloat16}(x),), 32, n, n, BFloat16)) == BFloat16.(Float32.(n))
+            @test only(on_lanes(((x, y) -> Vec{16, BFloat16}(x),), 16, n, n, BFloat16)) == BFloat16.(Float32.(n))
         end
 
         @testset "integer lanes" begin
@@ -544,28 +537,31 @@ if npu_present()
                     (x, y) -> x^2 - x^3, (x, y) -> clamp(x, 0x03, 0x64), (x, y) -> ifelse(x <= y, x, y),
                     (x, y) -> ifelse(x != y, x, -y), (x, y) -> muladd(x, y, x),
                 )
-                got = on_core(fs, N, x, y)
+                got = on_lanes(fs, N, x, y)
                 @test agrees(got, fs, x, y)
             end
             x, y = rand(rng, Int8, 64), rand(rng, Int8, 64)
             x[1:4] .= (typemin(Int8), typemax(Int8), Int8(0), Int8(7))
             fs = ((x, y) -> -x, (x, y) -> abs(x), (x, y) -> sign(x), (x, y) -> x * y, (x, y) -> x^3, (x, y) -> clamp(x, y, y | 3))
-            got = on_core(fs, 64, x, y)
+            got = on_lanes(fs, 64, x, y)
             @test agrees(got, fs, x, y)
 
             # To other element types.
             x = rand(rng, Int32(-70000):Int32(70000), 64)
             x[1:4] .= (typemin(Int32), typemax(Int32), Int32(127), Int32(-129))
-            @test only(on_core(((x, y) -> clamp(x, Int8),), 16, x, x, Int8)) == clamp.(x, Int8)
+            @test only(on_lanes(((x, y) -> clamp(x, Int8),), 16, x, x, Int8)) == clamp.(x, Int8)
             fs = ((x, y) -> clamp(x, Int16),)
-            @test agrees(on_core(fs, 16, x, x, Int16), fs, x, x)
+            @test agrees(on_lanes(fs, 16, x, x, Int16), fs, x, x)
             fs = ((x, y) -> x % Int16,)
-            @test agrees(on_core(fs, 16, x, x, Int16), fs, x, x)
+            @test agrees(on_lanes(fs, 16, x, x, Int16), fs, x, x)
             # A core that narrows with saturation does so wherever it narrows.
             fs = ((x, y) -> clamp(x, Int16), (x, y) -> x % Int16)
-            @test on_core(fs, 16, x, x, Int16)[2] == clamp.(x, Int16)
+            @test on_lanes(fs, 16, x, x, Int16)[2] == clamp.(x, Int16)
             x[1:2] .= (Int32(-16777216), Int32(16777215))
-            @test only(on_core(((x, y) -> Vec{16, Float32}(x),), 16, x, x, Float32)) == Float32.(x)
+            @test only(on_lanes(((x, y) -> Vec{16, Float32}(x),), 16, x, x, Float32)) == Float32.(x)
+            # And integers that a `Float32` does not hold, which round to the nearest.
+            x[1:16] .= (16777217, 16777219, -16777217, 33554434, 33554438, 2147483583, 2147483584, -2147483521, 99999999, 123456789, -123456789, typemax(Int32), typemin(Int32), 33554433, 33554435, 1 << 30 + 65)
+            @test only(on_lanes(((x, y) -> Vec{16, Float32}(x),), 16, x, x, Float32)) == Float32.(x)
         end
 
         @testset "scalar signs, shifts and comparisons" begin
@@ -575,12 +571,12 @@ if npu_present()
             )
             # Scalar float arithmetic is software routines that round correctly.
             x, y = c[1:16], d[1:16]
-            got = on_core(fs, nothing, x, y)
+            got = on_core(fs, x, y)
             @test agrees(got[1:7], fs[1:7], x, y)
             @test isapprox(got[8], fs[8].(x, y); nans = true)
             x, y = BFloat16.(x), BFloat16.(y)
             fs = ((x, y) -> -x, (x, y) -> abs(x), (x, y) -> ifelse(x < y, x, y), (x, y) -> ifelse(x == y, x, -y))
-            got = on_core(fs, nothing, x, y)
+            got = on_core(fs, x, y)
             @test agrees(got, fs, x, y)
             x, y = rand(rng, Int32, 16), rand(rng, Int32(0):Int32(40), 16)
             fs = (
@@ -588,7 +584,7 @@ if npu_present()
                 (x, y) -> x >> (y % UInt32), (x, y) -> x >>> (y % UInt32), (x, y) -> xor(x << 3, x >> 5),
                 (x, y) -> count_ones(x) % Int32 + leading_zeros(y) % Int32 + trailing_zeros(x) % Int32,
             )
-            got = on_core(fs, nothing, x, y)
+            got = on_core(fs, x, y)
             @test agrees(got, fs, x, y)
         end
     end
@@ -600,21 +596,26 @@ if npu_present()
             # exact. No difference is zero, which the adder gives as `+0.0`.
             a = Float32[3i - 20 for i in 1:16]
             b = BFloat16[7 - i for i in 1:16]
-            c = run_on_core(widened_difference!, a, b, Tile{Float32, Tuple{16}})
+            c = run_on_npu(widened_difference!, a, b, Tile{Float32, Tuple{16}})
             @test c == a .- Float32.(b)
         end
 
         @testset "cursors of views" begin
             a = Int32.(1:64)
-            c = run_on_core(moves_parts!, a, fill(Int32(3), 16), Tile{Int32, Tuple{64}})
+            c = run_on_npu(moves_parts!, a, fill(Int32(3), 16), Tile{Int32, Tuple{64}})
             @test c == [zeros(Int32, 32); a[17:32]; a[49:64]]
         end
 
         @testset "narrowing saturates and rounds halves upwards" begin
             a = Int32[-1000, -514, -513, -512, -6, -2, -1, 0, 1, 2, 5, 6, 506, 509, 510, 1000]
             a = repeat(a, 4)
-            c = run_on_core(narrows_one!, a, a, Tile{Int8, Tuple{64}})
-            @test c == [IRON.shift_round_saturate(Int8, x, 2) for x in a]
+            c = run_on_npu(narrows_one!, a, a, Tile{Int8, Tuple{64}})
+            @test c == [shift_round_saturate(Int8, x, 2) for x in a]
+            a = Int64[-2^40, -2^34 - 4, -262148, -262140, -12, -4, -3, 0, 3, 4, 12, 262140, 262148, 2^34 + 4, 2^40, typemax(Int64)]
+            for T in (Int16, Int32)
+                c = run_on_npu(narrows_wide!, a, a, Tile{T, Tuple{16}})
+                @test c == [shift_round_saturate(T, x, 3) for x in a]
+            end
             @test extrema(c) == (-128, 127)
         end
 
@@ -623,7 +624,7 @@ if npu_present()
             # two `BFloat16`, at any power of two and with either sign.
             a = BFloat16[[s * (1 + k / 16) * 2.0^j for k in (1, 3, 5) for s in (1, -1) for j in 0:4]; 1.5; 3.0]
             b = Int32[-100, -64, -33, -6, -2, -1, 0, 1, 2, 5, 6, 50, 96, 100, 120, 3]
-            c = run_on_core(squares_and_narrows!, a, b, Tile{BFloat16, Tuple{48}}; stack_size = 4096)
+            c = run_on_npu(squares_and_narrows!, a, b, Tile{BFloat16, Tuple{48}}; stack_size = 4096)
             @test c[1:32] == BFloat16.(Float32.(a) .^ 2)
             @test c[33:48] == BFloat16.(b)
         end
@@ -631,7 +632,7 @@ if npu_present()
         @testset "a shift of lanes leaves halves to the even and rounds down" begin
             a = BFloat16[[s * (1 + k / 16) * 2.0^j for k in (1, 3, 5) for s in (1, -1) for j in 0:4]; 1.5; 3.0]
             b = Int32[-101, -65, -33, -7, -3, -1, 0, 1, 2, 5, 7, 51, 97, 101, 121, 3]
-            c = run_on_core(squares_and_shifts!, a, b, Tile{BFloat16, Tuple{48}}; stack_size = 4096)
+            c = run_on_npu(squares_and_shifts!, a, b, Tile{BFloat16, Tuple{48}}; stack_size = 4096)
             @test c[1:32] == BFloat16.(Float32.(a) .^ 2)
             @test c[33:48] == BFloat16.(b .>> 1)
         end
@@ -641,7 +642,7 @@ if npu_present()
             # narrowing, unless IRON hides the narrowing from it.
             a = Int32[-1000, -514, -512, -6, -2, -1, 0, 1, 2, 5, 6, 504, 70000, 508, 1000, -40000]
             for how in (0, 2, :wrap)
-                c = run_on_core(NarrowedToFloat{how}(), a, a, Tile{BFloat16, Tuple{16}}; stack_size = 4096)
+                c = run_on_npu(NarrowedToFloat{how}(), a, a, Tile{BFloat16, Tuple{16}}; stack_size = 4096)
                 @test c == BFloat16.(how === :wrap ? a .% Int16 : IRON.shift_round_saturate.(Int16, a, how))
             end
         end
@@ -653,12 +654,12 @@ if npu_present()
             narrow(x, T, how) = how === :clamp ? clamp(x, T) : how === :wrap ? x % T : IRON.shift_round_saturate(T, x, how)
             for (N, T, W) in ((16, Int16, Int32), (64, Int8, Int32), (32, Int8, Int16)), how in (2, :clamp, :wrap)
                 a = repeat(values, N ÷ 16)
-                c = run_on_core(NarrowedAndWidened{N, T, W, how}(), a, a, Tile{W, Tuple{N}})
+                c = run_on_npu(NarrowedAndWidened{N, T, W, how}(), a, a, Tile{W, Tuple{N}})
                 @test c == [W(narrow(x, T, how)) for x in a]
             end
             # `Int16` lanes, which only wrap.
             a = repeat(Int16[1, -1, 127, 128, -128, -129, 300, -300], 4)
-            @test run_on_core(NarrowedAndWidened{32, Int8, Int16, :wrap}(), a, a, Tile{Int16, Tuple{32}}) == Int16.(a .% Int8)
+            @test run_on_npu(NarrowedAndWidened{32, Int8, Int16, :wrap}(), a, a, Tile{Int16, Tuple{32}}) == Int16.(a .% Int8)
             # The same in one stage of a fused function: the sums of a product
             # of `Int8`, most of which are not an `Int16`.
             A, B = rand(Xoshiro(5), Int8, 64, 128), rand(Xoshiro(6), Int8, 128, 128)
@@ -675,7 +676,7 @@ if npu_present()
             y = BFloat16[-0.0, 0.0, -0.0, 0.0, 1.0, 1.0, NaN, NaN, -1.5, 3.0, 2.0, -2.0, 0.5, -1.0, -1.0, 7.0]
             for N in (16, 32)
                 a, b = repeat(x, N ÷ 16), repeat(y, N ÷ 16)
-                c = run_on_core(orders!, a, b, Tile{BFloat16, Tuple{N}})
+                c = run_on_npu(orders!, a, b, Tile{BFloat16, Tuple{N}})
                 @test c == BFloat16.(2 .* (a .< b) .+ (a .== b))
             end
         end
@@ -685,9 +686,89 @@ if npu_present()
             for (T, N) in ((Int8, 64), (Int16, 32), (Int32, 16))
                 a, b = rand(rng, T, N), rand(rng, T, N)
                 a[1:4] .= (typemin(T), typemax(T), T(-1), T(7))
-                c = run_on_core(shifted_right!, a, b, Tile{T, Tuple{N}})
+                c = run_on_npu(shifted_right!, a, b, Tile{T, Tuple{N}})
                 @test c == @. xor(a >> 3, b >> 1)
             end
+        end
+
+        @testset "loops with bounds of the data" begin
+            b = collect(Int32, 1:16) .^ 2
+            for (m, n, x) in ((2, 16, 27), (5, 5, 1), (9, 3, 6))
+                got = run_on_npu(sums_of_ranges!, Int32[m; n; x; 4:16], b, Tile{Int32, Tuple{16}})
+                want = zeros(Int32, 16)
+                sums_of_ranges!(Int32[m; n; x; 4:16], b, want)
+                @test got[1:3] == want[1:3]
+            end
+        end
+
+        @testset "functions of single numbers" begin
+            x, y = FLOATS, reverse(FLOATS)
+            @test agrees(on_core(FLOAT_FUNCTIONS, x, y), FLOAT_FUNCTIONS, x, y)
+            for T in (Float16, Float32, BFloat16)
+                x, y = T.(FLOATS), T.(reverse(FLOATS))
+                @test agrees(on_core(CLASS_FUNCTIONS, x, y), CLASS_FUNCTIONS, x, y)
+            end
+            # The product and the sum are rounded one after the other, by software
+            # routines that round correctly.
+            local rng = Xoshiro(5)
+            x, y = 100 .* randn(rng, Float32, 256), randn(rng, Float32, 256)
+            @test only(on_core(((x, y) -> muladd(x, y, x),), x, y)) == x .* y .+ x
+            x, y = BFloat16.(FLOATS), BFloat16.(reverse(FLOATS))
+            fs = ((x, y) -> -x, (x, y) -> abs(x), (x, y) -> ifelse(x < y, x, y), (x, y) -> ifelse(x == y, x, -y))
+            @test agrees(on_core(fs, x, y), fs, x, y)
+            # Orders and signs of `Float16` and `BFloat16`, which a core computes as `Float32`.
+            for T in (Float16, BFloat16)
+                x, y = T.(ORDERED_FLOATS[1]), T.(ORDERED_FLOATS[2])
+                fs = (
+                    (x, y) -> ifelse(x < y, x, y), (x, y) -> ifelse(x <= y, x, -y), (x, y) -> max(x, y), (x, y) -> min(x, y),
+                    (x, y) -> ifelse(cmp(x, y) < 0, x, y), (x, y) -> ifelse(isless(x, y), x, y), (x, y) -> sign(x),
+                    (x, y) -> copysign(x, y),
+                )
+                T === BFloat16 && (fs = fs[[1, 2, 5, 6, 7, 8]])
+                @test agrees(on_core(fs, x, y), fs, x, y)
+            end
+            x, y = INTEGERS, COUNTS
+            @test agrees(on_core(INTEGER_FUNCTIONS, x, y), INTEGER_FUNCTIONS, x, y)
+            x, y = INTEGERS, Float32.(COUNTS) .- 0.5f0
+            @test agrees(on_core(INT_FUNCTIONS, x, y, Float32), INT_FUNCTIONS, x, y)
+            for T in (Int8, Int16, Int32, UInt8, UInt16, UInt32)
+                x, y = ORDERED_INTEGERS[1] .% T, ORDERED_INTEGERS[2] .% T
+                @test agrees(on_core(ORDER_FUNCTIONS, x, y, Int32), ORDER_FUNCTIONS, x, y)
+            end
+            x, y = ORDERED_FLOATS
+            @test agrees(on_core(ORDER_FUNCTIONS, x, y, Int32), ORDER_FUNCTIONS, x, y)
+            x, y = INTEGERS, reverse(INTEGERS)
+            @test agrees(on_core(BOOL_FUNCTIONS, x, y), BOOL_FUNCTIONS, x, y)
+            # Quotients, of which `1 / x` is not an approximate inverse.
+            x = Float32[[(k + 0.5f0) * 2.0f0^(k % 41 - 20) * (-1)^k for k in 1:56]; 7; 3; 2.0f9; 3.0f38; 1.0f-38; 10; 0.1; 49]
+            y = Float32[[(k + 0.25f0) * 2.0f0^(20 - k % 41) * (-1)^(k ÷ 2) for k in 1:56]; 3; 7; 0.3; 1.0f-3; 5.0f37; 3; 1.0f-30; 7]
+            fs = ((x, y) -> inv(x), (x, y) -> x^-1, (x, y) -> x^-2, (x, y) -> x / y)
+            @test agrees(on_core(fs, x, y), fs, x, y)
+            x, y = BFloat16.(x), BFloat16.(y)
+            fs = ((x, y) -> inv(x), (x, y) -> x / y)
+            @test agrees(on_core(fs, x, y), fs, x, y)
+            # Correctly rounded, also where a `Float32` in between would round twice,
+            # and past the largest `Float16`, 65504, where the next tie is 65520.
+            top = Int32[65504 + d for d in (-1, 0, 1, 15, 16, 17)]
+            for T in (Int8, UInt16, Int32, UInt32)
+                x = rounded_integers(T)
+                x = [x[1:max(1, end ÷ 512):end]; zeros(T, 512)][1:(T === Int32 ? 506 : 512)]
+                T === Int32 && append!(x, top)
+                fs = ((x, y) -> Float16(x),)
+                @test agrees(on_core(fs, x, x, Float16), fs, x, x)
+                fs = ((x, y) -> BFloat16(x),)
+                @test agrees(on_core(fs, x, x, BFloat16), fs, x, x)
+            end
+            x = rounded_integers(Int32)[1:512]
+            fs = ((x, y) -> Float16(Int(x) << 7 + Int(y)), (x, y) -> Float16(x > y))
+            @test agrees(on_core(fs, x, reverse(x), Float16), fs, x, reverse(x))
+            fs = ((x, y) -> BFloat16(Int(x) << 7 + Int(y)), (x, y) -> BFloat16(Int(x) << 31 + Int(y)), (x, y) -> BFloat16(x > y))
+            @test agrees(on_core(fs, x, reverse(x), BFloat16), fs, x, reverse(x))
+            fs = ((x, y) -> Float32(Int(x) << 7 + Int(y)), (x, y) -> Float32(Int(x) << 31 + Int(y)))
+            @test agrees(on_core(fs, x, reverse(x), Float32), fs, x, reverse(x))
+            x, y = BFloat16.(COUNTS), Float32.(INTEGERS)
+            fs = ((x, y) -> Float32(Int(unsafe_trunc(Int32, x)) + 1),)
+            @test agrees(on_core(fs, x, y, Float32), fs, x, y)
         end
     end
 end
@@ -708,6 +789,23 @@ if npu_present()
             collected = Any[]
             Base.ScopedValues.with(f, IRON.DEVICE_CODE => collected)
             return IRON.Statement[s for run in collected if run isa Vector{IRON.Statement} for s in run]
+        end
+
+        # A design that adds one to 256 words at a time, for host buffers of `n` words.
+        words(n) = Tile{Int32, Tuple{n}}
+        function add_one_tile(a, b)
+            for i in 1:256
+                b[i] = a[i] + Int32(1)
+            end
+            return nothing
+        end
+        function program(n)
+            of_in, of_out = ObjectFifo{words(256)}("in"), ObjectFifo{words(256)}("out")
+            rt = Runtime()
+            start!(rt, Worker(add_one_tile, [consumer(of_in), producer(of_out)]))
+            fill!(rt, producer(of_in), 1)
+            drain!(rt, consumer(of_out), 2)
+            return Program(npu2, rt, [words(n), words(n)])
         end
 
         @testset "a memory tile that sends what it keeps" begin
@@ -735,21 +833,6 @@ if npu_present()
         end
 
         @testset "another sequence on a compiled design" begin
-            words(n) = Tile{Int32, Tuple{n}}
-            function add_one_tile(a, b)
-                for i in 1:256
-                    b[i] = a[i] + Int32(1)
-                end
-                return nothing
-            end
-            function program(n)
-                of_in, of_out = ObjectFifo{words(256)}("in"), ObjectFifo{words(256)}("out")
-                rt = Runtime()
-                start!(rt, Worker(add_one_tile, [consumer(of_in), producer(of_out)]))
-                fill!(rt, producer(of_in), 1)
-                drain!(rt, consumer(of_out), 2)
-                return Program(npu2, rt, [words(n), words(n)])
-            end
             compiled = quiet(() -> IRON.compile(program(256); checkpoint = true))
             for n in (256, 1024, 4096)
                 sequence = quiet(() -> IRON.instructions(compiled, program(n)))
@@ -773,6 +856,97 @@ if npu_present()
             @test Array(y) == Array(x) .+ Int32(1)
             @test sequence.instr_bo !== nothing && length(compiled.sequences) == 1
             IRON.close_design!(compiled)
+        end
+
+        @testset "objects of pieces of two buffers" begin
+            local rng = Xoshiro(29)
+            of_in, of_out = ObjectFifo{words(256)}("in"), ObjectFifo{words(256)}("out")
+            rt = Runtime()
+            start!(rt, Worker(add_one_tile, [consumer(of_in), producer(of_out)]))
+            # The first 100 words of an object are of one buffer and the other 156 of
+            # the other.
+            parts = [i => A -> view(A, :, j) for j in 1:4 for i in 1:2]
+            fill!(rt, producer(of_in), parts)
+            drain!(rt, consumer(of_out), 3)
+            shapes = ((100, 4), (156, 4), (256, 4))
+            compiled = quiet(() -> IRON.compile(Program(npu2, rt, [Tile{Int32, Tuple{s...}} for s in shapes])))
+            x, y = (rand(rng, Int32(-100):Int32(100), s) for s in shapes)
+            z = NPUArray(zeros(Int32, 256, 4))
+            IRON.run!(compiled, NPUArray(x), NPUArray(y), z)
+            @test Array(z) == vcat(x, y) .+ Int32(1)
+        end
+
+        @testset "parts of an array on the host" begin
+            compiled = quiet(() -> IRON.compile(program(256)))
+            x, y = NPUArray(collect(Int32, 1:256)), NPUArray(zeros(Int32, 256))
+            # What the host writes, the NPU reads, with no sync of the launch.
+            IRON.on_host(data -> (data[1:2] .= -10; nothing), x)
+            IRON.run!(compiled, x, y; sync = false)
+            # What the NPU stored, the host reads.
+            @test IRON.on_host(copy, y; write = false) == [-9; -9; 4:257]
+            IRON.on_host(data -> (data[256] = 0; nothing), y)
+            @test Array(y) == [-9; -9; 4:256; 0]
+            # Nor does a write of a part undo what the NPU stored next to it, in the
+            # cache line that the host has had since it read the array.
+            for write! in (y -> (@allowscalar y[100] = 5), y -> copyto!(y, Int32[5]))
+                for k in 1:10
+                    fill!(x, k)
+                    IRON.run!(compiled, x, y; sync = false)
+                    @test all(==(k + 1), Array(y))
+                    fill!(x, 1000 + k)
+                    IRON.run!(compiled, x, y; sync = false)
+                    write!(y)
+                    @test count(==(1001 + k), Array(y)) == 255
+                end
+            end
+        end
+
+        @testset "a destination of the buffer of an operand" begin
+            # The launch reads `q` as it stores, which gave a wrong product.
+            local rng = Xoshiro(7)
+            Q = BFloat16.(rand(rng, -1:1, 64, 1024))
+            S = BFloat16.((rand(rng, 1024, 1024) .< 0.01) .* rand(rng, (-1, 1), 1024, 1024))
+            q, s = NPUArray(Q), NPUArray(S)
+            @test_throws "cannot be one of its operands" @fuse reshape(q, 64, 1024) .= BFloat16.(q * s)
+            d = NPUArray{BFloat16}(undef, 64, 1024)
+            @fuse d .= BFloat16.(q * s)
+            @test Array(q) == Q && Array(d) == BFloat16.(Float32.(Q) * Float32.(S))
+        end
+
+        @testset "numbers fused into products, and launches of one buffer" begin
+            local rng = Xoshiro(8)
+            small(T, dims...) = T.(rand(rng, -2:2, dims...))
+            A, B, V = small(BFloat16, 64, 128), small(BFloat16, 128, 64), small(BFloat16, 64)
+            a, b, v = NPUArray(A), NPUArray(B), NPUArray(V)
+            P = Float32.(A) * Float32.(B)
+            c = NPUArray{Float32}(undef, 64, 64)
+            @fuse c .= (a * b) .* BFloat16(0.5)
+            @test Array(c) == P .* 0.5f0
+            @fuse c .= max.(a * b .+ v, BFloat16(0.25))
+            @test Array(c) == max.(P .+ Float32.(V), 0.25f0)
+            W8, X8 = small(Int8, 64, 128), small(Int8, 128, 64)
+            d8 = NPUArray{Int8}(undef, 64, 64)
+            @fuse d8 .= shift_round_saturate.(Int8, NPUArray(W8) * NPUArray(X8) .+ Int32(-3), 1)
+            @test Array(d8) == shift_round_saturate.(Int8, Int32.(W8) * Int32.(X8) .- Int32(3), 1)
+            # Two products that store into one buffer through two arrays: the last wins.
+            As, Bs = [small(BFloat16, 32, 64) for _ in 1:3], [small(BFloat16, 64, 64) for _ in 1:3]
+            h, c = NPUArray{BFloat16}(undef, 32, 64), NPUArray{Float32}(undef, 32, 64)
+            @fuse begin
+                h .= BFloat16.(NPUArray(As[1]) * NPUArray(Bs[1]))
+                mul!(c, NPUArray(As[2]), NPUArray(Bs[2]))
+                reshape(c, 32, 64) .= NNlib.softmax(NPUArray(As[3]) * NPUArray(Bs[3]); dims = 1)
+            end
+            @test Array(c) ≈ NNlib.softmax(Float32.(As[3]) * Float32.(Bs[3]); dims = 1) rtol = 1.0e-2
+            # A convolution whose weights are what the one before it stores.
+            X1, W1, X2 = small(BFloat16, 9, 9, 1, 8), small(BFloat16, 5, 5, 1, 1), small(BFloat16, 9, 9, 1, 8)
+            y1, y2 = NPUArray{BFloat16}(undef, 5, 5, 1, 8), NPUArray{Float32}(undef, 5, 5, 8, 8)
+            x2 = NPUArray(X2)
+            @fuse begin
+                y1 .= BFloat16.(NNlib.conv(NPUArray(X1), NPUArray(W1)))
+                y2 .= NNlib.conv(x2, y1)
+            end
+            Y1 = BFloat16.(NNlib.conv(Float32.(X1), Float32.(W1)))
+            @test Array(y1) == Y1 && Array(y2) == NNlib.conv(Float32.(X2), Float32.(Y1))
         end
 
         @testset "plain products of any size" begin

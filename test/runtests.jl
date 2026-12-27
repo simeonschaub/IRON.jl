@@ -25,6 +25,11 @@ Base.Broadcast.materialize(u::NotComputed) = IRON.unevaluated_value(u.x)
 
 const Buf = Tile{Int32, Tuple{1024}}
 
+# Whether an NPU is there to run on: the accelerator device of the driver, unless
+# `IRON_TEST_NPU=0` asks to leave it alone.
+npu_present() = get(ENV, "IRON_TEST_NPU", "1") != "0" && isdir("/dev/accel") &&
+    any(startswith("accel"), readdir("/dev/accel"))
+
 # A 7-bit microfloat, for packed storage with a single spare bit per byte.
 Microfloats.@microfloat Float7_E3M3FN exponent = 3 significand = 3 nonfinite = Microfloats.FiniteOnly
 
@@ -258,7 +263,7 @@ function checked_counter!(a::Buf, b::Buf)
 end
 
 # Reading y on the false branch would throw. Testing `@isdefined(y)` is safe.
-const MAYBE_UNDEFINED_LINE = @__LINE__() + 2
+const MAYBE_UNDEFINED_LINE = @__LINE__() + 5
 function maybe_undefined(a::Buf, b::Buf)
     if a[1] > Int32(0)
         y = Int32(7)
@@ -290,6 +295,55 @@ struct Store end
 @noinline (x::Int32)(::Store, b::Buf) = (b[1] = x; nothing)
 const UNKNOWN_FUNCTION_LINE = @__LINE__() + 1
 calls_unknown_function(a::Buf, b::Buf) = (a[1](Store(), b); nothing)
+
+function counts_down(a::Buf, b::Buf)
+    for i in 10:-1:1
+        b[i] = a[i]
+    end
+    return nothing
+end
+
+# A step that may be zero, which the range checks.
+function steps_at_run_time(a::Buf, b::Buf)
+    for i in 1:(a[1] % Int):1024
+        b[i] = a[i]
+    end
+    return nothing
+end
+
+function while_and(a::Buf, b::Buf)
+    i = 1
+    while i <= 1024 && a[i] > Int32(0)
+        b[i] = a[i]
+        i += 1
+    end
+    return nothing
+end
+
+# A helper of a cost far beyond that at which Julia leaves a function out of line.
+# The kernel uses its result.
+function many_steps(x::Int32)
+    Base.Cartesian.@nexprs 4000 i -> (x = x * Int32(3) + Int32(i))
+    return x
+end
+calls_large_function!(a::Buf, b::Buf) = (b[1] = many_steps(a[1]); nothing)
+
+# A helper that calls a function without a method for its argument.
+squared_logarithm(x) = log(x) * log(x)
+@noinline rejects(x) = throw(DomainError(x))
+@noinline checked_logarithm(v, x) = x > 0 ? log(v) : rejects(x)
+const LOGARITHM_LINE = @__LINE__() + 3
+function takes_logarithm!(a::Buf, b::Buf)
+    v = vload(Vec{16, Int32}, a, 1)
+    vstore!(squared_logarithm(v), b, 1)
+    return nothing
+end
+
+# A constructor of which no method takes the arguments.
+struct Halves
+    x::Int16
+end
+constructs_halves!(a::Buf, b::Buf) = (b[1] = Int32(Halves(a[1], a[2]).x); nothing)
 
 # A generated kernel, and a generated helper that is not inlined, each with a loop.
 @generated function generated_add!(a::Tile{T, Tuple{N}}, b::Tile{T, Tuple{N}}) where {T, N}
@@ -395,14 +449,22 @@ function copies_until_zero(a::Buf, b::Buf)
 end
 
 # A one-core design running `kernel` on two input tiles and one output tile.
-function kernel_program(kernel, A, B, C)
+function kernel_program(kernel, A, B, C; stack_size::Int = 1024)
     fa, fb, fc = ObjectFifo{A}("a"), ObjectFifo{B}("b"), ObjectFifo{C}("c")
     rt = Runtime()
-    start!(rt, Worker(kernel, [consumer(fa), consumer(fb), producer(fc)]))
+    start!(rt, Worker(kernel, [consumer(fa), consumer(fb), producer(fc)]; stack_size))
     fill!(rt, producer(fa), 1)
     fill!(rt, producer(fb), 2)
     drain!(rt, consumer(fc), 3)
     return Program(npu2, rt, [A, B, C])
+end
+
+function quotients!(a::Tile{T, Tuple{16}}, b::Tile{T, Tuple{16}}, c::Tile{T, Tuple{16}}) where {T}
+    for i in 1:8
+        c[i] = a[i] / b[i]
+        c[i + 8] = inv(a[i])
+    end
+    return nothing
 end
 
 function differences!(a::Tile{T, Tuple{16}}, b::Tile{T, Tuple{16}}, c::Tile{T, Tuple{16}}) where {T}
@@ -535,12 +597,15 @@ end
             # A failure reports the command line and the output, and nothing of
             # the environment the command carries.
             failing = addenv(`sh -c 'echo first; echo oops >&2; exit 3'`, "IRON_TEST_SECRET" => "hunter2")
-            message = try
+            failure = try
                 IRON.run_tool(failing, log)
-                ""
+                nothing
             catch err
-                sprint(showerror, err)
+                err
             end
+            # Of which the log is known.
+            @test failure isa IRON.ToolFailure && failure.log == abspath(log)
+            message = sprint(showerror, failure)
             @test occursin("sh -c", message) && occursin("exit status 3", message)
             @test occursin("first\noops", message) && occursin(log, message)
             @test !occursin("hunter2", message) && !occursin("IRON_TEST_SECRET", message)
@@ -599,23 +664,27 @@ end
         kept = Ref("")
         @test_throws "its output is in" IRON.in_workdir() do dir
             kept[] = dir
-            error("the tool failed; its output is in $(joinpath(dir, "aiecc.log"))")
+            throw(IRON.ToolFailure(joinpath(dir, "aiecc.log"), "the tool failed; its output is in $(joinpath(dir, "aiecc.log"))"))
         end
         @test isdir(kept[])
         rm(kept[]; recursive = true)
-        # An error that says all there is to say has no use for the directory.
-        @test_throws IRON.ProgramOverflow IRON.in_workdir() do dir
+        # An error that names the directory for another reason has no use for it.
+        @test_throws "nothing in" IRON.in_workdir() do dir
             kept[] = dir
-            throw(IRON.ProgramOverflow("core_0_2", 12))
+            error("nothing in $dir")
         end
         @test !ispath(kept[])
-        @test_throws "bytes of stack" IRON.in_workdir(dir -> (kept[] = dir; error("the cores need 12 bytes of stack")))
+        # An error that says all there is to say has no use for the directory.
+        @test_throws DimensionMismatch IRON.in_workdir() do dir
+            kept[] = dir
+            throw(DimensionMismatch("4 words for 5"))
+        end
         @test !ispath(kept[])
     end
 
     @testset "closing designs to make room" begin
         # Designs that are not open: closing them finalizes nothing.
-        unopened() = IRON.CompiledProgram(add_one_program(), UInt8[], UInt32[], nothing, nothing, nothing, nothing, nothing)
+        unopened() = IRON.CompiledProgram(add_one_program(), UInt8[], UInt32[])
         designs = IRON.OPEN_DESIGNS
         saved = copy(designs)
         try
@@ -719,6 +788,20 @@ end
         @test !occursin("arith.cmpi", ir)
     end
 
+    @testset "extents of a tile" begin
+        # They are constants, so that a kernel need not take them as parameters.
+        T = Tile{Int32, Tuple{6, 4}}
+        ir = lower(Tuple{T, T}) do a, b
+            for j in axes(a)[2], i in 1:size(a, 1)
+                b[i, j] = a[i, j] + Int32(length(b) + ndims(b))
+            end
+            return nothing
+        end
+        @test occursin("arith.constant 26 : i32", ir) && count("scf.for", ir) == 2
+        # The bounds of the loops, which end before 6 + 1 and 4 + 1.
+        @test occursin("arith.constant 7 : index", ir) && occursin("arith.constant 5 : index", ir)
+    end
+
     @testset "globals" begin
         ir = lower(adds_const_global, Tuple{Buf, Buf})
         @test occursin("arith.constant 77 : i32", ir)
@@ -749,9 +832,24 @@ end
         @test_throws "cannot compile a call of a Tile{Int32, Tuple{1024}}" lower(
             calls_tile, Tuple{Buf, Buf}
         )
-        @test_throws ["no lowering for core.loop", "a loop that can exit early"] lower(
-            breaks_early, Tuple{Buf, Buf}
+        @test_throws ["no lowering for core.loop", "through a `break`"] lower(breaks_early, Tuple{Buf, Buf})
+        @test_throws ["no lowering for core.loop", "count up by a step that is a constant"] lower(counts_down, Tuple{Buf, Buf})
+        @test_throws ["no lowering for core.loop", "a step known only at run time"] lower(steps_at_run_time, Tuple{Buf, Buf})
+        @test_throws ["no lowering for core.loop", "`&&` in the condition of a `while`"] lower(while_and, Tuple{Buf, Buf})
+        @test_throws ["no lowering for core.loop", "`i % Int32` for `Int32(i)`"] lower(checked_counter!, Tuple{Buf, Buf})
+        # The error names the call that has no method, inside whatever functions.
+        @test_throws ["always throws: `log` has no method for (Vec{16, Int32})", "at $here:$LOGARITHM_LINE"] lower(
+            takes_logarithm!, Tuple{Buf, Buf}
         )
+        @test_throws "always throws: `Halves` has no method for (Int32, Int32)" lower(constructs_halves!, Tuple{Buf, Buf})
+        # A check that throws on purpose is not what is wrong with the kernel.
+        @test_throws "always throws: `log` has no method for (Vec{16, Int32})" lower(Tuple{Buf, Buf}) do a, b
+            checked_logarithm(vload(Vec{16, Int32}, a, 1), a[1])
+            return nothing
+        end
+        @test_throws "always throws: it throws a DomainError" lower((a, b) -> rejects(a[1]), Tuple{Buf, Buf})
+        # A function is inlined whatever its size.
+        @test count("arith.muli", lower(calls_large_function!, Tuple{Buf, Buf})) == 4000
         # A `while` loop is supported.
         @test occursin("scf.while", lower(copies_until_zero, Tuple{Buf, Buf}))
     end
@@ -850,14 +948,17 @@ end
 
         V(T) = Tile{T, Tuple{16}}
         @test occursin("callee = @__subsf3", generate_mlir(kernel_program(differences!, V(Float32), V(Float32), V(Float32))))
+        # A quotient `1 / x` is no approximate inverse either.
+        quotients = generate_mlir(kernel_program(quotients!, V(Float32), V(Float32), V(Float32)))
+        @test count("callee = @__divsf3", quotients) == 2 && !occursin("arith.divf", quotients)
         # f64 is all compiler-rt calls in the core compiler already.
         @test occursin(r"arith\.subf .* : f64", generate_mlir(kernel_program(differences!, V(Float64), V(Float64), V(Float64))))
-        @test_throws "cannot convert Int32 to BFloat16 on a core" generate_mlir(
-            kernel_program(to_bf16!, V(Int32), V(Int32), V(BFloat16))
-        )
-        @test_throws "cannot convert UInt32 to BFloat16 on a core" generate_mlir(
-            kernel_program(to_bf16_unsigned!, V(UInt32), V(UInt32), V(BFloat16))
-        )
+        # From an integer through f32, which rounds a wide one to odd first.
+        narrowed = generate_mlir(kernel_program(to_bf16!, V(Int32), V(Int32), V(BFloat16)))
+        @test occursin(r"arith\.sitofp .* : i32 to f32", narrowed) && occursin("callee = @__truncsfbf2", narrowed)
+        @test count("arith.select", narrowed) == 2
+        narrowed = generate_mlir(kernel_program(to_bf16_unsigned!, V(UInt32), V(UInt32), V(BFloat16)))
+        @test occursin(r"arith\.uitofp .* : i32 to f32", narrowed)
         # From bf16 to an unsigned integer: widened exactly, then converted.
         unsigned = generate_mlir(kernel_program(from_bf16_unsigned!, V(UInt32), V(UInt32), V(BFloat16)))
         @test occursin(r"arith\.extf .* : bf16 to f32", unsigned)
@@ -1769,10 +1870,10 @@ end
     include("loops.jl")
 
     @testset "undefined variables" begin
-        @test_throws "undefined on some path at $(@__FILE__):$MAYBE_UNDEFINED_LINE" lower(
+        @test_throws ["may be read before it is assigned", "at $(@__FILE__):$MAYBE_UNDEFINED_LINE"] lower(
             maybe_undefined, Tuple{Buf, Buf}
         )
-        @test_throws "no lowering for julia.throw_undef_if_not at $(@__FILE__):$UNDEF_CHECK_LINE" lower(
+        @test_throws ["may be read before it is assigned", "at $(@__FILE__):$UNDEF_CHECK_LINE"] lower(
             maybe_undefined_nothing, Tuple{Buf, Buf}
         )
         for x in (-1, 0, 1)
@@ -1834,6 +1935,7 @@ end
     end
 
     include("dataflow.jl")
+    include("sequences.jl")
     include("fuse.jl")
     include("fuse_pass.jl")
     include("latency.jl")
@@ -1845,4 +1947,5 @@ end
     include("tile_motion.jl")
     include("npu.jl")
     include("stream.jl")
+    include("wrap.jl")
 end

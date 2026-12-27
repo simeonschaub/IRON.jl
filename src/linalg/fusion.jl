@@ -45,8 +45,8 @@ argument_eltype(::Type{BFloat16}) = BFloat16
 argument_eltype(::Type{Int8}) = Int32
 
 # Convert the lanes of a vector, or a number, to element type `T`.
-@inline convert_elements(::Type{T}, v::Vec{N}) where {T, N} = Vec{N, T}(v)
-@inline convert_elements(::Type{T}, x::Number) where {T} = T(x)
+convert_elements(::Type{T}, v::Vec{N}) where {T, N} = Vec{N, T}(v)
+convert_elements(::Type{T}, x::Number) where {T} = T(x)
 
 # --- the lazy product -------------------------------------------------------------
 

@@ -75,12 +75,26 @@ function run_tool(cmd::Cmd, log::AbstractString; show::Bool = false)
     shown = lines[max(1, end - TOOL_OUTPUT_TAIL + 1):end]
     status = process.termsignal == 0 ? "exit status $(process.exitcode)" :
         "signal $(process.termsignal)"
-    error(
-        "IRON: `$(join(cmd.exec, ' '))` failed with $status. " *
-            (length(lines) > length(shown) ? "The last $(length(shown)) lines of its" : "Its") *
-            " output (all of it is in $log):\n" * join(shown, '\n')
+    throw(
+        ToolFailure(
+            abspath(log), "IRON: `$(join(cmd.exec, ' '))` failed with $status. " *
+                (length(lines) > length(shown) ? "The last $(length(shown)) lines of its" : "Its") *
+                " output (all of it is in $log):\n" * join(shown, '\n')
+        )
     )
 end
+
+"""
+    IRON.ToolFailure
+
+The error of an external tool that failed, such as `aiecc`: its message, and the
+log of the tool's output, which the message names.
+"""
+struct ToolFailure <: Exception
+    log::String
+    message::String
+end
+Base.showerror(io::IO, err::ToolFailure) = print(io, err.message)
 
 """
     aiecc_compile(mlir_file; workdir, xclbin, insts, flags = String[], verbose = false,
@@ -101,7 +115,8 @@ compiler calls their floating-point routines by name. Override it to point at
 another llvm-aie.
 
 `flags` are passed through to `aiecc` verbatim, after those of every build
-(`CORE_FLAGS`).
+(`CORE_FLAGS`). `aiecc` runs in the directory of `xclbin`, `workdir` by default,
+and relative paths in `flags` and `peano` are taken from there.
 
 With `checkpoint`, a directory, `aiecc` also saves the build there as it stands
 at the placed and routed design (see [`read_checkpoint`](@ref)).
@@ -116,6 +131,8 @@ function aiecc_compile(
         verbose::Bool = false,
         checkpoint::Union{Nothing, AbstractString} = nothing,
     )
+    # `aiecc` runs in the directory of the xclbin, where a relative path means another directory.
+    workdir = abspath(workdir)
     isdir(workdir) || mkpath(workdir)
     rm(xclbin; force = true)
     rm(insts; force = true)
@@ -175,10 +192,12 @@ function aiecc_compile(
     # failed place/route or core compile that it does not propagate to its exit
     # code. Catch it here, where the design is named, rather than letting it surface
     # later as an opaque "could not open NPU design" at launch.
-    isfile(xclbin) || error(
-        "IRON: aiecc exited successfully but wrote no xclbin to $xclbin. The device \
-        artifacts are incomplete -- usually a place/route or per-core compile that \
-        aiecc did not flag. Its output is in $log."
+    isfile(xclbin) || throw(
+        ToolFailure(
+            abspath(log), "IRON: aiecc exited successfully but wrote no xclbin to $xclbin. \
+            The device artifacts are incomplete -- usually a place/route or per-core \
+            compile that aiecc did not flag. Its output is in $log."
+        )
     )
     isfile(insts) || error("IRON: aiecc wrote no instruction stream to $insts")
     return (xclbin, insts)
@@ -249,6 +268,10 @@ that name is replaced by the path into the artifact of that hash among
 `artifacts`, the toolchain's as they are installed now: up to the first
 directory of the path that has the hash of one of them for its name. Other
 paths, a toolchain that is not an artifact for one, stay as they are.
+
+A path is in a JSON string, and starts at the start of the string, after the `=`
+of a leading `--flag=`, or after a `:` of a list that is followed by a `/`; so a
+depot path may have `=` in it, and `:` that is not followed by a `/`.
 """
 function relocate_manifest(
         manifest::AbstractString;
@@ -259,18 +282,8 @@ function relocate_manifest(
         hash = artifact_identity(dir)
         hash === nothing || (here[hash] = rstrip(dir, '/'))
     end
-    # Paths are JSON strings; one that needs escaping is left to fail as it is.
-    # A path ends at a quote, and starts after one, a `=` or a `:` of a list.
-    return replace(
-        manifest, r"/[^\"=:]*" => function (path)
-            parts = split(path, '/')
-            at = findfirst(part -> haskey(here, part), parts)
-            at === nothing && return path
-            dir = here[parts[at]]
-            occursin(r"[\"\\]", dir) && return path
-            return join([dir; parts[(at + 1):end]], '/')
-        end,
-    )
+    # A string that needs escaping is left to fail as it is.
+    return replace(manifest, r"\"[^\"\\]*\"" => string -> "\"" * relocate_paths(string[2:(end - 1)], here) * "\"")
 end
 
 # `sequence` with the memory tiles' transfers of links that keep what they are sent (see
@@ -292,13 +305,46 @@ function placed_tasks(design::AbstractString, sequence::AbstractString)
     )
 end
 
+# The paths of the text of a JSON string `text`, each with the artifact of
+# `here` (by hash) that it is into where that is now.
+function relocate_paths(text::AbstractString, here::Dict{String, String})
+    starts = [1]
+    flag = match(r"^--[\w-]+=", text)
+    flag === nothing || push!(starts, ncodeunits(flag.match) + 1)
+    append!(starts, (m.offset + 1 for m in eachmatch(r":(?=/)", text)))
+    sort!(unique!(starts))
+    ends = [starts[2:end] .- 1; ncodeunits(text)]
+    parts = map(zip(starts, ends)) do (first, last)
+        path = text[first:last]
+        # The separator of the list, if any, stays where it is.
+        separator = endswith(path, ':') && last < ncodeunits(text) ? ":" : ""
+        path = chop(path; tail = ncodeunits(separator))
+        startswith(path, '/') || return path * separator
+        names = split(path, '/')
+        at = findfirst(name -> haskey(here, name), names)
+        at === nothing && return path * separator
+        dir = here[names[at]]
+        occursin(r"[\"\\]", dir) && return path * separator
+        return join([dir; names[(at + 1):end]], '/') * separator
+    end
+    return join(parts)
+end
+
+# A reference to a symbol in MLIR's text: `@name`, or `@"name"` for a name that is
+# not an identifier, such as one with a `-` or that starts with a digit.
+const SYMBOL = raw"@(?:\"(?:[^\"\\]|\\.)*\"|[A-Za-z_][\w$.]*)"
+symbol_name(ref::AbstractString) = startswith(ref, "@\"") ? unescape_string(ref[3:(end - 1)]) : ref[2:end]
+symbol_ref(name::AbstractString) = occursin(r"^[A-Za-z_][\w$.]*$", name) ? "@$name" : "@\"$(escape_string(name))\""
+
 """
     splice_sequence(design, sequence) -> String
 
 `design`, the MLIR text of a placed design, with its runtime sequence replaced by
 `sequence`, the text of another `aie.runtime_sequence` op. The FIFOs that the
 sequence fills and drains are referred to by their names, which the placed
-design gives the shim DMA allocations of host FIFOs as `<name>__shim_alloc`.
+design gives the shim DMA allocations of host FIFOs as `<name>__shim_alloc`, or
+as they are. A FIFO whose name ends in `__shim_alloc` could be taken for another
+one, and is an error.
 """
 function splice_sequence(design::AbstractString, sequence::AbstractString)
     lines = split(design, '\n')
@@ -328,12 +374,16 @@ function splice_sequence(design::AbstractString, sequence::AbstractString)
         end
     end
     last === nothing && error("IRON: the runtime sequence of the checkpointed design does not end")
-    allocations = Set(m.captures[1] for m in eachmatch(r"aie\.shim_dma_allocation @([\w$.-]+)\(", design))
+    allocations = Set(symbol_name(m.captures[1]) for m in eachmatch(Regex("aie\\.shim_dma_allocation ($SYMBOL)\\("), design))
     renamed = replace(
-        placed_tasks(design, sequence), r"@([\w$.-]+)" => function (ref)
-            name = ref[2:end]
+        placed_tasks(design, sequence), Regex(SYMBOL) => function (ref)
+            name = symbol_name(ref)
+            endswith(name, "__shim_alloc") && error(
+                "IRON: the runtime sequence uses $ref, and a FIFO whose name ends in \
+                `__shim_alloc` could be taken for another one in the placed design; rename it"
+            )
             name in allocations && return ref
-            "$(name)__shim_alloc" in allocations && return "@$(name)__shim_alloc"
+            "$(name)__shim_alloc" in allocations && return symbol_ref("$(name)__shim_alloc")
             error("IRON: the runtime sequence uses $ref, which the checkpointed design does not allocate")
         end,
     )

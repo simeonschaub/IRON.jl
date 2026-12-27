@@ -61,7 +61,7 @@ end
 dimension is a multiple of the bytes of one. As for [`vload`](@ref), a literal `I`
 is checked and a computed one is the kernel's responsibility.
 """
-Base.@constprop :aggressive @inline function vunpack(
+Base.@constprop :aggressive function vunpack(
         ::Type{V}, tile::Tile{T}, k::Int, I::Int...
     ) where {V <: Vec, T}
     return unpack_lanes(packed_format(T), V, tile, Val(k), I...)
@@ -70,12 +70,12 @@ end
 # A call that `unpack_obstacle` has something to say about; the lowering says it.
 @intrinsic vunpack_rejected(::Type{V}, tile::Tile, k)::V where {V}
 
-@inline unpack_lanes(f, ::Type{V}, tile, k, I...) where {V} = vunpack_rejected(V, tile, k)
-@inline unpack_lanes(f::CodeFormat, ::Type{V}, tile::T, k::Val, I::Int...) where {V, T} =
+unpack_lanes(f, ::Type{V}, tile, k, I...) where {V} = vunpack_rejected(V, tile, k)
+unpack_lanes(f::CodeFormat, ::Type{V}, tile::T, k::Val, I::Int...) where {V, T} =
     unpack_checked(Val(can_unpack(f, V, T, k)), f, V, tile, k, I...)
-@inline unpack_checked(::Val, f, ::Type{V}, tile, k, I...) where {V} = vunpack_rejected(V, tile, k)
-@inline unpack_checked(::Val{true}, f, ::Type{V}, tile::Tile{<:Packed}, k, I::Int...) where {V} =
+unpack_checked(::Val, f, ::Type{V}, tile, k, I...) where {V} = vunpack_rejected(V, tile, k)
+unpack_checked(::Val{true}, f, ::Type{V}, tile::Tile{<:Packed}, k, I::Int...) where {V} =
     vreinterpret(V, unpacked_bits(f, tile, k, I...))
-@inline unpack_checked(
+unpack_checked(
     ::Val{true}, f, ::Type{V}, tile::Tile{<:MX}, k, g::Int, I::Int...
 ) where {V} = vreinterpret(V, mx_block_bits(f, tile, k, g, I...))

@@ -52,7 +52,7 @@ design reads these, so that what is checked is decided in one place.
 """
 function checked_code(workdir)
     files = filter(f -> startswith(f, OPTIMIZED_CODE) && endswith(f, ".ll"), readdir(workdir))
-    isempty(files) && error("IRON: aiecc left no optimized code of the cores in $workdir")
+    isempty(files) && throw(ToolFailure(abspath(workdir), "IRON: aiecc left no optimized code of the cores in $workdir"))
     return filter!(f -> code_architecture(joinpath(workdir, f)) == CHECKED_ARCHITECTURE, files)
 end
 

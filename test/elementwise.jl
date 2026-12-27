@@ -1,8 +1,161 @@
-# The functions of numbers that a `Vec` has for its lanes (`src/device/elementwise.jl`),
-# as the MLIR they are lowered to. `npu.jl` runs them.
+# The functions of numbers that a kernel calls, on single numbers and on the lanes of
+# a `Vec` (`src/device/elementwise.jl`): the MLIR they are lowered to, and what the
+# host computes with that of single numbers. `npu.jl` runs both on a core.
 
-using IRON: inverse_sqrt, logistic
 import NNlib, SpecialFunctions
+using IRON: inverse_sqrt, logistic
+
+# A kernel that stores `F` of the first element of its first tile.
+struct Elementwise{F} end
+(::Elementwise{F})(a, o) where {F} = (o[1] = F.instance(a[1]); nothing)
+
+# The MLIR of that kernel for the function `f`, which captures nothing.
+elementwise(f, ::Type{T}, ::Type{O} = T) where {T, O} =
+    lower(Elementwise{typeof(f)}(), Tuple{Tile{T, Tuple{16}}, Tile{O, Tuple{16}}})
+
+include("core_functions.jl")
+
+# The numbers of type `S` in the first tile as those of the second: a `Bool` as a word
+# that is not zero, and a 64-bit integer as two words.
+struct NarrowFloats{S} end
+number(::Type{S}, a, i) where {S} = a[i]
+number(::Type{Bool}, a, i) = a[i] != Int32(0)
+number(::Type{Int64}, a, i) = (Int(a[2i]) << 32) | (Int(a[2i - 1]) & 0xffffffff)
+number(::Type{UInt64}, a, i) = number(Int64, a, i) % UInt64
+# Constants, which Julia may fold before the kernel is compiled, and whose results
+# would differ from those of the host if rounded twice.
+struct NarrowConstants end
+function (::NarrowConstants)(a, b::Tile{T}) where {T}
+    b[1] = T(2155872257)
+    b[2] = T(0x80800001)
+    b[3] = T(-2155872257)
+    b[4] = T(Int32(-16777217) * a[1])
+    b[5] = T(0x0000000080800001 * (a[1] % UInt64))
+    b[6] = T(Int32(2049))
+    b[7] = T(true)
+    b[8] = T(Int8(-3))
+    return nothing
+end
+function (::NarrowFloats{S})(a, b::Tile{T}) where {S, T}
+    for i in 1:length(b)
+        b[i] = T(number(S, a, i))
+    end
+    return nothing
+end
+
+@testset "functions of single numbers" begin
+    # The sign of a float is its highest bit.
+    @test occursin(r"arith\.xori .*i32", elementwise(-, Float32))
+    @test occursin(r"arith\.andi .*i32", elementwise(abs, Float32))
+    @test occursin(r"arith\.xori .*i16", elementwise(-, BFloat16))
+    ir = elementwise(x -> copysign(x, x - 1), Float32)
+    @test occursin("arith.andi", ir) && occursin("arith.ori", ir)
+    @test_throws "change of the sign of a Float64" elementwise(-, Float64)
+    @test occursin("arith.cmpf olt", elementwise(x -> ifelse(x < 1.0f0, x, 2x), Float32))
+    @test occursin("arith.cmpf ole", elementwise(x -> ifelse(x <= 1.0f0, x, 2x), Float32))
+    @test occursin(r"arith\.cmpf (oeq|une)", elementwise(x -> ifelse(x != 1.0f0, x, 2x), Float32))
+    ir = elementwise(x -> max(x, 1.0f0) + min(x, 2.0f0), Float32)
+    @test occursin("arith.cmpf", ir) && occursin("arith.select", ir)
+    ir = elementwise(x -> muladd(x, x, x), Float32)
+    @test occursin("arith.mulf", ir) && occursin("arith.addf", ir)
+
+    @test occursin("arith.shrsi", elementwise(abs, Int32))
+    # Base's `sign`, `clamp` and `cmp` of integers compile as they are: two comparisons
+    # that LLVM makes one three-way comparison, which Peano compiles.
+    @test count("arith.cmpi", elementwise(sign, Int32)) == 2
+    @test occursin("arith.cmpi", elementwise(x -> clamp(Int(x), -1, 1) % Int32, Int32))
+    @test occursin("arith.cmpi", elementwise(x -> cmp(x, Int32(3)) % Int32, Int32))
+    # A `Bool` is one bit in MLIR and a byte in Julia.
+    @test occursin(r"arith\.extui .* : i1 to i8", elementwise(x -> (x < Int32(3)) % Int8, Int32, Int8))
+    # A count that is not a literal may be the width or more, which MLIR leaves
+    # undefined.
+    ir = elementwise(x -> x << (x % UInt32), Int32)
+    @test occursin("arith.shli", ir) && occursin("arith.cmpi ult", ir) && occursin("arith.select", ir)
+    ir = elementwise(x -> x >> (x % UInt32), Int32)
+    @test occursin("arith.shrsi", ir) && occursin("arith.cmpi ult", ir) && occursin("arith.select", ir)
+    @test !occursin("arith.shli", elementwise(x -> x << 40, Int32))
+
+    # `Int` goes through the 64-bit integer that it is.
+    ir = elementwise(x -> Float32(Int(x)), Int32, Float32)
+    @test occursin(r"arith\.index_cast .* : index to i64", ir) && occursin(r"arith\.sitofp .* : i64 to f32", ir)
+    ir = elementwise(x -> unsafe_trunc(Int, x) % Int32, Float32, Int32)
+    @test occursin(r"arith\.fptosi .* : f32 to i64", ir) && occursin(r"arith\.index_cast .* : i64 to index", ir)
+
+    @testset "in the cores of a design" begin
+        # Comparisons and sums of floats are calls of compiler-rt there.
+        core(fs, T) = generate_mlir(
+            kernel_program(OnElements{Tuple{map(typeof, fs)...}}(), Tile{T, Tuple{16}}, Tile{T, Tuple{16}}, Tile{T, Tuple{16 * length(fs)}})
+        )
+        ir = core(((x, y) -> ifelse(x < y, x, y), (x, y) -> max(x, y)), Float32)
+        @test all(routine -> occursin("@$routine", ir), ("__ltsf2", "__eqsf2", "__nesf2")) && !occursin("arith.cmpf", ir)
+        ir = core(((x, y) -> muladd(x, y, x),), Float32)
+        @test occursin("@__addsf3", ir) && !occursin("arith.addf", ir)
+        ir = core(((x, y) -> muladd(x, y, x),), BFloat16)
+        @test occursin("@__addsf3", ir) && occursin("@__truncsfbf2", ir) && !occursin(r"arith\.(add|mul)f .* : bf16", ir)
+        # Peano has no routine that converts a float to 64 bits.
+        for T in (Float32, BFloat16)
+            @test_throws "unsafe_trunc(Int32, x)" core(((x, y) -> y + (unsafe_trunc(Int, x) == 3),), T)
+            @test occursin(r"arith\.fptosi .* : f32 to i32", core(((x, y) -> y + (unsafe_trunc(Int32, x) == 3),), T))
+        end
+    end
+
+    @testset "integers to narrow floats" begin
+        for T in (Float16, BFloat16), S in (Bool, Int8, UInt8, Int16, UInt16, Int32, UInt32, Int64, UInt64)
+            x = S === Bool ? [false, true] : rounded_integers(S)
+            # A tile of `Int` or `Bool` is no argument of a kernel.
+            words = S === Bool ? Int32.(x) : sizeof(S) == 8 ? collect(reinterpret(Int32, x)) : x
+            y = zeros(T, length(x))
+            argtypes = Tuple{Tile{eltype(words), Tuple{length(words)}}, Tile{T, Tuple{length(x)}}}
+            run_kernel(NarrowFloats{S}(), argtypes, words, y; core = true)
+            @test isequal(y, T.(x))
+        end
+        for T in (Float16, BFloat16)
+            y = zeros(T, 8)
+            run_kernel(NarrowConstants(), Tuple{Tile{Int32, Tuple{1}}, Tile{T, Tuple{8}}}, Int32[1], y; core = true)
+            @test isequal(y, T[2155872257, 0x80800001, -2155872257, Int32(-16777217), 0x80800001, 2049, true, Int8(-3)])
+        end
+    end
+
+    @testset "computed on the host" begin
+        function on_host(fs, a::Vector{S}, b::Vector{T}, ::Type{O} = S) where {S, T, O}
+            n, out = length(a), zeros(O, length(fs) * length(a))
+            kernel = OnElements{Tuple{map(typeof, fs)...}}()
+            run_kernel(kernel, Tuple{Tile{S, Tuple{n}}, Tile{T, Tuple{n}}, Tile{O, Tuple{length(out)}}}, a, b, out)
+            return [out[((j - 1) * n + 1):(j * n)] for j in eachindex(fs)]
+        end
+        x, y = FLOATS, reverse(FLOATS)
+        @test agrees(on_host(FLOAT_FUNCTIONS, x, y), FLOAT_FUNCTIONS, x, y)
+        for T in (Float16, Float32, BFloat16)
+            x, y = T.(FLOATS), T.(reverse(FLOATS))
+            @test agrees(on_host(CLASS_FUNCTIONS, x, y), CLASS_FUNCTIONS, x, y)
+        end
+        # Of a `BFloat16` as well, they are a subtraction and comparisons: Peano
+        # cannot compile what LLVM makes of BFloat16s' comparisons of the bits.
+        BT = Tile{BFloat16, Tuple{16}}
+        ir = lower((a, b) -> (b[1] = ifelse(isinf(a[1]) | isfinite(a[2]), a[1], a[2]); nothing), Tuple{BT, BT})
+        @test count("arith.subf", ir) == 2
+        # Of equal zeros `max` and `min` give the one that they give on the host.
+        zeros1, zeros2 = Float32[0, -0.0, 0, -0.0], Float32[0, 0, -0.0, -0.0]
+        @test isequal(on_host((max, min), zeros1, zeros2), [max.(zeros1, zeros2), min.(zeros1, zeros2)])
+        @test agrees(on_host(INTEGER_FUNCTIONS, INTEGERS, COUNTS), INTEGER_FUNCTIONS, INTEGERS, COUNTS)
+        # Shifts of integers of each width by counts of each type, some of them negative.
+        for S in (Int8, UInt16, Int32, Int64)
+            fs = Tuple(Shift{F, S, C}() for C in INTEGER_TYPES for F in (<<, >>, >>>))
+            x, y = INTEGERS, COUNTS .- Int32(8)
+            @test agrees(on_host(fs, x, y, Int32), fs, x, y)
+        end
+        x, y = INTEGERS, Float32.(COUNTS) .- 0.5f0
+        @test agrees(on_host(INT_FUNCTIONS, x, y, Float32), INT_FUNCTIONS, x, y)
+        for T in (Int8, Int16, Int32, UInt8, UInt16, UInt32)
+            x, y = ORDERED_INTEGERS[1] .% T, ORDERED_INTEGERS[2] .% T
+            @test agrees(on_host(ORDER_FUNCTIONS, x, y, Int32), ORDER_FUNCTIONS, x, y)
+        end
+        x, y = ORDERED_FLOATS
+        @test agrees(on_host(ORDER_FUNCTIONS, x, y, Int32), ORDER_FUNCTIONS, x, y)
+        x, y = INTEGERS, reverse(INTEGERS)
+        @test agrees(on_host(BOOL_FUNCTIONS, x, y), BOOL_FUNCTIONS, x, y)
+    end
+end
 
 # A kernel that stores `F` of the `N` lanes of `T` at the start of its first tile.
 struct Lanewise{F, T, N} end
@@ -12,12 +165,6 @@ struct Lanewise{F, T, N} end
 function lanewise(f, ::Type{T}, N::Int, ::Type{O} = T) where {T, O}
     return lower(Lanewise{typeof(f), T, N}(), Tuple{Tile{T, Tuple{64}}, Tile{O, Tuple{64}}})
 end
-
-# A kernel that stores `F` of the first element of its first tile.
-struct Elementwise{F} end
-(::Elementwise{F})(a, o) where {F} = (o[1] = F.instance(a[1]); nothing)
-elementwise(f, ::Type{T}, ::Type{O} = T) where {T, O} =
-    lower(Elementwise{typeof(f)}(), Tuple{Tile{T, Tuple{16}}, Tile{O, Tuple{16}}})
 
 @testset "functions of the lanes of a vector" begin
     @testset "powers are products" begin
@@ -94,6 +241,16 @@ elementwise(f, ::Type{T}, ::Type{O} = T) where {T, O} =
         @test_throws "`vle` does not compile for Vec{64, Int8}" lanewise(x -> ifelse(x <= Int8(1), x, -x), Int8, 64)
         # Numbers promote as on the host: an `Int` makes the lanes 64 bits wide.
         @test_throws "Vec{16, Int64}" lanewise(x -> ifelse(x <= 3, x, x), Int32, 16)
+        # A signed and an unsigned integer have an unsigned common type, which does
+        # not order them as the host does.
+        signs = "a signed and an unsigned integer are compared as numbers on the host"
+        @test_throws signs lanewise(x -> ifelse(x < 0x00000010, x, -x), Int32, 16)
+        @test_throws signs lanewise(x -> ifelse(Int32(16) <= x, x, x + x), UInt32, 16)
+        @test_throws signs lanewise(x -> ifelse(x == Int8(-1), x, x + x), UInt32, 16)
+        @test occursin("arith.cmpi ult", lanewise(x -> ifelse(x < 0x10, x, x + x), UInt32, 16))
+        # A number converts to `Float32` before it is compared with `Float32` lanes.
+        ir = lanewise(x -> ifelse(x < 16777217, x, -x), Float32, 16)
+        @test occursin("1266679808", ir) || occursin("0x4B800000", ir) || occursin("1.6777216e+07", ir)
 
         ir = lanewise(x -> clamp(x, -1, 0.5f0), Float32, 16)
         @test occursin("arith.maxsi", ir) && occursin("arith.minsi", ir)
@@ -167,6 +324,11 @@ elementwise(f, ::Type{T}, ::Type{O} = T) where {T, O} =
         @test count("vector.fma", lanewise(x -> muladd(x, x, 1), Float32, 16)) == 8
         @test count("vector.fma", lanewise(x -> fma(2, x, x), Float32, 16)) == 8
         @test logistic(0.0f0) == 0.5f0 && inverse_sqrt(4.0f0) == 0.5f0
+        # NNlib's names of them, which IRON's extension defines for lanes: its `tanh_fast`
+        # is the faster `IRON.fast_tanh`.
+        @test lanewise(NNlib.sigmoid, Float32, 16) == lanewise(NNlib.sigmoid_fast, Float32, 16) == lanewise(logistic, Float32, 16)
+        @test lanewise(NNlib.tanh_fast, Float32, 16) == lanewise(IRON.fast_tanh, Float32, 16)
+        @test lanewise(NNlib.relu6, BFloat16, 32) == lanewise(x -> clamp(x, 0, 6), BFloat16, 32)
     end
 end
 
@@ -220,34 +382,4 @@ const ACTIVATIONS = (
     @test IRON.erf(0.5f0) isa Float32 && IRON.erf(1) isa Float64 && IRON.erf(-Inf) == -1
     # Not above one where the second polynomial is, by its error.
     @test all(x -> abs(IRON.erf(x)) <= 1 && 0 <= IRON.erfc(x) <= 2, -3.7:0.001:3.7)
-end
-
-@testset "scalar signs, shifts and comparisons" begin
-    # The sign of a float is its highest bit.
-    @test occursin(r"arith\.xori .*i32", elementwise(-, Float32))
-    @test occursin(r"arith\.andi .*i32", elementwise(abs, Float32))
-    @test occursin(r"arith\.xori .*i16", elementwise(-, BFloat16))
-    ir = elementwise(x -> copysign(x, x - 1), Float32)
-    @test occursin("arith.andi", ir) && occursin("arith.ori", ir)
-    @test occursin("arith.cmpf olt", elementwise(x -> ifelse(x < 1.0f0, x, 2x), Float32))
-    @test occursin("arith.cmpf ole", elementwise(x -> ifelse(x <= 1.0f0, x, 2x), Float32))
-    @test occursin("arith.cmpf oeq", elementwise(x -> ifelse(x != 1.0f0, x, 2x), Float32))
-    ir = elementwise(x -> max(x, 1.0f0) + min(x, 2.0f0), Float32)
-    @test occursin("arith.cmpf", ir) && occursin("arith.select", ir)
-    ir = elementwise(x -> muladd(x, x, x), Float32)
-    @test occursin("arith.mulf", ir) && occursin("arith.addf", ir)
-
-    @test occursin("arith.subi", elementwise(-, Int32))
-    @test occursin("arith.shrsi", elementwise(abs, Int32))
-    @test occursin("arith.shli", elementwise(x -> x << 3, Int32))
-    @test occursin("arith.shrsi", elementwise(x -> x >> 3, Int16))
-    @test occursin("arith.shrui", elementwise(x -> x >>> 3, UInt32))
-    # A count that is not a literal may be the width or more, which MLIR leaves
-    # undefined.
-    ir = elementwise(x -> x << (x % UInt32), Int32)
-    @test occursin("arith.shli", ir) && occursin("arith.cmpi ult", ir) && occursin("arith.select", ir)
-    @test !occursin("arith.shli", elementwise(x -> x << 40, Int32))
-    @test occursin("math.ctpop", elementwise(x -> count_ones(x) % Int32, Int32))
-    @test occursin("math.ctlz", elementwise(x -> leading_zeros(x) % Int32, Int32))
-    @test occursin("math.cttz", elementwise(x -> trailing_zeros(x) % Int32, Int32))
 end

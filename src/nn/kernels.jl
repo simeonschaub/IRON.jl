@@ -144,13 +144,13 @@ end
         end
         return nothing
     end
-    return Expr(:block, Expr(:meta, :inline), body.args...)
+    return Expr(:block, body.args...)
 end
 
 # Put each of the `E` elements of `xin` from `offset + 1` on in all 16 lanes of a
 # column of `xb`, or with `S = 2` in its first 8 lanes and the element after it
 # in the other 8.
-@inline function broadcast_elements!(
+function broadcast_elements!(
         xb::Tile{BFloat16, Tuple{16, XB}}, xin::Tile{BFloat16, Tuple{XS}}, offset::Int, ::Val{E}, ::Val{1},
     ) where {XB, XS, E}
     for i in 1:E
@@ -158,7 +158,7 @@ end
     end
     return nothing
 end
-@inline function broadcast_elements!(
+function broadcast_elements!(
         xb::Tile{BFloat16, Tuple{16, XB}}, xin::Tile{BFloat16, Tuple{XS}}, offset::Int, ::Val{E}, ::Val{2},
     ) where {XB, XS, E}
     # The unit moves lanes of whole registers: the elements are paired as
@@ -225,7 +225,7 @@ lanes of a result on their way to `yout`.
         end
         return nothing
     end
-    return Expr(:block, Expr(:meta, :inline), body.args...)
+    return Expr(:block, body.args...)
 end
 
 # The lanes of the vectors an object of `X` elements of `T` is copied with: a
