@@ -145,7 +145,6 @@ include("linalg/plan.jl")
 
 include("nn/conv.jl")
 include("nn/kernels.jl")
-include("nn/design.jl")
 include("nn/plan.jl")
 
 include("fuse/record.jl")

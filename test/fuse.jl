@@ -8,9 +8,6 @@ using IRON: Arr, NPUTypes, lanes, build_map!, BodyArgument, BodyLiteral, BodyCal
 
 fuse_relu(x) = max(x, zero(x))
 
-# What `f()` gives where the stages of `@fuse` that tile kernels have a kernel
-# for are calls of those.
-
 # Whether `sequence` waits for the transfers of every channel in the order in which they were
 # started, for all of them, and never has more buffer descriptors in use than a shim tile has.
 function waits_in_order(sequence)

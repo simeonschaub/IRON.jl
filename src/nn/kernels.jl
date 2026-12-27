@@ -237,3 +237,7 @@ function copy_lanes(::Type{T}, X::Integer) where {T}
     end
     return 1
 end
+
+# What the kernel of a convolution says of itself.
+kernel_images(::ConvKernel{G}) where {G} = G
+kernel_output(::ConvKernel{G, D, KS, C, F, O}) where {G, D, KS, C, F, O} = O

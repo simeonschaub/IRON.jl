@@ -4,7 +4,7 @@ CurrentModule = IRON
 
 # [Convolutions](@id internals-convolutions)
 
-Lazy convolutions, their layout, design and core programs (`src/nn`).
+Lazy convolutions, their layout and core programs (`src/nn`).
 
 ## Lazy objects
 
@@ -25,15 +25,6 @@ Modules = [IRON]
 Public = false
 Filter = Main.internal
 Pages = Main.sources("nn/plan.jl")
-```
-
-## Design programs
-
-```@autodocs
-Modules = [IRON]
-Public = false
-Filter = Main.internal
-Pages = Main.sources("nn/design.jl")
 ```
 
 ## Core programs

@@ -517,7 +517,8 @@ What the function does to single elements comes before its reductions, as in
 
 **Memory** is allocated as the expression says: a result assigned with `=` or
 returned is a new `NPUArray` every time, and `.=` and [`mul!`](@ref) store into
-an array that exists, made for example with `similar(MatMul(W1, x), BFloat16)`.
+an array that exists, made for example with
+`NPUArray{BFloat16}(undef, size(W1, 1), size(x, 2))`.
 
 **Launches do not wait.** The launches are submitted to the task's stream, and
 the expression returns before they have finished. Reading a result on the host

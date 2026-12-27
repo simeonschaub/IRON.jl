@@ -1,8 +1,7 @@
 # The design that runs tile kernels on the whole NPU2 array, and the transfers
 # of a launch on it.
 #
-# The cores and the routing are those of the convolution design (`nn/design.jl`):
-# a column of the array takes a range of the grid, and each of its four cores
+# A column of the array takes a range of the grid, and each of its four cores
 # has
 #
 #   * a stream of its own, which the host sends through the column's memory
