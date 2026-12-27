@@ -186,6 +186,19 @@ function beside_rounding!(y, z, a, b, w, f)
     return nothing
 end
 
+# A rounded product, from 32 to 16 bits, and in the same loop a shift, from 64 to 32 bits, that is narrowed to 8.
+function rounded_widths!(y, z, W, x, parts::Int, tiles)
+    tm, tn, Kp = tiles
+    i, j = nt.bid(2), nt.bid(1)
+    c, d = zeros(Int16, tm, tn), zeros(Int32, tm, tn)
+    for p in 1:parts
+        c = nt.muladd_rounded(nt.load(W, (i, p), (tm, Kp)), nt.load(x, (p, j), (Kp, tn)), c; shift = 5)
+        d = d .+ Int32.(shift_round_saturate.(Int8, (Int32.(c) .* Int32(70001)) .>> 4, 17))
+    end
+    nt.store(y, (i, j), shift_round_saturate.(Int8, c, 4))
+    nt.store(z, (i, j), d)
+    return nothing
+end
 # What `product_rounded!` computes, with the rounding of the host.
 function rounded_product(W, x, b, (Kp, shift, last), ::Type{S}) where {S}
     c = shift_round_saturate.(S, repeat(b, 1, size(x, 2)), S === Int32 ? 0 : shift)
@@ -1684,6 +1697,24 @@ if npu_present()
                 @test Array(y) == shift_round_saturate.(Int8, Int32.(c), shifts[2])
                 @test count(upwards.(Float32.(c)) .!= BFloat16.(Float32.(c))) > 50
                 @test Array(z) == rounded.(Float32.(c))
+            end
+        end
+
+        # The core compiler sets a mode of the vector unit before every rounding, one
+        # for accumulators of 32 bits and one for those of 64.
+        @testset "roundings of two widths in one loop" begin
+            parts = 4
+            for (tm, tn, Kp) in ((16, 8, 8), (16, 16, 32), (32, 32, 32))
+                W, x = rand(Xoshiro(1), Int8, 4tm, Kp * parts), rand(Xoshiro(2), Int8, Kp * parts, 4tn)
+                y, z = NPUArray(zeros(Int8, 4tm, 4tn)), NPUArray(zeros(Int32, 4tm, 4tn))
+                @npu grid = (4, 4) rounded_widths!(y, z, NPUArray(W), NPUArray(x), parts, nt.Constant((tm, tn, Kp)))
+                c, d = zeros(Int16, 4tm, 4tn), zeros(Int32, 4tm, 4tn)
+                for part in Iterators.partition(axes(W, 2), Kp)
+                    c = shift_round_saturate.(Int16, (Int32.(c) .<< 5) .+ Int32.(W[:, part]) * Int32.(x[part, :]), 5)
+                    d .+= shift_round_saturate.(Int8, (Int32.(c) .* Int32(70001)) .>> 4, 17)
+                end
+                @test Array(y) == shift_round_saturate.(Int8, Int32.(c), 4)
+                @test Array(z) == d
             end
         end
 
