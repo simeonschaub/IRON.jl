@@ -646,6 +646,23 @@ if npu_present()
             end
         end
 
+        # The core compiler converts no fewer than 16 lanes of 8 bits.
+        @testset "8 lanes to and from 8 bits" begin
+            signed8(x, y) = x % Int8
+            unsigned8(x, y) = x % UInt8
+            for (T, f, S) in ((Int16, signed8, Int8), (Int32, signed8, Int8), (UInt16, unsigned8, UInt8), (UInt32, unsigned8, UInt8))
+                a = rand(Xoshiro(4), T, 64)
+                @test only(on_core((f,), 8, a, a, S)) == f.(a, a)
+            end
+            wider(x, y) = x % Int32
+            wide16(x, y) = x % Int16
+            again(x, y) = (x % Int8) % Int32
+            for (T, f, S) in ((Int8, wider, Int32), (UInt8, wider, Int32), (Int8, wide16, Int16), (UInt8, wide16, Int16), (Int32, again, Int32), (Int16, again, Int32))
+                a = rand(Xoshiro(4), T, 64)
+                @test only(on_core((f,), 8, a, a, S)) == f.(a, a)
+            end
+        end
+
         @testset "narrowed lanes that are widened again" begin
             # `aie-opt` of mlir-aie 1.5.0 gives the lanes from before the
             # narrowing for these, unless IRON hides the narrowing from it.

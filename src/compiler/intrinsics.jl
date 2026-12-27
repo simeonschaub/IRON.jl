@@ -204,14 +204,35 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vbroadc
     )
 end
 
-function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vcast), ops)
-    # Element type first, value second, as with the scalar conversions.
-    source = lookup!(kc, block, ops[2])
-    from, to = eltype(value_type(kc, ops[2])), eltype(T)
+# Element type first, value second, as with the scalar conversions.
+emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vcast), ops) =
+    emit_conversion!(kc, block, T, value_type(kc, ops[2]), lookup!(kc, block, ops[2]))
+
+# The lanes of `source`, which are a `V`, as those of `T`.
+function emit_conversion!(kc::KernelContext, block::IR.Block, @nospecialize(T), @nospecialize(V), source::IR.Value)
+    from, to = eltype(V), eltype(T)
     reject_microfloat(from, to)
     from === to && return source
+    if to <: Integer && from <: Integer && lanes(T) == 8 && min(bitwidth(to), bitwidth(from)) == 8 < max(bitwidth(to), bitwidth(from))
+        # The core compiler converts no fewer than 16 lanes of 8 bits: the lanes twice, and half of what that gives.
+        twice = emit_lanes!(kc, block, Vec{16, from}, IR.Value[source, source], 0:15)
+        if bitwidth(to) == 8
+            narrowed = emit_conversion!(kc, block, Vec{16, to}, Vec{16, from}, twice)
+            return emit_lanes!(kc, block, T, IR.Value[narrowed, narrowed], 0:7)
+        end
+        # Lanes without a sign are widened as signed ones and lose the bits of the sign after: the
+        # core compiler would take the half of them before it widens.
+        widened = emit_conversion!(kc, block, Vec{16, Int32}, Vec{16, Int8}, twice)
+        wide = emit_half!(kc, block, Vec{8, Int32}, widened, 0)
+        if from <: Unsigned
+            type = mlir_type(kc.ctx, Vec{8, Int32})
+            mask = push_result!(block, vector.broadcast(lookup!(kc, block, Int32(typemax(from))); vector = type, location = loc(kc.ctx)))
+            wide = push_result!(block, arith.andi(wide, mask; result = type, location = loc(kc.ctx)))
+        end
+        return bitwidth(to) == 32 ? wide : emit_conversion!(kc, block, T, Vec{8, to <: Signed ? Int32 : UInt32}, wide)
+    end
     if to <: Signed && from <: Signed && bitwidth(to) > bitwidth(from) && is_narrowed(source)
-        return widen_narrowed!(kc, block, source, value_type(kc, ops[2]), T)
+        return widen_narrowed!(kc, block, source, V, T)
     end
     builder = if to <: Signed && from <: Signed
         bitwidth(to) > bitwidth(from) ? arith.extsi : arith.trunci
@@ -220,11 +241,11 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vcast),
     elseif to <: AbstractFloat && from <: AbstractFloat
         bitwidth(to) > bitwidth(from) ? arith.extf : arith.truncf
     elseif to <: AbstractFloat && from <: Integer
-        check_lane_conversion(value_type(kc, ops[2]), T)
-        is_narrowed(source) && (source = kept_narrowed!(kc, block, source, value_type(kc, ops[2])))
+        check_lane_conversion(V, T)
+        is_narrowed(source) && (source = kept_narrowed!(kc, block, source, V))
         from <: Signed ? arith.sitofp : arith.uitofp
     elseif to <: Integer && from <: AbstractFloat
-        check_lane_conversion(value_type(kc, ops[2]), T)
+        check_lane_conversion(V, T)
         to <: Signed ? arith.fptosi : arith.fptoui
     else
         error("IRON: unsupported vector conversion from $(latest_string(from)) to $(latest_string(to))")
@@ -670,9 +691,27 @@ end
 
 function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vhalf), ops)
     lanes(T) * sizeof(eltype(T)) == 32 || error("IRON: `vhalf` takes a vector of 64 bytes, whose half is not $(latest_string(T))")
-    attributes = [IR.NamedAttribute("index", parse(IR.Attribute, "$(ops[2] === Val(1) ? 0 : 1) : i8"; context = kc.ctx))]
+    return emit_half!(kc, block, T, lookup!(kc, block, ops[1]), ops[2] === Val(1) ? 0 : 1)
+end
+
+# The first (`index = 0`) or the second half of `source`, a vector of 64 bytes, as a `T`.
+emit_half!(kc::KernelContext, block::IR.Block, @nospecialize(T), source::IR.Value, index::Int) = push_result!(
+    block, create_op(
+        "aievec.ext", loc(kc.ctx);
+        operands = IR.Value[source], results = IR.Type[mlir_type(kc.ctx, T)],
+        attributes = [IR.NamedAttribute("index", parse(IR.Attribute, "$index : i8"; context = kc.ctx))],
+    )
+)
+
+# The lanes `places`, from 0, of two vectors one after the other.
+function emit_lanes!(kc::KernelContext, block::IR.Block, @nospecialize(T), operands::Vector{IR.Value}, places)
+    mask = parse(IR.Attribute, "array<i64: $(join(places, ", "))>"; context = kc.ctx)
     return push_result!(
-        block, create_op("aievec.ext", loc(kc.ctx); operands = IR.Value[lookup!(kc, block, ops[1])], results = IR.Type[mlir_type(kc.ctx, T)], attributes),
+        block,
+        create_op(
+            "vector.shuffle", loc(kc.ctx);
+            operands, results = IR.Type[mlir_type(kc.ctx, T)], attributes = [IR.NamedAttribute("mask", mask)],
+        ),
     )
 end
 
