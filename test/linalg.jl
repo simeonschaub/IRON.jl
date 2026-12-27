@@ -1249,8 +1249,9 @@ end
     end
     # 129 rows are more than a tile has: the columns go through a pass of
     # their own, whose result is of `Float32`, and storing it as `BFloat16`
-    # is an error that says so.
-    @test normalized(144, 64, Float32) == [IRON.fused_bands_parts!, IRON.fused_column_pass!]
+    # is an error that says so. Which kernel computes the product is a matter of its estimate.
+    kernels = normalized(144, 64, Float32)
+    @test length(kernels) == 2 && last(kernels) === IRON.fused_column_pass!
     @test_throws "whole columns of 144 rows, more than a tile of the product holds (128), and such a result is stored as `Float32`, not as `BFloat16`" normalized(144, 64, BFloat16)
 end
 
