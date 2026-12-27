@@ -7,7 +7,8 @@
 # `|p|^2` in three `BFloat16`s that add up to it. A query is followed by three
 # ones (`prepared_queries`). `|p|^2 - 2 q'p` for a tile of queries and a tile
 # of points is then one matrix product, and what follows the product is what
-# this example is about: the smallest element of each row and where it is.
+# this example is about: the smallest element of each row and where it is,
+# `findmin(dist; dims = 2)`.
 #
 # A grid point is a tile of queries. All cores are sent the same points, a
 # tile at a time, and keep the smallest distance of each query so far.
@@ -38,12 +39,10 @@ function nearest!(distance, index, q, p, tiles)
     where = zeros(Int32, tq, 1)
     for i in 1:nt.num_tiles(p, 2, (k, tp))
         dist = muladd(qs, nt.load(p, (1, i), (k, tp)), zeros(Float32, tq, tp))
-        # There is no `argmin`: the columns in turn, against the best so far.
-        for c in 1:tp
-            column = nt.extract(dist, (1, c), (tq, 1))
-            where = ifelse.(column .< best, (tp * (i - 1) + c) % Int32, where)
-            best = min.(column, best)
-        end
+        # The closest of this tile of points, against the best so far.
+        closest, at = findmin(dist; dims = 2)
+        where = ifelse.(closest .< best, at .+ (tp * (i - 1)) % Int32, where)
+        best = min.(closest, best)
     end
     nt.store(distance, (j, 1), best .+ q2)
     nt.store(index, (j, 1), where)

@@ -1116,31 +1116,33 @@ lane_count(::Val{L}) where {L} = L
 # sum(tile; dims), maximum(tile; dims), minimum(tile; dims)
 #
 # The sum, the largest or the smallest of each column (`dims = 1`) or of each
-# row (`dims = 2`) of a tile of `Float32` whose rows are a multiple of 16: a
-# tile of one row or of one column, which a broadcast takes as a value per
-# column or per row.
-@inline Base.sum(t::Tile; dims = nothing) = reduce_tile(+, t, dims)
-@inline Base.maximum(t::Tile; dims = nothing) = reduce_tile(max, t, dims)
-@inline Base.minimum(t::Tile; dims = nothing) = reduce_tile(min, t, dims)
+# row (`dims = 2`) of a tile of `Float32` or of `Int32` whose rows are a
+# multiple of 16: a tile of one row or of one column, which a broadcast takes
+# as a value per column or per row. Without `dims`, or with `dims = :`, of the
+# whole tile, as a number.
+@inline Base.sum(t::Tile; dims = :) = reduce_tile(+, t, dims)
+@inline Base.maximum(t::Tile; dims = :) = reduce_tile(max, t, dims)
+@inline Base.minimum(t::Tile; dims = :) = reduce_tile(min, t, dims)
 
-@inline reduce_tile(op, t::Tile, dims) = kernel_problem(
-    "a tile that is a matrix of `Float32` is reduced over its columns, `sum(tile; dims = 1)`, or over its rows, \
-    `dims = 2`: there is no reduction of a tile of another type, or to a number"
-)
-@inline function reduce_tile(op::F, t::Tile{Float32, Tuple{M, N}}, dims::Int) where {F, M, N}
-    M % TILE_LANES == 0 || kernel_problem("a reduction of a tile takes 16 rows at a time: its rows are a multiple of 16")
+const REDUCTION_PROBLEM = "a tile that is a matrix of `Float32` or of `Int32` whose rows are a multiple of $TILE_LANES is \
+    reduced over its columns, `sum(tile; dims = 1)`, over its rows, `dims = 2`, or to a number, `sum(tile)`: there is no \
+    reduction of a tile of another type; convert it first"
+@inline reduce_tile(op, t::Tile, dims) = kernel_problem(REDUCTION_PROBLEM)
+@inline function reduce_tile(op::F, t::Tile{T, Tuple{M, N}}, dims::Union{Int, Colon}) where {F, T <: Union{Float32, Int32}, M, N}
+    M % TILE_LANES == 0 || kernel_problem(REDUCTION_PROBLEM)
+    dims === Colon() && return reduce_all(op, t)
     dims == 1 && return reduce_columns(op, t)
     dims == 2 && return reduce_rows(op, t)
-    return kernel_problem("a tile that is a matrix is reduced with `dims = 1` or `dims = 2`")
+    return kernel_problem(REDUCTION_PROBLEM)
 end
 
-@inline function reduce_columns(op::F, t::Tile{Float32, Tuple{M, N}}) where {F, M, N}
-    out = Tile{Float32}(undef, 1, N)
-    lanes = Tile{Float32}(undef, TILE_LANES)
+@inline function reduce_columns(op::F, t::Tile{T, Tuple{M, N}}) where {F, T, M, N}
+    out = Tile{T}(undef, 1, N)
+    lanes = Tile{T}(undef, TILE_LANES)
     for j in 1:N
-        v = vload(Vec{TILE_LANES, Float32}, t, 1, j)
+        v = vload(Vec{TILE_LANES, T}, t, 1, j)
         for i in (TILE_LANES + 1):TILE_LANES:M
-            v = op(v, vload(Vec{TILE_LANES, Float32}, t, i, j))
+            v = op(v, vload(Vec{TILE_LANES, T}, t, i, j))
         end
         # The result is in every lane of a vector, and one of them is kept:
         # the unit does not compare `Float32`s as numbers.
@@ -1150,18 +1152,35 @@ end
     return out
 end
 
-@inline function reduce_rows(op::F, t::Tile{Float32, Tuple{M, N}}) where {F, M, N}
-    out = Tile{Float32}(undef, M, 1)
+@inline function reduce_rows(op::F, t::Tile{T, Tuple{M, N}}) where {F, T, M, N}
+    out = Tile{T}(undef, M, 1)
     for i in 1:TILE_LANES:M
-        v = vload(Vec{TILE_LANES, Float32}, t, i, 1)
+        v = vload(Vec{TILE_LANES, T}, t, i, 1)
         for j in 2:N
-            v = op(v, vload(Vec{TILE_LANES, Float32}, t, i, j))
+            v = op(v, vload(Vec{TILE_LANES, T}, t, i, j))
         end
         vstore!(v, out, i, 1)
     end
     return out
 end
 
+# Of the whole tile: over all its vectors, and then over the lanes.
+@inline function reduce_all(op::F, t::Tile{T, Tuple{M, N}}) where {F, T, M, N}
+    lanes = Tile{T}(undef, TILE_LANES)
+    v = vload(Vec{TILE_LANES, T}, t, 1, 1)
+    for i in (TILE_LANES + 1):TILE_LANES:M
+        v = op(v, vload(Vec{TILE_LANES, T}, t, i, 1))
+    end
+    for j in 2:N, i in 1:TILE_LANES:M
+        v = op(v, vload(Vec{TILE_LANES, T}, t, i, j))
+    end
+    vstore!(all_lanes(op, v), lanes, 1)
+    return lanes[1]
+end
+
 # `op` over the lanes of `v`, in every lane.
 @inline all_lanes(op, v::Vec) = reduce_lanes(op, v)
 @inline all_lanes(::typeof(min), v::Vec) = zero(v) - reduce_lanes(max, zero(v) - v)
+# The complement of an integer is ordered the other way, and has no overflow.
+@inline all_lanes(::typeof(min), v::Vec{N, Int32}) where {N} = ~reduce_lanes(max, ~v)
+

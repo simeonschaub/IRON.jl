@@ -811,6 +811,46 @@ module TileKernels
         return nothing
     end
 
+    function sum_of_narrow!(y, x, tiles)
+        t = nt.load(x, (1, nt.bid(1)), tiles)
+        nt.store(y, (1, nt.bid(1)), t .+ sum(t; dims = 1))
+        return nothing
+    end
+
+    # Each element less the smallest of its tile, plus the sum of its column.
+    function reduced!(y, x, tiles)
+        t = nt.load(x, (1, nt.bid(1)), tiles)
+        nt.store(y, (1, nt.bid(1)), (t .- minimum(t)) .+ sum(t; dims = 1))
+        return nothing
+    end
+
+    # Where the largest of each column is, and what it is.
+    function largest_of_columns!(index, value, x, tiles)
+        j = nt.bid(1)
+        v, i = findmax(nt.load(x, (1, j), tiles); dims = 1)
+        nt.store(index, (1, j), i)
+        nt.store(value, (1, j), v)
+        return nothing
+    end
+    # Where the smallest of each row of a tile is, and what it is.
+    function smallest_of_rows!(index, value, x, tiles)
+        j = nt.bid(1)
+        v, i = findmin(nt.load(x, (1, j), tiles); dims = 2)
+        nt.store(index, (1, j), i)
+        nt.store(value, (1, j), v)
+        return nothing
+    end
+    function classes!(index, x, tiles)
+        j = nt.bid(1)
+        nt.store(index, (1, j), argmax(nt.load(x, (1, j), tiles); dims = 1))
+        return nothing
+    end
+    function search_of_narrow!(index, x, tiles)
+        j = nt.bid(1)
+        nt.store(index, (1, j), argmin(nt.load(x, (1, j), tiles); dims = 2))
+        return nothing
+    end
+
     function muladd_of_floats!(y, x, tiles)
         t = Float32.(nt.load(x, (1, nt.bid(1)), tiles))
         nt.store(y, (1, nt.bid(1)), BFloat16.(muladd(t, t, t)))
@@ -1282,7 +1322,7 @@ end
         nan = typeof(nt.Constant(nt.PaddingMode.Nan))
         problem = kernel_error(() -> IRON.tile_kernel(TileKernels.padded!, Tuple{I2, I2, I2, nan, typeof(nt.Constant((64, 16)))}))
         @test occursin("has the padding mode `Nan`, which is for arrays of floats", problem)
-        @test occursin("there is no reduction of a tile of another type, or to a number", message(TileKernels.sum_of_all!))
+        @test occursin("there is no reduction of a tile of another type", message(TileKernels.sum_of_narrow!))
         @test occursin("`muladd` of tiles takes matrices of `BFloat16`", message(TileKernels.muladd_of_floats!))
     end
 
@@ -1399,6 +1439,25 @@ end
         @test lanes(TileKernels.narrowed_sum, Int32, (64, 16); O = Int8) == 16
         # A function with a method for 16 lanes only is applied to 16.
         @test lanes(TileKernels.doubled16, Int8, (64, 16)) == 16
+    end
+
+    @testset "reductions and searches" begin
+        compiled(f, types...; tiles = (32, 16)) = IRON.tile_kernel(f, Tuple{map(T -> nt.TileArray{T, 2}, types)..., typeof(nt.Constant(tiles))})
+        for T in (Float32, Int32)
+            # The sum of a whole tile is a number, which a broadcast takes.
+            @test compiled(TileKernels.reduced!, T, T) isa IRON.TileKernel
+            @test compiled(TileKernels.largest_of_columns!, Int32, T, T) isa IRON.TileKernel
+            @test compiled(TileKernels.smallest_of_rows!, Int32, T, T) isa IRON.TileKernel
+            @test compiled(TileKernels.classes!, Int32, T) isa IRON.TileKernel
+        end
+        @test compiled(TileKernels.sum_of_all!, BFloat16, BFloat16) isa IRON.TileKernel
+        # The index of an element is an `Int32` for each column or row.
+        classes = compiled(TileKernels.classes!, Int32, Float32)
+        @test [(a.kind, a.arg, a.shape) for a in classes.accesses] == [(:load, 2, [32, 16]), (:store, 1, [1, 16])]
+        rows = compiled(TileKernels.smallest_of_rows!, Int32, Float32, Float32)
+        @test [(a.kind, a.arg, a.shape) for a in rows.accesses] == [(:load, 3, [32, 16]), (:store, 1, [32, 1]), (:store, 2, [32, 1])]
+        @test occursin("convert a tile of another type first", kernel_error(() -> compiled(TileKernels.search_of_narrow!, Int32, BFloat16)))
+        @test occursin("whose rows are a multiple of 16", kernel_error(() -> compiled(TileKernels.search_of_narrow!, Int32, Float32; tiles = (24, 16))))
     end
 
     @testset "parts of a tile at a step" begin
@@ -2032,6 +2091,28 @@ if npu_present()
                 y, a, b = NPUArray{T}(undef, 64, 64), NPUArray(A), NPUArray(B)
                 quiet(() -> @npu grid = (4,) TileKernels.broadcast_of!(y, a, b, nt.Constant(f), nt.Constant((64, 16))))
                 @test Array(y) == (f === TileKernels.scaled_sum ? BFloat16.(Float32.(A) .* 0.5f0 .+ Float32.(B)) : f(A, B))
+            end
+        end
+
+        @testset "reductions and searches" begin
+            for T in (Float32, Int32)
+                # Few values, so that many are equal: the first is found.
+                X = T.(rand(rng, -3:3, 32, 64))
+                x = NPUArray(X)
+                index, value = NPUArray{Int32}(undef, 1, 64), NPUArray{T}(undef, 1, 64)
+                quiet(() -> @npu grid = (4,) TileKernels.largest_of_columns!(index, value, x, nt.Constant((32, 16))))
+                @test Array(value) == maximum(X; dims = 1) && Array(index) == Int32.(first.(Tuple.(argmax(X; dims = 1))))
+                quiet(() -> @npu grid = (4,) TileKernels.classes!(index, x, nt.Constant((32, 16))))
+                @test Array(index) == Int32.(first.(Tuple.(argmax(X; dims = 1))))
+                index, value = NPUArray{Int32}(undef, 32, 4), NPUArray{T}(undef, 32, 4)
+                quiet(() -> @npu grid = (4,) TileKernels.smallest_of_rows!(index, value, x, nt.Constant((32, 16))))
+                parts = [X[:, (16j - 15):(16j)] for j in 1:4]
+                @test Array(value) == hcat((minimum(p; dims = 2) for p in parts)...)
+                @test Array(index) == hcat((Int32.(last.(Tuple.(argmin(p; dims = 2)))) for p in parts)...)
+                y = NPUArray{T}(undef, 32, 64)
+                quiet(() -> @npu grid = (4,) TileKernels.reduced!(y, x, nt.Constant((32, 16))))
+                @test Array(y) == hcat(((p .- minimum(p)) .+ sum(p; dims = 1) for p in parts)...)
+                y = NPUArray{T}(undef, 64, 32)
             end
         end
 
