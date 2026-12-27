@@ -445,7 +445,7 @@ rethrows.
 Every task has a stream of its own (`IRON.stream`), as in CUDA.jl. Its
 launches behave as if they ran in the order it submitted them, and none waits
 for the one before it. `src/stream.jl` has the unit of this, a `Work`: a run,
-or work left for the host. The arrays of one buffer share a `BufferState`. It
+or work left for the host. The arrays of one buffer share a `SharedBuffer`. It
 says which unfinished work writes the buffer, which reads it, and which side,
 host or NPU, wrote it last.
 

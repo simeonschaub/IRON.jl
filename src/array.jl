@@ -10,20 +10,6 @@
 # handle to it, its column-major storage mapped straight into host memory so the
 # contents can be synced each way.
 
-# What the arrays of one buffer share: an `NPUArray`, its `reshape`s, and the arrays
-# that `unsafe_wrap` gives of the same memory.
-struct SharedBuffer
-    bo::Union{XRT.XRTWrap.BO, SimulatedBuffer, Nothing}  # XRT buffer object (freed with this by the GC)
-    # Whether the buffer is of the memory of an `Array` of the user's (see
-    # `unsafe_wrap`), which the host writes and reads without telling IRON, so
-    # every launch syncs it, and is waited for.
-    wrapped::Bool
-    # Why the contents are not defined, if they are not; which side wrote the
-    # buffer last; and the unfinished work that uses it (see `BufferState`).
-    state::BufferState
-end
-SharedBuffer(bo; wrapped::Bool = false) = SharedBuffer(bo, wrapped, BufferState())
-
 """
     NPUArray{T,N} <: AbstractGPUArray{T,N}
 
@@ -82,15 +68,15 @@ end
 NPUArray{T, N}(bo, data::Array{T, N}) where {T, N} = NPUArray{T, N}(SharedBuffer(bo), data)
 
 # The buffer object of `a`, and why its contents are not defined, as properties:
-# `undefined` is read and set through the state that the arrays of the buffer share.
+# `undefined` is read and set through what the arrays of the buffer share.
 Base.propertynames(::NPUArray) = (:bo, :data, :undefined)
 function Base.getproperty(a::NPUArray, name::Symbol)
     name === :bo && return getfield(a, :shared).bo
-    name === :undefined && return getfield(a, :shared).state.undefined
+    name === :undefined && return getfield(a, :shared).undefined
     return getfield(a, name)
 end
 function Base.setproperty!(a::NPUArray, name::Symbol, value)
-    name === :undefined && return (undefine!(getfield(a, :shared).state, value); value)
+    name === :undefined && return (undefine!(getfield(a, :shared), value); value)
     return setfield!(a, name, convert(fieldtype(typeof(a), name), value))
 end
 
@@ -123,7 +109,7 @@ may_overlap(x::NPUArray, y::NPUArray) = same_buffer(x, y) && !same_place(x, y)
 
 # The error of the launch that left `a` undefined, if that is why, is being thrown.
 function report_failed!(a::NPUArray)
-    failed = buffer_state(a).failed
+    failed = shared_buffer(a).failed
     failed === nothing || @lock STATE_LOCK mark_reported!(failed)
     return nothing
 end
@@ -131,7 +117,7 @@ end
 # Fail if the NPU may still write the buffer of `a`, for a launch that could not be
 # waited for (see `LOST`): it cannot be stored into again either.
 function check_memory(a::NPUArray)
-    buffer_state(a).lost || return nothing
+    shared_buffer(a).lost || return nothing
     report_failed!(a)
     return error(
         "IRON: this $(Base.invokelatest(summary, a)::String) cannot be used again, as the NPU may still write its memory: \
@@ -483,7 +469,7 @@ function on_host(f, a::NPUArray; read::Bool = true, write::Bool = true)
         host_sync!(a; write)
         check_defined(a)
     else
-        wait_host!(buffer_state(a), write)
+        wait_host!(shared_buffer(a), write)
         write && check_memory(a)
     end
     # `data` is of the buffer's memory, which `a` frees.
@@ -563,19 +549,19 @@ store into the buffer failed does not matter to the next one, and a buffer that 
 lost run may still write is not used again.
 """
 function rotate!(a::NPUArray{T, N}) where {T, N}
-    st = buffer_state(a)
+    st = shared_buffer(a)
     if !busy(st) && !st.lost
         undefine!(st, nothing)
         return a
     end
     spare = getfield(a, :spare)
-    if spare === nothing || buffer_state(spare).lost
+    if spare === nothing || shared_buffer(spare).lost
         spare = a.bo === nothing ? NPUArray{T, N}(nothing, similar(a.data)) : _npu_empty(T, size(a.data))
         host_sync!(a)
         copyto!(spare.data, a.data)
         host_wrote!(spare)
     else
-        wait_host!(buffer_state(spare), true)
+        wait_host!(shared_buffer(spare), true)
     end
     a.shared, spare.shared = spare.shared, a.shared
     a.data, spare.data = spare.data, a.data

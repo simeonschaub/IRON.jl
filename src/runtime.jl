@@ -170,9 +170,11 @@ function large_buffer(dev, nbytes::Int)
         @debug "IRON: no buffer in large pages" nbytes err
         return nothing
     end
-    # Of the finalizers of an object the last one added runs first, so this one comes
-    # before the one that destroys the buffer object, and does that itself: the
-    # driver has the memory until then. What is destroyed is not destroyed again.
+    # The driver has the memory until the buffer object is destroyed, so this
+    # finalizer does that itself before it unmaps. The order of the finalizers
+    # does not matter: of those of an object the last one added runs first, and if
+    # the one that destroys the buffer object had run before, destroying it again
+    # would do nothing. It holds nothing but the address.
     finalizer(bo) do b
         _bo_destroy!(b)
         unmap(p, whole)

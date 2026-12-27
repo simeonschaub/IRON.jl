@@ -1006,9 +1006,9 @@ collected(_) = (GC.gc(); GC.gc(); FREED[])
     @test a.undefined === nothing && all(==(2), Array(a))
     # The first write of a part after a launch syncs from the device.
     for write! in (a -> (@allowscalar a[2] = 1), a -> copyto!(a, ones(Float32, 3)))
-        IRON.buffer_state(a).newer = IRON.DEVICE_NEWER
+        IRON.shared_buffer(a).newer = IRON.DEVICE_NEWER
         write!(a)
-        @test IRON.buffer_state(a).newer == IRON.HOST_NEWER
+        @test IRON.shared_buffer(a).newer == IRON.HOST_NEWER
     end
 end
 

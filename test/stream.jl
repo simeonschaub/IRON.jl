@@ -399,7 +399,7 @@ end
         fake_run!(add_one, one, d, a)
         @test all(==(1), Array(d))
         # It is kept with all it uses, and never released.
-        @test w in IRON.LOST && w.run isa FakeRun && !w.run.released && length(w.bos) == 2 && !isempty(w.keep)
+        @test w in IRON.LOST && w.run isa FakeRun && !w.run.released && length(w.buffers) == 2 && !isempty(w.keep)
         empty!(IRON.LOST)
     end
 
@@ -435,7 +435,7 @@ end
             w[] = fake_run!(add_one, one, b, a; slow = true)
             fill!(d, 5)
         end
-        @test IRON.isdone(w[]) && IRON.buffer_state(b).newer == IRON.HOST_NEWER
+        @test IRON.isdone(w[]) && IRON.shared_buffer(b).newer == IRON.HOST_NEWER
         # One that is submitted while the host waits to read is waited for too.
         w[] = fake_run!(add_one, one, b, a; slow = true, on_wait = () -> (w[] = fake_run!(add_two, one, b, a; slow = true)))
         @test Array(b) == x0 .+ 2 && IRON.isdone(w[])
@@ -476,7 +476,7 @@ end
         data = a.data
         @test IRON.rotate!(a).data === data
         # A buffer that a lost run may still write is not used again.
-        IRON.buffer_state(a).lost = true
+        IRON.shared_buffer(a).lost = true
         @test IRON.rotate!(a).data !== data && fill!(a, 1) === a
     end
 
