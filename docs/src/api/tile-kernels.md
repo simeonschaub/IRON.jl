@@ -43,6 +43,7 @@ NPUTile.PaddingMode
 NPUTile.extract
 NPUTile.insert
 NPUTile.rsqrt
+Base.argmin(::Tile)
 ```
 
 `nt.Tile` is IRON's [`Tile`](@ref).
