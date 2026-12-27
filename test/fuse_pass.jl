@@ -499,7 +499,7 @@ end
 @testset "lists of launches are forgotten with the plans" begin
     r = Recorder()
     world = Base.get_world_counter()
-    entry = IRON.Entry(world, IRON.FORGOTTEN[], nothing, Any[], Int[], nothing, false)
+    entry = IRON.Entry(world, IRON.FORGOTTEN[], nothing, Any[], Int[], IRON.EntryLaunch[], false)
     @test IRON.is_entry_of(entry, r, world, nothing)
     # Launches made in the scope of a shared design are not those of another scope.
     @test !IRON.is_entry_of(entry, r, world, (1, UInt[]))
@@ -1041,6 +1041,58 @@ Base.size(p::PassKernelless) = size(p.a)
     @test_throws "the operation `PassKernelless` has no tile kernel" IRON.stage_choices(dest, x)
 end
 
+# A destination of another size than the result is an error that names both.
+@fuse pass_into!(y, W, x) = (y .= BFloat16.(W * x); y)
+
+@testset "a destination of another size" begin
+    W, x = pass_array(BFloat16, 64, 64), pass_array(BFloat16, 64, 16)
+    @test_throws r"DimensionMismatch.*\(64, 16\).*\(64,\)"s pass_into!(pass_array(BFloat16, 64), W, x)
+    @test_throws DimensionMismatch pass_into!(pass_array(BFloat16, 32, 16), W, x)
+    @test IRON.stage_size(Broadcast.broadcasted(+, (1, 2, 3), Val(1))) == (3,)
+end
+
+# A product and the pass over its columns that are two launches stay two next
+# to stages of other planners, which are otherwise joined into one design.
+@fuse pass_soft_scaled!(p, y, W, x) = (p .= NNlib.softmax(W * x; dims = 1); y .= p .* 2.0f0; y)
+
+@testset "a pass in a launch of its own is not joined" begin
+    p, y = pass_array(Float32, 1000, 64), pass_array(Float32, 1000, 64)
+    W, x = pass_array(BFloat16, 1000, 64), pass_array(BFloat16, 64, 64)
+    _, lists = pass_lists(() -> pass_soft_scaled!(p, y, W, x))
+    stages = only(lists)
+    @test [typeof(planner) for (planner, _) in IRON.stage_runs(stages)] == [IRON.ProductPlanner, IRON.KernelPlanner]
+    planned(apart) = Base.ScopedValues.with(() -> IRON.plan_stages(IRON.ProductPlanner(), stages[1:1], 0), IRON.PASS_APART => apart)
+    @test [l.apart for l in planned(true)] == [true, true] && IRON.joined(planned(true)) === nothing
+    @test [l.apart for l in planned(false)] == [false]
+    IRON.empty_plans!()
+end
+
+# The launches of a list are made again when the kernels of one turn out not
+# to fit a core, and it is an error that names the kernels if that goes on.
+struct PassUnfit{A <: NPUArray{BFloat16, 2}} <: IRON.Operation{Float32, 2}
+    x::A
+end
+Base.size(p::PassUnfit) = size(p.x)
+struct PassUnfitPlanner <: IRON.StagePlanner end
+IRON.planner(::PassUnfit) = PassUnfitPlanner()
+const PASS_UNFIT = (; tries = Ref(0), stages = Ref(IRON.TileStage[]))
+function IRON.plan_stages(::PassUnfitPlanner, stages, before::Int)
+    PASS_UNFIT.tries[] += 1
+    unfit = IRON.PlannedLaunch(PASS_UNFIT.stages[], NPUArray[], Int[], Int[], Tuple{Vector{Int}, Int}[], false, () -> nothing)
+    return IRON.PlannedLaunch[unfit]
+end
+
+@fuse pass_unfit_product!(y, W, x) = (y .= BFloat16.(W * x); y)
+
+@testset "kernels that never fit a core" begin
+    y, W, x = pass_array(BFloat16, 16, 32), pass_array(BFloat16, 16, 16), pass_array(BFloat16, 16, 32)
+    _, lists = pass_lists(() -> pass_unfit_product!(y, W, x))
+    PASS_UNFIT.stages[] = only(IRON.launches_of(IRON.stage_statements(only(lists)))).tiles.stages
+    @test_throws r"made 16 times.*The last one: `fused_\w+!` on a grid of \d+"s IRON.ready_launches(Any[(pass_array(Float32, 16, 32), PassUnfit(x))])
+    @test PASS_UNFIT.tries[] == IRON.PLAN_ATTEMPTS == 16
+    IRON.empty_plans!()
+end
+
 # A function of whole columns uses its argument several times: the expression
 # is one value of the stage, and its number is passed once.
 @fuse pass_normed_scaled!(y, W, x, s) = (y .= BFloat16.(layernorm((W * x) .* s)); y)
@@ -1052,7 +1104,7 @@ end
     dest, stage = only(list)
     @test dest === y && IRON.stage_numbers(stage) == [3.0f0]
     # The planner of products has the same numbers, so its launches are taken.
-    @test Float32.(IRON.schedule(IRON.queued_statements(list))[2]) == [3.0f0]
+    @test Float32.(IRON.run_slots(IRON.stage_statements(list))[2]) == [3.0f0]
     # Other numbers are another call of the same list.
     _, again = pass_lists(() -> pass_normed_scaled!(y, W, x, 5.0f0))
     @test IRON.stage_numbers(last(only(only(again)))) == [5.0f0]

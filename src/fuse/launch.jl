@@ -40,16 +40,9 @@ struct Statement
     operands::NTuple{2, NPUArray}
     # The operands of the terms that are added to a matrix product (see `MatMul`).
     more::Vector{NPUArray}
-    # What identifies the statement but for its arrays: the code of its
-    # function, the element types and the sizes.
-    kind::Any
     function Statement(fused::Union{Nothing, Epilogue}, dest::NPUArray, producer, arguments::Vector{Any})
         x, y = producer_operands(producer)
-        kind = (
-            producer_kind(producer), fused_key(fused), fused_world(fused),
-            (eltype(x), eltype(y)), eltype(dest), producer_shape(producer), is_turned(producer),
-        )
-        return new(fused, dest, producer, arguments, (storage(x), storage(y)), more_operands(producer), kind)
+        return new(fused, dest, producer, arguments, (storage(x), storage(y)), more_operands(producer))
     end
 end
 
@@ -640,7 +633,7 @@ Base.setindex!(slot::PlanSlot, plan) = @atomic :release slot.plan = plan
 """
     Launch
 
-One launch of the schedule of a run: the `statements` of the run it computes,
+One launch of a run (see `launches_of`): the `statements` of the run it computes,
 their `stages` (see [`StageInfo`](@ref)) with arrays and numbers counted among
 those of the launch, which `arrays` and `numbers` of the run those are, and the
 plan, once the launch has run. `tiles` are the stages as calls of tile kernels.
@@ -662,10 +655,10 @@ struct Launch
     fallback::Bool
 end
 
-# The launches of every kind of run met so far, and the plans of their launches
-# (see `plan_key`). `PLANS_LOCK` is held while one of them is looked at or
-# changed, and while a schedule is worked out, which takes no build. It is not
-# held while a plan or a design is made (see `once!`).
+# The plans of the launches of this session (see `plan_key`). `PLANS_LOCK` is
+# held while one of them is looked at or changed, and while the launches of a
+# run are worked out, which takes no build. It is not held while a plan or a
+# design is made (see `once!`).
 #
 # The order of the locks, each taken only with those before it held: the lock
 # of the lists of a fused function (`FusedProgram`), the lock of a launch of a
@@ -673,7 +666,6 @@ end
 # (`TILE_KERNELS_LOCK`, `PASSES_APART_LOCK`, `FUSED_WORLDS_LOCK`,
 # `RECORDED_LOCK`, `STRUCTURED_LOCK`, `EPILOGUES_LOCK`), and then those of the runtime:
 # `DEVICE_LOCK`, the lock of a work, `STATE_LOCK` (see `stream.jl`).
-const SCHEDULES = Dict{Any, Vector{Launch}}()
 const PLANS = Dict{Any, Any}()
 const PLANS_LOCK = ReentrantLock()
 
@@ -803,47 +795,11 @@ function narrow_launches(members::Vector{Vector{StageRead}}, infos, calls)
     ]
 end
 
-# What identifies a run: the kind of every statement, which it was given when
-# it was made, with `slots` how the arrays connect them, and with `buffers`
-# which of the arrays share a buffer.
-function run_key(statements::Vector{Statement}, (_, _, slots, buffers) = run_slots(statements))
-    return Tuple{Any, eltype(slots)}[(s.kind, slot) for (s, slot) in zip(statements, slots)], buffers
-end
-
-"""
-    schedule(statements) -> (arrays, numbers, launches)
-
-The arrays and numbers of the run of `statements` and its launches (see
-[`Launch`](@ref)): as few as the statements can share, each of consecutive
-ones. The launches are worked out once for a kind of run, from its stages (see
-`planned_run`): what identifies it is the kind of every statement and how
-the arrays connect them, not the arrays themselves.
-"""
-function schedule(statements::Vector{Statement})
-    slots = run_slots(statements)
-    arrays, numbers = slots
-    mode = shared_mode()
-    # Two keys of concrete types, so that the lookup outside `IRON.shared`
-    # costs what it does without shared designs.
-    launches = mode === nothing ? scheduled!(statements, (tile_switches(), run_key(statements, slots))) :
-        scheduled!(statements, ((mode, tile_switches()), run_key(statements, slots)))
-    return arrays, numbers, launches
-end
-
 # What of the scope the launches of tile kernels depend on besides the shared
 # design: the columns and rows of the array they may take, a form that is set
 # for their products, whether memory tiles keep what they send again, and
 # whether a pass over columns is a launch of its own.
 tile_switches() = (TILE_COLUMNS[], TILE_ROWS[], DENSE_FORM[], KEEP_SHARED[], PASS_APART[])
-
-# The launches of the run of `statements`, kept under `key`.
-function scheduled!(statements::Vector{Statement}, key)
-    return lock(PLANS_LOCK) do
-        found = get(SCHEDULES, key, nothing)
-        found === nothing || return found
-        SCHEDULES[key] = launches_of(statements)
-    end
-end
 
 # The launches of the run of `statements`. A stage whose pass over columns
 # is a launch of its own is two: that of its product, after which no statement
@@ -883,120 +839,21 @@ stage_places(info::StageInfo) = (;
     flipped = info.producer === :conv && info.size[3],
 )
 
-# Fail if one of `stages` reads one of the `arrays` of their launch without
-# defined contents, where each reads what the ones before it store, and mark
-# their results defined: each stores all of its own.
-function define_results!(stages::Vector{StageInfo}, arrays::Vector{Any})
-    for s in stages
-        check_defined(arrays[s.arrays[1]])
-        check_defined(arrays[s.arrays[2]])
-        foreach(q -> check_defined(arrays[q]), s.more)
-        foreach(q -> q > 0 && check_defined(arrays[q]), s.arguments)
-        arrays[s.arrays[3]].undefined = nothing
-    end
-    return nothing
-end
-
-# In the scope of a shared design, call `f` as outside of it for a `launch`
-# that the design does not compute.
-in_scope(f, launch::Launch) = launch.fallback ? Base.ScopedValues.with(f, SHARED => nothing) : f()
-
 # The plan of `launch` on its arrays `given`, which is compiled the first time
 # one of its kind is asked for in a session. `nothing` if making it showed that
 # the kernels do not fit a core after all (see `tile_plan`): what `kernels_fit`
-# says of them has changed, so the schedules are forgotten, and the run is
-# scheduled again.
+# says of them has changed, and the launches of the run are worked out again
+# (see `ready_launches`).
 #
 # A launch that has its plan takes no lock for it: the plan is assigned once
 # (see `PlanSlot`).
 function tile_plan!(launch::Launch, given::Vector{NPUArray})
     planned = @atomic :acquire launch.plan.plan
     planned === nothing || return planned
-    plan = in_scope(() -> tile_plan(launch.tiles, given), launch)
-    if plan === nothing
-        @lock PLANS_LOCK empty!(SCHEDULES)
-        return nothing
-    end
+    plan = tile_plan(launch.tiles, given)
+    plan === nothing && return nothing
     return launch.plan[] = plan
 end
-
-# Run `launch` on the `arrays` and `numbers` of its run, and return whether it
-# ran: it did not if it has no plan (see `tile_plan!`).
-function run_launch!(launch::Launch, arrays::Vector{Any}, numbers::Vector{Any})
-    tiles = launch.tiles
-    if launch.fallback
-        SHARED_STRICT[] && error(
-            "IRON: in `IRON.shared` with `strict`, a launch of $(length(launch.stages)) \
-            $(length(launch.stages) == 1 ? "stage" : "stages") does not run on the shared design: \
-            the dry run recorded no launch whose tile kernels compute these stages"
-        )
-    end
-    mine = arrays[launch.arrays]
-    given = NPUArray[a for a in mine]
-    plan = tile_plan!(launch, given)
-    plan === nothing && return false
-    mine_numbers = numbers[launch.numbers]
-    floats = Float32[q == 0 ? 0.0f0 : sent_number(mine_numbers[q]) for q in tiles.floats]
-    @lock plan.lock begin
-        pack_weights!(plan.packed, tiles, given, mine_numbers)
-        define_results!(launch.stages, mine)
-        run_launch(plan.launch, NPUArray[given; plan.packed], floats; whole_stores = true)
-    end
-    launch.fallback && count_fallback!()
-    return true
-end
-
-# The arrays that a statement stores into and computes with.
-statement_arrays(s::Statement) = NPUArray[s.dest, s.operands..., s.more..., (a for a in s.arguments if a isa NPUArray)...]
-
-# Run the `statements` in order, as the launches of their `schedule`. A launch
-# that turns out to have no plan has the statements from it on scheduled again,
-# into other launches. If a launch cannot be submitted, what the statements from it
-# on were to store is marked undefined, and so is everything the run was to store if
-# it cannot be laid out, which is known before any of it runs.
-function run_statements!(statements::Vector{Statement})
-    collected = DEVICE_CODE[]
-    # Statements that compute nothing are no launch, also not one that a dry
-    # run records or that `@device_code_npu` prints.
-    if computes_nothing(NPUArray[s.dest for s in statements], Iterators.flatten(statement_arrays(s) for s in statements))
-        foreach(s -> s.dest.undefined = nothing, statements)
-        collected === nothing || @lock DEVICE_CODE_LOCK push!(collected, nothing_stored(length(statements)))
-        return nothing
-    end
-    dry = DRY_RUN[]
-    dry === nothing || return record_dry!(dry, statements)
-    collected === nothing || return collect_run!(collected, statements)
-    done = 0
-    try
-        while done < length(statements)
-            ran = done
-            arrays, numbers, launches = schedule(statements[(ran + 1):end])
-            # The launches have their plans before any runs: if the code of
-            # one does not fit its cores, all of the run is scheduled again,
-            # as a later session schedules it.
-            all(l -> tile_plan!(l, NPUArray[a for a in arrays[l.arrays]]) !== nothing, launches) || continue
-            for launch in launches
-                run_launch!(launch, arrays, numbers) || break
-                done = ran + last(launch.statements)
-            end
-        end
-    catch err
-        why = Base.first(split(sprint(showerror, err), '\n'))
-        for s in statements[(done + 1):end]
-            s.dest.undefined = "the $(producer_name(s.producer)) that was to store into it \
-                did not complete, as the run of statements it is in failed with: $why"
-        end
-        rethrow()
-    end
-    return nothing
-end
-
-# The statements that this task collects in place of running them, where it
-# does: the planner of products makes the statements of a list of stages so
-# (see `queued_statements`).
-const PENDING_KEY = :IRON_pending_products
-
-pending() = get(task_local_storage(), PENDING_KEY, nothing)::Union{Nothing, Vector{Statement}}
 
 """
     flush!()
@@ -1006,15 +863,6 @@ first. In a fused function that is running, a use of an array by the host is
 an error (see `host_access`): the stages of the function run when it returns.
 """
 flush!() = (RECORDING[] == 0 || host_access(); nothing)
-
-# Run `statement`, or collect it where the task collects statements.
-function enqueue!(statement::Statement)
-    queue = pending()
-    queue === nothing || return (push!(queue, statement); nothing)
-    stage_outside()
-    run_statements!([statement])
-    return nothing
-end
 
 """
     @device_code_npu [io = stdout] ex
@@ -1092,7 +940,7 @@ statements that other tasks hold refer to them.
 function empty_plans!()
     lock(PLANS_LOCK) do
         empty!(PLANS)
-        empty!(SCHEDULES)
+        PLANNED[] === nothing || empty!(PLANNED[])
         # The designs of the plans are released here, each once.
         empty_tile_plans!()
         @lock TILE_KERNELS_LOCK foreach(empty!, (PROGRAM_OVERFLOWS, STACK_SHORTFALLS, KERNELS_FIT, PLANNED_DESIGNS))
@@ -1106,7 +954,7 @@ function empty_plans!()
         Threads.atomic_add!(FORGOTTEN, 1)
     end
     # They are emptied without `PLANS_LOCK`: a task that makes a list holds
-    # the lock of the list and takes `PLANS_LOCK` for its schedule.
+    # the lock of the list and takes `PLANS_LOCK` for its launches.
     forget_lists!()
     return nothing
 end

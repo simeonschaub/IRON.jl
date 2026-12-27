@@ -218,7 +218,8 @@ end
         run, found = IRON.run_ir(ops)
         body_kinds(l) = [string(RegionIR.kind(run, op)) for op in RegionIR.ops(run, RegionIR.region(run, l, :body))]
         @test map(body_kinds, found) == [[fill("nputile.stage", 4); "core.yield"]]
-        given, values, scheduled = IRON.schedule(ops)
+        given, values = IRON.run_slots(ops)
+        scheduled = IRON.launches_of(ops)
         @test all(splat(===), zip(given, arrays_of_run)) && values == Any[0.5f0]
         @test [l.statements for l in scheduled] == [1:4] && only(scheduled).numbers == [1]
         @test length(only(scheduled).tiles.stages) == 4 && only(scheduled).tiles.floats == [1]
@@ -226,7 +227,6 @@ end
         # launch's: the destination, the operands and the vectors of the function.
         @test only(scheduled).arrays == [1, 2, 4, 5, 6, 7, 8, 10, 3, 9]
         @test [s.arrays for s in only(scheduled).tiles.stages] == [[3, 1, 2, 9], [5, 4, 3, 9], [7, 6, 5], [8, 6, 5, 10]]
-        @test last(IRON.schedule(ops)) === scheduled
     end
 
     # The rules of the kinds.
@@ -496,25 +496,24 @@ end
     # The cores have no elements of 64 bits: a result of them is an error that says so.
     wide, _, given = IRON.fuse(Broadcast.instantiate(lazy(*, IRON.MatMul(W, h), 0.1)))
     @test_throws "at most 32 bits" launches([IRON.Statement(wide, host(Float64, M, N), IRON.MatMul(W, h), given)])
-    # The launches of a run are kept for the columns and rows of the array that
-    # the scope gives them and for a form that it sets: each of these changes them.
+    # The launches of a run are made for the columns of the array that the
+    # scope gives them and for a form that it sets: each of these changes them.
     let turned = IRON.Statement(fused, host(Int32, M, N), IRON.MatMul(host(Int8, K, M)', h), arguments)
         # A first factor that is a transpose is another kernel and another launch, of the same tiles.
-        @test turned.kind != product.kind
         given, usual = (only(only(launches([s])).tiles.stages) for s in (turned, product))
         @test IRON.written_kernel(given.kernel.f) === IRON.written_kernel(usual.kernel.f) && given.kernel !== usual.kernel
         @test IRON.kernel_tiles(given.kernel) == IRON.kernel_tiles(usual.kernel)
     end
     let
-        kept() = last(IRON.schedule([product]))
+        kept() = [(s.kernel, s.grid, l.tiles.cols) for l in IRON.launches_of([product]) for s in l.tiles.stages]
         usual = kept()
-        @test kept() === usual
-        for switch in (IRON.TILE_ROWS => false, IRON.TILE_COLUMNS => 4, IRON.KEEP_SHARED => true, IRON.DENSE_FORM => IRON.DenseForm(32, 8, 256, :groups, 256))
+        @test kept() == usual
+        for switch in (IRON.TILE_COLUMNS => 4, IRON.DENSE_FORM => IRON.DenseForm(32, 8, 256, :groups, 256))
             other = Base.ScopedValues.with(kept, switch)
-            @test other !== usual && Base.ScopedValues.with(kept, switch) === other
+            @test other != usual && Base.ScopedValues.with(kept, switch) == other
         end
-        @test only(only(Base.ScopedValues.with(kept, IRON.DENSE_FORM => IRON.DenseForm(32, 8, 256, :groups, 256))).tiles.stages).kernel === stage.kernel
-        @test kept() === usual
+        @test first(only(Base.ScopedValues.with(kept, IRON.DENSE_FORM => IRON.DenseForm(32, 8, 256, :groups, 256)))) === stage.kernel
+        @test kept() == usual
     end
     sizes = ((M, N), (M, K), (K, N))
     plan = IRON.plan_launch(stage.kernel; sizes, stage.grid, stage.integers)

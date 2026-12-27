@@ -42,8 +42,8 @@ end
     v
  statements      `fuse` -> `recorded`: the `Epilogue`, the       src/fuse/products.jl, record.jl,
     |            function of one product, as IR                  epilogue.jl; caches: RECORDED, EPILOGUES
-    |  `schedule`: `record_run`, `fuse!`, `partition!`,          cache: SCHEDULES
-    |  `RegionIR.verify`
+    |  `launches_of`: `stage_reads`, `planned_run`,             kept by the entry of the list
+    |  `tile_run`
     v
  launches        `Launch`es of `StageInfo`s, each with the       src/fuse/tiles.jl
     |            calls of its tile kernels (a `TileRun`)
@@ -211,10 +211,10 @@ element type it stores), and its operations become code of the cores.
 
 ## Statements and the IR of a run
 
-`copyto!` ends in `fused_matmul!` or `fused_conv!`, which check the destination
-and make a [`Statement`](@ref): the destination, the lazy product, the
-`Epilogue` (or `nothing`) and its arguments. The planner collects the
-statements of the stages it was given (`queued_statements`).
+The planner of products makes a [`Statement`](@ref) of each stage it was
+given (`stage_statements`): `matmul_statement` and `conv_statement` check the
+destination and return the destination, the lazy product, the `Epilogue` (or
+`nothing`) and its arguments.
 
 [`@device_code_npu`](@ref) collects the statements of every list in place of
 launching it, and prints their IR. The same switch gives the statements of a
@@ -230,14 +230,8 @@ end
 statements = statements_of(classify!, p, h, x, W1, b1, W2, b2)
 ```
 
-The `kind` of a statement is what identifies it but for its arrays: the kind of
-producer, the key of its function, the world age of the code that the function
-calls, the element types and the sizes. The key is a hash that only holds
-within a session.
-
-[`schedule`](@ref) turns the statements of a list, a *run*, into launches. It
-looks the run up by the kinds of its statements and by how the arrays connect
-them. The first time, it works the launches out (`planned_run`):
+`launches_of` turns the statements of a list, a *run*, into launches, which
+the entry of the list keeps (`planned_run`):
 
 1. [`stage_reads`](@ref) numbers the arrays of the run in the order they are
    first used, each once, and the numbers that the cores take at run time, and
@@ -321,17 +315,16 @@ are no launch together (`arrays_share`) if an array that is padded shares
 its buffer with another array of the launch, or if an earlier stage stores
 what the host packs. The rule is about buffers, not arrays: a `reshape` is
 another array of the same buffer. [`StageInfo`](@ref) says which buffer each
-array of a stage is on, and that is part of the key of `SCHEDULES`.
+array of a stage is on.
 
 **A design that turns out not to fit.** Whether the code of a launch fits its
 cores is known only once the design is built, which is after the run is
-scheduled. If it does not fit, the launch has no plan: `tile_plan!` then
-forgets the schedules, and `run_statements!` schedules the statements from
-that launch on again. By then the kernels are known not to fit a core together
+planned. If it does not fit, the launch has no plan, and `ready_launches`
+makes the launches of the list again. By then the kernels are known not to fit a core together
 (`kernels_fit`), so the group is split into launches of fewer kernels, or its
 stages get other tiles.
 
-The IR is not kept. `schedule` reads each launch into a [`Launch`](@ref): the
+A [`Launch`](@ref) has the
 statements it covers, a [`StageInfo`](@ref) for each stage (kind of producer,
 function, element types, sizes, and which arrays are its operands, destination
 and arguments), and which arrays and numbers of the run the launch uses.
@@ -443,9 +436,9 @@ without waiting for the run (see [Streams](@ref)). Arrays whose sizes are not
 whole tiles are loaded with padding by the design or, where a transfer cannot
 do that, copied to a padded array of the launch first.
 
-If a launch cannot be submitted, `run_statements!` marks the destinations of
-its statements and of all later ones as having no defined contents and
-rethrows.
+If a launch cannot be submitted, `flush_recorded!` marks the destinations of
+the stages of the list that are not stored yet as having no defined contents
+and rethrows.
 
 ## Streams
 

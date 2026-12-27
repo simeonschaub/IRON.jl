@@ -117,7 +117,7 @@ Base.show(io::IO, ::MIME"text/plain", c::Union{Conv, Pooled}) = print(
 Compute the convolution on the NPU. The same of a [`Pooled`](@ref) computes the
 pooled convolution.
 """
-Base.copy(c::Conv{S}) where {S} = (stage_outside(); fused_conv!(_npu_empty(S, size(c)), nothing, c, Any[]))
+Base.copy(c::Conv{S}) where {S} = (stage_outside(); store_stage!(_npu_empty(S, size(c)), c))
 Base.copy(p::Pooled) = copy(Broadcast.broadcasted(identity, p))
 NPUArray(c::Union{Conv, Pooled}) = copy(c)
 Base.Array(c::Union{Conv, Pooled}) = Array(copy(c))
@@ -200,13 +200,7 @@ function Base.copy(bc::Broadcast.Broadcasted{ConvStyle})
     return copyto!(_npu_empty(O, size(bc)), bc)
 end
 
-function Base.copyto!(dest::NPUArray, bc::Broadcast.Broadcasted{ConvStyle})
-    fused, product, arguments = fuse_conv(bc)
-    if result_eltype(fused, Float32) !== eltype(dest)
-        fused, product, arguments = fuse_conv(as_eltype(eltype(dest), bc))
-    end
-    return fused_conv!(dest, fused, product, arguments)
-end
+Base.copyto!(dest::NPUArray, bc::Broadcast.Broadcasted{ConvStyle}) = store_stage!(dest, bc)
 
 function Base.copyto!(dest::AbstractArray, bc::Broadcast.Broadcasted{ConvStyle})
     axes(dest) == axes(bc) || throw(

@@ -15,10 +15,10 @@ function conv_kernel(stage::StageInfo, G::Integer)
     return ConvKernel{G, (W, H, Cin), (KW, KH), C, F, stage.out}()
 end
 
-# Compute `fused` of the convolution `c` and `arguments` into `y`: now, or as a
-# statement that the task collects (see `enqueue!`). Without a function,
-# a `y` of `BFloat16` is a conversion, which is a fused function too.
-function fused_conv!(y::NPUArray, fused, c::Conv, arguments)
+# The statement that computes `fused` of the convolution `c` and `arguments`
+# into `y`. Without a function, a `y` of `BFloat16` is a conversion, which is
+# a fused function too.
+function conv_statement(y::NPUArray, fused, c::Conv, arguments)
     k = pool_window(fused)
     size(y) == pooled_size(size(c), k) || throw(
         DimensionMismatch("the convolution has dimensions $(pooled_size(size(c), k)) but its destination has $(size(y))")
@@ -36,8 +36,7 @@ function fused_conv!(y::NPUArray, fused, c::Conv, arguments)
         "IRON: this expression computes $(result_eltype(fused, Float32)) elements, \
         which are not stored into an array of $(eltype(y))"
     )
-    enqueue!(Statement(fused, y, c, collect(Any, arguments)))
-    return y
+    return Statement(fused, y, c, collect(Any, arguments))
 end
 
 # The numbers of images a core takes at a time that a design is made for.

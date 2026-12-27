@@ -326,10 +326,9 @@ site_line(::Split{T, I, O, L}) where {T, I, O, L} = L
     ) where {T, I, O, line, E, N, L}
     x = instantiated(Site{T}()(leaves...))
     if takes_expression(operation_of(x), x)
-        dims = result_size(x)::Dims{N}
-        into = dest === nothing ? (slot == 0 ? fresh_array(E, dims) : kept!(r.kept::Kept, slot, E, dims)) : dest
+        into = dest === nothing ? new_result!(r, slot, E, result_size(x)::Dims{N}) : dest
         record_stage!(r, into, x, line)
-        return into::NPUArray{E, N}
+        return into
     end
     operation = Site{I}()(leaves...)
     inner = kept!(r.kept::Kept, between, eltype(operation), size(operation))
@@ -337,6 +336,12 @@ site_line(::Split{T, I, O, L}) where {T, I, O, L} = L
     dest === nothing && return site_value!(r, Site{O, line}(), slot, E, Val(N), inner, leaves...)
     return site_store!(r, Site{O, line}(), dest, inner, leaves...)::NPUArray{E, N}
 end
+
+# The array of a result that has no destination: a new one, or with `slot > 0`
+# the one that is kept. A destination may be of another size than the result,
+# which is an error when the list is planned.
+@inline new_result!(r::Recorder, slot::Int, ::Type{E}, dims::Dims{N}) where {E, N} =
+    (slot == 0 ? fresh_array(E, dims) : kept!(r.kept::Kept, slot, E, dims))::NPUArray{E, N}
 
 # A stage with a function that the cores of its operation compute with it
 # (see `fuses`), which cannot be made two stages: the operation has to take all
@@ -346,10 +351,9 @@ end
     ) where {line, E, N, L}
     x = instantiated(site(leaves...))
     takes_expression(operation_of(x), x) || refused(site, operation_of(x), line)
-    dims = result_size(x)::Dims{N}
-    into = dest === nothing ? (slot == 0 ? fresh_array(E, dims) : kept!(r.kept::Kept, slot, E, dims)) : dest
+    into = dest === nothing ? new_result!(r, slot, E, result_size(x)::Dims{N}) : dest
     record_stage!(r, into, x, line)
-    return into::NPUArray{E, N}
+    return into
 end
 @noinline function refused(site::Site{T}, operation, line::Symbol) where {T}
     throw(

@@ -9,6 +9,14 @@ using IRON: QuantizedMatrix, chunk_columns, chunk_rows, chunked, unchunked, stor
 
 # A product as a statement.
 statement(fused, c, a, b, arguments) = Statement(fused, c, MatMul(a, b), collect(Any, arguments))
+# What tells the launches of two runs apart: the calls of tile kernels of each,
+# and which arrays of its stages share a buffer.
+run_key(statements) = [
+    (
+            [(IRON.kernel_identity(s.kernel), s.grid, s.integers, s.arrays) for s in l.tiles.stages],
+            [(s.buffers, s.argument_buffers, s.more_buffers) for s in l.stages],
+        ) for l in IRON.launches_of(statements)
+]
 
 import NNlib
 using NNlib: relu
@@ -25,7 +33,7 @@ function statements_of(f)
     foreach(s -> s.dest.undefined = nothing, statements)
     return statements
 end
-launch_ranges(statements) = [launch.statements for launch in last(IRON.schedule(statements))]
+launch_ranges(statements) = [launch.statements for launch in IRON.launches_of(statements)]
 
 # The conversion of a product to `BFloat16`, as a destination of `BFloat16`
 # records it.
@@ -281,8 +289,8 @@ end
         statement(nothing, h1, W1, x, NPUArray[]), statement(nothing, h2, W2, h1, NPUArray[]),
         statement(nothing, logits, W3, h2, NPUArray[]),
     ]
-    @test IRON.run_key(ops) == IRON.run_key(copy(ops))
-    @test IRON.run_key(ops) != IRON.run_key(ops[[1, 3]])
+    @test run_key(ops) == run_key(copy(ops))
+    @test run_key(ops) != run_key(ops[[1, 3]])
 
     # Float32 results alone are accumulated in place, in tiles of their own type.
     c = host_array(Float32, 512, 1024)
@@ -610,9 +618,9 @@ overlaid_activation(x) = overlaid_helper(x) - x
 
 @testset "plans, tasks and redefinitions" begin
     a, b, c = host_array(BFloat16, 64, 64), host_array(BFloat16, 64, 64), host_array(BFloat16, 64, 64)
-    # What identifies a statement is taken when it is made.
+    # The kernel of a statement is of the code that its function has when the launches are made.
     activated = epilogue_of(x -> unevaluated.(BFloat16.(activation.(x))))
-    key() = Base.invokelatest(() -> IRON.run_key([statement(activated, c, a, b, NPUArray[])]))
+    key() = Base.invokelatest(() -> run_key([statement(activated, c, a, b, NPUArray[])]))
     first_key = key()
     @test key() == first_key
     # A definition that the function does not use leaves the launch what it was.
@@ -636,7 +644,7 @@ overlaid_activation(x) = overlaid_helper(x) - x
     @eval Base.Experimental.@overlay IRON.IRONMethodTable overlaid_helper(x::Vec{16, Float32}) = x
     overlaid = epilogue_of(x -> unevaluated.(overlaid_activation.(x)))
     result_array = host_array(Float32, 64, 64)
-    overlaid_key() = Base.invokelatest(() -> IRON.run_key([statement(overlaid, result_array, a, b, NPUArray[])]))
+    overlaid_key() = Base.invokelatest(() -> run_key([statement(overlaid, result_array, a, b, NPUArray[])]))
     first_overlaid = overlaid_key()
     @test overlaid_key() == first_overlaid
     @eval Base.Experimental.@overlay IRON.IRONMethodTable overlaid_helper(x::Vec{16, Float32}) = x + x
@@ -645,7 +653,7 @@ overlaid_activation(x) = overlaid_helper(x) - x
     p = MatMul(a, b)
     function scaled(x)
         f, _, args = Base.invokelatest(fuse, Broadcast.broadcasted(*, p, x))
-        return Base.invokelatest(IRON.run_key, [statement(f, host_array(Float32, 64, 64), a, b, args)])
+        return Base.invokelatest(run_key, [statement(f, host_array(Float32, 64, 64), a, b, args)])
     end
     @test scaled(BFloat16(0.5)) == scaled(BFloat16(3)) && scaled(0.5f0) == scaled(3.0f0)
     # So is one that differs in a `Float64`, which is taken as a `Float32`; an integer is compiled in.
@@ -726,7 +734,7 @@ end
     # A launch that has its plan takes it without `PLANS_LOCK`, which another
     # task may hold.
     W, x, y = host_array(BFloat16, 64, 64), host_array(BFloat16, 64, 64), host_array(Float32, 64, 64)
-    launch = only(last(IRON.schedule([statement(nothing, y, W, x, NPUArray[])])))
+    launch = only(IRON.launches_of([statement(nothing, y, W, x, NPUArray[])]))
     launch.plan[] = :planned
     held, done = Channel{Nothing}(1), Channel{Nothing}(1)
     holder = Threads.@spawn @lock IRON.PLANS_LOCK (put!(held, nothing); take!(done))
@@ -738,7 +746,6 @@ end
     @test isassigned(launch.plan) && launch.plan[] === :planned
     @test !isassigned(IRON.PlanSlot())
     @test_throws UndefRefError IRON.PlanSlot()[]
-    empty!(IRON.SCHEDULES)
 end
 
 @testset "fused products of Int8" begin
@@ -770,12 +777,12 @@ end
     @test string(inner) == "Epilogue(relu(+(x, a1)))" && shift === 7 && IRON.result_eltype(inner, Int32) === Int32
     @test_throws "outermost function" narrowing(inner)
     @test_throws "elements of Int32" fuse(Broadcast.broadcasted(+, MatMul(W, x), host_array(Int8, 64)))
-    @test_throws "outermost function" IRON.fused_matmul!(host_array(Int8, 64, 256), nothing, MatMul(W, x), ())
-    @test_throws "computes Int32 values" IRON.fused_matmul!(
+    @test_throws "outermost function" IRON.matmul_statement(host_array(Int8, 64, 256), nothing, MatMul(W, x), ())
+    @test_throws "computes Int32 values" IRON.matmul_statement(
         host_array(Int32, 64, 256), fuse(Broadcast.broadcasted(Float32, MatMul(W, x)))[1], MatMul(W, x), (),
     )
     # Julia's numbers are `Int64`, and so would be the results.
-    @test_throws "computes Int64: a number in it is an `Int32`" IRON.fused_matmul!(
+    @test_throws "computes Int64: a number in it is an `Int32`" IRON.matmul_statement(
         host_array(Int32, 64, 256), fuse(Broadcast.broadcasted(+, MatMul(W, x), 7))[1], MatMul(W, x), (),
     )
 
@@ -936,7 +943,7 @@ end
                 statement(nothing, h1, weights(512, 784), x, NPUArray[]), statement(nothing, h2, weights(512, 512), h1, NPUArray[]),
                 statement(nothing, host_array(Float32, 10, 1024), weights(10, 512), h2, NPUArray[]),
             ]
-            @test IRON.run_key(ops) != IRON.run_key([statement(nothing, h1, host_array(BFloat16, 512, 784), x, NPUArray[]); ops[2:3]])
+            @test run_key(ops) != run_key([statement(nothing, h1, host_array(BFloat16, 512, 784), x, NPUArray[]); ops[2:3]])
         end
     end
 end
@@ -995,7 +1002,7 @@ end
     ]
     @test IRON.nargs(ops[1].fused) == 3
     # Tile kernels have all three in one launch.
-    launches(statements) = [launch.statements for launch in last(IRON.schedule(statements))]
+    launches(statements) = [launch.statements for launch in IRON.launches_of(statements)]
     @test launches(ops) == [1:3]
 end
 
@@ -1038,7 +1045,7 @@ end
         @test IRON.result_eltype(statement.fused, Float32) === BFloat16
         # The run is IR that the verifier accepts, of one launch.
         @test launch_ranges(statements) == [1:1]
-        @test only(only(last(IRON.schedule(statements))).stages).out === BFloat16
+        @test only(only(IRON.launches_of(statements)).stages).out === BFloat16
     end
     # A destination of the expression's own element type stores it as it is,
     # and one of `Float32` widens what was narrowed.
@@ -1077,11 +1084,9 @@ end
         end
     end
     try
-        empty!(IRON.SCHEDULES)
-        @test only(last(IRON.schedule(statements))).statements == 1:3
+        @test only(IRON.launches_of(statements)).statements == 1:3
         @test launch_ranges(statements) == [1:3]
     finally
-        empty!(IRON.SCHEDULES)
     end
 end
 
@@ -1108,8 +1113,8 @@ end
     end
     # One to the size that the array has is that array.
     @test last(IRON.run_slots(run(reshape(h, :, 256)))) == [1, 2, 3, 4, 5]
-    @test IRON.run_key(run(reshape(h, :, 256))) != IRON.run_key(run(host_array(BFloat16, 50, 256)))
-    @test IRON.run_key(run(reshape(h, :, 256))) == IRON.run_key(run(h))
+    @test run_key(run(reshape(h, :, 256))) != run_key(run(host_array(BFloat16, 50, 256)))
+    @test run_key(run(reshape(h, :, 256))) == run_key(run(h))
     # One to another size is not.
     W3, y3 = host_array(BFloat16, 32, 25), host_array(Float32, 32, 512)
     resized() = statements_of() do
@@ -1131,7 +1136,6 @@ end
     # is filled before the launch: it is a launch of its own, whether it is
     # given `h` or a `reshape` of it.
     try
-        empty!(IRON.SCHEDULES)
         # A launch of tile kernels has one stand-in for an array, which its
         # stages read and write one after the other: only a `reshape` of `h` to
         # another size, whose tiles are others, is read in a launch of its own.
@@ -1143,7 +1147,6 @@ end
             @test launch_ranges(whole(reshape(g, 64, 256))) == [1:2]
         end
     finally
-        empty!(IRON.SCHEDULES)
     end
     # A statement's destination is none of the operands of its product,
     # through whichever array. A fused function computes such a stage into an
@@ -1164,31 +1167,29 @@ end
     @test broken.undefined === early.undefined === late.undefined === nothing
     early.undefined = "its launch failed"
     @test broken.undefined == "its launch failed"
-    IRON.define_results!([stage((1, 2, 3))], Any[square, square, late])
-    @test broken.undefined === nothing
     @test host_array(Float32, 64, 64).undefined === nothing
     @test propertynames(broken) == (:bo, :data, :undefined)
 end
 
-@testset "statements made by several tasks" begin
-    # Tasks that make statements at the same time look up the world ages of
-    # their functions together: each function is looked at once, and all of
-    # them are found.
+@testset "functions looked up by several tasks" begin
+    # Tasks that plan at the same time look up the world ages of their
+    # functions together: each function is looked at once, and all of them
+    # are found.
     W, x = host_array(BFloat16, 64, 128), host_array(BFloat16, 128, 256)
     scaled(i) = first(fuse(Broadcast.instantiate(Broadcast.broadcasted(*, MatMul(W, x), 1 + i))))
     functions = [scaled(i) for i in 1:200]
     @test allunique(f.key for f in functions)
     @lock IRON.FUSED_WORLDS_LOCK empty!(IRON.FUSED_WORLDS)
-    kinds = fetch.(
+    worlds = fetch.(
         [
-            Threads.@spawn [Statement(f, host_array(Float32, 64, 256), MatMul(W, x), Any[]).kind for f in $order]
+            Threads.@spawn [IRON.fused_world(f) for f in $order]
                 for order in (functions, reverse(functions), functions[[101:200; 1:100]], functions, reverse(functions), functions)
         ]
     )
     @test all(f -> haskey(IRON.FUSED_WORLDS, f.key), functions)
     world(f) = IRON.FUSED_WORLDS[f.key][2]
-    @test [k[3] for k in kinds[1]] == world.(functions) == [k[3] for k in reverse(kinds[2])]
-    @test all(k -> Set(k) == Set(kinds[1]), kinds)
+    @test worlds[1] == world.(functions) == reverse(worlds[2])
+    @test all(w -> Set(w) == Set(worlds[1]), worlds)
 end
 
 function root_tile!(a::Tile{Float32, Tuple{16}}, o::Tile{Float32, Tuple{32}})
@@ -1340,7 +1341,6 @@ end
     end
     s = only(statements)
     @test string(s.fused) == "Epilogue(BFloat16(+(x, a1)))" && all(s.more .=== [G, P])
-    @test s.kind[6] == (d, d, N, 512)
     # On the host it is the sum.
     A, B, C, D = randn(Float32, 8, 4), randn(Float32, 4, 3), randn(Float32, 8, 2), randn(Float32, 2, 3)
     @test (@fuse A * B .+ C * D) == A * B .+ C * D
@@ -1389,7 +1389,7 @@ end
             end
         end
     end
-    _, _, scheduled = IRON.schedule(statements)
+    scheduled = IRON.launches_of(statements)
     @test [launch.statements for launch in scheduled] == [1:6, 7:8]
     @test all(launch -> length(launch.arrays) + 1 <= IRON.HOST_BUFFERS, scheduled)
     sixth = findfirst(x -> x === results[6], first(IRON.run_slots(statements)))
@@ -1458,13 +1458,6 @@ end
     @test !IRON.SHARED_STRICT[]
     IRON.empty_plans!()
 
-    # A run has a schedule for each design it runs on, and one outside
-    # `IRON.shared`.
-    IRON.schedule(statements_of(first!))
-    IRON.shared(() -> IRON.schedule(statements_of(first!)), design)
-    IRON.shared(() -> IRON.schedule(statements_of(first!)), twin)
-    IRON.shared(() -> IRON.schedule(statements_of(first!)), twin)
-    @test length(IRON.SCHEDULES) == 3
     IRON.empty_plans!()
 
     # An error in the dry run leaves the arrays as they were, whether or not
@@ -1537,7 +1530,7 @@ shared_scale(x) = 2.0f0 * x
     let
         tiles = Base.invokelatest(() -> IRON.SharedDesign(() -> (scaled!(); plain!()); compiling = nothing))
         function kernels_of(f)
-            launch = only(IRON.shared(() -> last(IRON.schedule(statements_of(f))), tiles))
+            launch = only(IRON.shared(() -> IRON.launches_of(statements_of(f)), tiles))
             return map(s -> IRON.kernel_identity(s.kernel), launch.tiles.stages)
         end
         old = Base.invokelatest(() -> map(kernels_of, (scaled!, plain!)))
@@ -1573,7 +1566,7 @@ end
             # Four stages on two kernels: one for a product, one for a sum of two.
             @test length(design.tiles.kernels) == 4 && length(design.tiles.design) == 2
             @test all(k -> IRON.written_kernel(k.f) === IRON.fused_shared!, design.tiles.design)
-            stage_of(f) = only(only(IRON.shared(() -> last(IRON.schedule(statements_of(f))), design)).tiles.stages)
+            stage_of(f) = only(only(IRON.shared(() -> IRON.launches_of(statements_of(f)), design)).tiles.stages)
             ids = map(IRON.kernel_identity, design.tiles.design)
             program(stage) = get(IRON.SAME_PROGRAM, IRON.kernel_identity(stage.kernel), IRON.kernel_identity(stage.kernel))
             for (n, a) in N
@@ -1594,7 +1587,7 @@ end
             # Launches whose stages are the same kernel on arrays of the same sizes, with another
             # function each, are different plans: a plan sends the number of one function.
             function plan_key(f)
-                arrays, _, launches = IRON.shared(() -> IRON.schedule(statements_of(f)), design)
+                arrays, launches = IRON.shared(() -> (statements = statements_of(f); (first(IRON.run_slots(statements)), IRON.launches_of(statements))), design)
                 launch = only(launches)
                 return IRON.shared(() -> IRON.plan_key(launch.tiles, IRON.NPUArray[arrays[launch.arrays]...]), design)
             end
@@ -1612,7 +1605,7 @@ end
             @test last(last(IRON.kernel_tiles(stage_of(() -> biased!(N[16])).kernel))) == IRON.CORE_ROWS
             @test last(last(IRON.kernel_tiles(stage_of(() -> biased!(N[128])).kernel))) > IRON.CORE_ROWS
             # What a function has no argument for is sent as zeros of the size of the stage.
-            launch = only(IRON.shared(() -> last(IRON.schedule(statements_of(() -> plain!(N[16])))), design))
+            launch = only(IRON.shared(() -> IRON.launches_of(statements_of(() -> plain!(N[16]))), design))
             @test any(p -> p isa IRON.UnusedArgument && first(p.size) == 128, launch.tiles.packed)
             rows && return
             # Many groups of columns are three transfers each, that of the results first, and what a

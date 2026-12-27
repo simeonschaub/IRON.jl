@@ -32,9 +32,8 @@ function precompile_workload()
     fused, _, arguments = fuse(column_softmax(MatMul(W, x)).broadcast)
     head = Statement(fused, array(Float32, 16, 20), MatMul(W, x), arguments)
     # The launches of each, and of a run of two.
-    foreach(statement -> schedule([statement]), (plain, layer, head))
-    schedule([layer, Statement(nothing, array(Float32, 16, 20), MatMul(array(BFloat16, 16, 16), h), Any[])])
-    empty!(SCHEDULES)
+    foreach(statement -> launches_of([statement]), (plain, layer, head))
+    launches_of([layer, Statement(nothing, array(Float32, 16, 20), MatMul(array(BFloat16, 16, 16), h), Any[])])
     # The check of the lock instructions, but for the run of `llc`.
     close_locks("core:\n\tnop\t\n\tjnz\tr2, #core\n\trel\t#50, r1\n\tnop\t\n\tacq\t#51, r0\n")
     precompile(close_locks_message, (String, String))
@@ -74,7 +73,7 @@ function precompile_tile_kernels(array, lazy)
         network((256, 64), array(Int8, 784, 64), narrow, Int8, narrow),
     )
     for run in runs
-        for launch in last(schedule(run))
+        for launch in launches_of(run)
             kernels = unique(kernel_identity, TileKernel[s.kernel for s in launch.tiles.stages])
             generate_mlir(canonical_program(kernels_design(kernels)))
         end
@@ -104,7 +103,7 @@ function tile_workload()
     second, h2 = layer(BFloat16, array(BFloat16, 512, 512), h1, array(BFloat16, 512))
     third, _ = layer(Float32, array(BFloat16, 10, 512), h2, array(BFloat16, 10))
     for statements in ([first], [first, second, third])
-        arrays, _, launches = schedule(statements)
+        arrays, launches = run_slots(statements)[1], launches_of(statements)
         for launch in launches
             run = launch.tiles
             stages = run.stages
@@ -130,7 +129,6 @@ function tile_workload()
             header_words(design, parts.stages)
         end
     end
-    empty!(SCHEDULES)
     # The kernels and plans are of the session that precompiled.
     foreach(empty!, (FUSED_KERNELS, KERNELS_FIT, TILE_KERNELS, KERNELS_BY_ID, INTERNED_KERNELS, CORE_PLANS, PROGRAM_BYTES))
     # So is what the layers above recorded.

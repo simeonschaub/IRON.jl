@@ -228,8 +228,9 @@ the arrays it reads and of the one it stores.
 `own` is `nothing` for a launch on a design of its kernels. A planner that
 has a design of its own, or a step on the host before every run, gives a
 function without arguments that returns the [`IRON.ReadyLaunch`](@ref), or
-`nothing` if tile kernels do not run the launch after all; `host` says whether
-there is such a step, and such a launch is not joined with others.
+`nothing` if tile kernels do not run the launch after all. `apart` says that
+the launch is not joined with others: it has such a step, or its planner
+chose to launch it on its own.
 """
 struct PlannedLaunch
     stages::Vector{TileStage}
@@ -237,7 +238,7 @@ struct PlannedLaunch
     fresh::Vector{Int}
     floats::Vector{Int}
     checks::Vector{Tuple{Vector{Int}, Int}}
-    host::Bool
+    apart::Bool
     own::Any
 end
 
@@ -281,11 +282,11 @@ stage_planner(@nospecialize(x)) = planner(operation_of(x))::StagePlanner
 # those of `stages`.
 plan_stages(::KernelPlanner, stages, before::Int) = plan_list(stages, before)
 
-# One launch of all of `planned`, or `nothing` if they are not one: a step on
-# the host, kernels that do not fit one design, or arrays of two of them that
-# overlap (see `may_overlap`).
+# One launch of all of `planned`, or `nothing` if they are not one: one that
+# stays apart, kernels that do not fit one design, or arrays of two of them
+# that overlap (see `may_overlap`).
 function joined(planned::Vector{PlannedLaunch})
-    any(l -> l.host, planned) && return nothing
+    any(l -> l.apart, planned) && return nothing
     arrays, fresh, tile_stages, floats = NPUArray[], Int[], TileStage[], Int[]
     checks = Tuple{Vector{Int}, Int}[]
     for l in planned
@@ -348,6 +349,11 @@ function stage_runs(stages)
     return runs
 end
 
+# How often the launches of a list are made again because the kernels of one
+# turned out not to fit a core (see `ready_launches`). Each time, the planner
+# knows of one more set of kernels that does not fit.
+const PLAN_ATTEMPTS = 16
+
 """
     ready_launches(stages) -> Union{Nothing, Vector{ReadyLaunch}}
 
@@ -355,42 +361,39 @@ The launches of the list `stages`, each a `(destination, expression)`, in the
 order they run in. Stages that follow each other and have the same planner
 are planned together (see [`IRON.plan_stages`](@ref)); stages of more than one
 planner are one launch on a design of all their kernels if that is possible.
-`nothing` if tile kernels do not run all of them (see `run_unplanned!`).
+`nothing` if a planner has no launches for its stages in this scope.
+
+Where the kernels of a launch turn out not to fit a core when its design is
+made (see `tile_plan`), the planner knows from then on, and the launches of
+the list are made again.
 """
 function ready_launches(stages)
-    planned = PlannedLaunch[]
     runs = stage_runs(stages)
-    before = 0
-    for (p, range) in runs
-        made = plan_stages(p, stages[range], before)
-        made === nothing && return nothing
-        append!(planned, made)
-        before += sum(((_, x),) -> length(stage_numbers(x)), stages[range]; init = 0)
+    local unfit::PlannedLaunch
+    for _ in 1:PLAN_ATTEMPTS
+        planned = PlannedLaunch[]
+        before = 0
+        for (p, range) in runs
+            made = plan_stages(p, stages[range], before)
+            made === nothing && return nothing
+            append!(planned, made)
+            before += sum(((_, x),) -> length(stage_numbers(x)), stages[range]; init = 0)
+        end
+        if length(runs) > 1
+            joint = joined(planned)
+            joint === nothing || return ReadyLaunch[joint]
+        end
+        launches = ReadyLaunch[]
+        for l in planned
+            made = ready(l)
+            made === nothing && (unfit = l; break)
+            push!(launches, made)
+        end
+        length(launches) == length(planned) && return launches
     end
-    if length(runs) > 1
-        joint = joined(planned)
-        joint === nothing || return ReadyLaunch[joint]
-    end
-    launches = ReadyLaunch[]
-    for l in planned
-        made = ready(l)
-        made === nothing && return nothing
-        push!(launches, made)
-    end
-    return launches
+    kernels = join(("`$(written_kernel(s.kernel.f))` on a grid of $(join(s.grid, " x "))" for s in unfit.stages), ", ")
+    return error(
+        "IRON: the launches of these stages were made $PLAN_ATTEMPTS times, and each time the kernels of one did not fit \
+        the cores when its design was built. The last one: $kernels"
+    )
 end
-
-"""
-    run_unplanned!(stages)
-
-Run `stages` that have no launches of tile kernels (see
-[`ready_launches`](@ref)) in the way their planners have for that, if they
-have one: `unplanned!(planner, stages)`.
-"""
-function run_unplanned!(stages)
-    for (p, range) in stage_runs(stages)
-        unplanned!(p, stages[range])
-    end
-    return nothing
-end
-unplanned!(p::StagePlanner, stages) = error("IRON: tile kernels do not run these stages, and nothing else does: $(typeof(p))")

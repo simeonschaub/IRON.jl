@@ -201,7 +201,7 @@ end
     # Batches of other sizes, and results of other types, are other launches
     # of the design of convolutions. Tile kernels run them in one.
     ops = [lenet(64)[1], lenet(128)[2]]
-    launches(statements) = [launch.statements for launch in last(IRON.schedule(statements))]
+    launches(statements) = [launch.statements for launch in IRON.launches_of(statements)]
     @test launches([lenet(64)[1], lenet(128)[2]]) == [1:2]
     @test launches(lenet(64)) == [1:2]
     product = Statement(
@@ -274,7 +274,6 @@ end
         end
     end
     try
-        empty!(IRON.SCHEDULES)
         @test launch_ranges(back) == [1:2]
         # A `reshape` of what an earlier convolution stores is another array,
         # whose stand-in would be filled before the launch. One to the size it
@@ -308,7 +307,6 @@ end
         end
         @test launch_ranges(computed) == [1:1, 2:2]
     finally
-        empty!(IRON.SCHEDULES)
     end
     W44 = host_array(BFloat16, 1, 1, 4, 4)
     @test_throws "or a `reshape` of one" copyto!(reshape(B, 12, 12, 4, 1), Broadcast.instantiate(Broadcast.broadcasted(BFloat16, lazy_call(conv, B, W44))))
@@ -325,10 +323,8 @@ end
         end
     end
     try
-        empty!(IRON.SCHEDULES)
         @test launch_ranges(pair) == [1:2]
     finally
-        empty!(IRON.SCHEDULES)
     end
     # A convolution whose image, result and weights do not fit a core is an
     # error with the bytes of each.

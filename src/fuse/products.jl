@@ -1,6 +1,6 @@
 # Matrix products, convolutions and poolings as operations of `@fuse` (see
 # `src/fuse/operation.jl`). Their stages are planned together by the planner
-# of products (`schedule`, `src/fuse/tiles.jl`), which chooses among the
+# of products (`launches_of`, `src/fuse/tiles.jl`), which chooses among the
 # templates and puts the function of a stage into their code. So they have a
 # planner here and no `IRON.kernel`.
 
@@ -8,7 +8,7 @@
     IRON.ProductPlanner()
 
 The planner of the stages of matrix products, convolutions and poolings: it
-makes [`Statement`](@ref)s of them, and the launches of those (`schedule`).
+makes [`Statement`](@ref)s of them, and the launches of those (`launches_of`).
 """
 struct ProductPlanner <: StagePlanner end
 
@@ -50,28 +50,29 @@ only_row_vectors(x::Unevaluated, columns::Int) = only_row_vectors(x.broadcast, c
 only_row_vectors(x::ColumnReduction, columns::Int) = only_row_vectors(x.x, columns)
 only_row_vectors(@nospecialize(x), columns::Int) = true
 
-# Store the stage `dest = x` as a statement: see `queued_statements`.
-enqueue_stage!(dest::NPUArray, p::MatMul) = fused_matmul!(dest, nothing, p, NPUArray[])
-enqueue_stage!(dest::NPUArray, c::Conv) = fused_conv!(dest, nothing, c, Any[])
-enqueue_stage!(dest::NPUArray, p::Pooled) = copyto!(dest, Broadcast.broadcasted(identity, p))
-enqueue_stage!(dest::NPUArray, x::Unevaluated) = copyto!(dest, x.broadcast)
-enqueue_stage!(dest::NPUArray, bc::Broadcast.Broadcasted) = copyto!(dest, bc)
-
-# The statements of `stages`: what storing each makes, collected in place of
-# being run.
-function queued_statements(stages)
-    storage = task_local_storage()
-    outer = get(storage, PENDING_KEY, nothing)
-    statements = storage[PENDING_KEY] = Statement[]
-    try
-        for (dest, x) in stages
-            enqueue_stage!(dest, x)
-        end
-    finally
-        outer === nothing ? delete!(storage, PENDING_KEY) : (storage[PENDING_KEY] = outer)
+# The stage `dest = x` of a product or a convolution as a statement.
+stage_statement(dest::NPUArray, p::MatMul) = matmul_statement(dest, nothing, p, NPUArray[])
+stage_statement(dest::NPUArray, c::Conv) = conv_statement(dest, nothing, c, Any[])
+stage_statement(dest::NPUArray, p::Pooled) = stage_statement(dest, Broadcast.broadcasted(identity, p))
+stage_statement(dest::NPUArray, x::Unevaluated) = stage_statement(dest, x.broadcast)
+function stage_statement(dest::NPUArray, bc::Broadcast.Broadcasted{MatMulStyle})
+    fused, product, arguments = fuse(bc)
+    # A product of `Int8` matrices is narrowed in its own way: see `matmul_statement`.
+    if argument_family(product) !== Int8 && result_eltype(fused, eltype(product)) !== eltype(dest)
+        fused, product, arguments = fuse(as_eltype(eltype(dest), bc))
     end
-    return statements
+    return matmul_statement(dest, fused, product, arguments)
 end
+function stage_statement(dest::NPUArray, bc::Broadcast.Broadcasted{ConvStyle})
+    fused, product, arguments = fuse_conv(bc)
+    if result_eltype(fused, Float32) !== eltype(dest)
+        fused, product, arguments = fuse_conv(as_eltype(eltype(dest), bc))
+    end
+    return conv_statement(dest, fused, product, arguments)
+end
+
+# The statements of `stages`, each a `(destination, expression)`.
+stage_statements(stages) = Statement[stage_statement(dest, x) for (dest, x) in stages]
 
 # The step on the host before a launch of convolutions: the weights and the
 # arguments of each are packed for its kernel.
@@ -89,23 +90,31 @@ function (p::PackedStep)(arrays::Vector{NPUArray}, numbers::Vector{Float32})
     return pack_weights!(p.packed, p.tiles, arrays[1:p.arrays], mine)
 end
 
+# Where the launches that the planner of products makes are added as well, if
+# it is set, until the plans are emptied (`empty_plans!`): for tests of what
+# was launched.
+const PLANNED = Ref{Union{Nothing, Vector{Launch}}}(nothing)
+
 function plan_stages(::ProductPlanner, stages, before::Int)
-    statements = queued_statements(stages)
-    arrays, numbers, launches = schedule(statements)
+    statements = stage_statements(stages)
+    arrays, numbers = run_slots(statements)
+    launches = @lock PLANS_LOCK launches_of(statements)
     expected = Float32[]
     for (_, x) in stages
         append!(expected, stage_numbers(x))
     end
     # Compared as they are sent, by their bits: an `Int32` is sent by its own.
     sent = Float32[sent_number(n) for n in numbers]
-    if length(sent) != length(expected) || reinterpret(UInt32, sent) != reinterpret(UInt32, expected)
-        @debug "IRON: the planner of products has other numbers for these stages than their list" numbers expected
-        return nothing
-    end
+    (length(sent) == length(expected) && reinterpret(UInt32, sent) == reinterpret(UInt32, expected)) || error(
+        "IRON: the planner of products has other numbers for these stages than their list, which is an error in IRON: \
+        $(latest_string(numbers)) and $(latest_string(expected))"
+    )
     planned = PlannedLaunch[]
     # In `IRON.shared`, a list whose launches are not all on the design runs as
     # outside of the scope (see `scope_launches`).
     any(launch -> launch.fallback, launches) && return nothing
+    made = PLANNED[]
+    made === nothing || @lock PLANS_LOCK append!(made, launches)
     for launch in launches
         tiles = launch.tiles
         given = NPUArray[a for a in arrays[launch.arrays]]
@@ -122,11 +131,9 @@ function plan_stages(::ProductPlanner, stages, before::Int)
                 )
             return ReadyLaunch(plan.launch, plan.lock, NPUArray[given; plan.packed], Int[], floats, checks, prepare)
         end
-        push!(planned, PlannedLaunch(tiles.stages, given, Int[], floats, checks, !isempty(tiles.packed), own))
+        # A product and its pass over columns that are two launches stay two.
+        apart = !isempty(tiles.packed) || isempty(launch.statements) || isempty(launch.stages)
+        push!(planned, PlannedLaunch(tiles.stages, given, Int[], floats, checks, apart, own))
     end
     return planned
 end
-
-# Stages without launches here run as statements, which are scheduled again
-# where a launch turns out to have no plan (see `run_statements!`).
-unplanned!(::ProductPlanner, stages) = run_statements!(queued_statements(stages))

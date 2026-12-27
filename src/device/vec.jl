@@ -173,6 +173,10 @@ constant zero, vector operations with `BFloat16` results round halves upwards
 as well, rather than to the nearest even value as in other cores. And a
 conversion of integer lanes to a narrower type, which elsewhere keeps the low
 bits, saturates in a core with any `vsrs`.
+
+On an NPU1 the cores are not given the setting for halves to the nearest even
+value: there, results next to a narrowing without a shift round halves upwards
+too.
 """
 @intrinsic vsrs(::Type{Vec{N, T}}, v::Vec{N, S}, shift::Int32)::Vec{N, T} where {N, T, S}
 

@@ -60,7 +60,8 @@ function stores_nothing(stages, arrays)
     return true
 end
 stage_size(x::Broadcast.Broadcasted) = Broadcast.broadcast_shape(map(stage_size, x.args)...)
-stage_size(x::Union{Type, Function}) = ()
+stage_size(x::Union{Type, Function, Val}) = ()
+stage_size(x::Tuple) = (length(x),)
 stage_size(x) = size(x)
 
 # What `@device_code_npu` prints for `count` stages that compute nothing.
@@ -214,7 +215,7 @@ end
 end
 # An operation, and any other struct: its fields.
 @inline function record_tree!(r::Recorder, x::T, compiled::Bool, ::Type{R}) where {T, R}
-    (isstructtype(T) && !ismutabletype(T)) || error("IRON: a $T cannot be part of the expression of a stage")
+    (isstructtype(T) && !ismutabletype(T)) || error("IRON: a $(latest_string(T)) cannot be part of the expression of a stage")
     return record_fields!(r, x, R, Val(fieldcount(T)))
 end
 @inline record_fields!(r::Recorder, x, ::Type{R}, ::Val{N}) where {R, N} =
@@ -287,7 +288,7 @@ function rebuilt(::Type{U}, c::ListReader, compiled::Bool, @nospecialize(R)) whe
 end
 function rebuilt(::Type{T}, c::ListReader, compiled::Bool, @nospecialize(R)) where {T}
     Base.issingletontype(T) && return T.instance
-    (isconcretetype(T) && isstructtype(T) && !ismutabletype(T)) || error("IRON: a $T cannot be part of the expression of a stage")
+    (isconcretetype(T) && isstructtype(T) && !ismutabletype(T)) || error("IRON: a $(latest_string(T)) cannot be part of the expression of a stage")
     fields = Any[rebuilt(fieldtype(T, i), c, true, R) for i in 1:fieldcount(T)]
     return ccall(:jl_new_structv, Any, (Any, Ptr{Any}, UInt32), T, fields, length(fields))::T
 end
@@ -334,9 +335,7 @@ struct Entry
     mode::Any
     kinds::Vector{Any}
     ints::Vector{Int}
-    # `nothing` if the stages have no launches here: they run as their planners
-    # run them otherwise (see `run_unplanned!`).
-    launches::Union{Nothing, Vector{EntryLaunch}}
+    launches::Vector{EntryLaunch}
     # Whether the launches are on designs of their own in the scope of a
     # shared design, which does not take the stages.
     fallback::Bool
@@ -455,7 +454,7 @@ function flush_recorded!(r::Recorder)
         # Launches that were made without `strict` are refused with it: the
         # error is that of making them.
         (entry.fallback && SHARED_STRICT[]) && scope_launches(recorded_stages(r))
-        entry.launches === nothing ? run_unplanned!(recorded_stages(r)) : run_entry!(entry, r)
+        run_entry!(entry, r)
     catch err
         # As a run of statements that fails: what it was to store has no
         # defined contents.
@@ -482,13 +481,13 @@ function run_entry!(entry::Entry, r::Recorder)
     only = LISTS_ONLY[]
     # A list of stages that store into arrays without elements has no
     # launches either (see `computes_nothing`).
-    if only !== nothing || isempty(entry.launches::Vector{EntryLaunch})
+    if only !== nothing || isempty(entry.launches)
         stages = recorded_stages(r)
         foreach(((dest, _),) -> dest.undefined = nothing, stages)
         only === nothing || @lock LISTS_LOCK push!(only, stages)
         return nothing
     end
-    for l in entry.launches::Vector{EntryLaunch}
+    for l in entry.launches
         entry.fallback && count_fallback!()
         @lock l.lock try
             given, floats = l.given, l.floats
@@ -540,10 +539,9 @@ function make_entry(r::Recorder, world::UInt, @nospecialize(mode))
     catch e
         rethrow(at_lines(e, r.lines))
     end
-    launches === nothing && (Threads.atomic_add!(FALLBACKS, 1))
     return Entry(
         world, forgotten, mode, copy(r.kinds), r.ints[1:r.n],
-        launches === nothing ? nothing : EntryLaunch[EntryLaunch(l, r) for l in launches], fallback,
+        EntryLaunch[EntryLaunch(l, r) for l in launches], fallback,
     )
 end
 
@@ -586,7 +584,7 @@ function record_dry_list!(dry::DryRun, stages)
     others = NPUArray[]
     for (p, range) in stage_runs(stages)
         if p isa ProductPlanner
-            append!(statements, queued_statements(stages[range]))
+            append!(statements, stage_statements(stages[range]))
         else
             append!(others, NPUArray[dest for (dest, _) in stages[range]])
         end
@@ -600,7 +598,7 @@ end
 function collect_list!(collected::Vector{Any}, stages)
     for (p, range) in stage_runs(stages)
         if p isa ProductPlanner
-            collect_run!(collected, queued_statements(stages[range]))
+            collect_run!(collected, stage_statements(stages[range]))
         else
             for (dest, _) in stages[range]
                 dest.undefined = "the stage that was to store into it was not run: `@device_code_npu` was asked for it instead"
@@ -619,9 +617,6 @@ function at_lines(e, lines::Vector{Symbol})
     where = length(named) == 1 ? "the stage at $(only(named))" : "the stages at $(join(named, ", "))"
     return typeof(e)(string(e.msg, "\nThis is an error of planning $where of a fused function"))
 end
-
-# How many lists had no launches of tile kernels and ran as their planners run them otherwise.
-const FALLBACKS = Threads.Atomic{Int}(0)
 
 # --- a call --------------------------------------------------------------------------------
 

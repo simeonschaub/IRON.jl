@@ -273,7 +273,6 @@ and convolutions as IR" in `test/fuse.jl` do.
 | `STRUCTURED` (`src/fuse/lower.jl`) | the signature of a call in a map body | its structured code | any new method definition; `empty_plans!` |
 | `STRUCTURED_KERNELS` (`src/compiler/compiler.jl`) | a worker's function and its argument types | its structured code | kept only while `generate_mlir` compiles one design |
 | `FUSED_WORLDS` (`src/fuse/epilogue.jl`) | `Epilogue.key` | the world age of the code it calls | checked again after any new method definition; [`empty_plans!`](@ref) |
-| `SCHEDULES` (`src/fuse/launch.jl`) | the columns and rows that tile kernels may use (`tile_switches`), [`shared_mode`](@ref) (in `IRON.shared`, the number of the design and the world ages of its functions) and, per statement, its `kind` and the positions of its arrays in the run, and which of the arrays share a buffer | the [`Launch`](@ref)es of a run | `empty_plans!` |
 | `PLANS` (`src/fuse/launch.jl`) | `plan_key`: the kernels of the launch's stages, what tells two launches of their design apart (`stages_key`), the packed weights, the columns of cores, and on a shared design its kernels | a [`TilePlan`](@ref) | `empty_plans!` |
 | on disk, `IRON/design` and `IRON/checkpointed-design` | content hashes of the three toolchain artifacts, the `aiecc` flags, the MLIR text | xclbin and instructions, with the checkpoint for the second | never; a changed design is a new entry |
 | on disk, `IRON/program-overflow` | as `IRON/design` | the core whose code does not fit its program memory, and by how many bytes | never |
@@ -332,7 +331,7 @@ overview does. For tile kernels, use the `@device_code_*` macros that
 | the recording of one expression | `IRON.record_expression(Broadcast.instantiate(bc))` |
 | the IR of a run before the passes | `IRON.record_run(statements)[1]` |
 | the IR after each pass | `IRON.fuse!(ir)`, then `IRON.partition!(shares, ir)`; `IRON.run_ir(statements)` does all of it with the launches of the run, and verifies |
-| the launches and their stages | `IRON.schedule(statements)[3]` |
+| the launches and their stages | `IRON.launches_of(statements)` |
 | the structured code of one Julia function | `IRON.structured_call(Tuple{typeof(f), Vec{16, Float32}})[1]` |
 | the MLIR | `IRON.generate_mlir(program)`; with `canonicalize = false`, as the kernel compiler emitted it |
 | the host's transfers | `IRON.generate_sequence(program)` |
@@ -351,7 +350,7 @@ Where an error comes from tells which step failed:
 | Error | Raised by | Means |
 |---|---|---|
 | `@fuse: ...`, when the macro is expanded | `check_expression` (`src/linalg/fusion.jl`) | a `return` or a nested assignment that the rewritten expression cannot keep |
-| `IRON: ... cannot be fused ...`, `IRON: cannot fuse ...` and messages about vectors, sizes and element types, at the statement | recording (`src/fuse/record.jl`, `fuse`, `fuse_conv`, `fused_matmul!`, `fused_conv!`) | the expression is not something the cores compute |
+| `IRON: ... cannot be fused ...`, `IRON: cannot fuse ...` and messages about vectors, sizes and element types, at the statement | recording (`src/fuse/record.jl`, `fuse`, `fuse_conv`, `matmul_statement`, `conv_statement`) | the expression is not something the cores compute |
 | `VerifierError`, at the flush | `RegionIR.verify` in `run_ir` | the IR of the run breaks a rule of the dialect: a bug in IRON |
 | `IRON: the NPU does not compute ...`, at the flush | `planned_run` (`src/fuse/launch.jl`), with the reason from `launch_refusal` | tile kernels have no kernel for a stage, or none that fits a core; the message says which |
 | [`KernelError`](@ref), at the flush | the kernel compiler in `generate_mlir` | a fused function, or a template, is not code a core can run; the message has the source line |

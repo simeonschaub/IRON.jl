@@ -173,8 +173,8 @@ planner(::Nothing) = KernelPlanner()
     IRON.plan_stages(planner, stages) -> Union{Nothing, Vector{PlannedLaunch}}
 
 The launches of `stages`, each a `(destination, expression)`, as `planner`
-makes them: see [`IRON.PlannedLaunch`](@ref). `nothing` if tile kernels do not
-run them.
+makes them: see [`IRON.PlannedLaunch`](@ref). `nothing` if the stages are not
+launches of the shared design of the scope (see [`IRON.shared`](@ref)).
 """
 function plan_stages end
 

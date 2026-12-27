@@ -239,11 +239,11 @@ function shared_mode()
     return (design.id, kernels_now!(design.tiles)::Vector{UInt})
 end
 
-# Compute `fused` of the product `p` and `arguments` into `c`: now, or as a
-# statement that the task collects (see `enqueue!`). Without a function, a
-# `c` of another element type than the product's is a conversion, which is a fused
-# function too. The statement computes elements of the type that `c` holds.
-function fused_matmul!(c::NPUArray, fused, p::MatMul{S, T}, arguments) where {S, T}
+# The statement that computes `fused` of the product `p` and `arguments` into
+# `c`. Without a function, a `c` of another element type than the product's is
+# a conversion, which is a fused function too. The statement computes elements
+# of the type that `c` holds.
+function matmul_statement(c::NPUArray, fused, p::MatMul{S, T}, arguments) where {S, T}
     size(c) == size(p) || throw(
         DimensionMismatch("the product has dimensions $(size(p)) but its destination has $(size(c))")
     )
@@ -271,8 +271,7 @@ function fused_matmul!(c::NPUArray, fused, p::MatMul{S, T}, arguments) where {S,
         "IRON: this expression computes $(result_eltype(fused, S)) elements, which \
         are not stored into an array of $(eltype(c))"
     )
-    enqueue!(Statement(fused, c, p, collect(Any, arguments)))
-    return c
+    return Statement(fused, c, p, collect(Any, arguments))
 end
 
 # The measured bound on the relative error of a probability computed in the

@@ -171,7 +171,7 @@ Base.show(io::IO, p::MatMul{S}) where {S} = print(io, "MatMul{", S, "}(", size(p
 Compute the product on the NPU.
 """
 # Before the result is made: see `stage_outside`.
-Base.copy(p::MatMul{S}) where {S} = (stage_outside(); fused_matmul!(_npu_empty(S, size(p)), nothing, p, NPUArray[]))
+Base.copy(p::MatMul{S}) where {S} = (stage_outside(); store_stage!(_npu_empty(S, size(p)), p))
 NPUArray(p::MatMul) = copy(p)
 Base.Array(p::MatMul) = Array(copy(p))
 Base.collect(p::MatMul) = Array(p)
@@ -205,7 +205,7 @@ finished; reading `C` on the host waits for it. To time a product, use
 [`IRON.@sync`](@ref), which waits for the launches of the calling task.
 """
 function LinearAlgebra.mul!(c::NPUMatrix, a::MatrixOperand, b::MatrixOperand)
-    return fused_matmul!(c, nothing, MatMul(a, b), NPUArray[])
+    return store_stage!(c, MatMul(a, b))
 end
 
 # --- @fuse ------------------------------------------------------------------------
@@ -785,14 +785,7 @@ as_eltype(::Type{T}, x) where {T} = Broadcast.instantiate(Broadcast.broadcasted(
 as_eltype(::Type{T}, bc::Broadcast.Broadcasted{<:Any, <:Any, typeof(identity), <:Tuple{Any}}) where {T} =
     as_eltype(T, only(bc.args))
 
-function Base.copyto!(dest::NPUArray, bc::Broadcast.Broadcasted{MatMulStyle})
-    fused, product, arguments = fuse(bc)
-    # A product of `Int8` matrices is narrowed in its own way: see `fused_matmul!`.
-    if argument_family(product) !== Int8 && result_eltype(fused, eltype(product)) !== eltype(dest)
-        fused, product, arguments = fuse(as_eltype(eltype(dest), bc))
-    end
-    return fused_matmul!(dest, fused, product, arguments)
-end
+Base.copyto!(dest::NPUArray, bc::Broadcast.Broadcasted{MatMulStyle}) = store_stage!(dest, bc)
 
 function Base.copyto!(dest::AbstractArray, bc::Broadcast.Broadcasted{MatMulStyle})
     axes(dest) == axes(bc) || throw(
