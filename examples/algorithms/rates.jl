@@ -59,23 +59,20 @@ end
 end
 
 # The transform of the first signal of a grid point, and then of its result, `repeats` times.
-function fft_rate!(y, x, between, roots_long, roots_short, order, repeats::Int, tiles)
+# `what` is `:forward`, or `:both` with the transform that undoes it after each.
+function fft_rate!(y, x, roots, repeats::Int, what, tiles)
     N, per = tiles
-    L = N ÷ 16
+    C = N ÷ 16
+    stages = trailing_zeros(N)
     j = nt.bid(1)
-    tr, ti = reshape(nt.load(between, (1, 1), (1, N)), 16, L), reshape(nt.load(between, (1, 2), (1, N)), 16, L)
-    long, short = L ÷ 2 * trailing_zeros(L), 8 * 4
-    lr, li = nt.load(roots_long, (1, 1), (1, long)), nt.load(roots_long, (1, 2), (1, long))
-    sr, si = nt.load(roots_short, (1, 1), (1, short)), nt.load(roots_short, (1, 2), (1, short))
-    columns, rows = nt.load(order, (1, 1), (1, L)), nt.load(order, (1, 2), (1, L))
+    wr, wi = nt.load(roots, (1, 1), (8C, stages)), nt.load(roots, (1, 2), (8C, stages))
     column = per * (j - 1) + 1
-    xr, xi = reshape(nt.load(x, (1, column), (N, 1)), 16, L), reshape(nt.load(x, (2, column), (N, 1)), 16, L)
+    xr, xi = reshape(nt.load(x, (1, column), (N, 1)), 16, C), reshape(nt.load(x, (2, column), (N, 1)), 16, C)
     for _ in 1:repeats
-        ar, ai = stages_from_natural(xr, xi, lr, li, Val(L))
-        br, bi = ar .* tr .- ai .* ti, ar .* ti .+ ai .* tr
-        cr, ci = transposed(br, bi, rows, columns)
-        dr, di = stages_to_natural(cr, ci, sr, si, Val(16))
-        xr, xi = reshape(dr, 16, L), reshape(di, 16, L)
+        xr, xi = forward(xr, xi, wr, wi, Val(C))
+        if what === :both
+            xr, xi = inverse(xr, xi, wr, wi, Val(C))
+        end
     end
     nt.store(y, (1, column), reshape(xr, N, 1))
     nt.store(y, (2, column), reshape(xi, N, 1))
@@ -133,11 +130,12 @@ function rates(which = ("lorenz", "nearest", "blur", "fft"))
             end
         end
     end
-    "fft" in which && let N = 512
+    "fft" in which && for (N, what) in ((512, :forward), (256, :forward), (256, :both))
         x, y = NPUArray(randn(rng, Float32, 2N, 32)), NPUArray{Float32}(undef, 2N, 32)
-        arrays = map(NPUArray, fft_arrays(N))
-        launch(n) = @npu grid = (32,) fft_rate!(y, x, arrays..., n, nt.Constant((N, 1)))
-        rate("fft, a signal of 512 points", launch, 1, 41; unit = "point", per = N)
+        roots = NPUArray(first(fft_network(N)))
+        launch(n) = @npu grid = (32,) fft_rate!(y, x, roots, n, nt.Constant(what), nt.Constant((N, 1)))
+        REPORT && IRON.@device_code_tiles program = true grid = (32,) fft_rate!(y, x, roots, 3, nt.Constant(what), nt.Constant((N, 1)))
+        rate("fft $what, a signal of $N points", launch, 1, 41; unit = "point", per = N)
     end
     return nothing
 end
