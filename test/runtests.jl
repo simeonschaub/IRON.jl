@@ -1603,6 +1603,26 @@ end
             end
             @test IRON.close_locks_message(dir, peano) === nothing
         end
+        # A design for an NPU1 builds: its cores are AIE2, whose code the
+        # check of the lock instructions does not read.
+        mktempdir() do dir
+            T = Tile{Int32, Tuple{1024}}
+            fa, fo = ObjectFifo{T}("a"), ObjectFifo{T}("o")
+            rt = Runtime()
+            start!(rt, Worker(copies_and_fills!, [consumer(fa), producer(fo)]))
+            fill!(rt, producer(fa), 1)
+            drain!(rt, consumer(fo), 2)
+            program = Program(IRON.npu1, rt, [T, T])
+            @test !occursin("set.ctrl.reg", IRON.generate_mlir(program))
+            redirect_stdio(; stdout = devnull, stderr = devnull) do
+                IRON.compile(program; workdir = dir, cache = false)
+            end
+            cores = filter(f -> startswith(f, "peano-opted_") && endswith(f, ".ll"), readdir(dir))
+            @test !isempty(cores) && all(f -> IRON.code_architecture(joinpath(dir, f)) == "aie2", cores)
+            @test !any(endswith(".s"), readdir(dir))
+            @test filesize(joinpath(dir, "design.xclbin")) > 0
+            @test IRON.close_locks_message(dir, IRON.AIE_LLVM_Toolchain_jll.artifact_dir) === nothing
+        end
         # That a design has lock instructions that are too close in all of its builds is
         # kept, and it is not built again. `aiecc` would fail with this flag.
         mktempdir() do dir
@@ -1634,6 +1654,9 @@ end
                 @test occursin("peano-opted_core$i.s", message)
                 write(joinpath(dir, "peano-opted_core$i.ll"), code(40 + i, 5))
             end
+            # Code for another architecture is left alone.
+            write(joinpath(dir, "peano-opted_core1.ll"), replace(code(41, 1), "\"aie2p\"" => "\"aie2\""))
+            @test IRON.close_locks_message(dir, peano) === nothing
         end
         scalar = lower(unsigned_scalars!, Tuple{Tile{UInt32, Tuple{4}}, Tile{Float32, Tuple{4}}})
         @test occursin("arith.cmpi ult", scalar)

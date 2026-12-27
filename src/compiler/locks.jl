@@ -29,6 +29,33 @@ const LLC_FLAGS = [
     "--aie2pprelegalizercombiner-disable-rule=combine_concat_unmerge_phis",
 ]
 
+# The architecture whose assembly the checks of a built design read, and that
+# `LLC_FLAGS` are for: that of the cores of an NPU2. The cores of an NPU1 are
+# AIE2 (`aie2`). Whether Peano has the faults there, and whether its assembly
+# names branches and locks and delays branches as that of AIE2P does, is not
+# established, so the code of such cores is not checked.
+const CHECKED_ARCHITECTURE = "aie2p"
+
+# The architecture that the code of a core in `file` is for: its target triple.
+function code_architecture(file)
+    triple = match(r"^target triple = \"([^\"]*)\""m, read(file, String))
+    return triple === nothing ? nothing : String(triple[1])
+end
+
+"""
+    checked_code(workdir) -> Vector{String}
+
+The files of optimized code of the cores that `aiecc` built in `workdir` whose
+assembly is checked: those for `CHECKED_ARCHITECTURE`, which
+[`core_assembly`](@ref) makes the assembly of. Every check of the assembly of a
+design reads these, so that what is checked is decided in one place.
+"""
+function checked_code(workdir)
+    files = filter(f -> startswith(f, OPTIMIZED_CODE) && endswith(f, ".ll"), readdir(workdir))
+    isempty(files) && error("IRON: aiecc left no optimized code of the cores in $workdir")
+    return filter!(f -> code_architecture(joinpath(workdir, f)) == CHECKED_ARCHITECTURE, files)
+end
+
 # The names of the files `aiecc` keeps in its directory: the code of a core, the
 # code shared by the cores that differ in names alone, and the latter optimized.
 const CORE_CODE = "peano-compat_"
@@ -107,11 +134,11 @@ What is wrong with the lock instructions of the cores that `aiecc` built in
 `workdir` with the Peano in `peano` (see [`close_locks`](@ref)): the core and the
 place in its assembly, which is written into `workdir`. `nothing` if every pair
 keeps its distance. `aiecc` leaves no assembly, so `llc` is run once more on the
-optimized code of each different core; `flags` are those `aiecc` had.
+optimized code of each different core that is checked (see
+[`checked_code`](@ref)); `flags` are those `aiecc` had.
 """
 function close_locks_message(workdir, peano; flags = String[])
-    files = filter(f -> startswith(f, OPTIMIZED_CODE) && endswith(f, ".ll"), readdir(workdir))
-    isempty(files) && error("IRON: aiecc left no optimized code of the cores in $workdir")
+    files = checked_code(workdir)
     found = asyncmap(file -> close_locks(core_assembly(joinpath(workdir, file), peano; flags)), files; ntasks = 4)
     at = findfirst(!isempty, found)
     at === nothing && return nothing
@@ -125,9 +152,16 @@ function close_locks_message(workdir, peano; flags = String[])
         $(isempty(names) ? basename(shared) : join(names, ", ")), line $(close.line) of $(assembly_file(joinpath(workdir, files[at])))"
 end
 
-# The assembly of the optimized code of a core in the file `code`, which `llc`
-# writes next to it.
+# Where `llc` writes the assembly of the optimized code of a core in the file `code`.
 assembly_file(code) = string(first(splitext(code)), ".s")
+
+"""
+    core_assembly(code, peano; flags) -> String
+
+The assembly of the optimized code of a core in the file `code`, one of
+[`checked_code`](@ref), which `llc` of the Peano in `peano` writes next to it
+as `aiecc` with `flags` runs it (see `llc_flags`).
+"""
 function core_assembly(code, peano; flags)
     file = assembly_file(code)
     run_tool(llc_command(peano, code, file; kind = "asm", flags), string(file, ".log"))
