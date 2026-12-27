@@ -75,23 +75,39 @@ function prepared_queries!(out::Matrix{BFloat16}, Q::Matrix{Float32})
 end
 prepared_queries(Q::Matrix{Float32}) = prepared_queries!(Matrix{BFloat16}(undef, size(Q, 1), size(Q, 2) + 3), Q)
 
-# The host's version: the same sums, with the product by BLAS, for the queries
-# of `block` rows at a time.
-function nearest_host!(distance, index, q, p; block = 256)
-    p2 = sum(abs2, p; dims = 1)
-    ranges = [r:min(r + block - 1, size(q, 1)) for r in 1:block:size(q, 1)]
-    Threads.@threads for rows in ranges
-        dist = q[rows, :] * p
-        dist .= p2 .- 2 .* dist
-        @inbounds for (n, r) in enumerate(rows)
-            best, at = Inf32, 0
-            @simd for c in axes(dist, 2)
-                better = dist[n, c] < best
-                best = ifelse(better, dist[n, c], best)
-                at = ifelse(better, c, at)
-            end
+# The host's version: the same sums, with the product by BLAS, for `BLOCK`
+# queries at a time, a thread to a share of the blocks. `qt` and `pt` are the
+# queries and the points transposed, so that the sums of a query are a column,
+# and `sums` a matrix for every block; a caller keeps all of them between calls.
+const BLOCK = 256
+
+host_sums(queries, points) = [Matrix{Float32}(undef, points, BLOCK) for _ in 1:cld(queries, BLOCK)]
+
+# The smallest of `p2[c] - 2 sums[c, n]` and the first `c` it is at. The
+# smallest is found first, which the compiler makes vector code of, as it does
+# not of a loop that keeps the place too.
+function smallest(sums, n, p2)
+    best = Inf32
+    @inbounds @simd for c in axes(sums, 1)
+        best = min(best, p2[c] - 2 * sums[c, n])
+    end
+    @inbounds for c in axes(sums, 1)
+        p2[c] - 2 * sums[c, n] == best && return best, c
+    end
+    return best, 0
+end
+
+function nearest_host!(distance, index, qt, p, pt, sums)
+    p2 = vec(sum(abs2, p; dims = 1))
+    queries = size(qt, 2)
+    Threads.@threads for b in 1:cld(queries, BLOCK)
+        block = ((b - 1) * BLOCK + 1):min(b * BLOCK, queries)
+        products = view(sums[b], :, 1:length(block))
+        mul!(products, pt, view(qt, :, block))
+        for (n, r) in enumerate(block)
+            best, at = smallest(products, n, p2)
             index[r] = at
-            distance[r] = best + sum(abs2, view(q, r, :))
+            distance[r] = best + sum(abs2, view(qt, :, r))
         end
     end
     return nothing
@@ -114,7 +130,8 @@ function main(; queries = 4096, points = 4096, d = 64, tiles = (64, 16, d + 3))
     REPORT && IRON.@device_code_tiles program = true grid = grid nearest!(distance, index, q, p, nt.Constant(tiles))
     launch(q, p)
     CHECK || return nothing
-    nearest_host!(D, I, Q, P)
+    sums = host_sums(queries, points)
+    nearest_host!(D, I, permutedims(Q), P, permutedims(P), sums)
     check(vec(Array(index)) == I && vec(Array(distance)) == D, "nearest: the NPU's neighbors of points of integers are not the host's")
 
     # Any numbers: the sums are rounded, so the NPU may choose a point that is
@@ -122,7 +139,8 @@ function main(; queries = 4096, points = 4096, d = 64, tiles = (64, 16, d + 3))
     Q, P = Float32.(BFloat16.(randn(rng, Float32, queries, d))), Float32.(BFloat16.(randn(rng, Float32, d, points)))
     copyto!(q, prepared_queries(Q)); copyto!(p, prepared_points(P))
     launch(q, p)
-    nearest_host!(D, I, Q, P)
+    Qt, Pt = permutedims(Q), permutedims(P)
+    nearest_host!(D, I, Qt, P, Pt, sums)
     found, exact = vec(Array(index)), distances_to(Q, P, I)
     check(all(in(1:points), found), "nearest: an index is not that of a point")
     chosen = distances_to(Q, P, found)
@@ -141,7 +159,7 @@ function main(; queries = 4096, points = 4096, d = 64, tiles = (64, 16, d + 3))
     end
     BLAS.set_num_threads(1)     # the threads are those of the blocks of queries
     summarize(
-        "nearest $(queries) of $(points) in $d", timed(() -> launch(q, p)), timed(total), timed_host(() -> nearest_host!(D, I, Q, P); calls = 5);
+        "nearest $(queries) of $(points) in $d", timed(() -> launch(q, p)), timed(total), timed_host(() -> nearest_host!(D, I, Qt, P, Pt, sums); calls = 5);
         # A product and a sum for each coordinate of each pair, and a comparison for each pair.
         operations = queries * points * (2 * d + 1), bytes = sizeof(Qb) + sizeof(BFloat16) * length(p) + 8 * queries,
     )

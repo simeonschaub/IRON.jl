@@ -87,9 +87,18 @@ end
 # pixels, and zeros up to `size`, in `padded`.
 function with_border!(padded, image, r)
     H, W = size(image)
-    fill!(padded, zero(eltype(padded)))
-    @inbounds for c in 1:(W + 2r), i in 1:(H + 2r)
-        padded[i, c] = image[clamp(i - r, 1, H), clamp(c - r, 1, W)]
+    rows = size(padded, 1)
+    Threads.@threads for c in 1:size(padded, 2)
+        column = view(padded, :, c)
+        if c > W + 2r
+            fill!(column, zero(eltype(padded)))
+        else
+            source = view(image, :, clamp(c - r, 1, W))
+            fill!(view(column, 1:r), source[1])
+            copyto!(column, r + 1, source, 1, H)
+            fill!(view(column, (H + r + 1):(H + 2r)), source[H])
+            fill!(view(column, (H + 2r + 1):rows), zero(eltype(padded)))
+        end
     end
     return padded
 end
@@ -104,31 +113,59 @@ function band_matrix(::Type{T}, weights, tm, km) where {T}
 end
 
 # The host's version: both passes for the rows of a strip of columns at a time,
-# a thread to a share of the strips. `S` is the type of the sums and `scale`
-# what makes a pixel of a sum.
-function blur_host!(out, image, weights, ::Type{S}, scale; strip = 64) where {S}
+# a thread to a share of the strips, over the image with its border, so that
+# the loops are nothing but sums of products that the compiler makes vector
+# code of. `S` is the type of the sums and `scale` what makes a pixel of a sum.
+# `buffers` are the image with its border and the sums of every strip, which a
+# caller keeps between calls.
+@inline function sum_down(x, i, c, weights::NTuple{K, Any}, ::Type{S}) where {K, S}
+    sum = zero(S)
+    for k in 1:K
+        sum += S(weights[k]) * S(@inbounds x[i + k - 1, c])
+    end
+    return sum
+end
+
+@inline function sum_along(x, i, n, weights::NTuple{K, Any}, ::Type{S}) where {K, S}
+    sum = zero(S)
+    for k in 1:K
+        sum += S(weights[k]) * @inbounds x[i, n + k - 1]
+    end
+    return sum
+end
+
+function blur_strip!(out, padded, down, columns, weights::NTuple{K, Any}, ::Type{S}, scale::F) where {K, S, F}
+    H = size(out, 1)
+    @inbounds for n in 1:(length(columns) + K - 1)
+        c = first(columns) + n - 1
+        @simd ivdep for i in 1:H
+            down[i, n] = sum_down(padded, i, c, weights, S)
+        end
+    end
+    @inbounds for (n, c) in enumerate(columns)
+        @simd ivdep for i in 1:H
+            out[i, c] = scale(sum_along(down, i, n, weights, S))
+        end
+    end
+    return nothing
+end
+
+const STRIP = 32
+
+function blur_buffers(image, weights, ::Type{S}) where {S}
     H, W = size(image)
     r = length(weights) ÷ 2
-    strips = [c:min(c + strip - 1, W) for c in 1:strip:W]
-    Threads.@threads for columns in strips
-        down = zeros(S, H, length(columns) + 2r)
-        @inbounds for (n, c) in enumerate((first(columns) - r):(last(columns) + r))
-            source = clamp(c, 1, W)
-            for (k, w) in enumerate(weights)
-                @simd for i in 1:H
-                    down[i, n] += S(w) * S(image[clamp(i + k - 1 - r, 1, H), source])
-                end
-            end
-        end
-        @inbounds for (n, c) in enumerate(columns)
-            @simd for i in 1:H
-                sum = zero(S)
-                for (k, w) in enumerate(weights)
-                    sum += S(w) * down[i, n + k - 1]
-                end
-                out[i, c] = scale(sum)
-            end
-        end
+    return (zeros(eltype(image), H + 2r, W + 2r), [Matrix{S}(undef, H, STRIP + 2r) for _ in 1:cld(W, STRIP)])
+end
+
+function blur_host!(out, image, weights, ::Type{S}, scale, buffers = blur_buffers(image, weights, S)) where {S}
+    W = size(image, 2)
+    padded, sums = buffers
+    with_border!(padded, image, length(weights) ÷ 2)
+    # Converted here: a conversion that can fail keeps a loop from becoming vector code.
+    converted = map(S, weights)
+    Threads.@threads for s in 1:cld(W, STRIP)
+        blur_strip!(out, padded, sums[s], ((s - 1) * STRIP + 1):min(s * STRIP, W), converted, S, scale)
     end
     return out
 end
@@ -152,7 +189,10 @@ function main(; H = 1024, W = 1024, r = 2)
         IRON.on_host(p -> with_border!(p, image, r), x; read = false)
         launch()
         if CHECK
-            expected = blur_host!(zeros(Float32, H, W), image, floats, Float32, identity)
+            # The host has the pixels as `Float32`, the type it computes fastest in.
+            pixels = Float32.(image)
+            expected = blur_host!(zeros(Float32, H, W), pixels, floats, Float32, identity)
+            buffers = blur_buffers(pixels, floats, Float32)
             difference = maximum(abs.(Array(y) .- expected))
             println("blur, BFloat16 by a band matrix: largest difference from the host ", difference)
             check(difference <= 1.0f-4, "blur: the NPU's image of BFloat16 is not the host's")
@@ -163,7 +203,7 @@ function main(; H = 1024, W = 1024, r = 2)
                 copyto!(result, y)
             end
             summarize(
-                "blur BFloat16 $(H)x$(W), band", timed(launch), timed(whole), timed_host(() -> blur_host!(result, image, floats, Float32, identity));
+                "blur BFloat16 $(H)x$(W), band", timed(launch), timed(whole), timed_host(() -> blur_host!(result, pixels, floats, Float32, identity, buffers));
                 operations = 2 * 2 * (2r + 1) * H * W, bytes = sizeof(BFloat16) * (H + 2r) * (W + 2r) + sizeof(Float32) * H * W,
             )
         end
@@ -172,7 +212,6 @@ function main(; H = 1024, W = 1024, r = 2)
     # `Int8` pixels and whole weights: the sums are divided by `4^2r` and
     # rounded, halves upwards.
     let (tm, tn, km, kn) = (64, 24, 72, 32), image = rand(rng, Int8, H, W)
-        shift = 4r
         r == 2 || error("the blur of Int8 here is for r = 2")
         scale = shifted8
         x, y = NPUArray{Int8}(undef, H + 2r, W + 2r), NPUArray{Int8}(undef, H, W)
@@ -185,8 +224,11 @@ function main(; H = 1024, W = 1024, r = 2)
         IRON.on_host(p -> with_border!(p, image, r), x; read = false)
         launch()
         if CHECK
-            rounded = s -> ((s + (1 << (shift - 1))) >> shift) % Int8
+            # The sums of pixels of `Int8` and these weights are within `Int16`.
+            rounded = s -> ((s + oftype(s, 128)) >> 8) % Int8
             expected = blur_host!(zeros(Int8, H, W), image, weights, Int32, rounded)
+            buffers = blur_buffers(image, weights, Int16)
+            check(blur_host!(zeros(Int8, H, W), image, weights, Int16, rounded, buffers) == expected, "blur: the host's sums of Int16 are not those of Int32")
             wrong = count(Array(y) .!= expected)
             println("blur, Int8 by a band matrix: ", wrong, " pixels differ from the host's")
             check(wrong == 0, "blur: the NPU's image of Int8 is not the host's")
@@ -197,7 +239,7 @@ function main(; H = 1024, W = 1024, r = 2)
                 copyto!(result, y)
             end
             summarize(
-                "blur Int8 $(H)x$(W), band", timed(launch), timed(whole), timed_host(() -> blur_host!(result, image, weights, Int32, rounded));
+                "blur Int8 $(H)x$(W), band", timed(launch), timed(whole), timed_host(() -> blur_host!(result, image, weights, Int16, rounded, buffers));
                 operations = 2 * 2 * (2r + 1) * H * W, bytes = (H + 2r) * (W + 2r) + H * W,
             )
         end
@@ -217,6 +259,7 @@ function main(; H = 1024, W = 1024, r = 2)
         launch()
         if CHECK
             expected = blur_host!(zeros(Float32, H, W), image, floats, Float32, identity)
+            buffers = blur_buffers(image, floats, Float32)
             difference = maximum(abs.(Array(y) .- expected))
             println("blur, Float32 by parts of a tile: largest difference from the host ", difference)
             check(difference <= 1.0f-5, "blur: the NPU's image of Float32 is not the host's")
@@ -227,7 +270,7 @@ function main(; H = 1024, W = 1024, r = 2)
                 copyto!(result, y)
             end
             summarize(
-                "blur Float32 $(H)x$(W), parts", timed(launch), timed(whole), timed_host(() -> blur_host!(result, image, floats, Float32, identity));
+                "blur Float32 $(H)x$(W), parts", timed(launch), timed(whole), timed_host(() -> blur_host!(result, image, floats, Float32, identity, buffers));
                 operations = 2 * 2 * (2r + 1) * H * W, bytes = sizeof(Float32) * ((H + km - tm) * (W + 2r) + H * W),
             )
         end
