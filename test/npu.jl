@@ -724,6 +724,16 @@ if npu_present()
             end
         end
 
+        @testset "lanes without a sign that are widened" begin
+            plain(::Type{S}) where {S} = (x, y) -> x % S
+            narrowed(::Type{S}, ::Type{W}) where {S, W} = (x, y) -> (x % S) % W
+            for (N, S, W) in ((8, UInt8, UInt32), (16, UInt8, UInt16), (16, UInt8, UInt32), (16, UInt16, UInt32), (32, UInt8, UInt16), (32, UInt16, UInt32), (64, UInt8, UInt16))
+                a, b = rand(Xoshiro(5), S, 128), rand(Xoshiro(5), W, 128)
+                @test only(on_core((plain(W),), N, a, a, W)) == a .% W
+                @test only(on_core((narrowed(S, W),), N, b, b, W)) == (b .% S) .% W
+            end
+        end
+
         @testset "narrowed lanes that are widened again" begin
             # `aie-opt` of mlir-aie 1.5.0 gives the lanes from before the
             # narrowing for these, unless IRON hides the narrowing from it.

@@ -262,6 +262,7 @@ end
         @test occursin("aievec.srs", lanewise(x -> clamp(x, Int8), Int32, 64, Int8))
         @test occursin("aievec.srs", lanewise(x -> clamp(x, Int16), Int32, 16, Int16))
         @test_throws "`vsrs` does not compile from Vec{32, Int16} to Vec{32, Int8}" lanewise(x -> clamp(x, Int8), Int16, 32, Int8)
+        @test_throws "`max` and `min` do not compile for Vec{64, Int32}" lanewise(x -> clamp(x, Int32(-100), Int32(100)), Int32, 64)
         @test_throws "`vsrs` does not compile from Vec{8, Int32} to Vec{8, Int16}" lanewise(x -> clamp(x, Int16), Int32, 8, Int16)
         @test occursin(r"arith\.trunci .*to vector<16xi16>", lanewise(x -> x % Int16, Int32, 16, Int16))
         # Narrowed lanes that are widened again are not what they were before.

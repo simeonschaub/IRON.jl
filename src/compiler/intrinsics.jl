@@ -213,23 +213,16 @@ function emit_conversion!(kc::KernelContext, block::IR.Block, @nospecialize(T), 
     from, to = eltype(V), eltype(T)
     reject_microfloat(from, to)
     from === to && return source
-    if to <: Integer && from <: Integer && lanes(T) == 8 && min(bitwidth(to), bitwidth(from)) == 8 < max(bitwidth(to), bitwidth(from))
-        # The core compiler converts no fewer than 16 lanes of 8 bits: the lanes twice, and half of what that gives.
-        twice = emit_lanes!(kc, block, Vec{16, from}, IR.Value[source, source], 0:15)
-        if bitwidth(to) == 8
-            narrowed = emit_conversion!(kc, block, Vec{16, to}, Vec{16, from}, twice)
-            return emit_lanes!(kc, block, T, IR.Value[narrowed, narrowed], 0:7)
-        end
-        # Lanes without a sign are widened as signed ones and lose the bits of the sign after: the
-        # core compiler would take the half of them before it widens.
-        widened = emit_conversion!(kc, block, Vec{16, Int32}, Vec{16, Int8}, twice)
-        wide = emit_half!(kc, block, Vec{8, Int32}, widened, 0)
-        if from <: Unsigned
-            type = mlir_type(kc.ctx, Vec{8, Int32})
-            mask = push_result!(block, vector.broadcast(lookup!(kc, block, Int32(typemax(from))); vector = type, location = loc(kc.ctx)))
-            wide = push_result!(block, arith.andi(wide, mask; result = type, location = loc(kc.ctx)))
-        end
-        return bitwidth(to) == 32 ? wide : emit_conversion!(kc, block, T, Vec{8, to <: Signed ? Int32 : UInt32}, wide)
+    if to <: Unsigned && from <: Unsigned && bitwidth(to) > bitwidth(from)
+        # Widened as signed lanes, which then lose the bits of the sign: the core compiler has no
+        # code for some of the lanes that `arith.extui` gives.
+        wide = emit_conversion!(kc, block, Vec{lanes(T), signed(to)}, Vec{lanes(T), signed(from)}, source)
+        type = mlir_type(kc.ctx, T)
+        mask = push_result!(block, vector.broadcast(lookup!(kc, block, signed(to)(typemax(from))); vector = type, location = loc(kc.ctx)))
+        return push_result!(block, arith.andi(wide, mask; result = type, location = loc(kc.ctx)))
+    end
+    if to <: Integer && from <: Integer && lanes(T) == 8 && 8 in (bitwidth(to), bitwidth(from))
+        return convert_eight_lanes!(kc, block, T, V, source)
     end
     if to <: Signed && from <: Signed && bitwidth(to) > bitwidth(from) && is_narrowed(source)
         return widen_narrowed!(kc, block, source, V, T)
@@ -237,7 +230,7 @@ function emit_conversion!(kc::KernelContext, block::IR.Block, @nospecialize(T), 
     builder = if to <: Signed && from <: Signed
         bitwidth(to) > bitwidth(from) ? arith.extsi : arith.trunci
     elseif to <: Unsigned && from <: Unsigned
-        bitwidth(to) > bitwidth(from) ? arith.extui : arith.trunci
+        arith.trunci
     elseif to <: AbstractFloat && from <: AbstractFloat
         bitwidth(to) > bitwidth(from) ? arith.extf : arith.truncf
     elseif to <: AbstractFloat && from <: Integer
@@ -255,13 +248,26 @@ function emit_conversion!(kc::KernelContext, block::IR.Block, @nospecialize(T), 
     )
 end
 
+# 8 lanes of integers of `V` as those of `T`, one of which has 8 bits: the core compiler converts no
+# fewer than 16 of those, so the lanes twice are converted, and this is half of what that gives.
+function convert_eight_lanes!(kc::KernelContext, block::IR.Block, @nospecialize(T), @nospecialize(V), source::IR.Value)
+    from, to = eltype(V), eltype(T)
+    twice = emit_lanes!(kc, block, Vec{16, from}, IR.Value[source, source], 0:15)
+    if bitwidth(to) == 8
+        narrowed = emit_conversion!(kc, block, Vec{16, to}, Vec{16, from}, twice)
+        return emit_lanes!(kc, block, T, IR.Value[narrowed, narrowed], 0:7)
+    end
+    wide = emit_half!(kc, block, Vec{8, Int32}, emit_conversion!(kc, block, Vec{16, Int32}, Vec{16, from}, twice), 0)
+    return emit_conversion!(kc, block, Vec{8, signed(to)}, Vec{8, Int32}, wide)
+end
+
 # Whether an `aievec.srs` or an `arith.trunci` made `value`: lanes that were
 # narrowed.
 is_narrowed(value::IR.Value) =
     IR.is_op_res(value) && IR.name(IR.op_owner(value)) in ("aievec.srs", "arith.trunci")
 
 # Whether `value` is the constant zero of `Int32`.
-is_zero(kc::KernelContext, value::IR.Value) = IR.is_op_res(value) && IR.name(IR.op_owner(value)) == "arith.constant" &&
+is_zero_shift(kc::KernelContext, value::IR.Value) = IR.is_op_res(value) && IR.name(IR.op_owner(value)) == "arith.constant" &&
     IR.getattr(IR.op_owner(value), "value") == float_or_int_attr(kc.ctx, Int32(0))
 
 # The signed lanes of `source`, which were narrowed, widened to those of `T`.
@@ -308,6 +314,10 @@ function nested_operations!(found::Vector{IR.Operation}, block::IR.Block)
     return found
 end
 
+# The integer products, as (bits, lanes), that the vector unit narrows from an
+# accumulator. It multiplies others in ways that no limits change.
+const NARROWED_PRODUCT = (16, 64)
+
 # Integer lanes keep the low bits where a conversion or a product has more, but in a
 # core with a saturating `aievec.srs` the vector unit limits what it narrows, as the
 # setting is one of the whole core. If `body`, the code of a core, has such an
@@ -330,19 +340,12 @@ function keep_low_bits!(ctx::IR.Context, body::IR.Block)
     return nothing
 end
 
-# The integer products, as (bits, lanes), that the vector unit narrows from an
-# accumulator. It multiplies others in ways that no limits change.
-const NARROWED_PRODUCT = (16, 64)
-
 # The operation that `new` makes, before `op`: its result.
 before!(op::IR.Operation, new::IR.Operation) = (IR.insert_before!(IR.block(op), op, new); IR.result(new, 1))
 
-# The low `bits` of what `op`, an `arith.trunci` to lanes of `bits`, narrows, whatever
-# limits apply. They are a number without a sign, from which half their range is taken
-# before they are narrowed and to which it is added again after: limits leave what is
-# between alone, also those of the lanes without a sign, which the vector unit narrows as
-# signed ones. Extending the sign of the bits would do as well, but the core compiler
-# makes two shifts of that, which take several times as long.
+# The low `bits` of what `op`, an `arith.trunci`, narrows, moved to where no limits apply and back:
+# `(x & (2half - 1)) - half`, narrowed, plus `half`. The core compiler makes two shifts of
+# extending the sign of the bits in place of that, which take several times as long.
 function narrow_low_bits!(ctx::IR.Context, op::IR.Operation, bits::Int)
     source, result, at = IR.operand(op, 1), IR.result(op, 1), IR.location(op)
     wide, narrow = IR.type(source), IR.type(result)
@@ -358,8 +361,7 @@ function narrow_low_bits!(ctx::IR.Context, op::IR.Operation, bits::Int)
     return nothing
 end
 
-# The product `op` replaced by those of the halves of its lanes. Each is kept from
-# being narrowed as `unconverted_product!` keeps it.
+# The product `op` replaced by those of the halves of its lanes (see `added_product`).
 function halved_product!(ctx::IR.Context, op::IR.Operation)
     result = IR.result(op, 1)
     type, at = IR.type(result), IR.location(op)
@@ -375,8 +377,7 @@ function halved_product!(ctx::IR.Context, op::IR.Operation)
     a, b = IR.operand(op, 1), IR.operand(op, 2)
     halves = map((0:(lanes ÷ 2 - 1), (lanes ÷ 2):(lanes - 1))) do places
         x, y = shuffled([a, a], places, half), shuffled([b, b], places, half)
-        with(f, u, v) = before!(op, f(u, v; result = half, location = at))
-        with(arith.addi, with(arith.addi, with(arith.muli, x, y), x), with(arith.subi, none, x))
+        added_product((f, u, v) -> before!(op, f(u, v; result = half, location = at)), x, y, none)
     end
     API.mlirValueReplaceAllUsesOfWith(result, shuffled(collect(halves), 0:(lanes - 1), type))
     IR.rmfromparent!(op)
@@ -419,7 +420,7 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vsrs), 
     # rounds. A core without an SRS that shifts sets it back (see
     # `emit_core_body!`).
     shifted, shift = SHIFTS_ROUNDED[], lookup!(kc, block, ops[3])
-    (shifted === nothing || is_zero(kc, shift)) || (shifted[] = true)
+    (shifted === nothing || is_zero_shift(kc, shift)) || (shifted[] = true)
     return push_result!(
         block,
         create_op(
@@ -479,13 +480,15 @@ end
 # core compiler can compile, one lane at a time.
 const UNCONVERTED_PRODUCTS = ((8, 32), (16, 32), (32, 16), (32, 32))
 
-# So `a * b` is written as `(a * b + a) + (0 - a)`. The additions are gone once the core
-# compiler has optimized it.
+# `a * b` as `(a * b + a) + (zeros - a)`, which keeps the product an operand of an
+# addition until the core compiler, whose optimizer then drops the additions. `with`
+# makes an operation of two operands.
+added_product(with, a, b, zeros) = with(arith.addi, with(arith.addi, with(arith.muli, a, b), a), with(arith.subi, zeros, a))
+
 function unconverted_product!(kc::KernelContext, block::IR.Block, a::IR.Value, b::IR.Value, result::IR.Type, @nospecialize(T))
-    op(builder, x, y) = push_result!(block, builder(x, y; result, location = loc(kc.ctx)))
     none = lookup!(kc, block, zero(T))
     zeros = push_result!(block, vector.broadcast(none; vector = result, location = loc(kc.ctx)))
-    return op(arith.addi, op(arith.addi, op(arith.muli, a, b), a), op(arith.subi, zeros, a))
+    return added_product((f, x, y) -> push_result!(block, f(x, y; result, location = loc(kc.ctx))), a, b, zeros)
 end
 
 # Elementwise vector arithmetic is `arith` over a vector type, not a separate
@@ -509,6 +512,9 @@ for (f, float_op, int_op, unsigned_op) in (
         (T <: Integer && $(f === :vdiv)) && error(
             "IRON: `/` does not compile for $(latest_string(R)): the vector unit has no \
             integer division"
+        )
+        ($(f in (:vmax, :vmin)) && T <: Integer && bitwidth(T) == 32 && lanes(R) == 64) && error(
+            "IRON: `max` and `min` do not compile for $(latest_string(R)): of 32 bits, 16 lanes compare"
         )
         builder = T <: AbstractFloat ? $float_op : T <: Unsigned ? $unsigned_op : $int_op
         a, b = (lookup!(kc, block, o) for o in ops)
