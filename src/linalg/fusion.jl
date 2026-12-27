@@ -165,7 +165,8 @@ Base.show(io::IO, p::MatMul{S}) where {S} = print(io, "MatMul{", S, "}(", size(p
 
 Compute the product on the NPU.
 """
-Base.copy(p::MatMul{S}) where {S} = fused_matmul!(_npu_empty(S, size(p)), nothing, p, NPUArray[])
+# Before the result is made: see `stage_outside`.
+Base.copy(p::MatMul{S}) where {S} = (stage_outside(); fused_matmul!(_npu_empty(S, size(p)), nothing, p, NPUArray[]))
 NPUArray(p::MatMul) = copy(p)
 Base.Array(p::MatMul) = Array(copy(p))
 Base.collect(p::MatMul) = Array(p)
@@ -763,6 +764,7 @@ function Base.copy(bc::Broadcast.Broadcasted{MatMulStyle})
         its functions must be type-stable on the element types involved"
     )
     # The launch writes every element, so the buffer need not be cleared.
+    stage_outside()
     return copyto!(_npu_empty(O, size(bc)), bc)
 end
 

@@ -119,7 +119,7 @@ Base.show(io::IO, ::MIME"text/plain", c::Union{Conv, Pooled}) = print(
 Compute the convolution on the NPU. The same of a [`Pooled`](@ref) computes the
 pooled convolution.
 """
-Base.copy(c::Conv{S}) where {S} = fused_conv!(_npu_empty(S, size(c)), nothing, c, Any[])
+Base.copy(c::Conv{S}) where {S} = (stage_outside(); fused_conv!(_npu_empty(S, size(c)), nothing, c, Any[]))
 Base.copy(p::Pooled) = copy(Broadcast.broadcasted(identity, p))
 NPUArray(c::Union{Conv, Pooled}) = copy(c)
 Base.Array(c::Union{Conv, Pooled}) = Array(copy(c))
@@ -198,6 +198,7 @@ function Base.copy(bc::Broadcast.Broadcasted{ConvStyle})
         "IRON: the element type of this broadcast expression is not concrete ($O); \
         its functions must be type-stable on the element types involved"
     )
+    stage_outside()
     return copyto!(_npu_empty(O, size(bc)), bc)
 end
 
