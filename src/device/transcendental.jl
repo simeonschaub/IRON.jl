@@ -39,17 +39,6 @@ end
 vector_limbs(x::Vec{N, Float32}, limbs::NTuple{K, UInt16}) where {N, K} =
     map(limb -> bf16_constant(x, limb), limbs)
 
-# `x * c` for the three limbs of each, less accurate than `limbs_muladd` by the
-# two smallest products.
-function short_product(x::NTuple{3}, c::NTuple{3}, acc::Vec{N, Float32}) where {N}
-    acc = bf16_muladd(x[1], c[3], acc)
-    acc = bf16_muladd(x[3], c[1], acc)
-    acc = bf16_muladd(x[2], c[2], acc)
-    acc = bf16_muladd(x[1], c[2], acc)
-    acc = bf16_muladd(x[2], c[1], acc)
-    return bf16_muladd(x[1], c[1], acc)
-end
-
 # `p * f + c` with both factors in three limbs: within a relative 2^-22 of the
 # product, where two limbs (`exp_step`) leave up to 2^-15, at thirteen
 # instructions for seven.
@@ -239,8 +228,8 @@ function limited_expm1(x::Vec{N, Float32}) where {N}
     # constant are those of `LOG2_E`, whose last is one place above the one that
     # `exp` has.
     y = short_product(bf16_limbs3(x), vector_limbs(x, LOG2_E), none)
-    rounded = y + 12582912.0f0
-    k = Vec{N, BFloat16}(rounded - 12582912.0f0)
+    rounded = y + ROUNDER
+    k = Vec{N, BFloat16}(rounded - ROUNDER)
     # The last product, which is the result where `k` is zero, with both factors
     # in three limbs: two leave up to 2^-16 of a factor out.
     f = bf16_limbs3(y - Vec{N, Float32}(k))
@@ -366,8 +355,8 @@ function trig_reduce(x::Vec{N, Float32}, ::Val{Half}) where {N, Half}
     xhigh, xmiddle, xlow = exact_limbs3(x)
     y = short_product((B(xhigh), B(xmiddle), B(xlow)), vector_limbs(x, INVERSE_PI), none)
     Half == 1 && (y = y - 0.5f0)
-    rounded = y + 12582912.0f0
-    n = rounded - 12582912.0f0
+    rounded = y + ROUNDER
+    n = rounded - ROUNDER
     nhigh = B(n)
     nlow = B(n - Vec{N, Float32}(nhigh))
     p = vector_limbs(x, MINUS_PI)
@@ -493,8 +482,8 @@ Base.cospi(x::Vec{N, Float32}) where {N} = lanes_sinpi(x, Val(1))
 function lanes_sinpi(x::Vec{N, Float32}, ::Val{Half}) where {N, Half}
     I = Vec{N, Int32}
     xhigh, xmiddle, xlow = exact_limbs3(x)
-    rounded = (Half == 1 ? x - 0.5f0 : x) + 12582912.0f0
-    n = rounded - 12582912.0f0
+    rounded = (Half == 1 ? x - 0.5f0 : x) + ROUNDER
+    n = rounded - ROUNDER
     f = xhigh - n
     Half == 1 && (f = f - 0.5f0)
     f = (f + xmiddle) + xlow
@@ -840,13 +829,13 @@ Base.Experimental.@overlay IRONMethodTable Base.atan(y::BFloat16, x::BFloat16) =
 function short_exp2(y::Vec{16, Float32})
     B, I = Vec{16, BFloat16}, Vec{16, Int32}
     none = zero(y)
-    rounded = y + 12582912.0f0
-    k = B(rounded - 12582912.0f0)
+    rounded = y + ROUNDER
+    k = B(rounded - ROUNDER)
     f = B(bf16_muladd(k, bf16_constant(y, bf16_bits(-1.0f0)), y))
-    p = bf16_muladd(f, bf16_constant(y, 0x3c1d), none + 0.0559063815f0)
-    p = bf16_muladd(B(p), f, none + 0.240241051f0)
-    p = bf16_muladd(B(p), f, none + 0.693124175f0)
-    p = bf16_muladd(B(p), f, none + 1.0f0)
+    p = bf16_muladd(f, bf16_constant(y, EXP2_LEADING), none + EXP2_POLYNOMIAL[1])
+    p = bf16_muladd(B(p), f, none + EXP2_POLYNOMIAL[2])
+    p = bf16_muladd(B(p), f, none + EXP2_POLYNOMIAL[3])
+    p = bf16_muladd(B(p), f, none + EXP2_POLYNOMIAL[4])
     bits = vreinterpret(I, p) + (vreinterpret(I, rounded) << 23)
     return B(vreinterpret(Vec{16, Float32}, bits))
 end

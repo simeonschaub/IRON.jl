@@ -464,27 +464,40 @@ Base.exp(x::Vec{N, Float32}) where {N} = limited_exp(min(max(x, EXP_RANGE[1]), E
 function limited_exp(x::Vec{N, Float32}) where {N}
     none = zero(x)
     # x * log2(e), with both in three limbs.
-    high, middle, low = bf16_limbs3(x)
-    e1, e2, e3 = bf16_constant(x, 0x3fb9), bf16_constant(x, 0xbb2c), bf16_constant(x, 0x36ec)
-    y = bf16_muladd(high, e3, none)
-    y = bf16_muladd(low, e1, y)
-    y = bf16_muladd(middle, e2, y)
-    y = bf16_muladd(high, e2, y)
-    y = bf16_muladd(middle, e1, y)
-    y = bf16_muladd(high, e1, y)
-    return exp2_scaled(none, y)
+    e = (bf16_constant(x, 0x3fb9), bf16_constant(x, 0xbb2c), bf16_constant(x, 0x36ec))
+    return exp2_scaled(none, short_product(bf16_limbs3(x), e, none))
 end
+
+# `x * c` for the three limbs of each, less accurate than `limbs_muladd` by the
+# two smallest products.
+function short_product(x::NTuple{3}, c::NTuple{3}, acc::Vec{N, Float32}) where {N}
+    acc = bf16_muladd(x[1], c[3], acc)
+    acc = bf16_muladd(x[3], c[1], acc)
+    acc = bf16_muladd(x[2], c[2], acc)
+    acc = bf16_muladd(x[1], c[2], acc)
+    acc = bf16_muladd(x[2], c[1], acc)
+    return bf16_muladd(x[1], c[1], acc)
+end
+
+# `1.5 * 2^23`: added to a `Float32` it gives a sum whose low bits are the number
+# rounded to an integer, and taking it away again leaves that integer.
+const ROUNDER = 12582912.0f0
+
+# The polynomial for `2^f` on `|f| <= 1/2`, for Horner's rule: the leading
+# coefficient as the bits of a `BFloat16`, and the others.
+const EXP2_LEADING = 0x3c1d
+const EXP2_POLYNOMIAL = (0.0559063815f0, 0.240241051f0, 0.693124175f0, 1.0f0)
 
 # `2^y` for `y` between the limits of `EXP2_RANGE`, and `none`, a vector of zeros.
 function exp2_scaled(none::Vec{N, Float32}, y::Vec{N, Float32}) where {N}
-    rounded = y + 12582912.0f0
-    k = Vec{N, BFloat16}(rounded - 12582912.0f0)
+    rounded = y + ROUNDER
+    k = Vec{N, BFloat16}(rounded - ROUNDER)
     fhigh, flow = bf16_limbs(y - Vec{N, Float32}(k))
     # Horner's rule; the leading coefficient is a `BFloat16`.
-    p = bf16_muladd(fhigh, bf16_constant(y, 0x3c1d), none + 0.0559063815f0)
-    p = exp_step(p, fhigh, flow, none + 0.240241051f0)
-    p = exp_step(p, fhigh, flow, none + 0.693124175f0)
-    p = exp_step(p, fhigh, flow, none + 1.0f0)
+    p = bf16_muladd(fhigh, bf16_constant(y, EXP2_LEADING), none + EXP2_POLYNOMIAL[1])
+    p = exp_step(p, fhigh, flow, none + EXP2_POLYNOMIAL[2])
+    p = exp_step(p, fhigh, flow, none + EXP2_POLYNOMIAL[3])
+    p = exp_step(p, fhigh, flow, none + EXP2_POLYNOMIAL[4])
     bits = vreinterpret(Vec{N, Int32}, p) + (vreinterpret(Vec{N, Int32}, rounded) << 23)
     return vreinterpret(Vec{N, Float32}, bits)
 end
