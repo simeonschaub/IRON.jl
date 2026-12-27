@@ -1469,6 +1469,16 @@ function fill_tile!(kc::KernelContext, block::IR.Block, op::RegionIR.Op, tile::P
     isempty(fill) && return nothing
     x = only(fill)
     value = constant_operand(ir, x)
+    # The vectors of an infinite constant are written for the core's compiler
+    # as `splat (float +0x7FF0000000000000)`, which the compiler of mlir-aie
+    # 1.5.0 does not read: the build would fail with "expected value token",
+    # far from the kernel.
+    value isa AbstractFloat && isinf(value) && throw(
+        KernelError(
+            "the tile filled with $(value) at $(kernel_line(ir, op)): the compiler of a core does not read an \
+            infinite constant in a vector. Fill it with `$(value > 0 ? "" : "-")floatmax($(typeof(value)))`"
+        )
+    )
     emit_helper!(kc, block, fill!, tile, value === nothing ? RegionIR.type(ir, x) => lookup!(kc, block, x) : value)
     return nothing
 end

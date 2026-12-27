@@ -724,6 +724,23 @@ module TileKernels
         return nothing
     end
     relu_sum(a, b) = max.(a .+ b, zero(eltype(a)))
+    squared_sum(a, b) = a .^ 2 .+ b
+    product_sum(a, b) = a .* a .+ b
+    below_infinity(a, b) = min.(a .+ b, fill(Inf32, 16, 16))
+    below_largest(a, b) = min.(a .+ b, fill(floatmax(Float32), 16, 16))
+    # A tile that a loop keeps for its next iteration and that a branch in the loop makes.
+    function made_in_branch!(y, x, n::Int, tiles)
+        j = nt.bid(1)
+        u = nt.load(x, (1, j), tiles)
+        t = u .* 2.0f0
+        for i in 1:n
+            if i > 2
+                t = u .+ 1.0f0
+            end
+        end
+        nt.store(y, (1, j), t)
+        return nothing
+    end
     difference(a, b) = abs.(a .- b)
     scaled_sum(a, b) = a .* 0.5f0 .+ b
     narrowed_sum(a, b) = Int8.(a .+ b)
@@ -1519,6 +1536,21 @@ end
         @test sums((16, 8)) == 4 && sums((16, 9)) == 5
     end
 
+    @testset "what a kernel says of what a core cannot compile" begin
+        A, C = nt.TileArray{Float32, 2}, typeof(nt.Constant((16, 16)))
+        code_of(kernel) = first(split(generate_mlir(IRON.canonical_program(IRON.TileDesign([IRON.core_plan(kernel, IRON.design_streams([kernel]))]))), "aie.end"))
+        core_code(f) = code_of(IRON.tile_kernel(TileKernels.broadcast_of!, Tuple{A, A, A, typeof(nt.Constant(f)), C}))
+        # `t .^ 2`: Julia passes `^` and the exponent in references, which are operands like numbers.
+        @test core_code(TileKernels.squared_sum) == core_code(TileKernels.product_sum)
+        # The build of a tile that is filled with `Inf32` fails in the core's compiler, without a word of the kernel.
+        @test_throws r"the tile filled with Inf at .*tile\.jl:\d+.*Fill it with `floatmax\(Float32\)`" core_code(TileKernels.below_infinity)
+        @test occursin("scf.for", core_code(TileKernels.below_largest))
+        # A tile that a branch in a loop makes for the next iteration: the lines of both.
+        @test_throws r"the tile made at .*tile\.jl:\d+ is kept for the next iteration of the loop at .*tile\.jl:\d+" code_of(
+            IRON.tile_kernel(TileKernels.made_in_branch!, Tuple{A, A, Int, C})
+        )
+    end
+
     @testset "lanes of a broadcast" begin
         # The lanes of the vectors of the broadcast of `f` over tiles of `T`.
         function lanes(f, T, shape; O = T)
@@ -2229,6 +2261,13 @@ if npu_present()
             both = NPUArray{Float32}(undef, 64, 64)
             quiet(() -> @npu grid = (4,) TileKernels.inserted_between!(both, a, b, nt.Constant((32, 16))))
             @test Array(both) == vcat(A .+ B, A .- B)
+        end
+
+        @testset "a power with a literal exponent in a broadcast" begin
+            A, B = Float32.(rand(rng, -9:9, 16, 64)), Float32.(rand(rng, -9:9, 16, 64))
+            y, a, b = NPUArray{Float32}(undef, 16, 64), NPUArray(A), NPUArray(B)
+            quiet(() -> @npu grid = (4,) TileKernels.broadcast_of!(y, a, b, nt.Constant(TileKernels.squared_sum), nt.Constant((16, 16))))
+            @test Array(y) == A .^ 2 .+ B
         end
 
         @testset "several vectors in an iteration of a broadcast" begin

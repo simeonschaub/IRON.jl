@@ -894,6 +894,9 @@ end
 @inline lanes_of(::Tile{T}, ::Val{L}) where {T, L} = Vec{L, T}
 @inline lanes_of(::Splat{U}, ::Val{L}) where {U, L} = Vec{L, U}
 @inline lanes_of(x, ::Val) = typeof(x)
+# What Julia wraps so that it is not broadcast over: of `t .^ 2`, the function
+# `^` and the exponent as a `Val`, which `Base.literal_pow` takes.
+@inline lanes_of(x::Base.RefValue, ::Val) = typeof(x[])
 
 # The element type of an operand that is a tile, and `Nothing` of any other.
 @inline tile_eltype(::Tile{T}) where {T} = T
@@ -1086,6 +1089,7 @@ end
 @inline lanes_at(x::Tile{T, Tuple{1, N}}, ::Val{M}, ::Val{L}, i::Int, j::Int) where {T, M, N, L} = vbroadcast(Vec{L, T}, x[1, j])
 @inline lanes_at(x::Tile{T, Tuple{1}}, ::Val{M}, ::Val{L}, i::Int, j::Int) where {T, M, L} = vbroadcast(Vec{L, T}, x[1])
 @inline lanes_at(x::Number, ::Val, ::Val, i::Int, j::Int) = x
+@inline lanes_at(x::Base.RefValue, ::Val, ::Val, i::Int, j::Int) = x[]
 @inline lanes_at(s::Splat{U, T}, ::Val, ::Val{L}, i::Int, j::Int) where {U, T, L} =
     convert_elements(U, vbroadcast(Vec{L, T}, s.x))
 @inline lanes_at(x, m::Val, i::Int, j::Int) = lanes_at(x, m, Val(TILE_LANES), i, j)
