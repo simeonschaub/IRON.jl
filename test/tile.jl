@@ -737,6 +737,13 @@ module TileKernels
         nt.store(y, (1, j), shifted_sums(nt.load(x, (1, j), (736, 1)), nt.load(w, (1, 1), (64, 1)), Val(25)))
         return nothing
     end
+    # A tile filled with an element of another one.
+    function filled_with!(y, x, tiles)
+        j = nt.bid(1)
+        t = nt.load(x, (1, j), tiles)
+        nt.store(y, (1, j), fill(t[1, 1], tiles))
+        return nothing
+    end
     # 16 lanes of `BFloat16`, half a register, for sums of `Float32`.
     wide_sum(part) = Float32.(part(2)) .+ Float32.(part(10)) .+ Float32.(part(20))
     # 64 lanes of `Int16`, two registers.
@@ -1562,6 +1569,27 @@ end
             TileKernels.rows_apart!, Tuple{nt.TileArray{Int16, 2}, nt.TileArray{Int16, 2}, typeof(nt.Constant(TileKernels.tripled_sum)), typeof(nt.Constant((64, 4, 128)))},
         )
         @test tripled isa IRON.TileKernel
+    end
+
+    @testset "a tile filled with a value that is computed" begin
+        # Vectors, also for half a register (16 `BFloat16`) and for one and a half.
+        code(T, tiles) = IRON.generate_mlir(
+            IRON.canonical_program(
+                IRON.TileDesign(
+                    [
+                        IRON.core_plan(
+                            k, IRON.design_streams([k]),
+                        ) for k in [IRON.tile_kernel(TileKernels.filled_with!, Tuple{nt.TileArray{T, 2}, nt.TileArray{T, 2}, typeof(nt.Constant(tiles))})]
+                    ]
+                )
+            )
+        )
+        for (T, tiles) in ((BFloat16, (16, 1)), (BFloat16, (48, 1)), (Int16, (32, 2)), (Float32, (16, 4)), (Int8, (32, 1)))
+            text = first(split(code(T, tiles), "aie.end"))
+            # The one store of an element is that of the header of the stage.
+            @test occursin("broadcast", text) && count("memref.store", text) == 1
+        end
+        @test count("memref.store", first(split(code(Float32, (4, 1)), "aie.end"))) > 1
     end
 
     @testset "code that does not fit a core is built again without unrolled loops" begin

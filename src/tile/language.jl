@@ -396,21 +396,36 @@ tiles.
 #
 # Set every element of `tile` to `x`, a vector at a time. Discouraged in a
 # kernel, as all that changes a tile in place is: `fill(x, dims...)` is a new one.
-@inline function Base.fill!(t::Tile{T}, x) where {T}
-    L = copy_lanes(T)
-    n = length(t)
-    flat = tile_view(Tile{T, Tuple{n}}, t, 0)
-    if n % L == 0
-        v = vbroadcast(Vec{L, T}, convert(T, x))
-        for i in 1:L:n
-            vstore!(v, flat, i)
+@inline Base.fill!(t::Tile{T}, x) where {T} = filled!(t, convert(T, x))
+# With vectors of a register, and one of half a register for what is left of a tile that is no
+# whole number of registers, such as a column of 16 `BFloat16`. Other tiles are set an element
+# at a time.
+@generated function filled!(t::Tile{T, D}, x::T) where {T, D}
+    n, L = prod(D.parameters), copy_lanes(T)
+    half = L % 2 == 0 && n % L == L ÷ 2
+    (n % L == 0 || half) || return quote
+        Base.@_inline_meta
+        flat = tile_view(Tile{T, Tuple{$n}}, t, 0)
+        for i in 1:$n
+            flat[i] = x
         end
-    else
-        for i in 1:n
-            flat[i] = convert(T, x)
-        end
+        t
     end
-    return t
+    whole = n - n % L
+    return quote
+        Base.@_inline_meta
+        flat = tile_view(Tile{T, Tuple{$n}}, t, 0)
+        $(
+            whole == 0 ? nothing : quote
+                    v = vbroadcast(Vec{$L, T}, x)
+                    for i in 1:$L:$whole
+                        vstore!(v, flat, i)
+                    end
+                end
+        )
+        $(half ? :(vstore!(vbroadcast(Vec{$(L ÷ 2), T}, x), flat, $(whole + 1))) : nothing)
+        t
+    end
 end
 
 # zeros(T, dims...), ones(T, dims...), fill(x, dims...) -> Tile
