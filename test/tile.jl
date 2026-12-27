@@ -727,6 +727,20 @@ module TileKernels
         return nothing
     end
 
+    # Broadcasts of the left and the right half of a tile, parts at a step
+    # that nothing of the result's shape shares memory with. With `apart`
+    # false, the first broadcast is of a part that a result may be kept in.
+    function chained_halves!(y, a, apart, tiles)
+        j = nt.bid(1)
+        x = nt.load(a, (1, j), tiles)
+        half = (tiles[1], tiles[2] ÷ 2)
+        left, right = nt.extract(x, (1, 1), half; step = half), nt.extract(x, (1, 2), half; step = half)
+        s = apart ? left .+ right : nt.extract(x, (1, 1), half) .+ 1.0f0
+        d = left .- right
+        nt.store(y, (1, j), nt.insert(nt.insert(nt.Tile{Float32}(undef, tiles), (1, 1), s), (1, 2), d))
+        return nothing
+    end
+
     # Broadcasts that are inserted into a tile, a column each.
     function doubled_columns!(y, a, tiles)
         j = nt.bid(1)
@@ -1402,6 +1416,11 @@ end
         # the loops stay two.
         column = IRON.tile_kernel(TileKernels.chained_column!, Tuple{F2, F2, C})
         @test count_of(column, "scf.for") == 4 && count_of(column, "nputile.tile") == 2
+        # Parts at a step of a tile that no operand of the result's shape is
+        # a part of are read in one loop; with such an operand, in two.
+        halves(apart) = IRON.tile_kernel(TileKernels.chained_halves!, Tuple{F2, F2, typeof(nt.Constant(apart)), C})
+        @test count_of(halves(true), "scf.for") == 2
+        @test count_of(halves(false), "scf.for") == 4
         # Without the pass, a loop and a tile for every broadcast.
         IRON.FUSE_BROADCASTS[] = false
         try
@@ -2123,6 +2142,14 @@ if npu_present()
             @test isapprox(Array(y), (max.(T, A) .- R .+ 3.0f0) .* T; rtol = 1.0f-6)
             quiet(() -> @npu grid = (4,) TileKernels.chained_column!(y, a, nt.Constant((32, 16))))
             @test isapprox(Array(y), (A .+ 1.0f0) .* repeat(A[:, 1:16:end]; inner = (1, 16)); rtol = 1.0f-6)
+            for apart in (true, false)
+                quiet(() -> @npu grid = (4,) TileKernels.chained_halves!(y, a, nt.Constant(apart), nt.Constant((32, 16))))
+                left, right = A[:, [c for c in 1:64 if (c - 1) % 16 < 8]], A[:, [c for c in 1:64 if (c - 1) % 16 >= 8]]
+                expected = similar(A)
+                expected[:, [c for c in 1:64 if (c - 1) % 16 < 8]] = apart ? left .+ right : left .+ 1.0f0
+                expected[:, [c for c in 1:64 if (c - 1) % 16 >= 8]] = left .- right
+                @test Array(y) == expected
+            end
             quiet(() -> @npu grid = (4,) TileKernels.doubled_columns!(y, a, nt.Constant((32, 16))))
             @test isapprox(Array(y), 2 .* A; rtol = 1.0f-6)
         end
