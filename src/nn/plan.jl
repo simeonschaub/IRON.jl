@@ -15,8 +15,8 @@ function conv_kernel(stage::StageInfo, G::Integer)
     return ConvKernel{G, (W, H, Cin), (KW, KH), C, F, stage.out}()
 end
 
-# Compute `fused` of the convolution `c` and `arguments` into `y`: now, or with the
-# other operations of the `@fuse` expression being evaluated. Without a function,
+# Compute `fused` of the convolution `c` and `arguments` into `y`: now, or as a
+# statement that the task collects (see `enqueue!`). Without a function,
 # a `y` of `BFloat16` is a conversion, which is a fused function too.
 function fused_conv!(y::NPUArray, fused, c::Conv, arguments)
     k = pool_window(fused)

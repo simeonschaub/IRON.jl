@@ -17,7 +17,7 @@ The dialect is used at two levels:
 - The IR of a *function*, the [`Epilogue`](@ref) of one product or convolution.
   Its root holds `npu.input`, `npu.map`, `npu.reduce_cols`, `npu.pool` and
   `npu.narrow`, and returns the result.
-- The IR of a *run*, the statements of one flush of the queue
+- The IR of a *run*, the statements of one list of stages
   ([`record_run`](@ref)). Its root arguments are the arrays and numbers of the
   run. It holds `npu.matmul`, `npu.conv`, `npu.argument`, `npu.store`, copies
   of the operations of the functions, and after the passes `npu.stage` and
@@ -221,7 +221,7 @@ call that uses it, and a different value is different IR.
 function on `Int32` vectors, and the `npu.narrow` last. The shift is a literal:
 
 ```julia-repl
-julia> only(queued(quantized!, hq, Wq, xq, bq)).fused.ir   # h .= shift_round_saturate.(Int8, relu.(W * x .+ b), 7)
+julia> only(statements_of(quantized!, hq, Wq, xq, bq)).fused.ir   # h .= shift_round_saturate.(Int8, relu.(W * x .+ b), 7)
 IR ^1(%1::Nothing) {
   %2 = npu.input {index = 1} :: Arr{Int32, 2}
   %3 = npu.input {index = 2} :: Arr{Int32, 1}
@@ -236,7 +236,7 @@ IR ^1(%1::Nothing) {
 }
 ```
 
-`queued` is the helper of [From `@fuse` to a launch](@ref), which also shows
+`statements_of` is the helper of [From `@fuse` to a launch](@ref), which also shows
 the IR of a whole run.
 
 ## The verifier

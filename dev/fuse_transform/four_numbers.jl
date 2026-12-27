@@ -62,7 +62,7 @@ h1, h2 = NPUArray{BFloat16}(undef, 300, batch), NPUArray{BFloat16}(undef, 100, b
 p = NPUArray{Float32}(undef, 10, batch)
 factors = VARIANT == "chain" ? (0.5f0, 2.0f0, 0.25f0, 2.0f0) : (0.5f0,)
 run() = VARIANT == "chain" ? chained!(h1, h2, p, npu_x, arrays..., factors...) : scaled!(h1, h2, p, npu_x, arrays..., factors...)
-switches = VARIANT == "pass" ? (IRON.FUSE_PASS => true,) : ()
+switches = ()
 for call in 1:2
     Base.ScopedValues.with(() -> (Base.invokelatest(run); IRON.synchronize()), switches...)
     println("call ", call, " of `", VARIANT, "` returned")

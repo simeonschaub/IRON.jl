@@ -14,7 +14,7 @@
 #     make_entry(recorder)              once per list
 #     record_stage!, run_entry!         every call
 #
-# The pass over typed code (`src/fuse/program.jl`, `IRON.FUSE_PASS`) writes the
+# The pass over typed code (`src/fuse/program.jl`) writes the
 # stages of a fused function to the list: its code holds the stores and
 # nothing of the lazy objects. An operation that is stored outside of a fused
 # function is a list of one stage (`store_stage!`).
@@ -195,8 +195,7 @@ end
 
 function store_stage!(dest::NPUArray, x)
     r = recorder()
-    # Outside a function on this path, the stage is a launch of its own, after
-    # what the queue holds.
+    # Outside a fused function the stage is a launch of its own.
     if r === nothing
         flush!()
         return lone_stage(store_stage!, dest, x)
@@ -293,7 +292,8 @@ struct Entry
     mode::Any
     kinds::Vector{Any}
     ints::Vector{Int}
-    # `nothing` if the stages do not run on this path: the queue runs them.
+    # `nothing` if the stages have no launches here: they run as their planners
+    # run them otherwise (see `run_unplanned!`).
     launches::Union{Nothing, Vector{EntryLaunch}}
     # Whether the launches are on designs of their own in the scope of a
     # shared design, which does not take the stages.
@@ -384,6 +384,8 @@ function flush_recorded!(r::Recorder)
         # The dry run of a shared design records the list and launches nothing.
         dry = DRY_RUN[]
         dry === nothing || return record_dry_list!(dry, recorded_stages(r))
+        collected = DEVICE_CODE[]
+        collected === nothing || return collect_list!(collected, recorded_stages(r))
         mode = list_mode()
         entry = @lock program.lock begin
             found = program.last
@@ -405,7 +407,7 @@ function flush_recorded!(r::Recorder)
         # Launches that were made without `strict` are refused with it: the
         # error is that of making them.
         (entry.fallback && SHARED_STRICT[]) && scope_launches(recorded_stages(r))
-        entry.launches === nothing ? run_queued!(r) : run_entry!(entry, r)
+        entry.launches === nothing ? run_unplanned!(recorded_stages(r)) : run_entry!(entry, r)
     catch err
         # As a run of statements that fails: what it was to store has no
         # defined contents.
@@ -472,9 +474,6 @@ function recorded_stages(r::Recorder)
     end
 end
 
-# Run the stages of `r` that have no launches here.
-run_queued!(r::Recorder) = run_unplanned!(recorded_stages(r))
-
 # The launches of the list that `r` holds, in the scope `mode` (see `Entry`).
 function make_entry(r::Recorder, world::UInt, @nospecialize(mode))
     # Read first: plans that are forgotten while these are made make them old.
@@ -539,6 +538,23 @@ function record_dry_list!(dry::DryRun, stages)
     return record_dry!(dry, statements, others)
 end
 
+# Keep the list `stages` of a fused function for `@device_code_npu` in place
+# of launching it: the statements of its products and convolutions, and a line
+# for the stages of other operations, whose kernels `@device_code_tile` shows.
+function collect_list!(collected::Vector{Any}, stages)
+    for (p, range) in stage_runs(stages)
+        if p isa ProductPlanner
+            collect_run!(collected, queued_statements(stages[range]))
+        else
+            for (dest, _) in stages[range]
+                dest.undefined = "the stage that was to store into it was not run: `@device_code_npu` was asked for it instead"
+            end
+            @lock DEVICE_CODE_LOCK push!(collected, "`@device_code_npu`: $(length(range)) $(length(range) == 1 ? "stage" : "stages") of `$(typeof(p))` are not shown")
+        end
+    end
+    return nothing
+end
+
 # The error `e` of planning the stages of the lines `lines` with those lines
 # in its message, for the kinds of errors that planning throws.
 function at_lines(e, lines::Vector{Symbol})
@@ -578,6 +594,8 @@ end
 # Mark what the stages that `r` holds were to store as without defined contents.
 function abandon_recorded!(r::Recorder)
     r.busy && return nothing
+    # A dry run computes nothing, so its arrays hold what they held.
+    dry_run() && return nothing
     stages = try
         recorded_stages(r)
     catch

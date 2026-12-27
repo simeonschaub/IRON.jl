@@ -1,4 +1,5 @@
-# The products and convolutions that a `@fuse` expression queues, as IR of the
+# The products and convolutions of a list of stages as statements, and a run of
+# statements as IR of the
 # `npu` dialect: a run of them is recorded once for its kind, with the arrays as
 # the arguments of the IR, and passes make stages and launches of it.
 #
@@ -20,8 +21,8 @@
 """
     Statement
 
-One product or convolution to compute, as a [`@fuse`](@ref) expression queues
-it: `dest = fused(producer, arguments...)`, or `dest = producer` when `fused` is
+One product or convolution to compute, as the planner of products has it for
+a stage: `dest = fused(producer, arguments...)`, or `dest = producer` when `fused` is
 `nothing`. The `producer` is a [`MatMul`](@ref) or a [`Conv`](@ref). An argument
 is an `NPUArray`, or a number that the cores take at run time (see
 [`runtime_arguments`](@ref)).
@@ -105,8 +106,8 @@ end
 """
     record_run(statements) -> (ir, arrays, numbers)
 
-The IR of the run of `statements` (see [`Statement`](@ref)), as they are
-queued: for each its `npu.matmul` or `npu.conv`, the operations of its function,
+The IR of the run of `statements` (see [`Statement`](@ref)), in their order:
+for each its `npu.matmul` or `npu.conv`, the operations of its function,
 and the `npu.store` into its destination. The arguments of the IR after the
 first are the distinct `arrays` of the run in the order they are first used,
 then the `numbers` that the cores take at run time. An operation that reads an
@@ -659,7 +660,7 @@ function narrow_launches(ir::RegionIR.IR, members, infos, calls)
 end
 
 # What identifies a run: the kind of every statement, which it was given when
-# it was queued, with `slots` how the arrays connect them, and with `buffers`
+# it was made, with `slots` how the arrays connect them, and with `buffers`
 # which of the arrays share a buffer.
 function run_key(statements::Vector{Statement}, (_, _, slots, buffers) = run_slots(statements))
     return Tuple{Any, eltype(slots)}[(s.kind, slot) for (s, slot) in zip(statements, slots)], buffers
@@ -788,6 +789,8 @@ end
 function run_statements!(statements::Vector{Statement})
     dry = DRY_RUN[]
     dry === nothing || return record_dry!(dry, statements)
+    collected = DEVICE_CODE[]
+    collected === nothing || return collect_run!(collected, statements)
     done = 0
     try
         while done < length(statements)
@@ -813,8 +816,9 @@ function run_statements!(statements::Vector{Statement})
     return nothing
 end
 
-# The statements of the `@fuse` expression being evaluated by this task, which
-# run when the expression ends or the host needs one of their arrays.
+# The statements that this task collects in place of running them, where it
+# does: the planner of products makes the statements of a list of stages so
+# (see `queued_statements`).
 const PENDING_KEY = :IRON_pending_products
 
 pending() = get(task_local_storage(), PENDING_KEY, nothing)::Union{Nothing, Vector{Statement}}
@@ -822,39 +826,13 @@ pending() = get(task_local_storage(), PENDING_KEY, nothing)::Union{Nothing, Vect
 """
     flush!()
 
-Run the matrix products and convolutions that the current [`@fuse`](@ref)
-expression has collected so far. Everything that reads or writes an
-[`NPUArray`](@ref) on the host calls this first, so they are only ever late, never
-out of order.
-
-Consecutive products run as one launch where they can share a design: products
-with the same number of columns, of which none takes a padded copy of another's
-result. Consecutive convolutions of batches of one size run as one launch of
-their own. Others run as launches of their own, in order.
-
-The statements are those of the current task: every task has a queue of its
-own, and a task does not run what another has queued.
-
-The launches are submitted to the task's stream, and not waited for. One that
-fails on the NPU leaves the destinations of its products and convolutions, and of
-later ones that read those, without defined contents, and using them is an error
-(see [`NPUArray`](@ref)); [`IRON.synchronize`](@ref) throws the error itself. If a
-launch cannot be submitted, as one that cannot be compiled, that is so of the
-destinations of all the statements from it on, and the error is rethrown.
+What everything that reads or writes an [`NPUArray`](@ref) on the host calls
+first. In a fused function that is running, a use of an array by the host is
+an error (see `host_access`): the stages of the function run when it returns.
 """
-function flush!()
-    RECORDING[] == 0 || host_access()
-    queue = pending()
-    (queue === nothing || isempty(queue)) && return nothing
-    # Emptied first: running a launch reads arrays, which flushes.
-    statements = copy(queue)
-    empty!(queue)
-    run_statements!(statements)
-    return nothing
-end
+flush!() = (RECORDING[] == 0 || host_access(); nothing)
 
-# Run `statement` with the others of the `@fuse` expression being evaluated, or
-# now if there is none.
+# Run `statement`, or collect it where the task collects statements.
 function enqueue!(statement::Statement)
     queue = pending()
     queue === nothing ? run_statements!([statement]) : push!(queue, statement)
@@ -862,62 +840,14 @@ function enqueue!(statement::Statement)
 end
 
 """
-    fusing(f, args...)
-
-Call `f(args...)` with the matrix products it computes collected into as few
-launches as possible; this is what [`@fuse`](@ref) wraps its expression in. The
-launches have been submitted to the task's stream when `fusing` returns, and run
-in its order: reading a result on the host waits for them (see
-[`IRON.synchronize`](@ref)).
-
-If `f` throws, the products and convolutions it had collected and that have
-not run are not run: their destinations are left without defined contents, as
-those of a launch that fails are (see [`NPUArray`](@ref)), and the error is
-rethrown. That holds for an `@fuse` inside another as well, whose products are
-collected with the outer one's: what the inner expression had collected when
-it threw is not run, whether or not the outer one catches the error, and what
-the outer one had collected before stays queued.
-"""
-function fusing(f, args...)
-    outer = pending()
-    if outer !== nothing
-        # Statements are added at the end of the queue, and a flush takes all
-        # of them: what the outer expression had queued is still there if its
-        # last statement is where it was.
-        before = length(outer)
-        last = before > 0 ? outer[before] : nothing
-        return try
-            f(args...)
-        catch
-            kept = (before > 0 && length(outer) >= before && outer[before] === last) ? before : 0
-            abandon!(splice!(outer, (kept + 1):length(outer)))
-            rethrow()
-        end
-    end
-    storage = task_local_storage()
-    queue = storage[PENDING_KEY] = Statement[]
-    try
-        result = f(args...)
-        flush!()
-        return result
-    catch
-        abandon!(queue)
-        rethrow()
-    finally
-        delete!(storage, PENDING_KEY)
-    end
-end
-
-"""
     @device_code_npu [io = stdout] ex
 
-Print the IR of the launches that the expression `ex` queues, an `@fuse`
-expression or a call of a function with them, without running them: its
-`npu.launch`es with their `npu.stage`s, and with the stages that tile kernels
-run as `nputile.stage`s (see [`IRON.run_ir`](@ref)). What `ex` stores is left
-without defined contents, as nothing computed it. Reading an `NPUArray` on the
-host runs what is queued before, as it always does, so `ex` shows only what it
-queues after its last read.
+Print the IR of the launches of the expression `ex`, an `@fuse` expression or
+a call of a function with them, without running them: the `npu.launch`es of
+each list of stages with their `npu.stage`s, and with the stages that tile
+kernels run as `nputile.stage`s (see [`IRON.run_ir`](@ref)). What `ex` stores
+is left without defined contents, as nothing computed it, so `ex` cannot read
+it on the host.
 
     julia> IRON.@device_code_npu @fuse y .= relu.(W * x .+ b)
 """
@@ -932,44 +862,35 @@ macro device_code_npu(arguments...)
     return :(device_code_npu(() -> $(esc(last(arguments))); $(options...)))
 end
 
-function device_code_npu(f; io::IO = stdout)
-    pending() === nothing || throw(
-        ArgumentError("`@device_code_npu` is in an `@fuse` expression, whose launches it would take apart: use it outside")
-    )
-    storage = task_local_storage()
-    queue = storage[PENDING_KEY] = Statement[]
-    statements = try
-        f()
-        copy(queue)
-    catch
-        abandon!(queue)
-        rethrow()
-    finally
-        delete!(storage, PENDING_KEY)
-    end
-    if isempty(statements)
-        println(io, "`@device_code_npu`: the expression queues no matrix products or convolutions")
-        return nothing
-    end
-    ir = @lock PLANS_LOCK lowered_run(statements).ir
+# The runs of statements that `@device_code_npu` collects in place of running
+# them, and a line for what it does not show.
+const DEVICE_CODE = Base.ScopedValues.ScopedValue{Union{Nothing, Vector{Any}}}(nothing)
+const DEVICE_CODE_LOCK = ReentrantLock()
+
+# Keep the run `statements` for `@device_code_npu` in place of running it.
+function collect_run!(collected::Vector{Any}, statements::Vector{Statement})
     for s in statements
         dry_run() || (s.dest.undefined = "the $(producer_name(s.producer)) that was to store into it was not run: \
             `@device_code_npu` printed it instead")
     end
-    show(io, MIME"text/plain"(), ir)
-    println(io)
+    @lock DEVICE_CODE_LOCK push!(collected, copy(statements))
     return nothing
 end
 
-# Mark what `statements` were to store as without defined contents: the
-# `@fuse` expression that queued them threw an error before they ran.
-function abandon!(statements::Vector{Statement})
-    # In a dry run nothing was to be computed, and the arrays keep what they
-    # hold.
-    dry_run() && return nothing
-    for s in statements
-        s.dest.undefined = "the $(producer_name(s.producer)) that was to store into it \
-            was not run, as the `@fuse` expression it is in threw an error first"
+function device_code_npu(f; io::IO = stdout)
+    collected = Any[]
+    Base.ScopedValues.with(f, DEVICE_CODE => collected)
+    if isempty(collected)
+        println(io, "`@device_code_npu`: the expression has no matrix products or convolutions on the NPU")
+        return nothing
+    end
+    for run in collected
+        if run isa Vector{Statement}
+            show(io, MIME"text/plain"(), @lock PLANS_LOCK lowered_run(run).ir)
+            println(io)
+        else
+            println(io, run)
+        end
     end
     return nothing
 end
@@ -989,7 +910,7 @@ What the session remembers of the expressions it fused goes too, where it grows
 with the sizes they were used with: which function an expression of given sizes
 has, and the code of the functions in them. One small record stays for every
 distinct fused expression of the program, whatever the sizes (`EPILOGUES`):
-statements that other tasks have queued refer to them.
+statements that other tasks hold refer to them.
 """
 function empty_plans!()
     lock(PLANS_LOCK) do

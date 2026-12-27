@@ -4,11 +4,10 @@ CurrentModule = IRON
 
 # The pass of `@fuse` over typed code
 
-What `@fuse` does with a function when `IRON.FUSE_PASS` is on: the typed code
-of the function is rewritten once, the stages it finds are written to a list
-while the function runs, and a list becomes launches of tile kernels. The
-queue of lazy objects that it replaces is on the page of
-[fusion](fusion.md).
+What `@fuse` does with a function: the typed code of the function is rewritten
+once, the stages it finds are written to a list while the function runs, and
+a list becomes launches of tile kernels. The lazy objects that are the
+expressions of the stages are on the page of [fusion](fusion.md).
 
 ## Operations
 
@@ -43,5 +42,5 @@ Pages = Main.sources("fuse/transform.jl")
 Modules = [IRON]
 Public = false
 Filter = Main.internal
-Pages = Main.sources("fuse/program.jl")
+Pages = Main.sources("fuse/program.jl", "fuse/folds.jl")
 ```

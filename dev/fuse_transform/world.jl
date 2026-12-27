@@ -31,7 +31,7 @@ nt.default_tiles(::typeof(added!), y, a, b, f) = (push!(TILES_ASKED, 16); (size(
 nt.default_grid(::typeof(added!), y, a, b, f, tiles) = (cld(size(a, 2), tiles[][2]),)
 @fuse custom(a, b, bias) = BFloat16.(bent.(Added(a, b) .+ bias))
 
-on_pass(f) = Base.ScopedValues.with(f, IRON.FUSE_PASS => true)
+on_pass(f) = f()
 x, W1, b1, W2, b2 = bf(128, 64), bf(128, 128) ./ 8, bf(128), bf(64, 128) ./ 8, bf(64)
 X4, K4, kb = bf(28, 28, 1, 8), bf(5, 5, 1, 6) ./ 4, bf(1, 1, 6)
 const HOST = get(ARGS, 1, "") == "host"

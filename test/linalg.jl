@@ -1,15 +1,13 @@
-# Tests for matrix products of `NPUArray`s: the `@fuse` rewrite, fused functions,
-# the layout of products on the array and the staged design. None of them needs the
-# toolchain or an NPU: the arrays have no device buffer behind them, and the checks
-# are on expressions, layouts and the generated MLIR.
+# Tests for matrix products of `NPUArray`s: `@fuse`, fused functions and the
+# launches of products. None of them needs the toolchain or an NPU: the arrays
+# have no device buffer behind them, and the checks are on expressions, launches
+# and the generated MLIR.
 
-using IRON: Statement, MatMul, Epilogue, unevaluated, nargs, fuse, lazy_product,
-    fuse_products, narrowing
+using IRON: Statement, MatMul, Epilogue, nargs, fuse, narrowing
 using IRON: QuantizedMatrix, chunk_columns, chunk_rows, chunked, unchunked, stored_size,
     chunk_storage, chunk_values, operand_family, acctype, core_bytes
 
-# A product as it is queued, and the layouts of a launch of such statements,
-# which read them as the stages of their IR.
+# A product as a statement.
 statement(fused, c, a, b, arguments) = Statement(fused, c, MatMul(a, b), collect(Any, arguments))
 
 import NNlib
@@ -17,17 +15,15 @@ using NNlib: relu
 
 host_array(::Type{T}, dims...) where {T} = NPUArray{T, length(dims)}(nothing, zeros(T, dims...))
 
-# The statements that `f()` queues, as a `@fuse` expression around it collects
-# them, without running them.
-function queued(f)
-    storage = task_local_storage()
-    storage[IRON.PENDING_KEY] = Statement[]
-    try
-        f()
-        return copy(storage[IRON.PENDING_KEY])
-    finally
-        delete!(storage, IRON.PENDING_KEY)
-    end
+# The statements of the products and convolutions of `f()`, as
+# `@device_code_npu` collects them, without running them.
+function statements_of(f)
+    collected = Any[]
+    Base.ScopedValues.with(f, IRON.DEVICE_CODE => collected)
+    statements = Statement[s for run in collected if run isa Vector{Statement} for s in run]
+    # Nothing was computed, and these tests go on with the arrays as they were.
+    foreach(s -> s.dest.undefined = nothing, statements)
+    return statements
 end
 launch_ranges(statements) = [launch.statements for launch in last(IRON.schedule(statements))]
 
@@ -109,25 +105,7 @@ quarter(v) = v >> 2
     @test occursin(r"vector\.bitcast .*vector<16xf32>.* to vector<32xbf16>", ir)
 end
 
-@testset "@fuse rewrites products under a broadcast" begin
-    products(ex) = count(==(lazy_product), collect_calls(fuse_products(ex, false)))
-    collect_calls(ex) = ex isa Expr ?
-        vcat((ex.head === :call ? [ex.args[1]] : [])..., map(collect_calls, ex.args)...) : []
-    @test products(:(c .= relu.(a * b .+ e))) == 1
-    @test products(:(h = BFloat16.(relu.(a * b .+ e)))) == 1
-    @test products(:(a * b .+ e)) == 1
-    @test products(:(c .= a * b)) == 1
-    @test products(:(c .+= a * b)) == 1
-    @test products(:(softmax(a * b .+ e; dims = 1))) == 1
-    # A product that is not the operand of a broadcast is left alone, as are the
-    # operands of a product and other operators.
-    @test products(:(c = a * b)) == 0
-    @test products(:(a * b + d)) == 0
-    @test products(:(relu.((a * b) * d))) == 1
-    @test products(:(relu.(a + b))) == 0
-    @test products(:(x -> x .* (a * b))) == 1
-    @test products(:(a * b * d .+ e)) == 0
-
+@testset "@fuse on arrays of the host, and products not yet computed" begin
     # On anything but NPUArrays the expression means what it means without the macro.
     a, b, e = rand(Float32, 4, 3), rand(Float32, 3, 5), rand(Float32, 4)
     @test (@fuse relu.(a * b .+ e)) == relu.(a * b .+ e)
@@ -143,16 +121,15 @@ end
         return h .+ w * x
     end
     @test two_layers(a, b, e) == relu.(a * b .+ e) .+ a * b
-    @test lazy_product(2, 3) == 6
 
     A, B = host_array(BFloat16, 64, 128), host_array(BFloat16, 128, 256)
-    @test lazy_product(A, B) isa MatMul{Float32, BFloat16}
-    @test size(lazy_product(A, B)) == (64, 256)
-    @test lazy_product(host_array(Int8, 8, 8), host_array(Int8, 8, 8)) isa MatMul{Int32, Int8}
+    @test MatMul(A, B) isa MatMul{Float32, BFloat16}
+    @test size(MatMul(A, B)) == (64, 256)
+    @test MatMul(host_array(Int8, 8, 8), host_array(Int8, 8, 8)) isa MatMul{Int32, Int8}
     @test_throws DimensionMismatch MatMul(A, A)
     @test_throws "with each other" MatMul(A, host_array(Int8, 128, 8))
     @test_throws "Int16" MatMul(host_array(Int16, 8, 8), host_array(Int16, 8, 8))
-    @test_throws "has no elements until it is computed" lazy_product(A, B)[1, 1]
+    @test_throws "has no elements until it is computed" MatMul(A, B)[1, 1]
 end
 
 @testset "results of @fuse are arrays of their own" begin
@@ -176,13 +153,9 @@ end
         end
         return inner(), h
     end
-    if IRON.FUSE_PASS[]
-        # Compiled on its own, the function cannot assign a variable that
-        # Julia keeps in a box for the code around it.
-        @test_throws "assigns the variable `h`, which the code around it has too" captured()
-    else
-        @test captured() == (a * relu.(a * b), relu.(a * b))
-    end
+    # Compiled on its own, the function cannot assign a variable that
+    # Julia keeps in a box for the code around it.
+    @test_throws "assigns the variable `h`, which the code around it has too" captured()
 
     # The array for a result, to store into with `.=` or `mul!`: of the size of
     # the product, and of its element type unless another is given.
@@ -382,31 +355,7 @@ end
 
 @testset "softmax in the cores" begin
     using NNlib: softmax
-    using IRON: Unevaluated, ColumnReduction,
-        reduces_columns, fused_call, unevaluated_call, unevaluated
-
-    # What `@fuse` makes of a call with an expression over a product: the
-    # function gets the expression as it is written, and what it returns is
-    # computed unless it is an operand of a broadcast or stored with `.=`.
-    calls(ex) = ex isa Expr ? vcat((ex.head === :call ? [ex.args[1]] : [])..., map(calls, ex.args)...) : []
-    expanded = fuse_products(:(softmax(a * b .+ e; dims = 1)), false)
-    @test expanded.args[1] === fused_call && Meta.isexpr(expanded.args[2], :parameters)
-    @test expanded.args[3] === :softmax && expanded.args[4].args[1] === unevaluated
-    @test calls(fuse_products(:(p .= softmax(a * b; dims = 1)), false)) == [unevaluated_call, lazy_product]
-    @test unevaluated_call in calls(fuse_products(:(x ./ sum(exp.(a * b); dims = 1)), false))
-    @test !(fused_call in calls(fuse_products(:(x ./ sum(exp.(a * b); dims = 1)), false)))
-    @test calls(fuse_products(:(f(a * b)), false)) == [fused_call, lazy_product]
-    @test calls(fuse_products(:(f(a + b, c)), false)) == [:f, :+]
-    @test calls(fuse_products(:(a * b + d), false)) == [:+, :*]
-    @test calls(
-        fuse_products(
-            :(
-                map(a * b .+ e) do x
-                    x
-                end
-            ), false
-        )
-    )[1] === :map
+    using IRON: Unevaluated, ColumnReduction, reduces_columns
 
     # On host arrays the calls mean what they mean without the macro.
     a, b, e = rand(Float32, 4, 3), rand(Float32, 3, 5), rand(Float32, 4)
@@ -651,7 +600,7 @@ overlaid_activation(x) = overlaid_helper(x) - x
 
 @testset "plans, tasks and redefinitions" begin
     a, b, c = host_array(BFloat16, 64, 64), host_array(BFloat16, 64, 64), host_array(BFloat16, 64, 64)
-    # What identifies a statement is taken when it is queued.
+    # What identifies a statement is taken when it is made.
     activated = epilogue_of(x -> unevaluated.(BFloat16.(activation.(x))))
     key() = Base.invokelatest(() -> IRON.run_key([statement(activated, c, a, b, NPUArray[])]))
     first_key = key()
@@ -696,22 +645,6 @@ overlaid_activation(x) = overlaid_helper(x) - x
     @test !isempty(IRON.FUSED_WORLDS)
     IRON.empty_plans!()
     @test isempty(IRON.FUSED_WORLDS) && isempty(IRON.PLANS)
-
-    # The products an expression collects are its task's own.
-    seen = Threads.Atomic{Int}(0)
-    @sync for _ in 1:16
-        Threads.@spawn for _ in 1:50
-            IRON.fusing() do
-                queue = IRON.pending()
-                isempty(queue) || error("another task's products")
-                yield()
-                IRON.pending() === queue || error("another task's queue")
-                Threads.atomic_add!(seen, 1)
-            end
-        end
-    end
-    @test seen[] == 800
-    @test IRON.pending() === nothing
 end
 
 @testset "plans and designs made by several tasks" begin
@@ -896,7 +829,7 @@ end
             TA = eltype(W)
             p = MatMul(W, x)
             # A function of `Float32` lanes is one of the product.
-            @test IRON.unevaluated.(exp.(p)) isa IRON.Unevaluated
+            @test unevaluated.(exp.(p)) isa IRON.Unevaluated
             # The product has the size of its result.
             @test size(p) == (10, 256)
         end
@@ -968,14 +901,14 @@ end
         @test operand_family(Int8) === Int8 && acctype(Packed{F4}) === Float32
         @test_throws "Float32 is not one of them" operand_family(Float32)
         for W in (quantized(Packed{F4}, 100, 70), quantized(MX{Int8}, 100, 70), host_array(E4, 100, 70))
-            p = lazy_product(W, x)
+            p = MatMul(W, x)
             @test p isa MatMul{Float32} && size(p) == (100, 30)
-            @test lazy_product(host_array(BFloat16, 30, 100), W) isa MatMul{Float32}
-            @test_throws DimensionMismatch lazy_product(W, host_array(BFloat16, 71, 30))
-            @test_throws "Int8 matrices with each other" lazy_product(W, host_array(Int8, 70, 30))
+            @test MatMul(host_array(BFloat16, 30, 100), W) isa MatMul{Float32}
+            @test_throws DimensionMismatch MatMul(W, host_array(BFloat16, 71, 30))
+            @test_throws "Int8 matrices with each other" MatMul(W, host_array(Int8, 70, 30))
         end
-        @test_throws "as a `QuantizedMatrix`" lazy_product(host_array(Packed{F4}, 64, 70), x)
-        @test occursin("Packed", sprint(show, MIME"text/plain"(), lazy_product(quantized(Packed{F4}, 100, 70), x)))
+        @test_throws "as a `QuantizedMatrix`" MatMul(host_array(Packed{F4}, 64, 70), x)
+        @test occursin("Packed", sprint(show, MIME"text/plain"(), MatMul(quantized(Packed{F4}, 100, 70), x)))
     end
 
     @testset "how the weights are stored" begin
@@ -1026,7 +959,7 @@ end
         M = 32
         W, x = host_array(T, M, k), host_array(T, k, 64)
         bias = NPUArray{E, 2}(nothing, reshape(E.(1:M), M, 1))
-        fused, product, arguments = fuse(Broadcast.instantiate(Broadcast.broadcasted(+, lazy_product(W, x), bias)))
+        fused, product, arguments = fuse(Broadcast.instantiate(Broadcast.broadcasted(+, MatMul(W, x), bias)))
         @test only(arguments) === bias
     end
 end
@@ -1041,7 +974,7 @@ end
     h1, h2, y = host_array(Int8, 512, N), host_array(Int8, 512, N), host_array(Int8, 512, N)
     b1, b2, b3 = host_array(Int32, 512), host_array(Int32, 512), host_array(Int32, 512)
     layer(c, W, h, f) = begin
-        fused, _, arguments = fuse(Broadcast.instantiate(f(lazy_product(W, h))))
+        fused, _, arguments = fuse(Broadcast.instantiate(f(MatMul(W, h))))
         statement(fused, c, W, h, arguments)
     end
     bc = Broadcast.broadcasted
@@ -1069,7 +1002,7 @@ end
     # `softmax` of a product not yet computed is the cores' expression, and
     # `@fuse` hands it the product.
     @test IRON.fuses(softmax)
-    @test softmax(IRON.unevaluated.(MatMul(A, B) .+ bias)) isa IRON.Unevaluated{Float32}
+    @test softmax(unevaluated.(MatMul(A, B) .+ bias)) isa IRON.Unevaluated{Float32}
     @test !isdefined(IRON, :softmax)
     # On host arrays nothing changes.
     a, b, e = rand(Float32, 4, 3), rand(Float32, 3, 5), rand(Float32, 4)
@@ -1082,13 +1015,13 @@ end
     # conversion, which is recorded as if it were written: the cores compute it.
     W, x, b = host_array(BFloat16, 64, 128), host_array(BFloat16, 128, 256), host_array(BFloat16, 64)
     h, c = host_array(BFloat16, 64, 256), host_array(Float32, 64, 256)
-    written = only(queued(() -> @fuse h .= BFloat16.(relu.(W * x .+ b))))
-    plain = only(queued(() -> @fuse h .= BFloat16.(W * x)))
+    written = only(statements_of(() -> @fuse h .= BFloat16.(relu.(W * x .+ b))))
+    plain = only(statements_of(() -> @fuse h .= BFloat16.(W * x)))
     @test string(plain.fused) == "Epilogue(BFloat16(x))" && plain.fused === narrowed_product()
     for (statements, fused) in (
-            queued(() -> @fuse h .= relu.(W * x .+ b)) => written.fused,
-            queued(() -> @fuse h .= W * x) => plain.fused,
-            queued(() -> mul!(h, W, x)) => plain.fused,
+            statements_of(() -> @fuse h .= relu.(W * x .+ b)) => written.fused,
+            statements_of(() -> @fuse h .= W * x) => plain.fused,
+            statements_of(() -> mul!(h, W, x)) => plain.fused,
         )
         statement = only(statements)
         @test statement.fused === fused && statement.dest === h
@@ -1099,13 +1032,13 @@ end
     end
     # A destination of the expression's own element type stores it as it is,
     # and one of `Float32` widens what was narrowed.
-    @test only(queued(() -> @fuse c .= W * x)).fused === nothing
-    @test only(queued(() -> mul!(c, W, x))).fused === nothing
-    widened = only(queued(() -> @fuse c .= BFloat16.(relu.(W * x .+ b))))
+    @test only(statements_of(() -> @fuse c .= W * x)).fused === nothing
+    @test only(statements_of(() -> mul!(c, W, x))).fused === nothing
+    widened = only(statements_of(() -> @fuse c .= BFloat16.(relu.(W * x .+ b))))
     @test IRON.result_eltype(widened.fused, Float32) === Float32 && launch_ranges([widened]) == [1:1]
     # In a run, the next product reads what was stored converted.
     W2, h2 = host_array(BFloat16, 64, 64), host_array(BFloat16, 64, 256)
-    both = queued() do
+    both = statements_of() do
         @fuse begin
             h .= relu.(W * x .+ b)
             h2 .= W2 * h
@@ -1114,9 +1047,10 @@ end
     @test launch_ranges(both) == [1:2]
     # What has no conversion in the cores is an error where it is written.
     A, B = host_array(Int8, 64, 128), host_array(Int8, 128, 256)
-    @test_throws "stored as Int32, or as Int8" queued(() -> @fuse host_array(Int8, 64, 256) .= A * B)
-    @test_throws "are not stored into an array of BFloat16" queued(() -> @fuse h .= A * B)
-    @test only(queued(() -> @fuse host_array(Int32, 64, 256) .= A * B)).fused === nothing
+    bytes, words = host_array(Int8, 64, 256), host_array(Int32, 64, 256)
+    @test_throws "stored as Int32, or as Int8" statements_of(() -> @fuse bytes .= A * B)
+    @test_throws "are not stored into an array of BFloat16" statements_of(() -> @fuse h .= A * B)
+    @test only(statements_of(() -> @fuse words .= A * B)).fused === nothing
 end
 
 @testset "the layers of a network of `Int8` are one launch" begin
@@ -1125,7 +1059,7 @@ end
     W = [host_array(Int8, o, i) for (o, i) in ((300, 784), (100, 300), (10, 100))]
     b = [host_array(Int32, o) for o in (300, 100, 10)]
     h1, h2, y = host_array(Int8, 300, N), host_array(Int8, 100, N), host_array(Int8, 10, N)
-    statements = queued() do
+    statements = statements_of() do
         @fuse begin
             h1 .= shift_round_saturate.(Int8, relu.(W[1] * x .+ b[1]), 7)
             h2 .= shift_round_saturate.(Int8, relu.(W[2] * h1 .+ b[2]), 7)
@@ -1156,7 +1090,7 @@ end
     W1, X, W2 = host_array(BFloat16, 50, 64), host_array(BFloat16, 64, 256), host_array(BFloat16, 32, 50)
     h, y = host_array(BFloat16, 50, 256), host_array(Float32, 32, 256)
     @test IRON.same_buffer(h, reshape(h, :, 256)) && !IRON.same_buffer(h, host_array(BFloat16, 50, 256))
-    run(second) = queued() do
+    run(second) = statements_of() do
         @fuse begin
             h .= W1 * X
             y .= W2 * second
@@ -1168,7 +1102,7 @@ end
     @test IRON.run_key(run(reshape(h, :, 256))) == IRON.run_key(run(h))
     # One to another size is not.
     W3, y3 = host_array(BFloat16, 32, 25), host_array(Float32, 32, 512)
-    resized() = queued() do
+    resized() = statements_of() do
         @fuse begin
             h .= W1 * X
             y3 .= W3 * reshape(h, 25, 512)
@@ -1177,7 +1111,7 @@ end
     @test last(IRON.run_slots(resized())) == [1, 2, 3, 4, 3, 6]
     V1, V2, g = host_array(BFloat16, 64, 64), host_array(BFloat16, 64, 64), host_array(BFloat16, 64, 256)
     y64 = host_array(Float32, 64, 256)
-    whole(second) = queued() do
+    whole(second) = statements_of() do
         @fuse begin
             g .= V1 * X
             y64 .= V2 * second
@@ -1202,10 +1136,12 @@ end
     finally
         empty!(IRON.SCHEDULES)
     end
-    # A destination is none of the operands of its product, through whichever
-    # array.
+    # A statement's destination is none of the operands of its product,
+    # through whichever array. A fused function computes such a stage into an
+    # array that it keeps.
     square = host_array(BFloat16, 64, 64)
-    @test_throws "or a `reshape` of one" queued(() -> @fuse reshape(square, 64, 64) .= BFloat16.(host_array(BFloat16, 64, 64) * square))
+    other = host_array(BFloat16, 64, 64)
+    @test_throws "or a `reshape` of one" mul!(reshape(square, 64, 64), other, square)
     # Whether the contents are defined is so of the buffer: of an array and
     # its `reshape`s together, whenever they were made and whichever of them
     # is stored into.
@@ -1225,71 +1161,8 @@ end
     @test propertynames(broken) == (:bo, :data, :undefined)
 end
 
-@testset "an error in a @fuse expression" begin
-    # What the expression had queued does not run, and its destinations have
-    # no defined contents; those of expressions that completed are untouched.
-    W, x = host_array(BFloat16, 64, 64), host_array(BFloat16, 64, 64)
-    y, z, other = host_array(Float32, 64, 64), host_array(Float32, 64, 64), host_array(Float32, 64, 64)
-    queued_before = Ref(0)
-    @test_throws "thrown by the user" IRON.fusing() do
-        mul!(y, W, x)
-        mul!(z, W, x)
-        queued_before[] = length(IRON.pending())
-        error("thrown by the user")
-    end
-    @test queued_before[] == 2
-    @test IRON.pending() === nothing
-    for c in (y, z)
-        @test occursin("threw an error first", c.undefined)
-        @test_throws "no defined contents" Array(c)
-    end
-    @test other.undefined === nothing
-    fill!(y, 0)
-    @test Array(y) == zeros(Float32, 64, 64)
-    # An expression inside another collects with it. What the inner one had
-    # collected when it threw is not run, though the outer one catches the
-    # error; what the outer one collected before and after is.
-    a, b, c, d = (host_array(Float32, 64, 64) for _ in 1:4)
-    left = IRON.fusing() do
-        mul!(a, W, x)
-        @test_throws "thrown inside" IRON.fusing() do
-            mul!(b, W, x)
-            mul!(c, W, x)
-            error("thrown inside")
-        end
-        mul!(d, W, x)
-        left = [s.dest for s in IRON.pending()]
-        empty!(IRON.pending())
-        left
-    end
-    @test length(left) == 2 && left[1] === a && left[2] === d
-    @test a.undefined === d.undefined === nothing
-    @test occursin("threw an error first", b.undefined) && occursin("threw an error first", c.undefined)
-    # With nothing collected before, and when the queue was flushed inside.
-    alone = IRON.fusing() do
-        @test_throws "thrown inside" IRON.fusing(() -> (mul!(b, W, x); error("thrown inside")))
-        length(IRON.pending())
-    end
-    @test alone == 0 && occursin("threw an error first", b.undefined)
-    flushed = IRON.fusing() do
-        mul!(a, W, x)
-        @test_throws "thrown inside" IRON.fusing() do
-            empty!(IRON.pending())      # what a flush leaves
-            mul!(c, W, x)
-            error("thrown inside")
-        end
-        length(IRON.pending())
-    end
-    @test flushed == 0 && occursin("threw an error first", c.undefined)
-    # A run that cannot be laid out stores nothing, and what it was to store
-    # says why: no launch of it failed. The designs of products cannot lay out
-    # the square of a matrix of 50 rows, which tile kernels compute.
-    e, f = host_array(Float32, 64, 64), host_array(Float32, 50, 50)
-    Q = host_array(BFloat16, 50, 50)
-end
-
-@testset "statements queued by several tasks" begin
-    # Tasks that queue statements at the same time look up the world ages of
+@testset "statements made by several tasks" begin
+    # Tasks that make statements at the same time look up the world ages of
     # their functions together: each function is looked at once, and all of
     # them are found.
     W, x = host_array(BFloat16, 64, 128), host_array(BFloat16, 128, 256)
@@ -1386,7 +1259,7 @@ end
     # Broadcast addition of products is the sum, and whatever else is added is
     # the function of it.
     out = host_array(BFloat16, d, N)
-    statements = queued() do
+    statements = statements_of() do
         @fuse out .= BFloat16.(unit * x .+ G * P .+ bo)
     end
     s = only(statements)
@@ -1404,7 +1277,7 @@ end
     # Stages of one launch have each their own number of columns.
     wide = host_array(BFloat16, d, 64)
     P4, K4, Q4, mask = host_array(BFloat16, d, 64), host_array(BFloat16, d, d), host_array(BFloat16, 512, N), host_array(BFloat16, d, 64)
-    statements = queued() do
+    statements = statements_of() do
         @fuse begin
             P4 .= BFloat16.(K4 * reshape(Q4, d, 4N) .+ unit * mask)
             out .= BFloat16.(unit * x .+ G * reshape(P4, 512, N) .+ bo)
@@ -1424,11 +1297,13 @@ end
     # first stored.
     weights = [host_array(BFloat16, d, d) for _ in 1:8]
     results = [host_array(BFloat16, d, N) for _ in 1:8]
-    statements = queued() do
+    statements = statements_of() do
+        head, rest = (results[1], weights[1]), Tuple(zip(results[2:8], weights[2:8]))
         @fuse begin
-            results[1] .= BFloat16.(unit * x .+ weights[1] * x)
-            for i in 2:8
-                results[i] .= BFloat16.(unit * results[i - 1] .+ weights[i] * results[i - 1])
+            head[1] .= BFloat16.(unit * x .+ head[2] * x)
+            foldl(rest; init = head[1]) do before, (result, weight)
+                result .= BFloat16.(unit * before .+ weight * before)
+                result
             end
         end
     end
@@ -1439,9 +1314,8 @@ end
     @test sixth in scheduled[1].arrays && sixth in scheduled[2].arrays
 end
 
-# States the designs of `src/linalg` and `src/nn` and the queue of statements.
-# States the queue of statements. `test/fuse_pass.jl` has the designs of fused functions.
-Base.ScopedValues.@with IRON.FUSE_PASS => false @testset "the dry run of a shared design" begin
+# `test/fuse_pass.jl` has the designs of fused functions.
+@testset "the dry run of a shared design" begin
     d, N = 128, 16
     T = BFloat16
     unit, x, z, q, h, out = host_array(T, d, d), host_array(T, d, N), host_array(T, d, N), host_array(T, 4d, N),
@@ -1504,10 +1378,10 @@ Base.ScopedValues.@with IRON.FUSE_PASS => false @testset "the dry run of a share
 
     # A run has a schedule for each design it runs on, and one outside
     # `IRON.shared`.
-    IRON.schedule(queued(first!))
-    IRON.shared(() -> IRON.schedule(queued(first!)), design)
-    IRON.shared(() -> IRON.schedule(queued(first!)), twin)
-    IRON.shared(() -> IRON.schedule(queued(first!)), twin)
+    IRON.schedule(statements_of(first!))
+    IRON.shared(() -> IRON.schedule(statements_of(first!)), design)
+    IRON.shared(() -> IRON.schedule(statements_of(first!)), twin)
+    IRON.shared(() -> IRON.schedule(statements_of(first!)), twin)
     @test length(IRON.SCHEDULES) == 3
     IRON.empty_plans!()
 
@@ -1526,7 +1400,7 @@ Base.ScopedValues.@with IRON.FUSE_PASS => false @testset "the dry run of a share
     end
     @test !IRON.dry_run() && all(a -> a.undefined === nothing, (z, q, h, out))
     # Tasks started in the dry run record as well, and the dry run waits for
-    # them. One that queues a product after the dry run has ended fails, and
+    # them. One that reaches a product after the dry run has ended fails, and
     # the product's destination is as it was.
     busy = IRON.SharedDesign(; compiling = unbuilt) do
         foreach(wait, [Threads.@spawn(foreach(_ -> first!(), 1:200)) for _ in 1:4])
@@ -1568,8 +1442,7 @@ end
 # A function of a kind of a shared design, defined again below.
 shared_scale(x) = 2.0f0 * x
 
-# States the designs of `src/linalg` and `src/nn` and the queue of statements.
-Base.ScopedValues.@with IRON.FUSE_PASS => false @testset "another definition under a shared design" begin
+@testset "another definition under a shared design" begin
     T = BFloat16
     W, x, y, z = host_array(T, 64, 64), host_array(T, 64, 16), host_array(T, 64, 16), host_array(T, 64, 16)
     scaled!() = @fuse y .= T.(shared_scale.(W * x))
@@ -1582,7 +1455,7 @@ Base.ScopedValues.@with IRON.FUSE_PASS => false @testset "another definition und
     let
         tiles = Base.invokelatest(() -> IRON.SharedDesign(() -> (scaled!(); plain!()); compiling = nothing))
         function kernels_of(f)
-            launch = only(IRON.shared(() -> last(IRON.schedule(queued(f))), tiles))
+            launch = only(IRON.shared(() -> last(IRON.schedule(statements_of(f))), tiles))
             return map(s -> IRON.kernel_identity(s.kernel), launch.tiles.stages)
         end
         old = Base.invokelatest(() -> map(kernels_of, (scaled!, plain!)))
@@ -1618,7 +1491,7 @@ end
             # Four stages on two kernels: one for a product, one for a sum of two.
             @test length(design.tiles.kernels) == 4 && length(design.tiles.design) == 2
             @test all(k -> IRON.written_kernel(k.f) === IRON.fused_shared!, design.tiles.design)
-            stage_of(f) = only(only(IRON.shared(() -> last(IRON.schedule(queued(f))), design)).tiles.stages)
+            stage_of(f) = only(only(IRON.shared(() -> last(IRON.schedule(statements_of(f))), design)).tiles.stages)
             ids = map(IRON.kernel_identity, design.tiles.design)
             program(stage) = get(IRON.SAME_PROGRAM, IRON.kernel_identity(stage.kernel), IRON.kernel_identity(stage.kernel))
             for (n, a) in N
@@ -1639,7 +1512,7 @@ end
             # Launches whose stages are the same kernel on arrays of the same sizes, with another
             # function each, are different plans: a plan sends the number of one function.
             function plan_key(f)
-                arrays, _, launches = IRON.shared(() -> IRON.schedule(queued(f)), design)
+                arrays, _, launches = IRON.shared(() -> IRON.schedule(statements_of(f)), design)
                 launch = only(launches)
                 return IRON.shared(() -> IRON.plan_key(launch.tiles, IRON.NPUArray[arrays[launch.arrays]...]), design)
             end
@@ -1657,7 +1530,7 @@ end
             @test last(last(IRON.kernel_tiles(stage_of(() -> biased!(N[16])).kernel))) == IRON.CORE_ROWS
             @test last(last(IRON.kernel_tiles(stage_of(() -> biased!(N[128])).kernel))) > IRON.CORE_ROWS
             # What a function has no argument for is sent as zeros of the size of the stage.
-            launch = only(IRON.shared(() -> last(IRON.schedule(queued(() -> plain!(N[16])))), design))
+            launch = only(IRON.shared(() -> last(IRON.schedule(statements_of(() -> plain!(N[16])))), design))
             @test any(p -> p isa IRON.UnusedArgument && first(p.size) == 128, launch.tiles.packed)
             rows && return
             # Many groups of columns are three transfers each, that of the results first, and what a

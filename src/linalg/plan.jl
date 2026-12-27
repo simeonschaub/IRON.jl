@@ -182,7 +182,7 @@ function dry_run()
     return dry !== nothing && !(@atomic dry.closed)
 end
 
-const DRY_RUN_LATE = "a task started in the dry run for an `IRON.SharedDesign` queued the \
+const DRY_RUN_LATE = "a task started in the dry run for an `IRON.SharedDesign` reached the \
     matrix product or convolution that was to store into it after the dry run had \
     ended, so it was not computed"
 
@@ -197,7 +197,7 @@ function record_dry!(dry::DryRun, statements::Vector{Statement}, others::Vector{
             # store is not left to be read as if it had.
             foreach(dest -> dest.undefined = DRY_RUN_LATE, dests)
             error(
-                "IRON: a task started in the dry run for an `IRON.SharedDesign` queued a \
+                "IRON: a task started in the dry run for an `IRON.SharedDesign` reached a \
                 matrix product or convolution after the dry run had ended, so it is not \
                 computed. Wait for the tasks of a dry run before it ends"
             )
@@ -218,15 +218,9 @@ function SharedDesign(f, base::Union{Nothing, SharedDesign} = nothing; compiling
     DRY_RUN[] === nothing || error("IRON: a dry run for an `IRON.SharedDesign` is in another's")
     flush!()
     dry = DryRun()
-    # The dry run has a queue of its own: nothing it records can be left in
-    # that of an `@fuse` expression around it, which would run it.
-    storage = task_local_storage()
-    outer = get(storage, PENDING_KEY, nothing)
-    delete!(storage, PENDING_KEY)
     try
         Base.ScopedValues.with(f, DRY_RUN => dry, SHARED => nothing)
     finally
-        outer === nothing ? delete!(storage, PENDING_KEY) : (storage[PENDING_KEY] = outer)
         @lock dry.lock begin
             @atomic dry.closed = true
             # The arrays are what they were, but for those the host has stored into.
@@ -255,10 +249,10 @@ function shared_mode()
     return (design.id, kernels_now!(design.tiles)::Vector{UInt})
 end
 
-# Compute `fused` of the product `p` and `arguments` into `c`: now, or with the
-# other products of the `@fuse` expression being evaluated. Without a function, a
+# Compute `fused` of the product `p` and `arguments` into `c`: now, or as a
+# statement that the task collects (see `enqueue!`). Without a function, a
 # `c` of another element type than the product's is a conversion, which is a fused
-# function too. What is queued computes elements of the type that `c` holds.
+# function too. The statement computes elements of the type that `c` holds.
 function fused_matmul!(c::NPUArray, fused, p::MatMul{S, T}, arguments) where {S, T}
     size(c) == size(p) || throw(
         DimensionMismatch("the product has dimensions $(size(p)) but its destination has $(size(c))")

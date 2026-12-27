@@ -201,78 +201,10 @@ end
 
 # --- @fuse ------------------------------------------------------------------------
 
-"""
-    lazy_product(a, b)
-
-What [`@fuse`](@ref) turns `a * b` into inside a broadcast expression: the
-[`MatMul`](@ref) of two [`NPUArray`](@ref) matrices, and `a * b` for anything else.
-"""
-lazy_product(a::MatrixOperand, b::MatrixOperand) = MatMul(a, b)
-lazy_product(a, b) = a * b
-
 # Whether `head` is a dotted operator (`.+`) or a dotted assignment (`.=`, `.+=`).
 function isdotted(head::Symbol)
     name = string(head)
     return length(name) > 1 && name[1] == '.' && name != "..." && name != ".."
-end
-
-# Whether `ex` is a broadcast expression (`f.(x)`, `x .+ y`).
-is_broadcast(ex) = (Meta.isexpr(ex, :., 2) && Meta.isexpr(ex.args[2], :tuple)) ||
-    (Meta.isexpr(ex, :call) && ex.args[1] isa Symbol && isdotted(ex.args[1]))
-
-# Whether `ex` is a product, or a broadcast expression with a product among its
-# operands: what a function of whole columns can be fused with.
-is_product(ex) = Meta.isexpr(ex, :call, 3) && ex.args[1] === :*
-# Whether `ex` is a call of a function named `conv`, of this module or any other.
-is_conv(ex) = Meta.isexpr(ex, :call) && (
-    ex.args[1] === :conv ||
-        (Meta.isexpr(ex.args[1], :., 2) && ex.args[1].args[2] === QuoteNode(:conv))
-)
-has_product(ex) = is_product(ex) || is_conv(ex) ||
-    (is_broadcast(ex) && any(has_product, Meta.isexpr(ex, :.) ? ex.args[2].args : ex.args[2:end]))
-
-# Whether `ex` is a call of a function, not of an operator, with such an argument.
-is_fusable_call(ex) = Meta.isexpr(ex, :call) && !is_broadcast(ex) &&
-    !(ex.args[1] isa Symbol && Base.isoperator(ex.args[1])) && any(has_product, ex.args[2:end])
-
-# Rewrite the products that are operands of a broadcast in `ex`. `operand` says
-# whether `ex` itself is such an operand.
-function fuse_products(ex, operand::Bool)
-    ex isa Expr || return ex
-    ex.head === :quote && return ex
-    recurse(into) = arg -> fuse_products(arg, into)
-    if operand && is_product(ex)
-        return Expr(:call, lazy_product, map(recurse(false), ex.args[2:3])...)
-    elseif operand && is_conv(ex)
-        parameters = filter(arg -> Meta.isexpr(arg, :parameters), ex.args[2:end])
-        args = filter(arg -> !Meta.isexpr(arg, :parameters), ex.args)
-        return Expr(:call, lazy_call, map(recurse(false), parameters)..., map(recurse(false), args)...)
-    elseif is_fusable_call(ex)
-        # f(A * B .+ c): the argument is passed on as it is written if `f` can be
-        # fused with it, and what `f` then gives is computed here unless this is
-        # an operand of a broadcast itself.
-        parameters = filter(arg -> Meta.isexpr(arg, :parameters), ex.args[2:end])
-        args = map(filter(arg -> !Meta.isexpr(arg, :parameters), ex.args[2:end])) do arg
-            has_product(arg) ? Expr(:., unevaluated, Expr(:tuple, fuse_products(arg, true))) :
-                fuse_products(arg, false)
-        end
-        call = operand ? unevaluated_call : fused_call
-        return Expr(:call, call, map(recurse(false), parameters)..., fuse_products(ex.args[1], false), args...)
-    elseif ex.head === :do
-        # The function of a `do` block is the first argument of its call.
-        call = ex.args[1]
-        return Expr(:do, Expr(call.head, map(recurse(false), call.args)...), fuse_products(ex.args[2], false))
-    elseif Meta.isexpr(ex, :., 2) && Meta.isexpr(ex.args[2], :tuple)
-        # f.(args...)
-        return Expr(:., fuse_products(ex.args[1], false), Expr(:tuple, map(recurse(true), ex.args[2].args)...))
-    elseif Meta.isexpr(ex, :call) && ex.args[1] isa Symbol && isdotted(ex.args[1])
-        # a .+ b
-        return Expr(:call, ex.args[1], map(recurse(true), ex.args[2:end])...)
-    elseif length(ex.args) == 2 && isdotted(ex.head)
-        # c .= rhs
-        return Expr(ex.head, fuse_products(ex.args[1], false), fuse_products(ex.args[2], true))
-    end
-    return Expr(ex.head, map(recurse(false), ex.args)...)
 end
 
 # Whether `ex` defines a function.
@@ -313,9 +245,6 @@ function assigned_variables(lhs)
     Meta.isexpr(lhs, :tuple) || return Symbol[]
     return reduce(vcat, map(assigned_variables, lhs.args); init = Symbol[])
 end
-
-# What `@fuse` evaluates for `body`.
-fused_body(body) = fuse_products(body, false)
 
 # Reject what an expression evaluated in a function of its own would do
 # differently from the expression where it stands: return from the enclosing
@@ -376,12 +305,11 @@ function fused_block(block, mod::Module, source)
     parameters = Expr(:tuple, names..., exported...)
     result(body) = isempty(exported) ? body : Expr(:block, :($value = $body), Expr(:tuple, value, exported...))
     raw = written_function(parameters, Expr(:block, source, result(block)))
-    queued = Expr(:->, parameters, result(fused_body(block)))
     inputs = [
         Expr(:if, Expr(:macrocall, Symbol("@isdefined"), LineNumberNode(0), v), v, Unassigned())
             for v in exported
     ]
-    call = :($fused($raw, $queued, $(names...), $(inputs...)))
+    call = :($fused($raw, $(names...), $(inputs...)))
     isempty(exported) && return call
     # An assignment evaluates to its right-hand side, whose first element is the
     # block's value.
@@ -429,18 +357,16 @@ function keyword_function(head)
     return head.args[1] isa Symbol ? head.args[1] : nothing
 end
 
-# The body of a definition under `@fuse`: as the macro rewrites it, for the
-# queue, and as it is written, as a function of the arguments of the
-# definition, for the pass over typed code (see `fused`).
+# The body of a definition under `@fuse`: as it is written, as a function of
+# the arguments of the definition, for the pass over typed code (see `fused`).
 function fused_definition(head, body, source)
     names = argument_names(head)
     # A signature that is not understood: the body takes its variables as a
     # closure does.
-    names === nothing && return Expr(:block, source, :($fused(() -> $body, () -> $(fused_body(body)))))
-    queued = Expr(:->, Expr(:tuple, names...), fused_body(body))
+    names === nothing && return Expr(:block, source, :($fused(() -> $body)))
     # With the line of the definition: the calls in it are found by it.
     raw = written_function(Expr(:tuple, names...), body, keyword_function(head))
-    return Expr(:block, source, :($fused($raw, $queued, $(names...))))
+    return Expr(:block, source, :($fused($raw, $(names...))))
 end
 
 # The variables that the expression `ex` reads and that are not its own, in
@@ -531,8 +457,7 @@ function fused_expression(ex, mod::Module, source)
     check_expression(ex, Symbol[])
     names = free_variables(ex, mod)
     raw = written_function(Expr(:tuple, names...), Expr(:block, source, ex))
-    queued = Expr(:->, Expr(:tuple, names...), fused_body(ex))
-    return :($fused($raw, $queued, $(names...)))
+    return :($fused($raw, $(names...)))
 end
 
 """
@@ -546,9 +471,15 @@ means what it means without the macro. Two things change in how it is computed:
 - A product `A * B` of [`NPUArray`](@ref) matrices that is an operand of a
   broadcast is not computed on its own. The cores apply the function to each
   tile of the product before they send it.
-- The products of the expression (of the body, for a function) are collected and
-  run together when it ends, or as soon as the host needs one of their arrays.
-  Products that can share a design run as one launch.
+- The expression (the body, for a function) is one list of stages, which the
+  types of its arguments give and which is launched when it ends. Stages that
+  fit the cores of one design together run as one launch.
+
+So the expression holds stages, sizes and arithmetic, checks that only throw,
+`foldl`, `map` and `foreach` over tuples and calls of other functions under
+`@fuse`. Anything else, such as reading a result on the host, is an error
+that names the line; the guide lists what that is. On arrays of the host the
+expression is plain Julia.
 
       using NNlib: relu, softmax
 
@@ -587,9 +518,6 @@ What the function does to single elements comes before its reductions, as in
 returned is a new `NPUArray` every time, and `.=` and [`mul!`](@ref) store into
 an array that exists, made for example with `similar(MatMul(W1, x), BFloat16)`.
 
-**Tasks.** The products are collected by the task that evaluates the
-expression. A task that the expression spawns needs an `@fuse` of its own.
-
 **Launches do not wait.** The launches are submitted to the task's stream, and
 the expression returns before they have finished. Reading a result on the host
 waits for the launch that stores it. To time them, use [`IRON.@sync`](@ref), as
@@ -606,12 +534,6 @@ only for those.
 - An assignment anywhere else in the expression, such as in a branch of an `if`,
   and a `return` are errors when the macro is expanded. This holds for what a
   macro call in the expression expands to as well, as in `@inbounds x = expr`.
-
-**With `IRON.FUSE_PASS` on**, which it is by default, a function under `@fuse` is one list of stages that the types of its
-arguments give, launched when it returns: it holds stages, sizes and
-arithmetic, checks that only throw, `foldl`, `map` and `foreach` over tuples
-and calls of other functions under `@fuse`, and anything else is an error
-that names the line. The guide lists what that is.
 """
 macro fuse(ex)
     # An expression that the macro of another module wrote under `@fuse` with
@@ -768,27 +690,8 @@ function host_reduction(f, x::LazyMatrix, dims)
     return reduced isa AbstractArray ? NPUArray(reduced) : reduced
 end
 
-"""
-    unevaluated(x)
-
-Broadcast over an expression by [`@fuse`](@ref), `unevaluated.(A * B .+ c)`, this
-makes the expression an [`Unevaluated`](@ref) if it is over a product of
-[`NPUArray`](@ref)s, and otherwise leaves it what it is.
-"""
-unevaluated(x) = x
-
-# The broadcast `unevaluated.(x)`, which Julia materializes like any other.
-struct Unmaterialized{X}
-    x::X
-end
-Broadcast.broadcasted(::typeof(unevaluated), x) = Unmaterialized(x)
-Broadcast.materialize(u::Unmaterialized) = unevaluated_value(u.x)
 unevaluated_value(bc::Broadcast.Broadcasted{MatMulStyle}) = Unevaluated(bc)
 unevaluated_value(x) = Broadcast.materialize(x)
-
-# The value of `x`, computed if it was not.
-evaluated(x::LazyMatrix) = copy(x)
-evaluated(x) = x isa Operation ? copy(x) : x
 
 """
     fuses(f) -> Bool
@@ -800,13 +703,6 @@ not computed yet ([`MatMul`](@ref), [`Unevaluated`](@ref)), which
 fuses(f) = false
 fuses(::typeof(sum)) = true
 fuses(::typeof(maximum)) = true
-
-# What `@fuse` turns `f(args...)` into when an argument is an expression over a
-# product: `f` of the expression as it is if `f` can be fused with it, and of its
-# value otherwise. `fused_call` computes what `f` returns.
-unevaluated_call(f, args...; kwargs...) =
-    fuses(f) ? f(args...; kwargs...) : f(map(evaluated, args)...; kwargs...)
-fused_call(f, args...; kwargs...) = evaluated(unevaluated_call(f, args...; kwargs...))
 
 # Whether `x` runs along the third dimension, the channels of a convolution.
 along_channels(x::AbstractArray) =

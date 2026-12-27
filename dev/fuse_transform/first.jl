@@ -20,7 +20,7 @@ bent(x) = max(x, zero(x))
     h2 = BFloat16.(bent.(W2 * h1 .+ b2))
     return W3 * h2 .+ b3
 end
-on_pass(f) = Base.ScopedValues.with(f, IRON.FUSE_PASS => true)
+on_pass(f) = f()
 x, W1, b1 = npu(BFloat16, 784, 64), npu(BFloat16, 512, 784), npu(BFloat16, 512)
 W2, b2, W3, b3 = npu(BFloat16, 512, 512), npu(BFloat16, 512), npu(BFloat16, 10, 512), npu(BFloat16, 10)
 run_dense() = on_pass(() -> dense(W1, x, b1))

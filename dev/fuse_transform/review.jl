@@ -18,7 +18,7 @@ else
     npu(a) = NPUArray(a)
     host(a) = Array(a)
 end
-on_pass(f) = Base.ScopedValues.with(f, IRON.FUSE_PASS => true)
+on_pass(f) = f()
 bf(seed, dims...) = BFloat16.(rand(MersenneTwister(seed), Float32, dims...) .- 0.5f0)
 relu0(x) = max(x, zero(x))
 rounded(x) = Float32(BFloat16(x))

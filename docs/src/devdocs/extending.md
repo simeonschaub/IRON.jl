@@ -15,9 +15,10 @@ using BFloat16s: BFloat16
 using NNlib: relu
 
 host(T, dims...) = NPUArray{T, length(dims)}(nothing, zeros(T, dims...))
-queued(f, args...) = task_local_storage(IRON.PENDING_KEY, IRON.Statement[]) do
-    f(args...)
-    copy(IRON.pending())
+function statements_of(f, args...)
+    collected = Any[]
+    Base.ScopedValues.with(() -> f(args...), IRON.DEVICE_CODE => collected)
+    return IRON.Statement[s for run in collected if run isa Vector{IRON.Statement} for s in run]
 end
 lazy(f, args...) = Broadcast.broadcasted(f, args...)
 
@@ -94,13 +95,13 @@ julia> q = host(Float32, 64, 256);
 
 julia> normalize!(q, W, x) = @fuse q .= normalized(relu.(W * x));
 
-julia> only(queued(normalize!, q, W, x)).fused
+julia> only(statements_of(normalize!, q, W, x)).fused
 Epilogue(/(relu(x), sum(relu(x))))
 ```
 
 ## An operation with a tile kernel
 
-With the pass over typed code (`IRON.FUSE_PASS`, on by default), a package
+A package
 adds an operation without touching IRON: an
 [`IRON.Operation`](@ref) and a tile kernel. A kernel, its tiles and its grid
 are all that is needed.
@@ -192,7 +193,7 @@ place of compiling it again; with other arguments the call is an error that
 names its line.
 
 The sections below describe products and convolutions, which are part of
-IRON, and the queue, which collects statements when the pass is off.
+IRON, and the statements that their planner makes of them.
 
 ## A new kind of operation
 
@@ -226,7 +227,7 @@ places to touch, with `npu.pool` as the model:
 
 ## A new kind of producer
 
-Products and convolutions share the queue, the IR of a run, the schedule and
+Products and convolutions share the statements, the IR of a run, the schedule and
 the plan cache. A kind of producer supplies the rest through these functions
 (see [`Statement`](@ref)); `src/linalg/plan.jl` and `src/nn/plan.jl` are the
 two sets of them, and `fused_stages` (`src/fuse/tiles.jl`) has a branch for
@@ -326,7 +327,7 @@ overview does. For tile kernels, use the `@device_code_*` macros that
 
 | To see | Call |
 |---|---|
-| what a function queues, without launching | `queued(f, args...)` from the setup above |
+| the statements of a function, without launching | `statements_of(f, args...)` from the setup above |
 | the function of a statement | `statement.fused`, and its IR `statement.fused.ir` |
 | the recording of one expression | `IRON.record_expression(Broadcast.instantiate(bc))` |
 | the IR of a run before the passes | `IRON.record_run(statements)[1]` |
@@ -360,14 +361,13 @@ Where an error comes from tells which step failed:
 | `IRON: this ... has no defined contents` | `check_defined` (`src/array.jl`) | an earlier launch that was to store into the array failed |
 
 A core whose code does not fit its program memory is a
-[`ProgramOverflow`](@ref) from [`compile`](@ref). Where a launch has another
-design to fall back to, or can be split, it is not an error:
+[`ProgramOverflow`](@ref) from [`compile`](@ref). Where a launch can be
+split, or its stages can have other tiles, it is not an error:
 `ENV["JULIA_DEBUG"] = "IRON"` shows the message that says so, and what `aiecc`
 printed in builds that succeeded.
 
-Errors raised while a flush runs appear where the queue is flushed: at the end
-of the `@fuse` expression, or earlier where the host first reads one of the
-arrays.
+Errors raised while the launches of a list are made or run appear where the
+list is launched: at the end of the `@fuse` expression or function.
 
 ## Tests
 

@@ -1,4 +1,4 @@
-# `@fuse` as a pass over typed code, with `IRON.FUSE_PASS` (on by default).
+# `@fuse` as a pass over typed code.
 #
 # A fused function is inferred with an interpreter of its own
 # (`FusedInterpreter`), under whose overlays an operation on `NPUArray`s and a
@@ -22,14 +22,6 @@
 #     compile_fused(f, argtypes)        once per argument types
 #     ready_launches(stages)            once per list
 #     run_code(code, f, args)           every call
-
-"""
-    IRON.FUSE_PASS
-
-Whether a function defined with [`@fuse`](@ref) runs as the code that the pass
-over its typed code makes, which is on by default. Tile kernels run its launches.
-"""
-const FUSE_PASS = Base.ScopedValues.ScopedValue(true)
 
 # --- the front end ---------------------------------------------------------------------------
 
@@ -1488,7 +1480,7 @@ Host code is a call for which both hold:
 
 Such a function, a network called with arrays of the host, is not inferred a
 second time for the pass, which would do that for all the host code it
-calls. It runs on the queue, which has nothing to collect of it. `nothing`
+calls. It runs as it is written. `nothing`
 if the call is not known to be host code: then the pass decides.
 """
 function host_code(@nospecialize(f), @nospecialize(argtypes::Type{<:Tuple}), world::UInt)
@@ -1767,27 +1759,21 @@ function run_untyped(code::FusedCode, f::F, args::Tuple) where {F}
 end
 
 """
-    fused(raw, queued, args...)
+    fused(raw, args...)
 
-What a function definition under [`@fuse`](@ref) calls: `raw(args...)`, the
-body as it is written, compiled by the pass with `IRON.FUSE_PASS`, and
-`queued(args...)`, the body as the macro rewrote it, on the queue otherwise.
+What [`@fuse`](@ref) makes of its expression: `raw(args...)`, the expression
+or the body of the definition as it is written, as the code that the pass
+over its typed code makes of it. The dry run of a shared design and
+`@device_code_npu` take the list of the function where it would be launched
+(see `flush_recorded!`).
 """
-@inline function fused(raw::F, queued::Q, args::Vararg{Any, N}) where {F, Q, N}
-    # Also in the dry run of a shared design, which records the list of the
-    # function where it would launch it (see `flush_recorded!`).
-    FUSE_PASS[] || return fusing(queued, args...)
+@inline function fused(raw::F, args::Vararg{Any, N}) where {F, N}
     asked = FUSED_RAW[]
     asked === nothing || return (asked[] = (raw, args); nothing)
-    # A queue that is being collected, by an `@fuse` on the queue around this
-    # one or by `@device_code_npu`, takes the statements of this function as
-    # well.
-    pending() === nothing || return fusing(queued, args...)
     code = current_code(raw, args)
     code.call === nothing || return run_code(code, raw, args)
-    code.untyped && return run_untyped(code, raw, args)
-    # Code of the host only: on the queue, which has nothing to collect of it.
-    return fusing(queued, args...)
+    # Code of the host only.
+    return run_untyped(code, raw, args)
 end
 
 # A fused function called by another is part of the caller's, where the code
@@ -1797,7 +1783,7 @@ end
 Base.Experimental.@overlay FusedMethodTable @generated function inlined_call(raw::F, args::Vararg{Any, N}) where {F, N}
     return :(raw(args...))
 end
-Base.Experimental.@overlay FusedMethodTable @inline fused(raw::F, queued::Q, args::Vararg{Any, N}) where {F, Q, N} =
+Base.Experimental.@overlay FusedMethodTable @inline fused(raw::F, args::Vararg{Any, N}) where {F, N} =
     inlined_call(raw, args...)
 
 # What a process compiles before its first fused function runs, for the

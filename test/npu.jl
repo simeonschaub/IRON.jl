@@ -580,16 +580,11 @@ if npu_present()
         ints(dims...) = BFloat16.(rand(rng, -4:4, dims...))
         exact(x) = Float32.(Float64.(x))
         quiet(f) = redirect_stdio(f; stdout = devnull, stderr = devnull)
-        # The statements that `f()` queues, without running them.
-        function queued(f)
-            storage = task_local_storage()
-            storage[IRON.PENDING_KEY] = IRON.Statement[]
-            try
-                f()
-                return copy(storage[IRON.PENDING_KEY])
-            finally
-                delete!(storage, IRON.PENDING_KEY)
-            end
+        # The statements of the products of `f()`, without running them.
+        function statements_of(f)
+            collected = Any[]
+            Base.ScopedValues.with(f, IRON.DEVICE_CODE => collected)
+            return IRON.Statement[s for run in collected if run isa Vector{IRON.Statement} for s in run]
         end
 
         @testset "another sequence on a compiled design" begin
@@ -1083,7 +1078,7 @@ if npu_present()
                 out .= BFloat16.(U * X .+ G * reshape(scores, :, size(X, 2)))
                 return out
             end
-            statements = queued(() -> attend!(scores, out, K, Q, U, M, X, G))
+            statements = statements_of(() -> attend!(scores, out, K, Q, U, M, X, G))
             @test length(last(IRON.run_ir(statements))) == 1
             quiet(() -> attend!(scores, out, K, Q, U, M, X, G))
             weights = Float32.(Array(scores))
@@ -1255,7 +1250,7 @@ if npu_present()
 
         @testset "fused functions on a shared design of tile kernels" begin
             IRON.empty_plans!()
-            Base.ScopedValues.with(IRON.FUSE_PASS => true) do
+            let
                 T = BFloat16
                 d, N = 128, 16
                 X, W1, B1, W2 = ints(d, N), ints(d, d) ./ T(8), ints(d), ints(d, d) ./ T(8)
@@ -1319,9 +1314,8 @@ if npu_present()
 
         @testset "a matrix that is both factors of a product, on tile kernels" begin
             IRON.empty_plans!()
-            # The designs of `src/linalg` refuse this where the size is not whole tiles.
-            for pass in (false, true), n in (33, 64)
-                Base.ScopedValues.with(IRON.FUSE_PASS => pass) do
+            for n in (33, 64)
+                let
                     S = ints(n, n)
                     s, c = NPUArray(S), NPUArray{BFloat16}(undef, n, n)
                     product = exact(S) * exact(S)
@@ -1355,9 +1349,8 @@ if npu_present()
             results(N) = (NPUArray{BFloat16}(undef, K, N), NPUArray{BFloat16}(undef, K, N))
             # Element by element, to a step of `BFloat16`: see the layers of a network above.
             near(got, want) = all(abs.(Float32.(Array(got)) .- want) .<= abs.(want) ./ 128 .+ 1.0f-5 * maximum(abs, want))
-            # As statements of the queue, and as lists of stages of the pass over typed code.
-            for pass in (false, true)
-                Base.ScopedValues.with(IRON.FUSE_PASS => pass) do
+            begin
+                let
                     design = quiet() do
                         IRON.SharedDesign() do
                             h, (l, m) = NPUArray(noise(M, 16)), results(16)

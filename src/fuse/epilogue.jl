@@ -316,7 +316,7 @@ function calls_world(f::Epilogue)
 end
 
 # Per function: the world age it was last looked at in, and its `calls_world`
-# then. Tasks that queue statements look it up at the same time, each holding
+# then. Tasks that make statements look it up at the same time, each holding
 # `FUSED_WORLDS_LOCK`.
 const FUSED_WORLDS = Dict{UInt, Tuple{UInt, UInt}}()
 const FUSED_WORLDS_LOCK = ReentrantLock()

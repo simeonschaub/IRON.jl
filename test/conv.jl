@@ -60,11 +60,6 @@ const NNlibExt = Base.get_extension(IRON, :IRONNNlibExt)
 end
 
 @testset "@fuse and convolutions" begin
-    calls(ex) = ex isa Expr ? vcat((ex.head === :call ? [ex.args[1]] : [])..., map(calls, ex.args)...) : []
-    lazy(ex) = count(==(lazy_call), calls(IRON.fuse_products(ex, false)))
-    @test lazy(:(h = BFloat16.(maxpool(relu.(conv(x, w) .+ b), (2, 2))))) == 1
-    @test lazy(:(h .= relu.(NNlib.conv(x, w; flipped = true)))) == 1
-    @test lazy(:(h = conv(x, w))) == 0
     # `conv` of host arrays, or a function of another name, is that function's.
     @test lazy_call(+, 1, 2) == 3
     x, w = rand(Float32, 6, 6, 2, 3), rand(Float32, 3, 3, 2, 4)
@@ -85,22 +80,23 @@ end
     # A destination of `BFloat16` stores the conversion, with or without a
     # function, as if it were written; one of `Float32` stores the convolution.
     Y, Y32, bias = host_array(BFloat16, 24, 24, 6, 8), host_array(Float32, 24, 24, 6, 8), host_array(BFloat16, 1, 1, 6)
-    converted = only(queued(() -> @fuse Y .= BFloat16.(conv(X, K))))
+    converted = only(statements_of(() -> @fuse Y .= BFloat16.(conv(X, K))))
     @test string(converted.fused) == "Epilogue(BFloat16(x))"
-    @test only(queued(() -> @fuse Y .= conv(X, K))).fused === converted.fused
-    @test launch_ranges(queued(() -> @fuse Y .= conv(X, K))) == [1:1]
-    with_bias = only(queued(() -> @fuse Y .= relu.(conv(X, K) .+ bias)))
-    @test with_bias.fused === only(queued(() -> @fuse Y .= BFloat16.(relu.(conv(X, K) .+ bias)))).fused
+    @test only(statements_of(() -> @fuse Y .= conv(X, K))).fused === converted.fused
+    @test launch_ranges(statements_of(() -> @fuse Y .= conv(X, K))) == [1:1]
+    with_bias = only(statements_of(() -> @fuse Y .= relu.(conv(X, K) .+ bias)))
+    @test with_bias.fused === only(statements_of(() -> @fuse Y .= BFloat16.(relu.(conv(X, K) .+ bias)))).fused
     @test launch_ranges([with_bias]) == [1:1]
-    @test only(queued(() -> @fuse Y32 .= conv(X, K))).fused === nothing
-    @test_throws "stored as Float32, or as BFloat16" queued(() -> @fuse host_array(Int32, 24, 24, 6, 8) .= conv(X, K))
+    @test only(statements_of(() -> @fuse Y32 .= conv(X, K))).fused === nothing
+    words = host_array(Int32, 24, 24, 6, 8)
+    @test_throws "stored as Float32, or as BFloat16" statements_of(() -> @fuse words .= conv(X, K))
     @test lazy_call(conv, X, K; flipped = true).flipped
     @test_throws "stride = 2" lazy_call(conv, X, K; stride = 2)
 end
 
 @testset "convolutions of a launch with tiles of different sizes" begin
-    pooled(y, x, w, b) = queued(() -> @fuse y .= BFloat16.(maxpool(relu.(conv(x, w) .+ b), (2, 2))))
-    two(y, h, x, w1, b1, w2, b2) = queued() do
+    pooled(y, x, w, b) = statements_of(() -> @fuse y .= BFloat16.(maxpool(relu.(conv(x, w) .+ b), (2, 2))))
+    two(y, h, x, w1, b1, w2, b2) = statements_of() do
         @fuse begin
             h .= BFloat16.(maxpool(relu.(conv(x, w1) .+ b1), (2, 2)))
             y .= BFloat16.(maxpool(relu.(conv(h, w2) .+ b2), (2, 2)))
@@ -123,7 +119,7 @@ end
     end
     # Dense layers after a convolution are planned with it, for batches of
     # which a core has one tile of images or none.
-    network(p, h, d, x, w, b, W1, c1, W2, c2) = queued() do
+    network(p, h, d, x, w, b, W1, c1, W2, c2) = statements_of() do
         @fuse begin
             h .= BFloat16.(maxpool(relu.(conv(x, w) .+ b), (2, 2)))
             d .= BFloat16.(relu.(W1 * reshape(h, 576, :) .+ c1))
@@ -150,7 +146,7 @@ end
     )
     hidden, result = host_array(BFloat16, 120, N), host_array(Float32, 10, N)
     b1, weights2, b2 = host_array(BFloat16, 120), host_array(BFloat16, 10, 120), host_array(BFloat16, 10)
-    dense = queued() do
+    dense = statements_of() do
         @fuse begin
             hidden .= BFloat16.(relu.(weights * reshape(images, 256, :) .+ b1))
             result .= weights2 * hidden .+ b2
@@ -271,7 +267,7 @@ end
     # The first of these convolutions reads `A`, which the second stores.
     A, B = host_array(BFloat16, 12, 12, 1, 1), host_array(BFloat16, 12, 12, 4, 1)
     W1, W2 = host_array(BFloat16, 1, 1, 1, 4), host_array(BFloat16, 1, 1, 4, 1)
-    back = queued() do
+    back = statements_of() do
         @fuse begin
             B .= BFloat16.(conv(A, W1))
             A .= BFloat16.(conv(B, W2))
@@ -284,7 +280,7 @@ end
         # whose stand-in would be filled before the launch. One to the size it
         # has is the array itself.
         D = host_array(BFloat16, 24, 6, 1, 1)
-        alias = queued() do
+        alias = statements_of() do
             @fuse begin
                 B .= BFloat16.(conv(A, W1))
                 D .= BFloat16.(conv(reshape(B, 24, 6, 4, 1), W2))
@@ -293,7 +289,7 @@ end
         @test launch_ranges(alias) == [1:1, 2:2]
         # Batches that are run as they are read the buffer itself.
         A64, B64 = host_array(BFloat16, 12, 12, 1, 64), host_array(BFloat16, 12, 12, 4, 64)
-        direct = queued() do
+        direct = statements_of() do
             @fuse begin
                 B64 .= BFloat16.(conv(A64, W1))
                 A64 .= BFloat16.(conv(reshape(B64, 12, 12, 4, 64), W2))
@@ -304,7 +300,7 @@ end
         # with kernels that an earlier one computes is a launch of its own.
         X, V = host_array(BFloat16, 3, 3, 1, 4), host_array(BFloat16, 1, 1, 1, 2)
         K, images, Y = host_array(BFloat16, 3, 3, 2, 4), host_array(BFloat16, 8, 8, 2, 4), host_array(BFloat16, 6, 6, 4, 4)
-        computed = queued() do
+        computed = statements_of() do
             @fuse begin
                 K .= BFloat16.(conv(X, V))
                 Y .= BFloat16.(conv(images, K))
@@ -314,14 +310,15 @@ end
     finally
         empty!(IRON.SCHEDULES)
     end
-    @test_throws "or a `reshape` of one" queued(() -> @fuse reshape(B, 12, 12, 4, 1) .= BFloat16.(conv(B, host_array(BFloat16, 1, 1, 4, 4))))
+    W44 = host_array(BFloat16, 1, 1, 4, 4)
+    @test_throws "or a `reshape` of one" copyto!(reshape(B, 12, 12, 4, 1), Broadcast.instantiate(Broadcast.broadcasted(BFloat16, lazy_call(conv, B, W44))))
 end
 
 @testset "convolutions that are too much code together" begin
     # A core holds the code of every convolution of its launch.
     X, H, Y = host_array(BFloat16, 12, 12, 4, 8), host_array(BFloat16, 12, 12, 4, 8), host_array(BFloat16, 12, 12, 4, 8)
     W1, W2 = host_array(BFloat16, 1, 1, 4, 4), host_array(BFloat16, 1, 1, 4, 4)
-    pair = queued() do
+    pair = statements_of() do
         @fuse begin
             H .= BFloat16.(conv(X, W1))
             Y .= BFloat16.(conv(H, W2))

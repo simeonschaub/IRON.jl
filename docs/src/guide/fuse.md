@@ -67,10 +67,6 @@ The products run when the function returns. Errors appear there too.
 
 ## What a fused function holds
 
-This section holds with `IRON.FUSE_PASS` on, which it is by default; without
-it a function under `@fuse` holds any code, and what it collected also runs
-as soon as the host needs one of the arrays.
-
 A function under `@fuse` holds:
 
 - stores of matrix products, convolutions and broadcasts over arrays of the

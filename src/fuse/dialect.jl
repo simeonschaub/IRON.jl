@@ -174,7 +174,7 @@ is loaded.
 | `npu.pool` | `x` | `window` | the largest of each `window x window` elements |
 | `npu.narrow` | `x`, `shift` | | `Int32` shifted, rounded and saturated to `Int8` |
 
-and of what a `@fuse` expression queues, in which the arrays are the arguments
+and of a run of statements, in which the arrays are the arguments
 of the IR (see `launch.jl`):
 
 | Kind | Operands | Attributes | Result |

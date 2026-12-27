@@ -199,7 +199,7 @@ end
     @test call_compiled_code(quantized.call, pass_quantized!, r8, (y8, W8, x8, b32, 4)) === y8
     @test occursin("RefValue{Type{Int8}}", string(only(r8.kinds)))
 
-    two = Base.ScopedValues.with(IRON.FUSE_PASS => true) do
+    two = let
         IRON.fused_code(pass_fused_two, W, pass_array(BFloat16, 8, 8), x, b)
     end
     @test length(two.stages) == 2 && occursin("kept = true", two.stages[1])
@@ -242,12 +242,12 @@ pass_shadowed(n) = n
     # captures none.
     expansion = @macroexpand @fuse y .= BFloat16.(pass_relu.(W * x .+ b))
     raw = expansion.args[2]
-    @test Meta.isexpr(raw, :->) && raw.args[1] == :((y, W, x, b)) && expansion.args[4:end] == [:y, :W, :x, :b]
+    @test Meta.isexpr(raw, :->) && raw.args[1] == :((y, W, x, b)) && expansion.args[3:end] == [:y, :W, :x, :b]
 
     y, W, x, b = pass_array(BFloat16, 8, 4), pass_array(BFloat16, 8, 16), pass_array(BFloat16, 16, 4), pass_array(BFloat16, 8)
     function asked(f)
         raw = Ref{Any}(nothing)
-        Base.ScopedValues.with(f, IRON.FUSE_PASS => true, IRON.FUSED_RAW => raw)
+        Base.ScopedValues.with(f, IRON.FUSED_RAW => raw)
         return raw[]
     end
     # An expression in a function: the variables are those of the function.
@@ -273,7 +273,7 @@ pass_shadowed(n) = n
     @test IRON.may_hold_arrays(Tuple{typeof(y)}, 0) && IRON.may_hold_arrays(Tuple{@NamedTuple{W::typeof(W)}}, 0)
     @test IRON.may_hold_arrays(Tuple{Vector{Any}}, 0) && IRON.may_hold_arrays(Tuple{Core.Box}, 0)
     A, X = rand(Float32, 4, 4), rand(Float32, 4, 4)
-    on_host = Base.ScopedValues.with(IRON.FUSE_PASS => true) do
+    on_host = let
         @fuse pass_relu.(A * X .- 0.5f0)
     end
     @test on_host == pass_relu.(A * X .- 0.5f0)
@@ -283,7 +283,7 @@ pass_shadowed(n) = n
     # of a device.
     if !npu_present()
         square, c33 = pass_array(BFloat16, 33, 33), pass_array(Float32, 33, 33)
-        Base.ScopedValues.with(IRON.FUSE_PASS => true) do
+        let
             @test_throws "an error of planning the stage at" @fuse c33 .= square * square
         end
         @test occursin("did not complete", something(c33.undefined, ""))
@@ -297,7 +297,7 @@ pass_shadowed(n) = n
     @test occursin("@isdefined", string(block)) || occursin("isdefined", string(block))
 end
 
-# A sum of products under a function: one stage, as the queue has it.
+# A sum of products under a function: one stage.
 function pass_summed!(y, A, x, B, z, b)
     y .= BFloat16.(pass_relu.(A * x .+ B * z .+ b))
     return y
@@ -421,14 +421,14 @@ function pass_lists(f)
     lists = Any[]
     IRON.LISTS_ONLY[] = lists
     try
-        result = Base.ScopedValues.with(f, IRON.FUSE_PASS => true)
+        result = f()
         return result, lists
     finally
         IRON.LISTS_ONLY[] = nothing
     end
 end
 # The code that the pass makes of the fused function `f` for `args`.
-pass_code(f, args...) = Base.ScopedValues.with(() -> IRON.fused_code(f, args...), IRON.FUSE_PASS => true)
+pass_code(f, args...) = IRON.fused_code(f, args...)
 @fuse pass_called!(y, W, x) = (y .= BFloat16.(W * x); y)
 
 @testset "compiled fused code is of the session" begin
@@ -460,7 +460,7 @@ pass_code(f, args...) = Base.ScopedValues.with(() -> IRON.fused_code(f, args...)
                     y, W, x = array(8, 4), array(8, 16), array(16, 4)
                     IRON.LISTS_ONLY[] = Any[]
                     try
-                        Base.ScopedValues.with(IRON.FUSE_PASS => true) do
+                        let
                             layer!(y, W, x) === y && layer!(y, W, x) === y
                         end
                     finally
@@ -751,7 +751,7 @@ end
     # An error of planning names the line of the stage.
     cube, stored = pass_array(BFloat16, 4, 4, 4), pass_array(BFloat16, 4, 4, 4)
     message = try
-        Base.ScopedValues.with(() -> pass_cube!(stored, cube), IRON.FUSE_PASS => true)
+        pass_cube!(stored, cube)
         ""
     catch e
         sprint(showerror, e)
@@ -759,8 +759,8 @@ end
     @test occursin("one over matrices", message) && occursin("the stage at $(@__FILE__):", message)
 end
 
-# What ran on the queue with the pass on: arrays made inside of a matrix of
-# the host, global arrays, and a signature that takes an argument apart.
+# Arrays made inside of a matrix of the host, global arrays, and a signature
+# that takes an argument apart.
 const PASS_GLOBAL_W = pass_array(BFloat16, 8, 8)
 @fuse pass_uploads(A) = (v = NPUArray(A); BFloat16.(v * v))
 @fuse pass_of_globals() = BFloat16.(PASS_GLOBAL_W * PASS_GLOBAL_W)
@@ -1176,7 +1176,7 @@ pass_dims(W, x, d) = BFloat16.(sum(W * x; dims = d))
     @test_throws r"`sum` at .*fuse_pass.jl:\d+ has `dims` that are not the constant 1" compile_fused(pass_dims, typeof((W, x, 1)))
 end
 
-# What the test of the queue's run as IR stated of lists of stages.
+# Functions whose stages share a launch, or do not.
 @fuse function pass_dependent!(h, W, u, x)
     v = BFloat16.(W * u)
     h .= BFloat16.(W * x .+ v)
@@ -1528,7 +1528,7 @@ end
 @fuse pass_shared_plain!(y, x) = (y .= BFloat16.(pass_relu0.(x)); y)
 
 @testset "shared designs of fused functions" begin
-    switches(f) = Base.ScopedValues.with(f, IRON.FUSE_PASS => true)
+    switches(f) = f()
     N = 16
     x, W = pass_array(BFloat16, 64, N), pass_array(BFloat16, 64, 64)
     ls = (PassDense(W, pass_relu0), PassDense(pass_array(BFloat16, 64, 64), identity), PassDense(W, pass_relu0))

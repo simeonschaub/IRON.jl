@@ -7,8 +7,8 @@
 """
     IRON.ProductPlanner()
 
-The planner of the stages of matrix products, convolutions and poolings: the
-launches that `@fuse` makes of them as statements of its queue.
+The planner of the stages of matrix products, convolutions and poolings: it
+makes [`Statement`](@ref)s of them, and the launches of those (`schedule`).
 """
 struct ProductPlanner <: StagePlanner end
 
@@ -48,14 +48,15 @@ only_row_vectors(x::Unevaluated, columns::Int) = only_row_vectors(x.broadcast, c
 only_row_vectors(x::ColumnReduction, columns::Int) = only_row_vectors(x.x, columns)
 only_row_vectors(@nospecialize(x), columns::Int) = true
 
-# Store the stage `dest = x` the way the queue takes it.
+# Store the stage `dest = x` as a statement: see `queued_statements`.
 enqueue_stage!(dest::NPUArray, p::MatMul) = fused_matmul!(dest, nothing, p, NPUArray[])
 enqueue_stage!(dest::NPUArray, c::Conv) = fused_conv!(dest, nothing, c, Any[])
 enqueue_stage!(dest::NPUArray, p::Pooled) = copyto!(dest, Broadcast.broadcasted(identity, p))
 enqueue_stage!(dest::NPUArray, x::Unevaluated) = copyto!(dest, x.broadcast)
 enqueue_stage!(dest::NPUArray, bc::Broadcast.Broadcasted) = copyto!(dest, bc)
 
-# The statements that the queue has for `stages`.
+# The statements of `stages`: what storing each makes, collected in place of
+# being run.
 function queued_statements(stages)
     storage = task_local_storage()
     outer = get(storage, PENDING_KEY, nothing)
@@ -124,5 +125,6 @@ function plan_stages(::ProductPlanner, stages, before::Int)
     return planned
 end
 
-# Stages that tile kernels do not run are statements of the queue.
+# Stages without launches here run as statements, which are scheduled again
+# where a launch turns out to have no plan (see `run_statements!`).
 unplanned!(::ProductPlanner, stages) = run_statements!(queued_statements(stages))

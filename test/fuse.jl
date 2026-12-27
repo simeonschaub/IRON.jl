@@ -131,8 +131,7 @@ end
     @test RegionIR.kind(scratch, RegionIR.defining_op(scratch, y)) == k"core.if"
 end
 
-# States the designs of `src/linalg` and `src/nn` and the queue of statements.
-Base.ScopedValues.@with IRON.FUSE_PASS => false @testset "a run of products and convolutions as IR" begin
+@testset "a run of products and convolutions as IR" begin
     host(T, dims...) = IRON.NPUArray{T, length(dims)}(nothing, zeros(T, dims...))
     lazy(f, args...) = Broadcast.broadcasted(f, args...)
     function layer(c, W, h, f)
@@ -148,7 +147,7 @@ Base.ScopedValues.@with IRON.FUSE_PASS => false @testset "a run of products and 
         # The same vector again, and a number that the cores take at run time.
         layer(h2, W2, h1, q -> lazy(BFloat16, lazy(*, lazy(fuse_relu, lazy(+, q, b1)), 0.5f0))),
         IRON.Statement(nothing, logits, IRON.MatMul(W3, h2), Any[]),
-        layer(p, W3, h2, q -> IRON.column_softmax(IRON.unevaluated.(lazy(+, q, b3))).broadcast),
+        layer(p, W3, h2, q -> IRON.column_softmax(unevaluated.(lazy(+, q, b3))).broadcast),
     ]
     ir, arrays, numbers = IRON.record_run(ops)
     RegionIR.verify(ir)
@@ -235,13 +234,12 @@ Base.ScopedValues.@with IRON.FUSE_PASS => false @testset "a run of products and 
     # A tile kernel loads the arguments of a function as it loads the
     # operands: where the stage before left them.
     @test length(last(IRON.run_ir(dependent))) == 1
-    # What an expression queues, as IR, without running it.
+    # The launches of an expression, as IR, without running them.
     printed(f) = (io = IOBuffer(); IRON.@device_code_npu io = io f(); String(take!(io)))
     shown = printed(() -> @fuse h1 .= fuse_relu.(W1 * x .+ b1))
     @test occursin("npu.launch", shown) && occursin("nputile.stage", shown)
     @test_throws "has no defined contents" Array(h1)
-    @test occursin("queues no matrix products", printed(() -> nothing))
-    @test_throws "is in an `@fuse` expression" @fuse(printed(() -> nothing))
+    @test occursin("has no matrix products", printed(() -> nothing))
     function with(build, types...)
         ir = RegionIR.IR(Any[Nothing, types...])
         RegionIR.setlayer!(ir, NPUTypes())
@@ -267,7 +265,7 @@ end
         return IRON.Statement(fused, c, IRON.MatMul(W, h), arguments)
     end
     biased(b) = q -> lazy(BFloat16, lazy(+, q, b))
-    softmax_of(b) = q -> IRON.column_softmax(IRON.unevaluated.(lazy(+, q, b))).broadcast
+    softmax_of(b) = q -> IRON.column_softmax(unevaluated.(lazy(+, q, b))).broadcast
     # The calls of tile kernels of the launches of a run: template, tiles and grid.
     constant(stage) = only(T for T in stage.kernel.argtypes.parameters if T <: IRON.NPUTile.Constant).parameters[2]
     launches(statements) = IRON.launches_of(statements)

@@ -29,17 +29,21 @@ end
 
 ```text
  source          @fuse function classify!(...) ... end           src/linalg/fusion.jl
-    |  the macro rewrites products and calls, and wraps the body in `fusing`
+    |  the macro makes the body a function and calls `fused` with it
     v
- lazy objects    MatMul, Conv, Broadcasted, Unevaluated, ...     src/linalg/fusion.jl, src/nn/conv.jl
-    |  `.=` materializes a broadcast: `copyto!` -> `fuse` -> `recorded`
+ typed code      the body, inferred with overlays under which    src/fuse/program.jl
+    |            an operation on `NPUArray`s is a stage
+    |  `compile_fused`: a stage becomes a call that writes it to a list
     v
- Epilogue        the function of one product, as IR              src/fuse/record.jl, epilogue.jl
-    |  `enqueue!` of a `Statement`                               caches: RECORDED, EPILOGUES
+ list of stages  a destination and a lazy expression each:       src/fuse/transform.jl, stages.jl
+    |            `MatMul`, `Conv`, `Broadcasted`, `Unevaluated`, ...
+    |  `flush_recorded!` when the function returns: the planner   cache: the entries of the function
+    |  of products makes a `Statement` of each stage
     v
- queue           the statements of the expression                src/fuse/launch.jl
-    |  `flush!` -> `schedule`: `record_run`, `fuse!`,            cache: SCHEDULES
-    |  `partition!`, `RegionIR.verify`
+ statements      `fuse` -> `recorded`: the `Epilogue`, the       src/fuse/products.jl, record.jl,
+    |            function of one product, as IR                  epilogue.jl; caches: RECORDED, EPILOGUES
+    |  `schedule`: `record_run`, `fuse!`, `partition!`,          cache: SCHEDULES
+    |  `RegionIR.verify`
     v
  launches        `Launch`es of `StageInfo`s, each with the       src/fuse/tiles.jl
     |            calls of its tile kernels (a `TileRun`)
@@ -52,9 +56,9 @@ end
  NPU             XRT runs the instructions on the design         src/runtime.jl
 ```
 
-Everything up to the plan runs once for a kind of program. A call that finds
-its statements in the caches goes from the queue to `run_launch!` with a few
-dictionary lookups.
+Everything up to the plan runs once for a kind of program. A call that writes
+the list of the call before it runs the launches that were made for that list
+on its own arrays, without making statements at all.
 
 Most steps need no NPU and no toolchain. The examples below run on arrays
 that have no device buffer, which is how the tests make them:
@@ -68,34 +72,58 @@ W2, b2 = host(BFloat16, 10, 512), host(BFloat16, 10)
 x, h, p = host(BFloat16, 784, N), host(BFloat16, 512, N), host(Float32, 10, N)
 ```
 
-## The macro and the lazy objects
+## The macro and the pass
 
-[`@fuse`](@ref) changes two things in its expression. A product that is an
-operand of a broadcast becomes a call of [`lazy_product`](@ref), which gives a
-[`MatMul`](@ref) for `NPUArray` matrices and `a * b` for anything else. A call
-of a function with such an expression as an argument becomes a call of
-`unevaluated_call`, which hands the function the expression before it is
-computed if the function says it can take it ([`fuses`](@ref)). The whole
-expression, or the body of a function, runs inside [`fusing`](@ref):
+[`@fuse`](@ref) makes its expression, or the body of a function definition, a
+function of the variables it uses, and calls `fused` with it:
 
 ```julia-repl
 julia> Base.remove_linenums!(@macroexpand @fuse p .= softmax(W2 * h .+ b2; dims = 1))
-:((IRON.fusing)((()->begin
-              p .= (IRON.unevaluated_call)(softmax, (IRON.unevaluated).((IRON.lazy_product)(W2, h) .+ b2); dims = 1)
-          end)))
+(IRON.fused)(((p, W2, h, b2)->begin
+            p .= softmax(W2 * h .+ b2; dims = 1)
+        end), p, W2, h, b2)
 ```
 
-From here on Julia's broadcasting does the work. A `MatMul` has the broadcast
-style [`MatMulStyle`](@ref), so `BFloat16.(relu.(MatMul .+ b1))` is a
-`Broadcasted` tree with the product as a leaf, and nothing is computed until it
-is materialized. The objects that can stand in such a tree:
+`fused` compiles that function once for the types of its arguments
+(`compile_fused`, in `src/fuse/program.jl`). The function is inferred with an
+interpreter of its own, under whose overlays an operation on `NPUArray`s, a
+product, a convolution or a broadcast over them, is a call that stands for
+the array with its result. The pass over the typed code then
 
-| Object | Made by | Stands for |
+- makes every such call a *stage* with the expression that it computes,
+- puts a stage whose array nothing else uses into the stage that uses it,
+- checks that all other code computes sizes and numbers only, and
+- replaces every stage by a call that writes it to the list of the task.
+
+[The pass of `@fuse` over typed code](@ref) lists the functions that do this.
+A function that has no stages, such as one called with arrays of the host,
+runs as it is written.
+
+When the function returns, its list is launched (`flush_recorded!`, in
+`src/fuse/transform.jl`). A list is the types of its stages, the sizes of
+their arrays and the numbers that are compiled in. If it is the list of an
+earlier call, the launches that were made for it run on the arrays of this
+call. A new list makes its launches (`ready_launches`): stages that follow each
+other and have the same planner are planned together, and the planner of
+products and convolutions (`ProductPlanner`) makes a statement of each stage,
+which the rest of this page follows.
+
+A product or a broadcast over `NPUArray`s outside of `@fuse` is a list of one
+stage.
+
+## The expression of a stage
+
+The expression of a stage is a tree of lazy objects. A [`MatMul`](@ref) has
+the broadcast style [`MatMulStyle`](@ref), so `BFloat16.(relu.(MatMul .+ b1))`
+is a `Broadcasted` tree with the product as a leaf. The objects that can stand
+in such a tree:
+
+| Object | Made for | Stands for |
 |---|---|---|
-| [`MatMul`](@ref) | `lazy_product` | a matrix product |
-| [`Conv`](@ref) | [`lazy_call`](@ref) of `NNlib.conv` | a convolution |
-| `Broadcast.Broadcasted` | Julia, for `f.(...)` | an elementwise function |
-| [`Unevaluated`](@ref) | [`unevaluated`](@ref) | a broadcast as an array, for a function such as `softmax` to take |
+| [`MatMul`](@ref) | `A * B` | a matrix product |
+| [`Conv`](@ref) | `NNlib.conv` | a convolution |
+| `Broadcast.Broadcasted` | `f.(...)` | an elementwise function |
+| [`Unevaluated`](@ref) | an argument of a function such as `softmax` | a broadcast as an array, for the function to take |
 | [`ColumnReduction`](@ref) | `sum` and `maximum` with `dims = 1` | a value per column of a product |
 | [`Pooled`](@ref) | `NNlib.maxpool` | the pooling of a convolution |
 
@@ -103,10 +131,10 @@ is materialized. The objects that can stand in such a tree:
 [`column_softmax`](@ref). It builds the softmax from broadcasts and two
 `ColumnReduction`s and returns an `Unevaluated` again.
 
-Storing such a tree into an `NPUArray` with `.=`, or copying it, calls
+The planner stores the tree of a stage into its destination, which calls
 `copyto!` for the style. That splits the tree with [`fuse`](@ref) (or
 [`fuse_conv`](@ref)) into the function, the product and the arguments of the
-function, and queues the result.
+function, and makes a statement of them.
 
 ## Recording an expression
 
@@ -121,7 +149,7 @@ body calls the Julia functions on vectors of 16 elements (the lanes of a
 ```julia-repl
 julia> lazy(f, args...) = Broadcast.broadcasted(f, args...);
 
-julia> layer = Broadcast.instantiate(lazy(BFloat16, lazy(relu, lazy(+, IRON.lazy_product(W1, x), b1))));
+julia> layer = Broadcast.instantiate(lazy(BFloat16, lazy(relu, lazy(+, IRON.MatMul(W1, x), b1))));
 
 julia> e, v = IRON.record_expression(layer);
 
@@ -179,25 +207,25 @@ element type it stores), and its operations become code of the cores.
 `show` prints an `Epilogue` as an expression of `x`, the product, and `a1`,
 `a2`, ..., the arguments: `Epilogue(BFloat16(relu(+(x, a1))))` for the layer.
 
-## The queue and the IR of a run
+## Statements and the IR of a run
 
 `copyto!` ends in `fused_matmul!` or `fused_conv!`, which check the destination
-and queue a [`Statement`](@ref): the destination, the lazy product, the
-`Epilogue` (or `nothing`) and its arguments. `enqueue!` appends it to the queue
-of the task if `fusing` made one, and runs it at once otherwise. The queue is
-run by [`flush!`](@ref) when the expression ends, and before anything on the
-host reads or writes an `NPUArray`.
+and make a [`Statement`](@ref): the destination, the lazy product, the
+`Epilogue` (or `nothing`) and its arguments. The planner collects the
+statements of the stages it was given (`queued_statements`).
 
-A queue that already exists is only added to. That gives a way to see what a
-function queues without running it:
+[`@device_code_npu`](@ref) collects the statements of every list in place of
+launching it, and prints their IR. The same switch gives the statements of a
+function without running it:
 
 ```julia
-queued(f, args...) = task_local_storage(IRON.PENDING_KEY, IRON.Statement[]) do
-    f(args...)
-    copy(IRON.pending())
+function statements_of(f, args...)
+    collected = Any[]
+    Base.ScopedValues.with(() -> f(args...), IRON.DEVICE_CODE => collected)
+    return IRON.Statement[s for run in collected if run isa Vector{IRON.Statement} for s in run]
 end
 
-statements = queued(classify!, p, h, x, W1, b1, W2, b2)
+statements = statements_of(classify!, p, h, x, W1, b1, W2, b2)
 ```
 
 The `kind` of a statement is what identifies it but for its arrays: the kind of
@@ -205,9 +233,9 @@ producer, the key of its function, the world age of the code that the function
 calls, the element types and the sizes. The key is a hash that only holds
 within a session.
 
-[`schedule`](@ref) turns the statements of a flush, a *run*, into launches. It
+[`schedule`](@ref) turns the statements of a list, a *run*, into launches. It
 looks the run up by the kinds of its statements and by how the arrays connect
-them. The first time, it builds the IR of the run and lets three passes work on
+them. The first time, it builds the IR of the run and lets these passes work on
 it ([`run_ir`](@ref)):
 
 1. [`record_run`](@ref) makes the arrays of the run the arguments of the IR,
@@ -222,40 +250,58 @@ it ([`run_ir`](@ref)):
    it stands.
 3. [`partition!`](@ref) groups consecutive stages into `npu.launch`es. It is
    greedy: a launch grows by the next stage as long as `shares_launch` accepts
-   the group. That function refuses a group of both products and convolutions,
-   and otherwise asks the kind of producer whether it has a layout for the
-   group (`fits_launch`).
+   the group: tile kernels compute each of its stages, and all of them as one
+   launch (`fused_launch`).
+4. The stages of each launch become calls of tile kernels, `nputile.stage`s
+   (`lower_launch!`, see the section on stages below). A stage that no tile
+   kernel computes is an error that says why (`launch_refusal`).
 
 `RegionIR.verify` then checks the result against the rules of the dialect. A
 problem here is a bug in IRON, not in the user's program. The lines of the
-`npu` operations of the finished IR:
+`npu` operations after the second pass:
 
 ```julia
 outline(ir) = foreach(println, filter(contains(r"npu\.\w+ "), split(sprint(show, MIME"text/plain"(), ir), '\n')))
 ```
 
 ```julia-repl
-julia> outline(first(IRON.run_ir(statements)))
-  #33: npu.launch {
-      #29: %40 = npu.stage %2, %3, %4, %5 {producer = :matmul, fused = 0xc981c0efec4f5af5} :: Arr{BFloat16, 2} {
-          %9 = npu.matmul %41, %42 {size = (512, 784, 1024)} :: Arr{Float32, 2}
-          %10 = npu.argument %43 {index = 2} :: Arr{BFloat16, 1}
-          #3: %11 = npu.map %9, %10 {bcast = (:elem, :row)} :: Arr{BFloat16, 2} {
-          %17 = npu.store %11, %44 :: Arr{BFloat16, 2}
-      #31: %45 = npu.stage %6, %40, %7, %8 {producer = :matmul, fused = 0x39f9711a74cde7e4} :: Arr{Float32, 2} {
-          %18 = npu.matmul %46, %47 {size = (10, 512, 1024)} :: Arr{Float32, 2}
-          %19 = npu.argument %48 {index = 2} :: Arr{BFloat16, 1}
-          #11: %20 = npu.map %18, %19 {bcast = (:elem, :row)} :: Arr{Float32, 2} {
-          %24 = npu.reduce_cols %20 {op = max} :: Arr{Float32, 2}
-          #15: %25 = npu.map %20, %24 {bcast = (:elem, :col)} :: Arr{Float32, 2} {
-          %31 = npu.reduce_cols %25 {op = +} :: Arr{Float32, 2}
-          #21: %32 = npu.map %31 {bcast = (:col,)} :: Arr{Float32, 2} {
-          #24: %35 = npu.map %25, %32 {bcast = (:elem, :col)} :: Arr{Float32, 2} {
-          %39 = npu.store %35, %49 :: Arr{Float32, 2}
+julia> ir, = IRON.record_run(statements); IRON.fuse!(ir);
+
+julia> outline(ir)
+  #29: %40 = npu.stage %2, %3, %4, %5 {producer = :matmul, fused = 0x45547d02f687cc10} :: Arr{BFloat16, 2} {
+      %9 = npu.matmul %41, %42 {size = (512, 784, 1024)} :: Arr{Float32, 2}
+      %10 = npu.argument %43 {index = 2} :: Arr{BFloat16, 1}
+      #3: %11 = npu.map %9, %10 {bcast = (:elem, :row)} :: Arr{BFloat16, 2} {
+      %17 = npu.store %11, %44 :: Arr{BFloat16, 2}
+  #31: %45 = npu.stage %6, %40, %7, %8 {producer = :matmul, fused = 0x653d2e622c6935ad} :: Arr{Float32, 2} {
+      %18 = npu.matmul %46, %47 {size = (10, 512, 1024)} :: Arr{Float32, 2}
+      %19 = npu.argument %48 {index = 2} :: Arr{BFloat16, 1}
+      #11: %20 = npu.map %18, %19 {bcast = (:elem, :row)} :: Arr{Float32, 2} {
+      %24 = npu.reduce_cols %20 {op = max} :: Arr{Float32, 2}
+      #15: %25 = npu.map %20, %24 {bcast = (:elem, :col)} :: Arr{Float32, 2} {
+      %31 = npu.reduce_cols %25 {op = +} :: Arr{Float32, 2}
+      #21: %32 = npu.map %31 {bcast = (:col,)} :: Arr{Float32, 2} {
+      #24: %35 = npu.map %25, %32 {bcast = (:elem, :col)} :: Arr{Float32, 2} {
+      %39 = npu.store %35, %49 :: Arr{Float32, 2}
 ```
 
-Both layers are one launch: they have the same number of columns, and the
-second stage reads `%40`, what the first stores, through its host buffer.
+The finished IR, which [`@device_code_npu`](@ref) prints as well:
+
+```julia-repl
+julia> first(IRON.run_ir(statements))
+IR ^1(%1::Nothing, %2::Arr{BFloat16, 2}, %3::Arr{BFloat16, 2}, %4::Arr{BFloat16, 1}, %5::Arr{BFloat16, 2}, %6::Arr{BFloat16, 2}, %7::Arr{BFloat16, 1}, %8::Arr{Float32, 2}) {
+  #33: npu.launch {
+    ^9:
+      %50 = nputile.stage %5, %2, %3, 13, 8, %4, 4, 8 {kernel = 0x0000000000000068, template = nothing, arguments = 6, axes = 2, stores = (1,)} :: Arr{BFloat16, 2}
+      %51 = nputile.stage %8, %6, %50, 8, %7, 32 {kernel = 0x0000000000000069, template = nothing, arguments = 5, axes = 1, stores = (1,)} :: Arr{Float32, 2}
+      core.yield
+  }
+  core.return nothing
+}
+```
+
+Both layers are one launch: the second stage reads `%50`, what the first
+stores, through its host buffer.
 
 **Stale contents.** The stages of a launch run one after another on the
 buffers themselves, so a stage reads what the ones before it stored. What the

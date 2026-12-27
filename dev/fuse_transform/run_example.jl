@@ -1,8 +1,9 @@
-# An example of `examples/` with the switches of IRON on or off:
-#   run_example.jl build on|off|tiles FILE  NPU hidden: builds the designs it needs, launches nothing,
-#                                      and goes on where the example finds wrong values
-#   run_example.jl npu on|off FILE     runs it on the NPU as `IRON_RUN=1` does
-# and prints how many launches it made.
+# An example of `examples/`:
+#   run_example.jl build on FILE   NPU hidden: builds the designs it needs, launches nothing,
+#                                  and goes on where the example finds wrong values
+#   run_example.jl npu on FILE     runs it on the NPU as `IRON_RUN=1` does
+# and prints how many launches it made. The second argument named switches of
+# IRON while it had some, and is only printed.
 using IRON
 const MODE, SWITCHES, FILE = ARGS[1], ARGS[2], ARGS[3]
 ENV["IRON_RUN"] = "1"
@@ -46,7 +47,8 @@ if MODE == "npu"
 end
 # The examples run their program when they are the file that Julia was started with.
 @eval Base PROGRAM_FILE = $(abspath(FILE))
-const switches = SWITCHES == "on" ? (IRON.FUSE_PASS => true,) : SWITCHES == "tiles" ? () : ()
+# IRON has no switches left to turn on: the second argument is only printed.
+const switches = ()
 start = time()
 # The file statement by statement, and the statements of an `if` at top level
 # (the part that runs the example) one by one, so that an error in one part

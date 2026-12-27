@@ -125,8 +125,6 @@ NPUArray(c::Union{Conv, Pooled}) = copy(c)
 Base.Array(c::Union{Conv, Pooled}) = Array(copy(c))
 Base.collect(c::Union{Conv, Pooled}) = Array(c)
 
-evaluated(x::LazyImages) = copy(x)
-
 """
     lazy_call(f, args...; kwargs...)
 

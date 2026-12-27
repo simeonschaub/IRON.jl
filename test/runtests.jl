@@ -8,6 +8,15 @@ import DLFP8Types, Microfloats
 using Random: Xoshiro
 using Test
 
+# A broadcast expression over a product or a convolution as the array that a
+# function such as `softmax` takes, not computed: `unevaluated.(W * x .+ b)`.
+struct NotComputed{X}
+    x::X
+end
+unevaluated(x) = x
+Base.Broadcast.broadcasted(::typeof(unevaluated), x) = NotComputed(x)
+Base.Broadcast.materialize(u::NotComputed) = IRON.unevaluated_value(u.x)
+
 const Buf = Tile{Int32, Tuple{1024}}
 
 # A 7-bit microfloat, for packed storage with a single spare bit per byte.
