@@ -1,20 +1,9 @@
-# Compiling generated MLIR to an NPU xclbin + instruction stream.
-#
-# This is the Python-free replacement for the compile half of `aie.iron.jit`.
-# The whole toolchain comes from JLL artifacts, so nothing outside Julia's
-# package depot is needed -- no MLIR-AIE checkout, no ironenv:
-#
-#   * `mlir_aie_jll` ships the native `aiecc` compile driver (plus `aie-opt` /
-#     `aie-translate`). `aiecc` orchestrates the full lowering, links bootgen for
-#     PDI generation, and packages the xclbin -- everything the Python `aiecc.py`
-#     did, in one executable.
-#   * `AIE_LLVM_Toolchain_jll` ships the AIE LLVM fork (`clang`/`lld`/`llc`/`opt`) that `aiecc`
-#     shells out to for per-core code generation. It is handed to `aiecc` via
-#     `--peano=<dir>`; Peano is `aiecc`'s default core compiler, and the
-#     chess/xchesscc path (which needs the proprietary Vitis toolchain) is opt-in.
-#
-# The outputs requested are `aiecc`'s instruction-sequence + xclbin flow
-# (`--get-npu-insts --get-xclbin`, see `tools/aiecc/README.md` in MLIR-AIE).
+# Compiling generated MLIR to an xclbin and the instructions of its runtime
+# sequence. The toolchain is two JLL packages: `mlir_aie_jll` has `aiecc`, which
+# lowers the design and packages the xclbin, and `AIE_LLVM_Toolchain_jll` has
+# Peano, the LLVM that `aiecc` compiles the code of the cores with
+# (`--peano=<dir>`). `aiecc` is asked for both outputs (`--get-npu-insts
+# --get-xclbin`, see `tools/aiecc/README.md` in MLIR-AIE).
 
 # The name `aiecc` gives the xclbin's kernel by default (we do not pass
 # `--xclbin-kernel-name`); the runtime opens the kernel under the same name.
