@@ -333,13 +333,13 @@ end
     # The groups divide the columns, and their parts those of the weights.
     @test !any(form -> form.kind === :groups, forms(1024, 1024, 250))
     @test !any(form -> form.kind === :groups && 1000 % form.Kp != 0, forms(1024, 1000, 256))
-    @test first(forms(512, 128, 1024)) == IRON.DenseForm(64, 16, 128)
+    @test first(forms(512, 128, 1024)) == IRON.DenseForm(64, 32, 64, :groups)
     # A part over bands has at least 64 columns where they divide the weights.
     @test first(forms(1000, 1024, 100)) == IRON.DenseForm(64, 25, 64, :bands)
     # A part has an even number of columns: of 790 the largest divisor up to 129 is 79,
     # and the parts are 128 columns then, the last with padding.
     @test first(forms(235, 790, 333)) == IRON.DenseForm(64, 8, 128)
-    @test first(forms(512, 784, 1024)) == IRON.DenseForm(64, 16, 112)
+    @test first(forms(512, 784, 1024)) == IRON.DenseForm(64, 16, 112, :groups)
     @test first(forms(64, 787, 1024)) == IRON.DenseForm(64, 16, 128)
     @test first(forms(10, 128, 1024)) == IRON.DenseForm(16, 16, 128)
     @test first(forms(10, 512, 1024)) == IRON.DenseForm(16, 16, 512)
@@ -365,9 +365,9 @@ end
     # The forms with the tiles that the stages of a launch have in common, over
     # columns and over bands: weights of few rows in tiles of the low height.
     both(tm, Kp, step) = [IRON.DenseForm(tm, 8, Kp, kind, step) for kind in (:columns, :groups)]
-    @test forms(512, 512, 1024; common = (112, 8, 64, 32, false)) == both(64, 112, 100)
+    @test forms(512, 512, 1024; common = (112, 8, 64, 32, false)) == reverse(both(64, 112, 100))
     @test forms(10, 512, 1024; common = (112, 8, 64, 32, false)) == both(32, 112, 100)
-    @test forms(512, 64, 1024; common = (112, 8, 64, 32, false)) == both(64, 64, 64)
+    @test forms(512, 64, 1024; common = (112, 8, 64, 32, false)) == reverse(both(64, 64, 64))
     @test Set(form.kind for form in forms(512, 512, 4; common = (112, 1, 64, 16, false))) == Set((:columns, :bands))
 
     N = 64
@@ -756,7 +756,7 @@ end
     @test calls([soft(100)]) == [[(IRON.fused_columns_parts!, (112, 2, 64, 112, 64), (32,))]]
     # The product is stored in the tiles that are padded least to the objects
     # of the stream that they share with those of the pass.
-    @test calls([soft(200)]) == [[(IRON.fused_bands_parts!, (32, 16, 64, 0, 64), (4, 7)), (IRON.fused_column_pass!, (208, 2), (32,))]]
+    @test calls([soft(200)]) == [[(IRON.fused_bands_groups!, (64, 8, 128, 0), (4, 4)), (IRON.fused_column_pass!, (208, 2), (32,))]]
 
     # The stages of a launch are made with smaller tiles where the cores of
     # one design have no room for the kernels otherwise.
@@ -774,7 +774,7 @@ end
     # not divide 784, and are 60 apart there.
     @test only(calls(wide)) == [
         (IRON.fused_bands_groups!, (64, 32, 64, 60), (4, 8)), (IRON.fused_bands_groups!, (64, 32, 64, 0), (4, 8)),
-        (IRON.fused_columns_parts!, (32, 32, 64, 32, 64), (32,)),
+        (IRON.fused_bands_groups!, (32, 32, 64, 0), (4, 1)),
     ]
     # A launch over columns has tiles of more columns than a stage has alone
     # only if there is one for every core.

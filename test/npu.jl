@@ -1556,7 +1556,7 @@ if npu_present()
             # cores of a column and the weights in bands, whole or in parts;
             # rows and columns that are not whole tiles; weights in parts.
             for (M, K, N, template) in [
-                    (512, 128, 1024, IRON.fused_columns!), (512, 128, 1, IRON.fused_bands!), (512, 128, 64, IRON.fused_bands_parts!),
+                    (128, 128, 1024, IRON.fused_columns!), (512, 128, 1024, IRON.fused_bands_groups!), (512, 128, 1, IRON.fused_bands!), (512, 128, 64, IRON.fused_bands_parts!),
                     (100, 100, 100, IRON.fused_bands_parts!), (1000, 64, 64, IRON.fused_bands!), (64, 787, 40, IRON.fused_columns_parts!),
                 ]
                 host, new, launches = both(dense, noise(M, K), noise(K, N), noise(M))
@@ -1580,7 +1580,7 @@ if npu_present()
             # a column are many transfers, the first after its header.
             passed(template) = [template, IRON.fused_column_pass!]
             for (M, N, templates) in [
-                    (64, 64, [IRON.fused_columns!]), (200, 64, passed(IRON.fused_bands_parts!)),
+                    (64, 64, [IRON.fused_columns!]), (200, 64, passed(IRON.fused_bands_groups!)),
                     (1000, 64, passed(IRON.fused_bands_parts!)), (1024, 1024, passed(IRON.fused_columns!)),
                 ]
                 host, new, launches = both(soft, noise(M, 128), noise(128, N), noise(M))
@@ -1959,9 +1959,14 @@ if npu_present()
                 h2 = BFloat16.(relu.(W2 * h1 .+ b2))
                 softmax(W3 * h2 .+ b3; dims = 1)
             end
-            host, new, launches = both(mlp, noise(128, 256), noise(512, 128), noise(512), noise(128, 512), noise(128), noise(10, 128), noise(10))
-            @test like_host(host, new)
-            @test launches == [[IRON.fused_columns!, IRON.fused_columns_parts!, IRON.fused_spread_columns!]]
+            for (M1, M2, templates) in [
+                    (512, 128, [IRON.fused_bands_parts!, IRON.fused_bands_parts!, IRON.fused_columns_parts!]),
+                    (2048, 2048, [IRON.fused_bands_groups!, IRON.fused_bands_groups!, IRON.fused_spread_columns!]),
+                ]
+                host, new, launches = both(mlp, noise(128, 256), noise(M1, 128), noise(M1), noise(M2, M1), noise(M2), noise(10, M2), noise(10))
+                @test like_host(host, new)
+                @test launches == [templates]
+            end
             # A shared design of tile kernels: the kernels of a dry run with
             # few columns run the launches of more columns, on one design.
             layers(x, W1, b1, W2, b2) = @fuse begin
@@ -2028,7 +2033,7 @@ if npu_present()
             # over its rows, for tiles of columns that all cores of a row are sent,
             # and batches that are not whole rounds.
             for cols in (4, 6), (sizes, N, template) in (
-                        ((128, 512, 128, 10), 256, IRON.fused_columns!), ((784, 512, 512, 10), 1000, IRON.fused_columns_parts!),
+                        ((64, 64, 512, 10), 1024, IRON.fused_columns!), ((784, 512, 512, 10), 1000, IRON.fused_columns_parts!),
                         ((256, 256, 256, 1000), 300, IRON.fused_spread_pass!),
                     )
                 K, M1, M2, M3 = sizes
