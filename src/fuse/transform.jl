@@ -261,13 +261,18 @@ end
 
 # One launch of a list: what runs (see `IRON.ReadyLaunch`), and which of the
 # recorder's arrays and numbers it takes. An array of `given` is the recorder's
-# at its position, or with 0 the launch's own, or with -1 a new one every run.
+# at its position, or with 0 the launch's own, or with -1 a new one every run,
+# of the element type and size in `fresh`. Between runs `given` holds the
+# launch's own arrays only, and `blank` in the other places: the list does not
+# keep the arrays of a call alive.
 struct EntryLaunch
     launch::TileLaunch
     lock::ReentrantLock
     positions::Vector{Int}
     float_positions::Vector{Int}
     given::Vector{NPUArray}
+    fresh::Vector{Any}
+    blank::NPUArray{UInt8, 1}
     floats::Vector{Float32}
     checks::Vector{Tuple{Vector{Int}, Int}}
     prepare::Any
@@ -275,15 +280,17 @@ end
 function EntryLaunch(l::ReadyLaunch, r::Recorder)
     positions = Int[something(findfirst(b -> b === a, r.arrays), 0) for a in l.arrays]
     positions[l.fresh] .= -1
+    blank = NPUArray{UInt8, 1}(nothing, UInt8[])
+    fresh = Any[q < 0 ? (eltype(a), size(a)) : nothing for (q, a) in zip(positions, l.arrays)]
+    given = NPUArray[q == 0 ? a : blank for (q, a) in zip(positions, l.arrays)]
     return EntryLaunch(
-        l.launch, l.lock, positions, l.floats, copy(l.arrays), Vector{Float32}(undef, length(l.floats)), l.checks, l.prepare,
+        l.launch, l.lock, positions, l.floats, given, fresh, blank, Vector{Float32}(undef, length(l.floats)), l.checks, l.prepare,
     )
 end
 
 # How often the plans of the session were forgotten (see `empty_plans!`): the
 # lists of launches made before are then made again.
 const FORGOTTEN = Threads.Atomic{Int}(0)
-forget_lists!() = (Threads.atomic_add!(FORGOTTEN, 1); nothing)
 
 struct Entry
     world::UInt
@@ -307,6 +314,7 @@ mutable struct FusedProgram
     const entries::Dict{UInt, Vector{Entry}}
 end
 FusedProgram() = FusedProgram(ReentrantLock(), nothing, Dict{UInt, Vector{Entry}}())
+forget!(p::FusedProgram) = @lock p.lock (p.last = nothing; empty!(p.entries); nothing)
 
 # The lists of the stages that are stored outside of a fused function, one each.
 const LONE_STAGES = FusedProgram()
@@ -441,10 +449,10 @@ function run_entry!(entry::Entry, r::Recorder)
     log = TRANSFORM_LOG[]
     for l in entry.launches::Vector{EntryLaunch}
         entry.fallback && count_fallback!()
-        @lock l.lock begin
+        @lock l.lock try
             given, floats = l.given, l.floats
             @inbounds for (i, q) in enumerate(l.positions)
-                q > 0 ? (given[i] = r.arrays[q]) : q < 0 && (given[i] = fresh_array(eltype(given[i]), size(given[i])))
+                q > 0 ? (given[i] = r.arrays[q]) : q < 0 && (given[i] = fresh_array(l.fresh[i]...)::NPUArray)
             end
             @inbounds for (i, q) in enumerate(l.float_positions)
                 floats[i] = q == 0 ? 0.0f0 : r.floats[q]
@@ -458,6 +466,11 @@ function run_entry!(entry::Entry, r::Recorder)
             end
             log === nothing || push!(log, (l.launch, copy(given), copy(floats), copy(l.checks)))
             run_launch(l.launch, given, floats; whole_stores = true)
+        finally
+            # A run that is under way has its arrays itself.
+            @inbounds for (i, q) in enumerate(l.positions)
+                q == 0 || (l.given[i] = l.blank)
+            end
         end
     end
     return nothing

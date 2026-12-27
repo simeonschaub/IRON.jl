@@ -1720,7 +1720,18 @@ end
 # Forget all compiled code and the lists of launches: when a session begins.
 function forget_compiled!()
     @lock COMPILE_LOCK (@atomic CODE_TABLE.slots = IdDict{Any, Base.RefValue{Any}}())
-    @lock LONE_STAGES.lock (LONE_STAGES.last = nothing; empty!(LONE_STAGES.entries))
+    forget!(LONE_STAGES)
+    return nothing
+end
+# Forget the lists of launches of all compiled code, with their designs (see
+# `empty_plans!`). A list that is being made then is told by `FORGOTTEN`.
+function forget_lists!()
+    Threads.atomic_add!(FORGOTTEN, 1)
+    for slot in values(@atomic CODE_TABLE.slots)
+        code = slot[]
+        code isa FusedCode && forget!(code.program)
+    end
+    forget!(LONE_STAGES)
     return nothing
 end
 # How often a fused function was compiled, for tests.
