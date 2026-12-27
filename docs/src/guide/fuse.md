@@ -81,6 +81,12 @@ host are errors when the function is first called, which name the line. Do
 these in the function that calls the fused one, before or after the call: a
 call is one list of stages, launched when it returns.
 
+An ordinary function that a fused function calls is part of it: its stages
+are stages of the fused function, whatever its size, with or without
+keywords, and whether it is given arrays of the NPU or makes them of arrays of
+the host with `NPUArray(a)`. One that is declared `@noinline` and computes
+with arrays of the NPU is an error that names the call.
+
 A fused function is one list of stages, which the types of its arguments
 give. A stage can therefore not stand in a branch on a value (`if training`),
 in a `try`, or in a `for` or `while` loop. What a type decides, such as a
@@ -131,6 +137,12 @@ A function that keeps its layers in a `Vector`, or in a field without a
 type, is no fused function: take `@fuse` off it and leave it on the functions
 that it calls with the layers, where their types are known. Each of those
 calls runs its launches when it returns.
+
+Called with arrays of the host only, a function under `@fuse` without a stage
+in its code runs as it is written: that is a network on the host. If a
+function that it calls with values of unknown type does compute on the NPU
+then, that is an error that names the place, and not a launch for each
+product.
 
 If a function under `@fuse` throws, what it collected is dropped: an array
 that one of its stages was to store into has no defined contents then, and

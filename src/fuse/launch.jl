@@ -835,7 +835,9 @@ flush!() = (RECORDING[] == 0 || host_access(); nothing)
 # Run `statement`, or collect it where the task collects statements.
 function enqueue!(statement::Statement)
     queue = pending()
-    queue === nothing ? run_statements!([statement]) : push!(queue, statement)
+    queue === nothing || return (push!(queue, statement); nothing)
+    stage_outside()
+    run_statements!([statement])
     return nothing
 end
 

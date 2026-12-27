@@ -77,8 +77,8 @@ mutable struct Recorder
     # function, and those of the one that runs (see `src/fuse/program.jl`).
     const keeps::IdDict{Any, Any}
     kept::Any
-    # The function under `@fuse` without typed code that the task runs as
-    # it is written (see `run_untyped`), or `nothing`.
+    # The function under `@fuse` without a stage in its typed code that the
+    # task runs as it is written (see `run_untyped`), or `nothing`.
     untyped::Any
 end
 Recorder() = Recorder(0, false, Any[], Symbol[], Vector{Int}(undef, 256), 0, NPUArray[], Float32[], UInt[], Any[], nothing, IdDict{Any, Any}(), nothing, nothing)
@@ -569,12 +569,23 @@ const FALLBACKS = Threads.Atomic{Int}(0)
 
 # --- a call --------------------------------------------------------------------------------
 
+# What a stage outside of a fused function calls before it runs: an error if
+# the task runs a function under `@fuse` as it is written, in which every
+# such stage would be a launch of its own (see `stage_in_host_code`).
+@inline function stage_outside()
+    RECORDING[] == 0 && return nothing
+    r = get(task_local_storage(), RECORDER_KEY, nothing)::Union{Nothing, Recorder}
+    (r === nothing || r.untyped === nothing) || stage_in_host_code(r)
+    return nothing
+end
+
 # Run `f(args...)`, a store of one stage outside of a fused function, with the
 # stage written to the task's list, which runs when `f` returns.
 function lone_stage(f::F, args::Vararg{Any, N}) where {F, N}
     storage = task_local_storage()
     r = get!(Recorder, storage, RECORDER_KEY)::Recorder
     r.depth > 0 && return f(args...)
+    r.untyped === nothing || stage_in_host_code(r)
     r.program, r.depth = LONE_STAGES, 1
     Threads.atomic_add!(RECORDING, 1)
     try

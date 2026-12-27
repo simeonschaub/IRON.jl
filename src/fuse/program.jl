@@ -1381,10 +1381,13 @@ fused_text(ir::RegionIR.IR) = join(map(named_leaves, split(sprint(show, MIME"tex
 The interpreter that infers a fused function: an [`IRONInterpreter`](@ref) with
 the methods of [`FusedMethodTable`](@ref) and `fused` set. A kernel is one
 function on a core, so its interpreter inlines every call. A fused function is host code around
-operations on arrays: the pass has to see every one of those, so a call whose
-arguments have to do with arrays of the NPU is inlined whatever its size, and
-every other call as Julia inlines it. Inlining all of them makes the code of a
-function that prints or iterates over untyped containers too large to compile.
+operations on arrays: the pass has to see every one of those, so a call that
+has to do with arrays of the NPU is inlined whatever its size, and every
+other call as Julia inlines it. A call has to do with them if the types of
+its arguments do, if what it returns does, or if a value in its code does
+(`makes_arrays`): a function that takes arrays of the host and makes them
+arrays of the NPU itself. Inlining all calls makes the code of a function
+that prints or iterates over untyped containers too large to compile.
 """
 function FusedInterpreter(; world::UInt = Base.get_world_counter())
     table = CC.CachedMethodTable(CC.OverlayMethodTable(world, FusedMethodTable))
@@ -1404,7 +1407,22 @@ function CC.src_inlining_policy(
     src isa CC.MaybeCompressed || return src isa CC.IRCode
     CC.is_stmt_inline(stmt_flag) && return true
     CC.is_declared_noinline(src) && return false
-    return CC.is_inlineable(src) || concerns_arrays(mi.specTypes, 0)
+    return CC.is_inlineable(src) || concerns_arrays(mi.specTypes, 0) || makes_arrays(interp, mi, src)
+end
+
+# Whether the code `src` of `mi`, as inferred for fused functions, returns a
+# value that has to do with arrays of the NPU, or holds one.
+function makes_arrays(interp::IRONInterpreter, mi::Core.MethodInstance, @nospecialize(src))
+    ci = CC.get(CC.code_cache(interp), mi, nothing)
+    ci === nothing || !concerns_arrays(CC.widenconst(ci.rettype), 0) || return true
+    if src isa String
+        ci === nothing && return false
+        src = CC._uncompressed_ir(ci, src)
+    end
+    src isa Core.CodeInfo || return false
+    types = src.ssavaluetypes
+    types isa Vector{Any} || return false
+    return any(T -> concerns_arrays(CC.widenconst(T), 0), types)
 end
 
 # Whether the type `T` has to do with arrays of the NPU: it is one of this
@@ -1475,14 +1493,33 @@ Host code is a call for which both hold:
   what it holds, such as `Any` or `Vector{Any}`, may hold one);
 - in the function's code as Julia infers it for the host, no value and no
   constant has the type of an array of the NPU or of an expression over one
-  (`shows_arrays`). What a function that is called and not inlined does
-  inside is not looked at, and a value of unknown type shows nothing.
+  (`shows_arrays`), and no call of a function outside of Base is one that
+  never returns. Such a call may be of a function that makes arrays of the
+  NPU and computes with them: outside of a fused function a broadcast over
+  them is an error, so Julia infers nothing of what follows it. What else a
+  function that is called and not inlined does inside is not looked at
+  here, and a value of unknown type shows nothing; if such code does reach
+  a stage when it runs, that is an error (see `stage_in_host_code`).
 
 Such a function, a network called with arrays of the host, is not inferred a
 second time for the pass, which would do that for all the host code it
 calls. It runs as it is written. `nothing`
 if the call is not known to be host code: then the pass decides.
 """
+# Whether the statement of host code is a call, of a function that is not
+# Base's, that Julia infers never to return.
+function never_returns(stmt::CC.Instruction)
+    stmt[:type] === Union{} || return false
+    call = stmt[:stmt]
+    Meta.isexpr(call, :invoke) || return false
+    target = call.args[1]
+    target isa Core.CodeInstance && (target = target.def)
+    target isa Core.MethodInstance || return true
+    def = target.def
+    def isa Method || return true
+    return !(Base.moduleroot(def.module) in (Base, Core))
+end
+
 function host_code(@nospecialize(f), @nospecialize(argtypes::Type{<:Tuple}), world::UInt)
     given = Tuple{Any[P <: TypeArgument ? Type{P.parameters[1]} : P for P in argtypes.parameters]...}
     may_hold_arrays(Tuple{Core.Typeof(f), given.parameters...}, 0) && return nothing
@@ -1496,6 +1533,7 @@ function host_code(@nospecialize(f), @nospecialize(argtypes::Type{<:Tuple}), wor
     end
     for i in 1:length(ir.stmts)
         shows_arrays(CC.widenconst(ir.stmts[i][:type]), 0) && return nothing
+        never_returns(ir.stmts[i]) && return nothing
         for use in CC.userefs(ir.stmts[i][:stmt])
             shown(use[]) && return nothing
         end
@@ -1727,25 +1765,58 @@ end
     outer = r.untyped === nothing ? "a fused function" : "`$(fused_name(r.untyped))`, a function under `@fuse`"
     throw(
         ProgramError(
-            "the fused function `$(fused_name(f))` was called by $outer whose code does not give the types of the \
-            arguments: a fused function calls fused functions with arguments of known types only, and their \
-            stages are then its own. Take `@fuse` off the function that calls it, so that `$(fused_name(f))` \
-            runs its launches when it returns, or pass it values whose types are known where it is called"
+            "the fused function `$(fused_name(f))` was called$(place_outside()) by $outer whose code does not give \
+            the types of the arguments, or does not show the call: a fused function calls fused functions with \
+            arguments of known types only, in code that the pass looks into, and their stages are then its own. \
+            Take `@fuse` off the function that calls it, so that `$(fused_name(f))` runs its launches when it \
+            returns, or pass it values whose types are known where it is called"
         )
     )
+end
+
+# A stage outside of a fused function is reached while a function under
+# `@fuse` runs as it is written: in a function that it calls, which the pass
+# did not look into. It would be a launch of its own.
+@noinline function stage_in_host_code(r::Recorder)
+    name = fused_name(r.untyped)
+    throw(
+        ProgramError(
+            "`$name`, a function under `@fuse`, computes on the NPU$(place_outside()) in code whose stages the pass \
+            did not see: it found no stage in `$name` and ran it as it is written, in which this would be a \
+            launch of its own and no stage. The types of what a fused function computes with must be known from \
+            the types of its arguments: pass the arrays themselves, or a tuple, a named tuple or a typed \
+            structure of them, and not a `Dict` or a `Vector` of `Any`, a field without a type or a global \
+            variable that is no constant. A function that it calls is looked into if it is called with values \
+            of known types and is not declared `@noinline`, and a stage whose result nothing uses is none. Or \
+            take `@fuse` off `$name` and put it on the functions that it calls with the arrays"
+        )
+    )
+end
+
+# Where the code that is running was called from outside of this package and
+# of Julia, as " at FILE:LINE", or "" if no such place is found.
+function place_outside()
+    own = dirname(@__DIR__)
+    for frame in stacktrace()
+        file = string(frame.file)
+        (startswith(file, own) || startswith(file, "./") || !isabspath(file) || occursin("/share/julia/", file)) && continue
+        return " at $file:$(frame.line)"
+    end
+    return ""
 end
 
 """
     run_untyped(code, f, args)
 
 Run `f(args...)`, a function under `@fuse` without a stage in its typed code,
-as it is written. With known types that is code of the host. If the types
-say nothing of the values (`code.untyped`), it may be a function for arrays
-of the host that keeps them in containers without types; if it does reach a
-fused function with stages, that is an error which names both.
+as it is written: code of the host, or a function whose types say nothing of
+the values (`code.untyped`), which may be one for arrays of the host that
+keeps them in containers without types. If it does reach a stage, in a
+function that it calls and that the pass did not look into, that is an error
+which names the place (`stage_in_host_code`), and so is a fused function with
+stages (`called_inside`): each would be a launch of its own.
 """
 function run_untyped(code::FusedCode, f::F, args::Tuple) where {F}
-    code.untyped || return f(args...)
     r = get!(Recorder, task_local_storage(), RECORDER_KEY)::Recorder
     (r.depth == 0 && r.untyped === nothing) || return f(args...)
     r.untyped = f

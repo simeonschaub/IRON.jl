@@ -400,6 +400,102 @@ end
     @test occursin("into = true", allocates.stages[1])
 end
 
+# Functions that take arrays of the host only and make them arrays of the NPU
+# themselves: too large for Julia to inline, with keywords, declared
+# `@noinline`, and ones that return a number.
+pass_host_sum(a, b, c, d) = NNlib.softmax(NPUArray(a) * NPUArray(b) .+ NPUArray(c) * NPUArray(d); dims = 1)
+pass_host_keywords(a, b; c, d, scale = 1.0f0) = NNlib.softmax((NPUArray(a) * NPUArray(b) .+ NPUArray(c) * NPUArray(d)) .* scale; dims = 1)
+pass_host_rows(a, b, c, d) = size(pass_host_sum(a, b, c, d), 1)
+@noinline pass_host_hidden(a, b) = BFloat16.(pass_relu.(NPUArray(a) * NPUArray(b)))
+@noinline pass_host_hidden_rows(a, b) = size(BFloat16.(pass_relu.(NPUArray(a) * NPUArray(b))), 1)
+# Without a device: the arrays have no buffer.
+pass_on_host(A::Array{T, N}) where {T, N} = NPUArray{T, N}(nothing, A)
+@noinline function pass_host_launches(a, b)
+    y = pass_array(Float32, size(a, 1), size(b, 2))
+    mul!(y, pass_on_host(a), pass_on_host(b))
+    return size(y, 1)
+end
+
+# Host code without anything of the NPU: arithmetic on sizes, a function too
+# large to inline, one that logs, and one outside of Base that only throws.
+pass_host_padded(n, m) = 64 * cld(n, 64) + rem(m, 64)
+function pass_host_large(x::Float32, n::Int)
+    y = x
+    for i in 1:n
+        y = muladd(y, 0.5f0, sin(y) * cos(y + i)) + exp(-abs(y)) + log1p(abs(y)) + sqrt(abs(y) + 1) + tanh(y) + atan(y, 1.0f0)
+        y = y > 100 ? y / 3 : y < -100 ? y / 5 : y + hypot(y, 1.0f0) - cbrt(y) + sinh(clamp(y, -1, 1)) + expm1(clamp(y, -1, 1))
+    end
+    return y
+end
+@noinline pass_host_refuses(n) = throw(ArgumentError("no layer of $n rows"))
+function pass_host_logged(a, b)
+    size(a, 2) == size(b, 1) || pass_host_refuses(size(a, 2))
+    @debug "a product on the host" size(a) size(b)
+    return a * b
+end
+
+@testset "functions that make arrays of the NPU of arrays of the host" begin
+    a, b = zeros(BFloat16, 128, 128), zeros(BFloat16, 128, 64)
+    x = pass_array(BFloat16, 128, 64)
+    hosts = typeof((a, b, a, b))
+    stages(f, types = hosts) = (code = compile_fused(f, types); code.call === nothing ? nothing : length(code.stages))
+    # The pass looks into them, whatever their size: with arrays of the host
+    # only, and next to a stage of an array of the NPU.
+    @test stages((a, b, c, d) -> pass_host_sum(a, b, c, d)) == 1
+    @test stages((a, b, c, d) -> (y = pass_host_sum(a, b, c, d); BFloat16.(y .+ y))) == 2
+    @test stages((a, b, c, d) -> pass_host_keywords(a, b; c, d)) == 1
+    @test stages((a, b, c, d) -> pass_host_keywords(a, b; c, d, scale = 0.5f0)) == 1
+    @test stages((x, a, b) -> (y = pass_host_sum(a, b, a, b); (BFloat16.(pass_relu.(x)), y)), typeof((x, a, b))) == 2
+    # A function that returns a number of what it computed.
+    @test stages((x, a, b) -> BFloat16.(x .* Float32(pass_host_rows(a, b, a, b))), typeof((x, a, b))) == 2
+    # Called for each element of a tuple.
+    ws = (a, a, a)
+    @test stages((b, ws) -> map(w -> pass_host_sum(w, b, w, b), ws), typeof((b, ws))) == 3
+    @test stages((b, ws) -> map((w, v) -> pass_host_sum(w, b, v, b), ws, ws), typeof((b, ws))) == 3
+    @test stages((x, ws) -> foldl((h, w) -> BFloat16.(pass_relu.(NPUArray(w) * h .+ NPUArray(w) * h)), ws; init = x), typeof((x, ws))) == 3
+    # Host code that has nothing to do with the NPU is as before: in a fused
+    # function with stages, arithmetic on sizes and a large function of
+    # numbers; and a function of arrays of the host runs as it is written,
+    # with its log and its checks.
+    @test stages((x, s) -> BFloat16.(x .* pass_host_large(s, pass_host_padded(size(x, 1), size(x, 2)))), typeof((x, 0.5f0))) == 1
+    ones_a, ones_b = ones(Float32, 4, 3), ones(Float32, 3, 2)
+    @test compile_fused(pass_host_logged, typeof((ones_a, ones_b))).call === nothing
+    @test IRON.fused(pass_host_logged, ones_a, ones_b) == fill(3.0f0, 4, 2)
+    @test_throws "no layer of 3 rows" IRON.fused(pass_host_logged, ones_a, ones_a)
+    @test IRON.fused(pass_host_logged, ones_a, ones_b) == fill(3.0f0, 4, 2)
+    # One declared `@noinline` is an error that names the call.
+    @test_throws r"the call of `pass_host_hidden` at .*fuse_pass.jl:\d+ takes or returns arrays of the NPU and is not a stage" compile_fused(
+        (a, b) -> (y = pass_host_hidden(a, b); BFloat16.(y .* 2.0f0)), typeof((a, b)),
+    )
+    @test_throws r"the call of `pass_host_hidden_rows` at .*fuse_pass.jl:\d+ has effects" compile_fused(
+        (x, a, b) -> BFloat16.(x .* Float32(pass_host_hidden_rows(a, b))), typeof((x, a, b)),
+    )
+    # A fused function without a stage in its own code runs as it is written.
+    # A function that it calls and that the pass did not look into is no
+    # launch of its own then: it is an error that names the place.
+    unseen = (a, b) -> pass_host_launches(a, b) + 1
+    @test compile_fused(unseen, typeof((a, b))).call === nothing
+    message = try
+        IRON.fused(unseen, a, b)
+        "no error"
+    catch err
+        sprint(showerror, err)
+    end
+    @test occursin(r"a function under `@fuse`, computes on the NPU at .*fuse_pass.jl:\d+ in code whose stages the pass did not see", message)
+    @test occursin(r"fuse_pass.jl:\d+", message)
+    # The task is as it was: the function alone is a launch of its own, which
+    # fails here only for the device it has not.
+    @test IRON.fused((a, b) -> size(a, 1) + size(b, 2), a, b) == 192
+    @test !occursin(
+        "the pass did not see", try
+            pass_host_launches(a, b)
+            ""
+        catch err
+            sprint(showerror, err)
+        end
+    )
+end
+
 @testset "lists of launches are forgotten with the plans" begin
     r = Recorder()
     world = Base.get_world_counter()
@@ -1028,7 +1124,7 @@ pass_same(a, b) = length(a) == length(b) && all(splat(===), zip(a, b))
     layers = Any[(y, W), (z, V)]
     code = pass_code(pass_all_untyped!, Any[layers, x])
     @test code.untyped && code.call === nothing && isempty(code.stages)
-    @test_throws r"the fused function `pass_inner!` was called by `pass_all_untyped!`, a function under `@fuse` whose code does not give" pass_lists(() -> pass_all_untyped!(Any[layers, x]))
+    @test_throws r"the fused function `pass_inner!` was called at .*fuse_pass.jl:\d+ by `pass_all_untyped!`, a function under `@fuse` whose code does not give" pass_lists(() -> pass_all_untyped!(Any[layers, x]))
     # With an array of the NPU among its arguments, that is an error when
     # the function is compiled, which names the lines.
     @test_throws r"the call of `[^`]*` at .*fuse_pass.jl:\d+ has arguments of the types \(Any.*which do not give.*Take `@fuse` off this function"s pass_lists(() -> pass_untyped!(layers, x))
