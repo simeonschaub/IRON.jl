@@ -1481,9 +1481,11 @@ end
 How many rounds of `stage`, `columns` (see `round_transfers`), can be queued at once in a design whose
 memory tiles keep what a column shares, or 0 if one is too much: each transfer of the host's is
 one or more of the memory tile's (see `kept_sends`), whose channel queues `CHANNEL_QUEUE`
-besides the one that it runs, which is that of the header at first.
+besides the one that it runs, which is that of the header at first. What the cores store in a
+round tells that the memory tile has sent all of it, so 0 also if a round stores nothing.
 """
 function kept_schedule(design::TileDesign, stage::StageLaunch, columns)
+    all(round -> all(c -> isempty(c.shared) || !isempty(c.out), round), columns) || return 0
     link = shared_link(design)
     sends(c) = kept_sends(link, Tuple{Int, Int}[(shared_elements(design, stage, parts), times) for (parts, times) in c.shared])
     widest = maximum(round -> maximum(sends, round; init = 0), columns)

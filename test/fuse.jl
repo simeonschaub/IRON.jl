@@ -5,6 +5,20 @@
 using IRON: RegionIR
 using IRON.RegionIR: @k_str
 using IRON: Arr, NPUTypes, lanes, build_map!, BodyArgument, BodyLiteral, BodyCall, IRONInterpreter
+import IRON.NPUTile as nt
+
+# A product of `Int8` whose kernel stores its sums if `stored` is 1.
+function stored_or_not!(y, W, x, stored::Int)
+    j, i = nt.bid(1), nt.bid(2)
+    for g in 1:16
+        sums = zeros(Int32, 64, 32)
+        for p in 1:2
+            sums = muladd(nt.load(W, (i, p), (64, 64)), nt.load(x, (p, 4 * (g - 1) + j), (64, 32)), sums)
+        end
+        stored == 1 && nt.store(y, (i, 4 * (g - 1) + j), sums)
+    end
+    return nothing
+end
 
 fuse_relu(x) = max(x, zero(x))
 
@@ -929,6 +943,16 @@ end
             @test memory(nothing).kept == IRON.int8_kept(wanted, M, K, N, true, out, length(some) > 3)
             @test memory(true).kept && !memory(false).kept
         end
+    end
+    # The results of a round tell that the memory tile has sent what it keeps for it. A launch whose
+    # kernel stores nothing in its rounds has none, so its weights are not kept.
+    for stored in ([1], [0], [1, 0], [1, 1])
+        arrays = IRON.NPUArray[host(Int32, 2048, 2048), host(Int8, 2048, 128), host(Int8, 128, 2048)]
+        calls = [IRON.tile_call(stored_or_not!, (arrays..., n); grid = (4, 32)) for n in stored]
+        kernel = IRON.analyzed(first(calls))
+        stages = [IRON.TileStage(kernel, call, arrays) for call in calls]
+        memory = Base.ScopedValues.with(() -> IRON.stages_memory(IRON.TileKernel[kernel], stages, map(size, arrays)), IRON.KEEP_SHARED => true)
+        @test memory.kept == all(==(1), stored)
     end
     # The tasks of a launch take no more descriptors than the memory tile has left.
     let form = IRON.DenseForm(64, 64, 128, :groups, 128, 0), room = IRON.int8_kept_bytes(form, 1)

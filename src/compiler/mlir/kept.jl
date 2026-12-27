@@ -12,8 +12,9 @@
 #   The pieces take the halves in turns, so they are freed in the order they are taken.
 # - The task that sends a piece for the last time also sends the next ones that are sent
 #   once, as headers and biases are, so that these take no place in the queue of its channel.
-# - A transfer that does not fit goes through the two halves in chunks, and is repeated by the
-#   host.
+# - A piece is sent at most `KEPT_REPEATS` times. What the cores take more often is two pieces.
+# - A transfer that does not fit, or that is taken more often than two pieces are sent, goes
+#   through the two halves in chunks, and is repeated by the host.
 #
 # The context that the IR is built in does not have the dialects of the memory tiles'
 # programs, so these are text, which stands in an operation of its own until the module
@@ -167,16 +168,22 @@ function count_full!(p::KeptProgram, times::Int)
     return nothing
 end
 
-# How often the host sends what the memory tile of `l` takes in one piece of `elements`, for
-# cores that take it `repeat` times; `repeat` if it does not keep it.
-function kept_host_repeat(l::Link, elements::Int, repeat::Int)
-    return kept_fits(l, elements) ? kept_pieces(repeat) : repeat
-end
-# In how many pieces of as many repeats the host sends what is taken `repeat` times.
-kept_pieces(repeat::Int) = first(c for c in 1:repeat if repeat % c == 0 && repeat ÷ c <= KEPT_REPEATS)
-
-# The most transfers that a DMA channel queues besides the one that it runs.
+# The most transfers that a DMA channel queues besides the one that it runs. The sequence does
+# not wait for a place in the queue, and one that has none is lost.
 const CHANNEL_QUEUE = 4
+
+# In how many pieces the host sends what is taken `repeat` times: all are sent `KEPT_REPEATS` times
+# but the last.
+kept_pieces(repeat::Int) = cld(repeat, KEPT_REPEATS)
+kept_times(repeat::Int, piece::Int) = min(KEPT_REPEATS, repeat - KEPT_REPEATS * (piece - 1))
+# The most pieces of a transfer. Each is one or two tasks of the channel that sends them.
+const KEPT_PIECES = CHANNEL_QUEUE ÷ 2
+
+# Whether the memory tile of `l` keeps `elements` that the cores take `repeat` times.
+kept_again(l::Link, elements::Int, repeat::Int) = kept_fits(l, elements) && kept_pieces(repeat) <= KEPT_PIECES
+
+# How often the host sends `elements` that the cores take `repeat` times.
+kept_host_repeat(l::Link, elements::Int, repeat::Int) = kept_again(l, elements, repeat) ? kept_pieces(repeat) : repeat
 
 # The most pieces that are sent once in the task of the piece before.
 const KEPT_CHAIN = 3
@@ -188,10 +195,7 @@ kept_once(l::Link, elements::Int, repeat::Int) = repeat == 1 && kept_fits(l, ele
 # How many tasks to the cores the memory tile of `l` starts for one transfer of the host's of
 # `elements`, which they take `repeat` times (see `kept_transfer!`).
 function kept_sends(l::Link, elements::Int, repeat::Int)
-    if kept_fits(l, elements)
-        host = kept_host_repeat(l, elements, repeat)
-        return host * (repeat > host ? 2 : 1)
-    end
+    kept_again(l, elements, repeat) && return sum(piece -> kept_times(repeat, piece) > 1 ? 2 : 1, 1:kept_pieces(repeat))
     chunk = kept_room(l, 1)
     rounds, left = divrem(elements * repeat, 2 * chunk)
     return cld(rounds, TASK_RUNS) + cld(left, chunk)
@@ -202,7 +206,7 @@ end
 function kept_sends(l::Link, transfers::Vector{Tuple{Int, Int}})
     sends = sum(x -> kept_sends(l, x...), transfers; init = 0)
     once = count(x -> kept_once(l, x...), transfers)
-    return once < length(transfers) && all(x -> kept_fits(l, first(x)), transfers) ? sends - min(once, KEPT_CHAIN - 1) : sends
+    return once < length(transfers) && all(x -> kept_again(l, x...), transfers) ? sends - min(once, KEPT_CHAIN - 1) : sends
 end
 
 # The text that starts the transfers of a memory tile for one of the host's of `elements`,
@@ -212,13 +216,18 @@ function kept_transfer!(p::KeptProgram, elements::Int, repeat::Int, next = Tuple
     l = p.link
     half, chunk, object = kept_half(l), kept_room(l, 1), length(tiletype(only(l.outputs)))
     out = String[]
-    host = kept_host_repeat(l, elements, repeat)
-    if kept_fits(l, elements)
+    sends = kept_sends(l, elements, repeat)
+    sends <= CHANNEL_QUEUE + 1 || error(
+        "IRON: a transfer of $elements elements on \"$(only(l.inputs).name)\" that is sent $repeat times is $sends of its \
+        memory tile's, and a channel takes $(CHANNEL_QUEUE + 1) at once: make several transfers of it, and wait for the results between them"
+    )
+    if kept_again(l, elements, repeat)
+        host = kept_pieces(repeat)
         halves = elements <= chunk ? 1 : 2
         for piece in 1:host
             # A piece in both halves waits for all before it, and starts at the first.
             slot = halves == 2 ? 0 : p.half
-            times = repeat ÷ host
+            times = kept_times(repeat, piece)
             count_full!(p, times)
             start_receive!(out, p, slot * half, elements, times, halves)
             p.half = halves == 2 ? 0 : 1 - slot

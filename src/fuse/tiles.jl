@@ -1454,8 +1454,7 @@ function int8_kept(form::DenseForm, M::Int, K::Int, N::Int, over::Bool, out::Int
     # With columns of the array that have no band, the others wait for those.
     cld(M, form.tm) >= tile_columns() || return false
     groups, band, room = cld(cld(N, CORE_ROWS), form.tn), form.tm * dense_parts(form, K) * form.Kp, int8_kept_bytes(form, out)
-    # A piece is two transfers of the memory tile's.
-    (band <= room && 2 * kept_pieces(groups) <= CHANNEL_QUEUE) || return false
+    (band <= room && kept_pieces(groups) <= KEPT_PIECES) || return false
     bands = cld(M, form.tm)
     descriptors_fit(int8_kept_descriptors(form, M, K, N, room, beside)) || return false
     waited = (2 * band > room ? bands * band / KEPT_BAND_RATE : 0.0) + (beside ? cld(bands, tile_columns()) * KEPT_BESIDE_TIME : 0.0)

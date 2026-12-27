@@ -619,6 +619,30 @@ if npu_present()
             return IRON.Statement[s for run in collected if run isa Vector{IRON.Statement} for s in run]
         end
 
+        @testset "a memory tile that sends what it keeps" begin
+            object, strips = Tile{Int8, Tuple{16, 32}}, x -> PermutedDimsArray(reshape(x, 8, 2, 32), (1, 3, 2))
+            pass_on!(y, x) = (copyto!(y, x); nothing)
+            function kept(K, times)
+                rt = Runtime()
+                a_in, a, c = ObjectFifo{object}("a_in"), ObjectFifo{object}("a"; to_stream = strips), ObjectFifo{object}("c")
+                start!(rt, Worker(pass_on!, [producer(c), consumer(a)]))
+                link!(rt, a_in => a; kept = 65536, col = 0)
+                fill!(rt, producer(a_in), 1; repeat = times, wait = true)
+                drain!(rt, consumer(c), 2; repeat = times)
+                return Program(npu2, rt, [Tile{Int8, Tuple{16, K}}, Tile{Int8, Tuple{16, K}}])
+            end
+            compiled = quiet(() -> IRON.compile(kept(1024, 5); checkpoint = true))
+            # Sent once by the host, twice up to 64 times, and every time beyond that or where it does not fit.
+            for (K, times) in ((1024, 5), (1024, 32), (1024, 33), (1024, 63), (1024, 64), (1024, 65), (4096, 40), (8192, 3))
+                sequence = quiet(() -> IRON.instructions(compiled, kept(K, times)))
+                x = rand(rng, Int8, 16, K)
+                y = NPUArray(zeros(Int8, 16, K))
+                IRON.run!(sequence, NPUArray(x), y)
+                @test Array(y) == mapslices(tile -> vec(collect(strips(tile))), reshape(x, 512, :); dims = 1) |> y -> reshape(y, 16, K)
+            end
+            IRON.close_design!(compiled)
+        end
+
         @testset "another sequence on a compiled design" begin
             words(n) = Tile{Int32, Tuple{n}}
             function add_one_tile(a, b)
@@ -1697,6 +1721,32 @@ if npu_present()
                     quiet(() -> @npu grid = (4, cld(M, 64)) product_by_rows!(y, a, b, cld(K, 64), cld(N, 4 * 32), nt.Constant((64, 32, 64))))
                 end
                 @test Array(y) == Int32.(A) * Int32.(B) && length(IRON.TILE_DESIGNS) == 1 + kept
+                IRON.empty_plans!()
+            end
+            # Several stages on a design that keeps: weights that the host sends once, twice, and every
+            # time, as they are taken too often or do not fit.
+            products!(stages) = foreach(stages) do (y, a, b)
+                (M, K), N = size(a), size(b, 2)
+                @tile grid = (4, cld(M, 64)) product_by_rows!(y, a, b, cld(K, 64), cld(N, 4 * 32), nt.Constant((64, 32, 64)))
+            end
+            for (sizes, sent) in [
+                    ((512, 1024, 2048), (512, 64, 4224), (512, 256, 1024)) => [1, 2, 1],
+                    ((512, 1024, 2048), (500, 64, 12288)) => [1, 96],
+                    ((512, 12288, 256), (512, 64, 4224)) => [2, 2],
+                ]
+                stages = map(sizes) do (M, K, N)
+                    (NPUArray{Int32}(undef, M, N), NPUArray(rand(rng, Int8(-9):Int8(9), M, K)), NPUArray(rand(rng, Int8(-9):Int8(9), K, N)))
+                end
+                Base.ScopedValues.with(IRON.KEEP_SHARED => true) do
+                    quiet(() -> @npu products!(stages))
+                end
+                for (y, a, b) in stages
+                    @test Array(y) == Int32.(Array(a)) * Int32.(Array(b))
+                end
+                design = only(values(IRON.TILE_DESIGNS)).design
+                @test design.kept > 0
+                link = IRON.shared_link(design)
+                @test [IRON.kept_host_repeat(link, 64 * K, cld(N, 128)) for (_, K, N) in sizes] == sent
                 IRON.empty_plans!()
             end
             # The first factor given as its transpose.

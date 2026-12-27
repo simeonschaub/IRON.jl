@@ -541,10 +541,21 @@ end
     repeats(p) = (s = IRON.generate_sequence(p); [parse(Int, m[1]) + 1 for m in eachmatch(r"repeat_count = (\d+) : i32", s)])
     # Half of the buffer: four times, and a last time that frees it.
     @test repeats(kept(1024, 5)) == [4, 5]
-    # More times than a lock can count are several transfers of the host's.
-    @test repeats(kept(1024, 100)) == [24, 24, 4, 100]
-    # At what a lock counts to for two pieces, and one more.
-    @test repeats(kept(1024, 32)) == [31, 32] && repeats(kept(1024, 33)) == [10, 10, 3, 33]
+    # At what a lock counts to for two pieces, and one more, which the host sends again.
+    @test repeats(kept(1024, 32)) == [31, 32] && repeats(kept(1024, 33)) == [31, 2, 33]
+    # At what the queue of the channel takes, and one more, which the host sends every time.
+    @test repeats(kept(1024, 64)) == [31, 31, 2, 64] && repeats(kept(1024, 65)) == [16, 16, 65, 65]
+    let link = only(kept(1024, 5).runtime.links)
+        for repeat in 1:200, elements in (512, 1024 * 16, 1024 * 48, 1024 * 128)
+            program = IRON.KeptProgram(link)
+            text = join(IRON.kept_transfer!(program, elements, repeat), '\n')
+            sends = Set(m[1] for m in eachmatch(r"(%a_in_task\d+) = aiex.dma_configure_task_for @a_in_send", text))
+            started = count(m -> m[1] in sends, eachmatch(r"dma_start_task\((%a_in_task\d+)\)", text))
+            started == IRON.kept_sends(link, elements, repeat) <= IRON.CHANNEL_QUEUE || error("$elements elements $repeat times: $started tasks")
+        end
+        @test IRON.kept_sends(link, 1024 * 16, 64) == IRON.CHANNEL_QUEUE
+    end
+    @test_throws "memory tile's, and a channel takes 5 at once" IRON.generate_sequence(kept(24576, 256))
     let program = IRON.KeptProgram(only(kept(1024, 5).runtime.links))
         foreach(_ -> IRON.count_full!(program, IRON.KEPT_REPEATS), 1:3)
         @test_throws "would send two pieces 32 and 33 times, and its lock counts to 63" IRON.count_full!(program, IRON.KEPT_REPEATS + 1)

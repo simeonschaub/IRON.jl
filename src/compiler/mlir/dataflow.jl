@@ -288,14 +288,17 @@ memory tile's 512 KiB together.
 With `kept`, for one input that the host fills and one output, the memory tile has a buffer of
 that many bytes instead of the objects of the two FIFOs, and the sequence of each launch
 programs it: what a [`fill!`](@ref) with `repeat` sends is kept, if it fits, and sent to the
-cores that many times, and the host sends it once. How much that is and how often can
+cores that many times. The host sends it once, or twice for more than 32 times, and
+every time for more than 64. How much that is and how often can
 differ between the sequences of one design (see [`instructions`](@ref)). The next transfer
 is received into one half of the buffer while the other half is sent, if each fits a half.
 `output` has the order of its objects or sends them in strips of rows.
 
 The memory tile has two limits. A channel queues four transfers besides the one that it runs,
-and one of the host's is one or two of the memory tile's, so a sequence should not start many
-ahead; what is sent once goes with the transfer before it. And transfers that differ in size,
+and more than that hang the launch. One of the host's is one of the memory tile's, two if it is
+sent again, and up to four for more than 32 times or if it does not fit, so a sequence
+must wait for results before it starts more than the queue takes; what is sent once goes with
+the transfer before it. A transfer that is more than that by itself is an error. And transfers that differ in size,
 `repeat` or half of the buffer have buffer descriptors of their own, of which a sequence
 can use 24 at most, less those of other links: more than that is an error.
 """
