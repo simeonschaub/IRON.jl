@@ -125,6 +125,9 @@ mutable struct SharedBuffer
     # `unsafe_wrap`), which the host writes and reads without telling IRON, so
     # every launch syncs it, and is waited for.
     const wrapped::Bool
+    # The memory of a wrapped buffer, from its first byte up to the one after its
+    # last: another wrapped buffer may be of the same memory.
+    const memory::NTuple{2, UInt}
     undefined::Union{Nothing, String}
     failed::Union{Nothing, Work}
     lost::Bool
@@ -133,7 +136,12 @@ mutable struct SharedBuffer
     readers::Vector{Work}
 end
 
-SharedBuffer(bo; wrapped::Bool = false) = SharedBuffer(bo, wrapped, nothing, nothing, false, IN_SYNC, nothing, Work[])
+SharedBuffer(bo; wrapped::Bool = false, memory::NTuple{2, UInt} = (UInt(0), UInt(0))) =
+    SharedBuffer(bo, wrapped, memory, nothing, nothing, false, IN_SYNC, nothing, Work[])
+
+# Whether two ranges of memory, each from a first byte up to the one after its
+# last, have a byte in common.
+overlap(a::NTuple{2, UInt}, b::NTuple{2, UInt}) = a[1] < b[2] && b[1] < a[2]
 
 # Say why the contents of the buffer are not defined, or with `nothing`, that they
 # are, and which work's error it is.
@@ -213,8 +221,19 @@ function dependencies(buffers, writes)
         prune!(st)
         st.writer === nothing || push!(deps, st.writer)
         w && append!(deps, st.readers)
+        st.wrapped && overlapping!(deps, st, w)
     end
     return unique!(deps)
+end
+
+# Add to `deps` the unfinished work on other wrapped buffers of memory that `st`
+# has too, as `unsafe_wrap` makes them of memory it is given again: what writes
+# it, and for a use that writes (`write`), what reads it.
+function overlapping!(deps::Vector{Work}, st::SharedBuffer, write::Bool)
+    for work in UNFINISHED, (other, written) in zip(work.buffers, work.writes)
+        (other !== st && other.wrapped && (write || written) && overlap(st.memory, other.memory)) && push!(deps, work)
+    end
+    return deps
 end
 
 # The buffers that `arrays` are on, each once, and whether `writes` and `reads` say

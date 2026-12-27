@@ -106,7 +106,7 @@ mutable struct Recorder
     # The arrays in the order the stages name them, and the run-time numbers.
     const arrays::Vector{NPUArray}
     const floats::Vector{Float32}
-    const buffers::Vector{UInt}
+    const buffers::Vector{NTuple{2, UInt}}
     # The expressions of whole arrays (`Unevaluated`) of the stage that is
     # being written: one that occurs again is written as its number.
     const shared::Vector{Any}
@@ -119,7 +119,7 @@ mutable struct Recorder
     # task runs as it is written (see `run_untyped`), or `nothing`.
     untyped::Any
 end
-Recorder() = Recorder(0, false, Any[], Symbol[], Vector{Int}(undef, 256), 0, NPUArray[], Float32[], UInt[], Any[], nothing, IdDict{Any, Any}(), nothing, nothing)
+Recorder() = Recorder(0, false, Any[], Symbol[], Vector{Int}(undef, 256), 0, NPUArray[], Float32[], NTuple{2, UInt}[], Any[], nothing, IdDict{Any, Any}(), nothing, nothing)
 
 const RECORDER_KEY = :IRON_fuse_recorder
 # The number of tasks that run a function on this path. While it is 0, the
@@ -390,8 +390,10 @@ function record_arrays!(r::Recorder)
             if arrays[i] === arrays[j]
                 same = buffer = i
                 break
-            elseif buffer == j && keys[i] == keys[j]
-                buffer = i
+            elseif keys[i] == keys[j]
+                buffer == j && (buffer = i)
+            else
+                check_apart(keys[i], keys[j])
             end
         end
         record_int!(r, same)

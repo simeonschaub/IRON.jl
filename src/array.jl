@@ -73,13 +73,26 @@ undefine!(a::NPUArray, why) = undefine!(a.shared, why)
 
 # Whether `a` and `b` have memory in common: one is a `reshape` of the other, both
 # are of a third, or `unsafe_wrap` was given the same memory for both.
-function same_buffer(a::NPUArray, b::NPUArray)
-    first_a, first_b = UInt(pointer(a.data)), UInt(pointer(b.data))
-    return a.shared === b.shared || (first_a < first_b + sizeof(b.data) && first_b < first_a + sizeof(a.data))
-end
+same_buffer(a::NPUArray, b::NPUArray) = a.shared === b.shared || overlap(buffer_key(a), buffer_key(b))
 
-# A number that tells the buffer of `x` from every other.
-buffer_key(x::NPUArray) = objectid(x.shared)
+# The memory of `x`, from its first byte up to the one after its last: what tells
+# its buffer from every other at one time. A plan's array that has two buffers
+# has the other's memory after `rotate!`. Arrays of IRON's own buffers have
+# the same memory or none in common; those that `unsafe_wrap` made may overlap
+# in part (see `check_apart`). An array without elements has no memory, and a
+# key that only the arrays of its buffer have.
+buffer_key(x::NPUArray) = isempty(x.data) ? (id = objectid(x.shared); (id, id)) : memory_range(x.data)
+memory_range(A::Array) = (first = UInt(pointer(A)); (first, first + UInt(sizeof(A))))
+
+# Fail if the memory of two arrays of one `@fuse` call, with the keys `a` and `b`,
+# overlaps in part: they would be neither one buffer nor two to its launches.
+check_apart(a::NTuple{2, UInt}, b::NTuple{2, UInt}) = (a != b && overlap(a, b)) ? partly_overlapping() : nothing
+@noinline partly_overlapping() = throw(
+    ArgumentError(
+        "two arrays of this `@fuse` call are of memory that overlaps in part, as `unsafe_wrap` makes them of \
+        memory that is wrapped twice: wrap the memory once, and use `reshape` for other shapes"
+    )
+)
 
 """
     same_place(x, y)
@@ -213,10 +226,12 @@ of `A` that Julia does not own (an `Array` that was itself made by
 resized: the `NPUArray` keeps the memory and the size that `A` had, and using it is
 an error then.
 
-Wrap memory once, and use `reshape` for other shapes: a second `NPUArray` of the
-same memory does not know if a launch that was to store into the first one
-failed. Memory of an `NPUArray` that IRON allocated is not to be wrapped: use
-that `NPUArray`.
+Wrap memory once, and use `reshape` for other shapes. Launches on a second
+`NPUArray` of the same memory run in their order with those on the first, but
+it does not know if a launch that was to store into the first one failed, and
+one [`@fuse`](@ref) call refuses two arrays whose memory overlaps in part.
+Memory of an `NPUArray` that IRON allocated is not to be wrapped: use that
+`NPUArray`.
 
 The host and the NPU see the same memory, but not each other's writes until a
 sync: what the host has written and not synced is not what the NPU loads, and

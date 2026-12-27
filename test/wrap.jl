@@ -88,6 +88,42 @@ IRON.XRT.wait(::AbortedRun) = IRON.XRT.XRTWrap.ErtCmdState.ABORT
         end
     end
 
+    @testset "the buffers of the arrays of an `@fuse` call" begin
+        A = IRON.aligned_array(Int32, 3072)
+        part(first, n, T = Int32) = unsafe_wrap(Array, Ptr{T}(pointer(A, first)), n; own = false)
+        of(B::Array{T, N}) where {T, N} = NPUArray{T, N}(IRON.SharedBuffer(nothing; wrapped = true), B, B)
+        # The buffers that a recorded call and a compiled one give `arrays`: for
+        # each the first array of its memory.
+        function recorded(arrays)
+            r = IRON.Recorder()
+            append!(r.arrays, arrays)
+            IRON.record_arrays!(r)
+            return r.ints[2:2:r.n]
+        end
+        function compiled(arrays)
+            distinct, keys = Any[], NTuple{2, UInt}[]
+            foreach(a -> IRON.position!(distinct, keys, a), arrays)
+            return Int[findfirst(==(key), keys) for key in keys]
+        end
+        GC.@preserve A begin
+            a, floats, low, high, middle = of(part(1, 1024)), of(part(1, 1024, Float32)), of(part(1, 1024)), of(part(2049, 1024)), of(part(513, 2048))
+            for buffers in (recorded, compiled)
+                # The same memory is one buffer, as another element type or
+                # wrapped twice as well, and other memory is another.
+                @test buffers(Any[a, floats, high, reshape(a, 2, :)]) == [1, 1, 3, 1]
+                @test buffers(Any[a, high, low]) == (buffers === recorded ? [1, 2, 1] : [1, 2])
+                # Memory that overlaps in part is refused, wherever it is in the list.
+                @test_throws "overlaps in part" buffers(Any[a, middle])
+                @test_throws ArgumentError buffers(Any[a, high, middle])
+                @test_throws ArgumentError buffers(Any[middle, a])
+                # Arrays without elements are one buffer with their `reshape`s only.
+                e, f = NPUArray{Int32, 1}(nothing, Int32[]), NPUArray{Int32, 1}(nothing, Int32[])
+                @test buffers(Any[e, f, reshape(e, 0, 1), a]) == [1, 2, 1, 4]
+                @test IRON.same_buffer(e, reshape(e, 0, 1)) && !IRON.same_buffer(e, f)
+            end
+        end
+    end
+
     @testset "a wrapped array that is resized" begin
         for resize in (A -> push!(A, 1), A -> resize!(A, 100), A -> resize!(resize!(A, 4096), 256), popfirst!)
             A = fill!(IRON.aligned_array(Int32, 256), 3)
