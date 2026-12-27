@@ -696,6 +696,17 @@ function lowered_run(statements::Vector{Statement})
     return (; ir, launches, localized, tiles)
 end
 
+# Why tile kernels do not run the stages `group` of `ir`, whose localized
+# `infos` are given, as one launch: the reason of the first stage that they do
+# not compute alone, or else that of the launch.
+function launch_refusal(ir::RegionIR.IR, group::Vector{RegionIR.Op}, infos::Vector{StageInfo})
+    reasons = String[]
+    Base.ScopedValues.with(REFUSALS => reasons) do
+        all(s -> fused_stages(ir, s) !== nothing, group) && fused_launch(ir, group, infos)
+    end
+    return isempty(reasons) ? "they have no kernels for it" : last(reasons)
+end
+
 # For each launch of a run, of the stages `members` whose calls of tile kernels are
 # `calls`, those of a launch on fewer columns of the array, or `nothing` where it stays
 # (see `narrow_launch`): of the launches whose design is loaded in every run, as

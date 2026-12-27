@@ -1923,6 +1923,21 @@ end
 # Whether elements of `T` are more bits than the cores compute with.
 wide_result(@nospecialize(T)) = T isa DataType && isbitstype(T) && sizeof(T) > 4
 
+# Where the reasons are collected for which tile kernels compute no stage or
+# launch (see `@refused`), in a scope that asks for them (see `launch_refusal`).
+const REFUSALS = Base.ScopedValues.ScopedValue{Union{Nothing, Vector{String}}}(nothing)
+
+# `nothing`, for a stage or a launch that tile kernels do not compute, with the
+# reason `why` noted where one asks for it. The search for the tiles of a launch
+# meets many of these, so the text is only made then.
+macro refused(why)
+    return quote
+        reasons = REFUSALS[]
+        reasons === nothing || push!(reasons, $(esc(why)))
+        nothing
+    end
+end
+
 """
     fused_stages(ir, stage, limit = typemax(Int), common = nothing; alone = true) -> Union{Nothing, Vector{FusedStage}}
 
@@ -1944,16 +1959,20 @@ function fused_stages(ir::RegionIR.IR, stage::RegionIR.Op, limit::Int = typemax(
         the expression, as in `Float32.(...)`"
     )
     info.producer === :conv && return fused_convolution(ir, stage, info, limit)
-    info.producer === :matmul || return nothing
+    info.producer === :matmul || return @refused "it is no matrix product and no convolution"
     TA, TB = info.operands
     values = stage_values(ir, stage)
     type(v) = RegionIR.type(ir, v)
-    all(v -> type(v) <: Arr{<:Any, 2}, (values.a, values.b, values.dest)) || return nothing
+    all(v -> type(v) <: Arr{<:Any, 2}, (values.a, values.b, values.dest)) ||
+        return @refused "the factors and the result of a product are matrices, and here one is a vector"
     A = TA === Int8 ? Int32 : BFloat16
     numbers = TA === Int8 ? Int32 : Union{BFloat16, Float32}
-    all(v -> type(v) <: Union{Arr{A, 1}, Arr{A, 2}, numbers}, values.arguments) || return nothing
+    all(v -> type(v) <: Union{Arr{A, 1}, Arr{A, 2}, numbers}, values.arguments) || return @refused(
+        "its function takes $(join(("`$(latest_string(type(v) <: Arr ? Array{array_eltype(type(v)), type(v).parameters[2]} : type(v)))`" for v in values.arguments if !(type(v) <: Union{Arr{A, 1}, Arr{A, 2}, numbers})), ", ")), \
+        and next to a product of `$TA` the function takes vectors of `$A` along the rows and numbers of `$(TA === Int8 ? "Int32" : "BFloat16` or `Float32")`"
+    )
     f = info.fused
-    template_applies(f) || return nothing
+    template_applies(f) || return @refused "its function does more than compute elements and reduce whole columns"
     if TILE_DRAFT[] !== nothing || shared_tiles() !== nothing
         shared = fused_shared(ir, info, values, limit)
         shared === nothing || return shared
@@ -1968,15 +1987,19 @@ function fused_stages(ir::RegionIR.IR, stage::RegionIR.Op, limit::Int = typemax(
         # The columns are too long for a tile of the product: the cores that
         # compute it apply what the function does to single elements, and the
         # rest is a pass over the columns of that.
-        info.out === Float32 || return nothing
+        info.out === Float32 || return @refused(
+            "its function is one of whole columns of $(column_rows(f)) rows, more than a tile of the product holds \
+            ($(is_grouped(TA) ? BAND_ROWS : TALL_ROWS)), and such a result is stored as `Float32`, not as `$(info.out)`: \
+            store it into an array of `Float32`, and convert that in a stage of its own"
+        )
         f, columns = try
             split_columns(f)
         catch e
             e isa ErrorException || rethrow()
-            return nothing
+            return @refused "its function of whole columns of $(column_rows(f)) rows is not one that a pass over the columns computes: $(e.msg)"
         end
         passes = common !== nothing && last(common) === true ? spread_passes(columns, M, N, limit) : column_passes(columns, M, N, limit)
-        isempty(passes) && return nothing
+        isempty(passes) && return @refused "no kernel for the pass over its columns of $M rows compiles and fits a core"
     end
     # An array is loaded in tiles, and a number is sent as a `Float32` (see `sent_number`).
     tile_type(v) = type(v) <: Arr ? TileArray{array_eltype(type(v)), type(v).parameters[2]} : Float32
@@ -2058,6 +2081,7 @@ function fused_stages(ir::RegionIR.IR, stage::RegionIR.Op, limit::Int = typemax(
         launch_transfers([both]).most <= SHIM_DESCRIPTORS && return both
         spare === nothing && (spare = both)
     end
+    spare === nothing && @refused "no kernel for the $M x $K x $N product of `$TA` and `$TB` compiles and fits a core"
     return spare
 end
 
@@ -2207,15 +2231,20 @@ function fused_sum(ir::RegionIR.IR, info::StageInfo, values, limit::Int, common)
     type(v) = RegionIR.type(ir, v)
     # Tiles in common with other stages, and a pass over long columns, are
     # those of single products.
-    (common === nothing && column_rows(f) <= TALL_ROWS) || return nothing
-    all(v -> type(v) <: Arr{<:Any, 2}, values.more) || return nothing
+    common === nothing || return @refused "a sum of products has no tiles in common with other stages"
+    column_rows(f) <= TALL_ROWS || return @refused(
+        "the function of a sum of products is one of whole columns of $(column_rows(f)) rows, and a tile holds at most $TALL_ROWS"
+    )
+    all(v -> type(v) <: Arr{<:Any, 2}, values.more) || return @refused "the factors of a sum of products are matrices, and here one is a vector"
     M, K, N = info.size[1:3]
     Ks = (K, info.terms...)
     # Columns of `x` of an odd number of elements are padded (see `fused_stages`).
     wide = map(Kt -> Kt + isodd(Kt), Ks)
     TA, TB = info.operands
     plain = TA === TB === BFloat16
-    (is_grouped(TA) && column_rows(f) > BAND_ROWS) && return nothing
+    (is_grouped(TA) && column_rows(f) > BAND_ROWS) && return @refused(
+        "the function of a sum of products of `$TA` is one of whole columns of $(column_rows(f)) rows, and a tile of those holds at most $BAND_ROWS"
+    )
     heights = !plain ? typed_heights(TA, M, f) : has_reductions(f) ? (cld(column_rows(f), 16) * 16,) :
         filter(tm -> tm == 16 || tm < M + 16, (64, 32, 16))
     tile_type(v) = type(v) <: Arr ? TileArray{array_eltype(type(v)), type(v).parameters[2]} : Float32
@@ -2271,7 +2300,7 @@ function fused_sum(ir::RegionIR.IR, info::StageInfo, values, limit::Int, common)
             return FusedStage[FusedStage(kernel, (cld(N, tn),), copy(roles), sizes)]
         end
     end
-    return nothing
+    return @refused "no kernel for the sum of $(length(Ks)) products of $M rows and $(join(Ks, ", ")) terms compiles and fits a core"
 end
 
 # The stage `stage` of `ir` that is a convolution, whose `info` is given, as a
@@ -2295,7 +2324,7 @@ function fused_convolution(ir::RegionIR.IR, stage::RegionIR.Op, info::StageInfo,
         sizes = Dict{Any, Dims}(:dest => (g.PW, g.PH, C, N), :weights => (16, weight_columns(packed)), :a => info.size[1])
         return FusedStage[FusedStage(kernel, (cld(N, G),), Any[:dest, :weights, :a], sizes, packed)]
     end
-    return nothing
+    return @refused "no kernel for the convolution of images of $(join(info.size[1][1:3], " x ")) compiles and fits a core"
 end
 
 """
@@ -2513,7 +2542,8 @@ as they are often the best ones here, which then leaves out most of the others.
 """
 function fused_launch(ir::RegionIR.IR, members::Vector{RegionIR.Op}, infos::Vector{StageInfo}; rows::Union{Nothing, Bool} = nothing, before = nothing)
     # A core that narrows `Int8` rounds all its results as that does.
-    allequal(info -> info.producer === :matmul && info.operands[1] === Int8, infos) || return nothing
+    allequal(info -> info.producer === :matmul && info.operands[1] === Int8, infos) ||
+        return @refused "products of `Int8` share no launch with other stages"
     kernels_of(calls) = TileKernel[call.kernel for stage in calls for call in stage]
     function launch_calls(limit, common)
         calls = [fused_stages(ir, s, limit, common; alone = length(members) == 1) for s in members]
@@ -2587,9 +2617,9 @@ function fused_launch(ir::RegionIR.IR, members::Vector{RegionIR.Op}, infos::Vect
         end
         # Stages whose tiles differ too much for the streams are launches of their own.
         best === nothing || (first(least) == 0 && !switches_pay(best) || length(members) == 1) && return best
-        best === nothing || return nothing
+        best === nothing || return @refused "the tiles of the stages differ too much for the streams of one design"
         # Smaller tiles make room for tiles, not for code.
-        code_overflows(kernels_of(calls)...) && return nothing
+        code_overflows(kernels_of(calls)...) && return @refused "the code of the kernels does not fit the program memory of a core"
         # Some of the stages with the tiles of the next limit, or all of
         # them: the launch with the fewest grid points, of which a call has
         # one for every core at least, and of those the one with more stages
@@ -2613,7 +2643,7 @@ function fused_launch(ir::RegionIR.IR, members::Vector{RegionIR.Op}, infos::Vect
         # All with smaller tiles are the launch of the next limit.
         least === smaller || return least
     end
-    return nothing
+    return @refused "the kernels do not fit the cores of one design, with tiles of $(last(OWN_TILE_LIMITS)) bytes either"
 end
 
 # The function that the kernel of the product of the stage `info` applies to whole
@@ -2928,19 +2958,24 @@ function arrays_share(infos::Vector{StageInfo}, calls::Vector{Vector{FusedStage}
         foreach(call -> union!(padded, Int[array(role) for role in call.padded if !(role isa UnusedArgument)]), stage)
         # Tiles that overlap are not stored into a buffer that they are computed from.
         if any(call -> any(m -> m.access.kind === :store && has_overlap(m), call.plan.mappings), stage)
-            s.buffers[3] in (s.buffers[1:2]..., s.argument_buffers..., s.more_buffers...) && return false
+            s.buffers[3] in (s.buffers[1:2]..., s.argument_buffers..., s.more_buffers...) &&
+                return (@refused "a stage stores into the array that it computes from, and its tiles overlap: store into another array"; false)
         end
         # What the host packs before the launch is none of what the launch stores.
         if any(call -> call.packed !== nothing, stage)
             packed = Int[b for (q, b) in zip((s.arrays[2], s.arguments...), (s.buffers[2], s.argument_buffers...)) if q > 0]
-            isdisjoint(packed, stored) || return false
+            isdisjoint(packed, stored) ||
+                return (@refused "the weights of a convolution are packed on the host before the launch, and an earlier stage of it stores them"; false)
         end
         push!(stored, s.buffers[3])
     end
     packs = count(call -> call.packed !== nothing, Iterators.flatten(calls)) +
         length(setdiff(Any[role for call in Iterators.flatten(calls) for role in call.roles if role isa UnusedArgument], keys(stand_ins(infos, calls))))
-    sum(length, values(on_buffer); init = 0) + packs < TILE_BUFFERS || return false
-    return all(arrays -> length(arrays) == 1 || isdisjoint(arrays, padded), values(on_buffer))
+    sum(length, values(on_buffer); init = 0) + packs < TILE_BUFFERS ||
+        return (@refused "a launch takes at most $(TILE_BUFFERS - 1) arrays"; false)
+    all(arrays -> length(arrays) == 1 || isdisjoint(arrays, padded), values(on_buffer)) ||
+        return (@refused "an array that is loaded with padding shares its memory with another array of the launch, such as a `reshape` of it"; false)
+    return true
 end
 
 """
