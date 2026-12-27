@@ -1451,18 +1451,24 @@ end
 pass_step(w, h) = BFloat16.(pass_relu0.(w * h))
 @fuse pass_steps(ws, x) = foldl((h, w) -> pass_step(w, h), ws; init = x)
 
+# The seconds of processor time that this process has used, in all threads.
+pass_processor_seconds() = ccall(:clock, Clong, ()) / 1.0e6
+
 @testset "what the review of the strict rule found" begin
     W, x, b = pass_array(BFloat16, 16, 16), pass_array(BFloat16, 16, 32), pass_array(BFloat16, 16)
     # An array of the host among arrays of the NPU is an error with the
-    # line, which is found at once.
+    # line, which is found at once: the generic product of the host took 50 s
+    # of compiling. The limit is on the time of the processor, which a busy
+    # machine or a stopped process does not add to.
     # An adjoint and a view are arrays of the host too.
     host = zeros(BFloat16, 16, 16)
     for args in (
             (W, x, zeros(BFloat16, 16)), (host, x, b), (W, zeros(BFloat16, 16, 32), b), (host', x, b), (view(host, :, :), x, b),
             (W, view(zeros(BFloat16, 16, 32), :, 1:32), b), (W, x, zeros(BFloat16, 16)'),
         )
-        seconds = @elapsed @test_throws r"at .*fuse_pass.jl:\d+ .* an array of the host, a [^:]*BFloat16[^:]*: .*with `NPUArray\(a\)`"s pass_code(pass_mixed, args...)
-        @test seconds < 10
+        before = pass_processor_seconds()
+        @test_throws r"at .*fuse_pass.jl:\d+ .* an array of the host, a [^:]*BFloat16[^:]*: .*with `NPUArray\(a\)`"s pass_code(pass_mixed, args...)
+        @test pass_processor_seconds() - before < 20
     end
     # A product of arrays of the NPU that are not two matrices is no stage.
     @test_throws r"the product at .*fuse_pass.jl:\d+ is of a .*, which is no stage" pass_code(pass_mixed, W, pass_array(BFloat16, 16), b)
@@ -1598,8 +1604,9 @@ end
     # not go into the code that plans.
     design = (out = pass_array(BFloat16, 64, 16); IRON.SharedDesign(() -> pass_called!(out, W, x); compiling = nothing))
     for call in (() -> pass_code(pass_prints, W, x), () -> pass_code(pass_designs, W, x), () -> pass_code(pass_enters, design, W, x))
-        seconds = @elapsed @test_throws r"the code at .*fuse_pass.jl:\d+ prints the launches of an expression \(`@device_code_npu`\), or makes or enters a shared design" call()
-        @test seconds < 300
+        before = pass_processor_seconds()
+        @test_throws r"the code at .*fuse_pass.jl:\d+ prints the launches of an expression \(`@device_code_npu`\), or makes or enters a shared design" call()
+        @test pass_processor_seconds() - before < 300
     end
 
     # Stages that store into arrays without elements are no launch, as Julia
