@@ -25,6 +25,9 @@
 #
 # `fir!` is the same filter computed directly, a product for each coefficient
 # and sample, for short filters whose coefficients are constants of the kernel.
+# `fir_mac!` and `fir_shifted!` are that for the element types that the vector
+# unit multiplies directly: samples and coefficients of `BFloat16` with sums of
+# `Float32`, and samples of `Int16` with whole coefficients.
 #
 #     IRON_RUN=1 julia --project=examples -t 4 examples/algorithms/filter.jl
 
@@ -101,6 +104,56 @@ function fir!(y, x, taps, tiles)
     return nothing
 end
 
+# Sums of `Float32` of products of `BFloat16`: the multiplier of the vector unit
+# adds each product to the sums, 16 lanes at a time.
+@inline macs(part::F, k, sums, w) where {F} = muladd.(Float32.(part(k)), w, sums)
+@inline macs(part::F, k, sums, w, rest...) where {F} = macs(part, k + 1, muladd.(Float32.(part(k)), w, sums), rest...)
+
+"""
+    fir_mac!(y, x, taps, tiles)
+
+[`fir!`](@ref) for samples and coefficients of `BFloat16` and results of
+`Float32`: a product of two `BFloat16` is exact in `Float32`, and the
+multiplier adds it to the sums, where a product of `Float32` is eight products
+of parts. The rows `km` of the tile that is loaded are a multiple of 16.
+"""
+function fir_mac!(y, x, taps, tiles)
+    S, columns, km = tiles
+    K = length(taps)
+    j = nt.bid(1)
+    blocks = nt.eachtile(x, (km, columns); step = (S, columns))
+    for i in 1:nt.num_tiles(y, 1, (S, columns))
+        t = nt.load(blocks, (i, j))
+        nt.store(y, (i, j), macs(k -> nt.extract(t, (K - k + 1, 1), (S, columns); step = (1, columns)), 1, zeros(Float32, S, columns), taps...))
+    end
+    return nothing
+end
+
+# The bits of a whole coefficient that are behind the point.
+const FRACTION = 6
+@inline scaled(sums) = sums .>> FRACTION
+
+"""
+    fir_shifted!(y, x, taps, tiles)
+
+[`fir!`](@ref) for samples of `Int16` and whole coefficients, `2^$FRACTION`
+times those of the filter: the sums are shifted right by $FRACTION bits, which
+rounds down. A core computes 64 lanes at a time, so the rows `km` of the tile
+that is loaded are a multiple of 64. The sums wrap as those of `Int16` do on
+the host: the samples and coefficients are to leave them room.
+"""
+function fir_shifted!(y, x, taps, tiles)
+    S, columns, km = tiles
+    K = length(taps)
+    j = nt.bid(1)
+    blocks = nt.eachtile(x, (km, columns); step = (S, columns))
+    for i in 1:nt.num_tiles(y, 1, (S, columns))
+        t = nt.load(blocks, (i, j))
+        nt.store(y, (i, j), scaled(weighted_parts(k -> nt.extract(t, (K - k + 1, 1), (S, columns); step = (1, columns)), 1, taps)))
+    end
+    return nothing
+end
+
 # --- on the host ----------------------------------------------------------------------------
 
 """
@@ -165,36 +218,46 @@ end
 
 # The host's direct filter: every result from its samples in one pass, with the
 # coefficients as a tuple, which the compiler turns into vector code without a
-# loop over them. Coefficients beyond 16 are added in a pass of their own.
-@inline function sum_at(x, t, c, taps::NTuple{K, Float32}) where {K}
-    s = 0.0f0
+# loop over them. Coefficients beyond 16 are added in a pass of their own, and
+# `scale` is applied to the sums in the last pass.
+@inline function sum_at(x, t, c, taps::NTuple{K, T}) where {K, T}
+    s = zero(T)
     for k in 1:K
         s = muladd(taps[k], @inbounds(x[t - k, c]), s)
     end
     return s
 end
-function fir_column!(out, x, c, last, taps::NTuple{K, Float32}, add::Bool) where {K}
+function fir_column!(out, x, c, last, taps::NTuple{K, T}, add::Bool, scale::F) where {K, T, F}
     if add
         @inbounds @simd ivdep for t in axes(out, 1)
-            out[t, c] += sum_at(x, t + last, c, taps)
+            out[t, c] = scale(out[t, c] + sum_at(x, t + last, c, taps))
         end
     else
         @inbounds @simd ivdep for t in axes(out, 1)
-            out[t, c] = sum_at(x, t + last, c, taps)
+            out[t, c] = scale(sum_at(x, t + last, c, taps))
         end
     end
     return nothing
 end
-function fir_host!(out, x, taps)
+function fir_host!(out, x, taps, scale::F = identity) where {F}
     K = length(taps)
     pieces = [(from, Tuple(taps[from:min(from + 15, K)])) for from in 1:16:K]
     Threads.@threads for c in axes(x, 2)
         for (from, piece) in pieces
             # Coefficient `k` multiplies the sample `t + K - k`.
-            fir_column!(out, x, c, K - from + 1, piece, from > 1)
+            fir_column!(out, x, c, K - from + 1, piece, from > 1, from + 16 > K ? scale : identity)
         end
     end
     return out
+end
+
+# Make a signal in `data` where it is: `pattern` again and again, which costs
+# what writing the samples costs and nothing for computing them.
+function repeated!(data, pattern)
+    for from in 1:length(pattern):length(data)
+        copyto!(data, from, pattern, 1, min(length(pattern), length(data) - from + 1))
+    end
+    return nothing
 end
 
 function lowpass(K, cutoff)
@@ -272,6 +335,71 @@ function main(; N = 256, K = 65, blocks = 128, signals = 128, per = signals ÷ 6
         summarize(
             "filter $(columns)x$(rows), $K, directly", timed(launch), timed(total), timed_host(() -> fir_host!(result, signal, taps));
             operations = 2 * K * rows * columns, bytes = sizeof(signal) * km ÷ tm + sizeof(result),
+        )
+    end
+
+    # The same in the types that the vector unit multiplies directly, for signals of
+    # whole numbers, which every type holds. A tile has 256 rows: a transfer moves
+    # the rows of a tile in one run, and runs of 512 bytes move fastest.
+    for K in filter(<=(17), collect(fir)), T in (BFloat16, Int16)
+        taps = lowpass(K, 0.125)
+        (tm, tn) = (256, 8)
+        lanes = T === Int16 ? 64 : 16
+        km = lanes * cld(tm + K - 1, lanes)
+        rows = (S * blocks) ÷ tm * tm
+        columns = 32 * tn
+        whole = rand(rng, -255:255, rows + km - tm, columns)
+        signal = T.(whole)
+        O = T === Int16 ? Int16 : Float32
+        x, y = NPUArray(signal), NPUArray{O}(undef, rows, columns)
+        tiles = nt.Constant((tm, tn, km))
+        quantized = round.(Int16, taps .* 2^FRACTION)
+        h = nt.Constant(T === Int16 ? Tuple(quantized) : Tuple(BFloat16.(taps)))
+        kernel = T === Int16 ? fir_shifted! : fir_mac!
+        launch() = @npu grid = (32,) kernel(y, x, h, tiles)
+        REPORT && IRON.@device_code_tiles program = true grid = (32,) kernel(y, x, h, tiles)
+        launch()
+        CHECK || continue
+        expected = filter_direct(Float32.(whole), reshape(taps, K, 1), rows)
+        # The host in its best type for each: `Float32`, and `Int16` with the same whole coefficients.
+        hosts_signal = T === Int16 ? signal : Float32.(whole)
+        hosts_taps, scale = T === Int16 ? (Tuple(quantized), s -> s >> FRACTION) : (Tuple(taps), identity)
+        result = zeros(O, rows, columns)
+        fir_host!(result, hosts_signal, hosts_taps, scale)
+        difference = maximum(abs.(Array(y) .- expected))
+        @printf(
+            "filter, the sums of %d coefficients directly in %s: largest difference from the sums in Float64 %.2e of %.1f (the host in %s: %.2e)\n",
+            K, T, difference, maximum(abs, expected), eltype(hosts_signal), maximum(abs.(result .- expected)),
+        )
+        T === Int16 && check(Array(y) == result, "filter: the NPU's sums of Int16 are not the host's")
+        T === BFloat16 && check(difference <= 4.0f-3 * maximum(abs, expected), "filter: the NPU's sums of BFloat16 are not the host's")
+        back = zeros(O, rows, columns)
+        total() = begin
+            copyto!(x, signal)
+            launch()
+            copyto!(back, y)
+        end
+        summarize(
+            "filter $(columns)x$(rows), $K, directly, $T", timed(launch), timed(total), timed_host(() -> fir_host!(result, hosts_signal, hosts_taps, scale));
+            operations = 2 * K * rows * columns, bytes = sizeof(signal) * km ÷ tm + sizeof(result),
+        )
+        # A program whose data is in the NPU's arrays pays no copies: the signal is made
+        # in the array, and the result is read where it is. The host does the same in its own.
+        pattern, hosts_pattern = signal[1:4096], hosts_signal[1:4096]
+        in_place() = begin
+            IRON.on_host(data -> repeated!(data, pattern), x; read = false)
+            launch()
+            IRON.on_host(sum, y; write = false)
+        end
+        on_the_host() = begin
+            repeated!(hosts_signal, hosts_pattern)
+            fir_host!(result, hosts_signal, hosts_taps, scale)
+            sum(result)
+        end
+        there, here = timed(in_place), timed_host(on_the_host)
+        @printf(
+            "    with the signal made in the array and the result added up there: NPU %8.3f ms  host (%d threads) %8.3f ms  NPU/host %6.2f\n",
+            there.min, Threads.nthreads(), here.min, there.min / here.min,
         )
     end
     return nothing
