@@ -30,9 +30,10 @@
 # In an iteration of the loop, all loads come before all stores. A core may
 # keep a result in the memory of an operand of its type (`nputile.move`), and
 # then an element is read before it is replaced. An operand of another shape,
-# as the column that a broadcast repeats, is read in other iterations too: the
-# loops are made one only if it is a tile of its own, which a result is never
-# kept in (`own_tile`).
+# as the column that a broadcast repeats or a part at a step, is read in other
+# iterations too: the loops are made one only if it is a tile of its own,
+# which a result is never kept in (`own_tile`), or a part of a tile
+# (`whole_tile`) that no operand of the result's shape is a part of.
 
 # The bounds of the loop `op` if it is an `scf.for` over constants that carries
 # nothing, or `nothing`.
@@ -123,6 +124,23 @@ function viewed_tile(ir::RegionIR.IR, v)
         args = RegionIR.operands(ir, d.op, :args)
         constant_operand(ir, args[3]) === 0 || break
         v = args[2]
+    end
+    return v
+end
+
+# The tile that `v` is a part or a view of: what `tile_view` and
+# `nputile.extract` are given, however often.
+function whole_tile(ir::RegionIR.IR, v)
+    while v isa RegionIR.Value
+        d = RegionIR.def(ir, v)
+        d isa RegionIR.ResultOf || break
+        if called(ir, d.op) === tile_view
+            v = RegionIR.operands(ir, d.op, :args)[2]
+        elseif RegionIR.kind(ir, d.op) == k"nputile.extract"
+            v = RegionIR.operand(ir, d.op, :tile)
+        else
+            break
+        end
     end
     return v
 end
@@ -262,12 +280,27 @@ function fusion_plan(ir::RegionIR.IR, head::LaneLoop, second::LaneLoop, between:
         values, _ = stored_values(ir, tile)
         any(v -> v in used_by_first || haskey(stored, v), values) && return nothing
     end
-    # An operand of another shape is a tile of its own.
+    # An operand of another shape is a tile of its own, or a part of a tile
+    # that no operand of the result's shape is a part of.
     shape = size(RegionIR.type(ir, accessed(ir, head.stores[1])[1]))
+    kept_in = Set{Any}()
+    for l in (head, second)
+        for o in l.loads
+            tile, _ = accessed(ir, o)
+            size(RegionIR.type(ir, tile)) == shape && push!(kept_in, whole_tile(ir, tile))
+        end
+        # What a result may be kept in, as its `nputile.move` says.
+        for st in l.stores
+            _, ms = stored_values(ir, viewed_tile(ir, accessed(ir, st)[1]))
+            for m in ms, x in RegionIR.operands(ir, m)[2:end]
+                push!(kept_in, whole_tile(ir, x))
+            end
+        end
+    end
     for l in (head, second), o in l.loads
         tile, _ = accessed(ir, o)
         haskey(stored, tile) && continue
-        size(RegionIR.type(ir, tile)) == shape || own_tile(ir, tile) || return nothing
+        size(RegionIR.type(ir, tile)) == shape || own_tile(ir, tile) || !(whole_tile(ir, tile) in kept_in) || return nothing
     end
     for l in (head, second), s in l.stores
         size(RegionIR.type(ir, accessed(ir, s)[1])) == shape || return nothing

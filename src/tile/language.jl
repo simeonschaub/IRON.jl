@@ -385,6 +385,7 @@ copy_lanes(::Type{T}) where {T} = 64 ÷ sizeof(T)
 
 """
     Tile{T}(undef, dims...) -> Tile{T, Tuple{dims...}}
+    Tile{T}(undef, dims::Tuple) -> Tile{T, Tuple{dims...}}
 
 A tile of the core's own in a tile kernel, of constant `dims`, with whatever its
 memory holds. A tile that a kernel fills and then [`nt.store`](@ref)s is written
@@ -396,6 +397,7 @@ Prefer `zeros(T, dims...)`, `fill(x, dims...)` and functions that return new
 tiles.
 """
 @inline Tile{T}(::UndefInitializer, dims::Integer...) where {T} = new_tile(Tile{T, Tuple{map(Int, dims)...}})
+@inline Tile{T}(::UndefInitializer, dims::Tuple{Vararg{Integer}}) where {T} = Tile{T}(undef, dims...)
 
 # fill!(tile, x) -> tile
 #
