@@ -236,7 +236,8 @@ where an old value is still used afterwards. A loaded tile is the memory the
 data arrived in. `acc = muladd(w, x, acc)` and `acc = acc .+ t` compute in the
 memory of `acc`. `nt.extract` gives a part where it is in its tile, and
 `nt.insert` into a tile that is not used afterwards writes into it, and a
-broadcast that is only inserted is computed in the part it is inserted into.
+broadcast that is only inserted is computed in the part it is inserted into,
+also where that part is rows of the tile, which are not contiguous.
 The report of [`IRON.@device_code_tiles`](@ref) names every copy a core does
 make, and the line that makes it necessary.
 
@@ -253,9 +254,25 @@ one loop over the vectors of the tiles, `t` is not stored unless something
 else reads it, and what the lines share, such as the parts that a `Float32`
 factor is split into for a product, is computed once. This holds for
 broadcasts over tiles of one shape with nothing but other broadcasts, new
-tiles and numbers between them. An operand that a broadcast repeats, a column
-or a row, has to be a tile of its own for that: a loaded one or the result of
-a broadcast, not a part of another tile.
+tiles, numbers, parts and `nt.insert` of their results between them, so the
+two halves of a tile may be written as they read best:
+
+```julia
+both = nt.insert(nt.insert(nt.Tile{Float32}(undef, 2R, C), (1, 1), a .+ b), (2, 1), (a .- b) .* w)
+```
+
+is one loop that stores every vector where it belongs in `both`. An operand
+that a broadcast repeats, a column or a row, has to be a tile of its own for
+that: a loaded one or the result of a broadcast, not a part of another tile.
+
+**A short loop computes four vectors at a time.** A core waits several cycles
+for a vector it loads, so a loop that loads, adds and stores one vector in an
+iteration takes 11 cycles for it. Where the body of a broadcast is short, a
+core computes the vectors of four columns in an iteration, 2.5 cycles a
+vector for the same addition and 5 where the result replaces an operand, and
+the rest in a loop of single ones. The results are the same, and the program
+of a core grows by the three more bodies; long bodies, such as those with
+products of `Float32`, stay as they are.
 
 ## Making a kernel fast
 
