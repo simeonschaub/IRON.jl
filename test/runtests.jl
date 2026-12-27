@@ -1842,6 +1842,7 @@ end
     include("shapes.jl")
     include("examples.jl")
     include("tile.jl")
+    include("tile_examples.jl")
     include("tile_motion.jl")
     include("npu.jl")
     include("stream.jl")

@@ -1665,9 +1665,17 @@ const PASS_CONSTANTS = (pass_array(BFloat16, 64, 64), pass_array(BFloat16, 64, 1
 const PASS_HIDDEN_LINE = @__LINE__() + 1
 @noinline pass_hidden(n) = size(pass_inner(PASS_CONSTANTS...), 1) + n
 @fuse pass_wraps(n::Int) = pass_hidden(n)
-@fuse pass_launches_tiles(W, x, y) = (IRON.@npu IRON.NPUTile.layernorm!(y, x); BFloat16.(W * x))
-@fuse pass_designs_tiles(W, x, y) = (IRON.NPUTile.design(() -> IRON.NPUTile.layernorm!(y, x)); BFloat16.(W * x))
-@fuse pass_prints_tiles(W, x, y) = (IRON.@device_code_tiles io = devnull IRON.NPUTile.layernorm!(y, x); BFloat16.(W * x))
+# A tile kernel, with tile sizes and a grid by default.
+function pass_copied!(y, x, tiles)
+    j = IRON.NPUTile.bid(1)
+    IRON.NPUTile.store(y, (1, j), IRON.NPUTile.load(x, (1, j), tiles))
+    return nothing
+end
+IRON.NPUTile.default_tiles(::typeof(pass_copied!), y, x) = (size(x, 1), 16)
+IRON.NPUTile.default_grid(::typeof(pass_copied!), y, x, tiles) = (cld(size(x, 2), 16),)
+@fuse pass_launches_tiles(W, x, y) = (IRON.@npu pass_copied!(y, x); BFloat16.(W * x))
+@fuse pass_designs_tiles(W, x, y) = (IRON.NPUTile.design(() -> pass_copied!(y, x)); BFloat16.(W * x))
+@fuse pass_prints_tiles(W, x, y) = (IRON.@device_code_tiles io = devnull pass_copied!(y, x); BFloat16.(W * x))
 
 @testset "what the second review found" begin
     W, x = pass_array(BFloat16, 64, 64), pass_array(BFloat16, 64, 16)

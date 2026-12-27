@@ -689,13 +689,12 @@ const PROGRAM = Base.ScopedValues.ScopedValue{Union{Nothing, Vector{TileCall}}}(
 """
     IRON.tile_call(f, args; grid = nothing) -> TileCall
 
-The call of the tile kernel `f` that `@npu` and `@tile` make: a library kernel
-that is called without its tile sizes gets those it takes by default, as an
-[`nt.Constant`](@ref) after `args`, and the grid is `grid` or the one a
-library kernel has by default.
+The call of the tile kernel `f` that `@npu` and `@tile` make: a kernel with
+[`nt.default_tiles`](@ref) that is called without its tile sizes gets them, as
+an [`nt.Constant`](@ref) after `args`, and the grid is `grid` or the kernel's
+[`nt.default_grid`](@ref).
 """
 function tile_call(f, args::Tuple; grid = nothing)
-    grid === nothing && (f = preferred_kernel(f, args...))
     if applicable(default_tiles, f, args...)
         args = (args..., Constant(default_tiles(f, args...)))
     end
@@ -709,8 +708,8 @@ function tile_call(f, args::Tuple; grid = nothing)
 end
 
 # Whether `@npu f(args...)` without options launches the tile kernel `f`,
-# rather than runs the program `f`: `f` is a library kernel, or has a constant
-# among its arguments, which only a kernel takes.
+# rather than runs the program `f`: `f` has tile sizes or a grid by default, or
+# a constant among its arguments, which only a kernel takes.
 is_kernel_call(f, args::Tuple) =
     any(a -> a isa Constant, args) || applicable(default_tiles, f, args...) || applicable(default_grid, f, args...)
 
@@ -815,8 +814,8 @@ end
 Launch the tile kernel `kernel` on the NPU: once for every point of `grid`,
 on the 32 cores. `args` are the arguments of the kernel: `NPUArray`s,
 integers, functions and [`nt.Constant`](@ref)s, such as the tile sizes. A
-library kernel has a grid by default, and tile sizes if it is called without
-them.
+kernel with a method of [`nt.default_grid`](@ref) needs no `grid`, and one
+with a method of [`nt.default_tiles`](@ref) no tile sizes.
 
 The second form runs the function `program` on the host as a program: the tile
 kernels it calls with [`@tile`](@ref) are the stages of one launch, which runs

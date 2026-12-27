@@ -298,7 +298,7 @@ end
 # --- tile sizes -----------------------------------------------------------------------------
 
 """
-    nt.candidates(kernel, args...; grid = nothing, candidates = nothing) -> Vector{NamedTuple}
+    nt.candidates(kernel, args...; candidates, grid = nothing) -> Vector{NamedTuple}
 
 The tile sizes that the tile kernel `kernel` could take for `args`, its
 arguments without the tile sizes, which it is passed after them, each with
@@ -308,17 +308,11 @@ stack, `grid` the grid of the launch, and `problem` why a candidate does not
 fit or compile. Every candidate is compiled as far as the checks of a kernel
 go; none is built or launched.
 
-A library kernel has its own candidates, the first of which fits and is what
-`@npu` takes by default; for another kernel, pass `candidates`, a collection of
-tile sizes, and `grid`, a function of the tiles.
+`candidates` is a collection of tile sizes, and `grid` the grid of the launch
+or a function of the tiles that gives it; without it the grid is the kernel's
+[`nt.default_grid`](@ref).
 """
-function NPUTile.candidates(f, args...; grid = nothing, candidates = nothing)
-    if candidates === nothing
-        applicable(candidate_tiles, f, args...) || throw(
-            KernelError("`$f` has no tile sizes of its own to choose from: pass `candidates`, a collection of tile sizes")
-        )
-        candidates = candidate_tiles(f, args...)
-    end
+function NPUTile.candidates(f, args...; candidates, grid = nothing)
     Candidate = @NamedTuple{tiles::Any, fits::Bool, memory::Int, grid::Any, problem::Union{Nothing, String}}
     found = Candidate[]
     for tiles in candidates
