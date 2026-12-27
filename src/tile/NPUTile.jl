@@ -29,6 +29,7 @@ const nt = NPUTile
 
 include("language.jl")
 include("windows.jl")
+include("search.jl")
 include("quantized.jl")
 include("integers.jl")
 include("strips.jl")

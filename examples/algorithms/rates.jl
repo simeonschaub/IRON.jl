@@ -23,11 +23,9 @@ function nearest_rate!(distance, index, q, p, repeats::Int, what, tiles)
     for i in 1:repeats
         dist = muladd(qs, ps, dist)
         if what === :all
-            for c in 1:tp
-                column = nt.extract(dist, (1, c), (tq, 1))
-                where = ifelse.(column .< best, (tp * (i - 1) + c) % Int32, where)
-                best = min.(column, best)
-            end
+            closest, at = findmin(dist; dims = 2)
+            where = ifelse.(closest .< best, at .+ (tp * (i - 1)) % Int32, where)
+            best = min.(closest, best)
         end
     end
     nt.store(distance, (j, 1), best .+ nt.extract(dist, (1, 1), (tq, 1)))
