@@ -151,6 +151,10 @@ end
 KernelError(msg::AbstractString) = KernelError(msg, "")
 Base.showerror(io::IO, e::KernelError) = print(io, "IRON: ", e.msg, e.at)
 
+# Throw a `KernelError`: the kernel being compiled is at fault, and the place in
+# it is added where the error passes (see `emit_block!`).
+kernel_error(msg::AbstractString) = throw(KernelError(msg))
+
 # The first frame identifies the call in the kernel even for inlined code. Code
 # that was not read from a Julia function has no location.
 function source_at(ir::RegionIR.IR, op::RegionIR.Op)
@@ -483,8 +487,8 @@ function convert_number!(kc::KernelContext, block::IR.Block, fn, x::IR.Value, T)
         return cast(fn === Base.zext_int ? arith.index_castui : arith.index_cast, x, out)
     end
     # Peano's compiler-rt has no routine for this one.
-    EXTERNAL_FUNCTIONS[] !== nothing && fn in (Base.fptosi, Base.fptoui) && bitwidth(T) == 64 && error(
-        "IRON: a core cannot convert a float to a $T, which has 64 bits: convert it to an \
+    EXTERNAL_FUNCTIONS[] !== nothing && fn in (Base.fptosi, Base.fptoui) && bitwidth(T) == 64 && kernel_error(
+        "a core cannot convert a float to a $T, which has 64 bits: convert it to an \
         integer of 32 bits first, as `unsafe_trunc(Int32, x)` does"
     )
     IR.type(x) == index && (x = cast(arith.index_cast, x, wide))
