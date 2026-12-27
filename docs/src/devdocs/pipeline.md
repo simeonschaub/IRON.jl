@@ -237,12 +237,24 @@ within a session.
 
 [`schedule`](@ref) turns the statements of a list, a *run*, into launches. It
 looks the run up by the kinds of its statements and by how the arrays connect
-them. The first time, it builds the IR of the run and lets these passes work on
-it ([`run_ir`](@ref)):
+them. The first time, it works the launches out (`planned_run`):
+
+1. [`stage_reads`](@ref) numbers the arrays of the run in the order they are
+   first used, each once, and the numbers that the cores take at run time, and
+   makes a [`StageRead`](@ref) of every statement: its sizes and element types,
+   its function, and which arrays and numbers it takes.
+2. Consecutive stages become launches. This is greedy: a launch grows by the
+   next stage as long as `shares_launch` accepts the group: tile kernels compute
+   each of its stages, and all of them as one launch (`fused_launch`).
+3. The stages of each launch become calls of tile kernels (see the section on
+   stages below). A stage that no tile kernel computes is an error that says
+   why (`launch_refusal`).
+
+[`run_ir`](@ref) shows the same as IR, which is what `@device_code_npu`
+prints. It decides nothing: it takes the launches and calls of `planned_run`.
 
 1. [`record_run`](@ref) makes the arrays of the run the arguments of the IR,
-   in the order they are first used and each once, followed by the numbers
-   that the cores take at run time. Every statement becomes an `npu.matmul` or
+   followed by the numbers. Every statement becomes an `npu.matmul` or
    `npu.conv`, a copy of the operations of its function, and an `npu.store`.
    An operation that reads an array after a store into it takes the value of
    the store.
@@ -250,13 +262,9 @@ it ([`run_ir`](@ref)):
    its store in an `npu.stage`. What the stage reads from outside becomes its
    operands and the arguments of its body, so a stage is the same IR wherever
    it stands.
-3. [`partition!`](@ref) groups consecutive stages into `npu.launch`es. It is
-   greedy: a launch grows by the next stage as long as `shares_launch` accepts
-   the group: tile kernels compute each of its stages, and all of them as one
-   launch (`fused_launch`).
-4. The stages of each launch become calls of tile kernels, `nputile.stage`s
-   (`lower_launch!`, see the section on stages below). A stage that no tile
-   kernel computes is an error that says why (`launch_refusal`).
+3. [`partition!`](@ref) groups the stages of each launch into an `npu.launch`.
+4. [`lower_stage!`](@ref) replaces each stage by its calls of tile kernels,
+   `nputile.stage`s.
 
 `RegionIR.verify` then checks the result against the rules of the dialect. A
 problem here is a bug in IRON, not in the user's program. The lines of the
@@ -356,10 +364,9 @@ are the reference. In outline:
   ([`launch_transfers`](@ref)): the streams of a design carry objects of one
   size, and a tile that is smaller than an object is a part of its own, with
   padding.
-- `shares_launch` asks `fused_launch` whether stages are one launch, so
-  `partition!` decides the launches. `lower_launch!` then replaces each
-  `npu.stage` by its `nputile.stage`s, and [`read_launch`](@ref) reads those
-  back as the [`TileRun`](@ref) that the `Launch` holds.
+- `shares_launch` asks `fused_launch` whether stages are one launch, and
+  [`tile_run`](@ref) makes the [`TileRun`](@ref) that the `Launch` holds of the
+  calls of its stages.
 - A build that finds the code of a launch's kernels too much for a core
   records that (`PROGRAM_OVERFLOWS`), and the whole run is scheduled again.
   The on-disk cache keeps the overflow, so a later session arrives at the same

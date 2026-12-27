@@ -1,7 +1,6 @@
-# The products and convolutions of a list of stages as statements, and a run of
-# statements as IR of the
-# `npu` dialect: a run of them is recorded once for its kind, with the arrays as
-# the arguments of the IR, and passes make stages and launches of it.
+# The products and convolutions of a list of stages as statements, and the
+# launches of a run of statements (`planned_run`). A run is also shown as IR of
+# the `npu` dialect, with the arrays as the arguments of the IR (`run_ir`):
 #
 #     (%1, %2::Arr{BFloat16, 2}, %3::Arr{BFloat16, 2}, %4::Arr{BFloat16, 1}, %5::Arr{BFloat16, 2})
 #     #2: npu.launch {
@@ -105,6 +104,26 @@ function run_slots(statements::Vector{Statement})
     return arrays, numbers, slots, buffers
 end
 
+# What each of the `count` arrays of the run of `statements` is, as an `Arr`:
+# `slots` are those of `run_slots`.
+function run_types(statements::Vector{Statement}, slots, count::Int)
+    types = Vector{Any}(undef, count)
+    for (s, slot) in zip(statements, slots)
+        # An operand is what it is stored as.
+        for (x, i) in zip(producer_operands(s.producer), slot.operands)
+            types[i] = Arr{eltype(x), ndims(x)}
+        end
+        for (x, i) in zip(s.more, slot.more)
+            types[i] = Arr{eltype(x), ndims(x)}
+        end
+        for (a, i) in zip(s.arguments, slot.arguments)
+            i > 0 && (types[i] = Arr{eltype(a), ndims(a)})
+        end
+        types[slot.destination] = Arr{eltype(s.dest), ndims(s.dest)}
+    end
+    return types
+end
+
 """
     record_run(statements) -> (ir, arrays, numbers)
 
@@ -117,20 +136,7 @@ array after one of the run stored into it takes the value of that `npu.store`.
 """
 function record_run(statements::Vector{Statement})
     arrays, numbers, slots = run_slots(statements)
-    types = Vector{Any}(undef, length(arrays))
-    for (s, slot) in zip(statements, slots)
-        # An operand is recorded as what it is stored as.
-        for (x, i) in zip(producer_operands(s.producer), slot.operands)
-            types[i] = Arr{eltype(x), ndims(x)}
-        end
-        for (x, i) in zip(s.more, slot.more)
-            types[i] = Arr{eltype(x), ndims(x)}
-        end
-        for (a, i) in zip(s.arguments, slot.arguments)
-            i > 0 && (types[i] = Arr{eltype(a), ndims(a)})
-        end
-        types[slot.destination] = Arr{eltype(s.dest), ndims(s.dest)}
-    end
+    types = run_types(statements, slots, length(arrays))
     ir = RegionIR.IR(Any[Nothing, types..., map(typeof, numbers)...])
     RegionIR.setlayer!(ir, NPUTypes())
     b = RegionIR.Builder(ir)
@@ -394,6 +400,88 @@ end
 # --- launches ---------------------------------------------------------------------
 
 """
+    StageRead
+
+A stage of a run as the choice of its tile kernels reads it (see
+[`stage_reads`](@ref)): its `info` ([`StageInfo`](@ref)), and of a product the
+`types` of its arrays and of the arguments of its function, an `Arr` or the
+type of a number each: `a`, `b`, `dest`, and the vectors `arguments` and
+`more`. [`fused_stages`](@ref) and [`fused_launch`](@ref) try many tiles for
+the stages of a launch from these.
+"""
+struct StageRead
+    info::StageInfo
+    types::Union{Nothing, @NamedTuple{a::Any, b::Any, dest::Any, arguments::Vector{Any}, more::Vector{Any}}}
+end
+
+# The function `f` of a stage as the `Epilogue` of all stages with that
+# function: with the `npu.input` of the product first, which is of the type
+# `product`, the arguments that it reads counted, and `rows` for the rows of
+# the columns that it may reduce. `nothing` if it is the product itself.
+function stage_function(f::Epilogue, product::Type, rows::Int)
+    src = f.ir
+    f.result == f.product && return nothing
+    ir = RegionIR.IR(Any[Nothing])
+    RegionIR.setlayer!(ir, NPUTypes())
+    b = RegionIR.Builder(ir)
+    input!(type, index) = RegionIR.value!(b, k"npu.input"; type, attributes = (; index))
+    values = Dict{RegionIR.Value, Any}(f.product => input!(product, 1))
+    arguments = 0
+    copied = [op for op in RegionIR.ops(src, RegionIR.ROOT) if !RegionIR.isterminator(RegionIR.kind(src, op)) && RegionIR.result(src, op) != f.product]
+    copy_ops!(b, src, copied, values) do op
+        RegionIR.kind(src, op) == k"npu.input" || return nothing
+        arguments += 1
+        v = RegionIR.result(src, op)
+        input!(RegionIR.type(src, v), input_index(src, v))
+    end
+    RegionIR.return!(b, values[f.result])
+    return intern(ir, values[f.result], values[f.product], arguments, rows)
+end
+
+"""
+    stage_reads(statements) -> (reads, arrays, numbers, buffers)
+
+The stages of the run of `statements`, a [`StageRead`](@ref) each, with the
+`arrays` and `numbers` of the run and the buffer of every array (see
+`run_slots`). The arrays and numbers of a stage are counted among those of the
+run, a number as a negative position.
+"""
+function stage_reads(statements::Vector{Statement})
+    arrays, numbers, slots, buffers = run_slots(statements)
+    types = run_types(statements, slots, length(arrays))
+    type(q::Int) = q > 0 ? types[q] : typeof(numbers[-q])
+    reads = map(statements, slots) do s, slot
+        p = s.producer
+        conv = producer_kind(p) === :conv
+        shape = producer_shape(p)
+        fused = s.fused === nothing ? nothing : stage_function(s.fused, Arr{eltype(p), ndims(p)}, conv ? 0 : first(shape))
+        # The arguments that the function reads, in their order.
+        taken = s.fused === nothing ? Int[] : sort!(
+            Int[
+                input_index(s.fused.ir, RegionIR.result(s.fused.ir, op)) for op in RegionIR.ops(s.fused.ir, RegionIR.ROOT)
+                    if RegionIR.kind(s.fused.ir, op) == k"npu.input" && RegionIR.result(s.fused.ir, op) != s.fused.product
+            ]
+        )
+        arguments = Int[slot.arguments[index - 1] for index in taken]
+        # The sizes of a sum of products: its own, then those along K of the terms.
+        summed = !isempty(slot.more)
+        placed = (slot.operands..., slot.destination)
+        info = StageInfo(
+            conv ? :conv : :matmul, fused, (array_eltype(types[placed[1]]), array_eltype(types[placed[2]])), array_eltype(types[placed[3]]),
+            summed ? shape[1:3] : shape, placed, arguments, placed, arguments,
+            slot.more, summed ? collect(Int, shape[4:end]) : Int[], slot.more, conv ? false : is_turned(p),
+        )
+        conv && return StageRead(info, nothing)
+        outer = (;
+            a = types[placed[1]], b = types[placed[2]], dest = types[placed[3]],
+            arguments = Any[type(q) for q in arguments], more = Any[types[q] for q in slot.more],
+        )
+        return StageRead(info, outer)
+    end
+    return reads, arrays, numbers, buffers
+end
+
+"""
     partition!(shares, ir) -> Vector{RegionIR.Op}
 
 Make `npu.launch`es of the stages in the root of `ir`: each of consecutive
@@ -466,19 +554,66 @@ function localize(infos::AbstractVector{StageInfo}, buffers::Union{Nothing, Vect
     return stages, arrays, numbers
 end
 
-# Whether the stages `members` of `ir` can run as one launch: tile kernels
+# Whether the stages `range` of `reads` can run as one launch: tile kernels
 # compute each, and all in one launch (see `fused_launch`). `buffers` has the
 # buffer of every array of the run, and `found` keeps what is found out on the
 # way, which is most of the work: whether tile kernels run a stage, and the
 # launch of some.
-function shares_launch(
-        ir::RegionIR.IR, members::Vector{RegionIR.Op}, buffers::Union{Nothing, Vector{Int}} = nothing,
-        found::Dict{Vector{RegionIR.Op}, Any} = Dict{Vector{RegionIR.Op}, Any}(),
-    )
-    infos = first(localize([stage_info(ir, s) for s in members], buffers))
-    all(s -> get!(() -> fused_stages(ir, s) !== nothing, found, [s]), members) || return false
-    before = length(members) > 2 ? get(found, members[1:(end - 1)], nothing) : nothing
-    return get!(() -> fused_launch(ir, members, infos; before), found, copy(members)) !== nothing
+function shares_launch(reads::Vector{StageRead}, range::UnitRange{Int}, buffers::Union{Nothing, Vector{Int}}, found::Dict{UnitRange{Int}, Any})
+    infos = first(localize(StageInfo[read.info for read in reads[range]], buffers))
+    all(i -> get!(() -> fused_stages(reads[i]) !== nothing, found, i:i), range) || return false
+    before = length(range) > 2 ? get(found, first(range):(last(range) - 1), nothing) : nothing
+    return get!(() -> fused_launch(reads[range], infos; before), found, range) !== nothing
+end
+
+# What is worked out of the run of `statements`: its stages (`reads`), which
+# of them are the launches (`groups`: as many consecutive ones as share one),
+# and for each launch its stages, arrays and numbers (`localized`, see
+# `localize`), the `calls` of tile kernels of its stages, whether the shared
+# design of the scope does not compute it (`fallback`), whether it is one
+# stage whose pass over columns is a launch after that of its product
+# (`passed`, see `apart_pass`), and its calls on fewer columns of the array
+# where it is such a launch (`narrow`, see `narrow_launch`). It is an error,
+# with the reason, if tile kernels do not compute one of the stages.
+function planned_run(statements::Vector{Statement})
+    reads, _, _, buffers = stage_reads(statements)
+    found = Dict{UnitRange{Int}, Any}()
+    groups = UnitRange{Int}[]
+    while sum(length, groups; init = 0) < length(reads)
+        start = sum(length, groups; init = 0) + 1
+        stop = start
+        while stop < length(reads) && shares_launch(reads, start:(stop + 1), buffers, found)
+            stop += 1
+        end
+        push!(groups, start:stop)
+    end
+    localized = [localize(StageInfo[read.info for read in reads[group]], buffers) for group in groups]
+    # The launch that `shares_launch` found for more than one stage.
+    calls = Any[
+        length(group) > 1 && haskey(found, group) ? found[group] : fused_launch(reads[group], first(parts))
+            for (group, parts) in zip(groups, localized)
+    ]
+    # What the kernels of a shared design do not compute runs as outside of its scope.
+    fallback = [call === nothing && shared_tiles() !== nothing for call in calls]
+    outside(f) = Base.ScopedValues.with(f, SHARED => nothing)
+    for (i, (group, parts)) in enumerate(zip(groups, localized))
+        fallback[i] && (calls[i] = outside(() -> fused_launch(reads[group], first(parts))))
+        calls[i] === nothing && error(
+            "IRON: the NPU does not compute ", stage_text(first(parts)), ": ",
+            fallback[i] ? outside(() -> launch_refusal(reads[group], first(parts))) : launch_refusal(reads[group], first(parts)),
+        )
+    end
+    scoped(f, i) = fallback[i] ? outside(f) : f()
+    passed = Bool[scoped(() -> length(group) == 1 && apart_pass(reads[only(group)]), i) for (i, group) in enumerate(groups)]
+    narrow = narrow_launches(Vector{StageRead}[reads[group] for group in groups], map(first, localized), calls)
+    return (; reads, groups, localized, calls, fallback, passed, narrow)
+end
+
+# The calls of tile kernels that the launch `i` of the planned `run` is made
+# of, and the columns of the array of its design.
+function launch_calls(run, i::Int)
+    few = run.passed[i] ? nothing : run.narrow[i]
+    return few === nothing ? (run.calls[i], tile_columns()) : (few, NARROW_COLUMNS)
 end
 
 """
@@ -594,69 +729,27 @@ end
 The IR of the run of `statements` with its stages in `launches`, its
 `npu.launch`es: what [`record_run`](@ref), [`fuse!`](@ref) and
 [`partition!`](@ref) make of it, with the stages of its launches as calls of
-tile kernels (`nputile.stage`). It is an error, with the reason, if tile
-kernels do not compute one of the stages.
+tile kernels (`nputile.stage`). The launches and their calls are those that
+the run is launched with (see `planned_run`): the IR shows them and decides
+nothing. It is an error, with the reason, if tile kernels do not compute one
+of the stages.
 """
-run_ir(statements::Vector{Statement}) = (run = lowered_run(statements); (run.ir, run.launches))
-
-# The IR of `run_ir` with, for each of its launches, the stages as the layout
-# of a launch reads them, the arrays and the numbers of the run that are the
-# launch's (see `localize`), what tile kernels run of it (a `TileRun`),
-# whether it is a launch that the shared design of the scope does not compute,
-# and how many statements are done when it has run: none after the product of
-# a stage whose pass over columns is the launch after it (see `apart_pass`).
-function lowered_run(statements::Vector{Statement})
+function run_ir(statements::Vector{Statement})
+    run = planned_run(statements)
     ir, = record_run(statements)
     fuse!(ir)
-    buffers = last(run_slots(statements))
-    found = Dict{Vector{RegionIR.Op}, Any}()
-    launches = partition!((ir, members) -> shares_launch(ir, members, buffers, found), ir)
-    members = [stages(ir, RegionIR.region(ir, launch, :body)) for launch in launches]
-    localized = [localize([stage_info(ir, s) for s in group], buffers) for group in members]
-    # The launch that `shares_launch` found for more than one stage.
-    calls = Any[
-        length(group) > 1 && haskey(found, group) ? found[group] : fused_launch(ir, group, first(parts))
-            for (group, parts) in zip(members, localized)
-    ]
-    # What the kernels of a shared design do not compute runs as outside of its scope.
-    fallback = [call === nothing && shared_tiles() !== nothing for call in calls]
-    outside(f) = Base.ScopedValues.with(f, SHARED => nothing)
-    for (i, (group, parts)) in enumerate(zip(members, localized))
-        fallback[i] && (calls[i] = outside(() -> fused_launch(ir, group, first(parts))))
-        calls[i] === nothing && error(
-            "IRON: the NPU does not compute ", stage_text(first(parts)), ": ",
-            fallback[i] ? outside(() -> launch_refusal(ir, group, first(parts))) : launch_refusal(ir, group, first(parts)),
-        )
-    end
-    scoped(f, i) = fallback[i] ? outside(f) : f()
-    # The stages whose pass over columns is a launch after that of the product.
-    passed = [scoped(() -> length(group) == 1 && apart_pass(ir, only(group)), i) for (i, group) in enumerate(members)]
-    narrow = narrow_launches(ir, members, map(first, localized), calls)
-    lowered(lower, group, parts, wide, few) =
-        Base.ScopedValues.@with TILE_COLUMNS => (few === nothing ? tile_columns() : NARROW_COLUMNS) lower(ir, group, something(few, Some(wide)), parts...)
-    run = (; ir, launches = RegionIR.Op[], localized = empty(localized), tiles = Any[], fallback = Bool[], done = Int[])
-    for (i, (group, parts, wide, few)) in enumerate(zip(members, localized, calls, narrow))
-        if passed[i]
-            # Each of the two on all columns of the array: the estimate of both
-            # in one launch says nothing of them.
-            product, pass = scoped(() -> lowered(lower_apart!, group, parts, wide, nothing), i)
-            first_launch, second_launch = split_launch!(ir, launches[i])
-            stored = parts[2][only(parts[1]).arrays[3]]
-            append!(run.launches, (first_launch, second_launch))
-            append!(run.localized, (parts, (StageInfo[], Int[stored], Int[])))
-            append!(run.tiles, (product, pass))
-            append!(run.fallback, (fallback[i], fallback[i]))
-            append!(run.done, (0, 1))
-        else
-            push!(run.launches, launches[i])
-            push!(run.localized, parts)
-            push!(run.tiles, scoped(() -> lowered(lower_launch!, group, parts, wide, few), i))
-            push!(run.fallback, fallback[i])
-            push!(run.done, length(parts[1]))
-        end
+    members = stages(ir)
+    last_of = Dict(members[i] => members[last(group)] for group in run.groups for i in group)
+    position = Dict(stage => i for (i, stage) in enumerate(members))
+    launches = partition!((ir, group) -> position[last(group)] <= position[last_of[first(group)]], ir)
+    lowered = RegionIR.Op[]
+    for (i, (group, launch)) in enumerate(zip(run.groups, launches))
+        calls, _ = launch_calls(run, i)
+        foreach((stage, fused) -> lower_stage!(ir, stage, fused), members[group], calls)
+        run.passed[i] ? append!(lowered, split_launch!(ir, launch)) : push!(lowered, launch)
     end
     RegionIR.verify(ir)
-    return run
+    return ir, lowered
 end
 
 # Make two launches of the `npu.launch` `launch` of `ir`, whose body is two
@@ -676,16 +769,6 @@ function split_launch!(ir::RegionIR.IR, launch::RegionIR.Op)
     return wrap_launch!(ir, RegionIR.Op[first_call]), wrap_launch!(ir, RegionIR.Op[second_call])
 end
 
-# Make the calls `fused` of the one stage `group` of `ir`, a product and the pass
-# over its columns, and return them as two launches: the first with the arrays
-# and numbers of the stage, the second with the array that both store.
-function lower_apart!(ir::RegionIR.IR, group::Vector{RegionIR.Op}, fused, infos::Vector{StageInfo}, arrays::Vector{Int}, numbers::Vector{Int})
-    product, pass = lower_stage!(ir, only(group), only(fused))
-    ins = stand_ins(infos, fused)
-    stored = arrays[only(infos).arrays[3]]
-    return read_launch(ir, RegionIR.Op[product], arrays, numbers, ins), read_launch(ir, RegionIR.Op[pass], Int[stored], Int[], ins)
-end
-
 # The stages `infos` of a launch that tile kernels do not compute, for a message.
 function stage_text(infos::Vector{StageInfo})
     length(infos) == 1 || return "these $(length(infos)) stages in one launch"
@@ -696,13 +779,13 @@ function stage_text(infos::Vector{StageInfo})
     return "this $(join(info.size[1:3], " x ")) $what of `$(info.operands[1])` and `$(info.operands[2])`$function_text"
 end
 
-# Why tile kernels do not run the stages `group` of `ir`, whose localized
-# `infos` are given, as one launch: the reason of the first stage that they do
-# not compute alone, or else that of the launch.
-function launch_refusal(ir::RegionIR.IR, group::Vector{RegionIR.Op}, infos::Vector{StageInfo})
+# Why tile kernels do not run the stages `members`, whose localized `infos`
+# are given, as one launch: the reason of the first stage that they do not
+# compute alone, or else that of the launch.
+function launch_refusal(members::Vector{StageRead}, infos::Vector{StageInfo})
     reasons = String[]
     Base.ScopedValues.with(REFUSALS => reasons) do
-        all(s -> fused_stages(ir, s) !== nothing, group) && fused_launch(ir, group, infos)
+        all(read -> fused_stages(read) !== nothing, members) && fused_launch(members, infos)
     end
     return isempty(reasons) ? "they have no kernels for it" : last(reasons)
 end
@@ -711,12 +794,12 @@ end
 # `calls`, those of a launch on fewer columns of the array, or `nothing` where it stays
 # (see `narrow_launch`): of the launches whose design is loaded in every run, as
 # those before and after them, the first after the last one, are on others.
-function narrow_launches(ir::RegionIR.IR, members, infos, calls)
+function narrow_launches(members::Vector{Vector{StageRead}}, infos, calls)
     designs = [sort!(unique(call.kernel.id for stage in c for call in stage)) for c in calls]
     n = length(calls)
     return Any[
         designs[i] in (designs[mod1(i - 1, n)], designs[mod1(i + 1, n)]) ? nothing :
-            narrow_launch(ir, members[i], infos[i], calls[i]) for i in 1:n
+            narrow_launch(members[i], infos[i], calls[i]) for i in 1:n
     ]
 end
 
@@ -732,8 +815,8 @@ end
 
 The arrays and numbers of the run of `statements` and its launches (see
 [`Launch`](@ref)): as few as the statements can share, each of consecutive
-ones. The launches are worked out once for a kind of run, from its IR (see
-[`run_ir`](@ref)): what identifies it is the kind of every statement and how
+ones. The launches are worked out once for a kind of run, from its stages (see
+`planned_run`): what identifies it is the kind of every statement and how
 the arrays connect them, not the arrays themselves.
 """
 function schedule(statements::Vector{Statement})
@@ -762,23 +845,43 @@ function scheduled!(statements::Vector{Statement}, key)
     end
 end
 
-# The launches of the run of `statements`, from its IR.
+# The launches of the run of `statements`. A stage whose pass over columns
+# is a launch of its own is two: that of its product, after which no statement
+# is done, and that of the pass, which stores the array that both store. Each
+# of the two is on all columns of the array: the estimate of both in one
+# launch says nothing of them.
 function launches_of(statements::Vector{Statement})
-    run = lowered_run(statements)
+    run = planned_run(statements)
+    launches = Launch[]
     done = 0
-    return map(run.localized, run.tiles, run.fallback, run.done) do parts, tiles, fallback, more
-        first = done + 1
-        done += more
-        Launch(first:done, parts..., PlanSlot(), tiles, fallback)
+    for (i, (infos, arrays, numbers)) in enumerate(run.localized)
+        calls, cols = launch_calls(run, i)
+        ins = stand_ins(infos, calls)
+        launch(statements, infos, arrays, numbers, stages) = Launch(
+            statements, infos, arrays, numbers, PlanSlot(), tile_run(stages, length(arrays), ins, cols), run.fallback[i],
+        )
+        if run.passed[i]
+            info = only(infos)
+            product, pass = only(calls)
+            push!(launches, launch((done + 1):done, infos, arrays, numbers, [(stage_places(info), FusedStage[product])]))
+            done += 1
+            stored = arrays[info.arrays[3]]
+            push!(launches, launch(done:done, StageInfo[], Int[stored], Int[], [((; dest = 1), FusedStage[pass])]))
+        else
+            push!(launches, launch((done + 1):(done + length(infos)), infos, arrays, numbers, [(stage_places(info), stage) for (info, stage) in zip(infos, calls)]))
+            done += length(infos)
+        end
     end
+    return launches
 end
 
-# Make the calls `fused` of tile kernels of the stages `group` of a launch of `ir`, and
-# return them as the stages of the launch, whose arrays are `arrays` of the run.
-function lower_launch!(ir::RegionIR.IR, group::Vector{RegionIR.Op}, fused, infos::Vector{StageInfo}, arrays::Vector{Int}, numbers::Vector{Int})
-    lowered = RegionIR.Op[op for (s, calls) in zip(group, fused) for op in lower_stage!(ir, s, calls)]
-    return read_launch(ir, lowered, arrays, numbers, stand_ins(infos, fused))
-end
+# Where the arrays and numbers of the localized stage `info` are among those
+# of its launch, by the names of `stage_values`, with what a packed array of
+# a convolution is made of.
+stage_places(info::StageInfo) = (;
+    a = info.arrays[1], b = info.arrays[2], dest = info.arrays[3], arguments = info.arguments, more = info.more,
+    flipped = info.producer === :conv && info.size[3],
+)
 
 # Fail if one of `stages` reads one of the `arrays` of their launch without
 # defined contents, where each reads what the ones before it store, and mark
@@ -960,7 +1063,7 @@ function device_code_npu(f; io::IO = stdout)
     end
     for run in collected
         if run isa Vector{Statement}
-            show(io, MIME"text/plain"(), @lock PLANS_LOCK lowered_run(run).ir)
+            show(io, MIME"text/plain"(), @lock PLANS_LOCK first(run_ir(run)))
             println(io)
         else
             println(io, run)

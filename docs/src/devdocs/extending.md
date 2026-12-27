@@ -331,7 +331,7 @@ overview does. For tile kernels, use the `@device_code_*` macros that
 | the function of a statement | `statement.fused`, and its IR `statement.fused.ir` |
 | the recording of one expression | `IRON.record_expression(Broadcast.instantiate(bc))` |
 | the IR of a run before the passes | `IRON.record_run(statements)[1]` |
-| the IR after each pass | `IRON.fuse!(ir)`, then `IRON.partition!(IRON.shares_launch, ir)`; `IRON.run_ir(statements)` does all of it and verifies |
+| the IR after each pass | `IRON.fuse!(ir)`, then `IRON.partition!(shares, ir)`; `IRON.run_ir(statements)` does all of it with the launches of the run, and verifies |
 | the launches and their stages | `IRON.schedule(statements)[3]` |
 | the structured code of one Julia function | `IRON.structured_call(Tuple{typeof(f), Vec{16, Float32}})[1]` |
 | the MLIR | `IRON.generate_mlir(program)`; with `canonicalize = false`, as the kernel compiler emitted it |
@@ -353,7 +353,7 @@ Where an error comes from tells which step failed:
 | `@fuse: ...`, when the macro is expanded | `check_expression` (`src/linalg/fusion.jl`) | a `return` or a nested assignment that the rewritten expression cannot keep |
 | `IRON: ... cannot be fused ...`, `IRON: cannot fuse ...` and messages about vectors, sizes and element types, at the statement | recording (`src/fuse/record.jl`, `fuse`, `fuse_conv`, `fused_matmul!`, `fused_conv!`) | the expression is not something the cores compute |
 | `VerifierError`, at the flush | `RegionIR.verify` in `run_ir` | the IR of the run breaks a rule of the dialect: a bug in IRON |
-| `IRON: the NPU does not compute ...`, at the flush | `lowered_run` (`src/fuse/launch.jl`), with the reason from `launch_refusal` | tile kernels have no kernel for a stage, or none that fits a core; the message says which |
+| `IRON: the NPU does not compute ...`, at the flush | `planned_run` (`src/fuse/launch.jl`), with the reason from `launch_refusal` | tile kernels have no kernel for a stage, or none that fits a core; the message says which |
 | [`KernelError`](@ref), at the flush | the kernel compiler in `generate_mlir` | a fused function, or a template, is not code a core can run; the message has the source line |
 | ```IRON: `aiecc ...` failed```, with the end of its output and the path of the log | `run_tool` (`src/compiler/aiecc.jl`) | placement, routing or the compilation of a core failed |
 | `IRON: ... do not fit a core ...` | `unfit_error` (`src/fuse/tiles.jl`) | `aiecc` found the code of a shared design's kernels too much for a core, or measured a stack larger than the tiles leave |

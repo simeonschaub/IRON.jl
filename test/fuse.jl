@@ -823,10 +823,8 @@ end
     @test map(length, apart) == [2, 1, 1] && first(only(last(apart))) === IRON.fused_column_pass!
     # The stages of a launch are over rows or over columns, which can be asked for.
     asked = map((true, false)) do rows
-        ir, = IRON.record_run(whole_columns(10, 1024))
-        IRON.fuse!(ir)
-        members = IRON.stages(ir)
-        found = IRON.fused_launch(ir, members, first(IRON.localize([IRON.stage_info(ir, s) for s in members])); rows)
+        members = first(IRON.stage_reads(whole_columns(10, 1024)))
+        found = IRON.fused_launch(members, first(IRON.localize([read.info for read in members])); rows)
         return IRON.over_rows(IRON.TileKernel[only(stage).kernel for stage in found])
     end
     @test asked == (true, false)
@@ -834,13 +832,11 @@ end
     # whatever its parts, and that of its transfers over columns.
     let W = host(BFloat16, 10, 512), x = host(BFloat16, 512, 4096)
         fused, _, arguments = IRON.fuse(Broadcast.instantiate(IRON.column_softmax(IRON.MatMul(W, x)).broadcast))
-        ir, = IRON.record_run([IRON.Statement(fused, host(Float32, 10, 4096), IRON.MatMul(W, x), arguments)])
-        IRON.fuse!(ir)
-        members = IRON.stages(ir)
-        infos = first(IRON.localize([IRON.stage_info(ir, s) for s in members]))
+        members = first(IRON.stage_reads([IRON.Statement(fused, host(Float32, 10, 4096), IRON.MatMul(W, x), arguments)]))
+        infos = first(IRON.localize([read.info for read in members]))
         seconds(Kp, rows) = let
             Base.ScopedValues.with(IRON.DENSE_FORM => IRON.DenseForm(16, 16, Kp, :spread), IRON.TILE_ROWS => rows) do
-                IRON.launch_seconds(IRON.fused_launch(ir, members, infos))
+                IRON.launch_seconds(IRON.fused_launch(members, infos))
             end
         end
         @test seconds(64, true) < 1.1 * seconds(128, true)
