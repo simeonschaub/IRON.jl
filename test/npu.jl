@@ -1794,6 +1794,34 @@ if npu_present()
                 @test Array(y) == want
                 IRON.empty_plans!()
             end
+            # The same in `@fuse` and with `*`: a launch over columns, bands and groups of columns,
+            # a network whose second factor is computed, and a matrix with itself. A kernel that is
+            # given a transpose loads tiles of it.
+            turned_layer(At, x, b) = @fuse shift_round_saturate.(Int8, relu.(At' * x .+ b), 7)
+            turned_layers(At, x, b, C) = @fuse begin
+                h = shift_round_saturate.(Int8, relu.(transpose(At) * x .+ b), 7)
+                h, C * h
+            end
+            for (M, K, N) in ((64, 64, 512), (64, 64, 64), (500, 1000, 250), (37, 50, 11), (256, 784, 100))
+                A, x, C = rand(rng, Int8, M, K), rand(rng, Int8, K, N), rand(rng, Int8, 100, M)
+                b, at = rand(rng, Int32(-999):Int32(999), M), permutedims(A)
+                sums = Int32.(A) * Int32.(x)
+                h = shift_round_saturate.(Int8, max.(sums .+ b, Int32(0)), 7)
+                @test quiet(() -> Array(NPUArray(at)' * NPUArray(x))) == sums
+                IRON.empty_plans!()
+                @test first(on_npu(turned_layer, at, x, b)) == h
+                got = quiet(() -> map(Array, turned_layers(NPUArray(at), NPUArray(x), NPUArray(b), NPUArray(C))))
+                @test got == (h, Int32.(C) * Int32.(h))
+                IRON.empty_plans!()
+            end
+            let A = rand(rng, Int8, 192, 128), a = NPUArray(A)
+                @test quiet(() -> Array(a' * a)) == Int32.(A') * Int32.(A)
+                IRON.empty_plans!()
+                y = NPUArray{Int32}(undef, 128, 128)
+                quiet(() -> @npu grid = (4, 2) product_by_rows!(y, a', a, 3, 1, nt.Constant((64, 32, 64))))
+                @test Array(y) == Int32.(A') * Int32.(A)
+                IRON.empty_plans!()
+            end
             # Parts of tiles, which start after the first element of the tile.
             for (T, turned) in ((Int8, false), (Int8, true), (BFloat16, false))
                 W, B = T.(rand(rng, -100:100, (turned ? (32, 128) : (64, 64))...)), T.(rand(rng, -100:100, 32, 128))

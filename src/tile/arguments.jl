@@ -29,6 +29,7 @@ function Adapt.adapt_storage(to::TileAdaptor, a::NPUArray{T, N}) where {T, N}
     push!(to.arrays, a)
     return TileArray{T, N}(length(to.arrays))
 end
+Adapt.adapt_structure(to::TileAdaptor, t::TurnedMatrix{Int8}) = adjoint(adapt(to, parent(t)))
 
 # A matrix in low precision: the array that stores it and its size. What a
 # kernel loads of it are chunks, `chunk_rows` elements of storage for `rows`
@@ -76,7 +77,7 @@ is_plain(a) = a isa Union{NPUArray, Integer, Float32, Constant, Type} || Base.is
 
 # Whether the argument `a` of a launch is taken apart. A host array and a
 # number that no core is sent are errors of `kernel_argtype`.
-is_struct_argument(a) = !is_plain(a) && (a isa Union{PackedArray, MXArray} || !(a isa Union{Number, AbstractArray, AbstractString, Symbol}))
+is_struct_argument(a) = !is_plain(a) && (a isa Union{PackedArray, MXArray, TurnedMatrix{Int8}} || !(a isa Union{Number, AbstractArray, AbstractString, Symbol}))
 
 @generated function (k::RebuiltArguments{F, D})(leaves::Vararg{Any, L}) where {F, D, L}
     next = 0

@@ -179,7 +179,7 @@ of the IR (see `launch.jl`):
 
 | Kind | Operands | Attributes | Result |
 |---|---|---|---|
-| `npu.matmul` | `a`, `b`, `more...` | `size`: `(M, K, N)`, then `K` of each added term | the product, with the products of the pairs in `more` added, of the accumulation type |
+| `npu.matmul` | `a`, `b`, `more...` | `size`: `(M, K, N)`, then `K` of each added term, and whether the transpose of `a` is the factor, `turned` | the product, with the products of the pairs in `more` added, of the accumulation type |
 | `npu.conv` | `x`, `w` | `size`: those of `x` and `w`, and `flipped` | the convolution, of `Float32` |
 | `npu.argument` | `x` | `index` | `x` as input `index` of the function of its stage |
 | `npu.conv_weights` | `w`, `arguments...` | `kernel`, `flipped` | the kernels `w` and the arguments of the function of a convolution as the host packs them for the cores of `kernel`, a matrix of `BFloat16` |
@@ -205,8 +205,8 @@ function register_npu_dialect!()
         :npu, :narrow; operands = [:x, :shift], results = 1, summary = PURE, check = check_narrow,
     )
     RegionIR.register_kind!(
-        :npu, :matmul; operands = [:a, :b, Symbol("more...")], results = 1, attributes = [:size => Tuple],
-        summary = PURE, check = check_matmul,
+        :npu, :matmul; operands = [:a, :b, Symbol("more...")], results = 1,
+        attributes = [:size => Tuple, :turned => Bool], summary = PURE, check = check_matmul,
     )
     RegionIR.register_kind!(:npu, :conv; operands = [:x, :w], results = 1, attributes = [:size => Tuple], summary = PURE)
     RegionIR.register_kind!(:npu, :argument; operands = [:x], results = 1, attributes = [:index => Int], summary = PURE)

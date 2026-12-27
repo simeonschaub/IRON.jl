@@ -96,6 +96,11 @@ struct MatMul{S, T, TA <: MatrixOperand, TB <: MatrixOperand} <: Operation{S, 2}
             "IRON: Packed codes and MX blocks are operands of a matrix product as a \
             `QuantizedMatrix`, which stores them the way the cores read them"
         )
+        (b isa TurnedMatrix || a isa TurnedMatrix && !(eltype(a) === eltype(b) === Int8 && b isa NPUArray)) && error(
+            "IRON: of a matrix product, only the first factor can be the transpose of an `NPUArray`, and only where \
+            both hold `Int8`; got $(eltype(a)) and $(eltype(b)). Store the transpose as an array: \
+            `NPUArray(permutedims(Array(A)))`"
+        )
         size(a, 2) == size(b, 1) || throw(
             DimensionMismatch(
                 "A has dimensions $(size(a)) but B has dimensions $(size(b))"
@@ -178,9 +183,12 @@ The product of two matrices on the NPU, computed there in `acctype(eltype(A))`.
 Two `Int8` [`NPUArray`](@ref)s give `Int32`. Operands that are `BFloat16` or
 decode to it give `Float32`, in any combination: an `NPUArray` of `BFloat16` or of
 a microfloat stored one code per byte, and a [`QuantizedMatrix`](@ref) of packed
-codes or MX blocks.
+codes or MX blocks. Of two `Int8` matrices, the first may be the transpose of an
+`NPUArray`, `A' * B`, which the cores read as `A` is stored.
 """
 Base.:*(a::NPUMatrix, b::NPUMatrix) = copy(MatMul(a, b))
+Base.:*(a::TurnedMatrix, b::MatrixOperand) = copy(MatMul(a, b))
+Base.:*(a::NPUMatrix, b::TurnedMatrix) = copy(MatMul(a, b))
 Base.:*(a::QuantizedMatrix, b::MatrixOperand) = copy(MatMul(a, b))
 Base.:*(a::NPUMatrix, b::QuantizedMatrix) = copy(MatMul(a, b))
 

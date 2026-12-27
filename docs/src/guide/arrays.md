@@ -35,6 +35,10 @@ C = A * B                        # NPUArray{Float32}, 512 x 1024
 mul!(C, A, B)                    # into an array that exists
 ```
 
+Of two `Int8` matrices the first may be a transpose, `A' * B`: the cores read `A`
+as it is stored, and nothing is copied. So it can in `@fuse` and as an argument of
+a tile kernel.
+
 The first product of a kind compiles a design, which takes several seconds.
 The design is kept in the session and on disk, and serves products of other
 sizes too (see [Performance and caching](@ref)).

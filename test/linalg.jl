@@ -130,6 +130,16 @@ end
     @test_throws "with each other" MatMul(A, host_array(Int8, 128, 8))
     @test_throws "Int16" MatMul(host_array(Int16, 8, 8), host_array(Int16, 8, 8))
     @test_throws "has no elements until it is computed" MatMul(A, B)[1, 1]
+    # The transpose of the first of two matrices of `Int8`, and of no other factor.
+    C, D = host_array(Int8, 8, 24), host_array(Int8, 8, 16)
+    for turned in (C', transpose(C))
+        @test MatMul(turned, D) isa MatMul{Int32, Int8} && size(MatMul(turned, D)) == (24, 16)
+        @test IRON.storage(MatMul(turned, D).a) === C
+    end
+    @test_throws DimensionMismatch MatMul(C, D)
+    @test_throws DimensionMismatch MatMul(C', host_array(Int8, 9, 9))
+    @test_throws "only the first factor can be the transpose" MatMul(host_array(Int8, 24, 8), D')
+    @test_throws "only the first factor can be the transpose" A' * A
 end
 
 @testset "results of @fuse are arrays of their own" begin

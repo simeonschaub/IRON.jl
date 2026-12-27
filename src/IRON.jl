@@ -82,7 +82,7 @@ using RegionIR: @k_str
 using Adapt: Adapt, adapt
 using CompilerCaching: ObjCache
 using GPUArraysCore: GPUArraysCore, AbstractGPUArray, @allowscalar
-using LinearAlgebra: LinearAlgebra, mul!
+using LinearAlgebra: LinearAlgebra, Adjoint, Transpose, mul!
 
 import AIE_LLVM_Toolchain_jll
 using mlir_aie_jll: mlir_aie_jll, aiecc

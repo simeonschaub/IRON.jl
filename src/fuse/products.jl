@@ -22,6 +22,8 @@ lazy_call(::typeof(*), a::MatrixOperand, b::MatrixOperand) = MatMul(a, b)
 Base.Experimental.@overlay FusedMethodTable @inline Base.:*(a::NPUArray{T, 2}, b::NPUArray{<:Any, 2}) where {T} = product_value(a, b, T)
 Base.Experimental.@overlay FusedMethodTable @inline Base.:*(a::QuantizedMatrix{T}, b::NPUArray{<:Any, 2}) where {T} = product_value(a, b, T)
 Base.Experimental.@overlay FusedMethodTable @inline Base.:*(a::NPUArray{T, 2}, b::QuantizedMatrix) where {T} = product_value(a, b, T)
+Base.Experimental.@overlay FusedMethodTable @inline Base.:*(a::TurnedMatrix{T}, b::MatrixOperand) where {T} = product_value(a, b, T)
+Base.Experimental.@overlay FusedMethodTable @inline Base.:*(a::Union{NPUArray{T, 2}, QuantizedMatrix{T}}, b::TurnedMatrix) where {T} = product_value(a, b, T)
 Base.Experimental.@overlay FusedMethodTable @inline LinearAlgebra.mul!(c::NPUArray{<:Any, 2}, a::MatrixOperand, b::MatrixOperand) =
     fuse_store!(c, Lazy(*, (a, b)))
 

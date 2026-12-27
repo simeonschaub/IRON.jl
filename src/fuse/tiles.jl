@@ -1513,7 +1513,8 @@ end
 # The types that a template has its operand of `T` and size `dims` as, and the
 # roles of what the launch gives it for that: the array `role`, and with chunks
 # its size in values (see `RebuiltArguments`).
-function operand_argument(::Type{T}, dims::Dims{2}, role) where {T}
+function operand_argument(::Type{T}, dims::Dims{2}, role; turned::Bool = false) where {T}
+    turned && return nt.TransposedArray{TileArray{T, 2}}, Any[role]
     is_grouped(T) || return TileArray{T, 2}, Any[role]
     return QuantizedTileArray{T, band_chunk(T), quantized_state(T, dims), 2}, Any[role, map(RegionIR.Literal, dims)...]
 end
@@ -1521,10 +1522,11 @@ end
 # The call of `template` with arguments of `types`, as its function and the
 # types of the arguments of that: see `flat_arguments`.
 function flat_template(template, types::Vector{Any})
-    any(T -> T <: QuantizedTileArray, types) || return template, Tuple{types...}
+    any(T -> T <: Union{QuantizedTileArray, nt.TransposedArray}, types) || return template, Tuple{types...}
     leaves = Any[]
     for T in types
-        T <: QuantizedTileArray ? append!(leaves, Any[fieldtype(T, :codes), fill(Int, ndims(T))...]) : push!(leaves, T)
+        T <: QuantizedTileArray ? append!(leaves, Any[fieldtype(T, :codes), fill(Int, ndims(T))...]) :
+            push!(leaves, T <: nt.TransposedArray ? fieldtype(T, :parent) : T)
     end
     return RebuiltArguments{typeof(template), Tuple{types...}}(template), Tuple{leaves...}
 end
@@ -2167,11 +2169,11 @@ function fused_stages(ir::RegionIR.IR, stage::RegionIR.Op, limit::Int = typemax(
     end
     # An array is loaded in tiles, and a number is sent as a `Float32` (see `sent_number`).
     tile_type(v) = type(v) <: Arr ? TileArray{array_eltype(type(v)), type(v).parameters[2]} : Float32
-    weights, weight_roles = operand_argument(TA, (M, K), :a)
+    weights, weight_roles = operand_argument(TA, (M, K), :a; info.turned)
     columns, column_roles = operand_argument(TB, (K, N), :b)
     arrays = Any[tile_type(values.dest), weights, columns]
     arguments = map(tile_type, values.arguments)
-    sizes = Dict{Any, Dims}(:dest => (M, N), :a => operand_size(TA, (M, K)), :b => operand_size(TB, (K, N)))
+    sizes = Dict{Any, Dims}(:dest => (M, N), :a => info.turned ? (K, M) : operand_size(TA, (M, K)), :b => operand_size(TB, (K, N)))
     for (q, v) in enumerate(values.arguments)
         type(v) <: Arr && (sizes[q] = type(v) <: Arr{<:Any, 1} ? (M,) : (M, 1))
     end
@@ -2220,6 +2222,8 @@ function fused_stages(ir::RegionIR.IR, stage::RegionIR.Op, limit::Int = typemax(
         # Parts of `Int8` that overlap have the same rows in common everywhere,
         # which the kernel takes from its tiles.
         TB === Int8 && form.step != form.Kp && (K - form.Kp) % form.step != 0 && continue
+        # These templates multiply a part of such a tile, which is contiguous only as it is stored.
+        info.turned && form.step != form.Kp && form.kind in (:columns, :bands) && continue
         # The numbers of the launch that the kernel takes: the parts of its
         # weights, or over bands the tiles of columns of a core, or both.
         groups = cld(N, CORE_ROWS * form.tn)
@@ -2281,7 +2285,7 @@ shared_parts(::Type{TA}, ::Type{TB}, K::Int, Kp::Int) where {TA, TB} =
 # is to have. `nothing` where that template does not take it.
 function fused_shared(ir::RegionIR.IR, info::StageInfo, values, limit::Int)
     f = info.fused
-    has_reductions(f) && return nothing
+    (has_reductions(f) || info.turned) && return nothing
     type(v) = RegionIR.type(ir, v)
     M, K, N = info.size[1:3]
     TA, TB = info.operands

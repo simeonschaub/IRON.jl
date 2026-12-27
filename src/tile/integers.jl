@@ -205,6 +205,7 @@ end
 Base.size(t::TransposedTile) = reverse(size(t.tile))
 Base.size(t::TransposedTile, d::Int) = size(t)[d]
 Base.eltype(::TransposedTile) = Int8
+@inline decoded(t::TransposedTile) = t
 
 @inline function Base.muladd(a::TransposedTile{<:MatrixTile{Int8, K, M}}, b::MatrixTile{Int8, K, N}, c::MatrixTile{Int32, M, N}) where {M, K, N}
     (M % 16 == 0 && K % 8 == 0 && N % 8 == 0) || kernel_problem(INT8_PROBLEM)
@@ -213,6 +214,41 @@ end
 @inline Base.muladd(::TransposedTile, ::Tile, ::Tile) = kernel_problem(INT8_PROBLEM)
 @inline Base.:*(a::TransposedTile{<:MatrixTile{Int8, K, M}}, b::MatrixTile{Int8, K, N}) where {M, K, N} =
     muladd(a, b, filled_tile(Tile{Int32, Tuple{M, N}}, Int32(0)))
+
+"""
+    nt.TransposedArray
+
+The transpose of a matrix of `Int8` in host memory, `A'` or `transpose(A)` of a
+[`nt.TileArray`](@ref): [`nt.load`](@ref) and [`nt.eachtile`](@ref) load tiles of it, each the
+transpose of a tile of `A`, as the first factor of a product.
+"""
+struct TransposedArray{A <: TileArray{Int8, 2}}
+    parent::A
+end
+struct TransposedTiles{V <: TiledView}
+    tiles::V
+end
+@inline Base.adjoint(a::TileArray{Int8, 2}) = TransposedArray(a)
+@inline Base.transpose(a::TileArray{Int8, 2}) = TransposedArray(a)
+@inline Base.adjoint(a::TransposedArray) = a.parent
+@inline Base.transpose(a::TransposedArray) = a.parent
+Base.eltype(::Type{<:TransposedArray}) = Int8
+Base.ndims(::Type{<:TransposedArray}) = 2
+Base.ndims(::TransposedArray) = 2
+@inline Base.size(a::TransposedArray) = reverse(size(a.parent))
+@inline Base.size(a::TransposedArray, d::Integer) = size(a)[d]
+@inline num_tiles(a::TransposedArray, axis::Integer, shape::Tuple) = cld(size(a, axis), shape[axis])
+
+@inline turned_edge(edge) = edge
+@inline turned_edge(edge::Tuple) = reverse(edge)
+@inline turned_hold(hold::Integer) = hold == 0 ? 0 : kernel_problem("a memory tile does not hold several tiles of a transposed matrix: load it without `hold`")
+@inline eachtile(a::TransposedArray, shape::NTuple{2, Integer}; step::NTuple{2, Integer} = shape, padding_mode = PaddingMode.Zero, edge = :pad, hold::Integer = 0) =
+    TransposedTiles(eachtile(a.parent, reverse(shape); step = reverse(step), padding_mode, edge = turned_edge(edge), hold = turned_hold(hold)))
+@inline load(a::TransposedArray, index::Tuple, shape::NTuple{2, Integer}; padding_mode = PaddingMode.Zero, edge = :pad, hold::Integer = 0, unsupported...) =
+    TransposedTile(load(a.parent, reverse(index), reverse(shape); padding_mode, edge = turned_edge(edge), hold = turned_hold(hold), unsupported...))
+@inline load(v::TransposedTiles, index::Tuple; unsupported...) = TransposedTile(load(v.tiles, reverse(index); unsupported...))
+@inline load(a::TransposedArray; index, shape, unsupported...) = load(a, index, shape; unsupported...)
+@inline store(a::Union{TransposedArray, TransposedTiles}, args...; options...) = kernel_problem("a kernel stores into a matrix, not into its transpose")
 
 # With a first factor that is transposed, `K x M`, both factors are put in blocks whole, which are
 # those of strips but for the order of the sums.

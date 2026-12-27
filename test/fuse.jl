@@ -260,7 +260,7 @@ end
         return problems(ir)
     end
     M, V = Arr{BFloat16, 2}, Arr{Float32, 2}
-    product!(b, x, y; type = V) = RegionIR.value!(b, k"npu.matmul", x, y; type, attributes = (; size = (1, 1, 1)))
+    product!(b, x, y; type = V) = RegionIR.value!(b, k"npu.matmul", x, y; type, attributes = (; size = (1, 1, 1), turned = false))
     @test isempty(with((b, x, y, c) -> RegionIR.value!(b, k"npu.store", product!(b, x, y), c; type = V), M, M, V))
     @test occursin("multiplied as one element type", only(with((b, x, y) -> product!(b, x, y), M, Arr{Int8, 2})))
     @test occursin("is an $V", only(with((b, x, y) -> product!(b, x, y; type = M), M, M)))
@@ -498,6 +498,13 @@ end
     @test_throws "at most 32 bits" launches([IRON.Statement(wide, host(Float64, M, N), IRON.MatMul(W, h), given)])
     # The launches of a run are kept for the columns and rows of the array that
     # the scope gives them and for a form that it sets: each of these changes them.
+    let turned = IRON.Statement(fused, host(Int32, M, N), IRON.MatMul(host(Int8, K, M)', h), arguments)
+        # A first factor that is a transpose is another kernel and another launch, of the same tiles.
+        @test turned.kind != product.kind
+        given, usual = (only(only(launches([s])).tiles.stages) for s in (turned, product))
+        @test IRON.written_kernel(given.kernel.f) === IRON.written_kernel(usual.kernel.f) && given.kernel !== usual.kernel
+        @test IRON.kernel_tiles(given.kernel) == IRON.kernel_tiles(usual.kernel)
+    end
     let
         kept() = last(IRON.schedule([product]))
         usual = kept()

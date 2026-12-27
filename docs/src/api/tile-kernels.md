@@ -25,6 +25,7 @@ NPUTile
 NPUTile.Constant
 NPUTile.TileArray
 NPUTile.QuantizedTileArray
+NPUTile.TransposedArray
 NPUTile.QuantizedTile
 NPUTile.design
 ```

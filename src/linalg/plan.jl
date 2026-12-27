@@ -8,6 +8,8 @@ producer_kind(::MatMul) = :matmul
 producer_name(::MatMul) = "matrix product"
 producer_operands(p::MatMul) = (p.a, p.b)
 more_operands(p::MatMul) = p.more
+# Whether the first factor is the transpose of what is stored.
+is_turned(p::MatMul) = p.a isa TurnedMatrix
 # The sizes of a product, with those along K of the terms added to it after its
 # own.
 function producer_shape(p::MatMul)

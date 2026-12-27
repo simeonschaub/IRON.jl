@@ -202,7 +202,7 @@ its arguments as they are.
 | | |
 |:--|:--|
 | `zeros(T, dims...)`, `ones(T, dims...)`, `fill(x, dims...)` | a new tile |
-| `muladd(a, b, c)` | `a * b + c`, for `BFloat16` matrices with a `Float32` sum, and for `Int8` matrices with an `Int32` sum. `b` and `c` may be vectors. `a` may be a tile in low precision (see below), or `t'`, the transpose of a tile `t` of `Int8` |
+| `muladd(a, b, c)` | `a * b + c`, for `BFloat16` matrices with a `Float32` sum, and for `Int8` matrices with an `Int32` sum. `b` and `c` may be vectors. `a` may be a tile in low precision (see below), or `t'`, the transpose of a tile `t` of `Int8`, as [`nt.load`](@ref) gives of `A'`, the transpose of an array (see [`nt.TransposedArray`](@ref)) |
 | `a * b` | the product of a `BFloat16` matrix and a matrix or a vector, as `BFloat16` |
 | `f.(a, b, ...)` | a broadcast. Operands are tiles of the result's shape, of one column, of one row, or numbers. A number takes the element type of the tile it is with: `t .* 2.0f0` of a `BFloat16` tile is `BFloat16` |
 | `a + b`, `a - b`, `-a`, `a * s`, `a / s`, `map(f, a, b...)` | the broadcast each is, for a number `s` |

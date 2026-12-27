@@ -236,11 +236,15 @@ function Base.show(io::IO, q::QuantizedMatrix{T}) where {T}
     return print(io, q.dims[1], "×", q.dims[2], " QuantizedMatrix{", T, "}")
 end
 
+# The transpose of a matrix, which is not computed: the first factor of a product of `Int8`.
+const TurnedMatrix{T} = Union{Adjoint{T, <:NPUArray{T, 2}}, Transpose{T, <:NPUArray{T, 2}}}
+
 # What `*` takes as an operand, the `NPUArray` that holds one, and the element
 # type it is stored in.
-const MatrixOperand = Union{NPUArray{<:Any, 2}, QuantizedMatrix}
+const MatrixOperand = Union{NPUArray{<:Any, 2}, QuantizedMatrix, TurnedMatrix}
 storage(x::NPUArray) = x
 storage(q::QuantizedMatrix) = q.data
+storage(t::TurnedMatrix) = parent(t)
 
 """
     operand_family(T) -> Type

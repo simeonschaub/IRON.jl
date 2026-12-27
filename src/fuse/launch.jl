@@ -48,7 +48,7 @@ struct Statement
         x, y = producer_operands(producer)
         kind = (
             producer_kind(producer), fused_key(fused), fused_world(fused),
-            (eltype(x), eltype(y)), eltype(dest), producer_shape(producer),
+            (eltype(x), eltype(y)), eltype(dest), producer_shape(producer), is_turned(producer),
         )
         return new(fused, dest, producer, arguments, (storage(x), storage(y)), more_operands(producer), kind)
     end
@@ -56,6 +56,8 @@ end
 
 # The operands of the terms added to a producer: none, but for a sum of products.
 more_operands(producer) = NO_TERMS
+# Whether the first operand of a producer is the transpose of the array that holds it.
+is_turned(producer) = false
 
 # The position of `x` among the distinct `arrays`, which it is added to if it is
 # not one of them.
@@ -140,7 +142,8 @@ function record_run(statements::Vector{Statement})
         product = RegionIR.value!(
             b, producer_kind(p) === :conv ? k"npu.conv" : k"npu.matmul", current[collect(slot.operands)]...,
             current[slot.more]...;
-            type = Arr{eltype(p), ndims(p)}, attributes = (; size = producer_shape(p)),
+            type = Arr{eltype(p), ndims(p)},
+            attributes = producer_kind(p) === :conv ? (; size = producer_shape(p)) : (; size = producer_shape(p), turned = is_turned(p)),
         )
         inputs = Any[q > 0 ? current[q] : given[length(arrays) - q] for q in slot.arguments]
         value = s.fused === nothing ? product : copy_function!(b, s.fused, product, inputs)
@@ -352,10 +355,12 @@ struct StageInfo
     more::Vector{Int}
     terms::Vector{Int}
     more_buffers::Vector{Int}
+    # Whether the first operand of a matrix product is the transpose of its array.
+    turned::Bool
 end
 # A stage that is not a sum of products.
 StageInfo(producer, fused, operands, out, size, arrays, arguments, buffers, argument_buffers) =
-    StageInfo(producer, fused, operands, out, size, arrays, arguments, buffers, argument_buffers, Int[], Int[], Int[])
+    StageInfo(producer, fused, operands, out, size, arrays, arguments, buffers, argument_buffers, Int[], Int[], Int[], false)
 
 """
     stage_info(ir, stage) -> StageInfo
@@ -382,7 +387,7 @@ function stage_info(ir::RegionIR.IR, stage::RegionIR.Op)
         RegionIR.attributes(ir, stage).producer, stage_epilogue(ir, stage),
         (array_eltype(RegionIR.type(ir, x)), array_eltype(RegionIR.type(ir, y))), array_eltype(RegionIR.type(ir, dest)),
         summed ? shape[1:3] : shape, placed, last.(arguments), placed, last.(arguments),
-        terms, summed ? collect(Int, shape[4:end]) : Int[], terms,
+        terms, summed ? collect(Int, shape[4:end]) : Int[], terms, get(RegionIR.attributes(ir, producer), :turned, false),
     )
 end
 
@@ -455,7 +460,7 @@ function localize(infos::AbstractVector{StageInfo}, buffers::Union{Nothing, Vect
     stages = [
         StageInfo(
             s.producer, s.fused, s.operands, s.out, s.size, mine, arguments, map(buffer, mine), map(buffer, arguments),
-            more, s.terms, map(buffer, more),
+            more, s.terms, map(buffer, more), s.turned,
         ) for (s, (mine, arguments, more)) in zip(infos, placed)
     ]
     return stages, arrays, numbers
