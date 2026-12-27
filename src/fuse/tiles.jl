@@ -2362,15 +2362,28 @@ shared_parts(::Type{TA}, ::Type{TB}, K::Int, Kp::Int) where {TA, TB} =
 # The stage `info` of a product or a sum of products, with the types `outer` of its
 # arrays (see `StageRead`), as a call of [`fused_shared!`](@ref): the kernel of a shared
 # design for it, or one that a shared design is to have. `nothing` where that template
-# does not take it.
+# does not take it. The first of the tiles of `shared_forms` whose call passes is taken.
 function fused_shared(info::StageInfo, outer, limit::Int)
-    f = info.fused
-    (has_reductions(f) || info.turned) && return nothing
+    (has_reductions(info.fused) || info.turned) && return nothing
+    # Bands of groups of rows are stored whole only if the rows are whole bands.
+    (is_grouped(info.operands[1]) && info.size[1] % BAND_ROWS != 0) && return nothing
+    shared = shared_stage(info, outer)
+    for tiles in shared_forms(shared, limit)
+        call = shared_call(shared, tiles)
+        call === nothing || return FusedStage[call]
+    end
+    return nothing
+end
+
+# What the choice of a kernel of [`fused_shared!`](@ref) needs of the stage `info`
+# with the types `outer`: the columns `Ks` of the weights of its terms, the types of the
+# `operands` and of the `arguments` as the kernel takes them, the `roles` of what it
+# takes, with `nothing` where a call puts a number (at 2, 3 and `counted`), and the
+# `sizes` of its arrays.
+function shared_stage(info::StageInfo, outer)
     M, K, N = info.size[1:3]
     TA, TB = info.operands
     plain = TA === TB === BFloat16
-    # Bands of groups of rows are stored whole only if the rows are whole bands.
-    (is_grouped(TA) && M % BAND_ROWS != 0) && return nothing
     # Columns of `x` of an odd number of elements are padded (see `fused_stages`).
     Ks = map(Kt -> plain ? Kt + isodd(Kt) : Kt, (K, info.terms...))
     operands, roles = Any[], Any[:dest, nothing, nothing]
@@ -2390,29 +2403,45 @@ function fused_shared(info::StageInfo, outer, limit::Int)
     for (q, v) in enumerate(outer.arguments)
         v <: Arr && (sizes[q] = v <: Arr{<:Any, 1} ? (M,) : (M, 1))
     end
-    shared = shared_tiles()
-    tried = shared === nothing ? draft_tiles(TA, TB, M, Ks, N, f, info.out, limit) :
-        Any[kernel_tiles(kernel) for kernel in shared.kernels if written_kernel(kernel.f) === fused_shared!]
-    for tiles in tried
-        tm, tn, held, forms, _ = tiles
-        length(forms) == length(Ks) || continue
-        parts = map((Kt, Kp) -> shared_parts(TA, TB, Kt, Kp), Ks, forms)
-        (any(isnothing, parts) || !(tm == 16 || tm < M + 16)) && continue
-        types = Any[tile_type(outer.dest), Int, Int, typeof(Constant(tiles)), Type{info.out}, operands..., map(tile_type, outer.arguments)...]
-        kernel = fused_kernel(flat_template(fused_shared!, types)..., f)
-        (kernel !== nothing && launch_takes(kernel)) || continue
-        stage = shared === nothing ? nothing : shared.stages[kernel_identity(kernel)]
-        over_bands, wide = shared === nothing ? (true, 1) :
-            shared_place(tiles, M, sum(parts .* forms), N; bands_only = over_rows(shared.design))
-        placed = stage === nothing ? kernel : placed_kernel(stage.source, (over_bands, CORE_ROWS * wide))
-        placed === nothing && continue
-        rows, groups = cld(M, tm), cld(N, CORE_ROWS * tn * wide)
-        roles[2:3] = Any[RegionIR.Literal(n) for n in (over_bands ? groups : rows, wide)]
-        roles[counted] = Any[RegionIR.Literal(n) for n in parts]
-        append!(roles, function_roles!(sizes, stage, length(outer.arguments), M))
-        return FusedStage[FusedStage(placed, (CORE_ROWS, over_bands ? rows : groups), roles, sizes)]
-    end
-    return nothing
+    return (; info, Ks, operands, roles, sizes, counted, dest = tile_type(outer.dest), arguments = Any[tile_type(v) for v in outer.arguments])
+end
+
+# The tiles that a kernel of [`fused_shared!`](@ref) is tried with for the stage
+# `shared` (see `shared_stage`), in the order they are tried: those of the kernels of
+# the shared design of the scope, or else what a design is drafted with.
+function shared_forms(shared, limit::Int)
+    design = shared_tiles()
+    design === nothing || return Any[kernel_tiles(kernel) for kernel in design.kernels if written_kernel(kernel.f) === fused_shared!]
+    info = shared.info
+    return draft_tiles(info.operands..., info.size[1], shared.Ks, info.size[3], info.fused, info.out, limit)
+end
+
+# The call of the kernel of [`fused_shared!`](@ref) with `tiles` for the stage `shared`
+# (see `shared_stage`): `nothing` where these tiles do not take the stage, no kernel
+# compiles, or the launch has no room for it.
+function shared_call(shared, tiles)
+    info = shared.info
+    M, N = info.size[1], info.size[3]
+    TA, TB = info.operands
+    tm, tn, held, forms, _ = tiles
+    length(forms) == length(shared.Ks) || return nothing
+    parts = map((Kt, Kp) -> shared_parts(TA, TB, Kt, Kp), shared.Ks, forms)
+    (any(isnothing, parts) || !(tm == 16 || tm < M + 16)) && return nothing
+    types = Any[shared.dest, Int, Int, typeof(Constant(tiles)), Type{info.out}, shared.operands..., shared.arguments...]
+    kernel = fused_kernel(flat_template(fused_shared!, types)..., info.fused)
+    (kernel !== nothing && launch_takes(kernel)) || return nothing
+    design = shared_tiles()
+    stage = design === nothing ? nothing : design.stages[kernel_identity(kernel)]
+    over_bands, wide = design === nothing ? (true, 1) :
+        shared_place(tiles, M, sum(parts .* forms), N; bands_only = over_rows(design.design))
+    placed = stage === nothing ? kernel : placed_kernel(stage.source, (over_bands, CORE_ROWS * wide))
+    placed === nothing && return nothing
+    rows, groups = cld(M, tm), cld(N, CORE_ROWS * tn * wide)
+    roles, sizes = copy(shared.roles), copy(shared.sizes)
+    roles[2:3] = Any[RegionIR.Literal(n) for n in (over_bands ? groups : rows, wide)]
+    roles[shared.counted] = Any[RegionIR.Literal(n) for n in parts]
+    append!(roles, function_roles!(sizes, stage, length(shared.arguments), M))
+    return FusedStage(placed, (CORE_ROWS, over_bands ? rows : groups), roles, sizes)
 end
 
 # Where the tiles of `fused_shared!` are for `M` rows, `K` columns of weights in all terms and `N`
@@ -2480,9 +2509,8 @@ end
 
 # The stage `info` that is a sum of products, with the types `outer` of its
 # arrays (see `StageRead`), as a call of [`fused_sum_columns!`](@ref): see
-# `fused_stages`. The tiles of weights of all terms have the rows that the
-# function needs and the most columns that a core holds of the widest
-# weights, or all their own if those are fewer.
+# `fused_stages`. The first of the tiles of `sum_forms` whose call passes is
+# taken.
 function fused_sum(info::StageInfo, outer, limit::Int, common)
     f = info.fused
     # Tiles in common with other stages, and a pass over long columns, are
@@ -2492,17 +2520,27 @@ function fused_sum(info::StageInfo, outer, limit::Int, common)
         "the function of a sum of products is one of whole columns of $(column_rows(f)) rows, and a tile holds at most $TALL_ROWS"
     )
     all(v -> v <: Arr{<:Any, 2}, outer.more) || return @refused "the factors of a sum of products are matrices, and here one is a vector"
-    M, K, N = info.size[1:3]
-    Ks = (K, info.terms...)
-    # Columns of `x` of an odd number of elements are padded (see `fused_stages`).
-    wide = map(Kt -> Kt + isodd(Kt), Ks)
-    TA, TB = info.operands
-    plain = TA === TB === BFloat16
+    TA = first(info.operands)
     (is_grouped(TA) && column_rows(f) > BAND_ROWS) && return @refused(
         "the function of a sum of products of `$TA` is one of whole columns of $(column_rows(f)) rows, and a tile of those holds at most $BAND_ROWS"
     )
-    heights = !plain ? typed_heights(TA, M, f) : has_reductions(f) ? (cld(column_rows(f), 16) * 16,) :
-        filter(tm -> tm == 16 || tm < M + 16, (64, 32, 16))
+    summed = sum_stage(info, outer)
+    for tiles in sum_forms(summed, limit)
+        call = sum_call(summed, tiles)
+        call === nothing || return FusedStage[call]
+    end
+    M, Ks = info.size[1], (info.size[2], info.terms...)
+    return @refused "no kernel for the sum of $(length(Ks)) products of $M rows and $(join(Ks, ", ")) terms compiles and fits a core"
+end
+
+# What the choice of a kernel of [`fused_sum_columns!`](@ref) needs of the
+# stage `info` with the types `outer`: the columns `Ks` of the weights of its
+# terms, the types of the `operands` and of the `arguments` as the kernel takes
+# them, the `roles` of what it takes, and the `sizes` of its arrays.
+function sum_stage(info::StageInfo, outer)
+    M, K, N = info.size[1:3]
+    Ks = (K, info.terms...)
+    TA, TB = info.operands
     tile_type(v) = v <: Arr ? TileArray{array_eltype(v), v.parameters[2]} : Float32
     operands, roles = Any[], Any[:dest]
     sizes = Dict{Any, Dims}(:dest => (M, N))
@@ -2518,8 +2556,20 @@ function fused_sum(info::StageInfo, outer, limit::Int, common)
     for (q, v) in enumerate(outer.arguments)
         v <: Arr && (sizes[q] = v <: Arr{<:Any, 1} ? (M,) : (M, 1))
     end
-    # The tiles to try, `(tm, tn, forms)` each: those of the kernels of a
-    # shared design, or else what a core may hold.
+    return (; info, Ks, operands, roles, sizes, dest = tile_type(outer.dest), arguments = Any[tile_type(v) for v in outer.arguments])
+end
+
+# The tiles that a kernel of [`fused_sum_columns!`](@ref) is tried with for
+# the stage `summed` (see `sum_stage`), `(tm, tn, forms)` each, in the order
+# they are tried: those of the kernels of the shared design of the scope, or
+# else what a core may hold. The tiles of weights of all terms have the rows
+# that the function needs and the most columns that a core holds of the widest
+# weights, or all their own if those are fewer.
+function sum_forms(summed, limit::Int)
+    info, Ks = summed.info, summed.Ks
+    M, N = info.size[1], info.size[3]
+    TA, TB = info.operands
+    f = info.fused
     tried = Tuple{Int, Int, Any}[]
     shared = shared_tiles()
     if shared !== nothing
@@ -2528,15 +2578,13 @@ function fused_sum(info::StageInfo, outer, limit::Int, common)
             tm, tn, Mp, forms = kernel_tiles(kernel)
             (Mp == cld(M, tm) * tm && length(forms) == length(Ks)) && push!(tried, (tm, tn, forms))
         end
-    else
-        for tm in (plain ? () : heights)
-            forms = Tuple((Kp, Kp, cld(Kt, Kp)) for Kt in Ks for Kp in (maximum(typed_parts(TA, TB, Kt, tm)),))
-            for tn in typed_widths(TB, N)
-                all(form -> whole_runs(TB, form[1] * tn), forms) || continue
-                maximum(first, forms) * tn * sizeof(BFloat16) <= limit && push!(tried, (tm, tn, forms))
-            end
-        end
-        for tm in (plain ? heights : ())
+        return tried
+    end
+    if TA === TB === BFloat16
+        # Columns of `x` of an odd number of elements are padded (see `fused_stages`).
+        wide = map(Kt -> Kt + isodd(Kt), Ks)
+        heights = has_reductions(f) ? (cld(column_rows(f), 16) * 16,) : filter(tm -> tm == 16 || tm < M + 16, (64, 32, 16))
+        for tm in heights
             found = sum_parts(tm, wide)
             found === nothing && continue
             Kp, steps = found
@@ -2547,38 +2595,38 @@ function fused_sum(info::StageInfo, outer, limit::Int, common)
                 tn ÷= 2
             end
         end
-    end
-    for (tm, tn, forms) in tried
-        tiles = typeof(Constant((tm, tn, cld(M, tm) * tm, forms)))
-        types = Any[tile_type(outer.dest), tiles, Type{info.out}, operands..., map(tile_type, outer.arguments)...]
-        kernel = fused_kernel(flat_template(fused_sum_columns!, types)..., f)
-        if kernel !== nothing && launch_takes(kernel)
-            return FusedStage[FusedStage(kernel, (cld(N, tn),), copy(roles), sizes)]
+    else
+        for tm in typed_heights(TA, M, f)
+            forms = Tuple((Kp, Kp, cld(Kt, Kp)) for Kt in Ks for Kp in (maximum(typed_parts(TA, TB, Kt, tm)),))
+            for tn in typed_widths(TB, N)
+                all(form -> whole_runs(TB, form[1] * tn), forms) || continue
+                maximum(first, forms) * tn * sizeof(BFloat16) <= limit && push!(tried, (tm, tn, forms))
+            end
         end
     end
-    return @refused "no kernel for the sum of $(length(Ks)) products of $M rows and $(join(Ks, ", ")) terms compiles and fits a core"
+    return tried
+end
+
+# The call of the kernel of [`fused_sum_columns!`](@ref) with the tiles
+# `(tm, tn, forms)` for the stage `summed` (see `sum_stage`): `nothing` where
+# no kernel compiles or the launch has no room for it.
+function sum_call(summed, (tm, tn, forms))
+    info = summed.info
+    M, N = info.size[1], info.size[3]
+    tiles = typeof(Constant((tm, tn, cld(M, tm) * tm, forms)))
+    types = Any[summed.dest, tiles, Type{info.out}, summed.operands..., summed.arguments...]
+    kernel = fused_kernel(flat_template(fused_sum_columns!, types)..., info.fused)
+    (kernel !== nothing && launch_takes(kernel)) || return nothing
+    return FusedStage(kernel, (cld(N, tn),), copy(summed.roles), summed.sizes)
 end
 
 # The stage `info` that is a convolution as a call of a tile kernel: see
-# `fused_stages`. A core takes as many images at a
-# time as it has room for, of the numbers that compute the fewest images
-# besides those of the batch.
+# `fused_stages`. The first of the numbers of `convolution_forms` whose call
+# passes is taken.
 function fused_convolution(info::StageInfo, limit::Int)
-    N, C = info.size[1][4], info.size[2][4]
-    # The images that a launch computes: whole tiles, and four grid points. Of
-    # those that compute as many, the most images a grid point that leave one
-    # for each core.
-    batch(G) = max(cld(N, G), 4) * G
-    idle(G) = cld(N, G) < CORE_ROWS * tile_columns()
-    for G in sort!(collect(CONV_IMAGES); by = G -> (batch(G), idle(G), -G))
-        packed = conv_kernel(info, G)
-        g = conv_geometry(packed)
-        max(G * g.input * sizeof(BFloat16), G * g.output * sizeof(info.out)) <= limit || continue
-        argtypes = Tuple{TileArray{info.out, 4}, TileArray{BFloat16, 2}, TileArray{BFloat16, 4}, typeof(Constant(packed))}
-        kernel = fused_kernel(fused_conv!, argtypes, info.fused)
-        (kernel !== nothing && launch_takes(kernel)) || continue
-        sizes = Dict{Any, Dims}(:dest => (g.PW, g.PH, C, N), :weights => (16, weight_columns(packed)), :a => info.size[1])
-        return FusedStage[FusedStage(kernel, (cld(N, G),), Any[:dest, :weights, :a], sizes, packed)]
+    for G in convolution_forms(info, limit)
+        call = convolution_call(info, G)
+        call === nothing || return FusedStage[call]
     end
     return @refused begin
         g = conv_geometry(conv_kernel(info, 1))
@@ -2588,6 +2636,33 @@ function fused_convolution(info::StageInfo, limit::Int)
         of a core, which holds two objects of the images and of the weights on their way in, one of the results \
         on its way out, and the tiles its kernel computes in"
     end
+end
+
+# The numbers of images that a core takes at a time for the convolution
+# `info`, in the order they are tried, of those whose tiles have at most
+# `limit` bytes. Of the numbers that compute as many images, whole tiles and
+# four grid points, the most images a grid point that leave one for each core.
+function convolution_forms(info::StageInfo, limit::Int)
+    N = info.size[1][4]
+    batch(G) = max(cld(N, G), 4) * G
+    idle(G) = cld(N, G) < CORE_ROWS * tile_columns()
+    return filter!(sort!(collect(CONV_IMAGES); by = G -> (batch(G), idle(G), -G))) do G
+        g = conv_geometry(conv_kernel(info, G))
+        max(G * g.input * sizeof(BFloat16), G * g.output * sizeof(info.out)) <= limit
+    end
+end
+
+# The call of the kernel of the convolution `info` for `G` images at a time:
+# `nothing` where no kernel compiles or the launch has no room for it.
+function convolution_call(info::StageInfo, G::Int)
+    N, C = info.size[1][4], info.size[2][4]
+    packed = conv_kernel(info, G)
+    g = conv_geometry(packed)
+    argtypes = Tuple{TileArray{info.out, 4}, TileArray{BFloat16, 2}, TileArray{BFloat16, 4}, typeof(Constant(packed))}
+    kernel = fused_kernel(fused_conv!, argtypes, info.fused)
+    (kernel !== nothing && launch_takes(kernel)) || return nothing
+    sizes = Dict{Any, Dims}(:dest => (g.PW, g.PH, C, N), :weights => (16, weight_columns(packed)), :a => info.size[1])
+    return FusedStage(kernel, (cld(N, G),), Any[:dest, :weights, :a], sizes, packed)
 end
 
 """
