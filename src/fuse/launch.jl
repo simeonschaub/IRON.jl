@@ -798,14 +798,17 @@ statement_arrays(s::Statement) = NPUArray[s.dest, s.operands..., s.more..., (a f
 # on were to store is marked undefined, and so is everything the run was to store if
 # it cannot be laid out, which is known before any of it runs.
 function run_statements!(statements::Vector{Statement})
-    dry = DRY_RUN[]
-    dry === nothing || return record_dry!(dry, statements)
     collected = DEVICE_CODE[]
-    collected === nothing || return collect_run!(collected, statements)
+    # Statements that compute nothing are no launch, also not one that a dry
+    # run records or that `@device_code_npu` prints.
     if computes_nothing(NPUArray[s.dest for s in statements], Iterators.flatten(statement_arrays(s) for s in statements))
         foreach(s -> s.dest.undefined = nothing, statements)
+        collected === nothing || @lock DEVICE_CODE_LOCK push!(collected, nothing_stored(length(statements)))
         return nothing
     end
+    dry = DRY_RUN[]
+    dry === nothing || return record_dry!(dry, statements)
+    collected === nothing || return collect_run!(collected, statements)
     done = 0
     try
         while done < length(statements)

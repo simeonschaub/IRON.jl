@@ -47,6 +47,26 @@ function computes_nothing(dests, arrays)
     )
 end
 
+# `computes_nothing` for the list `stages`, `(destination, expression)` each,
+# of a fused function that computes with `arrays`. A destination without
+# elements still has to be of the size of what it is to store.
+function stores_nothing(stages, arrays)
+    computes_nothing(NPUArray[dest for (dest, _) in stages], arrays) || return false
+    for (dest, x) in stages
+        size(dest) == stage_size(x) || throw(
+            DimensionMismatch("the result of a stage has dimensions $(stage_size(x)) but its destination has $(size(dest))")
+        )
+    end
+    return true
+end
+stage_size(x::Broadcast.Broadcasted) = Broadcast.broadcast_shape(map(stage_size, x.args)...)
+stage_size(x::Union{Type, Function}) = ()
+stage_size(x) = size(x)
+
+# What `@device_code_npu` prints for `count` stages that compute nothing.
+nothing_stored(count::Int) =
+    "`@device_code_npu`: $count $(count == 1 ? "stage stores" : "stages store") into arrays without elements, which is no launch"
+
 # A new array for the result of a stage.
 @inline fresh_array(::Type{T}, dims::Dims{N}) where {T, N} =
     LISTS_ONLY[] === nothing ? _npu_empty(T, dims)::NPUArray{T, N} : NPUArray{T, N}(nothing, Array{T}(undef, dims))
@@ -402,10 +422,18 @@ function flush_recorded!(r::Recorder)
     r.busy = true
     try
         # The dry run of a shared design records the list and launches nothing.
-        dry = DRY_RUN[]
-        dry === nothing || return record_dry_list!(dry, recorded_stages(r))
-        collected = DEVICE_CODE[]
-        collected === nothing || return collect_list!(collected, recorded_stages(r))
+        dry, collected = DRY_RUN[], DEVICE_CODE[]
+        if dry !== nothing || collected !== nothing
+            stages = recorded_stages(r)
+            # Stages that compute nothing are no launch there either.
+            if stores_nothing(stages, r.arrays)
+                foreach(((dest, _),) -> dest.undefined = nothing, stages)
+                collected === nothing || @lock DEVICE_CODE_LOCK push!(collected, nothing_stored(length(stages)))
+                return nothing
+            end
+            dry === nothing || return record_dry_list!(dry, stages)
+            return collect_list!(collected, stages)
+        end
         mode = list_mode()
         entry = @lock program.lock begin
             found = program.last
@@ -506,7 +534,7 @@ function make_entry(r::Recorder, world::UInt, @nospecialize(mode))
     LISTS_ONLY[] === nothing || return Entry(world, forgotten, mode, copy(r.kinds), r.ints[1:r.n], EntryLaunch[], false)
     launches, fallback = try
         stages = recorded_stages(r)
-        computes_nothing(NPUArray[dest for (dest, _) in stages], r.arrays) &&
+        stores_nothing(stages, r.arrays) &&
             return Entry(world, forgotten, mode, copy(r.kinds), r.ints[1:r.n], EntryLaunch[], false)
         scope_launches(stages)
     catch e
