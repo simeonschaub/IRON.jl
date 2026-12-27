@@ -184,10 +184,13 @@ end
 # uninitialized. Data buffers are host-only in bank 0, the default the Python
 # XRTTensor uses; the caller fills and syncs it. The mapping is wrapped as a
 # column-major array over the buffer, so it indexes like any Julia array. The
-# buffer object is owned by the NPUArray and freed with it by the GC.
+# buffer object is owned by the NPUArray and freed with it by the GC. An array
+# without elements has no buffer, as the driver makes none of no bytes; no
+# launch takes it (see `check_buffers`).
 function _npu_empty(::Type{T}, dims::Dims{N}) where {T, N}
     dev = _device!()
     nbytes = prod(dims) * sizeof(T)
+    nbytes == 0 && return NPUArray{T, N}(nothing, Array{T, N}(undef, dims))
     large = nbytes >= LARGE_PAGE ? large_buffer(dev, nbytes) : nothing
     bo, p = large === nothing ? (b = _bo_alloc(dev, nbytes, 0, false); (b, _bo_map(b))) : large
     data = unsafe_wrap(Array, Ptr{T}(p), dims; own = false)
@@ -819,12 +822,26 @@ function run!(s::Sequence, arrays::NPUArray...; sync::Bool = true, async::Bool =
     return run_sequence!(s, collect(Any, arrays), all_used, all_used; sync, async)
 end
 
+# Fail if one of the `arrays` of a launch has no buffer on the device (see
+# `_npu_empty`): the run would be started without it.
+function check_buffers(arrays)
+    for a in arrays
+        (a === nothing || a.bo !== nothing) && continue
+        error(
+            "IRON: a launch was given an array of size $(join(size(a), " x ")), which has no buffer on the device, \
+            as an array without elements has none; it was not run"
+        )
+    end
+    return nothing
+end
+
 # Submit a run of `c` on `arrays`, which writes and reads those that `writes` and
 # `reads` say (see `submit_run!`), and without `async` wait for it.
 function launch_design!(
         c::CompiledProgram, arrays::Vector{Any}, writes::AbstractVector{Bool}, reads::AbstractVector{Bool};
         sync::Bool = false, async::Bool = true, reason::AbstractString = LAUNCH_FAILED,
     )
+    check_buffers(arrays)
     flush!()
     prepare() = (kernel = _kernel!(c); (kernel, _instr_bo!(c, kernel)))
     start((kernel, instr), bos) = (start_run(kernel, instr, length(c.insts), bos), Any[kernel, instr])
@@ -847,6 +864,7 @@ function run_sequence!(
         s::Sequence, arrays::AbstractVector, writes::AbstractVector{Bool}, reads::AbstractVector{Bool};
         sync::Bool = false, async::Bool = true, reason::AbstractString = LAUNCH_FAILED,
     )
+    check_buffers(arrays)
     flush!()
     function prepare()
         kernel = _kernel!(s.design)

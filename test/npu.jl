@@ -1915,25 +1915,29 @@ if npu_present()
             W0, x0 = BFloat16.(rand(rng, -1:1, 64, 64)), BFloat16.(rand(rng, -3:3, 64, 16))
             # The list of a fused function does not keep the arrays of a call
             # alive, also not the result that it made.
-            function called()
-                W, x = NPUArray(W0), NPUArray(x0)
-                y = quiet(() -> dense(W, x))
-                @test Array(y) == want(W0, x0)
-                return WeakRef(W), WeakRef(x), WeakRef(y)
+            # The call is in a function of its own, with variables of its
+            # own, so that nothing here holds the arrays but what IRON keeps.
+            @noinline function called()
+                local W, x = NPUArray(W0), NPUArray(x0)
+                local y = quiet(() -> dense(W, x))
+                return Array(y) == want(W0, x0), (WeakRef(W), WeakRef(x), WeakRef(y))
             end
-            refs = called()
+            right, refs = called()
+            @test right
             IRON.synchronize()
             foreach(_ -> GC.gc(), 1:3)
-            @test all(ref -> ref.value === nothing, refs)
+            @test map(ref -> ref.value === nothing, refs) == (true, true, true)
             # The launches of the list are still those of the next call.
             before = IRON.run_counts().designs
             @test Array(quiet(() -> dense(NPUArray(W0), NPUArray(x0)))) == want(W0, x0)
             @test IRON.run_counts().designs == before
 
             # A run that fails leaves what it was to store without defined
-            # contents: here it reads an array that was never written.
+            # contents: here it reads an array that is marked as one that a
+            # failed launch was to store into.
             W, y = NPUArray(W0), NPUArray(x0)
-            never = NPUArray{BFloat16}(undef, 64, 16)
+            never = NPUArray(x0)
+            never.undefined = IRON.LAUNCH_FAILED
             @test_throws "no defined contents" quiet(() -> dense!(y, W, never))
             @test_throws "did not complete" Array(y)
             quiet(() -> dense!(y, W, NPUArray(x0)))
