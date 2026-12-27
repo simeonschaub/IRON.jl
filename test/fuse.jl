@@ -363,8 +363,6 @@ end
     W, x, b = host(BFloat16, 512, 128), host(BFloat16, 128, N), host(BFloat16, 512)
     dense = layer(host(BFloat16, 512, N), W, x, biased(b))
     @test calls([dense]) == [[(IRON.fused_bands_parts!, (64, 16, 64, 0, 64), (4, 8))]]
-    # Its launch is none that a shared design refuses.
-    @test !only(IRON.launches_of([dense])).fallback
     # A result of one column is computed on the cores of four, and takes no
     # more transfers than one of four columns.
     function parts(stage, sizes...)
@@ -925,7 +923,7 @@ end
         plain, _, none = IRON.fuse(Broadcast.instantiate(lazy(identity, IRON.MatMul(left, right))))
         return launches([IRON.Statement(plain, host(Int32, M, 1), IRON.MatMul(left, right), none)])
     end
-    @test only(tall(2^20)).tiles !== nothing
+    @test length(tall(2^20)) == 1
     @test_throws "a matrix of `Int32` can have at most 1048576 rows, got 1048577; multiply in several parts" tall(2^20 + 1)
     # A small product is in tiles of more rows on fewer columns of the array,
     # which have fewer transfers to start.

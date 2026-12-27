@@ -1268,7 +1268,7 @@ if npu_present()
                 fill!(o, -1)
                 IRON.reset_run_counts!()
                 design = quiet(() -> IRON.SharedDesign(() -> (hidden!(); out!())))
-                @test design.tiles !== nothing && IRON.run_counts().runs == 0 && all(==(-1), Array(o))
+                @test IRON.run_counts().runs == 0 && all(==(-1), Array(o))
                 # In the scope both run on the design, although their launches
                 # outside of it were made before: the same values, no other design.
                 @test quiet(() -> IRON.shared(run!, design; strict = true)) == separate
@@ -1600,7 +1600,6 @@ if npu_present()
                 x = rand(rng, Int8(-9):Int8(9), sizes[1], N)
                 results = [NPUArray{Int8}(undef, n, N) for n in sizes[2:4]]
                 quiet(() -> three_layers!(results..., map(NPUArray, weights)..., NPUArray(x)))
-                @test all(l -> l.tiles !== nothing, Iterators.flatten(values(IRON.SCHEDULES)))
                 for (W, result, shift) in zip(weights, results, (7, 5, 7))
                     x = shift_round_saturate.(Int8, Int32.(W) * Int32.(x), shift)
                     @test Array(result) == x
@@ -1622,7 +1621,6 @@ if npu_present()
                 end
                 @test Array(y) == sums
                 @test Array(z) == shift_round_saturate.(Int8, max.(sums .+ c, Int32(0)), 7)
-                @test all(l -> l.tiles !== nothing, Iterators.flatten(values(IRON.SCHEDULES)))
                 @test all(key -> key[end - 2] == (whole ? 4 : 1), keys(IRON.TILE_DESIGNS))
                 IRON.empty_plans!()
             end
@@ -1671,7 +1669,6 @@ if npu_present()
                 end
                 @test Array(y) == sums
                 @test Array(z) == shift_round_saturate.(Int8, max.(sums .+ c, Int32(0)), 7)
-                @test all(l -> l.tiles !== nothing, Iterators.flatten(values(IRON.SCHEDULES)))
                 IRON.empty_plans!()
             end
             # Weights in low precision, a tile of which is decoded for the columns
@@ -1727,7 +1724,6 @@ if npu_present()
                 end
                 @test Array(y) == sums
                 @test Array(z) == shift_round_saturate.(Int8, max.(sums .+ c, Int32(0)), 7)
-                @test all(l -> l.tiles !== nothing, Iterators.flatten(values(IRON.SCHEDULES)))
                 IRON.empty_plans!()
             end
             # The same in the forms that `@fuse` picks itself, with the weights
@@ -1757,7 +1753,7 @@ if npu_present()
                     @test Array(y) == sums .+ t
                     @test Array(z) == shift_round_saturate.(Int8, sums .* s, 6)
                 end
-                @test all(l -> l.tiles !== nothing && l.tiles.floats == [1], Iterators.flatten(values(IRON.SCHEDULES)))
+                @test all(l -> l.tiles.floats == [1], Iterators.flatten(values(IRON.SCHEDULES)))
                 @test length(IRON.TILE_DESIGNS) == 2
                 IRON.empty_plans!()
             end
@@ -1907,6 +1903,52 @@ if npu_present()
             quiet(() -> a * b)
             counts = IRON.run_counts()
             @test counts.runs == 2 && counts.switches == 0 && counts.designs >= 1 && counts.seconds > 0
+            IRON.empty_plans!()
+        end
+
+        @testset "what the review of the removal of the queue found" begin
+            dense(W, x) = @fuse BFloat16.(relu.(W * x))
+            dense!(y, W, x) = @fuse y .= BFloat16.(relu.(W * x))
+            # Sums of 64 products of at most 3 in size are whole numbers below
+            # 256, which `BFloat16` holds.
+            want(W, x) = BFloat16.(max.(exact(W) * exact(x), 0))
+            W0, x0 = BFloat16.(rand(rng, -1:1, 64, 64)), BFloat16.(rand(rng, -3:3, 64, 16))
+            # The list of a fused function does not keep the arrays of a call
+            # alive, also not the result that it made.
+            function called()
+                W, x = NPUArray(W0), NPUArray(x0)
+                y = quiet(() -> dense(W, x))
+                @test Array(y) == want(W0, x0)
+                return WeakRef(W), WeakRef(x), WeakRef(y)
+            end
+            refs = called()
+            IRON.synchronize()
+            foreach(_ -> GC.gc(), 1:3)
+            @test all(ref -> ref.value === nothing, refs)
+            # The launches of the list are still those of the next call.
+            before = IRON.run_counts().designs
+            @test Array(quiet(() -> dense(NPUArray(W0), NPUArray(x0)))) == want(W0, x0)
+            @test IRON.run_counts().designs == before
+
+            # A run that fails leaves what it was to store without defined
+            # contents: here it reads an array that was never written.
+            W, y = NPUArray(W0), NPUArray(x0)
+            never = NPUArray{BFloat16}(undef, 64, 16)
+            @test_throws "no defined contents" quiet(() -> dense!(y, W, never))
+            @test_throws "did not complete" Array(y)
+            quiet(() -> dense!(y, W, NPUArray(x0)))
+            @test Array(y) == want(W0, x0)
+
+            # Stages that store into arrays without elements are no launch,
+            # and their results are arrays without elements, as Julia's.
+            runs = IRON.run_counts().runs
+            for (M, K, N) in ((64, 64, 0), (0, 64, 16))
+                A, B = NPUArray(ints(M, K)), NPUArray(ints(K, N))
+                @test size(Array(quiet(() -> dense(A, B)))) == (M, N)
+                @test size(Array(quiet(() -> A * B))) == (M, N)
+            end
+            @test IRON.run_counts().runs == runs
+            @test_throws "an array of size 64 x 0 has no elements" quiet(() -> dense(NPUArray(ints(64, 0)), NPUArray(ints(0, 16))))
             IRON.empty_plans!()
         end
     end

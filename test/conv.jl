@@ -330,6 +330,13 @@ end
     finally
         empty!(IRON.SCHEDULES)
     end
+    # A convolution whose image, result and weights do not fit a core is an
+    # error with the bytes of each.
+    let x = host_array(BFloat16, 18, 9, 8, 2), w = host_array(BFloat16, 7, 7, 8, 4), y = host_array(BFloat16, 12, 3, 4, 2)
+        @test_throws "an image of 18 x 9 x 8 (2592 bytes), its result (288 bytes of `BFloat16`) and the weights as a core reads them (12544 bytes) do not fit the 65536 bytes of a core" IRON.launches_of(
+            statements_of(() -> @fuse y .= BFloat16.(conv(x, w)))
+        )
+    end
     # What still does not fit is an error that says what to do under `@fuse`.
     message = sprint(showerror, IRON.ProgramOverflow("main_core_0_2", 1856))
     @test occursin("1856 bytes larger than the program memory", message)

@@ -1528,6 +1528,131 @@ end
     @test_throws r"the fused function `pass_keyword_branch` cannot be compiled" pass_code((ls, x) -> pass_keyword_branch(ls, x; flag = true), (d1, d2), x)
 end
 
+# What the review of the removal of the queue found.
+struct PassUntyped
+    W
+    b
+end
+(l::PassUntyped)(x) = BFloat16.(pass_relu0.(l.W * x .+ l.b))
+@fuse pass_untyped_chain(ls, x) = foldl((x, l) -> l(x), ls; init = x)
+@fuse pass_dict(d) = d[:W] * BFloat16.(pass_relu0.(d[:W] * d[:x]))
+@fuse pass_vector_of_any(v) = v[1] * BFloat16.(v[1] * v[2])
+@fuse pass_dict_broadcast(d) = BFloat16.(d[:x] .* 2.0f0)
+@fuse pass_map_vector(Ws, x) = map(W -> BFloat16.(W * x), Ws)
+@fuse pass_three_factors(W, x) = W * W * x
+@fuse pass_two_products(W, x) = W * BFloat16.(W * x)
+@fuse pass_prints(W, x) = (IRON.@device_code_npu io = devnull pass_called!(x, W, x); BFloat16.(W * x))
+@fuse pass_designs(W, x) = IRON.SharedDesign(() -> pass_called!(x, W, x))
+@fuse pass_enters(design, W, x) = IRON.shared(() -> BFloat16.(W * x), design)
+@fuse pass_product(W, x) = BFloat16.(pass_relu0.(W * x))
+@fuse pass_product!(y, W, x) = (y .= BFloat16.(pass_relu0.(W * x)); y)
+@fuse pass_two_stores!(y, z, W, x) = (y .= BFloat16.(W * x); z .= BFloat16.(W * y); z)
+@fuse pass_adds!(y, a, b) = (y .= BFloat16.(a .+ b); y)
+@fuse pass_adds_many!(y, a, bs) = (y .= BFloat16.(foldl((s, b) -> s .+ b, bs; init = a)); y)
+
+# The arrays of the NPU in the expression `x` of a stage, by identity.
+pass_arrays_of(x) = pass_arrays!(Set{UInt}(), x, 0)
+function pass_arrays!(found::Set{UInt}, @nospecialize(x), depth::Int)
+    x isa NPUArray && return push!(found, objectid(x))
+    (depth > 8 || x isa Union{Number, Function, Type, Symbol, AbstractString, Array}) && return found
+    for i in 1:nfields(x)
+        isdefined(x, i) && pass_arrays!(found, getfield(x, i), depth + 1)
+    end
+    return found
+end
+
+@testset "what the review of the removal of the queue found" begin
+    W, x = pass_array(BFloat16, 64, 64), pass_array(BFloat16, 64, 16)
+    message(f) =
+    try
+        f()
+        "no error"
+    catch e
+        sprint(showerror, e)
+    end
+
+    # Values without types hide the stages from the pass. The function then
+    # runs as it is written, and its first product or broadcast is an error
+    # that names the function and the place, never a launch of its own.
+    unseen = r"`pass_\w+`, a function under `@fuse`, computes on the NPU at .*fuse_pass.jl:\d+ in code whose stages the pass did not see"
+    for call in (
+            () -> pass_dict(Dict{Symbol, Any}(:W => W, :x => x)), () -> pass_vector_of_any(Any[W, x]),
+            () -> pass_dict_broadcast(Dict{Symbol, Any}(:x => x)),
+        )
+        (_, lists) = pass_lists(() -> @test occursin(unseen, message(call)))
+        @test isempty(lists)
+    end
+    @test occursin("and not a `Dict` or a `Vector` of `Any`", message(() -> pass_vector_of_any(Any[W, x])))
+    # Layers with fields without types, in a tuple: the message has a line.
+    untyped = message(() -> pass_code(pass_untyped_chain, (PassUntyped(W, x), PassUntyped(W, x)), x))
+    @test occursin("which do not give the method", untyped) && occursin(r"fuse_pass.jl:\d+", untyped)
+    @test !occursin("an unknown line", untyped)
+    # `map` over a `Vector` is a loop.
+    @test_throws "is in a loop" pass_code(pass_map_vector, [W, W], x)
+    # A product of three factors says how to write it.
+    @test_throws r"the product at .*fuse_pass.jl:\d+ has three factors or more.*Write `A \* BFloat16.\(B \* C\)`" pass_code(pass_three_factors, W, x)
+    @test length(only(last(pass_lists(() -> pass_two_products(W, x))))) == 2
+
+    # Printing launches, and making or entering a shared design, are for the
+    # code around a fused function: an error with the line, and the pass does
+    # not go into the code that plans.
+    design = (out = pass_array(BFloat16, 64, 16); IRON.SharedDesign(() -> pass_called!(out, W, x); compiling = nothing))
+    for call in (() -> pass_code(pass_prints, W, x), () -> pass_code(pass_designs, W, x), () -> pass_code(pass_enters, design, W, x))
+        seconds = @elapsed @test_throws r"the code at .*fuse_pass.jl:\d+ prints the launches of an expression \(`@device_code_npu`\), or makes or enters a shared design" call()
+        @test seconds < 300
+    end
+
+    # Stages that store into arrays without elements are no launch, as Julia
+    # computes nothing for them, and their results can be read.
+    empty(M, K, N) = (pass_array(BFloat16, M, N), pass_array(BFloat16, M, K), pass_array(BFloat16, K, N))
+    for (M, K, N) in ((64, 64, 0), (0, 64, 16), (0, 0, 0))
+        y, A, B = empty(M, K, N)
+        y.undefined = "new"
+        @test pass_product!(y, A, B) === y && y.undefined === nothing
+        out = pass_array(Float32, M, N)
+        @test mul!(out, A, B) === out
+    end
+    y = pass_array(BFloat16, 64, 0)
+    @test pass_adds!(y, pass_array(BFloat16, 64, 0), pass_array(BFloat16, 64, 0)) === y
+    # An array without elements among stages that store elements is an
+    # error: Julia's zeros for a product without columns to multiply are
+    # nothing that a core computes.
+    y, A, B = empty(64, 0, 16)
+    @test_throws r"an array of size 64 x 0 has no elements, in stages that store into arrays which have elements.*fuse_pass.jl:\d+"s pass_product!(y, A, B)
+    @test_throws "an array of size 64 x 0 has no elements" mul!(pass_array(Float32, 64, 16), A, B)
+    @test_throws "an array of size 0 x 64 has no elements" pass_two_stores!(pass_array(BFloat16, 64, 16), pass_array(BFloat16, 0, 16), pass_array(BFloat16, 0, 64), x)
+
+    # A stage with more arrays than a launch takes says to write two statements.
+    @test_throws r"a stage computes with 18 arrays, its result included, and a launch takes 15: write the expression as two statements.*fuse_pass.jl:\d+"s pass_adds_many!(
+        pass_array(BFloat16, 64, 16), x, ntuple(_ -> pass_array(BFloat16, 64, 16), 16),
+    )
+
+    # `empty_plans!` empties the lists of launches of the fused functions.
+    pass_lists(() -> pass_product(W, x))
+    program = pass_code(pass_product, W, x).program
+    @test !isempty(program.entries) && program.last !== nothing
+    IRON.empty_plans!()
+    @test isempty(program.entries) && program.last === nothing
+
+    # Fused functions on several tasks: each call has the list of its own
+    # stages, with its own arrays.
+    tasks, calls = 4, 25
+    inputs = [[pass_array(BFloat16, 64, 16) for _ in 1:calls] for _ in 1:tasks]
+    (results, lists) = pass_lists() do
+        map(fetch, [Threads.@spawn([pass_two_products(W, a) for a in inputs[t]]) for t in 1:tasks])
+    end
+    @test length(lists) == tasks * calls && all(list -> length(list) == 2, lists)
+    # The second stage of a list stores the result of its call, and computes
+    # with what the first stored of the input of that call.
+    of_result = IdDict(last(list)[1] => list for list in lists)
+    @test length(of_result) == tasks * calls
+    @test all(
+        haskey(of_result, results[t][c]) && pass_arrays_of(of_result[results[t][c]][1][2]) == Set([objectid(W), objectid(inputs[t][c])])
+            for t in 1:tasks, c in 1:calls
+    )
+    IRON.empty_plans!()
+end
+
 # Folds over tuples (see `src/fuse/folds.jl`).
 @fuse pass_fold(ls, x) = foldl((h, l) -> l(h), ls; init = x)
 @fuse pass_fold_first(xs) = foldl((h, l) -> l(h), xs)
@@ -1624,7 +1749,6 @@ end
 @fuse pass_shared_plain!(y, x) = (y .= BFloat16.(pass_relu0.(x)); y)
 
 @testset "shared designs of fused functions" begin
-    switches(f) = f()
     N = 16
     x, W = pass_array(BFloat16, 64, N), pass_array(BFloat16, 64, 64)
     ls = (PassDense(W, pass_relu0), PassDense(pass_array(BFloat16, 64, 64), identity), PassDense(W, pass_relu0))
@@ -1638,7 +1762,7 @@ end
     # what the stages were to store cannot be read until it is over.
     compiled = IRON.COMPILED_FUSED[]
     hs[1].undefined = "not stored yet"
-    design = switches() do
+    design = let
         IRON.SharedDesign(; compiling = nothing) do
             @test IRON.dry_run() && IRON.SHARED[] === nothing
             @test net!() === hs[3]
@@ -1651,11 +1775,11 @@ end
     @test IRON.COMPILED_FUSED[] > compiled && !IRON.dry_run()
     @test hs[1].undefined == "not stored yet" && hs[2].undefined === nothing && hs[3].undefined === nothing
     hs[1].undefined = nothing
-    @test design.tiles !== nothing && !isempty(kernel_ids(design))
+    @test !isempty(kernel_ids(design))
     @test occursin("tile kernels", sprint(show, design))
     # A stage without a product is not computed in the dry run either, and
     # the design has nothing of it; a dry run of such stages only is an error.
-    switches() do
+    let
         same = IRON.SharedDesign(; compiling = nothing) do
             net!()
             pass_shared_plain!(z, x)
@@ -1672,7 +1796,7 @@ end
 
     # An error in the dry run leaves the arrays as they were.
     y.undefined = "before"
-    switches() do
+    let
         @test_throws "stop" IRON.SharedDesign(; compiling = nothing) do
             pass_shared_tanh!(y, W, x)
             error("stop")
@@ -1686,7 +1810,7 @@ end
     # cannot be read.
     go = Channel{Nothing}(1)
     late = Ref{Task}()
-    tasked = switches() do
+    tasked = let
         IRON.SharedDesign(; compiling = nothing) do
             wait(Threads.@spawn net!())
             late[] = Threads.@spawn (take!(go); pass_shared_tanh!(y, W, x))
@@ -1703,7 +1827,7 @@ end
     # not fit has the tiles made smaller first, and is that error at last.
     builds = Ref(0)
     fails(err) = _ -> (builds[] += 1; throw(err))
-    switches() do
+    let
         @test_throws r"the code of the tile kernels `.*` does not fit the program memory of a core" IRON.SharedDesign(
             net!; compiling = fails(IRON.ProgramOverflow("core_0_2", 100)),
         )
@@ -1722,7 +1846,7 @@ end
     # not take is an error that says why and names the line, before anything
     # is compiled: one whose kernels the dry run did not record, and one
     # with a stage that is no product.
-    switches() do
+    let
         IRON.shared(design; strict = true) do
             @test_throws r"with `strict`, a fused function does not run on the shared design: the dry run recorded no launch whose tile kernels compute its stages.*fuse_pass.jl:\d+"s pass_shared_tanh!(y, W, x)
             @test occursin("did not complete", something(y.undefined, ""))
@@ -1730,5 +1854,22 @@ end
         end
     end
     y.undefined = z.undefined = nothing
+
+    # Without `strict`, what the kernels of the design do not compute is
+    # planned as outside of `IRON.shared`, on a design of its own, and its
+    # launch says so, which `IRON.run_counts` counts.
+    function planned(f)
+        collected = Any[]
+        Base.ScopedValues.with(f, IRON.DEVICE_CODE => collected)
+        statements = IRON.Statement[s for run in collected if run isa Vector{IRON.Statement} for s in run]
+        foreach(s -> s.dest.undefined = nothing, statements)
+        return IRON.launches_of(statements)
+    end
+    IRON.shared(design) do
+        @test !IRON.SHARED_STRICT[]
+        @test all(launch -> !launch.fallback, planned(net!))
+        @test only(planned(() -> pass_shared_tanh!(y, W, x))).fallback
+    end
+    @test !only(planned(() -> pass_shared_tanh!(y, W, x))).fallback
     IRON.empty_plans!()
 end

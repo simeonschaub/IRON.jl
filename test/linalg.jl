@@ -1131,7 +1131,6 @@ end
             @test launch_ranges(resized()) == [1:1, 2:2]
             @test launch_ranges(whole(g)) == [1:2]
             @test launch_ranges(whole(reshape(g, 64, 256))) == [1:2]
-            @test all(launch -> launch.tiles !== nothing, last(IRON.schedule(whole(reshape(g, 64, 256)))))
         end
     finally
         empty!(IRON.SCHEDULES)
@@ -1227,16 +1226,51 @@ end
     @test occursin("math.rsqrt", mlir) && !occursin("math.sqrt", mlir) && !occursin("arith.divf", mlir)
 
     # A column of more than 64 rows is normalized in a tile of up to 128, whose
-    # code loops over the vectors of the column.
-    for (M, N) in [(128, 64), (100, 16), (128, 1000)]
+    # code loops over the vectors of the column: the kernels of its launch.
+    function normalized(M, N, T)
         a, b = host_array(BFloat16, M, 128), host_array(BFloat16, 128, N)
-        f, product, args = fuse(Broadcast.instantiate(Broadcast.broadcasted(BFloat16, layernorm(MatMul(a, b)))))
+        lazy = layernorm(MatMul(a, b))
+        f, product, args = fuse(T === Float32 ? lazy.broadcast : Broadcast.instantiate(Broadcast.broadcasted(T, lazy)))
+        launch = only(IRON.launches_of([Statement(f, host_array(T, M, N), product, collect(Any, args))]))
+        return [stage.kernel.f for stage in launch.tiles.stages]
     end
-    a, b = host_array(BFloat16, 128, 128), host_array(BFloat16, 128, 64)
-    f, product, args = fuse(Broadcast.instantiate(Broadcast.broadcasted(BFloat16, layernorm(MatMul(a, b)))))
-    # 129 rows are more than a tile has.
-    a, b = host_array(BFloat16, 144, 128), host_array(BFloat16, 128, 64)
-    f, product, args = fuse(Broadcast.instantiate(Broadcast.broadcasted(BFloat16, layernorm(MatMul(a, b)))))
+    for (M, N) in [(128, 64), (100, 16), (128, 1000)]
+        @test normalized(M, N, BFloat16) == [IRON.fused_columns_parts!]
+    end
+    # 129 rows are more than a tile has: the columns go through a pass of
+    # their own, whose result is of `Float32`, and storing it as `BFloat16`
+    # is an error that says so.
+    @test normalized(144, 64, Float32) == [IRON.fused_bands_parts!, IRON.fused_column_pass!]
+    @test_throws "whole columns of 144 rows, more than a tile of the product holds (128), and such a result is stored as `Float32`, not as `BFloat16`" normalized(144, 64, BFloat16)
+end
+
+@testset "what tile kernels do not compute says why" begin
+    planned(f) = IRON.launches_of(statements_of(f))
+    kernels(f) = [stage.kernel.f for stage in only(planned(f)).tiles.stages]
+    function soft(M, K, N, T)
+        W, h, p = host_array(BFloat16, M, K), host_array(BFloat16, K, N), host_array(T, M, N)
+        return () -> @fuse p .= NNlib.softmax(W * h; dims = 1)
+    end
+    function soft_sum(M, N)
+        W, h, U, x = host_array(BFloat16, M, 64), host_array(BFloat16, 64, N), host_array(BFloat16, M, 32), host_array(BFloat16, 32, N)
+        p = host_array(Float32, M, N)
+        return () -> @fuse p .= NNlib.softmax(W * h .+ U * x; dims = 1)
+    end
+    # Columns that the memory of a core has no room for.
+    @test kernels(soft(2048, 512, 64, Float32)) == [IRON.fused_bands_parts!, IRON.fused_column_pass!]
+    @test_throws r"does not compute this 4000 x 512 x 64 matrix product .* whole columns of 4000 rows, which a pass over the columns of the product computes, and a core has no room for them: a core of this tile design needs \d+ bytes of its 65536" planned(
+        soft(4000, 512, 64, Float32)
+    )
+    # A function of whole columns of more than 128 rows that is stored as `BFloat16`.
+    @test kernels(soft(128, 64, 8, BFloat16)) == [IRON.fused_columns!]
+    @test_throws "whole columns of 129 rows, more than a tile of the product holds (128), and such a result is stored as `Float32`, not as `BFloat16`: store it into an array of `Float32`" planned(
+        soft(129, 64, 8, BFloat16)
+    )
+    # A sum of products under a function of columns of more than 128 rows.
+    @test kernels(soft_sum(128, 8)) == [IRON.fused_sum_columns!]
+    @test_throws "sum of 2 matrix products of `BFloat16` and `BFloat16` with its function: the function of a sum of products is one of whole columns of 129 rows, and a tile holds at most 128" planned(
+        soft_sum(129, 8)
+    )
 end
 
 @testset "sums of products" begin
@@ -1288,10 +1322,16 @@ end
 
     # A design has 16 host buffers: more terms than that are an error for one
     # product, and several products are then several launches.
-    many = MatMul(unit, x)
-    for _ in 1:7
-        many = many + MatMul(host_array(BFloat16, d, d), host_array(BFloat16, d, N))
+    function summed(terms)
+        many = MatMul(unit, x)
+        for _ in 2:terms
+            many = many + MatMul(host_array(BFloat16, d, d), host_array(BFloat16, d, N))
+        end
+        fused, product, arguments = fuse(Broadcast.instantiate(Broadcast.broadcasted(BFloat16, many)))
+        return IRON.launches_of([Statement(fused, host_array(BFloat16, d, N), product, collect(Any, arguments))])
     end
+    @test [stage.kernel.f for stage in only(summed(7)).tiles.stages] == [IRON.fused_sum_columns!]
+    @test_throws "sum of 8 matrix products of `BFloat16` and `BFloat16` with its function: a launch takes at most 15 arrays" summed(8)
     # Each of these sums brings two arrays, and a launch has the buffers for
     # six of them: the seventh starts another launch, which reads what the
     # first stored.
