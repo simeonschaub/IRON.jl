@@ -27,7 +27,7 @@ if get(ENV, "IRON_TEST_EXAMPLES", "1") != "0"
         matmul = example_output("matmul.jl")
         # A line for every element type of the scalar kernel, and a design for
         # every case of the vector kernel.
-        @test all(T -> occursin(Regex("^  $T +(arith|\"func)", "m"), matmul), ("Int16", "Int32", "Float16", "BFloat16", "Float32"))
+        @test all(T -> occursin(Regex("^  (Core\\.)?$T *(arith|\"func)", "m"), matmul), ("Int16", "Int32", "Float16", "BFloat16", "Float32"))
         @test count("aie.device", matmul) == 3 && occursin("vector.fma", matmul)
     end
 end
