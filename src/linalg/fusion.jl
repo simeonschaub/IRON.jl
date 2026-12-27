@@ -33,6 +33,8 @@ function shift_round_saturate(::Type{T}, x::Integer, shift::Integer) where {T <:
 end
 shift_round_saturate(::Type{T}, v::Vec{N, Int32}, shift::Integer) where {T <: Union{Int8, Int16}, N} =
     vsrs(Vec{N, T}, v, Int32(shift))
+shift_round_saturate(::Type{T}, v::Vec{N, Int16}, shift::Integer) where {T <: Union{Int8, Int16}, N} =
+    shift_round_saturate(T, Vec{N, Int32}(v), shift)
 
 """
     argument_eltype(T) -> Type

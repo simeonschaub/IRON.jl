@@ -42,6 +42,7 @@ NPUTile.eachtile
 NPUTile.PaddingMode
 NPUTile.extract
 NPUTile.insert
+NPUTile.muladd_rounded
 NPUTile.rsqrt
 ```
 

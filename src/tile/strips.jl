@@ -23,6 +23,11 @@ const BLOCK = 64
 `c += a * b`, or `c += transpose(a) * b` with `Val(true)`, for `a` and `b` of `Int8` and `c`
 of `Int32`, all in strips.
 
+    mac_strips!(c, a, b, Val(turned), Val(shift)) -> c
+
+The same for `c` of `Int8` or `Int16` that holds sums divided by `2^shift`, which are exact within
+a call and rounded and limited to the type of `c` at its end (see `nt.muladd_rounded`).
+
 The sums of four blocks are computed at once, as many as the vector unit has
 registers for: of two rows and two columns of blocks, whose products take two
 blocks of each factor, where one row or column of four would take five. So `c`
@@ -33,7 +38,8 @@ The loop along the columns of `a` is a step an iteration, 4 products in 4 cycles
 loads and stores the sums meanwhile, which a loop does not overlap with what is around it.
 """
 @inline mac_strips!(c::Tile, a::Tile, b::Tile) = mac_strips!(c, a, b, Val(false))
-@generated function mac_strips!(c::Tile{Int32, Tuple{M, N}}, a::Tile{Int8, Tuple{P, Q}}, b::Tile{Int8, Tuple{K, N}}, ::Val{Turned}) where {M, N, K, P, Q, Turned}
+@inline mac_strips!(c::Tile, a::Tile, b::Tile, turned::Val) = mac_strips!(c, a, b, turned, Val(nothing))
+@generated function mac_strips!(c::Tile{S, Tuple{M, N}}, a::Tile{Int8, Tuple{P, Q}}, b::Tile{Int8, Tuple{K, N}}, ::Val{Turned}, ::Val{Shift}) where {S, M, N, K, P, Q, Turned, Shift}
     (Turned ? (Q, P) : (P, Q)) == (M, K) || error("IRON: a product of $M x $N in strips has no factor of $P x $Q, and one of $K x $N")
     MB, NB, KB = M ÷ 8, N ÷ 8, K ÷ 8
     (iseven(MB) && (M, N, K) == 8 .* (MB, NB, KB)) ||
@@ -55,8 +61,10 @@ loads and stores the sums meanwhile, which a loop does not overlap with what is 
         factors(k) = Any[left(0, k); (right(g, k) for g in 0:(G - 1))...; (left(u, k) for u in 1:(U - 1))...]
         product(u, g, k) = :($(acc(u, g)) = vmatmul($(Symbol(:a_, u, :_, k)), $(Symbol(:b_, g, :_, k)), $(acc(u, g))))
         products(sum, steps) = Any[product(sum..., k) for k in steps]
-        load(sum) = :($(acc(sum...)) = vload(Mat{8, 8, Int32}, $(place(sum...))))
-        store(sum) = :(vstore!($(acc(sum...)), $(place(sum...))))
+        # Sums of fewer bits are widened and scaled up, and rounded again.
+        held(sum) = :(vload(Mat{8, 8, $S}, $(place(sum...))))
+        load(sum) = :($(acc(sum...)) = $(Shift === nothing ? held(sum) : :(vups(Mat{8, 8, Int32}, $(held(sum)), Val($Shift)))))
+        store(sum) = :(vstore!($(Shift === nothing ? acc(sum...) : :(vsrs(Mat{8, 8, $S}, $(acc(sum...)), $(Int32(Shift))))), $(place(sum...))))
         advance(n) = quote
             $((:($(row(u)) = stepped($(row(u)), $(along * n))) for u in 0:(U - 1))...)
             bs = stepped(bs, $(BLOCK * NB * n))
@@ -133,6 +141,42 @@ Make the first `n` rows of `x`, a matrix of `Int8`, zeros. It is an operation
 of its own because its code depends on how `x` is in memory.
 """
 @intrinsic clear_rows!(x::Tile{Int8}, n::Int)::Nothing
+
+"""
+    round_elements!(out, x, shift)
+
+`out .= shift_round_saturate.(Int8, x, shift)` for whole tiles, of whose elements `x` has as many as
+`out`, in vectors of 64. It is an operation of its own because it takes the elements in any order that
+is the same for both tiles, so that sums in strips become a result in strips.
+"""
+@intrinsic round_elements!(out::Tile{Int8}, x::Tile, shift::Int32)::Nothing
+const ROUNDED_LANES = 64
+
+const RoundedTile = Base.Broadcast.Broadcasted{TileStyle, <:Any, RoundTo{Int8}, <:Tuple{Tile{<:Union{Int16, Int32}}, Integer}}
+@inline function Base.copyto!(dest::Tile{Int8}, bc::RoundedTile)
+    x, shift = bc.args
+    (ndims(x) == 2 && size(x) == size(dest) && length(x) % ROUNDED_LANES == 0) || return copy_lanes!(dest, bc)
+    round_elements!(dest, x, Int32(shift))
+    return dest
+end
+
+@inline function round_lanes!(out::Tile{Int8, Tuple{M, N}}, x::Tile{T, Tuple{M, N}}, shift::Int32) where {T, M, N}
+    to, from = tile_view(Tile{Int8, Tuple{M * N}}, out, 0), tile_view(Tile{T, Tuple{M * N}}, x, 0)
+    for e in 1:ROUNDED_LANES:(M * N)
+        vstore!(vsrs(Mat{8, 8, Int8}, wide_sums(vload(Mat{8, 8, T}, from, e)), shift), to, e)
+    end
+    return nothing
+end
+@inline wide_sums(m::Mat{8, 8, Int32}) = m
+@inline wide_sums(m::Mat{8, 8, Int16}) = vups(Mat{8, 8, Int32}, m, Val(0))
+
+# The same from `x` in strips to `out` in columns.
+@inline function round_strips!(out::Tile{Int8, Tuple{M, N}}, x::Tile{T, Tuple{M, N}}, shift::Int32) where {T, M, N}
+    for j in 1:N, i in 1:16:M
+        vstore!(vsrs(Vec{16, Int8}, Vec{16, Int32}(strip_load(Vec{16, T}, x, i, j)), shift), out, i, j)
+    end
+    return nothing
+end
 
 # The lanes of the vectors of zeros that `clear_rows!` stores: those of 256 bits
 # of `Int8`, which start at any multiple of as many elements.

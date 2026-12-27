@@ -151,6 +151,16 @@ module TileKernels
         return acc .+ nt.extract(acc, (1, 1), (tm, tn))
     end
 
+    function int8_rounded!(y, W, x, n::Int, ::Type{S}, how, shift) where {S}
+        w, xs = nt.load(W, (nt.bid(2), 1), (32, 64)), nt.load(x, (1, nt.bid(1)), (64, 16))
+        c = zeros(S, 32, 16)
+        how === :bias && (c = c .+ S(9))
+        how === :indexed && (w[3, 3] = Int8(1))
+        c = nt.muladd_rounded(w, xs, c; shift = how === :computed ? n : shift)
+        nt.store(y, (nt.bid(2), nt.bid(1)), S === Int16 ? shift_round_saturate.(Int8, c, 4) : c)
+        return nothing
+    end
+
     # A function to `Int8` of the sums of a product.
     function int8_transposed!(y, Wt, x, how, tiles)
         tm, tn, K = tiles
@@ -1333,6 +1343,22 @@ end
             @test design.streams.strips == strips && isempty(only(design.plans).work) == (how !== :indexed)
         end
         @test_throws "a multiple of 16" turned(:adjoint, (24, 16, 64))
+        # Sums that every product rounds are in strips, with what is rounded to `Int8` at the end.
+        rounded(S, how = :plain; shift = 5) = IRON.kernels_design(
+            [IRON.tile_kernel(TileKernels.int8_rounded!, Tuple{I8, I8, I8, Int, Type{S}, typeof(nt.Constant(how)), typeof(nt.Constant(shift))})]
+        )
+        for S in (Int8, Int16), how in (:plain, :bias)
+            design = rounded(S, how)
+            @test design.streams.strips == ((64, 16), (32, 64), (32, 16)) && isempty(only(design.plans).work)
+        end
+        @test_throws "Exact sums, of `Int32`, take `muladd(a, b, c)`" rounded(Int32)
+        @test_throws "sums of `Int8` or `Int16`" rounded(Float32)
+        @test_throws "is not a constant, but it is part of the code of a core: write a number" rounded(Int8, :computed)
+        @test_throws "is 24: it is an integer from 0 to 23" rounded(Int8; shift = 24)
+        @test_throws "is 16: it is an integer from 0 to 15" rounded(Int16; shift = 16)
+        @test_throws "is -1: it is an integer" rounded(Int8; shift = -1)
+        @test_throws "is 2.0: it is an integer" rounded(Int8; shift = 2.0)
+        @test_throws "with its tiles in strips of 8 rows only" rounded(Int8, :indexed)
         # The words of an object in columns, and where they are in strips.
         for (rows, columns) in ((64, 16), (112, 64), (8, 8), (128, 64))
             n = rows * columns ÷ 4

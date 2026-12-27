@@ -149,6 +149,31 @@ function product_transposed!(y, Wt, x, parts::Int, groups::Int, tiles, indexed)
     return nothing
 end
 
+# A product with a bias whose sums are of `S`, rounded in every step or exact, and results of `Int8`.
+function product_rounded!(y, W, x, b, parts::Int, tiles, ::Type{S}, turned) where {S}
+    tm, tn, Kp, shift, last = tiles
+    j, i = nt.bid(1), nt.bid(2)
+    bias = nt.load(b, (i,), (tm,))
+    c = zeros(S, tm, tn) .+ (S === Int32 ? bias : shift_round_saturate.(S, bias, shift))
+    for p in 1:parts
+        w = turned ? nt.load(W, (p, i), (Kp, tm))' : nt.load(W, (i, p), (tm, Kp))
+        xs = nt.load(x, (p, j), (Kp, tn))
+        c = S === Int32 ? muladd(w, xs, c) : nt.muladd_rounded(w, xs, c; shift)
+    end
+    nt.store(y, (i, j), S === Int8 ? c : shift_round_saturate.(Int8, c, last))
+    return nothing
+end
+
+# What `product_rounded!` computes, with the rounding of the host.
+function rounded_product(W, x, b, (Kp, shift, last), ::Type{S}) where {S}
+    c = shift_round_saturate.(S, repeat(b, 1, size(x, 2)), S === Int32 ? 0 : shift)
+    for k in Iterators.partition(axes(x, 1), Kp)
+        sums = Int64.(W[:, k]) * Int64.(x[k, :])
+        c = S === Int32 ? Int32.(c .+ sums) : shift_round_saturate.(S, (Int64.(c) .<< shift) .+ sums, shift)
+    end
+    return S === Int8 ? c : shift_round_saturate.(Int8, c, last)
+end
+
 # Products of parts of tiles that start after their first element: the second part of the weights
 # with both parts of `x`, one after the other, added to the second part of the sums. With `turned`
 # the weights are those of `W'`.
@@ -1581,6 +1606,39 @@ if npu_present()
             end
             IRON.empty_plans!()
         end
+
+        @testset "products with rounded sums" begin
+            rng = Xoshiro(1)
+            # Data that saturate at both ends, and sums of which many are halves once they are divided by 8.
+            full = (rand(rng, Int8, 128, 192), rand(rng, Int8, 192, 256))
+            halves = (rand(rng, Int8(-3):Int8(3), 128, 192) .* Int8(4), rand(rng, Int8(-3):Int8(3), 192, 256))
+            cases = [
+                (full, (32, 64, 64, 14, 0), Int8), (full, (32, 64, 64, 0, 0), Int8), (full, (32, 64, 64, 23, 0), Int8),
+                (halves, (32, 64, 64, 3, 0), Int8), (halves, (64, 32, 96, 3, 0), Int8),
+                (full, (32, 64, 64, 10, 4), Int16), (full, (32, 64, 64, 0, 9), Int16), (full, (32, 64, 64, 15, 0), Int16),
+                (halves, (32, 64, 64, 2, 1), Int16), (full, (32, 64, 64, 0, 14), Int32),
+            ]
+            for ((W, columns), (tm, tn, Kp, shift, last), S) in cases, turned in (false, true)
+                x = columns[:, 1:(4 * tn)]
+                b = rand(rng, Int32(-100):Int32(100), 128) .<< (S === Int32 ? 14 : shift)
+                y = NPUArray(zeros(Int8, 128, 4 * tn))
+                w = NPUArray(turned ? permutedims(W) : W)
+                @npu grid = (4, 128 ÷ tm) product_rounded!(y, w, NPUArray(x), NPUArray(b), 192 ÷ Kp, nt.Constant((tm, tn, Kp, shift, last)), S, nt.Constant(turned))
+                want = rounded_product(W, x, b, (Kp, shift, last), S)
+                @test Array(y) == want
+                # Limited to `Int8` or, before the last step, to `Int16`.
+                shift == 0 && S !== Int32 && @test extrema(want) == (S === Int8 ? (-128, 127) : (-64, 64))
+            end
+            # A tile of more columns than a DMA of a core puts back from strips: the core rounds it into columns.
+            W, x, b = rand(rng, Int8, 32, 64), rand(rng, Int8, 64, 1056), zeros(Int32, 32)
+            for S in (Int16, Int32)
+                shift, last = S === Int16 ? (9, 4) : (0, 13)
+                y = NPUArray(zeros(Int8, 32, 1056))
+                @npu grid = (4, 2) product_rounded!(y, NPUArray(W), NPUArray(x), NPUArray(b), 2, nt.Constant((16, 264, 32, shift, last)), S, nt.Constant(false))
+                @test Array(y) == rounded_product(W, x, b, (32, shift, last), S)
+            end
+        end
+
         @testset "stages on tile kernels" begin
             IRON.empty_plans!()
             noise(dims...) = BFloat16.(randn(rng, Float32, dims...) ./ 4)

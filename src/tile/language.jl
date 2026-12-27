@@ -789,6 +789,12 @@ struct ConvertTo{T} end
 @inline Base.Broadcast.broadcasted(::TileStyle, ::Type{T}, x) where {T} =
     Base.Broadcast.Broadcasted{TileStyle}(ConvertTo{T}(), (x,))
 
+# `shift_round_saturate.(T, x, shift)`, whose first argument is no operand.
+struct RoundTo{T} end
+@inline (::RoundTo{T})(x, shift) where {T} = shift_round_saturate(T, x, shift)
+@inline Base.Broadcast.broadcasted(::TileStyle, ::typeof(shift_round_saturate), ::Base.RefValue{Type{T}}, x, shift) where {T} =
+    Base.Broadcast.Broadcasted{TileStyle}(RoundTo{T}(), (x, shift))
+
 # convert(Tile{T}, tile) -> Tile
 #
 # The elements of `tile` converted to `T`, as `T.(tile)`: cuTile.jl's spelling.
@@ -914,6 +920,7 @@ function no_lanes_message(@nospecialize(F), lanes)
 end
 function_name(@nospecialize(F)) = Base.issingletontype(F) ? "`$(F.instance)`" : "a `$F`"
 function_name(::Type{ConvertTo{T}}) where {T} = "the conversion to `$T`"
+function_name(::Type{RoundTo{T}}) where {T} = "`shift_round_saturate` to `$T`"
 function_name(::Type{typeof(Base.literal_pow)}) = "`^` with a literal exponent"
 
 # The shape of a dimensionless or one-dimensional tile as a matrix.
@@ -988,7 +995,8 @@ end
 # under [`@fuse`](@ref). Without `dest`, the result is a new tile of the core's.
 # `dest` may be an argument of the expression that has its shape. `dest .= ...`
 # is discouraged in a kernel, as all that changes a tile in place is.
-@inline function Base.copyto!(dest::Tile{T}, bc::Base.Broadcast.Broadcasted{TileStyle}) where {T}
+@inline Base.copyto!(dest::Tile, bc::Base.Broadcast.Broadcasted{TileStyle}) = copy_lanes!(dest, bc)
+@inline function copy_lanes!(dest::Tile{T}, bc::Base.Broadcast.Broadcasted{TileStyle}) where {T}
     f = flat(bc)
     shape = broadcast_shape(f.args...)
     size(dest) == shape || throw(KernelError("a broadcast that gives a tile of $shape is stored in one of $(size(dest))"))

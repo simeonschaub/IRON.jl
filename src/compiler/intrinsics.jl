@@ -339,6 +339,21 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vsrs), 
     )
 end
 
+function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vups), ops)
+    from, shift = value_type(kc, ops[2]), typeof(ops[3]).parameters[1]
+    (T === Mat{8, 8, Int32} && from in (Mat{8, 8, Int8}, Mat{8, 8, Int16})) || error(
+        "IRON: `vups` does not compile from $(latest_string(from)) to $(latest_string(T)): it widens blocks of 8x8 of Int8 or Int16 to Int32"
+    )
+    return push_result!(
+        block,
+        create_op(
+            "aievec.ups", loc(kc.ctx);
+            operands = IR.Value[lookup!(kc, block, ops[2])], results = IR.Type[mlir_type(kc.ctx, T)],
+            attributes = [IR.NamedAttribute("shift", parse(IR.Attribute, "$shift : i8"; context = kc.ctx))],
+        ),
+    )
+end
+
 # A reduction of a vector's lanes to a scalar is a `vector.reduction`. The vector
 # unit's largest lane is the signed one, whatever the reduction says: of unsigned
 # lanes it is taken with their top bits flipped, which orders them as signed
@@ -684,13 +699,22 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vzip), 
 end
 
 function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vjoined), ops)
-    lanes(T) * sizeof(eltype(T)) == 64 || error("IRON: `vjoined` makes a vector of 64 bytes, not $(latest_string(T))")
+    bytes = lanes(T) * sizeof(eltype(T))
+    bytes in (16, 32, 64) || error("IRON: `vjoined` makes a vector of 16, 32 or 64 bytes, not $(latest_string(T))")
     operands = IR.Value[lookup!(kc, block, v) for v in ops[1:2]]
+    if bytes < 64
+        return emit_lanes!(kc, block, T, operands, 0:(lanes(T) - 1))
+    end
     return push_result!(block, create_op("aievec.concat", loc(kc.ctx); operands, results = IR.Type[mlir_type(kc.ctx, T)]))
 end
 
 function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vhalf), ops)
-    lanes(T) * sizeof(eltype(T)) == 32 || error("IRON: `vhalf` takes a vector of 64 bytes, whose half is not $(latest_string(T))")
+    bytes = lanes(T) * sizeof(eltype(T))
+    bytes in (8, 16, 32) || error("IRON: `vhalf` takes a vector of 16, 32 or 64 bytes, whose half is not $(latest_string(T))")
+    if bytes < 32
+        v, first = lookup!(kc, block, ops[1]), ops[2] === Val(1) ? 0 : lanes(T)
+        return emit_lanes!(kc, block, T, IR.Value[v, v], first:(first + lanes(T) - 1))
+    end
     return emit_half!(kc, block, T, lookup!(kc, block, ops[1]), ops[2] === Val(1) ? 0 : 1)
 end
 

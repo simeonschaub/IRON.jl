@@ -263,6 +263,74 @@ end
 mac_work(::Type{<:Tile{Int32, Tuple{M, N}}}, ::Type{<:Tile{Int8, Tuple{K, M}}}, ::Type{<:Tile{Int8}}, ::Val{TransposedTile}, ::Val{K}) where {M, N, K} =
     (Tile{Int8, Tuple{K * N}}, Tile{Int8, Tuple{K * M}})
 
+# What a product of `nt.muladd_rounded` is: its `shift`, and what the first factor is as for others.
+struct RoundedSums{Shift, Coded} end
+
+# The largest `shift` for sums of `T`: with it they are less than `2^30` once they are scaled
+# back up, which leaves as much of `Int32` for a product of up to 2^16 columns.
+most_shift(::Type{T}) where {T} = 31 - 8 * sizeof(T)
+
+const ROUNDED_PROBLEM = "`nt.muladd_rounded` adds a product of tiles of `Int8`, `M x K` and `K x N`, to an `M x N` tile of sums of \
+    `Int8` or `Int16`, with `M` a multiple of 16, and `K` and `N` multiples of 8. Exact sums, of `Int32`, take `muladd(a, b, c)`"
+
+"""
+    nt.muladd_rounded(a, b, c; shift) -> tile
+
+Sums that are kept in fewer bits: `c`, a tile of `Int8` or `Int16`, holds the sums divided by
+`2^shift`, and the result is `c` with the product `a * b` of tiles of `Int8` added. A call computes
+`c * 2^shift + a * b` exactly, in `Int32`, and then divides it by `2^shift`, rounds it to the nearest
+integer, halves upwards, and limits it to the type of `c`, as [`shift_round_saturate`](@ref) does.
+So the sums of a loop are rounded once in every step. The element type of `c` chooses the precision;
+`muladd` with a `c` of `Int32` is the exact sum.
+
+Tiles of such sums take less of the memory of a core, which has room for larger ones. With sums of
+`Int8`, `shift` is that of the result:
+
+    c = zeros(Int8, tm, tn)
+    for p in 1:parts
+        c = nt.muladd_rounded(nt.load(A, (i, p), (tm, tk)), nt.load(B, (p, j), (tk, tn)), c; shift = 7)
+    end
+    nt.store(C, (i, j), c)
+
+With sums of `Int16`, the shift of the result is split into one in the loop and one after it. Half
+of the 8 bits more are then for precision and half for range:
+
+    c = zeros(Int16, tm, tn)
+    for p in 1:parts
+        c = nt.muladd_rounded(nt.load(A, (i, p), (tm, tk)), nt.load(B, (p, j), (tk, tn)), c; shift = 3)
+    end
+    nt.store(C, (i, j), shift_round_saturate.(Int8, c, 4))
+
+!!! warning
+    Sums of `Int8` that leave the range of the result on the way and come back are wrong altogether:
+    where they went to 2 or 3 times the range, every element of the result was wrong, by more than
+    100 on average. Sums of `Int16` with 4 bits for range, as above, take 16 times the range.
+
+Compared with exact sums that are rounded once, for 1024 to 4096 columns in steps of 64 to 88:
+
+| sums | elements that differ | mean error | largest |
+|:--|:--|:--|:--|
+| `Int8` | 66 to 93% | 0.9 to 3.0 | 11 |
+| `Int16`, 4 bits more | 5 to 10% | 0.05 to 0.1 | 1 |
+
+It pays for large products: with sums of `Int8` and tiles that divide the matrices, products of 2048
+to 4608 rows and columns took 12 to 17% less time than with the best tiles for exact sums on NPU2
+(Strix), those of 1024 about as long. `Int16` was rarely faster than exact sums. Measure both.
+
+`shift` is a constant, from 0 to $(most_shift(Int8)) for `Int8` and to $(most_shift(Int16)) for
+`Int16`. `a` may be the transpose of a tile. To add a bias, start with it in place of zeros, divided by
+the same `2^shift`: `c .+ shift_round_saturate.(Int8, bias, 7)` for `c = zeros(Int8, tm, tn)`.
+"""
+@inline muladd_rounded(a, b, c; shift) = kernel_problem(ROUNDED_PROBLEM)
+@inline muladd_rounded(a::MatrixTile{Int8, M, K}, b::MatrixTile{Int8, K, N}, c::MatrixTile{T, M, N}; shift) where {M, K, N, T <: Union{Int8, Int16}} =
+    rounded_mac(a, b, c, Val(RoundedSums{shift, nothing}))
+@inline muladd_rounded(a::TransposedTile{<:MatrixTile{Int8, K, M}}, b::MatrixTile{Int8, K, N}, c::MatrixTile{T, M, N}; shift) where {M, K, N, T <: Union{Int8, Int16}} =
+    rounded_mac(a.tile, b, c, Val(RoundedSums{shift, TransposedTile}))
+@inline function rounded_mac(a::Tile, b::Tile{Int8, Tuple{K, N}}, c::Tile{<:Any, Tuple{M, N}}, kind::Val) where {M, K, N}
+    (M % 16 == 0 && K % 8 == 0 && N % 8 == 0) || kernel_problem(ROUNDED_PROBLEM)
+    return tile_mac(a, b, tile_copy(c), kind)
+end
+
 # The code of `nputile.mac` of `Int8`: the sums `c` are in blocks.
 @inline mac_code!(
     c::MatrixTile{Int32, M, N}, a::MatrixTile{Int8, M, K}, b::MatrixTile{Int8, K, N}, bs::Tile, as::Tile, ::Val{nothing}, ::Val{K},

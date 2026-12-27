@@ -175,6 +175,15 @@ conversion of integer lanes to a narrower type, which elsewhere keeps the low
 bits, saturates in a core with any `vsrs`.
 """
 @intrinsic vsrs(::Type{Vec{N, T}}, v::Vec{N, S}, shift::Int32)::Vec{N, T} where {N, T, S}
+@intrinsic vsrs(::Type{Mat{R, C, T}}, v::Mat{R, C, S}, shift::Int32)::Mat{R, C, T} where {R, C, T, S}
+
+"""
+    vups(Mat{8,8,Int32}, m, Val(shift)) -> Mat{8,8,Int32}
+
+The elements of `m`, a block of `Int8` or `Int16`, times `2^shift`, as one `aievec.ups`: the way
+of a result back into an accumulator, which [`vsrs`](@ref) with the same shift undoes.
+"""
+@intrinsic vups(::Type{Mat{R, C, S}}, m::Mat{R, C, T}, ::Val{Shift})::Mat{R, C, S} where {R, C, S, T, Shift}
 
 """
     vreduce_add(v) -> T
@@ -212,8 +221,9 @@ take the window.
 
 # vjoined(a, b) -> Vec, vhalf(v, Val(half)) -> Vec
 #
-# The 64 bytes of two vectors of 32 one after the other, and the first
-# (`half = 1`) or the second (`half = 2`) 32 bytes of a vector of 64.
+# The lanes of two vectors one after the other, 16 in all, and the first
+# (`half = 1`) or the second (`half = 2`) 8 lanes of a vector of 16. Of lanes
+# of 32 bits each is one instruction.
 @intrinsic vjoined(a::Vec{8, T}, b::Vec{8, T})::Vec{16, T} where {T}
 @intrinsic vhalf(v::Vec{16, T}, ::Val{Half})::Vec{8, T} where {T, Half}
 
