@@ -510,6 +510,9 @@ for (f, float_op, int_op, unsigned_op) in (
         )
         $(f in (:vmax, :vmin)) && check_unsigned_order("`max` and `min` do", R)
         (T <: Integer && $(f === :vdiv)) && error(
+        ($(f in (:vmax, :vmin)) && T <: Integer && bitwidth(T) == 32 && lanes(R) == 64) && error(
+            "IRON: `max` and `min` do not compile for $(latest_string(R)): of 32 bits, 16 lanes compare"
+        )
             "IRON: `/` does not compile for $(latest_string(R)): the vector unit has no \
             integer division"
         )
