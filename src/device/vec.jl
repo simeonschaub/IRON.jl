@@ -222,6 +222,11 @@ take the window.
 # (`half = 1`) or the second (`half = 2`) 32 bytes of a vector of 64.
 @intrinsic vjoined(a::Vec{8, T}, b::Vec{8, T})::Vec{16, T} where {T}
 @intrinsic vhalf(v::Vec{16, T}, ::Val{Half})::Vec{8, T} where {T, Half}
+# The same for lanes of 16 and of 8 bits, and two vectors of 64 bytes as one of 128.
+@intrinsic vjoined(a::Vec{16, T}, b::Vec{16, T})::Vec{32, T} where {T}
+@intrinsic vhalf(v::Vec{32, T}, ::Val{Half})::Vec{16, T} where {T, Half}
+@intrinsic vjoined(a::Vec{32, T}, b::Vec{32, T})::Vec{64, T} where {T}
+@intrinsic vhalf(v::Vec{64, T}, ::Val{Half})::Vec{32, T} where {T, Half}
 
 # `&`, `|`, `xor`, `<<` and `>>` on integer vectors. The vector unit has them for
 # some lane widths and counts only; see `INTEGER_VECTORS`.

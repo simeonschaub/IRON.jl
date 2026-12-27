@@ -699,6 +699,18 @@ module TileKernels
         return nothing
     end
     relu_sum(a, b) = max.(a .+ b, zero(eltype(a)))
+    # Parts of a tile that start at any row, by a function of what gives the part at a row.
+    function rows_apart!(y, x, f, tiles)
+        S, columns, km = tiles
+        j = nt.bid(1)
+        t = nt.load(x, (1, j), (km, columns))
+        nt.store(y, (1, j), f(r -> nt.extract(t, (r, 1), (S, columns); step = (1, columns))))
+        return nothing
+    end
+    # 16 lanes of `BFloat16`, half a register, for sums of `Float32`.
+    wide_sum(part) = Float32.(part(2)) .+ Float32.(part(10)) .+ Float32.(part(20))
+    # 64 lanes of `Int16`, two registers.
+    tripled_sum(part) = part(2) .* Int16(3) .+ part(41)
     squared_sum(a, b) = a .^ 2 .+ b
     product_sum(a, b) = a .* a .+ b
     below_infinity(a, b) = min.(a .+ b, fill(Inf32, 16, 16))
@@ -1509,6 +1521,19 @@ end
         @test sums((16, 8)) == 4 && sums((16, 9)) == 5
     end
 
+    @testset "parts of narrow tiles at any row" begin
+        # A part that starts within a register is read with the lanes of its broadcast, also where
+        # those are half a register (`BFloat16` for sums of `Float32`) or two (`Int16` at 64 lanes).
+        wide = IRON.tile_kernel(
+            TileKernels.rows_apart!, Tuple{nt.TileArray{Float32, 2}, nt.TileArray{BFloat16, 2}, typeof(nt.Constant(TileKernels.wide_sum)), typeof(nt.Constant((32, 4, 64)))},
+        )
+        @test wide isa IRON.TileKernel
+        tripled = IRON.tile_kernel(
+            TileKernels.rows_apart!, Tuple{nt.TileArray{Int16, 2}, nt.TileArray{Int16, 2}, typeof(nt.Constant(TileKernels.tripled_sum)), typeof(nt.Constant((64, 4, 128)))},
+        )
+        @test tripled isa IRON.TileKernel
+    end
+
     @testset "what a kernel says of what a core cannot compile" begin
         A, C = nt.TileArray{Float32, 2}, typeof(nt.Constant((16, 16)))
         code_of(kernel) = first(split(generate_mlir(IRON.canonical_program(IRON.TileDesign([IRON.core_plan(kernel, IRON.design_streams([kernel]))]))), "aie.end"))
@@ -1630,8 +1655,10 @@ end
         @test IRON.tile_kernel(TileKernels.moving_columns!, Tuple{nt.TileArray{Float32, 2}, nt.TileArray{Float32, 2}, typeof(nt.Constant((32, 16)))}) isa IRON.TileKernel
         # The rows of the tile are a multiple of what is read at a time.
         @test occursin("the rows of the tile are a multiple of that", kernel_error(() -> compiled(TileKernels.larger_below!, Float32, (64, 16, 8))))
-        # A part of narrow elements between vectors, read fewer at a time.
-        @test occursin("fill a vector register", kernel_error(() -> compiled(TileKernels.larger_below!, Int8, (32, 16, 32))))
+        # A part of narrow elements between vectors, read half a register at a time, and a quarter.
+        half = compiled(TileKernels.larger_below!, Int8, (32, 16, 32))
+        @test calls(half, IRON.vjoined) == 1 && calls(half, IRON.vwindow) == 1 && calls(half, IRON.vhalf) == 1
+        @test occursin("fill a vector register", kernel_error(() -> compiled(TileKernels.larger_below!, Int8, (16, 16, 32))))
         @test occursin("is not within a tile of 80 rows", kernel_error(() -> compiled(TileKernels.rows_past_the_end!, Float32, (64, 16, 16))))
         # It is an operand of a broadcast, not a tile.
         @test occursin("is an operand of broadcasts only", kernel_error(() -> compiled(TileKernels.stored_part!, Float32, (64, 16, 16))))
@@ -2244,6 +2271,17 @@ if npu_present()
             both = NPUArray{Float32}(undef, 64, 64)
             quiet(() -> @npu grid = (4,) TileKernels.inserted_between!(both, a, b, nt.Constant((32, 16))))
             @test Array(both) == vcat(A .+ B, A .- B)
+        end
+
+        @testset "parts of narrow tiles at any row" begin
+            X = rand(rng, -9:9, 64, 16)
+            y, x = NPUArray{Float32}(undef, 32, 16), NPUArray(BFloat16.(X))
+            quiet(() -> @npu grid = (4,) TileKernels.rows_apart!(y, x, nt.Constant(TileKernels.wide_sum), nt.Constant((32, 4, 64))))
+            @test Array(y) == X[2:33, :] .+ X[10:41, :] .+ X[20:51, :]
+            X = rand(rng, -9:9, 128, 16)
+            y, x = NPUArray{Int16}(undef, 64, 16), NPUArray(Int16.(X))
+            quiet(() -> @npu grid = (4,) TileKernels.rows_apart!(y, x, nt.Constant(TileKernels.tripled_sum), nt.Constant((64, 4, 128))))
+            @test Array(y) == 3 .* X[2:65, :] .+ X[41:104, :]
         end
 
         @testset "a power with a literal exponent in a broadcast" begin
