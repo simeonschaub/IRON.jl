@@ -221,6 +221,7 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vcast),
         bitwidth(to) > bitwidth(from) ? arith.extf : arith.truncf
     elseif to <: AbstractFloat && from <: Integer
         check_lane_conversion(value_type(kc, ops[2]), T)
+        is_narrowed(source) && (source = kept_narrowed!(kc, block, source, value_type(kc, ops[2])))
         from <: Signed ? arith.sitofp : arith.uitofp
     elseif to <: Integer && from <: AbstractFloat
         check_lane_conversion(value_type(kc, ops[2]), T)
@@ -256,6 +257,19 @@ function widen_narrowed!(kc::KernelContext, block::IR.Block, source::IR.Value, @
     return push_result!(
         block, arith.xori(widened, ones(wide, eltype(T)); result = wide, location = loc(kc.ctx))
     )
+end
+
+# The lanes of `source`, which were narrowed, as a value that `aie-opt` converts
+# to float lanes as it is. It converts narrowed lanes themselves from the wide
+# lanes from before, as it widens them (see `widen_narrowed!`). The value is the
+# complement of the lanes taken from all ones, which is the same lanes.
+function kept_narrowed!(kc::KernelContext, block::IR.Block, source::IR.Value, @nospecialize(V))
+    type = mlir_type(kc.ctx, V)
+    ones = push_result!(
+        block, vector.broadcast(lookup!(kc, block, eltype(V)(-1)); vector = type, location = loc(kc.ctx))
+    )
+    flipped = push_result!(block, arith.xori(source, ones; result = type, location = loc(kc.ctx)))
+    return push_result!(block, arith.subi(ones, flipped; result = type, location = loc(kc.ctx)))
 end
 
 # The conversions between float and integer lanes that compile and convert as the

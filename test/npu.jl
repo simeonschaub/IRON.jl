@@ -68,6 +68,16 @@ function squares_and_shifts!(a::Tile{BFloat16, Tuple{32}}, b::Tile{Int32, Tuple{
     return nothing
 end
 
+# Lanes that are narrowed (`how` as for `NarrowedAndWidened`) and converted to
+# `BFloat16` in the same core.
+struct NarrowedToFloat{how} end
+@inline narrowed(::NarrowedToFloat{how}, v) where {how} =
+    how === :wrap ? Vec{16, Int16}(v) : vsrs(Vec{16, Int16}, v, Int32(how))
+function (k::NarrowedToFloat)(a::Tile{Int32, Tuple{16}}, b::Tile{Int32, Tuple{16}}, o::Tile{BFloat16, Tuple{16}})
+    vstore!(Vec{16, BFloat16}(narrowed(k, vload(Vec{16, Int32}, a, 1))), o, 1)
+    return nothing
+end
+
 # Sums that are narrowed to `Int16`, in "narrowed lanes that are widened again".
 clamped_to_16(x) = clamp(x, Int16)
 wrapped_to_16(x) = x % Int16
@@ -624,6 +634,16 @@ if npu_present()
             c = run_on_core(squares_and_shifts!, a, b, Tile{BFloat16, Tuple{48}}; stack_size = 4096)
             @test c[1:32] == BFloat16.(Float32.(a) .^ 2)
             @test c[33:48] == BFloat16.(b .>> 1)
+        end
+
+        @testset "narrowed lanes that are converted to floats" begin
+            # `aie-opt` of mlir-aie 1.5.0 converts the lanes from before the
+            # narrowing, unless IRON hides the narrowing from it.
+            a = Int32[-1000, -514, -512, -6, -2, -1, 0, 1, 2, 5, 6, 504, 70000, 508, 1000, -40000]
+            for how in (0, 2, :wrap)
+                c = run_on_core(NarrowedToFloat{how}(), a, a, Tile{BFloat16, Tuple{16}}; stack_size = 4096)
+                @test c == BFloat16.(how === :wrap ? a .% Int16 : IRON.shift_round_saturate.(Int16, a, how))
+            end
         end
 
         @testset "narrowed lanes that are widened again" begin
