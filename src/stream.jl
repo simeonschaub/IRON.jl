@@ -528,6 +528,9 @@ function submit_run!(prepare, start, context, arrays, writes, reads; reason::Abs
     arguments = Any[a === nothing ? nothing : buffer(a) for a in arrays]
     # The arrays of the host's own memory, which it writes and reads without telling.
     wrapped = Any[a for a in arrays if a !== nothing && is_wrapped(a)]
+    # Those of them that the run stores into: it is waited for, since the host
+    # would read what was there before without an error.
+    stored = Any[a for (a, w) in zip(arrays, writes) if a !== nothing && w && is_wrapped(a)]
     others() = filter!(d -> d.context !== context, dependencies(buffers, written))
     function check_uses()
         check_context(context)
@@ -572,7 +575,7 @@ function submit_run!(prepare, start, context, arrays, writes, reads; reason::Abs
             disable_sigint(() -> @lock STATE_LOCK start_now(prepared))
         end
         work === nothing && continue
-        isempty(wrapped) || finish_wrapped!(work, wrapped)
+        isempty(stored) || finish_wrapped!(work, stored)
         return work
     end
     return
@@ -580,9 +583,9 @@ end
 
 is_wrapped(a) = shared_buffer(a).wrapped
 
-# Wait for `work`, which uses the arrays `wrapped` of the host's own memory (see
-# `unsafe_wrap`), and give the host what it stored into them: the host reads such
-# an array without telling. An error of the work is thrown here.
+# Wait for `work`, which stores into the arrays `wrapped` of the host's own memory
+# (see `unsafe_wrap`), and give the host what it stored into them: the host reads
+# such an array without telling. An error of the work is thrown here.
 function finish_wrapped!(work::Work, wrapped)
     finish!(work; throw = true)
     foreach(wrapped) do a

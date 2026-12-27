@@ -81,6 +81,10 @@ other tasks, including tasks it has spawned.
 `y`, of any task. `IRON.run!` waits for its run unless it is called with
 `async = true`.
 
+One kind of launch does wait: one that stores into an array of the host's own
+memory, since the host reads that without telling (see
+[Arrays of the host's memory](@ref)).
+
 ## Parts of an array on the host
 
 `Array(a)` and `copyto!` move all of an array. [`IRON.on_host`](@ref) calls a
@@ -119,9 +123,11 @@ sum(Y)                                       # the host reads Y
 
 The host and the NPU take turns. What the host writes into the `Array` is what
 the next launch loads, and after a launch the `Array` holds what the launch
-stored: a launch that is given a wrapped array is waited for, unlike other
-launches, and syncs the wrapped arrays both ways, which costs about 0.01 ms per
-megabyte each way. Under `@fuse` the launches run when the expression is done,
+stored: a launch that stores into a wrapped array is waited for, unlike other
+launches, and every launch syncs the wrapped arrays it is given, which costs
+about 0.01 ms per megabyte each way. A launch that only loads from wrapped
+arrays is not waited for, so the `Array` is not to be written again before
+`IRON.synchronize()`. Under `@fuse` the launches run when the expression is done,
 so the `Array` is read and written outside the expression. Reading or writing
 it from another task while a launch runs on it is undefined.
 

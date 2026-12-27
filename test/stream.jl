@@ -166,6 +166,44 @@ end
         @test last(waited) == (second === :one && name != "read after read")
     end
 
+    @testset "arrays of the host's own memory" begin
+        # A run that stores into one is waited for, and the host has what it
+        # stored: it reads such an array without telling.
+        wrapped() = (data = zeros(Int32, 16); NPUArray{Int32, 1}(IRON.SharedBuffer(FakeBuffer(fill(typemin(Int32), 16), data, 0, 0); wrapped = true), data, data))
+        a, y = fake_array(x0), wrapped()
+        w = fake_run!(add_one, one, y, a; slow = true)
+        @test IRON.isdone(w) && y.data == x0 .+ 1 && syncs(y) == (1, 1)
+        @test_throws failed fake_run!(add_one, one, y, a; fail = true)
+        # One that only loads from it is not, and the device is given what the
+        # host wrote before every run.
+        x, b = wrapped(), fake_array()
+        x.data .= x0
+        w = fake_run!(add_one, one, b, x; slow = true)
+        @test !IRON.isdone(w) && syncs(x) == (1, 0)
+        @test Array(b) == x0 .+ 1 && IRON.isdone(w)
+        x.data .= 5
+        fake_run!(add_one, one, b, x)
+        @test Array(b) == fill(Int32(6), 16) && syncs(x) == (2, 0)
+    end
+
+    @testset "writing an array on the host without reading it" begin
+        # With `read = false` nothing is synced from the device, and an array
+        # without defined contents is taken and has them after.
+        a, b = fake_array(x0), fake_array()
+        w = fake_run!(add_one, one, b, a; slow = true)
+        IRON.on_host(data -> fill!(data, 7), b; read = false)
+        @test IRON.isdone(w) && syncs(b)[2] == 0 && Array(b) == fill(Int32(7), 16)
+        IRON.undefine!(b, "test")
+        @test_throws "no defined contents" IRON.on_host(sum, b)
+        IRON.on_host(data -> fill!(data, 3), b; read = false)
+        @test b.shared.undefined === nothing && Array(b) == fill(Int32(3), 16)
+        # Without `write` the device is not given the array again.
+        before = syncs(a)
+        IRON.on_host(sum, a; read = false, write = false)
+        fake_run!(add_one, one, b, a)
+        @test syncs(a) == before
+    end
+
     @testset "the host waits for runs" begin
         a, b = fake_array(x0), fake_array()
         # To write what a run reads, through a reshape as well.

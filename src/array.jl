@@ -222,9 +222,13 @@ it hides what the NPU stores there. So they take turns, under these rules:
     (products, `@fuse`, `@npu` and [`run!`](@ref), with `sync = false` too) syncs
     the wrapped arrays it is given to the device before it starts, those it only
     stores into as well.
-  - After a launch, `A` holds what the launch stored: a launch that is given a
-    wrapped array is waited for, with `async = true` too, and syncs its wrapped
-    arrays from the device when it is done.
+  - After a launch, `A` holds what the launch stored: a launch that stores into
+    a wrapped array is waited for, with `async = true` too, unlike other
+    launches (see [`IRON.synchronize`](@ref)), and syncs the array from the
+    device when it is done. Its error is thrown there.
+  - A launch that only loads from wrapped arrays is not waited for. `A` is not
+    to be written until it has ended: after `IRON.synchronize()`, or when an
+    array that it stores into has been read.
   - The stages of a function under [`@fuse`](@ref) run when it returns, not
     where a statement is written, so `A` is read and written outside of it.
   - Reading or writing `A` while a launch runs on it, from another task, is
