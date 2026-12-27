@@ -1755,7 +1755,7 @@ end
         end
         @test compiled(TileKernels.sum_of_all!, BFloat16, BFloat16) isa IRON.TileKernel
         # 16 x 16 elements of 32 bits are transposed as vectors, other tiles an element at a time.
-        interleaves(kernel) = (n = Ref(0); IRON.RegionIR.walk(op -> n[] += IRON.called(kernel.ir, op) === IRON.vinterleave, kernel.ir); n[])
+        interleaves(kernel) = (n = Ref(0); IRON.RegionIR.walk(op -> n[] += IRON.called(kernel.ir, op) === IRON.vshuffled, kernel.ir); n[])
         @test interleaves(compiled(TileKernels.transposed!, Float32, Float32)) == 64
         @test interleaves(compiled(TileKernels.transposed!, Float32, Float32; tiles = (24, 16))) == 0
         @test interleaves(compiled(TileKernels.transposed!, Int8, Int8)) == 0

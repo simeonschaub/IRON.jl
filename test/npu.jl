@@ -589,6 +589,15 @@ if npu_present()
             @test c == a .- Float32.(b)
         end
 
+        @testset "every shuffle mode moves the bytes it is said to" begin
+            # All bytes differ, and the lanes of 16 and 32 bits include those of a NaN.
+            for (T, L) in ((Int8, 128), (BFloat16, 64), (Int32, 32))
+                a = collect(reinterpret(T, UInt8.(L == 128 ? (0:127) : (128:255))))
+                c = run_on_core(shuffles!, a, a, Tile{T, Tuple{56 * L ÷ 2}})
+                @test reinterpret(UInt8, c) == reinterpret(UInt8, shuffles(a))
+            end
+        end
+
         @testset "cursors of views" begin
             a = Int32.(1:64)
             c = run_on_core(moves_parts!, a, fill(Int32(3), 16), Tile{Int32, Tuple{64}})
