@@ -163,6 +163,14 @@ function dense_columns!(y, wb, x, pre::P, f::F, tiles) where {P, F}
 end
 nt.default_grid(::typeof(dense_columns!), y, wb, x, pre, f, tiles) = (cld(size(x, 2), tiles[][2]),)
 
+# The tile sizes that `nt.candidates` tries for the two kernels: the rows of a
+# tile are those the weights are packed with, and the columns 16 or fewer.
+function nt.candidate_tiles(::Union{typeof(dense!), typeof(dense_columns!)}, y, wb, x, pre, f)
+    K = size(x, 1)
+    tm = size(wb, 1) ÷ (K + 1)
+    return [(tm, tn, K) for tn in (16, 8, 4, 2, 1)]
+end
+
 """
     dense_parts!(y, wb, x, r, f, parts, tiles)
 
@@ -241,3 +249,8 @@ end
 # leave a grid point for each of the 32 cores, at most a vector of them.
 nt.default_tiles(::typeof(layernorm!), y, x) = (size(x, 1), clamp(prevpow(2, max(1, size(x, 2) ÷ 32)), 1, LANES))
 nt.default_grid(::typeof(layernorm!), y, x, tiles) = (cld(size(x, 2), tiles[][2]),)
+# What `nt.candidates` tries: the default first, then every other number of columns.
+function nt.candidate_tiles(::typeof(layernorm!), y, x)
+    M, first = nt.default_tiles(layernorm!, y, x)
+    return unique!([(M, tn) for tn in (first, 16, 8, 4, 2, 1)])
+end

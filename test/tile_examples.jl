@@ -74,6 +74,33 @@ end
         @test IRON.tile_call(dense_parts!, args).grid == (2,) && IRON.tile_call(dense_columns_parts!, args).grid == (10,)
     end
 
+    @testset "the tile sizes to choose from" begin
+        on_host(A::Array{T, N}) where {T, N} = NPUArray{T, N}(nothing, A)
+        y, x = on_host(zeros(BFloat16, 128, 64)), on_host(zeros(BFloat16, 128, 64))
+        # The default first, each on the kernel's grid for it.
+        @test nt.candidate_tiles(layernorm!, y, x) == [(128, 2), (128, 16), (128, 8), (128, 4), (128, 1)]
+        found = nt.candidates(layernorm!, y, x)
+        @test [c.tiles for c in found] == nt.candidate_tiles(layernorm!, y, x)
+        @test first(found).grid == (32,) && all(c -> c.fits, found)
+        wb = on_host(pack_dense(zeros(BFloat16, 64, 128), zeros(BFloat16, 64)))
+        out = on_host(zeros(BFloat16, 64, 64))
+        for kernel in (dense!, dense_columns!)
+            found = nt.candidates(kernel, out, wb, x, identity, relu_bias)
+            @test [c.tiles for c in found] == [(32, tn, 128) for tn in (16, 8, 4, 2, 1)] && first(found).fits
+        end
+        @test [c.grid for c in nt.candidates(dense_columns!, out, wb, x, identity, relu_bias)] == [(4,), (8,), (16,), (32,), (64,)]
+        # A list that is given takes the place of the kernel's.
+        @test only(nt.candidates(layernorm!, y, x; candidates = [(128, 4)])).tiles == (128, 4)
+        # A kernel without a method needs the list.
+        message = try
+            nt.candidates(dense_parts!, out, wb, x, out, plus_residual, 1)
+            ""
+        catch e
+            sprint(showerror, e)
+        end
+        @test occursin("has no tile sizes of its own", message) && occursin("nt.candidate_tiles", message)
+    end
+
     @testset "what the kernels compile to" begin
         A(n) = nt.TileArray{BFloat16, n}
         plan(f, T) = (kernel = IRON.tile_kernel(f, T); IRON.core_plan(kernel, IRON.design_streams([kernel])))

@@ -381,6 +381,15 @@ nt.default_grid(::typeof(dense!), y, W, x, b, tiles) = (cld(size(x, 2), tiles[][
 `nt.default_grid` all of them, the sizes as the `nt.Constant` that the kernel
 is passed.
 
+A kernel can also say which tile sizes are worth trying, with a method of
+[`nt.candidate_tiles`](@ref). [`nt.candidates`](@ref) then needs no list:
+
+```julia
+nt.candidate_tiles(::typeof(dense!), y, W, x, b) = [(tm, 16, size(W, 2)) for tm in (32, 64, 16)]
+
+nt.candidates(dense!, y, W, x, b)     # what each of the three costs, on the kernel's grid
+```
+
 ## Programs: several stages in one launch
 
 A function that calls kernels with `@tile` is a program. `@npu` runs it on

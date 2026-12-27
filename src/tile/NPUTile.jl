@@ -67,11 +67,22 @@ them. A kernel has none until a method is defined for it: see
 """
 function default_grid end
 
+"""
+    nt.candidate_tiles(kernel, args...) -> Vector
+
+The tile sizes that [`nt.candidates`](@ref) tries for `kernel` with `args`, its
+arguments without the tile sizes, when it is given none: the one to prefer
+first. A kernel has none until a method is defined for it:
+
+    nt.candidate_tiles(::typeof(scale!), y, x) = [(size(x, 1), columns) for columns in (16, 8, 4)]
+"""
+function candidate_tiles end
+
 function candidates end
 function design end
 function report end
 
 public Tile, TileArray, TransposedArray, QuantizedTileArray, QuantizedTile, Constant, PaddingMode, bid, num_blocks, num_tiles, load, store, eachtile, extract, insert, muladd_rounded, rsqrt
-public default_tiles, default_grid, candidates, design, report
+public default_tiles, default_grid, candidate_tiles, candidates, design, report
 
 end # module NPUTile

@@ -53,6 +53,7 @@ NPUTile.rsqrt
 ```@docs
 NPUTile.default_tiles
 NPUTile.default_grid
+NPUTile.candidate_tiles
 ```
 
 ## Library kernels
