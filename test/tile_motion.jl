@@ -6,7 +6,7 @@
 
 using IRON
 import IRON.NPUTile as nt
-import RegionIR
+using IRON: RegionIR
 using BFloat16s: BFloat16
 using Microfloats: Microfloats
 using Random: Xoshiro
