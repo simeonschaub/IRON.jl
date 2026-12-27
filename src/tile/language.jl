@@ -850,10 +850,11 @@ ruled_type(::Type{T}, ::Type{U}, rest::Type...) where {T, U} = same_kind(T, U) ?
 @inline scalar_as(::Type{Float32}, x::BFloat16) = Splat{Float32, BFloat16}(x)
 
 # The operands `args` of the function `f`, whose element types as tiles are
-# `eltypes`, with the numbers converted. A shift count does not type the
-# result, neither does that of `shift_round_saturate`, and `copysign` and `flipsign` take the sign of their second operand
-# only, so the numbers of these stay as they are, as does a number that `oftype`
-# converts to.
+# `eltypes`, with the numbers converted. These functions keep their numbers as written:
+#
+# - the shifts and `shift_round_saturate`, whose count does not type the result,
+# - `copysign` and `flipsign`, which take only the sign of their second operand,
+# - `oftype`, for the number that it converts to.
 const UNRULED = Union{typeof(<<), typeof(>>), typeof(>>>), typeof(copysign), typeof(flipsign), RoundTo}
 @inline ruled_args(f, args::Tuple, eltypes::Tuple) = map(x -> ruled_scalar(x, eltypes), args)
 @inline ruled_args(::UNRULED, args::Tuple{Any, Any}, ::Tuple) = args

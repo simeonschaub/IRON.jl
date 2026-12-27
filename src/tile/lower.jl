@@ -122,12 +122,8 @@ function emit_part_offset!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
 end
 
 function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(constant_shift), ops)
-    what = "the `shift` of a `shift_round_saturate` of tiles"
-    shift = ops[1]
-    shift isa Integer || error(
-        "IRON: $what is not a constant, but it is part of the code of a core: write a number, or pass it in an `nt.Constant`"
-    )
-    0 <= shift <= 31 || error("IRON: $what is $shift: it is an integer from 0 to 31")
+    shift = ops[1] isa Integer ? ops[1] : nothing
+    check_shift(shift, "the `shift` of a `shift_round_saturate` of tiles", 31)
     return lookup!(kc, block, Int32(shift))
 end
 
