@@ -1,6 +1,7 @@
-# Tests that run designs on an NPU: the shape-generic designs and the runtime
-# sequences they are built on, each result against the host. `runtests.jl`
-# includes this file, whose tests run when the machine has an NPU (see
+# Tests that run designs on an NPU: products and convolutions on tile kernels,
+# fused functions and the runtime sequences they are built on, each result
+# against the host. `runtests.jl` includes this file, whose tests run when the
+# machine has an NPU (see
 # `npu_present.jl`), and it also runs on its own:
 #
 #     julia --project=test test/npu.jl
@@ -8,7 +9,7 @@
 # The first run compiles the designs, which the on-disk cache then keeps.
 
 using IRON
-using IRON: PLANS, MatMulPlan, ConvPlan, shift_round_saturate
+using IRON: PLANS, shift_round_saturate
 import Microfloats
 using BFloat16s: BFloat16
 import NNlib, SpecialFunctions
@@ -565,10 +566,6 @@ if npu_present()
         ints(dims...) = BFloat16.(rand(rng, -4:4, dims...))
         exact(x) = Float32.(Float64.(x))
         quiet(f) = redirect_stdio(f; stdout = devnull, stderr = devnull)
-        matmul_plans() = [p for p in values(PLANS) if p isa MatMulPlan]
-        generic_plans() = count(p -> p.header !== nothing, matmul_plans())
-        designs() = length(unique(IRON.design, matmul_plans()))
-        stand_ins() = sum(p -> length(p.inputs) + length(p.outputs), matmul_plans())
         # The statements that `f()` queues, without running them.
         function queued(f)
             storage = task_local_storage()
@@ -636,19 +633,11 @@ if npu_present()
                 C = quiet(() -> NPUArray(A) * NPUArray(B))
                 @test Array(C) == exact(A) * exact(B)
             end
-            IRON.ON_TILES[] || @test generic_plans() == length(shapes)
-            # Sizes with the same tiles share a design.
-            @test designs() < length(shapes)
-            # Each size has a design of its own with the shape-generic ones off,
-            # and the same result.
-            try
-                IRON.SHAPE_GENERIC[] = false
+            # A size that is no multiple of the tiles.
+            let
                 A, B = ints(130, 700), ints(700, 300)
                 C = quiet(() -> NPUArray(A) * NPUArray(B))
                 @test Array(C) == exact(A) * exact(B)
-                IRON.ON_TILES[] || @test generic_plans() == length(shapes)
-            finally
-                IRON.SHAPE_GENERIC[] = true
             end
         end
 
@@ -669,7 +658,6 @@ if npu_present()
                     @test Array(s) ≈ x .* (exact(A) * exact(B))
                 end
             end
-            IRON.ON_TILES[] || @test generic_plans() == length(matmul_plans()) == 15
             # The softmax of columns that a tile holds.
             for (M, K, N) in [(10, 512, 1000), (64, 100, 77), (3, 70, 16)]
                 A, B, v = ints(M, K) ./ BFloat16(8), ints(K, N) ./ BFloat16(8), ints(M)
@@ -677,7 +665,6 @@ if npu_present()
                 p = quiet(() -> @fuse softmax(a * b .+ bias; dims = 1))
                 @test isapprox(Array(p), softmax(exact(A) * exact(B) .+ exact(v); dims = 1); rtol = 1.0e-4, atol = 1.0e-7)
             end
-            IRON.ON_TILES[] || @test generic_plans() == length(matmul_plans()) == 18
         end
 
         @testset "networks of any size" begin
@@ -697,10 +684,6 @@ if npu_present()
                 @test isapprox(Array(p), expected; rtol = 5.0e-2, atol = 1.0e-3)
                 @test all(x -> isapprox(x, 1; atol = 1.0e-5), sum(Array(p); dims = 1))
             end
-            # Every network was one launch on a shape-generic design, and the
-            # first two, whose layers have the same tiles, shared theirs.
-            IRON.ON_TILES[] || @test generic_plans() == length(matmul_plans()) == 4
-            @test designs() <= 3
             IRON.empty_plans!()
         end
 
@@ -720,8 +703,6 @@ if npu_present()
             end
             A, B = small(Int8, 132, 700), small(Int8, 700, 300)
             @test Array(quiet(() -> NPUArray(A) * NPUArray(B))) == Int32.(A) * Int32.(B)
-            IRON.ON_TILES[] || @test generic_plans() == length(matmul_plans()) == length(shapes) + 1
-            IRON.ON_TILES[] || @test stand_ins() == 2
             # A network whose layers are not whole tiles is one launch.
             IRON.empty_plans!()
             @fuse function quantized(x, W1, b1, W2, b2, W3, b3, shift)
@@ -735,29 +716,6 @@ if npu_present()
             y = quiet(() -> quantized(map(NPUArray, (X, W[1], b[1], W[2], b[2], W[3], b[3]))..., 7))
             expected = layer(W[3], layer(W[2], layer(W[1], X, b[1], 7), b[2], 7), b[3], 7; f = identity)
             @test Array(y) == expected
-            IRON.ON_TILES[] || @test generic_plans() == length(matmul_plans()) == 1
-            # If the design of the three layers did not fit its cores, which is
-            # what `generic_design` then holds for its kind, the launch has no
-            # plan, as no design made for the sizes takes the layers together.
-            # The run that was scheduled as that launch is scheduled again: the
-            # first two layers on the shape-generic design of two, then the last.
-            if !IRON.ON_TILES[]
-                arrays = map(NPUArray, (X, W[1], b[1], W[2], b[2], W[3], b[3]))
-                launch = only(last(IRON.schedule(queued(() -> quantized(arrays..., 7)))))
-                layout = first(IRON.generic_layout(launch.stages))
-                kind = IRON.generic_kind(layout; cols = IRON.generic_cols(layout.stages), header = IRON.buffers(layout) + 1)
-                IRON.empty_plans!()
-                scheduled = last(IRON.schedule(queued(() -> quantized(arrays..., 7))))
-                @test only(scheduled).statements == 1:3
-                IRON.GENERIC_DESIGNS[kind] = nothing
-                y = quiet(() -> quantized(arrays..., 7))
-                @test Array(y) == expected
-                @test generic_plans() == length(matmul_plans()) == 2
-                # The launch is split for the design that does not fit; tile
-                # kernels have no such design, and keep the three layers together.
-                @test [l.statements for l in last(IRON.schedule(queued(() -> quantized(arrays..., 7))))] ==
-                    (IRON.ON_TILES[] ? [1:3] : [1:2, 3:3])
-            end
             IRON.empty_plans!()
         end
 
@@ -797,7 +755,7 @@ if npu_present()
             # Several of them in one function need more stack than the 4096 bytes
             # of these designs, which tile kernels have.
             for f in (x -> log1p(abs(x)) + sin(x), x -> IRON.erf(x / 8) * abs(x)^1.5f0 + atan(x))
-                c = Base.ScopedValues.with(() -> Array(quiet(() -> @fuse f.(a * b .+ bias))), IRON.ON_TILES => true)
+                c = Array(quiet(() -> @fuse f.(a * b .+ bias)))
                 @test isapprox(c, Float32.(f.(Float64.(product))); rtol = 1.0e-4, atol = 1.0e-5)
                 IRON.empty_plans!()
             end
@@ -818,32 +776,30 @@ if npu_present()
         end
 
         @testset "numbers of every type in fused functions" begin
-            for on_tiles in (false, true)
-                run(f) = Base.ScopedValues.with(() -> Array(quiet(f)), IRON.ON_TILES => on_tiles)
-                IRON.empty_plans!()
-                A, B = ints(32, 48), ints(48, 16)
-                a, b = NPUArray(A), NPUArray(B)
-                product = exact(A) * exact(B)
-                # A `Float64` is taken as a `Float32`.
-                for v in (-3, Int32(-3), Int16(-5), Int8(-128), 0x03, 0xffff, UInt64(3), true, BFloat16(3), 0.3f0, 0.1)
-                    want = product .* Float32(v) .+ Float32(v)
-                    @test isapprox(run(() -> @fuse Float32.(a * b .* v .+ v)), want; rtol = 1.0e-5)
-                end
-                @test run(() -> @fuse BFloat16.(a * b ./ size(b, 2))) == BFloat16.(product ./ 16)
-                # One that a `Float32` is too small for is not taken as infinite.
-                @test_throws "too large for a `Float32`" run(() -> @fuse a * b .* 1.0e300)
-                # The function of a layer, with the number in it twice.
-                for v in (-7, Int8(-5), 0xff, true)
-                    @test run(() -> @fuse BFloat16.(relu.(a * b .+ v) .* v)) == BFloat16.(relu.(product .+ v) .* v)
-                end
-                @test run(() -> @fuse BFloat16.(relu.(a * b .* 3) .- 2)) == BFloat16.(relu.(product .* 3) .- 2)
-                @test_throws "Float64" run(() -> @fuse a * b .* 0.1)
-                A, B = rand(rng, Int8(-5):Int8(5), 32, 48), rand(rng, Int8(-5):Int8(5), 48, 16)
-                a, b = NPUArray(A), NPUArray(B)
-                product = Int32.(A) * Int32.(B)
-                for v in (Int32(-3), Int16(-3), 0x03, true)
-                    @test run(() -> @fuse a * b .* v .+ v) == product .* v .+ v
-                end
+            run(f) = Array(quiet(f))
+            IRON.empty_plans!()
+            A, B = ints(32, 48), ints(48, 16)
+            a, b = NPUArray(A), NPUArray(B)
+            product = exact(A) * exact(B)
+            # A `Float64` is taken as a `Float32`.
+            for v in (-3, Int32(-3), Int16(-5), Int8(-128), 0x03, 0xffff, UInt64(3), true, BFloat16(3), 0.3f0, 0.1)
+                want = product .* Float32(v) .+ Float32(v)
+                @test isapprox(run(() -> @fuse Float32.(a * b .* v .+ v)), want; rtol = 1.0e-5)
+            end
+            @test run(() -> @fuse BFloat16.(a * b ./ size(b, 2))) == BFloat16.(product ./ 16)
+            # One that a `Float32` is too small for is not taken as infinite.
+            @test_throws "too large for a `Float32`" run(() -> @fuse a * b .* 1.0e300)
+            # The function of a layer, with the number in it twice.
+            for v in (-7, Int8(-5), 0xff, true)
+                @test run(() -> @fuse BFloat16.(relu.(a * b .+ v) .* v)) == BFloat16.(relu.(product .+ v) .* v)
+            end
+            @test run(() -> @fuse BFloat16.(relu.(a * b .* 3) .- 2)) == BFloat16.(relu.(product .* 3) .- 2)
+            @test_throws "Float64" run(() -> @fuse a * b .* 0.1)
+            A, B = rand(rng, Int8(-5):Int8(5), 32, 48), rand(rng, Int8(-5):Int8(5), 48, 16)
+            a, b = NPUArray(A), NPUArray(B)
+            product = Int32.(A) * Int32.(B)
+            for v in (Int32(-3), Int16(-3), 0x03, true)
+                @test run(() -> @fuse a * b .* v .+ v) == product .* v .+ v
             end
             IRON.empty_plans!()
         end
@@ -863,8 +819,6 @@ if npu_present()
             fill!(h, zero(BFloat16))
             quiet(() -> mul!(h, a, b))
             @test Array(h) == BFloat16.(product)
-            # Three launches of two kinds: the conversion alone is one function.
-            IRON.ON_TILES[] || @test generic_plans() == length(matmul_plans()) == 2
             x, w = ints(16, 16, 1, 8), ints(5, 5, 1, 6)
             y = NPUArray{BFloat16}(undef, 12, 12, 6, 8)
             quiet(() -> @fuse y .= conv(NPUArray(x), NPUArray(w)))
@@ -892,9 +846,6 @@ if npu_present()
                 W, X = Float32.(rand(rng, -2:2, 96, 64)), ints(64, 16)
                 @test Array(quiet(() -> make(W) * NPUArray(X))) == W * exact(X)
             end
-            IRON.ON_TILES[] || @test generic_plans() == length(matmul_plans()) == 2 * length(kinds)
-            # No matrix was copied to a padded buffer.
-            IRON.ON_TILES[] || @test stand_ins() == 0
             IRON.empty_plans!()
         end
 
@@ -925,11 +876,8 @@ if npu_present()
             @test near(h1, layer(1, x; f = v -> max(v, 0)))
             @test near(h2, layer(2, h1; f = v -> max(v, 0)))
             @test near(y, layer(3, h2))
-            IRON.ON_TILES[] || @test length(matmul_plans()) == 3
-            IRON.ON_TILES[] || @test length(unique(IRON.design, matmul_plans())) == 2
             alone = quiet(() -> @fuse BFloat16.(relu.(w[2] * h1 .+ b[2])))
             @test Array(alone) == Array(h2)
-            IRON.ON_TILES[] || @test length(unique(IRON.design, matmul_plans())) == 3
             IRON.empty_plans!()
         end
 
@@ -951,7 +899,6 @@ if npu_present()
                 H = BFloat16.(exact(W1) * exact(X))
                 @test Array(h) == H
                 @test Array(y) == exact(W2) * exact(H)
-                IRON.ON_TILES[] || @test length(matmul_plans()) == (M == 50 ? 2 : 1)
                 IRON.empty_plans!()
             end
             # A batch of one image, run as one of four on stand-ins: the first
@@ -968,7 +915,6 @@ if npu_present()
             B = BFloat16.(conv(exact(A0), exact(V1)))
             @test Array(b) == B
             @test Array(a) == BFloat16.(conv(exact(B), exact(V2)))
-            IRON.ON_TILES[] || @test only(p for p in values(PLANS) if p isa IRON.ConvPlan).padded !== nothing
             # Kernels that the convolution before computes.
             X0, U, I0 = ints(3, 3, 1, 4), ints(1, 1, 1, 2), ints(8, 8, 2, 4)
             x0, u, images = map(NPUArray, (X0, U, I0))
@@ -997,7 +943,7 @@ if npu_present()
                 map(fetch, [Threads.@spawn Array(a * b) for _ in 1:4])
             end
             @test all(==(exact(A) * exact(B)), products)
-            @test (IRON.ON_TILES[] ? length(IRON.TILE_DESIGNS) : length(matmul_plans())) == 1
+            @test length(IRON.TILE_DESIGNS) == 1
             IRON.empty_plans!()
         end
 
@@ -1018,28 +964,14 @@ if npu_present()
                 plain = quiet(() -> conv(NPUArray(x), on_npu[1]))
                 @test Array(plain) == conv(exact(x), exact(weights[1]))
             end
-            # A plan for every batch. The plain convolutions share a design, and
-            # so do the batches of each number of images that the cores take of
-            # the two fused ones at a time: 1, 2, 4 and, from 32 images on, 8.
-            IRON.ON_TILES[] || @test count(p -> p isa ConvPlan, values(PLANS)) == 2 * length(batches)
-            IRON.ON_TILES[] || @test length(IRON.CONV_DESIGNS) == 5
-            # The batches of 1, 2 and 3 images of the two fused convolutions ran
-            # as batches of 4, on stand-ins of the images and the two results.
-            stood_in = [p for p in values(PLANS) if p isa ConvPlan && p.padded !== nothing]
-            IRON.ON_TILES[] || @test length(stood_in) == 3
-            IRON.ON_TILES[] || @test all(p -> length.(p.padded) == [4 * 16 * 16, 4 * 6 * 6 * 6, 4 * 4], stood_in)
             # A core takes two images at a time where one is not whole 32-bit
             # words.
             odd, kernels = ints(5, 5, 1, 10), ints(2, 2, 1, 3)
             @test Array(quiet(() -> conv(NPUArray(odd), NPUArray(kernels)))) == conv(exact(odd), exact(kernels))
-            if IRON.ON_TILES[]
-                few = odd[:, :, :, 1:3]
-                @test Array(quiet(() -> conv(NPUArray(few), NPUArray(kernels)))) == conv(exact(few), exact(kernels))
-            else
-                @test_throws "an even number at a time" conv(NPUArray(odd[:, :, :, 1:3]), NPUArray(kernels))
-            end
+            few = odd[:, :, :, 1:3]
+            @test Array(quiet(() -> conv(NPUArray(few), NPUArray(kernels)))) == conv(exact(few), exact(kernels))
             IRON.empty_plans!()
-            @test isempty(PLANS) && isempty(IRON.CONV_DESIGNS)
+            @test isempty(PLANS)
         end
 
         @testset "functions of columns of up to 128 rows" begin
@@ -1064,7 +996,6 @@ if npu_present()
             A, B = ints(64, 64) ./ BFloat16(8), ints(64, 16) ./ BFloat16(8)
             y = quiet(() -> @fuse layernorm(NPUArray(A) * NPUArray(B); eps = 0.5f0))
             @test isapprox(Array(y), layernorm(exact(A) * exact(B); eps = 0.5f0); rtol = 1.0e-4, atol = 1.0e-5)
-            @test generic_plans() == length(matmul_plans())
 
             # Columns that are hard to normalize, against `Float64` arithmetic:
             # equal elements, a spread far below the mean or below the constant
@@ -1144,7 +1075,6 @@ if npu_present()
             @test isapprox(weights[1:40, :], p[1:40, :]; rtol = 1.0e-2, atol = 1.0e-3)
             expected = exact(Array(X)) .+ exact(Array(G)) * reshape(weights, :, N ÷ 4)
             @test isapprox(Float32.(Array(out)), expected; rtol = 1.0e-2, atol = 1.0e-2)
-            @test generic_plans() == length(matmul_plans())
 
             # More arrays than a design has buffers for: the sums are two
             # launches, of which the second reads what the first stored.
@@ -1197,7 +1127,6 @@ if npu_present()
             IRON.reset_run_counts!()
             quiet(run!)
             @test IRON.run_counts().runs == 3 && IRON.run_counts().switches == 3
-            shared_forms() = count(key -> key isa Tuple && first(key) === :shared, collect(keys(IRON.GENERIC_DESIGNS)))
             # The dry run computes nothing: the arrays keep what they hold, and
             # what a launch was to store cannot be read in it.
             fill!(p, -1)
@@ -1218,8 +1147,6 @@ if npu_present()
             end
             @test !IRON.dry_run()
             @test IRON.run_counts().runs == 0 && all(==(-1), Array(p)) && Array(z) == Z
-            # It is compiled for every width of tile its launches can have.
-            IRON.ON_TILES[] || @test length(design.kinds) == 4 && design.rows == 128 && shared_forms() == 3
             @test quiet(() -> IRON.shared(run!, design)) == separate
             IRON.reset_run_counts!()
             for _ in 1:3
@@ -1227,8 +1154,6 @@ if npu_present()
             end
             counts = IRON.run_counts()
             @test counts.runs == 9 && counts.switches == 0 && counts.fallbacks == 0
-            # A launch has one plan, on a compiled form of the design.
-            IRON.ON_TILES[] || @test length(PLANS) == 6 && count(IRON.on_shared, values(PLANS)) == 3 && shared_forms() == 3
             # Another size of the same kinds is another sequence on the design,
             # and tiles of another width another compiled form of it, which is
             # there since the design was made.
@@ -1240,7 +1165,6 @@ if npu_present()
             x3, z3 = NPUArray(X3), NPUArray{T}(undef, d, 40)
             quiet(() -> IRON.shared(() -> (@fuse z3 .= T.(layernorm(unit * x3))), design; strict = true))
             @test isapprox(Float32.(Array(z3)), layernorm(exact(X3)); rtol = 1.0e-2, atol = 1.0e-2)
-            IRON.ON_TILES[] || @test shared_forms() == 3 && count(IRON.on_shared, values(PLANS)) == 5
 
             # A kind that was not recorded runs as outside the scope, on a
             # design of its own, and is counted; with `strict` it is an error.
@@ -1251,10 +1175,7 @@ if npu_present()
             @test Array(doubled) == T.(2 .* exact(X))
             counts = IRON.run_counts()
             @test counts.runs == 2 && counts.fallbacks == 1 && counts.switches == 2
-            @test_throws (
-                IRON.ON_TILES[] ? "the dry run recorded no launch whose tile kernels compute" :
-                    "the dry run did not record a product with the function"
-            ) IRON.shared(double!, design; strict = true)
+            @test_throws "the dry run recorded no launch whose tile kernels compute" IRON.shared(double!, design; strict = true)
             # So does what the tiles of the design do not hold: a `softmax` of
             # 100 rows that is stored as `Float32`.
             W4, Y4 = ints(100, d) ./ T(8), ints(d, N) ./ T(8)
@@ -1269,7 +1190,6 @@ if npu_present()
             @test isapprox(outside, softmax(exact(W4) * exact(Y4); dims = 1); rtol = 1.0e-3, atol = 1.0e-6)
             # A design with the kinds of both takes the new kind too.
             more = quiet(() -> IRON.SharedDesign(double!, design))
-            IRON.ON_TILES[] || @test length(more.kinds) == 5 && length(design.kinds) == 4
             fill!(doubled, 0)
             IRON.reset_run_counts!()
             @test quiet(() -> IRON.shared(() -> (double!(); run!()), more; strict = true)) == separate
@@ -1282,7 +1202,6 @@ if npu_present()
             a5, b5, c5, o5 = NPUArray(A5), NPUArray(B5), NPUArray(v5), NPUArray{T}(undef, 64, 32)
             partial!() = @fuse o5 .= T.(relu.(a5 * b5 .+ c5))
             small = quiet(() -> IRON.SharedDesign(partial!))
-            IRON.ON_TILES[] || @test small.rows == 64 && small.remainder && !design.remainder
             # The first design has no code for such a size, so there the
             # launch runs on a design of its own.
             IRON.reset_run_counts!()
@@ -1295,7 +1214,6 @@ if npu_present()
             # The same in a design with tiles of 128 rows, next to a kind of
             # that many.
             tall = quiet(() -> IRON.SharedDesign(() -> (partial!(); normalize!())))
-            IRON.ON_TILES[] || @test tall.rows == 128 && tall.remainder
             fill!(o5, zero(T))
             fill!(z, zero(T))
             quiet(() -> IRON.shared(() -> (partial!(); normalize!()), tall; strict = true))
@@ -1317,14 +1235,12 @@ if npu_present()
                     end for _ in 1:2
                 ]
             )
-            @test all(results) && (IRON.ON_TILES[] || length(fetch(making).kinds) == 6)
             IRON.empty_plans!()
-            @test shared_forms() == 0
         end
 
         @testset "fused functions on a shared design of tile kernels" begin
             IRON.empty_plans!()
-            Base.ScopedValues.with(IRON.ON_TILES => true, IRON.FUSE_PASS => true) do
+            Base.ScopedValues.with(IRON.FUSE_PASS => true) do
                 T = BFloat16
                 d, N = 128, 16
                 X, W1, B1, W2 = ints(d, N), ints(d, d) ./ T(8), ints(d), ints(d, d) ./ T(8)
@@ -1390,7 +1306,7 @@ if npu_present()
             IRON.empty_plans!()
             # The designs of `src/linalg` refuse this where the size is not whole tiles.
             for pass in (false, true), n in (33, 64)
-                Base.ScopedValues.with(IRON.ON_TILES => true, IRON.FUSE_PASS => pass) do
+                Base.ScopedValues.with(IRON.FUSE_PASS => pass) do
                     S = ints(n, n)
                     s, c = NPUArray(S), NPUArray{BFloat16}(undef, n, n)
                     product = exact(S) * exact(S)
@@ -1426,7 +1342,7 @@ if npu_present()
             near(got, want) = all(abs.(Float32.(Array(got)) .- want) .<= abs.(want) ./ 128 .+ 1.0f-5 * maximum(abs, want))
             # As statements of the queue, and as lists of stages of the pass over typed code.
             for pass in (false, true)
-                Base.ScopedValues.with(IRON.ON_TILES => true, IRON.FUSE_PASS => pass) do
+                Base.ScopedValues.with(IRON.FUSE_PASS => pass) do
                     design = quiet() do
                         IRON.SharedDesign() do
                             h, (l, m) = NPUArray(noise(M, 16)), results(16)
@@ -1454,20 +1370,22 @@ if npu_present()
         end
         @testset "stages on tile kernels" begin
             IRON.empty_plans!()
-            on_tile_kernels(f) = Base.ScopedValues.with(f, IRON.ON_TILES => true)
             noise(dims...) = BFloat16.(randn(rng, Float32, dims...) ./ 4)
-            # What `f` of the arrays gives on the designs of `src/linalg` and
-            # `src/nn`, what it gives on tile kernels, and the launches of
-            # those: the cores run the same code on the same numbers.
+            # What `f` gives of the arrays as the host has them in `Float32`, what
+            # it gives on the NPU, and the kernels of its launches.
             function both(f, arrays...)
+                host = f(map(a -> a isa AbstractArray ? Float32.(a) : a, arrays)...)
+                return host, on_npu(f, arrays...)...
+            end
+            function on_npu(f, arrays...)
                 given = map(a -> a isa AbstractArray ? NPUArray(a) : a, arrays)
-                old = quiet(() -> Array(f(given...)))
-                IRON.empty_plans!()
-                new = quiet(() -> on_tile_kernels(() -> Array(f(given...))))
+                new = quiet(() -> Array(f(given...)))
                 launches = collect(Iterators.flatten(values(IRON.SCHEDULES)))
                 IRON.empty_plans!()
-                return old, new, [l.tiles === nothing ? nothing : [IRON.written_kernel(s.kernel.f) for s in l.tiles.stages] for l in launches]
+                return new, [[IRON.written_kernel(s.kernel.f) for s in l.tiles.stages] for l in launches]
             end
+            # The NPU's result is the host's to the precision of `BFloat16` operands.
+            like_host(host, new) = isapprox(Float32.(new), Float32.(host); rtol = 2.0e-2)
             # A core for which Peano puts two lock instructions too close (see
             # `close_locks`): the network's design is built with the flag that
             # keeps them apart, or its results are wrong.
@@ -1486,7 +1404,7 @@ if npu_present()
                 h = exact(BFloat16.(relu.(W2 * h .+ b2)))
                 expected = softmax((W3 * h .+ b3) .* 0.5f0; dims = 1)
                 for _ in 1:4
-                    @test isapprox(quiet(() -> on_tile_kernels(() -> Array(scaled(given..., factors...)))), expected; rtol = 2.0e-2)
+                    @test isapprox(quiet(() -> Array(scaled(given..., factors...))), expected; rtol = 2.0e-2)
                 end
                 IRON.empty_plans!()
             end
@@ -1511,7 +1429,7 @@ if npu_present()
                     weights = [BFloat16.(rand(rng, -4:4, sizes[i + 1], sizes[i])) ./ BFloat16(32) for i in 1:3]
                     biases = [noise(M) for M in sizes[2:end]]
                     x = noise(sizes[1], 64)
-                    _, new, launches = both(dense_bf, x, weights[1], biases[1], weights[2], biases[2], weights[3], biases[3])
+                    new, launches = on_npu(dense_bf, x, weights[1], biases[1], weights[2], biases[2], weights[3], biases[3])
                     h = foldl(1:2; init = Float32.(x)) do h, i
                         relu.(Float32.(weights[i]) * h .+ Float32.(biases[i]))
                     end
@@ -1521,7 +1439,7 @@ if npu_present()
                 for (K, M, L) in ((784, 256, 64), (784, 300, 100))
                     x, W1, W2 = (rand(rng, Int8(-7):Int8(7), size...) for size in ((K, 64), (M, K), (L, M)))
                     b1, b2 = rand(rng, Int32(-99):Int32(99), M), rand(rng, Int32(-99):Int32(99), L)
-                    _, new, launches = both(dense_i8, x, W1, b1, W2, b2)
+                    new, launches = on_npu(dense_i8, x, W1, b1, W2, b2)
                     h = rounded.(relu.(Int32.(W1) * Int32.(x) .+ b1))
                     @test new == rounded.(Int32.(W2) * Int32.(h) .+ b2) && length(only(launches)) == 2
                 end
@@ -1534,16 +1452,16 @@ if npu_present()
                     (512, 128, 1024, IRON.fused_columns!), (512, 128, 1, IRON.fused_bands!), (512, 128, 64, IRON.fused_bands_parts!),
                     (100, 100, 100, IRON.fused_bands_parts!), (1000, 64, 64, IRON.fused_bands!), (64, 787, 40, IRON.fused_columns_parts!),
                 ]
-                old, new, launches = both(dense, noise(M, K), noise(K, N), noise(M))
-                @test old == new
+                host, new, launches = both(dense, noise(M, K), noise(K, N), noise(M))
+                @test like_host(host, new)
                 @test launches == [[template]]
             end
             # A number is given when a launch runs: one launch for all of them.
             scaled(W, x, b, s) = @fuse BFloat16.((W * x .+ b) .* s)
             W, x, b = noise(96, 128), noise(128, 64), noise(96)
             for s in (0.37f0, BFloat16(-1.5))
-                old, new, launches = both(scaled, W, x, b, s)
-                @test old == new
+                host, new, launches = both(scaled, W, x, b, s)
+                @test like_host(host, new)
                 @test launches == [[IRON.fused_bands_parts!]]
             end
             # Functions of columns: in the tile of the product, and of longer
@@ -1558,8 +1476,8 @@ if npu_present()
                     (64, 64, [IRON.fused_columns!]), (200, 64, passed(IRON.fused_bands_parts!)),
                     (1000, 64, passed(IRON.fused_bands_parts!)), (1024, 1024, passed(IRON.fused_columns!)),
                 ]
-                old, new, launches = both(soft, noise(M, 128), noise(128, N), noise(M))
-                @test old == new
+                host, new, launches = both(soft, noise(M, 128), noise(128, N), noise(M))
+                @test like_host(host, new)
                 @test launches == [templates]
             end
             # Sums of products, whose terms a core adds to one tile of sums:
@@ -1567,11 +1485,11 @@ if npu_present()
             # of the function, and a function of columns.
             residual(U, x, V, p, b) = @fuse BFloat16.(U * x .+ V * p .+ b)
             attention(U, x, V, p) = @fuse BFloat16.(softmax(U * x .+ V * p; dims = 1))
-            old, new, launches = both(residual, noise(128, 128), noise(128, 64), noise(128, 512), noise(512, 64), noise(128))
-            @test old == new
+            host, new, launches = both(residual, noise(128, 128), noise(128, 64), noise(128, 512), noise(512, 64), noise(128))
+            @test like_host(host, new)
             @test launches == [[IRON.fused_sum_columns!]]
-            old, new, launches = both(attention, noise(128, 128), noise(128, 256), noise(128, 128), noise(128, 256))
-            @test old == new
+            host, new, launches = both(attention, noise(128, 128), noise(128, 256), noise(128, 128), noise(128, 256))
+            @test like_host(host, new)
             @test launches == [[IRON.fused_sum_columns!]]
             # Terms whose weights have 784 and 512 columns, for which parts of
             # the first alone leave the second without a step: no other
@@ -1579,7 +1497,7 @@ if npu_present()
             # of `BFloat16`.
             for N in (16, 1000)
                 given = (noise(10, 784), noise(784, N), noise(10, 512), noise(512, N), noise(10))
-                z = quiet(() -> on_tile_kernels(() -> Array(residual(map(NPUArray, given)...))))
+                z = quiet(() -> Array(residual(map(NPUArray, given)...)))
                 launches = collect(Iterators.flatten(values(IRON.SCHEDULES)))
                 @test [[IRON.written_kernel(s.kernel.f) for s in l.tiles.stages] for l in launches] == [[IRON.fused_sum_columns!]]
                 U, x, V, p, b = map(a -> Float32.(a), given)
@@ -1593,13 +1511,13 @@ if npu_present()
             # holds whole tiles. What the product stores for the pass to load
             # is not copied to it before the launch.
             W, x, b = map(NPUArray, (noise(200, 128), noise(128, 64), noise(200)))
-            quiet(() -> on_tile_kernels(() -> soft(W, x, b)))
+            quiet(() -> soft(W, x, b))
             launch = only(l.plan[] for l in Iterators.flatten(values(IRON.SCHEDULES))).launch
             stand_ins = findall(!isnothing, launch.padded)
             @test launch.stores[stand_ins] == [true] && launch.loads[stand_ins] == [false]
             IRON.empty_plans!()
             # Without a pass no array is copied.
-            quiet(() -> on_tile_kernels(() -> dense(W, x, b)))
+            quiet(() -> dense(W, x, b))
             launch = only(l.plan[] for l in Iterators.flatten(values(IRON.SCHEDULES))).launch
             @test all(isnothing, launch.padded)
             IRON.empty_plans!()
@@ -1616,7 +1534,7 @@ if npu_present()
                 A, B = rand(rng, Int8(-9):Int8(9), M, K), rand(rng, Int8(-9):Int8(9), K, N)
                 y = NPUArray{Int32}(undef, M, N)
                 Base.ScopedValues.with(IRON.DENSE_FORM => form) do
-                    quiet(() -> on_tile_kernels(() -> product!(y, NPUArray(A), NPUArray(B))))
+                    quiet(() -> product!(y, NPUArray(A), NPUArray(B)))
                 end
                 @test Array(y) == Int32.(A) * Int32.(B)
                 launch = only(Iterators.flatten(values(IRON.SCHEDULES)))
@@ -1637,7 +1555,7 @@ if npu_present()
                 A, B = rand(rng, Int8(-9):Int8(9), M, K), rand(rng, Int8(-9):Int8(9), K, N)
                 y = NPUArray{Int32}(undef, M, N)
                 Base.ScopedValues.with(IRON.DENSE_FORM => form) do
-                    quiet(() -> on_tile_kernels(() -> product!(y, NPUArray(A), NPUArray(B))))
+                    quiet(() -> product!(y, NPUArray(A), NPUArray(B)))
                 end
                 @test Array(y) == Int32.(A) * Int32.(B)
                 @test [s.kernel.f for s in only(Iterators.flatten(values(IRON.SCHEDULES))).tiles.stages] == [IRON.fused_bands_groups!]
@@ -1650,7 +1568,7 @@ if npu_present()
                 A, B = rand(rng, Int8(-9):Int8(9), M, 128), rand(rng, Int8(-9):Int8(9), 128, 4096)
                 y = NPUArray{Int32}(undef, M, 4096)
                 Base.ScopedValues.with(IRON.DENSE_FORM => IRON.DenseForm(64, 64, 64, :groups, 64)) do
-                    quiet(() -> on_tile_kernels(() -> product!(y, NPUArray(A), NPUArray(B))))
+                    quiet(() -> product!(y, NPUArray(A), NPUArray(B)))
                 end
                 @test Array(y) == Int32.(A) * Int32.(B)
                 @test [s.grid for s in only(Iterators.flatten(values(IRON.SCHEDULES))).tiles.stages] == [(4, cld(M, 64))]
@@ -1665,7 +1583,7 @@ if npu_present()
                 weights = [rand(rng, Int8(-9):Int8(9), sizes[i + 1], sizes[i]) for i in 1:3]
                 x = rand(rng, Int8(-9):Int8(9), sizes[1], N)
                 results = [NPUArray{Int8}(undef, n, N) for n in sizes[2:4]]
-                quiet(() -> on_tile_kernels(() -> three_layers!(results..., map(NPUArray, weights)..., NPUArray(x))))
+                quiet(() -> three_layers!(results..., map(NPUArray, weights)..., NPUArray(x)))
                 @test all(l -> l.tiles !== nothing, Iterators.flatten(values(IRON.SCHEDULES)))
                 for (W, result, shift) in zip(weights, results, (7, 5, 7))
                     x = shift_round_saturate.(Int8, Int32.(W) * Int32.(x), shift)
@@ -1683,8 +1601,8 @@ if npu_present()
                 sums = Int32.(A) * Int32.(B)
                 y, z = NPUArray{Int32}(undef, M, N), NPUArray{Int8}(undef, M, N)
                 Base.ScopedValues.with(IRON.DENSE_FORM => held) do
-                    quiet(() -> on_tile_kernels(() -> product!(y, NPUArray(A), NPUArray(B))))
-                    quiet(() -> on_tile_kernels(() -> scaled!(z, NPUArray(A), NPUArray(B), NPUArray(c))))
+                    quiet(() -> product!(y, NPUArray(A), NPUArray(B)))
+                    quiet(() -> scaled!(z, NPUArray(A), NPUArray(B), NPUArray(c)))
                 end
                 @test Array(y) == sums
                 @test Array(z) == shift_round_saturate.(Int8, max.(sums .+ c, Int32(0)), 7)
@@ -1701,7 +1619,7 @@ if npu_present()
                 b, c = rand(rng, Int32(-999):Int32(999), M), rand(rng, Int32(-99):Int32(99), 200)
                 h, z = NPUArray{Int8}(undef, M, 128), NPUArray{Int8}(undef, 200, 128)
                 Base.ScopedValues.with(IRON.DENSE_FORM => held) do
-                    quiet(() -> on_tile_kernels(() -> two_layers!(z, h, NPUArray(A), NPUArray(x), NPUArray(b), NPUArray(C), NPUArray(c))))
+                    quiet(() -> two_layers!(z, h, NPUArray(A), NPUArray(x), NPUArray(b), NPUArray(C), NPUArray(c)))
                 end
                 want = shift_round_saturate.(Int8, max.(Int32.(A) * Int32.(x) .+ b, Int32(0)), 7)
                 @test Array(h) == want && Array(z) == shift_round_saturate.(Int8, Int32.(C) * Int32.(want) .+ c, 5)
@@ -1715,7 +1633,7 @@ if npu_present()
                 A, B = BFloat16.(rand(rng, -4:4, M, K) ./ 8), BFloat16.(rand(rng, -4:4, K, N) ./ 8)
                 y = NPUArray{Float32}(undef, M, N)
                 Base.ScopedValues.with(IRON.DENSE_FORM => IRON.DenseForm(64, 32, 64, :groups)) do
-                    quiet(() -> on_tile_kernels(() -> product!(y, NPUArray(A), NPUArray(B))))
+                    quiet(() -> product!(y, NPUArray(A), NPUArray(B)))
                 end
                 @test Array(y) == Float32.(A) * Float32.(B)
                 launch = only(Iterators.flatten(values(IRON.SCHEDULES)))
@@ -1732,8 +1650,8 @@ if npu_present()
                 sums = Int32.(A) * Int32.(B)
                 y, z = NPUArray{Int32}(undef, M, N), NPUArray{Int8}(undef, M, N)
                 Base.ScopedValues.with(IRON.DENSE_FORM => overlapping) do
-                    quiet(() -> on_tile_kernels(() -> product!(y, NPUArray(A), NPUArray(B))))
-                    quiet(() -> on_tile_kernels(() -> scaled!(z, NPUArray(A), NPUArray(B), NPUArray(c))))
+                    quiet(() -> product!(y, NPUArray(A), NPUArray(B)))
+                    quiet(() -> scaled!(z, NPUArray(A), NPUArray(B), NPUArray(c)))
                 end
                 @test Array(y) == sums
                 @test Array(z) == shift_round_saturate.(Int8, max.(sums .+ c, Int32(0)), 7)
@@ -1748,7 +1666,7 @@ if npu_present()
                 y = NPUArray{Float32}(undef, 128, N)
                 W <: MX && Kp == 56 && continue # not whole chunks
                 Base.ScopedValues.with(IRON.DENSE_FORM => IRON.DenseForm(64, tn, Kp, :groups)) do
-                    quiet(() -> on_tile_kernels(() -> product!(y, A, NPUArray(B))))
+                    quiet(() -> product!(y, A, NPUArray(B)))
                 end
                 @test isapprox(Array(y), Float32.(Float64.(Array(A)) * Float64.(B)); rtol = 1.0e-5)
                 @test IRON.written_kernel(only(only(Iterators.flatten(values(IRON.SCHEDULES))).tiles.stages).kernel.f) == IRON.fused_bands_groups!
@@ -1768,7 +1686,7 @@ if npu_present()
                     ), s in (1.7f0, 2000.0f0, 0.0f0)
                 W1, b1, W2, b2, x = noise(H, K), noise(H), noise(M, H), noise(M), noise(K, N)
                 h, p = NPUArray{BFloat16}(undef, H, N), NPUArray{Float32}(undef, M, N)
-                quiet(() -> on_tile_kernels(() -> classes!(p, h, map(NPUArray, (x, W1, b1, W2, b2))..., s)))
+                quiet(() -> classes!(p, h, map(NPUArray, (x, W1, b1, W2, b2))..., s))
                 want = softmax((Float64.(W2) * Float64.(Array(h)) .+ Float64.(b2)) .* s; dims = 1)
                 @test isapprox(Array(p), want; atol = 2.0e-3)
                 found = [IRON.written_kernel(stage.kernel.f) for l in Iterators.flatten(values(IRON.SCHEDULES)) for stage in l.tiles.stages]
@@ -1788,8 +1706,8 @@ if npu_present()
                 sums = Int32.(A) * Int32.(B)
                 y, z = NPUArray{Int32}(undef, M, N), NPUArray{Int8}(undef, M, N)
                 Base.ScopedValues.with(IRON.DENSE_FORM => form) do
-                    quiet(() -> on_tile_kernels(() -> product!(y, NPUArray(A), NPUArray(B))))
-                    quiet(() -> on_tile_kernels(() -> narrowed!(z, NPUArray(A), NPUArray(B), NPUArray(c))))
+                    quiet(() -> product!(y, NPUArray(A), NPUArray(B)))
+                    quiet(() -> narrowed!(z, NPUArray(A), NPUArray(B), NPUArray(c)))
                 end
                 @test Array(y) == sums
                 @test Array(z) == shift_round_saturate.(Int8, max.(sums .+ c, Int32(0)), 7)
@@ -1802,7 +1720,7 @@ if npu_present()
             for (T, M, K, N) in ((BFloat16, 83, 641, 30), (BFloat16, 101, 272, 333), (Int8, 61, 810, 333))
                 A, B = T.(rand(rng, -4:4, M, K)), T.(rand(rng, -4:4, K, N))
                 y = NPUArray{T === Int8 ? Int32 : Float32}(undef, M, N)
-                quiet(() -> on_tile_kernels(() -> product!(y, NPUArray(A), NPUArray(B))))
+                quiet(() -> product!(y, NPUArray(A), NPUArray(B)))
                 @test Array(y) == Int32.(A) * Int32.(B)
                 launch = only(Iterators.flatten(values(IRON.SCHEDULES)))
                 @test only(launch.tiles.stages).kernel.f == IRON.fused_columns_parts!
@@ -1818,8 +1736,8 @@ if npu_present()
                 sums = Int32.(A) * Int32.(B)
                 y, z = NPUArray{Int32}(undef, M, N), NPUArray{Int8}(undef, M, N)
                 for t in Int32[-8388607, 2143289345, 16777217, 0], s in Int32[3, -5]
-                    quiet(() -> on_tile_kernels(() -> shifted!(y, NPUArray(A), NPUArray(B), t)))
-                    quiet(() -> on_tile_kernels(() -> times!(z, NPUArray(A), NPUArray(B), s)))
+                    quiet(() -> shifted!(y, NPUArray(A), NPUArray(B), t))
+                    quiet(() -> times!(z, NPUArray(A), NPUArray(B), s))
                     @test Array(y) == sums .+ t
                     @test Array(z) == shift_round_saturate.(Int8, sums .* s, 6)
                 end
@@ -1833,7 +1751,7 @@ if npu_present()
             for M in (4160, 4100)
                 A, B = rand(rng, Int8(-9):Int8(9), M, 128), rand(rng, Int8(-9):Int8(9), 128, 16)
                 y = NPUArray{Int32}(undef, M, 16)
-                quiet(() -> on_tile_kernels(() -> product!(y, NPUArray(A), NPUArray(B))))
+                quiet(() -> product!(y, NPUArray(A), NPUArray(B)))
                 @test Array(y) == Int32.(A) * Int32.(B)
                 stage = only(only(Iterators.flatten(values(IRON.SCHEDULES))).tiles.stages)
                 @test IRON.deals_in_turn(IRON.plan_launch(stage.kernel; sizes = ((M, 16), (M, 128), (128, 16)), stage.grid, stage.integers))
@@ -1845,8 +1763,8 @@ if npu_present()
                 h2 = BFloat16.(relu.(W2 * h1 .+ b2))
                 softmax(W3 * h2 .+ b3; dims = 1)
             end
-            old, new, launches = both(mlp, noise(128, 256), noise(512, 128), noise(512), noise(128, 512), noise(128), noise(10, 128), noise(10))
-            @test old == new
+            host, new, launches = both(mlp, noise(128, 256), noise(512, 128), noise(512), noise(128, 512), noise(128), noise(10, 128), noise(10))
+            @test like_host(host, new)
             @test launches == [[IRON.fused_columns!, IRON.fused_columns_parts!, IRON.fused_spread_columns!]]
             # A shared design of tile kernels: the kernels of a dry run with
             # few columns run the launches of more columns, on one design.
@@ -1858,7 +1776,7 @@ if npu_present()
             inputs = Dict(N => NPUArray(noise(128, N)) for N in (16, 64))
             expected = Dict(N => quiet(() -> Array(layers(inputs[N], weights...))) for N in (16, 64))
             IRON.empty_plans!()
-            on_tile_kernels() do
+            let
                 design = quiet(() -> IRON.SharedDesign(() -> layers(inputs[16], weights...)))
                 @test occursin("tile kernels", sprint(show, design))
                 IRON.reset_run_counts!()
@@ -1890,7 +1808,7 @@ if npu_present()
                 # Each element of each stage against the host's on what the device
                 # stored of the stages before it, to a step of `BFloat16`.
                 near(got, want) = all(abs.(Float32.(got) .- want) .<= abs.(want) ./ 128 .+ 1.0f-5 * maximum(abs, want))
-                on_tile_kernels() do
+                let
                     design = quiet(() -> IRON.SharedDesign(() -> stages(batches[16], given..., 1.0f0)))
                     for (N, x) in batches
                         h, l, added, product = quiet(() -> IRON.shared(() -> map(Array, stages(x, given..., 0.5f0)), design; strict = true))
@@ -1906,8 +1824,8 @@ if npu_present()
             # Layers whose weights have no number of columns in common: tiles
             # of one size for all, in parts that overlap.
             for (N, templates) in [(1, [IRON.fused_bands_parts!, IRON.fused_bands_parts!, IRON.fused_columns_parts!]), (1024, [IRON.fused_bands_groups!, IRON.fused_bands_groups!, IRON.fused_columns_parts!])]
-                old, new, launches = both(mlp, noise(784, N), noise(512, 784), noise(512), noise(512, 512), noise(512), noise(10, 512), noise(10))
-                @test old == new
+                host, new, launches = both(mlp, noise(784, N), noise(512, 784), noise(512), noise(512, 512), noise(512), noise(10, 512), noise(10))
+                @test like_host(host, new)
                 @test launches == [templates]
             end
             # Designs on some of the columns of the array, over its columns and
@@ -1919,8 +1837,8 @@ if npu_present()
                     )
                 K, M1, M2, M3 = sizes
                 arrays = (noise(K, N), noise(M1, K), noise(M1), noise(M2, M1), noise(M2), noise(M3, M2), noise(M3))
-                old, new, launches = Base.ScopedValues.with(() -> both(mlp, arrays...), IRON.TILE_COLUMNS => cols)
-                @test old == new
+                host, new, launches = Base.ScopedValues.with(() -> both(mlp, arrays...), IRON.TILE_COLUMNS => cols)
+                @test like_host(host, new)
                 @test template in reduce(vcat, launches)
             end
             # Convolutions with their functions and pooling, whose weights the
@@ -1930,18 +1848,17 @@ if npu_present()
                 BFloat16.(maxpool(relu.(conv(h, w2) .+ b2), (2, 2)))
             end
             for N in (3, 64)
-                old, new, launches = both(lenet, noise(28, 28, 1, N), noise(5, 5, 1, 6), noise(1, 1, 6), noise(5, 5, 6, 16), noise(1, 1, 16))
-                @test old == new
+                host, new, launches = both(lenet, noise(28, 28, 1, N), noise(5, 5, 1, 6), noise(1, 1, 6), noise(5, 5, 6, 16), noise(1, 1, 16))
+                @test like_host(host, new)
                 @test launches == [[IRON.fused_conv!, IRON.fused_conv!]]
             end
             # The cores of one design hold four images of both convolutions,
             # whose tiles share memory.
             given = map(NPUArray, (noise(28, 28, 1, 1000), noise(5, 5, 1, 6), noise(1, 1, 6), noise(5, 5, 6, 16), noise(1, 1, 16)))
-            old = quiet(() -> Array(lenet(given...)))
-            IRON.empty_plans!()
-            new = quiet(() -> on_tile_kernels(() -> Array(lenet(given...))))
+            host = lenet(map(a -> Float32.(Array(a)), given)...)
+            new = quiet(() -> Array(lenet(given...)))
             stages = only(l.tiles for l in Iterators.flatten(values(IRON.SCHEDULES))).stages
-            @test old == new
+            @test like_host(host, new)
             @test [s.grid for s in stages] == [(250,), (250,)]
             IRON.empty_plans!()
             # They hold eight images of one of these and two of the other. The
@@ -1949,7 +1866,7 @@ if npu_present()
             whole(dims...) = BFloat16.(rand(rng, -2:2, dims...))
             arrays = (whole(16, 16, 1, 1000), whole(5, 5, 1, 16), whole(1, 1, 16), whole(5, 5, 16, 16), whole(1, 1, 16))
             given = map(NPUArray, arrays)
-            new = quiet(() -> on_tile_kernels(() -> Array(lenet(given...))))
+            new = quiet(() -> Array(lenet(given...)))
             stages = only(l.tiles for l in Iterators.flatten(values(IRON.SCHEDULES))).stages
             @test [s.grid for s in stages] == [(125,), (500,)]
             @test new == lenet(map(exact, arrays)...)

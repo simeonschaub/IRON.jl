@@ -67,9 +67,9 @@ The products run when the function returns. Errors appear there too.
 
 ## What a fused function holds
 
-This section holds with `IRON.FUSE_PASS` and `IRON.ON_TILES` both on, which
-they are by default; without them a function under `@fuse` holds any code,
-and what it collected also runs as soon as the host needs one of the arrays.
+This section holds with `IRON.FUSE_PASS` on, which it is by default; without
+it a function under `@fuse` holds any code, and what it collected also runs
+as soon as the host needs one of the arrays.
 
 A function under `@fuse` holds:
 
@@ -187,8 +187,15 @@ What you need to know:
 - The result of `softmax`, `sum` and `maximum` is `Float32`.
 - A column of up to 64 rows, or up to 128 for a result with at least 16
   columns, is in one tile, and the core that holds it reduces it as part of
-  the product. A longer column is spread over several cores, and takes
-  further passes through the cores, in the same launch.
+  the product. A longer column takes a pass of its own through the cores,
+  in the same launch, as long as a core has room for the kernel of the
+  product next to that pass. How long a column that allows depends on the
+  product: 3680 rows where the first factor has up to 512 columns and the
+  batch is 64 or more, 2912 rows for a first factor of 2048 columns at a
+  batch of 16, 2368 rows for one of 784 columns and a single column of the
+  batch. A longer column is an error that gives the bytes a core would need
+  and has: compute the product with `@fuse` then, and the function of its
+  columns on the host.
 - `layernorm` of a product stored as `BFloat16` takes columns of at most 128
   rows. Stored as `Float32` it takes longer ones, in a pass of their own.
 - A probability is within a relative 2e-5 of the exact softmax, and the
@@ -203,16 +210,16 @@ weights of the product that reads the result, since
 elements far from zero is the hard case for its accuracy; the docstring of
 [`layernorm`](@ref) has the bound.
 
-It pays to compute a softmax in the cores when there are many classes. For a
-784-512-512 network with an output layer of that many classes, stored into
-existing arrays (minimum of 20 calls):
+A softmax of many classes is no faster in the cores than on the host. It is
+about even at 1000 classes, and slower at 2048, where the columns take a pass
+of their own. For a 784-512-512 network with an output layer of that many
+classes at a batch of 4096, stored into existing arrays (minimum of 20 calls,
+`softmax` of NNlib on the host, Julia with 2 threads):
 
-| classes, batch | logits only | softmax in the cores | softmax on the host |
-|----------------|-------------|----------------------|---------------------|
-| 10, 4096       | 7.4 ms      | 7.9 ms               | 8.4 ms              |
-| 1000, 1024     | 5.1 ms      | 5.8 ms               | 10.4 ms             |
-| 1000, 4096     | 18.3 ms     | 19.2 ms              | 40 ms               |
-| 4096, 4096     | 42 ms       | 53 ms                | 154 ms              |
+| classes | logits only | softmax in the cores | softmax on the host |
+|---------|-------------|----------------------|---------------------|
+| 1000    | 9.1 ms      | 16.1 ms              | 15.1 ms             |
+| 2048    | 13.0 ms     | 52 ms                | 40 ms               |
 
 ## Sums of products
 

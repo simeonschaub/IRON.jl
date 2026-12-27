@@ -295,9 +295,8 @@ The code of `core` does not fit the program memory of its tile, by `bytes` bytes
 for such a design. Only the code can shrink, so a design needs less of it in a
 core: fewer or smaller functions in a worker. A core of a launch of
 [`@fuse`](@ref) holds the code of all its products or convolutions with the
-functions fused into them. Products whose shape-generic design is too large run
-on one made for their sizes, and convolutions that are too much together run as
-shorter launches; what is still too much is this error.
+functions fused into them. Stages whose kernels are too much code together run
+as shorter launches; what is still too much is this error.
 """
 struct ProgramOverflow <: Exception
     core::String
@@ -866,6 +865,6 @@ function run_sequence!(
 end
 
 # Submit a run of a compiled design or a sequence on `arrays`, writing and reading
-# those that `writes` and `reads` say, without waiting for it: how the plans launch.
+# those that `writes` and `reads` say, without waiting for it.
 submit!(c::CompiledProgram, arrays, writes, reads) = launch_design!(c, collect(Any, arrays), writes, reads)
 submit!(s::Sequence, arrays, writes, reads) = run_sequence!(s, collect(Any, arrays), writes, reads)

@@ -10,7 +10,6 @@ fuse_relu(x) = max(x, zero(x))
 
 # What `f()` gives where the stages of `@fuse` that tile kernels have a kernel
 # for are calls of those.
-on_tile_kernels(f) = Base.ScopedValues.with(f, IRON.ON_TILES => true)
 
 # Whether `sequence` waits for the transfers of every channel in the order in which they were
 # started, for all of them, and never has more buffer descriptors in use than a shim tile has.
@@ -133,7 +132,7 @@ end
 end
 
 # States the designs of `src/linalg` and `src/nn` and the queue of statements.
-Base.ScopedValues.@with IRON.ON_TILES => false IRON.FUSE_PASS => false @testset "a run of products and convolutions as IR" begin
+Base.ScopedValues.@with IRON.FUSE_PASS => false @testset "a run of products and convolutions as IR" begin
     host(T, dims...) = IRON.NPUArray{T, length(dims)}(nothing, zeros(T, dims...))
     lazy(f, args...) = Broadcast.broadcasted(f, args...)
     function layer(c, W, h, f)
@@ -204,18 +203,8 @@ Base.ScopedValues.@with IRON.ON_TILES => false IRON.FUSE_PASS => false @testset 
     @test arrays == [1, 2, 4, 5, 6, 3] && numbers == [1]
     @test [(s.arrays, s.arguments) for s in local_stages] == [((1, 2, 3), [6]), ((4, 3, 5), [6, -1])]
 
-    # The launches of the run as the queue has them: the softmax of the last
-    # product, which is computed in one tile, takes a launch of its own.
-    run, found = IRON.run_ir(ops)
-    @test [length(IRON.stages(run, RegionIR.region(run, l, :body))) for l in found] == [3, 1]
-    given, values, scheduled = IRON.schedule(ops)
-    @test all(splat(===), zip(given, arrays_of_run)) && values == Any[0.5f0]
-    @test [l.statements for l in scheduled] == [1:3, 4:4] && all(l -> l.tiles === nothing, scheduled)
-    @test [l.arrays for l in scheduled] == [[1, 2, 4, 5, 6, 7, 8, 3], [7, 6, 10, 9]] && scheduled[1].numbers == [1]
-    @test [s.arrays for s in scheduled[2].stages] == [(1, 2, 3)] && scheduled[2].stages[1].fused === ops[4].fused
-    @test last(IRON.schedule(ops)) === scheduled
     # Tile kernels run it as one launch, each stage as a call of a kernel.
-    on_tile_kernels() do
+    let
         run, found = IRON.run_ir(ops)
         body_kinds(l) = [string(RegionIR.kind(run, op)) for op in RegionIR.ops(run, RegionIR.region(run, l, :body))]
         @test map(body_kinds, found) == [[fill("nputile.stage", 4); "core.yield"]]
@@ -243,15 +232,13 @@ Base.ScopedValues.@with IRON.ON_TILES => false IRON.FUSE_PASS => false @testset 
     IRON.fuse!(together)
     IRON.partition!((ir, members) -> true, together)
     @test any(contains("what an earlier stage of its launch stores"), problems(together))
-    @test length(last(IRON.run_ir(dependent))) == 2
     # A tile kernel loads the arguments of a function as it loads the
     # operands: where the stage before left them.
-    @test on_tile_kernels(() -> length(last(IRON.run_ir(dependent)))) == 1
+    @test length(last(IRON.run_ir(dependent))) == 1
     # What an expression queues, as IR, without running it.
     printed(f) = (io = IOBuffer(); IRON.@device_code_npu io = io f(); String(take!(io)))
     shown = printed(() -> @fuse h1 .= fuse_relu.(W1 * x .+ b1))
-    @test occursin("npu.launch", shown) && occursin("npu.matmul", shown)
-    @test occursin("nputile.stage", on_tile_kernels(() -> printed(() -> @fuse h1 .= fuse_relu.(W1 * x .+ b1))))
+    @test occursin("npu.launch", shown) && occursin("nputile.stage", shown)
     @test_throws "has no defined contents" Array(h1)
     @test occursin("queues no matrix products", printed(() -> nothing))
     @test_throws "is in an `@fuse` expression" @fuse(printed(() -> nothing))
@@ -283,7 +270,16 @@ end
     softmax_of(b) = q -> IRON.column_softmax(IRON.unevaluated.(lazy(+, q, b))).broadcast
     # The calls of tile kernels of the launches of a run: template, tiles and grid.
     constant(stage) = only(T for T in stage.kernel.argtypes.parameters if T <: IRON.NPUTile.Constant).parameters[2]
-    launches(statements) = on_tile_kernels(() -> IRON.launches_of(statements))
+    launches(statements) = IRON.launches_of(statements)
+    # What `f` gives, or `nothing` where tile kernels compute no launch for it.
+    function taken(f)
+        try
+            return f()
+        catch e
+            (e isa ErrorException && startswith(e.msg, "IRON: the NPU does not compute")) || rethrow()
+            return nothing
+        end
+    end
     calls(statements) = [
         launch.tiles === nothing ? nothing : [(s.kernel.f, constant(s), s.grid) for s in launch.tiles.stages]
             for launch in launches(statements)
@@ -369,8 +365,8 @@ end
     W, x, b = host(BFloat16, 512, 128), host(BFloat16, 128, N), host(BFloat16, 512)
     dense = layer(host(BFloat16, 512, N), W, x, biased(b))
     @test calls([dense]) == [[(IRON.fused_bands_parts!, (64, 16, 64, 0, 64), (4, 8))]]
-    # Its launch has stages of tile kernels where those compute the products.
-    @test (only(IRON.launches_of([dense])).tiles === nothing) == !IRON.ON_TILES[]
+    # Its launch is none that a shared design refuses.
+    @test !only(IRON.launches_of([dense])).fallback
     # A result of one column is computed on the cores of four, and takes no
     # more transfers than one of four columns.
     function parts(stage, sizes...)
@@ -495,7 +491,7 @@ end
     @test_throws "at most 32 bits" launches([IRON.Statement(wide, host(Float64, M, N), IRON.MatMul(W, h), given)])
     # The launches of a run are kept for the columns and rows of the array that
     # the scope gives them and for a form that it sets: each of these changes them.
-    on_tile_kernels() do
+    let
         kept() = last(IRON.schedule([product]))
         usual = kept()
         @test kept() === usual
@@ -527,9 +523,9 @@ end
         W8, h8 = host(Int8, M, K), host(Int8, K, N)
         fused8, _, arguments8 = IRON.fuse(Broadcast.instantiate(lazy(identity, IRON.MatMul(W8, h8))))
         launch = Base.ScopedValues.with(IRON.DENSE_FORM => form) do
-            only(launches([IRON.Statement(fused8, host(Int32, M, N), IRON.MatMul(W8, h8), arguments8)]))
+            taken(() -> only(launches([IRON.Statement(fused8, host(Int32, M, N), IRON.MatMul(W8, h8), arguments8)])))
         end
-        launch.tiles === nothing && continue
+        launch === nothing && continue
         product8 = only(launch.tiles.stages)
         plan = IRON.plan_launch(product8.kernel; sizes = ((M, N), (M, K), (K, N)), product8.grid, product8.integers)
         inner = product8.kernel.arrays[2:3]
@@ -586,7 +582,7 @@ end
         inner = product8.kernel.arrays[2:3]
         @test all(m -> m.access.arg != inner[1] || m.padded[2] == K, mappings) && all(m -> m.access.arg != inner[2] || m.padded[1] == K, mappings)
         # Parts that are not evenly apart are of no such kernel.
-        @test (K - 112) % (step + 8) != 0 && overlapping(step + 8) === nothing
+        @test (K - 112) % (step + 8) != 0 && taken(() -> overlapping(step + 8)) === nothing
     end
     # A group of columns is one tile of `x`, or its halves or quarters.
     for tn in (8, 16, 32, 40, 48, 64), Kp in 16:2:128
@@ -638,10 +634,10 @@ end
         W8, h8 = host(Int8, M, K), host(Int8, K, N)
         fused8, _, arguments8 = IRON.fuse(Broadcast.instantiate(lazy(q -> max(q, Int32(0)), IRON.MatMul(W8, h8))))
         product8 = IRON.Statement(fused8, host(Int32, M, N), IRON.MatMul(W8, h8), arguments8)
-        tiles_of(launch) = launch.tiles === nothing ? nothing : IRON.kernel_tiles(only(launch.tiles.stages).kernel)[1:3]
+        tiles_of(launch) = IRON.kernel_tiles(only(launch.tiles.stages).kernel)[1:3]
         ranked = IRON.typed_forms(Int8, Int8, M, K, N, nothing, typemax(Int))
         fitting = findfirst(ranked) do form
-            Base.ScopedValues.with(() -> tiles_of(only(launches([product8]))), IRON.DENSE_FORM => form) !== nothing
+            Base.ScopedValues.with(() -> taken(() -> tiles_of(only(launches([product8])))), IRON.DENSE_FORM => form) !== nothing
         end
         @test fitting > 1 && tiles_of(only(launches([product8]))) == (ranked[fitting].tm, ranked[fitting].tn, ranked[fitting].Kp)
         # A core has the code of `fused_bands_groups!` once, which calls it in
@@ -811,7 +807,7 @@ end
         ir, = IRON.record_run(whole_columns(10, 1024))
         IRON.fuse!(ir)
         members = IRON.stages(ir)
-        found = on_tile_kernels(() -> IRON.fused_launch(ir, members, first(IRON.localize([IRON.stage_info(ir, s) for s in members])); rows))
+        found = IRON.fused_launch(ir, members, first(IRON.localize([IRON.stage_info(ir, s) for s in members])); rows)
         return IRON.over_rows(IRON.TileKernel[only(stage).kernel for stage in found])
     end
     @test asked == (true, false)
@@ -823,7 +819,7 @@ end
         IRON.fuse!(ir)
         members = IRON.stages(ir)
         infos = first(IRON.localize([IRON.stage_info(ir, s) for s in members]))
-        seconds(Kp, rows) = on_tile_kernels() do
+        seconds(Kp, rows) = let
             Base.ScopedValues.with(IRON.DENSE_FORM => IRON.DenseForm(16, 16, Kp, :spread), IRON.TILE_ROWS => rows) do
                 IRON.launch_seconds(IRON.fused_launch(ir, members, infos))
             end

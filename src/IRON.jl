@@ -205,7 +205,7 @@ export Worker, acquire!, release!
 export Runtime, start!, link!, drain!, await!, free!, Program
 export generate_mlir
 export NPUArray, @allowscalar
-export @fuse, MatMul, mul!, matmul_program, matmul_transposed_program
+export @fuse, MatMul, mul!, matmul_transposed_program
 export shift_round_saturate, layernorm
 export QuantizedMatrix
 
@@ -214,7 +214,7 @@ public compile, run!, instructions, close_design!, CompiledProgram, Sequence, En
 public KernelError, FifoHandle, vreduce_add, vfma, reduce_lanes, on_host, run_counts, reset_run_counts!, SharedDesign, shared, dry_run, synchronize, @sync, stream, Stream
 public inverse_sqrt, logistic, erf, erfc
 public MicrofloatFormat, microfloat_format, mlir_eltype
-public precompile_classes, SHAPE_GENERIC, empty_plans!
+public empty_plans!
 export @npu, @tile
 public NPUTile, @device_code_tiles, @device_code_structured, @device_code_design, @device_code_sequence, @device_code_npu, program_memory
 

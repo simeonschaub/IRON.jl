@@ -16,7 +16,7 @@ const B = BFloat16
 function through_pass(name, f, args...)
     println("=== ", name)
     flush(stdout)
-    Base.ScopedValues.with(IRON.ON_TILES => true, IRON.FUSE_PASS => true) do
+    Base.ScopedValues.with(IRON.FUSE_PASS => true) do
         try
             code = IRON.fused_code(f, args...)
             foreach(stage -> println("  ", stage), code.stages)

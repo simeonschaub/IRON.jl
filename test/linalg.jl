@@ -3,18 +3,14 @@
 # toolchain or an NPU: the arrays have no device buffer behind them, and the checks
 # are on expressions, layouts and the generated MLIR.
 
-using IRON: Statement, launch_stages, MatMulStage, MatMul, Epilogue, unevaluated, nargs, fuse, lazy_product,
-    fuse_products, row_layout, column_layout, inner_layout,
-    inner_layouts, narrowing, pack_arguments!
+using IRON: Statement, MatMul, Epilogue, unevaluated, nargs, fuse, lazy_product,
+    fuse_products, narrowing
 using IRON: QuantizedMatrix, chunk_columns, chunk_rows, chunked, unchunked, stored_size,
-    chunk_storage, chunk_values, operand_family, acctype, core_bytes, write_arguments!
+    chunk_storage, chunk_values, operand_family, acctype, core_bytes
 
 # A product as it is queued, and the layouts of a launch of such statements,
 # which read them as the stages of their IR.
 statement(fused, c, a, b, arguments) = Statement(fused, c, MatMul(a, b), collect(Any, arguments))
-launch_layout(statements; kwargs...) = IRON.launch_layout(launch_stages(statements); kwargs...)
-generic_layout(statements) = IRON.generic_layout(launch_stages(statements))
-is_staged(statements) = IRON.is_staged(launch_stages(statements))
 
 import NNlib
 using NNlib: relu
@@ -34,12 +30,6 @@ function queued(f)
     end
 end
 launch_ranges(statements) = [launch.statements for launch in last(IRON.schedule(statements))]
-# What the designs of products do where tile kernels do something else,
-# whatever the session's switch says.
-on_old_designs(f) = Base.ScopedValues.with(f, IRON.ON_TILES => false)
-# Whether tile kernels run every launch of `statements`.
-on_tiles_only(statements) =
-    Base.ScopedValues.with(() -> all(launch -> launch.tiles !== nothing, last(IRON.schedule(statements))), IRON.ON_TILES => true)
 
 # The conversion of a product to `BFloat16`, as a destination of `BFloat16`
 # records it.
@@ -245,11 +235,6 @@ end
     @test string(fused) == "Epilogue(BFloat16(min(relu(x), a1)))" && nargs(fused) == 1
     @test only(arguments) === 6.0f0 && IRON.runtime_arguments(BFloat16, 6.0) === nothing
     @test IRON.runtime_arguments(Int8, 6.0f0) === nothing && IRON.runtime_arguments(IRON.Conv, 6.0f0) === nothing
-    # Its bits take the place of two elements of the column of an argument, the
-    # low half first.
-    column = zeros(BFloat16, 6)
-    IRON.float32_bits!(column, 6.0f0)
-    @test reinterpret(Float32, column) == fill(6.0f0, 3)
     # A number of the type of the vector arguments is taken at run time: a new
     # value is the same function.
     fused, _, arguments = fuse(lazy(*, lazy(+, p, bias), BFloat16(0.5)))
@@ -302,24 +287,6 @@ end
 end
 
 @testset "layout of products on the array" begin
-    # Rows: the work of the busiest core first, then the padding.
-    @test row_layout(512, 16:16:64) == (bands = 1, cols = 8, tilerows = 64)
-    @test row_layout(4096, 16:16:64) == (bands = 8, cols = 8, tilerows = 64)
-    @test row_layout(10, 16:16:64) == (bands = 1, cols = 1, tilerows = 16)
-    @test row_layout(100, 16:16:64) == (bands = 1, cols = 7, tilerows = 16)
-    @test row_layout(300, 16:16:32) == (bands = 3, cols = 7, tilerows = 16)
-    @test row_layout(300, 16:16:64) == (bands = 1, cols = 7, tilerows = 48)
-    @test column_layout(1024, 1:64) == (n = 64, rows = 4, N = 1024)
-    @test column_layout(1000, 1:64) == (n = 50, rows = 4, N = 1000)
-    @test column_layout(7, 1:64) == (n = 2, rows = 4, N = 8)
-    # Three rows of cores without padding rather than four with.
-    @test column_layout(4095, 1:64) == (n = 39, rows = 3, N = 4095)
-    @test_throws "at most" column_layout(256 * 4 * 64 + 1, 1:64)
-    @test inner_layout(BFloat16, 784) == (k = 64, K = 784)
-    @test inner_layout(BFloat16, 513) == (k = 64, K = 514)
-    @test inner_layout(BFloat16, 20) == (k = 64, K = 64)
-    @test inner_layout(Int8, 1024) == (k = 64, K = 1024)
-    @test inner_layout(Int8, 100) == (k = 8, K = 104)
 
     # The layers of an MLP as one launch: the hidden activations are used where
     # they are, the 10-row last layer runs on one column with padded copies.
@@ -331,112 +298,27 @@ end
         statement(nothing, h1, W1, x, NPUArray[]), statement(nothing, h2, W2, h1, NPUArray[]),
         statement(nothing, logits, W3, h2, NPUArray[]),
     ]
-    layout, padded = launch_layout(ops)
-    @test (layout.m, layout.k, layout.n, layout.rows) == (64, 64, 64, 4)
-    @test [(s.M, s.bands, s.cols, s.tilerows, s.K, s.N, s.out) for s in layout.stages] ==
-        [(512, 1, 8, 64, 784, 1024, BFloat16), (512, 1, 8, 64, 512, 1024, BFloat16), (64, 1, 1, 16, 512, 1024, Float32)]
-    # x, h1 and h2 are each one buffer of the design wherever they appear.
-    @test [(s.a, s.b, s.c) for s in layout.stages] == [(1, 2, 3), (4, 3, 5), (6, 5, 7)]
-    @test all(p -> p.a === p.b === p.c === nothing, padded[1:2])
-    # A Float32 result among BFloat16 ones takes two elements of a tile each.
-    @test padded[3].a == (64, 512) && padded[3].b === nothing && padded[3].c == (32, 1024)
     @test IRON.run_key(ops) == IRON.run_key(copy(ops))
     @test IRON.run_key(ops) != IRON.run_key(ops[[1, 3]])
 
     # Float32 results alone are accumulated in place, in tiles of their own type.
     c = host_array(Float32, 512, 1024)
-    layout, padded = launch_layout([statement(nothing, c, W2, h1, NPUArray[])])
-    @test only(layout.stages).tilerows == 64 && only(padded).c === nothing
 
     # Layers of other heights share the launch's tiles: on fewer columns, and in
     # blocks that overlap where the height is not a multiple of the tile's.
     narrow, small = host_array(BFloat16, 256, 1024), host_array(BFloat16, 100, 1024)
     Wn, Ws = host_array(BFloat16, 256, 512), host_array(BFloat16, 100, 256)
-    layout, padded = launch_layout(
-        [ops[1], statement(nothing, narrow, Wn, h1, NPUArray[]), statement(nothing, small, Ws, narrow, NPUArray[])]
-    )
-    @test [(s.M, s.bands, s.cols, s.tilerows) for s in layout.stages] == [(512, 1, 8, 64), (256, 1, 4, 64), (100, 1, 2, 64)]
-    @test all(p -> p.a === p.b === p.c === nothing, padded)
-    @test row_layout(256, 16:16:64) == (bands = 1, cols = 8, tilerows = 32)
-    layout, padded = launch_layout([statement(nothing, host_array(Float32, 300, 1000), host_array(BFloat16, 300, 784), host_array(BFloat16, 784, 1000), NPUArray[])])
-    @test (layout.m, layout.n, layout.rows) == (48, 50, 4)
-    @test only(layout.stages).M == 300 && only(padded) == (a = nothing, b = nothing, c = nothing, intermediate = nothing, blockrows = 300, mc = 48)
 
     # What cannot share a launch: a result that the next product would read from
     # a padded copy, other numbers of columns, other element types.
     odd = host_array(BFloat16, 33, 1024)
     Wo, Wn = host_array(BFloat16, 33, 512), host_array(BFloat16, 512, 33)
-    @test launch_layout([statement(nothing, odd, Wo, h1, NPUArray[])])[2][1].c == (48, 1024)
-    @test launch_layout([statement(nothing, odd, Wo, h1, NPUArray[]), statement(nothing, h2, Wn, odd, NPUArray[])]) === nothing
-    @test launch_layout([ops[1], statement(nothing, host_array(Float32, 512, 512), W2, W2, NPUArray[])]) === nothing
     i8 = host_array(Int8, 64, 64)
-    @test launch_layout([ops[1], statement(nothing, host_array(Int32, 64, 64), i8, i8, NPUArray[])]) === nothing
-    @test_throws "stored as Float32" launch_layout([statement(nothing, host_array(Int32, 512, 1024), W2, h1, NPUArray[])])
     square = host_array(BFloat16, 33, 33)
-    @test_throws "both operands" launch_layout([statement(nothing, host_array(Float32, 33, 33), square, square, NPUArray[])])
     # A plain `Int8` product has a design with a buffer for each operand; a
     # matrix that is both is one buffer, of a staged design.
     i8, j8 = host_array(Int8, 128, 128), host_array(Int8, 128, 128)
-    @test !is_staged([statement(nothing, host_array(Int32, 128, 128), i8, j8, NPUArray[])])
     squared = [statement(nothing, host_array(Int32, 128, 128), i8, i8, NPUArray[])]
-    @test is_staged(squared)
-    layout, padded = launch_layout(squared)
-    @test only(layout.stages).a == only(layout.stages).b == 1 && only(layout.stages).c == 2
-    @test only(padded).a === only(padded).b === only(padded).c === nothing
-end
-
-@testset "staged matmul design" begin
-    hidden = epilogue_of(x -> unevaluated.(BFloat16.(relu.(x .+ host_array(BFloat16, 64)))))
-    output = epilogue_of(x -> unevaluated.(x .+ host_array(BFloat16, 64)))
-    stages = [
-        MatMulStage(; M = 80, bands = 1, cols = 3, tilerows = 32, K = 100, N = 64, fused = hidden, out = BFloat16, a = 1, b = 2, c = 3, arguments = 6),
-        MatMulStage(; M = 64, bands = 2, cols = 1, tilerows = 16, K = 80, N = 64, fused = output, out = Float32, a = 4, b = 3, c = 5, arguments = 7),
-    ]
-    program = matmul_program(BFloat16, stages; m = 32, n = 16, rows = 2)
-    mlir = generate_mlir(program)
-
-    # 2 x 3 cores for two products; the buffers are the products' operands,
-    # results and arguments, the Float32 result in rows of half the tile. The
-    # first product's result is the second's B.
-    @test count("aie.core", mlir) == 6
-    @test program.argtypes == [
-        Tile{BFloat16, Tuple{80, 100}}, Tile{BFloat16, Tuple{100, 64}}, Tile{BFloat16, Tuple{80, 64}},
-        Tile{BFloat16, Tuple{64, 80}}, Tile{Float32, Tuple{32, 64}},
-        Tile{BFloat16, Tuple{80, 64}}, Tile{BFloat16, Tuple{64, 64}},
-    ]
-    # The third block of the first product's 80 rows starts 32 rows before the
-    # end, in A as in the result.
-    @test occursin(r"static_offset = 48 : i32, static_sizes = array<i64: 1, 1, 64, 32>[^\n]*memref<100x80xbf16>", mlir)
-    @test occursin(r"static_offset = 48 : i32, static_sizes = array<i64: 1, 1, 64, 32>[^\n]*memref<64x80xbf16>", mlir)
-    # Each core has a Float32 tile to accumulate in and a tile for the arguments.
-    @test count(r"aie\.buffer.*scratch\d_1.*memref<1x16x32xf32>", mlir) == 6
-    @test count(r"aie\.buffer.*scratch\d_2.*memref<1x1x32xbf16>", mlir) == 6
-    # A band of A goes out as a chain: the arguments, the whole tiles, and a last
-    # tile that overlaps them where K is not a multiple of k.
-    @test count("aie.next_bd", mlir) >= 3 * 2 + 2 * 2
-    # The cores narrow the first product and send the bits of the second.
-    @test occursin(r"arith\.truncf .*vector<16xf32>.* to vector<16xbf16>", mlir)
-    @test occursin(r"vector\.bitcast .*vector<16xf32>.* to vector<32xbf16>", mlir)
-    @test occursin(r"arith\.maxsi .*vector<16xi32>", mlir)
-
-    # One product, as `mul!` runs it: three buffers, no function.
-    plain = matmul_program(BFloat16, 512, 128, 256)
-    @test plain.argtypes ==
-        [Tile{BFloat16, Tuple{512, 128}}, Tile{BFloat16, Tuple{128, 256}}, Tile{Float32, Tuple{512, 256}}]
-    @test count("aie.core", generate_mlir(plain)) == 32
-
-    stage(; kwargs...) = MatMulStage(; M = 512, bands = 1, cols = 8, tilerows = 64, K = 64, N = 256, out = Float32, a = 1, b = 2, c = 3, kwargs...)
-    @test_throws "must cover" matmul_program(BFloat16, [stage(; M = 600)])
-    @test_throws "must cover" matmul_program(BFloat16, [stage(; M = 501)])
-    @test_throws "whole blocks" matmul_program(BFloat16, [stage(; M = 500, tilerows = 32), stage(; out = BFloat16, c = 4)])
-    @test_throws "at most 32" matmul_program(BFloat16, [stage(), stage(; out = BFloat16, c = 4)])
-    @test_throws "K of at least" matmul_program(BFloat16, [stage(; K = 32)])
-    @test_throws "N a multiple" matmul_program(BFloat16, [stage(; N = 100)])
-    @test_throws "buffer of arguments" matmul_program(BFloat16, [stage(; fused = hidden, out = BFloat16)])
-    @test_throws "is used as" matmul_program(BFloat16, [stage(), stage(; K = 128)])
-    @test_throws "without gaps" matmul_program(BFloat16, [stage(; c = 5)])
-    @test_throws "bytes of a core's" matmul_program(BFloat16, [stage(; tilerows = 64)]; m = 128)
-    @test_throws "at least one" matmul_program(BFloat16, MatMulStage[])
 end
 
 @testset "fused exp" begin
@@ -447,12 +329,6 @@ end
     @test string(fused) == "Epilogue(exp(x))" && IRON.result_eltype(fused, Float32) === Float32
     @test IRON.EXP_RANGE == (-87.0f0, 88.0f0)
     @test isfinite(exp(IRON.EXP_RANGE[2])) && !issubnormal(exp(IRON.EXP_RANGE[1]))
-    mlir = generate_mlir(matmul_program(BFloat16, 512, 64, 256; fused, out = Float32))
-    @test !occursin("math.exp", mlir)
-    @test occursin(r"arith\.shli .*vector<16xi32>", mlir)
-    @test occursin("dense<0x4B400000>", mlir) && occursin("dense<0.693124175>", mlir)
-    # 6 products for x * log2(e), 1 + 3 * 3 for the polynomial, in each core.
-    @test count("vector.fma", mlir) >= 32 * 16
 end
 
 # What a softmax is made of, on one column of 16 Float32: the largest lane and the
@@ -587,38 +463,14 @@ end
         W = host_array(BFloat16, M, 128); f = fuse(softmax(unevaluated.(MatMul(W, h) .+ host_array(BFloat16, M))).broadcast);
         statement(f[1], out(M), W, h, f[3])
     )
-    layout, _ = launch_layout([soft(10)])
-    @test (only(layout.stages).bands, only(layout.stages).cols, only(layout.stages).tilerows) == (1, 1, 16)
-    layout, _ = launch_layout([soft(100 - 36)])
-    @test (only(layout.stages).bands, only(layout.stages).cols, only(layout.stages).tilerows) == (1, 1, 64)
     hidden = statement(narrowed_product(), host_array(BFloat16, 128, 256), host_array(BFloat16, 128, 128), h, NPUArray[])
-    layout, _ = launch_layout([hidden, soft(32)])
-    @test (layout.stages[2].cols, layout.stages[2].tilerows) == (1, 32)
-    @test launch_layout([hidden, soft(40)]) === nothing
 
-    # The design: every core of the first column of the array has the function,
-    # and a larger stack for the vectors of a column.
-    stage = MatMulStage(; M = 16, bands = 1, cols = 1, tilerows = 16, K = 128, N = 256, fused, out = Float32, a = 1, b = 2, c = 3, arguments = 4)
-    mlir = generate_mlir(matmul_program(BFloat16, [stage]; m = 16))
-    @test count("aie.core", mlir) == 4
-    @test count("stack_size = $(IRON.COLUMN_STACK)", mlir) == 4
-    @test !occursin("arith.divf", mlir) && !occursin("math.exp", mlir)
-    # 16 for the exponential, 15 for the reciprocal and 8 for the product.
-    @test count("vector.fma", mlir) >= 4 * (16 + 15 + 8)
-    # The least exponent, as the bits its magnitude is compared by.
-    @test occursin("dense<$(reinterpret(Int32, -IRON.SOFTMAX_FLOOR))>", mlir)
     wide = epilogue_of(x -> unevaluated.(x ./ sum(x; dims = 1)); M = 40)
-    @test_throws "of the 32 rows of its tile" matmul_program(
-        BFloat16, [MatMulStage(; M = 32, bands = 1, cols = 1, tilerows = 32, K = 128, N = 256, fused = wide, out = Float32, a = 1, b = 2, c = 3)]; m = 32,
-    )
-    @test_throws "of the 32 rows of its tile" matmul_program(
-        BFloat16, [MatMulStage(; M = 64, bands = 2, cols = 1, tilerows = 32, K = 128, N = 256, fused = epilogue_of(x -> unevaluated.(x ./ sum(x; dims = 1)); M = 32), out = Float32, a = 1, b = 2, c = 3)]; m = 32,
-    )
 end
 
 @testset "functions of columns longer than a tile" begin
     using NNlib: softmax
-    using IRON: ColumnPass, ColumnStage, split_columns, stage_code, access_pattern, positions
+    using IRON: split_columns, access_pattern, positions
 
     # The function as two: of the elements, which the product's cores apply,
     # and of the columns of that.
@@ -641,107 +493,16 @@ end
     scaled = epilogue_of(x -> unevaluated.(softmax(unevaluated.(x .+ host_array(BFloat16, 1000))) .* BFloat16(2)); M = 1000)
     @test_throws "numbers after its first reduction" split_columns(scaled)
 
-    # The product is stored in whole blocks of 32 rows and kept in the launch;
-    # the pass takes the tallest blocks that a tile of B holds whole columns of.
-    geometry(M; kwargs...) = (
-        (layout, padded) = launch_layout([soft(M; kwargs...)]); s = only(layout.stages);
-        (s.tilerows, s.cols, s.columns.rows, s.columns.block, s.columns.columns, s.columns.cols, only(padded).intermediate)
-    )
-    @test geometry(65) == (32, 3, 65, 32, 64, 2, (96, 1024))
-    @test geometry(100) == (32, 4, 100, 128, 16, 4, (128, 1024))
-    @test geometry(1000) == (32, 8, 1000, 1024, 2, 8, (1024, 1024))
-    @test geometry(4096) == (32, 8, 4096, 512, 4, 8, (4096, 1024))
-    @test geometry(3000) == (32, 8, 3000, 512, 4, 8, (3072, 1024))
-    @test geometry(2048) == (32, 8, 2048, 2048, 1, 8, (2048, 1024))
-    @test geometry(1000; N = 100) == (32, 8, 1000, 32, 25, 1, (1024, 100))
-    layout, padded = launch_layout([soft(1000)])
-    @test layout.m == 64 && only(layout.stages).out === Float32
-    @test only(layout.stages).fused === elements && only(layout.stages).columns.fused === columns
-    @test only(padded).c == (1024, 1024) && launch_layout([soft(4096)])[2][1].c === nothing
     # Next to other layers, in their launch.
     hidden = statement(narrowed_product(), host_array(BFloat16, 128, 1024), host_array(BFloat16, 128, 128), h, NPUArray[])
-    layout, _ = launch_layout([hidden, soft(1000)])
-    @test layout.stages[1].columns === nothing && layout.stages[2].columns.block == 1024
-    @test_throws "stored as Float32; this one is a product of BFloat16 stored as BFloat16" launch_layout(
-        [soft(100; O = BFloat16, expression = x -> IRON.Unevaluated(Broadcast.broadcasted(BFloat16, softmax(x))))]
-    )
-    @test_throws "takes 2 different functions" launch_layout([soft(100; expression = x -> IRON.Unevaluated(Broadcast.broadcasted(+, softmax(x), host_array(BFloat16, 100))))])
 
     # What a core does: with its columns whole, every reduction and the result
     # from one block; otherwise a block per step, and the padding passed over.
     calls(ex, f) = ex isa Expr ? (ex.head === :call && ex.args[1] === f) + sum(a -> calls(a, f), ex.args; init = 0) : 0
     F = typeof(IRON.hole(soft_of(100)))
-    whole = stage_code(ColumnStage{2, 4, 4, 1, 128, 16, 100, F}, false)
-    @test (calls(whole, :take_block!), calls(whole, :reduce_block!), calls(whole, :store_block!)) == (1, 2, 1)
-    @test occursin("Val(100)", string(whole))
-    # The exponentials are computed once where the core holds the columns: kept
-    # by the reduction that sums them, and scaled for the result.
-    @test IRON.keeps_operand(soft_of(100)) && count("Val(true)", string(whole)) == 2
     @test !IRON.keeps_operand(epilogue_of(x -> unevaluated.(x .- maximum(x; dims = 1)); M = 100))
     @test !IRON.keeps_operand(epilogue_of(x -> unevaluated.(x .+ softmax(x)); M = 100))
-    parts = stage_code(ColumnStage{2, 4, 4, 5, 32, 64, 100, F}, false)
-    @test (calls(parts, :take_block!), calls(parts, :reduce_block!), calls(parts, :store_block!)) == (5, 4, 1)
-    @test occursin("Val(4)", string(parts)) && occursin("1:3", string(parts)) && occursin("1:4", string(parts))
-    @test !occursin("Val(true)", string(parts))
-    idle = stage_code(ColumnStage{0, 4, 4, 5, 32, 64, 100, F}, false)
-    @test calls(idle, :acquire!) == 1 && occursin("1:$(4 * 5 * 4 * 3)", string(idle))
-    @test_throws "needs the cores' buffer" stage_code(ColumnStage{2, 4, 4, 1, 128, 16, 100, F}, true)
 
-    # The design. Each core takes its block from the objects that go to its row
-    # of the array and returns it where it came from: followed here through the
-    # transfers of the host, for whole columns and for blocks.
-    function check_pass(; M, Mc, N, n, cols, block, bands = Mc ÷ (32 * cols), used = cols)
-        q = 32 * n ÷ block
-        pass = ColumnPass(; fused = soft_of(M), rows = M, block, columns = q, cols, out = 4)
-        stage = MatMulStage(; M = 2 * Mc, bands, cols = used, tilerows = 32, K = 64, N, out = Float32, a = 1, b = 2, c = 3, columns = pass)
-        program = matmul_program(BFloat16, [stage]; m = 64, k = 64, n, rows = 4)
-        tile = 32 * n
-        stream(name, arg) = [
-            collect(Iterators.partition(positions(access_pattern(pattern, (Mc, N))), tile)) for t in program.runtime.sequence
-                if t isa IRON.Transfer && t.endpoint.fifo.name == name for (buffer, pattern) in t.parts if buffer == arg
-        ]
-        sent = [reduce(vcat, stream("b_in$r", 3)) for r in 1:4]
-        received = [reduce(vcat, stream("c_out$c", 4)) for c in 1:cols]
-        blocks, rounds = Mc ÷ block, N ÷ (q * 4 * cols)
-        steps = blocks == 1 ? 1 : 3
-        @test all(s -> length(s) == rounds * steps * blocks * cols, sent)
-        @test all(s -> length(s) == rounds * blocks * 4, received)
-        @test sort!(reduce(vcat, reduce(vcat, received))) == 0:(Mc * N - 1)
-        ok = true
-        for round in 1:rounds, r in 1:4, c in 1:cols, b in 1:blocks
-            out = received[c][((round - 1) * blocks + b - 1) * 4 + r]
-            for step in 1:steps
-                ok &= sent[r][(((round - 1) * steps + step - 1) * blocks + b - 1) * cols + c] == out
-            end
-            # Whole columns, or their rows from one block to the next.
-            ok &= out == [(j - 1) * Mc + (b - 1) * block + i - 1 for j in (out[1] ÷ Mc) .+ (1:q) for i in 1:block]
-        end
-        @test ok
-        return program
-    end
-    program = check_pass(; M = 100, Mc = 128, N = 64, n = 16, cols = 1, block = 128)
-    mlir = generate_mlir(program)
-    @test count("aie.core", mlir) == 4 && count("stack_size = $(IRON.COLUMN_STACK)", mlir) == 4
-    @test !occursin("math.exp", mlir) && count("vector.fma", mlir) >= 4 * 2 * (16 + 8)
-    check_pass(; M = 1000, Mc = 1024, N = 1024, n = 64, cols = 8, block = 1024)
-    check_pass(; M = 65, Mc = 96, N = 1024, n = 64, cols = 2, block = 32, bands = 1, used = 3)
-    program = check_pass(; M = 4096, Mc = 4096, N = 1024, n = 64, cols = 8, block = 512)
-    @test length(generate_mlir(program)) > 0
-    check_pass(; M = 3000, Mc = 3072, N = 1024, n = 64, cols = 8, block = 512)
-    check_pass(; M = 2048, Mc = 2048, N = 1024, n = 64, cols = 8, block = 2048)
-    check_pass(; M = 1000, Mc = 1024, N = 100, n = 25, cols = 1, block = 32)
-
-    stage(; kwargs...) = MatMulStage(; M = 256, bands = 4, cols = 1, tilerows = 32, K = 64, N = 64, out = Float32, a = 1, b = 2, c = 3, kwargs...)
-    pass(; kwargs...) = ColumnPass(; fused = soft_of(100), rows = 100, block = 128, columns = 4, cols = 1, out = 4, kwargs...)
-    @test_throws "at most 1023 rows; got 1024 of 2048" matmul_program(
-        BFloat16, [MatMulStage(; M = 4096, bands = 8, cols = 8, tilerows = 32, K = 64, N = 1024, out = Float32, a = 1, b = 2, c = 3, columns = pass(; block = 1024, columns = 2, cols = 8))],
-    )
-    @test_throws "blocks of 256 x 4" matmul_program(BFloat16, [stage(; columns = pass(; block = 256))]; n = 16)
-    @test_throws "uses columns of the array that its product does" matmul_program(BFloat16, [stage(; columns = pass(; cols = 2))]; n = 16)
-    @test_throws "has the 200 rows" matmul_program(BFloat16, [stage(; columns = pass(; rows = 200))]; n = 16)
-    @test_throws "takes no arguments and has one or two reductions" matmul_program(
-        BFloat16, [stage(; columns = pass(; fused = epilogue_of(x -> unevaluated.(x .+ host_array(BFloat16, 64)))))]; n = 16,
-    )
 end
 
 @testset "@fuse outside functions" begin
@@ -953,33 +714,6 @@ overlaid_activation(x) = overlaid_helper(x) - x
     @test IRON.pending() === nothing
 end
 
-@testset "one reading of SHAPE_GENERIC a run" begin
-    @test IRON.shape_generic() == IRON.SHAPE_GENERIC[]
-    saved = IRON.SHAPE_GENERIC[]
-    try
-        for at_start in (true, false)
-            Base.ScopedValues.with(IRON.RUN_SHAPE_GENERIC => at_start) do
-                IRON.SHAPE_GENERIC[] = !at_start
-                @test IRON.shape_generic() == at_start
-            end
-            @test IRON.shape_generic() == !at_start
-        end
-        # A run keeps what it read when it started, in the keys of its
-        # schedule too.
-        W, x, y = host_array(BFloat16, 64, 64), host_array(BFloat16, 64, 64), host_array(Float32, 64, 64)
-        products = [statement(nothing, y, W, x, NPUArray[])]
-        empty!(IRON.SCHEDULES)
-        IRON.SHAPE_GENERIC[] = false
-        Base.ScopedValues.with(IRON.RUN_SHAPE_GENERIC => true) do
-            IRON.schedule(products)
-        end
-        @test only(keys(IRON.SCHEDULES))[1] === true
-    finally
-        IRON.SHAPE_GENERIC[] = saved
-        empty!(IRON.SCHEDULES)
-    end
-end
-
 @testset "plans and designs made by several tasks" begin
     # Tasks that ask for the same entry while it is made get the one that is
     # made, once; a task that asks for another does not wait for it; and what
@@ -1054,7 +788,7 @@ end
     held, done = Channel{Nothing}(1), Channel{Nothing}(1)
     holder = Threads.@spawn @lock IRON.PLANS_LOCK (put!(held, nothing); take!(done))
     take!(held)
-    planning = Threads.@spawn IRON.plan!(launch)
+    planning = Threads.@spawn IRON.tile_plan!(launch, NPUArray[])
     @test finishes(planning) && fetch(planning) === :planned
     put!(done, nothing)
     wait(holder)
@@ -1105,12 +839,6 @@ end
     # The bytes of the arguments as a core finds them: a strip's 8 values twice,
     # down the 8 rows of the strip and along 8 columns.
     values = Int32[i * 1000003 - 7 for i in 1:16]
-    bytes = pack_arguments!(zeros(Int8, 16, 8), values)
-    for strip in 1:2
-        lanes = reinterpret(Int32, vec(bytes[(8 * (strip - 1) + 1):(8 * strip), :]))
-        @test lanes == repeat(values[(8 * (strip - 1) + 1):(8 * strip)], 2)
-    end
-    @test_throws DimensionMismatch pack_arguments!(zeros(Int8, 12, 8), zeros(Int32, 12))
 
     # A plain product keeps the design with taller tiles; anything fused, or
     # several products, are stages of one design with one `k` and one result type.
@@ -1119,10 +847,6 @@ end
         host_array(O, M, N), host_array(Int8, M, K), host_array(Int8, K, N),
         (O === Int8 ? (fused, [host_array(Int32, M)]) : (nothing, NPUArray[]))...,
     )
-    @test !is_staged([quantized(Int32, 512, 512, 1024)])
-    @test is_staged([quantized(Int8, 512, 512, 1024)])
-    @test inner_layouts(Int8, [784, 512, 512]) == [(k = 16, K = 784), (k = 16, K = 512), (k = 16, K = 512)]
-    @test inner_layouts(Int8, [100]) == [(k = 56, K = 112)]
     x0 = host_array(Int8, 784, 1024)
     h1, h2, y = host_array(Int8, 512, 1024), host_array(Int8, 512, 1024), host_array(Int8, 10, 1024)
     network = [
@@ -1130,52 +854,11 @@ end
         op(h2, host_array(Int8, 512, 512), h1, fused, NPUArray[host_array(Int32, 512)]),
         op(y, host_array(Int8, 10, 512), h2, fused, NPUArray[host_array(Int32, 10)]),
     ]
-    layout, padded = launch_layout(network)
-    @test (layout.m, layout.k, layout.n, layout.rows) == (64, 16, 64, 4)
-    # Only the last layer's 10 rows are copied.
-    @test [(p.a, p.b, p.c) for p in padded] == [(nothing, nothing, nothing), (nothing, nothing, nothing), ((64, 512), nothing, (64, 1024))]
-    # An `Int32` result does not share the result FIFOs with `Int8` ones.
-    @test launch_layout([network[1], quantized(Int32, 512, 512, 1024)]) === nothing
-
-    # The design: strips of 8 rows in the cores, the function 16 lanes at a time,
-    # the narrowing 64 at a time with the vector unit set to saturate.
-    stages = [
-        MatMulStage(; M = 128, bands = 1, cols = 2, tilerows = 64, K = 32, N = 64, fused, out = Int8, a = 1, b = 2, c = 3, arguments = 4),
-    ]
-    program = matmul_program(Int8, stages; m = 64, k = 16, n = 32, rows = 2)
-    mlir = generate_mlir(program)
-    @test program.argtypes == [
-        Tile{Int8, Tuple{128, 32}}, Tile{Int8, Tuple{32, 64}}, Tile{Int8, Tuple{128, 64}}, Tile{Int8, Tuple{128, 16}},
-    ]
-    @test count("aie.core", mlir) == 4
-    @test count(r"aie\.buffer.*scratch\d_1.*memref<8x32x8xi32>", mlir) == 4
-    @test count(r"aie\.buffer.*scratch\d_2.*memref<8x1x64xi8>", mlir) == 4
-    # The narrowing is marked as one that has to saturate, which is what makes
-    # `aiecc` set the core up for it.
-    @test count(r"\"aievec\.srs\"\(%\w+, %\w+\) \{saturate\} : \(vector<64xi32>, i32\) -> vector<64xi8>", mlir) == 4
-    @test occursin(r"vector\.bitcast .*vector<64xi8>.* to vector<16xi32>", mlir)
-    @test occursin(r"arith\.maxsi .*vector<16xi32>", mlir)
-    @test !occursin("set.ctrl.reg", mlir)
-    @test !occursin("iron.external_call", mlir)
-    # A design that stores `Int32` does not narrow.
-    plain = generate_mlir(matmul_program(Int8, [MatMulStage(; M = 128, bands = 1, cols = 2, tilerows = 64, K = 32, N = 64, out = Int32, a = 1, b = 2, c = 3)]; m = 64, k = 16, n = 32, rows = 2))
-    @test !occursin("aievec.srs", plain)
-
-    stage(; kwargs...) = MatMulStage(; M = 128, bands = 1, cols = 2, tilerows = 64, K = 32, N = 64, out = Int32, a = 1, b = 2, c = 3, kwargs...)
-    @test_throws "whole tiles" matmul_program(Int8, [stage(; K = 40)]; k = 16, n = 32, rows = 2)
-    @test_throws "whole tiles" matmul_program(Int8, [stage(; M = 100)]; k = 16, n = 32, rows = 2)
-    @test_throws "one element type" matmul_program(Int8, [stage(), stage(; out = Int8, c = 4)]; k = 16, n = 32, rows = 2)
-    @test_throws "whole blocks" matmul_program(Int8, [stage()]; k = 16, n = 16, rows = 4)
-    @test_throws "at most 2 vector arguments" matmul_program(
-        Int8, [stage(; fused = epilogue_of(x -> unevaluated.(x .+ host_array(Int32, 64) .+ host_array(Int32, 64) .+ host_array(Int32, 64)); T = Int8), arguments = 4)]; k = 16, n = 32, rows = 2,
-    )
 
     # A fused function shifts the product right with `>>`: its 16 `Int32` lanes
     # fill a register. There is no `>>>` to fuse.
     quartered = epilogue_of(p -> unevaluated.(shift_round_saturate.(Int8, quarter.(p), 3)); T = Int8)
     @test string(quartered) == "Epilogue(shift_round_saturate(Int8, quarter(x), 3))"
-    mlir = generate_mlir(matmul_program(Int8, [stage(; fused = epilogue_of(p -> unevaluated.(quarter.(p)); T = Int8))]; k = 16, n = 32, rows = 2))
-    @test count(r"arith\.shrsi %\w+, %\w+ : vector<16xi32>", mlir) == 4
     @test_throws "cannot be fused into a matrix product" epilogue_of(p -> unevaluated.((v -> v >>> 2).(p)); T = Int8)
 end
 
@@ -1189,19 +872,7 @@ end
         return QuantizedMatrix{T}(data, (M, K))
     end
 
-    @testset "stack of a core that decodes" begin
-        # What the tiles leave of a core's memory, in whole vectors.
-        stage = MatMulStage(; M = 64, bands = 1, cols = 1, tilerows = 64, K = 64, N = 256, out = Float32, a = 1, b = 2, c = 3)
-        stacks(program) = unique(w.stack_size for w in program.runtime.workers)
-        @test stacks(matmul_program(BFloat16, [stage])) == [IRON.FUSED_STACK]
-        for T in (E4, kinds...)
-            used = core_bytes(T, BFloat16, Float32, 64, 64, 64, 0)
-            @test stacks(matmul_program(BFloat16, [stage]; a = T)) ==
-                [IRON.FUSED_STACK + (IRON.CORE_MEMORY - used) ÷ 64 * 64]
-        end
-        @test core_bytes(MX{E4}, BFloat16, Float32, 64, 64, 64, 1, IRON.COLUMN_STACK) ==
-            core_bytes(MX{E4}, BFloat16, Float32, 64, 64, 64, 1) + 2048
-
+    @testset "the size of a product and the stack of a core" begin
         # A product not yet computed has the size of its result, whatever its
         # operands are stored as.
         w, x = quantized(MX{F4}, 10, 512), host_array(BFloat16, 512, 96)
@@ -1220,58 +891,14 @@ end
 
     @testset "functions of columns and Float32 lanes" begin
         lazy(f, args...) = Broadcast.instantiate(Broadcast.broadcasted(f, args...))
-        stacks(program) = unique(w.stack_size for w in program.runtime.workers)
         x, bias = host_array(BFloat16, 512, 256), host_array(BFloat16, 10)
-        # The design of one fused product, as a plan makes it.
-        function design(bc, W, O)
-            fused, product, arguments = fuse(bc)
-            @test product.a === W && product.b === x
-            op = statement(fused, host_array(O, 10, 256), W, x, arguments)
-            layout, _ = launch_layout([op])
-            s = only(layout.stages)
-            stage = MatMulStage(;
-                s.M, s.bands, s.cols, s.tilerows, s.K, s.N, s.fused, s.out, s.a, s.b, s.c,
-                arguments = isempty(arguments) ? 0 : 4,
-            )
-            program = matmul_program(
-                BFloat16, [stage]; layout.m, layout.k, layout.n, layout.rows, a = layout.a, b = layout.b,
-            )
-            return fused, layout, program
-        end
         for W in (host_array(E4, 10, 512), quantized(Packed{F4}, 10, 512), quantized(MX{F6}, 10, 512))
             TA = eltype(W)
             p = MatMul(W, x)
-            # The softmax of the last layer of a network, computed by the cores
-            # that decode its weights.
-            fused, layout, program = design(NNlib.softmax(IRON.unevaluated.(p .+ bias); dims = 1).broadcast, W, Float32)
-            @test IRON.reduces_columns(fused) && layout.a === TA && only(layout.stages).tilerows == 16
-            used = core_bytes(TA, BFloat16, Float32, layout.m, layout.k, layout.n, 1, IRON.COLUMN_STACK)
-            @test used <= IRON.CORE_MEMORY
-            @test stacks(program) == [IRON.COLUMN_STACK + (IRON.CORE_MEMORY - used) ÷ 64 * 64]
-            mlir = generate_mlir(program)
-            @test count("aie.core", mlir) == 4 && count("stack_size = $(only(stacks(program)))", mlir) == 4
-            # A sum of columns broadcast with the product again, and functions of
-            # `Float32` lanes, stored as they are or narrowed.
-            powers = IRON.unevaluated.(exp.(p))
-            fused, _, program = design(lazy(/, powers, sum(powers; dims = 1)), W, Float32)
-            @test IRON.reduces_columns(fused) && count("aie.core", generate_mlir(program)) == 4
-            fused, _, program = design(lazy(/, p, lazy(exp, p)), W, Float32)
-            @test !IRON.reduces_columns(fused) && occursin("aie.core", generate_mlir(program))
-            fused, _, program = design(lazy(BFloat16, lazy(*, lazy(inv, lazy(exp, p)), 0.25f0)), W, BFloat16)
-            @test occursin("aie.core", generate_mlir(program))
+            # A function of `Float32` lanes is one of the product.
+            @test IRON.unevaluated.(exp.(p)) isa IRON.Unevaluated
             # The product has the size of its result.
             @test size(p) == (10, 256)
-        end
-        # Columns of more rows than a tile go through a pass of their own after
-        # the product, which a microfloat per byte in A leaves as it is.
-        tall(W) = fuse(NNlib.softmax(IRON.unevaluated.(MatMul(W, x) .+ host_array(BFloat16, 100)); dims = 1).broadcast)
-        fused, _, arguments = tall(host_array(E4, 100, 512))
-        layout, padded = launch_layout([statement(fused, host_array(Float32, 100, 256), host_array(E4, 100, 512), x, arguments)])
-        @test layout.a === E4 && only(layout.stages).columns isa IRON.ColumnPass
-        @test only(padded).intermediate !== nothing
-        for (W, B) in ((quantized(MX{F6}, 100, 512), x), (host_array(BFloat16, 100, 512), host_array(E4, 512, 256)))
-            fused, product, arguments = fuse(NNlib.softmax(IRON.unevaluated.(MatMul(W, B) .+ host_array(BFloat16, 100)); dims = 1).broadcast)
-            @test_throws "its pass uses B's FIFO" launch_layout([statement(fused, host_array(Float32, 100, 256), W, B, arguments)])
         end
     end
 
@@ -1351,66 +978,14 @@ end
         @test occursin("Packed", sprint(show, MIME"text/plain"(), lazy_product(quantized(Packed{F4}, 100, 70), x)))
     end
 
-    @testset "layout" begin
-        # A microfloat that fills a byte is laid out like BFloat16, in tiles of
-        # whole runs of 32 codes and with K a multiple of 4 bytes.
+    @testset "how the weights are stored" begin
         x = host_array(BFloat16, 784, 1024)
-        c = host_array(Float32, 512, 1024)
-        layout, padded = launch_layout([statement(nothing, c, host_array(E4, 512, 784), x, NPUArray[])])
-        @test (layout.m, layout.k, layout.n, layout.rows, layout.a, layout.b) == (64, 64, 64, 4, E4, BFloat16)
-        @test only(padded).a === only(padded).b === only(padded).c === nothing
-        layout, padded = launch_layout(
-            [statement(nothing, host_array(Float32, 100, 30), host_array(E4, 100, 70), host_array(BFloat16, 70, 30), NPUArray[])]
-        )
-        @test layout.m == 32 && only(layout.stages).M == 100 && only(layout.stages).K == 72
-        @test only(padded).a == (100, 72) && only(padded).b == (72, 30)
-        layout, padded = launch_layout(
-            [statement(nothing, host_array(Float32, 48, 64), host_array(E4, 48, 64), host_array(BFloat16, 64, 64), NPUArray[])]
-        )
-        @test layout.m == 32 && only(layout.stages).tilerows == 32 && only(padded).a === nothing
-
-        # Chunks are used as they are stored: bands of 64 rows, one per core, and
-        # the other operand and the result padded to them.
+        # With the last band stored as the last rows, the bands are blocks
+        # that overlap and the result is written where it is.
         for T in kinds
-            layout, padded = launch_layout([statement(nothing, c, quantized(T, 512, 784), x, NPUArray[])])
-            @test (layout.m, layout.k, layout.n, layout.a) == (64, 64, 64, T)
-            @test only(padded).a === only(padded).b === only(padded).c === nothing
-            s = only(layout.stages)
-            @test (s.M, s.bands, s.cols, s.tilerows, s.K, s.N) == (512, 1, 8, 64, 784, 1024)
-
-            small = statement(nothing, host_array(Float32, 100, 30), quantized(T, 100, 70), host_array(BFloat16, 70, 30), NPUArray[])
-            layout, padded = launch_layout([small])
-            s = only(layout.stages)
-            K = stored_size(T, (100, 70))[2]
-            # With the last band stored as the last rows, the bands are blocks
-            # that overlap and the result is written where it is.
-            rows = IRON.end_aligned(T, 100) ? 100 : 128
             @test IRON.end_aligned(T, 100) == (T <: Packed) && IRON.end_aligned(T, 96)
-            @test (s.M, s.bands, s.cols, s.tilerows, s.K, s.N) == (rows, 1, 2, 64, K, 30)
-            @test only(padded) == (
-                a = nothing, b = (K, 30), c = rows == 100 ? nothing : (128, 30), intermediate = nothing,
-                blockrows = 100, mc = 64,
-            )
-
-            # As B, its columns are those of the design, in tiles of whole chunks.
-            other = statement(nothing, host_array(Float32, 30, 70), host_array(BFloat16, 30, 100), quantized(T, 100, 70), NPUArray[])
-            layout, padded = launch_layout([other])
-            s = only(layout.stages)
-            @test (layout.b, s.K, s.N) == (T, rows, K) && layout.n % chunk_columns(T, 64) == 0
-            # The last band is then the last tile along K, which overlaps.
-            @test only(padded).a == (rows == 100 ? nothing : (30, 128)) && only(padded).b === nothing && only(padded).c == (30, K)
         end
-        # 9 bands take two passes over the array.
-        layout, _ = launch_layout(
-            [statement(nothing, host_array(Float32, 576, 64), quantized(Packed{F4}, 576, 128), host_array(BFloat16, 128, 64), NPUArray[])]
-        )
-        @test (only(layout.stages).bands, only(layout.stages).cols) == (2, 5)
-        @test_throws "be a multiple of 64" launch_layout(
-            [statement(nothing, host_array(Float32, 64, 64), quantized(Packed{F4}, 64, 100), quantized(Packed{F4}, 100, 64), NPUArray[])]
-        )
-
-        # The layers of an MLP with weights in low precision are one launch: the
-        # last layer's 10 rows are the first of a band.
+        # What the weights are stored as is part of what identifies a run.
         for T in (E4, kinds...)
             weights(M, K) = T === E4 ? host_array(E4, M, K) : quantized(T, M, K)
             h1, h2 = host_array(BFloat16, 512, 1024), host_array(BFloat16, 512, 1024)
@@ -1418,135 +993,25 @@ end
                 statement(nothing, h1, weights(512, 784), x, NPUArray[]), statement(nothing, h2, weights(512, 512), h1, NPUArray[]),
                 statement(nothing, host_array(Float32, 10, 1024), weights(10, 512), h2, NPUArray[]),
             ]
-            layout, padded = launch_layout(ops)
-            # Tiles that are decoded as they are, without chunks, are whole runs of
-            # 32 codes.
-            @test [(s.M, s.cols, s.tilerows, s.K, s.out) for s in layout.stages] ==
-                [(512, 8, 64, 784, BFloat16), (512, 8, 64, 512, BFloat16), (64, 1, T === E4 ? 32 : 16, 512, Float32)]
-            @test all(p -> p.b === p.c === nothing, padded[1:2]) && padded[3].c == (32, 1024)
             @test IRON.run_key(ops) != IRON.run_key([statement(nothing, h1, host_array(BFloat16, 512, 784), x, NPUArray[]); ops[2:3]])
         end
-        # Weights of different kinds do not share a launch's FIFOs.
-        h = host_array(BFloat16, 512, 1024)
-        @test launch_layout(
-            [statement(nothing, h, quantized(MX{E4}, 512, 784), x, NPUArray[]), statement(nothing, c, host_array(BFloat16, 512, 512), h, NPUArray[])]
-        ) === nothing
-    end
-
-    @testset "design" begin
-        hidden = epilogue_of(x -> unevaluated.(BFloat16.(relu.(x .+ host_array(BFloat16, 64)))))
-        stage(; kwargs...) = MatMulStage(; M = 128, bands = 1, cols = 2, tilerows = 64, K = 144, N = 256, out = Float32, a = 1, b = 2, c = 3, kwargs...)
-
-        # The staged design at the sizes of the MLP: what a core holds.
-        # A byte per code halves A's two tiles on the FIFO and adds a BFloat16
-        # tile to decode into, which comes to the same; smaller codes save, and the
-        # scales of MX blocks cost 256 bytes.
-        @test core_bytes(BFloat16, BFloat16, BFloat16, 64, 64, 64, 1) == 61568
-        @test core_bytes(E4, BFloat16, BFloat16, 64, 64, 64, 1) == 61568
-        @test core_bytes(Packed{F4}, BFloat16, BFloat16, 64, 64, 64, 1) == 57472
-        @test core_bytes(Packed{F6}, BFloat16, BFloat16, 64, 64, 64, 1) == 59520
-        @test core_bytes(MX{E4}, BFloat16, BFloat16, 64, 64, 64, 1) == 61824
-        @test core_bytes(MX{E4}, MX{E4}, Float32, 64, 64, 64, 0) == 53888
-        @test_throws "bytes of a core's" matmul_program(BFloat16, [stage(; M = 256)]; m = 128, a = MX{E4})
-
-        for (T, rows, tile) in ((Packed{F4}, 64, "1x64x32"), (Packed{F6}, 192, "1x32x96"), (MX{Int8}, 2112, "1x4x1056"))
-            program = matmul_program(BFloat16, [stage(; fused = hidden, out = BFloat16, arguments = 4)]; n = 16, a = T)
-            K = 144 ÷ chunk_columns(T, 64)
-            @test program.argtypes == [
-                Tile{T, Tuple{rows, K}}, Tile{BFloat16, Tuple{144, 256}}, Tile{BFloat16, Tuple{128, 256}},
-                Tile{T, Tuple{rows, 64 ÷ chunk_columns(T, 64)}},
-            ]
-            mlir = generate_mlir(program)
-            @test count("aie.core", mlir) == 8
-            # A's FIFOs carry the bytes; every core has a tile to decode one into,
-            # besides the one to accumulate in and the arguments.
-            @test occursin("memref<$(tile)xi8>", mlir)
-            @test count(r"aie\.buffer.*scratch\d_1.*memref<1x16x64xf32>", mlir) == 8
-            @test count(r"aie\.buffer.*scratch\d_2.*memref<1x1x64xbf16>", mlir) == 8
-            @test count(r"aie\.buffer.*scratch\d_3.*memref<1x64x64xbf16>", mlir) == 8
-            @test !occursin("scratch0_4", mlir)
-            # The arguments are read from the bytes of a tile of A.
-            @test occursin(r"vector\.bitcast .*vector<32xi8>.* to vector<16xbf16>", mlir)
-        end
-
-        # A B in low precision is decoded into a buffer of its own.
-        program = matmul_program(BFloat16, [stage(; K = 128)]; n = 16, a = E4, b = Packed{F4})
-        @test program.argtypes == [Tile{E4, Tuple{128, 128}}, Tile{Packed{F4}, Tuple{64, 256}}, Tile{Float32, Tuple{128, 256}}]
-        mlir = generate_mlir(program)
-        @test count(r"aie\.buffer.*scratch\d_2.*memref<1x64x64xbf16>", mlir) == 8
-        @test count(r"aie\.buffer.*scratch\d_3.*memref<1x16x64xbf16>", mlir) == 8
-
-        # The bands of an A in chunks are blocks of rows like any others, and
-        # those of a B in chunks tiles along K.
-        program = matmul_program(BFloat16, [stage(; M = 100, bands = 1, cols = 2)]; a = Packed{F4})
-        @test program.argtypes[[1, 3]] == [Tile{Packed{F4}, Tuple{64, 144}}, Tile{Float32, Tuple{100, 256}}]
-        program = matmul_program(BFloat16, [stage(; K = 100)]; n = 16, b = Packed{F4})
-        @test program.argtypes[1:2] == [Tile{BFloat16, Tuple{128, 100}}, Tile{Packed{F4}, Tuple{64, 256}}]
-        @test_throws "K a multiple of 16" matmul_program(BFloat16, [stage(; K = 136)]; a = MX{E4})
-        @test_throws "whole chunks" matmul_program(BFloat16, [stage(; K = 128)]; n = 8, b = MX{E4})
-        @test_throws "whole runs of 32" matmul_program(BFloat16, [stage(; M = 96, tilerows = 48)]; m = 48, a = E4)
-        @test_throws "32-bit words of A" matmul_program(BFloat16, [stage(; M = 66, tilerows = 64)]; a = E4)
-        @test_throws "that are or decode to" matmul_program(BFloat16, [stage()]; a = Int8)
-    end
-
-    @testset "arguments in bytes" begin
-        # Two blocks of 32 rows of a 40-row product, one argument: the second
-        # block starts 8 rows in, and its bytes are the tile's from the first on.
-        values = reshape(BFloat16.(1:40), 40, 1)
-        bytes = zeros(E4, 64, 64)
-        write_arguments!(bytes, values, 32, 32)
-        bits(x) = reinterpret(UInt16, x)
-        read(block, r) = reinterpret(UInt8, bytes[32 * block + (2r - 2) % 32 + 1, (2r - 2) ÷ 32 + 1]) |
-            UInt16(reinterpret(UInt8, bytes[32 * block + (2r - 1) % 32 + 1, (2r - 1) ÷ 32 + 1])) << 8
-        @test [read(0, r) for r in 1:32] == bits.(values[1:32, 1])
-        @test [read(1, r) for r in 1:32] == bits.(values[9:40, 1])
-        @test all(iszero, reinterpret(UInt8, bytes[:, 3:end]))
     end
 end
 
 @testset "Int8 matmul designs" begin
-    mlir = generate_mlir(matmul_program(Int8, 1024, 1024, 1024))
-    @test count("aie.core", mlir) == 32
-    @test count("aie.objectfifo.link", mlir) == 8 + 8 + 4
-    @test occursin("vector.contract", mlir)
-    @test_throws "whole tiles" matmul_program(Int8, 1000, 1024, 1024)
     @test count("aie.core", generate_mlir(matmul_transposed_program(1024, 1024, 1024))) == 32
 end
 
-@testset "a failed launch leaves its results undefined" begin
-    # The first product cannot be laid out, so neither it nor the one queued
-    # after it runs; both destinations are then unusable until stored into.
-    square = host_array(BFloat16, 33, 33)
-    first = host_array(Float32, 33, 33)
-    W, x = host_array(BFloat16, 64, 64), host_array(BFloat16, 64, 64)
-    second = host_array(Float32, 64, 64)
-    ops = [statement(nothing, first, square, square, NPUArray[]), statement(nothing, second, W, x, NPUArray[])]
-    # What a launch of `statements` checks and marks before it runs.
-    define_results!(statements) = IRON.define_results!(launch_stages(statements), Base.first(IRON.run_slots(statements)))
-    # The designs of products refuse a square product of 33 rows, for which
-    # tile kernels have a kernel.
-    on_old_designs(() -> @test_throws "both operands" IRON.run_statements!(ops))
-    @test on_tiles_only(ops)
+@testset "an array without defined contents" begin
+    # What a launch that failed was to store cannot be read until it is
+    # stored into again.
+    first, second = host_array(Float32, 33, 33), host_array(Float32, 64, 64)
     for c in (first, second)
-        @test occursin("did not complete", c.undefined)
+        c.undefined = "the launch that was to store into it did not complete"
         @test_throws "no defined contents" Array(c)
         @test_throws "no defined contents" @allowscalar c[1]
         @test_throws "no defined contents" copyto!(zeros(Float32, size(c)), c)
         @test_throws "no defined contents" IRON.check_defined(c)
-    end
-    # A product that stores into such an array before another reads it in the
-    # same launch defines it.
-    h = host_array(BFloat16, 64, 64)
-    h.undefined = "test"
-    define_results!([statement(nothing, h, W, x, NPUArray[]), statement(nothing, host_array(Float32, 64, 64), W, h, NPUArray[])])
-    @test h.undefined === nothing
-    # Under `@fuse`, the products of the expression are run when it ends.
-    # The designs of `src/linalg` refuse a matrix that is both operands where
-    # it is not whole tiles; tile kernels compute it (see `test/npu.jl`).
-    c = host_array(Float32, 33, 33)
-    if !IRON.ON_TILES[]
-        @test_throws "both operands" @fuse c .= square * square
-        @test_throws "no defined contents" Array(c)
     end
     # Storing into all of an array defines it again.
     fill!(first, 1)
@@ -1556,22 +1021,13 @@ end
 end
 
 @testset "vector arguments given as matrices of one column" begin
-    # A bias may be an `M x 1` matrix; it is gathered like a vector.
+    # A bias may be an `M x 1` matrix; it is an argument like a vector.
     for (T, E, k) in ((BFloat16, BFloat16, 64), (Int8, Int32, 16))
         M = 32
         W, x = host_array(T, M, k), host_array(T, k, 64)
         bias = NPUArray{E, 2}(nothing, reshape(E.(1:M), M, 1))
-        c = host_array(IRON.acctype(T), M, 64)
         fused, product, arguments = fuse(Broadcast.instantiate(Broadcast.broadcasted(+, lazy_product(W, x), bias)))
         @test only(arguments) === bias
-        op = statement(fused, c, W, x, arguments)
-        gathered = IRON.Staged(0, host_array(T, M, k), M, M)
-        layout, _ = launch_layout([op])
-        IRON.gather_arguments!(gathered, collect(Any, arguments), only(launch_stages([op])), layout, only(layout.stages))
-        expected = host_array(T, M, k)
-        IRON.gather!(IRON.Staged(0, expected, M, M), 1, E.(1:M))
-        @test gathered.padded.data == expected.data
-        @test any(!iszero, expected.data)
     end
 end
 
@@ -1595,64 +1051,9 @@ end
         layer(y, W3, h2, p -> bc(shift_round_saturate, Int8, bc(+, p, b2), 7)),
     ]
     @test IRON.nargs(ops[1].fused) == 3
-    @test inner_layouts(Int8, [784, 512, 512]) == [(k = 16, K = 784), (k = 16, K = 512), (k = 16, K = 512)]
-    @test launch_layout(ops) === nothing
-    @test launch_layout(ops[1:2]) === nothing
-    # What shares a launch is worked out once for a kind of run of ops: the same
-    # layers of other arrays are found again, and those connected differently
-    # are not.
-    # A shape-generic design has all three in one launch.
+    # Tile kernels have all three in one launch.
     launches(statements) = [launch.statements for launch in last(IRON.schedule(statements))]
     @test launches(ops) == [1:3]
-    # Without the shape-generic design, which is on again whatever happens.
-    IRON.SHAPE_GENERIC[] = false
-    try
-        if IRON.ON_TILES[]
-            # Tile kernels are no design of a kind that holds three arguments at
-            # most: the layers stay one launch without the shape-generic design.
-            @test launches(ops) == [1:3]
-        else
-            kinds = length(IRON.SCHEDULES)
-            @test launches(ops) == [1:1, 2:3] && length(IRON.SCHEDULES) == kinds + 1
-            # The launches know their arrays among those of the run, and their stages
-            # know theirs among those of the launch.
-            arrays, numbers, (first_launch, second_launch) = IRON.schedule(ops)
-            @test isempty(numbers) && all(splat(===), zip(arrays, (W1, x, b1, b2, b3, h1, W2, h2, W3, y)))
-            @test first_launch.arrays == [1, 2, 6, 3, 4, 5] && second_launch.arrays == [7, 6, 8, 9, 10, 3, 4]
-            @test [(s.arrays, s.arguments) for s in second_launch.stages] == [((1, 2, 3), [6]), ((4, 3, 5), [7])]
-            again = [
-                layer(host_array(Int8, 512, N), W1, x, p -> bc(shift_round_saturate, Int8, bc(-, bc(+, p, b1, b2), b3), 7)),
-                ops[2], ops[3],
-            ]
-            @test launches(again) == [1:1, 2:3] && length(IRON.SCHEDULES) == kinds + 2
-            again[2] = layer(h2, W2, again[1].dest, p -> bc(shift_round_saturate, Int8, bc(+, p, b1), 7))
-            @test last(IRON.schedule(again)) === last(IRON.schedule(ops)) && length(IRON.SCHEDULES) == kinds + 2
-            # A function's arguments are gathered before the launch, so that one that
-            # an earlier product stores takes the product a launch of its own.
-            v = host_array(Int32, 512, 1)
-            dependent = [
-                statement(nothing, v, W2, host_array(Int8, 512, 1), Any[]),
-                layer(h2, W2, h1, p -> bc(shift_round_saturate, Int8, bc(+, p, v), 7)),
-            ]
-            @test launches(dependent) == [1:1, 2:2]
-        end
-    finally
-        IRON.SHAPE_GENERIC[] = true
-    end
-    @test first(launch_layout(ops[1:1])).k == 56
-    @test first(launch_layout(ops[2:3])).k == 64
-
-    # The same for the memory of a core: a function of whole columns keeps a
-    # larger stack, next to `BFloat16` results that need a tile of their own.
-    h = host_array(BFloat16, 512, 1024)
-    W = host_array(BFloat16, 64, 512)
-    biases = [host_array(BFloat16, 64) for _ in 1:24]
-    many = layer(host_array(BFloat16, 64, 1024), W, h, p -> bc(BFloat16, bc(+, p, biases...)))
-    soft = layer(host_array(Float32, 64, 1024), W, h, p -> NNlib.softmax(IRON.Unevaluated(bc(+, p, biases[1]))).broadcast)
-    @test launch_layout([many]) !== nothing && launch_layout([soft]) !== nothing
-    @test launch_layout([soft, many]) === nothing
-    layout = first(launch_layout([soft]))
-    @test IRON.staged_core(BFloat16, BFloat16, [layout.stages; first(launch_layout([many])).stages]; layout.m, layout.k, layout.n).used > IRON.CORE_MEMORY
 end
 
 @testset "NNlib's functions fuse" begin
@@ -1665,8 +1066,6 @@ end
     @test string(fused) == "Epilogue(relu(+(x, a1)))" && IRON.result_eltype(fused, Float32) === Float32
     @test IRON.result_eltype(epilogue_of(x -> unevaluated.(relu.(x)); T = Int8), Int32) === Int32
     fused, _, _ = fuse(lazy(relu, MatMul(A, B)))
-    mlir = generate_mlir(matmul_program(BFloat16, 512, 64, 256; fused, out = Float32))
-    @test count("aie.core", mlir) == 32
     # `softmax` of a product not yet computed is the cores' expression, and
     # `@fuse` hands it the product.
     @test IRON.fuses(softmax)
@@ -1720,9 +1119,7 @@ end
     @test only(queued(() -> @fuse host_array(Int32, 64, 256) .= A * B)).fused === nothing
 end
 
-@testset "launches without a shape-generic design" begin
-    # The three layers of this network share a launch on a shape-generic
-    # design, and no design made for their sizes takes more than one of them.
+@testset "the layers of a network of `Int8` are one launch" begin
     N = 1000
     x = host_array(Int8, 784, N)
     W = [host_array(Int8, o, i) for (o, i) in ((300, 784), (100, 300), (10, 100))]
@@ -1735,88 +1132,16 @@ end
             y .= shift_round_saturate.(Int8, W[3] * h2 .+ b[3], 7)
         end
     end
-    saved = copy(IRON.GENERIC_DESIGNS)
-    try
-        empty!(IRON.GENERIC_DESIGNS)
-        empty!(IRON.SCHEDULES)
-        launch = only(last(IRON.schedule(statements)))
-        @test launch.statements == 1:3
-        @test IRON.launch_layout(launch.stages) === nothing
-        @test all(i -> IRON.launch_layout(launch.stages[i:i]) !== nothing, 1:3)
-        # Its design turns out not to fit the cores, which is what
-        # `generic_design` then holds for its kind. The launch has no plan, the
-        # schedules are forgotten, and the run is scheduled again without that
-        # design: the first two layers on the shape-generic design of two, the
-        # last one alone.
-        layout = first(IRON.generic_layout(launch.stages))
-        kind = IRON.generic_kind(layout; cols = IRON.generic_cols(layout.stages), header = IRON.buffers(layout) + 1)
-        IRON.GENERIC_DESIGNS[kind] = nothing
-        plans = length(IRON.PLANS)
-        @test IRON.plan!(launch) === nothing && !isassigned(launch.plan)
-        @test isempty(IRON.SCHEDULES) && length(IRON.PLANS) == plans
-        # Tile kernels need no such design, and keep the layers together.
-        @test launch_ranges(statements) == (IRON.ON_TILES[] ? [1:3] : [1:2, 3:3])
-        # Without the design of those two either, the last two share one.
-        pair = first(last(IRON.schedule(statements)))
-        layout = first(IRON.generic_layout(pair.stages))
-        kind = IRON.generic_kind(layout; cols = IRON.generic_cols(layout.stages), header = IRON.buffers(layout) + 1)
-        IRON.GENERIC_DESIGNS[kind] = nothing
-        @test IRON.plan!(pair) === nothing
-        @test launch_ranges(statements) == (IRON.ON_TILES[] ? [1:3] : [1:1, 2:3])
-    finally
-        empty!(IRON.GENERIC_DESIGNS)
-        merge!(IRON.GENERIC_DESIGNS, saved)
-        empty!(IRON.SCHEDULES)
-    end
-end
-
-# States the designs of `src/linalg` and `src/nn` and the queue of statements.
-Base.ScopedValues.@with IRON.ON_TILES => false IRON.FUSE_PASS => false @testset "launches of a run that share a design" begin
-    # The layers of this network are a launch each. The first two differ in
-    # the columns of cores they need and in nothing else that their design is
-    # compiled for, so both are planned on the columns of the first: one
-    # design for the two of them. The third is of another class.
-    N = 1000
-    x = host_array(BFloat16, 784, N)
-    T = MX{Microfloats.Float6_E2M3FN}
-    function quantized(M, K)
-        rows, columns = stored_size(T, (M, K))
-        data = host_array(T, rows ÷ 64 * chunk_rows(T, 64), columns ÷ chunk_columns(T, 64))
-        return QuantizedMatrix{T}(data, (M, K))
-    end
-    W = [quantized(o, i) for (o, i) in ((300, 784), (100, 300), (10, 100))]
-    b = [host_array(BFloat16, o) for o in (300, 100, 10)]
-    h1, h2, y = host_array(BFloat16, 300, N), host_array(BFloat16, 100, N), host_array(BFloat16, 10, N)
-    network = queued() do
-        @fuse begin
-            h1 .= BFloat16.(relu.(W[1] * x .+ b[1]))
-            h2 .= BFloat16.(relu.(W[2] * h1 .+ b[2]))
-            y .= BFloat16.(W[3] * h2 .+ b[3])
-        end
-    end
     try
         empty!(IRON.SCHEDULES)
-        launches = last(IRON.schedule(network))
-        @test [l.statements for l in launches] == [1:1, 2:2, 3:3]
-        classes = [IRON.design_class(Val(:matmul), l.stages) for l in launches]
-        @test last.(classes) == [8, 2, 1]
-        @test isequal(first(classes[1]), first(classes[2])) && !isequal(first(classes[1]), first(classes[3]))
-        @test [l.cols for l in launches] == [8, 8, 1]
-        @test IRON.shared_columns([l.stages for l in reverse(launches)]) == [1, 8, 8]
-        # A run of the second layer alone is planned on the columns it needs.
-        second = queued(() -> @fuse h2 .= BFloat16.(relu.(W[2] * h1 .+ b[2])))
-        @test only(last(IRON.schedule(second))).cols == 2
-        # A launch on a design made for its sizes has no class.
-        IRON.SHAPE_GENERIC[] = false
-        @test all(l -> l.cols == 0, last(IRON.schedule(network)))
+        @test only(last(IRON.schedule(statements))).statements == 1:3
+        @test launch_ranges(statements) == [1:3]
     finally
-        IRON.SHAPE_GENERIC[] = true
         empty!(IRON.SCHEDULES)
     end
 end
 
 @testset "arrays of one buffer in a launch" begin
-    reads_stale = IRON.reads_stale
     stage(arrays, arguments = Int[]; buffers = arrays, argument_buffers = arguments) = IRON.StageInfo(
         :matmul, nothing, (BFloat16, BFloat16), Float32, (64, 64, 64), arrays, arguments, buffers, argument_buffers,
     )
@@ -1825,27 +1150,6 @@ end
     # array itself, or through a `reshape` of it (array 6 on the buffer of 3).
     chain = [stage((1, 2, 3)), stage((4, 3, 5))]
     aliased = [stage((1, 2, 3)), stage((4, 6, 5); buffers = (4, 3, 5))]
-    @test !reads_stale(chain, none, direct)
-    @test !reads_stale(aliased, none, direct)
-    # What a launch stores and what it reads of what was there before it, for
-    # the work it comes after: the last stage reads what the first one stored.
-    @test IRON.launch_uses(chain, 5) == ([false, false, true, false, true], [true, true, false, true, false])
-    @test IRON.launch_uses(aliased, 6) == ([false, false, true, false, true, false], [true, true, false, true, false, false])
-    @test IRON.launch_uses([stage((1, 2, 1))], 2) == ([true, false], [true, true])
-    # Not from a copy that the host makes before the launch.
-    @test reads_stale(chain, [Int[], [3]], direct)
-    @test reads_stale(aliased, [Int[], [6]], direct)
-    @test !reads_stale(aliased, [Int[], [4]], direct)
-    # Nor as an argument of its function, which is gathered before the launch.
-    @test reads_stale([stage((1, 2, 3)), stage((4, 5, 6), [3])], none, direct)
-    @test reads_stale([stage((1, 2, 3)), stage((4, 5, 6), [7]; argument_buffers = [3])], none, direct)
-    @test !reads_stale([stage((1, 2, 3), [7]), stage((4, 5, 7))], none, direct)
-    # A result that is in a stand-in until the launch is over is not read, or
-    # stored over, through another array of its buffer.
-    @test reads_stale(aliased, none, [true, false])
-    @test !reads_stale(aliased, none, [false, true])
-    @test reads_stale([stage((1, 2, 3)), stage((4, 5, 6); buffers = (4, 5, 3))], none, [true, false])
-    @test !reads_stale([stage((1, 2, 3)), stage((4, 5, 6); buffers = (4, 5, 3))], none, [false, true])
 
     # Arrays are told apart by their buffers: a `reshape` is another array of
     # the same one, and the key of a run says which of its arrays share one.
@@ -1884,22 +1188,10 @@ end
     # given `h` or a `reshape` of it.
     try
         empty!(IRON.SCHEDULES)
-        on_old_designs() do
-            @test launch_ranges(run(h)) == [1:1, 2:2]
-            @test launch_ranges(run(reshape(h, :, 256))) == [1:1, 2:2]
-            @test launch_ranges(resized()) == [1:1, 2:2]
-            stages = launch_stages(resized())
-            @test stages[2].arrays == (4, 5, 6) && stages[2].buffers == (4, 3, 6)
-            @test IRON.launch_layout(stages) === nothing && IRON.generic_layout(stages) === nothing
-            # Matrices of whole tiles are read where they are, and the two share a
-            # launch: the cores read the buffer after they have written it.
-            @test launch_ranges(whole(g)) == [1:2]
-            @test launch_ranges(whole(reshape(g, 64, 256))) == [1:2]
-        end
         # A launch of tile kernels has one stand-in for an array, which its
         # stages read and write one after the other: only a `reshape` of `h` to
         # another size, whose tiles are others, is read in a launch of its own.
-        on_tile_kernels() do
+        let
             @test launch_ranges(run(h)) == [1:2]
             @test launch_ranges(run(reshape(h, :, 256))) == [1:2]
             @test launch_ranges(resized()) == [1:1, 2:2]
@@ -1931,8 +1223,6 @@ end
     @test broken.undefined === nothing
     @test host_array(Float32, 64, 64).undefined === nothing
     @test propertynames(broken) == (:bo, :data, :undefined)
-    # The plan of a launch is the same whichever of its arrays share a buffer.
-    @test IRON.stage_kind(stage((1, 2, 3); buffers = (1, 2, 1))) == IRON.stage_kind(stage((1, 2, 3)))
 end
 
 @testset "an error in a @fuse expression" begin
@@ -1996,15 +1286,6 @@ end
     # the square of a matrix of 50 rows, which tile kernels compute.
     e, f = host_array(Float32, 64, 64), host_array(Float32, 50, 50)
     Q = host_array(BFloat16, 50, 50)
-    on_old_designs() do
-        @test_throws "needs padding" IRON.fusing() do
-            mul!(e, W, x)
-            mul!(f, Q, Q)
-        end
-        @test occursin("the run of statements it is in failed with: IRON: ", e.undefined)
-        @test occursin("needs padding", e.undefined) && !occursin("one before it", e.undefined)
-    end
-    @test on_tiles_only(queued(() -> (mul!(e, W, x); mul!(f, Q, Q))))
 end
 
 @testset "statements queued by several tasks" begin
@@ -2077,22 +1358,12 @@ end
     for (M, N) in [(128, 64), (100, 16), (128, 1000)]
         a, b = host_array(BFloat16, M, 128), host_array(BFloat16, 128, N)
         f, product, args = fuse(Broadcast.instantiate(Broadcast.broadcasted(BFloat16, layernorm(MatMul(a, b)))))
-        stages = IRON.launch_stages([IRON.Statement(f, host_array(BFloat16, M, N), product, collect(Any, args))])
-        layout, padded = IRON.generic_layout(stages)
-        stage = only(layout.stages)
-        @test (layout.m, stage.tilerows, stage.bands, stage.cols) == (cld(M, 16) * 16, cld(M, 16) * 16, 1, 1)
-        @test layout.n <= IRON.TALL_WIDTH
     end
     a, b = host_array(BFloat16, 128, 128), host_array(BFloat16, 128, 64)
     f, product, args = fuse(Broadcast.instantiate(Broadcast.broadcasted(BFloat16, layernorm(MatMul(a, b)))))
-    stages = IRON.launch_stages([IRON.Statement(f, host_array(BFloat16, 128, 64), product, collect(Any, args))])
-    layout, _ = IRON.generic_layout(stages)
-    mlir = generate_mlir(IRON.generic_program(layout; cols = 1, header = IRON.buffers(layout) + 1, canonical = true))
-    @test occursin("scf.for", mlir) || occursin("affine.for", mlir) || occursin("cf.cond_br", mlir)
     # 129 rows are more than a tile has.
     a, b = host_array(BFloat16, 144, 128), host_array(BFloat16, 128, 64)
     f, product, args = fuse(Broadcast.instantiate(Broadcast.broadcasted(BFloat16, layernorm(MatMul(a, b)))))
-    @test IRON.generic_layout(IRON.launch_stages([IRON.Statement(f, host_array(BFloat16, 144, 64), product, collect(Any, args))])) === nothing
 end
 
 @testset "sums of products" begin
@@ -2129,34 +1400,6 @@ end
     # own, and a stage knows them and their sizes.
     ir, launches = IRON.run_ir(statements)
     @test isempty(RegionIR.verify(ir))
-    stage = only(IRON.launch_stages(statements))
-    @test stage.size == (d, d, N) && stage.terms == [512] && length(stage.more) == 2
-    @test allunique([stage.arrays..., stage.more...])
-
-    # The layout uses the terms where they are, and the cores are told the tiles
-    # of all terms as those of one product.
-    layout, padded = IRON.generic_layout([stage])
-    only_stage = only(layout.stages)
-    @test only_stage.more == ((stage.more[1], stage.more[2], 512),)
-    @test IRON.buffers(layout) == 6
-    cols = IRON.generic_cols(layout.stages)
-    headers = IRON.generic_headers(layout.stages; layout.k, layout.n, layout.rows, cols)
-    @test headers[findfirst(==(:full), IRON.HEADER_FIELDS), 1] == (d + 512) ÷ layout.k
-    program = IRON.generic_program(layout; cols, header = 7)
-    @test length(program.argtypes) == 7
-    a_parts = only(t for t in IRON.transfers(program.runtime) if t.endpoint.fifo.name == "a_in1").parts
-    @test first.(a_parts) == [7, 6, stage.arrays[1], stage.more[1]]
-    @test_throws "whole tiles" IRON.matmul_program(
-        BFloat16, [MatMulStage(; M = 128, bands = 1, cols = 1, tilerows = 128, K = 128, N = 16, out = BFloat16, a = 1, b = 2, c = 3, more = ((4, 5, 100),))];
-        m = 128, k = 64, n = 4, rows = 4, generic = IRON.GenericLayout(; cols = 1, header = 6),
-    )
-
-    # A term that is not whole tiles along the size its operands share, or a
-    # product of fewer columns than a shape-generic design takes, is an error.
-    short = host_array(BFloat16, d, 100)
-    @test_throws "sum of matrix products" IRON.generic_layout(
-        IRON.launch_stages(queued(() -> @fuse out .= BFloat16.(unit * x .+ short * host_array(BFloat16, 100, N))))
-    )
 
     # Stages of one launch have each their own number of columns.
     wide = host_array(BFloat16, d, 64)
@@ -2169,10 +1412,6 @@ end
     end
     ir, launches = IRON.run_ir(statements)
     @test length(launches) == 1
-    layout, _ = IRON.generic_layout(IRON.launch_stages(statements))
-    @test [s.N for s in layout.stages] == [64, 16] && layout.n == 4
-    headers = IRON.generic_headers(layout.stages; layout.k, layout.n, layout.rows, cols = 1)
-    @test headers[findfirst(==(:groups), IRON.HEADER_FIELDS), :] == [4, 1]
 
     # A design has 16 host buffers: more terms than that are an error for one
     # product, and several products are then several launches.
@@ -2180,9 +1419,6 @@ end
     for _ in 1:7
         many = many + MatMul(host_array(BFloat16, d, d), host_array(BFloat16, d, N))
     end
-    @test_throws "host buffers" IRON.generic_layout(
-        IRON.launch_stages(queued(() -> IRON.fused_matmul!(out, nothing, many, NPUArray[])))
-    )
     # Each of these sums brings two arrays, and a launch has the buffers for
     # six of them: the seventh starts another launch, which reads what the
     # first stored.
@@ -2204,7 +1440,8 @@ end
 end
 
 # States the designs of `src/linalg` and `src/nn` and the queue of statements.
-Base.ScopedValues.@with IRON.ON_TILES => false IRON.FUSE_PASS => false @testset "shared designs" begin
+# States the queue of statements. `test/fuse_pass.jl` has the designs of fused functions.
+Base.ScopedValues.@with IRON.FUSE_PASS => false @testset "the dry run of a shared design" begin
     d, N = 128, 16
     T = BFloat16
     unit, x, z, q, h, out = host_array(T, d, d), host_array(T, d, N), host_array(T, d, N), host_array(T, 4d, N),
@@ -2220,11 +1457,9 @@ Base.ScopedValues.@with IRON.ON_TILES => false IRON.FUSE_PASS => false @testset 
         out .= T.(unit * x .+ W2 * h .+ c2)
         logits .= Wout * out
     end
-    stages(f) = IRON.launch_stages(queued(f))
     # A build that is not run: these tests are of what is asked of one.
     unbuilt = nothing
     fails(err) = _ -> throw(err)
-    forms() = count(key -> key isa Tuple && first(key) === :shared, collect(keys(IRON.GENERIC_DESIGNS)))
     IRON.empty_plans!()
 
     # A design is made by a dry run: the launches are recorded and not run, and
@@ -2241,238 +1476,40 @@ Base.ScopedValues.@with IRON.ON_TILES => false IRON.FUSE_PASS => false @testset 
     end
     @test IRON.DRY_RUN[] === nothing && q.undefined === nothing && z.undefined == "not stored yet"
     z.undefined = nothing
-    # A layer normalization, a product with a bias (twice), one with a `relu`
-    # and one stored as `Float32`. The first needs tiles of 128 rows.
-    @test length(design.kinds) == 4 && design.rows == 128 && !design.draft && !design.remainder
-    @test [IRON.kind_rows(k) for k in design.kinds] == [128, 128, 128, 16]
-    @test design.kinds[4].parameters[1:2] == Core.svec(Nothing, Float32)
-    @test occursin("4 kinds", sprint(show, design)) && occursin("128 rows", sprint(show, design))
+    z.undefined = nothing
     @test IRON.SHARED[] === nothing && IRON.shared_mode() === nothing
-    # A second dry run adds to the kinds of a design, in a new one.
+    # A second dry run adds to a design, in a new one.
     doubled!() = @fuse q .= T.(2.0f0 .* (Wq * z))
     more = IRON.SharedDesign(() -> (first!(); doubled!()), design; compiling = unbuilt)
-    @test more.kinds[1:4] == design.kinds && length(more.kinds) == 5 && more.id == design.id + 1 && more.rows == 128
-    @test length(design.kinds) == 4
-    @test_throws (IRON.ON_TILES[] ? "recorded no launch that tile kernels run" : "recorded no product") IRON.SharedDesign(
-        () -> nothing; compiling = unbuilt,
-    )
-    # Without a function of tall columns the tiles have 64 rows.
-    small = IRON.SharedDesign(doubled!; compiling = unbuilt)
-    @test small.rows == 64 && first(IRON.shared_layout(stages(doubled!), small)).m == 64
-
-    IRON.shared(design) do
-        @test IRON.shared_mode() == (design.id, UInt[IRON.fused_world(f) for f in design.functions])
-        # Every launch has tiles of 128 rows, whatever its products need, and the
-        # result tiles carry `BFloat16`.
-        for f in (first!, second!)
-            layout, padded = IRON.shared_layout(stages(f), design)
-            @test (layout.m, layout.k, layout.n, layout.rows) == (128, 64, 4, 4)
-            @test all(s -> IRON.shared_kind(s) in design.kinds, layout.stages)
-        end
-        @test IRON.fits_launch(Val(:matmul), stages(second!))
-        layout, padded = IRON.shared_layout(stages(second!), design)
-        @test [s.tilerows for s in layout.stages] == [128, 128, 16]
-        # A product has one header, which says which kind it is and how many
-        # columns of the array compute it, after the sizes that a shape-generic
-        # design reads too.
-        @test IRON.SHARED_FIELDS == (:bands, :groups, :columns, :last, :full, :k0, :cols, :kind)
-        headers = IRON.generic_headers(layout.stages; layout.k, layout.n, layout.rows, cols = 8, kinds = design.kinds)
-        @test size(headers) == (length(IRON.SHARED_FIELDS), 3)
-        field(name) = headers[findfirst(==(name), IRON.SHARED_FIELDS), :]
-        @test field(:kind) == [3, 2, 4] && field(:full) == [2, 2 + 8, 2] && field(:cols) == [s.cols for s in layout.stages]
-        own = IRON.generic_headers(layout.stages; layout.k, layout.n, layout.rows, cols = 8)
-        for name in (:bands, :groups, :columns, :last, :full, :k0)
-            @test field(name) == own[findfirst(==(name), IRON.HEADER_FIELDS), 1:8:end]
-        end
-        # The design has 16 buffers whatever a launch uses, the headers last:
-        # a tile of B for each product, sent to every row of the array ahead
-        # of the product's own tiles.
-        program = IRON.generic_program(layout; cols = 8, header = 16, kinds = design.kinds)
-        @test length(program.argtypes) == 16
-        @test program.argtypes[16] === Tile{BFloat16, Tuple{64, 4 * 3}} && program.argtypes[15] === program.argtypes[16]
-        to_rows = [t for t in IRON.transfers(program.runtime) if startswith(t.endpoint.fifo.name, "b_in")]
-        @test count(t -> first(first(t.parts)) == 16, to_rows) == 3 * 4
-        @test !any(t -> any(p -> first(p) == 16, t.parts), [t for t in IRON.transfers(program.runtime) if startswith(t.endpoint.fifo.name, "a_in")])
-        canonical = IRON.generic_program(layout; cols = 8, header = 16, canonical = true, kinds = design.kinds)
-        mlir = generate_mlir(canonical)
-        @test count("aie.core", mlir) >= 32
-        # The cores of another launch of these kinds are the same.
-        other, _ = IRON.shared_layout(stages(first!), design)
-        same = generate_mlir(IRON.generic_program(other; cols = 8, header = 16, canonical = true, kinds = design.kinds))
-        @test same == mlir
-    end
-    # A size along `K` that is not whole tiles is a last pair of tiles that
-    # overlaps the one before, as on a shape-generic design. The cores have the
-    # code for it only if the dry run recorded such a product.
-    partial!() = @fuse q .= T.(host_array(T, 4d, 100) * host_array(T, 100, N) .+ bq)
-    IRON.shared(design) do
-        @test IRON.shared_layout(stages(partial!), design) === nothing
-        @test launch_ranges(queued(partial!)) == [1:1]
-    end
-    IRON.shared(design; strict = true) do
-        launch = only(last(IRON.schedule(queued(partial!))))
-        @test_throws "is not whole tiles of 64" IRON.check_shared_launch(launch, design, true)
-    end
-    whole = IRON.SharedDesign(() -> (first!(); partial!()), design; compiling = unbuilt)
-    @test whole.remainder && whole.kinds == design.kinds
-    @test IRON.SharedDesign(first!, whole; compiling = unbuilt).remainder
-    IRON.shared(whole) do
-        layout, padded = IRON.shared_layout(stages(partial!), whole)
-        @test all(p -> p.a === p.b === nothing, padded)
-        headers = IRON.generic_headers(layout.stages; layout.k, layout.n, layout.rows, cols = 8, kinds = whole.kinds)
-        k0 = findfirst(==(:k0), IRON.SHARED_FIELDS)
-        @test headers[k0, 1] == 64 - 36 + 1 && headers[k0 - 1, 1] == 1
-        # That code is a second copy of the loops over a pair of tiles.
-        layout, _ = IRON.shared_layout(stages(first!), whole)
-        program(design) = IRON.generic_program(
-            layout; cols = 8, header = 16, canonical = true, design.kinds, design.remainder,
-        )
-        @test length(generate_mlir(program(whole))) > length(generate_mlir(program(design))) + 10_000
-        @test IRON.shared_form_key(whole, layout.n) != IRON.shared_form_key(design, layout.n)
-        @test_throws "whose K is whole tiles of 64" IRON.generic_program(
-            first(IRON.shared_layout(stages(partial!), whole)); cols = 8, header = 16, design.kinds, design.remainder,
-        )
-    end
-
-    # What a shared design does not take runs as it does outside the scope, and
-    # asking is no error: a product of `Int8` matrices, one of fewer than 16
-    # columns, a kind that the dry run did not record, and what the tiles of
-    # the design do not hold but those of the launch's own design do.
-    refused = [
-        () -> @fuse(host_array(Int32, 64, 64) .= host_array(Int8, 64, 64) * host_array(Int8, 64, 64)),
-        () -> @fuse(host_array(Float32, 64, 8) .= host_array(T, 64, 64) * host_array(T, 64, 8)),
-        doubled!,
-        () -> @fuse(host_array(Float32, 100, N) .= softmax(host_array(T, 100, 128) * host_array(T, 128, N); dims = 1)),
-        () -> @fuse(host_array(Float32, 100, N) .= layernorm(host_array(T, 100, 128) * host_array(T, 128, N))),
-        () -> @fuse(host_array(T, 64, N) .= T.(host_array(T, 64, 64) * host_array(T, 64, N) .+ host_array(T, 64, 128) * host_array(T, 128, N))),
-    ]
-    for f in refused
-        outside = launch_ranges(queued(f))
-        IRON.shared(design) do
-            @test IRON.shared_layout(stages(f), design) === nothing
-            @test IRON.shared_takes(stages(f)) === nothing
-            @test IRON.fits_launch(Val(:matmul), stages(f))
-            @test IRON.scope_form_key(Val(:matmul), stages(f)) === nothing
-            @test launch_ranges(queued(f)) == outside
-        end
-    end
-    # With `strict`, such a launch is an error that says why, before anything
-    # is compiled for it.
-    IRON.shared(design; strict = true) do
-        @test IRON.SHARED_STRICT[]
-        launch = only(last(IRON.schedule(queued(doubled!))))
-        @test_throws "the dry run did not record a product with the function" IRON.check_shared_launch(launch, design, true)
-        launch = only(last(IRON.schedule(queued(refused[1]))))
-        @test_throws "does not compute products of these operands and sizes" IRON.check_shared_launch(launch, design, true)
-        @test IRON.check_shared_launch(only(last(IRON.schedule(queued(first!)))), design, true) === nothing
-    end
-    @test !IRON.SHARED_STRICT[]
-    @test_throws "was given one of another" IRON.generic_program(
-        first(IRON.shared_layout(stages(second!), design)); cols = 8, header = 16, kinds = design.kinds[1:1],
-    )
-
-    # A plan is for the compiled form of its design: what the form is compiled
-    # for is the tiles and the kinds with their code, and two designs of the
-    # same kinds share it. Nothing of a design is counted or kept in it.
-    layout = first(IRON.shared_layout(stages(first!), design))
+    @test more.id == design.id + 1 && issubset(design.tiles.ids, more.tiles.ids) && more.tiles.ids != design.tiles.ids
     twin = IRON.SharedDesign(() -> (first!(); second!()); compiling = unbuilt)
-    @test twin.id != design.id && twin.kinds == design.kinds
-    @test IRON.shared_form_key(design, layout.n) == IRON.shared_form_key(twin, layout.n)
-    @test IRON.shared_form_key(design, layout.n) != IRON.shared_form_key(more, layout.n)
-    @test IRON.shared(() -> IRON.scope_form_key(Val(:matmul), stages(first!)), design) == IRON.shared_form_key(design, layout.n)
-    @test IRON.scope_form_key(Val(:matmul), stages(first!)) === nothing
-    @test fieldnames(IRON.SharedDesign) == (:id, :rows, :remainder, :kinds, :functions, :draft, :tiles)
-    @test design.tiles === nothing
-
-    # A build that fails leaves nothing behind: the design is not made, and
-    # the next one builds again.
-    @test forms() == 0
-    @test_throws "6000 bytes of stack" IRON.SharedDesign(first!; compiling = fails(ErrorException("the cores need 6000 bytes of stack")))
-    @test forms() == 0 && isempty(IRON.PLANS)
-    # Kinds whose code does not fit a core are an error that names them, where
-    # the design is made.
-    message = try
-        IRON.SharedDesign(() -> (first!(); second!()); compiling = fails(IRON.ProgramOverflow("core_0_2", 1200)))
-    catch err
-        sprint(showerror, err)
-    end
-    @test occursin("1200 bytes more than the program memory", message) && occursin("Record fewer kinds", message)
-    @test count("a product with", message) == 4 && occursin("stored as Float32, of which a core computes 16 rows at a time", message)
-    # That a form does not fit is remembered, as for a shape-generic design:
-    # the launches with these tiles then run as outside the scope.
-    # Every width of tile that a launch can have was asked for.
-    @test IRON.shared_widths(128) == (4, 8, 16) && IRON.shared_widths(64) == (4, 8, 16, 32, 64)
-    @test forms() == 3 && all(n -> IRON.GENERIC_DESIGNS[IRON.shared_form_key(design, n)] === nothing, (4, 8, 16))
-    IRON.shared(design) do
-        @test IRON.shared_takes(stages(first!)) === nothing
-        @test IRON.fits_launch(Val(:matmul), stages(first!))
-        @test IRON.scope_form_key(Val(:matmul), stages(first!)) === nothing
-    end
-    IRON.empty_plans!()
-    @test forms() == 0
-    IRON.shared(() -> @test(IRON.shared_takes(stages(first!)) !== nothing), design)
-
-    # With `strict`, a launch whose form does not fit is an error too.
-    IRON.shared_form(design, 4; compiling = fails(IRON.ProgramOverflow("core_0_2", 8)))
-    IRON.shared(design; strict = true) do
-        launch = only(last(IRON.schedule(queued(first!))))
-        @test_throws "does not fit a core in the tiles of this launch" IRON.check_shared_launch(launch, design, true)
-        # A scope in a strict one is strict unless it says otherwise.
-        IRON.shared(() -> @test(IRON.SHARED_STRICT[]), twin)
-        IRON.shared(() -> @test(!IRON.SHARED_STRICT[]), twin; strict = false)
-    end
-    IRON.empty_plans!()
-    # A plan made because the form did not fit is not kept as the plan on the
-    # form, and a launch without a plan has none to keep.
-    @test IRON.keeps_plan(nothing, :plan) && !IRON.keeps_plan(nothing, nothing)
-    @test !IRON.keeps_plan(IRON.shared_form_key(design, 4), :own) && !IRON.on_shared(:own)
-
-    # A design is compiled for every width of tile when it is made, from a
-    # program that is the one of a launch of that width.
-    programs, asked = Any[], ReentrantLock()
-    capture(build) = (@lock(asked, push!(programs, build.program)); throw(IRON.ProgramOverflow("core_0_2", 8)))
-    @test_throws "more than the program memory" IRON.compile_forms(design; compiling = capture)
-    @test length(programs) == 3 && forms() == 3
-    launched = IRON.generic_program(layout; cols = 8, header = 16, canonical = true, design.kinds, design.remainder)
-    @test layout.n == 4 && generate_mlir(launched) in map(generate_mlir, programs)
-    IRON.empty_plans!()
-    empty!(programs)
-    @test_throws "1 kind of products" IRON.SharedDesign(doubled!; compiling = capture)
-    @test length(programs) == 5
-    # Whatever the first kind is: here one that uses 16 rows of a tile of 128.
-    @test_throws "2 kinds of products" IRON.SharedDesign(; compiling = capture) do
-        @fuse logits .= Wout * out
-        @fuse z .= T.(layernorm(unit * x))
-    end
-    @test length(programs) == 8
-    IRON.empty_plans!()
-
-    # A run has a schedule for each design it runs on, and one outside
-    # `IRON.shared`, whose key is what it is without shared designs.
-    IRON.schedule(queued(first!))
-    @test only(keys(IRON.SCHEDULES)) isa Tuple{Bool, Union{Nothing, Tuple{Int, Bool, Nothing}}, Any}
-    @test isconcretetype(typeof(only(keys(IRON.SCHEDULES))))
-    IRON.shared(() -> IRON.schedule(queued(first!)), design)
-    IRON.shared(() -> IRON.schedule(queued(first!)), twin)
-    IRON.shared(() -> IRON.schedule(queued(first!)), twin)
-    @test length(IRON.SCHEDULES) == 3
-    @test count(key -> key isa Tuple{Bool, Tuple{Tuple{Int, Vector{UInt}}, Any}, Any}, collect(keys(IRON.SCHEDULES))) == 2
-    IRON.empty_plans!()
-
-    # A design that adds to one of shorter tiles cannot take what needs taller
-    # ones, and says so.
-    @test_throws r"tiles of 64 rows, and the dry run recorded what needs tiles of 128: a product with the function .*normalizer" IRON.SharedDesign(
-        () -> (doubled!(); first!()), small; compiling = unbuilt,
-    )
-    @test IRON.SharedDesign(doubled!, small; compiling = unbuilt).kinds == small.kinds
+    @test twin.id != design.id && twin.tiles.ids == design.tiles.ids
+    @test fieldnames(IRON.SharedDesign) == (:id, :tiles)
     # How the dry run groups its products into launches does not matter.
     apart = IRON.SharedDesign(; compiling = unbuilt) do
         @fuse z .= T.(layernorm(unit * x))
         @fuse q .= T.(Wq * z .+ bq)
         second!()
     end
-    @test apart.kinds == design.kinds && apart.rows == design.rows
-    @test occursin("1 kind of products", sprint(show, small))
+    @test apart.tiles.ids == design.tiles.ids
+
+    IRON.shared(design; strict = true) do
+        @test IRON.SHARED_STRICT[]
+        # A scope in a strict one is strict unless it says otherwise.
+        IRON.shared(() -> @test(IRON.SHARED_STRICT[]), twin)
+        IRON.shared(() -> @test(!IRON.SHARED_STRICT[]), twin; strict = false)
+    end
+    @test !IRON.SHARED_STRICT[]
+    IRON.empty_plans!()
+
+    # A run has a schedule for each design it runs on, and one outside
+    # `IRON.shared`.
+    IRON.schedule(queued(first!))
+    IRON.shared(() -> IRON.schedule(queued(first!)), design)
+    IRON.shared(() -> IRON.schedule(queued(first!)), twin)
+    IRON.shared(() -> IRON.schedule(queued(first!)), twin)
+    @test length(IRON.SCHEDULES) == 3
+    IRON.empty_plans!()
 
     # An error in the dry run leaves the arrays as they were, whether or not
     # an `@fuse` expression in it had collected products.
@@ -2488,32 +1525,13 @@ Base.ScopedValues.@with IRON.ON_TILES => false IRON.FUSE_PASS => false @testset 
         end
     end
     @test !IRON.dry_run() && all(a -> a.undefined === nothing, (z, q, h, out))
-    # In an `@fuse` expression the dry run has a queue of its own: nothing of
-    # it is left to the expression, whose queue is what it was.
-    left = queued() do
-        own = IRON.pending()
-        try
-            IRON.SharedDesign(; compiling = unbuilt) do
-                @test isempty(own) && IRON.pending() === nothing
-                first!()
-                mul!(h, W1, z)
-                error("stop")
-            end
-        catch err
-            @test err == ErrorException("stop")
-        end
-        @test IRON.pending() === own
-        inner = IRON.SharedDesign(() -> (first!(); mul!(h, W1, z)); compiling = unbuilt)
-        @test length(inner.kinds) == 3 && IRON.pending() === own
-    end
-    @test isempty(left) && all(a -> a.undefined === nothing, (z, q, h))
     # Tasks started in the dry run record as well, and the dry run waits for
     # them. One that queues a product after the dry run has ended fails, and
     # the product's destination is as it was.
     busy = IRON.SharedDesign(; compiling = unbuilt) do
         foreach(wait, [Threads.@spawn(foreach(_ -> first!(), 1:200)) for _ in 1:4])
     end
-    @test length(busy.kinds) == 2
+    @test busy.tiles.ids == IRON.SharedDesign(first!; compiling = unbuilt).tiles.ids
     go = Base.Event()
     late = Ref{Task}()
     IRON.SharedDesign(; compiling = unbuilt) do
@@ -2544,80 +1562,6 @@ Base.ScopedValues.@with IRON.ON_TILES => false IRON.FUSE_PASS => false @testset 
     @test occursin("after the dry run had", h.undefined) && occursin("threw an error first", out.undefined)
     foreach(a -> a.undefined = nothing, (h, out))
 
-    # A build that fails does not leave the others running, and the errors
-    # of all that fail are reported, each with where it came from.
-    IRON.empty_plans!()
-    running, ended = Threads.Atomic{Int}(0), Threads.Atomic{Int}(0)
-    function uneven(build)
-        Threads.atomic_add!(running, 1)
-        try
-            width = build.program.argtypes[2].parameters[2].parameters[2]
-            width == 4 && error("the build of width 4 failed")
-            sleep(0.3)
-            width == 16 && error("the build of width 16 failed")
-            throw(IRON.ProgramOverflow("core_0_2", 8))
-        finally
-            Threads.atomic_add!(ended, 1)
-            Threads.atomic_sub!(running, 1)
-        end
-    end
-    failed = try
-        IRON.compile_forms(design; compiling = uneven)
-    catch err
-        err
-    end
-    @test running[] == 0 && ended[] == 3
-    @test failed isa CompositeException && length(failed) == 2 && all(e -> e isa TaskFailedException, failed)
-    @test [e.task.exception.msg for e in failed] == ["the build of width 4 failed", "the build of width 16 failed"]
-    @test occursin("width 4 failed", sprint(showerror, failed)) && occursin("1 more exception", sprint(showerror, failed))
-    @test any(frame -> frame.func === :uneven, stacktrace(first(failed).task.backtrace))
-    IRON.empty_plans!()
-    lone = try
-        IRON.SharedDesign(first!; compiling = build -> build.program.argtypes[2].parameters[2].parameters[2] == 8 ? error("only this one") : throw(IRON.ProgramOverflow("core_0_2", 8)))
-    catch err
-        err
-    end
-    @test lone isa TaskFailedException && occursin("only this one", sprint(showerror, lone))
-    IRON.empty_plans!()
-
-    # With `strict`, a launch whose plan turns out not to be on the design is
-    # refused once it has the plan: here one given a plan of its own, as for a
-    # form that did not fit its cores when the launch asked for it.
-    IRON.shared(design; strict = true) do
-        arrays, numbers, launches = IRON.schedule(queued(first!))
-        launch = only(launches)
-        IRON.check_shared_launch(launch, design, true)
-        form = IRON.scope_form_key(Val(:matmul), launch.stages)
-        key = (true, form, Any[IRON.stage_kind(s) for s in launch.stages], launch.cols)
-        IRON.PLANS[key] = :own
-        @test_throws "does not run on the shared design" IRON.run_launch!(launch, arrays, numbers, true)
-        delete!(IRON.PLANS, key)
-    end
-    IRON.empty_plans!()
-
-    # With `IRON.SHAPE_GENERIC[]` off there is no shared design to make, and
-    # the launches of a scope run as outside it, which `strict` says.
-    IRON.SHAPE_GENERIC[] = false
-    try
-        @test_throws "`IRON.SHAPE_GENERIC[]` is off" IRON.SharedDesign(() -> error("not called"); compiling = unbuilt)
-        IRON.shared(design) do
-            @test IRON.shared_takes(stages(doubled!)) === nothing
-            @test launch_ranges(queued(doubled!)) == [1:1]
-        end
-        IRON.shared(design; strict = true) do
-            launch = only(last(IRON.schedule(queued(doubled!))))
-            @test_throws "`IRON.SHAPE_GENERIC[]` is off" IRON.check_shared_launch(launch, design, false)
-        end
-    finally
-        IRON.SHAPE_GENERIC[] = true
-    end
-    IRON.empty_plans!()
-
-    # Tasks that need the same form wait for the one that builds it.
-    builds = Threads.Atomic{Int}(0)
-    slow(_) = (Threads.atomic_add!(builds, 1); sleep(0.2); throw(IRON.ProgramOverflow("core_0_2", 8)))
-    results = fetch.([Threads.@spawn IRON.shared_form(design, layout.n; compiling = slow) for _ in 1:4])
-    @test all(isnothing, results) && builds[] == 1
     IRON.empty_plans!()
 end
 
@@ -2625,26 +1569,17 @@ end
 shared_scale(x) = 2.0f0 * x
 
 # States the designs of `src/linalg` and `src/nn` and the queue of statements.
-Base.ScopedValues.@with IRON.ON_TILES => false IRON.FUSE_PASS => false @testset "another definition under a shared design" begin
+Base.ScopedValues.@with IRON.FUSE_PASS => false @testset "another definition under a shared design" begin
     T = BFloat16
     W, x, y, z = host_array(T, 64, 64), host_array(T, 64, 16), host_array(T, 64, 16), host_array(T, 64, 16)
     scaled!() = @fuse y .= T.(shared_scale.(W * x))
     plain!() = @fuse z .= T.(relu.(W * x))
     design = IRON.SharedDesign(() -> (scaled!(); plain!()); compiling = nothing)
-    form() = IRON.shared_form_key(design, 4)
-    before = (IRON.shared(IRON.shared_mode, design), form())
     @eval shared_scale(x) = 3.0f0 * x
-    after = Base.invokelatest() do
-        (IRON.shared(IRON.shared_mode, design), form())
-    end
-    # The form is compiled again, for all launches of the design: also for
-    # those of the kind whose function is what it was.
-    @test before[1][1] == after[1][1] == design.id && before[1][2] != after[1][2]
-    @test before[2] != after[2] && before[2][1:4] == after[2][1:4]
     @eval shared_scale(x) = 2.0f0 * x
     # A design of tile kernels has the kernel of that function made again, and
     # its launches stay on it.
-    on_tile_kernels() do
+    let
         tiles = Base.invokelatest(() -> IRON.SharedDesign(() -> (scaled!(); plain!()); compiling = nothing))
         function kernels_of(f)
             launch = only(IRON.shared(() -> last(IRON.schedule(queued(f))), tiles))
@@ -2676,7 +1611,7 @@ end
     added!(a) = @fuse a.z .= T.(D * a.x .+ W2 * a.y .+ c2)
     # Over rows, where all kernels can be, and over columns.
     for rows in (true, false)
-        Base.ScopedValues.with(IRON.ON_TILES => true, IRON.TILE_ROWS => rows) do
+        Base.ScopedValues.with(IRON.TILE_ROWS => rows) do
             design = IRON.SharedDesign(; compiling = nothing) do
                 biased!(N[16]); plain!(N[16]); scaled!(N[16], 2.0f0); added!(N[16])
             end

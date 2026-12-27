@@ -43,9 +43,8 @@ Sequence
 close_design!
 ```
 
-## Matrix products as designs
+## A matrix product as a design
 
 ```@docs
-matmul_program
 matmul_transposed_program
 ```

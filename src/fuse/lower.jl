@@ -198,47 +198,6 @@ result_value(::Nothing) = :product
     return vbroadcast(Vec{16, Float32}, reinterpret(Float32, UInt32(low) + UInt32(high) * 0x00010000))
 end
 
-"""
-    store_tile!(f, acc, out, ev, Val(R), O, width)
-
-Write the first `R` rows of the result tile `out` from the tile `acc` of the
-product, 16 lanes at a time: the function `f` (a [`Hole`](@ref), or `nothing`)
-of each element and of the arguments in `ev` (one per column), converted to `O`.
-`out` may be `acc` itself. `width` is `nothing`, or a number the core has at run
-time: only the first `width` columns of the tile are then written.
-
-`out` normally has elements of `O`. A `Float32` result can also go out through a
-tile of `BFloat16`, when a design sends results of both types through one FIFO:
-each element then takes the place of two, and the tile arrives in the host's
-`Float32` buffer bit for bit.
-
-The tiles of a design for `Int8` operands are strips of 8 rows: `acc` holds the
-`Int32` product, a vector of 16 lanes is two columns of a strip, and an argument
-is the 16 values that go with them (see `load_arguments!`). The function
-is applied in place, and a result of `Int8` is then narrowed into `out`.
-"""
-@inline function store_tile!(
-        f, acc::Tile{S, Tuple{M, N, 1}}, out::Tile{OC, Tuple{M, N, 1}}, ev::Tile, r::Val, ::Type{O}, width,
-    ) where {S, OC, M, N, O}
-    # A design whose result tiles have the product's element type accumulates in
-    # them, so the product itself is already where it goes.
-    (f === nothing && O === S === OC) && return nothing
-    if width === nothing
-        for j in 1:N
-            store_column!(f, acc, out, ev, r, O, j)
-        end
-    else
-        for column in one(width):width
-            store_column!(f, acc, out, ev, r, O, Int(column))
-        end
-    end
-    return nothing
-end
-
-store_tile!(
-    f, acc::Tile{Int32, Tuple{8, N, MB}}, out::Tile{OC, Tuple{8, N, MB}}, ev::Tile, r::Val, ::Type{O}, ::Nothing,
-) where {OC, N, MB, O} = store_strips!(f, acc, out, ev, O)
-
 # Column `j` of a tile for `store_tile!`.
 @intrinsic store_column!(f, acc::Tile, out::Tile, ev::Tile, r::Val, O::Type, j::Int)::Nothing
 
@@ -426,7 +385,7 @@ end
 # --- functions of columns longer than a tile ----------------------------------------
 #
 # A column that the cores computing the product do not hold whole is reduced in a
-# pass of its own (see `ColumnPass`). A core then works on blocks of `MB` rows of
+# pass of its own (see `fused_column_pass!`). A core then works on blocks of `MB` rows of
 # `Q` columns of `Float32`, which it keeps in the first 32 rows of a buffer
 # `work` of 64: 32 consecutive rows of the block to a column of `work`, so
 # `MB ÷ 32` of them to a column of the block. The other rows hold what the

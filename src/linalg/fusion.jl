@@ -48,73 +48,6 @@ argument_eltype(::Type{Int8}) = Int32
 @inline convert_elements(::Type{T}, v::Vec{N}) where {T, N} = Vec{N, T}(v)
 @inline convert_elements(::Type{T}, x::Number) where {T} = T(x)
 
-# Copy the block of a pass over columns in the FIFO object `tile`, in which the
-# values are pairs of `BFloat16`, to `work` (see `reduce_block!`).
-@inline function load_block!(
-        work::Tile{Float32, Tuple{64, N, 1}}, tile::Tile{BFloat16, Tuple{64, N, 1}},
-    ) where {N}
-    for j in 1:N
-        vstore!(vreinterpret(Vec{16, Float32}, vload(Vec{32, BFloat16}, tile, 1, j, 1)), work, 1, j, 1)
-        vstore!(vreinterpret(Vec{16, Float32}, vload(Vec{32, BFloat16}, tile, 33, j, 1)), work, 17, j, 1)
-    end
-    return nothing
-end
-
-# Take the function's arguments for the coming tile of the product: they are the
-# first columns of the next object on A's FIFO, and are copied to `ev` so that the
-# object can be released for the tiles of A behind it.
-#
-# Where A is in lower precision its FIFO carries bytes, and the arguments are the
-# first bytes of the object: argument `q` is the `2 M` bytes from byte
-# `2 M (q - 1)` on, counted down the columns of the object, and 32 of them are 16
-# elements.
-@generated function load_arguments!(
-        f, a::FifoHandle{Name, Port, Tile{TA, Tuple{P, KA, 1}}},
-        ev::Tile{T, Tuple{M, QQ, 1}}, ::Val{R},
-    ) where {Name, Port, TA, P, KA, T, M, QQ, R}
-    Q = nargs(f)
-    Q == 0 && return Expr(:block, Expr(:meta, :inline), :(return nothing))
-    copies = map([(q, row) for q in 1:Q for row in 1:16:R]) do (q, row)
-        TA === T && return :(vstore!(vload(Vec{16, $T}, et, $row, $q, 1), ev, $row, $q, 1))
-        byte = sizeof(T) * (M * (q - 1) + row - 1)
-        (P % 32 == 0 && byte + 32 <= P * KA) || error(
-            "IRON: $Q arguments of $M rows do not fit a $P x $KA tile of $TA"
-        )
-        bytes = :(vload(Vec{32, $TA}, et, $(byte % P + 1), $(byte ÷ P + 1), 1))
-        :(vstore!(vreinterpret(Vec{16, $T}, $bytes), ev, $row, $q, 1))
-    end
-    body = quote
-        et = acquire!(a)
-        $(copies...)
-        release!(a)
-        return nothing
-    end
-    return Expr(:block, Expr(:meta, :inline), body.args...)
-end
-
-# For `Int8` operands the object is a tile of A's in strips of 8 rows, and holds
-# for each strip and argument the 16 `Int32` lanes that go with two columns of a
-# strip of the product: the strip's 8 values twice, as 64 bytes at the start of
-# the strip's 8 columns for that argument.
-@generated function load_arguments!(
-        f, a::FifoHandle{Name, Port, Tile{Int8, Tuple{8, K, MB}}},
-        ev::Tile{Int8, Tuple{64, QQ, MB}}, ::Val{R},
-    ) where {Name, Port, K, MB, QQ, R}
-    Q = nargs(f)
-    Q == 0 && return Expr(:block, Expr(:meta, :inline), :(return nothing))
-    copies = [
-        :(vstore!(vload(Vec{64, Int8}, et, 1, $(8 * (q - 1) + 1), $bi), ev, 1, $q, $bi))
-            for q in 1:Q for bi in 1:MB
-    ]
-    body = quote
-        et = acquire!(a)
-        $(copies...)
-        release!(a)
-        return nothing
-    end
-    return Expr(:block, Expr(:meta, :inline), body.args...)
-end
-
 # --- the lazy product -------------------------------------------------------------
 
 """
@@ -140,7 +73,7 @@ It is how a function of a product reads another array of the product's size,
 as a product with an identity matrix: the residual `Id * x .+ W * h .+ b`, or
 a mask added to the scores of an attention before their `softmax`. The terms
 are products of `BFloat16` matrices stored as such, of the same number of rows
-and of columns, on a shape-generic design (see [`generic_layout`](@ref)).
+and of columns.
 """
 struct MatMul{S, T, TA <: MatrixOperand, TB <: MatrixOperand} <: Operation{S, 2}
     a::TA
@@ -674,8 +607,7 @@ only for those.
   and a `return` are errors when the macro is expanded. This holds for what a
   macro call in the expression expands to as well, as in `@inbounds x = expr`.
 
-**With `IRON.FUSE_PASS` and `IRON.ON_TILES` both on**, which they are not by
-default, a function under `@fuse` is one list of stages that the types of its
+**With `IRON.FUSE_PASS` on**, which it is by default, a function under `@fuse` is one list of stages that the types of its
 arguments give, launched when it returns: it holds stages, sizes and
 arithmetic, checks that only throw, `foldl`, `map` and `foreach` over tuples
 and calls of other functions under `@fuse`, and anything else is an error

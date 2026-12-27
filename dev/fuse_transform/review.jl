@@ -18,7 +18,7 @@ else
     npu(a) = NPUArray(a)
     host(a) = Array(a)
 end
-on_pass(f) = Base.ScopedValues.with(f, IRON.ON_TILES => true, IRON.FUSE_PASS => true)
+on_pass(f) = Base.ScopedValues.with(f, IRON.FUSE_PASS => true)
 bf(seed, dims...) = BFloat16.(rand(MersenneTwister(seed), Float32, dims...) .- 0.5f0)
 relu0(x) = max(x, zero(x))
 rounded(x) = Float32(BFloat16(x))
@@ -129,8 +129,8 @@ function main()
 
     W8h, x8h = rand(MersenneTwister(8), Int8(-20):Int8(20), M, K), rand(MersenneTwister(9), Int8(-20):Int8(20), K, N)
     W8, x8 = npu(W8h), npu(x8h)
-    # Tile kernels take no `Int8` product with an `Int32` number at run time
-    # (the old designs run it), so only the error is checked here: it is
+    # Tile kernels take no `Int8` product with an `Int32` number at run time,
+    # so only the error is checked here: it is
     # thrown where the stage is written to its list.
     message = try
         on_pass(() -> added8(W8, x8, Int32(16777217)))

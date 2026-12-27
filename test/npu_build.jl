@@ -8,7 +8,7 @@
 # Without arguments the file is `npu.jl`; `tile.jl`, `tile_motion.jl` and
 # `stream.jl` have tests on the NPU as well.
 # `IRON_TEST_SWITCHES` names scoped switches of IRON to turn on for the run,
-# as `ON_TILES,FUSE_PASS`.
+# as `FUSE_PASS`.
 
 using IRON
 using Test

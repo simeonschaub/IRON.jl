@@ -51,21 +51,15 @@ Later calls in the process take far less: about 0.4 s for other sizes on a
 design that the process has used, 1 to 4 s for another design from the cache,
 and 2 to 9 s for one that has to be built.
 
-Most products need no design of their own sizes. A design is compiled for a
-kind of launch (the fused functions, the element types, the tile sizes), and
-the cores read the sizes of each product from a header. A launch of new sizes
-then only needs a new sequence of transfers, which takes about half a second
-to make. Some launches do get a design for their exact sizes: functions of
-columns longer than a tile, batches of fewer than 16 columns (32 for `Int8`),
-and a second operand of packed codes or MX blocks.
-
-The designs of plain products can be compiled ahead of time, also on a
-machine without an NPU:
-
-```julia
-IRON.precompile_classes([(512, 1024), (10, 1024)])   # those for products of these rows and columns
-IRON.precompile_classes()                             # all of them, several seconds each
-```
+Most products need no design of their own sizes. A design is compiled for
+the tile kernels of a launch: the fused functions, the element types and the
+sizes of the tiles, which many sizes of matrices have in common. The cores are
+sent what differs with each launch, such as the number of tiles. A launch of
+new sizes on kernels that are compiled only needs new instructions for the
+transfers, which takes far less than a build. Some kernels are compiled for
+the number of rows of the result: those whose tiles are whole columns of it,
+with weights in parts or an array argument of the function, and the pass over
+columns longer than a tile.
 
 ## The on-disk cache of designs
 

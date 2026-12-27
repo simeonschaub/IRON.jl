@@ -46,7 +46,7 @@ end
     # transfers of a design. Each had code that printed a type in a message.
     ours = [
         :mark_stages!, :join_stages!, :keep_arrays!, :lower_stages!, :program_problems!, :record_stage!, :kernel_problems,
-        :read_region!, :affine, :access_pattern, :access_parts, :link!, :transfer!,
+        :read_region!, :affine, :access_pattern, :access_parts, :transfer!,
     ]
     # The entries of the compilers. They call RegionIR and MLIR.jl, whose
     # released versions print types in their messages, so their code is ended

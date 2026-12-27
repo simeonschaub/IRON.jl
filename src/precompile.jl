@@ -1,9 +1,9 @@
 # What a process compiles before its first launch, run while the package is
-# precompiled so that the compiled code is kept with it: the MLIR of the designs
-# of a plain product, of a layer with a fused function and of a softmax, which
-# take the recording of expressions and the kernel compiler through the programs
-# of their cores, and their runtime sequences, and the designs of networks of
-# tile kernels. Nothing here uses a device or `aiecc`.
+# precompiled so that the compiled code is kept with it: the launches of a plain
+# product, of a layer with a fused function and of a softmax, which take the
+# recording of expressions through the tile kernels of their stages, and the
+# designs of networks of tile kernels with their runtime sequences. Nothing
+# here uses a device or `aiecc`.
 
 # What a layer's activation is to the cores: NNlib's `relu` of a `Vec`.
 workload_activation(x) = max(x, zero(x))
@@ -21,16 +21,8 @@ function precompile_workload()
     register_nputile_dialect!()
     array(T, dims...) = NPUArray{T, length(dims)}(nothing, Array{T}(undef, dims...))
     lazy(f, args...) = Broadcast.broadcasted(f, args...)
-    function design(statements)
-        layout, _ = generic_layout(launch_stages(statements))
-        cols = generic_cols(layout.stages)
-        header = buffers(layout) + 1
-        generate_mlir(generic_program(layout; cols, header, canonical = true))
-        return generate_sequence(generic_program(layout; cols, header))
-    end
     W, x, b = array(BFloat16, 16, 100), array(BFloat16, 100, 20), array(BFloat16, 16)
     plain = Statement(nothing, array(Float32, 16, 20), MatMul(W, x), Any[])
-    design([plain])
     logits = lazy(workload_bias, MatMul(W, x), b)
     fused, _, arguments = fuse(Broadcast.instantiate(lazy(BFloat16, lazy(workload_activation, logits))))
     h = array(BFloat16, 16, 20)
@@ -39,8 +31,6 @@ function precompile_workload()
     # is Julia's for the scalars.
     fused, _, arguments = fuse(column_softmax(MatMul(W, x)).broadcast)
     head = Statement(fused, array(Float32, 16, 20), MatMul(W, x), arguments)
-    design([layer])
-    design([head])
     # The launches of each, and of a run of two.
     foreach(statement -> schedule([statement]), (plain, layer, head))
     schedule([layer, Statement(nothing, array(Float32, 16, 20), MatMul(array(BFloat16, 16, 16), h), Any[])])
@@ -83,13 +73,10 @@ function precompile_tile_kernels(array, lazy)
         network((512, 10), array(BFloat16, 512, 1024), hidden, Float32, softmax),
         network((256, 64), array(Int8, 784, 64), narrow, Int8, narrow),
     )
-    Base.ScopedValues.with(ON_TILES => true) do
-        for run in runs
-            for launch in last(schedule(run))
-                launch.tiles === nothing && continue
-                kernels = unique(kernel_identity, TileKernel[s.kernel for s in launch.tiles.stages])
-                generate_mlir(canonical_program(kernels_design(kernels)))
-            end
+    for run in runs
+        for launch in last(schedule(run))
+            kernels = unique(kernel_identity, TileKernel[s.kernel for s in launch.tiles.stages])
+            generate_mlir(canonical_program(kernels_design(kernels)))
         end
     end
     empty_plans!()
@@ -120,7 +107,6 @@ function tile_workload()
         arrays, _, launches = schedule(statements)
         for launch in launches
             run = launch.tiles
-            run === nothing && continue
             stages = run.stages
             given = NPUArray[a for a in arrays[launch.arrays]]
             kernels = unique(kernel_identity, TileKernel[s.kernel for s in stages])
@@ -162,7 +148,7 @@ if ccall(:jl_generating_output, Cint, ()) == 1
     ccall(:jl_tag_newly_inferred_enable, Cvoid, ())
     try
         precompile_workload()
-        Base.ScopedValues.with(tile_workload, ON_TILES => true)
+        tile_workload()
     finally
         ccall(:jl_tag_newly_inferred_disable, Cvoid, ())
     end

@@ -1,4 +1,4 @@
-# `@fuse` as a pass over typed code, with `IRON.FUSE_PASS` (off by default).
+# `@fuse` as a pass over typed code, with `IRON.FUSE_PASS` (on by default).
 #
 # A fused function is inferred with an interpreter of its own
 # (`FusedInterpreter`), under whose overlays an operation on `NPUArray`s and a
@@ -1773,7 +1773,7 @@ body as it is written, compiled by the pass with `IRON.FUSE_PASS`, and
 @inline function fused(raw::F, queued::Q, args::Vararg{Any, N}) where {F, Q, N}
     # Also in the dry run of a shared design, which records the list of the
     # function where it would launch it (see `flush_recorded!`).
-    (FUSE_PASS[] && tile_scope()) || return fusing(queued, args...)
+    FUSE_PASS[] || return fusing(queued, args...)
     asked = FUSED_RAW[]
     asked === nothing || return (asked[] = (raw, args); nothing)
     # A queue that is being collected, by an `@fuse` on the queue around this

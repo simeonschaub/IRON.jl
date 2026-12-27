@@ -29,7 +29,7 @@ is an `NPUArray`, or a number that the cores take at run time (see
 What a kind of producer defines for its statements to be recorded, laid out and
 run: `producer_kind` (`:matmul` or `:conv`), `producer_operands` (its two
 arrays), `producer_shape` (the `size` attribute of its operation) and
-`producer_name`, and for its kind `fits_launch`, `make_plan` and `launch!`.
+`producer_name`.
 """
 struct Statement
     fused::Union{Nothing, Epilogue}
@@ -334,7 +334,7 @@ is counted among the numbers of the run, as a negative position.
 
 `buffers` and `argument_buffers` say which buffer each of those arrays is on:
 the position of the first array on it, which is another array where one is a
-`reshape` of the other (see [`reads_stale`](@ref)).
+`reshape` of the other.
 """
 struct StageInfo
     producer::Symbol
@@ -464,59 +464,9 @@ function localize(infos::AbstractVector{StageInfo}, buffers::Union{Nothing, Vect
     return stages, arrays, numbers
 end
 
-# What identifies a stage of a launch, and so with the others its plan. Which
-# arrays share a buffer is not part of it: that decides whether stages share a
-# launch (see `reads_stale`), and the plan of those that do is the same.
-stage_kind(s::StageInfo) = (
-    s.producer, fused_key(s.fused), fused_world(s.fused), s.operands, s.out, s.size, s.arrays, s.arguments,
-    s.more, s.terms,
-)
-
-"""
-    reads_stale(stages, prepared, late) -> Bool
-
-Whether a stage of the launch of `stages` would read, or leave, contents that
-are not those of the run in order. A launch runs its stages one after another
-on the buffers themselves, so a stage reads what the ones before it stored,
-whichever array of the buffer it reads it through. What the host does around
-the launch is outside of that order:
-
-- what a stage reads from a copy that the host makes before the launch must not
-  be on a buffer that an earlier stage stores. Those are the arguments of its
-  function, and of its arrays the positions `prepared[i]`;
-- with `late[i]`, the result of stage `i` is on its buffer only after the
-  launch, when the host copies it there. No later stage may read that buffer,
-  or store into it, through another array. (Through the same array, the kind's
-  layout says what holds: the stand-in may serve both.)
-
-The layout of every kind of launch asks this of the stages it would lay out,
-and has none for them if it holds: they are then scheduled as launches of their
-own, which run in order.
-"""
-function reads_stale(stages::AbstractVector{StageInfo}, prepared, late)
-    # The array through which each buffer was last stored, and whether late.
-    stored = Dict{Int, Tuple{Int, Bool}}()
-    behind(q, b) = (found = get(stored, b, nothing); found !== nothing && found[2] && found[1] != q)
-    for (s, copied, after) in zip(stages, prepared, late)
-        for (q, b) in zip(s.arguments, s.argument_buffers)
-            q > 0 && haskey(stored, b) && return true
-        end
-        for i in 1:2
-            q, b = s.arrays[i], s.buffers[i]
-            (q in copied ? haskey(stored, b) : behind(q, b)) && return true
-        end
-        # The operands of the terms of a sum are read where they are.
-        any(behind(q, b) for (q, b) in zip(s.more, s.more_buffers)) && return true
-        behind(s.arrays[3], s.buffers[3]) && return true
-        stored[s.buffers[3]] = (s.arrays[3], after)
-    end
-    return false
-end
-
-# Whether the stages `members` of `ir` can run as one launch: all are products
-# or all convolutions, and their kind has a layout for them together, which it
-# has not if one would read stale contents (see `reads_stale`). `buffers` has
-# the buffer of every array of the run, and `found` keeps what is found out on the
+# Whether the stages `members` of `ir` can run as one launch: tile kernels
+# compute each, and all in one launch (see `fused_launch`). `buffers` has the
+# buffer of every array of the run, and `found` keeps what is found out on the
 # way, which is most of the work: whether tile kernels run a stage, and the
 # launch of some.
 function shares_launch(
@@ -524,16 +474,9 @@ function shares_launch(
         found::Dict{Vector{RegionIR.Op}, Any} = Dict{Vector{RegionIR.Op}, Any}(),
     )
     infos = first(localize([stage_info(ir, s) for s in members], buffers))
-    # Stages that tile kernels run share a launch with each other only.
-    fused = [get!(() -> fused_stages(ir, s) !== nothing, found, [s]) for s in members]
-    if all(fused)
-        before = length(members) > 2 ? get(found, members[1:(end - 1)], nothing) : nothing
-        return get!(() -> fused_launch(ir, members, infos; before), found, copy(members)) !== nothing
-    end
-    any(fused) && return false
-    kind = first(infos).producer
-    all(s -> s.producer === kind, infos) || return false
-    return fits_launch(Val(kind), infos)
+    all(s -> get!(() -> fused_stages(ir, s) !== nothing, found, [s]), members) || return false
+    before = length(members) > 2 ? get(found, members[1:(end - 1)], nothing) : nothing
+    return get!(() -> fused_launch(ir, members, infos; before), found, copy(members)) !== nothing
 end
 
 """
@@ -563,51 +506,25 @@ Base.setindex!(slot::PlanSlot, plan) = @atomic :release slot.plan = plan
 One launch of the schedule of a run: the `statements` of the run it computes,
 their `stages` (see [`StageInfo`](@ref)) with arrays and numbers counted among
 those of the launch, which `arrays` and `numbers` of the run those are, and the
-plan, once the launch has run. `cols` is the number of columns of cores of the
-design it is planned on if the launches of the run decide that together (see
-[`design_class`](@ref)), and 0 if it is the launch's own matter.
+plan, once the launch has run. `tiles` are the stages as calls of tile kernels.
+In [`IRON.shared`](@ref), `fallback` says that the kernels of the shared design
+do not compute the stages, and that the launch runs as outside of the scope.
 """
 struct Launch
     statements::UnitRange{Int}
     stages::Vector{StageInfo}
     arrays::Vector{Int}
     numbers::Vector{Int}
-    cols::Int
     plan::PlanSlot
-    # The stages as calls of tile kernels (a `TileRun`, of the tile layer that
-    # is defined after this), if the launch is one of those.
+    # A `TileRun`, of the tile layer that is defined after this.
     tiles::Any
-end
-
-"""
-    design_class(::Val{producer}, stages) -> Union{Nothing, Tuple{Any, Int}}
-
-What the design of the launch of `stages` is compiled for but for its number of
-columns of cores, and that number, if a design of the class on more columns
-runs the launch as well; `nothing` otherwise.
-
-The launches of a run that are of one class are planned on the columns of the
-widest of them, and so on one design: the array is configured again whenever a
-launch runs on another design than the one before it, which takes longer than
-the launch on the narrower design saves.
-"""
-design_class(::Val, stages::Vector{StageInfo}) = nothing
-
-# The columns of cores each of the launches of `stages` is planned on (see
-# `design_class`).
-function shared_columns(stages::Vector{Vector{StageInfo}})
-    classes = [design_class(Val(first(s).producer), s) for s in stages]
-    return map(classes) do class
-        class === nothing && return 0
-        maximum(last(c) for c in classes if c !== nothing && isequal(first(c), first(class)))
-    end
+    fallback::Bool
 end
 
 # The launches of every kind of run met so far, and the plans of their launches
-# by the kinds of their stages. `PLANS_LOCK` is held while one of them, or
-# `GENERIC_DESIGNS` or `CONV_DESIGNS`, is looked at or changed, and while a
-# schedule is worked out, which takes no build. It is not held while a plan or
-# a design is made (see `once!`).
+# (see `plan_key`). `PLANS_LOCK` is held while one of them is looked at or
+# changed, and while a schedule is worked out, which takes no build. It is not
+# held while a plan or a design is made (see `once!`).
 const SCHEDULES = Dict{Any, Vector{Launch}}()
 const PLANS = Dict{Any, Any}()
 const PLANS_LOCK = ReentrantLock()
@@ -619,15 +536,13 @@ mutable struct Making
     tasks::Int
 end
 
-# What is being made for `PLANS`, `GENERIC_DESIGNS` and `CONV_DESIGNS`, by table
-# and key. An entry is there for as long as a task makes or waits for it.
+# What is being made for `PLANS`, by table and key. An entry is there for as long as a task makes or waits for it.
 const MAKING = Dict{Any, Making}()
 
 """
     once!(make, table, key; keep = Returns(true))
 
-The entry of `table` (`PLANS`, `GENERIC_DESIGNS` or `CONV_DESIGNS`) for `key`,
-which `make()` makes if there is none and which is then stored if `keep` says so
+The entry of `table` (`PLANS`) for `key`, which `make()` makes if there is none and which is then stored if `keep` says so
 of it.
 
 Making a plan or a design can take `aiecc` a whole build, so `PLANS_LOCK` is
@@ -665,15 +580,16 @@ end
 
 The IR of the run of `statements` with its stages in `launches`, its
 `npu.launch`es: what [`record_run`](@ref), [`fuse!`](@ref) and
-[`partition!`](@ref) make of it, with the stages of the launches that tile
-kernels run as calls of those (`nputile.stage`).
+[`partition!`](@ref) make of it, with the stages of its launches as calls of
+tile kernels (`nputile.stage`). It is an error, with the reason, if tile
+kernels do not compute one of the stages.
 """
 run_ir(statements::Vector{Statement}) = (run = lowered_run(statements); (run.ir, run.launches))
 
 # The IR of `run_ir` with, for each of its launches, the stages as the layout
 # of a launch reads them, the arrays and the numbers of the run that are the
-# launch's (see `localize`), and what tile kernels run of it (a `TileRun`, or
-# `nothing`).
+# launch's (see `localize`), what tile kernels run of it (a `TileRun`), and
+# whether it is a launch that the shared design of the scope does not compute.
 function lowered_run(statements::Vector{Statement})
     ir, = record_run(statements)
     fuse!(ir)
@@ -687,13 +603,35 @@ function lowered_run(statements::Vector{Statement})
         length(group) > 1 && haskey(found, group) ? found[group] : fused_launch(ir, group, first(parts))
             for (group, parts) in zip(members, localized)
     ]
+    # What the kernels of a shared design do not compute runs as outside of its scope.
+    fallback = [call === nothing && shared_tiles() !== nothing for call in calls]
+    outside(f) = Base.ScopedValues.with(f, SHARED => nothing)
+    for (i, (group, parts)) in enumerate(zip(members, localized))
+        fallback[i] && (calls[i] = outside(() -> fused_launch(ir, group, first(parts))))
+        calls[i] === nothing && error(
+            "IRON: the NPU does not compute ", stage_text(first(parts)), ": ",
+            fallback[i] ? outside(() -> launch_refusal(ir, group, first(parts))) : launch_refusal(ir, group, first(parts)),
+        )
+    end
     narrow = narrow_launches(ir, members, map(first, localized), calls)
-    tiles = Any[
+    lowered(group, parts, wide, few) =
         Base.ScopedValues.@with TILE_COLUMNS => (few === nothing ? tile_columns() : NARROW_COLUMNS) lower_launch!(ir, group, something(few, Some(wide)), parts...)
-            for (group, parts, wide, few) in zip(members, localized, calls, narrow)
+    tiles = Any[
+        apart ? outside(() -> lowered(group, parts, wide, few)) : lowered(group, parts, wide, few)
+            for (group, parts, wide, few, apart) in zip(members, localized, calls, narrow, fallback)
     ]
     RegionIR.verify(ir)
-    return (; ir, launches, localized, tiles)
+    return (; ir, launches, localized, tiles, fallback)
+end
+
+# The stages `infos` of a launch that tile kernels do not compute, for a message.
+function stage_text(infos::Vector{StageInfo})
+    length(infos) == 1 || return "these $(length(infos)) stages in one launch"
+    info = only(infos)
+    function_text = info.fused === nothing ? "" : " with its function"
+    info.producer === :conv && return "this convolution of images of $(join(info.size[1], " x "))$function_text"
+    what = isempty(info.terms) ? "matrix product" : "sum of $(length(info.terms) + 1) matrix products"
+    return "this $(join(info.size[1:3], " x ")) $what of `$(info.operands[1])` and `$(info.operands[2])`$function_text"
 end
 
 # Why tile kernels do not run the stages `group` of `ir`, whose localized
@@ -712,10 +650,10 @@ end
 # (see `narrow_launch`): of the launches whose design is loaded in every run, as
 # those before and after them, the first after the last one, are on others.
 function narrow_launches(ir::RegionIR.IR, members, infos, calls)
-    designs = [c === nothing ? nothing : sort!(unique(call.kernel.id for stage in c for call in stage)) for c in calls]
+    designs = [sort!(unique(call.kernel.id for stage in c for call in stage)) for c in calls]
     n = length(calls)
     return Any[
-        calls[i] === nothing || designs[i] in (designs[mod1(i - 1, n)], designs[mod1(i + 1, n)]) ? nothing :
+        designs[i] in (designs[mod1(i - 1, n)], designs[mod1(i + 1, n)]) ? nothing :
             narrow_launch(ir, members[i], infos[i], calls[i]) for i in 1:n
     ]
 end
@@ -727,14 +665,6 @@ function run_key(statements::Vector{Statement}, (_, _, slots, buffers) = run_slo
     return Tuple{Any, eltype(slots)}[(s.kind, slot) for (s, slot) in zip(statements, slots)], buffers
 end
 
-# The stages of the run of `statements` taken as one launch, as its layout
-# reads them.
-function launch_stages(statements::Vector{Statement})
-    ir, = record_run(statements)
-    fuse!(ir)
-    return first(localize([stage_info(ir, s) for s in stages(ir)], last(run_slots(statements))))
-end
-
 """
     schedule(statements) -> (arrays, numbers, launches)
 
@@ -744,82 +674,47 @@ ones. The launches are worked out once for a kind of run, from its IR (see
 [`run_ir`](@ref)): what identifies it is the kind of every statement and how
 the arrays connect them, not the arrays themselves.
 """
-function schedule(statements::Vector{Statement}, generic::Bool = shape_generic())
+function schedule(statements::Vector{Statement})
     slots = run_slots(statements)
     arrays, numbers = slots
     mode = shared_mode()
     # Two keys of concrete types, so that the lookup outside `IRON.shared`
     # costs what it does without shared designs.
-    # Outside, tile kernels run what they have kernels for, but for a dry run.
-    launches = mode === nothing ? scheduled!(statements, generic, (generic, tile_switches(), run_key(statements, slots))) :
-        scheduled!(statements, generic, (generic, (mode, tile_switches()), run_key(statements, slots)))
+    launches = mode === nothing ? scheduled!(statements, (tile_switches(), run_key(statements, slots))) :
+        scheduled!(statements, ((mode, tile_switches()), run_key(statements, slots)))
     return arrays, numbers, launches
 end
 
 # What of the scope the launches of tile kernels depend on besides the shared
 # design: the columns and rows of the array they may take, and a form that
-# is set for their products. `nothing` where tile kernels run nothing.
-tile_switches() = on_tiles() ? (TILE_COLUMNS[], TILE_ROWS[], DENSE_FORM[]) : nothing
+# is set for their products.
+tile_switches() = (TILE_COLUMNS[], TILE_ROWS[], DENSE_FORM[])
 
 # The launches of the run of `statements`, kept under `key`.
-function scheduled!(statements::Vector{Statement}, generic::Bool, key)
+function scheduled!(statements::Vector{Statement}, key)
     return lock(PLANS_LOCK) do
         found = get(SCHEDULES, key, nothing)
         found === nothing || return found
-        SCHEDULES[key] = Base.ScopedValues.@with RUN_SHAPE_GENERIC => generic launches_of(statements)
+        SCHEDULES[key] = launches_of(statements)
     end
 end
 
 # The launches of the run of `statements`, from its IR.
 function launches_of(statements::Vector{Statement})
     run = lowered_run(statements)
-    # Tile kernels take the columns of their stages, also of products that no other design takes.
-    others = findall(isnothing, run.tiles)
-    cols = zeros(Int, length(run.tiles))
-    cols[others] = shared_columns(map(first, run.localized[others]))
     done = 0
-    return map(run.localized, cols, run.tiles) do parts, cols, tiles
+    return map(run.localized, run.tiles, run.fallback) do parts, tiles, fallback
         first = done + 1
         done += length(parts[1])
-        Launch(first:done, parts..., cols, PlanSlot(), tiles)
+        Launch(first:done, parts..., PlanSlot(), tiles, fallback)
     end
 end
 
 # Make the calls `fused` of tile kernels of the stages `group` of a launch of `ir`, and
-# return them as the stages of the launch, whose arrays are `arrays` of the run;
-# `nothing` if the launch is not one of tile kernels, and `fused` is `nothing`.
+# return them as the stages of the launch, whose arrays are `arrays` of the run.
 function lower_launch!(ir::RegionIR.IR, group::Vector{RegionIR.Op}, fused, infos::Vector{StageInfo}, arrays::Vector{Int}, numbers::Vector{Int})
-    fused === nothing && return nothing
     lowered = RegionIR.Op[op for (s, calls) in zip(group, fused) for op in lower_stage!(ir, s, calls)]
     return read_launch(ir, lowered, arrays, numbers, stand_ins(infos, fused))
-end
-
-# The plan of `launch`, which is compiled the first time one of its kind is
-# asked for in a session. `nothing` if making it showed that the stages cannot
-# share a launch after all (see `make_plan`): what `fits_launch` says of them
-# has changed, so the schedules are forgotten, and the run is scheduled again.
-#
-# A launch that has its plan takes no lock for it: the plan is assigned once
-# (see `PlanSlot`).
-function plan!(launch::Launch, generic::Bool = shape_generic())
-    planned = @atomic :acquire launch.plan.plan
-    planned === nothing || return planned
-    kind = first(launch.stages).producer
-    plan = Base.ScopedValues.@with RUN_SHAPE_GENERIC => generic begin
-        # A plan on a shared design is one for the compiled form it runs on.
-        form = scope_form_key(Val(kind), launch.stages)
-        key = (generic, form, Any[stage_kind(s) for s in launch.stages], launch.cols)
-        # A launch that was to run on a form that turned out not to fit its
-        # cores has a plan as outside the scope, which is kept as that one is.
-        once!(PLANS, key; keep = plan -> keeps_plan(form, plan)) do
-            make_plan(Val(kind), launch.stages; launch.cols)
-        end
-    end
-    if plan === nothing
-        @lock PLANS_LOCK empty!(SCHEDULES)
-        return nothing
-    end
-    return launch.plan[] = plan
 end
 
 # Fail if one of `stages` reads one of the `arrays` of their launch without
@@ -836,50 +731,22 @@ function define_results!(stages::Vector{StageInfo}, arrays::Vector{Any})
     return nothing
 end
 
-# Which of the first `n` arrays of a launch of `stages` the launch stores into,
-# and which it reads: those that a stage computes on before one has stored into
-# their buffer, all of it.
-function launch_uses(stages::AbstractVector{StageInfo}, n::Integer)
-    writes, reads = fill(false, n), fill(false, n)
-    stored = Set{Int}()
-    for s in stages
-        for (q, b) in ((s.arrays[1], s.buffers[1]), (s.arrays[2], s.buffers[2]), zip(s.more, s.more_buffers)...)
-            q <= n && !(b in stored) && (reads[q] = true)
-        end
-        writes[s.arrays[3]] = true
-        push!(stored, s.buffers[3])
-    end
-    return writes, reads
-end
+# In the scope of a shared design, call `f` as outside of it for a `launch`
+# that the design does not compute.
+in_scope(f, launch::Launch) = launch.fallback ? Base.ScopedValues.with(f, SHARED => nothing) : f()
 
-# Run `launch` on the `arrays` and `numbers` of its run, and return whether it
-# ran: it did not if it has no plan (see `plan!`).
-function run_launch!(
-        launch::Launch, arrays::Vector{Any}, numbers::Vector{Any}, generic::Bool = shape_generic(),
-    )
-    launch.tiles === nothing || return run_tiles!(launch, launch.tiles, arrays, numbers)
-    design = SHARED[]
-    (design !== nothing && SHARED_STRICT[]) && check_shared_launch(launch, design, generic)
-    plan = plan!(launch, generic)
-    plan === nothing && return false
-    # The form of the design may have turned out not to fit its cores.
-    (design !== nothing && SHARED_STRICT[]) && check_shared_launch(launch, design, generic)
-    mine, values = arrays[launch.arrays], numbers[launch.numbers]
-    @lock plan.lock begin
-        define_results!(launch.stages, mine)
-        launch!(plan, launch.stages, mine, values)
-    end
-    (design === nothing || on_shared(plan)) || count_fallback!()
-    return true
-end
-
-# Run `launch`, one of tile kernels, on the `arrays` of its run.
-# The plan of `launch`, which tile kernels run, on its arrays `given`: see
-# `plan!`, which this is for such a launch.
+# The plan of `launch` on its arrays `given`, which is compiled the first time
+# one of its kind is asked for in a session. `nothing` if making it showed that
+# the kernels do not fit a core after all (see `tile_plan`): what `kernels_fit`
+# says of them has changed, so the schedules are forgotten, and the run is
+# scheduled again.
+#
+# A launch that has its plan takes no lock for it: the plan is assigned once
+# (see `PlanSlot`).
 function tile_plan!(launch::Launch, given::Vector{NPUArray})
     planned = @atomic :acquire launch.plan.plan
     planned === nothing || return planned
-    plan = tile_plan(launch.tiles, given)
+    plan = in_scope(() -> tile_plan(launch.tiles, given), launch)
     if plan === nothing
         @lock PLANS_LOCK empty!(SCHEDULES)
         return nothing
@@ -887,7 +754,17 @@ function tile_plan!(launch::Launch, given::Vector{NPUArray})
     return launch.plan[] = plan
 end
 
-function run_tiles!(launch::Launch, tiles, arrays::Vector{Any}, numbers::Vector{Any})
+# Run `launch` on the `arrays` and `numbers` of its run, and return whether it
+# ran: it did not if it has no plan (see `tile_plan!`).
+function run_launch!(launch::Launch, arrays::Vector{Any}, numbers::Vector{Any})
+    tiles = launch.tiles
+    if launch.fallback
+        SHARED_STRICT[] && error(
+            "IRON: in `IRON.shared` with `strict`, a launch of $(length(launch.stages)) \
+            $(length(launch.stages) == 1 ? "stage" : "stages") does not run on the shared design: \
+            the dry run recorded no launch whose tile kernels compute these stages"
+        )
+    end
     mine = arrays[launch.arrays]
     given = NPUArray[a for a in mine]
     plan = tile_plan!(launch, given)
@@ -899,66 +776,29 @@ function run_tiles!(launch::Launch, tiles, arrays::Vector{Any}, numbers::Vector{
         define_results!(launch.stages, mine)
         run_launch(plan.launch, NPUArray[given; plan.packed], floats; whole_stores = true)
     end
+    launch.fallback && count_fallback!()
     return true
 end
-
-# Whether `plan`, made for a launch that was to run on the compiled form
-# `form` of a shared design, or on none with `nothing`, is kept as the plan of
-# such launches: not if the launch has no plan, and not a plan on a design of
-# the launch's own that was made because the form did not fit its cores. That
-# one is kept as the launch's plan outside the scope, and after
-# `IRON.empty_plans!` the form is asked for again.
-keeps_plan(form, plan) = plan !== nothing && (form === nothing || on_shared(plan))
-
-# Whether `plan` runs on a compiled form of a shared design.
-on_shared(plan) = false
-
-# What the compiled form of the scope's shared design that the launch of
-# `stages` runs on is compiled for, or `nothing` if it runs on none.
-scope_form_key(::Val, stages::Vector{StageInfo}) = nothing
-
-# Fail if `launch` does not run on the shared design `design` of its scope,
-# before anything is compiled for it.
-function check_shared_launch(launch::Launch, design, generic::Bool)
-    planned = @atomic :acquire launch.plan.plan
-    kind = Val(first(launch.stages).producer)
-    takes = planned !== nothing ? on_shared(planned) :
-        Base.ScopedValues.@with(RUN_SHAPE_GENERIC => generic, scope_form_key(kind, launch.stages)) !== nothing
-    takes || error(
-        "IRON: in `IRON.shared` with `strict`, a launch of $(length(launch.stages)) \
-        $(length(launch.stages) == 1 ? "product" : "products") does not run on the shared design: \
-        $(Base.ScopedValues.@with(RUN_SHAPE_GENERIC => generic, shared_refusal(launch.stages, design)))"
-    )
-    return nothing
-end
-
-# What `stage` takes as the arguments of its function, of the `arrays` and
-# `numbers` of its launch.
-stage_arguments(stage::StageInfo, arrays, numbers) = Any[q > 0 ? arrays[q] : numbers[-q] for q in stage.arguments]
 
 # Run the `statements` in order, as the launches of their `schedule`. A launch
 # that turns out to have no plan has the statements from it on scheduled again,
 # into other launches. If a launch cannot be submitted, what the statements from it
 # on were to store is marked undefined, and so is everything the run was to store if
 # it cannot be laid out, which is known before any of it runs.
-# `SHAPE_GENERIC[]` is read once, for all of the run: where the schedule and
-# the plans are worked out, which is the first time only, it is what
-# `shape_generic` gives (see `schedule` and `plan!`).
 function run_statements!(statements::Vector{Statement})
     dry = DRY_RUN[]
     dry === nothing || return record_dry!(dry, statements)
     done = 0
-    generic = shape_generic()
     try
         while done < length(statements)
             ran = done
-            arrays, numbers, launches = schedule(statements[(ran + 1):end], generic)
-            # The launches of tile kernels have their plans before any runs:
-            # if the code of one does not fit its cores, all of the run is
-            # scheduled again, as a later session schedules it.
-            all(l -> l.tiles === nothing || tile_plan!(l, NPUArray[a for a in arrays[l.arrays]]) !== nothing, launches) || continue
+            arrays, numbers, launches = schedule(statements[(ran + 1):end])
+            # The launches have their plans before any runs: if the code of
+            # one does not fit its cores, all of the run is scheduled again,
+            # as a later session schedules it.
+            all(l -> tile_plan!(l, NPUArray[a for a in arrays[l.arrays]]) !== nothing, launches) || continue
             for launch in launches
-                run_launch!(launch, arrays, numbers, generic) || break
+                run_launch!(launch, arrays, numbers) || break
                 done = ran + last(launch.statements)
             end
         end
@@ -1139,13 +979,11 @@ end
 
 Forget the plans of the matrix products and convolutions of this session: close
 their designs on the device, with their instruction buffers, and let the arrays
-they pad operands and results in be freed. A plan is kept for every kind of
+that the host packs weights into be freed. A plan is kept for every kind of
 launch, and a program that computes products of many kinds, of many sizes for
 example, can call this to release what they hold. The next launch of each kind
-makes its plan again, from the design kept on disk if there is one.
-
-The designs of tile kernels and the launches made on them go as well, and are
-made again in the same way.
+makes its plan again, from the design kept on disk if there is one. The
+designs of programs of tile kernels and the launches made on them go as well.
 
 What the session remembers of the expressions it fused goes too, where it grows
 with the sizes they were used with: which function an expression of given sizes
@@ -1155,14 +993,9 @@ statements that other tasks have queued refer to them.
 """
 function empty_plans!()
     lock(PLANS_LOCK) do
-        for plan in values(PLANS)
-            # The designs of tile kernels are released below, each once.
-            plan isa TilePlan || @lock plan.lock close_design!(design(plan))
-        end
         empty!(PLANS)
         empty!(SCHEDULES)
-        empty!(GENERIC_DESIGNS)
-        empty!(CONV_DESIGNS)
+        # The designs of the plans are released here, each once.
         empty_tile_plans!()
         @lock TILE_KERNELS_LOCK foreach(empty!, (PROGRAM_OVERFLOWS, STACK_SHORTFALLS, KERNELS_FIT, PLANNED_DESIGNS))
         @lock FUSED_WORLDS_LOCK empty!(FUSED_WORLDS)

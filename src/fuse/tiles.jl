@@ -885,10 +885,6 @@ function FusedStage(kernel::TileKernel, grid::Dims, roles::Vector{Any}, sizes::D
     return FusedStage(kernel, grid, roles, padded, packed, plan, own, seconds, apart)
 end
 
-# What `@fuse` runs on: the tile kernels where they have a kernel for a stage,
-# or, with this off, the designs of `src/linalg` and `src/nn` only.
-const ON_TILES = Base.ScopedValues.ScopedValue(true)
-
 # What `fused_kernel` made a kernel of: its template, argument types, and function.
 const KernelSource = Tuple{Any, Any, Union{Nothing, Epilogue}}
 
@@ -1117,7 +1113,7 @@ end
 # kernels, with the functions that they apply as they are defined now.
 function shared_tiles()
     design = SHARED[]
-    (design === nothing || design.tiles === nothing) && return nothing
+    design === nothing && return nothing
     shared = design.tiles::SharedTiles
     kernels_now!(shared)
     return shared
@@ -1137,18 +1133,6 @@ draft_columns(N::Int) = min(DRAFT_COLUMNS[], prevpow(2, N))
 
 # The most columns of a tile that the kernel of a stage of `N` columns is tried with.
 most_columns(N::Int) = TILE_DRAFT[] === nothing ? NPUTile.dealt_columns(N) : draft_columns(N)
-
-# Whether tile kernels run the stages of this scope: not on a shared design of
-# kinds, which is one of `src/linalg`.
-function tile_scope()
-    ON_TILES[] || return false
-    design = SHARED[]
-    return design === nothing || design.tiles !== nothing
-end
-
-# Whether the stages of a run are made calls of tile kernels: not in a dry
-# run, which records them.
-on_tiles() = tile_scope() && DRY_RUN[] === nothing
 
 # The `tiles` of `kernel`, one made from a template: its constant.
 kernel_tiles(kernel::TileKernel) = only(q for q in kernel.argtypes.parameters if q <: Constant).parameters[2]
@@ -1938,6 +1922,36 @@ macro refused(why)
     end
 end
 
+# What a core lacks to hold `kernels` in one design, as the design says it, or
+# `nothing` if it has room for them.
+function fit_problem(kernels::TileKernel...)
+    try
+        planned_design(TileKernel[kernels...])
+        return nothing
+    catch e
+        e isa KernelError || rethrow()
+        return e.msg
+    end
+end
+
+# Of the texts of `fit_problem`, the one that needs the fewest bytes.
+function least_problem(problems::Vector{String})
+    needed(text) = something(tryparse(Int, something(match(r"needs (\d+) bytes", text), (; captures = ("",))).captures[1]), typemax(Int))
+    return isempty(problems) ? nothing : argmin(needed, problems)
+end
+
+# Why tile kernels do not compute a product of `M` rows whose function is one
+# of whole columns that take a pass of their own: a core holds whole columns
+# of the result for the pass, in two objects of a stream and in a tile, next
+# to what the kernel of the product needs. `problem` is what the design that
+# came closest lacks.
+function long_columns(M::Int, problem::Union{Nothing, String})
+    return "its function is one of whole columns of $M rows, which a pass over the columns of the product computes, \
+        and a core has no room for $(problem === nothing ? "the kernels of the product and of that pass" : "them: $(replace(problem, r"\. Use smaller tiles$" => ""))"). \
+        Compute the product with `@fuse`, and the function of its columns on the host; \
+        a product of fewer rows, and in some cases one of fewer terms, leaves room for the pass"
+end
+
 """
     fused_stages(ir, stage, limit = typemax(Int), common = nothing; alone = true) -> Union{Nothing, Vector{FusedStage}}
 
@@ -1951,7 +1965,6 @@ has room for (see [`fused_launch`](@ref)). `common` and `alone` are those of
 [`dense_forms`](@ref).
 """
 function fused_stages(ir::RegionIR.IR, stage::RegionIR.Op, limit::Int = typemax(Int), common = nothing; alone::Bool = true)
-    on_tiles() || return nothing
     info = stage_info(ir, stage)
     wide_result(info.out) && error(
         "IRON: a stage stores elements of `$(latest_string(info.out))`, and the cores compute with at most 32 bits. \
@@ -1999,7 +2012,7 @@ function fused_stages(ir::RegionIR.IR, stage::RegionIR.Op, limit::Int = typemax(
             return @refused "its function of whole columns of $(column_rows(f)) rows is not one that a pass over the columns computes: $(e.msg)"
         end
         passes = common !== nothing && last(common) === true ? spread_passes(columns, M, N, limit) : column_passes(columns, M, N, limit)
-        isempty(passes) && return @refused "no kernel for the pass over its columns of $M rows compiles and fits a core"
+        isempty(passes) && return @refused long_columns(M, pass_problem(columns, M))
     end
     # An array is loaded in tiles, and a number is sent as a `Float32` (see `sent_number`).
     tile_type(v) = type(v) <: Arr ? TileArray{array_eltype(type(v)), type(v).parameters[2]} : Float32
@@ -2047,6 +2060,8 @@ function fused_stages(ir::RegionIR.IR, stage::RegionIR.Op, limit::Int = typemax(
         sort!(choices; by = padded_time, alg = MergeSort)
     end
     spare = nothing
+    # Where reasons are asked for: what the cores lack for a product with its pass.
+    problems = String[]
     for (pass, form) in choices
         parts = dense_parts(form, K)
         # Parts of `Int8` that overlap have the same rows in common everywhere,
@@ -2067,7 +2082,10 @@ function fused_stages(ir::RegionIR.IR, stage::RegionIR.Op, limit::Int = typemax(
         types = Any[arrays..., map(_ -> Int, counts)..., tiles, Type{results}, arguments...]
         kernel = fused_kernel(flat_template(dense_template(form, K), types)..., f)
         (kernel !== nothing && launch_takes(kernel)) || continue
-        pass === nothing || launch_takes(kernel, pass.kernel) || continue
+        if pass !== nothing && !launch_takes(kernel, pass.kernel)
+            (REFUSALS[] === nothing || shared_tiles() !== nothing) || push!(problems, something(fit_problem(kernel, pass.kernel), ""))
+            continue
+        end
         roles = Any[:dest, weight_roles..., column_roles..., map(RegionIR.Literal, counts)...]
         seconds(strips) = map(rows -> dense_time(form, M, K, N, TA, TB; rows, out = sizeof(info.out), sums = f === nothing, strips), (false, true))
         product = FusedStage(
@@ -2081,7 +2099,10 @@ function fused_stages(ir::RegionIR.IR, stage::RegionIR.Op, limit::Int = typemax(
         launch_transfers([both]).most <= SHIM_DESCRIPTORS && return both
         spare === nothing && (spare = both)
     end
-    spare === nothing && @refused "no kernel for the $M x $K x $N product of `$TA` and `$TB` compiles and fits a core"
+    spare === nothing && @refused(
+        first(passes) === nothing ? "no kernel for the $M x $K x $N product of `$TA` and `$TB` compiles and fits a core" :
+            long_columns(M, least_problem(filter!(!isempty, problems)))
+    )
     return spare
 end
 
@@ -2324,7 +2345,14 @@ function fused_convolution(ir::RegionIR.IR, stage::RegionIR.Op, info::StageInfo,
         sizes = Dict{Any, Dims}(:dest => (g.PW, g.PH, C, N), :weights => (16, weight_columns(packed)), :a => info.size[1])
         return FusedStage[FusedStage(kernel, (cld(N, G),), Any[:dest, :weights, :a], sizes, packed)]
     end
-    return @refused "no kernel for the convolution of images of $(join(info.size[1][1:3], " x ")) compiles and fits a core"
+    return @refused begin
+        g = conv_geometry(conv_kernel(info, 1))
+        "an image of $(join(info.size[1][1:3], " x ")) ($(g.input * sizeof(BFloat16)) bytes), its result \
+        ($(g.output * sizeof(info.out)) bytes of `$(info.out)`) and the weights as a core reads them \
+        ($(16 * weight_columns(conv_kernel(info, 1)) * sizeof(BFloat16)) bytes) do not fit the $CORE_MEMORY bytes \
+        of a core, which holds two objects of the images and of the weights on their way in, one of the results \
+        on its way out, and the tiles its kernel computes in"
+    end
 end
 
 """
@@ -2358,6 +2386,12 @@ function column_passes(f::Epilogue, M::Int, N::Int, limit::Int)
         tn ÷= 2
     end
     return passes
+end
+
+# What a core lacks for the pass of `f` over single columns of `M` rows alone.
+function pass_problem(f::Epilogue, M::Int)
+    kernel = fused_kernel(fused_column_pass!, Tuple{TileArray{Float32, 2}, typeof(Constant((cld(M, 16) * 16, 1)))}, f)
+    return kernel === nothing || shared_tiles() !== nothing ? nothing : fit_problem(kernel)
 end
 
 function spread_passes(f::Epilogue, M::Int, N::Int, limit::Int)
@@ -3006,21 +3040,17 @@ is compiled here unless `compiling` is `nothing`; code that is too much for a
 core is an error.
 """
 function shared_tile_design(runs::Vector{Vector{Statement}}, base::Union{Nothing, SharedDesign}; compiling)
-    (base === nothing || base.tiles !== nothing) || error(
-        "IRON: the design that this one adds to is none of tile kernels: it was made with `IRON.ON_TILES[]` off"
-    )
     kept = base === nothing ? Pair{TileKernel, Vector{KernelSource}}[] : (base.tiles::SharedTiles).sources
-    generic = shape_generic()
     tried = UInt[]
     for index in eachindex(OWN_TILE_LIMITS)
         kernels = TileKernel[]
         sources = Dict{UInt, Vector{KernelSource}}()
-        Base.ScopedValues.with(SHARED => nothing, TILE_DRAFT => index, RUN_SHAPE_GENERIC => generic, KERNEL_SOURCES => sources) do
+        Base.ScopedValues.with(SHARED => nothing, TILE_DRAFT => index, KERNEL_SOURCES => sources) do
             for statements in runs, launch in (@lock PLANS_LOCK launches_of(statements))
-                launch.tiles === nothing || append!(kernels, TileKernel[s.kernel for s in launch.tiles.stages])
+                append!(kernels, TileKernel[s.kernel for s in launch.tiles.stages])
             end
         end
-        isempty(kernels) && isempty(kept) && error("IRON: the dry run recorded no launch that tile kernels run")
+        isempty(kernels) && isempty(kept) && error("IRON: the dry run recorded no matrix product and no convolution")
         # Two functions with the same code are one kernel until one of them changes.
         found = copy(kept)
         for kernel in unique!(kernel_identity, kernels)
@@ -3046,7 +3076,7 @@ function shared_tile_design(runs::Vector{Vector{Statement}}, base::Union{Nothing
             continue
         end
         id = Threads.atomic_add!(SHARED_DESIGNS, 1) + 1
-        return SharedDesign(id, 0, false, DataType[], Union{Nothing, Epilogue}[], false, shared)
+        return SharedDesign(id, shared)
     end
     return error("unreachable")
 end

@@ -714,14 +714,13 @@ if npu_present()
         @testset "launches of every kind in a row" begin
             rng = Xoshiro(2)
             ints(dims...) = BFloat16.(rand(rng, -2:2, dims...))
-            on_tiles(f) = Base.ScopedValues.with(f, IRON.ON_TILES => true)
             # Sizes that are taken as they are, and sizes whose arrays have padded
             # stand-ins, which launches in a row use in turn.
-            for (M, K, N) in ((64, 64, 16), (13, 27, 7)), on in (f -> f(), on_tiles)
+            for (M, K, N) in ((64, 64, 16), (13, 27, 7))
                 W, B = ints(M, K), ints(M)
                 w, b = NPUArray(W), NPUArray(B)
                 right(h) = Float32.(W) * Float32.(h) .+ Float32.(B)
-                product!(y, x) = quiet(() -> on(() -> (@fuse y .= w * x .+ b; nothing)))
+                product!(y, x) = quiet(() -> (@fuse y .= w * x .+ b; nothing))
                 launches_in_a_row(product!, right, [ints(K, N) for _ in 1:6], Float32)
             end
             # On a design that other launches share.

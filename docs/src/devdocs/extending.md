@@ -100,8 +100,8 @@ Epilogue(/(relu(x), sum(relu(x))))
 
 ## An operation with a tile kernel
 
-With tile kernels and the pass over typed code (`IRON.ON_TILES`,
-`IRON.FUSE_PASS`), a package adds an operation without touching IRON: an
+With the pass over typed code (`IRON.FUSE_PASS`, on by default), a package
+adds an operation without touching IRON: an
 [`IRON.Operation`](@ref) and a tile kernel. A kernel, its tiles and its grid
 are all that is needed.
 
@@ -191,8 +191,8 @@ the method table of the pass (`FusedMethodTable`) that calls the body in
 place of compiling it again; with other arguments the call is an error that
 names its line.
 
-The sections below describe the queue and the designs of products and
-convolutions, which run when the switches are off.
+The sections below describe products and convolutions, which are part of
+IRON, and the queue, which collects statements when the pass is off.
 
 ## A new kind of operation
 
@@ -229,7 +229,8 @@ places to touch, with `npu.pool` as the model:
 Products and convolutions share the queue, the IR of a run, the schedule and
 the plan cache. A kind of producer supplies the rest through these functions
 (see [`Statement`](@ref)); `src/linalg/plan.jl` and `src/nn/plan.jl` are the
-two sets of them:
+two sets of them, and `fused_stages` (`src/fuse/tiles.jl`) has a branch for
+each kind, which gives the calls of its tile kernels:
 
 | Function | Gives |
 |---|---|
@@ -237,10 +238,6 @@ two sets of them:
 | `producer_name(lazy)` | what error messages call it |
 | `producer_operands(lazy)` | its two arrays |
 | `producer_shape(lazy)` | the `size` attribute of its operation |
-| `fits_launch(::Val{kind}, stages)` | whether these [`StageInfo`](@ref)s can be one launch |
-| `make_plan(::Val{kind}, stages)` | the plan of a launch; it has a `lock`. `nothing` if the stages turn out to have no design together, which has them scheduled again: `fits_launch` must then refuse them |
-| `launch!(plan, stages, arrays, numbers)` | runs the plan on the arrays and numbers of the launch |
-| `design(plan)` | the `CompiledProgram`, for [`empty_plans!`](@ref) to close |
 
 The shared code also names the two kinds in `src/fuse/dialect.jl` (the kind,
 its type rule, `is_producer`), `src/fuse/launch.jl` (`record_run`, `fuse!`,
@@ -275,10 +272,8 @@ and convolutions as IR" in `test/fuse.jl` do.
 | `STRUCTURED` (`src/fuse/lower.jl`) | the signature of a call in a map body | its structured code | any new method definition; `empty_plans!` |
 | `STRUCTURED_KERNELS` (`src/compiler/compiler.jl`) | a worker's function and its argument types | its structured code | kept only while `generate_mlir` compiles one design |
 | `FUSED_WORLDS` (`src/fuse/epilogue.jl`) | `Epilogue.key` | the world age of the code it calls | checked again after any new method definition; [`empty_plans!`](@ref) |
-| `SCHEDULES` (`src/fuse/launch.jl`) | `SHAPE_GENERIC[]`, [`shared_mode`](@ref) (in `IRON.shared`, the number of the design and the world ages of its functions) and, per statement, its `kind` and the positions of its arrays in the run, and which of the arrays share a buffer | the [`Launch`](@ref)es of a run | `empty_plans!` |
-| `PLANS` (`src/fuse/launch.jl`) | `SHAPE_GENERIC[]`, for a launch on a shared design the key of its compiled form, the columns of cores the launches of the run share (`Launch.cols`) and, per stage, `stage_kind`: producer, function key and world age, element types, sizes, positions of arrays and arguments in the launch | a `MatMulPlan` or `ConvPlan` | `empty_plans!` |
-| `GENERIC_DESIGNS` (`src/linalg/plan.jl`) | `generic_kind`: what a shape-generic design is compiled for. For a compiled form of a shared design, `shared_form_key` | a [`GenericDesign`](@ref), or `nothing` if it did not fit | `empty_plans!` |
-| `CONV_DESIGNS` (`src/nn/plan.jl`) | the `ConvKernel`s, object lengths, columns of weights, number of buffers, world ages of the functions (`conv_kind`) | a `CompiledProgram`, or `nothing` for several convolutions that did not fit | `empty_plans!` |
+| `SCHEDULES` (`src/fuse/launch.jl`) | the columns and rows that tile kernels may use (`tile_switches`), [`shared_mode`](@ref) (in `IRON.shared`, the number of the design and the world ages of its functions) and, per statement, its `kind` and the positions of its arrays in the run, and which of the arrays share a buffer | the [`Launch`](@ref)es of a run | `empty_plans!` |
+| `PLANS` (`src/fuse/launch.jl`) | `plan_key`: the kernels of the launch's stages, what tells two launches of their design apart (`stages_key`), the packed weights, the columns of cores, and on a shared design its kernels | a [`TilePlan`](@ref) | `empty_plans!` |
 | on disk, `IRON/design` and `IRON/checkpointed-design` | content hashes of the three toolchain artifacts, the `aiecc` flags, the MLIR text | xclbin and instructions, with the checkpoint for the second | never; a changed design is a new entry |
 | on disk, `IRON/program-overflow` | as `IRON/design` | the core whose code does not fit its program memory, and by how many bytes | never |
 | on disk, `IRON/instructions` | content hash of `mlir_aie_jll`, the checkpoint, the text of the runtime sequence | instructions | never |
@@ -300,7 +295,7 @@ Three points follow from the keys.
 **Arrays are not part of any key.** The same code on other arrays of the same
 sizes and element types finds everything. A different size is a different
 statement `kind`, so a new schedule and plan, but the same `Epilogue` and,
-on a shape-generic design, the same design.
+where the sizes take the same tile kernels, the same design.
 
 **Redefining a method.** The functions of an `Epilogue` are literals of its
 IR, so redefining one does not change the IR or the key. What changes is the
@@ -337,8 +332,6 @@ overview does. For tile kernels, use the `@device_code_*` macros that
 | the IR of a run before the passes | `IRON.record_run(statements)[1]` |
 | the IR after each pass | `IRON.fuse!(ir)`, then `IRON.partition!(IRON.shares_launch, ir)`; `IRON.run_ir(statements)` does all of it and verifies |
 | the launches and their stages | `IRON.schedule(statements)[3]` |
-| the stages as if they were one launch | `IRON.launch_stages(statements)` |
-| the layout | `IRON.generic_layout(stages)`, `IRON.launch_layout(stages)`, `IRON.conv_layout(stages)`; `nothing` means "not on this kind of design" or "not one launch" |
 | the structured code of one Julia function | `IRON.structured_call(Tuple{typeof(f), Vec{16, Float32}})[1]` |
 | the MLIR | `IRON.generate_mlir(program)`; with `canonicalize = false`, as the kernel compiler emitted it |
 | the host's transfers | `IRON.generate_sequence(program)` |
@@ -347,9 +340,7 @@ overview does. For tile kernels, use the `@device_code_*` macros that
 Do not `show` a `Statement` or a `Launch`'s arrays at the REPL: they hold
 `NPUArray`s, which print their contents.
 
-Switches: `IRON.SHAPE_GENERIC[] = false` gives every launch a design for its
-sizes (schedules and plans are keyed by the switch, so it takes effect at
-once); `IRON.empty_plans!()` drops the plans and designs of the session;
+Switches: `IRON.empty_plans!()` drops the plans and designs of the session;
 `JULIA_OBJCACHE=0` turns the on-disk cache off and `JULIA_OBJCACHE_PATH` moves
 it (both are read by CompilerCaching); `IRON_TEST_NPU=0` makes the test suite
 skip the tests that run on an NPU.
@@ -361,10 +352,10 @@ Where an error comes from tells which step failed:
 | `@fuse: ...`, when the macro is expanded | `check_expression` (`src/linalg/fusion.jl`) | a `return` or a nested assignment that the rewritten expression cannot keep |
 | `IRON: ... cannot be fused ...`, `IRON: cannot fuse ...` and messages about vectors, sizes and element types, at the statement | recording (`src/fuse/record.jl`, `fuse`, `fuse_conv`, `fused_matmul!`, `fused_conv!`) | the expression is not something the cores compute |
 | `VerifierError`, at the flush | `RegionIR.verify` in `run_ir` | the IR of the run breaks a rule of the dialect: a bug in IRON |
-| `IRON: ...` about tiles, columns, memory or padding, at the flush | the layouts (`src/linalg/plan.jl`, `src/nn/plan.jl`) and the checks of `matmul_program` and `conv_program` | the launch has no design |
+| `IRON: the NPU does not compute ...`, at the flush | `lowered_run` (`src/fuse/launch.jl`), with the reason from `launch_refusal` | tile kernels have no kernel for a stage, or none that fits a core; the message says which |
 | [`KernelError`](@ref), at the flush | the kernel compiler in `generate_mlir` | a fused function, or a template, is not code a core can run; the message has the source line |
 | ```IRON: `aiecc ...` failed```, with the end of its output and the path of the log | `run_tool` (`src/compiler/aiecc.jl`) | placement, routing or the compilation of a core failed |
-| `IRON: the cores need ... bytes of stack` | `make_plan` (`src/linalg/plan.jl`), `conv_design` | `aiecc` measured a stack larger than the tiles leave |
+| `IRON: ... do not fit a core ...` | `unfit_error` (`src/fuse/tiles.jl`) | `aiecc` found the code of a shared design's kernels too much for a core, or measured a stack larger than the tiles leave |
 | an XRT error, at the flush | `run!` (`src/runtime.jl`) | the device rejected or timed out on the launch; with a design that built, look at the runtime sequence first |
 | `IRON: this ... has no defined contents` | `check_defined` (`src/array.jl`) | an earlier launch that was to store into the array failed |
 
@@ -398,12 +389,12 @@ most of them no toolchain.
 | `test/loops.jl` | the loops and branches of a kernel |
 | `test/dataflow.jl` | programs of several workers, links, access patterns of DMAs, the runtime sequence |
 | `test/fuse.jl` | the kinds and type rules of the dialect, structural hashing and `RegionIR.inline!`, the IR of a run, `fuse!`, `partition!`, `schedule` |
-| `test/linalg.jl` | the macro, recording and its errors, layouts of products, the staged design and its core code, softmax, `Int8` and low-precision operands, plans and redefinitions, splitting launches |
-| `test/conv.jl` | convolutions: `conv` and `maxpool`, recording, layout, weights, the design |
-| `test/shapes.jl` | runtime sequences on another program's design, checkpoints, shape-generic layouts, headers and transfers |
+| `test/linalg.jl` | the macro, recording and its errors, the core code of products, softmax, `Int8` and low-precision operands, plans and redefinitions |
+| `test/conv.jl` | convolutions: `conv` and `maxpool`, recording, weights, their launches on tile kernels |
+| `test/shapes.jl` | runtime sequences on another program's design, checkpoints, the distance of lock instructions |
 | `test/examples.jl` | the examples that have a mode without an NPU, run in that mode |
 | `test/tile.jl` | tile kernels: what the analysis derives and rejects, the code of a core, the transfers of a launch; on an NPU, the library kernels against the host |
-| `test/npu.jl` | results on an NPU against the host, for every kind of design; its tests run only if the machine has an NPU |
+| `test/npu.jl` | results on an NPU against the host; its tests run only if the machine has an NPU |
 
 After a change to recording or to the IR, look at `test/fuse.jl` and the
 "fused functions" and "plans, tasks and redefinitions" sets of

@@ -208,7 +208,7 @@ other: `elements` of the single elements of the product and the arguments (or
 apply, and `columns` of the result of that, which has the reductions and takes
 no arguments. That is how the function of columns too long for one core is
 computed: as a pass of its own over the values of `elements` (see
-[`ColumnPass`](@ref)). The function has to be written so: everything it does to
+[`fused_column_pass!`](@ref)). The function has to be written so: everything it does to
 the elements one by one is done before the first reduction.
 """
 function split_columns(f::Epilogue)

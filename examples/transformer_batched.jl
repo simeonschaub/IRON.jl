@@ -186,8 +186,8 @@ function batch_design(parameters, model, base = nothing)
     return base === nothing ? IRON.SharedDesign(dry) : IRON.SharedDesign(dry, base)
 end
 
-# The arrays for `n` tokens of each text: a column for each, and at least the
-# 16 columns that a product on a shape-generic design has.
+# The arrays for `n` tokens of each text: a column for each, and at least 16
+# columns.
 function activations!(net::Batch, n)
     (; d, hidden) = net.model
     N = max(16, net.texts * n)

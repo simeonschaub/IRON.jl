@@ -79,9 +79,6 @@ it. See [The first call](@ref) for what it takes and what is cached.
   run time.
 ## Ruling things out
 
-- `IRON.SHAPE_GENERIC[] = false` gives every launch a design made for its
-  sizes. If a wrong result goes away, the problem is in the shape-generic
-  design and not in your function.
 - `JULIA_OBJCACHE=0` in the environment turns the on-disk cache off, so every
   design is built again.
 - [`IRON.empty_plans!()`](@ref empty_plans!) drops the plans of the session and

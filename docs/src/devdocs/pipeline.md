@@ -41,18 +41,19 @@ end
     |  `flush!` -> `schedule`: `record_run`, `fuse!`,            cache: SCHEDULES
     |  `partition!`, `RegionIR.verify`
     v
- launches        `Launch`es of `StageInfo`s
-    |  `plan!` -> `make_plan`: layout, design, core code,        caches: PLANS, GENERIC_DESIGNS,
-    |  `aiecc`, instructions                                     CONV_DESIGNS, and on disk
+ launches        `Launch`es of `StageInfo`s, each with the       src/fuse/tiles.jl
+    |            calls of its tile kernels (a `TileRun`)
+    |  `tile_plan!`: the design of the kernels, `aiecc`,         caches: PLANS, TILE_DESIGNS,
+    |  the instructions of the launch                            and on disk
     v
- plan            `MatMulPlan` or `ConvPlan`                      src/linalg/plan.jl, src/nn/plan.jl
-    |  `launch!`: stand-ins, arguments, headers, `run!`
+ plan            `TilePlan`                                      src/fuse/tiles.jl
+    |  `run_launch!`: packed weights, numbers, `run_launch`
     v
  NPU             XRT runs the instructions on the design         src/runtime.jl
 ```
 
 Everything up to the plan runs once for a kind of program. A call that finds
-its statements in the caches goes from the queue to `launch!` with a few
+its statements in the caches goes from the queue to `run_launch!` with a few
 dictionary lookups.
 
 Most steps need no NPU and no toolchain. The examples below run on arrays
@@ -256,23 +257,23 @@ julia> outline(first(IRON.run_ir(statements)))
 Both layers are one launch: they have the same number of columns, and the
 second stage reads `%40`, what the first stores, through its host buffer.
 
-**Stale contents.** No kind of producer has a layout for a group in which a
-stage would read stale contents ([`reads_stale`](@ref)). The stages of a launch
-run one after another on the buffers themselves, so a stage reads what the ones
-before it stored. What the host copies or packs before the launch is outside
-of that order: the arguments of the functions, a matrix that needs a padded
-stand-in, the kernels of a convolution. None of those may be on a buffer that
-an earlier stage of the launch stores. The rule is about buffers, not arrays: a
-`reshape` is another array of the same buffer. [`StageInfo`](@ref) says which
-buffer each array of a stage is on, and that is part of the key of `SCHEDULES`.
+**Stale contents.** The stages of a launch run one after another on the
+buffers themselves, so a stage reads what the ones before it stored. What the
+host copies or packs before the launch is outside of that order: an array
+that is loaded from a padded copy, the weights of a convolution. So stages
+are no launch together (`arrays_share`) if an array that is padded shares
+its buffer with another array of the launch, or if an earlier stage stores
+what the host packs. The rule is about buffers, not arrays: a `reshape` is
+another array of the same buffer. [`StageInfo`](@ref) says which buffer each
+array of a stage is on, and that is part of the key of `SCHEDULES`.
 
 **A design that turns out not to fit.** Whether the code of a launch fits its
 cores is known only once the design is built, which is after the run is
-scheduled. If it does not fit and no other design takes the group, `make_plan`
-returns `nothing`: `plan!` then forgets the schedules, and `run_statements!`
-schedules the statements from that launch on again. By then the cache of
-designs holds `nothing` for the kind, which `fits_launch` reads, so the group
-is split into launches that have designs.
+scheduled. If it does not fit, the launch has no plan: `tile_plan!` then
+forgets the schedules, and `run_statements!` schedules the statements from
+that launch on again. By then the kernels are known not to fit a core together
+(`kernels_fit`), so the group is split into launches of fewer kernels, or its
+stages get other tiles.
 
 The IR is not kept. `schedule` reads each launch into a [`Launch`](@ref): the
 statements it covers, a [`StageInfo`](@ref) for each stage (kind of producer,
@@ -285,10 +286,8 @@ the design first.
 
 `src/fuse/tiles.jl` makes the stages of a launch calls of tile kernels (see
 [The `nputile` dialect and its lowering](@ref)), which then run as the stages
-of an `@npu` program do. It is on by default; with `ON_TILES` off, the
-launches of the next section are those of the designs of `src/linalg` and
-`src/nn`. This code changes often; the docstrings of the file are the
-reference. In outline:
+of an `@npu` program do. This code changes often; the docstrings of the file
+are the reference. In outline:
 
 - [`fused_stages`](@ref) gives the calls of a stage, or `nothing` where there
   is no kernel for it. The kernels are templates, Julia functions written in
@@ -309,15 +308,18 @@ reference. In outline:
   ([`launch_transfers`](@ref)): the streams of a design carry objects of one
   size, and a tile that is smaller than an object is a part of its own, with
   padding.
-- `shares_launch` asks `fused_launch` for stages that all have kernels, so
-  `partition!` still decides the launches. `lower_launch!` then replaces each
+- `shares_launch` asks `fused_launch` whether stages are one launch, so
+  `partition!` decides the launches. `lower_launch!` then replaces each
   `npu.stage` by its `nputile.stage`s, and [`read_launch`](@ref) reads those
   back as the [`TileRun`](@ref) that the `Launch` holds.
 - A build that finds the code of a launch's kernels too much for a core
   records that (`PROGRAM_OVERFLOWS`), and the whole run is scheduled again.
   The on-disk cache keeps the overflow, so a later session arrives at the same
   launches.
-- With `ON_TILES[]` on, a [`SharedDesign`](@ref) is a design of tile kernels
+- A stage or a launch that tile kernels do not compute is an error that says
+  why: the places that give up note their reason where one asks for it
+  (`@refused`, `launch_refusal`).
+- A [`SharedDesign`](@ref) is a design of tile kernels
   ([`shared_tile_design`](@ref)): the kernels that the stages of the dry run
   are, in one design. Stages that differ in their functions only are one kernel
   ([`SharedFunctions`](@ref)), whose header says which function a launch wants,
@@ -325,36 +327,15 @@ reference. In outline:
   ([`fused_shared!`](@ref)). Where its tiles are, over bands of rows or over
   groups of columns, is the choice of each launch.
 
-## The designs of products and convolutions
+## The code of a stage's function
 
-Without tile kernels, `plan!` asks `make_plan` for the plan of a launch the
-first time a launch of its kind runs. The code is in `src/linalg` for products
-and in `src/nn` for convolutions. Tile kernels are replacing these designs, so
-this section only says what exists.
-
-- **Layout** (`launch_layout`, [`generic_layout`](@ref),
-  [`conv_layout`](@ref)): how the products of a launch are cut into tiles and
-  spread over the 4 rows and 8 columns of cores, and which matrices need a
-  zero-padded stand-in. A layout function returns `nothing` for stages that
-  cannot share a launch, which is how `partition!` learns to split them.
-- **Kinds of designs.** A *shape-generic* design is compiled for a kind of
-  launch and runs it for arrays of any size: its cores read the sizes from a
-  header that the host sends ahead of each product. A design *for the sizes*
-  has the sizes compiled in, and is used where no shape-generic design takes
-  the launch or `IRON.SHAPE_GENERIC[]` is `false`. A [`SharedDesign`](@ref) is
-  generic in the products as well: the header of a product names which of the
-  design's kinds of function it is.
-- **The design** ([`matmul_program`](@ref), [`conv_program`](@ref)) is a
-  [`Program`](@ref) of FIFOs, workers and a runtime sequence, the same that a
-  user of the low-level API writes by hand.
-- **Core code.** The program of a core is a Julia function (`staged_core`)
-  made of templates in `src/linalg/kernels.jl` and `src/nn/kernels.jl`. Where
-  a template applies the function of a stage it calls a function declared with
-  [`@intrinsic`](@ref), with a [`Hole`](@ref) that carries the key of the
-  `Epilogue`. The method of `emit_intrinsic!` for it (`src/fuse/lower.jl`)
-  builds the code from the `Epilogue`: for each call in the body of an
-  `npu.map`, [`apply!`](@ref) takes the structured code of the Julia function
-  for the vector types at hand and copies it in with `RegionIR.inline!`.
+The kernel of a stage is a template with the stage's function in it. Where a
+template applies the function it calls [`stage_column!`](@ref) or a function
+declared with [`@intrinsic`](@ref), with a [`Hole`](@ref) that carries the key
+of the `Epilogue`. The method of `emit_intrinsic!` for it (`src/fuse/lower.jl`)
+builds the code from the `Epilogue`: for each call in the body of an
+`npu.map`, [`apply!`](@ref) takes the structured code of the Julia function
+for the vector types at hand and copies it in with `RegionIR.inline!`.
 
 The functions of a fused expression are compiled like any kernel, so the same
 restrictions apply: no allocation, no dynamic dispatch, loops that RegionIR can
@@ -389,28 +370,23 @@ These steps need the toolchain and no NPU.
 
 ## The launch
 
-`make_plan` puts the pieces into a [`MatMulPlan`](@ref): the layout, the
-`Sequence` (or the `CompiledProgram` of a design for the sizes), the padded
-stand-ins, a buffer for the arguments of each function that has any, and for a
-shape-generic design the buffer of headers. It needs a device, because these
-buffers are `NPUArray`s.
+`tile_plan!` makes the [`TilePlan`](@ref) of a launch the first time a launch
+of its kind runs: the design of its kernels (the one of the scope in
+`IRON.shared`), the instructions for its sizes, and an array for each
+convolution's weights as the cores read them. It needs a device, because a
+plan holds `NPUArray`s. A build that finds the kernels too much code for a
+core, or their stack too large, leaves no plan: the fact is recorded, and the
+statements from that launch on are scheduled again, into other launches.
+[The design and the sequence](@ref) says how a design of tile kernels and the
+transfers of a launch are made.
 
-`run_launch!` takes the lock of the plan, checks that every array the launch
-reads has defined contents (`define_results!`), and calls `launch!` with the
-arrays and numbers of the launch:
-
-1. `stage_in!` copies every operand that has a stand-in into it.
-2. `gather_arguments!` writes the arguments of each function into its buffer,
-   laid out like the rows of A, because they reach the cores on A's FIFO ahead
-   of each tile: a vector as a column, a number in every row, a `Float32` as
-   its bits in two `BFloat16` elements.
-3. The buffers are put in the order the design expects: the arrays or their
-   stand-ins, then the buffers of arguments, then the products kept for a pass
-   over their columns, then the headers.
-4. `submit!` hands the buffers and the instructions to XRT and returns without
-   waiting for the run (see [Streams](@ref)).
-5. `stage_out!` leaves the copy of each result that has a stand-in as work for
-   the host, which is done when the result is next used.
+`run_launch!` takes the lock of the plan, packs the weights of convolutions,
+checks that every array the launch reads has defined contents
+(`define_results!`), and hands the arrays and the numbers of the launch to
+`run_launch`, which is what an `@npu` program runs on as well. It returns
+without waiting for the run (see [Streams](@ref)). Arrays whose sizes are not
+whole tiles are loaded with padding by the design or, where a transfer cannot
+do that, copied to a padded array of the launch first.
 
 If a launch cannot be submitted, `run_statements!` marks the destinations of
 its statements and of all later ones as having no defined contents and
@@ -449,6 +425,6 @@ good, and using its results or its design is an error. When the process ends,
 `finish_at_exit` waits for the runs that are left, because XRT aborts the
 process if a run is released before it has ended.
 
-A plan writes its stand-ins, gathered arguments and packed weights on every
-launch. `rotate!` gives it the second of two buffers in place of one that a
-run still uses, so that launches of one plan overlap.
+A plan writes its padded copies and packed weights on every launch. `rotate!`
+gives it the second of two buffers in place of one that a run still uses, so
+that launches of one plan overlap.

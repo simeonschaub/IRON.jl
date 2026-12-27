@@ -199,7 +199,7 @@ end
     @test call_compiled_code(quantized.call, pass_quantized!, r8, (y8, W8, x8, b32, 4)) === y8
     @test occursin("RefValue{Type{Int8}}", string(only(r8.kinds)))
 
-    two = Base.ScopedValues.with(IRON.ON_TILES => true, IRON.FUSE_PASS => true) do
+    two = Base.ScopedValues.with(IRON.FUSE_PASS => true) do
         IRON.fused_code(pass_fused_two, W, pass_array(BFloat16, 8, 8), x, b)
     end
     @test length(two.stages) == 2 && occursin("kept = true", two.stages[1])
@@ -247,7 +247,7 @@ pass_shadowed(n) = n
     y, W, x, b = pass_array(BFloat16, 8, 4), pass_array(BFloat16, 8, 16), pass_array(BFloat16, 16, 4), pass_array(BFloat16, 8)
     function asked(f)
         raw = Ref{Any}(nothing)
-        Base.ScopedValues.with(f, IRON.ON_TILES => true, IRON.FUSE_PASS => true, IRON.FUSED_RAW => raw)
+        Base.ScopedValues.with(f, IRON.FUSE_PASS => true, IRON.FUSED_RAW => raw)
         return raw[]
     end
     # An expression in a function: the variables are those of the function.
@@ -273,7 +273,7 @@ pass_shadowed(n) = n
     @test IRON.may_hold_arrays(Tuple{typeof(y)}, 0) && IRON.may_hold_arrays(Tuple{@NamedTuple{W::typeof(W)}}, 0)
     @test IRON.may_hold_arrays(Tuple{Vector{Any}}, 0) && IRON.may_hold_arrays(Tuple{Core.Box}, 0)
     A, X = rand(Float32, 4, 4), rand(Float32, 4, 4)
-    on_host = Base.ScopedValues.with(IRON.ON_TILES => true, IRON.FUSE_PASS => true) do
+    on_host = Base.ScopedValues.with(IRON.FUSE_PASS => true) do
         @fuse pass_relu.(A * X .- 0.5f0)
     end
     @test on_host == pass_relu.(A * X .- 0.5f0)
@@ -283,7 +283,7 @@ pass_shadowed(n) = n
     # of a device.
     if !npu_present()
         square, c33 = pass_array(BFloat16, 33, 33), pass_array(Float32, 33, 33)
-        Base.ScopedValues.with(IRON.ON_TILES => true, IRON.FUSE_PASS => true) do
+        Base.ScopedValues.with(IRON.FUSE_PASS => true) do
             @test_throws "an error of planning the stage at" @fuse c33 .= square * square
         end
         @test occursin("did not complete", something(c33.undefined, ""))
@@ -403,11 +403,9 @@ end
     # Launches made in the scope of a shared design are not those of another scope.
     @test !IRON.is_entry_of(entry, r, world, (1, UInt[]))
     # Nor are those for other columns of the array, or without tile kernels over its rows.
-    Base.ScopedValues.with(IRON.ON_TILES => true) do
-        usual = IRON.list_mode()
-        @test isequal(usual, IRON.list_mode())
-        @test all(s -> !isequal(usual, Base.ScopedValues.with(IRON.list_mode, s)), (IRON.TILE_ROWS => false, IRON.TILE_COLUMNS => 4))
-    end
+    usual = IRON.list_mode()
+    @test isequal(usual, IRON.list_mode())
+    @test all(s -> !isequal(usual, Base.ScopedValues.with(IRON.list_mode, s)), (IRON.TILE_ROWS => false, IRON.TILE_COLUMNS => 4))
     IRON.empty_plans!()
     @test !IRON.is_entry_of(entry, r, world, nothing)
 end
@@ -418,14 +416,14 @@ function pass_lists(f)
     lists = Any[]
     IRON.LISTS_ONLY[] = lists
     try
-        result = Base.ScopedValues.with(f, IRON.ON_TILES => true, IRON.FUSE_PASS => true)
+        result = Base.ScopedValues.with(f, IRON.FUSE_PASS => true)
         return result, lists
     finally
         IRON.LISTS_ONLY[] = nothing
     end
 end
 # The code that the pass makes of the fused function `f` for `args`.
-pass_code(f, args...) = Base.ScopedValues.with(() -> IRON.fused_code(f, args...), IRON.ON_TILES => true, IRON.FUSE_PASS => true)
+pass_code(f, args...) = Base.ScopedValues.with(() -> IRON.fused_code(f, args...), IRON.FUSE_PASS => true)
 @fuse pass_called!(y, W, x) = (y .= BFloat16.(W * x); y)
 
 @testset "compiled fused code is of the session" begin
@@ -457,7 +455,7 @@ pass_code(f, args...) = Base.ScopedValues.with(() -> IRON.fused_code(f, args...)
                     y, W, x = array(8, 4), array(8, 16), array(16, 4)
                     IRON.LISTS_ONLY[] = Any[]
                     try
-                        Base.ScopedValues.with(IRON.ON_TILES => true, IRON.FUSE_PASS => true) do
+                        Base.ScopedValues.with(IRON.FUSE_PASS => true) do
                             layer!(y, W, x) === y && layer!(y, W, x) === y
                         end
                     finally
@@ -748,7 +746,7 @@ end
     # An error of planning names the line of the stage.
     cube, stored = pass_array(BFloat16, 4, 4, 4), pass_array(BFloat16, 4, 4, 4)
     message = try
-        Base.ScopedValues.with(() -> pass_cube!(stored, cube), IRON.ON_TILES => true, IRON.FUSE_PASS => true)
+        Base.ScopedValues.with(() -> pass_cube!(stored, cube), IRON.FUSE_PASS => true)
         ""
     catch e
         sprint(showerror, e)
@@ -819,7 +817,7 @@ end
         @test IRON.stage_numbers!(Float32[], x, false, Int32) == [reinterpret(Float32, s)]
         # The planner of products has the same number for the stage, by its
         # bits, so the stage is a launch of tile kernels and no fallback.
-        planned = Base.ScopedValues.with(() -> IRON.plan_stages(IRON.ProductPlanner(), only(lists), 0), IRON.ON_TILES => true)
+        planned = IRON.plan_stages(IRON.ProductPlanner(), only(lists), 0)
         @test planned !== nothing && only(planned).floats == [1]
     end
     # Another integer is passed as the `Float32` that equals it, or is an
@@ -1186,7 +1184,7 @@ end
 end
 
 @testset "stages that tile kernels run in one launch" begin
-    planned(list) = Base.ScopedValues.with(() -> IRON.plan_stages(IRON.ProductPlanner(), list, 0), IRON.ON_TILES => true)
+    planned(list) = IRON.plan_stages(IRON.ProductPlanner(), list, 0)
     # A function of a product takes what the product before it stores: a tile
     # kernel loads it where the stage before left it.
     W, u = pass_array(BFloat16, 512, 512), pass_array(BFloat16, 512, 1)
@@ -1525,7 +1523,7 @@ end
 @fuse pass_shared_plain!(y, x) = (y .= BFloat16.(pass_relu0.(x)); y)
 
 @testset "shared designs of fused functions" begin
-    switches(f) = Base.ScopedValues.with(f, IRON.ON_TILES => true, IRON.FUSE_PASS => true)
+    switches(f) = Base.ScopedValues.with(f, IRON.FUSE_PASS => true)
     N = 16
     x, W = pass_array(BFloat16, 64, N), pass_array(BFloat16, 64, 64)
     ls = (PassDense(W, pass_relu0), PassDense(pass_array(BFloat16, 64, 64), identity), PassDense(W, pass_relu0))
@@ -1563,7 +1561,7 @@ end
             @test_throws "dry run for an `IRON.SharedDesign`" IRON.check_defined(z)
         end
         @test kernel_ids(same) == kernel_ids(design) && z.undefined === nothing
-        @test_throws "recorded no launch that tile kernels run" IRON.SharedDesign(() -> pass_shared_plain!(z, x); compiling = nothing)
+        @test_throws "recorded no matrix product and no convolution" IRON.SharedDesign(() -> pass_shared_plain!(z, x); compiling = nothing)
         @test z.undefined === nothing
         # A second dry run adds to the kernels of a design, in a new one.
         more = IRON.SharedDesign(() -> pass_shared_tanh!(y, W, x), design; compiling = nothing)

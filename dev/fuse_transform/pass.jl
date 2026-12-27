@@ -117,8 +117,8 @@ end
 end
 rounded(x) = Float32(BFloat16(x))
 
-on_pass(f) = Base.ScopedValues.with(f, IRON.ON_TILES => true, IRON.FUSE_PASS => true)
-on_queue(f) = Base.ScopedValues.with(f, IRON.ON_TILES => true)
+on_pass(f) = Base.ScopedValues.with(f, IRON.FUSE_PASS => true)
+on_queue(f) = Base.ScopedValues.with(f)
 bf(dims...) = BFloat16.(rand(MersenneTwister(sum(dims)), Float32, dims...) .- 0.5f0)
 f32(a) = Float32.(a)
 

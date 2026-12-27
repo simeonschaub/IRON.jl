@@ -100,9 +100,11 @@ function plan_stages(::ProductPlanner, stages, before::Int)
         return nothing
     end
     planned = PlannedLaunch[]
+    # In `IRON.shared`, a list whose launches are not all on the design runs as
+    # outside of the scope (see `scope_launches`).
+    any(launch -> launch.fallback, launches) && return nothing
     for launch in launches
         tiles = launch.tiles
-        tiles === nothing && return nothing
         given = NPUArray[a for a in arrays[launch.arrays]]
         # An argument that the function of this stage does not have is sent as zero.
         floats = Int[q == 0 ? 0 : before + launch.numbers[q] for q in tiles.floats]

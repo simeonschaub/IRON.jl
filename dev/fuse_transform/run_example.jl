@@ -46,7 +46,7 @@ if MODE == "npu"
 end
 # The examples run their program when they are the file that Julia was started with.
 @eval Base PROGRAM_FILE = $(abspath(FILE))
-const switches = SWITCHES == "on" ? (IRON.ON_TILES => true, IRON.FUSE_PASS => true) : SWITCHES == "tiles" ? (IRON.ON_TILES => true,) : ()
+const switches = SWITCHES == "on" ? (IRON.FUSE_PASS => true,) : SWITCHES == "tiles" ? () : ()
 start = time()
 # The file statement by statement, and the statements of an `if` at top level
 # (the part that runs the example) one by one, so that an error in one part

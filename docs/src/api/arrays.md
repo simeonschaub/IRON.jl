@@ -53,8 +53,6 @@ MXArray
 ## Designs and plans of a session
 
 ```@docs
-precompile_classes
-SHAPE_GENERIC
 empty_plans!
 run_counts
 reset_run_counts!
