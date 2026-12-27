@@ -801,6 +801,15 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vzip), 
     return as(mlir_type(kc.ctx, T), emit_shuffle!(kc, block, words, vectors, mode))
 end
 
+function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vinterleave), ops)
+    (lanes(T) == 16 && sizeof(eltype(T)) == 4) || error("IRON: `vinterleave` takes vectors of 16 lanes of 32 bits, not $T")
+    words = mlir_type(kc.ctx, Vec{16, Int32})
+    as(type, v) = IR.type(v) == type ? v : push_result!(block, vector.bitcast(v; result = type, location = loc(kc.ctx)))
+    vectors = IR.Value[as(words, lookup!(kc, block, v)) for v in ops[1:2]]
+    mode = ops[3] === Val(1) ? "t32_2x16_lo" : "t32_2x16_hi"
+    return as(mlir_type(kc.ctx, T), emit_shuffle!(kc, block, words, vectors, mode))
+end
+
 function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vjoined), ops)
     bytes = lanes(T) * sizeof(eltype(T))
     bytes in (16, 32, 64) || kernel_error("`vjoined` makes a vector of 16, 32 or 64 bytes, not $(latest_string(T))")

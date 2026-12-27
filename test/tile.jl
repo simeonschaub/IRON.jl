@@ -851,6 +851,18 @@ module TileKernels
         return nothing
     end
 
+    # The transpose of each tile.
+    function transposed!(y, x, tiles)
+        j = nt.bid(1)
+        nt.store(y, (j, 1), transpose(nt.load(x, (1, j), tiles)))
+        return nothing
+    end
+    function permuted!(y, x, tiles)
+        j = nt.bid(1)
+        nt.store(y, (j, 1), permutedims(nt.load(x, (1, j), tiles), (2, 1)) .+ permutedims(nt.load(x, (1, j), tiles)')')
+        return nothing
+    end
+
     function muladd_of_floats!(y, x, tiles)
         t = Float32.(nt.load(x, (1, nt.bid(1)), tiles))
         nt.store(y, (1, nt.bid(1)), BFloat16.(muladd(t, t, t)))
@@ -1441,7 +1453,7 @@ end
         @test lanes(TileKernels.doubled16, Int8, (64, 16)) == 16
     end
 
-    @testset "reductions and searches" begin
+    @testset "reductions, searches and transposes" begin
         compiled(f, types...; tiles = (32, 16)) = IRON.tile_kernel(f, Tuple{map(T -> nt.TileArray{T, 2}, types)..., typeof(nt.Constant(tiles))})
         for T in (Float32, Int32)
             # The sum of a whole tile is a number, which a broadcast takes.
@@ -1449,8 +1461,15 @@ end
             @test compiled(TileKernels.largest_of_columns!, Int32, T, T) isa IRON.TileKernel
             @test compiled(TileKernels.smallest_of_rows!, Int32, T, T) isa IRON.TileKernel
             @test compiled(TileKernels.classes!, Int32, T) isa IRON.TileKernel
+            @test compiled(TileKernels.transposed!, T, T) isa IRON.TileKernel
         end
         @test compiled(TileKernels.sum_of_all!, BFloat16, BFloat16) isa IRON.TileKernel
+        # 16 x 16 elements of 32 bits are transposed as vectors, other tiles an element at a time.
+        interleaves(kernel) = (n = Ref(0); IRON.RegionIR.walk(op -> n[] += IRON.called(kernel.ir, op) === IRON.vinterleave, kernel.ir); n[])
+        @test interleaves(compiled(TileKernels.transposed!, Float32, Float32)) == 64
+        @test interleaves(compiled(TileKernels.transposed!, Float32, Float32; tiles = (24, 16))) == 0
+        @test interleaves(compiled(TileKernels.transposed!, Int8, Int8)) == 0
+        @test compiled(TileKernels.permuted!, Float32, Float32) isa IRON.TileKernel
         # The index of an element is an `Int32` for each column or row.
         classes = compiled(TileKernels.classes!, Int32, Float32)
         @test [(a.kind, a.arg, a.shape) for a in classes.accesses] == [(:load, 2, [32, 16]), (:store, 1, [1, 16])]
@@ -2094,7 +2113,7 @@ if npu_present()
             end
         end
 
-        @testset "reductions and searches" begin
+        @testset "reductions, searches and transposes" begin
             for T in (Float32, Int32)
                 # Few values, so that many are equal: the first is found.
                 X = T.(rand(rng, -3:3, 32, 64))
@@ -2113,6 +2132,8 @@ if npu_present()
                 quiet(() -> @npu grid = (4,) TileKernels.reduced!(y, x, nt.Constant((32, 16))))
                 @test Array(y) == hcat(((p .- minimum(p)) .+ sum(p; dims = 1) for p in parts)...)
                 y = NPUArray{T}(undef, 64, 32)
+                quiet(() -> @npu grid = (4,) TileKernels.transposed!(y, x, nt.Constant((32, 16))))
+                @test Array(y) == permutedims(X)
             end
         end
 

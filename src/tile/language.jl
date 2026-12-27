@@ -1184,3 +1184,62 @@ end
 # The complement of an integer is ordered the other way, and has no overflow.
 @inline all_lanes(::typeof(min), v::Vec{N, Int32}) where {N} = ~reduce_lanes(max, ~v)
 
+# --- transposes ---------------------------------------------------------------------------
+
+# transpose(tile), permutedims(tile), permutedims(tile, perm), tile'
+#
+# The transpose of a matrix, as a new tile, as in cuTile.jl: 16 x 16 elements
+# of 32 bits at a time where both sizes are multiples of 16, and otherwise an
+# element at a time. Of a vector, the row that it is, which is the same memory.
+@inline Base.transpose(t::Tile{T, Tuple{M, N}}) where {T, M, N} = transposed_tile(t)
+@inline Base.transpose(t::Tile{T, Tuple{M}}) where {T, M} = reshape(t, 1, M)
+@inline Base.adjoint(t::Tile{T}) where {T <: Real} = transpose(t)
+@inline Base.permutedims(t::Tile{T, Tuple{M, N}}) where {T, M, N} = transposed_tile(t)
+@inline Base.permutedims(t::Tile{T, Tuple{M}}) where {T, M} = reshape(t, 1, M)
+@inline function Base.permutedims(t::Tile{T, Tuple{M, N}}, perm) where {T, M, N}
+    perm == (2, 1) && return transposed_tile(t)
+    perm == (1, 2) && return t
+    return kernel_problem("`permutedims` of a tile that is a matrix takes the dimensions `(2, 1)` or `(1, 2)`")
+end
+@inline Base.permutedims(t::Tile, perm) =
+    kernel_problem("`permutedims` and `transpose` are of a tile that is a matrix or a vector")
+
+@inline transposed_tile(t::Tile) = transposed_elements(t)
+@inline function transposed_elements(t::Tile{T, Tuple{M, N}}) where {T, M, N}
+    out = Tile{T}(undef, N, M)
+    for i in 1:M, j in 1:N
+        out[j, i] = t[i, j]
+    end
+    return out
+end
+# Elements of 32 bits in blocks of 16 x 16: the 16 columns of a block are 16
+# vectors, and four rounds of the lanes of two of them in turn
+# (`interleaved_columns`) make them its rows.
+@inline function transposed_tile(t::Tile{T, Tuple{M, N}}) where {T <: Union{Float32, Int32}, M, N}
+    (M % TILE_LANES == 0 && N % TILE_LANES == 0) || return transposed_elements(t)
+    out = Tile{T}(undef, N, M)
+    V = Vec{TILE_LANES, T}
+    for i in 1:TILE_LANES:M, j in 1:TILE_LANES:N
+        rows = transposed_columns(ntuple(c -> vload(V, t, i, j + c - 1), Val(TILE_LANES)))
+        store_columns!(out, j, i, rows...)
+    end
+    return out
+end
+@inline store_columns!(out, i, j) = nothing
+@inline function store_columns!(out, i, j, v, rest...)
+    vstore!(v, out, i, j)
+    return store_columns!(out, i, j + 1, rest...)
+end
+# The vectors that are the rows of the 16 x 16 matrix whose columns are `v`.
+@inline transposed_columns(v::NTuple{16, Vec}) = interleaved_columns(interleaved_columns(interleaved_columns(interleaved_columns(v))))
+# Of 16 vectors, each of the first 8 with the one 8 after it, lane by lane.
+@inline interleaved_columns(v::NTuple{16, Vec}) = (
+    vinterleave(v[1], v[9], Val(1)), vinterleave(v[1], v[9], Val(2)),
+    vinterleave(v[2], v[10], Val(1)), vinterleave(v[2], v[10], Val(2)),
+    vinterleave(v[3], v[11], Val(1)), vinterleave(v[3], v[11], Val(2)),
+    vinterleave(v[4], v[12], Val(1)), vinterleave(v[4], v[12], Val(2)),
+    vinterleave(v[5], v[13], Val(1)), vinterleave(v[5], v[13], Val(2)),
+    vinterleave(v[6], v[14], Val(1)), vinterleave(v[6], v[14], Val(2)),
+    vinterleave(v[7], v[15], Val(1)), vinterleave(v[7], v[15], Val(2)),
+    vinterleave(v[8], v[16], Val(1)), vinterleave(v[8], v[16], Val(2)),
+)
