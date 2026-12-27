@@ -205,7 +205,6 @@ function _npu_empty(::Type{T}, dims::Dims{N}) where {T, N}
     large = nbytes >= LARGE_PAGE ? large_buffer(dev, nbytes) : nothing
     bo, p = large === nothing ? (b = _bo_alloc(dev, nbytes, 0, false); (b, _bo_map(b))) : large
     data = unsafe_wrap(Array, Ptr{T}(p), dims; own = false)
-    mapped!(bo, data)
     return NPUArray{T, N}(bo, data)
 end
 
