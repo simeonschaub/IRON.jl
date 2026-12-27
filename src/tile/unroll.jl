@@ -36,6 +36,10 @@ code of a core is shorter and slower.
 """
 const UNROLL_BROADCASTS = Ref(true)
 
+# Whether the code that is emitted in this scope follows `UNROLL_BROADCASTS`: not where a design
+# is built again because its code did not fit a core (see `fitting_design`).
+const UNROLLING = Base.ScopedValues.ScopedValue(true)
+
 # The operations of a nest up to which its body is in an iteration four
 # times, and twice. A product of `Float32` is 42 operations, and four of them
 # in an iteration were measured at 38 cycles a vector instead of 42: its
@@ -63,7 +67,7 @@ How often the body of the outermost loop of the nest `nest` of a broadcast is
 in an iteration of the code of a core: 1 for the loop as it is.
 """
 function unrolled_copies(ir::RegionIR.IR, nest::LaneLoop)
-    UNROLL_BROADCASTS[] || return 1
+    (UNROLL_BROADCASTS[] && UNROLLING[]) || return 1
     all(b -> !b[4] && b[3] > 0, nest.bounds) || return 1
     four, two = UNROLLED_OPERATIONS[]
     n = nest_operations(ir, nest)
