@@ -41,16 +41,25 @@ Base.:*(::Vec{N, Float32}, ::Vec{N, Float32}) where {N}
 ## Methods of Base functions for vectors
 
 ```@docs
+Base.:-(::Vec{N, T}) where {N, T <: AbstractFloat}
 Base.abs(::Vec{N, T}) where {N, T <: IRON.UnitFloat}
+Base.copysign(::Vec{N, T}, ::Vec{N, T}) where {N, T <: IRON.UnitFloat}
+Base.sign(::Vec{N, T}) where {N, T <: Signed}
 Base.:<(::Vec{N, T}, ::Vec{N, T}) where {N, T}
+Base.ifelse(::Vec{N, Bool}, ::Vec{N, T}, ::Vec{N, T}) where {N, T}
 Base.clamp(::Vec, ::Any, ::Any)
+Base.clamp(::Vec{N, S}, ::Type{T}) where {N, S <: Signed, T <: Signed}
 Base.rem(::Vec{N, S}, ::Type{T}) where {N, S <: Integer, T <: Integer}
 Base.abs2(::Vec)
+Base.:^(::Vec, ::Integer)
 Base.muladd(::Vec{N}, ::Union{Vec{N}, Number}, ::Union{Vec{N}, Number}) where {N}
+Base.fma(::Vec{N}, ::Union{Vec{N}, Number}, ::Union{Vec{N}, Number}) where {N}
 IRON.inverse_sqrt
 Base.sqrt(::Vec{N, Float32}) where {N}
 Base.round(::Vec{N, Float32}) where {N}
-Base.round(::Type{T}, ::Vec{N, S}) where {T <: Integer, N, S <: IRON.UnitFloat}
+Base.floor(::Vec{N, Float32}) where {N}
+Base.ceil(::Vec{N, Float32}) where {N}
+Base.trunc(::Vec{N, Float32}) where {N}
 Base.exp2(::Vec{N, Float32}) where {N}
 Base.tanh(::Vec{N, Float32}) where {N}
 IRON.logistic
