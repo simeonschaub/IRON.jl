@@ -749,9 +749,10 @@ end
 
 # What of the scope the launches of tile kernels depend on besides the shared
 # design: the columns and rows of the array they may take, a form that is set
-# for their products, whether memory tiles keep what they send again, and
-# whether a pass over columns is a launch of its own.
-tile_switches() = (TILE_COLUMNS[], TILE_ROWS[], DENSE_FORM[], KEEP_SHARED[], PASS_APART[])
+# for their products, whether memory tiles keep what they send again,
+# whether a pass over columns is a launch of its own, and whether the loops of
+# broadcasts are unrolled.
+tile_switches() = (TILE_COLUMNS[], TILE_ROWS[], DENSE_FORM[], KEEP_SHARED[], PASS_APART[], UNROLL_BROADCASTS[])
 
 # The launches of the run of `statements`, kept under `key`.
 function scheduled!(statements::Vector{Statement}, key)

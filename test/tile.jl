@@ -732,6 +732,20 @@ module TileKernels
         nt.store(y, (1, j), f(r -> nt.extract(t, (r, 1), (S, columns); step = (1, columns))))
         return nothing
     end
+    # 25 loops over 42 vectors each, which fit the program memory of a core only with one vector
+    # in an iteration: sums of the parts of `x` that start at the rows 1 to 25, each times a weight.
+    @generated function shifted_sums(image, weights, ::Val{N}) where {N}
+        body = Any[:(sums = zeros(Float32, 672, 1))]
+        for k in 1:N
+            push!(body, :(sums = muladd.(Float32.(nt.extract(image, ($k, 1), (672, 1); step = (1, 1))), weights[$k, 1], sums)))
+        end
+        return Expr(:block, Expr(:meta, :inline), body..., :sums)
+    end
+    function long_loops!(y, x, w)
+        j = nt.bid(1)
+        nt.store(y, (1, j), shifted_sums(nt.load(x, (1, j), (736, 1)), nt.load(w, (1, 1), (64, 1)), Val(25)))
+        return nothing
+    end
     # 16 lanes of `BFloat16`, half a register, for sums of `Float32`.
     wide_sum(part) = Float32.(part(2)) .+ Float32.(part(10)) .+ Float32.(part(20))
     # 64 lanes of `Int16`, two registers.
@@ -1561,6 +1575,42 @@ end
         @test tripled isa IRON.TileKernel
     end
 
+    @testset "code that does not fit a core is built again without unrolled loops" begin
+        # What is tried, in its order, for builds that fit from the `fits`-th on.
+        function tried(fits, small)
+            builds = Tuple{Bool, Bool}[]
+            result = try
+                IRON.fitting_build(small) do flags
+                    push!(builds, (IRON.UNROLLING[], !isempty(flags)))
+                    length(builds) < fits && throw(IRON.ProgramOverflow("main_core_0_2", 16))
+                    :built
+                end
+            catch e
+                e isa IRON.ProgramOverflow ? :overflow : rethrow()
+            end
+            return result, builds
+        end
+        @test tried(1, true) == (:built, [(true, false)])
+        @test tried(2, false) == (:built, [(true, false), (false, false)])
+        @test tried(3, false) == (:overflow, [(true, false), (false, false)])
+        @test tried(3, true) == (:built, [(true, false), (false, false), (false, true)])
+        @test tried(4, true) == (:overflow, [(true, false), (false, false), (false, true)])
+        # With the switch off there is no second build of the same code.
+        IRON.UNROLL_BROADCASTS[] = false
+        try
+            @test tried(2, false) == (:overflow, [(true, false)])
+            @test tried(2, true) == (:built, [(true, false), (false, true)])
+        finally
+            IRON.UNROLL_BROADCASTS[] = true
+        end
+        # The loops of a kernel's code follow the scope of such a build.
+        argtypes = Tuple{nt.TileArray{Float32, 2}, nt.TileArray{Float32, 2}, nt.TileArray{Float32, 2}, typeof(nt.Constant(TileKernels.relu_sum)), typeof(nt.Constant((16, 64)))}
+        kernel = IRON.tile_kernel(TileKernels.broadcast_of!, argtypes)
+        code() = IRON.generate_mlir(IRON.canonical_program(IRON.TileDesign([IRON.core_plan(kernel, IRON.design_streams([kernel]))])))
+        plain = Base.ScopedValues.@with IRON.UNROLLING => false code()
+        @test count("vector.load", plain) < count("vector.load", code())
+    end
+
     @testset "what a kernel says of what a core cannot compile" begin
         A, C = nt.TileArray{Float32, 2}, typeof(nt.Constant((16, 16)))
         code_of(kernel) = first(split(generate_mlir(IRON.canonical_program(IRON.TileDesign([IRON.core_plan(kernel, IRON.design_streams([kernel]))]))), "aie.end"))
@@ -2299,6 +2349,16 @@ if npu_present()
             y, x = NPUArray{Int16}(undef, 64, 16), NPUArray(Int16.(X))
             quiet(() -> @npu grid = (4,) TileKernels.rows_apart!(y, x, nt.Constant(TileKernels.tripled_sum), nt.Constant((64, 4, 128))))
             @test Array(y) == 3 .* X[2:65, :] .+ X[41:104, :]
+        end
+
+        @testset "code that does not fit a core is built again without unrolled loops" begin
+            X, W = rand(rng, -4:4, 736, 32), rand(rng, -4:4, 64, 1)
+            y, x, w = NPUArray{Float32}(undef, 672, 32), NPUArray(BFloat16.(X)), NPUArray(BFloat16.(W))
+            quiet(() -> @npu grid = (32,) TileKernels.long_loops!(y, x, w))
+            @test Array(y) == sum(X[k:(k + 671), :] .* W[k] for k in 1:25)
+            # The design as it is does not fit, which is kept, and it is not built again to find that.
+            kernel = IRON.analyzed(only(IRON.launched_calls(TileKernels.long_loops!, (y, x, w); grid = (32,))))
+            @test_throws IRON.ProgramOverflow IRON.compiled_design(IRON.TileDesign(IRON.core_plans([kernel]); rows = false, held = 1, kept = false))
         end
 
         @testset "a power with a literal exponent in a broadcast" begin

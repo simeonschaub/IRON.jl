@@ -255,7 +255,7 @@ end
 # rows if `rows` (see `over_rows`), on `tile_columns()` columns. With `small`, code
 # that does not fit is made smaller, and slower, before that is thrown.
 function built_tile_design(kernels::Vector{TileKernel}; rows::Bool = over_rows(kernels), held::Int = 1, kept::Bool = false, small::Bool = false)
-    key = (map(kernel_identity, kernels)..., rows, kept, held, tile_columns(), small)
+    key = (map(kernel_identity, kernels)..., rows, kept, held, tile_columns(), small, UNROLL_BROADCASTS[])
     # A build takes `aiecc` a while: only the tasks that ask for this design wait for it.
     return once!(TILE_DESIGNS, key) do
         design, compiled = fitting_design(kernels, small; rows, held, kept)
@@ -267,16 +267,35 @@ function built_tile_design(kernels::Vector{TileKernel}; rows::Bool = over_rows(k
     end
 end
 
-# The design of `kernels` and its build. Where the code does not fit a core, and with `small`,
-# it is built again with all of it as small as the compiler makes it.
+# The design of `kernels` and its build. Where the code does not fit a core, it is built again
+# with the loops of its broadcasts as they are (see `UNROLL_BROADCASTS`), which is the code that
+# fit before those loops computed several vectors in an iteration, and then, with `small`, with
+# all of it as small as the compiler makes it, which is slower still.
 function fitting_design(kernels::Vector{TileKernel}, small::Bool; rows::Bool, held::Int, kept::Bool)
     design = TileDesign(core_plans(kernels); rows, held, kept)
+    return design, fitting_build(flags -> compiled_design(design; flags), small)
+end
+
+# What `build(flags)` returns for the first of these that fits the program memory of a core: the
+# code as it is, the code without unrolled loops, and with `small` that with `SMALL_CODE_FLAGS`.
+# A build that does not fit is kept as such (see `compile`), so only the first launch of a
+# design, in the first process, tries the ones before the one that fits.
+function fitting_build(build, small::Bool)
     try
-        return design, compiled_design(design)
+        return build(String[])
     catch e
-        (e isa ProgramOverflow && small) || rethrow()
+        (e isa ProgramOverflow && (UNROLL_BROADCASTS[] || small)) || rethrow()
     end
-    return design, compiled_design(design; flags = SMALL_CODE_FLAGS)
+    return Base.ScopedValues.@with UNROLLING => false begin
+        if UNROLL_BROADCASTS[]
+            try
+                return build(String[])
+            catch e
+                (e isa ProgramOverflow && small) || rethrow()
+            end
+        end
+        build(SMALL_CODE_FLAGS)
+    end
 end
 
 # What has the compiler of the cores' code prefer less of it: 14% less for a shared
