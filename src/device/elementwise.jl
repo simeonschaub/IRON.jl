@@ -185,8 +185,7 @@ end
 The lanes of `v` limited to `low` and `high`, which are vectors or numbers:
 `min(max(v, low), high)`. With a signed integer type `T` narrower than the signed
 lanes of `v`, the lanes limited to the range of `T` and converted to it, which is
-[`vsrs`](@ref) without a shift and makes the core round as one with a `vsrs`
-does.
+[`vsrs`](@ref) without a shift.
 """
 Base.clamp(v::Vec, low, high) = min(max(v, low), high)
 Base.clamp(v::Vec{N, S}, ::Type{T}) where {N, S <: Signed, T <: Signed} = vsrs(Vec{N, T}, v, Int32(0))
