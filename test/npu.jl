@@ -66,6 +66,18 @@ function (k::NarrowedAndWidened{N, T, W})(a::Tile{S, Tuple{N}}, b::Tile{S, Tuple
     return nothing
 end
 
+# Copies parts of a tile through cursors of views: the second quarter of `a` through a view of a
+# view, and the part that `b` has the number of, which the core computes, into parts of `o`.
+function moves_parts!(a::Tile{Int32, Tuple{64}}, b::Tile{Int32, Tuple{16}}, o::Tile{Int32, Tuple{64}})
+    part = Tile{Int32, Tuple{16}}
+    half = IRON.tile_view(Tile{Int32, Tuple{32}}, a, 0)
+    n = Int(@inbounds b[1])
+    vstore!(vload(Vec{64, Int32}, IRON.cursor(a, 0)) * Int32(0), IRON.cursor(o, 0))
+    vstore!(vload(Vec{16, Int32}, IRON.cursor(IRON.tile_view(part, half, 16), 0)), IRON.cursor(IRON.tile_view(part, o, 32), 0))
+    vstore!(vload(Vec{16, Int32}, IRON.cursor(IRON.tile_view(part, a, 16 * n), 0)), IRON.cursor(IRON.tile_view(part, o, 16 * n), 0))
+    return nothing
+end
+
 # A fused function that shifts its `Int32` lanes right.
 halved(v) = v >> 1
 
@@ -545,6 +557,12 @@ if npu_present()
             b = BFloat16[7 - i for i in 1:16]
             c = run_on_core(widened_difference!, a, b, Tile{Float32, Tuple{16}})
             @test c == a .- Float32.(b)
+        end
+
+        @testset "cursors of views" begin
+            a = Int32.(1:64)
+            c = run_on_core(moves_parts!, a, fill(Int32(3), 16), Tile{Int32, Tuple{64}})
+            @test c == [zeros(Int32, 32); a[17:32]; a[49:64]]
         end
 
         @testset "narrowing saturates and rounds halves upwards" begin

@@ -133,7 +133,7 @@ function pointer_step!(kc::KernelContext, block::IR.Block, p::IR.Value, n, ::Typ
     constant = n isa Integer
     # The smallest `Int32` stands for the operand.
     index = constant ? Int32(n * sizeof(T)) : typemin(Int32)
-    operands = constant ? IR.Value[p] : IR.Value[p, pointer_offset!(ctx, block, lookup!(kc, block, n))]
+    operands = constant ? IR.Value[p] : IR.Value[p, pointer_offset!(ctx, block, n isa IR.Value ? n : lookup!(kc, block, n))]
     step = create_op(
         "llvm.getelementptr", loc(ctx); operands, results = IR.Type[pointer_type(ctx)],
         properties = [
@@ -154,6 +154,10 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, C, ::typeof(cursor)
     start = push_result!(
         block, create_op("llvm.inttoptr", loc(ctx); operands = IR.Value[pointer_offset!(ctx, block, address)], results = IR.Type[pointer_type(ctx)])
     )
+    # The aligned pointer of a view is that of the buffer it is a view of.
+    views = VIEW_BASES[]
+    _, offset = views === nothing ? (nothing, 0) : get(views, lookup!(kc, block, ops[1]), (nothing, 0))
+    offset === 0 || (start = pointer_step!(kc, block, start, offset, C.parameters[1]))
     return pointer_step!(kc, block, start, ops[2], C.parameters[1])
 end
 
