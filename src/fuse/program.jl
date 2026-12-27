@@ -129,6 +129,13 @@ Base.Experimental.@overlay FusedMethodTable @inline Base.:*(a::NPUArray{T, N}, b
     mixed_arrays(b, a)::NPUArray{T, N}
 Base.Experimental.@overlay FusedMethodTable @inline Base.:*(a::NPUArray{T, N}, b::NPUArray) where {T, N} =
     mixed_arrays(a, b)::NPUArray{T, N}
+# A product of three factors or more, which Julia multiplies in the order it
+# finds cheapest: under `@fuse` a product has two, as what the product in
+# between is stored as is for the code to say.
+@noinline several_factors(a, b, c) = PROGRAM_RESULT[]
+Base.Experimental.@overlay FusedMethodTable @inline Base.:*(
+    a::NPUArray{<:Any, 2}, b::NPUArray{<:Any, 2}, c::NPUArray{<:Any, N}, rest::NPUArray...,
+) where {N} = several_factors(a, b, c)::NPUArray{Float32, N}
 # Another array on the buffer of `a`: nothing is read or computed.
 Base.Experimental.@overlay FusedMethodTable @inline Base.reshape(a::NPUArray{T}, dims::Dims{N}) where {T, N} =
     reshaped(a, dims)
@@ -398,14 +405,35 @@ function program_line(ir::RegionIR.IR, op::RegionIR.Op)
     isempty(lines) && return "an unknown line"
     return length(lines) == 1 ? only(lines) : string(first(lines), " (in the function called there, at ", join(lines[2:end], ", "), ")")
 end
+# The file and line of the definition of the function that the code of `op`
+# was inlined from, as its location names it, or nothing.
+function inlined_definition(ir::RegionIR.IR, op::RegionIR.Op)
+    info = RegionIR.julia_info(ir).debuginfo
+    location = RegionIR.location(ir, op)
+    (info === nothing || length(location) < 2) && return ()
+    edge = Int(location[2])
+    0 < edge <= length(info.edges) || return ()
+    def = info.edges[edge].def
+    def isa Core.MethodInstance && (def = def.def)
+    def isa Method || return ()
+    return ((string(def.file), Int(def.line)),)
+end
 function user_lines(ir::RegionIR.IR, op::RegionIR.Op)
     lines = String[]
-    for frame in RegionIR.source_location(ir, op)
-        file = string(frame.file)
-        (frame.line <= 0 || startswith(file, IRON_SOURCE) || startswith(file, IRON_EXTENSIONS) || !isabspath(file) || occursin("/share/julia/", file)) && continue
-        line = string(file, ":", frame.line)
+    function add!(file::String, number::Integer)
+        (number <= 0 || startswith(file, IRON_SOURCE) || startswith(file, IRON_EXTENSIONS) || !isabspath(file) || occursin("/share/julia/", file)) && return
+        line = string(file, ":", number)
         (isempty(lines) || last(lines) != line) && push!(lines, line)
+        return
     end
+    frames = RegionIR.source_location(ir, op)
+    for frame in frames
+        add!(string(frame.file), frame.line)
+    end
+    # Julia gives no frames for some code that is inlined around calls
+    # without types: the line is then that of the definition of the function
+    # that the code is from.
+    isempty(frames) && foreach(((file, number),) -> add!(file, number), inlined_definition(ir, op))
     return lines
 end
 
@@ -645,7 +673,7 @@ end
 
 # The functions that the pass puts into the code or leaves there as they are.
 const PASS_FUNCTIONS = (
-    fuse_value, fuse_store!, program_reads, program_runs, program_plans, other_dims, mixed_arrays, reshaped, uploaded, new_array, site_value!, site_store!,
+    fuse_value, fuse_store!, program_reads, program_runs, program_plans, other_dims, mixed_arrays, several_factors, reshaped, uploaded, new_array, site_value!, site_store!,
     split_value!, whole_value!, joined_store!,
 )
 
@@ -714,7 +742,7 @@ function program_problems!(problems::Vector{String}, ir::RegionIR.IR, region::Re
             args = collect(Any, RegionIR.operands(ir, op, :args))
             type(o) = o isa RegionIR.Value ? RegionIR.type(ir, o) : Core.Typeof(constant_operand(ir, o))
             if f === reshaped || f === uploaded || f === new_array || f isa Core.IntrinsicFunction
-            elseif f === other_dims || f === mixed_arrays
+            elseif f === other_dims || f === mixed_arrays || f === several_factors
                 # Said by `dims_problems!`, before what follows from it.
             elseif f === program_reads || (f === Core.getfield && type(args[1]) <: NPUArray && !is_size_read(ir, op))
                 push!(
@@ -1161,6 +1189,11 @@ const WRAP_ARRAY = "a stage computes with arrays of the NPU and numbers. Make th
     the fused function is called, with `NPUArray(a)`"
 function mixed_problems!(problems::Vector{String}, ir::RegionIR.IR)
     RegionIR.walk(ir) do op
+        (is_call(ir, op) && called(ir, op) === several_factors) && push!(
+            problems, "the product at $(program_line(ir, op)) has three factors or more: under `@fuse` a product has \
+            two, and the code says what the product in between is stored as. Write `A * BFloat16.(B * C)` for \
+            `A * B * C`"
+        )
         (is_call(ir, op) && called(ir, op) === mixed_arrays) || return
         a = first(RegionIR.operands(ir, op, :args))
         type(o) = o isa RegionIR.Value ? RegionIR.type(ir, o) : Core.Typeof(constant_operand(ir, o))
@@ -1226,6 +1259,11 @@ function fixed_problems!(problems::Vector{String}, ir::RegionIR.IR)
             that all run, or none of them if it throws. Catch errors in the function that calls the fused one"
         )
     end
+    loop_lines = Set{String}()
+    RegionIR.walk(ir) do op
+        is_loop(op) && push!(loop_lines, program_line(ir, op))
+        return nothing
+    end
     for (op, found) in around
         line = program_line(ir, op)
         at = findfirst(found) do (owner, region)
@@ -1238,6 +1276,9 @@ function fixed_problems!(problems::Vector{String}, ir::RegionIR.IR)
             i = findfirst(==(found[at]), others)
             i !== nothing && any(o -> is_loop(o[1]), others[1:(i - 1)])
         end
+        # As `map` and a comprehension over a `Vector` are: the stage is that
+        # of the first element, and the loop over the others is a call.
+        looped |= line in loop_lines
         if looped
             push!(
                 problems, "the stage at $line is in a loop: a fused function is one list of stages, which the \

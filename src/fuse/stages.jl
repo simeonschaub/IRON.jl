@@ -319,6 +319,16 @@ end
 
 function ready(l::PlannedLaunch)
     l.own === nothing || return l.own()::Union{Nothing, ReadyLaunch}
+    length(l.arrays) < TILE_BUFFERS || throw(
+        KernelError(
+            length(l.stages) == 1 ?
+                "a stage computes with $(length(l.arrays)) arrays, its result included, and a launch takes \
+                $(TILE_BUFFERS - 1): write the expression as two statements under `@fuse`, each with fewer arrays, \
+                the second with the result of the first" :
+                "$(length(l.stages)) stages that are one launch compute with $(length(l.arrays)) arrays, and a launch \
+                takes $(TILE_BUFFERS - 1): put them into two functions under `@fuse`"
+        )
+    )
     launch = try
         new_launch(l.stages, l.arrays, nothing; whole_stores = true)
     catch e
