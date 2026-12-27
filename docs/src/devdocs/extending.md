@@ -361,7 +361,8 @@ Where an error comes from tells which step failed:
 | `IRON: this ... has no defined contents` | `check_defined` (`src/array.jl`) | an earlier launch that was to store into the array failed |
 
 A core whose code does not fit its program memory is a
-[`ProgramOverflow`](@ref) from [`compile`](@ref). Where a launch can be
+[`ProgramOverflow`](@ref) from [`compile`](@ref), and one that needs more stack than
+it has a [`StackShortfall`](@ref). Where a launch can be
 split, or its stages can have other tiles, it is not an error:
 `ENV["JULIA_DEBUG"] = "IRON"` shows the message that says so, and what `aiecc`
 printed in builds that succeeded.

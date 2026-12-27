@@ -32,6 +32,23 @@ function too_much_code_program()
     return Program(npu2, rt, [OverflowBuf, OverflowBuf])
 end
 
+# A program whose core keeps 32 vectors at a time, more than its registers hold, on a stack of 64 bytes.
+function many_vectors!(a::OverflowBuf, b::OverflowBuf)
+    v = ntuple(i -> IRON.vload(IRON.Vec{16, Int32}, a, 16 * (i - 1) + 1), Val(32))
+    Base.Cartesian.@nexprs 32 i -> IRON.vstore!(v[33 - i] + v[i] * v[(5 * i) % 32 + 1], b, 16 * (i - 1) + 1)
+    b[1000] = OVERFLOW_SALT
+    return nothing
+end
+function short_of_stack_program()
+    of_in = ObjectFifo{OverflowBuf}("in")
+    of_out = ObjectFifo{OverflowBuf}("out")
+    rt = Runtime()
+    start!(rt, Worker(many_vectors!, [consumer(of_in), producer(of_out)]; stack_size = 64))
+    fill!(rt, producer(of_in), 1)
+    drain!(rt, consumer(of_out), 2)
+    return Program(npu2, rt, [OverflowBuf, OverflowBuf])
+end
+
 # The steps of a runtime sequence as symbols, with the FIFO of each transfer.
 function steps(rt::Runtime)
     return map(rt.sequence) do step
@@ -306,6 +323,15 @@ end
         @test err isa IRON.ProgramOverflow && err.core == "main_core_0_2" && err.bytes > 0 && built
         first_err, built = overflow_of()
         @test first_err == err && built
+        @test overflow_of() == (err, false)
+        @test overflow_of(; checkpoint = true) == (err, false)
+
+        # The same for a core that needs more stack than it has.
+        program = short_of_stack_program()
+        err, built = overflow_of(; cache = false)
+        @test err isa IRON.StackShortfall && err.needed > err.given == 64 && built
+        @test occursin("needs $(err.needed) bytes of stack and has 64", sprint(showerror, err))
+        @test overflow_of() == (err, true)
         @test overflow_of() == (err, false)
         @test overflow_of(; checkpoint = true) == (err, false)
     end
