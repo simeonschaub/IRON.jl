@@ -54,9 +54,9 @@ argument_eltype(::Type{Int8}) = Int32
     MatMul{S} <: AbstractMatrix{S}
 
 The product of two [`NPUArray`](@ref) matrices, not yet computed: the leaf that a
-broadcast expression over a product is fused around. [`@fuse`](@ref) puts one
-where a product is written inside a broadcast expression; `A * B` anywhere else
-computes the product right away.
+broadcast expression over a product is fused around. In a function under
+[`@fuse`](@ref), `A * B` is one; anywhere else `A * B` computes the product
+right away.
 
 The element type `S` is the type the NPU accumulates the product in, which is wider
 than the operands': `Float32` for `BFloat16` and `Int32` for `Int8` (see

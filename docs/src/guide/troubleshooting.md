@@ -14,9 +14,8 @@ CurrentModule = IRON
 | `IRON: this ... has no defined contents` | an earlier launch that was to store into the array failed, or the array was never written | find the first error; store into the array again before reading it |
 | a `VerifierError` when an `@fuse` expression ends | the IR of the expression breaks a rule of IRON's own | this is a bug in IRON; please report it with the expression |
 
-Errors of the products of an `@fuse` expression appear where the products run:
-at the end of the expression, or earlier where the host first reads one of
-their arrays.
+Errors of the stages of a function under `@fuse` appear where they run: when
+the function returns.
 
 ## Errors from tile kernels
 

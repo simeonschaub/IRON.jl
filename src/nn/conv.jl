@@ -36,8 +36,8 @@ end
 The convolution of two [`NPUArray`](@ref)s of `BFloat16`, not yet computed: the
 leaf that a broadcast expression over a convolution is fused around, as
 [`MatMul`](@ref) is for a matrix product. With IRON's extension for NNlib loaded,
-`NNlib.conv(x, w)` of `NPUArray`s computes one right away, and [`@fuse`](@ref)
-puts one where `conv(x, w)` is written inside a broadcast expression or as the
+`NNlib.conv(x, w)` of `NPUArray`s computes one right away, and in a function
+under [`@fuse`](@ref) `conv(x, w)` is one, in a broadcast expression or as the
 argument of `NNlib.maxpool`:
 
     using NNlib: conv, maxpool, relu
@@ -93,8 +93,6 @@ struct Pooled{T, X <: AbstractArray{T, 4}} <: Operation{T, 4}
 end
 
 Base.size(p::Pooled) = pooled_size(size(p.x), p.window)
-
-const LazyImages = Union{Conv, Pooled, Unevaluated{<:Any, 4}}
 
 Base.similar(c::Union{Conv{S}, Pooled{S}}) where {S} = NPUArray{S}(undef, size(c))
 Base.similar(c::Union{Conv, Pooled}, ::Type{T}) where {T} = NPUArray{T}(undef, size(c))

@@ -1823,7 +1823,6 @@ function run_code(code::FusedCode, f::F, args::Tuple) where {F}
     storage = task_local_storage()
     r = get!(Recorder, storage, RECORDER_KEY)::Recorder
     (r.depth == 0 && r.untyped === nothing) || called_inside(r, f)
-    flush!()
     r.kept = get!(() -> Kept(code.slots), r.keeps, code.program)::Kept
     r.program, r.depth = code.program, 1
     Threads.atomic_add!(RECORDING, 1)

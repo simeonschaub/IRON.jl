@@ -313,11 +313,11 @@ probabilities of 1e-27; a smaller one comes out as that, never as zero.
 A column of up to 64 rows is reduced by the core that holds it as part of the
 product. Longer columns go through the array once more in the same launch (see
 [`fused_column_pass!`](@ref)), as the softmax kernels of MLIR-AIE's IRON take theirs:
-whole columns in a core's buffer, where the largest is found, then the sum of
-the exponentials, then the scaled exponentials; and for columns that are longer
-than the buffer, the same three steps with the column going by in blocks once
-for each. The bound on a probability is the same; a column of 4096 rows was seen
-to add up to one within 5e-6.
+whole columns in the memory of a core, where the largest is found, then the sum
+of the exponentials, then the scaled exponentials. The bound on a probability
+is the same. A column that the memory of a core has no room for, from 2400 to
+3700 rows by the sizes of the product, is an error that says what the core
+would need.
 
 With the extension, the softmax along other `dims` of such an `x` is that of the
 computed array, and the softmax of an `NPUArray` is computed on the host and

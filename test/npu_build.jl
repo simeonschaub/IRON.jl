@@ -7,7 +7,6 @@
 #
 # Without arguments the file is `npu.jl`; `tile.jl`, `tile_motion.jl` and
 # `stream.jl` have tests on the NPU as well.
-# `IRON_TEST_SWITCHES` names scoped switches of IRON to turn on for the run.
 
 using IRON
 using Test
@@ -49,11 +48,8 @@ function Test.record(ts::BuildOnly, result::Test.Error)
 end
 Test.finish(ts::BuildOnly) = (println("build only: done with \"", ts.description, "\""); flush(stdout); ts)
 
-const switches = [getfield(IRON, Symbol(name)) => true for name in split(get(ENV, "IRON_TEST_SWITCHES", ""), ','; keepempty = false)]
 @testset BuildOnly "designs of npu.jl" begin
-    Base.ScopedValues.with(switches...) do
-        for file in (isempty(ARGS) ? ["npu.jl"] : ARGS)
-            include(joinpath(@__DIR__, file))
-        end
+    for file in (isempty(ARGS) ? ["npu.jl"] : ARGS)
+        include(joinpath(@__DIR__, file))
     end
 end

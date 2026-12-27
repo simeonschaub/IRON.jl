@@ -188,8 +188,7 @@ Base.similar(::Type{<:NPUArray{T}}, dims::Dims) where {T} = NPUArray{T}(undef, d
 
 An `NPUArray` of the same buffer with the dimensions `dims`, as `reshape` of an
 `Array` shares its memory: writing either writes both. Nothing is computed or
-moved, so a reshape inside a [`@fuse`](@ref) expression does not run what the
-expression has collected.
+moved, so a function under [`@fuse`](@ref) may reshape its arrays.
 """
 function Base.reshape(a::NPUArray{T}, dims::Dims{N}) where {T, N}
     prod(dims) == length(a) || throw(
@@ -237,9 +236,9 @@ end
 
 Call `f(data)` with the host's `Array` of the memory of `a` and return what it
 returns: the way to read or write a part of an array without copying all of it,
-such as a row that is appended to a cache. What a [`@fuse`](@ref) expression has
-collected runs first, and the runs that write the array (and with `write`, also
-those that read it) are waited for. With `read`, the default, `data` has what the
+such as a row that is appended to a cache. The runs that write the array (and
+with `write`, also those that read it) are waited for; in a function under
+[`@fuse`](@ref), whose stages run when it returns, this is an error. With `read`, the default, `data` has what the
 NPU last stored; with `write`, the default, the NPU is given what `f` leaves in it.
 Without `read`, `f` is not to use what `data` holds before it writes it.
 `data` is not to be used after `f` returns. For an `Array`, `f` is called with

@@ -108,8 +108,10 @@ other and have the same planner are planned together, and the planner of
 products and convolutions (`ProductPlanner`) makes a statement of each stage,
 which the rest of this page follows.
 
-A product or a broadcast over `NPUArray`s outside of `@fuse` is a list of one
-stage.
+Outside of `@fuse`, an operation that is stored (`y .= f.(A * B)` with a
+`MatMul` written out, or `copy` of one) is a list of one stage, and `A * B`,
+`mul!` and `conv` are a run of one statement. A broadcast over `NPUArray`s
+alone is an error there.
 
 ## The expression of a stage
 

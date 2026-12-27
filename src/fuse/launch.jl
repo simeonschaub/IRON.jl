@@ -357,10 +357,6 @@ end
 StageInfo(producer, fused, operands, out, size, arrays, arguments, buffers, argument_buffers) =
     StageInfo(producer, fused, operands, out, size, arrays, arguments, buffers, argument_buffers, Int[], Int[], Int[])
 
-# A stage whose arrays are each on a buffer of their own.
-StageInfo(producer, fused, operands, out, size, arrays, arguments) =
-    StageInfo(producer, fused, operands, out, size, arrays, arguments, arrays, arguments)
-
 """
     stage_info(ir, stage) -> StageInfo
 

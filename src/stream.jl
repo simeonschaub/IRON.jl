@@ -628,7 +628,8 @@ waits for it, so this is needed only to time launches or to have their errors.
 Launches of other tasks are not waited for, also of tasks that this one has
 spawned: they call it themselves.
 
-What the current `@fuse` expression has collected is submitted first. If a run
+In a function under [`@fuse`](@ref), whose stages are submitted when it
+returns, this is an error. If a run
 failed and its error was not thrown yet, it is thrown now; the buffers that the
 run was to store into have no defined contents (see [`NPUArray`](@ref)).
 

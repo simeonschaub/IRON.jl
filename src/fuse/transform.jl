@@ -5,7 +5,7 @@
 # a stage is, is the type of its expression and of its destination. A store
 # writes the stage's type, the sizes of its arrays and its compiled numbers to
 # a list (`Recorder`), and nothing else: no `Statement`, no trace, no table
-# lookup for each. When the function ends, or the host reads an array, the list
+# lookup for each. When the function ends, the list
 # is compared with that of the call before, and the launches that were made
 # for it run. A list that was not seen before makes its launches:
 # `ready_launches` of the stages, which `src/fuse/stages.jl` makes of the list
@@ -214,10 +214,7 @@ end
 function store_stage!(dest::NPUArray, x)
     r = recorder()
     # Outside a fused function the stage is a launch of its own.
-    if r === nothing
-        flush!()
-        return lone_stage(store_stage!, dest, x)
-    end
+    r === nothing && return lone_stage(store_stage!, dest, x)
     return record_stage!(r, dest, x)
 end
 
@@ -392,9 +389,6 @@ function reset!(r::Recorder)
     return nothing
 end
 
-# What the calls of this path passed to `run_launch`, if a vector is set: for checks.
-const TRANSFORM_LOG = Ref{Union{Nothing, Vector{Any}}}(nothing)
-
 """
     flush_recorded!(r)
 
@@ -466,7 +460,6 @@ function run_entry!(entry::Entry, r::Recorder)
         only === nothing || @lock LISTS_LOCK push!(only, stages)
         return nothing
     end
-    log = TRANSFORM_LOG[]
     for l in entry.launches::Vector{EntryLaunch}
         entry.fallback && count_fallback!()
         @lock l.lock try
@@ -484,7 +477,6 @@ function run_entry!(entry::Entry, r::Recorder)
                 end
                 given[dest].undefined = nothing
             end
-            log === nothing || push!(log, (l.launch, copy(given), copy(floats), copy(l.checks)))
             run_launch(l.launch, given, floats; whole_stores = true)
         finally
             # A run that is under way has its arrays itself.
@@ -620,7 +612,9 @@ end
 function lone_stage(f::F, args::Vararg{Any, N}) where {F, N}
     storage = task_local_storage()
     r = get!(Recorder, storage, RECORDER_KEY)::Recorder
-    r.depth > 0 && return f(args...)
+    # `recorder` gives none while the launches of a list are made and run:
+    # that code stores no stages.
+    r.depth > 0 && error("IRON: a stage is stored while the launches of a fused function are made, which is an error in IRON")
     r.untyped === nothing || stage_in_host_code(r)
     r.program, r.depth = LONE_STAGES, 1
     Threads.atomic_add!(RECORDING, 1)

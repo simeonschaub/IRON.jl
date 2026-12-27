@@ -1,8 +1,8 @@
 # `@fuse` as a pass over typed code (`src/fuse/program.jl`): the examples.
 #   pass.jl host            the IR before and after the pass and the stages; builds the launches, NPU hidden
-#   pass.jl check           values against a reference on the host and against the queue, on the NPU
-#   pass.jl time            times per call against the queue, on the NPU
-#   pass.jl first <queue|pass>   the first call of `three` in a fresh process
+#   pass.jl check           values against a reference on the host, on the NPU
+#   pass.jl time            times per call, on the NPU
+#   pass.jl first           the first call of `three` in a fresh process
 #   pass.jl wide            where `three` with 128 columns differs from the host; `widehost` builds its launches
 #   pass.jl errors          what the pass refuses, NPU hidden
 #   pass.jl profile [flat]  where the first call of `three` spends its time, NPU hidden (designs built before)
@@ -97,8 +97,6 @@ function mix_body!(a, x, cache, w, unit, T)
     a.out .= T.(unit * a.x .+ w.W2 * a.h .+ w.c2)
     return a.out
 end
-# Written out, since the queue takes the products from the syntax of the
-# function that `@fuse` is applied to.
 @fuse function attend!(a, x, cache, mask, w, unit, T)
     queries = reshape(a.q, 128, :)
     a.p .= T.(softmax(cache.keys * queries .+ unit * mask; dims = 1))
@@ -118,8 +116,6 @@ end
 rounded(x) = Float32(BFloat16(x))
 
 on_pass(f) = f()
-# The queue is gone: this is the pass as well, and what is compared with it below is the pass with itself.
-on_queue(f) = f()
 bf(dims...) = BFloat16.(rand(MersenneTwister(sum(dims)), Float32, dims...) .- 0.5f0)
 f32(a) = Float32.(a)
 
@@ -187,7 +183,7 @@ deep_map(f, x::NamedTuple) = map(v -> deep_map(f, v), x)
 deep_map(f, x) = f(x)
 const attend_npu, attend_a, mix_a = deep_map(npu, attend_host), attend_arrays(npu, BFloat16), attend_arrays(npu, BFloat16)
 
-# name, the call, the reference on the host, and whether the queue runs the same function.
+# name, the call, the reference on the host, and a flag that is no longer read.
 cases = [
     ("dense", () -> dense(n.W1, n.x, n.b1), () -> ref_dense(W1, x784, b1), true),
     (
@@ -268,16 +264,6 @@ function launches_of(run, f)
     SEEN[] = nothing
     return seen
 end
-function same_launches(a, b)
-    length(a) == length(b) || return false
-    for ((la, xa, fa), (lb, xb, fb)) in zip(a, b)
-        (la === lb && fa == fb && length(xa) == length(xb)) || return false
-        for (p, q) in zip(xa, xb)
-            (p === q || (typeof(p) === typeof(q) && size(p) == size(q))) || return false
-        end
-    end
-    return true
-end
 function times(run, f; calls = 2000)
     run(f)
     IRON.synchronize()
@@ -321,8 +307,6 @@ if MODE == "host"
     for (name, f, _, queued) in cases
         g, args = signatures[name]
         t = @elapsed code = on_pass(() -> IRON.fused_code(g, args...))
-        # The launches of the queue, which `check` compares with.
-        queued && on_queue(f)
         println("=== ", name, " ===  (pass: ", round(t; digits = 2), " s)")
         println("--- typed code, before the pass")
         print(short(code.before))
@@ -342,7 +326,7 @@ if MODE == "host"
     # The launches of `three` with twice the columns, which `check` runs too.
     if any(c -> c[1] == "three", cases)
         wide_x = npu(bf(784, 2N))
-        foreach(run -> run(() -> three(wide_x, n.W1, n.b1, n.W2, n.b2, n.W3, n.b3)), (on_queue, on_pass))
+        on_pass(() -> three(wide_x, n.W1, n.b1, n.W2, n.b2, n.W3, n.b3))
         println("three with $(2N) columns: launches made")
     end
 elseif MODE == "check"
@@ -364,13 +348,6 @@ elseif MODE == "check"
         third = Float32.(Array(on_pass(f)))
         err(a) = maximum(abs.(a .- want)) / max(maximum(abs.(want)), 1.0f-6)
         line = @sprintf("%-9s error of the pass %.2e, again %.2e, a third time %.2e", name, err(got), err(again), err(third))
-        if queued
-            got_queue = Float32.(Array(on_queue(f)))
-            line *= @sprintf(
-                "; of the queue %.2e; same values: %s; same launches: %s", err(got_queue), got == got_queue && again == got_queue,
-                same_launches(launches_of(on_queue, f), launches_of(on_pass, f))
-            )
-        end
         seen = launches_of(on_pass, f)
         println(line, "; launches: ", length(seen), " (of ", join((length(l[2]) for l in seen), ", "), " arrays)")
     end
@@ -379,10 +356,8 @@ elseif MODE == "check"
     want3 = Float32.(ref_dense(W3, ref_dense(W2, ref_dense(W1, x784, b1), b2), b3))
     want_wide = Float32.(ref_dense(W3, ref_dense(W2, ref_dense(W1, bf(784, 2N), b1), b2), b3))
     err2(a, w) = maximum(abs.(a .- w)) / maximum(abs.(w))
-    for (name, run) in (("queue", on_queue), ("pass", on_pass))
-        y = run(() -> three(wide.x, n.W1, n.b1, n.W2, n.b2, n.W3, n.b3))
-        println("three with $(2N) columns, one task, ", name, ": error ", err2(Float32.(Array(y)), want_wide))
-    end
+    y = on_pass(() -> three(wide.x, n.W1, n.b1, n.W2, n.b2, n.W3, n.b3))
+    println("three with $(2N) columns, one task: error ", err2(Float32.(Array(y)), want_wide))
     worst = Threads.Atomic{Float32}(0)
     @sync for task in 1:2
         Threads.@spawn on_pass() do
@@ -398,18 +373,17 @@ elseif MODE == "check"
 elseif MODE == "time"
     for skip in (false, true), (name, f, _, queued) in cases
         SKIP[] = skip
-        q = queued ? times(on_queue, f) : (NaN, NaN, 0)
         p = times(on_pass, f)
-        @printf("%-9s %s  queue %7.2f / %7.2f us %6d B   pass %7.2f / %7.2f us %6d B\n", name, skip ? "host only " : "whole call", q..., p...)
+        @printf("%-9s %s  %7.2f / %7.2f us %6d B\n", name, skip ? "host only " : "whole call", p...)
     end
 elseif MODE in ("wide", "widehost")
     # The first layer with 128 columns, with and without the rounding to
     # `BFloat16`, against the host in `Float32` and in `Float64`.
     xw = bf(784, 2N)
     nx = npu(xw)
-    rounded_layer = on_queue(() -> dense(n.W1, nx, n.b1))
-    plain_layer = on_queue(() -> unrounded(n.W1, nx, n.b1))
-    all_layers = on_queue(() -> three(nx, n.W1, n.b1, n.W2, n.b2, n.W3, n.b3))
+    rounded_layer = on_pass(() -> dense(n.W1, nx, n.b1))
+    plain_layer = on_pass(() -> unrounded(n.W1, nx, n.b1))
+    all_layers = on_pass(() -> three(nx, n.W1, n.b1, n.W2, n.b2, n.W3, n.b3))
     if MODE == "wide"
         got16, got32 = Array(rounded_layer), Array(plain_layer)
         host32 = relu.(f32(W1) * f32(xw) .+ f32(b1))
@@ -445,7 +419,7 @@ elseif MODE == "profile"
         @printf("three: the pass %.2f s, then the first call %.2f s, the second %.6f s; dense after it: the pass %.2f s, the first call %.2f s\n", t0, t1, t2, t3, t4)
     end
 elseif MODE == "first"
-    run = ARGS[2] == "queue" ? on_queue : on_pass
+    run = on_pass
     f = cases[4][2]
     t1 = @elapsed (run(f); IRON.synchronize())
     t2 = @elapsed (run(f); IRON.synchronize())

@@ -32,12 +32,6 @@ function operation_type(::Type{B}) where {B <: Broadcast.Broadcasted}
 end
 operation_type(@nospecialize(T)) = Nothing
 
-# Whether a value of type `T` is an expression that is stored as a stage.
-function is_stage_type(@nospecialize(T))
-    T isa DataType || return false
-    (T <: Operation || T <: Unevaluated || T <: ColumnReduction) && return true
-    return T <: Broadcast.Broadcasted && (T <: Broadcast.Broadcasted{<:NPUArrayStyle} || operation_type(T) !== Nothing)
-end
 
 """
     stage_numbers!(out, x, compiled, R) -> out
