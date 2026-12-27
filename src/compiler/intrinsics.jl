@@ -812,7 +812,7 @@ end
 
 function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vjoined), ops)
     bytes = lanes(T) * sizeof(eltype(T))
-    bytes in (16, 32, 64) || kernel_error("`vjoined` makes a vector of 16, 32 or 64 bytes, not $(latest_string(T))")
+    bytes in (16, 32, 64, 128) || kernel_error("`vjoined` makes a vector of 16, 32, 64 or 128 bytes, not $(latest_string(T))")
     operands = IR.Value[lookup!(kc, block, v) for v in ops[1:2]]
     if bytes < 64
         return emit_lanes!(kc, block, T, operands, 0:(lanes(T) - 1))
@@ -822,7 +822,7 @@ end
 
 function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vhalf), ops)
     bytes = lanes(T) * sizeof(eltype(T))
-    bytes in (8, 16, 32) || kernel_error("`vhalf` takes a vector of 16, 32 or 64 bytes, whose half is not $(latest_string(T))")
+    bytes in (8, 16, 32, 64) || kernel_error("`vhalf` takes a vector of 16, 32, 64 or 128 bytes, whose half is not $(latest_string(T))")
     if bytes < 32
         v, first = lookup!(kc, block, ops[1]), ops[2] === Val(1) ? 0 : lanes(T)
         return emit_lanes!(kc, block, T, IR.Value[v, v], first:(first + lanes(T) - 1))
@@ -830,7 +830,7 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vhalf),
     return emit_half!(kc, block, T, lookup!(kc, block, ops[1]), ops[2] === Val(1) ? 0 : 1)
 end
 
-# The first (`index = 0`) or the second half of `source`, a vector of 64 bytes, as a `T`.
+# The first (`index = 0`) or the second half of `source`, a vector of 64 or 128 bytes, as a `T`.
 emit_half!(kc::KernelContext, block::IR.Block, @nospecialize(T), source::IR.Value, index::Int) = push_result!(
     block, create_op(
         "aievec.ext", loc(kc.ctx);

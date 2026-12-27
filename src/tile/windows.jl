@@ -82,7 +82,23 @@ matrix_shape(::Type{<:Window{T, Tuple{M, N}}}) where {T, M, N} = (M, N)
     between = SHIFT % L
     at = (size(w, 2) == 1 ? 0 : (j - 1) * MP) + (SHIFT - between) + i
     between == 0 && return vload(Vec{L, T}, w.span, at)
+    R = register_lanes(T)
+    # Half a register at a time: the two halves that cover the lanes, as one
+    # register, shifted by itself, and the half that starts with them.
+    2L == R && return vhalf(shifted_halves(vload(Vec{L, T}, w.span, at), vload(Vec{L, T}, w.span, at + L), Val(between)), Val(1))
+    # Two registers at a time: each from the two that cover it.
+    if L == 2R
+        inner = between % R
+        from = at + (between - inner)
+        a, b, c = vload(Vec{R, T}, w.span, from), vload(Vec{R, T}, w.span, from + R), vload(Vec{R, T}, w.span, from + 2R)
+        inner == 0 && return vjoined(a, b)
+        return vjoined(vwindow(a, b, inner), vwindow(b, c, inner))
+    end
     return vwindow(vload(Vec{L, T}, w.span, at), vload(Vec{L, T}, w.span, at + L), between)
+end
+@inline function shifted_halves(a::Vec{L, T}, b::Vec{L, T}, ::Val{B}) where {L, T, B}
+    whole = vjoined(a, b)
+    return vwindow(whole, whole, B)
 end
 
 # The windows among the arguments of a broadcast to `M` rows that is computed
@@ -96,10 +112,10 @@ end
             "a part of a tile at a `step` has the rows of the result of its broadcast, $M, not $rows"
         elseif MP % L != 0
             "a part at a `step` of a tile of $MP rows is read $L rows at a time: the rows of the tile are a multiple of that"
-        elseif SHIFT % L != 0 && L != register_lanes(T)
+        elseif SHIFT % L != 0 && !(L in (register_lanes(T), register_lanes(T) ÷ 2, 2 * register_lanes(T)))
             "a part of a tile of $T that starts at row $(SHIFT + 1) of a vector is read $(register_lanes(T)) rows at a time, which \
-            fill a vector register. This broadcast takes $L, for an element type that is wider or for rows that are no \
-            multiple of more: convert the part in a broadcast of its own, or start it at a multiple of $L rows"
+            fill a vector register, or half or twice as many. This broadcast takes $L, for an element type that is wider or \
+            for rows that are no multiple of more: convert the part in a broadcast of its own, or start it at a multiple of $L rows"
         else
             continue
         end
