@@ -528,8 +528,8 @@ function compile(
             build()
         end
     catch err
-        err isa CloseLocks && cache && ObjCache.put!(LOCKS_NAMESPACE, locks_key(key), Vector{UInt8}(err.message))
-        err isa WrongModes && cache && ObjCache.put!(MODES_NAMESPACE, modes_key(key), Vector{UInt8}(err.message))
+        err isa CloseLocks && cache && ObjCache.put!(LOCKS_NAMESPACE, locks_key(key), Vector{UInt8}(kept_message(err.message)))
+        err isa WrongModes && cache && ObjCache.put!(MODES_NAMESPACE, modes_key(key), Vector{UInt8}(kept_message(err.message)))
         unfit = err isa Union{CloseLocks, WrongModes} ? nothing : something(program_overflow(log), stack_shortfall(log), Some(nothing))
         unfit === nothing && rethrow()
         UInt8[]

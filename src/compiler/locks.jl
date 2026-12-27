@@ -247,6 +247,10 @@ Base.showerror(io::IO, err::CloseLocks) = print(
 # namespace of the object cache, for the message of a `CloseLocks`.
 const LOCKS_NAMESPACE = "IRON/close-locks"
 
+# The message of a failed check as it is kept on disk: without the place in the assembly,
+# a file in the directory of the build, which a later session does not have.
+kept_message(message) = replace(message, r", line \d+ of \S+\.s\b" => "")
+
 # The number of the check, counted up when it changes what it finds.
 const LOCKS_CHECK = 1
 
