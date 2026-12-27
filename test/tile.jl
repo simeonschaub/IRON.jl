@@ -863,6 +863,16 @@ module TileKernels
         return nothing
     end
 
+    # A tile as the upper and as the lower rows of one of twice the rows: parts
+    # that are not contiguous.
+    function inserted_rows!(y, x, tiles)
+        j = nt.bid(1)
+        t = nt.load(x, (1, j), tiles)
+        both = nt.insert(nt.insert(zeros(eltype(x), 2 * tiles[1], tiles[2]), (1, 1), t), (2, 1), t)
+        nt.store(y, (1, j), both)
+        return nothing
+    end
+
     function muladd_of_floats!(y, x, tiles)
         t = Float32.(nt.load(x, (1, nt.bid(1)), tiles))
         nt.store(y, (1, nt.bid(1)), BFloat16.(muladd(t, t, t)))
@@ -1477,6 +1487,14 @@ end
         @test [(a.kind, a.arg, a.shape) for a in rows.accesses] == [(:load, 3, [32, 16]), (:store, 1, [32, 1]), (:store, 2, [32, 1])]
         @test occursin("convert a tile of another type first", kernel_error(() -> compiled(TileKernels.search_of_narrow!, Int32, BFloat16)))
         @test occursin("whose rows are a multiple of 16", kernel_error(() -> compiled(TileKernels.search_of_narrow!, Int32, Float32; tiles = (24, 16))))
+    end
+
+    @testset "rows of a tile that are inserted" begin
+        # Rows that are whole vectors of both tiles are copied as vectors, others an element at a time.
+        part(T, rows, offset) = IRON.part_of_vectors(nt.Tile{T, Tuple{2rows, 16}}, nt.Tile{T, Tuple{rows, 16}}, offset)
+        @test part(Float32, 32, 0) && part(Float32, 32, 32) && part(Int8, 64, 64)
+        @test !part(Float32, 24, 24) && !part(Int8, 32, 32) && !part(Float32, 32, nothing)
+        @test IRON.tile_kernel(TileKernels.inserted_rows!, Tuple{nt.TileArray{Float32, 2}, nt.TileArray{Float32, 2}, typeof(nt.Constant((24, 16)))}) isa IRON.TileKernel
     end
 
     @testset "parts of a tile at a step" begin
@@ -2135,6 +2153,15 @@ if npu_present()
                 y = NPUArray{T}(undef, 64, 32)
                 quiet(() -> @npu grid = (4,) TileKernels.transposed!(y, x, nt.Constant((32, 16))))
                 @test Array(y) == permutedims(X)
+            end
+        end
+
+        @testset "rows of a tile that are inserted" begin
+            for (T, rows) in ((Float32, 32), (Float32, 24), (Int8, 64), (BFloat16, 8))
+                X = T.(rand(rng, -9:9, rows, 64))
+                y, x = NPUArray{T}(undef, 2rows, 64), NPUArray(X)
+                quiet(() -> @npu grid = (4,) TileKernels.inserted_rows!(y, x, nt.Constant((rows, 16))))
+                @test Array(y) == vcat(X, X)
             end
         end
 

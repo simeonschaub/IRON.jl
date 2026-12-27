@@ -445,18 +445,40 @@ Base.Experimental.@overlay IRONMethodTable @inline Base.fill(x, dims::NTuple{N, 
 end
 
 # Copy the matrix `value` into the part of `dest` that starts at element
-# `offset` (0-based) of it, a column at a time: an `nt.insert` of a part that
-# is not contiguous.
-@inline function copy_part!(dest::Tile{T, Tuple{M, N}}, value::Tile{T, Tuple{U, V}}, offset::Int) where {T, M, N, U, V}
+# `offset` (0-based) of it: an `nt.insert` of a part that is not contiguous.
+# `Val(true)` says that every column of the part starts at a multiple of a
+# vector, as `part_of_vectors` finds, and is copied in vectors. The choice is
+# made when the kernel is compiled: a core has no branch around a loop here.
+@inline function copy_part!(dest::Tile{T, Tuple{M, N}}, value::Tile{T, Tuple{U, V}}, offset::Int, ::Val{true}) where {T, M, N, U, V}
     flat, from = tile_view(Tile{T, Tuple{M * N}}, dest, 0), tile_view(Tile{T, Tuple{U * V}}, value, 0)
-    for j in 1:V
-        copy_elements!(flat, offset + (j - 1) * M, from, (j - 1) * U, U)
+    L = copy_lanes(T)
+    if V % 4 == 0
+        # Four columns in each iteration, as `copy_whole!` has four vectors.
+        for j in 1:4:V, i in 1:L:U
+            at, to = (j - 1) * U + i, offset + (j - 1) * M + i
+            a, b = vload(Vec{L, T}, from, at), vload(Vec{L, T}, from, at + U)
+            c, d = vload(Vec{L, T}, from, at + 2U), vload(Vec{L, T}, from, at + 3U)
+            vstore!(a, flat, to)
+            vstore!(b, flat, to + M)
+            vstore!(c, flat, to + 2M)
+            vstore!(d, flat, to + 3M)
+        end
+    else
+        for j in 1:V, i in 1:L:U
+            vstore!(vload(Vec{L, T}, from, (j - 1) * U + i), flat, offset + (j - 1) * M + i)
+        end
     end
     return dest
 end
-@inline copy_part!(dest::Tile, value::Tile, offset::Int) =
+@inline function copy_part!(dest::Tile{T, Tuple{M, N}}, value::Tile{T, Tuple{U, V}}, offset::Int, ::Val{false}) where {T, M, N, U, V}
+    flat, from = tile_view(Tile{T, Tuple{M * N}}, dest, 0), tile_view(Tile{T, Tuple{U * V}}, value, 0)
+    for j in 1:V, i in 1:U
+        flat[offset + (j - 1) * M + i] = from[(j - 1) * U + i]
+    end
+    return dest
+end
+@inline copy_part!(dest::Tile, value::Tile, offset::Int, ::Val) =
     kernel_problem("an `nt.insert` of a part that is not contiguous is of a matrix")
-
 # Copy `n` elements, a constant, from element `from` of `src` on to element `to`
 # of `dest` on, both 0-based: vectors where both start at a multiple of a vector.
 @inline function copy_elements!(dest::Tile{T, Tuple{D}}, to::Int, src::Tile{T, Tuple{S}}, from::Int, n::Int) where {T, D, S}
