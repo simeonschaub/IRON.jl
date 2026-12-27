@@ -3245,12 +3245,13 @@ end
 
 # What a plan of the launch `run` on `arrays` is kept under: a plan is one
 # launch of a design (see `stages_key`), so what tells two launches of a
-# design apart tells their plans apart.
+# design apart tells their plans apart, and so do the switches that a design
+# depends on.
 function plan_key(run::TileRun, arrays::Vector{NPUArray})
     shared = shared_tiles()
     return (
         :tiles, map(s -> kernel_identity(s.kernel), run.stages), stages_key(run.stages, arrays),
-        map(p -> p isa PackedWeights ? p.kernel : p, run.packed), run.cols, KEEP_SHARED[],
+        map(p -> p isa PackedWeights ? p.kernel : p, run.packed), run.cols, KEEP_SHARED[], UNROLL_BROADCASTS[],
         shared === nothing ? nothing : map(kernel_identity, shared.design),
     )
 end
