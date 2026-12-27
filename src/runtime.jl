@@ -100,7 +100,16 @@ const DEVICE_LOCK = ReentrantLock()
 function _device!()
     return @lock DEVICE_LOCK begin
         if _DEVICE[] === nothing
-            _DEVICE[] = XRT.XRTWrap.Device(0)
+            _DEVICE[] = try
+                XRT.XRTWrap.Device(0)
+            catch err
+                err isa InterruptException && rethrow()
+                error(
+                    "IRON: no NPU was found: XRT could not open the first device ($(strip(sprint(showerror, err)))). \
+                    Check that this machine has an NPU2 (Strix), that the driver `amdxdna` is loaded, and that \
+                    this user may open `/dev/accel/accel0`"
+                )
+            end
         end
         _DEVICE[]
     end
