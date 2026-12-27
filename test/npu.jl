@@ -1089,6 +1089,26 @@ if npu_present()
                 rounded = quiet(() -> @fuse BFloat16.(layernorm(a * b)))
                 @test isapprox(Float32.(Array(rounded)), layernorm(product); rtol = 1.0e-2, atol = 1.0e-2)
             end
+            # Columns of more rows than a tile holds take a pass: in the launch
+            # of the product, or as a launch of its own after it, for a large
+            # batch and for columns that leave a core no room for both kernels.
+            for (M, K, N, runs) in [(1000, 64, 64, 1), (2048, 512, 1024, 2), (4096, 64, 64, 2), (5264, 64, 32, 2)]
+                A, B = ints(M, K) ./ BFloat16(16), ints(K, N) ./ BFloat16(2)
+                a, b, p = NPUArray(A), NPUArray(B), NPUArray{Float32}(undef, M, N)
+                wanted = softmax(exact(A) * exact(B); dims = 1)
+                quiet(() -> @fuse p .= softmax(a * b; dims = 1))
+                IRON.synchronize()
+                IRON.reset_run_counts!()
+                @fuse p .= softmax(a * b; dims = 1)
+                IRON.synchronize()
+                @test IRON.run_counts().runs == runs
+                @test isapprox(Array(p), wanted; rtol = 1.0e-4, atol = 1.0e-7)
+                @test all(s -> abs(s - 1) <= 1.0f-6, sum(Array(p); dims = 1))
+                # Either way gives the same.
+                other = NPUArray{Float32}(undef, M, N)
+                M <= 2048 && quiet(() -> Base.ScopedValues.with(() -> (@fuse other .= softmax(a * b; dims = 1)), IRON.PASS_APART => runs == 1))
+                M <= 2048 && @test Array(other) == Array(p)
+            end
             # A constant column of rows that are a power of two is zero, and the
             # constant under the root counts.
             a, b = NPUArray(ones(BFloat16, 128, 64)), NPUArray(ones(BFloat16, 64, 16))

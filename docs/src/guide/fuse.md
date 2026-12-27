@@ -207,18 +207,20 @@ What you need to know:
 - A column of up to 64 rows, or up to 128 for a result with at least 16
   columns, is in one tile, and the core that holds it reduces it as part of
   the product. A longer column takes a pass of its own through the cores,
-  in the same launch, as long as a core has room for the kernel of the
-  product next to that pass. How long a column that allows depends on the
-  product: 3680 rows where the first factor has up to 512 columns and the
-  batch is 64 or more, 2912 rows for a first factor of 2048 columns at a
-  batch of 16, 2368 rows for one of 784 columns and a single column of the
-  batch. A longer column is an error that gives the bytes a core would need
-  and has: compute the product with `@fuse` then, and the function of its
-  columns on the host.
+  after the product. A column has at most 5264 rows: a core holds two of
+  them on the stream it loads from and one for the results. A longer column
+  is an error that gives the bytes a core would need and has: compute the
+  product with `@fuse` then, and the function of its columns on the host.
+- The pass is part of the product's launch where that is faster, and a
+  launch of its own otherwise: for a large batch, and wherever a core has
+  no room for both kernels. As a launch of its own it has a design of its
+  own, and the NPU loads a design in about 2.5 ms whenever a launch needs
+  another one than the launch before it. A call that is repeated then
+  loads two designs each time.
 - `layernorm` of a product stored as `BFloat16` takes columns of at most 128
   rows. Stored as `Float32` it takes longer ones, in a pass of their own.
 - A probability is within a relative 2e-5 of the exact softmax, and the
-  columns add up to one within 3e-7. Probabilities below 1e-27 come out as
+  columns add up to one within 1e-6. Probabilities below 1e-27 come out as
   about that.
 - `softmax` of an array that already exists is computed on the host.
 
@@ -229,16 +231,27 @@ weights of the product that reads the result, since
 elements far from zero is the hard case for its accuracy; the docstring of
 [`layernorm`](@ref) has the bound.
 
-A softmax of many classes is no faster in the cores than on the host. It is
-about even at 1000 classes, and slower at 2048, where the columns take a pass
-of their own. For a 784-512-512 network with an output layer of that many
-classes at a batch of 4096, stored into existing arrays (minimum of 20 calls,
-`softmax` of NNlib on the host, Julia with 2 threads):
+For a large batch, a softmax of many classes is faster in the cores than
+on the host from about 2000 classes on. For a 784-512-512 network with an
+output layer of that many classes, stored into existing arrays (minimum of
+20 calls, `softmax` of NNlib on the host, Julia with 2 threads):
 
-| classes | logits only | softmax in the cores | softmax on the host |
-|---------|-------------|----------------------|---------------------|
-| 1000    | 9.1 ms      | 16.1 ms              | 15.1 ms             |
-| 2048    | 13.0 ms     | 52 ms                | 40 ms               |
+| classes | batch | logits only | softmax in the cores | softmax on the host |
+|---------|-------|-------------|----------------------|---------------------|
+| 1000    | 4096  | 7.3 ms      | 14.5 ms              | 12.7 ms             |
+| 2048    | 4096  | 8.9 ms      | 14.6 ms              | 24.6 ms             |
+| 4096    | 4096  | 12.0 ms     | 20.1 ms              | 44.4 ms             |
+| 1000    | 64    | 0.2 ms      | 0.5 ms               | 0.3 ms              |
+| 2048    | 64    | 0.3 ms      | 0.9 ms               | 0.4 ms              |
+| 4096    | 64    | 0.4 ms      | 6.1 ms               | 0.8 ms              |
+
+At a batch of 4096 the pass is a launch of its own, so each of these calls
+loads three designs: about 5 ms of the time in the cores is that. The last
+row shows the same cost for a small batch, where the columns are too long
+for one launch with the product: there the softmax is better left to the
+host. A single product with its softmax, of 2048 classes at a batch of 4096,
+takes 10.7 ms as two launches, of which the product is 3.1 ms and the pass
+2.2 ms; product and softmax on the CPU take 60 ms.
 
 ## Sums of products
 

@@ -1267,11 +1267,42 @@ end
         p = host_array(Float32, M, N)
         return () -> @fuse p .= NNlib.softmax(W * h .+ U * x; dims = 1)
     end
-    # Columns that the memory of a core has no room for.
+    # Columns of more rows than a tile of the product holds take a pass, in
+    # the launch of the product.
     @test kernels(soft(2048, 512, 64, Float32)) == [IRON.fused_bands_parts!, IRON.fused_column_pass!]
-    @test_throws r"does not compute this 4000 x 512 x 64 matrix product .* whole columns of 4000 rows, which a pass over the columns of the product computes, and a core has no room for them: a core of this tile design needs \d+ bytes of its 65536" planned(
-        soft(4000, 512, 64, Float32)
+    # The pass is a launch of its own where a core has no room for both
+    # kernels: that of the product, with the stage and no statement, as the
+    # statement is not computed after it, and that of the pass over the
+    # array that both store.
+    apart = planned(soft(4000, 512, 64, Float32))
+    @test [l.statements for l in apart] == [1:0, 1:1] && [length(l.stages) for l in apart] == [1, 0]
+    @test [[stage.kernel.f for stage in l.tiles.stages] for l in apart] == [[IRON.fused_bands_parts!], [IRON.fused_column_pass!]]
+    @test apart[2].arrays == [apart[1].arrays[only(apart[1].stages).arrays[3]]] && isempty(apart[2].numbers)
+    # And where one launch would wait for many more transfers than two: the
+    # stages of a large batch.
+    batch = soft(2048, 512, 4096, Float32)
+    @test length(planned(batch)) == 2
+    ir, launches = IRON.run_ir(statements_of(batch))
+    @test length(launches) == 2 && isempty(RegionIR.verify(ir))
+    @test count("npu.launch", sprint(show, MIME"text/plain"(), ir)) == 2
+    # The switch of the scope sets it either way.
+    @test length(Base.ScopedValues.with(() -> planned(batch), IRON.PASS_APART => false)) == 1
+    @test length(Base.ScopedValues.with(() -> planned(soft(2048, 512, 64, Float32)), IRON.PASS_APART => true)) == 2
+    # A stage with a pass apart shares no launch with the stages around it.
+    function layers(M, N)
+        W1, W2, x = host_array(BFloat16, 512, 512), host_array(BFloat16, M, 512), host_array(BFloat16, 512, N)
+        h, p = host_array(BFloat16, 512, N), host_array(Float32, M, N)
+        return () -> @fuse begin
+            h .= BFloat16.(W1 * x)
+            p .= NNlib.softmax(W2 * h; dims = 1)
+        end
+    end
+    @test [l.statements for l in planned(layers(2048, 4096))] == [1:1, 2:1, 2:2]
+    # Columns that the memory of a core has no room for.
+    @test_throws r"does not compute this 5280 x 512 x 64 matrix product .* whole columns of 5280 rows, which a pass over the columns of the product computes in a launch of its own, and a core has room for columns of at most 5264 rows: a core of this tile design needs \d+ bytes of its 65536" planned(
+        soft(5280, 512, 64, Float32)
     )
+    @test length(planned(soft(5264, 512, 64, Float32))) == 2
     # A function of whole columns of more than 128 rows that is stored as `BFloat16`.
     @test kernels(soft(128, 64, 8, BFloat16)) == [IRON.fused_columns!]
     @test_throws "whole columns of 129 rows, more than a tile of the product holds (128), and such a result is stored as `Float32`, not as `BFloat16`: store it into an array of `Float32`" planned(

@@ -509,6 +509,10 @@ One launch of the schedule of a run: the `statements` of the run it computes,
 their `stages` (see [`StageInfo`](@ref)) with arrays and numbers counted among
 those of the launch, which `arrays` and `numbers` of the run those are, and the
 plan, once the launch has run. `tiles` are the stages as calls of tile kernels.
+A stage whose pass over columns is a launch of its own (see `apart_pass`) is two
+of these: that of its product, with the stage and no statement, as the
+statement is not computed when it has run, and that of the pass, with the
+statement and no stage.
 In [`IRON.shared`](@ref), `fallback` says that the kernels of the shared design
 do not compute the stages, and that the launch runs as outside of the scope.
 """
@@ -531,8 +535,8 @@ end
 # The order of the locks, each taken only with those before it held: the lock
 # of the lists of a fused function (`FusedProgram`), the lock of a launch of a
 # list (`EntryLaunch`) or of a plan, `PLANS_LOCK`, the locks of single tables
-# (`TILE_KERNELS_LOCK`, `FUSED_WORLDS_LOCK`, `RECORDED_LOCK`,
-# `STRUCTURED_LOCK`, `EPILOGUES_LOCK`), and then those of the runtime:
+# (`TILE_KERNELS_LOCK`, `PASSES_APART_LOCK`, `FUSED_WORLDS_LOCK`,
+# `RECORDED_LOCK`, `STRUCTURED_LOCK`, `EPILOGUES_LOCK`), and then those of the runtime:
 # `DEVICE_LOCK`, the lock of a work, `STATE_LOCK` (see `stream.jl`).
 const SCHEDULES = Dict{Any, Vector{Launch}}()
 const PLANS = Dict{Any, Any}()
@@ -597,8 +601,10 @@ run_ir(statements::Vector{Statement}) = (run = lowered_run(statements); (run.ir,
 
 # The IR of `run_ir` with, for each of its launches, the stages as the layout
 # of a launch reads them, the arrays and the numbers of the run that are the
-# launch's (see `localize`), what tile kernels run of it (a `TileRun`), and
-# whether it is a launch that the shared design of the scope does not compute.
+# launch's (see `localize`), what tile kernels run of it (a `TileRun`),
+# whether it is a launch that the shared design of the scope does not compute,
+# and how many statements are done when it has run: none after the product of
+# a stage whose pass over columns is the launch after it (see `apart_pass`).
 function lowered_run(statements::Vector{Statement})
     ir, = record_run(statements)
     fuse!(ir)
@@ -622,15 +628,62 @@ function lowered_run(statements::Vector{Statement})
             fallback[i] ? outside(() -> launch_refusal(ir, group, first(parts))) : launch_refusal(ir, group, first(parts)),
         )
     end
+    scoped(f, i) = fallback[i] ? outside(f) : f()
+    # The stages whose pass over columns is a launch after that of the product.
+    passed = [scoped(() -> length(group) == 1 && apart_pass(ir, only(group)), i) for (i, group) in enumerate(members)]
     narrow = narrow_launches(ir, members, map(first, localized), calls)
-    lowered(group, parts, wide, few) =
-        Base.ScopedValues.@with TILE_COLUMNS => (few === nothing ? tile_columns() : NARROW_COLUMNS) lower_launch!(ir, group, something(few, Some(wide)), parts...)
-    tiles = Any[
-        apart ? outside(() -> lowered(group, parts, wide, few)) : lowered(group, parts, wide, few)
-            for (group, parts, wide, few, apart) in zip(members, localized, calls, narrow, fallback)
-    ]
+    lowered(lower, group, parts, wide, few) =
+        Base.ScopedValues.@with TILE_COLUMNS => (few === nothing ? tile_columns() : NARROW_COLUMNS) lower(ir, group, something(few, Some(wide)), parts...)
+    run = (; ir, launches = RegionIR.Op[], localized = empty(localized), tiles = Any[], fallback = Bool[], done = Int[])
+    for (i, (group, parts, wide, few)) in enumerate(zip(members, localized, calls, narrow))
+        if passed[i]
+            # Each of the two on all columns of the array: the estimate of both
+            # in one launch says nothing of them.
+            product, pass = scoped(() -> lowered(lower_apart!, group, parts, wide, nothing), i)
+            first_launch, second_launch = split_launch!(ir, launches[i])
+            stored = parts[2][only(parts[1]).arrays[3]]
+            append!(run.launches, (first_launch, second_launch))
+            append!(run.localized, (parts, (StageInfo[], Int[stored], Int[])))
+            append!(run.tiles, (product, pass))
+            append!(run.fallback, (fallback[i], fallback[i]))
+            append!(run.done, (0, 1))
+        else
+            push!(run.launches, launches[i])
+            push!(run.localized, parts)
+            push!(run.tiles, scoped(() -> lowered(lower_launch!, group, parts, wide, few), i))
+            push!(run.fallback, fallback[i])
+            push!(run.done, length(parts[1]))
+        end
+    end
     RegionIR.verify(ir)
-    return (; ir, launches, localized, tiles, fallback)
+    return run
+end
+
+# Make two launches of the `npu.launch` `launch` of `ir`, whose body is two
+# calls of tile kernels: one of each, in their order.
+function split_launch!(ir::RegionIR.IR, launch::RegionIR.Op)
+    body = RegionIR.region(ir, launch, :body)
+    yield = RegionIR.terminator(ir, body)
+    calls = tile_stages(ir, body)
+    RegionIR.batch!(ir) do
+        for (r, v) in zip(collect(RegionIR.results(ir, launch)), collect(RegionIR.operands(ir, yield)))
+            RegionIR.replace_uses!(ir, r => v)
+        end
+        foreach(op -> RegionIR.move!(ir, op, RegionIR.before(launch)), [op for op in RegionIR.ops(ir, body) if op != yield])
+        RegionIR.erase!(ir, launch)
+    end
+    first_call, second_call = calls
+    return wrap_launch!(ir, RegionIR.Op[first_call]), wrap_launch!(ir, RegionIR.Op[second_call])
+end
+
+# Make the calls `fused` of the one stage `group` of `ir`, a product and the pass
+# over its columns, and return them as two launches: the first with the arrays
+# and numbers of the stage, the second with the array that both store.
+function lower_apart!(ir::RegionIR.IR, group::Vector{RegionIR.Op}, fused, infos::Vector{StageInfo}, arrays::Vector{Int}, numbers::Vector{Int})
+    product, pass = lower_stage!(ir, only(group), only(fused))
+    ins = stand_ins(infos, fused)
+    stored = arrays[only(infos).arrays[3]]
+    return read_launch(ir, RegionIR.Op[product], arrays, numbers, ins), read_launch(ir, RegionIR.Op[pass], Int[stored], Int[], ins)
 end
 
 # The stages `infos` of a launch that tile kernels do not compute, for a message.
@@ -696,8 +749,9 @@ end
 
 # What of the scope the launches of tile kernels depend on besides the shared
 # design: the columns and rows of the array they may take, a form that is set
-# for their products, and whether memory tiles keep what they send again.
-tile_switches() = (TILE_COLUMNS[], TILE_ROWS[], DENSE_FORM[], KEEP_SHARED[])
+# for their products, whether memory tiles keep what they send again, and
+# whether a pass over columns is a launch of its own.
+tile_switches() = (TILE_COLUMNS[], TILE_ROWS[], DENSE_FORM[], KEEP_SHARED[], PASS_APART[])
 
 # The launches of the run of `statements`, kept under `key`.
 function scheduled!(statements::Vector{Statement}, key)
@@ -712,9 +766,9 @@ end
 function launches_of(statements::Vector{Statement})
     run = lowered_run(statements)
     done = 0
-    return map(run.localized, run.tiles, run.fallback) do parts, tiles, fallback
+    return map(run.localized, run.tiles, run.fallback, run.done) do parts, tiles, fallback, more
         first = done + 1
-        done += length(parts[1])
+        done += more
         Launch(first:done, parts..., PlanSlot(), tiles, fallback)
     end
 end
@@ -939,6 +993,7 @@ function empty_plans!()
         # The designs of the plans are released here, each once.
         empty_tile_plans!()
         @lock TILE_KERNELS_LOCK foreach(empty!, (PROGRAM_OVERFLOWS, STACK_SHORTFALLS, KERNELS_FIT, PLANNED_DESIGNS))
+        @lock PASSES_APART_LOCK empty!(PASSES_APART)
         @lock FUSED_WORLDS_LOCK empty!(FUSED_WORLDS)
         @lock RECORDED_LOCK empty!(RECORDED)
         @lock STRUCTURED_LOCK empty!(STRUCTURED)

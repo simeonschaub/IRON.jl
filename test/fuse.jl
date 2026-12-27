@@ -814,8 +814,13 @@ end
     # A softmax of columns that no tile of a product holds is a pass of its own,
     # over rows with any number of columns: the host pads the last ones.
     for N in (1000, 1024)
-        @test last(only(calls(whole_columns(1000, N)))) == (IRON.fused_spread_pass!, (1008, 1), (4, 8))
+        one = Base.ScopedValues.with(() -> calls(whole_columns(1000, N)), IRON.PASS_APART => false)
+        @test last(only(one)) == (IRON.fused_spread_pass!, (1008, 1), (4, 8))
     end
+    # By the rule the pass of this batch is a launch of its own, and so is
+    # its product: after the launch of the first two layers.
+    apart = calls(whole_columns(1000, 1000))
+    @test map(length, apart) == [2, 1, 1] && first(only(last(apart))) === IRON.fused_column_pass!
     # The stages of a launch are over rows or over columns, which can be asked for.
     asked = map((true, false)) do rows
         ir, = IRON.record_run(whole_columns(10, 1024))

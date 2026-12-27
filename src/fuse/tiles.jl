@@ -2149,6 +2149,7 @@ function fused_stages(ir::RegionIR.IR, stage::RegionIR.Op, limit::Int = typemax(
     is_grouped(TA) || check_column_bytes(TA, M, "rows")
     is_grouped(TB) || check_column_bytes(TB, K, "columns of its first factor")
     passes = Any[nothing]
+    apart = apart_pass(ir, stage)
     if column_rows(f) > (is_grouped(TA) ? BAND_ROWS : TALL_ROWS)
         # The columns are too long for a tile of the product: the cores that
         # compute it apply what the function does to single elements, and the
@@ -2164,8 +2165,16 @@ function fused_stages(ir::RegionIR.IR, stage::RegionIR.Op, limit::Int = typemax(
             e isa ErrorException || rethrow()
             return @refused "its function of whole columns of $(column_rows(f)) rows is not one that a pass over the columns computes: $(e.msg)"
         end
-        passes = common !== nothing && last(common) === true ? spread_passes(columns, M, N, limit) : column_passes(columns, M, N, limit)
-        isempty(passes) && return @refused long_columns(M, pass_problem(columns, M))
+        if apart
+            # A launch of its own: the pass with the most columns in a tile that
+            # still has a grid point for every core.
+            passes = column_passes(columns, M, N, typemax(Int))
+            isempty(passes) && return @refused longest_columns(columns, M)
+            passes = Any[passes[something(findfirst(pass -> prod(pass.grid) >= CORE_ROWS * tile_columns(), passes), length(passes))]]
+        else
+            passes = common !== nothing && last(common) === true ? spread_passes(columns, M, N, limit) : column_passes(columns, M, N, limit)
+            isempty(passes) && return @refused long_columns(M, pass_problem(columns, M))
+        end
     end
     # An array is loaded in tiles, and a number is sent as a `Float32` (see `sent_number`).
     tile_type(v) = type(v) <: Arr ? TileArray{array_eltype(type(v)), type(v).parameters[2]} : Float32
@@ -2199,7 +2208,7 @@ function fused_stages(ir::RegionIR.IR, stage::RegionIR.Op, limit::Int = typemax(
     # With a pass, the product and the pass store tiles of `Float32` on one
     # stream, in objects of the larger of the two: the smaller tiles are
     # padded to it, which the stream moves like the tiles.
-    if first(passes) !== nothing
+    if first(passes) !== nothing && !apart
         function padded_time((pass, form))
             stored = form.tm * form.tn * sizeof(Float32)
             passed = prod(only(q for q in pass.kernel.argtypes.parameters if q <: Constant).parameters[2]) * sizeof(Float32)
@@ -2239,7 +2248,7 @@ function fused_stages(ir::RegionIR.IR, stage::RegionIR.Op, limit::Int = typemax(
         types = Any[arrays..., map(_ -> Int, counts)..., tiles, Type{results}, arguments...]
         kernel = fused_kernel(flat_template(dense_template(form, K), types)..., f)
         (kernel !== nothing && launch_takes(kernel)) || continue
-        if pass !== nothing && !launch_takes(kernel, pass.kernel)
+        if pass !== nothing && !apart && !launch_takes(kernel, pass.kernel)
             (REFUSALS[] === nothing || shared_tiles() !== nothing) || push!(problems, something(fit_problem(kernel, pass.kernel), ""))
             continue
         end
@@ -2253,7 +2262,7 @@ function fused_stages(ir::RegionIR.IR, stage::RegionIR.Op, limit::Int = typemax(
         # The first whose rounds take no more transfers than the interface has
         # descriptors for, or else the first.
         both = FusedStage[product, pass]
-        launch_transfers([both]).most <= SHIM_DESCRIPTORS && return both
+        (apart || launch_transfers([both]).most <= SHIM_DESCRIPTORS) && return both
         spare === nothing && (spare = both)
     end
     spare === nothing && @refused(
@@ -2545,6 +2554,26 @@ function column_passes(f::Epilogue, M::Int, N::Int, limit::Int)
     return passes
 end
 
+# Why tile kernels do not compute a product of `M` rows whose function `f` of
+# whole columns takes a pass in a launch of its own: a core has no room for a
+# column, of which it holds two on the stream it loads them from and one on
+# that of the results. With the most rows that it has room for, where the
+# kernel keeps no tile besides: its other bytes are then the same for any rows.
+function longest_columns(f::Epilogue, M::Int)
+    problem = pass_problem(f, M)
+    sizes = problem === nothing ? nothing : match(r"needs (\d+) bytes of its (\d+): .* 0 for the tiles its kernels keep", problem)
+    most = if sizes === nothing
+        ""
+    else
+        needed, memory = parse.(Int, sizes.captures)
+        column = cld(M, NPUTile.TILE_LANES) * NPUTile.TILE_LANES * sizeof(Float32)
+        ", and a core has room for columns of at most $(fld(memory - (needed - 3 * column), 3 * NPUTile.TILE_LANES * sizeof(Float32)) * NPUTile.TILE_LANES) rows"
+    end
+    return "its function is one of whole columns of $M rows, which a pass over the columns of the product computes in a \
+        launch of its own$most$(problem === nothing ? "" : ": $(replace(problem, r"\. Use smaller tiles$" => ""))"). \
+        Compute the product with `@fuse`, and the function of its columns on the host"
+end
+
 # What a core lacks for the pass of `f` over single columns of `M` rows alone.
 function pass_problem(f::Epilogue, M::Int)
     kernel = fused_kernel(fused_column_pass!, Tuple{TileArray{Float32, 2}, typeof(Constant((cld(M, 16) * 16, 1)))}, f)
@@ -2735,6 +2764,9 @@ function fused_launch(ir::RegionIR.IR, members::Vector{RegionIR.Op}, infos::Vect
     # A core that narrows `Int8` rounds all its results as that does.
     allequal(info -> info.producer === :matmul && info.operands[1] === Int8, infos) ||
         return @refused "products of `Int8` share no launch with other stages"
+    apart = any(s -> apart_pass(ir, s), members)
+    (apart && length(members) > 1) &&
+        return @refused "a product with a pass over its columns, which is a launch of its own, shares no launch with other stages"
     # Whether memory tiles keep the weights is up to all stages of a launch (see `launch_kept`), so
     # the estimates of several do not count on it.
     if length(members) > 1 && KEEP_SHARED[] !== false
@@ -2753,7 +2785,8 @@ function fused_launch(ir::RegionIR.IR, members::Vector{RegionIR.Op}, infos::Vect
         index < something(TILE_DRAFT[], 1) && continue
         calls = launch_calls(limit, nothing)
         calls === nothing && return nothing
-        fit = kernels_fit(kernels_of(calls)...)
+        # A pass that is a launch of its own has a design of its own.
+        fit = apart ? all(kernel -> kernels_fit(kernel), kernels_of(calls)) : kernels_fit(kernels_of(calls)...)
         # Whether the design of `calls` is one of those asked for.
         asked(calls) = rows === nothing || over_rows(kernels_of(calls)) == rows
         (fit && length(members) == 1) && return asked(calls) ? calls : nothing
@@ -2842,9 +2875,82 @@ function fused_launch(ir::RegionIR.IR, members::Vector{RegionIR.Op}, infos::Vect
     return @refused "the kernels do not fit the cores of one design, with tiles of $(last(OWN_TILE_LIMITS)) bytes either"
 end
 
+# Whether the function of the stage `info` is one of columns of more rows than a
+# tile of its product holds: a pass over the columns of the product computes it.
+has_pass(info::StageInfo) =
+    info.producer === :matmul && isempty(info.more) && column_rows(info.fused) > (is_grouped(first(info.operands)) ? BAND_ROWS : TALL_ROWS)
+
 # The function that the kernel of the product of the stage `info` applies to whole
 # columns or elements: that of a function of longer columns has none of whole ones.
 product_function(info::StageInfo) = column_rows(info.fused) > (is_grouped(first(info.operands)) ? BAND_ROWS : TALL_ROWS) ? nothing : info.fused
+
+# Whether a pass over the columns of a product is a launch of its own, after
+# that of the product: `false` for one launch of both, `nothing` for the rule
+# (see `apart_pass`).
+const PASS_APART = Base.ScopedValues.ScopedValue{Union{Nothing, Bool}}(nothing)
+
+# What `apart_pass` found for a stage of a kind: its operands, result, sizes and
+# function, with the switches of the scope. `PASSES_APART_LOCK` is a lock of a
+# table (see `PLANS_LOCK`): nothing is computed while it is held.
+const PASSES_APART = Dict{Any, Bool}()
+const PASSES_APART_LOCK = ReentrantLock()
+
+"""
+    apart_pass(ir, stage) -> Bool
+
+Whether the `npu.stage` `stage` of `ir` is two launches: its product, and then
+the pass over the columns of the result (see [`fused_column_pass!`](@ref)), each
+on a design of its own.
+
+The streams of a design carry objects of one size, and its memory tiles deal
+them out over rows or over columns for all its kernels. A product and a pass
+seldom agree on either, and the sequence of their launch then waits for many
+more transfers than those of each alone: for a 2048 x 512 x 4096 product with
+`softmax`, 25640 instead of 236, and the launch took 44.5 ms on NPU2 (Strix)
+where the product takes 3.0 ms and the pass 2.2 ms. Apart, each kernel has the
+cores to itself: the product has the tiles it has without a function of
+columns, and a column may be as long as the pass alone has room for. But the
+NPU loads a design for each, about 2.5 ms (see `load_time`): the same launch
+of 256 columns took 2.4 ms as one and 5.1 ms as two.
+
+So the two are apart where a core has no room for both kernels, and where one
+launch takes longer by the estimate (see `launch_time`, with `PASS_WAITS` of
+its waits) than the two and loading their designs. `PASS_APART` sets it for a
+scope. A shared design has the kernels of all its launches, so there the two
+stay one launch.
+"""
+function apart_pass(ir::RegionIR.IR, stage::RegionIR.Op)
+    info = stage_info(ir, stage)
+    (has_pass(info) && shared_tiles() === nothing && TILE_DRAFT[] === nothing) || return false
+    set = PASS_APART[]
+    set === nothing || return set
+    key = (
+        info.operands, info.out, info.size, info.fused, info.turned,
+        Any[RegionIR.type(ir, v) for v in stage_values(ir, stage).arguments], tile_switches(),
+    )
+    found = @lock PASSES_APART_LOCK get(PASSES_APART, key, nothing)
+    found === nothing || return found
+    infos = first(localize([info]))
+    one = Base.ScopedValues.with(() -> fused_launch(ir, [stage], infos), PASS_APART => false, REFUSALS => nothing)
+    two = Base.ScopedValues.with(() -> fused_launch(ir, [stage], infos), PASS_APART => true, REFUSALS => nothing)
+    # Without one launch of both, the two are apart, or the reason why not is that of the pass alone.
+    apart = if one === nothing || two === nothing
+        one === nothing
+    else
+        transfers = launch_transfers(one)
+        together = launch_time(one, transfers.parts, PASS_WAITS * transfers.waits)
+        together > sum(call -> launch_seconds([FusedStage[call]]), only(two)) + 2 * load_time(tile_columns())
+    end
+    @lock PASSES_APART_LOCK PASSES_APART[key] = apart
+    return apart
+end
+
+# The part of the waits of `launch_transfers` that one launch of a product and
+# its pass took on NPU2 (Strix): 41 ms where the estimate has 160 (2048 x 512 x 4096
+# with `softmax`), 10 for 40 (1024 columns), 4.6 for 20 (512) and 1.8 for 6.4 (16).
+# `ORDERED_TIME` is measured on launches of 16 to 64 such transfers; the sequence
+# itself waits about 1 us for one.
+const PASS_WAITS = 0.26
 
 # The forms that the stage `info` of a launch can have with the tiles `common` of the
 # launch, from its sizes alone; `nothing` for a stage that is not one product.
@@ -2873,6 +2979,8 @@ of fewer cores in less time. `nothing` otherwise.
 """
 function narrow_launch(ir::RegionIR.IR, members::Vector{RegionIR.Op}, infos::Vector{StageInfo}, calls::Vector{Vector{FusedStage}})
     (all(info -> info.producer === :matmul, infos) && shared_tiles() === nothing && TILE_DRAFT[] === nothing) || return nothing
+    # The estimate is of one launch, which a product and a pass apart are not.
+    any(s -> apart_pass(ir, s), members) && return nothing
     most = launch_seconds(calls) + load_time(tile_columns()) - load_time(NARROW_COLUMNS)
     return Base.ScopedValues.@with TILE_COLUMNS => NARROW_COLUMNS begin
         narrow = fused_launch(ir, members, infos)
@@ -3287,6 +3395,8 @@ function columns_plan(run::TileRun, arrays::Vector{NPUArray})
                 push!(e isa ProgramOverflow ? PROGRAM_OVERFLOWS : STACK_SHORTFALLS, sort!(map(kernel_identity, kernels)))
                 empty!(KERNELS_FIT)
             end
+            # What was found with the kernels as they seemed to fit.
+            @lock PASSES_APART_LOCK empty!(PASSES_APART)
             return nothing
         end
         packed = NPUArray[packed_array(p) for p in run.packed]
