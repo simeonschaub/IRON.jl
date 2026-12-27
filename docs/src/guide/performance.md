@@ -40,16 +40,21 @@ IRON.run_counts()   # (runs = 3, switches = 2, designs = 3, seconds = 0.0071, fa
 The first launch of a kind compiles a design, which takes `aiecc` several
 seconds, once for a machine. The first launch of a process also compiles the
 Julia code that plans it. On the 8-core machine these were measured on, with
-Julia 1.13 and NNlib loaded:
+Julia 1.13, NNlib loaded and 2 threads:
 
 | First call of a process | Design in the on-disk cache | Not in the cache |
 |---|---|---|
-| a product of 512 x 512 `BFloat16` matrices | 12.5 s | 15.5 s |
-| the same with a bias and `relu` fused in | 14 s | 18 s |
+| a product of 512 x 512 `BFloat16` matrices | 10.4 s | 14.4 s |
+| the same with a bias and `relu` fused in | 11.8 s | 16.8 s |
 
-Later calls in the process take far less: about 0.4 s for other sizes on a
-design that the process has used, 1 to 4 s for another design from the cache,
-and 2 to 9 s for one that has to be built.
+The last column is a sum: the first call on the NPU with the design in the
+cache, and the time that the build of the design added to the same call in a
+process without the device.
+
+Later calls in the process take far less: about 0.05 s for other sizes on a
+design that the process has used, 1 to 1.5 s for sizes whose kernels the
+process has not used yet, 1.5 to 6.5 s for another design from the cache, and 2
+to 11 s more for one that has to be built.
 
 Most products need no design of their own sizes. A design is compiled for
 the tile kernels of a launch: the fused functions, the element types and the

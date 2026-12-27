@@ -351,19 +351,22 @@ program memory together; making the design is an error if it does not.
 
 ## Measurements
 
-Measured on the NPU of a Ryzen AI 7 PRO 360 with `examples/mlp.jl`: time for
-a call of a network that stores into existing arrays and returns the logits.
-The columns compare one `@fuse` around the network, one `@fuse` statement for
-each layer, `mul!` with the bias, ReLU and conversion on the host, and the
-CPU in `Float32` (8 threads, OpenBLAS):
+Measured on the NPU of a Ryzen AI 7 PRO 360 with the networks of
+`examples/mlp.jl`: time for a call of a network that stores into existing
+arrays and returns the logits, the least of 20 calls. The columns compare one
+`@fuse` around the network, one `@fuse` statement for each layer, `mul!` with
+the bias, ReLU and conversion on the host (2 threads), and the CPU alone in
+`Float32` (OpenBLAS):
 
-| network, batch              | one launch | launch per layer | `mul!` + host | CPU     |
-|-----------------------------|------------|------------------|---------------|---------|
-| 784-512-512-10, 1024        | 2.2 ms     | 6.4 ms           | 6.7 ms        | 4.0 ms  |
-| 784-512-512-10, 4096        | 7.1 ms     | 10.5 ms          | 11.6 ms       | 18 ms   |
-| 784-4096-4096-10, 1024      | 44 ms      | 42 ms            | 43 ms         | 112 ms  |
-| 784-4096-4096-10, 4096      | 170 ms     | 161 ms           | 161 ms        | 441 ms  |
+| network, batch              | one launch | launch per layer | `mul!` + host | CPU, 4 threads |
+|-----------------------------|------------|------------------|---------------|----------------|
+| 784-512-512-10, 1024        | 1.3 ms     | 8.4 ms           | 12 ms         | 5.4 ms         |
+| 784-512-512-10, 4096        | 4.9 ms     | 12 ms            | 21 ms         | 21 ms          |
+| 784-4096-4096-10, 1024      | 36 ms      | 40 ms            | 63 ms         | 151 ms         |
+| 784-4096-4096-10, 4096      | 147 ms     | 144 ms           | 245 ms        | 590 ms         |
 
 The small network is limited by moving its data and by launching at all,
 which is where one launch and `BFloat16` results pay. The wide one is limited
-by the multiplications, and there the routes differ by little.
+by the multiplications: one launch and a launch for each layer differ by
+little there, and the route over the host pays for reading each product and
+storing it again.
