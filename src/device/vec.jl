@@ -209,6 +209,13 @@ take the window.
 # 64 bytes, as one shuffle instruction.
 @intrinsic vzip(a::Vec{N, T}, b::Vec{N, T}, ::Val{Half})::Vec{N, T} where {N, T, Half}
 
+# vinterleave(a, b, Val(half)) -> Vec
+#
+# The lanes of two vectors of 16 lanes of 32 bits in turn, one of `a` and one
+# of `b`: of the 32 lanes that gives, the first 16 (`half = 1`) or the last 16
+# (`half = 2`), as one shuffle instruction.
+@intrinsic vinterleave(a::Vec{16, T}, b::Vec{16, T}, ::Val{Half})::Vec{16, T} where {T, Half}
+
 # vjoined(a, b) -> Vec, vhalf(v, Val(half)) -> Vec
 #
 # The 64 bytes of two vectors of 32 one after the other, and the first

@@ -210,6 +210,7 @@ its arguments as they are.
 | [`nt.rsqrt`](@ref)`.(a)` | `1 / sqrt(x)` of `Float32` elements |
 | `sum(a; dims)`, `maximum`, `minimum` | of each column (`dims = 1`) or each row (`dims = 2`) of a tile of `Float32` or `Int32`; without `dims`, of the whole tile, as a number |
 | `argmin(a; dims)`, `argmax`, `findmin`, `findmax` | where the smallest or largest of each column or each row is, an `Int32` from 1, the first of equal ones; `findmin` and `findmax` give the elements too |
+| `transpose(a)`, `a'`, `permutedims(a, (2, 1))` | the transpose of a matrix: 16 x 16 elements at a time for `Float32` and `Int32` with sizes that are multiples of 16, else an element at a time |
 | [`layernorm`](@ref)`(a)` | of whole columns |
 | [`nt.extract`](@ref)`(a, index, shape)` | the part of `a` of the constant `shape` at `index`, which counts parts of that shape from 1 |
 | [`nt.insert`](@ref)`(a, index, value)` | `a` with that part replaced by `value` |
