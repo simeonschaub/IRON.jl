@@ -319,6 +319,24 @@ function Base.showerror(io::IO, err::ProgramOverflow)
     return nothing
 end
 
+"""
+    StackShortfall <: Exception
+
+A core of a design needs `needed` bytes of stack and has `given`: what
+[`compile`](@ref) throws for such a design. In a design of your own, raise the
+`stack_size` of the [`Worker`](@ref). The stack of a tile kernel is what its tiles
+leave of the memory of a core, so it needs smaller tiles.
+"""
+struct StackShortfall <: Exception
+    needed::Int
+    given::Int
+end
+
+Base.showerror(io::IO, err::StackShortfall) = print(
+    io, "IRON: a core needs $(err.needed) bytes of stack and has $(err.given). In a design of your \
+    own, raise the `stack_size` of its `Worker`, or have its kernel keep fewer vectors at a time.",
+)
+
 # What `aiecc` wrote to `log` about a core whose code is larger than its program
 # memory, the one that is over by the most, or `nothing`. The linker's line with
 # the number of bytes comes before `aiecc`'s that names the core.
@@ -338,8 +356,20 @@ function program_overflow(log::AbstractString)
     return worst
 end
 
-# The on-disk record that a design does not fit its cores: the namespace of the
-# object cache, and the core and the bytes as they are stored.
+# What `aiecc` wrote to `log` about a core whose stack is too small: the
+# `StackShortfall`, or `nothing`.
+function stack_shortfall(log::AbstractString)
+    isfile(log) || return nothing
+    for line in eachline(log)
+        found = match(r"stack_size = (\d+) is insufficient: this core needs (\d+) bytes", line)
+        found === nothing && continue
+        return StackShortfall(parse(Int, found.captures[2]), parse(Int, found.captures[1]))
+    end
+    return nothing
+end
+
+# The on-disk records that a design does not fit its cores: the namespaces of the
+# object cache, and what is stored of the errors.
 const OVERFLOW_NAMESPACE = "IRON/program-overflow"
 pack_overflow(err::ProgramOverflow) =
     Vector{UInt8}(string(err.core, '\0', something(err.bytes, "")))
@@ -347,6 +377,9 @@ function unpack_overflow(bytes::Vector{UInt8})
     core, over = split(String(copy(bytes)), '\0')
     return ProgramOverflow(core, isempty(over) ? nothing : parse(Int, over))
 end
+const STACK_NAMESPACE = "IRON/stack-shortfall"
+pack_shortfall(err::StackShortfall) = Vector{UInt8}(reinterpret(UInt8, Int64[err.needed, err.given]))
+unpack_shortfall(bytes::Vector{UInt8}) = StackShortfall(reinterpret(Int64, bytes)...)
 
 """
     in_workdir(f)
@@ -431,8 +464,9 @@ that every build has (see `checked_compile`). A toolchain that is not a package-
 content hash to key on, so a design compiled with one is never stored.
 
 A design with a core whose code does not fit its program memory throws a
-[`ProgramOverflow`](@ref). That is known only once `aiecc` has compiled and
-linked the cores, which is most of a build, so with `cache = true` it is kept
+[`ProgramOverflow`](@ref), and one with a core that needs more stack than it has
+a [`StackShortfall`](@ref). Both are known only once `aiecc` has compiled
+the cores, which is most of a build, so with `cache = true` the error is kept
 in the object cache as well, under the key of the design: a later `compile` of
 the same design throws without running `aiecc`. So is the [`CloseLocks`](@ref) of a
 design whose lock instructions are too close in both builds that are made of it.
@@ -471,13 +505,15 @@ function compile(
     failure_key = cache ? ObjCache.keyhash(1, key...) : nothing
     known = cache ? ObjCache.get(OVERFLOW_NAMESPACE, failure_key) : nothing
     known === nothing || throw(unpack_overflow(known))
+    short = cache ? ObjCache.get(STACK_NAMESPACE, failure_key) : nothing
+    short === nothing || throw(unpack_shortfall(short))
     close = cache ? ObjCache.get(LOCKS_NAMESPACE, locks_key(key)) : nothing
     close === nothing || throw(CloseLocks(String(copy(close))))
     # What `aiecc` says of this build is read from its log, and thrown outside
     # the `catch`, so that the failed tool is not shown as the cause.
     log = joinpath(workdir, "aiecc.log")
     rm(log; force = true)
-    overflow = nothing
+    unfit = nothing
     packed = try
         if cache
             cached_build(build, checkpoint ? "IRON/checkpointed-design" : "IRON/design", key...; schema = checkpoint ? 2 : 1)
@@ -486,13 +522,14 @@ function compile(
         end
     catch err
         err isa CloseLocks && cache && ObjCache.put!(LOCKS_NAMESPACE, locks_key(key), Vector{UInt8}(err.message))
-        overflow = err isa CloseLocks ? nothing : program_overflow(log)
-        overflow === nothing && rethrow()
+        unfit = err isa CloseLocks ? nothing : something(program_overflow(log), stack_shortfall(log), Some(nothing))
+        unfit === nothing && rethrow()
         UInt8[]
     end
-    if overflow !== nothing
-        cache && ObjCache.put!(OVERFLOW_NAMESPACE, failure_key, pack_overflow(overflow))
-        throw(overflow)
+    if unfit !== nothing
+        cache && unfit isa ProgramOverflow && ObjCache.put!(OVERFLOW_NAMESPACE, failure_key, pack_overflow(unfit))
+        cache && unfit isa StackShortfall && ObjCache.put!(STACK_NAMESPACE, failure_key, pack_shortfall(unfit))
+        throw(unfit)
     end
     if checkpoint
         xclbin, insts, kept... = unpack_parts(packed)

@@ -243,13 +243,6 @@ function unfit_error(kernels::Vector{TileKernel}, e)
     return KernelError("$code needs $(e.needed) bytes of stack, and the tiles of a core leave it $(e.given). Use smaller tiles")
 end
 
-# What a build of a tile design throws whose cores need `needed` bytes of
-# stack and have `given`, which is what their tiles leave of their memory.
-struct StackShortfall <: Exception
-    needed::Int
-    given::Int
-end
-
 # The design of `compiled_tile_design`, with the `ProgramOverflow` or the
 # `StackShortfall` of a build that does not fit a core as it is thrown, over
 # rows if `rows` (see `over_rows`), on `tile_columns()` columns. With `small`, code
@@ -283,18 +276,7 @@ end
 # design of five kernels.
 const SMALL_CODE_FLAGS = ["--Xopt=-force-attribute=minsize", "--Xopt=-force-attribute=optsize"]
 
-# `design` compiled, with the `StackShortfall` of a build that does not fit a core.
-function compiled_design(design::TileDesign; flags = String[])
-    return in_workdir() do workdir
-        try
-            compile(canonical_program(design); workdir, checkpoint = true, flags)
-        catch
-            short = stack_shortfall(joinpath(workdir, "aiecc.log"))
-            short === nothing && rethrow()
-            throw(StackShortfall(short.needed, short.given))
-        end
-    end
-end
+compiled_design(design::TileDesign; flags = String[]) = compile(canonical_program(design); checkpoint = true, flags)
 
 # What a launch is made of that does not change from one run to the next.
 struct TileLaunch
