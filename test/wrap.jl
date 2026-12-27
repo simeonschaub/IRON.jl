@@ -139,6 +139,23 @@ IRON.XRT.wait(::AbortedRun) = IRON.XRT.XRTWrap.ErtCmdState.ABORT
                 add_one!(b, a; sync)
                 @test B == A .+ 1
             end
+            # With `async` the launch returns at once: the host synchronizes,
+            # rewrites the array and launches, again and again.
+            for k in 1:20
+                A .= words(64, 512)
+                add_one!(b, a; async = true)
+                IRON.synchronize()
+                @test B == A .+ 1
+            end
+            # Several launches into the same array before one synchronization.
+            c1 = NPUArray(words(64, 512))
+            for k in 1:5
+                add_one!(b, k == 1 ? a : c1; async = true)
+                add_one!(c1, b; async = true)
+            end
+            IRON.synchronize(b)
+            @test B == A .+ 9
+            IRON.synchronize()
             # A wrapped array and one of a buffer of IRON's in one launch.
             c = NPUArray{Int32}(undef, 64, 512)
             add_one!(c, a)
@@ -234,14 +251,22 @@ IRON.XRT.wait(::AbortedRun) = IRON.XRT.XRTWrap.ErtCmdState.ABORT
                     V .= ints(M)
                     fill!(Y, -1)
                     expected = Float32.(W) * Float32.(X)
+                    # The host synchronizes before it uses the memory, in each
+                    # of the ways there are.
                     mul!(y, w, x)
+                    IRON.synchronize()
                     @test Y == expected
                     fill!(Y, -1)
+                    IRON.@sync @fuse y .= relu.(w * x .+ v)
+                    @test Y == max.(expected .+ Float32.(V), 0)
+                    fill!(Y, -1)
                     @fuse y .= relu.(w * x .+ v)
+                    IRON.synchronize(y)
                     @test Y == max.(expected .+ Float32.(V), 0)
                     # A result that IRON allocates, of wrapped operands.
                     c = @fuse relu.(w * x .+ v)
                     @test !c.shared.wrapped && Array(c) == Y
+                    IRON.synchronize()
                 end
                 # Two statements of one expression: the second loads what the
                 # first stores into a wrapped array.
@@ -254,6 +279,7 @@ IRON.XRT.wait(::AbortedRun) = IRON.XRT.XRTWrap.ErtCmdState.ABORT
                     h .= BFloat16.(relu.(w * x .+ v))
                     z .= s * h
                 end
+                IRON.synchronize()
                 hidden = BFloat16.(max.(Float32.(W) * Float32.(X) .+ Float32.(V), 0))
                 @test H == hidden
                 @test Z == Float32.(S) * Float32.(hidden)
@@ -262,7 +288,7 @@ IRON.XRT.wait(::AbortedRun) = IRON.XRT.XRTWrap.ErtCmdState.ABORT
                 for read in (reshape(reshape(h, M * N), M, N), unsafe_wrap(NPUArray, H))
                     fill!(H, 1)
                     fill!(Z, -1)
-                    @fuse begin
+                    IRON.@sync @fuse begin
                         h .= BFloat16.(relu.(w * x .+ v))
                         z .= s * read
                     end

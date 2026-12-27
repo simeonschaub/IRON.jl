@@ -894,8 +894,9 @@ device before the launch anyway, and, without `async`, read back after it, so
 data written straight into an array's host mapping (`a.data`) is seen by the
 design, and the other way. That is a cache flush per buffer; `sync = false`
 leaves it out. An array made by `unsafe_wrap(NPUArray, A)` is synced to the
-device whatever `sync` is, since the host writes and reads `A` directly, and a
-run that stores into one is waited for, also with `async`, and syncs it back.
+device whatever `sync` is, since the host writes and reads `A` directly, and
+synced back when a run that stored into it is found to have ended: with `async`,
+synchronize before the host uses `A`.
 
 Each array must have the element type and the number of elements of the
 [`Tile`](@ref) type the [`Program`](@ref) gives for its buffer; its shape may

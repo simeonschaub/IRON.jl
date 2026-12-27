@@ -400,6 +400,14 @@ function record_end!(w::Work, wrong, ended::UInt64)
         last = st.writer === w
         last && (st.writer = nothing)
         st.lost |= w.lost && written
+        # The host reads an array of its own memory without telling, so what a run
+        # stored into one is synced here, whichever wait finished the run. Until
+        # then the host keeps the rule not to write the array, so no line of its
+        # caches is dirty.
+        if written && st.wrapped && w.host === nothing && !w.lost
+            _bo_sync_from_device(st.bo)
+            last && st.newer == DEVICE_NEWER && (st.newer = IN_SYNC)
+        end
         (last || st.lost) && w.failure !== nothing && undefine!(st, w.failure, w)
         filter!(r -> r !== w, st.readers)
     end
@@ -539,9 +547,6 @@ function submit_run!(prepare, start, context, arrays, writes, reads; reason::Abs
     arguments = Any[a === nothing ? nothing : buffer(a) for a in arrays]
     # The arrays of the host's own memory, which it writes and reads without telling.
     wrapped = Any[a for a in arrays if a !== nothing && is_wrapped(a)]
-    # Those of them that the run stores into: it is waited for, since the host
-    # would read what was there before without an error.
-    stored = Any[a for (a, w) in zip(arrays, writes) if a !== nothing && w && is_wrapped(a)]
     others() = filter!(d -> d.context !== context, dependencies(buffers, written))
     function check_uses()
         check_context(context)
@@ -561,6 +566,10 @@ function submit_run!(prepare, start, context, arrays, writes, reads; reason::Abs
             (st.newer == HOST_NEWER || flush_all) && _bo_sync_to_device(st.bo)
             st.newer == HOST_NEWER && (st.newer = IN_SYNC)
         end
+        # An earlier run on this context may still store into one of them. The
+        # sync writes back the lines of the caches that the host has written
+        # and drops the others, and the host writes none before it has
+        # synchronized, so nothing that such a run stored is overwritten.
         flush_all || foreach(a -> _bo_sync_to_device(a.shared.bo), wrapped)
         run, keep = start(prepared, arguments)
         count_run!(context)
@@ -585,26 +594,12 @@ function submit_run!(prepare, start, context, arrays, writes, reads; reason::Abs
             # Ctrl-C is held off: a run that is started is registered.
             disable_sigint(() -> @lock STATE_LOCK start_now(prepared))
         end
-        work === nothing && continue
-        isempty(stored) || finish_wrapped!(work, stored)
-        return work
+        work === nothing || return work
     end
     return
 end
 
 is_wrapped(a) = shared_buffer(a).wrapped
-
-# Wait for `work`, which stores into the arrays `wrapped` of the host's own memory
-# (see `unsafe_wrap`), and give the host what it stored into them: the host reads
-# such an array without telling. An error of the work is thrown here.
-function finish_wrapped!(work::Work, wrapped)
-    finish!(work; throw = true)
-    foreach(wrapped) do a
-        st = shared_buffer(a)
-        wait_host!(() -> (_bo_sync_from_device(a.shared.bo); st.newer == DEVICE_NEWER && (st.newer = IN_SYNC)), st, false)
-    end
-    return work
-end
 
 """
     defer_host!(f, from, to; reason) -> Work
@@ -629,8 +624,6 @@ function defer_host!(f, from, to; reason::AbstractString)
         st.undefined === nothing || ((work.cause, work.root) = (st.undefined, st.failed === nothing ? nothing : st.failed.root))
         register!(work)
     end
-    # The host reads an array of its own memory without telling.
-    is_wrapped(to) && finish!(work; throw = true)
     return work
 end
 

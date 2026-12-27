@@ -81,9 +81,9 @@ other tasks, including tasks it has spawned.
 `y`, of any task. `IRON.run!` waits for its run unless it is called with
 `async = true`.
 
-One kind of launch does wait: one that stores into an array of the host's own
-memory, since the host reads that without telling (see
-[Arrays of the host's memory](@ref)).
+The memory of an `Array` that an `NPUArray` was made of without a copy is the
+exception: the host reads and writes it without telling, so it synchronizes
+first (see [Arrays of the host's memory](@ref)).
 
 ## Parts of an array on the host
 
@@ -118,16 +118,18 @@ x, y = unsafe_wrap(NPUArray, X), unsafe_wrap(NPUArray, Y)
 
 X .= BFloat16.(randn(Float32, 784, 1024))    # the host writes X
 mul!(y, A, x)                                # the NPU loads from X and stores into Y
+IRON.synchronize()                           # wait for it
 sum(Y)                                       # the host reads Y
 ```
 
-The host and the NPU take turns. What the host writes into the `Array` is what
-the next launch loads, and after a launch the `Array` holds what the launch
-stored: a launch that stores into a wrapped array is waited for, unlike other
-launches, and every launch syncs the wrapped arrays it is given, which costs
-about 0.01 ms per megabyte each way. A launch that only loads from wrapped
-arrays is not waited for, so the `Array` is not to be written again before
-`IRON.synchronize()`. Under `@fuse` the launches run when the expression is done,
+The host and the NPU take turns, as with CUDA.jl: no launch waits because of
+a wrapped array, so synchronize before the host reads or writes the `Array`,
+with `IRON.synchronize()`, `IRON.synchronize(y)` or `IRON.@sync`. After that
+the `Array` holds what the launches stored, and what the host then writes
+into it is what the next launch loads. `Array(y)`, `copyto!` and
+`IRON.on_host(f, y)` wait for what they need, like for any `NPUArray`. Every
+launch syncs the wrapped arrays it is given, which costs about 0.01 ms per
+megabyte each way. Under `@fuse` the launches run when the expression is done,
 so the `Array` is read and written outside the expression. Reading or writing
 it from another task while a launch runs on it is undefined.
 

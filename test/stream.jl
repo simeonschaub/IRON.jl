@@ -167,13 +167,43 @@ end
     end
 
     @testset "arrays of the host's own memory" begin
-        # A run that stores into one is waited for, and the host has what it
-        # stored: it reads such an array without telling.
+        # A run that stores into one is not waited for. Each way to synchronize
+        # gives the host what it stored: the host reads such an array without
+        # telling.
         wrapped() = (data = zeros(Int32, 16); NPUArray{Int32, 1}(IRON.SharedBuffer(FakeBuffer(fill(typemin(Int32), 16), data, 0, 0); wrapped = true), data, data))
         a, y = fake_array(x0), wrapped()
-        w = fake_run!(add_one, one, y, a; slow = true)
-        @test IRON.isdone(w) && y.data == x0 .+ 1 && syncs(y) == (1, 1)
-        @test_throws failed fake_run!(add_one, one, y, a; fail = true)
+        ways = (
+            () -> IRON.synchronize(), () -> IRON.synchronize(y), () -> IRON.synchronize(reshape(y, 4, 4)),
+            () -> IRON.@sync(nothing), () -> Array(y), () -> IRON.on_host(sum, y),
+        )
+        for (i, synchronize) in enumerate(ways)
+            fill!(y.data, 0)
+            w = fake_run!(add_one, one, y, a; slow = true)
+            @test !IRON.isdone(w) && all(iszero, y.data) && syncs(y) == (i, i - 1)
+            synchronize()
+            @test IRON.isdone(w) && y.data == x0 .+ 1 && syncs(y) == (i, i)
+        end
+        # Two runs into the same array, and a third that loads what they stored.
+        n, z = syncs(y)[2], fake_array()
+        fake_run!(add_one, one, y, a; slow = true)
+        fake_run!(add_one, one, z, y; slow = true)
+        w = fake_run!(add_one, one, y, z; slow = true)
+        @test !IRON.isdone(w) && y.data == x0 .+ 1
+        IRON.synchronize()
+        @test y.data == x0 .+ 3 && syncs(y)[2] == n + 2 && Array(z) == x0 .+ 2
+        # A run that fails throws at the synchronization, and the array has no
+        # defined contents.
+        w = fake_run!(add_one, one, y, a; slow = true, fail = true)
+        @test !IRON.isdone(w)
+        @test_throws failed IRON.synchronize()
+        @test_throws "no defined contents" Array(y)
+        # Host work that stores into one is not waited for either.
+        y2 = wrapped()
+        w = fake_run!(add_one, one, z, a; slow = true)
+        h = IRON.defer_host!(() -> (y2.data .= z.data .+ 1), z, y2; reason = "test")
+        @test !IRON.isdone(h) && all(iszero, y2.data)
+        IRON.synchronize()
+        @test IRON.isdone(h) && y2.data == x0 .+ 2
         # One that only loads from it is not, and the device is given what the
         # host wrote before every run.
         x, b = wrapped(), fake_array()

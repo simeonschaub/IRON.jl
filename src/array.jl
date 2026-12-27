@@ -222,19 +222,20 @@ it hides what the NPU stores there. So they take turns, under these rules:
     (products, `@fuse`, `@npu` and [`run!`](@ref), with `sync = false` too) syncs
     the wrapped arrays it is given to the device before it starts, those it only
     stores into as well.
-  - After a launch, `A` holds what the launch stored: a launch that stores into
-    a wrapped array is waited for, with `async = true` too, unlike other
-    launches (see [`IRON.synchronize`](@ref)), and syncs the array from the
-    device when it is done. Its error is thrown there.
-  - A launch that only loads from wrapped arrays is not waited for. `A` is not
-    to be written until it has ended: after `IRON.synchronize()`, or when an
-    array that it stores into has been read.
+  - No launch waits because of a wrapped array, as in CUDA.jl: synchronize
+    before the host reads or writes `A`, with [`IRON.synchronize`](@ref)`()`,
+    `IRON.synchronize(a)` or [`IRON.@sync`](@ref). After that `A` holds what
+    the launches stored, and may be written again. An error of a launch is
+    thrown there. [`run!`](@ref) without `async = true` waits itself.
+  - Before that, `A` holds either what was there or what was stored, and what
+    the host writes into it may overwrite what a launch stores.
   - The stages of a function under [`@fuse`](@ref) run when it returns, not
     where a statement is written, so `A` is read and written outside of it.
   - Reading or writing `A` while a launch runs on it, from another task, is
     undefined.
   - The other methods (`Array(a)`, `copyto!`, `fill!`, `on_host`) work as for any
-    `NPUArray`.
+    `NPUArray`: they wait for what they need, and no synchronization is needed
+    for them.
 
 A sync of a wrapped array costs what it does for any buffer, about 0.01 ms per
 megabyte each way, at every launch that is given the array.
@@ -245,6 +246,7 @@ Y = IRON.aligned_array(Float32, 512, 1024)
 x, y = unsafe_wrap(NPUArray, X), unsafe_wrap(NPUArray, Y)
 X .= 1                       # the host writes
 mul!(y, w, x)                # the NPU loads from X and stores into Y
+IRON.synchronize()           # wait for it
 sum(Y)                       # the host reads
 ```
 """
