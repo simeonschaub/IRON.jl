@@ -294,8 +294,8 @@ julia> first(IRON.run_ir(statements))
 IR ^1(%1::Nothing, %2::Arr{BFloat16, 2}, %3::Arr{BFloat16, 2}, %4::Arr{BFloat16, 1}, %5::Arr{BFloat16, 2}, %6::Arr{BFloat16, 2}, %7::Arr{BFloat16, 1}, %8::Arr{Float32, 2}) {
   #33: npu.launch {
     ^9:
-      %50 = nputile.stage %5, %2, %3, 13, 8, %4, 4, 8 {kernel = 0x0000000000000068, template = nothing, arguments = 6, axes = 2, stores = (1,)} :: Arr{BFloat16, 2}
-      %51 = nputile.stage %8, %6, %50, 8, %7, 32 {kernel = 0x0000000000000069, template = nothing, arguments = 5, axes = 1, stores = (1,)} :: Arr{Float32, 2}
+      %50 = nputile.stage %5, %2, %3, 13, 8, %4, 4, 8 {kernel = 0x0000000000000068, arguments = 6, axes = 2, stores = (1,)} :: Arr{BFloat16, 2}
+      %51 = nputile.stage %8, %6, %50, 8, %7, 32 {kernel = 0x0000000000000069, arguments = 5, axes = 1, stores = (1,)} :: Arr{Float32, 2}
       core.yield
   }
   core.return nothing

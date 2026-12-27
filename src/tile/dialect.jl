@@ -48,7 +48,7 @@ is a call of a tile kernel.
 
 | Kind | Operands | Attributes | Result |
 |---|---|---|---|
-| `nputile.stage` | `operands...` | `kernel`, `template`, `arguments`, `axes`, `stores` | the arrays it stores |
+| `nputile.stage` | `operands...` | `kernel`, `arguments`, `axes`, `stores` | the arrays it stores |
 
 Its operands are the `arguments` arguments of the kernel that are arrays or
 numbers of the launch, in the kernel's order, and then the extents of the grid,
@@ -57,11 +57,6 @@ see `kernel_of`), which is interned: two stages run the same code if and only
 if they have the same one.
 `stores` are the positions among the operands of the arrays that the kernel
 stores, and the results are those arrays afterwards.
-
-A stage may be unresolved: `kernel` is `nothing`, `template` is the function
-the kernel is made from, and after the grid come the tile sizes as operands, to
-be resolved when the sizes of the arrays are known. Nothing produces or
-resolves that form yet; the verifier accepts it.
 """
 function register_nputile_dialect!()
     pure = (; removable = true, speculatable = true, repeatable = true, memory = :none)
@@ -121,7 +116,7 @@ function register_nputile_dialect!()
     )
     RegionIR.register_kind!(
         :nputile, :stage; operands = [Symbol("operands...")], results = -1,
-        attributes = [:kernel => Any, :template => Any, :arguments => Int, :axes => Int, :stores => Tuple],
+        attributes = [:kernel => UInt, :arguments => Int, :axes => Int, :stores => Tuple],
         check = check_tile_stage,
     )
     return nothing
@@ -131,11 +126,7 @@ function check_tile_stage(ir::RegionIR.IR, op::RegionIR.Op)
     attributes = RegionIR.attributes(ir, op)
     given = length(RegionIR.operands(ir, op))
     problems = String[]
-    resolved = attributes.kernel !== nothing
-    (resolved ? attributes.kernel isa UInt : attributes.template !== nothing) ||
-        push!(problems, "a stage has an analyzed kernel, or the function to make one from")
-    wanted = attributes.arguments + attributes.axes
-    (resolved ? given == wanted : given >= wanted) || push!(
+    given == attributes.arguments + attributes.axes || push!(
         problems, "a stage of $(attributes.arguments) arguments on a grid of $(attributes.axes) axes has $given operands",
     )
     all(i -> i isa Int && 1 <= i <= attributes.arguments, attributes.stores) ||

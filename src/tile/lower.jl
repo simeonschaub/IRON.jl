@@ -1151,7 +1151,7 @@ header_objects(::Type{T}, X::Int, words::Int, held::Int = 1) where {T} = cld(cld
 end
 
 # Over rows, read the rounds of the column from the next object of `shared`
-# into `words` (see `COLUMN_WORDS`), and give the objects of the stream of the
+# into `words` (see `column_part`), and give the objects of the stream of the
 # row that the core takes after its rounds.
 @inline function read_rounds!(words::Tile{Int32}, shared::FifoHandle)
     h = acquire!(shared)

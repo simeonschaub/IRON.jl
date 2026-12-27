@@ -155,7 +155,7 @@ include("tile/NPUTile.jl")
 using .NPUTile: nt
 # What the compiler of tile kernels reads and emits of the language.
 using .NPUTile: TileArray, QuantizedTileArray, QuantizedTile, Constant, block_id, block_count, array_size, tile_overlap, load_tile, store_tile, new_tile, filled_tile, tile_copy, tile_moved, tile_view, tile_mac, tile_extract, tile_insert, constant_shift
-using .NPUTile: decoded, mac_decoded!, mac_code!, mac_work, layout_work, in_blocks!, in_columns!, mac_strips!, strip_load, strip_store!, strip_word, column_word, clear_rows!, round_elements!, round_lanes!, round_strips!, clear_column_rows!, clear_strip_rows!, copy_elements!, copy_part!, contiguous, default_tiles, default_grid, preferred_kernel, candidate_tiles
+using .NPUTile: decoded, mac_decoded!, mac_code!, mac_work, layout_work, in_blocks!, in_columns!, mac_strips!, strip_load, strip_store!, strip_word, column_word, clear_rows!, round_elements!, round_lanes!, round_strips!, clear_column_rows!, clear_strip_rows!, copy_elements!, copy_part!, contiguous, default_tiles, default_grid, candidate_tiles
 include("tile/dialect.jl")
 include("tile/analysis.jl")
 include("tile/arguments.jl")
@@ -173,7 +173,7 @@ include("fuse/products.jl")
 include("fuse/transform.jl")
 include("fuse/program.jl")
 include("fuse/folds.jl")
-# The library kernels are part of `NPUTile`, and use what the files above define.
+# The convolution kernel is part of `NPUTile`, and uses what the files above define.
 Base.include(NPUTile, joinpath(@__DIR__, "tile", "library.jl"))
 
 function __init__()

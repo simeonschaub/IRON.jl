@@ -149,6 +149,13 @@ result is then that memory (see `core_plan`).
 """
 @intrinsic tile_copy(tile::R)::R where {R <: Tile}
 
+# copy(tile) -> Tile
+#
+# A tile with the elements of `tile`, in a kernel: what a function without `!`
+# starts from when it calls one that changes its argument. A core copies
+# nothing where `tile` is not used afterwards (see `tile_copy`).
+@inline Base.copy(tile::Tile) = tile_copy(tile)
+
 """
     tile_moved(tile, operands...) -> Tile
 

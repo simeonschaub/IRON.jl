@@ -394,7 +394,8 @@ most of them no toolchain.
 | `test/conv.jl` | convolutions: `conv` and `maxpool`, recording, weights, their launches on tile kernels |
 | `test/shapes.jl` | runtime sequences on another program's design, checkpoints, the distance of lock instructions |
 | `test/examples.jl` | the examples that have a mode without an NPU, run in that mode |
-| `test/tile.jl` | tile kernels: what the analysis derives and rejects, the code of a core, the transfers of a launch; on an NPU, the library kernels against the host |
+| `test/tile.jl` | tile kernels: what the analysis derives and rejects, the code of a core, the transfers of a launch; on an NPU, kernels against the host |
+| `test/tile_examples.jl` | the tile kernels of `examples/tile_dense.jl` and `examples/tile_attention.jl`: what they pack and plan; on an NPU, their results against the host |
 | `test/npu.jl` | results on an NPU against the host; its tests run only if the machine has an NPU |
 
 After a change to recording or to the IR, look at `test/fuse.jl` and the
