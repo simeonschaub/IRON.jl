@@ -220,7 +220,7 @@ end
 
 # --- reading a list back -------------------------------------------------------------------
 
-mutable struct Cursor
+mutable struct ListReader
     const r::Recorder
     int::Int
     array::Int
@@ -228,29 +228,29 @@ mutable struct Cursor
     # The expressions of whole arrays of the stage that is being read.
     const shared::Vector{Any}
 end
-next_int!(c::Cursor) = c.r.ints[c.int += 1]
-next_float!(c::Cursor) = c.r.floats[c.float += 1]
-function next_array!(c::Cursor, ::Type{A}) where {A <: NPUArray}
+next_int!(c::ListReader) = c.r.ints[c.int += 1]
+next_float!(c::ListReader) = c.r.floats[c.float += 1]
+function next_array!(c::ListReader, ::Type{A}) where {A <: NPUArray}
     a = c.r.arrays[c.array += 1]::A
     c.int += ndims(a)
     return a
 end
 
 # The object of type `T` that `record_tree!` wrote the leaves of.
-rebuilt(::Type{A}, c::Cursor, compiled::Bool, @nospecialize(R)) where {A <: NPUArray} = next_array!(c, A)
-rebuilt(::Type{Vector{A}}, c::Cursor, compiled::Bool, @nospecialize(R)) where {A <: NPUArray} = A[next_array!(c, A) for _ in 1:next_int!(c)]
-rebuilt(::Type{Type{T}}, c::Cursor, compiled::Bool, @nospecialize(R)) where {T} = T
-rebuilt(::Type{Base.RefValue{T}}, c::Cursor, compiled::Bool, @nospecialize(R)) where {T} = Ref{T}(rebuilt(T, c, compiled, R))
-rebuilt(::Type{T}, c::Cursor, compiled::Bool, @nospecialize(R)) where {T <: Tuple} =
+rebuilt(::Type{A}, c::ListReader, compiled::Bool, @nospecialize(R)) where {A <: NPUArray} = next_array!(c, A)
+rebuilt(::Type{Vector{A}}, c::ListReader, compiled::Bool, @nospecialize(R)) where {A <: NPUArray} = A[next_array!(c, A) for _ in 1:next_int!(c)]
+rebuilt(::Type{Type{T}}, c::ListReader, compiled::Bool, @nospecialize(R)) where {T} = T
+rebuilt(::Type{Base.RefValue{T}}, c::ListReader, compiled::Bool, @nospecialize(R)) where {T} = Ref{T}(rebuilt(T, c, compiled, R))
+rebuilt(::Type{T}, c::ListReader, compiled::Bool, @nospecialize(R)) where {T <: Tuple} =
     Tuple(Any[rebuilt(P, c, true, R) for P in T.parameters])::T
-function rebuilt(::Type{T}, c::Cursor, compiled::Bool, @nospecialize(R)) where {T <: Number}
+function rebuilt(::Type{T}, c::ListReader, compiled::Bool, @nospecialize(R)) where {T <: Number}
     (!compiled && T <: R) || return number_from(T, next_int!(c))
     return received_number(T, next_float!(c))
 end
 # The number of type `T` that a launch passes as `x` (see `sent_number`).
 received_number(::Type{Int32}, x::Float32) = reinterpret(Int32, x)
 received_number(::Type{T}, x::Float32) where {T <: Number} = T <: Integer ? unsafe_trunc(T, x) : T(x)
-function rebuilt(::Type{Broadcast.Broadcasted{Style, Axes, F, Args}}, c::Cursor, compiled::Bool, @nospecialize(R)) where {Style, Axes, F, Args}
+function rebuilt(::Type{Broadcast.Broadcasted{Style, Axes, F, Args}}, c::ListReader, compiled::Bool, @nospecialize(R)) where {Style, Axes, F, Args}
     f = rebuilt(F, c, true, R)
     args = Tuple(Any[rebuilt(A, c, is_compiled(f, i), R) for (i, A) in enumerate(Args.parameters)])
     bc = Broadcast.Broadcasted{Style}(f, args)
@@ -258,14 +258,14 @@ function rebuilt(::Type{Broadcast.Broadcasted{Style, Axes, F, Args}}, c::Cursor,
 end
 # The same object where the expression occurred again: the planner of products
 # knows an expression that it has seen by the object.
-function rebuilt(::Type{U}, c::Cursor, compiled::Bool, @nospecialize(R)) where {B, U <: Unevaluated{<:Any, <:Any, B}}
+function rebuilt(::Type{U}, c::ListReader, compiled::Bool, @nospecialize(R)) where {B, U <: Unevaluated{<:Any, <:Any, B}}
     k = next_int!(c)
     k == 0 || return c.shared[k]::U
     # Numbered as they were written: before what they are made of.
     i = length(push!(c.shared, nothing))
     return c.shared[i] = U(rebuilt(B, c, true, R))
 end
-function rebuilt(::Type{T}, c::Cursor, compiled::Bool, @nospecialize(R)) where {T}
+function rebuilt(::Type{T}, c::ListReader, compiled::Bool, @nospecialize(R)) where {T}
     Base.issingletontype(T) && return T.instance
     (isconcretetype(T) && isstructtype(T) && !ismutabletype(T)) || error("IRON: a $T cannot be part of the expression of a stage")
     fields = Any[rebuilt(fieldtype(T, i), c, true, R) for i in 1:fieldcount(T)]
@@ -490,7 +490,7 @@ end
 
 # The stages of `r` as their objects: `(dest, expression)` each.
 function recorded_stages(r::Recorder)
-    c = Cursor(r, 0, 0, 0, Any[])
+    c = ListReader(r, 0, 0, 0, Any[])
     return map(r.kinds) do kind
         D, X, R = kind.parameters
         empty!(c.shared)
