@@ -2624,7 +2624,7 @@ function lower_stage!(ir::RegionIR.IR, stage::RegionIR.Op, calls::Vector{FusedSt
             RegionIR.Builder(ir, RegionIR.before(stage)), k"nputile.stage", operands..., map(RegionIR.Literal, call.grid)...;
             types = (RegionIR.type(ir, stored),),
             attributes = (;
-                kernel = call.kernel.id, template = nothing, arguments = length(operands), axes = length(call.grid),
+                kernel = call.kernel.id, arguments = length(operands), axes = length(call.grid),
                 stores = (findfirst(==(:dest), call.roles),),
             ),
         )

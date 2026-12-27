@@ -53,7 +53,7 @@ A launch of `@fuse` has one more, for a stage that a tile kernel runs (see
 
 | kind | operands | attributes | result |
 |:--|:--|:--|:--|
-| `nputile.stage` | the arguments of the kernel that a launch gives it, then the extents of the grid | `kernel`, `template`, `arguments`, `axes`, `stores` | the arrays it stores, as they are after it |
+| `nputile.stage` | the arguments of the kernel that a launch gives it, then the extents of the grid | `kernel`, `arguments`, `axes`, `stores` | the arrays it stores, as they are after it |
 
 `kernel` is the `id` of an analyzed kernel (`kernel_of`).
 

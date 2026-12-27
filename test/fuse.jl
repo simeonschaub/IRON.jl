@@ -295,9 +295,8 @@ end
     ]
 
     # The rules of `nputile.stage`: a call of an analyzed kernel has its
-    # arguments and the extents of its grid, and one whose kernel is yet to be
-    # made from a template may have tile sizes after them.
-    function stage_problems(; kernel, template = nothing, arguments = 2, axes = 1, stores = (1,), operands = 3, results = 1)
+    # arguments and the extents of its grid.
+    function stage_problems(; kernel, arguments = 2, axes = 1, stores = (1,), operands = 3, results = 1)
         ir = RegionIR.IR(Any[Nothing, Arr{BFloat16, 2}, Arr{BFloat16, 2}])
         RegionIR.setlayer!(ir, NPUTypes())
         b = RegionIR.Builder(ir)
@@ -305,15 +304,13 @@ end
         given = Any[y, x, map(RegionIR.Literal, fill(4, operands - 2))...]
         RegionIR.add!(
             b, k"nputile.stage", given...; types = ntuple(Returns(Arr{BFloat16, 2}), results),
-            attributes = (; kernel, template, arguments, axes, stores),
+            attributes = (; kernel, arguments, axes, stores),
         )
         RegionIR.return!(b, RegionIR.Literal(nothing))
         return [issue.message for issue in RegionIR.verify(ir; throw = false)]
     end
     @test isempty(stage_problems(; kernel = UInt(1)))
     @test occursin("has 4 operands", only(stage_problems(; kernel = UInt(1), operands = 4)))
-    @test isempty(stage_problems(; kernel = nothing, template = IRON.fused_columns!, operands = 5))
-    @test occursin("an analyzed kernel, or the function", only(stage_problems(; kernel = nothing)))
     @test occursin("among its arguments", only(stage_problems(; kernel = UInt(1), stores = (3,))))
     @test occursin("a result for every array", only(stage_problems(; kernel = UInt(1), results = 2)))
 
