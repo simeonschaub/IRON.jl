@@ -433,8 +433,27 @@ Base.Experimental.@overlay IRONMethodTable @inline Base.fill(x, dims::NTuple{N, 
 @inline function Base.copyto!(dest::Tile{T}, src::Tile{T}) where {T}
     n = length(dest)
     length(src) == n || throw(KernelError("`copyto!` of a tile of $(length(src)) elements to one of $n"))
-    copy_elements!(tile_view(Tile{T, Tuple{n}}, dest, 0), 0, tile_view(Tile{T, Tuple{n}}, src, 0), 0, n)
+    copy_whole!(tile_view(Tile{T, Tuple{n}}, dest, 0), tile_view(Tile{T, Tuple{n}}, src, 0))
     return dest
+end
+# Four vectors in each iteration where the elements are a multiple of that: a
+# core starts the next load while one is on its way, and a loop of one vector
+# an iteration waits for each (11 cycles a vector, measured, against 3).
+@inline function copy_whole!(dest::Tile{T, Tuple{n}}, src::Tile{T, Tuple{n}}) where {T, n}
+    L = copy_lanes(T)
+    if n % 4L == 0
+        for i in 1:4L:n
+            a, b = vload(Vec{L, T}, src, i), vload(Vec{L, T}, src, i + L)
+            c, d = vload(Vec{L, T}, src, i + 2L), vload(Vec{L, T}, src, i + 3L)
+            vstore!(a, dest, i)
+            vstore!(b, dest, i + L)
+            vstore!(c, dest, i + 2L)
+            vstore!(d, dest, i + 3L)
+        end
+    else
+        copy_elements!(dest, 0, src, 0, n)
+    end
+    return nothing
 end
 
 # Copy the matrix `value` into the part of `dest` that starts at element
