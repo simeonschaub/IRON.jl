@@ -949,7 +949,7 @@ end
 # The run keeps `kept` alive.
 function launch_instructions!(prepare, c::CompiledProgram, insts, kept::Vector{Any}, arrays, writes, reads; sync::Bool, async::Bool, reason)
     check_buffers(arrays)
-    flush!()
+    check_host_access()
     start((kernel, instr), bos) = (start_run(kernel, instr, length(insts), bos), Any[kernel, instr, kept...])
     work = submit_run!(prepare, start, c, arrays, writes, reads; reason, flush_all = sync)
     async && return nothing

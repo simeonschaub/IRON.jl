@@ -123,7 +123,7 @@ Recorder() = Recorder(0, false, Any[], Symbol[], Vector{Int}(undef, 256), 0, NPU
 
 const RECORDER_KEY = :IRON_fuse_recorder
 # The number of tasks that run a function on this path. While it is 0, the
-# hooks in the stores and in `flush!` cost one load.
+# hooks in the stores and in `check_host_access` cost one load.
 const RECORDING = Threads.Atomic{Int}(0)
 
 @inline function recorder()
@@ -679,7 +679,7 @@ function abandon_recorded!(r::Recorder)
     return nothing
 end
 
-# The hook in `flush!`: the host is about to read or write an array. While a
+# The hook in `check_host_access`: the host is about to read or write an array. While a
 # fused function runs, its stages have not run, and those after this point
 # are not known: code that the pass did not see reads an array, as a function
 # does that is called on the way to an error.

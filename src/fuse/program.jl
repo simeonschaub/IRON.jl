@@ -107,7 +107,7 @@ Base.Experimental.@overlay FusedMethodTable @inline Base.collect(a::NPUArray{T, 
 # host does first. Without these, inference would go on into the code that
 # plans and builds launches.
 @noinline program_runs() = PROGRAM_RESULT[]
-Base.Experimental.@overlay FusedMethodTable @inline flush!() = (program_runs(); nothing)
+Base.Experimental.@overlay FusedMethodTable @inline check_host_access() = (program_runs(); nothing)
 Base.Experimental.@overlay FusedMethodTable @inline synchronize() = (program_runs(); nothing)
 Base.Experimental.@overlay FusedMethodTable @inline synchronize(a) = (program_runs(); a)
 Base.Experimental.@overlay FusedMethodTable @inline host_sync!(a; write::Bool = false) = (program_runs(); nothing)

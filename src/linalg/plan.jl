@@ -206,7 +206,7 @@ end
 # first launch needs it; a function is called in place of the build.
 function SharedDesign(f, base::Union{Nothing, SharedDesign} = nothing; compiling = missing)
     DRY_RUN[] === nothing || error("IRON: a dry run for an `IRON.SharedDesign` is in another's")
-    flush!()
+    check_host_access()
     dry = DryRun()
     try
         Base.ScopedValues.with(f, DRY_RUN => dry, SHARED => nothing)

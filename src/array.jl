@@ -372,7 +372,7 @@ Base.IndexStyle(::Type{<:NPUArray}) = IndexLinear()
 function Base.getindex(a::NPUArray, i::Int)
     @boundscheck checkbounds(a, i)
     GPUArraysCore.assertscalar("getindex")
-    flush!()
+    check_host_access()
     host_read!(a)
     return GC.@preserve a @inbounds a.data[i]
 end
@@ -380,7 +380,7 @@ end
 function Base.setindex!(a::NPUArray{T}, v, i::Int) where {T}
     @boundscheck checkbounds(a, i)
     GPUArraysCore.assertscalar("setindex!")
-    flush!()
+    check_host_access()
     host_write!(a)
     check_defined(a)
     @inbounds a.data[i] = convert(T, v)
@@ -415,7 +415,7 @@ end
 Copy an NPU-resident buffer back to a host `Array`.
 """
 function Base.Array(a::NPUArray)
-    flush!()
+    check_host_access()
     host_read!(a)
     return GC.@preserve a copy(a.data)
 end
@@ -424,7 +424,7 @@ Base.collect(a::NPUArray) = Array(a)
 # Whole-buffer copies between a host array and an NPU one, with the sync each
 # direction needs and no intermediate array.
 function Base.copyto!(dst::Array, src::NPUArray)
-    flush!()
+    check_host_access()
     host_read!(src)
     GC.@preserve src copyto!(dst, src.data)
     return dst
@@ -432,7 +432,7 @@ end
 Base.copyto!(dst::AbstractArray, src::NPUArray) = copyto!(dst, Array(src))
 
 function Base.copyto!(dst::NPUArray, src::Array)
-    flush!()
+    check_host_access()
     host_write!(dst)
     length(src) == length(dst) || check_defined(dst)
     copyto!(dst.data, src)
@@ -459,7 +459,7 @@ without defined contents, which it has after `f` with `write`.
 the array itself, so that code written for either runs on both.
 """
 function on_host(f, a::NPUArray; read::Bool = true, write::Bool = true)
-    flush!()
+    check_host_access()
     if read
         host_sync!(a; write)
         check_defined(a)
@@ -483,7 +483,7 @@ end
 on_host(f, a::Array; read::Bool = true, write::Bool = true) = f(a)
 
 function Base.fill!(a::NPUArray{T}, v) where {T}
-    flush!()
+    check_host_access()
     host_write!(a)
     fill!(a.data, convert(T, v))
     undefine!(a, nothing)

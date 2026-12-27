@@ -24,6 +24,16 @@
 # still be under way is `LOST`: it counts as failed, and what it uses is kept and
 # not used again.
 
+"""
+    check_host_access()
+
+What everything that reads or writes an [`NPUArray`](@ref) on the host calls
+first. Its method is `@fuse`'s: in a fused function that is running, a use of
+an array by the host is an error (see `host_access`), as the stages of the
+function run when it returns.
+"""
+function check_host_access end
+
 # Which side has written the buffer since the caches of the host were last synced
 # with the device.
 const IN_SYNC = 0x00
@@ -669,7 +679,7 @@ run was to store into have no defined contents (see [`NPUArray`](@ref)).
 See also [`IRON.@sync`](@ref).
 """
 function synchronize()
-    flush!()
+    check_host_access()
     s = stream()
     while true
         w = @lock STATE_LOCK isempty(s.pending) ? nothing : first(s.pending)
@@ -691,7 +701,7 @@ end
 Wait for the unfinished work, of any task, that reads or writes the buffer of `a`.
 """
 function synchronize(a)
-    flush!()
+    check_host_access()
     wait_host!(shared_buffer(a), true)
     return nothing
 end

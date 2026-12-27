@@ -897,14 +897,8 @@ const PENDING_KEY = :IRON_pending_products
 
 pending() = get(task_local_storage(), PENDING_KEY, nothing)::Union{Nothing, Vector{Statement}}
 
-"""
-    flush!()
-
-What everything that reads or writes an [`NPUArray`](@ref) on the host calls
-first. In a fused function that is running, a use of an array by the host is
-an error (see `host_access`): the stages of the function run when it returns.
-"""
-flush!() = (RECORDING[] == 0 || host_access(); nothing)
+# The method of the function that `src/stream.jl` declares.
+check_host_access() = (RECORDING[] == 0 || host_access(); nothing)
 
 # Run `statement`, or collect it where the task collects statements.
 function enqueue!(statement::Statement)
