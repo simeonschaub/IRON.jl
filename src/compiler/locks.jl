@@ -222,6 +222,11 @@ function checked_compile(mlir_file; workdir, peano, flags, kwargs...)
     end
 end
 
+# The number of the checks that `checked_compile` makes of the assembly of every design,
+# counted up when one is added or finds more. It is in the key of every design (see
+# `design_key`), so that designs built before are built, and checked, once more.
+const ASSEMBLY_CHECKS = 1
+
 """
     CloseLocks <: Exception
 
