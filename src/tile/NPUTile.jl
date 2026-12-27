@@ -34,6 +34,13 @@ include("quantized.jl")
 include("integers.jl")
 include("strips.jl")
 
+# The transpose of a tile of `Int8` is not computed where it is the first factor of a product
+# (see `TransposedTile`). Anywhere else it is the tile that `permutedims` makes.
+@inline Base.permutedims(t::TransposedTile) = t.tile
+@inline Base.Broadcast.broadcastable(t::TransposedTile) = transposed_tile(t.tile)
+@inline store(a::TileArray, index, t::TransposedTile; options...) = store(a, index, transposed_tile(t.tile); options...)
+@inline store(v::TiledView, index, t::TransposedTile; options...) = store(v, index, transposed_tile(t.tile); options...)
+
 # --- what a launch asks of a kernel, and what it shows ------------------------------------
 #
 # The functions here have their methods where the compiler is (`launch.jl`,
