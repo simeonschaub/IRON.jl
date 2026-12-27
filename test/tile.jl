@@ -1451,6 +1451,47 @@ end
         @test !any(values(plan.inserted)) && length(plan.tiles) == 1
     end
 
+    @testset "several vectors in an iteration of a broadcast" begin
+        # How often the body of the loop of the broadcast of `f` over tiles of
+        # `shape` is in an iteration of a core's code, for each loop of the
+        # kernel: the one over the columns, and the one over the vectors of a
+        # column in it where a column is more than one.
+        function copies(f, shape; T = Float32)
+            A = nt.TileArray{T, 2}
+            kernel = IRON.tile_kernel(TileKernels.broadcast_of!, Tuple{A, A, A, typeof(nt.Constant(f)), typeof(nt.Constant(shape))})
+            loops = IRON.RegionIR.Op[]
+            IRON.RegionIR.walk(op -> string(IRON.RegionIR.kind(kernel.ir, op)) == "scf.for" && push!(loops, op), kernel.ir)
+            return map(op -> IRON.unrolled_copies(kernel.ir, IRON.lane_loop(kernel.ir, op)), loops)
+        end
+        relu = TileKernels.relu_sum
+        # Four columns, or four vectors of a column where the columns are no multiple.
+        @test copies(relu, (16, 32)) == [4]
+        @test copies(relu, (64, 8)) == [4, 4]
+        @test copies(relu, (64, 1)) == [4]
+        @test copies(relu, (64, 16); T = Int8) == [4]
+        # Columns that do not fill the last iteration are in a loop of their own, if there are enough.
+        @test copies(relu, (16, 9)) == [4]
+        @test copies(relu, (16, 6)) == [2]
+        @test copies(relu, (16, 7)) == [1]
+        # A body with a product of `Float32` is long, and stays as it is.
+        @test copies(TileKernels.scaled_sum, (16, 32)) == [1]
+        IRON.UNROLL_BROADCASTS[] = false
+        try
+            @test copies(relu, (16, 32)) == [1]
+        finally
+            IRON.UNROLL_BROADCASTS[] = true
+        end
+        # The code of a core has the vectors of four columns in an iteration, and that of the ninth after the loop.
+        function sums(shape)
+            A = nt.TileArray{Float32, 2}
+            kernel = IRON.tile_kernel(TileKernels.broadcast_of!, Tuple{A, A, A, typeof(nt.Constant(relu)), typeof(nt.Constant(shape))})
+            mlir = generate_mlir(IRON.canonical_program(IRON.TileDesign([IRON.core_plan(kernel, IRON.design_streams([kernel]))])))
+            core = first(split(mlir, "aie.end"))
+            return count("arith.addf", core)
+        end
+        @test sums((16, 8)) == 4 && sums((16, 9)) == 5
+    end
+
     @testset "lanes of a broadcast" begin
         # The lanes of the vectors of the broadcast of `f` over tiles of `T`.
         function lanes(f, T, shape; O = T)
@@ -2171,6 +2212,23 @@ if npu_present()
             both = NPUArray{Float32}(undef, 64, 64)
             quiet(() -> @npu grid = (4,) TileKernels.inserted_between!(both, a, b, nt.Constant((32, 16))))
             @test Array(both) == vcat(A .+ B, A .- B)
+        end
+
+        @testset "several vectors in an iteration of a broadcast" begin
+            # The same bits as the loop of one vector an iteration, for every way the vectors divide.
+            for (T, shape) in ((Float32, (16, 32)), (Float32, (64, 8)), (Float32, (64, 1)), (Float32, (16, 9)), (Float32, (16, 6)), (Float32, (16, 7)), (Int8, (64, 16)))
+                A, B = T.(rand(rng, -9:9, shape[1], 4 * shape[2])), T.(rand(rng, -9:9, shape[1], 4 * shape[2]))
+                y, a, b = NPUArray{T}(undef, size(A)...), NPUArray(A), NPUArray(B)
+                run() = (quiet(() -> @npu grid = (4,) TileKernels.broadcast_of!(y, a, b, nt.Constant(TileKernels.relu_sum), nt.Constant(shape))); Array(y))
+                several = run()
+                IRON.UNROLL_BROADCASTS[] = false
+                plain = try
+                    run()
+                finally
+                    IRON.UNROLL_BROADCASTS[] = true
+                end
+                @test several == max.(A .+ B, zero(T)) && reinterpret(UInt8, several) == reinterpret(UInt8, plain)
+            end
         end
 
         @testset "lanes of a broadcast" begin
