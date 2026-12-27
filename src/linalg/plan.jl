@@ -185,7 +185,7 @@ function record_dry!(dry::DryRun, statements::Vector{Statement}, others::Vector{
         if @atomic dry.closed
             # Nobody may look at the error of such a task: what it was to
             # store is not left to be read as if it had.
-            foreach(dest -> dest.undefined = DRY_RUN_LATE, dests)
+            foreach(dest -> undefine!(dest, DRY_RUN_LATE), dests)
             error(
                 "IRON: a task started in the dry run for an `IRON.SharedDesign` reached a \
                 matrix product or convolution after the dry run had ended, so it is not \
@@ -194,9 +194,9 @@ function record_dry!(dry::DryRun, statements::Vector{Statement}, others::Vector{
         end
         isempty(statements) || push!(dry.runs, copy(statements))
         for dest in dests
-            dest.undefined === DRY_RUN_MARK && continue
-            push!(dry.marked, (dest, dest.undefined))
-            dest.undefined = DRY_RUN_MARK
+            dest.shared.undefined === DRY_RUN_MARK && continue
+            push!(dry.marked, (dest, dest.shared.undefined))
+            undefine!(dest, DRY_RUN_MARK)
         end
     end
     return nothing
@@ -215,7 +215,7 @@ function SharedDesign(f, base::Union{Nothing, SharedDesign} = nothing; compiling
             @atomic dry.closed = true
             # The arrays are what they were, but for those the host has stored into.
             for (array, before) in Iterators.reverse(dry.marked)
-                array.undefined === DRY_RUN_MARK && (array.undefined = before)
+                array.shared.undefined === DRY_RUN_MARK && undefine!(array, before)
             end
         end
     end

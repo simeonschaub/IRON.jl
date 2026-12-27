@@ -2597,7 +2597,7 @@ if npu_present()
             # failed launch was to store into.
             W, y = NPUArray(W0), NPUArray(x0)
             never = NPUArray(x0)
-            never.undefined = IRON.LAUNCH_FAILED
+            IRON.undefine!(never, IRON.LAUNCH_FAILED)
             @test_throws "no defined contents" quiet(() -> dense!(y, W, never))
             @test_throws "did not complete" Array(y)
             quiet(() -> dense!(y, W, NPUArray(x0)))

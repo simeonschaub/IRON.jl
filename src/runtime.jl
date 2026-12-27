@@ -925,7 +925,7 @@ end
 # `_npu_empty`): the run would be started without it.
 function check_buffers(arrays)
     for a in arrays
-        (a === nothing || a.bo !== nothing) && continue
+        (a === nothing || a.shared.bo !== nothing) && continue
         error(
             "IRON: a launch was given an array of size $(join(size(a), " x ")), which has no buffer on the device, \
             as an array without elements has none; it was not run"

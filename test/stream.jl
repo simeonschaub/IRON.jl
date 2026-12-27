@@ -116,7 +116,7 @@ function fake_array(x::Vector{Int32})
     return a
 end
 fake_array() = fake_array(zeros(Int32, 16))
-syncs(a) = (a.bo.to_device, a.bo.from_device)
+syncs(a) = (a.shared.bo.to_device, a.shared.bo.from_device)
 
 # Submit a run on `context` that computes `f.(from)` into `to`.
 function fake_run!(f, context, to, from; slow = false, fail = false, on_wait = Returns(nothing), prepare = Returns(nothing))
@@ -346,7 +346,7 @@ end
         @test_throws "the copy did not complete, as a launch" Array(c)
         @test !called[]
         # The next launch of a plan writes its buffers again.
-        @test IRON.rotate!(b).undefined === nothing
+        @test IRON.rotate!(b).shared.undefined === nothing
         # A copy that throws fails like a run.
         IRON.defer_host!(() -> error("no copy"), a, c; reason = "the copy did not complete")
         @test_throws "the copy did not complete: no copy" Array(c)
@@ -360,7 +360,7 @@ end
         armed = Ref(true)
         w = fake_run!(add_one, one, b, a; slow = true, on_wait = () -> armed[] && (armed[] = false; throw(InterruptException())))
         @test_throws InterruptException fill!(a, 0)
-        @test !IRON.isdone(w) && w in IRON.UNFINISHED && !w.run.released && b.undefined === nothing
+        @test !IRON.isdone(w) && w in IRON.UNFINISHED && !w.run.released && b.shared.undefined === nothing
         @test Array(b) == x0 .+ 1
         # So does a copy that is interrupted.
         armed = Ref(true)
@@ -465,7 +465,7 @@ end
         # On the host only, as the spare is a buffer of the same kind.
         a, b = IRON.NPUArray{Int32, 1}(nothing, copy(x0)), fake_array()
         first_data = a.data
-        start(_, _) = (fake_start(one, () -> (b.bo.memory .= first_data .+ 1); slow = true, fail = false, on_wait = Returns(nothing)), Any[])
+        start(_, _) = (fake_start(one, () -> (b.shared.bo.memory .= first_data .+ 1); slow = true, fail = false, on_wait = Returns(nothing)), Any[])
         w = IRON.submit_run!(Returns(nothing), start, one, Any[a, b], [false, true], [true, false]; reason = "it failed")
         IRON.rotate!(a)
         # The host writes the spare while the run reads the first.
@@ -634,7 +634,7 @@ if npu_present()
             # Something else may be at its address after that, so `ended` tells.
             function drop!()
                 local big, ended = NPUArray(repeat(x0, rows ÷ length(x0))), Ref(false)
-                finalizer(_ -> (ended[] = true), big.bo)
+                finalizer(_ -> (ended[] = true), big.shared.bo)
                 foreach(_ -> IRON.run!(long, a, b; async = true), 1:8)
                 IRON.run!(long, part(big), c; async = true)
                 return ended, last(IRON.stream().pending)
@@ -660,7 +660,7 @@ if npu_present()
             # The memory goes with the buffer object, which is ended once.
             big = NPUArray(zeros(Int32, rows))
             p = UInt(pointer(big.data))
-            finalize(big.bo)
+            finalize(big.shared.bo)
             @test !is_mapped(p) skip = !large_pages_given()
         end
 

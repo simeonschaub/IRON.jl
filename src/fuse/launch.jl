@@ -789,7 +789,7 @@ function define_results!(stages::Vector{StageInfo}, arrays::Vector{Any})
         check_defined(arrays[s.arrays[2]])
         foreach(q -> check_defined(arrays[q]), s.more)
         foreach(q -> q > 0 && check_defined(arrays[q]), s.arguments)
-        arrays[s.arrays[3]].undefined = nothing
+        undefine!(arrays[s.arrays[3]], nothing)
     end
     return nothing
 end
@@ -856,7 +856,7 @@ function run_statements!(statements::Vector{Statement})
     # Statements that compute nothing are no launch, also not one that a dry
     # run records or that `@device_code_npu` prints.
     if computes_nothing(NPUArray[s.dest for s in statements], Iterators.flatten(statement_arrays(s) for s in statements))
-        foreach(s -> s.dest.undefined = nothing, statements)
+        foreach(s -> undefine!(s.dest, nothing), statements)
         collected === nothing || @lock DEVICE_CODE_LOCK push!(collected, nothing_stored(length(statements)))
         return nothing
     end
@@ -880,8 +880,10 @@ function run_statements!(statements::Vector{Statement})
     catch err
         why = Base.first(split(sprint(showerror, err), '\n'))
         for s in statements[(done + 1):end]
-            s.dest.undefined = "the $(producer_name(s.producer)) that was to store into it \
-                did not complete, as the run of statements it is in failed with: $why"
+            undefine!(
+                s.dest, "the $(producer_name(s.producer)) that was to store into it \
+                    did not complete, as the run of statements it is in failed with: $why"
+            )
         end
         rethrow()
     end
@@ -944,8 +946,10 @@ const DEVICE_CODE_LOCK = ReentrantLock()
 # Keep the run `statements` for `@device_code_npu` in place of running it.
 function collect_run!(collected::Vector{Any}, statements::Vector{Statement})
     for s in statements
-        dry_run() || (s.dest.undefined = "the $(producer_name(s.producer)) that was to store into it was not run: \
-            `@device_code_npu` printed it instead")
+        dry_run() || undefine!(
+            s.dest, "the $(producer_name(s.producer)) that was to store into it was not run: \
+                `@device_code_npu` printed it instead"
+        )
     end
     @lock DEVICE_CODE_LOCK push!(collected, copy(statements))
     return nothing

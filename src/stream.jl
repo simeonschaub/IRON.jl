@@ -547,7 +547,7 @@ function submit_run!(prepare, start, context, arrays, writes, reads; reason::Abs
             (st.newer == HOST_NEWER || flush_all) && _bo_sync_to_device(st.bo)
             st.newer == HOST_NEWER && (st.newer = IN_SYNC)
         end
-        flush_all || foreach(a -> _bo_sync_to_device(a.bo), wrapped)
+        flush_all || foreach(a -> _bo_sync_to_device(a.shared.bo), wrapped)
         run, keep = start(prepared, arguments)
         count_run!(context)
         for (st, w) in zip(buffers, written)
@@ -587,7 +587,7 @@ function finish_wrapped!(work::Work, wrapped)
     finish!(work; throw = true)
     foreach(wrapped) do a
         st = shared_buffer(a)
-        wait_host!(() -> (_bo_sync_from_device(a.bo); st.newer == DEVICE_NEWER && (st.newer = IN_SYNC)), st, false)
+        wait_host!(() -> (_bo_sync_from_device(a.shared.bo); st.newer == DEVICE_NEWER && (st.newer = IN_SYNC)), st, false)
     end
     return work
 end
@@ -622,7 +622,7 @@ end
 
 # --- the host's side --------------------------------------------------------------
 
-shared_buffer(a) = getfield(a, :shared)
+shared_buffer(a) = a.shared
 
 # Wait until the host may read `a`, or with `write`, write it, and make its host
 # mapping hold what the device stored last: also before a write, so that what the

@@ -427,7 +427,7 @@ function flush_recorded!(r::Recorder)
             stages = recorded_stages(r)
             # Stages that compute nothing are no launch there either.
             if stores_nothing(stages, r.arrays)
-                foreach(((dest, _),) -> dest.undefined = nothing, stages)
+                foreach(((dest, _),) -> undefine!(dest, nothing), stages)
                 collected === nothing || @lock DEVICE_CODE_LOCK push!(collected, nothing_stored(length(stages)))
                 return nothing
             end
@@ -465,8 +465,8 @@ function flush_recorded!(r::Recorder)
             ()
         end
         for (dest, _) in failed
-            dest.undefined === nothing && (
-                dest.undefined = "the stage that was to store into it did not complete, as the run of stages it is in \
+            dest.shared.undefined === nothing && undefine!(
+                dest, "the stage that was to store into it did not complete, as the run of stages it is in \
                     failed with: " * sprint(showerror, err)
             )
         end
@@ -484,7 +484,7 @@ function run_entry!(entry::Entry, r::Recorder)
     # launches either (see `computes_nothing`).
     if only !== nothing || isempty(entry.launches::Vector{EntryLaunch})
         stages = recorded_stages(r)
-        foreach(((dest, _),) -> dest.undefined = nothing, stages)
+        foreach(((dest, _),) -> undefine!(dest, nothing), stages)
         only === nothing || @lock LISTS_LOCK push!(only, stages)
         return nothing
     end
@@ -503,7 +503,7 @@ function run_entry!(entry::Entry, r::Recorder)
                 for q in reads
                     check_defined(given[q])
                 end
-                given[dest].undefined = nothing
+                undefine!(given[dest], nothing)
             end
             run_launch(l.launch, given, floats; whole_stores = true)
         finally
@@ -603,7 +603,7 @@ function collect_list!(collected::Vector{Any}, stages)
             collect_run!(collected, queued_statements(stages[range]))
         else
             for (dest, _) in stages[range]
-                dest.undefined = "the stage that was to store into it was not run: `@device_code_npu` was asked for it instead"
+                undefine!(dest, "the stage that was to store into it was not run: `@device_code_npu` was asked for it instead")
             end
             @lock DEVICE_CODE_LOCK push!(collected, "`@device_code_npu`: $(length(range)) $(length(range) == 1 ? "stage" : "stages") of `$(typeof(p))` are not shown")
         end
@@ -671,8 +671,10 @@ function abandon_recorded!(r::Recorder)
         return nothing
     end
     for (dest, _) in stages
-        dest.undefined = "the stage that was to store into it was not run, as the `@fuse` \
-            function it is in threw an error first"
+        undefine!(
+            dest, "the stage that was to store into it was not run, as the `@fuse` \
+                function it is in threw an error first"
+        )
     end
     return nothing
 end

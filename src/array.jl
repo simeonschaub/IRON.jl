@@ -67,25 +67,16 @@ mutable struct NPUArray{T, N} <: AbstractGPUArray{T, N}
 end
 NPUArray{T, N}(bo, data::Array{T, N}) where {T, N} = NPUArray{T, N}(SharedBuffer(bo), data)
 
-# The buffer object of `a`, and why its contents are not defined, as properties:
-# `undefined` is read and set through what the arrays of the buffer share.
-Base.propertynames(::NPUArray) = (:bo, :data, :undefined)
-function Base.getproperty(a::NPUArray, name::Symbol)
-    name === :bo && return getfield(a, :shared).bo
-    name === :undefined && return getfield(a, :shared).undefined
-    return getfield(a, name)
-end
-function Base.setproperty!(a::NPUArray, name::Symbol, value)
-    name === :undefined && return (undefine!(getfield(a, :shared), value); value)
-    return setfield!(a, name, convert(fieldtype(typeof(a), name), value))
-end
+# Say why the contents of `a` and of every other array of its buffer are not
+# defined, or with `nothing`, that they are.
+undefine!(a::NPUArray, why) = undefine!(a.shared, why)
 
 # Whether `a` and `b` are arrays of one buffer: one is a `reshape` of the other, both
 # are of a third, or both are of memory that `unsafe_wrap` was given twice.
 same_buffer(a::NPUArray, b::NPUArray) = a.shared === b.shared
 
 # A number that tells the buffer of `x` from every other.
-buffer_key(x::NPUArray) = objectid(getfield(x, :shared))
+buffer_key(x::NPUArray) = objectid(x.shared)
 
 """
     same_place(x, y)
@@ -121,18 +112,18 @@ function check_memory(a::NPUArray)
     report_failed!(a)
     return error(
         "IRON: this $(Base.invokelatest(summary, a)::String) cannot be used again, as the NPU may still write its memory: \
-        $(a.undefined). Allocate a new array in its place"
+        $(a.shared.undefined). Allocate a new array in its place"
     )
 end
 
 # Fail if `a` has no defined contents (see `NPUArray`). If that is as a launch
 # failed, this is where its error is thrown.
 function check_defined(a::NPUArray)
-    a.undefined === nothing && return nothing
+    a.shared.undefined === nothing && return nothing
     check_memory(a)
     report_failed!(a)
     return error(
-        "IRON: this $(Base.invokelatest(summary, a)::String) has no defined contents: $(a.undefined). Store into \
+        "IRON: this $(Base.invokelatest(summary, a)::String) has no defined contents: $(a.shared.undefined). Store into \
         all of it (`fill!`, `copyto!` from an `Array`, or as the destination of a \
         matrix product) to use it again"
     )
@@ -362,7 +353,7 @@ function buffer(a::NPUArray)
         and the NPU has the memory it had before. Allocate an array of the new size with \
         `IRON.aligned_array` and wrap that"
     )
-    return a.bo
+    return a.shared.bo
 end
 
 # --- AbstractArray interface -------------------------------------------------
@@ -441,7 +432,7 @@ function Base.copyto!(dst::NPUArray, src::Array)
     host_write!(dst)
     length(src) == length(dst) || check_defined(dst)
     copyto!(dst.data, src)
-    dst.undefined = nothing
+    undefine!(dst, nothing)
     host_wrote!(dst)
     return dst
 end
@@ -480,7 +471,7 @@ function on_host(f, a::NPUArray; read::Bool = true, write::Bool = true)
             write && host_wrote!(a)
         end
         # What `f` wrote without reading is all of the array, as for `fill!`.
-        write && !read && (a.undefined = nothing)
+        write && !read && undefine!(a, nothing)
         result
     end
 end
@@ -491,7 +482,7 @@ function Base.fill!(a::NPUArray{T}, v) where {T}
     flush!()
     host_write!(a)
     fill!(a.data, convert(T, v))
-    a.undefined = nothing
+    undefine!(a, nothing)
     host_wrote!(a)
     return a
 end
@@ -554,9 +545,9 @@ function rotate!(a::NPUArray{T, N}) where {T, N}
         undefine!(st, nothing)
         return a
     end
-    spare = getfield(a, :spare)
+    spare = a.spare
     if spare === nothing || shared_buffer(spare).lost
-        spare = a.bo === nothing ? NPUArray{T, N}(nothing, similar(a.data)) : _npu_empty(T, size(a.data))
+        spare = a.shared.bo === nothing ? NPUArray{T, N}(nothing, similar(a.data)) : _npu_empty(T, size(a.data))
         host_sync!(a)
         copyto!(spare.data, a.data)
         host_wrote!(spare)
@@ -566,6 +557,6 @@ function rotate!(a::NPUArray{T, N}) where {T, N}
     a.shared, spare.shared = spare.shared, a.shared
     a.data, spare.data = spare.data, a.data
     a.spare = spare
-    a.undefined = nothing
+    undefine!(a, nothing)
     return a
 end
