@@ -126,7 +126,6 @@ function _npu_empty(::Type{T}, dims::Dims{N}) where {T, N}
     dev = _device!()
     bo = _bo_alloc(dev, prod(dims) * sizeof(T), 0, false)
     data = unsafe_wrap(Array, Ptr{T}(_bo_map(bo)), dims; own = false)
-    mapped!(bo, data)
     return NPUArray{T, N}(bo, data)
 end
 

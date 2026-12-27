@@ -76,6 +76,18 @@ IRON.XRT.wait(::AbortedRun) = IRON.XRT.XRTWrap.ErtCmdState.ABORT
     # Without a device: the buffer is `nothing`.
     wrap(A) = NPUArray{Int32, 1}(IRON.SharedBuffer(nothing; wrapped = true), reshape(A, size(A)), A)
 
+    @testset "arrays with memory in common" begin
+        A = IRON.aligned_array(Int32, 2048)
+        part(first, n) = unsafe_wrap(Array, pointer(A, first), n; own = false)
+        GC.@preserve A begin
+            a = wrap(A)
+            @test IRON.same_buffer(a, a) && IRON.same_buffer(a, reshape(a, 2, :)) && IRON.same_buffer(a, wrap(A))
+            @test IRON.same_buffer(a, wrap(part(1025, 1024))) && IRON.same_buffer(wrap(part(1025, 1024)), a)
+            @test !IRON.same_buffer(wrap(part(1, 1024)), wrap(part(1025, 1024)))
+            @test !IRON.same_buffer(a, wrap(IRON.aligned_array(Int32, 2048)))
+        end
+    end
+
     @testset "a launch that is not known to have ended" begin
         # The NPU may still use the memory of a wrapped array, so it is kept.
         @noinline function launch(wait)
@@ -136,19 +148,13 @@ IRON.XRT.wait(::AbortedRun) = IRON.XRT.XRTWrap.ErtCmdState.ABORT
             a, b = unsafe_wrap(NPUArray, A), unsafe_wrap(NPUArray, B)
             @test a isa NPUArray{Int32, 2} && size(a) == (64, 512) && a.shared.wrapped
             @test pointer(a.data) == pointer(A) && unsafe_wrap(Array, a) == A
-            # Wrapped again, the memory is an array of the same buffer, as a
-            # `reshape` is; another part of it, or the same bytes as another type,
-            # would be a second buffer.
-            again = unsafe_wrap(NPUArray{Int32}, A)
-            @test pointer(again.data) == pointer(A) && IRON.same_buffer(again, a)
+            # The memory wrapped again, also as another type, is known to be the same.
+            again, words_as_floats = unsafe_wrap(NPUArray{Int32}, A), GC.@preserve A unsafe_wrap(NPUArray, unsafe_wrap(Array, Ptr{Float32}(pointer(A)), size(A); own = false))
+            @test IRON.same_buffer(again, a) && IRON.same_buffer(words_as_floats, a) && !IRON.same_buffer(again, b)
             @test pointer(unsafe_wrap(NPUArray{Int32, 2}, A).data) == pointer(A)
-            GC.@preserve A begin
-                @test_throws "overlaps the memory" unsafe_wrap(NPUArray, unsafe_wrap(Array, pointer(A), 1024; own = false))
-                @test_throws "overlaps the memory" unsafe_wrap(NPUArray, unsafe_wrap(Array, Ptr{Float32}(pointer(A)), size(A); own = false))
-            end
-            # So would the memory of a buffer that IRON allocated.
-            h = NPUArray{Int32}(undef, 64, 512)
-            @test_throws "that IRON allocated" unsafe_wrap(NPUArray, unsafe_wrap(Array, h))
+            add_one!(b, again)
+            @test B == A .+ 1
+            fill!(B, 0)
             add_one!(b, a)
             @test B == A .+ 1
             @test Array(b) == B

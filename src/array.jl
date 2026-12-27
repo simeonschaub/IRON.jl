@@ -10,8 +10,7 @@
 # handle to it, its column-major storage mapped straight into host memory so the
 # contents can be synced each way.
 
-# What the arrays of one buffer share: an `NPUArray`, its `reshape`s, and the arrays
-# that `unsafe_wrap` gives of the same memory.
+# What the arrays of one buffer share: an `NPUArray` and its `reshape`s.
 mutable struct SharedBuffer
     const bo::Union{XRT.XRTWrap.BO, Nothing}  # XRT buffer object (freed with this by the GC)
     # Whether the buffer is of the memory of an `Array` of the user's (see
@@ -73,9 +72,12 @@ mutable struct NPUArray{T, N} <: AbstractGPUArray{T, N}
 end
 NPUArray{T, N}(bo, data::Array{T, N}) where {T, N} = NPUArray{T, N}(SharedBuffer(bo), data)
 
-# Whether `a` and `b` are arrays of one buffer: one is a `reshape` of the other, both
-# are of a third, or both are of memory that `unsafe_wrap` was given twice.
-same_buffer(a::NPUArray, b::NPUArray) = a.shared === b.shared
+# Whether `a` and `b` have memory in common: one is a `reshape` of the other, both
+# are of a third, or `unsafe_wrap` was given the same memory for both.
+function same_buffer(a::NPUArray, b::NPUArray)
+    first_a, first_b = UInt(pointer(a.data)), UInt(pointer(b.data))
+    return a.shared === b.shared || (first_a < first_b + sizeof(b.data) && first_b < first_a + sizeof(a.data))
+end
 
 # Fail if `a` has no defined contents (see `NPUArray`).
 function check_defined(a::NPUArray)
@@ -166,11 +168,12 @@ The `NPUArray` holds on to `A`, so the memory is not freed while the
 of `A` that Julia does not own (an `Array` that was itself made by
 `unsafe_wrap` with `own = false`) has to outlive the `NPUArray`. `A` is not to be
 resized: the `NPUArray` keeps the memory and the size that `A` had, and using it is
-an error then. The memory of an `NPUArray` that exists, wrapped again as an
-array of the same element type and size, gives an array of its buffer, as a
-`reshape` does; memory that overlaps it otherwise is an `ArgumentError`, and so
-is memory of an `NPUArray` that IRON allocated, which `unsafe_wrap(Array, a)`
-gives: that `NPUArray` itself is the one to use.
+an error then.
+
+Wrap memory once, and use `reshape` for other shapes: a second `NPUArray` of the
+same memory does not know if a launch that was to store into the first one
+failed. Memory of an `NPUArray` that IRON allocated is not to be wrapped: use
+that `NPUArray`.
 
 The host and the NPU see the same memory, but not each other's writes until a
 sync: what the host has written and not synced is not what the NPU loads, and
@@ -225,63 +228,8 @@ function Base.unsafe_wrap(::Type{NPUArray}, A::Array{T, N}) where {T, N}
             of its last cache line, where another write could undo what the NPU stores. $hint"
         )
     )
-    return @lock WRAPPED_LOCK begin
-        filter!(w -> w.shared.value !== nothing, WRAPPED)
-        first, last = UInt(pointer(A)), UInt(pointer(A)) + UInt(sizeof(A))
-        filter!(m -> m[3].value !== nothing, MAPPED)
-        j = findfirst(m -> m[1] < last && first < m[2], MAPPED)
-        j === nothing || throw(
-            ArgumentError(
-                "this $(summary(A)) is memory of an `NPUArray` that IRON allocated, as \
-                `unsafe_wrap(Array, a)` gives it: use that `NPUArray`, or a `reshape` of it"
-            )
-        )
-        i = findfirst(w -> w.first < last && first < w.last, WRAPPED)
-        i === nothing || return wrapped_again(WRAPPED[i], A, first, last)
-        a = _npu_wrap(A)
-        push!(WRAPPED, WrappedMemory(first, last, T, WeakRef(a.shared)))
-        a
-    end
+    return _npu_wrap(A)
 end
-
-# The memory that the buffers of `unsafe_wrap` are of, from `first` up to `last`
-# and of elements of type `eltype`, while an array of the buffer exists.
-struct WrappedMemory
-    first::UInt
-    last::UInt
-    eltype::Type
-    shared::WeakRef
-end
-
-# An array of the buffer of `w` for `A`, of the memory of `w` from `first` up to
-# `last`: a second buffer of the memory would be another array to the launches,
-# which order theirs by the arrays they store into and read.
-function wrapped_again(w::WrappedMemory, A::Array{T, N}, first, last) where {T, N}
-    shared = w.shared.value
-    (shared !== nothing && (w.first, w.last, w.eltype) == (first, last, T)) && return NPUArray{T, N}(shared, reshape(A, size(A)), A)
-    throw(
-        ArgumentError(
-            "this $(summary(A)) overlaps the memory of an `NPUArray` that is not of its size and \
-            element type: wrap the memory once, and use a `reshape` of that"
-        )
-    )
-end
-const WRAPPED = WrappedMemory[]
-const WRAPPED_LOCK = ReentrantLock()
-
-# The memory of the buffers that IRON allocates, from the first byte up to the
-# last, while the buffer exists: an array that `unsafe_wrap` is given of it would
-# be a second buffer of the memory.
-const MAPPED = Tuple{UInt, UInt, WeakRef}[]
-function mapped!(bo, data::Array)
-    first = UInt(pointer(data))
-    @lock WRAPPED_LOCK begin
-        length(MAPPED) >= MAPPED_PRUNED[] && (filter!(m -> m[3].value !== nothing, MAPPED); MAPPED_PRUNED[] = 2 * length(MAPPED) + 64)
-        push!(MAPPED, (first, first + UInt(sizeof(data)), WeakRef(bo)))
-    end
-    return nothing
-end
-const MAPPED_PRUNED = Ref(64)
 
 Base.unsafe_wrap(::Type{NPUArray{T}}, A::Array{T}) where {T} = unsafe_wrap(NPUArray, A)
 Base.unsafe_wrap(::Type{NPUArray{T, N}}, A::Array{T, N}) where {T, N} = unsafe_wrap(NPUArray, A)
