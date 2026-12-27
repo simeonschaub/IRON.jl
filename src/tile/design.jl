@@ -1001,26 +1001,59 @@ function round_script(design::TileDesign, stage::StageLaunch, column, round::Int
     return (; ordered = false, transfers)
 end
 
+# The iterations of a kernel's outermost loop whose parts are one transfer on each stream
+# (see `iteration_parts`). The sequence waits once for a transfer, however many parts it has:
+# a wait takes about 0.85 us on NPU2 (Strix) and the start of a part 0.2 us, and the cores of a
+# column wait with the sequence. With 3 a launch that moves 64 x 64 tiles of `Int16` takes 9.9 us
+# for each iteration of 8 columns rather than 21.0, and with 4 or more it takes longer again:
+# the cores then wait for parts that the sequence has not started.
+const ITERATION_BATCH = 3
+
 """
     iteration_parts(context, stage, round) -> Union{Nothing, Vector{Pair{Int, Vector}}}
 
 The parts of round `round` (from 0) of a kernel that is a loop around all of its loads
-and stores, in the order of the loop's iterations: for each a transfer on every stream,
-of all that the iteration moves there, that of the results first. The sequence may wait
-for the transfers of an iteration once all of them are started, so they fit the
+and stores, in the order of the loop's iterations: for a few iterations at a time
+(`ITERATION_BATCH`, or fewer where those are too many parts) a transfer on every stream,
+of all that these iterations move there, that of the results first. The sequence may
+wait for the transfers of such a batch once all of them are started, so they fit the
 descriptors of a shim tile together. `nothing` for another kernel, or for more parts.
+
+A transfer that is started while its channel has four waiting is lost, and the launch
+with it. The sequence cannot get there: `aiecc` lowers it with a poll of the channel's
+queue before every start that could find it full (`enforce-queue-depth`), which the
+decoded sequence of 96 iterations a core shows before each start after the fourth.
 """
 function iteration_parts(context, stage::StageLaunch, round::Int)
     nodes = filter!(!isempty, [stream_nodes(stage, slot, stage.plan.kernel.order) for slot in 1:3])
     all(some -> length(some) == 1 && only(some) isa LoopNode, nodes) || return nothing
     loops = unique(only(some).loop for some in nodes)
     length(loops) == 1 || return nothing
+    moved = [
+        filter!(
+                !isempty ∘ last, [slot => stream_parts(context(slot); round, iteration) for slot in (OUT_STREAM, OWN_STREAM, SHARED_STREAM)],
+            ) for iteration in 0:(stage.plan.trips[only(loops)] - 1)
+    ]
+    for batch in ITERATION_BATCH:-1:1
+        transfers = batched_iterations(moved, batch)
+        transfers === nothing || return transfers
+    end
+    return nothing
+end
+
+# The transfers of `iteration_parts` for `batch` iterations at a time, of which `moved` has the
+# parts on each stream, or `nothing` if those of a batch do not fit the descriptors of a shim
+# tile or are more than a transfer has.
+function batched_iterations(moved::Vector, batch::Int)
     transfers = Pair{Int, Vector{Pair{Int, Any}}}[]
-    for iteration in 0:(stage.plan.trips[only(loops)] - 1)
-        some = [slot => stream_parts(context(slot); round, iteration) for slot in (OUT_STREAM, OWN_STREAM, SHARED_STREAM)]
-        filter!(!isempty ∘ last, some)
-        (all(p -> length(last(p)) <= ROUND_PARTS, some) && sum(length ∘ last, some; init = 0) <= WHOLE_STAGE_PARTS) || return nothing
-        append!(transfers, some)
+    for some in Iterators.partition(moved, batch)
+        joined = Pair{Int, Vector{Pair{Int, Any}}}[]
+        for iteration in some, (slot, parts) in iteration
+            at = findfirst(p -> first(p) == slot, joined)
+            at === nothing ? push!(joined, slot => collect(Pair{Int, Any}, parts)) : append!(last(joined[at]), parts)
+        end
+        (all(p -> length(last(p)) <= ROUND_PARTS, joined) && sum(length ∘ last, joined; init = 0) <= WHOLE_STAGE_PARTS) || return nothing
+        append!(transfers, joined)
     end
     return transfers
 end
