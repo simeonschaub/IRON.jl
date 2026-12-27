@@ -8,12 +8,13 @@
 #
 # What tile operations there are for the two passes:
 #
-# - Along the rows a window is whole columns of a tile, which `nt.extract`
-#   gives one at a time.
-# - Down the columns a window starts within a column, and there is no part of
-#   a tile that does (see `column_windows!` below for the error). The ways
-#   around it here: a product with a band matrix, for the element types that
-#   have products, and loading every tile once for each row of the window.
+# - A window is a part of a tile at a step: `nt.extract(tile, (k, 1), shape;
+#   step = (1, n))` is the part that starts `k - 1` rows down, and with a step
+#   along the columns the one that starts `k - 1` columns in. The parts
+#   overlap, and are read where they are in the tile. A pass is one broadcast
+#   over the `2r + 1` parts.
+# - The pass down the columns is also a product with a band matrix, for the
+#   element types that have products: the two kernels below do it both ways.
 # - A tile cannot start before the first element of its array, so the host
 #   copies the image into an array with the border around it.
 #
@@ -29,20 +30,9 @@ binomial_weights(r) = ntuple(k -> binomial(2r, k - 1), 2r + 1)
 # ("no lowering for julia.boundscheck").
 @inline weighted(tile::F, k, w) where {F} = w .* tile(k)
 @inline weighted(tile::F, k, w, rest...) where {F} = w .* tile(k) .+ weighted(tile, k + 1, rest...)
-# The same sum with a tile at a time added to `sum`, for tiles that are loaded:
-# a core then holds one of them, not all.
-@inline added(sum, tile::F, k) where {F} = sum
-@inline added(sum, tile::F, k, w, rest...) where {F} = added(sum .+ w .* tile(k), tile, k + 1, rest...)
-
 # The blur along the rows of `down`, a tile with `2r` more columns than the
-# result: for each column of the result the weighted sum of `2r + 1` columns.
-@inline function along_rows(down, weights, tm, tn)
-    out = zeros(eltype(down), tm, tn)
-    for c in 1:tn
-        out = nt.insert(out, (1, c), weighted(k -> nt.extract(down, (1, c + k - 1), (tm, 1)), 1, weights...))
-    end
-    return out
-end
+# result: the weighted sum of its parts of `tn` columns, a column apart.
+@inline along_rows(down, weights, tm, tn) = weighted(k -> nt.extract(down, (1, k), (tm, tn); step = (tm, 1)), 1, weights...)
 
 # The sums divided by 2^8 and rounded, halves upwards. The shift is a literal:
 # a core shifts by nothing else. It rounds down, so half is added first.
@@ -72,32 +62,22 @@ function blur_band!(y, x, band, weights, scale, tiles)
 end
 
 """
-    blur_shifted!(y, x, weights, tiles)
+    blur_windows!(y, x, weights, tiles)
 
-The same blur for any element type that has a broadcast, with the pass down the
-columns as a sum of tiles that start a row apart: the host sends every pixel
-`2r + 1` times.
+The same blur for any element type that has a broadcast, with both passes over
+parts of a tile: `tiles` are the rows and columns `(tm, tn)` of a tile of the
+result, the rows `km` of the tile it is computed from, a multiple of the 16
+that are read at a time and at least `tm + 2r`, and `r`.
 """
-function blur_shifted!(y, x, weights, tiles)
-    tm, tn, r = tiles
+function blur_windows!(y, x, weights, tiles)
+    tm, tn, km, r = tiles
     j = nt.bid(1)
-    rows = nt.eachtile(x, (tm, tn + 2r); step = (1, tn))
+    halo = nt.eachtile(x, (km, tn + 2r); step = (tm, tn))
     for i in 1:nt.num_tiles(y, 1, (tm, tn))
-        row(k) = nt.load(rows, (tm * (i - 1) + k, j))
-        down = added(weights[1] .* row(1), row, 2, Base.tail(weights)...)
+        t = nt.load(halo, (i, j))
+        down = weighted(k -> nt.extract(t, (k, 1), (tm, tn + 2r); step = (1, tn + 2r)), 1, weights...)
         nt.store(y, (i, j), along_rows(down, weights, tm, tn))
     end
-    return nothing
-end
-
-# What cannot be written: the windows down the columns as parts of the tile.
-# IRON answers "a part of a tile that is not contiguous, as the first rows of a
-# matrix, is the second factor of `muladd` only".
-function column_windows!(y, x, weights, tiles)
-    tm, tn, r = tiles
-    j = nt.bid(1)
-    t = nt.load(nt.eachtile(x, (tm + 2r, tn); step = (tm, tn)), (1, j))
-    nt.store(y, (1, j), weighted(k -> nt.extract(t, (k, 1), (tm, tn)), 1, weights...))
     return nothing
 end
 
@@ -223,21 +203,22 @@ function main(; H = 1024, W = 1024, r = 2)
         end
     end
 
-    # `Float32` pixels, for which there is no product: every tile is loaded
-    # `2r + 1` times.
-    let (tm, tn) = (64, 32), image = rand(rng, Float32, H, W)
+    # `Float32` pixels, for which there is no product: both passes over
+    # parts of the tile. A tile has 16 more rows than its result, as it is
+    # read 16 rows at a time, so the array has that many more than the image.
+    let (tm, tn, km) = (64, 32, 80), image = rand(rng, Float32, H, W)
         floats = map(w -> Float32(w) / total, weights)
-        x, y = NPUArray{Float32}(undef, H + 2r, W + 2r), NPUArray{Float32}(undef, H, W)
+        x, y = NPUArray{Float32}(undef, H + km - tm, W + 2r), NPUArray{Float32}(undef, H, W)
         grid = (cld(W, tn),)
-        tiles = nt.Constant((tm, tn, r))
-        launch() = @npu grid = grid blur_shifted!(y, x, nt.Constant(floats), tiles)
-        REPORT && IRON.@device_code_tiles program = true grid = grid blur_shifted!(y, x, nt.Constant(floats), tiles)
+        tiles = nt.Constant((tm, tn, km, r))
+        launch() = @npu grid = grid blur_windows!(y, x, nt.Constant(floats), tiles)
+        REPORT && IRON.@device_code_tiles program = true grid = grid blur_windows!(y, x, nt.Constant(floats), tiles)
         IRON.on_host(p -> with_border!(p, image, r), x; read = false)
         launch()
         if CHECK
             expected = blur_host!(zeros(Float32, H, W), image, floats, Float32, identity)
             difference = maximum(abs.(Array(y) .- expected))
-            println("blur, Float32 by tiles a row apart: largest difference from the host ", difference)
+            println("blur, Float32 by parts of a tile: largest difference from the host ", difference)
             check(difference <= 1.0f-5, "blur: the NPU's image of Float32 is not the host's")
             result = zeros(Float32, H, W)
             whole() = begin
@@ -246,8 +227,8 @@ function main(; H = 1024, W = 1024, r = 2)
                 copyto!(result, y)
             end
             summarize(
-                "blur Float32 $(H)x$(W), shifted", timed(launch), timed(whole), timed_host(() -> blur_host!(result, image, floats, Float32, identity));
-                operations = 2 * 2 * (2r + 1) * H * W, bytes = sizeof(Float32) * ((2r + 1) * (H + 2r) * (W + 2r) + H * W),
+                "blur Float32 $(H)x$(W), parts", timed(launch), timed(whole), timed_host(() -> blur_host!(result, image, floats, Float32, identity));
+                operations = 2 * 2 * (2r + 1) * H * W, bytes = sizeof(Float32) * ((H + km - tm) * (W + 2r) + H * W),
             )
         end
     end
