@@ -1554,6 +1554,48 @@ end
 
 include("npu_present.jl")
 
+# The report with `program = true` compiles the kernel for a core, which needs
+# the tools and no device: it is here, and not among the tests on the NPU,
+# so that no build runs while the device is held.
+@testset "what a kernel compiles to" begin
+    # Arrays without a device buffer: nothing here is launched.
+    on_host(A::Array{T, N}) where {T, N} = NPUArray{T, N}(nothing, A)
+    y, x = on_host(zeros(BFloat16, 128, 64)), on_host(zeros(BFloat16, 128, 64))
+    report = sprint(io -> nt.report(io, nt.layernorm!, y, x; program = true))
+    # The arrays have the names of the kernel's arguments.
+    @test occursin("load  x ", report) && occursin("store y ", report) && occursin("depends on nt.bid(1)", report)
+    @test occursin(r"program memory: \d+ of 16384 bytes", report)
+    # The macros take the call as `@npu` does, with or without it, and print.
+    @test sprint(io -> IRON.@device_code_tiles io = io program = true @npu nt.layernorm!(y, x)) == report
+    plain = sprint(io -> IRON.@device_code_tiles io = io nt.layernorm!(y, x))
+    @test plain == sprint(io -> nt.report(io, nt.layernorm!, y, x)) && !occursin("program memory", plain)
+    given = sprint(io -> IRON.@device_code_tiles io = io @npu grid = (16,) nt.layernorm!(y, x, nt.Constant((128, 4))))
+    @test occursin("on the grid (16,)", given) && occursin("tile 128x4", given)
+    # A program: every stage of it.
+    h, wb = on_host(zeros(BFloat16, 128, 64)), on_host(nt.pack_dense(zeros(BFloat16, 64, 128), zeros(BFloat16, 64)))
+    y2 = on_host(zeros(BFloat16, 64, 64))
+    stages = sprint(io -> IRON.@device_code_tiles io = io @npu TileKernels.two_layers!(h, y2, x, wb))
+    @test occursin("tile kernel `layernorm!`", stages) && occursin(r"tile kernel `dense(_columns)?!`", stages)
+    @test stages == sprint(io -> nt.report(io, TileKernels.two_layers!, h, y2, x, wb))
+    structured = sprint(io -> IRON.@device_code_structured io = io @npu nt.layernorm!(y, x))
+    @test occursin("tile kernel `layernorm!`:", structured) && occursin("nputile.load", structured) && occursin("nputile.store", structured)
+    @test structured == sprint(io -> IRON.@device_code_structured io = io nt.layernorm!(y, x))
+    both = sprint(io -> IRON.@device_code_structured io = io TileKernels.two_layers!(h, y2, x, wb))
+    @test occursin("tile kernel `layernorm!`:", both) && occursin(r"tile kernel `dense(_columns)?!`:", both)
+    design = sprint(io -> IRON.@device_code_design io = io @npu nt.layernorm!(y, x))
+    @test occursin("aie.device", design) && design == sprint(io -> IRON.@device_code_design io = io nt.layernorm!(y, x))
+    @test occursin("aie.device", sprint(io -> IRON.@device_code_design io = io TileKernels.two_layers!(h, y2, x, wb)))
+    sequence = sprint(io -> IRON.@device_code_sequence io = io @npu nt.layernorm!(y, x))
+    @test occursin("aie.runtime_sequence", sequence) && !occursin("aie.device", sequence)
+    @test occursin("aie.runtime_sequence", sprint(io -> IRON.@device_code_sequence io = io TileKernels.two_layers!(h, y2, x, wb)))
+    candidates = nt.candidates(nt.layernorm!, y, x)
+    # The first is the default: 2 columns a tile for 64 columns.
+    @test first(candidates).tiles == nt.default_tiles(nt.layernorm!, y, x) == (128, 2) && first(candidates).fits
+    @test (128, 16) in [c.tiles for c in candidates]
+    wide = only(nt.candidates(nt.layernorm!, y, x; candidates = [(128, 64)]))
+    @test !wide.fits && occursin("a core needs", wide.problem)
+end
+
 if npu_present()
     @testset "the copies in the report of a kernel" begin
         y = NPUArray{BFloat16}(undef, 32, 64)
@@ -2048,43 +2090,6 @@ if npu_present()
             xs = [NPUArray(zeros(BFloat16, 128, 16)) for _ in 1:8]
             message = kernel_error(() -> @npu TileKernels.many_arrays!(ys, xs))
             @test occursin("this launch has 16 arrays", message) && occursin("15 host buffers", message)
-        end
-
-        @testset "what a kernel compiles to" begin
-            y, x = NPUArray{BFloat16}(undef, 128, 64), NPUArray(zeros(BFloat16, 128, 64))
-            report = sprint(io -> nt.report(io, nt.layernorm!, y, x; program = true))
-            # The arrays have the names of the kernel's arguments.
-            @test occursin("load  x ", report) && occursin("store y ", report) && occursin("depends on nt.bid(1)", report)
-            @test occursin(r"program memory: \d+ of 16384 bytes", report)
-            # The macros take the call as `@npu` does, with or without it, and print.
-            @test sprint(io -> IRON.@device_code_tiles io = io program = true @npu nt.layernorm!(y, x)) == report
-            plain = sprint(io -> IRON.@device_code_tiles io = io nt.layernorm!(y, x))
-            @test plain == sprint(io -> nt.report(io, nt.layernorm!, y, x)) && !occursin("program memory", plain)
-            given = sprint(io -> IRON.@device_code_tiles io = io @npu grid = (16,) nt.layernorm!(y, x, nt.Constant((128, 4))))
-            @test occursin("on the grid (16,)", given) && occursin("tile 128x4", given)
-            # A program: every stage of it.
-            h, wb = NPUArray{BFloat16}(undef, 128, 64), NPUArray(nt.pack_dense(zeros(BFloat16, 64, 128), zeros(BFloat16, 64)))
-            y2 = NPUArray{BFloat16}(undef, 64, 64)
-            stages = sprint(io -> IRON.@device_code_tiles io = io @npu TileKernels.two_layers!(h, y2, x, wb))
-            @test occursin("tile kernel `layernorm!`", stages) && occursin(r"tile kernel `dense(_columns)?!`", stages)
-            @test stages == sprint(io -> nt.report(io, TileKernels.two_layers!, h, y2, x, wb))
-            structured = sprint(io -> IRON.@device_code_structured io = io @npu nt.layernorm!(y, x))
-            @test occursin("tile kernel `layernorm!`:", structured) && occursin("nputile.load", structured) && occursin("nputile.store", structured)
-            @test structured == sprint(io -> IRON.@device_code_structured io = io nt.layernorm!(y, x))
-            both = sprint(io -> IRON.@device_code_structured io = io TileKernels.two_layers!(h, y2, x, wb))
-            @test occursin("tile kernel `layernorm!`:", both) && occursin(r"tile kernel `dense(_columns)?!`:", both)
-            design = sprint(io -> IRON.@device_code_design io = io @npu nt.layernorm!(y, x))
-            @test occursin("aie.device", design) && design == sprint(io -> IRON.@device_code_design io = io nt.layernorm!(y, x))
-            @test occursin("aie.device", sprint(io -> IRON.@device_code_design io = io TileKernels.two_layers!(h, y2, x, wb)))
-            sequence = sprint(io -> IRON.@device_code_sequence io = io @npu nt.layernorm!(y, x))
-            @test occursin("aie.runtime_sequence", sequence) && !occursin("aie.device", sequence)
-            @test occursin("aie.runtime_sequence", sprint(io -> IRON.@device_code_sequence io = io TileKernels.two_layers!(h, y2, x, wb)))
-            candidates = nt.candidates(nt.layernorm!, y, x)
-            # The first is the default: 2 columns a tile for 64 columns.
-            @test first(candidates).tiles == nt.default_tiles(nt.layernorm!, y, x) == (128, 2) && first(candidates).fits
-            @test (128, 16) in [c.tiles for c in candidates]
-            wide = only(nt.candidates(nt.layernorm!, y, x; candidates = [(128, 64)]))
-            @test !wide.fits && occursin("a core needs", wide.problem)
         end
     end
 end
