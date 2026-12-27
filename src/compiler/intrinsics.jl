@@ -213,23 +213,16 @@ function emit_conversion!(kc::KernelContext, block::IR.Block, @nospecialize(T), 
     from, to = eltype(V), eltype(T)
     reject_microfloat(from, to)
     from === to && return source
-    if to <: Integer && from <: Integer && lanes(T) == 8 && min(bitwidth(to), bitwidth(from)) == 8 < max(bitwidth(to), bitwidth(from))
-        # The core compiler converts no fewer than 16 lanes of 8 bits: the lanes twice, and half of what that gives.
-        twice = emit_lanes!(kc, block, Vec{16, from}, IR.Value[source, source], 0:15)
-        if bitwidth(to) == 8
-            narrowed = emit_conversion!(kc, block, Vec{16, to}, Vec{16, from}, twice)
-            return emit_lanes!(kc, block, T, IR.Value[narrowed, narrowed], 0:7)
-        end
-        # Lanes without a sign are widened as signed ones and lose the bits of the sign after: the
-        # core compiler would take the half of them before it widens.
-        widened = emit_conversion!(kc, block, Vec{16, Int32}, Vec{16, Int8}, twice)
-        wide = emit_half!(kc, block, Vec{8, Int32}, widened, 0)
-        if from <: Unsigned
-            type = mlir_type(kc.ctx, Vec{8, Int32})
-            mask = push_result!(block, vector.broadcast(lookup!(kc, block, Int32(typemax(from))); vector = type, location = loc(kc.ctx)))
-            wide = push_result!(block, arith.andi(wide, mask; result = type, location = loc(kc.ctx)))
-        end
-        return bitwidth(to) == 32 ? wide : emit_conversion!(kc, block, T, Vec{8, to <: Signed ? Int32 : UInt32}, wide)
+    if to <: Unsigned && from <: Unsigned && bitwidth(to) > bitwidth(from)
+        # Widened as signed lanes, which then lose the bits of the sign: the core compiler has no
+        # code for some of the lanes that `arith.extui` gives.
+        wide = emit_conversion!(kc, block, Vec{lanes(T), signed(to)}, Vec{lanes(T), signed(from)}, source)
+        type = mlir_type(kc.ctx, T)
+        mask = push_result!(block, vector.broadcast(lookup!(kc, block, signed(to)(typemax(from))); vector = type, location = loc(kc.ctx)))
+        return push_result!(block, arith.andi(wide, mask; result = type, location = loc(kc.ctx)))
+    end
+    if to <: Integer && from <: Integer && lanes(T) == 8 && 8 in (bitwidth(to), bitwidth(from))
+        return convert_eight_lanes!(kc, block, T, V, source)
     end
     if to <: Signed && from <: Signed && bitwidth(to) > bitwidth(from) && is_narrowed(source)
         return widen_narrowed!(kc, block, source, V, T)
@@ -237,7 +230,7 @@ function emit_conversion!(kc::KernelContext, block::IR.Block, @nospecialize(T), 
     builder = if to <: Signed && from <: Signed
         bitwidth(to) > bitwidth(from) ? arith.extsi : arith.trunci
     elseif to <: Unsigned && from <: Unsigned
-        bitwidth(to) > bitwidth(from) ? arith.extui : arith.trunci
+        arith.trunci
     elseif to <: AbstractFloat && from <: AbstractFloat
         bitwidth(to) > bitwidth(from) ? arith.extf : arith.truncf
     elseif to <: AbstractFloat && from <: Integer
@@ -253,6 +246,19 @@ function emit_conversion!(kc::KernelContext, block::IR.Block, @nospecialize(T), 
     return push_result!(
         block, builder(source; out = mlir_type(kc.ctx, T), location = loc(kc.ctx))
     )
+end
+
+# 8 lanes of integers of `V` as those of `T`, one of which has 8 bits: the core compiler converts no
+# fewer than 16 of those, so the lanes twice are converted, and this is half of what that gives.
+function convert_eight_lanes!(kc::KernelContext, block::IR.Block, @nospecialize(T), @nospecialize(V), source::IR.Value)
+    from, to = eltype(V), eltype(T)
+    twice = emit_lanes!(kc, block, Vec{16, from}, IR.Value[source, source], 0:15)
+    if bitwidth(to) == 8
+        narrowed = emit_conversion!(kc, block, Vec{16, to}, Vec{16, from}, twice)
+        return emit_lanes!(kc, block, T, IR.Value[narrowed, narrowed], 0:7)
+    end
+    wide = emit_half!(kc, block, Vec{8, Int32}, emit_conversion!(kc, block, Vec{16, Int32}, Vec{16, from}, twice), 0)
+    return emit_conversion!(kc, block, Vec{8, signed(to)}, Vec{8, Int32}, wide)
 end
 
 # Whether an `aievec.srs` or an `arith.trunci` made `value`: lanes that were
