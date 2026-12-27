@@ -729,8 +729,8 @@ if npu_present()
             narrowed(::Type{S}, ::Type{W}) where {S, W} = (x, y) -> (x % S) % W
             for (N, S, W) in ((8, UInt8, UInt32), (16, UInt8, UInt16), (16, UInt8, UInt32), (16, UInt16, UInt32), (32, UInt8, UInt16), (32, UInt16, UInt32), (64, UInt8, UInt16))
                 a, b = rand(Xoshiro(5), S, 128), rand(Xoshiro(5), W, 128)
-                @test only(on_core((plain(W),), N, a, a, W)) == a .% W
-                @test only(on_core((narrowed(S, W),), N, b, b, W)) == (b .% S) .% W
+                @test only(on_lanes((plain(W),), N, a, a, W)) == a .% W
+                @test only(on_lanes((narrowed(S, W),), N, b, b, W)) == (b .% S) .% W
             end
         end
 
