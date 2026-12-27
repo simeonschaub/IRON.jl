@@ -1079,7 +1079,8 @@ function innermost_throw(@nospecialize(f), types::Vector{Any}, depth::Int = 0)
     (depth < 32 && !(f isa Core.Builtin) && !(f isa Core.IntrinsicFunction)) || return here
     typed = try
         Base.code_typed_by_type(Tuple{Core.Typeof(f), types...}; interp = IRONInterpreter(), optimize = false)
-    catch
+    catch err
+        err isa InterruptException && rethrow()
         return here
     end
     isempty(typed) && return (f, types, true)
