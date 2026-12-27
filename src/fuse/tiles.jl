@@ -2176,92 +2176,26 @@ function fused_stages(ir::RegionIR.IR, stage::RegionIR.Op, limit::Int = typemax(
             isempty(passes) && return @refused long_columns(M, pass_problem(columns, M))
         end
     end
-    # An array is loaded in tiles, and a number is sent as a `Float32` (see `sent_number`).
-    tile_type(v) = type(v) <: Arr ? TileArray{array_eltype(type(v)), type(v).parameters[2]} : Float32
-    weights, weight_roles = operand_argument(TA, (M, K), :a; info.turned)
-    columns, column_roles = operand_argument(TB, (K, N), :b)
-    arrays = Any[tile_type(values.dest), weights, columns]
-    arguments = map(tile_type, values.arguments)
-    sizes = Dict{Any, Dims}(:dest => (M, N), :a => info.turned ? (K, M) : operand_size(TA, (M, K)), :b => operand_size(TB, (K, N)))
-    for (q, v) in enumerate(values.arguments)
-        type(v) <: Arr && (sizes[q] = type(v) <: Arr{<:Any, 1} ? (M,) : (M, 1))
-    end
-    plain = TA === TB === BFloat16
-    # Arrays of a row or a number for every row are on the stream of the weights.
-    beside = any(v -> type(v) <: Arr, values.arguments)
-    # A transfer of the host moves whole 32-bit words, columns of `x` of an even
-    # number of elements: an odd number of them is padded.
-    plain && (K += isodd(K))
-    forms = plain ? dense_forms(M, K, N, f, limit, common; alone) : typed_forms(TA, TB, M, K, N, f, limit, common; out = sizeof(info.out), beside)
-    # The results of a shared design's kernels are whole objects of their
-    # stream (see `out_object_bytes`): a tile of results of `Float32` has no
-    # more bytes than one of the `BFloat16` results of the tallest bands, with
-    # fewer rows or, of weights in groups of rows, fewer columns.
-    if TILE_DRAFT[] !== nothing && sizeof(info.out) > sizeof(BFloat16) && !has_reductions(f)
-        filter!(form -> form.tm * form.tn * sizeof(info.out) <= 64 * draft_columns(N) * sizeof(BFloat16), forms)
-    end
-    forced = findfirst(form -> !whole_groups(form, TB), forms)
-    forced === nothing || throw(
-        KernelError("the groups of `$(forms[forced])` have $(forms[forced].tn) columns, which are not whole tiles of the columns that a core loads at a time")
-    )
+    product = product_stage(ir, info, values, f)
+    K = product.size[2]
+    forms = product_forms(product, limit, common; alone)
     choices = [(pass, form) for pass in passes for form in forms]
-    # With a pass, the product and the pass store tiles of `Float32` on one
-    # stream, in objects of the larger of the two: the smaller tiles are
-    # padded to it, which the stream moves like the tiles.
-    if first(passes) !== nothing && !apart
-        function padded_time((pass, form))
-            stored = form.tm * form.tn * sizeof(Float32)
-            passed = prod(only(q for q in pass.kernel.argtypes.parameters if q <: Constant).parameters[2]) * sizeof(Float32)
-            object = max(stored, passed)
-            padding = cld(M, form.tm) * cld(N, form.tn) * (object - stored) + prod(pass.grid) * (object - passed)
-            if length(pass.grid) == 2
-                # Over rows, the pass loads its columns on the stream of `x`.
-                xs = form.Kp * loaded_columns(form.tn, form.Kp) * sizeof(BFloat16)
-                padding += cld(M, form.tm) * dense_parts(form, K) * cld(N * form.Kp * sizeof(BFloat16), xs) * max(0, passed - xs)
-            end
-            return dense_time(form, M, K, N, TA, TB; out = sizeof(info.out), sums = f === nothing, beside) + padding / (STREAM_RATE * sizeof(BFloat16))
-        end
-        sort!(choices; by = padded_time, alg = MergeSort)
-    end
+    # With a pass in the launch of the product, the two are taken together.
+    first(passes) !== nothing && !apart && sort!(choices; by = choice -> padded_time(product, choice...), alg = MergeSort)
     spare = nothing
     # Where reasons are asked for: what the cores lack for a product with its pass.
     problems = String[]
     for (pass, form) in choices
-        parts = dense_parts(form, K)
-        # Parts of `Int8` that overlap have the same rows in common everywhere,
-        # which the kernel takes from its tiles.
-        TB === Int8 && form.step != form.Kp && (K - form.Kp) % form.step != 0 && continue
-        # These templates multiply a part of such a tile, which is contiguous only as it is stored.
-        info.turned && form.step != form.Kp && form.kind in (:columns, :bands) && continue
-        # The numbers of the launch that the kernel takes: the parts of its
-        # weights, or over bands the tiles of columns of a core, or both.
-        groups = cld(N, CORE_ROWS * form.tn)
-        counts = form.kind === :spread ? [parts, cld(N, CORE_ROWS * tile_columns() * form.tn)] : form.kind === :groups ? [parts, groups] : parts > 1 ? [parts] : form.kind !== :columns ? [groups] : Int[]
-        # A kernel over bands is one for results of any number of rows, and
-        # so is the one over tiles of columns of a function without arrays
-        # (see `fused_columns!`): their `M` is 0.
-        whole = form.kind === :columns && (parts > 1 || any(v -> type(v) <: Arr, values.arguments))
-        Mp = whole ? cld(M, form.tm) * form.tm : form.kind in (:groups, :spread) && form.step != form.Kp ? form.step : 0
-        steps = (parts > 1 && form.kind in (:columns, :bands)) ? (form.step,) : form.hold > 0 ? (form.hold,) : form.kind === :spread ? spread_tail() : ()
-        tiles = typeof(Constant((form.tm, form.tn, form.Kp, Mp, steps...)))
-        results = results_type(dense_template(form, K), first(info.operands), info.out, f)
-        types = Any[arrays..., map(_ -> Int, counts)..., tiles, Type{results}, arguments...]
-        kernel = fused_kernel(flat_template(dense_template(form, K), types)..., f)
-        (kernel !== nothing && launch_takes(kernel)) || continue
-        if pass !== nothing && !apart && !launch_takes(kernel, pass.kernel)
-            (REFUSALS[] === nothing || shared_tiles() !== nothing) || push!(problems, something(fit_problem(kernel, pass.kernel), ""))
+        call = product_call(product, form)
+        call === nothing && continue
+        if pass !== nothing && !apart && !launch_takes(call.kernel, pass.kernel)
+            (REFUSALS[] === nothing || shared_tiles() !== nothing) || push!(problems, something(fit_problem(call.kernel, pass.kernel), ""))
             continue
         end
-        roles = Any[:dest, weight_roles..., column_roles..., map(RegionIR.Literal, counts)...]
-        seconds(strips) = map(rows -> dense_time(form, M, K, N, TA, TB; rows, out = sizeof(info.out), sums = f === nothing, strips, beside), (false, true))
-        product = FusedStage(
-            kernel, dense_grid(form, M, N), append!(roles, eachindex(values.arguments)), sizes;
-            seconds = seconds(true), apart = seconds(false),
-        )
-        pass === nothing && return FusedStage[product]
+        pass === nothing && return FusedStage[call]
         # The first whose rounds take no more transfers than the interface has
         # descriptors for, or else the first.
-        both = FusedStage[product, pass]
+        both = FusedStage[call, pass]
         (apart || launch_transfers([both]).most <= SHIM_DESCRIPTORS) && return both
         spare === nothing && (spare = both)
     end
@@ -2270,6 +2204,144 @@ function fused_stages(ir::RegionIR.IR, stage::RegionIR.Op, limit::Int = typemax(
             long_columns(M, least_problem(filter!(!isempty, problems)))
     )
     return spare
+end
+
+"""
+    ProductStage
+
+What a stage of one product is to the choice of its kernel, read from the IR
+once (see [`product_stage`](@ref)): the element types of the factors
+(`operands`) and of the result (`out`), the `size` as `(M, K, N)` with the `K`
+that is transferred, the function `f` of the kernel, whether the first factor
+is stored `turned`, the types of the `arrays` and of the `arguments` of the
+function as a kernel takes them, the `roles` of the arrays, the `sizes` of all
+of them, and whether arrays of the function are `beside` the weights on their
+stream. The forms that compute it ([`product_forms`](@ref)) and the call of a
+kernel for one of them ([`product_call`](@ref)) need nothing else, so all the
+forms of a stage can be compared by what they give.
+"""
+struct ProductStage
+    operands::Tuple{Any, Any}
+    out::Any
+    size::NTuple{3, Int}
+    f::Any
+    turned::Bool
+    arrays::Vector{Any}
+    arguments::Vector{Any}
+    roles::Vector{Any}
+    sizes::Dict{Any, Dims}
+    beside::Bool
+end
+
+"""
+    product_stage(ir, info, values, f) -> ProductStage
+
+The stage of one product with the outer `values` and the `info` of
+[`stage_info`](@ref), for the function `f` that its kernel applies: `info.fused`,
+or what that does to single elements where a pass over the columns does the
+rest.
+"""
+function product_stage(ir::RegionIR.IR, info::StageInfo, values, f)
+    type(v) = RegionIR.type(ir, v)
+    TA, TB = info.operands
+    M, K, N = info.size
+    # An array is loaded in tiles, and a number is sent as a `Float32` (see `sent_number`).
+    tile_type(v) = type(v) <: Arr ? TileArray{array_eltype(type(v)), type(v).parameters[2]} : Float32
+    weights, weight_roles = operand_argument(TA, (M, K), :a; info.turned)
+    columns, column_roles = operand_argument(TB, (K, N), :b)
+    arrays = Any[tile_type(values.dest), weights, columns]
+    arguments = Any[tile_type(v) for v in values.arguments]
+    sizes = Dict{Any, Dims}(:dest => (M, N), :a => info.turned ? (K, M) : operand_size(TA, (M, K)), :b => operand_size(TB, (K, N)))
+    for (q, v) in enumerate(values.arguments)
+        type(v) <: Arr && (sizes[q] = type(v) <: Arr{<:Any, 1} ? (M,) : (M, 1))
+    end
+    # Arrays of a row or a number for every row are on the stream of the weights.
+    beside = any(v -> type(v) <: Arr, values.arguments)
+    # A transfer of the host moves whole 32-bit words, columns of `x` of an even
+    # number of elements: an odd number of them is padded.
+    TA === TB === BFloat16 && (K += isodd(K))
+    return ProductStage((TA, TB), info.out, (M, K, N), f, info.turned, arrays, arguments, Any[:dest, weight_roles..., column_roles...], sizes, beside)
+end
+
+"""
+    product_forms(product, limit, common = nothing; alone = true) -> Vector
+
+The forms of tile kernels for `product`, in the order in which they are tried
+(see [`dense_forms`](@ref) and [`typed_forms`](@ref), whose arguments `limit`,
+`common` and `alone` are).
+"""
+function product_forms(product::ProductStage, limit::Int, common = nothing; alone::Bool = true)
+    (TA, TB), (M, K, N), f = product.operands, product.size, product.f
+    forms = TA === TB === BFloat16 ? dense_forms(M, K, N, f, limit, common; alone) :
+        typed_forms(TA, TB, M, K, N, f, limit, common; out = sizeof(product.out), product.beside)
+    # The results of a shared design's kernels are whole objects of their
+    # stream (see `out_object_bytes`): a tile of results of `Float32` has no
+    # more bytes than one of the `BFloat16` results of the tallest bands, with
+    # fewer rows or, of weights in groups of rows, fewer columns.
+    if TILE_DRAFT[] !== nothing && sizeof(product.out) > sizeof(BFloat16) && !has_reductions(f)
+        filter!(form -> form.tm * form.tn * sizeof(product.out) <= 64 * draft_columns(N) * sizeof(BFloat16), forms)
+    end
+    forced = findfirst(form -> !whole_groups(form, TB), forms)
+    forced === nothing || throw(
+        KernelError("the groups of `$(forms[forced])` have $(forms[forced].tn) columns, which are not whole tiles of the columns that a core loads at a time")
+    )
+    return forms
+end
+
+# The estimate that a `form` of `product` is ordered by where `pass` shares its
+# launch. The product and the pass store tiles of `Float32` on one stream, in
+# objects of the larger of the two: the smaller tiles are padded to it, which
+# the stream moves like the tiles.
+function padded_time(product::ProductStage, pass, form)
+    (TA, TB), (M, K, N), f = product.operands, product.size, product.f
+    stored = form.tm * form.tn * sizeof(Float32)
+    passed = prod(only(q for q in pass.kernel.argtypes.parameters if q <: Constant).parameters[2]) * sizeof(Float32)
+    object = max(stored, passed)
+    padding = cld(M, form.tm) * cld(N, form.tn) * (object - stored) + prod(pass.grid) * (object - passed)
+    if length(pass.grid) == 2
+        # Over rows, the pass loads its columns on the stream of `x`.
+        xs = form.Kp * loaded_columns(form.tn, form.Kp) * sizeof(BFloat16)
+        padding += cld(M, form.tm) * dense_parts(form, K) * cld(N * form.Kp * sizeof(BFloat16), xs) * max(0, passed - xs)
+    end
+    return dense_time(form, M, K, N, TA, TB; out = sizeof(product.out), sums = f === nothing, product.beside) + padding / (STREAM_RATE * sizeof(BFloat16))
+end
+
+"""
+    product_call(product, form) -> Union{Nothing, FusedStage}
+
+The call of the tile kernel that computes `product` in the `form`, with its
+estimates, or `nothing` where the form does not take the product, no kernel
+compiles for it, or a core has no room for the kernel.
+"""
+function product_call(product::ProductStage, form)
+    (TA, TB), (M, K, N), f = product.operands, product.size, product.f
+    parts = dense_parts(form, K)
+    # Parts of `Int8` that overlap have the same rows in common everywhere,
+    # which the kernel takes from its tiles.
+    TB === Int8 && form.step != form.Kp && (K - form.Kp) % form.step != 0 && return nothing
+    # These templates multiply a part of such a tile, which is contiguous only as it is stored.
+    product.turned && form.step != form.Kp && form.kind in (:columns, :bands) && return nothing
+    # The numbers of the launch that the kernel takes: the parts of its
+    # weights, or over bands the tiles of columns of a core, or both.
+    groups = cld(N, CORE_ROWS * form.tn)
+    counts = form.kind === :spread ? [parts, cld(N, CORE_ROWS * tile_columns() * form.tn)] : form.kind === :groups ? [parts, groups] : parts > 1 ? [parts] : form.kind !== :columns ? [groups] : Int[]
+    # A kernel over bands is one for results of any number of rows, and
+    # so is the one over tiles of columns of a function without arrays
+    # (see `fused_columns!`): their `M` is 0.
+    whole = form.kind === :columns && (parts > 1 || product.beside)
+    Mp = whole ? cld(M, form.tm) * form.tm : form.kind in (:groups, :spread) && form.step != form.Kp ? form.step : 0
+    steps = (parts > 1 && form.kind in (:columns, :bands)) ? (form.step,) : form.hold > 0 ? (form.hold,) : form.kind === :spread ? spread_tail() : ()
+    tiles = typeof(Constant((form.tm, form.tn, form.Kp, Mp, steps...)))
+    results = results_type(dense_template(form, K), TA, product.out, f)
+    types = Any[product.arrays..., map(_ -> Int, counts)..., tiles, Type{results}, product.arguments...]
+    kernel = fused_kernel(flat_template(dense_template(form, K), types)..., f)
+    (kernel !== nothing && launch_takes(kernel)) || return nothing
+    roles = Any[product.roles..., map(RegionIR.Literal, counts)...]
+    seconds(strips) = map(rows -> dense_time(form, M, K, N, TA, TB; rows, out = sizeof(product.out), sums = f === nothing, strips, product.beside), (false, true))
+    return FusedStage(
+        kernel, dense_grid(form, M, N), append!(roles, eachindex(product.arguments)), product.sizes;
+        seconds = seconds(true), apart = seconds(false),
+    )
 end
 
 # Throws where the columns of a matrix of `n` rows of `T` are further apart
