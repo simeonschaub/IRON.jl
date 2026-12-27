@@ -1124,7 +1124,7 @@ pass_same(a, b) = length(a) == length(b) && all(splat(===), zip(a, b))
     layers = Any[(y, W), (z, V)]
     code = pass_code(pass_all_untyped!, Any[layers, x])
     @test code.untyped && code.call === nothing && isempty(code.stages)
-    @test_throws r"the fused function `pass_inner!` was called at .*fuse_pass.jl:\d+ by `pass_all_untyped!`, a function under `@fuse` whose code does not give" pass_lists(() -> pass_all_untyped!(Any[layers, x]))
+    @test_throws r"the fused function `pass_inner!` was called at .*fuse_pass.jl:\d+ while `pass_all_untyped!`, a function under `@fuse`, ran as it is written" pass_lists(() -> pass_all_untyped!(Any[layers, x]))
     # With an array of the NPU among its arguments, that is an error when
     # the function is compiled, which names the lines.
     @test_throws r"the call of `[^`]*` at .*fuse_pass.jl:\d+ has arguments of the types \(Any.*which do not give.*Take `@fuse` off this function"s pass_lists(() -> pass_untyped!(layers, x))
@@ -1650,6 +1650,76 @@ end
         haskey(of_result, results[t][c]) && pass_arrays_of(of_result[results[t][c]][1][2]) == Set([objectid(W), objectid(inputs[t][c])])
             for t in 1:tasks, c in 1:calls
     )
+    IRON.empty_plans!()
+end
+
+@fuse pass_inner(W, x) = BFloat16.(W * x)
+const PASS_CONSTANTS = (pass_array(BFloat16, 64, 64), pass_array(BFloat16, 64, 16))
+const PASS_HIDDEN_LINE = @__LINE__() + 1
+@noinline pass_hidden(n) = size(pass_inner(PASS_CONSTANTS...), 1) + n
+@fuse pass_wraps(n::Int) = pass_hidden(n)
+@fuse pass_launches_tiles(W, x, y) = (IRON.@npu IRON.NPUTile.layernorm!(y, x); BFloat16.(W * x))
+@fuse pass_designs_tiles(W, x, y) = (IRON.NPUTile.design(() -> IRON.NPUTile.layernorm!(y, x)); BFloat16.(W * x))
+@fuse pass_prints_tiles(W, x, y) = (IRON.@device_code_tiles io = devnull IRON.NPUTile.layernorm!(y, x); BFloat16.(W * x))
+
+@testset "what the second review found" begin
+    W, x = pass_array(BFloat16, 64, 64), pass_array(BFloat16, 64, 16)
+
+    # `empty_plans!` does not wait for the lists of a function with the lock
+    # of the plans held: a task that makes a list holds the lock of the list
+    # and takes that of the plans for its schedule.
+    pass_lists(() -> pass_product(W, x))
+    program = pass_code(pass_product, W, x).program
+    held, go = Base.Event(), Base.Event()
+    making = Threads.@spawn @lock program.lock begin
+        notify(held)
+        wait(go)
+        @lock IRON.PLANS_LOCK nothing
+    end
+    wait(held)
+    emptying = Threads.@spawn IRON.empty_plans!()
+    sleep(0.5)
+    notify(go)
+    @test timedwait(() -> istaskdone(making) && istaskdone(emptying), 60) === :ok
+    @test !istaskfailed(making) && !istaskfailed(emptying)
+
+    # It releases the arrays that functions keep between calls as well.
+    kept() = count(!isnothing, Iterators.flatten(k.arrays for k in (w.value for w in IRON.ALL_KEPT) if k !== nothing); init = 0)
+    pass_lists(() -> pass_two_products(W, x))
+    @test kept() > 0
+    IRON.empty_plans!()
+    @test kept() == 0
+    @test length(only(last(pass_lists(() -> pass_two_products(W, x))))) == 2
+
+    # A destination without elements has to be of the size of its stage.
+    mismatch = try
+        pass_product!(pass_array(BFloat16, 64, 0), W, x)
+    catch e
+        e
+    end
+    @test mismatch isa DimensionMismatch
+    @test occursin(r"the result of a stage has dimensions \(64, 16\) but its destination has \(64, 0\).*fuse_pass.jl:\d+"s, mismatch.msg)
+    @test_throws DimensionMismatch mul!(pass_array(Float32, 64, 0), W, x)
+    # Stages that compute nothing are no launch for a dry run or for
+    # `@device_code_npu` either.
+    xe, ye, fe = pass_array(BFloat16, 64, 0), pass_array(BFloat16, 64, 0), pass_array(Float32, 64, 0)
+    @test_throws "the dry run recorded no matrix product" IRON.SharedDesign(() -> (pass_product!(ye, W, xe); mul!(fe, W, xe)); compiling = nothing)
+    printed = sprint(io -> IRON.@device_code_npu io = io (pass_product!(ye, W, xe); mul!(fe, W, xe)))
+    @test count("1 stage stores into arrays without elements, which is no launch", printed) == 2
+    @test ye.undefined === nothing && fe.undefined === nothing
+
+    # A function under `@fuse` without a stage that calls a fused function
+    # where the pass does not look: the error names the line of that call.
+    @test_throws Regex(
+        "the fused function `pass_inner` was called at .*fuse_pass.jl:$PASS_HIDDEN_LINE while `pass_wraps`, a function " *
+            "under `@fuse`, ran as it is written: the pass found no stage in it, and did not see this call"
+    ) pass_wraps(1)
+    # Tile kernels are launched, made into designs and printed around a
+    # fused function, not in it.
+    y = pass_array(Float32, 64, 16)
+    for f in (pass_launches_tiles, pass_designs_tiles, pass_prints_tiles)
+        @test_throws r"the code at .*fuse_pass.jl:\d+ launches a tile kernel \(`@npu`\), makes a design of tile kernels" pass_code(f, W, x, y)
+    end
     IRON.empty_plans!()
 end
 

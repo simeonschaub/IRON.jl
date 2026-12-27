@@ -82,7 +82,8 @@ these in the function that calls the fused one, before or after the call: a
 call is one list of stages, launched when it returns.
 
 `@device_code_npu`, `IRON.SharedDesign` and `IRON.shared` go around the call
-of a fused function, not into it.
+of a fused function, not into it. A launch of tile kernels (`@npu`) is one of
+its own, before or after the call.
 
 A product has two factors. For `A * B * C` write `A * BFloat16.(B * C)`,
 which says what the product in between is stored as. A stage computes with at

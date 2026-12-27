@@ -118,6 +118,19 @@ Base.Experimental.@overlay FusedMethodTable @inline device_code_npu(f; io::IO = 
 Base.Experimental.@overlay FusedMethodTable @inline SharedDesign(f, base::Union{Nothing, SharedDesign} = nothing; compiling = missing) =
     program_plans()::SharedDesign
 Base.Experimental.@overlay FusedMethodTable @inline shared(f, design::SharedDesign; strict::Bool = false) = (program_plans(); f())
+# Nor launch tile kernels or print them: a launch of `@npu` is one of its own,
+# and its code is that of the compiler of tile kernels.
+@noinline program_tiles() = PROGRAM_RESULT[]
+Base.Experimental.@overlay FusedMethodTable @inline npu_call(f, args::Tuple; grid = nothing, design = nothing) = (program_tiles(); nothing)
+Base.Experimental.@overlay FusedMethodTable @inline stage_call(f, args::Tuple; grid = nothing) = (program_tiles(); nothing)
+Base.Experimental.@overlay FusedMethodTable @inline report_call(
+    f, args::Tuple; io::IO = stdout, grid = nothing, design = nothing, program::Bool = false,
+) = (program_tiles(); nothing)
+Base.Experimental.@overlay FusedMethodTable @inline structured_call(f, args::Tuple; io::IO = stdout, grid = nothing, design = nothing) =
+    (program_tiles(); nothing)
+Base.Experimental.@overlay FusedMethodTable @inline mlir_call(f, args::Tuple; io::IO = stdout, grid = nothing, design = nothing) =
+    (program_tiles(); nothing)
+Base.Experimental.@overlay FusedMethodTable @inline NPUTile.design(programs...) = program_tiles()::CompiledTileDesign
 # Nor compute with an array of the host and one of the NPU: without this,
 # the product would be the generic one of the host, element by element.
 @noinline mixed_arrays(a, b) = PROGRAM_RESULT[]
@@ -697,7 +710,7 @@ end
 
 # The functions that the pass puts into the code or leaves there as they are.
 const PASS_FUNCTIONS = (
-    fuse_value, fuse_store!, program_reads, program_runs, program_plans, other_dims, mixed_arrays, several_factors, reshaped, uploaded, new_array, site_value!, site_store!,
+    fuse_value, fuse_store!, program_reads, program_runs, program_plans, program_tiles, other_dims, mixed_arrays, several_factors, reshaped, uploaded, new_array, site_value!, site_store!,
     split_value!, whole_value!, joined_store!,
 )
 
@@ -786,6 +799,13 @@ function program_problems!(problems::Vector{String}, ir::RegionIR.IR, region::Re
                     enters a shared design (`IRON.SharedDesign`, `IRON.shared`): a fused function is one list of \
                     stages, and those are for the code around it. Do that in the function that calls the fused one, \
                     with the call inside"
+                )
+            elseif f === program_tiles
+                push!(
+                    problems, "the code at $line launches a tile kernel (`@npu`), makes a design of tile kernels \
+                    (`nt.design`) or prints one (`@device_code_tiles` and the like): a fused function is one list of \
+                    stages, and a launch of tile kernels is one of its own. Do that in the function that calls the \
+                    fused one, before or after the call"
                 )
             elseif f in PURE_BUILTINS || thrown
             elseif f === nothing || (RegionIR.kind(ir, op) == k"julia.call" && !(f isa Core.Builtin))
@@ -1869,14 +1889,17 @@ end
 # under `@fuse` whose code does not give the types of what it calls, or by
 # host code that a fused function calls.
 @noinline function called_inside(r::Recorder, f)
-    outer = r.untyped === nothing ? "a fused function" : "`$(fused_name(r.untyped))`, a function under `@fuse`"
+    outer = r.untyped === nothing ? "by a fused function, in code of it that the pass did not see" :
+        "while `$(fused_name(r.untyped))`, a function under `@fuse`, ran as it is written: the pass found no stage in it, \
+        and did not see this call"
     throw(
         ProgramError(
-            "the fused function `$(fused_name(f))` was called$(place_outside()) by $outer whose code does not give \
-            the types of the arguments, or does not show the call: a fused function calls fused functions with \
-            arguments of known types only, in code that the pass looks into, and their stages are then its own. \
-            Take `@fuse` off the function that calls it, so that `$(fused_name(f))` runs its launches when it \
-            returns, or pass it values whose types are known where it is called"
+            "the fused function `$(fused_name(f))` was called$(place_outside(1)) $outer. A fused function calls fused \
+            functions in code that the pass looks into, with arguments of known types, and their stages are then \
+            its own. The pass does not look into a function that is given to another one to call (as to \
+            `IRON.SharedDesign`, `lock`, `sum` or a task), into one that is declared `@noinline`, or into a call \
+            with values whose types the code does not give. Take `@fuse` off the function that calls it, so \
+            that `$(fused_name(f))` runs its launches when it returns, or call it there directly"
         )
     )
 end
@@ -1901,13 +1924,19 @@ end
 end
 
 # Where the code that is running was called from outside of this package and
-# of Julia, as " at FILE:LINE", or "" if no such place is found.
-function place_outside()
+# of Julia, as " at FILE:LINE", or "" if no such place is found. With `skip`
+# the place is the one that called the first `skip` of those: the first is
+# the definition of a fused function while it runs.
+function place_outside(skip::Int = 0)
     own = dirname(@__DIR__)
+    last = nothing
     for frame in stacktrace()
         file = string(frame.file)
         (startswith(file, own) || startswith(file, "./") || !isabspath(file) || occursin("/share/julia/", file)) && continue
-        return " at $file:$(frame.line)"
+        place = (file, frame.line)
+        place == last && continue
+        last = place
+        (skip -= 1) < 0 && return " at $file:$(frame.line)"
     end
     return ""
 end
