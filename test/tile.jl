@@ -707,6 +707,22 @@ module TileKernels
         nt.store(y, (1, j), f(r -> nt.extract(t, (r, 1), (S, columns); step = (1, columns))))
         return nothing
     end
+    # A loop around all loads and stores, whose transfers the sequence starts a few iterations at a
+    # time: each core has a row of tiles, and with `s` all cores of a column add its tiles as well.
+    function rows_moved!(y, x, tiles)
+        i = nt.bid(1)
+        for j in 1:nt.num_tiles(y, 2, tiles)
+            nt.store(y, (i, j), nt.load(x, (i, j), tiles))
+        end
+        return nothing
+    end
+    function rows_added!(y, x, s, tiles)
+        i = nt.bid(1)
+        for j in 1:nt.num_tiles(y, 2, tiles)
+            nt.store(y, (i, j), nt.load(x, (i, j), tiles) .+ nt.load(s, (1, j), tiles))
+        end
+        return nothing
+    end
     # 25 loops over 42 vectors each, which fit the program memory of a core only with one vector
     # in an iteration: sums of the parts of `x` that start at the rows 1 to 25, each times a weight.
     @generated function shifted_sums(image, weights, ::Val{N}) where {N}
@@ -1584,6 +1600,27 @@ end
         @test count("vector.load", plain) < count("vector.load", code())
     end
 
+    @testset "the transfers of a few iterations of a loop are waited for together" begin
+        # The waits of a launch whose cores each move `trips` tiles in a loop: one for each stream
+        # and column for three iterations, so that a change which waits for every one is seen.
+        on_host(a) = IRON.NPUArray{eltype(a), ndims(a)}(nothing, a)
+        tiles = nt.Constant((64, 16))
+        function waits(trips, shared)
+            y, x, s = on_host(zeros(Int16, 32 * 64, 16trips)), on_host(zeros(Int16, 32 * 64, 16trips)), on_host(zeros(Int16, 64, 16trips))
+            sequence = shared ? sprint(io -> IRON.@device_code_sequence io = io grid = (32,) TileKernels.rows_added!(y, x, s, tiles)) :
+                sprint(io -> IRON.@device_code_sequence io = io grid = (32,) TileKernels.rows_moved!(y, x, tiles))
+            return count("dma_await_task", sequence)
+        end
+        for shared in (false, true)
+            counts = Dict(trips => waits(trips, shared) for trips in (9, 10, 12, 13, 15, 24))
+            # Batches of three: the same waits for 10 to 12 iterations and for 13 to 15, and for
+            # each batch one wait for every stream of the 8 columns.
+            @test counts[9] < counts[10] == counts[12] < counts[13] == counts[15]
+            @test counts[12] - counts[9] == counts[15] - counts[12] == 8 * (shared ? 3 : 2)
+            @test counts[24] - counts[12] == 4 * (counts[12] - counts[9])
+        end
+    end
+
     @testset "what a kernel says of what a core cannot compile" begin
         A, C = nt.TileArray{Float32, 2}, typeof(nt.Constant((16, 16)))
         code_of(kernel) = first(split(generate_mlir(IRON.canonical_program(IRON.TileDesign([IRON.core_plan(kernel, IRON.design_streams([kernel]))]))), "aie.end"))
@@ -2342,6 +2379,19 @@ if npu_present()
             # The design as it is does not fit, which is kept, and it is not built again to find that.
             kernel = IRON.analyzed(only(IRON.launched_calls(TileKernels.long_loops!, (y, x, w); grid = (32,))))
             @test_throws IRON.ProgramOverflow IRON.compiled_design(IRON.TileDesign(IRON.core_plans([kernel]); rows = false, held = 1, kept = false))
+        end
+
+        @testset "the transfers of a few iterations of a loop are waited for together" begin
+            # Every number of iterations around the batches of three, and many, with a last batch
+            # of one, of two and of three; on two streams and on three, on one core of a column and on four.
+            for cores in (8, 32), trips in (1:10..., 95, 96, 97)
+                X, S = rand(rng, Int16, cores * 64, 16trips), rand(rng, Int16, 64, 16trips)
+                y, x, s = NPUArray{Int16}(undef, size(X)), NPUArray(X), NPUArray(S)
+                quiet(() -> @npu grid = (cores,) TileKernels.rows_moved!(y, x, nt.Constant((64, 16))))
+                @test Array(y) == X
+                quiet(() -> @npu grid = (cores,) TileKernels.rows_added!(y, x, s, nt.Constant((64, 16))))
+                @test Array(y) == X .+ repeat(S, cores)
+            end
         end
 
         @testset "a power with a literal exponent in a broadcast" begin
