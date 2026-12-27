@@ -40,6 +40,8 @@ function precompile_workload()
     precompile(close_locks_message, (String, String))
     precompile(Core.kwcall, (@NamedTuple{flags::Vector{String}}, typeof(close_locks_message), String, String))
     precompile(checked_compile, (String,))
+    mode_faults("core:\n\tmov\tcrsrsmode, #1\n\tvsrs.4x\twh0, cml0, s1, srssign1\n", "call @llvm.aie2p.I256.v32.acc32.srs(")
+    precompile(mode_faults_message, (String,))
     precompile_tile_kernels(array, lazy)
     # The pass over typed code (`fuse/program.jl`).
     fused_workload()

@@ -437,7 +437,8 @@ function design_key(mlir::AbstractString, peano, flags)
     # aiecc, the Peano tools it runs, and xclbinutil from XRT all shape the output.
     toolchain = map(artifact_identity, (mlir_aie_jll.artifact_dir, peano, xrt_jll.artifact_dir))
     any(isnothing, toolchain) && return nothing
-    return (toolchain..., join([CORE_FLAGS; flags], '\0'), mlir)
+    checks = mixed_modes(mlir) ? ["modes-check-$MODES_CHECK"] : String[]
+    return (toolchain..., join([CORE_FLAGS; flags; checks], '\0'), mlir)
 end
 
 """
@@ -459,8 +460,10 @@ this design.
 With `cache = true` the compiled design is kept in Julia's on-disk object cache
 (see `CompilerCaching.ObjCache`), keyed on the MLIR, `flags` and the toolchain
 artifacts, and a later `compile` of the same design in any session returns it
-without running `aiecc`, and without the check of the cores' lock instructions
-that every build has (see `checked_compile`). A toolchain that is not a package-manager artifact has no
+without running `aiecc`, and without the checks of the cores' code that every
+build has (see `checked_compile`). A design whose cores can narrow in two widths
+is kept under a key that has the number of the check of the vector unit's modes
+(see `mixed_modes`). A toolchain that is not a package-manager artifact has no
 content hash to key on, so a design compiled with one is never stored.
 
 A design with a core whose code does not fit its program memory throws a
@@ -470,6 +473,7 @@ the cores, which is most of a build, so with `cache = true` the error is kept
 in the object cache as well, under the key of the design: a later `compile` of
 the same design throws without running `aiecc`. So is the [`CloseLocks`](@ref) of a
 design whose lock instructions are too close in both builds that are made of it.
+A [`WrongModes`](@ref) is not kept.
 """
 function compile(
         p::Program;
