@@ -28,6 +28,24 @@ as its stages, `(destination, expression)` each, where its launches would be
 made and run. New arrays are then arrays of the host.
 """
 const LISTS_ONLY = Ref{Union{Nothing, Vector{Any}}}(nothing)
+const LISTS_LOCK = ReentrantLock()
+
+# Whether stages that store into `dests` and compute with `arrays`, those
+# included, compute nothing: all of `dests` are without elements, and the
+# stages are then no launch, as Julia computes nothing for them. An array
+# without elements among stages that store elements is an error: a product of
+# matrices without columns to multiply is all zeros in Julia, and the cores
+# have no kernel for that.
+function computes_nothing(dests, arrays)
+    any(isempty, arrays) || return false
+    all(isempty, dests) && return true
+    empty = first(Iterators.filter(isempty, arrays))
+    error(
+        "IRON: an array of size $(join(size(empty), " x ")) has no elements, in stages that store into arrays which \
+        have elements: the NPU computes with arrays that have elements. A product of matrices without columns to \
+        multiply is all zeros: fill its result on the host, and compute the other stages without it"
+    )
+end
 
 # A new array for the result of a stage.
 @inline fresh_array(::Type{T}, dims::Dims{N}) where {T, N} =
@@ -440,10 +458,12 @@ end
 
 function run_entry!(entry::Entry, r::Recorder)
     only = LISTS_ONLY[]
-    if only !== nothing
+    # A list of stages that store into arrays without elements has no
+    # launches either (see `computes_nothing`).
+    if only !== nothing || isempty(entry.launches::Vector{EntryLaunch})
         stages = recorded_stages(r)
         foreach(((dest, _),) -> dest.undefined = nothing, stages)
-        push!(only, stages)
+        only === nothing || @lock LISTS_LOCK push!(only, stages)
         return nothing
     end
     log = TRANSFORM_LOG[]
@@ -493,7 +513,10 @@ function make_entry(r::Recorder, world::UInt, @nospecialize(mode))
     forgotten = FORGOTTEN[]
     LISTS_ONLY[] === nothing || return Entry(world, forgotten, mode, copy(r.kinds), r.ints[1:r.n], EntryLaunch[], false)
     launches, fallback = try
-        scope_launches(recorded_stages(r))
+        stages = recorded_stages(r)
+        computes_nothing(NPUArray[dest for (dest, _) in stages], r.arrays) &&
+            return Entry(world, forgotten, mode, copy(r.kinds), r.ints[1:r.n], EntryLaunch[], false)
+        scope_launches(stages)
     catch e
         rethrow(at_lines(e, r.lines))
     end

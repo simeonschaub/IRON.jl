@@ -781,6 +781,9 @@ function run_launch!(launch::Launch, arrays::Vector{Any}, numbers::Vector{Any})
     return true
 end
 
+# The arrays that a statement stores into and computes with.
+statement_arrays(s::Statement) = NPUArray[s.dest, s.operands..., s.more..., (a for a in s.arguments if a isa NPUArray)...]
+
 # Run the `statements` in order, as the launches of their `schedule`. A launch
 # that turns out to have no plan has the statements from it on scheduled again,
 # into other launches. If a launch cannot be submitted, what the statements from it
@@ -791,6 +794,10 @@ function run_statements!(statements::Vector{Statement})
     dry === nothing || return record_dry!(dry, statements)
     collected = DEVICE_CODE[]
     collected === nothing || return collect_run!(collected, statements)
+    if computes_nothing(NPUArray[s.dest for s in statements], Iterators.flatten(statement_arrays(s) for s in statements))
+        foreach(s -> s.dest.undefined = nothing, statements)
+        return nothing
+    end
     done = 0
     try
         while done < length(statements)

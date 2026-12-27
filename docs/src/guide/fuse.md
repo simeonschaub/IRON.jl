@@ -81,6 +81,16 @@ host are errors when the function is first called, which name the line. Do
 these in the function that calls the fused one, before or after the call: a
 call is one list of stages, launched when it returns.
 
+`@device_code_npu`, `IRON.SharedDesign` and `IRON.shared` go around the call
+of a fused function, not into it.
+
+A product has two factors. For `A * B * C` write `A * BFloat16.(B * C)`,
+which says what the product in between is stored as. A stage computes with at
+most 14 arrays besides its result: write a longer expression as two
+statements. Stages that store into arrays without elements compute nothing,
+and their results are such arrays; an array without elements among stages
+that store elements is an error.
+
 An ordinary function that a fused function calls is part of it: its stages
 are stages of the fused function, whatever its size, with or without
 keywords, and whether it is given arrays of the NPU or makes them of arrays of
