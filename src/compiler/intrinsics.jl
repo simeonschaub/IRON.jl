@@ -260,6 +260,10 @@ end
 is_narrowed(value::IR.Value) =
     IR.is_op_res(value) && IR.name(IR.op_owner(value)) in ("aievec.srs", "arith.trunci")
 
+# Whether `value` is the constant zero of `Int32`.
+is_zero(kc::KernelContext, value::IR.Value) = IR.is_op_res(value) && IR.name(IR.op_owner(value)) == "arith.constant" &&
+    IR.getattr(IR.op_owner(value), "value") == float_or_int_attr(kc.ctx, Int32(0))
+
 # The signed lanes of `source`, which were narrowed, widened to those of `T`.
 # `aie-opt` of mlir-aie 1.5.0 takes a sign extension of narrowed lanes for the
 # widening that undoes the narrowing and replaces the two by the wide lanes
@@ -412,13 +416,13 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vsrs), 
     # every core with an SRS to nearest with halves upwards, for all the core
     # rounds. A core without an SRS that shifts sets it back (see
     # `emit_core_body!`).
-    shifted = SHIFTS_ROUNDED[]
-    (shifted === nothing || ops[3] === Int32(0)) || (shifted[] = true)
+    shifted, shift = SHIFTS_ROUNDED[], lookup!(kc, block, ops[3])
+    (shifted === nothing || is_zero(kc, shift)) || (shifted[] = true)
     return push_result!(
         block,
         create_op(
             "aievec.srs", loc(kc.ctx);
-            operands = IR.Value[lookup!(kc, block, ops[2]), lookup!(kc, block, ops[3])],
+            operands = IR.Value[lookup!(kc, block, ops[2]), shift],
             results = IR.Type[mlir_type(kc.ctx, T)],
             attributes = [IR.NamedAttribute("saturate", IR.Attribute(API.mlirUnitAttrGet(kc.ctx)))],
         ),

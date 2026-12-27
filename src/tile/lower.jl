@@ -121,6 +121,16 @@ function emit_part_offset!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
     return fixed == 0 ? computed : op_of(arith.addi, computed, lookup!(kc, block, fixed))
 end
 
+function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(constant_shift), ops)
+    what = "the `shift` of a `shift_round_saturate` of tiles"
+    shift = ops[1]
+    shift isa Integer || error(
+        "IRON: $what is not a constant, but it is part of the code of a core: write a number, or pass it in an `nt.Constant`"
+    )
+    0 <= shift <= 31 || error("IRON: $what is $shift: it is an integer from 0 to 31")
+    return lookup!(kc, block, Int32(shift))
+end
+
 function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(tile_view), ops)
     S = value_type(kc, ops[2])
     (T isa DataType && S isa DataType && S <: Tile) ||

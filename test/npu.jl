@@ -150,17 +150,28 @@ function product_transposed!(y, Wt, x, parts::Int, groups::Int, tiles, indexed)
 end
 
 # A product with a bias whose sums are of `S`, rounded in every step or exact, and results of `Int8`.
-function product_rounded!(y, W, x, b, parts::Int, tiles, ::Type{S}, turned) where {S}
+# The last tiles of the rows and columns end as `edge` says.
+function product_rounded!(y, W, x, b, parts::Int, tiles, ::Type{S}, turned, edge) where {S}
     tm, tn, Kp, shift, last = tiles
     j, i = nt.bid(1), nt.bid(2)
-    bias = nt.load(b, (i,), (tm,))
+    bias = nt.load(b, (i,), (tm,); edge)
     c = zeros(S, tm, tn) .+ (S === Int32 ? bias : shift_round_saturate.(S, bias, shift))
     for p in 1:parts
-        w = turned ? nt.load(W, (p, i), (Kp, tm))' : nt.load(W, (i, p), (tm, Kp))
-        xs = nt.load(x, (p, j), (Kp, tn))
+        w = turned ? nt.load(W, (p, i), (Kp, tm); edge = (:pad, edge))' : nt.load(W, (i, p), (tm, Kp); edge = (edge, :pad))
+        xs = nt.load(x, (p, j), (Kp, tn); edge = (:pad, edge))
         c = S === Int32 ? muladd(w, xs, c) : nt.muladd_rounded(w, xs, c; shift)
     end
-    nt.store(y, (i, j), S === Int8 ? c : shift_round_saturate.(Int8, c, last))
+    nt.store(y, (i, j), S === Int8 ? c : shift_round_saturate.(Int8, c, last); edge)
+    return nothing
+end
+
+# Rounded sums of a product as `Int8`, and as `BFloat16` beside them.
+function rounded_floats!(z, y, W, x, shifts)
+    index = (nt.bid(2), nt.bid(1))
+    w, xs = nt.load(W, (nt.bid(2), 1), (32, 64)), nt.load(x, (1, nt.bid(1)), (64, 32))
+    c = nt.muladd_rounded(w, xs, zeros(Int16, 32, 32); shift = shifts[1])
+    nt.store(y, index, shift_round_saturate.(Int8, c, shifts[2]))
+    nt.store(z, index, BFloat16.(Float32.(Int32.(c))))
     return nothing
 end
 
@@ -1634,7 +1645,7 @@ if npu_present()
                 b = rand(rng, Int32(-100):Int32(100), 128) .<< (S === Int32 ? 14 : shift)
                 y = NPUArray(zeros(Int8, 128, 4 * tn))
                 w = NPUArray(turned ? permutedims(W) : W)
-                @npu grid = (4, 128 ÷ tm) product_rounded!(y, w, NPUArray(x), NPUArray(b), 192 ÷ Kp, nt.Constant((tm, tn, Kp, shift, last)), S, nt.Constant(turned))
+                @npu grid = (4, 128 ÷ tm) product_rounded!(y, w, NPUArray(x), NPUArray(b), 192 ÷ Kp, nt.Constant((tm, tn, Kp, shift, last)), S, nt.Constant(turned), nt.Constant(:pad))
                 want = rounded_product(W, x, b, (Kp, shift, last), S)
                 @test Array(y) == want
                 # Limited to `Int8` or, before the last step, to `Int16`.
@@ -1645,8 +1656,34 @@ if npu_present()
             for S in (Int16, Int32)
                 shift, last = S === Int16 ? (9, 4) : (0, 13)
                 y = NPUArray(zeros(Int8, 32, 1056))
-                @npu grid = (4, 2) product_rounded!(y, NPUArray(W), NPUArray(x), NPUArray(b), 2, nt.Constant((16, 264, 32, shift, last)), S, nt.Constant(false))
+                @npu grid = (4, 2) product_rounded!(y, NPUArray(W), NPUArray(x), NPUArray(b), 2, nt.Constant((16, 264, 32, shift, last)), S, nt.Constant(false), nt.Constant(:pad))
                 @test Array(y) == rounded_product(W, x, b, (32, shift, last), S)
+            end
+            # Arrays that are no whole number of tiles.
+            W, x, b = rand(rng, Int8, 100, 150), rand(rng, Int8, 150, 118), rand(rng, Int32(-100):Int32(100), 100) .<< 9
+            for S in (Int8, Int16), edge in (:pad, :overlap), turned in (false, true)
+                last = S === Int8 ? 0 : 4
+                y = NPUArray(zeros(Int8, 100, 118))
+                w = NPUArray(turned ? permutedims(W) : W)
+                @npu grid = (4, 4) product_rounded!(y, w, NPUArray(x), NPUArray(b), 3, nt.Constant((32, 32, 64, 9, last)), S, nt.Constant(turned), nt.Constant(edge))
+                @test Array(y) == rounded_product(W, x, b, (64, 9, last), S)
+            end
+        end
+
+        # A core with a shift that rounds has every half of its `BFloat16` results round upwards,
+        # and one without rounds them to even, as the host does.
+        @testset "floats beside rounded sums" begin
+            rng = Xoshiro(2)
+            W, x = rand(rng, Int8, 128, 64), rand(rng, Int8, 64, 128)
+            is_half(v) = reinterpret(UInt32, v) & 0xffff == 0x8000
+            upwards(v) = is_half(v) ? reinterpret(BFloat16, (reinterpret(UInt32, v) >> 16) % UInt16 + UInt16(v > 0)) : BFloat16(v)
+            for (shifts, rounded) in ((5, 4) => upwards, (0, 0) => BFloat16)
+                z, y = NPUArray(zeros(BFloat16, 128, 128)), NPUArray(zeros(Int8, 128, 128))
+                @npu grid = (4, 4) rounded_floats!(z, y, NPUArray(W), NPUArray(x), nt.Constant(shifts))
+                c = shift_round_saturate.(Int16, Int32.(W) * Int32.(x), shifts[1])
+                @test Array(y) == shift_round_saturate.(Int8, Int32.(c), shifts[2])
+                @test count(upwards.(Float32.(c)) .!= BFloat16.(Float32.(c))) > 50
+                @test Array(z) == rounded.(Float32.(c))
             end
         end
 

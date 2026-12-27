@@ -791,7 +791,13 @@ struct ConvertTo{T} end
 
 # `shift_round_saturate.(T, x, shift)`, whose first argument is no operand.
 struct RoundTo{T} end
-@inline (::RoundTo{T})(x, shift) where {T} = shift_round_saturate(T, x, shift)
+@inline (::RoundTo{T})(x, shift::Integer) where {T} = shift_round_saturate(T, x, constant_shift(shift))
+
+# constant_shift(shift) -> Int32
+#
+# The `shift` of a `shift_round_saturate` of tiles, which is a constant from 0 to 31:
+# another one is an error when the kernel is compiled.
+@intrinsic constant_shift(shift::T)::Int32 where {T <: Integer}
 @inline Base.Broadcast.broadcasted(::TileStyle, ::typeof(shift_round_saturate), ::Base.RefValue{Type{T}}, x, shift) where {T} =
     Base.Broadcast.Broadcasted{TileStyle}(RoundTo{T}(), (x, shift))
 
@@ -845,10 +851,10 @@ ruled_type(::Type{T}, ::Type{U}, rest::Type...) where {T, U} = same_kind(T, U) ?
 
 # The operands `args` of the function `f`, whose element types as tiles are
 # `eltypes`, with the numbers converted. A shift count does not type the
-# result, and `copysign` and `flipsign` take the sign of their second operand
+# result, neither does that of `shift_round_saturate`, and `copysign` and `flipsign` take the sign of their second operand
 # only, so the numbers of these stay as they are, as does a number that `oftype`
 # converts to.
-const UNRULED = Union{typeof(<<), typeof(>>), typeof(>>>), typeof(copysign), typeof(flipsign)}
+const UNRULED = Union{typeof(<<), typeof(>>), typeof(>>>), typeof(copysign), typeof(flipsign), RoundTo}
 @inline ruled_args(f, args::Tuple, eltypes::Tuple) = map(x -> ruled_scalar(x, eltypes), args)
 @inline ruled_args(::UNRULED, args::Tuple{Any, Any}, ::Tuple) = args
 @inline ruled_args(::typeof(oftype), args::Tuple{Number, Any}, ::Tuple) = args

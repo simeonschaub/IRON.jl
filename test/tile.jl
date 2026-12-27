@@ -151,6 +151,14 @@ module TileKernels
         return acc .+ nt.extract(acc, (1, 1), (tm, tn))
     end
 
+    # `x` rounded to `Int8`, whole or a vector at a time.
+    function rounded!(y, x, n::Int, how, shift)
+        index = (nt.bid(1), nt.bid(2))
+        t = nt.load(x, index, (32, 16))
+        nt.store(y, index, shift_round_saturate.(Int8, how === :lanes ? t .+ t : t, how === :computed ? n : shift))
+        return nothing
+    end
+
     function int8_rounded!(y, W, x, n::Int, ::Type{S}, how, shift) where {S}
         w, xs = nt.load(W, (nt.bid(2), 1), (32, 64)), nt.load(x, (1, nt.bid(1)), (64, 16))
         c = zeros(S, 32, 16)
@@ -1359,6 +1367,17 @@ end
         @test_throws "is -1: it is an integer" rounded(Int8; shift = -1)
         @test_throws "is 2.0: it is an integer" rounded(Int8; shift = 2.0)
         @test_throws "with its tiles in strips of 8 rows only" rounded(Int8, :indexed)
+        # The shift of a rounding of tiles is a constant, as the vector unit takes it.
+        for T in (Int16, Int32), how in (:tile, :lanes)
+            function narrowed(how, shift)
+                kernel = IRON.tile_kernel(TileKernels.rounded!, Tuple{I8, nt.TileArray{T, 2}, Int, typeof(nt.Constant(how)), typeof(nt.Constant(shift))})
+                return IRON.generate_mlir(IRON.canonical_program(IRON.kernels_design([kernel])))
+            end
+            foreach(shift -> @test(occursin("aievec.srs", narrowed(how, shift))), (0, 31))
+            @test_throws "is 32: it is an integer from 0 to 31" narrowed(how, 32)
+            @test_throws "is -1: it is an integer from 0 to 31" narrowed(how, -1)
+            @test_throws "is not a constant, but it is part of the code of a core: write a number" narrowed(:computed, 0)
+        end
         # The words of an object in columns, and where they are in strips.
         for (rows, columns) in ((64, 16), (112, 64), (8, 8), (128, 64))
             n = rows * columns ÷ 4

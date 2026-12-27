@@ -156,7 +156,7 @@ const RoundedTile = Base.Broadcast.Broadcasted{TileStyle, <:Any, RoundTo{Int8}, 
 @inline function Base.copyto!(dest::Tile{Int8}, bc::RoundedTile)
     x, shift = bc.args
     (ndims(x) == 2 && size(x) == size(dest) && length(x) % ROUNDED_LANES == 0) || return copy_lanes!(dest, bc)
-    round_elements!(dest, x, Int32(shift))
+    round_elements!(dest, x, constant_shift(shift))
     return dest
 end
 
