@@ -1554,10 +1554,11 @@ end
 
 include("npu_present.jl")
 
-# The report with `program = true` compiles the kernel for a core, which needs
-# the tools and no device: it is here, and not among the tests on the NPU,
-# so that no build runs while the device is held.
-@testset "what a kernel compiles to" begin
+# The report with `program = true` compiles the kernel for a core every time,
+# which needs the tools and no device. So it is a test of the runs without
+# the NPU (`IRON_TEST_NPU=0`, or a machine without one), and left out of the
+# runs with it, which hold the device and are not to build while they do.
+npu_present() || @testset "what a kernel compiles to" begin
     # Arrays without a device buffer: nothing here is launched.
     on_host(A::Array{T, N}) where {T, N} = NPUArray{T, N}(nothing, A)
     y, x = on_host(zeros(BFloat16, 128, 64)), on_host(zeros(BFloat16, 128, 64))
