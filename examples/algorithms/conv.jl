@@ -24,10 +24,15 @@
 # in both directions is no part of a tile that a product can take, since the
 # rows of an image are no multiple of the 16 lanes of a vector.
 #
+# `conv_pooled!` is that form with a bias, `relu` and the pooling: its rows of
+# the result are whole vectors, which makes the pooling parts of tiles. It is a
+# prototype for what `conv` in `@fuse` could become.
+#
 #     IRON_RUN=1 julia --project=examples -t 4 examples/algorithms/conv.jl
 
 include(joinpath(@__DIR__, "common.jl"))
 import NNlib
+using NNlib: relu, conv, maxpool
 
 """
     conv_tiles!(y, w, x, sizes)
@@ -141,6 +146,101 @@ function patches_times(images, kernels, expected, B)
     return timed(launch), timed(total)
 end
 
+# The columns of `patches` for the elements of a kernel and channel `ci`, in the rows of row `row` of a block,
+# which is row `y` of the result: `R` positions from each offset of the image, whose rows are columns of `image`.
+filled_rows(patches, image, ci, y, row, ::Val{S}) where {S} = foldl(ntuple(identity, Val(S[1] * S[2])); init = patches) do patches, k
+    KW, KH, H, R = S
+    kh, kw = divrem(k - 1, KW)
+    nt.insert(patches, (row + 1, ci * KW * KH + k), identity.(nt.extract(image, (KW - kw, ci * H + y + KH - kh), (R, 1); step = (1, 1))))
+end
+"""
+    conv_pooled!(y, w, x, sizes, geometry)
+
+A convolution with a bias, `relu` and a max pooling of 2 x 2, as one product of
+tiles, for `sizes = (W, H, Cin, KW, KH, C, B, RI)` and
+`geometry = Val((KW, KH, H, R))`.
+
+- A row of the result is `R` positions, whole vectors (32 for 24, 16 for 8), so
+  that every other row and every other position are parts of tiles.
+- A row of an image is a column of `RI` rows of `x`, long enough for `R`
+  positions from each offset of a kernel.
+- `w` is the kernels as `reshape` gives them, `KW * KH * Cin` rows with a column
+  for each output channel, and the biases in one more row: `patches` has a
+  column of ones for it. The elements of a kernel are read in reverse while
+  `patches` is filled, as `NNlib.conv` turns its kernels round.
+- The pooling is the larger of each two rows, then of each two positions of a
+  row, which one round of shuffles puts next to each other. `relu` comes after
+  it, on a quarter of the elements, as it commutes with `max`.
+- A core has `1 / B` of the rows at a time. The result has `R ÷ 2` positions for
+  each pooled row, of which the host reads the first `OW ÷ 2`.
+"""
+function conv_pooled!(y, w, x, sizes, geometry)
+    W, H, Cin, KW, KH, C, B, RI = sizes         # `RI`: the rows of the tile that a row of an image is a column of
+    R = 16 * cld(W - KW + 1, 16)                # the positions of a row of the result, in whole vectors
+    rows = (H - KH + 1) ÷ B                     # the rows of the result in a block
+    P, K = R * rows, KW * KH * Cin
+    Q = (R ÷ 2) * (rows ÷ 2) * C                # the pooled results of a block
+    j = nt.bid(1)
+    image = reshape(nt.load(x, (1, j), (RI * H * Cin, 1)), RI, H * Cin)
+    weights = nt.load(w, (1, 1), (K + 1, C))
+    results = nt.Tile{BFloat16}(undef, Q, B)
+    for block in 0:(B - 1)
+        patches = nt.Tile{BFloat16}(undef, P, K + 1)
+        for ci in 0:(Cin - 1), row in 0:(rows - 1)
+            patches = filled_rows(patches, image, ci, block * rows + row, row, geometry)
+        end
+        # A column of ones, for the bias in the last row of the weights.
+        patches = nt.insert(patches, (1, K + 1), ones(BFloat16, P, 1))
+        sums = muladd(patches, weights, zeros(Float32, P, C))
+        # The larger of each two rows, then of each two positions of a row.
+        pairs = reshape(sums, 2R, (rows ÷ 2) * C)
+        tall = max.(nt.extract(pairs, (1, 1), (R, (rows ÷ 2) * C); step = (R, 1)), nt.extract(pairs, (2, 1), (R, (rows ÷ 2) * C); step = (R, 1)))
+        turned = permutedims(reshape(tall, 2, Q))
+        pooled = max.(max.(nt.extract(turned, (1, 1), (Q, 1)), nt.extract(turned, (1, 2), (Q, 1))), 0.0f0)
+        results = nt.insert(results, (1, block + 1), BFloat16.(pooled))
+    end
+    nt.store(y, (1, j), reshape(results, Q * B, 1))
+    return nothing
+end
+# `conv_pooled!` and the same with `@fuse`, which is `nt.conv!` with the function and the pooling in its
+# kernel, for `images`, `kernels` and a `bias` for each channel, in blocks of `1 / B` of the rows.
+function pooled(images, kernels, bias, B)
+    (W, H, Cin, N), (KW, KH, _, C) = size(images), size(kernels)
+    OW, OH = W - KW + 1, H - KH + 1
+    R, rows, K = 16 * cld(OW, 16), OH ÷ B, KW * KH * Cin
+    lanes = R % 32 == 0 ? 32 : 16
+    RI = lanes * cld(R + KW - 1, lanes)         # a part of `R` rows from each offset of a kernel lies within a column
+    Q = (R ÷ 2) * (rows ÷ 2) * C
+    weights = [reshape(kernels, K, C); permutedims(bias)]
+    padded = zeros(BFloat16, RI, H * Cin, N)
+    x, w, y = NPUArray(reshape(padded, :, N)), NPUArray(weights), NPUArray{BFloat16}(undef, Q * B, N)
+    sizes, geometry = nt.Constant((W, H, Cin, KW, KH, C, B, RI)), nt.Constant(Val((KW, KH, H, R)))
+    launch() = @npu grid = (N,) conv_pooled!(y, w, x, sizes, geometry)
+    REPORT && IRON.@device_code_tiles program = true grid = (N,) conv_pooled!(y, w, x, sizes, geometry)
+    result = zeros(BFloat16, OW ÷ 2, OH ÷ 2, C, N)
+    total() = begin
+        padded[1:W, :, :] .= reshape(images, W, H * Cin, N)
+        copyto!(x, reshape(padded, :, N))
+        launch()
+        got = reshape(Array(y), R ÷ 2, rows ÷ 2, C, B, N)
+        for block in 1:B
+            result[:, ((block - 1) * (rows ÷ 2) + 1):(block * (rows ÷ 2)), :, :] .= @view got[1:(OW ÷ 2), :, :, block, :]
+        end
+    end
+    total()
+    X, Wf, Bf = NPUArray(images), NPUArray(kernels), NPUArray(reshape(bias, 1, 1, C, 1))
+    Y = NPUArray{BFloat16}(undef, OW ÷ 2, OH ÷ 2, C, N)
+    fused() = @fuse Y .= BFloat16.(maxpool(relu.(conv(X, Wf) .+ Bf), (2, 2)))
+    fused()
+    CHECK || return
+    expected = BFloat16.(maxpool(relu.(conv(Float32.(images), Float32.(kernels)) .+ reshape(Float32.(bias), 1, 1, C, 1)), (2, 2)))
+    l, t, f = timed(launch), timed(total), timed(fused)
+    @printf(
+        "    pooled, with bias and `relu`, %dx%dx%d to %d, %d images: `patches * weights` launch %7.3f ms, with copies %7.3f ms; `@fuse` (`nt.conv!`) launch %7.3f ms; equal %s, `@fuse` %s; %6.0f cycles an image of a core (%d MHz)\n",
+        W, H, Cin, C, N, l.min, t.min, f.min, result == expected, Array(Y) == expected, l.min * 1.0e-3 * l.clock * 1.0e6 * 32 / N, l.clock,
+    )
+end
+
 function main(; N = 256, layers = (((28, 28, 1), (5, 5), 6, 3), ((12, 12, 6), (5, 5), 16, 1)))
     RUN || return println("conv: set IRON_RUN=1 to run it on the NPU")
     rng = Xoshiro(7)
@@ -179,6 +279,7 @@ function main(; N = 256, layers = (((28, 28, 1), (5, 5), 6, 3), ((12, 12, 6), (5
         @printf("    `nt.conv!`, the kernel written by hand: launch %8.3f ms\n", hand.min)
         product, with_copies = patches_times(images, kernels, BFloat16.(expected), B)
         @printf("    as `patches * weights`: launch %8.3f ms  with copies %8.3f ms\n", product.min, with_copies.min)
+        pooled(images, kernels, BFloat16.(rand(rng, -3:3, C)), Cin == 1 ? 3 : 2)
     end
     return nothing
 end
