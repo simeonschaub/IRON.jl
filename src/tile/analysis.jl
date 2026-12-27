@@ -495,6 +495,22 @@ for n in 0:MAX_ARGUMENTS
     @eval @inline kernel_entry(f::F, $(arguments...)) where {F} = f($((:(constant_value($a)) for a in arguments)...))
 end
 
+# The first call in `ir` whose result has no concrete type, as "the result of `f` at file:line",
+# or "" if there is none: what is computed from it is not compiled.
+function untyped_call(ir::RegionIR.IR)
+    found = ""
+    RegionIR.walk(ir) do op
+        isempty(found) || return
+        is_call(ir, op) || return
+        T = RegionIR.type(ir, RegionIR.result(ir, op))
+        (T === Union{} || T isa Core.Const || (T isa Type && (isconcretetype(T) || T <: Type))) && return
+        callee = RegionIR.callee(ir, op)
+        name = callee === nothing ? "a call" : "the result of `$(latest_string(something(callee)))`"
+        found = "$name at $(kernel_line(ir, op))"
+    end
+    return found
+end
+
 """
     tile_kernel_ir(f, argtypes) -> RegionIR.IR
 
@@ -630,9 +646,15 @@ function tile_kernel(@nospecialize(f), @nospecialize(argtypes); splice = nothing
         # Nothing after a call that throws is left of a kernel, its stores
         # neither: the call is the problem then.
         thrown = throwing_call(ir, (ir, op) -> " ($(kernel_line(ir, op)))")
+        # A `nt.store` of something whose type is not known is a call like any other.
+        unknown = isempty(thrown) ? untyped_call(ir) : ""
         push!(
             reader.problems,
-            isempty(thrown) ? "it stores nothing: a kernel has a `nt.store` for what it computes" : "it throws before it stores anything$thrown",
+            !isempty(thrown) ? "it throws before it stores anything$thrown" :
+                isempty(unknown) ? "it stores nothing: a kernel has a `nt.store` for what it computes" :
+                "none of its `nt.store`s is compiled, since the types of what they store are not known. The first value \
+                without a type that is known from the types of the arguments is $unknown: most often an index or a \
+                size that has to be a constant and is computed there",
         )
     end
     isempty(reader.problems) || throw(KernelError(kernel_problems(f, reader.problems)))

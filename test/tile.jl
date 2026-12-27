@@ -769,6 +769,17 @@ module TileKernels
         nt.store(y, (1, j), fill(t[1, 1], tiles))
         return nothing
     end
+    # A part at a step whose row is computed, which a core cannot read.
+    function part_at_computed_row!(y, x)
+        j = nt.bid(1)
+        t = nt.load(x, (1, j), (64, 1))
+        sums = zeros(Float32, 16, 1)
+        for v in 0:2
+            sums = sums .+ nt.extract(t, (16v + 3, 1), (16, 1); step = (1, 1))
+        end
+        nt.store(y, (1, j), sums)
+        return nothing
+    end
     # 16 lanes of `BFloat16`, half a register, for sums of `Float32`.
     wide_sum(part) = Float32.(part(2)) .+ Float32.(part(10)) .+ Float32.(part(20))
     # 64 lanes of `Int16`, two registers.
@@ -1617,6 +1628,12 @@ end
             @test occursin("broadcast", text) && count("memref.store", text) == 1
         end
         @test count("memref.store", first(split(code(Float32, (4, 1)), "aie.end"))) > 1
+    end
+
+    @testset "a kernel none of whose stores has a type" begin
+        @test_throws r"none of its `nt.store`s is compiled.*The first value without a type.*is .* at .*tile\.jl:\d+" IRON.tile_kernel(
+            TileKernels.part_at_computed_row!, Tuple{nt.TileArray{Float32, 2}, nt.TileArray{Float32, 2}},
+        )
     end
 
     @testset "code that does not fit a core is built again without unrolled loops" begin
