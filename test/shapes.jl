@@ -150,6 +150,9 @@ end
         write(joinpath(dir, "peano-opted_core.ll"), replace(triple, "aie2p" => "aie2") * both)
         @test IRON.mode_faults_message(dir) === nothing
         @test_throws "computes wrong values: here" throw(IRON.WrongModes("here"))
+        # What is kept on disk of a message has no file of the build.
+        @test IRON.kept_message("`vsrs.4x` needs 0, line 12 of /tmp/jl_1/core.s; also, `acq` after `rel`, line 3 of /tmp/jl_1/core.s") ==
+            "`vsrs.4x` needs 0; also, `acq` after `rel`"
     end
 end
 
