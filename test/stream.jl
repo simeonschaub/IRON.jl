@@ -216,6 +216,12 @@ end
         @test Array(b) == fill(Int32(6), 16) && syncs(x) == (2, 0)
     end
 
+    @testset "arrays without an NPU" begin
+        # An array without elements has no buffer, and opens no device.
+        @test size(NPUArray{Float32}(undef, 0, 4)) == (0, 4) && isempty(Array(NPUArray(Int32[])))
+        npu_present() || @test_throws "no NPU was found" NPUArray{Float32}(undef, 4)
+    end
+
     @testset "writing an array on the host without reading it" begin
         # With `read = false` nothing is synced from the device, and an array
         # without defined contents is taken and has them after.
