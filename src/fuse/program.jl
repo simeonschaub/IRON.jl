@@ -111,6 +111,13 @@ Base.Experimental.@overlay FusedMethodTable @inline flush!() = (program_runs(); 
 Base.Experimental.@overlay FusedMethodTable @inline synchronize() = (program_runs(); nothing)
 Base.Experimental.@overlay FusedMethodTable @inline synchronize(a) = (program_runs(); a)
 Base.Experimental.@overlay FusedMethodTable @inline host_sync!(a; write::Bool = false) = (program_runs(); nothing)
+# Nor print its launches or make or enter a shared design: those are for the
+# function that calls the fused one, and their code is that of the planner.
+@noinline program_plans() = PROGRAM_RESULT[]
+Base.Experimental.@overlay FusedMethodTable @inline device_code_npu(f; io::IO = stdout) = (program_plans(); nothing)
+Base.Experimental.@overlay FusedMethodTable @inline SharedDesign(f, base::Union{Nothing, SharedDesign} = nothing; compiling = missing) =
+    program_plans()::SharedDesign
+Base.Experimental.@overlay FusedMethodTable @inline shared(f, design::SharedDesign; strict::Bool = false) = (program_plans(); f())
 # Nor compute with an array of the host and one of the NPU: without this,
 # the product would be the generic one of the host, element by element.
 @noinline mixed_arrays(a, b) = PROGRAM_RESULT[]
@@ -638,7 +645,7 @@ end
 
 # The functions that the pass puts into the code or leaves there as they are.
 const PASS_FUNCTIONS = (
-    fuse_value, fuse_store!, program_reads, program_runs, other_dims, mixed_arrays, reshaped, uploaded, new_array, site_value!, site_store!,
+    fuse_value, fuse_store!, program_reads, program_runs, program_plans, other_dims, mixed_arrays, reshaped, uploaded, new_array, site_value!, site_store!,
     split_value!, whole_value!, joined_store!,
 )
 
@@ -720,6 +727,13 @@ function program_problems!(problems::Vector{String}, ir::RegionIR.IR, region::Re
                     problems, "the code at $line reads or writes an array on the host, or waits for the NPU: a fused \
                     function computes with sizes, integers and numbers only, and its launches are fixed before the NPU \
                     has computed. End the fused function before it, and call another after it"
+                )
+            elseif f === program_plans
+                push!(
+                    problems, "the code at $line prints the launches of an expression (`@device_code_npu`), or makes or \
+                    enters a shared design (`IRON.SharedDesign`, `IRON.shared`): a fused function is one list of \
+                    stages, and those are for the code around it. Do that in the function that calls the fused one, \
+                    with the call inside"
                 )
             elseif f in PURE_BUILTINS || thrown
             elseif f === nothing || (RegionIR.kind(ir, op) == k"julia.call" && !(f isa Core.Builtin))
@@ -1382,12 +1396,14 @@ The interpreter that infers a fused function: an [`IRONInterpreter`](@ref) with
 the methods of [`FusedMethodTable`](@ref) and `fused` set. A kernel is one
 function on a core, so its interpreter inlines every call. A fused function is host code around
 operations on arrays: the pass has to see every one of those, so a call that
-has to do with arrays of the NPU is inlined whatever its size, and every
-other call as Julia inlines it. A call has to do with them if the types of
-its arguments do, if what it returns does, or if a value in its code does
-(`makes_arrays`): a function that takes arrays of the host and makes them
-arrays of the NPU itself. Inlining all calls makes the code of a function
-that prints or iterates over untyped containers too large to compile.
+has to do with arrays of the NPU is inlined beyond the size that Julia
+inlines, up to `FUSED_INLINE_LIMIT` statements, and every other call as Julia
+inlines it. A call has to do with them if the types of its arguments do, if
+what it returns does, or if a value in its code does (`makes_arrays`): a
+function that takes arrays of the host and makes them arrays of the NPU
+itself. Inlining all calls makes the code of a function that prints or
+iterates over untyped containers too large to compile, and so does inlining
+code of any size that is given arrays, such as that which plans launches.
 """
 function FusedInterpreter(; world::UInt = Base.get_world_counter())
     table = CC.CachedMethodTable(CC.OverlayMethodTable(world, FusedMethodTable))
@@ -1407,20 +1423,35 @@ function CC.src_inlining_policy(
     src isa CC.MaybeCompressed || return src isa CC.IRCode
     CC.is_stmt_inline(stmt_flag) && return true
     CC.is_declared_noinline(src) && return false
-    return CC.is_inlineable(src) || concerns_arrays(mi.specTypes, 0) || makes_arrays(interp, mi, src)
+    CC.is_inlineable(src) && return true
+    code = inferred_source(interp, mi, src)
+    (concerns_arrays(mi.specTypes, 0) || makes_arrays(interp, mi, code)) || return false
+    return !(code isa Core.CodeInfo) || length(code.code) <= FUSED_INLINE_LIMIT
 end
 
-# Whether the code `src` of `mi`, as inferred for fused functions, returns a
-# value that has to do with arrays of the NPU, or holds one.
-function makes_arrays(interp::IRONInterpreter, mi::Core.MethodInstance, @nospecialize(src))
+# The most statements of a call that the pass inlines for the arrays it has
+# to do with. The functions of the examples have at most 150 with all that
+# they call; the code that plans a launch has thousands for each of its
+# functions, and inlined into one function it takes more than 10 GB of memory
+# to compile.
+const FUSED_INLINE_LIMIT = 4000
+
+# The code of `mi` as inferred for fused functions, from `src` as the
+# inlining is given it, or `nothing` if it is not to be had.
+function inferred_source(interp::IRONInterpreter, mi::Core.MethodInstance, @nospecialize(src))
+    src isa String || return src isa Core.CodeInfo ? src : nothing
+    ci = CC.get(CC.code_cache(interp), mi, nothing)
+    return ci === nothing ? nothing : CC._uncompressed_ir(ci, src)
+end
+
+# Whether `mi`, as inferred for fused functions with the code `code` (see
+# `inferred_source`), returns a value that has to do with arrays of the NPU,
+# or holds one.
+function makes_arrays(interp::IRONInterpreter, mi::Core.MethodInstance, @nospecialize(code))
     ci = CC.get(CC.code_cache(interp), mi, nothing)
     ci === nothing || !concerns_arrays(CC.widenconst(ci.rettype), 0) || return true
-    if src isa String
-        ci === nothing && return false
-        src = CC._uncompressed_ir(ci, src)
-    end
-    src isa Core.CodeInfo || return false
-    types = src.ssavaluetypes
+    code isa Core.CodeInfo || return false
+    types = code.ssavaluetypes
     types isa Vector{Any} || return false
     return any(T -> concerns_arrays(CC.widenconst(T), 0), types)
 end
