@@ -255,7 +255,7 @@ end
 # rows if `rows` (see `over_rows`), on `tile_columns()` columns. With `small`, code
 # that does not fit is made smaller, and slower, before that is thrown.
 function built_tile_design(kernels::Vector{TileKernel}; rows::Bool = over_rows(kernels), held::Int = 1, kept::Bool = false, small::Bool = false)
-    key = (map(kernel_identity, kernels)..., rows, kept, held, tile_columns(), small, UNROLL_BROADCASTS[])
+    key = (UNROLL_BROADCASTS[], map(kernel_identity, kernels)..., rows, kept, held, tile_columns(), small)
     # A build takes `aiecc` a while: only the tasks that ask for this design wait for it.
     return once!(TILE_DESIGNS, key) do
         design, compiled = fitting_design(kernels, small; rows, held, kept)
