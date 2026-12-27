@@ -213,6 +213,15 @@ function carry_tiles!(ir::RegionIR.IR)
         guarded = guard !== nothing && RegionIR.kind(ir, guard) == k"core.if"
         for (i, a) in enumerate(arguments)
             given = collect(Any, RegionIR.operands(ir, loop))[3 + i]
+            if tile(a) && given isa RegionIR.Absent
+                # A tile that every iteration makes anew without reading the
+                # one of before has no value to start with: the loop is in
+                # the branch of at least one iteration. It starts with a
+                # tile of its own, which the first iteration replaces.
+                own = RegionIR.add!(RegionIR.Builder(ir, RegionIR.before(loop); loc), k"nputile.tile"; types = (RegionIR.type(ir, a),))
+                RegionIR.setoperand!(ir, RegionIR.Use(loop, 3 + i), RegionIR.result(ir, own))
+                continue
+            end
             (tile(a) && tile(given)) || continue
             maker = RegionIR.def(ir, given)
             outside = guarded && !(maker isa RegionIR.ResultOf && parent(ir, maker.op) == home) &&

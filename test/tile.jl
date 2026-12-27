@@ -848,6 +848,20 @@ module TileKernels
         return nothing
     end
 
+    # A tile that every iteration of a loop makes anew, without reading the
+    # one of before, and that is used after the loop.
+    function made_anew!(y, x, w, repeats::Int, tiles)
+        j = nt.bid(1)
+        t, b = nt.load(x, (1, j), tiles), nt.load(w, (1, 1), (tiles[1], tiles[1]))
+        out = zeros(Float32, tiles)
+        for _ in 1:repeats
+            product = muladd(b, t, zeros(Float32, tiles))
+            out = product .+ product
+        end
+        nt.store(y, (1, j), out)
+        return nothing
+    end
+
     function muladd_of_floats!(y, x, tiles)
         t = Float32.(nt.load(x, (1, nt.bid(1)), tiles))
         nt.store(y, (1, nt.bid(1)), BFloat16.(muladd(t, t, t)))
@@ -1460,6 +1474,14 @@ end
         @test [(a.kind, a.arg, a.shape) for a in rows.accesses] == [(:load, 3, [32, 16]), (:store, 1, [32, 1]), (:store, 2, [32, 1])]
         @test occursin("convert a tile of another type first", kernel_error(() -> compiled(TileKernels.search_of_narrow!, Int32, BFloat16)))
         @test occursin("whose rows are a multiple of 16", kernel_error(() -> compiled(TileKernels.search_of_narrow!, Int32, Float32; tiles = (24, 16))))
+    end
+
+    @testset "a tile that a loop makes anew" begin
+        # The loop has no tile of before to start with, and is given one of its own.
+        ir = IRON.tile_kernel_ir(TileKernels.made_anew!, Tuple{nt.TileArray{Float32, 2}, A(2), A(2), Int, typeof(nt.Constant((32, 16)))})
+        starts = Any[]
+        IRON.RegionIR.walk(op -> string(IRON.RegionIR.kind(ir, op)) == "scf.for" && append!(starts, IRON.RegionIR.operands(ir, op, :init)), ir)
+        @test !isempty(starts) && !any(o -> o isa IRON.RegionIR.Absent, starts)
     end
 
     @testset "rows of a tile that are inserted" begin
@@ -2136,6 +2158,15 @@ if npu_present()
                 y = NPUArray{T}(undef, 64, 32)
                 quiet(() -> @npu grid = (4,) TileKernels.transposed!(y, x, nt.Constant((32, 16))))
                 @test Array(y) == permutedims(X)
+            end
+        end
+
+        @testset "a tile that a loop makes anew" begin
+            X, W = ints(32, 64), ints(32, 32)
+            y, x, w = NPUArray{Float32}(undef, 32, 64), NPUArray(X), NPUArray(W)
+            for repeats in (0, 1, 3)
+                quiet(() -> @npu grid = (4,) TileKernels.made_anew!(y, x, w, repeats, nt.Constant((32, 16))))
+                @test Array(y) == (repeats == 0 ? zeros(Float32, 32, 64) : 2 .* (Float32.(W) * Float32.(X)))
             end
         end
 
