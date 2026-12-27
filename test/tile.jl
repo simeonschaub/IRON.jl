@@ -519,6 +519,20 @@ module TileKernels
         return nothing
     end
 
+    # A first kernel may have its tile sizes written into it, so that no
+    # argument says that it is a kernel.
+
+    function fixed_tiles!(y, x)
+        j = nt.bid(1)
+        nt.store(y, (1, j), nt.load(x, (1, j), (32, 16)))
+        return nothing
+    end
+
+    function loads_on_host!(y, x)
+        nt.store(y, (1, 1), nt.load(x, (1, 1), (32, 16)))
+        return nothing
+    end
+
     # Tiles that reach past the end of an array, and what they hold there.
     function padded!(y, z, x, mode, tiles)
         j = nt.bid(1)
@@ -1462,6 +1476,29 @@ end
         @test second_kernel.id != first_kernel.id
         @test IRON.kernel_identity(second_kernel) != IRON.kernel_identity(first_kernel)
         @test IRON.core_plan_key(second_kernel, streams) != IRON.core_plan_key(first_kernel, streams)
+    end
+
+    @testset "the errors of a first kernel" begin
+        # Arrays without a device buffer: nothing here is launched.
+        on_host(A::Array{T, N}) where {T, N} = NPUArray{T, N}(nothing, A)
+        y, x = on_host(zeros(BFloat16, 64, 64)), on_host(zeros(BFloat16, 64, 64))
+        # A kernel with its tile sizes written into it and no grid is run as
+        # a program is, on the host.
+        for launch in (() -> @npu(TileKernels.fixed_tiles!(y, x)), () -> nt.report(devnull, TileKernels.fixed_tiles!, y, x))
+            message = kernel_error(launch)
+            @test occursin("`fixed_tiles!` calls `nt.bid` on the host, which a tile kernel does on a core", message)
+            @test occursin("it has no grid by default: launch it with `grid = (...)`", message)
+        end
+        @test occursin("`loads_on_host!` calls `nt.load` on the host", kernel_error(() -> @npu TileKernels.loads_on_host!(y, x)))
+        @test sprint(io -> nt.report(io, TileKernels.fixed_tiles!, y, x; grid = (4,))) != ""
+        # The language on the host, outside of a launch.
+        for (name, call) in (
+                "nt.bid" => () -> nt.bid(1), "nt.num_blocks" => () -> nt.num_blocks(1),
+                "nt.load" => () -> nt.load(x, (1, 1), (32, 16)), "nt.load" => () -> nt.load(x; index = (1, 1), shape = (32, 16)),
+                "nt.store" => () -> nt.store(y, (1, 1), x), "nt.eachtile" => () -> nt.eachtile(x, (32, 16)),
+            )
+            @test_throws "IRON: `$name` is called in a tile kernel, which runs on the cores of the NPU; it was called on the host" call()
+        end
     end
 
     @testset "the arguments of a launch" begin

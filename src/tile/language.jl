@@ -180,13 +180,24 @@ the view has to lie within it. `offset` may be known at run time only.
 
 # --- the language ------------------------------------------------------------------------
 
+# A function of the tile language that is called on the host: with an array of
+# the host, or, for a function that takes none, outside the code of a kernel.
+struct HostCall <: Exception
+    name::String
+end
+Base.showerror(io::IO, e::HostCall) = print(
+    io, "IRON: `", e.name, "` is called in a tile kernel, which runs on the cores of the NPU; it was called on the host. \
+    A kernel is launched with `@npu grid = (...) kernel(args...)`, or called with `@tile` in a program"
+)
+
 """
     nt.bid(axis) -> Int
 
 The index of the grid point a tile kernel computes along `axis` of the grid,
 from 1.
 """
-@inline bid(axis::Integer) = block_id(Int(axis))
+bid(axis::Integer) = throw(HostCall("nt.bid"))
+Base.Experimental.@overlay IRONMethodTable @inline bid(axis::Integer) = block_id(Int(axis))
 
 """
     nt.num_blocks(axis) -> Int
@@ -194,7 +205,8 @@ from 1.
 The extent of the grid of a launch along `axis`. It is known when a launch
 starts: it may be a loop bound, or anything computed from one.
 """
-@inline num_blocks(axis::Integer) = block_count(Int(axis))
+num_blocks(axis::Integer) = throw(HostCall("nt.num_blocks"))
+Base.Experimental.@overlay IRONMethodTable @inline num_blocks(axis::Integer) = block_count(Int(axis))
 
 @inline Base.size(a::TileArray, axis::Integer) = array_size(a, Int(axis))
 @inline Base.size(a::TileArray{T, N}) where {T, N} = ntuple(d -> array_size(a, d), Val(N))
@@ -316,6 +328,7 @@ end
 end
 @inline load(a::TileArray; index, shape, unsupported...) = load(a, index, shape; unsupported...)
 @inline load(v::TiledView; index, unsupported...) = load(v, index; unsupported...)
+load(::IRON.NPUArray, rest...; options...) = throw(HostCall("nt.load"))
 
 """
     nt.store(A, index, tile; edge = :pad) -> tile
@@ -354,6 +367,7 @@ end
 end
 @inline store(a::TileArray; index, tile, unsupported...) = store(a, index, tile; unsupported...)
 @inline store(v::TiledView; index, tile, unsupported...) = store(v, index, tile; unsupported...)
+store(::IRON.NPUArray, rest...; options...) = throw(HostCall("nt.store"))
 
 """
     nt.eachtile(A, shape; step = shape, padding_mode = nt.PaddingMode.Zero, edge = :pad, hold = 0)
@@ -374,6 +388,7 @@ keywords but `edge` and `hold` are cuTile.jl's.
     mode, ends = padding(padding_mode), edges(edge, Val(N))
     return TiledView{typeof(a), map(Int, shape), map(Int, step), padding(mode, ends), ends, Int(hold)}(a)
 end
+eachtile(::IRON.NPUArray, rest...; options...) = throw(HostCall("nt.eachtile"))
 
 # --- tiles as values --------------------------------------------------------------------
 
