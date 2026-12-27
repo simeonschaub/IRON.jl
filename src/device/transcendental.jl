@@ -842,10 +842,6 @@ Base.Experimental.@overlay IRONMethodTable Base.atan(y::BFloat16, x::BFloat16) =
 # place of the value, where that of the `Float32` lanes, rounded, is within half
 # of one.
 
-# Measured bound on the error of `exp`, `exp2` and `log` of `BFloat16` lanes,
-# over all of them, in units in the last place of the result.
-const SHORT_ERROR = 0.75
-
 # `2^y` rounded to a `BFloat16`, for `y` between the limits of `EXP2_RANGE`, with
 # the polynomial of `exp2_scaled`.
 function short_exp2(y::Vec{16, Float32})
