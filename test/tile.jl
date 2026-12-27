@@ -1918,7 +1918,8 @@ if npu_present()
         x = NPUArray{BFloat16}(undef, 64, 64)
         report = sprint(io -> nt.report(io, TileKernels.summed_with_column!, y, x, nt.Constant((32, 16)); grid = (4,)))
         @test occursin("is copied, 2048 bytes, to the tile that is kept of it", report)
-        y3 = NPUArray{BFloat16}(undef, 96, 64)
+        # A result of `Float32`: stored as `BFloat16` it is converted in the loop of the sum, and nothing is copied.
+        y3 = NPUArray{Float32}(undef, 96, 64)
         report = sprint(io -> nt.report(io, TileKernels.summed_and_used!, y3, NPUArray{BFloat16}(undef, 96, 64), nt.Constant((32, 16)); grid = (4,)))
         @test occursin("carries, at the end of every iteration: what it is computed from is used after it is made", report)
         # The report names the line of the broadcast and the line that reads its operand after it.
