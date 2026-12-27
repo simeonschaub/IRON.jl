@@ -1164,6 +1164,38 @@ function stage_values(ir::RegionIR.IR, stage::RegionIR.Op)
     )
 end
 
+"""
+    StageRead
+
+An `npu.stage` as the choice of its tile kernels reads it, taken from the IR
+once (see [`stage_read`](@ref)): its `info` ([`stage_info`](@ref)), and of a
+product the `types` of its outer values, under the names that `stage_values`
+gives the values: `a`, `b`, `dest`, and the vectors `arguments` and `more`.
+[`fused_stages`](@ref) and [`fused_launch`](@ref) try many tiles for the
+stages of a launch, and none of that reads the IR.
+"""
+struct StageRead
+    info::StageInfo
+    types::Union{Nothing, @NamedTuple{a::Any, b::Any, dest::Any, arguments::Vector{Any}, more::Vector{Any}}}
+end
+
+"""
+    stage_read(ir, stage) -> StageRead
+
+The `npu.stage` `stage` of `ir`, read for the choice of its tile kernels.
+"""
+function stage_read(ir::RegionIR.IR, stage::RegionIR.Op)
+    info = stage_info(ir, stage)
+    info.producer === :matmul || return StageRead(info, nothing)
+    values = stage_values(ir, stage)
+    type(v) = RegionIR.type(ir, v)
+    types = (;
+        a = type(values.a), b = type(values.b), dest = type(values.dest),
+        arguments = Any[type(v) for v in values.arguments], more = Any[type(v) for v in values.more],
+    )
+    return StageRead(info, types)
+end
+
 # Whether a template applies the function `f`: one of the elements, and of
 # whole columns.
 function template_applies(f::Epilogue)
@@ -2106,9 +2138,10 @@ function long_columns(M::Int, problem::Union{Nothing, String})
 end
 
 """
-    fused_stages(ir, stage, limit = typemax(Int), common = nothing; alone = true) -> Union{Nothing, Vector{FusedStage}}
+    fused_stages(read, limit = typemax(Int), common = nothing; alone = true) -> Union{Nothing, Vector{FusedStage}}
+    fused_stages(ir, stage, limit = typemax(Int), common = nothing; alone = true)
 
-The `npu.stage` `stage` of `ir` as calls of tile kernels, one after the other,
+The stage `read` (a [`StageRead`](@ref), or the `npu.stage` `stage` of `ir`) as calls of tile kernels, one after the other,
 or `nothing` if there are no tile kernels for it. Most stages are one call; a
 function of columns of more rows than a tile of the product holds is a second
 one, over the columns of what the first stores (see
@@ -2117,39 +2150,38 @@ have at most `limit` bytes: the smaller they are, the more kernels a design
 has room for (see [`fused_launch`](@ref)). `common` and `alone` are those of
 [`dense_forms`](@ref).
 """
-function fused_stages(ir::RegionIR.IR, stage::RegionIR.Op, limit::Int = typemax(Int), common = nothing; alone::Bool = true)
-    info = stage_info(ir, stage)
+function fused_stages(read::StageRead, limit::Int = typemax(Int), common = nothing; alone::Bool = true)
+    info = read.info
     wide_result(info.out) && error(
         "IRON: a stage stores elements of `$(latest_string(info.out))`, and the cores compute with at most 32 bits. \
         A number written as `0.1` is a `Float64` and makes the result one: write `0.1f0`, or convert in \
         the expression, as in `Float32.(...)`"
     )
-    info.producer === :conv && return fused_convolution(ir, stage, info, limit)
+    info.producer === :conv && return fused_convolution(info, limit)
     info.producer === :matmul || return @refused "it is no matrix product and no convolution"
     TA, TB = info.operands
-    values = stage_values(ir, stage)
-    type(v) = RegionIR.type(ir, v)
-    all(v -> type(v) <: Arr{<:Any, 2}, (values.a, values.b, values.dest)) ||
+    types = read.types
+    all(v -> v <: Arr{<:Any, 2}, (types.a, types.b, types.dest)) ||
         return @refused "the factors and the result of a product are matrices, and here one is a vector"
     A = TA === Int8 ? Int32 : BFloat16
     numbers = TA === Int8 ? Int32 : Union{BFloat16, Float32}
-    all(v -> type(v) <: Union{Arr{A, 1}, Arr{A, 2}, numbers}, values.arguments) || return @refused(
-        "its function takes $(join(("`$(latest_string(type(v) <: Arr ? Array{array_eltype(type(v)), type(v).parameters[2]} : type(v)))`" for v in values.arguments if !(type(v) <: Union{Arr{A, 1}, Arr{A, 2}, numbers})), ", ")), \
+    all(v -> v <: Union{Arr{A, 1}, Arr{A, 2}, numbers}, types.arguments) || return @refused(
+        "its function takes $(join(("`$(latest_string(v <: Arr ? Array{array_eltype(v), v.parameters[2]} : v))`" for v in types.arguments if !(v <: Union{Arr{A, 1}, Arr{A, 2}, numbers})), ", ")), \
         and next to a product of `$TA` the function takes vectors of `$A` along the rows and numbers of `$(TA === Int8 ? "Int32" : "BFloat16` or `Float32")`"
     )
     f = info.fused
     template_applies(f) || return @refused "its function does more than compute elements and reduce whole columns"
     if TILE_DRAFT[] !== nothing || shared_tiles() !== nothing
-        shared = fused_shared(ir, info, values, limit)
+        shared = fused_shared(info, types, limit)
         shared === nothing || return shared
     end
-    isempty(info.more) || return fused_sum(ir, info, values, limit, common)
+    isempty(info.more) || return fused_sum(info, types, limit, common)
     M, K, N = info.size
     check_column_bytes(info.out, M, "rows")
     is_grouped(TA) || check_column_bytes(TA, M, "rows")
     is_grouped(TB) || check_column_bytes(TB, K, "columns of its first factor")
     passes = Any[nothing]
-    apart = apart_pass(ir, stage)
+    apart = apart_pass(read)
     if column_rows(f) > (is_grouped(TA) ? BAND_ROWS : TALL_ROWS)
         # The columns are too long for a tile of the product: the cores that
         # compute it apply what the function does to single elements, and the
@@ -2176,7 +2208,7 @@ function fused_stages(ir::RegionIR.IR, stage::RegionIR.Op, limit::Int = typemax(
             isempty(passes) && return @refused long_columns(M, pass_problem(columns, M))
         end
     end
-    product = product_stage(ir, info, values, f)
+    product = product_stage(info, types, f)
     K = product.size[2]
     forms = product_forms(product, limit, common; alone)
     choices = [(pass, form) for pass in passes for form in forms]
@@ -2234,29 +2266,28 @@ struct ProductStage
 end
 
 """
-    product_stage(ir, info, values, f) -> ProductStage
+    product_stage(info, types, f) -> ProductStage
 
-The stage of one product with the outer `values` and the `info` of
-[`stage_info`](@ref), for the function `f` that its kernel applies: `info.fused`,
+The stage of one product with the `info` and the `types` of a
+[`StageRead`](@ref), for the function `f` that its kernel applies: `info.fused`,
 or what that does to single elements where a pass over the columns does the
 rest.
 """
-function product_stage(ir::RegionIR.IR, info::StageInfo, values, f)
-    type(v) = RegionIR.type(ir, v)
+function product_stage(info::StageInfo, types, f)
     TA, TB = info.operands
     M, K, N = info.size
     # An array is loaded in tiles, and a number is sent as a `Float32` (see `sent_number`).
-    tile_type(v) = type(v) <: Arr ? TileArray{array_eltype(type(v)), type(v).parameters[2]} : Float32
+    tile_type(v) = v <: Arr ? TileArray{array_eltype(v), v.parameters[2]} : Float32
     weights, weight_roles = operand_argument(TA, (M, K), :a; info.turned)
     columns, column_roles = operand_argument(TB, (K, N), :b)
-    arrays = Any[tile_type(values.dest), weights, columns]
-    arguments = Any[tile_type(v) for v in values.arguments]
+    arrays = Any[tile_type(types.dest), weights, columns]
+    arguments = Any[tile_type(v) for v in types.arguments]
     sizes = Dict{Any, Dims}(:dest => (M, N), :a => info.turned ? (K, M) : operand_size(TA, (M, K)), :b => operand_size(TB, (K, N)))
-    for (q, v) in enumerate(values.arguments)
-        type(v) <: Arr && (sizes[q] = type(v) <: Arr{<:Any, 1} ? (M,) : (M, 1))
+    for (q, v) in enumerate(types.arguments)
+        v <: Arr && (sizes[q] = v <: Arr{<:Any, 1} ? (M,) : (M, 1))
     end
     # Arrays of a row or a number for every row are on the stream of the weights.
-    beside = any(v -> type(v) <: Arr, values.arguments)
+    beside = any(v -> v <: Arr, types.arguments)
     # A transfer of the host moves whole 32-bit words, columns of `x` of an even
     # number of elements: an odd number of them is padded.
     TA === TB === BFloat16 && (K += isodd(K))
@@ -2364,10 +2395,9 @@ shared_parts(::Type{TA}, ::Type{TB}, K::Int, Kp::Int) where {TA, TB} =
 # The stage of `ir` with the outer `values`, whose `info` is given, as a call of
 # [`fused_shared!`](@ref): the kernel of a shared design for it, or one that a shared design
 # is to have. `nothing` where that template does not take it.
-function fused_shared(ir::RegionIR.IR, info::StageInfo, values, limit::Int)
+function fused_shared(info::StageInfo, outer, limit::Int)
     f = info.fused
     (has_reductions(f) || info.turned) && return nothing
-    type(v) = RegionIR.type(ir, v)
     M, K, N = info.size[1:3]
     TA, TB = info.operands
     plain = TA === TB === BFloat16
@@ -2388,9 +2418,9 @@ function fused_shared(ir::RegionIR.IR, info::StageInfo, values, limit::Int)
         push!(operands, Int)
         push!(counted, length(push!(roles, nothing)))
     end
-    tile_type(v) = type(v) <: Arr ? TileArray{array_eltype(type(v)), type(v).parameters[2]} : Float32
-    for (q, v) in enumerate(values.arguments)
-        type(v) <: Arr && (sizes[q] = type(v) <: Arr{<:Any, 1} ? (M,) : (M, 1))
+    tile_type(v) = v <: Arr ? TileArray{array_eltype(v), v.parameters[2]} : Float32
+    for (q, v) in enumerate(outer.arguments)
+        v <: Arr && (sizes[q] = v <: Arr{<:Any, 1} ? (M,) : (M, 1))
     end
     shared = shared_tiles()
     tried = shared === nothing ? draft_tiles(TA, TB, M, Ks, N, f, info.out, limit) :
@@ -2400,7 +2430,7 @@ function fused_shared(ir::RegionIR.IR, info::StageInfo, values, limit::Int)
         length(forms) == length(Ks) || continue
         parts = map((Kt, Kp) -> shared_parts(TA, TB, Kt, Kp), Ks, forms)
         (any(isnothing, parts) || !(tm == 16 || tm < M + 16)) && continue
-        types = Any[tile_type(values.dest), Int, Int, typeof(Constant(tiles)), Type{info.out}, operands..., map(tile_type, values.arguments)...]
+        types = Any[tile_type(outer.dest), Int, Int, typeof(Constant(tiles)), Type{info.out}, operands..., map(tile_type, outer.arguments)...]
         kernel = fused_kernel(flat_template(fused_shared!, types)..., f)
         (kernel !== nothing && launch_takes(kernel)) || continue
         stage = shared === nothing ? nothing : shared.stages[kernel_identity(kernel)]
@@ -2411,7 +2441,7 @@ function fused_shared(ir::RegionIR.IR, info::StageInfo, values, limit::Int)
         rows, groups = cld(M, tm), cld(N, CORE_ROWS * tn * wide)
         roles[2:3] = Any[RegionIR.Literal(n) for n in (over_bands ? groups : rows, wide)]
         roles[counted] = Any[RegionIR.Literal(n) for n in parts]
-        append!(roles, function_roles!(sizes, stage, length(values.arguments), M))
+        append!(roles, function_roles!(sizes, stage, length(outer.arguments), M))
         return FusedStage[FusedStage(placed, (CORE_ROWS, over_bands ? rows : groups), roles, sizes)]
     end
     return nothing
@@ -2485,16 +2515,15 @@ end
 # `fused_stages`. The tiles of weights of all terms have the rows that the
 # function needs and the most columns that a core holds of the widest
 # weights, or all their own if those are fewer.
-function fused_sum(ir::RegionIR.IR, info::StageInfo, values, limit::Int, common)
+function fused_sum(info::StageInfo, outer, limit::Int, common)
     f = info.fused
-    type(v) = RegionIR.type(ir, v)
     # Tiles in common with other stages, and a pass over long columns, are
     # those of single products.
     common === nothing || return @refused "a sum of products has no tiles in common with other stages"
     column_rows(f) <= TALL_ROWS || return @refused(
         "the function of a sum of products is one of whole columns of $(column_rows(f)) rows, and a tile holds at most $TALL_ROWS"
     )
-    all(v -> type(v) <: Arr{<:Any, 2}, values.more) || return @refused "the factors of a sum of products are matrices, and here one is a vector"
+    all(v -> v <: Arr{<:Any, 2}, outer.more) || return @refused "the factors of a sum of products are matrices, and here one is a vector"
     M, K, N = info.size[1:3]
     Ks = (K, info.terms...)
     # Columns of `x` of an odd number of elements are padded (see `fused_stages`).
@@ -2506,7 +2535,7 @@ function fused_sum(ir::RegionIR.IR, info::StageInfo, values, limit::Int, common)
     )
     heights = !plain ? typed_heights(TA, M, f) : has_reductions(f) ? (cld(column_rows(f), 16) * 16,) :
         filter(tm -> tm == 16 || tm < M + 16, (64, 32, 16))
-    tile_type(v) = type(v) <: Arr ? TileArray{array_eltype(type(v)), type(v).parameters[2]} : Float32
+    tile_type(v) = v <: Arr ? TileArray{array_eltype(v), v.parameters[2]} : Float32
     operands, roles = Any[], Any[:dest]
     sizes = Dict{Any, Dims}(:dest => (M, N))
     for (t, Kt) in enumerate(Ks)
@@ -2517,9 +2546,9 @@ function fused_sum(ir::RegionIR.IR, info::StageInfo, values, limit::Int, common)
             append!(roles, given)
         end
     end
-    append!(roles, eachindex(values.arguments))
-    for (q, v) in enumerate(values.arguments)
-        type(v) <: Arr && (sizes[q] = type(v) <: Arr{<:Any, 1} ? (M,) : (M, 1))
+    append!(roles, eachindex(outer.arguments))
+    for (q, v) in enumerate(outer.arguments)
+        v <: Arr && (sizes[q] = v <: Arr{<:Any, 1} ? (M,) : (M, 1))
     end
     # The tiles to try, `(tm, tn, forms)` each: those of the kernels of a
     # shared design, or else what a core may hold.
@@ -2553,7 +2582,7 @@ function fused_sum(ir::RegionIR.IR, info::StageInfo, values, limit::Int, common)
     end
     for (tm, tn, forms) in tried
         tiles = typeof(Constant((tm, tn, cld(M, tm) * tm, forms)))
-        types = Any[tile_type(values.dest), tiles, Type{info.out}, operands..., map(tile_type, values.arguments)...]
+        types = Any[tile_type(outer.dest), tiles, Type{info.out}, operands..., map(tile_type, outer.arguments)...]
         kernel = fused_kernel(flat_template(fused_sum_columns!, types)..., f)
         if kernel !== nothing && launch_takes(kernel)
             return FusedStage[FusedStage(kernel, (cld(N, tn),), copy(roles), sizes)]
@@ -2566,7 +2595,7 @@ end
 # call of a tile kernel: see `fused_stages`. A core takes as many images at a
 # time as it has room for, of the numbers that compute the fewest images
 # besides those of the batch.
-function fused_convolution(ir::RegionIR.IR, stage::RegionIR.Op, info::StageInfo, limit::Int)
+function fused_convolution(info::StageInfo, limit::Int)
     N, C = info.size[1][4], info.size[2][4]
     # The images that a launch computes: whole tiles, and four grid points. Of
     # those that compute as many, the most images a grid point that leave one
@@ -2809,10 +2838,11 @@ const NARROW_COLUMNS = 4
 const MIXED_STAGES = 4
 
 """
-    fused_launch(ir, members, infos; rows = nothing, before = nothing) -> Union{Nothing, Vector{Vector{FusedStage}}}
+    fused_launch(members, infos; rows = nothing, before = nothing) -> Union{Nothing, Vector{Vector{FusedStage}}}
+    fused_launch(ir, members, infos; rows = nothing, before = nothing)
 
-The stages `members` of `ir`, whose localized `infos` are given, as the calls
-of tile kernels of one launch, stage by stage; `nothing` if they are not one
+The stages `members` (each a [`StageRead`](@ref), or an `npu.stage` of `ir`),
+whose localized `infos` are given, as the calls of tile kernels of one launch, stage by stage; `nothing` if they are not one
 launch of tile kernels. They are if each is calls of tile kernels (see
 [`fused_stages`](@ref)), a launch has a host buffer for each of their arrays
 (see `arrays_share`), and the cores of one design have room for the kernels:
@@ -2832,21 +2862,21 @@ only those over columns: `nothing` if there is none of that kind. `before` is th
 launch of all of `members` but the last, if that is known: its tiles are tried first,
 as they are often the best ones here, which then leaves out most of the others.
 """
-function fused_launch(ir::RegionIR.IR, members::Vector{RegionIR.Op}, infos::Vector{StageInfo}; rows::Union{Nothing, Bool} = nothing, before = nothing)
+function fused_launch(members::Vector{StageRead}, infos::Vector{StageInfo}; rows::Union{Nothing, Bool} = nothing, before = nothing)
     # A core that narrows `Int8` rounds all its results as that does.
     allequal(info -> info.producer === :matmul && info.operands[1] === Int8, infos) ||
         return @refused "products of `Int8` share no launch with other stages"
-    apart = any(s -> apart_pass(ir, s), members)
+    apart = any(s -> apart_pass(s), members)
     (apart && length(members) > 1) &&
         return @refused "a product with a pass over its columns, which is a launch of its own, shares no launch with other stages"
     # Whether memory tiles keep the weights is up to all stages of a launch (see `launch_kept`), so
     # the estimates of several do not count on it.
     if length(members) > 1 && KEEP_SHARED[] !== false
-        return Base.ScopedValues.with(() -> fused_launch(ir, members, infos; rows, before), KEEP_SHARED => false)
+        return Base.ScopedValues.with(() -> fused_launch(members, infos; rows, before), KEEP_SHARED => false)
     end
     kernels_of(calls) = TileKernel[call.kernel for stage in calls for call in stage]
     function launch_calls(limit, common)
-        calls = [fused_stages(ir, s, limit, common; alone = length(members) == 1) for s in members]
+        calls = [fused_stages(s, limit, common; alone = length(members) == 1) for s in members]
         any(isnothing, calls) && return nothing
         calls = Vector{FusedStage}[calls...]
         return arrays_share(infos, calls) ? calls : nothing
@@ -2968,9 +2998,10 @@ const PASSES_APART = Dict{Any, Bool}()
 const PASSES_APART_LOCK = ReentrantLock()
 
 """
-    apart_pass(ir, stage) -> Bool
+    apart_pass(read) -> Bool
+    apart_pass(ir, stage)
 
-Whether the `npu.stage` `stage` of `ir` is two launches: its product, and then
+Whether the stage `read` (or the `npu.stage` `stage` of `ir`) is two launches: its product, and then
 the pass over the columns of the result (see [`fused_column_pass!`](@ref)), each
 on a design of its own.
 
@@ -2991,20 +3022,20 @@ its waits) than the two and loading their designs. `PASS_APART` sets it for a
 scope. A shared design has the kernels of all its launches, so there the two
 stay one launch.
 """
-function apart_pass(ir::RegionIR.IR, stage::RegionIR.Op)
-    info = stage_info(ir, stage)
+function apart_pass(read::StageRead)
+    info = read.info
     (has_pass(info) && shared_tiles() === nothing && TILE_DRAFT[] === nothing) || return false
     set = PASS_APART[]
     set === nothing || return set
     key = (
         info.operands, info.out, info.size, info.fused, info.turned,
-        Any[RegionIR.type(ir, v) for v in stage_values(ir, stage).arguments], tile_switches(),
+        read.types.arguments, tile_switches(),
     )
     found = @lock PASSES_APART_LOCK get(PASSES_APART, key, nothing)
     found === nothing || return found
     infos = first(localize([info]))
-    one = Base.ScopedValues.with(() -> fused_launch(ir, [stage], infos), PASS_APART => false, REFUSALS => nothing)
-    two = Base.ScopedValues.with(() -> fused_launch(ir, [stage], infos), PASS_APART => true, REFUSALS => nothing)
+    one = Base.ScopedValues.with(() -> fused_launch([read], infos), PASS_APART => false, REFUSALS => nothing)
+    two = Base.ScopedValues.with(() -> fused_launch([read], infos), PASS_APART => true, REFUSALS => nothing)
     # Without one launch of both, the two are apart, or the reason why not is that of the pass alone.
     apart = if one === nothing || two === nothing
         one === nothing
@@ -3042,23 +3073,33 @@ function launch_seconds(calls::Vector{Vector{FusedStage}})
 end
 
 """
-    narrow_launch(ir, members, infos, calls) -> Union{Nothing, Vector{Vector{FusedStage}}}
+    narrow_launch(members, infos, calls) -> Union{Nothing, Vector{Vector{FusedStage}}}
+    narrow_launch(ir, members, infos, calls)
 
 The stages `members` of products of a launch that [`fused_launch`](@ref) gives as
 `calls`, as those of a launch on `NARROW_COLUMNS` columns of the array, if that
 takes less by the estimate with the time to load its design: the NPU loads a design
 of fewer cores in less time. `nothing` otherwise.
 """
-function narrow_launch(ir::RegionIR.IR, members::Vector{RegionIR.Op}, infos::Vector{StageInfo}, calls::Vector{Vector{FusedStage}})
+function narrow_launch(members::Vector{StageRead}, infos::Vector{StageInfo}, calls::Vector{Vector{FusedStage}})
     (all(info -> info.producer === :matmul, infos) && shared_tiles() === nothing && TILE_DRAFT[] === nothing) || return nothing
     # The estimate is of one launch, which a product and a pass apart are not.
-    any(s -> apart_pass(ir, s), members) && return nothing
+    any(s -> apart_pass(s), members) && return nothing
     most = launch_seconds(calls) + load_time(tile_columns()) - load_time(NARROW_COLUMNS)
     return Base.ScopedValues.@with TILE_COLUMNS => NARROW_COLUMNS begin
-        narrow = fused_launch(ir, members, infos)
+        narrow = fused_launch(members, infos)
         narrow === nothing || launch_seconds(narrow) >= most ? nothing : narrow
     end
 end
+
+# These for the stages `members` of `ir`, each read once (see `stage_read`).
+fused_stages(ir::RegionIR.IR, stage::RegionIR.Op, limit::Int = typemax(Int), common = nothing; alone::Bool = true) =
+    fused_stages(stage_read(ir, stage), limit, common; alone)
+fused_launch(ir::RegionIR.IR, members::Vector{RegionIR.Op}, infos::Vector{StageInfo}; rows::Union{Nothing, Bool} = nothing, before = nothing) =
+    fused_launch(StageRead[stage_read(ir, s) for s in members], infos; rows, before)
+apart_pass(ir::RegionIR.IR, stage::RegionIR.Op) = apart_pass(stage_read(ir, stage))
+narrow_launch(ir::RegionIR.IR, members::Vector{RegionIR.Op}, infos::Vector{StageInfo}, calls::Vector{Vector{FusedStage}}) =
+    narrow_launch(StageRead[stage_read(ir, s) for s in members], infos, calls)
 
 # The least that the stage `info` takes by the estimate (see `dense_time`) in one of
 # `forms`, in seconds: `Inf` if there is none, and 0 if it is not one product.
