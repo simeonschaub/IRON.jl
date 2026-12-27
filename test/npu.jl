@@ -50,6 +50,24 @@ function narrows_one!(a::Tile{Int32, Tuple{64}}, b::Tile{Int32, Tuple{64}}, o::T
     return nothing
 end
 
+# Squares of `BFloat16` lanes, each rounded once, in a core that also narrows
+# integer lanes without a shift.
+function squares_and_narrows!(a::Tile{BFloat16, Tuple{32}}, b::Tile{Int32, Tuple{16}}, o::Tile{BFloat16, Tuple{48}})
+    x = vload(Vec{32, BFloat16}, a, 1)
+    vstore!(x * x, o, 1)
+    vstore!(Vec{16, BFloat16}(vsrs(Vec{16, Int16}, vload(Vec{16, Int32}, b, 1), Int32(0))), o, 33)
+    return nothing
+end
+
+# The same squares in a core that shifts integer lanes with `>>`, which rounds
+# down whatever the core's rounding is.
+function squares_and_shifts!(a::Tile{BFloat16, Tuple{32}}, b::Tile{Int32, Tuple{16}}, o::Tile{BFloat16, Tuple{48}})
+    x = vload(Vec{32, BFloat16}, a, 1)
+    vstore!(x * x, o, 1)
+    vstore!(Vec{16, BFloat16}(Vec{16, Int16}(vload(Vec{16, Int32}, b, 1) >> 1)), o, 33)
+    return nothing
+end
+
 # Sums that are narrowed to `Int16`, in "narrowed lanes that are widened again".
 clamped_to_16(x) = clamp(x, Int16)
 wrapped_to_16(x) = x % Int16
@@ -590,6 +608,24 @@ if npu_present()
             @test extrema(c) == (-128, 127)
         end
 
+        @testset "a narrowing without a shift leaves halves to the even" begin
+            # The square of 1 + k/16 with an odd k below 6 is half way between
+            # two `BFloat16`, at any power of two and with either sign.
+            a = BFloat16[[s * (1 + k / 16) * 2.0^j for k in (1, 3, 5) for s in (1, -1) for j in 0:4]; 1.5; 3.0]
+            b = Int32[-100, -64, -33, -6, -2, -1, 0, 1, 2, 5, 6, 50, 96, 100, 120, 3]
+            c = run_on_core(squares_and_narrows!, a, b, Tile{BFloat16, Tuple{48}}; stack_size = 4096)
+            @test c[1:32] == BFloat16.(Float32.(a) .^ 2)
+            @test c[33:48] == BFloat16.(b)
+        end
+
+        @testset "a shift of lanes leaves halves to the even and rounds down" begin
+            a = BFloat16[[s * (1 + k / 16) * 2.0^j for k in (1, 3, 5) for s in (1, -1) for j in 0:4]; 1.5; 3.0]
+            b = Int32[-101, -65, -33, -7, -3, -1, 0, 1, 2, 5, 7, 51, 97, 101, 121, 3]
+            c = run_on_core(squares_and_shifts!, a, b, Tile{BFloat16, Tuple{48}}; stack_size = 4096)
+            @test c[1:32] == BFloat16.(Float32.(a) .^ 2)
+            @test c[33:48] == BFloat16.(b .>> 1)
+        end
+
         @testset "narrowed lanes that are widened again" begin
             # `aie-opt` of mlir-aie 1.5.0 gives the lanes from before the
             # narrowing for these, unless IRON hides the narrowing from it.
@@ -945,6 +981,27 @@ if npu_present()
                 @test Array(h) == BFloat16.(max.(W * exact(X) .+ exact(v), 0))
                 W, X = Float32.(rand(rng, -2:2, 96, 64)), ints(64, 16)
                 @test Array(quiet(() -> make(W) * NPUArray(X))) == W * exact(X)
+            end
+            IRON.empty_plans!()
+        end
+
+        @testset "halves round to the even next to decoded weights" begin
+            # The decoding widens lanes of `Int8`, which must not change how
+            # the core rounds its `BFloat16` results.
+            IRON.empty_plans!()
+            W = Float32.(rand(rng, -2:2, 64, 64)) ./ 2
+            X = Float32.(rand(rng, -80:80, 64, 32))
+            wanted = BFloat16.(W * X)
+            rounded = count(i -> Float32(wanted[i]) != (W * X)[i], eachindex(wanted))
+            @test rounded > 100
+            for make in (
+                    W -> IRON.QuantizedMatrix{Packed{Microfloats.Float4_E2M1FN}}(W),
+                    W -> IRON.QuantizedMatrix{MX{Microfloats.Float6_E2M3FN}}(W),
+                    W -> IRON.QuantizedMatrix{MX{Int8}}(W),
+                )
+                a, x = make(W), NPUArray(BFloat16.(X))
+                @test Float32.(Array(a)) == W
+                @test Array(quiet(() -> @fuse BFloat16.(a * x))) == wanted
             end
             IRON.empty_plans!()
         end

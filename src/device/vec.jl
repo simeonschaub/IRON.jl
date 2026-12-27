@@ -168,10 +168,11 @@ result. See [`shift_round_saturate`](@ref) for the same on a number.
 
 How the vector unit rounds and whether it saturates are settings of the core, and
 a core whose program has a `vsrs` starts by making them these. They hold for
-everything the core rounds: its vector operations with `BFloat16` results round
-halves upwards as well, rather than to the nearest even value as in other cores.
-And a conversion of integer lanes to a narrower type, which elsewhere keeps the
-low bits, saturates in such a core.
+everything the core rounds: in a core with a `vsrs` whose shift is not a
+constant zero, vector operations with `BFloat16` results round halves upwards
+as well, rather than to the nearest even value as in other cores. And a
+conversion of integer lanes to a narrower type, which elsewhere keeps the low
+bits, saturates in a core with any `vsrs`.
 """
 @intrinsic vsrs(::Type{Vec{N, T}}, v::Vec{N, S}, shift::Int32)::Vec{N, T} where {N, T, S}
 
@@ -231,8 +232,8 @@ for a vector that fills a 512-bit register: 64 lanes of 8 bits, 32 of 16 or 16 o
 and there is no `>>>`.
 
 The shift is a pair of vector instructions, through an accumulator and the
-narrowing of [`vsrs`](@ref). A core with one therefore has the rounding of a core
-with a `vsrs`, also for its `BFloat16` results.
+narrowing of [`vsrs`](@ref). It rounds down however the core rounds, and
+leaves that as it is.
 """
 Base.:>>(a::Vec{N, T}, n::Integer) where {N, T} = vshr(a, Vec{N, T}(n))
 

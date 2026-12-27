@@ -293,6 +293,28 @@ function view_base(tile::IR.Value)
     return (tile, 0)
 end
 
+"""
+    SHIFTS_ROUNDED
+
+While the code of a core is generated, whether it has a `vsrs` that shifts, and
+so rounds halves upwards. `nothing` outside of a core.
+"""
+const SHIFTS_ROUNDED = Base.ScopedValues.ScopedValue{Union{Nothing, Base.RefValue{Bool}}}(nothing)
+
+# Make the core that `block` is code of round halves to even from here on (see
+# `rounding_setter`). Nothing in a kernel that is compiled on its own, for the
+# host, and nothing for a device whose setter is not known.
+function round_to_even!(ctx::IR.Context, block::IR.Block, device)
+    setter = rounding_setter(device)
+    (EXTERNAL_FUNCTIONS[] === nothing || setter === nothing) && return nothing
+    values = map((ROUNDING_REGISTER, ROUND_TO_EVEN)) do value
+        constant = arith.constant(; value = i32(value, ctx), location = loc(ctx))
+        push!(block, constant)
+        IR.result(constant, 1)
+    end
+    return external_call!(ctx, block, setter, IR.Value[values...], nothing)
+end
+
 # What a call of such a function is emitted as. It is a `func.call`, but the
 # verifier here cannot resolve the callee of one: the device that declares it is an
 # operation this context does not know, so not a symbol table to it. The module's

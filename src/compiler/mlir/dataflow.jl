@@ -654,7 +654,7 @@ end
 # paced by FIFO backpressure. Each iteration either acquires one tile per endpoint,
 # runs the kernel and releases them, or runs the worker's own program, which does
 # its acquiring and releasing itself.
-function emit_core_body!(ctx::IR.Context, @nospecialize(w::Worker), scratch::Vector{IR.Value})
+function emit_core_body!(ctx::IR.Context, @nospecialize(w::Worker), scratch::Vector{IR.Value}, device)
     body = IR.Block(IR.Type[], IR.Location[])
 
     lower = arith.constant(;
@@ -671,6 +671,30 @@ function emit_core_body!(ctx::IR.Context, @nospecialize(w::Worker), scratch::Vec
     push!(body, step)
 
     loop_body = IR.Block([IR.IndexType(; context = ctx)], [loc(ctx)])
+    shifted = Ref(false)
+    Base.ScopedValues.@with SHIFTS_ROUNDED => shifted emit_loop_body!(ctx, loop_body, w, scratch)
+    # `aiecc` makes a core with an `aievec.srs` round halves upwards, for all it
+    # rounds, its `BFloat16` results too. `aie-opt` makes such an operation of
+    # every narrowing of integer lanes and of a sign extension of lanes of
+    # `Int8`, as the decoding of weights in low precision has, none of which
+    # round. Unless a `vsrs` shifts, and so needs that rounding, the core rounds
+    # halves to even, as the host does. The register is set once, here: the
+    # compiler does not keep a setting in step with the operations around it.
+    shifted[] || round_to_even!(ctx, body, device)
+    push!(loop_body, scf.yield(IR.Value[]; location = loc(ctx)))
+    push!(
+        body, scf.for_(
+            IR.result(lower, 1), IR.result(upper, 1), IR.result(step, 1), IR.Value[];
+            region = region(loop_body), results = IR.Type[], location = loc(ctx),
+        )
+    )
+    push!(body, end_op(ctx))
+
+    return region(body)
+end
+
+# The code of one turn of the worker `w` of a core, into `loop_body`.
+function emit_loop_body!(ctx::IR.Context, loop_body::IR.Block, @nospecialize(w::Worker), scratch::Vector{IR.Value})
     if w.manual
         handles = Any[handle_type(ep, i) for (i, ep) in enumerate(w.endpoints)]
         argtypes = Tuple{handles..., w.scratch..., map(typeof, w.args)...}
@@ -692,16 +716,7 @@ function emit_core_body!(ctx::IR.Context, @nospecialize(w::Worker), scratch::Vec
             push!(loop_body, objectfifo_release_op(ctx, ep.fifo.name, ep.port, 1))
         end
     end
-    push!(loop_body, scf.yield(IR.Value[]; location = loc(ctx)))
-    push!(
-        body, scf.for_(
-            IR.result(lower, 1), IR.result(upper, 1), IR.result(step, 1), IR.Value[];
-            region = region(loop_body), results = IR.Type[], location = loc(ctx),
-        )
-    )
-    push!(body, end_op(ctx))
-
-    return region(body)
+    return nothing
 end
 
 # The buffer descriptor of one part of a host transfer: offset, length and the four
@@ -919,7 +934,7 @@ function generate_mlir(p::Program; canonicalize::Bool = true, ctx::IR.Context = 
         views = Dict{IR.Value, Tuple{IR.Value, Any}}()
         endpoints = Dict{String, String}(ep.fifo.name => kept_endpoint(ep.fifo, i) for ep in w.endpoints if ep.fifo.name in kept)
         body = Base.ScopedValues.with(EXTERNAL_FUNCTIONS => externals, STRUCTURED_KERNELS => structured, VIEW_BASES => views, KEPT_ENDPOINTS => endpoints) do
-            emit_core_body!(ctx, w, collect(IR.Value, scratch))
+            emit_core_body!(ctx, w, collect(IR.Value, scratch), p.device)
         end
         push!(device_body, core_op(ctx, tile, body; stack_size = w.stack_size))
     end

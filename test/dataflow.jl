@@ -377,7 +377,8 @@ end
     @test length(kept) == 1
     @test IRON.structured_kernel(w.kernel, argtypes) !== only(values(kept))
     @test count("vector.contract", mlir) == 4
-    @test !occursin("func.call", mlir)
+    # The cores call nothing but the setting of their rounding.
+    @test count("func.call", mlir) == count("callee = @$(IRON.rounding_setter(IRON.npu2))}", mlir) == 4
 
     # The sequence: A is one repeated transfer per column, B transfers carry tokens
     # and are awaited, host patterns become buffer descriptor dimensions.
@@ -393,7 +394,7 @@ end
 
     # The module is valid MLIR.
     ctx = context()
-    mod = parse(IR.Module, mlir; context = ctx)
+    mod = parse(IR.Module, verifiable(mlir); context = ctx)
     @test IR.verify(IR.Operation(mod))
 end
 
@@ -421,7 +422,7 @@ end
     @test count("col = 1 : i32, tile_type = 1 : i32", mlir) == 3
 
     ctx = context()
-    mod = parse(IR.Module, mlir; context = ctx)
+    mod = parse(IR.Module, verifiable(mlir); context = ctx)
     @test IR.verify(IR.Operation(mod))
 
     # The consumer type must be a tile of the same elements that divides the object.

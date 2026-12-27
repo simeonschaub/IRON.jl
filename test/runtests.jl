@@ -8,6 +8,12 @@ import DLFP8Types, Microfloats
 using Random: Xoshiro
 using Test
 
+# The text of a generated module with its calls of functions of the cores'
+# runtime under the name they are generated with. The verifier of a context
+# here cannot resolve the callee of a `func.call` in a device (see
+# `IRON.EXTERNAL_CALL`), and every core has such a call.
+verifiable(mlir::AbstractString) = replace(mlir, "\"func.call\"" => "\"$(IRON.EXTERNAL_CALL)\"")
+
 # A broadcast expression over a product or a convolution as the array that a
 # function such as `softmax` takes, not computed: `unevaluated.(W * x .+ b)`.
 struct NotComputed{X}
@@ -1760,7 +1766,7 @@ end
         # allowed -- they parse as opaque and print back identically.
         mlir = generate_mlir(add_one_program())
         ctx = context()
-        mod = parse(IR.Module, mlir; context = ctx)
+        mod = parse(IR.Module, verifiable(mlir); context = ctx)
         @test IR.verify(IR.Operation(mod))
         @test occursin("aie.objectfifo", string(IR.Operation(mod)))
     end

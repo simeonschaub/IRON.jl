@@ -288,7 +288,11 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vsrs), 
     )
     # `saturate` marks an SRS that is only right if it saturates, and `aiecc`
     # turns saturation on in a core that has one. It also sets the rounding of
-    # every core with an SRS to nearest with halves upwards.
+    # every core with an SRS to nearest with halves upwards, for all the core
+    # rounds. A core without an SRS that shifts sets it back (see
+    # `emit_core_body!`).
+    shifted = SHIFTS_ROUNDED[]
+    (shifted === nothing || ops[3] === Int32(0)) || (shifted[] = true)
     return push_result!(
         block,
         create_op(
