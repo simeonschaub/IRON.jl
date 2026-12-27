@@ -142,6 +142,10 @@ end
     """
     @test isempty(found(loop(set(0))))
     @test found(loop("nopv")) == [("vsrs.4x wh0, cml0, s1, srssign1", 0, ["0", "1"])]
+    # After a call the mode is not known, and through the loop its first instruction finds that too.
+    called = "\t$(set(0))\n\tmovxm\tls, #.LBB0_1\n\tmovxm\tle, #.L_LEnd0\n.LBB0_1:\n$narrow\n\tjl\t#f\n" *
+        "\tnop\t\n"^IRON.BRANCH_DELAY * ".L_LEnd0:\n\tnop\t\n"
+    @test found(called) == [("vsrs.4x wh0, cml0, s1, srssign1", 0, ["0", "?"])]
     # A store that narrows, and the way into an accumulator with its own register.
     @test found("\t$(set(1))\n\tvst.srs.4x\tcml0, s1, srssign1, [p0, dj0]\n") ==
         [("vst.srs.4x cml0, s1, srssign1, [p0, dj0]", 0, ["1"])]

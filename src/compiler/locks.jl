@@ -63,7 +63,9 @@ const OPTIMIZED_CODE = "peano-opted_"
 
 # The bundles of the `assembly` of a core, as `llc` prints it, the line of each, and for each
 # those that can run next: the one after it, through the delay slots of a branch what the
-# branch goes to, and from the end of a hardware loop its start.
+# branch goes to, and from the end of a hardware loop its start. `resumed` are the bundles
+# that run after a call returns: nothing leads to them here, as a call takes its time and
+# what it runs is not followed.
 function assembly_paths(assembly::AbstractString)
     bundles, lines, labels = String[], Int[], Dict{String, Int}()
     for (number, line) in enumerate(eachline(IOBuffer(assembly)))
@@ -78,7 +80,7 @@ function assembly_paths(assembly::AbstractString)
     end
     n = length(bundles)
     next = [i < n ? [i + 1] : Int[] for i in 1:n]
-    starts, ends = Int[], Int[]
+    starts, ends, resumed = Int[], Int[], Int[]
     for (i, bundle) in enumerate(bundles), part in eachsplit(bundle, ';')
         loop = match(r"\b(ls|le)\s*,\s*#([.\w$]+)", part)
         if loop !== nothing && haskey(labels, loop[2])
@@ -90,13 +92,14 @@ function assembly_paths(assembly::AbstractString)
         to = target === nothing ? nothing : get(labels, target[1], nothing)
         # A call takes longer than the distance, and so does what is after a return.
         after = branch[1] in ("j", "jl", "ret") ? Int[] : next[i + BRANCH_DELAY]
+        branch[1] == "jl" && i + BRANCH_DELAY < n && push!(resumed, i + BRANCH_DELAY + 1)
         next[i + BRANCH_DELAY] = to === nothing || to > n ? after : [after; to]
     end
     # The label of a hardware loop's end is at its last bundle.
     for (from, to) in zip(starts, ends)
         max(from, to) <= n && push!(next[to], from)
     end
-    return (; bundles, lines, next)
+    return (; bundles, lines, next, resumed)
 end
 
 """
@@ -204,7 +207,8 @@ function checked_compile(mlir_file; workdir, peano, flags, kwargs...)
         close === nothing || LOCK_FLAGS ⊆ added || append!(more, LOCK_FLAGS)
         modes === nothing || MODE_FLAGS ⊆ added || append!(more, MODE_FLAGS)
         if isempty(more)
-            close === nothing || throw(CloseLocks(close))
+            # Of a design that fails both checks, both is said.
+            close === nothing || throw(CloseLocks(modes === nothing || !modes.wrong ? close : "$close; also, $(modes.message)"))
             # What cannot be told from the code is taken to be right without the
             # pass that was seen to break it.
             (modes === nothing || !modes.wrong) && return built

@@ -19,6 +19,12 @@
 # every path, has to be the one its form needs. A design that fails is built again
 # with `MODE_FLAGS`. All of this file can go once the toolchain has a Peano that
 # keeps such writes apart.
+#
+# Two more registers are written the same way and are not followed, the sizes of
+# the lanes that `vpack` makes and `vunpack` reads (`crpacksize`, `crunpacksize`: 4
+# or 8 bits). Peano selects those instructions from its pack intrinsics alone, and
+# no core of IRON has them: it emits neither `aievec.pack` nor `aievec.unpack`, and
+# it has no lanes of 4 bits, so a core could ask for one size only.
 
 # What leaves that pass out for loops that do not ask for it; the pass after
 # register allocation still overlaps iterations, and it knows the registers.
@@ -67,12 +73,15 @@ not known to find the mode they need. `found` are the values that reach the
 instruction on any path, `"?"` for one that is not a constant written in this
 code. `needed` is the mode the instruction needs, or `nothing` where the code
 has instructions of the same form for both modes: those are listed too, since
-the assembly does not tell them apart.
+the assembly does not tell them apart. Nothing cheaper than following Peano's
+scheduling would: the instructions of the two modes have the same name and
+registers of the same kinds, and they are not in the order of the code.
 
-A write counts for the instructions after its cycle, as Peano places them.
+A write counts for the instructions after its cycle, as Peano places them, and
+after a call the mode is not known.
 """
 function mode_faults(assembly::AbstractString, ir::AbstractString)
-    (; bundles, lines, next) = assembly_paths(assembly)
+    (; bundles, lines, next, resumed) = assembly_paths(assembly)
     n = length(bundles)
     parts = [map(strip, split(bundle, ';')) for bundle in bundles]
     previous = [Int[] for _ in 1:n]
@@ -100,7 +109,7 @@ function mode_faults(assembly::AbstractString, ir::AbstractString)
         work = collect(1:n)
         while !isempty(work)
             i = popfirst!(work)
-            into = isempty(previous[i]) ? 4 : reduce(|, (leaving[p] for p in previous[i]); init = 0)
+            into = reduce(|, (leaving[p] for p in previous[i]); init = isempty(previous[i]) || i in resumed ? 4 : 0)
             out = written[i] == 0 ? into : written[i]
             (into == reaching[i] && out == leaving[i]) && continue
             reaching[i], leaving[i] = into, out
@@ -125,9 +134,11 @@ end
 What [`mode_faults`](@ref) finds in the cores that `aiecc` built in `workdir`
 and that are checked (see [`checked_code`](@ref)), whose assembly
 `close_locks_message` has written there: `nothing` if every
-instruction finds its mode. `wrong` says that an instruction finds a mode that
-is known not to be its own; without it the instructions only cannot be told
-apart.
+instruction finds its mode. `wrong` says that the mode an instruction needs is
+known and that it is not sure to find it: another one reaches it, or one that
+is not known. Without `wrong` the instructions only cannot be told apart, and
+such a design is built with `MODE_FLAGS` all the same and that code is kept,
+also where the first was right.
 """
 function mode_faults_message(workdir)
     for file in checked_code(workdir)
