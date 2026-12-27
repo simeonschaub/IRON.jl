@@ -196,9 +196,23 @@ kept_once(l::Link, elements::Int, repeat::Int) = repeat == 1 && kept_fits(l, ele
 # `elements`, which they take `repeat` times (see `kept_transfer!`).
 function kept_sends(l::Link, elements::Int, repeat::Int)
     kept_again(l, elements, repeat) && return sum(piece -> kept_times(repeat, piece) > 1 ? 2 : 1, 1:kept_pieces(repeat))
-    chunk = kept_room(l, 1)
-    rounds, left = divrem(elements * repeat, 2 * chunk)
+    return ring_sends(elements * repeat, ring_chunk(l, elements * repeat))
+end
+
+# What is not kept goes through both halves in turns, a chunk of whole objects through each: how
+# many tasks `total` elements take that way, and the chunk. It is as much as a half has room
+# for, or the largest of more than half of that which leaves nothing over, where that takes fewer
+# tasks: what is left over needs a task and buffer descriptors of its own.
+function ring_sends(total::Int, chunk::Int)
+    rounds, left = divrem(total, 2 * chunk)
     return cld(rounds, TASK_RUNS) + cld(left, chunk)
+end
+function ring_chunk(l::Link, total::Int)
+    room, object = kept_room(l, 1), length(tiletype(only(l.outputs)))
+    even = findfirst(chunk -> total % (2 * chunk) == 0, room:-object:(room ÷ 2 + 1))
+    even === nothing && return room
+    chunk = room - (even - 1) * object
+    return ring_sends(total, chunk) < ring_sends(total, room) ? chunk : room
 end
 
 # The same for `transfers`, each `(elements, repeat)`, that recur one round after the other: some
@@ -251,11 +265,12 @@ function kept_transfer!(p::KeptProgram, elements::Int, repeat::Int, next = Tuple
     # Both halves in turns, as often as that is, and what is left.
     total = elements * repeat
     total % object == 0 || error("IRON: a transfer on \"$(only(l.inputs).name)\" is not a whole number of its objects")
+    chunk = ring_chunk(l, total)
     rounds, left = divrem(total, 2 * chunk)
     while rounds > 0
         n = min(rounds, TASK_RUNS)
         count_full!(p, 1)
-        foreach(way -> start_ring!(out, p, way, n), (:recv, :last))
+        foreach(way -> start_ring!(out, p, way, chunk, n), (:recv, :last))
         rounds -= n
     end
     while left > 0
@@ -298,13 +313,13 @@ function start_send!(out, p::KeptProgram, way::Symbol, pieces::Vector{NTuple{3, 
     )
 end
 
-# Start `rounds` rounds of a chunk through each half.
-function start_ring!(out, p::KeptProgram, way::Symbol, rounds::Int)
+# Start `rounds` rounds of `chunk` elements through each half.
+function start_ring!(out, p::KeptProgram, way::Symbol, chunk::Int, rounds::Int)
     name, half = only(p.link.inputs).name, kept_half(p.link)
     return start!(
-        out, p, (:ring, way, p.half, rounds), function (task)
+        out, p, (:ring, way, p.half, chunk, rounds), function (task)
             bds = map((p.half, 1 - p.half)) do slot
-                descriptors = kept_descriptors(p.link, way, slot * half, kept_room(p.link, 1))
+                descriptors = kept_descriptors(p.link, way, slot * half, chunk)
                 map(enumerate(descriptors)) do (i, bd)
                     first_one, last_one = i == 1, i == length(descriptors)
                     way === :recv || return (bd, ("full", 1), ("space", 1))

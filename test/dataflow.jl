@@ -564,7 +564,7 @@ end
     # At what a lock counts to for two pieces, and one more, which the host sends again.
     @test repeats(kept(1024, 32)) == [31, 32] && repeats(kept(1024, 33)) == [31, 2, 33]
     # At what the queue of the channel takes, and one more, which the host sends every time.
-    @test repeats(kept(1024, 64)) == [31, 31, 2, 64] && repeats(kept(1024, 65)) == [16, 16, 65, 65]
+    @test repeats(kept(1024, 64)) == [31, 31, 2, 64] && repeats(kept(1024, 65)) == [20, 20, 65, 65]
     let link = only(kept(1024, 5).runtime.links)
         for repeat in 1:200, elements in (512, 1024 * 16, 1024 * 48, 1024 * 128)
             program = IRON.KeptProgram(link)
@@ -574,6 +574,14 @@ end
             started == IRON.kept_sends(link, elements, repeat) <= IRON.CHANNEL_QUEUE || error("$elements elements $repeat times: $started tasks")
         end
         @test IRON.kept_sends(link, 1024 * 16, 64) == IRON.CHANNEL_QUEUE
+    end
+    # What does not fit goes through the halves in chunks that leave nothing over: here of 48 of
+    # the 55 objects that a half has room for.
+    let link = only(kept(1024, 5; bytes = 2 * 56 * 512 - 1024).runtime.links), object = 512
+        @test IRON.kept_room(link, 1) == 55 * object && IRON.ring_chunk(link, 384 * object) == 48 * object
+        @test IRON.kept_sends(link, 192 * object, 2) == 1 && IRON.kept_descriptors_used(link, [(192 * object, 2)]) == (received = 4, sent = 2)
+        # As much as there is room for where nothing else is as few tasks.
+        @test IRON.ring_chunk(link, 2 * 55 * object) == IRON.ring_chunk(link, 383 * object) == 55 * object
     end
     @test_throws "memory tile's, and a channel takes 5 at once" IRON.generate_sequence(kept(24576, 256))
     let program = IRON.KeptProgram(only(kept(1024, 5).runtime.links))

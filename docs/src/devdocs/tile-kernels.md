@@ -332,7 +332,7 @@ estimate of their time (`held_forms`).
 Memory tiles of such a design can also keep what the cores of a column share,
 the weights of a product, and send it for every group of columns while the host
 sends it once (`TileDesign.kept`, and [`link!`](@ref) with `kept`). Their buffer is what
-the other streams leave, in two halves in memory banks of their own: a band of
+the other streams leave, in two halves: a band of
 weights arrives in one while the band before it is sent from the other. How
 long a band is and how often it is sent is not part of the design, since the
 sequence of a launch programs the memory tiles. `launch_kept` compares what that

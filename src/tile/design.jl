@@ -108,8 +108,8 @@ end
 
 # The memory of a memory tile, in bytes.
 const MEMORY_TILE_BYTES = 512 * 1024
-# A bank of it: a transfer that writes one does not wait for those of the others.
-const MEMORY_TILE_BANK = 64 * 1024
+# What the halves of a buffer that keeps what a column shares are whole numbers of.
+const KEPT_BLOCK = 1024
 
 # The bytes that a memory tile needs which has the stream of a row, in objects of
 # `row` bytes, besides those of its column: two objects of each, of `shared` bytes
@@ -119,12 +119,15 @@ memory_tile_bytes(s::CoreStreams, held::Int) =
     memory_tile_bytes(held * chunk_bytes(s, OWN_STREAM), chunk_bytes(s, SHARED_STREAM), chunk_bytes(s, OUT_STREAM))
 
 # The bytes that a memory tile has for what the cores of a column share, beside the stream of
-# a row and the results: two halves of whole banks, since one half is written while the other is
-# read, or 0 if there is no room for them or a half does not have an object.
+# a row and the results: two halves, since one is written while the other is read, or 0 if there
+# is no room for them or a half does not have an object. Halves of whole banks of the memory are
+# not faster, and leave less room: the weights of 4608x4224x4224 in tiles of (64, 88, 128) with
+# results of `Int32` only fit without, and the product took 5.4 ms with them kept on NPU2 (Strix), and
+# 8.7 with them sent for every group.
 kept_bytes(s::CoreStreams, held::Int) =
     kept_bytes(held * chunk_bytes(s, OWN_STREAM), chunk_bytes(s, SHARED_STREAM), chunk_bytes(s, OUT_STREAM))
 function kept_bytes(row::Int, shared::Int, out::Int)
-    half = max(MEMORY_TILE_BYTES - memory_tile_bytes(row, 0, out), 0) ÷ (2 * MEMORY_TILE_BANK) * MEMORY_TILE_BANK
+    half = max(MEMORY_TILE_BYTES - memory_tile_bytes(row, 0, out), 0) ÷ (2 * KEPT_BLOCK) * KEPT_BLOCK
     return half < shared ? 0 : 2 * half
 end
 

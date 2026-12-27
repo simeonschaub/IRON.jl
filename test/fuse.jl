@@ -972,6 +972,8 @@ end
     # Parts in host memory are as many runs as they have elements apart.
     @test IRON.part_runs([(128, 2048), (64, 1)]) == 128 && IRON.part_runs([(2, 100000), (128, 64), (64, 1)]) == 2
     @test IRON.part_runs([(4, 9), (8, 1), (1, 5)]) == 4 && IRON.part_runs([(64, 2)]) == 64 && IRON.part_runs([(3, 999), (256, 1)], 128) == 6
+    # Halves of a memory tile are not whole banks, which these weights would not fit.
+    @test IRON.int8_kept_bytes(IRON.DenseForm(64, 88, 128, :groups, 128, 384), 4) == 276480 >= 64 * 4224
     # Such a form goes right before the one without, where the estimate says that
     # it pays and the rows of `x` are whole objects of the memory tile.
     of_bytes(M, K, N; out = 4) = IRON.typed_forms(Int8, Int8, M, K, N, nothing, typemax(Int); out)
