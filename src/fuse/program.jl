@@ -244,18 +244,42 @@ Base.show(io::IO, ::Site{T, L}) where {T, L} = (print(io, "stage "); show_tree(i
 # --- what the compiled code calls ---------------------------------------------------------------
 
 # The arrays that a function keeps between calls, of one task: one for every
-# slot, as a stage runs once in a call.
-struct Kept
-    arrays::Vector{Union{Nothing, NPUArray}}
+# slot, as a stage runs once in a call. `lock` is held while one is looked at:
+# `empty_plans!` releases them from another task (see `forget_kept!`).
+mutable struct Kept
+    const arrays::Vector{Union{Nothing, NPUArray}}
+    const lock::Threads.SpinLock
 end
-Kept(slots::Int) = Kept(Union{Nothing, NPUArray}[nothing for _ in 1:slots])
+function Kept(slots::Int)
+    k = Kept(Union{Nothing, NPUArray}[nothing for _ in 1:slots], Threads.SpinLock())
+    @lock ALL_KEPT_LOCK push!(ALL_KEPT, WeakRef(k))
+    return k
+end
+# Those of all tasks and functions, while they exist.
+const ALL_KEPT = WeakRef[]
+const ALL_KEPT_LOCK = ReentrantLock()
 
 function kept!(k::Kept, slot::Int, ::Type{T}, dims::Dims{N}) where {T, N}
-    a = k.arrays[slot]
+    a = @lock k.lock k.arrays[slot]
     (a isa NPUArray{T, N} && size(a) == dims) && return a
     # Another size than the call before: the old array stays with the
     # launches that still use it.
-    return k.arrays[slot] = fresh_array(T, dims)
+    a = fresh_array(T, dims)
+    @lock k.lock k.arrays[slot] = a
+    return a
+end
+
+# Let go of the arrays that functions keep between calls: the next call of
+# each makes new ones, and a launch under way has its arrays itself.
+function forget_kept!()
+    @lock ALL_KEPT_LOCK begin
+        filter!(w -> w.value !== nothing, ALL_KEPT)
+        for w in ALL_KEPT
+            k = w.value
+            k isa Kept && @lock k.lock fill!(k.arrays, nothing)
+        end
+    end
+    return nothing
 end
 
 # The stage of `site` with the result in a new array, or with `slot > 0` in one
@@ -1765,14 +1789,15 @@ function forget_compiled!()
     return nothing
 end
 # Forget the lists of launches of all compiled code, with their designs (see
-# `empty_plans!`). A list that is being made then is told by `FORGOTTEN`.
+# `empty_plans!`, which has made them old before). Not with `PLANS_LOCK` held:
+# the lock of a list is taken before it.
 function forget_lists!()
-    Threads.atomic_add!(FORGOTTEN, 1)
     for slot in values(@atomic CODE_TABLE.slots)
         code = slot[]
         code isa FusedCode && forget!(code.program)
     end
     forget!(LONE_STAGES)
+    forget_kept!()
     return nothing
 end
 # How often a fused function was compiled, for tests.

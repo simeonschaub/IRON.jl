@@ -527,6 +527,13 @@ end
 # (see `plan_key`). `PLANS_LOCK` is held while one of them is looked at or
 # changed, and while a schedule is worked out, which takes no build. It is not
 # held while a plan or a design is made (see `once!`).
+#
+# The order of the locks, each taken only with those before it held: the lock
+# of the lists of a fused function (`FusedProgram`), the lock of a launch of a
+# list (`EntryLaunch`) or of a plan, `PLANS_LOCK`, the locks of single tables
+# (`TILE_KERNELS_LOCK`, `FUSED_WORLDS_LOCK`, `RECORDED_LOCK`,
+# `STRUCTURED_LOCK`, `EPILOGUES_LOCK`), and then those of the runtime:
+# `DEVICE_LOCK`, the lock of a work, `STATE_LOCK` (see `stream.jl`).
 const SCHEDULES = Dict{Any, Vector{Launch}}()
 const PLANS = Dict{Any, Any}()
 const PLANS_LOCK = ReentrantLock()
@@ -932,8 +939,13 @@ function empty_plans!()
         @lock FUSED_WORLDS_LOCK empty!(FUSED_WORLDS)
         @lock RECORDED_LOCK empty!(RECORDED)
         @lock STRUCTURED_LOCK empty!(STRUCTURED)
-        # The lists of launches of compiled fused functions (`fuse/transform.jl`).
-        forget_lists!()
+        # The lists of launches of compiled fused functions are old from
+        # here on (`fuse/transform.jl`): one that is being made now, with
+        # plans of before, is not kept.
+        Threads.atomic_add!(FORGOTTEN, 1)
     end
+    # They are emptied without `PLANS_LOCK`: a task that makes a list holds
+    # the lock of the list and takes `PLANS_LOCK` for its schedule.
+    forget_lists!()
     return nothing
 end
