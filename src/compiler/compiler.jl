@@ -281,6 +281,18 @@ buffer. It is `nothing` while a kernel is compiled outside a design.
 """
 const VIEW_BASES = Base.ScopedValues.ScopedValue{Union{Nothing, Dict{IR.Value, Tuple{IR.Value, Any}}}}(nothing)
 
+# The buffer that the tile `tile` is in and the offset of its first element there (see
+# `VIEW_BASES`). A tile that is no view is a buffer of its own. The type of a view that does not
+# start with its buffer says so (see `view_type`), and one that is not known to be a view, as
+# where a loop or a branch gave it, is an error: its offset would be lost.
+function view_base(tile::IR.Value)
+    views = VIEW_BASES[]
+    views !== nothing && haskey(views, tile) && return views[tile]
+    occursin("strided<", string(IR.type(tile))) &&
+        throw(KernelError("the place of a view of a tile is not known here: use the view where it is made"))
+    return (tile, 0)
+end
+
 # What a call of such a function is emitted as. It is a `func.call`, but the
 # verifier here cannot resolve the callee of one: the device that declares it is an
 # operation this context does not know, so not a symbol table to it. The module's

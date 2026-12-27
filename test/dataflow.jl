@@ -29,6 +29,16 @@ function misaligned_load(a::Tile{Int8, Tuple{8, 16, 2}}, c::Tile{Int32, Tuple{8,
     return nothing
 end
 
+# Copies one of two parts of `a`, through a cursor or not: a branch gives the view, so where it
+# is in `a` is lost.
+function chosen_view!(a, b, Cursor)
+    part = Tile{Int32, Tuple{16}}
+    v = b[1] > 3 ? IRON.tile_view(part, a, 16) : IRON.tile_view(part, a, 32)
+    x = Cursor ? vload(Vec{16, Int32}, IRON.cursor(v, 0)) : vload(Vec{16, Int32}, IRON.tile_view(part, v, 0), 1)
+    vstore!(x, b, 1)
+    return nothing
+end
+
 # A core program: hold one output tile across `KT` input pairs.
 function accumulate_core(a, b, c, ::Val{KT}) where {KT}
     ct = acquire!(c)
@@ -310,6 +320,16 @@ end
 end
 
 @testset "multi-tile designs" begin
+    # A view whose place in its buffer is lost is refused.
+    for cursors in (true, false)
+        fa, fb = ObjectFifo{Tile{Int32, Tuple{64}}}("a"), ObjectFifo{Tile{Int32, Tuple{16}}}("b")
+        rt = Runtime()
+        start!(rt, Worker(cursors ? (a, b) -> chosen_view!(a, b, true) : (a, b) -> chosen_view!(a, b, false), [consumer(fa), producer(fb)]))
+        fill!(rt, producer(fa), 1)
+        drain!(rt, consumer(fb), 2)
+        @test_throws "place of a view" generate_mlir(Program(npu2, rt, [Tile{Int32, Tuple{64}}, Tile{Int32, Tuple{16}}]))
+    end
+
     mlir = generate_mlir(array_matmul_program())
 
     # Four pinned cores; one memory tile per link; one shim per host-facing FIFO.

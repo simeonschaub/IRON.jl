@@ -56,7 +56,7 @@ buffer `source` is in, with the offsets added up (see `VIEW_BASES`).
 function emit_view!(kc::KernelContext, block::IR.Block, @nospecialize(T::Type{<:Tile}), source::IR.Value, offset)
     ctx = kc.ctx
     bases = view_bases()
-    base, before = get(bases, source, (source, 0))
+    base, before = view_base(source)
     total = if before isa Int && offset isa Int
         before + offset
     elseif before === 0

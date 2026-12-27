@@ -121,6 +121,23 @@ function product_transposed!(y, Wt, x, parts::Int, groups::Int, tiles, indexed)
     return nothing
 end
 
+# Products of parts of tiles that start after their first element: the second part of the weights
+# with both parts of `x`, one after the other, added to the second part of the sums. With `turned`
+# the weights are those of `W'`.
+function product_of_parts!(y, W, x, turned)
+    j = nt.bid(1)
+    w = nt.load(W, (1, 1), turned ? (32, 128) : (64, 64))
+    xs, sums = nt.load(x, (1, j), (32, 32)), zeros(eltype(y), 64, 32)
+    for g in 1:2
+        part, before = nt.extract(xs, (1, g), (32, 16)), nt.extract(sums, (1, 2), (64, 16))
+        product = turned ? muladd(nt.extract(w, (1, 2), (32, 64))', part, before) :
+            muladd(nt.extract(w, (1, 2), (64, 32)), part, before)
+        sums = nt.insert(sums, (1, 2), product)
+    end
+    nt.store(y, (1, j), sums)
+    return nothing
+end
+
 # 2 where `a < b`, 1 where `a == b` and 0 elsewhere.
 function orders!(a::Tile{BFloat16, Tuple{N}}, b::Tile{BFloat16, Tuple{N}}, o::Tile{BFloat16, Tuple{N}}) where {N}
     V = Vec{N, BFloat16}
@@ -1774,6 +1791,20 @@ if npu_present()
                 quiet(() -> @npu grid = (4, cld(M, 64)) product_transposed!(y, a, b, cld(K, 64), cld(N, 4 * 32), nt.Constant((64, 32, 64)), nt.Constant(indexed)))
                 want = Int32.(A) * Int32.(B)
                 indexed && (want[1:64:end, 1:32:end] .+= Int32(1))
+                @test Array(y) == want
+                IRON.empty_plans!()
+            end
+            # Parts of tiles, which start after the first element of the tile.
+            for (T, turned) in ((Int8, false), (Int8, true), (BFloat16, false))
+                W, B = T.(rand(rng, -100:100, (turned ? (32, 128) : (64, 64))...)), T.(rand(rng, -100:100, 32, 128))
+                S = T === Int8 ? Int32 : Float32
+                y = NPUArray{S}(undef, 64, 128)
+                quiet(() -> @npu grid = (4,) product_of_parts!(y, NPUArray(W), NPUArray(B), nt.Constant(turned)))
+                part = turned ? permutedims(W[:, 65:128]) : W[:, 33:64]
+                want = zeros(S, 64, 128)
+                for j in 1:32:128, g in (0, 16)
+                    want[:, (j + 16):(j + 31)] .+= S.(part) * S.(B[:, (j + g):(j + g + 15)])
+                end
                 @test Array(y) == want
                 IRON.empty_plans!()
             end
