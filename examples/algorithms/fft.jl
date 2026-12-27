@@ -40,12 +40,11 @@ using FFTW: FFTW
     half = (R, C ÷ 2)
     ar, ai = nt.extract(xr, (1, 1), half), nt.extract(xi, (1, 1), half)
     br, bi = nt.extract(xr, (1, 2), half), nt.extract(xi, (1, 2), half)
-    # All the broadcasts before the tiles they go into: broadcasts that follow
-    # each other are one loop, which splits each factor of the products once.
-    sr, si, dr, di = ar .+ br, ai .+ bi, ar .- br, ai .- bi
-    pr, pi = dr .* wr .- di .* wi, dr .* wi .+ di .* wr
-    yr = nt.insert(nt.insert(nt.Tile{Float32}(undef, 2R, C ÷ 2), (1, 1), sr), (2, 1), pr)
-    yi = nt.insert(nt.insert(nt.Tile{Float32}(undef, 2R, C ÷ 2), (1, 1), si), (2, 1), pi)
+    dr, di = ar .- br, ai .- bi
+    # A core computes these broadcasts in one loop, which splits each factor
+    # of the products once and stores every vector where it is inserted.
+    yr = nt.insert(nt.insert(nt.Tile{Float32}(undef, 2R, C ÷ 2), (1, 1), ar .+ br), (2, 1), dr .* wr .- di .* wi)
+    yi = nt.insert(nt.insert(nt.Tile{Float32}(undef, 2R, C ÷ 2), (1, 1), ai .+ bi), (2, 1), dr .* wi .+ di .* wr)
     return reshape(yr, R, C), reshape(yi, R, C)
 end
 
@@ -59,9 +58,8 @@ end
     er, ei = nt.extract(tr, (1, 1), half; step = half), nt.extract(ti, (1, 1), half; step = half)
     or, oi = nt.extract(tr, (2, 1), half; step = half), nt.extract(ti, (2, 1), half; step = half)
     pr, pi = or .* wr .+ oi .* wi, oi .* wr .- or .* wi
-    ar, ai, br, bi = er .+ pr, ei .+ pi, er .- pr, ei .- pi
-    yr = nt.insert(nt.insert(nt.Tile{Float32}(undef, R, C), (1, 1), ar), (1, 2), br)
-    yi = nt.insert(nt.insert(nt.Tile{Float32}(undef, R, C), (1, 1), ai), (1, 2), bi)
+    yr = nt.insert(nt.insert(nt.Tile{Float32}(undef, R, C), (1, 1), er .+ pr), (1, 2), er .- pr)
+    yi = nt.insert(nt.insert(nt.Tile{Float32}(undef, R, C), (1, 1), ei .+ pi), (1, 2), ei .- pi)
     return yr, yi
 end
 

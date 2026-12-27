@@ -741,6 +741,17 @@ module TileKernels
         return nothing
     end
 
+    # Broadcasts with the inserts of their results between them, as the
+    # upper and the lower rows of a tile.
+    function inserted_between!(y, a, b, tiles)
+        j = nt.bid(1)
+        x, w = nt.load(a, (1, j), tiles), nt.load(b, (1, j), tiles)
+        out = nt.insert(zeros(Float32, 2 * tiles[1], tiles[2]), (1, 1), x .+ w)
+        out = nt.insert(out, (2, 1), x .- w)
+        nt.store(y, (1, j), out)
+        return nothing
+    end
+
     # Broadcasts that are inserted into a tile, a column each.
     function doubled_columns!(y, a, tiles)
         j = nt.bid(1)
@@ -1421,6 +1432,11 @@ end
         halves(apart) = IRON.tile_kernel(TileKernels.chained_halves!, Tuple{F2, F2, typeof(nt.Constant(apart)), C})
         @test count_of(halves(true), "scf.for") == 2
         @test count_of(halves(false), "scf.for") == 4
+        # An insert between two broadcasts follows their loop, and the loop
+        # stores into the rows that its results are inserted as: neither a
+        # tile for a result nor an insert is left.
+        between = IRON.tile_kernel(TileKernels.inserted_between!, Tuple{F2, F2, F2, C})
+        @test count_of(between, "scf.for") == 2 && count_of(between, "nputile.insert") == 0 && count_of(between, "nputile.tile") == 1
         # Without the pass, a loop and a tile for every broadcast.
         IRON.FUSE_BROADCASTS[] = false
         try
@@ -2152,6 +2168,9 @@ if npu_present()
             end
             quiet(() -> @npu grid = (4,) TileKernels.doubled_columns!(y, a, nt.Constant((32, 16))))
             @test isapprox(Array(y), 2 .* A; rtol = 1.0f-6)
+            both = NPUArray{Float32}(undef, 64, 64)
+            quiet(() -> @npu grid = (4,) TileKernels.inserted_between!(both, a, b, nt.Constant((32, 16))))
+            @test Array(both) == vcat(A .+ B, A .- B)
         end
 
         @testset "lanes of a broadcast" begin
