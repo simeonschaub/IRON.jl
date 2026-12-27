@@ -238,14 +238,7 @@ function limited_expm1(x::Vec{N, Float32}) where {N}
     # x * log2(e) with both in three limbs, as `exp` makes it. The limbs of the
     # constant are those of `LOG2_E`, whose last is one place above the one that
     # `exp` has.
-    high, middle, low = bf16_limbs3(x)
-    e1, e2, e3 = vector_limbs(x, LOG2_E)
-    y = bf16_muladd(high, e3, none)
-    y = bf16_muladd(low, e1, y)
-    y = bf16_muladd(middle, e2, y)
-    y = bf16_muladd(high, e2, y)
-    y = bf16_muladd(middle, e1, y)
-    y = bf16_muladd(high, e1, y)
+    y = short_product(bf16_limbs3(x), vector_limbs(x, LOG2_E), none)
     rounded = y + 12582912.0f0
     k = Vec{N, BFloat16}(rounded - 12582912.0f0)
     # The last product, which is the result where `k` is zero, with both factors
