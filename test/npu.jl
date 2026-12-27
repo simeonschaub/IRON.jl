@@ -1392,8 +1392,16 @@ if npu_present()
                 IRON.empty_plans!()
                 return new, [[IRON.written_kernel(s.kernel.f) for s in l.tiles.stages] for l in launches]
             end
-            # The NPU's result is the host's to the precision of `BFloat16` operands.
-            like_host(host, new) = isapprox(Float32.(new), Float32.(host); rtol = 2.0e-2)
+            # The NPU's result is the host's in `Float32` to the precision of
+            # `BFloat16` operands and stages: each element to 3% of itself and
+            # of the root mean square of all. Only for floating point: integers
+            # are compared for equality.
+            function like_host(host, new)
+                (eltype(new) <: AbstractFloat && size(new) == size(host)) || return false
+                want, got = Float32.(host), Float32.(new)
+                scale = sqrt(sum(abs2, want) / length(want))
+                return all(abs.(got .- want) .<= 3.0f-2 .* (abs.(want) .+ scale))
+            end
             # A core for which Peano puts two lock instructions too close (see
             # `close_locks`): the network's design is built with the flag that
             # keeps them apart, or its results are wrong.
