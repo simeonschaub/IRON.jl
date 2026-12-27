@@ -2,33 +2,28 @@
 # `N` complex numbers, with the real parts in its first `N` rows and the
 # imaginary parts in the `N` after them.
 #
-# The transform of `N = 16 L` points is done in the six steps of Bailey's
-# method, on the signal as a matrix of 16 rows and `L` columns:
+# A signal of `N = 16 C` points is a tile of 16 rows and `C` columns, so that a
+# column is one vector of a core. A stage of the transform (radix 2, decimation
+# in frequency) takes the left half of the columns plus and minus the right
+# half, and the differences times roots of unity. Every stage is the same code
+# on the same shape, a transform of constant geometry:
 #
-# 1. a transform of `L` points along each row,
-# 2. a product with the roots of unity `w_N^(row * column)`,
-# 3. a transform of 16 points down each column.
+# - The sums and the products are written as the upper and the lower rows of a
+#   tile of 32 rows, with `nt.insert`. Seen as a tile of 16 rows (`reshape`),
+#   its columns are the sums and the products in turn, with nothing copied.
+# - After the stages that combine whole columns, the tile is transposed
+#   (`transpose`), and seen as 16 rows again. The elements of a column of
+#   before are then in different columns, and the same stage combines them.
+# - The roots of unity of each stage are a tile of their own, which the host
+#   prepares (`fft_network`), as a core has no sine.
 #
-# A transform along the rows combines whole columns of a tile, which are parts
-# that `nt.extract` gives and `nt.insert` writes, and all rows are computed at
-# once. For step 3 the tile is transposed, so that it is again a transform
-# along rows.
+# Nothing puts the points in their natural order. The result has frequency
+# `order[p]` at position `p`, which `fft_network` gives too, and a second
+# transform that undoes the stages in reverse (`inverse`) starts from that
+# order. `filter.jl` multiplies by the spectrum of a filter in between.
 #
-# Every stage of a transform is the same code (a transform of constant
-# geometry). In step 1 a stage is the left half of the columns plus and minus
-# the right half, the differences times roots of unity, and the two results
-# with their columns in turn, which leaves the columns in bit-reversed order.
-# In step 3 a stage is the reverse: it takes its columns in bit-reversed order
-# and leaves them in the natural one.
-#
-# What tile operations there are not:
-#
-# - the transpose: `permutedims(t, (2, 1))` and `transpose(t)` have no method
-#   for a tile;
-# - rows or columns in an order that a table gives: the index of `nt.extract`
-#   cannot come from data.
-#
-# `transposed` below does both between the steps, an element at a time.
+# A product of `Float32` is 8 products of `BFloat16` on a core, which has no
+# multiplier for `Float32`. Most of the time of a transform is that.
 #
 # A grid point is `per` signals, which a core transforms one after another.
 #
@@ -37,133 +32,167 @@
 include(joinpath(@__DIR__, "common.jl"))
 using FFTW: FFTW
 
-# The transposes of `tr` and `ti` with their rows in the order of `rows` and
-# their columns in that of `columns` first, element by element: what
-# `permutedims` of the rows and columns looked up would be.
-@inline function transposed(tr, ti, rows, columns)
-    M, N = size(tr)
-    outr, outi = nt.Tile{Float32}(undef, N, M), nt.Tile{Float32}(undef, N, M)
-    for i in 1:M
-        row = Int(rows[1, i])
-        for j in 1:N
-            column = Int(columns[1, j])
-            outr[j, i] = tr[row, column]
-            outi[j, i] = ti[row, column]
-        end
-    end
-    return outr, outi
+# A stage: of `x = xr + im * xi`, tiles of 16 x C, the left half of the
+# columns plus the right half, and their difference times `w = wr + im * wi`,
+# tiles of 16 x C/2, as the columns of the result in turn.
+@inline function forward2(xr, xi, wr, wi)
+    R, C = size(xr)
+    half = (R, C ÷ 2)
+    ar, ai = nt.extract(xr, (1, 1), half), nt.extract(xi, (1, 1), half)
+    br, bi = nt.extract(xr, (1, 2), half), nt.extract(xi, (1, 2), half)
+    # All the broadcasts before the tiles they go into: broadcasts that follow
+    # each other are one loop, which splits each factor of the products once.
+    sr, si, dr, di = ar .+ br, ai .+ bi, ar .- br, ai .- bi
+    pr, pi = dr .* wr .- di .* wi, dr .* wi .+ di .* wr
+    yr = nt.insert(nt.insert(nt.Tile{Float32}(undef, 2R, C ÷ 2), (1, 1), sr), (2, 1), pr)
+    yi = nt.insert(nt.insert(nt.Tile{Float32}(undef, 2R, C ÷ 2), (1, 1), si), (2, 1), pi)
+    return reshape(yr, R, C), reshape(yi, R, C)
 end
 
-# The stages of a transform of `n` points along the rows of `xr + im * xi`,
-# tiles of `n` columns, that leave the columns in bit-reversed order. In stage
-# `t`, column `u` of the left half and column `u` of the right half give the
-# columns `2u - 1` and `2u` of the next tile: their sum, and their difference
-# times the root in column `u` of row `t` of `wr + im * wi`.
-#
-# The products are one piece of code for all stages. A product of `Float32`
-# is about 600 bytes of a core's 16 KB of program, and a kernel that had four
-# of them for every stage did not fit.
-@inline function stages_from_natural(xr, xi, wr, wi, ::Val{n}) where {n}
-    R = size(xr, 1)
-    half, column = (R, n ÷ 2), (R, 1)
-    for t in 1:trailing_zeros(n)
-        ar, ai = nt.extract(xr, (1, 1), half), nt.extract(xi, (1, 1), half)
-        br, bi = nt.extract(xr, (1, 2), half), nt.extract(xi, (1, 2), half)
-        cr, ci = nt.extract(wr, (1, t), (1, n ÷ 2)), nt.extract(wi, (1, t), (1, n ÷ 2))
-        sr, si, dr, di = ar .+ br, ai .+ bi, ar .- br, ai .- bi
-        pr, pi = dr .* cr .- di .* ci, dr .* ci .+ di .* cr
-        yr, yi = zeros(Float32, R, n), zeros(Float32, R, n)
-        for u in 1:(n ÷ 2)
-            yr = nt.insert(yr, (1, 2u - 1), nt.extract(sr, (1, u), column))
-            yr = nt.insert(yr, (1, 2u), nt.extract(pr, (1, u), column))
-            yi = nt.insert(yi, (1, 2u - 1), nt.extract(si, (1, u), column))
-            yi = nt.insert(yi, (1, 2u), nt.extract(pi, (1, u), column))
-        end
-        xr, xi = yr, yi
-    end
-    return xr, xi
+# The stage that undoes `forward2`, up to a factor of 2: of the columns of `x`
+# in turn, the first plus and minus the second times the conjugate of `w`, as
+# the left and the right half of the result.
+@inline function inverse2(xr, xi, wr, wi)
+    R, C = size(xr)
+    half = (R, C ÷ 2)
+    tr, ti = reshape(xr, 2R, C ÷ 2), reshape(xi, 2R, C ÷ 2)
+    er, ei = nt.extract(tr, (1, 1), half; step = half), nt.extract(ti, (1, 1), half; step = half)
+    or, oi = nt.extract(tr, (2, 1), half; step = half), nt.extract(ti, (2, 1), half; step = half)
+    pr, pi = or .* wr .+ oi .* wi, oi .* wr .- or .* wi
+    ar, ai, br, bi = er .+ pr, ei .+ pi, er .- pr, ei .- pi
+    yr = nt.insert(nt.insert(nt.Tile{Float32}(undef, R, C), (1, 1), ar), (1, 2), br)
+    yi = nt.insert(nt.insert(nt.Tile{Float32}(undef, R, C), (1, 1), ai), (1, 2), bi)
+    return yr, yi
 end
 
-# The stages of a transform of `n` points along the rows of tiles whose
-# columns are in bit-reversed order, which leave them in the natural one: the
-# stages above in reverse. In each, the columns `2u - 1` and `2u` give column
-# `u` of the left half and of the right half: the first plus and minus the
-# second times a root.
-@inline function stages_to_natural(xr, xi, wr, wi, ::Val{n}) where {n}
-    R = size(xr, 1)
-    half, column = (R, n ÷ 2), (R, 1)
-    last = trailing_zeros(n)
-    for t in 1:last
-        er, ei, or, oi = zeros(Float32, half), zeros(Float32, half), zeros(Float32, half), zeros(Float32, half)
-        for u in 1:(n ÷ 2)
-            er = nt.insert(er, (1, u), nt.extract(xr, (1, 2u - 1), column))
-            or = nt.insert(or, (1, u), nt.extract(xr, (1, 2u), column))
-            ei = nt.insert(ei, (1, u), nt.extract(xi, (1, 2u - 1), column))
-            oi = nt.insert(oi, (1, u), nt.extract(xi, (1, 2u), column))
-        end
-        cr, ci = nt.extract(wr, (1, last + 1 - t), (1, n ÷ 2)), nt.extract(wi, (1, last + 1 - t), (1, n ÷ 2))
-        pr, pi = or .* cr .- oi .* ci, or .* ci .+ oi .* cr
-        yr, yi = zeros(Float32, R, n), zeros(Float32, R, n)
-        yr, yi = nt.insert(yr, (1, 1), er .+ pr), nt.insert(yi, (1, 1), ei .+ pi)
-        xr, xi = nt.insert(yr, (1, 2), er .- pr), nt.insert(yi, (1, 2), ei .- pi)
+# The roots of stage `s`: column `s` of a tile that has a stage in each column.
+@inline stage_roots(w, s, ::Val{C}) where {C} = reshape(nt.extract(w, (1, s), (8C, 1)), 16, C ÷ 2)
+
+# The transform of `x`, tiles of 16 x C, with the frequencies in the order
+# that `fft_network` gives: the stages over whole columns, a transpose, and
+# the 4 stages within what the columns were.
+@inline function forward(xr, xi, wr, wi, ::Val{C}) where {C}
+    first = trailing_zeros(C)
+    for s in 1:first
+        xr, xi = forward2(xr, xi, stage_roots(wr, s, Val(C)), stage_roots(wi, s, Val(C)))
+    end
+    xr, xi = reshape(transpose(xr), 16, C), reshape(transpose(xi), 16, C)
+    for s in (first + 1):(first + 4)
+        xr, xi = forward2(xr, xi, stage_roots(wr, s, Val(C)), stage_roots(wi, s, Val(C)))
     end
     return xr, xi
 end
 
-# `n` with its `bits` lowest bits reversed.
-reversed_bits(n, bits) = sum(((n >> b) & 1) << (bits - 1 - b) for b in 0:(bits - 1); init = 0)
+# What undoes `forward`, up to a factor of `16 C`: its steps in reverse.
+@inline function inverse(xr, xi, wr, wi, ::Val{C}) where {C}
+    first = trailing_zeros(C)
+    for t in 1:4
+        s = first + 5 - t
+        xr, xi = inverse2(xr, xi, stage_roots(wr, s, Val(C)), stage_roots(wi, s, Val(C)))
+    end
+    xr, xi = transpose(reshape(xr, C, 16)), transpose(reshape(xi, C, 16))
+    for t in 1:first
+        s = first + 1 - t
+        xr, xi = inverse2(xr, xi, stage_roots(wr, s, Val(C)), stage_roots(wi, s, Val(C)))
+    end
+    return xr, xi
+end
+
+# For 256 points both halves of the transform are 4 stages, and a loop over the
+# two has the code of a stage once, with a transpose after each half: the
+# second is not needed, but the frequencies may be in any order. A kernel
+# with `forward` and `inverse` fits the 16 KiB of a core's program only so.
+@inline function forward(xr, xi, wr, wi, ::Val{16})
+    for round in 1:2
+        for t in 1:4
+            s = 4 * (round - 1) + t
+            xr, xi = forward2(xr, xi, stage_roots(wr, s, Val(16)), stage_roots(wi, s, Val(16)))
+        end
+        xr, xi = transpose(xr), transpose(xi)
+    end
+    return xr, xi
+end
+@inline function inverse(xr, xi, wr, wi, ::Val{16})
+    for round in 1:2
+        xr, xi = transpose(xr), transpose(xi)
+        for t in 1:4
+            s = 9 - 4 * (round - 1) - t
+            xr, xi = inverse2(xr, xi, stage_roots(wr, s, Val(16)), stage_roots(wi, s, Val(16)))
+        end
+    end
+    return xr, xi
+end
 
 """
-    fft!(y, x, between, roots_long, roots_short, order, tiles)
+    fft!(y, x, roots, tiles)
 
 The transform of each column of `x`, a signal of `N` real parts and `N`
-imaginary parts, into the same column of `y`. `tiles` are `N`, a power of two
-from 256 on, and the signals of a grid point. The four arrays after `x` are
-what `fft_arrays(N)` gives.
+imaginary parts, into the same column of `y`, with the frequencies in the
+order that `fft_network(N)` gives. `tiles` are `N`, a power of two from 256
+on, and the signals of a grid point, and `roots` is what `fft_network(N)`
+gives.
 """
-function fft!(y, x, between, roots_long, roots_short, order, tiles)
+function fft!(y, x, roots, tiles)
     N, per = tiles
-    L = N ÷ 16
+    C = N ÷ 16
+    stages = trailing_zeros(N)
     j = nt.bid(1)
-    tr, ti = reshape(nt.load(between, (1, 1), (1, N)), 16, L), reshape(nt.load(between, (1, 2), (1, N)), 16, L)
-    long, short = L ÷ 2 * trailing_zeros(L), 8 * 4
-    lr, li = nt.load(roots_long, (1, 1), (1, long)), nt.load(roots_long, (1, 2), (1, long))
-    sr, si = nt.load(roots_short, (1, 1), (1, short)), nt.load(roots_short, (1, 2), (1, short))
-    columns, rows = nt.load(order, (1, 1), (1, L)), nt.load(order, (1, 2), (1, L))
+    wr, wi = nt.load(roots, (1, 1), (8C, stages)), nt.load(roots, (1, 2), (8C, stages))
     for c in 1:per
         column = per * (j - 1) + c
-        xr, xi = reshape(nt.load(x, (1, column), (N, 1)), 16, L), reshape(nt.load(x, (2, column), (N, 1)), 16, L)
-        # 1. `L` points along the rows of 16 x L
-        ar, ai = stages_from_natural(xr, xi, lr, li, Val(L))
-        # 2. the roots of unity between the two transforms, in the order of the columns
-        br, bi = ar .* tr .- ai .* ti, ar .* ti .+ ai .* tr
-        # 3. 16 points along the rows of L x 16
-        cr, ci = transposed(br, bi, rows, columns)
-        dr, di = stages_to_natural(cr, ci, sr, si, Val(16))
-        nt.store(y, (1, column), reshape(dr, N, 1))
-        nt.store(y, (2, column), reshape(di, N, 1))
+        xr, xi = reshape(nt.load(x, (1, column), (N, 1)), 16, C), reshape(nt.load(x, (2, column), (N, 1)), 16, C)
+        fr, fi = forward(xr, xi, wr, wi, Val(C))
+        nt.store(y, (1, column), reshape(fr, N, 1))
+        nt.store(y, (2, column), reshape(fi, N, 1))
     end
     return nothing
 end
 
-# The arrays that `fft!` takes for `N` points, a row each: `w_N^(r c)` for the
-# rows `r` of 16 x L and its columns `c` in bit-reversed order, the real parts
-# and then the imaginary ones; likewise the roots of the stages of `L` points
-# and of 16 points; and where the columns are after the transform of `L`
-# points, and then the order in which the transform of 16 points takes the
-# rows.
-function fft_arrays(N)
-    L = N ÷ 16
-    root(k, n) = cispi(-2 * big(k) / n)
-    reversed = [reversed_bits(c, trailing_zeros(L)) for c in 0:(L - 1)]
-    between = [root(r * c, N) for r in 0:15, c in reversed]
-    # For stage `t` of `n` points, the root of each column of the left half.
-    stage_roots(n) = [root(u >> (t - 1), n >> (t - 1)) for u in 0:(n ÷ 2 - 1), t in 1:trailing_zeros(n)]
-    planes(z) = reshape(Float32[vec(real.(z)); vec(imag.(z))], 1, :)
-    order = zeros(Int32, 1, 2L)
-    order[1, 1:L] = reversed .+ 1
-    order[1, (L + 1):(L + 16)] = [reversed_bits(r, 4) + 1 for r in 0:15]
-    return planes(between), planes(stage_roots(L)), planes(stage_roots(16)), order
+# --- on the host ----------------------------------------------------------------------------
+
+# What a position of the tile holds between two stages: element `k` of a
+# transform of `B` points that gives the frequencies `f + (N / B) * (0:(B - 1))`.
+struct Point
+    B::Int
+    k::Int
+    f::Int
+end
+
+# `forward2` on such points: the points of the result and the roots it takes.
+function forward2(points::Matrix{Point}, N)
+    C = size(points, 2)
+    left, right = points[:, 1:(C ÷ 2)], points[:, (C ÷ 2 + 1):C]
+    all(((a, b),) -> a.B == b.B && a.f == b.f && b.k == a.k + a.B ÷ 2, zip(left, right)) || error("the stage combines elements that do not belong together")
+    roots = [cispi(-2 * big(a.k) / a.B) for a in left]
+    sums = [Point(a.B ÷ 2, a.k, a.f) for a in left]
+    products = [Point(a.B ÷ 2, a.k, a.f + N ÷ a.B) for a in left]
+    return reshape(vcat(sums, products), 16, C), roots
+end
+
+"""
+    fft_network(N) -> (roots, order)
+
+What the stages of `forward` take for `N` points: the roots of unity of each
+stage, as a column of real parts for each stage and then one of imaginary
+parts, and the frequency (from 0) that each position of the result holds.
+The steps of `forward` are done here on what the positions hold, which also
+checks that every stage combines what belongs together.
+"""
+function fft_network(N)
+    (ispow2(N) && N >= 256) || error("a transform here is of a power of two from 256 on, not $N")
+    C = N ÷ 16
+    first = trailing_zeros(C)
+    points = reshape([Point(N, i, 0) for i in 0:(N - 1)], 16, C)
+    roots = Matrix{Complex{BigFloat}}[]
+    for s in 1:(first + 4)
+        points, w = forward2(points, N)
+        push!(roots, w)
+        # After the stages over whole columns, and for 256 points after the last ones too.
+        (s == first || (C == 16 && s == 8)) && (points = reshape(permutedims(points), 16, C))
+    end
+    all(p -> p.B == 1, points) || error("the stages do not finish the transform")
+    planes = hcat((Float32.(vec(real.(w))) for w in roots)..., (Float32.(vec(imag.(w))) for w in roots)...)
+    return planes, [p.f for p in vec(points)]
 end
 
 function main(; N = 512, signals = 2048, per = signals ÷ 32)
@@ -171,25 +200,36 @@ function main(; N = 512, signals = 2048, per = signals ÷ 32)
     rng = Xoshiro(4)
     signal = randn(rng, ComplexF32, N, signals)
     planes(z) = Float32[real.(z); imag.(z)]
-    x, y, roots = NPUArray(planes(signal)), NPUArray{Float32}(undef, 2N, signals), map(NPUArray, fft_arrays(N))
+    table, order = fft_network(N)
+    x, y, roots = NPUArray(planes(signal)), NPUArray{Float32}(undef, 2N, signals), NPUArray(table)
     grid = (cld(signals, per),)
     tiles = nt.Constant((N, per))
-    launch() = @npu grid = grid fft!(y, x, roots..., tiles)
-    REPORT && IRON.@device_code_tiles program = true grid = grid fft!(y, x, roots..., tiles)
+    launch() = @npu grid = grid fft!(y, x, roots, tiles)
+    REPORT && IRON.@device_code_tiles program = true grid = grid fft!(y, x, roots, tiles)
     launch()
     CHECK || return nothing
     FFTW.set_num_threads(Threads.nthreads())
     plan = FFTW.plan_fft(signal, 1)
     expected = plan * signal
-    got = Array(y)
-    difference = maximum(abs.(complex.(got[1:N, :], got[(N + 1):2N, :]) .- expected))
+    # The frequencies in their natural order: a copy on the host.
+    at = invperm(order .+ 1)
+    Y, spectrum = zeros(Float32, 2N, signals), similar(signal)
+    natural!(spectrum, Y) = @inbounds Threads.@threads for c in axes(spectrum, 2)
+        for f in 1:N
+            spectrum[f, c] = complex(Y[at[f], c], Y[N + at[f], c])
+        end
+    end
+    copyto!(Y, y)
+    natural!(spectrum, Y)
+    difference = maximum(abs.(spectrum .- expected))
     @printf("fft: %d signals of %d points: largest difference from FFTW %.2e of %.1f\n", signals, N, difference, maximum(abs, expected))
     check(difference <= 1.0f-4 * maximum(abs, expected), "fft: the NPU's transforms are not FFTW's")
-    X, Y, spectrum = planes(signal), zeros(Float32, 2N, signals), similar(signal)
+    X, result = planes(signal), similar(signal)
     total() = begin
         copyto!(x, X)
         launch()
         copyto!(Y, y)
+        natural!(result, Y)
     end
     summarize(
         "fft $signals x $N points", timed(launch), timed(total), timed_host(() -> FFTW.mul!(spectrum, plan, signal));
