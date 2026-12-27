@@ -170,8 +170,8 @@ How the vector unit rounds and whether it saturates are settings of the core, an
 a core whose program has a `vsrs` starts by making them these. They hold for
 everything the core rounds: its vector operations with `BFloat16` results round
 halves upwards as well, rather than to the nearest even value as in other cores.
-And a conversion of integer lanes to a narrower type, which elsewhere keeps the
-low bits, saturates in such a core.
+A conversion of integer lanes to a narrower type keeps the low bits in such a core
+as in others, with three more instructions.
 """
 @intrinsic vsrs(::Type{Vec{N, T}}, v::Vec{N, S}, shift::Int32)::Vec{N, T} where {N, T, S}
 

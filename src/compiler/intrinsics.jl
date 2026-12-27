@@ -258,6 +258,87 @@ function widen_narrowed!(kc::KernelContext, block::IR.Block, source::IR.Value, @
     )
 end
 
+# The operations in `block` and in the regions of these, each after those in it.
+function nested_operations!(found::Vector{IR.Operation}, block::IR.Block)
+    for op in block
+        for region in op, inner in region
+            nested_operations!(found, inner)
+        end
+        push!(found, op)
+    end
+    return found
+end
+
+# Integer lanes keep the low bits where a conversion or a product has more, but in a
+# core with a saturating `aievec.srs` the vector unit limits what it narrows, as the
+# setting is one of the whole core. If `body`, the code of a core, has such an
+# operation, the lanes that are converted are first brought into the range of the
+# narrower type (see `sign_extended!`), and products that are narrowed
+# (`NARROWED_PRODUCT`) are made of halves.
+function keep_low_bits!(ctx::IR.Context, body::IR.Block)
+    ops = nested_operations!(IR.Operation[], body)
+    any(op -> IR.name(op) == "aievec.srs" && IR.getattr(op, "saturate") !== nothing, ops) || return nothing
+    for op in ops
+        IR.name(op) in ("arith.trunci", "arith.muli") || continue
+        type = IR.type(IR.result(op, 1))
+        IR.isvector(type) || continue
+        bits = Int(IR.bitwidth(eltype(type)))
+        if IR.name(op) == "arith.trunci"
+            bits >= 8 && IR.setoperand!(op, 1, sign_extended!(ctx, op, bits))
+        elseif (bits, prod(size(type))) == NARROWED_PRODUCT
+            halved_product!(ctx, op)
+        end
+    end
+    return nothing
+end
+
+# The integer products, as (bits, lanes), that the vector unit narrows from an
+# accumulator. It multiplies others in ways that no limits change.
+const NARROWED_PRODUCT = (16, 64)
+
+# The operation that `new` makes, before `op`: its result.
+before!(op::IR.Operation, new::IR.Operation) = (IR.insert_before!(IR.block(op), op, new); IR.result(new, 1))
+
+# What `op`, an `arith.trunci` to lanes of `bits`, narrows, with the sign of the low
+# `bits` extended. Limits leave that alone, also those of the lanes without a sign,
+# which the vector unit narrows as signed ones.
+function sign_extended!(ctx::IR.Context, op::IR.Operation, bits::Int)
+    source = IR.operand(op, 1)
+    wide, at = IR.type(source), IR.location(op)
+    all_lanes(x::Int64) = before!(
+        op, arith.constant(; value = parse(IR.Attribute, "dense<$x> : $wide"; context = ctx), result = wide, location = at)
+    )
+    top = all_lanes(Int64(1) << (bits - 1))
+    low = before!(op, arith.andi(source, all_lanes(Int64(1) << bits - 1); result = wide, location = at))
+    flipped = before!(op, arith.xori(low, top; result = wide, location = at))
+    return before!(op, arith.subi(flipped, top; result = wide, location = at))
+end
+
+# The product `op` replaced by those of the halves of its lanes. Each is kept from
+# being narrowed as `unconverted_product!` keeps it.
+function halved_product!(ctx::IR.Context, op::IR.Operation)
+    result = IR.result(op, 1)
+    type, at = IR.type(result), IR.location(op)
+    lanes = prod(size(type))
+    half = parse(IR.Type, "vector<$(lanes ÷ 2)x$(eltype(type))>"; context = ctx)
+    shuffled(operands, places, T) = before!(
+        op, create_op(
+            "vector.shuffle", at; operands, results = IR.Type[T],
+            attributes = [IR.NamedAttribute("mask", parse(IR.Attribute, "array<i64: $(join(places, ", "))>"; context = ctx))],
+        )
+    )
+    none = before!(op, arith.constant(; value = parse(IR.Attribute, "dense<0> : $half"; context = ctx), result = half, location = at))
+    a, b = IR.operand(op, 1), IR.operand(op, 2)
+    halves = map((0:(lanes ÷ 2 - 1), (lanes ÷ 2):(lanes - 1))) do places
+        x, y = shuffled([a, a], places, half), shuffled([b, b], places, half)
+        with(f, u, v) = before!(op, f(u, v; result = half, location = at))
+        with(arith.addi, with(arith.addi, with(arith.muli, x, y), x), with(arith.subi, none, x))
+    end
+    API.mlirValueReplaceAllUsesOfWith(result, shuffled(collect(halves), 0:(lanes - 1), type))
+    IR.rmfromparent!(op)
+    return nothing
+end
+
 # The conversions between float and integer lanes that compile and convert as the
 # host does, as (float, integer, lanes). All but `Int16` to `BFloat16` go through
 # the core's scalar conversions, one lane after another.
