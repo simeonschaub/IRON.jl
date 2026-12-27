@@ -164,6 +164,17 @@ function product_rounded!(y, W, x, b, parts::Int, tiles, ::Type{S}, turned) wher
     return nothing
 end
 
+# The low bits of a number as an `S`, as a function that a core can be sent.
+low_bits(::Type{S}) where {S} = (x, _) -> x % S
+
+# `f` of the elements of two arrays into `y`, and beside it a rounding of `w` into `z`.
+function beside_rounding!(y, z, a, b, w, f)
+    index = (nt.bid(1), nt.bid(2))
+    nt.store(y, index, f.(nt.load(a, index, (32, 32)), nt.load(b, index, (32, 32))))
+    nt.store(z, index, shift_round_saturate.(Int8, nt.load(w, index, (32, 32)), 3))
+    return nothing
+end
+
 # What `product_rounded!` computes, with the rounding of the host.
 function rounded_product(W, x, b, (Kp, shift, last), ::Type{S}) where {S}
     c = shift_round_saturate.(S, repeat(b, 1, size(x, 2)), S === Int32 ? 0 : shift)
@@ -586,9 +597,9 @@ if npu_present()
             @test agrees(on_core(fs, 16, x, x, Int16), fs, x, x)
             fs = ((x, y) -> x % Int16,)
             @test agrees(on_core(fs, 16, x, x, Int16), fs, x, x)
-            # A core that narrows with saturation does so wherever it narrows.
+            # Limits of one function leave the low bits that another keeps in the same core alone.
             fs = ((x, y) -> clamp(x, Int16), (x, y) -> x % Int16)
-            @test on_core(fs, 16, x, x, Int16)[2] == clamp.(x, Int16)
+            @test agrees(on_core(fs, 16, x, x, Int16), fs, x, x)
             x[1:2] .= (Int32(-16777216), Int32(16777215))
             @test only(on_core(((x, y) -> Vec{16, Float32}(x),), 16, x, x, Float32)) == Float32.(x)
         end
@@ -1636,6 +1647,24 @@ if npu_present()
                 y = NPUArray(zeros(Int8, 32, 1056))
                 @npu grid = (4, 2) product_rounded!(y, NPUArray(W), NPUArray(x), NPUArray(b), 2, nt.Constant((16, 264, 32, shift, last)), S, nt.Constant(false))
                 @test Array(y) == rounded_product(W, x, b, (32, shift, last), S)
+            end
+        end
+
+        # A rounding has the vector unit limit integers to the type they are narrowed to, in the
+        # whole core. Other integers of the core have the values that they have anywhere.
+        @testset "integers beside a rounding" begin
+            rng = Xoshiro(3)
+            w = rand(rng, Int32(-2000):Int32(2000), 128, 256)
+            narrowed = [
+                (T, S) => low_bits(S) for (T, S) in
+                    ((Int16, Int8), (Int32, Int8), (Int32, Int16), (UInt16, UInt8), (UInt32, UInt8), (UInt32, UInt16), (Int16, UInt8))
+            ]
+            for ((T, S), f) in [narrowed; [(T, T) => (x, u) -> x * u + x for T in (Int8, Int16, Int32)]]
+                a, b = rand(rng, T, 128, 256), rand(rng, T, 128, 256)
+                y, z = NPUArray(zeros(S, 128, 256)), NPUArray(zeros(Int8, 128, 256))
+                @npu grid = (4, 8) beside_rounding!(y, z, NPUArray(a), NPUArray(b), NPUArray(w), f)
+                @test Array(y) == f.(a, b)
+                @test Array(z) == shift_round_saturate.(Int8, w, 3)
             end
         end
 

@@ -211,9 +211,7 @@ Base.:~(a::Vec{N, T}) where {N, T <: Integer} = xor(a, Vec{N, T}(~zero(T)))
     v % T
 
 The integer lanes of `v` as lanes of the integer type `T`, with the bits that fit:
-extended with the sign of `S` to a wider type, and cut off for a narrower one. In a
-core that has a [`vsrs`](@ref), the narrowing saturates instead, as everything
-does there.
+extended with the sign of `S` to a wider type, and cut off for a narrower one.
 """
 @inline function Base.rem(v::Vec{N, S}, ::Type{T}) where {N, S <: Integer, T <: Integer}
     sized = S <: Signed ? signed(T) : unsigned(T)
