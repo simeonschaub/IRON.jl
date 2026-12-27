@@ -416,12 +416,7 @@ function round_to_odd!(kc::KernelContext, block::IR.Block, x::IR.Value, S)
         push_result!(block, arith.constant(; value = IR.Attribute(API.mlirIntegerAttrGet(type, v % Int64)), location = loc(kc.ctx)))
     op(f, a, b) = push_result!(block, f(a, b; result = type, location = loc(kc.ctx)))
     # Predicates of `arith.cmpi`: 1 is "not equal", 9 "at least", unsigned.
-    compare(predicate, a, b) = push_result!(
-        block, arith.cmpi(
-            a, b; result = IR.Type(Bool; context = kc.ctx),
-            predicate = IR.Attribute(predicate, IR.Type(Int64; context = kc.ctx)), location = loc(kc.ctx),
-        )
-    )
+    compare(predicate, a, b) = compare!(kc, block, arith.cmpi, predicate, a, b)
     choose(c, a, b) = push_result!(block, arith.select(c, a, b; result = type, location = loc(kc.ctx)))
     odd = x
     # Integers of `limit` bits or more, as many as the next limit, lose `low` bits.
@@ -641,6 +636,15 @@ function emit_call!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
     return nothing
 end
 
+# Whether `a` and `b` compare as `predicate` says, a number of `arith.cmpi` or
+# `arith.cmpf`, whichever `builder` is (see `ARITH_OPS`).
+compare!(kc::KernelContext, block::IR.Block, builder, predicate::Int, a::IR.Value, b::IR.Value) = push_result!(
+    block, builder(
+        a, b; result = mlir_type(kc.ctx, Bool),
+        predicate = IR.Attribute(predicate, IR.Type(Int64; context = kc.ctx)), location = loc(kc.ctx),
+    )
+)
+
 const FLOAT_COMPARISONS = (Base.lt_float, Base.le_float, Base.eq_float, Base.ne_float)
 
 # Julia's shifts of an integer, the MLIR operation of each, and whether a shift by
@@ -694,13 +698,7 @@ function emit_scalar!(kc::KernelContext, block::IR.Block, T, fn, ops)
         I = signed_bits(T)
         integer(o) = push_result!(block, arith.bitcast(lookup!(kc, block, o); out = mlir_type(kc.ctx, I), location = loc(kc.ctx)))
         x, y = integer(ops[1]), integer(ops[2])
-        negative = push_result!(
-            block,
-            arith.cmpi(
-                y, lookup!(kc, block, zero(I)); result = mlir_type(kc.ctx, Bool),
-                predicate = IR.Attribute(2, IR.Type(Int64; context = kc.ctx)), location = loc(kc.ctx),
-            ),
-        )
+        negative = compare!(kc, block, arith.cmpi, 2, y, lookup!(kc, block, zero(I)))
         signed = push_result!(
             block,
             arith.select(
@@ -745,13 +743,7 @@ function core_comparison!(kc::KernelContext, block::IR.Block, fn, S, x::IR.Value
     x, y = (convert_core_float!(kc, block, v, S, Float32) for v in (x, y))
     routine, predicate = COMPARISON_ROUTINES[fn]
     order = external_call!(kc, block, routine, IR.Value[x, y], mlir_type(kc.ctx, Int32))
-    return push_result!(
-        block,
-        arith.cmpi(
-            order, lookup!(kc, block, Int32(0)); result = mlir_type(kc.ctx, Bool),
-            predicate = IR.Attribute(predicate, IR.Type(Int64; context = kc.ctx)), location = loc(kc.ctx),
-        ),
-    )
+    return compare!(kc, block, arith.cmpi, predicate, order, lookup!(kc, block, Int32(0)))
 end
 
 # `max` or `min` of two floats as IEEE 754 defines them, which is what Julia's
@@ -760,16 +752,10 @@ end
 function emit_float_order!(kc::KernelContext, block::IR.Block, T, largest::Bool, ops)
     x, y = lookup!(kc, block, ops[1]), lookup!(kc, block, ops[2])
     I = signed_bits(T)
-    bool, bits = mlir_type(kc.ctx, Bool), mlir_type(kc.ctx, I)
+    bits = mlir_type(kc.ctx, I)
     function compare(fn, a, b)
         EXTERNAL_FUNCTIONS[] !== nothing && T in ROUTINE_COMPARED && return core_comparison!(kc, block, fn, T, a, b)
-        return push_result!(
-            block,
-            arith.cmpf(
-                a, b; result = bool,
-                predicate = IR.Attribute(ARITH_OPS[fn][2], IR.Type(Int64; context = kc.ctx)), location = loc(kc.ctx),
-            ),
-        )
+        return compare!(kc, block, arith.cmpf, ARITH_OPS[fn][2], a, b)
     end
     select(c, a, b) = push_result!(block, arith.select(c, a, b; result = IR.type(a), location = loc(kc.ctx)))
     integer(v) = push_result!(block, arith.bitcast(v; out = bits, location = loc(kc.ctx)))
@@ -803,13 +789,7 @@ function emit_shift!(kc::KernelContext, block::IR.Block, T, builder, keeps_sign:
     S = value_type(kc, ops[2])
     S <: Integer || throw(KernelError("cannot compile a shift of a $(latest_string(T)) by a $(latest_string(S))"))
     n = lookup!(kc, block, ops[2])
-    inside = push_result!(
-        block,
-        arith.cmpi(
-            n, lookup!(kc, block, S(width)); result = mlir_type(kc.ctx, Bool),
-            predicate = IR.Attribute(6, IR.Type(Int64; context = kc.ctx)), location = loc(kc.ctx),
-        ),
-    )
+    inside = compare!(kc, block, arith.cmpi, 6, n, lookup!(kc, block, S(width)))
     # The count in the type of `x`, which holds every count below its width.
     if IR.type(n) != IR.type(x)
         index = IR.IndexType(; context = kc.ctx)
