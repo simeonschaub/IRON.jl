@@ -1069,7 +1069,8 @@ if npu_present()
             T, d, N = 128, 128, 64
             keys, queries = ints(T, d) ./ BFloat16(8), ints(d, N) ./ BFloat16(8)
             mask = BFloat16.([key > 40 ? -1.0f4 : 0.0f0 for key in 1:T, _ in 1:N])
-            p = Array(quiet(() -> @fuse softmax(NPUArray(keys) * NPUArray(queries) .+ NPUArray(unit(T)) * NPUArray(mask); dims = 1)))
+            ones_of_keys = unit(T)
+            p = Array(quiet(() -> @fuse softmax(NPUArray(keys) * NPUArray(queries) .+ NPUArray(ones_of_keys) * NPUArray(mask); dims = 1)))
             @test isapprox(p[1:40, :], softmax((exact(keys) * exact(queries))[1:40, :]; dims = 1); rtol = 1.0e-4, atol = 1.0e-7)
             @test maximum(p[41:end, :]) < 1.0e-20
 

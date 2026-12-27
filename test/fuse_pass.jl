@@ -377,6 +377,7 @@ end
 
 # Arrays that a fused function makes: of an array of the host, and new.
 pass_uploads!(y, W, x) = (y .= BFloat16.(pass_relu.(W * NPUArray(x))); y)
+pass_all_uploaded(A, B, C, D) = NNlib.softmax(NPUArray(A) * NPUArray(B) .+ NPUArray(C) * NPUArray(D); dims = 1)
 function pass_allocates(W, x, n)
     h = NPUArray{BFloat16}(undef, size(W, 1), size(x, 2))
     h .= BFloat16.(W * x)
@@ -389,6 +390,10 @@ end
     # An array of the host is made one of the NPU where the code says so.
     uploads = compile_fused(pass_uploads!, typeof((y, W, zeros(BFloat16, 16, 4))))
     @test length(uploads.stages) == 1 && occursin("IRON.uploaded", uploads.lowered)
+    # Also where all arguments are arrays of the host, in a function of any size.
+    A, B = zeros(BFloat16, 128, 128), zeros(BFloat16, 128, 64)
+    all_uploaded = compile_fused(pass_all_uploaded, typeof((A, B, A, B)))
+    @test all_uploaded.call !== nothing && length(all_uploaded.stages) == 1
     # A new array is stored into and used.
     allocates = compile_fused(pass_allocates, typeof((W, x, 3)))
     @test length(allocates.stages) == 2 && occursin("IRON.new_array", allocates.lowered)
