@@ -193,6 +193,16 @@ function fft_network(N)
     return planes, [p.f for p in vec(points)]
 end
 
+# The transform of signal `c` in `Y`, real parts and then imaginary ones with
+# frequency `f` at `at[f]`, as complex numbers in their natural order.
+function natural_column!(spectrum, Y, at::Vector{Int32}, c)
+    N = length(at)
+    @inbounds @simd ivdep for f in 1:N
+        spectrum[f, c] = complex(Y[at[f], c], Y[N + at[f], c])
+    end
+    return nothing
+end
+
 function main(; N = 512, signals = 2048, per = signals ÷ 32)
     RUN || return println("fft: set IRON_RUN=1 to run it on the NPU")
     rng = Xoshiro(4)
@@ -210,12 +220,10 @@ function main(; N = 512, signals = 2048, per = signals ÷ 32)
     plan = FFTW.plan_fft(signal, 1)
     expected = plan * signal
     # The frequencies in their natural order: a copy on the host.
-    at = invperm(order .+ 1)
+    at = Int32.(invperm(order .+ 1))
     Y, spectrum = zeros(Float32, 2N, signals), similar(signal)
-    natural!(spectrum, Y) = @inbounds Threads.@threads for c in axes(spectrum, 2)
-        for f in 1:N
-            spectrum[f, c] = complex(Y[at[f], c], Y[N + at[f], c])
-        end
+    natural!(spectrum, Y) = Threads.@threads for c in axes(spectrum, 2)
+        natural_column!(spectrum, Y, at, c)
     end
     copyto!(Y, y)
     natural!(spectrum, Y)
@@ -234,6 +242,10 @@ function main(; N = 512, signals = 2048, per = signals ÷ 32)
         # A butterfly is 10 operations of real numbers, and there are N / 2 for each of log2(N) stages.
         operations = 10 * (N ÷ 2) * round(Int, log2(N)) * signals, bytes = sizeof(X) + sizeof(Y),
     )
+    # What the time with copies is made of, besides the launch.
+    there, back = timed_host(() -> copyto!(x, X)), timed_host(() -> copyto!(Y, y))
+    ordered = timed_host(() -> natural!(result, Y))
+    @printf("fft: the signals to the NPU %.3f ms, the result back %.3f ms, its natural order %.3f ms\n", there.min, back.min, ordered.min)
     return nothing
 end
 
