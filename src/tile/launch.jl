@@ -269,22 +269,27 @@ function fitting_design(kernels::Vector{TileKernel}, small::Bool; rows::Bool, he
     return design, fitting_build(flags -> compiled_design(design; flags), small)
 end
 
-# What `build(flags)` returns for the first of these that fits the program memory of a core: the
-# code as it is, the code without unrolled loops, and with `small` that with `SMALL_CODE_FLAGS`.
+# What `build(flags)` returns for the first of these that fits a core: the code as it is, the
+# code without unrolled loops, and with `small` that with `SMALL_CODE_FLAGS`. A core is short of
+# program memory or of stack: unrolled loops are more code and hold more values, so the second
+# build is tried after either, and the flags only for code that is too long.
 # A build that does not fit is kept as such (see `compile`), so only the first launch of a
 # design, in the first process, tries the ones before the one that fits.
 function fitting_build(build, small::Bool)
     try
         return build(String[])
     catch e
-        (e isa ProgramOverflow && (UNROLL_BROADCASTS[] || small)) || rethrow()
+        e isa Union{ProgramOverflow, StackShortfall} || rethrow()
+        (UNROLL_BROADCASTS[] || (small && e isa ProgramOverflow)) || rethrow()
     end
     return Base.ScopedValues.@with UNROLLING => false begin
         if UNROLL_BROADCASTS[]
             try
                 return build(String[])
             catch e
-                (e isa ProgramOverflow && small) || rethrow()
+                e isa Union{ProgramOverflow, StackShortfall} || rethrow()
+                # The stack of the code as the kernel has it is what the caller makes other tiles for.
+                (small && e isa ProgramOverflow) || rethrow()
             end
         end
         build(SMALL_CODE_FLAGS)

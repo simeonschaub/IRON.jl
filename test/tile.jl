@@ -1629,6 +1629,21 @@ end
         @test tried(3, false) == (:overflow, [(true, false), (false, false)])
         @test tried(3, true) == (:built, [(true, false), (false, false), (false, true)])
         @test tried(4, true) == (:overflow, [(true, false), (false, false), (false, true)])
+        # A core that is short of stack: the build without unrolled loops, and no flags after it.
+        function short(fits, small)
+            builds = Bool[]
+            result = try
+                IRON.fitting_build(small) do flags
+                    push!(builds, IRON.UNROLLING[])
+                    length(builds) < fits && throw(IRON.StackShortfall(2304, 2112))
+                    :built
+                end
+            catch e
+                e isa IRON.StackShortfall ? :short : rethrow()
+            end
+            return result, builds
+        end
+        @test short(2, false) == (:built, [true, false]) && short(3, true) == (:short, [true, false])
         # With the switch off there is no second build of the same code.
         IRON.UNROLL_BROADCASTS[] = false
         try
