@@ -40,6 +40,28 @@ function max_window!(a::Tile{Int32, Tuple{64}}, o::Tile{Int32, Tuple{64}})
     return nothing
 end
 
+# Every shuffle mode of the vector unit on the bytes of `a`, one after the other.
+@generated function shuffles!(a::Tile{T, Tuple{L}}, b::Tile{T, Tuple{L}}, o::Tile{T, Tuple{M}}) where {T, L, M}
+    V, body = Vec{L ÷ 2, T}, Expr(:block)
+    for (k, mode) in enumerate(IRON.SHUFFLE_MODES)
+        IRON.shuffle_shape(mode).bits >= 8 * sizeof(T) || continue
+        vectors = IRON.shuffle_shape(mode).two ? (:(vload($V, a, 1)), :(vload($V, a, $(L ÷ 2 + 1)))) : (:(vload($V, a, 1)),)
+        push!(body.args, :(vstore!(IRON.vshuffled($(vectors...), Val($(QuoteNode(mode)))), o, $((k - 1) * (L ÷ 2) + 1))))
+    end
+    return :($body; nothing)
+end
+# What `shuffles!` stores for `a`: the lanes that `IRON.shuffled_bytes` names.
+function shuffles(a::Vector{T}) where {T}
+    bytes, o = reinterpret(UInt8, a), zeros(T, length(a) ÷ 2, length(IRON.SHUFFLE_MODES))
+    for (k, mode) in enumerate(IRON.SHUFFLE_MODES)
+        IRON.shuffle_shape(mode).bits >= 8 * sizeof(T) || continue
+        o[:, k] = reinterpret(T, bytes[IRON.shuffled_bytes(mode)])
+    end
+    return vec(o)
+end
+struct OneShuffle{Mode} end
+(::OneShuffle{Mode})(a::Tile{T, Tuple{L}}, o::Tile{T, Tuple{L}}) where {Mode, T, L} = (vstore!(IRON.vshuffled(vload(Vec{L, T}, a, 1), Val(Mode)), o, 1); nothing)
+
 product_of_strips!(a, b, c) = (IRON.NPUTile.mac_strips!(c, a, b); nothing)
 
 # The operations whose signed and unsigned forms differ, on unsigned lanes.
@@ -1621,6 +1643,34 @@ end
         @test occursin("arith.constant 12 : i32", ir)
         @test occursin("aievec.shift", ir)
         @test_throws "outside 0:16" lower(window_too_far!, Tuple{Tile{Int32, Tuple{64}}})
+    end
+
+    @testset "shuffle modes" begin
+        bytes = IRON.shuffled_bytes
+        @test length(IRON.SHUFFLE_MODES) == 56 && allunique(IRON.SHUFFLE_MODES)
+        # The transpose of 8 x 8 bytes, and the lanes of two vectors in turn and every other one of them.
+        @test reshape(bytes(:t8_8x8), 8, 8) == permutedims(reshape(1:64, 8, 8))
+        @test bytes(:t32_2x16_lo)[1:4:end] == vec([1:4:29 65:4:93]') && bytes(:t32_2x16_hi)[1:4:end] == vec([33:4:61 97:4:125]')
+        @test bytes(:t32_16x2_lo)[1:4:end] == 1:8:121 && bytes(:t32_16x2_hi)[1:4:end] == 5:8:125
+        @test bytes(:t16_1x2_flip)[1:8] == [3, 4, 1, 2, 7, 8, 5, 6] && bytes(:t512_1x2_hi) == 65:128
+        # A mode of one vector moves its bytes, and the two halves of one of two vectors are all their bytes.
+        for mode in IRON.SHUFFLE_MODES
+            shape = IRON.shuffle_shape(mode)
+            shape.two || @test sort(bytes(mode)) == 1:64
+            shape.hi && @test sort([bytes(Symbol(chopsuffix(String(mode), "_hi"), "_lo")); bytes(mode)]) == 1:128
+        end
+        @test_throws "no shuffle mode :t8_3x3" bytes(:t8_3x3)
+        for (T, L, modes) in ((Int8, 128, 56), (Int16, 64, 46), (Float32, 32, 26))
+            ir = lower(shuffles!, Tuple{Tile{T, Tuple{L}}, Tile{T, Tuple{L}}, Tile{T, Tuple{56 * L ÷ 2}}})
+            @test count("aievec.shuffle", ir) == modes
+        end
+        @test occursin("#aievec<mode[t16_8x8_hi]>", lower(shuffles!, Tuple{Tile{Int8, Tuple{128}}, Tile{Int8, Tuple{128}}, Tile{Int8, Tuple{3584}}}))
+        one(T, L, mode) = lower(OneShuffle{mode}(), Tuple{Tile{T, Tuple{L}}, Tile{T, Tuple{L}}})
+        @test occursin("aievec.shuffle", one(Int16, 32, :t16_4x8))
+        @test_throws "no whole lanes of" one(Int32, 16, :t16_4x8)
+        @test_throws "vectors of 64 bytes" one(Int16, 16, :t16_4x8)
+        @test_throws "takes two vectors, not 1" one(Int16, 32, :t16_32x2_lo)
+        @test_throws "no shuffle mode :t16_5x5" one(Int16, 32, :t16_5x5)
     end
 
     @testset "vector accesses stay in the tile" begin
