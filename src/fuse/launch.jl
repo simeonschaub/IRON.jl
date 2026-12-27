@@ -683,9 +683,9 @@ function schedule(statements::Vector{Statement})
 end
 
 # What of the scope the launches of tile kernels depend on besides the shared
-# design: the columns and rows of the array they may take, and a form that
-# is set for their products.
-tile_switches() = (TILE_COLUMNS[], TILE_ROWS[], DENSE_FORM[])
+# design: the columns and rows of the array they may take, a form that is set
+# for their products, and whether memory tiles keep what they send again.
+tile_switches() = (TILE_COLUMNS[], TILE_ROWS[], DENSE_FORM[], KEEP_SHARED[])
 
 # The launches of the run of `statements`, kept under `key`.
 function scheduled!(statements::Vector{Statement}, key)

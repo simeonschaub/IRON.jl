@@ -502,7 +502,7 @@ end
         kept() = last(IRON.schedule([product]))
         usual = kept()
         @test kept() === usual
-        for switch in (IRON.TILE_ROWS => false, IRON.TILE_COLUMNS => 4, IRON.DENSE_FORM => IRON.DenseForm(32, 8, 256, :groups, 256))
+        for switch in (IRON.TILE_ROWS => false, IRON.TILE_COLUMNS => 4, IRON.KEEP_SHARED => true, IRON.DENSE_FORM => IRON.DenseForm(32, 8, 256, :groups, 256))
             other = Base.ScopedValues.with(kept, switch)
             @test other !== usual && Base.ScopedValues.with(kept, switch) === other
         end
