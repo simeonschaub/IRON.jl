@@ -655,6 +655,19 @@ module TileKernels
         nt.store(y, (1, j), max.(nt.extract(t, (1, 1), (tm, tn); step = (1, tn)), nt.extract(t, (2, 1), (tm, tn); step = (1, tn))))
         return nothing
     end
+    # The rows of a column from its first, second and fourth on, side by side: parts at a step
+    # that are columns of a new tile.
+    function rows_beside!(y, x, tiles)
+        tm, border = tiles
+        j = nt.bid(1)
+        t = nt.load(nt.eachtile(x, (tm + border, 1); step = (tm, 1)), (1, j))
+        out = nt.Tile{eltype(t)}(undef, tm, 3)
+        out = nt.insert(out, (1, 1), identity.(nt.extract(t, (1, 1), (tm, 1); step = (1, 1))))
+        out = nt.insert(out, (1, 2), identity.(nt.extract(t, (2, 1), (tm, 1); step = (1, 1))))
+        out = nt.insert(out, (1, 3), identity.(nt.extract(t, (4, 1), (tm, 1); step = (1, 1))))
+        nt.store(y, (1, j), out)
+        return nothing
+    end
     # The sum of each column and the two after it: parts a column apart.
     function three_columns!(y, x, tiles)
         tm, tn = tiles
@@ -1807,6 +1820,13 @@ end
         @test calls(half, IRON.vjoined) == 1 && calls(half, IRON.vwindow) == 1 && calls(half, IRON.vhalf) == 1
         @test occursin("fill a vector register", kernel_error(() -> compiled(TileKernels.larger_below!, Int8, (16, 16, 32))))
         @test occursin("is not within a tile of 80 rows", kernel_error(() -> compiled(TileKernels.rows_past_the_end!, Float32, (64, 16, 16))))
+        # Broadcasts of parts that are inserted into a tile are computed there: the core keeps
+        # no tile for a part, and here none at all, as the new tile is what is stored.
+        kept() = (
+            beside = IRON.tile_kernel(TileKernels.rows_beside!, Tuple{nt.TileArray{BFloat16, 2}, nt.TileArray{BFloat16, 2}, typeof(nt.Constant((64, 32)))});
+            length(IRON.core_pool([IRON.core_plan(beside, IRON.design_streams([beside]))]))
+        )
+        @test kept() == 0
         # It is an operand of a broadcast, not a tile.
         @test occursin("is an operand of broadcasts only", kernel_error(() -> compiled(TileKernels.stored_part!, Float32, (64, 16, 16))))
     end
@@ -2538,6 +2558,12 @@ if npu_present()
                 @test Array(y) == max.(X[1:64, :], X[2:65, :])
                 quiet(() -> @npu grid = (4,) TileKernels.stencil!(y, x, nt.Constant((64, 16, border))))
                 @test Array(y) == X[1:64, :] .+ X[3:66, :] .- X[2:65, :] .- X[2:65, :]
+            end
+            for (T, border) in ((BFloat16, 32), (Float32, 16), (Int8, 64))
+                X = T.(rand(rng, -9:9, 64 + border, 8))
+                y, x = NPUArray{T}(undef, 64, 24), NPUArray(X)
+                quiet(() -> @npu grid = (8,) TileKernels.rows_beside!(y, x, nt.Constant((64, border))))
+                @test Array(y) == reduce(hcat, [X[k:(k + 63), j] for j in 1:8 for k in (1, 2, 4)])
             end
             X = Float32.(rand(rng, -9:9, 32, 66))
             y, x = NPUArray{Float32}(undef, 32, 64), NPUArray(X)

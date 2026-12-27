@@ -547,6 +547,7 @@ function tile_kernel_ir(@nospecialize(f), @nospecialize(argtypes); splice = noth
     check_region_owners(ir)
     RegionIR.batch!(ir) do
         convert_calls!(ir)
+        insert_in_place!(ir; computed = true)
         fuse_broadcasts!(ir)
         insert_in_place!(ir)
         carry_tiles!(ir)

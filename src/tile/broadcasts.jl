@@ -514,17 +514,24 @@ function uses_tile(ir::RegionIR.IR, ops, tile::RegionIR.Value)
 end
 
 """
-    insert_in_place!(ir) -> Int
+    insert_in_place!(ir; computed = false) -> Int
 
 Have every broadcast of the kernel `ir` whose result is only inserted into a
 tile compute it from a copy of the part it is inserted into (see above), and
-return how many there were.
+return how many there were. With `computed`, only those inserted at an index
+that is not a constant: that is the pass before `fuse_broadcasts!`, after which
+the inserts of joined loops follow the loop and only `store_into_parts!` reaches
+them, which needs constants.
 """
-function insert_in_place!(ir::RegionIR.IR, region::RegionIR.Region = RegionIR.ROOT)
+function insert_in_place!(ir::RegionIR.IR, region::RegionIR.Region = RegionIR.ROOT; computed::Bool = false)
     FUSE_BROADCASTS[] || return 0
-    changed = 0
+    # First the loops that fill several parts of a tile: taking one of their parts here would
+    # leave the others behind an insert, which is after the loop.
+    changed = computed ? 0 : store_into_parts!(ir, region; joined = true)
     for insert in collect(RegionIR.ops(ir, region))
         RegionIR.kind(ir, insert) == k"nputile.insert" || continue
+        # Before the loops are joined, only where `store_into_parts!` could do nothing after it.
+        computed && all(o -> constant_operand(ir, o) isa Int, RegionIR.operands(ir, insert, :index)) && continue
         # Anew for every insert: the one before may have replaced operations.
         ops = collect(RegionIR.ops(ir, region))
         order = Dict{RegionIR.Op, Int}(o => i for (i, o) in enumerate(ops))
@@ -541,8 +548,8 @@ function insert_in_place!(ir::RegionIR.IR, region::RegionIR.Region = RegionIR.RO
         m = RegionIR.def(ir, made)
         (m isa RegionIR.ResultOf && RegionIR.kind(ir, m.op) == k"nputile.tile" && isempty(RegionIR.operands(ir, m.op))) || continue
         haskey(order, m.op) || continue
-        RegionIR.nuses(ir, value) == 1 || continue
-        # The new tile is only what a loop fills and the insert takes.
+        # The new tile is only what a loop fills, as it is or as a view of it, and the insert takes.
+        count(use -> called(ir, use.op) !== tile_view, RegionIR.uses(ir, value)) == 1 || continue
         values, moves = stored_values(ir, made)
         (move === nothing ? isempty(moves) : moves == [move]) || continue
         all(x -> made_before(ir, x, m.op, order), Any[whole; index]) || continue
@@ -553,9 +560,9 @@ function insert_in_place!(ir::RegionIR.IR, region::RegionIR.Region = RegionIR.RO
         RegionIR.replace!(ir, m.op => (RegionIR.result(ir, copy),))
         changed += 1
     end
-    changed += store_into_parts!(ir, region)
+    computed || (changed += store_into_parts!(ir, region))
     for op in collect(RegionIR.ops(ir, region)), inner in collect(RegionIR.regions(ir, op))
-        changed += insert_in_place!(ir, inner)
+        changed += insert_in_place!(ir, inner; computed)
     end
     return changed
 end
@@ -604,13 +611,14 @@ function holder(ir::RegionIR.IR, ops::Vector{RegionIR.Op}, op::RegionIR.Op)
 end
 
 """
-    store_into_parts!(ir, region) -> Int
+    store_into_parts!(ir, region; joined = false) -> Int
 
 Have every broadcast in `region` of the kernel `ir` whose result is only
 inserted into a tile at a constant index, and that `insert_in_place!` has left,
 store its vectors into that tile (see above), and return how many there were.
+With `joined`, only those of loops that store more than one result.
 """
-function store_into_parts!(ir::RegionIR.IR, region::RegionIR.Region)
+function store_into_parts!(ir::RegionIR.IR, region::RegionIR.Region; joined::Bool = false)
     changed = 0
     # The parts that loops store into already, by the tile.
     parts = Dict{RegionIR.Value, Vector{Any}}()
@@ -634,7 +642,7 @@ function store_into_parts!(ir::RegionIR.IR, region::RegionIR.Region)
         made isa RegionIR.Value || continue
         m = RegionIR.def(ir, made)
         (m isa RegionIR.ResultOf && RegionIR.kind(ir, m.op) == k"nputile.tile" && isempty(RegionIR.operands(ir, m.op))) || continue
-        RegionIR.nuses(ir, value) == 1 || continue
+        count(use -> called(ir, use.op) !== tile_view, RegionIR.uses(ir, value)) == 1 || continue
         values, moves = stored_values(ir, made)
         (move === nothing ? isempty(moves) : moves == [move]) || continue
         stores, views, plain = RegionIR.Op[], RegionIR.Op[], true
@@ -654,6 +662,7 @@ function store_into_parts!(ir::RegionIR.IR, region::RegionIR.Region)
         loops = unique(RegionIR.Op[something(holder(ir, ops, st), insert) for st in stores])
         (length(loops) == 1 && only(loops) != insert && lane_loop(ir, only(loops)) !== nothing) || continue
         loop = only(loops)
+        joined && length(lane_loop(ir, loop).stores) < 2 && continue
         haskey(order, m.op) && order[m.op] < order[loop] < order[insert] || continue
         # The tile is there before the loop, and nothing reads it from the loop to the insert.
         made_before(ir, whole, loop, order) || continue
