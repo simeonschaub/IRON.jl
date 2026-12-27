@@ -199,9 +199,9 @@ end
 # without elements has no buffer, as the driver makes none of no bytes; no
 # launch takes it (see `check_buffers`).
 function _npu_empty(::Type{T}, dims::Dims{N}) where {T, N}
-    dev = _device!()
     nbytes = prod(dims) * sizeof(T)
     nbytes == 0 && return NPUArray{T, N}(nothing, Array{T, N}(undef, dims))
+    dev = _device!()
     large = nbytes >= LARGE_PAGE ? large_buffer(dev, nbytes) : nothing
     bo, p = large === nothing ? (b = _bo_alloc(dev, nbytes, 0, false); (b, _bo_map(b))) : large
     data = unsafe_wrap(Array, Ptr{T}(p), dims; own = false)
