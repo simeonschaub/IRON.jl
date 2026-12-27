@@ -14,7 +14,7 @@ whole path.
 Modules = [IRON, IRON.NPUTile]
 Public = false
 Filter = Main.internal
-Pages = Main.sources("tile/language.jl", "tile/quantized.jl", "tile/integers.jl", "tile/strips.jl", "tile/dialect.jl")
+Pages = Main.sources("tile/language.jl", "tile/windows.jl", "tile/search.jl", "tile/quantized.jl", "tile/integers.jl", "tile/strips.jl", "tile/dialect.jl", "tile/broadcasts.jl")
 ```
 
 ## The analysis of the indices
