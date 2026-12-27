@@ -187,6 +187,10 @@ it hides what the NPU stores there. So they take turns, under these rules:
     written from outside the expression.
   - Reading or writing `A` while a launch runs on it, from another task, is
     undefined.
+  - Every launch waits until it is done for now, but do not rely on that for
+    `A`: launches are to become asynchronous, as those of CUDA.jl are, and the
+    host will then have to synchronize before it reads or writes `A`. Access
+    through [`IRON.on_host`](@ref) is right in either case.
   - The other methods (`Array(a)`, `copyto!`, `fill!`, `on_host`) work as for any
     `NPUArray`.
 

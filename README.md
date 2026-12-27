@@ -874,6 +874,11 @@ the expression is done, so the `Array` is read and written outside the
 expression. Reading or writing it from another task while a launch runs on it
 is undefined.
 
+Every launch waits until it is done for now. Do not rely on that for wrapped
+arrays: launches are to become asynchronous, as those of CUDA.jl are, and the
+host will then have to synchronize before it reads or writes the `Array`. Access
+through `IRON.on_host(f, x)` is right in either case.
+
 The `NPUArray` holds on to the `Array`, so either can be dropped first. The `Array`
 is not to be resized: launches on the `NPUArray` are errors then.
 
