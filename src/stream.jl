@@ -28,11 +28,12 @@
     check_host_access()
 
 What everything that reads or writes an [`NPUArray`](@ref) on the host calls
-first. Its method is `@fuse`'s: in a fused function that is running, a use of
-an array by the host is an error (see `host_access`), as the stages of the
-function run when it returns.
+first: it calls `HOST_ACCESS_CHECK[]`, which does nothing until `@fuse` sets it.
+In a fused function that is running, a use of an array by the host is an error
+(see `host_access`), as the stages of the function run when it returns.
 """
-function check_host_access end
+check_host_access() = (HOST_ACCESS_CHECK[]()::Nothing; nothing)
+const HOST_ACCESS_CHECK = Ref{Any}(Returns(nothing))
 
 # Which side has written the buffer since the caches of the host were last synced
 # with the device.

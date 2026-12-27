@@ -897,8 +897,8 @@ const PENDING_KEY = :IRON_pending_products
 
 pending() = get(task_local_storage(), PENDING_KEY, nothing)::Union{Nothing, Vector{Statement}}
 
-# The method of the function that `src/stream.jl` declares.
-check_host_access() = (RECORDING[] == 0 || host_access(); nothing)
+# What `check_host_access` of `src/stream.jl` calls.
+HOST_ACCESS_CHECK[] = () -> (RECORDING[] == 0 || host_access(); nothing)
 
 # Run `statement`, or collect it where the task collects statements.
 function enqueue!(statement::Statement)
