@@ -1379,6 +1379,14 @@ function core_pool(plans)
     return pool
 end
 
+# Whether the part `V` of the matrix `T` at the element `offset`, a number or
+# what a core computes, has all its columns at multiples of a vector.
+function part_of_vectors(@nospecialize(T), @nospecialize(V), offset)
+    (length(size(T)) == 2 && length(size(V)) == 2 && offset isa Int) || return false
+    L = NPUTile.copy_lanes(eltype(T))
+    return first(size(T)) % L == 0 && first(size(V)) % L == 0 && offset % L == 0
+end
+
 # Emit `f(arguments...)` into `block`, where an argument is a constant, or a
 # pair of the type and the MLIR value of one that is not. Returns the MLIR value
 # of the result, if it has one.
@@ -1532,7 +1540,10 @@ function emit_tile_op!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
             if contiguous(size(V), size(T))
                 emit_helper!(kc, block, copyto!, V => emit_view!(kc, block, V, into, offset), V => lookup!(kc, block, value))
             else
-                emit_helper!(kc, block, copy_part!, T => into, V => lookup!(kc, block, value), offset isa Int ? offset : Int => offset)
+                emit_helper!(
+                    kc, block, copy_part!, T => into, V => lookup!(kc, block, value), offset isa Int ? offset : Int => offset,
+                    Val(part_of_vectors(T, V, offset)),
+                )
             end
         end
         kc.values[v] = into
