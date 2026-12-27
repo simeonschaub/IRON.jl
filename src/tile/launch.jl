@@ -344,13 +344,14 @@ same_mark(@nospecialize(mark), @nospecialize(a), ::Vector{NPUArray}) = !(a isa U
 # A launch that was made, and what it was made for: the design that was asked
 # for, and the function, grid and argument marks of each call. `kernels` are
 # the `id`s of the kernels that the functions were in the world age `world`,
-# the last one the launch was found to be of. `keep` is what `KEEP_SHARED` was.
+# the last one the launch was found to be of. `switches` is what `tile_switches()`
+# was: the design of a launch and its sequence depend on them.
 mutable struct MadeLaunch
     const design::Union{Nothing, CompiledTileDesign}
     const calls::Vector{Tuple{Any, Dims, Vector{Any}}}
     const kernels::Vector{UInt}
     const launch::TileLaunch
-    const keep::Union{Nothing, Bool}
+    const switches::Any
     @atomic world::UInt
 end
 
@@ -371,7 +372,7 @@ function launch_hash(calls::Vector{TileCall})
 end
 
 function is_launch_of(made::MadeLaunch, calls::Vector{TileCall}, arrays::Vector{NPUArray}, design)
-    made.design === design && made.keep === KEEP_SHARED[] && length(made.calls) == length(calls) || return false
+    made.design === design && made.switches == tile_switches() && length(made.calls) == length(calls) || return false
     for ((f, grid, marks), call) in zip(made.calls, calls)
         f === call.f && grid == call.grid && length(marks) == length(call.args) || return false
         for (mark, a) in zip(marks, call.args)
@@ -415,7 +416,7 @@ function launch_tiles(calls::Vector{TileCall}; design::Union{Nothing, CompiledTi
             stale = made
             made = MadeLaunch(
                 design, Tuple{Any, Dims, Vector{Any}}[(c.f, c.grid, Any[argument_mark(a, arrays) for a in c.args]) for c in calls],
-                ids, new_launch(TileStage[TileStage(k, c, arrays) for (k, c) in zip(kernels, calls)], arrays, design), KEEP_SHARED[], world,
+                ids, new_launch(TileStage[TileStage(k, c, arrays) for (k, c) in zip(kernels, calls)], arrays, design), tile_switches(), world,
             )
             @lock MADE_LAUNCHES_LOCK begin
                 known = get!(() -> MadeLaunch[], MADE_LAUNCHES, key)
@@ -457,7 +458,9 @@ function new_launch(
     )
     design === nothing && (design = launch_design(stages, arrays))
     kinds = stage_kinds(design, stages)
-    key = (kinds, stages_key(stages, arrays), whole_stores)
+    # A design can run a launch with or without its memory tiles keeping what
+    # they send again (see `launch_kept`), which is a switch of the scope.
+    key = (kinds, stages_key(stages, arrays), whole_stores, tile_switches())
     return @lock design.lock get!(() -> make_launch(design, kinds, stages, arrays; whole_stores), design.sequences, key)
 end
 

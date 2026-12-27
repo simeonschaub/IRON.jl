@@ -2149,5 +2149,24 @@ if npu_present()
             message = kernel_error(() -> @npu TileKernels.many_arrays!(ys, xs))
             @test occursin("this launch has 16 arrays", message) && occursin("15 host buffers", message)
         end
+
+        @testset "launches are kept by the switches of the scope" begin
+            X = ints(128, 256)
+            y, x = NPUArray{BFloat16}(undef, 128, 256), NPUArray(X)
+            launch() = @npu grid = (16,) TileKernels.scaled!(y, x, 0.5f0, nt.Constant((128, 16)))
+            made() = sum(length, values(IRON.MADE_LAUNCHES); init = 0)
+            launch()
+            before = made()
+            # On 4 columns of the array the launch is another one, on another
+            # design, and it is made once.
+            for _ in 1:2
+                fill!(y, zero(BFloat16))
+                Base.ScopedValues.with(launch, IRON.TILE_COLUMNS => 4)
+                @test made() == before + 1
+                @test Array(y) == BFloat16.(Float32.(X) .* 0.5f0)
+            end
+            launch()
+            @test made() == before + 1
+        end
     end
 end
