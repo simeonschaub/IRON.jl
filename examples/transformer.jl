@@ -238,7 +238,7 @@ const WEIGHTS = [
 const NPU_WEIGHTS = ("FP8 E4M3", "MXFP8 E4M3", "MXFP4 E2M1", "MXINT8")
 
 """
-    Network(parameters, array, T, round; shared = true, store = nothing)
+    Network(parameters, array, T, round; shared = true, named = false, store = nothing)
 
 The network with the trained `parameters` and everything it computes with, in
 arrays of the kind `array` (`Array` or `NPUArray`) with elements of `T`: the
@@ -271,7 +271,7 @@ mutable struct Network{A}
     length::Int
 end
 
-function Network(parameters, array, T, round; shared::Bool = true, store = nothing)
+function Network(parameters, array, T, round; shared::Bool = true, named::Bool = false, store = nothing)
     (; d, heads, hidden, context) = GPT
     hidden == heads * d || error("the caches are laid out for an MLP of $(heads * d) hidden units, not $hidden")
     vocabulary = size(parameters.tok, 2)
@@ -317,9 +317,31 @@ function Network(parameters, array, T, round; shared::Bool = true, store = nothi
     # The design is made from a dry run of the network, and compiled here,
     # for texts of every size.
     if shared && array === NPUArray
-        net.design = IRON.SharedDesign(() -> blocks!(net, buckets[first(BUCKETS)], mask, 1, 1))
+        started = time()
+        net.design = named ? IRON.SharedDesign(calls(net, buckets[first(BUCKETS)], mask)...) :
+            IRON.SharedDesign(() -> blocks!(net, buckets[first(BUCKETS)], mask, 1, 1))
+        get(ENV, "IRON_DESIGN_TIME", "0") == "1" &&
+            println("DESIGN\t", named ? "named calls" : "dry run", "\t", Base.round(time() - started; digits = 2), " s\t", net.design, "\t", hash(sort!(collect(net.design.tiles.ids))))
     end
     return net
+end
+
+# The calls of fused functions that `blocks!` makes, for a design of named
+# calls: what the dry run of `blocks!` finds by running it.
+function calls(net::Network, bucket, mask)
+    blocks, weights = bucket.blocks, net.weights.blocks
+    named = Any[(project!, blocks[1], bucket.x, weights[1], net.unit, net.round)]
+    x = bucket.x
+    for (i, (a, cache, w)) in enumerate(zip(blocks, net.caches, weights))
+        attention! = w.plain ? attend! : attend_stored!
+        push!(
+            named, i < length(blocks) ?
+                (attend_project!, attention!, a, x, cache, mask, w, blocks[i + 1], weights[i + 1], net.unit, net.round) :
+                (attend_head!, attention!, a, x, cache, mask, w, bucket, net.weights, net.unit, net.round)
+        )
+        x = a.out
+    end
+    return named
 end
 
 # The activations of the columns of `bucket.x` through all blocks and to the

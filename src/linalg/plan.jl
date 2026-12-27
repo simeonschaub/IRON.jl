@@ -237,6 +237,34 @@ function SharedDesign(f, base::Union{Nothing, SharedDesign} = nothing; compiling
 end
 
 """
+    IRON.SharedDesign(calls::Tuple...; base = nothing)
+
+A prototype: the design of the launches of `calls`, each `(f, args...)` for a
+call `f(args...)` of a function under [`@fuse`](@ref), without a dry run of
+the program. Nothing of the program runs but the fused functions, of which
+nothing is computed, so the program has no need of [`IRON.dry_run`](@ref):
+
+    design = IRON.SharedDesign((hidden!, h, x, weights), (classify!, y, h, weights))
+
+The arrays are those of the calls, or others of their types and sizes. A
+call with keyword arguments cannot be named.
+"""
+function SharedDesign(call::Tuple, calls::Tuple...; base::Union{Nothing, SharedDesign} = nothing, compiling = missing)
+    named = map((call, calls...)) do (f, args...)
+        raw = Ref{Any}(nothing)
+        Base.ScopedValues.with(() -> f(args...), FUSED_RAW => raw)
+        # A function that only calls fused functions is none: its own code
+        # would have to run.
+        (raw[] === nothing || last(raw[]) !== args) &&
+            error("IRON: `$f` is no function defined with `@fuse`: an `IRON.SharedDesign` of calls names fused functions")
+        raw[]
+    end
+    return SharedDesign(base; compiling) do
+        foreach(((raw, given),) -> fused(raw, given...), named)
+    end
+end
+
+"""
     shared_mode()
 
 What tells the schedules of the launches of this scope from those of another:

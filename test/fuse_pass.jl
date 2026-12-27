@@ -1794,6 +1794,16 @@ end
         @test more.id > design.id
     end
 
+    # A design of named calls of fused functions has the kernels of the dry
+    # run of those calls, and leaves the arrays as they were.
+    let
+        named = IRON.SharedDesign((pass_shared_net!, hs, ls, x); compiling = nothing)
+        @test kernel_ids(named) == kernel_ids(design) && all(h -> h.undefined === nothing, hs)
+        both = IRON.SharedDesign((pass_shared_net!, hs, ls, x), (pass_shared_tanh!, y, W, x); compiling = nothing)
+        @test kernel_ids(both) == kernel_ids(IRON.SharedDesign(() -> pass_shared_tanh!(y, W, x), design; compiling = nothing))
+        @test_throws "is no function defined with `@fuse`" IRON.SharedDesign((net!,); compiling = nothing)
+    end
+
     # An error in the dry run leaves the arrays as they were.
     y.undefined = "before"
     let
