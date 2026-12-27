@@ -168,9 +168,6 @@ const UNFINISHED = Work[]
 # write the buffers.
 const LOST = Work[]
 
-# No work, for the most common answer; nothing is ever added to it.
-const NO_WORK = Work[]
-
 # The most unfinished work a stream keeps; a submission beyond it waits for the
 # oldest first.
 const MAX_PENDING = 32
@@ -210,7 +207,7 @@ busy(st::SharedBuffer) = @lock STATE_LOCK (prune!(st); st.writer !== nothing || 
 # The unfinished work that a use of `buffers` comes after: their
 # writers, and of those it writes, their readers. With `STATE_LOCK` held.
 function dependencies(buffers, writes)
-    isempty(UNFINISHED) && return NO_WORK
+    isempty(UNFINISHED) && return Work[]
     deps = Work[]
     for (st, w) in zip(buffers, writes)
         prune!(st)
@@ -246,7 +243,7 @@ end
 
 # The unfinished writers of those of `buffers` that `reads` says are read.
 # With `STATE_LOCK` held.
-inputs(buffers, reads) = isempty(UNFINISHED) ? NO_WORK :
+inputs(buffers, reads) = isempty(UNFINISHED) ? Work[] :
     unique!(Work[st.writer for (st, r) in zip(buffers, reads) if r && st.writer !== nothing])
 
 # Record the new `work` in its buffers and in its stream. With
@@ -317,7 +314,7 @@ failure_error(w::Work) = ErrorException("IRON: $(w.failure)")
 function finish_before!(w::Work)
     earlier = @lock STATE_LOCK begin
         i = something(findfirst(x -> x === w, UNFINISHED), 1)
-        i == 1 ? NO_WORK : filter(x -> x.context === w.context, UNFINISHED[1:(i - 1)])
+        i == 1 ? Work[] : filter(x -> x.context === w.context, UNFINISHED[1:(i - 1)])
     end
     foreach(finish!, earlier)
     return nothing
@@ -414,7 +411,7 @@ function record_end!(w::Work, wrong, ended::UInt64)
     filter!(x -> x !== w, UNFINISHED)
     filter!(x -> x !== w, w.stream.pending)
     w.host = nothing
-    w.deps = w.inputs = NO_WORK
+    w.deps = w.inputs = Work[]
     w.lost ? push!(LOST, w) : foreach(empty!, (w.keep, w.buffers))
     @atomic :release w.done = true
     return nothing
@@ -578,7 +575,7 @@ function submit_run!(prepare, start, context, arrays, writes, reads; reason::Abs
         end
         push!(keep, arrays)
         return register!(
-            Work(run, context, nothing, buffers, written, read, inputs(buffers, read), keep, NO_WORK, s, reason)
+            Work(run, context, nothing, buffers, written, read, inputs(buffers, read), keep, Work[], s, reason)
         )
     end
     while true
