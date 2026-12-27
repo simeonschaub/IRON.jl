@@ -1639,6 +1639,12 @@ end
             IRON.ObjCache.put!(IRON.LOCKS_NAMESPACE, IRON.locks_key(key), Vector{UInt8}("`acq` after `rel`"))
             @test_throws "cycles apart, with which the core can compute wrong values or hang: `acq` after `rel`" IRON.compile(program; workdir = dir, flags)
             @test !isfile(joinpath(dir, "aiecc.log"))
+            # The same for an instruction under a wrong mode in all builds.
+            other = ["--no-flag-either"]
+            key = IRON.design_key(IRON.generate_mlir(program), peano, other)
+            IRON.ObjCache.put!(IRON.MODES_NAMESPACE, IRON.modes_key(key), Vector{UInt8}("`vsrs.4x` finds 1"))
+            @test_throws "with which the core computes wrong values: `vsrs.4x` finds 1" IRON.compile(program; workdir = dir, flags = other)
+            @test !isfile(joinpath(dir, "aiecc.log"))
         end
         # Each of several cores is checked by its own code, though `llc` runs for
         # some of them at the same time.

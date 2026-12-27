@@ -172,3 +172,9 @@ Base.showerror(io::IO, err::WrongModes) = print(
     value than it needs, with which the core computes wrong values: $(err.message). This is a fault \
     of the compiler; narrowing in one width in a loop avoids it."
 )
+
+# The on-disk record that a design has an instruction under a wrong mode in both of its
+# builds: the namespace of the object cache, for the message of a `WrongModes`, and what
+# the record of the design of `key` is kept under (see `locks_key`).
+const MODES_NAMESPACE = "IRON/wrong-modes"
+modes_key(key) = ObjCache.keyhash(1, join(MODE_FLAGS, '\0'), key...)
