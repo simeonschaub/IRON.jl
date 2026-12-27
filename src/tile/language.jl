@@ -229,6 +229,11 @@ The tiles of `shape` along `axis` of `A`: `cld(size(A, axis), shape[axis])`.
     for a load `hold`, and no other: there are no hints for a transfer. The tiles of `nt.eachtile` have the \
     `padding_mode`, the `edge` and the `hold` it is given"
 )
+@inline check_view_keywords(::@NamedTuple{}) = nothing
+@inline check_view_keywords(::NamedTuple) = kernel_problem(
+    "`nt.eachtile` takes `step` and `padding_mode` of cuTile.jl's keywords, `edge` and `hold`, and no other: \
+    there are no hints for a transfer"
+)
 
 @inline padding(mode::PaddingMode.T) = mode
 @inline padding(mode) = kernel_problem(
@@ -383,8 +388,9 @@ keywords but `edge` and `hold` are cuTile.jl's.
 """
 @inline function eachtile(
         a::TileArray{T, N}, shape::NTuple{N, Integer};
-        step::NTuple{N, Integer} = shape, padding_mode = PaddingMode.Zero, edge = :pad, hold::Integer = 0,
+        step::NTuple{N, Integer} = shape, padding_mode = PaddingMode.Zero, edge = :pad, hold::Integer = 0, unsupported...,
     ) where {T, N}
+    check_view_keywords(values(unsupported))
     mode, ends = padding(padding_mode), edges(edge, Val(N))
     return TiledView{typeof(a), map(Int, shape), map(Int, step), padding(mode, ends), ends, Int(hold)}(a)
 end

@@ -242,8 +242,8 @@ Base.ndims(::TransposedArray) = 2
 @inline turned_edge(edge) = edge
 @inline turned_edge(edge::Tuple) = reverse(edge)
 @inline turned_hold(hold::Integer) = hold == 0 ? 0 : kernel_problem("a memory tile does not hold several tiles of a transposed matrix: load it without `hold`")
-@inline eachtile(a::TransposedArray, shape::NTuple{2, Integer}; step::NTuple{2, Integer} = shape, padding_mode = PaddingMode.Zero, edge = :pad, hold::Integer = 0) =
-    TransposedTiles(eachtile(a.parent, reverse(shape); step = reverse(step), padding_mode, edge = turned_edge(edge), hold = turned_hold(hold)))
+@inline eachtile(a::TransposedArray, shape::NTuple{2, Integer}; step::NTuple{2, Integer} = shape, padding_mode = PaddingMode.Zero, edge = :pad, hold::Integer = 0, unsupported...) =
+    TransposedTiles(eachtile(a.parent, reverse(shape); step = reverse(step), padding_mode, edge = turned_edge(edge), hold = turned_hold(hold), unsupported...))
 @inline load(a::TransposedArray, index::Tuple, shape::NTuple{2, Integer}; padding_mode = PaddingMode.Zero, edge = :pad, hold::Integer = 0, unsupported...) =
     TransposedTile(load(a.parent, reverse(index), reverse(shape); padding_mode, edge = turned_edge(edge), hold = turned_hold(hold), unsupported...))
 @inline load(v::TransposedTiles, index::Tuple; unsupported...) = TransposedTile(load(v.tiles, reverse(index); unsupported...))

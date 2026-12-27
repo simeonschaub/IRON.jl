@@ -514,13 +514,28 @@ module TileKernels
         return nothing
     end
 
+    const HINTED_LOAD_LINE = @__LINE__() + 2
     function hinted_load!(y, x, tiles)
         nt.store(y, (1, nt.bid(1)), nt.load(x, (1, nt.bid(1)), tiles; latency = 1))
         return nothing
     end
 
-    # A first kernel may have its tile sizes written into it, so that no
-    # argument says that it is a kernel.
+    const HINTED_TILES_LINE = @__LINE__() + 2
+    function hinted_tiles!(y, x, tiles)
+        tiled = nt.eachtile(x, tiles; latency = 1)
+        nt.store(y, (1, nt.bid(1)), nt.load(tiled, (1, nt.bid(1))))
+        return nothing
+    end
+
+    # What a first kernel may have: something printed, and tile sizes that
+    # are written into it, so that no argument says that it is a kernel.
+    const PRINTING_LINE = @__LINE__() + 3
+    function printing!(y, x, tiles)
+        j = nt.bid(1)
+        println("grid point ", j)
+        nt.store(y, (1, j), nt.load(x, (1, j), tiles))
+        return nothing
+    end
 
     function fixed_tiles!(y, x)
         j = nt.bid(1)
@@ -1499,6 +1514,20 @@ end
             )
             @test_throws "IRON: `$name` is called in a tile kernel, which runs on the cores of the NPU; it was called on the host" call()
         end
+
+        # What a core cannot run is named by the line of the kernel.
+        T = Tuple{A(2), A(2), typeof(nt.Constant((64, 16)))}
+        message(f) = kernel_error(() -> IRON.tile_kernel(f, T))
+        here = @__FILE__
+        @test occursin(
+            "`printing!` cannot run on a core: `println`, which it calls, handles errors with `try` ($here:$(TileKernels.PRINTING_LINE))",
+            message(TileKernels.printing!),
+        )
+        hinted = message(TileKernels.hinted_load!)
+        @test occursin("there are no hints for a transfer", hinted) && endswith(hinted, " at $here:$(TileKernels.HINTED_LOAD_LINE)")
+        hinted = message(TileKernels.hinted_tiles!)
+        @test occursin("`nt.eachtile` takes `step` and `padding_mode` of cuTile.jl's keywords, `edge` and `hold`, and no other", hinted)
+        @test endswith(hinted, " at $here:$(TileKernels.HINTED_TILES_LINE)")
     end
 
     @testset "the arguments of a launch" begin
