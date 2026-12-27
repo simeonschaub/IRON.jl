@@ -1228,9 +1228,9 @@ end
 
 # transpose(tile), permutedims(tile), permutedims(tile, perm), tile'
 #
-# The transpose of a matrix, as a new tile, as in cuTile.jl: 16 x 16 elements
-# of 32 bits at a time where both sizes are multiples of 16, and otherwise an
-# element at a time. Of a vector, the row that it is, which is the same memory.
+# The transpose of a matrix, as a new tile, as in cuTile.jl: with shuffles of
+# whole vectors for the sizes below, and otherwise an element at a time. Of a
+# vector, the row that it is, which is the same memory.
 @inline Base.transpose(t::Tile{T, Tuple{M, N}}) where {T, M, N} = transposed_tile(t)
 @inline Base.transpose(t::Tile{T, Tuple{M}}) where {T, M} = reshape(t, 1, M)
 @inline Base.adjoint(t::Tile{T}) where {T <: Real} = transpose(t)
@@ -1254,9 +1254,8 @@ end
 end
 # Elements of 32 bits in blocks of 16 x 16: the 16 columns of a block are 16
 # vectors, and four rounds of the lanes of two of them in turn
-# (`interleaved_columns`) make them its rows.
-@inline function transposed_tile(t::Tile{T, Tuple{M, N}}) where {T <: Union{Float32, Int32}, M, N}
-    (M % TILE_LANES == 0 && N % TILE_LANES == 0) || return transposed_elements(t)
+# (`interleaved_columns`) make them its rows. For sizes that are multiples of 16.
+@inline function transposed_blocks(t::Tile{T, Tuple{M, N}}) where {T <: Union{Float32, Int32}, M, N}
     out = Tile{T}(undef, N, M)
     V = Vec{TILE_LANES, T}
     for i in 1:TILE_LANES:M, j in 1:TILE_LANES:N
@@ -1264,6 +1263,47 @@ end
         store_columns!(out, j, i, rows...)
     end
     return out
+end
+# Elements that fill a register by 16, 32 or 64, as rounds of one shuffle a vector over the
+# whole tile: the lanes of the two halves of the tile in turn move the columns' index below
+# the rows', once for every factor of two in the columns, and every other lane of each two
+# vectors moves the rows' index above the columns'. Whichever takes fewer rounds is taken.
+# That is for sizes that are powers of two, of two vectors or more, and for two rows or two
+# columns of any even number of vectors. Elements of 32 bits go in blocks where they can,
+# and other tiles an element at a time.
+@inline function transposed_tile(t::Tile{T, Tuple{M, N}}) where {T <: Union{Int8, UInt8, Int16, UInt16, BFloat16, Float32, Int32}, M, N}
+    # Blocks take a third of the cycles of rounds where there are both.
+    (T <: Union{Float32, Int32} && M % TILE_LANES == 0 && N % TILE_LANES == 0) && return transposed_blocks(t)
+    ((M * N) % (2 * register_lanes(T)) == 0 && ((ispow2(M) && ispow2(N)) || M == 2 || N == 2)) || return transposed_elements(t)
+    flat = tile_view(Tile{T, Tuple{M * N}}, t, 0)
+    joined = N == 2 || (M != 2 && trailing_zeros(N) <= trailing_zeros(M))
+    return reshape(shuffled_rounds(flat, Val(trailing_zeros(joined ? N : M)), Val(joined)), N, M)
+end
+# `Rounds` times: the lanes of the two halves of `from` in turn (`Joined`), or every other
+# lane of each two vectors of it, the first of them in the first half of the result.
+@inline shuffled_rounds(from::Tile{T, Tuple{E}}, ::Val{0}, ::Val{Joined}) where {T, E, Joined} = from
+@inline function shuffled_rounds(from::Tile{T, Tuple{E}}, ::Val{Rounds}, joined::Val{Joined}) where {T, E, Rounds, Joined}
+    L = register_lanes(T)
+    V, half = Vec{L, T}, E ÷ 2
+    low, high = shuffle_halves(Val(8 * sizeof(T)), Val(L), joined)
+    to = Tile{T}(undef, E)
+    for k in 0:L:(half - 1)
+        if Joined
+            a, b = vload(V, from, k + 1), vload(V, from, half + k + 1)
+            vstore!(vshuffled(a, b, low), to, 2k + 1)
+            vstore!(vshuffled(a, b, high), to, 2k + L + 1)
+        else
+            a, b = vload(V, from, 2k + 1), vload(V, from, 2k + L + 1)
+            vstore!(vshuffled(a, b, low), to, k + 1)
+            vstore!(vshuffled(a, b, high), to, half + k + 1)
+        end
+    end
+    return shuffled_rounds(to, Val(Rounds - 1), joined)
+end
+# The two modes that give the halves of the lanes of two vectors in turn, or of every other lane of them.
+@generated function shuffle_halves(::Val{W}, ::Val{L}, ::Val{Joined}) where {W, L, Joined}
+    name = Joined ? "t$(W)_2x$(L)" : "t$(W)_$(L)x2"
+    return :((Val($(QuoteNode(Symbol(name, "_lo")))), Val($(QuoteNode(Symbol(name, "_hi"))))))
 end
 @inline store_columns!(out, i, j) = nothing
 @inline function store_columns!(out, i, j, v, rest...)

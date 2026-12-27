@@ -1754,11 +1754,13 @@ end
             @test compiled(TileKernels.transposed!, T, T) isa IRON.TileKernel
         end
         @test compiled(TileKernels.sum_of_all!, BFloat16, BFloat16) isa IRON.TileKernel
-        # 16 x 16 elements of 32 bits are transposed as vectors, other tiles an element at a time.
-        interleaves(kernel) = (n = Ref(0); IRON.RegionIR.walk(op -> n[] += IRON.called(kernel.ir, op) === IRON.vshuffled, kernel.ir); n[])
-        @test interleaves(compiled(TileKernels.transposed!, Float32, Float32)) == 64
-        @test interleaves(compiled(TileKernels.transposed!, Float32, Float32; tiles = (24, 16))) == 0
-        @test interleaves(compiled(TileKernels.transposed!, Int8, Int8)) == 0
+        # Elements of 32 bits in multiples of 16 are transposed in blocks, other sizes that are powers of two,
+        # and two rows or columns, in rounds of two shuffles over the tile, the rest an element at a time.
+        shuffles(T, tiles) = (kernel = compiled(TileKernels.transposed!, T, T; tiles); n = Ref(0); IRON.RegionIR.walk(op -> n[] += IRON.called(kernel.ir, op) === IRON.vshuffled, kernel.ir); n[])
+        @test shuffles(Float32, (16, 16)) == 64 && shuffles(Float32, (48, 16)) == 64 && shuffles(Float32, (64, 4)) == 4 && shuffles(Float32, (24, 16)) == 0
+        @test shuffles(Int8, (64, 64)) == 12 && shuffles(Int8, (64, 8)) == 6 && shuffles(BFloat16, (16, 16)) == 8
+        @test shuffles(BFloat16, (2, 96)) == 2 && shuffles(BFloat16, (96, 2)) == 2 && shuffles(BFloat16, (24, 16)) == 0
+        @test shuffles(Int8, (32, 16)) == 8 && shuffles(Int8, (24, 16)) == 0
         @test compiled(TileKernels.permuted!, Float32, Float32) isa IRON.TileKernel
         # The index of an element is an `Int32` for each column or row.
         classes = compiled(TileKernels.classes!, Int32, Float32)
@@ -2529,6 +2531,17 @@ if npu_present()
                 y = NPUArray{T}(undef, 64, 32)
                 quiet(() -> @npu grid = (4,) TileKernels.transposed!(y, x, nt.Constant((32, 16))))
                 @test Array(y) == permutedims(X)
+            end
+        end
+
+        @testset "transposes by shuffles" begin
+            # Every bit pattern, those of a NaN too: the lanes are moved and not computed with.
+            for (T, tiles) in ((Int8, (64, 64)), (Int8, (64, 8)), (BFloat16, (32, 32)), (BFloat16, (2, 96)), (BFloat16, (96, 2)), (Int16, (16, 16)), (Float32, (64, 4)), (Int32, (48, 16)))
+                (M, N), bits = tiles, T === BFloat16 ? UInt16 : T === Float32 ? UInt32 : T
+                X = rand(Xoshiro(5), bits, M, 4N)
+                x, y = NPUArray(collect(reinterpret(T, X))), NPUArray{T}(undef, 4N, M)
+                quiet(() -> @npu grid = (4,) TileKernels.transposed!(y, x, nt.Constant(tiles)))
+                @test reinterpret(bits, Array(y)) == reduce(vcat, [permutedims(X[:, ((g - 1) * N + 1):(g * N)]) for g in 1:4])
             end
         end
 
