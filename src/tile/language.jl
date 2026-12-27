@@ -789,6 +789,18 @@ struct ConvertTo{T} end
 @inline Base.Broadcast.broadcasted(::TileStyle, ::Type{T}, x) where {T} =
     Base.Broadcast.Broadcasted{TileStyle}(ConvertTo{T}(), (x,))
 
+# `shift_round_saturate.(T, x, shift)`, whose first argument is no operand.
+struct RoundTo{T} end
+@inline (::RoundTo{T})(x, shift::Integer) where {T} = shift_round_saturate(T, x, constant_shift(shift))
+
+# constant_shift(shift) -> Int32
+#
+# The `shift` of a `shift_round_saturate` of tiles, which is a constant from 0 to 31:
+# another one is an error when the kernel is compiled.
+@intrinsic constant_shift(shift::T)::Int32 where {T <: Integer}
+@inline Base.Broadcast.broadcasted(::TileStyle, ::typeof(shift_round_saturate), ::Base.RefValue{Type{T}}, x, shift) where {T} =
+    Base.Broadcast.Broadcasted{TileStyle}(RoundTo{T}(), (x, shift))
+
 # convert(Tile{T}, tile) -> Tile
 #
 # The elements of `tile` converted to `T`, as `T.(tile)`: cuTile.jl's spelling.
@@ -839,10 +851,10 @@ ruled_type(::Type{T}, ::Type{U}, rest::Type...) where {T, U} = same_kind(T, U) ?
 
 # The operands `args` of the function `f`, whose element types as tiles are
 # `eltypes`, with the numbers converted. A shift count does not type the
-# result, and `copysign` and `flipsign` take the sign of their second operand
+# result, neither does that of `shift_round_saturate`, and `copysign` and `flipsign` take the sign of their second operand
 # only, so the numbers of these stay as they are, as does a number that `oftype`
 # converts to.
-const UNRULED = Union{typeof(<<), typeof(>>), typeof(>>>), typeof(copysign), typeof(flipsign)}
+const UNRULED = Union{typeof(<<), typeof(>>), typeof(>>>), typeof(copysign), typeof(flipsign), RoundTo}
 @inline ruled_args(f, args::Tuple, eltypes::Tuple) = map(x -> ruled_scalar(x, eltypes), args)
 @inline ruled_args(::UNRULED, args::Tuple{Any, Any}, ::Tuple) = args
 @inline ruled_args(::typeof(oftype), args::Tuple{Number, Any}, ::Tuple) = args
@@ -914,6 +926,7 @@ function no_lanes_message(@nospecialize(F), lanes)
 end
 function_name(@nospecialize(F)) = Base.issingletontype(F) ? "`$(F.instance)`" : "a `$F`"
 function_name(::Type{ConvertTo{T}}) where {T} = "the conversion to `$T`"
+function_name(::Type{RoundTo{T}}) where {T} = "`shift_round_saturate` to `$T`"
 function_name(::Type{typeof(Base.literal_pow)}) = "`^` with a literal exponent"
 
 # The shape of a dimensionless or one-dimensional tile as a matrix.
@@ -988,7 +1001,8 @@ end
 # under [`@fuse`](@ref). Without `dest`, the result is a new tile of the core's.
 # `dest` may be an argument of the expression that has its shape. `dest .= ...`
 # is discouraged in a kernel, as all that changes a tile in place is.
-@inline function Base.copyto!(dest::Tile{T}, bc::Base.Broadcast.Broadcasted{TileStyle}) where {T}
+@inline Base.copyto!(dest::Tile, bc::Base.Broadcast.Broadcasted{TileStyle}) = copy_lanes!(dest, bc)
+@inline function copy_lanes!(dest::Tile{T}, bc::Base.Broadcast.Broadcasted{TileStyle}) where {T}
     f = flat(bc)
     shape = broadcast_shape(f.args...)
     size(dest) == shape || throw(KernelError("a broadcast that gives a tile of $shape is stored in one of $(size(dest))"))

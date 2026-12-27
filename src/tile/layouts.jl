@@ -20,10 +20,13 @@ const IN_COLUMNS = :columns
 const IN_BLOCKS = :blocks
 const IN_EITHER = :either
 
+# Whether `coded` of a product says that its sums are rounded.
+is_rounded(@nospecialize(coded)) = coded isa Type && coded <: NPUTile.RoundedSums
+
 # Whether the product `op` (`nputile.mac`) is of `Int8`, whose sums are in blocks.
 function blocked_product(ir::RegionIR.IR, op::RegionIR.Op)
     eltype(RegionIR.type(ir, RegionIR.operand(ir, op, :a))) === Int8 || return false
-    return eltype(RegionIR.type(ir, RegionIR.operand(ir, op, :c))) === Int32
+    return eltype(RegionIR.type(ir, RegionIR.operand(ir, op, :c))) === Int32 || is_rounded(RegionIR.attributes(ir, op).coded)
 end
 
 # The layout that the operation `op` needs its tile operand `i` in, or
@@ -395,13 +398,21 @@ end
 
 # Whether the call `op` loads or stores 16 rows of a column of the matrix `T`
 # as a vector, of which a tile in strips has 8 in each of two strips: of
-# elements of 32 bits, so that each half is a vector of its own.
-function strip_access(ir::RegionIR.IR, op::RegionIR.Op, @nospecialize(T))
+# elements of 32 bits, so that each half is a vector of its own, or with `narrow`
+# of fewer, whose halves take a shuffle.
+function strip_access(ir::RegionIR.IR, op::RegionIR.Op, @nospecialize(T); narrow::Bool = false)
     f = called(ir, op)
     args = collect(Any, RegionIR.operands(ir, op, :args))
     f === vload || f === vstore! || return false
     V = f === vload ? RegionIR.type(ir, RegionIR.result(ir, op)) : RegionIR.type(ir, args[1])
-    return V === Vec{16, eltype(T)} && sizeof(eltype(T)) == 4 && length(args) == 4 && starts_strip(ir, args[3])
+    return V === Vec{16, eltype(T)} && (narrow || sizeof(eltype(T)) == 4) && length(args) == 4 && starts_strip(ir, args[3])
+end
+
+# Whether a core can round (`round_elements!`) with the operands `strips` in strips: both, or
+# the sums alone, to a tile that it makes for it.
+function rounds_strips(ir::RegionIR.IR, op::RegionIR.Op, strips)
+    out, x, _ = RegionIR.operands(ir, op, :args)
+    return x in strips && (out in strips || defined_by(ir, out) !== nothing)
 end
 
 """
@@ -429,8 +440,11 @@ function strip_uses(ir::RegionIR.IR, class, skipped, streams::CoreStreams, acces
     RegionIR.walk(op -> op in skipped || push!(ops, op), ir)
     found = Set{Any}(class(o) for op in ops if RegionIR.kind(ir, op) == k"nputile.mac" && blocked_product(ir, op) for o in RegionIR.operands(ir, op))
     # What the elements of a tile are copied to is in the same order.
+    # So is what it is rounded to, but for results that leave the core in columns.
+    rounding(op) = called(ir, op) === round_elements!
+    narrow = has_rounded_product(ir)
     copying(k) = k == k"nputile.copy" || k == k"nputile.move" || k == k"nputile.carry"
-    copied = [Any[class(v) for v in (RegionIR.results(ir, op)..., (o for (_, o) in tile_operands(ir, op))...)] for op in ops if copying(RegionIR.kind(ir, op))]
+    copied = [Any[class(v) for v in (RegionIR.results(ir, op)..., (o for (_, o) in tile_operands(ir, op))...)] for op in ops if copying(RegionIR.kind(ir, op)) || (rounding(op) && streams.strips[OUT_STREAM] != NO_STRIPS)]
     while true
         before = length(found)
         foreach(classes -> any(in(found), classes) && union!(found, classes), copied)
@@ -469,8 +483,8 @@ function strip_uses(ir::RegionIR.IR, class, skipped, streams::CoreStreams, acces
         f = called(ir, op)
         takes = k in (k"nputile.load", k"nputile.store", k"nputile.tile", k"julia.pi", k"julia.value") || copying(k) ||
             RegionIR.isterminator(k) || !isempty(RegionIR.regions(ir, op)) || (k == k"nputile.mac" && blocked_product(ir, op)) ||
-            f === clear_rows! || (f === tile_view && constant_operand(ir, collect(Any, RegionIR.operands(ir, op, :args))[3]) == 0) ||
-            (f !== nothing && length(strips) == 1 && strip_access(ir, op, RegionIR.type(ir, only(strips))))
+            f === clear_rows! || (rounding(op) && rounds_strips(ir, op, strips)) || (f === tile_view && constant_operand(ir, collect(Any, RegionIR.operands(ir, op, :args))[3]) == 0) ||
+            (f !== nothing && length(strips) == 1 && strip_access(ir, op, RegionIR.type(ir, only(strips)); narrow))
         takes || return refused(op)
     end
     return uses
@@ -515,6 +529,12 @@ function strips_walk(shape::Dims{2}, ::Type{T}, slot::Int) where {T}
     end
 end
 
+# Whether a kernel has a product of `nt.muladd_rounded`.
+function has_rounded_product(ir::RegionIR.IR)
+    found = false
+    RegionIR.walk(op -> RegionIR.kind(ir, op) == k"nputile.mac" && is_rounded(RegionIR.attributes(ir, op).coded) && (found = true), ir)
+    return found
+end
 function has_blocked_product(ir::RegionIR.IR)
     found = false
     RegionIR.walk(op -> RegionIR.kind(ir, op) == k"nputile.mac" && blocked_product(ir, op) && (found = true), ir)
@@ -535,13 +555,17 @@ function emit_strip_access!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
     em === nothing && return false
     ir, f = kc.ir, called(kc.ir, op)
     strips = op in em.plan.strips
-    (f === clear_rows! || (strips && (f === vload || f === vstore!))) || return false
+    (f === clear_rows! || f === round_elements! || (strips && (f === vload || f === vstore!))) || return false
     args = collect(Any, RegionIR.operands(ir, op, :args))
     function given(o)
         c = constant_operand(ir, o)
         return c === nothing ? RegionIR.type(ir, o) => lookup!(kc, block, o) : c
     end
-    if f === clear_rows!
+    if f === round_elements!
+        made = defined_by(ir, first(args))
+        helper = strips && made !== nothing && !(made in em.plan.strips) ? round_strips! : round_lanes!
+        emit_helper!(kc, block, helper, map(given, args)...)
+    elseif f === clear_rows!
         emit_helper!(kc, block, strips ? clear_strip_rows! : clear_column_rows!, map(given, args)...)
     elseif f === vload
         v = RegionIR.result(ir, op)

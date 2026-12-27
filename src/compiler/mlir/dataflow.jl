@@ -689,6 +689,7 @@ function emit_core_body!(ctx::IR.Context, @nospecialize(w::Worker), scratch::Vec
         )
     )
     push!(body, end_op(ctx))
+    keep_low_bits!(ctx, body)
 
     return region(body)
 end

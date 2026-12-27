@@ -194,8 +194,7 @@ Base.clamp(v::Vec, low, high) = min(max(v, low), high)
     clamp(v::Vec, T)
 
 The signed lanes of `v` limited to the range of the narrower signed integer type `T` and
-converted to it: [`vsrs`](@ref) without a shift, which makes the core round as one with
-a `vsrs` does.
+converted to it: [`vsrs`](@ref) without a shift.
 """
 Base.clamp(v::Vec{N, S}, ::Type{T}) where {N, S <: Signed, T <: Signed} = vsrs(Vec{N, T}, v, Int32(0))
 
@@ -219,9 +218,7 @@ Base.:~(a::Vec{N, T}) where {N, T <: Integer} = xor(a, Vec{N, T}(~zero(T)))
     v % T
 
 The integer lanes of `v` as lanes of the integer type `T`, with the bits that fit:
-extended with the sign of `S` to a wider type, and cut off for a narrower one. In a
-core that has a [`vsrs`](@ref), the narrowing saturates instead, as everything
-does there.
+extended with the sign of `S` to a wider type, and cut off for a narrower one.
 """
 function Base.rem(v::Vec{N, S}, ::Type{T}) where {N, S <: Integer, T <: Integer}
     sized = S <: Signed ? signed(T) : unsigned(T)

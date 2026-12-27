@@ -159,15 +159,13 @@ name when the kernel is compiled.
 | `vreinterpret` to the float of the same width | | 16, 32, 64 | 8, 16, 32 |
 | conversion to and from the float of the same width | | 16, 32 (`BFloat16`) | 16 (`Float32`) |
 
-`>>` rounds as the unit's narrowing instruction `vsrs` does, and there is no
-unsigned right shift. `<<` by `n` compiles to `n` additions, so keep left
-shifts short.
+`>>` rounds down, as it does for a number, and there is no unsigned right
+shift. `<<` by `n` compiles to `n` additions, so keep left shifts short.
 There is no integer division.
 
 Signed lanes narrow with saturation: `clamp(v, Int8)` or `clamp(v, Int16)` of
-16, 32 or 64 lanes of `Int32`. `v % T` keeps the low bits instead. A core that
-has a `vsrs`, a `>>` or such a `clamp` saturates in every narrowing, `v % T`
-included.
+16, 32 or 64 lanes of `Int32`. `v % T` keeps the low bits instead, also in a
+core that has such a `clamp`.
 
 Of float vectors, 16 or 32 lanes of `BFloat16` compare with `vlt`, `vle` and
 `veq`, as numbers. `Float32` lanes neither compare nor select; their bits do,

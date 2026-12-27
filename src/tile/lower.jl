@@ -121,6 +121,16 @@ function emit_part_offset!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
     return fixed == 0 ? computed : op_of(arith.addi, computed, lookup!(kc, block, fixed))
 end
 
+function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(constant_shift), ops)
+    what = "the `shift` of a `shift_round_saturate` of tiles"
+    shift = ops[1]
+    shift isa Integer || error(
+        "IRON: $what is not a constant, but it is part of the code of a core: write a number, or pass it in an `nt.Constant`"
+    )
+    0 <= shift <= 31 || error("IRON: $what is $shift: it is an integer from 0 to 31")
+    return lookup!(kc, block, Int32(shift))
+end
+
 function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(tile_view), ops)
     S = value_type(kc, ops[2])
     (T isa DataType && S isa DataType && S <: Tile) ||
@@ -611,7 +621,7 @@ function changed_tile(ir::RegionIR.IR, op::RegionIR.Op)
     args = collect(Any, RegionIR.operands(ir, op, :args))
     f === Base.setindex! && return args[1]
     f === vstore! && return args[2]
-    f === clear_rows! && return args[1]
+    (f === clear_rows! || f === round_elements!) && return args[1]
     return nothing
 end
 
@@ -1490,9 +1500,11 @@ function emit_tile_op!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
         a, b, c = (RegionIR.operand(ir, op, name) for name in (:a, :b, :c))
         into = lookup!(kc, block, c)
         if op in plan.strips
+            coded = RegionIR.attributes(ir, op).coded
+            shift, coded = is_rounded(coded) ? coded.parameters : (nothing, coded)
             emit_helper!(
                 kc, block, mac_strips!, (RegionIR.type(ir, o) => lookup!(kc, block, o) for o in (c, a, b))...,
-                Val(RegionIR.attributes(ir, op).coded === NPUTile.TransposedTile),
+                Val(coded === NPUTile.TransposedTile), Val(shift),
             )
             kc.values[v] = into
             return nothing

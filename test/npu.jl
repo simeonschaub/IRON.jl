@@ -151,6 +151,66 @@ function product_transposed!(y, Wt, x, parts::Int, groups::Int, tiles, indexed)
     return nothing
 end
 
+# A product with a bias whose sums are of `S`, rounded in every step or exact, and results of `Int8`.
+# The last tiles of the rows and columns end as `edge` says.
+function product_rounded!(y, W, x, b, parts::Int, tiles, ::Type{S}, turned, edge) where {S}
+    tm, tn, Kp, shift, last = tiles
+    j, i = nt.bid(1), nt.bid(2)
+    bias = nt.load(b, (i,), (tm,); edge)
+    c = zeros(S, tm, tn) .+ (S === Int32 ? bias : shift_round_saturate.(S, bias, shift))
+    for p in 1:parts
+        w = turned ? nt.load(W, (p, i), (Kp, tm); edge = (:pad, edge))' : nt.load(W, (i, p), (tm, Kp); edge = (edge, :pad))
+        xs = nt.load(x, (p, j), (Kp, tn); edge = (:pad, edge))
+        c = S === Int32 ? muladd(w, xs, c) : nt.muladd_rounded(w, xs, c; shift)
+    end
+    nt.store(y, (i, j), S === Int8 ? c : shift_round_saturate.(Int8, c, last); edge)
+    return nothing
+end
+
+# Rounded sums of a product as `Int8`, and as `BFloat16` beside them.
+function rounded_floats!(z, y, W, x, shifts)
+    index = (nt.bid(2), nt.bid(1))
+    w, xs = nt.load(W, (nt.bid(2), 1), (32, 64)), nt.load(x, (1, nt.bid(1)), (64, 32))
+    c = nt.muladd_rounded(w, xs, zeros(Int16, 32, 32); shift = shifts[1])
+    nt.store(y, index, shift_round_saturate.(Int8, c, shifts[2]))
+    nt.store(z, index, BFloat16.(Float32.(Int32.(c))))
+    return nothing
+end
+
+# The low bits of a number as an `S`, as a function that a core can be sent.
+low_bits(::Type{S}) where {S} = (x, _) -> x % S
+
+# `f` of the elements of two arrays into `y`, and beside it a rounding of `w` into `z`.
+function beside_rounding!(y, z, a, b, w, f)
+    index = (nt.bid(1), nt.bid(2))
+    nt.store(y, index, f.(nt.load(a, index, (32, 32)), nt.load(b, index, (32, 32))))
+    nt.store(z, index, shift_round_saturate.(Int8, nt.load(w, index, (32, 32)), 3))
+    return nothing
+end
+
+# A rounded product, from 32 to 16 bits, and in the same loop a shift, from 64 to 32 bits, that is narrowed to 8.
+function rounded_widths!(y, z, W, x, parts::Int, tiles)
+    tm, tn, Kp = tiles
+    i, j = nt.bid(2), nt.bid(1)
+    c, d = zeros(Int16, tm, tn), zeros(Int32, tm, tn)
+    for p in 1:parts
+        c = nt.muladd_rounded(nt.load(W, (i, p), (tm, Kp)), nt.load(x, (p, j), (Kp, tn)), c; shift = 5)
+        d = d .+ Int32.(shift_round_saturate.(Int8, (Int32.(c) .* Int32(70001)) .>> 4, 17))
+    end
+    nt.store(y, (i, j), shift_round_saturate.(Int8, c, 4))
+    nt.store(z, (i, j), d)
+    return nothing
+end
+# What `product_rounded!` computes, with the rounding of the host.
+function rounded_product(W, x, b, (Kp, shift, last), ::Type{S}) where {S}
+    c = shift_round_saturate.(S, repeat(b, 1, size(x, 2)), S === Int32 ? 0 : shift)
+    for k in Iterators.partition(axes(x, 1), Kp)
+        sums = Int64.(W[:, k]) * Int64.(x[k, :])
+        c = S === Int32 ? Int32.(c .+ sums) : shift_round_saturate.(S, (Int64.(c) .<< shift) .+ sums, shift)
+    end
+    return S === Int8 ? c : shift_round_saturate.(Int8, c, last)
+end
+
 # Products of parts of tiles that start after their first element: the second part of the weights
 # with both parts of `x`, one after the other, added to the second part of the sums. With `turned`
 # the weights are those of `W'`.
@@ -554,9 +614,9 @@ if npu_present()
             @test agrees(on_lanes(fs, 16, x, x, Int16), fs, x, x)
             fs = ((x, y) -> x % Int16,)
             @test agrees(on_lanes(fs, 16, x, x, Int16), fs, x, x)
-            # A core that narrows with saturation does so wherever it narrows.
+            # Limits of one function leave the low bits that another keeps in the same core alone.
             fs = ((x, y) -> clamp(x, Int16), (x, y) -> x % Int16)
-            @test on_lanes(fs, 16, x, x, Int16)[2] == clamp.(x, Int16)
+            @test agrees(on_lanes(fs, 16, x, x, Int16), fs, x, x)
             x[1:2] .= (Int32(-16777216), Int32(16777215))
             @test only(on_lanes(((x, y) -> Vec{16, Float32}(x),), 16, x, x, Float32)) == Float32.(x)
             # And integers that a `Float32` does not hold, which round to the nearest.
@@ -644,6 +704,23 @@ if npu_present()
             for how in (0, 2, :wrap)
                 c = run_on_npu(NarrowedToFloat{how}(), a, a, Tile{BFloat16, Tuple{16}}; stack_size = 4096)
                 @test c == BFloat16.(how === :wrap ? a .% Int16 : IRON.shift_round_saturate.(Int16, a, how))
+            end
+        end
+
+        # The core compiler converts no fewer than 16 lanes of 8 bits.
+        @testset "8 lanes to and from 8 bits" begin
+            signed8(x, y) = x % Int8
+            unsigned8(x, y) = x % UInt8
+            for (T, f, S) in ((Int16, signed8, Int8), (Int32, signed8, Int8), (UInt16, unsigned8, UInt8), (UInt32, unsigned8, UInt8))
+                a = rand(Xoshiro(4), T, 64)
+                @test only(on_lanes((f,), 8, a, a, S)) == f.(a, a)
+            end
+            wider(x, y) = x % Int32
+            wide16(x, y) = x % Int16
+            again(x, y) = (x % Int8) % Int32
+            for (T, f, S) in ((Int8, wider, Int32), (UInt8, wider, Int32), (Int8, wide16, Int16), (UInt8, wide16, Int16), (Int32, again, Int32), (Int16, again, Int32))
+                a = rand(Xoshiro(4), T, 64)
+                @test only(on_lanes((f,), 8, a, a, S)) == f.(a, a)
             end
         end
 
@@ -1738,6 +1815,101 @@ if npu_present()
             end
             IRON.empty_plans!()
         end
+
+        @testset "products with rounded sums" begin
+            rng = Xoshiro(1)
+            # Data that saturate at both ends, and sums of which many are halves once they are divided by 8.
+            full = (rand(rng, Int8, 128, 192), rand(rng, Int8, 192, 256))
+            halves = (rand(rng, Int8(-3):Int8(3), 128, 192) .* Int8(4), rand(rng, Int8(-3):Int8(3), 192, 256))
+            cases = [
+                (full, (32, 64, 64, 14, 0), Int8), (full, (32, 64, 64, 0, 0), Int8), (full, (32, 64, 64, 23, 0), Int8),
+                (halves, (32, 64, 64, 3, 0), Int8), (halves, (64, 32, 96, 3, 0), Int8),
+                (full, (32, 64, 64, 10, 4), Int16), (full, (32, 64, 64, 0, 9), Int16), (full, (32, 64, 64, 15, 0), Int16),
+                (halves, (32, 64, 64, 2, 1), Int16), (full, (32, 64, 64, 0, 14), Int32),
+            ]
+            for ((W, columns), (tm, tn, Kp, shift, last), S) in cases, turned in (false, true)
+                x = columns[:, 1:(4 * tn)]
+                b = rand(rng, Int32(-100):Int32(100), 128) .<< (S === Int32 ? 14 : shift)
+                y = NPUArray(zeros(Int8, 128, 4 * tn))
+                w = NPUArray(turned ? permutedims(W) : W)
+                @npu grid = (4, 128 ÷ tm) product_rounded!(y, w, NPUArray(x), NPUArray(b), 192 ÷ Kp, nt.Constant((tm, tn, Kp, shift, last)), S, nt.Constant(turned), nt.Constant(:pad))
+                want = rounded_product(W, x, b, (Kp, shift, last), S)
+                @test Array(y) == want
+                # Limited to `Int8` or, before the last step, to `Int16`.
+                shift == 0 && S !== Int32 && @test extrema(want) == (S === Int8 ? (-128, 127) : (-64, 64))
+            end
+            # A tile of more columns than a DMA of a core puts back from strips: the core rounds it into columns.
+            W, x, b = rand(rng, Int8, 32, 64), rand(rng, Int8, 64, 1056), zeros(Int32, 32)
+            for S in (Int16, Int32)
+                shift, last = S === Int16 ? (9, 4) : (0, 13)
+                y = NPUArray(zeros(Int8, 32, 1056))
+                @npu grid = (4, 2) product_rounded!(y, NPUArray(W), NPUArray(x), NPUArray(b), 2, nt.Constant((16, 264, 32, shift, last)), S, nt.Constant(false), nt.Constant(:pad))
+                @test Array(y) == rounded_product(W, x, b, (32, shift, last), S)
+            end
+            # Arrays that are no whole number of tiles.
+            W, x, b = rand(rng, Int8, 100, 150), rand(rng, Int8, 150, 118), rand(rng, Int32(-100):Int32(100), 100) .<< 9
+            for S in (Int8, Int16), edge in (:pad, :overlap), turned in (false, true)
+                last = S === Int8 ? 0 : 4
+                y = NPUArray(zeros(Int8, 100, 118))
+                w = NPUArray(turned ? permutedims(W) : W)
+                @npu grid = (4, 4) product_rounded!(y, w, NPUArray(x), NPUArray(b), 3, nt.Constant((32, 32, 64, 9, last)), S, nt.Constant(turned), nt.Constant(edge))
+                @test Array(y) == rounded_product(W, x, b, (64, 9, last), S)
+            end
+        end
+
+        # A core with a shift that rounds has every half of its `BFloat16` results round upwards,
+        # and one without rounds them to even, as the host does.
+        @testset "floats beside rounded sums" begin
+            rng = Xoshiro(2)
+            W, x = rand(rng, Int8, 128, 64), rand(rng, Int8, 64, 128)
+            is_half(v) = reinterpret(UInt32, v) & 0xffff == 0x8000
+            upwards(v) = is_half(v) ? reinterpret(BFloat16, (reinterpret(UInt32, v) >> 16) % UInt16 + UInt16(v > 0)) : BFloat16(v)
+            for (shifts, rounded) in ((5, 4) => upwards, (0, 0) => BFloat16)
+                z, y = NPUArray(zeros(BFloat16, 128, 128)), NPUArray(zeros(Int8, 128, 128))
+                @npu grid = (4, 4) rounded_floats!(z, y, NPUArray(W), NPUArray(x), nt.Constant(shifts))
+                c = shift_round_saturate.(Int16, Int32.(W) * Int32.(x), shifts[1])
+                @test Array(y) == shift_round_saturate.(Int8, Int32.(c), shifts[2])
+                @test count(upwards.(Float32.(c)) .!= BFloat16.(Float32.(c))) > 50
+                @test Array(z) == rounded.(Float32.(c))
+            end
+        end
+
+        # The core compiler sets a mode of the vector unit before every rounding, one
+        # for accumulators of 32 bits and one for those of 64.
+        @testset "roundings of two widths in one loop" begin
+            parts = 4
+            for (tm, tn, Kp) in ((16, 8, 8), (16, 16, 32), (32, 32, 32))
+                W, x = rand(Xoshiro(1), Int8, 4tm, Kp * parts), rand(Xoshiro(2), Int8, Kp * parts, 4tn)
+                y, z = NPUArray(zeros(Int8, 4tm, 4tn)), NPUArray(zeros(Int32, 4tm, 4tn))
+                @npu grid = (4, 4) rounded_widths!(y, z, NPUArray(W), NPUArray(x), parts, nt.Constant((tm, tn, Kp)))
+                c, d = zeros(Int16, 4tm, 4tn), zeros(Int32, 4tm, 4tn)
+                for part in Iterators.partition(axes(W, 2), Kp)
+                    c = shift_round_saturate.(Int16, (Int32.(c) .<< 5) .+ Int32.(W[:, part]) * Int32.(x[part, :]), 5)
+                    d .+= shift_round_saturate.(Int8, (Int32.(c) .* Int32(70001)) .>> 4, 17)
+                end
+                @test Array(y) == shift_round_saturate.(Int8, Int32.(c), 4)
+                @test Array(z) == d
+            end
+        end
+
+        # A rounding has the vector unit limit integers to the type they are narrowed to, in the
+        # whole core. Other integers of the core have the values that they have anywhere.
+        @testset "integers beside a rounding" begin
+            rng = Xoshiro(3)
+            w = rand(rng, Int32(-2000):Int32(2000), 128, 256)
+            narrowed = [
+                (T, S) => low_bits(S) for (T, S) in
+                    ((Int16, Int8), (Int32, Int8), (Int32, Int16), (UInt16, UInt8), (UInt32, UInt8), (UInt32, UInt16), (Int16, UInt8))
+            ]
+            for ((T, S), f) in [narrowed; [(T, T) => (x, u) -> x * u + x for T in (Int8, Int16, Int32)]]
+                a, b = rand(rng, T, 128, 256), rand(rng, T, 128, 256)
+                y, z = NPUArray(zeros(S, 128, 256)), NPUArray(zeros(Int8, 128, 256))
+                @npu grid = (4, 8) beside_rounding!(y, z, NPUArray(a), NPUArray(b), NPUArray(w), f)
+                @test Array(y) == f.(a, b)
+                @test Array(z) == shift_round_saturate.(Int8, w, 3)
+            end
+        end
+
         @testset "stages on tile kernels" begin
             IRON.empty_plans!()
             noise(dims...) = BFloat16.(randn(rng, Float32, dims...) ./ 4)

@@ -173,6 +173,13 @@ function core_plans(kernels::Vector{TileKernel})
         plans = Union{Nothing, CorePlan}[core_plan(kernel, strips) for kernel in kernels]
         any(isnothing, plans) || return CorePlan[plans...]
     end
+    any(kernel -> has_rounded_product(kernel.ir), kernels) && throw(
+        KernelError(
+            "a core computes `nt.muladd_rounded` with its tiles in strips of 8 rows only, and another use of one of them, or its \
+            size, does not allow that. Load the factors whole and use them in products of the same sizes only, and use the sums in \
+            products and in broadcasts such as `shift_round_saturate.(Int8, c, 4)`"
+        )
+    )
     return CorePlan[core_plan(kernel, streams) for kernel in kernels]
 end
 

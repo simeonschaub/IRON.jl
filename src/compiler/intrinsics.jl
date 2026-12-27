@@ -204,14 +204,35 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vbroadc
     )
 end
 
-function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vcast), ops)
-    # Element type first, value second, as with the scalar conversions.
-    source = lookup!(kc, block, ops[2])
-    from, to = eltype(value_type(kc, ops[2])), eltype(T)
+# Element type first, value second, as with the scalar conversions.
+emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vcast), ops) =
+    emit_conversion!(kc, block, T, value_type(kc, ops[2]), lookup!(kc, block, ops[2]))
+
+# The lanes of `source`, which are a `V`, as those of `T`.
+function emit_conversion!(kc::KernelContext, block::IR.Block, @nospecialize(T), @nospecialize(V), source::IR.Value)
+    from, to = eltype(V), eltype(T)
     reject_microfloat(from, to)
     from === to && return source
+    if to <: Integer && from <: Integer && lanes(T) == 8 && min(bitwidth(to), bitwidth(from)) == 8 < max(bitwidth(to), bitwidth(from))
+        # The core compiler converts no fewer than 16 lanes of 8 bits: the lanes twice, and half of what that gives.
+        twice = emit_lanes!(kc, block, Vec{16, from}, IR.Value[source, source], 0:15)
+        if bitwidth(to) == 8
+            narrowed = emit_conversion!(kc, block, Vec{16, to}, Vec{16, from}, twice)
+            return emit_lanes!(kc, block, T, IR.Value[narrowed, narrowed], 0:7)
+        end
+        # Lanes without a sign are widened as signed ones and lose the bits of the sign after: the
+        # core compiler would take the half of them before it widens.
+        widened = emit_conversion!(kc, block, Vec{16, Int32}, Vec{16, Int8}, twice)
+        wide = emit_half!(kc, block, Vec{8, Int32}, widened, 0)
+        if from <: Unsigned
+            type = mlir_type(kc.ctx, Vec{8, Int32})
+            mask = push_result!(block, vector.broadcast(lookup!(kc, block, Int32(typemax(from))); vector = type, location = loc(kc.ctx)))
+            wide = push_result!(block, arith.andi(wide, mask; result = type, location = loc(kc.ctx)))
+        end
+        return bitwidth(to) == 32 ? wide : emit_conversion!(kc, block, T, Vec{8, to <: Signed ? Int32 : UInt32}, wide)
+    end
     if to <: Signed && from <: Signed && bitwidth(to) > bitwidth(from) && is_narrowed(source)
-        return widen_narrowed!(kc, block, source, value_type(kc, ops[2]), T)
+        return widen_narrowed!(kc, block, source, V, T)
     end
     builder = if to <: Signed && from <: Signed
         bitwidth(to) > bitwidth(from) ? arith.extsi : arith.trunci
@@ -220,11 +241,11 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vcast),
     elseif to <: AbstractFloat && from <: AbstractFloat
         bitwidth(to) > bitwidth(from) ? arith.extf : arith.truncf
     elseif to <: AbstractFloat && from <: Integer
-        check_lane_conversion(value_type(kc, ops[2]), T)
-        is_narrowed(source) && (source = kept_narrowed!(kc, block, source, value_type(kc, ops[2])))
+        check_lane_conversion(V, T)
+        is_narrowed(source) && (source = kept_narrowed!(kc, block, source, V))
         from <: Signed ? arith.sitofp : arith.uitofp
     elseif to <: Integer && from <: AbstractFloat
-        check_lane_conversion(value_type(kc, ops[2]), T)
+        check_lane_conversion(V, T)
         to <: Signed ? arith.fptosi : arith.fptoui
     else
         error("IRON: unsupported vector conversion from $(latest_string(from)) to $(latest_string(to))")
@@ -238,6 +259,10 @@ end
 # narrowed.
 is_narrowed(value::IR.Value) =
     IR.is_op_res(value) && IR.name(IR.op_owner(value)) in ("aievec.srs", "arith.trunci")
+
+# Whether `value` is the constant zero of `Int32`.
+is_zero(kc::KernelContext, value::IR.Value) = IR.is_op_res(value) && IR.name(IR.op_owner(value)) == "arith.constant" &&
+    IR.getattr(IR.op_owner(value), "value") == float_or_int_attr(kc.ctx, Int32(0))
 
 # The signed lanes of `source`, which were narrowed, widened to those of `T`.
 # `aie-opt` of mlir-aie 1.5.0 takes a sign extension of narrowed lanes for the
@@ -270,6 +295,92 @@ function kept_narrowed!(kc::KernelContext, block::IR.Block, source::IR.Value, @n
     )
     flipped = push_result!(block, arith.xori(source, ones; result = type, location = loc(kc.ctx)))
     return push_result!(block, arith.subi(ones, flipped; result = type, location = loc(kc.ctx)))
+end
+
+# The operations in `block` and in the regions of these, each after those in it.
+function nested_operations!(found::Vector{IR.Operation}, block::IR.Block)
+    for op in block
+        for region in op, inner in region
+            nested_operations!(found, inner)
+        end
+        push!(found, op)
+    end
+    return found
+end
+
+# Integer lanes keep the low bits where a conversion or a product has more, but in a
+# core with a saturating `aievec.srs` the vector unit limits what it narrows, as the
+# setting is one of the whole core. If `body`, the code of a core, has such an
+# operation, conversions are made of numbers that the narrower type holds (see
+# `narrow_low_bits!`), and products that are narrowed (`NARROWED_PRODUCT`) of halves.
+function keep_low_bits!(ctx::IR.Context, body::IR.Block)
+    ops = nested_operations!(IR.Operation[], body)
+    any(op -> IR.name(op) == "aievec.srs" && IR.getattr(op, "saturate") !== nothing, ops) || return nothing
+    for op in ops
+        IR.name(op) in ("arith.trunci", "arith.muli") || continue
+        type = IR.type(IR.result(op, 1))
+        IR.isvector(type) || continue
+        bits = Int(IR.bitwidth(eltype(type)))
+        if IR.name(op) == "arith.trunci"
+            bits >= 8 && narrow_low_bits!(ctx, op, bits)
+        elseif (bits, prod(size(type))) == NARROWED_PRODUCT
+            halved_product!(ctx, op)
+        end
+    end
+    return nothing
+end
+
+# The integer products, as (bits, lanes), that the vector unit narrows from an
+# accumulator. It multiplies others in ways that no limits change.
+const NARROWED_PRODUCT = (16, 64)
+
+# The operation that `new` makes, before `op`: its result.
+before!(op::IR.Operation, new::IR.Operation) = (IR.insert_before!(IR.block(op), op, new); IR.result(new, 1))
+
+# The low `bits` of what `op`, an `arith.trunci` to lanes of `bits`, narrows, whatever
+# limits apply. They are a number without a sign, from which half their range is taken
+# before they are narrowed and to which it is added again after: limits leave what is
+# between alone, also those of the lanes without a sign, which the vector unit narrows as
+# signed ones. Extending the sign of the bits would do as well, but the core compiler
+# makes two shifts of that, which take several times as long.
+function narrow_low_bits!(ctx::IR.Context, op::IR.Operation, bits::Int)
+    source, result, at = IR.operand(op, 1), IR.result(op, 1), IR.location(op)
+    wide, narrow = IR.type(source), IR.type(result)
+    all_lanes(x::Int64, type) = before!(
+        op, arith.constant(; value = parse(IR.Attribute, "dense<$x> : $type"; context = ctx), result = type, location = at)
+    )
+    half = Int64(1) << (bits - 1)
+    low = before!(op, arith.andi(source, all_lanes(2half - 1, wide); result = wide, location = at))
+    moved = before!(op, arith.subi(low, all_lanes(half, wide); result = wide, location = at))
+    narrowed = before!(op, arith.trunci(moved; out = narrow, location = at))
+    API.mlirValueReplaceAllUsesOfWith(result, before!(op, arith.addi(narrowed, all_lanes(-half, narrow); result = narrow, location = at)))
+    IR.rmfromparent!(op)
+    return nothing
+end
+
+# The product `op` replaced by those of the halves of its lanes. Each is kept from
+# being narrowed as `unconverted_product!` keeps it.
+function halved_product!(ctx::IR.Context, op::IR.Operation)
+    result = IR.result(op, 1)
+    type, at = IR.type(result), IR.location(op)
+    lanes = prod(size(type))
+    half = parse(IR.Type, "vector<$(lanes ÷ 2)x$(eltype(type))>"; context = ctx)
+    shuffled(operands, places, T) = before!(
+        op, create_op(
+            "vector.shuffle", at; operands, results = IR.Type[T],
+            attributes = [IR.NamedAttribute("mask", parse(IR.Attribute, "array<i64: $(join(places, ", "))>"; context = ctx))],
+        )
+    )
+    none = before!(op, arith.constant(; value = parse(IR.Attribute, "dense<0> : $half"; context = ctx), result = half, location = at))
+    a, b = IR.operand(op, 1), IR.operand(op, 2)
+    halves = map((0:(lanes ÷ 2 - 1), (lanes ÷ 2):(lanes - 1))) do places
+        x, y = shuffled([a, a], places, half), shuffled([b, b], places, half)
+        with(f, u, v) = before!(op, f(u, v; result = half, location = at))
+        with(arith.addi, with(arith.addi, with(arith.muli, x, y), x), with(arith.subi, none, x))
+    end
+    API.mlirValueReplaceAllUsesOfWith(result, shuffled(collect(halves), 0:(lanes - 1), type))
+    IR.rmfromparent!(op)
+    return nothing
 end
 
 # The conversions between float and integer lanes that compile and convert as the
@@ -307,15 +418,30 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vsrs), 
     # every core with an SRS to nearest with halves upwards, for all the core
     # rounds. A core without an SRS that shifts sets it back (see
     # `emit_core_body!`).
-    shifted = SHIFTS_ROUNDED[]
-    (shifted === nothing || ops[3] === Int32(0)) || (shifted[] = true)
+    shifted, shift = SHIFTS_ROUNDED[], lookup!(kc, block, ops[3])
+    (shifted === nothing || is_zero(kc, shift)) || (shifted[] = true)
     return push_result!(
         block,
         create_op(
             "aievec.srs", loc(kc.ctx);
-            operands = IR.Value[lookup!(kc, block, ops[2]), lookup!(kc, block, ops[3])],
+            operands = IR.Value[lookup!(kc, block, ops[2]), shift],
             results = IR.Type[mlir_type(kc.ctx, T)],
             attributes = [IR.NamedAttribute("saturate", IR.Attribute(API.mlirUnitAttrGet(kc.ctx)))],
+        ),
+    )
+end
+
+function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vups), ops)
+    from, shift = value_type(kc, ops[2]), typeof(ops[3]).parameters[1]
+    (T === Mat{8, 8, Int32} && from in (Mat{8, 8, Int8}, Mat{8, 8, Int16})) || error(
+        "IRON: `vups` does not compile from $(latest_string(from)) to $(latest_string(T)): it widens blocks of 8x8 of Int8 or Int16 to Int32"
+    )
+    return push_result!(
+        block,
+        create_op(
+            "aievec.ups", loc(kc.ctx);
+            operands = IR.Value[lookup!(kc, block, ops[2])], results = IR.Type[mlir_type(kc.ctx, T)],
+            attributes = [IR.NamedAttribute("shift", parse(IR.Attribute, "$shift : i8"; context = kc.ctx))],
         ),
     )
 end
@@ -670,16 +796,43 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vzip), 
 end
 
 function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vjoined), ops)
-    lanes(T) * sizeof(eltype(T)) == 64 || error("IRON: `vjoined` makes a vector of 64 bytes, not $(latest_string(T))")
+    bytes = lanes(T) * sizeof(eltype(T))
+    bytes in (16, 32, 64) || error("IRON: `vjoined` makes a vector of 16, 32 or 64 bytes, not $(latest_string(T))")
     operands = IR.Value[lookup!(kc, block, v) for v in ops[1:2]]
+    if bytes < 64
+        return emit_lanes!(kc, block, T, operands, 0:(lanes(T) - 1))
+    end
     return push_result!(block, create_op("aievec.concat", loc(kc.ctx); operands, results = IR.Type[mlir_type(kc.ctx, T)]))
 end
 
 function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vhalf), ops)
-    lanes(T) * sizeof(eltype(T)) == 32 || error("IRON: `vhalf` takes a vector of 64 bytes, whose half is not $(latest_string(T))")
-    attributes = [IR.NamedAttribute("index", parse(IR.Attribute, "$(ops[2] === Val(1) ? 0 : 1) : i8"; context = kc.ctx))]
+    bytes = lanes(T) * sizeof(eltype(T))
+    bytes in (8, 16, 32) || error("IRON: `vhalf` takes a vector of 16, 32 or 64 bytes, whose half is not $(latest_string(T))")
+    if bytes < 32
+        v, first = lookup!(kc, block, ops[1]), ops[2] === Val(1) ? 0 : lanes(T)
+        return emit_lanes!(kc, block, T, IR.Value[v, v], first:(first + lanes(T) - 1))
+    end
+    return emit_half!(kc, block, T, lookup!(kc, block, ops[1]), ops[2] === Val(1) ? 0 : 1)
+end
+
+# The first (`index = 0`) or the second half of `source`, a vector of 64 bytes, as a `T`.
+emit_half!(kc::KernelContext, block::IR.Block, @nospecialize(T), source::IR.Value, index::Int) = push_result!(
+    block, create_op(
+        "aievec.ext", loc(kc.ctx);
+        operands = IR.Value[source], results = IR.Type[mlir_type(kc.ctx, T)],
+        attributes = [IR.NamedAttribute("index", parse(IR.Attribute, "$index : i8"; context = kc.ctx))],
+    )
+)
+
+# The lanes `places`, from 0, of two vectors one after the other.
+function emit_lanes!(kc::KernelContext, block::IR.Block, @nospecialize(T), operands::Vector{IR.Value}, places)
+    mask = parse(IR.Attribute, "array<i64: $(join(places, ", "))>"; context = kc.ctx)
     return push_result!(
-        block, create_op("aievec.ext", loc(kc.ctx); operands = IR.Value[lookup!(kc, block, ops[1])], results = IR.Type[mlir_type(kc.ctx, T)], attributes),
+        block,
+        create_op(
+            "vector.shuffle", loc(kc.ctx);
+            operands, results = IR.Type[mlir_type(kc.ctx, T)], attributes = [IR.NamedAttribute("mask", mask)],
+        ),
     )
 end
 
