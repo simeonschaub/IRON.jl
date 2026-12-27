@@ -940,15 +940,18 @@ function launch_design!(
         c::CompiledProgram, arrays::Vector{Any}, writes::AbstractVector{Bool}, reads::AbstractVector{Bool};
         sync::Bool = false, async::Bool = true, reason::AbstractString = LAUNCH_FAILED,
     )
-    check_buffers(arrays)
-    flush!()
     prepare() = (kernel = _kernel!(c); (kernel, _instr_bo!(c, kernel)))
-    start((kernel, instr), bos) = (start_run(kernel, instr, length(c.insts), bos), Any[kernel, instr])
-    work = submit_run!(prepare, start, c, arrays, writes, reads; reason, flush_all = sync)
-    return finish_launch(work, arrays, sync, async)
+    return launch_instructions!(prepare, c, c.insts, Any[], arrays, writes, reads; sync, async, reason)
 end
 
-function finish_launch(work::Work, arrays, sync::Bool, async::Bool)
+# Submit a run of the instructions `insts` on the design `c`, with the kernel and
+# the instruction buffer that `prepare()` gives, and without `async` wait for it.
+# The run keeps `kept` alive.
+function launch_instructions!(prepare, c::CompiledProgram, insts, kept::Vector{Any}, arrays, writes, reads; sync::Bool, async::Bool, reason)
+    check_buffers(arrays)
+    flush!()
+    start((kernel, instr), bos) = (start_run(kernel, instr, length(insts), bos), Any[kernel, instr, kept...])
+    work = submit_run!(prepare, start, c, arrays, writes, reads; reason, flush_all = sync)
     async && return nothing
     finish!(work; throw = true)
     sync && foreach(a -> a === nothing || host_sync!(a), arrays)
@@ -963,8 +966,6 @@ function run_sequence!(
         s::Sequence, arrays::AbstractVector, writes::AbstractVector{Bool}, reads::AbstractVector{Bool};
         sync::Bool = false, async::Bool = true, reason::AbstractString = LAUNCH_FAILED,
     )
-    check_buffers(arrays)
-    flush!()
     function prepare()
         kernel = _kernel!(s.design)
         if s.instr_bo === nothing || s.kernel !== kernel
@@ -976,12 +977,5 @@ function run_sequence!(
         end
         return kernel, s.instr_bo
     end
-    start((kernel, instr), bos) = (start_run(kernel, instr, length(s.insts), bos), Any[kernel, instr, s])
-    work = submit_run!(prepare, start, s.design, arrays, writes, reads; reason, flush_all = sync)
-    return finish_launch(work, arrays, sync, async)
+    return launch_instructions!(prepare, s.design, s.insts, Any[s], arrays, writes, reads; sync, async, reason)
 end
-
-# Submit a run of a compiled design or a sequence on `arrays`, writing and reading
-# those that `writes` and `reads` say, without waiting for it.
-submit!(c::CompiledProgram, arrays, writes, reads) = launch_design!(c, collect(Any, arrays), writes, reads)
-submit!(s::Sequence, arrays, writes, reads) = run_sequence!(s, collect(Any, arrays), writes, reads)

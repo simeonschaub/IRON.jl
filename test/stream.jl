@@ -598,7 +598,7 @@ if npu_present()
         foreach(design -> IRON.run!(design, a, b), designs)
 
         @testset "$name on $(second === :long ? "one design" : "two designs")" for second in (:long, :one), (name, launches) in hazards(second)
-            launch!(design, from, to) = IRON.submit!(designs[design], Any[from, to], [false, true], [true, false])
+            launch!(design, from, to) = IRON.launch_design!(designs[design], Any[from, to], [false, true], [true, false])
             # Other numbers every time: what a launch before left is not right. Without
             # the wait across designs, the NPU gets some of them wrong, not all.
             @test all(seed -> in_order(launch!, NPUArray, 1024, launches, seed), 1:100)
