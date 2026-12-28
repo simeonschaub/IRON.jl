@@ -154,8 +154,14 @@ end
     @test loaded(jump(1, 0)) == refused(["0", "1"])
     @test loaded(jump(0, 1)) == refused(["0", "1"])
     @test isempty(loaded("\tmov\tcrupsmode, #0\n" * load * nop^3))
-    # A call within those cycles: the mode is not known.
-    @test loaded("\tmov\tcrupsmode, #0\n" * load * nop * "\tjl\t#f\n" * nop^8) == refused(["?"])
+    # A call within those cycles: its function starts after the delay slots, and the
+    # mode is not known for the cycles that are left then. A load before the call has
+    # read by then, one in a delay slot has not.
+    @test isempty(loaded("\tmov\tcrupsmode, #0\n" * load * nop * "\tjl\t#f\n" * nop^8))
+    @test isempty(loaded("\tmov\tcrupsmode, #0\n" * load * "\tjl\t#f\n" * nop^8))
+    @test loaded("\tmov\tcrupsmode, #0\n\tjl\t#f\n" * load * nop^8) == refused(["?"])
+    @test loaded("\tmov\tcrupsmode, #0\n\tjl\t#f\n" * nop * load * "\tmov\tcrupsmode, #1\n" * nop^8) == refused(["?"])
+    @test loaded("\tmov\tcrupsmode, #0\n" * load * nop * "\tmov\tcrupsmode, #1\n\tjl\t#f\n" * nop^8) == refused(["1"])
     # Two intrinsics that are one instruction: which of them an instruction is cannot be told.
     both = call("I512.v16.acc64.srs") * call("I512.v32.acc32.srs")
     @test found("\t$(set(1))\n$wide\n", both) == [("vsrs.2x x3, cml1, s0, srssign1", nothing, ["1"])]
