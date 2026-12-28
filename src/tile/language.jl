@@ -1146,9 +1146,20 @@ lanes_eltype(@nospecialize(V), ::Val{L}) where {L} = throw(
 
 @inline flat(bc::Base.Broadcast.Broadcasted{TileStyle}) = Base.Broadcast.flatten(ruled(bc))
 
+# A broadcast has whole vectors of rows. This is checked before any vector is
+# read, so that a kernel is told this and not that a load is out of bounds.
+@inline function check_rows(m::Val)
+    problem = rows_problem(m)
+    problem === nothing || kernel_problem(problem)
+    return nothing
+end
+@generated rows_problem(::Val{M}) where {M} = M % TILE_LANES == 0 ? nothing :
+    "a broadcast over tiles computes $TILE_LANES rows at a time: the result has $M rows, which is no multiple of that"
+
 @inline function Base.copy(bc::Base.Broadcast.Broadcasted{TileStyle})
     f = flat(bc)
     shape = broadcast_shape(f.args...)
+    check_rows(Val(shape[1]))
     l = broadcast_lanes(bc)
     check_windows(Val(shape[1]), l, f.args...)
     V = Base.promote_op(apply_lanes, typeof(f.f), Val{shape[1]}, typeof(l), Int, Int, map(typeof, f.args)...)
@@ -1175,9 +1186,7 @@ end
     shape = broadcast_shape(f.args...)
     size(dest) == shape || throw(KernelError("a broadcast that gives a tile of $shape is stored in one of $(size(dest))"))
     M, N = matrix_shape(typeof(dest))
-    M % TILE_LANES == 0 || throw(
-        KernelError("a broadcast over tiles computes $TILE_LANES rows at a time: the result has $M rows")
-    )
+    check_rows(Val(M))
     out = tile_view(Tile{T, Tuple{M, N}}, dest, 0)
     l = broadcast_lanes(bc)
     check_windows(Val(M), l, f.args...)
