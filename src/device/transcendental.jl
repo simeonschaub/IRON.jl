@@ -608,7 +608,9 @@ value while that is between 2^$(Int(EXP2_RANGE[1])) and 2^$(Int(EXP2_RANGE[2])),
 the largest result: a zero to a positive power gives 2^$(Int(EXP2_RANGE[1])), not zero, as
 [`exp`](@ref Base.exp(::Vec{N, Float32}) where {N}) does for a large negative
 number. A zero to a negative power and an infinity to a positive one give
-2^$(Int(EXP2_RANGE[2])), and `x^0` is one for every `x` that is not negative or a NaN. A negative `x` gives a NaN
+2^$(Int(EXP2_RANGE[2])), and `x^0` is one for every `x` that is not negative or a NaN. These
+limits need a `y` of at least 1e-27 in magnitude: with a smaller one that is not
+zero, a zero and an infinity give a number between the limit and one. A negative `x` gives a NaN
 whatever `y` is, an integer too; a power with an integer literal, `x^3`, is a
 product and has no such limit. A NaN in either operand gives a NaN, also where
 Base has a one, `NaN^0` and `1^NaN`. An infinite `y` gives an unspecified
