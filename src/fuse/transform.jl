@@ -518,15 +518,22 @@ function run_entry!(entry::Entry, r::Recorder)
     return nothing
 end
 
-# The stages of `r` as their objects: `(dest, expression)` each.
+# The stages of a list, `(dest, expression)` each. It is one type whatever the
+# expressions are: a list is planned once, by code that is compiled with the
+# package (`src/precompile.jl`) and not again for the expressions of each.
+const StageList = Vector{Tuple{NPUArray, Any}}
+
+# The stages of `r` as their objects.
 function recorded_stages(r::Recorder)
     c = ListReader(r, 0, 0, 0, Any[])
-    return map(r.kinds) do kind
+    stages = StageList()
+    for kind in r.kinds
         D, X, R = kind.parameters
         empty!(c.shared)
         x = rebuilt(X, c, false, R)
-        (next_array!(c, D), x)
+        push!(stages, (next_array!(c, D), x))
     end
+    return stages
 end
 
 # The launches of the list that `r` holds, in the scope `mode` (see `Entry`).

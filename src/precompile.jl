@@ -103,15 +103,18 @@ function tile_workload()
     function layer(T, W, x, b)
         logits = lazy(workload_bias, MatMul(W, x), b)
         bc = T === Float32 ? logits : lazy(T, lazy(workload_activation, logits))
-        fused, _, arguments = fuse(Broadcast.instantiate(bc))
         h = array(T, size(W, 1), size(x, 2))
-        return Statement(fused, h, MatMul(W, x), arguments), h
+        return (h, Broadcast.instantiate(bc)), h
     end
     x = array(BFloat16, 784, 64)
     first, h1 = layer(BFloat16, array(BFloat16, 512, 784), x, array(BFloat16, 512))
     second, h2 = layer(BFloat16, array(BFloat16, 512, 512), h1, array(BFloat16, 512))
     third, _ = layer(Float32, array(BFloat16, 10, 512), h2, array(BFloat16, 10))
-    for statements in ([first], [first, second, third])
+    for stages in (StageList([first]), StageList([first, second, third]))
+        # What a list of stages is planned by, up to the design of each launch.
+        planned, _ = invokelatest(planned_launches, stages, stage_runs(stages))
+        foreach(launch -> precompile(launch.own, ()), planned)
+        statements = stage_statements(stages)
         arrays, launches = run_slots(statements)[1], planned_launches_of(statements)
         for launch in launches
             run = launch.tiles
@@ -138,6 +141,10 @@ function tile_workload()
             header_words(design, parts.stages)
         end
     end
+    # What needs a device or `aiecc`, which the workloads do not run.
+    precompile(scope_launches, (StageList,))
+    precompile(stores_nothing, (StageList, Vector{NPUArray}))
+    precompile(tile_plan, (TileRun, Vector{NPUArray}))
     # The kernels and plans are of the session that precompiled.
     forget_kernels!(; identities = true)
     # So is what the layers above recorded.
