@@ -2574,7 +2574,7 @@ if npu_present()
                     quiet(() -> product!(y, a, b))
                     @test Array(y) == want
                 end
-                @test all(key -> key[end - 3], keys(IRON.TILE_DESIGNS)) && length(IRON.TILE_DESIGNS) == 1
+                @test all(key -> key[end - 4], keys(IRON.TILE_DESIGNS)) && length(IRON.TILE_DESIGNS) == 1
                 IRON.empty_plans!()
                 # With a bias, which goes to the cores once for each round, before the weights.
                 for (M, K, N) in ((512, 256, 384), (300, 256, 250))
@@ -2582,7 +2582,7 @@ if npu_present()
                     z = NPUArray{Int8}(undef, M, N)
                     quiet(() -> scaled!(z, NPUArray(A), NPUArray(B), NPUArray(c)))
                     @test Array(z) == shift_round_saturate.(Int8, max.(Int32.(A) * Int32.(B) .+ c, Int32(0)), 7)
-                    @test all(key -> key[end - 3], keys(IRON.TILE_DESIGNS))
+                    @test all(key -> key[end - 4], keys(IRON.TILE_DESIGNS))
                     IRON.empty_plans!()
                 end
             end
@@ -2592,7 +2592,7 @@ if npu_present()
                 y, a, b = NPUArray{Int32}(undef, M, N), NPUArray(A), NPUArray(B)
                 quiet(() -> @npu grid = (4, cld(M, 64)) product_by_rows!(y, a, b, cld(K, 64), cld(N, 4 * 32), nt.Constant((64, 32, 64))))
                 @test Array(y) == Int32.(A) * Int32.(B)
-                @test only(keys(IRON.TILE_DESIGNS))[end - 3] == kept
+                @test only(keys(IRON.TILE_DESIGNS))[end - 4] == kept
                 # The same launch without that is another one.
                 fill!(y, 0)
                 call = IRON.tile_call(product_by_rows!, (y, a, b, cld(K, 64), cld(N, 4 * 32), nt.Constant((64, 32, 64))); grid = (4, cld(M, 64)))

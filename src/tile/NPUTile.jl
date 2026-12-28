@@ -78,6 +78,27 @@ them. A kernel has none until a method is defined for it: see
 function default_grid end
 
 """
+    nt.memory_tile_padding(kernel) -> Bool
+
+Whether the memory tiles of the NPU may add the rows that a tile of `kernel` has
+and its array does not, instead of the host, which copies the whole array with
+its padding for that. It is `false` until a method is defined for a kernel:
+
+    nt.memory_tile_padding(::typeof(convolved!)) = true
+
+It is made for kernels that load small arrays, such as an image, in one tile
+that is larger. The number of rows of the array becomes a part of the design, so
+a launch with another number of rows builds another one.
+
+The memory tiles add zeros behind the rows of a load, and leave out those rows of
+a store, where all tiles of the loads, or of the stores, start at the first row
+and have the same number of rows, and the arrays have a whole number of 32-bit
+words in a column. The host pads everything else, as it does for a kernel without
+this method.
+"""
+memory_tile_padding(kernel) = false
+
+"""
     nt.candidate_tiles(kernel, args...) -> Vector
 
 The tile sizes that [`nt.candidates`](@ref) tries for `kernel` with `args`, its
@@ -93,6 +114,6 @@ function design end
 function report end
 
 public Tile, TileArray, TransposedArray, QuantizedTileArray, QuantizedTile, Constant, PaddingMode, bid, num_blocks, num_tiles, load, store, eachtile, extract, insert, muladd_rounded, rsqrt
-public default_tiles, default_grid, candidate_tiles, candidates, design, report
+public default_tiles, default_grid, memory_tile_padding, candidate_tiles, candidates, design, report
 
 end # module NPUTile

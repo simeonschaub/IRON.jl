@@ -375,6 +375,17 @@ with the same index along a dimension take the same `edge` there. Small
 arrays are padded all the same; [`nt.load`](@ref) lists the cases, and the
 report says for every load and store which of the two happens.
 
+A kernel for small arrays, such as images of 28 rows that it loads in tiles of
+64, can have the memory tiles of the NPU add the zeros and leave them out of the
+results, which takes neither copy:
+
+```julia
+nt.memory_tile_padding(::typeof(convolved!)) = true
+```
+
+The number of rows is then a part of the design. [`nt.memory_tile_padding`](@ref)
+says which arrays this is for; the host copies the others as before.
+
 ## Matrices in low precision
 
 Weights take less time to send in fewer bits. A kernel loads tiles of a

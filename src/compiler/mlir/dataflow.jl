@@ -2,9 +2,18 @@
 # assembled into an `aie.device` module. Mirrors the structure of the Python IRON
 # API.
 
+# The most words of zeros that a memory tile sends behind a run.
+const PAD_MOST = 63
+
+# Whether a memory tile can send `runs` runs of `words.first` words as `words.second` each: the
+# counters of its DMA have a limit too.
+resizes(words::Pair{Int, Int}, runs::Int) =
+    runs <= KEPT_COUNT && minimum(words) <= KEPT_COUNT && last(words) - first(words) <= PAD_MOST
+
 """
     ObjectFifo{T<:Tile}(name; depth=2, to_stream=nothing, from_stream=nothing,
-                       consumer=T, consumer_depth=depth, repeat=1)
+                       consumer=T, consumer_depth=depth, repeat=1,
+                       resize=nothing)
 
 A circular buffer of `depth` objects carrying tiles of type `T` from one producer
 to its consumers. Obtain its ends with [`producer`](@ref) and [`consumer`](@ref)
@@ -48,6 +57,15 @@ objects each consumer buffers, when it is not `depth`.
 `repeat` makes a memory tile send every object that many times before it takes
 the next, so data that many passes need is sent by the host once. The FIFO must be
 the output of a [`link!`](@ref).
+
+`resize = from => to` makes a memory tile send every run of `from` elements of an
+object as `to` elements: with zeros behind it if `to` is larger, and without its
+last elements if it is smaller. `T` has runs of the larger number. The FIFO must
+be the output of a [`link!`](@ref) and has no order of its own (`to_stream`). A run is a
+whole number of 32-bit words before and after, with at most $PAD_MOST words of zeros:
+
+    # Columns of 28 elements from the host, columns of 64 at the core.
+    ObjectFifo{Tile{Float32, Tuple{64, 8}}}("a"; resize = 28 => 64)
 """
 struct ObjectFifo{T <: Tile}
     name::String
@@ -57,12 +75,14 @@ struct ObjectFifo{T <: Tile}
     consumer::Type
     consumer_depth::Int
     repeat::Int
+    resize::Union{Nothing, Pair{Int, Int}}
 end
 
 function ObjectFifo{T}(
         name::AbstractString;
         depth::Integer = 2, to_stream = nothing, from_stream = nothing,
         consumer::Type = T, consumer_depth::Integer = depth, repeat::Integer = 1,
+        resize::Union{Nothing, Pair{Int, Int}} = nothing,
     ) where {T <: Tile}
     (depth >= 1 && consumer_depth >= 1) || error(
         "IRON: object FIFO \"$name\" needs depths of at least 1, got $(latest_string(depth)) and \
@@ -75,13 +95,26 @@ function ObjectFifo{T}(
         consumer type $(latest_string(consumer))"
     )
     repeat >= 1 || error("IRON: object FIFO \"$name\" needs repeat >= 1, got $(latest_string(repeat))")
+    if resize !== nothing
+        (to_stream === nothing && consumer === T && repeat == 1) ||
+            error("IRON: object FIFO \"$name\" has `resize`, which takes no `to_stream`, `consumer` or `repeat`")
+        all(n -> n > 0 && n * sizeof(eltype(T)) % 4 == 0, resize) || error(
+            "IRON: object FIFO \"$name\" has runs of $(first(resize)) and $(last(resize)) elements, which are not whole 32-bit words"
+        )
+        length(T) % max(resize...) == 0 ||
+            error("IRON: object FIFO \"$name\" carries $(latest_string(T)), which is not a whole number of runs of $(max(resize...)) elements")
+    end
     return ObjectFifo{T}(
         String(name), Int(depth), to_stream, from_stream, consumer, Int(consumer_depth),
-        Int(repeat),
+        Int(repeat), resize,
     )
 end
 
 tiletype(::ObjectFifo{T}) where {T} = T
+
+# The elements that a memory tile takes for an object of `f`, and those that it sends (see `resize`).
+taken_length(f::ObjectFifo) = f.resize === nothing ? length(tiletype(f)) : length(tiletype(f)) ÷ max(f.resize...) * first(f.resize)
+sent_length(f::ObjectFifo) = f.resize === nothing ? length(tiletype(f)) : length(tiletype(f)) ÷ max(f.resize...) * last(f.resize)
 
 """
     Endpoint
@@ -314,7 +347,7 @@ function link!(rt::Runtime, p::Pair; offsets = nothing, col::Union{Nothing, Inte
         several outputs, not both"
     )
     whole, parts = length(inputs) > 1 ? (outputs[1], inputs) : (inputs[1], outputs)
-    nbytes(f) = length(tiletype(f)) * sizeof(eltype(tiletype(f)))
+    nbytes(f) = taken_length(f) * sizeof(eltype(tiletype(f)))
     if length(parts) == 1
         offsets === nothing ||
             error("IRON: a link from one FIFO to one FIFO takes no offsets")
@@ -324,6 +357,7 @@ function link!(rt::Runtime, p::Pair; offsets = nothing, col::Union{Nothing, Inte
         )
         link = Link(inputs, outputs, Int[], Int[], col, kept)
         if is_kept(link)
+            outputs[1].resize === nothing || error("IRON: a memory tile that keeps the objects of \"$(outputs[1].name)\" cannot `resize` them")
             kept_order(link)
             kept_room(link, 1) > 0 || error("IRON: the $kept bytes that a memory tile keeps for \"$(inputs[1].name)\" are less than two objects")
         end
@@ -339,7 +373,7 @@ function link!(rt::Runtime, p::Pair; offsets = nothing, col::Union{Nothing, Inte
         )
     end
     if offsets === nothing
-        offsets = cumsum(Int[0; Int[length(tiletype(f)) for f in parts[1:(end - 1)]]])
+        offsets = cumsum(Int[0; Int[taken_length(f) for f in parts[1:(end - 1)]]])
     end
     offsets = collect(Int, offsets)
     length(offsets) == length(parts) || error(
@@ -347,7 +381,7 @@ function link!(rt::Runtime, p::Pair; offsets = nothing, col::Union{Nothing, Inte
         $(length(offsets))"
     )
     for (f, offset) in zip(parts, offsets)
-        0 <= offset && offset + length(tiletype(f)) <= length(tiletype(whole)) || error(
+        0 <= offset && offset + taken_length(f) <= length(tiletype(whole)) || error(
             "IRON: \"$(f.name)\" at offset $offset does not fit in an object of \
             \"$(whole.name)\" ($(length(tiletype(whole))) elements)"
         )
@@ -554,6 +588,22 @@ function stream_dims(@nospecialize(fifo::ObjectFifo), f, holder::Holder, side::A
         $(length(pattern)) elements starting at $(pattern.offset)"
     )
     return hardware_dims(pattern, eltype(T), dma_limits(holder); what)
+end
+
+# The dimensions of an object that the memory tile of `fifo` walks for the stream, and what it pads
+# before and after each of them, the outermost first: `nothing` for a FIFO that needs none.
+function sent_dims(p::Program, @nospecialize(fifo::ObjectFifo), holder::Holder)
+    fifo.resize === nothing && return stream_dims(fifo, fifo.to_stream, holder, "to_stream"), nothing
+    holder.kind === :link || error("IRON: object FIFO \"$(fifo.name)\" has `resize`, so it must be the output of a link")
+    from, to = fifo.resize
+    # The parts that several inputs of a link have in an object are sent one by one.
+    runs = length(tiletype(fifo)) ÷ length(p.runtime.links[holder.index].inputs) ÷ max(from, to)
+    words(n) = n * sizeof(eltype(tiletype(fifo))) ÷ 4
+    resizes(words(from) => words(to), runs) ||
+        error("IRON: a memory tile cannot send $runs runs of $from elements of \"$(fifo.name)\" as $to")
+    # Padding of nothing where rows are left out: it is what has `aiecc` count the elements that are
+    # sent, and not those of the object.
+    return [(runs, from), (min(from, to), 1)], [(0, 0), (0, max(to - from, 0))]
 end
 
 """
@@ -867,7 +917,7 @@ function emit_runtime_sequence!(ctx::IR.Context, p::Program)
     end
 
     for (endpoint, bytes) in moved
-        object_bytes = length(tiletype(endpoint)) * sizeof(eltype(tiletype(endpoint)))
+        object_bytes = sent_length(endpoint.fifo) * sizeof(eltype(tiletype(endpoint)))
         bytes % object_bytes == 0 || error(
             "IRON: the transfers on \"$(endpoint.fifo.name)\" move $bytes bytes, \
             which is not a whole number of the FIFO's $object_bytes-byte objects"
@@ -960,6 +1010,7 @@ function generate_mlir(p::Program; canonicalize::Bool = true, unroll::Bool = tru
     for fifo in all_fifos
         fifo.name in kept && continue
         producers, consumers = holders(p, fifo.name)
+        dims_to_stream, pads = sent_dims(p, fifo, producers[1])
         push!(
             device_body, objectfifo_op(
                 ctx, fifo.name, tile_of(producers[1], fifo.name),
@@ -968,7 +1019,7 @@ function generate_mlir(p::Program; canonicalize::Bool = true, unroll::Bool = tru
                 consumer_type = fifo.consumer === tiletype(fifo) ? nothing :
                     objectfifo_type(ctx, fifo.consumer),
                 consumer_depth = fifo.consumer_depth, repeat = fifo.repeat,
-                dims_to_stream = stream_dims(fifo, fifo.to_stream, producers[1], "to_stream"),
+                dims_to_stream, pads,
                 dims_from_stream = stream_dims(fifo, fifo.from_stream, consumers[1], "from_stream"),
             )
         )

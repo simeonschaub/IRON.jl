@@ -99,11 +99,10 @@ function launched_calls(f, args::Tuple; grid = nothing)
 end
 
 # The design of `kernels` alone, not compiled.
-kernels_design(kernels::Vector{TileKernel}; options::TileOptions = TileOptions(), held::Int = 1, kept::Bool = false) =
-    or_throw(fitted_design(kernels; options, held, kept))
-function fitted_design(kernels::Vector{TileKernel}; options::TileOptions, held::Int = 1, kept::Bool = false)
+kernels_design(kernels::Vector{TileKernel}; options::TileOptions = TileOptions(), memory...) = or_throw(fitted_design(kernels; options, memory...))
+function fitted_design(kernels::Vector{TileKernel}; options::TileOptions, held::Int = 1, kept::Bool = false, borders = NO_BORDERS)
     plans = fitted_plans(kernels)
-    return plans isa Unfit ? plans : fitted_design(plans; rows = over_rows(kernels, options), held, kept, cols = options.columns)
+    return plans isa Unfit ? plans : fitted_design(plans; rows = over_rows(kernels, options), held, kept, borders, cols = options.columns)
 end
 
 function NPUTile.report(io::IO, call::TileCall; program::Bool = false)
@@ -135,6 +134,11 @@ function NPUTile.report(io::IO, call::TileCall; program::Bool = false)
             io, design.held > 1 ? "; a memory tile holds $(a.hold) rows of them" :
                 "; `hold = $(a.hold)` is not used, as the tiles are not those of a row, or not whole runs of them",
         )
+        if has_border(design, slot)
+            border = design.borders[slot]
+            rows(words) = words * 4 ÷ sizeof(a.eltype)
+            print(io, "; the host has ", rows(border.host), " of its ", rows(border.core), " rows, and a memory tile ", a.kind === :load ? "adds" : "leaves out", " the others")
+        end
         object = streams.chunks[slot] * sizeof(streams.eltypes[slot])
         padding = mod(-tile_bytes(a), object)
         tile_bytes(a) > object && print(io, "; in ", tile_bytes(a) ÷ object, " objects of ", object, " bytes")

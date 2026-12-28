@@ -1144,6 +1144,31 @@ header_objects(::Type{T}, X::Int, words::Int, held::Int = 1) where {T} = cld(cld
     return nothing
 end
 
+# The rows of the tiles of a stream that the host has and those that a core has, in words. The memory
+# tile sends zeros for the others of a load, and leaves out those of a store.
+struct Border
+    host::Int
+    core::Int
+end
+const NO_BORDER = Border(0, 0)
+const NO_BORDERS = (NO_BORDER, NO_BORDER, NO_BORDER)
+
+# As `read_header!`, from objects whose columns have zeros behind the words that the host sent (see `launch_borders`).
+@inline function read_bordered_header!(words::Tile{Int32, Tuple{W}}, own::FifoHandle{P, Port, Tile{T, Tuple{X}}}, ::Val{border}) where {W, P, Port, T, X, border}
+    (; host, core) = border
+    columns = X * sizeof(T) ÷ (4 * core)
+    per = columns * host                        # the words of the host's in an object
+    for o in 1:cld(W, per)
+        h = acquire!(own)
+        before = (o - 1) * per
+        for c in 1:min(columns, cld(W - before, host)), r in 1:min(host, W - before - (c - 1) * host)
+            words[before + (c - 1) * host + r] = header_word(h, (c - 1) * core + r)
+        end
+        release!(own)
+    end
+    return nothing
+end
+
 # Over rows, read the rounds of the column from the next object of `shared`
 # into `words` (see `column_part`), and give the objects of the stream of the
 # row that the core takes after its rounds.
@@ -1293,10 +1318,13 @@ const TILE_POOL = 24
 function tile_core_body(keys, pool)
     # A design over rows (see `row_kernel`) sends the rounds on the shared
     # stream, and its keys start with how many tiles a memory tile holds.
+    # A border of the core's own stream comes first (see `launch_borders`).
+    border = first(keys) isa Border ? first(keys) : nothing
+    border === nothing || (keys = Base.tail(keys))
     rows = first(keys) isa Int
     held = rows ? first(keys) : 1
     rows && (keys = Base.tail(keys))
-    body = Expr(:block, :(read_header!(words, own, Val($held))))
+    body = Expr(:block, border === nothing ? :(read_header!(words, own, Val($held))) : :(read_bordered_header!(words, own, Val($border))))
     rows && push!(body.args, :(left = read_rounds!(words, shared)))
     push!(body.args, :(kind = words[1]))
     for (i, key) in enumerate(keys)
