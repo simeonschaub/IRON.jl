@@ -209,7 +209,7 @@ its arguments as they are.
 | `a + b`, `a - b`, `-a`, `a * s`, `a / s`, `map(f, a, b...)` | the broadcast each is, for a number `s` |
 | `T.(a)`, `convert(Tile{T}, a)` | the elements converted |
 | [`nt.rsqrt`](@ref)`.(a)` | `1 / sqrt(x)` of `Float32` elements |
-| `sum(a; dims)`, `maximum`, `minimum` | of each column (`dims = 1`) or each row (`dims = 2`) of a tile of `Float32` or `Int32`; without `dims`, of the whole tile, as a number |
+| `sum(a; dims)`, `maximum`, `minimum` | over the dimensions `dims` of a tile, an integer or a tuple of them, as in cuTile.jl: a tile of the same element type in which those dimensions have the size 1. Without `dims`, of the whole tile, as a number. For `Float32`, `BFloat16`, `Int32`, `Int16`, `UInt16`, `Int8` and `UInt8`; a sum of integers wraps. What each costs is below |
 | `argmin(a; dims)`, `argmax`, `findmin`, `findmax` | where the smallest or largest of each column or each row is, an `Int32` from 1, the first of equal ones; `findmin` and `findmax` give the elements too |
 | `transpose(a)`, `a'`, `permutedims(a, (2, 1))` | the transpose of a matrix, with shuffles of whole vectors (well under a cycle an element): for sizes that are powers of two and fill two vectors or more, for two rows or two columns, and for `Float32` and `Int32` in multiples of 16. Other tiles go an element at a time, about 10 cycles each |
 | [`layernorm`](@ref)`(a)` | of whole columns |
@@ -273,6 +273,25 @@ vector for the same addition and 5 where the result replaces an operand, and
 the rest in a loop of single ones. The results are the same, and the program
 of a core grows by the three more bodies; long bodies, such as those with
 products of `Float32`, stay as they are.
+
+**A reduction is fast along dimensions that are whole vectors apart, or
+neighbors in twos.** `sum`, `maximum` and `minimum` reduce one dimension after
+the other, the last first. Elements that are whole vectors apart are combined
+a vector at a time: those of the second dimension of a tile whose first is a
+multiple of 16 (32 or 16 for `BFloat16`, 32 for `Int16`, 64 for `Int8`), and
+of any dimension after it. Neighbors, as the two rows of `reshape(t, 2, :)`, are
+combined by a shuffle of each two vectors, once for every factor of two;
+a whole column is folded to one vector first. Anything else, as three
+neighbors, is copied an element at a time to where a vector holds it, at 8 to
+10 cycles each. So the largest of every 2 x 2 positions of `values`, `R`
+positions by `H` rows by `C` channels with `R` a multiple of 16, is
+
+```julia
+pooled = maximum(reshape(values, 2, R ÷ 2, 2, H ÷ 2, C); dims = (1, 3))
+```
+
+which is one pass of vectors for the rows and one of shuffles for the
+positions, and has the size `(1, R ÷ 2, 1, H ÷ 2, C)`.
 
 ## Making a kernel fast
 

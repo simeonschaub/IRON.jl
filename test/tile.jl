@@ -932,6 +932,23 @@ module TileKernels
         return nothing
     end
 
+    function sum_over_nothing!(y, x, tiles)
+        t = nt.load(x, (1, nt.bid(1)), tiles)
+        nt.store(y, (1, nt.bid(1)), t .+ sum(t; dims = 0))
+        return nothing
+    end
+
+    # The sum, the largest and the smallest of a tile of `n` elements as one of `shape`, over `dims`: each a column of
+    # `m` elements.
+    function reductions!(s, hi, lo, x, shape, dims, n, m)
+        j = nt.bid(1)
+        t = reshape(nt.load(x, (1, j), (n, 1)), shape)
+        nt.store(s, (1, j), reshape(sum(t; dims), m, 1))
+        nt.store(hi, (1, j), reshape(maximum(t; dims), m, 1))
+        nt.store(lo, (1, j), reshape(minimum(t; dims), m, 1))
+        return nothing
+    end
+
     # Each element less the smallest of its tile, plus the sum of its column.
     function reduced!(y, x, tiles)
         t = nt.load(x, (1, nt.bid(1)), tiles)
@@ -1473,7 +1490,7 @@ end
         nan = typeof(nt.Constant(nt.PaddingMode.Nan))
         problem = kernel_error(() -> IRON.tile_kernel(TileKernels.padded!, Tuple{I2, I2, I2, nan, typeof(nt.Constant((64, 16)))}))
         @test occursin("has the padding mode `Nan`, which is for arrays of floats", problem)
-        @test occursin("there is no reduction of a tile of another type", message(TileKernels.sum_of_narrow!))
+        @test occursin("is reduced over are positive integers, not (0,)", message(TileKernels.sum_over_nothing!))
         @test occursin("`muladd` of tiles takes matrices of `BFloat16`", message(TileKernels.muladd_of_floats!))
     end
 
@@ -1781,6 +1798,31 @@ end
             @test compiled(TileKernels.transposed!, T, T) isa IRON.TileKernel
         end
         @test compiled(TileKernels.sum_of_all!, BFloat16, BFloat16) isa IRON.TileKernel
+        @test compiled(TileKernels.sum_of_narrow!, BFloat16, BFloat16) isa IRON.TileKernel
+        # How a tile is reduced. Every other row of the pooling of a convolution is whole vectors away, and
+        # every other position is a shuffle.
+        steps(T, shape, dims) = nt.reduction_steps(T, shape, dims)
+        @test steps(Float32, (2, 16, 2, 4, 3), (1, 3)) == ([(:slabs, 32, 2, 12, 16), (:pairs, 1, 2, 192, 16)], (1, 16, 1, 4, 3))
+        # A column of whole registers is folded to one first, and that in halves.
+        @test steps(Int32, (48, 4), 1) == ([(:slabs, 16, 3, 4, 16); [(:pairs, 1, K, 4, 16) for K in (16, 8, 4, 2)]], (1, 4))
+        # Pieces of four elements, and vectors of half a register of `BFloat16`.
+        @test steps(Int16, (4, 8, 2), 2) == ([(:pairs, 4, K, 2, 32) for K in (8, 4, 2)], (4, 1, 2))
+        @test steps(BFloat16, (16, 6), 2) == ([(:slabs, 16, 6, 1, 16)], (16, 1))
+        # An odd number of neighbors, and a tile that is no whole registers, go an element at a time.
+        @test steps(Float32, (6, 16), 1) == ([(:pairs, 1, 6, 16, 16), (:elements, 1, 3, 16, 16)], (1, 16))
+        @test steps(Int8, (12, 4), 2) == ([(:elements, 12, 4, 1, 64)], (12, 1))
+        # A dimension that is named twice, has one element or is none of the tile's.
+        @test steps(Float32, (32, 16, 1), (4, 3, 2, 2)) == ([(:slabs, 32, 16, 1, 16)], (32, 1, 1))
+        reduced(T, shape, dims) = IRON.tile_kernel(
+            TileKernels.reductions!, Tuple{
+                ntuple(_ -> nt.TileArray{T, 2}, 4)..., typeof(nt.Constant(shape)), typeof(nt.Constant(dims)),
+                typeof(nt.Constant(prod(shape))), typeof(nt.Constant(prod(steps(T, shape, dims)[2]))),
+            },
+        )
+        for T in (Float32, BFloat16, Int32, Int16, UInt16, Int8, UInt8)
+            @test reduced(T, (2, 32, 2, 4), (1, 3)) isa IRON.TileKernel
+            @test reduced(T, (6, 16), 1) isa IRON.TileKernel
+        end
         # Elements of 32 bits in multiples of 16 are transposed in blocks, other sizes that are powers of two,
         # and two rows or columns, in rounds of two shuffles over the tile, the rest an element at a time.
         shuffles(T, tiles) = (kernel = compiled(TileKernels.transposed!, T, T; tiles); n = Ref(0); IRON.RegionIR.walk(op -> n[] += IRON.called(kernel.ir, op) === IRON.vshuffled, kernel.ir); n[])
@@ -2524,6 +2566,27 @@ if npu_present()
                 y, a, b = NPUArray{T}(undef, 64, 64), NPUArray(A), NPUArray(B)
                 quiet(() -> @npu grid = (4,) TileKernels.broadcast_of!(y, a, b, nt.Constant(f), nt.Constant((64, 16))))
                 @test Array(y) == (f === TileKernels.scaled_sum ? BFloat16.(Float32.(A) .* 0.5f0 .+ Float32.(B)) : f(A, B))
+            end
+        end
+
+        @testset "reductions over any dimensions" begin
+            # Every way a dimension is reduced (see the test of `reduction_steps`), for every element type: whole
+            # vectors apart, neighbors by shuffles, an element at a time, and a pooling, which is two of them.
+            for (T, shape, dims) in (
+                    (Float32, (2, 16, 2, 4, 3), (1, 3)), (Float32, (6, 16), 1), (Float32, (32, 16), (1, 2)), (Float32, (24, 4), 2),
+                    (BFloat16, (2, 16, 2, 4, 3), (1, 3)), (BFloat16, (16, 6), 2), (BFloat16, (64, 4), 1), (Int32, (5, 4), 1),
+                    (Int16, (4, 8, 2), 2), (UInt16, (32, 3), 2), (UInt16, (6, 6), 1), (Int8, (128, 2), 1), (Int8, (8, 8, 4), (1, 3)),
+                    (UInt8, (64, 3), 2), (UInt8, (128, 2), 1), (UInt8, (12, 4), 2),
+                )
+                n, m = prod(shape), prod(nt.reduction_steps(T, shape, dims)[2])
+                # Small whole numbers: sums are exact in every type, and many values are equal.
+                X = T.(rand(rng, (T <: Unsigned ? (0:5) : (-3:3)), n, 4))
+                x, s, hi, lo = NPUArray(X), (NPUArray{T}(undef, m, 4) for _ in 1:3)...
+                quiet(() -> @npu grid = (4,) TileKernels.reductions!(s, hi, lo, x, nt.Constant(shape), nt.Constant(dims), nt.Constant(n), nt.Constant(m)))
+                # The sum of integers wraps, as the type of the tile does.
+                typed(v) = T <: Integer ? v .% T : T.(v)
+                expected(op) = reduce(hcat, [vec(typed(op(reshape(Int.(X[:, g]), shape); dims))) for g in 1:4])
+                @test Array(s) == expected(sum) && Array(hi) == expected(maximum) && Array(lo) == expected(minimum)
             end
         end
 

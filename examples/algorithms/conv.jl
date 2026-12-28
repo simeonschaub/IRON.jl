@@ -168,9 +168,10 @@ tiles, for `sizes = (W, H, Cin, KW, KH, C, B, RI)` and
   for each output channel, and the biases in one more row: `patches` has a
   column of ones for it. The elements of a kernel are read in reverse while
   `patches` is filled, as `NNlib.conv` turns its kernels round.
-- The pooling is the larger of each two rows, then of each two positions of a
-  row, which one round of shuffles puts next to each other. `relu` comes after
-  it, on a quarter of the elements, as it commutes with `max`.
+- The pooling is `maximum` over the two rows and the two positions of every
+  window: the rows are whole vectors apart, and a shuffle puts every other
+  position into one vector. `relu` comes after it, on a quarter of the
+  elements, as it commutes with `max`.
 - A core has `1 / B` of the rows at a time. The result has `R ÷ 2` positions for
   each pooled row, of which the host reads the first `OW ÷ 2`.
 """
@@ -192,11 +193,9 @@ function conv_pooled!(y, w, x, sizes, geometry)
         # A column of ones, for the bias in the last row of the weights.
         patches = nt.insert(patches, (1, K + 1), ones(BFloat16, P, 1))
         sums = muladd(patches, weights, zeros(Float32, P, C))
-        # The larger of each two rows, then of each two positions of a row.
-        pairs = reshape(sums, 2R, (rows ÷ 2) * C)
-        tall = max.(nt.extract(pairs, (1, 1), (R, (rows ÷ 2) * C); step = (R, 1)), nt.extract(pairs, (2, 1), (R, (rows ÷ 2) * C); step = (R, 1)))
-        turned = permutedims(reshape(tall, 2, Q))
-        pooled = max.(max.(nt.extract(turned, (1, 1), (Q, 1)), nt.extract(turned, (1, 2), (Q, 1))), 0.0f0)
+        # The largest of the two rows and the two positions of every window.
+        largest = maximum(reshape(sums, 2, R ÷ 2, 2, rows ÷ 2, C); dims = (1, 3))
+        pooled = max.(reshape(largest, Q, 1), 0.0f0)
         results = nt.insert(results, (1, block + 1), BFloat16.(pooled))
     end
     nt.store(y, (1, j), reshape(results, Q * B, 1))
