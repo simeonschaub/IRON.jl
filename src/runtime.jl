@@ -453,7 +453,7 @@ function design_key(mlir::AbstractString, peano, flags)
     # aiecc, the Peano tools it runs, and xclbinutil from XRT all shape the output.
     toolchain = map(artifact_identity, (mlir_aie_jll.artifact_dir, peano, xrt_jll.artifact_dir))
     any(isnothing, toolchain) && return nothing
-    return (toolchain..., join([CORE_FLAGS; flags; "assembly-checks-$ASSEMBLY_CHECKS"], '\0'), mlir)
+    return (toolchain..., join([CORE_FLAGS; flags], '\0'), mlir)
 end
 
 """
@@ -475,8 +475,7 @@ this design.
 With `cache = true` the compiled design is kept in Julia's on-disk object cache
 (see `CompilerCaching.ObjCache`), keyed on the MLIR, `flags` and the toolchain
 artifacts, and a later `compile` of the same design in any session returns it
-without running `aiecc`, and without the checks of the cores' code that every
-build has (see `checked_compile`). A toolchain that is not a package-manager
+without running `aiecc`. A toolchain that is not a package-manager
 artifact has no content hash to key on, so a design compiled with one is never
 stored.
 
@@ -485,10 +484,7 @@ A design with a core whose code does not fit its program memory throws a
 a [`StackShortfall`](@ref). Both are known only once `aiecc` has compiled
 the cores, which is most of a build, so with `cache = true` the error is kept
 in the object cache as well, under the key of the design: a later `compile` of
-the same design throws without running `aiecc`. So is the [`CloseLocks`](@ref) of a
-design whose lock instructions are too close in both builds that are made of it,
-and the [`WrongModes`](@ref) of one with an instruction of the vector unit under
-a wrong mode in both.
+the same design throws without running `aiecc`.
 """
 function compile(
         p::Program;
@@ -503,6 +499,7 @@ function compile(
     workdir === nothing && return in_workdir() do dir
         compile(p; path, workdir = dir, peano, flags, verbose, cache, checkpoint)
     end
+    check_toolchain(peano)
     isdir(workdir) || mkpath(workdir)
     mlir = @lock GENERATE_LOCK generate_mlir(p)
     mlir_file = path === nothing ? joinpath(workdir, "aie.mlir") : String(path)
@@ -510,7 +507,7 @@ function compile(
     xclbin_file = joinpath(workdir, "design.xclbin")
     build = function ()
         saved = checkpoint ? joinpath(workdir, "checkpoint") : nothing
-        xclbin, insts = checked_compile(
+        xclbin, insts = aiecc_compile(
             mlir_file; workdir, xclbin = xclbin_file, peano, flags, verbose, checkpoint = saved,
         )
         checkpoint || return pack_design(read(xclbin), read(insts))
@@ -519,18 +516,12 @@ function compile(
     end
     key = design_key(mlir, peano, flags)
     cache &= key !== nothing
-    # Whether the cores hold the code, their lock instructions keep their distance and
-    # their instructions find their modes is the same with and without a checkpoint.
-    # The last two are kept under `locks_key` and `modes_key`.
+    # Whether the cores hold the code is the same with and without a checkpoint.
     failure_key = cache ? ObjCache.keyhash(1, key...) : nothing
     known = cache ? ObjCache.get(OVERFLOW_NAMESPACE, failure_key) : nothing
     known === nothing || throw(unpack_overflow(known))
     short = cache ? ObjCache.get(STACK_NAMESPACE, failure_key) : nothing
     short === nothing || throw(unpack_shortfall(short))
-    close = cache ? ObjCache.get(LOCKS_NAMESPACE, locks_key(key)) : nothing
-    close === nothing || throw(CloseLocks(String(copy(close))))
-    wrong = cache ? ObjCache.get(MODES_NAMESPACE, modes_key(key)) : nothing
-    wrong === nothing || throw(WrongModes(String(copy(wrong))))
     # What `aiecc` says of this build is read from its log, and thrown outside
     # the `catch`, so that the failed tool is not shown as the cause.
     log = joinpath(workdir, "aiecc.log")
@@ -543,9 +534,7 @@ function compile(
             build()
         end
     catch err
-        err isa CloseLocks && cache && ObjCache.put!(LOCKS_NAMESPACE, locks_key(key), Vector{UInt8}(kept_message(err.message)))
-        err isa WrongModes && cache && ObjCache.put!(MODES_NAMESPACE, modes_key(key), Vector{UInt8}(kept_message(err.message)))
-        unfit = err isa Union{CloseLocks, WrongModes} ? nothing : something(program_overflow(log), stack_shortfall(log), Some(nothing))
+        unfit = something(program_overflow(log), stack_shortfall(log), Some(nothing))
         unfit === nothing && rethrow()
         UInt8[]
     end

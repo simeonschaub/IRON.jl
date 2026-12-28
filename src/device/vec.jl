@@ -219,12 +219,84 @@ take the window.
 """
 @intrinsic vwindow(a::Vec{N, T}, b::Vec{N, T}, r::Int)::Vec{N, T} where {N, T}
 
+"""
+    SHUFFLE_MODES
+
+The names of the shuffle modes of the vector unit of an NPU2, in the order of
+their numbers from 0 on. A mode `t<W>_<R>x<C>` takes pieces of `W` bits that are
+an `R x C` matrix row by row and gives its transpose, in every block of that
+size of a register. With `_lo` or `_hi` the matrix is of two registers, 128
+bytes, and the result is the first or the second half of its transpose. With
+`_flip` the pieces of a block come out in reverse order.
+"""
+const SHUFFLE_MODES = Tuple(
+    Symbol.(
+        split(
+            "t8_64x2_lo t8_64x2_hi t16_32x2_lo t16_32x2_hi t32_16x2_lo t32_16x2_hi t64_8x2_lo t64_8x2_hi \
+            t128_4x2_lo t128_4x2_hi t256_2x2_lo t256_2x2_hi t128_2x4_lo t128_2x4_hi t64_2x8_lo t64_2x8_hi \
+            t32_2x16_lo t32_2x16_hi t16_2x32_lo t16_2x32_hi t8_2x64_lo t8_2x64_hi t512_1x2_lo t512_1x2_hi \
+            t16_16x4_lo t16_16x4_hi t16_4x16_lo t16_4x16_hi t16_8x4 t16_4x8 t32_8x4_lo t32_8x4_hi t32_4x8_lo \
+            t32_4x8_hi t32_4x4 t8_8x8 t8_16x4 t8_4x16 t16_1x2_flip t16_4x4 t16_4x2 t16_2x4 t16_8x2 t16_2x8 \
+            t16_16x2 t16_2x16 t8_8x4 t8_4x8 t32_8x2 t32_2x8 t64_4x2 t64_2x4 t16_8x8_lo t16_8x8_hi \
+            t32_1x16_flip t8_1x4_flip"
+        )
+    )
+)
+
+# What the name of a shuffle mode says: the bits of a piece, the rows and columns of
+# a block, whether it takes two vectors, and which half of the result or a reversal.
+function shuffle_shape(mode)
+    m = mode in SHUFFLE_MODES ? match(r"^t(\d+)_(\d+)x(\d+)(_lo|_hi|_flip)?$", String(mode)) : nothing
+    m === nothing && error("IRON: the vector unit has no shuffle mode $(repr(mode)); `IRON.SHUFFLE_MODES` lists them")
+    bits, rows, columns = parse.(Int, m.captures[1:3])
+    return (; bits, rows, columns, two = m[4] in ("_lo", "_hi"), hi = m[4] == "_hi", flip = m[4] == "_flip")
+end
+
+"""
+    shuffled_bytes(mode) -> Vector{Int}
+
+Where each of the 64 bytes of [`vshuffled`](@ref) with `mode` comes from: its
+place, from 1, in the bytes of the first vector followed by those of the second.
+"""
+function shuffled_bytes(mode)
+    s = shuffle_shape(mode)
+    piece, pieces = s.bits ÷ 8, s.rows * s.columns
+    block = piece * pieces
+    return map(0:63) do out
+        at = s.hi ? out + 64 : out
+        element = at % block ÷ piece
+        from = s.flip ? pieces - 1 - element : (element % s.rows) * s.columns + element ÷ s.rows
+        (at ÷ block) * block + from * piece + at % piece + 1
+    end
+end
+
+"""
+    vshuffled(a::Vec{N,T}, [b::Vec{N,T},] Val(mode)) -> Vec{N,T}
+
+The bytes of `a`, or of `a` followed by `b`, in the order of the shuffle `mode`
+of the vector unit, one of [`SHUFFLE_MODES`](@ref), as one instruction (see
+[`shuffled_bytes`](@ref)). The vectors are of 64 bytes, a mode with `_lo` or
+`_hi` takes two of them and any other one, and the lanes are no wider than the
+pieces the mode moves, so that they stay whole.
+"""
+@intrinsic vshuffled(a::Vec{N, T}, b::Vec{N, T}, ::Val{Mode})::Vec{N, T} where {N, T, Mode}
+@intrinsic vshuffled(a::Vec{N, T}, ::Val{Mode})::Vec{N, T} where {N, T, Mode}
+
 # vzip(a, b, Val(half)) -> Vec
 #
 # The pieces of 8 bytes of two vectors of 64 bytes in turn, one of `a` and one
 # of `b`: of what that gives, the first (`half = 1`) or the second (`half = 2`)
-# 64 bytes, as one shuffle instruction.
-@intrinsic vzip(a::Vec{N, T}, b::Vec{N, T}, ::Val{Half})::Vec{N, T} where {N, T, Half}
+# 64 bytes.
+@inline vzip(a::Vec{N, T}, b::Vec{N, T}, ::Val{1}) where {N, T} = vshuffled(a, b, Val(:t64_2x8_lo))
+@inline vzip(a::Vec{N, T}, b::Vec{N, T}, ::Val{2}) where {N, T} = vshuffled(a, b, Val(:t64_2x8_hi))
+
+# vinterleave(a, b, Val(half)) -> Vec
+#
+# The lanes of two vectors of 16 lanes of 32 bits in turn, one of `a` and one
+# of `b`: of the 32 lanes that gives, the first 16 (`half = 1`) or the last 16
+# (`half = 2`).
+@inline vinterleave(a::Vec{16, T}, b::Vec{16, T}, ::Val{1}) where {T} = vshuffled(a, b, Val(:t32_2x16_lo))
+@inline vinterleave(a::Vec{16, T}, b::Vec{16, T}, ::Val{2}) where {T} = vshuffled(a, b, Val(:t32_2x16_hi))
 
 # vjoined(a, b) -> Vec, vhalf(v, Val(half)) -> Vec
 #
@@ -233,6 +305,11 @@ take the window.
 # of 32 bits each is one instruction.
 @intrinsic vjoined(a::Vec{8, T}, b::Vec{8, T})::Vec{16, T} where {T}
 @intrinsic vhalf(v::Vec{16, T}, ::Val{Half})::Vec{8, T} where {T, Half}
+# The same for lanes of 16 and of 8 bits, and two vectors of 64 bytes as one of 128.
+@intrinsic vjoined(a::Vec{16, T}, b::Vec{16, T})::Vec{32, T} where {T}
+@intrinsic vhalf(v::Vec{32, T}, ::Val{Half})::Vec{16, T} where {T, Half}
+@intrinsic vjoined(a::Vec{32, T}, b::Vec{32, T})::Vec{64, T} where {T}
+@intrinsic vhalf(v::Vec{64, T}, ::Val{Half})::Vec{32, T} where {T, Half}
 
 # `&`, `|`, `xor`, `<<` and `>>` on integer vectors. The vector unit has them for
 # some lane widths and counts only; see `INTEGER_VECTORS`.
@@ -354,8 +431,9 @@ Integer accumulation wraps on overflow.
     vtranspose(a::Mat{R,C,T}) -> Mat{C,R,T}
     transpose(a::Mat)
 
-The transpose of `a`, as one shuffle instruction of the vector unit. The hardware
-has a shuffle for few shapes; IRON supports `Mat{8,8,Int8}` and rejects the rest.
+The transpose of `a`, as one shuffle instruction of the vector unit, for the
+shapes of 64 bytes that it has a mode of one vector for (see
+[`SHUFFLE_MODES`](@ref)), as `Mat{8,8,Int8}`; others are rejected.
 
 A block of a matrix that is stored row by row loads as the transpose of the block,
 and this turns it back.
@@ -615,9 +693,8 @@ function Base.inv(x::Vec{N, Float32}) where {N}
     y = bf16_muladd(ylimbs[1], tlow, bf16_muladd(ylimbs[2], thigh, bf16_muladd(ylimbs[1], thigh, y)))
     # The iteration gives a NaN for an infinity and the largest numbers, whose
     # reciprocals are zero or below `floatmin`: `small` has all bits set for a
-    # magnitude up to 2^126, where `y` is zero already, and none above. A comparison
-    # and a select in its place make the core compiler fail in a loop of nothing but
-    # this.
+    # magnitude up to 2^126, where `y` is zero already, and none above. The vector
+    # unit has no comparison of 32 lanes of `Int32`, which would say the same.
     small = min(max(magnitude - I(0x7e800001 % Int32), I(-1)), zero(I))
     return vreinterpret(Vec{N, Float32}, (vreinterpret(I, y) & small) + sign)
 end

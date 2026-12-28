@@ -712,6 +712,223 @@ module TileKernels
         return nothing
     end
 
+    # A stencil down the columns: every row with the one above and the one
+    # below, which are parts of the tile a row apart. The tile has a border.
+    function stencil!(y, x, tiles)
+        tm, tn, border = tiles
+        j = nt.bid(1)
+        t = nt.load(nt.eachtile(x, (tm + border, tn); step = (tm, tn)), (1, j))
+        row(k) = nt.extract(t, (k, 1), (tm, tn); step = (1, tn))
+        nt.store(y, (1, j), row(1) .+ row(3) .- row(2) .- row(2))
+        return nothing
+    end
+    # The larger of each element and the one a row below, for any element type.
+    function larger_below!(y, x, tiles)
+        tm, tn, border = tiles
+        j = nt.bid(1)
+        t = nt.load(nt.eachtile(x, (tm + border, tn); step = (tm, tn)), (1, j))
+        nt.store(y, (1, j), max.(nt.extract(t, (1, 1), (tm, tn); step = (1, tn)), nt.extract(t, (2, 1), (tm, tn); step = (1, tn))))
+        return nothing
+    end
+    # The rows of a column from its first, second and fourth on, side by side: parts at a step
+    # that are columns of a new tile.
+    function rows_beside!(y, x, tiles)
+        tm, border = tiles
+        j = nt.bid(1)
+        t = nt.load(nt.eachtile(x, (tm + border, 1); step = (tm, 1)), (1, j))
+        out = nt.Tile{eltype(t)}(undef, tm, 3)
+        out = nt.insert(out, (1, 1), identity.(nt.extract(t, (1, 1), (tm, 1); step = (1, 1))))
+        out = nt.insert(out, (1, 2), identity.(nt.extract(t, (2, 1), (tm, 1); step = (1, 1))))
+        out = nt.insert(out, (1, 3), identity.(nt.extract(t, (4, 1), (tm, 1); step = (1, 1))))
+        nt.store(y, (1, j), out)
+        return nothing
+    end
+    # The sum of each column and the two after it: parts a column apart.
+    function three_columns!(y, x, tiles)
+        tm, tn = tiles
+        j = nt.bid(1)
+        t = nt.load(nt.eachtile(x, (tm, tn + 2); step = (tm, tn)), (1, j))
+        columns(k) = nt.extract(t, (1, k), (tm, tn); step = (tm, 1))
+        nt.store(y, (1, j), columns(1) .+ columns(2) .+ columns(3))
+        return nothing
+    end
+    # Parts at a computed column, of a tile that a broadcast made.
+    function moving_columns!(y, x, tiles)
+        tm, tn = tiles
+        j = nt.bid(1)
+        t = nt.load(x, (1, j), (tm, tn)) .* 2.0f0
+        sums = zeros(Float32, tm, 1)
+        for c in 1:(tn - 1)
+            sums = sums .+ nt.extract(t, (1, c), (tm, 1); step = (tm, 1)) .* nt.extract(t, (1, c + 1), (tm, 1); step = (tm, 1))
+        end
+        nt.store(y, (1, j), sums)
+        return nothing
+    end
+    # What a part at a step is not: a tile to store, and rows that are computed.
+    function stored_part!(y, x, tiles)
+        tm, tn, border = tiles
+        j = nt.bid(1)
+        t = nt.load(nt.eachtile(x, (tm + border, tn); step = (tm, tn)), (1, j))
+        nt.store(y, (1, j), nt.extract(t, (2, 1), (tm, tn); step = (1, tn)))
+        return nothing
+    end
+    function rows_past_the_end!(y, x, tiles)
+        tm, tn, border = tiles
+        j = nt.bid(1)
+        t = nt.load(nt.eachtile(x, (tm + border, tn); step = (tm, tn)), (1, j))
+        nt.store(y, (1, j), identity.(nt.extract(t, (border + 2, 1), (tm, tn); step = (1, tn))))
+        return nothing
+    end
+
+    # A broadcast over tiles of any element type, by a function of two tiles.
+    function broadcast_of!(y, a, b, f, tiles)
+        j = nt.bid(1)
+        nt.store(y, (1, j), f(nt.load(a, (1, j), tiles), nt.load(b, (1, j), tiles)))
+        return nothing
+    end
+    relu_sum(a, b) = max.(a .+ b, zero(eltype(a)))
+    # Parts of a tile that start at any row, by a function of what gives the part at a row.
+    function rows_apart!(y, x, f, tiles)
+        S, columns, km = tiles
+        j = nt.bid(1)
+        t = nt.load(x, (1, j), (km, columns))
+        nt.store(y, (1, j), f(r -> nt.extract(t, (r, 1), (S, columns); step = (1, columns))))
+        return nothing
+    end
+    # A loop around all loads and stores, whose transfers the sequence starts a few iterations at a
+    # time: each core has a row of tiles, and with `s` all cores of a column add its tiles as well.
+    function rows_moved!(y, x, tiles)
+        i = nt.bid(1)
+        for j in 1:nt.num_tiles(y, 2, tiles)
+            nt.store(y, (i, j), nt.load(x, (i, j), tiles))
+        end
+        return nothing
+    end
+    function rows_added!(y, x, s, tiles)
+        i = nt.bid(1)
+        for j in 1:nt.num_tiles(y, 2, tiles)
+            nt.store(y, (i, j), nt.load(x, (i, j), tiles) .+ nt.load(s, (1, j), tiles))
+        end
+        return nothing
+    end
+    # 25 loops over 42 vectors each, which fit the program memory of a core only with one vector
+    # in an iteration: sums of the parts of `x` that start at the rows 1 to 25, each times a weight.
+    @generated function shifted_sums(image, weights, ::Val{N}) where {N}
+        body = Any[:(sums = zeros(Float32, 672, 1))]
+        for k in 1:N
+            push!(body, :(sums = muladd.(Float32.(nt.extract(image, ($k, 1), (672, 1); step = (1, 1))), weights[$k, 1], sums)))
+        end
+        return Expr(:block, Expr(:meta, :inline), body..., :sums)
+    end
+    function long_loops!(y, x, w)
+        j = nt.bid(1)
+        nt.store(y, (1, j), shifted_sums(nt.load(x, (1, j), (736, 1)), nt.load(w, (1, 1), (64, 1)), Val(25)))
+        return nothing
+    end
+    # A tile filled with an element of another one.
+    function filled_with!(y, x, tiles)
+        j = nt.bid(1)
+        t = nt.load(x, (1, j), tiles)
+        nt.store(y, (1, j), fill(t[1, 1], tiles))
+        return nothing
+    end
+    # A part at a step whose row is computed, which a core cannot read.
+    function part_at_computed_row!(y, x)
+        j = nt.bid(1)
+        t = nt.load(x, (1, j), (64, 1))
+        sums = zeros(Float32, 16, 1)
+        for v in 0:2
+            sums = sums .+ nt.extract(t, (16v + 3, 1), (16, 1); step = (1, 1))
+        end
+        nt.store(y, (1, j), sums)
+        return nothing
+    end
+    # 16 lanes of `BFloat16`, half a register, for sums of `Float32`.
+    wide_sum(part) = Float32.(part(2)) .+ Float32.(part(10)) .+ Float32.(part(20))
+    # 64 lanes of `Int16`, two registers.
+    tripled_sum(part) = part(2) .* Int16(3) .+ part(41)
+    squared_sum(a, b) = a .^ 2 .+ b
+    product_sum(a, b) = a .* a .+ b
+    below_infinity(a, b) = min.(a .+ b, fill(Inf32, 16, 16))
+    below_largest(a, b) = min.(a .+ b, fill(floatmax(Float32), 16, 16))
+    # A tile that a loop keeps for its next iteration and that a branch in the loop makes.
+    function made_in_branch!(y, x, n::Int, tiles)
+        j = nt.bid(1)
+        u = nt.load(x, (1, j), tiles)
+        t = u .* 2.0f0
+        for i in 1:n
+            if i > 2
+                t = u .+ 1.0f0
+            end
+        end
+        nt.store(y, (1, j), t)
+        return nothing
+    end
+    difference(a, b) = abs.(a .- b)
+    scaled_sum(a, b) = a .* 0.5f0 .+ b
+    narrowed_sum(a, b) = Int8.(a .+ b)
+    doubled16(a, b) = twice16.(a) .+ b
+    twice16(v::IRON.Vec{16}) = v + v
+
+    # Three broadcasts one after the other: the first is read by the other
+    # two, and the second also takes a number for each column.
+    function chained!(y, a, b, c, s::Float32, tiles)
+        j = nt.bid(1)
+        x, w = nt.load(a, (1, j), tiles), nt.load(b, (1, j), tiles)
+        r = nt.load(c, (1, j), (1, tiles[2]))
+        t = x .+ w
+        u = max.(t, x) .- r .+ s
+        nt.store(y, (1, j), u .* t)
+        return nothing
+    end
+
+    # A broadcast after another that repeats a column of an operand of the
+    # first, which shares its memory.
+    function chained_column!(y, a, tiles)
+        j = nt.bid(1)
+        x = nt.load(a, (1, j), tiles)
+        t = x .+ 1.0f0
+        nt.store(y, (1, j), t .* nt.extract(x, (1, 1), (tiles[1], 1)))
+        return nothing
+    end
+
+    # Broadcasts of the left and the right half of a tile, parts at a step
+    # that nothing of the result's shape shares memory with. With `apart`
+    # false, the first broadcast is of a part that a result may be kept in.
+    function chained_halves!(y, a, apart, tiles)
+        j = nt.bid(1)
+        x = nt.load(a, (1, j), tiles)
+        half = (tiles[1], tiles[2] ÷ 2)
+        left, right = nt.extract(x, (1, 1), half; step = half), nt.extract(x, (1, 2), half; step = half)
+        s = apart ? left .+ right : nt.extract(x, (1, 1), half) .+ 1.0f0
+        d = left .- right
+        nt.store(y, (1, j), nt.insert(nt.insert(nt.Tile{Float32}(undef, tiles), (1, 1), s), (1, 2), d))
+        return nothing
+    end
+
+    # Broadcasts with the inserts of their results between them, as the
+    # upper and the lower rows of a tile.
+    function inserted_between!(y, a, b, tiles)
+        j = nt.bid(1)
+        x, w = nt.load(a, (1, j), tiles), nt.load(b, (1, j), tiles)
+        out = nt.insert(zeros(Float32, 2 * tiles[1], tiles[2]), (1, 1), x .+ w)
+        out = nt.insert(out, (2, 1), x .- w)
+        nt.store(y, (1, j), out)
+        return nothing
+    end
+
+    # Broadcasts that are inserted into a tile, a column each.
+    function doubled_columns!(y, a, tiles)
+        j = nt.bid(1)
+        x = nt.load(a, (1, j), tiles)
+        out = zeros(Float32, tiles)
+        for c in 1:tiles[2]
+            out = nt.insert(out, (1, c), nt.extract(x, (1, c), (tiles[1], 1)) .* 2.0f0)
+        end
+        nt.store(y, (1, j), out)
+        return nothing
+    end
+
     # One whose sum of before is used after the new one is made.
     function summed_and_used!(y, x, tiles)
         j = nt.bid(1)
@@ -753,9 +970,110 @@ module TileKernels
         return nothing
     end
 
+    # A tile plus its first row, as a new tile or in the tile itself.
+    function plus_first_row!(y, x, tiles, in_place)
+        t = nt.load(x, (1, nt.bid(1)), tiles)
+        row = nt.load(x, (1, nt.bid(1)), (1, tiles[2]))
+        nt.store(y, (1, nt.bid(1)), in_place ? (t .= t .+ row) : t .+ row)
+        return nothing
+    end
+
     function sum_of_all!(y, x, tiles)
         t = Float32.(nt.load(x, (1, nt.bid(1)), tiles))
         nt.store(y, (1, nt.bid(1)), BFloat16.(t .+ sum(t)))
+        return nothing
+    end
+
+    function sum_of_narrow!(y, x, tiles)
+        t = nt.load(x, (1, nt.bid(1)), tiles)
+        nt.store(y, (1, nt.bid(1)), t .+ sum(t; dims = 1))
+        return nothing
+    end
+
+    function sum_over_nothing!(y, x, tiles)
+        t = nt.load(x, (1, nt.bid(1)), tiles)
+        nt.store(y, (1, nt.bid(1)), t .+ sum(t; dims = 0))
+        return nothing
+    end
+
+    # The sum, the largest and the smallest of a tile of `n` elements as one of `shape`, over `dims`: each a column of
+    # `m` elements.
+    function reductions!(s, hi, lo, x, shape, dims, n, m)
+        j = nt.bid(1)
+        t = reshape(nt.load(x, (1, j), (n, 1)), shape)
+        nt.store(s, (1, j), reshape(sum(t; dims), m, 1))
+        nt.store(hi, (1, j), reshape(maximum(t; dims), m, 1))
+        nt.store(lo, (1, j), reshape(minimum(t; dims), m, 1))
+        return nothing
+    end
+
+    # Each element less the smallest of its tile, plus the sum of its column.
+    function reduced!(y, x, tiles)
+        t = nt.load(x, (1, nt.bid(1)), tiles)
+        nt.store(y, (1, nt.bid(1)), (t .- minimum(t)) .+ sum(t; dims = 1))
+        return nothing
+    end
+
+    # Where the largest of each column is, and what it is.
+    function largest_of_columns!(index, value, x, tiles)
+        j = nt.bid(1)
+        v, i = findmax(nt.load(x, (1, j), tiles); dims = 1)
+        nt.store(index, (1, j), i)
+        nt.store(value, (1, j), v)
+        return nothing
+    end
+    # Where the smallest of each row of a tile is, and what it is.
+    function smallest_of_rows!(index, value, x, tiles)
+        j = nt.bid(1)
+        v, i = findmin(nt.load(x, (1, j), tiles); dims = 2)
+        nt.store(index, (1, j), i)
+        nt.store(value, (1, j), v)
+        return nothing
+    end
+    function classes!(index, x, tiles)
+        j = nt.bid(1)
+        nt.store(index, (1, j), argmax(nt.load(x, (1, j), tiles); dims = 1))
+        return nothing
+    end
+    function search_of_narrow!(index, x, tiles)
+        j = nt.bid(1)
+        nt.store(index, (1, j), argmin(nt.load(x, (1, j), tiles); dims = 2))
+        return nothing
+    end
+
+    # The transpose of each tile.
+    function transposed!(y, x, tiles)
+        j = nt.bid(1)
+        nt.store(y, (j, 1), transpose(nt.load(x, (1, j), tiles)))
+        return nothing
+    end
+    function permuted!(y, x, tiles)
+        j = nt.bid(1)
+        nt.store(y, (j, 1), permutedims(nt.load(x, (1, j), tiles), (2, 1)) .+ permutedims(nt.load(x, (1, j), tiles)')')
+        return nothing
+    end
+
+    # A tile as the upper and as the lower rows of one of twice the rows: parts
+    # that are not contiguous.
+    function inserted_rows!(y, x, tiles)
+        j = nt.bid(1)
+        t = nt.load(x, (1, j), tiles)
+        both = nt.insert(nt.insert(zeros(eltype(x), 2 * tiles[1], tiles[2]), (1, 1), t), (2, 1), t)
+        nt.store(y, (1, j), both)
+        return nothing
+    end
+
+    # A tile that every iteration of a loop makes anew, without reading the
+    # one of before, and that is used after the loop.
+    function made_anew!(y, x, w, repeats::Int, tiles)
+        j = nt.bid(1)
+        t, b = nt.load(x, (1, j), tiles), nt.load(w, (1, 1), (tiles[1], tiles[1]))
+        out = zeros(Float32, tiles)
+        for _ in 1:repeats
+            product = muladd(b, t, zeros(Float32, tiles))
+            out = product .+ product
+        end
+        nt.store(y, (1, j), out)
         return nothing
     end
 
@@ -803,6 +1121,22 @@ module TileKernels
         end
         t = nt.store(y, (1, j), BFloat16.(acc))
         nt.store(z, (1, j), t)
+        return nothing
+    end
+
+    # Columns of `a` from a fold over a tuple, in a loop of one iteration: every place in the
+    # tiles is a constant once the loop is gone.
+    function shifted_columns!(y, a, sizes)
+        m, k, blocks = sizes
+        j = nt.bid(1)
+        column = nt.load(a, (1, j), (2m, 1))
+        parts = nt.Tile{BFloat16}(undef, m, k * blocks)
+        for block in 0:(blocks - 1)
+            parts = foldl(ntuple(identity, Val(4)); init = parts) do parts, c
+                nt.insert(parts, (1, block * k + c), identity.(nt.extract(column, (4c + 1, 1), (m, 1); step = (1, 1))))
+            end
+        end
+        nt.store(y, (1, j), parts)
         return nothing
     end
 
@@ -1226,12 +1560,23 @@ end
         disagree = kernel_error(() -> edged((:overlap, :pad)))
         @test occursin("`edge = :pad` along dimension 2", disagree) && occursin("for the same index nt.bid(1)", disagree)
         @test occursin("`cbrt` has no method for a tile of Float32", message(TileKernels.cbrt_of_tile!))
+        # Named as the rows of the broadcast, not as a load that is out of bounds.
+        for rows in (8, 24), in_place in (false, true)
+            sizes = Tuple{A(2), A(2), typeof(nt.Constant((rows, 16))), typeof(nt.Constant(in_place))}
+            problem = kernel_error(() -> IRON.tile_kernel(TileKernels.plus_first_row!, sizes))
+            @test occursin("computes 16 rows at a time: the result has $rows rows", problem) && occursin("tile.jl:", problem)
+        end
         I2 = nt.TileArray{Int32, 2}
         nan = typeof(nt.Constant(nt.PaddingMode.Nan))
         problem = kernel_error(() -> IRON.tile_kernel(TileKernels.padded!, Tuple{I2, I2, I2, nan, typeof(nt.Constant((64, 16)))}))
         @test occursin("has the padding mode `Nan`, which is for arrays of floats", problem)
-        @test occursin("there is no reduction of a tile of another type, or to a number", message(TileKernels.sum_of_all!))
+        @test occursin("is reduced over are positive integers, not (0,)", message(TileKernels.sum_over_nothing!))
         @test occursin("`muladd` of tiles takes matrices of `BFloat16`", message(TileKernels.muladd_of_floats!))
+    end
+
+    @testset "a core is not sent what is a constant" begin
+        kernel = IRON.tile_kernel(TileKernels.shifted_columns!, Tuple{A(2), A(2), typeof(nt.Constant((64, 4, 1)))})
+        @test isempty(IRON.core_plan(kernel, IRON.design_streams([kernel])).fields)
     end
 
     @testset "functions without `!` leave their arguments" begin
@@ -1270,8 +1615,13 @@ end
         @test count(T -> eltype(T) === Float32, copied.scratch) == 2
         # One whose sum of before is used after the new one is made is a
         # tile of its own, copied at the end of an iteration.
-        used = plan(TileKernels.summed_and_used!, S)
+        used = plan(TileKernels.summed_and_used!, Tuple{nt.TileArray{Float32, 2}, A(2), typeof(nt.Constant((32, 16)))})
         @test isempty(used.aliases) && last(only(values(used.moved)))
+        # Where the sum of before is used by another broadcast, the two are
+        # one loop that reads an element before it replaces it: the sum is
+        # computed in the tile that is carried after all.
+        converted = plan(TileKernels.summed_and_used!, S)
+        @test length(converted.aliases) == 1 && !last(only(values(converted.moved)))
         # A loop that exchanges tiles carries the tiles and copies nothing.
         @test isempty(plan(TileKernels.exchanged!, Tuple{A(2), A(2), A(2), typeof(nt.Constant((32, 16)))}).moved)
         both = plan(TileKernels.exchanged_sum!, Tuple{A(2), A(2), A(2), C})
@@ -1279,6 +1629,362 @@ end
         # The sum of `dense_parts!` is such a broadcast.
         parts = plan(TileExamples.dense_parts!, Tuple{A(2), A(2), A(2), A(2), typeof(TileExamples.plus_residual), Int, typeof(nt.Constant((32, 16, 64, 64)))})
         @test isempty(parts.kept) && length(parts.aliases) == 1 && !any(last, values(parts.moved))
+    end
+
+    @testset "broadcasts one after the other" begin
+        F2 = nt.TileArray{Float32, 2}
+        C = typeof(nt.Constant((32, 16)))
+        count_of(kernel, kind) = (n = Ref(0); IRON.RegionIR.walk(op -> n[] += string(IRON.RegionIR.kind(kernel.ir, op)) == kind, kernel.ir); n[])
+        # Three broadcasts are one loop over the columns with one over the
+        # vectors of a column in it, and only the last makes a tile.
+        chained = IRON.tile_kernel(TileKernels.chained!, Tuple{F2, F2, F2, F2, Float32, C})
+        @test count_of(chained, "scf.for") == 2 && count_of(chained, "nputile.tile") == 1
+        # The result may be kept in the memory of an operand of any of them.
+        move = only(op for op in IRON.RegionIR.ops(chained.ir, IRON.RegionIR.ROOT) if string(IRON.RegionIR.kind(chained.ir, op)) == "nputile.move")
+        @test length(IRON.RegionIR.operands(chained.ir, move)) == 3
+        # A column that is a part of an operand is read in every iteration:
+        # the loops stay two.
+        column = IRON.tile_kernel(TileKernels.chained_column!, Tuple{F2, F2, C})
+        @test count_of(column, "scf.for") == 4 && count_of(column, "nputile.tile") == 2
+        # Parts at a step of a tile that no operand of the result's shape is
+        # a part of are read in one loop; with such an operand, in two.
+        halves(apart) = IRON.tile_kernel(TileKernels.chained_halves!, Tuple{F2, F2, typeof(nt.Constant(apart)), C})
+        @test count_of(halves(true), "scf.for") == 2
+        @test count_of(halves(false), "scf.for") == 4
+        # An insert between two broadcasts follows their loop, and the loop
+        # stores into the rows that its results are inserted as: neither a
+        # tile for a result nor an insert is left.
+        between = IRON.tile_kernel(TileKernels.inserted_between!, Tuple{F2, F2, F2, C})
+        @test count_of(between, "scf.for") == 2 && count_of(between, "nputile.insert") == 0 && count_of(between, "nputile.tile") == 1
+        # Without the pass, a loop and a tile for every broadcast.
+        IRON.FUSE_BROADCASTS[] = false
+        try
+            apart = IRON.tile_kernel(TileKernels.chained!, Tuple{F2, F2, F2, F2, Float32, C})
+            @test count_of(apart, "scf.for") == 6 && count_of(apart, "nputile.tile") == 3
+        finally
+            IRON.FUSE_BROADCASTS[] = true
+        end
+        # A broadcast that is inserted is computed where it is inserted.
+        columns = IRON.tile_kernel(TileKernels.doubled_columns!, Tuple{F2, F2, C})
+        plan = IRON.core_plan(columns, IRON.design_streams([columns]))
+        @test !any(values(plan.inserted)) && length(plan.tiles) == 1
+    end
+
+    @testset "several vectors in an iteration of a broadcast" begin
+        # How often the body of the loop of the broadcast of `f` over tiles of
+        # `shape` is in an iteration of a core's code, for each loop of the
+        # kernel: the one over the columns, and the one over the vectors of a
+        # column in it where a column is more than one.
+        function copies(f, shape; T = Float32)
+            A = nt.TileArray{T, 2}
+            kernel = IRON.tile_kernel(TileKernels.broadcast_of!, Tuple{A, A, A, typeof(nt.Constant(f)), typeof(nt.Constant(shape))})
+            loops = IRON.RegionIR.Op[]
+            IRON.RegionIR.walk(op -> string(IRON.RegionIR.kind(kernel.ir, op)) == "scf.for" && push!(loops, op), kernel.ir)
+            return map(op -> IRON.unrolled_copies(kernel.ir, IRON.lane_loop(kernel.ir, op)), loops)
+        end
+        relu = TileKernels.relu_sum
+        # Four columns, or four vectors of a column where the columns are no multiple.
+        @test copies(relu, (16, 32)) == [4]
+        @test copies(relu, (64, 8)) == [4, 4]
+        @test copies(relu, (64, 1)) == [4]
+        @test copies(relu, (64, 16); T = Int8) == [4]
+        # Columns that do not fill the last iteration are in a loop of their own, if there are enough.
+        @test copies(relu, (16, 9)) == [4]
+        @test copies(relu, (16, 6)) == [2]
+        @test copies(relu, (16, 7)) == [1]
+        # A body with a product of `Float32` is long, and stays as it is.
+        @test copies(TileKernels.scaled_sum, (16, 32)) == [1]
+        IRON.UNROLL_BROADCASTS[] = false
+        try
+            @test copies(relu, (16, 32)) == [1]
+        finally
+            IRON.UNROLL_BROADCASTS[] = true
+        end
+        # The code of a core has the vectors of four columns in an iteration, and that of the ninth after the loop.
+        function sums(shape)
+            A = nt.TileArray{Float32, 2}
+            kernel = IRON.tile_kernel(TileKernels.broadcast_of!, Tuple{A, A, A, typeof(nt.Constant(relu)), typeof(nt.Constant(shape))})
+            mlir = generate_mlir(IRON.canonical_program(IRON.TileDesign([IRON.core_plan(kernel, IRON.design_streams([kernel]))])))
+            core = first(split(mlir, "aie.end"))
+            return count("arith.addf", core)
+        end
+        @test sums((16, 8)) == 4 && sums((16, 9)) == 5
+    end
+
+    @testset "parts of narrow tiles at any row" begin
+        # A part that starts within a register is read with the lanes of its broadcast, also where
+        # those are half a register (`BFloat16` for sums of `Float32`) or two (`Int16` at 64 lanes).
+        wide = IRON.tile_kernel(
+            TileKernels.rows_apart!, Tuple{nt.TileArray{Float32, 2}, nt.TileArray{BFloat16, 2}, typeof(nt.Constant(TileKernels.wide_sum)), typeof(nt.Constant((32, 4, 64)))},
+        )
+        @test wide isa IRON.TileKernel
+        tripled = IRON.tile_kernel(
+            TileKernels.rows_apart!, Tuple{nt.TileArray{Int16, 2}, nt.TileArray{Int16, 2}, typeof(nt.Constant(TileKernels.tripled_sum)), typeof(nt.Constant((64, 4, 128)))},
+        )
+        @test tripled isa IRON.TileKernel
+    end
+
+    @testset "a tile filled with a value that is computed" begin
+        # Vectors, also for half a register (16 `BFloat16`) and for one and a half.
+        code(T, tiles) = IRON.generate_mlir(
+            IRON.canonical_program(
+                IRON.TileDesign(
+                    [
+                        IRON.core_plan(
+                            k, IRON.design_streams([k]),
+                        ) for k in [IRON.tile_kernel(TileKernels.filled_with!, Tuple{nt.TileArray{T, 2}, nt.TileArray{T, 2}, typeof(nt.Constant(tiles))})]
+                    ]
+                )
+            )
+        )
+        for (T, tiles) in ((BFloat16, (16, 1)), (BFloat16, (48, 1)), (Int16, (32, 2)), (Float32, (16, 4)), (Int8, (32, 1)))
+            text = first(split(code(T, tiles), "aie.end"))
+            # The one store of an element is that of the header of the stage.
+            @test occursin("broadcast", text) && count("memref.store", text) == 1
+        end
+        @test count("memref.store", first(split(code(Float32, (4, 1)), "aie.end"))) > 1
+    end
+
+    @testset "a kernel none of whose stores has a type" begin
+        @test_throws r"none of its `nt.store`s is compiled.*The first value without a type.*is .* at .*tile\.jl:\d+" IRON.tile_kernel(
+            TileKernels.part_at_computed_row!, Tuple{nt.TileArray{Float32, 2}, nt.TileArray{Float32, 2}},
+        )
+    end
+
+    @testset "code that does not fit a core is built again without unrolled loops" begin
+        # What is tried, in its order, for builds that fit from the `fits`-th on.
+        function tried(fits, small)
+            builds = Tuple{Bool, Bool}[]
+            result = try
+                IRON.fitting_build(small) do flags
+                    push!(builds, (IRON.UNROLLING[], !isempty(flags)))
+                    length(builds) < fits && throw(IRON.ProgramOverflow("main_core_0_2", 16))
+                    :built
+                end
+            catch e
+                e isa IRON.ProgramOverflow ? :overflow : rethrow()
+            end
+            return result, builds
+        end
+        @test tried(1, true) == (:built, [(true, false)])
+        @test tried(2, false) == (:built, [(true, false), (false, false)])
+        @test tried(3, false) == (:overflow, [(true, false), (false, false)])
+        @test tried(3, true) == (:built, [(true, false), (false, false), (false, true)])
+        @test tried(4, true) == (:overflow, [(true, false), (false, false), (false, true)])
+        # A core that is short of stack: the build without unrolled loops, and no flags after it.
+        function short(fits, small)
+            builds = Bool[]
+            result = try
+                IRON.fitting_build(small) do flags
+                    push!(builds, IRON.UNROLLING[])
+                    length(builds) < fits && throw(IRON.StackShortfall(2304, 2112))
+                    :built
+                end
+            catch e
+                e isa IRON.StackShortfall ? :short : rethrow()
+            end
+            return result, builds
+        end
+        @test short(2, false) == (:built, [true, false]) && short(3, true) == (:short, [true, false])
+        # With the switch off there is no second build of the same code.
+        IRON.UNROLL_BROADCASTS[] = false
+        try
+            @test tried(2, false) == (:overflow, [(true, false)])
+            @test tried(2, true) == (:built, [(true, false), (false, true)])
+        finally
+            IRON.UNROLL_BROADCASTS[] = true
+        end
+        # The loops of a kernel's code follow the scope of such a build.
+        argtypes = Tuple{nt.TileArray{Float32, 2}, nt.TileArray{Float32, 2}, nt.TileArray{Float32, 2}, typeof(nt.Constant(TileKernels.relu_sum)), typeof(nt.Constant((16, 64)))}
+        kernel = IRON.tile_kernel(TileKernels.broadcast_of!, argtypes)
+        code() = IRON.generate_mlir(IRON.canonical_program(IRON.TileDesign([IRON.core_plan(kernel, IRON.design_streams([kernel]))])))
+        plain = Base.ScopedValues.@with IRON.UNROLLING => false code()
+        @test count("vector.load", plain) < count("vector.load", code())
+    end
+
+    @testset "the transfers of a few iterations of a loop are waited for together" begin
+        # The waits of a launch whose cores each move `trips` tiles in a loop: one for each stream
+        # and column for three iterations, so that a change which waits for every one is seen.
+        on_host(a) = IRON.NPUArray{eltype(a), ndims(a)}(nothing, a)
+        tiles = nt.Constant((64, 16))
+        function waits(trips, shared)
+            y, x, s = on_host(zeros(Int16, 32 * 64, 16trips)), on_host(zeros(Int16, 32 * 64, 16trips)), on_host(zeros(Int16, 64, 16trips))
+            sequence = shared ? sprint(io -> IRON.@device_code_sequence io = io grid = (32,) TileKernels.rows_added!(y, x, s, tiles)) :
+                sprint(io -> IRON.@device_code_sequence io = io grid = (32,) TileKernels.rows_moved!(y, x, tiles))
+            return count("dma_await_task", sequence)
+        end
+        for shared in (false, true)
+            counts = Dict(trips => waits(trips, shared) for trips in (9, 10, 12, 13, 15, 24))
+            # Batches of three: the same waits for 10 to 12 iterations and for 13 to 15, and for
+            # each batch one wait for every stream of the 8 columns.
+            @test counts[9] < counts[10] == counts[12] < counts[13] == counts[15]
+            @test counts[12] - counts[9] == counts[15] - counts[12] == 8 * (shared ? 3 : 2)
+            @test counts[24] - counts[12] == 4 * (counts[12] - counts[9])
+        end
+    end
+
+    @testset "what a kernel says of what a core cannot compile" begin
+        A, C = nt.TileArray{Float32, 2}, typeof(nt.Constant((16, 16)))
+        code_of(kernel) = first(split(generate_mlir(IRON.canonical_program(IRON.TileDesign([IRON.core_plan(kernel, IRON.design_streams([kernel]))]))), "aie.end"))
+        core_code(f) = code_of(IRON.tile_kernel(TileKernels.broadcast_of!, Tuple{A, A, A, typeof(nt.Constant(f)), C}))
+        # `t .^ 2`: Julia passes `^` and the exponent in references, which are operands like numbers.
+        @test core_code(TileKernels.squared_sum) == core_code(TileKernels.product_sum)
+        # The build of a tile that is filled with `Inf32` fails in the core's compiler, without a word of the kernel.
+        @test_throws r"the tile filled with Inf at .*tile\.jl:\d+.*Fill it with `floatmax\(Float32\)`" core_code(TileKernels.below_infinity)
+        @test occursin("scf.for", core_code(TileKernels.below_largest))
+        # A tile that a branch in a loop makes for the next iteration: the lines of both.
+        @test_throws r"the tile made at .*tile\.jl:\d+ is kept for the next iteration of the loop at .*tile\.jl:\d+" code_of(
+            IRON.tile_kernel(TileKernels.made_in_branch!, Tuple{A, A, Int, C})
+        )
+    end
+
+    @testset "lanes of a broadcast" begin
+        # The lanes of the vectors of the broadcast of `f` over tiles of `T`.
+        function lanes(f, T, shape; O = T)
+            A = nt.TileArray{T, 2}
+            kernel = IRON.tile_kernel(
+                TileKernels.broadcast_of!, Tuple{nt.TileArray{O, 2}, A, A, typeof(nt.Constant(f)), typeof(nt.Constant(shape))}
+            )
+            found = Int[]
+            IRON.RegionIR.walk(kernel.ir) do op
+                for result in IRON.RegionIR.results(kernel.ir, op)
+                    V = IRON.RegionIR.type(kernel.ir, result)
+                    V isa DataType && V <: IRON.Vec && push!(found, IRON.lanes(V))
+                end
+            end
+            return only(unique(found))
+        end
+        # As many as fill a vector register with the widest element type.
+        @test lanes(TileKernels.relu_sum, Int8, (64, 16)) == 64
+        @test lanes(TileKernels.relu_sum, Int16, (64, 16)) == 32
+        @test lanes(TileKernels.relu_sum, BFloat16, (64, 16)) == 32
+        @test lanes(TileKernels.relu_sum, Float32, (64, 16)) == 16
+        @test lanes(TileKernels.relu_sum, Int32, (64, 16)) == 16
+        @test lanes(TileKernels.difference, Int16, (32, 16)) == 32
+        # Not more than the rows of the tile are a multiple of.
+        @test lanes(TileKernels.relu_sum, Int8, (32, 16)) == 32
+        @test lanes(TileKernels.relu_sum, Int8, (48, 16)) == 16
+        @test lanes(TileKernels.relu_sum, BFloat16, (16, 16)) == 16
+        # A number that is converted and the result count too.
+        @test lanes(TileKernels.scaled_sum, BFloat16, (64, 16)) == 16
+        @test lanes(TileKernels.narrowed_sum, Int32, (64, 16); O = Int8) == 16
+        # A function with a method for 16 lanes only is applied to 16.
+        @test lanes(TileKernels.doubled16, Int8, (64, 16)) == 16
+    end
+
+    @testset "reductions, searches and transposes" begin
+        compiled(f, types...; tiles = (32, 16)) = IRON.tile_kernel(f, Tuple{map(T -> nt.TileArray{T, 2}, types)..., typeof(nt.Constant(tiles))})
+        for T in (Float32, Int32)
+            # The sum of a whole tile is a number, which a broadcast takes.
+            @test compiled(TileKernels.reduced!, T, T) isa IRON.TileKernel
+            @test compiled(TileKernels.largest_of_columns!, Int32, T, T) isa IRON.TileKernel
+            @test compiled(TileKernels.smallest_of_rows!, Int32, T, T) isa IRON.TileKernel
+            @test compiled(TileKernels.classes!, Int32, T) isa IRON.TileKernel
+            @test compiled(TileKernels.transposed!, T, T) isa IRON.TileKernel
+        end
+        @test compiled(TileKernels.sum_of_all!, BFloat16, BFloat16) isa IRON.TileKernel
+        @test compiled(TileKernels.sum_of_narrow!, BFloat16, BFloat16) isa IRON.TileKernel
+        # How a tile is reduced. Every other row of the pooling of a convolution is whole vectors away, and
+        # every other position is a shuffle.
+        steps(T, shape, dims) = nt.reduction_steps(T, shape, dims)
+        @test steps(Float32, (2, 16, 2, 4, 3), (1, 3)) == ([(:slabs, 32, 2, 12, 16), (:pairs, 1, 2, 192, 16)], (1, 16, 1, 4, 3))
+        # A column of whole registers is folded to one first, and that in halves.
+        @test steps(Int32, (48, 4), 1) == ([(:slabs, 16, 3, 4, 16); [(:pairs, 1, K, 4, 16) for K in (16, 8, 4, 2)]], (1, 4))
+        # Pieces of four elements, and vectors of half a register of `BFloat16`.
+        @test steps(Int16, (4, 8, 2), 2) == ([(:pairs, 4, K, 2, 32) for K in (8, 4, 2)], (4, 1, 2))
+        @test steps(BFloat16, (16, 6), 2) == ([(:slabs, 16, 6, 1, 16)], (16, 1))
+        # An odd number of neighbors, and a tile that is no whole registers, go an element at a time.
+        @test steps(Float32, (6, 16), 1) == ([(:pairs, 1, 6, 16, 16), (:elements, 1, 3, 16, 16)], (1, 16))
+        @test steps(Int8, (12, 4), 2) == ([(:elements, 12, 4, 1, 64)], (12, 1))
+        # A dimension that is named twice, has one element or is none of the tile's.
+        @test steps(Float32, (32, 16, 1), (4, 3, 2, 2)) == ([(:slabs, 32, 16, 1, 16)], (32, 1, 1))
+        reduced(T, shape, dims) = IRON.tile_kernel(
+            TileKernels.reductions!, Tuple{
+                ntuple(_ -> nt.TileArray{T, 2}, 4)..., typeof(nt.Constant(shape)), typeof(nt.Constant(dims)),
+                typeof(nt.Constant(prod(shape))), typeof(nt.Constant(prod(steps(T, shape, dims)[2]))),
+            },
+        )
+        for T in (Float32, BFloat16, Int32, Int16, UInt16, Int8, UInt8)
+            @test reduced(T, (2, 32, 2, 4), (1, 3)) isa IRON.TileKernel
+            @test reduced(T, (6, 16), 1) isa IRON.TileKernel
+        end
+        # Elements of 32 bits in multiples of 16 are transposed in blocks, other sizes that are powers of two,
+        # and two rows or columns, in rounds of two shuffles over the tile, the rest an element at a time.
+        shuffles(T, tiles) = (kernel = compiled(TileKernels.transposed!, T, T; tiles); n = Ref(0); IRON.RegionIR.walk(op -> n[] += IRON.called(kernel.ir, op) === IRON.vshuffled, kernel.ir); n[])
+        @test shuffles(Float32, (16, 16)) == 64 && shuffles(Float32, (48, 16)) == 64 && shuffles(Float32, (64, 4)) == 4 && shuffles(Float32, (24, 16)) == 0
+        @test shuffles(Int8, (64, 64)) == 12 && shuffles(Int8, (64, 8)) == 6 && shuffles(BFloat16, (16, 16)) == 8
+        @test shuffles(BFloat16, (2, 96)) == 2 && shuffles(BFloat16, (96, 2)) == 2 && shuffles(BFloat16, (24, 16)) == 0
+        @test shuffles(Int8, (32, 16)) == 8 && shuffles(Int8, (24, 16)) == 0
+        @test compiled(TileKernels.permuted!, Float32, Float32) isa IRON.TileKernel
+        # The index of an element is an `Int32` for each column or row.
+        classes = compiled(TileKernels.classes!, Int32, Float32)
+        @test [(a.kind, a.arg, a.shape) for a in classes.accesses] == [(:load, 2, [32, 16]), (:store, 1, [1, 16])]
+        rows = compiled(TileKernels.smallest_of_rows!, Int32, Float32, Float32)
+        @test [(a.kind, a.arg, a.shape) for a in rows.accesses] == [(:load, 3, [32, 16]), (:store, 1, [32, 1]), (:store, 2, [32, 1])]
+        @test occursin("convert a tile of another type first", kernel_error(() -> compiled(TileKernels.search_of_narrow!, Int32, BFloat16)))
+        @test occursin("whose rows are a multiple of 16", kernel_error(() -> compiled(TileKernels.search_of_narrow!, Int32, Float32; tiles = (24, 16))))
+    end
+
+    @testset "a tile that a loop makes anew" begin
+        # The loop has no tile of before to start with, and is given one of its own.
+        ir = IRON.tile_kernel_ir(TileKernels.made_anew!, Tuple{nt.TileArray{Float32, 2}, A(2), A(2), Int, typeof(nt.Constant((32, 16)))})
+        starts = Any[]
+        IRON.RegionIR.walk(op -> string(IRON.RegionIR.kind(ir, op)) == "scf.for" && append!(starts, IRON.RegionIR.operands(ir, op, :init)), ir)
+        @test !isempty(starts) && !any(o -> o isa IRON.RegionIR.Absent, starts)
+    end
+
+    @testset "rows of a tile that are inserted" begin
+        # Rows that are whole vectors of both tiles are copied as vectors, others an element at a time.
+        part(T, rows, offset) = IRON.part_of_vectors(nt.Tile{T, Tuple{2rows, 16}}, nt.Tile{T, Tuple{rows, 16}}, offset)
+        @test part(Float32, 32, 0) && part(Float32, 32, 32) && part(Int8, 64, 64)
+        @test !part(Float32, 24, 24) && !part(Int8, 32, 32) && !part(Float32, 32, nothing)
+        @test IRON.tile_kernel(TileKernels.inserted_rows!, Tuple{nt.TileArray{Float32, 2}, nt.TileArray{Float32, 2}, typeof(nt.Constant((24, 16)))}) isa IRON.TileKernel
+    end
+
+    @testset "parts of a tile at a step" begin
+        calls(kernel, f) = (n = Ref(0); IRON.RegionIR.walk(op -> n[] += IRON.called(kernel.ir, op) === f, kernel.ir); n[])
+        count_of(kernel, kind) = (n = Ref(0); IRON.RegionIR.walk(op -> n[] += string(IRON.RegionIR.kind(kernel.ir, op)) == kind, kernel.ir); n[])
+        compiled(f, T, tiles; O = T) = IRON.tile_kernel(f, Tuple{nt.TileArray{O, 2}, nt.TileArray{T, 2}, typeof(nt.Constant(tiles))})
+        # Rows a row apart start between the vectors of the tile: two of its
+        # vectors are loaded for each use, and their lanes shifted. The first
+        # part starts with a vector.
+        stencil = compiled(TileKernels.stencil!, Float32, (64, 16, 16))
+        @test calls(stencil, IRON.vwindow) == 3 && count_of(stencil, "nputile.extract") == 0
+        @test count_of(stencil, "scf.for") == 2
+        # As many rows at a time as fill a register, of the tile and of the result.
+        function lanes_of(kernel)
+            found = Int[]
+            IRON.RegionIR.walk(kernel.ir) do op
+                for result in IRON.RegionIR.results(kernel.ir, op)
+                    V = IRON.RegionIR.type(kernel.ir, result)
+                    V isa DataType && V <: IRON.Vec && push!(found, IRON.lanes(V))
+                end
+            end
+            return only(unique(found))
+        end
+        @test lanes_of(compiled(TileKernels.larger_below!, Int8, (64, 16, 64))) == 64
+        @test lanes_of(compiled(TileKernels.larger_below!, BFloat16, (64, 16, 32))) == 32
+        @test lanes_of(compiled(TileKernels.larger_below!, Float32, (64, 16, 16))) == 16
+        # Parts a column apart start with a vector: nothing is shifted.
+        columns = compiled(TileKernels.three_columns!, Float32, (32, 16))
+        @test calls(columns, IRON.vwindow) == 0 && count_of(columns, "scf.for") == 2
+        @test IRON.tile_kernel(TileKernels.moving_columns!, Tuple{nt.TileArray{Float32, 2}, nt.TileArray{Float32, 2}, typeof(nt.Constant((32, 16)))}) isa IRON.TileKernel
+        # The rows of the tile are a multiple of what is read at a time.
+        @test occursin("the rows of the tile are a multiple of that", kernel_error(() -> compiled(TileKernels.larger_below!, Float32, (64, 16, 8))))
+        # A part of narrow elements between vectors, read half a register at a time, and a quarter.
+        half = compiled(TileKernels.larger_below!, Int8, (32, 16, 32))
+        @test calls(half, IRON.vjoined) == 1 && calls(half, IRON.vwindow) == 1 && calls(half, IRON.vhalf) == 1
+        @test occursin("fill a vector register", kernel_error(() -> compiled(TileKernels.larger_below!, Int8, (16, 16, 32))))
+        @test occursin("is not within a tile of 80 rows", kernel_error(() -> compiled(TileKernels.rows_past_the_end!, Float32, (64, 16, 16))))
+        # Broadcasts of parts that are inserted into a tile are computed there: the core keeps
+        # no tile for a part, and here none at all, as the new tile is what is stored.
+        kept() = (
+            beside = IRON.tile_kernel(TileKernels.rows_beside!, Tuple{nt.TileArray{BFloat16, 2}, nt.TileArray{BFloat16, 2}, typeof(nt.Constant((64, 32)))});
+            length(IRON.core_pool([IRON.core_plan(beside, IRON.design_streams([beside]))]))
+        )
+        @test kept() == 0
+        # It is an operand of a broadcast, not a tile.
+        @test occursin("is an operand of broadcasts only", kernel_error(() -> compiled(TileKernels.stored_part!, Float32, (64, 16, 16))))
     end
 
     @testset "products of parts of tiles" begin
@@ -1714,7 +2420,8 @@ if npu_present()
         x = NPUArray{BFloat16}(undef, 64, 64)
         report = sprint(io -> nt.report(io, TileKernels.summed_with_column!, y, x, nt.Constant((32, 16)); grid = (4,)))
         @test occursin("is copied, 2048 bytes, to the tile that is kept of it", report)
-        y3 = NPUArray{BFloat16}(undef, 96, 64)
+        # A result of `Float32`: stored as `BFloat16` it is converted in the loop of the sum, and nothing is copied.
+        y3 = NPUArray{Float32}(undef, 96, 64)
         report = sprint(io -> nt.report(io, TileKernels.summed_and_used!, y3, NPUArray{BFloat16}(undef, 96, 64), nt.Constant((32, 16)); grid = (4,)))
         @test occursin("carries, at the end of every iteration: what it is computed from is used after it is made", report)
         # The report names the line of the broadcast and the line that reads its operand after it.
@@ -1884,6 +2591,197 @@ if npu_present()
             @test Array(y) == BFloat16.(a .+ b)
             quiet(() -> @npu grid = (4,) TileKernels.carried_and_kept!(y, w, x, nt.Constant((32, 16, 64))))
             @test Array(y) == BFloat16.(Float32.(W) * Float32.(X))
+        end
+
+        @testset "broadcasts one after the other" begin
+            A, B, R = Float32.(ints(32, 64)), Float32.(ints(32, 64)), Float32.(ints(1, 64))
+            y, a, b, r = NPUArray{Float32}(undef, 32, 64), NPUArray(A), NPUArray(B), NPUArray(R)
+            quiet(() -> @npu grid = (4,) TileKernels.chained!(y, a, b, r, 3.0f0, nt.Constant((32, 16))))
+            T = A .+ B
+            @test isapprox(Array(y), (max.(T, A) .- R .+ 3.0f0) .* T; rtol = 1.0f-6)
+            quiet(() -> @npu grid = (4,) TileKernels.chained_column!(y, a, nt.Constant((32, 16))))
+            @test isapprox(Array(y), (A .+ 1.0f0) .* repeat(A[:, 1:16:end]; inner = (1, 16)); rtol = 1.0f-6)
+            for apart in (true, false)
+                quiet(() -> @npu grid = (4,) TileKernels.chained_halves!(y, a, nt.Constant(apart), nt.Constant((32, 16))))
+                left, right = A[:, [c for c in 1:64 if (c - 1) % 16 < 8]], A[:, [c for c in 1:64 if (c - 1) % 16 >= 8]]
+                expected = similar(A)
+                expected[:, [c for c in 1:64 if (c - 1) % 16 < 8]] = apart ? left .+ right : left .+ 1.0f0
+                expected[:, [c for c in 1:64 if (c - 1) % 16 >= 8]] = left .- right
+                @test Array(y) == expected
+            end
+            quiet(() -> @npu grid = (4,) TileKernels.doubled_columns!(y, a, nt.Constant((32, 16))))
+            @test isapprox(Array(y), 2 .* A; rtol = 1.0f-6)
+            both = NPUArray{Float32}(undef, 64, 64)
+            quiet(() -> @npu grid = (4,) TileKernels.inserted_between!(both, a, b, nt.Constant((32, 16))))
+            @test Array(both) == vcat(A .+ B, A .- B)
+        end
+
+        @testset "parts of narrow tiles at any row" begin
+            X = rand(rng, -9:9, 64, 16)
+            y, x = NPUArray{Float32}(undef, 32, 16), NPUArray(BFloat16.(X))
+            quiet(() -> @npu grid = (4,) TileKernels.rows_apart!(y, x, nt.Constant(TileKernels.wide_sum), nt.Constant((32, 4, 64))))
+            @test Array(y) == X[2:33, :] .+ X[10:41, :] .+ X[20:51, :]
+            X = rand(rng, -9:9, 128, 16)
+            y, x = NPUArray{Int16}(undef, 64, 16), NPUArray(Int16.(X))
+            quiet(() -> @npu grid = (4,) TileKernels.rows_apart!(y, x, nt.Constant(TileKernels.tripled_sum), nt.Constant((64, 4, 128))))
+            @test Array(y) == 3 .* X[2:65, :] .+ X[41:104, :]
+        end
+
+        @testset "code that does not fit a core is built again without unrolled loops" begin
+            X, W = rand(rng, -4:4, 736, 32), rand(rng, -4:4, 64, 1)
+            y, x, w = NPUArray{Float32}(undef, 672, 32), NPUArray(BFloat16.(X)), NPUArray(BFloat16.(W))
+            quiet(() -> @npu grid = (32,) TileKernels.long_loops!(y, x, w))
+            @test Array(y) == sum(X[k:(k + 671), :] .* W[k] for k in 1:25)
+            # The design as it is does not fit, which is kept, and it is not built again to find that.
+            kernel = IRON.analyzed(only(IRON.launched_calls(TileKernels.long_loops!, (y, x, w); grid = (32,))))
+            @test_throws IRON.ProgramOverflow IRON.compiled_design(IRON.TileDesign(IRON.core_plans([kernel]); rows = false, held = 1, kept = false))
+        end
+
+        @testset "the transfers of a few iterations of a loop are waited for together" begin
+            # Every number of iterations around the batches of three, and many, with a last batch
+            # of one, of two and of three; on two streams and on three, on one core of a column and on four.
+            for cores in (8, 32), trips in (1:10..., 95, 96, 97)
+                X, S = rand(rng, Int16, cores * 64, 16trips), rand(rng, Int16, 64, 16trips)
+                y, x, s = NPUArray{Int16}(undef, size(X)), NPUArray(X), NPUArray(S)
+                quiet(() -> @npu grid = (cores,) TileKernels.rows_moved!(y, x, nt.Constant((64, 16))))
+                @test Array(y) == X
+                quiet(() -> @npu grid = (cores,) TileKernels.rows_added!(y, x, s, nt.Constant((64, 16))))
+                @test Array(y) == X .+ repeat(S, cores)
+            end
+        end
+
+        @testset "a power with a literal exponent in a broadcast" begin
+            A, B = Float32.(rand(rng, -9:9, 16, 64)), Float32.(rand(rng, -9:9, 16, 64))
+            y, a, b = NPUArray{Float32}(undef, 16, 64), NPUArray(A), NPUArray(B)
+            quiet(() -> @npu grid = (4,) TileKernels.broadcast_of!(y, a, b, nt.Constant(TileKernels.squared_sum), nt.Constant((16, 16))))
+            @test Array(y) == A .^ 2 .+ B
+        end
+
+        @testset "several vectors in an iteration of a broadcast" begin
+            # The same bits as the loop of one vector an iteration, for every way the vectors divide.
+            for (T, shape) in ((Float32, (16, 32)), (Float32, (64, 8)), (Float32, (64, 1)), (Float32, (16, 9)), (Float32, (16, 6)), (Float32, (16, 7)), (Int8, (64, 16)))
+                A, B = T.(rand(rng, -9:9, shape[1], 4 * shape[2])), T.(rand(rng, -9:9, shape[1], 4 * shape[2]))
+                y, a, b = NPUArray{T}(undef, size(A)...), NPUArray(A), NPUArray(B)
+                run() = (quiet(() -> @npu grid = (4,) TileKernels.broadcast_of!(y, a, b, nt.Constant(TileKernels.relu_sum), nt.Constant(shape))); Array(y))
+                several = run()
+                IRON.UNROLL_BROADCASTS[] = false
+                plain = try
+                    run()
+                finally
+                    IRON.UNROLL_BROADCASTS[] = true
+                end
+                @test several == max.(A .+ B, zero(T)) && reinterpret(UInt8, several) == reinterpret(UInt8, plain)
+            end
+        end
+
+        @testset "lanes of a broadcast" begin
+            # 64 lanes of `Int8`, 32 of `Int16` and of `BFloat16`.
+            for (T, f) in ((Int8, TileKernels.relu_sum), (Int16, TileKernels.difference), (BFloat16, TileKernels.relu_sum), (BFloat16, TileKernels.scaled_sum))
+                A, B = T.(rand(rng, -9:9, 64, 64)), T.(rand(rng, -9:9, 64, 64))
+                y, a, b = NPUArray{T}(undef, 64, 64), NPUArray(A), NPUArray(B)
+                quiet(() -> @npu grid = (4,) TileKernels.broadcast_of!(y, a, b, nt.Constant(f), nt.Constant((64, 16))))
+                @test Array(y) == (f === TileKernels.scaled_sum ? BFloat16.(Float32.(A) .* 0.5f0 .+ Float32.(B)) : f(A, B))
+            end
+        end
+
+        @testset "reductions over any dimensions" begin
+            # Every way a dimension is reduced (see the test of `reduction_steps`), for every element type: whole
+            # vectors apart, neighbors by shuffles, an element at a time, and a pooling, which is two of them.
+            for (T, shape, dims) in (
+                    (Float32, (2, 16, 2, 4, 3), (1, 3)), (Float32, (6, 16), 1), (Float32, (32, 16), (1, 2)), (Float32, (24, 4), 2),
+                    (BFloat16, (2, 16, 2, 4, 3), (1, 3)), (BFloat16, (16, 6), 2), (BFloat16, (64, 4), 1), (Int32, (5, 4), 1),
+                    (Int16, (4, 8, 2), 2), (UInt16, (32, 3), 2), (UInt16, (6, 6), 1), (Int8, (128, 4), 1), (Int8, (8, 8, 4), (1, 3)),
+                    (UInt8, (64, 3), 2), (UInt8, (128, 4), 1), (UInt8, (12, 4), 2),
+                )
+                n, m = prod(shape), prod(nt.reduction_steps(T, shape, dims)[2])
+                # Small whole numbers: sums are exact in every type, and many values are equal. The results of a
+                # core are whole words of 32 bits.
+                X = T.(rand(rng, (T <: Unsigned ? (0:5) : (-3:3)), n, 4))
+                x, s, hi, lo = NPUArray(X), (NPUArray{T}(undef, m, 4) for _ in 1:3)...
+                quiet(() -> @npu grid = (4,) TileKernels.reductions!(s, hi, lo, x, nt.Constant(shape), nt.Constant(dims), nt.Constant(n), nt.Constant(m)))
+                # The sum of integers wraps, as the type of the tile does.
+                typed(v) = T <: Integer ? v .% T : T.(v)
+                expected(op) = reduce(hcat, [vec(typed(op(reshape(Int.(X[:, g]), shape); dims))) for g in 1:4])
+                @test Array(s) == expected(sum) && Array(hi) == expected(maximum) && Array(lo) == expected(minimum)
+            end
+        end
+
+        @testset "reductions, searches and transposes" begin
+            for T in (Float32, Int32)
+                # Few values, so that many are equal: the first is found.
+                X = T.(rand(rng, -3:3, 32, 64))
+                x = NPUArray(X)
+                index, value = NPUArray{Int32}(undef, 1, 64), NPUArray{T}(undef, 1, 64)
+                quiet(() -> @npu grid = (4,) TileKernels.largest_of_columns!(index, value, x, nt.Constant((32, 16))))
+                @test Array(value) == maximum(X; dims = 1) && Array(index) == Int32.(first.(Tuple.(argmax(X; dims = 1))))
+                quiet(() -> @npu grid = (4,) TileKernels.classes!(index, x, nt.Constant((32, 16))))
+                @test Array(index) == Int32.(first.(Tuple.(argmax(X; dims = 1))))
+                index, value = NPUArray{Int32}(undef, 32, 4), NPUArray{T}(undef, 32, 4)
+                quiet(() -> @npu grid = (4,) TileKernels.smallest_of_rows!(index, value, x, nt.Constant((32, 16))))
+                parts = [X[:, (16j - 15):(16j)] for j in 1:4]
+                @test Array(value) == hcat((minimum(p; dims = 2) for p in parts)...)
+                @test Array(index) == hcat((Int32.(last.(Tuple.(argmin(p; dims = 2)))) for p in parts)...)
+                y = NPUArray{T}(undef, 32, 64)
+                quiet(() -> @npu grid = (4,) TileKernels.reduced!(y, x, nt.Constant((32, 16))))
+                @test Array(y) == hcat(((p .- minimum(p)) .+ sum(p; dims = 1) for p in parts)...)
+                y = NPUArray{T}(undef, 64, 32)
+                quiet(() -> @npu grid = (4,) TileKernels.transposed!(y, x, nt.Constant((32, 16))))
+                @test Array(y) == permutedims(X)
+            end
+        end
+
+        @testset "transposes by shuffles" begin
+            # Every bit pattern, those of a NaN too: the lanes are moved and not computed with.
+            for (T, tiles) in ((Int8, (64, 64)), (Int8, (64, 8)), (BFloat16, (32, 32)), (BFloat16, (2, 96)), (BFloat16, (96, 2)), (Int16, (16, 16)), (Float32, (64, 4)), (Int32, (48, 16)))
+                (M, N), bits = tiles, T === BFloat16 ? UInt16 : T === Float32 ? UInt32 : T
+                X = rand(Xoshiro(5), bits, M, 4N)
+                x, y = NPUArray(collect(reinterpret(T, X))), NPUArray{T}(undef, 4N, M)
+                quiet(() -> @npu grid = (4,) TileKernels.transposed!(y, x, nt.Constant(tiles)))
+                @test reinterpret(bits, Array(y)) == reduce(vcat, [permutedims(X[:, ((g - 1) * N + 1):(g * N)]) for g in 1:4])
+            end
+        end
+
+        @testset "a tile that a loop makes anew" begin
+            X, W = ints(32, 64), ints(32, 32)
+            y, x, w = NPUArray{Float32}(undef, 32, 64), NPUArray(X), NPUArray(W)
+            for repeats in (0, 1, 3)
+                quiet(() -> @npu grid = (4,) TileKernels.made_anew!(y, x, w, repeats, nt.Constant((32, 16))))
+                @test Array(y) == (repeats == 0 ? zeros(Float32, 32, 64) : 2 .* (Float32.(W) * Float32.(X)))
+            end
+        end
+
+        @testset "rows of a tile that are inserted" begin
+            for (T, rows) in ((Float32, 32), (Float32, 24), (Int8, 64), (BFloat16, 8))
+                X = T.(rand(rng, -9:9, rows, 64))
+                y, x = NPUArray{T}(undef, 2rows, 64), NPUArray(X)
+                quiet(() -> @npu grid = (4,) TileKernels.inserted_rows!(y, x, nt.Constant((rows, 16))))
+                @test Array(y) == vcat(X, X)
+            end
+        end
+
+        @testset "parts of a tile at a step" begin
+            for (T, border) in ((Float32, 16), (BFloat16, 32), (Int16, 32), (Int8, 64))
+                X = T.(rand(rng, -9:9, 64 + border, 64))
+                y, x = NPUArray{T}(undef, 64, 64), NPUArray(X)
+                quiet(() -> @npu grid = (4,) TileKernels.larger_below!(y, x, nt.Constant((64, 16, border))))
+                @test Array(y) == max.(X[1:64, :], X[2:65, :])
+                quiet(() -> @npu grid = (4,) TileKernels.stencil!(y, x, nt.Constant((64, 16, border))))
+                @test Array(y) == X[1:64, :] .+ X[3:66, :] .- X[2:65, :] .- X[2:65, :]
+            end
+            for (T, border) in ((BFloat16, 32), (Float32, 16), (Int8, 64))
+                X = T.(rand(rng, -9:9, 64 + border, 8))
+                y, x = NPUArray{T}(undef, 64, 24), NPUArray(X)
+                quiet(() -> @npu grid = (8,) TileKernels.rows_beside!(y, x, nt.Constant((64, border))))
+                @test Array(y) == reduce(hcat, [X[k:(k + 63), j] for j in 1:8 for k in (1, 2, 4)])
+            end
+            X = Float32.(rand(rng, -9:9, 32, 66))
+            y, x = NPUArray{Float32}(undef, 32, 64), NPUArray(X)
+            quiet(() -> @npu grid = (4,) TileKernels.three_columns!(y, x, nt.Constant((32, 16))))
+            @test Array(y) == X[:, 1:64] .+ X[:, 2:65] .+ X[:, 3:66]
+            X = Float32.(rand(rng, -4:4, 32, 64))
+            y, x = NPUArray{Float32}(undef, 32, 4), NPUArray(X)
+            quiet(() -> @npu grid = (4,) TileKernels.moving_columns!(y, x, nt.Constant((32, 16))))
+            @test Array(y) == hcat((sum(4 .* X[:, c] .* X[:, c + 1] for c in (16j - 15):(16j - 1)) for j in 1:4)...)
         end
 
         @testset "tiles of two element types, and numbers" begin

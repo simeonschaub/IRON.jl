@@ -44,6 +44,7 @@ NPUTile.extract
 NPUTile.insert
 NPUTile.muladd_rounded
 NPUTile.rsqrt
+Base.argmin(::Tile)
 ```
 
 `nt.Tile` is IRON's [`Tile`](@ref).

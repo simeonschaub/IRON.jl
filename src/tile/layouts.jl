@@ -396,16 +396,20 @@ function strip_residue(ir::RegionIR.IR, v)
     return mod(f === Core.Intrinsics.add_int ? a + b : f === Core.Intrinsics.sub_int ? a - b : a * b, 8)
 end
 
-# Whether the call `op` loads or stores 16 rows of a column of the matrix `T`
-# as a vector, of which a tile in strips has 8 in each of two strips: of
-# elements of 32 bits, so that each half is a vector of its own, or with `narrow`
-# of fewer, whose halves take a shuffle.
+# Whether the call `op` loads or stores rows of a column of the matrix `T` as
+# a vector, of which a tile in strips has 8 in each strip: 16 of elements of
+# 32 bits, so that each half is a vector of its own, or with `narrow` 16, 32
+# or 64 of fewer bits that fill no more than a register, whose pieces take
+# shuffles.
 function strip_access(ir::RegionIR.IR, op::RegionIR.Op, @nospecialize(T); narrow::Bool = false)
     f = called(ir, op)
     args = collect(Any, RegionIR.operands(ir, op, :args))
     f === vload || f === vstore! || return false
     V = f === vload ? RegionIR.type(ir, RegionIR.result(ir, op)) : RegionIR.type(ir, args[1])
-    return V === Vec{16, eltype(T)} && (narrow || sizeof(eltype(T)) == 4) && length(args) == 4 && starts_strip(ir, args[3])
+    (V isa Type && V <: Vec && isconcretetype(V) && eltype(V) === eltype(T)) || return false
+    L, bytes = lanes(V), sizeof(eltype(T))
+    fits = bytes == 4 ? L == 16 : narrow && L in (16, 32, 64) && L * bytes <= 64
+    return fits && length(args) == 4 && starts_strip(ir, args[3])
 end
 
 # Whether a core can round (`round_elements!`) with the operands `strips` in strips: both, or

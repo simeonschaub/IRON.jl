@@ -3,6 +3,7 @@
 # design with the tools; none needs an NPU.
 
 @isdefined(IRON_TEST_SETUP) || include("setup.jl")
+@isdefined(OnElements) || include("core_functions.jl")
 
 function max_window!(a::Tile{Int32, Tuple{64}}, o::Tile{Int32, Tuple{64}})
     V = Vec{16, Int32}
@@ -10,6 +11,9 @@ function max_window!(a::Tile{Int32, Tuple{64}}, o::Tile{Int32, Tuple{64}})
     vstore!(max(vload(V, a, 33), w), o, 1)
     return nothing
 end
+
+struct OneShuffle{Mode} end
+(::OneShuffle{Mode})(a::Tile{T, Tuple{L}}, o::Tile{T, Tuple{L}}) where {Mode, T, L} = (vstore!(IRON.vshuffled(vload(Vec{L, T}, a, 1), Val(Mode)), o, 1); nothing)
 
 product_of_strips!(a, b, c) = (IRON.NPUTile.mac_strips!(c, a, b); nothing)
 
@@ -285,6 +289,34 @@ end
     )
 end
 
+@testset "shuffle modes" begin
+    bytes = IRON.shuffled_bytes
+    @test length(IRON.SHUFFLE_MODES) == 56 && allunique(IRON.SHUFFLE_MODES)
+    # The transpose of 8 x 8 bytes, and the lanes of two vectors in turn and every other one of them.
+    @test reshape(bytes(:t8_8x8), 8, 8) == permutedims(reshape(1:64, 8, 8))
+    @test bytes(:t32_2x16_lo)[1:4:end] == vec([1:4:29 65:4:93]') && bytes(:t32_2x16_hi)[1:4:end] == vec([33:4:61 97:4:125]')
+    @test bytes(:t32_16x2_lo)[1:4:end] == 1:8:121 && bytes(:t32_16x2_hi)[1:4:end] == 5:8:125
+    @test bytes(:t16_1x2_flip)[1:8] == [3, 4, 1, 2, 7, 8, 5, 6] && bytes(:t512_1x2_hi) == 65:128
+    # A mode of one vector moves its bytes, and the two halves of one of two vectors are all their bytes.
+    for mode in IRON.SHUFFLE_MODES
+        shape = IRON.shuffle_shape(mode)
+        shape.two || @test sort(bytes(mode)) == 1:64
+        shape.hi && @test sort([bytes(Symbol(chopsuffix(String(mode), "_hi"), "_lo")); bytes(mode)]) == 1:128
+    end
+    @test_throws "no shuffle mode :t8_3x3" bytes(:t8_3x3)
+    for (T, L, modes) in ((Int8, 128, 56), (Int16, 64, 46), (Float32, 32, 26))
+        ir = lower(shuffles!, Tuple{Tile{T, Tuple{L}}, Tile{T, Tuple{L}}, Tile{T, Tuple{56 * L ÷ 2}}})
+        @test count("aievec.shuffle", ir) == modes
+    end
+    @test occursin("#aievec<mode[t16_8x8_hi]>", lower(shuffles!, Tuple{Tile{Int8, Tuple{128}}, Tile{Int8, Tuple{128}}, Tile{Int8, Tuple{3584}}}))
+    one(T, L, mode) = lower(OneShuffle{mode}(), Tuple{Tile{T, Tuple{L}}, Tile{T, Tuple{L}}})
+    @test occursin("aievec.shuffle", one(Int16, 32, :t16_4x8))
+    @test_throws "no whole lanes of" one(Int32, 16, :t16_4x8)
+    @test_throws "vectors of 64 bytes" one(Int16, 16, :t16_4x8)
+    @test_throws "takes two vectors, not 1" one(Int16, 32, :t16_32x2_lo)
+    @test_throws "no shuffle mode :t16_5x5" one(Int16, 32, :t16_5x5)
+end
+
 @testset "vector accesses stay in the tile" begin
     T16 = Tile{Int32, Tuple{16}}
     T48 = Tile{Int32, Tuple{4, 8}}
@@ -357,20 +389,8 @@ end
         cores = filter(f -> startswith(f, "peano-opted_") && endswith(f, ".ll"), readdir(dir))
         @test !isempty(cores)
         @test !any(f -> occursin(r"call .*@(llvm\.)?mem(cpy|set|move)", read(joinpath(dir, f), String)), cores)
-        # The check of the lock instructions reads the code that is in the
-        # design: `llc` as it runs it makes the object file of `aiecc`.
-        peano = IRON.AIE_LLVM_Toolchain_jll.artifact_dir
-        for core in cores
-            name = first(splitext(chopprefix(core, "peano-opted_")))
-            object = joinpath(dir, "again.o")
-            run(IRON.llc_command(peano, joinpath(dir, core), object; kind = "obj"))
-            @test read(object) == read(joinpath(dir, name, "$name.o"))
-            @test occursin(r"\bacq\b", read(joinpath(dir, "peano-opted_$name.s"), String))
-        end
-        @test IRON.close_locks_message(dir) === nothing
     end
-    # A design for an NPU1 builds: its cores are AIE2, whose code the
-    # check of the lock instructions does not read.
+    # A design for an NPU1 builds: its cores are AIE2.
     mktempdir() do dir
         T = Tile{Int32, Tuple{1024}}
         fa, fo = ObjectFifo{T}("a"), ObjectFifo{T}("o")
@@ -384,58 +404,8 @@ end
             IRON.compile(program; workdir = dir, cache = false)
         end
         cores = filter(f -> startswith(f, "peano-opted_") && endswith(f, ".ll"), readdir(dir))
-        @test !isempty(cores) && all(f -> IRON.code_architecture(joinpath(dir, f)) == "aie2", cores)
-        @test !any(endswith(".s"), readdir(dir))
+        @test !isempty(cores) && all(f -> occursin("target triple = \"aie2\"", read(joinpath(dir, f), String)), cores)
         @test filesize(joinpath(dir, "design.xclbin")) > 0
-        @test IRON.close_locks_message(dir) === nothing
-    end
-    # That a design has lock instructions that are too close in all of its builds is
-    # kept, and it is not built again. `aiecc` would fail with this flag.
-    mktempdir() do dir
-        T = Tile{Int32, Tuple{1024}}
-        fa, fo = ObjectFifo{T}("a"), ObjectFifo{T}("o")
-        rt = Runtime()
-        start!(rt, Worker(copies_and_fills!, [consumer(fa), producer(fo)]))
-        fill!(rt, producer(fa), 1)
-        drain!(rt, consumer(fo), 2)
-        program, peano, flags = Program(npu2, rt, [T, T]), IRON.AIE_LLVM_Toolchain_jll.artifact_dir, ["--no-such-flag"]
-        key = IRON.design_key(IRON.generate_mlir(program), peano, flags)
-        IRON.ObjCache.put!(IRON.LOCKS_NAMESPACE, IRON.locks_key(key), Vector{UInt8}("`acq` after `rel`"))
-        @test_throws "cycles apart, with which the core can compute wrong values or hang: `acq` after `rel`" IRON.compile(program; workdir = dir, flags)
-        @test !isfile(joinpath(dir, "aiecc.log"))
-        # The same for an instruction under a wrong mode in all builds.
-        other = ["--no-flag-either"]
-        key = IRON.design_key(IRON.generate_mlir(program), peano, other)
-        IRON.ObjCache.put!(IRON.MODES_NAMESPACE, IRON.modes_key(key), Vector{UInt8}("`vsrs.4x` finds 1"))
-        @test_throws "with which the core computes wrong values: `vsrs.4x` finds 1" IRON.compile(program; workdir = dir, flags = other)
-        @test !isfile(joinpath(dir, "aiecc.log"))
-    end
-    # Each of several cores is checked by its own code, though `llc` runs for
-    # some of them at the same time.
-    mktempdir() do dir
-        peano = IRON.AIE_LLVM_Toolchain_jll.artifact_dir
-        code(lock, gap) = "target triple = \"aie2p\"\nmodule asm \"rel #$lock, r1\"\n" * "module asm \"nop\"\n"^gap * "module asm \"acq #$lock, r1\"\n"
-        message_of() = (IRON.write_assembly(dir, peano); IRON.close_locks_message(dir))
-        foreach(i -> write(joinpath(dir, "peano-opted_core$i.ll"), code(40 + i, 5)), 1:9)
-        @test message_of() === nothing
-        for i in (1, 5, 9)
-            write(joinpath(dir, "peano-opted_core$i.ll"), code(40 + i, 1))
-            message = message_of()
-            @test occursin("`acq #$(40 + i)` can start 2 cycles after `rel #$(40 + i)`", message)
-            @test occursin("peano-opted_core$i.s", message)
-            write(joinpath(dir, "peano-opted_core$i.ll"), code(40 + i, 5))
-        end
-        # The cores that the code is for are named, by their own files.
-        write(joinpath(dir, "peano-opted_core1.ll"), code(41, 1))
-        write(joinpath(dir, "core1.ll"), "; ModuleID = 'shared'\ndefine void @kernel()\n")
-        for core in ("main_core_0_2", "main_core_1_2")
-            write(joinpath(dir, "$(IRON.CORE_CODE)$core.ll"), "; ModuleID = '$core'\ndefine void @$core()\n")
-        end
-        write(joinpath(dir, "$(IRON.CORE_CODE)main_core_2_2.ll"), "define i32 @other()\n")
-        @test occursin("in core main_core_0_2, main_core_1_2, line", message_of())
-        # Code for another architecture is left alone.
-        write(joinpath(dir, "peano-opted_core1.ll"), replace(code(41, 1), "\"aie2p\"" => "\"aie2\""))
-        @test message_of() === nothing
     end
     scalar = lower(unsigned_scalars!, Tuple{Tile{UInt32, Tuple{4}}, Tile{Float32, Tuple{4}}})
     @test occursin("arith.cmpi ult", scalar)

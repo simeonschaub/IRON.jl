@@ -332,8 +332,7 @@ end
 # Where the root of a lane of `x` is the lane, as two masks: where its exponent is
 # the lowest, which a zero of either sign has and the numbers below `floatmin`,
 # whose reciprocal root is infinite, and at infinity, where that is zero. The
-# product of the two is a NaN there. Both masks are of `x`: the core compiler
-# fails on a `veq` of the reciprocal root.
+# product of the two is a NaN there.
 function root_is_operand(x::Vec{N, Float32}) where {N}
     I = Vec{N, Int32}
     bits = vreinterpret(I, x)

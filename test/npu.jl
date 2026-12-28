@@ -247,6 +247,19 @@ function product_of_parts!(y, W, x, turned)
     return nothing
 end
 
+# `a >> 3` in a core that also narrows `b` with `vsrs`, which rounds halves
+# upwards: the shifted lanes first, then the narrowed ones.
+function shifted_and_narrowed!(a::Tile{T, Tuple{N}}, b::Tile{Int32, Tuple{N}}, o::Tile{T, Tuple{M}}) where {T, N, M}
+    vstore!(vload(Vec{N, T}, a, 1) >> 3, o, 1)
+    vstore!(vsrs(Vec{N, T}, vload(Vec{N, Int32}, b, 1), Int32(2)), o, N + 1)
+    return nothing
+end
+function shifted_and_narrowed!(a::Tile{Int32, Tuple{16}}, b::Tile{Int32, Tuple{16}}, o::Tile{Int16, Tuple{32}})
+    vstore!(clamp(vload(Vec{16, Int32}, a, 1) >> 3, Int16), o, 1)
+    vstore!(vsrs(Vec{16, Int16}, vload(Vec{16, Int32}, b, 1), Int32(2)), o, 17)
+    return nothing
+end
+
 # 2 where `a < b`, 1 where `a == b` and 0 elsewhere.
 function orders!(a::Tile{BFloat16, Tuple{N}}, b::Tile{BFloat16, Tuple{N}}, o::Tile{BFloat16, Tuple{N}}) where {N}
     V = Vec{N, BFloat16}
@@ -627,6 +640,36 @@ if npu_present()
             @test all(iszero, got[2][1:2])
         end
 
+        # What the core compiler got wrong once: lock instructions too close to each other,
+        # an instruction of the vector unit under the mode of the next one, and what
+        # follows a jump through a table.
+        @testset "locks, modes and jumps of a core" begin
+            orders = Int32[1, 3, 2, 1, 3, 1, 1, 5]
+            fa, fb, fo = ObjectFifo{OrderBuf}("orders"), ObjectFifo{OrderBuf}("b"), ObjectFifo{OrderBuf}("o")
+            rt = Runtime()
+            start!(rt, Worker(follows_orders!, [consumer(fa), consumer(fb), producer(fo)]; manual = true))
+            fill!(rt, producer(fa), 1)
+            fill!(rt, producer(fb), 2)
+            drain!(rt, consumer(fo), 3)
+            program = Program(npu2, rt, [Tile{Int32, Tuple{16, n}} for n in (8, 9, 12)])
+            compiled = redirect_stdio(() -> IRON.compile(program); stdout = devnull, stderr = devnull)
+            given, b = NPUArray(repeat(orders', 16)), NPUArray(repeat(Int32.(101:109)', 16))
+            for _ in 1:20
+                o = NPUArray{Int32}(undef, 16, 12)
+                IRON.run!(compiled, given, b, o)
+                @test Array(o)[1, :] == [1; 101:104; 1; 106:109; 1; 1]
+            end
+            IRON.close_design!(compiled)
+
+            rng = Xoshiro(1)
+            a, b = rand(rng, Int32(-300):Int32(300), 256), rand(rng, Int32(-90):Int32(90), 256)
+            @test run_on_npu(shifts_and_limits!, a, b, Tile{Int8, Tuple{256}}; stack_size = 4096) == clamp.((a .+ b) .>> 1, Int8)
+            a, b = rand(rng, Int32(0):Int32(9), 64), rand(rng, Int32(-90):Int32(90), 64)
+            o = zeros(Int32, 64)
+            eight_cases!(a, b, o)
+            @test run_on_npu(eight_cases!, a, b, Tile{Int32, Tuple{64}}) == o
+        end
+
         # The core compiler has failed on a loop with nothing but one function in it,
         # which compiled in a larger one.
         @testset "functions of lanes alone in a loop" begin
@@ -791,6 +834,15 @@ if npu_present()
             @test c == a .- Float32.(b)
         end
 
+        @testset "every shuffle mode moves the bytes it is said to" begin
+            # All bytes differ, and the lanes of 16 and 32 bits include those of a NaN.
+            for (T, L) in ((Int8, 128), (BFloat16, 64), (Int32, 32))
+                a = collect(reinterpret(T, UInt8.(L == 128 ? (0:127) : (128:255))))
+                c = run_on_npu(shuffles!, a, a, Tile{T, Tuple{56 * L ÷ 2}})
+                @test reinterpret(UInt8, c) == reinterpret(UInt8, shuffles(a))
+            end
+        end
+
         @testset "cursors of views" begin
             a = Int32.(1:64)
             c = run_on_npu(moves_parts!, a, fill(Int32(3), 16), Tile{Int32, Tuple{64}})
@@ -837,8 +889,7 @@ if npu_present()
         end
 
         @testset "narrowed lanes that are converted to floats" begin
-            # `aie-opt` of mlir-aie 1.5.0 converts the lanes from before the
-            # narrowing, unless IRON hides the narrowing from it.
+            # Not the lanes from before the narrowing, as `aie-opt` gave.
             a = Int32[-1000, -514, -512, -6, -2, -1, 0, 1, 2, 5, 6, 504, 70000, 508, 1000, -40000]
             for how in (0, 2, :wrap)
                 c = run_on_npu(NarrowedToFloat{how}(), a, a, Tile{BFloat16, Tuple{16}}; stack_size = 4096)
@@ -894,8 +945,7 @@ if npu_present()
         end
 
         @testset "narrowed lanes that are widened again" begin
-            # `aie-opt` of mlir-aie 1.5.0 gives the lanes from before the
-            # narrowing for these, unless IRON hides the narrowing from it.
+            # Not the lanes from before the narrowing, as `aie-opt` gave.
             values = Int32[2, -2, 6, -6, 200000, -200000, 131, -131, 510, -514, 32767, -32768, 32768, 127, -129, 0]
             narrow(x, T, how) = how === :clamp ? clamp(x, T) : how === :wrap ? x % T : IRON.shift_round_saturate(T, x, how)
             for (N, T, W) in ((16, Int16, Int32), (64, Int8, Int32), (32, Int8, Int16)), how in (2, :clamp, :wrap)
@@ -934,6 +984,16 @@ if npu_present()
                 a[1:4] .= (typemin(T), typemax(T), T(-1), T(7))
                 c = run_on_npu(shifts_right!, a, b, Tile{T, Tuple{N}})
                 @test c == @. xor(a >> 3, b >> 1)
+            end
+            # A shift rounds down next to a narrowing that rounds halves upwards.
+            for (T, N) in ((Int8, 64), (Int16, 32), (Int32, 16))
+                a, b = rand(rng, T(-100):T(100), N), rand(rng, Int32(-100):Int32(100), N)
+                a[1:4] .= (4, -4, 12, -12)
+                b[1:4] .= (2, -2, 6, -6)
+                O = T === Int32 ? Int16 : T
+                c = run_on_npu(shifted_and_narrowed!, a, b, Tile{O, Tuple{2N}})
+                @test c[1:N] == a .>> 3
+                @test c[(N + 1):end] == (b .+ 2) .>> 2
             end
         end
 
@@ -2166,10 +2226,9 @@ if npu_present()
                 scale = sqrt(sum(abs2, want) / length(want))
                 return all(abs.(got .- want) .<= 3.0f-2 .* (abs.(want) .+ scale))
             end
-            # A core for which Peano puts two lock instructions too close (see
-            # `close_locks`): the network's design is built with the flag that
-            # keeps them apart, or its results are wrong.
-            @testset "lock instructions that are too close" begin
+            # A core for which Peano once put two lock instructions too close to each
+            # other, which made its results wrong.
+            @testset "lock instructions that were too close" begin
                 @fuse function scaled(x, W1, b1, W2, b2, W3, b3, s1, s2, s3, s4)
                     h1 = BFloat16.(relu.(W1 * x .+ b1))
                     h2 = BFloat16.(relu.(W2 * h1 .+ b2))

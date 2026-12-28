@@ -124,9 +124,9 @@ An integer multiply-add needs no widening.
 
 A vector load or store must start on a multiple of the vector's size, because
 the hardware rounds the address down. IRON rejects a subscript that it can see
-is misaligned, and cannot see one that is computed at run time. From
-`mlir_aie_jll` 1.5.0+2 on, any subscript is right, but one that the core
-compiler cannot see to be such a multiple can be several times slower: write
+is misaligned, and cannot see one that is computed at run time. Any other
+subscript is right, but one that the core compiler cannot see to be such a
+multiple can be several times slower: write
 `16k - 15` in a loop `for k in 1:(n ÷ 16)`, which it sees.
 
 ## Small matrices and operations on lanes
@@ -165,6 +165,16 @@ name when the kernel is compiled.
 `>>` rounds down, as it does for a number, and there is no unsigned right
 shift. `<<` by `n` compiles to `n` additions, so keep left shifts short.
 There is no integer division.
+
+`*` of integer lanes compiles at the lane counts of the table, but it is not
+one instruction: the core's compiler of mlir-aie 1.5.0 multiplies lane after
+lane, which costs 3.3 to 4.3 cycles an element, where an addition of 16 lanes
+is one cycle. The multiplier of the vector unit is used by the integer matrix
+products only (`muladd` of `Int8` tiles and the kernels of `*`). Lane products that
+use it need the change to the core's compiler on the branch
+`sds/aie2p-int-mul` of mlir-aie; until that is in a release, keep integer
+products out of loops over lanes where a matrix product or a shift does the
+same.
 
 Signed lanes narrow with saturation: `clamp(v, Int8)` or `clamp(v, Int16)` of
 16, 32 or 64 lanes of `Int32`. `v % T` keeps the low bits instead, also in a

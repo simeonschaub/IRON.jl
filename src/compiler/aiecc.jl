@@ -18,6 +18,25 @@ const TOOL_OUTPUT_TAIL = 40
 # is told to keep the loop, as `aiecc` tells it for those that fill memory.
 const CORE_FLAGS = ["--Xopt=-disable-loop-idiom-memcpy"]
 
+# The packages of the toolchain and the first build of each whose cores compute what their
+# kernels say. The compat bounds of a package cannot name a build.
+const TOOLCHAIN_BUILDS = (mlir_aie_jll => v"1.5.0+3", AIE_LLVM_Toolchain_jll => v"22.0.0+3")
+
+# It is an error if a package of the toolchain that a design is compiled with is older than
+# `TOOLCHAIN_BUILDS` asks for. Peano's is not used with another Peano in `peano`.
+function check_toolchain(peano; builds = TOOLCHAIN_BUILDS)
+    for (package, first_build) in builds
+        package === AIE_LLVM_Toolchain_jll && peano != package.artifact_dir && continue
+        version = pkgversion(package)
+        (version === nothing || version >= first_build) || error(
+            "IRON: $(nameof(package)) $version is loaded and $first_build is needed: with older \
+            builds, cores can compute wrong values. Update both packages of the toolchain with \
+            `import Pkg; Pkg.update([\"mlir_aie_jll\", \"AIE_LLVM_Toolchain_jll\"])`, and start Julia again."
+        )
+    end
+    return nothing
+end
+
 """
     run_tool(cmd, log; show = false)
 

@@ -696,8 +696,7 @@ function emit_scalar!(kc::KernelContext, block::IR.Block, T, fn, ops)
         )
         return push_result!(block, arith.bitcast(signed; out = type(), location = loc(kc.ctx)))
     elseif fn === Base.neg_float || fn === Base.abs_float
-        # The sign of a float is its highest bit. The core compiler has no code for
-        # a negation as such.
+        # The sign of a float is its highest bit.
         I = signed_bits(T)
         bits = push_result!(block, arith.bitcast(lookup!(kc, block, ops[1]); out = mlir_type(kc.ctx, I), location = loc(kc.ctx)))
         changed = fn === Base.neg_float ? op(arith.xori, bits, lookup!(kc, block, typemin(I))) :
@@ -836,7 +835,8 @@ function emit_op!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
     tile_skipped(kc, op) && return nothing
     emit_tile_conversions!(kc, block, op)
     if k == k"scf.for"
-        emit_for!(kc, block, op)
+        # The loop of a broadcast of a tile kernel computes several vectors in an iteration.
+        emit_unrolled!(kc, block, op) || emit_for!(kc, block, op)
     elseif k == k"scf.while"
         emit_while!(kc, block, op)
     elseif k == k"core.if"
