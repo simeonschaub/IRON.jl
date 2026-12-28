@@ -236,6 +236,21 @@ if npu_present()
             @test relative(got[3], inv, p) < 3.0e-7 && relative(got[4], /, p, q) < 3.0e-7
         end
 
+        @testset "inverse roots of zeros and infinities" begin
+            x = Float32[Inf, -Inf, NaN, 0, -0.0, 1.0f-40, floatmin(Float32), floatmax(Float32), -1, 1, 4, 0.25, -1.0f-40, 2, 16, 100]
+            got = only(on_lanes(((x, y) -> IRON.inverse_sqrt(x),), 16, x, x))
+            # A zero for an infinity, and an infinity for a zero and for a number below
+            # `floatmin`, with the sign of either.
+            @test reinterpret(UInt32, got[1]) == 0 && all(isnan, got[[2, 3, 9]])
+            @test got[[4, 5, 6, 13]] == Float32[Inf, -Inf, Inf, -Inf]
+            normal = [7, 8, 10, 11, 12, 14, 15, 16]
+            @test isapprox(got[normal], Float32.(inv.(sqrt.(Float64.(x[normal])))); rtol = IRON.INVERSE_SQRT_ERROR)
+            h = BFloat16.(x)
+            got = only(on_lanes(((x, y) -> IRON.inverse_sqrt(x),), 16, h, h))
+            @test reinterpret(UInt16, got[1]) == 0 && all(isnan, got[[2, 3, 9]])
+            @test got[[4, 5, 6, 13]] == BFloat16[Inf, -Inf, Inf, -Inf]
+        end
+
         @testset "reciprocals of infinite Float32 lanes" begin
             x = Float32[Inf, -Inf, 1, -1, 0.5, 2, 4, 1.0f30, 3, 5, 7, 9, 11, 13, 15, 17]
             y = Float32[2, 2, 0, 3, Inf, 1, -4, 6, 1, 1, 1, 1, 1, 1, 1, 1]
