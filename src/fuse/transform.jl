@@ -260,7 +260,8 @@ end
 # The object of type `T` that `record_tree!` wrote the leaves of.
 rebuilt(::Type{A}, c::ListReader, compiled::Bool, @nospecialize(R)) where {A <: NPUArray} = next_array!(c, A)
 rebuilt(::Type{Vector{A}}, c::ListReader, compiled::Bool, @nospecialize(R)) where {A <: NPUArray} = A[next_array!(c, A) for _ in 1:next_int!(c)]
-rebuilt(::Type{Type{T}}, c::ListReader, compiled::Bool, @nospecialize(R)) where {T} = T
+# A type as a field: `Type{T}`, or `Core.TypeEgal{T}` as Julia 1.14 names the type of `T`.
+rebuilt(::Type{<:Type{T}}, c::ListReader, compiled::Bool, @nospecialize(R)) where {T} = T
 rebuilt(::Type{Base.RefValue{T}}, c::ListReader, compiled::Bool, @nospecialize(R)) where {T} = Ref{T}(rebuilt(T, c, compiled, R))
 rebuilt(::Type{T}, c::ListReader, compiled::Bool, @nospecialize(R)) where {T <: Tuple} =
     Tuple(Any[rebuilt(P, c, true, R) for P in T.parameters])::T
