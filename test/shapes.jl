@@ -262,4 +262,14 @@ end
             @test_throws "IRON: the launch needs $(err.needed) bytes and has 128" quiet(() -> IRON.compile_launch(said, program))
         end
     end
+
+    # Of a loop with nothing but a division in it, on which the core compiler has failed.
+    @testset "a division alone in a loop" begin
+        for T in (Float32, BFloat16)
+            A = Tile{T, Tuple{64}}
+            kernel = OnLanes{Tuple{typeof(/)}, 16}()
+            compiled = redirect_stdio(() -> IRON.compile(kernel_program(kernel, A, A, A); cache = false); stdout = devnull, stderr = devnull)
+            @test !isempty(compiled.xclbin)
+        end
+    end
 end

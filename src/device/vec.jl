@@ -504,9 +504,9 @@ for `Float32` lanes. The vector unit has neither a product nor a quotient of
 Newton's iteration on an estimate taken from the bits of `a`. A product is within
 a relative $(FLOAT_PRODUCT_ERROR) of the exact one, a reciprocal within $(FLOAT_INVERSE_ERROR) and a quotient,
 which is `a * inv(b)`, within their sum. This holds while operands and results
-are between 1e-30 and 1e30 in magnitude; the reciprocal of zero is not infinite.
-The reciprocal of an infinity is a zero of its sign, which three more cycles are
-for, so that `a / Inf` is a zero; the reciprocal of a NaN is not a NaN.
+are between 1e-30 and 1e30 in magnitude. The reciprocal of a zero is an infinity
+of its sign and that of an infinity a zero of its sign, so that `a / Inf` is a
+zero; the reciprocal of a NaN is not a NaN.
 """
 Base.:*(a::Vec{N, Float32}, b::Vec{N, Float32}) where {N} =
     limbs_muladd(bf16_limbs3(a), bf16_limbs3(b), zero(a))
@@ -535,10 +535,12 @@ function Base.inv(x::Vec{N, Float32}) where {N}
     ehigh = Vec{N, BFloat16}(e)
     thigh, tlow = bf16_limbs(bf16_muladd(ehigh, ehigh, e))
     y = bf16_muladd(ylimbs[1], tlow, bf16_muladd(ylimbs[2], thigh, bf16_muladd(ylimbs[1], thigh, y)))
-    # The iteration gives a NaN for an infinity, whose reciprocal is zero.
+    # The iteration gives a NaN for an infinity, whose reciprocal is zero: `finite`
+    # has all bits set for a finite lane and none for an infinity. A comparison and a
+    # select in its place make the core compiler fail in a loop of nothing but this.
     I = Vec{N, Int32}
-    finite = vselect(veq(magnitude, I(reinterpret(Int32, Inf32))), zero(I), vreinterpret(I, y))
-    return vreinterpret(Vec{N, Float32}, finite + sign)
+    finite = max(magnitude - I(reinterpret(Int32, Inf32)), I(-1))
+    return vreinterpret(Vec{N, Float32}, (vreinterpret(I, y) & finite) + sign)
 end
 
 # --- reductions over lanes -------------------------------------------------------------

@@ -68,13 +68,11 @@ end
 # What a core gives for each function of `fs`, which capture nothing, of the
 # elements of `a` and `b`, as elements of type `O`: one element at a time, or `N`
 # lanes.
-on_core(fs::Tuple, a, b, O::Type = eltype(a); kwargs...) =
-    split_results(OnElements{Tuple{map(typeof, fs)...}}(), fs, a, b, O; kwargs...)
-on_lanes(fs::Tuple, N::Int, a, b, O::Type = eltype(a); kwargs...) =
-    split_results(OnLanes{Tuple{map(typeof, fs)...}, N}(), fs, a, b, O; kwargs...)
-function split_results(kernel, fs::Tuple, a::Vector, b::Vector, ::Type{O}; stack_size::Int = 4096) where {O}
+on_core(fs::Tuple, a, b, O::Type = eltype(a)) = split_results(OnElements{Tuple{map(typeof, fs)...}}(), fs, a, b, O)
+on_lanes(fs::Tuple, N::Int, a, b, O::Type = eltype(a)) = split_results(OnLanes{Tuple{map(typeof, fs)...}, N}(), fs, a, b, O)
+function split_results(kernel, fs::Tuple, a::Vector, b::Vector, ::Type{O}) where {O}
     n = length(a)
-    out = run_on_npu(kernel, a, b, Tile{O, Tuple{length(fs) * n}}; stack_size)
+    out = run_on_npu(kernel, a, b, Tile{O, Tuple{length(fs) * n}}; stack_size = 4096)
     return [out[((j - 1) * n + 1):(j * n)] for j in eachindex(fs)]
 end
 
@@ -220,7 +218,7 @@ if npu_present()
             @test all(isnan, only(on_lanes(((x, y) -> sqrt(x),), 16, -small .- 9, small)))
             fs = ((x, y) -> exp2(x), (x, y) -> tanh(x), (x, y) -> IRON.logistic(x))
             x = [small; -60.0f0; 60.0f0; 4 .* small[1:14]]
-            got = on_lanes(fs, 16, x, x; stack_size = 8192)
+            got = on_lanes(fs, 16, x, x)
             wide = Float64.(x)
             @test isapprox(got[1], Float32.(exp2.(wide)); rtol = 1.2e-5)
             @test maximum(abs, got[2] .- tanh.(wide)) < IRON.TANH_ERROR
@@ -267,6 +265,50 @@ if npu_present()
             @test reinterpret.(UInt32, got[1][1:2]) == reinterpret.(UInt32, Float32[0, -0.0])
             @test all(isapprox.(got[1][3:end], inv.(x[3:end]); rtol = 3.0f-7))
             @test all(iszero, got[2][1:2])
+        end
+
+        # The core compiler has failed on a loop with nothing but one function in it,
+        # which compiled in a larger one.
+        @testset "functions of lanes alone in a loop" begin
+            alone(f, N, x, y, O::Type = eltype(x)) = only(on_lanes((f,), N, x, y, O))
+            tiny = 1.0f-40
+            x = [Float32[0, -0.0, Inf, -Inf, NaN, tiny, -tiny, floatmin(Float32), 2, -3, 5, -7, 1.0f20, -1.0f20, 0.5, -1]; spread(48)]
+            y = [Float32[2, -3, 5, -7, 1, 3, -3, 1.0f-20, Inf, Inf, -Inf, -Inf, 1.0f20, 3, -1, 1]; spread(48)]
+            # Where neither is a zero, an infinity, a NaN or below `floatmin`.
+            finite = 13:64
+            for (T, rtol) in ((Float32, 5.0e-7), (BFloat16, 2.0^-7))
+                u, v = T.(x), T.(y)
+                right(f, u, v) =
+                    all(isapprox.(alone(f, 16, u, v), T.(f.(Float64.(u), Float64.(v))); rtol)[finite])
+                @test right((x, y) -> x / y, u, v)
+                @test right((x, y) -> x / (1 + abs(y)), u, v)
+                @test right((x, y) -> x / y + x, u, abs.(v))
+                # A number over an infinity is a zero.
+                @test all(iszero, alone((x, y) -> x / y, 16, u, v)[9:12])
+                T === Float32 || continue
+                for f in ((x, y) -> inv(x), (x, y) -> 1 / x, (x, y) -> x^-1)
+                    @test right(f, u, v)
+                end
+                got = alone((x, y) -> inv(x), 16, u, v)
+                @test reinterpret.(UInt32, got[1:4]) == reinterpret.(UInt32, Float32[Inf, -Inf, 0, -0.0])
+                @test !isnan(got[5])
+            end
+            for (f, error) in (((x, y) -> tanh(x), IRON.TANH_ERROR), ((x, y) -> IRON.logistic(x), IRON.LOGISTIC_ERROR))
+                @test maximum(abs, alone(f, 16, small, small) .- f.(Float64.(small), 0)) < error
+            end
+            @test isapprox(alone((x, y) -> exp(x), 16, small, small), exp.(small); rtol = 1.2e-5)
+            for f in ((x, y) -> abs(x), (x, y) -> sign(x), (x, y) -> clamp(x, -1, 1.5f0), (x, y) -> ifelse(x < y, x, y), (x, y) -> round(x), (x, y) -> floor(x))
+                @test agrees([alone(f, 16, c, d)], (f,), c, d)
+            end
+            roots = BFloat16.(abs.(c))
+            @test alone((x, y) -> sqrt(x), 16, roots, roots) == BFloat16.(sqrt.(Float32.(roots)))
+            for (T, N) in ((Int8, 64), (Int16, 32), (Int32, 16))
+                u, v = rand(rng, T, 64), rand(rng, T, 64)
+                u[1:4] .= (typemin(T), typemax(T), zero(T), T(7))
+                for f in ((x, y) -> sign(x), (x, y) -> abs(x), (x, y) -> clamp(x, Int8(3), Int8(100)), (x, y) -> x >> 3, (x, y) -> x << 3)
+                    @test agrees([alone(f, N, u, v)], (f,), u, v)
+                end
+            end
         end
 
         @testset "BFloat16 lanes" begin
