@@ -517,7 +517,7 @@ module TileKernels
         nt.store(y, (1, nt.bid(1)), nt.load(x, (1, nt.bid(1)), (n, 1)))
         return nothing
     end
-    function part_stored!(y, x, n)
+    function first_rows_stored!(y, x, n)
         nt.store(y, (1, nt.bid(1)), nt.extract(nt.load(x, (1, nt.bid(1)), (64, 1)), (1, 1), (n, 1)))
         return nothing
     end
@@ -2084,7 +2084,7 @@ if npu_present()
                 @test Array(copied) == X[1:n, :]
                 n > 64 && continue
                 x = NPUArray(X)
-                quiet(() -> @npu grid = (4,) TileKernels.part_stored!(part, x, nt.Constant(n)))
+                quiet(() -> @npu grid = (4,) TileKernels.first_rows_stored!(part, x, nt.Constant(n)))
                 @test Array(part) == X[1:n, :]
                 quiet(() -> @npu grid = (4,) TileKernels.stored_twice!(twice, x, nt.Constant(n)))
                 @test Array(twice) == repeat(X[1:n, :] .+ X[1:n, :]; inner = (1, 2))
