@@ -859,8 +859,7 @@ if npu_present()
         end
 
         @testset "narrowed lanes that are converted to floats" begin
-            # `aie-opt` of mlir-aie 1.5.0 converts the lanes from before the
-            # narrowing, unless IRON hides the narrowing from it.
+            # Not the lanes from before the narrowing, as `aie-opt` gave.
             a = Int32[-1000, -514, -512, -6, -2, -1, 0, 1, 2, 5, 6, 504, 70000, 508, 1000, -40000]
             for how in (0, 2, :wrap)
                 c = run_on_npu(NarrowedToFloat{how}(), a, a, Tile{BFloat16, Tuple{16}}; stack_size = 4096)
@@ -916,8 +915,7 @@ if npu_present()
         end
 
         @testset "narrowed lanes that are widened again" begin
-            # `aie-opt` of mlir-aie 1.5.0 gives the lanes from before the
-            # narrowing for these, unless IRON hides the narrowing from it.
+            # Not the lanes from before the narrowing, as `aie-opt` gave.
             values = Int32[2, -2, 6, -6, 200000, -200000, 131, -131, 510, -514, 32767, -32768, 32768, 127, -129, 0]
             narrow(x, T, how) = how === :clamp ? clamp(x, T) : how === :wrap ? x % T : IRON.shift_round_saturate(T, x, how)
             for (N, T, W) in ((16, Int16, Int32), (64, Int8, Int32), (32, Int8, Int16)), how in (2, :clamp, :wrap)

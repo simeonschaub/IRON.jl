@@ -63,6 +63,7 @@ it. See [The first call](@ref) for what it takes and what is cached.
 | ```kernel ... always throws: `f` has no method for (Vec{16, Float32})``` | the kernel, or a function fused into a product, calls a function of numbers that a `Vec` does not have | use the functions that [Functions of numbers on lanes](@ref) lists, or build `f` from them |
 | `failed to legalize operation 'vector.fma'` from `aiecc` | a vector width that the hardware does not have, or a `Float32` multiply whose operands are not widened from `BFloat16` | use 16 lanes of `Float32`, or 16 or 32 of `BFloat16`, and widen vectors, not scalars (see [Vector kernels](@ref)) |
 | ```IRON: `aiecc ...` failed``` | placement, routing or the compilation of a core failed; the message ends with the end of the log and its path | read the log; `IRON.compile(program; workdir = dir, verbose = true)` keeps `aie.mlir` and `aiecc.log` in `dir` |
+| `IRON: mlir_aie_jll ... is loaded and ... is needed`, or the same for `AIE_LLVM_Toolchain_jll` | a build of the toolchain with which cores can compute wrong values; the compat bounds of a package cannot exclude a build | update both packages, as the message says, and start Julia again |
 | `IRON: the code of core ... is ... bytes larger than the program memory of its tile` | the functions of a core are more than its 16 KiB of program memory hold; under `@fuse` those are the products or convolutions of a launch with what is fused into them | in a design of your own, fewer or smaller functions in the worker; under `@fuse`, simpler fused functions, or fewer products in one `@fuse` expression |
 | `IRON: a core needs ... bytes of stack and has ...`, or `... needs ... bytes of stack, and the tiles of a core leave it ...` | a kernel, or a fused function, keeps more vectors alive than the stack of a core holds | in a design of your own, raise the `stack_size` of the `Worker`; in a tile kernel, use smaller tiles; under `@fuse`, fuse a smaller function, or compute a part of it in a second statement |
 
@@ -75,8 +76,8 @@ it. See [The first call](@ref) for what it takes and what is cached.
 - **Alignment.** A vector load or store must start on a multiple of the
   vector's size, because the hardware rounds the address down. IRON rejects a
   subscript it can see is misaligned, and cannot see one that is computed at
-  run time. From `mlir_aie_jll` 1.5.0+2 on, any subscript is right, but a slow one
-  if the core compiler cannot see the multiple (see [`vload`](@ref)).
+  run time. Any other subscript is right, but a slow one if the core compiler
+  cannot see the multiple (see [`vload`](@ref)).
 ## Ruling things out
 
 - `JULIA_OBJCACHE=0` in the environment turns the on-disk cache off, so every

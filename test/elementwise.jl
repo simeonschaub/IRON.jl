@@ -201,13 +201,7 @@ end
     end
 
     @testset "integer products" begin
-        # The converter leaves these vectors' product alone while an addition uses
-        # it, and has no lowering for it otherwise.
-        for (T, N) in ((Int8, 32), (Int16, 32), (Int32, 16), (UInt32, 16), (Int32, 32))
-            ir = lanewise(x -> x * x, T, N)
-            @test count("arith.muli", ir) == 1 && count("arith.addi", ir) == 2 && count("arith.subi", ir) == 1
-        end
-        for (T, N) in ((Int8, 64), (Int16, 64), (Int16, 16))
+        for (T, N) in ((Int8, 32), (Int8, 64), (Int16, 16), (Int16, 32), (Int16, 64), (Int32, 16), (UInt32, 16), (Int32, 32))
             ir = lanewise(x -> x * x, T, N)
             @test count("arith.muli", ir) == 1 && !occursin("arith.addi", ir)
         end
@@ -297,17 +291,6 @@ end
         @test_throws "`max` and `min` do not compile for Vec{64, Int32}" lanewise(x -> clamp(x, Int32(-100), Int32(100)), Int32, 64)
         @test_throws "`vsrs` does not compile from Vec{8, Int32} to Vec{8, Int16}" lanewise(x -> clamp(x, Int16), Int32, 8, Int16)
         @test occursin(r"arith\.trunci .*to vector<16xi16>", lanewise(x -> x % Int16, Int32, 16, Int16))
-        # Narrowed lanes that are widened again are not what they were before.
-        # `aie-opt` takes the sign extension of an `aievec.srs` or a truncation
-        # for the wide lanes, so their complement is widened instead.
-        for ir in (
-                lanewise(x -> Vec{16, Int32}(clamp(x, Int16)), Int32, 16),
-                lanewise(x -> Vec{16, Int32}(vsrs(Vec{16, Int16}, x, Int32(3))), Int32, 16),
-                lanewise(x -> Vec{16, Int32}(x % Int16), Int32, 16),
-            )
-            @test count("arith.xori", ir) == 2 && count("arith.extsi", ir) == 1
-        end
-        @test !occursin("arith.xori", lanewise(x -> Vec{16, Int32}(x), Int16, 16, Int32))
         @test occursin(r"arith\.extsi .*to vector<16xi32>", lanewise(x -> x % UInt32, Int16, 16, UInt32))
         ir = lanewise(x -> xor(~x & 0x0f, 1) | Int8(2), Int16, 32)
         @test all(occursin(ir), ("arith.xori", "arith.andi", "arith.ori"))
@@ -336,9 +319,6 @@ end
         narrowed(bits) = (ctx, block) -> IRON.narrow_low_bits!(ctx, only(operations("arith.trunci", block)), bits)
         @test on_host(x -> x % Int16, x, Int16; change! = narrowed(16)) == x .% Int16
         @test on_host(x -> x % Int8, x, Int8; change! = narrowed(8)) == x .% Int8
-        halved(ctx, block) = IRON.halved_product!(ctx, only(operations("arith.muli", block)))
-        x = Int16.(-3200:101:3163)
-        @test on_host(x -> x * x, x, Int16; change! = halved) == x .* x
     end
 
     @testset "lanes in a core that saturates" begin
@@ -348,13 +328,6 @@ end
         # change nothing before they are narrowed.
         ir = core(wraps_and_narrows!, Int32, 32)
         @test occursin("aievec.srs", ir) && occursin(Regex("$(operand(ir, "arith.trunci")) = \"?arith\\.subi"), ir)
-        # A product of 64 lanes is made of two of 32, each the operand of an addition.
-        ir = core(squares_and_limits!, Int16, 80)
-        @test count(r"arith\.muli.*vector<32xi16>", ir) == 2 && !occursin(r"arith\.muli.*vector<64xi16>", ir)
-        # `aie-opt` would convert the lanes from before the narrowing, so another value
-        # of the narrowed ones is converted.
-        ir = lanewise(x -> Vec{16, BFloat16}(clamp(x, Int16)), Int32, 16, BFloat16)
-        @test occursin(Regex("$(operand(ir, "arith.sitofp")) = \"?arith\\.subi"), ir)
     end
 
     @testset "float and integer lanes convert" begin
@@ -384,6 +357,8 @@ end
         ir = lanewise(sqrt, Float32, 16)
         @test count("math.rsqrt", ir) == 1 && count("vector.fma", ir) == 8 && count("arith.select", ir) == 2
         @test count("vector.fma", lanewise(sqrt, BFloat16, 16)) == 2
+        # A reciprocal is there for 32 lanes too, which the vector unit does not compare.
+        @test all(N -> !occursin("arith.cmpi", lanewise(inv, Float32, N)), (16, 32))
         @test_throws "`inverse_sqrt` does not compile for Vec{8, Float32}" lanewise(inverse_sqrt, Float32, 8)
         @test_throws "`sqrt` of BFloat16 lanes is computed as Float32" lanewise(sqrt, BFloat16, 32)
         # A quotient by a number is one product, and by lanes two more for each

@@ -615,9 +615,8 @@ function Base.inv(x::Vec{N, Float32}) where {N}
     y = bf16_muladd(ylimbs[1], tlow, bf16_muladd(ylimbs[2], thigh, bf16_muladd(ylimbs[1], thigh, y)))
     # The iteration gives a NaN for an infinity and the largest numbers, whose
     # reciprocals are zero or below `floatmin`: `small` has all bits set for a
-    # magnitude up to 2^126, where `y` is zero already, and none above. A comparison
-    # and a select in its place make the core compiler fail in a loop of nothing but
-    # this.
+    # magnitude up to 2^126, where `y` is zero already, and none above. The vector
+    # unit has no comparison of 32 lanes of `Int32`, which would say the same.
     small = min(max(magnitude - I(0x7e800001 % Int32), I(-1)), zero(I))
     return vreinterpret(Vec{N, Float32}, (vreinterpret(I, y) & small) + sign)
 end
