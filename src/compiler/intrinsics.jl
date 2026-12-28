@@ -99,11 +99,12 @@ end
 
 # --- vector unit --------------------------------------------------------------
 
-# The hardware rounds the address of a vector access down to a multiple of the
-# access width (at most one 512-bit register) instead of faulting, so a misaligned
-# `vload`/`vstore!` silently touches the wrong elements, and nothing stops one that
-# runs past the end of the tile from touching the buffer next to it. Subscripts
-# that are literals are checked here; computed ones cannot be.
+# The vector unit rounds the address of an access down to a multiple of its width
+# (at most one 512-bit register) instead of faulting. From `mlir_aie_jll` 1.5.0+2
+# on, the core compiler takes apart a `vload` or `vstore!` that it cannot tell to be
+# aligned, so a misaligned subscript that the core computes is right, and slow.
+# Subscripts that are literals are checked here, also against the end of the tile:
+# nothing stops a computed one that runs past it from touching the buffer next to it.
 function check_vector_alignment(@nospecialize(tile), @nospecialize(V), indices)
     (tile <: Tile && all(i -> i isa Integer, indices)) || return nothing
     dims = size(tile)
