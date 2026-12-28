@@ -1220,6 +1220,15 @@ module TileKernels
         return nothing
     end
 
+    # A broadcast of tiles of one row, which has whole vectors along the columns only.
+    function short_columns!(y, x, tiles)
+        j = nt.bid(1)
+        t = nt.load(x, (1, j), tiles)
+        sums, largest = sum(t; dims = 1), maximum(t; dims = 1)
+        nt.store(y, (1, j), t .+ (2.0f0 .* sums .- largest))
+        return nothing
+    end
+
     # The tile that a loop starts with is used after the loop.
     function carried_and_kept!(y, W, x, tiles)
         tm, tn, K = tiles
@@ -2953,6 +2962,16 @@ if npu_present()
             y, x = NPUArray{Float32}(undef, 32, 4), NPUArray(X)
             quiet(() -> @npu grid = (4,) TileKernels.moving_columns!(y, x, nt.Constant((32, 16))))
             @test Array(y) == hcat((sum(4 .* X[:, c] .* X[:, c + 1] for c in (16j - 15):(16j - 1)) for j in 1:4)...)
+        end
+
+        @testset "broadcasts of tiles of one row" begin
+            # Whole vectors of columns, and others, of which each element is computed by itself.
+            for n in (16, 32, 1, 12)
+                X = Float32.(rand(rng, -9:9, 32, 8n))
+                y, x = NPUArray{Float32}(undef, 32, 8n), NPUArray(X)
+                quiet(() -> @npu grid = (8,) TileKernels.short_columns!(y, x, nt.Constant((32, n))))
+                @test Array(y) == X .+ 2 .* sum(X; dims = 1) .- maximum(X; dims = 1)
+            end
         end
 
         @testset "tiles of two element types, and numbers" begin

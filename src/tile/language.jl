@@ -1128,7 +1128,7 @@ lane_type(@nospecialize(T)) = throw(KernelError("a broadcast over tiles takes ti
     return N == 1 ? vload(Vec{L, T}, x, i, 1) : vload(Vec{L, T}, x, i, j)
 end
 @inline lanes_at(x::Tile{T, Tuple{M}}, ::Val{M}, ::Val{L}, i::Int, j::Int) where {T, M, L} = vload(Vec{L, T}, x, i)
-@inline lanes_at(x::Tile{T, Tuple{1, N}}, ::Val{M}, ::Val{L}, i::Int, j::Int) where {T, M, N, L} = vbroadcast(Vec{L, T}, x[1, j])
+@inline lanes_at(x::Tile{T, Tuple{1, N}}, ::Val{M}, ::Val{L}, i::Int, j::Int) where {T, M, N, L} = vbroadcast(Vec{L, T}, x[1, N == 1 ? 1 : j])
 @inline lanes_at(x::Tile{T, Tuple{1}}, ::Val{M}, ::Val{L}, i::Int, j::Int) where {T, M, L} = vbroadcast(Vec{L, T}, x[1])
 @inline lanes_at(x::Number, ::Val, ::Val, i::Int, j::Int) = x
 @inline lanes_at(x::Base.RefValue, ::Val, ::Val, i::Int, j::Int) = x[]
@@ -1152,6 +1152,18 @@ lanes_eltype(@nospecialize(V), ::Val{L}) where {L} = throw(
 
 @inline flat(bc::Base.Broadcast.Broadcasted{TileStyle}) = Base.Broadcast.flatten(ruled(bc))
 
+# The operands of a broadcast to `shape`, and the rows of it. Where no column is whole vectors
+# but all elements are, as of a tile of one row, tiles of that shape are read as one column.
+@inline as_columns(shape::Tuple{Int}, args::Tuple) = shape[1], args
+@inline as_columns(shape::Tuple{Int, Int}, args::Tuple) =
+    in_one_column(Val(shape), args...) ? (shape[1] * shape[2], map(one_column, args)) : (shape[1], args)
+@generated function in_one_column(::Val{Shape}, args::Vararg{Any, A}) where {Shape, A}
+    return Shape[1] % TILE_LANES != 0 && prod(Shape) % TILE_LANES == 0 &&
+        all(X -> X <: Window ? false : X <: Tile ? size(X) == Shape : true, args)
+end
+@inline one_column(t::Tile) = reshape(t, length(t))
+@inline one_column(x) = x
+
 # A broadcast has whole vectors of rows. This is checked before any vector is
 # read, so that a kernel is told this and not that a load is out of bounds.
 @inline function check_rows(m::Val)
@@ -1159,16 +1171,18 @@ lanes_eltype(@nospecialize(V), ::Val{L}) where {L} = throw(
     problem === nothing || kernel_problem(problem)
     return nothing
 end
-@generated rows_problem(::Val{M}) where {M} = M % TILE_LANES == 0 ? nothing :
+@generated rows_problem(::Val{M}) where {M} = M % TILE_LANES == 0 || M == 1 ? nothing :
     "a broadcast over tiles computes $TILE_LANES rows at a time: the result has $M rows, which is no multiple of that"
 
 @inline function Base.copy(bc::Base.Broadcast.Broadcasted{TileStyle})
     f = flat(bc)
     shape = broadcast_shape(f.args...)
-    check_rows(Val(shape[1]))
+    M, args = as_columns(shape, f.args)
+    check_rows(Val(M))
     l = broadcast_lanes(bc)
-    check_windows(Val(shape[1]), l, f.args...)
-    V = Base.promote_op(apply_lanes, typeof(f.f), Val{shape[1]}, typeof(l), Int, Int, map(typeof, f.args)...)
+    check_windows(Val(M), l, args...)
+    m, l = one_by_one(Val(M), l)
+    V = Base.promote_op(apply_lanes, typeof(f.f), typeof(m), typeof(l), Int, Int, map(typeof, args)...)
     return broadcast_result(copyto!(new_tile(Tile{lanes_eltype(V, l), Tuple{shape...}}), bc), f.args...)
 end
 
@@ -1191,16 +1205,30 @@ end
     f = flat(bc)
     shape = broadcast_shape(f.args...)
     size(dest) == shape || throw(KernelError("a broadcast that gives a tile of $shape is stored in one of $(size(dest))"))
-    M, N = matrix_shape(typeof(dest))
+    M, args = as_columns(shape, f.args)
+    N = length(dest) ÷ M
     check_rows(Val(M))
     out = tile_view(Tile{T, Tuple{M, N}}, dest, 0)
     l = broadcast_lanes(bc)
-    check_windows(Val(M), l, f.args...)
-    for j in 1:N, i in 1:lane_count(l):M
-        vstore!(apply_lanes(f.f, Val(M), l, i, j, f.args...), out, i, j)
+    check_windows(Val(M), l, args...)
+    if M == 1
+        # An element at a time, of which the vectors have one in all lanes.
+        lanes = new_tile(Tile{T, Tuple{TILE_LANES}})
+        for j in 1:N
+            vstore!(apply_lanes(f.f, one_by_one(Val(M), l)..., 1, j, args...), lanes, 1)
+            out[1, j] = lanes[1]
+        end
+    else
+        for j in 1:N, i in 1:lane_count(l):M
+            vstore!(apply_lanes(f.f, Val(M), l, i, j, args...), out, i, j)
+        end
     end
     return dest
 end
+# The rows and the lanes that the function of a broadcast to `M` rows has. Of one row, each element is
+# in all lanes of a vector, as those of a tile of one row are in a broadcast to more rows.
+@inline one_by_one(::Val{1}, ::Val) = Val(TILE_LANES), Val(TILE_LANES)
+@inline one_by_one(m::Val, l::Val) = m, l
 @inline Base.Broadcast.materialize!(dest::Tile, bc::Base.Broadcast.Broadcasted{TileStyle}) = copyto!(dest, bc)
 @inline Base.Broadcast.materialize!(dest::Tile, bc::Base.Broadcast.Broadcasted{<:Any}) =
     throw(KernelError("a broadcast into a tile has a tile among its arguments"))

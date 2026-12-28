@@ -108,7 +108,9 @@ end
         W <: Window || continue
         T, S, MP, SHIFT = W.parameters[1:4]
         rows = S.parameters[1]
-        message = if rows != M
+        message = if M == 1
+            "a part of a tile at a `step` has more than one row in a broadcast"
+        elseif rows != M
             "a part of a tile at a `step` has the rows of the result of its broadcast, $M, not $rows"
         elseif MP % L != 0
             "a part at a `step` of a tile of $MP rows is read $L rows at a time: the rows of the tile are a multiple of that"
