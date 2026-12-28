@@ -247,13 +247,14 @@ end
 """
     IRON.ReadyLaunch
 
-A launch that can run: `launch` under `lock`, on `arrays`, which are those of
+A launch of the calls `stages` that can run: `launch` under `lock`, on `arrays`, which are those of
 the stages by identity, and after them arrays that the launch has of its own.
 `fresh`, `floats` and `checks` are those of [`IRON.PlannedLaunch`](@ref), and
 `prepare(arrays, numbers)`, if it is not `nothing`, is called with the arrays
 and all numbers of the list before every run.
 """
 struct ReadyLaunch
+    stages::Vector{TileStage}
     launch::TileLaunch
     lock::ReentrantLock
     arrays::Vector{NPUArray}
@@ -309,7 +310,7 @@ function joined(planned::Vector{PlannedLaunch})
         @debug "IRON: these stages are not one launch" exception = e
         return nothing
     end
-    return ReadyLaunch(launch, launch.lock, arrays, fresh, floats, checks, nothing)
+    return ReadyLaunch(tile_stages, launch, launch.lock, arrays, fresh, floats, checks, nothing)
 end
 
 function ready(l::PlannedLaunch)
@@ -330,7 +331,7 @@ function ready(l::PlannedLaunch)
         e isa KernelError || rethrow()
         rethrow(unmade_launch(e, l.stages))
     end
-    return ReadyLaunch(launch, launch.lock, l.arrays, l.fresh, l.floats, l.checks, nothing)
+    return ReadyLaunch(l.stages, launch, launch.lock, l.arrays, l.fresh, l.floats, l.checks, nothing)
 end
 
 # The ranges of `stages` that follow each other and have the same planner.

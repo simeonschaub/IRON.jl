@@ -325,33 +325,12 @@ function launch_calls(run, i::Int)
 end
 
 """
-    PlanSlot
-
-Where a [`Launch`](@ref) keeps its plan, once it has one: `slot[]` is the plan,
-`isassigned(slot)` whether there is one, and `slot[] = plan` assigns it. The
-tasks that run the launch read it without a lock while another may assign it,
-so it is an atomic field.
-"""
-mutable struct PlanSlot
-    @atomic plan::Any
-    PlanSlot() = new(nothing)
-end
-
-Base.isassigned(slot::PlanSlot) = (@atomic :acquire slot.plan) !== nothing
-function Base.getindex(slot::PlanSlot)
-    plan = @atomic :acquire slot.plan
-    plan === nothing && throw(UndefRefError())
-    return plan
-end
-Base.setindex!(slot::PlanSlot, plan) = @atomic :release slot.plan = plan
-
-"""
     Launch
 
 One launch of a run (see `launches_of`): the `statements` of the run it computes,
 their `stages` (see [`StageInfo`](@ref)) with arrays and numbers counted among
-those of the launch, which `arrays` and `numbers` of the run those are, and the
-plan, once the launch has run. `tiles` are the stages as calls of tile kernels.
+those of the launch, and which `arrays` and `numbers` of the run those are.
+`tiles` are the stages as calls of tile kernels.
 A stage whose pass over columns is a launch of its own (see `apart_pass`) is two
 of these: that of its product, with the stage and no statement, as the
 statement is not computed when it has run, and that of the pass, with the
@@ -362,7 +341,6 @@ struct Launch
     stages::Vector{StageInfo}
     arrays::Vector{Int}
     numbers::Vector{Int}
-    plan::PlanSlot
     # A `TileRun`, of the tile layer that is defined after this.
     tiles::Any
 end
@@ -428,7 +406,7 @@ function launches_of(planning, statements::Vector{Statement})
         calls, cols = launch_calls(run, i)
         ins = stand_ins(infos, calls)
         launch(statements, infos, arrays, numbers, stages) = Launch(
-            statements, infos, arrays, numbers, PlanSlot(), tile_run(stages, length(arrays), ins, cols),
+            statements, infos, arrays, numbers, tile_run(stages, length(arrays), ins, cols),
         )
         if run.passed[i]
             info = only(infos)
@@ -452,22 +430,6 @@ stage_places(info::StageInfo) = (;
     a = info.arrays[1], b = info.arrays[2], dest = info.arrays[3], arguments = info.arguments, more = info.more,
     flipped = info.producer === :conv && info.size[3],
 )
-
-# The plan of `launch` on its arrays `given`, which is compiled the first time
-# one of its kind is asked for in a session. `nothing` if making it showed that
-# the kernels do not fit a core after all (see `tile_plan`): what `kernels_fit`
-# says of them has changed, and the launches of the run are worked out again
-# (see `ready_launches`).
-#
-# A launch that has its plan takes no lock for it: the plan is assigned once
-# (see `PlanSlot`).
-function tile_plan!(planning, launch::Launch, given::Vector{NPUArray})
-    planned = @atomic :acquire launch.plan.plan
-    planned === nothing || return planned
-    plan = tile_plan(planning, launch.tiles, given)
-    plan === nothing && return nothing
-    return launch.plan[] = plan
-end
 
 # What `check_host_access` of `src/stream.jl` calls.
 HOST_ACCESS_CHECK[] = () -> (RECORDING[] == 0 || host_access(); nothing)
@@ -530,7 +492,6 @@ statements that other tasks hold refer to them.
 """
 function empty_plans!()
     lock(PLANS_LOCK) do
-        PLANNED[] === nothing || empty!(PLANNED[])
         # The designs of the plans are released here, each once.
         close_tile_designs!()
         empty_session!()

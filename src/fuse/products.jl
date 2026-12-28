@@ -91,11 +91,6 @@ function (p::PackedStep)(arrays::Vector{NPUArray}, numbers::Vector{Float32})
     return pack_weights!(p.packed, p.tiles, arrays[1:p.arrays], mine)
 end
 
-# Where the launches that the planner of products makes are added as well, if
-# it is set, until the plans are emptied (`empty_plans!`): for tests of what
-# was launched.
-const PLANNED = Ref{Union{Nothing, Vector{Launch}}}(nothing)
-
 function plan_stages(::ProductPlanner, planning, stages, before::Int)
     statements = stage_statements(stages)
     arrays, numbers = run_slots(statements)
@@ -113,8 +108,6 @@ function plan_stages(::ProductPlanner, planning, stages, before::Int)
         $(latest_string(numbers)) and $(latest_string(expected))"
     )
     planned = PlannedLaunch[]
-    made = PLANNED[]
-    made === nothing || @lock PLANS_LOCK append!(made, launches)
     for launch in launches
         tiles = launch.tiles
         given = NPUArray[a for a in arrays[launch.arrays]]
@@ -124,12 +117,15 @@ function plan_stages(::ProductPlanner, planning, stages, before::Int)
             (Int[s.arrays[1], s.arrays[2], s.more..., filter(>(0), s.arguments)...], s.arrays[3])
         end
         own = function ()
-            plan = tile_plan!(planning, launch, given)
+            # `nothing` if making it showed that the kernels do not fit a core
+            # after all: the launches of the list are then worked out again
+            # (see `ready_launches`).
+            plan = tile_plan(planning, tiles, given)
             plan === nothing && return nothing
             prepare = isempty(plan.packed) ? nothing : PackedStep(
                     plan.packed, tiles, length(given), before .+ launch.numbers, Any[typeof(numbers[q]) for q in launch.numbers],
                 )
-            return ReadyLaunch(plan.launch, plan.lock, NPUArray[given; plan.packed], Int[], floats, checks, prepare)
+            return ReadyLaunch(tiles.stages, plan.launch, plan.lock, NPUArray[given; plan.packed], Int[], floats, checks, prepare)
         end
         # A product and its pass over columns that are two launches stay two.
         apart = !isempty(tiles.packed) || isempty(launch.statements) || isempty(launch.stages)

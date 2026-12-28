@@ -739,22 +739,6 @@ end
     @test finishes(late) && fetch(late) === :second
     @test builds[] == 2 && most[] == 1 && table[:again] === :second
     @test isempty(table.making)
-
-    # A launch that has its plan takes it without `PLANS_LOCK`, which another
-    # task may hold.
-    W, x, y = host_array(BFloat16, 64, 64), host_array(BFloat16, 64, 64), host_array(Float32, 64, 64)
-    launch = only(IRON.launches_of([statement(nothing, y, W, x, NPUArray[])]))
-    launch.plan[] = :planned
-    held, done = Channel{Nothing}(1), Channel{Nothing}(1)
-    holder = Threads.@spawn @lock IRON.PLANS_LOCK (put!(held, nothing); take!(done))
-    take!(held)
-    planning = Threads.@spawn IRON.tile_plan!(IRON.Planning(), launch, NPUArray[])
-    @test finishes(planning) && fetch(planning) === :planned
-    put!(done, nothing)
-    wait(holder)
-    @test isassigned(launch.plan) && launch.plan[] === :planned
-    @test !isassigned(IRON.PlanSlot())
-    @test_throws UndefRefError IRON.PlanSlot()[]
 end
 
 @testset "fused products of Int8" begin

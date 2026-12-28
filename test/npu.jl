@@ -22,9 +22,13 @@ using Test
 # The kernels of functions of numbers, with `test/elementwise.jl`.
 @isdefined(OnElements) || include("core_functions.jl")
 
-# The launches that the planner of products has made since the plans were last
-# emptied.
-const PLANNED_LAUNCHES = IRON.PLANNED[] = IRON.Launch[]
+# The launches of the lists that were run since the plans were last emptied, of
+# more than one list in no order.
+function made_launches()
+    codes = [slot[] for slot in values(IRON.CODE_TABLE.slots)]
+    programs = [IRON.LONE_STAGES; [code.program for code in codes if code isa IRON.FusedCode]]
+    return [launch for program in programs for entry in values(program.entries.entries) for launch in entry.launches]
+end
 
 # What one core running `kernel` on the tiles `a` and `b` leaves in its output
 # tile, of type `C`.
@@ -2148,9 +2152,9 @@ if npu_present()
             function on_npu(f, arrays...)
                 given = map(a -> a isa AbstractArray ? NPUArray(a) : a, arrays)
                 new = quiet(() -> Array(f(given...)))
-                launches = collect(PLANNED_LAUNCHES)
+                launches = made_launches()
                 IRON.empty_plans!()
-                return new, [[IRON.written_kernel(s.kernel.f) for s in l.tiles.stages] for l in launches]
+                return new, [[IRON.written_kernel(s.kernel.f) for s in l.stages] for l in launches]
             end
             # The NPU's result is the host's in `Float32` to the precision of
             # `BFloat16` operands and stages: each element to 3% of itself and
@@ -2274,8 +2278,8 @@ if npu_present()
             for N in (16, 1000)
                 given = (noise(10, 784), noise(784, N), noise(10, 512), noise(512, N), noise(10))
                 z = quiet(() -> Array(residual(map(NPUArray, given)...)))
-                launches = collect(PLANNED_LAUNCHES)
-                @test [[IRON.written_kernel(s.kernel.f) for s in l.tiles.stages] for l in launches] == [[IRON.fused_sum_columns!]]
+                launches = made_launches()
+                @test [[IRON.written_kernel(s.kernel.f) for s in l.stages] for l in launches] == [[IRON.fused_sum_columns!]]
                 U, x, V, p, b = map(a -> Float32.(a), given)
                 want = U * x .+ V * p .+ b
                 @test all(abs.(Float32.(z) .- want) .<= abs.(want) ./ 128 .+ 1.0f-5 * maximum(abs, want))
@@ -2288,13 +2292,13 @@ if npu_present()
             # is not copied to it before the launch.
             W, x, b = map(NPUArray, (noise(200, 128), noise(128, 64), noise(200)))
             quiet(() -> soft(W, x, b))
-            launch = only(l.plan[] for l in PLANNED_LAUNCHES).launch
+            launch = only(made_launches()).launch
             stand_ins = findall(!isnothing, launch.padded)
             @test launch.stores[stand_ins] == [true] && launch.loads[stand_ins] == [false]
             IRON.empty_plans!()
             # Without a pass no array is copied.
             quiet(() -> dense(W, x, b))
-            launch = only(l.plan[] for l in PLANNED_LAUNCHES).launch
+            launch = only(made_launches()).launch
             @test all(isnothing, launch.padded)
             IRON.empty_plans!()
             # Products of `Int8` whose parts do not divide `K`: the last part is
@@ -2313,8 +2317,8 @@ if npu_present()
                     quiet(() -> product!(y, NPUArray(A), NPUArray(B)))
                 end
                 @test Array(y) == Int32.(A) * Int32.(B)
-                launch = only(PLANNED_LAUNCHES)
-                @test [s.kernel.f for s in launch.tiles.stages] == [template] && all(isnothing, launch.plan[].launch.padded)
+                launch = only(made_launches())
+                @test [s.kernel.f for s in launch.stages] == [template] && all(isnothing, launch.launch.padded)
                 IRON.empty_plans!()
             end
             # The same with as many columns as rows of `x`, whose columns the
@@ -2334,7 +2338,7 @@ if npu_present()
                     quiet(() -> product!(y, NPUArray(A), NPUArray(B)))
                 end
                 @test Array(y) == Int32.(A) * Int32.(B)
-                @test [s.kernel.f for s in only(PLANNED_LAUNCHES).tiles.stages] == [IRON.fused_bands_groups!]
+                @test [s.kernel.f for s in only(made_launches()).stages] == [IRON.fused_bands_groups!]
                 IRON.empty_plans!()
             end
             # Results of so few bands that most columns of the array have none, and
@@ -2347,7 +2351,7 @@ if npu_present()
                     quiet(() -> product!(y, NPUArray(A), NPUArray(B)))
                 end
                 @test Array(y) == Int32.(A) * Int32.(B)
-                @test [s.grid for s in only(PLANNED_LAUNCHES).tiles.stages] == [(4, cld(M, 64))]
+                @test [s.grid for s in only(made_launches()).stages] == [(4, cld(M, 64))]
                 IRON.empty_plans!()
             end
             three_layers!(h1, h2, h3, W1, W2, W3, x) = @fuse begin
@@ -2520,7 +2524,7 @@ if npu_present()
                 end
                 want = shift_round_saturate.(Int8, max.(Int32.(A) * Int32.(x) .+ b, Int32(0)), 7)
                 @test Array(h) == want && Array(z) == shift_round_saturate.(Int8, Int32.(C) * Int32.(want) .+ c, 5)
-                @test length(only(PLANNED_LAUNCHES).tiles.stages) == 2
+                @test length(only(made_launches()).stages) == 2
                 @test only(keys(IRON.TILE_DESIGNS))[end - 2] == (whole ? 4 : 1)
                 IRON.empty_plans!()
             end
@@ -2533,8 +2537,8 @@ if npu_present()
                     quiet(() -> product!(y, NPUArray(A), NPUArray(B)))
                 end
                 @test Array(y) == Float32.(A) * Float32.(B)
-                launch = only(PLANNED_LAUNCHES)
-                @test IRON.written_kernel(only(launch.tiles.stages).kernel.f) == IRON.fused_bands_groups!
+                launch = only(made_launches())
+                @test IRON.written_kernel(only(launch.stages).kernel.f) == IRON.fused_bands_groups!
                 IRON.empty_plans!()
             end
             # Parts of `Int8` that overlap: the rows they have in common count
@@ -2565,7 +2569,7 @@ if npu_present()
                     quiet(() -> product!(y, A, NPUArray(B)))
                 end
                 @test isapprox(Array(y), Float32.(Float64.(Array(A)) * Float64.(B)); rtol = 1.0e-5)
-                @test IRON.written_kernel(only(only(PLANNED_LAUNCHES).tiles.stages).kernel.f) == IRON.fused_bands_groups!
+                @test IRON.written_kernel(only(only(made_launches()).stages).kernel.f) == IRON.fused_bands_groups!
                 IRON.empty_plans!()
             end
             # `softmax` in the design over rows of the layer before it: of columns
@@ -2585,7 +2589,7 @@ if npu_present()
                 quiet(() -> classes!(p, h, map(NPUArray, (x, W1, b1, W2, b2))..., s))
                 want = softmax((Float64.(W2) * Float64.(Array(h)) .+ Float64.(b2)) .* s; dims = 1)
                 @test isapprox(Array(p), want; atol = 2.0e-3)
-                found = [IRON.written_kernel(stage.kernel.f) for l in PLANNED_LAUNCHES for stage in l.tiles.stages]
+                found = [IRON.written_kernel(stage.kernel.f) for l in made_launches() for stage in l.stages]
                 @test template === nothing || template in found
                 IRON.empty_plans!()
             end
@@ -2617,8 +2621,8 @@ if npu_present()
                 y = NPUArray{T === Int8 ? Int32 : Float32}(undef, M, N)
                 quiet(() -> product!(y, NPUArray(A), NPUArray(B)))
                 @test Array(y) == Int32.(A) * Int32.(B)
-                launch = only(PLANNED_LAUNCHES)
-                @test only(launch.tiles.stages).kernel.f == IRON.fused_columns_parts!
+                launch = only(made_launches())
+                @test only(launch.stages).kernel.f == IRON.fused_columns_parts!
                 IRON.empty_plans!()
             end
             # A number of `Int32` is one of the launch, sent by its bits: also
@@ -2636,7 +2640,7 @@ if npu_present()
                     @test Array(y) == sums .+ t
                     @test Array(z) == shift_round_saturate.(Int8, sums .* s, 6)
                 end
-                @test all(l -> l.tiles.floats == [1], PLANNED_LAUNCHES)
+                @test all(l -> l.float_positions == [1], made_launches())
                 @test length(IRON.TILE_DESIGNS) == 2
                 IRON.empty_plans!()
             end
@@ -2648,7 +2652,7 @@ if npu_present()
                 y = NPUArray{Int32}(undef, M, 16)
                 quiet(() -> product!(y, NPUArray(A), NPUArray(B)))
                 @test Array(y) == Int32.(A) * Int32.(B)
-                stage = only(only(PLANNED_LAUNCHES).tiles.stages)
+                stage = only(only(made_launches()).stages)
                 @test IRON.deals_in_turn(IRON.plan_launch(stage.kernel; sizes = ((M, 16), (M, 128), (128, 16)), stage.grid, stage.integers))
                 IRON.empty_plans!()
             end
@@ -2684,7 +2688,7 @@ if npu_present()
                     @test quiet(() -> IRON.shared(() -> Array(layers(inputs[N], weights...)), design; strict = true)) == expected[N]
                 end
                 @test IRON.run_counts().fallbacks == 0
-                ran = [s.kernel.id for l in PLANNED_LAUNCHES for s in l.tiles.stages]
+                ran = [s.kernel.id for l in made_launches() for s in l.stages]
                 programs = map(id -> get(IRON.SAME_PROGRAM, id, id), ran)
                 @test length(ran) == 4 && issubset(programs, map(IRON.kernel_identity, design.tiles.design))
                 # A launch that the dry run did not record has no kernels in the design.
@@ -2757,7 +2761,7 @@ if npu_present()
             given = map(NPUArray, (noise(28, 28, 1, 1000), noise(5, 5, 1, 6), noise(1, 1, 6), noise(5, 5, 6, 16), noise(1, 1, 16)))
             host = lenet(map(a -> Float32.(Array(a)), given)...)
             new = quiet(() -> Array(lenet(given...)))
-            stages = only(l.tiles for l in PLANNED_LAUNCHES).stages
+            stages = only(made_launches()).stages
             @test like_host(host, new)
             @test [s.grid for s in stages] == [(250,), (250,)]
             IRON.empty_plans!()
@@ -2767,7 +2771,7 @@ if npu_present()
             arrays = (whole(16, 16, 1, 1000), whole(5, 5, 1, 16), whole(1, 1, 16), whole(5, 5, 16, 16), whole(1, 1, 16))
             given = map(NPUArray, arrays)
             new = quiet(() -> Array(lenet(given...)))
-            stages = only(l.tiles for l in PLANNED_LAUNCHES).stages
+            stages = only(made_launches()).stages
             @test [s.grid for s in stages] == [(125,), (500,)]
             @test new == lenet(map(exact, arrays)...)
             @test any(!iszero, new)

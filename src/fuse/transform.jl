@@ -321,6 +321,8 @@ end
 # launch's own arrays only, and `blank` in the other places: the list does not
 # keep the arrays of a call alive.
 struct EntryLaunch
+    # Its calls of tile kernels: nothing that runs reads them.
+    stages::Vector{TileStage}
     launch::TileLaunch
     lock::ReentrantLock
     positions::Vector{Int}
@@ -339,7 +341,7 @@ function EntryLaunch(l::ReadyLaunch, r::Recorder)
     fresh = Any[q < 0 ? (eltype(a), size(a)) : nothing for (q, a) in zip(positions, l.arrays)]
     given = NPUArray[q == 0 ? a : blank for (q, a) in zip(positions, l.arrays)]
     return EntryLaunch(
-        l.launch, l.lock, positions, l.floats, given, fresh, blank, Vector{Float32}(undef, length(l.floats)), l.checks, l.prepare,
+        l.stages, l.launch, l.lock, positions, l.floats, given, fresh, blank, Vector{Float32}(undef, length(l.floats)), l.checks, l.prepare,
     )
 end
 
