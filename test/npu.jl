@@ -302,9 +302,13 @@ if npu_present()
                 for f in ((x, y) -> inv(x), (x, y) -> 1 / x, (x, y) -> x^-1)
                     @test right(f, u, v)
                 end
-                got = alone((x, y) -> inv(x), 16, u, v)
-                @test reinterpret.(UInt32, got[1:4]) == reinterpret.(UInt32, Float32[Inf, -Inf, 0, -0.0])
-                @test !isnan(got[5])
+                # From 2^126 on, the reciprocal is a zero.
+                w = Float32[0, -0.0, tiny, Inf, -Inf, floatmax(Float32), 2.0f0^126, -nextfloat(2.0f0^126), NaN]
+                w = [w; 2.0f0^125; -2.0f0^125; 1.0f30; -1.0f-30; ones(Float32, 51)]
+                got = alone((x, y) -> inv(x), 16, w, w)
+                @test reinterpret.(UInt32, got[1:8]) == reinterpret.(UInt32, Float32[Inf, -Inf, Inf, 0, -0.0, 0, 0, -0.0])
+                @test iszero(got[9]) && isapprox(got[10:11], inv.(w[10:11]); rtol = 0.01)
+                @test all(isapprox.(got[12:64], inv.(w[12:64]); rtol = 5.0e-7))
             end
             for (f, error) in (((x, y) -> tanh(x), IRON.TANH_ERROR), ((x, y) -> IRON.logistic(x), IRON.LOGISTIC_ERROR))
                 @test maximum(abs, alone(f, 16, small, small) .- f.(Float64.(small), 0)) < error
