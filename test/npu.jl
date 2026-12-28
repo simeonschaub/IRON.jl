@@ -2034,7 +2034,7 @@ if npu_present()
                 @test IRON.run_counts().switches == 1
                 # Tasks that need the same new design wait for the one that builds it.
                 built = length(IRON.TILE_DESIGNS)
-                made = fetch.([Threads.@spawn quiet(() -> IRON.SharedDesign(() -> (other!(); hidden!()))) for _ in 1:2])
+                made = quiet(() -> fetch.([Threads.@spawn IRON.SharedDesign(() -> (other!(); hidden!())) for _ in 1:2]))
                 @test made[1].tiles.ids == made[2].tiles.ids && length(IRON.TILE_DESIGNS) == built + 1
                 @test quiet(() -> IRON.shared(() -> (fill!(t, 0); other!(); Array(t)), made[2]; strict = true)) == alone
             end
