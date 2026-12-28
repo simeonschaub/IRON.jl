@@ -260,7 +260,8 @@ Three things differ from the host:
 
 - The negation of a zero is a positive zero, so nothing here gives a negative
   zero.
-- The unit's arithmetic takes a subnormal number as zero.
+- The unit's arithmetic takes a subnormal number as zero. `tanh` of `BFloat16`
+  lanes gives a zero of either sign for these, for `floatmin` and for `-0.0`.
 - Nothing is an error: `sqrt` of a negative lane is a NaN, and a float that an
   integer type cannot hold converts to an unspecified integer.
 
