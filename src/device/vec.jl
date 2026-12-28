@@ -247,8 +247,30 @@ and there is no `>>>`.
 The shift is a pair of vector instructions, through an accumulator and the
 narrowing of [`vsrs`](@ref). It rounds down however the core rounds, and
 leaves that as it is.
+
+Any `n` gives what Julia gives for a single integer: a count of the width of a
+lane or more leaves the sign in every bit, and a negative one shifts left, as
+`v << -n`. A count that is a constant of the kernel costs nothing for that; one
+known only when the core runs is compared before the shift, once for all lanes.
 """
-Base.:>>(a::Vec{N, T}, n::Integer) where {N, T} = vshr(a, Vec{N, T}(n))
+Base.:>>(a::Vec, n::Integer) = n >= zero(n) ? shifted_right(a, unsigned(n)) : shifted_left(a, unsigned(-n))
+
+"""
+    v << n
+
+The integer lanes of `v` shifted left by `n` bits. As for a single integer, a
+count of the width of a lane or more gives zero, and a negative one shifts right,
+as `v >> -n`.
+"""
+Base.:<<(a::Vec, n::Integer) = n >= zero(n) ? shifted_left(a, unsigned(n)) : shifted_right(a, unsigned(-n))
+
+# The shifts by a count that is not negative. The vector unit's own leave the
+# lanes undefined for a count of their width or more. The count is compared in
+# its own type: a core has registers of 32 bits.
+shifted_left(a::Vec{N, T}, n::Unsigned) where {N, T} =
+    n >= oftype(n, 8 * sizeof(T)) ? zero(a) : vshl(a, Vec{N, T}(n % T))
+shifted_right(a::Vec{N, T}, n::Unsigned) where {N, T} =
+    vshr(a, Vec{N, T}(min(n, oftype(n, 8 * sizeof(T) - 1)) % T))
 
 """
     vlt(a, b) -> Vec{N,Bool}
@@ -341,7 +363,6 @@ Base.max(a::Vec{N, T}, b::Vec{N, T}) where {N, T} = vmax(a, b)
 Base.:&(a::Vec{N, T}, b::Vec{N, T}) where {N, T} = vand(a, b)
 Base.:|(a::Vec{N, T}, b::Vec{N, T}) where {N, T} = vor(a, b)
 Base.xor(a::Vec{N, T}, b::Vec{N, T}) where {N, T} = vxor(a, b)
-Base.:<<(a::Vec{N, T}, n::Integer) where {N, T} = vshl(a, Vec{N, T}(n))
 Base.min(a::Vec{N, T}, b::Vec{N, T}) where {N, T} = vmin(a, b)
 Base.muladd(a::Vec{N, T}, b::Vec{N, T}, c::Vec{N, T}) where {N, T} = vfma(a, b, c)
 Base.fma(a::Vec{N, T}, b::Vec{N, T}, c::Vec{N, T}) where {N, T} = vfma(a, b, c)

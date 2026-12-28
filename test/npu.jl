@@ -115,6 +115,21 @@ halved(v) = v >> 1
 squared(x) = x^2
 gelu_like(x) = 0.5f0 * x * (1 + tanh(0.7978846f0 * (x + 0.044715f0 * x^3)))
 
+# Lanes shifted by counts that are not below their width or negative: constants of
+# the kernel, and counts that the core reads from `b`.
+function shifted_far!(a::Tile{T, Tuple{N}}, b::Tile{T, Tuple{N}}, o::Tile{T, Tuple{N, 8}}) where {T, N}
+    x, w = vload(Vec{N, T}, a, 1), 8 * sizeof(T)
+    vstore!(x >> w, o, 1, 1)
+    vstore!(x >> (w + 8), o, 1, 2)
+    vstore!(x << w, o, 1, 3)
+    vstore!(x << -1, o, 1, 4)
+    vstore!(x >> -2, o, 1, 5)
+    vstore!(x >> b[1], o, 1, 6)
+    vstore!(x << b[2], o, 1, 7)
+    vstore!(x >> b[3], o, 1, 8)
+    return nothing
+end
+
 function shifted_right!(a::Tile{T, Tuple{N}}, b::Tile{T, Tuple{N}}, o::Tile{T, Tuple{N}}) where {T, N}
     vstore!(xor(vload(Vec{N, T}, a, 1) >> 3, vload(Vec{N, T}, b, 1) >> 1), o, 1)
     return nothing
@@ -775,6 +790,21 @@ if npu_present()
                 a[1:4] .= (typemin(T), typemax(T), T(-1), T(7))
                 c = run_on_npu(shifted_right!, a, b, Tile{T, Tuple{N}})
                 @test c == @. xor(a >> 3, b >> 1)
+            end
+        end
+
+        @testset "shifts of lanes by any count" begin
+            rng = Xoshiro(4)
+            for (T, N) in ((Int8, 64), (Int16, 32), (Int32, 16))
+                w = T(8 * sizeof(T))
+                a = rand(rng, T, N)
+                a[1:4] .= (typemin(T), typemax(T), T(-1), T(7))
+                for counts in ((2, 3, -1), (w, w, -w), (w - T(1), w - T(1), T(1) - w), (w + T(1), w + T(9), typemin(T)), (0, -3, 0))
+                    b = zeros(T, N)
+                    b[1:3] .= counts
+                    c = run_on_npu(shifted_far!, a, b, Tile{T, Tuple{N, 8}})
+                    @test c == [a .>> Int(w) a .>> (w + 8) a .<< Int(w) a .<< -1 a .>> -2 a .>> b[1] a .<< b[2] a .>> b[3]]
+                end
             end
         end
 
