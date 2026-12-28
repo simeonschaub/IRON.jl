@@ -496,7 +496,7 @@ function Base.sqrt(x::Vec{16, BFloat16})
     # The masks of `root_is_operand`, of the 16 bits of `x`, which need no widened lanes.
     I = Vec{16, Int16}
     bits, infinity = vreinterpret(I, x), reinterpret(Int16, BFloat16(Inf))
-    lowest, infinite = veq(bits & I(infinity), zero(I)), veq(bits, I(infinity))
-    return vselect(infinite, x, vselect(lowest, x, root))
+    is_zero, is_infinite = veq(bits & I(infinity), zero(I)), veq(bits, I(infinity))
+    return vselect(is_infinite, x, vselect(is_zero, x, root))
 end
 Base.sqrt(x::Vec{N, BFloat16}) where {N} = as_float32(sqrt, x)

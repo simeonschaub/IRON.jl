@@ -436,17 +436,17 @@ end
 # Elementwise vector arithmetic is `arith` over a vector type, not a separate
 # dialect: `arith.mulf %a, %b : vector<8xf32>` is what convert-vector-to-aievec
 # turns into an `aievec.mul_elem`.
-for (f, float_op, int_op, unsigned_op) in (
-        (:vadd, :(arith.addf), :(arith.addi), :(arith.addi)),
-        (:vsub, :(arith.subf), :(arith.subi), :(arith.subi)),
-        (:vmul, :(arith.mulf), :(arith.muli), :(arith.muli)),
-        (:vdiv, :(arith.divf), :(arith.divsi), :(arith.divui)),
-        (:vmax, :(arith.maximumf), :(arith.maxsi), :(arith.maxui)),
-        (:vmin, :(arith.minimumf), :(arith.minsi), :(arith.minui)),
+for (f, name, float_op, int_op, unsigned_op) in (
+        (:vadd, "+", :(arith.addf), :(arith.addi), :(arith.addi)),
+        (:vsub, "-", :(arith.subf), :(arith.subi), :(arith.subi)),
+        (:vmul, "*", :(arith.mulf), :(arith.muli), :(arith.muli)),
+        (:vdiv, "/", :(arith.divf), :(arith.divsi), :(arith.divui)),
+        (:vmax, "max", :(arith.maximumf), :(arith.maxsi), :(arith.maxui)),
+        (:vmin, "min", :(arith.minimumf), :(arith.minsi), :(arith.minui)),
     )
     @eval function emit_intrinsic!(kc::KernelContext, block::IR.Block, R, ::typeof($f), ops)
         T = eltype(R)
-        reject_float16($("`$(Dict(:vadd => "+", :vsub => "-", :vmul => "*", :vdiv => "/", :vmax => "max", :vmin => "min")[f])` of lanes does"), R)
+        reject_float16($("`$name` of lanes does"), R)
         (T === UInt8 && $(f in (:vmax, :vmin))) && kernel_error(
             "`max` and `min` do not compile for $(latest_string(R)): 8-bit lanes compare \
             as signed only"

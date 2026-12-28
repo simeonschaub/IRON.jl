@@ -135,10 +135,8 @@ Base.copy(kc::KernelContext) = KernelContext(
 """
     KernelError(msg, at = "")
 
-What IRON throws for a kernel that it cannot compile, and for a launch of tile
-kernels that it cannot make: code a core cannot run, an argument of a tile
-kernel that is none it takes, a launch of more arrays than there are host
-buffers, a design whose kernels do not fit a core. `msg` says what to change;
+What IRON throws for a kernel that it cannot compile, as for code that a core
+cannot run. `msg` says what to change;
 `at`, the source location in the kernel, is empty when there is none. The
 `@fuse` layers and the design API report most of their errors with `error`
 instead, as an `ErrorException` whose message starts with `IRON:`.
@@ -224,9 +222,9 @@ end
 # itself, which does not reach the element types `mlir_eltype` adds (FP8 among
 # them), so the attribute is built against an explicit type instead. MLIR rounds
 # the double to the target format.
-# Inferred for a number of any type: for a float of some type, the call of
-# `mlir_eltype` would be resolved to the methods there are, and the extensions
-# add theirs.
+# Compiled once for numbers of every type. Compiled for one float type, it would
+# depend on the methods that `mlir_eltype` has then, and an extension that adds one
+# would invalidate it.
 Base.@nospecializeinfer function float_or_int_attr(ctx::IR.Context, @nospecialize(v))
     type = mlir_type(ctx, typeof(v))
     if !(v isa AbstractFloat)

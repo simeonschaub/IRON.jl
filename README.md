@@ -596,12 +596,11 @@ the faster designs follow it. The table was measured with the clock at 1.65 to
 1.8 GHz, its `BFloat16` rows at 1.55 to 1.65 GHz.
 
 Two things to know when writing such a design. A core's stack shares its 64 KiB
-with the FIFO buffers and nothing checks it: a kernel that keeps many vector
-registers live spills past the default 1 KiB and corrupts a buffer silently, so
-raise `stack_size` or shorten the unrolled code if results go wrong as a kernel
-grows. And a vector load or store must start on a multiple of the vector's size,
-because the hardware rounds the address down; IRON rejects a subscript it can see
-is misaligned.
+with the FIFO buffers, and a kernel that keeps many vector registers live needs
+more than the default 1 KiB: `compile` then fails and names the size, so raise
+`stack_size` or shorten the unrolled code. And a vector load or store must start
+on a multiple of the vector's size, because the hardware rounds the address
+down; IRON rejects a subscript it can see is misaligned.
 
 ## Matrix products and networks on `NPUArray`s
 
