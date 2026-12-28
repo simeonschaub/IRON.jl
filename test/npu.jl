@@ -34,6 +34,13 @@ function (k::NarrowedAndWidened{N, T, W})(a::Tile{S, Tuple{N}}, b::Tile{S, Tuple
     return nothing
 end
 
+# Lanes of `Float16`, which a core loads, stores and moves, and does not compute with.
+function moves_float16!(a::Tile{Float16, Tuple{32}}, b::Tile{Float16, Tuple{32}}, o::Tile{Float16, Tuple{32}})
+    vstore!(vload(Vec{16, Float16}, a, 17), o, 1)
+    vstore!(vload(Vec{16, Float16}, b, 1), o, 17)
+    return nothing
+end
+
 # Lanes shifted by counts that are not below their width or negative: constants of
 # the kernel, and counts that the core reads from `b`.
 function shifted_far!(a::Tile{T, Tuple{N}}, b::Tile{T, Tuple{N}}, o::Tile{T, Tuple{N, 8}}) where {T, N}
@@ -463,6 +470,14 @@ if npu_present()
                 c = run_on_npu(shifted_right!, a, b, Tile{T, Tuple{N}})
                 @test c == @. xor(a >> 3, b >> 1)
             end
+        end
+
+        @testset "lanes of Float16 are moved unchanged" begin
+            # Zeros, numbers below `floatmin`, infinities, NaNs with their payloads, and others.
+            bits = UInt16[0x0000, 0x8000, 0x0001, 0x03ff, 0x8001, 0x7c00, 0xfc00, 0x7c01, 0x7e00, 0xffff, 0x3c00, 0xbc00, 0x7bff, 0x0400, 0x1234, 0xabcd]
+            a, b = [reverse(bits); bits], [bits; reverse(bits)]
+            c = run_on_npu(moves_float16!, collect(reinterpret(Float16, a)), collect(reinterpret(Float16, b)), Tile{Float16, Tuple{32}})
+            @test reinterpret(UInt16, c) == [bits; bits]
         end
 
         @testset "shifts of lanes by any count" begin
