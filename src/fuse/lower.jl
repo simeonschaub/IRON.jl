@@ -127,7 +127,7 @@ function emit_code!(build, kc::KernelContext, block::IR.Block, given)
     parameters = RegionIR.arguments(ir, RegionIR.ROOT)[2:end]
     result = build(b, parameters...)
     RegionIR.return!(b, literal(nothing))
-    inner = KernelContext(kc.ctx, ir, kc.fifos)
+    inner = KernelContext(kc, ir)
     for (parameter, x) in zip(parameters, given)
         inner.values[parameter] = lookup!(kc, block, x)
     end

@@ -176,32 +176,33 @@ function buffer_op(ctx, tile::IR.Value, sym_name::AbstractString, memref_type::I
 end
 
 # `aie.objectfifo.acquire`: take one object from one end of a FIFO. The op returns
-# one memref per object acquired.
+# one memref per object acquired. `core` is the `CoreContext` of the core that does, or
+# `nothing` in a kernel compiled on its own.
 function objectfifo_acquire_op(
-        ctx, fifo::AbstractString, port::ObjectFifoPort, memref_type::IR.Type,
+        ctx, core, fifo::AbstractString, port::ObjectFifoPort, memref_type::IR.Type,
     )
     return create_op(
         "aie.objectfifo.acquire", loc(ctx);
         results = [memref_type],
-        properties = [
-            "objFifo_name" => IR.FlatSymbolRefAttribute(get(KEPT_ENDPOINTS[], fifo, String(fifo)); context = ctx),
-            port_property(ctx, fifo, port)...,
-        ],
+        properties = endpoint_properties(ctx, core, fifo, port),
     )
 end
 
-# The end of a FIFO that a core works on. The endpoint of a core that a memory tile's program
-# feeds has only one.
-port_property(ctx, fifo::AbstractString, port::ObjectFifoPort) =
-    haskey(KEPT_ENDPOINTS[], fifo) ? Pair{String, IR.Attribute}[] : ["port" => i32(Integer(port), ctx)]
+# The end of a FIFO that a core works on: the name of the FIFO and which end it is. The
+# endpoint of a core that a memory tile's program feeds has a name of its own, and only
+# one end.
+function endpoint_properties(ctx, core, fifo::AbstractString, port::ObjectFifoPort)
+    kept = core === nothing ? nothing : get(core.endpoints, fifo, nothing)
+    name = "objFifo_name" => IR.FlatSymbolRefAttribute(something(kept, String(fifo)); context = ctx)
+    return kept === nothing ? [name, "port" => i32(Integer(port), ctx)] : [name]
+end
 
 # `aie.objectfifo.release`: hand `size` objects back to the FIFO.
-function objectfifo_release_op(ctx, fifo::AbstractString, port::ObjectFifoPort, size::Integer)
+function objectfifo_release_op(ctx, core, fifo::AbstractString, port::ObjectFifoPort, size::Integer)
     return create_op(
         "aie.objectfifo.release", loc(ctx);
         properties = [
-            "objFifo_name" => IR.FlatSymbolRefAttribute(get(KEPT_ENDPOINTS[], fifo, String(fifo)); context = ctx),
-            port_property(ctx, fifo, port)...,
+            endpoint_properties(ctx, core, fifo, port)...,
             "size" => i32(size, ctx),
         ],
     )
