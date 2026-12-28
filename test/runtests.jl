@@ -1798,6 +1798,14 @@ end
                 @test occursin("peano-opted_core$i.s", message)
                 write(joinpath(dir, "peano-opted_core$i.ll"), code(40 + i, 5))
             end
+            # The cores that the code is for are named, by their own files.
+            write(joinpath(dir, "peano-opted_core1.ll"), code(41, 1))
+            write(joinpath(dir, "core1.ll"), "; ModuleID = 'shared'\ndefine void @kernel()\n")
+            for core in ("main_core_0_2", "main_core_1_2")
+                write(joinpath(dir, "$(IRON.CORE_CODE)$core.ll"), "; ModuleID = '$core'\ndefine void @$core()\n")
+            end
+            write(joinpath(dir, "$(IRON.CORE_CODE)main_core_2_2.ll"), "define i32 @other()\n")
+            @test occursin("in core main_core_0_2, main_core_1_2, line", message_of())
             # Code for another architecture is left alone.
             write(joinpath(dir, "peano-opted_core1.ll"), replace(code(41, 1), "\"aie2p\"" => "\"aie2\""))
             @test message_of() === nothing

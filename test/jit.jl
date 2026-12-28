@@ -34,15 +34,16 @@ function descriptor(storage::Array{T, N}, dims::NTuple{N, Int}) where {T, N}
 end
 
 """
-    jit_kernel(f, argtypes; core = false) -> (engine, fptr)
+    jit_kernel(f, argtypes; core = false, change! = Returns(nothing)) -> (engine, fptr)
 
 Compile `f` for the host. The C wrapper takes one `MemRefDescriptor` pointer
 per argument. Keep `engine` alive while calling `fptr`.
 
 With `core`, the kernel has the operations that it has in a core of a design, and
 the routines that these call to round to narrow floats are those of Julia's runtime.
+`change!(ctx, block)` can change the kernel's operations before they are compiled.
 """
-function jit_kernel(@nospecialize(f), @nospecialize(argtypes); core::Bool = false)
+function jit_kernel(@nospecialize(f), @nospecialize(argtypes); core::Bool = false, change! = Returns(nothing))
     API.mlirRegisterAllPasses()
     ctx = context()
     API.mlirRegisterAllLLVMTranslations(ctx)
@@ -53,6 +54,7 @@ function jit_kernel(@nospecialize(f), @nospecialize(argtypes); core::Bool = fals
     args = IR.Value[IR.argument(block, i) for i in eachindex(types)]
     design = IRON.DesignContext()
     compile_kernel!(ctx, block, f, argtypes, args; core = core ? IRON.CoreContext(design) : nothing)
+    change!(ctx, block)
     push!(block, func.return_(IR.Value[]; location = loc))
 
     fn = func.func_(;
@@ -96,13 +98,13 @@ function jit_kernel(@nospecialize(f), @nospecialize(argtypes); core::Bool = fals
 end
 
 """
-    run_kernel(f, argtypes, arrays...; core = false) -> nothing
+    run_kernel(f, argtypes, arrays...; keywords...) -> nothing
 
 Compile and run `f` on the host over `arrays`, which are ordinary Julia arrays in
-logical layout. Outputs are updated in place.
+logical layout. Outputs are updated in place. The keywords are those of `jit_kernel`.
 """
-function run_kernel(@nospecialize(f), @nospecialize(argtypes), arrays::AbstractArray...; core::Bool = false)
-    engine, fptr = jit_kernel(f, argtypes; core)
+function run_kernel(@nospecialize(f), @nospecialize(argtypes), arrays::AbstractArray...; keywords...)
+    engine, fptr = jit_kernel(f, argtypes; keywords...)
     storage = [copy(A) for A in arrays]
     descriptors = [
         Ref(descriptor(s, size(A))) for (s, A) in zip(storage, arrays)
