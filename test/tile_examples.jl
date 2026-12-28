@@ -4,13 +4,14 @@
 #
 #     julia --project=test test/tile_examples.jl
 
+@isdefined(IRON_TEST_SETUP) || include("setup.jl")
+
 using IRON
 import IRON.NPUTile as nt
 using BFloat16s: BFloat16
 using Random: Xoshiro
 using Test
 
-include("npu_present.jl")
 include("tile_example_kernels.jl")
 
 module TileExampleKernels
@@ -75,15 +76,14 @@ end
     end
 
     @testset "the tile sizes to choose from" begin
-        on_host(A::Array{T, N}) where {T, N} = NPUArray{T, N}(nothing, A)
-        y, x = on_host(zeros(BFloat16, 128, 64)), on_host(zeros(BFloat16, 128, 64))
+        y, x = host_array(zeros(BFloat16, 128, 64)), host_array(zeros(BFloat16, 128, 64))
         # The default first, each on the kernel's grid for it.
         @test nt.candidate_tiles(layernorm!, y, x) == [(128, 2), (128, 16), (128, 8), (128, 4), (128, 1)]
         found = nt.candidates(layernorm!, y, x)
         @test [c.tiles for c in found] == nt.candidate_tiles(layernorm!, y, x)
         @test first(found).grid == (32,) && all(c -> c.fits, found)
-        wb = on_host(pack_dense(zeros(BFloat16, 64, 128), zeros(BFloat16, 64)))
-        out = on_host(zeros(BFloat16, 64, 64))
+        wb = host_array(pack_dense(zeros(BFloat16, 64, 128), zeros(BFloat16, 64)))
+        out = host_array(zeros(BFloat16, 64, 64))
         for kernel in (dense!, dense_columns!)
             found = nt.candidates(kernel, out, wb, x, identity, relu_bias)
             @test [c.tiles for c in found] == [(32, tn, 128) for tn in (16, 8, 4, 2, 1)] && first(found).fits
@@ -123,7 +123,6 @@ if npu_present()
         (; pack_dense, dense!, dense_columns!, dense_parts!, dense_columns_parts!, layernorm!, plus_residual) = TileExamples
         (; attention_cache, remember!, attend_heads!) = TileExamples
         (; relu, relu_bias) = TileExampleKernels
-        quiet(f) = redirect_stdio(f; stdout = devnull, stderr = devnull)
         rng = Xoshiro(7)
         # Small integers: sums of their products are exact in `Float32`, so
         # the results are compared with the host's by `==`.

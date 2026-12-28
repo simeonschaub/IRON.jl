@@ -4,6 +4,8 @@
 #
 #     julia --project=test test/tile_motion.jl
 
+@isdefined(IRON_TEST_SETUP) || include("setup.jl")
+
 using IRON
 import IRON.NPUTile as nt
 using IRON: RegionIR
@@ -217,7 +219,6 @@ end
 @testset "loads moved out of loops" begin
     A(n, T = Float32) = nt.TileArray{T, n}
     C(x) = typeof(nt.Constant(x))
-    host(a) = NPUArray{eltype(a), ndims(a)}(nothing, collect(a))
     # What became of the loads of a kernel, in the order they are made: the
     # argument, the loops around it, and the loops it left or why it stays.
     function loads(f, T; distinct = true)
@@ -264,8 +265,8 @@ end
         # A tile in low precision.
         F6 = Microfloats.Float6_E2M3FN
         for T in (Packed{F6}, MX{F6})
-            W = QuantizedMatrix{T}(host(parent(IRON.chunk_storage(T, ones(Float32, 64, 96)))), (64, 96))
-            call = IRON.tile_call(MovedLoads.low!, (host(zeros(Float32, 64, 40)), W, host(zeros(BFloat16, 96, 40)), nt.Constant((64, 4, 32))); grid = (10,))
+            W = QuantizedMatrix{T}(host_array(parent(IRON.chunk_storage(T, ones(Float32, 64, 96)))), (64, 96))
+            call = IRON.tile_call(MovedLoads.low!, (host_array(zeros(Float32, 64, 40)), W, host_array(zeros(BFloat16, 96, 40)), nt.Constant((64, 4, 32))); grid = (10,))
             low = IRON.analyzed(call)
             w = first(low.accesses)
             @test w.eltype === T && isempty(w.loops) && low.moved[w.op] == [1] && IRON.access_slot(w) == IRON.SHARED_STREAM
@@ -288,11 +289,11 @@ end
         # Two arguments that are one buffer: the loads are where they are written.
         x, w = loads(MovedLoads.used!, Tuple{A(2), A(2), A(2), C(:read), tiles}; distinct = false)
         @test x[2] == [1] && occursin("share a buffer", x[3])
-        y, ws, xs = host(zeros(Float32, 96, 64)), host(zeros(Float32, 96, 16)), host(zeros(Float32, 32, 64))
+        y, ws, xs = host_array(zeros(Float32, 96, 64)), host_array(zeros(Float32, 96, 16)), host_array(zeros(Float32, 32, 64))
         call(y, x) = IRON.tile_call(MovedLoads.used!, (y, ws, x, nt.Constant(:read), nt.Constant((32, 16))); grid = (4,))
         apart = IRON.analyzed(call(y, xs))
         @test !isempty(apart.moved) && apart.apart == [(3, 1)]
-        y1 = host(zeros(Float32, 32, 64))
+        y1 = host_array(zeros(Float32, 32, 64))
         shaped = reshape(y1, 32, 64)
         for one in (IRON.analyzed(call(y1, y1)), IRON.analyzed(call(y1, reshape(y1, 32, 64))), IRON.analyzed(call(reshape(y1, 32, 64), y1)))
             @test isempty(one.moved) && isempty(one.apart) && IRON.kernel_identity(one) != IRON.kernel_identity(apart)
@@ -305,7 +306,7 @@ end
         @test stage.arrays == [1, 2, 3] && !IRON.in_place(stage.kernel, Dict(zip(stage.kernel.arrays, stage.arrays)))
         @test IRON.in_place(stage.kernel, Dict(1 => 1, 2 => 2, 3 => 1)) && isempty(stage.kernel.moved)
         # A launch is made for the arrays that share a buffer.
-        other = host(zeros(Float32, 32, 64))
+        other = host_array(zeros(Float32, 32, 64))
         mark = IRON.argument_mark(other, NPUArray[y1, other])
         @test IRON.same_mark(mark, other, NPUArray[y1, other]) && !IRON.same_mark(mark, shaped, NPUArray[y1, shaped])
     end
@@ -336,16 +337,16 @@ end
         w, x = loads(MovedLoads.counted!, Tuple{A(2), A(2), A(2), Int, Int, tiles})
         @test x[2] == [1] && occursin("under a condition", x[3]) && w == (2, [1], nothing)
         # The report says both.
-        y, ws, xs = host(zeros(Float32, 96, 64)), host(zeros(Float32, 96, 16)), host(zeros(Float32, 32, 64))
+        y, ws, xs = host_array(zeros(Float32, 96, 64)), host_array(zeros(Float32, 96, 16)), host_array(zeros(Float32, 32, 64))
         report(f, args...) = sprint(io -> nt.report(io, f, args...; grid = (4,)))
         moved = report(MovedLoads.used!, y, ws, xs, nt.Constant(:read), nt.Constant((32, 16)))
         @test occursin("moved before loop 1: its tile is the same in every iteration, and is loaded once", moved)
         @test !occursin("the same tile", moved) && !occursin("stays in loop", moved)
-        stays = report(MovedLoads.turns!, y, ws, xs, host(zeros(Int8, 32, 64)), host(zeros(Int8, 32, 16)), nt.Constant((32, 16)))
+        stays = report(MovedLoads.turns!, y, ws, xs, host_array(zeros(Int8, 32, 64)), host_array(zeros(Int8, 32, 16)), nt.Constant((32, 16)))
         @test occursin("stays in loop 3, where its tile is the same in every iteration: before that loop its tile is in use", stays)
         @test occursin("a core would need 16448 bytes of memory for 14400 now", stays)
         @test occursin("the same tile 3 times in loop 3", stays) && !occursin("moved before", stays)
-        shared = report(MovedLoads.used!, xs, host(zeros(Float32, 32, 16)), xs, nt.Constant(:read), nt.Constant((32, 16)))
+        shared = report(MovedLoads.used!, xs, host_array(zeros(Float32, 32, 16)), xs, nt.Constant(:read), nt.Constant((32, 16)))
         @test occursin("stays in loop 1", shared) && occursin("two arrays of the call may share a buffer", shared)
     end
 
@@ -395,11 +396,8 @@ end
     end
 end
 
-include("npu_present.jl")
-
 if npu_present()
     @testset "moved loads on the NPU" begin
-        quiet(f) = redirect_stdio(f; stdout = devnull, stderr = devnull)
         rng = Xoshiro(11)
         # A dense layer with the load in the loop, moved by the compiler and by hand.
         for (T, S, K) in ((BFloat16, Float32, 128), (Int8, Int32, 72)), (M, N) in ((96, 64), (100, 40))

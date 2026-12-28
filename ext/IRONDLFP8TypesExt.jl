@@ -25,10 +25,11 @@ for (F8, format) in FORMATS
 
     # The package's conversions of single numbers go to the intrinsic whose
     # lowering says that a microfloat has none (see `IRON.STANDARD_FLOATS` for why
-    # the loop is here).
+    # the loop is here). The methods are written for the type of the type:
+    # Julia 1.14 takes no type that is put into the code as the name of a function.
     for F in IRON.STANDARD_FLOATS
-        @eval Base.Experimental.@overlay IRON.IRONMethodTable $F(x::$F8) = IRON.convert_float(x, $F)
-        @eval Base.Experimental.@overlay IRON.IRONMethodTable $F8(x::$F) = IRON.convert_float(x, $F8)
+        @eval Base.Experimental.@overlay IRON.IRONMethodTable (::Type{$F})(x::$F8) = IRON.convert_float(x, $F)
+        @eval Base.Experimental.@overlay IRON.IRONMethodTable (::Type{$F8})(x::$F) = IRON.convert_float(x, $F8)
     end
 end
 

@@ -26,7 +26,8 @@ vstore!
 vbroadcast
 vconvert
 vsrs
-Base.:>>(::Vec{N, T}, ::Integer) where {N, T}
+Base.:>>(::Vec, ::Integer)
+Base.:<<(::Vec, ::Integer)
 vfma
 vwindow
 vlt

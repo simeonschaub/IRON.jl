@@ -4,6 +4,8 @@
 #
 #     julia --project=test test/tile.jl
 
+@isdefined(IRON_TEST_SETUP) || include("setup.jl")
+
 using IRON
 import IRON.NPUTile as nt
 using BFloat16s: BFloat16
@@ -1514,8 +1516,7 @@ end
 
     @testset "the errors of a first kernel" begin
         # Arrays without a device buffer: nothing here is launched.
-        on_host(A::Array{T, N}) where {T, N} = NPUArray{T, N}(nothing, A)
-        y, x = on_host(zeros(BFloat16, 64, 64)), on_host(zeros(BFloat16, 64, 64))
+        y, x = host_array(BFloat16, 64, 64), host_array(BFloat16, 64, 64)
         # A kernel with its tile sizes written into it and no grid is run as
         # a program is, on the host.
         for launch in (() -> @npu(TileKernels.fixed_tiles!(y, x)), () -> nt.report(devnull, TileKernels.fixed_tiles!, y, x))
@@ -1574,8 +1575,7 @@ end
 end
 
 @testset "structs as arguments of a tile kernel" begin
-    host(T, dims...) = NPUArray{T, length(dims)}(nothing, zeros(T, dims...))
-    y, W, b, x = host(BFloat16, 64, 64), host(BFloat16, 64, 64), host(BFloat16, 64), host(BFloat16, 64, 64)
+    y, W, b, x = host_array(BFloat16, 64, 64), host_array(BFloat16, 64, 64), host_array(BFloat16, 64), host_array(BFloat16, 64, 64)
     tiles = nt.Constant((64, 4, 64))
     relu = TileKernels.relu
     called(f, args...) = IRON.tile_call(f, args; grid = (16,))
@@ -1613,11 +1613,10 @@ end
 end
 
 @testset "matrices in low precision in a tile kernel" begin
-    host(A) = NPUArray{eltype(A), ndims(A)}(nothing, collect(A))
-    quantized(T, W) = QuantizedMatrix{T}(host(parent(IRON.chunk_storage(T, W))), size(W))
+    quantized(T, W) = QuantizedMatrix{T}(host_array(parent(IRON.chunk_storage(T, W))), size(W))
     F4, F6 = Microfloats.Float4_E2M1FN, Microfloats.Float6_E2M3FN
     call(W, dims, tiles) = IRON.tile_call(
-        TileKernels.any_product!, (host(zeros(Float32, dims[1], 40)), W, host(zeros(BFloat16, dims[2], 40)), Float32, nt.Constant(tiles)); grid = (10,),
+        TileKernels.any_product!, (host_array(zeros(Float32, dims[1], 40)), W, host_array(zeros(BFloat16, dims[2], 40)), Float32, nt.Constant(tiles)); grid = (10,),
     )
     # One tile is whole chunks, and one transfer.
     for (T, bytes) in ((Packed{F4}, 32), (Packed{F6}, 48), (MX{F6}, 50)), rows in (128, 160, 97)
@@ -1638,7 +1637,7 @@ end
     # So it is where the result is stored in another loop than the weights are loaded in.
     for rows in (300, 320 - 32)
         W = quantized(MX{F6}, ones(Float32, rows, 32))
-        launch = IRON.tile_call(TileKernels.held_product!, (host(zeros(Float32, rows, 40)), W, host(zeros(BFloat16, 32, 40)), nt.Constant(5)); grid = (10,))
+        launch = IRON.tile_call(TileKernels.held_product!, (host_array(zeros(Float32, rows, 40)), W, host_array(zeros(BFloat16, 32, 40)), nt.Constant(5)); grid = (10,))
         stored = only(
             m for m in IRON.plan_launch(
                     IRON.analyzed(launch); sizes = map(size, IRON.array_arguments(launch)), grid = (10,), integers = [size(W)...],
@@ -1652,19 +1651,17 @@ end
     @test occursin("a tile of one has 64 rows and a multiple of 2 columns", message(() -> call(six, (128, 96), (64, 4, 31))))
     @test occursin("a tile of 64 x 24 is not whole chunks", message(() -> call(blocks, (128, 96), (64, 4, 24))))
     @test occursin("a tile of 32 x 32 is not whole chunks", message(() -> call(blocks, (128, 96), (32, 4, 32))))
-    tiles(W, edge) = IRON.tile_call(TileKernels.decoded_tiles!, (host(zeros(BFloat16, size(W)...)), W, nt.Constant(edge), nt.Constant((64, 16))); grid = (6,))
+    tiles(W, edge) = IRON.tile_call(TileKernels.decoded_tiles!, (host_array(zeros(BFloat16, size(W)...)), W, nt.Constant(edge), nt.Constant((64, 16))); grid = (6,))
     @test occursin("load it with `edge = :overlap`", message(() -> tiles(quantized(Packed{F4}, ones(Float32, 160, 96)), :pad)))
     @test IRON.analyzed(tiles(six, :pad)) isa IRON.TileKernel
     # Groups down the columns.
-    for (A, bytes) in ((PackedArray(host(parent(pack(ones(F6, 256, 96))))), 192), (MXArray(host(parent(MXArray{F6}(ones(Float32, 1024, 96))))), 800))
+    for (A, bytes) in ((PackedArray(host_array(parent(pack(ones(F6, 256, 96))))), 192), (MXArray(host_array(parent(MXArray{F6}(ones(Float32, 1024, 96))))), 800))
         W = IRON.adapt(IRON.TileAdaptor(NPUArray[]), A)
         @test W isa nt.QuantizedTileArray && size(W) == size(A) && nt.num_tiles(W, 2, (size(A, 1), 16)) == 6
-        launch = IRON.tile_call(TileKernels.decoded_tiles!, (host(zeros(BFloat16, size(A)...)), A, nt.Constant(:pad), nt.Constant((size(A, 1), 4))); grid = (24,))
+        launch = IRON.tile_call(TileKernels.decoded_tiles!, (host_array(zeros(BFloat16, size(A)...)), A, nt.Constant(:pad), nt.Constant((size(A, 1), 4))); grid = (24,))
         bytes == 192 && @test first(only(a for a in IRON.analyzed(launch).accesses if a.kind === :load).shape) == bytes
     end
 end
-
-include("npu_present.jl")
 
 # The report with `program = true` compiles the kernel for a core every time,
 # which needs the tools and no device. So it is a test of the runs without
@@ -1672,8 +1669,7 @@ include("npu_present.jl")
 # runs with it, which hold the device and are not to build while they do.
 npu_present() || @testset "what a kernel compiles to" begin
     # Arrays without a device buffer: nothing here is launched.
-    on_host(A::Array{T, N}) where {T, N} = NPUArray{T, N}(nothing, A)
-    y, x = on_host(zeros(BFloat16, 128, 64)), on_host(zeros(BFloat16, 128, 64))
+    y, x = host_array(zeros(BFloat16, 128, 64)), host_array(zeros(BFloat16, 128, 64))
     report = sprint(io -> nt.report(io, TileExamples.layernorm!, y, x; program = true))
     # The arrays have the names of the kernel's arguments.
     @test occursin("load  x ", report) && occursin("store y ", report) && occursin("depends on nt.bid(1)", report)
@@ -1685,8 +1681,8 @@ npu_present() || @testset "what a kernel compiles to" begin
     given = sprint(io -> IRON.@device_code_tiles io = io @npu grid = (16,) TileExamples.layernorm!(y, x, nt.Constant((128, 4))))
     @test occursin("on the grid (16,)", given) && occursin("tile 128x4", given)
     # A program: every stage of it.
-    h, wb = on_host(zeros(BFloat16, 128, 64)), on_host(TileExamples.pack_dense(zeros(BFloat16, 64, 128), zeros(BFloat16, 64)))
-    y2 = on_host(zeros(BFloat16, 64, 64))
+    h, wb = host_array(zeros(BFloat16, 128, 64)), host_array(TileExamples.pack_dense(zeros(BFloat16, 64, 128), zeros(BFloat16, 64)))
+    y2 = host_array(zeros(BFloat16, 64, 64))
     stages = sprint(io -> IRON.@device_code_tiles io = io @npu TileKernels.two_layers!(h, y2, x, wb))
     @test occursin("tile kernel `layernorm!`", stages) && occursin(r"tile kernel `dense(_columns)?!`", stages)
     @test stages == sprint(io -> nt.report(io, TileKernels.two_layers!, h, y2, x, wb))
@@ -1704,7 +1700,7 @@ npu_present() || @testset "what a kernel compiles to" begin
     # The grid of a candidate is the kernel's for its tiles.
     candidates = nt.candidates(TileExamples.layernorm!, y, x; candidates = [(128, 2), (128, 16)])
     @test [(c.tiles, c.grid, c.fits) for c in candidates] == [((128, 2), (32,), true), ((128, 16), (4,), true)]
-    tall = on_host(zeros(BFloat16, 1024, 64))
+    tall = host_array(zeros(BFloat16, 1024, 64))
     wide = only(nt.candidates(TileExamples.layernorm!, tall, tall; candidates = [(1024, 16)]))
     @test !wide.fits && occursin("a core needs", wide.problem)
 end
@@ -1728,7 +1724,6 @@ if npu_present()
     end
 
     @testset "tile kernels on the NPU" begin
-        quiet(f) = redirect_stdio(f; stdout = devnull, stderr = devnull)
         rng = Xoshiro(7)
         # Small integers. The `Float32` adder of a core aligns the operand with
         # the smaller exponent to the last place of the other without guard

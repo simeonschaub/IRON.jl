@@ -2,6 +2,8 @@
 # a `Vec` (`src/device/elementwise.jl`): the MLIR they are lowered to, and what the
 # host computes with that of single numbers. `npu.jl` runs both on a core.
 
+@isdefined(IRON_TEST_SETUP) || include("setup.jl")
+
 import NNlib, SpecialFunctions
 using IRON: inverse_sqrt, logistic
 
@@ -196,6 +198,15 @@ end
             @test count("arith.muli", ir) == 1 && !occursin("arith.addi", ir)
         end
         @test count("arith.muli", lanewise(x -> x^3, Int32, 16)) == 2
+    end
+
+    # On a loop with nothing but a division in it the core compiler has failed.
+    @testset "a division alone in a loop" begin
+        for T in (Float32, BFloat16)
+            A = Tile{T, Tuple{64}}
+            compiled = quiet(() -> IRON.compile(kernel_program(OnLanes{Tuple{typeof(/)}, 16}(), A, A, A); cache = false))
+            @test !isempty(compiled.xclbin)
+        end
     end
 
     @testset "a kernel that always throws" begin
