@@ -497,18 +497,20 @@ end
 
 @testset "lists of launches are forgotten with the plans" begin
     r = Recorder()
-    world = Base.get_world_counter()
-    entry = IRON.Entry(world, IRON.FORGOTTEN[], nothing, Any[], Int[], IRON.EntryLaunch[], false)
-    @test IRON.is_entry_of(entry, r, world, nothing)
+    key = IRON.ListKey(r, nothing)
+    @test isequal(key, IRON.ListKey(r, nothing)) && isequal(copy(key), key) && hash(copy(key)) == hash(key)
     # Launches made in the scope of a shared design are not those of another scope.
-    @test !IRON.is_entry_of(entry, r, world, (1, UInt[]))
+    @test !isequal(key, IRON.ListKey(r, (1, UInt[])))
     # Nor are those for other columns of the array, or without tile kernels over its rows.
     mode() = IRON.list_mode(IRON.SCOPE[])
     usual = mode()
     @test isequal(usual, mode()) && !isequal(usual, IRON.with_options(mode; apart = true))
+    # An option that is not given is that of the scope around.
+    options(; given...) = IRON.with_options(() -> IRON.with_options(() -> IRON.SCOPE[].options; given...); apart = true)
+    @test options(form = nothing).apart === true && options(apart = nothing).apart === nothing
     @test all(s -> !isequal(usual, Base.ScopedValues.with(mode, s)), (IRON.TILE_ROWS => false, IRON.TILE_COLUMNS => 4))
     IRON.empty_plans!()
-    @test !IRON.is_entry_of(entry, r, world, nothing)
+    @test !isequal(key, IRON.ListKey(r, nothing))
 end
 
 # The result of `f()` and the lists of its stages, which are not launched.
@@ -712,6 +714,29 @@ end
     return BFloat16.(V * x)
 end
 
+@fuse function pass_stops!(y, W, x, stops)
+    y .= BFloat16.(W * x)
+    stops && error("it stops")
+    return y
+end
+
+@testset "`stage_lists` leaves the arrays as they are" begin
+    y, W, x = host_array(BFloat16, 8, 4), host_array(BFloat16, 8, 8), host_array(BFloat16, 8, 4)
+    @test IRON.undefine!(y, "a failed launch") === nothing
+    stops!(stops) = pass_stops!(y, W, x, stops)
+    for f in (() -> stops!(false), () -> mul!(y, W, x), () -> (y .= pass_relu.(W * x)))
+        @test length(statements_of(f)) == 1 && y.shared.undefined == "a failed launch"
+    end
+    IRON.undefine!(y, nothing)
+    @test_throws "it stops" statements_of(() -> stops!(true))
+    @test y.shared.undefined === nothing
+    # Results outside of a fused function are arrays of the host as well.
+    X, K = host_array(BFloat16, 8, 8, 8, 1), host_array(BFloat16, 3, 3, 8, 8)
+    for f in (() -> W * x, () -> pass_relu.(W * x), () -> copy(MatMul(W, x)), () -> NNlib.conv(X, K), () -> pass_relu.(IRON.lazy_call(NNlib.conv, X, K)))
+        @test length(statements_of(f)) == 1
+    end
+end
+
 @testset "a fused function that is called again" begin
     y, W, x = host_array(BFloat16, 8, 4), host_array(BFloat16, 8, 8), host_array(BFloat16, 8, 4)
     entries(code) = length(code.program.entries)
@@ -725,6 +750,14 @@ end
     # The array between the stages is kept, the result is new in every call.
     @test first(lists[1][1]) === first(lists[2][1]) && first_result !== second_result
     @test lists[2][2][2].args[1].b === first(lists[1][1])
+    # Those of `stage_lists` are arrays of the host, which a call that runs does
+    # not take: it makes another, which takes a device.
+    kept_arrays = task_local_storage(IRON.RECORDER_KEY).keeps[code.program]
+    held = kept_arrays.arrays[1]
+    @test held === first(lists[1][1])
+    @test IRON.stage_lists(() -> @test(IRON.kept!(kept_arrays, 1, BFloat16, size(held)) === held)) == []
+    another() = IRON.kept!(kept_arrays, 1, BFloat16, size(held))
+    npu_present() ? (@test another() !== held) : (@test_throws Exception another())
     # Other sizes are another list, and another array between the stages.
     wide = host_array(BFloat16, 8, 6)
     _, lists = pass_lists(() -> pass_kept(W, wide))
@@ -739,14 +772,13 @@ end
     pass_lists(() -> pass_two!(y, reshape(y, 8, 4), W, x))
     @test entries(two) == 2
 
-    # A call that fails leaves what it was to store without defined contents,
-    # and a call that succeeds after it defines them again.
-    @test_throws DimensionMismatch pass_lists(() -> pass_failing!(y, W, x, host_array(BFloat16, 8, 5)))
+    # A call that fails leaves what it was to store without defined contents.
+    @test_throws DimensionMismatch pass_failing!(y, W, x, host_array(BFloat16, 8, 5))
     @test occursin("threw an error first", y.shared.undefined)
     recorder = task_local_storage(IRON.RECORDER_KEY)
     @test recorder.depth == 0 && isempty(recorder.kinds) && IRON.RECORDING[] == 0
     result, lists = pass_lists(() -> pass_failing!(y, W, x, W))
-    @test y.shared.undefined === nothing && length(only(lists)) == 2 && result !== y
+    @test length(only(lists)) == 2 && result !== y
 end
 
 @testset "the tiles of a stage without an operation" begin

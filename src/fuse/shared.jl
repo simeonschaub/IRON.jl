@@ -76,13 +76,16 @@ function Planning(scope::LaunchScope)
 end
 
 """
-    with_options(f; form = nothing, apart = nothing)
+    with_options(f; form, apart)
 
-Call `f()` with its launches planned with the [`PlanOptions`](@ref) given, for
+Call `f()` with its launches planned with the [`PlanOptions`](@ref) given. An
+option that is not given is that of the scope around. Internal: for tests, and for
 measuring one choice against another.
 """
-with_options(f; options...) =
-    Base.ScopedValues.with(f, SCOPE => LaunchScope(SCOPE[].design, SCOPE[].strict, PlanOptions(; options...)))
+function with_options(f; form = SCOPE[].options.form, apart = SCOPE[].options.apart)
+    scope = SCOPE[]
+    return Base.ScopedValues.with(f, SCOPE => LaunchScope(scope.design, scope.strict, PlanOptions(; form, apart)))
+end
 
 """
     IRON.shared(f, design::SharedDesign; strict = false)

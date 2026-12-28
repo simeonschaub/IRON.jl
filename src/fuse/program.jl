@@ -272,7 +272,10 @@ const ALL_KEPT_LOCK = ReentrantLock()
 
 function kept!(k::Kept, slot::Int, ::Type{T}, dims::Dims{N}) where {T, N}
     a = @lock k.lock k.arrays[slot]
-    (a isa NPUArray{T, N} && size(a) == dims) && return a
+    # An array of the host, which a call left that only collected lists, is not
+    # for one that runs.
+    usable = a isa NPUArray{T, N} && size(a) == dims && (getfield(a, :shared).bo !== nothing || STAGE_LISTS[] !== nothing)
+    usable && return a::NPUArray{T, N}
     # Another size than the call before: the old array stays with the
     # launches that still use it.
     a = fresh_array(T, dims)

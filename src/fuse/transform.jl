@@ -28,7 +28,8 @@ const LISTS_LOCK = ReentrantLock()
 
 Call `f(args...)` without launching anything, and return the lists that its fused
 functions and stores make, each as its stages, `(destination, expression)`. It
-needs no device: new arrays are arrays of the host, and nothing is stored into any.
+needs no device: new arrays are arrays of the host. Nothing is stored into any
+array, and one that could not be read before cannot be read after.
 """
 function stage_lists(f, args...)
     lists = Any[]
@@ -513,12 +514,8 @@ function run_entry!(entry::Entry, r::Recorder)
     # A list of stages that store into arrays without elements has no
     # launches either (see `computes_nothing`).
     lists = STAGE_LISTS[]
-    if lists !== nothing || isempty(entry.launches)
-        stages = recorded_stages(r)
-        foreach(((dest, _),) -> undefine!(dest, nothing), stages)
-        lists === nothing || @lock LISTS_LOCK push!(lists, stages)
-        return nothing
-    end
+    lists === nothing || return @lock LISTS_LOCK (push!(lists, recorded_stages(r)); nothing)
+    isempty(entry.launches) && foreach(((dest, _),) -> undefine!(dest, nothing), recorded_stages(r))
     for l in entry.launches
         entry.fallback && count_fallback!()
         @lock l.lock try
@@ -690,8 +687,8 @@ end
 # Mark what the stages that `r` holds were to store as without defined contents.
 function abandon_recorded!(r::Recorder)
     r.busy && return nothing
-    # A dry run computes nothing, so its arrays hold what they held.
-    dry_run() && return nothing
+    # A dry run and `stage_lists` compute nothing, so the arrays hold what they held.
+    (dry_run() || STAGE_LISTS[] !== nothing) && return nothing
     stages = try
         recorded_stages(r)
     catch

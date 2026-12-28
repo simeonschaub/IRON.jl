@@ -50,7 +50,7 @@ function choices(op::Operation, dest::NPUArray, f::StageFunction, asked::Asked)
     applies_function(op) && return StageChoice[StageChoice(TileCall[tile_call(kernel(op), (dest, given..., f))])]
     f isa StageFunction{Result} && return StageChoice[StageChoice(TileCall[tile_call(kernel(op), (dest, given...))])]
     ndims(dest) == 2 || error("IRON: the expression around an operation whose kernel takes no function is one over matrices")
-    result = _npu_empty(eltype(op), size(op))
+    result = array_like(dest, eltype(op), size(op))
     calls = TileCall[tile_call(kernel(op), (result, given...)), tile_call(elementwise!, (dest, result, f))]
     return StageChoice[StageChoice(calls, NPUArray[result])]
 end
@@ -59,6 +59,11 @@ function choices(first::NPUArray, dest::NPUArray, f::StageFunction, asked::Asked
     ndims(dest) == 2 || error("IRON: a broadcast over `NPUArray`s without an operation is one over matrices")
     return StageChoice[StageChoice(TileCall[tile_call(elementwise!, (dest, first, f))])]
 end
+
+# An array between the calls of a stage that stores into `dest`: one without a
+# buffer on the device if `dest` has none.
+array_like(dest::NPUArray, ::Type{T}, dims::Dims{N}) where {T, N} =
+    getfield(dest, :shared).bo === nothing ? NPUArray{T, N}(nothing, Array{T}(undef, dims)) : _npu_empty(T, dims)
 
 # What a stage is for a message.
 stage_name(op::Operation) = "`$(nameof(typeof(op)))`"
@@ -110,7 +115,7 @@ end
 function stage_steps(dest::NPUArray, @nospecialize(x), alone::Bool)
     found = stage_choices(dest, x, Asked(; alone))
     found === nothing || return Any[(dest, x, first(found))], nothing
-    spare = getfield(dest, :shared).bo === nothing ? typeof(dest)(nothing, similar(getfield(dest, :data))) : _npu_empty(eltype(dest), size(dest))
+    spare = array_like(dest, eltype(dest), size(dest))
     copy = Broadcast.instantiate(Broadcast.broadcasted(identity, spare))
     asked = Asked(; alone = false)
     return Any[(spare, x, first(stage_choices(spare, x, asked))), (dest, copy, first(stage_choices(dest, copy, asked)))], spare
