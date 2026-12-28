@@ -2,6 +2,8 @@
 # packages: compiled code of the compilers that a method of another package
 # does not end (`latest_string`). None of them needs the toolchain or an NPU.
 
+@isdefined(IRON_TEST_SETUP) || include("setup.jl")
+
 using IRON
 using Test
 

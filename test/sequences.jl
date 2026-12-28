@@ -3,32 +3,13 @@
 # with those of a full build of its program. That runs aiecc and Peano, and nothing
 # here needs an NPU; `npu.jl` runs a sequence on one.
 
-const Words = Tile{Int32, Tuple{256}}
-
-function add_one_words(a, b)
-    for i in 1:256
-        b[i] = a[i] + Int32(1)
-    end
-    return nothing
-end
+@isdefined(IRON_TEST_SETUP) || include("setup.jl")
 
 function add_two_words(a, b)
     for i in 1:256
         b[i] = a[i] + Int32(2)
     end
     return nothing
-end
-
-# The same design for host buffers of `n` words: the worker takes an object at a
-# time, as many as the host sends.
-function add_one_words_program(n; drain = true, names = ("in", "out"), kernel = add_one_words, depth = 2)
-    of_in = ObjectFifo{Words}(names[1]; depth)
-    of_out = ObjectFifo{Words}(names[2])
-    rt = Runtime()
-    start!(rt, Worker(kernel, [consumer(of_in), producer(of_out)]))
-    fill!(rt, producer(of_in), 1)
-    drain && drain!(rt, consumer(of_out), 2)
-    return Program(npu2, rt, [Tile{Int32, Tuple{n}}, Tile{Int32, Tuple{n}}])
 end
 
 @testset "runtime sequences for another program's design" begin
@@ -95,7 +76,6 @@ end
         @test occursin("\"input_with_addresses.mlir\"", kept.manifest)
         @test kept.insts == "insts.bin"
         @test !occursin(r"--tmpdir=/|--checkpoint|--cut", kept.manifest)
-        quiet(f) = redirect_stdio(f; stdout = devnull, stderr = devnull)
         # The manifest names the toolchain where it was when the design was
         # built. A checkpoint from a depot that has moved is resumed with the
         # toolchain where it is now; paths that are no artifact's stay.

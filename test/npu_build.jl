@@ -5,8 +5,8 @@
 #
 #     julia --project=test test/npu_build.jl [files of tests...]
 #
-# Without arguments the file is `npu.jl`; `tile.jl`, `tile_motion.jl`,
-# `stream.jl` and `wrap.jl` have tests on the NPU as well.
+# Without arguments the file is `npu.jl`; `tile.jl`, `tile_examples.jl`,
+# `tile_motion.jl`, `stream.jl` and `wrap.jl` have tests on the NPU as well.
 
 using IRON
 using Test
@@ -14,9 +14,17 @@ using Test
 ENV["IRON_TEST_NPU"] = "build"
 isdir("/dev/accel") && !isempty(readdir("/dev/accel")) && error("hide the device from this process: it would be opened")
 
+# The functions of IRON that open the device or launch on it get methods
+# here that do neither. Each of them takes the place of a method of IRON only
+# while it has the signature and the keywords of that method.
+const REPLACED = (:_npu_empty, :_npu_wrap, :launch_design!, :run_sequence!)
+signatures(name::Symbol) = Set((m.sig, sort!(Base.kwarg_decl(m))) for m in methods(getfield(IRON, name)))
+const SIGNATURES = Dict(name => signatures(name) for name in REPLACED)
+
 @eval IRON begin
     _npu_empty(::Type{T}, dims::Dims{N}) where {T, N} = NPUArray{T, N}(nothing, zeros(T, dims))
-    _npu_wrap(A::Array{T, N}) where {T, N} = NPUArray{T, N}(SharedBuffer(nothing; wrapped = true), reshape(A, size(A)), A)
+    _npu_wrap(A::Array{T, N}) where {T, N} =
+        NPUArray{T, N}(SharedBuffer(nothing; wrapped = true, memory = memory_range(A)), reshape(A, size(A)), A)
     function launch_design!(
             c::CompiledProgram, arrays::Vector{Any}, writes::AbstractVector{Bool}, reads::AbstractVector{Bool};
             sync::Bool = false, async::Bool = true, reason::AbstractString = LAUNCH_FAILED,
@@ -31,6 +39,13 @@ isdir("/dev/accel") && !isempty(readdir("/dev/accel")) && error("hide the device
         check_host_access()
         return nothing
     end
+end
+
+for name in REPLACED
+    signatures(name) == SIGNATURES[name] || error(
+        "`IRON.$name` has another signature or other keywords than the method that `test/npu_build.jl` \
+        replaces it with, so the tests would open the device or launch on it: change the method here as in IRON"
+    )
 end
 
 # A test set that fails is expected: only what was built counts.

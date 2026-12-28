@@ -2,6 +2,8 @@
 # and type rules, and what of RegionIR it relies on. None of them needs the
 # toolchain or an NPU.
 
+@isdefined(IRON_TEST_SETUP) || include("setup.jl")
+
 using IRON: RegionIR
 using IRON.RegionIR: @k_str
 using IRON: Arr, NPUTypes, lanes, build_map!, BodyArgument, BodyLiteral, BodyCall, IRONInterpreter
@@ -21,25 +23,6 @@ function stored_or_not!(y, W, x, stored::Int)
 end
 
 fuse_relu(x) = max(x, zero(x))
-
-# Whether `sequence` waits for the transfers of every channel in the order in which they were
-# started, for all of them, and never has more buffer descriptors in use than a shim tile has.
-function waits_in_order(sequence)
-    outstanding = Dict{String, Vector{IRON.Transfer}}()
-    in_order, most = true, 0
-    for op in sequence
-        if op isa IRON.Transfer
-            push!(get!(() -> IRON.Transfer[], outstanding, op.endpoint.fifo.name), op)
-            column = last(op.endpoint.fifo.name)
-            most = max(most, sum(length(t.parts) for (name, ts) in outstanding if last(name) == column for t in ts))
-        else
-            queue = outstanding[op.transfer.endpoint.fifo.name]
-            op isa IRON.Await && (in_order &= first(filter(t -> t.wait, queue)) === op.transfer)
-            filter!(t -> t !== op.transfer, queue)
-        end
-    end
-    return in_order && all(isempty, values(outstanding)) && most <= IRON.SHIM_DESCRIPTORS
-end
 
 # `relu.(x .+ b)` and `x ./ sum(x; dims = 1)` of an input, built by hand.
 function sample_function(; scale = 2.0f0)

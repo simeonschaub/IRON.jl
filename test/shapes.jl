@@ -4,6 +4,8 @@
 # The host-side checks need neither the toolchain nor an NPU; the ones that
 # build a design run aiecc.
 
+@isdefined(IRON_TEST_SETUP) || include("setup.jl")
+
 using IRON:
     splice_sequence, generate_sequence,
     Descriptors, issue!, ready!, retire!, shim_columns,
@@ -174,17 +176,19 @@ end
         write(joinpath(dir, "peano-opted_core.s"), table)
         @test occursin("`j p5` goes to an address from a register, line 3 of", IRON.unfollowed_jumps_message(dir))
     end
-    @test IRON.modes_key(("a",)) != IRON.ObjCache.keyhash(1, join(IRON.MODE_FLAGS, '\0'), "a")
     # The flags of `aiecc` that reach `llc`, in each way of writing them.
     @test IRON.llc_flags(String[])[1] == "-O2"
-    @test IRON.llc_flags(["--O3"])[1] == IRON.llc_flags(["-O3"])[1] == "-O3"
+    for flags in (["-O0"], ["--O0"], ["-O=0"], ["--O=0"], ["-O", "0"], ["-O3", "--O", "0"])
+        @test IRON.llc_flags(flags) == ["-O0"; IRON.LLC_FLAGS]
+    end
+    @test IRON.llc_flags(["--Xllc", "-O3"]) == ["-O2"; IRON.LLC_FLAGS; "-O3"]
     for flags in (["--Xllc=--a=0", "-Xllc=--b"], ["--Xllc", "--a=0", "-Xllc", "--b"])
         @test IRON.llc_flags(flags) == ["-O2"; IRON.LLC_FLAGS; "--a=0"; "--b"]
     end
     # Two intrinsics that are one instruction: which of them an instruction is cannot be told.
     both = call("I512.v16.acc64.srs") * call("I512.v32.acc32.srs")
     @test found("\t$(set(1))\n$wide\n", both) == [("vsrs.2x x3, cml1, s0, srssign1", nothing, ["1"])]
-    # The cores of a build, by the assembly that the lock check leaves next to their code.
+    # The cores of a build, by the assembly that is next to their code.
     mktempdir() do dir
         triple = "target triple = \"aie2p\"\n"
         write(joinpath(dir, "peano-opted_core.ll"), triple * ir)
@@ -239,7 +243,6 @@ end
         # design, in any session, throws it without running `aiecc`, which
         # would write its log. This needs aiecc and Peano, not an NPU. The
         # design differs from run to run, so that each run builds it.
-        quiet(f) = redirect_stdio(f; stdout = devnull, stderr = devnull)
         program = too_much_code_program()
         function overflow_of(; kwargs...)
             dir = mktempdir()

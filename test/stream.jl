@@ -1,9 +1,11 @@
 # Asynchronous launches: what waits for what, the syncs of the caches, errors at the
 # wait and work kept alive. The first testsets run on the host, with a device of
 # their own (`FakeRun`, `FakeBuffer`); the last ones run on the NPU when the machine
-# has one (see `npu_present.jl`).
+# has one (see `npu_present` in `setup.jl`).
 #
 #     julia --project=test test/stream.jl
+
+@isdefined(IRON_TEST_SETUP) || include("setup.jl")
 
 using IRON
 import IRON.NPUTile as nt
@@ -12,7 +14,6 @@ using NNlib: NNlib, conv, relu
 using Random: Xoshiro
 using Test
 
-include("npu_present.jl")
 include("stream_designs.jl")
 
 # Whether the address `p` is in memory of this process.
@@ -654,7 +655,6 @@ end
 
 if npu_present()
     @testset "asynchronous launches on the NPU" begin
-        quiet(f) = redirect_stdio(f; stdout = devnull, stderr = devnull)
         designs = map(stream_design, STREAM_FUNCTIONS)
         (; one, two, long) = designs
         x0 = rand(Xoshiro(1), Int32(-1000):Int32(1000), 1024)

@@ -1,3 +1,5 @@
+@isdefined(IRON_TEST_SETUP) || include("setup.jl")
+
 function while_upto!(a::Buf, b::Buf)
     n = Int(a[1])
     i = 1

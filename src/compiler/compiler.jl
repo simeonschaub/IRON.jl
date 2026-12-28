@@ -225,9 +225,9 @@ end
 # itself, which does not reach the element types `mlir_eltype` adds (FP8 among
 # them), so the attribute is built against an explicit type instead. MLIR rounds
 # the double to the target format.
-# Inferred for a number of any type: for a float of some type, the call of
-# `mlir_eltype` would be resolved to the methods there are, and the extensions
-# add theirs.
+# Compiled once for numbers of every type. Compiled for one float type, it would
+# depend on the methods that `mlir_eltype` has then, and an extension that adds one
+# would invalidate it.
 Base.@nospecializeinfer function float_or_int_attr(ctx::IR.Context, @nospecialize(v))
     type = mlir_type(ctx, typeof(v))
     if !(v isa AbstractFloat)

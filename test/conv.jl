@@ -3,11 +3,13 @@
 # as the cores read them and the design. None of them needs the toolchain or an
 # NPU.
 
+@isdefined(IRON_TEST_SETUP) || include("setup.jl")
+
 using IRON: Conv, Pooled, Statement, ConvKernel, ConvStyle, lazy_call,
     fuse_conv, conv_geometry, pack_conv_weights!,
     weight_columns, CORE_MEMORY,
     access_pattern
-using NNlib: conv, maxpool, DenseConvDims
+using NNlib: conv, maxpool, relu, DenseConvDims
 
 # The function that the lazy expression `f(c)` is of a convolution `c`, as the
 # cores apply it.

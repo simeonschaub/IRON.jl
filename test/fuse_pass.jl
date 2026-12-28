@@ -1,11 +1,10 @@
 # Tests for `@fuse` as a pass over typed code (`src/fuse/program.jl`). None of
 # them needs the toolchain or an NPU: the stages are written to a list and not run.
 
+@isdefined(IRON_TEST_SETUP) || include("setup.jl")
+
 using IRON: Recorder, Kept, compile_fused
 
-include("npu_present.jl")
-
-pass_array(T, dims...) = NPUArray{T, length(dims)}(nothing, zeros(T, dims...))
 pass_relu(x) = max(x, zero(x))
 # A helper that is no fused function itself.
 pass_layer(W, x, b) = pass_relu.(W * x .+ b)
@@ -81,7 +80,7 @@ end
 @noinline call_compiled_code(call::C, f::F, r::Recorder, args::Tuple) where {C, F} = call(f, r, 0, args)
 
 @testset "@fuse as a pass over typed code" begin
-    y, W, x, b = pass_array(BFloat16, 8, 4), pass_array(BFloat16, 8, 16), pass_array(BFloat16, 16, 4), pass_array(BFloat16, 8)
+    y, W, x, b = host_array(BFloat16, 8, 4), host_array(BFloat16, 8, 16), host_array(BFloat16, 16, 4), host_array(BFloat16, 8)
     code = compile_fused(pass_dense!, typeof((y, W, x, b)))
     # The product, the helper's broadcast and the caller's are one stage.
     @test length(code.stages) == 1
@@ -120,8 +119,8 @@ end
     end
 
     # A stage in a loop is an error: a function is one list of stages.
-    Ws, bs = [pass_array(BFloat16, 16, 16) for _ in 1:3], [pass_array(BFloat16, 16) for _ in 1:3]
-    y2 = pass_array(BFloat16, 16, 4)
+    Ws, bs = [host_array(BFloat16, 16, 16) for _ in 1:3], [host_array(BFloat16, 16) for _ in 1:3]
+    y2 = host_array(BFloat16, 16, 4)
     @test_throws r"the stage at .*fuse_pass.jl:\d+.* is in a loop" compile_fused(pass_layers!, typeof((y2, x, Ws, bs)))
 
     # A type that is an argument is known to the pass.
@@ -131,9 +130,9 @@ end
 
     # An array that only stages use is kept, the one that is returned is not;
     # one that a store gives on to the caller is not either.
-    chain = compile_fused(pass_chain, typeof((W, x, pass_array(BFloat16, 8, 8))))
+    chain = compile_fused(pass_chain, typeof((W, x, host_array(BFloat16, 8, 8))))
     @test occursin("kept = true", chain.stages[1]) && occursin("kept = false", chain.stages[2]) && chain.slots == 3
-    given_on = compile_fused(pass_given_on, typeof((W, x, pass_array(BFloat16, 8, 8))))
+    given_on = compile_fused(pass_given_on, typeof((W, x, host_array(BFloat16, 8, 8))))
     @test occursin("kept = false", given_on.stages[1]) && occursin("into = true", given_on.stages[end])
 
     # The sums of the columns are part of the stage of the product, which is
@@ -160,16 +159,16 @@ end
     # A function that is computed with a product cannot be split from it: a
     # product that does not take the expression for its sizes is an error
     # that names the line.
-    refused = compile_fused(pass_refused!, typeof((pass_array(Float32, 8, 4), W, x, pass_array(BFloat16, 8, 4))))
+    refused = compile_fused(pass_refused!, typeof((host_array(Float32, 8, 4), W, x, host_array(BFloat16, 8, 4))))
     @test occursin("IRON.Whole", refused.lowered)
     rr = Recorder()
     rr.kept = Kept(refused.slots)
     @test_throws r"the stage at .*fuse_pass.jl:\d+ cannot run with arrays of these sizes" call_compiled_code(
-        refused.call, pass_refused!, rr, (pass_array(Float32, 8, 4), W, x, pass_array(BFloat16, 8, 4)),
+        refused.call, pass_refused!, rr, (host_array(Float32, 8, 4), W, x, host_array(BFloat16, 8, 4)),
     )
 
     # `reshape` of an array makes another one on its buffer and reads nothing.
-    h3, x2 = pass_array(BFloat16, 8, 8), pass_array(BFloat16, 16, 8)
+    h3, x2 = host_array(BFloat16, 8, 8), host_array(BFloat16, 16, 8)
     reshaped = compile_fused(pass_reshaped!, typeof((y, h3, W, x2, b)))
     @test length(reshaped.stages) == 2 && occursin("IRON.reshaped", reshaped.lowered)
     rs = Recorder()
@@ -178,7 +177,7 @@ end
     @test length(rs.kinds) == 2 && size(rs.arrays[end - 1]) == (16, 4)
     # Its check of the size, which only throws, is not between two stages
     # that belong together: the sum of two products stays one stage.
-    summed = compile_fused(pass_reshaped_sum!, typeof((h3, h3, h3, h3, pass_array(BFloat16, 16, 4))))
+    summed = compile_fused(pass_reshaped_sum!, typeof((h3, h3, h3, h3, host_array(BFloat16, 16, 4))))
     @test length(summed.stages) == 1 && occursin("IRON.reshaped", summed.lowered)
 
     # A call of code that is not about arrays stays a call.
@@ -190,8 +189,8 @@ end
     @test rn.floats == Float32[6]
 
     # A type among the arguments of a broadcast is part of the stage's type.
-    W8, x8, b32 = pass_array(Int8, 8, 16), pass_array(Int8, 16, 4), pass_array(Int32, 8)
-    y8 = pass_array(Int8, 8, 4)
+    W8, x8, b32 = host_array(Int8, 8, 16), host_array(Int8, 16, 4), host_array(Int32, 8)
+    y8 = host_array(Int8, 8, 4)
     quantized = compile_fused(pass_quantized!, typeof((y8, W8, x8, b32, 4)))
     @test occursin("f = p -> shift_round_saturate(Int8, pass_relu(p + %), %)", text(only(quantized.stages)))
     r8 = Recorder()
@@ -200,7 +199,7 @@ end
     @test occursin("RefValue{Type{Int8}}", string(only(r8.kinds)))
 
     two = let
-        IRON.fused_code(pass_fused_two, W, pass_array(BFloat16, 8, 8), x, b)
+        IRON.fused_code(pass_fused_two, W, host_array(BFloat16, 8, 8), x, b)
     end
     @test length(two.stages) == 2 && occursin("kept = true", two.stages[1])
 
@@ -244,7 +243,7 @@ pass_shadowed(n) = n
     raw = expansion.args[2]
     @test Meta.isexpr(raw, :->) && raw.args[1] == :((y, W, x, b)) && expansion.args[3:end] == [:y, :W, :x, :b]
 
-    y, W, x, b = pass_array(BFloat16, 8, 4), pass_array(BFloat16, 8, 16), pass_array(BFloat16, 16, 4), pass_array(BFloat16, 8)
+    y, W, x, b = host_array(BFloat16, 8, 4), host_array(BFloat16, 8, 16), host_array(BFloat16, 16, 4), host_array(BFloat16, 8)
     function asked(f)
         raw = Ref{Any}(nothing)
         Base.ScopedValues.with(f, IRON.FUSED_RAW => raw)
@@ -261,7 +260,7 @@ pass_shadowed(n) = n
     # A variable that has the name of a function of the module and is assigned
     # twice is passed like any other, and not captured in a box.
     let
-        pass_shadowed = pass_array(BFloat16, 8, 4)
+        pass_shadowed = host_array(BFloat16, 8, 4)
         pass_shadowed = W
         g, given = (() -> asked(() -> @fuse y .= BFloat16.(pass_shadowed * x)))()
         @test given === (y, W, x) && fieldcount(typeof(g)) == 0
@@ -282,7 +281,7 @@ pass_shadowed(n) = n
     # defined contents, as a run of statements that fails does: here for want
     # of a device.
     if !npu_present()
-        square, c33 = pass_array(BFloat16, 33, 33), pass_array(Float32, 33, 33)
+        square, c33 = host_array(BFloat16, 33, 33), host_array(Float32, 33, 33)
         let
             @test_throws "an error of planning the stage at" @fuse c33 .= square * square
         end
@@ -306,8 +305,8 @@ pass_summed_normed!(y, A, x, B, z) = (y .= BFloat16.(layernorm(A * x .+ B * z));
 pass_mixed!(y, A, x, W8, x8) = (y .= Float32.(A * x .+ W8 * x8); y)
 
 @testset "sums of operations in a stage" begin
-    y, A, x, b = pass_array(BFloat16, 8, 4), pass_array(BFloat16, 8, 16), pass_array(BFloat16, 16, 4), pass_array(BFloat16, 8)
-    B, z = pass_array(BFloat16, 8, 32), pass_array(BFloat16, 32, 4)
+    y, A, x, b = host_array(BFloat16, 8, 4), host_array(BFloat16, 8, 16), host_array(BFloat16, 16, 4), host_array(BFloat16, 8)
+    B, z = host_array(BFloat16, 8, 32), host_array(BFloat16, 32, 4)
     text(stage) = replace(stage, r"%\d+" => "%")
     summed = compile_fused(pass_summed!, typeof((y, A, x, B, z, b)))
     @test occursin("of = (% * %) + (% * %), f = p -> BFloat16(pass_relu(p + %)), into = true", text(only(summed.stages))) ||
@@ -323,8 +322,8 @@ pass_mixed!(y, A, x, W8, x8) = (y .= Float32.(A * x .+ W8 * x8); y)
     normed = compile_fused(pass_summed_normed!, typeof((y, A, x, B, z)))
     @test length(normed.stages) == 1 && occursin("f = p -> BFloat16(layernorm(p; eps = 1.0f-5))", only(normed.stages))
     # Operations that do not take each other stay a stage each.
-    @test !IRON.adds(typeof(IRON.MatMul(A, x)), typeof(IRON.MatMul(pass_array(Int8, 8, 16), pass_array(Int8, 16, 4))))
-    mixed = compile_fused(pass_mixed!, typeof((pass_array(Float32, 8, 4), A, x, pass_array(Int8, 8, 16), pass_array(Int8, 16, 4))))
+    @test !IRON.adds(typeof(IRON.MatMul(A, x)), typeof(IRON.MatMul(host_array(Int8, 8, 16), host_array(Int8, 16, 4))))
+    mixed = compile_fused(pass_mixed!, typeof((host_array(Float32, 8, 4), A, x, host_array(Int8, 8, 16), host_array(Int8, 16, 4))))
     @test length(mixed.stages) == 2
 end
 
@@ -340,7 +339,7 @@ pass_doubled(x) = 2 * x
 pass_twiced!(y, x, s) = (y .= pass_doubled.(PassTwice(x) .* s); y)
 
 @testset "methods for planning that are defined again" begin
-    y, x = pass_array(Float32, 8, 4), pass_array(Float32, 8, 4)
+    y, x = host_array(Float32, 8, 4), host_array(Float32, 8, 4)
     args = (y, x, 0.5f0)
     # What a call does: the code of the signature, made again if it is not right any more.
     code_of(f, args) = IRON.compiled_code(IRON.code_slot(Tuple{typeof(f), IRON.types_of(args)}), f, args)
@@ -386,7 +385,7 @@ function pass_allocates(W, x, n)
 end
 
 @testset "arrays made in a fused function" begin
-    y, W, x = pass_array(BFloat16, 8, 4), pass_array(BFloat16, 8, 16), pass_array(BFloat16, 16, 4)
+    y, W, x = host_array(BFloat16, 8, 4), host_array(BFloat16, 8, 16), host_array(BFloat16, 16, 4)
     # An array of the host is made one of the NPU where the code says so.
     uploads = compile_fused(pass_uploads!, typeof((y, W, zeros(BFloat16, 16, 4))))
     @test length(uploads.stages) == 1 && occursin("IRON.uploaded", uploads.lowered)
@@ -411,7 +410,7 @@ pass_host_rows(a, b, c, d) = size(pass_host_sum(a, b, c, d), 1)
 # Without a device: the arrays have no buffer.
 pass_on_host(A::Array{T, N}) where {T, N} = NPUArray{T, N}(nothing, A)
 @noinline function pass_host_launches(a, b)
-    y = pass_array(Float32, size(a, 1), size(b, 2))
+    y = host_array(Float32, size(a, 1), size(b, 2))
     mul!(y, pass_on_host(a), pass_on_host(b))
     return size(y, 1)
 end
@@ -436,7 +435,7 @@ end
 
 @testset "functions that make arrays of the NPU of arrays of the host" begin
     a, b = zeros(BFloat16, 128, 128), zeros(BFloat16, 128, 64)
-    x = pass_array(BFloat16, 128, 64)
+    x = host_array(BFloat16, 128, 64)
     hosts = typeof((a, b, a, b))
     stages(f, types = hosts) = (code = compile_fused(f, types); code.call === nothing ? nothing : length(code.stages))
     # The pass looks into them, whatever their size: with arrays of the host
@@ -528,7 +527,7 @@ pass_code(f, args...) = IRON.fused_code(f, args...)
 @fuse pass_called!(y, W, x) = (y .= BFloat16.(W * x); y)
 
 @testset "compiled fused code is of the session" begin
-    y, W, x = pass_array(BFloat16, 8, 4), pass_array(BFloat16, 8, 16), pass_array(BFloat16, 16, 4)
+    y, W, x = host_array(BFloat16, 8, 4), host_array(BFloat16, 8, 16), host_array(BFloat16, 16, 4)
     before = IRON.COMPILED_FUSED[]
     result, lists = pass_lists(() -> (pass_called!(y, W, x); pass_called!(y, W, x)))
     @test result === y && length(lists) == 2 && IRON.COMPILED_FUSED[] == before + 1
@@ -581,7 +580,7 @@ pass_code(f, args...) = IRON.fused_code(f, args...)
 end
 
 # Host code that a fused function calls and that is not inlined.
-const PASS_GLOBAL = pass_array(BFloat16, 16, 4)
+const PASS_GLOBAL = host_array(BFloat16, 16, 4)
 @noinline pass_poke!() = (copyto!(PASS_GLOBAL, fill(BFloat16(1), 16, 4)); nothing)
 @fuse function pass_poked!(y, W, b)
     t = W * PASS_GLOBAL
@@ -619,7 +618,7 @@ end
 end
 
 @testset "host code that a fused function calls" begin
-    y, W, x, b = pass_array(BFloat16, 8, 4), pass_array(BFloat16, 8, 16), pass_array(BFloat16, 16, 4), pass_array(BFloat16, 8)
+    y, W, x, b = host_array(BFloat16, 8, 4), host_array(BFloat16, 8, 16), host_array(BFloat16, 16, 4), host_array(BFloat16, 8)
     # A call that only computes stays a call, and no stage ends at it.
     computed = pass_code(pass_computed!, y, W, x, b, 1)
     @test length(computed.stages) == 1 && occursin("pass_steps", computed.lowered)
@@ -636,7 +635,7 @@ end
     # A check that only throws may call anything on its way.
     _, lists = pass_lists(() -> pass_checked!(y, W, x))
     @test length(only(lists)) == 1
-    @test_throws "16 rows, not 8: [8, 16]" pass_lists(() -> pass_checked!(y, W, pass_array(BFloat16, 8, 4)))
+    @test_throws "16 rows, not 8: [8, 16]" pass_lists(() -> pass_checked!(y, W, host_array(BFloat16, 8, 4)))
 end
 
 # Stages that the pass joins, where a join could change what is computed.
@@ -659,7 +658,7 @@ end
 end
 
 @testset "joins keep the values" begin
-    y, W, x = pass_array(BFloat16, 8, 4), pass_array(BFloat16, 8, 8), pass_array(BFloat16, 8, 4)
+    y, W, x = host_array(BFloat16, 8, 4), host_array(BFloat16, 8, 8), host_array(BFloat16, 8, 4)
     # A store into another array than the product reads is one stage.
     result, lists = pass_lists(() -> pass_into!(y, W, x))
     @test result === y && length(only(lists)) == 1 && first(only(only(lists))) === y
@@ -682,7 +681,7 @@ end
     @test product isa IRON.MatMul && isempty(product.more) && all(a -> a === t, sum.args[1].args)
     @test length(pass_code(pass_squared, W, x).stages) == 2
     # For `Int8` matrices too, where products are not added in one stage.
-    W8, x8 = pass_array(Int8, 8, 8), pass_array(Int8, 8, 4)
+    W8, x8 = host_array(Int8, 8, 8), host_array(Int8, 8, 4)
     _, lists = pass_lists(() -> pass_doubled_int(W8, x8))
     @test length(only(lists)) == 2 && only(lists)[1][2] isa IRON.MatMul
 end
@@ -700,10 +699,10 @@ end
 end
 
 @testset "branches that throw" begin
-    y, W, x = pass_array(BFloat16, 8, 4), pass_array(BFloat16, 8, 8), pass_array(BFloat16, 8, 4)
+    y, W, x = host_array(BFloat16, 8, 4), host_array(BFloat16, 8, 8), host_array(BFloat16, 8, 4)
     # The message of an error is made of values of any type.
     @test first(pass_lists(() -> pass_sized!(y, W, x))) === y
-    @test_throws "sizes: (8, 8) and (4, 4) in " pass_lists(() -> pass_sized!(y, W, pass_array(BFloat16, 4, 4)))
+    @test_throws "sizes: (8, 8) and (4, 4) in " pass_lists(() -> pass_sized!(y, W, host_array(BFloat16, 4, 4)))
     # Reading an array of the NPU for it is refused with the line, as it is everywhere.
     @test_throws r"the code at .*fuse_pass.jl:\d+ reads the contents of an array" pass_lists(() -> pass_shown!(y, W, x))
 end
@@ -724,7 +723,7 @@ end
 end
 
 @testset "a fused function that is called again" begin
-    y, W, x = pass_array(BFloat16, 8, 4), pass_array(BFloat16, 8, 8), pass_array(BFloat16, 8, 4)
+    y, W, x = host_array(BFloat16, 8, 4), host_array(BFloat16, 8, 8), host_array(BFloat16, 8, 4)
     entries(code) = sum(length, values(code.program.entries); init = 0)
     # The second call finds the list of the first, and writes the same stages.
     (first_result, second_result), lists = pass_lists(() -> (pass_kept(W, x), pass_kept(W, x)))
@@ -734,13 +733,13 @@ end
     @test first(lists[1][1]) === first(lists[2][1]) && first_result !== second_result
     @test lists[2][2][2].args[1].b === first(lists[1][1])
     # Other sizes are another list, and another array between the stages.
-    wide = pass_array(BFloat16, 8, 6)
+    wide = host_array(BFloat16, 8, 6)
     _, lists = pass_lists(() -> pass_kept(W, wide))
     @test entries(code) == 2 && size(first(only(lists)[1])) == (8, 6)
 
     # Which arrays share a buffer is part of a list: its launches are made
     # for arrays that do, or that do not.
-    z = pass_array(BFloat16, 8, 4)
+    z = host_array(BFloat16, 8, 4)
     two = pass_code(pass_two!, y, z, W, x)
     pass_lists(() -> (pass_two!(y, z, W, x), pass_two!(y, z, W, x)))
     @test entries(two) == 1
@@ -749,7 +748,7 @@ end
 
     # A call that fails leaves what it was to store without defined contents,
     # and a call that succeeds after it defines them again.
-    @test_throws DimensionMismatch pass_lists(() -> pass_failing!(y, W, x, pass_array(BFloat16, 8, 5)))
+    @test_throws DimensionMismatch pass_lists(() -> pass_failing!(y, W, x, host_array(BFloat16, 8, 5)))
     @test occursin("threw an error first", y.shared.undefined)
     recorder = task_local_storage(IRON.RECORDER_KEY)
     @test recorder.depth == 0 && isempty(recorder.kinds) && IRON.RECORDING[] == 0
@@ -760,7 +759,7 @@ end
 @testset "the tiles of a stage without an operation" begin
     # A broadcast over tiles computes 16 rows at a time.
     @test IRON.elementwise_rows.((1, 8, 16, 24, 64, 96, 100, 128, 784)) == (16, 16, 16, 32, 64, 48, 64, 64, 16)
-    y, x = pass_array(BFloat16, 8, 32), pass_array(Float32, 8, 32)
+    y, x = host_array(BFloat16, 8, 32), host_array(Float32, 8, 32)
     @test IRON.nt.default_tiles(IRON.elementwise!, y, x, identity) == (16, 16)
 end
 
@@ -773,7 +772,7 @@ Base.Experimental.@overlay IRON.FusedMethodTable pass_inner(n::Int) = 1.0f0
 @fuse pass_typed_host(W, x, n) = BFloat16.((W * x) .* pass_outer(n))
 
 @testset "the type of host code when it runs" begin
-    W, x = pass_array(BFloat16, 8, 8), pass_array(BFloat16, 8, 4)
+    W, x = host_array(BFloat16, 8, 8), host_array(BFloat16, 8, 4)
     @test Base.infer_effects(pass_outer, (Int,)).effect_free === Core.Compiler.ALWAYS_TRUE
     # The call has no effects, and is an error all the same.
     @test_throws r"the call of `pass_outer` at .*fuse_pass.jl:\d+ returns a Union\{Float32, Int64\} when it runs" pass_lists(() -> pass_typed_host(W, x, 0))
@@ -812,8 +811,8 @@ end
 @fuse pass_cube!(y, x) = (y .= x .+ x; y)
 
 @testset "a user's operation is planned like a product" begin
-    a, b, bias = pass_array(BFloat16, 8, 32), pass_array(BFloat16, 8, 32), pass_array(BFloat16, 8)
-    W, x = pass_array(BFloat16, 8, 8), pass_array(BFloat16, 8, 32)
+    a, b, bias = host_array(BFloat16, 8, 32), host_array(BFloat16, 8, 32), host_array(BFloat16, 8)
+    W, x = host_array(BFloat16, 8, 8), host_array(BFloat16, 8, 32)
     # A function of whole columns is computed by the cores of an operation
     # that says so, as products do; otherwise it is an error with the line,
     # and nothing of it runs on the host.
@@ -845,7 +844,7 @@ end
     end
 
     # An error of planning names the line of the stage.
-    cube, stored = pass_array(BFloat16, 4, 4, 4), pass_array(BFloat16, 4, 4, 4)
+    cube, stored = host_array(BFloat16, 4, 4, 4), host_array(BFloat16, 4, 4, 4)
     message = try
         pass_cube!(stored, cube)
         ""
@@ -857,7 +856,7 @@ end
 
 # Arrays made inside of a matrix of the host, global arrays, and a signature
 # that takes an argument apart.
-const PASS_GLOBAL_W = pass_array(BFloat16, 8, 8)
+const PASS_GLOBAL_W = host_array(BFloat16, 8, 8)
 @fuse pass_uploads(A) = (v = NPUArray(A); BFloat16.(v * v))
 @fuse pass_of_globals() = BFloat16.(PASS_GLOBAL_W * PASS_GLOBAL_W)
 @fuse pass_of_globals(n::Int) = BFloat16.(PASS_GLOBAL_W * PASS_GLOBAL_W)
@@ -870,7 +869,7 @@ end
 @fuse (m::PassModel)(x) = BFloat16.(m.W * x)
 
 @testset "every fused function goes through the pass" begin
-    W, x, b = pass_array(BFloat16, 8, 8), pass_array(BFloat16, 8, 4), pass_array(BFloat16, 8)
+    W, x, b = host_array(BFloat16, 8, 8), host_array(BFloat16, 8, 4), host_array(BFloat16, 8)
     A = zeros(BFloat16, 8, 8)
     for f in (() -> pass_uploads(A), () -> pass_of_globals(), () -> pass_of_globals(1), () -> pass_apart((W, x), b), () -> pass_apart_named((; W, x)), () -> PassModel(W)(x))
         result, lists = pass_lists(f)
@@ -908,7 +907,7 @@ end
 @fuse pass_scaled8(W, x, s) = IRON.shift_round_saturate.(Int8, (W * x) .* s, 4)
 
 @testset "numbers of a stage that a launch passes" begin
-    W8, x8 = pass_array(Int8, 8, 8), pass_array(Int8, 8, 4)
+    W8, x8 = host_array(Int8, 8, 8), host_array(Int8, 8, 4)
     _, lists = pass_lists(() -> pass_scaled8(W8, x8, Int32(16777216)))
     @test length(only(lists)) == 1
     # An `Int32` is passed by its bits, as the tile kernels take it: every one
@@ -923,7 +922,7 @@ end
         @test planned !== nothing && only(planned).floats == [1]
     end
     # A `Float64` is passed as the `Float32` next to it, by both as well.
-    _, lists = pass_lists(() -> pass_scaled(pass_array(BFloat16, 8, 8), pass_array(BFloat16, 8, 4), 0.1))
+    _, lists = pass_lists(() -> pass_scaled(host_array(BFloat16, 8, 8), host_array(BFloat16, 8, 4), 0.1))
     _, x = only(only(lists))
     @test IRON.stage_numbers(x) == [0.1f0]
     @test only(IRON.plan_stages(IRON.ProductPlanner(), only(lists), 0)).floats == [1]
@@ -943,7 +942,7 @@ end
 const PASS_FACTOR = Ref(1.0f0)
 @noinline pass_factor() = PASS_FACTOR[]
 @noinline pass_set_factor!(v::Float32) = (PASS_FACTOR[] = v; nothing)
-const PASS_SEEN = pass_array(BFloat16, 16, 4)
+const PASS_SEEN = host_array(BFloat16, 16, 4)
 @noinline pass_peek() = Float32(Array(PASS_SEEN)[1]) + 2.0f0
 @fuse function pass_read_between!(y, W)
     PASS_SEEN .= BFloat16.(W * PASS_GLOBAL)
@@ -960,7 +959,7 @@ end
 end
 
 @testset "host code that reads what was written" begin
-    y, W, x = pass_array(BFloat16, 16, 4), pass_array(BFloat16, 16, 16), pass_array(BFloat16, 16, 4)
+    y, W, x = host_array(BFloat16, 16, 4), host_array(BFloat16, 16, 16), host_array(BFloat16, 16, 4)
     effects = Base.infer_effects(pass_factor, ())
     @test Core.Compiler.is_effect_free(effects) && !Core.Compiler.is_consistent(effects)
     # Host code that reads an array, or a `Ref` that other code may write,
@@ -988,7 +987,7 @@ end
 @fuse pass_chosen(a) = BFloat16.(PassChosen(a, true))
 
 @testset "the choices of a stage" begin
-    a, b, bias = pass_array(BFloat16, 16, 32), pass_array(BFloat16, 16, 32), pass_array(BFloat16, 16)
+    a, b, bias = host_array(BFloat16, 16, 32), host_array(BFloat16, 16, 32), host_array(BFloat16, 16)
     _, lists = pass_lists(() -> pass_added_biased(a, b, bias))
     dest, x = only(only(lists))
     choice = only(IRON.stage_choices(dest, x))
@@ -1003,7 +1002,7 @@ end
     @test map(c -> only(c.calls).grid, found) == [(1,), (2,)]
     # A launch that cannot be made says what was tried: the kernel and the
     # grid of every stage.
-    stored, cube = pass_array(BFloat16, 16, 32), pass_array(BFloat16, 16, 32)
+    stored, cube = host_array(BFloat16, 16, 32), host_array(BFloat16, 16, 32)
     _, lists = pass_lists(() -> pass_cube!(stored, cube))
     planned = only(IRON.plan_list(only(lists), 0))
     unmade = IRON.unmade_launch(IRON.KernelError("the kernels do not fit", " at a place"), planned.stages)
@@ -1024,7 +1023,7 @@ Base.size(p::PassKernelless) = size(p.a)
 @fuse pass_kernelless!(y, a) = (y .= BFloat16.(PassKernelless(a)); y)
 
 @testset "an operation without a kernel" begin
-    y, a = pass_array(BFloat16, 16, 32), pass_array(BFloat16, 16, 32)
+    y, a = host_array(BFloat16, 16, 32), host_array(BFloat16, 16, 32)
     @test_throws "the operation `PassKernelless` has no tile kernel: define `IRON.kernel(::PassKernelless) = kernel!`" IRON.kernel(
         PassKernelless(a),
     )
@@ -1037,9 +1036,9 @@ end
 @fuse pass_into!(y, W, x) = (y .= BFloat16.(W * x); y)
 
 @testset "a destination of another size" begin
-    W, x = pass_array(BFloat16, 64, 64), pass_array(BFloat16, 64, 16)
-    @test_throws r"DimensionMismatch.*\(64, 16\).*\(64,\)"s pass_into!(pass_array(BFloat16, 64), W, x)
-    @test_throws DimensionMismatch pass_into!(pass_array(BFloat16, 32, 16), W, x)
+    W, x = host_array(BFloat16, 64, 64), host_array(BFloat16, 64, 16)
+    @test_throws r"DimensionMismatch.*\(64, 16\).*\(64,\)"s pass_into!(host_array(BFloat16, 64), W, x)
+    @test_throws DimensionMismatch pass_into!(host_array(BFloat16, 32, 16), W, x)
     @test IRON.stage_size(Broadcast.broadcasted(+, (1, 2, 3), Val(1))) == (3,)
 end
 
@@ -1048,8 +1047,8 @@ end
 @fuse pass_soft_scaled!(p, y, W, x) = (p .= NNlib.softmax(W * x; dims = 1); y .= p .* 2.0f0; y)
 
 @testset "a pass in a launch of its own is not joined" begin
-    p, y = pass_array(Float32, 1000, 64), pass_array(Float32, 1000, 64)
-    W, x = pass_array(BFloat16, 1000, 64), pass_array(BFloat16, 64, 64)
+    p, y = host_array(Float32, 1000, 64), host_array(Float32, 1000, 64)
+    W, x = host_array(BFloat16, 1000, 64), host_array(BFloat16, 64, 64)
     _, lists = pass_lists(() -> pass_soft_scaled!(p, y, W, x))
     stages = only(lists)
     @test [typeof(planner) for (planner, _) in IRON.stage_runs(stages)] == [IRON.ProductPlanner, IRON.KernelPlanner]
@@ -1067,7 +1066,7 @@ const pass_allocating = @fuse (y, W, x) -> begin
     return y
 end
 @testset "messages about an anonymous function and an array of the host" begin
-    y, W, x = pass_array(BFloat16, 64, 16), pass_array(BFloat16, 64, 64), pass_array(BFloat16, 64, 16)
+    y, W, x = host_array(BFloat16, 64, 16), host_array(BFloat16, 64, 64), host_array(BFloat16, 64, 16)
     @test_throws r"^IRON: the anonymous function at \S+fuse_pass.jl:\d+ under `@fuse` cannot be compiled:\n  - the code at \S+fuse_pass.jl:\d+ makes an array of the host \(as `zeros`"s pass_allocating(y, W, x)
 end
 
@@ -1085,9 +1084,9 @@ end
     rest(text) = join(filter(!startswith("    `"), split(text, '\n')), '\n')
     is_call(line) = occursin(r"^    `\w+!` for tiles \(\d+(, \d+)*\) on a grid of \d+( x \d+)*$", line)
 
-    x, W1, b1 = pass_array(BFloat16, 784, 1024), pass_array(BFloat16, 512, 784), pass_array(BFloat16, 512)
-    W2, b2 = pass_array(BFloat16, 10, 512), pass_array(BFloat16, 10)
-    h, p = pass_array(BFloat16, 512, 1024), pass_array(Float32, 10, 1024)
+    x, W1, b1 = host_array(BFloat16, 784, 1024), host_array(BFloat16, 512, 784), host_array(BFloat16, 512)
+    W2, b2 = host_array(BFloat16, 10, 512), host_array(BFloat16, 10)
+    h, p = host_array(BFloat16, 512, 1024), host_array(Float32, 10, 1024)
     text = plan_of(() -> pass_classify!(p, h, x, W1, b1, W2, b2))
     @test rest(text) == """
     launch 1:
@@ -1101,8 +1100,8 @@ end
 
     # A pass over columns in a launch of its own, and a stage of another
     # planner after it.
-    s, y = pass_array(Float32, 1000, 64), pass_array(Float32, 1000, 64)
-    W, v = pass_array(BFloat16, 1000, 64), pass_array(BFloat16, 64, 64)
+    s, y = host_array(Float32, 1000, 64), host_array(Float32, 1000, 64)
+    W, v = host_array(BFloat16, 1000, 64), host_array(BFloat16, 64, 64)
     text = Base.ScopedValues.with(() -> plan_of(() -> pass_soft_scaled!(s, y, W, v)), IRON.PASS_APART => true)
     @test rest(text) == """
     launch 1:
@@ -1122,7 +1121,7 @@ end
 
     # A product outside of a fused function is a list of one stage, and code
     # without stages says so.
-    c = pass_array(Float32, 64, 64)
+    c = host_array(Float32, 64, 64)
     text = plan_of(() -> mul!(c, v, v))
     @test rest(text) == "launch 1:\n  stage 1: a2 = a1 * a1\n    a1 64 x 64 BFloat16 -> a2 64 x 64 Float32\n"
     @test plan_of(() -> nothing) == "`@device_code_npu`: the expression has no stages on the NPU\n"
@@ -1148,10 +1147,10 @@ end
 @fuse pass_unfit_product!(y, W, x) = (y .= BFloat16.(W * x); y)
 
 @testset "kernels that never fit a core" begin
-    y, W, x = pass_array(BFloat16, 16, 32), pass_array(BFloat16, 16, 16), pass_array(BFloat16, 16, 32)
+    y, W, x = host_array(BFloat16, 16, 32), host_array(BFloat16, 16, 16), host_array(BFloat16, 16, 32)
     _, lists = pass_lists(() -> pass_unfit_product!(y, W, x))
     PASS_UNFIT.stages[] = only(IRON.launches_of(IRON.stage_statements(only(lists)))).tiles.stages
-    @test_throws r"made 16 times.*The last one: `fused_\w+!` on a grid of \d+"s IRON.ready_launches(Any[(pass_array(Float32, 16, 32), PassUnfit(x))])
+    @test_throws r"made 16 times.*The last one: `fused_\w+!` on a grid of \d+"s IRON.ready_launches(Any[(host_array(Float32, 16, 32), PassUnfit(x))])
     @test PASS_UNFIT.tries[] == IRON.PLAN_ATTEMPTS == 16
     IRON.empty_plans!()
 end
@@ -1161,7 +1160,7 @@ end
 @fuse pass_normed_scaled!(y, W, x, s) = (y .= BFloat16.(layernorm((W * x) .* s)); y)
 
 @testset "an expression that a function of columns uses again" begin
-    y, W, x = pass_array(BFloat16, 16, 32), pass_array(BFloat16, 16, 16), pass_array(BFloat16, 16, 32)
+    y, W, x = host_array(BFloat16, 16, 32), host_array(BFloat16, 16, 16), host_array(BFloat16, 16, 32)
     _, lists = pass_lists(() -> pass_normed_scaled!(y, W, x, 3.0f0))
     list = only(lists)
     dest, stage = only(list)
@@ -1211,9 +1210,9 @@ end
 pass_same(a, b) = length(a) == length(b) && all(splat(===), zip(a, b))
 
 @testset "fused functions that call fused functions" begin
-    x = pass_array(BFloat16, 16, 32)
-    y, z = pass_array(BFloat16, 16, 32), pass_array(BFloat16, 16, 32)
-    W, V = pass_array(BFloat16, 16, 16), pass_array(BFloat16, 16, 16)
+    x = host_array(BFloat16, 16, 32)
+    y, z = host_array(BFloat16, 16, 32), host_array(BFloat16, 16, 32)
+    W, V = host_array(BFloat16, 16, 16), host_array(BFloat16, 16, 16)
     # With known types the stages of both calls are stages of the caller:
     # one list, launched when it returns.
     code = pass_code(pass_two_layers!, ((y, W), (z, V)), x)
@@ -1294,7 +1293,7 @@ IRON.nt.default_grid(::typeof(pass_diff!), y, a, b, f, tiles) = (cld(size(a, 2),
 @fuse pass_diff_two(a, b) = BFloat16.(pass_relu.(PassDiff(a, b) .+ PassDiff(b, a)))
 
 @testset "arrays of one buffer in a launch" begin
-    x, z, wide = pass_array(BFloat16, 16, 32), pass_array(BFloat16, 16, 32), pass_array(BFloat16, 8, 64)
+    x, z, wide = host_array(BFloat16, 16, 32), host_array(BFloat16, 16, 32), host_array(BFloat16, 8, 64)
     @test IRON.same_place(x, x) && IRON.same_place(x, reshape(x, 16, 32)) && !IRON.same_place(x, z)
     @test !IRON.same_place(x, reshape(x, 8, 64)) && IRON.may_overlap(x, reshape(x, 8, 64))
     @test !IRON.may_overlap(x, reshape(x, 16, 32)) && !IRON.may_overlap(x, z)
@@ -1329,7 +1328,7 @@ IRON.nt.default_grid(::typeof(pass_diff!), y, a, b, f, tiles) = (cld(size(a, 2),
     @test length(planned.arrays) == 2 && only(planned.stages).arrays[1:2] == [1, 1] && planned.checks == [([1, 2], 1)]
     # An operation that reads its destination stores into an array of the
     # launch, which a second stage copies.
-    a, b = pass_array(BFloat16, 16, 32), pass_array(BFloat16, 16, 32)
+    a, b = host_array(BFloat16, 16, 32), host_array(BFloat16, 16, 32)
     _, lists = pass_lists(() -> pass_diff_in_place!(a, b))
     planned = only(IRON.plan_list(only(lists), 0))
     spare = only(planned.fresh)
@@ -1360,7 +1359,7 @@ pass_captures(W, x, s) = (v -> v * s).(W * x)
 pass_dims(W, x, d) = BFloat16.(sum(W * x; dims = d))
 
 @testset "what the review of the pass found" begin
-    W, x, b = pass_array(BFloat16, 16, 16), pass_array(BFloat16, 16, 32), pass_array(BFloat16, 16)
+    W, x, b = host_array(BFloat16, 16, 16), host_array(BFloat16, 16, 32), host_array(BFloat16, 16)
     stored = compile_fused(pass_stored_relu, typeof((W, x, b)))
     @test length(stored.stages) == 2 && occursin("into = true", stored.stages[2]) && occursin("f = pass_relu(", stored.stages[2])
     twice = compile_fused(pass_used_twice, typeof((W, x)))
@@ -1403,16 +1402,16 @@ end
     planned(list) = IRON.plan_stages(IRON.ProductPlanner(), list, 0)
     # A function of a product takes what the product before it stores: a tile
     # kernel loads it where the stage before left it.
-    W, u = pass_array(BFloat16, 512, 512), pass_array(BFloat16, 512, 1)
-    x, h = pass_array(BFloat16, 512, 64), pass_array(BFloat16, 512, 64)
+    W, u = host_array(BFloat16, 512, 512), host_array(BFloat16, 512, 1)
+    x, h = host_array(BFloat16, 512, 64), host_array(BFloat16, 512, 64)
     _, lists = pass_lists(() -> pass_dependent!(h, W, u, x))
     @test length(only(lists)) == 2
     launch = only(planned(only(lists)))
     @test length(launch.stages) == 2 && length(launch.arrays) == 5
     # A convolution after a product.
     N = 64
-    x4, K, h4 = pass_array(BFloat16, 28, 28, 1, N), pass_array(BFloat16, 5, 5, 1, 6), pass_array(BFloat16, 24, 24, 6, N)
-    V, z, y = pass_array(BFloat16, 64, 64), pass_array(BFloat16, 64, 64), pass_array(Float32, 64, 64)
+    x4, K, h4 = host_array(BFloat16, 28, 28, 1, N), host_array(BFloat16, 5, 5, 1, 6), host_array(BFloat16, 24, 24, 6, N)
+    V, z, y = host_array(BFloat16, 64, 64), host_array(BFloat16, 64, 64), host_array(Float32, 64, 64)
     _, lists = pass_lists(() -> pass_conv_after!(h4, y, x4, K, V, z))
     @test length(only(lists)) == 2
     launch = only(planned(only(lists)))
@@ -1463,13 +1462,13 @@ end
 @fuse pass_by_type!(y, W, x, f::F) where {F} = (f === identity ? (y .= BFloat16.(W * x)) : (y .= BFloat16.(f.(W * x))); y)
 
 @testset "one list of stages for a call" begin
-    x = pass_array(BFloat16, 16, 32)
-    hs = (pass_array(BFloat16, 16, 32), pass_array(BFloat16, 16, 32), pass_array(BFloat16, 16, 32))
-    layer(T = BFloat16) = (W = pass_array(T, 16, 16), b = pass_array(BFloat16, 16))
+    x = host_array(BFloat16, 16, 32)
+    hs = (host_array(BFloat16, 16, 32), host_array(BFloat16, 16, 32), host_array(BFloat16, 16, 32))
+    layer(T = BFloat16) = (W = host_array(T, 16, 16), b = host_array(BFloat16, 16))
     same = (layer(), layer(), layer())
     # `foldl` over tuples is a stage for each element: with layers of one
     # type, and of different types.
-    for layers in (same, (layer(), (W = pass_array(BFloat16, 16, 16), b = 2.0f0), layer()))
+    for layers in (same, (layer(), (W = host_array(BFloat16, 16, 16), b = 2.0f0), layer()))
         code = pass_code(pass_network!, hs, layers, x)
         @test length(code.stages) == 3 && !occursin("core.loop", code.lowered)
         result, lists = pass_lists(() -> pass_network!(hs, layers, x))
@@ -1478,7 +1477,7 @@ end
         @test IRON.operation_of(last(only(lists)[2])).b === hs[1]
     end
     # A network of many layers.
-    many, outs = ntuple(_ -> layer(), 40), ntuple(_ -> pass_array(BFloat16, 16, 32), 40)
+    many, outs = ntuple(_ -> layer(), 40), ntuple(_ -> host_array(BFloat16, 16, 32), 40)
     result, lists = pass_lists(() -> pass_network!(outs, many, x))
     @test result === outs[40] && pass_same(map(first, only(lists)), collect(outs))
     # `enumerate` of `zip`, as stages.
@@ -1570,7 +1569,7 @@ pass_step(w, h) = BFloat16.(pass_relu0.(w * h))
 pass_processor_seconds() = ccall(:clock, Clong, ()) / 1.0e6
 
 @testset "what the review of the strict rule found" begin
-    W, x, b = pass_array(BFloat16, 16, 16), pass_array(BFloat16, 16, 32), pass_array(BFloat16, 16)
+    W, x, b = host_array(BFloat16, 16, 16), host_array(BFloat16, 16, 32), host_array(BFloat16, 16)
     # An array of the host among arrays of the NPU is an error with the
     # line, which is found at once: the generic product of the host took 50 s
     # of compiling. The limit is on the time of the processor, which a busy
@@ -1586,7 +1585,7 @@ pass_processor_seconds() = ccall(:clock, Clong, ()) / 1.0e6
         @test pass_processor_seconds() - before < 20
     end
     # A product of arrays of the NPU that are not two matrices is no stage.
-    @test_throws r"the product at .*fuse_pass.jl:\d+ is of a .*, which is no stage" pass_code(pass_mixed, W, pass_array(BFloat16, 16), b)
+    @test_throws r"the product at .*fuse_pass.jl:\d+ is of a .*, which is no stage" pass_code(pass_mixed, W, host_array(BFloat16, 16), b)
     @test length(pass_code(pass_mixed, W, x, b).stages) == 1
     # A fused function whose call has no types is named.
     @test_throws r"the call of the fused function `pass_lay!` at .*fuse_pass.jl:\d+.* has arguments of the types \(Any, " pass_code(pass_any_outer!, Any[x], W, x)
@@ -1609,7 +1608,7 @@ pass_processor_seconds() = ccall(:clock, Clong, ()) / 1.0e6
     # Code that the pass does not see, on the way to an error, reads an
     # array: that is an error which says so, and nothing was launched.
     @test length(pass_code(pass_helper, W, x).stages) == 1
-    @test_throws "the host reads or writes an array of the NPU, or waits for the NPU, while a fused function runs" pass_lists(() -> pass_helper(W, pass_array(BFloat16, 16, 8)))
+    @test_throws "the host reads or writes an array of the NPU, or waits for the NPU, while a fused function runs" pass_lists(() -> pass_helper(W, host_array(BFloat16, 16, 8)))
     recorder = task_local_storage(IRON.RECORDER_KEY)
     @test IRON.RECORDING[] == 0 && recorder.depth == 0 && isempty(recorder.kinds)
     _, lists = pass_lists(() -> pass_helper(W, x))
@@ -1636,8 +1635,8 @@ end
 end
 
 @testset "what the second review found beside the loops" begin
-    x = pass_array(BFloat16, 16, 32)
-    d1, d2 = PassDense(pass_array(BFloat16, 16, 16), pass_relu0), PassDense(pass_array(BFloat16, 16, 16), identity)
+    x = host_array(BFloat16, 16, 32)
+    d1, d2 = PassDense(host_array(BFloat16, 16, 16), pass_relu0), PassDense(host_array(BFloat16, 16, 16), identity)
     # A box that is not the problem is not named.
     message = try
         pass_code(pass_other_box, (d1, d2), x, true)
@@ -1683,7 +1682,7 @@ function pass_arrays!(found::Set{UInt}, @nospecialize(x), depth::Int)
 end
 
 @testset "what the review of the removal of the queue found" begin
-    W, x = pass_array(BFloat16, 64, 64), pass_array(BFloat16, 64, 16)
+    W, x = host_array(BFloat16, 64, 64), host_array(BFloat16, 64, 16)
     message(f) =
     try
         f()
@@ -1717,7 +1716,7 @@ end
     # Printing launches, and making or entering a shared design, are for the
     # code around a fused function: an error with the line, and the pass does
     # not go into the code that plans.
-    design = (out = pass_array(BFloat16, 64, 16); IRON.SharedDesign(() -> pass_called!(out, W, x); compiling = nothing))
+    design = (out = host_array(BFloat16, 64, 16); IRON.SharedDesign(() -> pass_called!(out, W, x); compiling = nothing))
     for call in (() -> pass_code(pass_prints, W, x), () -> pass_code(pass_designs, W, x), () -> pass_code(pass_enters, design, W, x))
         before = pass_processor_seconds()
         @test_throws r"the code at .*fuse_pass.jl:\d+ prints the launches of an expression \(`@device_code_npu`\), or makes or enters a shared design" call()
@@ -1726,27 +1725,27 @@ end
 
     # Stages that store into arrays without elements are no launch, as Julia
     # computes nothing for them, and their results can be read.
-    empty(M, K, N) = (pass_array(BFloat16, M, N), pass_array(BFloat16, M, K), pass_array(BFloat16, K, N))
+    empty(M, K, N) = (host_array(BFloat16, M, N), host_array(BFloat16, M, K), host_array(BFloat16, K, N))
     for (M, K, N) in ((64, 64, 0), (0, 64, 16), (0, 0, 0))
         y, A, B = empty(M, K, N)
         IRON.undefine!(y, "new")
         @test pass_product!(y, A, B) === y && y.shared.undefined === nothing
-        out = pass_array(Float32, M, N)
+        out = host_array(Float32, M, N)
         @test mul!(out, A, B) === out
     end
-    y = pass_array(BFloat16, 64, 0)
-    @test pass_adds!(y, pass_array(BFloat16, 64, 0), pass_array(BFloat16, 64, 0)) === y
+    y = host_array(BFloat16, 64, 0)
+    @test pass_adds!(y, host_array(BFloat16, 64, 0), host_array(BFloat16, 64, 0)) === y
     # An array without elements among stages that store elements is an
     # error: Julia's zeros for a product without columns to multiply are
     # nothing that a core computes.
     y, A, B = empty(64, 0, 16)
     @test_throws r"an array of size 64 x 0 has no elements, in stages that store into arrays which have elements.*fuse_pass.jl:\d+"s pass_product!(y, A, B)
-    @test_throws "an array of size 64 x 0 has no elements" mul!(pass_array(Float32, 64, 16), A, B)
-    @test_throws "an array of size 0 x 64 has no elements" pass_two_stores!(pass_array(BFloat16, 64, 16), pass_array(BFloat16, 0, 16), pass_array(BFloat16, 0, 64), x)
+    @test_throws "an array of size 64 x 0 has no elements" mul!(host_array(Float32, 64, 16), A, B)
+    @test_throws "an array of size 0 x 64 has no elements" pass_two_stores!(host_array(BFloat16, 64, 16), host_array(BFloat16, 0, 16), host_array(BFloat16, 0, 64), x)
 
     # A stage with more arrays than a launch takes says to write two statements.
     @test_throws r"a stage computes with 18 arrays, its result included, and a launch takes 15: write the expression as two statements.*fuse_pass.jl:\d+"s pass_adds_many!(
-        pass_array(BFloat16, 64, 16), x, ntuple(_ -> pass_array(BFloat16, 64, 16), 16),
+        host_array(BFloat16, 64, 16), x, ntuple(_ -> host_array(BFloat16, 64, 16), 16),
     )
 
     # `empty_plans!` empties the lists of launches of the fused functions.
@@ -1759,7 +1758,7 @@ end
     # Fused functions on several tasks: each call has the list of its own
     # stages, with its own arrays.
     tasks, calls = 4, 25
-    inputs = [[pass_array(BFloat16, 64, 16) for _ in 1:calls] for _ in 1:tasks]
+    inputs = [[host_array(BFloat16, 64, 16) for _ in 1:calls] for _ in 1:tasks]
     (results, lists) = pass_lists() do
         map(fetch, [Threads.@spawn([pass_two_products(W, a) for a in inputs[t]]) for t in 1:tasks])
     end
@@ -1776,7 +1775,7 @@ end
 end
 
 @fuse pass_inner(W, x) = BFloat16.(W * x)
-const PASS_CONSTANTS = (pass_array(BFloat16, 64, 64), pass_array(BFloat16, 64, 16))
+const PASS_CONSTANTS = (host_array(BFloat16, 64, 64), host_array(BFloat16, 64, 16))
 const PASS_HIDDEN_LINE = @__LINE__() + 1
 @noinline pass_hidden(n) = size(pass_inner(PASS_CONSTANTS...), 1) + n
 @fuse pass_wraps(n::Int) = pass_hidden(n)
@@ -1793,7 +1792,7 @@ IRON.NPUTile.default_grid(::typeof(pass_copied!), y, x, tiles) = (cld(size(x, 2)
 @fuse pass_prints_tiles(W, x, y) = (IRON.@device_code_tiles io = devnull pass_copied!(y, x); BFloat16.(W * x))
 
 @testset "what the second review found" begin
-    W, x = pass_array(BFloat16, 64, 64), pass_array(BFloat16, 64, 16)
+    W, x = host_array(BFloat16, 64, 64), host_array(BFloat16, 64, 16)
 
     # `empty_plans!` does not wait for the lists of a function with the lock
     # of the plans held: a task that makes a list holds the lock of the list
@@ -1823,16 +1822,16 @@ IRON.NPUTile.default_grid(::typeof(pass_copied!), y, x, tiles) = (cld(size(x, 2)
 
     # A destination without elements has to be of the size of its stage.
     mismatch = try
-        pass_product!(pass_array(BFloat16, 64, 0), W, x)
+        pass_product!(host_array(BFloat16, 64, 0), W, x)
     catch e
         e
     end
     @test mismatch isa DimensionMismatch
     @test occursin(r"the result of a stage has dimensions \(64, 16\) but its destination has \(64, 0\).*fuse_pass.jl:\d+"s, mismatch.msg)
-    @test_throws DimensionMismatch mul!(pass_array(Float32, 64, 0), W, x)
+    @test_throws DimensionMismatch mul!(host_array(Float32, 64, 0), W, x)
     # Stages that compute nothing are no launch for a dry run or for
     # `@device_code_npu` either.
-    xe, ye, fe = pass_array(BFloat16, 64, 0), pass_array(BFloat16, 64, 0), pass_array(Float32, 64, 0)
+    xe, ye, fe = host_array(BFloat16, 64, 0), host_array(BFloat16, 64, 0), host_array(Float32, 64, 0)
     @test_throws "the dry run recorded no matrix product" IRON.SharedDesign(() -> (pass_product!(ye, W, xe); mul!(fe, W, xe)); compiling = nothing)
     printed = sprint(io -> IRON.@device_code_npu io = io (pass_product!(ye, W, xe); mul!(fe, W, xe)))
     @test count("1 stage stores into arrays without elements, which is no launch", printed) == 2
@@ -1846,7 +1845,7 @@ IRON.NPUTile.default_grid(::typeof(pass_copied!), y, x, tiles) = (cld(size(x, 2)
     ) pass_wraps(1)
     # Tile kernels are launched, made into designs and printed around a
     # fused function, not in it.
-    y = pass_array(Float32, 64, 16)
+    y = host_array(Float32, 64, 16)
     for f in (pass_launches_tiles, pass_designs_tiles, pass_prints_tiles)
         @test_throws r"the code at .*fuse_pass.jl:\d+ launches a tile kernel \(`@npu`\), makes a design of tile kernels" pass_code(f, W, x, y)
     end
@@ -1896,8 +1895,8 @@ pass_grow(l, x, acc, n) = n == 0 ? foldl((h, _) -> l(h), acc; init = x) : pass_g
     @test IRON.fold_fixed((s, (k, v)) -> (s..., k, v), (), pairs(named)) === foldl((s, (k, v)) -> (s..., k, v), pairs(named); init = ())
     @test IRON.fold_fixed(=>, 0, pairs((1, 2.0))) === foldl(=>, pairs((1, 2.0)); init = 0)
 
-    x = pass_array(BFloat16, 16, 32)
-    d1, d2 = PassDense(pass_array(BFloat16, 16, 16), pass_relu0), PassDense(pass_array(BFloat16, 16, 16), identity)
+    x = host_array(BFloat16, 16, 32)
+    d1, d2 = PassDense(host_array(BFloat16, 16, 16), pass_relu0), PassDense(host_array(BFloat16, 16, 16), identity)
     W1, W2 = d1.w, d2.w
     # The matrices of the products of the only list of `lists`.
     weights(lists) = [IRON.operation_of(last(stage)).a for stage in only(lists)]
@@ -1906,7 +1905,7 @@ pass_grow(l, x, acc, n) = n == 0 ? foldl((h, _) -> l(h), acc; init = x) : pass_g
     for n in (3, 40)
         ls = ntuple(i -> isodd(i) ? d1 : d2, n)
         ws = collect(Any, map(l -> l.w, ls))
-        hs = ntuple(_ -> pass_array(BFloat16, 16, 32), n)
+        hs = ntuple(_ -> host_array(BFloat16, 16, 32), n)
         for (f, args, expected) in (
                 (pass_fold, (ls, x), ws), (pass_fold_first, ((x, ls...),), ws), (pass_fold_back, (ls, x), reverse(ws)),
                 (pass_fold_zip, (map(l -> l.w, ls), map(l -> l.f, ls), x), ws), (pass_fold_odd, (ls, x), ws[1:2:end]),
@@ -1924,7 +1923,7 @@ pass_grow(l, x, acc, n) = n == 0 ? foldl((h, _) -> l(h), acc; init = x) : pass_g
     @test pass_same(weights(lists), [W1, W2])
     _, lists = pass_lists(() -> pass_fold_blocks(((d1, d2), (d2,), (), (d1,)), x))
     @test pass_same(weights(lists), [W1, W2, W2, W1])
-    hs = (pass_array(BFloat16, 16, 32), pass_array(BFloat16, 16, 32))
+    hs = (host_array(BFloat16, 16, 32), host_array(BFloat16, 16, 32))
     _, lists = pass_lists(() -> pass_each!(hs, (d1, d2, d1), x))
     @test pass_same(weights(lists), [W1, W2])
     result, lists = pass_lists(() -> pass_fold((), x))
@@ -1950,10 +1949,10 @@ end
 
 @testset "shared designs of fused functions" begin
     N = 16
-    x, W = pass_array(BFloat16, 64, N), pass_array(BFloat16, 64, 64)
-    ls = (PassDense(W, pass_relu0), PassDense(pass_array(BFloat16, 64, 64), identity), PassDense(W, pass_relu0))
-    hs = ntuple(_ -> pass_array(BFloat16, 64, N), 3)
-    y, z = pass_array(BFloat16, 64, N), pass_array(BFloat16, 64, N)
+    x, W = host_array(BFloat16, 64, N), host_array(BFloat16, 64, 64)
+    ls = (PassDense(W, pass_relu0), PassDense(host_array(BFloat16, 64, 64), identity), PassDense(W, pass_relu0))
+    hs = ntuple(_ -> host_array(BFloat16, 64, N), 3)
+    y, z = host_array(BFloat16, 64, N), host_array(BFloat16, 64, N)
     net!() = pass_shared_net!(hs, ls, x)
     kernel_ids(design) = design.tiles.ids
     IRON.empty_plans!()

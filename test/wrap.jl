@@ -2,6 +2,8 @@
 # and, on a machine with an NPU, launches on wrapped arrays, with a design of
 # `sequences.jl` that adds one to every word of its first buffer.
 
+@isdefined(IRON_TEST_SETUP) || include("setup.jl")
+
 function add_one_250_words(a, b)
     for i in 1:250
         b[i] = a[i] + Int32(1)

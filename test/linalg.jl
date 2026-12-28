@@ -3,6 +3,8 @@
 # have no device buffer behind them, and the checks are on expressions, launches
 # and the generated MLIR.
 
+@isdefined(IRON_TEST_SETUP) || include("setup.jl")
+
 using IRON: Statement, MatMul, Epilogue, nargs, fuse, narrowing
 using IRON: QuantizedMatrix, chunk_columns, chunk_rows, chunked, unchunked, stored_size,
     chunk_storage, chunk_values, operand_family, acctype, core_bytes
@@ -20,23 +22,6 @@ run_key(statements) = [
 
 import NNlib
 using NNlib: relu
-
-host_array(::Type{T}, dims...) where {T} = NPUArray{T, length(dims)}(nothing, zeros(T, dims...))
-
-# The statements of the products and convolutions of `f()`, which is not run.
-function statements_of(f)
-    lists = Any[]
-    IRON.LISTS_ONLY[] = lists
-    try
-        f()
-    finally
-        IRON.LISTS_ONLY[] = nothing
-    end
-    return Statement[
-        IRON.stage_statement(dest, x) for stages in lists for (dest, x) in stages if IRON.stage_planner(x) isa IRON.ProductPlanner
-    ]
-end
-launch_ranges(statements) = [launch.statements for launch in IRON.launches_of(statements)]
 
 # The conversion of a product to `BFloat16`, as a destination of `BFloat16`
 # records it.

@@ -30,9 +30,10 @@ IRON.microfloat_format(::Type{T}) where {T <: Microfloat} = IRON.MicrofloatForma
 
 # The package's conversions of single numbers go to the intrinsic whose lowering
 # says that a microfloat has none (see `IRON.STANDARD_FLOATS` for why the loop is
-# here).
+# here). The method is written for the type of the type: Julia 1.14 takes no
+# type that is put into the code as the name of a function.
 for F in IRON.STANDARD_FLOATS
-    @eval Base.Experimental.@overlay IRON.IRONMethodTable $F(x::Microfloat) = IRON.convert_float(x, $F)
+    @eval Base.Experimental.@overlay IRON.IRONMethodTable (::Type{$F})(x::Microfloat) = IRON.convert_float(x, $F)
     @eval Base.Experimental.@overlay IRON.IRONMethodTable (::Type{T})(x::$F) where {T <: Microfloat} =
         IRON.convert_float(x, T)
 end

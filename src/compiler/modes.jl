@@ -20,11 +20,8 @@
 # with `MODE_FLAGS`. All of this file can go once the toolchain has a Peano that
 # keeps such writes apart.
 #
-# Two more registers are written the same way and are not followed, the sizes of
-# the lanes that `vpack` makes and `vunpack` reads (`crpacksize`, `crunpacksize`: 4
-# or 8 bits). Peano selects those instructions from its pack intrinsics alone, and
-# no core of IRON has them: it emits neither `aievec.pack` nor `aievec.unpack`, and
-# it has no lanes of 4 bits, so a core could ask for one size only.
+# The registers of `vpack` and `vunpack` (`crpacksize`, `crunpacksize`) are not
+# followed: no core of IRON has these instructions.
 
 # What leaves that pass out for loops that do not ask for it; the pass after
 # register allocation still overlaps iterations, and it knows the registers.
@@ -44,15 +41,16 @@ const MODE_REGISTERS = (
     ),
 )
 
-# How many cycles later than a narrowing instruction the others read their mode:
+# How many cycles later than a narrowing instruction `instruction` reads its mode:
 # a write in the instruction's own cycle or one of the next ones, fewer than
 # that many after it, still counts for it, the right mode and a wrong one alike.
 # A load that widens reads memory first and widens then. From Peano's itineraries
 # (`AIE2PGenSchedule.td`: the cycle of the operand `crSRSMode` is 1, that of
-# `crUPSMode` 2 for `vups` and 8 for `vlda.ups`), and measured on an NPU2 (Strix): a write 6 cycles after the load
-# counts and one 7 cycles after it does not, one in the cycle of a `vups` counts
-# and one in the cycle of a `vsrs` or of a store that narrows does not.
-const LATE_READERS = ("vups" => 1, "vld" => 7)
+# `crUPSMode` 2 for `vups` and 8 for `vlda.ups`), and measured on an NPU2 (Strix):
+# a write 6 cycles after the load counts and one 7 cycles after it does not, one in
+# the cycle of a `vups` counts and one in the cycle of a `vsrs` or of a store that
+# narrows does not.
+cycles_late(instruction) = startswith(instruction, "vups") ? 1 : startswith(instruction, "vld") ? 7 : 0
 
 # The accumulators by their bits, as the names of their registers start.
 const ACCUMULATORS = Dict(512 => "bm", 1024 => "cm", 2048 => "dm")
@@ -88,7 +86,7 @@ scheduling would: the instructions of the two modes have the same name and
 registers of the same kinds, and they are not in the order of the code.
 
 A write counts for the narrowing instructions after its cycle, as Peano places
-them, and for those that read their mode later (`LATE_READERS`) up to as many
+them, and for those that read their mode later (`cycles_late`) up to as many
 cycles later; once a call has gone to its function the mode is not known.
 """
 function mode_faults(assembly::AbstractString, ir::AbstractString)
@@ -133,7 +131,7 @@ function mode_faults(assembly::AbstractString, ir::AbstractString)
         # of a call: what is called runs then, and the mode is not known for the
         # cycles that are left.
         called = Set(i + BRANCH_DELAY for i in 1:n if any(startswith(r"jl\b"), parts[i]))
-        function read(i, late)
+        function values_at(i, late)
             ways, ended = [(i, 0)], 0
             for cycle in 1:late
                 ways = unique!(
@@ -154,9 +152,7 @@ function mode_faults(assembly::AbstractString, ir::AbstractString)
             form = (parse(Int, m[1]), accumulator === nothing ? "?" : String(accumulator[1]))
             modes = get(needed, form, Set{Int}())
             mode = length(modes) == 1 ? only(modes) : nothing
-            late = something(findfirst(l -> startswith(part, l.first), LATE_READERS), 0)
-            late == 0 || (late = LATE_READERS[late].second)
-            values = read(i, late)
+            values = values_at(i, cycles_late(part))
             found = [name for (bit, name) in ((1, "0"), (2, "1"), (4, "?")) if values & bit != 0]
             found == [string(mode)] && continue
             push!(faults, (; line = lines[i], instruction = replace(part, r"\s+" => " "), register, needed = mode, found))
@@ -170,7 +166,7 @@ end
 
 What [`mode_faults`](@ref) finds in the cores that `aiecc` built in `workdir`
 and that are checked (see [`checked_code`](@ref)), whose assembly
-`close_locks_message` has written there: `nothing` if every
+[`write_assembly`](@ref) has written there: `nothing` if every
 instruction finds its mode. `wrong` says that the mode an instruction needs is
 known and that it is not sure to find it: another one reaches it, or one that
 is not known. Without `wrong` the instructions only cannot be told apart, and
@@ -214,7 +210,4 @@ Base.showerror(io::IO, err::WrongModes) = print(
 # builds: the namespace of the object cache, for the message of a `WrongModes`, and what
 # the record of the design of `key` is kept under (see `locks_key`).
 const MODES_NAMESPACE = "IRON/wrong-modes"
-modes_key(key) = ObjCache.keyhash(1, MODES_CHECK, join(MODE_FLAGS, '\0'), key...)
-
-# The number of the check, counted up when it changes what it finds.
-const MODES_CHECK = 1
+modes_key(key) = ObjCache.keyhash(1, join(MODE_FLAGS, '\0'), key...)

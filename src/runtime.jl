@@ -430,20 +430,10 @@ end
 What the object cache holds under `fields` in `namespace`, or the bytes that
 `build()` returns, which are stored there then.
 
-The cache has a budget of bytes that it shares with Julia's compiled code
-(`JULIA_OBJCACHE_CAPACITY`). When a write goes over it, entries are removed
-until a quarter of the budget is free: first those that were never read
-since they were stored, oldest first, then the others by their last read. A
-build that was just stored is such an entry, so it would go before every
-design that any session has loaded, and the session after this one would
-build it again. So a build is read once after it is stored, which makes it
-the entry that was read last.
-
-That holds for the store that CompilerCaching keeps itself, which Julia 1.13
-and earlier use: it has written an entry when `put!` returns. The store of a
-Julia that has one of its own queues its writes and has no way to wait for
-them, so the read may come before the entry is there, and then changes
-nothing.
+A build is read once after it is stored. When the cache is over its budget
+(`JULIA_OBJCACHE_CAPACITY`), the entries that were never read are removed first,
+and a build that was just stored would be one of them. (A Julia with an object
+cache of its own queues its writes, and the read may then come too early to count.)
 """
 function cached_build(build, namespace::AbstractString, fields...; schema::Integer)
     built = false
@@ -485,9 +475,10 @@ this design.
 With `cache = true` the compiled design is kept in Julia's on-disk object cache
 (see `CompilerCaching.ObjCache`), keyed on the MLIR, `flags` and the toolchain
 artifacts, and a later `compile` of the same design in any session returns it
-without running `aiecc`, and without the check of the cores' lock instructions
-that every build has (see `checked_compile`). A toolchain that is not a package-manager artifact has no
-content hash to key on, so a design compiled with one is never stored.
+without running `aiecc`, and without the checks of the cores' code that every
+build has (see `checked_compile`). A toolchain that is not a package-manager
+artifact has no content hash to key on, so a design compiled with one is never
+stored.
 
 A design with a core whose code does not fit its program memory throws a
 [`ProgramOverflow`](@ref), and one with a core that needs more stack than it has
