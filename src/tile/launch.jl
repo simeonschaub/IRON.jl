@@ -691,7 +691,7 @@ function submit_launch!(launch::TileLaunch, arrays::Vector{NPUArray}, floats::Ve
         end
     end
     # The arrays have the sizes and the element types that the sequence was made for.
-    run_sequence!(launch.sequence, passed, writes, reads)
+    launch_instructions!(launch.sequence, passed, writes, reads)
     # What the launch stores into a stand-in is copied to its array once it has
     # run, when the array is next used (see `defer_host!`).
     for (b, a) in enumerate(arrays)

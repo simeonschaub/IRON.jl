@@ -33,21 +33,41 @@ _bo_sync_to_device(::Nothing) = nothing
 _bo_sync_from_device(bo::Bo) = (XRT.XRTWrap.sync!(bo, _FROM_DEVICE); nothing)
 _bo_sync_from_device(::Nothing) = nothing
 
+# What a design holds on the device while it is open. The xclbin and the
+# hardware context are kept because the kernel needs both.
+struct OpenDesign
+    xclbin::XRT.XRTWrap.Xclbin
+    context::XRT.XRTWrap.HwContext
+    kernel::XRT.XRTWrap.Kernel
+    # The instruction buffers on this context, by the `CompiledProgram` or
+    # `Sequence` whose instructions they hold. Weak: a sequence that nothing else
+    # refers to gives its buffer up to the GC.
+    instructions::WeakKeyDict{Any, Bo}
+end
+
 # Open the design: register the xclbin, open a hardware context on it and make the
-# kernel by name. The three objects are returned together because each must stay
-# alive for the kernel to be usable. XRT reads an xclbin only from a file, so the
-# bytes are written to a file of their own, which XRT has read in full when the
-# `Xclbin` is constructed.
-function _open_design(dev, xclbin_bytes::Vector{UInt8}, kernel_name::AbstractString)
+# kernel by name. XRT reads an xclbin only from a file, so the bytes are written
+# to a file of their own, which XRT has read in full when the `Xclbin` is
+# constructed.
+function OpenDesign(dev, xclbin_bytes::Vector{UInt8}, kernel_name::AbstractString)
     xclbin = mktemp() do path, io
         write(io, xclbin_bytes)
         close(io)
         XRT.XRTWrap.Xclbin(path)
     end
     uuid = XRT.XRTWrap.register_xclbin(dev, xclbin)
-    hwctx = XRT.XRTWrap.HwContext(dev, uuid)
-    kernel = XRT.XRTWrap.Kernel(hwctx, String(kernel_name))
-    return xclbin, hwctx, kernel
+    context = XRT.XRTWrap.HwContext(dev, uuid)
+    kernel = XRT.XRTWrap.Kernel(context, String(kernel_name))
+    return OpenDesign(xclbin, context, kernel, WeakKeyDict{Any, Bo}())
+end
+
+# End what the design holds on the device: the instruction buffers first, then
+# the kernel, its hardware context and the xclbin.
+function Base.close(design::OpenDesign)
+    foreach(finalize, values(design.instructions))
+    empty!(design.instructions)
+    foreach(finalize, (design.kernel, design.context, design.xclbin))
+    return nothing
 end
 
 # The bank XRT assigns to a kernel argument.
@@ -234,29 +254,20 @@ the first [`run!`](@ref) and reused thereafter; they are released by
 [`close_design!`](@ref), or with the `CompiledProgram` by the garbage collector.
 """
 mutable struct CompiledProgram
-    program::Program
-    xclbin::Vector{UInt8}
-    insts::Vector{UInt32}
+    const program::Program
+    const xclbin::Vector{UInt8}
+    const insts::Vector{UInt32}
     # What `aiecc` saved of the build at the placed and routed design, kept when
     # the program was compiled with `checkpoint = true` so that other runtime
     # sequences can be run on it (see `instructions`); `nothing` otherwise.
-    checkpoint::Union{Nothing, Checkpoint}
-    # The launch context and instruction buffer, opened lazily on the first run! and
-    # reused. `nothing` until then; the XRT objects are released with the CompiledProgram
-    # by the GC. `xclbin_obj` and `hwctx` are held only to keep the kernel usable.
-    xclbin_obj::Union{XRT.XRTWrap.Xclbin, Nothing}
-    hwctx::Union{XRT.XRTWrap.HwContext, Nothing}
-    kernel::Union{XRT.XRTWrap.Kernel, Nothing}
-    instr_bo::Union{Bo, Nothing}
-    # The `Sequence`s that have an instruction buffer on this design while it is
-    # open, which is closed with it. Weak: a sequence nothing else refers to is
-    # released by the GC.
-    sequences::Vector{WeakRef}
+    const checkpoint::Union{Nothing, Checkpoint}
+    # What the design holds on the device, from its first run until it is closed.
+    # The GC releases it with the `CompiledProgram`.
+    open::Union{Nothing, OpenDesign}
 end
 
 # A design that is not open.
-CompiledProgram(program, xclbin, insts, checkpoint = nothing) =
-    CompiledProgram(program, xclbin, insts, checkpoint, nothing, nothing, nothing, nothing, WeakRef[])
+CompiledProgram(program, xclbin, insts, checkpoint = nothing) = CompiledProgram(program, xclbin, insts, checkpoint, nothing)
 
 # The identity of an artifact directory is its content hash, which is the name the
 # package manager stores it under. Any other directory (a development override, a
@@ -564,14 +575,10 @@ was compiled for another: see [`instructions`](@ref). Run it with
 first run and reused, and released when its design is closed
 ([`close_design!`](@ref)) or with the `Sequence` by the garbage collector.
 """
-mutable struct Sequence
-    design::CompiledProgram
-    program::Program
-    insts::Vector{UInt32}
-    instr_bo::Union{Bo, Nothing}
-    # The kernel the instruction buffer was allocated for: a design that is closed
-    # and opened again has another.
-    kernel::Union{XRT.XRTWrap.Kernel, Nothing}
+mutable struct Sequence # mutable to be a key of `OpenDesign`'s instruction buffers
+    const design::CompiledProgram
+    const program::Program
+    const insts::Vector{UInt32}
 end
 
 """
@@ -636,7 +643,7 @@ function instructions(
     else
         collect(build())
     end
-    return Sequence(c, p, collect(reinterpret(UInt32, bytes)), nothing, nothing)
+    return Sequence(c, p, collect(reinterpret(UInt32, bytes)))
 end
 
 # What differs between the designs of the programs `q` and `p`, outside of their
@@ -688,21 +695,11 @@ Unfinished runs on it are waited for first.
 function close_design!(c::CompiledProgram)
     @lock DEVICE_LOCK begin
         finish_context!(c)
-        filter!(w -> w.value !== nothing && w.value !== c, OPEN_DESIGNS)
+        forget_open!(c)
         # What a lost run may still use is not freed.
         (@lock STATE_LOCK any(w -> w.context === c, LOST)) && return nothing
-        for w in c.sequences
-            sequence = w.value
-            sequence === nothing && continue
-            sequence.instr_bo === nothing || finalize(sequence.instr_bo)
-            sequence.instr_bo = sequence.kernel = nothing
-        end
-        empty!(c.sequences)
-        for field in (:instr_bo, :kernel, :hwctx, :xclbin_obj)
-            object = getfield(c, field)
-            object === nothing || finalize(object)
-            setfield!(c, field, nothing)
-        end
+        c.open === nothing || close(c.open)
+        c.open = nothing
     end
     return nothing
 end
@@ -746,18 +743,22 @@ function open_evicting(open)
     return open_evicting(open)
 end
 
-# Open the kernel on first use and cache it. Beyond `MAX_OPEN_DESIGNS`, or when the
-# device has no hardware context left, the least recently run design of this
-# session is closed to make room, and reopens when it is run again.
-function _kernel!(c::CompiledProgram)
-    filter!(w -> w.value !== nothing && w.value !== c, OPEN_DESIGNS)
-    if c.kernel === nothing
+# Take `c` out of the designs that are open, and those that the GC has collected.
+forget_open!(c::CompiledProgram) = filter!(w -> w.value !== nothing && w.value !== c, OPEN_DESIGNS)
+
+# What `c` holds on the device, opened on its first use. Beyond
+# `MAX_OPEN_DESIGNS`, or when the device has no hardware context left, the least
+# recently run design of this session is closed to make room, and opens again
+# when it is next run.
+function open!(c::CompiledProgram)
+    forget_open!(c)
+    if c.open === nothing
         while length(OPEN_DESIGNS) >= MAX_OPEN_DESIGNS && close_oldest_design!()
         end
-        c.xclbin_obj, c.hwctx, c.kernel = open_evicting(() -> _open_design(_device!(), c.xclbin, KERNEL_NAME))
+        c.open = open_evicting(() -> OpenDesign(_device!(), c.xclbin, KERNEL_NAME))
     end
     push!(OPEN_DESIGNS, WeakRef(c))
-    return c.kernel
+    return c.open::OpenDesign
 end
 
 # A buffer on the device that holds the instruction stream `insts`: cacheable, in
@@ -770,10 +771,12 @@ function upload_instructions(kernel, insts::Vector{UInt32})
     return bo
 end
 
-# Upload the instruction stream of `c` once.
-function _instr_bo!(c::CompiledProgram, kernel)
-    c.instr_bo === nothing && (c.instr_bo = upload_instructions(kernel, c.insts))
-    return c.instr_bo
+# The kernel of the open design of `owner` (a `CompiledProgram` or one of its
+# `Sequence`s) and the buffer of the owner's instructions on it, uploaded once
+# for each time that the design is opened.
+function kernel_and_instructions!(c::CompiledProgram, owner::Union{CompiledProgram, Sequence})
+    design = open!(c)
+    return design.kernel, get!(() -> upload_instructions(design.kernel, owner.insts), design.instructions, owner)
 end
 
 # What the runs of this session add up to since `reset_run_counts!`, the design
@@ -895,7 +898,7 @@ The first call opens the device and loads the xclbin; later calls reuse them.
 function run!(c::CompiledProgram, arrays::NPUArray...; sync::Bool = true, async::Bool = false)
     check_arguments(c.program, arrays)
     all_used = fill(true, length(arrays))
-    return launch_design!(c, collect(Any, arrays), all_used, all_used; sync, async)
+    return launch_instructions!(c, collect(Any, arrays), all_used, all_used; sync, async)
 end
 
 """
@@ -907,7 +910,7 @@ compiled program: `arrays` are its program's host buffers.
 function run!(s::Sequence, arrays::NPUArray...; sync::Bool = true, async::Bool = false)
     check_arguments(s.program, arrays)
     all_used = fill(true, length(arrays))
-    return run_sequence!(s, collect(Any, arrays), all_used, all_used; sync, async)
+    return launch_instructions!(s, collect(Any, arrays), all_used, all_used; sync, async)
 end
 
 # Fail if one of the `arrays` of a launch has no buffer on the device (see
@@ -923,48 +926,28 @@ function check_buffers(arrays)
     return nothing
 end
 
-# Submit a run of `c` on `arrays`, which writes and reads those that `writes` and
-# `reads` say (see `submit_run!`), and without `async` wait for it.
-function launch_design!(
-        c::CompiledProgram, arrays::Vector{Any}, writes::AbstractVector{Bool}, reads::AbstractVector{Bool};
+design(c::CompiledProgram) = c
+design(s::Sequence) = s.design
+
+# Submit a run of the instructions of `owner`, a design or one of its sequences,
+# and without `async` wait for it. `arrays` has one for each host buffer of the
+# owner's program, which is known to fit it, or `nothing` for a buffer that the
+# instructions move nothing from or to: the run is not given such a buffer, which
+# saves what the driver does for each. `writes` and `reads` say which of them the
+# run writes and reads (see `submit_run!`).
+function launch_instructions!(
+        owner::Union{CompiledProgram, Sequence}, arrays::AbstractVector, writes::AbstractVector{Bool}, reads::AbstractVector{Bool};
         sync::Bool = false, async::Bool = true, reason::AbstractString = LAUNCH_FAILED,
     )
-    prepare() = (kernel = _kernel!(c); (kernel, _instr_bo!(c, kernel)))
-    return launch_instructions!(prepare, c, c.insts, Any[], arrays, writes, reads; sync, async, reason)
-end
-
-# Submit a run of the instructions `insts` on the design `c`, with the kernel and
-# the instruction buffer that `prepare()` gives, and without `async` wait for it.
-# The run keeps `kept` alive.
-function launch_instructions!(prepare, c::CompiledProgram, insts, kept::Vector{Any}, arrays, writes, reads; sync::Bool, async::Bool, reason)
     check_buffers(arrays)
     check_host_access()
-    start((kernel, instr), bos) = (start_run(kernel, instr, length(insts), bos), Any[kernel, instr, kept...])
+    c = design(owner)
+    prepare() = kernel_and_instructions!(c, owner)
+    # The run keeps the sequence, whose instruction buffer goes with it.
+    start((kernel, instr), bos) = (start_run(kernel, instr, length(owner.insts), bos), Any[kernel, instr, owner])
     work = submit_run!(prepare, start, c, arrays, writes, reads; reason, flush_all = sync)
     async && return nothing
     finish!(work; throw = true)
     sync && foreach(a -> a === nothing || host_sync!(a), arrays)
     return nothing
-end
-
-# `run!` of `s` for `arrays` that are known to be those of its program's host
-# buffers, with `nothing` for a buffer that the sequence moves nothing from or
-# to. The run is not given such a buffer, which saves what the driver does for
-# each. `writes` and `reads` are those of `launch_design!`.
-function run_sequence!(
-        s::Sequence, arrays::AbstractVector, writes::AbstractVector{Bool}, reads::AbstractVector{Bool};
-        sync::Bool = false, async::Bool = true, reason::AbstractString = LAUNCH_FAILED,
-    )
-    function prepare()
-        kernel = _kernel!(s.design)
-        if s.instr_bo === nothing || s.kernel !== kernel
-            s.instr_bo === nothing || finalize(s.instr_bo)
-            s.instr_bo = s.kernel = nothing
-            s.instr_bo, s.kernel = upload_instructions(kernel, s.insts), kernel
-            filter!(w -> w.value !== nothing && w.value !== s, s.design.sequences)
-            push!(s.design.sequences, WeakRef(s))
-        end
-        return kernel, s.instr_bo
-    end
-    return launch_instructions!(prepare, s.design, s.insts, Any[s], arrays, writes, reads; sync, async, reason)
 end
