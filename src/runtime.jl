@@ -503,6 +503,7 @@ function compile(
     workdir === nothing && return in_workdir() do dir
         compile(p; path, workdir = dir, peano, flags, verbose, cache, checkpoint)
     end
+    check_toolchain(peano)
     isdir(workdir) || mkpath(workdir)
     mlir = @lock GENERATE_LOCK generate_mlir(p)
     mlir_file = path === nothing ? joinpath(workdir, "aie.mlir") : String(path)
