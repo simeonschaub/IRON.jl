@@ -378,8 +378,7 @@ The suite runs with the package manager, from the root of the repository:
 julia --project -t4 -e 'using Pkg; Pkg.test()'
 ```
 
-`test/runtests.jl` has the tests of the kernel compiler and includes the files
-below. Each of those files also runs alone, in the environment of `test`, which
+`test/runtests.jl` includes the files below. Each of them also runs alone, in the environment of `test`, which
 is a project of the repository's workspace:
 
 ```text
@@ -393,7 +392,13 @@ most of them no toolchain.
 
 | File | Covers |
 |---|---|
-| `test/jit.jl` | kernels run on the host, compiled by MLIR's execution engine |
+| `test/design.jl` | designs as they are written and compiled: the types of tiles, the declarations of intrinsics, the generated module, the designs that are rejected and those that stay open |
+| `test/tools.jl` | the tools that build a design and what a build leaves on disk |
+| `test/array.jl` | an `NPUArray` as an array of the host |
+| `test/kernels.jl` | kernels of scalar code: what they lower to, what is rejected and where, what they compute on the host |
+| `test/microfloats.jl` | floats of 8 bits and fewer: their formats, packed storage and MX blocks |
+| `test/vectors.jl` | kernels that compute with vectors: integer and unsigned lanes, windows, accesses that stay in the tile, products |
+| `test/jit.jl` | `run_kernel`: a kernel run on the host, compiled by MLIR's execution engine |
 | `test/elementwise.jl` | the functions of numbers on the lanes of a `Vec`: what they lower to and what is rejected |
 | `test/loops.jl` | the loops and branches of a kernel |
 | `test/dataflow.jl` | programs of several workers, links, access patterns of DMAs, the runtime sequence |
