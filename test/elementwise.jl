@@ -310,6 +310,18 @@ function squares_and_limits!(a::Tile{Int16, Tuple{64}}, b::Tile{Int32, Tuple{16}
     return nothing
 end
 
+# A kernel with a `>>` of `Int32` and a narrowing to `Int8` four times in an iteration.
+function shifts_and_limits!(a::Tile{Int32, Tuple{256}}, b::Tile{Int32, Tuple{256}}, o::Tile{Int8, Tuple{256}})
+    V = Vec{16, Int32}
+    for i in 1:64:256
+        Base.Cartesian.@nexprs 4 k -> begin
+            at_k = i + 16 * (k - 1)
+            vstore!(clamp((vload(V, a, at_k) + vload(V, b, at_k)) >> 1, Int8), o, at_k)
+        end
+    end
+    return nothing
+end
+
 @testset "functions of the lanes of a vector" begin
     @testset "powers are products" begin
         # A square is one product: eight multiply-accumulates of `Float32` lanes.

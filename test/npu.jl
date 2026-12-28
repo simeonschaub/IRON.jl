@@ -34,6 +34,44 @@ function (k::NarrowedAndWidened{N, T, W})(a::Tile{S, Tuple{N}}, b::Tile{S, Tuple
     return nothing
 end
 
+# A core that does what the tiles from `orders` say, until one says 5: a tile of the order's
+# number, nothing with a tile of `b`, or four tiles of `b` passed on.
+const OrderBuf = Tile{Int32, Tuple{16}}
+function follows_orders!(orders, b, o)
+    order = Int32(0)
+    while order < 5
+        tile = acquire!(orders)
+        order = tile[1]
+        release!(orders)
+        if order == 1
+            to = acquire!(o)
+            to[1] = order
+            release!(o)
+        elseif order == 2
+            from = acquire!(b)
+            release!(b)
+        elseif order == 3
+            for _ in 1:4
+                from, to = acquire!(b), acquire!(o)
+                to[1] = from[1]
+                release!(o)
+                release!(b)
+            end
+        end
+    end
+    return nothing
+end
+
+# A kernel that Peano compiles to a jump to an address from a table.
+function eight_cases!(a, b, o)
+    for i in 1:64
+        x = a[i]
+        o[i] = x == 0 ? Int32(12345) : x == 1 ? x * b[16] : x == 2 ? b[3] - Int32(9) : x == 3 ? b[4] * Int32(7) :
+            x == 4 ? xor(b[5], Int32(77)) : x == 5 ? b[6] << 3 : x == 6 ? b[7] + b[8] : x == 7 ? b[9] & Int32(55) : x
+    end
+    return nothing
+end
+
 # Lanes of `Float16`, which a core loads, stores and moves, and does not compute with.
 function moves_float16!(a::Tile{Float16, Tuple{32}}, b::Tile{Float16, Tuple{32}}, o::Tile{Float16, Tuple{32}})
     vstore!(vload(Vec{16, Float16}, a, 17), o, 1)
@@ -278,6 +316,36 @@ if npu_present()
             @test reinterpret.(UInt32, got[1][1:2]) == reinterpret.(UInt32, Float32[0, -0.0])
             @test all(isapprox.(got[1][3:end], inv.(x[3:end]); rtol = 3.0f-7))
             @test all(iszero, got[2][1:2])
+        end
+
+        # What the core compiler got wrong once: lock instructions too close to each other,
+        # an instruction of the vector unit under the mode of the next one, and what
+        # follows a jump through a table.
+        @testset "locks, modes and jumps of a core" begin
+            orders = Int32[1, 3, 2, 1, 3, 1, 1, 5]
+            fa, fb, fo = ObjectFifo{OrderBuf}("orders"), ObjectFifo{OrderBuf}("b"), ObjectFifo{OrderBuf}("o")
+            rt = Runtime()
+            start!(rt, Worker(follows_orders!, [consumer(fa), consumer(fb), producer(fo)]; manual = true))
+            fill!(rt, producer(fa), 1)
+            fill!(rt, producer(fb), 2)
+            drain!(rt, consumer(fo), 3)
+            program = Program(npu2, rt, [Tile{Int32, Tuple{16, n}} for n in (8, 9, 12)])
+            compiled = redirect_stdio(() -> IRON.compile(program); stdout = devnull, stderr = devnull)
+            given, b = NPUArray(repeat(orders', 16)), NPUArray(repeat(Int32.(101:109)', 16))
+            for _ in 1:20
+                o = NPUArray{Int32}(undef, 16, 12)
+                IRON.run!(compiled, given, b, o)
+                @test Array(o)[1, :] == [1; 101:104; 1; 106:109; 1; 1]
+            end
+            IRON.close_design!(compiled)
+
+            rng = Xoshiro(1)
+            a, b = rand(rng, Int32(-300):Int32(300), 256), rand(rng, Int32(-90):Int32(90), 256)
+            @test run_on_npu(shifts_and_limits!, a, b, Tile{Int8, Tuple{256}}; stack_size = 4096) == clamp.((a .+ b) .>> 1, Int8)
+            a, b = rand(rng, Int32(0):Int32(9), 64), rand(rng, Int32(-90):Int32(90), 64)
+            o = zeros(Int32, 64)
+            eight_cases!(a, b, o)
+            @test run_on_npu(eight_cases!, a, b, Tile{Int32, Tuple{64}}) == o
         end
 
         # The core compiler has failed on a loop with nothing but one function in it,
