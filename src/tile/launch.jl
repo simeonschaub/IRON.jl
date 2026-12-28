@@ -202,15 +202,15 @@ struct CompiledTileDesign
     lock::ReentrantLock
 end
 
-# The compiled designs, by the `id`s of their kernels: a table of `once!`.
-const TILE_DESIGNS = Dict{Any, CompiledTileDesign}()
+# The compiled designs, by the `id`s of their kernels: made with `once!`.
+const TILE_DESIGNS = session_cache(Any, CompiledTileDesign)
 
 kernel_identity(kernel::TileKernel) = kernel.id
 
 # Kernels that differ from another one in the indices of their tiles only, which the cores do not
 # compute (see `same_core_code`): the identities of both. A design that runs the other one runs
-# these. Used with `TILE_KERNELS_LOCK` held.
-const SAME_PROGRAM = Dict{UInt, UInt}()
+# these.
+const SAME_PROGRAM = session_cache(UInt, UInt; lock = TILE_KERNELS_LOCK)
 
 # Whether two kernels are the same code but for the indices of their loads and stores, which are
 # the host's to compute. Changes the IR of both.
@@ -360,8 +360,7 @@ mutable struct MadeLaunch
 end
 
 # The launches made, by `launch_hash`.
-const MADE_LAUNCHES = Dict{UInt, Vector{MadeLaunch}}()
-const MADE_LAUNCHES_LOCK = ReentrantLock()
+const MADE_LAUNCHES = session_cache(UInt, Vector{MadeLaunch})
 
 # A hash of what does not take long to hash of `calls`.
 function launch_hash(calls::Vector{TileCall})
@@ -404,7 +403,7 @@ function launch_tiles(calls::Vector{TileCall}; design::Union{Nothing, CompiledTi
     end
     key = launch_hash(calls)
     world = Base.get_world_counter()
-    made = @lock MADE_LAUNCHES_LOCK begin
+    made = @lock MADE_LAUNCHES begin
         known = get(MADE_LAUNCHES, key, nothing)
         index = known === nothing ? nothing : findfirst(m -> is_launch_of(m, calls, arrays, design), known)
         index === nothing ? nothing : known[index]
@@ -422,7 +421,7 @@ function launch_tiles(calls::Vector{TileCall}; design::Union{Nothing, CompiledTi
                 design, Tuple{Any, Dims, Vector{Any}}[(c.f, c.grid, Any[argument_mark(a, arrays) for a in c.args]) for c in calls],
                 ids, new_launch(TileStage[TileStage(k, c, arrays) for (k, c) in zip(kernels, calls)], arrays, design), tile_switches(), world,
             )
-            @lock MADE_LAUNCHES_LOCK begin
+            @lock MADE_LAUNCHES begin
                 known = get!(() -> MadeLaunch[], MADE_LAUNCHES, key)
                 stale === nothing || filter!(m -> m !== stale, known)
                 push!(known, made)
@@ -433,16 +432,15 @@ function launch_tiles(calls::Vector{TileCall}; design::Union{Nothing, CompiledTi
     return nothing
 end
 
-# Release the compiled tile designs and the launches made on them: a part of
-# `empty_plans!`, which holds `PLANS_LOCK`.
-function empty_tile_plans!()
-    @lock MADE_LAUNCHES_LOCK empty!(MADE_LAUNCHES)
-    for design in values(TILE_DESIGNS)
-        @lock design.lock empty!(design.sequences)
-        close_design!(design.compiled)
+# Close the compiled tile designs, whose tables `empty_plans!` empties with this.
+function close_tile_designs!()
+    return @lock TILE_DESIGNS begin
+        for design in values(TILE_DESIGNS)
+            @lock design.lock empty!(design.sequences)
+            close_design!(design.compiled)
+        end
+        empty!(TILE_DESIGNS)
     end
-    empty!(TILE_DESIGNS)
-    return nothing
 end
 
 # The launch of `stages` on `arrays`, on `design` or on the design made for
@@ -506,7 +504,7 @@ end
 function stage_kinds(design::CompiledTileDesign, stages::Vector{TileStage})
     return map(stages) do stage
         id = kernel_identity(stage.kernel)
-        get(design.kinds, @lock(TILE_KERNELS_LOCK, get(SAME_PROGRAM, id, id))) do
+        get(design.kinds, get(SAME_PROGRAM, id, id)) do
             throw(KernelError("the design of this launch was not made for the tile kernel `$(stage.kernel.f)` with these argument types"))
         end
     end

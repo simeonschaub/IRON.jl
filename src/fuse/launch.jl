@@ -383,58 +383,11 @@ end
 #
 # The order of the locks, each taken only with those before it held: the lock
 # of the lists of a fused function (`FusedProgram`), the lock of a launch of a
-# list (`EntryLaunch`) or of a plan, `PLANS_LOCK`, the locks of single tables
-# (`TILE_KERNELS_LOCK`, `PASSES_APART_LOCK`, `FUSED_WORLDS_LOCK`,
-# `RECORDED_LOCK`, `STRUCTURED_LOCK`, `EPILOGUES_LOCK`), and then those of the runtime:
-# `DEVICE_LOCK`, the lock of a work, `STATE_LOCK` (see `stream.jl`).
-const PLANS = Dict{Any, Any}()
+# list (`EntryLaunch`) or of a plan, `PLANS_LOCK`, the locks of the other tables
+# (`SessionCache`; `TILE_KERNELS_LOCK` before the rest), and then those of the
+# runtime: `DEVICE_LOCK`, the lock of a work, `STATE_LOCK` (see `stream.jl`).
 const PLANS_LOCK = ReentrantLock()
-
-# The lock that the task making an entry holds, and how many tasks make or
-# wait for it.
-mutable struct Making
-    const lock::ReentrantLock
-    tasks::Int
-end
-
-# What is being made for `PLANS`, by table and key. An entry is there for as long as a task makes or waits for it.
-const MAKING = Dict{Any, Making}()
-
-"""
-    once!(make, table, key; keep = Returns(true))
-
-The entry of `table` (`PLANS`) for `key`, which `make()` makes if there is none and which is then stored if `keep` says so
-of it.
-
-Making a plan or a design can take `aiecc` a whole build, so `PLANS_LOCK` is
-held only to look at the table and to store into it. Tasks that ask for the
-same key while it is made wait for the one making it and get its entry, so a
-design is built once; tasks that ask for anything else, or run launches that
-have their plans, do not wait. If `make` throws, or what it makes is not kept,
-the tasks that wait, and those that ask before the last of them is done, try one
-after another: no two tasks make the entry of a key at the same time.
-"""
-function once!(make, table::AbstractDict, key; keep = Returns(true))
-    mine = (objectid(table), key)
-    making = @lock PLANS_LOCK begin
-        found = get(table, key, missing)
-        found === missing || return found
-        making = get!(() -> Making(ReentrantLock(), 0), MAKING, mine)
-        making.tasks += 1
-        making
-    end
-    try
-        return @lock making.lock begin
-            found = @lock PLANS_LOCK get(table, key, missing)
-            found === missing || return found
-            value = make()
-            keep(value) && @lock PLANS_LOCK (table[key] = value)
-            value
-        end
-    finally
-        @lock PLANS_LOCK ((making.tasks -= 1) == 0 && delete!(MAKING, mine))
-    end
-end
+const PLANS = session_cache(Any, Any; lock = PLANS_LOCK)
 
 function stage_text(infos::Vector{StageInfo})
     length(infos) == 1 || return "these $(length(infos)) stages in one launch"
@@ -579,7 +532,7 @@ example, can call this to release what they hold. The next launch of each kind
 makes its plan again, from the design kept on disk if there is one. The
 designs of programs of tile kernels and the launches made on them go as well.
 So does what was worked out for the tile kernels of the session
-(`forget_kernels!`). The analyzed kernels themselves stay, one for every
+(`empty_session!`). The analyzed kernels themselves stay, one for every
 kernel and size of tiles that was used: designs that are open name them.
 
 What the session remembers of the expressions it fused goes too, where it grows
@@ -590,15 +543,10 @@ statements that other tasks hold refer to them.
 """
 function empty_plans!()
     lock(PLANS_LOCK) do
-        empty!(PLANS)
         PLANNED[] === nothing || empty!(PLANNED[])
         # The designs of the plans are released here, each once.
-        empty_tile_plans!()
-        forget_kernels!()
-        @lock PASSES_APART_LOCK empty!(PASSES_APART)
-        @lock FUSED_WORLDS_LOCK empty!(FUSED_WORLDS)
-        @lock RECORDED_LOCK empty!(RECORDED)
-        @lock STRUCTURED_LOCK empty!(STRUCTURED)
+        close_tile_designs!()
+        empty_session!()
         # The lists of launches of compiled fused functions are old from
         # here on (`fuse/transform.jl`): one that is being made now, with
         # plans of before, is not kept.

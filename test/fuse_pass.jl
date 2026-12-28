@@ -1371,13 +1371,6 @@ pass_dims(W, x, d) = BFloat16.(sum(W * x; dims = d))
         @test length(code.stages) == 2 && occursin("f = identity", code.stages[1]) && occursin("of = nothing", code.stages[2])
     end
     @test length(compile_fused(pass_shifted_twice, typeof((x,))).stages) == 1
-    # What a session recorded of fused expressions is forgotten as a whole,
-    # the world ages it was recorded in included: the precompile workload
-    # leaves none of it in the package image.
-    IRON.RECORDED_WORLD[] = IRON.STRUCTURED_WORLD[] = 7
-    @lock IRON.PLANS_LOCK IRON.forget_fused!()
-    @test isempty(IRON.RECORDED) && isempty(IRON.STRUCTURED) && isempty(IRON.EPILOGUES) && isempty(IRON.FUSED_WORLDS)
-    @test IRON.RECORDED_WORLD[] == 0 && IRON.STRUCTURED_WORLD[] == 0
     # A function that holds a value is an error that names the line.
     @test_throws r"the function of the expression at .*fuse_pass.jl:\d+ is not a constant" compile_fused(
         pass_captures, typeof((W, x, 2.0f0)),

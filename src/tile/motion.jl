@@ -110,7 +110,7 @@ function planned_bytes(@nospecialize(f), @nospecialize(argtypes), ir::RegionIR.I
         core = core_plan(kernel, streams)
         shared = any(a -> access_slot(a) == SHARED_STREAM, kernel.accesses)
         # The plan is of this reading only.
-        @lock CORE_PLANS_LOCK delete!(CORE_PLANS, core.key)
+        delete!(CORE_PLANS, core.key)
         pool, words = core_pool([core]), HEADER_FIXED + length(core.fields)
         (; full = used_bytes(core_room(streams, pool, words, 2; shared)), design = used_bytes(core_room(streams, pool, words; shared)))
     catch e

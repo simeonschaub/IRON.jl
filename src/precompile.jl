@@ -52,8 +52,8 @@ function precompile_workload()
     # The pass over typed code (`fuse/program.jl`).
     fused_workload()
     forget_compiled!()
-    # What was recorded is of the session that precompiled.
-    forget_fused!()
+    # What was worked out is of the session that precompiled.
+    empty_session!(; identities = true)
     return nothing
 end
 
@@ -87,8 +87,6 @@ function precompile_tile_kernels(array, lazy)
             generate_mlir(canonical_program(kernels_design(kernels)))
         end
     end
-    empty_plans!()
-    forget_kernels!(; identities = true)
     return nothing
 end
 
@@ -146,9 +144,7 @@ function tile_workload()
     precompile(stores_nothing, (StageList, Vector{NPUArray}))
     precompile(tile_plan, (TileRun, Vector{NPUArray}))
     # The kernels and plans are of the session that precompiled.
-    forget_kernels!(; identities = true)
-    # So is what the layers above recorded.
-    forget_fused!()
+    empty_session!(; identities = true)
     return nothing
 end
 

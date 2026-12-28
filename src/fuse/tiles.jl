@@ -801,9 +801,8 @@ results_type(template, @nospecialize(T), @nospecialize(O), f) =
 
 # --- the kernel of a stage -------------------------------------------------------------------
 
-# The kernels made from templates, by template, argument types and function,
-# each with the world age it was made in.
-const FUSED_KERNELS = Dict{Any, Tuple{UInt, Union{Nothing, TileKernel}}}()
+# The kernels made from templates, by template, argument types and function.
+const FUSED_KERNELS = session_cache(Any, Union{Nothing, TileKernel}; lock = TILE_KERNELS_LOCK, by_world = true)
 
 """
     fused_kernel(template, argtypes, f) -> TileKernel
@@ -824,11 +823,8 @@ end
 
 function made_kernel(@nospecialize(template), @nospecialize(argtypes), f)
     key = (template, argtypes, fused_key(f), fused_world(f))
-    return @lock TILE_KERNELS_LOCK begin
-        world = Base.get_world_counter()
-        kept = get(FUSED_KERNELS, key, nothing)
-        (kept !== nothing && kept[1] == world) && return kept[2]
-        kernel = try
+    return get!(FUSED_KERNELS, key) do
+        try
             # The arrays of a stage may be one, and its templates load outside of their loops.
             interned_kernel(tile_kernel(template, argtypes; splice = ir -> splice_stage!(ir, f), distinct = false))
         catch e
@@ -836,8 +832,6 @@ function made_kernel(@nospecialize(template), @nospecialize(argtypes), f)
             @debug "no tile kernel for a stage" template argtypes exception = e
             nothing
         end
-        FUSED_KERNELS[key] = (world, kernel)
-        kernel
     end
 end
 
@@ -1025,7 +1019,7 @@ function placed_kernel((template, argtypes, f)::Tuple{Any, Any, Any}, place::Tup
     other = (flat_template(fused_shared!, types)..., f)
     placed = made_kernel(other...)
     placed === nothing && return nothing
-    same = @lock TILE_KERNELS_LOCK get!(SAME_PROGRAM, kernel_identity(placed)) do
+    same = get!(SAME_PROGRAM, kernel_identity(placed)) do
         codes = map(((t, argtypes, f),) -> tile_kernel(t, argtypes; splice = ir -> splice_stage!(ir, f), distinct = false), ((template, argtypes, f), other))
         same_core_code(codes...) ? kernel_identity(kernel) : kernel_identity(placed)
     end
@@ -2000,7 +1994,7 @@ end
 # and for their code and stack as far as a build has shown.
 function kernels_fit(kernels::TileKernel...)
     ids = sort!(unique!(UInt[kernel.id for kernel in kernels]))
-    (code_overflows(kernels...) || @lock TILE_KERNELS_LOCK ids in STACK_SHORTFALLS) && return false
+    (code_overflows(kernels...) || get(UNFIT_BUILDS, ids, nothing) === :stack) && return false
     return planned_fit(TileKernel[kernels...]) isa TileDesign
 end
 
@@ -2009,48 +2003,23 @@ end
 # looked at several times.
 function planned_fit(kernels::Vector{TileKernel})
     ids = sort!(unique!(UInt[kernel.id for kernel in kernels]))
-    return @lock TILE_KERNELS_LOCK get!(() -> fitted_design(unique(kernel_identity, kernels)), PLANNED_DESIGNS, (ids, over_rows(kernels), tile_columns()))
+    return get!(() -> fitted_design(unique(kernel_identity, kernels)), PLANNED_DESIGNS, (ids, over_rows(kernels), tile_columns()))
 end
 planned_design(kernels::Vector{TileKernel}) = or_throw(planned_fit(kernels))::TileDesign
-const PLANNED_DESIGNS = Dict{Tuple{Vector{UInt}, Bool, Int}, Union{TileDesign, Unfit}}()
+const PLANNED_DESIGNS = session_cache(Tuple{Vector{UInt}, Bool, Int}, Union{TileDesign, Unfit}; lock = TILE_KERNELS_LOCK)
 
-# The kernels, by `id`, whose code a build found to be too much for the program
-# memory of a core together. That is known only once `aiecc` has linked the
-# cores; the on-disk cache keeps it (see `compile`), so a later session finds
-# it out without a build, at the same launch.
-const PROGRAM_OVERFLOWS = Set{Vector{UInt}}()
-
-# The kernels, by `id`, that a build found to need more stack than their
-# tiles leave a core. With smaller tiles they may have it.
-const STACK_SHORTFALLS = Set{Vector{UInt}}()
-
-# Forget what the session worked out for its tile kernels: every table here
-# and in `src/tile` that grows with the kernels and their tiles. A table that
-# is added belongs in one of the two lists ("no table of a session is filled
-# when the package is loaded" in `test/latency.jl` finds one that is in none).
-#
-# The kernels themselves go only with `identities`, which is for a session
-# that ends (`src/precompile.jl`): a design that is open, a `SharedDesign` or
-# a `TileProgram` of the user, names its kernels by their `id`, and a kernel
-# that is analyzed again gets another. Kernels that are built as IR are found
-# again as the same kernel (`interned_kernel`).
-function forget_kernels!(; identities::Bool = false)
-    @lock TILE_KERNELS_LOCK begin
-        foreach(empty!, (FUSED_KERNELS, SAME_PROGRAM, PLANNED_DESIGNS, PROGRAM_OVERFLOWS, STACK_SHORTFALLS))
-        identities && foreach(empty!, (TILE_KERNELS, INTERNED_KERNELS))
-    end
-    @lock PROGRAM_BYTES_LOCK empty!(PROGRAM_BYTES)
-    identities || return nothing
-    @lock KERNELS_BY_ID_LOCK empty!(KERNELS_BY_ID)
-    @lock CORE_PLANS_LOCK empty!(CORE_PLANS)
-    return nothing
-end
+# The kernels, by `id`, that a build found not to fit a core together, and what
+# they lack: `:code`, too much of it for the program memory of a core, or
+# `:stack`, more than their tiles leave, which smaller tiles may. That is known
+# only once `aiecc` has linked the cores; the on-disk cache keeps it (see
+# `compile`), so a later session finds it out without a build, at the same launch.
+const UNFIT_BUILDS = session_cache(Vector{UInt}, Symbol; lock = TILE_KERNELS_LOCK)
 
 # Whether a build found the code of `kernels`, or of some of them, to be too
 # much for a core.
 function code_overflows(kernels::TileKernel...)
     ids = UInt[kernel.id for kernel in kernels]
-    return @lock TILE_KERNELS_LOCK any(known -> issubset(known, ids), PROGRAM_OVERFLOWS)
+    return @lock UNFIT_BUILDS any(((known, lacks),) -> lacks === :code && issubset(known, ids), UNFIT_BUILDS.entries)
 end
 
 # Whether elements of `T` are more bits than the cores compute with.
@@ -2790,7 +2759,7 @@ function tile_run(stages, count::Int, stand_ins::Dict{UnusedArgument, Int}, cols
                 q > 0 ? push!(placed, q) : push!(floats, -q)
             end
         end
-        push!(run.stages, TileStage(kernel_of(call.kernel.id), call.grid, integers, placed))
+        push!(run.stages, TileStage(call.kernel, call.grid, integers, placed))
         push!(run.of, i)
         append!(run.floats, floats)
     end
@@ -2977,10 +2946,9 @@ product_function(info::StageInfo) = column_rows(info.fused) > (is_grouped(first(
 const PASS_APART = Base.ScopedValues.ScopedValue{Union{Nothing, Bool}}(nothing)
 
 # What `apart_pass` found for a stage of a kind: its operands, result, sizes and
-# function, with the switches of the scope. `PASSES_APART_LOCK` is a lock of a
-# table (see `PLANS_LOCK`): nothing is computed while it is held.
-const PASSES_APART = Dict{Any, Bool}()
-const PASSES_APART_LOCK = ReentrantLock()
+# function, with the switches of the scope. Nothing is computed while its
+# lock is held.
+const PASSES_APART = session_cache(Any, Bool)
 
 """
     apart_pass(read) -> Bool
@@ -3015,7 +2983,7 @@ function apart_pass(read::StageRead)
         info.operands, info.out, info.size, info.fused, info.turned,
         read.types.arguments, tile_switches(),
     )
-    found = @lock PASSES_APART_LOCK get(PASSES_APART, key, nothing)
+    found = get(PASSES_APART, key, nothing)
     found === nothing || return found
     infos = first(localize([info]))
     one = Base.ScopedValues.with(() -> fused_launch([read], infos), PASS_APART => false, REFUSALS => nothing)
@@ -3028,7 +2996,7 @@ function apart_pass(read::StageRead)
         together = launch_time(one, transfers.parts, PASS_WAITS * transfers.waits)
         together > sum(call -> launch_seconds([FusedStage[call]]), only(two)) + 2 * load_time(tile_columns())
     end
-    @lock PASSES_APART_LOCK PASSES_APART[key] = apart
+    PASSES_APART[key] = apart
     return apart
 end
 
@@ -3481,9 +3449,9 @@ function columns_plan(run::TileRun, arrays::Vector{NPUArray})
             # too much for it, which other tiles of this launch do not change.
             (shared === nothing && (e isa ProgramOverflow || e isa StackShortfall)) || rethrow()
             @debug "IRON: these tile kernels do not fit a core, so their stages are made again" exception = e
-            @lock TILE_KERNELS_LOCK push!(e isa ProgramOverflow ? PROGRAM_OVERFLOWS : STACK_SHORTFALLS, sort!(map(kernel_identity, kernels)))
+            UNFIT_BUILDS[sort!(map(kernel_identity, kernels))] = e isa ProgramOverflow ? :code : :stack
             # What was found with the kernels as they seemed to fit.
-            @lock PASSES_APART_LOCK empty!(PASSES_APART)
+            empty!(PASSES_APART)
             return nothing
         end
         packed = NPUArray[packed_array(p) for p in run.packed]

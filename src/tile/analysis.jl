@@ -671,20 +671,14 @@ function tile_kernel(@nospecialize(f), @nospecialize(argtypes); splice = nothing
     kernel = TileKernel(
         id, f, argtypes, ir, reader.accesses, reader.loops, order, arrays, integers, floats, reader.axes, views, moved, stays, apart,
     )
-    @lock KERNELS_BY_ID_LOCK (KERNELS_BY_ID[id] = kernel)
     return kernel
 end
 
-# The analyzed kernels by their `id`, which is how the IR of a program names
-# the kernel of a stage: an attribute of an operation cannot hold code.
-const KERNELS_BY_ID = Dict{UInt, TileKernel}()
-const KERNELS_BY_ID_LOCK = ReentrantLock()
-
-"The analyzed kernel with the `id` `id`."
-kernel_of(id::UInt) = @lock KERNELS_BY_ID_LOCK KERNELS_BY_ID[id]
+# The lock of the tables of tile kernels.
+const TILE_KERNELS_LOCK = ReentrantLock()
 
 # The kernels that a front end built from templates, by the hash of their code.
-const INTERNED_KERNELS = Dict{UInt, Vector{TileKernel}}()
+const INTERNED_KERNELS = session_cache(UInt, Vector{TileKernel}; lock = TILE_KERNELS_LOCK, identities = true)
 
 """
     interned_kernel(kernel) -> TileKernel
@@ -712,8 +706,7 @@ const TILE_KERNEL_IDS = KernelCount(0)
 
 # The analyzed kernels, by function and argument types, each with the world
 # age it was last analyzed in.
-const TILE_KERNELS = Dict{Any, Tuple{UInt, TileKernel}}()
-const TILE_KERNELS_LOCK = ReentrantLock()
+const TILE_KERNELS = session_cache(Any, Tuple{UInt, TileKernel}; lock = TILE_KERNELS_LOCK, identities = true)
 
 """
     cached_tile_kernel(f, argtypes) -> TileKernel

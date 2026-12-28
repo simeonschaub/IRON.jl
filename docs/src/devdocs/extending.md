@@ -270,10 +270,10 @@ dialect" in `test/fuse.jl` does.
 | Cache | Key | Holds | Emptied by |
 |---|---|---|---|
 | `RECORDED` (`src/fuse/record.jl`) | the type of the lazy expression and its trace: sizes, which arrays are the same, compiled-in numbers | the `Epilogue` of the expression | any new method definition; [`empty_plans!`](@ref) |
-| `EPILOGUES` (`src/fuse/epilogue.jl`) | `Epilogue.key`: the structural hash of the IR with the positions of product and result, the number of arguments and the rows of reduced columns | one `Epilogue` per structure, so as many as the program has distinct fused expressions, whatever the sizes | never in a session: queued statements and the kernels of designs refer to them by key (`forget_fused!` is for precompilation) |
+| `EPILOGUES` (`src/fuse/epilogue.jl`) | `Epilogue.key`: the structural hash of the IR with the positions of product and result, the number of arguments and the rows of reduced columns | one `Epilogue` per structure, so as many as the program has distinct fused expressions, whatever the sizes | never in a session: queued statements and the kernels of designs refer to them by key (only the workload that precompiles the package empties it) |
 | `STRUCTURED` (`src/fuse/lower.jl`) | the signature of a call in a map body | its structured code | any new method definition; `empty_plans!` |
 | `STRUCTURED_KERNELS` (`src/compiler/compiler.jl`) | a worker's function and its argument types | its structured code | kept only while `generate_mlir` compiles one design |
-| `FUSED_WORLDS` (`src/fuse/epilogue.jl`) | `Epilogue.key` | the world age of the code it calls | checked again after any new method definition; [`empty_plans!`](@ref) |
+| `FUSED_WORLDS` (`src/fuse/epilogue.jl`) | `Epilogue.key` | the world age of the code it calls | any new method definition; [`empty_plans!`](@ref) |
 | `PLANS` (`src/fuse/launch.jl`) | `plan_key`: the kernels of the launch's stages, what tells two launches of their design apart (`stages_key`), the packed weights, the columns of cores, and on a shared design its kernels | a [`TilePlan`](@ref) | `empty_plans!` |
 | on disk, `IRON/design` and `IRON/checkpointed-design` | content hashes of the three toolchain artifacts, the `aiecc` flags, the MLIR text | xclbin and instructions, with the checkpoint for the second | never; a changed design is a new entry |
 | on disk, `IRON/program-overflow` | as `IRON/design` | the core whose code does not fit its program memory, and by how many bytes | never |
@@ -282,9 +282,15 @@ dialect" in `test/fuse.jl` does.
 All but the last three live for the session. The launches of tile kernels have
 caches of their own (see [The `nputile` dialect and its lowering](@ref)).
 
-Locks: `PLANS_LOCK` guards the schedules, plans and designs. It is held while
-one of them is looked up or stored, and while a schedule is worked out, but
-not while a plan or a design is made, which can take `aiecc` a whole build.
+A table of a session is a [`SessionCache`](@ref) that `session_cache` makes: a
+`Dict` with its lock, which is emptied when a method is defined if its entries
+hold for one world age. [`empty_session!`](@ref) empties all of them but those
+that others are told apart by. A test in `test/latency.jl` fails for a table
+that is not one of them and keeps what the precompile workload put into it.
+
+Locks: every use of a table takes its lock. `PLANS_LOCK`, that of `PLANS`, is
+also held while a schedule is worked out, but not while a plan or a design is
+made, which can take `aiecc` a whole build.
 [`once!`](@ref) gives every key that is being made a lock of its own, so tasks
 that ask for the same plan or design wait for the one that makes it, while
 other launches and builds go on. A launch takes no lock at all for a plan it

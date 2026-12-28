@@ -6,7 +6,7 @@ CurrentModule = IRON
 
 Arrays as XRT buffers, the build of a design, launching it and the streams of
 launches (`src/array.jl`, `src/runtime.jl`, `src/stream.jl`,
-`src/compiler/aiecc.jl`).
+`src/compiler/aiecc.jl`), and the tables that a session fills (`src/cache.jl`).
 
 ## Arrays and launches
 
@@ -15,6 +15,15 @@ Modules = [IRON]
 Public = false
 Filter = Main.internal
 Pages = Main.sources("array.jl", "runtime.jl")
+```
+
+## Tables of a session
+
+```@autodocs
+Modules = [IRON]
+Public = false
+Filter = Main.internal
+Pages = Main.sources("cache.jl")
 ```
 
 ## Streams of launches

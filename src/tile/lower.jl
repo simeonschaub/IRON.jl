@@ -1045,7 +1045,7 @@ function core_plan(kernel::TileKernel, streams::CoreStreams)
         core_plan_key(kernel, streams), kernel, streams, fields, skipped, loads, tiles, stores, releases, scratch,
         buffer, buffers, kept, moved, aliases, readers, conversions, work, inserted, strips,
     )
-    @lock CORE_PLANS_LOCK CORE_PLANS[plan.key] = plan
+    CORE_PLANS[plan.key] = plan
     return plan
 end
 
@@ -1102,10 +1102,9 @@ end
 
 # The plans of the cores, by key: the program of a core is made of singletons,
 # and names the kernels it runs by their keys.
-const CORE_PLANS = Dict{UInt, CorePlan}()
-const CORE_PLANS_LOCK = ReentrantLock()
+const CORE_PLANS = session_cache(UInt, CorePlan; identities = true)
 
-planned_core(key::UInt) = @lock CORE_PLANS_LOCK CORE_PLANS[key]
+planned_core(key::UInt) = CORE_PLANS[key]
 
 # --- the program of a core ---------------------------------------------------------------
 

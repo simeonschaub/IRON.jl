@@ -655,11 +655,30 @@ overlaid_activation(x) = overlaid_helper(x) - x
     @test isempty(IRON.FUSED_WORLDS) && isempty(IRON.PLANS)
 end
 
+@testset "tables of a session" begin
+    # A table is used as a `Dict` is. The entries of one that is of a world age
+    # are gone once a method is defined, and every table of the package is
+    # emptied with the session, but those that tell others apart.
+    table = IRON.SessionCache{Symbol, Int}()
+    @test isempty(table) && get(table, :a, 0) == 0 && get!(() -> 1, table, :a) == 1 && table[:a] == 1
+    table[:b] = 2
+    @test length(table) == 2 && haskey(table, :b) && sort(values(table)) == [1, 2] && Set(keys(table)) == Set((:a, :b))
+    @test !haskey(delete!(table, :b), :b) && isempty(empty!(table))
+    of_world = IRON.SessionCache{Symbol, Int}(; by_world = true)
+    of_world[:a] = 1
+    @test haskey(of_world, :a)
+    @eval a_new_method() = 1
+    @test isempty(of_world) && get!(() -> 2, of_world, :a) == 2
+    @test allunique(map(objectid, IRON.SESSION_CACHES)) && any(c -> c === IRON.PLANS, IRON.SESSION_CACHES)
+    kept = (IRON.EPILOGUES, IRON.INTERNED_KERNELS, IRON.TILE_KERNELS, IRON.CORE_PLANS)
+    @test all(c -> c.identities == any(k -> k === c, kept), IRON.SESSION_CACHES)
+end
+
 @testset "plans and designs made by several tasks" begin
     # Tasks that ask for the same entry while it is made get the one that is
     # made, once; a task that asks for another does not wait for it; and what
     # is found there takes no making.
-    table, made = Dict{Any, Any}(), Threads.Atomic{Int}(0)
+    table, made = IRON.SessionCache{Any, Any}(), Threads.Atomic{Int}(0)
     started, release = Channel{Nothing}(1), Channel{Nothing}(1)
     function slow()
         Threads.atomic_add!(made, 1)
@@ -673,23 +692,23 @@ end
     builders = [Threads.@spawn IRON.once!(slow, table, :design) for _ in 1:4]
     take!(started)
     @test !any(istaskdone, builders)
-    # `PLANS_LOCK` is free while the design is built.
+    # The lock of the table is free while the design is built.
     another = Threads.@spawn IRON.once!(() -> :other, table, :another)
     @test finishes(another) && fetch(another) === :other
-    @test trylock(IRON.PLANS_LOCK)
-    unlock(IRON.PLANS_LOCK)
+    @test trylock(table.lock)
+    unlock(table.lock)
     put!(release, nothing)
     @test all(finishes, builders) && all(t -> fetch(t) === :slow, builders)
     @test made[] == 1
-    @test table == Dict(:design => :slow, :another => :other)
+    @test table.entries == Dict(:design => :slow, :another => :other)
     @test IRON.once!(() -> error("made again"), table, :design) === :slow
-    @test isempty(IRON.MAKING)
+    @test isempty(table.making)
     # What is not kept is made again, and an error leaves nothing behind.
     @test IRON.once!(() -> nothing, table, :none; keep = !isnothing) === nothing
     @test !haskey(table, :none)
     @test_throws "no design" IRON.once!(() -> error("no design"), table, :failed)
     @test IRON.once!(() -> :now, table, :failed) === :now
-    @test isempty(IRON.MAKING)
+    @test isempty(table.making)
     # After a build that fails, the task that waited for it and one that asks
     # only then make the entry one after the other, and the second finds it.
     building, most, builds = Threads.Atomic{Int}(0), Threads.Atomic{Int}(0), Threads.Atomic{Int}(0)
@@ -706,20 +725,20 @@ end
     failed = Threads.@spawn IRON.once!(() -> build(failing, fail, nothing), table, :again)
     take!(failing)
     waiting = Threads.@spawn IRON.once!(() -> build(retrying, retry, :second), table, :again)
-    @test timedwait(() -> IRON.MAKING[(objectid(table), :again)].tasks == 2, 60) === :ok
+    @test timedwait(() -> table.making[:again].tasks == 2, 60) === :ok
     put!(fail, nothing)
     @test finishes(failed) && failed.result isa ErrorException
     # The waiting task builds now, while a third asks.
     @test timedwait(() -> isready(retrying), 60) === :ok
     take!(retrying)
     late = Threads.@spawn IRON.once!(() -> build(retrying, retry, :third), table, :again)
-    @test timedwait(() -> IRON.MAKING[(objectid(table), :again)].tasks == 2, 60) === :ok
+    @test timedwait(() -> table.making[:again].tasks == 2, 60) === :ok
     @test !istaskdone(late) && builds[] == 2
     put!(retry, nothing)
     @test finishes(waiting) && fetch(waiting) === :second
     @test finishes(late) && fetch(late) === :second
     @test builds[] == 2 && most[] == 1 && table[:again] === :second
-    @test isempty(IRON.MAKING)
+    @test isempty(table.making)
 
     # A launch that has its plan takes it without `PLANS_LOCK`, which another
     # task may hold.
@@ -1209,22 +1228,19 @@ end
 
 @testset "functions looked up by several tasks" begin
     # Tasks that plan at the same time look up the world ages of their
-    # functions together: each function is looked at once, and all of them
-    # are found.
+    # functions together, and all find the same.
     W, x = host_array(BFloat16, 64, 128), host_array(BFloat16, 128, 256)
     scaled(i) = first(fuse(Broadcast.instantiate(Broadcast.broadcasted(*, MatMul(W, x), 1 + i))))
     functions = [scaled(i) for i in 1:200]
     @test allunique(f.key for f in functions)
-    @lock IRON.FUSED_WORLDS_LOCK empty!(IRON.FUSED_WORLDS)
+    empty!(IRON.FUSED_WORLDS)
     worlds = fetch.(
         [
             Threads.@spawn [IRON.fused_world(f) for f in $order]
                 for order in (functions, reverse(functions), functions[[101:200; 1:100]], functions, reverse(functions), functions)
         ]
     )
-    @test all(f -> haskey(IRON.FUSED_WORLDS, f.key), functions)
-    world(f) = IRON.FUSED_WORLDS[f.key][2]
-    @test worlds[1] == world.(functions) == reverse(worlds[2])
+    @test worlds[1] == IRON.fused_world.(functions) == reverse(worlds[2])
     @test all(w -> Set(w) == Set(worlds[1]), worlds)
 end
 

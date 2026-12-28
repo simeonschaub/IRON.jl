@@ -86,8 +86,7 @@ pool_window(::Nothing) = 1
 
 # The functions of this session by their keys. A key is the structural hash of
 # the function, moved on where two different functions share a hash.
-const EPILOGUES = Dict{UInt, Epilogue}()
-const EPILOGUES_LOCK = ReentrantLock()
+const EPILOGUES = session_cache(UInt, Epilogue; identities = true)
 
 # The position of the operation that defines `v` among those of the root.
 function root_position(ir::RegionIR.IR, v::RegionIR.Value)
@@ -114,7 +113,7 @@ function intern(ir::RegionIR.IR, result::RegionIR.Value, product::RegionIR.Value
     h = hash((root_position(ir, result), root_position(ir, product), nargs, rows))
     key = RegionIR.structural_hash(ir, h)
     f = Epilogue(ir, result, product, ops, nargs, rows, key)
-    return @lock EPILOGUES_LOCK begin
+    return @lock EPILOGUES begin
         while true
             found = get(EPILOGUES, f.key, nothing)
             found === nothing && return EPILOGUES[f.key] = f
@@ -314,27 +313,15 @@ function calls_world(f::Epilogue)
     return world
 end
 
-# Per function: the world age it was last looked at in, and its `calls_world`
-# then. Tasks that make statements look it up at the same time, each holding
-# `FUSED_WORLDS_LOCK`.
-const FUSED_WORLDS = Dict{UInt, Tuple{UInt, UInt}}()
-const FUSED_WORLDS_LOCK = ReentrantLock()
+# The `calls_world` of every function that was looked at. Tasks that make
+# statements look them up at the same time.
+const FUSED_WORLDS = session_cache(UInt, UInt; by_world = true)
 
 # The world age since which the functions of `f` are what they are now. A plan
 # is for that code: defining one of the functions again, or anything they call,
 # gives the same expression another plan. Called from any task, with or without
 # `PLANS_LOCK` held.
-function fused_world(f::Epilogue)
-    return @lock FUSED_WORLDS_LOCK begin
-        now = Base.get_world_counter()
-        checked, world = get(FUSED_WORLDS, f.key, (UInt(0), UInt(0)))
-        if checked != now
-            world = calls_world(f)
-            FUSED_WORLDS[f.key] = (now, world)
-        end
-        world
-    end
-end
+fused_world(f::Epilogue) = get!(() -> calls_world(f), FUSED_WORLDS, f.key)
 fused_world(::Nothing) = UInt(0)
 
 # What a cache of plans keys a stage's function by: `fused_key`, which says what

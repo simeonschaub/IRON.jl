@@ -18,7 +18,7 @@ struct Hole{K} end
 hole(f::Epilogue) = Hole{f.key}()
 hole(::Nothing) = nothing
 
-epilogue(::Type{Hole{K}}) where {K} = @lock EPILOGUES_LOCK EPILOGUES[K]
+epilogue(::Type{Hole{K}}) where {K} = EPILOGUES[K]
 epilogue(::Hole{K}) where {K} = epilogue(Hole{K})
 epilogue(::Type{Nothing}) = nothing
 epilogue(::Nothing) = nothing
@@ -70,29 +70,20 @@ function apply!(b::RegionIR.Builder, @nospecialize(f), args...)
     return RegionIR.inline!(b, code, Any[literal(inlined_call), literal(f), args...])
 end
 
-# The structured code of `inlined_call` for each signature it was asked for in
-# the world age `STRUCTURED_WORLD`: the cores of a design, and the vectors of a
+# The structured code of `inlined_call` for each signature it was asked for,
+# and the type it returns: the cores of a design, and the vectors of a
 # tile, apply the same functions many times.
-const STRUCTURED = Dict{Any, Any}()
-const STRUCTURED_WORLD = Ref{UInt}(0)
-const STRUCTURED_LOCK = ReentrantLock()
+const STRUCTURED = session_cache(Any, Any; by_world = true)
 
 # The structured code of `inlined_call` for `signature`, as a kernel is compiled,
 # and the type it returns. The code is shared: it is copied from, never changed.
 function structured_call(@nospecialize(signature))
-    return @lock STRUCTURED_LOCK begin
-        world = Base.get_world_counter()
-        if STRUCTURED_WORLD[] != world
-            empty!(STRUCTURED)
-            STRUCTURED_WORLD[] = world
-        end
-        get!(STRUCTURED, signature) do
-            code, T = only(RegionIR.code_structured(inlined_call, signature; profile = :single_exit, interp = IRONInterpreter()))
-            RegionIR.exclusive_loops!(code)
-            RegionIR.dce!(code)
-            check_region_owners(code)
-            (code, T)
-        end
+    return get!(STRUCTURED, signature) do
+        code, T = only(RegionIR.code_structured(inlined_call, signature; profile = :single_exit, interp = IRONInterpreter()))
+        RegionIR.exclusive_loops!(code)
+        RegionIR.dce!(code)
+        check_region_owners(code)
+        (code, T)
     end
 end
 

@@ -22,8 +22,7 @@ function elf_code_bytes(path::AbstractString)
     return bytes
 end
 
-const PROGRAM_BYTES = Dict{Any, Int}()
-const PROGRAM_BYTES_LOCK = ReentrantLock()
+const PROGRAM_BYTES = session_cache(Any, Int)
 
 """
     IRON.program_memory(design::TileDesign) -> Int
@@ -34,7 +33,7 @@ it, once in a session.
 """
 function program_memory(design::TileDesign)
     key = Tuple(p.key for p in design.plans)
-    return @lock PROGRAM_BYTES_LOCK get!(PROGRAM_BYTES, key) do
+    return get!(PROGRAM_BYTES, key) do
         in_workdir() do workdir
             compile(canonical_program(design); workdir, cache = false)
             sizes = Int[]

@@ -321,7 +321,7 @@ are the reference. In outline:
   [`tile_run`](@ref) makes the [`TileRun`](@ref) that the `Launch` holds of the
   calls of its stages.
 - A build that finds the code of a launch's kernels too much for a core
-  records that (`PROGRAM_OVERFLOWS`), and the whole run is scheduled again.
+  records that (`UNFIT_BUILDS`), and the whole run is scheduled again.
   The on-disk cache keeps the overflow, so a later session arrives at the same
   launches.
 - A stage or a launch that tile kernels do not compute is an error that says

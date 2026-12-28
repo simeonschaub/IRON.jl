@@ -481,12 +481,9 @@ function trace!(t::Trace, bc::Broadcast.Broadcasted)
     return nothing
 end
 
-# The functions of the expressions recorded in the world age `RECORDED_WORLD`,
-# by the type and the tokens of each: an expression is evaluated at every
-# launch, and recorded once.
-const RECORDED = Dict{Any, Union{Nothing, Epilogue}}()
-const RECORDED_WORLD = Ref{UInt}(0)
-const RECORDED_LOCK = ReentrantLock()
+# The functions of the expressions that were recorded, by the type and the
+# tokens of each: an expression is evaluated at every launch, and recorded once.
+const RECORDED = session_cache(Any, Union{Nothing, Epilogue}; by_world = true)
 
 """
     recorded(finish, x, producer) -> (fused, arguments)
@@ -502,32 +499,14 @@ anywhere has every expression recorded again, as it may change what one calls.
 function recorded(finish, x, producer::Union{MatMul, Conv})
     t = Trace(producer, Any[], Any[], Any[])
     trace!(t, x)
-    key = (typeof(x), t.tokens)
-    world = Base.get_world_counter()
-    found = @lock RECORDED_LOCK begin
-        if RECORDED_WORLD[] != world
-            empty!(RECORDED)
-            RECORDED_WORLD[] = world
-        end
-        get(RECORDED, key, missing)
+    fused = get!(RECORDED, (typeof(x), t.tokens)) do
+        e, v = record_expression(x)
+        fused = finish(e, v)
+        (length(e.arguments) == length(t.arguments) && all(splat(===), zip(e.arguments, t.arguments))) || error(
+            "IRON: the arguments of a fused expression were recorded in another order \
+            than it is traced in; this is a bug in IRON"
+        )
+        fused
     end
-    found === missing || return found, t.arguments
-    e, v = record_expression(x)
-    fused = finish(e, v)
-    (length(e.arguments) == length(t.arguments) && all(splat(===), zip(e.arguments, t.arguments))) || error(
-        "IRON: the arguments of a fused expression were recorded in another order \
-        than it is traced in; this is a bug in IRON"
-    )
-    @lock RECORDED_LOCK RECORDED_WORLD[] == world && (RECORDED[key] = fused)
     return fused, t.arguments
-end
-
-# Forget the functions of this session and what was recorded and structured for
-# them. Called with `PLANS_LOCK` held, or where nothing else runs.
-function forget_fused!()
-    @lock EPILOGUES_LOCK empty!(EPILOGUES)
-    @lock FUSED_WORLDS_LOCK empty!(FUSED_WORLDS)
-    @lock RECORDED_LOCK (empty!(RECORDED); RECORDED_WORLD[] = 0)
-    @lock STRUCTURED_LOCK (empty!(STRUCTURED); STRUCTURED_WORLD[] = 0)
-    return nothing
 end

@@ -916,7 +916,7 @@ end
     # not in one launch from then on.
     try
         kernels = sort([s.kernel.id for s in only(launches(wide)).tiles.stages[1:2]])
-        @lock IRON.TILE_KERNELS_LOCK push!(IRON.PROGRAM_OVERFLOWS, kernels)
+        IRON.UNFIT_BUILDS[kernels] = :code
         @test all(launch -> !issubset(kernels, [s.kernel.id for s in launch.tiles.stages]), launches(wide))
     finally
         IRON.empty_plans!()
