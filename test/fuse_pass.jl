@@ -503,9 +503,10 @@ end
     # Launches made in the scope of a shared design are not those of another scope.
     @test !IRON.is_entry_of(entry, r, world, (1, UInt[]))
     # Nor are those for other columns of the array, or without tile kernels over its rows.
-    usual = IRON.list_mode()
-    @test isequal(usual, IRON.list_mode())
-    @test all(s -> !isequal(usual, Base.ScopedValues.with(IRON.list_mode, s)), (IRON.TILE_ROWS => false, IRON.TILE_COLUMNS => 4))
+    mode() = IRON.list_mode(IRON.SCOPE[])
+    usual = mode()
+    @test isequal(usual, mode()) && !isequal(usual, IRON.with_options(mode; apart = true))
+    @test all(s -> !isequal(usual, Base.ScopedValues.with(mode, s)), (IRON.TILE_ROWS => false, IRON.TILE_COLUMNS => 4))
     IRON.empty_plans!()
     @test !IRON.is_entry_of(entry, r, world, nothing)
 end
@@ -918,14 +919,14 @@ end
         @test IRON.stage_numbers!(Float32[], x, false, Int32) == [reinterpret(Float32, s)]
         # The planner of products has the same number for the stage, by its
         # bits, so the stage is a launch of tile kernels and no fallback.
-        planned = IRON.plan_stages(IRON.ProductPlanner(), only(lists), 0)
+        planned = IRON.plan_stages(IRON.ProductPlanner(), IRON.Planning(), only(lists), 0)
         @test planned !== nothing && only(planned).floats == [1]
     end
     # A `Float64` is passed as the `Float32` next to it, by both as well.
     _, lists = pass_lists(() -> pass_scaled(host_array(BFloat16, 8, 8), host_array(BFloat16, 8, 4), 0.1))
     _, x = only(only(lists))
     @test IRON.stage_numbers(x) == [0.1f0]
-    @test only(IRON.plan_stages(IRON.ProductPlanner(), only(lists), 0)).floats == [1]
+    @test only(IRON.plan_stages(IRON.ProductPlanner(), IRON.Planning(), only(lists), 0)).floats == [1]
     # Another integer is passed as the `Float32` that equals it, or is an
     # error that names the line of the stage.
     @test IRON.received_number(Int32, reinterpret(Float32, Int32(-16777219))) === Int32(-16777219)
@@ -1052,7 +1053,7 @@ end
     _, lists = pass_lists(() -> pass_soft_scaled!(p, y, W, x))
     stages = only(lists)
     @test [typeof(planner) for (planner, _) in IRON.stage_runs(stages)] == [IRON.ProductPlanner, IRON.KernelPlanner]
-    planned(apart) = Base.ScopedValues.with(() -> IRON.plan_stages(IRON.ProductPlanner(), stages[1:1], 0), IRON.PASS_APART => apart)
+    planned(apart) = IRON.plan_stages(IRON.ProductPlanner(), IRON.Planning(; options = IRON.PlanOptions(; apart)), stages[1:1], 0)
     @test [l.apart for l in planned(true)] == [true, true] && IRON.joined(planned(true)) === nothing
     @test [l.apart for l in planned(false)] == [false]
     IRON.empty_plans!()
@@ -1102,7 +1103,7 @@ end
     # planner after it.
     s, y = host_array(Float32, 1000, 64), host_array(Float32, 1000, 64)
     W, v = host_array(BFloat16, 1000, 64), host_array(BFloat16, 64, 64)
-    text = Base.ScopedValues.with(() -> plan_of(() -> pass_soft_scaled!(s, y, W, v)), IRON.PASS_APART => true)
+    text = IRON.with_options(() -> plan_of(() -> pass_soft_scaled!(s, y, W, v)); apart = true)
     @test rest(text) == """
         launch 1:
           stage 1: a3 = softmax(a1 * a2; dims = 1)
@@ -1115,7 +1116,7 @@ end
         """
     @test length(kernels(text)) == 3 && all(is_call, kernels(text)) && startswith(kernels(text)[3], "    `elementwise!`")
     # In one launch, the stages of two planners may become one design.
-    text = Base.ScopedValues.with(() -> plan_of(() -> pass_soft_scaled!(s, y, W, v)), IRON.PASS_APART => false)
+    text = IRON.with_options(() -> plan_of(() -> pass_soft_scaled!(s, y, W, v)); apart = false)
     @test count("launch ", text) == 3 && length(kernels(text)) == 3
     @test endswith(text, "These launches are one if their kernels fit the cores of one design, which is known when it is built.\n")
 
@@ -1138,7 +1139,7 @@ Base.size(p::PassUnfit) = size(p.x)
 struct PassUnfitPlanner <: IRON.StagePlanner end
 IRON.planner(::PassUnfit) = PassUnfitPlanner()
 const PASS_UNFIT = (; tries = Ref(0), stages = Ref(IRON.TileStage[]))
-function IRON.plan_stages(::PassUnfitPlanner, stages, before::Int)
+function IRON.plan_stages(::PassUnfitPlanner, planning, stages, before::Int)
     PASS_UNFIT.tries[] += 1
     unfit = IRON.PlannedLaunch(PASS_UNFIT.stages[], NPUArray[], Int[], Int[], Tuple{Vector{Int}, Int}[], false, () -> nothing, Int[])
     return IRON.PlannedLaunch[unfit]
@@ -1150,7 +1151,7 @@ end
     y, W, x = host_array(BFloat16, 16, 32), host_array(BFloat16, 16, 16), host_array(BFloat16, 16, 32)
     _, lists = pass_lists(() -> pass_unfit_product!(y, W, x))
     PASS_UNFIT.stages[] = only(IRON.launches_of(IRON.stage_statements(only(lists)))).tiles.stages
-    @test_throws r"made 16 times.*The last one: `fused_\w+!` on a grid of \d+"s IRON.ready_launches(Any[(host_array(Float32, 16, 32), PassUnfit(x))])
+    @test_throws r"made 16 times.*The last one: `fused_\w+!` on a grid of \d+"s IRON.ready_launches(IRON.Planning(), Any[(host_array(Float32, 16, 32), PassUnfit(x))])
     @test PASS_UNFIT.tries[] == IRON.PLAN_ATTEMPTS == 16
     IRON.empty_plans!()
 end
@@ -1392,7 +1393,7 @@ end
 end
 
 @testset "stages that tile kernels run in one launch" begin
-    planned(list) = IRON.plan_stages(IRON.ProductPlanner(), list, 0)
+    planned(list) = IRON.plan_stages(IRON.ProductPlanner(), IRON.Planning(), list, 0)
     # A function of a product takes what the product before it stores: a tile
     # kernel loads it where the stage before left it.
     W, u = host_array(BFloat16, 512, 512), host_array(BFloat16, 512, 1)
@@ -1956,7 +1957,7 @@ end
     IRON.undefine!(hs[1], "not stored yet")
     design = let
         IRON.SharedDesign(; compiling = nothing) do
-            @test IRON.dry_run() && IRON.SHARED[] === nothing
+            @test IRON.dry_run() && IRON.SCOPE[].design === nothing
             @test net!() === hs[3]
             @test_throws "dry run for an `IRON.SharedDesign`" IRON.check_defined(hs[3])
             @test_throws "dry run for an `IRON.SharedDesign`" IRON.check_defined(hs[1])
@@ -2052,7 +2053,7 @@ end
     # launch says so, which `IRON.run_counts` counts.
     planned(f) = IRON.launches_of(IRON.Statement[IRON.stage_statement(dest, x) for stages in last(pass_lists(f)) for (dest, x) in stages])
     IRON.shared(design) do
-        @test !IRON.is_strict(IRON.SHARED[])
+        @test !IRON.SCOPE[].strict
         @test all(launch -> !launch.fallback, planned(net!))
         @test only(planned(() -> pass_shared_tanh!(y, W, x))).fallback
     end

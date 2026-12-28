@@ -154,7 +154,7 @@ const GROUPS_RESULT_TILES = 4.6
 const GROUPS_NORM = 10
 
 """
-    dense_time(form, M, K, N, TA, TB; rows, out, sums, strips, beside) -> Float64
+    dense_time(planning, form, M, K, N, TA, TB; rows, out, sums, strips, beside) -> Float64
 
 An estimate of the seconds that the cores take for the product of `M x K` and
 `K x N` as `form`, for comparing forms: the longest of what a column of the
@@ -172,7 +172,7 @@ only one of its design. Of the result, `out` is the bytes of an element and
 have tiles in strips where the form takes them so, which the estimate for `Int8`
 counts.
 """
-function dense_time(form::DenseForm, M::Int, K::Int, N::Int, TA = BFloat16, TB = BFloat16; rows::Bool = alone_over_rows(form, M, N), out::Int = 4, sums::Bool = true, strips::Bool = true, beside::Bool = false)
+function dense_time(planning, form::DenseForm, M::Int, K::Int, N::Int, TA = BFloat16, TB = BFloat16; rows::Bool = alone_over_rows(form, M, N), out::Int = 4, sums::Bool = true, strips::Bool = true, beside::Bool = false)
     shares = launch_shares(dense_grid(form, M, N))
     rounds = maximum(share -> share.rounds, shares)
     form.kind === :spread && return spread_time(form, M, K, N, TA, TB)
@@ -182,7 +182,7 @@ function dense_time(form::DenseForm, M::Int, K::Int, N::Int, TA = BFloat16, TB =
     # Over bands a core has all the tiles of columns that are its own, which
     # the cores of a row share (see `row_kernel`), in groups whole ones.
     columns = !bands ? form.tn : form.kind === :groups ? form.tn * cld(N, CORE_ROWS * form.tn) : cld(N, CORE_ROWS)
-    TA === Int8 && return int8_time(form, M, K, N, length(shares), rounds, rows, out, strips && takes_strips(form, K, sums), beside)
+    TA === Int8 && return int8_time(planning, form, M, K, N, length(shares), rounds, rows, out, strips && takes_strips(form, K, sums), beside)
     # Parts that overlap are sent whole.
     covered = form.step < form.Kp < K ? dense_parts(form, K) * form.Kp / K : 1.0
     weights = rounds * covered * elements * operand_bytes(TA) * sizeof(BFloat16)
@@ -251,7 +251,7 @@ takes_strips(form::DenseForm, K::Int, sums::Bool) = (form.kind !== :columns || d
     (!sums || strips_walk((form.tm, form.tn), Int32, OUT_STREAM))
 
 """
-    int8_time(form, M, K, N, cols, rounds, over, out, strips, beside) -> Float64
+    int8_time(planning, form, M, K, N, cols, rounds, over, out, strips, beside) -> Float64
 
 The estimate of [`dense_time`](@ref) for `Int8`, in `rounds` of each of `cols`
 columns of the array and in a design `over` rows or not: the longest of what a
@@ -286,8 +286,8 @@ fewer runs of bytes, which take `HOST_RUN_TIME` and `INT8_RUN_TIME` each, and th
 header of the stage is as large as what the memory tile holds. Where the memory tiles
 keep the weights (see `int8_kept`) the time is [`groups_time`](@ref).
 """
-function int8_time(form::DenseForm, M::Int, K::Int, N::Int, cols::Int, rounds::Int, over::Bool, out::Int, strips::Bool, beside::Bool)
-    int8_kept(form, M, K, N, over, out, beside) && return groups_time(form, M, K, N, out; kept = true, beside)
+function int8_time(planning, form::DenseForm, M::Int, K::Int, N::Int, cols::Int, rounds::Int, over::Bool, out::Int, strips::Bool, beside::Bool)
+    int8_kept(planning, form, M, K, N, over, out, beside) && return groups_time(form, M, K, N, out; kept = true, beside)
     parts = dense_parts(form, K)
     groups = cld(cld(N, CORE_ROWS), form.tn)
     if form.kind === :columns

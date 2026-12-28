@@ -1635,7 +1635,7 @@ if npu_present()
                 @test all(s -> abs(s - 1) <= 1.0f-6, sum(Array(p); dims = 1))
                 # Either way gives the same.
                 other = NPUArray{Float32}(undef, M, N)
-                M <= 2048 && quiet(() -> Base.ScopedValues.with(() -> (@fuse other .= softmax(a * b; dims = 1)), IRON.PASS_APART => runs == 1))
+                M <= 2048 && quiet(() -> IRON.with_options(() -> (@fuse other .= softmax(a * b; dims = 1)); apart = runs == 1))
                 M <= 2048 && @test Array(other) == Array(p)
             end
             # A pass that is a launch of its own stays one next to a stage of
@@ -1649,7 +1649,7 @@ if npu_present()
                     y .= p .* 2.0f0
                 end
                 for (apart, runs) in ((true, 3), (false, 1))
-                    Base.ScopedValues.with(IRON.PASS_APART => apart) do
+                    IRON.with_options(; apart) do
                         quiet(both!)
                         IRON.synchronize()
                         IRON.reset_run_counts!()
@@ -2306,7 +2306,7 @@ if npu_present()
                 ]
                 A, B = rand(rng, Int8(-9):Int8(9), M, K), rand(rng, Int8(-9):Int8(9), K, N)
                 y = NPUArray{Int32}(undef, M, N)
-                Base.ScopedValues.with(IRON.DENSE_FORM => form) do
+                IRON.with_options(; form) do
                     quiet(() -> product!(y, NPUArray(A), NPUArray(B)))
                 end
                 @test Array(y) == Int32.(A) * Int32.(B)
@@ -2327,7 +2327,7 @@ if npu_present()
                 )
                 A, B = rand(rng, Int8(-9):Int8(9), M, K), rand(rng, Int8(-9):Int8(9), K, N)
                 y = NPUArray{Int32}(undef, M, N)
-                Base.ScopedValues.with(IRON.DENSE_FORM => form) do
+                IRON.with_options(; form) do
                     quiet(() -> product!(y, NPUArray(A), NPUArray(B)))
                 end
                 @test Array(y) == Int32.(A) * Int32.(B)
@@ -2340,7 +2340,7 @@ if npu_present()
             for M in (10, 100)
                 A, B = rand(rng, Int8(-9):Int8(9), M, 128), rand(rng, Int8(-9):Int8(9), 128, 4096)
                 y = NPUArray{Int32}(undef, M, 4096)
-                Base.ScopedValues.with(IRON.DENSE_FORM => IRON.DenseForm(64, 64, 64, :groups, 64)) do
+                IRON.with_options(; form = IRON.DenseForm(64, 64, 64, :groups, 64)) do
                     quiet(() -> product!(y, NPUArray(A), NPUArray(B)))
                 end
                 @test Array(y) == Int32.(A) * Int32.(B)
@@ -2372,7 +2372,7 @@ if npu_present()
                 A, B, c = rand(rng, Int8(-9):Int8(9), M, K), rand(rng, Int8(-9):Int8(9), K, N), rand(rng, Int32(-999):Int32(999), M)
                 sums = Int32.(A) * Int32.(B)
                 y, z = NPUArray{Int32}(undef, M, N), NPUArray{Int8}(undef, M, N)
-                Base.ScopedValues.with(IRON.DENSE_FORM => held) do
+                IRON.with_options(; form = held) do
                     quiet(() -> product!(y, NPUArray(A), NPUArray(B)))
                     quiet(() -> scaled!(z, NPUArray(A), NPUArray(B), NPUArray(c)))
                 end
@@ -2386,26 +2386,28 @@ if npu_present()
             # design in turns: with bands of half of what a memory tile has for them and of
             # all of it, sent twice to 64 times, in one round and in several, of which two send
             # as often as the locks count.
-            Base.ScopedValues.with(IRON.KEEP_SHARED => true, IRON.DENSE_FORM => IRON.DenseForm(32, 32, 64, :groups, 64)) do
-                launches = map(((512, 256, 384), (256, 128, 512), (768, 4096, 256), (256, 8192, 256), (300, 256, 250), (256, 64, 4096), (512, 64, 8192))) do (M, K, N)
-                    A, B = rand(rng, Int8(-9):Int8(9), M, K), rand(rng, Int8(-9):Int8(9), K, N)
-                    (y = NPUArray{Int32}(undef, M, N), a = NPUArray(A), b = NPUArray(B), want = Int32.(A) * Int32.(B))
-                end
-                for (y, a, b, want) in (launches..., reverse(launches)..., launches...)
-                    fill!(y, 0)
-                    quiet(() -> product!(y, a, b))
-                    @test Array(y) == want
-                end
-                @test all(key -> key[end - 3], keys(IRON.TILE_DESIGNS)) && length(IRON.TILE_DESIGNS) == 1
-                IRON.empty_plans!()
-                # With a bias, which goes to the cores once for each round, before the weights.
-                for (M, K, N) in ((512, 256, 384), (300, 256, 250))
-                    A, B, c = rand(rng, Int8(-9):Int8(9), M, K), rand(rng, Int8(-9):Int8(9), K, N), rand(rng, Int32(-999):Int32(999), M)
-                    z = NPUArray{Int8}(undef, M, N)
-                    quiet(() -> scaled!(z, NPUArray(A), NPUArray(B), NPUArray(c)))
-                    @test Array(z) == shift_round_saturate.(Int8, max.(Int32.(A) * Int32.(B) .+ c, Int32(0)), 7)
-                    @test all(key -> key[end - 3], keys(IRON.TILE_DESIGNS))
+            Base.ScopedValues.with(IRON.KEEP_SHARED => true) do
+                IRON.with_options(; form = IRON.DenseForm(32, 32, 64, :groups, 64)) do
+                    launches = map(((512, 256, 384), (256, 128, 512), (768, 4096, 256), (256, 8192, 256), (300, 256, 250), (256, 64, 4096), (512, 64, 8192))) do (M, K, N)
+                        A, B = rand(rng, Int8(-9):Int8(9), M, K), rand(rng, Int8(-9):Int8(9), K, N)
+                        (y = NPUArray{Int32}(undef, M, N), a = NPUArray(A), b = NPUArray(B), want = Int32.(A) * Int32.(B))
+                    end
+                    for (y, a, b, want) in (launches..., reverse(launches)..., launches...)
+                        fill!(y, 0)
+                        quiet(() -> product!(y, a, b))
+                        @test Array(y) == want
+                    end
+                    @test all(key -> key[end - 3], keys(IRON.TILE_DESIGNS)) && length(IRON.TILE_DESIGNS) == 1
                     IRON.empty_plans!()
+                    # With a bias, which goes to the cores once for each round, before the weights.
+                    for (M, K, N) in ((512, 256, 384), (300, 256, 250))
+                        A, B, c = rand(rng, Int8(-9):Int8(9), M, K), rand(rng, Int8(-9):Int8(9), K, N), rand(rng, Int32(-999):Int32(999), M)
+                        z = NPUArray{Int8}(undef, M, N)
+                        quiet(() -> scaled!(z, NPUArray(A), NPUArray(B), NPUArray(c)))
+                        @test Array(z) == shift_round_saturate.(Int8, max.(Int32.(A) * Int32.(B) .+ c, Int32(0)), 7)
+                        @test all(key -> key[end - 3], keys(IRON.TILE_DESIGNS))
+                        IRON.empty_plans!()
+                    end
                 end
             end
             # So do those of a kernel written by hand, where a launch is worth it.
@@ -2510,7 +2512,7 @@ if npu_present()
                 A, x, C = (rand(rng, Int8(-9):Int8(9), dims) for dims in ((M, 128), (128, 128), (200, M)))
                 b, c = rand(rng, Int32(-999):Int32(999), M), rand(rng, Int32(-99):Int32(99), 200)
                 h, z = NPUArray{Int8}(undef, M, 128), NPUArray{Int8}(undef, 200, 128)
-                Base.ScopedValues.with(IRON.DENSE_FORM => held) do
+                IRON.with_options(; form = held) do
                     quiet(() -> two_layers!(z, h, NPUArray(A), NPUArray(x), NPUArray(b), NPUArray(C), NPUArray(c)))
                 end
                 want = shift_round_saturate.(Int8, max.(Int32.(A) * Int32.(x) .+ b, Int32(0)), 7)
@@ -2524,7 +2526,7 @@ if npu_present()
             for (M, K, N) in ((512, 128, 256), (500, 128, 256))
                 A, B = BFloat16.(rand(rng, -4:4, M, K) ./ 8), BFloat16.(rand(rng, -4:4, K, N) ./ 8)
                 y = NPUArray{Float32}(undef, M, N)
-                Base.ScopedValues.with(IRON.DENSE_FORM => IRON.DenseForm(64, 32, 64, :groups)) do
+                IRON.with_options(; form = IRON.DenseForm(64, 32, 64, :groups)) do
                     quiet(() -> product!(y, NPUArray(A), NPUArray(B)))
                 end
                 @test Array(y) == Float32.(A) * Float32.(B)
@@ -2541,7 +2543,7 @@ if npu_present()
                 c = rand(rng, Int32(-99999):Int32(99999), M)
                 sums = Int32.(A) * Int32.(B)
                 y, z = NPUArray{Int32}(undef, M, N), NPUArray{Int8}(undef, M, N)
-                Base.ScopedValues.with(IRON.DENSE_FORM => overlapping) do
+                IRON.with_options(; form = overlapping) do
                     quiet(() -> product!(y, NPUArray(A), NPUArray(B)))
                     quiet(() -> scaled!(z, NPUArray(A), NPUArray(B), NPUArray(c)))
                 end
@@ -2556,7 +2558,7 @@ if npu_present()
                 B = BFloat16.(rand(rng, -4:4, K, N) ./ 4)
                 y = NPUArray{Float32}(undef, 128, N)
                 W <: MX && Kp == 56 && continue # not whole chunks
-                Base.ScopedValues.with(IRON.DENSE_FORM => IRON.DenseForm(64, tn, Kp, :groups)) do
+                IRON.with_options(; form = IRON.DenseForm(64, tn, Kp, :groups)) do
                     quiet(() -> product!(y, A, NPUArray(B)))
                 end
                 @test isapprox(Array(y), Float32.(Float64.(Array(A)) * Float64.(B)); rtol = 1.0e-5)
@@ -2596,7 +2598,7 @@ if npu_present()
                 A, B, c = rand(rng, Int8(-9):Int8(9), M, K), rand(rng, Int8(-9):Int8(9), K, N), rand(rng, Int32(-999):Int32(999), M)
                 sums = Int32.(A) * Int32.(B)
                 y, z = NPUArray{Int32}(undef, M, N), NPUArray{Int8}(undef, M, N)
-                Base.ScopedValues.with(IRON.DENSE_FORM => form) do
+                IRON.with_options(; form) do
                     quiet(() -> product!(y, NPUArray(A), NPUArray(B)))
                     quiet(() -> narrowed!(z, NPUArray(A), NPUArray(B), NPUArray(c)))
                 end

@@ -59,14 +59,30 @@ end
 
 Base.show(io::IO, d::SharedDesign) = print(io, "IRON.SharedDesign of ", length(d.tiles.kernels), " tile kernels")
 
-# The shared design that the launches of a scope run on, and whether every
-# launch has to.
-struct SharedScope
-    design::SharedDesign
-    strict::Bool
+# What the launches of a scope are planned with: the shared design that they run
+# on, if any, whether every launch has to, and the options.
+Base.@kwdef struct LaunchScope
+    design::Union{Nothing, SharedDesign} = nothing
+    strict::Bool = false
+    options::PlanOptions = PlanOptions()
 end
-const SHARED = Base.ScopedValues.ScopedValue{Union{Nothing, SharedScope}}(nothing)
-is_strict(scope::Union{Nothing, SharedScope}) = scope !== nothing && scope.strict
+const SCOPE = Base.ScopedValues.ScopedValue(LaunchScope())
+
+# With the functions that the tile kernels of the design apply as they are defined now.
+function Planning(scope::LaunchScope)
+    shared = scope.design === nothing ? nothing : scope.design.tiles
+    shared === nothing || kernels_now!(shared)
+    return Planning(; scope.options, shared)
+end
+
+"""
+    with_options(f; form = nothing, apart = nothing)
+
+Call `f()` with its launches planned with the [`PlanOptions`](@ref) given, for
+measuring one choice against another.
+"""
+with_options(f; options...) =
+    Base.ScopedValues.with(f, SCOPE => LaunchScope(SCOPE[].design, SCOPE[].strict, PlanOptions(; options...)))
 
 """
     IRON.shared(f, design::SharedDesign; strict = false)
@@ -87,8 +103,8 @@ A fused function is one list of stages, and it runs on `design` if the kernels
 of the design compute all of them. Otherwise all of it runs as outside of `IRON.shared`, which is counted
 for each of its launches, and with `strict` is an error that names the line.
 """
-shared(f, design::SharedDesign; strict::Bool = is_strict(SHARED[])) =
-    Base.ScopedValues.with(f, SHARED => SharedScope(design, strict))
+shared(f, design::SharedDesign; strict::Bool = SCOPE[].strict) =
+    Base.ScopedValues.with(f, SCOPE => LaunchScope(design, strict, SCOPE[].options))
 
 # What a dry run has recorded: the runs of statements, and the arrays it has
 # marked as having no contents, with what they were marked as before. Tasks
@@ -160,9 +176,9 @@ end
 function SharedDesign(f, base::Union{Nothing, SharedDesign} = nothing; compiling = missing)
     DRY_RUN[] === nothing || error("IRON: a dry run for an `IRON.SharedDesign` is in another's")
     check_host_access()
-    dry = DryRun()
+    dry, options = DryRun(), SCOPE[].options
     try
-        Base.ScopedValues.with(f, DRY_RUN => dry, SHARED => nothing)
+        Base.ScopedValues.with(f, DRY_RUN => dry, SCOPE => LaunchScope(; options))
     finally
         @lock dry.lock begin
             @atomic dry.closed = true
@@ -176,19 +192,18 @@ function SharedDesign(f, base::Union{Nothing, SharedDesign} = nothing; compiling
     # The design of tile kernels has the kernels of each recorded run as the
     # launches of that run choose them in `IRON.shared`: the kernels of a
     # launch are chosen for the stages that are in it.
-    return shared_tile_design(runs, base; compiling)
+    return shared_tile_design(runs, base; options, compiling)
 end
 
 """
-    shared_mode()
+    shared_mode(scope)
 
-What tells the schedules of the launches of this scope from those of another:
+What tells the launches of `scope` from those of another:
 `nothing` outside [`IRON.shared`](@ref), and in it the shared design with the
 code that the functions of its tile kernels have now, which it is compiled of.
 """
-function shared_mode()
-    scope = SHARED[]
-    scope === nothing && return nothing
+function shared_mode(scope::LaunchScope)
     design = scope.design
+    design === nothing && return nothing
     return (design.id, kernels_now!(design.tiles))
 end

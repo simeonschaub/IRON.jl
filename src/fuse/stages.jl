@@ -280,9 +280,7 @@ end
 # The planner of the stage `dest = x`.
 stage_planner(@nospecialize(x)) = planner(operation_of(x))::StagePlanner
 
-# `plan_stages(planner, stages, before)`: `before` numbers of the list precede
-# those of `stages`.
-plan_stages(::KernelPlanner, stages, before::Int) = plan_list(stages, before)
+plan_stages(::KernelPlanner, planning, stages, before::Int) = plan_list(stages, before)
 
 # One launch of all of `planned`, or `nothing` if they are not one: one that
 # stays apart, kernels that do not fit one design, or arrays of two of them
@@ -359,11 +357,11 @@ const PLAN_ATTEMPTS = 16
 # The launches that the planners of the `runs` of `stages` make of them (see
 # `stage_runs`), in order, and for each how many stages of the list precede
 # those its planner was given. `nothing` if one of the planners has none here.
-function planned_launches(stages, runs)
+function planned_launches(planning, stages, runs)
     planned, preceding = PlannedLaunch[], Int[]
     before = 0
     for (p, range) in runs
-        made = plan_stages(p, stages[range], before)
+        made = plan_stages(p, planning, stages[range], before)
         made === nothing && return nothing
         append!(planned, made)
         append!(preceding, fill(first(range) - 1, length(made)))
@@ -373,23 +371,23 @@ function planned_launches(stages, runs)
 end
 
 """
-    ready_launches(stages) -> Union{Nothing, Vector{ReadyLaunch}}
+    ready_launches(planning, stages) -> Union{Nothing, Vector{ReadyLaunch}}
 
 The launches of the list `stages`, each a `(destination, expression)`, in the
 order they run in. Stages that follow each other and have the same planner
 are planned together (see [`IRON.plan_stages`](@ref)); stages of more than one
 planner are one launch on a design of all their kernels if that is possible.
-`nothing` if a planner has no launches for its stages in this scope.
+`nothing` if a planner has no launches for its stages on the shared design.
 
 Where the kernels of a launch turn out not to fit a core when its design is
 made (see `tile_plan`), the planner knows from then on, and the launches of
 the list are made again.
 """
-function ready_launches(stages)
+function ready_launches(planning, stages)
     runs = stage_runs(stages)
     local unfit::PlannedLaunch
     for _ in 1:PLAN_ATTEMPTS
-        planned = planned_launches(stages, runs)
+        planned = planned_launches(planning, stages, runs)
         planned === nothing && return nothing
         planned = first(planned)
         if length(runs) > 1

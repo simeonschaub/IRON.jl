@@ -196,7 +196,7 @@ end
     softmax_of(b) = q -> IRON.column_softmax(unevaluated.(lazy(+, q, b))).broadcast
     # The calls of tile kernels of the launches of a run: template, tiles and grid.
     constant(stage) = only(T for T in stage.kernel.argtypes.parameters if T <: IRON.NPUTile.Constant).parameters[2]
-    launches(statements) = IRON.launches_of(statements)
+    launches(statements; options...) = IRON.launches_of(IRON.Planning(; options = IRON.PlanOptions(; options...)), statements)
     # What `f` gives, or `nothing` where tile kernels compute no launch for it.
     function taken(f)
         try
@@ -206,15 +206,15 @@ end
             return nothing
         end
     end
-    calls(statements) = [
+    calls(statements; options...) = [
         launch.tiles === nothing ? nothing : [(s.kernel.f, constant(s), s.grid) for s in launch.tiles.stages]
-            for launch in launches(statements)
+            for launch in launches(statements; options...)
     ]
 
     # The forms of a dense layer, the one to prefer first: tiles of 64 rows,
     # the columns that leave each core one, and the weights in parts where a
     # core does not hold a tile of all their columns.
-    forms(M, K, N; limit = typemax(Int), common = nothing) = IRON.dense_forms(M, K, N, nothing, limit, common)
+    forms(M, K, N; limit = typemax(Int), common = nothing) = IRON.dense_forms(IRON.Planning(), M, K, N, nothing, limit, common)
     # Many columns are in groups over bands of the weights, in tiles whose parts
     # are as long as fit; few columns are one tile for each core, and weights
     # of few bands are sent whole.
@@ -294,6 +294,7 @@ end
     # tiles, is laid out in its padded buffer, and the kernel sees its own
     # rows: as many tiles as on an array of a user's.
     held = IRON.fused_kernel(
+        IRON.Planning(),
         IRON.fused_columns_parts!,
         Tuple{
             IRON.NPUTile.TileArray{BFloat16, 2}, IRON.NPUTile.TileArray{BFloat16, 2}, IRON.NPUTile.TileArray{BFloat16, 2}, Int,
@@ -384,9 +385,7 @@ end
     W, h = host(Int8, M, K), host(Int8, K, N)
     fused, _, arguments = IRON.fuse(Broadcast.instantiate(lazy(identity, IRON.MatMul(W, h))))
     product = IRON.Statement(fused, host(Int32, M, N), IRON.MatMul(W, h), arguments)
-    stage = Base.ScopedValues.with(IRON.DENSE_FORM => IRON.DenseForm(32, 8, 256, :groups, 256)) do
-        only(only(launches([product])).tiles.stages)
-    end
+    stage = only(only(launches([product]; form = IRON.DenseForm(32, 8, 256, :groups, 256))).tiles.stages)
     # The cores have no elements of 64 bits: a result of them is an error that says so.
     wide, _, given = IRON.fuse(Broadcast.instantiate(lazy(*, IRON.MatMul(W, h), 0.1)))
     @test_throws "at most 32 bits" launches([IRON.Statement(wide, host(Float64, M, N), IRON.MatMul(W, h), given)])
@@ -399,14 +398,14 @@ end
         @test IRON.kernel_tiles(given.kernel) == IRON.kernel_tiles(usual.kernel)
     end
     let
-        kept() = [(s.kernel, s.grid, l.tiles.cols) for l in IRON.launches_of([product]) for s in l.tiles.stages]
+        kept(; options...) = [(s.kernel, s.grid, l.tiles.cols) for l in launches([product]; options...) for s in l.tiles.stages]
         usual = kept()
         @test kept() == usual
-        for switch in (IRON.TILE_COLUMNS => 4, IRON.DENSE_FORM => IRON.DenseForm(32, 8, 256, :groups, 256))
-            other = Base.ScopedValues.with(kept, switch)
-            @test other != usual && Base.ScopedValues.with(kept, switch) == other
+        form = IRON.DenseForm(32, 8, 256, :groups, 256)
+        for other in (() -> kept(; form), () -> Base.ScopedValues.with(kept, IRON.TILE_COLUMNS => 4))
+            @test other() != usual && other() == other()
         end
-        @test first(only(Base.ScopedValues.with(kept, IRON.DENSE_FORM => IRON.DenseForm(32, 8, 256, :groups, 256)))) === stage.kernel
+        @test first(only(kept(; form))) === stage.kernel
         @test kept() == usual
     end
     sizes = ((M, N), (M, K), (K, N))
@@ -429,9 +428,7 @@ end
         form = IRON.DenseForm(tm, 64, 64, kind, 64)
         W8, h8 = host(Int8, M, K), host(Int8, K, N)
         fused8, _, arguments8 = IRON.fuse(Broadcast.instantiate(lazy(identity, IRON.MatMul(W8, h8))))
-        launch = Base.ScopedValues.with(IRON.DENSE_FORM => form) do
-            taken(() -> only(launches([IRON.Statement(fused8, host(Int32, M, N), IRON.MatMul(W8, h8), arguments8)])))
-        end
+        launch = taken(() -> only(launches([IRON.Statement(fused8, host(Int32, M, N), IRON.MatMul(W8, h8), arguments8)]; form)))
         launch === nothing && continue
         product8 = only(launch.tiles.stages)
         plan = IRON.plan_launch(product8.kernel; sizes = ((M, N), (M, K), (K, N)), product8.grid, product8.integers)
@@ -465,13 +462,13 @@ end
     # result would not be stored.
     whole(form) = form.kind !== :groups || form.tn % IRON.loaded_columns(form.tn, form.Kp) == 0
     for W in (Microfloats.Float8_E4M3FN, IRON.MX{Microfloats.Float8_E4M3FN}), K in (256, 512, 1024), N in (100, 200, 202, 300, 400, 808, 1000)
-        @test all(whole, IRON.typed_forms(W, BFloat16, 512, K, N, nothing, typemax(Int)))
-        @test all(whole(form) for Kp in (32, 64, 128), tn in 1:128 for form in IRON.typed_forms(W, BFloat16, 512, K, N, nothing, typemax(Int), (Kp, tn, 64, 64, false)))
+        @test all(whole, IRON.typed_forms(IRON.Planning(), W, BFloat16, 512, K, N, nothing, typemax(Int)))
+        @test all(whole(form) for Kp in (32, 64, 128), tn in 1:128 for form in IRON.typed_forms(IRON.Planning(), W, BFloat16, 512, K, N, nothing, typemax(Int), (Kp, tn, 64, 64, false)))
     end
     let W = host(Microfloats.Float8_E4M3FN, 128, 512), x = host(BFloat16, 512, 400)
         fused, _, arguments = IRON.fuse(Broadcast.instantiate(lazy(identity, IRON.MatMul(W, x))))
         statement = IRON.Statement(fused, host(Float32, 128, 400), IRON.MatMul(W, x), arguments)
-        forced(tn) = Base.ScopedValues.with(() -> only(launches([statement])).tiles, IRON.DENSE_FORM => IRON.DenseForm(64, tn, 128, :groups))
+        forced(tn) = only(launches([statement]; form = IRON.DenseForm(64, tn, 128, :groups))).tiles
         @test forced(48) !== nothing
         @test_throws "not whole tiles" forced(50)
     end
@@ -481,7 +478,7 @@ end
         fused8, _, arguments8 = IRON.fuse(Broadcast.instantiate(lazy(identity, IRON.MatMul(W8, h8))))
         statement = IRON.Statement(fused8, host(Int32, M, N), IRON.MatMul(W8, h8), arguments8)
         step = IRON.block_step(K, 112)
-        overlapping(step) = Base.ScopedValues.with(() -> only(launches([statement])).tiles, IRON.DENSE_FORM => IRON.DenseForm(64, 64, 112, :groups, step))
+        overlapping(step) = only(launches([statement]; form = IRON.DenseForm(64, 64, 112, :groups, step))).tiles
         product8 = only(overlapping(step).stages)
         @test IRON.kernel_tiles(product8.kernel) == (64, 64, 112, step)
         # The launch has every part as it is, without padding `K`.
@@ -506,7 +503,7 @@ end
     # which are wide for that.
     for T in (Float8_E4M3FN, IRON.MX{Float8_E4M3FN})
         for (K, N, tn, Kp) in ((512, 1024, 64, 128), (784, 1024, 64, 112), (512, 300, 40, 128), (784, 300, 40, 112))
-            @test first(IRON.typed_forms(T, BFloat16, 512, K, N, nothing, typemax(Int))) == IRON.DenseForm(64, tn, Kp, :groups)
+            @test first(IRON.typed_forms(IRON.Planning(), T, BFloat16, 512, K, N, nothing, typemax(Int))) == IRON.DenseForm(64, tn, Kp, :groups)
         end
     end
     # The last tiles of rows of the weights and of the result are the same rows,
@@ -516,9 +513,7 @@ end
             (tm, tn, Kp, kind) in ((32, 8, 256, :columns), (32, 8, 64, :columns), (32, 32, 64, :groups), (128, 32, 64, :groups))
         W8, h8 = host(Int8, M, K), host(Int8, K, N)
         fused8, _, arguments8 = IRON.fuse(Broadcast.instantiate(lazy(identity, IRON.MatMul(W8, h8))))
-        launch = Base.ScopedValues.with(IRON.DENSE_FORM => IRON.DenseForm(tm, tn, Kp, kind, Kp)) do
-            only(launches([IRON.Statement(fused8, host(Int32, M, N), IRON.MatMul(W8, h8), arguments8)]))
-        end
+        launch = only(launches([IRON.Statement(fused8, host(Int32, M, N), IRON.MatMul(W8, h8), arguments8)]; form = IRON.DenseForm(tm, tn, Kp, kind, Kp)))
         product8 = only(launch.tiles.stages)
         mappings = IRON.plan_launch(product8.kernel; sizes = ((M, N), (M, K), (K, N)), product8.grid, product8.integers).mappings
         rows = [m.last[1] for m in mappings if m.access.arg in product8.kernel.arrays[1:2]]
@@ -528,19 +523,19 @@ end
     # is sent `x` and reads the weights in runs half as often as with 64, and
     # those of fewer in tiles that more columns have one of.
     for (M, K, N, tm) in [(1000, 1024, 10, 128), (2048, 2048, 16, 128), (3000, 256, 12, 128), (4096, 1024, 32, 128), (500, 700, 30, 128), (450, 900, 24, 64)]
-        form = first(IRON.typed_forms(Int8, Int8, M, K, N, nothing, typemax(Int)))
+        form = first(IRON.typed_forms(IRON.Planning(), Int8, Int8, M, K, N, nothing, typemax(Int)))
         @test form == IRON.DenseForm(tm, 8, 8192 ÷ tm, :groups)
     end
     # Parts of the weights that divide `K` can be larger than those with padding, and larger
     # parts come before wider tiles.
     for (M, K, N, tn, Kp) in [(4608, 4320, 4032, 64, 160), (4480, 4032, 4096, 64, 144), (4608, 4224, 4224, 64, 128), (1024, 1792, 1536, 64, 128)]
-        form = first(IRON.typed_forms(Int8, Int8, M, K, N, nothing, typemax(Int); out = 1))
+        form = first(IRON.typed_forms(IRON.Planning(), Int8, Int8, M, K, N, nothing, typemax(Int); out = 1))
         @test (form.tm, form.tn, form.Kp) == (64, tn, Kp)
     end
     @test maximum(IRON.typed_parts(Int8, Int8, 700, 128)) == 64 && maximum(IRON.typed_parts(Int8, Int8, 640, 128)) == 80
     # A tile of the last columns of `x` for each core of a column, in tiles of
     # fewer rows, rather than a second group that is sent the weights again.
-    @test first(filter(form -> form.hold == 0, IRON.typed_forms(Int8, Int8, 1152, 512, 384, nothing, typemax(Int)))) == IRON.DenseForm(64, 96, 64, :groups)
+    @test first(filter(form -> form.hold == 0, IRON.typed_forms(IRON.Planning(), Int8, Int8, 1152, 512, 384, nothing, typemax(Int)))) == IRON.DenseForm(64, 96, 64, :groups)
     # The launch has the first of the forms, in the order of their estimates,
     # whose kernels fit the cores: the forms of larger parts that come first
     # here need more memory than a core has.
@@ -549,9 +544,9 @@ end
         fused8, _, arguments8 = IRON.fuse(Broadcast.instantiate(lazy(q -> max(q, Int32(0)), IRON.MatMul(W8, h8))))
         product8 = IRON.Statement(fused8, host(Int32, M, N), IRON.MatMul(W8, h8), arguments8)
         tiles_of(launch) = IRON.kernel_tiles(only(launch.tiles.stages).kernel)[1:3]
-        ranked = IRON.typed_forms(Int8, Int8, M, K, N, nothing, typemax(Int))
+        ranked = IRON.typed_forms(IRON.Planning(), Int8, Int8, M, K, N, nothing, typemax(Int))
         fitting = findfirst(ranked) do form
-            Base.ScopedValues.with(() -> taken(() -> tiles_of(only(launches([product8])))), IRON.DENSE_FORM => form) !== nothing
+            taken(() -> tiles_of(only(launches([product8]; form)))) !== nothing
         end
         @test fitting > 1 && tiles_of(only(launches([product8]))) == (ranked[fitting].tm, ranked[fitting].tn, ranked[fitting].Kp)
         # A core has the code of `fused_bands_groups!` once, which calls it in
@@ -611,10 +606,10 @@ end
     # A column of a product of many rounds is sent a band of the weights as one
     # transfer for all 16 groups of columns, and no round waits for the end of
     # the one before it.
-    large = Base.ScopedValues.with(IRON.DENSE_FORM => IRON.DenseForm(128, 64, 64, :groups, 64)) do
+    large = let
         W8, h8 = host(Int8, 4096, 256), host(Int8, 256, 4096)
         fused8, _, arguments8 = IRON.fuse(Broadcast.instantiate(lazy(identity, IRON.MatMul(W8, h8))))
-        only(only(launches([IRON.Statement(fused8, host(Int32, 4096, 4096), IRON.MatMul(W8, h8), arguments8)])).tiles.stages)
+        only(only(launches([IRON.Statement(fused8, host(Int32, 4096, 4096), IRON.MatMul(W8, h8), arguments8)]; form = IRON.DenseForm(128, 64, 64, :groups, 64))).tiles.stages)
     end
     sequence = checked_sequence(large, IRON.plan_launch(large.kernel; sizes = ((4096, 4096), (4096, 256), (256, 4096)), large.grid, large.integers))
     weights = of_fifo(sequence, "shared_in1")
@@ -624,10 +619,10 @@ end
     # Columns that are no whole groups make the results two parts, with which a
     # round of a column still is queued ahead: its weights are one transfer for all groups.
     for (M, rounds) in ((512, 1), (1024, 2))
-        rest = Base.ScopedValues.with(IRON.DENSE_FORM => IRON.DenseForm(64, 64, 112, :groups, 80)) do
+        rest = let
             W8, h8 = host(Int8, M, 512), host(Int8, 512, 4040)
             fused8, _, arguments8 = IRON.fuse(Broadcast.instantiate(lazy(identity, IRON.MatMul(W8, h8))))
-            only(only(launches([IRON.Statement(fused8, host(Int32, M, 4040), IRON.MatMul(W8, h8), arguments8)])).tiles.stages)
+            only(only(launches([IRON.Statement(fused8, host(Int32, M, 4040), IRON.MatMul(W8, h8), arguments8)]; form = IRON.DenseForm(64, 64, 112, :groups, 80))).tiles.stages)
         end
         sequence = checked_sequence(rest, IRON.plan_launch(rest.kernel; sizes = ((M, 4040), (M, 512), (512, 4040)), rest.grid, rest.integers))
         @test count(t -> t.repeat == 16, of_fifo(sequence, "shared_in1")) == rounds
@@ -637,10 +632,10 @@ end
     # rounds, and one of them shares its shim tile with a row of cores, whose
     # tiles are as many transfers as for any result.
     for M in (10, 100)
-        few = Base.ScopedValues.with(IRON.DENSE_FORM => IRON.DenseForm(64, 64, 64, :groups, 64)) do
+        few = let
             W8, h8 = host(Int8, M, 128), host(Int8, 128, 4096)
             fused8, _, arguments8 = IRON.fuse(Broadcast.instantiate(lazy(identity, IRON.MatMul(W8, h8))))
-            only(only(launches([IRON.Statement(fused8, host(Int32, M, 4096), IRON.MatMul(W8, h8), arguments8)])).tiles.stages)
+            only(only(launches([IRON.Statement(fused8, host(Int32, M, 4096), IRON.MatMul(W8, h8), arguments8)]; form = IRON.DenseForm(64, 64, 64, :groups, 64))).tiles.stages)
         end
         plan = IRON.plan_launch(few.kernel; sizes = ((M, 4096), (M, 128), (128, 4096)), few.grid, few.integers)
         @test few.grid == (4, cld(M, 64)) && length(IRON.launch_shares(plan)) == cld(M, 64)
@@ -707,14 +702,14 @@ end
     spread(form) = form.kind === :spread
     soft = first(IRON.fuse(Broadcast.instantiate(IRON.column_softmax(IRON.MatMul(host(BFloat16, 10, 512), h2)).broadcast)))
     for N in (1024, 1000, 10000)
-        found = filter(spread, IRON.dense_forms(10, 512, N, soft, typemax(Int), (64, 16, 64, 32, false)))
+        found = filter(spread, IRON.dense_forms(IRON.Planning(), 10, 512, N, soft, typemax(Int), (64, 16, 64, 32, false)))
         @test only(found) == IRON.DenseForm(32, 16, 64, :spread) && IRON.dense_grid(only(found), 10, N) == (4, 8)
     end
-    @test !any(spread, IRON.dense_forms(10, 512, 480, soft, typemax(Int), (64, 16, 64, 32, false)))
+    @test !any(spread, IRON.dense_forms(IRON.Planning(), 10, 512, 480, soft, typemax(Int), (64, 16, 64, 32, false)))
     # A softmax of columns that no tile of a product holds is a pass of its own,
     # over rows with any number of columns: the host pads the last ones.
     for N in (1000, 1024)
-        one = Base.ScopedValues.with(() -> calls(whole_columns(1000, N)), IRON.PASS_APART => false)
+        one = calls(whole_columns(1000, N); apart = false)
         @test last(only(one)) == (IRON.fused_spread_pass!, (1008, 1), (4, 8))
     end
     # By the rule the pass of this batch is a launch of its own, and so is
@@ -724,7 +719,7 @@ end
     # The stages of a launch are over rows or over columns, which can be asked for.
     asked = map((true, false)) do rows
         members = first(IRON.stage_reads(whole_columns(10, 1024)))
-        found = IRON.fused_launch(members, first(IRON.localize([read.info for read in members])); rows)
+        found = IRON.fused_launch(IRON.Planning(), members, first(IRON.localize([read.info for read in members])); rows)
         return IRON.over_rows(IRON.TileKernel[only(stage).kernel for stage in found])
     end
     @test asked == (true, false)
@@ -735,8 +730,9 @@ end
         members = first(IRON.stage_reads([IRON.Statement(fused, host(Float32, 10, 4096), IRON.MatMul(W, x), arguments)]))
         infos = first(IRON.localize([read.info for read in members]))
         seconds(Kp, rows) = let
-            Base.ScopedValues.with(IRON.DENSE_FORM => IRON.DenseForm(16, 16, Kp, :spread), IRON.TILE_ROWS => rows) do
-                IRON.launch_seconds(IRON.fused_launch(members, infos))
+            planning = IRON.Planning(; options = IRON.PlanOptions(; form = IRON.DenseForm(16, 16, Kp, :spread)))
+            Base.ScopedValues.with(IRON.TILE_ROWS => rows) do
+                IRON.launch_seconds(IRON.fused_launch(planning, members, infos))
             end
         end
         @test seconds(64, true) < 1.1 * seconds(128, true)
@@ -793,7 +789,7 @@ end
     # Over columns a stream of a column is sent `x` for four cores. A round of
     # more groups of columns than a shim tile has descriptors for waits for the
     # one before it there, and is queued over rows.
-    int8(form, M, K, N; over = true, sums = true) = IRON.dense_time(form, M, K, N, Int8, Int8; rows = over, sums)
+    int8(form, M, K, N; over = true, sums = true) = IRON.dense_time(IRON.Planning(), form, M, K, N, Int8, Int8; rows = over, sums)
     groups = IRON.DenseForm(64, 64, 56, :groups)
     @test int8(groups, 512, 784, 1024; over = false) > 1.25 * int8(groups, 512, 784, 1024)
     many = IRON.DenseForm(128, 64, 64, :groups)
@@ -806,7 +802,7 @@ end
     @test !strips(broad; sums = true) && strips(broad; sums = false) && strips(many; sums = true)
     @test int8(broad, 512, 512, 1024) > int8(broad, 512, 512, 1024; sums = false)
     for (M, K, N) in ((512, 512, 1024), (256, 256, 1024), (512, 512, 2048), (1024, 512, 2048), (256, 1024, 4096), (512, 512, 4096))
-        form = first(IRON.typed_forms(Int8, Int8, M, K, N, nothing, typemax(Int)))
+        form = first(IRON.typed_forms(IRON.Planning(), Int8, Int8, M, K, N, nothing, typemax(Int)))
         @test IRON.takes_strips(form, K, true)
     end
     # Where it pays, a memory tile holds several tiles of `x`, which `@fuse` has
@@ -815,9 +811,7 @@ end
         M, K, N = sizes
         left, right, sums = host(Int8, M, K), host(Int8, K, N), host(Int32, M, N)
         plain, _, none = IRON.fuse(Broadcast.instantiate(lazy(identity, IRON.MatMul(left, right))))
-        launch = Base.ScopedValues.with(IRON.DENSE_FORM => IRON.DenseForm(64, 64, 64, :groups, 64, hold)) do
-            only(launches([IRON.Statement(plain, sums, IRON.MatMul(left, right), none)]))
-        end
+        launch = only(launches([IRON.Statement(plain, sums, IRON.MatMul(left, right), none)]; form = IRON.DenseForm(64, 64, 64, :groups, 64, hold)))
         stage = only(launch.tiles.stages)
         @test IRON.kernel_tiles(stage.kernel) == (64, 64, 64, 0, hold)
         @test IRON.stages_memory(IRON.TileKernel[stage.kernel], [stage], [map(size, (sums, left, right))[findfirst(==(b), stage.arrays)] for b in 1:3]).held == hold ÷ 64
@@ -834,21 +828,17 @@ end
         wanted = IRON.DenseForm(tm, tn, Kp, :groups, Kp, hold)
         left, right, sums = host(Int8, M, K), host(Int8, K, N), host(Int32, M, N)
         plain, _, none = IRON.fuse(Broadcast.instantiate(lazy(identity, IRON.MatMul(left, right))))
-        launch = Base.ScopedValues.with(IRON.DENSE_FORM => wanted) do
-            only(launches([IRON.Statement(plain, sums, IRON.MatMul(left, right), none)]))
-        end
+        launch = only(launches([IRON.Statement(plain, sums, IRON.MatMul(left, right), none)]; form = wanted))
         # So does that of a layer, whose bias is of other elements than its weights.
         layer8, _, bias = IRON.fuse(Broadcast.instantiate(lazy(IRON.shift_round_saturate, Int8, lazy(+, IRON.MatMul(left, right), host(Int32, M)), 9)))
         narrow = host(Int8, M, N)
-        with_bias = Base.ScopedValues.with(IRON.DENSE_FORM => wanted) do
-            only(launches([IRON.Statement(layer8, narrow, IRON.MatMul(left, right), bias)]))
-        end
+        with_bias = only(launches([IRON.Statement(layer8, narrow, IRON.MatMul(left, right), bias)]; form = wanted))
         @test with_bias.tiles !== nothing
         for (given, some, out) in ((launch, (sums, left, right), 4), (with_bias, (narrow, left, right, only(bias)), 1))
             stage = only(given.tiles.stages)
             arrays = [map(size, some)[findfirst(==(b), stage.arrays)] for b in eachindex(some)]
             memory(keep) = Base.ScopedValues.with(() -> IRON.stages_memory(IRON.TileKernel[stage.kernel], [stage], arrays), IRON.KEEP_SHARED => keep)
-            @test memory(nothing).kept == IRON.int8_kept(wanted, M, K, N, true, out, length(some) > 3)
+            @test memory(nothing).kept == IRON.int8_kept(IRON.Planning(), wanted, M, K, N, true, out, length(some) > 3)
             @test memory(true).kept && !memory(false).kept
         end
     end
@@ -877,7 +867,7 @@ end
     @test IRON.int8_kept_bytes(IRON.DenseForm(64, 88, 128, :groups, 128, 384), 4) == 276480 >= 64 * 4224
     # Such a form goes right before the one without, where the estimate says that
     # it pays and the rows of `x` are whole objects of the memory tile.
-    of_bytes(M, K, N; out = 4) = IRON.typed_forms(Int8, Int8, M, K, N, nothing, typemax(Int); out)
+    of_bytes(M, K, N; out = 4) = IRON.typed_forms(IRON.Planning(), Int8, Int8, M, K, N, nothing, typemax(Int); out)
     sent(f) = Base.ScopedValues.with(f, IRON.KEEP_SHARED => false)
     held(M, K, N; out = 4) = [form.hold for form in sent(() -> of_bytes(M, K, N; out))]
     @test first(held(1024, 1024, 1024)) == first(held(2048, 2048, 2048)) == 512
@@ -886,15 +876,15 @@ end
     @test all(iszero, held(1024, 1000, 1024))
     @test first(held(128, 256, 32)) == 0
     sent() do
-        forms = IRON.typed_forms(Int8, Int8, 1024, 1024, 1024, nothing, typemax(Int))
+        forms = IRON.typed_forms(IRON.Planning(), Int8, Int8, 1024, 1024, 1024, nothing, typemax(Int))
         plain = filter(form -> form.hold == 0, forms)
-        @test issorted(plain; by = form -> IRON.dense_time(form, 1024, 1024, 1024, Int8, Int8))
+        @test issorted(plain; by = form -> IRON.dense_time(IRON.Planning(), form, 1024, 1024, 1024, Int8, Int8))
         tiles(form) = (form.tm, form.tn, form.Kp, form.kind)
         @test all(i -> forms[i].hold == 0 || tiles(forms[i]) == tiles(forms[i + 1]), eachindex(forms))
     end
     # Those whose memory tiles keep the weights come first where they pay, in the order of the
     # estimate, and nowhere else.
-    keeps(form, dims...) = IRON.int8_kept(form, dims..., IRON.alone_over_rows(form, dims[1], dims[3]), 4)
+    keeps(form, dims...) = IRON.int8_kept(IRON.Planning(), form, dims..., IRON.alone_over_rows(form, dims[1], dims[3]), 4)
     for (dims, pays) in (((2048, 2048, 2048), true), ((4096, 4096, 4096), true), ((256, 1024, 4096), true), ((512, 512, 512), false), ((1984, 256, 512), false), ((1024, 4096, 512), false))
         all_forms = of_bytes(dims...)
         @test keeps(first(all_forms), dims...) == pays
@@ -914,7 +904,7 @@ end
     @test_throws "a matrix of `Int32` can have at most 1048576 rows, got 1048577; multiply in several parts" tall(2^20 + 1)
     # A small product is in tiles of more rows on fewer columns of the array,
     # which have fewer transfers to start.
-    @test first(IRON.typed_forms(Int8, Int8, 128, 256, 32, nothing, typemax(Int))).tm == 64
+    @test first(IRON.typed_forms(IRON.Planning(), Int8, Int8, 128, 256, 32, nothing, typemax(Int))).tm == 64
     # No part of up to 129 columns suits these three. A launch of tiles that
     # are padded is still less than three designs in turns.
     @test [launch.statements for launch in launches(network(BFloat16, (792, 528, 730, 64), 64))] == [1:3]

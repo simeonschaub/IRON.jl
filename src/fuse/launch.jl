@@ -273,11 +273,11 @@ end
 # buffer of every array of the run, and `found` keeps what is found out on the
 # way, which is most of the work: whether tile kernels run a stage, and the
 # launch of some.
-function shares_launch(reads::Vector{StageRead}, range::UnitRange{Int}, buffers::Union{Nothing, Vector{Int}}, found::Dict{UnitRange{Int}, Any})
+function shares_launch(planning, reads::Vector{StageRead}, range::UnitRange{Int}, buffers::Union{Nothing, Vector{Int}}, found::Dict{UnitRange{Int}, Any})
     infos = first(localize(StageInfo[read.info for read in reads[range]], buffers))
-    all(i -> get!(() -> fused_stages(reads[i]) !== nothing, found, i:i), range) || return false
+    all(i -> get!(() -> fused_stages(planning, reads[i]) !== nothing, found, i:i), range) || return false
     before = length(range) > 2 ? get(found, first(range):(last(range) - 1), nothing) : nothing
-    return get!(() -> fused_launch(reads[range], infos; before), found, range) !== nothing
+    return get!(() -> fused_launch(planning, reads[range], infos; before), found, range) !== nothing
 end
 
 # What is worked out of the run of `statements`: its stages (`reads`), which
@@ -289,14 +289,14 @@ end
 # (`passed`, see `apart_pass`), and its calls on fewer columns of the array
 # where it is such a launch (`narrow`, see `narrow_launch`). It is an error,
 # with the reason, if tile kernels do not compute one of the stages.
-function planned_run(statements::Vector{Statement})
+function planned_run(planning, statements::Vector{Statement})
     reads, _, _, buffers = stage_reads(statements)
     found = Dict{UnitRange{Int}, Any}()
     groups = UnitRange{Int}[]
     while sum(length, groups; init = 0) < length(reads)
         start = sum(length, groups; init = 0) + 1
         stop = start
-        while stop < length(reads) && shares_launch(reads, start:(stop + 1), buffers, found)
+        while stop < length(reads) && shares_launch(planning, reads, start:(stop + 1), buffers, found)
             stop += 1
         end
         push!(groups, start:stop)
@@ -304,22 +304,21 @@ function planned_run(statements::Vector{Statement})
     localized = [localize(StageInfo[read.info for read in reads[group]], buffers) for group in groups]
     # The launch that `shares_launch` found for more than one stage.
     calls = Any[
-        length(group) > 1 && haskey(found, group) ? found[group] : fused_launch(reads[group], first(parts))
+        length(group) > 1 && haskey(found, group) ? found[group] : fused_launch(planning, reads[group], first(parts))
             for (group, parts) in zip(groups, localized)
     ]
     # What the kernels of a shared design do not compute runs as outside of its scope.
-    fallback = [call === nothing && shared_tiles() !== nothing for call in calls]
-    outside(f) = Base.ScopedValues.with(f, SHARED => nothing)
+    fallback = [call === nothing && planning.shared !== nothing for call in calls]
+    outside = Planning(planning; shared = nothing)
     for (i, (group, parts)) in enumerate(zip(groups, localized))
-        fallback[i] && (calls[i] = outside(() -> fused_launch(reads[group], first(parts))))
+        fallback[i] && (calls[i] = fused_launch(outside, reads[group], first(parts)))
         calls[i] === nothing && error(
             "IRON: the NPU does not compute ", stage_text(first(parts)), ": ",
-            fallback[i] ? outside(() -> launch_refusal(reads[group], first(parts))) : launch_refusal(reads[group], first(parts)),
+            launch_refusal(fallback[i] ? outside : planning, reads[group], first(parts)),
         )
     end
-    scoped(f, i) = fallback[i] ? outside(f) : f()
-    passed = Bool[scoped(() -> length(group) == 1 && apart_pass(reads[only(group)]), i) for (i, group) in enumerate(groups)]
-    narrow = narrow_launches(Vector{StageRead}[reads[group] for group in groups], map(first, localized), calls)
+    passed = Bool[length(group) == 1 && apart_pass(fallback[i] ? outside : planning, reads[only(group)]) for (i, group) in enumerate(groups)]
+    narrow = narrow_launches(planning, Vector{StageRead}[reads[group] for group in groups], map(first, localized), calls)
     return (; reads, groups, localized, calls, fallback, passed, narrow)
 end
 
@@ -401,11 +400,10 @@ end
 # Why tile kernels do not run the stages `members`, whose localized `infos`
 # are given, as one launch: the reason of the first stage that they do not
 # compute alone, or else that of the launch.
-function launch_refusal(members::Vector{StageRead}, infos::Vector{StageInfo})
+function launch_refusal(planning, members::Vector{StageRead}, infos::Vector{StageInfo})
     reasons = String[]
-    Base.ScopedValues.with(REFUSALS => reasons) do
-        all(read -> fused_stages(read) !== nothing, members) && fused_launch(members, infos)
-    end
+    asking = Planning(planning; reasons)
+    all(read -> fused_stages(asking, read) !== nothing, members) && fused_launch(asking, members, infos)
     return isempty(reasons) ? "they have no kernels for it" : last(reasons)
 end
 
@@ -413,27 +411,23 @@ end
 # `calls`, those of a launch on fewer columns of the array, or `nothing` where it stays
 # (see `narrow_launch`): of the launches whose design is loaded in every run, as
 # those before and after them, the first after the last one, are on others.
-function narrow_launches(members::Vector{Vector{StageRead}}, infos, calls)
+function narrow_launches(planning, members::Vector{Vector{StageRead}}, infos, calls)
     designs = [sort!(unique(call.kernel.id for stage in c for call in stage)) for c in calls]
     n = length(calls)
     return Any[
         designs[i] in (designs[mod1(i - 1, n)], designs[mod1(i + 1, n)]) ? nothing :
-            narrow_launch(members[i], infos[i], calls[i]) for i in 1:n
+            narrow_launch(planning, members[i], infos[i], calls[i]) for i in 1:n
     ]
 end
 
-# What of the scope the launches of stages depend on besides the shared design:
-# what those of tile kernels do, a form that is set for their products, and
-# whether a pass over columns is a launch of its own.
-fuse_switches() = (tile_switches()..., DENSE_FORM[], PASS_APART[])
-
-# The launches of the run of `statements`. A stage whose pass over columns
+# The launches of the run of `statements`, by default as this scope plans them. A stage whose pass over columns
 # is a launch of its own is two: that of its product, after which no statement
 # is done, and that of the pass, which stores the array that both store. Each
 # of the two is on all columns of the array: the estimate of both in one
 # launch says nothing of them.
-function launches_of(statements::Vector{Statement})
-    run = planned_run(statements)
+launches_of(statements::Vector{Statement}) = launches_of(Planning(SCOPE[]), statements)
+function launches_of(planning, statements::Vector{Statement})
+    run = planned_run(planning, statements)
     launches = Launch[]
     done = 0
     for (i, (infos, arrays, numbers)) in enumerate(run.localized)
@@ -473,10 +467,10 @@ stage_places(info::StageInfo) = (;
 #
 # A launch that has its plan takes no lock for it: the plan is assigned once
 # (see `PlanSlot`).
-function tile_plan!(launch::Launch, given::Vector{NPUArray})
+function tile_plan!(planning, launch::Launch, given::Vector{NPUArray})
     planned = @atomic :acquire launch.plan.plan
     planned === nothing || return planned
-    plan = tile_plan(launch.tiles, given)
+    plan = tile_plan(planning, launch.tiles, given)
     plan === nothing && return nothing
     return launch.plan[] = plan
 end

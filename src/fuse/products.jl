@@ -96,10 +96,10 @@ end
 # was launched.
 const PLANNED = Ref{Union{Nothing, Vector{Launch}}}(nothing)
 
-function plan_stages(::ProductPlanner, stages, before::Int)
+function plan_stages(::ProductPlanner, planning, stages, before::Int)
     statements = stage_statements(stages)
     arrays, numbers = run_slots(statements)
-    launches = @lock PLANS_LOCK launches_of(statements)
+    launches = @lock PLANS_LOCK launches_of(planning, statements)
     expected = Float32[]
     for (_, x) in stages
         append!(expected, stage_numbers(x))
@@ -125,7 +125,7 @@ function plan_stages(::ProductPlanner, stages, before::Int)
             (Int[s.arrays[1], s.arrays[2], s.more..., filter(>(0), s.arguments)...], s.arrays[3])
         end
         own = function ()
-            plan = tile_plan!(launch, given)
+            plan = tile_plan!(planning, launch, given)
             plan === nothing && return nothing
             prepare = isempty(plan.packed) ? nothing : PackedStep(
                     plan.packed, tiles, length(given), before .+ launch.numbers, Any[typeof(numbers[q]) for q in launch.numbers],

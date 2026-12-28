@@ -5,15 +5,15 @@
 const FUSED_KERNELS = session_cache(Any, Union{Nothing, TileKernel}; lock = TILE_KERNELS_LOCK, by_world = true)
 
 """
-    fused_kernel(template, argtypes, f) -> TileKernel
+    fused_kernel(planning, template, argtypes, f) -> TileKernel
 
 The tile kernel that is the code of `template` for `argtypes` with the code of
 the function `f` of a stage in it, or `nothing` if that is no tile kernel.
 Kernels with the same code are one (see [`interned_kernel`](@ref)).
 """
-function fused_kernel(@nospecialize(template), @nospecialize(argtypes), f)
+function fused_kernel(planning, @nospecialize(template), @nospecialize(argtypes), f)
     kernel = made_kernel(template, argtypes, f)
-    sources = KERNEL_SOURCES[]
+    sources = planning.sources
     if sources !== nothing && kernel !== nothing
         made = get!(() -> KernelSource[], sources, kernel_identity(kernel))
         any(source -> source_key(source) == source_key((template, argtypes, f)), made) || push!(made, (template, argtypes, f))
@@ -79,9 +79,6 @@ const KernelSource = Tuple{Any, Any, Union{Nothing, Epilogue}}
 
 # What tells a source from another, whatever the code of its function is now.
 source_key((template, argtypes, f)) = (template, argtypes, fused_key(f))
-
-# Where `fused_kernel` adds what it makes kernels of, by kernel: set for a dry run.
-const KERNEL_SOURCES = Base.ScopedValues.ScopedValue{Union{Nothing, Dict{UInt, Vector{KernelSource}}}}(nothing)
 
 """
     SharedFunctions(functions, slots)
@@ -256,7 +253,7 @@ which are those of every launch on the design. `ids` is what identifies them, an
 `design` the kernels that the cores have for them: `stages` says which of those a kernel
 is part of (see [`shared_kernels`](@ref)).
 They are made again where a function of theirs is defined again (see
-`shared_tiles`), of which `worlds` tells the definitions they have.
+`kernels_now!`), of which `worlds` tells the definitions they have.
 """
 mutable struct SharedTiles
     const sources::Vector{Pair{TileKernel, Vector{KernelSource}}}
@@ -284,7 +281,7 @@ function kernels_now!(shared::SharedTiles)
         if worlds != shared.worlds
             made = Pair{TileKernel, KernelSource}[]
             for (_, sources) in shared.sources, source in sources
-                kernel = fused_kernel(source...)
+                kernel = made_kernel(source...)
                 # One that is no tile kernel any more is not on the design.
                 kernel === nothing || push!(made, kernel => source)
             end
@@ -298,23 +295,6 @@ function kernels_now!(shared::SharedTiles)
     end
 end
 
-# The tile kernels of the shared design of the scope, if it is one of tile
-# kernels, with the functions that they apply as they are defined now.
-function shared_tiles()
-    scope = SHARED[]
-    scope === nothing && return nothing
-    shared = scope.design.tiles
-    kernels_now!(shared)
-    return shared
-end
-
-# Set while the stages of a dry run are made the kernels of a shared design,
-# to the first of `OWN_TILE_LIMITS` that their tiles are made for. Such
-# kernels have tiles of a few columns (see `DRAFT_COLUMNS`), of which a launch
-# of more columns has more: on a larger grid, or over bands of the weights as
-# more tiles for each core.
-const TILE_DRAFT = Base.ScopedValues.ScopedValue{Union{Nothing, Int}}(nothing)
-
 # The columns of a tile of a kernel that a shared design is given for a stage
 # of `N` columns, if a core has room for them.
 const DRAFT_COLUMNS = 4
@@ -326,16 +306,16 @@ draft_columns(N::Int) = min(DRAFT_COLUMNS, prevpow(2, N))
 dealt_columns(N::Integer) = clamp(prevpow(2, max(1, N ÷ (CORE_COLUMNS * CORE_ROWS))), 1, NPUTile.TILE_LANES)
 
 # The most columns of a tile that the kernel of a stage of `N` columns is tried with.
-most_columns(N::Int) = TILE_DRAFT[] === nothing ? dealt_columns(N) : draft_columns(N)
+most_columns(planning, N::Int) = planning.draft === nothing ? dealt_columns(N) : draft_columns(N)
 
 # The `tiles` of `kernel`, one made from a template: its constant.
 kernel_tiles(kernel::TileKernel) = only(q for q in kernel.argtypes.parameters if q <: Constant).parameters[2]
 
-# Whether a launch can have `kernels`: on the shared design of the scope if
+# Whether a launch can have `kernels`: on a shared design if
 # they are kernels of it, and else if the cores of a design of their own have
 # room for them.
-function launch_takes(kernels::TileKernel...)
-    shared = shared_tiles()
+function launch_takes(planning, kernels::TileKernel...)
+    shared = planning.shared
     shared === nothing && return kernels_fit(kernels...)
     return all(kernel -> kernel_identity(kernel) in shared.ids, kernels)
 end

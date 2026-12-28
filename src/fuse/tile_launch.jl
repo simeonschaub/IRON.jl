@@ -100,7 +100,7 @@ const NARROW_COLUMNS = 4
 const MIXED_STAGES = 4
 
 """
-    fused_launch(members, infos; rows = nothing, before = nothing) -> Union{Nothing, Vector{Vector{FusedStage}}}
+    fused_launch(planning, members, infos; rows = nothing, before = nothing) -> Union{Nothing, Vector{Vector{FusedStage}}}
 
 The stages `members` (each a [`StageRead`](@ref)), whose localized `infos` are
 given, as the calls of tile kernels of one launch, stage by stage; `nothing` if they are not one
@@ -123,29 +123,29 @@ only those over columns: `nothing` if there is none of that kind. `before` is th
 launch of all of `members` but the last, if that is known: its tiles are tried first,
 as they are often the best ones here, which then leaves out most of the others.
 """
-function fused_launch(members::Vector{StageRead}, infos::Vector{StageInfo}; rows::Union{Nothing, Bool} = nothing, before = nothing)
+function fused_launch(planning, members::Vector{StageRead}, infos::Vector{StageInfo}; rows::Union{Nothing, Bool} = nothing, before = nothing)
     # A core that narrows `Int8` rounds all its results as that does.
     allequal(info -> info.producer === :matmul && info.operands[1] === Int8, infos) ||
-        return @refused "products of `Int8` share no launch with other stages"
-    apart = any(s -> apart_pass(s), members)
+        return @refused planning "products of `Int8` share no launch with other stages"
+    apart = any(s -> apart_pass(planning, s), members)
     (apart && length(members) > 1) &&
-        return @refused "a product with a pass over its columns, which is a launch of its own, shares no launch with other stages"
+        return @refused planning "a product with a pass over its columns, which is a launch of its own, shares no launch with other stages"
     # Whether memory tiles keep the weights is up to all stages of a launch (see `launch_kept`), so
     # the estimates of several do not count on it.
     if length(members) > 1 && KEEP_SHARED[] !== false
-        return Base.ScopedValues.with(() -> fused_launch(members, infos; rows, before), KEEP_SHARED => false)
+        return Base.ScopedValues.with(() -> fused_launch(planning, members, infos; rows, before), KEEP_SHARED => false)
     end
     kernels_of(calls) = TileKernel[call.kernel for stage in calls for call in stage]
     function launch_calls(limit, common)
-        calls = [fused_stages(s, limit, common; alone = length(members) == 1) for s in members]
+        calls = [fused_stages(planning, s, limit, common; alone = length(members) == 1) for s in members]
         any(isnothing, calls) && return nothing
         calls = Vector{FusedStage}[calls...]
-        return arrays_share(infos, calls) ? calls : nothing
+        return arrays_share(planning, infos, calls) ? calls : nothing
     end
     # On a shared design the kernels are those of the design, whatever their tiles.
-    shared_tiles() === nothing || return launch_calls(typemax(Int), nothing)
+    planning.shared === nothing || return launch_calls(typemax(Int), nothing)
     for (index, limit) in enumerate(OWN_TILE_LIMITS)
-        index < something(TILE_DRAFT[], 1) && continue
+        index < something(planning.draft, 1) && continue
         calls = launch_calls(limit, nothing)
         calls === nothing && return nothing
         # A pass that is a launch of its own has a design of its own.
@@ -172,8 +172,8 @@ function fused_launch(members::Vector{StageRead}, infos::Vector{StageInfo}; rows
         # The tiles whose stages take the least by the estimate first: a launch takes
         # longer than its stages, so those after the best one found need no kernels.
         tried = length(members) == 1 ? () : common_tiles(calls, infos)
-        stage_forms_of(tiles, bands) = map(info -> stage_forms(info, limit, (tiles..., bands)), infos)
-        bound_of(forms) = sum(map(stage_bound, infos, forms))
+        stage_forms_of(tiles, bands) = map(info -> stage_forms(planning, info, limit, (tiles..., bands)), infos)
+        bound_of(forms) = sum(map((info, forms) -> stage_bound(planning, info, forms), infos, forms))
         bounds = Dict(tiles => bound_of(stage_forms_of(tiles, false)) for tiles in tried)
         # Low-precision weights have parts of the widths of all stages: of two that are
         # close, only the wider one is tried if its bound is not larger.
@@ -209,9 +209,9 @@ function fused_launch(members::Vector{StageRead}, infos::Vector{StageInfo}; rows
         end
         # Stages whose tiles differ too much for the streams are launches of their own.
         best === nothing || (first(least) == 0 && !switches_pay(best) || length(members) == 1) && return best
-        best === nothing || return @refused "the tiles of the stages differ too much for the streams of one design"
+        best === nothing || return @refused planning "the tiles of the stages differ too much for the streams of one design"
         # Smaller tiles make room for tiles, not for code.
-        code_overflows(kernels_of(calls)...) && return @refused "the code of the kernels does not fit the program memory of a core"
+        code_overflows(kernels_of(calls)...) && return @refused planning "the code of the kernels does not fit the program memory of a core"
         # Some of the stages with the tiles of the next limit, or all of
         # them: the launch with the fewest grid points, of which a call has
         # one for every core at least, and of those the one with more stages
@@ -227,7 +227,7 @@ function fused_launch(members::Vector{StageRead}, infos::Vector{StageInfo}; rows
             all_smaller = choice == 2^length(members) - 1
             some = all_smaller ? smaller :
                 Vector{FusedStage}[(choice >> (m - 1)) & 1 == 1 ? smaller[m] : calls[m] for m in eachindex(members)]
-            (arrays_share(infos, some) && kernels_fit(kernels_of(some)...)) || continue
+            (arrays_share(planning, infos, some) && kernels_fit(kernels_of(some)...)) || continue
             launch_transfers(some).most <= SHIM_DESCRIPTORS && push!(mixed, some)
         end
         isempty(mixed) && continue
@@ -235,7 +235,7 @@ function fused_launch(members::Vector{StageRead}, infos::Vector{StageInfo}; rows
         # All with smaller tiles are the launch of the next limit.
         least === smaller || return least
     end
-    return @refused "the kernels do not fit the cores of one design, with tiles of $(last(OWN_TILE_LIMITS)) bytes either"
+    return @refused planning "the kernels do not fit the cores of one design, with tiles of $(last(OWN_TILE_LIMITS)) bytes either"
 end
 
 # Whether the function of the stage `info` is one of columns of more rows than a
@@ -247,18 +247,13 @@ has_pass(info::StageInfo) =
 # columns or elements: that of a function of longer columns has none of whole ones.
 product_function(info::StageInfo) = column_rows(info.fused) > (is_grouped(first(info.operands)) ? BAND_ROWS : TALL_ROWS) ? nothing : info.fused
 
-# Whether a pass over the columns of a product is a launch of its own, after
-# that of the product: `false` for one launch of both, `nothing` for the rule
-# (see `apart_pass`).
-const PASS_APART = Base.ScopedValues.ScopedValue{Union{Nothing, Bool}}(nothing)
-
 # What `apart_pass` found for a stage of a kind: its operands, result, sizes and
-# function, with the switches of the scope. Nothing is computed while its
+# function, with the options. Nothing is computed while its
 # lock is held.
 const PASSES_APART = session_cache(Any, Bool)
 
 """
-    apart_pass(read) -> Bool
+    apart_pass(planning, read) -> Bool
 
 Whether the stage `read` is two launches: its product, and then
 the pass over the columns of the result (see [`fused_column_pass!`](@ref)), each
@@ -277,24 +272,24 @@ of 256 columns took 2.4 ms as one and 5.1 ms as two.
 
 So the two are apart where a core has no room for both kernels, and where one
 launch takes longer by the estimate (see `launch_time`, with `PASS_WAITS` of
-its waits) than the two and loading their designs. `PASS_APART` sets it for a
-scope. A shared design has the kernels of all its launches, so there the two
+its waits) than the two and loading their designs. The options set it
+(see [`PlanOptions`](@ref)). A shared design has the kernels of all its launches, so there the two
 stay one launch.
 """
-function apart_pass(read::StageRead)
+function apart_pass(planning, read::StageRead)
     info = read.info
-    (has_pass(info) && shared_tiles() === nothing && TILE_DRAFT[] === nothing) || return false
-    set = PASS_APART[]
+    (has_pass(info) && planning.shared === nothing && planning.draft === nothing) || return false
+    set = planning.options.apart
     set === nothing || return set
     key = (
         info.operands, info.out, info.size, info.fused, info.turned,
-        read.types.arguments, fuse_switches(),
+        read.types.arguments, planning.options, tile_switches(),
     )
     found = get(PASSES_APART, key, nothing)
     found === nothing || return found
     infos = first(localize([info]))
-    one = Base.ScopedValues.with(() -> fused_launch([read], infos), PASS_APART => false, REFUSALS => nothing)
-    two = Base.ScopedValues.with(() -> fused_launch([read], infos), PASS_APART => true, REFUSALS => nothing)
+    launch(apart) = fused_launch(Planning(planning; options = PlanOptions(planning.options.form, apart), reasons = nothing), [read], infos)
+    one, two = launch(false), launch(true)
     # Without one launch of both, the two are apart, or the reason why not is that of the pass alone.
     apart = if one === nothing || two === nothing
         one === nothing
@@ -316,13 +311,13 @@ const PASS_WAITS = 0.26
 
 # The forms that the stage `info` of a launch can have with the tiles `common` of the
 # launch, from its sizes alone; `nothing` for a stage that is not one product.
-function stage_forms(info::StageInfo, limit::Int, common)
+function stage_forms(planning, info::StageInfo, limit::Int, common)
     (info.producer === :matmul && isempty(info.more)) || return nothing
     TA, TB = info.operands
     M, K, N = info.size
     f = product_function(info)
-    TA === TB === BFloat16 && return dense_forms(M, K + isodd(K), N, f, limit, common; alone = false)
-    return typed_forms(TA, TB, M, K, N, f, limit, common; out = sizeof(info.out))
+    TA === TB === BFloat16 && return dense_forms(planning, M, K + isodd(K), N, f, limit, common; alone = false)
+    return typed_forms(planning, TA, TB, M, K, N, f, limit, common; out = sizeof(info.out))
 end
 
 # The seconds that the launch of `calls` takes by the estimate.
@@ -332,20 +327,20 @@ function launch_seconds(calls::Vector{Vector{FusedStage}})
 end
 
 """
-    narrow_launch(members, infos, calls) -> Union{Nothing, Vector{Vector{FusedStage}}}
+    narrow_launch(planning, members, infos, calls) -> Union{Nothing, Vector{Vector{FusedStage}}}
 
 The stages `members` of products of a launch that [`fused_launch`](@ref) gives as
 `calls`, as those of a launch on `NARROW_COLUMNS` columns of the array, if that
 takes less by the estimate with the time to load its design: the NPU loads a design
 of fewer cores in less time. `nothing` otherwise.
 """
-function narrow_launch(members::Vector{StageRead}, infos::Vector{StageInfo}, calls::Vector{Vector{FusedStage}})
-    (all(info -> info.producer === :matmul, infos) && shared_tiles() === nothing && TILE_DRAFT[] === nothing) || return nothing
+function narrow_launch(planning, members::Vector{StageRead}, infos::Vector{StageInfo}, calls::Vector{Vector{FusedStage}})
+    (all(info -> info.producer === :matmul, infos) && planning.shared === nothing && planning.draft === nothing) || return nothing
     # The estimate is of one launch, which a product and a pass apart are not.
-    any(s -> apart_pass(s), members) && return nothing
+    any(s -> apart_pass(planning, s), members) && return nothing
     most = launch_seconds(calls) + load_time(tile_columns()) - load_time(NARROW_COLUMNS)
     return Base.ScopedValues.@with TILE_COLUMNS => NARROW_COLUMNS begin
-        narrow = fused_launch(members, infos)
+        narrow = fused_launch(planning, members, infos)
         narrow === nothing || launch_seconds(narrow) >= most ? nothing : narrow
     end
 end
@@ -353,13 +348,13 @@ end
 
 # The least that the stage `info` takes by the estimate (see `dense_time`) in one of
 # `forms`, in seconds: `Inf` if there is none, and 0 if it is not one product.
-stage_bound(::StageInfo, ::Nothing) = 0.0
-function stage_bound(info::StageInfo, forms::Vector{DenseForm})
+stage_bound(planning, ::StageInfo, ::Nothing) = 0.0
+function stage_bound(planning, info::StageInfo, forms::Vector{DenseForm})
     TA, TB = info.operands
     M, K, N = info.size
     TA === TB === BFloat16 && (K += isodd(K))
     return minimum(((form, rows) for form in forms for rows in (false, true)); init = Inf) do (form, rows)
-        dense_time(form, M, K, N, TA, TB; rows, out = sizeof(info.out), sums = product_function(info) === nothing)
+        dense_time(planning, form, M, K, N, TA, TB; rows, out = sizeof(info.out), sums = product_function(info) === nothing)
     end
 end
 
@@ -611,7 +606,7 @@ end
 # reads what the ones before it stored, through whichever array of the buffer.
 # An array that does not hold whole tiles is read and written as a copy that
 # does, which the other arrays of its buffer are not.
-function arrays_share(infos::Vector{StageInfo}, calls::Vector{Vector{FusedStage}})
+function arrays_share(planning, infos::Vector{StageInfo}, calls::Vector{Vector{FusedStage}})
     on_buffer = Dict{Int, Set{Int}}()
     padded = Set{Int}()
     stored = Set{Int}()
@@ -626,22 +621,22 @@ function arrays_share(infos::Vector{StageInfo}, calls::Vector{Vector{FusedStage}
         # Tiles that overlap are not stored into a buffer that they are computed from.
         if any(call -> any(m -> m.access.kind === :store && has_overlap(m), call.plan.mappings), stage)
             s.buffers[3] in (s.buffers[1:2]..., s.argument_buffers..., s.more_buffers...) &&
-                return (@refused "a stage stores into the array that it computes from, and its tiles overlap: store into another array"; false)
+                return (@refused planning "a stage stores into the array that it computes from, and its tiles overlap: store into another array"; false)
         end
         # What the host packs before the launch is none of what the launch stores.
         if any(call -> call.packed !== nothing, stage)
             packed = Int[b for (q, b) in zip((s.arrays[2], s.arguments...), (s.buffers[2], s.argument_buffers...)) if q > 0]
             isdisjoint(packed, stored) ||
-                return (@refused "the weights of a convolution are packed on the host before the launch, and an earlier stage of it stores them"; false)
+                return (@refused planning "the weights of a convolution are packed on the host before the launch, and an earlier stage of it stores them"; false)
         end
         push!(stored, s.buffers[3])
     end
     packs = count(call -> call.packed !== nothing, Iterators.flatten(calls)) +
         length(setdiff(Any[role for call in Iterators.flatten(calls) for role in call.roles if role isa UnusedArgument], keys(stand_ins(infos, calls))))
     sum(length, values(on_buffer); init = 0) + packs < TILE_BUFFERS ||
-        return (@refused "a launch takes at most $(TILE_BUFFERS - 1) arrays"; false)
+        return (@refused planning "a launch takes at most $(TILE_BUFFERS - 1) arrays"; false)
     all(arrays -> length(arrays) == 1 || isdisjoint(arrays, padded), values(on_buffer)) ||
-        return (@refused "an array that is loaded with padding shares its memory with another array of the launch, such as a `reshape` of it"; false)
+        return (@refused planning "an array that is loaded with padding shares its memory with another array of the launch, such as a `reshape` of it"; false)
     return true
 end
 
@@ -663,25 +658,24 @@ end
 const SHARED_STACK = 4608
 
 """
-    shared_tile_design(runs, base; compiling) -> SharedDesign
+    shared_tile_design(runs, base; options, compiling) -> SharedDesign
 
 The [`IRON.SharedDesign`](@ref) of tile kernels for the statements `runs` that
 a dry run recorded, with the kernels of `base` first: one design of the
-kernels of all their launches that tile kernels run (see `TILE_DRAFT`). The
+kernels of all their launches that tile kernels run (see `draft` of [`Planning`](@ref)). The
 tiles are made smaller until the cores have room for those of all kernels and the stack. It
 is compiled here unless `compiling` is `nothing`; code that is too much for a
 core is an error.
 """
-function shared_tile_design(runs::Vector{Vector{Statement}}, base::Union{Nothing, SharedDesign}; compiling)
-    kept = base === nothing ? Pair{TileKernel, Vector{KernelSource}}[] : (base.tiles::SharedTiles).sources
+function shared_tile_design(runs::Vector{Vector{Statement}}, base::Union{Nothing, SharedDesign}; options::PlanOptions, compiling)
+    kept = base === nothing ? Pair{TileKernel, Vector{KernelSource}}[] : base.tiles.sources
     tried = UInt[]
     for index in eachindex(OWN_TILE_LIMITS)
         kernels = TileKernel[]
         sources = Dict{UInt, Vector{KernelSource}}()
-        Base.ScopedValues.with(SHARED => nothing, TILE_DRAFT => index, KERNEL_SOURCES => sources) do
-            for statements in runs, launch in (@lock PLANS_LOCK launches_of(statements))
-                append!(kernels, TileKernel[s.kernel for s in launch.tiles.stages])
-            end
+        planning = Planning(; options, draft = index, sources)
+        for statements in runs, launch in (@lock PLANS_LOCK launches_of(planning, statements))
+            append!(kernels, TileKernel[s.kernel for s in launch.tiles.stages])
         end
         isempty(kernels) && isempty(kept) && error("IRON: the dry run recorded no matrix product and no convolution")
         # Two functions with the same code are one kernel until one of them changes.
@@ -717,13 +711,13 @@ end
 
 # What a plan of the launch `run` on `arrays` is kept under: a plan is one
 # launch of a design (see `stages_key`), so what tells two launches of a
-# design apart tells their plans apart. All switches of the scope are in it
-# (`fuse_switches`), so that a new one is named in one place.
-function plan_key(run::TileRun, arrays::Vector{NPUArray})
-    shared = shared_tiles()
+# design apart tells their plans apart. The options are in it
+# as a whole, so that none is forgotten.
+function plan_key(planning, run::TileRun, arrays::Vector{NPUArray})
+    shared = planning.shared
     return (
         :tiles, map(s -> kernel_identity(s.kernel), run.stages), stages_key(run.stages, arrays),
-        map(p -> p isa PackedWeights ? p.kernel : p, run.packed), run.cols, fuse_switches(),
+        map(p -> p isa PackedWeights ? p.kernel : p, run.packed), run.cols, planning.options, tile_switches(),
         shared === nothing ? nothing : map(kernel_identity, shared.design),
     )
 end
@@ -731,11 +725,11 @@ end
 # The plan of the launch `run` on `arrays`, or `nothing` if its kernels
 # turned out not to fit a core, by their code or by the stack it needs: the
 # stages are not this launch after all, which `kernels_fit` says from then on.
-tile_plan(run::TileRun, arrays::Vector{NPUArray}) = Base.ScopedValues.@with TILE_COLUMNS => run.cols columns_plan(run, arrays)
-function columns_plan(run::TileRun, arrays::Vector{NPUArray})
+tile_plan(planning, run::TileRun, arrays::Vector{NPUArray}) = Base.ScopedValues.@with TILE_COLUMNS => run.cols columns_plan(planning, run, arrays)
+function columns_plan(planning, run::TileRun, arrays::Vector{NPUArray})
     stages = run.stages
-    shared = shared_tiles()
-    return once!(PLANS, plan_key(run, arrays); keep = !isnothing) do
+    shared = planning.shared
+    return once!(PLANS, plan_key(planning, run, arrays); keep = !isnothing) do
         kernels = unique(kernel_identity, TileKernel[s.kernel for s in stages])
         design = try
             if shared === nothing

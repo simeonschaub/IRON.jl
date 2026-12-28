@@ -748,7 +748,7 @@ end
     held, done = Channel{Nothing}(1), Channel{Nothing}(1)
     holder = Threads.@spawn @lock IRON.PLANS_LOCK (put!(held, nothing); take!(done))
     take!(held)
-    planning = Threads.@spawn IRON.tile_plan!(launch, NPUArray[])
+    planning = Threads.@spawn IRON.tile_plan!(IRON.Planning(), launch, NPUArray[])
     @test finishes(planning) && fetch(planning) === :planned
     put!(done, nothing)
     wait(holder)
@@ -1309,7 +1309,7 @@ end
 end
 
 @testset "what tile kernels do not compute says why" begin
-    planned(f) = IRON.launches_of(statements_of(f))
+    planned(f; options...) = IRON.launches_of(IRON.Planning(; options = IRON.PlanOptions(; options...)), statements_of(f))
     kernels(f) = [stage.kernel.f for stage in only(planned(f)).tiles.stages]
     function soft(M, K, N, T)
         W, h, p = host_array(BFloat16, M, K), host_array(BFloat16, K, N), host_array(T, M, N)
@@ -1335,9 +1335,9 @@ end
     # stages of a large batch.
     batch = soft(2048, 512, 4096, Float32)
     @test length(planned(batch)) == 2
-    # The switch of the scope sets it either way.
-    @test length(Base.ScopedValues.with(() -> planned(batch), IRON.PASS_APART => false)) == 1
-    @test length(Base.ScopedValues.with(() -> planned(soft(2048, 512, 64, Float32)), IRON.PASS_APART => true)) == 2
+    # The options set it either way.
+    @test length(planned(batch; apart = false)) == 1
+    @test length(planned(soft(2048, 512, 64, Float32); apart = true)) == 2
     # A stage with a pass apart shares no launch with the stages around it.
     function layers(M, N)
         W1, W2, x = host_array(BFloat16, 512, 512), host_array(BFloat16, M, 512), host_array(BFloat16, 512, N)
@@ -1469,7 +1469,7 @@ end
     # what they were to store cannot be read until the dry run is over.
     IRON.undefine!(z, "not stored yet")
     design = IRON.SharedDesign(; compiling = unbuilt) do
-        @test IRON.SHARED[] === nothing && IRON.DRY_RUN[] !== nothing
+        @test IRON.SCOPE[].design === nothing && IRON.DRY_RUN[] !== nothing
         first!()
         @test_throws "dry run for an `IRON.SharedDesign`" IRON.check_defined(q)
         @test_throws "dry run for an `IRON.SharedDesign`" IRON.check_defined(z)
@@ -1480,7 +1480,7 @@ end
     @test IRON.DRY_RUN[] === nothing && q.shared.undefined === nothing && z.shared.undefined == "not stored yet"
     IRON.undefine!(z, nothing)
     IRON.undefine!(z, nothing)
-    @test IRON.SHARED[] === nothing && IRON.shared_mode() === nothing
+    @test IRON.SCOPE[].design === nothing && IRON.shared_mode(IRON.SCOPE[]) === nothing
     # A second dry run adds to a design, in a new one.
     doubled!() = @fuse q .= T.(2.0f0 .* (Wq * z))
     more = IRON.SharedDesign(() -> (first!(); doubled!()), design; compiling = unbuilt)
@@ -1497,12 +1497,12 @@ end
     @test apart.tiles.ids == design.tiles.ids
 
     IRON.shared(design; strict = true) do
-        @test IRON.is_strict(IRON.SHARED[])
+        @test IRON.SCOPE[].strict
         # A scope in a strict one is strict unless it says otherwise.
-        IRON.shared(() -> @test(IRON.is_strict(IRON.SHARED[])), twin)
-        IRON.shared(() -> @test(!IRON.is_strict(IRON.SHARED[])), twin; strict = false)
+        IRON.shared(() -> @test(IRON.SCOPE[].strict), twin)
+        IRON.shared(() -> @test(!IRON.SCOPE[].strict), twin; strict = false)
     end
-    @test !IRON.is_strict(IRON.SHARED[])
+    @test !IRON.SCOPE[].strict
     IRON.empty_plans!()
 
     IRON.empty_plans!()
@@ -1581,13 +1581,13 @@ shared_scale(x) = 2.0f0 * x
             return map(s -> IRON.kernel_identity(s.kernel), launch.tiles.stages)
         end
         old = Base.invokelatest(() -> map(kernels_of, (scaled!, plain!)))
-        mode = Base.invokelatest(() -> IRON.shared(IRON.shared_mode, tiles))
+        mode = Base.invokelatest(() -> IRON.shared(() -> IRON.shared_mode(IRON.SCOPE[]), tiles))
         @eval shared_scale(x) = 3.0f0 * x
         new = Base.invokelatest(() -> map(kernels_of, (scaled!, plain!)))
         # Both functions are in the one kernel of the design.
         @test old[1] == old[2] && new[1] == new[2] && old[1] != new[1]
         @test map(IRON.kernel_identity, tiles.tiles.design) == new[1] && length(tiles.tiles.kernels) == 2
-        @test Base.invokelatest(() -> IRON.shared(IRON.shared_mode, tiles)) != mode
+        @test Base.invokelatest(() -> IRON.shared(() -> IRON.shared_mode(IRON.SCOPE[]), tiles)) != mode
         # A design that adds to this one has the function as it is now.
         more = Base.invokelatest(() -> IRON.SharedDesign(() -> plain!(), tiles; compiling = nothing))
         @test more.tiles.ids == tiles.tiles.ids
@@ -1636,7 +1636,7 @@ end
             function plan_key(f)
                 arrays, launches = IRON.shared(() -> (statements = statements_of(f); (first(IRON.run_slots(statements)), IRON.launches_of(statements))), design)
                 launch = only(launches)
-                return IRON.shared(() -> IRON.plan_key(launch.tiles, IRON.NPUArray[arrays[launch.arrays]...]), design)
+                return IRON.shared(() -> IRON.plan_key(IRON.Planning(IRON.SCOPE[]), launch.tiles, IRON.NPUArray[arrays[launch.arrays]...]), design)
             end
             plans = map(plan_key, (() -> plain!(N[16]), () -> scaled!(N[16], 2.0f0), () -> scaled!(N[16], 3.0f0)))
             @test plans[1] != plans[2] == plans[3]

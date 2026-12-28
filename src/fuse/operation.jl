@@ -170,11 +170,13 @@ planner(::Operation) = KernelPlanner()
 planner(::Nothing) = KernelPlanner()
 
 """
-    IRON.plan_stages(planner, stages) -> Union{Nothing, Vector{PlannedLaunch}}
+    IRON.plan_stages(planner, planning, stages, before) -> Union{Nothing, Vector{PlannedLaunch}}
 
 The launches of `stages`, each a `(destination, expression)`, as `planner`
-makes them: see [`IRON.PlannedLaunch`](@ref). `nothing` if the stages are not
-launches of the shared design of the scope (see [`IRON.shared`](@ref)).
+makes them: see [`IRON.PlannedLaunch`](@ref). `planning` is what they are planned
+with (see [`Planning`](@ref)), and `before` how many numbers of the list precede
+those of `stages`. `nothing` if the stages are not launches of the shared design
+(see [`IRON.shared`](@ref)).
 """
 function plan_stages end
 

@@ -42,10 +42,6 @@ function dense_template(form::DenseForm, K::Int)
 end
 dense_grid(form::DenseForm, M::Int, N::Int) = form.kind === :spread ? (CORE_ROWS, tile_columns()) : form.kind !== :columns ? (CORE_ROWS, cld(M, form.tm)) : (cld(N, form.tn),)
 
-# The form that stages take instead of the one that is chosen for them: for
-# measuring one against another.
-const DENSE_FORM = Base.ScopedValues.ScopedValue{Union{Nothing, DenseForm}}(nothing)
-
 # The most elements of a tile of weights: two of them are on a core's stream
 # at a time.
 const WEIGHT_TILE_ELEMENTS = 8256
@@ -67,7 +63,7 @@ function part_columns(tm::Int, K::Int)
 end
 
 """
-    dense_forms(M, K, N, f, limit, common = nothing; alone = true) -> Vector{DenseForm}
+    dense_forms(planning, M, K, N, f, limit, common = nothing; alone = true) -> Vector{DenseForm}
 
 The forms the product of `M x K` and `K x N` with the function `f` can take as
 a tile kernel, the one to prefer first: the first whose kernel compiles and
@@ -88,12 +84,12 @@ a result of them of another element type may need to be as many bytes as the
 other results. A function of columns of more rows keeps the height its
 columns need.
 """
-function dense_forms(M::Int, K::Int, N::Int, f, limit::Int, common = nothing; alone::Bool = true)
-    override = DENSE_FORM[]
+function dense_forms(planning, M::Int, K::Int, N::Int, f, limit::Int, common = nothing; alone::Bool = true)
+    override = planning.options.form
     override === nothing || return DenseForm[override]
-    shared = shared_tiles()
-    shared === nothing || return shared_forms(shared, M, K, N)
-    draft = TILE_DRAFT[] !== nothing
+    shared = planning.shared
+    shared === nothing || return shared_forms(planning, shared, M, K, N)
+    draft = planning.draft !== nothing
     forms = DenseForm[]
     # A function of whole columns has them in one tile.
     heights = has_reductions(f) ? (cld(column_rows(f), 16) * 16,) : filter(tm -> tm == 16 || tm < M + 16, (64, 32, 16))
@@ -113,7 +109,7 @@ function dense_forms(M::Int, K::Int, N::Int, f, limit::Int, common = nothing; al
             bands && kind === :columns && continue
             tm * min(K, Kp) <= WEIGHT_TILE_ELEMENTS && push!(forms, DenseForm(tm, tn, min(K, Kp), kind, step))
         end
-        return sort!(forms; by = form -> dense_time(form, M, K, N), alg = MergeSort)
+        return sort!(forms; by = form -> dense_time(planning, form, M, K, N), alg = MergeSort)
     end
     # Weights of a number of columns that has no such divisor for a height
     # are padded in tiles of that height.
@@ -125,7 +121,7 @@ function dense_forms(M::Int, K::Int, N::Int, f, limit::Int, common = nothing; al
         # In a draft tiles of more than a band of rows, whose parts of the weights
         # are of fewer columns, have more columns, so that their tiles of `x` are
         # as large as those of a band: smaller ones are sent with filler.
-        tn = draft ? min(DRAFT_COLUMNS * cld(tm, BAND_ROWS), prevpow(2, N)) : most_columns(N)
+        tn = draft ? min(DRAFT_COLUMNS * cld(tm, BAND_ROWS), prevpow(2, N)) : most_columns(planning, N)
         # Columns of `x` of an even number of elements, as those of parts have to be.
         iseven(Kp) || continue
         while tn >= 1
@@ -133,15 +129,15 @@ function dense_forms(M::Int, K::Int, N::Int, f, limit::Int, common = nothing; al
             tn ÷= 2
         end
     end
-    has_reductions(f) || append!(forms, band_forms(M, K, N, limit), alone ? group_forms(M, K, N, limit) : DenseForm[])
+    has_reductions(f) || append!(forms, band_forms(planning, M, K, N, limit), alone ? group_forms(planning, M, K, N, limit) : DenseForm[])
     # The one that is done first, and of those the first listed.
-    return sort!(forms; by = form -> dense_time(form, M, K, N), alg = MergeSort)
+    return sort!(forms; by = form -> dense_time(planning, form, M, K, N), alg = MergeSort)
 end
 
 # The forms of the kernels of `shared` that the product of `M x K` and `K x N`
 # can take, the one to prefer first. Tiles of operands of other types
 # than `BFloat16` may have more columns than those.
-function shared_forms(shared::SharedTiles, M::Int, K::Int, N::Int, TA = BFloat16, TB = BFloat16)
+function shared_forms(planning, shared::SharedTiles, M::Int, K::Int, N::Int, TA = BFloat16, TB = BFloat16)
     forms = DenseForm[]
     decoded = !(TA === TB === BFloat16)
     for kernel in shared.kernels
@@ -157,7 +153,7 @@ function shared_forms(shared::SharedTiles, M::Int, K::Int, N::Int, TA = BFloat16
             (Kp < K && ((K - Kp) % step == 0 || (decoded && step == Kp)) && Mp == cld(M, tm) * tm) && push!(forms, DenseForm(tm, tn, Kp, :columns, step))
         end
     end
-    return sort!(unique!(forms); by = form -> dense_time(form, M, K, N, TA, TB), alg = MergeSort)
+    return sort!(unique!(forms); by = form -> dense_time(planning, form, M, K, N, TA, TB), alg = MergeSort)
 end
 
 # The array that stores an operand of `dims` whose elements are `T`.
@@ -172,7 +168,7 @@ operand_bytes(::Type{T}) where {T} =
     is_grouped(T) ? chunk_rows(T, BAND_ROWS) / (2 * BAND_ROWS * chunk_columns(T, BAND_ROWS)) : sizeof(T) / 2
 
 """
-    typed_forms(TA, TB, M, K, N, f, limit, common = nothing; out = 4, beside = false) -> Vector{DenseForm}
+    typed_forms(planning, TA, TB, M, K, N, f, limit, common = nothing; out = 4, beside = false) -> Vector{DenseForm}
 
 The forms of [`dense_forms`](@ref) for weights of `TA` and an `x` of `TB` that
 are not both `BFloat16`: in low precision, of which a tile is whole runs of
@@ -180,17 +176,17 @@ $UNIT_LANES codes, or whole chunks (see [`nt.QuantizedTileArray`](@ref)), or
 `Int8`, of which a tile is whole blocks of 8x8. The parts of the weights do not
 overlap. An element of the result takes `out` bytes.
 """
-function typed_forms(::Type{TA}, ::Type{TB}, M::Int, K::Int, N::Int, f, limit::Int, common = nothing; out::Int = 4, beside::Bool = false) where {TA, TB}
-    override = DENSE_FORM[]
+function typed_forms(planning, ::Type{TA}, ::Type{TB}, M::Int, K::Int, N::Int, f, limit::Int, common = nothing; out::Int = 4, beside::Bool = false) where {TA, TB}
+    override = planning.options.form
     override === nothing || return DenseForm[override]
     forms = DenseForm[]
     # The last band of `x` starts anywhere in the columns of the weights, which
     # have to be stored without padding then.
     ends = is_grouped(TB) && end_aligned(TB, K)
     (ends && is_grouped(TA) && last(stored_size(TA, (M, K))) != K) && return forms
-    shared = shared_tiles()
-    shared === nothing || return shared_forms(shared, M, K, N, TA, TB)
-    draft = TILE_DRAFT[] !== nothing
+    shared = planning.shared
+    shared === nothing || return shared_forms(planning, shared, M, K, N, TA, TB)
+    draft = planning.draft !== nothing
     # The most elements of a tile of `x` and of one of the sums over bands.
     most_x, most_sums = TB === Int8 ? (INT8_TILE_ELEMENTS, 8 * BAND_COLUMN_ELEMENTS) :
         (max(BAND_COLUMN_ELEMENTS, BAND_ROWS * column_unit(TB)), 4 * BAND_COLUMN_ELEMENTS)
@@ -218,13 +214,13 @@ function typed_forms(::Type{TA}, ::Type{TB}, M::Int, K::Int, N::Int, f, limit::I
         if !is_grouped(TB) && has_reductions(f) && !draft && M <= wanted && cld(N, tn) >= CORE_ROWS * tile_columns()
             add!(wanted, tn, whole, :spread)
         end
-        return sort!(forms; by = form -> dense_time(form, M, K, N, TA, TB; out, sums = f === nothing), alg = MergeSort)
+        return sort!(forms; by = form -> dense_time(planning, form, M, K, N, TA, TB; out, sums = f === nothing), alg = MergeSort)
     end
     for tm in typed_heights(TA, M, f)
         parts = typed_parts(TA, TB, K, tm)
         # Of forms that take as long, the one with the fewest parts.
         for Kp in reverse(parts)
-            widths = typed_widths(TB, N)
+            widths = typed_widths(planning, TB, N)
             Kp == maximum(parts) && foreach(tn -> add!(tm, tn, Kp, :columns), widths)
             (has_reductions(f) || draft) && continue
             quarter = cld(cld(N, CORE_ROWS), column_unit(TB)) * column_unit(TB)
@@ -238,7 +234,7 @@ function typed_forms(::Type{TA}, ::Type{TB}, M::Int, K::Int, N::Int, f, limit::I
             end
         end
     end
-    seconds(form) = dense_time(form, M, K, N, TA, TB; out, sums = f === nothing, beside)
+    seconds(form) = dense_time(planning, form, M, K, N, TA, TB; out, sums = f === nothing, beside)
     # Ordered as if every launch sent its weights.
     sending(f) = Base.ScopedValues.with(f, KEEP_SHARED => false)
     sending(() -> sort!(forms; by = seconds, alg = MergeSort))
@@ -250,7 +246,7 @@ function typed_forms(::Type{TA}, ::Type{TB}, M::Int, K::Int, N::Int, f, limit::I
     # The forms whose memory tiles keep the weights, held tiles of `x` or not, come first
     # where the best of them pays.
     kept = filter!(
-        form -> int8_kept(form, M, K, N, alone_over_rows(form, M, N), out, beside),
+        form -> int8_kept(planning, form, M, K, N, alone_over_rows(form, M, N), out, beside),
         DenseForm[choice for form in forms for choice in (held_choices(form, KEPT_HELD_ROWS, K, out)..., form)],
     )
     isempty(kept) && return sent
@@ -283,8 +279,8 @@ end
 # with results of `out` bytes an element, and whether it does in the design over rows of the product
 # alone (see `launch_kept`).
 int8_kept_bytes(form::DenseForm, out::Int) = kept_bytes(max(form.hold, form.Kp) * form.tn, form.tm * form.Kp, form.tm * form.tn * out)
-function int8_kept(form::DenseForm, M::Int, K::Int, N::Int, over::Bool, out::Int, beside::Bool = false)
-    (over && form.kind === :groups && KEEP_SHARED[] !== false && shared_tiles() === nothing) || return false
+function int8_kept(planning, form::DenseForm, M::Int, K::Int, N::Int, over::Bool, out::Int, beside::Bool = false)
+    (over && form.kind === :groups && KEEP_SHARED[] !== false && planning.shared === nothing) || return false
     kept_walks(8 * form.Kp) || return false
     # With columns of the array that have no band, the others wait for those.
     cld(M, form.tm) >= tile_columns() || return false
@@ -312,8 +308,8 @@ end
 # stage of `N`.
 column_unit(::Type{TB}) where {TB} = is_grouped(TB) ? chunk_columns(TB, BAND_ROWS) : TB === Int8 ? 8 : 1
 whole_runs(::Type{TB}, n::Int) where {TB} = is_grouped(TB) || !is_decoded(TB) || n % UNIT_LANES == 0
-typed_widths(::Type{TB}, N::Int) where {TB} =
-    unique!([cld(tn, column_unit(TB)) * column_unit(TB) for tn in (most_columns(N) .>> (0:6)) if tn >= 1])
+typed_widths(planning, ::Type{TB}, N::Int) where {TB} =
+    unique!([cld(tn, column_unit(TB)) * column_unit(TB) for tn in (most_columns(planning, N) .>> (0:6)) if tn >= 1])
 
 # The rows that a tile of weights of `TA` can have, of which there are `M`: see
 # `dense_forms`. Those of `Int8` can have 128: the taller they are, the fewer
@@ -396,9 +392,9 @@ const LEAST_BAND_PART = 64
 # The forms of `dense_forms` that are over bands of the weights: each core of
 # a column has a quarter of the columns, and `x` is in the largest parts that
 # divide it of which a tile is small enough.
-function band_forms(M::Int, K::Int, N::Int, limit::Int)
+function band_forms(planning, M::Int, K::Int, N::Int, limit::Int)
     forms = DenseForm[]
-    draft = TILE_DRAFT[] !== nothing
+    draft = planning.draft !== nothing
     tn = draft ? min(draft_columns(N), cld(N, CORE_ROWS)) : cld(N, CORE_ROWS)
     most = min(BAND_COLUMN_ELEMENTS, limit ÷ sizeof(BFloat16)) ÷ tn
     for tm in filter(tm -> tm == 16 || tm < M + 16, (64, 32, 16))
@@ -432,9 +428,9 @@ group_width(N::Int) = GROUP_UNIT * cld(N, CORE_ROWS * GROUP_UNIT * cld(N, CORE_R
 # tiles of columns each ([`fused_bands_groups!`](@ref)): for every width that
 # divides the columns of a core, the largest parts of the weights of which a
 # tile of `x` is small enough. With shorter parts a core waits for its streams.
-function group_forms(M::Int, K::Int, N::Int, limit::Int)
+function group_forms(planning, M::Int, K::Int, N::Int, limit::Int)
     forms = DenseForm[]
-    TILE_DRAFT[] === nothing || return forms
+    planning.draft === nothing || return forms
     for tm in filter(tm -> tm == 16 || tm < M + 16, (64, 32, 16)), tn in (32, 16, 8)
         (N % (CORE_ROWS * tn) == 0 && N > CORE_ROWS * tn) || continue
         most = min(min(GROUP_COLUMN_ELEMENTS, limit ÷ sizeof(BFloat16)) ÷ tn, WEIGHT_TILE_ELEMENTS ÷ tm, K)

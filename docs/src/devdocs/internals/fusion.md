@@ -57,7 +57,7 @@ Pages = Main.sources("fuse/shared.jl")
 Modules = [IRON]
 Public = false
 Filter = Main.internal
-Pages = Main.sources("fuse/templates.jl", "fuse/kernels.jl", "fuse/forms.jl", "fuse/cost.jl", "fuse/choice.jl", "fuse/tile_launch.jl")
+Pages = Main.sources("fuse/templates.jl", "fuse/kernels.jl", "fuse/forms.jl", "fuse/planning.jl", "fuse/cost.jl", "fuse/choice.jl", "fuse/tile_launch.jl")
 ```
 
 ## Code of fused functions
