@@ -1,0 +1,80 @@
+```@meta
+CurrentModule = IRON
+```
+
+# Kernels
+
+What the function of a core is written with. See [Writing kernels](@ref) for an
+introduction.
+
+## Tiles and FIFO handles
+
+```@docs
+Tile
+acquire!
+release!
+```
+
+## Vectors
+
+```@docs
+Vec
+vload
+vstore!
+vbroadcast
+vconvert
+vsrs
+Base.:>>(::Vec, ::Integer)
+Base.:<<(::Vec, ::Integer)
+vwindow
+vlt
+vselect
+vreinterpret
+Base.exp(::Vec{N, Float32}) where {N}
+Base.:*(::Vec{N, Float32}, ::Vec{N, Float32}) where {N}
+```
+
+## Methods of Base functions for vectors
+
+```@docs
+Base.:-(::Vec{N, T}) where {N, T <: AbstractFloat}
+Base.abs(::Vec{N, T}) where {N, T <: Union{BFloat16, Float32}}
+Base.copysign(::Vec{N, T}, ::Vec{N, T}) where {N, T <: Union{BFloat16, Float32}}
+Base.sign(::Vec{N, T}) where {N, T <: Signed}
+Base.:<(::Vec{N, T}, ::Vec{N, T}) where {N, T}
+Base.ifelse(::Vec{N, Bool}, ::Vec{N, T}, ::Vec{N, T}) where {N, T}
+Base.clamp(::Vec, ::Any, ::Any)
+Base.clamp(::Vec{N, S}, ::Type{T}) where {N, S <: Signed, T <: Signed}
+Base.rem(::Vec{N, S}, ::Type{T}) where {N, S <: Integer, T <: Integer}
+Base.abs2(::Vec)
+Base.:^(::Vec, ::Integer)
+Base.muladd(::Vec{N}, ::Union{Vec{N}, Number}, ::Union{Vec{N}, Number}) where {N}
+Base.fma(::Vec{N}, ::Union{Vec{N}, Number}, ::Union{Vec{N}, Number}) where {N}
+IRON.inverse_sqrt
+Base.sqrt(::Vec{N, Float32}) where {N}
+Base.round(::Vec{N, Float32}) where {N}
+Base.floor(::Vec{N, Float32}) where {N}
+Base.ceil(::Vec{N, Float32}) where {N}
+Base.trunc(::Vec{N, Float32}) where {N}
+Base.exp2(::Vec{N, Float32}) where {N}
+Base.tanh(::Vec{N, Float32}) where {N}
+IRON.logistic
+```
+
+## Small matrices
+
+```@docs
+Mat
+vmatmul
+vtranspose
+```
+
+## Element types in lower precision
+
+```@docs
+Packed
+packed_size
+MX
+mx_size
+vunpack
+```
