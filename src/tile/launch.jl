@@ -346,15 +346,31 @@ struct TileStage
 end
 
 TileStage(kernel::TileKernel, call::TileCall, arrays::Vector{NPUArray}) = TileStage(
-    kernel, call.grid, integer_values(call), Int[findfirst(b -> b === a, arrays) for a in array_arguments(call)],
+    kernel, call.grid, integer_values(call), Int[findfirst(b -> same_place(b, a), arrays) for a in array_arguments(call)],
 )
+
+# The arrays of the launch of `calls`, each a host buffer: an array and its `reshape` to the size it
+# has are one.
+function launch_arrays(calls::Vector{TileCall})
+    arrays = NPUArray[]
+    for call in calls, a in call.args
+        a isa NPUArray || continue
+        n = length(arrays)
+        array_place!(arrays, a) > n && foreach(i -> check_apart(buffer_key(arrays[i]), buffer_key(a)), 1:n)
+    end
+    return arrays
+end
+
+# The first of `arrays` with the memory of each: arrays of one buffer with other sizes or
+# element types are arrays of their own to a launch, but what is stored into one is in the others.
+memory_of(arrays::Vector{NPUArray}) = Int[findfirst(b -> same_buffer(b, a), arrays) for a in arrays]
 
 # What a launch depends on of an argument of a call: an array's place among the
 # arrays of the launch, its element type, its size, and the first of those
 # arrays that has its buffer, which the kernel of a call depends on (see
 # `analyzed`); an integer; and whatever else is part of the type of the kernel.
 argument_mark(a::NPUArray, arrays::Vector{NPUArray}) =
-    (findfirst(b -> b === a, arrays)::Int, eltype(a), size(a), findfirst(b -> same_buffer(b, a), arrays)::Int)
+    (findfirst(b -> same_place(b, a), arrays)::Int, eltype(a), size(a), findfirst(b -> same_buffer(b, a), arrays)::Int)
 argument_mark(a::Integer, ::Vector{NPUArray}) = Int(a)
 # A launch is the same for every value of a `Float32` argument.
 argument_mark(::Float32, ::Vector{NPUArray}) = Float32
@@ -363,7 +379,7 @@ argument_mark(@nospecialize(a), ::Vector{NPUArray}) = a
 # Whether `mark` is that of argument `a`: `argument_mark(a, arrays)` without
 # making it.
 same_mark(mark::Tuple{Int, DataType, Dims, Int}, a::NPUArray, arrays::Vector{NPUArray}) =
-    mark[2] === eltype(a) && mark[3] == size(a) && get(arrays, mark[1], nothing) === a &&
+    mark[2] === eltype(a) && mark[3] == size(a) && mark[1] <= length(arrays) && same_place(arrays[mark[1]], a) &&
     findfirst(b -> same_buffer(b, a), arrays) == mark[4]
 same_mark(mark::Int, a::Integer, ::Vector{NPUArray}) = mark == a
 same_mark(mark::Type{Float32}, a::Float32, ::Vector{NPUArray}) = true
@@ -423,12 +439,7 @@ integers, and sizes and types of arrays.
 """
 function launch_tiles(calls::Vector{TileCall}; design::Union{Nothing, CompiledTileDesign} = nothing)
     isempty(calls) && return nothing
-    # The arrays of the launch, each a host buffer.
-    arrays = NPUArray[]
-    for call in calls, a in call.args
-        a isa NPUArray || continue
-        any(b -> b === a, arrays) || push!(arrays, a)
-    end
+    arrays = launch_arrays(calls)
     key = launch_hash(calls)
     world = Base.get_world_counter()
     made = @lock MADE_LAUNCHES begin
@@ -501,32 +512,33 @@ launch_key(stages::Vector{TileStage}, arrays::Vector{NPUArray}, whole_stores::Bo
 
 # What tells apart two launches of the same kernels on `arrays` of the same
 # kinds: the tiles of each stage, its integers, among them the number of its
-# function in a kernel that has several, and which arrays are whose.
+# function in a kernel that has several, and which arrays are whose and which share memory.
 stages_key(stages::Vector{TileStage}, arrays::Vector{NPUArray}) = (
     map(s -> s.grid, stages), map(s -> s.integers, stages), map(s -> s.arrays, stages),
-    map(size, arrays), map(eltype, arrays),
+    map(size, arrays), map(eltype, arrays), memory_of(arrays),
 )
 
 # The design made for the kernels of a launch of `stages` on `arrays`.
 function launch_design(stages::Vector{TileStage}, arrays::Vector{NPUArray})
     kernels = unique(kernel_identity, TileKernel[s.kernel for s in stages])
-    return compiled_tile_design(kernels; stages_memory(kernels, stages, map(size, arrays))...)
+    return compiled_tile_design(kernels; stages_memory(kernels, stages, map(size, arrays), memory_of(arrays))...)
 end
 
 # What the memory tiles hold of a row, and whether they keep what a column shares, for `stages` on
-# arrays of `sizes`: the keywords `held` and `kept` of a design.
-function stages_memory(kernels::Vector{TileKernel}, stages::Vector{TileStage}, sizes::Vector)
+# arrays of `sizes`, of which `memory` says which share memory (see `memory_of`): the keywords `held`
+# and `kept` of a design.
+function stages_memory(kernels::Vector{TileKernel}, stages::Vector{TileStage}, sizes::Vector, memory = eachindex(sizes))
     held = launch_held(
         kernels, (
             plan_launch(
                 stage.kernel; sizes = [sizes[b] for b in stage.arrays], stage.grid, stage.integers,
-                reach = grid_reach(stage.grid, in_place(stage.kernel)),
+                reach = grid_reach(stage.grid, in_place(stage, memory)),
             ) for stage in stages
         ),
     )
     keeps_shared(kernels) || return (; held, kept = false)
     buffers = map(stage_buffers, stages)
-    plans, padded = padded_plans(stages, buffers, sizes)
+    plans, padded = padded_plans(stages, buffers, sizes, memory)
     launched = StageLaunch[
         StageLaunch(1, plan, of, Dict{Int, Int}(arg => 0 for arg in keys(of))) for (plan, of) in zip(plans, buffers)
     ]
@@ -544,15 +556,16 @@ function stage_kinds(design::CompiledTileDesign, stages::Vector{TileStage})
 end
 
 # The plans of `stages` on arrays of `sizes`, and the size every array needs to hold all tiles
-# whole; `buffers` has the array of each argument of each stage. A stage sees an array as
+# whole; `buffers` has the array of each argument of each stage, and `memory` says which arrays share
+# memory. A stage sees an array as
 # padded as any stage needs it, so they are planned until the sizes settle.
-function padded_plans(stages::Vector{TileStage}, buffers::Vector{Dict{Int, Int}}, sizes::Vector)
+function padded_plans(stages::Vector{TileStage}, buffers::Vector{Dict{Int, Int}}, sizes::Vector, memory)
     padded = Any[sizes...]
     while true
         plans = LaunchPlan[
             plan_launch(
                 stage.kernel; sizes = [sizes[of[arg]] for arg in stage.kernel.arrays], stage.grid, stage.integers,
-                reach = grid_reach(stage.grid, in_place(stage.kernel, of)), buffers = [padded[of[arg]] for arg in stage.kernel.arrays],
+                reach = grid_reach(stage.grid, in_place(stage, memory)), buffers = [padded[of[arg]] for arg in stage.kernel.arrays],
             ) for (stage, of) in zip(stages, buffers)
         ]
         settled = true
@@ -568,6 +581,9 @@ end
 
 # The array of a launch that each array argument of `stage` is.
 stage_buffers(stage::TileStage) = Dict{Int, Int}(arg => b for (arg, b) in zip(stage.kernel.arrays, stage.arrays))
+
+# Whether `stage` loads from memory that it stores into, for arrays that share memory as `memory` says.
+in_place(stage::TileStage, memory) = in_place(stage.kernel, Dict{Int, Int}(arg => memory[b] for (arg, b) in stage_buffers(stage)))
 
 # The program of the launch of `stages` on `design`, and what its host buffers
 # are: see `make_launch`.
@@ -587,10 +603,11 @@ function launch_parts(design::CompiledTileDesign, kinds, stages::Vector{TileStag
         )
         padding[b] = mode
     end
-    plans, padded = padded_plans(stages, buffers, map(size, arrays))
+    memory = memory_of(arrays)
+    plans, padded = padded_plans(stages, buffers, map(size, arrays), memory)
     for (planned, of) in zip(plans, buffers), m in planned.mappings
         (m.access.kind === :store && has_overlap(m)) || continue
-        loaded = findfirst(a -> a.kind === :load && of[a.arg] == of[m.access.arg], planned.kernel.accesses)
+        loaded = findfirst(a -> a.kind === :load && memory[of[a.arg]] == memory[of[m.access.arg]], planned.kernel.accesses)
         loaded === nothing || throw(
             KernelError(
                 "the store at $(m.access.line) has tiles that overlap, and the load at \
@@ -610,6 +627,7 @@ function launch_parts(design::CompiledTileDesign, kinds, stages::Vector{TileStag
         end
         foreach(b -> stores[b] = true, stored)
     end
+    check_copies(plans, buffers, memory, map(size, arrays), padded)
     launched = StageLaunch[
         StageLaunch(kind, planned, of, Dict{Int, Int}(arg => 0 for arg in keys(of)))
             for (kind, planned, of) in zip(kinds, plans, buffers)
@@ -627,6 +645,31 @@ function launch_parts(design::CompiledTileDesign, kinds, stages::Vector{TileStag
     end
     program = launch_program(d, launched, lengths, eltypes; design.shims)
     return (; program, stages = launched, layout, padded, padding, stores, loads)
+end
+
+# Fail if a launch needs what it stores into one array in another of the same memory, and the host
+# pads one of them (`padded` is not `sizes`), so that the cores have a copy of it. A stage that loads
+# one and stores into the other gets by with a copy, as its points run in no order.
+function check_copies(plans, buffers, memory, sizes, padded)
+    function check(b, c)
+        (b == c || memory[b] != memory[c] || (padded[b] == sizes[b] && padded[c] == sizes[c])) && return nothing
+        throw(
+            KernelError(
+                "this launch stores into an array of $(join(sizes[b], " x ")), and uses the same memory as an array of \
+                $(join(sizes[c], " x ")). The host would pad a copy of one of them, as its tiles or their number along the \
+                grid (a multiple of $CORE_ROWS) do not come out even. Use an array with memory of its own"
+            )
+        )
+    end
+    stored = Int[]
+    for (planned, of) in zip(plans, buffers)
+        used(kind) = Int[of[m.access.arg] for m in planned.mappings if m.access.kind === kind]
+        # What earlier stages stored, and then what they and this one store.
+        foreach(b -> foreach(c -> check(b, c), used(:load)), stored)
+        append!(stored, used(:store))
+        foreach(b -> foreach(c -> check(b, c), stored), stored)
+    end
+    return nothing
 end
 
 function make_launch(design::CompiledTileDesign, kinds, stages::Vector{TileStage}, arrays; whole_stores::Bool = false)

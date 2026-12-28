@@ -745,7 +745,7 @@ function columns_plan(planning, run::TileRun, arrays::Vector{NPUArray})
                     map(s -> s.grid, stages), map(s -> own_bytes(s.kernel, map(b -> size(arrays[b]), s.arrays)), stages),
                     shared_weight(design_streams(kernels)),
                 )
-                built_tile_design(kernels; rows, (rows ? stages_memory(kernels, stages, map(size, arrays)) : (;))...)
+                built_tile_design(kernels; rows, (rows ? stages_memory(kernels, stages, map(size, arrays), memory_of(arrays)) : (;))...)
             else
                 compiled_tile_design(shared.design)
             end

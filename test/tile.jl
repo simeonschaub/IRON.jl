@@ -603,6 +603,20 @@ module TileKernels
         return nothing
     end
 
+    function added!(y, x, tiles)
+        at = (1, nt.bid(1))
+        nt.store(y, at, nt.load(x, at, tiles) .+ 1.0f0)
+        return nothing
+    end
+
+    # `y` is the memory of `x` with half the rows, or an array of its own.
+    function in_memory!(y, x, tiles)
+        m, n = tiles
+        j = nt.bid(1)
+        nt.store(y, (1, j), reshape(nt.load(x, (1, j), tiles) .+ 1.0f0, m ÷ 2, 2 * n))
+        return nothing
+    end
+
     # The tiles of `y` are those of `x` from the last to the first.
     function backwards!(y, x, tiles)
         nt.store(y, (1, nt.num_blocks(1) - nt.bid(1) + 1), nt.load(x, (1, nt.bid(1)), tiles))
@@ -3022,6 +3036,42 @@ if npu_present()
                 y = NPUArray(ones(Float32, 64, 4 * points))
                 quiet(() -> @npu grid = (points,) TileKernels.in_place!(y, nt.Constant((64, 4))))
                 @test all(==(2), Array(y))
+            end
+            # So is a kernel whose arrays are the same memory: as a `reshape` to the size it has,
+            # wrapped twice, or with other rows and columns. An array of its own is not.
+            for points in (4, 61, 253)
+                X = Float32.(rand(rng, -99:99, 64, 4 * points))
+                for how in (:same, :wrapped, :rows, :own)
+                    memory = IRON.aligned_array(Float32, 64, 4 * points)
+                    copyto!(memory, X)
+                    x = unsafe_wrap(NPUArray, memory)
+                    y = how === :same ? reshape(reshape(x, :), size(x)) : how === :wrapped ? unsafe_wrap(NPUArray, memory) :
+                        how === :rows ? reshape(x, 32, :) : NPUArray{Float32}(undef, 32, 8 * points)
+                    if how in (:same, :wrapped)
+                        quiet(() -> @npu grid = (points,) TileKernels.added!(y, x, nt.Constant((64, 4))))
+                    else
+                        quiet(() -> @npu grid = (points,) TileKernels.in_memory!(y, x, nt.Constant((64, 4))))
+                    end
+                    @test reshape(Array(y), size(X)) == X .+ 1
+                    @test Array(x) == (how === :own ? X : X .+ 1)
+                end
+            end
+            # The host may pad a copy of one of them if the kernel only loads the other. If a later
+            # stage needs what an earlier one stored, a copy would not have it.
+            x = NPUArray(ones(Float32, 64, 22))
+            y = reshape(x, 32, :)
+            quiet(() -> @npu grid = (6,) TileKernels.in_memory!(y, x, nt.Constant((64, 4))))
+            @test all(==(2), Array(x))
+            twice() = for _ in 1:2
+                @tile grid = (6,) TileKernels.in_memory!(y, x, nt.Constant((64, 4)))
+            end
+            @test occursin("The host would pad a copy", kernel_error(() -> quiet(() -> @npu twice())))
+            # A launch takes no arrays that have a part of their memory in common. Memory that is
+            # wrapped starts at a multiple of 4096 bytes.
+            memory = IRON.aligned_array(Float32, 64, 48)
+            part(first) = unsafe_wrap(NPUArray, unsafe_wrap(Array, pointer(memory, first), (64, 32); own = false))
+            GC.@preserve memory begin
+                @test_throws "overlaps in part" quiet(() -> @npu grid = (8,) TileKernels.added!(part(1), part(1025), nt.Constant((64, 4))))
             end
         end
 

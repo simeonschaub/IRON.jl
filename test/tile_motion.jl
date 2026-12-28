@@ -299,12 +299,17 @@ end
             @test isempty(one.moved) && isempty(one.apart) && IRON.kernel_identity(one) != IRON.kernel_identity(apart)
             @test [a.loops for a in one.accesses] == [[1], [1], [1]]
         end
-        # A launch tells its arrays apart by identity: an array and its `reshape`
-        # are two to it, and such a stage is not one that is computed in place.
-        # The kernel of the call is the one with its loads as they are written.
-        stage = IRON.TileStage(IRON.analyzed(call(y1, shaped)), call(y1, shaped), NPUArray[y1, ws, shaped])
-        @test stage.arrays == [1, 2, 3] && !IRON.in_place(stage.kernel, Dict(zip(stage.kernel.arrays, stage.arrays)))
-        @test IRON.in_place(stage.kernel, Dict(1 => 1, 2 => 2, 3 => 1)) && isempty(stage.kernel.moved)
+        # A launch tells its arrays apart by the memory they cover: an array and its `reshape` to
+        # the size it has are one, and one of another size is another in the same memory. Either way
+        # the stage is computed in place, by the kernel with its loads as they are written.
+        arrays = IRON.launch_arrays([call(y1, shaped)])
+        stage = IRON.TileStage(IRON.analyzed(call(y1, shaped)), call(y1, shaped), arrays)
+        @test length(arrays) == 2 && stage.arrays == [1, 2, 1] && isempty(stage.kernel.moved)
+        @test IRON.memory_of(arrays) == [1, 2] && IRON.in_place(stage, IRON.memory_of(arrays))
+        flat = NPUArray[y1, reshape(y1, 64, 32), ws]
+        @test IRON.memory_of(flat) == [1, 1, 3]
+        two = IRON.TileStage(stage.kernel, stage.grid, stage.integers, [1, 3, 2])
+        @test IRON.in_place(two, IRON.memory_of(flat)) && !IRON.in_place(two, 1:3)
         # A launch is made for the arrays that share a buffer.
         other = host_array(zeros(Float32, 32, 64))
         mark = IRON.argument_mark(other, NPUArray[y1, other])

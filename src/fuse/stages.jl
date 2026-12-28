@@ -250,14 +250,6 @@ struct ReadyLaunch
     prepare::Any
 end
 
-# The place of the array `a` among `arrays`, the arrays of a launch: that of
-# the first of them that is the same place (see `same_place`). It is added if
-# there is none.
-function array_place!(arrays::Vector{NPUArray}, a::NPUArray)
-    i = findfirst(b -> same_place(b, a), arrays)
-    return i === nothing ? length(push!(arrays, a)) : i
-end
-
 # The planner of the stage `dest = x`.
 stage_planner(@nospecialize(x)) = planner(operation_of(x))::StagePlanner
 

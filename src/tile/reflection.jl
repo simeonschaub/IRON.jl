@@ -106,13 +106,13 @@ function fitted_design(kernels::Vector{TileKernel}; held::Int = 1, kept::Bool = 
 end
 
 function NPUTile.report(io::IO, call::TileCall; program::Bool = false)
-    kernel = analyzed(call)
+    kernel, arrays = analyzed(call), launch_arrays(TileCall[call])
+    kernels, stage, memory = TileKernel[kernel], TileStage(kernel, call, arrays), memory_of(arrays)
     plan = plan_launch(
         kernel; sizes = map(size, array_arguments(call)), call.grid, integers = integer_values(call),
-        reach = grid_reach(call.grid, in_place(kernel)),
+        reach = grid_reach(call.grid, in_place(stage, memory)),
     )
-    kernels, arrays = TileKernel[kernel], NPUArray[a for a in unique(objectid, array_arguments(call))]
-    design = kernels_design(kernels; stages_memory(kernels, TileStage[TileStage(kernel, call, arrays)], map(size, arrays))...)
+    design = kernels_design(kernels; stages_memory(kernels, TileStage[stage], map(size, arrays), memory)...)
     core = only(design.plans)
     streams = design.streams
     names = argument_names(kernel)
@@ -227,7 +227,7 @@ end
 # The stages that the calls of `f(args...)` launch, and the arrays of the launch.
 function launched_stages(f, args::Tuple; grid = nothing)
     calls = launched_calls(f, args; grid)
-    arrays = NPUArray[a for a in unique(objectid, reduce(vcat, map(array_arguments, calls)))]
+    arrays = launch_arrays(calls)
     return TileStage[TileStage(analyzed(call), call, arrays) for call in calls], arrays
 end
 
@@ -235,7 +235,7 @@ function mlir_call(f, args::Tuple; io::IO = stdout, grid = nothing, design = not
     if design === nothing
         stages, arrays = launched_stages(f, args; grid)
         kernels = unique(kernel_identity, TileKernel[s.kernel for s in stages])
-        design = kernels_design(kernels; stages_memory(kernels, stages, map(size, arrays))...)
+        design = kernels_design(kernels; stages_memory(kernels, stages, map(size, arrays), memory_of(arrays))...)
     else
         design = design.design
     end
@@ -336,9 +336,10 @@ function NPUTile.candidates(f, args...; candidates = nothing, grid = nothing)
             shared = any(a -> access_slot(a) == SHARED_STREAM, kernel.accesses)
             room = core_room(streams, pool, HEADER_FIXED + length(core.fields); shared)
             problem = fits(room) ? nothing : "a core needs $(needed_bytes(room)) bytes of its $CORE_MEMORY"
+            arrays = launch_arrays(TileCall[call])
             plan_launch(
                 kernel; sizes = map(size, array_arguments(call)), call.grid, integers = integer_values(call),
-                reach = grid_reach(call.grid, in_place(kernel)),
+                reach = grid_reach(call.grid, in_place(TileStage(kernel, call, arrays), memory_of(arrays))),
             )
             push!(found, (; tiles, fits = fits(room), memory = used_bytes(room), grid = call.grid, problem))
         catch e

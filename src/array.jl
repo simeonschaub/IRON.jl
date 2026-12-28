@@ -84,12 +84,12 @@ same_buffer(a::NPUArray, b::NPUArray) = a.shared === b.shared || overlap(buffer_
 buffer_key(x::NPUArray) = isempty(x.data) ? (id = objectid(x.shared); (id, id)) : memory_range(x.data)
 memory_range(A::Array) = (first = UInt(pointer(A)); (first, first + UInt(sizeof(A))))
 
-# Fail if the memory of two arrays of one `@fuse` call, with the keys `a` and `b`,
+# Fail if the memory of two arrays of one launch or `@fuse` call, with the keys `a` and `b`,
 # overlaps in part: they would be neither one buffer nor two to its launches.
 check_apart(a::NTuple{2, UInt}, b::NTuple{2, UInt}) = (a != b && overlap(a, b)) ? partly_overlapping() : nothing
 @noinline partly_overlapping() = throw(
     ArgumentError(
-        "two arrays of this `@fuse` call are of memory that overlaps in part, as `unsafe_wrap` makes them of \
+        "two arrays of this call are of memory that overlaps in part, as `unsafe_wrap` makes them of \
         memory that is wrapped twice: wrap the memory once, and use `reshape` for other shapes"
     )
 )
@@ -102,7 +102,15 @@ array, or two of one buffer, element type and size, as an array and its
 `reshape` to the size it has. What is stored into one is read from the other,
 so a launch takes them as one array.
 """
-same_place(x::NPUArray, y::NPUArray) = x === y || (eltype(x) === eltype(y) && size(x) == size(y) && same_buffer(x, y))
+same_place(x::NPUArray, y::NPUArray) = x === y || (eltype(x) === eltype(y) && size(x) == size(y) && buffer_key(x) == buffer_key(y))
+
+# The place of the array `a` among `arrays`, the arrays of a launch: that of
+# the first of them that is the same place (see `same_place`). It is added if
+# there is none.
+function array_place!(arrays::Vector{NPUArray}, a::NPUArray)
+    i = findfirst(b -> same_place(b, a), arrays)
+    return i === nothing ? length(push!(arrays, a)) : i
+end
 
 """
     may_overlap(x, y)
@@ -229,7 +237,8 @@ an error then.
 Wrap memory once, and use `reshape` for other shapes. Launches on a second
 `NPUArray` of the same memory run in their order with those on the first, but
 it does not know if a launch that was to store into the first one failed, and
-one [`@fuse`](@ref) call refuses two arrays whose memory overlaps in part.
+one launch of tile kernels or [`@fuse`](@ref) call refuses two arrays whose memory
+overlaps in part.
 Memory of an `NPUArray` that IRON allocated is not to be wrapped: use that
 `NPUArray`.
 
