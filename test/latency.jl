@@ -71,7 +71,7 @@ const WRITTEN_TABLES = [
     "IRON.LAUNCH_OPTIONS", "IRON.LLC_FLAGS", "IRON.LOCK_FLAGS", "IRON.SHIFTS", "IRON.SMALL_CODE_FLAGS",
 ]
 
-@testset "no table of a session is filled when the package is loaded" begin
+@testset "no table of a session is filled when the package is loaded, and no code has very many edges" begin
     # The workloads of `src/precompile.jl` fill the tables of the session that
     # precompiles: what they leave is in the package image, and no later
     # session finds it. Every constant of the package that is a table has to
@@ -83,6 +83,20 @@ const WRITTEN_TABLES = [
         x = getfield(M, name)
         x isa Union{AbstractDict, AbstractSet, Vector} || continue
         (isempty(x) || startswith(string(name), "#")) || println(nameof(M), ".", name)
+    end
+    # Code that the workloads left with very many edges: the planner inferred as
+    # part of a workload had 140,000, and the most that other code has is 20,000.
+    Base.visit(Core.methodtable) do m
+        Base.moduleroot(m.module) === IRON || return
+        for mi in Base.specializations(m)
+            isdefined(mi, :cache) || continue
+            code = mi.cache
+            while true
+                (code.owner === nothing && isdefined(code, :edges) && length(code.edges) > 50_000) && println("EDGES ", m.name)
+                isdefined(code, :next) || break
+                code = code.next
+            end
+        end
     end
     """
     command = `$(Base.julia_cmd()) --startup-file=no --project=$(Base.active_project()) -e $script`

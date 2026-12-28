@@ -8,6 +8,13 @@
 # What a layer's activation is to the cores: NNlib's `relu` of a `Vec`.
 workload_activation(x) = max(x, zero(x))
 
+# The planner as a process calls it: by a call that is not inferred with the
+# workload. Inferred as part of a workload, `launches_of` and what it calls are
+# kept as code of 100,000 and more edges each, with 270,000 more code
+# instances in the package image: it had twice its size, and loading it as the
+# first package took minutes (`test/latency.jl` looks for such code).
+planned_launches_of(statements::Vector{Statement}) = invokelatest(launches_of, statements)::Vector{Launch}
+
 # The sum of an element and its bias as the cores compute it. Written out,
 # because `Float32 + BFloat16` is defined by BFloat16s, which this package does
 # not load.
@@ -32,8 +39,8 @@ function precompile_workload()
     fused, _, arguments = fuse(column_softmax(MatMul(W, x)).broadcast)
     head = Statement(fused, array(Float32, 16, 20), MatMul(W, x), arguments)
     # The launches of each, and of a run of two.
-    foreach(statement -> launches_of([statement]), (plain, layer, head))
-    launches_of([layer, Statement(nothing, array(Float32, 16, 20), MatMul(array(BFloat16, 16, 16), h), Any[])])
+    foreach(statement -> planned_launches_of([statement]), (plain, layer, head))
+    planned_launches_of([layer, Statement(nothing, array(Float32, 16, 20), MatMul(array(BFloat16, 16, 16), h), Any[])])
     # The check of the lock instructions, but for the run of `llc`.
     close_locks("core:\n\tnop\t\n\tjnz\tr2, #core\n\trel\t#50, r1\n\tnop\t\n\tacq\t#51, r0\n")
     precompile(close_locks_message, (String, String))
@@ -73,7 +80,7 @@ function precompile_tile_kernels(array, lazy)
         network((256, 64), array(Int8, 784, 64), narrow, Int8, narrow),
     )
     for run in runs
-        for launch in launches_of(run)
+        for launch in planned_launches_of(run)
             kernels = unique(kernel_identity, TileKernel[s.kernel for s in launch.tiles.stages])
             generate_mlir(canonical_program(kernels_design(kernels)))
         end
@@ -103,7 +110,7 @@ function tile_workload()
     second, h2 = layer(BFloat16, array(BFloat16, 512, 512), h1, array(BFloat16, 512))
     third, _ = layer(Float32, array(BFloat16, 10, 512), h2, array(BFloat16, 10))
     for statements in ([first], [first, second, third])
-        arrays, launches = run_slots(statements)[1], launches_of(statements)
+        arrays, launches = run_slots(statements)[1], planned_launches_of(statements)
         for launch in launches
             run = launch.tiles
             stages = run.stages
