@@ -15,9 +15,9 @@ statement(fused, c, a, b, arguments) = Statement(fused, c, MatMul(a, b), collect
 # and which arrays of its stages share a buffer.
 run_key(statements) = [
     (
-            [(IRON.kernel_identity(s.kernel), s.grid, s.integers, s.arrays) for s in l.tiles.stages],
-            [(s.buffers, s.argument_buffers, s.more_buffers) for s in l.stages],
-        ) for l in IRON.launches_of(statements)
+        [(IRON.kernel_identity(s.kernel), s.grid, s.integers, s.arrays) for s in l.tiles.stages],
+        [(s.buffers, s.argument_buffers, s.more_buffers) for s in l.stages],
+    ) for l in IRON.launches_of(statements)
 ]
 
 import NNlib

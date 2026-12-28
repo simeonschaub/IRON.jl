@@ -351,7 +351,6 @@ function narrow_launch(members::Vector{StageRead}, infos::Vector{StageInfo}, cal
 end
 
 
-
 # The least that the stage `info` takes by the estimate (see `dense_time`) in one of
 # `forms`, in seconds: `Inf` if there is none, and 0 if it is not one product.
 stage_bound(::StageInfo, ::Nothing) = 0.0

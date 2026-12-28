@@ -214,11 +214,11 @@ function stage_reads(statements::Vector{Statement})
         fused = s.fused === nothing ? nothing : stage_function(s.fused, Arr{eltype(p), ndims(p)}, conv ? 0 : first(shape))
         # The arguments that the function reads, in their order.
         taken = s.fused === nothing ? Int[] : sort!(
-            Int[
-                input_index(s.fused.ir, RegionIR.result(s.fused.ir, op)) for op in RegionIR.ops(s.fused.ir, RegionIR.ROOT)
+                Int[
+                    input_index(s.fused.ir, RegionIR.result(s.fused.ir, op)) for op in RegionIR.ops(s.fused.ir, RegionIR.ROOT)
                     if RegionIR.kind(s.fused.ir, op) == k"npu.input" && RegionIR.result(s.fused.ir, op) != s.fused.product
-            ]
-        )
+                ]
+            )
         arguments = Int[slot.arguments[index - 1] for index in taken]
         # The sizes of a sum of products: its own, then those along K of the terms.
         summed = !isempty(slot.more)

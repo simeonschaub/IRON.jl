@@ -2843,4 +2843,3 @@ if npu_present()
 else
     @info "No NPU here: the tests that run on one are skipped"
 end
-

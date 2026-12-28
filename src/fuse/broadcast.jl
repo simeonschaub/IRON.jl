@@ -107,7 +107,6 @@ runtime_arguments(::Type{BFloat16}, x::Union{BFloat16, Float32}) = Any[x]
 runtime_arguments(::Type{Int8}, x::Int32) = Any[x]
 
 
-
 # `x`, a product, a convolution or a broadcast expression over one, with its
 # elements converted to `T`: what a destination of another element type than
 # that of `x` stores, recorded as the conversion that the cores compute.

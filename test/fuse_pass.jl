@@ -1089,12 +1089,12 @@ end
     h, p = host_array(BFloat16, 512, 1024), host_array(Float32, 10, 1024)
     text = plan_of(() -> pass_classify!(p, h, x, W1, b1, W2, b2))
     @test rest(text) == """
-    launch 1:
-      stage 1: a4 = BFloat16.(pass_relu.((a1 * a2) .+ a3))
-        a1 512 x 784 BFloat16, a2 784 x 1024 BFloat16, a3 512 BFloat16 -> a4 512 x 1024 BFloat16
-      stage 2: a7 = softmax((a5 * a4) .+ a6; dims = 1)
-        a5 10 x 512 BFloat16, a4 512 x 1024 BFloat16 (of stage 1), a6 10 BFloat16 -> a7 10 x 1024 Float32
-    """
+        launch 1:
+          stage 1: a4 = BFloat16.(pass_relu.((a1 * a2) .+ a3))
+            a1 512 x 784 BFloat16, a2 784 x 1024 BFloat16, a3 512 BFloat16 -> a4 512 x 1024 BFloat16
+          stage 2: a7 = softmax((a5 * a4) .+ a6; dims = 1)
+            a5 10 x 512 BFloat16, a4 512 x 1024 BFloat16 (of stage 1), a6 10 BFloat16 -> a7 10 x 1024 Float32
+        """
     @test length(kernels(text)) == 2 && all(is_call, kernels(text))
     @test_throws "`@device_code_npu` printed its plan instead" IRON.check_defined(p)
 
@@ -1104,15 +1104,15 @@ end
     W, v = host_array(BFloat16, 1000, 64), host_array(BFloat16, 64, 64)
     text = Base.ScopedValues.with(() -> plan_of(() -> pass_soft_scaled!(s, y, W, v)), IRON.PASS_APART => true)
     @test rest(text) == """
-    launch 1:
-      stage 1: a3 = softmax(a1 * a2; dims = 1)
-        a1 1000 x 64 BFloat16, a2 64 x 64 BFloat16 -> a3 1000 x 64 Float32
-    launch 2, with other kernels than launch 1: another design:
-      stage 1, the rest of it:
-    launch 3, with other kernels than launch 2: another design:
-      stage 2: a4 = a3 .* 2.0f0
-        a3 1000 x 64 Float32 -> a4 1000 x 64 Float32
-    """
+        launch 1:
+          stage 1: a3 = softmax(a1 * a2; dims = 1)
+            a1 1000 x 64 BFloat16, a2 64 x 64 BFloat16 -> a3 1000 x 64 Float32
+        launch 2, with other kernels than launch 1: another design:
+          stage 1, the rest of it:
+        launch 3, with other kernels than launch 2: another design:
+          stage 2: a4 = a3 .* 2.0f0
+            a3 1000 x 64 Float32 -> a4 1000 x 64 Float32
+        """
     @test length(kernels(text)) == 3 && all(is_call, kernels(text)) && startswith(kernels(text)[3], "    `elementwise!`")
     # In one launch, the stages of two planners may become one design.
     text = Base.ScopedValues.with(() -> plan_of(() -> pass_soft_scaled!(s, y, W, v)), IRON.PASS_APART => false)
