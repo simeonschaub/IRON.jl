@@ -164,10 +164,16 @@ shared_code(ir) =
     replace(ir, r"^; ModuleID.*"m => "", r"@[\w.$]+" => "@", r", align \d+" => "", r"!\d+" => "!")
 
 # What `llc` is told by the `flags` of `aiecc`.
+# `aiecc` takes its options with one dash or two, and what it passes on to `llc`
+# after an `=` or as the next argument.
 function llc_flags(flags)
-    level = findlast(startswith("-O"), flags)
-    passed = [chopprefix(f, r"^--?Xllc=") for f in flags if occursin(r"^--?Xllc=", f)]
-    return [level === nothing ? "-O2" : flags[level]; LLC_FLAGS; passed]
+    level = findlast(flag -> occursin(r"^--?O\d$", flag), flags)
+    passed = String[]
+    for (i, flag) in enumerate(flags)
+        occursin(r"^--?Xllc=", flag) && push!(passed, chopprefix(flag, r"^--?Xllc="))
+        (occursin(r"^--?Xllc$", flag) && i < length(flags)) && push!(passed, flags[i + 1])
+    end
+    return [level === nothing ? "-O2" : string("-", lstrip(flags[level], '-')); LLC_FLAGS; passed]
 end
 
 """
