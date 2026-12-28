@@ -652,6 +652,31 @@ module TileKernels
         return nothing
     end
 
+    # Products added to a new tile in the ways of `how`: with
+    # `:zeros` and `:twice` the first sums start at zero, and otherwise a core reads what is there.
+    function started!(y, w, x, how, T, tiles)
+        tm, tn, tk = tiles
+        j = nt.bid(1)
+        ws, xs = nt.load(w, (1, 1), (tm, tk)), nt.load(x, (1, j), (tk, tn))
+        start = how === :ones ? ones(T, tm, tn) : zeros(T, tm, tn)
+        sums = muladd(ws, xs, start)
+        how === :twice && (sums = muladd(ws, xs, sums))
+        how === :read && (sums = sums .+ start)
+        nt.store(y, (1, j), sums)
+        return nothing
+    end
+    # The sums of a loop start at zero before it.
+    function started_before!(y, w, x, T, tiles)
+        tm, tn, tk = tiles
+        j = nt.bid(1)
+        sums = zeros(T, tm, tn)
+        for p in 1:nt.num_tiles(w, 2, (tm, tk))
+            sums = muladd(nt.load(w, (1, p), (tm, tk)), nt.load(x, (p, j), (tk, tn)), sums)
+        end
+        nt.store(y, (1, j), sums)
+        return nothing
+    end
+
     # Tiles of rows and columns of which the last end with their arrays.
     function overlapped!(y, x, tiles)
         M, tn = tiles
@@ -2194,6 +2219,15 @@ end
             @test design.streams.strips == strips && isempty(only(design.plans).work) == (how !== :indexed)
         end
         @test_throws "a multiple of 16" turned(:adjoint, (24, 16, 64))
+        # Sums that start at zero do so in registers, and the zeros are not written. Zeros that
+        # something else reads are, and those before a loop.
+        F32, B16 = nt.TileArray{Float32, 2}, nt.TileArray{BFloat16, 2}
+        for (S, T, Out) in ((Int32, I8, I32), (Float32, B16, F32)), (how, count) in ((:zeros, 2), (:twice, 2), (:ones, 0), (:read, 0))
+            started = IRON.tile_kernel(TileKernels.started!, Tuple{Out, T, T, typeof(nt.Constant(how)), Type{S}, C})
+            @test length(only(IRON.kernels_design([started]).plans).fresh) == count
+        end
+        before = IRON.tile_kernel(TileKernels.started_before!, Tuple{I32, I8, I8, Type{Int32}, C})
+        @test isempty(only(IRON.kernels_design([before]).plans).fresh)
         # Sums that every product rounds are in strips, with what is rounded to `Int8` at the end.
         rounded(S, how = :plain; shift = 5) = IRON.kernels_design(
             [IRON.tile_kernel(TileKernels.int8_rounded!, Tuple{I8, I8, I8, Int, Type{S}, typeof(nt.Constant(how)), typeof(nt.Constant(shift))})]
@@ -2997,6 +3031,28 @@ if npu_present()
             y = NPUArray{BFloat16}(undef, 64, 64)
             quiet(() -> @npu grid = (4,) TileKernels.loop_number!(y, NPUArray(X)))
             @test Array(y) == BFloat16.(10 .* Float32.(X))
+        end
+
+        @testset "products whose sums start at zero" begin
+            G = 8
+            # Products that are written out and with a loop, of one to four columns of blocks.
+            for (tm, tn, tk) in ((32, 8, 16), (16, 8, 64), (32, 16, 8), (64, 16, 48), (32, 24, 32), (48, 32, 24), (32, 32, 64), (32, 24, 72), (32, 16, 128))
+                W, X = rand(rng, Int8, tm, tk), rand(rng, Int8, tk, tn * G)
+                y, w, x = NPUArray{Int32}(undef, tm, tn * G), NPUArray(W), NPUArray(X)
+                quiet(() -> @npu grid = (G,) TileKernels.started!(y, w, x, nt.Constant(:zeros), Int32, nt.Constant((tm, tn, tk))))
+                @test Array(y) == Int32.(W) * Int32.(X)
+            end
+            for (T, S) in ((Int8, Int32), (BFloat16, Float32)), how in (:zeros, :twice, :ones, :read)
+                numbers(dims...) = T === Int8 ? rand(rng, Int8, dims...) : ints(dims...)
+                W, X = numbers(32, 32), numbers(32, 16G)
+                y, w, x = NPUArray{S}(undef, 32, 16G), NPUArray(W), NPUArray(X)
+                quiet(() -> @npu grid = (G,) TileKernels.started!(y, w, x, nt.Constant(how), S, nt.Constant((32, 16, 32))))
+                @test Array(y) == (how === :twice ? 2 : 1) .* (S.(W) * S.(X)) .+ (how === :ones)
+            end
+            W, X = rand(rng, Int8, 32, 96), rand(rng, Int8, 96, 16G)
+            y, w, x = NPUArray{Int32}(undef, 32, 16G), NPUArray(W), NPUArray(X)
+            quiet(() -> @npu grid = (G,) TileKernels.started_before!(y, w, x, Int32, nt.Constant((32, 16, 32))))
+            @test Array(y) == Int32.(W) * Int32.(X)
         end
 
         @testset "products of tiles" begin

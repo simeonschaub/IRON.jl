@@ -213,7 +213,9 @@ says before which operations which tiles are put in another layout (see
 (`nputile.mac`), or of a conversion before an operation, works in. `inserted`
 says of each tile with a part replaced (`nputile.insert`) whether the part's
 elements are copied there: not where they are computed in it. `strips` has the
-operations on tiles that are in strips of 8 rows (see `strip_uses`).
+operations on tiles that are in strips of 8 rows (see `strip_uses`), and `fresh`
+the products that start their sums at zero, with the tiles of zeros that are
+not written for them (see `fresh_sums`).
 """
 struct CorePlan
     key::UInt
@@ -236,6 +238,7 @@ struct CorePlan
     work::Dict{Any, Vector{Int}}
     inserted::Dict{RegionIR.Op, Bool}
     strips::Set{RegionIR.Op}
+    fresh::Set{RegionIR.Op}
 end
 
 is_tile_type(@nospecialize(T)) = T isa DataType && T <: Tile
@@ -1038,10 +1041,50 @@ function core_plan(kernel::TileKernel, streams::CoreStreams)
     plan = CorePlan(
         core_plan_key(kernel, streams), kernel, streams, fields, skipped, loads, tiles, stores, releases, scratch,
         buffer, buffers, kept, moved, aliases, readers, conversions, work, inserted, strips,
+        fresh_sums(ir, layout, kept, skipped, strips),
     )
     CORE_PLANS[plan.key] = plan
     return plan
 end
+
+"""
+    fresh_sums(ir, layout, kept, skipped, strips) -> Set{RegionIR.Op}
+
+The products (`nputile.mac`) that are added to a new tile of zeros which nothing
+else uses, as `muladd(a, b, zeros(Float32, M, N))` is, and those tiles. Such a
+product starts its sums at zero in registers, so the core neither writes the zeros
+nor loads them. The sums are in the memory of the tile (`kept` has the copies that
+are not), and it is made where the product is, not outside a loop around it.
+"""
+function fresh_sums(ir::RegionIR.IR, layout::CodeLayout, kept, skipped, strips)
+    fresh = Set{RegionIR.Op}()
+    RegionIR.walk(ir) do op
+        (RegionIR.kind(ir, op) == k"nputile.mac" && !(op in skipped) && starts_at_zero(ir, op, strips)) || return
+        v = RegionIR.operand(ir, op, :c)
+        while v isa RegionIR.Value && length(RegionIR.uses(ir, v)) == 1 && RegionIR.def(ir, v) isa RegionIR.ResultOf
+            made = RegionIR.def(ir, v).op
+            layout.region[made] == layout.region[op] || return
+            k = RegionIR.kind(ir, made)
+            if k == k"nputile.tile"
+                fill = RegionIR.operands(ir, made, :fill)
+                value = isempty(fill) ? nothing : constant_operand(ir, only(fill))
+                (value === nothing || !iszero(value) || signbit(value)) || push!(fresh, op, made)
+                return
+            elseif k == k"nputile.copy" && !haskey(kept, made)
+                v = RegionIR.operand(ir, made, :tile)
+            elseif k == k"julia.pi" || k == k"julia.value"
+                v = RegionIR.operand(ir, made, :value)
+            else
+                return
+            end
+        end
+    end
+    return fresh
+end
+
+# Whether the code of the product `op` can start its sums at zero: in strips, and of plain tiles of `BFloat16`.
+starts_at_zero(ir::RegionIR.IR, op::RegionIR.Op, strips) = op in strips ||
+    (eltype(RegionIR.type(ir, RegionIR.operand(ir, op, :a))) === BFloat16 && RegionIR.attributes(ir, op).coded === nothing)
 
 # The positions in the code from which to which the memory of the tile made at
 # `op`, of the class `c`, is in use: from where it or another tile of its class
@@ -1477,7 +1520,8 @@ end
 function fill_tile!(kc::KernelContext, block::IR.Block, op::RegionIR.Op, tile::Pair)
     ir = kc.ir
     fill = RegionIR.operands(ir, op, :fill)
-    isempty(fill) && return nothing
+    # A product that starts its sums at zero writes all of the tile.
+    (isempty(fill) || op in emitted_plan(kc).plan.fresh) && return nothing
     x = only(fill)
     value = constant_operand(ir, x)
     # The vectors of an infinite constant are written for the core's compiler
@@ -1529,7 +1573,7 @@ function emit_tile_op!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
             shift, coded = is_rounded(coded) ? coded.parameters : (nothing, coded)
             emit_helper!(
                 kc, block, mac_strips!, (RegionIR.type(ir, o) => lookup!(kc, block, o) for o in (c, a, b))...,
-                Val(coded === NPUTile.TransposedTile), Val(shift),
+                Val(coded === NPUTile.TransposedTile), Val(shift), Val(op in plan.fresh),
             )
             kc.values[v] = into
             return nothing
@@ -1541,7 +1585,7 @@ function emit_tile_op!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
         emit_helper!(
             kc, block, mac_code!, RegionIR.type(ir, c) => into, RegionIR.type(ir, a) => lookup!(kc, block, a),
             RegionIR.type(ir, B) => lookup!(kc, block, B), work...,
-            Val(RegionIR.attributes(ir, op).coded), Val(mac_rows(ir, op)),
+            Val(RegionIR.attributes(ir, op).coded), Val(mac_rows(ir, op)), (op in plan.fresh ? (Val(true),) : ())...,
         )
         kc.values[v] = into
     elseif k == k"nputile.extract"

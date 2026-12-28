@@ -703,7 +703,31 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, V, ::typeof(vrsqrt)
     )
 end
 
+# The control word of a product of 8x8 blocks of `Int8` with sums of `Int32`, as `mul_8x8_8x8` of the
+# compiler's `aie2p_vmult.h` has it.
+const INT8_BLOCK_PRODUCT = Int32(776)
+
+# A product that is added to nothing. No operation of `vector` or `aievec` stands for it, and the
+# compiler keeps a register for the zeros of one that is added to zeros, so the compiler's own
+# function for it is called by name.
+function emit_block_product!(kc::KernelContext, block::IR.Block, T, a, b)
+    ctx = kc.ctx
+    type(s) = parse(IR.Type, s; context = ctx)
+    words(o, W) = push_result!(
+        block, vector.bitcast(
+            push_result!(block, vector.shape_cast(lookup!(kc, block, o); result = type("vector<64xi8>"), location = loc(ctx)));
+            result = type(W), location = loc(ctx),
+        )
+    )
+    # In the order of `vector.contract` below.
+    operands = IR.Value[words(b, "vector<16xi32>"), words(a, "vector<32xi16>"), lookup!(kc, block, INT8_BLOCK_PRODUCT)]
+    product = external_call!(kc, block, "llvm.aie2p.I512.I512.ACC2048.mul.conf", operands, type("vector<32xi64>"))
+    sums = push_result!(block, vector.bitcast(product; result = type("vector<64xi32>"), location = loc(ctx)))
+    return push_result!(block, vector.shape_cast(sums; result = mlir_type(ctx, T), location = loc(ctx)))
+end
+
 function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vmatmul), ops)
+    length(ops) == 2 && return emit_block_product!(kc, block, T, ops...)
     ctx = kc.ctx
     # Each operand takes its matrix shape for the multiply. That shape is the
     # transpose of the `Mat` (see `matrix_type`), so `a * b` over the storage is
