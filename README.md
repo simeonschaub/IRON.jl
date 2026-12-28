@@ -52,7 +52,8 @@ Generating MLIR needs nothing but Julia. Compiling and running additionally need
 the MLIR-AIE toolchain, an NPU and XRT -- but no Python. The toolchain is shipped
 as JLL artifacts and driven directly: `mlir_aie_jll` and `AIE_LLVM_Toolchain_jll` provide the
 `aiecc` compile driver and the AIE LLVM backend, and `XRT.jl` drives the device
-using `xrt_jll` and `xrt_cxxwrap_jll`.
+using `xrt_jll` and `xrt_cxxwrap_jll`. IRON needs `mlir_aie_jll` 1.5.0+3 and
+`AIE_LLVM_Toolchain_jll` 22.0.0+3 or later, and `compile` says so if one is older.
 Nothing to set up beyond having those installed:
 
 ```julia
@@ -600,9 +601,9 @@ with the FIFO buffers, and a kernel that keeps many vector registers live needs
 more than the default 1 KiB: `compile` then fails and names the size, so raise
 `stack_size` or shorten the unrolled code. And a vector load or store must start
 on a multiple of the vector's size, because the hardware rounds the address
-down; IRON rejects a subscript it can see is misaligned. From `mlir_aie_jll`
-1.5.0+2 on, any subscript is right, but one that the core compiler cannot see to be
-such a multiple can be several times slower: write `16k - 15` in a loop
+down; IRON rejects a subscript it can see is misaligned. Any other subscript is
+right, but one that the core compiler cannot see to be such a multiple can be
+several times slower: write `16k - 15` in a loop
 `for k in 1:(n ÷ 16)`, which it sees.
 
 ## Matrix products and networks on `NPUArray`s
