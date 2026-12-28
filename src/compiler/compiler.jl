@@ -955,7 +955,7 @@ end
 # of the design of `core`, and anew for a kernel compiled on its own.
 structured_kernel(::Nothing, @nospecialize(f), @nospecialize(argtypes)) = structure_kernel(f, argtypes)
 structured_kernel(core::CoreContext, @nospecialize(f), @nospecialize(argtypes)) =
-    get!(() -> structure_kernel(f, argtypes), core.design.structured, (f, argtypes))
+    get!(() -> structure_kernel(f, argtypes), core.design.structured, Base.signature_type(f, argtypes))
 
 # The call in `ir` that never returns, with the types of its arguments and where
 # it is: what a kernel that always throws has. There may be several, one on each

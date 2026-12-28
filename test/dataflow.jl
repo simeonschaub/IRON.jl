@@ -365,6 +365,10 @@ end
     @test IRON.structured_kernel(core, w.kernel, argtypes) === IRON.structured_kernel(another, w.kernel, argtypes)
     @test length(core.design.structured) == 1
     @test IRON.structured_kernel(nothing, w.kernel, argtypes) !== only(values(core.design.structured))
+    # Kernels are kept by the type of their function, not by its value.
+    kernel(n) = a -> (a[1] = n; nothing)
+    two, three = (IRON.structured_kernel(core, kernel(n), Tuple{Tile{Int32, Tuple{4}}}) for n in Int32.((2, 3)))
+    @test two === three && length(core.design.structured) == 2
     @test count("vector.contract", mlir) == 4
     # The cores call nothing but the setting of their rounding.
     @test count("func.call", mlir) == count("callee = @$(IRON.rounding_setter(IRON.npu2))}", mlir) == 4
