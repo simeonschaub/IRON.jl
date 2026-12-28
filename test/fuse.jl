@@ -243,8 +243,8 @@ end
     # the weights in bands to the columns of the array.
     @test first(forms(512, 128, 1)) == IRON.DenseForm(64, 1, 128, :bands)
     @test first(forms(512, 784, 64)) == IRON.DenseForm(64, 16, 56, :bands)
-    @test IRON.dense_grid(IRON.DenseForm(64, 16, 56, :bands), 512, 64) == (4, 8)
-    @test IRON.dense_grid(IRON.DenseForm(64, 16, 112), 512, 1024) == (64,)
+    @test IRON.dense_grid(IRON.DenseForm(64, 16, 56, :bands), 512, 64, 8) == (4, 8)
+    @test IRON.dense_grid(IRON.DenseForm(64, 16, 112), 512, 1024, 8) == (64,)
     # The parts of weights are a step apart, and overlap where the columns of
     # a tile do not divide those of the weights.
     @test IRON.dense_parts(IRON.DenseForm(64, 16, 112), 784) == 7
@@ -277,7 +277,7 @@ end
         launch = IRON.StageLaunch(1, plan, Dict(a => b for (b, a) in enumerate(kernel.arrays)), Dict(a => 0 for a in kernel.arrays))
         design = IRON.kernels_design([kernel])
         return [
-            sum(length(IRON.stream_parts(IRON.StreamContext(design, launch, slot, share, held, 0))) for share in IRON.launch_shares(plan))
+            sum(length(IRON.stream_parts(IRON.StreamContext(design, launch, slot, share, held, 0))) for share in IRON.launch_shares(plan; most = 8))
                 for slot in 1:3
         ]
     end
@@ -336,21 +336,21 @@ end
         sizes = ((M, 64), (M, 784), (784, 64), (M,))
         plan = IRON.plan_launch(stage.kernel; sizes, stage.grid, stage.integers)
         design = IRON.kernels_design([stage.kernel])
-        @test design.rows && !Base.ScopedValues.with(() -> IRON.kernels_design([stage.kernel]).rows, IRON.TILE_ROWS => false)
+        @test design.rows && !IRON.kernels_design([stage.kernel]; options = IRON.TileOptions(; rows = false)).rows
         # A launch over rows takes up most columns of the array.
-        @test IRON.rows_pay([stage.grid], [1], 1) && !IRON.rows_pay([(4, 2)], [10^6], 1) && !IRON.rows_pay([(4, 8), (40,)], [10^6, 1], 1)
+        @test IRON.rows_pay([stage.grid], [1], 1, 8) && !IRON.rows_pay([(4, 2)], [10^6], 1, 8) && !IRON.rows_pay([(4, 8), (40,)], [10^6, 1], 1, 8)
         # Where the stages differ, those over most columns have to save enough:
         # nothing where the cores of a column share as much as they have.
-        @test IRON.rows_pay([(4, 8), (4, 1)], [10^6, 1], 1) && !IRON.rows_pay([(4, 8), (4, 1)], [10^5, 10^6], 1)
-        @test !IRON.rows_pay([(4, 8), (4, 1)], [10^6, 1], 4) && IRON.shared_weight(design.streams) == 4
+        @test IRON.rows_pay([(4, 8), (4, 1)], [10^6, 1], 1, 8) && !IRON.rows_pay([(4, 8), (4, 1)], [10^5, 10^6], 1, 8)
+        @test !IRON.rows_pay([(4, 8), (4, 1)], [10^6, 1], 4, 8) && IRON.shared_weight(design.streams) == 4
         launch = IRON.StageLaunch(1, plan, Dict(a => b for (b, a) in enumerate(stage.kernel.arrays)), Dict(a => 0 for a in stage.kernel.arrays))
         lengths = fill(IRON.header_layout(design, 1).length, IRON.TILE_BUFFERS)
         lengths[1:4] .= map(prod, sizes)
         shims = Dict(string(name, c) => c - 1 for name in ("shared_in", "out_out") for c in 1:8)
-        foreach(r -> shims["row_in$r"] = IRON.row_column(r) - 1, 1:4)
+        foreach(r -> shims["row_in$r"] = IRON.row_column(r, 8) - 1, 1:4)
         program = IRON.launch_program(design, [launch], lengths, Type[fill(BFloat16, IRON.TILE_BUFFERS)...]; shims)
         transfers = filter(op -> op isa IRON.Transfer, program.runtime.sequence)
-        shares = IRON.launch_shares(plan)
+        shares = IRON.launch_shares(plan; most = 8)
         most = maximum(share -> share.rounds, shares)
         rows = filter(t -> startswith(t.endpoint.fifo.name, "row_in"), transfers)
         @test sort!(unique(t.endpoint.fifo.name for t in rows)) == ["row_in$r" for r in 1:4]
@@ -374,7 +374,7 @@ end
         @test plain.kernel.f === IRON.fused_bands_parts!
         plan = IRON.plan_launch(plain.kernel; sizes = ((4096, 16), (4096, K), (K, 16)), plain.grid, plain.integers)
         launch = IRON.StageLaunch(1, plan, Dict(1 => 1, 2 => 2, 3 => 3), Dict(1 => 0, 2 => 0, 3 => 0))
-        context = IRON.StreamContext(IRON.kernels_design([plain.kernel]), launch, IRON.SHARED_STREAM, first(IRON.launch_shares(plan)), [4096 * 16, 4096 * K, K * 16], 0)
+        context = IRON.StreamContext(IRON.kernels_design([plain.kernel]), launch, IRON.SHARED_STREAM, first(IRON.launch_shares(plan; most = 8)), [4096 * 16, 4096 * K, K * 16], 0)
         @test length(IRON.stream_parts(context)) == parts
     end
     # Where the transfers of a stage over rows do not fit the shim tiles at
@@ -402,7 +402,7 @@ end
         usual = kept()
         @test kept() == usual
         form = IRON.DenseForm(32, 8, 256, :groups, 256)
-        for other in (() -> kept(; form), () -> Base.ScopedValues.with(kept, IRON.TILE_COLUMNS => 4))
+        for other in (() -> kept(; form), () -> kept(; tiles = IRON.TileOptions(; columns = 4)))
             @test other() != usual && other() == other()
         end
         @test first(only(kept(; form))) === stage.kernel
@@ -567,7 +567,7 @@ end
         W8, h8 = host(Int8, M, K), host(Int8, K, N)
         fused8, _, arguments8 = IRON.fuse(Broadcast.instantiate(lazy(identity, IRON.MatMul(W8, h8))))
         product = only(only(launches([IRON.Statement(fused8, host(Int32, M, N), IRON.MatMul(W8, h8), arguments8)])).tiles.stages)
-        IRON.deals_in_turn(IRON.plan_launch(product.kernel; sizes = ((M, N), (M, K), (K, N)), product.grid, product.integers))
+        IRON.deals_in_turn(IRON.plan_launch(product.kernel; sizes = ((M, N), (M, K), (K, N)), product.grid, product.integers), 8)
     end
     @test in_turn == [true, true, true, false, false, false]
     # The sequence of a stage over rows, whose transfers a shim tile has the
@@ -581,7 +581,7 @@ end
             lengths[b] = maximum(prod(m.padded) for m in plan.mappings if m.access.arg == a)
         end
         shims = Dict(string(name, c) => c - 1 for name in ("shared_in", "out_out") for c in 1:8)
-        foreach(r -> shims["row_in$r"] = IRON.row_column(r) - 1, 1:4)
+        foreach(r -> shims["row_in$r"] = IRON.row_column(r, 8) - 1, 1:4)
         program = IRON.launch_program(design, [launch], lengths, Type[Int32, Int8, Int8, fill(Int8, IRON.TILE_BUFFERS - 3)...]; shims)
         outstanding = Dict{String, Vector{IRON.Transfer}}()
         in_order, most = true, Dict{Int, Int}()
@@ -638,7 +638,7 @@ end
             only(only(launches([IRON.Statement(fused8, host(Int32, M, 4096), IRON.MatMul(W8, h8), arguments8)]; form = IRON.DenseForm(64, 64, 64, :groups, 64))).tiles.stages)
         end
         plan = IRON.plan_launch(few.kernel; sizes = ((M, 4096), (M, 128), (128, 4096)), few.grid, few.integers)
-        @test few.grid == (4, cld(M, 64)) && length(IRON.launch_shares(plan)) == cld(M, 64)
+        @test few.grid == (4, cld(M, 64)) && length(IRON.launch_shares(plan; most = 8)) == cld(M, 64)
         checked_sequence(few, plan)
     end
     # One object of many parts, as the padded tiles of the cores of a column, is
@@ -703,7 +703,7 @@ end
     soft = first(IRON.fuse(Broadcast.instantiate(IRON.column_softmax(IRON.MatMul(host(BFloat16, 10, 512), h2)).broadcast)))
     for N in (1024, 1000, 10000)
         found = filter(spread, IRON.dense_forms(IRON.Planning(), 10, 512, N, soft, typemax(Int), (64, 16, 64, 32, false)))
-        @test only(found) == IRON.DenseForm(32, 16, 64, :spread) && IRON.dense_grid(only(found), 10, N) == (4, 8)
+        @test only(found) == IRON.DenseForm(32, 16, 64, :spread) && IRON.dense_grid(only(found), 10, N, 8) == (4, 8)
     end
     @test !any(spread, IRON.dense_forms(IRON.Planning(), 10, 512, 480, soft, typemax(Int), (64, 16, 64, 32, false)))
     # A softmax of columns that no tile of a product holds is a pass of its own,
@@ -720,7 +720,7 @@ end
     asked = map((true, false)) do rows
         members = first(IRON.stage_reads(whole_columns(10, 1024)))
         found = IRON.fused_launch(IRON.Planning(), members, first(IRON.localize([read.info for read in members])); rows)
-        return IRON.over_rows(IRON.TileKernel[only(stage).kernel for stage in found])
+        return IRON.over_rows(IRON.TileKernel[only(stage).kernel for stage in found], IRON.TileOptions())
     end
     @test asked == (true, false)
     # The estimate of a stage on all cores is that of what is sent of `x` over rows,
@@ -730,10 +730,8 @@ end
         members = first(IRON.stage_reads([IRON.Statement(fused, host(Float32, 10, 4096), IRON.MatMul(W, x), arguments)]))
         infos = first(IRON.localize([read.info for read in members]))
         seconds(Kp, rows) = let
-            planning = IRON.Planning(; options = IRON.PlanOptions(; form = IRON.DenseForm(16, 16, Kp, :spread)))
-            Base.ScopedValues.with(IRON.TILE_ROWS => rows) do
-                IRON.launch_seconds(IRON.fused_launch(planning, members, infos))
-            end
+            planning = IRON.Planning(; options = IRON.PlanOptions(; form = IRON.DenseForm(16, 16, Kp, :spread), tiles = IRON.TileOptions(; rows)))
+            IRON.launch_seconds(planning, IRON.fused_launch(planning, members, infos))
         end
         @test seconds(64, true) < 1.1 * seconds(128, true)
         @test seconds(64, false) > 1.5 * seconds(128, false) > 1.5 * seconds(128, true)
@@ -814,7 +812,7 @@ end
         launch = only(launches([IRON.Statement(plain, sums, IRON.MatMul(left, right), none)]; form = IRON.DenseForm(64, 64, 64, :groups, 64, hold)))
         stage = only(launch.tiles.stages)
         @test IRON.kernel_tiles(stage.kernel) == (64, 64, 64, 0, hold)
-        @test IRON.stages_memory(IRON.TileKernel[stage.kernel], [stage], [map(size, (sums, left, right))[findfirst(==(b), stage.arrays)] for b in 1:3]).held == hold ÷ 64
+        @test IRON.stages_memory(IRON.TileKernel[stage.kernel], [stage], [map(size, (sums, left, right))[findfirst(==(b), stage.arrays)] for b in 1:3], IRON.TileOptions()).held == hold ÷ 64
     end
     # The weights stay in the memory tiles where sending them again for every group of
     # columns would take longer, which the estimate tells as the launch does.
@@ -837,7 +835,7 @@ end
         for (given, some, out) in ((launch, (sums, left, right), 4), (with_bias, (narrow, left, right, only(bias)), 1))
             stage = only(given.tiles.stages)
             arrays = [map(size, some)[findfirst(==(b), stage.arrays)] for b in eachindex(some)]
-            memory(keep) = Base.ScopedValues.with(() -> IRON.stages_memory(IRON.TileKernel[stage.kernel], [stage], arrays), IRON.KEEP_SHARED => keep)
+            memory(keep) = IRON.stages_memory(IRON.TileKernel[stage.kernel], [stage], arrays, IRON.TileOptions(; keep))
             @test memory(nothing).kept == IRON.int8_kept(IRON.Planning(), wanted, M, K, N, true, out, length(some) > 3)
             @test memory(true).kept && !memory(false).kept
         end
@@ -849,12 +847,12 @@ end
         calls = [IRON.tile_call(stored_or_not!, (arrays..., n); grid = (4, 32)) for n in stored]
         kernel = IRON.analyzed(first(calls))
         stages = [IRON.TileStage(kernel, call, arrays) for call in calls]
-        memory = Base.ScopedValues.with(() -> IRON.stages_memory(IRON.TileKernel[kernel], stages, map(size, arrays)), IRON.KEEP_SHARED => true)
+        memory = IRON.stages_memory(IRON.TileKernel[kernel], stages, map(size, arrays), IRON.TileOptions(; keep = true))
         @test memory.kept == all(==(1), stored)
     end
     # The tasks of a launch take no more descriptors than the memory tile has left.
     let form = IRON.DenseForm(64, 64, 128, :groups, 128, 0), room = IRON.int8_kept_bytes(form, 1)
-        used(K, beside) = IRON.int8_kept_descriptors(form, 2048, K, 2048, room, beside)
+        used(K, beside) = IRON.int8_kept_descriptors(form, 2048, K, 2048, room, beside, 8)
         @test used(2048, false) == (received = 7, sent = 5) && used(2048, true) == (received = 5, sent = 6)
         @test all(K -> IRON.descriptors_fit(used(K, true)) && IRON.descriptors_fit(used(K, false)), 128:128:(room ÷ 64))
         @test IRON.descriptors_fit((received = 12, sent = 8)) && !IRON.descriptors_fit((received = 13, sent = 1))
@@ -867,32 +865,32 @@ end
     @test IRON.int8_kept_bytes(IRON.DenseForm(64, 88, 128, :groups, 128, 384), 4) == 276480 >= 64 * 4224
     # Such a form goes right before the one without, where the estimate says that
     # it pays and the rows of `x` are whole objects of the memory tile.
-    of_bytes(M, K, N; out = 4) = IRON.typed_forms(IRON.Planning(), Int8, Int8, M, K, N, nothing, typemax(Int); out)
-    sent(f) = Base.ScopedValues.with(f, IRON.KEEP_SHARED => false)
-    held(M, K, N; out = 4) = [form.hold for form in sent(() -> of_bytes(M, K, N; out))]
+    of_bytes(M, K, N; out = 4, planning = IRON.Planning()) = IRON.typed_forms(planning, Int8, Int8, M, K, N, nothing, typemax(Int); out)
+    sending = IRON.with_tiles(IRON.Planning(); keep = false)
+    held(M, K, N; out = 4) = [form.hold for form in of_bytes(M, K, N; out, planning = sending)]
     @test first(held(1024, 1024, 1024)) == first(held(2048, 2048, 2048)) == 512
     # Few columns gain from it too, but those of 128 a tile lose with 512 rows.
     @test first(held(1024, 1024, 128)) == 512 && first(held(512, 512, 512)) != 512
     @test all(iszero, held(1024, 1000, 1024))
     @test first(held(128, 256, 32)) == 0
-    sent() do
-        forms = IRON.typed_forms(IRON.Planning(), Int8, Int8, 1024, 1024, 1024, nothing, typemax(Int))
+    let
+        forms = of_bytes(1024, 1024, 1024; planning = sending)
         plain = filter(form -> form.hold == 0, forms)
-        @test issorted(plain; by = form -> IRON.dense_time(IRON.Planning(), form, 1024, 1024, 1024, Int8, Int8))
+        @test issorted(plain; by = form -> IRON.dense_time(sending, form, 1024, 1024, 1024, Int8, Int8))
         tiles(form) = (form.tm, form.tn, form.Kp, form.kind)
         @test all(i -> forms[i].hold == 0 || tiles(forms[i]) == tiles(forms[i + 1]), eachindex(forms))
     end
     # Those whose memory tiles keep the weights come first where they pay, in the order of the
     # estimate, and nowhere else.
-    keeps(form, dims...) = IRON.int8_kept(IRON.Planning(), form, dims..., IRON.alone_over_rows(form, dims[1], dims[3]), 4)
+    keeps(form, dims...) = IRON.int8_kept(IRON.Planning(), form, dims..., IRON.alone_over_rows(IRON.Planning(), form, dims[1], dims[3]), 4)
     for (dims, pays) in (((2048, 2048, 2048), true), ((4096, 4096, 4096), true), ((256, 1024, 4096), true), ((512, 512, 512), false), ((1984, 256, 512), false), ((1024, 4096, 512), false))
         all_forms = of_bytes(dims...)
         @test keeps(first(all_forms), dims...) == pays
         n = pays ? count(form -> keeps(form, dims...), all_forms) : 0
         @test all(form -> keeps(form, dims...), all_forms[1:n])
-        @test issorted(all_forms[1:n]; by = form -> IRON.groups_time(form, dims..., 4; kept = true))
+        @test issorted(all_forms[1:n]; by = form -> IRON.groups_time(IRON.Planning(), form, dims..., 4; kept = true))
         # Else the forms are those of launches that all send their weights.
-        @test pays || all_forms == sent(() -> of_bytes(dims...))
+        @test pays || all_forms == of_bytes(dims...; planning = sending)
     end
     # A transfer goes at most 4 MB from one column to the next.
     function tall(M)
@@ -908,7 +906,7 @@ end
     # No part of up to 129 columns suits these three. A launch of tiles that
     # are padded is still less than three designs in turns.
     @test [launch.statements for launch in launches(network(BFloat16, (792, 528, 730, 64), 64))] == [1:3]
-    @test !IRON.switches_pay(700, 60, 3) && IRON.switches_pay(30_000, 60, 3) && !IRON.switches_pay(30_000, 29_000, 3)
+    @test !IRON.switches_pay(700, 60, 3, 8) && IRON.switches_pay(30_000, 60, 3, 8) && !IRON.switches_pay(30_000, 29_000, 3, 8)
     # Kernels whose code a build found to be too much for a core together are
     # not in one launch from then on.
     try

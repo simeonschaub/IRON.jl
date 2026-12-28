@@ -718,8 +718,8 @@ end
 @inline spread_cols(tiles::NTuple{4, Int}) = CORE_COLUMNS
 @inline spread_cols(tiles::NTuple{2, Int}) = CORE_COLUMNS
 @inline spread_cols(tiles) = last(tiles)
-# What `spread_cols` reads, for the end of the tiles of a kernel.
-spread_tail() = tile_columns() == CORE_COLUMNS ? () : (tile_columns(),)
+# What `spread_cols` reads, for the end of the tiles of a kernel for `cols` columns.
+spread_tail(cols::Int) = cols == CORE_COLUMNS ? () : (cols,)
 
 # The tile of the result of `fused_spread_columns!` of the core in column `c` of
 # the array: the tiles of `x` of its row are `next` apart, from column `first` on.

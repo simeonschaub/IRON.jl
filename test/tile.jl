@@ -1344,10 +1344,10 @@ end
     end
 
     @testset "the transfers of a launch" begin
-        @test [(s.base, s.rounds) for s in IRON.tile_shares(64)] == [(4 * (c - 1) * 2, 2) for c in 1:8]
-        @test [(s.base, s.rounds) for s in IRON.tile_shares(3)] == [(0, 1)]
+        @test [(s.base, s.rounds) for s in IRON.tile_shares(64, 8)] == [(4 * (c - 1) * 2, 2) for c in 1:8]
+        @test [(s.base, s.rounds) for s in IRON.tile_shares(3, 8)] == [(0, 1)]
         # The last column's range ends with the grid.
-        shares = IRON.tile_shares(13)
+        shares = IRON.tile_shares(13, 8)
         @test length(shares) == 4 && last(shares).base == 9 && all(s -> s.rounds == 1, shares)
         @test IRON.grid_reach((3,)) == (4,) && IRON.grid_reach((9,)) == (9,)
         # A stage in place computes no point twice.
@@ -1357,16 +1357,16 @@ end
         two = IRON.tile_kernel(TileKernels.doubled!, Tuple{A(2), A(2), Int, typeof(nt.Constant((64, 16)))})
         @test !IRON.in_place(two) && IRON.in_place(two, Dict(1 => 1, 2 => 1))
         # With two axes, the cores of a column have the points of the first.
-        shares = IRON.launch_shares((4, 11))
+        shares = IRON.launch_shares((4, 11); most = 8)
         @test [(s.base, s.rounds) for s in shares] == [(0, 2), (2, 2), (4, 2), (6, 1), (7, 1), (8, 1), (9, 1), (10, 1)]
         @test IRON.share_point((4, 11), shares[2], 3, 1) == Dict(IRON.GridAxis(1) => 3, IRON.GridAxis(2) => 4)
         # In turn, the columns compute neighboring points at the same time.
-        shares = IRON.launch_shares((4, 11); in_turn = true)
+        shares = IRON.launch_shares((4, 11); most = 8, in_turn = true)
         @test [(s.base, s.rounds) for s in shares] == [(0, 2), (1, 2), (2, 2), (3, 1), (4, 1), (5, 1), (6, 1), (7, 1)]
         @test IRON.share_point((4, 11), shares[2], 3, 1) == Dict(IRON.GridAxis(1) => 3, IRON.GridAxis(2) => 10)
         points(shares) = sort!([IRON.share_point((4, 11), s, 1, t)[IRON.GridAxis(2)] for s in shares for t in 0:(s.rounds - 1)])
-        @test points(shares) == points(IRON.launch_shares((4, 11))) == 1:11
-        @test occursin("has 4 points", kernel_error(() -> IRON.launch_shares((3, 5))))
+        @test points(shares) == points(IRON.launch_shares((4, 11); most = 8)) == 1:11
+        @test occursin("has 4 points", kernel_error(() -> IRON.launch_shares((3, 5); most = 8)))
         @test IRON.merged_dims([(4, 64), (2, 16), (16, 1)]) == [(4, 64), (32, 1)]
         @test IRON.merged_dims([(4, 32), (2, 16), (16, 1)]) == [(128, 1)]
         # Patterns that follow each other are one where it walks the same
@@ -1413,7 +1413,7 @@ end
             held = [m.padded for m in plan.mappings]
             stage = IRON.StageLaunch(1, plan, Dict(1 => 1, 2 => 2), Dict(1 => 0, 2 => 0))
             lengths = [prod(only(unique(held))), prod(only(unique(held))), 0]
-            for share in IRON.launch_shares(plan), (slot, m) in ((IRON.OWN_STREAM, 1), (IRON.OUT_STREAM, 2))
+            for share in IRON.launch_shares(plan; most = 8), (slot, m) in ((IRON.OWN_STREAM, 1), (IRON.OUT_STREAM, 2))
                 mapping = plan.mappings[m]
                 parts = IRON.stream_parts(IRON.StreamContext(design, stage, slot, share, lengths, 0))
                 IRON.within_buffers(parts, lengths)
@@ -1442,7 +1442,7 @@ end
         )
         held(kernel) = IRON.most_held([kernel], IRON.kernels_design([kernel]).streams)
         # The design of the kernel of a launch alone, with the tiles its memory tiles hold.
-        launch_design(p) = IRON.kernels_design([p.kernel]; held = IRON.launch_held([p.kernel], [p]))
+        launch_design(p) = IRON.kernels_design([p.kernel]; held = IRON.launch_held([p.kernel], [p], IRON.TileOptions()))
         # The elements of its buffer that a pattern moves, in order, from 0.
         elements(p) = vec([p.offset + sum((i .- 1) .* reverse(last.(p.dims))) for i in Iterators.product((1:n for n in reverse(first.(p.dims)))...)])
         for T in (Int8, BFloat16), (M, K, N, tiles) in ((64, 256, 128, (32, 16, 32, 128)), (64, 256, 128, (32, 16, 32, 256)), (100, 192, 64, (32, 8, 64, 192)))
@@ -1694,12 +1694,6 @@ end
         @test copies(relu, (16, 7)) == [1]
         # A body with a product of `Float32` is long, and stays as it is.
         @test copies(TileKernels.scaled_sum, (16, 32)) == [1]
-        IRON.UNROLL_BROADCASTS[] = false
-        try
-            @test copies(relu, (16, 32)) == [1]
-        finally
-            IRON.UNROLL_BROADCASTS[] = true
-        end
         # The code of a core has the vectors of four columns in an iteration, and that of the ninth after the loop.
         function sums(shape)
             A = nt.TileArray{Float32, 2}
@@ -1753,11 +1747,11 @@ end
 
     @testset "code that does not fit a core is built again without unrolled loops" begin
         # What is tried, in its order, for builds that fit from the `fits`-th on.
-        function tried(fits, small)
+        function tried(fits, small; unroll = true)
             builds = Tuple{Bool, Bool}[]
             result = try
-                IRON.fitting_build(small) do flags
-                    push!(builds, (IRON.UNROLLING[], !isempty(flags)))
+                IRON.fitting_build(small, unroll) do unrolled, flags
+                    push!(builds, (unrolled, !isempty(flags)))
                     length(builds) < fits && throw(IRON.ProgramOverflow("main_core_0_2", 16))
                     :built
                 end
@@ -1775,8 +1769,8 @@ end
         function short(fits, small)
             builds = Bool[]
             result = try
-                IRON.fitting_build(small) do flags
-                    push!(builds, IRON.UNROLLING[])
+                IRON.fitting_build(small, true) do unrolled, flags
+                    push!(builds, unrolled)
                     length(builds) < fits && throw(IRON.StackShortfall(2304, 2112))
                     :built
                 end
@@ -1786,19 +1780,14 @@ end
             return result, builds
         end
         @test short(2, false) == (:built, [true, false]) && short(3, true) == (:short, [true, false])
-        # With the switch off there is no second build of the same code.
-        IRON.UNROLL_BROADCASTS[] = false
-        try
-            @test tried(2, false) == (:overflow, [(true, false)])
-            @test tried(2, true) == (:built, [(true, false), (false, true)])
-        finally
-            IRON.UNROLL_BROADCASTS[] = true
-        end
-        # The loops of a kernel's code follow the scope of such a build.
+        # Without unrolled loops to begin with there is no second build of the same code.
+        @test tried(2, false; unroll = false) == (:overflow, [(false, false)])
+        @test tried(2, true; unroll = false) == (:built, [(false, false), (false, true)])
+        # The code of a kernel is made without them where that is asked for.
         argtypes = Tuple{nt.TileArray{Float32, 2}, nt.TileArray{Float32, 2}, nt.TileArray{Float32, 2}, typeof(nt.Constant(TileKernels.relu_sum)), typeof(nt.Constant((16, 64)))}
         kernel = IRON.tile_kernel(TileKernels.broadcast_of!, argtypes)
-        code() = IRON.generate_mlir(IRON.canonical_program(IRON.TileDesign([IRON.core_plan(kernel, IRON.design_streams([kernel]))])))
-        plain = Base.ScopedValues.@with IRON.UNROLLING => false code()
+        code(; options...) = IRON.generate_mlir(IRON.canonical_program(IRON.TileDesign([IRON.core_plan(kernel, IRON.design_streams([kernel]))])); options...)
+        plain = code(; unroll = false)
         @test count("vector.load", plain) < count("vector.load", code())
     end
 
@@ -2662,14 +2651,9 @@ if npu_present()
             for (T, shape) in ((Float32, (16, 32)), (Float32, (64, 8)), (Float32, (64, 1)), (Float32, (16, 9)), (Float32, (16, 6)), (Float32, (16, 7)), (Int8, (64, 16)))
                 A, B = T.(rand(rng, -9:9, shape[1], 4 * shape[2])), T.(rand(rng, -9:9, shape[1], 4 * shape[2]))
                 y, a, b = NPUArray{T}(undef, size(A)...), NPUArray(A), NPUArray(B)
-                run() = (quiet(() -> @npu grid = (4,) TileKernels.broadcast_of!(y, a, b, nt.Constant(TileKernels.relu_sum), nt.Constant(shape))); Array(y))
-                several = run()
-                IRON.UNROLL_BROADCASTS[] = false
-                plain = try
-                    run()
-                finally
-                    IRON.UNROLL_BROADCASTS[] = true
-                end
+                call = IRON.tile_call(TileKernels.broadcast_of!, (y, a, b, nt.Constant(TileKernels.relu_sum), nt.Constant(shape)); grid = (4,))
+                run(unroll) = (quiet(() -> IRON.launch_tiles([call]; options = IRON.TileOptions(; unroll))); Array(y))
+                several, plain = run(true), run(false)
                 @test several == max.(A .+ B, zero(T)) && reinterpret(UInt8, several) == reinterpret(UInt8, plain)
             end
         end
@@ -3037,10 +3021,11 @@ if npu_present()
             @test occursin("this launch has 16 arrays", message) && occursin("15 host buffers", message)
         end
 
-        @testset "launches are kept by the switches of the scope" begin
+        @testset "launches are kept by their options" begin
             X = ints(128, 256)
             y, x = NPUArray{BFloat16}(undef, 128, 256), NPUArray(X)
             launch() = @npu grid = (16,) TileKernels.scaled!(y, x, 0.5f0, nt.Constant((128, 16)))
+            on_four() = IRON.launch_tiles([IRON.tile_call(TileKernels.scaled!, (y, x, 0.5f0, nt.Constant((128, 16))); grid = (16,))]; options = IRON.TileOptions(; columns = 4))
             made() = sum(length, values(IRON.MADE_LAUNCHES); init = 0)
             launch()
             before = made()
@@ -3048,7 +3033,7 @@ if npu_present()
             # design, and it is made once.
             for _ in 1:2
                 fill!(y, zero(BFloat16))
-                Base.ScopedValues.with(launch, IRON.TILE_COLUMNS => 4)
+                on_four()
                 @test made() == before + 1
                 @test Array(y) == BFloat16.(Float32.(X) .* 0.5f0)
             end

@@ -2452,32 +2452,29 @@ if npu_present()
             # design in turns: with bands of half of what a memory tile has for them and of
             # all of it, sent twice to 64 times, in one round and in several, of which two send
             # as often as the locks count.
-            Base.ScopedValues.with(IRON.KEEP_SHARED => true) do
-                IRON.with_options(; form = IRON.DenseForm(32, 32, 64, :groups, 64)) do
-                    launches = map(((512, 256, 384), (256, 128, 512), (768, 4096, 256), (256, 8192, 256), (300, 256, 250), (256, 64, 4096), (512, 64, 8192))) do (M, K, N)
-                        A, B = rand(rng, Int8(-9):Int8(9), M, K), rand(rng, Int8(-9):Int8(9), K, N)
-                        (y = NPUArray{Int32}(undef, M, N), a = NPUArray(A), b = NPUArray(B), want = Int32.(A) * Int32.(B))
-                    end
-                    for (y, a, b, want) in (launches..., reverse(launches)..., launches...)
-                        fill!(y, 0)
-                        quiet(() -> product!(y, a, b))
-                        @test Array(y) == want
-                    end
-                    @test all(key -> key[end - 3], keys(IRON.TILE_DESIGNS)) && length(IRON.TILE_DESIGNS) == 1
+            IRON.with_options(; form = IRON.DenseForm(32, 32, 64, :groups, 64), tiles = IRON.TileOptions(; keep = true)) do
+                launches = map(((512, 256, 384), (256, 128, 512), (768, 4096, 256), (256, 8192, 256), (300, 256, 250), (256, 64, 4096), (512, 64, 8192))) do (M, K, N)
+                    A, B = rand(rng, Int8(-9):Int8(9), M, K), rand(rng, Int8(-9):Int8(9), K, N)
+                    (y = NPUArray{Int32}(undef, M, N), a = NPUArray(A), b = NPUArray(B), want = Int32.(A) * Int32.(B))
+                end
+                for (y, a, b, want) in (launches..., reverse(launches)..., launches...)
+                    fill!(y, 0)
+                    quiet(() -> product!(y, a, b))
+                    @test Array(y) == want
+                end
+                @test all(key -> key[end - 3], keys(IRON.TILE_DESIGNS)) && length(IRON.TILE_DESIGNS) == 1
+                IRON.empty_plans!()
+                # With a bias, which goes to the cores once for each round, before the weights.
+                for (M, K, N) in ((512, 256, 384), (300, 256, 250))
+                    A, B, c = rand(rng, Int8(-9):Int8(9), M, K), rand(rng, Int8(-9):Int8(9), K, N), rand(rng, Int32(-999):Int32(999), M)
+                    z = NPUArray{Int8}(undef, M, N)
+                    quiet(() -> scaled!(z, NPUArray(A), NPUArray(B), NPUArray(c)))
+                    @test Array(z) == shift_round_saturate.(Int8, max.(Int32.(A) * Int32.(B) .+ c, Int32(0)), 7)
+                    @test all(key -> key[end - 3], keys(IRON.TILE_DESIGNS))
                     IRON.empty_plans!()
-                    # With a bias, which goes to the cores once for each round, before the weights.
-                    for (M, K, N) in ((512, 256, 384), (300, 256, 250))
-                        A, B, c = rand(rng, Int8(-9):Int8(9), M, K), rand(rng, Int8(-9):Int8(9), K, N), rand(rng, Int32(-999):Int32(999), M)
-                        z = NPUArray{Int8}(undef, M, N)
-                        quiet(() -> scaled!(z, NPUArray(A), NPUArray(B), NPUArray(c)))
-                        @test Array(z) == shift_round_saturate.(Int8, max.(Int32.(A) * Int32.(B) .+ c, Int32(0)), 7)
-                        @test all(key -> key[end - 3], keys(IRON.TILE_DESIGNS))
-                        IRON.empty_plans!()
-                    end
                 end
             end
             # So do those of a kernel written by hand, where a launch is worth it.
-            @test IRON.KEEP_SHARED[] === nothing
             for (M, K, N, kept) in ((512, 1024, 2048, true), (512, 256, 512, false), (500, 1024, 2048, true), (1024, 64, 8192, true))
                 A, B = rand(rng, Int8(-9):Int8(9), M, K), rand(rng, Int8(-9):Int8(9), K, N)
                 y, a, b = NPUArray{Int32}(undef, M, N), NPUArray(A), NPUArray(B)
@@ -2486,9 +2483,8 @@ if npu_present()
                 @test only(keys(IRON.TILE_DESIGNS))[end - 3] == kept
                 # The same launch without that is another one.
                 fill!(y, 0)
-                Base.ScopedValues.with(IRON.KEEP_SHARED => false) do
-                    quiet(() -> @npu grid = (4, cld(M, 64)) product_by_rows!(y, a, b, cld(K, 64), cld(N, 4 * 32), nt.Constant((64, 32, 64))))
-                end
+                call = IRON.tile_call(product_by_rows!, (y, a, b, cld(K, 64), cld(N, 4 * 32), nt.Constant((64, 32, 64))); grid = (4, cld(M, 64)))
+                quiet(() -> IRON.launch_tiles([call]; options = IRON.TileOptions(; keep = false)))
                 @test Array(y) == Int32.(A) * Int32.(B) && length(IRON.TILE_DESIGNS) == 1 + kept
                 IRON.empty_plans!()
             end
@@ -2506,9 +2502,7 @@ if npu_present()
                 stages = map(sizes) do (M, K, N)
                     (NPUArray{Int32}(undef, M, N), NPUArray(rand(rng, Int8(-9):Int8(9), M, K)), NPUArray(rand(rng, Int8(-9):Int8(9), K, N)))
                 end
-                Base.ScopedValues.with(IRON.KEEP_SHARED => true) do
-                    quiet(() -> @npu products!(stages))
-                end
+                quiet(() -> IRON.launch_tiles(first(IRON.program_stages(products!, stages)); options = IRON.TileOptions(; keep = true)))
                 for (y, a, b) in stages
                     @test Array(y) == Int32.(Array(a)) * Int32.(Array(b))
                 end
@@ -2712,7 +2706,7 @@ if npu_present()
                 quiet(() -> product!(y, NPUArray(A), NPUArray(B)))
                 @test Array(y) == Int32.(A) * Int32.(B)
                 stage = only(only(made_launches()).stages)
-                @test IRON.deals_in_turn(IRON.plan_launch(stage.kernel; sizes = ((M, 16), (M, 128), (128, 16)), stage.grid, stage.integers))
+                @test IRON.deals_in_turn(IRON.plan_launch(stage.kernel; sizes = ((M, 16), (M, 128), (128, 16)), stage.grid, stage.integers), 8)
                 IRON.empty_plans!()
             end
             # The layers of a network in one launch.
@@ -2800,7 +2794,7 @@ if npu_present()
                     )
                 K, M1, M2, M3 = sizes
                 arrays = (noise(K, N), noise(M1, K), noise(M1), noise(M2, M1), noise(M2), noise(M3, M2), noise(M3))
-                host, new, launches = Base.ScopedValues.with(() -> both(mlp, arrays...), IRON.TILE_COLUMNS => cols)
+                host, new, launches = IRON.with_options(() -> both(mlp, arrays...); tiles = IRON.TileOptions(; columns = cols))
                 @test like_host(host, new)
                 @test template in reduce(vcat, launches)
             end

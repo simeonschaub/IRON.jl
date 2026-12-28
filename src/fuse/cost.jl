@@ -172,10 +172,11 @@ only one of its design. Of the result, `out` is the bytes of an element and
 have tiles in strips where the form takes them so, which the estimate for `Int8`
 counts.
 """
-function dense_time(planning, form::DenseForm, M::Int, K::Int, N::Int, TA = BFloat16, TB = BFloat16; rows::Bool = alone_over_rows(form, M, N), out::Int = 4, sums::Bool = true, strips::Bool = true, beside::Bool = false)
-    shares = launch_shares(dense_grid(form, M, N))
+function dense_time(planning, form::DenseForm, M::Int, K::Int, N::Int, TA = BFloat16, TB = BFloat16; rows::Bool = alone_over_rows(planning, form, M, N), out::Int = 4, sums::Bool = true, strips::Bool = true, beside::Bool = false)
+    cols = tile_columns(planning)
+    shares = launch_shares(dense_grid(form, M, N, cols); most = cols)
     rounds = maximum(share -> share.rounds, shares)
-    form.kind === :spread && return spread_time(form, M, K, N, TA, TB)
+    form.kind === :spread && return spread_time(planning, form, M, K, N, TA, TB)
     bands = form.kind !== :columns
     elements = bands ? form.tm * K : M * K
     form.kind === :groups && (elements *= cld(N, CORE_ROWS * form.tn))
@@ -227,8 +228,8 @@ end
 # chunks, whose elements share an exponent, or each on its own.
 decode_time(::Type{T}) where {T} = !is_decoded(T) ? 0.0 : is_grouped(T) ? CHUNK_DECODE_TIME : DECODE_TIME
 
-function spread_time(form::DenseForm, M::Int, K::Int, N::Int, TA, TB)
-    groups = cld(N, CORE_ROWS * tile_columns() * form.tn)
+function spread_time(planning, form::DenseForm, M::Int, K::Int, N::Int, TA, TB)
+    groups = cld(N, CORE_ROWS * tile_columns(planning) * form.tn)
     weights, x = groups * form.tm * K * operand_bytes(TA), K * cld(N, CORE_ROWS) * operand_bytes(TB)
     computed = groups * form.tm * K * form.tn
     return max(weights / STREAM_RATE, x / SPREAD_RATE, computed / core_rate(form) + groups * form.tm * K * decode_time(TA)) + ROUND_TIME
@@ -240,8 +241,8 @@ end
 x_streams(form::DenseForm, rows::Bool) = form.kind !== :columns && rows ? 1 : CORE_ROWS
 
 # Whether the design of a product as `form` alone is one over rows.
-alone_over_rows(form::DenseForm, M::Int, N::Int) =
-    form.kind !== :columns && TILE_ROWS[] && rows_pay((dense_grid(form, M, N),), (1,), 1)
+alone_over_rows(planning, form::DenseForm, M::Int, N::Int) = form.kind !== :columns && planning.options.tiles.rows &&
+    rows_pay((dense_grid(form, M, N, tile_columns(planning)),), (1,), 1, tile_columns(planning))
 
 # Whether a memory tile puts the operands of `Int8` of a product as `form` in
 # strips (see `strip_uses`): not where the sums of several tiles of rows are
@@ -287,7 +288,7 @@ header of the stage is as large as what the memory tile holds. Where the memory 
 keep the weights (see `int8_kept`) the time is [`groups_time`](@ref).
 """
 function int8_time(planning, form::DenseForm, M::Int, K::Int, N::Int, cols::Int, rounds::Int, over::Bool, out::Int, strips::Bool, beside::Bool)
-    int8_kept(planning, form, M, K, N, over, out, beside) && return groups_time(form, M, K, N, out; kept = true, beside)
+    int8_kept(planning, form, M, K, N, over, out, beside) && return groups_time(planning, form, M, K, N, out; kept = true, beside)
     parts = dense_parts(form, K)
     groups = cld(cld(N, CORE_ROWS), form.tn)
     if form.kind === :columns
@@ -339,7 +340,7 @@ function int8_time(planning, form::DenseForm, M::Int, K::Int, N::Int, cols::Int,
 end
 
 """
-    groups_time(form, M, K, N, out; kept, beside = false) -> Float64
+    groups_time(planning, form, M, K, N, out; kept, beside = false) -> Float64
 
 The estimate for a product of `Int8` over rows in groups of columns, with results of `out` bytes an
 element, that compares forms whose memory tiles keep the weights (`kept`) with each other
@@ -350,8 +351,9 @@ than half of what the memory tile has for them arrives before any of it is sent,
 besides (`beside`), as a bias, later, and the
 last results are sent on once the memory tile has those of the four cores.
 """
-function groups_time(form::DenseForm, M::Int, K::Int, N::Int, out::Int; kept::Bool, beside::Bool = false)
-    shares = launch_shares(dense_grid(form, M, N))
+function groups_time(planning, form::DenseForm, M::Int, K::Int, N::Int, out::Int; kept::Bool, beside::Bool = false)
+    cols = tile_columns(planning)
+    shares = launch_shares(dense_grid(form, M, N, cols); most = cols)
     cols, rounds = length(shares), maximum(share -> share.rounds, shares)
     parts, groups = dense_parts(form, K), cld(cld(N, CORE_ROWS), form.tn)
     rows, columns = parts * form.Kp, groups * form.tn

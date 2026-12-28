@@ -40,7 +40,7 @@ function dense_template(form::DenseForm, K::Int)
     form.kind === :bands && return dense_parts(form, K) == 1 ? fused_bands! : fused_bands_parts!
     return dense_parts(form, K) == 1 ? fused_columns! : fused_columns_parts!
 end
-dense_grid(form::DenseForm, M::Int, N::Int) = form.kind === :spread ? (CORE_ROWS, tile_columns()) : form.kind !== :columns ? (CORE_ROWS, cld(M, form.tm)) : (cld(N, form.tn),)
+dense_grid(form::DenseForm, M::Int, N::Int, cols::Int) = form.kind === :spread ? (CORE_ROWS, cols) : form.kind !== :columns ? (CORE_ROWS, cld(M, form.tm)) : (cld(N, form.tn),)
 
 # The most elements of a tile of weights: two of them are on a core's stream
 # at a time.
@@ -103,7 +103,7 @@ function dense_forms(planning, M::Int, K::Int, N::Int, f, limit::Int, common = n
         # Over bands a core has the tiles of its columns, one or several: the
         # latter in whole parts of the weights.
         over = cld(N, CORE_ROWS) == tn ? :bands : (N > CORE_ROWS * tn && min(K, Kp) * tn <= GROUP_COLUMN_ELEMENTS) ? :groups : nothing
-        spread = !draft && has_reductions(f) && M <= tm && cld(N, tn) >= CORE_ROWS * tile_columns()
+        spread = !draft && has_reductions(f) && M <= tm && cld(N, tn) >= CORE_ROWS * tile_columns(planning)
         kinds = spread ? (:columns, :spread) : (draft || has_reductions(f) || over === nothing) ? (:columns,) : (:columns, over)
         for kind in kinds, tm in heights
             bands && kind === :columns && continue
@@ -211,7 +211,7 @@ function typed_forms(planning, ::Type{TA}, ::Type{TB}, M::Int, K::Int, N::Int, f
             step = TB === Int8 && whole < K ? block_step(K, whole) : whole
             step < whole ? push!(forms, DenseForm(wanted, tn, whole, :groups, step)) : add!(wanted, tn, whole, whole >= K ? :bands : :groups)
         end
-        if !is_grouped(TB) && has_reductions(f) && !draft && M <= wanted && cld(N, tn) >= CORE_ROWS * tile_columns()
+        if !is_grouped(TB) && has_reductions(f) && !draft && M <= wanted && cld(N, tn) >= CORE_ROWS * tile_columns(planning)
             add!(wanted, tn, whole, :spread)
         end
         return sort!(forms; by = form -> dense_time(planning, form, M, K, N, TA, TB; out, sums = f === nothing), alg = MergeSort)
@@ -236,17 +236,18 @@ function typed_forms(planning, ::Type{TA}, ::Type{TB}, M::Int, K::Int, N::Int, f
     end
     seconds(form) = dense_time(planning, form, M, K, N, TA, TB; out, sums = f === nothing, beside)
     # Ordered as if every launch sent its weights.
-    sending(f) = Base.ScopedValues.with(f, KEEP_SHARED => false)
-    sending(() -> sort!(forms; by = seconds, alg = MergeSort))
+    sending = with_tiles(planning; keep = false)
+    seconds_sent(form) = dense_time(sending, form, M, K, N, TA, TB; out, sums = f === nothing, beside)
+    sort!(forms; by = seconds_sent, alg = MergeSort)
     (isempty(forms) || !(TA === TB === Int8)) && return forms
     # A form with a memory tile that holds tiles of `x` goes right before the one
     # without: the estimate says what that saves, not how forms with other tiles
     # compare that send in as many runs of bytes.
-    sent = sending(() -> DenseForm[choice for form in forms for choice in (held_forms(form, seconds, K, out)..., form)])
+    sent = DenseForm[choice for form in forms for choice in (held_forms(form, seconds_sent, K, out)..., form)]
     # The forms whose memory tiles keep the weights, held tiles of `x` or not, come first
     # where the best of them pays.
     kept = filter!(
-        form -> int8_kept(planning, form, M, K, N, alone_over_rows(form, M, N), out, beside),
+        form -> int8_kept(planning, form, M, K, N, alone_over_rows(planning, form, M, N), out, beside),
         DenseForm[choice for form in forms for choice in (held_choices(form, KEPT_HELD_ROWS, K, out)..., form)],
     )
     isempty(kept) && return sent
@@ -254,8 +255,8 @@ function typed_forms(planning, ::Type{TA}, ::Type{TB}, M::Int, K::Int, N::Int, f
     # Where the form that comes first if every launch sends its weights is one of them, keeping
     # them is a gain on that. Else the best of each are compared by the same estimate.
     best = first(sent)
-    over_rows_time(form, keeps) = groups_time(form, M, K, N, out; kept = keeps, beside)
-    pays = best in kept || !alone_over_rows(best, M, N) || best.kind !== :groups ||
+    over_rows_time(form, keeps) = groups_time(planning, form, M, K, N, out; kept = keeps, beside)
+    pays = best in kept || !alone_over_rows(planning, best, M, N) || best.kind !== :groups ||
         over_rows_time(first(kept), true) * (1 + HOLD_GAIN) < over_rows_time(best, false)
     return pays ? DenseForm[kept; filter(!in(kept), sent)] : sent
 end
@@ -280,27 +281,28 @@ end
 # alone (see `launch_kept`).
 int8_kept_bytes(form::DenseForm, out::Int) = kept_bytes(max(form.hold, form.Kp) * form.tn, form.tm * form.Kp, form.tm * form.tn * out)
 function int8_kept(planning, form::DenseForm, M::Int, K::Int, N::Int, over::Bool, out::Int, beside::Bool = false)
-    (over && form.kind === :groups && KEEP_SHARED[] !== false && planning.shared === nothing) || return false
+    (over && form.kind === :groups && planning.options.tiles.keep !== false && planning.shared === nothing) || return false
     kept_walks(8 * form.Kp) || return false
+    cols = tile_columns(planning)
     # With columns of the array that have no band, the others wait for those.
-    cld(M, form.tm) >= tile_columns() || return false
+    cld(M, form.tm) >= cols || return false
     groups, band, room = cld(cld(N, CORE_ROWS), form.tn), form.tm * dense_parts(form, K) * form.Kp, int8_kept_bytes(form, out)
     (band <= room && kept_pieces(groups) <= KEPT_PIECES) || return false
     bands = cld(M, form.tm)
-    descriptors_fit(int8_kept_descriptors(form, M, K, N, room, beside)) || return false
-    waited = (2 * band > room ? bands * band / KEPT_BAND_RATE : 0.0) + (beside ? cld(bands, tile_columns()) * KEPT_BESIDE_TIME : 0.0)
+    descriptors_fit(int8_kept_descriptors(form, M, K, N, room, beside, cols)) || return false
+    waited = (2 * band > room ? bands * band / KEPT_BAND_RATE : 0.0) + (beside ? cld(bands, cols) * KEPT_BESIDE_TIME : 0.0)
     return (groups - 1) * bands * K * cld(form.tm, KEPT_RUN_BYTES) * KEPT_RUN_TIME > KEPT_TIME + waited
 end
 
 # The descriptors that the memory tile's tasks take in a launch of such a product (see
-# `kept_descriptors_used`), whose weights have `room` bytes in it.
-function int8_kept_descriptors(form::DenseForm, M::Int, K::Int, N::Int, room::Int, beside::Bool)
+# `kept_descriptors_used`) on `cols` columns, whose weights have `room` bytes in it.
+function int8_kept_descriptors(form::DenseForm, M::Int, K::Int, N::Int, room::Int, beside::Bool, cols::Int)
     tile = Tile{Int8, Tuple{form.tm * form.Kp}}
     strips = x -> PermutedDimsArray(reshape(x, 8, form.tm ÷ 8, form.Kp), (1, 3, 2))
     link = Link([ObjectFifo{tile}("in")], [ObjectFifo{Tile{Int8, Tuple{form.tm, form.Kp}}}("out"; to_stream = strips)], Int[], Int[], nothing, room)
     piece = (form.tm * form.Kp, 1)
     round = [fill(piece, beside); (form.tm * dense_parts(form, K) * form.Kp, cld(cld(N, CORE_ROWS), form.tn))]
-    return kept_descriptors_used(link, [piece; repeat(round, cld(cld(M, form.tm), tile_columns()))])
+    return kept_descriptors_used(link, [piece; repeat(round, cld(cld(M, form.tm), cols))])
 end
 
 # The columns that a tile of an `x` of `TB` has a multiple of, whether one of

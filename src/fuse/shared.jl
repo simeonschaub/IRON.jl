@@ -122,14 +122,14 @@ function Planning(scope::LaunchScope)
 end
 
 """
-    with_options(f; form, apart)
+    with_options(f; form, apart, tiles)
 
 Call `f()` with its launches planned with the [`PlanOptions`](@ref) given. An
 option that is not given is that of the scope around. Internal: for tests, and for
 measuring one choice against another.
 """
-function with_options(f; form = SCOPE[].options.form, apart = SCOPE[].options.apart)
-    return Base.ScopedValues.with(f, SCOPE => LaunchScope(SCOPE[]; options = PlanOptions(; form, apart)))
+function with_options(f; options...)
+    return Base.ScopedValues.with(f, SCOPE => LaunchScope(SCOPE[]; options = PlanOptions(SCOPE[].options; options...)))
 end
 
 """

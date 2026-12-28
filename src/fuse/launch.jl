@@ -319,9 +319,9 @@ end
 
 # The calls of tile kernels that the launch `i` of the planned `run` is made
 # of, and the columns of the array of its design.
-function launch_calls(run, i::Int)
+function launch_calls(planning, run, i::Int)
     few = run.passed[i] ? nothing : run.narrow[i]
-    return few === nothing ? (run.calls[i], tile_columns()) : (few, NARROW_COLUMNS)
+    return few === nothing ? (run.calls[i], tile_columns(planning)) : (few, NARROW_COLUMNS)
 end
 
 """
@@ -403,7 +403,7 @@ function launches_of(planning, statements::Vector{Statement}, slots = run_slots(
     launches = Launch[]
     done = 0
     for (i, (infos, arrays, numbers)) in enumerate(run.localized)
-        calls, cols = launch_calls(run, i)
+        calls, cols = launch_calls(planning, run, i)
         ins = stand_ins(infos, calls)
         launch(statements, infos, arrays, numbers, stages) = Launch(
             statements, infos, arrays, numbers, tile_run(stages, length(arrays), ins, cols),
