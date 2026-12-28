@@ -2798,7 +2798,7 @@ if npu_present()
             IRON.empty_plans!()
         end
 
-        @testset "what the review of the removal of the queue found" begin
+        @testset "what a list keeps, and when it is launched" begin
             dense(W, x) = @fuse BFloat16.(relu.(W * x))
             dense!(y, W, x) = @fuse y .= BFloat16.(relu.(W * x))
             # Sums of 64 products of at most 3 in size are whole numbers below

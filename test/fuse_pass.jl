@@ -1421,7 +1421,7 @@ pass_shifted_twice(x) = (t = pass_relu.(x); BFloat16.(t .* 2.0f0 .+ t))
 pass_captures(W, x, s) = (v -> v * s).(W * x)
 pass_dims(W, x, d) = BFloat16.(sum(W * x; dims = d))
 
-@testset "what the review of the pass found" begin
+@testset "which stages are joined, and their functions" begin
     W, x, b = host_array(BFloat16, 16, 16), host_array(BFloat16, 16, 32), host_array(BFloat16, 16)
     stored = compile_fused(pass_stored_relu, typeof((W, x, b)))
     @test length(stored.stages) == 2 && occursin("into = true", stored.stages[2]) && occursin("f = pass_relu(", stored.stages[2])
@@ -1576,7 +1576,7 @@ end
     end
 end
 
-# What the review of the strict rule found.
+# Arrays, types and variables that the pass refuses.
 pass_relu0(x) = max(x, zero(x))
 @fuse pass_mixed(w, x, b) = BFloat16.(pass_relu0.(w * x .+ b))
 @fuse pass_lay!(y, w, x) = (y .= BFloat16.(pass_relu0.(w * x)); y)
@@ -1624,7 +1624,7 @@ pass_step(w, h) = BFloat16.(pass_relu0.(w * h))
 # The seconds of processor time that this process has used, in all threads.
 pass_processor_seconds() = ccall(:clock, Clong, ()) / 1.0e6
 
-@testset "what the review of the strict rule found" begin
+@testset "messages about arrays, types and variables" begin
     W, x, b = host_array(BFloat16, 16, 16), host_array(BFloat16, 16, 32), host_array(BFloat16, 16)
     # An array of the host among arrays of the NPU is an error with the
     # line, which is found at once: the generic product of the host took 50 s
@@ -1671,7 +1671,7 @@ pass_processor_seconds() = ccall(:clock, Clong, ()) / 1.0e6
     @test length(only(lists)) == 1
 end
 
-# What the second review found beside the loops.
+# Boxes and branches around stages.
 struct PassDense{A, F}
     w::A
     f::F
@@ -1690,7 +1690,7 @@ end
     return x
 end
 
-@testset "what the second review found beside the loops" begin
+@testset "messages about boxes and branches" begin
     x = host_array(BFloat16, 16, 32)
     d1, d2 = PassDense(host_array(BFloat16, 16, 16), pass_relu0), PassDense(host_array(BFloat16, 16, 16), identity)
     # A box that is not the problem is not named.
@@ -1704,7 +1704,7 @@ end
     @test_throws r"the fused function `pass_keyword_branch` cannot be compiled" pass_code((ls, x) -> pass_keyword_branch(ls, x; flag = true), (d1, d2), x)
 end
 
-# What the review of the removal of the queue found.
+# Stages that the types do not show, and what a list is launched for.
 struct PassUntyped
     W
     b
@@ -1737,7 +1737,7 @@ function pass_arrays!(found::Set{UInt}, @nospecialize(x), depth::Int)
     return found
 end
 
-@testset "what the review of the removal of the queue found" begin
+@testset "stages that the pass does not see, and lists without launches" begin
     W, x = host_array(BFloat16, 64, 64), host_array(BFloat16, 64, 16)
     message(f) =
     try
@@ -1860,7 +1860,7 @@ function IRON.choices(op::PassHeld{held}, dest::NPUArray, f::IRON.StageFunction,
     return error("this stage was planned")
 end
 
-@testset "what the second review found" begin
+@testset "lists that are made while others are, or while plans are forgotten" begin
     W, x = host_array(BFloat16, 64, 64), host_array(BFloat16, 64, 16)
 
     # While the launches of a list are made, which can take a build, other tasks
