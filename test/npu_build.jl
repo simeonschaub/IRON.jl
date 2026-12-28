@@ -26,7 +26,7 @@ const SIGNATURES = Dict(name => signatures(name) for name in REPLACED)
     _npu_wrap(A::Array{T, N}) where {T, N} =
         NPUArray{T, N}(SharedBuffer(nothing; wrapped = true, memory = memory_range(A)), reshape(A, size(A)), A)
     function launch_instructions!(
-            owner::Union{CompiledProgram, Sequence}, arrays::AbstractVector, writes::AbstractVector{Bool}, reads::AbstractVector{Bool};
+            owner::Union{CompiledProgram, Sequence}, uses::AbstractVector;
             sync::Bool = false, async::Bool = true, reason::AbstractString = LAUNCH_FAILED,
         )
         check_host_access()

@@ -687,7 +687,7 @@ function close_design!(c::CompiledProgram)
         finish_context!(c)
         forget_open!(c)
         # What a lost run may still use is not freed.
-        (@lock STATE_LOCK any(w -> w.context === c, LOST)) && return nothing
+        (@lock STATE_LOCK any(w -> runs_on(w, c), LOST)) && return nothing
         c.open === nothing || close(c.open)
         c.open = nothing
     end
@@ -887,8 +887,7 @@ The first call opens the device and loads the xclbin; later calls reuse them.
 """
 function run!(c::CompiledProgram, arrays::NPUArray...; sync::Bool = true, async::Bool = false)
     check_arguments(c.program, arrays)
-    all_used = fill(true, length(arrays))
-    return launch_instructions!(c, collect(Any, arrays), all_used, all_used; sync, async)
+    return launch_instructions!(c, [ArrayUse(a, true, true) for a in arrays]; sync, async)
 end
 
 """
@@ -899,17 +898,16 @@ compiled program: `arrays` are its program's host buffers.
 """
 function run!(s::Sequence, arrays::NPUArray...; sync::Bool = true, async::Bool = false)
     check_arguments(s.program, arrays)
-    all_used = fill(true, length(arrays))
-    return launch_instructions!(s, collect(Any, arrays), all_used, all_used; sync, async)
+    return launch_instructions!(s, [ArrayUse(a, true, true) for a in arrays]; sync, async)
 end
 
-# Fail if one of the `arrays` of a launch has no buffer on the device (see
+# Fail if an array of the `uses` of a launch has no buffer on the device (see
 # `_npu_empty`): the run would be started without it.
-function check_buffers(arrays)
-    for a in arrays
-        (a === nothing || a.shared.bo !== nothing) && continue
+function check_buffers(uses)
+    for use in uses
+        (use === nothing || use.array.shared.bo !== nothing) && continue
         error(
-            "IRON: a launch was given an array of size $(join(size(a), " x ")), which has no buffer on the device, \
+            "IRON: a launch was given an array of size $(join(size(use.array), " x ")), which has no buffer on the device, \
             as an array without elements has none; it was not run"
         )
     end
@@ -920,24 +918,23 @@ design(c::CompiledProgram) = c
 design(s::Sequence) = s.design
 
 # Submit a run of the instructions of `owner`, a design or one of its sequences,
-# and without `async` wait for it. `arrays` has one for each host buffer of the
-# owner's program, which is known to fit it, or `nothing` for a buffer that the
-# instructions move nothing from or to: the run is not given such a buffer, which
-# saves what the driver does for each. `writes` and `reads` say which of them the
-# run writes and reads (see `submit_run!`).
+# and without `async` wait for it. `uses` has an `ArrayUse` for each host buffer
+# of the owner's program, which is known to fit it, or `nothing` for a buffer
+# that the instructions move nothing from or to: the run is not given such a
+# buffer, which saves what the driver does for each (see `submit_run!`).
 function launch_instructions!(
-        owner::Union{CompiledProgram, Sequence}, arrays::AbstractVector, writes::AbstractVector{Bool}, reads::AbstractVector{Bool};
+        owner::Union{CompiledProgram, Sequence}, uses::AbstractVector;
         sync::Bool = false, async::Bool = true, reason::AbstractString = LAUNCH_FAILED,
     )
-    check_buffers(arrays)
+    check_buffers(uses)
     check_host_access()
     c = design(owner)
     prepare() = kernel_and_instructions!(c, owner)
     # The run keeps the sequence, whose instruction buffer goes with it.
     start((kernel, instr), bos) = (start_run(kernel, instr, length(owner.insts), bos), Any[kernel, instr, owner])
-    work = submit_run!(prepare, start, c, arrays, writes, reads; reason, flush_all = sync)
+    work = submit_run!(prepare, start, c, uses; reason, flush_all = sync)
     async && return nothing
     finish!(work; throw = true)
-    sync && foreach(a -> a === nothing || host_sync!(a), arrays)
+    sync && foreach(use -> use === nothing || host_sync!(use.array), uses)
     return nothing
 end

@@ -667,16 +667,14 @@ function submit_launch!(launch::TileLaunch, arrays::Vector{NPUArray}, floats::Ve
         host_wrote!(launch.header)
     end
     # The host buffers that the launch has no array for stay unset.
-    passed = Vector{Union{Nothing, NPUArray}}(nothing, TILE_BUFFERS)
-    writes, reads = fill(false, TILE_BUFFERS), fill(true, TILE_BUFFERS)
-    passed[TILE_HEADER_BUFFER] = launch.header
+    uses = Vector{Union{Nothing, ArrayUse}}(nothing, TILE_BUFFERS)
+    uses[TILE_HEADER_BUFFER] = ArrayUse(launch.header, true, false)
     for (b, a) in enumerate(arrays)
         stand_in = launch.padded[b]
-        writes[b] = launch.stores[b]
-        reads[b] = launch.loads[b] || !(whole_stores && launch.stores[b])
-        reads[b] && check_defined(a)
+        reads = launch.loads[b] || !(whole_stores && launch.stores[b])
+        reads && check_defined(a)
         if stand_in === nothing
-            passed[b] = a
+            uses[b] = ArrayUse(a, reads, launch.stores[b])
         else
             # An array that does not hold whole tiles is copied to one that
             # does, which a launch before may still use.
@@ -687,11 +685,11 @@ function submit_launch!(launch::TileLaunch, arrays::Vector{NPUArray}, floats::Ve
                 copy_corner!(stand_in.data, a.data)
                 host_wrote!(stand_in)
             end
-            passed[b] = stand_in
+            uses[b] = ArrayUse(stand_in, reads, launch.stores[b])
         end
     end
     # The arrays have the sizes and the element types that the sequence was made for.
-    launch_instructions!(launch.sequence, passed, writes, reads)
+    launch_instructions!(launch.sequence, uses)
     # What the launch stores into a stand-in is copied to its array once it has
     # run, when the array is next used (see `defer_host!`).
     for (b, a) in enumerate(arrays)

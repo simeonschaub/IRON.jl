@@ -9,6 +9,7 @@
 
 using IRON
 import IRON.NPUTile as nt
+using IRON: ArrayUse
 using BFloat16s: BFloat16
 using NNlib: NNlib, conv, relu
 using Random: Xoshiro
@@ -122,7 +123,7 @@ syncs(a) = (a.shared.bo.to_device, a.shared.bo.from_device)
 # Submit a run on `context` that computes `f.(from)` into `to`.
 function fake_run!(f, context, to, from; slow = false, fail = false, on_wait = Returns(nothing), prepare = Returns(nothing))
     start(_, (out, in)) = (fake_start(context, () -> (out.memory .= f.(in.memory)); slow, fail, on_wait), Any[])
-    return IRON.submit_run!(prepare, start, context, Any[to, from], [true, false], [false, true]; reason = "the fake run did not complete")
+    return IRON.submit_run!(prepare, start, context, [ArrayUse(to, false, true), ArrayUse(from, true, false)]; reason = "the fake run did not complete")
 end
 
 # Two launches with a buffer in common, each a design and the arrays it reads and
@@ -365,7 +366,7 @@ end
         # submission of another.
         a = fake_array(x0)
         w = fetch(Threads.@spawn fake_run!(add_one, FakeContext(), fake_array(), a; slow = true))
-        end!(w.run)
+        end!(w.job.run)
         @test !IRON.isdone(w)
         fake_run!(add_one, one, fake_array(), a)
         @test IRON.isdone(w)
@@ -464,7 +465,7 @@ end
         armed = Ref(true)
         w = fake_run!(add_one, one, b, a; slow = true, on_wait = () -> armed[] && (armed[] = false; throw(InterruptException())))
         @test_throws InterruptException fill!(a, 0)
-        @test !IRON.isdone(w) && w in IRON.UNFINISHED && !w.run.released && b.shared.undefined === nothing
+        @test !IRON.isdone(w) && w in IRON.UNFINISHED && !w.job.run.released && b.shared.undefined === nothing
         @test Array(b) == x0 .+ 1
         # So does a copy that is interrupted.
         armed = Ref(true)
@@ -503,7 +504,7 @@ end
         fake_run!(add_one, one, d, a)
         @test all(==(1), Array(d))
         # It is kept with all it uses, and never released.
-        @test w in IRON.LOST && w.run isa FakeRun && !w.run.released && length(w.buffers) == 2 && !isempty(w.keep)
+        @test w in IRON.LOST && w.job.run isa FakeRun && !w.job.run.released && length(w.uses) == 2 && !isempty(w.keep)
         empty!(IRON.LOST)
     end
 
@@ -518,7 +519,7 @@ end
         # Runs may take longer together than one is waited for: here each ends 0.3 s
         # after the one before it.
         runs = [stuck; [fake_run!(add_one, two, fake_array(), a; slow = true) for _ in 1:3]]
-        ender = Threads.@spawn foreach(w -> (sleep(0.3); end!(w.run)), runs)
+        ender = Threads.@spawn foreach(w -> (sleep(0.3); end!(w.job.run)), runs)
         IRON.finish_at_exit(; seconds = 0.9)
         @test all(IRON.isdone, runs)
         wait(ender)
@@ -526,7 +527,7 @@ end
         broken = fake_run!(add_one, one, fake_array(), a; on_wait = () -> throw(InterruptException()))
         @test !IRON.isdone(broken)
         @test IRON.finish_at_exit() === nothing && !IRON.isdone(broken)
-        broken.run.on_wait = Returns(nothing)
+        broken.job.run.on_wait = Returns(nothing)
         IRON.synchronize()
     end
 
@@ -570,7 +571,7 @@ end
         a, b = IRON.NPUArray{Int32, 1}(nothing, copy(x0)), fake_array()
         first_data = a.data
         start(_, _) = (fake_start(one, () -> (b.shared.bo.memory .= first_data .+ 1); slow = true, fail = false, on_wait = Returns(nothing)), Any[])
-        w = IRON.submit_run!(Returns(nothing), start, one, Any[a, b], [false, true], [true, false]; reason = "it failed")
+        w = IRON.submit_run!(Returns(nothing), start, one, [ArrayUse(a, true, false), ArrayUse(b, false, true)]; reason = "it failed")
         IRON.rotate!(a)
         # The host writes the spare while the run reads the first.
         @test a.data !== first_data && a.data == x0
@@ -663,7 +664,7 @@ if npu_present()
         foreach(design -> IRON.run!(design, a, b), designs)
 
         @testset "$name on $(second === :long ? "one design" : "two designs")" for second in (:long, :one), (name, launches) in hazards(second)
-            launch!(design, from, to) = IRON.launch_instructions!(designs[design], Any[from, to], [false, true], [true, false])
+            launch!(design, from, to) = IRON.launch_instructions!(designs[design], [ArrayUse(from, true, false), ArrayUse(to, false, true)])
             # Other numbers every time: what a launch before left is not right. Without
             # the wait across designs, the NPU gets some of them wrong, not all.
             @test all(seed -> in_order(launch!, NPUArray, 1024, launches, seed), 1:100)
@@ -752,10 +753,10 @@ if npu_present()
             @test ended[]
             # What a lost run may still use stays.
             ended, run = drop!()
-            buffers = copy(run.buffers)
+            uses = copy(run.uses)
             IRON.synchronize()
-            append!(run.buffers, buffers)
-            empty!(buffers)
+            append!(run.uses, uses)
+            empty!(uses)
             push!(IRON.LOST, run)
             foreach(_ -> GC.gc(true), 1:2)
             @test !ended[]
@@ -771,7 +772,7 @@ if npu_present()
             copyto!(a, x0)
             foreach(_ -> IRON.run!(long, a, b; async = true), 1:5)
             IRON.close_design!(long)
-            @test all(w -> w.context !== long, IRON.UNFINISHED)
+            @test all(w -> !IRON.runs_on(w, long), IRON.UNFINISHED)
             @test Array(b) == steps.(x0)
             # It opens again, and `run!` waits by default.
             IRON.run!(long, b, c)
