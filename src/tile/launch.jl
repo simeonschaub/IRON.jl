@@ -733,7 +733,8 @@ end
 
 # Whether `@npu f(args...)` without options launches the tile kernel `f`,
 # rather than runs the program `f`: `f` has tile sizes or a grid by default, or
-# a constant among its arguments, which only a kernel takes.
+# a constant among its arguments, which only a kernel takes. A kernel that has
+# none of them is run as a program, and `program_stages` says so.
 is_kernel_call(f, args::Tuple) =
     any(a -> a isa Constant, args) || applicable(default_tiles, f, args...) || applicable(default_grid, f, args...)
 
@@ -754,7 +755,19 @@ end
 function program_stages(f, args...)
     PROGRAM[] === nothing || throw(KernelError("a program is launched with `@npu` from the host, not from another program"))
     calls = TileCall[]
-    result = Base.ScopedValues.with(() -> f(args...), PROGRAM => calls)
+    result = try
+        Base.ScopedValues.with(() -> f(args...), PROGRAM => calls)
+    catch e
+        e isa NPUTile.HostCall || rethrow()
+        # `f` is run on the host as a program is, and computes as a kernel does.
+        throw(
+            KernelError(
+                "`$f` calls `$(e.name)` on the host, which a tile kernel does on a core. If `$f` is a tile kernel, \
+                it has no grid by default: launch it with `grid = (...)`, the number of grid points along each axis. \
+                If it is a program, it calls the kernels that compute with `@tile`"
+            )
+        )
+    end
     isempty(calls) && throw(KernelError("the program `$f` has no stage: it calls no tile kernel with `@tile`"))
     return calls, result
 end

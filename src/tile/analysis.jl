@@ -187,14 +187,17 @@ const ARGUMENTS_FILE = joinpath(@__DIR__, "arguments.jl")
 # The line of the kernel that `op` is on: the outermost frame that is not the
 # code of the tile language itself. The result of a broadcast (`nputile.move`)
 # has no line of its own: it is on the line of the tile that it wraps.
+# Which of the frames of an operation, the outermost first, is the kernel's.
+function kernel_frame(frames)
+    own(frame) = string(frame.file) in (LANGUAGE_FILE, ANALYSIS_FILE, ARGUMENTS_FILE)
+    return findfirst(frame -> !own(frame) && frame.line > 0, frames)
+end
+
 function kernel_line(ir::RegionIR.IR, op::RegionIR.Op)
     ir.ext isa RegionIR.JuliaInfo || return "an unknown line"
     frames = RegionIR.source_location(ir, op)
-    own(frame) = string(frame.file) in (LANGUAGE_FILE, ANALYSIS_FILE, ARGUMENTS_FILE)
-    for frame in frames
-        (own(frame) || frame.line <= 0) && continue
-        return string(frame.file, ":", frame.line)
-    end
+    at = kernel_frame(frames)
+    at === nothing || return string(frames[at].file, ":", frames[at].line)
     if RegionIR.kind(ir, op) == k"nputile.move"
         d = RegionIR.def(ir, RegionIR.operand(ir, op, :tile))
         d isa RegionIR.ResultOf && return kernel_line(ir, d.op)
@@ -511,6 +514,31 @@ function untyped_call(ir::RegionIR.IR)
     return found
 end
 
+# A `try` in the code of a kernel, which a core cannot run, by the line of the
+# kernel and the function that it calls there: a function of the host, such as
+# `println`, is known by its `try`.
+function check_try(@nospecialize(f), ir::RegionIR.IR)
+    RegionIR.walk(ir) do op
+        RegionIR.kind(ir, op) == k"core.try" || return
+        frames = ir.ext isa RegionIR.JuliaInfo ? RegionIR.source_location(ir, op) : []
+        at = kernel_frame(frames)
+        called = (at === nothing || at == length(frames)) ? "it" : "`$(called_name(frames[at + 1].method))`, which it calls,"
+        throw(
+            KernelError(
+                "the tile kernel `$(latest_string(f))` cannot run on a core: $called handles errors with `try` \
+                ($(kernel_line(ir, op))). A kernel computes with tiles and numbers, and neither prints nor handles errors"
+            )
+        )
+    end
+    return nothing
+end
+
+# The name of the function of a frame, which is a method, a specialization of
+# one or a name.
+called_name(method::Method) = method.name
+called_name(instance::Core.MethodInstance) = called_name(instance.def)
+called_name(name) = name
+
 """
     tile_kernel_ir(f, argtypes) -> RegionIR.IR
 
@@ -533,7 +561,9 @@ function tile_kernel_ir(@nospecialize(f), @nospecialize(argtypes); splice = noth
     results = RegionIR.code_structured(kernel_entry, signature; profile = :single_exit, interp = IRONInterpreter())
     length(results) == 1 || throw(KernelError("expected one method of `$(latest_string(f))` for $(latest_string(argtypes)), found $(length(results))"))
     ir, rettype = only(results)
-    rettype === Union{} && throw(KernelError("the tile kernel `$(latest_string(f))` always throws$(throwing_call(ir))"))
+    rettype === Union{} && throw(
+        KernelError("the tile kernel `$(latest_string(f))` always throws$(throwing_call(ir, (ir, op) -> " at $(kernel_line(ir, op))"))")
+    )
     rettype === Nothing || throw(KernelError("the tile kernel `$(latest_string(f))` must return nothing, got $rettype"))
     RegionIR.exclusive_loops!(ir)
     RegionIR.dce!(ir)
@@ -544,6 +574,7 @@ function tile_kernel_ir(@nospecialize(f), @nospecialize(argtypes); splice = noth
         RegionIR.julia_info(ir).valid_worlds = CC.WorldRange(world, world)
         splice(ir)
     end
+    check_try(f, ir)
     check_region_owners(ir)
     RegionIR.batch!(ir) do
         convert_calls!(ir)

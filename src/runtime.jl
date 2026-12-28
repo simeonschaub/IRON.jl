@@ -205,7 +205,6 @@ function _npu_empty(::Type{T}, dims::Dims{N}) where {T, N}
     large = nbytes >= LARGE_PAGE ? large_buffer(dev, nbytes) : nothing
     bo, p = large === nothing ? (b = _bo_alloc(dev, nbytes, 0, false); (b, _bo_map(b))) : large
     data = unsafe_wrap(Array, Ptr{T}(p), dims; own = false)
-    mapped!(bo, data)
     return NPUArray{T, N}(bo, data)
 end
 
@@ -217,7 +216,7 @@ end
 function _npu_wrap(A::Array{T, N}) where {T, N}
     dev = _device!()
     bo = Bo(dev, Ptr{Nothing}(pointer(A)), Csize_t(sizeof(A)), XRT.XRTWrap.BOFlags.HOST_ONLY, 0)
-    return NPUArray{T, N}(SharedBuffer(bo; wrapped = true), reshape(A, size(A)), A)
+    return NPUArray{T, N}(SharedBuffer(bo; wrapped = true, memory = memory_range(A)), reshape(A, size(A)), A)
 end
 
 # --- compiled program --------------------------------------------------------

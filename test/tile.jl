@@ -514,8 +514,37 @@ module TileKernels
         return nothing
     end
 
+    const HINTED_LOAD_LINE = @__LINE__() + 2
     function hinted_load!(y, x, tiles)
         nt.store(y, (1, nt.bid(1)), nt.load(x, (1, nt.bid(1)), tiles; latency = 1))
+        return nothing
+    end
+
+    const HINTED_TILES_LINE = @__LINE__() + 2
+    function hinted_tiles!(y, x, tiles)
+        tiled = nt.eachtile(x, tiles; latency = 1)
+        nt.store(y, (1, nt.bid(1)), nt.load(tiled, (1, nt.bid(1))))
+        return nothing
+    end
+
+    # What a first kernel may have: something printed, and tile sizes that
+    # are written into it, so that no argument says that it is a kernel.
+    const PRINTING_LINE = @__LINE__() + 3
+    function printing!(y, x, tiles)
+        j = nt.bid(1)
+        println("grid point ", j)
+        nt.store(y, (1, j), nt.load(x, (1, j), tiles))
+        return nothing
+    end
+
+    function fixed_tiles!(y, x)
+        j = nt.bid(1)
+        nt.store(y, (1, j), nt.load(x, (1, j), (32, 16)))
+        return nothing
+    end
+
+    function loads_on_host!(y, x)
+        nt.store(y, (1, 1), nt.load(x, (1, 1), (32, 16)))
         return nothing
     end
 
@@ -2133,6 +2162,43 @@ end
         @test second_kernel.id != first_kernel.id
         @test IRON.kernel_identity(second_kernel) != IRON.kernel_identity(first_kernel)
         @test IRON.core_plan_key(second_kernel, streams) != IRON.core_plan_key(first_kernel, streams)
+    end
+
+    @testset "the errors of a first kernel" begin
+        # Arrays without a device buffer: nothing here is launched.
+        on_host(A::Array{T, N}) where {T, N} = NPUArray{T, N}(nothing, A)
+        y, x = on_host(zeros(BFloat16, 64, 64)), on_host(zeros(BFloat16, 64, 64))
+        # A kernel with its tile sizes written into it and no grid is run as
+        # a program is, on the host.
+        for launch in (() -> @npu(TileKernels.fixed_tiles!(y, x)), () -> nt.report(devnull, TileKernels.fixed_tiles!, y, x))
+            message = kernel_error(launch)
+            @test occursin("`fixed_tiles!` calls `nt.bid` on the host, which a tile kernel does on a core", message)
+            @test occursin("it has no grid by default: launch it with `grid = (...)`", message)
+        end
+        @test occursin("`loads_on_host!` calls `nt.load` on the host", kernel_error(() -> @npu TileKernels.loads_on_host!(y, x)))
+        @test sprint(io -> nt.report(io, TileKernels.fixed_tiles!, y, x; grid = (4,))) != ""
+        # The language on the host, outside of a launch.
+        for (name, call) in (
+                "nt.bid" => () -> nt.bid(1), "nt.num_blocks" => () -> nt.num_blocks(1),
+                "nt.load" => () -> nt.load(x, (1, 1), (32, 16)), "nt.load" => () -> nt.load(x; index = (1, 1), shape = (32, 16)),
+                "nt.store" => () -> nt.store(y, (1, 1), x), "nt.eachtile" => () -> nt.eachtile(x, (32, 16)),
+            )
+            @test_throws "IRON: `$name` is called in a tile kernel, which runs on the cores of the NPU; it was called on the host" call()
+        end
+
+        # What a core cannot run is named by the line of the kernel.
+        T = Tuple{A(2), A(2), typeof(nt.Constant((64, 16)))}
+        message(f) = kernel_error(() -> IRON.tile_kernel(f, T))
+        here = @__FILE__
+        @test occursin(
+            "`printing!` cannot run on a core: `println`, which it calls, handles errors with `try` ($here:$(TileKernels.PRINTING_LINE))",
+            message(TileKernels.printing!),
+        )
+        hinted = message(TileKernels.hinted_load!)
+        @test occursin("there are no hints for a transfer", hinted) && endswith(hinted, " at $here:$(TileKernels.HINTED_LOAD_LINE)")
+        hinted = message(TileKernels.hinted_tiles!)
+        @test occursin("`nt.eachtile` takes `step` and `padding_mode` of cuTile.jl's keywords, `edge` and `hold`, and no other", hinted)
+        @test endswith(hinted, " at $here:$(TileKernels.HINTED_TILES_LINE)")
     end
 
     @testset "the arguments of a launch" begin

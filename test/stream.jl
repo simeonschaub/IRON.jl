@@ -222,6 +222,35 @@ end
         npu_present() || @test_throws "no NPU was found" NPUArray{Float32}(undef, 4)
     end
 
+    @testset "two wrapped arrays of the same memory" begin
+        # `unsafe_wrap` of memory that is wrapped already gives another buffer.
+        # Launches on the two come in the order they were submitted, also on two
+        # designs, where only part of the memory is shared as well.
+        wrapped(memory) = (data = zeros(Int32, 16); NPUArray{Int32, 1}(IRON.SharedBuffer(FakeBuffer(zeros(Int32, 16), data, 0, 0); wrapped = true, memory), data, data))
+        whole, half, other = (UInt(4096), UInt(8192)), (UInt(6144), UInt(10240)), (UInt(8192), UInt(12288))
+        for second in (whole, half), stores_first in (true, false)
+            a, b, x, y = wrapped(whole), wrapped(second), fake_array(x0), fake_array()
+            w = stores_first ? fake_run!(add_one, one, a, x; slow = true) : fake_run!(add_one, one, y, a; slow = true)
+            stores_first ? fake_run!(add_one, two, y, b) : fake_run!(add_one, two, b, x)
+            @test IRON.isdone(w)
+            # The host's use of one waits for a run that stores into the other.
+            w = fake_run!(add_one, one, a, x; slow = true)
+            IRON.synchronize(b)
+            @test IRON.isdone(w)
+        end
+        # Two that only load, and arrays of other memory, wait for nothing.
+        a, b, c, x, y = wrapped(whole), wrapped(whole), wrapped(other), fake_array(x0), fake_array()
+        w = fake_run!(add_one, one, y, a; slow = true)
+        fake_run!(add_one, two, x, b)
+        @test !IRON.isdone(w)
+        IRON.synchronize()
+        w = fake_run!(add_one, one, a, x; slow = true)
+        fake_run!(add_one, two, y, c)
+        fake_run!(add_one, two, c, x)
+        @test !IRON.isdone(w)
+        IRON.synchronize()
+    end
+
     @testset "writing an array on the host without reading it" begin
         # With `read = false` nothing is synced from the device, and an array
         # without defined contents is taken and has them after.
