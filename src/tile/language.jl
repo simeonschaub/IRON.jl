@@ -585,8 +585,7 @@ matrix, is an operand of `muladd` only, which reads it where it is.
 With `step`, a tuple of constants, the parts are `step[d]` elements apart in
 dimension `d` in place of `shape[d]`, so they may overlap and may start at any
 row, as the rows that a stencil reads above and below its own. cuTile.jl has
-no such parts. The index along the rows is a constant, and that along the
-columns may be computed as above. A broadcast reads such a part where it is in
+no such parts. Their index may be computed as above, along the rows too. A broadcast reads such a part where it is in
 `tile`, whose rows are a multiple of the rows that the broadcast takes at a
 time. Anything else that takes a tile takes the part too, and copies it first:
 where several do, `p = identity.(part)` is one copy for all of them.
@@ -599,18 +598,62 @@ where several do, `p = identity.(part)` is one copy for all of them.
     ) where {T, D, N}
     step === nothing || return window(t, map(Int, index), map(Int, shape), map(Int, step))
     dims = size(t)
-    length(dims) == N || throw(KernelError("a part of a tile of $(length(dims)) dimensions has as many indices, not $N"))
-    all(map((n, s) -> 1 <= s <= n, dims, shape)) ||
-        throw(KernelError("`nt.extract` of a tile of $dims takes a part of no more than that, not $shape"))
-    return tile_extract(Tile{T, Tuple{map(Int, shape)...}}, t, map(Int, index)...)
+    check_part(Val(:extract), Val(dims), Val(map(Int, shape)), Val(N))
+    return tile_extract(Tile{T, Tuple{map(Int, shape)...}}, t, padded_index(index, Val(length(dims)))...)
 end
 @inline extract(t, ::Val{Index}, ::Val{Shape}) where {Index, Shape} = extract(t, Index, Shape)
 
 # Whether a part of `shape` of a tile of `dims` is contiguous: whole leading
 # dimensions, a part of the next and one of each after it.
-@inline contiguous(::Tuple{}, ::Tuple{}) = true
+@inline contiguous(::Tuple{}, ::Tuple) = true
 @inline contiguous(shape::Tuple, dims::Tuple) =
     first(shape) == first(dims) ? contiguous(Base.tail(shape), Base.tail(dims)) : all(==(1), Base.tail(shape))
+
+# Whether a tile of `dims` has a part of `shape`. A part has one of each dimension that `shape` leaves out.
+@inline is_part(::Tuple{}, ::Tuple) = true
+@inline is_part(shape::Tuple, dims::Tuple) = !isempty(dims) && 1 <= first(shape) <= first(dims) && is_part(Base.tail(shape), Base.tail(dims))
+
+# Whether `N` indices are enough for a tile of `dims`: those left out are of dimensions of size 1.
+@inline is_index(::Val{N}, dims::Tuple) where {N} = N <= length(dims) && all(==(1), dims[(N + 1):end])
+
+# Tells a kernel what is wrong with a part of `Shape`, at an index of `N` numbers, of a tile of `Dims`.
+@generated function check_part(::Val{What}, ::Val{Dims}, ::Val{Shape}, ::Val{N}) where {What, Dims, Shape, N}
+    of = What === :insert ? "`nt.insert` into" : What === :step ? "`nt.extract` with a `step` of" : "`nt.extract` of"
+    message = if !is_index(Val(N), Dims)
+        "$of a tile of $Dims has an index for each dimension, or for all but the last ones of size 1, not $N"
+    elseif !is_part(Shape, Dims)
+        "$of a tile of $Dims takes a part of no more than that, not $Shape"
+    elseif What === :step && !contiguous(Base.tail(Shape), Base.tail(Dims))
+        "$of a tile of $Dims takes columns that follow each other, not a part of $Shape: after \
+        the first dimension but the rows of which it has not all, take one of each"
+    else
+        return nothing
+    end
+    return :(kernel_problem($message))
+end
+
+# `index` with a 1 for each of the `N` dimensions that it leaves out, as an index of an array may leave
+# out dimensions of size 1.
+@inline padded_index(index::Tuple, ::Val{N}) where {N} = ntuple(d -> d <= length(index) ? Int(index[d]) : 1, Val(N))
+
+# The size of a part of the tile `S` that has the type `T`, in each dimension of `S`.
+part_size(@nospecialize(T), @nospecialize(S)) = Int[d <= ndims(T) ? size(T)[d] : 1 for d in 1:ndims(S)]
+
+# A part of the type `T` of the tile `S` as a matrix, whose columns are of `rows`, or of the most rows
+# that are in one piece: the size of it, and the elements from one of its columns to the next in the
+# memory of `S`. `nothing` if its columns are not at one distance.
+function part_matrix(@nospecialize(T), @nospecialize(S), rows::Union{Nothing, Int} = nothing)
+    shape, dims = (part_size(T, S)...,), size(S)
+    for k in eachindex(dims)
+        U = prod(shape[1:k])
+        if U == something(rows, U) && (rows !== nothing || shape[k] != dims[k] || k == length(dims))
+            contiguous(shape[(k + 1):end], dims[(k + 1):end]) || return nothing
+            return (; size = (U, prod(shape[(k + 1):end])), stride = prod(dims[1:k]))
+        end
+        shape[k] == dims[k] || return nothing
+    end
+    return nothing
+end
 
 """
     nt.insert(tile, index, value) -> Tile
@@ -630,13 +673,8 @@ afterwards, and where `value` is computed in that part, as in
 nothing is copied at all.
 """
 @inline function insert(t::Tile{T}, index::NTuple{N, Integer}, value::Tile{T}) where {T, N}
-    (length(size(t)) == N == length(size(value)) && all(map(<=, size(value), size(t)))) || throw(
-        KernelError(
-            "`nt.insert` into a tile of $(size(t)) takes a part of no more than its size, at an index of as many \
-            dimensions, not one of $(size(value)) at $N"
-        )
-    )
-    return tile_insert(t, value, map(Int, index)...)
+    check_part(Val(:insert), Val(size(t)), Val(size(value)), Val(N))
+    return tile_insert(t, value, padded_index(index, Val(ndims(t)))...)
 end
 @inline insert(t::Tile, ::Val{Index}, value::Tile) where {Index} = insert(t, Index, value)
 @inline insert(t::Tile{T}, index::NTuple{N, Integer}, x::Number) where {T, N} =
@@ -653,7 +691,12 @@ end
         throw(KernelError("a tile of $(size(t)) has $(length(t)) elements, and one of $dims has $(prod(dims))"))
     return tile_view(Tile{T, Tuple{dims...}}, t, 0)
 end
-@inline Base.reshape(t::Tile, dims::Tuple{Vararg{Int}}) = reshape(t, dims...)
+# One dimension may be `:`, as for an array.
+@inline function Base.reshape(t::Tile, dims::Union{Int, Colon}...)
+    rest = prod(d -> d isa Colon ? 1 : d, dims)
+    return reshape(t, map(d -> d isa Colon ? length(t) ÷ rest : d, dims)...)
+end
+@inline Base.reshape(t::Tile, dims::Tuple{Vararg{Union{Int, Colon}}}) = reshape(t, dims...)
 
 # mul!(c::Tile, a::Tile, b::Tile, true, true) -> c
 #
@@ -1102,11 +1145,11 @@ function_name(::Type{typeof(Base.literal_pow)}) = "`^` with a literal exponent"
 # The shape of a dimensionless or one-dimensional tile as a matrix.
 matrix_shape(::Type{<:Tile{T, Tuple{M}}}) where {T, M} = (M, 1)
 matrix_shape(::Type{<:Tile{T, Tuple{M, N}}}) where {T, M, N} = (M, N)
-matrix_shape(@nospecialize(T::Type{<:Tile})) =
-    throw(KernelError("a broadcast over tiles takes vectors and matrices, not a tile of $(size(T))"))
 
 # The shape of the result of a broadcast over arguments of these types, as a matrix.
 function broadcast_matrix(types)
+    tiles = Any[T for T in types if T <: Union{Tile, Window}]
+    any(T -> ndims(T) > 2, tiles) && return map(prod, split_dimensions(tiles))
     shapes = Tuple{Int, Int}[matrix_shape(T) for T in types if T <: Union{Tile, Window}]
     isempty(shapes) && throw(KernelError("a broadcast over tiles has a tile among its arguments"))
     M, N = maximum(first, shapes), maximum(last, shapes)
@@ -1115,6 +1158,50 @@ function broadcast_matrix(types)
             throw(KernelError("tiles of $(join(shapes, ", ")) do not broadcast to one shape"))
     end
     return M, N
+end
+
+# The dimensions of the result of a broadcast over `tiles`, some of which have more than two, as those
+# that make up a column of a matrix and those that make up its rows: each tile has all of either, or 1 in
+# each. A column is as long as it can be, but for a part at a step, whose columns are apart.
+function split_dimensions(tiles)
+    n = maximum(ndims, tiles)
+    shapes = [ntuple(d -> d <= ndims(T) ? size(T)[d] : 1, n) for T in tiles]
+    full = ntuple(d -> maximum(s -> s[d], shapes), n)
+    all(s -> all(d -> s[d] in (1, full[d]), 1:n), shapes) || throw(KernelError("tiles of $(join(shapes, ", ")) do not broadcast to one shape"))
+    alike(s, ds) = s[ds] == full[ds] || all(==(1), s[ds])
+    # Without the last dimensions of size 1, which would make one column of all elements.
+    longest = max(something(findlast(>(1), full), 1) - 1, 1)
+    for k in (any(T -> T <: Window, tiles) ? 1 : longest):-1:1
+        all(s -> alike(s, 1:k) && alike(s, (k + 1):n), shapes) && return full[1:k], full[(k + 1):n]
+    end
+    throw(KernelError("a broadcast over tiles of $(join(shapes, ", ")) repeats a tile along some of the first dimensions, or of the last ones: `reshape` them to matrices"))
+end
+
+# The arguments of a broadcast, with those of more than two dimensions as matrices.
+@generated function matrices(args::Vararg{Any, A}) where {A}
+    tiles = Any[T for T in args if T <: Union{Tile, Window}]
+    any(T -> ndims(T) > 2, tiles) || return :args
+    k = length(first(split_dimensions(tiles)))
+    return Expr(
+        :tuple, (
+            T <: Union{Tile, Window} ? :(as_matrix(args[$i], Val($(prod(size(T)[1:min(k, end)]))))) : :(args[$i])
+                for (i, T) in enumerate(args)
+        )...
+    )
+end
+@inline as_matrix(t::Tile, ::Val{M}) where {M} = reshape(t, M, length(t) ÷ M)
+
+# Tells a kernel why a broadcast over these arguments is none of matrices.
+@generated function check_dimensions(args::Vararg{Any, A}) where {A}
+    tiles = Any[T for T in args if T <: Union{Tile, Window}]
+    any(T -> ndims(T) > 2, tiles) || return nothing
+    try
+        split_dimensions(tiles)
+    catch e
+        e isa KernelError || rethrow()
+        return :(kernel_problem($(e.msg)))
+    end
+    return nothing
 end
 
 # The element type of an argument of a broadcast.
@@ -1140,6 +1227,8 @@ end
 # tile among them is one.
 @generated function broadcast_shape(args::Vararg{Any, A}) where {A}
     M, N = broadcast_matrix(args)
+    tiles = Any[T for T in args if T <: Union{Tile, Window}]
+    any(T -> ndims(T) > 2, tiles) && return :($(((split_dimensions(tiles)...)...,)))
     vector = all(X -> !(X <: Union{Tile, Window}) || ndims(X) == 1, args)
     return vector ? :(($M,)) : :(($M, $N))
 end
@@ -1176,14 +1265,17 @@ end
 
 @inline function Base.copy(bc::Base.Broadcast.Broadcasted{TileStyle})
     f = flat(bc)
+    check_dimensions(f.args...)
     shape = broadcast_shape(f.args...)
-    M, args = as_columns(shape, f.args)
+    args = matrices(f.args...)
+    M, args = as_columns(broadcast_shape(args...), args)
     check_rows(Val(M))
     l = broadcast_lanes(bc)
     check_windows(Val(M), l, args...)
-    m, l = one_by_one(Val(M), l)
-    V = Base.promote_op(apply_lanes, typeof(f.f), typeof(m), typeof(l), Int, Int, map(typeof, args)...)
-    return broadcast_result(copyto!(new_tile(Tile{lanes_eltype(V, l), Tuple{shape...}}), bc), f.args...)
+    args = map(x -> placed(x, l), args)
+    rows, lanes = one_by_one(Val(M), l)
+    V = Base.promote_op(apply_lanes, typeof(f.f), typeof(rows), typeof(lanes), Int, Int, map(typeof, args)...)
+    return broadcast_result(copyto!(new_tile(Tile{lanes_eltype(V, lanes), Tuple{shape...}}), bc), f.args...)
 end
 
 # The result of a broadcast over `args` that was computed in the new tile
@@ -1203,14 +1295,17 @@ end
 @inline Base.copyto!(dest::Tile, bc::Base.Broadcast.Broadcasted{TileStyle}) = copy_lanes!(dest, bc)
 @inline function copy_lanes!(dest::Tile{T}, bc::Base.Broadcast.Broadcasted{TileStyle}) where {T}
     f = flat(bc)
+    check_dimensions(f.args...)
     shape = broadcast_shape(f.args...)
     size(dest) == shape || throw(KernelError("a broadcast that gives a tile of $shape is stored in one of $(size(dest))"))
-    M, args = as_columns(shape, f.args)
+    args = matrices(f.args...)
+    M, args = as_columns(broadcast_shape(args...), args)
     N = length(dest) ÷ M
     check_rows(Val(M))
     out = tile_view(Tile{T, Tuple{M, N}}, dest, 0)
     l = broadcast_lanes(bc)
     check_windows(Val(M), l, args...)
+    args = map(x -> placed(x, l), args)
     if M == 1
         # An element at a time, of which the vectors have one in all lanes.
         lanes = new_tile(Tile{T, Tuple{TILE_LANES}})

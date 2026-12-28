@@ -229,6 +229,10 @@ function carry_tiles!(ir::RegionIR.IR)
     return ir
 end
 
+# The parameter of a `Val`, which an operand is the value or the type of.
+val_of(::Val{x}) where {x} = x
+val_of(::Type{Val{x}}) where {x} = x
+
 """
     convert_calls!(ir) -> ir
 
@@ -275,6 +279,13 @@ function convert_calls!(ir::RegionIR.IR)
             RegionIR.replace!(ir, op, k"nputile.insert", args...)
         elseif f === tile_copy
             RegionIR.replace!(ir, op, k"nputile.copy", args[1])
+        elseif f === window_row
+            row, rows, of = (constant_operand(ir, a) for a in args)
+            row isa Int || return       # checked by a launch (see `check_views`)
+            0 <= row && row + val_of(rows) <= val_of(of) || throw(
+                KernelError("the part of $(val_of(rows)) rows after row $row at $(kernel_line(ir, op)) is not within a tile of $(val_of(of)) rows")
+            )
+            RegionIR.replace_uses!(ir, RegionIR.result(ir, op) => RegionIR.Literal(row))
         elseif f === tile_moved
             RegionIR.replace!(ir, op, k"nputile.move", args...)
         end
@@ -338,16 +349,18 @@ function tile_problem(ir::RegionIR.IR, op::RegionIR.Op)
         S = type(RegionIR.operand(ir, op, :tile))
         T = k == k"nputile.extract" ? RegionIR.type(ir, RegionIR.result(ir, op)) : type(RegionIR.operand(ir, op, :value))
         (T isa DataType && T <: Tile && S isa DataType && S <: Tile) || return "$what is of a part of a tile of constant sizes, and a tile; got a $T and a $S"
-        (eltype(S) === eltype(T) && ndims(S) == ndims(T) && all(map(<=, size(T), size(S)))) ||
+        (eltype(S) === eltype(T) && ndims(T) <= ndims(S) && all(part_size(T, S) .<= size(S))) ||
             return "$what is of a part of a tile of its element type and dimensions, of no more than its sizes; got a $T and a $S"
         k == k"nputile.insert" && RegionIR.type(ir, RegionIR.result(ir, op)) !== S && return "an insert has the type of its tile, $S"
         index = RegionIR.operands(ir, op, :index)
         (length(index) == ndims(S) && all(o -> type(o) === Int, index)) || return "the index of a part of a tile is an `Int` for every dimension"
         for (d, o) in enumerate(index)
             i = constant_operand(ir, o)
-            (i === nothing || 1 <= i && i * size(T)[d] <= size(S)[d]) ||
-                return "the part at $i in dimension $d is past the end of a tile of $(size(S)[d]), in parts of $(size(T)[d])"
+            (i === nothing || 1 <= i && i * part_size(T, S)[d] <= size(S)[d]) ||
+                return "the part at $i in dimension $d is past the end of a tile of $(size(S)[d]), in parts of $(part_size(T, S)[d])"
         end
+        k == k"nputile.insert" && !contiguous(size(T), size(S)) && part_matrix(T, S) === nothing &&
+            return "a part of $(size(T)) of a tile of $(size(S)) that is inserted has columns at one distance: insert it in several parts"
         if k == k"nputile.extract" && !contiguous(size(T), size(S))
             users = RegionIR.uses(ir, RegionIR.result(ir, op))
             all(u -> RegionIR.kind(ir, u.op) == k"nputile.mac" && u.index == 2, users) ||

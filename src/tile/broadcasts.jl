@@ -521,7 +521,7 @@ tile compute it from a copy of the part it is inserted into (see above), and
 return how many there were. With `computed`, only those inserted at an index
 that is not a constant: that is the pass before `fuse_broadcasts!`, after which
 the inserts of joined loops follow the loop and only `store_into_parts!` reaches
-them, which needs constants.
+them, which takes one insert into a tile at such an index.
 """
 function insert_in_place!(ir::RegionIR.IR, region::RegionIR.Region = RegionIR.ROOT; computed::Bool = false)
     FUSE_BROADCASTS[] || return 0
@@ -610,13 +610,32 @@ function holder(ir::RegionIR.IR, ops::Vector{RegionIR.Op}, op::RegionIR.Op)
     return i === nothing ? nothing : ops[i]
 end
 
+# Whether the integer `x` is a sum of constant multiples of `nt.bid`s, loop counters and arguments
+# of the kernel: a launch can check a view that starts there.
+function is_counted(ir::RegionIR.IR, @nospecialize(x))
+    (x isa Int || constant_operand(ir, x) isa Int) && return true
+    x isa RegionIR.Value || return false
+    d = RegionIR.def(ir, x)
+    if d isa RegionIR.ArgumentOf
+        d.region == RegionIR.ROOT && return true
+        loop = defined_by(ir, x)
+        return loop !== nothing && RegionIR.kind(ir, loop) == k"scf.for" && Int(d.k) == 1
+    end
+    RegionIR.kind(ir, d.op) == k"nputile.bid" && return true
+    f = called(ir, d.op)
+    some = f in (Core.Intrinsics.add_int, Core.Intrinsics.sub_int, Core.Intrinsics.mul_int) ? RegionIR.operands(ir, d.op, :args) : ()
+    isempty(some) && return false
+    return all(o -> is_counted(ir, o), some) && (f !== Core.Intrinsics.mul_int || any(o -> constant_operand(ir, o) isa Int, some))
+end
+
 """
     store_into_parts!(ir, region; joined = false) -> Int
 
 Have every broadcast in `region` of the kernel `ir` whose result is only
-inserted into a tile at a constant index, and that `insert_in_place!` has left,
-store its vectors into that tile (see above), and return how many there were.
-With `joined`, only those of loops that store more than one result.
+inserted into a tile, and that `insert_in_place!` has left, store its vectors
+into that tile (see above), and return how many there were. The index is made of
+constants and counters (see `is_counted`). With `joined`, only those of loops that
+store more than one result.
 """
 function store_into_parts!(ir::RegionIR.IR, region::RegionIR.Region; joined::Bool = false)
     changed = 0
@@ -631,9 +650,10 @@ function store_into_parts!(ir::RegionIR.IR, region::RegionIR.Region; joined::Boo
         whole, value = RegionIR.operand(ir, insert, :tile), RegionIR.operand(ir, insert, :value)
         (whole isa RegionIR.Value && value isa RegionIR.Value) || continue
         V, W = RegionIR.type(ir, value), RegionIR.type(ir, whole)
-        (length(size(V)) == 2 && length(size(W)) == 2 && eltype(V) === eltype(W)) || continue
-        index = Any[constant_operand(ir, o) for o in RegionIR.operands(ir, insert, :index)]
-        (length(index) == 2 && all(i -> i isa Int, index)) || continue
+        (ndims(V) >= 2 && ndims(W) >= 2 && eltype(V) === eltype(W)) || continue
+        index = Any[something(constant_operand(ir, o), o) for o in RegionIR.operands(ir, insert, :index)]
+        fixed = all(i -> i isa Int, index)
+        all(i -> is_counted(ir, i), index) || continue
         # The value is a new tile that one loop fills and only the insert takes.
         d = RegionIR.def(ir, value)
         d isa RegionIR.ResultOf || continue
@@ -646,30 +666,35 @@ function store_into_parts!(ir::RegionIR.IR, region::RegionIR.Region; joined::Boo
         values, moves = stored_values(ir, made)
         (move === nothing ? isempty(moves) : moves == [move]) || continue
         stores, views, plain = RegionIR.Op[], RegionIR.Op[], true
+        # The loop stores into a matrix of the rows and columns that it counts.
+        looped = nothing
         for v in values, use in RegionIR.uses(ir, v)
             u = use.op
             if u == insert || u == move
             elseif called(ir, u) === tile_view && RegionIR.result(ir, u) in values
                 push!(views, u)
             elseif called(ir, u) === vstore! && use.index == 3 && length(RegionIR.operands(ir, u, :args)) == 4 &&
-                    size(RegionIR.type(ir, v)) == size(V)
+                    size(RegionIR.type(ir, v)) == something(looped, size(RegionIR.type(ir, v)))
+                looped = size(RegionIR.type(ir, v))
                 push!(stores, u)
             else
                 plain = false
             end
         end
         (plain && !isempty(stores)) || continue
+        part = part_matrix(V, W, first(looped))
+        (part !== nothing && part.size == looped) || continue
         loops = unique(RegionIR.Op[something(holder(ir, ops, st), insert) for st in stores])
         (length(loops) == 1 && only(loops) != insert && lane_loop(ir, only(loops)) !== nothing) || continue
         loop = only(loops)
         joined && length(lane_loop(ir, loop).stores) < 2 && continue
         haskey(order, m.op) && order[m.op] < order[loop] < order[insert] || continue
         # The tile is there before the loop, and nothing reads it from the loop to the insert.
-        made_before(ir, whole, loop, order) || continue
+        all(x -> made_before(ir, x, loop, order), Any[whole; index]) || continue
         reads_tile(ir, ops[order[loop]:(order[insert] - 1)], whole) && continue
         # Parts that loops already store into are others of the same shape.
         taken = get(parts, whole, nothing)
-        taken === nothing || all(p -> p[1] == size(V) && p[2] != index, taken) || continue
+        taken === nothing || (fixed && all(p -> p[1] == size(V) && p[2] != index && all(i -> i isa Int, p[2]), taken)) || continue
 
         loc = RegionIR.location(ir, insert)
         into = if taken !== nothing || RegionIR.nuses(ir, whole) == 1
@@ -677,24 +702,24 @@ function store_into_parts!(ir::RegionIR.IR, region::RegionIR.Region; joined::Boo
         else
             RegionIR.result(ir, RegionIR.insert!(ir, RegionIR.before(loop), k"nputile.copy", whole; types = (W,), loc))
         end
-        (M, N), (U, _) = size(W), size(V)
-        Flat = Tile{eltype(W), Tuple{M * N}}
-        flat = RegionIR.result(
-            ir, RegionIR.insert!(
-                ir, RegionIR.before(loop), k"julia.call", GlobalRef(NPUTile, :tile_view), RegionIR.Literal(Flat), into, RegionIR.Literal(0);
-                types = (Flat,), loc,
-            )
+        call(before, f, T, args...) = RegionIR.result(
+            ir, RegionIR.insert!(ir, RegionIR.before(before), k"julia.call", f, args...; types = (T,), loc = RegionIR.location(ir, before)),
         )
-        # Element (i, j) of the part is element `i + (j - 1) * M` of the tile, past those before the part.
-        offset = (index[1] - 1) * U + (index[2] - 1) * size(V)[2] * M - M
+        # The part from its first element to its last, as a view, which a launch checks.
+        shape, strides = part_size(V, W), cumprod([1; collect(Int, size(W))[1:(end - 1)]])
+        steps = shape .* strides
+        start = RegionIR.Literal(sum(i isa Int ? (i - 1) * n : -n for (i, n) in zip(index, steps)))
+        for (i, n) in zip(index, steps)
+            i isa Int || (start = call(loop, add, Int, call(loop, mul, Int, i, RegionIR.Literal(n)), start))
+        end
+        Part = Tile{eltype(W), Tuple{sum((shape .- 1) .* strides) + 1}}
+        view = call(loop, GlobalRef(NPUTile, :tile_view), Part, RegionIR.Literal(Part), into, start)
+        # Element (i, j) of the part is element `i + (j - 1) * M` of the view.
+        M = part.stride
         for st in stores
             vector, _, i, j = RegionIR.operands(ir, st, :args)
-            call(f, a, b) = RegionIR.result(ir, RegionIR.insert!(ir, RegionIR.before(st), k"julia.call", f, a, b; types = (Int,), loc = RegionIR.location(ir, st)))
-            at = call(add, call(add, call(mul, j, RegionIR.Literal(M)), i), RegionIR.Literal(offset))
-            RegionIR.insert!(
-                ir, RegionIR.before(st), k"julia.call", GlobalRef(IRON, :vstore!), vector, flat, at;
-                types = (RegionIR.type(ir, RegionIR.result(ir, st)),), loc = RegionIR.location(ir, st),
-            )
+            at = call(st, add, Int, call(st, add, Int, call(st, mul, Int, j, RegionIR.Literal(M)), i), RegionIR.Literal(-M))
+            call(st, GlobalRef(IRON, :vstore!), RegionIR.type(ir, RegionIR.result(ir, st)), vector, view, at)
         end
         RegionIR.replace!(ir, insert => (into,))
         RegionIR.erase!(ir, RegionIR.Op[stores; views; moves; m.op])

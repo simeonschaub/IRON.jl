@@ -487,10 +487,15 @@ end
 # directly: the equivalent `vector.shuffle` lowers to one extract and one insert
 # per lane.
 function emit_intrinsic!(kc::KernelContext, block::IR.Block, V, ::typeof(vwindow), ops)
-    r = ops[3]
-    r isa Integer || kernel_error("vwindow needs a literal offset, got $(repr(r))")
-    0 <= r <= lanes(V) || kernel_error("vwindow offset $r is outside 0:$(lanes(V))")
-    bytes = lookup!(kc, block, Int32(r * (bitwidth(eltype(V)) ÷ 8)))
+    r, width = ops[3], sizeof(eltype(V))
+    lanes(V) * width == 64 || kernel_error("`vwindow` takes lanes that fill a vector register, not a $(latest_string(V))")
+    if r isa Integer
+        0 <= r <= lanes(V) || kernel_error("vwindow offset $r is outside 0:$(lanes(V))")
+        bytes = lookup!(kc, block, Int32(r * width))
+    else
+        count = push_result!(block, arith.index_cast(lookup!(kc, block, r); out = IR.Type(Int32; context = kc.ctx), location = loc(kc.ctx)))
+        bytes = push_result!(block, arith.muli(count, lookup!(kc, block, Int32(width)); location = loc(kc.ctx)))
+    end
     return push_result!(
         block,
         create_op(
