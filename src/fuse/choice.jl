@@ -178,8 +178,8 @@ end
 """
     ProductStage
 
-What a stage of one product is to the choice of its kernel, read from the IR
-once (see [`product_stage`](@ref)): the element types of the factors
+What a stage of one product is to the choice of its kernel, taken from its
+[`StageRead`](@ref) once (see [`product_stage`](@ref)): the element types of the factors
 (`operands`) and of the result (`out`), the `size` as `(M, K, N)` with the `K`
 that is transferred, the function `f` of the kernel, whether the first factor
 is stored `turned`, the types of the `arrays` and of the `arguments` of the

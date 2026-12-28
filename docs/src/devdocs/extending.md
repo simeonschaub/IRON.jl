@@ -279,19 +279,19 @@ that others are told apart by. A test in `test/latency.jl` fails for a table
 that is not one of them and keeps what the precompile workload put into it.
 
 Locks: every use of a table takes its lock. `PLANS_LOCK`, that of `PLANS`, is
-also held while a schedule is worked out, but not while a plan or a design is
-made, which can take `aiecc` a whole build.
+also held while the launches of statements are worked out, but not while a plan
+or a design is made, which can take `aiecc` a whole build.
 [`once!`](@ref) gives every key that is being made a lock of its own, so tasks
 that ask for the same plan or design wait for the one that makes it, while
-other launches and builds go on. A launch takes no lock at all for a plan it
-already has. Of a build, only the kernel compiler runs for one task at a time
+other launches and builds go on. A call whose list is that of the call before
+finds its launches without a lock. Of a build, only the kernel compiler runs for one task at a time
 (`GENERATE_LOCK`); `aiecc` runs for each task at the same time.
 
 Three points follow from the keys.
 
 **Arrays are not part of any key.** The same code on other arrays of the same
 sizes and element types finds everything. A different size is a different
-statement `kind`, so a new schedule and plan, but the same `Epilogue` and,
+statement `kind`, so a new launch and plan, but the same `Epilogue` and,
 where the sizes take the same tile kernels, the same design.
 
 **Redefining a method.** The functions of an `Epilogue` are literals of its

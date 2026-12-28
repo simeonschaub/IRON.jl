@@ -47,7 +47,7 @@ end
     v
  launches        `Launch`es of `StageInfo`s, each with the       src/fuse/tile_launch.jl
     |            calls of its tile kernels (a `TileRun`)
-    |  `tile_plan!`: the design of the kernels, `aiecc`,         caches: PLANS, TILE_DESIGNS,
+    |  `tile_plan`: the design of the kernels, `aiecc`,          caches: PLANS, TILE_DESIGNS,
     |  the instructions of the launch                            and on disk
     v
  plan            `TilePlan`                                      src/fuse/tile_launch.jl
@@ -201,7 +201,7 @@ data, like an `Expr`, with three differences:
   session, and the `key` of an `Epilogue`, a hash of the structure, identifies
   the function.
 
-The `key` is part of the keys of schedules, plans and compiled designs (see
+The `key` is part of the keys of plans and compiled designs (see
 [Caches and what invalidates them](@ref)). The layout asks the `Epilogue` what
 the function needs (how many arguments, whether it reduces whole columns, what
 element type it stores), and its operations become code of the cores.
@@ -270,12 +270,11 @@ array of a stage is on.
 **A design that turns out not to fit.** Whether the code of a launch fits its
 cores is known only once the design is built, which is after the run is
 planned. If it does not fit, the launch has no plan, and `ready_launches`
-makes the launches of the list again. By then the kernels are known not to fit a core together
-(`kernels_fit`), so the group is split into launches of fewer kernels, or its
-stages get other tiles.
+makes the launches of the list again. By then the kernels are known not to fit
+a core together (`kernels_fit`), so the group is split into launches of fewer
+kernels, or its stages get other tiles.
 
-A [`Launch`](@ref) has the
-statements it covers, a [`StageInfo`](@ref) for each stage (kind of producer,
+A [`Launch`](@ref) has the statements it covers, a [`StageInfo`](@ref) for each stage (kind of producer,
 function, element types, sizes, and which arrays are its operands, destination
 and arguments), and which arrays and numbers of the run the launch uses.
 `localize` renumbers the arrays within the launch, those that are buffers of
@@ -311,7 +310,7 @@ are the reference. In outline:
   [`tile_run`](@ref) makes the [`TileRun`](@ref) that the `Launch` holds of the
   calls of its stages.
 - A build that finds the code of a launch's kernels too much for a core
-  records that (`UNFIT_BUILDS`), and the whole run is scheduled again.
+  records that (`UNFIT_BUILDS`), and the launches of the whole list are made again.
   The on-disk cache keeps the overflow, so a later session arrives at the same
   launches.
 - A stage or a launch that tile kernels do not compute is an error that says
@@ -370,13 +369,13 @@ These steps need the toolchain and no NPU.
 
 ## The launch
 
-`tile_plan!` makes the [`TilePlan`](@ref) of a launch the first time a launch
-of its kind runs: the design of its kernels (the one of the scope in
+`tile_plan` makes the [`TilePlan`](@ref) of a launch the first time a launch
+of its kind is asked for: the design of its kernels (the one of the scope in
 `IRON.shared`), the instructions for its sizes, and an array for each
 convolution's weights as the cores read them. It needs a device, because a
 plan holds `NPUArray`s. A build that finds the kernels too much code for a
 core, or their stack too large, leaves no plan: the fact is recorded, and the
-statements from that launch on are scheduled again, into other launches.
+launches of the list are made again, as others.
 [The design and the sequence](@ref) says how a design of tile kernels and the
 transfers of a launch are made.
 
@@ -388,9 +387,9 @@ without waiting for the run (see [Streams](@ref)). Arrays whose sizes are not
 whole tiles are loaded with padding by the design or, where a transfer cannot
 do that, copied to a padded array of the launch first.
 
-If a launch cannot be submitted, `flush_recorded!` marks the destinations of
-the stages of the list that are not stored yet as having no defined contents
-and rethrows.
+If a launch cannot be made or submitted, `flush_recorded!` marks the
+destinations of all stages of the list as having no defined contents, also of
+those that ran before it, and rethrows.
 
 ## Streams
 
