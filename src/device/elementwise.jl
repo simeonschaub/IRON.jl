@@ -483,7 +483,10 @@ function Base.sqrt(x::Vec{16, BFloat16})
     inverse = inverse_sqrt(wide)
     high, low = bf16_limbs(inverse)
     root = Vec{16, BFloat16}(bf16_muladd(x, high, bf16_muladd(x, low, zero(inverse))))
-    same = root_is_operand(wide)
-    return vselect(same[2], x, vselect(same[1], x, root))
+    # The masks of `root_is_operand`, of the 16 bits of `x`, which need no widened lanes.
+    I = Vec{16, Int16}
+    bits, infinity = vreinterpret(I, x), reinterpret(Int16, BFloat16(Inf))
+    lowest, infinite = veq(bits & I(infinity), zero(I)), veq(bits, I(infinity))
+    return vselect(infinite, x, vselect(lowest, x, root))
 end
 Base.sqrt(x::Vec{N, BFloat16}) where {N} = as_float32(sqrt, x)

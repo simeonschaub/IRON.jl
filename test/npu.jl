@@ -722,6 +722,26 @@ if npu_present()
             end
         end
 
+        @testset "BFloat16 lanes at zeros, infinities and below floatmin" begin
+            tiny = reinterpret.(BFloat16, UInt16[0x0001, 0x007f, 0x8001])
+            x = BFloat16[0, -0.0, Inf, -Inf, NaN, tiny..., floatmin(BFloat16), floatmax(BFloat16), -floatmax(BFloat16), 1, -1, 0.5, 2, 4]
+            fs = ((x, y) -> sqrt(x), (x, y) -> log(x), (x, y) -> tanh(x), (x, y) -> atan(x), (x, y) -> log1p(x))
+            root, logarithm, tangent, angle, shifted = on_lanes(fs, 16, x, x; stack_size = 12288)
+            bits(v) = reinterpret.(UInt16, v)
+            host(f, lanes) = BFloat16.(f.(Float32.(x[lanes])))
+            normal = [9, 10, 12, 14, 15, 16]
+            # The root of a zero, of an infinity and of a number below `floatmin` is the operand.
+            same = [1, 2, 3, 6, 7, 8]
+            @test bits(root[same]) == bits(x[same])
+            @test all(isnan, root[[4, 5, 11, 13]])
+            @test root[normal] == host(sqrt, normal)
+            @test logarithm[1:3] == BFloat16[-Inf, -Inf, Inf] && all(isnan, logarithm[[4, 5, 11, 13]])
+            @test logarithm[normal] == host(log, normal)
+            @test bits(tangent[[1:4; 6:16]]) == bits(host(tanh, [1:4; 6:16]))
+            @test angle[[3; 4; 9:16]] == host(atan, [3; 4; 9:16]) && all(iszero, angle[[1, 2]])
+            @test shifted[3] == Inf && shifted[13] == -Inf && isnan(shifted[4]) && all(iszero, shifted[[1, 2]])
+        end
+
         # The core compiler converts no fewer than 16 lanes of 8 bits.
         @testset "8 lanes to and from 8 bits" begin
             signed8(x, y) = x % Int8
