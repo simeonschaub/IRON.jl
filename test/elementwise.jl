@@ -2,6 +2,8 @@
 # a `Vec` (`src/device/elementwise.jl`): the MLIR they are lowered to, and what the
 # host computes with that of single numbers. `npu.jl` runs both on a core.
 
+@isdefined(IRON_TEST_SETUP) || include("setup.jl")
+
 import NNlib, SpecialFunctions
 using IRON: inverse_sqrt, logistic
 

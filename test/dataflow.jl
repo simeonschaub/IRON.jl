@@ -2,6 +2,8 @@
 # core programs and the runtime sequence. None of them needs the toolchain or an
 # NPU; they check the generated MLIR and the pattern arithmetic behind it.
 
+@isdefined(IRON_TEST_SETUP) || include("setup.jl")
+
 using IRON: access_pattern, hardware_dims, positions, is_linear, AccessPattern,
     SHIM_DMA, MEMTILE_DMA, CORE_DMA
 

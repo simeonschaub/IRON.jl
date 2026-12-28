@@ -4,6 +4,8 @@
 # The host-side checks need neither the toolchain nor an NPU; the ones that
 # build a design run aiecc.
 
+@isdefined(IRON_TEST_SETUP) || include("setup.jl")
+
 using IRON:
     splice_sequence, generate_sequence,
     Descriptors, issue!, ready!, retire!, shim_columns,
@@ -239,7 +241,6 @@ end
         # design, in any session, throws it without running `aiecc`, which
         # would write its log. This needs aiecc and Peano, not an NPU. The
         # design differs from run to run, so that each run builds it.
-        quiet(f) = redirect_stdio(f; stdout = devnull, stderr = devnull)
         program = too_much_code_program()
         function overflow_of(; kwargs...)
             dir = mktempdir()

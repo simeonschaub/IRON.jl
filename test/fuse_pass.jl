@@ -1,9 +1,9 @@
 # Tests for `@fuse` as a pass over typed code (`src/fuse/program.jl`). None of
 # them needs the toolchain or an NPU: the stages are written to a list and not run.
 
-using IRON: Recorder, Kept, compile_fused
+@isdefined(IRON_TEST_SETUP) || include("setup.jl")
 
-include("npu_present.jl")
+using IRON: Recorder, Kept, compile_fused
 
 pass_array(T, dims...) = NPUArray{T, length(dims)}(nothing, zeros(T, dims...))
 pass_relu(x) = max(x, zero(x))

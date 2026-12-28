@@ -4,6 +4,8 @@
 #
 #     julia --project=test test/examples.jl
 
+@isdefined(IRON_TEST_SETUP) || include("setup.jl")
+
 using IRON
 using Test
 

@@ -3,6 +3,8 @@
 # have no device buffer behind them, and the checks are on expressions, launches
 # and the generated MLIR.
 
+@isdefined(IRON_TEST_SETUP) || include("setup.jl")
+
 using IRON: Statement, MatMul, Epilogue, nargs, fuse, narrowing
 using IRON: QuantizedMatrix, chunk_columns, chunk_rows, chunked, unchunked, stored_size,
     chunk_storage, chunk_values, operand_family, acctype, core_bytes
@@ -12,20 +14,6 @@ statement(fused, c, a, b, arguments) = Statement(fused, c, MatMul(a, b), collect
 
 import NNlib
 using NNlib: relu
-
-host_array(::Type{T}, dims...) where {T} = NPUArray{T, length(dims)}(nothing, zeros(T, dims...))
-
-# The statements of the products and convolutions of `f()`, as
-# `@device_code_npu` collects them, without running them.
-function statements_of(f)
-    collected = Any[]
-    Base.ScopedValues.with(f, IRON.DEVICE_CODE => collected)
-    statements = Statement[s for run in collected if run isa Vector{Statement} for s in run]
-    # Nothing was computed, and these tests go on with the arrays as they were.
-    foreach(s -> IRON.undefine!(s.dest, nothing), statements)
-    return statements
-end
-launch_ranges(statements) = [launch.statements for launch in last(IRON.schedule(statements))]
 
 # The conversion of a product to `BFloat16`, as a destination of `BFloat16`
 # records it.

@@ -1,34 +1,4 @@
-using IRON
-using IRON: Tile, compile_kernel!, context, memref_type, objectfifo_type, region
-using MLIR: IR
-using MLIR.Dialects: func
-using BFloat16s: BFloat16
-using DLFP8Types: Float8_E4M3FN, Float8_E5M2
-import DLFP8Types, Microfloats
-using Random: Xoshiro
-using Test
-
-# The text of a generated module with its calls of functions of the cores'
-# runtime under the name they are generated with. The verifier of a context
-# here cannot resolve the callee of a `func.call` in a device (see
-# `IRON.EXTERNAL_CALL`), and every core has such a call.
-verifiable(mlir::AbstractString) = replace(mlir, "\"func.call\"" => "\"$(IRON.EXTERNAL_CALL)\"")
-
-# A broadcast expression over a product or a convolution as the array that a
-# function such as `softmax` takes, not computed: `unevaluated.(W * x .+ b)`.
-struct NotComputed{X}
-    x::X
-end
-unevaluated(x) = x
-Base.Broadcast.broadcasted(::typeof(unevaluated), x) = NotComputed(x)
-Base.Broadcast.materialize(u::NotComputed) = IRON.unevaluated_value(u.x)
-
-const Buf = Tile{Int32, Tuple{1024}}
-
-# Whether an NPU is there to run on: the accelerator device of the driver, unless
-# `IRON_TEST_NPU=0` asks to leave it alone.
-npu_present() = get(ENV, "IRON_TEST_NPU", "1") != "0" && isdir("/dev/accel") &&
-    any(startswith("accel"), readdir("/dev/accel"))
+@isdefined(IRON_TEST_SETUP) || include("setup.jl")
 
 # A 7-bit microfloat, for packed storage with a single spare bit per byte.
 Microfloats.@microfloat Float7_E3M3FN exponent = 3 significand = 3 nonfinite = Microfloats.FiniteOnly
@@ -240,15 +210,6 @@ function bad_rank(a::Tile{Float32, Tuple{4, 4}}, b::Tile{Float32, Tuple{4, 4}})
     return nothing
 end
 
-# The design from examples/add_one.jl, which mirrors the Python IRON example that
-# the reference generic.mlir was generated from.
-function add_one(a::Buf, b::Buf)
-    for i in 1:1024
-        b[i] = a[i] + Int32(1)
-    end
-    return nothing
-end
-
 returns_value(a::Buf) = 1
 
 # The checked conversion can throw, which prevents loop promotion. Diagnose
@@ -291,8 +252,6 @@ function is_defined(a::Buf, b::Buf)
 end
 
 # The callee comes from the tile and is unknown at compile time.
-struct Store end
-@noinline (x::Int32)(::Store, b::Buf) = (b[1] = x; nothing)
 const UNKNOWN_FUNCTION_LINE = @__LINE__() + 1
 calls_unknown_function(a::Buf, b::Buf) = (a[1](Store(), b); nothing)
 
@@ -340,9 +299,6 @@ function takes_logarithm!(a::Buf, b::Buf)
 end
 
 # A constructor of which no method takes the arguments.
-struct Halves
-    x::Int16
-end
 constructs_halves!(a::Buf, b::Buf) = (b[1] = Int32(Halves(a[1], a[2]).x); nothing)
 
 # A generated kernel, and a generated helper that is not inlined, each with a loop.
@@ -448,17 +404,6 @@ function copies_until_zero(a::Buf, b::Buf)
     return nothing
 end
 
-# A one-core design running `kernel` on two input tiles and one output tile.
-function kernel_program(kernel, A, B, C; stack_size::Int = 1024)
-    fa, fb, fc = ObjectFifo{A}("a"), ObjectFifo{B}("b"), ObjectFifo{C}("c")
-    rt = Runtime()
-    start!(rt, Worker(kernel, [consumer(fa), consumer(fb), producer(fc)]; stack_size))
-    fill!(rt, producer(fa), 1)
-    fill!(rt, producer(fb), 2)
-    drain!(rt, consumer(fc), 3)
-    return Program(npu2, rt, [A, B, C])
-end
-
 function quotients!(a::Tile{T, Tuple{16}}, b::Tile{T, Tuple{16}}, c::Tile{T, Tuple{16}}) where {T}
     for i in 1:8
         c[i] = a[i] / b[i]
@@ -503,31 +448,6 @@ function add_one_program()
     fill!(rt, producer(of_in), 1)
     drain!(rt, consumer(of_out), 2)
     return Program(npu2, rt, [Buf, Buf])
-end
-
-# Lower `f` on its own into a `func.func` taking plain memrefs, so a test can cover
-# the Julia -> MLIR translation without the surrounding design. The function has to
-# be wrapped in a module before printing: MLIR's printer verifies as it goes, and
-# verifying an operation that is not inside a region reads a null parent.
-function lower(@nospecialize(f), @nospecialize(argtypes))
-    ctx = context()
-    loc = IR.Location(; context = ctx)
-    types = IR.Type[memref_type(ctx, T) for T in argtypes.parameters]
-    block = IR.Block(types, [loc for _ in types])
-    args = IR.Value[IR.argument(block, i) for i in eachindex(types)]
-
-    compile_kernel!(ctx, block, f, argtypes, args)
-    push!(block, func.return_(IR.Value[]; location = loc))
-
-    fn = func.func_(;
-        sym_name = IR.Attribute("kernel"; context = ctx),
-        function_type = IR.FunctionType(types, IR.Type[]; context = ctx),
-        body = region(block),
-        location = loc,
-    )
-    mod = IR.Module(loc)
-    push!(IR.body(mod), fn)
-    return string(IR.Operation(mod))
 end
 
 @testset "IRON.jl" begin
@@ -1574,8 +1494,6 @@ end
     end
 
     @testset "kernels compute the right answer" begin
-        include("jit.jl")
-
         # add_one, run rather than read.
         a = Int32.(1:1024)
         b = zeros(Int32, 1024)

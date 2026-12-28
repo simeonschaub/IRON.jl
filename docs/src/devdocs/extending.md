@@ -379,7 +379,15 @@ julia --project -t4 -e 'using Pkg; Pkg.test()'
 ```
 
 `test/runtests.jl` has the tests of the kernel compiler and includes the files
-below. Those of `test/npu.jl` and the last part of `test/tile.jl` ("tile kernels on
+below. Each of those files also runs alone, in the environment of `test`, which
+is a project of the repository's workspace:
+
+```text
+julia --project=test test/linalg.jl
+```
+
+`test/setup.jl` has what the files share: the packages, `npu_present`, and the
+kernels and helpers that more than one file uses. Those of `test/npu.jl` and the last part of `test/tile.jl` ("tile kernels on
 the NPU") run on an NPU and are left out on a machine without one. The others need no NPU, and
 most of them no toolchain.
 

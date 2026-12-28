@@ -1,12 +1,13 @@
 # Tests that run designs on an NPU: products and convolutions on tile kernels,
 # fused functions and the runtime sequences they are built on, each result
 # against the host. `runtests.jl` includes this file, whose tests run when the
-# machine has an NPU (see
-# `npu_present.jl`), and it also runs on its own:
+# machine has an NPU (see `npu_present` in `setup.jl`), and it also runs on its own:
 #
 #     julia --project=test test/npu.jl
 #
 # The first run compiles the designs, which the on-disk cache then keeps.
+
+@isdefined(IRON_TEST_SETUP) || include("setup.jl")
 
 using IRON
 using IRON: PLANS, shift_round_saturate
@@ -18,7 +19,6 @@ using NNlib: relu, softmax, conv, maxpool
 using Random: Xoshiro
 using Test
 
-include("npu_present.jl")
 # The kernels of functions of numbers, with `test/elementwise.jl`.
 @isdefined(OnElements) || include("core_functions.jl")
 
@@ -959,7 +959,6 @@ if npu_present()
         # in `BFloat16` and the results are compared for equality.
         ints(dims...) = BFloat16.(rand(rng, -4:4, dims...))
         exact(x) = Float32.(Float64.(x))
-        quiet(f) = redirect_stdio(f; stdout = devnull, stderr = devnull)
         # The statements of the products of `f()`, without running them.
         function statements_of(f)
             collected = Any[]
