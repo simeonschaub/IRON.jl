@@ -212,7 +212,6 @@ end
 # What a convolution is as the producer of a `Statement`. Whether its kernels
 # are `flipped` already is part of its kind.
 producer_kind(::Conv) = :conv
-producer_name(::Conv) = "convolution"
 producer_operands(c::Conv) = (c.x, c.w)
 producer_shape(c::Conv) = (size(c.x), size(c.w), c.flipped)
 

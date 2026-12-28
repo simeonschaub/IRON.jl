@@ -186,12 +186,14 @@ end
     @test product === p
     @test length(arguments) == 1 && arguments[1] === bias
     # Its code for a column of a tile of the product: the structured code of `+`
-    # and `relu` for vectors, four vectors to a column.
-    let A = Tile{Float32, Tuple{64, 64, 1}}, E = Tile{BFloat16, Tuple{64, 4, 1}}
-        ir = RegionIR.IR(RegionIR.JuliaInfo, Any[Nothing, A, A, E, Int])
+    # and `relu` for vectors, written out for a column of one vector and in a
+    # loop over those of a longer one.
+    for rows in (16, 64)
+        column, bias_column = Tile{Float32, Tuple{rows, 4}}, Tile{BFloat16, Tuple{rows}}
+        ir = RegionIR.IR(RegionIR.JuliaInfo, Any[Nothing, column, column, Int, Int, bias_column])
         builder = RegionIR.Builder(ir)
-        acc, out, ev, j = RegionIR.arguments(ir, RegionIR.ROOT)[2:end]
-        IRON.column_code!(builder, fused, A, A, E, acc, out, ev, j, Val(64), Float32)
+        acc, out, j, offset, bias_tile = RegionIR.arguments(ir, RegionIR.ROOT)[2:end]
+        IRON.stage_column_code!(builder, fused, acc, out, j, offset, Any[bias_tile])
         RegionIR.return!(builder, RegionIR.Literal(nothing))
         RegionIR.verify(ir; profile = :single_exit)
         kinds = RegionIR.Kind[]
@@ -200,8 +202,9 @@ end
             push!(kinds, RegionIR.kind(ir, op))
             RegionIR.kind(ir, op) in (k"julia.call", k"julia.invoke") && push!(called, something(RegionIR.callee(ir, op)))
         end
-        @test !any(k -> startswith(string(k), "npu.") || startswith(string(k), "scf."), kinds)
-        @test count(==(IRON.vload), called) == 8 && count(==(IRON.vstore!), called) == 4
+        @test !any(k -> startswith(string(k), "npu."), kinds)
+        @test any(k -> startswith(string(k), "scf."), kinds) == (rows > 16)
+        @test count(==(IRON.vload), called) == 2 && count(==(IRON.vstore!), called) == 1
         @test !(relu in called) && !(IRON.inlined_call in called)
     end
 
@@ -363,7 +366,8 @@ end
 
 @testset "softmax in the cores" begin
     using NNlib: softmax
-    using IRON: Unevaluated, ColumnReduction, reduces_columns
+    using IRON: Unevaluated, ColumnReduction
+    reduces_columns(f) = IRON.column_rows(f) > 0
 
     # On host arrays the calls mean what they mean without the macro.
     a, b, e = rand(Float32, 4, 3), rand(Float32, 3, 5), rand(Float32, 4)
@@ -439,7 +443,7 @@ end
         return statement(f[1], host_array(O, M, N), W, b, f[3])
     end
     elements, columns = split_columns(soft(1000).fused)
-    @test string(elements) == "Epilogue(+(x, a1))" && nargs(elements) == 1 && !reduces_columns(elements)
+    @test string(elements) == "Epilogue(+(x, a1))" && nargs(elements) == 1 && IRON.column_rows(elements) == 0
     soft_of(M) = epilogue_of(softmax; M)
     @test string(columns) == string(soft_of(1000)) && nargs(columns) == 0 && IRON.column_rows(columns) == 1000
     @test split_columns(soft_of(100)) === (nothing, soft_of(100))
@@ -1259,7 +1263,7 @@ end
     fused, _, arguments = fuse(lazy.broadcast)
     centered = "-(x, scaled(sum(x), 0.0078125f0))"
     @test string(fused) == "Epilogue(*($centered, normalizer(sum(squared($centered)), 0.0078125f0, 1.0f-5)))"
-    @test isempty(arguments) && IRON.reduces_columns(fused) && IRON.result_eltype(fused, Float32) === Float32
+    @test isempty(arguments) && IRON.column_rows(fused) > 0 && IRON.result_eltype(fused, Float32) === Float32
     @test IRON.column_rows(fused) == 128
 
     # The reciprocal root is the core's instruction for it, and the root a

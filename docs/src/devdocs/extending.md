@@ -230,7 +230,6 @@ each kind, which gives the calls of its tile kernels:
 | Function | Gives |
 |---|---|
 | `producer_kind(lazy)` | a `Symbol`, the `producer` of its stages |
-| `producer_name(lazy)` | what error messages call it |
 | `producer_operands(lazy)` | its two arrays |
 | `producer_shape(lazy)` | the sizes of its stage (`StageInfo.size`) |
 
@@ -262,7 +261,7 @@ dialect" in `test/fuse.jl` does.
 |---|---|---|---|
 | `RECORDED` (`src/fuse/record.jl`) | the type of the lazy expression and its trace: sizes, which arrays are the same, compiled-in numbers | the `Epilogue` of the expression | any new method definition; [`empty_plans!`](@ref) |
 | `EPILOGUES` (`src/fuse/epilogue.jl`) | `Epilogue.key`: the structural hash of the IR with the positions of product and result, the number of arguments and the rows of reduced columns | one `Epilogue` per structure, so as many as the program has distinct fused expressions, whatever the sizes | never in a session: queued statements and the kernels of designs refer to them by key (only the workload that precompiles the package empties it) |
-| `STRUCTURED` (`src/fuse/lower.jl`) | the signature of a call in a map body | its structured code | any new method definition; `empty_plans!` |
+| `STRUCTURED` (`src/compiler/builder.jl`) | the signature of a call in a map body | its structured code | any new method definition; `empty_plans!` |
 | `DesignContext.structured` (`src/compiler/mlir/dataflow.jl`) | a worker's function and its argument types | its structured code | kept only while `generate_mlir` compiles one design |
 | `FUSED_WORLDS` (`src/fuse/epilogue.jl`) | `Epilogue.key` | the world age of the code it calls | any new method definition; [`empty_plans!`](@ref) |
 | `PLANS` (`src/fuse/launch.jl`) | `plan_key`: the kernels of the launch's stages, what tells two launches of their design apart (`stages_key`), the packed weights, the columns of cores, and on a shared design its kernels | a [`TilePlan`](@ref) | `empty_plans!` |

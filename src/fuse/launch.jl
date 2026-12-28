@@ -12,8 +12,7 @@ is an `NPUArray`, or a number that the cores take at run time (see
 
 What a kind of producer defines for its statements to be recorded, laid out and
 run: `producer_kind` (`:matmul` or `:conv`), `producer_operands` (its two
-arrays), `producer_shape` (the `size` attribute of its operation) and
-`producer_name`.
+arrays) and `producer_shape` (the `size` attribute of its operation).
 """
 struct Statement
     fused::Union{Nothing, Epilogue}

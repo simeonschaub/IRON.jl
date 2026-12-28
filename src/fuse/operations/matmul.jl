@@ -230,7 +230,6 @@ end
 
 # What a matrix product is as the producer of a `Statement`.
 producer_kind(::MatMul) = :matmul
-producer_name(::MatMul) = "matrix product"
 producer_operands(p::MatMul) = (p.a, p.b)
 more_operands(p::MatMul) = p.more
 # Whether the first factor is the transpose of what is stored.

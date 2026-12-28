@@ -18,21 +18,6 @@
     return op === nothing ? first_operation(rest...) : op
 end
 
-# The type of `operation_of` for an expression of type `X`, or `Nothing`.
-operation_type(::Type{X}) where {X <: Operation} = X
-operation_type(::Type{Unevaluated{T, N, B}}) where {T, N, B} = operation_type(B)
-operation_type(::Type{ColumnReduction{T, F, X}}) where {T, F, X} = operation_type(X)
-function operation_type(::Type{B}) where {B <: Broadcast.Broadcasted}
-    B isa DataType || return Nothing
-    for A in B.parameters[4].parameters
-        T = operation_type(A)
-        T === Nothing || return T
-    end
-    return Nothing
-end
-operation_type(@nospecialize(T)) = Nothing
-
-
 """
     stage_numbers!(out, x, compiled, R) -> out
 

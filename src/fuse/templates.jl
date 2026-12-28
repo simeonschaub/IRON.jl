@@ -35,6 +35,7 @@ It is replaced by the code of the function before the kernel is analyzed (see
 # Without a function the vectors are only converted, which is faster written
 # out, for up to `UNROLLED_ROWS`.
 const UNROLLED_FUNCTION_ROWS = 16
+const UNROLLED_ROWS = 64
 
 # The code of `stage_column!` for the function `f`, an `Epilogue` or `nothing`,
 # where `b` builds: the vectors of 16 rows of the column, one after another.

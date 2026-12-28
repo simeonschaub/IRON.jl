@@ -70,7 +70,6 @@ reduction_function(f::Epilogue, op::RegionIR.Op) = RegionIR.attributes(f.ir, op)
 # none.
 column_rows(f::Epilogue) = f.rows
 column_rows(::Nothing) = 0
-reduces_columns(f) = column_rows(f) > 0
 
 # The poolings in `f`.
 poolings(f::Epilogue) = filter(op -> is_kind(f, op, k"npu.pool"), f.ops)

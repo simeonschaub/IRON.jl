@@ -228,16 +228,6 @@ lanes of a result on their way to `yout`.
     return Expr(:block, body.args...)
 end
 
-# The lanes of the vectors an object of `X` elements of `T` is copied with: a
-# register's worth if the objects are whole registers, half of one if they are
-# whole halves, and 1, element by element, otherwise.
-function copy_lanes(::Type{T}, X::Integer) where {T}
-    for L in (64 ÷ sizeof(T), 32 ÷ sizeof(T))
-        (L >= 16 && X % L == 0) && return L
-    end
-    return 1
-end
-
 # What the kernel of a convolution says of itself.
 kernel_images(::ConvKernel{G}) where {G} = G
 kernel_output(::ConvKernel{G, D, KS, C, F, O}) where {G, D, KS, C, F, O} = O

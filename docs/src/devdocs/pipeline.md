@@ -328,11 +328,13 @@ are the reference. In outline:
 ## The code of a stage's function
 
 The kernel of a stage is a template with the stage's function in it. Where a
-template applies the function it calls [`stage_column!`](@ref) or a function
-declared with [`@intrinsic`](@ref), with a [`Hole`](@ref) that carries the key
-of the `Epilogue`. The method of `emit_intrinsic!` for it (`src/fuse/lower.jl`)
-builds the code from the `Epilogue`: for each call in the body of an
-`npu.map`, [`apply!`](@ref) takes the structured code of the Julia function
+template applies the function it calls [`stage_column!`](@ref), which
+[`splice_stage!`](@ref) replaces by the code of the `Epilogue` before the
+kernel is analyzed. The kernel of a convolution calls a function declared with
+[`@intrinsic`](@ref) instead, with a [`Hole`](@ref) that carries the key of the
+`Epilogue`, and its method of `emit_intrinsic!` (`src/nn/kernels.jl`) builds the
+code. For each call in the body of an `npu.map`, [`value!`](@ref) has
+[`apply!`](@ref) take the structured code of the Julia function
 for the vector types at hand and copies it in with `RegionIR.inline!`.
 
 The functions of a fused expression are compiled like any kernel, so the same
