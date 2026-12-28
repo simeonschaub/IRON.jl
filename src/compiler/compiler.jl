@@ -1027,6 +1027,52 @@ function innermost_throw(@nospecialize(f), types::Vector{Any}, depth::Int = 0)
     return something(found, here)
 end
 
+# Give each loop over a range with a bound that the core computes and a step that is a power
+# of two above 2, as `for i in 1:16:n`, a counter of its iterations from 0 on, and compute
+# `i` from that in the body. `exclusive_loops!` would make two nested loops of it, as the
+# last increment of `i` could overflow. The compiler of the cores cannot tell from those
+# that a subscript is a multiple of the step, and takes a vector access apart that it cannot
+# tell to be aligned. The iterations of a step above 2 are an `Int`, whatever the bounds
+# are, and a shift counts them for a power of two. The compiler of the cores has no code
+# for the division of an `Int` by another constant.
+function count_iterations!(ir::RegionIR.IR)
+    loops = RegionIR.Op[]
+    RegionIR.walk(ir) do op
+        (RegionIR.kind(ir, op) == k"scf.for" && RegionIR.attributes(ir, op).inclusive) || return
+        counter = first(RegionIR.arguments(ir, RegionIR.region(ir, op, :body)))
+        RegionIR.type(ir, counter) === Int || return
+        lower, upper, step = (RegionIR.known_constant(ir, RegionIR.operand(ir, op, role)) for role in (:lower, :upper, :step))
+        (step !== nothing && something(step) > 2 && ispow2(something(step)) && (lower === nothing || upper === nothing)) && push!(loops, op)
+    end
+    for op in loops
+        lower, upper, step = (RegionIR.operand(ir, op, role) for role in (:lower, :upper, :step))
+        literal(x) = x isa Int ? RegionIR.Literal(x) : x
+        call(b, f, args...; type = Int) = RegionIR.value!(b, k"julia.call", RegionIR.Literal(f), map(literal, args)...; type)
+        b = RegionIR.Builder(ir, RegionIR.before(op))
+        # The bounds are compared once, before the loop. Their distance fits `UInt`.
+        distance = call(b, Base.sub_int, upper, lower)
+        shift = trailing_zeros(something(RegionIR.known_constant(ir, step)))
+        trips = call(b, Base.add_int, call(b, Base.lshr_int, distance, shift), 1)
+        trips = call(b, Core.ifelse, call(b, Base.sle_int, lower, upper; type = Bool), trips, 0)
+
+        body = RegionIR.region(ir, op, :body)
+        counter = first(RegionIR.arguments(ir, body))
+        RegionIR.redefined!(ir, counter)
+        uses = collect(RegionIR.uses(ir, counter))
+        b = RegionIR.Builder(ir, RegionIR.at_start(body))
+        i = call(b, Base.add_int, lower, call(b, Base.mul_int, counter, step))
+        foreach(u -> RegionIR.setoperand!(ir, u, i), uses)
+        for (role, x) in ((:lower, 0), (:upper, trips), (:step, 1))
+            RegionIR.setoperand!(ir, RegionIR.Use(ir, op, role), literal(x))
+        end
+        RegionIR.setattributes!(ir, op; inclusive = false)
+        # What the loop returns is what it carries then, also where it ran no iteration.
+        # This function is internal to RegionIR: checked with 0.1.0 at `666627a`.
+        RegionIR.complete_with_carries!(ir, op)
+    end
+    return ir
+end
+
 function structure_kernel(@nospecialize(f), @nospecialize(argtypes))
     results = RegionIR.code_structured(f, argtypes; profile = :single_exit, interp = IRONInterpreter())
     length(results) == 1 ||
@@ -1036,6 +1082,7 @@ function structure_kernel(@nospecialize(f), @nospecialize(argtypes))
     rettype === Nothing ||
         throw(KernelError("kernel $f must return nothing, got $rettype"))
 
+    count_iterations!(ir)
     # MLIR's `scf.for` is exclusive and signed. Its last increment must fit.
     RegionIR.exclusive_loops!(ir)
     # An empty range can leave the counter undefined. Prune unused results
