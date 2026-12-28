@@ -120,7 +120,7 @@ TileDesign(plans::Vector{CorePlan}; options...) = or_throw(fitted_design(plans; 
 
 """
     fitted_design(plans; rows = false, held = 1, kept = false, cols = CORE_COLUMNS) -> Union{TileDesign, Unfit}
-    fitted_design(kernels; options = TileOptions(), held = 1, kept = false)
+    fitted_design(kernels; options, held = 1, kept = false)
 
 The [`TileDesign`](@ref) whose cores run `plans`, on `cols` columns of the array, or the
 plans of `kernels`, or why it does not fit a core.

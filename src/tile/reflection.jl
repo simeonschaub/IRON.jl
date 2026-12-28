@@ -99,8 +99,9 @@ function launched_calls(f, args::Tuple; grid = nothing)
 end
 
 # The design of `kernels` alone, not compiled.
-kernels_design(kernels::Vector{TileKernel}; options...) = or_throw(fitted_design(kernels; options...))
-function fitted_design(kernels::Vector{TileKernel}; options::TileOptions = TileOptions(), held::Int = 1, kept::Bool = false)
+kernels_design(kernels::Vector{TileKernel}; options::TileOptions = TileOptions(), held::Int = 1, kept::Bool = false) =
+    or_throw(fitted_design(kernels; options, held, kept))
+function fitted_design(kernels::Vector{TileKernel}; options::TileOptions, held::Int = 1, kept::Bool = false)
     plans = fitted_plans(kernels)
     return plans isa Unfit ? plans : fitted_design(plans; rows = over_rows(kernels, options), held, kept, cols = options.columns)
 end

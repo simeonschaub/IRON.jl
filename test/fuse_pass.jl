@@ -515,7 +515,7 @@ end
     # An option that is not given is that of the scope around.
     options(; given...) = IRON.with_options(() -> IRON.with_options(() -> IRON.SCOPE[].options; given...); apart = true)
     @test options(form = nothing).apart === true && options(apart = nothing).apart === nothing
-    @test all(o -> !isequal(usual, IRON.with_options(mode; tiles = IRON.TileOptions(; o...))), ((; rows = false), (; columns = 4)))
+    @test all(o -> !isequal(usual, IRON.with_options(mode; tiles = IRON.TileOptions(; o...))), ((; rows = false), (; columns = 4), (; keep = true), (; unroll = false)))
     IRON.empty_plans!()
     @test !isequal(key, IRON.ListKey(r, nothing))
 end

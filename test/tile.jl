@@ -1783,6 +1783,13 @@ end
         # Without unrolled loops to begin with there is no second build of the same code.
         @test tried(2, false; unroll = false) == (:overflow, [(false, false)])
         @test tried(2, true; unroll = false) == (:built, [(false, false), (false, true)])
+        # What the options say of a design reaches its build.
+        built(kernels, options) = IRON.fitting_design((design; unroll, flags) -> (design.cols, unroll, flags), kernels, false; rows = false, held = 1, kept = false, options)
+        copied = IRON.TileKernel[IRON.tile_kernel(TileKernels.filled_with!, Tuple{nt.TileArray{Float32, 2}, nt.TileArray{Float32, 2}, typeof(nt.Constant((16, 4)))})]
+        for (columns, unroll) in ((8, true), (4, true), (8, false))
+            design, build = built(copied, IRON.TileOptions(; columns, unroll))
+            @test design.cols == columns && build == (columns, unroll, String[])
+        end
         # The code of a kernel is made without them where that is asked for.
         argtypes = Tuple{nt.TileArray{Float32, 2}, nt.TileArray{Float32, 2}, nt.TileArray{Float32, 2}, typeof(nt.Constant(TileKernels.relu_sum)), typeof(nt.Constant((16, 64)))}
         kernel = IRON.tile_kernel(TileKernels.broadcast_of!, argtypes)
@@ -2653,7 +2660,10 @@ if npu_present()
                 y, a, b = NPUArray{T}(undef, size(A)...), NPUArray(A), NPUArray(B)
                 call = IRON.tile_call(TileKernels.broadcast_of!, (y, a, b, nt.Constant(TileKernels.relu_sum), nt.Constant(shape)); grid = (4,))
                 run(unroll) = (quiet(() -> IRON.launch_tiles([call]; options = IRON.TileOptions(; unroll))); Array(y))
-                several, plain = run(true), run(false)
+                several = run(true)
+                IRON.empty_plans!()
+                plain = run(false)
+                @test !first(only(keys(IRON.TILE_DESIGNS)))
                 @test several == max.(A .+ B, zero(T)) && reinterpret(UInt8, several) == reinterpret(UInt8, plain)
             end
         end
@@ -2993,14 +3003,14 @@ if npu_present()
             # that ask for that design only.
             y, x = NPUArray{BFloat16}(undef, 128, 64), NPUArray(zeros(BFloat16, 128, 64))
             kernels = IRON.TileKernel[IRON.analyzed(IRON.tile_call(TileExamples.layernorm!, (y, x)))]
-            design = IRON.compiled_tile_design(kernels)
+            design = IRON.compiled_tile_design(kernels; options = IRON.TileOptions())
             started, finish = Channel{Nothing}(1), Channel{Nothing}(1)
             building = Threads.@spawn IRON.once!(IRON.TILE_DESIGNS, :a_design_being_built; keep = Returns(false)) do
                 put!(started, nothing)
                 take!(finish)
             end
             take!(started)
-            found = Threads.@spawn IRON.compiled_tile_design(kernels)
+            found = Threads.@spawn IRON.compiled_tile_design(kernels; options = IRON.TileOptions())
             @test timedwait(() -> istaskdone(found), 30) === :ok
             put!(finish, nothing)
             wait(building)
@@ -3011,7 +3021,7 @@ if npu_present()
             IRON.empty_plans!()
             @test isempty(IRON.TILE_DESIGNS) && isempty(IRON.MADE_LAUNCHES)
             @npu TileExamples.layernorm!(y, x)
-            @test IRON.compiled_tile_design(kernels) !== design
+            @test IRON.compiled_tile_design(kernels; options = IRON.TileOptions()) !== design
         end
 
         @testset "a launch of too many arrays" begin

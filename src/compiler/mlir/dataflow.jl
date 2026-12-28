@@ -665,7 +665,8 @@ struct DesignContext
     structured::Dict{Tuple{Any, Any}, RegionIR.IR}
     unroll::Bool
 end
-DesignContext(; unroll::Bool = true) = DesignContext(Dict{String, String}(), Dict{Tuple{Any, Any}, RegionIR.IR}(), unroll)
+DesignContext(; unroll::Bool = true) =
+    DesignContext(Dict{String, String}(), Dict{Tuple{Any, Any}, RegionIR.IR}(), unroll)
 
 """
     CoreContext(design, endpoints = Dict())

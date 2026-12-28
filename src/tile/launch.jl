@@ -231,7 +231,7 @@ function same_core_code(a::TileKernel, b::TileKernel)
 end
 
 """
-    compiled_tile_design(kernels; options = TileOptions(), held = 1, kept = false) -> CompiledTileDesign
+    compiled_tile_design(kernels; options, held = 1, kept = false) -> CompiledTileDesign
 
 The design that runs `kernels` (analyzed tile kernels) with the
 [`TileOptions`](@ref) given, compiled, whose memory
@@ -239,7 +239,7 @@ tiles hold `held` tiles of a row (see [`launch_held`](@ref)), and, with `kept`, 
 cores of a column share (see [`launch_kept`](@ref)). A design
 that does not fit a core is an error that names what does not fit.
 """
-function compiled_tile_design(kernels::Vector{TileKernel}; options::TileOptions = TileOptions(), held::Int = 1, kept::Bool = false)
+function compiled_tile_design(kernels::Vector{TileKernel}; options::TileOptions, held::Int = 1, kept::Bool = false)
     return try
         built_tile_design(kernels; options, held, kept, small = true)
     catch e
@@ -266,7 +266,7 @@ function built_tile_design(
     key = (options.unroll, map(kernel_identity, kernels)..., rows, kept, held, options.columns, small)
     # A build takes `aiecc` a while: only the tasks that ask for this design wait for it.
     return once!(TILE_DESIGNS, key) do
-        design, compiled = fitting_design(kernels, small; rows, held, kept, options)
+        design, compiled = fitting_design(compiled_design, kernels, small; rows, held, kept, options)
         CompiledTileDesign(
             design, compiled, shim_columns(compiled.checkpoint.design),
             Dict{UInt, Int}(kernel_identity(k) => i for (i, k) in enumerate(kernels)),
@@ -275,19 +275,21 @@ function built_tile_design(
     end
 end
 
-# The design of `kernels` and its build. Where the code does not fit a core, it is built again
-# with the loops of its broadcasts as they are (see `unroll` of `TileOptions`), which is the code that
-# fit before those loops computed several vectors in an iteration, and then, with `small`, with
-# all of it as small as the compiler makes it, which is slower still.
-function fitting_design(kernels::Vector{TileKernel}, small::Bool; rows::Bool, held::Int, kept::Bool, options::TileOptions)
+# The design of `kernels` and its build, `build(design; unroll, flags)`. Where the code does
+# not fit a core, it is built again with the loops of its broadcasts as they are (see `unroll`
+# of `TileOptions`), which is the code that fit before those loops computed several vectors in
+# an iteration, and then, with `small`, with all of it as small as the compiler makes it, which
+# is slower still.
+function fitting_design(build, kernels::Vector{TileKernel}, small::Bool; rows::Bool, held::Int, kept::Bool, options::TileOptions)
     design = TileDesign(core_plans(kernels); rows, held, kept, cols = options.columns)
-    return design, fitting_build((unroll, flags) -> compiled_design(design; unroll, flags), small, options.unroll)
+    return design, fitting_build((unroll, flags) -> build(design; unroll, flags), small, options.unroll)
 end
 
-# What `build(unroll, flags)` returns for the first of these that fits a core: the code as it is
-# (with unrolled loops if `unroll`), the code without unrolled loops, and with `small` that with `SMALL_CODE_FLAGS`. A core is short of
-# program memory or of stack: unrolled loops are more code and hold more values, so the second
-# build is tried after either, and the flags only for code that is too long.
+# What `build(unroll, flags)` returns for the first of these that fits a core: the code as it
+# is (with unrolled loops if `unroll`), the code without unrolled loops, and with `small` that
+# with `SMALL_CODE_FLAGS`. A core is short of program memory or of stack: unrolled loops are
+# more code and hold more values, so the second build is tried after either, and the flags only
+# for code that is too long.
 # A build that does not fit is kept as such (see `compile`), so only the first launch of a
 # design, in the first process, tries the ones before the one that fits.
 function fitting_build(build, small::Bool, unroll::Bool)
@@ -487,9 +489,8 @@ function new_launch(
     )
     design === nothing && (design = launch_design(stages, arrays, options))
     kinds = stage_kinds(design, stages)
-    # A design can run a launch with or without its memory tiles keeping what
-    # they send again (see `launch_kept`), which is one of the options.
-    key = (kinds, stages_key(stages, arrays), whole_stores, options)
+    # The options chose the design, and its sequences depend on nothing else of them.
+    key = (kinds, stages_key(stages, arrays), whole_stores)
     return @lock design.lock get!(() -> make_launch(design, kinds, stages, arrays; whole_stores), design.sequences, key)
 end
 
@@ -797,7 +798,7 @@ function NPUTile.design(programs...)
         calls, _ = program_stages(program)
         append!(kernels, map(analyzed, calls))
     end
-    return compiled_tile_design(unique(kernel_identity, kernels))
+    return compiled_tile_design(unique(kernel_identity, kernels); options = TileOptions())
 end
 
 function npu_call(f, args::Tuple; grid = nothing, design = nothing)

@@ -352,8 +352,8 @@ besides (`beside`), as a bias, later, and the
 last results are sent on once the memory tile has those of the four cores.
 """
 function groups_time(planning, form::DenseForm, M::Int, K::Int, N::Int, out::Int; kept::Bool, beside::Bool = false)
-    cols = tile_columns(planning)
-    shares = launch_shares(dense_grid(form, M, N, cols); most = cols)
+    most = tile_columns(planning)
+    shares = launch_shares(dense_grid(form, M, N, most); most)
     cols, rounds = length(shares), maximum(share -> share.rounds, shares)
     parts, groups = dense_parts(form, K), cld(cld(N, CORE_ROWS), form.tn)
     rows, columns = parts * form.Kp, groups * form.tn

@@ -124,15 +124,16 @@ launch of all of `members` but the last, if that is known: its tiles are tried f
 as they are often the best ones here, which then leaves out most of the others.
 """
 function fused_launch(planning, members::Vector{StageRead}, infos::Vector{StageInfo}; rows::Union{Nothing, Bool} = nothing, before = nothing)
+    # Whether memory tiles keep the weights is up to all stages of a launch (see `launch_kept`), so
+    # the estimates of several do not count on it.
+    (length(members) > 1 && planning.options.tiles.keep !== false) &&
+        return fused_launch(with_tiles(planning; keep = false), members, infos; rows, before)
     # A core that narrows `Int8` rounds all its results as that does.
     allequal(info -> info.producer === :matmul && info.operands[1] === Int8, infos) ||
         return @refused planning "products of `Int8` share no launch with other stages"
     apart = any(s -> apart_pass(planning, s), members)
     (apart && length(members) > 1) &&
         return @refused planning "a product with a pass over its columns, which is a launch of its own, shares no launch with other stages"
-    # Whether memory tiles keep the weights is up to all stages of a launch (see `launch_kept`), so
-    # the estimates of several do not count on it.
-    length(members) > 1 && (planning = with_tiles(planning; keep = false))
     options, cols = planning.options.tiles, tile_columns(planning)
     kernels_of(calls) = TileKernel[call.kernel for stage in calls for call in stage]
     function launch_calls(limit, common)
@@ -709,13 +710,13 @@ end
 
 # What a plan of the launch `run` on `arrays` is kept under: a plan is one
 # launch of a design (see `stages_key`), so what tells two launches of a
-# design apart tells their plans apart. The options are in it
-# as a whole, so that none is forgotten.
+# design apart tells their plans apart. The options are in it as a whole, so that
+# none is forgotten, with the columns that `run` is made for.
 function plan_key(planning, run::TileRun, arrays::Vector{NPUArray})
     shared = planning.shared
     return (
         :tiles, map(s -> kernel_identity(s.kernel), run.stages), stages_key(run.stages, arrays),
-        map(p -> p isa PackedWeights ? p.kernel : p, run.packed), planning.options,
+        map(p -> p isa PackedWeights ? p.kernel : p, run.packed), with_tiles(planning; columns = run.cols).options,
         shared === nothing ? nothing : map(kernel_identity, shared.design),
     )
 end

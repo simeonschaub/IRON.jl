@@ -2209,10 +2209,12 @@ if npu_present()
                 host = f(map(a -> a isa AbstractArray ? Float32.(a) : a, arrays)...)
                 return host, on_npu(f, arrays...)...
             end
+            used = Ref(Int[]) # the columns of the designs of the last call
             function on_npu(f, arrays...)
                 given = map(a -> a isa AbstractArray ? NPUArray(a) : a, arrays)
                 new = quiet(() -> Array(f(given...)))
                 launches = made_launches()
+                used[] = [key[end - 1] for key in keys(IRON.TILE_DESIGNS)]
                 IRON.empty_plans!()
                 return new, [[IRON.written_kernel(s.kernel.f) for s in l.stages] for l in launches]
             end
@@ -2797,6 +2799,7 @@ if npu_present()
                 host, new, launches = IRON.with_options(() -> both(mlp, arrays...); tiles = IRON.TileOptions(; columns = cols))
                 @test like_host(host, new)
                 @test template in reduce(vcat, launches)
+                @test !isempty(used[]) && all(<=(cols), used[])
             end
             # Convolutions with their functions and pooling, whose weights the
             # host packs before the launch.
