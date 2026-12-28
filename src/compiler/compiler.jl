@@ -108,7 +108,8 @@ const CONVERT_OPS = Dict{Any, Any}(
 State for lowering a kernel. `values` maps RegionIR arguments and results to MLIR
 values. `constants` caches literals by type and value. `indices` caches zero-based
 subscripts. `fifos` names the FIFOs of the worker's endpoints, which a
-[`FifoHandle`](@ref) gives the position of.
+[`FifoHandle`](@ref) gives the position of. `core` is the core that the kernel is
+compiled for, or `nothing` for a kernel compiled on its own (see [`in_core`](@ref)).
 """
 struct KernelContext
     ctx::IR.Context
@@ -119,18 +120,26 @@ struct KernelContext
     constants::IdDict{Tuple{DataType, Any}, IR.Value}
     indices::Dict{Any, IR.Value}
     fifos::Vector{String}
+    core::Union{Nothing, CoreContext}
 end
 
-KernelContext(ctx::IR.Context, ir::RegionIR.IR, fifos::Vector{String} = String[]) = KernelContext(
+KernelContext(ctx::IR.Context, ir::RegionIR.IR, fifos::Vector{String}, core::Union{Nothing, CoreContext}) = KernelContext(
     ctx, ir, Dict{RegionIR.Value, IR.Value}(), IdDict{Tuple{DataType, Any}, IR.Value}(), Dict{Any, IR.Value}(),
-    fifos,
+    fifos, core,
 )
 
 # Nested regions inherit the enclosing block's definitions. Keep local
 # definitions out of sibling regions.
 Base.copy(kc::KernelContext) = KernelContext(
-    kc.ctx, kc.ir, copy(kc.values), copy(kc.constants), copy(kc.indices), kc.fifos
+    kc.ctx, kc.ir, copy(kc.values), copy(kc.constants), copy(kc.indices), kc.fifos, kc.core
 )
+
+"""
+    in_core(kc::KernelContext) -> Bool
+
+Whether the kernel is compiled for a core of a design, and not on its own.
+"""
+in_core(kc::KernelContext) = kc.core !== nothing
 
 """
     KernelError(msg, at = "")
@@ -289,45 +298,26 @@ end
 # precision plus two bits, so rounding twice gives the correctly rounded result of
 # an add, subtract, multiply or divide.
 #
-# This applies to the cores of a design, so only while `generate_mlir` compiles
-# them (`EXTERNAL_FUNCTIONS` is set). A kernel compiled on its own, for the host,
-# keeps `arith`. The host computes that correctly but for the conversion of an
-# integer of more than 24 bits to `BFloat16`, which LLVM makes one through `Float32`,
-# rounded twice.
+# This applies to the cores of a design (see `in_core`). A kernel compiled on its
+# own, for the host, keeps `arith`. The host computes that correctly but for the
+# conversion of an integer of more than 24 bits to `BFloat16`, which LLVM makes one
+# through `Float32`, rounded twice.
 
 const NARROW_FLOATS = (Float16, BFloat16)
 const FLOAT_ARITH = (Base.add_float, Base.sub_float, Base.mul_float, Base.div_float)
 const FLOAT_CONVERSIONS = (Base.fpext, Base.fptrunc, Base.sitofp, Base.uitofp, Base.fptosi, Base.fptoui)
 
-"""
-    EXTERNAL_FUNCTIONS
-
-The functions that the cores of the design being generated call by name, mapped
-to their MLIR function types; `generate_mlir` declares them in the device. It is
-`nothing` while a kernel is compiled outside a design.
-"""
-const EXTERNAL_FUNCTIONS = Base.ScopedValues.ScopedValue{Union{Nothing, Dict{String, String}}}(nothing)
-
-"""
-    SHIFTS_ROUNDED
-
-While the code of a core is generated, whether it has a `vsrs` that shifts, and
-so rounds halves upwards. `nothing` outside of a core.
-"""
-const SHIFTS_ROUNDED = Base.ScopedValues.ScopedValue{Union{Nothing, Base.RefValue{Bool}}}(nothing)
-
 # Make the core that `block` is code of round halves to even from here on (see
-# `rounding_setter`). Nothing in a kernel that is compiled on its own, for the
-# host, and nothing for a device whose setter is not known.
-function round_to_even!(ctx::IR.Context, block::IR.Block, device)
+# `rounding_setter`). Nothing for a device whose setter is not known.
+function round_to_even!(ctx::IR.Context, core::CoreContext, block::IR.Block, device)
     setter = rounding_setter(device)
-    (EXTERNAL_FUNCTIONS[] === nothing || setter === nothing) && return nothing
+    setter === nothing && return nothing
     values = map((ROUNDING_REGISTER, ROUND_TO_EVEN)) do value
         constant = arith.constant(; value = i32(value, ctx), location = loc(ctx))
         push!(block, constant)
         IR.result(constant, 1)
     end
-    return external_call!(ctx, block, setter, IR.Value[values...], nothing)
+    return external_call!(ctx, core.design, block, setter, IR.Value[values...], nothing)
 end
 
 # What a call of such a function is emitted as. It is a `func.call`, but the
@@ -339,12 +329,12 @@ const EXTERNAL_CALL = "iron.external_call"
 # Call the function `name` of the core's runtime with `args`, returning its result
 # of type `result`, or `nothing` for a function without one.
 external_call!(kc::KernelContext, block::IR.Block, name::String, args::Vector{IR.Value}, result) =
-    external_call!(kc.ctx, block, name, args, result)
+    external_call!(kc.ctx, kc.core.design, block, name, args, result)
 function external_call!(
-        ctx::IR.Context, block::IR.Block, name::String, args::Vector{IR.Value},
+        ctx::IR.Context, design::DesignContext, block::IR.Block, name::String, args::Vector{IR.Value},
         result::Union{Nothing, IR.Type},
     )
-    EXTERNAL_FUNCTIONS[][name] = "($(join(string.(IR.type.(args)), ", "))) -> $(something(result, "()"))"
+    design.externals[name] = "($(join(string.(IR.type.(args)), ", "))) -> $(something(result, "()"))"
     op = create_op(
         EXTERNAL_CALL, loc(ctx);
         operands = args, results = result === nothing ? IR.Type[] : IR.Type[result],
@@ -460,7 +450,7 @@ function convert_number!(kc::KernelContext, block::IR.Block, fn, x::IR.Value, T)
         return cast(fn === Base.zext_int ? arith.index_castui : arith.index_cast, x, out)
     end
     # Peano's compiler-rt has no routine for this one.
-    EXTERNAL_FUNCTIONS[] !== nothing && fn in (Base.fptosi, Base.fptoui) && bitwidth(T) == 64 && kernel_error(
+    in_core(kc) && fn in (Base.fptosi, Base.fptoui) && bitwidth(T) == 64 && kernel_error(
         "a core cannot convert a float to a $T, which has 64 bits: convert it to an \
         integer of 32 bits first, as `unsafe_trunc(Int32, x)` does"
     )
@@ -548,7 +538,7 @@ function emit_call!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
         return nothing
     end
 
-    if EXTERNAL_FUNCTIONS[] !== nothing && (fn in FLOAT_ARITH || fn in FLOAT_CONVERSIONS)
+    if in_core(kc) && (fn in FLOAT_ARITH || fn in FLOAT_CONVERSIONS)
         # The value operand: the first of an operation, the second of a conversion
         # `f(T, x)`.
         S = value_type(kc, ops[fn in FLOAT_ARITH ? 1 : 2])
@@ -658,14 +648,14 @@ function emit_scalar!(kc::KernelContext, block::IR.Block, T, fn, ops)
         x = push_result!(block, arith.index_cast(x; out = wide, location = loc(kc.ctx)))
         n = push_result!(block, BIT_COUNTS[fn](x; result = wide, location = loc(kc.ctx)))
         return push_result!(block, arith.index_cast(n; out = index, location = loc(kc.ctx)))
-    elseif fn in FLOAT_COMPARISONS && EXTERNAL_FUNCTIONS[] !== nothing && value_type(kc, ops[1]) in ROUTINE_COMPARED
+    elseif fn in FLOAT_COMPARISONS && in_core(kc) && value_type(kc, ops[1]) in ROUTINE_COMPARED
         return core_comparison!(kc, block, fn, value_type(kc, ops[1]), lookup!(kc, block, ops[1]), lookup!(kc, block, ops[2]))
     elseif fn === Base.max_float || fn === Base.min_float
         return emit_float_order!(kc, block, T, fn === Base.max_float, ops)
     elseif fn === Base.muladd_float
         # A product and a sum, each rounded, as a kernel that says `x * y + z` has.
         x, y, z = (lookup!(kc, block, o) for o in ops)
-        if EXTERNAL_FUNCTIONS[] !== nothing && (T === Float32 || T in NARROW_FLOATS)
+        if in_core(kc) && (T === Float32 || T in NARROW_FLOATS)
             return core_arithmetic!(kc, block, T, Base.add_float, core_arithmetic!(kc, block, T, Base.mul_float, x, y), z)
         end
         return op(arith.addf, op(arith.mulf, x, y), z)
@@ -731,7 +721,7 @@ function emit_float_order!(kc::KernelContext, block::IR.Block, T, largest::Bool,
     I = signed_bits(T)
     bits = mlir_type(kc.ctx, I)
     function compare(fn, a, b)
-        EXTERNAL_FUNCTIONS[] !== nothing && T in ROUTINE_COMPARED && return core_comparison!(kc, block, fn, T, a, b)
+        in_core(kc) && T in ROUTINE_COMPARED && return core_comparison!(kc, block, fn, T, a, b)
         return compare!(kc, block, arith.cmpf, ARITH_OPS[fn][2], a, b)
     end
     select(c, a, b) = push_result!(block, arith.select(c, a, b; result = IR.type(a), location = loc(kc.ctx)))
@@ -799,7 +789,7 @@ function emit_nested_call!(kc::KernelContext, block::IR.Block, ssa, fn, ops)
         KernelError("no lowering registered for $(latest_string(fn)) (the kernel uses its result)")
     )
     values = IR.Value[lookup!(kc, block, o) for (o, T) in zip(ops, types) if !isghost(T)]
-    compile_kernel!(kc.ctx, block, fn, Tuple{types...}, values; kc.fifos)
+    compile_kernel!(kc.ctx, block, fn, Tuple{types...}, values; kc.fifos, kc.core)
     return nothing
 end
 
@@ -980,18 +970,11 @@ function check_region_owners(ir::RegionIR.IR)
     return nothing
 end
 
-# The structured IR of the kernels compiled so far for a design, by function
-# and argument types, while `generate_mlir` compiles its cores; `nothing`
-# outside it. The cores of a design mostly run the same few kernels, and
-# lowering a kernel only reads its IR.
-const STRUCTURED_KERNELS = Base.ScopedValues.ScopedValue{Union{Nothing, Dict{Tuple{Any, Any}, RegionIR.IR}}}(nothing)
-
-# The structured IR of `f` for `argtypes`, ready to lower.
-function structured_kernel(@nospecialize(f), @nospecialize(argtypes))
-    known = STRUCTURED_KERNELS[]
-    known === nothing && return structure_kernel(f, argtypes)
-    return get!(() -> structure_kernel(f, argtypes), known, (f, argtypes))
-end
+# The structured IR of `f` for `argtypes`, ready to lower: made once for the cores
+# of the design of `core`, and anew for a kernel compiled on its own.
+structured_kernel(::Nothing, @nospecialize(f), @nospecialize(argtypes)) = structure_kernel(f, argtypes)
+structured_kernel(core::CoreContext, @nospecialize(f), @nospecialize(argtypes)) =
+    get!(() -> structure_kernel(f, argtypes), core.design.structured, (f, argtypes))
 
 # The call in `ir` that never returns, with the types of its arguments and where
 # it is: what a kernel that always throws has. There may be several, one on each
@@ -1083,7 +1066,7 @@ function structure_kernel(@nospecialize(f), @nospecialize(argtypes))
 end
 
 """
-    compile_kernel!(ctx, block, f, argtypes, args; fifos = String[])
+    compile_kernel!(ctx, block, f, argtypes, args; fifos = String[], core = nothing)
 
 Compile `f` for `argtypes` and emit its body directly into `block`. Supply one
 MLIR value in `args` for each runtime parameter. Singleton arguments such as
@@ -1093,9 +1076,10 @@ every position a [`FifoHandle`](@ref) among them has.
 Kernels communicate through their tiles and must return `nothing`. IRON also
 applies these rules to Julia functions it inlines during lowering.
 
-While `generate_mlir` compiles the cores of a design, scalar float operations that
-the core compiler does not round correctly become calls of compiler-rt routines
-instead (see `emit_core_float!`); a kernel compiled on its own keeps `arith`.
+`core` is the [`CoreContext`](@ref) of the core that the kernel is for. There, scalar
+float operations that the core compiler does not round correctly become calls of
+compiler-rt routines (see `emit_core_float!`); a kernel compiled on its own, without
+a `core`, keeps `arith`.
 
 [`IRONInterpreter`](@ref) applies device semantics during inference. For
 example, a scalar microfloat conversion is reported as unsupported instead of
@@ -1103,10 +1087,10 @@ expanding into the software implementation its package provides.
 """
 function compile_kernel!(
         ctx::IR.Context, block::IR.Block, @nospecialize(f), @nospecialize(argtypes),
-        args::Vector{IR.Value}; fifos::Vector{String} = String[],
+        args::Vector{IR.Value}; fifos::Vector{String} = String[], core::Union{Nothing, CoreContext} = nothing,
     )
-    ir = structured_kernel(f, argtypes)
-    kc = KernelContext(ctx, ir, fifos)
+    ir = structured_kernel(core, f, argtypes)
+    kc = KernelContext(ctx, ir, fifos, core)
     # RegionIR includes `#self#` before the explicit parameters.
     params = RegionIR.arguments(ir, RegionIR.ROOT)
     bound = [i for (i, T) in enumerate(argtypes.parameters) if !isghost(T)]

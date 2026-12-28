@@ -51,10 +51,8 @@ function jit_kernel(@nospecialize(f), @nospecialize(argtypes); core::Bool = fals
     types = IR.Type[memref_type(ctx, T) for T in argtypes.parameters]
     block = IR.Block(types, [loc for _ in types])
     args = IR.Value[IR.argument(block, i) for i in eachindex(types)]
-    externals = Dict{String, String}()
-    Base.ScopedValues.with(IRON.EXTERNAL_FUNCTIONS => core ? externals : nothing) do
-        compile_kernel!(ctx, block, f, argtypes, args)
-    end
+    design = IRON.DesignContext()
+    compile_kernel!(ctx, block, f, argtypes, args; core = core ? IRON.CoreContext(design) : nothing)
     push!(block, func.return_(IR.Value[]; location = loc))
 
     fn = func.func_(;
@@ -72,7 +70,7 @@ function jit_kernel(@nospecialize(f), @nospecialize(argtypes); core::Bool = fals
     if core
         names = ("__truncsfbf2" => "julia__truncsfbf2", "__truncsfhf2" => "julia__gnu_f2h_ieee")
         text = replace(string(IR.Operation(mod)), "\"$(IRON.EXTERNAL_CALL)\"" => "\"func.call\"", names...)
-        declared = join("func.func private @$(replace(name, names...))$type\n" for (name, type) in externals)
+        declared = join("func.func private @$(replace(name, names...))$type\n" for (name, type) in design.externals)
         mod = parse(IR.Module, replace(text, "module {" => "module {\n" * declared; count = 1); context = ctx)
     end
 

@@ -376,8 +376,8 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vsrs), 
     # every core with an SRS to nearest with halves upwards, for all the core
     # rounds. A core without an SRS that shifts sets it back (see
     # `emit_core_body!`).
-    shifted, shift = SHIFTS_ROUNDED[], lookup!(kc, block, ops[3])
-    (shifted === nothing || is_zero_shift(kc, shift)) || (shifted[] = true)
+    shift = lookup!(kc, block, ops[3])
+    (in_core(kc) && !is_zero_shift(kc, shift)) && (kc.core.shifts = true)
     return push_result!(
         block,
         create_op(
