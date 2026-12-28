@@ -12,9 +12,10 @@
 # its counter. Accesses to the same address share a pointer. The addresses are the
 # same as before.
 #
-# A loop with accesses that are a constant apart, as `emit_unrolled!` makes them,
-# keeps its subscripts: it has other work while an address is computed, and with
-# pointers a sum of `BFloat16` lanes took longer.
+# A loop with two accesses to one buffer that are a constant apart keeps all its
+# subscripts: the copies of a body that `emit_unrolled!` makes, and two columns of
+# one tile. Such a loop has other work while an address is computed, and with
+# pointers an unrolled sum of `BFloat16` lanes took longer.
 
 """
     LinearForm(constant, terms)
@@ -102,8 +103,8 @@ struct LaneAccess
 end
 
 # The access that `op` of `body` is, if its address is linear and known to be a
-# multiple of what the vector unit loads at once: a pointer says nothing of an
-# address that is not, which the core compiler has to take apart.
+# multiple of `lane_alignment`. The core compiler takes an access at any other address
+# apart, by its subscripts, and a load or a store through a pointer states the alignment.
 function lane_access(core::CoreContext, op::IR.Operation, body::IR.Block)
     first_index = IR.name(op) == "vector.load" ? 2 : IR.name(op) == "vector.store" ? 3 : return nothing
     type = IR.type(first_index == 2 ? IR.result(op, 1) : IR.operand(op, 1))
@@ -112,7 +113,7 @@ function lane_access(core::CoreContext, op::IR.Operation, body::IR.Block)
 
     tile = IR.operand(op, first_index - 1)
     # A view that a branch gave starts where only its type says (see `view_base`).
-    haskey(core.views, tile) || !occursin("strided<", string(IR.type(tile))) || return nothing
+    haskey(core.views, tile) || !is_strided(tile) || return nothing
     base, start = get(core.views, tile, (tile, 0))
     is_defined_in(base, body) && return nothing
     offset = start isa Int ? LinearForm(start) : linear_form(start, body)
@@ -205,7 +206,7 @@ function start_pointer!(ctx::IR.Context, loop::IR.Operation, base::IR.Value, off
         end
         by = before!(loop, arith.constant(; value = IR.Attribute(factor, index), location = at))
         term = i64(before!(loop, arith.muli(value, by; result = index, location = at)))
-        pointer = before!(loop, pointer_step_op(ctx, IR.Value[pointer, term], typemin(Int32), "i8"))
+        pointer = before!(loop, pointer_step_op(ctx, IR.Value[pointer, term], STEP_OPERAND, "i8"))
     end
     return moved_pointer!(ctx, loop, pointer, bytes)
 end

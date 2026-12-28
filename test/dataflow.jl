@@ -74,6 +74,38 @@ function copies_two!(a::Tile{Int32, Tuple{M, N}}, b, c) where {M, N}
     return nothing
 end
 
+# Vectors of two registers from 64 bytes past a multiple of their size on.
+function copies_wide!(a::Tile{Int32, Tuple{M, N}}, b, c) where {M, N}
+    for i in 17:32:(M - 31)
+        vstore!(vload(Vec{32, Int32}, a, i, 1), c, i, 1)
+    end
+    return nothing
+end
+function copies_wide_cursor!(a, b, c)
+    vstore!(vload(Vec{32, Int32}, IRON.cursor(a, 16)), IRON.cursor(c, 16))
+    return nothing
+end
+function copies_half!(a::Tile{Int32, Tuple{M, N}}, b, c) where {M, N}
+    for i in 1:8:M
+        vstore!(vload(Vec{8, Int32}, a, i, 1), c, i, 1)
+    end
+    return nothing
+end
+
+# A loop that carries a sum next to its pointers, from a column that the core reads, and that
+# loads from a view and stores where it loads.
+function sums_column!(a::Tile{Int32, Tuple{M, N}}, b, c) where {M, N}
+    j = Int(@inbounds b[1, 1])
+    part = IRON.tile_view(Tile{Int32, Tuple{32}}, a, 32)
+    sum = zero(Vec{16, Int32})
+    for i in 1:16:32
+        sum += vload(Vec{16, Int32}, a, i, j)
+        vstore!(vload(Vec{16, Int32}, c, i, 1) + vload(Vec{16, Int32}, part, i), c, i, 1)
+    end
+    vstore!(sum, c, 1, 2)
+    return nothing
+end
+
 # A core program: hold one output tile across `KT` input pairs.
 function accumulate_core(a, b, c, ::Val{KT}) where {KT}
     ct = acquire!(c)
@@ -381,6 +413,15 @@ end
     @test count("llvm.load", ir) == 2 && count(r"\"llvm.store\".*alignment = 64", ir) == 1
 end
 
+@testset "the alignment of accesses through pointers" begin
+    # Of a vector of two registers only one is known to be aligned, in loops and through
+    # cursors, and of a smaller vector its size.
+    for (kernel, bytes) in ((copies_wide!, 64), (copies_wide_cursor!, 64), (copies_half!, 32))
+        ir = core_code(kernel, Tile{Int32, Tuple{128, 2}})
+        @test count(Regex("\"llvm\\.(load|store)\".*alignment = $bytes "), ir) == count(r"llvm\.(load|store)", ir) == 2
+    end
+end
+
 @testset "pointers that loops carry" begin
     T = Tile{Int32, Tuple{32, 4}}
     ir = core_code(adds_columns!, T)
@@ -392,6 +433,10 @@ end
         ir = core_code(kernel, T)
         @test occursin("vector.load", ir) && !occursin("llvm.load", ir)
     end
+    # Pointers for `a`, for the view of it, and one for the load from `c` and the store there.
+    ir = core_code(sums_column!, T)
+    @test occursin(r"iter_args\(.*\) -> \(vector<16xi32>, !llvm.ptr, !llvm.ptr, !llvm.ptr\)", ir)
+    @test count("llvm.load", ir) == 3 && count("llvm.store", ir) == 1
 end
 
 @testset "multi-tile designs" begin
