@@ -29,7 +29,10 @@ lowers `vector.fma` only for f32 at 16 lanes and bf16 at 16 or 32, matching AIE2
 
 Any element type [`mlir_eltype`](@ref) knows is allowed, `BFloat16` and the
 microfloat formats included. A vector of microfloats is its codes, one per byte,
-and the only thing to do with it is to convert it to `BFloat16`.
+and the only thing to do with it is to convert it to `BFloat16`. Lanes of
+`Float16` are loaded, stored and moved only: the vector unit computes with
+`BFloat16` and `Float32`, and arithmetic or a conversion of `Float16` lanes is a
+[`KernelError`](@ref).
 """
 struct Vec{N, T}
     # Never read, and no `Vec` is ever built. The field is here so that `Vec` is not

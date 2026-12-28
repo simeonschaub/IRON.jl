@@ -1623,6 +1623,32 @@ end
         @test_throws "outside 0:16" lower(window_too_far!, Tuple{Tile{Int32, Tuple{64}}})
     end
 
+    @testset "lanes of Float16 are moved and not computed" begin
+        H, F = Tile{Float16, Tuple{32}}, Tile{Float32, Tuple{32}}
+        V = Vec{16, Float16}
+        moved = string(lower((a, o) -> vstore!(vload(V, a, 17), o, 1), Tuple{H, H}))
+        @test occursin("vector<16xf16>", moved)
+        for kernel in (
+                (a, o) -> vstore!(vload(V, a, 1) + vload(V, a, 17), o, 1),
+                (a, o) -> vstore!(vload(V, a, 1) * vload(V, a, 17), o, 1),
+                (a, o) -> vstore!(max(vload(V, a, 1), vload(V, a, 17)), o, 1),
+                (a, o) -> vstore!(muladd(vload(V, a, 1), vload(V, a, 17), vload(V, o, 1)), o, 1),
+            )
+            @test_throws "has none of Float16. Use one of those two types" lower(kernel, Tuple{H, H})
+        end
+        @test_throws IRON.KernelError lower((a, o) -> vstore!(vload(V, a, 1) + vload(V, a, 17), o, 1), Tuple{H, H})
+        # To and from the other floats, and to integers.
+        @test_throws "a conversion of lanes does not compile for Vec{16, Float16}" lower(
+            (a, o) -> vstore!(Vec{16, Float32}(vload(V, a, 1)), o, 1), Tuple{H, F},
+        )
+        @test_throws "a conversion of lanes does not compile for Vec{16, Float16}" lower(
+            (a, o) -> vstore!(V(vload(Vec{16, Float32}, a, 1)), o, 1), Tuple{F, H},
+        )
+        @test_throws "a conversion of lanes does not compile for Vec{16, Float16}" lower(
+            (a, o) -> vstore!(Vec{16, Int16}(vload(V, a, 1)), o, 1), Tuple{H, Tile{Int16, Tuple{32}}},
+        )
+    end
+
     @testset "vector accesses stay in the tile" begin
         T16 = Tile{Int32, Tuple{16}}
         T48 = Tile{Int32, Tuple{4, 8}}

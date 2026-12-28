@@ -72,7 +72,7 @@ dispatch, raises a [`KernelError`](@ref) that names it and the line.
 |---|---|---|
 | `Int8`, `Int16`, `Int32` | `i8`, `i16`, `i32` | |
 | `Float32` | `f32` | |
-| `BFloat16`, `Float16` | `bf16`, `f16` | scalar arithmetic is done in `f32` and rounded once |
+| `BFloat16`, `Float16` | `bf16`, `f16` | scalar arithmetic is done in `f32` and rounded once; lanes of `Float16` are loaded, stored and moved, and nothing computes with them |
 | `Float8_E4M3FN` and the other [microfloats](@ref "Microfloats") | `i8` | stored as bytes, decoded in the kernel |
 | `Packed{F}`, `MX{F}` | `i8` | see [Operands in lower precision](@ref) |
 
