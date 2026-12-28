@@ -655,6 +655,13 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vtransp
     )
 end
 
+emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vjoined), ops) = push_result!(
+    block,
+    create_op("aievec.concat", loc(kc.ctx); operands = IR.Value[lookup!(kc, block, v) for v in ops], results = IR.Type[mlir_type(kc.ctx, T)]),
+)
+emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vhalf), ops) =
+    emit_half!(kc, block, T, lookup!(kc, block, ops[1]), ops[2] === Val(1) ? 0 : 1)
+
 # The first (`index = 0`) or the second half of `source`, a vector of 64 bytes, as a `T`.
 emit_half!(kc::KernelContext, block::IR.Block, @nospecialize(T), source::IR.Value, index::Int) = push_result!(
     block, create_op(

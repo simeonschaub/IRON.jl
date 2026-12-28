@@ -57,8 +57,19 @@ Base.floor(::Vec{N, Float32}) where {N}
 Base.ceil(::Vec{N, Float32}) where {N}
 Base.trunc(::Vec{N, Float32}) where {N}
 Base.exp2(::Vec{N, Float32}) where {N}
+Base.expm1(::Vec{N, Float32}) where {N}
+Base.log(::Vec{N, Float32}) where {N}
+Base.log1p(::Vec{N, Float32}) where {N}
+Base.:^(::Vec{N, Float32}, ::Vec{N, Float32}) where {N}
+Base.sin(::Vec{N, Float32}) where {N}
+Base.sinpi(::Vec{N, Float32}) where {N}
+Base.atan(::Vec{N, Float32}, ::Vec{N, Float32}) where {N}
+Base.sinh(::Vec{N, Float32}) where {N}
+Base.asinh(::Vec{N, Float32}) where {N}
 Base.tanh(::Vec{N, Float32}) where {N}
 IRON.logistic
+IRON.erf
+IRON.erfc
 ```
 
 ## Small matrices

@@ -3,7 +3,7 @@
 # host computes with that of single numbers. `npu.jl` runs both on a core.
 
 using IRON: inverse_sqrt, logistic
-import NNlib
+import NNlib, SpecialFunctions
 
 # A kernel that stores `F` of the first element of its first tile.
 struct Elementwise{F} end
@@ -338,7 +338,7 @@ end
         # A negative power is a reciprocal, which integers do not have.
         @test occursin("vector.fma", lanewise(x -> x^-2, Float32, 16))
         @test_throws "`^` with the negative integer -1 does not compile for Int32 lanes" lanewise(x -> x^-1, Int32, 16)
-        @test_throws "`^` has no method for (Vec{16, Float32}, Float64)" lanewise(x -> x^2.5, Float32, 16)
+        @test_throws "`^` has no method for (Vec{16, Float32}, Rational{Int64})" lanewise(x -> x^(1 // 2), Float32, 16)
         # A power that is a constant of the kernel is known as a literal is.
         @test count("vector.fma", lanewise(x -> x^(2 + 1), Float32, 16)) == 16
     end
@@ -352,8 +352,8 @@ end
     end
 
     @testset "a kernel that always throws" begin
-        @test_throws "always throws: `log` has no method for (Vec{16, Float32})" lanewise(log, Float32, 16)
-        @test_throws "always throws: `sin` has no method for (Vec{32, BFloat16})" lanewise(x -> sin(x) + x, BFloat16, 32)
+        @test_throws "always throws: `cbrt` has no method for (Vec{16, Float32})" lanewise(cbrt, Float32, 16)
+        @test_throws "always throws: `exp10` has no method for (Vec{32, BFloat16})" lanewise(x -> exp10(x) + x, BFloat16, 32)
     end
 
     @testset "signs" begin
@@ -483,7 +483,8 @@ end
             @test occursin("arith.addf", ir) && occursin("arith.subf", ir) && !occursin("math.", ir)
         end
         @test occursin("arith.truncf", lanewise(round, BFloat16, 16))
-        @test_throws "`floor` of BFloat16 lanes is computed as Float32, 16 lanes at a time" lanewise(floor, BFloat16, 32)
+        # 32 lanes are computed as `Float32` in two halves.
+        @test count("arith.truncf", lanewise(floor, BFloat16, 32)) == 2 * count("arith.truncf", lanewise(floor, BFloat16, 16))
     end
 
     @testset "roots, reciprocals and exponentials" begin
@@ -494,7 +495,7 @@ end
         # A reciprocal is there for 32 lanes too, which the vector unit does not compare.
         @test all(N -> !occursin("arith.cmpi", lanewise(inv, Float32, N)), (16, 32))
         @test_throws "`inverse_sqrt` does not compile for Vec{8, Float32}" lanewise(inverse_sqrt, Float32, 8)
-        @test_throws "`sqrt` of BFloat16 lanes is computed as Float32" lanewise(sqrt, BFloat16, 32)
+        @test occursin("vector.fma", lanewise(sqrt, BFloat16, 32))
         # A quotient by a number is one product, and by lanes two more for each
         # step of the reciprocal.
         @test count("vector.fma", lanewise(x -> x / 3, Float32, 16)) == 8
@@ -504,15 +505,108 @@ end
             @test occursin("vector.fma", lanewise(f, Float32, 16))
         end
         @test occursin("arith.truncf", lanewise(tanh, BFloat16, 16))
-        @test_throws "`tanh` of BFloat16 lanes is computed as Float32" lanewise(tanh, BFloat16, 32)
         # `muladd` of plain `Float32` lanes is the product that starts from its
         # third operand.
         @test count("vector.fma", lanewise(x -> muladd(x, x, 1), Float32, 16)) == 8
         @test count("vector.fma", lanewise(x -> fma(2, x, x), Float32, 16)) == 8
         @test logistic(0.0f0) == 0.5f0 && inverse_sqrt(4.0f0) == 0.5f0
-        # NNlib's names of them, which IRON's extension defines for lanes.
+        # NNlib's names of them, which IRON's extension defines for lanes: its `tanh_fast`
+        # is the faster `IRON.fast_tanh`.
         @test lanewise(NNlib.sigmoid, Float32, 16) == lanewise(NNlib.sigmoid_fast, Float32, 16) == lanewise(logistic, Float32, 16)
-        @test lanewise(NNlib.tanh_fast, Float32, 16) == lanewise(tanh, Float32, 16)
+        @test lanewise(NNlib.tanh_fast, Float32, 16) == lanewise(IRON.fast_tanh, Float32, 16)
         @test lanewise(NNlib.relu6, BFloat16, 32) == lanewise(x -> clamp(x, 0, 6), BFloat16, 32)
+    end
+end
+
+# The functions of `src/device/transcendental.jl`, by what they are made of.
+const LOGARITHMS = (log, log2, log10, log1p, expm1)
+const SINES = (sin, cos, tan, sinpi, cospi, x -> +(sincos(x)...))
+const ERROR_FUNCTIONS = (IRON.erf, IRON.erfc, SpecialFunctions.erf, SpecialFunctions.erfc)
+const POWERS = (x -> x^x, x -> x^abs(x))
+const INVERSES = (sinh, cosh, asinh, acosh, atanh, atan, x -> atan(x, x + 1), asin, acos)
+# NNlib's activations that are made of them: those with a method for lanes of
+# their own, and some of those that NNlib's own code gives.
+const ACTIVATIONS = (
+    NNlib.softplus, NNlib.mish, NNlib.gelu_tanh, NNlib.gelu_erf, NNlib.swish, NNlib.elu, NNlib.selu,
+    NNlib.logσ, NNlib.logcosh, NNlib.celu, NNlib.lisht, NNlib.tanhshrink, NNlib.gelu_sigmoid, NNlib.quick_gelu,
+)
+
+@testset "logarithms, sines and their relatives" begin
+    for f in (LOGARITHMS..., SINES..., ERROR_FUNCTIONS..., POWERS..., INVERSES..., ACTIVATIONS...)
+        # Products of limbs for `Float32` lanes; `BFloat16` lanes are computed in one
+        # limb, or as `Float32` and rounded.
+        @test occursin("vector.fma", lanewise(f, Float32, 16))
+        @test occursin("arith.truncf", lanewise(f, BFloat16, 16))
+        # A single number is computed as a lane and read from the vector: no call
+        # of a routine is left.
+        for T in (Float32, BFloat16)
+            ir = elementwise(f, T)
+            @test occursin("vector.fma", ir) && occursin("vector.reduction", ir) && !occursin("call", ir)
+        end
+    end
+    # Functions that a single number already had are computed as lanes too.
+    for f in (exp, exp2, tanh, sqrt, logistic, NNlib.σ, NNlib.sigmoid_fast, NNlib.tanh_fast)
+        @test occursin("vector.reduction", elementwise(f, Float32))
+    end
+    # A power with a float that is a number, of either operand.
+    for f in (x -> x^2.5f0, x -> x^0.5, x -> 2^x, x -> 1.5f0^x), T in (Float32, BFloat16)
+        @test occursin("vector.fma", lanewise(f, T, 16))
+    end
+    for f in (log2, atan, NNlib.mish, x -> x^2.5f0, x -> 1.5f0^x)
+        @test occursin("vector.fma", lanewise(f, BFloat16, 32))
+    end
+    # These have code of their own for `BFloat16` lanes, with fewer products, which 32
+    # lanes take too.
+    for f in (exp, exp2, log, tanh, logistic, NNlib.swish, NNlib.gelu_tanh)
+        products = count("vector.fma", lanewise(f, BFloat16, 16))
+        @test products == count("vector.fma", lanewise(f, BFloat16, 32)) < count("vector.fma", lanewise(f, Float32, 16))
+    end
+
+    # The root of 32 lanes is that of 16 twice, and not that of `Float32` lanes.
+    @test count("vector.fma", lanewise(sqrt, BFloat16, 32)) == 2 * count("vector.fma", lanewise(sqrt, BFloat16, 16))
+    @test_throws "`^` of BFloat16 lanes takes 16 or 32 of them" lanewise(x -> x^2.5f0, BFloat16, 8)
+    @test_throws "`^` of BFloat16 lanes takes 16 or 32 of them" lanewise(x -> 1.5f0^x, BFloat16, 64)
+    for f in (exp, tanh, sqrt, log2), N in (8, 64)
+        @test_throws "takes 16 or 32 of them, and is not for Vec{$N, BFloat16}" lanewise(f, BFloat16, N)
+    end
+
+    # On the host `IRON.erf` is the same polynomials in `Float64`.
+    for x in (-4.0, -1.2, -0.3, 0.0, 1.0e-9, 0.5, 0.999, 1.0, 1.7, 3.5, 3.7, Inf)
+        @test isapprox(IRON.erf(x), SpecialFunctions.erf(x); atol = 2.0e-6, rtol = 2.0e-6)
+        @test isapprox(IRON.erfc(x), SpecialFunctions.erfc(x); atol = 2.0e-6)
+    end
+    @test IRON.erf(0.5f0) isa Float32 && IRON.erf(1) isa Float64 && IRON.erf(-Inf) == -1 && abs(IRON.erf(NaN)) == 1
+    # Not above one where the second polynomial is, by its error.
+    @test all(x -> abs(IRON.erf(x)) <= 1 && 0 <= IRON.erfc(x) <= 2, -3.7:0.001:3.7)
+end
+
+# The polynomials as the source has them, computed in `Float64`, with the error that
+# the comment on each states.
+@testset "coefficients of the functions of lanes" begin
+    relative(f, g, xs) = maximum(abs(f(x) / g(x) - 1) for x in xs)
+    absolute(f, g, xs) = maximum(abs(f(x) - g(x)) for x in xs)
+    p(x, c) = evalpoly(x, reverse(c))
+    steps(low, high) = range(low, high; length = 2000)
+    mantissas = steps(sqrt(0.5) - 1, sqrt(2) - 1)
+    h(a) = 1 / (1 + exp(-a))
+    for (worst, bound) in (
+            (relative(r -> r + r^2 * p(r, IRON.LOG_POLY), log1p, mantissas), 1.4e-6),
+            (relative(r -> r + r^2 * p(r, IRON.SHORT_LOG_POLY), log1p, mantissas), 6.1e-5),
+            (relative(f -> p(f, IRON.EXP2_POLY), exp2, steps(-0.5, 0.5)), 1.0e-5),
+            (relative(f -> f * p(f, IRON.EXPM1_POLY), f -> expm1(f * log(2)), steps(-0.5, 0.5)), 2.5e-8),
+            (relative(f -> f + f^3 * p(f^2, IRON.SIN_POLY), sin, steps(0.001, 1.6)), 1.9e-8),
+            (relative(w -> w + w^3 * p(w^2, IRON.ATAN_POLY), atan, steps(0.001, 1.0)), 1.3e-7),
+            (relative(x -> x * (IRON.ERF_SLOPE + x^2 * p(x^2, IRON.ERF_NEAR)), SpecialFunctions.erf, steps(0.001, 1.0)), 1.0e-7),
+            (absolute(x -> p(x - IRON.ERF_MIDDLE, IRON.ERF_FAR), SpecialFunctions.erf, steps(1.0, 3.6)), 7.9e-7),
+            (relative(x -> x * p(x^2 - IRON.SHORT_TANH_MIDDLE, IRON.SHORT_TANH_POLY), tanh, steps(0.001, 3.48)), 1.3e-3),
+            (relative(a -> p(a - IRON.SHORT_LOGISTIC_MIDDLE, IRON.SHORT_LOGISTIC_POLY), h, steps(0.0, 7.0)), 6.2e-4),
+            (relative(a -> p(a - IRON.SHORT_GELU_MIDDLE, IRON.SHORT_GELU_POLY), a -> h(a * log(2)), steps(0.0, 10.0)), 6.2e-4),
+        )
+        @test worst <= bound
+    end
+    # The limbs of a constant are `BFloat16`s and add up to it.
+    for (x, n) in ((big(pi), 5), (1 / log(big(2)), 3), (log(big(2)) / 128, 2))
+        limbs = IRON.constant_limbs(x, n)
+        @test all(limb -> BFloat16(limb) == limb, limbs) && abs(sum(big, limbs) - x) <= eps(BFloat16(last(limbs)))
     end
 end
