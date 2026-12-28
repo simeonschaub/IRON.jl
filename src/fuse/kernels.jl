@@ -303,7 +303,7 @@ end
 function shared_tiles()
     design = SHARED[]
     design === nothing && return nothing
-    shared = design.tiles::SharedTiles
+    shared = design.tiles
     kernels_now!(shared)
     return shared
 end

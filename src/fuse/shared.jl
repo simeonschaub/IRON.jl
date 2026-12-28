@@ -53,8 +53,8 @@ designs written by hand that are run with [`run!`](@ref).
 struct SharedDesign
     # What tells the design from every other of the session.
     id::Int
-    # Its tile kernels, a `SharedTiles`.
-    tiles::Any
+    # Its tile kernels.
+    tiles::SharedTiles
 end
 
 Base.show(io::IO, d::SharedDesign) = print(io, "IRON.SharedDesign of ", length(d.tiles.kernels), " tile kernels")
@@ -185,5 +185,5 @@ code that the functions of its tile kernels have now, which it is compiled of.
 function shared_mode()
     design = SHARED[]
     design === nothing && return nothing
-    return (design.id, kernels_now!(design.tiles)::Vector{UInt})
+    return (design.id, kernels_now!(design.tiles))
 end
