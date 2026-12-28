@@ -377,6 +377,20 @@ if npu_present()
             end
         end
 
+        @testset "roots of BFloat16 lanes at zeros, infinities and below floatmin" begin
+            tiny = reinterpret.(BFloat16, UInt16[0x0001, 0x007f, 0x8001])
+            x = BFloat16[0, -0.0, Inf, -Inf, NaN, tiny..., floatmin(BFloat16), floatmax(BFloat16), -floatmax(BFloat16), 1, -1, 0.5, 2, 4]
+            root = only(on_lanes(((x, y) -> sqrt(x),), 16, x, x))
+            bits(v) = reinterpret.(UInt16, v)
+            host(f, lanes) = BFloat16.(f.(Float32.(x[lanes])))
+            normal = [9, 10, 12, 14, 15, 16]
+            # The root of a zero, of an infinity and of a number below `floatmin` is the operand.
+            same = [1, 2, 3, 6, 7, 8]
+            @test bits(root[same]) == bits(x[same])
+            @test all(isnan, root[[4, 5, 11, 13]])
+            @test root[normal] == host(sqrt, normal)
+        end
+
         # The core compiler converts no fewer than 16 lanes of 8 bits.
         @testset "8 lanes to and from 8 bits" begin
             signed8(x, y) = x % Int8
