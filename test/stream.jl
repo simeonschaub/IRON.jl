@@ -111,6 +111,18 @@ end
 IRON._bo_sync_to_device(b::FakeBuffer) = (copyto!(b.memory, b.host); b.to_device += 1; nothing)
 IRON._bo_sync_from_device(b::FakeBuffer) = (copyto!(b.host, b.memory); b.from_device += 1; nothing)
 
+# A buffer object that notes when it is destroyed: its address, and whether its memory is mapped then.
+mutable struct EndedBuffer <: IRON.SimulatedBuffer
+    log::Vector{Tuple{UInt, Bool}}
+    address::UInt
+    destroyed::Bool
+end
+function IRON._bo_destroy!(b::EndedBuffer)
+    b.destroyed || push!(b.log, (b.address, is_mapped(b.address)))
+    b.destroyed = true
+    return nothing
+end
+
 function fake_array(x::Vector{Int32})
     data = copy(x)
     a = IRON.NPUArray{Int32, 1}(FakeBuffer(fill(typemin(Int32), length(x)), data, 0, 0), data)
@@ -603,6 +615,39 @@ end
         @test IRON.map_large_pages(2^50) === nothing
     end
 
+    @testset "a buffer in large pages that the GC ends" begin
+        ended = Tuple{UInt, Bool}[]
+        function dropped()
+            p = IRON.map_large_pages(IRON.LARGE_PAGE)
+            p === nothing && return nothing
+            bo = EndedBuffer(ended, UInt(p), false)
+            # As the wrapper of XRT's buffer object has a finalizer.
+            finalizer(IRON._bo_destroy!, bo)
+            IRON.SharedBuffer(bo; mapping = (p, IRON.LARGE_PAGE))
+            return UInt(p)
+        end
+        addresses = filter(!isnothing, [dropped() for _ in 1:3])
+        foreach(_ -> GC.gc(true), 1:3)
+        # Each buffer object is destroyed once, while its memory is mapped.
+        @test sort(ended) == [(p, true) for p in sort(addresses)]
+        @test !any(is_mapped, addresses)
+    end
+
+    @testset "a launch with two arrays of one buffer" begin
+        a, b, seen = fake_array(x0), fake_array(x0), Ref{Any}()
+        # Without an array for the second buffer of the design.
+        uses = Union{Nothing, IRON.ArrayUse}[
+            IRON.ArrayUse(a, true, false), nothing, IRON.ArrayUse(reshape(a, length(x0), 1), false, true), IRON.ArrayUse(b, true, false),
+        ]
+        start(_, bos) = (seen[] = bos; (fake_start(FakeContext(), () -> nothing; slow = false, fail = false, on_wait = Returns(nothing)), Any[]))
+        work = IRON.submit_run!(Returns(nothing), start, FakeContext(), uses; reason = "failed")
+        @test [(use.buffer === a.shared, use.reads, use.writes) for use in work.uses] == [(true, true, true), (false, true, false)]
+        @test seen[][1] === seen[][3] === a.shared.bo && seen[][2] === nothing && seen[][4] === b.shared.bo
+        @test a.shared.writer === work && b.shared.readers == [work]
+        IRON.synchronize()
+        @test isempty(IRON.UNFINISHED)
+    end
+
     @testset "run counts" begin
         a, first_design, second_design = fake_array(x0), FakeContext(), FakeContext()
         local value, elapsed
@@ -761,11 +806,19 @@ if npu_present()
             foreach(_ -> GC.gc(true), 1:2)
             @test !ended[]
             empty!(IRON.LOST)
-            # The memory goes with the buffer, after its buffer object.
+            # The memory goes with the buffer.
             big = NPUArray(zeros(Int32, rows))
             p = UInt(pointer(big.data))
             finalize(big.shared)
             @test !is_mapped(p) skip = !large_pages_given()
+            # The GC ends many buffers while runs use others.
+            for k in 1:20
+                foreach(_ -> NPUArray(fill(Int32(k), rows)), 1:4)
+                used = NPUArray(repeat(x0 .+ Int32(k), rows ÷ length(x0)))
+                IRON.run!(one, part(used), c; async = true)
+                GC.gc(true)
+                @test Array(c) == x0 .+ k .+ 1
+            end
         end
 
         @testset "designs closed with runs under way" begin

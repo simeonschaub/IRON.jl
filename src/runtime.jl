@@ -25,6 +25,9 @@ end
 
 _bo_map(bo::Bo) = XRT.XRTWrap.map(bo)
 
+# Destroy the buffer object, as its finalizer does, which does nothing afterwards.
+_bo_destroy!(bo::Bo) = (XRT.XRTWrap.CxxWrap.CxxWrapCore.delete(bo); nothing)
+
 _bo_sync_to_device(bo::Bo) = (XRT.XRTWrap.sync!(bo, _TO_DEVICE); nothing)
 _bo_sync_to_device(::Nothing) = nothing
 _bo_sync_from_device(bo::Bo) = (XRT.XRTWrap.sync!(bo, _FROM_DEVICE); nothing)
@@ -37,8 +40,8 @@ struct OpenDesign
     context::XRT.XRTWrap.HwContext
     kernel::XRT.XRTWrap.Kernel
     # The instruction buffers on this context, by the `CompiledProgram` or
-    # `Sequence` whose instructions they hold. Weak: a sequence that nothing else
-    # refers to gives its buffer up to the GC.
+    # `Sequence` whose instructions they hold. Weak: the buffer of a sequence that
+    # the GC has collected goes when the design next uploads instructions, or closes.
     instructions::WeakKeyDict{Any, Bo}
 end
 
@@ -764,8 +767,8 @@ end
 # The kernel of the open design of `owner` (a `CompiledProgram` or one of its
 # `Sequence`s) and the buffer of the owner's instructions on it, uploaded once
 # for each time that the design is opened.
-function kernel_and_instructions!(c::CompiledProgram, owner::Union{CompiledProgram, Sequence})
-    design = open!(c)
+function kernel_and_instructions!(owner::Union{CompiledProgram, Sequence})
+    design = open!(compiled(owner))
     return design.kernel, get!(() -> upload_instructions(design.kernel, owner.insts), design.instructions, owner)
 end
 
@@ -914,8 +917,8 @@ function check_buffers(uses)
     return nothing
 end
 
-design(c::CompiledProgram) = c
-design(s::Sequence) = s.design
+compiled(c::CompiledProgram) = c
+compiled(s::Sequence) = s.design
 
 # Submit a run of the instructions of `owner`, a design or one of its sequences,
 # and without `async` wait for it. `uses` has an `ArrayUse` for each host buffer
@@ -928,11 +931,10 @@ function launch_instructions!(
     )
     check_buffers(uses)
     check_host_access()
-    c = design(owner)
-    prepare() = kernel_and_instructions!(c, owner)
+    prepare() = kernel_and_instructions!(owner)
     # The run keeps the sequence, whose instruction buffer goes with it.
     start((kernel, instr), bos) = (start_run(kernel, instr, length(owner.insts), bos), Any[kernel, instr, owner])
-    work = submit_run!(prepare, start, c, uses; reason, flush_all = sync)
+    work = submit_run!(prepare, start, compiled(owner), uses; reason, flush_all = sync)
     async && return nothing
     finish!(work; throw = true)
     sync && foreach(use -> use === nothing || host_sync!(use.array), uses)

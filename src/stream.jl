@@ -135,8 +135,8 @@ abstract type SimulatedBuffer end
     SharedBuffer
 
 What the arrays of one buffer share (an [`NPUArray`](@ref), its `reshape`s, and
-the arrays that `unsafe_wrap` gives of the same memory): the buffer object;
-whether the buffer is of the memory of an `Array` of the user's; why its
+the arrays that `unsafe_wrap` gives of the same memory): the buffer object; the
+memory that IRON mapped for it, if it did; whether the buffer is of the memory of an `Array` of the user's; why its
 contents are not defined, if they are not, with the work whose error that is,
 if it is one's; whether a lost run may still write it; which side has written
 it since the caches were synced; and the unfinished work that writes it last
@@ -171,13 +171,12 @@ function SharedBuffer(bo; wrapped::Bool = false, memory::NTuple{2, UInt} = (UInt
 end
 
 # End a buffer whose memory IRON mapped, when the GC finds no array of it and no
-# work that uses it. The driver keeps the pages of a buffer over a pointer pinned
-# until the buffer object is freed (`amdxdna_gem_ubuf_obj_free`), and does not
-# read the address again, so either order is safe. The buffer object ends first
-# so that unmapping gives the pages back at once. If the GC has ended the buffer
-# object before, `finalize` does nothing.
+# work that uses it. The driver has the memory until the buffer object is destroyed,
+# so that comes first. It is not left to the finalizer of the buffer object, which
+# the GC may run later than this one: `finalize` does nothing for an object that the
+# GC has found dead. That finalizer then has nothing left to destroy.
 function end_buffer!(shared::SharedBuffer)
-    finalize(shared.bo)
+    _bo_destroy!(shared.bo)
     unmap(shared.mapping...)
     return nothing
 end
