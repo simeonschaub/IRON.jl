@@ -488,11 +488,16 @@ function new_launch(
     )
     design === nothing && (design = launch_design(stages, arrays))
     kinds = stage_kinds(design, stages)
-    # A design can run a launch with or without its memory tiles keeping what
-    # they send again (see `launch_kept`), which is a switch of the scope.
-    key = (kinds, stages_key(stages, arrays), whole_stores, tile_switches())
+    key = launch_key(stages, arrays, whole_stores)
     return @lock design.lock get!(() -> make_launch(design, kinds, stages, arrays; whole_stores), design.sequences, key)
 end
+
+# What the launch of `stages` on `arrays` is kept under by its design. Two kernels of one kind may load
+# and store other tiles (see `SAME_PROGRAM`), so the kernels tell launches apart and not their kinds. A
+# design can run a launch with or without its memory tiles keeping what they send again (see
+# `launch_kept`), which is a switch of the scope.
+launch_key(stages::Vector{TileStage}, arrays::Vector{NPUArray}, whole_stores::Bool) =
+    (map(s -> kernel_identity(s.kernel), stages), stages_key(stages, arrays), whole_stores, tile_switches())
 
 # What tells apart two launches of the same kernels on `arrays` of the same
 # kinds: the tiles of each stage, its integers, among them the number of its
