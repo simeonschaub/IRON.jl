@@ -820,6 +820,14 @@ if npu_present()
             @test c[33:48] == BFloat16.(b .>> 1)
         end
 
+        @testset "products keep their low bits next to a narrowing" begin
+            a = Int16.(-3200:101:3163)
+            b = Int32[-70000, -32769, -32768, -32767, -129, -1, 0, 1, 127, 128, 255, 32766, 32767, 32768, 65535, 70000]
+            c = run_on_npu(squares_and_limits!, a, b, Tile{Int16, Tuple{80}}; stack_size = 4096)
+            @test c[1:64] == a .* a
+            @test c[65:80] == clamp.(b, Int16)
+        end
+
         @testset "narrowed lanes that are converted to floats" begin
             # `aie-opt` of mlir-aie 1.5.0 converts the lanes from before the
             # narrowing, unless IRON hides the narrowing from it.
