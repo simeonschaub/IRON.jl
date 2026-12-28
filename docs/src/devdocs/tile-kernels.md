@@ -132,6 +132,15 @@ where the load is afterwards.
 [`@device_code_tiles`](@ref) says of a load that it was moved, and of one that
 is still in a loop that does not change its tile, why.
 
+### Fills that nothing reads
+
+A kernel makes the tile that it puts parts into with `zeros`. `drop_fills!`
+(`src/tile/fills.jl`) makes a tile without contents of it if every element is
+replaced before it is read. It goes through the kernel once for every iteration of
+its loops, and notes the elements that `nputile.insert` has replaced in each tile
+that was filled. Loops whose range is not constant may run or not, and a kernel
+of more than `MOST_PASSES` steps is left as it is.
+
 ## The code of a core
 
 A core has three streams: its own (`OWN_STREAM`: loads whose index depends on

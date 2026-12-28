@@ -238,8 +238,20 @@ memory of `acc`. `nt.extract` gives a part where it is in its tile, and
 `nt.insert` into a tile that is not used afterwards writes into it, and a
 broadcast that is only inserted is computed in the part it is inserted into,
 also where that part is rows of the tile, which are not contiguous.
+A tile that a kernel makes to put parts into starts as `zeros`:
+
+```julia
+columns = zeros(BFloat16, M, N)
+for j in 1:N
+    columns = nt.insert(columns, (1, j), column(j))
+end
+```
+
+A core writes these zeros only if something may read one of them: where every
+element is replaced before, which the compiler finds for loops with constant
+ranges, the tile starts without contents.
 The report of [`IRON.@device_code_tiles`](@ref) names every copy a core does
-make, and the line that makes it necessary.
+make and the line that makes it necessary, and every tile that is filled.
 
 **Broadcasts that follow each other are one loop.** A kernel may name its
 intermediate results:
@@ -258,7 +270,7 @@ tiles, numbers, parts and `nt.insert` of their results between them, so the
 two halves of a tile may be written as they read best:
 
 ```julia
-both = nt.insert(nt.insert(nt.Tile{Float32}(undef, 2R, C), (1, 1), a .+ b), (2, 1), (a .- b) .* w)
+both = nt.insert(nt.insert(zeros(Float32, 2R, C), (1, 1), a .+ b), (2, 1), (a .- b) .* w)
 ```
 
 is one loop that stores every vector where it belongs in `both`. An operand
@@ -537,11 +549,11 @@ Julia's functions that change an array also change a tile: `dest .= f.(a)`,
 
 !!! warning "Allowed for now, and discouraged"
     Changing a tile in place may be restricted in a future version. Prefer
-    the value forms (`dest = f.(a)`, `c = muladd(a, b, c)`, `fill(x, dims...)`):
-    they cost nothing extra where an operand is not used afterwards. A
-    function of your own that changes a tile can start from `copy(tile)`,
-    which a core does not copy either where `tile` is not used afterwards:
-    `attend_block` of `examples/tile_attention.jl` is written that way.
+    the value forms (`dest = f.(a)`, `c = muladd(a, b, c)`, `fill(x, dims...)`,
+    `t = nt.insert(t, (i, j), x)`): they cost nothing extra where an operand
+    is not used afterwards. A function of your own that changes a tile can
+    start from `copy(tile)`, which a core does not copy either where `tile` is
+    not used afterwards.
 
 ## Differences from cuTile.jl
 

@@ -146,6 +146,7 @@ using .NPUTile: decoded, mac_decoded!, mac_code!, mac_work, layout_work, in_bloc
 include("tile/dialect.jl")
 include("tile/broadcasts.jl")
 include("tile/analysis.jl")
+include("tile/fills.jl")
 include("tile/arguments.jl")
 include("tile/lower.jl")
 include("tile/motion.jl")
