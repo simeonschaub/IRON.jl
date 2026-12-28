@@ -9,6 +9,7 @@
 
 using IRON
 import IRON.NPUTile as nt
+using IRON: ArrayUse
 using BFloat16s: BFloat16
 using NNlib: NNlib, conv, relu
 using Random: Xoshiro
@@ -110,6 +111,18 @@ end
 IRON._bo_sync_to_device(b::FakeBuffer) = (copyto!(b.memory, b.host); b.to_device += 1; nothing)
 IRON._bo_sync_from_device(b::FakeBuffer) = (copyto!(b.host, b.memory); b.from_device += 1; nothing)
 
+# A buffer object that notes when it is destroyed: its address, and whether its memory is mapped then.
+mutable struct EndedBuffer <: IRON.SimulatedBuffer
+    log::Vector{Tuple{UInt, Bool}}
+    address::UInt
+    destroyed::Bool
+end
+function IRON._bo_destroy!(b::EndedBuffer)
+    b.destroyed || push!(b.log, (b.address, is_mapped(b.address)))
+    b.destroyed = true
+    return nothing
+end
+
 function fake_array(x::Vector{Int32})
     data = copy(x)
     a = IRON.NPUArray{Int32, 1}(FakeBuffer(fill(typemin(Int32), length(x)), data, 0, 0), data)
@@ -122,7 +135,7 @@ syncs(a) = (a.shared.bo.to_device, a.shared.bo.from_device)
 # Submit a run on `context` that computes `f.(from)` into `to`.
 function fake_run!(f, context, to, from; slow = false, fail = false, on_wait = Returns(nothing), prepare = Returns(nothing))
     start(_, (out, in)) = (fake_start(context, () -> (out.memory .= f.(in.memory)); slow, fail, on_wait), Any[])
-    return IRON.submit_run!(prepare, start, context, Any[to, from], [true, false], [false, true]; reason = "the fake run did not complete")
+    return IRON.submit_run!(prepare, start, context, [ArrayUse(to, false, true), ArrayUse(from, true, false)]; reason = "the fake run did not complete")
 end
 
 # Two launches with a buffer in common, each a design and the arrays it reads and
@@ -365,7 +378,7 @@ end
         # submission of another.
         a = fake_array(x0)
         w = fetch(Threads.@spawn fake_run!(add_one, FakeContext(), fake_array(), a; slow = true))
-        end!(w.run)
+        end!(w.job.run)
         @test !IRON.isdone(w)
         fake_run!(add_one, one, fake_array(), a)
         @test IRON.isdone(w)
@@ -464,7 +477,7 @@ end
         armed = Ref(true)
         w = fake_run!(add_one, one, b, a; slow = true, on_wait = () -> armed[] && (armed[] = false; throw(InterruptException())))
         @test_throws InterruptException fill!(a, 0)
-        @test !IRON.isdone(w) && w in IRON.UNFINISHED && !w.run.released && b.shared.undefined === nothing
+        @test !IRON.isdone(w) && w in IRON.UNFINISHED && !w.job.run.released && b.shared.undefined === nothing
         @test Array(b) == x0 .+ 1
         # So does a copy that is interrupted.
         armed = Ref(true)
@@ -503,7 +516,7 @@ end
         fake_run!(add_one, one, d, a)
         @test all(==(1), Array(d))
         # It is kept with all it uses, and never released.
-        @test w in IRON.LOST && w.run isa FakeRun && !w.run.released && length(w.buffers) == 2 && !isempty(w.keep)
+        @test w in IRON.LOST && w.job.run isa FakeRun && !w.job.run.released && length(w.uses) == 2 && !isempty(w.keep)
         empty!(IRON.LOST)
     end
 
@@ -518,7 +531,7 @@ end
         # Runs may take longer together than one is waited for: here each ends 0.3 s
         # after the one before it.
         runs = [stuck; [fake_run!(add_one, two, fake_array(), a; slow = true) for _ in 1:3]]
-        ender = Threads.@spawn foreach(w -> (sleep(0.3); end!(w.run)), runs)
+        ender = Threads.@spawn foreach(w -> (sleep(0.3); end!(w.job.run)), runs)
         IRON.finish_at_exit(; seconds = 0.9)
         @test all(IRON.isdone, runs)
         wait(ender)
@@ -526,7 +539,7 @@ end
         broken = fake_run!(add_one, one, fake_array(), a; on_wait = () -> throw(InterruptException()))
         @test !IRON.isdone(broken)
         @test IRON.finish_at_exit() === nothing && !IRON.isdone(broken)
-        broken.run.on_wait = Returns(nothing)
+        broken.job.run.on_wait = Returns(nothing)
         IRON.synchronize()
     end
 
@@ -570,7 +583,7 @@ end
         a, b = IRON.NPUArray{Int32, 1}(nothing, copy(x0)), fake_array()
         first_data = a.data
         start(_, _) = (fake_start(one, () -> (b.shared.bo.memory .= first_data .+ 1); slow = true, fail = false, on_wait = Returns(nothing)), Any[])
-        w = IRON.submit_run!(Returns(nothing), start, one, Any[a, b], [false, true], [true, false]; reason = "it failed")
+        w = IRON.submit_run!(Returns(nothing), start, one, [ArrayUse(a, true, false), ArrayUse(b, false, true)]; reason = "it failed")
         IRON.rotate!(a)
         # The host writes the spare while the run reads the first.
         @test a.data !== first_data && a.data == x0
@@ -600,6 +613,39 @@ end
         end
         # More than there are addresses for.
         @test IRON.map_large_pages(2^50) === nothing
+    end
+
+    @testset "a buffer in large pages that the GC ends" begin
+        ended = Tuple{UInt, Bool}[]
+        function dropped()
+            p = IRON.map_large_pages(IRON.LARGE_PAGE)
+            p === nothing && return nothing
+            bo = EndedBuffer(ended, UInt(p), false)
+            # As the wrapper of XRT's buffer object has a finalizer.
+            finalizer(IRON._bo_destroy!, bo)
+            IRON.SharedBuffer(bo; mapping = (p, IRON.LARGE_PAGE))
+            return UInt(p)
+        end
+        addresses = filter(!isnothing, [dropped() for _ in 1:3])
+        foreach(_ -> GC.gc(true), 1:3)
+        # Each buffer object is destroyed once, while its memory is mapped.
+        @test sort(ended) == [(p, true) for p in sort(addresses)]
+        @test !any(is_mapped, addresses)
+    end
+
+    @testset "a launch with two arrays of one buffer" begin
+        a, b, seen = fake_array(x0), fake_array(x0), Ref{Any}()
+        # Without an array for the second buffer of the design.
+        uses = Union{Nothing, IRON.ArrayUse}[
+            IRON.ArrayUse(a, true, false), nothing, IRON.ArrayUse(reshape(a, length(x0), 1), false, true), IRON.ArrayUse(b, true, false),
+        ]
+        start(_, bos) = (seen[] = bos; (fake_start(FakeContext(), () -> nothing; slow = false, fail = false, on_wait = Returns(nothing)), Any[]))
+        work = IRON.submit_run!(Returns(nothing), start, FakeContext(), uses; reason = "failed")
+        @test [(use.buffer === a.shared, use.reads, use.writes) for use in work.uses] == [(true, true, true), (false, true, false)]
+        @test seen[][1] === seen[][3] === a.shared.bo && seen[][2] === nothing && seen[][4] === b.shared.bo
+        @test a.shared.writer === work && b.shared.readers == [work]
+        IRON.synchronize()
+        @test isempty(IRON.UNFINISHED)
     end
 
     @testset "run counts" begin
@@ -663,7 +709,7 @@ if npu_present()
         foreach(design -> IRON.run!(design, a, b), designs)
 
         @testset "$name on $(second === :long ? "one design" : "two designs")" for second in (:long, :one), (name, launches) in hazards(second)
-            launch!(design, from, to) = IRON.launch_design!(designs[design], Any[from, to], [false, true], [true, false])
+            launch!(design, from, to) = IRON.launch_instructions!(designs[design], [ArrayUse(from, true, false), ArrayUse(to, false, true)])
             # Other numbers every time: what a launch before left is not right. Without
             # the wait across designs, the NPU gets some of them wrong, not all.
             @test all(seed -> in_order(launch!, NPUArray, 1024, launches, seed), 1:100)
@@ -752,26 +798,34 @@ if npu_present()
             @test ended[]
             # What a lost run may still use stays.
             ended, run = drop!()
-            buffers = copy(run.buffers)
+            uses = copy(run.uses)
             IRON.synchronize()
-            append!(run.buffers, buffers)
-            empty!(buffers)
+            append!(run.uses, uses)
+            empty!(uses)
             push!(IRON.LOST, run)
             foreach(_ -> GC.gc(true), 1:2)
             @test !ended[]
             empty!(IRON.LOST)
-            # The memory goes with the buffer object, which is ended once.
+            # The memory goes with the buffer.
             big = NPUArray(zeros(Int32, rows))
             p = UInt(pointer(big.data))
-            finalize(big.shared.bo)
+            finalize(big.shared)
             @test !is_mapped(p) skip = !large_pages_given()
+            # The GC ends many buffers while runs use others.
+            for k in 1:20
+                foreach(_ -> NPUArray(fill(Int32(k), rows)), 1:4)
+                used = NPUArray(repeat(x0 .+ Int32(k), rows ÷ length(x0)))
+                IRON.run!(one, part(used), c; async = true)
+                GC.gc(true)
+                @test Array(c) == x0 .+ k .+ 1
+            end
         end
 
         @testset "designs closed with runs under way" begin
             copyto!(a, x0)
             foreach(_ -> IRON.run!(long, a, b; async = true), 1:5)
             IRON.close_design!(long)
-            @test all(w -> w.context !== long, IRON.UNFINISHED)
+            @test all(w -> !IRON.runs_on(w, long), IRON.UNFINISHED)
             @test Array(b) == steps.(x0)
             # It opens again, and `run!` waits by default.
             IRON.run!(long, b, c)
@@ -795,11 +849,11 @@ if npu_present()
             w.cause = "it was given up on"
             push!(IRON.LOST, w)
             IRON.close_design!(design)
-            @test design.kernel !== nothing
+            @test design.open !== nothing
             @test_throws "Restart Julia" IRON.run!(design, a, b)
             empty!(IRON.LOST)
             IRON.close_design!(design)
-            @test design.kernel === nothing
+            @test design.open === nothing
         end
 
         @testset "a process ends with runs under way" begin

@@ -17,7 +17,7 @@ isdir("/dev/accel") && !isempty(readdir("/dev/accel")) && error("hide the device
 # The functions of IRON that open the device or launch on it get methods
 # here that do neither. Each of them takes the place of a method of IRON only
 # while it has the signature and the keywords of that method.
-const REPLACED = (:_npu_empty, :_npu_wrap, :launch_design!, :run_sequence!)
+const REPLACED = (:_npu_empty, :_npu_wrap, :launch_instructions!)
 signatures(name::Symbol) = Set((m.sig, sort!(Base.kwarg_decl(m))) for m in methods(getfield(IRON, name)))
 const SIGNATURES = Dict(name => signatures(name) for name in REPLACED)
 
@@ -25,15 +25,8 @@ const SIGNATURES = Dict(name => signatures(name) for name in REPLACED)
     _npu_empty(::Type{T}, dims::Dims{N}) where {T, N} = NPUArray{T, N}(nothing, zeros(T, dims))
     _npu_wrap(A::Array{T, N}) where {T, N} =
         NPUArray{T, N}(SharedBuffer(nothing; wrapped = true, memory = memory_range(A)), reshape(A, size(A)), A)
-    function launch_design!(
-            c::CompiledProgram, arrays::Vector{Any}, writes::AbstractVector{Bool}, reads::AbstractVector{Bool};
-            sync::Bool = false, async::Bool = true, reason::AbstractString = LAUNCH_FAILED,
-        )
-        check_host_access()
-        return nothing
-    end
-    function run_sequence!(
-            s::Sequence, arrays::AbstractVector, writes::AbstractVector{Bool}, reads::AbstractVector{Bool};
+    function launch_instructions!(
+            owner::Union{CompiledProgram, Sequence}, uses::AbstractVector;
             sync::Bool = false, async::Bool = true, reason::AbstractString = LAUNCH_FAILED,
         )
         check_host_access()

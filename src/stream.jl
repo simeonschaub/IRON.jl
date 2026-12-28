@@ -41,6 +41,42 @@ const IN_SYNC = 0x00
 const HOST_NEWER = 0x01
 const DEVICE_NEWER = 0x02
 
+# A run on the NPU.
+mutable struct DeviceRun
+    # The device's handle of the run (an `XRT.Run`); `nothing` once the run has
+    # ended and is released.
+    run::Any
+    # What the run's hardware context is: the `CompiledProgram` it runs on.
+    const context::Any
+    # When the run started (`time_ns`).
+    const started::UInt64
+end
+
+# Work on the host that comes after other work. `W` is `Work`, which is defined
+# after this as it names it.
+mutable struct HostWork{W}
+    # The function it calls, with no arguments; `nothing` once it has ended.
+    f::Any
+    # The unfinished work it comes after.
+    deps::Vector{W}
+end
+
+# An array that a launch uses and whether the launch reads and writes it.
+struct ArrayUse
+    # An `NPUArray`.
+    array::Any
+    reads::Bool
+    writes::Bool
+end
+
+# A buffer that a piece of work uses and whether the work reads and writes it.
+struct BufferUse
+    # A `SharedBuffer`, which is defined after `Work` as it names it.
+    buffer::Any
+    reads::Bool
+    writes::Bool
+end
+
 """
     Work
 
@@ -50,32 +86,21 @@ finish. It holds what it uses until then, so that no buffer is freed while a run
 reads or writes it.
 """
 mutable struct Work
-    # The device's handle of the run (an `XRT.Run`), `nothing` for host work and
-    # once the run has finished.
-    run::Any
-    # What the run's hardware context is: the `CompiledProgram` it runs on.
-    # `nothing` for host work.
-    context::Any
-    # Host work: the function it calls, with no arguments. `nothing` for a run.
-    host::Any
-    # The buffers it uses (each a `SharedBuffer`), and whether it writes and reads
-    # each. It stores all of a buffer that it writes and does not read.
-    buffers::Vector{Any}
-    writes::Vector{Bool}
-    reads::Vector{Bool}
+    # What kind it is, with what only that kind has.
+    const job::Union{DeviceRun, HostWork{Work}}
+    # The buffers it uses, each once. It stores all of a buffer that it writes
+    # and does not read.
+    const uses::Vector{BufferUse}
     # The unfinished work that writes what it reads: if one fails, so does this.
     inputs::Vector{Work}
     # What else is to stay alive until it finishes: the kernel, the instruction
     # buffer.
-    keep::Vector{Any}
-    # Host work: the unfinished work it comes after.
-    deps::Vector{Work}
-    stream::Any
+    const keep::Vector{Any}
+    # The `Stream` that it was submitted to.
+    const stream::Any
     # Why the buffers it writes have no defined contents if it fails.
-    reason::String
-    # When the run started (`time_ns`).
-    started::UInt64
-    lock::ReentrantLock
+    const reason::String
+    const lock::ReentrantLock
     @atomic done::Bool
     # If it failed: what is said of the buffers it was to store into, and what
     # went wrong, here or in the work whose result it read.
@@ -89,18 +114,18 @@ mutable struct Work
     lost::Bool
 end
 
-function Work(run, context, host, buffers, writes, reads, inputs, keep, deps, stream, reason)
-    return Work(
-        run, context, host, buffers, writes, reads, inputs, keep, deps, stream, reason, time_ns(), ReentrantLock(),
-        false, nothing, "", nothing, false, false,
-    )
-end
+Work(job, uses, inputs, keep, stream, reason) =
+    Work(job, uses, inputs, keep, stream, reason, ReentrantLock(), false, nothing, "", nothing, false, false)
+
+is_run(w::Work) = w.job isa DeviceRun
+# Whether `w` is a run on the hardware context `context`.
+runs_on(w::Work, context) = (job = w.job; job isa DeviceRun && job.context === context)
 
 isdone(w::Work) = @atomic :acquire w.done
 
 # In one line: what a work holds leads to all other work.
 Base.show(io::IO, w::Work) =
-    print(io, "IRON.Work(", w.context === nothing ? "for the host" : "a run", ", ", !isdone(w) ? "unfinished" : something(w.failure, "finished"), ")")
+    print(io, "IRON.Work(", is_run(w) ? "a run" : "for the host", ", ", !isdone(w) ? "unfinished" : something(w.failure, "finished"), ")")
 
 # A stand-in for a buffer object in tests, which runs no device: a subtype is all they
 # have, with methods of `_bo_sync_to_device` and `_bo_sync_from_device`.
@@ -110,8 +135,8 @@ abstract type SimulatedBuffer end
     SharedBuffer
 
 What the arrays of one buffer share (an [`NPUArray`](@ref), its `reshape`s, and
-the arrays that `unsafe_wrap` gives of the same memory): the buffer object;
-whether the buffer is of the memory of an `Array` of the user's; why its
+the arrays that `unsafe_wrap` gives of the same memory): the buffer object; the
+memory that IRON mapped for it, if it did; whether the buffer is of the memory of an `Array` of the user's; why its
 contents are not defined, if they are not, with the work whose error that is,
 if it is one's; whether a lost run may still write it; which side has written
 it since the caches were synced; and the unfinished work that writes it last
@@ -128,6 +153,9 @@ mutable struct SharedBuffer
     # The memory of a wrapped buffer, from its first byte up to the one after its
     # last: another wrapped buffer may be of the same memory.
     const memory::NTuple{2, UInt}
+    # The memory that IRON mapped for the buffer (large pages) and its size in
+    # bytes, which `end_buffer!` gives back; `nothing` for any other buffer.
+    const mapping::Union{Nothing, Tuple{Ptr{Cvoid}, Int}}
     undefined::Union{Nothing, String}
     failed::Union{Nothing, Work}
     lost::Bool
@@ -136,8 +164,22 @@ mutable struct SharedBuffer
     readers::Vector{Work}
 end
 
-SharedBuffer(bo; wrapped::Bool = false, memory::NTuple{2, UInt} = (UInt(0), UInt(0))) =
-    SharedBuffer(bo, wrapped, memory, nothing, nothing, false, IN_SYNC, nothing, Work[])
+function SharedBuffer(bo; wrapped::Bool = false, memory::NTuple{2, UInt} = (UInt(0), UInt(0)), mapping = nothing)
+    shared = SharedBuffer(bo, wrapped, memory, mapping, nothing, nothing, false, IN_SYNC, nothing, Work[])
+    mapping === nothing || finalizer(end_buffer!, shared)
+    return shared
+end
+
+# End a buffer whose memory IRON mapped, when the GC finds no array of it and no
+# work that uses it. The driver has the memory until the buffer object is destroyed,
+# so that comes first. It is not left to the finalizer of the buffer object, which
+# the GC may run later than this one: `finalize` does nothing for an object that the
+# GC has found dead. That finalizer then has nothing left to destroy.
+function end_buffer!(shared::SharedBuffer)
+    _bo_destroy!(shared.bo)
+    unmap(shared.mapping...)
+    return nothing
+end
 
 # Whether two ranges of memory, each from a first byte up to the one after its
 # last, have a byte in common.
@@ -212,16 +254,17 @@ end
 # Whether unfinished work uses the buffer of `st`.
 busy(st::SharedBuffer) = @lock STATE_LOCK (prune!(st); st.writer !== nothing || !isempty(st.readers))
 
-# The unfinished work that a use of `buffers` comes after: their
-# writers, and of those it writes, their readers. With `STATE_LOCK` held.
-function dependencies(buffers, writes)
+# The unfinished work that `uses` come after: the writers of their buffers, and
+# of those they write, their readers. With `STATE_LOCK` held.
+function dependencies(uses)
     isempty(UNFINISHED) && return Work[]
     deps = Work[]
-    for (st, w) in zip(buffers, writes)
+    for use in uses
+        st = use.buffer::SharedBuffer
         prune!(st)
         st.writer === nothing || push!(deps, st.writer)
-        w && append!(deps, st.readers)
-        st.wrapped && overlapping!(deps, st, w)
+        use.writes && append!(deps, st.readers)
+        st.wrapped && overlapping!(deps, st, use.writes)
     end
     return unique!(deps)
 end
@@ -230,48 +273,42 @@ end
 # has too, as `unsafe_wrap` makes them of memory it is given again: what writes
 # it, and for a use that writes (`write`), what reads it.
 function overlapping!(deps::Vector{Work}, st::SharedBuffer, write::Bool)
-    for work in UNFINISHED, (other, written) in zip(work.buffers, work.writes)
-        (other !== st && other.wrapped && (write || written) && overlap(st.memory, other.memory)) && push!(deps, work)
+    for work in UNFINISHED, use in work.uses
+        other = use.buffer::SharedBuffer
+        (other !== st && other.wrapped && (write || use.writes) && overlap(st.memory, other.memory)) && push!(deps, work)
     end
     return deps
 end
 
-# The buffers that `arrays` are on, each once, and whether `writes` and `reads` say
-# that one of its arrays is written and read.
-function merged_buffers(arrays, writes, reads)
-    if !any(isnothing, arrays)
-        buffers = Any[shared_buffer(a) for a in arrays]
-        allunique(buffers) && return buffers, writes, reads
-    end
-    buffers, merged_writes, merged_reads = Any[], Bool[], Bool[]
-    for (a, w, r) in zip(arrays, writes, reads)
-        a === nothing && continue
-        st = shared_buffer(a)
-        i = findfirst(s -> s === st, buffers)
+# The buffers that the arrays of `uses` are on, each once, read and written if
+# one of its arrays is. `nothing` among `uses` stands for no array.
+function merged_uses(uses)
+    merged = BufferUse[]
+    for use in uses
+        use === nothing && continue
+        st = shared_buffer(use.array)
+        i = findfirst(m -> m.buffer === st, merged)
         if i === nothing
-            push!(buffers, st)
-            push!(merged_writes, w)
-            push!(merged_reads, r)
+            push!(merged, BufferUse(st, use.reads, use.writes))
         else
-            merged_writes[i] |= w
-            merged_reads[i] |= r
+            merged[i] = BufferUse(st, merged[i].reads | use.reads, merged[i].writes | use.writes)
         end
     end
-    return buffers, merged_writes, merged_reads
+    return merged
 end
 
-# The unfinished writers of those of `buffers` that `reads` says are read.
-# With `STATE_LOCK` held.
-inputs(buffers, reads) = isempty(UNFINISHED) ? Work[] :
-    unique!(Work[st.writer for (st, r) in zip(buffers, reads) if r && st.writer !== nothing])
+# The unfinished writers of the buffers that `uses` read. With `STATE_LOCK` held.
+inputs(uses) = isempty(UNFINISHED) ? Work[] :
+    unique!(Work[use.buffer.writer for use in uses if use.reads && use.buffer.writer !== nothing])
 
 # Record the new `work` in its buffers and in its stream. With
 # `STATE_LOCK` held.
 function register!(work::Work)
-    for (st, w, r) in zip(work.buffers, work.writes, work.reads)
-        if w
+    for use in work.uses
+        st = use.buffer::SharedBuffer
+        if use.writes
             # What stores all of a buffer defines it.
-            r || undefine!(st, nothing)
+            use.reads || undefine!(st, nothing)
             st.writer = work
             empty!(st.readers)
         else
@@ -300,7 +337,7 @@ device may still be running it.
 function finish!(w::Work; throw::Bool = false)
     if !isdone(w)
         # The device has finished the runs of the context that came before.
-        w.context === nothing || finish_before!(w)
+        is_run(w) && finish_before!(w)
         @lock w.lock isdone(w) || complete!(w)
     end
     throw && report!(w)
@@ -333,7 +370,7 @@ failure_error(w::Work) = ErrorException("IRON: $(w.failure)")
 function finish_before!(w::Work)
     earlier = @lock STATE_LOCK begin
         i = something(findfirst(x -> x === w, UNFINISHED), 1)
-        i == 1 ? Work[] : filter(x -> x.context === w.context, UNFINISHED[1:(i - 1)])
+        i == 1 ? Work[] : filter(x -> runs_on(x, w.job.context), UNFINISHED[1:(i - 1)])
     end
     foreach(finish!, earlier)
     return nothing
@@ -342,14 +379,15 @@ end
 # What `finish!` does with the lock of `w` held. If the wait is interrupted, nothing
 # is recorded. Ctrl-C is held off while the end of the work is.
 function complete!(w::Work)
-    wrong = w.host === nothing ? wait_run!(w) : finish_host!(w)
+    job = w.job
+    wrong = job isa DeviceRun ? wait_run!(w, job) : finish_host!(w, job)
     ended = time_ns()
     disable_sigint() do
         # The run is released first, as it refers to the buffers: once its end is
         # recorded, they may be freed.
-        run = w.run
-        if !w.lost && run !== nothing
-            w.run = nothing
+        if job isa DeviceRun && !w.lost && job.run !== nothing
+            run = job.run
+            job.run = nothing
             run_release!(run)
         end
         @lock STATE_LOCK record_end!(w, wrong, ended)
@@ -359,12 +397,12 @@ end
 
 # Wait for the run of `w`, and return what went wrong, if anything. An error of the
 # wait is the run's, which is lost unless it has ended.
-function wait_run!(w::Work)
+function wait_run!(w::Work, job::DeviceRun)
     try
-        return run_wait(w.run)
+        return run_wait(job.run)
     catch err
         err isa InterruptException && rethrow()
-        w.lost = !has_ended(w.run)
+        w.lost = !has_ended(job.run)
         return sprint(showerror, err)
     end
 end
@@ -380,19 +418,19 @@ end
 
 # Do the host work `w` once what it comes after has finished, and return what went
 # wrong, if anything. If its inputs failed it is not done, and fails with them.
-function finish_host!(w::Work)
-    foreach(finish!, w.deps)
+function finish_host!(w::Work, job::HostWork)
+    foreach(finish!, job.deps)
     (isempty(w.cause) && all(input -> input.failure === nothing, w.inputs)) || return nothing
-    @lock STATE_LOCK foreach(sync_to_host!, w.buffers)
+    @lock STATE_LOCK foreach(use -> sync_to_host!(use.buffer), w.uses)
     try
-        w.host()
+        job.f()
         return nothing
     catch err
         err isa InterruptException && rethrow()
         return sprint(showerror, err)
     finally
-        @lock STATE_LOCK for (st, written) in zip(w.buffers, w.writes)
-            written && (st.newer = HOST_NEWER)
+        @lock STATE_LOCK for use in w.uses
+            use.writes && (use.buffer.newer = HOST_NEWER)
         end
     end
 end
@@ -400,7 +438,8 @@ end
 # Record that `w` has ended, at the time `ended`, and what went `wrong`, if
 # anything: in its buffers, its stream and the counts. With `STATE_LOCK` held.
 function record_end!(w::Work, wrong, ended::UInt64)
-    w.host === nothing && add_seconds!(w.started, ended)
+    job = w.job
+    job isa DeviceRun && add_seconds!(job.started, ended)
     if wrong !== nothing
         w.cause, w.root = wrong, w
         w.failure = "$(w.reason): $wrong"
@@ -410,7 +449,8 @@ function record_end!(w::Work, wrong, ended::UInt64)
         i === nothing || ((w.cause, w.root) = (w.inputs[i].cause, w.inputs[i].root))
         isempty(w.cause) || (w.failure = "$(w.reason), as a launch whose result it reads failed: $(w.cause)")
     end
-    for (st, written) in zip(w.buffers, w.writes)
+    for use in w.uses
+        st, written = use.buffer::SharedBuffer, use.writes
         # Of a buffer that later work writes, that work says what it holds, unless
         # this one may still write it.
         last = st.writer === w
@@ -420,7 +460,7 @@ function record_end!(w::Work, wrong, ended::UInt64)
         # stored into one is synced here, whichever wait finished the run. Until
         # then the host keeps the rule not to write the array, so no line of its
         # caches is dirty.
-        if written && st.wrapped && w.host === nothing && !w.lost
+        if written && st.wrapped && job isa DeviceRun && !w.lost
             _bo_sync_from_device(st.bo)
             last && st.newer == DEVICE_NEWER && (st.newer = IN_SYNC)
         end
@@ -429,9 +469,9 @@ function record_end!(w::Work, wrong, ended::UInt64)
     end
     filter!(x -> x !== w, UNFINISHED)
     filter!(x -> x !== w, w.stream.pending)
-    w.host = nothing
-    w.deps = w.inputs = Work[]
-    w.lost ? push!(LOST, w) : foreach(empty!, (w.keep, w.buffers))
+    job isa HostWork && ((job.f, job.deps) = (nothing, Work[]))
+    w.inputs = Work[]
+    w.lost ? push!(LOST, w) : foreach(empty!, (w.keep, w.uses))
     @atomic :release w.done = true
     return nothing
 end
@@ -468,7 +508,8 @@ function finished_now(w::Work)
     isdone(w) && return true
     trylock(w.lock) || return false
     try
-        return isdone(w) || (w.host === nothing ? run_finished(w.run) : all(isdone, w.deps))
+        job = w.job
+        return isdone(w) || (job isa DeviceRun ? run_finished(job.run) : all(isdone, job.deps))
     finally
         unlock(w.lock)
     end
@@ -479,7 +520,7 @@ end
 function wait_host!(then, st::SharedBuffer, write::Bool)
     while true
         deps = @lock STATE_LOCK begin
-            found = dependencies((st,), (write,))
+            found = dependencies((BufferUse(st, !write, write),))
             isempty(found) && then()
             found
         end
@@ -493,7 +534,7 @@ wait_host!(st::SharedBuffer, write::Bool) = wait_host!(Returns(nothing), st, wri
 
 # Wait for the unfinished runs on `context`.
 function finish_context!(context)
-    runs = @lock STATE_LOCK filter(w -> w.context === context, UNFINISHED)
+    runs = @lock STATE_LOCK filter(w -> runs_on(w, context), UNFINISHED)
     foreach(finish!, runs)
     return nothing
 end
@@ -501,7 +542,7 @@ end
 # Fail if a lost run used `context`: the NPU may be stuck in it. It is not closed
 # and opened again, as that would free what the run may still use.
 function check_context(context)
-    i = @lock STATE_LOCK findfirst(w -> w.context === context, LOST)
+    i = @lock STATE_LOCK findfirst(w -> runs_on(w, context), LOST)
     i === nothing || error(
         "IRON: this design cannot run any more, as the NPU may still be running a launch of it that \
         could not be waited for: $(LOST[i].cause). Restart Julia to use it again"
@@ -520,7 +561,7 @@ const EXIT_SECONDS = 10.0
 function finish_at_exit(; seconds = EXIT_SECONDS)
     deadline = time() + seconds
     try
-        runs = @lock STATE_LOCK filter(w -> w.host === nothing, UNFINISHED)
+        runs = @lock STATE_LOCK filter(is_run, UNFINISHED)
         while !isempty(runs) && time() < deadline
             i = findfirst(finished_now, runs)
             if i === nothing
@@ -541,35 +582,36 @@ end
 # --- submitting -------------------------------------------------------------------
 
 """
-    submit_run!(prepare, start, context, arrays, writes, reads; reason, flush_all = false) -> Work
+    submit_run!(prepare, start, context, uses; reason, flush_all = false) -> Work
 
-Submit a run on the hardware context `context` that uses the buffers of `arrays`
-(`nothing` for none), writing those for which `writes` is `true` and reading those
-for which `reads` is: one that it writes and does not read, it stores all of.
+Submit a run on the hardware context `context` that uses the arrays of `uses`,
+an `ArrayUse` for each buffer of the design in their order or `nothing` for no
+array: an array that it writes and does not read, it stores all of.
 Unfinished work that it depends on (it reads or writes what that writes, or writes
 what that reads) is waited for first, unless it is a run on the same context, which
 the device runs first. That what it reads has defined contents is checked then, and
 that no lost run may still write what it writes, or used the context.
 `prepare()` is called with `DEVICE_LOCK` held, to open the design;
 `start(prepared, bos)` with the buffers locked too, to start the run on the
-buffer objects `bos` (in the order of `arrays`, `nothing` for none) and return it
+buffer objects `bos` (in the order of `uses`, `nothing` for none) and return it
 with a `Vector{Any}` of what else it is to keep alive. Buffers the host has written since
 are synced to the device first, and all of them with `flush_all`.
 """
-function submit_run!(prepare, start, context, arrays, writes, reads; reason::AbstractString, flush_all::Bool = false)
+function submit_run!(prepare, start, context, uses; reason::AbstractString, flush_all::Bool = false)
     s = stream()
     reap!(s)
-    buffers, written, read = merged_buffers(arrays, writes, reads)
+    merged = merged_uses(uses)
+    arrays = Any[use === nothing ? nothing : use.array for use in uses]
     arguments = Any[a === nothing ? nothing : buffer(a) for a in arrays]
     # The arrays of the host's own memory, which it writes and reads without telling.
     wrapped = Any[a for a in arrays if a !== nothing && is_wrapped(a)]
-    others() = filter!(d -> d.context !== context, dependencies(buffers, written))
+    others() = filter!(d -> !runs_on(d, context), dependencies(merged))
     function check_uses()
         check_context(context)
-        for (a, w, r) in zip(arrays, writes, reads)
-            a === nothing && continue
-            w && check_memory(a)
-            r && check_defined(a)
+        for use in uses
+            use === nothing && continue
+            use.writes && check_memory(use.array)
+            use.reads && check_defined(use.array)
         end
         return nothing
     end
@@ -578,7 +620,8 @@ function submit_run!(prepare, start, context, arrays, writes, reads; reason::Abs
     function start_now(prepared)
         isempty(others()) || return nothing
         check_uses()
-        for st in buffers
+        for use in merged
+            st = use.buffer::SharedBuffer
             (st.newer == HOST_NEWER || flush_all) && _bo_sync_to_device(st.bo)
             st.newer == HOST_NEWER && (st.newer = IN_SYNC)
         end
@@ -589,13 +632,11 @@ function submit_run!(prepare, start, context, arrays, writes, reads; reason::Abs
         flush_all || foreach(a -> _bo_sync_to_device(a.shared.bo), wrapped)
         run, keep = start(prepared, arguments)
         count_run!(context)
-        for (st, w) in zip(buffers, written)
-            w && (st.newer = DEVICE_NEWER)
+        for use in merged
+            use.writes && (use.buffer.newer = DEVICE_NEWER)
         end
         push!(keep, arrays)
-        return register!(
-            Work(run, context, nothing, buffers, written, read, inputs(buffers, read), keep, Work[], s, reason)
-        )
+        return register!(Work(DeviceRun(run, context, time_ns()), merged, inputs(merged), keep, s, reason))
     end
     while true
         # Waiting on the host holds no lock.
@@ -629,13 +670,10 @@ in the meantime (see `rotate!`). It is called again if it was interrupted.
 function defer_host!(f, from, to; reason::AbstractString)
     check_memory(to)
     s = stream()
-    arrays = Any[from, to]
-    buffers, written, read = merged_buffers(arrays, [false, true], [true, false])
+    uses = merged_uses((ArrayUse(from, true, false), ArrayUse(to, false, true)))
     work = @lock STATE_LOCK begin
-        deps = dependencies(buffers, written)
-        work = Work(
-            nothing, nothing, f, buffers, written, read, inputs(buffers, read), Any[arrays], deps, s, reason,
-        )
+        job = HostWork{Work}(f, dependencies(uses))
+        work = Work(job, uses, inputs(uses), Any[from, to], s, reason)
         st = shared_buffer(from)
         st.undefined === nothing || ((work.cause, work.root) = (st.undefined, st.failed === nothing ? nothing : st.failed.root))
         register!(work)
