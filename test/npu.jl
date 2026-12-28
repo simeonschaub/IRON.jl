@@ -693,12 +693,12 @@ if npu_present()
             a = repeat(a, 4)
             c = run_on_npu(narrows_one!, a, a, Tile{Int8, Tuple{64}})
             @test c == [shift_round_saturate(Int8, x, 2) for x in a]
+            @test extrema(c) == (-128, 127)
             a = Int64[-2^40, -2^34 - 4, -262148, -262140, -12, -4, -3, 0, 3, 4, 12, 262140, 262148, 2^34 + 4, 2^40, typemax(Int64)]
             for T in (Int16, Int32)
                 c = run_on_npu(narrows_wide!, a, a, Tile{T, Tuple{16}})
                 @test c == [shift_round_saturate(T, x, 3) for x in a]
             end
-            @test extrema(c) == (-128, 127)
         end
 
         @testset "a narrowing without a shift leaves halves to the even" begin
@@ -1021,12 +1021,15 @@ if npu_present()
         end
 
         @testset "a destination of the buffer of an operand" begin
-            # The launch reads `q` as it stores, which gave a wrong product.
+            # A launch that read `q` as it stored gave a wrong product: the product is
+            # stored into an array of its own and copied into `q` (see `stage_steps`).
             local rng = Xoshiro(7)
             Q = BFloat16.(rand(rng, -1:1, 64, 1024))
             S = BFloat16.((rand(rng, 1024, 1024) .< 0.01) .* rand(rng, (-1, 1), 1024, 1024))
             q, s = NPUArray(Q), NPUArray(S)
-            @test_throws "cannot be one of its operands" @fuse reshape(q, 64, 1024) .= BFloat16.(q * s)
+            @fuse reshape(q, 64, 1024) .= BFloat16.(q * s)
+            @test Array(q) == BFloat16.(Float32.(Q) * Float32.(S))
+            copyto!(q, Q)
             d = NPUArray{BFloat16}(undef, 64, 1024)
             @fuse d .= BFloat16.(q * s)
             @test Array(q) == Q && Array(d) == BFloat16.(Float32.(Q) * Float32.(S))

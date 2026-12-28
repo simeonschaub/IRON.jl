@@ -7,7 +7,7 @@
 # name the lanes, so a narrowing under the other mode computes with lanes cut
 # differently, and its results are no numbers of the computation at all.
 #
-# Peano writes the mode before each such instruction. The pass that overlaps the
+# Peano writes the mode before each such instruction reads it. The pass that overlaps the
 # iterations of a loop before registers are allocated (LLVM's `MachinePipeliner`)
 # keeps a write and its reader in order, but it does not keep the write of another
 # stage of the loop from between them: `isValidSchedule` in `MachinePipeliner.cpp`
@@ -44,6 +44,16 @@ const MODE_REGISTERS = (
     ),
 )
 
+# How many cycles later than a narrowing instruction the others read their mode:
+# a write in the instruction's own cycle or one of the next ones, fewer than
+# that many after it, still counts for it, the right mode and a wrong one alike.
+# A load that widens reads memory first and widens then. From Peano's itineraries
+# (`AIE2PGenSchedule.td`: the cycle of the operand `crSRSMode` is 1, that of
+# `crUPSMode` 2 for `vups` and 8 for `vlda.ups`), and measured on an NPU2 (Strix): a write 6 cycles after the load
+# counts and one 7 cycles after it does not, one in the cycle of a `vups` counts
+# and one in the cycle of a `vsrs` or of a store that narrows does not.
+const LATE_READERS = ("vups" => 1, "vld" => 7)
+
 # The accumulators by their bits, as the names of their registers start.
 const ACCUMULATORS = Dict(512 => "bm", 1024 => "cm", 2048 => "dm")
 
@@ -77,8 +87,9 @@ the assembly does not tell them apart. Nothing cheaper than following Peano's
 scheduling would: the instructions of the two modes have the same name and
 registers of the same kinds, and they are not in the order of the code.
 
-A write counts for the instructions after its cycle, as Peano places them, and
-after a call the mode is not known.
+A write counts for the narrowing instructions after its cycle, as Peano places
+them, and for those that read their mode later (`LATE_READERS`) up to as many
+cycles later; after a call the mode is not known.
 """
 function mode_faults(assembly::AbstractString, ir::AbstractString)
     (; bundles, lines, next, resumed) = assembly_paths(assembly)
@@ -115,12 +126,37 @@ function mode_faults(assembly::AbstractString, ir::AbstractString)
             reaching[i], leaving[i] = into, out
             append!(work, next[i])
         end
+        # The values the register can hold when the reader in bundle `i` reads it,
+        # `late` cycles after the cycle of the other readers: the last write on
+        # each way through those cycles, and what reached `i` where there is none.
+        # A way ends where the code does (bundle 0), and at a call, after which
+        # the mode is not known.
+        calls = [any(startswith(r"jl\b"), bundle) for bundle in parts]
+        function read(i, late)
+            ways, ended = [(i, 0)], 0
+            for _ in 1:late
+                ways = unique!(
+                    [
+                        (j, calls[at] ? 4 : written[at] == 0 ? value : written[at])
+                            for (at, value) in ways for j in (calls[at] || isempty(next[at]) ? (0,) : next[at])
+                    ]
+                )
+                for (j, value) in ways
+                    j == 0 && (ended |= value == 0 ? reaching[i] : value)
+                end
+                filter!(way -> way[1] != 0, ways)
+            end
+            return reduce(|, (value == 0 ? reaching[i] : value for (_, value) in ways); init = ended)
+        end
         for (i, part, m) in readers
             accumulator = match(r"\b(bm|cm|dm)[lh]*\d+\b", part)
             form = (parse(Int, m[1]), accumulator === nothing ? "?" : String(accumulator[1]))
             modes = get(needed, form, Set{Int}())
             mode = length(modes) == 1 ? only(modes) : nothing
-            found = [name for (bit, name) in ((1, "0"), (2, "1"), (4, "?")) if reaching[i] & bit != 0]
+            late = something(findfirst(l -> startswith(part, l.first), LATE_READERS), 0)
+            late == 0 || (late = LATE_READERS[late].second)
+            values = read(i, late)
+            found = [name for (bit, name) in ((1, "0"), (2, "1"), (4, "?")) if values & bit != 0]
             found == [string(mode)] && continue
             push!(faults, (; line = lines[i], instruction = replace(part, r"\s+" => " "), register, needed = mode, found))
         end

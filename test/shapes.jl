@@ -131,6 +131,31 @@ end
     ups = "  %u = tail call <16 x i64> @llvm.aie2p.acc64.v16.I512.ups(<16 x i32> %m, i32 0, i32 1)\n"
     @test found("\tmov\tcrupsmode, #0\n\tvups.2x\tcml0, x2, s2, upssign1\n", ups) == [("vups.2x cml0, x2, s2, upssign1", 1, ["0"])]
     @test isempty(found("\tmov\tcrupsmode, #1\n\tvups.2x\tcml0, x2, s2, upssign1\n", ups))
+    # A `vups` reads its mode a cycle later than a narrowing: the write in its own cycle counts.
+    @test isempty(found("\tmov\tcrupsmode, #0\n\tvups.2x\tcml0, x2, s2, upssign1;\t\tmov\tcrupsmode, #1\n", ups))
+    # A load that widens reads it 7 cycles later: the last write up to 6 cycles after the
+    # load counts, as in a core where Peano put the loads of a loop in front of the loop.
+    widened = "  %u = tail call <32 x i32> @llvm.aie2p.acc32.v32.I512.ups(<32 x i16> %m, i32 0, i32 1)\n"
+    load, nop = "\tvlda.ups.2x\t cmh1, s0, upssign1, [p0, #64]\n", "\tnop\t\n"
+    loaded(code) = found(code, widened)
+    refused(values) = [("vlda.ups.2x cmh1, s0, upssign1, [p0, #64]", 0, values)]
+    after(cycles, mode) = load * nop^(cycles - 1) * "\tmov\tcrupsmode, #$mode\n" * nop^8
+    @test isempty(loaded(load * "\tvlda.ups.2x\t cml1, s0, upssign1, [p0, #0]\n" * nop^4 * "\tmov\tcrupsmode, #0\n" * nop^8))
+    @test isempty(loaded(after(6, 0)))
+    @test loaded(after(7, 0)) == refused(["?"])
+    @test isempty(loaded("\tmov\tcrupsmode, #0\n" * after(7, 1)))
+    # A wrong write within the 6 cycles counts too, after a right one and on one way of two.
+    @test loaded("\tmov\tcrupsmode, #0\n" * after(6, 1)) == refused(["1"])
+    @test loaded("\tmov\tcrupsmode, #0\n" * load * "\tmov\tcrupsmode, #0\n" * nop * "\tmov\tcrupsmode, #1\n" * nop^8) == refused(["1"])
+    # Across the end of a block: the delay slots of a jump and its target, and the way past it.
+    jump(first, second) = "\tmov\tcrupsmode, #0\n\tjnz\t r7, #.LBB0_2\n" * load * nop^(IRON.BRANCH_DELAY - 1) *
+        "\tmov\tcrupsmode, #$first\n" * nop^8 * ".LBB0_2:\n\tmov\tcrupsmode, #$second\n" * nop^8
+    @test isempty(loaded(jump(0, 0)))
+    @test loaded(jump(1, 0)) == refused(["0", "1"])
+    @test loaded(jump(0, 1)) == refused(["0", "1"])
+    @test isempty(loaded("\tmov\tcrupsmode, #0\n" * load * nop^3))
+    # A call within those cycles: the mode is not known.
+    @test loaded("\tmov\tcrupsmode, #0\n" * load * nop * "\tjl\t#f\n" * nop^8) == refused(["?"])
     # Two intrinsics that are one instruction: which of them an instruction is cannot be told.
     both = call("I512.v16.acc64.srs") * call("I512.v32.acc32.srs")
     @test found("\t$(set(1))\n$wide\n", both) == [("vsrs.2x x3, cml1, s0, srssign1", nothing, ["1"])]

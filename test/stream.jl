@@ -752,10 +752,10 @@ if npu_present()
             @test ended[]
             # What a lost run may still use stays.
             ended, run = drop!()
-            bos = copy(run.bos)
+            buffers = copy(run.buffers)
             IRON.synchronize()
-            append!(run.bos, bos)
-            empty!(bos)
+            append!(run.buffers, buffers)
+            empty!(buffers)
             push!(IRON.LOST, run)
             foreach(_ -> GC.gc(true), 1:2)
             @test !ended[]
