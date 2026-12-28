@@ -230,7 +230,7 @@ function emit_conversion!(kc::KernelContext, block::IR.Block, @nospecialize(T), 
         mask = push_result!(block, vector.broadcast(lookup!(kc, block, signed(to)(typemax(from))); vector = type, location = loc(kc.ctx)))
         return push_result!(block, arith.andi(wide, mask; result = type, location = loc(kc.ctx)))
     end
-    if to <: Integer && from <: Integer && lanes(T) == 8 && 8 in (bitwidth(to), bitwidth(from))
+    if to <: Integer && from <: Integer && (to <: Signed) == (from <: Signed) && lanes(T) == 8 && 8 in (bitwidth(to), bitwidth(from))
         return convert_eight_lanes!(kc, block, T, V, source)
     end
     if to <: Signed && from <: Signed && bitwidth(to) > bitwidth(from) && is_narrowed(source)
