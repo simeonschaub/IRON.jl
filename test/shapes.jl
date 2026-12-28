@@ -175,6 +175,12 @@ end
         @test occursin("`j p5` goes to an address from a register, line 3 of", IRON.unfollowed_jumps_message(dir))
     end
     @test IRON.modes_key(("a",)) != IRON.ObjCache.keyhash(1, join(IRON.MODE_FLAGS, '\0'), "a")
+    # The flags of `aiecc` that reach `llc`, in each way of writing them.
+    @test IRON.llc_flags(String[])[1] == "-O2"
+    @test IRON.llc_flags(["--O3"])[1] == IRON.llc_flags(["-O3"])[1] == "-O3"
+    for flags in (["--Xllc=--a=0", "-Xllc=--b"], ["--Xllc", "--a=0", "-Xllc", "--b"])
+        @test IRON.llc_flags(flags) == ["-O2"; IRON.LLC_FLAGS; "--a=0"; "--b"]
+    end
     # Two intrinsics that are one instruction: which of them an instruction is cannot be told.
     both = call("I512.v16.acc64.srs") * call("I512.v32.acc32.srs")
     @test found("\t$(set(1))\n$wide\n", both) == [("vsrs.2x x3, cml1, s0, srssign1", nothing, ["1"])]
