@@ -41,6 +41,12 @@ function chosen_view!(a, b, Cursor)
     return nothing
 end
 
+# The lanes of `a` plus those of `b`, 32 at a time, through cursors.
+function adds_through_cursors!(a, b, c)
+    vstore!(vload(Vec{32, BFloat16}, IRON.cursor(a, 0)) + vload(Vec{32, BFloat16}, IRON.cursor(b, 0)), IRON.cursor(c, 0))
+    return nothing
+end
+
 # A core program: hold one output tile across `KT` input pairs.
 function accumulate_core(a, b, c, ::Val{KT}) where {KT}
     ct = acquire!(c)
@@ -329,6 +335,23 @@ end
     @test count("vector.contract", ir) == 1
     T16 = Tile{Int16, Tuple{8, 8}}
     @test_throws "no transpose for" lower(wide_transpose, Tuple{T16, T16})
+end
+
+# The code of a core that calls `kernel` with two tiles `T` of input and one of output.
+function core_code(kernel, T)
+    fa, fb, fc = ObjectFifo{T}("a"), ObjectFifo{T}("b"), ObjectFifo{T}("c")
+    rt = Runtime()
+    start!(rt, Worker(kernel, [consumer(fa), consumer(fb), producer(fc)]))
+    fill!(rt, producer(fa), 1)
+    fill!(rt, producer(fb), 2)
+    drain!(rt, consumer(fc), 3)
+    return generate_mlir(Program(npu2, rt, [T, T, T]))
+end
+
+@testset "stores through cursors" begin
+    # `aiecc` would take a store that says nothing of its alignment apart.
+    ir = core_code(adds_through_cursors!, Tile{BFloat16, Tuple{32}})
+    @test count("llvm.load", ir) == 2 && count(r"\"llvm.store\".*alignment = 64", ir) == 1
 end
 
 @testset "multi-tile designs" begin

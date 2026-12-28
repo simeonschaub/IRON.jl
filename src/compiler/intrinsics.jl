@@ -146,15 +146,39 @@ function pointer_step!(kc::KernelContext, block::IR.Block, p::IR.Value, n, ::Typ
     # The smallest `Int32` stands for the operand.
     index = constant ? Int32(n * sizeof(T)) : typemin(Int32)
     operands = constant ? IR.Value[p] : IR.Value[p, pointer_offset!(ctx, block, n isa IR.Value ? n : lookup!(kc, block, n))]
-    step = create_op(
-        "llvm.getelementptr", loc(ctx); operands, results = IR.Type[pointer_type(ctx)],
-        properties = [
-            "rawConstantIndices" => parse(IR.Attribute, "array<i32: $index>"; context = ctx),
-            "elem_type" => parse(IR.Attribute, constant ? "i8" : "i$(8 * sizeof(T))"; context = ctx),
-        ],
-    )
-    return push_result!(block, step)
+    return push_result!(block, pointer_step_op(ctx, operands, index, constant ? "i8" : "i$(8 * sizeof(T))"))
 end
+
+pointer_step_op(ctx::IR.Context, operands::Vector{IR.Value}, index::Int32, element::String) = create_op(
+    "llvm.getelementptr", loc(ctx); operands, results = IR.Type[pointer_type(ctx)],
+    properties = [
+        "rawConstantIndices" => parse(IR.Attribute, "array<i32: $index>"; context = ctx),
+        "elem_type" => parse(IR.Attribute, element; context = ctx),
+    ],
+)
+
+# The bytes that the address of an access to lanes of `type` is a multiple of.
+lane_alignment(type::IR.Type) = min(64, prod(size(type)) * something(element_bytes(type), 1))
+
+# The bytes of an element of the vectors `type`, or `nothing` for one that is not whole bytes or
+# of a type that is none of MLIR's own.
+function element_bytes(type::IR.Type)
+    element = eltype(type)
+    bits = API.mlirTypeIsAInteger(element) ? IR.bitwidth(element) :
+        API.mlirTypeIsAFloat(element) ? API.mlirFloatTypeGetWidth(element) : 1
+    return bits % 8 == 0 ? Int(bits ÷ 8) : nothing
+end
+
+# A load and a store of the lanes of a vector at a pointer, which is a multiple of
+# `lane_alignment`. A load without an alignment has that of its type. The store says it:
+# `aiecc` takes the store of a vector of two halves apart, and goes by the element where
+# the store says nothing, which gives a store of each element.
+pointer_load(ctx::IR.Context, pointer::IR.Value, type::IR.Type, at) =
+    create_op("llvm.load", at; operands = IR.Value[pointer], results = IR.Type[type])
+pointer_store(ctx::IR.Context, value::IR.Value, pointer::IR.Value, at) = create_op(
+    "llvm.store", at; operands = IR.Value[value, pointer],
+    properties = ["alignment" => parse(IR.Attribute, "$(lane_alignment(IR.type(value))) : i64"; context = ctx)],
+)
 
 function emit_intrinsic!(kc::KernelContext, block::IR.Block, C, ::typeof(cursor), ops)
     ctx = kc.ctx
@@ -179,8 +203,7 @@ emit_intrinsic!(kc::KernelContext, block::IR.Block, C, ::typeof(stepped), ops) =
 
 function emit_intrinsic!(kc::KernelContext, block::IR.Block, V, ::typeof(vload), ops)
     if value_type(kc, ops[2]) <: Cursor
-        operands = IR.Value[lookup!(kc, block, ops[2])]
-        return push_result!(block, create_op("llvm.load", loc(kc.ctx); operands, results = IR.Type[mlir_type(kc.ctx, V)]))
+        return push_result!(block, pointer_load(kc.ctx, lookup!(kc, block, ops[2]), mlir_type(kc.ctx, V), loc(kc.ctx)))
     end
     # The first operand is the vector type, known from the result.
     tile = lookup!(kc, block, ops[2])
@@ -196,7 +219,7 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vstore!
     tile = lookup!(kc, block, ops[2])
     V, stored = value_type(kc, ops[1]), value_type(kc, ops[2])
     if stored <: Cursor
-        push!(block, create_op("llvm.store", loc(kc.ctx); operands = IR.Value[value, tile]))
+        push!(block, pointer_store(kc.ctx, value, tile, loc(kc.ctx)))
         return nothing
     end
     mlir_type(kc.ctx, eltype(V)) == mlir_type(kc.ctx, eltype(stored)) || kernel_error(

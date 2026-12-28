@@ -1031,5 +1031,13 @@ function generate_mlir(p::Program; canonicalize::Bool = true, unroll::Bool = tru
     )
     canonicalize && canonicalize!(mod, ctx)
 
-    return expand_text(replace(string(IR.Operation(mod)), "\"$EXTERNAL_CALL\"" => "\"func.call\""))
+    # The MLIR of this process and the newer one of `aiecc` write the alignment of an
+    # `llvm.store` in two ways. Both read the generic form of the operation.
+    return expand_text(
+        replace(
+            string(IR.Operation(mod)), "\"$EXTERNAL_CALL\"" => "\"func.call\"",
+            r"llvm\.store (%\S+), (%\S+) \{(alignment = \d+ : i64)\} : (.*)" =>
+                s"\"llvm.store\"(\1, \2) <{\3, ordering = 0 : i64}> : (\4) -> ()",
+        )
+    )
 end
