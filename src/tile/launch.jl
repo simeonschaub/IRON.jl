@@ -322,9 +322,13 @@ struct TileLaunch
     sequence::Sequence
     header::NPUArray
     floats::Vector{Vector{Int}} # for every `Float32` argument of a stage, in order, the words of the header it is in
-    padded::Vector{Any}         # for every host buffer, an array of the padded size or `nothing`
+    padded::Vector{Any}         # for every host buffer, an array of the padded size or `nothing` if the array itself is used
+    loads_padding::Vector{Bool} # whether the padding of the array is loaded as it was before the launch
+    stores_padding::Vector{Bool} # whether a store reaches the padding of the array
     stores::Vector{Bool}        # whether a stage stores into the buffer
     loads::Vector{Bool}         # whether a stage loads what the buffer holds before the launch
+    needed::Vector{Any}         # for every host buffer, the size that holds all tiles whole
+    padding::Vector{Symbol}     # and the padding mode of its loads
     lock::ReentrantLock         # held while a launch is submitted: the header and the padded arrays are this one's
 end
 
@@ -386,14 +390,14 @@ end
 
 # The first of `arrays` with the memory of each: arrays of one buffer with other sizes or
 # element types are arrays of their own to a launch, but what is stored into one is in the others.
-memory_of(arrays::Vector{NPUArray}) = Int[findfirst(b -> same_buffer(b, a), arrays) for a in arrays]
+memory_of(arrays::Vector{<:NPUArray}) = Int[findfirst(b -> same_buffer(b, a), arrays) for a in arrays]
 
 # What a launch depends on of an argument of a call: an array's place among the
-# arrays of the launch, its element type, its size, and the first of those
+# arrays of the launch, its element type, its size and memory, and the first of those
 # arrays that has its buffer, which the kernel of a call depends on (see
 # `analyzed`); an integer; and whatever else is part of the type of the kernel.
 argument_mark(a::NPUArray, arrays::Vector{NPUArray}) =
-    (findfirst(b -> same_place(b, a), arrays)::Int, eltype(a), size(a), findfirst(b -> same_buffer(b, a), arrays)::Int)
+    (findfirst(b -> same_place(b, a), arrays)::Int, eltype(a), size(a), memory_layout(a), findfirst(b -> same_buffer(b, a), arrays)::Int)
 argument_mark(a::Integer, ::Vector{NPUArray}) = Int(a)
 # A launch is the same for every value of a `Float32` argument.
 argument_mark(::Float32, ::Vector{NPUArray}) = Float32
@@ -401,9 +405,9 @@ argument_mark(@nospecialize(a), ::Vector{NPUArray}) = a
 
 # Whether `mark` is that of argument `a`: `argument_mark(a, arrays)` without
 # making it.
-same_mark(mark::Tuple{Int, DataType, Dims, Int}, a::NPUArray, arrays::Vector{NPUArray}) =
-    mark[2] === eltype(a) && mark[3] == size(a) && mark[1] <= length(arrays) && same_place(arrays[mark[1]], a) &&
-    findfirst(b -> same_buffer(b, a), arrays) == mark[4]
+same_mark(mark::Tuple{Int, DataType, Dims, Any, Int}, a::NPUArray, arrays::Vector{NPUArray}) =
+    mark[2] === eltype(a) && mark[3] == size(a) && mark[4] == memory_layout(a) && mark[1] <= length(arrays) &&
+    same_place(arrays[mark[1]], a) && findfirst(b -> same_buffer(b, a), arrays) == mark[5]
 same_mark(mark::Int, a::Integer, ::Vector{NPUArray}) = mark == a
 same_mark(mark::Type{Float32}, a::Float32, ::Vector{NPUArray}) = true
 same_mark(@nospecialize(mark), @nospecialize(a), ::Vector{NPUArray}) = !(a isa Union{NPUArray, Integer, Float32}) && mark === a
@@ -487,6 +491,8 @@ function launch_tiles(calls::Vector{TileCall}; design::Union{Nothing, CompiledTi
             end
         end
     end
+    dry = SCOPE[].instead
+    dry isa DryRun{MemoryNeed} && return record_needs!(dry, made.launch, arrays)
     run_launch(made.launch, arrays, float_values(calls))
     return nothing
 end
@@ -534,19 +540,19 @@ launch_key(stages::Vector{TileStage}, arrays::Vector{NPUArray}, whole_stores::Bo
 # function in a kernel that has several, and which arrays are whose and which share memory.
 stages_key(stages::Vector{TileStage}, arrays::Vector{NPUArray}) = (
     map(s -> s.grid, stages), map(s -> s.integers, stages), map(s -> s.arrays, stages),
-    map(size, arrays), map(eltype, arrays), memory_of(arrays),
+    map(size, arrays), map(memory_layout, arrays), map(eltype, arrays), memory_of(arrays),
 )
 
 # The design made for the kernels of a launch of `stages` on `arrays`.
 function launch_design(stages::Vector{TileStage}, arrays::Vector{NPUArray}, options::TileOptions)
     kernels = unique(kernel_identity, TileKernel[s.kernel for s in stages])
-    return compiled_tile_design(kernels; options, stages_memory(kernels, stages, map(size, arrays), memory_of(arrays), options)...)
+    return compiled_tile_design(kernels; options, stages_memory(kernels, stages, arrays, options)...)
 end
 
 # What the memory tiles hold of a row, and whether they keep what a column shares, for `stages` on
-# arrays of `sizes`, of which `memory` says which share memory (see `memory_of`): the keywords `held`
-# and `kept` of a design.
-function stages_memory(kernels::Vector{TileKernel}, stages::Vector{TileStage}, sizes::Vector, memory, options::TileOptions)
+# `arrays`: the keywords `held` and `kept` of a design.
+function stages_memory(kernels::Vector{TileKernel}, stages::Vector{TileStage}, arrays, options::TileOptions)
+    sizes, memory = map(size, arrays), memory_of(arrays)
     held = launch_held(
         kernels, (
             plan_launch(
@@ -557,7 +563,7 @@ function stages_memory(kernels::Vector{TileKernel}, stages::Vector{TileStage}, s
     )
     keeps_shared(kernels, options) || return (; held, kept = false)
     buffers = map(stage_buffers, stages)
-    plans, padded = padded_plans(stages, buffers, sizes, memory)
+    (; plans, padded) = launch_memory(stages, buffers, arrays, loaded_padding(stages, buffers, arrays))
     launched = StageLaunch[
         StageLaunch(1, plan, of, Dict{Int, Int}(arg => 0 for arg in keys(of))) for (plan, of) in zip(plans, buffers)
     ]
@@ -575,11 +581,11 @@ function stage_kinds(design::CompiledTileDesign, stages::Vector{TileStage})
 end
 
 # The plans of `stages` on arrays of `sizes`, and the size every array needs to hold all tiles
-# whole; `buffers` has the array of each argument of each stage, and `memory` says which arrays share
-# memory. A stage sees an array as padded as any stage needs it, so they are planned until the sizes
-# settle.
-function padded_plans(stages::Vector{TileStage}, buffers::Vector{Dict{Int, Int}}, sizes::Vector, memory)
-    padded = Any[sizes...]
+# whole, at least that of `least`; `buffers` has the array of each argument of each stage, and
+# `memory` says which arrays share memory. A stage sees an array as padded as any stage needs it, so
+# they are planned until the sizes settle.
+function padded_plans(stages::Vector{TileStage}, buffers::Vector{Dict{Int, Int}}, sizes::Vector, memory, least::Vector = sizes)
+    padded = Any[least...]
     while true
         plans = LaunchPlan[
             plan_launch(
@@ -598,18 +604,9 @@ function padded_plans(stages::Vector{TileStage}, buffers::Vector{Dict{Int, Int}}
     return error("unreachable")
 end
 
-# The array of a launch that each array argument of `stage` is.
-stage_buffers(stage::TileStage) = Dict{Int, Int}(arg => b for (arg, b) in zip(stage.kernel.arrays, stage.arrays))
-
-# Whether `stage` loads from memory that it stores into, for arrays that share memory as `memory` says.
-in_place(stage::TileStage, memory) = in_place(stage.kernel, Dict{Int, Int}(arg => memory[b] for (arg, b) in stage_buffers(stage)))
-
-# The program of the launch of `stages` on `design`, and what its host buffers
-# are: see `make_launch`.
-function launch_parts(design::CompiledTileDesign, kinds, stages::Vector{TileStage}, arrays; whole_stores::Bool = false)
-    buffers = map(stage_buffers, stages)
-    # What the loads of each array say it is padded with: one mode for a launch,
-    # since the host pads an array once.
+# What the loads of each array of a launch say it is padded with: one mode for a launch, since
+# an array is padded once for it.
+function loaded_padding(stages::Vector{TileStage}, buffers::Vector{Dict{Int, Int}}, arrays)
     padding = fill(:Undetermined, length(arrays))
     for (stage, of) in zip(stages, buffers), access in stage.kernel.accesses
         b, mode = of[access.arg], access.padding
@@ -622,8 +619,58 @@ function launch_parts(design::CompiledTileDesign, kinds, stages::Vector{TileStag
         )
         padding[b] = mode
     end
+    return padding
+end
+
+# The plans of `stages` on `arrays`, whose loads are padded as `padding` says, and for every array:
+# the size that holds all tiles whole (`needed`), the size of the memory that the launch uses
+# (`padded`), whether that is the array itself and not a padded copy (`direct`), and whether tiles
+# reach past the end of the array (`past`).
+function launch_memory(stages::Vector{TileStage}, buffers::Vector{Dict{Int, Int}}, arrays, padding::Vector{Symbol})
+    sizes, memory = map(size, arrays), memory_of(arrays)
+    plans, needed = padded_plans(stages, buffers, sizes, memory)
+    padded, past = needed, Bool[n != s for (n, s) in zip(needed, sizes)]
+    direct = Bool[
+        !past[b] || (
+            has_padding(a) && all(needed[b] .<= memory_size(a)) &&
+                (padding[b] === :Undetermined || padding[b] === Symbol(a.padding))
+        ) for (b, a) in enumerate(arrays)
+    ]
+    if any(b -> direct[b] && has_padding(arrays[b]), eachindex(arrays))
+        # The elements of these are as far apart as their memory has them.
+        plans, padded = padded_plans(stages, buffers, sizes, memory, Any[d ? memory_size(a) : size(a) for (d, a) in zip(direct, arrays)])
+    end
+    return (; plans, needed, padded, direct, past)
+end
+
+# The array of a launch that each array argument of `stage` is.
+stage_buffers(stage::TileStage) = Dict{Int, Int}(arg => b for (arg, b) in zip(stage.kernel.arrays, stage.arrays))
+
+# Whether `stage` loads from memory that it stores into, for arrays that share memory as `memory` says.
+in_place(stage::TileStage, memory) = in_place(stage.kernel, Dict{Int, Int}(arg => memory[b] for (arg, b) in stage_buffers(stage)))
+
+# Why a launch copies `a`, whose tiles need memory of the size `needed` with the padding `mode`.
+function copy_reason(a::NPUArray, needed, mode::Symbol)
+    all(needed .<= memory_size(a)) &&
+        return "its loads have the padding mode `$mode`, and the padding of its memory is `$(a.padding)`"
+    return "its tiles need memory of $(join(needed, "x")), and it has $(join(memory_size(a), "x")) (see `IRON.prepare`)"
+end
+
+# Which of its `arrays` the launch of `stages` copies, and why.
+function launch_copies(stages::Vector{TileStage}, arrays)
+    buffers = map(stage_buffers, stages)
+    modes = loaded_padding(stages, buffers, arrays)
+    memory = launch_memory(stages, buffers, arrays, modes)
+    return Pair{Int, String}[b => copy_reason(a, memory.needed[b], modes[b]) for (b, a) in enumerate(arrays) if !memory.direct[b]]
+end
+
+# The program of the launch of `stages` on `design`, and what its host buffers
+# are: see `make_launch`.
+function launch_parts(design::CompiledTileDesign, kinds, stages::Vector{TileStage}, arrays; whole_stores::Bool = false)
+    buffers = map(stage_buffers, stages)
+    padding = loaded_padding(stages, buffers, arrays)
     memory = memory_of(arrays)
-    plans, padded = padded_plans(stages, buffers, map(size, arrays), memory)
+    (; plans, needed, padded, direct, past) = launch_memory(stages, buffers, arrays, padding)
     for (planned, of) in zip(plans, buffers), m in planned.mappings
         (m.access.kind === :store && has_overlap(m)) || continue
         loaded = findfirst(a -> a.kind === :load && memory[of[a.arg]] == memory[of[m.access.arg]], planned.kernel.accesses)
@@ -646,7 +693,7 @@ function launch_parts(design::CompiledTileDesign, kinds, stages::Vector{TileStag
         end
         foreach(b -> stores[b] = true, stored)
     end
-    check_copies(plans, buffers, memory, map(size, arrays), padded)
+    check_copies(plans, buffers, memory, map(size, arrays), direct)
     launched = StageLaunch[
         StageLaunch(kind, planned, of, Dict{Int, Int}(arg => 0 for arg in keys(of)))
             for (kind, planned, of) in zip(kinds, plans, buffers)
@@ -663,15 +710,15 @@ function launch_parts(design::CompiledTileDesign, kinds, stages::Vector{TileStag
         lengths[b], eltypes[b] = prod(padded[b]), eltype(a)
     end
     program = launch_program(d, launched, lengths, eltypes; design.shims)
-    return (; program, stages = launched, layout, padded, padding, stores, loads)
+    return (; program, stages = launched, layout, needed, padded, direct, past, padding, stores, loads)
 end
 
-# Fail if a launch needs what it stores into one array in another of the same memory, and the host
-# pads one of them (`padded` is not `sizes`), so that the cores have a copy of it. A stage that loads
+# Fail if a launch needs what it stores into one array in another of the same memory, and one of them
+# is not used as it is (see `direct` of `launch_memory`), so that the cores have a copy of it. A stage that loads
 # one and stores into the other gets by with a copy, as its points run in no order.
-function check_copies(plans, buffers, memory, sizes, padded)
+function check_copies(plans, buffers, memory, sizes, direct)
     function check(b, c)
-        (b == c || memory[b] != memory[c] || (padded[b] == sizes[b] && padded[c] == sizes[c])) && return nothing
+        (b == c || memory[b] != memory[c] || (direct[b] && direct[c])) && return nothing
         throw(
             KernelError(
                 "this launch stores into an array of $(join(sizes[b], " x ")) and also uses an array of $(join(sizes[c], " x ")) of \
@@ -698,12 +745,16 @@ function make_launch(design::CompiledTileDesign, kinds, stages::Vector{TileStage
     words, floats = header_words(d, parts.stages)
     header = NPUArray(collect(reinterpret(H, words))[1:parts.layout.length])
     stand_ins = Any[
-        parts.padded[b] == size(a) ? nothing :
+        parts.direct[b] ? nothing :
             fill!(NPUArray{eltype(a)}(undef, parts.padded[b]), padding_value(eltype(a), parts.padding[b]))
             for (b, a) in enumerate(arrays)
     ]
+    # Of an array that is used as it is and that the tiles reach past.
+    pads = parts.direct .& parts.past
     return TileLaunch(
-        sequence, header, reduce(vcat, floats; init = Vector{Int}[]), stand_ins, collect(parts.stores), collect(parts.loads),
+        sequence, header, reduce(vcat, floats; init = Vector{Int}[]), stand_ins,
+        pads .& parts.loads .& (parts.padding .!== :Undetermined), pads .& parts.stores, collect(parts.stores), collect(parts.loads),
+        parts.needed, parts.padding,
         ReentrantLock(),
     )
 end
@@ -746,6 +797,7 @@ function submit_launch!(launch::TileLaunch, arrays::Vector{NPUArray}, floats::Ve
         reads = launch.loads[b] || !(whole_stores && launch.stores[b])
         reads && check_defined(a)
         if stand_in === nothing
+            launch.loads_padding[b] && fill_padding!(a)
             uses[b] = ArrayUse(a, reads, launch.stores[b])
         else
             # An array that does not hold whole tiles is copied to one that
@@ -762,6 +814,7 @@ function submit_launch!(launch::TileLaunch, arrays::Vector{NPUArray}, floats::Ve
     end
     # The arrays have the sizes and the element types that the sequence was made for.
     launch_instructions!(launch.sequence, uses)
+    foreach((a, past) -> past && (shared_buffer(a).stale_padding = true), arrays, launch.stores_padding)
     # What the launch stores into a stand-in is copied to its array once it has
     # run, when the array is next used (see `defer_host!`).
     for (b, a) in enumerate(arrays)

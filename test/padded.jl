@@ -3,6 +3,21 @@
 
 @isdefined(IRON_TEST_SETUP) || include("setup.jl")
 
+# Tiles with a padding mode, plus one: what `y` holds past its end tells what was loaded there.
+function one_more!(y, x, mode, tiles)
+    j = nt.bid(1)
+    for i in 1:nt.num_tiles(x, 1, tiles)
+        nt.store(y, (i, j), nt.load(x, (i, j), tiles; padding_mode = mode) .+ 1.0f0)
+    end
+    return nothing
+end
+
+@fuse function two_products!(y, h, V, W, x, b)
+    h .= max.(W * x .+ b, 0)
+    y .= Float32.(V * h)
+    return y
+end
+
 @testset "arrays with memory for whole tiles" begin
     @testset "what the constructors refuse" begin
         @test_throws "one for each of the array's 2" NPUArray{Float32}(undef, 3, 5; memory = (4, 8, 1))
@@ -77,5 +92,126 @@
         v = NPUArray(Float32.(1:6); memory = (8,))
         @test Array(reshape(v, 6, 1)) == reshape(Float32.(1:6), 6, 1) && IRON.memory_size(reshape(v, 6, 1)) == (8, 1)
         @test_throws "cannot be reshaped" reshape(v, 3, 2)
+    end
+
+    npu_present() && @testset "launches" begin
+        zero_, inf, any_ = nt.PaddingMode.Zero, nt.PaddingMode.NegInf, nt.PaddingMode.Undetermined
+        tiles = nt.Constant((64, 16))
+        run!(y, x, mode) = @npu grid = (4,) one_more!(y, x, nt.Constant(mode), tiles)
+        # Sums that are exact: the cores round others in their own way.
+        X = rand(Float32.(-8:0.25:8), 100, 60)
+        past(a) = (m = copy(unsafe_wrap(Array, a)); [m[i] for i in CartesianIndices(m) if !(i in CartesianIndices(size(a)))])
+        whole(mode; memory = (128, 64)) = NPUArray(X; memory, padding = mode)
+        report(y, x, mode) = sprint(io -> nt.report(io, one_more!, y, x, nt.Constant(mode), tiles; grid = (4,)))
+
+        @testset "an array whose memory holds the tiles is used as it is" begin
+            # Also one with more memory than the tiles need.
+            for (mode, memory) in ((zero_, (128, 64)), (inf, (128, 64)), (inf, (192, 80)))
+                x, y = whole(mode; memory), NPUArray{Float32}(undef, 100, 60; memory = (128, 64))
+                run!(y, x, mode)
+                @test Array(y) == X .+ 1
+                @test all(==(mode === zero_ ? 1 : -Inf32), past(y))
+                @test !occursin("is copied for every launch", report(y, x, mode))
+            end
+        end
+
+        @testset "an array that is copied" begin
+            plain, y = NPUArray(X), NPUArray{Float32}(undef, 100, 60; memory = (128, 64))
+            @test occursin("x is copied for every launch: its tiles need memory of 128x64, and it has 100x60", report(y, plain, zero_))
+            @test occursin("the padding mode `NegInf`, and the padding of its memory is `Zero`", report(y, whole(zero_), inf))
+            for x in (plain, whole(zero_), whole(any_), whole(zero_; memory = (128, 60)))
+                run!(y, x, inf)
+                @test Array(y) == X .+ 1 && all(==(-Inf32), past(y))
+            end
+            # Into an array without room for whole tiles.
+            z = NPUArray{Float32}(undef, 100, 60)
+            run!(z, whole(zero_), zero_)
+            @test Array(z) == X .+ 1
+        end
+
+        @testset "what a launch stores past the end is not loaded" begin
+            for mode in (zero_, inf)
+                y = NPUArray{Float32}(undef, 100, 60; memory = (128, 64), padding = mode)
+                z = similar(y)
+                r = reshape(y, 100, 60, 1)
+                for k in 1:3
+                    run!(y, whole(inf), inf)
+                    @test y.shared.stale_padding && r.shared.stale_padding
+                    run!(z, y, mode)
+                    @test !y.shared.stale_padding
+                    @test Array(z) == X .+ 2 && all(==(mode === zero_ ? 1 : -Inf32), past(z))
+                end
+                # The host's functions leave it for the next launch.
+                run!(y, whole(inf), inf)
+                copyto!(y, X)
+                run!(z, y, mode)
+                @test Array(z) == X .+ 1 && all(==(mode === zero_ ? 1 : -Inf32), past(z))
+            end
+            # A load that takes any padding does not wait for it to be filled.
+            y, z = NPUArray{Float32}(undef, 100, 60; memory = (128, 64)), NPUArray{Float32}(undef, 100, 60)
+            run!(y, whole(zero_), zero_)
+            run!(z, y, any_)
+            @test y.shared.stale_padding && Array(z) == X .+ 2
+        end
+
+        @testset "`IRON.prepare`" begin
+            x, y = NPUArray(X), NPUArray{Float32}(undef, 100, 60)
+            given = (y, x, nt.Constant(inf), tiles)
+            y2, x2, mode, _ = IRON.prepare(one_more!, given...; grid = (4,))
+            @test mode === given[3] && IRON.memory_size(x2) == IRON.memory_size(y2) == (128, 64)
+            @test IRON.padding(x2) == inf && IRON.padding(y2) == zero_
+            @test Array(x2) == X
+            run!(y2, x2, inf)
+            @test Array(y2) == X .+ 1 && !occursin("is copied", report(y2, x2, inf))
+            @test IRON.prepare(one_more!, y2, x2, mode, tiles; grid = (4,))[1:2] === (y2, x2)
+            # Results cannot be read in the dry run, and arrays hold afterwards what they held.
+            reads!(y, x) = (run!(y, x, inf); Array(y))
+            @test_throws "does not run it" IRON.prepare(reads!, y, x)
+            held = NPUArray(X)
+            IRON.prepare(one_more!, held, given[2:end]...; grid = (4,))
+            @test Array(held) == X
+            # An array of the same buffer as another stays: writing either writes both.
+            both!(y, x, r) = (run!(y, x, zero_); run!(y, reshape(r, 100, 60), zero_))
+            @test IRON.prepare(both!, y, x, reshape(x, 60, 100))[2] === x
+            # Also one of the same size, which a launch takes as the same array.
+            @test IRON.prepare(both!, y, x, reshape(x, 100, 60))[2] === x
+
+            # Products of `Int8`, whose weights and factors the memory tiles hold, from memory with more
+            # in every dimension than the tiles need.
+            for (M, K, N) in ((1024, 1024, 256), (100, 130, 77), (512, 784, 64))
+                A, B = rand(Int8, M, K), rand(Int8, K, N)
+                larger(M, N) = (cld(M, 64) * 64 + 64, N + 16)
+                more(X) = NPUArray(X; memory = larger(size(X)...))
+                C = NPUArray{Int32}(undef, M, N; memory = larger(M, N))
+                mul!(C, more(A), more(B))
+                @test Array(C) == Int32.(A) * Int32.(B)
+                c, a, b = IRON.prepare(mul!, NPUArray{Int32}(undef, M, N), NPUArray(A), NPUArray(B))
+                mul!(c, a, b)
+                @test Array(c) == Array(C)
+            end
+            # Every size: tiles are padded or not as the plan has them.
+            rng = Xoshiro(1)
+            noise(m, n) = BFloat16.(randn(rng, Float32, m, n) ./ 8)
+            for (M, K, N) in ((100, 70, 37), (10, 100, 65))
+                W, V, x, b = NPUArray(noise(100, K)), NPUArray(noise(M, 100)), NPUArray(noise(K, N)), NPUArray(noise(100, 1))
+                h, y = NPUArray{BFloat16}(undef, 100, N), NPUArray{Float32}(undef, M, N)
+                # The product of a plain `mul!` has another plan for other memory of its arrays.
+                p, q = NPUArray{Float32}(undef, 100, N), NPUArray{Float32}(undef, 100, N)
+                mul!(p, W, x)
+                q, W2, x2 = IRON.prepare(mul!, q, W, x)
+                mul!(q, W2, x2)
+                @test Array(q) == Array(p)
+                copied(c, a, b) = occursin("every time", sprint(io -> IRON.@device_code_npu io = io mul!(c, a, b)))
+                @test copied(NPUArray{Float32}(undef, 100, N), W, x) && !copied(similar(q), W2, x2)
+                before = IRON.run_counts().runs
+                ready = IRON.prepare(two_products!, y, h, V, W, x, b)
+                @test IRON.run_counts().runs == before
+                two_products!(y, h, V, W, x, b)
+                for _ in 1:2
+                    two_products!(ready...)
+                    @test Array(ready[1]) == Array(y) && Array(ready[2]) == Array(h)
+                end
+            end
+        end
     end
 end

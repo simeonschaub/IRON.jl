@@ -1166,9 +1166,11 @@ end
 
 @testset "the plan of a list as text" begin
     plan_of(f) = replace(sprint(io -> IRON.@device_code_npu io = io f()), r" at \S+:\d+" => "")
-    # The calls of tile kernels are of the planner's choice: a kernel, its tiles and its grid.
+    # The calls of tile kernels are of the planner's choice: a kernel, its tiles and its grid. So is
+    # the memory that the tiles need of an array that they do not divide.
     kernels(text) = filter(startswith("    `"), split(text, '\n'))
-    rest(text) = join(filter(!startswith("    `"), split(text, '\n')), '\n')
+    copies(text) = filter(startswith("  copies "), split(text, '\n'))
+    rest(text) = join(filter(line -> !startswith(line, "    `") && !startswith(line, "  copies "), split(text, '\n')), '\n')
     is_call(line) = occursin(r"^    `\w+!` for tiles \(\d+(, \d+)*\) on a grid of \d+( x \d+)*$", line)
 
     x, W1, b1 = host_array(BFloat16, 784, 1024), host_array(BFloat16, 512, 784), host_array(BFloat16, 512)
@@ -1183,6 +1185,8 @@ end
             a5 10 x 512 BFloat16, a4 512 x 1024 BFloat16 (of stage 1), a6 10 BFloat16 -> a7 10 x 1024 Float32
         """
     @test length(kernels(text)) == 2 && all(is_call, kernels(text))
+    # The arrays with 10 rows, and not the others.
+    @test Set(first.(split.(copies(text), " every time: its tiles need memory of "))) == Set("  copies a$q" for q in (5, 6, 7))
     @test_throws "`@device_code_npu` printed its plan instead" IRON.check_defined(p)
 
     # A pass over columns in a launch of its own, and a stage of another
@@ -1210,7 +1214,7 @@ end
     # without stages says so.
     c = host_array(Float32, 64, 64)
     text = plan_of(() -> mul!(c, v, v))
-    @test rest(text) == "launch 1:\n  stage 1: a2 = a1 * a1\n    a1 64 x 64 BFloat16 -> a2 64 x 64 Float32\n"
+    @test rest(text) == "launch 1:\n  stage 1: a2 = a1 * a1\n    a1 64 x 64 BFloat16 -> a2 64 x 64 Float32\n" && isempty(copies(text))
     @test plan_of(() -> nothing) == "`@device_code_npu`: the expression has no stages on the NPU\n"
     foreach(a -> IRON.undefine!(a, nothing), (p, h, s, y, c))
     IRON.empty_plans!()

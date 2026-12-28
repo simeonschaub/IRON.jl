@@ -59,16 +59,26 @@ end
 
 Base.show(io::IO, d::SharedDesign) = print(io, "IRON.SharedDesign of ", length(d.tiles.kernels), " tile kernels")
 
-# What a dry run has recorded: the runs of statements, and the arrays it has
-# marked as having no contents, with what they were marked as before. Tasks
-# started in the dry run record too, under `lock`, until it is `closed`.
-mutable struct DryRun
-    const runs::Vector{Vector{Statement}}
+# What one launch needs of the memory of `array` to use it as it is: a size of at least
+# `size`, and if it loads from it, the padding `mode`.
+struct MemoryNeed
+    array::NPUArray
+    size::Dims
+    mode::Symbol
+end
+
+# What a dry run has `found`, and the arrays it has marked as having no contents,
+# with what they were marked as before. The dry run of a shared design finds the
+# runs of statements (`Vector{Statement}`), and that of `IRON.prepare` what the
+# launches need of the memory of their arrays (`MemoryNeed`). Tasks started in the
+# dry run record too, under `lock`, until it is `closed`.
+mutable struct DryRun{T}
+    const found::Vector{T}
     const marked::Vector{Tuple{NPUArray, Any}}
     const lock::ReentrantLock
     @atomic closed::Bool
 end
-DryRun() = DryRun(Vector{Statement}[], Tuple{NPUArray, Any}[], ReentrantLock(), false)
+DryRun{T}() where {T} = DryRun{T}(T[], Tuple{NPUArray, Any}[], ReentrantLock(), false)
 
 # The lists that `stage_lists` collects, with what the launches of each depend on
 # (`ListKey`), and the plans that `@device_code_npu` does, also of tasks that are
@@ -99,7 +109,7 @@ What the launches of a scope are planned with, or `scope` with some of it change
 the shared `design` that they run on, if any, whether every launch has to
 (`strict`), and the [`PlanOptions`](@ref). `instead` is what takes the lists of
 stages in place of launching them, or `nothing` where they are launched (see
-[`take_list!`](@ref)): a dry run, `@device_code_npu`, [`IRON.stage_lists`](@ref)
+[`take_list!`](@ref)): a dry run (`DryRun`), `@device_code_npu`, [`IRON.stage_lists`](@ref)
 or [`IRON.fused_code`](@ref).
 """
 Base.@kwdef struct LaunchScope
@@ -157,16 +167,16 @@ for each of its launches, and with `strict` is an error that names the line.
 shared(f, design::SharedDesign; strict::Bool = SCOPE[].strict) =
     Base.ScopedValues.with(f, SCOPE => LaunchScope(SCOPE[]; design, strict))
 
-const DRY_RUN_MARK = "a dry run for an `IRON.SharedDesign` records the matrix product that \
-    was to store into it and does not compute it; read results when the launches run, \
-    in `IRON.shared`"
+const DRY_RUN_MARK = "a dry run for an `IRON.SharedDesign` or of `IRON.prepare` records the launch \
+    that was to store into it and does not run it; read results when the launches run"
 
 """
     IRON.dry_run() -> Bool
 
 Whether this code runs in the dry run that an [`IRON.SharedDesign`](@ref) is
-made from, where matrix products are recorded and not computed. A program that
-reads results between its launches leaves that out there:
+made from, or in that of [`IRON.prepare`](@ref), where matrix products are
+recorded and not computed. A program that reads results between its launches
+leaves that out there:
 
     hidden!(h, x)
     IRON.dry_run() || record!(statistics, Array(h))
@@ -178,54 +188,63 @@ run started and did not wait for.
 dry_run() = records_dry(SCOPE[])
 records_dry(scope::LaunchScope) = scope.instead isa DryRun && !(@atomic scope.instead.closed)
 
-const DRY_RUN_LATE = "a task started in the dry run for an `IRON.SharedDesign` reached the \
+const DRY_RUN_LATE = "a task started in a dry run for an `IRON.SharedDesign` or of `IRON.prepare` reached the \
     matrix product or convolution that was to store into it after the dry run had \
     ended, so it was not computed"
 
 # Record `statements` for the dry run `dry` instead of running them. `others`
 # are destinations of stages that are not computed either and of which the
 # design has nothing.
-function record_dry!(dry::DryRun, statements::Vector{Statement}, others::Vector{NPUArray} = NPUArray[])
-    dests = NPUArray[NPUArray[s.dest for s in statements]; others]
+function record_dry!(dry::DryRun{Vector{Statement}}, statements::Vector{Statement}, others::Vector{NPUArray} = NPUArray[])
     @lock dry.lock begin
-        if @atomic dry.closed
-            # Nobody may look at the error of such a task: what it was to
-            # store is not left to be read as if it had.
-            foreach(dest -> undefine!(dest, DRY_RUN_LATE), dests)
-            error(
-                "IRON: a task started in the dry run for an `IRON.SharedDesign` reached a \
-                matrix product or convolution after the dry run had ended, so it is not \
-                computed. Wait for the tasks of a dry run before it ends"
-            )
-        end
-        isempty(statements) || push!(dry.runs, copy(statements))
-        for dest in dests
-            dest.shared.undefined === DRY_RUN_MARK && continue
-            push!(dry.marked, (dest, dest.shared.undefined))
-            undefine!(dest, DRY_RUN_MARK)
-        end
+        mark_dry!(dry, NPUArray[NPUArray[s.dest for s in statements]; others])
+        isempty(statements) || push!(dry.found, copy(statements))
     end
     return nothing
+end
+
+# Mark `dests`, which `dry` does not compute, as without contents until it ends.
+function mark_dry!(dry::DryRun, dests::Vector{NPUArray})
+    if @atomic dry.closed
+        # Nobody may look at the error of such a task: what it was to
+        # store is not left to be read as if it had.
+        foreach(dest -> undefine!(dest, DRY_RUN_LATE), dests)
+        error(
+            "IRON: a task started in the dry run for an `IRON.SharedDesign` or of `IRON.prepare` reached a \
+            matrix product, a convolution or a tile kernel after the dry run had ended, so it is not \
+            computed. Wait for the tasks of a dry run before it ends"
+        )
+    end
+    for dest in dests
+        dest.shared.undefined === DRY_RUN_MARK && continue
+        push!(dry.marked, (dest, dest.shared.undefined))
+        undefine!(dest, DRY_RUN_MARK)
+    end
+    return nothing
+end
+
+# End `dry`: the arrays are what they were, but for those the host has stored into.
+function end_dry_run!(dry::DryRun)
+    return @lock dry.lock begin
+        @atomic dry.closed = true
+        for (array, before) in Iterators.reverse(dry.marked)
+            array.shared.undefined === DRY_RUN_MARK && undefine!(array, before)
+        end
+    end
 end
 
 # With `nothing` for `compiling` the design is not compiled here, but when the
 # first launch needs it; a function is called in place of the build.
 function SharedDesign(f, base::Union{Nothing, SharedDesign} = nothing; compiling = missing)
-    SCOPE[].instead isa DryRun && error("IRON: a dry run for an `IRON.SharedDesign` is in another's")
+    SCOPE[].instead isa DryRun && error("IRON: a dry run for an `IRON.SharedDesign` is in another's or in that of `IRON.prepare`")
     check_host_access()
-    dry, options = DryRun(), SCOPE[].options
+    dry, options = DryRun{Vector{Statement}}(), SCOPE[].options
     try
         Base.ScopedValues.with(f, SCOPE => LaunchScope(; options, instead = dry))
     finally
-        @lock dry.lock begin
-            @atomic dry.closed = true
-            # The arrays are what they were, but for those the host has stored into.
-            for (array, before) in Iterators.reverse(dry.marked)
-                array.shared.undefined === DRY_RUN_MARK && undefine!(array, before)
-            end
-        end
+        end_dry_run!(dry)
     end
-    runs = @lock dry.lock copy(dry.runs)
+    runs = @lock dry.lock copy(dry.found)
     # The design of tile kernels has the kernels of each recorded run as the
     # launches of that run choose them in `IRON.shared`: the kernels of a
     # launch are chosen for the stages that are in it.

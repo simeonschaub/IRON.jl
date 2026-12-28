@@ -57,6 +57,34 @@ share a launch if they have the same number of columns and none of them reads a
 padded copy of another's result, through that array or a `reshape` of it;
 others run as launches of their own, in order.
 
+## Arrays with memory for whole tiles
+
+The copy to a padded buffer takes time on every launch. An array can have the
+memory for whole tiles itself, and keeps its size:
+
+```julia
+x = NPUArray(X; memory = (128, 48))     # X is 100 x 40
+size(x), IRON.memory_size(x)            # (100, 40), (128, 48)
+```
+
+[`IRON.prepare`](@ref) finds the memory that the launches of a call need, and
+returns its arguments with it:
+
+```julia
+W, h = IRON.prepare(layer!, W, h)       # runs nothing
+for _ in 1:steps
+    layer!(W, h)                        # copies nothing
+end
+```
+
+What is past the elements is the padding of the array, a member of
+[`nt.PaddingMode`](@ref): zeros unless `padding` says otherwise. A tile kernel
+that loads with another `padding_mode` gets a padded copy as before, so any
+array works in any call. A launch may store past the elements. The host writes
+the padding again when a later launch loads it, which waits for the launch that
+stored there; `padding = nt.PaddingMode.Undetermined` is for an array whose
+padding no launch loads.
+
 ## Launches do not wait
 
 A product, an `@fuse` expression and an `@npu` launch return as soon as their

@@ -62,9 +62,10 @@ members are cuTile.jl's: `nt.PaddingMode.Zero` (the default here),
 `Undetermined` (anything, which here is zeros), `NegZero`, `Nan`, `PosInf` and
 `NegInf`, the last four for arrays of floats.
 
-The host pads: an array that does not hold whole tiles is copied to one that
-does, filled with the value of the mode. So the loads that a launch makes of
-one array have one mode.
+The host pads: an array whose memory does not hold whole tiles, or whose padding
+is of another mode, is copied to one that does, filled with the value of the mode
+(see [`IRON.memory_size`](@ref) and [`IRON.prepare`](@ref)). So the loads that a
+launch makes of one array have one mode.
 """
 PaddingMode
 

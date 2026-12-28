@@ -86,10 +86,13 @@ stage_size(x) = size(x)
 nothing_stored(count::Int) =
     "`@device_code_npu`: $count $(count == 1 ? "stage stores" : "stages store") into arrays without elements, which is no launch"
 
+# An array that no launch can use, for what only looks at sizes and types.
+array_without_device(::Type{T}, dims::Dims{N}) where {T, N} = NPUArray{T, N}(nothing, Array{T}(undef, dims))
+
 # A new array for the result of a stage in `scope`: one of the host where lists
 # are only collected.
 @inline fresh_array(scope::LaunchScope, ::Type{T}, dims::Dims{N}) where {T, N} =
-    scope.instead isa StageLists ? NPUArray{T, N}(nothing, Array{T}(undef, dims)) : _npu_empty(T, dims)::NPUArray{T, N}
+    scope.instead isa StageLists ? array_without_device(T, dims) : _npu_empty(T, dims)::NPUArray{T, N}
 
 # --- the stores of stages -------------------------------------------------------------------
 
@@ -179,7 +182,11 @@ end
 
 @inline function record_array!(r::Recorder, a::NPUArray)
     push!(r.arrays, a)
-    return record_dims!(r, size(a.data))
+    record_dims!(r, size(a))
+    # What `memory_layout` says, in numbers.
+    has_padding(a) || return record_int!(r, 0)
+    record_int!(r, 1 + Int(a.padding))
+    return record_dims!(r, memory_size(a))
 end
 
 @inline number_bits(x::Union{Int64, UInt64, Float64}) = reinterpret(Int, x)
@@ -287,6 +294,7 @@ next_float!(c::ListReader) = c.r.floats[c.float += 1]
 function next_array!(c::ListReader, ::Type{A}) where {A <: NPUArray}
     a = c.r.arrays[c.array += 1]::A
     c.int += ndims(a)
+    next_int!(c) == 0 || (c.int += ndims(a))
     return a
 end
 
@@ -585,11 +593,22 @@ take_list!(lists::StageLists, r::Recorder) = @lock lists.lock begin
     push!(lists.keys, copy(ListKey(r, list_mode(r.scope))))
     nothing
 end
-function take_list!(dry::DryRun, r::Recorder)
+function take_list!(dry::DryRun{Vector{Statement}}, r::Recorder)
     stages = recorded_stages(r)
     # Stages that compute nothing are no launch there either.
     stores_nothing(stages, r.arrays) || return record_dry_list!(dry, stages)
     foreach(((dest, _),) -> undefine!(dest, nothing), stages)
+    return nothing
+end
+# The launches are made, and recorded in place of running.
+function take_list!(dry::DryRun{MemoryNeed}, r::Recorder)
+    entry = list_entry(r.program, r, r.scope)
+    isempty(entry.launches) && foreach(((dest, _),) -> undefine!(dest, nothing), recorded_stages(r))
+    for l in entry.launches
+        # Those of the list: no launch needs more of its own arrays than they have.
+        arrays = NPUArray[q > 0 ? r.arrays[q] : l.blank for q in l.positions]
+        record_needs!(dry, l.launch, arrays, findall(>(0), l.positions))
+    end
     return nothing
 end
 function take_list!(plans::PlanTexts, r::Recorder)
@@ -604,7 +623,7 @@ end
 # of launching it: the statements of its products and convolutions, which a
 # shared design is made of. Nothing of the list is computed, so what any of its
 # stages was to store cannot be read until the dry run is over.
-function record_dry_list!(dry::DryRun, stages)
+function record_dry_list!(dry::DryRun{Vector{Statement}}, stages)
     statements = Statement[]
     others = NPUArray[]
     for (p, range) in stage_runs(stages)
@@ -781,7 +800,8 @@ written if `lines` says so, and its expression, with the arrays named `a1`,
 `a2`, ... in the order they are first read or stored in the list; then the
 sizes and element types of what it reads and stores, an array that an earlier
 stage of the launch stores being marked; then its calls of tile kernels (see
-`kernel_text`). A stage whose calls are in two launches is written out in the
+`kernel_text`); and last the arrays that the launch copies every time, and why
+(see `launch_copies`). A stage whose calls are in two launches is written out in the
 first.
 """
 function plan_text(planning, stages, lines::Vector{Symbol} = Symbol[])
@@ -820,6 +840,12 @@ function plan_text(planning, stages, lines::Vector{Symbol} = Symbol[])
                 println(io, "    ", kernel_text(s))
             end
             stored[stage.stored] = i
+        end
+        # What is packed has memory for its tiles.
+        all_arrays = NPUArray[l.arrays; map(p -> array_without_device(packed_shape(p)...), l.packed)]
+        for (b, reason) in launch_copies(l.stages, all_arrays)
+            q = findfirst(a -> same_place(a, all_arrays[b]), names)
+            println(io, "  copies ", q === nothing ? "an array of its own" : "a$q", " every time: ", reason)
         end
     end
     if length(stage_runs(stages)) > 1 && length(planned) > 1 && !any(l -> l.apart, planned)

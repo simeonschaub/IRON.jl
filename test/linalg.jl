@@ -1534,7 +1534,7 @@ end
     @test all(a -> a.shared.undefined === nothing, (z, q))
     @test all(a -> occursin("after the dry run had", a.shared.undefined), (h, out, logits))
     foreach(a -> IRON.undefine!(a, nothing), (h, out, logits))
-    closed = IRON.DryRun()
+    closed = IRON.DryRun{Vector{IRON.Statement}}()
     @atomic closed.closed = true
     Base.ScopedValues.with(IRON.SCOPE => IRON.LaunchScope(; instead = closed)) do
         @test !IRON.dry_run()

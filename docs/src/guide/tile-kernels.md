@@ -360,6 +360,9 @@ after the launch. `padding_mode` chooses another padding value from
 t = nt.load(x, (1, j), (64, 16); padding_mode = nt.PaddingMode.NegInf)
 ```
 
+An array with memory for whole tiles and that padding is not copied (see
+[Arrays with memory for whole tiles](@ref)), and `nt.report` says which are.
+
 With `edge = :overlap` nothing is copied. The last tile ends where the array
 ends and overlaps the tile before it:
 

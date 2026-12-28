@@ -850,9 +850,11 @@ function check_arguments(p::Program, arrays)
     length(arrays) == length(p.argtypes) ||
         error("IRON: design takes $(length(p.argtypes)) buffers, got $(length(arrays))")
     for (i, (a, A)) in enumerate(zip(arrays, p.argtypes))
-        (eltype(a) === eltype(A) && length(a) == length(A)) || error(
+        # The design moves all of the memory of an array (see `memory_size`).
+        elements = prod(memory_size(a))
+        (eltype(a) === eltype(A) && elements == length(A)) || error(
             "IRON: buffer $i of the design is a $A ($(length(A)) elements of \
-            $(eltype(A))), but the array passed for it has $(length(a)) elements of \
+            $(eltype(A))), but the array passed for it has $elements elements of \
             $(eltype(a))"
         )
     end
@@ -890,8 +892,17 @@ differ, since the design sees only its column-major storage.
 The first call opens the device and loads the xclbin; later calls reuse them.
 """
 function run!(c::CompiledProgram, arrays::NPUArray...; sync::Bool = true, async::Bool = false)
-    check_arguments(c.program, arrays)
-    return launch_instructions!(c, [ArrayUse(a, true, true) for a in arrays]; sync, async)
+    return run_arrays!(c, c.program, arrays; sync, async)
+end
+
+# Run `owner`, a design or a sequence of `program`, on `arrays`, all of whose memory it may
+# load and store.
+function run_arrays!(owner, program::Program, arrays; sync::Bool, async::Bool)
+    check_arguments(program, arrays)
+    foreach(fill_padding!, arrays)
+    launch_instructions!(owner, [ArrayUse(a, true, true) for a in arrays]; sync, async)
+    foreach(a -> has_padding(a) && (shared_buffer(a).stale_padding = true), arrays)
+    return nothing
 end
 
 """
@@ -901,8 +912,7 @@ Run the [`Sequence`](@ref) `sequence` on its design, as [`run!`](@ref) runs a
 compiled program: `arrays` are its program's host buffers.
 """
 function run!(s::Sequence, arrays::NPUArray...; sync::Bool = true, async::Bool = false)
-    check_arguments(s.program, arrays)
-    return launch_instructions!(s, [ArrayUse(a, true, true) for a in arrays]; sync, async)
+    return run_arrays!(s, s.program, arrays; sync, async)
 end
 
 # Fail if an array of the `uses` of a launch has no buffer on the device (see

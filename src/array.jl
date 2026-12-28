@@ -59,8 +59,9 @@ an array of the size of `A`, or of `dims`, in memory of the dimensions `memory`,
 each at least the array's and the first a whole number of 32-bit words. The
 memory past the elements holds what the keyword `padding` says, a member of
 `nt.PaddingMode` (`nt.PaddingMode.Zero` by default, and with `Undetermined`
-anything), and keeps holding it: the host's functions write the elements only.
-Launches work on any array, and [`IRON.memory_size`](@ref) and
+anything). The host's functions write the elements only, and what a launch
+stores past them is overwritten before a launch loads it. Launches work on any
+array, and [`IRON.memory_size`](@ref) and
 [`IRON.padding`](@ref) say what an array has.
 
 The NPU uses the memory of the system, so an `NPUArray` can also be made of the
@@ -127,7 +128,9 @@ array, or two of one buffer, element type and size, as an array and its
 `reshape` to the size it has. What is stored into one is read from the other,
 so a launch takes them as one array.
 """
-same_place(x::NPUArray, y::NPUArray) = x === y || (eltype(x) === eltype(y) && size(x) == size(y) && buffer_key(x) == buffer_key(y))
+same_place(x::NPUArray, y::NPUArray) = x === y || (
+    eltype(x) === eltype(y) && size(x) == size(y) && memory_size(x) == memory_size(y) && buffer_key(x) == buffer_key(y)
+)
 
 # The place of the array `a` among `arrays`, the arrays of a launch: that of
 # the first of them that is the same place (see `same_place`). It is added if
@@ -247,6 +250,35 @@ What the memory of `a` past its elements holds, as a member of `nt.PaddingMode`
 (see [`NPUArray`](@ref)).
 """
 padding(a::NPUArray) = a.padding
+
+# What tells the memory of `a` from that of an array of the same size: `nothing`, or
+# its dimensions and what its padding holds.
+memory_layout(a::NPUArray) = has_padding(a) ? (memory_size(a), a.padding) : nothing
+
+# Give the padding of `a` its value again if a launch has stored past the elements:
+# what comes before a launch loads it. This waits for that launch.
+function fill_padding!(a::NPUArray{T}) where {T}
+    st = shared_buffer(a)
+    st.stale_padding || return nothing
+    if a.padding !== PaddingMode.Undetermined
+        host_sync!(a; write = true)
+        GC.@preserve a fill_past!(a.data, a.dims, padding_value(T, Symbol(a.padding)))
+        host_wrote!(a)
+    end
+    st.stale_padding = false
+    return nothing
+end
+
+# Store `value` in all of `data` but its first `dims` elements.
+function fill_past!(data::Array{T, N}, dims::Dims{N}, value::T) where {T, N}
+    for d in 1:N
+        # Of dimension `d` what is past the end, of those before it the elements, and
+        # of those after it all: every element once.
+        ranges = ntuple(e -> e < d ? (1:dims[e]) : e == d ? ((dims[e] + 1):size(data, e)) : (1:size(data, e)), Val(N))
+        fill!(view(data, ranges...), value)
+    end
+    return data
+end
 
 # The elements of `a` in the host's array of its memory: that array, or its first
 # ones in every dimension.
@@ -404,7 +436,8 @@ and is the way to prefer; both also wait for the launches that use `a`, which
 may still be running. The `Array` is not to be used after `a` and its
 `reshape`s are dropped. For an array with memory for more than its elements
 (see [`NPUArray`](@ref)) it is all of that memory, of the size
-[`IRON.memory_size`](@ref)`(a)`, with the padding that is to stay as it is.
+[`IRON.memory_size`](@ref)`(a)`. Its padding is to stay as it is, and is not
+defined after a launch that stores into `a`.
 """
 Base.unsafe_wrap(::Type{Array}, a::NPUArray) = reshape(a.data, size(a.data))
 

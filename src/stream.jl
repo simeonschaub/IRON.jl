@@ -139,8 +139,9 @@ the arrays that `unsafe_wrap` gives of the same memory): the buffer object; the
 memory that IRON mapped for it, if it did; whether the buffer is of the memory of an `Array` of the user's; why its
 contents are not defined, if they are not, with the work whose error that is,
 if it is one's; whether a lost run may still write it; which side has written
-it since the caches were synced; and the unfinished work that writes it last
-and that reads it since.
+it since the caches were synced; whether a launch has stored past the elements of
+its arrays since their padding was filled (see `fill_padding!`); and the
+unfinished work that writes it last and that reads it since.
 """
 mutable struct SharedBuffer
     # The XRT buffer object, which the GC frees with this; `nothing` for an array
@@ -160,12 +161,13 @@ mutable struct SharedBuffer
     failed::Union{Nothing, Work}
     lost::Bool
     newer::UInt8
+    stale_padding::Bool
     writer::Union{Nothing, Work}
     readers::Vector{Work}
 end
 
 function SharedBuffer(bo; wrapped::Bool = false, memory::NTuple{2, UInt} = (UInt(0), UInt(0)), mapping = nothing)
-    shared = SharedBuffer(bo, wrapped, memory, mapping, nothing, nothing, false, IN_SYNC, nothing, Work[])
+    shared = SharedBuffer(bo, wrapped, memory, mapping, nothing, nothing, false, IN_SYNC, false, nothing, Work[])
     mapping === nothing || finalizer(end_buffer!, shared)
     return shared
 end

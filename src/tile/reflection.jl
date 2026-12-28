@@ -108,12 +108,10 @@ end
 
 function NPUTile.report(io::IO, call::TileCall; program::Bool = false)
     kernel, arrays = analyzed(call), launch_arrays(TileCall[call])
-    kernels, stage, memory = TileKernel[kernel], TileStage(kernel, call, arrays), memory_of(arrays)
-    plan = plan_launch(
-        kernel; sizes = map(size, array_arguments(call)), call.grid, integers = integer_values(call),
-        reach = grid_reach(call.grid, in_place(stage, memory)),
-    )
-    design = kernels_design(kernels; stages_memory(kernels, TileStage[stage], map(size, arrays), memory, TileOptions())...)
+    kernels, stages = TileKernel[kernel], TileStage[TileStage(kernel, call, arrays)]
+    buffers = map(stage_buffers, stages)
+    plan = only(launch_memory(stages, buffers, arrays, loaded_padding(stages, buffers, arrays)).plans)
+    design = kernels_design(kernels; stages_memory(kernels, stages, arrays, TileOptions())...)
     core = only(design.plans)
     streams = design.streams
     names = argument_names(kernel)
@@ -141,6 +139,10 @@ function NPUTile.report(io::IO, call::TileCall; program::Bool = false)
         padding > 0 && print(io, "; ", padding, " bytes of padding to an object of ", object)
         println(io)
         describe_motion(io, kernel, a)
+    end
+    for (b, reason) in launch_copies(stages, arrays)
+        name = names[kernel.arrays[findfirst(==(b), only(stages).arrays)]]
+        println(io, "  ", name, " is copied for every launch: ", reason)
     end
     shares = launch_shares(plan; most = design.cols)
     println(io, "  the grid is dealt to ", length(shares), " columns of 4 cores, ", join(unique(s.rounds for s in shares), " or "), " rounds each")
@@ -236,7 +238,7 @@ function mlir_call(f, args::Tuple; io::IO = stdout, grid = nothing, design = not
     if design === nothing
         stages, arrays = launched_stages(f, args; grid)
         kernels = unique(kernel_identity, TileKernel[s.kernel for s in stages])
-        design = kernels_design(kernels; stages_memory(kernels, stages, map(size, arrays), memory_of(arrays), TileOptions())...)
+        design = kernels_design(kernels; stages_memory(kernels, stages, arrays, TileOptions())...)
     else
         design = design.design
     end

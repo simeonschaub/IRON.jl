@@ -812,7 +812,7 @@ end
         launch = only(launches([IRON.Statement(plain, sums, IRON.MatMul(left, right), none)]; form = IRON.DenseForm(64, 64, 64, :groups, 64, hold)))
         stage = only(launch.tiles.stages)
         @test IRON.kernel_tiles(stage.kernel) == (64, 64, 64, 0, hold)
-        @test IRON.stages_memory(IRON.TileKernel[stage.kernel], [stage], [map(size, (sums, left, right))[findfirst(==(b), stage.arrays)] for b in 1:3], 1:3, IRON.TileOptions()).held == hold ÷ 64
+        @test IRON.stages_memory(IRON.TileKernel[stage.kernel], [stage], [(sums, left, right)[findfirst(==(b), stage.arrays)] for b in 1:3], IRON.TileOptions()).held == hold ÷ 64
     end
     # The weights stay in the memory tiles where sending them again for every group of
     # columns would take longer, which the estimate tells as the launch does.
@@ -834,8 +834,8 @@ end
         @test with_bias.tiles !== nothing
         for (given, some, out) in ((launch, (sums, left, right), 4), (with_bias, (narrow, left, right, only(bias)), 1))
             stage = only(given.tiles.stages)
-            arrays = [map(size, some)[findfirst(==(b), stage.arrays)] for b in eachindex(some)]
-            memory(keep) = IRON.stages_memory(IRON.TileKernel[stage.kernel], [stage], arrays, eachindex(arrays), IRON.TileOptions(; keep))
+            arrays = [some[findfirst(==(b), stage.arrays)] for b in eachindex(some)]
+            memory(keep) = IRON.stages_memory(IRON.TileKernel[stage.kernel], [stage], arrays, IRON.TileOptions(; keep))
             @test memory(nothing).kept == IRON.int8_kept(IRON.Planning(), wanted, M, K, N, true, out, length(some) > 3)
             @test memory(true).kept && !memory(false).kept
         end
@@ -847,7 +847,7 @@ end
         calls = [IRON.tile_call(stored_or_not!, (arrays..., n); grid = (4, 32)) for n in stored]
         kernel = IRON.analyzed(first(calls))
         stages = [IRON.TileStage(kernel, call, arrays) for call in calls]
-        memory = IRON.stages_memory(IRON.TileKernel[kernel], stages, map(size, arrays), eachindex(arrays), IRON.TileOptions(; keep = true))
+        memory = IRON.stages_memory(IRON.TileKernel[kernel], stages, arrays, IRON.TileOptions(; keep = true))
         @test memory.kept == all(==(1), stored)
     end
     # The tasks of a launch take no more descriptors than the memory tile has left.

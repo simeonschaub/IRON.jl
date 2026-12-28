@@ -13,6 +13,9 @@ Arrays on the device and what is computed on them. See
 NPUArray
 Base.Array(::NPUArray)
 Base.reshape(::NPUArray{T}, ::NTuple{N, Int}) where {T, N}
+memory_size
+padding
+prepare
 on_host
 Base.unsafe_wrap(::Type{NPUArray}, ::Array{T, N}) where {T, N}
 Base.unsafe_wrap(::Type{Array}, ::NPUArray)

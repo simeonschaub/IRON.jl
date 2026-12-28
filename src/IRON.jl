@@ -172,6 +172,7 @@ include("fuse/kernels.jl")
 include("fuse/forms.jl")
 include("fuse/planning.jl")
 include("fuse/shared.jl")
+include("fuse/memory.jl")
 include("fuse/cost.jl")
 include("fuse/choice.jl")
 include("fuse/tile_launch.jl")
@@ -232,7 +233,7 @@ export QuantizedMatrix
 
 # Names that users call or see without their being exported.
 public compile, run!, instructions, close_design!, CompiledProgram, Sequence, Endpoint, npu1
-public KernelError, FifoHandle, vreduce_add, vfma, reduce_lanes, on_host, aligned_array, run_counts, reset_run_counts!, SharedDesign, shared, dry_run, synchronize, @sync, stream, Stream
+public KernelError, FifoHandle, vreduce_add, vfma, reduce_lanes, on_host, aligned_array, run_counts, reset_run_counts!, SharedDesign, shared, dry_run, prepare, memory_size, padding, synchronize, @sync, stream, Stream
 public inverse_sqrt, logistic, erf, erfc
 public MicrofloatFormat, microfloat_format, mlir_eltype
 public empty_plans!

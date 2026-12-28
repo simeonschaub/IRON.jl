@@ -130,7 +130,7 @@ function plan_stages(::ProductPlanner, planning, stages, before::Int)
         end
         # A product and its pass over columns that are two launches stay two.
         apart = !isempty(tiles.packed) || isempty(launch.statements) || isempty(launch.stages)
-        push!(planned, PlannedLaunch(tiles.stages, given, Int[], floats, checks, apart, own, first(launch.statements) - 1 .+ tiles.of))
+        push!(planned, PlannedLaunch(tiles.stages, given, Int[], floats, checks, apart, own, first(launch.statements) - 1 .+ tiles.of, tiles.packed))
     end
     return planned
 end

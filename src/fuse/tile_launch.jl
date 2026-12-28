@@ -745,7 +745,7 @@ function tile_plan(planning, run::TileRun, arrays::Vector{NPUArray})
                     map(s -> s.grid, stages), map(s -> own_bytes(s.kernel, map(b -> size(arrays[b]), s.arrays)), stages),
                     shared_weight(design_streams(kernels)), options.columns,
                 )
-                built_tile_design(kernels; options, rows, (rows ? stages_memory(kernels, stages, map(size, arrays), memory_of(arrays), options) : (;))...)
+                built_tile_design(kernels; options, rows, (rows ? stages_memory(kernels, stages, arrays, options) : (;))...)
             else
                 compiled_tile_design(shared.design; options)
             end
@@ -767,8 +767,12 @@ function tile_plan(planning, run::TileRun, arrays::Vector{NPUArray})
 end
 
 # The array of a launch's own for what is packed, or for no use.
-packed_array(p::PackedWeights) = fill!(NPUArray{BFloat16}(undef, 16, weight_columns(p.kernel)), padding_value(BFloat16, :Zero))
-packed_array(p::UnusedArgument) = fill!(NPUArray{p.type}(undef, p.size...), zero(p.type))
+function packed_array(p::Union{PackedWeights, UnusedArgument})
+    T, dims = packed_shape(p)
+    return fill!(NPUArray{T}(undef, dims...), zero(T))
+end
+packed_shape(p::PackedWeights) = (BFloat16, (16, weight_columns(p.kernel)))
+packed_shape(p::UnusedArgument) = (p.type, p.size)
 
 # Pack the weights of the launch `run` into the arrays `packed` of its plan,
 # from the `arrays` and the `numbers` of the launch.
