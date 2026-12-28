@@ -650,11 +650,49 @@ function check_sequence(p::Program)
     return nothing
 end
 
+"""
+    DesignContext()
+
+What the cores of one design share while `generate_mlir` compiles them.
+"""
+struct DesignContext
+    # The functions that the cores call by name, mapped to their MLIR function types,
+    # which `generate_mlir` declares in the device.
+    externals::Dict{String, String}
+    # The structured IR of the kernels compiled so far, by function and argument
+    # types. The cores mostly run the same few kernels, and lowering a kernel only
+    # reads its IR.
+    structured::Dict{Tuple{Any, Any}, RegionIR.IR}
+end
+DesignContext() = DesignContext(Dict{String, String}(), Dict{Tuple{Any, Any}, RegionIR.IR}())
+
+"""
+    CoreContext(design, endpoints = Dict())
+
+What the kernels of one core of a design share while they are compiled.
+"""
+mutable struct CoreContext
+    const design::DesignContext
+    # Whether the core has a `vsrs` that shifts, and so rounds halves upwards.
+    shifts::Bool
+    # The names of the core's endpoints that have others than their FIFOs, by the
+    # FIFO's: those that a memory tile's program feeds (see `kept_endpoint`).
+    const endpoints::Dict{String, String}
+    # The views of tiles that the code of the core has made (see `tile_view`): for the MLIR
+    # value of each, the buffer it is a view of and the offset of its first element
+    # in that buffer, an `Int` or an MLIR value. A `memref.reinterpret_cast` places its
+    # result from the start of a buffer, not from the start of the memref it is
+    # given, so a view of a view is made from the buffer.
+    const views::Dict{IR.Value, Tuple{IR.Value, Any}}
+end
+CoreContext(design::DesignContext, endpoints = Dict{String, String}()) =
+    CoreContext(design, false, endpoints, Dict{IR.Value, Tuple{IR.Value, Any}}())
+
 # The core body of a worker: an unbounded scf.for, so the core loops forever and is
 # paced by FIFO backpressure. Each iteration either acquires one tile per endpoint,
 # runs the kernel and releases them, or runs the worker's own program, which does
 # its acquiring and releasing itself.
-function emit_core_body!(ctx::IR.Context, @nospecialize(w::Worker), scratch::Vector{IR.Value}, device)
+function emit_core_body!(ctx::IR.Context, core::CoreContext, @nospecialize(w::Worker), scratch::Vector{IR.Value}, device)
     body = IR.Block(IR.Type[], IR.Location[])
 
     lower = arith.constant(;
@@ -671,8 +709,7 @@ function emit_core_body!(ctx::IR.Context, @nospecialize(w::Worker), scratch::Vec
     push!(body, step)
 
     loop_body = IR.Block([IR.IndexType(; context = ctx)], [loc(ctx)])
-    shifted = Ref(false)
-    Base.ScopedValues.@with SHIFTS_ROUNDED => shifted emit_loop_body!(ctx, loop_body, w, scratch)
+    emit_loop_body!(ctx, core, loop_body, w, scratch)
     # `aiecc` makes a core with an `aievec.srs` round halves upwards, for all it
     # rounds, its `BFloat16` results too. `aie-opt` makes such an operation of
     # every narrowing of integer lanes and of a sign extension of lanes of
@@ -680,7 +717,7 @@ function emit_core_body!(ctx::IR.Context, @nospecialize(w::Worker), scratch::Vec
     # round. Unless a `vsrs` shifts, and so needs that rounding, the core rounds
     # halves to even, as the host does. The register is set once, here: the
     # compiler does not keep a setting in step with the operations around it.
-    shifted[] || round_to_even!(ctx, body, device)
+    core.shifts || round_to_even!(ctx, core, body, device)
     push!(loop_body, scf.yield(IR.Value[]; location = loc(ctx)))
     push!(
         body, scf.for_(
@@ -694,27 +731,27 @@ function emit_core_body!(ctx::IR.Context, @nospecialize(w::Worker), scratch::Vec
     return region(body)
 end
 
-# The code of one turn of the worker `w` of a core, into `loop_body`.
-function emit_loop_body!(ctx::IR.Context, loop_body::IR.Block, @nospecialize(w::Worker), scratch::Vector{IR.Value})
+# The code of one turn of the worker `w` of the core `core`, into `loop_body`.
+function emit_loop_body!(ctx::IR.Context, core::CoreContext, loop_body::IR.Block, @nospecialize(w::Worker), scratch::Vector{IR.Value})
     if w.manual
         handles = Any[handle_type(ep, i) for (i, ep) in enumerate(w.endpoints)]
         argtypes = Tuple{handles..., w.scratch..., map(typeof, w.args)...}
         fifos = String[ep.fifo.name for ep in w.endpoints]
-        compile_kernel!(ctx, loop_body, w.kernel, argtypes, scratch; fifos)
+        compile_kernel!(ctx, loop_body, w.kernel, argtypes, scratch; fifos, core)
     else
         tiles = IR.Value[]
         for ep in w.endpoints
             T = tiletype(ep)
-            acquire = objectfifo_acquire_op(ctx, ep.fifo.name, ep.port, memref_type(ctx, T))
+            acquire = objectfifo_acquire_op(ctx, core, ep.fifo.name, ep.port, memref_type(ctx, T))
             push!(loop_body, acquire)
             push!(tiles, IR.result(acquire, 1))
         end
 
         argtypes = Tuple{map(tiletype, w.endpoints)...}
-        compile_kernel!(ctx, loop_body, w.kernel, argtypes, tiles)
+        compile_kernel!(ctx, loop_body, w.kernel, argtypes, tiles; core)
 
         for ep in w.endpoints
-            push!(loop_body, objectfifo_release_op(ctx, ep.fifo.name, ep.port, 1))
+            push!(loop_body, objectfifo_release_op(ctx, core, ep.fifo.name, ep.port, 1))
         end
     end
     return nothing
@@ -922,8 +959,7 @@ function generate_mlir(p::Program; canonicalize::Bool = true, ctx::IR.Context = 
         )
     end
 
-    externals = Dict{String, String}()
-    structured = Dict{Tuple{Any, Any}, RegionIR.IR}()
+    design = DesignContext()
     for (i, (w, tile)) in enumerate(zip(rt.workers, core_tiles))
         # A worker's scratch tiles are buffers of its tile, named after its position
         # among the workers.
@@ -932,22 +968,19 @@ function generate_mlir(p::Program; canonicalize::Bool = true, ctx::IR.Context = 
             push!(device_body, op)
             IR.result(op, 1)
         end
-        views = Dict{IR.Value, Tuple{IR.Value, Any}}()
         endpoints = Dict{String, String}(ep.fifo.name => kept_endpoint(ep.fifo, i) for ep in w.endpoints if ep.fifo.name in kept)
-        body = Base.ScopedValues.with(EXTERNAL_FUNCTIONS => externals, STRUCTURED_KERNELS => structured, VIEW_BASES => views, KEPT_ENDPOINTS => endpoints) do
-            emit_core_body!(ctx, w, collect(IR.Value, scratch), p.device)
-        end
+        body = emit_core_body!(ctx, CoreContext(design, endpoints), w, collect(IR.Value, scratch), p.device)
         push!(device_body, core_op(ctx, tile, body; stack_size = w.stack_size))
     end
     # The functions the cores call by name, declared without a body.
-    for name in sort!(collect(keys(externals)))
+    for name in sort!(collect(keys(design.externals)))
         push!(
             device_body, create_op(
                 "func.func", loc(ctx);
                 regions = [IR.Region()],
                 properties = [
                     "sym_name" => IR.Attribute(name; context = ctx),
-                    "function_type" => parse(IR.Attribute, externals[name]; context = ctx),
+                    "function_type" => parse(IR.Attribute, design.externals[name]; context = ctx),
                     "sym_visibility" => IR.Attribute("private"; context = ctx),
                 ],
             )

@@ -227,6 +227,24 @@ function llc_command(peano, input, output; kind, flags = String[])
     return Cmd(`$(joinpath(peano, "bin", "llc")) $(llc_flags(flags)) --filetype=$kind $input -o $output`; env = aiecc().env)
 end
 
+# The flags to build a design again with after its checks have found `close`, `modes` and
+# `unfollowed` in a build with the flags `added` (see `close_locks_message`,
+# `mode_faults_message` and `unfollowed_jumps_message`), or none if that build is kept.
+# It is an error if a check still fails that the design was built again for.
+function flags_to_add(added, close, modes, unfollowed)
+    more = String[]
+    (close === nothing && unfollowed === nothing) || LOCK_FLAGS ⊆ added || append!(more, LOCK_FLAGS)
+    (modes === nothing && unfollowed === nothing) || MODE_FLAGS ⊆ added || append!(more, MODE_FLAGS)
+    isempty(more) || return more
+    # What cannot be told from the code is taken to be right without the pass that
+    # was seen to break it.
+    wrong = modes !== nothing && modes.wrong
+    # Of a design that fails both checks, both is said.
+    close === nothing || throw(CloseLocks(wrong ? "$close; also, $(modes.message)" : close))
+    wrong && throw(WrongModes(modes.message))
+    return more
+end
+
 """
     checked_compile(mlir_file; workdir, peano, flags, kwargs...) -> (xclbin, insts)
 
@@ -246,18 +264,9 @@ function checked_compile(mlir_file; workdir, peano, flags, kwargs...)
         close = close_locks_message(workdir)
         modes = mode_faults_message(workdir)
         unfollowed = unfollowed_jumps_message(workdir)
-        more = String[]
-        (close === nothing && unfollowed === nothing) || LOCK_FLAGS ⊆ added || append!(more, LOCK_FLAGS)
-        (modes === nothing && unfollowed === nothing) || MODE_FLAGS ⊆ added || append!(more, MODE_FLAGS)
-        if isempty(more)
-            # Of a design that fails both checks, both is said.
-            close === nothing || throw(CloseLocks(modes === nothing || !modes.wrong ? close : "$close; also, $(modes.message)"))
-            # What cannot be told from the code is taken to be right without the
-            # pass that was seen to break it.
-            (modes === nothing || !modes.wrong) && return built
-            throw(WrongModes(modes.message))
-        end
-        @debug "IRON: building the design again" close modes unfollowed
+        more = flags_to_add(added, close, modes, unfollowed)
+        isempty(more) && return built
+        @debug "IRON: building the design again" more close modes unfollowed
         # Only the code of this build may be there to be checked.
         foreach(f -> startswith(f, OPTIMIZED_CODE) && rm(joinpath(workdir, f)), readdir(workdir))
         append!(added, more)

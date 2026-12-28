@@ -40,23 +40,17 @@ function view_type(ctx::IR.Context, @nospecialize(T::Type{<:Tile}), offset::Unio
     )
 end
 
-function view_bases()
-    bases = VIEW_BASES[]
-    bases === nothing && throw(KernelError("a view of a tile is compiled in the core of a design only"))
-    return bases
-end
-
 """
     emit_view!(kc, block, T, source, offset) -> IR.Value
 
 The MLIR value of the tile of type `T` that starts `offset` elements, an `Int`
 or an MLIR value of type `index`, into the tile `source`. It is made from the
-buffer `source` is in, with the offsets added up (see `VIEW_BASES`).
+buffer `source` is in, with the offsets added up (see `CoreContext`).
 """
 function emit_view!(kc::KernelContext, block::IR.Block, @nospecialize(T::Type{<:Tile}), source::IR.Value, offset)
     ctx = kc.ctx
-    bases = view_bases()
-    base, before = view_base(source)
+    in_core(kc) || throw(KernelError("a view of a tile is compiled in the core of a design only"))
+    base, before = view_base(kc, source)
     total = if before isa Int && offset isa Int
         before + offset
     elseif before === 0
@@ -86,7 +80,7 @@ function emit_view!(kc::KernelContext, block::IR.Block, @nospecialize(T::Type{<:
     )
     push!(block, op)
     view = IR.result(op, 1)
-    bases[view] = (base, total)
+    kc.core.views[view] = (base, total)
     return view
 end
 
@@ -1344,8 +1338,6 @@ struct TileEmission
     scratch::Vector{IR.Value}   # the buffer of every scratch tile of the plan
 end
 
-const TILE_EMISSION = Base.ScopedValues.ScopedValue{Union{Nothing, TileEmission}}(nothing)
-
 """
     pool_slots(buffers, pool) -> Vector{Int}
 
@@ -1400,7 +1392,7 @@ function emit_helper!(kc::KernelContext, block::IR.Block, @nospecialize(f), argu
     operands = Any[a isa Pair ? parameters[next[] += 1] : literal(a) for a in arguments]
     result = apply!(b, f, operands...)
     RegionIR.return!(b, literal(nothing))
-    inner = KernelContext(kc.ctx, ir, kc.fifos)
+    inner = KernelContext(kc, ir)
     for (parameter, a) in zip(parameters, given)
         inner.values[parameter] = last(a)
     end
@@ -1422,23 +1414,19 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(kernel_
         (handle(ops[5]), handle(ops[6]), handle(ops[7])), scratch,
     )
     ir = plan.kernel.ir
-    inner = KernelContext(kc.ctx, ir, kc.fifos)
+    inner = KernelContext(kc, ir; tiles = emission)
     for (i, v) in enumerate(plan.fields)
         inner.values[v] = emit_helper!(
             kc, block, header_field, RegionIR.type(ir, v), emission.words_type => emission.words, HEADER_FIXED + i,
         )
     end
-    Base.ScopedValues.with(TILE_EMISSION => emission) do
-        emit_block!(inner, block, RegionIR.ROOT)
-    end
+    emit_block!(inner, block, RegionIR.ROOT)
     return nothing
 end
 
-# The plan of the tile kernel whose code `kc` is emitting, or `nothing`.
-function emitted_plan(kc::KernelContext)
-    em = TILE_EMISSION[]
-    return (em !== nothing && em.plan.kernel.ir === kc.ir) ? em : nothing
-end
+# What the operations of the tile kernel whose code `kc` is emitting are made from, or
+# `nothing` for other code.
+emitted_plan(kc::KernelContext) = kc.tiles::Union{Nothing, TileEmission}
 
 # Whether `op` is not compiled for a core: see [`CorePlan`](@ref).
 function tile_skipped(kc::KernelContext, op::RegionIR.Op)

@@ -59,6 +59,57 @@ function steps(rt::Runtime)
     end
 end
 
+# Peano compiles these cases to a jump to an address from a table. The number of
+# the type makes it another design every time the tests run.
+struct EightCases{K} end
+function (::EightCases{K})(a, o) where {K}
+    for i in 1:16
+        x = a[i]
+        o[i] = x == 0 ? K : x == 1 ? x * a[16] : x == 2 ? a[3] - K : x == 3 ? a[4] * Int32(7) :
+            x == 4 ? xor(a[5], K) : x == 5 ? a[6] << 3 : x == 6 ? a[7] + a[8] : x == 7 ? a[9] & K : x
+    end
+    return nothing
+end
+
+@testset "a design is built again for what its checks find" begin
+    again, locks, modes = IRON.flags_to_add, IRON.LOCK_FLAGS, IRON.MODE_FLAGS
+    both = [locks; modes]
+    wrong, unknown = (; message = "wrong mode", wrong = true), (; message = "unknown mode", wrong = false)
+    @test isempty(again(String[], nothing, nothing, nothing))
+    @test again(String[], "close", nothing, nothing) == locks
+    @test again(String[], nothing, wrong, nothing) == again(String[], nothing, unknown, nothing) == modes
+    # Code that cannot be followed can have either fault.
+    @test again(String[], "close", wrong, nothing) == again(String[], nothing, nothing, "jump") == both
+    @test again(locks, "close", wrong, nothing) == again(locks, nothing, nothing, "jump") == modes
+    # After that, only what is known to be wrong is an error.
+    @test isempty(again(both, nothing, unknown, "jump"))
+    @test_throws IRON.CloseLocks("close") again(locks, "close", nothing, nothing)
+    @test_throws IRON.CloseLocks("close") again(both, "close", unknown, nothing)
+    @test_throws IRON.CloseLocks("close; also, wrong mode") again(both, "close", wrong, nothing)
+    @test_throws IRON.WrongModes("wrong mode") again(modes, nothing, wrong, nothing)
+
+    # A core whose code cannot be followed is built twice, and that is kept.
+    T = Tile{Int32, Tuple{16}}
+    fa, fo = ObjectFifo{T}("a"), ObjectFifo{T}("o")
+    rt = Runtime()
+    start!(rt, Worker(EightCases{rand(Int32)}(), [consumer(fa), producer(fo)]))
+    fill!(rt, producer(fa), 1)
+    drain!(rt, consumer(fo), 2)
+    program = Program(npu2, rt, [T, T])
+    built(dir) = redirect_stdio(() -> IRON.compile(program; workdir = dir); stdout = devnull, stderr = devnull)
+    mktempdir() do dir
+        logger = Test.TestLogger(; min_level = Base.CoreLogging.Debug)
+        first_build = Base.CoreLogging.with_logger(() -> built(dir), logger)
+        found = filter(log -> log.message == "IRON: building the design again", logger.logs)
+        @test [log.kwargs[:more] for log in found] == [both]
+        @test occursin("goes to an address from a register", only(found).kwargs[:unfollowed])
+        @test IRON.unfollowed_jumps_message(dir) !== nothing && IRON.close_locks_message(dir) === nothing
+        mktempdir() do other
+            @test built(other).xclbin == first_build.xclbin && !isfile(joinpath(other, "aiecc.log"))
+        end
+    end
+end
+
 @testset "the distance of lock instructions" begin
     close(assembly) = [(p.cycles, p.first, p.second) for p in IRON.close_locks(assembly)]
     nops(n) = "\tnop\t\n"^n

@@ -48,9 +48,8 @@ end
 
 is_kept(l::Link) = l.kept > 0
 
-# The names of the endpoints of a worker's core that have others than its FIFO, by the
-# FIFO's: those that a memory tile's program feeds.
-const KEPT_ENDPOINTS = Base.ScopedValues.ScopedValue(Dict{String, String}())
+# The name of the endpoint of the core of the worker `worker` of `fifo`, which a memory
+# tile's program feeds.
 kept_endpoint(fifo::ObjectFifo, worker::Int) = "$(fifo.name)_core$worker"
 
 # The most that a lock of a memory tile counts to. More hangs the launch.

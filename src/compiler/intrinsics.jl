@@ -87,13 +87,13 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(acquire
     handle = fifo_handle(kc, acquire!, ops[1])
     type = memref_type(kc.ctx, tiletype(handle))
     return push_result!(
-        block, objectfifo_acquire_op(kc.ctx, fifo_name(kc, handle), fifo_port(handle), type)
+        block, objectfifo_acquire_op(kc.ctx, kc.core, fifo_name(kc, handle), fifo_port(handle), type)
     )
 end
 
 function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(release!), ops)
     handle = fifo_handle(kc, release!, ops[1])
-    push!(block, objectfifo_release_op(kc.ctx, fifo_name(kc, handle), fifo_port(handle), 1))
+    push!(block, objectfifo_release_op(kc.ctx, kc.core, fifo_name(kc, handle), fifo_port(handle), 1))
     return nothing
 end
 
@@ -167,7 +167,7 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, C, ::typeof(cursor)
         block, create_op("llvm.inttoptr", loc(ctx); operands = IR.Value[pointer_offset!(ctx, block, address)], results = IR.Type[pointer_type(ctx)])
     )
     # The aligned pointer of a view is that of the buffer it is a view of.
-    _, offset = view_base(lookup!(kc, block, ops[1]))
+    _, offset = view_base(kc, lookup!(kc, block, ops[1]))
     offset === 0 || (start = pointer_step!(kc, block, start, offset, C.parameters[1]))
     return pointer_step!(kc, block, start, ops[2], C.parameters[1])
 end
@@ -432,8 +432,8 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vsrs), 
     # every core with an SRS to nearest with halves upwards, for all the core
     # rounds. A core without an SRS that shifts sets it back (see
     # `emit_core_body!`).
-    shifted, shift = SHIFTS_ROUNDED[], lookup!(kc, block, ops[3])
-    (shifted === nothing || is_zero_shift(kc, shift)) || (shifted[] = true)
+    shift = lookup!(kc, block, ops[3])
+    (in_core(kc) && !is_zero_shift(kc, shift)) && (kc.core.shifts = true)
     return push_result!(
         block,
         create_op(

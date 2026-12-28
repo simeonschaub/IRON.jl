@@ -380,14 +380,13 @@ end
     for w in workers, ep in w.endpoints
         @test occursin("objFifo_name = @$(ep.fifo.name)", mlir)
     end
-    kept = Dict{Tuple{Any, Any}, IRON.RegionIR.IR}()
+    core = IRON.CoreContext(IRON.DesignContext())
     w = first(workers)
     argtypes = Tuple{handles(w)..., w.scratch..., map(typeof, w.args)...}
-    Base.ScopedValues.with(IRON.STRUCTURED_KERNELS => kept) do
-        @test IRON.structured_kernel(w.kernel, argtypes) === IRON.structured_kernel(w.kernel, argtypes)
-    end
-    @test length(kept) == 1
-    @test IRON.structured_kernel(w.kernel, argtypes) !== only(values(kept))
+    another = IRON.CoreContext(core.design)
+    @test IRON.structured_kernel(core, w.kernel, argtypes) === IRON.structured_kernel(another, w.kernel, argtypes)
+    @test length(core.design.structured) == 1
+    @test IRON.structured_kernel(nothing, w.kernel, argtypes) !== only(values(core.design.structured))
     @test count("vector.contract", mlir) == 4
     # The cores call nothing but the setting of their rounding.
     @test count("func.call", mlir) == count("callee = @$(IRON.rounding_setter(IRON.npu2))}", mlir) == 4
