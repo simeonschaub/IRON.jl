@@ -47,7 +47,7 @@ end
 
 The files of optimized code of the cores that `aiecc` built in `workdir` whose
 assembly is checked: those for `CHECKED_ARCHITECTURE`, which
-[`core_assembly`](@ref) makes the assembly of. Every check of the assembly of a
+[`write_assembly`](@ref) makes the assembly of. Every check of the assembly of a
 design reads these, so that what is checked is decided in one place.
 """
 function checked_code(workdir)
@@ -123,7 +123,7 @@ function unfollowed_jumps(assembly::AbstractString)
 end
 
 # What cannot be followed in the cores that `aiecc` built in `workdir`, whose assembly
-# `close_locks_message` has written there, or `nothing`.
+# `write_assembly` has written there, or `nothing`.
 function unfollowed_jumps_message(workdir)
     for file in checked_code(workdir)
         assembly = assembly_file(joinpath(workdir, file))
@@ -163,32 +163,48 @@ end
 shared_code(ir) =
     replace(ir, r"^; ModuleID.*"m => "", r"@[\w.$]+" => "@", r", align \d+" => "", r"!\d+" => "!")
 
-# What `llc` is told by the `flags` of `aiecc`.
-# `aiecc` takes its options with one dash or two, and what it passes on to `llc`
-# after an `=` or as the next argument.
+# What `llc` is told by the `flags` of `aiecc`: the level of optimization and what
+# `aiecc` passes on. `aiecc` takes its options with one dash or two, and their
+# values after an `=` or as the next argument; a level also stands right after the `O`.
 function llc_flags(flags)
-    level = findlast(flag -> occursin(r"^--?O\d$", flag), flags)
-    passed = String[]
-    for (i, flag) in enumerate(flags)
-        occursin(r"^--?Xllc=", flag) && push!(passed, chopprefix(flag, r"^--?Xllc="))
-        (occursin(r"^--?Xllc$", flag) && i < length(flags)) && push!(passed, flags[i + 1])
+    level, passed, rest = "2", String[], collect(String, flags)
+    while !isempty(rest)
+        option = match(r"^--?(?:(O)(\d)|(O|Xllc)(?:=(.*))?)$", popfirst!(rest))
+        option === nothing && continue
+        value = @something(option[2], option[4], isempty(rest) ? "" : popfirst!(rest))
+        option[3] == "Xllc" ? push!(passed, value) : (level = value)
     end
-    return [level === nothing ? "-O2" : string("-", lstrip(flags[level], '-')); LLC_FLAGS; passed]
+    return ["-O$level"; LLC_FLAGS; passed]
 end
 
 """
-    close_locks_message(workdir, peano; flags = String[]) -> Union{Nothing, String}
+    write_assembly(workdir, peano; flags = String[])
+
+Write the assembly of the cores that `aiecc` built in `workdir` with the Peano in
+`peano` next to their code (see `assembly_file`), for the checks to read. `aiecc`
+leaves none, so `llc` is run once more, as `aiecc` with `flags` runs it, on the
+optimized code of each different core that is checked (see [`checked_code`](@ref)).
+"""
+function write_assembly(workdir, peano; flags = String[])
+    asyncmap(checked_code(workdir); ntasks = 4) do file
+        code = joinpath(workdir, file)
+        assembly = assembly_file(code)
+        run_tool(llc_command(peano, code, assembly; kind = "asm", flags), string(assembly, ".log"))
+    end
+    return nothing
+end
+
+"""
+    close_locks_message(workdir) -> Union{Nothing, String}
 
 What is wrong with the lock instructions of the cores that `aiecc` built in
-`workdir` with the Peano in `peano` (see [`close_locks`](@ref)): the core and the
-place in its assembly, which is written into `workdir`. `nothing` if every pair
-keeps its distance. `aiecc` leaves no assembly, so `llc` is run once more on the
-optimized code of each different core that is checked (see
-[`checked_code`](@ref)); `flags` are those `aiecc` had.
+`workdir`, whose assembly [`write_assembly`](@ref) has written there (see
+[`close_locks`](@ref)): the core and the place in its assembly. `nothing` if
+every pair keeps its distance.
 """
-function close_locks_message(workdir, peano; flags = String[])
+function close_locks_message(workdir)
     files = checked_code(workdir)
-    found = asyncmap(file -> close_locks(core_assembly(joinpath(workdir, file), peano; flags)), files; ntasks = 4)
+    found = [close_locks(read(assembly_file(joinpath(workdir, file)), String)) for file in files]
     at = findfirst(!isempty, found)
     at === nothing && return nothing
     close = first(found[at])
@@ -203,19 +219,6 @@ end
 
 # Where `llc` writes the assembly of the optimized code of a core in the file `code`.
 assembly_file(code) = string(first(splitext(code)), ".s")
-
-"""
-    core_assembly(code, peano; flags) -> String
-
-The assembly of the optimized code of a core in the file `code`, one of
-[`checked_code`](@ref), which `llc` of the Peano in `peano` writes next to it
-as `aiecc` with `flags` runs it (see `llc_flags`).
-"""
-function core_assembly(code, peano; flags)
-    file = assembly_file(code)
-    run_tool(llc_command(peano, code, file; kind = "asm", flags), string(file, ".log"))
-    return read(file, String)
-end
 
 # The command that makes `output`, assembly (`"asm"`) or an object file (`"obj"`),
 # of the optimized code of a core in `input`, as `aiecc` with `flags` does.
@@ -239,8 +242,8 @@ function checked_compile(mlir_file; workdir, peano, flags, kwargs...)
     built = aiecc_compile(mlir_file; workdir, peano, flags, kwargs...)
     added = String[]
     while true
-        close = close_locks_message(workdir, peano; flags = [flags; added])
-        # The lock check has written the assembly of the cores.
+        write_assembly(workdir, peano; flags = [flags; added])
+        close = close_locks_message(workdir)
         modes = mode_faults_message(workdir)
         unfollowed = unfollowed_jumps_message(workdir)
         more = String[]
@@ -293,10 +296,7 @@ const LOCKS_NAMESPACE = "IRON/close-locks"
 # a file in the directory of the build, which a later session does not have.
 kept_message(message) = replace(message, r", line \d+ of \S+\.s\b" => "")
 
-# The number of the check, counted up when it changes what it finds.
-const LOCKS_CHECK = 1
-
-# What the record of the design of `key` (see `design_key`) is kept under: it is
-# that of this check and of the flags of the second build, so that a design is
-# built and checked again once either changes. Built designs keep their keys.
-locks_key(key) = ObjCache.keyhash(1, LOCKS_CHECK, LOCK_CYCLES, join(LOCK_FLAGS, '\0'), key...)
+# What the record of the design of `key` (see `design_key`) is kept under. The flags of
+# the second build are part of it, so that a design is built again once they change,
+# as it is with another number of checks, which is in `key`.
+locks_key(key) = ObjCache.keyhash(1, join(LOCK_FLAGS, '\0'), key...)

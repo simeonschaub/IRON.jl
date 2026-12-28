@@ -41,12 +41,6 @@ function run_on_npu(kernel, a::Array, b::Array, ::Type{C}; stack_size::Int = 102
     return Array(c)
 end
 
-function widened_difference!(a::Tile{Float32, Tuple{16}}, b::Tile{BFloat16, Tuple{16}}, o::Tile{Float32, Tuple{16}})
-    wide = Vec{16, Float32}(vload(Vec{16, BFloat16}, b, 1))
-    vstore!(vload(Vec{16, Float32}, a, 1) - wide, o, 1)
-    return nothing
-end
-
 function narrows_one!(a::Tile{Int32, Tuple{64}}, b::Tile{Int32, Tuple{64}}, o::Tile{Int8, Tuple{64}})
     vstore!(vsrs(Vec{64, Int8}, vload(Vec{64, Int32}, a, 1), Int32(2)), o, 1)
     return nothing
@@ -134,11 +128,6 @@ function shifted_far!(a::Tile{T, Tuple{N}}, b::Tile{T, Tuple{N}}, o::Tile{T, Tup
     vstore!(x >> b[1], o, 1, 6)
     vstore!(x << b[2], o, 1, 7)
     vstore!(x >> b[3], o, 1, 8)
-    return nothing
-end
-
-function shifted_right!(a::Tile{T, Tuple{N}}, b::Tile{T, Tuple{N}}, o::Tile{T, Tuple{N}}) where {T, N}
-    vstore!(xor(vload(Vec{N, T}, a, 1) >> 3, vload(Vec{N, T}, b, 1) >> 1), o, 1)
     return nothing
 end
 
@@ -258,6 +247,15 @@ function orders!(a::Tile{BFloat16, Tuple{N}}, b::Tile{BFloat16, Tuple{N}}, o::Ti
     return nothing
 end
 
+# Lanes without a sign shifted left by counts that the core reads from `b`.
+function shifted_left!(a::Tile{T, Tuple{N}}, b::Tile{T, Tuple{N}}, o::Tile{T, Tuple{N, 3}}) where {T, N}
+    x = vload(Vec{N, T}, a, 1)
+    vstore!(x << b[1], o, 1, 1)
+    vstore!(x << b[2], o, 1, 2)
+    vstore!(x << b[3], o, 1, 3)
+    return nothing
+end
+
 # What a core gives for each function of `fs`, which capture nothing, of the
 # elements of `a` and `b`, as elements of type `O`: one element at a time, or `N`
 # lanes.
@@ -373,7 +371,7 @@ if npu_present()
             # With three `x` at which `t / (t + 2)` is above one by its error,
             # one at which `logistic` is small, and two tiny ones.
             x = [small; -60.0f0; 60.0f0; 4 .* small[1:8]; 8.75f0; -15.25f0; 19.375f0; -69.72438f0; 1.0f-6; -3.0f-20]
-            got = on_lanes(fs, 16, x, x; stack_size = 8192)
+            got = on_lanes(fs, 16, x, x)
             wide = Float64.(x)
             @test isapprox(got[1], Float32.(exp2.(wide)); rtol = 1.2e-5)
             # Relative, for the small ones too, and not above one.
@@ -597,6 +595,50 @@ if npu_present()
             @test all(iszero, got[2][1:2])
         end
 
+        # The core compiler has failed on a loop with nothing but one function in it,
+        # which compiled in a larger one.
+        @testset "functions of lanes alone in a loop" begin
+            alone(f, N, x, y, O::Type = eltype(x)) = only(on_lanes((f,), N, x, y, O))
+            tiny = 1.0f-40
+            x = [Float32[0, -0.0, Inf, -Inf, NaN, tiny, -tiny, floatmin(Float32), 2, -3, 5, -7, 1.0f20, -1.0f20, 0.5, -1]; spread(48)]
+            y = [Float32[2, -3, 5, -7, 1, 3, -3, 1.0f-20, Inf, Inf, -Inf, -Inf, 1.0f20, 3, -1, 1]; spread(48)]
+            # Where neither is a zero, an infinity, a NaN or below `floatmin`.
+            finite = 13:64
+            for (T, rtol) in ((Float32, 5.0e-7), (BFloat16, 2.0^-7))
+                u, v = T.(x), T.(y)
+                right(f, u, v) =
+                    all(isapprox.(alone(f, 16, u, v), T.(f.(Float64.(u), Float64.(v))); rtol)[finite])
+                @test right((x, y) -> x / y, u, v)
+                @test right((x, y) -> x / (1 + abs(y)), u, v)
+                @test right((x, y) -> x / y + x, u, abs.(v))
+                # A number over an infinity is a zero.
+                @test all(iszero, alone((x, y) -> x / y, 16, u, v)[9:12])
+                T === Float32 || continue
+                for f in ((x, y) -> inv(x), (x, y) -> 1 / x, (x, y) -> x^-1)
+                    @test right(f, u, v)
+                end
+                got = alone((x, y) -> inv(x), 16, u, v)
+                @test reinterpret.(UInt32, got[1:4]) == reinterpret.(UInt32, Float32[Inf, -Inf, 0, -0.0])
+                @test !isnan(got[5])
+            end
+            for (f, error) in (((x, y) -> tanh(x), IRON.TANH_ERROR), ((x, y) -> IRON.logistic(x), IRON.LOGISTIC_ERROR))
+                @test maximum(abs, alone(f, 16, small, small) .- f.(Float64.(small), 0)) < error
+            end
+            @test isapprox(alone((x, y) -> exp(x), 16, small, small), exp.(small); rtol = 1.2e-5)
+            for f in ((x, y) -> abs(x), (x, y) -> sign(x), (x, y) -> clamp(x, -1, 1.5f0), (x, y) -> ifelse(x < y, x, y), (x, y) -> round(x), (x, y) -> floor(x))
+                @test agrees([alone(f, 16, c, d)], (f,), c, d)
+            end
+            roots = BFloat16.(abs.(c))
+            @test alone((x, y) -> sqrt(x), 16, roots, roots) == BFloat16.(sqrt.(Float32.(roots)))
+            for (T, N) in ((Int8, 64), (Int16, 32), (Int32, 16))
+                u, v = rand(rng, T, 64), rand(rng, T, 64)
+                u[1:4] .= (typemin(T), typemax(T), zero(T), T(7))
+                for f in ((x, y) -> sign(x), (x, y) -> abs(x), (x, y) -> clamp(x, Int8(3), Int8(100)), (x, y) -> x >> 3, (x, y) -> x << 3)
+                    @test agrees([alone(f, N, u, v)], (f,), u, v)
+                end
+            end
+        end
+
         @testset "BFloat16 lanes" begin
             h(v) = BFloat16.(v)
             fs = (
@@ -702,7 +744,7 @@ if npu_present()
             # exact. No difference is zero, which the adder gives as `+0.0`.
             a = Float32[3i - 20 for i in 1:16]
             b = BFloat16[7 - i for i in 1:16]
-            c = run_on_npu(widened_difference!, a, b, Tile{Float32, Tuple{16}})
+            c = run_on_npu(subtracts_widened!, a, b, Tile{Float32, Tuple{16}})
             @test c == a .- Float32.(b)
         end
 
@@ -839,7 +881,7 @@ if npu_present()
             for (T, N) in ((Int8, 64), (Int16, 32), (Int32, 16))
                 a, b = rand(rng, T, N), rand(rng, T, N)
                 a[1:4] .= (typemin(T), typemax(T), T(-1), T(7))
-                c = run_on_npu(shifted_right!, a, b, Tile{T, Tuple{N}})
+                c = run_on_npu(shifts_right!, a, b, Tile{T, Tuple{N}})
                 @test c == @. xor(a >> 3, b >> 1)
             end
         end
@@ -863,6 +905,20 @@ if npu_present()
                     b[1:3] .= counts
                     c = run_on_npu(shifted_far!, a, b, Tile{T, Tuple{N, 8}})
                     @test c == [a .>> Int(w) a .>> (w + 8) a .<< Int(w) a .<< -1 a .>> -2 a .>> b[1] a .<< b[2] a .>> b[3]]
+                end
+            end
+        end
+
+        @testset "shifts of lanes without a sign by counts of the data" begin
+            rng = Xoshiro(6)
+            for (T, N) in ((UInt8, 64), (UInt16, 32), (UInt32, 16))
+                w = T(8 * sizeof(T))
+                a = [typemax(T); rand(rng, T, N - 1)]
+                for counts in ((0, 1, 3), (w - T(1), w, w + T(1)), (2w, typemax(T) - T(1), typemax(T)))
+                    b = zeros(T, N)
+                    b[1:3] .= counts
+                    c = run_on_npu(shifted_left!, a, b, Tile{T, Tuple{N, 3}})
+                    @test c == [a .<< b[1] a .<< b[2] a .<< b[3]]
                 end
             end
         end

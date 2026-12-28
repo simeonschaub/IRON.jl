@@ -169,13 +169,11 @@ with halves upwards (towards positive infinity), and saturate to the narrower
 integer `T`, as one `aievec.srs`: the vector unit's way from an accumulator to a
 result. See [`shift_round_saturate`](@ref) for the same on a number.
 
-How the vector unit rounds and whether it saturates are settings of the core, and
-a core whose program has a `vsrs` starts by making them these. They hold for
-everything the core rounds: in a core with a `vsrs` whose shift is not a
-constant zero, vector operations with `BFloat16` results round halves upwards
-as well, rather than to the nearest even value as in other cores. A conversion of
-integer lanes to a narrower type keeps the low bits in such a core as in others,
-with three more instructions.
+How the vector unit rounds is a setting of the whole core. In a core with a `vsrs`
+whose shift is not a constant zero, vector operations with `BFloat16` results
+round halves upwards as well, rather than to the nearest even value as in other
+cores. A conversion of integer lanes to a narrower type keeps the low bits in a
+core with a `vsrs` as in others, with three more instructions.
 
 That is for the cores of an NPU2. Those of an NPU1 keep what `aiecc` sets: halves
 upwards in every core with a `vsrs`, whatever its shift, for the `BFloat16`
@@ -255,7 +253,8 @@ leaves that as it is.
 Any `n` gives what Julia gives for a single integer: a count of the width of a
 lane or more leaves the sign in every bit, and a negative one shifts left, as
 `v << -n`. A count that is a constant of the kernel costs nothing for that; one
-known only when the core runs is compared before the shift, once for all lanes.
+known only when the core runs is compared before the shift, once for all lanes,
+and only with the width if its type is unsigned.
 """
 Base.:>>(a::Vec, n::Integer) = n >= zero(n) ? shifted_right(a, unsigned(n)) : shifted_left(a, unsigned(-n))
 
@@ -264,9 +263,13 @@ Base.:>>(a::Vec, n::Integer) = n >= zero(n) ? shifted_right(a, unsigned(n)) : sh
 
 The integer lanes of `v` shifted left by `n` bits. As for a single integer, a
 count of the width of a lane or more gives zero, and a negative one shifts right,
-as `v >> -n`.
+as `v >> -n`. There is no `>>` of unsigned lanes, so for those a count known only
+when the core runs has to be of an unsigned type (`n % UInt32`).
 """
 Base.:<<(a::Vec, n::Integer) = n >= zero(n) ? shifted_left(a, unsigned(n)) : shifted_right(a, unsigned(-n))
+
+Base.:>>(a::Vec, n::Unsigned) = shifted_right(a, n)
+Base.:<<(a::Vec, n::Unsigned) = shifted_left(a, n)
 
 # The shifts by a count that is not negative. The vector unit's own leave the
 # lanes undefined for a count of their width or more. The count is compared in
@@ -575,9 +578,9 @@ for `Float32` lanes. The vector unit has neither a product nor a quotient of
 Newton's iteration on an estimate taken from the bits of `a`. A product is within
 a relative $(FLOAT_PRODUCT_ERROR) of the exact one, a reciprocal within $(FLOAT_INVERSE_ERROR) and a quotient,
 which is `a * inv(b)`, within their sum. This holds while operands and results
-are between 1e-30 and 1e30 in magnitude; the reciprocal of zero is not infinite.
-The reciprocal of an infinity is a zero of its sign, which three more cycles are
-for, so that `a / Inf` is a zero; the reciprocal of a NaN is not a NaN.
+are between 1e-30 and 1e30 in magnitude. The reciprocal of a zero is an infinity
+of its sign and that of an infinity a zero of its sign, so that `a / Inf` is a
+zero; the reciprocal of a NaN is not a NaN.
 """
 Base.:*(a::Vec{N, Float32}, b::Vec{N, Float32}) where {N} =
     limbs_muladd(bf16_limbs3(a), bf16_limbs3(b), zero(a))
@@ -606,10 +609,12 @@ function Base.inv(x::Vec{N, Float32}) where {N}
     ehigh = Vec{N, BFloat16}(e)
     thigh, tlow = bf16_limbs(bf16_muladd(ehigh, ehigh, e))
     y = bf16_muladd(ylimbs[1], tlow, bf16_muladd(ylimbs[2], thigh, bf16_muladd(ylimbs[1], thigh, y)))
-    # The iteration gives a NaN for an infinity, whose reciprocal is zero.
+    # The iteration gives a NaN for an infinity, whose reciprocal is zero: `finite`
+    # has all bits set for a finite lane and none for an infinity. A comparison and a
+    # select in its place make the core compiler fail in a loop of nothing but this.
     I = Vec{N, Int32}
-    finite = vselect(veq(magnitude, I(reinterpret(Int32, Inf32))), zero(I), vreinterpret(I, y))
-    return vreinterpret(Vec{N, Float32}, finite + sign)
+    finite = max(magnitude - I(reinterpret(Int32, Inf32)), I(-1))
+    return vreinterpret(Vec{N, Float32}, (vreinterpret(I, y) & finite) + sign)
 end
 
 # --- reductions over lanes -------------------------------------------------------------
