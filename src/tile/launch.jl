@@ -363,7 +363,7 @@ argument_mark(@nospecialize(a), ::Vector{NPUArray}) = a
 # Whether `mark` is that of argument `a`: `argument_mark(a, arrays)` without
 # making it.
 same_mark(mark::Tuple{Int, DataType, Dims, Int}, a::NPUArray, arrays::Vector{NPUArray}) =
-    mark[2] === eltype(a) && mark[3] == size(a) && arrays[mark[1]] === a &&
+    mark[2] === eltype(a) && mark[3] == size(a) && get(arrays, mark[1], nothing) === a &&
     findfirst(b -> same_buffer(b, a), arrays) == mark[4]
 same_mark(mark::Int, a::Integer, ::Vector{NPUArray}) = mark == a
 same_mark(mark::Type{Float32}, a::Float32, ::Vector{NPUArray}) = true

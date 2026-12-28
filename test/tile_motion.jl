@@ -309,6 +309,8 @@ end
         other = host_array(zeros(Float32, 32, 64))
         mark = IRON.argument_mark(other, NPUArray[y1, other])
         @test IRON.same_mark(mark, other, NPUArray[y1, other]) && !IRON.same_mark(mark, shaped, NPUArray[y1, shaped])
+        # A launch of three arrays is not one of two.
+        @test !IRON.same_mark(IRON.argument_mark(xs, NPUArray[y1, ws, xs]), xs, NPUArray[xs, ws])
     end
 
     @testset "loads that stay, and why" begin
