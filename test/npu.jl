@@ -677,7 +677,7 @@ if npu_present()
             # All bytes differ, and the lanes of 16 and 32 bits include those of a NaN.
             for (T, L) in ((Int8, 128), (BFloat16, 64), (Int32, 32))
                 a = collect(reinterpret(T, UInt8.(L == 128 ? (0:127) : (128:255))))
-                c = run_on_core(shuffles!, a, a, Tile{T, Tuple{56 * L ÷ 2}})
+                c = run_on_npu(shuffles!, a, a, Tile{T, Tuple{56 * L ÷ 2}})
                 @test reinterpret(UInt8, c) == reinterpret(UInt8, shuffles(a))
             end
         end
@@ -804,7 +804,7 @@ if npu_present()
                 a[1:4] .= (4, -4, 12, -12)
                 b[1:4] .= (2, -2, 6, -6)
                 O = T === Int32 ? Int16 : T
-                c = run_on_core(shifted_and_narrowed!, a, b, Tile{O, Tuple{2N}})
+                c = run_on_npu(shifted_and_narrowed!, a, b, Tile{O, Tuple{2N}})
                 @test c[1:N] == a .>> 3
                 @test c[(N + 1):end] == (b .+ 2) .>> 2
             end
