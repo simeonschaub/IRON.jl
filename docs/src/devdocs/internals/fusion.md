@@ -4,8 +4,7 @@ CurrentModule = IRON
 
 # Fusion and the `npu` dialect
 
-What `@fuse` builds on (`src/fuse` and the lazy objects of
-`src/linalg/fusion.jl`). [The `npu` dialect](@ref) is the reference of the IR.
+What `@fuse` builds on (`src/fuse`). [The `npu` dialect](@ref) is the reference of the IR.
 
 ## Lazy objects
 
@@ -13,7 +12,7 @@ What `@fuse` builds on (`src/fuse` and the lazy objects of
 Modules = [IRON]
 Public = false
 Filter = Main.internal
-Pages = Main.sources("linalg/fusion.jl")
+Pages = Main.sources("fuse/macro.jl", "fuse/broadcast.jl", "fuse/operations/matmul.jl", "fuse/operations/columns.jl")
 ```
 
 ## The dialect
@@ -41,6 +40,15 @@ Modules = [IRON]
 Public = false
 Filter = Main.internal
 Pages = Main.sources("fuse/launch.jl")
+```
+
+## Shared designs
+
+```@autodocs
+Modules = [IRON]
+Public = false
+Filter = Main.internal
+Pages = Main.sources("fuse/shared.jl")
 ```
 
 ## Stages on tile kernels

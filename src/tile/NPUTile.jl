@@ -18,9 +18,9 @@ The launches, [`@npu`](@ref IRON.@npu) and [`@tile`](@ref IRON.@tile), are IRON'
 """
 module NPUTile
 
-using ..IRON: IRON, IRONMethodTable, @intrinsic, KernelError, kernel_problem, Vec, vload, vstore!, Cursor, cursor, stepped, vbroadcast, vwindow, vzip, vjoined, vhalf, vmatmul, vtranspose, vsrs, vups, Mat, convert_elements, reduce_lanes, mac_columns!, inverse_sqrt, shift_round_saturate
+using ..IRON: IRON, IRONMethodTable, @intrinsic, KernelError, kernel_problem, Vec, vload, vstore!, Cursor, cursor, stepped, vbroadcast, vwindow, vzip, vjoined, vhalf, vmatmul, vtranspose, vsrs, vups, Mat, convert_elements, reduce_lanes, inverse_sqrt, shift_round_saturate
 import ..IRON: Tile
-using ..IRON: BFloat16, UNIT_LANES, decode_tile!
+using ..IRON: BFloat16, UNIT_LANES, Packed, MX, MX_BLOCK, MX_SUPERBLOCK, code_bits, codes_per_unit, microfloat_format, mx_format, mx_group_blocks, vunpack
 using LinearAlgebra: LinearAlgebra, mul!
 
 # The name that docstrings and messages have for this module, here and in IRON:

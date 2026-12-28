@@ -1,8 +1,4 @@
 # Facts of the NPU2 ("Strix", AIE2P) that designs are laid out by.
-#
-# The data memory of a core (`CORE_MEMORY`), the buffer descriptors of a shim
-# tile (`SHIM_DESCRIPTORS`) and the host buffers of a run (`HOST_BUFFERS`) are
-# defined in `linalg/design.jl` and `linalg/plan.jl`.
 
 # The columns of the array, and the cores (compute tiles) of a column.
 const CORE_COLUMNS = 8
@@ -23,3 +19,14 @@ const ROUND_TO_EVEN = Int32(12)
 # AIE2P for an NPU2, and `nothing` for other devices, whose cores keep what
 # `aiecc` sets.
 rounding_setter(device) = startswith(string(device), "npu2") ? "llvm.aie2p.set.ctrl.reg" : nothing
+
+# The most host buffers a design has: `aiecc` builds no design with more (its
+# `kMaxHostBOs`).
+const HOST_BUFFERS = 16
+
+# The memory of a compute tile, which its FIFO buffers, its own buffers and its
+# stack share.
+const CORE_MEMORY = 64 * 1024
+
+# The buffer descriptors of a shim tile, which all of its channels share.
+const SHIM_DESCRIPTORS = 16

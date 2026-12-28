@@ -2,42 +2,14 @@
 CurrentModule = IRON
 ```
 
-# Matrix product plans and designs
+# The product on the whole array
 
-Layouts, plans, designs and core programs of matrix products (`src/linalg`).
-
-## Layouts and plans
-
-```@autodocs
-Modules = [IRON]
-Public = false
-Filter = Main.internal
-Pages = Main.sources("linalg/plan.jl")
-```
-
-## Design programs
+The design of an `Int8` product that is written by hand, and its core program
+(`src/linalg`). The products of arrays and of `@fuse` are on tile kernels.
 
 ```@autodocs
 Modules = [IRON]
 Public = false
 Filter = Main.internal
-Pages = Main.sources("linalg/design.jl")
-```
-
-## Core programs
-
-```@autodocs
-Modules = [IRON]
-Public = false
-Filter = Main.internal
-Pages = Main.sources("linalg/kernels.jl")
-```
-
-## Operands in chunks
-
-```@autodocs
-Modules = [IRON]
-Public = false
-Filter = Main.internal
-Pages = Main.sources("linalg/quantized.jl")
+Pages = Main.sources("linalg/design.jl", "linalg/kernels.jl")
 ```

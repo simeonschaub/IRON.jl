@@ -231,3 +231,59 @@ mac_work(::Type{<:Tile{Float32, Tuple{M}}}, A::Type, B::Type, ::Val{nothing}, ::
     codes = extract(q.codes, (1, last(index)), (P, last(shape) ÷ per))
     return QuantizedTile{T, (Shape[1], Int(last(shape)))}(codes)
 end
+
+# How a tile of operand elements `T` is decoded, 32 codes at a time: `R` runs make
+# up a group, which is 32 codes stored one per byte (`:bytes`), a group of packed
+# codes, or a group of the blocks of an MX superblock.
+struct Runs{Kind, R} end
+runs(::Type{T}) where {T} = Runs{:bytes, 1}()
+runs(::Type{Packed{F}}) where {F} = Runs{:packed, codes_per_unit(code_bits(microfloat_format(F)))}()
+runs(::Type{MX{F}}) where {F} = Runs{:mx, mx_group_blocks(code_bits(mx_format(F)))}()
+
+"""
+    decode_tile!(src::Tile{T}, dst::Tile{BFloat16})
+
+Decode a tile of an operand in lower precision into the `BFloat16` tile `dst`,
+`D x E`. `src` is the `Q` chunks of the tile, each the elements of `E / Q` columns
+of `dst` end to end (see `chunk_columns`): `Q = E` columns of `D` codes for a
+microfloat stored one per byte, and chunks of whole groups of packed codes or of
+whole MX superblocks otherwise.
+"""
+decode_tile!(src::Tile{T}, dst::Tile{BFloat16}) where {T} = decode_runs!(src, dst, runs(T))
+
+# The loop body is written out for a span of whole groups and whole columns, in
+# which every run of 32 codes has a fixed place.
+@generated function decode_runs!(
+        src::Tile{T, Tuple{P, Q, 1}}, dst::Tile{BFloat16, Tuple{D, E, 1}}, ::Runs{Kind, R},
+    ) where {T, P, Q, D, E, Kind, R}
+    c = E ÷ Q                              # columns of `dst` in a chunk
+    codes = Kind === :mx ? MX_SUPERBLOCK * MX_BLOCK : D * c  # in a superblock, or in the chunk
+    span = lcm(D, UNIT_LANES * R)
+    (D % UNIT_LANES == 0 && E % Q == 0 && codes % span == 0) || error(
+        "IRON: a $D x $E tile is not whole runs of $UNIT_LANES codes in $Q chunks of $T"
+    )
+    spans, columns, groups = codes ÷ span, span ÷ D, span ÷ (UNIT_LANES * R)
+    superblocks = D * c ÷ codes
+    bytes = P ÷ superblocks                # of a superblock, or of the chunk
+    extent = bytes ÷ (codes ÷ (UNIT_LANES * R))  # of a group of packed codes
+    V = Vec{UNIT_LANES, BFloat16}
+    body = map(0:(span ÷ UNIT_LANES - 1)) do u
+        group = :($groups * v + $(u ÷ R))
+        column = :($c * (q - 1) + $(codes ÷ D) * s + $columns * v + $(UNIT_LANES * u ÷ D + 1))
+        run = if Kind === :mx
+            :(vunpack($V, src, $(u % R + 1), $group + 1, $bytes * s + 1, q, 1))
+        elseif Kind === :packed
+            :(vunpack($V, src, $(u % R + 1), $extent * $group + 1, q, 1))
+        else
+            :($V(vload(Vec{$UNIT_LANES, $T}, src, $UNIT_LANES * $group + 1, q, 1)))
+        end
+        :(vstore!($run, dst, $(UNIT_LANES * u % D + 1), $column, 1))
+    end
+    loop = quote
+        for q in 1:$Q, s in 0:$(superblocks - 1), v in 0:$(spans - 1)
+            $(body...)
+        end
+        return nothing
+    end
+    return Expr(:block, loop.args...)
+end

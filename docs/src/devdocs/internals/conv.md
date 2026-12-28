@@ -4,7 +4,7 @@ CurrentModule = IRON
 
 # [Convolutions](@id internals-convolutions)
 
-Lazy convolutions, their layout and core programs (`src/nn`).
+Lazy convolutions (`src/fuse/operations/conv.jl`) and their core programs (`src/nn`).
 
 ## Lazy objects
 
@@ -15,16 +15,7 @@ Base.copy(::IRON.Conv{S}) where {S}
 Modules = [IRON]
 Public = false
 Filter = Main.internal
-Pages = Main.sources("nn/conv.jl")
-```
-
-## Layouts and plans
-
-```@autodocs
-Modules = [IRON]
-Public = false
-Filter = Main.internal
-Pages = Main.sources("nn/plan.jl")
+Pages = Main.sources("fuse/operations/conv.jl")
 ```
 
 ## Core programs

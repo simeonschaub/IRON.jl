@@ -80,6 +80,8 @@ CC.get_inference_world(interp::IRONInterpreter) = interp.world
 # Keeps inference results for kernels out of the native cache, which holds results
 # inferred without the overlay.
 struct IRONCacheToken end
+# Keeps what is inferred for fused functions apart from the kernels' and the host's.
+struct FusedCacheToken end
 
 @static if !isdefined(CC, :InferenceCache)
     CC.lock_mi_inference(::IRONInterpreter, ::Core.MethodInstance) = nothing

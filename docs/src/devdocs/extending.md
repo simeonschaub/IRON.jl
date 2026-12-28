@@ -205,7 +205,7 @@ that the cores compute differently, as `npu.pool` and `npu.narrow` are. The
 places to touch, with `npu.pool` as the model:
 
 1. **The lazy object** that stands for it in a broadcast tree ([`Pooled`](@ref)
-   in `src/nn/conv.jl`), and the method that makes it (`NNlib.maxpool` in the
+   in `src/fuse/operations/conv.jl`), and the method that makes it (`NNlib.maxpool` in the
    extension, with `fuses`).
 2. **The kind** in [`register_npu_dialect!`](@ref): operands, attributes,
    `summary = PURE` if it has no effects, and a `check` function for what the
@@ -232,7 +232,7 @@ places to touch, with `npu.pool` as the model:
 
 Products and convolutions share the statements, the launches of a run and
 the plan cache. A kind of producer supplies the rest through these functions
-(see [`Statement`](@ref)); `src/linalg/plan.jl` and `src/nn/plan.jl` are the
+(see [`Statement`](@ref)); `src/fuse/operations/matmul.jl` and `src/fuse/operations/conv.jl` are the
 two sets of them, and `fused_stages` (`src/fuse/tiles.jl`) has a branch for
 each kind, which gives the calls of its tile kernels:
 
@@ -354,7 +354,7 @@ Where an error comes from tells which step failed:
 
 | Error | Raised by | Means |
 |---|---|---|
-| `@fuse: ...`, when the macro is expanded | `check_expression` (`src/linalg/fusion.jl`) | a `return` or a nested assignment that the rewritten expression cannot keep |
+| `@fuse: ...`, when the macro is expanded | `check_expression` (`src/fuse/macro.jl`) | a `return` or a nested assignment that the rewritten expression cannot keep |
 | `IRON: ... cannot be fused ...`, `IRON: cannot fuse ...` and messages about vectors, sizes and element types, at the statement | recording (`src/fuse/record.jl`, `fuse`, `fuse_conv`, `matmul_statement`, `conv_statement`) | the expression is not something the cores compute |
 | `IRON: the NPU does not compute ...`, at the flush | `planned_run` (`src/fuse/launch.jl`), with the reason from `launch_refusal` | tile kernels have no kernel for a stage, or none that fits a core; the message says which |
 | [`KernelError`](@ref), at the flush | the kernel compiler in `generate_mlir` | a fused function, or a template, is not code a core can run; the message has the source line |

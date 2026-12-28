@@ -41,5 +41,5 @@ Pages = Main.sources("tile/lower.jl", "tile/repeats.jl", "tile/layouts.jl")
 Modules = [IRON, IRON.NPUTile]
 Public = false
 Filter = Main.internal
-Pages = Main.sources("tile/design.jl", "tile/launch.jl", "tile/library.jl", "tile/reflection.jl")
+Pages = Main.sources("tile/sequence.jl", "tile/design.jl", "tile/launch.jl", "tile/library.jl", "tile/reflection.jl")
 ```

@@ -1520,8 +1520,6 @@ function FusedInterpreter(; world::UInt = Base.get_world_counter())
     cache = isdefined(CC, :InferenceCache) ? CC.InferenceCache() : CC.InferenceResult[]
     return IRONInterpreter(true, world, table, cache, CC.InferenceParams(), CC.OptimizationParams())
 end
-# Keeps what is inferred for fused functions apart from the kernels' and the host's.
-struct FusedCacheToken end
 
 function CC.src_inlining_policy(
         interp::IRONInterpreter, mi::Core.MethodInstance, @nospecialize(src), @nospecialize(info::CC.CallInfo),

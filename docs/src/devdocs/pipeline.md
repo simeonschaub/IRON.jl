@@ -28,7 +28,7 @@ end
 ## The steps
 
 ```text
- source          @fuse function classify!(...) ... end           src/linalg/fusion.jl
+ source          @fuse function classify!(...) ... end           src/fuse/macro.jl
     |  the macro makes the body a function and calls `fused` with it
     v
  typed code      the body, inferred with overlays under which    src/fuse/program.jl

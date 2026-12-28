@@ -493,3 +493,36 @@ function Base.sqrt(x::Vec{16, BFloat16})
     return vselect(is_infinite, x, vselect(is_zero, x, root))
 end
 Base.sqrt(x::Vec{N, BFloat16}) where {N} = as_float32(sqrt, x)
+
+"""
+    shift_round_saturate(T, x, shift) -> T
+
+`x / 2^shift` rounded to the nearest integer, halves upwards, and limited to the
+range of the integer type `T`: how the result of an integer matrix product
+becomes an operand again.
+
+Broadcast as the outermost function of a fused expression over a product of
+`Int8` matrices, it is what the vector unit does to an accumulator in one
+instruction ([`vsrs`](@ref)), with the same rounding, and the result is stored as
+`T = Int8`:
+
+    @fuse h = shift_round_saturate.(Int8, relu.(W * x .+ bias), 7)
+
+Where a kernel of a program or design broadcasts it over tiles or lanes with a `shift` other than 0,
+the `BFloat16` results of all kernels of that program or design round halves upwards, not to even: how the
+vector unit rounds is a setting of a core, which all kernels on it share.
+"""
+function shift_round_saturate(::Type{T}, x::Integer, shift::Integer) where {T <: Integer}
+    0 <= shift < 8 * sizeof(x) || throw(DomainError(shift, "the shift of a $(typeof(x)) is between 0 and $(8 * sizeof(x) - 1)"))
+    wide = widen(x)
+    half = shift == 0 ? zero(wide) : one(wide) << (shift - 1)
+    return clamp((wide + half) >> shift, T)
+end
+shift_round_saturate(::Type{T}, v::Vec{N, Int32}, shift::Integer) where {T <: Union{Int8, Int16}, N} =
+    vsrs(Vec{N, T}, v, Int32(shift))
+shift_round_saturate(::Type{T}, v::Vec{N, Int16}, shift::Integer) where {T <: Union{Int8, Int16}, N} =
+    shift_round_saturate(T, Vec{N, Int32}(v), shift)
+
+# Convert the lanes of a vector, or a number, to element type `T`.
+convert_elements(::Type{T}, v::Vec{N}) where {T, N} = Vec{N, T}(v)
+convert_elements(::Type{T}, x::Number) where {T} = T(x)

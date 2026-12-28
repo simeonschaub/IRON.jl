@@ -1106,3 +1106,87 @@ end
 # `op` over the lanes of `v`, in every lane.
 @inline all_lanes(op, v::Vec) = reduce_lanes(op, v)
 @inline all_lanes(::typeof(min), v::Vec) = zero(v) - reduce_lanes(max, zero(v) - v)
+
+# The vector unit multiplies 16 `BFloat16` lanes into a `Float32` accumulator, so a
+# column of C is `M / 16` accumulators, each taking a column of `a` times one
+# element of `b` per step. (The unit also has a 4x8 by 8x4 `BFloat16` block
+# product, reachable with `vmatmul`, but it is expanded into eight such multiplies
+# plus shuffles and is several times slower than this.)
+#
+# The product of the first `R` rows of `a` and of its columns from `K0` on with the
+# matching rows of `b`, added into the first `R` rows of `c`. A design whose
+# matrices are not whole tiles uses a part of a tile this way.
+#
+# The loop along K is one step per iteration: it compiles to a hardware loop,
+# which has no branch to amortize, and written out several steps at a time it
+# needs more vector registers than there are.
+#
+# `k0` is `Val(K0)`, or an `Int32` for a column that is known at run time only.
+# The steps from such a column on are made in runs of 32, 16, 8, 4, 2 and 1, each
+# only if the number of steps has that bit set: a loop of a known number of steps
+# is one whose steps the compiler overlaps, which makes a step several times
+# faster than in a loop that may have none.
+#
+# Likewise `columns` is `nothing` for all `N` columns of the tiles of B and of the
+# result, or an `Int32` for the first that many. Counts known at run time only
+# are `Int32`, in which the cores count their loops without the carries of a
+# 64-bit counter.
+@generated function mac_columns!(
+        a::Tile{BFloat16, Tuple{M, K, 1}}, b::Tile{BFloat16, Tuple{K, N, 1}},
+        c::Tile{Float32, Tuple{M, N, 1}}, ::Val{R}, k0, columns = nothing,
+    ) where {M, K, N, R}
+    all_j = columns === Nothing ? :(1:N) : :(Int32(1):columns)
+    # The columns of C, for the accumulators `us`, each of 16 rows.
+    function part(us)
+        acc = Dict(u => Symbol(:acc, u) for u in us)
+        row = Dict(u => 16 * (u - 1) + 1 for u in us)
+        load = [:($(acc[u]) = vload(Vec{16, Float32}, c, $(row[u]), Int(j), 1)) for u in us]
+        # One step: column `kk` of `a` times element `kk` of the column of `b`.
+        function step(kk)
+            mac = map(us) do u
+                av = :(Vec{16, Float32}(vload(Vec{16, BFloat16}, a, $(row[u]), $kk, 1)))
+                :($(acc[u]) = muladd($av, bv, $(acc[u])))
+            end
+            return quote
+                bv = Vec{16, Float32}(Vec{16, BFloat16}(b[$kk, Int(j), 1]))
+                $(mac...)
+            end
+        end
+        steps = if k0 <: Val
+            :(
+                for kk in $(k0.parameters[1]):K
+                    $(step(:kk))
+                end
+            )
+        else
+            runs = map(filter(<(K), [32, 16, 8, 4, 2, 1])) do run
+                quote
+                    if (rest & $(Int32(run))) != 0
+                        for kk in next:(next + $(Int32(run - 1)))
+                            $(step(:(Int(kk))))
+                        end
+                        next += $(Int32(run))
+                    end
+                end
+            end
+            quote
+                next = k0
+                rest = Int32(K + 1) - k0
+                $(runs...)
+            end
+        end
+        store = [:(vstore!($(acc[u]), c, $(row[u]), Int(j), 1)) for u in us]
+        return quote
+            for j in $all_j
+                $(load...)
+                $steps
+                $(store...)
+            end
+        end
+    end
+    # A column of more than 64 rows is accumulated 64 rows at a time: the vector
+    # unit does not hold more accumulators than that takes.
+    parts = [part(collect(us)) for us in Iterators.partition(1:(R ÷ 16), 4)]
+    body = Expr(:block, reduce(vcat, [p.args for p in parts])..., :(return nothing))
+    return Expr(:block, body.args...)
+end
