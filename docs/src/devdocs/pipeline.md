@@ -31,7 +31,7 @@ end
  source          @fuse function classify!(...) ... end           src/fuse/macro.jl
     |  the macro makes the body a function and calls `fused` with it
     v
- typed code      the body, inferred with overlays under which    src/fuse/program.jl
+ typed code      the body, inferred with overlays under which    src/fuse/overlays.jl
     |            an operation on `NPUArray`s is a stage
     |  `compile_fused`: a stage becomes a call that writes it to a list
     v
@@ -85,7 +85,7 @@ julia> Base.remove_linenums!(@macroexpand @fuse p .= softmax(W2 * h .+ b2; dims 
 ```
 
 `fused` compiles that function once for the types of its arguments
-(`compile_fused`, in `src/fuse/program.jl`). The function is inferred with an
+(`compile_fused`, in `src/fuse/compile.jl`). The function is inferred with an
 interpreter of its own, under whose overlays an operation on `NPUArray`s, a
 product, a convolution or a broadcast over them, is a call that stands for
 the array with its result. The pass over the typed code then

@@ -7,7 +7,7 @@
     FusedMethodTable
 
 The methods that the pass over a fused function sees in place of others (see
-`src/fuse/program.jl`): operations on `NPUArray`s give stages there, and what
+`src/fuse/overlays.jl`): operations on `NPUArray`s give stages there, and what
 reads an array on the host is an error. Add to it with
 `Base.Experimental.@overlay IRON.FusedMethodTable ...`. The host code of a
 fused function is otherwise Julia's own: the methods that kernels see in

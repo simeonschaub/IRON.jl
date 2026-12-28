@@ -14,7 +14,7 @@ struct ProductPlanner <: StagePlanner end
 
 planner(::Union{MatMul, Conv, Pooled}) = ProductPlanner()
 
-# In the typed code of a fused function (see `src/fuse/program.jl`), a product
+# In the typed code of a fused function (see `src/fuse/overlays.jl`), a product
 # of matrices of the NPU is a new array with the product, which the pass makes
 # a stage of or puts into the expression that uses it.
 lazy_call(::typeof(*), a::MatrixOperand, b::MatrixOperand) = MatMul(a, b)

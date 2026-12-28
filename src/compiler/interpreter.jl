@@ -27,7 +27,7 @@ Base.Experimental.@MethodTable IRONMethodTable
 An `AbstractInterpreter` that applies [`IRONMethodTable`](@ref). A custom type is
 needed because `NativeInterpreter` fixes its method table.
 
-The interpreter of fused functions (`FusedInterpreter` in `fuse/program.jl`)
+The interpreter of fused functions (`FusedInterpreter` in `fuse/compile.jl`)
 is of this type too, with `fused` set, another method table and a cache of
 its own: Julia compiles its inference anew for every type of interpreter, and
 again when a package that is loaded later brings an interpreter of its own, so

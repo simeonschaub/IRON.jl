@@ -42,5 +42,5 @@ Pages = Main.sources("fuse/transform.jl")
 Modules = [IRON]
 Public = false
 Filter = Main.internal
-Pages = Main.sources("fuse/program.jl", "fuse/folds.jl")
+Pages = Main.sources("fuse/overlays.jl", "fuse/sites.jl", "fuse/stores.jl", "fuse/pass.jl", "fuse/checks.jl", "fuse/compile.jl", "fuse/program.jl", "fuse/folds.jl")
 ```

@@ -14,7 +14,7 @@
 #     make_entry(recorder)              once per list
 #     record_stage!, run_entry!         every call
 #
-# The pass over typed code (`src/fuse/program.jl`) writes the
+# The pass over typed code (`src/fuse/pass.jl`) writes the
 # stages of a fused function to the list: its code holds the stores and
 # nothing of the lazy objects. An operation that is stored outside of a fused
 # function is a list of one stage (`store_stage!`).
