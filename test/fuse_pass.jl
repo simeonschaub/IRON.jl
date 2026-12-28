@@ -904,6 +904,7 @@ end
     ) isa Expr
 end
 
+@fuse pass_scaled(W, x, s) = Float32.((W * x) .* s)
 @fuse pass_scaled8(W, x, s) = IRON.shift_round_saturate.(Int8, (W * x) .* s, 4)
 
 @testset "numbers of a stage that a launch passes" begin
@@ -921,6 +922,11 @@ end
         planned = IRON.plan_stages(IRON.ProductPlanner(), only(lists), 0)
         @test planned !== nothing && only(planned).floats == [1]
     end
+    # A `Float64` is passed as the `Float32` next to it, by both as well.
+    _, lists = pass_lists(() -> pass_scaled(pass_array(BFloat16, 8, 8), pass_array(BFloat16, 8, 4), 0.1))
+    _, x = only(only(lists))
+    @test IRON.stage_numbers(x) == [0.1f0]
+    @test only(IRON.plan_stages(IRON.ProductPlanner(), only(lists), 0)).floats == [1]
     # Another integer is passed as the `Float32` that equals it, or is an
     # error that names the line of the stage.
     @test IRON.received_number(Int32, reinterpret(Float32, Int32(-16777219))) === Int32(-16777219)

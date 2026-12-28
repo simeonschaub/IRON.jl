@@ -20,6 +20,10 @@ using Test
 
 include("npu_present.jl")
 
+# The launches that the planner of products has made since the plans were last
+# emptied.
+const PLANNED_LAUNCHES = IRON.PLANNED[] = IRON.Launch[]
+
 # What one core running `kernel` on the tiles `a` and `b` leaves in its output
 # tile, of type `C`.
 function run_on_core(kernel, a::Array, b::Array, ::Type{C}; stack_size::Int = 1024) where {C <: Tile}
@@ -2300,7 +2304,4 @@ if npu_present()
 else
     @info "No NPU here: the tests that run on one are skipped"
 end
-# The launches that the planner of products has made since the plans were last
-# emptied.
-const PLANNED_LAUNCHES = IRON.PLANNED[] = IRON.Launch[]
 

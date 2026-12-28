@@ -28,10 +28,11 @@ Base.Experimental.@overlay FusedMethodTable @inline LinearAlgebra.mul!(c::NPUArr
     fuse_store!(c, Lazy(*, (a, b)))
 
 # The numbers that the functions of these stages take at run time (see
-# `runtime_arguments`).
+# `runtime_arguments`). A `Float64` is one: `fuse` takes it as the `Float32` next
+# to it, which the launch passes.
 function runtime_numbers(p::MatMul)
     family = argument_family(p)
-    return family === BFloat16 ? Union{BFloat16, Float32} : family === Int8 ? Int32 : Union{}
+    return family === BFloat16 ? Union{BFloat16, Float32, Float64} : family === Int8 ? Int32 : Union{}
 end
 runtime_numbers(::Conv) = BFloat16
 runtime_numbers(p::Pooled) = runtime_numbers(operation_of(p.x))
