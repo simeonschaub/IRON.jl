@@ -404,9 +404,9 @@ forget!(p::FusedProgram) = (@atomic p.last = nothing; empty!(p.entries); nothing
 const LONE_STAGES = FusedProgram()
 
 # What of the scope the launches of a list depend on: the shared design as it is
-# now, and the options. In `stage_lists` a list has no launches, and what is
+# now and whether the list has to run on it, and the options. In `stage_lists` a list has no launches, and what is
 # kept of it is not for a call that runs.
-list_mode(scope::LaunchScope) = (shared_mode(scope), scope.options, tile_switches(), STAGE_LISTS[] !== nothing)
+list_mode(scope::LaunchScope) = (shared_mode(scope), scope.strict, scope.options, tile_switches(), STAGE_LISTS[] !== nothing)
 
 # The entry of the list that `r` holds, whose launches are made if it has none.
 # That can take a build, during which other tasks find and make the entries of
@@ -484,9 +484,6 @@ function flush_recorded!(r::Recorder)
             return collect_list!(Planning(scope), collected, stages, r.lines)
         end
         entry = list_entry(program, r, scope)
-        # Launches that were made without `strict` are refused with it: the
-        # error is that of making them.
-        (entry.fallback && scope.strict) && scope_launches(scope, recorded_stages(r))
         run_entry!(entry, r)
     catch err
         # As a run of statements that fails: what it was to store has no
@@ -568,41 +565,11 @@ function make_entry(r::Recorder, key::ListKey, scope::LaunchScope)
     launches, fallback = try
         stages = recorded_stages(r)
         stores_nothing(stages, r.arrays) && return Entry(key, EntryLaunch[], false)
-        scope_launches(scope, stages)
+        ready_launches(Planning(scope), stages)
     catch e
         rethrow(at_lines(e, r.lines))
     end
     return Entry(key, EntryLaunch[EntryLaunch(l, r) for l in launches], fallback)
-end
-
-"""
-    scope_launches(scope, stages) -> (launches, fallback)
-
-The launches of the list `stages` (see [`ready_launches`](@ref)) in `scope`. In [`IRON.shared`](@ref) with a design of tile kernels they
-are launches on that design if its kernels compute all stages of the list.
-Otherwise the list runs as outside of the scope, on designs of its own, which
-`fallback` says and [`IRON.run_counts`](@ref) counts; with `strict` that is an
-error which says why, before anything is compiled.
-"""
-function scope_launches(scope::LaunchScope, stages)
-    planning = Planning(scope)
-    planning.shared === nothing && return ready_launches(planning, stages), false
-    # A shared design has the kernels of products and convolutions.
-    others = findfirst(((_, x),) -> !(stage_planner(x) isa ProductPlanner), stages)
-    if others === nothing
-        launches = ready_launches(planning, stages)
-        launches === nothing || return launches, false
-    end
-    if scope.strict
-        why = "the dry run recorded no launch whose tile kernels compute its stages"
-        if others !== nothing
-            op = operation_of(last(stages[others]))
-            why = "it has $(op === nothing ? "a broadcast without an operation" : stage_name(op)), and a shared design \
-                computes matrix products and convolutions with their functions"
-        end
-        error("IRON: in `IRON.shared` with `strict`, a fused function does not run on the shared design: $why")
-    end
-    return ready_launches(Planning(planning; shared = nothing), stages), true
 end
 
 # Record the list `stages` of a fused function for the dry run `dry` in place
@@ -791,13 +758,8 @@ first.
 """
 function plan_text(planning, stages, lines::Vector{Symbol} = Symbol[])
     io = IOBuffer()
-    runs = stage_runs(stages)
-    made = planned_launches(planning, stages, runs)
-    if made === nothing
-        println(io, "The kernels of the shared design do not compute these stages: they run as outside of `IRON.shared`.")
-        made = planned_launches(Planning(planning; shared = nothing), stages, runs)
-    end
-    planned, preceding = made::Tuple{Vector{PlannedLaunch}, Vector{Int}}
+    planned, preceding, fallback = planned_launches(planning, stages)
+    fallback && println(io, "The kernels of the shared design do not compute these stages: they run as outside of `IRON.shared`.")
     # The text of every stage, and the arrays it reads and the one it stores.
     names = NPUArray[]
     written = map(stages) do (dest, x)
@@ -832,7 +794,7 @@ function plan_text(planning, stages, lines::Vector{Symbol} = Symbol[])
             stored[stage.stored] = i
         end
     end
-    if length(runs) > 1 && length(planned) > 1 && !any(l -> l.apart, planned)
+    if length(stage_runs(stages)) > 1 && length(planned) > 1 && !any(l -> l.apart, planned)
         println(io, "These launches are one if their kernels fit the cores of one design, which is known when it is built.")
     end
     return String(take!(io))

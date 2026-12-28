@@ -354,10 +354,39 @@ end
 # knows of one more set of kernels that does not fit.
 const PLAN_ATTEMPTS = 16
 
-# The launches that the planners of the `runs` of `stages` make of them (see
-# `stage_runs`), in order, and for each how many stages of the list precede
-# those its planner was given. `nothing` if one of the planners has none here.
-function planned_launches(planning, stages, runs)
+"""
+    planned_launches(planning, stages, runs = stage_runs(stages)) -> (planned, preceding, fallback)
+
+The launches that the planners of the `runs` of `stages` make of them, in
+order, and for each how many stages of the list precede those its planner was
+given. In [`IRON.shared`](@ref) they are launches on the shared design if its
+kernels compute all stages of the list. Otherwise all of the list runs as
+outside of the scope, on designs of its own, which `fallback` says and
+[`IRON.run_counts`](@ref) counts; with `strict` that is an error which says
+why, before anything is compiled.
+"""
+function planned_launches(planning, stages, runs = stage_runs(stages))
+    fallback = planning.shared !== nothing
+    if fallback
+        # A shared design has the kernels of products and convolutions.
+        others = findfirst(((p, _),) -> !(p isa ProductPlanner), runs)
+        made = others === nothing ? plan_runs(planning, stages, runs) : nothing
+        made === nothing || return (made..., false)
+        if planning.strict
+            why = "the dry run recorded no launch whose tile kernels compute its stages"
+            if others !== nothing
+                op = operation_of(last(stages[first(last(runs[others]))]))
+                why = "it has $(op === nothing ? "a broadcast without an operation" : stage_name(op)), and a shared design \
+                    computes matrix products and convolutions with their functions"
+            end
+            error("IRON: in `IRON.shared` with `strict`, a fused function does not run on the shared design: $why")
+        end
+        planning = Planning(planning; shared = nothing)
+    end
+    return (plan_runs(planning, stages, runs)::Tuple..., fallback)
+end
+# The same for one `planning`: `nothing` if one of the planners has no launches on its shared design.
+function plan_runs(planning, stages, runs)
     planned, preceding = PlannedLaunch[], Int[]
     before = 0
     for (p, range) in runs
@@ -371,13 +400,13 @@ function planned_launches(planning, stages, runs)
 end
 
 """
-    ready_launches(planning, stages) -> Union{Nothing, Vector{ReadyLaunch}}
+    ready_launches(planning, stages) -> (launches, fallback)
 
 The launches of the list `stages`, each a `(destination, expression)`, in the
-order they run in. Stages that follow each other and have the same planner
+order they run in, and whether they are not on the shared design of `planning`
+(see [`IRON.planned_launches`](@ref)). Stages that follow each other and have the same planner
 are planned together (see [`IRON.plan_stages`](@ref)); stages of more than one
 planner are one launch on a design of all their kernels if that is possible.
-`nothing` if a planner has no launches for its stages on the shared design.
 
 Where the kernels of a launch turn out not to fit a core when its design is
 made (see `tile_plan`), the planner knows from then on, and the launches of
@@ -387,12 +416,10 @@ function ready_launches(planning, stages)
     runs = stage_runs(stages)
     local unfit::PlannedLaunch
     for _ in 1:PLAN_ATTEMPTS
-        planned = planned_launches(planning, stages, runs)
-        planned === nothing && return nothing
-        planned = first(planned)
+        planned, _, fallback = planned_launches(planning, stages, runs)
         if length(runs) > 1
             joint = joined(planned)
-            joint === nothing || return ReadyLaunch[joint]
+            joint === nothing || return ReadyLaunch[joint], fallback
         end
         launches = ReadyLaunch[]
         for l in planned
@@ -400,7 +427,7 @@ function ready_launches(planning, stages)
             made === nothing && (unfit = l; break)
             push!(launches, made)
         end
-        length(launches) == length(planned) && return launches
+        length(launches) == length(planned) && return launches, fallback
     end
     kernels = join(("`$(written_kernel(s.kernel.f))` on a grid of $(join(s.grid, " x "))" for s in unfit.stages), ", ")
     return error(

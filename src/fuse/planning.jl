@@ -17,7 +17,7 @@ Base.@kwdef struct PlanOptions
 end
 
 """
-    Planning(; options = PlanOptions(), shared = nothing, draft = nothing, sources = nothing, reasons = nothing)
+    Planning(; options = PlanOptions(), shared = nothing, strict = false, draft = nothing, sources = nothing, reasons = nothing)
     Planning(planning; ...)
 
 What launches are planned with, or `planning` with some of it changed:
@@ -25,6 +25,7 @@ What launches are planned with, or `planning` with some of it changed:
 - `options`: the [`PlanOptions`](@ref);
 - `shared`: the [`SharedTiles`](@ref) of the design that the launches run on, or
   `nothing` for designs of their own;
+- `strict`: whether launches that `shared` does not take are an error;
 - `draft`: set while the stages of a dry run are made the kernels of a shared
   design, to the first of `OWN_TILE_LIMITS` that their tiles are made for. Such
   kernels have tiles of a few columns (see `DRAFT_COLUMNS`), of which a launch of
@@ -38,11 +39,12 @@ What launches are planned with, or `planning` with some of it changed:
 struct Planning
     options::PlanOptions
     shared::Union{Nothing, SharedTiles}
+    strict::Bool
     draft::Union{Nothing, Int}
     sources::Union{Nothing, Dict{UInt, Vector{KernelSource}}}
     reasons::Union{Nothing, Vector{String}}
 end
-Planning(; options = PlanOptions(), shared = nothing, draft = nothing, sources = nothing, reasons = nothing) =
-    Planning(options, shared, draft, sources, reasons)
-Planning(p::Planning; options = p.options, shared = p.shared, draft = p.draft, sources = p.sources, reasons = p.reasons) =
-    Planning(options, shared, draft, sources, reasons)
+Planning(; options = PlanOptions(), shared = nothing, strict = false, draft = nothing, sources = nothing, reasons = nothing) =
+    Planning(options, shared, strict, draft, sources, reasons)
+Planning(p::Planning; options = p.options, shared = p.shared, strict = p.strict, draft = p.draft, sources = p.sources, reasons = p.reasons) =
+    Planning(options, shared, strict, draft, sources, reasons)

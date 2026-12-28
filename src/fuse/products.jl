@@ -112,7 +112,7 @@ function plan_stages(::ProductPlanner, planning, stages, before::Int)
     )
     planned = PlannedLaunch[]
     # In `IRON.shared`, a list whose launches are not all on the design runs as
-    # outside of the scope (see `scope_launches`).
+    # outside of the scope (see `planned_launches`).
     any(launch -> launch.fallback, launches) && return nothing
     made = PLANNED[]
     made === nothing || @lock PLANS_LOCK append!(made, launches)

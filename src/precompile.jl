@@ -110,7 +110,7 @@ function tile_workload()
     third, _ = layer(Float32, array(BFloat16, 10, 512), h2, array(BFloat16, 10))
     for stages in (StageList([first]), StageList([first, second, third]))
         # What a list of stages is planned by, up to the design of each launch.
-        planned, _ = invokelatest(planned_launches, Planning(), stages, stage_runs(stages))
+        planned, _ = invokelatest(planned_launches, Planning(), stages)
         foreach(launch -> precompile(launch.own, ()), planned)
         statements = stage_statements(stages)
         arrays, launches = run_slots(statements)[1], planned_launches_of(statements)
@@ -141,7 +141,7 @@ function tile_workload()
     end
     # What needs a device or `aiecc`, which the workloads do not run.
     precompile(list_entry, (FusedProgram, Recorder, LaunchScope))
-    precompile(scope_launches, (LaunchScope, StageList))
+    precompile(ready_launches, (Planning, StageList))
     precompile(stores_nothing, (StageList, Vector{NPUArray}))
     precompile(tile_plan, (Planning, TileRun, Vector{NPUArray}))
     # The kernels and plans are of the session that precompiled.

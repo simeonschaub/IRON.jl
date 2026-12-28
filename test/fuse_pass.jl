@@ -753,7 +753,7 @@ end
     y, W, x = host_array(BFloat16, 8, 4), host_array(BFloat16, 8, 8), host_array(BFloat16, 8, 4)
     @test IRON.undefine!(y, "a failed launch") === nothing
     stops!(stops) = pass_stops!(y, W, x, stops)
-    for f in (() -> stops!(false), () -> mul!(y, W, x), () -> (y .= pass_relu.(W * x)))
+    for f in (() -> stops!(false), () -> mul!(y, W, x), () -> (y .= pass_relu.(MatMul(W, x))))
         @test length(statements_of(f)) == 1 && y.shared.undefined == "a failed launch"
     end
     IRON.undefine!(y, nothing)
@@ -761,7 +761,7 @@ end
     @test y.shared.undefined === nothing
     # Results outside of a fused function are arrays of the host as well.
     X, K = host_array(BFloat16, 8, 8, 8, 1), host_array(BFloat16, 3, 3, 8, 8)
-    for f in (() -> W * x, () -> pass_relu.(W * x), () -> copy(MatMul(W, x)), () -> NNlib.conv(X, K), () -> pass_relu.(IRON.lazy_call(NNlib.conv, X, K)))
+    for f in (() -> W * x, () -> pass_relu.(MatMul(W, x)), () -> copy(MatMul(W, x)), () -> NNlib.conv(X, K), () -> pass_relu.(IRON.lazy_call(NNlib.conv, X, K)))
         @test length(statements_of(f)) == 1
     end
 end
@@ -784,8 +784,8 @@ end
     kept_arrays = task_local_storage(IRON.RECORDER_KEY).keeps[code.program]
     held = kept_arrays.arrays[1]
     @test held === first(lists[1][1])
-    @test IRON.stage_lists(() -> @test(IRON.kept!(kept_arrays, 1, BFloat16, size(held)) === held)) == []
-    another() = IRON.kept!(kept_arrays, 1, BFloat16, size(held))
+    @test IRON.kept!(IRON.LaunchScope(; instead = IRON.StageLists()), kept_arrays, 1, BFloat16, size(held)) === held
+    another() = IRON.kept!(IRON.USUAL_SCOPE, kept_arrays, 1, BFloat16, size(held))
     npu_present() ? (@test another() !== held) : (@test_throws Exception another())
     # Other sizes are another list, and another array between the stages.
     wide = host_array(BFloat16, 8, 6)
@@ -2004,6 +2004,11 @@ end
 @fuse pass_shared_net!(hs, ls, x) = foldl((x, (h, l)) -> pass_shared_layer!(h, l, x), zip(hs, ls); init = x)
 @fuse pass_shared_tanh!(y, W, x) = (y .= BFloat16.(tanh.(W * x)); y)
 @fuse pass_shared_plain!(y, x) = (y .= BFloat16.(pass_relu0.(x)); y)
+@fuse function pass_shared_mixed!(y, z, W, x)
+    y .= BFloat16.(pass_relu.(W * x))
+    z .= x .+ x
+    return y
+end
 
 @testset "shared designs of fused functions" begin
     N = 16
@@ -2122,5 +2127,15 @@ end
         @test only(planned(() -> pass_shared_tanh!(y, W, x))).fallback
     end
     @test !only(planned(() -> pass_shared_tanh!(y, W, x))).fallback
+    # `@device_code_npu` prints the launches that would run: a list with a stage
+    # that is no product runs outside of the shared design as a whole.
+    text(f) = sprint(io -> IRON.@device_code_npu io = io f())
+    mixed() = pass_shared_mixed!(y, z, W, x)
+    outside = text(mixed)
+    IRON.shared(design) do
+        @test !contains(text(net!), "outside of `IRON.shared`")
+        @test text(mixed) == "The kernels of the shared design do not compute these stages: they run as outside of `IRON.shared`.\n" * outside
+    end
+    @test_throws "it has a broadcast without an operation" IRON.shared(() -> text(mixed), design; strict = true)
     IRON.empty_plans!()
 end

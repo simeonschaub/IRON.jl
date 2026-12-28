@@ -72,7 +72,7 @@ const SCOPE = Base.ScopedValues.ScopedValue(LaunchScope())
 function Planning(scope::LaunchScope)
     shared = scope.design === nothing ? nothing : scope.design.tiles
     shared === nothing || kernels_now!(shared)
-    return Planning(; scope.options, shared)
+    return Planning(; scope.options, shared, scope.strict)
 end
 
 """
