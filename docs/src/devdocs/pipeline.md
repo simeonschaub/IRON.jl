@@ -45,12 +45,12 @@ end
     |  `launches_of`: `stage_reads`, `planned_run`,             kept by the entry of the list
     |  `tile_run`
     v
- launches        `Launch`es of `StageInfo`s, each with the       src/fuse/tiles.jl
+ launches        `Launch`es of `StageInfo`s, each with the       src/fuse/tile_launch.jl
     |            calls of its tile kernels (a `TileRun`)
     |  `tile_plan!`: the design of the kernels, `aiecc`,         caches: PLANS, TILE_DESIGNS,
     |  the instructions of the launch                            and on disk
     v
- plan            `TilePlan`                                      src/fuse/tiles.jl
+ plan            `TilePlan`                                      src/fuse/tile_launch.jl
     |  `run_entry!`: packed weights, numbers, `run_launch`
     v
  NPU             XRT runs the instructions on the design         src/runtime.jl
@@ -293,7 +293,7 @@ the design first.
 
 ## Stages on tile kernels
 
-`src/fuse/tiles.jl` makes the stages of a launch calls of tile kernels (see
+`src/fuse/tile_launch.jl` makes the stages of a launch calls of tile kernels (see
 [The `nputile` dialect and its lowering](@ref)), which then run as the stages
 of an `@npu` program do. This code changes often; the docstrings of the file
 are the reference. In outline:

@@ -233,7 +233,7 @@ places to touch, with `npu.pool` as the model:
 Products and convolutions share the statements, the launches of a run and
 the plan cache. A kind of producer supplies the rest through these functions
 (see [`Statement`](@ref)); `src/fuse/operations/matmul.jl` and `src/fuse/operations/conv.jl` are the
-two sets of them, and `fused_stages` (`src/fuse/tiles.jl`) has a branch for
+two sets of them, and `fused_stages` (`src/fuse/choice.jl`) has a branch for
 each kind, which gives the calls of its tile kernels:
 
 | Function | Gives |
@@ -359,7 +359,7 @@ Where an error comes from tells which step failed:
 | `IRON: the NPU does not compute ...`, at the flush | `planned_run` (`src/fuse/launch.jl`), with the reason from `launch_refusal` | tile kernels have no kernel for a stage, or none that fits a core; the message says which |
 | [`KernelError`](@ref), at the flush | the kernel compiler in `generate_mlir` | a fused function, or a template, is not code a core can run; the message has the source line |
 | ```IRON: `aiecc ...` failed```, with the end of its output and the path of the log | `run_tool` (`src/compiler/aiecc.jl`) | placement, routing or the compilation of a core failed |
-| `IRON: ... do not fit a core ...` | `unfit_error` (`src/fuse/tiles.jl`) | `aiecc` found the code of a shared design's kernels too much for a core, or measured a stack larger than the tiles leave |
+| `IRON: ... do not fit a core ...` | `unfit_error` (`src/tile/launch.jl`) | `aiecc` found the code of a shared design's kernels too much for a core, or measured a stack larger than the tiles leave |
 | an XRT error, at the flush | `run!` (`src/runtime.jl`) | the device rejected or timed out on the launch; with a design that built, look at the runtime sequence first |
 | `IRON: this ... has no defined contents` | `check_defined` (`src/array.jl`) | an earlier launch that was to store into the array failed |
 

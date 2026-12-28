@@ -1,6 +1,6 @@
 # Matrix products, convolutions and poolings as operations of `@fuse` (see
 # `src/fuse/operation.jl`). Their stages are planned together by the planner
-# of products (`launches_of`, `src/fuse/tiles.jl`), which chooses among the
+# of products (`launches_of`, `src/fuse/tile_launch.jl`), which chooses among the
 # templates and puts the function of a stage into their code. So they have a
 # planner here and no `IRON.kernel`.
 

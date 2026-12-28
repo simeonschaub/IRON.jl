@@ -21,7 +21,7 @@
 # the plain column-major matrices, and nothing is copied or rearranged on the CPU.
 #
 # The products of arrays and of `@fuse` are computed by tile kernels (`src/tile`,
-# `src/fuse/tiles.jl`).
+# `src/fuse/templates.jl`).
 
 """
     matmul_transposed_program(M, K, N; m=64, k=128, n=64, run=1024, rows=4, cols=8, window=3)

@@ -1,6 +1,7 @@
 # Matrix products of `NPUArray`s in a fused function: the product that is not
 # computed yet, the expressions over one, and what a product is as a stage. The
-# tiles and the launches are chosen in `src/fuse/tiles.jl`.
+# tiles and the launches are chosen in `src/fuse/choice.jl`
+# and `src/fuse/tile_launch.jl`.
 
 """
     MatMul{S} <: AbstractMatrix{S}
