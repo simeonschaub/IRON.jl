@@ -349,13 +349,13 @@ end
 # numbers, arrays of the host, and what is made of them. A type that does not
 # say what it holds (`Any`, an abstract type, a boxed variable) may hold one.
 function may_hold_arrays(@nospecialize(T), depth::Int)
+    T <: Type && return false
     T isa Union && return may_hold_arrays(T.a, depth) || may_hold_arrays(T.b, depth)
     T isa UnionAll && return may_hold_arrays(Base.unwrap_unionall(T), depth)
     T isa DataType || return !(T isa Core.TypeofBottom)
     T <: Union{Number, AbstractString, AbstractChar, Symbol, Nothing, Missing} && return false
     Base.issingletontype(T) && return false
     (T.name.module === IRON || T.name.wrapper <: Operation || T === Core.Box) && return true
-    T <: Type && return false
     any(P -> P isa Type && may_hold_arrays(P, depth + 1), T.parameters) && return true
     (T <: Tuple || T <: NamedTuple || T <: Array) && return false
     (isabstracttype(T) || depth >= 6) && return true
