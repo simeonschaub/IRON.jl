@@ -1232,7 +1232,10 @@ end
 end
 
 # Send `src` as `N` objects of `fifo`, as `receive!` takes a tile.
-@inline function send!(fifo::FifoHandle{P, Port, Tile{T, Tuple{X}}}, src::Tile{T}, ::Val{N}) where {T, P, Port, X, N}
+@inline send!(fifo::FifoHandle{P, Port, Tile{T, Tuple{X}}}, src::Tile{T}, ::Val{N}) where {T, P, Port, X, N} = send_objects!(fifo, src, Val(N))
+# One object of the element type of the tile is sent the same way, not as bits.
+@inline send!(fifo::FifoHandle{P, Port, Tile{T, Tuple{X}}}, src::Tile{T}, ::Val{1}) where {T, P, Port, X} = send_objects!(fifo, src, Val(1))
+@inline function send_objects!(fifo::FifoHandle{P, Port, Tile{T, Tuple{X}}}, src::Tile{T}, ::Val{N}) where {T, P, Port, X, N}
     L = length(src)
     flat = tile_view(Tile{T, Tuple{L}}, src, 0)
     per = min(X, L)
@@ -1249,6 +1252,10 @@ end
     L = length(src)
     flat = tile_view(Tile{S, Tuple{L}}, src, 0)
     from, to = 64 ÷ sizeof(S), 64 ÷ sizeof(T)
+    L % from == 0 || return kernel_problem(
+        "a tile of another element type than the smallest that the kernel stores is stored in vectors of 64 bytes, \
+        and this one has no whole number of them: store tiles of one element type, or of a multiple of 64 bytes"
+    )
     object = acquire!(fifo)
     for i in 0:(L ÷ from - 1)
         vstore!(vreinterpret(Vec{to, T}, vload(Vec{from, S}, flat, i * from + 1)), object, i * to + 1)
