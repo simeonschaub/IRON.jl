@@ -1521,6 +1521,25 @@ end
             (a, o) -> vstore!(vload(Vec{32, UInt16}, a, 1) >> 2, o, 1), Tuple{U16, U16}
         )
         @test !hasmethod(>>>, Tuple{Vec{32, Int16}, Int})
+        # A count outside of the width of a lane gives what it gives for an integer. A
+        # constant count costs no operation.
+        shifted(f) = lower((a, o) -> vstore!(f(vload(Vec{16, Int32}, a, 1), a[1]), o, 1), Tuple{A32, A32})
+        ir = shifted((x, n) -> x >> 40)
+        @test occursin("arith.shrsi", ir) && occursin("constant 31 : i32", ir) && !occursin("arith.cmpi", ir)
+        ir = shifted((x, n) -> x << 40)
+        @test !occursin("arith.shli", ir) && !occursin("arith.cmpi", ir)
+        ir = shifted((x, n) -> x << -1)
+        @test occursin("arith.shrsi", ir) && !occursin("arith.shli", ir) && !occursin("arith.cmpi", ir)
+        ir = shifted((x, n) -> x >> -2)
+        @test occursin("arith.shli", ir) && !occursin("arith.shrsi", ir) && !occursin("arith.cmpi", ir)
+        ir = shifted((x, n) -> x >> 3)
+        @test occursin("arith.shrsi", ir) && occursin("constant 3 : i32", ir) && !occursin("arith.cmpi", ir)
+        # A count of the data is compared before the shift, outside of the lanes.
+        for f in ((x, n) -> x >> n, (x, n) -> x << n)
+            ir = shifted(f)
+            @test occursin("arith.shrsi", ir) && occursin("arith.shli", ir)
+            @test occursin(r"arith\.cmpi[^\n]*: i32", ir) && !occursin(r"arith\.(cmpi|select|minsi|minui)[^\n]*vector", ir)
+        end
     end
 
     @testset "scalar selects and reinterpretation" begin
