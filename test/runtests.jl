@@ -1876,10 +1876,50 @@ end
         @test occursin("aie.objectfifo", string(IR.Operation(mod)))
     end
 
+    @testset "a build that is stored outlasts entries that were never read" begin
+        # In a process of its own, since the cache reads its folder and its
+        # budget once: a small budget, an entry that is only stored, a build,
+        # and then writes that go over the budget.
+        mktempdir() do dir
+            script = """
+            using IRON
+            using IRON: ObjCache
+            filler(i) = fill(UInt8(i), 256 * 1024)
+            ObjCache.put!("IRON/test", ObjCache.keyhash(1, "stored"), filler(0))
+            IRON.cached_build(() -> filler(1), "IRON/test", "built"; schema = 1)
+            for i in 2:40
+                ObjCache.put!("IRON/test", ObjCache.keyhash(1, "filler", i), filler(i))
+            end
+            held(fields...) = ObjCache.get("IRON/test", ObjCache.keyhash(1, fields...)) !== nothing
+            print(ObjCache.enabled(), " ", ObjCache.HAS_KV_API, " ", held("stored"), " ", held("built"), " ", held("filler", 40))
+            """
+            command = addenv(
+                `$(Base.julia_cmd()) --startup-file=no --project=$(Base.active_project()) -e $script`,
+                "JULIA_OBJCACHE_PATH" => dir, "JULIA_OBJCACHE_CAPACITY" => string(4 * 1024 * 1024),
+            )
+            errors = IOBuffer()
+            printed = read(pipeline(command; stderr = errors), String)
+            said = String(take!(errors))
+            if startswith(printed, "false")
+                # No store in this environment (`JULIA_OBJCACHE=0`, or a
+                # folder that cannot hold one): nothing to test.
+                @test_skip printed == "true false false true true"
+            elseif startswith(printed, "true true")
+                # Julia's own store queues its writes, so the read after a
+                # build may miss (see `cached_build`).
+                @test_skip printed == "true false false true true"
+            else
+                printed == "true false false true true" || println(stderr, said)
+                @test printed == "true false false true true"
+            end
+        end
+    end
+
     include("dataflow.jl")
     include("sequences.jl")
     include("linalg.jl")
     include("conv.jl")
+    include("shapes.jl")
     include("npu.jl")
     include("wrap.jl")
 end

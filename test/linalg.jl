@@ -1005,7 +1005,7 @@ end
             log = joinpath(dir, "aiecc.log")
             @test IRON.stack_shortfall(log) === nothing
             write(log, "a line\naie.mlir:59:11: error: stack_size = 7808 is insufficient: this core needs 8384 bytes; increase\n")
-            @test IRON.stack_shortfall(log) == (given = 7808, needed = 8384)
+            @test IRON.stack_shortfall(log) == IRON.StackShortfall(8384, 7808)
             write(log, "nothing of the kind\n")
             @test IRON.stack_shortfall(log) === nothing
         end

@@ -1,0 +1,232 @@
+# Tests for what a build says of a design: a core that is too large, lock
+# instructions of a core that are too close, and an instruction of the vector
+# unit that finds another mode than it needs. The checks of assembly need neither
+# the toolchain nor an NPU; the ones that build a design run aiecc.
+
+# A design of one core whose code is about twice its program memory. The
+# constant makes it another design every time the tests run.
+const OverflowBuf = Tile{Int32, Tuple{1024}}
+const OVERFLOW_SALT = rand(Int32)
+function too_much_code!(a::OverflowBuf, b::OverflowBuf)
+    Base.Cartesian.@nexprs 6 j -> begin
+        for r in 1:a[j]
+            Base.Cartesian.@nexprs 100 i ->
+            (b[100 * (j - 1) + i] = a[i + r] * Int32(2 * i + j) + a[900 - i] * OVERFLOW_SALT)
+        end
+    end
+    return nothing
+end
+function too_much_code_program()
+    of_in = ObjectFifo{OverflowBuf}("in")
+    of_out = ObjectFifo{OverflowBuf}("out")
+    rt = Runtime()
+    start!(rt, Worker(too_much_code!, [consumer(of_in), producer(of_out)]))
+    fill!(rt, producer(of_in), 1)
+    drain!(rt, consumer(of_out), 2)
+    return Program(npu2, rt, [OverflowBuf, OverflowBuf])
+end
+
+# A program whose core keeps 32 vectors at a time, more than its registers hold, on a stack of 64 bytes.
+function many_vectors!(a::OverflowBuf, b::OverflowBuf)
+    v = ntuple(i -> IRON.vload(IRON.Vec{16, Int32}, a, 16 * (i - 1) + 1), Val(32))
+    Base.Cartesian.@nexprs 32 i -> IRON.vstore!(v[33 - i] + v[i] * v[(5 * i) % 32 + 1], b, 16 * (i - 1) + 1)
+    b[1000] = OVERFLOW_SALT
+    return nothing
+end
+function short_of_stack_program()
+    of_in = ObjectFifo{OverflowBuf}("in")
+    of_out = ObjectFifo{OverflowBuf}("out")
+    rt = Runtime()
+    start!(rt, Worker(many_vectors!, [consumer(of_in), producer(of_out)]; stack_size = 64))
+    fill!(rt, producer(of_in), 1)
+    drain!(rt, consumer(of_out), 2)
+    return Program(npu2, rt, [OverflowBuf, OverflowBuf])
+end
+
+@testset "the distance of lock instructions" begin
+    close(assembly) = [(p.cycles, p.first, p.second) for p in IRON.close_locks(assembly)]
+    nops(n) = "\tnop\t\n"^n
+    # In a row, in one block, and with other parts in the bundles.
+    @test close("\trel\t#50, r1\n$(nops(2))\tmova\tr0, #1;\t\tacq\t#51, r0\n") == [(3, "rel #50", "acq #51")]
+    @test isempty(close("\trel\t#50, r1\n$(nops(3))\tacq\t#51, r0\n"))
+    # From the delay slots of a branch back to the loop's header, which is one
+    # bundle long here, and not past a branch that is always taken.
+    loop(slots) = """
+    core:
+    // %bb.0:
+    \tnop\t
+    .LBB0_1:                                // =>This Loop Header: Depth=1
+    \tnop\t
+    .LBB0_2:
+    \tacq\t#51, r9
+    $(nops(8))\tj\t#.LBB0_1
+    $(slots)\tacq\t#48, r9
+    """
+    @test close(loop("$(nops(2))\trel\t#50, r1\n$(nops(2))")) == [] # four cycles
+    @test close(loop("$(nops(3))\trel\t#50, r1\n$(nops(1))")) == [(3, "rel #50", "acq #51")]
+    @test close(replace(loop("$(nops(3))\trel\t#50, r1\n$(nops(1))"), "\tj\t#" => "\tjnz\tr2, #")) ==
+        [(2, "rel #50", "acq #48"), (3, "rel #50", "acq #51")]
+    # From the last bundle of a hardware loop, which has the label of its end, to
+    # the first.
+    hardware = """
+    \tmovxm\tls, #.LBB0_1
+    \tmovxm\tle, #.L_LEnd0
+    .LBB0_1:
+    \tnop\t
+    \tacq\t#51, r9
+    $(nops(6))\trel\t#50, r1
+    .L_LEnd0:
+    \tnop\t
+    $(nops(5))"""
+    @test close(hardware) == [(3, "rel #50", "acq #51")]
+end
+
+@testset "the mode that a narrowing instruction finds" begin
+    call(name) = "  %r = tail call <16 x i32> @llvm.aie2p.$name(<16 x i64> %a, i32 1, i32 1)\n"
+    # A shift of 64-bit lanes and a narrowing of 32-bit lanes: `vsrs.2x x, cm` needs 1, `vsrs.4x w, cm` needs 0.
+    ir = call("I512.v16.acc64.srs") * call("I256.v32.acc32.srs")
+    found(assembly, code = ir) = [(f.instruction, f.needed, f.found) for f in IRON.mode_faults(assembly, code)]
+    wide, narrow = "\tvsrs.2x\tx3, cml1, s0, srssign1", "\tvsrs.4x\twh0, cml0, s1, srssign1"
+    set(mode) = "mov\tcrsrsmode, #$mode"
+    @test isempty(found("\t$(set(1))\n$wide;\t\t$(set(0))\n$narrow\n"))
+    # A write counts from the next cycle on, and a write of a register is no known value.
+    @test found("\t$(set(1))\n$wide\n$narrow;\t\t$(set(0))\n") == [("vsrs.4x wh0, cml0, s1, srssign1", 0, ["1"])]
+    @test found("\tmov\tcrsrsmode, r3\n$narrow\n") == [("vsrs.4x wh0, cml0, s1, srssign1", 0, ["?"])]
+    @test found("$wide\n") == [("vsrs.2x x3, cml1, s0, srssign1", 1, ["?"])]
+    # Around a hardware loop: the last write of the body reaches its first instruction.
+    loop(last) = """
+    \t$(set(0))
+    \tmovxm\tls, #.LBB0_1
+    \tmovxm\tle, #.L_LEnd0
+    .LBB0_1:
+    $narrow;\t\t$(set(1))
+    $wide
+    \tnop\t
+    .L_LEnd0:
+    \tnop\t;\t\t$last
+    """
+    @test isempty(found(loop(set(0))))
+    @test found(loop("nopv")) == [("vsrs.4x wh0, cml0, s1, srssign1", 0, ["0", "1"])]
+    # After a call the mode is not known, and through the loop its first instruction finds that too.
+    called = "\t$(set(0))\n\tmovxm\tls, #.LBB0_1\n\tmovxm\tle, #.L_LEnd0\n.LBB0_1:\n$narrow\n\tjl\t#f\n" *
+        "\tnop\t\n"^IRON.BRANCH_DELAY * ".L_LEnd0:\n\tnop\t\n"
+    @test found(called) == [("vsrs.4x wh0, cml0, s1, srssign1", 0, ["0", "?"])]
+    # A store that narrows, and the way into an accumulator with its own register.
+    @test found("\t$(set(1))\n\tvst.srs.4x\tcml0, s1, srssign1, [p0, dj0]\n") ==
+        [("vst.srs.4x cml0, s1, srssign1, [p0, dj0]", 0, ["1"])]
+    ups = "  %u = tail call <16 x i64> @llvm.aie2p.acc64.v16.I512.ups(<16 x i32> %m, i32 0, i32 1)\n"
+    @test found("\tmov\tcrupsmode, #0\n\tvups.2x\tcml0, x2, s2, upssign1\n", ups) == [("vups.2x cml0, x2, s2, upssign1", 1, ["0"])]
+    @test isempty(found("\tmov\tcrupsmode, #1\n\tvups.2x\tcml0, x2, s2, upssign1\n", ups))
+    # A `vups` reads its mode a cycle later than a narrowing: the write in its own cycle counts.
+    @test isempty(found("\tmov\tcrupsmode, #0\n\tvups.2x\tcml0, x2, s2, upssign1;\t\tmov\tcrupsmode, #1\n", ups))
+    # A load that widens reads it 7 cycles later: the last write up to 6 cycles after the
+    # load counts, as in a core where Peano put the loads of a loop in front of the loop.
+    widened = "  %u = tail call <32 x i32> @llvm.aie2p.acc32.v32.I512.ups(<32 x i16> %m, i32 0, i32 1)\n"
+    load, nop = "\tvlda.ups.2x\t cmh1, s0, upssign1, [p0, #64]\n", "\tnop\t\n"
+    loaded(code) = found(code, widened)
+    refused(values) = [("vlda.ups.2x cmh1, s0, upssign1, [p0, #64]", 0, values)]
+    after(cycles, mode) = load * nop^(cycles - 1) * "\tmov\tcrupsmode, #$mode\n" * nop^8
+    @test isempty(loaded(load * "\tvlda.ups.2x\t cml1, s0, upssign1, [p0, #0]\n" * nop^4 * "\tmov\tcrupsmode, #0\n" * nop^8))
+    @test isempty(loaded(after(6, 0)))
+    @test loaded(after(7, 0)) == refused(["?"])
+    @test isempty(loaded("\tmov\tcrupsmode, #0\n" * after(7, 1)))
+    # A wrong write within the 6 cycles counts too, after a right one and on one way of two.
+    @test loaded("\tmov\tcrupsmode, #0\n" * after(6, 1)) == refused(["1"])
+    @test loaded("\tmov\tcrupsmode, #0\n" * load * "\tmov\tcrupsmode, #0\n" * nop * "\tmov\tcrupsmode, #1\n" * nop^8) == refused(["1"])
+    # Across the end of a block: the delay slots of a jump and its target, and the way past it.
+    jump(first, second) = "\tmov\tcrupsmode, #0\n\tjnz\t r7, #.LBB0_2\n" * load * nop^(IRON.BRANCH_DELAY - 1) *
+        "\tmov\tcrupsmode, #$first\n" * nop^8 * ".LBB0_2:\n\tmov\tcrupsmode, #$second\n" * nop^8
+    @test isempty(loaded(jump(0, 0)))
+    @test loaded(jump(1, 0)) == refused(["0", "1"])
+    @test loaded(jump(0, 1)) == refused(["0", "1"])
+    @test isempty(loaded("\tmov\tcrupsmode, #0\n" * load * nop^3))
+    # A call within those cycles: the mode is not known.
+    @test loaded("\tmov\tcrupsmode, #0\n" * load * nop * "\tjl\t#f\n" * nop^8) == refused(["?"])
+    # Two intrinsics that are one instruction: which of them an instruction is cannot be told.
+    both = call("I512.v16.acc64.srs") * call("I512.v32.acc32.srs")
+    @test found("\t$(set(1))\n$wide\n", both) == [("vsrs.2x x3, cml1, s0, srssign1", nothing, ["1"])]
+    # The cores of a build, by the assembly that the lock check leaves next to their code.
+    mktempdir() do dir
+        triple = "target triple = \"aie2p\"\n"
+        write(joinpath(dir, "peano-opted_core.ll"), triple * ir)
+        write(joinpath(dir, "peano-opted_core.s"), "\t$(set(1))\n$wide;\t\t$(set(0))\n$narrow\n")
+        @test IRON.mode_faults_message(dir) === nothing
+        write(joinpath(dir, "peano-opted_core.s"), "\t$(set(1))\n$wide\n$narrow\n")
+        fault = IRON.mode_faults_message(dir)
+        @test fault.wrong && occursin("`vsrs.4x wh0, cml0, s1, srssign1` needs `crsrsmode` to be 0 and finds 1, line 3 of", fault.message)
+        write(joinpath(dir, "peano-opted_core.ll"), triple * both)
+        fault = IRON.mode_faults_message(dir)
+        @test !fault.wrong && occursin("may need either value of `crsrsmode`", fault.message)
+        # The code of another architecture is not read.
+        write(joinpath(dir, "peano-opted_core.ll"), replace(triple, "aie2p" => "aie2") * both)
+        @test IRON.mode_faults_message(dir) === nothing
+        @test_throws "computes wrong values: here" throw(IRON.WrongModes("here"))
+        # What is kept on disk of a message has no file of the build.
+        @test IRON.kept_message("`vsrs.4x` needs 0, line 12 of /tmp/jl_1/core.s; also, `acq` after `rel`, line 3 of /tmp/jl_1/core.s") ==
+            "`vsrs.4x` needs 0; also, `acq` after `rel`"
+    end
+end
+
+@testset "builds and transfers of a design" begin
+    @testset "designs too large for a core" begin
+        # What `aiecc` and the linker say of such a core, of which the one that
+        # is over by the most is reported.
+        mktempdir() do dir
+            log = joinpath(dir, "aiecc.log")
+            @test IRON.program_overflow(log) === nothing
+            write(log, "aiecc: (20/47) objects_{0}.o (96 inputs) took 1572 ms\n")
+            @test IRON.program_overflow(log) === nothing
+            write(
+                log, """
+                ld.lld: error: section '.text' will not fit in region 'program': overflowed by 320 bytes
+                aiecc: core main_core_1_5: its code exceeds the tile's program memory. That region covers all of it.
+                aiecc: '/peano/bin/ld.lld' failed:
+                ld.lld: error: section '.text' will not fit in region 'program': overflowed by 1856 bytes
+                aiecc: core main_core_0_2: its code exceeds the tile's program memory. That region covers all of it.
+                aiecc: core main_core_0_3: its code exceeds the tile's program memory.
+                """
+            )
+            found = IRON.program_overflow(log)
+            @test found == IRON.ProgramOverflow("main_core_0_2", 1856)
+            @test occursin("core main_core_0_2 is 1856 bytes larger than the program memory", sprint(showerror, found))
+            @test IRON.unpack_overflow(IRON.pack_overflow(found)) == found
+            unsized = IRON.ProgramOverflow("main_core_0_3", nothing)
+            @test IRON.unpack_overflow(IRON.pack_overflow(unsized)) == unsized
+            @test occursin("core main_core_0_3 is larger than the program memory", sprint(showerror, unsized))
+        end
+
+        # A build that fails for it throws a `ProgramOverflow`, and the on-disk
+        # cache keeps that under the design's key: the next `compile` of the
+        # design, in any session, throws it without running `aiecc`, which
+        # would write its log. This needs aiecc and Peano, not an NPU. The
+        # design differs from run to run, so that each run builds it.
+        quiet(f) = redirect_stdio(f; stdout = devnull, stderr = devnull)
+        program = too_much_code_program()
+        function overflow_of(; kwargs...)
+            dir = mktempdir()
+            err = try
+                quiet(() -> IRON.compile(program; workdir = dir, kwargs...))
+                nothing
+            catch err
+                err
+            end
+            return err, isfile(joinpath(dir, "aiecc.log"))
+        end
+        # Nothing is kept of a build that is not cached.
+        err, built = overflow_of(; cache = false)
+        @test err isa IRON.ProgramOverflow && err.core == "main_core_0_2" && err.bytes > 0 && built
+        first_err, built = overflow_of()
+        @test first_err == err && built
+        @test overflow_of() == (err, false)
+        @test overflow_of(; checkpoint = true) == (err, false)
+
+        # The same for a core that needs more stack than it has.
+        program = short_of_stack_program()
+        err, built = overflow_of(; cache = false)
+        @test err isa IRON.StackShortfall && err.needed > err.given == 64 && built
+        @test occursin("needs $(err.needed) bytes of stack and has 64", sprint(showerror, err))
+        @test overflow_of() == (err, true)
+        @test overflow_of() == (err, false)
+        @test overflow_of(; checkpoint = true) == (err, false)
+    end
+end

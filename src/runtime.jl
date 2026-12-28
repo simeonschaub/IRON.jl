@@ -241,6 +241,102 @@ function unpack_design(bytes::Vector{UInt8})
     return bytes[9:(8 + n)], collect(reinterpret(UInt32, insts))
 end
 
+# Held while a design or a runtime sequence is turned into MLIR by `compile`
+# and `instructions`: tasks build their designs at the same time (see `once!`),
+# `aiecc` running for each, but the kernel compiler works for one at a time.
+const GENERATE_LOCK = ReentrantLock()
+
+"""
+    ProgramOverflow <: Exception
+
+The code of `core` does not fit the program memory of its tile, by `bytes` bytes
+(`nothing` if the linker did not say by how many): what [`compile`](@ref) throws
+for such a design. Only the code can shrink, so a design needs less of it in a
+core: fewer or smaller functions in a worker. A core of a launch of
+[`@fuse`](@ref) holds the code of all its products or convolutions with the
+functions fused into them. Stages whose kernels are too much code together run
+as shorter launches; what is still too much is this error.
+"""
+struct ProgramOverflow <: Exception
+    core::String
+    bytes::Union{Nothing, Int}
+end
+
+function Base.showerror(io::IO, err::ProgramOverflow)
+    print(io, "IRON: the code of core ", err.core, " is ")
+    print(io, err.bytes === nothing ? "larger than" : "$(err.bytes) bytes larger than")
+    print(
+        io, " the program memory of its tile. Only the code can shrink. In a design \
+        of your own, put fewer or smaller functions into the worker. Under `@fuse`, \
+        a core holds the matrix products or convolutions of a launch and the \
+        functions fused into them: fuse fewer or simpler functions into each, or \
+        put fewer of them into one `@fuse` expression.",
+    )
+    return nothing
+end
+
+"""
+    StackShortfall <: Exception
+
+A core of a design needs `needed` bytes of stack and has `given`: what
+[`compile`](@ref) throws for such a design. In a design of your own, raise the
+`stack_size` of the [`Worker`](@ref). The stack of a tile kernel is what its tiles
+leave of the memory of a core, so it needs smaller tiles.
+"""
+struct StackShortfall <: Exception
+    needed::Int
+    given::Int
+end
+
+Base.showerror(io::IO, err::StackShortfall) = print(
+    io, "IRON: a core needs $(err.needed) bytes of stack and has $(err.given). In a design of your \
+    own, raise the `stack_size` of its `Worker`, or have its kernel keep fewer vectors at a time.",
+)
+
+# What `aiecc` wrote to `log` about a core whose code is larger than its program
+# memory, the one that is over by the most, or `nothing`. The linker's line with
+# the number of bytes comes before `aiecc`'s that names the core.
+function program_overflow(log::AbstractString)
+    isfile(log) || return nothing
+    worst, bytes = nothing, nothing
+    for line in eachline(log)
+        over = match(r"will not fit in region 'program': overflowed by (\d+) bytes", line)
+        over === nothing || (bytes = parse(Int, over.captures[1]))
+        found = match(r"aiecc: core (\S+): its code exceeds the tile's program memory", line)
+        found === nothing && continue
+        if worst === nothing || (bytes !== nothing && (worst.bytes === nothing || bytes > worst.bytes))
+            worst = ProgramOverflow(found.captures[1], bytes)
+        end
+        bytes = nothing
+    end
+    return worst
+end
+
+# What `aiecc` wrote to `log` about a core whose stack is too small: the
+# `StackShortfall`, or `nothing`.
+function stack_shortfall(log::AbstractString)
+    isfile(log) || return nothing
+    for line in eachline(log)
+        found = match(r"stack_size = (\d+) is insufficient: this core needs (\d+) bytes", line)
+        found === nothing && continue
+        return StackShortfall(parse(Int, found.captures[2]), parse(Int, found.captures[1]))
+    end
+    return nothing
+end
+
+# The on-disk records that a design does not fit its cores: the namespaces of the
+# object cache, and what is stored of the errors.
+const OVERFLOW_NAMESPACE = "IRON/program-overflow"
+pack_overflow(err::ProgramOverflow) =
+    Vector{UInt8}(string(err.core, '\0', something(err.bytes, "")))
+function unpack_overflow(bytes::Vector{UInt8})
+    core, over = split(String(copy(bytes)), '\0')
+    return ProgramOverflow(core, isempty(over) ? nothing : parse(Int, over))
+end
+const STACK_NAMESPACE = "IRON/stack-shortfall"
+pack_shortfall(err::StackShortfall) = Vector{UInt8}(reinterpret(UInt8, Int64[err.needed, err.given]))
+unpack_shortfall(bytes::Vector{UInt8}) = StackShortfall(reinterpret(Int64, bytes)...)
+
 """
     in_workdir(f)
 
@@ -262,6 +358,48 @@ function in_workdir(f)
 end
 
 """
+    cached_build(build, namespace, fields...; schema) -> Vector{UInt8}
+
+What the object cache holds under `fields` in `namespace`, or the bytes that
+`build()` returns, which are stored there then.
+
+The cache has a budget of bytes that it shares with Julia's compiled code
+(`JULIA_OBJCACHE_CAPACITY`). When a write goes over it, entries are removed
+until a quarter of the budget is free: first those that were never read
+since they were stored, oldest first, then the others by their last read. A
+build that was just stored is such an entry, so it would go before every
+design that any session has loaded, and the session after this one would
+build it again. So a build is read once after it is stored, which makes it
+the entry that was read last.
+
+That holds for the store that CompilerCaching keeps itself, which Julia 1.13
+and earlier use: it has written an entry when `put!` returns. The store of a
+Julia that has one of its own queues its writes and has no way to wait for
+them, so the read may come before the entry is there, and then changes
+nothing.
+"""
+function cached_build(build, namespace::AbstractString, fields...; schema::Integer)
+    built = false
+    bytes = ObjCache.get!(namespace, fields...; schema, persistable = true) do
+        built = true
+        build()
+    end
+    built && ObjCache.enabled() && ObjCache.get(namespace, ObjCache.keyhash(schema, fields...))
+    return bytes
+end
+
+# What identifies the design that `aiecc` builds of `mlir` with `flags` and the Peano
+# in `peano`, in the on-disk cache; `nothing` if part of the toolchain has no identity.
+# The number of the checks of its assembly is part of it: a design from the cache has
+# passed the checks there are.
+function design_key(mlir::AbstractString, peano, flags)
+    # aiecc, the Peano tools it runs, and xclbinutil from XRT all shape the output.
+    toolchain = map(artifact_identity, (mlir_aie_jll.artifact_dir, peano, xrt_jll.artifact_dir))
+    any(isnothing, toolchain) && return nothing
+    return (toolchain..., join([CORE_FLAGS; flags; "assembly-checks-$ASSEMBLY_CHECKS"], '\0'), mlir)
+end
+
+"""
     compile(program; path = nothing, workdir = nothing, flags = String[], verbose = false,
             cache = true, checkpoint = false) -> CompiledProgram
 
@@ -280,8 +418,19 @@ this design.
 With `cache = true` the compiled design is kept in Julia's on-disk object cache
 (see `CompilerCaching.ObjCache`), keyed on the MLIR, `flags` and the toolchain
 artifacts, and a later `compile` of the same design in any session returns it
-without running `aiecc`. A toolchain that is not a package-manager artifact has no
+without running `aiecc`, and without the check of the cores' lock instructions
+that every build has (see `checked_compile`). A toolchain that is not a package-manager artifact has no
 content hash to key on, so a design compiled with one is never stored.
+
+A design with a core whose code does not fit its program memory throws a
+[`ProgramOverflow`](@ref), and one with a core that needs more stack than it has
+a [`StackShortfall`](@ref). Both are known only once `aiecc` has compiled
+the cores, which is most of a build, so with `cache = true` the error is kept
+in the object cache as well, under the key of the design: a later `compile` of
+the same design throws without running `aiecc`. So is the [`CloseLocks`](@ref) of a
+design whose lock instructions are too close in both builds that are made of it,
+and the [`WrongModes`](@ref) of one with an instruction of the vector unit under
+a wrong mode in both.
 """
 function compile(
         p::Program;
@@ -297,29 +446,55 @@ function compile(
         compile(p; path, workdir = dir, peano, flags, verbose, cache, checkpoint)
     end
     isdir(workdir) || mkpath(workdir)
-    mlir = generate_mlir(p)
+    mlir = @lock GENERATE_LOCK generate_mlir(p)
     mlir_file = path === nothing ? joinpath(workdir, "aie.mlir") : String(path)
     write(mlir_file, mlir)
     xclbin_file = joinpath(workdir, "design.xclbin")
     build = function ()
         saved = checkpoint ? joinpath(workdir, "checkpoint") : nothing
-        xclbin, insts = aiecc_compile(
+        xclbin, insts = checked_compile(
             mlir_file; workdir, xclbin = xclbin_file, peano, flags, verbose, checkpoint = saved,
         )
         checkpoint || return pack_design(read(xclbin), read(insts))
         kept = read_checkpoint(saved, basename(insts))
         return pack_parts([read(xclbin), read(insts), map(Vector{UInt8}, (kept.manifest, kept.design, kept.insts))...])
     end
-    # aiecc, the Peano tools it runs, and xclbinutil from XRT all shape the output.
-    toolchain = map(artifact_identity, (mlir_aie_jll.artifact_dir, peano, xrt_jll.artifact_dir))
-    packed = if cache && !any(isnothing, toolchain)
-        ObjCache.get!(
-            build, checkpoint ? "IRON/checkpointed-design" : "IRON/design",
-            toolchain..., join(flags, '\0'), mlir;
-            schema = checkpoint ? 2 : 1, persistable = true,
-        )
-    else
-        build()
+    key = design_key(mlir, peano, flags)
+    cache &= key !== nothing
+    # Whether the cores hold the code, their lock instructions keep their distance and
+    # their instructions find their modes is the same with and without a checkpoint.
+    # The last two are kept under `locks_key` and `modes_key`.
+    failure_key = cache ? ObjCache.keyhash(1, key...) : nothing
+    known = cache ? ObjCache.get(OVERFLOW_NAMESPACE, failure_key) : nothing
+    known === nothing || throw(unpack_overflow(known))
+    short = cache ? ObjCache.get(STACK_NAMESPACE, failure_key) : nothing
+    short === nothing || throw(unpack_shortfall(short))
+    close = cache ? ObjCache.get(LOCKS_NAMESPACE, locks_key(key)) : nothing
+    close === nothing || throw(CloseLocks(String(copy(close))))
+    wrong = cache ? ObjCache.get(MODES_NAMESPACE, modes_key(key)) : nothing
+    wrong === nothing || throw(WrongModes(String(copy(wrong))))
+    # What `aiecc` says of this build is read from its log, and thrown outside
+    # the `catch`, so that the failed tool is not shown as the cause.
+    log = joinpath(workdir, "aiecc.log")
+    rm(log; force = true)
+    unfit = nothing
+    packed = try
+        if cache
+            cached_build(build, checkpoint ? "IRON/checkpointed-design" : "IRON/design", key...; schema = checkpoint ? 2 : 1)
+        else
+            build()
+        end
+    catch err
+        err isa CloseLocks && cache && ObjCache.put!(LOCKS_NAMESPACE, locks_key(key), Vector{UInt8}(kept_message(err.message)))
+        err isa WrongModes && cache && ObjCache.put!(MODES_NAMESPACE, modes_key(key), Vector{UInt8}(kept_message(err.message)))
+        unfit = err isa Union{CloseLocks, WrongModes} ? nothing : something(program_overflow(log), stack_shortfall(log), Some(nothing))
+        unfit === nothing && rethrow()
+        UInt8[]
+    end
+    if unfit !== nothing
+        cache && unfit isa ProgramOverflow && ObjCache.put!(OVERFLOW_NAMESPACE, failure_key, pack_overflow(unfit))
+        cache && unfit isa StackShortfall && ObjCache.put!(STACK_NAMESPACE, failure_key, pack_shortfall(unfit))
+        throw(unfit)
     end
     if checkpoint
         xclbin, insts, kept... = unpack_parts(packed)
@@ -403,13 +578,13 @@ function instructions(
     end
     difference = design_difference(q, p)
     difference === nothing || error("IRON: the sequence's program is not the design's: $difference")
-    sequence = generate_sequence(p)
+    sequence = @lock GENERATE_LOCK generate_sequence(p)
     build() = reinterpret(UInt8, aiecc_instructions(c.checkpoint, sequence; workdir))
     toolchain = artifact_identity(mlir_aie_jll.artifact_dir)
     bytes = if cache && toolchain !== nothing
-        ObjCache.get!(
+        cached_build(
             () -> collect(build()), "IRON/instructions", toolchain,
-            c.checkpoint.manifest, c.checkpoint.design, sequence; schema = 2, persistable = true,
+            c.checkpoint.manifest, c.checkpoint.design, sequence; schema = 2,
         )
     else
         collect(build())

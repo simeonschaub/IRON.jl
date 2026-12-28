@@ -98,6 +98,8 @@ include("compiler/interpreter.jl")
 include("compiler/compiler.jl")
 include("compiler/intrinsics.jl")
 include("compiler/aiecc.jl")
+include("compiler/locks.jl")
+include("compiler/modes.jl")
 
 include("array.jl")
 include("runtime.jl")

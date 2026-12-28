@@ -592,18 +592,6 @@ function make_plan(ops::AbstractVector{MatMulOp})
     )
 end
 
-# What `aiecc` wrote to `log` about a core whose stack is too small: the stack it
-# was given and the one it needs, or `nothing`.
-function stack_shortfall(log::AbstractString)
-    isfile(log) || return nothing
-    for line in eachline(log)
-        found = match(r"stack_size = (\d+) is insufficient: this core needs (\d+) bytes", line)
-        found === nothing && continue
-        return (given = parse(Int, found.captures[1]), needed = parse(Int, found.captures[2]))
-    end
-    return nothing
-end
-
 # Copy the rows of `x` to (or, with `back`, from) `padded`, where block `i` of
 # `s.blockrows` rows of `x` sits at row `(i - 1) * s.stride + 1`. The padding in
 # between stays as it is: zero.
