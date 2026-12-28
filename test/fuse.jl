@@ -531,6 +531,13 @@ end
         form = first(IRON.typed_forms(Int8, Int8, M, K, N, nothing, typemax(Int)))
         @test form == IRON.DenseForm(tm, 8, 8192 ÷ tm, :groups)
     end
+    # Parts of the weights that divide `K` can be larger than those with padding, and larger
+    # parts come before wider tiles.
+    for (M, K, N, tn, Kp) in [(4608, 4320, 4032, 64, 160), (4480, 4032, 4096, 64, 144), (4608, 4224, 4224, 64, 128), (1024, 1792, 1536, 64, 128)]
+        form = first(IRON.typed_forms(Int8, Int8, M, K, N, nothing, typemax(Int); out = 1))
+        @test (form.tm, form.tn, form.Kp) == (64, tn, Kp)
+    end
+    @test maximum(IRON.typed_parts(Int8, Int8, 700, 128)) == 64 && maximum(IRON.typed_parts(Int8, Int8, 640, 128)) == 80
     # A tile of the last columns of `x` for each core of a column, in tiles of
     # fewer rows, rather than a second group that is sent the weights again.
     @test first(filter(form -> form.hold == 0, IRON.typed_forms(Int8, Int8, 1152, 512, 384, nothing, typemax(Int)))) == IRON.DenseForm(64, 96, 64, :groups)

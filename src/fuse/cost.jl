@@ -136,9 +136,11 @@ const INT8_SUM_ROWS = 32
 # each round after the first; how many tiles of results the last ones take to leave; and the
 # exponent of the norm that adds up what goes on at once. Of the forms measured, the one that
 # comes first was on average 1% slower than the fastest, and at most 11% (1024x1024x1024).
+# `GROUPS_SUM_TIME` is not from that fit, which found a quarter of it and so chose wide tiles
+# with small parts of the weights, up to 1.5 times as slow at sizes such as 1024x1792x1536.
 const GROUPS_CORE_RATE = 1.1e12
 const GROUPS_PRODUCT_TIME = 2.3e-7
-const GROUPS_SUM_TIME = 3.5e-11
+const GROUPS_SUM_TIME = 1.4e-10
 const GROUPS_ROUNDING_TIME = 2.0e-10
 const GROUPS_STREAM_RATE = 1.3e10
 const KEPT_HOST_RATE = 8.0e10

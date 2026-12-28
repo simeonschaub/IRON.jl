@@ -50,6 +50,11 @@ const DENSE_FORM = Base.ScopedValues.ScopedValue{Union{Nothing, DenseForm}}(noth
 # at a time.
 const WEIGHT_TILE_ELEMENTS = 8256
 
+# The most elements of a tile of the weights and of `x` in products of `Int8`, for
+# parts that divide `K`: a core adds the sums of every part to those before, so larger
+# parts are faster. Parts that need columns of padding were measured to lose by it.
+const INT8_TILE_ELEMENTS = 10240
+
 # The columns of a part of weights of `K` columns in tiles of `tm` rows: all
 # of them if a core holds such a tile, or the largest even divisor of `K` that it
 # holds; `nothing` if that is less than a vector of columns. A column of a part of `x`
@@ -187,7 +192,7 @@ function typed_forms(::Type{TA}, ::Type{TB}, M::Int, K::Int, N::Int, f, limit::I
     shared === nothing || return shared_forms(shared, M, K, N, TA, TB)
     draft = TILE_DRAFT[] !== nothing
     # The most elements of a tile of `x` and of one of the sums over bands.
-    most_x, most_sums = TB === Int8 ? (8 * BAND_COLUMN_ELEMENTS, 8 * BAND_COLUMN_ELEMENTS) :
+    most_x, most_sums = TB === Int8 ? (INT8_TILE_ELEMENTS, 8 * BAND_COLUMN_ELEMENTS) :
         (max(BAND_COLUMN_ELEMENTS, BAND_ROWS * column_unit(TB)), 4 * BAND_COLUMN_ELEMENTS)
     function add!(tm, tn, Kp, kind)
         whole_groups(kind, tn, Kp, TB) || return nothing
@@ -334,7 +339,8 @@ function typed_parts(::Type{TA}, ::Type{TB}, K::Int, tm::Int) where {TA, TB}
     is_grouped(TB) && (end_aligned(TB, K) || chunk_columns(TB, BAND_ROWS) > 1) && return [BAND_ROWS]
     inner = parts_unit(TA, TB)
     most = WEIGHT_TILE_ELEMENTS ÷ tm ÷ inner * inner
-    parts = [d for d in inner:inner:min(most, K) if K % d == 0 && (d >= 16 || d == K)]
+    largest = TA === TB === Int8 ? INT8_TILE_ELEMENTS ÷ tm : most
+    parts = [d for d in inner:inner:min(largest, K) if K % d == 0 && (d >= 16 || d == K)]
     isempty(parts) || return parts
     whole = cld(K, max(inner, 16)) * max(inner, 16)
     return [whole <= most ? whole : max(most ÷ 16 * 16, inner)]
