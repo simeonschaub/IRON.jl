@@ -29,7 +29,7 @@ Stream
 Base.:*(::NPUArray{T, 2} where T, ::NPUArray{T, 2} where T)
 mul!
 MatMul
-Base.copy(::MatMul{S}) where {S}
+NPUArray(::MatMul)
 ```
 
 ## Fusing

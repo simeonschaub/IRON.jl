@@ -633,7 +633,7 @@ function tree_type!(leaves::Vector{Any}, tree)
     kind === :lit && return Lit{tree[2]}
     kind === :ref && return Rf{tree_type!(leaves, tree[2])}
     if kind === :leaf
-        return Leaf{place!(leaves, tree[2])}
+        return Leaf{position!(leaves, tree[2])}
     end
     children = Tuple{Any[tree_type!(leaves, c) for c in tree[3]]...}
     return kind === :bc ? Bc{tree[2], children} : kind === :lz ? Lz{tree[2], children} :
@@ -697,7 +697,7 @@ function is_host_call(ir::RegionIR.IR, op::RegionIR.Op)
     f = called(ir, op)
     (f === nothing || f isa Core.Builtin || f isa Core.IntrinsicFunction || any(g -> g === f, PASS_FUNCTIONS)) && return false
     given = Any[argument_types(ir, op)..., (RegionIR.type(ir, r) for r in RegionIR.results(ir, op))...]
-    return !any(T -> concerns_arrays(T, 0), given)
+    return !any(concerns_arrays, given)
 end
 
 # Whether the host call `op` has effects, as Julia's own inference of the
@@ -837,7 +837,7 @@ function program_problems!(problems::Vector{String}, followed::Vector{Any}, ir::
                     (length(results) == 1 && RegionIR.type(ir, results[1]) === Union{}) || push!(
                         problems, "the call of `$(latest_string(f))` at $line is neither a stage nor arithmetic on sizes, integers and numbers"
                     )
-                elseif any(T -> concerns_arrays(T, 0), given)
+                elseif any(concerns_arrays, given)
                     push!(
                         problems, "the call of `$(latest_string(f))` at $line takes or returns arrays of the NPU and is not a stage: the \
                         pass cannot see what it does with them (a function declared `@noinline`, or one that recurs)"
@@ -1536,7 +1536,7 @@ function CC.src_inlining_policy(
     CC.is_declared_noinline(src) && return false
     CC.is_inlineable(src) && return true
     code = inferred_source(interp, mi, src)
-    (concerns_arrays(mi.specTypes, 0) || makes_arrays(interp, mi, code)) || return false
+    (concerns_arrays(mi.specTypes) || makes_arrays(interp, mi, code)) || return false
     return !(code isa Core.CodeInfo) || length(code.code) <= FUSED_INLINE_LIMIT
 end
 
@@ -1560,25 +1560,33 @@ end
 # or holds one.
 function makes_arrays(interp::IRONInterpreter, mi::Core.MethodInstance, @nospecialize(code))
     ci = CC.get(CC.code_cache(interp), mi, nothing)
-    ci === nothing || !concerns_arrays(CC.widenconst(ci.rettype), 0) || return true
+    ci === nothing || !concerns_arrays(CC.widenconst(ci.rettype)) || return true
     code isa Core.CodeInfo || return false
     types = code.ssavaluetypes
     types isa Vector{Any} || return false
-    return any(T -> concerns_arrays(CC.widenconst(T), 0), types)
+    return any(T -> concerns_arrays(CC.widenconst(T)), types)
+end
+
+# Whether the type `T`, or one that it is made of, is of the types that `counts` says yes to.
+function made_of(counts::F, @nospecialize(T), depth::Int = 0) where {F}
+    T isa Union && return made_of(counts, T.a, depth) || made_of(counts, T.b, depth)
+    T isa UnionAll && return made_of(counts, Base.unwrap_unionall(T), depth)
+    T isa DataType || return false
+    counts(T) && return true
+    depth >= 6 && return false
+    any(P -> made_of(counts, P, depth + 1), T.parameters) && return true
+    (isconcretetype(T) && isstructtype(T)) || return false
+    return any(i -> made_of(counts, fieldtype(T, i), depth + 1), 1:fieldcount(T))
 end
 
 # Whether the type `T` has to do with arrays of the NPU: it is one of this
 # package's or of an operation, or is made of such types.
-function concerns_arrays(@nospecialize(T), depth::Int)
-    T isa Union && return concerns_arrays(T.a, depth) || concerns_arrays(T.b, depth)
-    T isa UnionAll && return concerns_arrays(Base.unwrap_unionall(T), depth)
-    T isa DataType || return false
-    (T.name.module === IRON || T.name.wrapper <: Operation) && return true
-    depth >= 6 && return false
-    any(P -> concerns_arrays(P, depth + 1), T.parameters) && return true
-    (isconcretetype(T) && isstructtype(T) && !(T <: Tuple || T <: NamedTuple)) || return false
-    return any(i -> concerns_arrays(fieldtype(T, i), depth + 1), 1:fieldcount(T))
-end
+concerns_arrays(@nospecialize(T)) = made_of(P -> P.name.module === IRON || P.name.wrapper <: Operation, T)
+
+# Whether a value of the type `T` is, or is made of, an array of the NPU or an
+# expression over one that is not computed yet. Unlike `may_hold_arrays`, a
+# type that does not say what it holds shows none.
+shows_arrays(@nospecialize(T)) = made_of(P -> P <: Union{NPUArray, Operation, Unevaluated, ColumnReduction, QuantizedMatrix}, T)
 
 """
     compile_fused(f, argtypes) -> FusedCode
@@ -1605,20 +1613,6 @@ function compile_fused(@nospecialize(f), @nospecialize(argtypes::Type{<:Tuple}))
     # First, so that the typed code below is made from what this has inferred.
     entry = inferred_code(fused_entry, signature, world, FusedInterpreter())
     return compile_fused(f, signature, world, entry)
-end
-
-# Whether a value of the type `T` is, or is made of, an array of the NPU or an
-# expression over one that is not computed yet. Unlike `may_hold_arrays`, a
-# type that does not say what it holds shows none.
-function shows_arrays(@nospecialize(T), depth::Int)
-    T isa Union && return shows_arrays(T.a, depth) || shows_arrays(T.b, depth)
-    T isa UnionAll && return shows_arrays(Base.unwrap_unionall(T), depth)
-    T isa DataType || return false
-    T <: Union{NPUArray, Operation, Unevaluated, ColumnReduction, QuantizedMatrix} && return true
-    depth >= 6 && return false
-    any(P -> P isa Type && shows_arrays(P, depth + 1), T.parameters) && return true
-    (isconcretetype(T) && isstructtype(T)) || return false
-    return any(i -> shows_arrays(fieldtype(T, i), depth + 1), 1:fieldcount(T))
 end
 
 # Whether the statement of host code is a call, of a function that is not
@@ -1667,11 +1661,11 @@ function host_code(@nospecialize(f), @nospecialize(argtypes::Type{<:Tuple}), wor
     ir = first(only(codes))
     function shown(@nospecialize(x))
         x isa Union{Core.SSAValue, Core.Argument} && return false
-        x isa GlobalRef && return isdefined(x.mod, x.name) && isconst(x.mod, x.name) && shows_arrays(Core.Typeof(getglobal(x.mod, x.name)), 0)
-        return shows_arrays(Core.Typeof(x isa QuoteNode ? x.value : x), 0)
+        x isa GlobalRef && return isdefined(x.mod, x.name) && isconst(x.mod, x.name) && shows_arrays(Core.Typeof(getglobal(x.mod, x.name)))
+        return shows_arrays(Core.Typeof(x isa QuoteNode ? x.value : x))
     end
     for i in 1:length(ir.stmts)
-        shows_arrays(CC.widenconst(ir.stmts[i][:type]), 0) && return nothing
+        shows_arrays(CC.widenconst(ir.stmts[i][:type])) && return nothing
         never_returns(ir.stmts[i]) && return nothing
         for use in CC.userefs(ir.stmts[i][:stmt])
             shown(use[]) && return nothing
@@ -1709,7 +1703,7 @@ function compile_fused(@nospecialize(f), @nospecialize(signature), world::UInt, 
         # `run_untyped`). With arrays of the NPU among its types it runs as
         # it is written if nothing in it is a problem.
         given = Tuple{signature.parameters[1], signature.parameters[4].parameters...}
-        shown = shows_arrays(given, 0)
+        shown = shows_arrays(given)
         (!shown || isempty(program_problems!(String[], followed, ir, RegionIR.ROOT))) && return FusedCode(
             nothing, !shown && may_hold_arrays(given, 0), FusedProgram(), 0, world, followed_code(followed, entry, world)..., String[],
             before, marked, marked, before,

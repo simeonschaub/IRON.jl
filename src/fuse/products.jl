@@ -93,8 +93,9 @@ end
 
 function plan_stages(::ProductPlanner, planning, stages, before::Int)
     statements = stage_statements(stages)
-    arrays, numbers = run_slots(statements)
-    launches = @lock PLANS_LOCK launches_of(planning, statements)
+    slots = run_slots(statements)
+    arrays, numbers = slots
+    launches = @lock PLANS_LOCK launches_of(planning, statements, slots)
     # The list runs as outside of the scope then (see `planned_launches`).
     launches === nothing && return nothing
     expected = Float32[]

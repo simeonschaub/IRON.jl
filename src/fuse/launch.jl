@@ -36,7 +36,7 @@ is_turned(producer) = false
 
 # The position of `x` among the distinct `arrays`, which it is added to if it is
 # not one of them.
-function position!(arrays::Vector, x)
+function position!(arrays::Vector, @nospecialize(x))
     i = findfirst(y -> y === x, arrays)
     i === nothing || return i
     push!(arrays, x)
@@ -195,15 +195,15 @@ function stage_function(f::Epilogue, product::Type, rows::Int)
 end
 
 """
-    stage_reads(statements) -> (reads, arrays, numbers, buffers)
+    stage_reads(statements, run = run_slots(statements)) -> (reads, arrays, numbers, buffers)
 
 The stages of the run of `statements`, a [`StageRead`](@ref) each, with the
 `arrays` and `numbers` of the run and the buffer of every array (see
 `run_slots`). The arrays and numbers of a stage are counted among those of the
 run, a number as a negative position.
 """
-function stage_reads(statements::Vector{Statement})
-    arrays, numbers, slots, buffers = run_slots(statements)
+function stage_reads(statements::Vector{Statement}, run = run_slots(statements))
+    arrays, numbers, slots, buffers = run
     types = run_types(statements, slots, length(arrays))
     type(q::Int) = q > 0 ? types[q] : typeof(numbers[-q])
     reads = map(statements, slots) do s, slot
@@ -279,7 +279,8 @@ function shares_launch(planning, reads::Vector{StageRead}, range::UnitRange{Int}
     return get!(() -> fused_launch(planning, reads[range], infos; before), found, range) !== nothing
 end
 
-# What is worked out of the run of `statements`: its stages (`reads`), which
+# What is worked out of the run of `statements`, whose `slots` are those of
+# `run_slots`: its stages (`reads`), which
 # of them are the launches (`groups`: as many consecutive ones as share one),
 # and for each launch its stages, arrays and numbers (`localized`, see
 # `localize`), the `calls` of tile kernels of its stages, whether it is one
@@ -288,8 +289,8 @@ end
 # where it is such a launch (`narrow`, see `narrow_launch`). It is an error,
 # with the reason, if tile kernels do not compute one of the stages. On a shared
 # design it is `nothing` if the kernels of the design do not compute a launch.
-function planned_run(planning, statements::Vector{Statement})
-    reads, _, _, buffers = stage_reads(statements)
+function planned_run(planning, statements::Vector{Statement}, slots)
+    reads, _, _, buffers = stage_reads(statements, slots)
     found = Dict{UnitRange{Int}, Any}()
     groups = UnitRange{Int}[]
     while sum(length, groups; init = 0) < length(reads)
@@ -396,8 +397,8 @@ end
 # launch says nothing of them. `nothing` if they are not all launches on the
 # shared design of `planning`.
 launches_of(statements::Vector{Statement}) = launches_of(Planning(SCOPE[]), statements)
-function launches_of(planning, statements::Vector{Statement})
-    run = planned_run(planning, statements)
+function launches_of(planning, statements::Vector{Statement}, slots = run_slots(statements))
+    run = planned_run(planning, statements, slots)
     run === nothing && return nothing
     launches = Launch[]
     done = 0

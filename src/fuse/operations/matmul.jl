@@ -123,8 +123,6 @@ Base.show(io::IO, p::MatMul{S}) where {S} = print(io, "MatMul{", S, "}(", size(p
 
 Compute the product on the NPU.
 """
-# Before the result is made: see `stage_outside`.
-Base.copy(p::MatMul{S}) where {S} = (stage_outside(); store_stage!(fresh_array(SCOPE[], S, size(p)), p))
 NPUArray(p::MatMul) = copy(p)
 Base.Array(p::MatMul) = Array(copy(p))
 Base.collect(p::MatMul) = Array(p)
@@ -206,26 +204,6 @@ function fuse(bc::Broadcast.Broadcasted)
         epilogue(e, v)
     end
     return fused, product, arguments
-end
-
-function Base.copy(bc::Broadcast.Broadcasted{MatMulStyle})
-    O = Broadcast.combine_eltypes(bc.f, bc.args)
-    isconcretetype(O) || error(
-        "IRON: the element type of this broadcast expression is not concrete ($O); \
-        its functions must be type-stable on the element types involved"
-    )
-    # The launch writes every element, so the buffer need not be cleared.
-    stage_outside()
-    return copyto!(fresh_array(SCOPE[], O, size(bc)), bc)
-end
-
-Base.copyto!(dest::NPUArray, bc::Broadcast.Broadcasted{MatMulStyle}) = store_stage!(dest, bc)
-
-function Base.copyto!(dest::AbstractArray, bc::Broadcast.Broadcasted{MatMulStyle})
-    axes(dest) == axes(bc) || throw(
-        DimensionMismatch("destination axes $(axes(dest)) do not match those of the product, $(axes(bc))")
-    )
-    return copyto!(dest, copy(bc))
 end
 
 # What a matrix product is as the producer of a `Statement`.

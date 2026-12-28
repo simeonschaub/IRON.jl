@@ -117,9 +117,8 @@ Base.show(io::IO, ::MIME"text/plain", c::Union{Conv, Pooled}) = print(
 Compute the convolution on the NPU. The same of a [`Pooled`](@ref) computes the
 pooled convolution.
 """
-Base.copy(c::Conv{S}) where {S} = (stage_outside(); store_stage!(fresh_array(SCOPE[], S, size(c)), c))
-Base.copy(p::Pooled) = copy(Broadcast.broadcasted(identity, p))
 NPUArray(c::Union{Conv, Pooled}) = copy(c)
+Base.copy(p::Pooled) = copy(Broadcast.broadcasted(identity, p))
 Base.Array(c::Union{Conv, Pooled}) = Array(copy(c))
 Base.collect(c::Union{Conv, Pooled}) = Array(c)
 
@@ -188,25 +187,6 @@ function fuse_conv(bc::Broadcast.Broadcasted)
         fused
     end
     return fused, product, arguments
-end
-
-function Base.copy(bc::Broadcast.Broadcasted{ConvStyle})
-    O = Broadcast.combine_eltypes(bc.f, bc.args)
-    isconcretetype(O) || error(
-        "IRON: the element type of this broadcast expression is not concrete ($O); \
-        its functions must be type-stable on the element types involved"
-    )
-    stage_outside()
-    return copyto!(fresh_array(SCOPE[], O, size(bc)), bc)
-end
-
-Base.copyto!(dest::NPUArray, bc::Broadcast.Broadcasted{ConvStyle}) = store_stage!(dest, bc)
-
-function Base.copyto!(dest::AbstractArray, bc::Broadcast.Broadcasted{ConvStyle})
-    axes(dest) == axes(bc) || throw(
-        DimensionMismatch("destination axes $(axes(dest)) do not match those of the convolution, $(axes(bc))")
-    )
-    return copyto!(dest, copy(bc))
 end
 
 # What a convolution is as the producer of a `Statement`. Whether its kernels

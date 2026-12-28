@@ -250,12 +250,6 @@ struct ReadyLaunch
     prepare::Any
 end
 
-# The place of `x` in `list`, which it is added to if it is not in it.
-function place!(list::Vector, @nospecialize(x))
-    i = findfirst(y -> y === x, list)
-    return i === nothing ? length(push!(list, x)) : i
-end
-
 # The place of the array `a` among `arrays`, the arrays of a launch: that of
 # the first of them that is the same place (see `same_place`). It is added if
 # there is none.

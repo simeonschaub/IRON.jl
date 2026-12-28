@@ -9,7 +9,7 @@ Lazy convolutions (`src/fuse/operations/conv.jl`) and their core programs (`src/
 ## Lazy objects
 
 ```@docs
-Base.copy(::IRON.Conv{S}) where {S}
+NPUArray(::Union{IRON.Conv, IRON.Pooled})
 ```
 ```@autodocs
 Modules = [IRON]

@@ -337,16 +337,7 @@ fused_key(::Nothing) = nothing
 # call, which a redefinition of a method it calls, overlays of
 # `IRONMethodTable` included, replaces. Without one, the current world age.
 function code_world(@nospecialize(f), @nospecialize(types::Type{<:Tuple}))
-    interp = IRONInterpreter()
-    Base.return_types(f, types; interp)
     world = Base.get_world_counter()
-    instance = Base.method_instance(f, types; world)
-    (instance === nothing || !isdefined(instance, :cache)) && return world
-    owner = CC.cache_owner(interp)
-    code = instance.cache
-    while !(code.owner === owner && code.min_world <= world <= code.max_world)
-        isdefined(code, :next) || return world
-        code = code.next
-    end
-    return max(code.min_world, instance.def.primary_world)
+    code = inferred_code(f, types, world, IRONInterpreter())
+    return code === nothing ? world : max(code.min_world, code.def.def.primary_world)
 end

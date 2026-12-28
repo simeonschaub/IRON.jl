@@ -94,15 +94,27 @@ OperationStyle{M}(::Val{N}) where {M, N} = OperationStyle{N}()
 Broadcast.BroadcastStyle(::Type{<:Operation{T, N}}) where {T, N} = OperationStyle{N}()
 Broadcast.BroadcastStyle(::OperationStyle{N}, ::NPUArrayStyle{M}) where {N, M} = OperationStyle{max(N, M)}()
 
-const OperationBroadcast = Broadcast.Broadcasted{<:OperationStyle}
+const StageBroadcast = Broadcast.Broadcasted{<:Union{OperationStyle, MatMulStyle, ConvStyle}}
 
-function Base.copy(bc::OperationBroadcast)
+# A result is made after `stage_outside`. The launch writes every element, so
+# its buffer is not cleared.
+function Base.copy(bc::StageBroadcast)
     O = Broadcast.combine_eltypes(bc.f, bc.args)
-    isconcretetype(O) || error("IRON: the element type of this broadcast expression is not concrete ($O)")
+    isconcretetype(O) || error(
+        "IRON: the element type of this broadcast expression is not concrete ($O); \
+        its functions must be type-stable on the element types involved"
+    )
+    stage_outside()
     return store_stage!(fresh_array(SCOPE[], O, map(length, axes(bc))), bc)
 end
-Base.copyto!(dest::NPUArray, bc::OperationBroadcast) = store_stage!(dest, bc)
-Base.copy(op::Operation{T}) where {T} = store_stage!(fresh_array(SCOPE[], T, size(op)), op)
+Base.copy(op::Operation{T}) where {T} = (stage_outside(); store_stage!(fresh_array(SCOPE[], T, size(op)), op))
+Base.copyto!(dest::NPUArray, bc::StageBroadcast) = store_stage!(dest, bc)
+function Base.copyto!(dest::AbstractArray, bc::StageBroadcast)
+    axes(dest) == axes(bc) || throw(
+        DimensionMismatch("destination axes $(axes(dest)) do not match those of the expression, $(axes(bc))")
+    )
+    return copyto!(dest, copy(bc))
+end
 
 # --- what a call writes --------------------------------------------------------------------
 

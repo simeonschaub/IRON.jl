@@ -202,6 +202,36 @@ struct ProductStage
     beside::Bool
 end
 
+# The type of an argument of a kernel: an array is loaded in tiles, and a number is
+# sent as a `Float32` (see `sent_number`).
+tile_type(v) = v <: Arr ? TileArray{array_eltype(v), v.parameters[2]} : Float32
+
+# Add to `sizes` those of the arrays among the `arguments` of a function of `M` rows.
+function argument_sizes!(sizes::Dict{Any, Dims}, arguments, M::Int)
+    for (q, v) in enumerate(arguments)
+        v <: Arr && (sizes[q] = v <: Arr{<:Any, 1} ? (M,) : (M, 1))
+    end
+    return sizes
+end
+
+# Add the factors of the terms of the stage `info` as a kernel takes them: their
+# types to `operands`, their `roles` and their `sizes`. After each term
+# `term_added()` adds what the kernel takes between them.
+function term_operands!(term_added, operands::Vector{Any}, roles::Vector{Any}, sizes::Dict{Any, Dims}, info::StageInfo)
+    M, K, N = info.size[1:3]
+    TA, TB = info.operands
+    for (t, Kt) in enumerate((K, info.terms...))
+        for (T, dims, role) in ((TA, (M, Kt), t == 1 ? :a : :more => 2 * t - 3), (TB, (Kt, N), t == 1 ? :b : :more => 2 * t - 2))
+            sizes[role] = operand_size(T, dims)
+            argument, given = operand_argument(T, dims, role)
+            push!(operands, argument)
+            append!(roles, given)
+        end
+        term_added()
+    end
+    return nothing
+end
+
 """
     product_stage(info, types, f) -> ProductStage
 
@@ -213,16 +243,12 @@ rest.
 function product_stage(info::StageInfo, types, f)
     TA, TB = info.operands
     M, K, N = info.size
-    # An array is loaded in tiles, and a number is sent as a `Float32` (see `sent_number`).
-    tile_type(v) = v <: Arr ? TileArray{array_eltype(v), v.parameters[2]} : Float32
     weights, weight_roles = operand_argument(TA, (M, K), :a; info.turned)
     columns, column_roles = operand_argument(TB, (K, N), :b)
     arrays = Any[tile_type(types.dest), weights, columns]
     arguments = Any[tile_type(v) for v in types.arguments]
     sizes = Dict{Any, Dims}(:dest => (M, N), :a => info.turned ? (K, M) : operand_size(TA, (M, K)), :b => operand_size(TB, (K, N)))
-    for (q, v) in enumerate(types.arguments)
-        v <: Arr && (sizes[q] = v <: Arr{<:Any, 1} ? (M,) : (M, 1))
-    end
+    argument_sizes!(sizes, types.arguments, M)
     # Arrays of a row or a number for every row are on the stream of the weights.
     beside = any(v -> v <: Arr, types.arguments)
     # A transfer of the host moves whole 32-bit words, columns of `x` of an even
@@ -332,13 +358,13 @@ shared_parts(::Type{TA}, ::Type{TB}, K::Int, Kp::Int) where {TA, TB} =
 # The stage `info` of a product or a sum of products, with the types `outer` of its
 # arrays (see `StageRead`), as a call of [`fused_shared!`](@ref): the kernel of a shared
 # design for it, or one that a shared design is to have. `nothing` where that template
-# does not take it. The first of the tiles of `shared_forms` whose call passes is taken.
+# does not take it. The first of the tiles of `shared_tiles` whose call passes is taken.
 function fused_shared(planning, info::StageInfo, outer, limit::Int)
     (has_reductions(info.fused) || info.turned) && return nothing
     # Bands of groups of rows are stored whole only if the rows are whole bands.
     (is_grouped(info.operands[1]) && info.size[1] % BAND_ROWS != 0) && return nothing
     shared = shared_stage(info, outer)
-    for tiles in shared_forms(planning, shared, limit)
+    for tiles in shared_tiles(planning, shared, limit)
         call = shared_call(planning, shared, tiles)
         call === nothing || return FusedStage[call]
     end
@@ -359,27 +385,18 @@ function shared_stage(info::StageInfo, outer)
     operands, roles = Any[], Any[:dest, nothing, nothing]
     sizes = Dict{Any, Dims}(:dest => (M, N))
     counted = Int[]
-    for (t, Kt) in enumerate((K, info.terms...))
-        for (T, dims, role) in ((TA, (M, Kt), t == 1 ? :a : :more => 2 * t - 3), (TB, (Kt, N), t == 1 ? :b : :more => 2 * t - 2))
-            sizes[role] = operand_size(T, dims)
-            argument, given = operand_argument(T, dims, role)
-            push!(operands, argument)
-            append!(roles, given)
-        end
+    term_operands!(operands, roles, sizes, info) do
         push!(operands, Int)
         push!(counted, length(push!(roles, nothing)))
     end
-    tile_type(v) = v <: Arr ? TileArray{array_eltype(v), v.parameters[2]} : Float32
-    for (q, v) in enumerate(outer.arguments)
-        v <: Arr && (sizes[q] = v <: Arr{<:Any, 1} ? (M,) : (M, 1))
-    end
+    argument_sizes!(sizes, outer.arguments, M)
     return (; info, Ks, operands, roles, sizes, counted, dest = tile_type(outer.dest), arguments = Any[tile_type(v) for v in outer.arguments])
 end
 
 # The tiles that a kernel of [`fused_shared!`](@ref) is tried with for the stage
 # `shared` (see `shared_stage`), in the order they are tried: those of the kernels of
 # the shared design of the scope, or else what a design is drafted with.
-function shared_forms(planning, shared, limit::Int)
+function shared_tiles(planning, shared, limit::Int)
     design = planning.shared
     design === nothing || return Any[kernel_tiles(kernel) for kernel in design.kernels if written_kernel(kernel.f) === fused_shared!]
     info = shared.info
@@ -511,24 +528,12 @@ end
 # them, the `roles` of what it takes, and the `sizes` of its arrays.
 function sum_stage(info::StageInfo, outer)
     M, K, N = info.size[1:3]
-    Ks = (K, info.terms...)
-    TA, TB = info.operands
-    tile_type(v) = v <: Arr ? TileArray{array_eltype(v), v.parameters[2]} : Float32
     operands, roles = Any[], Any[:dest]
     sizes = Dict{Any, Dims}(:dest => (M, N))
-    for (t, Kt) in enumerate(Ks)
-        for (T, dims, role) in ((TA, (M, Kt), t == 1 ? :a : :more => 2 * t - 3), (TB, (Kt, N), t == 1 ? :b : :more => 2 * t - 2))
-            sizes[role] = operand_size(T, dims)
-            argument, given = operand_argument(T, dims, role)
-            push!(operands, argument)
-            append!(roles, given)
-        end
-    end
+    term_operands!(() -> nothing, operands, roles, sizes, info)
     append!(roles, eachindex(outer.arguments))
-    for (q, v) in enumerate(outer.arguments)
-        v <: Arr && (sizes[q] = v <: Arr{<:Any, 1} ? (M,) : (M, 1))
-    end
-    return (; info, Ks, operands, roles, sizes, dest = tile_type(outer.dest), arguments = Any[tile_type(v) for v in outer.arguments])
+    argument_sizes!(sizes, outer.arguments, M)
+    return (; info, Ks = (K, info.terms...), operands, roles, sizes, dest = tile_type(outer.dest), arguments = Any[tile_type(v) for v in outer.arguments])
 end
 
 # The tiles that a kernel of [`fused_sum_columns!`](@ref) is tried with for
