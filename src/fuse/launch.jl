@@ -1,21 +1,5 @@
 # The products and convolutions of a list of stages as statements, and the
-# launches of a run of statements (`planned_run`). A run is also shown as IR of
-# the `npu` dialect, with the arrays as the arguments of the IR (`run_ir`):
-#
-#     (%1, %2::Arr{BFloat16, 2}, %3::Arr{BFloat16, 2}, %4::Arr{BFloat16, 1}, %5::Arr{BFloat16, 2})
-#     #2: npu.launch {
-#       #3: %7 = npu.stage %2, %3, %4, %5 {producer = :matmul, fused = 0x53a1...} {
-#         ^3(%8, %9, %10, %11):
-#           %12 = npu.matmul %8, %9 {size = (512, 784, 1024)} :: Arr{Float32, 2}
-#           %13 = npu.argument %10 {index = 2} :: Arr{BFloat16, 1}
-#           #4: %14 = npu.map %12, %13 {bcast = (:elem, :row)} :: Arr{BFloat16, 2} { ... }
-#           %15 = npu.store %14, %11 :: Arr{BFloat16, 2}
-#           core.yield %15
-#       }
-#       core.yield
-#     }
-#
-# is `h .= BFloat16.(relu.(W * x .+ b))` after `fuse!` and `partition!`.
+# launches of a run of statements (`planned_run`).
 
 """
     Statement
@@ -117,43 +101,6 @@ function run_types(statements::Vector{Statement}, slots, count::Int)
     return types
 end
 
-"""
-    record_run(statements) -> (ir, arrays, numbers)
-
-The IR of the run of `statements` (see [`Statement`](@ref)), in their order:
-for each its `npu.matmul` or `npu.conv`, the operations of its function,
-and the `npu.store` into its destination. The arguments of the IR after the
-first are the distinct `arrays` of the run in the order they are first used,
-then the `numbers` that the cores take at run time. An operation that reads an
-array after one of the run stored into it takes the value of that `npu.store`.
-"""
-function record_run(statements::Vector{Statement})
-    arrays, numbers, slots = run_slots(statements)
-    types = run_types(statements, slots, length(arrays))
-    ir = RegionIR.IR(Any[Nothing, types..., map(typeof, numbers)...])
-    RegionIR.setlayer!(ir, NPUTypes())
-    b = RegionIR.Builder(ir)
-    given = collect(Any, RegionIR.arguments(ir, RegionIR.ROOT))[2:end]
-    # What each array is at this point of the run.
-    current = given[1:length(arrays)]
-    for (s, slot) in zip(statements, slots)
-        p = s.producer
-        product = RegionIR.value!(
-            b, producer_kind(p) === :conv ? k"npu.conv" : k"npu.matmul", current[collect(slot.operands)]...,
-            current[slot.more]...;
-            type = Arr{eltype(p), ndims(p)},
-            attributes = producer_kind(p) === :conv ? (; size = producer_shape(p)) : (; size = producer_shape(p), turned = is_turned(p)),
-        )
-        inputs = Any[q > 0 ? current[q] : given[length(arrays) - q] for q in slot.arguments]
-        value = s.fused === nothing ? product : copy_function!(b, s.fused, product, inputs)
-        current[slot.destination] = RegionIR.value!(
-            b, k"npu.store", value, current[slot.destination]; type = RegionIR.type(ir, current[slot.destination]),
-        )
-    end
-    RegionIR.return!(b, RegionIR.Literal(nothing))
-    return ir, arrays, numbers
-end
-
 # Copy the operations `ops` of `src`, in order, to where `b` builds. `values`
 # has what stands for the values they take from outside, and gets what stands
 # for their results; `leaf(op)` gives what stands for the result of an operation
@@ -170,168 +117,13 @@ function copy_ops!(leaf, b::RegionIR.Builder, src::RegionIR.IR, ops, values::Dic
     return values
 end
 
-# The value of the function `f` of `product` and of `inputs`, its arguments,
-# from the operations of `f` copied to where `b` builds: every `npu.input` of
-# an argument becomes the `npu.argument` of that index.
-function copy_function!(b::RegionIR.Builder, f::Epilogue, product, inputs)
-    src = f.ir
-    values = Dict{RegionIR.Value, Any}(f.product => product)
-    copied = [op for op in RegionIR.ops(src, RegionIR.ROOT) if !RegionIR.isterminator(RegionIR.kind(src, op)) && RegionIR.result(src, op) != f.product]
-    copy_ops!(b, src, copied, values) do op
-        RegionIR.kind(src, op) == k"npu.input" || return nothing
-        v = RegionIR.result(src, op)
-        index = input_index(src, v)
-        RegionIR.value!(b, k"npu.argument", inputs[index - 1]; type = RegionIR.type(src, v), attributes = (; index))
-    end
-    return values[f.result]
-end
-
-# --- stages -----------------------------------------------------------------------
-
-# The operations of the stage of the product or convolution `producer` in the
-# root of `ir`: those from it to the store of what is computed of it.
-function stage_ops(ir::RegionIR.IR, producer::RegionIR.Op)
-    group = RegionIR.Op[producer]
-    inside = Set{Any}(RegionIR.results(ir, producer))
-    started = false
-    for op in RegionIR.ops(ir, RegionIR.ROOT)
-        started || (started = op == producer; continue)
-        k = RegionIR.kind(ir, op)
-        push!(group, op)
-        if k == k"npu.store"
-            RegionIR.operand(ir, op, :value) in inside && return group
-            break
-        elseif k != k"npu.argument"
-            string(k) in ("npu.map", "npu.reduce_cols", "npu.pool", "npu.narrow") || error(
-                "IRON: a `$k` cannot follow a matrix product or a convolution in a stage"
-            )
-            # What a function is of comes into its stage as an argument.
-            all(x -> !(x isa RegionIR.Value) || x in inside, RegionIR.operands(ir, op)) || error(
-                "IRON: a function fused into a matrix product or a convolution is of \
-                that one and of its arguments; this `$k` takes another value"
-            )
-        end
-        union!(inside, RegionIR.results(ir, op))
-    end
-    error("IRON: what is computed of a matrix product or a convolution is stored into an array")
-end
-
-# The function of the stage made of the operations `group` of `ir`, a producer
-# first and a store last, as an `Epilogue`: `nothing` if the product itself is
-# stored. It is the operations between the two with an `npu.input` for the
-# product and for every `npu.argument`.
-function stage_function(ir::RegionIR.IR, group::Vector{RegionIR.Op})
-    product = RegionIR.result(ir, first(group))
-    stored = RegionIR.operand(ir, last(group), :value)
-    stored == product && return nothing
-    f = RegionIR.IR(Any[Nothing])
-    RegionIR.setlayer!(f, NPUTypes())
-    b = RegionIR.Builder(f)
-    input!(x, index) = RegionIR.value!(b, k"npu.input"; type = RegionIR.type(ir, x), attributes = (; index))
-    values = Dict{RegionIR.Value, Any}(product => input!(product, 1))
-    arguments = 0
-    copy_ops!(b, ir, group[2:(end - 1)], values) do op
-        RegionIR.kind(ir, op) == k"npu.argument" || return nothing
-        arguments += 1
-        input!(RegionIR.result(ir, op), RegionIR.attributes(ir, op).index)
-    end
-    RegionIR.return!(b, values[stored])
-    # The rows of the columns that a function of a product may reduce.
-    rows = RegionIR.kind(ir, first(group)) == k"npu.matmul" ? first(RegionIR.attributes(ir, first(group)).size) : 0
-    return intern(f, values[stored], values[product], arguments, rows)
-end
-
-"""
-    fuse!(ir) -> Int
-
-Make an `npu.stage` of every matrix product or convolution in the root of `ir`
-with the operations of its function and the store of the result, and return how
-many there are. A stage takes what its operations read as operands, which are
-the arguments of its body, and its result is the array it stores. Its `fused`
-attribute is the key of the [`Epilogue`](@ref) of its function (see
-[`stage_epilogue`](@ref)).
-"""
-function fuse!(ir::RegionIR.IR)
-    producers = [op for op in RegionIR.ops(ir, RegionIR.ROOT) if is_producer(ir, op)]
-    for producer in producers
-        group = stage_ops(ir, producer)
-        members = Set(group)
-        inputs = unique!(
-            Any[
-                x for op in group for x in RegionIR.operands(ir, op)
-                    if x isa RegionIR.Value && RegionIR.defining_op(ir, x) ∉ members
-            ]
-        )
-        stored = RegionIR.result(ir, last(group))
-        stage = RegionIR.add!(
-            RegionIR.Builder(ir, RegionIR.before(producer)), k"npu.stage", inputs...;
-            types = (RegionIR.type(ir, stored),),
-            attributes = (;
-                producer = RegionIR.kind(ir, producer) == k"npu.conv" ? :conv : :matmul,
-                fused = fused_key(stage_function(ir, group)),
-            ),
-            regions = 1, region_args = (Tuple(RegionIR.type(ir, x) for x in inputs),),
-        )
-        body = RegionIR.region(ir, stage, :body)
-        RegionIR.batch!(ir) do
-            RegionIR.replace_uses!(ir, stored => RegionIR.result(ir, stage))
-            foreach(op -> RegionIR.move!(ir, op, RegionIR.at_end(body)), group)
-            for (x, a) in zip(inputs, RegionIR.arguments(ir, body)), use in collect(RegionIR.uses(ir, x))
-                use.op in members && RegionIR.setoperand!(ir, use, a)
-            end
-            RegionIR.insert!(ir, RegionIR.at_end(body), k"core.yield", stored)
-        end
-    end
-    return length(producers)
-end
-
-"""
-    stage_epilogue(ir, stage) -> Union{Nothing, Epilogue}
-
-The function of the `npu.stage` `stage` of `ir`, or `nothing` if it stores its
-product or convolution as it is.
-"""
-function stage_epilogue(ir::RegionIR.IR, stage::RegionIR.Op)
-    key = RegionIR.attributes(ir, stage).fused
-    return key === nothing ? nothing : @lock EPILOGUES_LOCK EPILOGUES[key]
-end
-
-# The stages of `region` of `ir`, in order.
-stages(ir::RegionIR.IR, region::RegionIR.Region = RegionIR.ROOT) =
-    RegionIR.Op[op for op in RegionIR.ops(ir, region) if RegionIR.kind(ir, op) == k"npu.stage"]
-
-"""
-    array_position(ir, v) -> Int
-
-Which array of the run the value `v` of `ir` is: the position among the arrays
-of the argument that `v` is, or that the store that `v` comes from writes.
-"""
-function array_position(ir::RegionIR.IR, v::RegionIR.Value)
-    op = RegionIR.defining_op(ir, v)
-    if op === nothing
-        region = RegionIR.def_region(ir, v)
-        i = something(findfirst(==(v), collect(RegionIR.arguments(ir, region))))
-        region == RegionIR.ROOT && return i - 1
-        # An argument of the body of a stage is the operand of the stage.
-        return array_position(ir, RegionIR.operands(ir, RegionIR.owner(ir, region))[i])
-    end
-    k = RegionIR.kind(ir, op)
-    k == k"npu.store" && return array_position(ir, RegionIR.operand(ir, op, :dest))
-    i = something(findfirst(==(v), collect(RegionIR.results(ir, op))))
-    # A call of a tile kernel: the array it stores.
-    k == k"nputile.stage" && return array_position(ir, RegionIR.operands(ir, op)[RegionIR.attributes(ir, op).stores[i]])
-    # A stage or a launch: what its body yields for this result.
-    yielded = RegionIR.operands(ir, RegionIR.terminator(ir, RegionIR.region(ir, op, :body)))
-    return array_position(ir, yielded[i])
-end
-
 """
     StageInfo
 
-What the layout of a launch reads of an `npu.stage` (see [`stage_info`](@ref)):
+What the layout of a launch reads of a stage (see [`stage_reads`](@ref)):
 whether it is a `:matmul` or a `:conv`, its function, the element types its two
-operands are stored as and that of its destination, its `size` (that of the
-`npu.matmul` or `npu.conv`), and which arrays of the run its operands, its
+operands are stored as and that of its destination, its `size` (see
+`producer_shape`), and which arrays of the run its operands, its
 destination and the arguments of its function are. An argument that is a number
 is counted among the numbers of the run, as a negative position.
 
@@ -360,35 +152,6 @@ end
 # A stage that is not a sum of products.
 StageInfo(producer, fused, operands, out, size, arrays, arguments, buffers, argument_buffers) =
     StageInfo(producer, fused, operands, out, size, arrays, arguments, buffers, argument_buffers, Int[], Int[], Int[], false)
-
-"""
-    stage_info(ir, stage) -> StageInfo
-
-Read the [`StageInfo`](@ref) of the `npu.stage` `stage` of `ir`.
-"""
-function stage_info(ir::RegionIR.IR, stage::RegionIR.Op)
-    body = RegionIR.region(ir, stage, :body)
-    ops = collect(RegionIR.ops(ir, body))
-    producer, store = ops[1], ops[end - 1]
-    arrays = count(a -> RegionIR.type(ir, a) <: Arr, RegionIR.arguments(ir, RegionIR.ROOT))
-    position(v) = (i = array_position(ir, v); i > arrays ? arrays - i : i)
-    arguments = sort!(
-        [RegionIR.attributes(ir, op).index => position(RegionIR.operand(ir, op, :x)) for op in ops if RegionIR.kind(ir, op) == k"npu.argument"]
-    )
-    x, y, more... = RegionIR.operands(ir, producer)
-    dest = RegionIR.operand(ir, store, :dest)
-    shape = RegionIR.attributes(ir, producer).size
-    # The sizes of a sum of products: its own, then those along K of the terms.
-    summed = !isempty(more)
-    placed = (position(x), position(y), position(dest))
-    terms = Int[position(v) for v in more]
-    return StageInfo(
-        RegionIR.attributes(ir, stage).producer, stage_epilogue(ir, stage),
-        (array_eltype(RegionIR.type(ir, x)), array_eltype(RegionIR.type(ir, y))), array_eltype(RegionIR.type(ir, dest)),
-        summed ? shape[1:3] : shape, placed, last.(arguments), placed, last.(arguments),
-        terms, summed ? collect(Int, shape[4:end]) : Int[], terms, get(RegionIR.attributes(ir, producer), :turned, false),
-    )
-end
 
 # --- launches ---------------------------------------------------------------------
 
@@ -472,49 +235,6 @@ function stage_reads(statements::Vector{Statement})
         return StageRead(info, outer)
     end
     return reads, arrays, numbers, buffers
-end
-
-"""
-    partition!(shares, ir) -> Vector{RegionIR.Op}
-
-Make `npu.launch`es of the stages in the root of `ir`: each of consecutive
-stages, as many as `shares(ir, stages)` says can share a launch. A stage that
-shares with none is a launch of its own. The arrays that the stages of a launch
-store and that are read after it are its results.
-"""
-function partition!(shares, ir::RegionIR.IR)
-    pending = stages(ir)
-    launches = RegionIR.Op[]
-    while !isempty(pending)
-        n = 1
-        while n < length(pending) && shares(ir, pending[1:(n + 1)])
-            n += 1
-        end
-        push!(launches, wrap_launch!(ir, splice!(pending, 1:n)))
-    end
-    return launches
-end
-
-# Make an `npu.launch` of the consecutive stages `members` of the root of `ir`.
-function wrap_launch!(ir::RegionIR.IR, members::Vector{RegionIR.Op})
-    inside = Set(members)
-    results = Any[
-        RegionIR.result(ir, stage) for stage in members
-            if any(user -> user ∉ inside, RegionIR.users(ir, RegionIR.result(ir, stage)))
-    ]
-    launch = RegionIR.add!(
-        RegionIR.Builder(ir, RegionIR.before(first(members))), k"npu.launch";
-        types = Tuple(RegionIR.type(ir, v) for v in results), regions = 1,
-    )
-    body = RegionIR.region(ir, launch, :body)
-    RegionIR.batch!(ir) do
-        for (v, r) in zip(results, RegionIR.results(ir, launch)), use in collect(RegionIR.uses(ir, v))
-            use.op in inside || RegionIR.setoperand!(ir, use, r)
-        end
-        foreach(stage -> RegionIR.move!(ir, stage, RegionIR.at_end(body)), members)
-        RegionIR.insert!(ir, RegionIR.at_end(body), k"core.yield", results...)
-    end
-    return launch
 end
 
 # --- the launches of a run ----------------------------------------------------------
@@ -715,53 +435,6 @@ function once!(make, table::AbstractDict, key; keep = Returns(true))
     end
 end
 
-"""
-    run_ir(statements) -> (ir, launches)
-
-The IR of the run of `statements` with its stages in `launches`, its
-`npu.launch`es: what [`record_run`](@ref), [`fuse!`](@ref) and
-[`partition!`](@ref) make of it, with the stages of its launches as calls of
-tile kernels (`nputile.stage`). The launches and their calls are those that
-the run is launched with (see `planned_run`): the IR shows them and decides
-nothing. It is an error, with the reason, if tile kernels do not compute one
-of the stages.
-"""
-function run_ir(statements::Vector{Statement})
-    run = planned_run(statements)
-    ir, = record_run(statements)
-    fuse!(ir)
-    members = stages(ir)
-    last_of = Dict(members[i] => members[last(group)] for group in run.groups for i in group)
-    position = Dict(stage => i for (i, stage) in enumerate(members))
-    launches = partition!((ir, group) -> position[last(group)] <= position[last_of[first(group)]], ir)
-    lowered = RegionIR.Op[]
-    for (i, (group, launch)) in enumerate(zip(run.groups, launches))
-        calls, _ = launch_calls(run, i)
-        foreach((stage, fused) -> lower_stage!(ir, stage, fused), members[group], calls)
-        run.passed[i] ? append!(lowered, split_launch!(ir, launch)) : push!(lowered, launch)
-    end
-    RegionIR.verify(ir)
-    return ir, lowered
-end
-
-# Make two launches of the `npu.launch` `launch` of `ir`, whose body is two
-# calls of tile kernels: one of each, in their order.
-function split_launch!(ir::RegionIR.IR, launch::RegionIR.Op)
-    body = RegionIR.region(ir, launch, :body)
-    yield = RegionIR.terminator(ir, body)
-    calls = tile_stages(ir, body)
-    RegionIR.batch!(ir) do
-        for (r, v) in zip(collect(RegionIR.results(ir, launch)), collect(RegionIR.operands(ir, yield)))
-            RegionIR.replace_uses!(ir, r => v)
-        end
-        foreach(op -> RegionIR.move!(ir, op, RegionIR.before(launch)), [op for op in RegionIR.ops(ir, body) if op != yield])
-        RegionIR.erase!(ir, launch)
-    end
-    first_call, second_call = calls
-    return wrap_launch!(ir, RegionIR.Op[first_call]), wrap_launch!(ir, RegionIR.Op[second_call])
-end
-
-# The stages `infos` of a launch that tile kernels do not compute, for a message.
 function stage_text(infos::Vector{StageInfo})
     length(infos) == 1 || return "these $(length(infos)) stages in one launch"
     info = only(infos)
@@ -832,7 +505,7 @@ function launches_of(statements::Vector{Statement})
 end
 
 # Where the arrays and numbers of the localized stage `info` are among those
-# of its launch, by the names of `stage_values`, with what a packed array of
+# of its launch, by the roles of a `FusedStage`, with what a packed array of
 # a convolution is made of.
 stage_places(info::StageInfo) = (;
     a = info.arrays[1], b = info.arrays[2], dest = info.arrays[3], arguments = info.arguments, more = info.more,
@@ -867,12 +540,13 @@ flush!() = (RECORDING[] == 0 || host_access(); nothing)
 """
     @device_code_npu [io = stdout] ex
 
-Print the IR of the launches of the expression `ex`, an `@fuse` expression or
-a call of a function with them, without running them: the `npu.launch`es of
-each list of stages with their `npu.stage`s, and with the stages that tile
-kernels run as `nputile.stage`s (see [`IRON.run_ir`](@ref)). What `ex` stores
-is left without defined contents, as nothing computed it, so `ex` cannot read
-it on the host.
+Print the plan of the expression `ex`, an `@fuse` expression or a call of a
+function with them, without running it: for every list of stages its
+launches, and for every stage of a launch its expression, the sizes and
+element types of its arrays, and its calls of tile kernels with their grids
+(see [`IRON.plan_text`](@ref)). No design is built for it. What `ex` stores is
+left without defined contents, as nothing computed it, so `ex` cannot read it
+on the host.
 
     julia> IRON.@device_code_npu @fuse y .= relu.(W * x .+ b)
 """
@@ -887,36 +561,15 @@ macro device_code_npu(arguments...)
     return :(device_code_npu(() -> $(esc(last(arguments))); $(options...)))
 end
 
-# The runs of statements that `@device_code_npu` collects in place of running
-# them, and a line for what it does not show.
-const DEVICE_CODE = Base.ScopedValues.ScopedValue{Union{Nothing, Vector{Any}}}(nothing)
+# The plans of the lists that `@device_code_npu` collects in place of running them.
+const DEVICE_CODE = Base.ScopedValues.ScopedValue{Union{Nothing, Vector{String}}}(nothing)
 const DEVICE_CODE_LOCK = ReentrantLock()
 
-# Keep the run `statements` for `@device_code_npu` in place of running it.
-function collect_run!(collected::Vector{Any}, statements::Vector{Statement})
-    for s in statements
-        dry_run() || (s.dest.undefined = "the $(producer_name(s.producer)) that was to store into it was not run: \
-            `@device_code_npu` printed it instead")
-    end
-    @lock DEVICE_CODE_LOCK push!(collected, copy(statements))
-    return nothing
-end
-
 function device_code_npu(f; io::IO = stdout)
-    collected = Any[]
+    collected = String[]
     Base.ScopedValues.with(f, DEVICE_CODE => collected)
-    if isempty(collected)
-        println(io, "`@device_code_npu`: the expression has no matrix products or convolutions on the NPU")
-        return nothing
-    end
-    for run in collected
-        if run isa Vector{Statement}
-            show(io, MIME"text/plain"(), @lock PLANS_LOCK first(run_ir(run)))
-            println(io)
-        else
-            println(io, run)
-        end
-    end
+    isempty(collected) && println(io, "`@device_code_npu`: the expression has no stages on the NPU")
+    foreach(text -> print(io, text), collected)
     return nothing
 end
 
@@ -930,6 +583,9 @@ launch, and a program that computes products of many kinds, of many sizes for
 example, can call this to release what they hold. The next launch of each kind
 makes its plan again, from the design kept on disk if there is one. The
 designs of programs of tile kernels and the launches made on them go as well.
+So does what was worked out for the tile kernels of the session
+(`forget_kernels!`). The analyzed kernels themselves stay, one for every
+kernel and size of tiles that was used: designs that are open name them.
 
 What the session remembers of the expressions it fused goes too, where it grows
 with the sizes they were used with: which function an expression of given sizes
@@ -943,7 +599,7 @@ function empty_plans!()
         PLANNED[] === nothing || empty!(PLANNED[])
         # The designs of the plans are released here, each once.
         empty_tile_plans!()
-        @lock TILE_KERNELS_LOCK foreach(empty!, (PROGRAM_OVERFLOWS, STACK_SHORTFALLS, KERNELS_FIT, PLANNED_DESIGNS))
+        forget_kernels!()
         @lock PASSES_APART_LOCK empty!(PASSES_APART)
         @lock FUSED_WORLDS_LOCK empty!(FUSED_WORLDS)
         @lock RECORDED_LOCK empty!(RECORDED)

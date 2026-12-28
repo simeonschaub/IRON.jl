@@ -1,150 +1,36 @@
 # The choices of a stage: what an operation offers the planner of a launch.
-# An operation gives its kernels and tiles as `StageChoice`s, with an estimate
-# of its own; the planner chooses among them and never asks how a choice came
-# about. The default is one choice from `IRON.kernel` and the tiles that the
-# kernel has by default, which is all that a user's operation needs.
+# An operation gives its kernels and tiles as `StageChoice`s; the planner
+# never asks how a choice came about. The default is one choice from
+# `IRON.kernel` and the tiles that the kernel has by default, which is all
+# that a user's operation needs.
 #
-# Lists without products are planned from choices here. Products,
-# convolutions and poolings still have a planner of their own
-# (`src/fuse/products.jl`), until their choices are made here too.
-
-# What the streams of one column of the array move in a second in one
-# direction, in bytes, and the seconds of a launch that do not depend on its
-# size: fitted to launches of a kernel that copies its tiles, `BFloat16` arrays
-# of 64 x 256 to 1024 x 4096 in tiles of 64 x 16 on all 8 columns of an NPU2
-# (Strix), which took 0.06 to 0.61 ms (`dev/fuse_transform/stream_time.jl`,
-# December 2026). The estimates of products have constants of their own
-# (`STREAM_RATE`, `LAUNCH_TIME`), fitted to launches of dense stages.
-const COLUMN_BYTE_RATE = 1.9e9
-const STAGE_FIXED_TIME = 4.5e-5
+# Lists without products are planned from choices here, the first choice of
+# every stage. Products, convolutions and poolings have a planner of their
+# own (`src/fuse/products.jl`), which estimates and compares its forms.
 
 """
-    IRON.stream_time(bytes_in, bytes_out, columns = 8) -> Float64
-
-The seconds that a launch takes whose cores do little but move data: a fixed
-part, and the bytes that the host sends or those that it receives, whichever
-are more, over the streams of the `columns` of the array that the launch
-uses. The two directions run at the same time, and the arrays of one
-direction share the streams of a column.
-
-This is the default estimate of a stage, and a base for the estimate of an
-operation of one's own, in the planner's units: the estimates of all stages
-of a list are compared with each other. It has no part for what the cores
-compute, which is not known before the kernel is compiled for a core: twelve
-multiplications and additions for an element took 2.5 times this estimate.
-A kernel that computes that much gives a time of its own in the
-[`IRON.StageChoice`](@ref)s of its operation (see [`IRON.choices`](@ref)).
-"""
-stream_time(bytes_in::Integer, bytes_out::Integer, columns::Integer = CORE_COLUMNS) =
-    STAGE_FIXED_TIME + max(bytes_in, bytes_out) / (COLUMN_BYTE_RATE * clamp(columns, 1, CORE_COLUMNS))
-
-"""
-    IRON.Placement(host, core, transfers, tile)
-
-Where an array argument of a kernel is while a launch runs: the bytes of an
-object of its stream on the `host`'s side and on the `core`'s side, which may
-differ, the `transfers` of a round, and the `tile` that holds it (`:core` or
-`:memory`).
-"""
-struct Placement
-    host::Int
-    core::Int
-    transfers::Int
-    tile::Symbol
-end
-
-"""
-    IRON.StageChoice(calls, between = NPUArray[]; placement, seconds, prepare, packed, more)
+    IRON.StageChoice(calls, between = NPUArray[])
 
 One way to run a stage: the `calls` of tile kernels in the order they run, and
-the arrays `between` them, which every run makes anew. `seconds` is the
-operation's own estimate, a number or a function `seconds(design)` of the
-[`IRON.LaunchDesign`](@ref) of the launch that the planner tries: by default
-[`IRON.stream_time`](@ref) of the arrays of the calls. `placement` has an
-[`IRON.Placement`](@ref) for every array argument, or is `nothing` where the
-kernel's own layout says it. `prepare(arrays, numbers)` is a step on the host
-before every run, with the arrays `packed` that it fills. `more` is whatever
-else the operation needs to know of its choice; the planner does not read it.
+the arrays `between` them, which every run makes anew.
 """
 struct StageChoice
     calls::Vector{TileCall}
     between::Vector{NPUArray}
-    placement::Any
-    seconds::Any
-    prepare::Any
-    packed::Vector{NPUArray}
-    more::Any
 end
-function StageChoice(
-        calls::Vector{TileCall}, between::Vector{NPUArray} = NPUArray[];
-        placement = nothing, seconds = default_seconds(calls), prepare = nothing, packed::Vector{NPUArray} = NPUArray[], more = nothing,
-    )
-    return StageChoice(calls, between, placement, seconds, prepare, packed, more)
-end
-
-# The estimate of calls of which nothing else is known.
-function default_seconds(calls::Vector{TileCall})
-    bytes(a::NPUArray) = sizeof(eltype(a)) * length(a)
-    total = 0.0
-    for call in calls
-        arrays = array_arguments(call)
-        isempty(arrays) && continue
-        total += stream_time(sum(bytes, arrays[2:end]; init = 0), bytes(arrays[1]), prod(call.grid))
-    end
-    return total
-end
+StageChoice(calls::Vector{TileCall}) = StageChoice(calls, NPUArray[])
 
 """
-    IRON.Asked(; bytes, common, alone, shared)
+    IRON.Asked(; alone)
 
-What the planner asks of every stage of a launch that it tries: tiles of at
-most `bytes` on a core's own stream, a value `common` that the stages of one
-operation are to have in common (an entry of [`IRON.common`](@ref), or
-`nothing`), whether the stage is `alone` in its launch, and the tiles of a
-`shared` design. An operation may ignore any of it; the planner checks what
+What the planner asks of a stage of a launch that it tries: whether the stage
+is `alone` in its launch. An operation may ignore it; the planner checks what
 it gets.
 """
 Base.@kwdef struct Asked
-    bytes::Int = typemax(Int)
-    common::Any = nothing
     alone::Bool = true
-    shared::Any = nothing
 end
-function Base.show(io::IO, asked::Asked)
-    print(io, asked.bytes == typemax(Int) ? "tiles of any size" : "tiles of at most $(asked.bytes) bytes")
-    asked.common === nothing || print(io, ", in common: ", asked.common)
-    print(io, asked.alone ? ", alone in its launch" : ", with other stages")
-    asked.shared === nothing || print(io, ", on a shared design")
-    return nothing
-end
-
-"""
-    IRON.LaunchDesign(choices)
-
-What the planner knows of a launch that it tries when it asks for the time of
-a stage: the choices of all its stages.
-"""
-struct LaunchDesign
-    choices::Vector{StageChoice}
-end
-
-"""
-    IRON.seconds(choice, design) -> Float64
-
-The estimate of `choice` as a stage of the launch `design`.
-"""
-seconds(choice::StageChoice, design::LaunchDesign) =
-    Float64(choice.seconds isa Number ? choice.seconds : choice.seconds(design))
-
-"""
-    IRON.common(O, stages, calls) -> Vector
-
-What the stages of operations of the type `O` in one launch could have in
-common, each entry a value that the planner hands back to them as
-`asked.common` and costs: `stages` are all of them, `(destination, operation,
-function)` each, and `calls` their choices so far. Empty by default.
-"""
-common(@nospecialize(O::Type), stages, calls) = Any[]
+Base.show(io::IO, asked::Asked) = print(io, asked.alone ? "alone in its launch" : "with other stages")
 
 """
     IRON.choices(op, dest, f, asked) -> Vector{StageChoice}
@@ -252,16 +138,16 @@ array of a launch (see [`IRON.same_place`](@ref)).
 function plan_list(stages, before::Int)
     planned = PlannedLaunch[]
     arrays, fresh, tile_stages, floats = NPUArray[], Int[], TileStage[], Int[]
-    checks = Tuple{Vector{Int}, Int}[]
-    for (dest, x) in stages
+    checks, of = Tuple{Vector{Int}, Int}[], Int[]
+    for (i, (dest, x)) in enumerate(stages)
         steps, spare = stage_steps(dest, x, length(stages) == 1)
         mine = NPUArray[a for (_, _, choice) in steps for call in choice.calls for a in array_arguments(call)]
         if any(a -> any(b -> may_overlap(a, b), arrays), mine)
             # An array of this stage overlaps one of the launch: what the
             # launch stores is in the buffer when it has ended.
-            push!(planned, PlannedLaunch(tile_stages, arrays, fresh, floats, checks, false, nothing))
+            push!(planned, PlannedLaunch(tile_stages, arrays, fresh, floats, checks, false, nothing, of))
             arrays, fresh, tile_stages, floats = NPUArray[], Int[], TileStage[], Int[]
-            checks = Tuple{Vector{Int}, Int}[]
+            checks, of = Tuple{Vector{Int}, Int}[], Int[]
         end
         any(a -> any(b -> may_overlap(a, b), mine), mine) && error(
             "IRON: this stage takes two arrays of one buffer that have different sizes or element types, \
@@ -276,6 +162,7 @@ function plan_list(stages, before::Int)
             for call in choice.calls
                 places = Int[position(a) for a in array_arguments(call)]
                 push!(tile_stages, TileStage(analyzed(call), call.grid, integer_values(call), places))
+                push!(of, i)
                 append!(reads, places[2:end])
                 stored = places[1]
                 numbers = float_values(TileCall[call])
@@ -291,7 +178,7 @@ function plan_list(stages, before::Int)
         append!(fresh, between)
         push!(checks, (setdiff(reads, between), stored))
     end
-    push!(planned, PlannedLaunch(tile_stages, arrays, fresh, floats, checks, false, nothing))
+    push!(planned, PlannedLaunch(tile_stages, arrays, fresh, floats, checks, false, nothing, of))
     return planned
 end
 

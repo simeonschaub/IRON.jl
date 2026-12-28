@@ -1,11 +1,6 @@
 # `@fuse` on the tile back end: a stage that `@fuse` records becomes a call of a
-# tile kernel, an `nputile.stage` of its launch, and runs as the stages of
-# `@npu` programs do.
-#
-#     #2: npu.launch {
-#       %9 = nputile.stage %5, %2, %3, %4, 16 {kernel = 0x07, arguments = 4, axes = 1, stores = (1,)}
-#       core.yield %9
-#     }
+# tile kernel, a `TileStage` of its launch, and runs as the stages of `@npu`
+# programs do.
 #
 # The kernel of a stage is made from a template, a tile kernel written here as
 # the kernels of the library are, that calls `stage_column!` where the function
@@ -854,7 +849,7 @@ what the arguments of the kernel that a launch gives it are of the stage, in
 order: `:dest`, `:a`, `:b`, the number of an argument of its function, or the
 `RegionIR.Literal` of an integer, or `:weights` for the weights and the
 arguments of a convolution as the host packs them for `packed`, its
-[`ConvKernel`](@ref) (see `npu.conv_weights`). `padded` has the roles of the
+[`ConvKernel`](@ref) (see [`PackedWeights`](@ref)). `padded` has the roles of the
 arrays that do not hold whole tiles, which a launch reads and writes as a copy
 that does, and `plan` is what the call moves for arrays of the stage's sizes.
 `own` is the bytes that the cores load on their own streams (see `rows_pay`),
@@ -1144,24 +1139,6 @@ function launch_takes(kernels::TileKernel...)
     shared = shared_tiles()
     shared === nothing && return kernels_fit(kernels...)
     return all(kernel -> kernel_identity(kernel) in shared.ids, kernels)
-end
-
-# The outer values of the `npu.stage` `stage` of `ir`: its operands `a` and
-# `b`, its destination, the arguments of its function in order, and in `more`
-# the operands of the terms that are added to a product.
-function stage_values(ir::RegionIR.IR, stage::RegionIR.Op)
-    body = RegionIR.region(ir, stage, :body)
-    outer = Dict{Any, Any}(zip(RegionIR.arguments(ir, body), RegionIR.operands(ir, stage)))
-    ops = collect(RegionIR.ops(ir, body))
-    producer, store = ops[1], ops[end - 1]
-    arguments = sort!(
-        [RegionIR.attributes(ir, op).index => outer[RegionIR.operand(ir, op, :x)] for op in ops if RegionIR.kind(ir, op) == k"npu.argument"]
-    )
-    a, b, more... = RegionIR.operands(ir, producer)
-    return (;
-        a = outer[a], b = outer[b], dest = outer[RegionIR.operand(ir, store, :dest)],
-        arguments = Any[last(p) for p in arguments], more = Any[outer[v] for v in more],
-    )
 end
 
 # Whether a template applies the function `f`: one of the elements, and of
@@ -2050,6 +2027,28 @@ const PROGRAM_OVERFLOWS = Set{Vector{UInt}}()
 # tiles leave a core. With smaller tiles they may have it.
 const STACK_SHORTFALLS = Set{Vector{UInt}}()
 
+# Forget what the session worked out for its tile kernels: every table here
+# and in `src/tile` that grows with the kernels and their tiles. A table that
+# is added belongs in one of the two lists ("no table of a session is filled
+# when the package is loaded" in `test/latency.jl` finds one that is in none).
+#
+# The kernels themselves go only with `identities`, which is for a session
+# that ends (`src/precompile.jl`): a design that is open, a `SharedDesign` or
+# a `TileProgram` of the user, names its kernels by their `id`, and a kernel
+# that is analyzed again gets another. Kernels that are built as IR are found
+# again as the same kernel (`interned_kernel`).
+function forget_kernels!(; identities::Bool = false)
+    @lock TILE_KERNELS_LOCK begin
+        foreach(empty!, (FUSED_KERNELS, SAME_PROGRAM, KERNELS_FIT, PLANNED_DESIGNS, PROGRAM_OVERFLOWS, STACK_SHORTFALLS))
+        identities && foreach(empty!, (TILE_KERNELS, INTERNED_KERNELS))
+    end
+    @lock PROGRAM_BYTES_LOCK empty!(PROGRAM_BYTES)
+    identities || return nothing
+    @lock KERNELS_BY_ID_LOCK empty!(KERNELS_BY_ID)
+    @lock CORE_PLANS_LOCK empty!(CORE_PLANS)
+    return nothing
+end
+
 # Whether a build found the code of `kernels`, or of some of them, to be too
 # much for a core.
 function code_overflows(kernels::TileKernel...)
@@ -2736,57 +2735,6 @@ function spread_passes(f::Epilogue, M::Int, N::Int, limit::Int)
     return passes
 end
 
-# The value of `values` (see `stage_values`) that has `role` in a stage.
-role_value(values, role::Symbol) = getproperty(values, role)
-role_value(values, role::Int) = values.arguments[role]
-role_value(values, role::Pair{Symbol, Int}) = values.more[role.second]
-role_value(values, role::RegionIR.Literal) = role
-role_value(values, role::UnusedArgument) = RegionIR.Literal(role)
-
-"""
-    lower_stage!(ir, stage, calls) -> Vector{RegionIR.Op}
-
-Replace the `npu.stage` `stage` of `ir` by the `nputile.stage`s that call the
-kernels of `calls`, one after the other (see [`fused_stages`](@ref)), each
-after the `npu.conv_weights` of what the host packs for it.
-"""
-function lower_stage!(ir::RegionIR.IR, stage::RegionIR.Op, calls::Vector{FusedStage})
-    values = stage_values(ir, stage)
-    stored = RegionIR.result(ir, stage)
-    lowered = RegionIR.Op[]
-    for call in calls
-        if call.packed !== nothing
-            # What the host packs before the launch is an array of its own.
-            weights = RegionIR.value!(
-                RegionIR.Builder(ir, RegionIR.before(stage)), k"npu.conv_weights", values.b, values.arguments...;
-                type = Arr{BFloat16, 2}, attributes = (; kernel = call.packed, flipped = stage_info(ir, stage).size[3]),
-            )
-            values = merge(values, (; weights))
-        end
-        operands = Any[role_value(values, role) for role in call.roles]
-        op = RegionIR.add!(
-            RegionIR.Builder(ir, RegionIR.before(stage)), k"nputile.stage", operands..., map(RegionIR.Literal, call.grid)...;
-            types = (RegionIR.type(ir, stored),),
-            attributes = (;
-                kernel = call.kernel.id, template = nothing, arguments = length(operands), axes = length(call.grid),
-                stores = (findfirst(==(:dest), call.roles),),
-            ),
-        )
-        push!(lowered, op)
-        # The next call takes the destination as this one leaves it.
-        values = merge(values, (; dest = RegionIR.result(ir, op)))
-    end
-    RegionIR.batch!(ir) do
-        RegionIR.replace_uses!(ir, stored => values.dest)
-        RegionIR.erase!(ir, stage)
-    end
-    return lowered
-end
-
-# The stages of `region` of `ir` that are calls of tile kernels, in order.
-tile_stages(ir::RegionIR.IR, region::RegionIR.Region) =
-    RegionIR.Op[op for op in RegionIR.ops(ir, region) if RegionIR.kind(ir, op) == k"nputile.stage"]
-
 """
     PackedWeights
 
@@ -2805,13 +2753,14 @@ end
 """
     TileRun
 
-A launch of `@fuse` that tile kernels run: its `stages`, the numbers of the
-launch that their `Float32` arguments are, stage by stage in order, and what
-the host packs for it. The arrays of the stages are those of the launch, and
+A launch of `@fuse` that tile kernels run: its `stages`, which of the stages
+it was made of each is `of`, the numbers of the launch that their `Float32`
+arguments are, stage by stage in order, and what the host packs for it. The arrays of the stages are those of the launch, and
 after them the arrays of what is `packed`, or has no use (see [`UnusedArgument`](@ref)).
 """
 struct TileRun
     stages::Vector{TileStage}
+    of::Vector{Int}
     floats::Vector{Int}
     packed::Vector{Union{PackedWeights, UnusedArgument}}
     cols::Int                   # the columns of the array of its design
@@ -2827,13 +2776,13 @@ The launch has `count` arrays, and `stand_ins` are those of the function of
 that name.
 """
 function tile_run(stages, count::Int, stand_ins::Dict{UnusedArgument, Int}, cols::Int)
-    run = TileRun(TileStage[], Int[], Union{PackedWeights, UnusedArgument}[], cols)
+    run = TileRun(TileStage[], Int[], Int[], Union{PackedWeights, UnusedArgument}[], cols)
     function place(unused::UnusedArgument)
         haskey(stand_ins, unused) && return stand_ins[unused]
         at = findfirst(==(unused), run.packed)
         return count + something(at, length(at === nothing ? push!(run.packed, unused) : run.packed))
     end
-    for (places, calls) in stages, call in calls
+    for (i, (places, calls)) in enumerate(stages), call in calls
         integers, placed, floats = Int[], Int[], Int[]
         for role in call.roles
             if role isa RegionIR.Literal
@@ -2852,6 +2801,7 @@ function tile_run(stages, count::Int, stand_ins::Dict{UnusedArgument, Int}, cols
             end
         end
         push!(run.stages, TileStage(kernel_of(call.kernel.id), call.grid, integers, placed))
+        push!(run.of, i)
         append!(run.floats, floats)
     end
     return run

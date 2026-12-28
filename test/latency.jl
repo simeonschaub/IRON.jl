@@ -63,3 +63,29 @@ end
         end
     end
 end
+
+# The tables that are written in the source: flags of the tools, and the
+# operations and options that the compilers know.
+const WRITTEN_TABLES = [
+    "IRON.ARITH_OPS", "IRON.BIT_COUNTS", "IRON.COMPARISON_ROUTINES", "IRON.CONVERT_OPS", "IRON.CORE_FLAGS",
+    "IRON.LAUNCH_OPTIONS", "IRON.LLC_FLAGS", "IRON.LOCK_FLAGS", "IRON.SHIFTS", "IRON.SMALL_CODE_FLAGS",
+]
+
+@testset "no table of a session is filled when the package is loaded" begin
+    # The workloads of `src/precompile.jl` fill the tables of the session that
+    # precompiles: what they leave is in the package image, and no later
+    # session finds it. Every constant of the package that is a table has to
+    # be empty in a new session, but those that are written in the source.
+    script = """
+    using IRON
+    for M in (IRON, IRON.NPUTile), name in names(M; all = true)
+        (isdefined(M, name) && isconst(M, name)) || continue
+        x = getfield(M, name)
+        x isa Union{AbstractDict, AbstractSet, Vector} || continue
+        (isempty(x) || startswith(string(name), "#")) || println(nameof(M), ".", name)
+    end
+    """
+    command = `$(Base.julia_cmd()) --startup-file=no --project=$(Base.active_project()) -e $script`
+    filled = sort!(String.(split(read(pipeline(command; stderr = devnull), String), '\n'; keepempty = false)))
+    @test filled == WRITTEN_TABLES
+end

@@ -760,9 +760,7 @@ const TYPED_PART = "Take `@fuse` off this function, and put it on functions that
 # called has its name, not that of the function that stands for the call.
 function untyped_call(@nospecialize(f), types::Vector{Any}, line)
     if f === inlined_call && !isempty(types)
-        m = match(r"^#(.+?)##\d+", string(nameof(types[1])))
-        name = m === nothing ? string(nameof(types[1])) : String(m[1])
-        return "the call of the fused function `$name` at $line has arguments of the types ($(join(map(latest_string, types[2:end]), ", "))), which do not give its stages"
+        return "the call of $(fused_title(types[1])) at $line has arguments of the types ($(join(map(latest_string, types[2:end]), ", "))), which do not give its stages"
     elseif f === nothing
         return "the call at $line is of a function that the types of the arguments do not give"
     end
@@ -828,6 +826,12 @@ function program_problems!(problems::Vector{String}, ir::RegionIR.IR, region::Re
                         that can be changed, as a `Ref`. Pass the value to the fused function as an argument, or \
                         declare a number `const`"
                     )
+                elseif isdefined(Core, :memorynew) && f === Core.memorynew
+                    push!(
+                        problems, "the code at $line makes an array of the host (as `zeros`, `Array{T}(undef, n)`, `similar`, \
+                        `collect` or a comprehension do), which a fused function cannot do: it holds stages, and arithmetic \
+                        on sizes, integers and numbers. Make the array before the call and pass it as an argument"
+                    )
                 elseif f isa Core.Builtin
                     (length(results) == 1 && RegionIR.type(ir, results[1]) === Union{}) || push!(
                         problems, "the call of `$(latest_string(f))` at $line is neither a stage nor arithmetic on sizes, integers and numbers"
@@ -865,7 +869,24 @@ function first_of_lines(problems::Vector{String})
 end
 
 # The name of the function that `@fuse` made the function `f` for.
-fused_name(f) = replace(string(nameof(f)), r"^#(.+?)##\d+$" => s"\1")
+# For a message. A function without a name is said by its place, since the
+# name that Julia gives it (`#63`) says nothing. `f` is the function or its type.
+function fused_name(@nospecialize(f))
+    F = f isa Type ? f : Core.Typeof(f)
+    name = string(nameof(F))
+    m = match(r"^#(.+?)##\d+", name)
+    m === nothing || return "`$(m[1])`"
+    startswith(name, "#") || return "`$name`"
+    found = Base._methods_by_ftype(Tuple{F, Vararg{Any}}, -1, Base.get_world_counter())
+    (found isa Vector && !isempty(found)) || return "an anonymous function"
+    method = found[1].method
+    return "the anonymous function at $(method.file):$(method.line)"
+end
+# The same with what it is: "the fused function `f`".
+function fused_title(@nospecialize(f))
+    name = fused_name(f)
+    return startswith(name, "`") ? "the fused function $name" : "$name under `@fuse`"
+end
 
 # The entry that is compiled: the fused function `f` with the recorder of the
 # task before its arguments. A compiled call of an opaque closure reads its
@@ -1570,7 +1591,7 @@ function compile_fused(@nospecialize(f), @nospecialize(argtypes::Type{<:Tuple}))
     for i in 1:fieldcount(F)
         fieldtype(F, i) === Core.Box && throw(
             ProgramError(
-                "`@fuse` in `$(fused_name(f))` assigns the variable `$(fieldname(F, i))`, which the code around it has \
+                "`@fuse` in $(fused_name(f)) assigns the variable `$(fieldname(F, i))`, which the code around it has \
                 too (in a loop, a branch or a function defined there): Julia keeps such a variable in a box of unknown \
                 type, so the code cannot be compiled on its own. Apply `@fuse` to a function definition that holds all \
                 uses of the variable, or assign it in a statement of a `begin` block that `@fuse` is applied to"
@@ -1602,6 +1623,20 @@ function shows_arrays(@nospecialize(T), depth::Int)
     return any(i -> shows_arrays(fieldtype(T, i), depth + 1), 1:fieldcount(T))
 end
 
+# Whether the statement of host code is a call, of a function that is not
+# Base's, that Julia infers never to return.
+function never_returns(stmt::CC.Instruction)
+    stmt[:type] === Union{} || return false
+    call = stmt[:stmt]
+    Meta.isexpr(call, :invoke) || return false
+    target = call.args[1]
+    target isa Core.CodeInstance && (target = target.def)
+    target isa Core.MethodInstance || return true
+    def = target.def
+    def isa Method || return true
+    return !(Base.moduleroot(def.module) in (Base, Core))
+end
+
 """
     host_code(f, argtypes, world) -> Union{Nothing, FusedCode}
 
@@ -1626,20 +1661,6 @@ second time for the pass, which would do that for all the host code it
 calls. It runs as it is written. `nothing`
 if the call is not known to be host code: then the pass decides.
 """
-# Whether the statement of host code is a call, of a function that is not
-# Base's, that Julia infers never to return.
-function never_returns(stmt::CC.Instruction)
-    stmt[:type] === Union{} || return false
-    call = stmt[:stmt]
-    Meta.isexpr(call, :invoke) || return false
-    target = call.args[1]
-    target isa Core.CodeInstance && (target = target.def)
-    target isa Core.MethodInstance || return true
-    def = target.def
-    def isa Method || return true
-    return !(Base.moduleroot(def.module) in (Base, Core))
-end
-
 function host_code(@nospecialize(f), @nospecialize(argtypes::Type{<:Tuple}), world::UInt)
     given = Tuple{Any[P <: TypeArgument ? Type{P.parameters[1]} : P for P in argtypes.parameters]...}
     may_hold_arrays(Tuple{Core.Typeof(f), given.parameters...}, 0) && return nothing
@@ -1702,7 +1723,7 @@ function compile_fused(@nospecialize(f), @nospecialize(signature), world::UInt, 
         isempty(boxed) || push!(problems, boxed_problem(boxed))
     end
     isempty(problems) || throw(
-        ProgramError("the fused function `$(fused_name(f))` cannot be compiled:\n" * join(("  - " * p for p in first_of_lines(problems)), "\n"))
+        ProgramError("$(fused_title(f)) cannot be compiled:\n" * join(("  - " * p for p in first_of_lines(problems)), "\n"))
     )
     after = fused_text(ir)
     slots, stages = lower_stages!(ir, recorder)
@@ -1894,16 +1915,16 @@ end
 # host code that a fused function calls.
 @noinline function called_inside(r::Recorder, f)
     outer = r.untyped === nothing ? "by a fused function, in code of it that the pass did not see" :
-        "while `$(fused_name(r.untyped))`, a function under `@fuse`, ran as it is written: the pass found no stage in it, \
+        "while $(fused_name(r.untyped)), a function under `@fuse`, ran as it is written: the pass found no stage in it, \
         and did not see this call"
     throw(
         ProgramError(
-            "the fused function `$(fused_name(f))` was called$(place_outside(1)) $outer. A fused function calls fused \
+            "$(fused_title(f)) was called$(place_outside(1)) $outer. A fused function calls fused \
             functions in code that the pass looks into, with arguments of known types, and their stages are then \
             its own. The pass does not look into a function that is given to another one to call (as to \
             `IRON.SharedDesign`, `lock`, `sum` or a task), into one that is declared `@noinline`, or into a call \
             with values whose types the code does not give. Take `@fuse` off the function that calls it, so \
-            that `$(fused_name(f))` runs its launches when it returns, or call it there directly"
+            that $(fused_name(f)) runs its launches when it returns, or call it there directly"
         )
     )
 end
@@ -1915,14 +1936,14 @@ end
     name = fused_name(r.untyped)
     throw(
         ProgramError(
-            "`$name`, a function under `@fuse`, computes on the NPU$(place_outside()) in code whose stages the pass \
-            did not see: it found no stage in `$name` and ran it as it is written, in which this would be a \
+            "$name, a function under `@fuse`, computes on the NPU$(place_outside()) in code whose stages the pass \
+            did not see: it found no stage in $name and ran it as it is written, in which this would be a \
             launch of its own and no stage. The types of what a fused function computes with must be known from \
             the types of its arguments: pass the arrays themselves, or a tuple, a named tuple or a typed \
             structure of them, and not a `Dict` or a `Vector` of `Any`, a field without a type or a global \
             variable that is no constant. A function that it calls is looked into if it is called with values \
             of known types and is not declared `@noinline`, and a stage whose result nothing uses is none. Or \
-            take `@fuse` off `$name` and put it on the functions that it calls with the arrays"
+            take `@fuse` off $name and put it on the functions that it calls with the arrays"
         )
     )
 end

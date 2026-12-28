@@ -142,7 +142,7 @@ end
     @test RegionIR.kind(scratch, RegionIR.defining_op(scratch, y)) == k"core.if"
 end
 
-@testset "a run of products and convolutions as IR" begin
+@testset "the launches of a run of products" begin
     host(T, dims...) = IRON.NPUArray{T, length(dims)}(nothing, zeros(T, dims...))
     lazy(f, args...) = Broadcast.broadcasted(f, args...)
     function layer(c, W, h, f)
@@ -160,112 +160,46 @@ end
         IRON.Statement(nothing, logits, IRON.MatMul(W3, h2), Any[]),
         layer(p, W3, h2, q -> IRON.column_softmax(unevaluated.(lazy(+, q, b3))).broadcast),
     ]
-    ir, arrays, numbers = IRON.record_run(ops)
-    RegionIR.verify(ir)
-    # The arrays are the arguments of the IR in the order they are first used,
-    # each once, and the numbers follow them.
+    # The arrays of a run are counted in the order they are first used, each
+    # once, and so are its numbers.
     arrays_of_run = (W1, x, b1, h1, W2, h2, W3, logits, b3, p)
-    @test length(arrays) == 10 && all(splat(===), zip(arrays, arrays_of_run))
-    @test numbers == Any[0.5f0]
-    @test [RegionIR.type(ir, a) for a in RegionIR.arguments(ir, RegionIR.ROOT)][[2, 4, 9, 12]] ==
-        [Arr{BFloat16, 2}, Arr{BFloat16, 1}, Arr{Float32, 2}, Float32]
-    kinds() = [string(RegionIR.kind(ir, op)) for op in RegionIR.ops(ir, RegionIR.ROOT)]
-    @test count(==("npu.matmul"), kinds()) == 4 == count(==("npu.store"), kinds())
-    # A product reads what the one before it stored, not the array it was.
-    products = [op for op in RegionIR.ops(ir, RegionIR.ROOT) if RegionIR.kind(ir, op) == k"npu.matmul"]
-    stored = RegionIR.defining_op(ir, RegionIR.operand(ir, products[2], :b))
-    @test RegionIR.kind(ir, stored) == k"npu.store" && IRON.array_position(ir, RegionIR.result(ir, stored)) == 4
-    @test RegionIR.attributes(ir, products[2]).size == (512, 512, N)
-
-    # A stage is a product, its function and the store, and has the function
-    # that was recorded for the expression.
-    @test IRON.fuse!(ir) == 4 && kinds() == [fill("npu.stage", 4); "core.return"]
-    RegionIR.verify(ir)
-    stages = IRON.stages(ir)
-    @test [IRON.stage_epilogue(ir, s) for s in stages] == [op.fused for op in ops]
-    @test all(s -> RegionIR.attributes(ir, s).producer === :matmul, stages)
-    positions(s) = [IRON.array_position(ir, v) for v in RegionIR.operands(ir, s) if RegionIR.type(ir, v) <: Arr]
-    @test positions.(stages) == [[1, 2, 3, 4], [5, 4, 3, 6], [7, 6, 8], [7, 6, 9, 10]]
-
-    info = IRON.stage_info(ir, stages[2])
-    @test info.producer === :matmul && info.fused === ops[2].fused && info.size == (512, 512, N)
+    reads, arrays, numbers = IRON.stage_reads(ops)
+    @test length(arrays) == 10 && all(splat(===), zip(arrays, arrays_of_run)) && numbers == Any[0.5f0]
+    # A stage has the function that was recorded for the expression, and
+    # knows which arrays and numbers of the run are its own.
+    info = reads[2].info
+    @test info.producer === :matmul && info.size == (512, 512, N)
     @test info.operands == (BFloat16, BFloat16) && info.out === BFloat16
     @test info.arrays == (5, 4, 6) && info.arguments == [3, -1]
-    @test IRON.stage_info(ir, stages[3]).arguments == Int[] && IRON.stage_info(ir, stages[3]).out === Float32
-
-    # Launches are consecutive stages that can share one. What a later launch
-    # reads of an earlier one is a result of that launch.
-    asked = Vector{Int}[]
-    launches = IRON.partition!(ir) do ir, members
-        push!(asked, [findfirst(==(s), stages) for s in members])
-        length(members) <= 2
-    end
-    RegionIR.verify(ir)
-    @test asked == [[1, 2], [1, 2, 3], [3, 4]]
-    @test kinds() == ["npu.launch", "npu.launch", "core.return"]
-    @test [IRON.stages(ir, RegionIR.region(ir, l, :body)) for l in launches] == [stages[1:2], stages[3:4]]
-    @test length(RegionIR.results(ir, launches[1])) == 1 && isempty(RegionIR.results(ir, launches[2]))
-    @test positions.(stages) == [[1, 2, 3, 4], [5, 4, 3, 6], [7, 6, 8], [7, 6, 9, 10]]
-    @test IRON.stage_info(ir, stages[4]).arrays == (7, 6, 10) && IRON.stage_info(ir, stages[2]).arguments == [3, -1]
+    @test reads[3].info.arguments == Int[] && reads[3].info.out === Float32 && reads[4].info.arrays == (7, 6, 10)
     # The stages of a launch count their arrays and numbers among its own,
     # those that are buffers of its design first.
-    local_stages, arrays, numbers = IRON.localize([IRON.stage_info(ir, s) for s in stages[1:2]])
+    local_stages, arrays, numbers = IRON.localize([read.info for read in reads[1:2]])
     @test arrays == [1, 2, 4, 5, 6, 3] && numbers == [1]
     @test [(s.arrays, s.arguments) for s in local_stages] == [((1, 2, 3), [6]), ((4, 3, 5), [6, -1])]
 
     # Tile kernels run it as one launch, each stage as a call of a kernel.
     let
-        run, found = IRON.run_ir(ops)
-        body_kinds(l) = [string(RegionIR.kind(run, op)) for op in RegionIR.ops(run, RegionIR.region(run, l, :body))]
-        @test map(body_kinds, found) == [[fill("nputile.stage", 4); "core.yield"]]
         given, values = IRON.run_slots(ops)
-        scheduled = IRON.launches_of(ops)
+        launches = IRON.launches_of(ops)
         @test all(splat(===), zip(given, arrays_of_run)) && values == Any[0.5f0]
-        @test [l.statements for l in scheduled] == [1:4] && only(scheduled).numbers == [1]
-        @test length(only(scheduled).tiles.stages) == 4 && only(scheduled).tiles.floats == [1]
+        @test [l.statements for l in launches] == [1:4] && only(launches).numbers == [1]
+        @test length(only(launches).tiles.stages) == 4 && only(launches).tiles.floats == [1]
         # The arrays of a call are those of its kernel's arguments among the
         # launch's: the destination, the operands and the vectors of the function.
-        @test only(scheduled).arrays == [1, 2, 4, 5, 6, 7, 8, 10, 3, 9]
-        @test [s.arrays for s in only(scheduled).tiles.stages] == [[3, 1, 2, 9], [5, 4, 3, 9], [7, 6, 5], [8, 6, 5, 10]]
+        @test only(launches).arrays == [1, 2, 4, 5, 6, 7, 8, 10, 3, 9]
+        @test [s.arrays for s in only(launches).tiles.stages] == [[3, 1, 2, 9], [5, 4, 3, 9], [7, 6, 5], [8, 6, 5, 10]]
+        @test only(launches).tiles.of == 1:4
     end
 
-    # The rules of the kinds.
-    problems(ir) = [issue.message for issue in RegionIR.verify(ir; throw = false)]
-    # A launch is of products or of convolutions, and none of its functions
-    # takes what an earlier stage of it stores.
+    # A tile kernel loads the arguments of a function as it loads the
+    # operands: where the stage before left them.
     v = host(BFloat16, 512, 1)
     dependent = [
         layer(v, W2, host(BFloat16, 512, 1), q -> lazy(BFloat16, q)),
         layer(h2, W2, h1, q -> lazy(BFloat16, lazy(+, q, v))),
     ]
-    together, = IRON.record_run(dependent)
-    IRON.fuse!(together)
-    IRON.partition!((ir, members) -> true, together)
-    @test any(contains("what an earlier stage of its launch stores"), problems(together))
-    # A tile kernel loads the arguments of a function as it loads the
-    # operands: where the stage before left them.
-    @test length(last(IRON.run_ir(dependent))) == 1
-    # The launches of an expression, as IR, without running them.
-    printed(f) = (io = IOBuffer(); IRON.@device_code_npu io = io f(); String(take!(io)))
-    shown = printed(() -> @fuse h1 .= fuse_relu.(W1 * x .+ b1))
-    @test occursin("npu.launch", shown) && occursin("nputile.stage", shown)
-    @test_throws "has no defined contents" Array(h1)
-    @test occursin("has no matrix products", printed(() -> nothing))
-    function with(build, types...)
-        ir = RegionIR.IR(Any[Nothing, types...])
-        RegionIR.setlayer!(ir, NPUTypes())
-        b = RegionIR.Builder(ir)
-        build(b, RegionIR.arguments(ir, RegionIR.ROOT)[2:end]...)
-        RegionIR.return!(b, RegionIR.Literal(nothing))
-        return problems(ir)
-    end
-    M, V = Arr{BFloat16, 2}, Arr{Float32, 2}
-    product!(b, x, y; type = V) = RegionIR.value!(b, k"npu.matmul", x, y; type, attributes = (; size = (1, 1, 1), turned = false))
-    @test isempty(with((b, x, y, c) -> RegionIR.value!(b, k"npu.store", product!(b, x, y), c; type = V), M, M, V))
-    @test occursin("multiplied as one element type", only(with((b, x, y) -> product!(b, x, y), M, Arr{Int8, 2})))
-    @test occursin("is an $V", only(with((b, x, y) -> product!(b, x, y; type = M), M, M)))
-    @test occursin("is not stored into", only(with((b, x, y, c) -> RegionIR.value!(b, k"npu.store", product!(b, x, y), c; type = V), M, M, M)))
-    @test occursin("a convolution of two", only(with((b, x, w) -> RegionIR.value!(b, k"npu.conv", x, w; type = V, attributes = (; size = ())), M, M)))
+    @test length(IRON.launches_of(dependent)) == 1
 end
 
 @testset "stages as calls of tile kernels" begin
@@ -293,29 +227,6 @@ end
         launch.tiles === nothing ? nothing : [(s.kernel.f, constant(s), s.grid) for s in launch.tiles.stages]
             for launch in launches(statements)
     ]
-
-    # The rules of `nputile.stage`: a call of an analyzed kernel has its
-    # arguments and the extents of its grid, and one whose kernel is yet to be
-    # made from a template may have tile sizes after them.
-    function stage_problems(; kernel, template = nothing, arguments = 2, axes = 1, stores = (1,), operands = 3, results = 1)
-        ir = RegionIR.IR(Any[Nothing, Arr{BFloat16, 2}, Arr{BFloat16, 2}])
-        RegionIR.setlayer!(ir, NPUTypes())
-        b = RegionIR.Builder(ir)
-        y, x = RegionIR.arguments(ir, RegionIR.ROOT)[2:end]
-        given = Any[y, x, map(RegionIR.Literal, fill(4, operands - 2))...]
-        RegionIR.add!(
-            b, k"nputile.stage", given...; types = ntuple(Returns(Arr{BFloat16, 2}), results),
-            attributes = (; kernel, template, arguments, axes, stores),
-        )
-        RegionIR.return!(b, RegionIR.Literal(nothing))
-        return [issue.message for issue in RegionIR.verify(ir; throw = false)]
-    end
-    @test isempty(stage_problems(; kernel = UInt(1)))
-    @test occursin("has 4 operands", only(stage_problems(; kernel = UInt(1), operands = 4)))
-    @test isempty(stage_problems(; kernel = nothing, template = IRON.fused_columns!, operands = 5))
-    @test occursin("an analyzed kernel, or the function", only(stage_problems(; kernel = nothing)))
-    @test occursin("among its arguments", only(stage_problems(; kernel = UInt(1), stores = (3,))))
-    @test occursin("a result for every array", only(stage_problems(; kernel = UInt(1), results = 2)))
 
     # The forms of a dense layer, the one to prefer first: tiles of 64 rows,
     # the columns that leave each core one, and the weights in parts where a

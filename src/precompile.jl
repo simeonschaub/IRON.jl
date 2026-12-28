@@ -79,7 +79,7 @@ function precompile_tile_kernels(array, lazy)
         end
     end
     empty_plans!()
-    foreach(empty!, (FUSED_KERNELS, TILE_KERNELS, INTERNED_KERNELS, KERNELS_BY_ID, CORE_PLANS, KERNELS_FIT, PLANNED_DESIGNS))
+    forget_kernels!(; identities = true)
     return nothing
 end
 
@@ -130,7 +130,7 @@ function tile_workload()
         end
     end
     # The kernels and plans are of the session that precompiled.
-    foreach(empty!, (FUSED_KERNELS, KERNELS_FIT, TILE_KERNELS, KERNELS_BY_ID, INTERNED_KERNELS, CORE_PLANS, PROGRAM_BYTES))
+    forget_kernels!(; identities = true)
     # So is what the layers above recorded.
     forget_fused!()
     return nothing

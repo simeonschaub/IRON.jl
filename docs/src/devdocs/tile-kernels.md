@@ -48,15 +48,6 @@ A kernel's IR is Julia code with these operations in it:
 | `nputile.move` | `tile`, `into...` | | the result of a broadcast: `tile`, which it was computed in, or the memory of one of its operands `into` |
 | `nputile.carry` | `tile`, `into` | | what a loop keeps of `tile` for its next iteration, in the tile `into` that the iteration started with |
 
-A launch of `@fuse` has one more, for a stage that a tile kernel runs (see
-`src/fuse/tiles.jl`):
-
-| kind | operands | attributes | result |
-|:--|:--|:--|:--|
-| `nputile.stage` | the arguments of the kernel that a launch gives it, then the extents of the grid | `kernel`, `template`, `arguments`, `axes`, `stores` | the arrays it stores, as they are after it |
-
-`kernel` is the `id` of an analyzed kernel (`kernel_of`).
-
 How the language maps to the operations:
 
 - `muladd(a, b, c)` and `a * b` are `nputile.mac` into a copy of `c`: one

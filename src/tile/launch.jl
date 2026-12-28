@@ -301,7 +301,7 @@ array_arguments(call::TileCall) = NPUArray[a for a in call.args if a isa NPUArra
 A stage of a launch: the analyzed `kernel`, its `grid`, the values of its
 integer arguments in order, and which of the arrays of the launch its array
 arguments are. It is what a launch is made from, whichever front end the stage
-comes from: a [`TileCall`](@ref), or an `nputile.stage` of a program.
+comes from: a [`TileCall`](@ref), or a stage of `@fuse`.
 """
 struct TileStage
     kernel::TileKernel

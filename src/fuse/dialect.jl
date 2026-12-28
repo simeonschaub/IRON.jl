@@ -69,15 +69,6 @@ function check_pool(ir::RegionIR.IR, op::RegionIR.Op)
     return RegionIR.attributes(ir, op).window >= 1 ? String[] : ["a pooling window has at least one element"]
 end
 
-# A sum of products has two more operands and one more size, along K, for every
-# term that is added.
-function check_matmul(ir::RegionIR.IR, op::RegionIR.Op)
-    more = length(RegionIR.operands(ir, op, :more))
-    shape = RegionIR.attributes(ir, op).size
-    return (iseven(more) && length(shape) == 3 + more ÷ 2) ? String[] :
-        ["a product has the sizes (M, K, N) and, for every term added to it, two operands and its size along K"]
-end
-
 function check_narrow(ir::RegionIR.IR, op::RegionIR.Op)
     shift = RegionIR.operand(ir, op, :shift)
     return (shift isa RegionIR.Literal && shift.value isa Integer && 0 <= shift.value < 32) ? String[] :
@@ -93,73 +84,6 @@ const MAP_OWNER = RegionIR.RegionOwner(;
     applied = (ir, op) -> RegionIR.regions(ir, op),
 )
 
-# The body of an `npu.stage` takes the operands of the stage as its arguments, so
-# that a stage is the same IR wherever it stands, and yields the array it stores.
-const STAGE_OWNER = RegionIR.RegionOwner(;
-    entry_successors = (ir, op) -> (RegionIR.entry(only(RegionIR.regions(ir, op))),),
-    entry_operands = (ir, op, t) -> 1:length(RegionIR.operands(ir, op)),
-    region_successors = (ir, op, r) -> (RegionIR.completion(op),),
-)
-
-# The body of an `npu.launch` is its stages in order. It yields the arrays that
-# are read after the launch.
-const LAUNCH_OWNER = RegionIR.RegionOwner(;
-    entry_successors = (ir, op) -> (RegionIR.entry(only(RegionIR.regions(ir, op))),),
-    region_successors = (ir, op, r) -> (RegionIR.completion(op),),
-)
-
-# Whether `op` is a matrix product or a convolution.
-is_producer(ir::RegionIR.IR, op::RegionIR.Op) = RegionIR.kind(ir, op) in (k"npu.matmul", k"npu.conv")
-
-function check_stage(ir::RegionIR.IR, op::RegionIR.Op)
-    body = RegionIR.region(ir, op, :body)
-    problems = String[]
-    producers = count(x -> is_producer(ir, x), RegionIR.ops(ir, body))
-    producers == 1 || push!(problems, "a stage has one matrix product or convolution, not $producers")
-    stores = RegionIR.Op[x for x in RegionIR.ops(ir, body) if RegionIR.kind(ir, x) == k"npu.store"]
-    yields = RegionIR.terminator(ir, body)
-    (
-        length(stores) == 1 && yields !== nothing &&
-            collect(RegionIR.operands(ir, yields)) == Any[RegionIR.result(ir, only(stores))]
-    ) || push!(problems, "a stage stores one array, which is what it yields")
-    return problems
-end
-
-function check_launch_body(ir::RegionIR.IR, op::RegionIR.Op)
-    body = RegionIR.region(ir, op, :body)
-    stages = RegionIR.Op[x for x in RegionIR.ops(ir, body) if !RegionIR.isterminator(RegionIR.kind(ir, x))]
-    # Calls of tile kernels are checked as those. What the host packs for
-    # them before the launch is none of what the launch stores.
-    if !isempty(stages) && all(x -> RegionIR.kind(ir, x) in (k"nputile.stage", k"npu.conv_weights"), stages)
-        stored = Set{Any}()
-        for x in stages
-            if RegionIR.kind(ir, x) == k"npu.conv_weights"
-                any(in(stored), RegionIR.operands(ir, x)) &&
-                    return ["the weights of a convolution are packed before its launch, from what no stage of it stores"]
-            else
-                union!(stored, RegionIR.results(ir, x))
-            end
-        end
-        return String[]
-    end
-    (!isempty(stages) && all(x -> RegionIR.kind(ir, x) == k"npu.stage", stages)) ||
-        return ["a launch is made of stages"]
-    allequal(RegionIR.attributes(ir, x).producer for x in stages) ||
-        return ["the stages of a launch are all matrix products or all convolutions"]
-    # The arguments of the functions are gathered before the launch.
-    stored = Set{Any}(RegionIR.result(ir, x) for x in stages)
-    for stage in stages
-        inner = RegionIR.region(ir, stage, :body)
-        given = Dict{Any, Any}(zip(RegionIR.arguments(ir, inner), RegionIR.operands(ir, stage)))
-        for x in RegionIR.ops(ir, inner)
-            RegionIR.kind(ir, x) == k"npu.argument" || continue
-            get(given, RegionIR.operand(ir, x, :x), nothing) in stored &&
-                return ["a function takes as an argument what an earlier stage of its launch stores"]
-        end
-    end
-    return String[]
-end
-
 """
     register_npu_dialect!()
 
@@ -173,19 +97,6 @@ is loaded.
 | `npu.reduce_cols` | `x` | `op` | `max` or `+` over each column: one row |
 | `npu.pool` | `x` | `window` | the largest of each `window x window` elements |
 | `npu.narrow` | `x`, `shift` | | `Int32` shifted, rounded and saturated to `Int8` |
-
-and of a run of statements, in which the arrays are the arguments
-of the IR (see `launch.jl`):
-
-| Kind | Operands | Attributes | Result |
-|---|---|---|---|
-| `npu.matmul` | `a`, `b`, `more...` | `size`: `(M, K, N)`, then `K` of each added term, and whether the transpose of `a` is the factor, `turned` | the product, with the products of the pairs in `more` added, of the accumulation type |
-| `npu.conv` | `x`, `w` | `size`: those of `x` and `w`, and `flipped` | the convolution, of `Float32` |
-| `npu.argument` | `x` | `index` | `x` as input `index` of the function of its stage |
-| `npu.conv_weights` | `w`, `arguments...` | `kernel`, `flipped` | the kernels `w` and the arguments of the function of a convolution as the host packs them for the cores of `kernel`, a matrix of `BFloat16` |
-| `npu.store` | `value`, `dest` | | the array `dest` once it holds `value` |
-| `npu.stage` | `inputs...` | `producer`, `fused` | what its body stores: a product or convolution, a function of it, and the store |
-| `npu.launch` | | | the arrays its stages store that are read after it |
 """
 function register_npu_dialect!()
     RegionIR.register_kind!(:npu, :input; results = 1, attributes = [:index => Int], summary = PURE)
@@ -203,26 +114,6 @@ function register_npu_dialect!()
     )
     RegionIR.register_kind!(
         :npu, :narrow; operands = [:x, :shift], results = 1, summary = PURE, check = check_narrow,
-    )
-    RegionIR.register_kind!(
-        :npu, :matmul; operands = [:a, :b, Symbol("more...")], results = 1,
-        attributes = [:size => Tuple, :turned => Bool], summary = PURE, check = check_matmul,
-    )
-    RegionIR.register_kind!(:npu, :conv; operands = [:x, :w], results = 1, attributes = [:size => Tuple], summary = PURE)
-    RegionIR.register_kind!(:npu, :argument; operands = [:x], results = 1, attributes = [:index => Int], summary = PURE)
-    RegionIR.register_kind!(
-        :npu, :conv_weights; operands = [:w, Symbol("arguments...")], results = 1,
-        attributes = [:kernel => Any, :flipped => Bool], summary = PURE,
-    )
-    # It writes, which is the default of a kind.
-    RegionIR.register_kind!(:npu, :store; operands = [:value, :dest], results = 1)
-    RegionIR.register_kind!(
-        :npu, :stage; operands = [Symbol("inputs...")], results = 1,
-        attributes = [:producer => Symbol, :fused => Any], regions = [:body], owner = STAGE_OWNER, check = check_stage,
-    )
-    RegionIR.register_kind!(
-        :npu, :launch; results = -1, regions = [:body], owner = LAUNCH_OWNER,
-        check = check_launch_body,
     )
     return nothing
 end
@@ -242,29 +133,7 @@ function type_problem(ir::RegionIR.IR, op::RegionIR.Op)
     type(v) = RegionIR.type(ir, v)
     operand(name) = type(RegionIR.operand(ir, op, name))
     result() = type(RegionIR.result(ir, op))
-    if k == k"npu.matmul"
-        A, B = operand(:a), operand(:b)
-        (A <: Arr{<:Any, 2} && B <: Arr{<:Any, 2}) || return "a matrix product is of two matrices, not of a $A and a $B"
-        T = operand_family(array_eltype(A))
-        operand_family(array_eltype(B)) === T ||
-            return "the matrices of a product are multiplied as one element type; got $(array_eltype(A)) and $(array_eltype(B))"
-        result() === Arr{acctype(T), 2} || return "a product of $T matrices is an $(Arr{acctype(T), 2}), not a $(result())"
-        for (i, x) in enumerate(RegionIR.operands(ir, op, :more))
-            type(x) === (isodd(i) ? A : B) ||
-                return "the terms of a sum of products have operands of the same types, $A and $B; got a $(type(x))"
-        end
-    elseif k == k"npu.conv"
-        (operand(:x) === operand(:w) === Arr{BFloat16, 4} && result() === Arr{Float32, 4}) ||
-            return "a convolution of two $(Arr{BFloat16, 4}) is an $(Arr{Float32, 4})"
-    elseif k == k"npu.argument"
-        operand(:x) === result() || return "an argument of a function is the $(operand(:x)) it is given as"
-    elseif k == k"npu.conv_weights"
-        (operand(:w) === Arr{BFloat16, 4} && result() === Arr{BFloat16, 2}) ||
-            return "the kernels of a convolution, an $(Arr{BFloat16, 4}), are packed into an $(Arr{BFloat16, 2})"
-    elseif k == k"npu.store"
-        (operand(:value) === operand(:dest) === result()) ||
-            return "a $(operand(:value)) is not stored into a $(operand(:dest))"
-    elseif k == k"npu.reduce_cols"
+    if k == k"npu.reduce_cols"
         (operand(:x) === Arr{Float32, 2} && result() === Arr{Float32, 2}) ||
             return "the columns of an $(Arr{Float32, 2}) are reduced, not of a $(operand(:x))"
     elseif k == k"npu.pool"

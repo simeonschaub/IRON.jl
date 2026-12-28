@@ -209,22 +209,25 @@ element type it stores), and its operations become code of the cores.
 `show` prints an `Epilogue` as an expression of `x`, the product, and `a1`,
 `a2`, ..., the arguments: `Epilogue(BFloat16(relu(+(x, a1))))` for the layer.
 
-## Statements and the IR of a run
+## Statements and the launches of a run
 
 The planner of products makes a [`Statement`](@ref) of each stage it was
 given (`stage_statements`): `matmul_statement` and `conv_statement` check the
 destination and return the destination, the lazy product, the `Epilogue` (or
 `nothing`) and its arguments.
 
-[`@device_code_npu`](@ref) collects the statements of every list in place of
-launching it, and prints their IR. The same switch gives the statements of a
-function without running it:
+`IRON.LISTS_ONLY` gives the lists of stages of a function without running
+it, and so its statements:
 
 ```julia
 function statements_of(f, args...)
-    collected = Any[]
-    Base.ScopedValues.with(() -> f(args...), IRON.DEVICE_CODE => collected)
-    return IRON.Statement[s for run in collected if run isa Vector{IRON.Statement} for s in run]
+    lists = IRON.LISTS_ONLY[] = Any[]
+    try
+        f(args...)
+    finally
+        IRON.LISTS_ONLY[] = nothing
+    end
+    return IRON.Statement[IRON.stage_statement(dest, x) for stages in lists for (dest, x) in stages]
 end
 
 statements = statements_of(classify!, p, h, x, W1, b1, W2, b2)
@@ -244,68 +247,25 @@ the entry of the list keeps (`planned_run`):
    stages below). A stage that no tile kernel computes is an error that says
    why (`launch_refusal`).
 
-[`run_ir`](@ref) shows the same as IR, which is what `@device_code_npu`
-prints. It decides nothing: it takes the launches and calls of `planned_run`.
-
-1. [`record_run`](@ref) makes the arrays of the run the arguments of the IR,
-   followed by the numbers. Every statement becomes an `npu.matmul` or
-   `npu.conv`, a copy of the operations of its function, and an `npu.store`.
-   An operation that reads an array after a store into it takes the value of
-   the store.
-2. [`fuse!`](@ref) wraps every product with the operations of its function and
-   its store in an `npu.stage`. What the stage reads from outside becomes its
-   operands and the arguments of its body, so a stage is the same IR wherever
-   it stands.
-3. [`partition!`](@ref) groups the stages of each launch into an `npu.launch`.
-4. [`lower_stage!`](@ref) replaces each stage by its calls of tile kernels,
-   `nputile.stage`s.
-
-`RegionIR.verify` then checks the result against the rules of the dialect. A
-problem here is a bug in IRON, not in the user's program. The lines of the
-`npu` operations after the second pass:
-
-```julia
-outline(ir) = foreach(println, filter(contains(r"npu\.\w+ "), split(sprint(show, MIME"text/plain"(), ir), '\n')))
-```
+[`@device_code_npu`](@ref) prints the launches of every list in place of
+running it ([`plan_text`](@ref)), for the stages of every planner. It builds
+no design:
 
 ```julia-repl
-julia> ir, = IRON.record_run(statements); IRON.fuse!(ir);
-
-julia> outline(ir)
-  #29: %40 = npu.stage %2, %3, %4, %5 {producer = :matmul, fused = 0x45547d02f687cc10} :: Arr{BFloat16, 2} {
-      %9 = npu.matmul %41, %42 {size = (512, 784, 1024)} :: Arr{Float32, 2}
-      %10 = npu.argument %43 {index = 2} :: Arr{BFloat16, 1}
-      #3: %11 = npu.map %9, %10 {bcast = (:elem, :row)} :: Arr{BFloat16, 2} {
-      %17 = npu.store %11, %44 :: Arr{BFloat16, 2}
-  #31: %45 = npu.stage %6, %40, %7, %8 {producer = :matmul, fused = 0x653d2e622c6935ad} :: Arr{Float32, 2} {
-      %18 = npu.matmul %46, %47 {size = (10, 512, 1024)} :: Arr{Float32, 2}
-      %19 = npu.argument %48 {index = 2} :: Arr{BFloat16, 1}
-      #11: %20 = npu.map %18, %19 {bcast = (:elem, :row)} :: Arr{Float32, 2} {
-      %24 = npu.reduce_cols %20 {op = max} :: Arr{Float32, 2}
-      #15: %25 = npu.map %20, %24 {bcast = (:elem, :col)} :: Arr{Float32, 2} {
-      %31 = npu.reduce_cols %25 {op = +} :: Arr{Float32, 2}
-      #21: %32 = npu.map %31 {bcast = (:col,)} :: Arr{Float32, 2} {
-      #24: %35 = npu.map %25, %32 {bcast = (:elem, :col)} :: Arr{Float32, 2} {
-      %39 = npu.store %35, %49 :: Arr{Float32, 2}
+julia> IRON.@device_code_npu classify!(p, h, x, W1, b1, W2, b2)
+launch 1:
+  stage 1 at REPL[4]:2: a4 = BFloat16.(relu.((a1 * a2) .+ a3))
+    a1 512 x 784 BFloat16, a2 784 x 1024 BFloat16, a3 512 BFloat16 -> a4 512 x 1024 BFloat16
+    `fused_bands_groups!` for tiles (64, 32, 64, 60) on a grid of 4 x 8
+  stage 2 at REPL[4]:3: a7 = softmax((a5 * a4) .+ a6; dims = 1)
+    a5 10 x 512 BFloat16, a4 512 x 1024 BFloat16 (of stage 1), a6 10 BFloat16 -> a7 10 x 1024 Float32
+    `fused_columns_parts!` for tiles (32, 32, 64, 32, 64) on a grid of 32
 ```
 
-The finished IR, which [`@device_code_npu`](@ref) prints as well:
-
-```julia-repl
-julia> first(IRON.run_ir(statements))
-IR ^1(%1::Nothing, %2::Arr{BFloat16, 2}, %3::Arr{BFloat16, 2}, %4::Arr{BFloat16, 1}, %5::Arr{BFloat16, 2}, %6::Arr{BFloat16, 2}, %7::Arr{BFloat16, 1}, %8::Arr{Float32, 2}) {
-  #33: npu.launch {
-    ^9:
-      %50 = nputile.stage %5, %2, %3, 13, 8, %4, 4, 8 {kernel = 0x0000000000000068, template = nothing, arguments = 6, axes = 2, stores = (1,)} :: Arr{BFloat16, 2}
-      %51 = nputile.stage %8, %6, %50, 8, %7, 32 {kernel = 0x0000000000000069, template = nothing, arguments = 5, axes = 1, stores = (1,)} :: Arr{Float32, 2}
-      core.yield
-  }
-  core.return nothing
-}
-```
-
-Both layers are one launch: the second stage reads `%50`, what the first
-stores, through its host buffer.
+Both layers are one launch: the second stage reads `a4`, what the first
+stores, through its host buffer. The arrays are named in the order the list
+first reads or stores them. A launch with other kernels than the one before
+needs another design, which the NPU loads before it runs (see `load_time`).
 
 **Stale contents.** The stages of a launch run one after another on the
 buffers themselves, so a stage reads what the ones before it stored. What the
@@ -344,7 +304,7 @@ are the reference. In outline:
   many columns, and over bands of the weights, for few; both load weights that
   are too wide for a core in parts. Operands in low precision and `Int8` use
   the same templates. A convolution is one kernel, whose weights the host
-  packs before the launch (`npu.conv_weights`).
+  packs before the launch ([`PackedWeights`](@ref)).
 - The kernel of a product is its template with the code of the stage's
   function where the template calls [`stage_column!`](@ref)
   ([`fused_kernel`](@ref)). Kernels with the same code are one. The numbers of

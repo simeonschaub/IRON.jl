@@ -16,9 +16,13 @@ using NNlib: relu
 
 host(T, dims...) = NPUArray{T, length(dims)}(nothing, zeros(T, dims...))
 function statements_of(f, args...)
-    collected = Any[]
-    Base.ScopedValues.with(() -> f(args...), IRON.DEVICE_CODE => collected)
-    return IRON.Statement[s for run in collected if run isa Vector{IRON.Statement} for s in run]
+    lists = IRON.LISTS_ONLY[] = Any[]
+    try
+        f(args...)
+    finally
+        IRON.LISTS_ONLY[] = nothing
+    end
+    return IRON.Statement[IRON.stage_statement(dest, x) for stages in lists for (dest, x) in stages]
 end
 lazy(f, args...) = Broadcast.broadcasted(f, args...)
 
@@ -161,22 +165,21 @@ grid by keyword; without them `IRON.tile_call` takes those of
 function IRON.choices(op::Added, dest::NPUArray, f::IRON.StageFunction, asked::IRON.Asked)
     found = IRON.StageChoice[]
     for rows in (32, 16)
-        (size(op, 1) % rows == 0 && rows * 16 * 4 <= asked.bytes) || continue
+        size(op, 1) % rows == 0 || continue
         columns = cld(size(op, 2), 16)
         call = IRON.tile_call(added!, (dest, op.a, op.b, f, nt.Constant((rows, 16))); grid = (columns,))
-        push!(found, IRON.StageChoice(IRON.TileCall[call]; more = (; rows)))
+        push!(found, IRON.StageChoice(IRON.TileCall[call]))
     end
     return found
 end
 ```
 
 [`IRON.Asked`](@ref) is what the planner asks of every stage of the launch it
-tries (tiles of at most `asked.bytes`, whether the stage is `alone`); an empty
-vector says that there is no kernel for it, which is an error that names what
-was asked. A choice may also give its own estimate (`seconds`, by default
-[`IRON.stream_time`](@ref) of the arrays of its calls), arrays `between` its
-calls, which every run makes anew, and a step `prepare` on the host before
-every run.
+tries (whether the stage is `alone`); an empty vector says that there is no
+kernel for it, which is an error that names what was asked. A choice may also
+give arrays `between` its calls, which every run makes anew. An estimate of
+its own, or a step on the host before every run, is not something a choice
+can give yet.
 
 **Arrays of one buffer.** A stage may store into an array that it reads. A
 broadcast without an operation does so in place; for an operation the planner
@@ -227,7 +230,7 @@ places to touch, with `npu.pool` as the model:
 
 ## A new kind of producer
 
-Products and convolutions share the statements, the IR of a run, the schedule and
+Products and convolutions share the statements, the launches of a run and
 the plan cache. A kind of producer supplies the rest through these functions
 (see [`Statement`](@ref)); `src/linalg/plan.jl` and `src/nn/plan.jl` are the
 two sets of them, and `fused_stages` (`src/fuse/tiles.jl`) has a branch for
@@ -238,11 +241,10 @@ each kind, which gives the calls of its tile kernels:
 | `producer_kind(lazy)` | a `Symbol`, the `producer` of its stages |
 | `producer_name(lazy)` | what error messages call it |
 | `producer_operands(lazy)` | its two arrays |
-| `producer_shape(lazy)` | the `size` attribute of its operation |
+| `producer_shape(lazy)` | the sizes of its stage (`StageInfo.size`) |
 
-The shared code also names the two kinds in `src/fuse/dialect.jl` (the kind,
-its type rule, `is_producer`), `src/fuse/launch.jl` (`record_run`, `fuse!`,
-`localize`) and `src/fuse/record.jl` (`Expression`, `find_producer`,
+The shared code also names the two kinds in `src/fuse/launch.jl`
+(`stage_reads`) and `src/fuse/record.jl` (`Expression`, `find_producer`,
 `record_value!`, `trace!`, `body_leaf!`).
 
 ## A new verifier rule
@@ -250,7 +252,7 @@ its type rule, `is_producer`), `src/fuse/launch.jl` (`record_run`, `fuse!`,
 Choose the place by what the rule reads:
 
 - One operation, its attributes and the shape of its regions: the `check`
-  function of its kind (`check_map`, `check_stage`, `check_launch_body` in
+  function of its kind (`check_map`, `check_narrow` in
   `src/fuse/dialect.jl`). It returns a vector of messages, empty if the
   operation is in order. Nested regions may not be verified yet when it runs.
 - The types of operands and results: a branch of `type_problem`, which returns
@@ -259,10 +261,9 @@ Choose the place by what the rule reads:
   These are answers of `fits_launch`.
 
 A rule that the user can break needs an earlier check with a message about the
-user's expression, because `run_ir` verifies after the passes and a
-`VerifierError` names operations of the IR. Test a rule on IR built by hand
-and verified with `throw = false`, as "the npu dialect" and "a run of products
-and convolutions as IR" in `test/fuse.jl` do.
+user's expression, because a `VerifierError` names operations of the IR. Test
+a rule on IR built by hand and verified with `throw = false`, as "the npu
+dialect" in `test/fuse.jl` does.
 
 ## Caches and what invalidates them
 
@@ -329,9 +330,7 @@ overview does. For tile kernels, use the `@device_code_*` macros that
 | the statements of a function, without launching | `statements_of(f, args...)` from the setup above |
 | the function of a statement | `statement.fused`, and its IR `statement.fused.ir` |
 | the recording of one expression | `IRON.record_expression(Broadcast.instantiate(bc))` |
-| the IR of a run before the passes | `IRON.record_run(statements)[1]` |
-| the IR after each pass | `IRON.fuse!(ir)`, then `IRON.partition!(shares, ir)`; `IRON.run_ir(statements)` does all of it with the launches of the run, and verifies |
-| the launches and their stages | `IRON.launches_of(statements)` |
+| the launches and their stages | `IRON.launches_of(statements)`; as text, `IRON.@device_code_npu f(args...)` |
 | the structured code of one Julia function | `IRON.structured_call(Tuple{typeof(f), Vec{16, Float32}})[1]` |
 | the MLIR | `IRON.generate_mlir(program)`; with `canonicalize = false`, as the kernel compiler emitted it |
 | the host's transfers | `IRON.generate_sequence(program)` |
@@ -351,7 +350,6 @@ Where an error comes from tells which step failed:
 |---|---|---|
 | `@fuse: ...`, when the macro is expanded | `check_expression` (`src/linalg/fusion.jl`) | a `return` or a nested assignment that the rewritten expression cannot keep |
 | `IRON: ... cannot be fused ...`, `IRON: cannot fuse ...` and messages about vectors, sizes and element types, at the statement | recording (`src/fuse/record.jl`, `fuse`, `fuse_conv`, `matmul_statement`, `conv_statement`) | the expression is not something the cores compute |
-| `VerifierError`, at the flush | `RegionIR.verify` in `run_ir` | the IR of the run breaks a rule of the dialect: a bug in IRON |
 | `IRON: the NPU does not compute ...`, at the flush | `planned_run` (`src/fuse/launch.jl`), with the reason from `launch_refusal` | tile kernels have no kernel for a stage, or none that fits a core; the message says which |
 | [`KernelError`](@ref), at the flush | the kernel compiler in `generate_mlir` | a fused function, or a template, is not code a core can run; the message has the source line |
 | ```IRON: `aiecc ...` failed```, with the end of its output and the path of the log | `run_tool` (`src/compiler/aiecc.jl`) | placement, routing or the compilation of a core failed |
@@ -388,7 +386,7 @@ most of them no toolchain.
 | `test/elementwise.jl` | the functions of numbers on the lanes of a `Vec`: what they lower to and what is rejected |
 | `test/loops.jl` | the loops and branches of a kernel |
 | `test/dataflow.jl` | programs of several workers, links, access patterns of DMAs, the runtime sequence |
-| `test/fuse.jl` | the kinds and type rules of the dialect, structural hashing and `RegionIR.inline!`, the IR of a run, `fuse!`, `partition!`, `schedule` |
+| `test/fuse.jl` | the kinds and type rules of the dialect, structural hashing and `RegionIR.inline!`, the launches of a run |
 | `test/linalg.jl` | the macro, recording and its errors, the core code of products, softmax, `Int8` and low-precision operands, plans and redefinitions |
 | `test/conv.jl` | convolutions: `conv` and `maxpool`, recording, weights, their launches on tile kernels |
 | `test/shapes.jl` | runtime sequences on another program's design, checkpoints, the distance of lock instructions |

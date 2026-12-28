@@ -223,7 +223,8 @@ on `arrays`, the arrays of the stages by identity. `fresh` are the places of
 arrays that every run of the launch makes anew (results between its calls),
 `floats` the numbers of the list of stages that the `Float32` arguments of the
 calls are, in order, 0 for one that is sent as zero, and `checks` for every stage of the list the places of
-the arrays it reads and of the one it stores.
+the arrays it reads and of the one it stores. `of` says for every call which
+stage it is of, counted among the stages that the planner was given.
 
 `own` is `nothing` for a launch on a design of its kernels. A planner that
 has a design of its own, or a step on the host before every run, gives a
@@ -240,6 +241,7 @@ struct PlannedLaunch
     checks::Vector{Tuple{Vector{Int}, Int}}
     apart::Bool
     own::Any
+    of::Vector{Int}
 end
 
 """
@@ -354,6 +356,22 @@ end
 # knows of one more set of kernels that does not fit.
 const PLAN_ATTEMPTS = 16
 
+# The launches that the planners of the `runs` of `stages` make of them (see
+# `stage_runs`), in order, and for each how many stages of the list precede
+# those its planner was given. `nothing` if one of the planners has none here.
+function planned_launches(stages, runs)
+    planned, preceding = PlannedLaunch[], Int[]
+    before = 0
+    for (p, range) in runs
+        made = plan_stages(p, stages[range], before)
+        made === nothing && return nothing
+        append!(planned, made)
+        append!(preceding, fill(first(range) - 1, length(made)))
+        before += sum(((_, x),) -> length(stage_numbers(x)), stages[range]; init = 0)
+    end
+    return planned, preceding
+end
+
 """
     ready_launches(stages) -> Union{Nothing, Vector{ReadyLaunch}}
 
@@ -371,14 +389,9 @@ function ready_launches(stages)
     runs = stage_runs(stages)
     local unfit::PlannedLaunch
     for _ in 1:PLAN_ATTEMPTS
-        planned = PlannedLaunch[]
-        before = 0
-        for (p, range) in runs
-            made = plan_stages(p, stages[range], before)
-            made === nothing && return nothing
-            append!(planned, made)
-            before += sum(((_, x),) -> length(stage_numbers(x)), stages[range]; init = 0)
-        end
+        planned = planned_launches(stages, runs)
+        planned === nothing && return nothing
+        planned = first(planned)
         if length(runs) > 1
             joint = joined(planned)
             joint === nothing || return ReadyLaunch[joint]

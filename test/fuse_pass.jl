@@ -977,10 +977,7 @@ Base.size(p::PassChosen) = size(p.a)
 function IRON.choices(p::PassChosen, dest::NPUArray, f::IRON.StageFunction, asked::IRON.Asked)
     size(p, 1) == 16 || return IRON.StageChoice[]
     call(columns) = IRON.tile_call(pass_added!, (dest, p.a, f); grid = (cld(size(p, 2), columns),))
-    return [
-        IRON.StageChoice(IRON.TileCall[call(columns)]; seconds = design -> length(design.choices) * columns * 1.0e-6, more = (; columns))
-            for columns in (32, 16) if columns * 64 <= asked.bytes
-    ]
+    return IRON.StageChoice[IRON.StageChoice(IRON.TileCall[call(columns)]) for columns in (asked.alone ? (32, 16) : ())]
 end
 @fuse pass_chosen(a) = BFloat16.(PassChosen(a, true))
 
@@ -990,25 +987,14 @@ end
     dest, x = only(only(lists))
     choice = only(IRON.stage_choices(dest, x))
     call = only(choice.calls)
-    @test IRON.written_kernel(call.f) === pass_added! && call.grid == (2,) && isempty(choice.between) && choice.placement === nothing
+    @test IRON.written_kernel(call.f) === pass_added! && call.grid == (2,) && isempty(choice.between)
     @test all(splat(===), zip(IRON.array_arguments(call), (dest, a, b, bias))) && length(IRON.array_arguments(call)) == 4
-    # The default estimate: the bytes of the direction that has more of them,
-    # over the streams of the columns that the grid of 2 uses.
-    bytes = 16 * 32 * 2
-    @test IRON.seconds(choice, IRON.LaunchDesign([choice])) == IRON.stream_time(2 * bytes + sizeof(bias), bytes, 2)
-    @test IRON.stream_time(0, 0) == IRON.STAGE_FIXED_TIME && IRON.stream_time(2 * bytes, 0) > IRON.stream_time(bytes, 0)
-    @test IRON.stream_time(bytes, 2 * bytes) == IRON.stream_time(2 * bytes, bytes) == IRON.stream_time(2 * bytes, 0, 100)
-    @test IRON.stream_time(8 * bytes, 0, 2) - IRON.STAGE_FIXED_TIME ≈ 4 * (IRON.stream_time(8 * bytes, 0) - IRON.STAGE_FIXED_TIME)
-    @test isempty(IRON.common(PassAdded, Any[(dest, IRON.operation_of(x), nothing)], [choice]))
 
-    # Choices of an operation's own, in its order, with an estimate that
-    # depends on the launch, and what the planner asks.
+    # Choices of an operation's own, in its order.
     _, lists = pass_lists(() -> pass_chosen(a))
     dest, x = only(only(lists))
     found = IRON.stage_choices(dest, x)
-    @test map(c -> c.more.columns, found) == [32, 16] && map(c -> only(c.calls).grid, found) == [(1,), (2,)]
-    @test IRON.seconds(found[1], IRON.LaunchDesign(found)) == 2 * 32 * 1.0e-6
-    @test only(IRON.stage_choices(dest, x, IRON.Asked(; bytes = 1024))).more.columns == 16
+    @test map(c -> only(c.calls).grid, found) == [(1,), (2,)]
     # A launch that cannot be made says what was tried: the kernel and the
     # grid of every stage.
     stored, cube = pass_array(BFloat16, 16, 32), pass_array(BFloat16, 16, 32)
@@ -1018,8 +1004,8 @@ end
     @test unmade.at == " at a place" && startswith(unmade.msg, "the kernels do not fit\nTried as one launch")
     @test occursin("`elementwise!` on a grid of 2", unmade.msg)
     # No choice is an error that says what was asked.
-    @test_throws "`PassChosen` has no kernel for this stage (asked for tiles of at most 512 bytes, with other stages)" IRON.stage_choices(
-        dest, x, IRON.Asked(; bytes = 512, alone = false),
+    @test_throws "`PassChosen` has no kernel for this stage (asked for with other stages)" IRON.stage_choices(
+        dest, x, IRON.Asked(; alone = false),
     )
 end
 
@@ -1067,6 +1053,77 @@ end
     IRON.empty_plans!()
 end
 
+# A function without a name is said by its place, and an array of the host
+# that a fused function makes by what the user wrote.
+const pass_allocating = @fuse (y, W, x) -> begin
+    t = zeros(Float32, 4)
+    y .= BFloat16.(W * x .+ t[1])
+    return y
+end
+@testset "messages about an anonymous function and an array of the host" begin
+    y, W, x = pass_array(BFloat16, 64, 16), pass_array(BFloat16, 64, 64), pass_array(BFloat16, 64, 16)
+    @test_throws r"^IRON: the anonymous function at \S+fuse_pass.jl:\d+ under `@fuse` cannot be compiled:\n  - the code at \S+fuse_pass.jl:\d+ makes an array of the host \(as `zeros`"s pass_allocating(y, W, x)
+end
+
+# `@device_code_npu` prints the launches of a list in place of running it.
+@fuse function pass_classify!(p, h, x, W1, b1, W2, b2)
+    h .= BFloat16.(pass_relu.(W1 * x .+ b1))
+    p .= NNlib.softmax(W2 * h .+ b2; dims = 1)
+    return p
+end
+
+@testset "the plan of a list as text" begin
+    plan_of(f) = replace(sprint(io -> IRON.@device_code_npu io = io f()), r" at \S+:\d+" => "")
+    # The calls of tile kernels are of the planner's choice: a kernel, its tiles and its grid.
+    kernels(text) = filter(startswith("    `"), split(text, '\n'))
+    rest(text) = join(filter(!startswith("    `"), split(text, '\n')), '\n')
+    is_call(line) = occursin(r"^    `\w+!` for tiles \(\d+(, \d+)*\) on a grid of \d+( x \d+)*$", line)
+
+    x, W1, b1 = pass_array(BFloat16, 784, 1024), pass_array(BFloat16, 512, 784), pass_array(BFloat16, 512)
+    W2, b2 = pass_array(BFloat16, 10, 512), pass_array(BFloat16, 10)
+    h, p = pass_array(BFloat16, 512, 1024), pass_array(Float32, 10, 1024)
+    text = plan_of(() -> pass_classify!(p, h, x, W1, b1, W2, b2))
+    @test rest(text) == """
+    launch 1:
+      stage 1: a4 = BFloat16.(pass_relu.((a1 * a2) .+ a3))
+        a1 512 x 784 BFloat16, a2 784 x 1024 BFloat16, a3 512 BFloat16 -> a4 512 x 1024 BFloat16
+      stage 2: a7 = softmax((a5 * a4) .+ a6; dims = 1)
+        a5 10 x 512 BFloat16, a4 512 x 1024 BFloat16 (of stage 1), a6 10 BFloat16 -> a7 10 x 1024 Float32
+    """
+    @test length(kernels(text)) == 2 && all(is_call, kernels(text))
+    @test_throws "`@device_code_npu` printed its plan instead" IRON.check_defined(p)
+
+    # A pass over columns in a launch of its own, and a stage of another
+    # planner after it.
+    s, y = pass_array(Float32, 1000, 64), pass_array(Float32, 1000, 64)
+    W, v = pass_array(BFloat16, 1000, 64), pass_array(BFloat16, 64, 64)
+    text = Base.ScopedValues.with(() -> plan_of(() -> pass_soft_scaled!(s, y, W, v)), IRON.PASS_APART => true)
+    @test rest(text) == """
+    launch 1:
+      stage 1: a3 = softmax(a1 * a2; dims = 1)
+        a1 1000 x 64 BFloat16, a2 64 x 64 BFloat16 -> a3 1000 x 64 Float32
+    launch 2, with other kernels than launch 1: another design:
+      stage 1, the rest of it:
+    launch 3, with other kernels than launch 2: another design:
+      stage 2: a4 = a3 .* 2.0f0
+        a3 1000 x 64 Float32 -> a4 1000 x 64 Float32
+    """
+    @test length(kernels(text)) == 3 && all(is_call, kernels(text)) && startswith(kernels(text)[3], "    `elementwise!`")
+    # In one launch, the stages of two planners may become one design.
+    text = Base.ScopedValues.with(() -> plan_of(() -> pass_soft_scaled!(s, y, W, v)), IRON.PASS_APART => false)
+    @test count("launch ", text) == 3 && length(kernels(text)) == 3
+    @test endswith(text, "These launches are one if their kernels fit the cores of one design, which is known when it is built.\n")
+
+    # A product outside of a fused function is a list of one stage, and code
+    # without stages says so.
+    c = pass_array(Float32, 64, 64)
+    text = plan_of(() -> mul!(c, v, v))
+    @test rest(text) == "launch 1:\n  stage 1: a2 = a1 * a1\n    a1 64 x 64 BFloat16 -> a2 64 x 64 Float32\n"
+    @test plan_of(() -> nothing) == "`@device_code_npu`: the expression has no stages on the NPU\n"
+    foreach(a -> a.undefined = nothing, (p, h, s, y, c))
+    IRON.empty_plans!()
+end
+
 # The launches of a list are made again when the kernels of one turn out not
 # to fit a core, and it is an error that names the kernels if that goes on.
 struct PassUnfit{A <: NPUArray{BFloat16, 2}} <: IRON.Operation{Float32, 2}
@@ -1078,7 +1135,7 @@ IRON.planner(::PassUnfit) = PassUnfitPlanner()
 const PASS_UNFIT = (; tries = Ref(0), stages = Ref(IRON.TileStage[]))
 function IRON.plan_stages(::PassUnfitPlanner, stages, before::Int)
     PASS_UNFIT.tries[] += 1
-    unfit = IRON.PlannedLaunch(PASS_UNFIT.stages[], NPUArray[], Int[], Int[], Tuple{Vector{Int}, Int}[], false, () -> nothing)
+    unfit = IRON.PlannedLaunch(PASS_UNFIT.stages[], NPUArray[], Int[], Int[], Tuple{Vector{Int}, Int}[], false, () -> nothing, Int[])
     return IRON.PlannedLaunch[unfit]
 end
 
@@ -1987,13 +2044,7 @@ end
     # Without `strict`, what the kernels of the design do not compute is
     # planned as outside of `IRON.shared`, on a design of its own, and its
     # launch says so, which `IRON.run_counts` counts.
-    function planned(f)
-        collected = Any[]
-        Base.ScopedValues.with(f, IRON.DEVICE_CODE => collected)
-        statements = IRON.Statement[s for run in collected if run isa Vector{IRON.Statement} for s in run]
-        foreach(s -> s.dest.undefined = nothing, statements)
-        return IRON.launches_of(statements)
-    end
+    planned(f) = IRON.launches_of(IRON.Statement[IRON.stage_statement(dest, x) for stages in last(pass_lists(f)) for (dest, x) in stages])
     IRON.shared(design) do
         @test !IRON.SHARED_STRICT[]
         @test all(launch -> !launch.fallback, planned(net!))

@@ -23,15 +23,18 @@ using NNlib: relu
 
 host_array(::Type{T}, dims...) where {T} = NPUArray{T, length(dims)}(nothing, zeros(T, dims...))
 
-# The statements of the products and convolutions of `f()`, as
-# `@device_code_npu` collects them, without running them.
+# The statements of the products and convolutions of `f()`, which is not run.
 function statements_of(f)
-    collected = Any[]
-    Base.ScopedValues.with(f, IRON.DEVICE_CODE => collected)
-    statements = Statement[s for run in collected if run isa Vector{Statement} for s in run]
-    # Nothing was computed, and these tests go on with the arrays as they were.
-    foreach(s -> s.dest.undefined = nothing, statements)
-    return statements
+    lists = Any[]
+    IRON.LISTS_ONLY[] = lists
+    try
+        f()
+    finally
+        IRON.LISTS_ONLY[] = nothing
+    end
+    return Statement[
+        IRON.stage_statement(dest, x) for stages in lists for (dest, x) in stages if IRON.stage_planner(x) isa IRON.ProductPlanner
+    ]
 end
 launch_ranges(statements) = [launch.statements for launch in IRON.launches_of(statements)]
 
@@ -1283,9 +1286,6 @@ end
     # stages of a large batch.
     batch = soft(2048, 512, 4096, Float32)
     @test length(planned(batch)) == 2
-    ir, launches = IRON.run_ir(statements_of(batch))
-    @test length(launches) == 2 && isempty(RegionIR.verify(ir))
-    @test count("npu.launch", sprint(show, MIME"text/plain"(), ir)) == 2
     # The switch of the scope sets it either way.
     @test length(Base.ScopedValues.with(() -> planned(batch), IRON.PASS_APART => false)) == 1
     @test length(Base.ScopedValues.with(() -> planned(soft(2048, 512, 64, Float32)), IRON.PASS_APART => true)) == 2
@@ -1345,10 +1345,9 @@ end
     A, B, C, D = randn(Float32, 8, 4), randn(Float32, 4, 3), randn(Float32, 8, 2), randn(Float32, 2, 3)
     @test (@fuse A * B .+ C * D) == A * B .+ C * D
 
-    # The IR of the launch has the operands of the terms after the product's
-    # own, and a stage knows them and their sizes.
-    ir, launches = IRON.run_ir(statements)
-    @test isempty(RegionIR.verify(ir))
+    # A stage knows the operands of the terms and their sizes.
+    info = only(only(IRON.launches_of(statements)).stages)
+    @test length(info.more) == 2 && info.terms == [512]
 
     # Stages of one launch have each their own number of columns.
     wide = host_array(BFloat16, d, 64)
@@ -1359,8 +1358,7 @@ end
             out .= BFloat16.(unit * x .+ G * reshape(P4, 512, N) .+ bo)
         end
     end
-    ir, launches = IRON.run_ir(statements)
-    @test length(launches) == 1
+    @test length(IRON.launches_of(statements)) == 1
 
     # A design has 16 host buffers: more terms than that are an error for one
     # product, and several products are then several launches.

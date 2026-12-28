@@ -705,9 +705,14 @@ if npu_present()
         quiet(f) = redirect_stdio(f; stdout = devnull, stderr = devnull)
         # The statements of the products of `f()`, without running them.
         function statements_of(f)
-            collected = Any[]
-            Base.ScopedValues.with(f, IRON.DEVICE_CODE => collected)
-            return IRON.Statement[s for run in collected if run isa Vector{IRON.Statement} for s in run]
+            lists = Any[]
+            IRON.LISTS_ONLY[] = lists
+            try
+                f()
+            finally
+                IRON.LISTS_ONLY[] = nothing
+            end
+            return IRON.Statement[IRON.stage_statement(dest, x) for stages in lists for (dest, x) in stages]
         end
 
         @testset "a memory tile that sends what it keeps" begin
@@ -1289,7 +1294,7 @@ if npu_present()
                 return out
             end
             statements = statements_of(() -> attend!(scores, out, K, Q, U, M, X, G))
-            @test length(last(IRON.run_ir(statements))) == 1
+            @test length(IRON.launches_of(statements)) == 1
             quiet(() -> attend!(scores, out, K, Q, U, M, X, G))
             weights = Float32.(Array(scores))
             @test isapprox(weights[1:40, :], p[1:40, :]; rtol = 1.0e-2, atol = 1.0e-3)

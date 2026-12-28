@@ -427,11 +427,11 @@ function flush_recorded!(r::Recorder)
             # Stages that compute nothing are no launch there either.
             if stores_nothing(stages, r.arrays)
                 foreach(((dest, _),) -> dest.undefined = nothing, stages)
-                collected === nothing || @lock DEVICE_CODE_LOCK push!(collected, nothing_stored(length(stages)))
+                collected === nothing || @lock DEVICE_CODE_LOCK push!(collected, string(nothing_stored(length(stages)), "\n"))
                 return nothing
             end
             dry === nothing || return record_dry_list!(dry, stages)
-            return collect_list!(collected, stages)
+            return collect_list!(collected, stages, r.lines)
         end
         mode = list_mode()
         entry = @lock program.lock begin
@@ -478,9 +478,9 @@ function flush_recorded!(r::Recorder)
 end
 
 function run_entry!(entry::Entry, r::Recorder)
-    only = LISTS_ONLY[]
     # A list of stages that store into arrays without elements has no
     # launches either (see `computes_nothing`).
+    only = LISTS_ONLY[]
     if only !== nothing || isempty(entry.launches)
         stages = recorded_stages(r)
         foreach(((dest, _),) -> dest.undefined = nothing, stages)
@@ -592,20 +592,19 @@ function record_dry_list!(dry::DryRun, stages)
     return record_dry!(dry, statements, others)
 end
 
-# Keep the list `stages` of a fused function for `@device_code_npu` in place
-# of launching it: the statements of its products and convolutions, and a line
-# for the stages of other operations, whose kernels `@device_code_tile` shows.
-function collect_list!(collected::Vector{Any}, stages)
-    for (p, range) in stage_runs(stages)
-        if p isa ProductPlanner
-            collect_run!(collected, stage_statements(stages[range]))
-        else
-            for (dest, _) in stages[range]
-                dest.undefined = "the stage that was to store into it was not run: `@device_code_npu` was asked for it instead"
-            end
-            @lock DEVICE_CODE_LOCK push!(collected, "`@device_code_npu`: $(length(range)) $(length(range) == 1 ? "stage" : "stages") of `$(typeof(p))` are not shown")
-        end
+# Keep the plan of the list `stages` of a fused function for
+# `@device_code_npu` in place of launching it. `lines` are where its stages
+# were written.
+function collect_list!(collected::Vector{String}, stages, lines::Vector{Symbol})
+    text = try
+        plan_text(stages, lines)
+    catch e
+        rethrow(at_lines(e, lines))
     end
+    for (dest, _) in stages
+        dest.undefined = "the stage that was to store into it was not run: `@device_code_npu` printed its plan instead"
+    end
+    @lock DEVICE_CODE_LOCK push!(collected, text)
     return nothing
 end
 
@@ -686,3 +685,123 @@ end
     stages run together when it returns, so their results are not there yet. Read the array before or after \
     the fused function, in the function that calls it"
 )
+
+# --- the plan of a list as text --------------------------------------------------------------
+
+# The expression `x` of a stage as text. `name` gives the name of an array,
+# and `inner` says that `x` is an operand, which is put in parentheses if it
+# is written with an operator.
+expression_text(name, a::NPUArray, inner::Bool = false) = name(a)
+expression_text(name, t::TurnedMatrix, inner::Bool = false) = string(name(parent(t)), "'")
+expression_text(name, q::QuantizedMatrix, inner::Bool = false) = name(storage(q))
+expression_text(name, u::Unevaluated, inner::Bool = false) = expression_text(name, u.broadcast, inner)
+expression_text(name, f::Union{Function, Type}, inner::Bool = false) = string(nameof(f))
+expression_text(name, r::Base.RefValue, inner::Bool = false) = expression_text(name, r[], inner)
+expression_text(name, list::Union{Tuple, AbstractVector}, inner::Bool = false) =
+    string("(", join((expression_text(name, x) for x in list), ", "), ")")
+expression_text(name, @nospecialize(x), inner::Bool = false) = repr(x)
+expression_text(name, r::ColumnReduction, inner::Bool = false) =
+    string(r.op === max ? "maximum" : "sum", "(", expression_text(name, r.x), "; dims = 1)")
+function expression_text(name, bc::Broadcast.Broadcasted, inner::Bool = false)
+    (bc.f === identity && length(bc.args) == 1) && return expression_text(name, only(bc.args), inner)
+    whole = columns_text(name, bc)
+    whole === nothing || return whole
+    f = expression_text(name, bc.f)
+    if length(bc.args) == 2 && Base.isbinaryoperator(Symbol(f))
+        text = string(expression_text(name, bc.args[1], true), " .", f, " ", expression_text(name, bc.args[2], true))
+        return inner ? "($text)" : text
+    end
+    return string(f, ".(", join((expression_text(name, x) for x in bc.args), ", "), ")")
+end
+function expression_text(name, p::MatMul, inner::Bool = false)
+    factors = Any[p.a, p.b, p.more...]
+    text = join((string(expression_text(name, factors[i], true), " * ", expression_text(name, factors[i + 1], true)) for i in 1:2:length(factors)), " + ")
+    return inner ? "($text)" : text
+end
+expression_text(name, op::Operation, inner::Bool = false) =
+    string(nameof(typeof(op)), "(", join((expression_text(name, x) for x in operands(op)), ", "), ")")
+
+# The text of `bc` if it is what `softmax` or `layernorm` make of a product or
+# of an expression over one (see `column_softmax`), as the call that was written.
+function columns_text(name, bc::Broadcast.Broadcasted)
+    (bc.f === (*) && length(bc.args) == 2 && bc.args[1] isa Unevaluated && bc.args[2] isa Broadcast.Broadcasted) || return nothing
+    first, scale = bc.args[1].broadcast, bc.args[2]
+    if first.f === exp && only(first.args) isa Broadcast.Broadcasted && only(first.args).f === above_softmax_floor
+        return string("softmax(", expression_text(name, only(only(first.args).args).args[1]), "; dims = 1)")
+    elseif scale.f === normalizer
+        return string("layernorm(", expression_text(name, first.args[1]), "; eps = ", scale.args[3], ")")
+    end
+    return nothing
+end
+
+# The kernel of the call `s` as text: the function it was written as, the
+# tiles it was made for if it is one of a template, and its grid.
+function kernel_text(s::TileStage)
+    constant = findfirst(q -> q isa Type && q <: Constant, collect(s.kernel.argtypes.parameters))
+    tiles = constant === nothing ? "" : " for tiles $(s.kernel.argtypes.parameters[constant].parameters[2])"
+    return "`$(nameof(written_kernel(s.kernel.f)))`$tiles on a grid of $(join(s.grid, " x "))"
+end
+
+"""
+    plan_text(stages, lines = Symbol[]) -> String
+
+The launches of the list `stages`, each a `(destination, expression)`, as
+[`@device_code_npu`](@ref) prints them, without a design being built. For
+every launch, its number and whether its kernels are those of the launch
+before: other kernels are another design, which the NPU loads before the
+launch. For every stage of a launch, its number in the list, where it was
+written if `lines` says so, and its expression, with the arrays named `a1`,
+`a2`, ... in the order they are first read or stored in the list; then the
+sizes and element types of what it reads and stores, an array that an earlier
+stage of the launch stores being marked; then its calls of tile kernels (see
+`kernel_text`). A stage whose calls are in two launches is written out in the
+first.
+"""
+function plan_text(stages, lines::Vector{Symbol} = Symbol[])
+    io = IOBuffer()
+    runs = stage_runs(stages)
+    made = planned_launches(stages, runs)
+    if made === nothing
+        println(io, "The kernels of the shared design do not compute these stages: they run as outside of `IRON.shared`.")
+        made = Base.ScopedValues.with(() -> planned_launches(stages, runs), SHARED => nothing)
+    end
+    planned, preceding = made::Tuple{Vector{PlannedLaunch}, Vector{Int}}
+    # The text of every stage, and the arrays it reads and the one it stores.
+    names = NPUArray[]
+    written = map(stages) do (dest, x)
+        read = Int[]
+        text = expression_text(a -> (push!(read, array_place!(names, a)); "a$(last(read))"), x)
+        stored = array_place!(names, dest)
+        (; text = "a$stored = $text", read = unique!(read), stored)
+    end
+    described(q) = "a$q $(join(size(names[q]), " x ")) $(eltype(names[q]))"
+    before, shown = nothing, Set{Int}()
+    for (n, l) in enumerate(planned)
+        kernels = unique!(UInt[kernel_identity(s.kernel) for s in l.stages])
+        print(io, "launch $n")
+        before === nothing || print(io, kernels == before ? ", with the kernels of launch $(n - 1)" : ", with other kernels than launch $(n - 1): another design")
+        println(io, ":")
+        before = kernels
+        stored, of = Dict{Int, Int}(), preceding[n] .+ l.of
+        for i in unique(of)
+            stage = written[i]
+            if i in shown
+                println(io, "  stage $i, the rest of it:")
+            else
+                at = get(lines, i, Symbol(""))
+                println(io, "  stage $i", at === Symbol("") ? "" : " at $at", ": ", stage.text)
+                read = String[string(described(q), haskey(stored, q) ? " (of stage $(stored[q]))" : "") for q in stage.read]
+                println(io, "    ", join(read, ", "), " -> ", described(stage.stored))
+                push!(shown, i)
+            end
+            for s in l.stages[of .== i]
+                println(io, "    ", kernel_text(s))
+            end
+            stored[stage.stored] = i
+        end
+    end
+    if length(runs) > 1 && length(planned) > 1 && !any(l -> l.apart, planned)
+        println(io, "These launches are one if their kernels fit the cores of one design, which is known when it is built.")
+    end
+    return String(take!(io))
+end
