@@ -2641,11 +2641,12 @@ if npu_present()
             for (T, shape, dims) in (
                     (Float32, (2, 16, 2, 4, 3), (1, 3)), (Float32, (6, 16), 1), (Float32, (32, 16), (1, 2)), (Float32, (24, 4), 2),
                     (BFloat16, (2, 16, 2, 4, 3), (1, 3)), (BFloat16, (16, 6), 2), (BFloat16, (64, 4), 1), (Int32, (5, 4), 1),
-                    (Int16, (4, 8, 2), 2), (UInt16, (32, 3), 2), (UInt16, (6, 6), 1), (Int8, (128, 2), 1), (Int8, (8, 8, 4), (1, 3)),
-                    (UInt8, (64, 3), 2), (UInt8, (128, 2), 1), (UInt8, (12, 4), 2),
+                    (Int16, (4, 8, 2), 2), (UInt16, (32, 3), 2), (UInt16, (6, 6), 1), (Int8, (128, 4), 1), (Int8, (8, 8, 4), (1, 3)),
+                    (UInt8, (64, 3), 2), (UInt8, (128, 4), 1), (UInt8, (12, 4), 2),
                 )
                 n, m = prod(shape), prod(nt.reduction_steps(T, shape, dims)[2])
-                # Small whole numbers: sums are exact in every type, and many values are equal.
+                # Small whole numbers: sums are exact in every type, and many values are equal. The results of a
+                # core are whole words of 32 bits.
                 X = T.(rand(rng, (T <: Unsigned ? (0:5) : (-3:3)), n, 4))
                 x, s, hi, lo = NPUArray(X), (NPUArray{T}(undef, m, 4) for _ in 1:3)...
                 quiet(() -> @npu grid = (4,) TileKernels.reductions!(s, hi, lo, x, nt.Constant(shape), nt.Constant(dims), nt.Constant(n), nt.Constant(m)))
