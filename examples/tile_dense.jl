@@ -90,19 +90,19 @@ subtracted, divided by `sqrt(variance + eps)`. What a dense kernel takes as
     # `Float32` is kept.
     for j in 1:N
         total = zero(V)
-        for b in 0:(M ÷ LANES - 1)
-            total = total + V(vload(Vec{LANES, BFloat16}, x, b * LANES + 1, j))
+        for i in 1:LANES:M
+            total = total + V(vload(Vec{LANES, BFloat16}, x, i, j))
         end
         mean = IRON.reduce_lanes(+, total) * share
         squares = zero(V)
-        for b in 0:(M ÷ LANES - 1)
-            centered = V(vload(Vec{LANES, BFloat16}, x, b * LANES + 1, j)) - mean
+        for i in 1:LANES:M
+            centered = V(vload(Vec{LANES, BFloat16}, x, i, j)) - mean
             squares = squares + centered * centered
         end
         scale = IRON.inverse_sqrt(IRON.reduce_lanes(+, squares) * share + Float32(eps))
-        for b in 0:(M ÷ LANES - 1)
-            centered = V(vload(Vec{LANES, BFloat16}, x, b * LANES + 1, j)) - mean
-            vstore!(Vec{LANES, BFloat16}(centered * scale), out, b * LANES + 1, j)
+        for i in 1:LANES:M
+            centered = V(vload(Vec{LANES, BFloat16}, x, i, j)) - mean
+            vstore!(Vec{LANES, BFloat16}(centered * scale), out, i, j)
         end
     end
     return out
@@ -111,8 +111,8 @@ end
 # The `tm` rows of `t` after its first `before`, copied to a tile.
 @inline function tile_rows(t::Tile{T, Tuple{M, N}}, before::Int, ::Val{tm}) where {T, M, N, tm}
     rows = Tile{T}(undef, tm, N)
-    for j in 1:N, b in 0:(tm ÷ LANES - 1)
-        vstore!(vload(Vec{LANES, T}, t, before + b * LANES + 1, j), rows, b * LANES + 1, j)
+    for j in 1:N, i in 1:LANES:tm
+        vstore!(vload(Vec{LANES, T}, t, before + i, j), rows, i, j)
     end
     return rows
 end

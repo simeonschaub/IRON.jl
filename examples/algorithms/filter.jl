@@ -35,7 +35,7 @@ include(joinpath(@__DIR__, "fft.jl"))
 using LinearAlgebra: mul!
 
 # The last `S` rows of `t`, a tile of `N` rows and a column, as a tile of its own.
-@inline valid(t, N, S) = identity.(nt.extract(t, (N - S + 1, 1), (S, 1); step = (1, 1)))
+@inline valid(t, N, S) = nt.extract(t, (N - S + 1, 1), (S, 1); step = (1, 1))
 
 """
     fft_filter!(y, x, spectrum, roots, tiles)
