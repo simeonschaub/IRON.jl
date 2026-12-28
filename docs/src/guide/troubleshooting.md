@@ -68,14 +68,15 @@ it. See [The first call](@ref) for what it takes and what is cached.
 
 ## Wrong results from a low-level kernel of your own
 
-- **Stack.** A core's stack shares its 64 KiB with the FIFO buffers and nothing
-  checks it. A kernel that keeps many vector registers live spills past the
-  default 1 KiB and corrupts a buffer silently. Raise `stack_size` of the
-  `Worker`, or shorten the unrolled code, if results go wrong as a kernel grows.
+- **Stack.** A core's stack shares its 64 KiB with the FIFO buffers. A kernel that
+  keeps many vector registers live needs more than the default 1 KiB; `compile`
+  then fails and names the size. Raise `stack_size` of the `Worker`, or shorten
+  the unrolled code.
 - **Alignment.** A vector load or store must start on a multiple of the
   vector's size, because the hardware rounds the address down. IRON rejects a
   subscript it can see is misaligned, and cannot see one that is computed at
-  run time.
+  run time. From `mlir_aie_jll` 1.5.0+2 on, any subscript is right, but a slow one
+  if the core compiler cannot see the multiple (see [`vload`](@ref)).
 ## Ruling things out
 
 - `JULIA_OBJCACHE=0` in the environment turns the on-disk cache off, so every

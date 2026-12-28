@@ -123,8 +123,11 @@ none gives wrong results silently.
 An integer multiply-add needs no widening.
 
 A vector load or store must start on a multiple of the vector's size, because
-the hardware rounds the address down. IRON rejects a subscript that it can
-see is misaligned, and cannot see one that is computed at run time.
+the hardware rounds the address down. IRON rejects a subscript that it can see
+is misaligned, and cannot see one that is computed at run time. From
+`mlir_aie_jll` 1.5.0+2 on, any subscript is right, but one that the core
+compiler cannot see to be such a multiple can be several times slower: write
+`16k - 15` in a loop `for k in 1:(n ÷ 16)`, which it sees.
 
 ## Small matrices and operations on lanes
 

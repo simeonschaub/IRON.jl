@@ -101,8 +101,9 @@ end
 
 # The hardware rounds the address of a vector access down to a multiple of the
 # access width (at most one 512-bit register) instead of faulting, so a misaligned
-# `vload`/`vstore!` silently touches the wrong elements, and nothing stops one that
-# runs past the end of the tile from touching the buffer next to it. Subscripts
+# `vload`/`vstore!` silently touches the wrong elements, unless the core compiler
+# splits it (from `mlir_aie_jll` 1.5.0+2 on). Nothing stops one that runs past the
+# end of the tile from touching the buffer next to it. Subscripts
 # that are literals are checked here; computed ones cannot be.
 function check_vector_alignment(@nospecialize(tile), @nospecialize(V), indices)
     (tile <: Tile && all(i -> i isa Integer, indices)) || return nothing

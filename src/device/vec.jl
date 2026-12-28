@@ -80,10 +80,14 @@ Read `N` (or `R * C`) contiguous elements from `tile` starting at `I`, as one
 The address must be aligned: the element offset of `I` within the tile has to be a
 multiple of the number of elements in a 512-bit register (16 for 32-bit elements,
 32 for 16-bit, 64 for 8-bit), or of the vector length when that is smaller. The
-hardware rounds a misaligned vector address down rather than faulting, so a
-misaligned load reads the wrong elements. A start index that is known when the
-kernel is compiled is checked and rejected; one computed at run time is the
-kernel's responsibility.
+hardware rounds a misaligned address down rather than faulting, and up to
+`mlir_aie_jll` 1.5.0+1 a misaligned load reads the wrong elements for that. A
+start index that is known when the kernel is compiled is checked and rejected; one
+computed at run time is the kernel's responsibility.
+
+From 1.5.0+2 on, a load reads the right elements at any address, but one whose
+start index the core compiler cannot see to be such a multiple can be several
+times slower. It sees that of `16k - 15` in a loop `for k in 1:(n ÷ 16)`.
 """
 @intrinsic vload(::Type{Vec{N, T}}, tile::Tile, I::Int...)::Vec{N, T} where {N, T}
 @intrinsic vload(::Type{Mat{R, C, T}}, tile::Tile, I::Int...)::Mat{R, C, T} where {R, C, T}
@@ -92,7 +96,8 @@ kernel's responsibility.
     vstore!(v, tile, I...)
 
 Write the lanes of the [`Vec`](@ref) or [`Mat`](@ref) `v` to `tile` starting at
-`I`, as one `vector.store`. The address must be aligned as for [`vload`](@ref).
+`I`, as one `vector.store`. The address must be aligned as for [`vload`](@ref),
+and what is said there of the speed holds here, too.
 """
 @intrinsic vstore!(v::Union{Vec, Mat}, tile::Tile, I::Int...)::Nothing
 
@@ -579,8 +584,9 @@ Newton's iteration on an estimate taken from the bits of `a`. A product is withi
 a relative $(FLOAT_PRODUCT_ERROR) of the exact one, a reciprocal within $(FLOAT_INVERSE_ERROR) and a quotient,
 which is `a * inv(b)`, within their sum. This holds while operands and results
 are between 1e-30 and 1e30 in magnitude. The reciprocal of a zero is an infinity
-of its sign and that of an infinity a zero of its sign, so that `a / Inf` is a
-zero; the reciprocal of a NaN is not a NaN.
+of its sign; that of a number below `floatmin` is one, too, or a NaN if the number is
+negative. The reciprocal of a magnitude from 2^126 on, about 8.5e37, and of an
+infinity is a zero of its sign, so that `a / Inf` is a zero; that of a NaN is a zero.
 """
 Base.:*(a::Vec{N, Float32}, b::Vec{N, Float32}) where {N} =
     limbs_muladd(bf16_limbs3(a), bf16_limbs3(b), zero(a))
@@ -593,7 +599,8 @@ const INVERSE_ESTIMATE = 0x7ef2fc00 % Int32
 function Base.inv(x::Vec{N, Float32}) where {N}
     positive, negative = float_parts(x)
     magnitude = positive + negative
-    sign = vreinterpret(Vec{N, Int32}, x) - magnitude
+    I = Vec{N, Int32}
+    sign = vreinterpret(I, x) - magnitude
     unit = one(x)
     # The iteration is on -|x|, so that `1 - |x| * y` is one accumulation.
     a = bf16_limbs3(zero(x) - vreinterpret(Vec{N, Float32}, magnitude))
@@ -609,12 +616,12 @@ function Base.inv(x::Vec{N, Float32}) where {N}
     ehigh = Vec{N, BFloat16}(e)
     thigh, tlow = bf16_limbs(bf16_muladd(ehigh, ehigh, e))
     y = bf16_muladd(ylimbs[1], tlow, bf16_muladd(ylimbs[2], thigh, bf16_muladd(ylimbs[1], thigh, y)))
-    # The iteration gives a NaN for an infinity, whose reciprocal is zero: `finite`
-    # has all bits set for a finite lane and none for an infinity. A comparison and a
-    # select in its place make the core compiler fail in a loop of nothing but this.
-    I = Vec{N, Int32}
-    finite = max(magnitude - I(reinterpret(Int32, Inf32)), I(-1))
-    return vreinterpret(Vec{N, Float32}, (vreinterpret(I, y) & finite) + sign)
+    # The iteration gives a NaN for an infinity and the largest numbers, whose
+    # reciprocals are zero or below `floatmin`: `small` has all bits set for a magnitude
+    # up to 2^126, where `y` is zero already, and none above. A comparison and a select in its place make the core
+    # compiler fail in a loop of nothing but this.
+    small = min(max(magnitude - I(0x7e800001 % Int32), I(-1)), zero(I))
+    return vreinterpret(Vec{N, Float32}, (vreinterpret(I, y) & small) + sign)
 end
 
 # --- reductions over lanes -------------------------------------------------------------

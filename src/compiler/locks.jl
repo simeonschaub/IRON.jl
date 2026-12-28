@@ -267,7 +267,8 @@ function checked_compile(mlir_file; workdir, peano, flags, kwargs...)
 end
 
 # The number of the checks that `checked_compile` makes of the assembly of every design,
-# counted up when one is added or refuses a core that it accepted before. It is in the
+# counted up when what they find changes: when one is added, refuses a core that it
+# accepted before or accepts one that it refused, and with `LOCK_CYCLES`. It is in the
 # key of every design (see `design_key`), so that designs built before are built, and
 # checked, once more.
 const ASSEMBLY_CHECKS = 1
