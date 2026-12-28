@@ -509,6 +509,25 @@ module TileKernels
         return nothing
     end
 
+    # Tiles of `n` rows that are not made in the object they are sent in: the tile that is
+    # loaded, the first rows of a larger one, and one that is stored twice.
+    function copied_small!(y, x, n)
+        nt.store(y, (1, nt.bid(1)), nt.load(x, (1, nt.bid(1)), (n, 1)))
+        return nothing
+    end
+    function part_stored!(y, x, n)
+        nt.store(y, (1, nt.bid(1)), nt.extract(nt.load(x, (1, nt.bid(1)), (64, 1)), (1, 1), (n, 1)))
+        return nothing
+    end
+    function stored_twice!(y, x, n)
+        j = nt.bid(1)
+        t = nt.load(x, (1, j), (64, 1))
+        doubled = nt.extract(t .+ t, (1, 1), (n, 1))
+        nt.store(y, (1, 2j - 1), doubled)
+        nt.store(y, (1, 2j), doubled)
+        return nothing
+    end
+
     function padded_load!(y, x, tiles)
         nt.store(y, (1, nt.bid(1)), nt.load(x, (1, nt.bid(1)), tiles; padding_mode = :zero))
         return nothing
@@ -2060,6 +2079,21 @@ if npu_present()
             combined(dims, part) = sum(part; dims) .+ 2 .* maximum(part; dims) .+ 4 .* minimum(part; dims)
             @test Array(rows) == BFloat16.(reduce(hcat, [combined(2, F[:, (16j - 15):(16j)]) for j in 1:4]))
             @test Array(columns) == BFloat16.(repeat(combined(1, F), 64, 1))
+        end
+
+        @testset "stored tiles of no whole vectors" begin
+            for (T, n) in ((Float32, 1), (Float32, 24), (BFloat16, 6), (Int16, 40), (Int8, 100))
+                X = T.(rand(rng, 1:50, 64 + 64 * (n > 64), 4))
+                x, copied, part, twice = NPUArray(X[1:n, :]), (NPUArray{T}(undef, n, k) for k in (4, 4, 8))...
+                quiet(() -> @npu grid = (4,) TileKernels.copied_small!(copied, x, nt.Constant(n)))
+                @test Array(copied) == X[1:n, :]
+                n > 64 && continue
+                x = NPUArray(X)
+                quiet(() -> @npu grid = (4,) TileKernels.part_stored!(part, x, nt.Constant(n)))
+                @test Array(part) == X[1:n, :]
+                quiet(() -> @npu grid = (4,) TileKernels.stored_twice!(twice, x, nt.Constant(n)))
+                @test Array(twice) == repeat(X[1:n, :] .+ X[1:n, :]; inner = (1, 2))
+            end
         end
 
         @testset "a kernel that is redefined" begin

@@ -1232,7 +1232,10 @@ end
 end
 
 # Send `src` as `N` objects of `fifo`, as `receive!` takes a tile.
-@inline function send!(fifo::FifoHandle{P, Port, Tile{T, Tuple{X}}}, src::Tile{T}, ::Val{N}) where {T, P, Port, X, N}
+@inline send!(fifo::FifoHandle{P, Port, Tile{T, Tuple{X}}}, src::Tile{T}, ::Val{N}) where {T, P, Port, X, N} = send_objects!(fifo, src, Val(N))
+# One object of the element type of the tile is sent the same way, not as bits.
+@inline send!(fifo::FifoHandle{P, Port, Tile{T, Tuple{X}}}, src::Tile{T}, ::Val{1}) where {T, P, Port, X} = send_objects!(fifo, src, Val(1))
+@inline function send_objects!(fifo::FifoHandle{P, Port, Tile{T, Tuple{X}}}, src::Tile{T}, ::Val{N}) where {T, P, Port, X, N}
     L = length(src)
     flat = tile_view(Tile{T, Tuple{L}}, src, 0)
     per = min(X, L)
