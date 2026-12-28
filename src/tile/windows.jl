@@ -76,7 +76,8 @@ matrix_shape(::Type{<:Window{T, Tuple{M, N}}}) where {T, M, N} = (M, N)
     A = min(L, R)                                       # what is loaded at a time
     column = (size(w, 2) == 1 ? 0 : (j - 1) * MP) + i
     low, high = w.row & -A, (w.row + A - 1) & -A        # the starts of the vectors before and after the first row
-    lanes(at) = vload(Vec{A, T}, w.columns, column + at)
+    # Through a pointer: the compiler cannot tell that a computed subscript is aligned, and would load lane by lane.
+    lanes(at) = vload(Vec{A, T}, cursor(w.columns, column + at - 1))
     if L == 2R
         return vjoined(vwindow(lanes(low), lanes(high), w.row - low), vwindow(lanes(low + R), lanes(high + R), w.row - low))
     elseif 2L == R
