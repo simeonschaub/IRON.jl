@@ -100,8 +100,10 @@ function launched_calls(f, args::Tuple; grid = nothing)
 end
 
 # The design of `kernels` alone, not compiled.
-function kernels_design(kernels::Vector{TileKernel}; held::Int = 1, kept::Bool = false)
-    return TileDesign(core_plans(kernels); rows = over_rows(kernels), held, kept)
+kernels_design(kernels::Vector{TileKernel}; options...) = or_throw(fitted_design(kernels; options...))
+function fitted_design(kernels::Vector{TileKernel}; held::Int = 1, kept::Bool = false)
+    plans = fitted_plans(kernels)
+    return plans isa Unfit ? plans : fitted_design(plans; rows = over_rows(kernels), held, kept)
 end
 
 function NPUTile.report(io::IO, call::TileCall; program::Bool = false)
@@ -142,10 +144,10 @@ function NPUTile.report(io::IO, call::TileCall; program::Bool = false)
     end
     shares = launch_shares(plan)
     println(io, "  the grid is dealt to ", length(shares), " columns of 4 cores, ", join(unique(s.rounds for s in shares), " or "), " rounds each")
-    used = core_bytes(streams, design.pool, design.words; design.shared, design.results)
+    room = core_room(streams, design.pool, design.words; design.shared)
     println(
-        io, "  a core: ", used.total, " of ", CORE_MEMORY, " bytes of memory (", used.fifos, " for its streams, ",
-        used.buffers, " for ", length(design.pool), " tiles it keeps, ", used.header, " for the header) and ",
+        io, "  a core: ", used_bytes(room), " of ", CORE_MEMORY, " bytes of memory (", room.fifos, " for its streams, ",
+        room.buffers, " for ", length(design.pool), " tiles it keeps, ", room.header, " for the header) and ",
         design.stack, " of stack",
     )
     design.results == 1 && println(io, "  a core has room for one object of results: it waits for each to be sent")
@@ -333,16 +335,13 @@ function NPUTile.candidates(f, args...; candidates = nothing, grid = nothing)
             streams = core.streams
             pool = core_pool([core])
             shared = any(a -> access_slot(a) == SHARED_STREAM, kernel.accesses)
-            needed(results) = core_bytes(streams, pool, HEADER_FIXED + length(core.fields); shared, results).total
-            # One object of results is enough where two do not fit (see `TileDesign`).
-            memory = needed(2) + TILE_STACK + TILE_CORE_DATA <= CORE_MEMORY ? needed(2) : needed(1)
-            fits = memory + TILE_STACK + TILE_CORE_DATA <= CORE_MEMORY
-            problem = fits ? nothing : "a core needs $(memory + TILE_STACK + TILE_CORE_DATA) bytes of its $CORE_MEMORY"
+            room = core_room(streams, pool, HEADER_FIXED + length(core.fields); shared)
+            problem = fits(room) ? nothing : "a core needs $(needed_bytes(room)) bytes of its $CORE_MEMORY"
             plan_launch(
                 kernel; sizes = map(size, array_arguments(call)), call.grid, integers = integer_values(call),
                 reach = grid_reach(call.grid, in_place(kernel)),
             )
-            push!(found, (; tiles, fits, memory, grid = call.grid, problem))
+            push!(found, (; tiles, fits = fits(room), memory = used_bytes(room), grid = call.grid, problem))
         catch e
             e isa KernelError || rethrow()
             push!(found, (; tiles, fits = false, memory = 0, grid = nothing, problem = e.msg))

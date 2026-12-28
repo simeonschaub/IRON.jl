@@ -158,30 +158,34 @@ function design_streams(kernels::Vector{TileKernel})
 end
 
 """
-    core_plans(kernels) -> Vector{CorePlan}
+    fitted_plans(kernels) -> Union{Vector{CorePlan}, Unfit}
 
 The plans of the cores of a design that runs `kernels`, with their streams (see
-[`design_streams`](@ref)). The tiles of products of `Int8` are in strips of 8
-rows where the code of all kernels takes them so (see `strip_uses`), with the
-results in strips too, or put in columns by the function of a stage.
+[`design_streams`](@ref)), or why streams do not carry the tiles of all of them.
+The tiles of products of `Int8` are in strips of 8 rows where the code of all
+kernels takes them so (see `strip_uses`), with the results in strips too, or put
+in columns by the function of a stage.
 """
-function core_plans(kernels::Vector{TileKernel})
+function fitted_plans(kernels::Vector{TileKernel})
     streams = design_streams(kernels)
+    for kernel in kernels
+        problem = stream_problem(kernel, streams)
+        problem === nothing || return Unfit(problem)
+    end
     for results in (true, false)
         strips = strip_streams(kernels, streams; results)
         strips === nothing && continue
         plans = Union{Nothing, CorePlan}[core_plan(kernel, strips) for kernel in kernels]
         any(isnothing, plans) || return CorePlan[plans...]
     end
-    any(kernel -> has_rounded_product(kernel.ir), kernels) && throw(
-        KernelError(
-            "a core computes `nt.muladd_rounded` with its tiles in strips of 8 rows only, and another use of one of them, or its \
-            size, does not allow that. Load the factors whole and use them in products of the same sizes only, and use the sums in \
-            products and in broadcasts such as `shift_round_saturate.(Int8, c, 4)`"
-        )
+    any(kernel -> has_rounded_product(kernel.ir), kernels) && return Unfit(
+        "a core computes `nt.muladd_rounded` with its tiles in strips of 8 rows only, and another use of one of them, or its \
+        size, does not allow that. Load the factors whole and use them in products of the same sizes only, and use the sums in \
+        products and in broadcasts such as `shift_round_saturate.(Int8, c, 4)`"
     )
     return CorePlan[core_plan(kernel, streams) for kernel in kernels]
 end
+core_plans(kernels::Vector{TileKernel}) = or_throw(fitted_plans(kernels))
 
 """
     CompiledTileDesign

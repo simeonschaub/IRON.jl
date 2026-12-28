@@ -7,7 +7,7 @@
 
 using IRON: Statement, MatMul, Epilogue, nargs, fuse, narrowing
 using IRON: QuantizedMatrix, chunk_columns, chunk_rows, chunked, unchunked, stored_size,
-    chunk_storage, chunk_values, operand_family, acctype, core_bytes
+    chunk_storage, chunk_values, operand_family, acctype
 
 # A product as a statement.
 statement(fused, c, a, b, arguments) = Statement(fused, c, MatMul(a, b), collect(Any, arguments))
@@ -445,10 +445,10 @@ end
     @test split_columns(soft_of(100)) === (nothing, soft_of(100))
     @test IRON.reduction_function.(Ref(columns), IRON.reductions(columns)) == [max, +]
     outside = epilogue_of(x -> unevaluated.(softmax(x) .+ host_array(BFloat16, 100)); M = 100)
-    @test_throws "takes 2 different functions" split_columns(outside)
+    @test occursin("takes 2 different functions", split_columns(outside))
     # Numbers after the first reduction would be arguments of the pass.
     scaled = epilogue_of(x -> unevaluated.(softmax(unevaluated.(x .+ host_array(BFloat16, 1000))) .* BFloat16(2)); M = 1000)
-    @test_throws "numbers after its first reduction" split_columns(scaled)
+    @test occursin("numbers after its first reduction", split_columns(scaled))
 
     # Next to other layers, in their launch.
     hidden = statement(narrowed_product(), host_array(BFloat16, 128, 1024), host_array(BFloat16, 128, 128), h, NPUArray[])

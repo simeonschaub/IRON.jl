@@ -1997,30 +1997,22 @@ function padded_bytes(form::DenseForm, M::Int, K::Int, N::Int)
 end
 
 # Whether the cores of one design have room for `kernels`: for their tiles,
-# and for their code as far as a build has shown (see `code_overflows`).
+# and for their code and stack as far as a build has shown.
 function kernels_fit(kernels::TileKernel...)
-    ids = Tuple(sort!(unique!(UInt[kernel.id for kernel in kernels])))
-    return @lock TILE_KERNELS_LOCK get!(KERNELS_FIT, (ids, tile_columns())) do
-        (code_overflows(kernels...) || collect(ids) in STACK_SHORTFALLS) && return false
-        try
-            planned_design(TileKernel[kernels...])
-            true
-        catch e
-            e isa KernelError || rethrow()
-            @debug "tile kernels that do not fit a core together" kernels = map(k -> k.f, kernels) exception = e
-            false
-        end
-    end
+    ids = sort!(unique!(UInt[kernel.id for kernel in kernels]))
+    (code_overflows(kernels...) || @lock TILE_KERNELS_LOCK ids in STACK_SHORTFALLS) && return false
+    return planned_fit(TileKernel[kernels...]) isa TileDesign
 end
-const KERNELS_FIT = Dict{Any, Bool}()
 
 # The design of `kernels` as the estimates of a launch read it, in any order of
-# the kernels: a launch that is tried has it looked at several times.
-function planned_design(kernels::Vector{TileKernel})
+# the kernels, or why it does not fit a core: a launch that is tried has it
+# looked at several times.
+function planned_fit(kernels::Vector{TileKernel})
     ids = sort!(unique!(UInt[kernel.id for kernel in kernels]))
-    return @lock TILE_KERNELS_LOCK get!(() -> kernels_design(unique(kernel_identity, kernels)), PLANNED_DESIGNS, (ids, over_rows(kernels), tile_columns()))
+    return @lock TILE_KERNELS_LOCK get!(() -> fitted_design(unique(kernel_identity, kernels)), PLANNED_DESIGNS, (ids, over_rows(kernels), tile_columns()))
 end
-const PLANNED_DESIGNS = Dict{Tuple{Vector{UInt}, Bool, Int}, TileDesign}()
+planned_design(kernels::Vector{TileKernel}) = or_throw(planned_fit(kernels))::TileDesign
+const PLANNED_DESIGNS = Dict{Tuple{Vector{UInt}, Bool, Int}, Union{TileDesign, Unfit}}()
 
 # The kernels, by `id`, whose code a build found to be too much for the program
 # memory of a core together. That is known only once `aiecc` has linked the
@@ -2044,7 +2036,7 @@ const STACK_SHORTFALLS = Set{Vector{UInt}}()
 # again as the same kernel (`interned_kernel`).
 function forget_kernels!(; identities::Bool = false)
     @lock TILE_KERNELS_LOCK begin
-        foreach(empty!, (FUSED_KERNELS, SAME_PROGRAM, KERNELS_FIT, PLANNED_DESIGNS, PROGRAM_OVERFLOWS, STACK_SHORTFALLS))
+        foreach(empty!, (FUSED_KERNELS, SAME_PROGRAM, PLANNED_DESIGNS, PROGRAM_OVERFLOWS, STACK_SHORTFALLS))
         identities && foreach(empty!, (TILE_KERNELS, INTERNED_KERNELS))
     end
     @lock PROGRAM_BYTES_LOCK empty!(PROGRAM_BYTES)
@@ -2079,32 +2071,25 @@ macro refused(why)
     end
 end
 
-# What a core lacks to hold `kernels` in one design, as the design says it, or
-# `nothing` if it has room for them.
+# What a core lacks to hold `kernels` in one design, or `nothing` if it has
+# room for them.
 function fit_problem(kernels::TileKernel...)
-    try
-        planned_design(TileKernel[kernels...])
-        return nothing
-    catch e
-        e isa KernelError || rethrow()
-        return e.msg
-    end
+    fit = planned_fit(TileKernel[kernels...])
+    return fit isa Unfit ? fit : nothing
 end
 
-# Of the texts of `fit_problem`, the one that needs the fewest bytes.
-function least_problem(problems::Vector{String})
-    needed(text) = something(tryparse(Int, something(match(r"needs (\d+) bytes", text), (; captures = ("",))).captures[1]), typemax(Int))
-    return isempty(problems) ? nothing : argmin(needed, problems)
-end
+# Of the `problems` of several designs, that of the one that needs the fewest bytes.
+least_problem(problems::Vector{Unfit}) =
+    isempty(problems) ? nothing : argmin(p -> p.room === nothing ? typemax(Int) : needed_bytes(p.room), problems)
 
 # Why tile kernels do not compute a product of `M` rows whose function is one
 # of whole columns that take a pass of their own: a core holds whole columns
 # of the result for the pass, in two objects of a stream and in a tile, next
 # to what the kernel of the product needs. `problem` is what the design that
 # came closest lacks.
-function long_columns(M::Int, problem::Union{Nothing, String})
+function long_columns(M::Int, problem::Union{Nothing, Unfit})
     return "its function is one of whole columns of $M rows, which a pass over the columns of the product computes, \
-        and a core has no room for $(problem === nothing ? "the kernels of the product and of that pass" : "them: $(replace(problem, r"\. Use smaller tiles$" => ""))"). \
+        and a core has no room for $(problem === nothing ? "the kernels of the product and of that pass" : "them: $(problem.why)"). \
         Compute the product with `@fuse`, and the function of its columns on the host; \
         a product of fewer rows, and in some cases one of fewer terms, leaves room for the pass"
 end
@@ -2162,12 +2147,10 @@ function fused_stages(read::StageRead, limit::Int = typemax(Int), common = nothi
             ($(is_grouped(TA) ? BAND_ROWS : TALL_ROWS)), and such a result is stored as `Float32`, not as `$(info.out)`: \
             store it into an array of `Float32`, and convert that in a stage of its own"
         )
-        f, columns = try
-            split_columns(f)
-        catch e
-            e isa ErrorException || rethrow()
-            return @refused "its function of whole columns of $(column_rows(f)) rows is not one that a pass over the columns computes: $(e.msg)"
-        end
+        split = split_columns(f)
+        split isa String &&
+            return @refused "its function of whole columns of $(column_rows(f)) rows is not one that a pass over the columns computes: $split"
+        f, columns = split
         if apart
             # A launch of its own: the pass with the most columns in a tile that
             # still has a grid point for every core.
@@ -2187,12 +2170,15 @@ function fused_stages(read::StageRead, limit::Int = typemax(Int), common = nothi
     first(passes) !== nothing && !apart && sort!(choices; by = choice -> padded_time(product, choice...), alg = MergeSort)
     spare = nothing
     # Where reasons are asked for: what the cores lack for a product with its pass.
-    problems = String[]
+    problems = Unfit[]
     for (pass, form) in choices
         call = product_call(product, form)
         call === nothing && continue
         if pass !== nothing && !apart && !launch_takes(call.kernel, pass.kernel)
-            (REFUSALS[] === nothing || shared_tiles() !== nothing) || push!(problems, something(fit_problem(call.kernel, pass.kernel), ""))
+            if REFUSALS[] !== nothing && shared_tiles() === nothing
+                problem = fit_problem(call.kernel, pass.kernel)
+                problem === nothing || push!(problems, problem)
+            end
             continue
         end
         pass === nothing && return FusedStage[call]
@@ -2204,7 +2190,7 @@ function fused_stages(read::StageRead, limit::Int = typemax(Int), common = nothi
     end
     spare === nothing && @refused(
         first(passes) === nothing ? "no kernel for the $M x $K x $N product of `$TA` and `$TB` compiles and fits a core" :
-            long_columns(M, least_problem(filter!(!isempty, problems)))
+            long_columns(M, least_problem(problems))
     )
     return spare
 end
@@ -2709,16 +2695,15 @@ end
 # kernel keeps no tile besides: its other bytes are then the same for any rows.
 function longest_columns(f::Epilogue, M::Int)
     problem = pass_problem(f, M)
-    sizes = problem === nothing ? nothing : match(r"needs (\d+) bytes of its (\d+): .* 0 for the tiles its kernels keep", problem)
-    most = if sizes === nothing
+    room = problem === nothing ? nothing : problem.room
+    most = if room === nothing || room.buffers > 0
         ""
     else
-        needed, memory = parse.(Int, sizes.captures)
         column = cld(M, NPUTile.TILE_LANES) * NPUTile.TILE_LANES * sizeof(Float32)
-        ", and a core has room for columns of at most $(fld(memory - (needed - 3 * column), 3 * NPUTile.TILE_LANES * sizeof(Float32)) * NPUTile.TILE_LANES) rows"
+        ", and a core has room for columns of at most $(fld(CORE_MEMORY - (needed_bytes(room) - 3 * column), 3 * NPUTile.TILE_LANES * sizeof(Float32)) * NPUTile.TILE_LANES) rows"
     end
     return "its function is one of whole columns of $M rows, which a pass over the columns of the product computes in a \
-        launch of its own$most$(problem === nothing ? "" : ": $(replace(problem, r"\. Use smaller tiles$" => ""))"). \
+        launch of its own$most$(problem === nothing ? "" : ": $(problem.why)"). \
         Compute the product with `@fuse`, and the function of its columns on the host"
 end
 
@@ -3438,15 +3423,16 @@ function shared_tile_design(runs::Vector{Vector{Statement}}, base::Union{Nothing
         ids = map(kernel_identity, shared.design)
         (ids == tried && !last_choice) && continue
         tried = ids
+        design = fitted_design(shared.design)
+        last_choice && or_throw(design)
+        (design isa Unfit || (design.stack < SHARED_STACK && !last_choice)) && continue
         try
-            stack = kernels_design(shared.design).stack
-            (stack < SHARED_STACK && !last_choice) && continue
             # A function in place of the build is for tests of what a build throws.
             compiling === nothing || (compiling isa Function ? compiling(shared.design) : built_tile_design(shared.design; small = true))
         catch e
             e isa ProgramOverflow && throw(unfit_error(shared.design, e))
-            e isa Union{KernelError, StackShortfall} || rethrow()
-            last_choice && (e isa StackShortfall ? throw(unfit_error(shared.design, e)) : rethrow())
+            e isa StackShortfall || rethrow()
+            last_choice && throw(unfit_error(shared.design, e))
             continue
         end
         id = Threads.atomic_add!(SHARED_DESIGNS, 1) + 1
@@ -3495,10 +3481,7 @@ function columns_plan(run::TileRun, arrays::Vector{NPUArray})
             # too much for it, which other tiles of this launch do not change.
             (shared === nothing && (e isa ProgramOverflow || e isa StackShortfall)) || rethrow()
             @debug "IRON: these tile kernels do not fit a core, so their stages are made again" exception = e
-            @lock TILE_KERNELS_LOCK begin
-                push!(e isa ProgramOverflow ? PROGRAM_OVERFLOWS : STACK_SHORTFALLS, sort!(map(kernel_identity, kernels)))
-                empty!(KERNELS_FIT)
-            end
+            @lock TILE_KERNELS_LOCK push!(e isa ProgramOverflow ? PROGRAM_OVERFLOWS : STACK_SHORTFALLS, sort!(map(kernel_identity, kernels)))
             # What was found with the kernels as they seemed to fit.
             @lock PASSES_APART_LOCK empty!(PASSES_APART)
             return nothing

@@ -200,16 +200,17 @@ function reduced_values(f::Epilogue)
 end
 
 """
-    split_columns(f) -> (elements, columns)
+    split_columns(f) -> Union{Tuple, String}
 
-An [`Epilogue`](@ref) that reduces columns as two functions, one after the
-other: `elements` of the single elements of the product and the arguments (or
+An [`Epilogue`](@ref) that reduces columns as two functions `(elements, columns)`,
+one after the other: `elements` of the single elements of the product and the arguments (or
 `nothing` if it is the product itself), which the cores that compute the product
 apply, and `columns` of the result of that, which has the reductions and takes
 no arguments. That is how the function of columns too long for one core is
 computed: as a pass of its own over the values of `elements` (see
 [`fused_column_pass!`](@ref)). The function has to be written so: everything it does to
-the elements one by one is done before the first reduction.
+the elements one by one is done before the first reduction. If it is not, what
+is wrong is returned.
 """
 function split_columns(f::Epilogue)
     ir = f.ir
@@ -233,18 +234,16 @@ function split_columns(f::Epilogue)
             end
         end
     end
-    length(nodes) == 1 || error(
-        "IRON: a function of columns of more rows than a core holds is computed \
+    length(nodes) == 1 ||
+        return "a function of columns of more rows than a core holds is computed \
         from one matrix of elements, as in `softmax(W * h .+ b)`; this one takes \
         $(length(nodes)) different functions of the product and its arguments. \
         Add vectors and apply elementwise functions inside the reductions"
-    )
-    numbers && error(
-        "IRON: a function of columns of more rows than a core holds is computed in a \
+    numbers &&
+        return "a function of columns of more rows than a core holds is computed in a \
         pass of its own, which takes no arguments, and this one has numbers after its \
         first reduction. Write them into a function of their own, as in \
         `half(x) = x * 0.5f0`"
-    )
     x = only(nodes)
     return x == f.product ? nothing : part(f; result = x), part(f; product = x, nargs = 0)
 end

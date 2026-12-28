@@ -54,56 +54,108 @@ aligned_bytes(bytes::Integer) = cld(bytes, 64) * 64
 chunk_bytes(s::CoreStreams, slot::Int) = s.chunks[slot] * sizeof(s.eltypes[slot])
 
 """
-    core_bytes(streams, pool, words; shared = true, results = 2) -> NamedTuple
+    CoreRoom
 
-The memory a core of a tile design needs, in bytes: two objects on each of its
-two streams of operands and `results` on that of results (`fifos`), its buffers (`buffers`) and the words of a header
-(`header`). Every buffer starts at a multiple of 64 bytes. The stack is not in it.
+The memory that a core of a tile design needs, in bytes: two objects on each of
+its two streams of operands and `results` on that of results (`fifos`), its
+buffers (`buffers`) and the words of a header (`header`). Every buffer starts at
+a multiple of 64 bytes. [`fits`](@ref) says whether a core has it.
 """
-function core_bytes(streams::CoreStreams, pool::Vector{Type}, words::Int; shared::Bool = true, results::Int = 2)
-    fifos = sum((slot == OUT_STREAM ? results : 2) * aligned_bytes(chunk_bytes(streams, slot)) for slot in 1:3 if shared || slot != SHARED_STREAM)
-    buffers = sum(aligned_bytes(length(T) * sizeof(eltype(T))) for T in pool; init = 0)
-    header = aligned_bytes(4 * words)
-    return (; fifos, buffers, header, total = fifos + buffers + header)
+struct CoreRoom
+    results::Int
+    fifos::Int
+    buffers::Int
+    header::Int
 end
 
-function TileDesign(plans::Vector{CorePlan}; rows::Bool = false, held::Int = 1, kept::Bool = false)
+# The bytes of a core that a design takes up: all but the stack and the
+# constants, and with the least that is left for those.
+used_bytes(room::CoreRoom) = room.fifos + room.buffers + room.header
+needed_bytes(room::CoreRoom) = used_bytes(room) + TILE_STACK + TILE_CORE_DATA
+
+"""
+    fits(room::CoreRoom) -> Bool
+
+Whether a core has the memory that `room` says a design needs.
+"""
+fits(room::CoreRoom) = needed_bytes(room) <= CORE_MEMORY
+
+"""
+    core_room(streams, pool, words; shared) -> CoreRoom
+
+What a core with `streams`, the buffers `pool` and headers of `words` words
+needs, with a stream of what the cores of a column share if `shared`: with two
+objects of results if it has room for them, or else with one.
+"""
+function core_room(streams::CoreStreams, pool::Vector{Type}, words::Int; shared::Bool)
+    two = core_room(streams, pool, words, 2; shared)
+    return fits(two) ? two : core_room(streams, pool, words, 1; shared)
+end
+function core_room(streams::CoreStreams, pool::Vector{Type}, words::Int, results::Int; shared::Bool)
+    fifos = sum((slot == OUT_STREAM ? results : 2) * aligned_bytes(chunk_bytes(streams, slot)) for slot in 1:3 if shared || slot != SHARED_STREAM)
+    buffers = sum(aligned_bytes(length(T) * sizeof(eltype(T))) for T in pool; init = 0)
+    return CoreRoom(results, fifos, buffers, aligned_bytes(4 * words))
+end
+
+"""
+    Unfit
+
+That kernels are not one design, and `why`. `room` is what a core lacks memory
+for, or `nothing` if it lacks something else. The planner compares and reads
+these; where a design has to be made, it is a `KernelError` (see `or_throw`).
+"""
+struct Unfit
+    why::String
+    room::Union{Nothing, CoreRoom}
+end
+Unfit(why::AbstractString) = Unfit(why, nothing)
+KernelError(unfit::Unfit) = KernelError(unfit.room === nothing ? unfit.why : "$(unfit.why). Use smaller tiles")
+
+# The design or the plans that were made, or the error that says why there are none.
+or_throw(x) = x
+or_throw(unfit::Unfit) = throw(KernelError(unfit))
+
+# The design whose cores run `plans`; an error if it is none.
+TileDesign(plans::Vector{CorePlan}; options...) = or_throw(fitted_design(plans; options...))
+
+"""
+    fitted_design(plans; rows = false, held = 1, kept = false) -> Union{TileDesign, Unfit}
+    fitted_design(kernels; held = 1, kept = false)
+
+The [`TileDesign`](@ref) whose cores run `plans`, or the plans of `kernels`, or
+why it does not fit a core.
+"""
+function fitted_design(plans::Vector{CorePlan}; rows::Bool = false, held::Int = 1, kept::Bool = false)
     isempty(plans) && error("IRON: a tile design runs at least one kernel")
     streams = first(plans).streams
     all(p -> p.streams == streams, plans) || error("IRON: the kernels of a tile design are planned for the same streams")
     for slot in 1:3
-        chunk_bytes(streams, slot) % 4 == 0 || throw(
-            KernelError(
-                "an object of the stream $(STREAM_NAMES[slot]) of a core has $(streams.chunks[slot]) \
-                elements of $(latest_string(streams.eltypes[slot])), which is not a whole number of 32-bit words"
-            )
+        chunk_bytes(streams, slot) % 4 == 0 || return Unfit(
+            "an object of the stream $(STREAM_NAMES[slot]) of a core has $(streams.chunks[slot]) \
+            elements of $(latest_string(streams.eltypes[slot])), which is not a whole number of 32-bit words"
         )
     end
     words = HEADER_FIXED + maximum(p -> length(p.fields), plans)
     pool = core_pool(plans)
-    length(pool) <= TILE_POOL || throw(
-        KernelError("the kernels of this tile design keep $(length(pool)) tiles at once in a core, which has at most $TILE_POOL")
-    )
+    length(pool) <= TILE_POOL ||
+        return Unfit("the kernels of this tile design keep $(length(pool)) tiles at once in a core, which has at most $TILE_POOL")
     shared = any(p -> any(a -> access_slot(a) == SHARED_STREAM, p.kernel.accesses), plans)
     (rows && !(shared && all(p -> row_kernel(p.kernel), plans))) &&
         error("IRON: the kernels of a tile design over rows load tiles of the cores of a row and of a column (see `row_kernel`)")
-    fits(used) = used.total + TILE_STACK + TILE_CORE_DATA <= CORE_MEMORY
-    results = fits(core_bytes(streams, pool, words; shared)) ? 2 : 1
-    used = core_bytes(streams, pool, words; shared, results)
-    fits(used) || throw(
-        KernelError(
-            "a core of this tile design needs $(used.total + TILE_STACK + TILE_CORE_DATA) bytes of its $CORE_MEMORY: \
-            $(used.fifos) for two objects on each of its streams of operands and one on that of results \
-            ($(join((string(chunk_bytes(streams, slot)) for slot in 1:3 if shared || slot != SHARED_STREAM), ", ")) bytes an object), \
-            $(used.buffers) for the tiles its kernels keep \
-            ($(join((string(nameof(p.kernel.f), ": ", sum(sizeof, p.buffers; init = 0)) for p in plans), ", "))), \
-            $(used.header) for a header, $TILE_STACK of stack and $TILE_CORE_DATA for constants. Use smaller tiles"
-        )
+    room = core_room(streams, pool, words; shared)
+    fits(room) || return Unfit(
+        "a core of this tile design needs $(needed_bytes(room)) bytes of its $CORE_MEMORY: \
+        $(room.fifos) for two objects on each of its streams of operands and one on that of results \
+        ($(join((string(chunk_bytes(streams, slot)) for slot in 1:3 if shared || slot != SHARED_STREAM), ", ")) bytes an object), \
+        $(room.buffers) for the tiles its kernels keep \
+        ($(join((string(nameof(p.kernel.f), ": ", sum(sizeof, p.buffers; init = 0)) for p in plans), ", "))), \
+        $(room.header) for a header, $TILE_STACK of stack and $TILE_CORE_DATA for constants",
+        room,
     )
-    stack = TILE_STACK + (CORE_MEMORY - used.total - TILE_STACK - TILE_CORE_DATA) ÷ 64 * 64
+    stack = TILE_STACK + (CORE_MEMORY - needed_bytes(room)) ÷ 64 * 64
     held == 1 || rows || error("IRON: only a design over rows has several tiles in an object of the host's")
     kept && !rows && error("IRON: only a design over rows keeps what the cores of a column share in memory tiles")
-    return TileDesign(plans, streams, shared, rows, words, pool, stack, results, held, kept ? kept_bytes(streams, held) : 0, tile_columns())
+    return TileDesign(plans, streams, shared, rows, words, pool, stack, room.results, held, kept ? kept_bytes(streams, held) : 0, tile_columns())
 end
 
 # The memory of a memory tile, in bytes.
@@ -172,15 +224,7 @@ function most_held(kernels::Vector{TileKernel}, streams::CoreStreams)
 end
 
 # Whether the DMA of a memory tile reads an object of `len` elements of `T` as `order` has it.
-function memory_tile_walks(order, len::Int, ::Type{T}) where {T}
-    return try
-        hardware_dims(access_pattern(order, (len,)), T, MEMTILE_DMA; what = "an object of several tiles")
-        true
-    catch e
-        e isa ErrorException || rethrow()
-        false
-    end
-end
+memory_tile_walks(order, len::Int, ::Type{T}) where {T} = walks(access_pattern(order, (len,)), T, MEMTILE_DMA)
 
 """
     holds_whole(plan, held) -> Bool
@@ -650,16 +694,8 @@ function merged_dims(dims::Vector{Tuple{Int, Int}})
 end
 
 # Whether the shim DMA walks `pattern` over elements of `T`.
-function shim_walks(pattern::AccessPattern, ::Type{T}) where {T}
-    all(((extent, stride),) -> stride >= 1, pattern.dims) || return false
-    try
-        hardware_dims(pattern, T, SHIM_DMA; what = "a transfer")
-        return true
-    catch e
-        e isa ErrorException || rethrow()
-        return false
-    end
-end
+shim_walks(pattern::AccessPattern, ::Type{T}) where {T} =
+    all(((extent, stride),) -> stride >= 1, pattern.dims) && walks(pattern, T, SHIM_DMA)
 
 # The cores whose tiles are on the stream of `ctx`, and the iterations of loop
 # `l` of a column.

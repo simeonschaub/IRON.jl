@@ -519,15 +519,8 @@ end
 
 # Whether the DMA of the stream `slot` puts tiles of `shape` of `T` in strips,
 # or back in columns: that of a core walks at most 255 columns.
-function strips_walk(shape::Dims{2}, ::Type{T}, slot::Int) where {T}
-    return try
-        hardware_dims(access_pattern(strip_view(shape, slot), (prod(shape),)), T, slot == OUT_STREAM ? CORE_DMA : MEMTILE_DMA; what = "a stream of tiles in strips")
-        true
-    catch e
-        e isa ErrorException || rethrow()
-        false
-    end
-end
+strips_walk(shape::Dims{2}, ::Type{T}, slot::Int) where {T} =
+    walks(access_pattern(strip_view(shape, slot), (prod(shape),)), T, slot == OUT_STREAM ? CORE_DMA : MEMTILE_DMA)
 
 # Whether a kernel has a product of `nt.muladd_rounded`.
 function has_rounded_product(ir::RegionIR.IR)

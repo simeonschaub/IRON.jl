@@ -714,6 +714,27 @@ end
 core_plan_key(kernel::TileKernel, streams::CoreStreams) =
     hash((kernel.id, streams.eltypes, streams.chunks, streams.strips))
 
+# Why `streams` do not carry the tiles of `kernel`, or `nothing`.
+function stream_problem(kernel::TileKernel, streams::CoreStreams)
+    for a in kernel.accesses
+        slot = access_slot(a)
+        T = streams.eltypes[slot]
+        bytes, object = tile_bytes(a), streams.chunks[slot] * sizeof(T)
+        # A tile of another element type moves as its bits, in whole vectors.
+        cast = a.eltype !== T && sizeof(a.eltype) % sizeof(T) == 0 && bytes % 64 == 0 &&
+            (bytes <= object || (a.kind === :load && object % 64 == 0))
+        (a.eltype === T || cast) ||
+            return "the $(a.kind) at $(a.line) moves tiles of $(a.eltype) of $bytes bytes on the stream \
+            $(STREAM_NAMES[slot]) of a core, which carries $T in objects of $object bytes in this design: \
+            a tile of another element type moves as its bits, in whole vectors of 64 bytes, and one \
+            that is stored in one object"
+        (bytes % object == 0 || bytes < object) ||
+            return "the $(a.kind) at $(a.line) moves tiles of $bytes bytes on a stream whose objects have \
+            $object: a tile is a whole number of objects, or a part of one"
+    end
+    return nothing
+end
+
 """
     core_plan(kernel, streams) -> CorePlan or nothing
 
@@ -723,28 +744,8 @@ that the kernel does not take in strips (see `strip_uses`).
 """
 function core_plan(kernel::TileKernel, streams::CoreStreams)
     name = kernel.f
-    for a in kernel.accesses
-        slot = access_slot(a)
-        T = streams.eltypes[slot]
-        bytes, object = tile_bytes(a), streams.chunks[slot] * sizeof(T)
-        # A tile of another element type moves as its bits, in whole vectors.
-        cast = a.eltype !== T && sizeof(a.eltype) % sizeof(T) == 0 && bytes % 64 == 0 &&
-            (bytes <= object || (a.kind === :load && object % 64 == 0))
-        (a.eltype === T || cast) || throw(
-            KernelError(
-                "the $(a.kind) at $(a.line) moves tiles of $(a.eltype) of $bytes bytes on the stream \
-                $(STREAM_NAMES[slot]) of a core, which carries $T in objects of $object bytes in this design: \
-                a tile of another element type moves as its bits, in whole vectors of 64 bytes, and one \
-                that is stored in one object"
-            )
-        )
-        (bytes % object == 0 || bytes < object) || throw(
-            KernelError(
-                "the $(a.kind) at $(a.line) moves tiles of $bytes bytes on a stream whose objects have \
-                $object: a tile is a whole number of objects, or a part of one"
-            )
-        )
-    end
+    problem = stream_problem(kernel, streams)
+    problem === nothing || kernel_error(problem)
     ir = kernel.ir
     access_of = Dict{RegionIR.Op, TileAccess}(a.op => a for a in kernel.accesses)
     dead = index_only_ops(ir)

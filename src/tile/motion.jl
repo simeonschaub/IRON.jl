@@ -96,7 +96,7 @@ end
 
 The memory that a core of a design of this kernel alone needs for the kernel
 as `reader` read it from `ir`: its streams, the tiles it keeps and its header
-(see `core_bytes`). `full` is with two objects of results, and `design` with
+(see `CoreRoom`). `full` is with two objects of results, and `design` with
 the one object that a design has where two do not fit (see `TileDesign`).
 `nothing` for a kernel that cannot be planned as it is.
 """
@@ -111,9 +111,8 @@ function planned_bytes(@nospecialize(f), @nospecialize(argtypes), ir::RegionIR.I
         shared = any(a -> access_slot(a) == SHARED_STREAM, kernel.accesses)
         # The plan is of this reading only.
         @lock CORE_PLANS_LOCK delete!(CORE_PLANS, core.key)
-        needed(results) = core_bytes(streams, core_pool([core]), HEADER_FIXED + length(core.fields); shared, results).total
-        full = needed(2)
-        (; full, design = full + TILE_STACK + TILE_CORE_DATA <= CORE_MEMORY ? full : needed(1))
+        pool, words = core_pool([core]), HEADER_FIXED + length(core.fields)
+        (; full = used_bytes(core_room(streams, pool, words, 2; shared)), design = used_bytes(core_room(streams, pool, words; shared)))
     catch e
         e isa KernelError || rethrow()
         nothing

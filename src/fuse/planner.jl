@@ -65,10 +65,11 @@ stage_name(op::Operation) = "`$(nameof(typeof(op)))`"
 stage_name(::NPUArray) = "a broadcast without an operation"
 
 """
-    stage_choices(dest, x, asked) -> Vector{StageChoice}
+    stage_choices(dest, x, asked) -> Union{Nothing, Vector{StageChoice}}
 
 The choices of the stage `dest = x` (see [`IRON.choices`](@ref)), of which
-there is one at least.
+there is one at least, or `nothing` if a kernel of the operation would store
+where it reads (`:spare` of `in_place`).
 """
 function stage_choices(dest::NPUArray, @nospecialize(x), asked::Asked = Asked())
     op = operation_of(x)
@@ -84,18 +85,11 @@ function stage_choices(dest::NPUArray, @nospecialize(x), asked::Asked = Asked())
     of = op === nothing ? leaves.result : op
     of isa Union{NPUArray, Operation} || error("IRON: this broadcast has no `NPUArray` of the size of its result, $(join(size(dest), " x "))")
     given = of isa NPUArray ? Any[of] : Any[operands(of)...]
-    in_place(dest, of, leaves) === :spare && throw(ReadsDestination())
+    in_place(dest, of, leaves) === :spare && return nothing
     found = choices(of, dest, f, asked)::Vector{StageChoice}
     isempty(found) && error("IRON: $(stage_name(of)) has no kernel for this stage (asked for $asked)")
     return found
 end
-
-# The stage reads the buffer that it stores into, and not each element for
-# itself alone: `plan_list` gives it another array to store into.
-struct ReadsDestination <: Exception end
-Base.showerror(io::IO, ::ReadsDestination) = print(
-    io, "IRON: the destination of this stage is one of the arrays that it reads, and its kernel cannot store where it reads",
-)
 
 # How the stage `dest = f(of)` with the arrays of `leaves` stores into `dest`:
 # `:apart` from all that it reads, `:same` for a broadcast without an operation
@@ -114,11 +108,8 @@ end
 # it stores into in another order (see `in_place`), a stage into an array
 # `spare` that every run makes anew and one that copies that into `dest`.
 function stage_steps(dest::NPUArray, @nospecialize(x), alone::Bool)
-    try
-        return Any[(dest, x, first(stage_choices(dest, x, Asked(; alone))))], nothing
-    catch e
-        e isa ReadsDestination || rethrow()
-    end
+    found = stage_choices(dest, x, Asked(; alone))
+    found === nothing || return Any[(dest, x, first(found))], nothing
     spare = getfield(dest, :shared).bo === nothing ? typeof(dest)(nothing, similar(getfield(dest, :data))) : _npu_empty(eltype(dest), size(dest))
     copy = Broadcast.instantiate(Broadcast.broadcasted(identity, spare))
     asked = Asked(; alone = false)
