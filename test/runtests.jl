@@ -580,6 +580,23 @@ end
         end
     end
 
+    @testset "builds of the toolchain that are needed" begin
+        jll, peano = IRON.mlir_aie_jll, IRON.AIE_LLVM_Toolchain_jll
+        @test IRON.check_toolchain(peano.artifact_dir) === nothing
+        for package in (jll, peano)
+            newer = (package => v"99.0.0+1",)
+            message = "$(nameof(package)) $(pkgversion(package)) is loaded and 99.0.0+1 is needed"
+            @test_throws message IRON.check_toolchain(peano.artifact_dir; builds = newer)
+        end
+        # The number of the build counts, and a Peano of the user's own has none.
+        exact = pkgversion(jll)
+        after = VersionNumber(exact.major, exact.minor, exact.patch, (), (exact.build[1] + 1,))
+        @test IRON.check_toolchain(peano.artifact_dir; builds = (jll => exact,)) === nothing
+        @test_throws "is needed" IRON.check_toolchain(peano.artifact_dir; builds = (jll => after,))
+        @test IRON.check_toolchain("/opt/llvm-aie"; builds = (peano => v"99",)) === nothing
+        @test_throws "is needed" IRON.check_toolchain("/opt/llvm-aie"; builds = (jll => v"99",))
+    end
+
     @testset "external tools" begin
         mktempdir() do dir
             log = joinpath(dir, "tool.log")
