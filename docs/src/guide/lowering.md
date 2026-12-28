@@ -267,7 +267,7 @@ you keep. For a tile kernel that takes internal functions, which may change:
 
 ```julia
 call = only(IRON.launched_calls(dense!, (y, W, x, T); grid = (32,)))
-design = IRON.kernel_design(IRON.analyzed(call))
+design = IRON.kernels_design([IRON.analyzed(call)])
 IRON.compile(IRON.canonical_program(design); workdir = abspath("build"), cache = false)
 ```
 

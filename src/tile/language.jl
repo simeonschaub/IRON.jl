@@ -149,6 +149,13 @@ result is then that memory (see `core_plan`).
 """
 @intrinsic tile_copy(tile::R)::R where {R <: Tile}
 
+# copy(tile) -> Tile
+#
+# A tile with the elements of `tile`, in a kernel: what a function without `!`
+# starts from when it calls one that changes its argument. A core copies
+# nothing where `tile` is not used afterwards (see `tile_copy`).
+@inline Base.copy(tile::Tile) = tile_copy(tile)
+
 """
     tile_moved(tile, operands...) -> Tile
 
@@ -173,13 +180,24 @@ the view has to lie within it. `offset` may be known at run time only.
 
 # --- the language ------------------------------------------------------------------------
 
+# A function of the tile language that is called on the host: with an array of
+# the host, or, for a function that takes none, outside the code of a kernel.
+struct HostCall <: Exception
+    name::String
+end
+Base.showerror(io::IO, e::HostCall) = print(
+    io, "IRON: `", e.name, "` is called in a tile kernel, which runs on the cores of the NPU; it was called on the host. \
+    A kernel is launched with `@npu grid = (...) kernel(args...)`, or called with `@tile` in a program"
+)
+
 """
     nt.bid(axis) -> Int
 
 The index of the grid point a tile kernel computes along `axis` of the grid,
 from 1.
 """
-@inline bid(axis::Integer) = block_id(Int(axis))
+bid(axis::Integer) = throw(HostCall("nt.bid"))
+Base.Experimental.@overlay IRONMethodTable @inline bid(axis::Integer) = block_id(Int(axis))
 
 """
     nt.num_blocks(axis) -> Int
@@ -187,7 +205,8 @@ from 1.
 The extent of the grid of a launch along `axis`. It is known when a launch
 starts: it may be a loop bound, or anything computed from one.
 """
-@inline num_blocks(axis::Integer) = block_count(Int(axis))
+num_blocks(axis::Integer) = throw(HostCall("nt.num_blocks"))
+Base.Experimental.@overlay IRONMethodTable @inline num_blocks(axis::Integer) = block_count(Int(axis))
 
 @inline Base.size(a::TileArray, axis::Integer) = array_size(a, Int(axis))
 @inline Base.size(a::TileArray{T, N}) where {T, N} = ntuple(d -> array_size(a, d), Val(N))
@@ -209,6 +228,11 @@ The tiles of `shape` along `axis` of `A`: `cld(size(A, axis), shape[axis])`.
     "`nt.load` and `nt.store` take `index`, `shape`, `tile` and `padding_mode` of cuTile.jl's keywords, `edge`, \
     for a load `hold`, and no other: there are no hints for a transfer. The tiles of `nt.eachtile` have the \
     `padding_mode`, the `edge` and the `hold` it is given"
+)
+@inline check_view_keywords(::@NamedTuple{}) = nothing
+@inline check_view_keywords(::NamedTuple) = kernel_problem(
+    "`nt.eachtile` takes `step` and `padding_mode` of cuTile.jl's keywords, `edge` and `hold`, and no other: \
+    there are no hints for a transfer"
 )
 
 @inline padding(mode::PaddingMode.T) = mode
@@ -309,6 +333,7 @@ end
 end
 @inline load(a::TileArray; index, shape, unsupported...) = load(a, index, shape; unsupported...)
 @inline load(v::TiledView; index, unsupported...) = load(v, index; unsupported...)
+load(::IRON.NPUArray, rest...; options...) = throw(HostCall("nt.load"))
 
 """
     nt.store(A, index, tile; edge = :pad) -> tile
@@ -347,6 +372,7 @@ end
 end
 @inline store(a::TileArray; index, tile, unsupported...) = store(a, index, tile; unsupported...)
 @inline store(v::TiledView; index, tile, unsupported...) = store(v, index, tile; unsupported...)
+store(::IRON.NPUArray, rest...; options...) = throw(HostCall("nt.store"))
 
 """
     nt.eachtile(A, shape; step = shape, padding_mode = nt.PaddingMode.Zero, edge = :pad, hold = 0)
@@ -362,11 +388,13 @@ keywords but `edge` and `hold` are cuTile.jl's.
 """
 @inline function eachtile(
         a::TileArray{T, N}, shape::NTuple{N, Integer};
-        step::NTuple{N, Integer} = shape, padding_mode = PaddingMode.Zero, edge = :pad, hold::Integer = 0,
+        step::NTuple{N, Integer} = shape, padding_mode = PaddingMode.Zero, edge = :pad, hold::Integer = 0, unsupported...,
     ) where {T, N}
+    check_view_keywords(values(unsupported))
     mode, ends = padding(padding_mode), edges(edge, Val(N))
     return TiledView{typeof(a), map(Int, shape), map(Int, step), padding(mode, ends), ends, Int(hold)}(a)
 end
+eachtile(::IRON.NPUArray, rest...; options...) = throw(HostCall("nt.eachtile"))
 
 # --- tiles as values --------------------------------------------------------------------
 
@@ -789,6 +817,18 @@ struct ConvertTo{T} end
 @inline Base.Broadcast.broadcasted(::TileStyle, ::Type{T}, x) where {T} =
     Base.Broadcast.Broadcasted{TileStyle}(ConvertTo{T}(), (x,))
 
+# `shift_round_saturate.(T, x, shift)`, whose first argument is no operand.
+struct RoundTo{T} end
+@inline (::RoundTo{T})(x, shift::Integer) where {T} = shift_round_saturate(T, x, constant_shift(shift))
+
+# constant_shift(shift) -> Int32
+#
+# The `shift` of a `shift_round_saturate` of tiles, which is a constant from 0 to 31:
+# another one is an error when the kernel is compiled.
+@intrinsic constant_shift(shift::T)::Int32 where {T <: Integer}
+@inline Base.Broadcast.broadcasted(::TileStyle, ::typeof(shift_round_saturate), ::Base.RefValue{Type{T}}, x, shift) where {T} =
+    Base.Broadcast.Broadcasted{TileStyle}(RoundTo{T}(), (x, shift))
+
 # convert(Tile{T}, tile) -> Tile
 #
 # The elements of `tile` converted to `T`, as `T.(tile)`: cuTile.jl's spelling.
@@ -838,11 +878,12 @@ ruled_type(::Type{T}, ::Type{U}, rest::Type...) where {T, U} = same_kind(T, U) ?
 @inline scalar_as(::Type{Float32}, x::BFloat16) = Splat{Float32, BFloat16}(x)
 
 # The operands `args` of the function `f`, whose element types as tiles are
-# `eltypes`, with the numbers converted. A shift count does not type the
-# result, and `copysign` and `flipsign` take the sign of their second operand
-# only, so the numbers of these stay as they are, as does a number that `oftype`
-# converts to.
-const UNRULED = Union{typeof(<<), typeof(>>), typeof(>>>), typeof(copysign), typeof(flipsign)}
+# `eltypes`, with the numbers converted. These functions keep their numbers as written:
+#
+# - the shifts and `shift_round_saturate`, whose count does not type the result,
+# - `copysign` and `flipsign`, which take only the sign of their second operand,
+# - `oftype`, for the number that it converts to.
+const UNRULED = Union{typeof(<<), typeof(>>), typeof(>>>), typeof(copysign), typeof(flipsign), RoundTo}
 @inline ruled_args(f, args::Tuple, eltypes::Tuple) = map(x -> ruled_scalar(x, eltypes), args)
 @inline ruled_args(::UNRULED, args::Tuple{Any, Any}, ::Tuple) = args
 @inline ruled_args(::typeof(oftype), args::Tuple{Number, Any}, ::Tuple) = args
@@ -914,6 +955,7 @@ function no_lanes_message(@nospecialize(F), lanes)
 end
 function_name(@nospecialize(F)) = Base.issingletontype(F) ? "`$(F.instance)`" : "a `$F`"
 function_name(::Type{ConvertTo{T}}) where {T} = "the conversion to `$T`"
+function_name(::Type{RoundTo{T}}) where {T} = "`shift_round_saturate` to `$T`"
 function_name(::Type{typeof(Base.literal_pow)}) = "`^` with a literal exponent"
 
 # The shape of a dimensionless or one-dimensional tile as a matrix.
@@ -988,7 +1030,8 @@ end
 # under [`@fuse`](@ref). Without `dest`, the result is a new tile of the core's.
 # `dest` may be an argument of the expression that has its shape. `dest .= ...`
 # is discouraged in a kernel, as all that changes a tile in place is.
-@inline function Base.copyto!(dest::Tile{T}, bc::Base.Broadcast.Broadcasted{TileStyle}) where {T}
+@inline Base.copyto!(dest::Tile, bc::Base.Broadcast.Broadcasted{TileStyle}) = copy_lanes!(dest, bc)
+@inline function copy_lanes!(dest::Tile{T}, bc::Base.Broadcast.Broadcasted{TileStyle}) where {T}
     f = flat(bc)
     shape = broadcast_shape(f.args...)
     size(dest) == shape || throw(KernelError("a broadcast that gives a tile of $shape is stored in one of $(size(dest))"))

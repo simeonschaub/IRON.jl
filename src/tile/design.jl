@@ -249,7 +249,7 @@ the core's row. Such a design sends those tiles once to each row of the array
 instead of once to each column: in every round of every column, the cores of
 a row are sent the same tiles. The header of a stage is then the same for
 the cores of a row, and the rounds of each column arrive on the stream of the
-column (see `COLUMN_WORDS`).
+column (see `column_part`).
 """
 function row_kernel(kernel::TileKernel)
     kernel.axes == 2 || return false
@@ -1087,7 +1087,7 @@ function header_elements(design::TileDesign)
 end
 
 # The elements of the header buffer that the words of the rounds of one column
-# of a design over rows take: an object of the shared stream (see `COLUMN_WORDS`).
+# of a design over rows take: an object of the shared stream (see `column_part`).
 column_elements(design::TileDesign) = chunk_bytes(design.streams, SHARED_STREAM) ÷ sizeof(design.streams.eltypes[OWN_STREAM])
 
 # The elements of the header buffer that one stage takes: the headers of its
@@ -1105,16 +1105,14 @@ function header_part(design::TileDesign, index::Int, c::Int)
     return base + (c - 1) * per, per
 end
 
-# Where the rounds of column `c` of stage `index` of a design over rows start in the header buffer.
+# Where the rounds of column `c` of stage `index` of a design over rows start
+# in the header buffer. They are four words, which the cores of the column read
+# from the shared stream after the header of a stage: the rounds, the band of
+# the first round and the step to the next, and the objects of the stream of
+# the row that they take after their rounds, which the columns with more rounds
+# use.
 column_part(design::TileDesign, index::Int, c::Int) =
     (index - 1) * stage_header_elements(design) + header_elements(design) + (c - 1) * column_elements(design)
-
-# The words of the rounds of a column of a design over rows, which its cores
-# read from the shared stream after the header of a stage: the rounds, the
-# band of the first round and the step to the next, and the objects of the
-# stream of the row that they take after their rounds, which the columns with
-# more rounds use.
-const COLUMN_WORDS = 4
 
 # The objects that a core takes from the stream of its row in one round of `stage`.
 function row_objects(design::TileDesign, stage::StageLaunch)
@@ -1194,7 +1192,7 @@ function header_words(design::TileDesign, stages::Vector{StageLaunch})
             most = maximum(share -> share.rounds, shares)
             per_round = row_objects(design, stage)
             for r in 1:CORE_ROWS
-                # The rounds are those of the column (see `COLUMN_WORDS`).
+                # The rounds are those of the column (see `column_part`).
                 header = Int32[stage.kind, 0, r, 0, 0, 0, fields...]
                 start = first(header_part(design, index, r)) * sizeof(T) ÷ 4
                 sent = design.held * per

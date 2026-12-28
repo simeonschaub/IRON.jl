@@ -57,6 +57,9 @@ const NNlibExt = Base.get_extension(IRON, :IRONNNlibExt)
     @test_throws "pooled once" maxpool(maxpool(c, (2, 2)), (2, 2))
     @test_throws "as part of the convolution" maxpool(X, (2, 2))
     @test_throws ArgumentError maxpool(c, (25, 25))
+    # The destination of a convolution is no array of the buffer of an operand.
+    X, K = host_array(BFloat16, 8, 8, 1, 2), host_array(BFloat16, 5, 5, 1, 4)
+    @test_throws "cannot be one of its operands" IRON.fused_conv!(reshape(X, 4, 4, 4, 2), nothing, Conv(X, K), Any[])
 end
 
 @testset "@fuse and convolutions" begin

@@ -51,7 +51,7 @@ end
     |  the instructions of the launch                            and on disk
     v
  plan            `TilePlan`                                      src/fuse/tiles.jl
-    |  `run_launch!`: packed weights, numbers, `run_launch`
+    |  `run_entry!`: packed weights, numbers, `run_launch`
     v
  NPU             XRT runs the instructions on the design         src/runtime.jl
 ```
@@ -388,9 +388,9 @@ statements from that launch on are scheduled again, into other launches.
 [The design and the sequence](@ref) says how a design of tile kernels and the
 transfers of a launch are made.
 
-`run_launch!` takes the lock of the plan, packs the weights of convolutions,
-checks that every array the launch reads has defined contents
-(`define_results!`), and hands the arrays and the numbers of the launch to
+`run_entry!` takes the lock of each launch of the list, packs the weights of
+convolutions, checks that every array the launch reads has defined contents
+(`check_defined`), and hands the arrays and the numbers of the launch to
 `run_launch`, which is what an `@npu` program runs on as well. It returns
 without waiting for the run (see [Streams](@ref)). Arrays whose sizes are not
 whole tiles are loaded with padding by the design or, where a transfer cannot
@@ -405,7 +405,7 @@ and rethrows.
 Every task has a stream of its own (`IRON.stream`), as in CUDA.jl. Its
 launches behave as if they ran in the order it submitted them, and none waits
 for the one before it. `src/stream.jl` has the unit of this, a `Work`: a run,
-or work left for the host. The arrays of one buffer share a `BufferState`. It
+or work left for the host. The arrays of one buffer share a `SharedBuffer`. It
 says which unfinished work writes the buffer, which reads it, and which side,
 host or NPU, wrote it last.
 

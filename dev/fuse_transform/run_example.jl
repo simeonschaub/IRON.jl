@@ -17,7 +17,7 @@ if MODE == "build"
                 c::CompiledProgram, arrays::Vector{Any}, writes::AbstractVector{Bool}, reads::AbstractVector{Bool};
                 sync::Bool = false, async::Bool = true, reason::AbstractString = LAUNCH_FAILED,
             )
-            flush!()
+            check_host_access()
             Main.LAUNCHES[] += 1
             return nothing
         end
@@ -25,7 +25,7 @@ if MODE == "build"
                 s::Sequence, arrays::AbstractVector, writes::AbstractVector{Bool}, reads::AbstractVector{Bool};
                 sync::Bool = false, async::Bool = true, reason::AbstractString = LAUNCH_FAILED,
             )
-            flush!()
+            check_host_access()
             Main.LAUNCHES[] += 1
             return nothing
         end

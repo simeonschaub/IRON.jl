@@ -286,7 +286,7 @@ pass_shadowed(n) = n
         let
             @test_throws "an error of planning the stage at" @fuse c33 .= square * square
         end
-        @test occursin("did not complete", something(c33.undefined, ""))
+        @test occursin("did not complete", something(c33.shared.undefined, ""))
     end
 
     # A block: the variables that its statements assign are assigned after it.
@@ -750,11 +750,11 @@ end
     # A call that fails leaves what it was to store without defined contents,
     # and a call that succeeds after it defines them again.
     @test_throws DimensionMismatch pass_lists(() -> pass_failing!(y, W, x, pass_array(BFloat16, 8, 5)))
-    @test occursin("threw an error first", y.undefined)
+    @test occursin("threw an error first", y.shared.undefined)
     recorder = task_local_storage(IRON.RECORDER_KEY)
     @test recorder.depth == 0 && isempty(recorder.kinds) && IRON.RECORDING[] == 0
     result, lists = pass_lists(() -> pass_failing!(y, W, x, W))
-    @test y.undefined === nothing && length(only(lists)) == 2 && result !== y
+    @test y.shared.undefined === nothing && length(only(lists)) == 2 && result !== y
 end
 
 @testset "the tiles of a stage without an operation" begin
@@ -1126,7 +1126,7 @@ end
     text = plan_of(() -> mul!(c, v, v))
     @test rest(text) == "launch 1:\n  stage 1: a2 = a1 * a1\n    a1 64 x 64 BFloat16 -> a2 64 x 64 Float32\n"
     @test plan_of(() -> nothing) == "`@device_code_npu`: the expression has no stages on the NPU\n"
-    foreach(a -> a.undefined = nothing, (p, h, s, y, c))
+    foreach(a -> IRON.undefine!(a, nothing), (p, h, s, y, c))
     IRON.empty_plans!()
 end
 
@@ -1729,8 +1729,8 @@ end
     empty(M, K, N) = (pass_array(BFloat16, M, N), pass_array(BFloat16, M, K), pass_array(BFloat16, K, N))
     for (M, K, N) in ((64, 64, 0), (0, 64, 16), (0, 0, 0))
         y, A, B = empty(M, K, N)
-        y.undefined = "new"
-        @test pass_product!(y, A, B) === y && y.undefined === nothing
+        IRON.undefine!(y, "new")
+        @test pass_product!(y, A, B) === y && y.shared.undefined === nothing
         out = pass_array(Float32, M, N)
         @test mul!(out, A, B) === out
     end
@@ -1780,9 +1780,17 @@ const PASS_CONSTANTS = (pass_array(BFloat16, 64, 64), pass_array(BFloat16, 64, 1
 const PASS_HIDDEN_LINE = @__LINE__() + 1
 @noinline pass_hidden(n) = size(pass_inner(PASS_CONSTANTS...), 1) + n
 @fuse pass_wraps(n::Int) = pass_hidden(n)
-@fuse pass_launches_tiles(W, x, y) = (IRON.@npu IRON.NPUTile.layernorm!(y, x); BFloat16.(W * x))
-@fuse pass_designs_tiles(W, x, y) = (IRON.NPUTile.design(() -> IRON.NPUTile.layernorm!(y, x)); BFloat16.(W * x))
-@fuse pass_prints_tiles(W, x, y) = (IRON.@device_code_tiles io = devnull IRON.NPUTile.layernorm!(y, x); BFloat16.(W * x))
+# A tile kernel, with tile sizes and a grid by default.
+function pass_copied!(y, x, tiles)
+    j = IRON.NPUTile.bid(1)
+    IRON.NPUTile.store(y, (1, j), IRON.NPUTile.load(x, (1, j), tiles))
+    return nothing
+end
+IRON.NPUTile.default_tiles(::typeof(pass_copied!), y, x) = (size(x, 1), 16)
+IRON.NPUTile.default_grid(::typeof(pass_copied!), y, x, tiles) = (cld(size(x, 2), 16),)
+@fuse pass_launches_tiles(W, x, y) = (IRON.@npu pass_copied!(y, x); BFloat16.(W * x))
+@fuse pass_designs_tiles(W, x, y) = (IRON.NPUTile.design(() -> pass_copied!(y, x)); BFloat16.(W * x))
+@fuse pass_prints_tiles(W, x, y) = (IRON.@device_code_tiles io = devnull pass_copied!(y, x); BFloat16.(W * x))
 
 @testset "what the second review found" begin
     W, x = pass_array(BFloat16, 64, 64), pass_array(BFloat16, 64, 16)
@@ -1828,7 +1836,7 @@ const PASS_HIDDEN_LINE = @__LINE__() + 1
     @test_throws "the dry run recorded no matrix product" IRON.SharedDesign(() -> (pass_product!(ye, W, xe); mul!(fe, W, xe)); compiling = nothing)
     printed = sprint(io -> IRON.@device_code_npu io = io (pass_product!(ye, W, xe); mul!(fe, W, xe)))
     @test count("1 stage stores into arrays without elements, which is no launch", printed) == 2
-    @test ye.undefined === nothing && fe.undefined === nothing
+    @test ye.shared.undefined === nothing && fe.shared.undefined === nothing
 
     # A function under `@fuse` without a stage that calls a fused function
     # where the pass does not look: the error names the line of that call.
@@ -1953,7 +1961,7 @@ end
     # The dry run goes through the pass, with its folds, and launches nothing:
     # what the stages were to store cannot be read until it is over.
     compiled = IRON.COMPILED_FUSED[]
-    hs[1].undefined = "not stored yet"
+    IRON.undefine!(hs[1], "not stored yet")
     design = let
         IRON.SharedDesign(; compiling = nothing) do
             @test IRON.dry_run() && IRON.SHARED[] === nothing
@@ -1965,8 +1973,8 @@ end
         end
     end
     @test IRON.COMPILED_FUSED[] > compiled && !IRON.dry_run()
-    @test hs[1].undefined == "not stored yet" && hs[2].undefined === nothing && hs[3].undefined === nothing
-    hs[1].undefined = nothing
+    @test hs[1].shared.undefined == "not stored yet" && hs[2].shared.undefined === nothing && hs[3].shared.undefined === nothing
+    IRON.undefine!(hs[1], nothing)
     @test !isempty(kernel_ids(design))
     @test occursin("tile kernels", sprint(show, design))
     # A stage without a product is not computed in the dry run either, and
@@ -1977,9 +1985,9 @@ end
             pass_shared_plain!(z, x)
             @test_throws "dry run for an `IRON.SharedDesign`" IRON.check_defined(z)
         end
-        @test kernel_ids(same) == kernel_ids(design) && z.undefined === nothing
+        @test kernel_ids(same) == kernel_ids(design) && z.shared.undefined === nothing
         @test_throws "recorded no matrix product and no convolution" IRON.SharedDesign(() -> pass_shared_plain!(z, x); compiling = nothing)
-        @test z.undefined === nothing
+        @test z.shared.undefined === nothing
         # A second dry run adds to the kernels of a design, in a new one.
         more = IRON.SharedDesign(() -> pass_shared_tanh!(y, W, x), design; compiling = nothing)
         @test issubset(kernel_ids(design), kernel_ids(more)) && length(kernel_ids(more)) > length(kernel_ids(design))
@@ -1987,15 +1995,15 @@ end
     end
 
     # An error in the dry run leaves the arrays as they were.
-    y.undefined = "before"
+    IRON.undefine!(y, "before")
     let
         @test_throws "stop" IRON.SharedDesign(; compiling = nothing) do
             pass_shared_tanh!(y, W, x)
             error("stop")
         end
     end
-    @test y.undefined == "before" && !IRON.dry_run()
-    y.undefined = nothing
+    @test y.shared.undefined == "before" && !IRON.dry_run()
+    IRON.undefine!(y, nothing)
 
     # A task started in the dry run records too. One that calls a fused
     # function after the dry run has ended fails, and what it was to store
@@ -2011,8 +2019,8 @@ end
     @test kernel_ids(tasked) == kernel_ids(design)
     put!(go, nothing)
     @test_throws "after the dry run had ended" fetch(late[])
-    @test occursin("after the dry run had ended", something(y.undefined, ""))
-    y.undefined = nothing
+    @test occursin("after the dry run had ended", something(y.shared.undefined, ""))
+    IRON.undefine!(y, nothing)
 
     # What a build throws. Code that is too much for a core is an error
     # that names the kernels, where the design is made; a stack that does
@@ -2041,11 +2049,11 @@ end
     let
         IRON.shared(design; strict = true) do
             @test_throws r"with `strict`, a fused function does not run on the shared design: the dry run recorded no launch whose tile kernels compute its stages.*fuse_pass.jl:\d+"s pass_shared_tanh!(y, W, x)
-            @test occursin("did not complete", something(y.undefined, ""))
+            @test occursin("did not complete", something(y.shared.undefined, ""))
             @test_throws r"does not run on the shared design: it has a broadcast without an operation.*fuse_pass.jl:\d+"s pass_shared_plain!(z, x)
         end
     end
-    y.undefined = z.undefined = nothing
+    foreach(a -> IRON.undefine!(a, nothing), (y, z))
 
     # Without `strict`, what the kernels of the design do not compute is
     # planned as outside of `IRON.shared`, on a design of its own, and its

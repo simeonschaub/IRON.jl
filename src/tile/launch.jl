@@ -173,6 +173,13 @@ function core_plans(kernels::Vector{TileKernel})
         plans = Union{Nothing, CorePlan}[core_plan(kernel, strips) for kernel in kernels]
         any(isnothing, plans) || return CorePlan[plans...]
     end
+    any(kernel -> has_rounded_product(kernel.ir), kernels) && throw(
+        KernelError(
+            "a core computes `nt.muladd_rounded` with its tiles in strips of 8 rows only, and another use of one of them, or its \
+            size, does not allow that. Load the factors whole and use them in products of the same sizes only, and use the sums in \
+            products and in broadcasts such as `shift_round_saturate.(Int8, c, 4)`"
+        )
+    )
     return CorePlan[core_plan(kernel, streams) for kernel in kernels]
 end
 
@@ -337,13 +344,14 @@ same_mark(@nospecialize(mark), @nospecialize(a), ::Vector{NPUArray}) = !(a isa U
 # A launch that was made, and what it was made for: the design that was asked
 # for, and the function, grid and argument marks of each call. `kernels` are
 # the `id`s of the kernels that the functions were in the world age `world`,
-# the last one the launch was found to be of. `keep` is what `KEEP_SHARED` was.
+# the last one the launch was found to be of. `switches` is what `tile_switches()`
+# was: the design of a launch and its sequence depend on them.
 mutable struct MadeLaunch
     const design::Union{Nothing, CompiledTileDesign}
     const calls::Vector{Tuple{Any, Dims, Vector{Any}}}
     const kernels::Vector{UInt}
     const launch::TileLaunch
-    const keep::Union{Nothing, Bool}
+    const switches::Any
     @atomic world::UInt
 end
 
@@ -364,7 +372,7 @@ function launch_hash(calls::Vector{TileCall})
 end
 
 function is_launch_of(made::MadeLaunch, calls::Vector{TileCall}, arrays::Vector{NPUArray}, design)
-    made.design === design && made.keep === KEEP_SHARED[] && length(made.calls) == length(calls) || return false
+    made.design === design && made.switches == tile_switches() && length(made.calls) == length(calls) || return false
     for ((f, grid, marks), call) in zip(made.calls, calls)
         f === call.f && grid == call.grid && length(marks) == length(call.args) || return false
         for (mark, a) in zip(marks, call.args)
@@ -408,7 +416,7 @@ function launch_tiles(calls::Vector{TileCall}; design::Union{Nothing, CompiledTi
             stale = made
             made = MadeLaunch(
                 design, Tuple{Any, Dims, Vector{Any}}[(c.f, c.grid, Any[argument_mark(a, arrays) for a in c.args]) for c in calls],
-                ids, new_launch(TileStage[TileStage(k, c, arrays) for (k, c) in zip(kernels, calls)], arrays, design), KEEP_SHARED[], world,
+                ids, new_launch(TileStage[TileStage(k, c, arrays) for (k, c) in zip(kernels, calls)], arrays, design), tile_switches(), world,
             )
             @lock MADE_LAUNCHES_LOCK begin
                 known = get!(() -> MadeLaunch[], MADE_LAUNCHES, key)
@@ -450,7 +458,9 @@ function new_launch(
     )
     design === nothing && (design = launch_design(stages, arrays))
     kinds = stage_kinds(design, stages)
-    key = (kinds, stages_key(stages, arrays), whole_stores)
+    # A design can run a launch with or without its memory tiles keeping what
+    # they send again (see `launch_kept`), which is a switch of the scope.
+    key = (kinds, stages_key(stages, arrays), whole_stores, tile_switches())
     return @lock design.lock get!(() -> make_launch(design, kinds, stages, arrays; whole_stores), design.sequences, key)
 end
 
@@ -679,13 +689,12 @@ const PROGRAM = Base.ScopedValues.ScopedValue{Union{Nothing, Vector{TileCall}}}(
 """
     IRON.tile_call(f, args; grid = nothing) -> TileCall
 
-The call of the tile kernel `f` that `@npu` and `@tile` make: a library kernel
-that is called without its tile sizes gets those it takes by default, as an
-[`nt.Constant`](@ref) after `args`, and the grid is `grid` or the one a
-library kernel has by default.
+The call of the tile kernel `f` that `@npu` and `@tile` make: a kernel with
+[`nt.default_tiles`](@ref) that is called without its tile sizes gets them, as
+an [`nt.Constant`](@ref) after `args`, and the grid is `grid` or the kernel's
+[`nt.default_grid`](@ref).
 """
 function tile_call(f, args::Tuple; grid = nothing)
-    grid === nothing && (f = preferred_kernel(f, args...))
     if applicable(default_tiles, f, args...)
         args = (args..., Constant(default_tiles(f, args...)))
     end
@@ -699,8 +708,9 @@ function tile_call(f, args::Tuple; grid = nothing)
 end
 
 # Whether `@npu f(args...)` without options launches the tile kernel `f`,
-# rather than runs the program `f`: `f` is a library kernel, or has a constant
-# among its arguments, which only a kernel takes.
+# rather than runs the program `f`: `f` has tile sizes or a grid by default, or
+# a constant among its arguments, which only a kernel takes. A kernel that has
+# none of them is run as a program, and `program_stages` says so.
 is_kernel_call(f, args::Tuple) =
     any(a -> a isa Constant, args) || applicable(default_tiles, f, args...) || applicable(default_grid, f, args...)
 
@@ -721,7 +731,19 @@ end
 function program_stages(f, args...)
     PROGRAM[] === nothing || throw(KernelError("a program is launched with `@npu` from the host, not from another program"))
     calls = TileCall[]
-    result = Base.ScopedValues.with(() -> f(args...), PROGRAM => calls)
+    result = try
+        Base.ScopedValues.with(() -> f(args...), PROGRAM => calls)
+    catch e
+        e isa NPUTile.HostCall || rethrow()
+        # `f` is run on the host as a program is, and computes as a kernel does.
+        throw(
+            KernelError(
+                "`$f` calls `$(e.name)` on the host, which a tile kernel does on a core. If `$f` is a tile kernel, \
+                it has no grid by default: launch it with `grid = (...)`, the number of grid points along each axis. \
+                If it is a program, it calls the kernels that compute with `@tile`"
+            )
+        )
+    end
     isempty(calls) && throw(KernelError("the program `$f` has no stage: it calls no tile kernel with `@tile`"))
     return calls, result
 end
@@ -805,8 +827,8 @@ end
 Launch the tile kernel `kernel` on the NPU: once for every point of `grid`,
 on the 32 cores. `args` are the arguments of the kernel: `NPUArray`s,
 integers, functions and [`nt.Constant`](@ref)s, such as the tile sizes. A
-library kernel has a grid by default, and tile sizes if it is called without
-them.
+kernel with a method of [`nt.default_grid`](@ref) needs no `grid`, and one
+with a method of [`nt.default_tiles`](@ref) no tile sizes.
 
 The second form runs the function `program` on the host as a program: the tile
 kernels it calls with [`@tile`](@ref) are the stages of one launch, which runs

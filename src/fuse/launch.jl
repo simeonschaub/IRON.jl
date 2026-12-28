@@ -48,12 +48,13 @@ end
 # told apart by `keys` (see `buffer_key`): it is added if it is not one of them.
 # An array of the same buffer, elements, and size as one of them is that one,
 # as a `reshape` to the size that an array has is.
-function position!(arrays::Vector{Any}, keys::Vector{UInt}, x)
+function position!(arrays::Vector{Any}, keys::Vector{NTuple{2, UInt}}, x)
     i = findfirst(y -> y === x, arrays)
     i === nothing || return i
-    key = buffer_key(x)::UInt
+    key = buffer_key(x)::NTuple{2, UInt}
     for (i, k) in enumerate(keys)
         k == key && typeof(arrays[i]) === typeof(x) && size(arrays[i]) == size(x) && return i
+        check_apart(k, key)
     end
     push!(keys, key)
     push!(arrays, x)
@@ -68,7 +69,7 @@ end
 # another size.
 function run_slots(statements::Vector{Statement})
     # One typed key an array: this is on the way of every run.
-    arrays, numbers, keys = Any[], Any[], UInt[]
+    arrays, numbers, keys = Any[], Any[], NTuple{2, UInt}[]
     slots = map(statements) do s
         (
             operands = (position!(arrays, keys, s.operands[1]), position!(arrays, keys, s.operands[2])),
@@ -528,14 +529,8 @@ function tile_plan!(launch::Launch, given::Vector{NPUArray})
     return launch.plan[] = plan
 end
 
-"""
-    flush!()
-
-What everything that reads or writes an [`NPUArray`](@ref) on the host calls
-first. In a fused function that is running, a use of an array by the host is
-an error (see `host_access`): the stages of the function run when it returns.
-"""
-flush!() = (RECORDING[] == 0 || host_access(); nothing)
+# What `check_host_access` of `src/stream.jl` calls.
+HOST_ACCESS_CHECK[] = () -> (RECORDING[] == 0 || host_access(); nothing)
 
 """
     @device_code_npu [io = stdout] ex

@@ -16,14 +16,14 @@ if MODE == "build"
                 c::CompiledProgram, arrays::Vector{Any}, writes::AbstractVector{Bool}, reads::AbstractVector{Bool};
                 sync::Bool = false, async::Bool = true, reason::AbstractString = LAUNCH_FAILED,
             )
-            flush!()
+            check_host_access()
             return nothing
         end
         function run_sequence!(
                 s::Sequence, arrays::AbstractVector, writes::AbstractVector{Bool}, reads::AbstractVector{Bool};
                 sync::Bool = false, async::Bool = true, reason::AbstractString = LAUNCH_FAILED,
             )
-            flush!()
+            check_host_access()
             return nothing
         end
     end

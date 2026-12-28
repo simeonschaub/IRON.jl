@@ -218,7 +218,7 @@ function emit_repeated!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
     lower, step = read_operand!(kc, block, literal(0)), read_operand!(kc, block, literal(1))
     r = RegionIR.region(kc.ir, found.body, :body)
     body, inner = build_body!(kc, r)
-    emit_yield!(inner, body, r)
+    emit_yield!(inner, body, r, ())
     push!(block, scf.for_(lower, upper, step, IR.Value[]; region = region(body), results = IR.Type[], location = loc(kc.ctx)))
     return true
 end

@@ -1,8 +1,8 @@
 """
     IRON.NPUTile
 
-What a tile kernel is written with, and the tile kernels of the library. It is
-used under a short name, as cuTile.jl is:
+What a tile kernel is written with. It is used under a short name, as
+cuTile.jl is:
 
     import IRON.NPUTile as nt
 
@@ -18,7 +18,7 @@ The launches, [`@npu`](@ref IRON.@npu) and [`@tile`](@ref IRON.@tile), are IRON'
 """
 module NPUTile
 
-using ..IRON: IRON, IRONMethodTable, @intrinsic, KernelError, kernel_problem, Vec, vload, vstore!, Cursor, cursor, stepped, vbroadcast, vwindow, vzip, vjoined, vhalf, vmatmul, vtranspose, Mat, convert_elements, reduce_lanes, mac_columns!, inverse_sqrt
+using ..IRON: IRON, IRONMethodTable, @intrinsic, KernelError, kernel_problem, Vec, vload, vstore!, Cursor, cursor, stepped, vbroadcast, vwindow, vzip, vjoined, vhalf, vmatmul, vtranspose, vsrs, vups, Mat, convert_elements, reduce_lanes, mac_columns!, inverse_sqrt, shift_round_saturate
 import ..IRON: Tile
 using ..IRON: BFloat16, UNIT_LANES, decode_tile!
 using LinearAlgebra: LinearAlgebra, mul!
@@ -35,41 +35,46 @@ include("strips.jl")
 # --- what a launch asks of a kernel, and what it shows ------------------------------------
 #
 # The functions here have their methods where the compiler is (`launch.jl`,
-# `reflection.jl`) and, for the kernels of the library, in `library.jl`.
+# `reflection.jl`), and a kernel adds its own to `default_tiles` and `default_grid`.
 
 """
     nt.default_tiles(kernel, args...) -> Tuple
 
-The tile sizes that `@npu` and `@tile` pass to the library kernel `kernel`
-called with `args`, without its last argument: the first of
-[`nt.candidates`](@ref).
+The tile sizes that `@npu` and `@tile` pass to `kernel` when it is called with
+`args`, its arguments without the tile sizes. A kernel has none until a method
+is defined for it:
+
+    function scale!(y, x, tiles)
+        j = nt.bid(1)
+        nt.store(y, (1, j), nt.load(x, (1, j), tiles) .* 2.0f0)
+        return nothing
+    end
+    # Whole columns, 16 of them.
+    nt.default_tiles(::typeof(scale!), y, x) = (size(x, 1), 16)
+    nt.default_grid(::typeof(scale!), y, x, tiles) = (cld(size(x, 2), tiles[][2]),)
+
+    @npu scale!(y, x)    # as `@npu grid = (cld(N, 16),) scale!(y, x, nt.Constant((M, 16)))`
 """
 function default_tiles end
 
 """
     nt.default_grid(kernel, args...) -> Dims
 
-The grid that `@npu` and `@tile` launch the library kernel `kernel` on when
-none is given. `args` are all of its arguments, the tile sizes, an
-[`nt.Constant`](@ref), among them.
+The grid that `@npu` and `@tile` launch `kernel` on when none is given. `args`
+are all of its arguments, the tile sizes, an [`nt.Constant`](@ref), among
+them. A kernel has none until a method is defined for it: see
+[`nt.default_tiles`](@ref).
 """
 function default_grid end
 
 """
-    nt.preferred_kernel(kernel, args...) -> kernel
-
-The library kernel that `@npu` and `@tile` launch for `kernel` with `args`
-where no grid is given: `kernel`, or one that computes the same on another
-grid and is faster for these arguments. `args` are as the call has them, with
-or without the tile sizes.
-"""
-preferred_kernel(f, args...) = f
-
-"""
     nt.candidate_tiles(kernel, args...) -> Vector
 
-The tile sizes that [`nt.candidates`](@ref) tries for the library kernel
-`kernel` with `args`, the preferred first.
+The tile sizes that [`nt.candidates`](@ref) tries for `kernel` with `args`, its
+arguments without the tile sizes, when it is given none: the one to prefer
+first. A kernel has none until a method is defined for it:
+
+    nt.candidate_tiles(::typeof(scale!), y, x) = [(size(x, 1), columns) for columns in (16, 8, 4)]
 """
 function candidate_tiles end
 
@@ -77,7 +82,7 @@ function candidates end
 function design end
 function report end
 
-public Tile, TileArray, TransposedArray, QuantizedTileArray, QuantizedTile, Constant, PaddingMode, bid, num_blocks, num_tiles, load, store, eachtile, extract, insert, rsqrt
-public default_tiles, default_grid, preferred_kernel, candidate_tiles, candidates, design, report
+public Tile, TileArray, TransposedArray, QuantizedTileArray, QuantizedTile, Constant, PaddingMode, bid, num_blocks, num_tiles, load, store, eachtile, extract, insert, muladd_rounded, rsqrt
+public default_tiles, default_grid, candidate_tiles, candidates, design, report
 
 end # module NPUTile

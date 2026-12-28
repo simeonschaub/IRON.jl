@@ -49,13 +49,6 @@ end
 
 # --- what a call compiles to ----------------------------------------------------------------
 
-# The design of one kernel alone, not compiled, and of its launch `plan`.
-kernel_design(kernel::TileKernel) = kernels_design(TileKernel[kernel])
-function kernel_design(plan::LaunchPlan)
-    kernels = TileKernel[plan.kernel]
-    return kernels_design(kernels; held = launch_held(kernels, [plan]))
-end
-
 # The names that the method of `kernel` has for its array arguments, for a
 # report; an array that is one of a method's trailing `args...` is `arg` with
 # its position.
@@ -305,7 +298,7 @@ end
 # --- tile sizes -----------------------------------------------------------------------------
 
 """
-    nt.candidates(kernel, args...; grid = nothing, candidates = nothing) -> Vector{NamedTuple}
+    nt.candidates(kernel, args...; candidates = nothing, grid = nothing) -> Vector{NamedTuple}
 
 The tile sizes that the tile kernel `kernel` could take for `args`, its
 arguments without the tile sizes, which it is passed after them, each with
@@ -315,14 +308,18 @@ stack, `grid` the grid of the launch, and `problem` why a candidate does not
 fit or compile. Every candidate is compiled as far as the checks of a kernel
 go; none is built or launched.
 
-A library kernel has its own candidates, the first of which fits and is what
-`@npu` takes by default; for another kernel, pass `candidates`, a collection of
-tile sizes, and `grid`, a function of the tiles.
+`candidates` is a collection of tile sizes; without it they are the kernel's
+[`nt.candidate_tiles`](@ref). `grid` is the grid of the launch or a function of
+the tiles that gives it; without it the grid is the kernel's
+[`nt.default_grid`](@ref).
 """
-function NPUTile.candidates(f, args...; grid = nothing, candidates = nothing)
+function NPUTile.candidates(f, args...; candidates = nothing, grid = nothing)
     if candidates === nothing
         applicable(candidate_tiles, f, args...) || throw(
-            KernelError("`$f` has no tile sizes of its own to choose from: pass `candidates`, a collection of tile sizes")
+            KernelError(
+                "`$f` has no tile sizes of its own to choose from: pass `candidates`, a collection of tile sizes, \
+                or define `nt.candidate_tiles` for it"
+            )
         )
         candidates = candidate_tiles(f, args...)
     end

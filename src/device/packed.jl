@@ -98,7 +98,7 @@ function packed_unpack_obstacle(f, @nospecialize(V), @nospecialize(T), k)
     why = packing_obstacle(F, f)
     why === nothing || return why
     bits = code_bits(f)
-    V === Vec{UNIT_LANES, Core.BFloat16} ||
+    V === Vec{UNIT_LANES, BFloat16} ||
         return "packed codes unpack to Vec{$UNIT_LANES, BFloat16}, not $V"
     group = UNIT_LANES * bytes_per_unit(bits)
     size(T)[1] % group == 0 || return "the first dimension of $T is not a multiple of \
@@ -110,12 +110,12 @@ function packed_unpack_obstacle(f, @nospecialize(V), @nospecialize(T), k)
 end
 
 # The `m`-th byte vector (from 0) of the group at `I`, sign-extended to 16-bit lanes.
-@inline function unit_bytes(tile::Tile{T}, m, i::Int, I::Int...) where {T}
+function unit_bytes(tile::Tile{T}, m, i::Int, I::Int...) where {T}
     bytes = vload(Vec{UNIT_LANES, T}, tile, i + UNIT_LANES * m, I...)
     return vcast(Vec{UNIT_LANES, Int16}, vreinterpret(Vec{UNIT_LANES, Int8}, bytes))
 end
 
-@inline raised(x, n) = n == 0 ? x : x << n
+raised(x, n) = n == 0 ? x : x << n
 
 # The code in the spare bits of the unit's bytes, in the low bits of each 16-bit
 # lane: the spare bits of byte vector `m` are bits `spare * m` and up of it. The
@@ -130,14 +130,14 @@ end
         m == last ? :(raised($x, $(spare * m))) :
             :(raised(low_bits($x, $spare), $(spare * m)))
     end
-    return Expr(:block, Expr(:meta, :inline), foldl((a, b) -> :($a | $b), pieces))
+    return Expr(:block, foldl((a, b) -> :($a | $b), pieces))
 end
-@inline low_bits(x, n) = x & lit(x, (1 << n) - 1)
+low_bits(x, n) = x & lit(x, (1 << n) - 1)
 
 # The `k`-th run of 32 codes of the group at `I`, decoded: the first run is the
 # codes in the spare bits, and run `k` after it the codes in the upper bits of
 # byte vector `k - 2`.
-@inline unpacked_bits(f::MicrofloatFormat, tile, ::Val{1}, I::Int...) =
+unpacked_bits(f::MicrofloatFormat, tile, ::Val{1}, I::Int...) =
     bf16_bits(f, spare_code(f, tile, I...))
-@inline unpacked_bits(f::MicrofloatFormat, tile, ::Val{k}, I::Int...) where {k} =
+unpacked_bits(f::MicrofloatFormat, tile, ::Val{k}, I::Int...) where {k} =
     bf16_bits(f, unit_bytes(tile, k - 2, I...), Val(spare_bits(code_bits(f))), extended_sign(7))

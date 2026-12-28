@@ -3,8 +3,6 @@
 # precision to `BFloat16`, and the core program of the design written by hand
 # (see `design.jl`).
 
-const BFloat16 = Core.BFloat16
-
 """
     acctype(T) -> Type
 
@@ -43,7 +41,7 @@ end
 function mac_blocks_body(KB, transposed)
     acc = [Symbol(:acc, u) for u in 1:BLOCKS]
     col = [:(j + $(8 * (u - 1))) for u in 1:BLOCKS]
-    body = Expr(:block, Expr(:meta, :inline))
+    body = Expr(:block)
     for u in 1:BLOCKS
         push!(body.args, :($(acc[u]) = vload(Mat{8, 8, Int32}, c, 1, $(col[u]), bi)))
     end
@@ -175,7 +173,7 @@ matmul_tile!(
     # unit does not hold more accumulators than that takes.
     parts = [part(collect(us)) for us in Iterators.partition(1:(R ÷ 16), 4)]
     body = Expr(:block, reduce(vcat, [p.args for p in parts])..., :(return nothing))
-    return Expr(:block, Expr(:meta, :inline), body.args...)
+    return Expr(:block, body.args...)
 end
 
 # --- decoding -------------------------------------------------------------------
@@ -197,7 +195,7 @@ of `dst` end to end (see `chunk_columns`): `Q = E` columns of `D` codes for a
 microfloat stored one per byte, and chunks of whole groups of packed codes or of
 whole MX superblocks otherwise.
 """
-@inline decode_tile!(src::Tile{T}, dst::Tile{BFloat16}) where {T} = decode_runs!(src, dst, runs(T))
+decode_tile!(src::Tile{T}, dst::Tile{BFloat16}) where {T} = decode_runs!(src, dst, runs(T))
 
 # The loop body is written out for a span of whole groups and whole columns, in
 # which every run of 32 codes has a fixed place.
@@ -233,11 +231,11 @@ whole MX superblocks otherwise.
         end
         return nothing
     end
-    return Expr(:block, Expr(:meta, :inline), loop.args...)
+    return Expr(:block, loop.args...)
 end
 
-@inline finish!(fifo, ::Nothing) = release!(fifo)
-@inline finish!(fifo, ::Tile) = nothing
+finish!(fifo, ::Nothing) = release!(fifo)
+finish!(fifo, ::Tile) = nothing
 
 # --- core programs --------------------------------------------------------------
 

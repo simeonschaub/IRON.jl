@@ -8,7 +8,7 @@ Kernels over a grid of tiles, launched with `@npu`. See [Tile kernels](@ref)
 in the guide for an introduction.
 
 The launches and what shows a launch are IRON's; what a kernel is written
-with and the kernels of the library are in the module [`IRON.NPUTile`](@ref),
+with is in the module [`IRON.NPUTile`](@ref),
 which the guide and the examples use as `nt`:
 
 ```julia
@@ -42,38 +42,27 @@ NPUTile.eachtile
 NPUTile.PaddingMode
 NPUTile.extract
 NPUTile.insert
+NPUTile.muladd_rounded
 NPUTile.rsqrt
 ```
 
 `nt.Tile` is IRON's [`Tile`](@ref).
 
-## Library kernels
+## Tile sizes and grids by default
 
 ```@docs
-NPUTile.dense_columns!
-NPUTile.dense!
-NPUTile.dense_parts!
-NPUTile.dense_columns_parts!
-NPUTile.pack_dense
-NPUTile.dense_rows
-NPUTile.Biased
-NPUTile.BiasedSums
-NPUTile.plus_residual
-NPUTile.normalized
-NPUTile.layernorm!
-NPUTile.attention!
-NPUTile.attention_heads!
-NPUTile.attention_cache
-NPUTile.attention_block
-NPUTile.remember!
-NPUTile.cached
-NPUTile.attend_block
-NPUTile.attend_block!
-NPUTile.ATTENTION_HIDDEN
-NPUTile.conv!
-NPUTile.preferred_kernel
 NPUTile.default_tiles
 NPUTile.default_grid
+NPUTile.candidate_tiles
+```
+
+## Library kernels
+
+Dense layers, attention and layer normalization as tile kernels are in
+`examples/tile_dense.jl` and `examples/tile_attention.jl`.
+
+```@docs
+NPUTile.conv!
 ```
 
 ## Reflection
@@ -85,6 +74,5 @@ NPUTile.default_grid
 @device_code_sequence
 NPUTile.report
 NPUTile.candidates
-NPUTile.candidate_tiles
 program_memory
 ```

@@ -53,12 +53,15 @@ function widened_products(mod::IR.Module, ctx::IR.Context)
 end
 
 """
-    jit_kernel(f, argtypes) -> (engine, fptr)
+    jit_kernel(f, argtypes; core = false) -> (engine, fptr)
 
 Compile `f` for the host. The C wrapper takes one `MemRefDescriptor` pointer
 per argument. Keep `engine` alive while calling `fptr`.
+
+With `core`, the kernel has the operations that it has in a core of a design, and
+the routines that these call to round to narrow floats are those of Julia's runtime.
 """
-function jit_kernel(@nospecialize(f), @nospecialize(argtypes))
+function jit_kernel(@nospecialize(f), @nospecialize(argtypes); core::Bool = false)
     API.mlirRegisterAllPasses()
     ctx = context()
     API.mlirRegisterAllLLVMTranslations(ctx)
@@ -67,7 +70,10 @@ function jit_kernel(@nospecialize(f), @nospecialize(argtypes))
     types = IR.Type[memref_type(ctx, T) for T in argtypes.parameters]
     block = IR.Block(types, [loc for _ in types])
     args = IR.Value[IR.argument(block, i) for i in eachindex(types)]
-    compile_kernel!(ctx, block, f, argtypes, args)
+    externals = Dict{String, String}()
+    Base.ScopedValues.with(IRON.EXTERNAL_FUNCTIONS => core ? externals : nothing) do
+        compile_kernel!(ctx, block, f, argtypes, args)
+    end
     push!(block, func.return_(IR.Value[]; location = loc))
 
     fn = func.func_(;
@@ -82,6 +88,15 @@ function jit_kernel(@nospecialize(f), @nospecialize(argtypes))
 
     mod = IR.Module(loc)
     push!(IR.body(mod), fn)
+    if core
+        names = ("__truncsfbf2" => "julia__truncsfbf2", "__truncsfhf2" => "julia__gnu_f2h_ieee")
+        text = replace(string(IR.Operation(mod)), "\"$(IRON.EXTERNAL_CALL)\"" => "\"func.call\"", names...)
+        declared = join("func.func private @$(replace(name, names...))$type\n" for (name, type) in externals)
+        mod = parse(IR.Module, replace(text, "module {" => "module {\n" * declared; count = 1); context = ctx)
+    end
+
+    # An invalid kernel is an error here, where the passes would crash on it.
+    IR.verify(IR.Operation(mod)) || error("IRON: the kernel's MLIR is invalid (see the diagnostics above)")
 
     mod = widened_products(mod, ctx)
 
@@ -92,7 +107,7 @@ function jit_kernel(@nospecialize(f), @nospecialize(argtypes))
     IR.add_pipeline!(
         IR.OpPassManager(pm),
         "convert-scf-to-cf,convert-vector-to-llvm," *
-            "convert-arith-to-llvm,finalize-memref-to-llvm,convert-func-to-llvm," *
+            "convert-math-to-llvm,convert-arith-to-llvm,finalize-memref-to-llvm,convert-func-to-llvm," *
             "convert-cf-to-llvm,reconcile-unrealized-casts",
     )
     IR.run!(pm, mod)
@@ -116,13 +131,13 @@ function aligned_copy(A::AbstractArray{T}) where {T}
 end
 
 """
-    run_kernel(f, argtypes, arrays...) -> nothing
+    run_kernel(f, argtypes, arrays...; core = false) -> nothing
 
 Compile and run `f` on the host over `arrays`, which are ordinary Julia arrays in
 logical layout. Outputs are updated in place.
 """
-function run_kernel(@nospecialize(f), @nospecialize(argtypes), arrays::AbstractArray...)
-    engine, fptr = jit_kernel(f, argtypes)
+function run_kernel(@nospecialize(f), @nospecialize(argtypes), arrays::AbstractArray...; core::Bool = false)
+    engine, fptr = jit_kernel(f, argtypes; core)
     copies = map(aligned_copy, arrays)
     storage = map(first, copies)
     descriptors = [

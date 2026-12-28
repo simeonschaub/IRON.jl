@@ -5,8 +5,8 @@
 #
 #     julia --project=test test/npu_build.jl [files of tests...]
 #
-# Without arguments the file is `npu.jl`; `tile.jl`, `tile_motion.jl` and
-# `stream.jl` have tests on the NPU as well.
+# Without arguments the file is `npu.jl`; `tile.jl`, `tile_motion.jl`,
+# `stream.jl` and `wrap.jl` have tests on the NPU as well.
 
 using IRON
 using Test
@@ -16,18 +16,19 @@ isdir("/dev/accel") && !isempty(readdir("/dev/accel")) && error("hide the device
 
 @eval IRON begin
     _npu_empty(::Type{T}, dims::Dims{N}) where {T, N} = NPUArray{T, N}(nothing, zeros(T, dims))
+    _npu_wrap(A::Array{T, N}) where {T, N} = NPUArray{T, N}(SharedBuffer(nothing; wrapped = true), reshape(A, size(A)), A)
     function launch_design!(
             c::CompiledProgram, arrays::Vector{Any}, writes::AbstractVector{Bool}, reads::AbstractVector{Bool};
             sync::Bool = false, async::Bool = true, reason::AbstractString = LAUNCH_FAILED,
         )
-        flush!()
+        check_host_access()
         return nothing
     end
     function run_sequence!(
             s::Sequence, arrays::AbstractVector, writes::AbstractVector{Bool}, reads::AbstractVector{Bool};
             sync::Bool = false, async::Bool = true, reason::AbstractString = LAUNCH_FAILED,
         )
-        flush!()
+        check_host_access()
         return nothing
     end
 end

@@ -3,7 +3,7 @@
 # programs do.
 #
 # The kernel of a stage is made from a template, a tile kernel written here as
-# the kernels of the library are, that calls `stage_column!` where the function
+# a user's kernel is, that calls `stage_column!` where the function
 # of the stage is applied. The code of that function, which `@fuse` recorded as
 # IR, is put there (`splice_stage!`), so a kernel is the code of its template
 # with the function in it, and two stages with the same code are one kernel.
@@ -1126,8 +1126,13 @@ const TILE_DRAFT = Base.ScopedValues.ScopedValue{Union{Nothing, Int}}(nothing)
 const DRAFT_COLUMNS = Base.ScopedValues.ScopedValue(4)
 draft_columns(N::Int) = min(DRAFT_COLUMNS[], prevpow(2, N))
 
+# The columns of a tile of a kernel whose grid is over the tiles of `N`
+# columns: as many as leave a grid point for each of the 32 cores, and at most
+# a vector of them.
+dealt_columns(N::Integer) = clamp(prevpow(2, max(1, N ÷ (CORE_COLUMNS * CORE_ROWS))), 1, NPUTile.TILE_LANES)
+
 # The most columns of a tile that the kernel of a stage of `N` columns is tried with.
-most_columns(N::Int) = TILE_DRAFT[] === nothing ? NPUTile.dealt_columns(N) : draft_columns(N)
+most_columns(N::Int) = TILE_DRAFT[] === nothing ? dealt_columns(N) : draft_columns(N)
 
 # The `tiles` of `kernel`, one made from a template: its constant.
 kernel_tiles(kernel::TileKernel) = only(q for q in kernel.argtypes.parameters if q <: Constant).parameters[2]

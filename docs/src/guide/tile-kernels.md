@@ -139,8 +139,8 @@ every step of the compiler.
   does not take from `nt.bid(1)` is sent to the column once. A grid of two
   axes has four points along the first, one for each core of a column, and
   the points of the second are dealt to the columns:
-  `@npu grid = (4, cld(n, 16)) nt.attention_heads!(...)` computes a head in
-  each core.
+  `@npu grid = (4, cld(n, 16)) attend_heads!(...)` of
+  `examples/tile_attention.jl` computes a head in each core.
 - **Tiles must fit.** A core holds two buffers for each of its streams, each
   as large as the largest tile on the stream, and the tiles the kernel keeps.
   The report shows the total, and a launch that needs more than 64 KiB is an
@@ -148,7 +148,7 @@ every step of the compiler.
 - **Larger tiles mean fewer, longer transfers**, which the host handles
   faster. A tile that spans a whole axis, such as all `K` columns of `W`
   here, saves a loop. A `K` that is too large for a core needs a loop over
-  parts, as in [`nt.dense_parts!`](@ref).
+  parts, as in `dense_parts!` of `examples/tile_dense.jl`.
 - **Products of `BFloat16`** take tiles with a multiple of 16 rows.
 
 [`nt.candidates`](@ref) compiles a kernel for several tile sizes and lists
@@ -203,6 +203,7 @@ its arguments as they are.
 |:--|:--|
 | `zeros(T, dims...)`, `ones(T, dims...)`, `fill(x, dims...)` | a new tile |
 | `muladd(a, b, c)` | `a * b + c`, for `BFloat16` matrices with a `Float32` sum, and for `Int8` matrices with an `Int32` sum. `b` and `c` may be vectors. `a` may be a tile in low precision (see below), or `t'`, the transpose of a tile `t` of `Int8`, as [`nt.load`](@ref) gives of `A'`, the transpose of an array (see [`nt.TransposedArray`](@ref)) |
+| [`nt.muladd_rounded`](@ref)`(a, b, c; shift)` | `c + a * b / 2^shift` for `Int8` matrices, with sums of `Int8` or `Int16` that every call rounds and limits: larger tiles for large products, at the cost of exactness |
 | `a * b` | the product of a `BFloat16` matrix and a matrix or a vector, as `BFloat16` |
 | `f.(a, b, ...)` | a broadcast. Operands are tiles of the result's shape, of one column, of one row, or numbers. A number takes the element type of the tile it is with: `t .* 2.0f0` of a `BFloat16` tile is `BFloat16` |
 | `a + b`, `a - b`, `-a`, `a * s`, `a / s`, `map(f, a, b...)` | the broadcast each is, for a number `s` |
@@ -278,9 +279,9 @@ columns, the memory tiles keep them if they have the room, and the host sends th
 IRON does that by itself where it saves time; nothing in the kernel asks for it. The
 product of two 2048 x 2048 matrices of `Int8` takes 0.67 ms with it and 0.94 without.
 
-**Use the library kernels** for the standard layers (see below). They take
-the weights and the bias packed into one array, so that a core gets all it
-needs for a tile of the result in one transfer.
+**Pack what a core needs together.** The dense layers of the examples (see
+below) take the weights and the bias packed into one array, so that a core gets
+all it needs for a tile of the result in one transfer.
 
 ## Arrays that do not divide into tiles
 
@@ -336,33 +337,58 @@ Tile shapes are whole units of the storage format:
 A matrix whose rows are not a multiple of 64 is stored with its last 64 rows
 as the last tile. Load it with `edge = :overlap` along the rows, and store
 what is computed from it in the same way.
-[`nt.dense_parts!`](@ref) is such a kernel.
 
-## Library kernels
+## Kernels to start from
 
-IRON's own layers are tile kernels like the ones above. They choose a grid
-and tile sizes if you do not pass any:
+The examples have the layers of a network as tile kernels, written with what
+`nt` makes public. Copy them and change them:
+
+- `examples/tile_dense.jl`: dense layers. `dense_columns!` deals the columns
+  of `x` to the cores, for a batch, and `dense!` the rows of the weights, for
+  one or a few columns. `dense_parts!` and `dense_columns_parts!` are layers
+  with a residual whose weights have more columns than a core can hold.
+  `layernorm!` normalizes columns.
+- `examples/tile_attention.jl`: attention over a cache of keys and values, a
+  head to a core, with a softmax that is computed as the keys arrive.
 
 ```julia
-wb = NPUArray(nt.pack_dense(W, b))             # weights and bias in one array
-@npu nt.dense_columns!(y, wb, x, identity, nt.Biased(relu))   # many columns
-@npu nt.dense!(y, wb, x, identity, nt.Biased(relu))           # few columns
-@npu nt.layernorm!(y, x)
-@npu nt.attention!(y, q, cache, x, bo, last, nt.Constant((d, 16, 16, heads)))
+include("examples/tile_dense.jl")
+wb = NPUArray(pack_dense(W, b))                 # weights and bias in one array
+tiles = nt.Constant((32, 16, K))
+@npu dense_columns!(y, wb, x, identity, plus_bias, tiles)   # many columns
+@npu dense!(y, wb, x, identity, plus_bias, tiles)           # few columns
+@npu layernorm!(y, x)
 ```
 
-- [`nt.dense_columns!`](@ref) deals the columns of `x` to the cores, for a
-  batch. [`nt.dense!`](@ref) deals the rows of the weights, for one or a few
-  columns. Without a grid and tile sizes, either launches whichever of the
-  two has more grid points ([`nt.preferred_kernel`](@ref)).
-- [`nt.dense_parts!`](@ref) is a layer with a residual whose weights have
-  more columns than a core can hold.
-- [`nt.layernorm!`](@ref) normalizes columns.
-- [`nt.attention!`](@ref) computes attention over a cache of keys and values
-  ([`nt.attention_cache`](@ref), [`nt.remember!`](@ref)).
-  [`nt.attention_heads!`](@ref) is the same on a grid of two axes, a head to
-  a core.
-- [`nt.conv!`](@ref) is a convolution of images.
+Their `dense!` is not the one of this page: it takes the weights and the bias
+as one array. `examples/transformer_tiles.jl` builds a small GPT from these
+kernels. [`nt.conv!`](@ref) is a convolution of images, the one kernel that
+IRON has itself.
+
+**Tile sizes and a grid by default.** The calls above name no grid, and the
+last no tile sizes: a kernel can say what it takes without them, with a method
+of [`nt.default_tiles`](@ref) and of [`nt.default_grid`](@ref). For the first
+kernel of this page:
+
+```julia
+nt.default_tiles(::typeof(dense!), y, W, x, b) = (32, 16, size(W, 2))
+nt.default_grid(::typeof(dense!), y, W, x, b, tiles) = (cld(size(x, 2), tiles[][2]),)
+
+@npu dense!(y, W, x, b)       # tiles of 32 x 16, a grid point for every 16 columns
+```
+
+`nt.default_tiles` gets the arguments without the tile sizes, and
+`nt.default_grid` all of them, the sizes as the `nt.Constant` that the kernel
+is passed.
+
+A kernel can also say which tile sizes are worth trying, with a method of
+[`nt.candidate_tiles`](@ref). [`nt.candidates`](@ref) then needs no list:
+
+```julia
+nt.candidate_tiles(::typeof(dense!), y, W, x, b) = [(tm, 16, size(W, 2)) for tm in (32, 64, 16)]
+
+nt.candidates(dense!, y, W, x, b)     # what each of the three costs, on the kernel's grid
+```
 
 ## Programs: several stages in one launch
 
@@ -372,8 +398,8 @@ in order. A stage sees what the stages before it stored:
 
 ```julia
 function two_layers!(h, y, x, wb)
-    @tile nt.layernorm!(h, x)
-    @tile nt.dense!(y, wb, h, identity, nt.Biased(relu))
+    @tile layernorm!(h, x)
+    @tile dense!(y, wb, h, identity, plus_bias, nt.Constant((32, 16, size(h, 1))))
     return nothing
 end
 
@@ -430,14 +456,15 @@ IRON.@device_code_tiles program = true @npu two_layers!(h, y, x, wb)
 ## Changing a tile in place
 
 Julia's functions that change an array also change a tile: `dest .= f.(a)`,
-`mul!(c, a, b)`, `fill!`, `copyto!`, `t[i, j] = x` and
-[`nt.attend_block!`](@ref).
+`mul!(c, a, b)`, `fill!`, `copyto!` and `t[i, j] = x`.
 
 !!! warning "Allowed for now, and discouraged"
     Changing a tile in place may be restricted in a future version. Prefer
-    the value forms (`dest = f.(a)`, `c = muladd(a, b, c)`, `fill(x, dims...)`,
-    [`nt.attend_block`](@ref)): they cost nothing extra where an operand is
-    not used afterwards.
+    the value forms (`dest = f.(a)`, `c = muladd(a, b, c)`, `fill(x, dims...)`):
+    they cost nothing extra where an operand is not used afterwards. A
+    function of your own that changes a tile can start from `copy(tile)`,
+    which a core does not copy either where `tile` is not used afterwards:
+    `attend_block` of `examples/tile_attention.jl` is written that way.
 
 ## Differences from cuTile.jl
 

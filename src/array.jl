@@ -44,37 +44,55 @@ product). A launch is found to have failed when it is waited for.
 That is so of the buffer: an array and its `reshape`s have defined contents
 together, whichever of them a launch was to store into and whenever the
 `reshape` was made.
+
+The NPU uses the memory of the system, so an `NPUArray` can also be made of the
+memory of a page-aligned `Array` without a copy: see
+[`unsafe_wrap(NPUArray, A)`](@ref Base.unsafe_wrap(::Type{NPUArray}, ::Array))
+and [`IRON.aligned_array`](@ref).
 """
 mutable struct NPUArray{T, N} <: AbstractGPUArray{T, N}
-    # XRT buffer object (owned; freed with the array by the GC)
-    bo::Union{XRT.XRTWrap.BO, SimulatedBuffer, Nothing}
-    data::Array{T, N}   # host mapping of the buffer's memory (own = false)
-    # What the arrays of one buffer share (see `BufferState`): why the contents
-    # are not defined, read and set as the property `undefined`; which side wrote
-    # the buffer last; and the unfinished work that uses it.
-    state::BufferState
+    # The buffer, with what its arrays share. A plan's array that has two swaps
+    # them (see `rotate!`).
+    shared::SharedBuffer
+    # The host's array of the buffer's memory: over the mapping of the buffer
+    # (own = false), or over the memory of `host`, which it keeps.
+    data::Array{T, N}
+    # The `Array` that `unsafe_wrap` was given, also in a `reshape`; `nothing` for a
+    # buffer that IRON allocated. If the user resizes it, `data` stays as it is.
+    const host::Union{Nothing, Array{T}}
     # The other buffer of a plan's array that has two, to write one while a run
     # still uses the other (see `rotate!`); `nothing` until it is needed.
     spare::Union{Nothing, NPUArray{T, N}}
-    NPUArray{T, N}(bo, data::Array{T, N}, state::BufferState = BufferState()) where {T, N} =
-        new{T, N}(bo, data, state, nothing)
+    NPUArray{T, N}(shared::SharedBuffer, data::Array{T, N}, host = nothing) where {T, N} = new{T, N}(shared, data, host, nothing)
 end
+NPUArray{T, N}(bo, data::Array{T, N}) where {T, N} = NPUArray{T, N}(SharedBuffer(bo), data)
 
-Base.propertynames(::NPUArray) = (:bo, :data, :undefined)
-Base.getproperty(a::NPUArray, name::Symbol) =
-    name === :undefined ? getfield(a, :state).undefined : getfield(a, name)
-function Base.setproperty!(a::NPUArray, name::Symbol, value)
-    name === :undefined && return (undefine!(getfield(a, :state), value); value)
-    return setfield!(a, name, convert(fieldtype(typeof(a), name), value))
-end
+# Say why the contents of `a` and of every other array of its buffer are not
+# defined, or with `nothing`, that they are.
+undefine!(a::NPUArray, why) = undefine!(a.shared, why)
 
-# What tells the buffer of `x` from every other: where its memory is, and for an
-# array without elements, which has none, the array itself.
-buffer_key(x::NPUArray) = isempty(x.data) ? objectid(x) : UInt(pointer(x.data))
+# Whether `a` and `b` have memory in common: one is a `reshape` of the other, both
+# are of a third, or `unsafe_wrap` was given the same memory for both.
+same_buffer(a::NPUArray, b::NPUArray) = a.shared === b.shared || overlap(buffer_key(a), buffer_key(b))
 
-# Whether `x` and `y` are arrays of one buffer: the same array, or one a
-# `reshape` of the other.
-same_buffer(x::NPUArray, y::NPUArray) = x === y || buffer_key(x) == buffer_key(y)
+# The memory of `x`, from its first byte up to the one after its last: what tells
+# its buffer from every other at one time. A plan's array that has two buffers
+# has the other's memory after `rotate!`. Arrays of IRON's own buffers have
+# the same memory or none in common; those that `unsafe_wrap` made may overlap
+# in part (see `check_apart`). An array without elements has no memory, and a
+# key that only the arrays of its buffer have.
+buffer_key(x::NPUArray) = isempty(x.data) ? (id = objectid(x.shared); (id, id)) : memory_range(x.data)
+memory_range(A::Array) = (first = UInt(pointer(A)); (first, first + UInt(sizeof(A))))
+
+# Fail if the memory of two arrays of one `@fuse` call, with the keys `a` and `b`,
+# overlaps in part: they would be neither one buffer nor two to its launches.
+check_apart(a::NTuple{2, UInt}, b::NTuple{2, UInt}) = (a != b && overlap(a, b)) ? partly_overlapping() : nothing
+@noinline partly_overlapping() = throw(
+    ArgumentError(
+        "two arrays of this `@fuse` call are of memory that overlaps in part, as `unsafe_wrap` makes them of \
+        memory that is wrapped twice: wrap the memory once, and use `reshape` for other shapes"
+    )
+)
 
 """
     same_place(x, y)
@@ -98,7 +116,7 @@ may_overlap(x::NPUArray, y::NPUArray) = same_buffer(x, y) && !same_place(x, y)
 
 # The error of the launch that left `a` undefined, if that is why, is being thrown.
 function report_failed!(a::NPUArray)
-    failed = buffer_state(a).failed
+    failed = shared_buffer(a).failed
     failed === nothing || @lock STATE_LOCK mark_reported!(failed)
     return nothing
 end
@@ -106,22 +124,22 @@ end
 # Fail if the NPU may still write the buffer of `a`, for a launch that could not be
 # waited for (see `LOST`): it cannot be stored into again either.
 function check_memory(a::NPUArray)
-    buffer_state(a).lost || return nothing
+    shared_buffer(a).lost || return nothing
     report_failed!(a)
     return error(
         "IRON: this $(Base.invokelatest(summary, a)::String) cannot be used again, as the NPU may still write its memory: \
-        $(a.undefined). Allocate a new array in its place"
+        $(a.shared.undefined). Allocate a new array in its place"
     )
 end
 
 # Fail if `a` has no defined contents (see `NPUArray`). If that is as a launch
 # failed, this is where its error is thrown.
 function check_defined(a::NPUArray)
-    a.undefined === nothing && return nothing
+    a.shared.undefined === nothing && return nothing
     check_memory(a)
     report_failed!(a)
     return error(
-        "IRON: this $(Base.invokelatest(summary, a)::String) has no defined contents: $(a.undefined). Store into \
+        "IRON: this $(Base.invokelatest(summary, a)::String) has no defined contents: $(a.shared.undefined). Store into \
         all of it (`fill!`, `copyto!` from an `Array`, or as the destination of a \
         matrix product) to use it again"
     )
@@ -142,13 +160,171 @@ NPUArray{T}(::UndefInitializer, dims::Dims) where {T} = _npu_empty(T, dims)
 NPUArray{T}(u::UndefInitializer, ::Type{Tile{T, Dims}}) where {T, Dims} =
     NPUArray{T}(u, size(Tile{T, Dims}))
 
+# --- arrays of the host's memory ------------------------------------------------
+
+# The alignment in bytes of the memory that the driver makes a buffer of: a page
+# of the system.
+const PAGE_SIZE = 4096
+# The bytes of a cache line, the least that a sync writes back or drops.
+const LINE_SIZE = 64
+
+"""
+    IRON.aligned_array(T, dims...) -> Array{T}
+
+An `Array{T}` of the size `dims` whose memory is whole pages of the system, of
+4096 bytes, with contents that are not defined: an array that
+[`unsafe_wrap(NPUArray, A)`](@ref Base.unsafe_wrap(::Type{NPUArray}, ::Array))
+takes. It is an ordinary `Array` in every other way, and the garbage collector
+frees its memory. `T` is a type whose values are stored as their bits
+(`isbitstype`).
+
+```julia
+A = IRON.aligned_array(Float32, 512, 1024)
+a = unsafe_wrap(NPUArray, A)
+```
+"""
+aligned_array(::Type{T}, dims::Integer...) where {T} = aligned_array(T, map(Int, dims))
+
+function aligned_array(::Type{T}, dims::Dims) where {T}
+    isbitstype(T) || throw(ArgumentError("an aligned array is of an `isbitstype` element type, and `$T` is not one"))
+    all(>=(0), dims) || throw(ArgumentError("the dimensions of an array are not negative, and these are $dims"))
+    nbytes = reduce(Base.checked_mul, dims; init = sizeof(T))
+    # At least one page, as an allocation of no bytes may give no pointer.
+    n = cld(max(cld(nbytes, PAGE_SIZE), 1) * PAGE_SIZE, max(sizeof(T), 1))
+    memory = Ref{Ptr{Cvoid}}(C_NULL)
+    status = @ccall posix_memalign(memory::Ptr{Ptr{Cvoid}}, PAGE_SIZE::Csize_t, (n * max(sizeof(T), 1))::Csize_t)::Cint
+    status == 0 || throw(OutOfMemoryError())
+    # `posix_memalign` gives memory for `free`, which is what an array that owns
+    # its memory calls. The array has the first elements of that memory.
+    whole = unsafe_wrap(Array, Ptr{T}(memory[]), n; own = true)
+    return reshape(resize!(whole, prod(dims)), dims)
+end
+
+"""
+    unsafe_wrap(NPUArray, A::Array{T,N}) -> NPUArray{T,N}
+
+An `NPUArray` of the memory of `A`, without a copy: the NPU loads from and
+stores into `A` itself. This works because the NPU uses the memory of the
+system. As with `unsafe_wrap(CuArray, A)` of CUDA.jl, `A` stays the host's array
+of that memory.
+
+`A` has to start at a multiple of 4096 bytes, a page of the system, which an
+`Array` that Julia allocates does not in general, and to have at least one
+element. It also has to end at a multiple of 64 bytes, a cache line, or to own the
+memory up to there: a sync moves whole lines, so what something else keeps in
+the last one could undo what the NPU stored there. Anything else is an
+`ArgumentError`, and nothing is copied to make it fit.
+[`IRON.aligned_array`](@ref) allocates an array that fits, of any size. What an
+`Array` owns is the `Memory` it is of (`A.ref.mem`), which can be longer than the
+array; an `Array` made of a pointer owns what it was given.
+
+The `NPUArray` holds on to `A`, so the memory is not freed while the
+`NPUArray` or a `reshape` of it exists, and `A` remains valid when the
+`NPUArray` is dropped. This is `unsafe` for what Julia cannot check: memory
+of `A` that Julia does not own (an `Array` that was itself made by
+`unsafe_wrap` with `own = false`) has to outlive the `NPUArray`. `A` is not to be
+resized: the `NPUArray` keeps the memory and the size that `A` had, and using it is
+an error then.
+
+Wrap memory once, and use `reshape` for other shapes. Launches on a second
+`NPUArray` of the same memory run in their order with those on the first, but
+it does not know if a launch that was to store into the first one failed, and
+one [`@fuse`](@ref) call refuses two arrays whose memory overlaps in part.
+Memory of an `NPUArray` that IRON allocated is not to be wrapped: use that
+`NPUArray`.
+
+The host and the NPU see the same memory, but not each other's writes until a
+sync: what the host has written and not synced is not what the NPU loads, and
+it hides what the NPU stores there. So they take turns, under these rules:
+
+  - What the host writes into `A` is what the next launch loads. Every launch
+    (products, `@fuse`, `@npu` and [`run!`](@ref), with `sync = false` too) syncs
+    the wrapped arrays it is given to the device before it starts, those it only
+    stores into as well.
+  - No launch waits because of a wrapped array, as in CUDA.jl: synchronize
+    before the host reads or writes `A`, with [`IRON.synchronize`](@ref)`()`,
+    `IRON.synchronize(a)` or [`IRON.@sync`](@ref). After that `A` holds what
+    the launches stored, and may be written again. An error of a launch is
+    thrown there. [`run!`](@ref) without `async = true` waits itself.
+  - Before that, `A` holds either what was there or what was stored, and what
+    the host writes into it may overwrite what a launch stores.
+  - The stages of a function under [`@fuse`](@ref) run when it returns, not
+    where a statement is written, so `A` is read and written outside of it.
+  - Reading or writing `A` while a launch runs on it, from another task, is
+    undefined.
+  - The other methods (`Array(a)`, `copyto!`, `fill!`, `on_host`) work as for any
+    `NPUArray`: they wait for what they need, and no synchronization is needed
+    for them.
+
+A sync of a wrapped array costs what it does for any buffer, about 0.01 ms per
+megabyte each way, at every launch that is given the array.
+
+```julia
+X = IRON.aligned_array(BFloat16, 784, 1024)
+Y = IRON.aligned_array(Float32, 512, 1024)
+x, y = unsafe_wrap(NPUArray, X), unsafe_wrap(NPUArray, Y)
+X .= 1                       # the host writes
+mul!(y, w, x)                # the NPU loads from X and stores into Y
+IRON.synchronize()           # wait for it
+sum(Y)                       # the host reads
+```
+"""
+function Base.unsafe_wrap(::Type{NPUArray}, A::Array{T, N}) where {T, N}
+    isbitstype(T) || throw(ArgumentError("an `NPUArray` is of an `isbitstype` element type, and `$T` is not one"))
+    hint = "`IRON.aligned_array(T, dims...)` allocates an `Array` that can be wrapped, and `NPUArray(A)` copies any array"
+    sizeof(A) == 0 && throw(ArgumentError("an array of no bytes cannot be wrapped: there is no memory to make a buffer of. $hint"))
+    offset = UInt(pointer(A)) % PAGE_SIZE
+    offset == 0 || throw(
+        ArgumentError(
+            "the memory of this $(summary(A)) starts $offset bytes after a multiple of $PAGE_SIZE, and the NPU \
+            takes memory that starts at one. $hint"
+        )
+    )
+    line_end = cld(UInt(pointer(A)) + sizeof(A), LINE_SIZE) * LINE_SIZE
+    owned = A.ref.mem
+    (sizeof(A) % LINE_SIZE == 0 || line_end <= UInt(pointer(owned)) + sizeof(owned)) || throw(
+        ArgumentError(
+            "this $(summary(A)) has $(sizeof(A)) bytes, not a multiple of $LINE_SIZE, and does not own the rest \
+            of its last cache line, where another write could undo what the NPU stores. $hint"
+        )
+    )
+    return _npu_wrap(A)
+end
+
+Base.unsafe_wrap(::Type{NPUArray{T}}, A::Array{T}) where {T} = unsafe_wrap(NPUArray, A)
+Base.unsafe_wrap(::Type{NPUArray{T, N}}, A::Array{T, N}) where {T, N} = unsafe_wrap(NPUArray, A)
+
+"""
+    unsafe_wrap(Array, a::NPUArray{T,N}) -> Array{T,N}
+
+An `Array` of the memory of `a`, without a copy and without a sync: for an array
+made by `unsafe_wrap(NPUArray, A)`, that is the memory of `A`. For any other
+`NPUArray` nothing keeps the host and the device coherent through it: read it
+only after `IRON.on_host(identity, a; write = false)` or `Array(a)` has synced
+from the device, and after writing it, sync with `IRON.on_host(identity, a; read
+= false)` before a launch. [`IRON.on_host`](@ref) does both around a function
+and is the way to prefer; both also wait for the launches that use `a`, which
+may still be running. The `Array` is not to be used after `a` and its
+`reshape`s are dropped.
+"""
+Base.unsafe_wrap(::Type{Array}, a::NPUArray) = reshape(a.data, size(a))
+
 """
     buffer(a::NPUArray) -> XRT.XRTWrap.BO
 
-The underlying XRT buffer object, as passed to the launch. See
-[`run!`](@ref).
+The underlying XRT buffer object, as passed to the launch. It is not to be used
+after `a` and its `reshape`s are dropped. It is an error if `a` was made by
+`unsafe_wrap(NPUArray, A)` and `A` was resized since. See [`run!`](@ref).
 """
-buffer(a::NPUArray) = a.bo
+function buffer(a::NPUArray)
+    A = a.host
+    (A === nothing || (A.ref === a.data.ref && length(A) == length(a))) || error(
+        "IRON: the `Array` that this $(Base.invokelatest(summary, a)::String) was made of by `unsafe_wrap` was resized since, \
+        and the NPU has the memory it had before. Allocate an array of the new size with \
+        `IRON.aligned_array` and wrap that"
+    )
+    return a.shared.bo
+end
 
 # --- AbstractArray interface -------------------------------------------------
 # `eltype`, `ndims` and `length` come from `AbstractGPUArray{T,N} <: AbstractArray`.
@@ -162,15 +338,15 @@ Base.IndexStyle(::Type{<:NPUArray}) = IndexLinear()
 function Base.getindex(a::NPUArray, i::Int)
     @boundscheck checkbounds(a, i)
     GPUArraysCore.assertscalar("getindex")
-    flush!()
+    check_host_access()
     host_read!(a)
-    return @inbounds a.data[i]
+    return GC.@preserve a @inbounds a.data[i]
 end
 
 function Base.setindex!(a::NPUArray{T}, v, i::Int) where {T}
     @boundscheck checkbounds(a, i)
     GPUArraysCore.assertscalar("setindex!")
-    flush!()
+    check_host_access()
     host_write!(a)
     check_defined(a)
     @inbounds a.data[i] = convert(T, v)
@@ -194,7 +370,7 @@ function Base.reshape(a::NPUArray{T}, dims::Dims{N}) where {T, N}
     prod(dims) == length(a) || throw(
         DimensionMismatch("an array of size $(size(a)) cannot be reshaped to $dims")
     )
-    return NPUArray{T, N}(a.bo, reshape(a.data, dims), getfield(a, :state))
+    return NPUArray{T, N}(a.shared, reshape(a.data, dims), a.host)
 end
 
 # --- host <-> device transfer ------------------------------------------------
@@ -205,28 +381,28 @@ end
 Copy an NPU-resident buffer back to a host `Array`.
 """
 function Base.Array(a::NPUArray)
-    flush!()
+    check_host_access()
     host_read!(a)
-    return copy(a.data)
+    return GC.@preserve a copy(a.data)
 end
 Base.collect(a::NPUArray) = Array(a)
 
 # Whole-buffer copies between a host array and an NPU one, with the sync each
 # direction needs and no intermediate array.
 function Base.copyto!(dst::Array, src::NPUArray)
-    flush!()
+    check_host_access()
     host_read!(src)
-    copyto!(dst, src.data)
+    GC.@preserve src copyto!(dst, src.data)
     return dst
 end
 Base.copyto!(dst::AbstractArray, src::NPUArray) = copyto!(dst, Array(src))
 
 function Base.copyto!(dst::NPUArray, src::Array)
-    flush!()
+    check_host_access()
     host_write!(dst)
     length(src) == length(dst) || check_defined(dst)
     copyto!(dst.data, src)
-    dst.undefined = nothing
+    undefine!(dst, nothing)
     host_wrote!(dst)
     return dst
 end
@@ -238,30 +414,45 @@ Call `f(data)` with the host's `Array` of the memory of `a` and return what it
 returns: the way to read or write a part of an array without copying all of it,
 such as a row that is appended to a cache. The runs that write the array (and
 with `write`, also those that read it) are waited for; in a function under
-[`@fuse`](@ref), whose stages run when it returns, this is an error. With `read`, the default, `data` has what the
-NPU last stored; with `write`, the default, the NPU is given what `f` leaves in it.
-Without `read`, `f` is not to use what `data` holds before it writes it.
+[`@fuse`](@ref), whose stages run when it returns, this is an error. With `read`,
+the default, `data` has what the NPU last stored; with `write`, the default, the
+NPU is given what `f` leaves in it.
+Without `read`, `data` holds what the host last had of the array, and writing a
+part of it can undo what the NPU stored next to it, so that is for an array that
+`f` writes whole, or that the NPU does not store into; such an array may be one
+without defined contents, which it has after `f` with `write`.
 `data` is not to be used after `f` returns. For an `Array`, `f` is called with
 the array itself, so that code written for either runs on both.
 """
 function on_host(f, a::NPUArray; read::Bool = true, write::Bool = true)
-    flush!()
-    host_sync!(a; write)
-    check_defined(a)
-    try
-        return f(a.data)
-    finally
-        write && host_wrote!(a)
+    check_host_access()
+    if read
+        host_sync!(a; write)
+        check_defined(a)
+    else
+        wait_host!(shared_buffer(a), write)
+        write && check_memory(a)
+    end
+    # `data` is of the buffer's memory, which `a` frees.
+    return GC.@preserve a begin
+        result = try
+            f(unsafe_wrap(Array, a))
+        finally
+            write && host_wrote!(a)
+        end
+        # What `f` wrote without reading is all of the array, as for `fill!`.
+        write && !read && undefine!(a, nothing)
+        result
     end
 end
 
 on_host(f, a::Array; read::Bool = true, write::Bool = true) = f(a)
 
 function Base.fill!(a::NPUArray{T}, v) where {T}
-    flush!()
+    check_host_access()
     host_write!(a)
     fill!(a.data, convert(T, v))
-    a.undefined = nothing
+    undefine!(a, nothing)
     host_wrote!(a)
     return a
 end
@@ -319,28 +510,23 @@ store into the buffer failed does not matter to the next one, and a buffer that 
 lost run may still write is not used again.
 """
 function rotate!(a::NPUArray{T, N}) where {T, N}
-    st = buffer_state(a)
+    st = shared_buffer(a)
     if !busy(st) && !st.lost
         undefine!(st, nothing)
         return a
     end
-    spare = getfield(a, :spare)
-    if spare === nothing || buffer_state(spare).lost
-        spare = a.bo === nothing ? NPUArray{T, N}(nothing, similar(a.data)) : _npu_empty(T, size(a.data))
+    spare = a.spare
+    if spare === nothing || shared_buffer(spare).lost
+        spare = a.shared.bo === nothing ? NPUArray{T, N}(nothing, similar(a.data)) : _npu_empty(T, size(a.data))
         host_sync!(a)
         copyto!(spare.data, a.data)
         host_wrote!(spare)
     else
-        wait_host!(buffer_state(spare), true)
+        wait_host!(shared_buffer(spare), true)
     end
-    bo, data = a.bo, a.data
-    setfield!(a, :bo, spare.bo)
-    setfield!(a, :data, spare.data)
-    setfield!(a, :state, buffer_state(spare))
-    setfield!(spare, :bo, bo)
-    setfield!(spare, :data, data)
-    setfield!(spare, :state, st)
-    setfield!(a, :spare, spare)
-    a.undefined = nothing
+    a.shared, spare.shared = spare.shared, a.shared
+    a.data, spare.data = spare.data, a.data
+    a.spare = spare
+    undefine!(a, nothing)
     return a
 end

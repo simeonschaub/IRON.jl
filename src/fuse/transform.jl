@@ -107,7 +107,7 @@ mutable struct Recorder
     # The arrays in the order the stages name them, and the run-time numbers.
     const arrays::Vector{NPUArray}
     const floats::Vector{Float32}
-    const buffers::Vector{UInt}
+    const buffers::Vector{NTuple{2, UInt}}
     # The expressions of whole arrays (`Unevaluated`) of the stage that is
     # being written: one that occurs again is written as its number.
     const shared::Vector{Any}
@@ -120,11 +120,11 @@ mutable struct Recorder
     # task runs as it is written (see `run_untyped`), or `nothing`.
     untyped::Any
 end
-Recorder() = Recorder(0, false, Any[], Symbol[], Vector{Int}(undef, 256), 0, NPUArray[], Float32[], UInt[], Any[], nothing, IdDict{Any, Any}(), nothing, nothing)
+Recorder() = Recorder(0, false, Any[], Symbol[], Vector{Int}(undef, 256), 0, NPUArray[], Float32[], NTuple{2, UInt}[], Any[], nothing, IdDict{Any, Any}(), nothing, nothing)
 
 const RECORDER_KEY = :IRON_fuse_recorder
 # The number of tasks that run a function on this path. While it is 0, the
-# hooks in the stores and in `flush!` cost one load.
+# hooks in the stores and in `check_host_access` cost one load.
 const RECORDING = Threads.Atomic{Int}(0)
 
 @inline function recorder()
@@ -389,8 +389,10 @@ function record_arrays!(r::Recorder)
             if arrays[i] === arrays[j]
                 same = buffer = i
                 break
-            elseif buffer == j && keys[i] == keys[j]
-                buffer = i
+            elseif keys[i] == keys[j]
+                buffer == j && (buffer = i)
+            else
+                check_apart(keys[i], keys[j])
             end
         end
         record_int!(r, same)
@@ -426,7 +428,7 @@ function flush_recorded!(r::Recorder)
             stages = recorded_stages(r)
             # Stages that compute nothing are no launch there either.
             if stores_nothing(stages, r.arrays)
-                foreach(((dest, _),) -> dest.undefined = nothing, stages)
+                foreach(((dest, _),) -> undefine!(dest, nothing), stages)
                 collected === nothing || @lock DEVICE_CODE_LOCK push!(collected, string(nothing_stored(length(stages)), "\n"))
                 return nothing
             end
@@ -464,8 +466,8 @@ function flush_recorded!(r::Recorder)
             ()
         end
         for (dest, _) in failed
-            dest.undefined === nothing && (
-                dest.undefined = "the stage that was to store into it did not complete, as the run of stages it is in \
+            dest.shared.undefined === nothing && undefine!(
+                dest, "the stage that was to store into it did not complete, as the run of stages it is in \
                     failed with: " * sprint(showerror, err)
             )
         end
@@ -483,7 +485,7 @@ function run_entry!(entry::Entry, r::Recorder)
     only = LISTS_ONLY[]
     if only !== nothing || isempty(entry.launches)
         stages = recorded_stages(r)
-        foreach(((dest, _),) -> dest.undefined = nothing, stages)
+        foreach(((dest, _),) -> undefine!(dest, nothing), stages)
         only === nothing || @lock LISTS_LOCK push!(only, stages)
         return nothing
     end
@@ -502,7 +504,7 @@ function run_entry!(entry::Entry, r::Recorder)
                 for q in reads
                     check_defined(given[q])
                 end
-                given[dest].undefined = nothing
+                undefine!(given[dest], nothing)
             end
             run_launch(l.launch, given, floats; whole_stores = true)
         finally
@@ -602,7 +604,7 @@ function collect_list!(collected::Vector{String}, stages, lines::Vector{Symbol})
         rethrow(at_lines(e, lines))
     end
     for (dest, _) in stages
-        dest.undefined = "the stage that was to store into it was not run: `@device_code_npu` printed its plan instead"
+        undefine!(dest, "the stage that was to store into it was not run: `@device_code_npu` printed its plan instead")
     end
     @lock DEVICE_CODE_LOCK push!(collected, text)
     return nothing
@@ -665,13 +667,15 @@ function abandon_recorded!(r::Recorder)
         return nothing
     end
     for (dest, _) in stages
-        dest.undefined = "the stage that was to store into it was not run, as the `@fuse` \
-            function it is in threw an error first"
+        undefine!(
+            dest, "the stage that was to store into it was not run, as the `@fuse` \
+                function it is in threw an error first"
+        )
     end
     return nothing
 end
 
-# The hook in `flush!`: the host is about to read or write an array. While a
+# The hook in `check_host_access`: the host is about to read or write an array. While a
 # fused function runs, its stages have not run, and those after this point
 # are not known: code that the pass did not see reads an array, as a function
 # does that is called on the way to an error.

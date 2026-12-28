@@ -28,10 +28,9 @@ IRON.microfloat_format(::Type{T}) where {T <: Microfloat} = IRON.MicrofloatForma
     nonfinite = nonfinite(Microfloats.non_finite_behavior(T)),
 )
 
-# Route the package's software conversions to the intrinsic whose lowering reports
-# that a microfloat has no scalar conversion, in place of a failure somewhere inside
-# them. The `@eval` has to happen here rather than in a helper inside IRON, which is
-# closed for evaluation while this extension precompiles.
+# The package's conversions of single numbers go to the intrinsic whose lowering
+# says that a microfloat has none (see `IRON.STANDARD_FLOATS` for why the loop is
+# here).
 for F in IRON.STANDARD_FLOATS
     @eval Base.Experimental.@overlay IRON.IRONMethodTable $F(x::Microfloat) = IRON.convert_float(x, $F)
     @eval Base.Experimental.@overlay IRON.IRONMethodTable (::Type{T})(x::$F) where {T <: Microfloat} =

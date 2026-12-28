@@ -46,6 +46,8 @@ function precompile_workload()
     precompile(close_locks_message, (String, String))
     precompile(Core.kwcall, (@NamedTuple{flags::Vector{String}}, typeof(close_locks_message), String, String))
     precompile(checked_compile, (String,))
+    mode_faults("core:\n\tmov\tcrsrsmode, #1\n\tvsrs.4x\twh0, cml0, s1, srssign1\n", "call @llvm.aie2p.I256.v32.acc32.srs(")
+    precompile(mode_faults_message, (String,))
     precompile_tile_kernels(array, lazy)
     # The pass over typed code (`fuse/program.jl`).
     fused_workload()
@@ -126,7 +128,7 @@ function tile_workload()
             generate_mlir(program)
             shims = Dict{String, Int}(f.name => (i - 1) % 8 for (i, f) in enumerate(fifos(program)))
             compiled = CompiledTileDesign(
-                design, CompiledProgram(program, UInt8[], UInt32[], nothing, nothing, nothing, nothing, nothing), shims,
+                design, CompiledProgram(program, UInt8[], UInt32[]), shims,
                 Dict{UInt, Int}(kernel_identity(k) => i for (i, k) in enumerate(kernels)), Dict{Any, Any}(), ReentrantLock(),
             )
             packed = NPUArray[array(BFloat16, 16, weight_columns(p.kernel)) for p in run.packed]

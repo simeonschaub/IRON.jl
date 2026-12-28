@@ -7,10 +7,10 @@
 # another context, or on the host, still writes or reads. That work is waited for
 # first: the device keeps no order across contexts, which run side by side.
 #
-# What a buffer waits for is in its `BufferState`, which the arrays of the buffer
+# What a buffer waits for is in its `SharedBuffer`, which the arrays of the buffer
 # (an array and its reshapes) share: the unfinished work that writes it last, and
 # the unfinished work since then that reads it. Host reads wait for the writer,
-# host writes for the writer and the readers. The state also says which side,
+# host writes for the writer and the readers. It also says which side,
 # host or device, has written the buffer since the caches were last synced, so
 # that a sync happens only where one is needed.
 #
@@ -23,6 +23,17 @@
 # next wait takes it up again. A run whose wait fails with an error while it may
 # still be under way is `LOST`: it counts as failed, and what it uses is kept and
 # not used again.
+
+"""
+    check_host_access()
+
+What everything that reads or writes an [`NPUArray`](@ref) on the host calls
+first: it calls `HOST_ACCESS_CHECK[]`, which does nothing until `@fuse` sets it.
+In a fused function that is running, a use of an array by the host is an error
+(see `host_access`), as the stages of the function run when it returns.
+"""
+check_host_access() = (HOST_ACCESS_CHECK[]()::Nothing; nothing)
+const HOST_ACCESS_CHECK = Ref{Any}(Returns(nothing))
 
 # Which side has written the buffer since the caches of the host were last synced
 # with the device.
@@ -47,11 +58,9 @@ mutable struct Work
     context::Any
     # Host work: the function it calls, with no arguments. `nothing` for a run.
     host::Any
-    # The states of the buffers it uses, with their buffer objects, and whether it
-    # writes and reads each. It stores all of a buffer that it writes and does not
-    # read.
-    states::Vector{Any}
-    bos::Vector{Any}
+    # The buffers it uses (each a `SharedBuffer`), and whether it writes and reads
+    # each. It stores all of a buffer that it writes and does not read.
+    buffers::Vector{Any}
     writes::Vector{Bool}
     reads::Vector{Bool}
     # The unfinished work that writes what it reads: if one fails, so does this.
@@ -80,9 +89,9 @@ mutable struct Work
     lost::Bool
 end
 
-function Work(run, context, host, states, bos, writes, reads, inputs, keep, deps, stream, reason)
+function Work(run, context, host, buffers, writes, reads, inputs, keep, deps, stream, reason)
     return Work(
-        run, context, host, states, bos, writes, reads, inputs, keep, deps, stream, reason, time_ns(), ReentrantLock(),
+        run, context, host, buffers, writes, reads, inputs, keep, deps, stream, reason, time_ns(), ReentrantLock(),
         false, nothing, "", nothing, false, false,
     )
 end
@@ -93,15 +102,32 @@ isdone(w::Work) = @atomic :acquire w.done
 Base.show(io::IO, w::Work) =
     print(io, "IRON.Work(", w.context === nothing ? "for the host" : "a run", ", ", !isdone(w) ? "unfinished" : something(w.failure, "finished"), ")")
 
-"""
-    BufferState
+# A stand-in for a buffer object in tests, which runs no device: a subtype is all they
+# have, with methods of `_bo_sync_to_device` and `_bo_sync_from_device`.
+abstract type SimulatedBuffer end
 
-What the arrays of one buffer share: why its contents are not defined, if they
-are not (see [`NPUArray`](@ref)), with the work whose error that is, if it is
-one's; whether a lost run may still write it; which side has written it since the caches were
-synced; and the unfinished work that writes it last and that reads it since.
 """
-mutable struct BufferState
+    SharedBuffer
+
+What the arrays of one buffer share (an [`NPUArray`](@ref), its `reshape`s, and
+the arrays that `unsafe_wrap` gives of the same memory): the buffer object;
+whether the buffer is of the memory of an `Array` of the user's; why its
+contents are not defined, if they are not, with the work whose error that is,
+if it is one's; whether a lost run may still write it; which side has written
+it since the caches were synced; and the unfinished work that writes it last
+and that reads it since.
+"""
+mutable struct SharedBuffer
+    # The XRT buffer object, which the GC frees with this; `nothing` for an array
+    # without elements and without a device.
+    const bo::Union{XRT.XRTWrap.BO, SimulatedBuffer, Nothing}
+    # Whether the buffer is of the memory of an `Array` of the user's (see
+    # `unsafe_wrap`), which the host writes and reads without telling IRON, so
+    # every launch syncs it, and is waited for.
+    const wrapped::Bool
+    # The memory of a wrapped buffer, from its first byte up to the one after its
+    # last: another wrapped buffer may be of the same memory.
+    const memory::NTuple{2, UInt}
     undefined::Union{Nothing, String}
     failed::Union{Nothing, Work}
     lost::Bool
@@ -110,11 +136,16 @@ mutable struct BufferState
     readers::Vector{Work}
 end
 
-BufferState() = BufferState(nothing, nothing, false, IN_SYNC, nothing, Work[])
+SharedBuffer(bo; wrapped::Bool = false, memory::NTuple{2, UInt} = (UInt(0), UInt(0))) =
+    SharedBuffer(bo, wrapped, memory, nothing, nothing, false, IN_SYNC, nothing, Work[])
+
+# Whether two ranges of memory, each from a first byte up to the one after its
+# last, have a byte in common.
+overlap(a::NTuple{2, UInt}, b::NTuple{2, UInt}) = a[1] < b[2] && b[1] < a[2]
 
 # Say why the contents of the buffer are not defined, or with `nothing`, that they
 # are, and which work's error it is.
-function undefine!(st::BufferState, why, failed = nothing)
+function undefine!(st::SharedBuffer, why, failed = nothing)
     st.undefined, st.failed = why, failed
     return nothing
 end
@@ -133,7 +164,7 @@ end
 
 Stream() = Stream(Work[], Work[])
 
-# Guards the buffer states, the streams' lists, `UNFINISHED` and `RUN_COUNTS`.
+# Guards the shared buffers, the streams' lists, `UNFINISHED` and `RUN_COUNTS`.
 const STATE_LOCK = ReentrantLock()
 
 # All unfinished work, in the order it was submitted: what keeps it, and what it
@@ -144,9 +175,6 @@ const UNFINISHED = Work[]
 # are never released, and all they use stays alive with them: the NPU may still
 # write the buffers.
 const LOST = Work[]
-
-# No work, for the most common answer; nothing is ever added to it.
-const NO_WORK = Work[]
 
 # The most unfinished work a stream keeps; a submission beyond it waits for the
 # oldest first.
@@ -172,50 +200,56 @@ function run_wait end
 # Release what the device holds for the run.
 function run_release! end
 
-# The buffer object of a device that is not XRT's, which the tests of the streams
-# have, with methods of `_bo_sync_to_device` and `_bo_sync_from_device`.
-abstract type SimulatedBuffer end
-
-# --- the states of buffers -------------------------------------------------------
+# --- what buffers wait for ---------------------------------------------------------
 
 # Remove from `st` work that has finished. With `STATE_LOCK` held.
-function prune!(st::BufferState)
+function prune!(st::SharedBuffer)
     st.writer === nothing || isdone(st.writer) && (st.writer = nothing)
     filter!(!isdone, st.readers)
     return st
 end
 
 # Whether unfinished work uses the buffer of `st`.
-busy(st::BufferState) = @lock STATE_LOCK (prune!(st); st.writer !== nothing || !isempty(st.readers))
+busy(st::SharedBuffer) = @lock STATE_LOCK (prune!(st); st.writer !== nothing || !isempty(st.readers))
 
-# The unfinished work that a use of the buffers of `states` comes after: their
+# The unfinished work that a use of `buffers` comes after: their
 # writers, and of those it writes, their readers. With `STATE_LOCK` held.
-function dependencies(states, writes)
-    isempty(UNFINISHED) && return NO_WORK
+function dependencies(buffers, writes)
+    isempty(UNFINISHED) && return Work[]
     deps = Work[]
-    for (st, w) in zip(states, writes)
+    for (st, w) in zip(buffers, writes)
         prune!(st)
         st.writer === nothing || push!(deps, st.writer)
         w && append!(deps, st.readers)
+        st.wrapped && overlapping!(deps, st, w)
     end
     return unique!(deps)
 end
 
-# The states and the buffer objects of the buffers that `arrays` are on, each once,
-# and whether `writes` and `reads` say that one of its arrays is written and read.
+# Add to `deps` the unfinished work on other wrapped buffers of memory that `st`
+# has too, as `unsafe_wrap` makes them of memory it is given again: what writes
+# it, and for a use that writes (`write`), what reads it.
+function overlapping!(deps::Vector{Work}, st::SharedBuffer, write::Bool)
+    for work in UNFINISHED, (other, written) in zip(work.buffers, work.writes)
+        (other !== st && other.wrapped && (write || written) && overlap(st.memory, other.memory)) && push!(deps, work)
+    end
+    return deps
+end
+
+# The buffers that `arrays` are on, each once, and whether `writes` and `reads` say
+# that one of its arrays is written and read.
 function merged_buffers(arrays, writes, reads)
     if !any(isnothing, arrays)
-        states = Any[buffer_state(a) for a in arrays]
-        allunique(states) && return states, Any[a.bo for a in arrays], writes, reads
+        buffers = Any[shared_buffer(a) for a in arrays]
+        allunique(buffers) && return buffers, writes, reads
     end
-    states, bos, merged_writes, merged_reads = Any[], Any[], Bool[], Bool[]
+    buffers, merged_writes, merged_reads = Any[], Bool[], Bool[]
     for (a, w, r) in zip(arrays, writes, reads)
         a === nothing && continue
-        st = buffer_state(a)
-        i = findfirst(s -> s === st, states)
+        st = shared_buffer(a)
+        i = findfirst(s -> s === st, buffers)
         if i === nothing
-            push!(states, st)
-            push!(bos, a.bo)
+            push!(buffers, st)
             push!(merged_writes, w)
             push!(merged_reads, r)
         else
@@ -223,18 +257,18 @@ function merged_buffers(arrays, writes, reads)
             merged_reads[i] |= r
         end
     end
-    return states, bos, merged_writes, merged_reads
+    return buffers, merged_writes, merged_reads
 end
 
-# The unfinished writers of the buffers of `states` that `reads` says are read.
+# The unfinished writers of those of `buffers` that `reads` says are read.
 # With `STATE_LOCK` held.
-inputs(states, reads) = isempty(UNFINISHED) ? NO_WORK :
-    unique!(Work[st.writer for (st, r) in zip(states, reads) if r && st.writer !== nothing])
+inputs(buffers, reads) = isempty(UNFINISHED) ? Work[] :
+    unique!(Work[st.writer for (st, r) in zip(buffers, reads) if r && st.writer !== nothing])
 
-# Record the new `work` in the states of its buffers and in its stream. With
+# Record the new `work` in its buffers and in its stream. With
 # `STATE_LOCK` held.
 function register!(work::Work)
-    for (st, w, r) in zip(work.states, work.writes, work.reads)
+    for (st, w, r) in zip(work.buffers, work.writes, work.reads)
         if w
             # What stores all of a buffer defines it.
             r || undefine!(st, nothing)
@@ -299,7 +333,7 @@ failure_error(w::Work) = ErrorException("IRON: $(w.failure)")
 function finish_before!(w::Work)
     earlier = @lock STATE_LOCK begin
         i = something(findfirst(x -> x === w, UNFINISHED), 1)
-        i == 1 ? NO_WORK : filter(x -> x.context === w.context, UNFINISHED[1:(i - 1)])
+        i == 1 ? Work[] : filter(x -> x.context === w.context, UNFINISHED[1:(i - 1)])
     end
     foreach(finish!, earlier)
     return nothing
@@ -349,7 +383,7 @@ end
 function finish_host!(w::Work)
     foreach(finish!, w.deps)
     (isempty(w.cause) && all(input -> input.failure === nothing, w.inputs)) || return nothing
-    @lock STATE_LOCK foreach(sync_to_host!, w.states, w.bos)
+    @lock STATE_LOCK foreach(sync_to_host!, w.buffers)
     try
         w.host()
         return nothing
@@ -357,7 +391,7 @@ function finish_host!(w::Work)
         err isa InterruptException && rethrow()
         return sprint(showerror, err)
     finally
-        @lock STATE_LOCK for (st, written) in zip(w.states, w.writes)
+        @lock STATE_LOCK for (st, written) in zip(w.buffers, w.writes)
             written && (st.newer = HOST_NEWER)
         end
     end
@@ -376,29 +410,37 @@ function record_end!(w::Work, wrong, ended::UInt64)
         i === nothing || ((w.cause, w.root) = (w.inputs[i].cause, w.inputs[i].root))
         isempty(w.cause) || (w.failure = "$(w.reason), as a launch whose result it reads failed: $(w.cause)")
     end
-    for (st, written) in zip(w.states, w.writes)
+    for (st, written) in zip(w.buffers, w.writes)
         # Of a buffer that later work writes, that work says what it holds, unless
         # this one may still write it.
         last = st.writer === w
         last && (st.writer = nothing)
         st.lost |= w.lost && written
+        # The host reads an array of its own memory without telling, so what a run
+        # stored into one is synced here, whichever wait finished the run. Until
+        # then the host keeps the rule not to write the array, so no line of its
+        # caches is dirty.
+        if written && st.wrapped && w.host === nothing && !w.lost
+            _bo_sync_from_device(st.bo)
+            last && st.newer == DEVICE_NEWER && (st.newer = IN_SYNC)
+        end
         (last || st.lost) && w.failure !== nothing && undefine!(st, w.failure, w)
         filter!(r -> r !== w, st.readers)
     end
     filter!(x -> x !== w, UNFINISHED)
     filter!(x -> x !== w, w.stream.pending)
     w.host = nothing
-    w.deps = w.inputs = NO_WORK
-    w.lost ? push!(LOST, w) : foreach(empty!, (w.keep, w.states, w.bos))
+    w.deps = w.inputs = Work[]
+    w.lost ? push!(LOST, w) : foreach(empty!, (w.keep, w.buffers))
     @atomic :release w.done = true
     return nothing
 end
 
-# Sync the buffer `bo` of `st` back from the device if that wrote it last. With
+# Sync the buffer `st` back from the device if that wrote it last. With
 # `STATE_LOCK` held.
-function sync_to_host!(st::BufferState, bo)
+function sync_to_host!(st::SharedBuffer)
     st.newer == DEVICE_NEWER || return nothing
-    _bo_sync_from_device(bo)
+    _bo_sync_from_device(st.bo)
     st.newer = IN_SYNC
     return nothing
 end
@@ -434,7 +476,7 @@ end
 
 # Wait until the host may read the buffer of `st` (`write = false`) or write it, and
 # call `then()` before other work can be submitted.
-function wait_host!(then, st::BufferState, write::Bool)
+function wait_host!(then, st::SharedBuffer, write::Bool)
     while true
         deps = @lock STATE_LOCK begin
             found = dependencies((st,), (write,))
@@ -447,7 +489,7 @@ function wait_host!(then, st::BufferState, write::Bool)
     return
 end
 
-wait_host!(st::BufferState, write::Bool) = wait_host!(Returns(nothing), st, write)
+wait_host!(st::SharedBuffer, write::Bool) = wait_host!(Returns(nothing), st, write)
 
 # Wait for the unfinished runs on `context`.
 function finish_context!(context)
@@ -509,7 +551,7 @@ what that reads) is waited for first, unless it is a run on the same context, wh
 the device runs first. That what it reads has defined contents is checked then, and
 that no lost run may still write what it writes, or used the context.
 `prepare()` is called with `DEVICE_LOCK` held, to open the design;
-`start(prepared, bos)` with the buffer states locked too, to start the run on the
+`start(prepared, bos)` with the buffers locked too, to start the run on the
 buffer objects `bos` (in the order of `arrays`, `nothing` for none) and return it
 with a `Vector{Any}` of what else it is to keep alive. Buffers the host has written since
 are synced to the device first, and all of them with `flush_all`.
@@ -517,9 +559,11 @@ are synced to the device first, and all of them with `flush_all`.
 function submit_run!(prepare, start, context, arrays, writes, reads; reason::AbstractString, flush_all::Bool = false)
     s = stream()
     reap!(s)
-    states, bos, written, read = merged_buffers(arrays, writes, reads)
-    arguments = Any[a === nothing ? nothing : a.bo for a in arrays]
-    others() = filter!(d -> d.context !== context, dependencies(states, written))
+    buffers, written, read = merged_buffers(arrays, writes, reads)
+    arguments = Any[a === nothing ? nothing : buffer(a) for a in arrays]
+    # The arrays of the host's own memory, which it writes and reads without telling.
+    wrapped = Any[a for a in arrays if a !== nothing && is_wrapped(a)]
+    others() = filter!(d -> d.context !== context, dependencies(buffers, written))
     function check_uses()
         check_context(context)
         for (a, w, r) in zip(arrays, writes, reads)
@@ -534,18 +578,23 @@ function submit_run!(prepare, start, context, arrays, writes, reads; reason::Abs
     function start_now(prepared)
         isempty(others()) || return nothing
         check_uses()
-        for (st, bo) in zip(states, bos)
-            (st.newer == HOST_NEWER || flush_all) && _bo_sync_to_device(bo)
+        for st in buffers
+            (st.newer == HOST_NEWER || flush_all) && _bo_sync_to_device(st.bo)
             st.newer == HOST_NEWER && (st.newer = IN_SYNC)
         end
+        # An earlier run on this context may still store into one of them. The
+        # sync writes back the lines of the caches that the host has written
+        # and drops the others, and the host writes none before it has
+        # synchronized, so nothing that such a run stored is overwritten.
+        flush_all || foreach(a -> _bo_sync_to_device(a.shared.bo), wrapped)
         run, keep = start(prepared, arguments)
         count_run!(context)
-        for (st, w) in zip(states, written)
+        for (st, w) in zip(buffers, written)
             w && (st.newer = DEVICE_NEWER)
         end
         push!(keep, arrays)
         return register!(
-            Work(run, context, nothing, states, bos, written, read, inputs(states, read), keep, NO_WORK, s, reason)
+            Work(run, context, nothing, buffers, written, read, inputs(buffers, read), keep, Work[], s, reason)
         )
     end
     while true
@@ -566,6 +615,8 @@ function submit_run!(prepare, start, context, arrays, writes, reads; reason::Abs
     return
 end
 
+is_wrapped(a) = shared_buffer(a).wrapped
+
 """
     defer_host!(f, from, to; reason) -> Work
 
@@ -579,28 +630,30 @@ function defer_host!(f, from, to; reason::AbstractString)
     check_memory(to)
     s = stream()
     arrays = Any[from, to]
-    states, bos, written, read = merged_buffers(arrays, [false, true], [true, false])
-    return @lock STATE_LOCK begin
-        deps = dependencies(states, written)
+    buffers, written, read = merged_buffers(arrays, [false, true], [true, false])
+    work = @lock STATE_LOCK begin
+        deps = dependencies(buffers, written)
         work = Work(
-            nothing, nothing, f, states, bos, written, read, inputs(states, read), Any[arrays], deps, s, reason,
+            nothing, nothing, f, buffers, written, read, inputs(buffers, read), Any[arrays], deps, s, reason,
         )
-        st = buffer_state(from)
+        st = shared_buffer(from)
         st.undefined === nothing || ((work.cause, work.root) = (st.undefined, st.failed === nothing ? nothing : st.failed.root))
         register!(work)
     end
+    return work
 end
 
 # --- the host's side --------------------------------------------------------------
 
-buffer_state(a) = getfield(a, :state)::BufferState
+shared_buffer(a) = a.shared
 
 # Wait until the host may read `a`, or with `write`, write it, and make its host
 # mapping hold what the device stored last: also before a write, so that what the
 # host leaves as it is stays what the device has.
 function host_sync!(a; write::Bool = false)
-    st = buffer_state(a)
-    wait_host!(() -> sync_to_host!(st, a.bo), st, write)
+    st = shared_buffer(a)
+    buffer(a)
+    wait_host!(() -> sync_to_host!(st), st, write)
     write && check_memory(a)
     return nothing
 end
@@ -614,7 +667,7 @@ host_write!(a) = host_sync!(a; write = true)
 # reads it. A run that writes `a`, which only another task can have submitted since
 # `host_write!`, is waited for: when it ended, the host's side would be the older.
 function host_wrote!(a)
-    st = buffer_state(a)
+    st = shared_buffer(a)
     return wait_host!(() -> (st.newer = HOST_NEWER), st, false)
 end
 
@@ -636,7 +689,7 @@ run was to store into have no defined contents (see [`NPUArray`](@ref)).
 See also [`IRON.@sync`](@ref).
 """
 function synchronize()
-    flush!()
+    check_host_access()
     s = stream()
     while true
         w = @lock STATE_LOCK isempty(s.pending) ? nothing : first(s.pending)
@@ -658,8 +711,8 @@ end
 Wait for the unfinished work, of any task, that reads or writes the buffer of `a`.
 """
 function synchronize(a)
-    flush!()
-    wait_host!(buffer_state(a), true)
+    check_host_access()
+    wait_host!(shared_buffer(a), true)
     return nothing
 end
 

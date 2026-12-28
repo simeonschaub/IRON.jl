@@ -57,27 +57,6 @@ function steps(rt::Runtime)
     end
 end
 
-const Words = Tile{Int32, Tuple{256}}
-
-function add_one_words(a, b)
-    for i in 1:256
-        b[i] = a[i] + Int32(1)
-    end
-    return nothing
-end
-
-# The same design for host buffers of `n` words: the worker takes an object at a
-# time, as many as the host sends.
-function add_one_words_program(n; drain = true)
-    of_in = ObjectFifo{Words}("in")
-    of_out = ObjectFifo{Words}("out")
-    rt = Runtime()
-    start!(rt, Worker(add_one_words, [consumer(of_in), producer(of_out)]))
-    fill!(rt, producer(of_in), 1)
-    drain && drain!(rt, consumer(of_out), 2)
-    return Program(npu2, rt, [Tile{Int32, Tuple{n}}, Tile{Int32, Tuple{n}}])
-end
-
 @testset "the distance of lock instructions" begin
     close(assembly) = [(p.cycles, p.first, p.second) for p in IRON.close_locks(assembly)]
     nops(n) = "\tnop\t\n"^n
@@ -116,160 +95,114 @@ end
     @test close(hardware) == [(3, "rel #50", "acq #51")]
 end
 
-@testset "runtime sequences for another program's design" begin
-    @testset "splicing a sequence into a placed design" begin
-        design = """
-        module {
-          aie.device(npu2) {
-            %t = aie.tile(0, 0)
-            aie.shim_dma_allocation @in__shim_alloc(%t, MM2S, 0)
-            aie.shim_dma_allocation @out(%t, S2MM, 0)
-            aie.runtime_sequence(%arg0: memref<16xi32>) attributes {note = "{ not a region"} {
-              %0 = aiex.dma_configure_task_for @in__shim_alloc {
-                aie.end
-              }
-            } loc(#loc3)
-            aie.end
-          } loc(#loc1)
-        }"""
-        sequence = "\"aie.runtime_sequence\"() <{sym_name = \"sequence\"}> ({ @in @out })"
-        spliced = splice_sequence(design, sequence)
-        # The old sequence is gone, the new one names the allocations as the
-        # design does, and what follows the sequence is kept.
-        @test !occursin("memref<16xi32>", spliced)
-        @test occursin("({ @in__shim_alloc @out })", spliced)
-        @test occursin("    aie.end\n  } loc(#loc1)\n}", spliced)
-        @test occursin("aie.shim_dma_allocation @in__shim_alloc", spliced)
-        @test_throws "does not allocate" splice_sequence(design, "\"aie.runtime_sequence\"() ({ @c_out1 })")
-        @test_throws "has no runtime sequence" splice_sequence("module {}", sequence)
-        @test_throws "does not end" splice_sequence(design[1:(findfirst("} loc(#loc3)", design).start - 1)], sequence)
+@testset "the mode that a narrowing instruction finds" begin
+    call(name) = "  %r = tail call <16 x i32> @llvm.aie2p.$name(<16 x i64> %a, i32 1, i32 1)\n"
+    # A shift of 64-bit lanes and a narrowing of 32-bit lanes: `vsrs.2x x, cm` needs 1, `vsrs.4x w, cm` needs 0.
+    ir = call("I512.v16.acc64.srs") * call("I256.v32.acc32.srs")
+    found(assembly, code = ir) = [(f.instruction, f.needed, f.found) for f in IRON.mode_faults(assembly, code)]
+    wide, narrow = "\tvsrs.2x\tx3, cml1, s0, srssign1", "\tvsrs.4x\twh0, cml0, s1, srssign1"
+    set(mode) = "mov\tcrsrsmode, #$mode"
+    @test isempty(found("\t$(set(1))\n$wide;\t\t$(set(0))\n$narrow\n"))
+    # A write counts from the next cycle on, and a write of a register is no known value.
+    @test found("\t$(set(1))\n$wide\n$narrow;\t\t$(set(0))\n") == [("vsrs.4x wh0, cml0, s1, srssign1", 0, ["1"])]
+    @test found("\tmov\tcrsrsmode, r3\n$narrow\n") == [("vsrs.4x wh0, cml0, s1, srssign1", 0, ["?"])]
+    @test found("$wide\n") == [("vsrs.2x x3, cml1, s0, srssign1", 1, ["?"])]
+    # Around a hardware loop: the last write of the body reaches its first instruction.
+    loop(last) = """
+    \t$(set(0))
+    \tmovxm\tls, #.LBB0_1
+    \tmovxm\tle, #.L_LEnd0
+    .LBB0_1:
+    $narrow;\t\t$(set(1))
+    $wide
+    \tnop\t
+    .L_LEnd0:
+    \tnop\t;\t\t$last
+    """
+    @test isempty(found(loop(set(0))))
+    @test found(loop("nopv")) == [("vsrs.4x wh0, cml0, s1, srssign1", 0, ["0", "1"])]
+    # After a call the mode is not known, and through the loop its first instruction finds that too.
+    called = "\t$(set(0))\n\tmovxm\tls, #.LBB0_1\n\tmovxm\tle, #.L_LEnd0\n.LBB0_1:\n$narrow\n\tjl\t#f\n" *
+        "\tnop\t\n"^IRON.BRANCH_DELAY * ".L_LEnd0:\n\tnop\t\n"
+    @test found(called) == [("vsrs.4x wh0, cml0, s1, srssign1", 0, ["0", "?"])]
+    # A store that narrows, and the way into an accumulator with its own register.
+    @test found("\t$(set(1))\n\tvst.srs.4x\tcml0, s1, srssign1, [p0, dj0]\n") ==
+        [("vst.srs.4x cml0, s1, srssign1, [p0, dj0]", 0, ["1"])]
+    ups = "  %u = tail call <16 x i64> @llvm.aie2p.acc64.v16.I512.ups(<16 x i32> %m, i32 0, i32 1)\n"
+    @test found("\tmov\tcrupsmode, #0\n\tvups.2x\tcml0, x2, s2, upssign1\n", ups) == [("vups.2x cml0, x2, s2, upssign1", 1, ["0"])]
+    @test isempty(found("\tmov\tcrupsmode, #1\n\tvups.2x\tcml0, x2, s2, upssign1\n", ups))
+    # A `vups` reads its mode a cycle later than a narrowing: the write in its own cycle counts.
+    @test isempty(found("\tmov\tcrupsmode, #0\n\tvups.2x\tcml0, x2, s2, upssign1;\t\tmov\tcrupsmode, #1\n", ups))
+    # A load that widens reads it 7 cycles later: the last write up to 6 cycles after the
+    # load counts, as in a core where Peano put the loads of a loop in front of the loop.
+    widened = "  %u = tail call <32 x i32> @llvm.aie2p.acc32.v32.I512.ups(<32 x i16> %m, i32 0, i32 1)\n"
+    load, nop = "\tvlda.ups.2x\t cmh1, s0, upssign1, [p0, #64]\n", "\tnop\t\n"
+    loaded(code) = found(code, widened)
+    refused(values) = [("vlda.ups.2x cmh1, s0, upssign1, [p0, #64]", 0, values)]
+    after(cycles, mode) = load * nop^(cycles - 1) * "\tmov\tcrupsmode, #$mode\n" * nop^8
+    @test isempty(loaded(load * "\tvlda.ups.2x\t cml1, s0, upssign1, [p0, #0]\n" * nop^4 * "\tmov\tcrupsmode, #0\n" * nop^8))
+    @test isempty(loaded(after(6, 0)))
+    @test loaded(after(7, 0)) == refused(["?"])
+    @test isempty(loaded("\tmov\tcrupsmode, #0\n" * after(7, 1)))
+    # A wrong write within the 6 cycles counts too, after a right one and on one way of two.
+    @test loaded("\tmov\tcrupsmode, #0\n" * after(6, 1)) == refused(["1"])
+    @test loaded("\tmov\tcrupsmode, #0\n" * load * "\tmov\tcrupsmode, #0\n" * nop * "\tmov\tcrupsmode, #1\n" * nop^8) == refused(["1"])
+    # Across the end of a block: the delay slots of a jump and its target, and the way past it.
+    jump(first, second) = "\tmov\tcrupsmode, #0\n\tjnz\t r7, #.LBB0_2\n" * load * nop^(IRON.BRANCH_DELAY - 1) *
+        "\tmov\tcrupsmode, #$first\n" * nop^8 * ".LBB0_2:\n\tmov\tcrupsmode, #$second\n" * nop^8
+    @test isempty(loaded(jump(0, 0)))
+    @test loaded(jump(1, 0)) == refused(["0", "1"])
+    @test loaded(jump(0, 1)) == refused(["0", "1"])
+    @test isempty(loaded("\tmov\tcrupsmode, #0\n" * load * nop^3))
+    # A call within those cycles: its function starts after the delay slots, and the
+    # mode is not known for the cycles that are left then. A load before the call has
+    # read by then, one in a delay slot has not.
+    @test isempty(loaded("\tmov\tcrupsmode, #0\n" * load * nop * "\tjl\t#f\n" * nop^8))
+    @test isempty(loaded("\tmov\tcrupsmode, #0\n" * load * "\tjl\t#f\n" * nop^8))
+    @test loaded("\tmov\tcrupsmode, #0\n\tjl\t#f\n" * load * nop^8) == refused(["?"])
+    @test loaded("\tmov\tcrupsmode, #0\n\tjl\t#f\n" * nop * load * "\tmov\tcrupsmode, #1\n" * nop^8) == refused(["?"])
+    @test loaded("\tmov\tcrupsmode, #0\n" * load * nop * "\tmov\tcrupsmode, #1\n\tjl\t#f\n" * nop^8) == refused(["1"])
+    # A jump to an address from a register, as through the table of a `switch`, is
+    # not followed: such a core is built with the flags of both checks.
+    table = "core:\n\tlda\t p5, [p4, dj0]\n\tj\t p5\n" * nop^IRON.BRANCH_DELAY * ".LBB0_5:\n\tjnz\t r7, #.LBB0_5\n" * nop^8
+    @test IRON.unfollowed_jumps(table) == [(line = 3, instruction = "j p5")]
+    @test isempty(IRON.unfollowed_jumps("core:\n\tj\t#.LBB0_5\n\tjl\t#f\n\tjnzd\t r1, r2, #.LBB0_5 // j p5\n\tret\t lr\n"))
+    mktempdir() do dir
+        write(joinpath(dir, "peano-opted_core.ll"), "target triple = \"aie2p\"\n")
+        write(joinpath(dir, "peano-opted_core.s"), "core:\n\tnop\t\n")
+        @test IRON.unfollowed_jumps_message(dir) === nothing
+        write(joinpath(dir, "peano-opted_core.s"), table)
+        @test occursin("`j p5` goes to an address from a register, line 3 of", IRON.unfollowed_jumps_message(dir))
     end
-
-    @testset "sequences that only a design checks" begin
-        # A sequence on its own may leave a FIFO of the design unused, which a
-        # whole program may not.
-        p = add_one_words_program(1024; drain = false)
-        @test_throws "has no consumer" generate_mlir(p)
-        sequence = generate_sequence(p)
-        @test startswith(sequence, "\"aie.runtime_sequence\"()")
-        @test count("aiex.dma_configure_task_for", sequence) == 1
-        # Its own steps are still checked.
-        q = add_one_words_program(1024)
-        push!(q.runtime.sequence, IRON.Await(IRON.transfers(add_one_words_program(1024).runtime)[1]))
-        @test_throws "before it is started" generate_sequence(q)
+    @test IRON.modes_key(("a",)) != IRON.ObjCache.keyhash(1, join(IRON.MODE_FLAGS, '\0'), "a")
+    # The flags of `aiecc` that reach `llc`, in each way of writing them.
+    @test IRON.llc_flags(String[])[1] == "-O2"
+    @test IRON.llc_flags(["--O3"])[1] == IRON.llc_flags(["-O3"])[1] == "-O3"
+    for flags in (["--Xllc=--a=0", "-Xllc=--b"], ["--Xllc", "--a=0", "-Xllc", "--b"])
+        @test IRON.llc_flags(flags) == ["-O2"; IRON.LLC_FLAGS; "--a=0"; "--b"]
     end
-
-    @testset "transfers of pieces of objects" begin
-        # Two buffers that make up each object between them, 128 words each.
-        of_in = ObjectFifo{Words}("in")
-        of_out = ObjectFifo{Words}("out")
-        rt = Runtime()
-        start!(rt, Worker(add_one_words, [consumer(of_in), producer(of_out)]))
-        fill!(rt, producer(of_in), [1 => nothing, 2 => nothing])
-        drain!(rt, consumer(of_out), 3)
-        halves = Program(npu2, rt, [Tile{Int32, Tuple{128}}, Tile{Int32, Tuple{128}}, Words])
-        @test count("aie.dma_bd", generate_mlir(halves)) >= 2
-        # The parts of an object may also be transfers of their own.
-        rt = Runtime()
-        start!(rt, Worker(add_one_words, [consumer(of_in), producer(of_out)]))
-        foreach(arg -> fill!(rt, producer(of_in), [arg => nothing]), 1:2)
-        drain!(rt, consumer(of_out), 3)
-        halves = Program(npu2, rt, [Tile{Int32, Tuple{128}}, Tile{Int32, Tuple{128}}, Words])
-        @test count("aiex.dma_configure_task_for", generate_mlir(halves)) == 3
-        # Together they must still be whole objects.
-        rt = Runtime()
-        start!(rt, Worker(add_one_words, [consumer(of_in), producer(of_out)]))
-        fill!(rt, producer(of_in), [1 => nothing])
-        drain!(rt, consumer(of_out), 2)
-        @test_throws "not a whole number of the FIFO's 1024-byte objects" generate_mlir(
-            Program(npu2, rt, [Tile{Int32, Tuple{128}}, Words])
-        )
-    end
-
-    @testset "instructions of another sequence" begin
-        # A design compiled with a checkpoint makes the instructions of sequences
-        # for other buffer sizes, which are what a full build of those programs
-        # makes; this needs aiecc and Peano, not an NPU.
-        p = add_one_words_program(1024)
-        compiled = redirect_stdio(; stdout = devnull, stderr = devnull) do
-            IRON.compile(p; cache = false, checkpoint = true)
-        end
-        # The checkpoint is aiecc's own: the placed design and the manifest it
-        # resumes from, which names the placed design and nothing else.
-        kept = compiled.checkpoint
-        @test occursin("aie.shim_dma_allocation", kept.design)
-        @test occursin("\"input_with_addresses.mlir\"", kept.manifest)
-        @test kept.insts == "insts.bin"
-        @test !occursin(r"--tmpdir=/|--checkpoint|--cut", kept.manifest)
-        quiet(f) = redirect_stdio(f; stdout = devnull, stderr = devnull)
-        # The manifest names the toolchain where it was when the design was
-        # built. A checkpoint from a depot that has moved is resumed with the
-        # toolchain where it is now; paths that are no artifact's stay.
-        tools = (IRON.mlir_aie_jll.artifact_dir, IRON.AIE_LLVM_Toolchain_jll.artifact_dir)
-        if all(dir -> IRON.artifact_identity(dir) !== nothing, tools)
-            @test all(dir -> occursin(dir, kept.manifest), tools)
-            moved = replace(kept.manifest, (dirname(dir) => "/depot/of/another/machine/artifacts" for dir in tools)...)
-            @test moved != kept.manifest
-            @test IRON.relocate_manifest(moved) == kept.manifest
-            elsewhere = IRON.Checkpoint(moved, kept.design, kept.insts)
-            @test quiet(() -> IRON.aiecc_instructions(elsewhere, IRON.generate_sequence(p))) == compiled.insts
-        end
-        @test IRON.relocate_manifest(kept.manifest) == kept.manifest
-        other = "\"--peano=/opt/llvm-aie\", \"/opt/$("0"^40)/bin/aiecc\""
-        @test IRON.relocate_manifest(other) == other
-        @test IRON.relocate_manifest("\"/old/$("1"^40)/bin/aiecc\", \"--peano=/old/$("2"^40)\""; artifacts = ("/new/a/$("1"^40)", "/new/b/$("2"^40)/")) ==
-            "\"/new/a/$("1"^40)/bin/aiecc\", \"--peano=/new/b/$("2"^40)\""
-        # The artifact is the first directory of a path with the hash of one for
-        # its name, whatever is named like a hash inside of it or before it, and
-        # every path of a list is one.
-        one, two, no = "1"^40, "2"^40, "f"^40
-        relocated(text) = IRON.relocate_manifest(text; artifacts = ("/new/a/$one", "/new/b/$two"))
-        @test relocated("\"/old/$one/share/$no/x\"") == "\"/new/a/$one/share/$no/x\""
-        @test relocated("\"/old/$no/artifacts/$one/bin/aiecc\"") == "\"/new/a/$one/bin/aiecc\""
-        @test relocated("\"--path=/old/$one/bin:/usr/bin:/old/$two/bin\"") ==
-            "\"--path=/new/a/$one/bin:/usr/bin:/new/b/$two/bin\""
-        @test relocated("\"/old/$no/bin\"") == "\"/old/$no/bin\""
-        # A build without a directory of its own leaves none behind.
-        mktempdir() do dir
-            withenv("TMPDIR" => dir) do
-                quiet(() -> IRON.instructions(compiled, p; cache = false))
-                quiet(() -> IRON.compile(p; cache = false))
-            end
-            @test isempty(readdir(dir))
-        end
-        same = quiet(() -> IRON.instructions(compiled, p; cache = false))
-        @test same.insts == compiled.insts
-        larger = add_one_words_program(4096)
-        full = quiet(() -> IRON.compile(larger; cache = false))
-        @test quiet(() -> IRON.instructions(compiled, larger; cache = false)).insts == full.insts
-        @test quiet(() -> IRON.instructions(compiled, larger; cache = false)).insts != compiled.insts
-
-        # A checkpoint that is not laid out as expected is refused as such.
-        mktempdir() do dir
-            @test_throws "not laid out as that of mlir-aie 1.5" IRON.read_checkpoint(dir, "insts.bin")
-            mkpath(joinpath(dir, "input_with_addresses.mlir"))
-            write(joinpath(dir, "input_with_addresses.mlir", "input_with_addresses.mlir"), kept.design)
-            write(joinpath(dir, "manifest.json"), replace(kept.manifest, "input_with_addresses.mlir" => "input_physical.mlir"))
-            @test_throws "does not resume at input_with_addresses.mlir alone" IRON.read_checkpoint(dir, "insts.bin")
-            write(joinpath(dir, "manifest.json"), kept.manifest)
-            @test IRON.read_checkpoint(dir, "insts.bin").design == kept.design
-        end
-
-        # What does not run on the design is refused before aiecc is.
-        @test_throws "compiled with `checkpoint = true`" IRON.instructions(full, p)
-        other = add_one_words_program(1024)
-        push!(other.argtypes, Words)
-        @test_throws "takes 2 host buffers" IRON.instructions(compiled, other)
-        rt = Runtime()
-        fill!(rt, producer(ObjectFifo{Words}("elsewhere")), 1)
-        @test_throws "which the design does not have" IRON.instructions(
-            compiled, Program(npu2, rt, [Words, Words])
-        )
-        rt = Runtime()
-        drain!(rt, consumer(ObjectFifo{Words}("in")), 1)
-        @test_throws "which the host does not drain" IRON.instructions(
-            compiled, Program(npu2, rt, [Words, Words])
-        )
+    # Two intrinsics that are one instruction: which of them an instruction is cannot be told.
+    both = call("I512.v16.acc64.srs") * call("I512.v32.acc32.srs")
+    @test found("\t$(set(1))\n$wide\n", both) == [("vsrs.2x x3, cml1, s0, srssign1", nothing, ["1"])]
+    # The cores of a build, by the assembly that the lock check leaves next to their code.
+    mktempdir() do dir
+        triple = "target triple = \"aie2p\"\n"
+        write(joinpath(dir, "peano-opted_core.ll"), triple * ir)
+        write(joinpath(dir, "peano-opted_core.s"), "\t$(set(1))\n$wide;\t\t$(set(0))\n$narrow\n")
+        @test IRON.mode_faults_message(dir) === nothing
+        write(joinpath(dir, "peano-opted_core.s"), "\t$(set(1))\n$wide\n$narrow\n")
+        fault = IRON.mode_faults_message(dir)
+        @test fault.wrong && occursin("`vsrs.4x wh0, cml0, s1, srssign1` needs `crsrsmode` to be 0 and finds 1, line 3 of", fault.message)
+        write(joinpath(dir, "peano-opted_core.ll"), triple * both)
+        fault = IRON.mode_faults_message(dir)
+        @test !fault.wrong && occursin("may need either value of `crsrsmode`", fault.message)
+        # The code of another architecture is not read.
+        write(joinpath(dir, "peano-opted_core.ll"), replace(triple, "aie2p" => "aie2") * both)
+        @test IRON.mode_faults_message(dir) === nothing
+        @test_throws "computes wrong values: here" throw(IRON.WrongModes("here"))
+        # What is kept on disk of a message has no file of the build.
+        @test IRON.kept_message("`vsrs.4x` needs 0, line 12 of /tmp/jl_1/core.s; also, `acq` after `rel`, line 3 of /tmp/jl_1/core.s") ==
+            "`vsrs.4x` needs 0; also, `acq` after `rel`"
     end
 end
 

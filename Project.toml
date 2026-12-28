@@ -6,6 +6,7 @@ authors = ["Simeon David Schaub <simeon@schaub.rocks> and contributors"]
 [deps]
 AIE_LLVM_Toolchain_jll = "e1663226-ec2a-58f4-a67b-3f55d12a6125"
 Adapt = "79e6a3ab-5dfb-504d-930d-738a2a938a0e"
+BFloat16s = "ab4f0b2a-ad5b-11e8-123f-65d77653426b"
 CompilerCaching = "9db33cc3-5358-4881-8759-fa4194144afd"
 GPUArraysCore = "46192b85-c4d5-4398-a991-12ede77f4527"
 LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
@@ -23,7 +24,7 @@ NNlib = "872c559c-99b0-510c-b3b7-b6c96a88d5cd"
 SpecialFunctions = "276daf66-3868-5448-9aa4-cd146d93841b"
 
 [sources]
-RegionIR = {url = "https://github.com/JuliaCompilers/RegionIR.jl", rev = "main"}
+RegionIR = {url = "https://github.com/JuliaCompilers/RegionIR.jl", rev = "666627a47d25ec185e58f9fb8755ee889e9612ba"}
 
 [extensions]
 IRONDLFP8TypesExt = "DLFP8Types"
@@ -34,6 +35,7 @@ IRONSpecialFunctionsExt = "SpecialFunctions"
 [compat]
 AIE_LLVM_Toolchain_jll = "~22.0"
 Adapt = "4"
+BFloat16s = "0.6"
 CompilerCaching = "0.6"
 DLFP8Types = "0.1"
 GPUArraysCore = "0.2"
@@ -44,7 +46,7 @@ NNlib = "0.9"
 REPL = "1"
 RegionIR = "0.1"
 SpecialFunctions = "2"
-XRT = "0.2"
-julia = "1.11"
+XRT = "0.2, 0.3"
+julia = "1.13"
 mlir_aie_jll = "~1.5"
 xrt_jll = "~2.28"

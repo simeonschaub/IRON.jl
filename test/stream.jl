@@ -116,7 +116,7 @@ function fake_array(x::Vector{Int32})
     return a
 end
 fake_array() = fake_array(zeros(Int32, 16))
-syncs(a) = (a.bo.to_device, a.bo.from_device)
+syncs(a) = (a.shared.bo.to_device, a.shared.bo.from_device)
 
 # Submit a run on `context` that computes `f.(from)` into `to`.
 function fake_run!(f, context, to, from; slow = false, fail = false, on_wait = Returns(nothing), prepare = Returns(nothing))
@@ -164,6 +164,109 @@ end
         end
         # Only another design, and only with something to wait for, waits.
         @test last(waited) == (second === :one && name != "read after read")
+    end
+
+    @testset "arrays of the host's own memory" begin
+        # A run that stores into one is not waited for. Each way to synchronize
+        # gives the host what it stored: the host reads such an array without
+        # telling.
+        wrapped() = (data = zeros(Int32, 16); NPUArray{Int32, 1}(IRON.SharedBuffer(FakeBuffer(fill(typemin(Int32), 16), data, 0, 0); wrapped = true), data, data))
+        a, y = fake_array(x0), wrapped()
+        ways = (
+            () -> IRON.synchronize(), () -> IRON.synchronize(y), () -> IRON.synchronize(reshape(y, 4, 4)),
+            () -> IRON.@sync(nothing), () -> Array(y), () -> IRON.on_host(sum, y),
+        )
+        for (i, synchronize) in enumerate(ways)
+            fill!(y.data, 0)
+            w = fake_run!(add_one, one, y, a; slow = true)
+            @test !IRON.isdone(w) && all(iszero, y.data) && syncs(y) == (i, i - 1)
+            synchronize()
+            @test IRON.isdone(w) && y.data == x0 .+ 1 && syncs(y) == (i, i)
+        end
+        # Two runs into the same array, and a third that loads what they stored.
+        n, z = syncs(y)[2], fake_array()
+        fake_run!(add_one, one, y, a; slow = true)
+        fake_run!(add_one, one, z, y; slow = true)
+        w = fake_run!(add_one, one, y, z; slow = true)
+        @test !IRON.isdone(w) && y.data == x0 .+ 1
+        IRON.synchronize()
+        @test y.data == x0 .+ 3 && syncs(y)[2] == n + 2 && Array(z) == x0 .+ 2
+        # A run that fails throws at the synchronization, and the array has no
+        # defined contents.
+        w = fake_run!(add_one, one, y, a; slow = true, fail = true)
+        @test !IRON.isdone(w)
+        @test_throws failed IRON.synchronize()
+        @test_throws "no defined contents" Array(y)
+        # Host work that stores into one is not waited for either.
+        y2 = wrapped()
+        w = fake_run!(add_one, one, z, a; slow = true)
+        h = IRON.defer_host!(() -> (y2.data .= z.data .+ 1), z, y2; reason = "test")
+        @test !IRON.isdone(h) && all(iszero, y2.data)
+        IRON.synchronize()
+        @test IRON.isdone(h) && y2.data == x0 .+ 2
+        # One that only loads from it is not, and the device is given what the
+        # host wrote before every run.
+        x, b = wrapped(), fake_array()
+        x.data .= x0
+        w = fake_run!(add_one, one, b, x; slow = true)
+        @test !IRON.isdone(w) && syncs(x) == (1, 0)
+        @test Array(b) == x0 .+ 1 && IRON.isdone(w)
+        x.data .= 5
+        fake_run!(add_one, one, b, x)
+        @test Array(b) == fill(Int32(6), 16) && syncs(x) == (2, 0)
+    end
+
+    @testset "arrays without an NPU" begin
+        # An array without elements has no buffer, and opens no device.
+        @test size(NPUArray{Float32}(undef, 0, 4)) == (0, 4) && isempty(Array(NPUArray(Int32[])))
+        npu_present() || @test_throws "no NPU was found" NPUArray{Float32}(undef, 4)
+    end
+
+    @testset "two wrapped arrays of the same memory" begin
+        # `unsafe_wrap` of memory that is wrapped already gives another buffer.
+        # Launches on the two come in the order they were submitted, also on two
+        # designs, where only part of the memory is shared as well.
+        wrapped(memory) = (data = zeros(Int32, 16); NPUArray{Int32, 1}(IRON.SharedBuffer(FakeBuffer(zeros(Int32, 16), data, 0, 0); wrapped = true, memory), data, data))
+        whole, half, other = (UInt(4096), UInt(8192)), (UInt(6144), UInt(10240)), (UInt(8192), UInt(12288))
+        for second in (whole, half), stores_first in (true, false)
+            a, b, x, y = wrapped(whole), wrapped(second), fake_array(x0), fake_array()
+            w = stores_first ? fake_run!(add_one, one, a, x; slow = true) : fake_run!(add_one, one, y, a; slow = true)
+            stores_first ? fake_run!(add_one, two, y, b) : fake_run!(add_one, two, b, x)
+            @test IRON.isdone(w)
+            # The host's use of one waits for a run that stores into the other.
+            w = fake_run!(add_one, one, a, x; slow = true)
+            IRON.synchronize(b)
+            @test IRON.isdone(w)
+        end
+        # Two that only load, and arrays of other memory, wait for nothing.
+        a, b, c, x, y = wrapped(whole), wrapped(whole), wrapped(other), fake_array(x0), fake_array()
+        w = fake_run!(add_one, one, y, a; slow = true)
+        fake_run!(add_one, two, x, b)
+        @test !IRON.isdone(w)
+        IRON.synchronize()
+        w = fake_run!(add_one, one, a, x; slow = true)
+        fake_run!(add_one, two, y, c)
+        fake_run!(add_one, two, c, x)
+        @test !IRON.isdone(w)
+        IRON.synchronize()
+    end
+
+    @testset "writing an array on the host without reading it" begin
+        # With `read = false` nothing is synced from the device, and an array
+        # without defined contents is taken and has them after.
+        a, b = fake_array(x0), fake_array()
+        w = fake_run!(add_one, one, b, a; slow = true)
+        IRON.on_host(data -> fill!(data, 7), b; read = false)
+        @test IRON.isdone(w) && syncs(b)[2] == 0 && Array(b) == fill(Int32(7), 16)
+        IRON.undefine!(b, "test")
+        @test_throws "no defined contents" IRON.on_host(sum, b)
+        IRON.on_host(data -> fill!(data, 3), b; read = false)
+        @test b.shared.undefined === nothing && Array(b) == fill(Int32(3), 16)
+        # Without `write` the device is not given the array again.
+        before = syncs(a)
+        IRON.on_host(sum, a; read = false, write = false)
+        fake_run!(add_one, one, b, a)
+        @test syncs(a) == before
     end
 
     @testset "the host waits for runs" begin
@@ -346,7 +449,7 @@ end
         @test_throws "the copy did not complete, as a launch" Array(c)
         @test !called[]
         # The next launch of a plan writes its buffers again.
-        @test IRON.rotate!(b).undefined === nothing
+        @test IRON.rotate!(b).shared.undefined === nothing
         # A copy that throws fails like a run.
         IRON.defer_host!(() -> error("no copy"), a, c; reason = "the copy did not complete")
         @test_throws "the copy did not complete: no copy" Array(c)
@@ -360,7 +463,7 @@ end
         armed = Ref(true)
         w = fake_run!(add_one, one, b, a; slow = true, on_wait = () -> armed[] && (armed[] = false; throw(InterruptException())))
         @test_throws InterruptException fill!(a, 0)
-        @test !IRON.isdone(w) && w in IRON.UNFINISHED && !w.run.released && b.undefined === nothing
+        @test !IRON.isdone(w) && w in IRON.UNFINISHED && !w.run.released && b.shared.undefined === nothing
         @test Array(b) == x0 .+ 1
         # So does a copy that is interrupted.
         armed = Ref(true)
@@ -399,7 +502,7 @@ end
         fake_run!(add_one, one, d, a)
         @test all(==(1), Array(d))
         # It is kept with all it uses, and never released.
-        @test w in IRON.LOST && w.run isa FakeRun && !w.run.released && length(w.bos) == 2 && !isempty(w.keep)
+        @test w in IRON.LOST && w.run isa FakeRun && !w.run.released && length(w.buffers) == 2 && !isempty(w.keep)
         empty!(IRON.LOST)
     end
 
@@ -435,7 +538,7 @@ end
             w[] = fake_run!(add_one, one, b, a; slow = true)
             fill!(d, 5)
         end
-        @test IRON.isdone(w[]) && IRON.buffer_state(b).newer == IRON.HOST_NEWER
+        @test IRON.isdone(w[]) && IRON.shared_buffer(b).newer == IRON.HOST_NEWER
         # One that is submitted while the host waits to read is waited for too.
         w[] = fake_run!(add_one, one, b, a; slow = true, on_wait = () -> (w[] = fake_run!(add_two, one, b, a; slow = true)))
         @test Array(b) == x0 .+ 2 && IRON.isdone(w[])
@@ -465,7 +568,7 @@ end
         # On the host only, as the spare is a buffer of the same kind.
         a, b = IRON.NPUArray{Int32, 1}(nothing, copy(x0)), fake_array()
         first_data = a.data
-        start(_, _) = (fake_start(one, () -> (b.bo.memory .= first_data .+ 1); slow = true, fail = false, on_wait = Returns(nothing)), Any[])
+        start(_, _) = (fake_start(one, () -> (b.shared.bo.memory .= first_data .+ 1); slow = true, fail = false, on_wait = Returns(nothing)), Any[])
         w = IRON.submit_run!(Returns(nothing), start, one, Any[a, b], [false, true], [true, false]; reason = "it failed")
         IRON.rotate!(a)
         # The host writes the spare while the run reads the first.
@@ -476,7 +579,7 @@ end
         data = a.data
         @test IRON.rotate!(a).data === data
         # A buffer that a lost run may still write is not used again.
-        IRON.buffer_state(a).lost = true
+        IRON.shared_buffer(a).lost = true
         @test IRON.rotate!(a).data !== data && fill!(a, 1) === a
     end
 
@@ -560,7 +663,7 @@ if npu_present()
         foreach(design -> IRON.run!(design, a, b), designs)
 
         @testset "$name on $(second === :long ? "one design" : "two designs")" for second in (:long, :one), (name, launches) in hazards(second)
-            launch!(design, from, to) = IRON.submit!(designs[design], Any[from, to], [false, true], [true, false])
+            launch!(design, from, to) = IRON.launch_design!(designs[design], Any[from, to], [false, true], [true, false])
             # Other numbers every time: what a launch before left is not right. Without
             # the wait across designs, the NPU gets some of them wrong, not all.
             @test all(seed -> in_order(launch!, NPUArray, 1024, launches, seed), 1:100)
@@ -617,7 +720,7 @@ if npu_present()
         @testset "arrays in large pages" begin
             rows = IRON.LARGE_PAGE ÷ sizeof(Int32)
             # The first elements of `a`, on its buffer, for a design of that many.
-            part(a) = NPUArray{Int32, 1}(a.bo, unsafe_wrap(Array, pointer(a.data), length(x0)), IRON.buffer_state(a))
+            part(a) = NPUArray{Int32, 1}(a.shared, unsafe_wrap(Array, pointer(a.data), length(x0)))
             in_large_pages(a) = UInt(pointer(a.data)) % IRON.LARGE_PAGE == 0 && IRON.buffer(a) isa IRON.Bo && is_mapped(pointer(a.data))
             values = rand(Xoshiro(2), Int32, rows, 3)
             x = NPUArray(values)
@@ -634,7 +737,7 @@ if npu_present()
             # Something else may be at its address after that, so `ended` tells.
             function drop!()
                 local big, ended = NPUArray(repeat(x0, rows ÷ length(x0))), Ref(false)
-                finalizer(_ -> (ended[] = true), big.bo)
+                finalizer(_ -> (ended[] = true), big.shared.bo)
                 foreach(_ -> IRON.run!(long, a, b; async = true), 1:8)
                 IRON.run!(long, part(big), c; async = true)
                 return ended, last(IRON.stream().pending)
@@ -649,10 +752,10 @@ if npu_present()
             @test ended[]
             # What a lost run may still use stays.
             ended, run = drop!()
-            bos = copy(run.bos)
+            buffers = copy(run.buffers)
             IRON.synchronize()
-            append!(run.bos, bos)
-            empty!(bos)
+            append!(run.buffers, buffers)
+            empty!(buffers)
             push!(IRON.LOST, run)
             foreach(_ -> GC.gc(true), 1:2)
             @test !ended[]
@@ -660,7 +763,7 @@ if npu_present()
             # The memory goes with the buffer object, which is ended once.
             big = NPUArray(zeros(Int32, rows))
             p = UInt(pointer(big.data))
-            finalize(big.bo)
+            finalize(big.shared.bo)
             @test !is_mapped(p) skip = !large_pages_given()
         end
 

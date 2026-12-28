@@ -377,7 +377,7 @@ end
         per_round = IRON.row_objects(design, launch)
         columns = map(1:8) do c
             start = IRON.column_part(design, 1, c) * sizeof(T) ÷ 4
-            words[(start + 1):(start + IRON.COLUMN_WORDS)]
+            words[(start + 1):(start + 4)]
         end
         @test sum(first, columns) == plan.reach[2] && all(w -> w[1] * per_round + w[4] == most * per_round, columns)
         @test (M == 300) == any(w -> w[1] == 0, columns)

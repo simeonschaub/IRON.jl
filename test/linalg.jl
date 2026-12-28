@@ -277,6 +277,8 @@ end
     @test_throws "runs on the NPU only under `@fuse`" relu.(bias)
     @test_throws "runs on the NPU only under `@fuse`" bias .+ other
     @test_throws "cannot be one of its operands" mul!(A, A, host_array(BFloat16, 128, 128))
+    # Nor an array of the buffer of one, which the launch would read as it stores into it.
+    @test_throws "cannot be one of its operands" mul!(reshape(reshape(A, length(A)), size(A)), A, host_array(BFloat16, 128, 128))
     @test_throws DimensionMismatch mul!(host_array(Float32, 64, 64), A, B)
 end
 
@@ -960,7 +962,7 @@ end
     # stored into again.
     first, second = host_array(Float32, 33, 33), host_array(Float32, 64, 64)
     for c in (first, second)
-        c.undefined = "the launch that was to store into it did not complete"
+        IRON.undefine!(c, "the launch that was to store into it did not complete")
         @test_throws "no defined contents" Array(c)
         @test_throws "no defined contents" @allowscalar c[1]
         @test_throws "no defined contents" copyto!(zeros(Float32, size(c)), c)
@@ -968,9 +970,56 @@ end
     end
     # Storing into all of an array defines it again.
     fill!(first, 1)
-    @test first.undefined === nothing && Array(first) == ones(Float32, 33, 33)
+    @test first.shared.undefined === nothing && Array(first) == ones(Float32, 33, 33)
     copyto!(second, zeros(Float32, 64, 64))
-    @test second.undefined === nothing && Array(second) == zeros(Float32, 64, 64)
+    @test second.shared.undefined === nothing && Array(second) == zeros(Float32, 64, 64)
+    # That the contents are not defined is known of the buffer: to a `reshape` made
+    # before a launch fails and to one made after it, until either is stored into.
+    c = host_array(Float32, 33, 33)
+    before = reshape(c, 33 * 33)
+    IRON.undefine!(c, "test")
+    after = reshape(c, 11, 99)
+    @test_throws "no defined contents" Array(before)
+    @test_throws "no defined contents" Array(after)
+    fill!(before, 1)
+    @test all(x -> x.shared.undefined === nothing && all(==(1), Array(x)), (c, before, after))
+end
+
+# An array that nothing refers to but the call it is given to, and that counts
+# when the GC frees it.
+const FREED = Ref(0)
+@noinline function counted_array()
+    a = host_array(Float32, 1024)
+    finalizer(_ -> (FREED[] += 1), a)
+    return a
+end
+collected(_) = (GC.gc(); GC.gc(); FREED[])
+
+@testset "parts of an array on the host" begin
+    # The array is kept while the function has its memory, also where nothing
+    # else is done with it after the call.
+    FREED[] = 0
+    kept() = @inline IRON.on_host(collected, counted_array(); read = false, write = false)
+    @test kept() == 0
+    a = host_array(Float32, 4, 3)
+    @test IRON.on_host(data -> (data[2, :] .= 5; sum(data)), a) == 15
+    @test Array(a)[2, :] == [5, 5, 5]
+    # The function gets the memory of the array and not a copy, and an `Array`
+    # itself, so that the same code runs on both.
+    @test pointer(IRON.on_host(identity, a; write = false)) == pointer(a.data)
+    A = zeros(3)
+    @test IRON.on_host(identity, A) === A
+    IRON.undefine!(a, "test")
+    @test_throws "no defined contents" IRON.on_host(sum, a)
+    # One that is written whole without being read may have none, and has them after.
+    IRON.on_host(data -> fill!(data, 2), a; read = false)
+    @test a.shared.undefined === nothing && all(==(2), Array(a))
+    # The first write of a part after a launch syncs from the device.
+    for write! in (a -> (@allowscalar a[2] = 1), a -> copyto!(a, ones(Float32, 3)))
+        IRON.shared_buffer(a).newer = IRON.DEVICE_NEWER
+        write!(a)
+        @test IRON.shared_buffer(a).newer == IRON.HOST_NEWER
+    end
 end
 
 @testset "vector arguments given as matrices of one column" begin
@@ -1162,16 +1211,15 @@ end
     # is stored into.
     broken = host_array(Float32, 64, 64)
     early = reshape(broken, 64 * 64)
-    broken.undefined = "it was never stored"
+    IRON.undefine!(broken, "it was never stored")
     late = reshape(broken, 32, 128)
     @test_throws "no defined contents" IRON.check_defined(early)
     @test_throws "no defined contents" IRON.check_defined(late)
     fill!(late, 0)
-    @test broken.undefined === early.undefined === late.undefined === nothing
-    early.undefined = "its launch failed"
-    @test broken.undefined == "its launch failed"
-    @test host_array(Float32, 64, 64).undefined === nothing
-    @test propertynames(broken) == (:bo, :data, :undefined)
+    @test broken.shared.undefined === early.shared.undefined === late.shared.undefined === nothing
+    IRON.undefine!(early, "its launch failed")
+    @test broken.shared.undefined == "its launch failed"
+    @test host_array(Float32, 64, 64).shared.undefined === nothing
 end
 
 @testset "functions looked up by several tasks" begin
@@ -1418,7 +1466,7 @@ end
 
     # A design is made by a dry run: the launches are recorded and not run, and
     # what they were to store cannot be read until the dry run is over.
-    z.undefined = "not stored yet"
+    IRON.undefine!(z, "not stored yet")
     design = IRON.SharedDesign(; compiling = unbuilt) do
         @test IRON.SHARED[] === nothing && IRON.DRY_RUN[] !== nothing
         first!()
@@ -1428,9 +1476,9 @@ end
         second!()
         @test_throws "is in another's" IRON.SharedDesign(first!; compiling = unbuilt)
     end
-    @test IRON.DRY_RUN[] === nothing && q.undefined === nothing && z.undefined == "not stored yet"
-    z.undefined = nothing
-    z.undefined = nothing
+    @test IRON.DRY_RUN[] === nothing && q.shared.undefined === nothing && z.shared.undefined == "not stored yet"
+    IRON.undefine!(z, nothing)
+    IRON.undefine!(z, nothing)
     @test IRON.SHARED[] === nothing && IRON.shared_mode() === nothing
     # A second dry run adds to a design, in a new one.
     doubled!() = @fuse q .= T.(2.0f0 .* (Wq * z))
@@ -1460,7 +1508,7 @@ end
 
     # An error in the dry run leaves the arrays as they were, whether or not
     # an `@fuse` expression in it had collected products.
-    @test all(a -> a.undefined === nothing, (z, q, h, out))
+    @test all(a -> a.shared.undefined === nothing, (z, q, h, out))
     @test !IRON.dry_run()
     @test_throws "stop" IRON.SharedDesign(; compiling = unbuilt) do
         @test IRON.dry_run()
@@ -1471,7 +1519,7 @@ end
             error("stop")
         end
     end
-    @test !IRON.dry_run() && all(a -> a.undefined === nothing, (z, q, h, out))
+    @test !IRON.dry_run() && all(a -> a.shared.undefined === nothing, (z, q, h, out))
     # Tasks started in the dry run record as well, and the dry run waits for
     # them. One that reaches a product after the dry run has ended fails, and
     # the product's destination is as it was.
@@ -1494,9 +1542,9 @@ end
     @test occursin("after the dry run had ended", failure)
     # Nobody may look at that error: what the task was to store cannot be
     # read, and for it the dry run is over.
-    @test all(a -> a.undefined === nothing, (z, q))
-    @test all(a -> occursin("after the dry run had", a.undefined), (h, out, logits))
-    foreach(a -> a.undefined = nothing, (h, out, logits))
+    @test all(a -> a.shared.undefined === nothing, (z, q))
+    @test all(a -> occursin("after the dry run had", a.shared.undefined), (h, out, logits))
+    foreach(a -> IRON.undefine!(a, nothing), (h, out, logits))
     closed = IRON.DryRun()
     @atomic closed.closed = true
     Base.ScopedValues.with(IRON.DRY_RUN => closed) do
@@ -1506,8 +1554,8 @@ end
         # undefined, as outside a dry run.
         @test_throws "stop" @fuse (out .= T.(unit * x); error("stop"))
     end
-    @test occursin("after the dry run had", h.undefined) && occursin("threw an error first", out.undefined)
-    foreach(a -> a.undefined = nothing, (h, out))
+    @test occursin("after the dry run had", h.shared.undefined) && occursin("threw an error first", out.shared.undefined)
+    foreach(a -> IRON.undefine!(a, nothing), (h, out))
 
     IRON.empty_plans!()
 end

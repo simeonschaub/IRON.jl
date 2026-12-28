@@ -143,6 +143,26 @@ function val_parameter(ir::RegionIR.IR, op::RegionIR.Op, o, what::String)
     return unval(v)
 end
 
+# Fail unless `shift`, `what` in a message, is a constant from 0 to `most`; `nothing` stands for
+# one that is computed.
+function check_shift(shift, what::String, most::Int)
+    shift === nothing && throw(
+        KernelError("$what is not a constant, but it is part of the code of a core: write a number, or pass it in an `nt.Constant`")
+    )
+    (shift isa Integer && 0 <= shift <= most) || throw(KernelError("$what is $(repr(shift)): it is an integer from 0 to $most"))
+    return nothing
+end
+
+# What the product `op` is of (see `tile_mac`): a constant but for a `shift` that is none.
+function product_kind(ir::RegionIR.IR, op::RegionIR.Op, o)
+    v, at = constant_operand(ir, o), "the `shift` of `nt.muladd_rounded` at $(kernel_line(ir, op))"
+    v isa Val || check_shift(nothing, at, 0)
+    coded = unval(v)
+    is_rounded(coded) || return coded
+    check_shift(first(coded.parameters), at, NPUTile.most_shift(eltype(RegionIR.type(ir, RegionIR.result(ir, op)))))
+    return coded
+end
+
 """
     carry_tiles!(ir) -> ir
 
@@ -238,7 +258,7 @@ function convert_calls!(ir::RegionIR.IR)
         elseif f === filled_tile
             RegionIR.replace!(ir, op, k"nputile.tile", args[2])
         elseif f === tile_mac
-            coded = val_parameter(ir, op, args[4], "kind of the factor of a product")
+            coded = product_kind(ir, op, args[4])
             RegionIR.replace!(ir, op, k"nputile.mac", args[1], args[2], args[3]; attributes = (; coded))
         elseif f === tile_extract
             RegionIR.replace!(ir, op, k"nputile.extract", args[2:end]...)

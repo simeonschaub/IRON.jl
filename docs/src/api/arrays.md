@@ -14,6 +14,9 @@ NPUArray
 Base.Array(::NPUArray)
 Base.reshape(::NPUArray{T}, ::NTuple{N, Int}) where {T, N}
 on_host
+Base.unsafe_wrap(::Type{NPUArray}, ::Array{T, N}) where {T, N}
+Base.unsafe_wrap(::Type{Array}, ::NPUArray)
+aligned_array
 synchronize
 @sync
 stream

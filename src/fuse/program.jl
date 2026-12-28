@@ -107,7 +107,7 @@ Base.Experimental.@overlay FusedMethodTable @inline Base.collect(a::NPUArray{T, 
 # host does first. Without these, inference would go on into the code that
 # plans and builds launches.
 @noinline program_runs() = PROGRAM_RESULT[]
-Base.Experimental.@overlay FusedMethodTable @inline flush!() = (program_runs(); nothing)
+Base.Experimental.@overlay FusedMethodTable @inline check_host_access() = (program_runs(); nothing)
 Base.Experimental.@overlay FusedMethodTable @inline synchronize() = (program_runs(); nothing)
 Base.Experimental.@overlay FusedMethodTable @inline synchronize(a) = (program_runs(); a)
 Base.Experimental.@overlay FusedMethodTable @inline host_sync!(a; write::Bool = false) = (program_runs(); nothing)
@@ -157,7 +157,7 @@ Base.Experimental.@overlay FusedMethodTable @inline Base.reshape(a::NPUArray{T},
     prod(dims) == length(data) || throw(
         DimensionMismatch("an array of size $(size(data)) cannot be reshaped to $dims")
     )
-    return NPUArray{T, N}(getfield(a, :bo), reshape(data, dims), getfield(a, :state))
+    return NPUArray{T, N}(getfield(a, :shared), reshape(data, dims), getfield(a, :host))
 end
 # An array made of one of the host, and a new one, are code of the host that
 # runs when the list of stages is made: the stages take them as they take

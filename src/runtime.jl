@@ -100,7 +100,16 @@ const DEVICE_LOCK = ReentrantLock()
 function _device!()
     return @lock DEVICE_LOCK begin
         if _DEVICE[] === nothing
-            _DEVICE[] = XRT.XRTWrap.Device(0)
+            _DEVICE[] = try
+                XRT.XRTWrap.Device(0)
+            catch err
+                err isa InterruptException && rethrow()
+                error(
+                    "IRON: no NPU was found: XRT could not open the first device ($(strip(sprint(showerror, err)))). \
+                    Check that this machine has an NPU2 (Strix), that the driver `amdxdna` is loaded, and that \
+                    this user may open `/dev/accel/accel0`"
+                )
+            end
         end
         _DEVICE[]
     end
@@ -170,9 +179,11 @@ function large_buffer(dev, nbytes::Int)
         @debug "IRON: no buffer in large pages" nbytes err
         return nothing
     end
-    # Of the finalizers of an object the last one added runs first, so this one comes
-    # before the one that destroys the buffer object, and does that itself: the
-    # driver has the memory until then. What is destroyed is not destroyed again.
+    # The driver has the memory until the buffer object is destroyed, so this
+    # finalizer does that itself before it unmaps. The order of the finalizers
+    # does not matter: of those of an object the last one added runs first, and if
+    # the one that destroys the buffer object had run before, destroying it again
+    # would do nothing. It holds nothing but the address.
     finalizer(bo) do b
         _bo_destroy!(b)
         unmap(p, whole)
@@ -188,13 +199,24 @@ end
 # without elements has no buffer, as the driver makes none of no bytes; no
 # launch takes it (see `check_buffers`).
 function _npu_empty(::Type{T}, dims::Dims{N}) where {T, N}
-    dev = _device!()
     nbytes = prod(dims) * sizeof(T)
     nbytes == 0 && return NPUArray{T, N}(nothing, Array{T, N}(undef, dims))
+    dev = _device!()
     large = nbytes >= LARGE_PAGE ? large_buffer(dev, nbytes) : nothing
     bo, p = large === nothing ? (b = _bo_alloc(dev, nbytes, 0, false); (b, _bo_map(b))) : large
     data = unsafe_wrap(Array, Ptr{T}(p), dims; own = false)
     return NPUArray{T, N}(bo, data)
+end
+
+# An NPU buffer of the memory of `A`, which starts at a multiple of a page and
+# has at least one byte: a host-only buffer over the user's pointer, the one
+# kind that the driver takes one for. The array's `data` is an array of the memory of
+# `A`, so the memory is there while the array is. The buffer may be freed after the memory:
+# that does not touch the memory.
+function _npu_wrap(A::Array{T, N}) where {T, N}
+    dev = _device!()
+    bo = Bo(dev, Ptr{Nothing}(pointer(A)), Csize_t(sizeof(A)), XRT.XRTWrap.BOFlags.HOST_ONLY, 0)
+    return NPUArray{T, N}(SharedBuffer(bo; wrapped = true, memory = memory_range(A)), reshape(A, size(A)), A)
 end
 
 # --- compiled program --------------------------------------------------------
@@ -232,8 +254,9 @@ mutable struct CompiledProgram
     sequences::Vector{WeakRef}
 end
 
-CompiledProgram(program, xclbin, insts, checkpoint, xclbin_obj, hwctx, kernel, instr_bo) =
-    CompiledProgram(program, xclbin, insts, checkpoint, xclbin_obj, hwctx, kernel, instr_bo, WeakRef[])
+# A design that is not open.
+CompiledProgram(program, xclbin, insts, checkpoint = nothing) =
+    CompiledProgram(program, xclbin, insts, checkpoint, nothing, nothing, nothing, nothing, WeakRef[])
 
 # The identity of an artifact directory is its content hash, which is the name the
 # package manager stores it under. Any other directory (a development override, a
@@ -385,15 +408,16 @@ unpack_shortfall(bytes::Vector{UInt8}) = StackShortfall(reinterpret(Int64, bytes
     in_workdir(f)
 
 `f(dir)` for a new temporary directory `dir`, which is removed when `f` returns
-or throws. Only after an error whose message names something in the directory,
-the log of a tool that failed, is it left there, until the process exits.
+or throws. Only after a tool failed whose log is in the directory (a
+[`ToolFailure`](@ref IRON.ToolFailure), whose message names the log) is it left
+there, until the process exits.
 """
 function in_workdir(f)
     dir = mktempdir()
     result = try
         f(dir)
     catch err
-        occursin(dir, sprint(showerror, err)) || rm(dir; recursive = true, force = true)
+        (err isa ToolFailure && startswith(err.log, dir)) || rm(dir; recursive = true, force = true)
         rethrow()
     end
     rm(dir; recursive = true, force = true)
@@ -433,11 +457,13 @@ end
 
 # What identifies the design that `aiecc` builds of `mlir` with `flags` and the Peano
 # in `peano`, in the on-disk cache; `nothing` if part of the toolchain has no identity.
+# The number of the checks of its assembly is part of it: a design from the cache has
+# passed the checks there are.
 function design_key(mlir::AbstractString, peano, flags)
     # aiecc, the Peano tools it runs, and xclbinutil from XRT all shape the output.
     toolchain = map(artifact_identity, (mlir_aie_jll.artifact_dir, peano, xrt_jll.artifact_dir))
     any(isnothing, toolchain) && return nothing
-    return (toolchain..., join([CORE_FLAGS; flags], '\0'), mlir)
+    return (toolchain..., join([CORE_FLAGS; flags; "assembly-checks-$ASSEMBLY_CHECKS"], '\0'), mlir)
 end
 
 """
@@ -469,7 +495,9 @@ a [`StackShortfall`](@ref). Both are known only once `aiecc` has compiled
 the cores, which is most of a build, so with `cache = true` the error is kept
 in the object cache as well, under the key of the design: a later `compile` of
 the same design throws without running `aiecc`. So is the [`CloseLocks`](@ref) of a
-design whose lock instructions are too close in both builds that are made of it.
+design whose lock instructions are too close in both builds that are made of it,
+and the [`WrongModes`](@ref) of one with an instruction of the vector unit under
+a wrong mode in both.
 """
 function compile(
         p::Program;
@@ -500,8 +528,9 @@ function compile(
     end
     key = design_key(mlir, peano, flags)
     cache &= key !== nothing
-    # Whether the cores hold the code and their lock instructions keep their distance
-    # is the same with and without a checkpoint. The latter is kept under `locks_key`.
+    # Whether the cores hold the code, their lock instructions keep their distance and
+    # their instructions find their modes is the same with and without a checkpoint.
+    # The last two are kept under `locks_key` and `modes_key`.
     failure_key = cache ? ObjCache.keyhash(1, key...) : nothing
     known = cache ? ObjCache.get(OVERFLOW_NAMESPACE, failure_key) : nothing
     known === nothing || throw(unpack_overflow(known))
@@ -509,6 +538,8 @@ function compile(
     short === nothing || throw(unpack_shortfall(short))
     close = cache ? ObjCache.get(LOCKS_NAMESPACE, locks_key(key)) : nothing
     close === nothing || throw(CloseLocks(String(copy(close))))
+    wrong = cache ? ObjCache.get(MODES_NAMESPACE, modes_key(key)) : nothing
+    wrong === nothing || throw(WrongModes(String(copy(wrong))))
     # What `aiecc` says of this build is read from its log, and thrown outside
     # the `catch`, so that the failed tool is not shown as the cause.
     log = joinpath(workdir, "aiecc.log")
@@ -521,8 +552,9 @@ function compile(
             build()
         end
     catch err
-        err isa CloseLocks && cache && ObjCache.put!(LOCKS_NAMESPACE, locks_key(key), Vector{UInt8}(err.message))
-        unfit = err isa CloseLocks ? nothing : something(program_overflow(log), stack_shortfall(log), Some(nothing))
+        err isa CloseLocks && cache && ObjCache.put!(LOCKS_NAMESPACE, locks_key(key), Vector{UInt8}(kept_message(err.message)))
+        err isa WrongModes && cache && ObjCache.put!(MODES_NAMESPACE, modes_key(key), Vector{UInt8}(kept_message(err.message)))
+        unfit = err isa Union{CloseLocks, WrongModes} ? nothing : something(program_overflow(log), stack_shortfall(log), Some(nothing))
         unfit === nothing && rethrow()
         UInt8[]
     end
@@ -536,12 +568,11 @@ function compile(
         length(insts) % sizeof(UInt32) == 0 ||
             error("IRON: instruction stream is not a whole number of 32-bit words")
         return CompiledProgram(
-            p, xclbin, collect(reinterpret(UInt32, insts)), Checkpoint(map(String, kept)...),
-            nothing, nothing, nothing, nothing,
+            p, xclbin, collect(reinterpret(UInt32, insts)), Checkpoint(map(String, kept)...)
         )
     end
     xclbin, insts = unpack_design(packed)
-    return CompiledProgram(p, xclbin, insts, nothing, nothing, nothing, nothing, nothing)
+    return CompiledProgram(p, xclbin, insts)
 end
 
 """
@@ -564,7 +595,7 @@ mutable struct Sequence
 end
 
 """
-    instructions(compiled, program; cache = true) -> Sequence
+    instructions(compiled, program; cache = true, workdir = nothing) -> Sequence
 
 The instructions of `program`'s runtime sequence for the design `compiled`, which
 was compiled with `checkpoint = true` for another program: the two must be the
@@ -572,9 +603,10 @@ same but for the host's transfers and the sizes of the host buffers, which is to
 say the same workers, links and FIFOs, and as many buffers. Only the runtime
 sequence is generated and lowered to instructions; no core is compiled and the
 xclbin is `compiled`'s, so this takes a fraction of a second where compiling the
-program would take aiecc's whole build. That the workers are the same is the
-caller's to know: they are not compiled to compare them. `aiecc` makes the
-instructions with the flags and the toolchain `compiled` was built with.
+program would take aiecc's whole build. The workers are compared as they are
+given, not compiled: the same kernels with the same arguments and endpoints, so a
+kernel that is defined again with other code is the caller's to know of. `aiecc`
+makes the instructions with the flags and the toolchain `compiled` was built with.
 
 With `cache = true` the instructions are kept in the on-disk object cache, keyed
 on what `aiecc` saved of the design and on the sequence, as [`compile`](@ref)
@@ -611,6 +643,8 @@ function instructions(
             \"$(f.name)\", which the host does not $(t.endpoint.port === Produce ? "fill" : "drain") in the design"
         )
     end
+    difference = design_difference(q, p)
+    difference === nothing || error("IRON: the sequence's program is not the design's: $difference")
     sequence = @lock GENERATE_LOCK generate_sequence(p)
     build() = reinterpret(UInt8, aiecc_instructions(c.checkpoint, sequence; workdir))
     toolchain = artifact_identity(mlir_aie_jll.artifact_dir)
@@ -623,6 +657,40 @@ function instructions(
         collect(build())
     end
     return Sequence(c, p, collect(reinterpret(UInt32, bytes)), nothing, nothing)
+end
+
+# What differs between the designs of the programs `q` and `p`, outside of their
+# runtime sequences and host buffers, as far as it is seen without compiling them:
+# their workers, links and FIFOs; or `nothing`.
+function design_difference(q::Program, p::Program)
+    a, b = q.runtime, p.runtime
+    length(a.workers) == length(b.workers) ||
+        return "the design and the program have $(length(a.workers)) and $(length(b.workers)) workers"
+    ends(w) = [(e.fifo.name, e.port) for e in w.endpoints]
+    for (i, (v, w)) in enumerate(zip(a.workers, b.workers))
+        for (what, f) in (
+                ("kernel", w -> w.kernel), ("arguments", w -> w.args), ("endpoints", ends), ("`manual`", w -> w.manual),
+                ("scratch tiles", w -> w.scratch), ("stack size", w -> w.stack_size), ("tile", w -> w.tile),
+            )
+            isequal(f(v), f(w)) || return "worker $i has other $what"
+        end
+    end
+    length(a.links) == length(b.links) ||
+        return "the design has $(length(a.links)) links, the program $(length(b.links))"
+    names(fs) = map(f -> f.name, fs)
+    for (i, (k, l)) in enumerate(zip(a.links, b.links))
+        (names(k.inputs), names(k.outputs), k.src_offsets, k.dst_offsets, k.col) ==
+            (names(l.inputs), names(l.outputs), l.src_offsets, l.dst_offsets, l.col) || return "link $i is another"
+    end
+    known = Dict(f.name => f for f in fifos(q))
+    for f in fifos(p)
+        g = get(known, f.name, nothing)
+        g === nothing && return "the design has no FIFO \"$(f.name)\""
+        fields = (:depth, :to_stream, :from_stream, :consumer, :consumer_depth, :repeat)
+        (tiletype(g) === tiletype(f) && all(x -> isequal(getfield(g, x), getfield(f, x)), fields)) ||
+            return "FIFO \"$(f.name)\" is another"
+    end
+    return nothing
 end
 
 # The designs of this session that hold a hardware context, least recently run
@@ -833,7 +901,10 @@ only where that is needed. With `sync = true`, every buffer is synced to the
 device before the launch anyway, and, without `async`, read back after it, so
 data written straight into an array's host mapping (`a.data`) is seen by the
 design, and the other way. That is a cache flush per buffer; `sync = false`
-leaves it out.
+leaves it out. An array made by `unsafe_wrap(NPUArray, A)` is synced to the
+device whatever `sync` is, since the host writes and reads `A` directly, and
+synced back when a run that stored into it is found to have ended: with `async`,
+synchronize before the host uses `A`.
 
 Each array must have the element type and the number of elements of the
 [`Tile`](@ref) type the [`Program`](@ref) gives for its buffer; its shape may
@@ -863,7 +934,7 @@ end
 # `_npu_empty`): the run would be started without it.
 function check_buffers(arrays)
     for a in arrays
-        (a === nothing || a.bo !== nothing) && continue
+        (a === nothing || a.shared.bo !== nothing) && continue
         error(
             "IRON: a launch was given an array of size $(join(size(a), " x ")), which has no buffer on the device, \
             as an array without elements has none; it was not run"
@@ -878,15 +949,18 @@ function launch_design!(
         c::CompiledProgram, arrays::Vector{Any}, writes::AbstractVector{Bool}, reads::AbstractVector{Bool};
         sync::Bool = false, async::Bool = true, reason::AbstractString = LAUNCH_FAILED,
     )
-    check_buffers(arrays)
-    flush!()
     prepare() = (kernel = _kernel!(c); (kernel, _instr_bo!(c, kernel)))
-    start((kernel, instr), bos) = (start_run(kernel, instr, length(c.insts), bos), Any[kernel, instr])
-    work = submit_run!(prepare, start, c, arrays, writes, reads; reason, flush_all = sync)
-    return finish_launch(work, arrays, sync, async)
+    return launch_instructions!(prepare, c, c.insts, Any[], arrays, writes, reads; sync, async, reason)
 end
 
-function finish_launch(work::Work, arrays, sync::Bool, async::Bool)
+# Submit a run of the instructions `insts` on the design `c`, with the kernel and
+# the instruction buffer that `prepare()` gives, and without `async` wait for it.
+# The run keeps `kept` alive.
+function launch_instructions!(prepare, c::CompiledProgram, insts, kept::Vector{Any}, arrays, writes, reads; sync::Bool, async::Bool, reason)
+    check_buffers(arrays)
+    check_host_access()
+    start((kernel, instr), bos) = (start_run(kernel, instr, length(insts), bos), Any[kernel, instr, kept...])
+    work = submit_run!(prepare, start, c, arrays, writes, reads; reason, flush_all = sync)
     async && return nothing
     finish!(work; throw = true)
     sync && foreach(a -> a === nothing || host_sync!(a), arrays)
@@ -901,8 +975,6 @@ function run_sequence!(
         s::Sequence, arrays::AbstractVector, writes::AbstractVector{Bool}, reads::AbstractVector{Bool};
         sync::Bool = false, async::Bool = true, reason::AbstractString = LAUNCH_FAILED,
     )
-    check_buffers(arrays)
-    flush!()
     function prepare()
         kernel = _kernel!(s.design)
         if s.instr_bo === nothing || s.kernel !== kernel
@@ -914,12 +986,5 @@ function run_sequence!(
         end
         return kernel, s.instr_bo
     end
-    start((kernel, instr), bos) = (start_run(kernel, instr, length(s.insts), bos), Any[kernel, instr, s])
-    work = submit_run!(prepare, start, s.design, arrays, writes, reads; reason, flush_all = sync)
-    return finish_launch(work, arrays, sync, async)
+    return launch_instructions!(prepare, s.design, s.insts, Any[s], arrays, writes, reads; sync, async, reason)
 end
-
-# Submit a run of a compiled design or a sequence on `arrays`, writing and reading
-# those that `writes` and `reads` say, without waiting for it.
-submit!(c::CompiledProgram, arrays, writes, reads) = launch_design!(c, collect(Any, arrays), writes, reads)
-submit!(s::Sequence, arrays, writes, reads) = run_sequence!(s, collect(Any, arrays), writes, reads)

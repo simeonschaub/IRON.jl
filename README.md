@@ -60,6 +60,8 @@ the four cores of a column share one stream of them. The model and its names
 follow [cuTile.jl](https://github.com/JuliaGPU/cuTile.jl). The guide has more
 on [tile kernels](https://simeonschaub.github.io/IRON.jl/dev/guide/tile-kernels/)
 and on [what a kernel compiles to](https://simeonschaub.github.io/IRON.jl/dev/guide/lowering/).
+`examples/tile_dense.jl` and `examples/tile_attention.jl` have dense layers,
+layer normalization and attention as tile kernels to start from.
 
 ## Arrays and `@fuse`
 

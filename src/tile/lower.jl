@@ -121,6 +121,12 @@ function emit_part_offset!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
     return fixed == 0 ? computed : op_of(arith.addi, computed, lookup!(kc, block, fixed))
 end
 
+function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(constant_shift), ops)
+    shift = ops[1] isa Integer ? ops[1] : nothing
+    check_shift(shift, "the `shift` of a `shift_round_saturate` of tiles", 31)
+    return lookup!(kc, block, Int32(shift))
+end
+
 function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(tile_view), ops)
     S = value_type(kc, ops[2])
     (T isa DataType && S isa DataType && S <: Tile) ||
@@ -611,7 +617,7 @@ function changed_tile(ir::RegionIR.IR, op::RegionIR.Op)
     args = collect(Any, RegionIR.operands(ir, op, :args))
     f === Base.setindex! && return args[1]
     f === vstore! && return args[2]
-    f === clear_rows! && return args[1]
+    (f === clear_rows! || f === round_elements!) && return args[1]
     return nothing
 end
 
@@ -1145,7 +1151,7 @@ header_objects(::Type{T}, X::Int, words::Int, held::Int = 1) where {T} = cld(cld
 end
 
 # Over rows, read the rounds of the column from the next object of `shared`
-# into `words` (see `COLUMN_WORDS`), and give the objects of the stream of the
+# into `words` (see `column_part`), and give the objects of the stream of the
 # row that the core takes after its rounds.
 @inline function read_rounds!(words::Tile{Int32}, shared::FifoHandle)
     h = acquire!(shared)
@@ -1490,9 +1496,11 @@ function emit_tile_op!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
         a, b, c = (RegionIR.operand(ir, op, name) for name in (:a, :b, :c))
         into = lookup!(kc, block, c)
         if op in plan.strips
+            coded = RegionIR.attributes(ir, op).coded
+            shift, coded = is_rounded(coded) ? coded.parameters : (nothing, coded)
             emit_helper!(
                 kc, block, mac_strips!, (RegionIR.type(ir, o) => lookup!(kc, block, o) for o in (c, a, b))...,
-                Val(RegionIR.attributes(ir, op).coded === NPUTile.TransposedTile),
+                Val(coded === NPUTile.TransposedTile), Val(shift),
             )
             kc.values[v] = into
             return nothing

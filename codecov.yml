@@ -1,0 +1,7 @@
+# Kernel code is compiled for the NPU and never runs on the host, so its lines
+# count as missed even when a test compiles them and checks the MLIR.
+ignore:
+  - "src/device"
+  - "src/linalg/kernels.jl"
+  - "src/nn/kernels.jl"
+  - "ext/IRONNNlibExt.jl"
