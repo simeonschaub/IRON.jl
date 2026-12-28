@@ -555,7 +555,7 @@ end
 """
     nt.extract(tile, index, shape) -> Tile
     nt.extract(tile, Val(index), Val(shape)) -> Tile
-    nt.extract(tile, index, shape; step) -> Window
+    nt.extract(tile, index, shape; step) -> part of a tile
 
 The part of `tile` of the constant `shape` at `index`, as in cuTile.jl: in
 every dimension, `tile` is divided into parts of `shape[d]` elements that do
@@ -586,10 +586,10 @@ With `step`, a tuple of constants, the parts are `step[d]` elements apart in
 dimension `d` in place of `shape[d]`, so they may overlap and may start at any
 row, as the rows that a stencil reads above and below its own. cuTile.jl has
 no such parts. The index along the rows is a constant, and that along the
-columns may be computed as above. Such a part is an operand of broadcasts
-only, which read it where it is in `tile`; `identity.(part)` is a tile of its
-own. The rows of `tile` are a multiple of the rows that the broadcast takes at
-a time.
+columns may be computed as above. A broadcast reads such a part where it is in
+`tile`, whose rows are a multiple of the rows that the broadcast takes at a
+time. Anything else that takes a tile takes the part too, and copies it first:
+where several do, `p = identity.(part)` is one copy for all of them.
 
     nt.extract(t, (2, 1), (64, 16); step = (1, 16))   # rows 2:65 of a tile of 68 x 16
     nt.extract(t, (1, c), (64, 8); step = (64, 1))    # columns c:c+7, for a computed `c`
@@ -1146,6 +1146,18 @@ lanes_eltype(@nospecialize(V), ::Val{L}) where {L} = throw(
 
 @inline flat(bc::Base.Broadcast.Broadcasted{TileStyle}) = Base.Broadcast.flatten(ruled(bc))
 
+# The operands of a broadcast to `shape`, and the rows of it. Where no column is whole vectors
+# but all elements are, as of a tile of one row, tiles of that shape are read as one column.
+@inline as_columns(shape::Tuple{Int}, args::Tuple) = shape[1], args
+@inline as_columns(shape::Tuple{Int, Int}, args::Tuple) =
+    in_one_column(Val(shape), args...) ? (shape[1] * shape[2], map(one_column, args)) : (shape[1], args)
+@generated function in_one_column(::Val{Shape}, args::Vararg{Any, A}) where {Shape, A}
+    return Shape[1] % TILE_LANES != 0 && prod(Shape) % TILE_LANES == 0 &&
+        all(X -> X <: Window ? false : X <: Tile ? size(X) == Shape : true, args)
+end
+@inline one_column(t::Tile) = reshape(t, length(t))
+@inline one_column(x) = x
+
 # A broadcast has whole vectors of rows. This is checked before any vector is
 # read, so that a kernel is told this and not that a load is out of bounds.
 @inline function check_rows(m::Val)
@@ -1159,10 +1171,11 @@ end
 @inline function Base.copy(bc::Base.Broadcast.Broadcasted{TileStyle})
     f = flat(bc)
     shape = broadcast_shape(f.args...)
-    check_rows(Val(shape[1]))
+    M, args = as_columns(shape, f.args)
+    check_rows(Val(M))
     l = broadcast_lanes(bc)
-    check_windows(Val(shape[1]), l, f.args...)
-    V = Base.promote_op(apply_lanes, typeof(f.f), Val{shape[1]}, typeof(l), Int, Int, map(typeof, f.args)...)
+    check_windows(Val(M), l, args...)
+    V = Base.promote_op(apply_lanes, typeof(f.f), Val{M}, typeof(l), Int, Int, map(typeof, args)...)
     return broadcast_result(copyto!(new_tile(Tile{lanes_eltype(V, l), Tuple{shape...}}), bc), f.args...)
 end
 
@@ -1185,13 +1198,14 @@ end
     f = flat(bc)
     shape = broadcast_shape(f.args...)
     size(dest) == shape || throw(KernelError("a broadcast that gives a tile of $shape is stored in one of $(size(dest))"))
-    M, N = matrix_shape(typeof(dest))
+    M, args = as_columns(shape, f.args)
+    N = length(dest) ÷ M
     check_rows(Val(M))
     out = tile_view(Tile{T, Tuple{M, N}}, dest, 0)
     l = broadcast_lanes(bc)
-    check_windows(Val(M), l, f.args...)
+    check_windows(Val(M), l, args...)
     for j in 1:N, i in 1:lane_count(l):M
-        vstore!(apply_lanes(f.f, Val(M), l, i, j, f.args...), out, i, j)
+        vstore!(apply_lanes(f.f, Val(M), l, i, j, args...), out, i, j)
     end
     return dest
 end

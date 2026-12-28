@@ -10,8 +10,8 @@
 #   the image and a column of the weights to 16 sums of `Float32`: an element of
 #   a tile is a number in a broadcast, and the vector unit multiplies it with
 #   the lanes of `BFloat16` directly.
-# - The 16 sums are stored one element at a time, since the channels of a
-#   result are planes of an image and not neighbors.
+# - The 16 sums of a position are a column of a tile. The channels of a result are
+#   planes of an image, so a core turns that tile round (`permutedims`) at the end.
 #
 # Both kernels compute the same sums in the same order, so their results are
 # the same bits.
@@ -38,37 +38,35 @@ using NNlib: relu, conv, maxpool
     conv_tiles!(y, w, x, sizes)
 
 The convolution of the images in the columns of `x` with the weights `w`, for
-`sizes = (W, H, Cin, KW, KH, C, G)`: images of `W x H` with `Cin` channels,
-kernels of `KW x KH`, `C` output channels, of which there are at most 16, and
-`G` images for a grid point.
+`sizes = (W, H, Cin, KW, KH, C)`: images of `W x H` with `Cin` channels,
+kernels of `KW x KH` and `C` output channels, of which there are at most 16.
 """
 function conv_tiles!(y, w, x, sizes)
-    W, H, Cin, KW, KH, C, G = sizes
+    W, H, Cin, KW, KH, C = sizes
     OW, OH = W - KW + 1, H - KH + 1
     j = nt.bid(1)
-    images = nt.load(x, (1, j), (W * H * Cin, G))
+    image = nt.load(x, (1, j), (W * H * Cin, 1))
     weights = nt.load(w, (1, 1), (16, KW * KH * Cin))
-    results = nt.Tile{BFloat16}(undef, OW * OH * C, G)
-    for image in 1:G, oh in 0:(OH - 1), ow in 0:(OW - 1)
+    results = zeros(BFloat16, 16, OW * OH)     # a column for each position
+    for oh in 1:OH, ow in 1:OW
         sums = zeros(Float32, 16, 1)
-        for ci in 0:(Cin - 1), kh in 0:(KH - 1), kw in 1:KW
-            column = nt.extract(weights, (1, (ci * KH + kh) * KW + kw), (16, 1))
-            sums = muladd.(Float32.(column), images[(ci * H + oh + kh) * W + ow + kw, image], sums)
+        for ci in 1:Cin, kh in 1:KH, kw in 1:KW
+            column = nt.extract(weights, (1, kw + (kh - 1) * KW + (ci - 1) * KW * KH), (16, 1))
+            element = image[(ow + kw - 1) + (oh + kh - 2) * W + (ci - 1) * W * H, 1]
+            sums = muladd.(Float32.(column), element, sums)
         end
-        value = BFloat16.(sums)
-        for co in 1:C
-            results[oh * OW + ow + 1 + (co - 1) * OW * OH, image] = value[co, 1]
-        end
+        results = nt.insert(results, (1, ow + (oh - 1) * OW), BFloat16.(sums))
     end
-    nt.store(y, (1, j), results)
+    channels = nt.extract(permutedims(results), (1, 1), (OW * OH, C))
+    nt.store(y, (1, j), reshape(channels, OW * OH * C, 1))
     return nothing
 end
 
 """
-    conv_patches!(y, w, x, sizes, geometry)
+    conv_patches!(y, w, x, sizes)
 
 The same convolution as one product of tiles, `results = patches * weights`, for
-`sizes = (W, H, Cin, KW, KH, C, RC, B)` and `geometry = Val((W, KW, KH, P))`.
+`sizes = (W, H, Cin, KW, KH, C, RC, B)`.
 
 - A row of `patches` is a position of the result and a column an element of a
   kernel: column `k` is the image from the offset of element `k` on, so filling
@@ -82,33 +80,29 @@ The same convolution as one product of tiles, `results = patches * weights`, for
   the last column reads past the image; `w` is `KW * KH * Cin` rows of weights
   with a column for each output channel.
 """
-function conv_patches!(y, w, x, sizes, geometry)
+function conv_patches!(y, w, x, sizes)
     W, H, Cin, KW, KH, C, RC, B = sizes
     P = (H - KH + 1) * W ÷ B                    # the positions of a block
     L = P + 16 * cld((KH - 1) * W + KW - 1, 16) # the elements of a channel that a block reads
     j = nt.bid(1)
     image = reshape(nt.load(x, (1, j), (RC * Cin, 1)), 16, RC * Cin ÷ 16)
     weights = nt.load(w, (1, 1), (KW * KH * Cin, C))
-    results = nt.Tile{BFloat16}(undef, P, B * C)
-    for block in 0:(B - 1)
-        patches = nt.Tile{BFloat16}(undef, P, KW * KH * Cin)
-        for ci in 0:(Cin - 1)
-            chunk = reshape(identity.(nt.extract(image, (1, ci * (RC ÷ 16) + block * (P ÷ 16) + 1), (16, L ÷ 16); step = (16, 1))), L, 1)
-            patches = filled(patches, chunk, ci, geometry)
+    results = zeros(BFloat16, P, B * C)
+    for block in 1:B
+        patches = zeros(BFloat16, P, KW * KH * Cin)
+        for ci in 1:Cin
+            start = (ci - 1) * (RC ÷ 16) + (block - 1) * (P ÷ 16) + 1
+            chunk = reshape(nt.extract(image, (1, start), (16, L ÷ 16); step = (16, 1)), L, 1)
+            for kh in 1:KH, kw in 1:KW
+                part = nt.extract(chunk, (kw + (kh - 1) * W, 1), (P, 1); step = (1, 1))
+                patches = nt.insert(patches, (1, kw + (kh - 1) * KW + (ci - 1) * KW * KH), part)
+            end
         end
         sums = muladd(patches, weights, zeros(Float32, P, C))
-        results = nt.insert(results, (1, block + 1), BFloat16.(sums))
+        results = nt.insert(results, (1, block), BFloat16.(sums))
     end
     nt.store(y, (1, j), reshape(results, P * B * C, 1))
     return nothing
-end
-# Column `ci * KW * KH + k` of `patches` for each element `k` of a kernel, from `chunk`, the
-# part of channel `ci` that a block reads. A fold over a tuple and not a loop: a part at a
-# step starts at a row that is known when the kernel is compiled, which an element of a
-# tuple of constants is and a loop's counter is not.
-filled(patches, chunk, ci, ::Val{S}) where {S} = foldl(ntuple(identity, Val(S[2] * S[3])); init = patches) do patches, k
-    kh, kw = divrem(k - 1, S[2])
-    nt.insert(patches, (1, ci * S[2] * S[3] + k), identity.(nt.extract(chunk, (kh * S[1] + kw + 1, 1), (S[4], 1); step = (1, 1))))
 end
 
 # `conv_patches!` for `images` and `kernels`: its launch, its launch with the images copied
@@ -125,9 +119,9 @@ function patches_times(images, kernels, expected, B)
     end
     padded = zeros(BFloat16, RC, Cin, N)
     x, w, y = NPUArray(reshape(padded, RC * Cin, N)), NPUArray(weights), NPUArray{BFloat16}(undef, P * B * C, N)
-    sizes, geometry = nt.Constant((W, H, Cin, KW, KH, C, RC, B)), nt.Constant(Val((W, KW, KH, P)))
-    launch() = @npu grid = (N,) conv_patches!(y, w, x, sizes, geometry)
-    REPORT && IRON.@device_code_tiles program = true grid = (N,) conv_patches!(y, w, x, sizes, geometry)
+    sizes = nt.Constant((W, H, Cin, KW, KH, C, RC, B))
+    launch() = @npu grid = (N,) conv_patches!(y, w, x, sizes)
+    REPORT && IRON.@device_code_tiles program = true grid = (N,) conv_patches!(y, w, x, sizes)
     # The results of a block are its positions for each channel, `(W, OH ÷ B, C, B)` of an image.
     result = zeros(BFloat16, OW, OH, C, N)
     total() = begin
@@ -146,19 +140,11 @@ function patches_times(images, kernels, expected, B)
     return timed(launch), timed(total)
 end
 
-# The columns of `patches` for the elements of a kernel and channel `ci`, in the rows of row `row` of a block,
-# which is row `y` of the result: `R` positions from each offset of the image, whose rows are columns of `image`.
-filled_rows(patches, image, ci, y, row, ::Val{S}) where {S} = foldl(ntuple(identity, Val(S[1] * S[2])); init = patches) do patches, k
-    KW, KH, H, R = S
-    kh, kw = divrem(k - 1, KW)
-    nt.insert(patches, (row + 1, ci * KW * KH + k), identity.(nt.extract(image, (KW - kw, ci * H + y + KH - kh), (R, 1); step = (1, 1))))
-end
 """
-    conv_pooled!(y, w, x, sizes, geometry)
+    conv_pooled!(y, w, x, sizes)
 
 A convolution with a bias, `relu` and a max pooling of 2 x 2, as one product of
-tiles, for `sizes = (W, H, Cin, KW, KH, C, B, RI)` and
-`geometry = Val((KW, KH, H, R))`.
+tiles, for `sizes = (W, H, Cin, KW, KH, C, B, RI)`.
 
 - A row of the result is `R` positions, whole vectors (32 for 24, 16 for 8), so
   that every other row and every other position are parts of tiles.
@@ -175,7 +161,7 @@ tiles, for `sizes = (W, H, Cin, KW, KH, C, B, RI)` and
 - A core has `1 / B` of the rows at a time. The result has `R ÷ 2` positions for
   each pooled row, of which the host reads the first `OW ÷ 2`.
 """
-function conv_pooled!(y, w, x, sizes, geometry)
+function conv_pooled!(y, w, x, sizes)
     W, H, Cin, KW, KH, C, B, RI = sizes         # `RI`: the rows of the tile that a row of an image is a column of
     R = 16 * cld(W - KW + 1, 16)                # the positions of a row of the result, in whole vectors
     rows = (H - KH + 1) ÷ B                     # the rows of the result in a block
@@ -184,11 +170,14 @@ function conv_pooled!(y, w, x, sizes, geometry)
     j = nt.bid(1)
     image = reshape(nt.load(x, (1, j), (RI * H * Cin, 1)), RI, H * Cin)
     weights = nt.load(w, (1, 1), (K + 1, C))
-    results = nt.Tile{BFloat16}(undef, Q, B)
-    for block in 0:(B - 1)
-        patches = nt.Tile{BFloat16}(undef, P, K + 1)
-        for ci in 0:(Cin - 1), row in 0:(rows - 1)
-            patches = filled_rows(patches, image, ci, block * rows + row, row, geometry)
+    results = zeros(BFloat16, Q, B)
+    for block in 1:B
+        patches = zeros(BFloat16, P, K + 1)
+        for ci in 1:Cin, row in 1:rows, kh in 1:KH, kw in 1:KW
+            # `R` positions of a row from an element of a kernel on, which `conv` turns round.
+            line = (ci - 1) * H + (block - 1) * rows + row + KH - kh
+            part = nt.extract(image, (KW - kw + 1, line), (R, 1); step = (1, 1))
+            patches = nt.insert(patches, (row, kw + (kh - 1) * KW + (ci - 1) * KW * KH), part)
         end
         # A column of ones, for the bias in the last row of the weights.
         patches = nt.insert(patches, (1, K + 1), ones(BFloat16, P, 1))
@@ -196,7 +185,7 @@ function conv_pooled!(y, w, x, sizes, geometry)
         # The largest of the two rows and the two positions of every window.
         largest = maximum(reshape(sums, 2, R ÷ 2, 2, rows ÷ 2, C); dims = (1, 3))
         pooled = max.(reshape(largest, Q, 1), 0.0f0)
-        results = nt.insert(results, (1, block + 1), BFloat16.(pooled))
+        results = nt.insert(results, (1, block), BFloat16.(pooled))
     end
     nt.store(y, (1, j), reshape(results, Q * B, 1))
     return nothing
@@ -213,9 +202,9 @@ function pooled(images, kernels, bias, B)
     weights = [reshape(kernels, K, C); permutedims(bias)]
     padded = zeros(BFloat16, RI, H * Cin, N)
     x, w, y = NPUArray(reshape(padded, :, N)), NPUArray(weights), NPUArray{BFloat16}(undef, Q * B, N)
-    sizes, geometry = nt.Constant((W, H, Cin, KW, KH, C, B, RI)), nt.Constant(Val((KW, KH, H, R)))
-    launch() = @npu grid = (N,) conv_pooled!(y, w, x, sizes, geometry)
-    REPORT && IRON.@device_code_tiles program = true grid = (N,) conv_pooled!(y, w, x, sizes, geometry)
+    sizes = nt.Constant((W, H, Cin, KW, KH, C, B, RI))
+    launch() = @npu grid = (N,) conv_pooled!(y, w, x, sizes)
+    REPORT && IRON.@device_code_tiles program = true grid = (N,) conv_pooled!(y, w, x, sizes)
     result = zeros(BFloat16, OW ÷ 2, OH ÷ 2, C, N)
     total() = begin
         padded[1:W, :, :] .= reshape(images, W, H * Cin, N)
@@ -251,7 +240,7 @@ function main(; N = 256, layers = (((28, 28, 1), (5, 5), 6, 3), ((12, 12, 6), (5
         columns = IRON.pack_conv_weights!(zeros(BFloat16, 16, IRON.weight_columns(kernel)), kernels, (), kernel)
         x, w = NPUArray(reshape(images, :, N)), NPUArray(columns)
         y, library = NPUArray{BFloat16}(undef, g.output, N), NPUArray{BFloat16}(undef, g.output, N)
-        sizes, constant = nt.Constant((W, H, Cin, KW, KH, C, 1)), nt.Constant(kernel)
+        sizes, constant = nt.Constant((W, H, Cin, KW, KH, C)), nt.Constant(kernel)
         launch() = @npu grid = (N,) conv_tiles!(y, w, x, sizes)
         by_hand() = @npu nt.conv!(library, w, x, constant)
         REPORT && IRON.@device_code_tiles program = true grid = (N,) conv_tiles!(y, w, x, sizes)

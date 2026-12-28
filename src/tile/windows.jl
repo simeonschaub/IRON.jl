@@ -12,18 +12,19 @@
 # a window at a computed column lies within its tile.
 
 """
-    Window{T, S, MP, SHIFT, V}
+    Window{T, S, MP, V}
 
 A part of a tile of `T` that [`nt.extract`](@ref) with a `step` gives: of the
-shape `S`, a `Tuple` type as that of a `Tile`, in a tile of `MP` rows. `span`
-is the view (a tile of `V`) of that tile from `SHIFT` rows before the first
-element of the window on, where a vector of the tile starts.
+shape `S`, a `Tuple` type as that of a `Tile`, in a tile of `MP` rows. `columns`
+is the view (a tile of `V`) of the columns of that tile that the window is in,
+and `row` the rows of the tile before the window.
 
-It is an operand of a broadcast, with the shape `S`, and nothing else: a
-broadcast of it, as `identity.(window)`, is a tile.
+A broadcast reads it where it is. Anything else that takes a tile, as `nt.insert`,
+`nt.store`, `reshape` or a product, copies it to a tile of the shape `S` first.
 """
-struct Window{T, S <: Tuple, MP, SHIFT, V <: Tile}
-    span::V
+struct Window{T, S <: Tuple, MP, V <: Tile}
+    columns::V
+    row::Int
 end
 
 Base.eltype(::Type{<:Window{T}}) where {T} = T
@@ -47,27 +48,18 @@ register_lanes(::Type{T}) where {T} = 512 ÷ (8 * sizeof(T))
     all(map((n, s) -> 1 <= s <= n, dims, shape)) ||
         throw(KernelError("`nt.extract` of a tile of $dims takes a part of no more than that, not $shape"))
     all(>(0), step) || throw(KernelError("the `step` of a part of a tile is positive, not $step"))
-    MP, M = dims[1], shape[1]
-    row = (index[1] - 1) * step[1]
-    window_rows(Val(index[1]), Val(step[1]), Val(M), Val(MP))
-    # From the vector of a full register that the first row is in.
-    shift = row % register_lanes(T)
-    columns = N == 1 ? 1 : shape[2]
+    MP, columns = dims[1], N == 1 ? 1 : shape[2]
     first_column = N == 1 ? 0 : (index[2] - 1) * step[2]
-    span = (columns - 1) * MP + (MP - (row - shift))
-    view = tile_view(Tile{T, Tuple{span}}, t, first_column * MP + (row - shift))
-    return Window{T, Tuple{shape...}, MP, shift, typeof(view)}(view)
+    view = tile_view(Tile{T, Tuple{columns * MP}}, t, first_column * MP)
+    row = window_row((index[1] - 1) * step[1], Val(shape[1]), Val(MP))
+    return Window{T, Tuple{shape...}, MP, typeof(view)}(view, row)
 end
-# The rows of a window are known when the kernel is compiled, and are within
-# the tile.
-@generated function window_rows(::Val{I}, ::Val{STEP}, ::Val{M}, ::Val{MP}) where {I, STEP, M, MP}
-    (I isa Int && STEP isa Int) || return :(kernel_problem("the index along the rows of a part of a tile at a `step` is a constant"))
-    row = (I - 1) * STEP
-    (0 <= row && row + M <= MP) && return nothing
-    message = "the part of $M rows at $I in steps of $STEP is not within a tile of $MP rows"
-    return :(kernel_problem($message))
-end
-@inline window_rows(i, step, m, mp) = kernel_problem("the index along the rows of a part of a tile at a `step` is a constant")
+
+# window_row(row, Val(M), Val(MP)) -> row
+#
+# `row`, from which on `M` rows are within a tile of `MP`: a constant is checked when the
+# kernel is compiled, and one that depends on the grid or on the counter of a loop by a launch.
+@intrinsic window_row(row::Int, rows::Val, of::Val)::Int
 
 Base.Broadcast.BroadcastStyle(::Type{<:Window}) = TileStyle()
 Base.Broadcast.broadcastable(w::Window) = w
@@ -77,28 +69,22 @@ matrix_shape(::Type{<:Window{T, Tuple{M}}}) where {T, M} = (M, 1)
 matrix_shape(::Type{<:Window{T, Tuple{M, N}}}) where {T, M, N} = (M, N)
 
 # The vector of `L` lanes that a window has for the rows from `i` on of column
-# `j` of a broadcast to `M` rows. `check_windows` has looked at the sizes.
-@inline function lanes_at(w::Window{T, S, MP, SHIFT}, ::Val{M}, ::Val{L}, i::Int, j::Int) where {T, S, MP, SHIFT, M, L}
-    between = SHIFT % L
-    at = (size(w, 2) == 1 ? 0 : (j - 1) * MP) + (SHIFT - between) + i
-    between == 0 && return vload(Vec{L, T}, w.span, at)
+# `j` of a broadcast to `M` rows: from the two vectors of the tile that cover them, which are
+# one and the same where the window starts with a vector.
+@inline function lanes_at(w::Window{T, S, MP}, ::Val{M}, ::Val{L}, i::Int, j::Int) where {T, S, MP, M, L}
     R = register_lanes(T)
-    # Half a register at a time: the two halves that cover the lanes, as one
-    # register, shifted by itself, and the half that starts with them.
-    2L == R && return vhalf(shifted_halves(vload(Vec{L, T}, w.span, at), vload(Vec{L, T}, w.span, at + L), Val(between)), Val(1))
-    # Two registers at a time: each from the two that cover it.
+    A = min(L, R)                                       # what is loaded at a time
+    column = (size(w, 2) == 1 ? 0 : (j - 1) * MP) + i
+    low, high = w.row & -A, (w.row + A - 1) & -A        # the starts of the vectors before and after the first row
+    lanes(at) = vload(Vec{A, T}, w.columns, column + at)
     if L == 2R
-        inner = between % R
-        from = at + (between - inner)
-        a, b, c = vload(Vec{R, T}, w.span, from), vload(Vec{R, T}, w.span, from + R), vload(Vec{R, T}, w.span, from + 2R)
-        inner == 0 && return vjoined(a, b)
-        return vjoined(vwindow(a, b, inner), vwindow(b, c, inner))
+        return vjoined(vwindow(lanes(low), lanes(high), w.row - low), vwindow(lanes(low + R), lanes(high + R), w.row - low))
+    elseif 2L == R
+        # Half a register at a time: a register is shifted by itself.
+        both = vjoined(lanes(low), lanes(high))
+        return vhalf(vwindow(both, both, w.row - low), Val(1))
     end
-    return vwindow(vload(Vec{L, T}, w.span, at), vload(Vec{L, T}, w.span, at + L), between)
-end
-@inline function shifted_halves(a::Vec{L, T}, b::Vec{L, T}, ::Val{B}) where {L, T, B}
-    whole = vjoined(a, b)
-    return vwindow(whole, whole, B)
+    return vwindow(lanes(low), lanes(high), w.row - low)
 end
 
 # The windows among the arguments of a broadcast to `M` rows that is computed
@@ -106,16 +92,12 @@ end
 @generated function check_windows(::Val{M}, ::Val{L}, args::Vararg{Any, A}) where {M, L, A}
     for W in args
         W <: Window || continue
-        T, S, MP, SHIFT = W.parameters[1:4]
+        T, S, MP = W.parameters[1:3]
         rows = S.parameters[1]
         message = if rows != M
             "a part of a tile at a `step` has the rows of the result of its broadcast, $M, not $rows"
         elseif MP % L != 0
             "a part at a `step` of a tile of $MP rows is read $L rows at a time: the rows of the tile are a multiple of that"
-        elseif SHIFT % L != 0 && !(L in (register_lanes(T), register_lanes(T) ÷ 2, 2 * register_lanes(T)))
-            "a part of a tile of $T that starts at row $(SHIFT + 1) of a vector is read $(register_lanes(T)) rows at a time, which \
-            fill a vector register, or half or twice as many. This broadcast takes $L, for an element type that is wider or \
-            for rows that are no multiple of more: convert the part in a broadcast of its own, or start it at a multiple of $L rows"
         else
             continue
         end
@@ -124,17 +106,36 @@ end
     return nothing
 end
 
-# What a window is not an operand of.
-const WINDOW_PROBLEM = "a part of a tile at a `step` is an operand of broadcasts only: `identity.(part)` is a tile of its own"
-@inline store(a::TileArray, index, ::Window; unsupported...) = kernel_problem(WINDOW_PROBLEM)
-@inline store(a::TiledView, index, ::Window; unsupported...) = kernel_problem(WINDOW_PROBLEM)
-@inline Base.muladd(::Union{Tile, Window}, ::Window, ::Union{Tile, Window}) = kernel_problem(WINDOW_PROBLEM)
-@inline Base.muladd(::Window, ::Tile, ::Union{Tile, Window}) = kernel_problem(WINDOW_PROBLEM)
-@inline Base.muladd(::Tile, ::Tile, ::Window) = kernel_problem(WINDOW_PROBLEM)
-@inline Base.:*(::Window, ::Union{Tile, Window}) = kernel_problem(WINDOW_PROBLEM)
-@inline Base.:*(::Tile, ::Window) = kernel_problem(WINDOW_PROBLEM)
-@inline Base.sum(::Window; dims = nothing) = kernel_problem(WINDOW_PROBLEM)
-@inline Base.maximum(::Window; dims = nothing) = kernel_problem(WINDOW_PROBLEM)
-@inline Base.minimum(::Window; dims = nothing) = kernel_problem(WINDOW_PROBLEM)
-@inline insert(::Tile, index::Tuple, ::Window) = kernel_problem(WINDOW_PROBLEM)
-@inline extract(::Window, index::Tuple, shape::Tuple; step = nothing) = kernel_problem(WINDOW_PROBLEM)
+# What reads a window and is no broadcast takes the tile that the window is a copy of.
+@inline copied(w::Window) = identity.(w)
+@inline copied(t) = t
+@inline store(a::TileArray, index, w::Window; options...) = store(a, index, copied(w); options...)
+@inline store(a::TiledView, index, w::Window; options...) = store(a, index, copied(w); options...)
+@inline insert(t::Tile, index::Tuple, w::Window) = insert(t, index, copied(w))
+@inline extract(w::Window, index::Tuple, shape::Tuple; step = nothing) = extract(copied(w), index, shape; step)
+const TileOrWindow = Union{Tile, Window}
+@inline Base.muladd(a::Window, b::TileOrWindow, c::TileOrWindow) = muladd(copied(a), copied(b), copied(c))
+@inline Base.muladd(a::Tile, b::Window, c::TileOrWindow) = muladd(a, copied(b), copied(c))
+@inline Base.muladd(a::Tile, b::Tile, c::Window) = muladd(a, b, copied(c))
+@inline Base.:*(a::Window, b::TileOrWindow) = copied(a) * copied(b)
+@inline Base.:*(a::Tile, b::Window) = a * copied(b)
+@inline Base.:*(w::Window, s::Number) = w .* s
+@inline Base.:*(s::Number, w::Window) = s .* w
+@inline Base.:/(w::Window, s::Number) = w ./ s
+@inline Base.:-(w::Window) = -copied(w)
+for op in (:+, :-)
+    @eval @inline Base.$op(a::Window, b::TileOrWindow) = $op(copied(a), copied(b))
+    @eval @inline Base.$op(a::Tile, b::Window) = $op(a, copied(b))
+end
+@inline Base.getindex(w::Window, I::Int...) = copied(w)[I...]
+@inline Base.copy(w::Window) = copied(w)
+@inline Base.reshape(w::Window, dims::Int...) = reshape(copied(w), dims...)
+@inline Base.reshape(w::Window, dims::Tuple{Vararg{Int}}) = reshape(copied(w), dims...)
+for f in (:transpose, :adjoint, :permutedims)
+    @eval @inline Base.$f(w::Window) = $f(copied(w))
+end
+for f in (:sum, :maximum, :minimum, :argmin, :argmax, :findmin, :findmax)
+    @eval @inline Base.$f(w::Window; options...) = $f(copied(w); options...)
+end
+@inline Base.map(f::F, w::Window, rest::TileOrWindow...) where {F} = f.(w, rest...)
+@inline Base.permutedims(w::Window, perm) = permutedims(copied(w), perm)

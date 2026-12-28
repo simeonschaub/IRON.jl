@@ -326,6 +326,8 @@ function affine_value(r::KernelReader, v::RegionIR.Value)
         return a isa String ? a : a * -1
     elseif f in WIDENINGS
         return affine(r, args[end])
+    elseif f === window_row
+        return affine(r, args[1])
     end
     return "the result of `$(latest_string(f))`"
 end
@@ -603,6 +605,7 @@ function tile_kernel_ir(@nospecialize(f), @nospecialize(argtypes); splice = noth
     check_region_owners(ir)
     RegionIR.batch!(ir) do
         convert_calls!(ir)
+        drop_fills!(ir)
         insert_in_place!(ir; computed = true)
         fuse_broadcasts!(ir)
         insert_in_place!(ir)
@@ -656,6 +659,19 @@ function tile_kernel(@nospecialize(f), @nospecialize(argtypes); splice = nothing
             # A constant offset is checked as the core is compiled.
             (offset isa Affine && !is_constant(offset) && T isa DataType && T <: Tile && S isa DataType && S <: Tile) &&
                 push!(views, TileView(offset, length(T), length(S), kernel_line(ir, op)))
+        elseif called(ir, op) === window_row
+            row, rows, of = collect(Any, RegionIR.operands(ir, op, :args))
+            offset = affine(reader, row)
+            if offset isa Affine
+                push!(views, TileView(offset, val_of(constant_operand(ir, rows)), val_of(constant_operand(ir, of)), kernel_line(ir, op)))
+            else
+                push!(
+                    reader.problems,
+                    "the first row of the part of a tile at $(kernel_line(ir, op)) is $offset: it is a sum of constant multiples of \
+                    `nt.bid`s, loop counters and values known when the launch starts, so that a launch checks that the part lies \
+                    within its tile",
+                )
+            end
         elseif k == k"nputile.extract" || k == k"nputile.insert"
             # A part at a computed index: the elements from its first to its last.
             S = RegionIR.type(ir, RegionIR.operand(ir, op, :tile))

@@ -127,6 +127,8 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(constan
     return lookup!(kc, block, Int32(shift))
 end
 
+emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(window_row), ops) = lookup!(kc, block, ops[1])
+
 function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(tile_view), ops)
     S = value_type(kc, ops[2])
     (T isa DataType && S isa DataType && S <: Tile) ||

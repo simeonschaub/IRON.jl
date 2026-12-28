@@ -204,7 +204,7 @@ end
     vwindow(a::Vec{N,T}, b::Vec{N,T}, r) -> Vec{N,T}
 
 Lanes `r` to `r + N - 1` (counted from 0) of `a` followed by `b`, as one
-concatenate-and-shift instruction. `r` must be a literal in `0:N`.
+concatenate-and-shift instruction. `r` is in `0:N`; a computed one is not checked.
 
 This is how a kernel reads `N` elements that do not start on a register boundary,
 which [`vload`](@ref) cannot do: load the two aligned vectors that cover them and

@@ -207,6 +207,12 @@ function describe_copies(io::IO, core::CorePlan)
             " is copied, ", sizeof(T), " bytes: it is not computed where it is in the tile",
         )
     end
+    # The fills that `drop_fills!` has left.
+    RegionIR.walk(ir) do op
+        (RegionIR.kind(ir, op) == k"nputile.tile" && !(op in core.skipped) && !isempty(RegionIR.operands(ir, op, :fill))) || return
+        T = RegionIR.type(ir, RegionIR.result(ir, op))
+        println(io, "  the tile of ", join(size(T), "x"), " of ", eltype(T), " made at ", kernel_line(ir, op), " is filled, ", sizeof(T), " bytes")
+    end
     return nothing
 end
 

@@ -215,7 +215,7 @@ its arguments as they are.
 | [`layernorm`](@ref)`(a)` | of whole columns |
 | [`nt.extract`](@ref)`(a, index, shape)` | the part of `a` of the constant `shape` at `index`, which counts parts of that shape from 1 |
 | [`nt.insert`](@ref)`(a, index, value)` | `a` with that part replaced by `value` |
-| [`nt.extract`](@ref)`(a, index, shape; step)` | a part whose index counts steps of `step` elements, so that parts overlap or start at any row: an operand of broadcasts |
+| [`nt.extract`](@ref)`(a, index, shape; step)` | a part whose index counts steps of `step` elements, so that parts overlap or start at any row: a broadcast reads it where it is, anything else a copy |
 | `reshape(a, dims...)` | the tile in another shape |
 
 The functions that a broadcast can apply are those that work on vectors
@@ -258,7 +258,7 @@ tiles, numbers, parts and `nt.insert` of their results between them, so the
 two halves of a tile may be written as they read best:
 
 ```julia
-both = nt.insert(nt.insert(nt.Tile{Float32}(undef, 2R, C), (1, 1), a .+ b), (2, 1), (a .- b) .* w)
+both = nt.insert(nt.insert(zeros(Float32, 2R, C), (1, 1), a .+ b), (2, 1), (a .- b) .* w)
 ```
 
 is one loop that stores every vector where it belongs in `both`. An operand
@@ -526,11 +526,11 @@ Julia's functions that change an array also change a tile: `dest .= f.(a)`,
 
 !!! warning "Allowed for now, and discouraged"
     Changing a tile in place may be restricted in a future version. Prefer
-    the value forms (`dest = f.(a)`, `c = muladd(a, b, c)`, `fill(x, dims...)`):
-    they cost nothing extra where an operand is not used afterwards. A
-    function of your own that changes a tile can start from `copy(tile)`,
-    which a core does not copy either where `tile` is not used afterwards:
-    `attend_block` of `examples/tile_attention.jl` is written that way.
+    the value forms (`dest = f.(a)`, `c = muladd(a, b, c)`, `fill(x, dims...)`,
+    `t = nt.insert(t, (i, j), x)`): they cost nothing extra where an operand
+    is not used afterwards. A function of your own that changes a tile can
+    start from `copy(tile)`, which a core does not copy either where `tile` is
+    not used afterwards.
 
 ## Differences from cuTile.jl
 

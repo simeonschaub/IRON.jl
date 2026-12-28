@@ -269,6 +269,8 @@ end
 Replace the calls of the tile intrinsics in the structured code of a kernel by
 the operations of the `nputile` dialect.
 """
+val_of(::Val{x}) where {x} = x
+val_of(::Type{Val{x}}) where {x} = x
 function convert_calls!(ir::RegionIR.IR)
     RegionIR.walk(ir) do op
         f = called(ir, op)
@@ -309,6 +311,13 @@ function convert_calls!(ir::RegionIR.IR)
             RegionIR.replace!(ir, op, k"nputile.insert", args...)
         elseif f === tile_copy
             RegionIR.replace!(ir, op, k"nputile.copy", args[1])
+        elseif f === window_row
+            row, rows, of = (constant_operand(ir, a) for a in args)
+            row isa Int || return       # checked by a launch (see `check_views`)
+            0 <= row && row + val_of(rows) <= val_of(of) || throw(
+                KernelError("the part of $(val_of(rows)) rows after row $row at $(kernel_line(ir, op)) is not within a tile of $(val_of(of)) rows")
+            )
+            RegionIR.replace_uses!(ir, RegionIR.result(ir, op) => RegionIR.Literal(row))
         elseif f === tile_moved
             RegionIR.replace!(ir, op, k"nputile.move", args...)
         end
