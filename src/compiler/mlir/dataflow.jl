@@ -65,16 +65,16 @@ function ObjectFifo{T}(
         consumer::Type = T, consumer_depth::Integer = depth, repeat::Integer = 1,
     ) where {T <: Tile}
     (depth >= 1 && consumer_depth >= 1) || error(
-        "IRON: object FIFO \"$name\" needs depths of at least 1, got $depth and \
-        $consumer_depth"
+        "IRON: object FIFO \"$name\" needs depths of at least 1, got $(latest_string(depth)) and \
+        $(latest_string(consumer_depth))"
     )
     (consumer <: Tile && isconcretetype(consumer)) ||
-        error("IRON: the consumer type of object FIFO \"$name\" must be a tile type, got $consumer")
+        error("IRON: the consumer type of object FIFO \"$name\" must be a tile type, got $(latest_string(consumer))")
     (eltype(consumer) === eltype(T) && length(T) % length(consumer) == 0) || error(
-        "IRON: object FIFO \"$name\" carries $T, which is not a whole number of its \
-        consumer type $consumer"
+        "IRON: object FIFO \"$name\" carries $(latest_string(T)), which is not a whole number of its \
+        consumer type $(latest_string(consumer))"
     )
-    repeat >= 1 || error("IRON: object FIFO \"$name\" needs repeat >= 1, got $repeat")
+    repeat >= 1 || error("IRON: object FIFO \"$name\" needs repeat >= 1, got $(latest_string(repeat))")
     return ObjectFifo{T}(
         String(name), Int(depth), to_stream, from_stream, consumer, Int(consumer_depth),
         Int(repeat),
@@ -112,8 +112,8 @@ consumer(fifo::ObjectFifo) = Endpoint{fifo.consumer}(fifo, Consume)
 tiletype(::Endpoint{T}) where {T} = T
 
 """
-    Worker(kernel, endpoints; stack_size=1024, tile=nothing)
-    Worker(program, endpoints, args...; manual=true, scratch=(), stack_size=1024, tile=nothing)
+    Worker(kernel, endpoints; stack_size = 1024, tile = nothing)
+    Worker(program, endpoints, args...; manual = true, scratch = (), stack_size = 1024, tile = nothing)
 
 A program for one compute tile, compiled from a Julia function.
 
@@ -177,12 +177,12 @@ function Worker(
     )
     for T in scratch
         (T isa Type && T <: Tile) ||
-            error("IRON: a worker's scratch buffers are given as tile types, got $T")
+            error("IRON: a worker's scratch buffers are given as tile types, got $(latest_string(T))")
     end
     for arg in args
         Base.issingletontype(typeof(arg)) || error(
-            "IRON: worker argument $(repr(arg)) is not a compile-time constant; pass \
-            a singleton such as `Val($(repr(arg)))`"
+            "IRON: worker argument $(latest_string(arg)) is not a compile-time constant; pass \
+            a singleton such as `Val($(latest_string(arg)))`"
         )
     end
     col, row = tile === nothing ? (nothing, nothing) : tile
@@ -331,7 +331,7 @@ end
 
 function transfer!(rt::Runtime, ep::Endpoint, parts, repeat::Integer, wait::Bool)
     1 <= repeat <= 256 ||
-        error("IRON: a transfer can run between 1 and 256 times, got repeat = $repeat")
+        error("IRON: a transfer can run between 1 and 256 times, got repeat = $(latest_string(repeat))")
     isempty(parts) && error("IRON: a transfer on \"$(ep.fifo.name)\" needs at least one part")
     t = Transfer(ep, Pair{Int, Any}[Int(arg) => pattern for (arg, pattern) in parts], Int(repeat), wait)
     push!(rt.sequence, t)
@@ -339,8 +339,8 @@ function transfer!(rt::Runtime, ep::Endpoint, parts, repeat::Integer, wait::Bool
 end
 
 """
-    fill!([pattern,] rt, endpoint, arg; repeat=1, wait=false) -> transfer
-    fill!(rt, endpoint, [arg => pattern, ...]; repeat=1, wait=false) -> transfer
+    fill!([pattern,] rt, endpoint, arg; repeat = 1, wait = false) -> transfer
+    fill!(rt, endpoint, [arg => pattern, ...]; repeat = 1, wait = false) -> transfer
 
 Start streaming host buffer `arg` (a 1-based index into the sequence arguments)
 into `endpoint`. Without `pattern` the whole buffer is sent in storage order.
@@ -383,8 +383,8 @@ Base.fill!(rt::Runtime, ep::Endpoint, parts::AbstractVector{<:Pair}; repeat::Int
 Base.fill!(rt::Runtime, ep::Endpoint, arg::Integer; kwargs...) = fill!(nothing, rt, ep, arg; kwargs...)
 
 """
-    drain!([pattern,] rt, endpoint, arg; repeat=1, wait=true) -> transfer
-    drain!(rt, endpoint, [arg => pattern, ...]; repeat=1, wait=true) -> transfer
+    drain!([pattern,] rt, endpoint, arg; repeat = 1, wait = true) -> transfer
+    drain!(rt, endpoint, [arg => pattern, ...]; repeat = 1, wait = true) -> transfer
 
 Start streaming `endpoint` out to host buffer `arg` (a 1-based index into the
 sequence arguments). `pattern` selects where the stream is written, as for
@@ -440,7 +440,7 @@ function free!(rt::Runtime, t::Transfer)
 end
 
 """
-    Program(device, runtime, argtypes; name="main")
+    Program(device, runtime, argtypes; name = "main")
 
 A complete design. `argtypes` gives the [`Tile`](@ref) type of each host buffer
 passed to the runtime sequence. Call [`generate_mlir`](@ref) to emit it.
@@ -628,7 +628,7 @@ end
 # paced by FIFO backpressure. Each iteration either acquires one tile per endpoint,
 # runs the kernel and releases them, or runs the worker's own program, which does
 # its acquiring and releasing itself.
-function emit_core_body!(ctx::IR.Context, @nospecialize(w::Worker), scratch::Vector{IR.Value})
+function emit_core_body!(ctx::IR.Context, @nospecialize(w::Worker), scratch::Vector{IR.Value}, device)
     body = IR.Block(IR.Type[], IR.Location[])
 
     lower = arith.constant(;
@@ -645,6 +645,31 @@ function emit_core_body!(ctx::IR.Context, @nospecialize(w::Worker), scratch::Vec
     push!(body, step)
 
     loop_body = IR.Block([IR.IndexType(; context = ctx)], [loc(ctx)])
+    shifted = Ref(false)
+    Base.ScopedValues.@with SHIFTS_ROUNDED => shifted emit_loop_body!(ctx, loop_body, w, scratch)
+    # `aiecc` makes a core with an `aievec.srs` round halves upwards, for all it
+    # rounds, its `BFloat16` results too. `aie-opt` makes such an operation of
+    # every narrowing of integer lanes and of a sign extension of lanes of
+    # `Int8`, as the decoding of weights in low precision has, none of which
+    # round. Unless a `vsrs` shifts, and so needs that rounding, the core rounds
+    # halves to even, as the host does. The register is set once, here: the
+    # compiler does not keep a setting in step with the operations around it.
+    shifted[] || round_to_even!(ctx, body, device)
+    push!(loop_body, scf.yield(IR.Value[]; location = loc(ctx)))
+    push!(
+        body, scf.for_(
+            IR.result(lower, 1), IR.result(upper, 1), IR.result(step, 1), IR.Value[];
+            region = region(loop_body), results = IR.Type[], location = loc(ctx),
+        )
+    )
+    push!(body, end_op(ctx))
+    keep_low_bits!(ctx, body)
+
+    return region(body)
+end
+
+# The code of one turn of the worker `w` of a core, into `loop_body`.
+function emit_loop_body!(ctx::IR.Context, loop_body::IR.Block, @nospecialize(w::Worker), scratch::Vector{IR.Value})
     if w.manual
         handles = Any[handle_type(ep, i) for (i, ep) in enumerate(w.endpoints)]
         argtypes = Tuple{handles..., w.scratch..., map(typeof, w.args)...}
@@ -666,16 +691,7 @@ function emit_core_body!(ctx::IR.Context, @nospecialize(w::Worker), scratch::Vec
             push!(loop_body, objectfifo_release_op(ctx, ep.fifo.name, ep.port, 1))
         end
     end
-    push!(loop_body, scf.yield(IR.Value[]; location = loc(ctx)))
-    push!(
-        body, scf.for_(
-            IR.result(lower, 1), IR.result(upper, 1), IR.result(step, 1), IR.Value[];
-            region = region(loop_body), results = IR.Type[], location = loc(ctx),
-        )
-    )
-    push!(body, end_op(ctx))
-
-    return region(body)
+    return nothing
 end
 
 # The buffer descriptor of one part of a host transfer: offset, length and the four
@@ -850,7 +866,7 @@ function generate_mlir(p::Program; canonicalize::Bool = true, ctx::IR.Context = 
             IR.result(op, 1)
         end
         body = Base.ScopedValues.with(EXTERNAL_FUNCTIONS => externals, STRUCTURED_KERNELS => structured) do
-            emit_core_body!(ctx, w, collect(IR.Value, scratch))
+            emit_core_body!(ctx, w, collect(IR.Value, scratch), p.device)
         end
         push!(device_body, core_op(ctx, tile, body; stack_size = w.stack_size))
     end

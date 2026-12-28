@@ -7,6 +7,13 @@
 # `#aie<...>` / `!aie.<...>` attributes and types all round-trip through the
 # textual form. `aie-opt` then parses that text with the real dialects registered.
 
+# The text of `x` for a message, printed in the latest world by a call that
+# inference does not follow. Code that prints a type, or a value whose type it
+# does not know, depends on every `show` method otherwise: a package that is
+# loaded before IRON and defines one for a type of its own ends the compiled
+# code of every function that could print such a message, and of its callers.
+latest_string(@nospecialize(x)) = Base.invokelatest(sprint, print, x)::String
+
 """
     context() -> IR.Context
 

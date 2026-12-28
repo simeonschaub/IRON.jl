@@ -8,6 +8,12 @@ import DLFP8Types, Microfloats
 using Random: Xoshiro
 using Test
 
+# The text of a generated module with its calls of functions of the cores'
+# runtime under the name they are generated with. The verifier of a context
+# here cannot resolve the callee of a `func.call` in a device (see
+# `IRON.EXTERNAL_CALL`), and every core has such a call.
+verifiable(mlir::AbstractString) = replace(mlir, "\"func.call\"" => "\"$(IRON.EXTERNAL_CALL)\"")
+
 const Buf = Tile{Int32, Tuple{1024}}
 
 # Whether an NPU is there to run on: the accelerator device of the driver, unless
@@ -50,6 +56,20 @@ end
 
 function narrows!(a::Tile{Int32, Tuple{64}}, o::Tile{Int8, Tuple{64}})
     vstore!(vsrs(Vec{64, Int8}, vload(Vec{64, Int32}, a, 1), Int32(2)), o, 1)
+    return nothing
+end
+
+# Copies the first half of a tile, by vectors and by elements, and fills the other.
+function copies_and_fills!(a::Tile{Int32, Tuple{1024}}, o::Tile{Int32, Tuple{1024}})
+    for i in 0:15
+        vstore!(vload(Vec{16, Int32}, a, 16 * i + 1), o, 16 * i + 1)
+    end
+    for i in 257:512
+        o[i] = a[i]
+    end
+    for i in 32:63
+        vstore!(zero(Vec{16, Int32}), o, 16 * i + 1)
+    end
     return nothing
 end
 
@@ -1581,6 +1601,9 @@ end
         @test_throws "covers elements 17 to 32, outside the tile's 16" lower(
             stores_past_end!, Tuple{T16, T16}
         )
+        # The error is the kernel's, and says where in it.
+        @test_throws IRON.KernelError lower(stores_past_end!, Tuple{T16, T16})
+        @test_throws r"outside the tile's 16.* at .*runtests\.jl:\d+" lower(stores_past_end!, Tuple{T16, T16})
         @test occursin("vector.load", lower(loads_last_columns!, Tuple{T48, T16}))
         @test_throws "covers elements -3 to 12" lower(loads_from_column_zero!, Tuple{T48, T16})
     end
@@ -1628,6 +1651,94 @@ end
             core = read(joinpath(dir, only(filter(startswith("peano-compat_"), readdir(dir)))), String)
             @test occursin("@llvm.aie2p.set.ctrl.reg(i32 0, i32 1)", core)
             @test occursin("@llvm.aie2p.set.ctrl.reg(i32 1, i32 9)", core)
+        end
+        # The loops of a kernel that copy or fill a tile stay loops, whether
+        # over vectors or elements: a core's `memcpy` and `memset` are slow.
+        mktempdir() do dir
+            T = Tile{Int32, Tuple{1024}}
+            fa, fo = ObjectFifo{T}("a"), ObjectFifo{T}("o")
+            rt = Runtime()
+            start!(rt, Worker(copies_and_fills!, [consumer(fa), producer(fo)]))
+            fill!(rt, producer(fa), 1)
+            drain!(rt, consumer(fo), 2)
+            redirect_stdio(; stdout = devnull, stderr = devnull) do
+                IRON.compile(Program(npu2, rt, [T, T]); workdir = dir, cache = false)
+            end
+            cores = filter(f -> startswith(f, "peano-opted_") && endswith(f, ".ll"), readdir(dir))
+            @test !isempty(cores)
+            @test !any(f -> occursin(r"call .*@(llvm\.)?mem(cpy|set|move)", read(joinpath(dir, f), String)), cores)
+            # The check of the lock instructions reads the code that is in the
+            # design: `llc` as it runs it makes the object file of `aiecc`.
+            peano = IRON.AIE_LLVM_Toolchain_jll.artifact_dir
+            for core in cores
+                name = first(splitext(chopprefix(core, "peano-opted_")))
+                object = joinpath(dir, "again.o")
+                run(IRON.llc_command(peano, joinpath(dir, core), object; kind = "obj"))
+                @test read(object) == read(joinpath(dir, name, "$name.o"))
+                @test occursin(r"\bacq\b", read(joinpath(dir, "peano-opted_$name.s"), String))
+            end
+            @test IRON.close_locks_message(dir, peano) === nothing
+        end
+        # A design for an NPU1 builds: its cores are AIE2, whose code the
+        # check of the lock instructions does not read.
+        mktempdir() do dir
+            T = Tile{Int32, Tuple{1024}}
+            fa, fo = ObjectFifo{T}("a"), ObjectFifo{T}("o")
+            rt = Runtime()
+            start!(rt, Worker(copies_and_fills!, [consumer(fa), producer(fo)]))
+            fill!(rt, producer(fa), 1)
+            drain!(rt, consumer(fo), 2)
+            program = Program(IRON.npu1, rt, [T, T])
+            @test !occursin("set.ctrl.reg", IRON.generate_mlir(program))
+            redirect_stdio(; stdout = devnull, stderr = devnull) do
+                IRON.compile(program; workdir = dir, cache = false)
+            end
+            cores = filter(f -> startswith(f, "peano-opted_") && endswith(f, ".ll"), readdir(dir))
+            @test !isempty(cores) && all(f -> IRON.code_architecture(joinpath(dir, f)) == "aie2", cores)
+            @test !any(endswith(".s"), readdir(dir))
+            @test filesize(joinpath(dir, "design.xclbin")) > 0
+            @test IRON.close_locks_message(dir, IRON.AIE_LLVM_Toolchain_jll.artifact_dir) === nothing
+        end
+        # That a design has lock instructions that are too close in all of its builds is
+        # kept, and it is not built again. `aiecc` would fail with this flag.
+        mktempdir() do dir
+            T = Tile{Int32, Tuple{1024}}
+            fa, fo = ObjectFifo{T}("a"), ObjectFifo{T}("o")
+            rt = Runtime()
+            start!(rt, Worker(copies_and_fills!, [consumer(fa), producer(fo)]))
+            fill!(rt, producer(fa), 1)
+            drain!(rt, consumer(fo), 2)
+            program, peano, flags = Program(npu2, rt, [T, T]), IRON.AIE_LLVM_Toolchain_jll.artifact_dir, ["--no-such-flag"]
+            key = IRON.design_key(IRON.generate_mlir(program), peano, flags)
+            # The record is one of the check as it is: another check builds the design again.
+            @test IRON.locks_key(key) != IRON.ObjCache.keyhash(1, key...)
+            IRON.ObjCache.put!(IRON.LOCKS_NAMESPACE, IRON.locks_key(key), Vector{UInt8}("`acq` after `rel`"))
+            @test_throws "cycles apart, with which the core can compute wrong values or hang: `acq` after `rel`" IRON.compile(program; workdir = dir, flags)
+            @test !isfile(joinpath(dir, "aiecc.log"))
+            # The same for an instruction under a wrong mode in all builds.
+            other = ["--no-flag-either"]
+            key = IRON.design_key(IRON.generate_mlir(program), peano, other)
+            IRON.ObjCache.put!(IRON.MODES_NAMESPACE, IRON.modes_key(key), Vector{UInt8}("`vsrs.4x` finds 1"))
+            @test_throws "with which the core computes wrong values: `vsrs.4x` finds 1" IRON.compile(program; workdir = dir, flags = other)
+            @test !isfile(joinpath(dir, "aiecc.log"))
+        end
+        # Each of several cores is checked by its own code, though `llc` runs for
+        # some of them at the same time.
+        mktempdir() do dir
+            peano = IRON.AIE_LLVM_Toolchain_jll.artifact_dir
+            code(lock, gap) = "target triple = \"aie2p\"\nmodule asm \"rel #$lock, r1\"\n" * "module asm \"nop\"\n"^gap * "module asm \"acq #$lock, r1\"\n"
+            foreach(i -> write(joinpath(dir, "peano-opted_core$i.ll"), code(40 + i, 5)), 1:9)
+            @test IRON.close_locks_message(dir, peano) === nothing
+            for i in (1, 5, 9)
+                write(joinpath(dir, "peano-opted_core$i.ll"), code(40 + i, 1))
+                message = IRON.close_locks_message(dir, peano)
+                @test occursin("`acq #$(40 + i)` can start 2 cycles after `rel #$(40 + i)`", message)
+                @test occursin("peano-opted_core$i.s", message)
+                write(joinpath(dir, "peano-opted_core$i.ll"), code(40 + i, 5))
+            end
+            # Code for another architecture is left alone.
+            write(joinpath(dir, "peano-opted_core1.ll"), replace(code(41, 1), "\"aie2p\"" => "\"aie2\""))
+            @test IRON.close_locks_message(dir, peano) === nothing
         end
         scalar = lower(unsigned_scalars!, Tuple{Tile{UInt32, Tuple{4}}, Tile{Float32, Tuple{4}}})
         @test occursin("arith.cmpi ult", scalar)
@@ -1760,7 +1871,7 @@ end
         # allowed -- they parse as opaque and print back identically.
         mlir = generate_mlir(add_one_program())
         ctx = context()
-        mod = parse(IR.Module, mlir; context = ctx)
+        mod = parse(IR.Module, verifiable(mlir); context = ctx)
         @test IR.verify(IR.Operation(mod))
         @test occursin("aie.objectfifo", string(IR.Operation(mod)))
     end

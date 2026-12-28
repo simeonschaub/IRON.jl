@@ -94,6 +94,42 @@ Write the lanes of the [`Vec`](@ref) or [`Mat`](@ref) `v` to `tile` starting at
 @intrinsic vstore!(v::Union{Vec, Mat}, tile::Tile, I::Int...)::Nothing
 
 """
+    Cursor{T}
+
+A place in the memory of a core that a loop moves along, as seen from inside a kernel: a
+pointer to an element of `T`. [`cursor`](@ref) makes one from a tile, [`stepped`](@ref)
+one further on, and [`vload`](@ref) and [`vstore!`](@ref) take one in place of a tile and
+its subscripts, with the same rules for the address.
+
+A load and a step of its address by a constant are one instruction of a core. The compiler
+of the cores finds that in a loop that carries a cursor, and not in one that computes
+subscripts, which are integers of 64 bits: a loop over the products of blocks of `Int8`
+is 4 cycles for 4 products with cursors, and 11 with subscripts.
+"""
+struct Cursor{T}
+    # Never read; present for the same reason as `Vec`'s field.
+    data::T
+end
+
+"""
+    cursor(tile, offset) -> Cursor
+
+The place of the element of `tile` with `offset` elements before it.
+"""
+@intrinsic cursor(tile::Tile{T}, offset::Int)::Cursor{T} where {T}
+
+"""
+    stepped(c::Cursor, n) -> Cursor
+
+The place `n` elements after `c`.
+"""
+@intrinsic stepped(c::Cursor{T}, n::Int)::Cursor{T} where {T}
+
+@intrinsic vload(::Type{Vec{N, T}}, c::Cursor{T})::Vec{N, T} where {N, T}
+@intrinsic vload(::Type{Mat{R, C, T}}, c::Cursor{T})::Mat{R, C, T} where {R, C, T}
+@intrinsic vstore!(v::Union{Vec{N, T}, Mat{N, <:Any, T}}, c::Cursor{T})::Nothing where {N, T}
+
+"""
     vbroadcast(Vec{N,T}, x) -> Vec{N,T}
     vbroadcast(Mat{R,C,T}, x) -> Mat{R,C,T}
 
@@ -132,12 +168,22 @@ result. See [`shift_round_saturate`](@ref) for the same on a number.
 
 How the vector unit rounds and whether it saturates are settings of the core, and
 a core whose program has a `vsrs` starts by making them these. They hold for
-everything the core rounds: its vector operations with `BFloat16` results round
-halves upwards as well, rather than to the nearest even value as in other cores.
-And a conversion of integer lanes to a narrower type, which elsewhere keeps the
-low bits, saturates in such a core.
+everything the core rounds: in a core with a `vsrs` whose shift is not a
+constant zero, vector operations with `BFloat16` results round halves upwards
+as well, rather than to the nearest even value as in other cores. A conversion of
+integer lanes to a narrower type keeps the low bits in such a core as in others,
+with three more instructions.
 """
 @intrinsic vsrs(::Type{Vec{N, T}}, v::Vec{N, S}, shift::Int32)::Vec{N, T} where {N, T, S}
+@intrinsic vsrs(::Type{Mat{R, C, T}}, v::Mat{R, C, S}, shift::Int32)::Mat{R, C, T} where {R, C, T, S}
+
+"""
+    vups(Mat{8,8,Int32}, m, Val(shift)) -> Mat{8,8,Int32}
+
+The elements of `m`, a block of `Int8` or `Int16`, times `2^shift`, as one `aievec.ups`: the way
+of a result back into an accumulator, which [`vsrs`](@ref) with the same shift undoes.
+"""
+@intrinsic vups(::Type{Mat{R, C, S}}, m::Mat{R, C, T}, ::Val{Shift})::Mat{R, C, S} where {R, C, S, T, Shift}
 
 """
     vreduce_add(v) -> T
@@ -166,6 +212,21 @@ take the window.
 """
 @intrinsic vwindow(a::Vec{N, T}, b::Vec{N, T}, r::Int)::Vec{N, T} where {N, T}
 
+# vzip(a, b, Val(half)) -> Vec
+#
+# The pieces of 8 bytes of two vectors of 64 bytes in turn, one of `a` and one
+# of `b`: of what that gives, the first (`half = 1`) or the second (`half = 2`)
+# 64 bytes, as one shuffle instruction.
+@intrinsic vzip(a::Vec{N, T}, b::Vec{N, T}, ::Val{Half})::Vec{N, T} where {N, T, Half}
+
+# vjoined(a, b) -> Vec, vhalf(v, Val(half)) -> Vec
+#
+# The lanes of two vectors one after the other, 16 in all, and the first
+# (`half = 1`) or the second (`half = 2`) 8 lanes of a vector of 16. Of lanes
+# of 32 bits each is one instruction.
+@intrinsic vjoined(a::Vec{8, T}, b::Vec{8, T})::Vec{16, T} where {T}
+@intrinsic vhalf(v::Vec{16, T}, ::Val{Half})::Vec{8, T} where {T, Half}
+
 # `&`, `|`, `xor`, `<<` and `>>` on integer vectors. The vector unit has them for
 # some lane widths and counts only; see `INTEGER_VECTORS`.
 for op in (:vand, :vor, :vxor, :vshl, :vshr)
@@ -181,8 +242,8 @@ for a vector that fills a 512-bit register: 64 lanes of 8 bits, 32 of 16 or 16 o
 and there is no `>>>`.
 
 The shift is a pair of vector instructions, through an accumulator and the
-narrowing of [`vsrs`](@ref). A core with one therefore has the rounding of a core
-with a `vsrs`, also for its `BFloat16` results.
+narrowing of [`vsrs`](@ref). It rounds down however the core rounds, and
+leaves that as it is.
 """
 Base.:>>(a::Vec{N, T}, n::Integer) where {N, T} = vshr(a, Vec{N, T}(n))
 

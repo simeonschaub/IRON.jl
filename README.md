@@ -528,21 +528,16 @@ This is what compiles and computes the right result on AIE2p, out of 8-, 16- and
 | `vreinterpret` to the float of the same width | | 16, 32, 64 | 8, 16, 32 |
 | conversion to and from the float of the same width | | 16, 32 (`BFloat16`) | 16 (`Float32`) |
 
-`>>` shifts the signed lanes of a vector that fills a register, through an
-accumulator and the narrowing of `vsrs`, which makes the core round as one with a
-`vsrs` does. There is no other right shift, and so no `>>>`: code that needs bits
-moved down otherwise arranges for them to be where they are needed, as the packed
-layout does. A left shift is not an instruction either: `<<` by `n` compiles to
-`n` additions, so short shifts are worth arranging for too.
+`>>` rounds down, as it does for a number, and there is no unsigned right
+shift. `<<` by `n` compiles to `n` additions, so keep left shifts short.
 There is no integer division.
 
 The tools have no lowering for a product of 32 lanes of 8 or 16 bits, or of 16 or
 32 lanes of 32 bits, unless a sum takes it, so IRON writes `a * b` of those as
 `a * b + a - a`, of which the core compiler keeps the product.
-Signed lanes narrow with saturation, `clamp(v, Int8)` or `clamp(v, Int16)` of 16,
-32 or 64 lanes of `Int32`, which is `vsrs` without a shift; `v % T` keeps the low
-bits instead. A core that has a `vsrs`, a `>>` or such a `clamp` saturates in
-every narrowing, `v % T` included.
+Signed lanes narrow with saturation: `clamp(v, Int8)` or `clamp(v, Int16)` of
+16, 32 or 64 lanes of `Int32`. `v % T` keeps the low bits instead, also in a
+core that has such a `clamp`.
 
 Of float vectors, 16 or 32 lanes of `BFloat16` compare with `vlt`, `vle` and
 `veq`, as numbers: negative zero is equal to zero, and a NaN is neither less than
