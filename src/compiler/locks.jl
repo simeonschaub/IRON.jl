@@ -103,6 +103,37 @@ function assembly_paths(assembly::AbstractString)
 end
 
 """
+    unfollowed_jumps(assembly) -> Vector{@NamedTuple{line::Int, instruction::String}}
+
+The jumps in the `assembly` of a core that go to an address from a register, as
+through a table of a `switch`. `assembly_paths` ends a path there, so what
+[`close_locks`](@ref) and [`mode_faults`](@ref) find of such a core is not all
+that can run: it cannot be told whether the core is right.
+"""
+function unfollowed_jumps(assembly::AbstractString)
+    jumps = @NamedTuple{line::Int, instruction::String}[]
+    for (line, text) in enumerate(eachline(IOBuffer(assembly)))
+        for part in eachsplit(first(split(text, "//"; limit = 2)), ';')
+            jump = match(r"^\s*(?:jz|jnzd|jnz|j)\b(.*)", part)
+            (jump === nothing || occursin('#', jump[1])) && continue
+            push!(jumps, (; line, instruction = replace(strip(part), r"\s+" => " ")))
+        end
+    end
+    return jumps
+end
+
+# What cannot be followed in the cores that `aiecc` built in `workdir`, whose assembly
+# `close_locks_message` has written there, or `nothing`.
+function unfollowed_jumps_message(workdir)
+    for file in checked_code(workdir)
+        assembly = assembly_file(joinpath(workdir, file))
+        jumps = unfollowed_jumps(read(assembly, String))
+        isempty(jumps) || return "`$(first(jumps).instruction)` goes to an address from a register, line $(first(jumps).line) of $assembly"
+    end
+    return nothing
+end
+
+"""
     close_locks(assembly) -> Vector{@NamedTuple{cycles, first, second, line}}
 
 The pairs of lock instructions in the `assembly` of a core, as `llc` prints it,
@@ -194,7 +225,9 @@ end
 instructions keep their distance ([`close_locks`](@ref)), and that each
 instruction of the vector unit finds the mode it needs ([`mode_faults`](@ref)). A
 design that fails one is built again with `LOCK_FLAGS` or `MODE_FLAGS`, which
-cost it some cycles; it is an error if it still fails.
+cost it some cycles; it is an error if it still fails. A core with a jump that
+the checks do not follow ([`unfollowed_jumps`](@ref)) is built with both, and
+that code is kept: the flags leave out what was seen to break a core.
 """
 function checked_compile(mlir_file; workdir, peano, flags, kwargs...)
     built = aiecc_compile(mlir_file; workdir, peano, flags, kwargs...)
@@ -203,9 +236,10 @@ function checked_compile(mlir_file; workdir, peano, flags, kwargs...)
         close = close_locks_message(workdir, peano; flags = [flags; added])
         # The lock check has written the assembly of the cores.
         modes = mode_faults_message(workdir)
+        unfollowed = unfollowed_jumps_message(workdir)
         more = String[]
-        close === nothing || LOCK_FLAGS ⊆ added || append!(more, LOCK_FLAGS)
-        modes === nothing || MODE_FLAGS ⊆ added || append!(more, MODE_FLAGS)
+        (close === nothing && unfollowed === nothing) || LOCK_FLAGS ⊆ added || append!(more, LOCK_FLAGS)
+        (modes === nothing && unfollowed === nothing) || MODE_FLAGS ⊆ added || append!(more, MODE_FLAGS)
         if isempty(more)
             # Of a design that fails both checks, both is said.
             close === nothing || throw(CloseLocks(modes === nothing || !modes.wrong ? close : "$close; also, $(modes.message)"))
@@ -214,7 +248,7 @@ function checked_compile(mlir_file; workdir, peano, flags, kwargs...)
             (modes === nothing || !modes.wrong) && return built
             throw(WrongModes(modes.message))
         end
-        @debug "IRON: building the design again" close modes
+        @debug "IRON: building the design again" close modes unfollowed
         # Only the code of this build may be there to be checked.
         foreach(f -> startswith(f, OPTIMIZED_CODE) && rm(joinpath(workdir, f)), readdir(workdir))
         append!(added, more)

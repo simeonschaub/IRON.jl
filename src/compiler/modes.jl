@@ -214,4 +214,7 @@ Base.showerror(io::IO, err::WrongModes) = print(
 # builds: the namespace of the object cache, for the message of a `WrongModes`, and what
 # the record of the design of `key` is kept under (see `locks_key`).
 const MODES_NAMESPACE = "IRON/wrong-modes"
-modes_key(key) = ObjCache.keyhash(1, join(MODE_FLAGS, '\0'), key...)
+modes_key(key) = ObjCache.keyhash(1, MODES_CHECK, join(MODE_FLAGS, '\0'), key...)
+
+# The number of the check, counted up when it changes what it finds.
+const MODES_CHECK = 1

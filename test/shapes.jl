@@ -148,6 +148,19 @@ end
     @test loaded("\tmov\tcrupsmode, #0\n\tjl\t#f\n" * load * nop^8) == refused(["?"])
     @test loaded("\tmov\tcrupsmode, #0\n\tjl\t#f\n" * nop * load * "\tmov\tcrupsmode, #1\n" * nop^8) == refused(["?"])
     @test loaded("\tmov\tcrupsmode, #0\n" * load * nop * "\tmov\tcrupsmode, #1\n\tjl\t#f\n" * nop^8) == refused(["1"])
+    # A jump to an address from a register, as through the table of a `switch`, is
+    # not followed: such a core is built with the flags of both checks.
+    table = "core:\n\tlda\t p5, [p4, dj0]\n\tj\t p5\n" * nop^IRON.BRANCH_DELAY * ".LBB0_5:\n\tjnz\t r7, #.LBB0_5\n" * nop^8
+    @test IRON.unfollowed_jumps(table) == [(line = 3, instruction = "j p5")]
+    @test isempty(IRON.unfollowed_jumps("core:\n\tj\t#.LBB0_5\n\tjl\t#f\n\tjnzd\t r1, r2, #.LBB0_5 // j p5\n\tret\t lr\n"))
+    mktempdir() do dir
+        write(joinpath(dir, "peano-opted_core.ll"), "target triple = \"aie2p\"\n")
+        write(joinpath(dir, "peano-opted_core.s"), "core:\n\tnop\t\n")
+        @test IRON.unfollowed_jumps_message(dir) === nothing
+        write(joinpath(dir, "peano-opted_core.s"), table)
+        @test occursin("`j p5` goes to an address from a register, line 3 of", IRON.unfollowed_jumps_message(dir))
+    end
+    @test IRON.modes_key(("a",)) != IRON.ObjCache.keyhash(1, join(IRON.MODE_FLAGS, '\0'), "a")
     # Two intrinsics that are one instruction: which of them an instruction is cannot be told.
     both = call("I512.v16.acc64.srs") * call("I512.v32.acc32.srs")
     @test found("\t$(set(1))\n$wide\n", both) == [("vsrs.2x x3, cml1, s0, srssign1", nothing, ["1"])]
