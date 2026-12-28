@@ -1504,6 +1504,12 @@ if npu_present()
             @test near(y, layer(3, h2))
             alone = quiet(() -> @fuse BFloat16.(relu.(w[2] * h1 .+ b[2])))
             @test Array(alone) == Array(h2)
+            # A call that only collects its stages leaves nothing that a call which runs takes.
+            again!(h) = @fuse h .= BFloat16.(relu.(w[2] * h1 .+ b[2]))
+            fill!(h2, 0)
+            @test length(IRON.statements_of(again!, h2)) == 1 && iszero(Array(h2))
+            quiet(() -> again!(h2))
+            @test Array(h2) == Array(alone)
             IRON.empty_plans!()
         end
 
