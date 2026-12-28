@@ -61,6 +61,14 @@ Base.Experimental.@overlay FusedMethodTable @inline Broadcast.materialize!(dest:
 Base.Experimental.@overlay FusedMethodTable @inline Base.copy(op::Operation) = value_of(op)
 Base.Experimental.@overlay FusedMethodTable @inline Base.copyto!(dest::NPUArray, op::Operation) = fuse_store!(dest, op)
 
+# The names that `@fastmath` writes are the functions without it, but for those that the vector
+# unit approximates (`src/device/fastmath.jl`): an expression is planned the same with it.
+for (f, fast) in Base.FastMath.fast_op
+    (f in (:tanh, :exp, :exp2) || !isdefined(Base, f)) && continue
+    @eval Base.Experimental.@overlay FusedMethodTable @inline Broadcast.broadcasted(::typeof(Base.FastMath.$fast), args...) =
+        Broadcast.broadcasted(Base.$f, args...)
+end
+
 # The functions of an operation that its cores compute with it (see
 # `IRON.computes`), of the array that holds its result or of the operation itself.
 const Computed{T, N} = Union{NPUArray{T, N}, Operation{T, N}}
@@ -70,6 +78,8 @@ const Computed{T, N} = Union{NPUArray{T, N}, Operation{T, N}}
 @noinline other_dims(f, x) = PROGRAM_RESULT[]
 Base.Experimental.@overlay FusedMethodTable @inline Base.sum(x::Computed{<:Any, 2}; dims = :) = column_value(sum, x, dims)
 Base.Experimental.@overlay FusedMethodTable @inline Base.maximum(x::Computed{<:Any, 2}; dims = :) = column_value(maximum, x, dims)
+Base.Experimental.@overlay FusedMethodTable @inline Base.FastMath.maximum_fast(x::Computed{<:Any, 2}; dims = :) =
+    column_value(maximum, x, dims)
 Base.Experimental.@overlay FusedMethodTable @inline layernorm(x::Computed{T, 2}; eps::Real = 1.0f-5) where {T <: AbstractFloat} =
     fuse_value(keyworded(layernorm, (; eps = Float32(eps)), x), T, Val(2))
 

@@ -663,6 +663,14 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vfma), 
     return push_result!(block, arith.addi(product, c; result, location = loc(kc.ctx)))
 end
 
+# The approximations of `@fastmath` (`src/device/fastmath.jl`).
+for (f, op) in ((:unit_tanh, "aievec.tanh"), (:unit_exp2, "aievec.exp2"))
+    @eval emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof($f), ops) = push_result!(
+        block,
+        create_op($op, loc(kc.ctx); operands = IR.Value[lookup!(kc, block, ops[1])], results = IR.Type[mlir_type(kc.ctx, T)]),
+    )
+end
+
 # --- negation, roots ------------------------------------------------------------
 
 # `arith.negf` is the vector unit's negation of an accumulator for these float

@@ -667,6 +667,15 @@ if npu_present()
                 got = reduce(vcat, only(on_lanes(((x, y) -> f(x),), N, part, part)) for part in map(collect, Iterators.partition(x, 1024)))
                 @test places(got, exact, x, low, high) < 1
             end
+            # The approximations of `@fastmath`, in relative terms: a unit in the last place is
+            # between 2^-8 and 2^-7 of the value.
+            for N in (16, 32), (f, exact, limit, error) in (
+                        (x -> @fastmath(tanh(x)), tanh, Inf, 0.082), (x -> @fastmath(exp2(x)), exp2, 126, 0.062),
+                        (x -> @fastmath(exp(x)), exp, 10, 0.086), (x -> @fastmath(exp(x)), exp, 86, 0.36),
+                    )
+                got = reduce(vcat, only(on_lanes(((x, y) -> f(x),), N, part, part)) for part in map(collect, Iterators.partition(x, 1024)))
+                @test all(abs(g / exact(big(v)) - 1) < error for (g, v) in zip(got, x) if 0 < abs(v) <= limit)
+            end
             x = BFloat16[0, -0.0, Inf, -Inf, NaN, 1.0f-39, -1.0f-39, -1, 1, 200, -200, 2, 2, 2, 2, 2]
             fs = ((x, y) -> log(x), (x, y) -> tanh(x), (x, y) -> IRON.logistic(x), (x, y) -> exp(x))
             got = on_lanes(fs, 16, x, x; stack_size = 12288)

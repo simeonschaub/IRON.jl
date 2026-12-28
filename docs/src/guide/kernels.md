@@ -240,6 +240,22 @@ which would take several times as long: convert to `Float32` lanes for more. The
 take 32 lanes in the time of 16. A function of 32 `BFloat16` lanes that is computed
 as `Float32` is computed in two halves.
 
+`@fastmath` makes `tanh`, `exp` and `exp2` of `BFloat16` lanes the approximations that the
+vector unit has instructions for, right to about four bits:
+
+```julia
+@fastmath c .= tanh.(a)
+```
+
+| `@fastmath` | relative error | 1024 elements, NPU2 (Strix) | without `@fastmath` |
+|:------------|:---------------|:---------------------------|:--------------------|
+| `tanh` | 8.2%, 1.8% beyond one | 137 cycles | 3365 cycles |
+| `exp` | 8.6% up to 10 in magnitude, 36% up to 87 | 111 cycles | 2533 cycles |
+| `exp2` | 6.2% | 137 cycles | 2376 cycles |
+
+It changes no other function of a vector and none of a number. A `sigmoid` or a softmax gets
+no coarse version by it: write one with these functions where four bits are enough.
+
 Three things differ from the host:
 
 - The negation of a zero is a positive zero, so nothing here gives a negative

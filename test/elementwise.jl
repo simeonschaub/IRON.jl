@@ -429,6 +429,18 @@ const ACTIVATIONS = (
         @test products == count("vector.fma", lanewise(f, BFloat16, 32)) < count("vector.fma", lanewise(f, Float32, 16))
     end
 
+    # `@fastmath` takes the instructions of the vector unit, two for 32 lanes, and is
+    # nothing else for other functions and for numbers.
+    for (f, op, N) in Iterators.product((x -> @fastmath(tanh(x)), x -> @fastmath(exp(x)), x -> @fastmath(exp2(x))), (r"aievec.(tanh|exp2)",), (16, 32))
+        @test count(op, lanewise(f, BFloat16, N)) == N ÷ 16
+    end
+    @test lanewise(x -> @fastmath(tanh(x)), Float32, 16) == lanewise(tanh, Float32, 16)
+    @test lanewise(x -> @fastmath(max(x^2 + x, 1)), BFloat16, 32) == lanewise(x -> max(x^2 + x, 1), BFloat16, 32)
+    for T in (Float32, BFloat16)
+        @test elementwise(x -> @fastmath(exp(x) * x - 2x / 3), T) == elementwise(x -> exp(x) * x - 2x / 3, T)
+        @test elementwise(x -> @fastmath(x < 1 ? x^2 : -x), T) == elementwise(x -> x < 1 ? x^2 : -x, T)
+    end
+
     # On the host `IRON.erf` is the same polynomials in `Float64`.
     for x in (-4.0, -1.2, -0.3, 0.0, 1.0e-9, 0.5, 0.999, 1.0, 1.7, 3.5, 3.7, Inf)
         @test isapprox(IRON.erf(x), SpecialFunctions.erf(x); atol = 2.0e-6, rtol = 2.0e-6)
