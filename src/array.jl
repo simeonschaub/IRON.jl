@@ -10,6 +10,13 @@
 # handle to it, its column-major storage mapped straight into host memory so the
 # contents can be synced each way.
 
+# What is past the end of an array, for the tiles that reach there: of the memory
+# of an `NPUArray`, and of the loads of a tile kernel, which document it as
+# `nt.PaddingMode` (`src/tile/language.jl`).
+module PaddingMode
+    @enum T Undetermined = 0 Zero = 1 NegZero = 2 Nan = 3 PosInf = 4 NegInf = 5
+end
+
 """
     NPUArray{T,N} <: AbstractGPUArray{T,N}
 
@@ -45,6 +52,17 @@ That is so of the buffer: an array and its `reshape`s have defined contents
 together, whichever of them a launch was to store into and whenever the
 `reshape` was made.
 
+An array can have memory for more than its elements, so that a launch whose
+tiles reach past its end takes it as it is and not a copy of it:
+`NPUArray(A; memory = dims)` and `NPUArray{T}(undef, dims...; memory = dims)` make
+an array of the size of `A`, or of `dims`, in memory of the dimensions `memory`,
+each at least the array's and the first a whole number of 32-bit words. The
+memory past the elements holds what the keyword `padding` says, a member of
+`nt.PaddingMode` (`nt.PaddingMode.Zero` by default, and with `Undetermined`
+anything), and keeps holding it: the host's functions write the elements only.
+Launches work on any array, and [`IRON.memory_size`](@ref) and
+[`IRON.padding`](@ref) say what an array has.
+
 The NPU uses the memory of the system, so an `NPUArray` can also be made of the
 memory of a page-aligned `Array` without a copy: see
 [`unsafe_wrap(NPUArray, A)`](@ref Base.unsafe_wrap(::Type{NPUArray}, ::Array))
@@ -55,15 +73,22 @@ mutable struct NPUArray{T, N} <: AbstractGPUArray{T, N}
     # them (see `rotate!`).
     shared::SharedBuffer
     # The host's array of the buffer's memory: over the mapping of the buffer
-    # (own = false), or over the memory of `host`, which it keeps.
+    # (own = false), or over the memory of `host`, which it keeps. It is larger
+    # than the array if that has memory for more than its elements, which are
+    # then its first ones in every dimension (see `elements`).
     data::Array{T, N}
+    # The size of the array.
+    const dims::Dims{N}
+    # What the memory past the elements holds.
+    const padding::PaddingMode.T
     # The `Array` that `unsafe_wrap` was given, also in a `reshape`; `nothing` for a
     # buffer that IRON allocated. If the user resizes it, `data` stays as it is.
     const host::Union{Nothing, Array{T}}
     # The other buffer of a plan's array that has two, to write one while a run
     # still uses the other (see `rotate!`); `nothing` until it is needed.
     spare::Union{Nothing, NPUArray{T, N}}
-    NPUArray{T, N}(shared::SharedBuffer, data::Array{T, N}, host = nothing) where {T, N} = new{T, N}(shared, data, host, nothing)
+    NPUArray{T, N}(shared::SharedBuffer, data::Array{T, N}, host = nothing, dims::Dims{N} = size(data), padding::PaddingMode.T = PaddingMode.Zero) where {T, N} =
+        new{T, N}(shared, data, dims, padding, host, nothing)
 end
 NPUArray{T, N}(bo, data::Array{T, N}) where {T, N} = NPUArray{T, N}(SharedBuffer(bo), data)
 
@@ -153,16 +178,79 @@ function check_defined(a::NPUArray)
     )
 end
 
-function NPUArray(A::AbstractArray{T, N}) where {T, N}
-    a = _npu_empty(T, size(A))
-    copyto!(a.data, A)
+function NPUArray(A::AbstractArray{T, N}; memory = nothing, padding = PaddingMode.Zero) where {T, N}
+    a = NPUArray{T}(undef, size(A); memory, padding)
+    copyto!(elements(a), A)
     host_wrote!(a)
     return a
 end
 
-NPUArray{T}(u::UndefInitializer, dims::Integer...) where {T} = NPUArray{T}(u, map(Int, dims))
+NPUArray{T}(u::UndefInitializer, dims::Integer...; kwargs...) where {T} = NPUArray{T}(u, map(Int, dims); kwargs...)
 
-NPUArray{T}(::UndefInitializer, dims::Dims) where {T} = _npu_empty(T, dims)
+function NPUArray{T}(::UndefInitializer, dims::Dims{N}; memory = nothing, padding = PaddingMode.Zero) where {T, N}
+    memory === nothing && padding === PaddingMode.Zero && return _npu_empty(T, dims)
+    return with_memory(T, dims, memory === nothing ? dims : memory, checked_padding(T, padding))
+end
+
+# --- arrays with memory for more than their elements -----------------------------
+
+# The padding mode `mode`, if an array of `T` has it.
+function checked_padding(::Type{T}, mode) where {T}
+    mode isa PaddingMode.T || throw(
+        ArgumentError("`padding` is a member of `nt.PaddingMode`, such as `nt.PaddingMode.Zero`, and not $(repr(mode))")
+    )
+    padding_value(T, Symbol(mode)) === nothing && throw(ArgumentError("an array of $T has no padding of the mode `$mode`, which is for floats"))
+    return mode
+end
+
+# An array of the size `dims` in memory of the dimensions `memory`, whose padding
+# is filled as `padding` says; its elements are not defined.
+function with_memory(::Type{T}, dims::Dims{N}, memory, padding::PaddingMode.T) where {T, N}
+    (memory isa Tuple{Vararg{Integer}} && length(memory) == N) || throw(
+        ArgumentError("`memory` is the dimensions of the memory, one for each of the array's $N, and not $(repr(memory))")
+    )
+    memory = map(Int, memory)::Dims{N}
+    all(map(>=, memory, dims)) || throw(
+        ArgumentError("the memory of an array is at least its size in every dimension, and $memory is not for an array of size $dims")
+    )
+    (memory == dims || (memory[1] * sizeof(T)) % 4 == 0) || throw(
+        ArgumentError(
+            "the first dimension of the memory is a whole number of 32-bit words, which the NPU moves, \
+            and $(memory[1]) elements of $T are $(memory[1] * sizeof(T)) bytes"
+        )
+    )
+    whole = _npu_empty(T, memory)
+    a = NPUArray{T, N}(whole.shared, whole.data, nothing, dims, padding)
+    if memory != dims && padding !== PaddingMode.Undetermined
+        # The elements are written before they are read, so this defines nothing.
+        fill!(a.data, padding_value(T, Symbol(padding)))
+        host_wrote!(a)
+    end
+    return a
+end
+
+# Whether `a` has memory for more than its elements.
+has_padding(a::NPUArray) = size(a.data) != a.dims
+
+"""
+    IRON.memory_size(a::NPUArray) -> Dims
+
+The dimensions of the memory of `a`: its size, unless it was made with the
+keyword `memory` (see [`NPUArray`](@ref)).
+"""
+memory_size(a::NPUArray) = size(a.data)
+
+"""
+    IRON.padding(a::NPUArray)
+
+What the memory of `a` past its elements holds, as a member of `nt.PaddingMode`
+(see [`NPUArray`](@ref)).
+"""
+padding(a::NPUArray) = a.padding
+
+# The elements of `a` in the host's array of its memory: that array, or its first
+# ones in every dimension.
+elements(a::NPUArray) = has_padding(a) ? view(a.data, map(Base.OneTo, a.dims)...) : a.data
 
 # Allocate a buffer shaped like a kernel tile, the common case for a design output.
 NPUArray{T}(u::UndefInitializer, ::Type{Tile{T, Dims}}) where {T, Dims} =
@@ -314,9 +402,11 @@ from the device, and after writing it, sync with `IRON.on_host(identity, a; read
 = false)` before a launch. [`IRON.on_host`](@ref) does both around a function
 and is the way to prefer; both also wait for the launches that use `a`, which
 may still be running. The `Array` is not to be used after `a` and its
-`reshape`s are dropped.
+`reshape`s are dropped. For an array with memory for more than its elements
+(see [`NPUArray`](@ref)) it is all of that memory, of the size
+[`IRON.memory_size`](@ref)`(a)`, with the padding that is to stay as it is.
 """
-Base.unsafe_wrap(::Type{Array}, a::NPUArray) = reshape(a.data, size(a))
+Base.unsafe_wrap(::Type{Array}, a::NPUArray) = reshape(a.data, size(a.data))
 
 """
     buffer(a::NPUArray) -> XRT.XRTWrap.BO
@@ -338,7 +428,7 @@ end
 # --- AbstractArray interface -------------------------------------------------
 # `eltype`, `ndims` and `length` come from `AbstractGPUArray{T,N} <: AbstractArray`.
 
-Base.size(a::NPUArray) = size(a.data)
+Base.size(a::NPUArray) = a.dims
 Base.IndexStyle(::Type{<:NPUArray}) = IndexLinear()
 
 # Scalar access keeps the host mapping coherent with the device: a read waits for
@@ -349,7 +439,7 @@ function Base.getindex(a::NPUArray, i::Int)
     GPUArraysCore.assertscalar("getindex")
     check_host_access()
     host_read!(a)
-    return GC.@preserve a @inbounds a.data[i]
+    return GC.@preserve a @inbounds elements(a)[i]
 end
 
 function Base.setindex!(a::NPUArray{T}, v, i::Int) where {T}
@@ -358,13 +448,15 @@ function Base.setindex!(a::NPUArray{T}, v, i::Int) where {T}
     check_host_access()
     host_write!(a)
     check_defined(a)
-    @inbounds a.data[i] = convert(T, v)
+    @inbounds elements(a)[i] = convert(T, v)
     host_wrote!(a)
     return a
 end
 
-Base.similar(a::NPUArray{T}) where {T} = NPUArray{T}(undef, size(a))
-Base.similar(a::NPUArray, ::Type{S}) where {S} = NPUArray{S}(undef, size(a))
+# Of the same element type and size, an array has the memory and the padding of `a`.
+Base.similar(a::NPUArray{T}) where {T} =
+    has_padding(a) ? with_memory(T, size(a), memory_size(a), a.padding) : NPUArray{T}(undef, size(a))
+Base.similar(a::NPUArray, ::Type{S}) where {S} = S === eltype(a) ? similar(a) : NPUArray{S}(undef, size(a))
 Base.similar(a::NPUArray, ::Type{S}, dims::Dims) where {S} = NPUArray{S}(undef, dims)
 Base.similar(::Type{<:NPUArray{T}}, dims::Dims) where {T} = NPUArray{T}(undef, dims)
 
@@ -373,13 +465,29 @@ Base.similar(::Type{<:NPUArray{T}}, dims::Dims) where {T} = NPUArray{T}(undef, d
 
 An `NPUArray` of the same buffer with the dimensions `dims`, as `reshape` of an
 `Array` shares its memory: writing either writes both. Nothing is computed or
-moved, so a function under [`@fuse`](@ref) may reshape its arrays.
+moved, so a function under [`@fuse`](@ref) may reshape its arrays. An array
+with memory for more than its elements (see [`NPUArray`](@ref)) keeps its
+dimensions up to the last one that has more memory, and those after it are
+reshaped: with more memory in the first dimension only, `(R, H, C, N)` becomes
+`(R, H * C, N)`.
 """
 function Base.reshape(a::NPUArray{T}, dims::Dims{N}) where {T, N}
     prod(dims) == length(a) || throw(
         DimensionMismatch("an array of size $(size(a)) cannot be reshaped to $dims")
     )
-    return NPUArray{T, N}(a.shared, reshape(a.data, dims), a.host)
+    has_padding(a) || return NPUArray{T, N}(a.shared, reshape(a.data, dims), a.host)
+    # The elements stay where they are if the dimensions up to the last one with
+    # more memory than elements do: those after it are as many elements as
+    # before, in the same order.
+    memory = memory_size(a)
+    n = findlast(d -> memory[d] != size(a, d), 1:ndims(a))::Int
+    (N >= n && dims[1:n] == size(a)[1:n]) || throw(
+        ArgumentError(
+            "this $(Base.invokelatest(summary, a)::String) has memory of the size $(memory_size(a)), in which its \
+            elements are not next to each other, so it cannot be reshaped to $dims: copy it with `NPUArray(Array(a))`"
+        )
+    )
+    return NPUArray{T, N}(a.shared, reshape(a.data, (memory[1:n]..., dims[(n + 1):N]...)), a.host, dims, a.padding)
 end
 
 # --- host <-> device transfer ------------------------------------------------
@@ -392,7 +500,7 @@ Copy an NPU-resident buffer back to a host `Array`.
 function Base.Array(a::NPUArray)
     check_host_access()
     host_read!(a)
-    return GC.@preserve a copy(a.data)
+    return GC.@preserve a Array(elements(a))
 end
 Base.collect(a::NPUArray) = Array(a)
 
@@ -401,7 +509,7 @@ Base.collect(a::NPUArray) = Array(a)
 function Base.copyto!(dst::Array, src::NPUArray)
     check_host_access()
     host_read!(src)
-    GC.@preserve src copyto!(dst, src.data)
+    GC.@preserve src copyto!(dst, elements(src))
     return dst
 end
 Base.copyto!(dst::AbstractArray, src::NPUArray) = copyto!(dst, Array(src))
@@ -410,7 +518,7 @@ function Base.copyto!(dst::NPUArray, src::Array)
     check_host_access()
     host_write!(dst)
     length(src) == length(dst) || check_defined(dst)
-    copyto!(dst.data, src)
+    copyto!(elements(dst), src)
     undefine!(dst, nothing)
     host_wrote!(dst)
     return dst
@@ -430,7 +538,8 @@ Without `read`, `data` holds what the host last had of the array, and writing a
 part of it can undo what the NPU stored next to it, so that is for an array that
 `f` writes whole, or that the NPU does not store into; such an array may be one
 without defined contents, which it has after `f` with `write`.
-`data` is not to be used after `f` returns. For an `Array`, `f` is called with
+`data` is not to be used after `f` returns. Of an array with memory for more
+than its elements, `data` is a view of the elements. For an `Array`, `f` is called with
 the array itself, so that code written for either runs on both.
 """
 function on_host(f, a::NPUArray; read::Bool = true, write::Bool = true)
@@ -445,7 +554,7 @@ function on_host(f, a::NPUArray; read::Bool = true, write::Bool = true)
     # `data` is of the buffer's memory, which `a` frees.
     return GC.@preserve a begin
         result = try
-            f(unsafe_wrap(Array, a))
+            f(elements(a))
         finally
             write && host_wrote!(a)
         end
@@ -460,10 +569,16 @@ on_host(f, a::Array; read::Bool = true, write::Bool = true) = f(a)
 function Base.fill!(a::NPUArray{T}, v) where {T}
     check_host_access()
     host_write!(a)
-    fill!(a.data, convert(T, v))
+    fill!(elements(a), convert(T, v))
     undefine!(a, nothing)
     host_wrote!(a)
     return a
+end
+
+function Base.summary(io::IO, a::NPUArray)
+    invoke(summary, Tuple{IO, AbstractArray}, io, a)
+    has_padding(a) && print(io, " in memory of ", Base.dims2string(memory_size(a)), " (", a.padding, ")")
+    return nothing
 end
 
 # Displaying follows the GPUArrays convention: copy to the host once and let Base
@@ -489,7 +604,7 @@ Base.show_vector(io::IO, a::NPUArray, args...) = Base.show_vector(io, Array(a), 
 struct KernelAdaptor end
 
 Adapt.adapt_storage(::KernelAdaptor, a::NPUArray{T, N}) where {T, N} =
-    Tile{T, Tuple{size(a)...}}
+    Tile{T, Tuple{memory_size(a)...}}
 
 """
     kernelconvert(x)

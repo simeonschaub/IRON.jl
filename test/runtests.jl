@@ -8,6 +8,7 @@
     include("design.jl")
     include("tools.jl")
     include("array.jl")
+    include("padded.jl")
     include("kernels.jl")
     include("microfloats.jl")
     include("vectors.jl")

@@ -48,6 +48,11 @@ struct Constant{T, V} end
 Constant(x) = Constant{Core.Typeof(x), x}()
 Base.getindex(::Constant{T, V}) where {T, V} = V
 
+# The module is IRON's (see `src/array.jl`), whose arrays have a mode as well. Its
+# docstring is resolved in it.
+using ..IRON: PaddingMode
+@eval PaddingMode import ..NPUTile as nt
+
 """
     nt.PaddingMode
 
@@ -61,11 +66,7 @@ The host pads: an array that does not hold whole tiles is copied to one that
 does, filled with the value of the mode. So the loads that a launch makes of
 one array have one mode.
 """
-module PaddingMode
-    # The docstring of this module is resolved in it.
-    import ..nt
-    @enum T Undetermined = 0 Zero = 1 NegZero = 2 Nan = 3 PosInf = 4 NegInf = 5
-end
+PaddingMode
 
 # `nt.eachtile`'s result: tiles of `Shape` whose origins are `Step` elements
 # apart, loaded with the padding mode `Padding`, with an `Edge` for every

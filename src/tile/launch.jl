@@ -754,7 +754,7 @@ function submit_launch!(launch::TileLaunch, arrays::Vector{NPUArray}, floats::Ve
             if launch.loads[b]
                 host_read!(a)
                 host_write!(stand_in)
-                copy_corner!(stand_in.data, a.data)
+                copy_corner!(stand_in.data, elements(a))
                 host_wrote!(stand_in)
             end
             uses[b] = ArrayUse(stand_in, reads, launch.stores[b])
@@ -767,7 +767,7 @@ function submit_launch!(launch::TileLaunch, arrays::Vector{NPUArray}, floats::Ve
     for (b, a) in enumerate(arrays)
         stand_in = launch.padded[b]
         (stand_in === nothing || !launch.stores[b]) && continue
-        from, to = stand_in.data, a.data
+        from, to = stand_in.data, elements(a)
         defer_host!(stand_in, a; reason = LAUNCH_FAILED) do
             copy_corner!(to, from)
         end
