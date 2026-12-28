@@ -769,6 +769,12 @@ end
     for f in (() -> stops!(false), () -> mul!(y, W, x), () -> (y .= pass_relu.(MatMul(W, x))))
         @test length(statements_of(f)) == 1 && y.shared.undefined == "a failed launch"
     end
+    # In a dry run the lists are those of the dry run, which records them.
+    seen = Ref{Any}(nothing)
+    design = IRON.SharedDesign(() -> (seen[] = IRON.stage_lists(() -> (mul!(y, W, x); @test IRON.dry_run()))); compiling = nothing)
+    @test isempty(seen[]) && length(design.tiles.kernels) == 1 && y.shared.undefined == "a failed launch"
+    # A stage that is stored outside of a fused function is none of one.
+    @test_throws "`mul!` is no function defined with `@fuse`" IRON.fused_code(mul!, y, W, x)
     IRON.undefine!(y, nothing)
     @test_throws "it stops" statements_of(() -> stops!(true))
     @test y.shared.undefined === nothing

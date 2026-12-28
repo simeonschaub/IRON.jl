@@ -83,11 +83,13 @@ struct PlanTexts
     texts::Vector{String}
     lock::ReentrantLock
 end
-# What `fused_code` finds out by a call of a fused function: the function that
+# What `fused_code` finds out by a call of `f`, a fused function: the function that
 # is compiled and its arguments. Nothing else of the function runs.
 struct CodeQuery
+    f::Any
     asked::Base.RefValue{Any}
 end
+CodeQuery(f) = CodeQuery(f, Ref{Any}(nothing))
 
 """
     LaunchScope(; design = nothing, strict = false, options = PlanOptions(), instead = nothing)

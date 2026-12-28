@@ -101,12 +101,16 @@ The code of the function `f` defined with [`@fuse`](@ref) for arguments like
 are the IR before and after the pass and the stages, as text.
 """
 function fused_code(f, args...)
-    query = CodeQuery(Ref{Any}(nothing))
+    query = CodeQuery(f)
     Base.ScopedValues.with(() -> f(args...), SCOPE => LaunchScope(SCOPE[]; instead = query))
-    query.asked[] === nothing && error("IRON: `$f` is no function defined with `@fuse` whose arguments have names")
+    query.asked[] === nothing && no_fused_function(query)
     g, given = query.asked[]
     return compiled_code(code_slot(Tuple{Core.Typeof(g), types_of(given)}), g, given)
 end
+
+no_fused_function(query::CodeQuery) = error("IRON: `$(query.f)` is no function defined with `@fuse` whose arguments have names")
+# A stage that is stored outside of a fused function, as by `mul!`.
+take_list!(query::CodeQuery, ::Recorder) = no_fused_function(query)
 
 # The call of the compiled code, with its type known.
 @inline call_compiled(call::C, f::F, r::Recorder, args::Tuple) where {C, F} = call(f, r, 0, args)

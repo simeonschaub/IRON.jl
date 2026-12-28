@@ -26,10 +26,14 @@ Call `f(args...)` without launching anything, and return the lists that its fuse
 functions and stores make, each as its stages, `(destination, expression)`. It
 needs no device: new arrays are arrays of the host. Nothing is stored into any
 array, and one that could not be read before cannot be read after.
+
+In the dry run of an [`IRON.SharedDesign`](@ref) the lists are those of the dry run,
+which records them for the design, and the result is empty.
 """
 function stage_lists(f, args...)
     lists = StageLists()
-    Base.ScopedValues.with(() -> f(args...), SCOPE => LaunchScope(SCOPE[]; instead = lists))
+    scope = SCOPE[].instead isa DryRun ? SCOPE[] : LaunchScope(SCOPE[]; instead = lists)
+    Base.ScopedValues.with(() -> f(args...), SCOPE => scope)
     return lists.lists
 end
 
