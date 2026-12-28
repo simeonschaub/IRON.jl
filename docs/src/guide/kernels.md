@@ -210,7 +210,7 @@ except for the sign of a zero.
 | `muladd`, `fma`, `evalpoly` | a product that starts from the third operand | one multiply-accumulate |
 | `inv`, `x / y` | Newton's iteration and a product, 3e-7; a quotient by a number is one product | as `Float32` |
 | `inverse_sqrt` | the core's instruction for one number, lane after lane; 2e-7 | as `Float32` |
-| `sqrt` | `x * inverse_sqrt(x)`, 5e-7; a NaN for a negative `x` | two multiply-accumulates with it, 16 lanes |
+| `sqrt` | `x * inverse_sqrt(x)`, 5e-7; a NaN for a negative `x` | two multiply-accumulates with it, 16 lanes, or 32 in two halves |
 | `round`, `floor`, `ceil`, `trunc` | the rounding of the unit's adder, `(abs(x) + 2^23) - 2^23`, corrected by one; exact | as `Float32` |
 | `round(Int32, x)` and the like, `Vec{16,Int32}(x)`, `Vec{16,Float32}(n)` | the core compiler's conversion, lane after lane; exact | to and from `Int16`, 16 or 32 lanes |
 | `exp`, `exp2` | a polynomial and a power of two from the bits, 1.2e-5 | the same in one limb, within a last place, 16 or 32 lanes |

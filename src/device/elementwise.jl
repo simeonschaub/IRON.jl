@@ -469,8 +469,11 @@ by_halves(f::F, xs::Vec{32}...) where {F} =
 # The vector unit computes in `Float32` whatever it does to `BFloat16` lanes, and
 # rounds the result. These are computed there the same way, 16 lanes at a time, which
 # is what a vector of `Float32` has.
-as_float32(f::F, xs::Vec{N, BFloat16}...) where {F, N} =
-    by_halves((lanes...) -> Vec{16, BFloat16}(f(map(Vec{16, Float32}, lanes)...)), xs...)
+function as_float32(f::F, xs::Vec{N, BFloat16}...) where {F, N}
+    N in (16, 32) || return vrejected(Vec{N, BFloat16}, width_message, Val(f))
+    return by_halves((lanes...) -> Vec{16, BFloat16}(f(map(Vec{16, Float32}, lanes)...)), xs...)
+end
+width_message(V, f) = "`$f` of BFloat16 lanes takes 16 or 32 of them, and is not for $V"
 for f in (:inv, :exp, :exp2, :tanh, :round, :floor, :ceil, :trunc)
     @eval Base.$f(x::Vec{N, BFloat16}) where {N} = as_float32($f, x)
 end
@@ -493,6 +496,7 @@ function Base.sqrt(x::Vec{16, BFloat16})
     is_zero, is_infinite = veq(bits & I(infinity), zero(I)), veq(bits, I(infinity))
     return vselect(is_infinite, x, vselect(is_zero, x, root))
 end
+Base.sqrt(x::Vec{32, BFloat16}) = by_halves(sqrt, x)
 Base.sqrt(x::Vec{N, BFloat16}) where {N} = as_float32(sqrt, x)
 
 """

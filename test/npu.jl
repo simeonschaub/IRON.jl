@@ -135,6 +135,13 @@ function walks_tiles!(a::Tile{Int32, Tuple{64, 4}}, b::Tile{Int32, Tuple{64, 4}}
     for j in 7:8, i in 1:16:(16 * (j - 6))
         vstore!(vload(V, a, i, j - 4), o, i, j)
     end
+    # As often as the core reads from `b`: twice, and not at all.
+    for k in 0:(n - 2)
+        vstore!(vload(V, a, 16k + 1, 2), o, 16k + 33, 7)
+    end
+    for k in 0:(n - 4)
+        vstore!(vload(V, a, 16k + 1, 2), o, 16k + 1, 1)
+    end
     return nothing
 end
 function walked_tiles(a, b)
@@ -149,6 +156,7 @@ function walked_tiles(a, b)
     o[33:48, 6] += b[33:48, 2]
     o[1:16, 7] = a[1:16, 3]
     o[1:32, 8] = a[1:32, 4]
+    o[33:64, 7] = a[1:32, 2]
     return o
 end
 
@@ -683,6 +691,16 @@ if npu_present()
             @test got[2][[1:4; 10:11]] == [0, 0, 1, -1, 1, -1]
             @test got[3][[1:3; 10]] == [0.5, 0.5, 1, 1] && 0 < got[3][4] < 1.0e-36
             @test got[4][1:2] == [1, 1] && 0 < got[4][4] < 1.0e-36 && isfinite(got[4][3])
+            # A NaN gives a NaN, and an infinity the limit or the value at the end of the range.
+            x = repeat(BFloat16[NaN, -NaN, Inf, -Inf], 8)
+            for N in (16, 32), (f, above, below) in (
+                        (exp, >(1.6f38), <(1.0f-36)), (exp2, >(1.6f38), <(1.0f-36)), (log, ==(Inf), isnan), (tanh, ==(1), ==(-1)),
+                        (IRON.logistic, ==(1), <(1.0f-36)), (NNlib.swish, ==(Inf), v -> -1.0f-35 < v < 0),
+                        (NNlib.gelu_tanh, ==(Inf), v -> -1.0f-36 < v < 0), (sqrt, ==(Inf), isnan),
+                    )
+                got = reshape(only(on_lanes(((x, y) -> f(x),), N, x, x)), 4, :)
+                @test all(isnan, got[1:2, :]) && all(above, got[3, :]) && all(below, got[4, :])
+            end
         end
 
         @testset "errors of Float32 lanes over the range of the guide's table" begin

@@ -429,12 +429,24 @@ const ACTIVATIONS = (
         @test products == count("vector.fma", lanewise(f, BFloat16, 32)) < count("vector.fma", lanewise(f, Float32, 16))
     end
 
+    # The root of 32 lanes is that of 16 twice, and not that of `Float32` lanes.
+    @test count("vector.fma", lanewise(sqrt, BFloat16, 32)) == 2 * count("vector.fma", lanewise(sqrt, BFloat16, 16))
+    for f in (exp, tanh, sqrt, log2), N in (8, 64)
+        @test_throws "takes 16 or 32 of them, and is not for Vec{$N, BFloat16}" lanewise(f, BFloat16, N)
+    end
+    # No approximation of the vector unit where nobody asks for one.
+    for f in (ACTIVATIONS..., NNlib.sigmoid, NNlib.sigmoid_fast, NNlib.tanh_fast), N in (16, 32)
+        @test !occursin(r"aievec.(tanh|exp2)", lanewise(f, BFloat16, N))
+    end
+
     # `@fastmath` takes the instructions of the vector unit, two for 32 lanes, and is
     # nothing else for other functions and for numbers.
     for (f, op, N) in Iterators.product((x -> @fastmath(tanh(x)), x -> @fastmath(exp(x)), x -> @fastmath(exp2(x))), (r"aievec.(tanh|exp2)",), (16, 32))
         @test count(op, lanewise(f, BFloat16, N)) == N ÷ 16
     end
-    @test lanewise(x -> @fastmath(tanh(x)), Float32, 16) == lanewise(tanh, Float32, 16)
+    for (fast, f) in ((x -> @fastmath(tanh(x)), tanh), (x -> @fastmath(exp(x)), exp), (x -> @fastmath(exp2(x)), exp2))
+        @test lanewise(fast, Float32, 16) == lanewise(f, Float32, 16)
+    end
     @test lanewise(x -> @fastmath(max(x^2 + x, 1)), BFloat16, 32) == lanewise(x -> max(x^2 + x, 1), BFloat16, 32)
     for T in (Float32, BFloat16)
         @test elementwise(x -> @fastmath(exp(x) * x - 2x / 3), T) == elementwise(x -> exp(x) * x - 2x / 3, T)

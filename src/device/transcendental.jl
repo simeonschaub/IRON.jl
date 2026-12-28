@@ -821,7 +821,8 @@ short_constant(like::Vec{N}, x::Float32) where {N} = bf16_constant(zero(Vec{N, F
 short_limited(x::ShortLanes, low::Float32, high::Float32) =
     min(max(x, short_constant(x, low)), short_constant(x, high))
 
-# The two limbs of `x`, the second by one multiply-accumulate.
+# The two limbs of `x`, as `bf16_limbs` gives them, but with a multiply-accumulate in
+# place of the difference, which takes the unit's adder two instructions for 32 lanes.
 function short_limbs(x::Vec{N, Float32}) where {N}
     high = Vec{N, BFloat16}(x)
     return high, Vec{N, BFloat16}(bf16_muladd(high, short_constant(x, -1.0f0), x))
@@ -833,25 +834,25 @@ function short_scaled(x::ShortLanes, y::Vec{N, Float32}) where {N}
     return bf16_muladd(low, x, bf16_muladd(high, x, zero(y)))
 end
 
-# Horner's rule from `p` on for the coefficients `c`, from the highest down: with
-# one limb of each factor, and in the last `Long` steps with two.
-short_horner(p::Vec{N, Float32}, f, low, long::Val{Long}, c::Tuple{}) where {N, Long} = p
-function short_horner(p::Vec{N, Float32}, f, low, long::Val{Long}, c::Tuple) where {N, Long}
-    next = zero(p) + c[1]
-    if length(c) > Long
-        p = bf16_muladd(Vec{N, BFloat16}(p), f, next)
-    else
-        phigh, plow = short_limbs(p)
-        p = bf16_muladd(plow, f, bf16_muladd(phigh, low, bf16_muladd(phigh, f, next)))
-    end
-    return short_horner(p, f, low, long, Base.tail(c))
+# Horner's rule from `p` on in the one limb `f` of the variable, for the coefficients `c`
+# from the highest down.
+short_horner(p::Vec{N, Float32}, f::Vec{N, BFloat16}, c::Tuple{}) where {N} = p
+short_horner(p::Vec{N, Float32}, f::Vec{N, BFloat16}, c::Tuple) where {N} =
+    short_horner(bf16_muladd(Vec{N, BFloat16}(p), f, zero(p) + c[1]), f, Base.tail(c))
+
+# A step of it, `p * (f + low) + c`, with both factors in two limbs.
+function short_step(p::Vec{N, Float32}, f::Vec{N, BFloat16}, low::Vec{N, BFloat16}, c::Float32) where {N}
+    phigh, plow = short_limbs(p)
+    return bf16_muladd(plow, f, bf16_muladd(phigh, low, bf16_muladd(phigh, f, zero(p) + c)))
 end
 
 # The polynomial of `x` from its highest coefficient, `top`, the bits of a `BFloat16`,
-# down, with two limbs in the last two steps.
+# down. The last two steps, which make most of the result, have two limbs.
 function short_polynomial(x::Vec{N, Float32}, top::UInt16, c::Tuple) where {N}
     f, low = short_limbs(x)
-    return short_horner(bf16_muladd(f, bf16_constant(x, top), zero(x) + c[1]), f, low, Val(2), Base.tail(c))
+    p = bf16_muladd(f, bf16_constant(x, top), zero(x) + c[1])
+    p = short_horner(p, f, Base.front(Base.front(Base.tail(c))))
+    return short_step(short_step(p, f, low, c[end - 1]), f, low, c[end])
 end
 
 # `k` and `2^f` with `y = k + f`, for the nearest integer `k` to `y`, a `BFloat16`:
@@ -861,7 +862,7 @@ function short_exp2(y::Vec{N, Float32}) where {N}
     k = B((y + ROUNDER) - ROUNDER)
     f = B(bf16_muladd(k, short_constant(y, -1.0f0), y))
     p = bf16_muladd(f, bf16_constant(y, EXP2_LEADING), zero(y) + EXP2_POLYNOMIAL[1])
-    return k, short_horner(p, f, f, Val(0), Base.tail(EXP2_POLYNOMIAL))
+    return k, short_horner(p, f, Base.tail(EXP2_POLYNOMIAL))
 end
 
 # `2^k * x`, rounded, for integers `k`. The exponent of a `BFloat16` begins at its bit
@@ -873,7 +874,7 @@ function with_exponent(k::ShortLanes, x::Vec{N, Float32}) where {N}
     return vreinterpret(Vec{N, BFloat16}, bits)
 end
 
-# `value` where `x` is a number below infinity, and `x` for an infinity and a NaN.
+# `x` where it is positive infinity or a NaN, and `value` elsewhere, for negative infinity too.
 unless_infinite(value::V, x::V) where {V <: ShortLanes} = vselect(x < short_constant(x, Inf32), value, x)
 
 # `x * log2(e)`, the power of two that `exp(x)` is.
@@ -937,9 +938,9 @@ function swish(x::ShortLanes)
 end
 
 # `x * (1 + tanh(sqrt(2/pi) * (x + 0.044715x^3))) / 2`, rounded once. It is `x` times the
-# logistic function of `v` with `exp(v) = 2^(x * (c + d * x^2))`. From an `x` of 3.5 on that
-# function is one, and `x` below -10, where the result is -1e-37, is taken as -10.
-# `h` is a polynomial of the exponent of two here, whose limit is one of `BFloat16`.
+# logistic function of `u` with `exp(u) = 2^v` and `v = x * (c + d * x^2)`. From an `x` of 3.5
+# on that function is one, and `x` below -10, where the result is -1e-37, is taken as -10.
+# The polynomial is one of the magnitude of `v`, not of `u`.
 const GELU_RANGE = (-10.0f0, 3.5f0)
 const GELU_C = sqrt(8 / big(pi)) / log(big(2))
 const GELU_LIMBS = constant_limbs(GELU_C, 2)
@@ -952,10 +953,10 @@ const SHORT_GELU_POLY = (
     -0.012334687f0, 0.0381561f0, 0.9416948f0,
 )
 function gelu_tanh(x::ShortLanes)
-    x = max(x, short_constant(x, GELU_RANGE[1]))
-    near = min(x, short_constant(x, GELU_RANGE[2]))
-    high, low = short_limbs(short_square(near, 0.0f0))
-    none = zero(short_square(near, 0.0f0))
+    limited = max(x, short_constant(x, GELU_RANGE[1]))
+    near = min(limited, short_constant(x, GELU_RANGE[2]))
+    none = zero(widened(x))
+    high, low = short_limbs(bf16_muladd(near, near, none))
     c, d = vector_limbs(none, GELU_LIMBS), vector_limbs(none, GELU_CUBE)
     # c + d x^2, the larger part of `c` last.
     slope = bf16_muladd(high, d[1], bf16_muladd(low, d[1], bf16_muladd(high, d[2], widened(c[2])))) + widened(c[1])
@@ -963,7 +964,7 @@ function gelu_tanh(x::ShortLanes)
     v = typeof(x)(y)
     a = min(max(v, -v), short_constant(x, SHORT_GELU_LIMIT))
     k, l = logistic_parts(negative_part(y), a, SHORT_GELU_MIDDLE, SHORT_GELU_TOP, SHORT_GELU_POLY)
-    return unless_infinite(with_exponent(k, short_scaled(x, l)), x)
+    return unless_infinite(with_exponent(k, short_scaled(limited, l)), x)
 end
 
 # `min(y, 0)`: a negative float is a negative integer.
@@ -990,7 +991,7 @@ function Base.log(x::ShortLanes)
     k, r = B(exponent), widened(vreinterpret(B, bits - exponent)) - 1.0f0
     f = B(r)
     u = bf16_muladd(f, bf16_constant(none, SHORT_LOG_TOP), none + SHORT_LOG_POLY[1])
-    u = short_horner(u, f, f, Val(0), (SHORT_LOG_POLY[2], SHORT_LOG_POLY[3], 0.0f0))
+    u = short_horner(u, f, (SHORT_LOG_POLY[2], SHORT_LOG_POLY[3], 0.0f0))
     l = bf16_muladd(B(u), f, r)
     step = vector_limbs(none, LN2_OVER_128)
     value = unless_infinite(B(bf16_muladd(k, step[1], bf16_muladd(k, step[2], l))), x)

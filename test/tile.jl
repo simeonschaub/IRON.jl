@@ -1903,8 +1903,9 @@ end
     end
 
     @testset "lanes of a broadcast" begin
-        # The most lanes of a vector in the broadcast of `f` over tiles of `T`.
-        function lanes(f, T, shape; O = T)
+        # The lanes of the vectors of the broadcast of `f` over tiles of `T`, all the same but
+        # where a function computes 32 lanes in halves, which gives `pick` two numbers.
+        function lanes(f, T, shape; O = T, pick = only)
             A = nt.TileArray{T, 2}
             kernel = IRON.tile_kernel(
                 TileKernels.broadcast_of!, Tuple{nt.TileArray{O, 2}, A, A, typeof(nt.Constant(f)), typeof(nt.Constant(shape))}
@@ -1916,13 +1917,13 @@ end
                     V isa DataType && V <: IRON.Vec && push!(found, IRON.lanes(V))
                 end
             end
-            return maximum(found)
+            return pick(unique(found))
         end
         # As many as fill a vector register with the widest element type.
         @test lanes(TileKernels.relu_sum, Int8, (64, 16)) == 64
         @test lanes(TileKernels.relu_sum, Int16, (64, 16)) == 32
         @test lanes(TileKernels.relu_sum, BFloat16, (64, 16)) == 32
-        @test lanes(TileKernels.exp_quotient, BFloat16, (64, 16)) == 32
+        @test lanes(TileKernels.exp_quotient, BFloat16, (64, 16); pick = maximum) == 32
         @test lanes(TileKernels.relu_sum, Float32, (64, 16)) == 16
         @test lanes(TileKernels.relu_sum, Int32, (64, 16)) == 16
         @test lanes(TileKernels.difference, Int16, (32, 16)) == 32
