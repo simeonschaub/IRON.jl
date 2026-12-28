@@ -190,12 +190,14 @@ end
 const ZERO_LANES = 32
 
 # `clear_rows!` of a tile in columns: as many whole vectors of each column as
-# there are, then the rest.
+# there are, then the rest. The vectors are counted: the compiler of a core sees that a
+# multiple of `ZERO_LANES` is aligned, and not that the counter of a range with a step is,
+# and stores to an address that may not be aligned one element at a time.
 @inline function clear_column_rows!(x::Tile{Int8, Tuple{M, N}}, n::Int) where {M, N}
     lanes = M % ZERO_LANES == 0 ? n ÷ ZERO_LANES * ZERO_LANES : 0
     for c in 1:N
-        for k in 1:ZERO_LANES:lanes
-            vstore!(zero(Vec{ZERO_LANES, Int8}), x, k, c)
+        for v in 1:(lanes ÷ ZERO_LANES)
+            vstore!(zero(Vec{ZERO_LANES, Int8}), x, ZERO_LANES * (v - 1) + 1, c)
         end
         for k in (lanes + 1):n
             x[k, c] = zero(Int8)
@@ -209,8 +211,8 @@ end
 @inline function clear_strip_rows!(x::Tile{Int8, Tuple{M, N}}, n::Int) where {M, N}
     flat = tile_view(Tile{Int8, Tuple{M * N}}, x, 0)
     whole = 8 * N * (n ÷ 8)
-    for e in 1:ZERO_LANES:whole
-        vstore!(zero(Vec{ZERO_LANES, Int8}), flat, e)
+    for v in 1:(whole ÷ ZERO_LANES)
+        vstore!(zero(Vec{ZERO_LANES, Int8}), flat, ZERO_LANES * (v - 1) + 1)
     end
     for k in 1:(n % 8), c in 0:(N - 1)
         flat[whole + 8 * c + k] = zero(Int8)

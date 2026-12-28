@@ -1095,6 +1095,22 @@ module TileKernels
         return nothing
     end
 
+    # Columns of `a` from a fold over a tuple, in a loop of one iteration: every place in the
+    # tiles is a constant once the loop is gone.
+    function shifted_columns!(y, a, sizes)
+        m, k, blocks = sizes
+        j = nt.bid(1)
+        column = nt.load(a, (1, j), (2m, 1))
+        parts = nt.Tile{BFloat16}(undef, m, k * blocks)
+        for block in 0:(blocks - 1)
+            parts = foldl(ntuple(identity, Val(4)); init = parts) do parts, c
+                nt.insert(parts, (1, block * k + c), identity.(nt.extract(column, (4c + 1, 1), (m, 1); step = (1, 1))))
+            end
+        end
+        nt.store(y, (1, j), parts)
+        return nothing
+    end
+
     # The tile that a loop starts with is used after the loop.
     function carried_and_kept!(y, W, x, tiles)
         tm, tn, K = tiles
@@ -1521,6 +1537,11 @@ end
         @test occursin("has the padding mode `Nan`, which is for arrays of floats", problem)
         @test occursin("is reduced over are positive integers, not (0,)", message(TileKernels.sum_over_nothing!))
         @test occursin("`muladd` of tiles takes matrices of `BFloat16`", message(TileKernels.muladd_of_floats!))
+    end
+
+    @testset "a core is not sent what is a constant" begin
+        kernel = IRON.tile_kernel(TileKernels.shifted_columns!, Tuple{A(2), A(2), typeof(nt.Constant((64, 4, 1)))})
+        @test isempty(IRON.core_plan(kernel, IRON.design_streams([kernel])).fields)
     end
 
     @testset "functions without `!` leave their arguments" begin

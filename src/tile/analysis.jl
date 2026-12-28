@@ -539,6 +539,31 @@ called_name(method::Method) = method.name
 called_name(instance::Core.MethodInstance) = called_name(instance.def)
 called_name(name) = name
 
+# Compute the integer arithmetic of `ir` on constants. Inference leaves some, as where the
+# counter of a loop of one iteration is a constant only once the loop is gone. What is left
+# in a kernel is a value that is known when a launch starts: a core would be sent it, and its
+# compiler could not see which subscripts are multiples of a vector.
+function fold_integers!(ir::RegionIR.IR)
+    ops = RegionIR.Op[]
+    RegionIR.walk(op -> is_call(ir, op) && push!(ops, op), ir)
+    for op in ops
+        f = called(ir, op)
+        (f isa Core.IntrinsicFunction || f in HOST_FUNCTIONS) || continue
+        results = RegionIR.results(ir, op)
+        (length(results) == 1 && (T = RegionIR.type(ir, only(results)); T isa DataType && T <: Integer)) || continue
+        args = map(o -> constant_operand(ir, o), RegionIR.operands(ir, op, :args))
+        all(a -> a isa Union{Integer, DataType}, args) || continue
+        value = try
+            f(args...)
+        catch
+            continue    # a division by zero, which stays where it is
+        end
+        value isa T && RegionIR.replace_uses!(ir, only(results) => RegionIR.Literal(value))
+    end
+    RegionIR.dce!(ir)
+    return ir
+end
+
 """
     tile_kernel_ir(f, argtypes) -> RegionIR.IR
 
@@ -582,6 +607,7 @@ function tile_kernel_ir(@nospecialize(f), @nospecialize(argtypes); splice = noth
         fuse_broadcasts!(ir)
         insert_in_place!(ir)
         carry_tiles!(ir)
+        fold_integers!(ir)
         RegionIR.setlayer!(ir, TileKernelLayer(distinct))
     end
     problems = String[string(problem, " (", kernel_line(ir, op), ")") for (op, problem) in RegionIR.layer_problems(ir.ext, ir)]
