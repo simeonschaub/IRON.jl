@@ -508,6 +508,17 @@ function compile(
     return CompiledProgram(p, xclbin, insts)
 end
 
+# `compile(program)` for the program of a launch. If a core has too little stack, the
+# error is what `explain(err)` says of the `StackShortfall` `err`.
+function compile_launch(explain, program::Program)
+    try
+        return compile(program)
+    catch err
+        err isa StackShortfall || rethrow()
+        error("IRON: ", explain(err))
+    end
+end
+
 """
     Sequence
 

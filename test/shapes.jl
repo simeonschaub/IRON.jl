@@ -26,18 +26,18 @@ function too_much_code_program()
     return Program(npu2, rt, [OverflowBuf, OverflowBuf])
 end
 
-# A program whose core keeps 32 vectors at a time, more than its registers hold, on a stack of 64 bytes.
+# A program whose core keeps 32 vectors at a time, more than its registers hold, on a stack of `stack_size` bytes.
 function many_vectors!(a::OverflowBuf, b::OverflowBuf)
     v = ntuple(i -> IRON.vload(IRON.Vec{16, Int32}, a, 16 * (i - 1) + 1), Val(32))
     Base.Cartesian.@nexprs 32 i -> IRON.vstore!(v[33 - i] + v[i] * v[(5 * i) % 32 + 1], b, 16 * (i - 1) + 1)
     b[1000] = OVERFLOW_SALT
     return nothing
 end
-function short_of_stack_program()
+function short_of_stack_program(stack_size = 64)
     of_in = ObjectFifo{OverflowBuf}("in")
     of_out = ObjectFifo{OverflowBuf}("out")
     rt = Runtime()
-    start!(rt, Worker(many_vectors!, [consumer(of_in), producer(of_out)]; stack_size = 64))
+    start!(rt, Worker(many_vectors!, [consumer(of_in), producer(of_out)]; stack_size))
     fill!(rt, producer(of_in), 1)
     drain!(rt, consumer(of_out), 2)
     return Program(npu2, rt, [OverflowBuf, OverflowBuf])
@@ -255,5 +255,11 @@ end
         @test overflow_of() == (err, true)
         @test overflow_of() == (err, false)
         @test overflow_of(; checkpoint = true) == (err, false)
+        # A launch says it in its own words, of the build and of what is kept of it.
+        program = short_of_stack_program(128)
+        said(err) = "the launch needs $(err.needed) bytes and has $(err.given)"
+        for _ in 1:2
+            @test_throws "IRON: the launch needs $(err.needed) bytes and has 128" quiet(() -> IRON.compile_launch(said, program))
+        end
     end
 end
