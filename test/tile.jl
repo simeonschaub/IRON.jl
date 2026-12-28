@@ -1862,7 +1862,7 @@ end
         kernel = IRON.tile_kernel(TileKernels.broadcast_of!, argtypes)
         code(; options...) = IRON.generate_mlir(IRON.canonical_program(IRON.TileDesign([IRON.core_plan(kernel, IRON.design_streams([kernel]))])); options...)
         plain = code(; unroll = false)
-        @test count("vector.load", plain) < count("vector.load", code())
+        @test count(r"(vector|llvm)\.load", plain) < count(r"(vector|llvm)\.load", code())
     end
 
     @testset "the transfers of a few iterations of a loop are waited for together" begin

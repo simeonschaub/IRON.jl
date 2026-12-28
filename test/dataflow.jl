@@ -47,6 +47,33 @@ function adds_through_cursors!(a, b, c)
     return nothing
 end
 
+# Loops whose subscripts are and are not those of a pointer that is stepped.
+function adds_columns!(a::Tile{Int32, Tuple{M, N}}, b, c) where {M, N}
+    for j in 1:N, i in 1:16:M
+        vstore!(vload(Vec{16, Int32}, a, i, j) + vload(Vec{16, Int32}, b, i, j), c, i, j)
+    end
+    return nothing
+end
+function copies_unaligned!(a::Tile{Int32, Tuple{M, N}}, b, c) where {M, N}
+    for i in 1:8:(M - 15)
+        vstore!(vload(Vec{16, Int32}, a, i, 1), c, 1, 1)
+    end
+    return nothing
+end
+function copies_squares!(a::Tile{Int32, Tuple{M, N}}, b, c) where {M, N}
+    for i in 0:1
+        vstore!(vload(Vec{16, Int32}, a, 16 * i * i + 1, 1), c, 1, 1)
+    end
+    return nothing
+end
+function copies_two!(a::Tile{Int32, Tuple{M, N}}, b, c) where {M, N}
+    for i in 1:32:M
+        vstore!(vload(Vec{16, Int32}, a, i, 1), c, i, 1)
+        vstore!(vload(Vec{16, Int32}, a, i + 16, 1), c, i + 16, 1)
+    end
+    return nothing
+end
+
 # A core program: hold one output tile across `KT` input pairs.
 function accumulate_core(a, b, c, ::Val{KT}) where {KT}
     ct = acquire!(c)
@@ -352,6 +379,19 @@ end
     # `aiecc` would take a store that says nothing of its alignment apart.
     ir = core_code(adds_through_cursors!, Tile{BFloat16, Tuple{32}})
     @test count("llvm.load", ir) == 2 && count(r"\"llvm.store\".*alignment = 64", ir) == 1
+end
+
+@testset "pointers that loops carry" begin
+    T = Tile{Int32, Tuple{32, 4}}
+    ir = core_code(adds_columns!, T)
+    @test count("llvm.load", ir) == 2 && count("llvm.store", ir) == 1
+    @test !occursin("vector.load", ir) && !occursin("vector.store", ir)
+    # An address that is not known to be aligned, one that is not linear, and two that are
+    # a constant apart.
+    for kernel in (copies_unaligned!, copies_squares!, copies_two!)
+        ir = core_code(kernel, T)
+        @test occursin("vector.load", ir) && !occursin("llvm.load", ir)
+    end
 end
 
 @testset "multi-tile designs" begin
