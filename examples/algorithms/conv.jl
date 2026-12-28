@@ -235,7 +235,7 @@ function pooled(images, kernels, bias, B)
     CHECK || return
     expected = BFloat16.(maxpool(relu.(conv(Float32.(images), Float32.(kernels)) .+ reshape(Float32.(bias), 1, 1, C, 1)), (2, 2)))
     l, t, f = timed(launch), timed(total), timed(fused)
-    @printf(
+    return @printf(
         "    pooled, with bias and `relu`, %dx%dx%d to %d, %d images: `patches * weights` launch %7.3f ms, with copies %7.3f ms; `@fuse` (`nt.conv!`) launch %7.3f ms; equal %s, `@fuse` %s; %6.0f cycles an image of a core (%d MHz)\n",
         W, H, Cin, C, N, l.min, t.min, f.min, result == expected, Array(Y) == expected, l.min * 1.0e-3 * l.clock * 1.0e6 * 32 / N, l.clock,
     )

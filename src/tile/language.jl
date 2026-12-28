@@ -427,7 +427,7 @@ tiles.
                     v = vbroadcast(Vec{$L, T}, x)
                     for i in 1:$L:$whole
                         vstore!(v, flat, i)
-                    end
+                end
                 end
         )
         $(half ? :(vstore!(vbroadcast(Vec{$(L ÷ 2), T}, x), flat, $(whole + 1))) : nothing)

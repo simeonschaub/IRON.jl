@@ -1031,8 +1031,8 @@ function iteration_parts(context, stage::StageLaunch, round::Int)
     length(loops) == 1 || return nothing
     moved = [
         filter!(
-                !isempty ∘ last, [slot => stream_parts(context(slot); round, iteration) for slot in (OUT_STREAM, OWN_STREAM, SHARED_STREAM)],
-            ) for iteration in 0:(stage.plan.trips[only(loops)] - 1)
+            !isempty ∘ last, [slot => stream_parts(context(slot); round, iteration) for slot in (OUT_STREAM, OWN_STREAM, SHARED_STREAM)],
+        ) for iteration in 0:(stage.plan.trips[only(loops)] - 1)
     ]
     for batch in ITERATION_BATCH:-1:1
         transfers = batched_iterations(moved, batch)
