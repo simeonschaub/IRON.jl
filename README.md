@@ -168,7 +168,7 @@ has `+`, `-`, `*`, `/`, `muladd` (a rounded product and a rounded sum), the
 comparisons, `cmp`, `isless`, `isequal`, `isnan`, `isinf`, `isfinite`, `abs`,
 `sign`, `copysign`, `max` and `min`, powers with a literal integer from -2 to 3, and
 conversions to and from integers (to those of 32 bits or fewer); of `BFloat16` the
-same but `max` and `min`. Of `Float64` it has the comparisons, but not `-x`, `abs`,
+same but `max` and `min`. Of `Float64` it has the comparisons, `-x` and `abs`, but not
 `max`, `min` or `copysign`. `sqrt`, `exp` and the rounding functions are not among
 them. A kernel that calls a function without a method for its arguments is rejected
 with an error that names the function and the line.

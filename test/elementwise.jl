@@ -169,18 +169,17 @@ function (::NarrowFloats{S})(a, b::Tile{T}) where {S, T}
 end
 
 @testset "functions of single numbers" begin
+    @test occursin(r"arith\.negf .*: f32", elementwise(-, Float32)) && occursin(r"arith\.negf .*: bf16", elementwise(-, BFloat16))
+    @test occursin(r"math\.absf .*: f32", elementwise(abs, Float32))
     # The sign of a float is its highest bit.
-    @test occursin(r"arith\.xori .*i32", elementwise(-, Float32))
-    @test occursin(r"arith\.andi .*i32", elementwise(abs, Float32))
-    @test occursin(r"arith\.xori .*i16", elementwise(-, BFloat16))
     ir = elementwise(x -> copysign(x, x - 1), Float32)
     @test occursin("arith.andi", ir) && occursin("arith.ori", ir)
-    @test_throws "change of the sign of a Float64" elementwise(-, Float64)
+    @test_throws "change of the sign of a Float64" elementwise(x -> copysign(x, -x), Float64)
     @test occursin("arith.cmpf olt", elementwise(x -> ifelse(x < 1.0f0, x, 2x), Float32))
     @test occursin("arith.cmpf ole", elementwise(x -> ifelse(x <= 1.0f0, x, 2x), Float32))
     @test occursin(r"arith\.cmpf (oeq|une)", elementwise(x -> ifelse(x != 1.0f0, x, 2x), Float32))
     ir = elementwise(x -> max(x, 1.0f0) + min(x, 2.0f0), Float32)
-    @test occursin("arith.cmpf", ir) && occursin("arith.select", ir)
+    @test occursin("arith.maximumf", ir) && occursin("arith.minimumf", ir) && !occursin("arith.cmpf", ir)
     ir = elementwise(x -> muladd(x, x, x), Float32)
     @test occursin("arith.mulf", ir) && occursin("arith.addf", ir)
 
@@ -211,8 +210,12 @@ end
         core(fs, T) = generate_mlir(
             kernel_program(OnElements{Tuple{map(typeof, fs)...}}(), Tile{T, Tuple{16}}, Tile{T, Tuple{16}}, Tile{T, Tuple{16 * length(fs)}})
         )
-        ir = core(((x, y) -> ifelse(x < y, x, y), (x, y) -> max(x, y)), Float32)
-        @test all(routine -> occursin("@$routine", ir), ("__ltsf2", "__eqsf2", "__nesf2")) && !occursin("arith.cmpf", ir)
+        ir = core(((x, y) -> ifelse(x < y, x, y), (x, y) -> ifelse(x == y, x, 2y)), Float32)
+        @test all(routine -> occursin("@$routine", ir), ("__ltsf2", "__eqsf2")) && !occursin("arith.cmpf", ir)
+        # The core compiler reads a `Float16` as a `BFloat16`, and has no `max` of a `Float64`.
+        ir = core((max,), Float16)
+        @test occursin(r"arith\.maximumf .*: f32", ir) && occursin("@__truncsfhf2", ir)
+        @test_throws "`max` or `min` of a Float64" core((max,), Float64)
         ir = core(((x, y) -> muladd(x, y, x),), Float32)
         @test occursin("@__addsf3", ir) && !occursin("arith.addf", ir)
         ir = core(((x, y) -> muladd(x, y, x),), BFloat16)
