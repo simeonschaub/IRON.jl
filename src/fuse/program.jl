@@ -1827,8 +1827,7 @@ function forget_compiled!()
     return nothing
 end
 # Forget the lists of launches of all compiled code, with their designs (see
-# `empty_plans!`, which has made them old before). Not with `PLANS_LOCK` held:
-# the lock of a list is taken before it.
+# `empty_plans!`, which has made them old before).
 function forget_lists!()
     for slot in values(@atomic CODE_TABLE.slots)
         code = slot[]

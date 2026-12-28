@@ -381,8 +381,8 @@ end
 # design is made (see `once!`).
 #
 # The order of the locks, each taken only with those before it held: the lock
-# of the lists of a fused function (`FusedProgram`), the lock of a launch of a
-# list (`EntryLaunch`) or of a plan, `PLANS_LOCK`, the locks of the other tables
+# under which the launches of a list are made (`list_entry`), the lock of a launch
+# of a list (`EntryLaunch`) or of a plan, `PLANS_LOCK`, the locks of the other tables
 # (`SessionCache`; `TILE_KERNELS_LOCK` before the rest), and then those of the
 # runtime: `DEVICE_LOCK`, the lock of a work, `STATE_LOCK` (see `stream.jl`).
 const PLANS_LOCK = ReentrantLock()
@@ -545,8 +545,8 @@ function empty_plans!()
         # plans of before, is not kept.
         Threads.atomic_add!(FORGOTTEN, 1)
     end
-    # They are emptied without `PLANS_LOCK`: a task that makes a list holds
-    # the lock of the list and takes `PLANS_LOCK` for its launches.
+    # Emptied after `FORGOTTEN` was counted up: a list that is made meanwhile
+    # sees either (see `list_entry`).
     forget_lists!()
     return nothing
 end

@@ -346,27 +346,58 @@ end
 # lists of launches made before are then made again.
 const FORGOTTEN = Threads.Atomic{Int}(0)
 
-struct Entry
+# What the launches of a list depend on: the world age and how often plans were
+# forgotten, the scope (see `list_mode`), and the list itself, whose numbers
+# are the first `n` of `ints`. `kinds` and `ints` are those of the recorder in
+# a key that is only looked up, and copies in one that is kept (`copy`).
+struct ListKey
     world::UInt
     forgotten::Int
-    # The scope that the launches were made in: see `list_mode`.
     mode::Any
     kinds::Vector{Any}
     ints::Vector{Int}
-    launches::Vector{EntryLaunch}
-    # Whether the launches are on designs of their own in the scope of a
-    # shared design, which does not take the stages.
-    fallback::Bool
+    n::Int
+end
+ListKey(r::Recorder, @nospecialize(mode)) = ListKey(Base.get_world_counter(), FORGOTTEN[], mode, r.kinds, r.ints, r.n)
+Base.copy(k::ListKey) = ListKey(k.world, k.forgotten, k.mode, copy(k.kinds), k.ints[1:k.n], k.n)
+
+function Base.isequal(a::ListKey, b::ListKey)
+    (a.world == b.world && a.forgotten == b.forgotten && a.n == b.n && length(a.kinds) == length(b.kinds)) || return false
+    isequal(a.mode, b.mode) || return false
+    @inbounds for i in eachindex(a.kinds)
+        a.kinds[i] === b.kinds[i] || return false
+    end
+    @inbounds for i in 1:a.n
+        a.ints[i] == b.ints[i] || return false
+    end
+    return true
+end
+# The numbers tell most lists apart; the rest is compared.
+function Base.hash(k::ListKey, h::UInt)
+    h = hash(length(k.kinds), h)
+    @inbounds for i in 1:k.n
+        h = hash(k.ints[i], h)
+    end
+    return h
 end
 
-mutable struct FusedProgram
-    const lock::ReentrantLock
-    # The entry of the call before.
-    last::Union{Nothing, Entry}
-    const entries::Dict{UInt, Vector{Entry}}
+mutable struct Entry
+    const key::ListKey
+    const launches::Vector{EntryLaunch}
+    # Whether the launches are on designs of their own in the scope of a
+    # shared design, which does not take the stages.
+    const fallback::Bool
 end
-FusedProgram() = FusedProgram(ReentrantLock(), nothing, Dict{UInt, Vector{Entry}}())
-forget!(p::FusedProgram) = @lock p.lock (p.last = nothing; empty!(p.entries); nothing)
+
+# The entries of the lists that a function makes. Those of an older world age
+# are dropped when a list is looked up.
+mutable struct FusedProgram
+    # The entry of the call before, which is found without a lock.
+    @atomic last::Union{Nothing, Entry}
+    const entries::SessionCache{ListKey, Entry}
+end
+FusedProgram() = FusedProgram(nothing, SessionCache{ListKey, Entry}(; by_world = true))
+forget!(p::FusedProgram) = (@atomic p.last = nothing; empty!(p.entries); nothing)
 
 # The lists of the stages that are stored outside of a fused function, one each.
 const LONE_STAGES = FusedProgram()
@@ -376,24 +407,22 @@ const LONE_STAGES = FusedProgram()
 # kept of it is not for a call that runs.
 list_mode(scope::LaunchScope) = (shared_mode(scope), scope.options, tile_switches(), STAGE_LISTS[] !== nothing)
 
-function is_entry_of(e::Entry, r::Recorder, world::UInt, @nospecialize(mode))
-    (e.world == world && e.forgotten == FORGOTTEN[] && length(e.ints) == r.n && length(e.kinds) == length(r.kinds)) || return false
-    isequal(e.mode, mode) || return false
-    @inbounds for i in eachindex(e.kinds)
-        e.kinds[i] === r.kinds[i] || return false
+# The entry of the list that `r` holds, whose launches are made if it has none.
+# That can take a build, during which other tasks find and make the entries of
+# other lists (see `once!`).
+function list_entry(program::FusedProgram, r::Recorder, scope::LaunchScope)
+    key = ListKey(r, list_mode(scope))
+    last = @atomic program.last
+    (last !== nothing && isequal(last.key, key)) && return last
+    entry = get(program.entries, key, nothing)
+    if entry === nothing
+        kept = copy(key)
+        entry = once!(() -> make_entry(r, kept, scope), program.entries, kept)
     end
-    @inbounds for i in 1:r.n
-        e.ints[i] == r.ints[i] || return false
-    end
-    return true
-end
-
-function list_hash(r::Recorder)
-    h = hash(length(r.kinds))
-    @inbounds for i in 1:r.n
-        h = hash(r.ints[i], h)
-    end
-    return h
+    @atomic program.last = entry
+    # Plans that were forgotten meanwhile are not kept by this list.
+    key.forgotten == FORGOTTEN[] || forget!(program)
+    return entry::Entry
 end
 
 # Add to the list which arrays are the same, and which share a buffer.
@@ -438,7 +467,6 @@ function flush_recorded!(r::Recorder)
     isempty(r.kinds) && return nothing
     program = r.program::FusedProgram
     record_arrays!(r)
-    world = Base.get_world_counter()
     r.busy = true
     try
         # The dry run of a shared design records the list and launches nothing.
@@ -454,24 +482,7 @@ function flush_recorded!(r::Recorder)
             dry === nothing || return record_dry_list!(dry, stages)
             return collect_list!(Planning(scope), collected, stages, r.lines)
         end
-        mode = list_mode(scope)
-        entry = @lock program.lock begin
-            found = program.last
-            if found === nothing || !is_entry_of(found, r, world, mode)
-                known = get!(() -> Entry[], program.entries, list_hash(r))
-                # A method defined since makes the launches again, and so do
-                # plans that were forgotten.
-                filter!(e -> e.world == world && e.forgotten == FORGOTTEN[], known)
-                index = findfirst(e -> is_entry_of(e, r, world, mode), known)
-                found = index === nothing ? nothing : known[index]
-                if found === nothing
-                    found = make_entry(r, world, mode, scope)
-                    push!(known, found)
-                end
-                program.last = found
-            end
-            found
-        end
+        entry = list_entry(program, r, scope)
         # Launches that were made without `strict` are refused with it: the
         # error is that of making them.
         (entry.fallback && scope.strict) && scope_launches(scope, recorded_stages(r))
@@ -554,23 +565,17 @@ function recorded_stages(r::Recorder)
     return stages
 end
 
-# The launches of the list that `r` holds, in the scope `mode` (see `Entry`).
-function make_entry(r::Recorder, world::UInt, @nospecialize(mode), scope::LaunchScope)
-    # Read first: plans that are forgotten while these are made make them old.
-    forgotten = FORGOTTEN[]
-    STAGE_LISTS[] === nothing || return Entry(world, forgotten, mode, copy(r.kinds), r.ints[1:r.n], EntryLaunch[], false)
+# The launches of the list that `r` holds, in `scope`.
+function make_entry(r::Recorder, key::ListKey, scope::LaunchScope)
+    STAGE_LISTS[] === nothing || return Entry(key, EntryLaunch[], false)
     launches, fallback = try
         stages = recorded_stages(r)
-        stores_nothing(stages, r.arrays) &&
-            return Entry(world, forgotten, mode, copy(r.kinds), r.ints[1:r.n], EntryLaunch[], false)
+        stores_nothing(stages, r.arrays) && return Entry(key, EntryLaunch[], false)
         scope_launches(scope, stages)
     catch e
         rethrow(at_lines(e, r.lines))
     end
-    return Entry(
-        world, forgotten, mode, copy(r.kinds), r.ints[1:r.n],
-        EntryLaunch[EntryLaunch(l, r) for l in launches], fallback,
-    )
+    return Entry(key, EntryLaunch[EntryLaunch(l, r) for l in launches], fallback)
 end
 
 """

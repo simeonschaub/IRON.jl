@@ -714,14 +714,14 @@ end
 
 @testset "a fused function that is called again" begin
     y, W, x = host_array(BFloat16, 8, 4), host_array(BFloat16, 8, 8), host_array(BFloat16, 8, 4)
-    entries(code) = sum(length, values(code.program.entries); init = 0)
+    entries(code) = length(code.program.entries)
     # The second call finds the list of the first, and writes the same stages.
     (first_result, second_result), lists = pass_lists(() -> (pass_kept(W, x), pass_kept(W, x)))
     code = pass_code(pass_kept, W, x)
     @test length(lists) == 2 && entries(code) == 1
     # It has no launches, and a call that runs does not take it.
     kept = code.program.last
-    @test isempty(kept.launches) && kept.mode != IRON.list_mode(IRON.SCOPE[])
+    @test isempty(kept.launches) && kept.key.mode != IRON.list_mode(IRON.SCOPE[])
     # The array between the stages is kept, the result is new in every call.
     @test first(lists[1][1]) === first(lists[2][1]) && first_result !== second_result
     @test lists[2][2][2].args[1].b === first(lists[1][1])
@@ -1777,26 +1777,37 @@ IRON.NPUTile.default_grid(::typeof(pass_copied!), y, x, tiles) = (cld(size(x, 2)
 @fuse pass_designs_tiles(W, x, y) = (IRON.NPUTile.design(() -> pass_copied!(y, x)); BFloat16.(W * x))
 @fuse pass_prints_tiles(W, x, y) = (IRON.@device_code_tiles io = devnull pass_copied!(y, x); BFloat16.(W * x))
 
+# An operation whose planning ends with an error, and with `held` waits before
+# until the test says so.
+struct PassHeld{held, A} <: IRON.Operation{BFloat16, 2}
+    x::A
+    PassHeld{held}(x) where {held} = new{held, typeof(x)}(x)
+end
+Base.size(op::PassHeld) = size(op.x)
+const PASS_PLANNING, PASS_RELEASE = Channel{Nothing}(1), Channel{Nothing}(1)
+function IRON.choices(op::PassHeld{held}, dest::NPUArray, f::IRON.StageFunction, asked::IRON.Asked) where {held}
+    held && (put!(PASS_PLANNING, nothing); take!(PASS_RELEASE))
+    return error("this stage was planned")
+end
+
 @testset "what the second review found" begin
     W, x = host_array(BFloat16, 64, 64), host_array(BFloat16, 64, 16)
 
-    # `empty_plans!` does not wait for the lists of a function with the lock
-    # of the plans held: a task that makes a list holds the lock of the list
-    # and takes that of the plans for its schedule.
-    pass_lists(() -> pass_product(W, x))
-    program = pass_code(pass_product, W, x).program
-    held, go = Base.Event(), Base.Event()
-    making = Threads.@spawn @lock program.lock begin
-        notify(held)
-        wait(go)
-        @lock IRON.PLANS_LOCK nothing
+    # While the launches of a list are made, which can take a build, other tasks
+    # make those of other lists, and the plans can be forgotten.
+    finishes(task) = timedwait(() -> istaskdone(task), 60) === :ok
+    planned(held) = Threads.@spawn try
+        copyto!(host_array(BFloat16, 64, 16), Broadcast.broadcasted(identity, PassHeld{held}(x)))
+    catch e
+        sprint(showerror, e)
     end
-    wait(held)
-    emptying = Threads.@spawn IRON.empty_plans!()
-    sleep(0.5)
-    notify(go)
-    @test timedwait(() -> istaskdone(making) && istaskdone(emptying), 60) === :ok
-    @test !istaskfailed(making) && !istaskfailed(emptying)
+    making = planned(true)
+    take!(PASS_PLANNING)
+    other, emptying = planned(false), Threads.@spawn IRON.empty_plans!()
+    @test finishes(other) && finishes(emptying) && !istaskfailed(emptying)
+    @test !istaskdone(making)
+    put!(PASS_RELEASE, nothing)
+    @test finishes(making) && all(task -> contains(fetch(task), "this stage was planned"), (making, other))
 
     # It releases the arrays that functions keep between calls as well.
     kept() = count(!isnothing, Iterators.flatten(k.arrays for k in (w.value for w in IRON.ALL_KEPT) if k !== nothing); init = 0)

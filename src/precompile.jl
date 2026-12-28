@@ -140,6 +140,7 @@ function tile_workload()
         end
     end
     # What needs a device or `aiecc`, which the workloads do not run.
+    precompile(list_entry, (FusedProgram, Recorder, LaunchScope))
     precompile(scope_launches, (LaunchScope, StageList))
     precompile(stores_nothing, (StageList, Vector{NPUArray}))
     precompile(tile_plan, (Planning, TileRun, Vector{NPUArray}))
