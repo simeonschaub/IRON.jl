@@ -19,8 +19,8 @@ shape `S`, a `Tuple` type as that of a `Tile`, in a tile of `MP` rows. `span`
 is the view (a tile of `V`) of that tile from `SHIFT` rows before the first
 element of the window on, where a vector of the tile starts.
 
-It is an operand of a broadcast, with the shape `S`, and nothing else: a
-broadcast of it, as `identity.(window)`, is a tile.
+A broadcast reads it where it is. Anything else that takes a tile, as `nt.insert`,
+`nt.store`, `reshape` or a product, copies it to a tile of the shape `S` first.
 """
 struct Window{T, S <: Tuple, MP, SHIFT, V <: Tile}
     span::V
@@ -126,17 +126,36 @@ end
     return nothing
 end
 
-# What a window is not an operand of.
-const WINDOW_PROBLEM = "a part of a tile at a `step` is an operand of broadcasts only: `identity.(part)` is a tile of its own"
-@inline store(a::TileArray, index, ::Window; unsupported...) = kernel_problem(WINDOW_PROBLEM)
-@inline store(a::TiledView, index, ::Window; unsupported...) = kernel_problem(WINDOW_PROBLEM)
-@inline Base.muladd(::Union{Tile, Window}, ::Window, ::Union{Tile, Window}) = kernel_problem(WINDOW_PROBLEM)
-@inline Base.muladd(::Window, ::Tile, ::Union{Tile, Window}) = kernel_problem(WINDOW_PROBLEM)
-@inline Base.muladd(::Tile, ::Tile, ::Window) = kernel_problem(WINDOW_PROBLEM)
-@inline Base.:*(::Window, ::Union{Tile, Window}) = kernel_problem(WINDOW_PROBLEM)
-@inline Base.:*(::Tile, ::Window) = kernel_problem(WINDOW_PROBLEM)
-@inline Base.sum(::Window; dims = nothing) = kernel_problem(WINDOW_PROBLEM)
-@inline Base.maximum(::Window; dims = nothing) = kernel_problem(WINDOW_PROBLEM)
-@inline Base.minimum(::Window; dims = nothing) = kernel_problem(WINDOW_PROBLEM)
-@inline insert(::Tile, index::Tuple, ::Window) = kernel_problem(WINDOW_PROBLEM)
-@inline extract(::Window, index::Tuple, shape::Tuple; step = nothing) = kernel_problem(WINDOW_PROBLEM)
+# What reads a window and is no broadcast takes the tile that the window is a copy of.
+@inline copied(w::Window) = identity.(w)
+@inline copied(t) = t
+@inline store(a::TileArray, index, w::Window; options...) = store(a, index, copied(w); options...)
+@inline store(a::TiledView, index, w::Window; options...) = store(a, index, copied(w); options...)
+@inline insert(t::Tile, index::Tuple, w::Window) = insert(t, index, copied(w))
+@inline extract(w::Window, index::Tuple, shape::Tuple; step = nothing) = extract(copied(w), index, shape; step)
+const TileOrWindow = Union{Tile, Window}
+@inline Base.muladd(a::Window, b::TileOrWindow, c::TileOrWindow) = muladd(copied(a), copied(b), copied(c))
+@inline Base.muladd(a::Tile, b::Window, c::TileOrWindow) = muladd(a, copied(b), copied(c))
+@inline Base.muladd(a::Tile, b::Tile, c::Window) = muladd(a, b, copied(c))
+@inline Base.:*(a::Window, b::TileOrWindow) = copied(a) * copied(b)
+@inline Base.:*(a::Tile, b::Window) = a * copied(b)
+@inline Base.:*(w::Window, s::Number) = w .* s
+@inline Base.:*(s::Number, w::Window) = s .* w
+@inline Base.:/(w::Window, s::Number) = w ./ s
+@inline Base.:-(w::Window) = -copied(w)
+for op in (:+, :-)
+    @eval @inline Base.$op(a::Window, b::TileOrWindow) = $op(copied(a), copied(b))
+    @eval @inline Base.$op(a::Tile, b::Window) = $op(a, copied(b))
+end
+@inline Base.getindex(w::Window, I::Int...) = copied(w)[I...]
+@inline Base.copy(w::Window) = copied(w)
+@inline Base.reshape(w::Window, dims::Int...) = reshape(copied(w), dims...)
+@inline Base.reshape(w::Window, dims::Tuple{Vararg{Int}}) = reshape(copied(w), dims...)
+for f in (:transpose, :adjoint, :permutedims)
+    @eval @inline Base.$f(w::Window) = $f(copied(w))
+end
+for f in (:sum, :maximum, :minimum, :argmin, :argmax, :findmin, :findmax)
+    @eval @inline Base.$f(w::Window; options...) = $f(copied(w); options...)
+end
+@inline Base.map(f::F, w::Window, rest::TileOrWindow...) where {F} = f.(w, rest...)
+@inline Base.permutedims(w::Window, perm) = permutedims(copied(w), perm)

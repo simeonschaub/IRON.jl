@@ -815,10 +815,10 @@ module TileKernels
         tm, border = tiles
         j = nt.bid(1)
         t = nt.load(nt.eachtile(x, (tm + border, 1); step = (tm, 1)), (1, j))
-        out = nt.Tile{eltype(t)}(undef, tm, 3)
-        out = nt.insert(out, (1, 1), identity.(nt.extract(t, (1, 1), (tm, 1); step = (1, 1))))
-        out = nt.insert(out, (1, 2), identity.(nt.extract(t, (2, 1), (tm, 1); step = (1, 1))))
-        out = nt.insert(out, (1, 3), identity.(nt.extract(t, (4, 1), (tm, 1); step = (1, 1))))
+        out = zeros(eltype(t), tm, 3)
+        out = nt.insert(out, (1, 1), nt.extract(t, (1, 1), (tm, 1); step = (1, 1)))
+        out = nt.insert(out, (1, 2), nt.extract(t, (2, 1), (tm, 1); step = (1, 1)))
+        out = nt.insert(out, (1, 3), nt.extract(t, (4, 1), (tm, 1); step = (1, 1)))
         nt.store(y, (1, j), out)
         return nothing
     end
@@ -851,11 +851,27 @@ module TileKernels
         nt.store(y, (1, j), nt.extract(t, (2, 1), (tm, tn); step = (1, tn)))
         return nothing
     end
+    function summed_part!(y, x, tiles)
+        tm, tn, border = tiles
+        j = nt.bid(1)
+        t = nt.load(nt.eachtile(x, (tm + border, tn); step = (tm, tn)), (1, j))
+        sums = sum(nt.extract(t, (2, 1), (tm, tn); step = (1, tn)); dims = 1)
+        nt.store(y, (1, j), zeros(Float32, tm, tn) .+ sums)
+        return nothing
+    end
+    function reshaped_part!(y, x, tiles)
+        tm, tn, border = tiles
+        j = nt.bid(1)
+        t = nt.load(nt.eachtile(x, (tm + border, tn); step = (tm, tn)), (1, j))
+        part = nt.extract(t, (2, 1), (tm, tn); step = (1, tn))
+        nt.store(y, (1, j), reshape(reshape(part, tm * tn) .+ 1.0f0, tm, tn))
+        return nothing
+    end
     function rows_past_the_end!(y, x, tiles)
         tm, tn, border = tiles
         j = nt.bid(1)
         t = nt.load(nt.eachtile(x, (tm + border, tn); step = (tm, tn)), (1, j))
-        nt.store(y, (1, j), identity.(nt.extract(t, (border + 2, 1), (tm, tn); step = (1, tn))))
+        nt.store(y, (1, j), nt.extract(t, (border + 2, 1), (tm, tn); step = (1, tn)))
         return nothing
     end
 
@@ -982,7 +998,7 @@ module TileKernels
         left, right = nt.extract(x, (1, 1), half; step = half), nt.extract(x, (1, 2), half; step = half)
         s = apart ? left .+ right : nt.extract(x, (1, 1), half) .+ 1.0f0
         d = left .- right
-        nt.store(y, (1, j), nt.insert(nt.insert(nt.Tile{Float32}(undef, tiles), (1, 1), s), (1, 2), d))
+        nt.store(y, (1, j), nt.insert(nt.insert(zeros(Float32, tiles), (1, 1), s), (1, 2), d))
         return nothing
     end
 
@@ -1210,10 +1226,10 @@ module TileKernels
         m, k, blocks = sizes
         j = nt.bid(1)
         column = nt.load(a, (1, j), (2m, 1))
-        parts = nt.Tile{BFloat16}(undef, m, k * blocks)
-        for block in 0:(blocks - 1)
+        parts = zeros(BFloat16, m, k * blocks)
+        for block in 1:blocks
             parts = foldl(ntuple(identity, Val(4)); init = parts) do parts, c
-                nt.insert(parts, (1, block * k + c), identity.(nt.extract(column, (4c + 1, 1), (m, 1); step = (1, 1))))
+                nt.insert(parts, (1, c + (block - 1) * k), nt.extract(column, (4c + 1, 1), (m, 1); step = (1, 1)))
             end
         end
         nt.store(y, (1, j), parts)
@@ -2099,8 +2115,10 @@ end
             length(IRON.core_pool([IRON.core_plan(beside, IRON.design_streams([beside]))]))
         )
         @test kept() == 0
-        # It is an operand of a broadcast, not a tile.
-        @test occursin("is an operand of broadcasts only", kernel_error(() -> compiled(TileKernels.stored_part!, Float32, (64, 16, 16))))
+        # What is no broadcast takes a copy of the part, as `identity.(part)` is one.
+        for kernel in (TileKernels.stored_part!, TileKernels.summed_part!, TileKernels.reshaped_part!)
+            @test compiled(kernel, Float32, (64, 16, 16)) !== nothing
+        end
     end
 
     @testset "products of parts of tiles" begin

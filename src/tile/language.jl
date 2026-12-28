@@ -555,7 +555,7 @@ end
 """
     nt.extract(tile, index, shape) -> Tile
     nt.extract(tile, Val(index), Val(shape)) -> Tile
-    nt.extract(tile, index, shape; step) -> Window
+    nt.extract(tile, index, shape; step) -> part of a tile
 
 The part of `tile` of the constant `shape` at `index`, as in cuTile.jl: in
 every dimension, `tile` is divided into parts of `shape[d]` elements that do
@@ -586,10 +586,10 @@ With `step`, a tuple of constants, the parts are `step[d]` elements apart in
 dimension `d` in place of `shape[d]`, so they may overlap and may start at any
 row, as the rows that a stencil reads above and below its own. cuTile.jl has
 no such parts. The index along the rows is a constant, and that along the
-columns may be computed as above. Such a part is an operand of broadcasts
-only, which read it where it is in `tile`; `identity.(part)` is a tile of its
-own. The rows of `tile` are a multiple of the rows that the broadcast takes at
-a time.
+columns may be computed as above. A broadcast reads such a part where it is in
+`tile`, whose rows are a multiple of the rows that the broadcast takes at a
+time. Anything else that takes a tile takes the part too, and copies it first:
+where several do, `p = identity.(part)` is one copy for all of them.
 
     nt.extract(t, (2, 1), (64, 16); step = (1, 16))   # rows 2:65 of a tile of 68 x 16
     nt.extract(t, (1, c), (64, 8); step = (64, 1))    # columns c:c+7, for a computed `c`

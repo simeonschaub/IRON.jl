@@ -215,7 +215,7 @@ its arguments as they are.
 | [`layernorm`](@ref)`(a)` | of whole columns |
 | [`nt.extract`](@ref)`(a, index, shape)` | the part of `a` of the constant `shape` at `index`, which counts parts of that shape from 1 |
 | [`nt.insert`](@ref)`(a, index, value)` | `a` with that part replaced by `value` |
-| [`nt.extract`](@ref)`(a, index, shape; step)` | a part whose index counts steps of `step` elements, so that parts overlap or start at any row: an operand of broadcasts |
+| [`nt.extract`](@ref)`(a, index, shape; step)` | a part whose index counts steps of `step` elements, so that parts overlap or start at any row: a broadcast reads it where it is, anything else a copy |
 | `reshape(a, dims...)` | the tile in another shape |
 
 The functions that a broadcast can apply are those that work on vectors
