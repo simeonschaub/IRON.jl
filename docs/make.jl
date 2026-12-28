@@ -82,6 +82,7 @@ makedocs(;
             "guide/arrays.md",
             "guide/fuse.md",
             "guide/tile-kernels.md",
+            "guide/algorithms.md",
             "guide/lowering.md",
             "guide/low-precision.md",
             "guide/convolutions.md",

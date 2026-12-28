@@ -209,23 +209,89 @@ its arguments as they are.
 | `a + b`, `a - b`, `-a`, `a * s`, `a / s`, `map(f, a, b...)` | the broadcast each is, for a number `s` |
 | `T.(a)`, `convert(Tile{T}, a)` | the elements converted |
 | [`nt.rsqrt`](@ref)`.(a)` | `1 / sqrt(x)` of `Float32` elements |
-| `sum(a; dims)`, `maximum`, `minimum` | of each column (`dims = 1`) or each row (`dims = 2`) of a `Float32` tile |
+| `sum(a; dims)`, `maximum`, `minimum` | over the dimensions `dims` of a tile, an integer or a tuple of them, as in cuTile.jl: a tile of the same element type in which those dimensions have the size 1. Without `dims`, of the whole tile, as a number. For `Float32`, `BFloat16`, `Int32`, `Int16`, `UInt16`, `Int8` and `UInt8`; a sum of integers wraps. What each costs is below |
+| `argmin(a; dims)`, `argmax`, `findmin`, `findmax` | where the smallest or largest of each column or each row is, an `Int32` from 1, the first of equal ones; `findmin` and `findmax` give the elements too |
+| `transpose(a)`, `a'`, `permutedims(a, (2, 1))` | the transpose of a matrix, with shuffles of whole vectors (well under a cycle an element): for sizes that are powers of two and fill two vectors or more, for two rows or two columns, and for `Float32` and `Int32` in multiples of 16. Other tiles go an element at a time, about 10 cycles each |
 | [`layernorm`](@ref)`(a)` | of whole columns |
 | [`nt.extract`](@ref)`(a, index, shape)` | the part of `a` of the constant `shape` at `index`, which counts parts of that shape from 1 |
 | [`nt.insert`](@ref)`(a, index, value)` | `a` with that part replaced by `value` |
+| [`nt.extract`](@ref)`(a, index, shape; step)` | a part whose index counts steps of `step` elements, so that parts overlap or start at any row: an operand of broadcasts |
 | `reshape(a, dims...)` | the tile in another shape |
 
 The functions that a broadcast can apply are those that work on vectors
 ([Functions of numbers on lanes](@ref)). Any other is an error that names the
 function and the element type.
 
+A broadcast computes as many rows of a column at a time as fill a vector
+register with its widest element type: 64 of `Int8`, 32 of `Int16` and of
+`BFloat16`, 16 of the others. Every operand, every intermediate result and a
+number before and after its conversion count, so `Int8.(sums .>> 8)` of
+`Int32` sums takes 16. It takes fewer where the rows of the tile are no
+multiple of that, and 16 where a function has a method for a `Vec` of 16 lanes
+only. With narrow elements, give a tile 64 rows, or 32, and keep the widening
+out of the expressions that do not need it.
+
 **New tiles are usually free.** Tiles are values, but a core copies only
 where an old value is still used afterwards. A loaded tile is the memory the
 data arrived in. `acc = muladd(w, x, acc)` and `acc = acc .+ t` compute in the
 memory of `acc`. `nt.extract` gives a part where it is in its tile, and
-`nt.insert` into a tile that is not used afterwards writes into it. The
-report of [`IRON.@device_code_tiles`](@ref) names every copy a core does make,
-and the line that makes it necessary.
+`nt.insert` into a tile that is not used afterwards writes into it, and a
+broadcast that is only inserted is computed in the part it is inserted into,
+also where that part is rows of the tile, which are not contiguous.
+The report of [`IRON.@device_code_tiles`](@ref) names every copy a core does
+make, and the line that makes it necessary.
+
+**Broadcasts that follow each other are one loop.** A kernel may name its
+intermediate results:
+
+```julia
+t = x .+ s .* w
+u = t .* x .- w
+```
+
+costs what `u = (x .+ s .* w) .* x .- w` costs. A core computes both lines in
+one loop over the vectors of the tiles, `t` is not stored unless something
+else reads it, and what the lines share, such as the parts that a `Float32`
+factor is split into for a product, is computed once. This holds for
+broadcasts over tiles of one shape with nothing but other broadcasts, new
+tiles, numbers, parts and `nt.insert` of their results between them, so the
+two halves of a tile may be written as they read best:
+
+```julia
+both = nt.insert(nt.insert(nt.Tile{Float32}(undef, 2R, C), (1, 1), a .+ b), (2, 1), (a .- b) .* w)
+```
+
+is one loop that stores every vector where it belongs in `both`. An operand
+that a broadcast repeats, a column or a row, has to be a tile of its own for
+that: a loaded one or the result of a broadcast, not a part of another tile.
+
+**A short loop computes four vectors at a time.** A core waits several cycles
+for a vector it loads, so a loop that loads, adds and stores one vector in an
+iteration takes 11 cycles for it. Where the body of a broadcast is short, a
+core computes the vectors of four columns in an iteration, 2.5 cycles a
+vector for the same addition and 5 where the result replaces an operand, and
+the rest in a loop of single ones. The results are the same, and the program
+of a core grows by the three more bodies; long bodies, such as those with
+products of `Float32`, stay as they are.
+
+**A reduction is fast along dimensions that are whole vectors apart, or
+neighbors in twos.** `sum`, `maximum` and `minimum` reduce one dimension after
+the other, the last first. Elements that are whole vectors apart are combined
+a vector at a time: those of the second dimension of a tile whose first is a
+multiple of 16 (32 or 16 for `BFloat16`, 32 for `Int16`, 64 for `Int8`), and
+of any dimension after it. Neighbors, as the two rows of `reshape(t, 2, :)`, are
+combined by a shuffle of each two vectors, once for every factor of two;
+a whole column is folded to one vector first. Anything else, as three
+neighbors, is copied an element at a time to where a vector holds it, at 8 to
+10 cycles each. So the largest of every 2 x 2 positions of `values`, `R`
+positions by `H` rows by `C` channels with `R` a multiple of 16, is
+
+```julia
+pooled = maximum(reshape(values, 2, R ÷ 2, 2, H ÷ 2, C); dims = (1, 3))
+```
+
+which is one pass of vectors for the rows and one of shuffles for the
+positions, and has the size `(1, R ÷ 2, 1, H ÷ 2, C)`.
 
 ## Making a kernel fast
 

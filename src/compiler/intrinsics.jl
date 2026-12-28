@@ -705,28 +705,37 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vmatmul
     )
 end
 
-# The `aievec.shuffle` mode that transposes a `Mat`. The op is emitted directly:
-# `convert-vector-to-aievec` matches no `vector` op to it.
-shuffle_transpose_mode(::Type{Mat{8, 8, Int8}}) = "t8_8x8"
-shuffle_transpose_mode(::Type{M}) where {M <: Mat} =
-    kernel_error("the vector unit has no transpose for $M; only Mat{8, 8, Int8} is supported")
+# The `aievec.shuffle` mode that transposes a `Mat`: its columns are the rows of what
+# the mode reads. The op is emitted directly: `convert-vector-to-aievec` matches no
+# `vector` op to it.
+function shuffle_transpose_mode(::Type{Mat{R, C, T}}) where {R, C, T}
+    mode = Symbol("t", bitwidth(T), "_", C, "x", R)
+    (mode in SHUFFLE_MODES && R * C * sizeof(T) == 64) ||
+        kernel_error("the vector unit has no transpose for Mat{$R, $C, $T}; it has one for those of 64 bytes among `IRON.SHUFFLE_MODES`")
+    return String(mode)
+end
 
 emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vtranspose), ops) =
     emit_shuffle!(kc, block, mlir_type(kc.ctx, T), IR.Value[lookup!(kc, block, ops[1])], shuffle_transpose_mode(value_type(kc, ops[1])))
 
-function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vzip), ops)
-    lanes(T) * sizeof(eltype(T)) == 64 || kernel_error("`vzip` takes vectors of 64 bytes, not $(latest_string(T))")
-    # The mode is one of elements of 64 bits.
-    words = mlir_type(kc.ctx, Vec{8, Int64})
-    as(type, v) = push_result!(block, vector.bitcast(v; result = type, location = loc(kc.ctx)))
-    vectors = IR.Value[as(words, lookup!(kc, block, v)) for v in ops[1:2]]
-    mode = ops[3] === Val(1) ? "t64_2x8_lo" : "t64_2x8_hi"
-    return as(mlir_type(kc.ctx, T), emit_shuffle!(kc, block, words, vectors, mode))
+function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vshuffled), ops)
+    mode = only(typeof(last(ops)).parameters)
+    shape = shuffle_shape(mode)
+    lanes(T) * sizeof(eltype(T)) == 64 || kernel_error("`vshuffled` takes vectors of 64 bytes, not $(latest_string(T))")
+    shape.bits % bitwidth(eltype(T)) == 0 ||
+        kernel_error("the shuffle mode `$mode` moves pieces of $(shape.bits) bits, which are no whole lanes of $(latest_string(T))")
+    length(ops) - 1 == 1 + shape.two ||
+        kernel_error("the shuffle mode `$mode` takes $(shape.two ? "two vectors" : "one vector"), not $(length(ops) - 1)")
+    # The op wants the pieces of its mode as the elements.
+    pieces = parse(IR.Type, "vector<$(512 ÷ shape.bits)xi$(shape.bits)>"; context = kc.ctx)
+    as(type, v) = IR.type(v) == type ? v : push_result!(block, vector.bitcast(v; result = type, location = loc(kc.ctx)))
+    vectors = IR.Value[as(pieces, lookup!(kc, block, v)) for v in ops[1:(end - 1)]]
+    return as(mlir_type(kc.ctx, T), emit_shuffle!(kc, block, pieces, vectors, String(mode)))
 end
 
 function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vjoined), ops)
     bytes = lanes(T) * sizeof(eltype(T))
-    bytes in (16, 32, 64) || kernel_error("`vjoined` makes a vector of 16, 32 or 64 bytes, not $(latest_string(T))")
+    bytes in (16, 32, 64, 128) || kernel_error("`vjoined` makes a vector of 16, 32, 64 or 128 bytes, not $(latest_string(T))")
     operands = IR.Value[lookup!(kc, block, v) for v in ops[1:2]]
     if bytes < 64
         return emit_lanes!(kc, block, T, operands, 0:(lanes(T) - 1))
@@ -736,7 +745,7 @@ end
 
 function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vhalf), ops)
     bytes = lanes(T) * sizeof(eltype(T))
-    bytes in (8, 16, 32) || kernel_error("`vhalf` takes a vector of 16, 32 or 64 bytes, whose half is not $(latest_string(T))")
+    bytes in (8, 16, 32, 64) || kernel_error("`vhalf` takes a vector of 16, 32, 64 or 128 bytes, whose half is not $(latest_string(T))")
     if bytes < 32
         v, first = lookup!(kc, block, ops[1]), ops[2] === Val(1) ? 0 : lanes(T)
         return emit_lanes!(kc, block, T, IR.Value[v, v], first:(first + lanes(T) - 1))
@@ -744,7 +753,7 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vhalf),
     return emit_half!(kc, block, T, lookup!(kc, block, ops[1]), ops[2] === Val(1) ? 0 : 1)
 end
 
-# The first (`index = 0`) or the second half of `source`, a vector of 64 bytes, as a `T`.
+# The first (`index = 0`) or the second half of `source`, a vector of 64 or 128 bytes, as a `T`.
 emit_half!(kc::KernelContext, block::IR.Block, @nospecialize(T), source::IR.Value, index::Int) = push_result!(
     block, create_op(
         "aievec.ext", loc(kc.ctx);

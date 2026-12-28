@@ -18,7 +18,7 @@ The launches, [`@npu`](@ref IRON.@npu) and [`@tile`](@ref IRON.@tile), are IRON'
 """
 module NPUTile
 
-using ..IRON: IRON, IRONMethodTable, @intrinsic, KernelError, kernel_problem, Vec, vload, vstore!, Cursor, cursor, stepped, vbroadcast, vwindow, vzip, vjoined, vhalf, vmatmul, vtranspose, vsrs, vups, Mat, convert_elements, reduce_lanes, mac_columns!, inverse_sqrt, shift_round_saturate
+using ..IRON: IRON, IRONMethodTable, @intrinsic, KernelError, kernel_problem, Vec, vload, vstore!, Cursor, cursor, stepped, vbroadcast, vreinterpret, vwindow, vshuffled, vzip, vinterleave, vjoined, vhalf, vmatmul, vtranspose, vsrs, vups, Mat, convert_elements, reduce_lanes, mac_columns!, inverse_sqrt, shift_round_saturate
 import ..IRON: Tile
 using ..IRON: BFloat16, UNIT_LANES, decode_tile!
 using LinearAlgebra: LinearAlgebra, mul!
@@ -28,9 +28,19 @@ using LinearAlgebra: LinearAlgebra, mul!
 const nt = NPUTile
 
 include("language.jl")
+include("windows.jl")
+include("reductions.jl")
+include("search.jl")
 include("quantized.jl")
 include("integers.jl")
 include("strips.jl")
+
+# The transpose of a tile of `Int8` is not computed where it is the first factor of a product
+# (see `TransposedTile`). Anywhere else it is the tile that `permutedims` makes.
+@inline Base.permutedims(t::TransposedTile) = t.tile
+@inline Base.Broadcast.broadcastable(t::TransposedTile) = transposed_tile(t.tile)
+@inline store(a::TileArray, index, t::TransposedTile; options...) = store(a, index, transposed_tile(t.tile); options...)
+@inline store(v::TiledView, index, t::TransposedTile; options...) = store(v, index, transposed_tile(t.tile); options...)
 
 # --- what a launch asks of a kernel, and what it shows ------------------------------------
 #

@@ -166,6 +166,16 @@ name when the kernel is compiled.
 shift. `<<` by `n` compiles to `n` additions, so keep left shifts short.
 There is no integer division.
 
+`*` of integer lanes compiles at the lane counts of the table, but it is not
+one instruction: the core's compiler of mlir-aie 1.5.0 multiplies lane after
+lane, which costs 3.3 to 4.3 cycles an element, where an addition of 16 lanes
+is one cycle. The multiplier of the vector unit is used by the integer matrix
+products only (`muladd` of `Int8` tiles and the kernels of `*`). Lane products that
+use it need the change to the core's compiler on the branch
+`sds/aie2p-int-mul` of mlir-aie; until that is in a release, keep integer
+products out of loops over lanes where a matrix product or a shift does the
+same.
+
 Signed lanes narrow with saturation: `clamp(v, Int8)` or `clamp(v, Int16)` of
 16, 32 or 64 lanes of `Int32`. `v % T` keeps the low bits instead, also in a
 core that has such a `clamp`.

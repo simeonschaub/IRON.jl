@@ -406,6 +406,7 @@ copy_lanes(::Type{T}) where {T} = 64 ÷ sizeof(T)
 
 """
     Tile{T}(undef, dims...) -> Tile{T, Tuple{dims...}}
+    Tile{T}(undef, dims::Tuple) -> Tile{T, Tuple{dims...}}
 
 A tile of the core's own in a tile kernel, of constant `dims`, with whatever its
 memory holds. A tile that a kernel fills and then [`nt.store`](@ref)s is written
@@ -417,26 +418,42 @@ Prefer `zeros(T, dims...)`, `fill(x, dims...)` and functions that return new
 tiles.
 """
 @inline Tile{T}(::UndefInitializer, dims::Integer...) where {T} = new_tile(Tile{T, Tuple{map(Int, dims)...}})
+@inline Tile{T}(::UndefInitializer, dims::Tuple{Vararg{Integer}}) where {T} = Tile{T}(undef, dims...)
 
 # fill!(tile, x) -> tile
 #
 # Set every element of `tile` to `x`, a vector at a time. Discouraged in a
 # kernel, as all that changes a tile in place is: `fill(x, dims...)` is a new one.
-@inline function Base.fill!(t::Tile{T}, x) where {T}
-    L = copy_lanes(T)
-    n = length(t)
-    flat = tile_view(Tile{T, Tuple{n}}, t, 0)
-    if n % L == 0
-        v = vbroadcast(Vec{L, T}, convert(T, x))
-        for i in 1:L:n
-            vstore!(v, flat, i)
+@inline Base.fill!(t::Tile{T}, x) where {T} = filled!(t, convert(T, x))
+# With vectors of a register, and one of half a register for what is left of a tile that is no
+# whole number of registers, such as a column of 16 `BFloat16`. Other tiles are set an element
+# at a time.
+@generated function filled!(t::Tile{T, D}, x::T) where {T, D}
+    n, L = prod(D.parameters), copy_lanes(T)
+    half = L % 2 == 0 && n % L == L ÷ 2
+    (n % L == 0 || half) || return quote
+        Base.@_inline_meta
+        flat = tile_view(Tile{T, Tuple{$n}}, t, 0)
+        for i in 1:$n
+            flat[i] = x
         end
-    else
-        for i in 1:n
-            flat[i] = convert(T, x)
-        end
+        t
     end
-    return t
+    whole = n - n % L
+    return quote
+        Base.@_inline_meta
+        flat = tile_view(Tile{T, Tuple{$n}}, t, 0)
+        $(
+            whole == 0 ? nothing : quote
+                    v = vbroadcast(Vec{$L, T}, x)
+                    for i in 1:$L:$whole
+                        vstore!(v, flat, i)
+                end
+                end
+        )
+        $(half ? :(vstore!(vbroadcast(Vec{$(L ÷ 2), T}, x), flat, $(whole + 1))) : nothing)
+        t
+    end
 end
 
 # zeros(T, dims...), ones(T, dims...), fill(x, dims...) -> Tile
@@ -461,23 +478,64 @@ Base.Experimental.@overlay IRONMethodTable @inline Base.fill(x, dims::NTuple{N, 
 @inline function Base.copyto!(dest::Tile{T}, src::Tile{T}) where {T}
     n = length(dest)
     length(src) == n || throw(KernelError("`copyto!` of a tile of $(length(src)) elements to one of $n"))
-    copy_elements!(tile_view(Tile{T, Tuple{n}}, dest, 0), 0, tile_view(Tile{T, Tuple{n}}, src, 0), 0, n)
+    copy_whole!(tile_view(Tile{T, Tuple{n}}, dest, 0), tile_view(Tile{T, Tuple{n}}, src, 0))
     return dest
+end
+# Four vectors in each iteration where the elements are a multiple of that: a
+# core starts the next load while one is on its way, and a loop of one vector
+# an iteration waits for each (11 cycles a vector, measured, against 3).
+@inline function copy_whole!(dest::Tile{T, Tuple{n}}, src::Tile{T, Tuple{n}}) where {T, n}
+    L = copy_lanes(T)
+    if n % 4L == 0
+        for i in 1:4L:n
+            a, b = vload(Vec{L, T}, src, i), vload(Vec{L, T}, src, i + L)
+            c, d = vload(Vec{L, T}, src, i + 2L), vload(Vec{L, T}, src, i + 3L)
+            vstore!(a, dest, i)
+            vstore!(b, dest, i + L)
+            vstore!(c, dest, i + 2L)
+            vstore!(d, dest, i + 3L)
+        end
+    else
+        copy_elements!(dest, 0, src, 0, n)
+    end
+    return nothing
 end
 
 # Copy the matrix `value` into the part of `dest` that starts at element
-# `offset` (0-based) of it, a column at a time: an `nt.insert` of a part that
-# is not contiguous.
-@inline function copy_part!(dest::Tile{T, Tuple{M, N}}, value::Tile{T, Tuple{U, V}}, offset::Int) where {T, M, N, U, V}
+# `offset` (0-based) of it: an `nt.insert` of a part that is not contiguous.
+# `Val(true)` says that every column of the part starts at a multiple of a
+# vector, as `part_of_vectors` finds, and is copied in vectors. The choice is
+# made when the kernel is compiled: a core has no branch around a loop here.
+@inline function copy_part!(dest::Tile{T, Tuple{M, N}}, value::Tile{T, Tuple{U, V}}, offset::Int, ::Val{true}) where {T, M, N, U, V}
     flat, from = tile_view(Tile{T, Tuple{M * N}}, dest, 0), tile_view(Tile{T, Tuple{U * V}}, value, 0)
-    for j in 1:V
-        copy_elements!(flat, offset + (j - 1) * M, from, (j - 1) * U, U)
+    L = copy_lanes(T)
+    if V % 4 == 0
+        # Four columns in each iteration, as `copy_whole!` has four vectors.
+        for j in 1:4:V, i in 1:L:U
+            at, to = (j - 1) * U + i, offset + (j - 1) * M + i
+            a, b = vload(Vec{L, T}, from, at), vload(Vec{L, T}, from, at + U)
+            c, d = vload(Vec{L, T}, from, at + 2U), vload(Vec{L, T}, from, at + 3U)
+            vstore!(a, flat, to)
+            vstore!(b, flat, to + M)
+            vstore!(c, flat, to + 2M)
+            vstore!(d, flat, to + 3M)
+        end
+    else
+        for j in 1:V, i in 1:L:U
+            vstore!(vload(Vec{L, T}, from, (j - 1) * U + i), flat, offset + (j - 1) * M + i)
+        end
     end
     return dest
 end
-@inline copy_part!(dest::Tile, value::Tile, offset::Int) =
+@inline function copy_part!(dest::Tile{T, Tuple{M, N}}, value::Tile{T, Tuple{U, V}}, offset::Int, ::Val{false}) where {T, M, N, U, V}
+    flat, from = tile_view(Tile{T, Tuple{M * N}}, dest, 0), tile_view(Tile{T, Tuple{U * V}}, value, 0)
+    for j in 1:V, i in 1:U
+        flat[offset + (j - 1) * M + i] = from[(j - 1) * U + i]
+    end
+    return dest
+end
+@inline copy_part!(dest::Tile, value::Tile, offset::Int, ::Val) =
     kernel_problem("an `nt.insert` of a part that is not contiguous is of a matrix")
-
 # Copy `n` elements, a constant, from element `from` of `src` on to element `to`
 # of `dest` on, both 0-based: vectors where both start at a multiple of a vector.
 @inline function copy_elements!(dest::Tile{T, Tuple{D}}, to::Int, src::Tile{T, Tuple{S}}, from::Int, n::Int) where {T, D, S}
@@ -497,6 +555,7 @@ end
 """
     nt.extract(tile, index, shape) -> Tile
     nt.extract(tile, Val(index), Val(shape)) -> Tile
+    nt.extract(tile, index, shape; step) -> Window
 
 The part of `tile` of the constant `shape` at `index`, as in cuTile.jl: in
 every dimension, `tile` is divided into parts of `shape[d]` elements that do
@@ -522,8 +581,23 @@ matrix, is an operand of `muladd` only, which reads it where it is.
     nt.extract(xs, (1, 1), (16, 8))      # the first 16 rows of a tile of 32 x 8
     nt.extract(sums, (1, i), (64, 16))   # columns 16i-15:16i of the sums, for a computed `i`
     nt.extract(w, (1, 1), (64, 56))      # the first 56 columns of a tile of 64 x 64
+
+With `step`, a tuple of constants, the parts are `step[d]` elements apart in
+dimension `d` in place of `shape[d]`, so they may overlap and may start at any
+row, as the rows that a stencil reads above and below its own. cuTile.jl has
+no such parts. The index along the rows is a constant, and that along the
+columns may be computed as above. Such a part is an operand of broadcasts
+only, which read it where it is in `tile`; `identity.(part)` is a tile of its
+own. The rows of `tile` are a multiple of the rows that the broadcast takes at
+a time.
+
+    nt.extract(t, (2, 1), (64, 16); step = (1, 16))   # rows 2:65 of a tile of 68 x 16
+    nt.extract(t, (1, c), (64, 8); step = (64, 1))    # columns c:c+7, for a computed `c`
 """
-@inline function extract(t::Tile{T, D}, index::NTuple{N, Integer}, shape::NTuple{N, Integer}) where {T, D, N}
+@inline function extract(
+        t::Tile{T, D}, index::NTuple{N, Integer}, shape::NTuple{N, Integer}; step::Union{Nothing, Tuple} = nothing,
+    ) where {T, D, N}
+    step === nothing || return window(t, map(Int, index), map(Int, shape), map(Int, step))
     dims = size(t)
     length(dims) == N || throw(KernelError("a part of a tile of $(length(dims)) dimensions has as many indices, not $N"))
     all(map((n, s) -> 1 <= s <= n, dims, shape)) ||
@@ -852,9 +926,13 @@ end
 
 # What the function of a broadcast is applied to for an operand: the lanes
 # of a tile, and anything else as it is.
-@inline lanes_of(::Tile{T}) where {T} = Vec{TILE_LANES, T}
-@inline lanes_of(::Splat{U}) where {U} = Vec{TILE_LANES, U}
-@inline lanes_of(x) = typeof(x)
+@inline lanes_of(x) = lanes_of(x, Val(TILE_LANES))
+@inline lanes_of(::Tile{T}, ::Val{L}) where {T, L} = Vec{L, T}
+@inline lanes_of(::Splat{U}, ::Val{L}) where {U, L} = Vec{L, U}
+@inline lanes_of(x, ::Val) = typeof(x)
+# What Julia wraps so that it is not broadcast over: of `t .^ 2`, the function
+# `^` and the exponent as a `Val`, which `Base.literal_pow` takes.
+@inline lanes_of(x::Base.RefValue, ::Val) = typeof(x[])
 
 # The element type of an operand that is a tile, and `Nothing` of any other.
 @inline tile_eltype(::Tile{T}) where {T} = T
@@ -896,11 +974,47 @@ const UNRULED = Union{typeof(<<), typeof(>>), typeof(>>>), typeof(copysign), typ
 # the kernel that names it.
 @generated ruled(bc::Base.Broadcast.Broadcasted{TileStyle}) = ruled_code(bc)
 
+# broadcast_lanes(bc) -> Val
+#
+# The rows of a column that a broadcast computes at a time: as many lanes as
+# fill a vector register with the widest element type of the expression, so
+# 64 of `Int8`, 32 of `Int16` and of `BFloat16`, and 16 of the others. The
+# operands, what every function of the expression gives, and both types of a
+# number that is converted count. It is $TILE_LANES if the rows of the result
+# are no multiple of more, or if a function has a method for `Vec`s of
+# $TILE_LANES lanes only.
+@generated broadcast_lanes(bc::Base.Broadcast.Broadcasted{TileStyle}) = ruled_code(bc; lanes = true)
+
+# The lanes of a broadcast to `M` rows over values and element types `xs`.
+@generated function widest_lanes(::Val{M}, xs::Vararg{Any, A}) where {M, A}
+    bits, rows = 0, M
+    for X in xs
+        types = X <: Union{Tile, Window} ? (eltype(X),) : X <: Splat ? (X.parameters...,) :
+            (X <: Type && X isa DataType && !isempty(X.parameters)) ? (X.parameters[1],) : ()
+        # A window is read where it is in its tile, whose rows count too.
+        X <: Window && (rows = gcd(rows, X.parameters[3]))
+        for T in types
+            (T isa DataType && isbitstype(T) && T <: Number) && (bits = max(bits, 8 * sizeof(T)))
+        end
+    end
+    for L in (64, 32)
+        bits > 0 && L * bits <= 512 && rows % L == 0 && return :(Val($L))
+    end
+    return :(Val(TILE_LANES))
+end
+
+# Whether `V`, what a function gives for vectors of `L` lanes, is such a
+# vector of `E`, as it is for vectors of $TILE_LANES.
+same_lanes(@nospecialize(V), ::Val{L}, @nospecialize(E)) where {L} = V !== Union{} && V <: Vec{L} && vec_eltype(V) === E
+
 # The code of `ruled` for a broadcast of type `BC`: a line for every function
 # of the expression, the innermost first, so that inference follows no
 # recursion.
-function ruled_code(@nospecialize(BC))
+function ruled_code(@nospecialize(BC); lanes::Bool = false)
     code = Expr(:block)
+    # For the lanes: the types of the tiles, what types the lanes depend on,
+    # and the functions with their operands, the innermost first.
+    tiles, widths, applied = Any[], Any[], Any[]
     names = 0
     name(prefix) = Symbol(prefix, names += 1)
     operands(@nospecialize(X)) = X.parameters[4].parameters
@@ -913,34 +1027,54 @@ function ruled_code(@nospecialize(BC))
     # The variables of the broadcast, of the element type and of the lanes of
     # the function at `at`.
     function node(@nospecialize(X), at)
-        values, eltypes, nested = Any[], Any[], Any[]
+        values, eltypes, nested, wide = Any[], Any[], Any[], Any[]
         for (i, Y) in enumerate(operands(X))
             y = :($at.args[$i])
             if Y <: Base.Broadcast.Broadcasted{TileStyle}
-                b, E, V = node(Y, y)
-                push!(values, b); push!(eltypes, E); push!(nested, V)
+                b, E, V, W = node(Y, y)
+                push!(values, b); push!(eltypes, E); push!(nested, V); push!(wide, W)
             else
                 v = name(:x)
+                Y <: Union{Tile, Window} && push!(tiles, Y)
                 push!(code.args, :($v = $(Y <: Base.Broadcast.Broadcasted ? scalar(Y, y) : y)))
-                push!(values, v); push!(eltypes, :(tile_eltype($v))); push!(nested, nothing)
+                push!(values, v); push!(eltypes, :(tile_eltype($v))); push!(nested, nothing); push!(wide, nothing)
             end
         end
-        f, args, lanes, V, b, E = name(:f), name(:args), name(:lanes), name(:V), name(:b), name(:E)
+        f, args, operand_lanes, V, b, E, W = name(:f), name(:args), name(:lanes), name(:V), name(:b), name(:E), name(:W)
         lane(i) = nested[i] === nothing ? :(lanes_of($args[$i])) : nested[i]
         append!(
             code.args, (
                 :($f = $at.f),
                 :($args = ruled_args($f, ($(values...),), ($(eltypes...),))),
-                :($lanes = ($(map(lane, eachindex(values))...),)),
-                :($V = Base.promote_op($f, $lanes...)),
-                :($V === Union{} && return no_lanes($f, $lanes...)),
+                :($operand_lanes = ($(map(lane, eachindex(values))...),)),
+                :($V = Base.promote_op($f, $operand_lanes...)),
+                :($V === Union{} && return $(lanes ? :(Val(TILE_LANES)) : :(no_lanes($f, $operand_lanes...)))),
                 :($b = Base.Broadcast.Broadcasted{TileStyle}($f, $args)),
                 :($E = vec_eltype($V)),
             )
         )
-        return b, E, V
+        append!(widths, (:($args[$i]) for i in eachindex(values) if nested[i] === nothing))
+        push!(widths, E)
+        push!(applied, (; f, args, wide, E, W))
+        return b, E, V, W
     end
-    push!(code.args, :(return $(node(BC, :bc)[1])))
+    top = node(BC, :bc)
+    lanes || (push!(code.args, :(return $(top[1]))); return code)
+    # The rows of the result, if the tiles broadcast: `copy` reports those
+    # that do not.
+    M = try
+        first(broadcast_matrix(tiles))
+    catch
+        0
+    end
+    l = name(:l)
+    push!(code.args, :($l = widest_lanes(Val($M), $(widths...))))
+    for a in applied
+        operand(i) = a.wide[i] === nothing ? :(lanes_of($(a.args)[$i], $l)) : a.wide[i]
+        push!(code.args, :($(a.W) = Base.promote_op($(a.f), $(map(operand, eachindex(a.wide))...))))
+        push!(code.args, :(same_lanes($(a.W), $l, $(a.E)) || return Val(TILE_LANES)))
+    end
+    push!(code.args, :(return $l))
     return code
 end
 
@@ -951,7 +1085,8 @@ function no_lanes_message(@nospecialize(F), lanes)
     operand(@nospecialize(V)) = V <: Vec ? "a tile of $(eltype(V))" : "a $V"
     operands = Any[L.parameters[1] for L in lanes if !(L.parameters[1] <: Base.RefValue)]
     return "$(function_name(F)) has no method for $(join(map(operand, operands), ", ")): a function of tiles is \
-        applied to `Vec`s of $TILE_LANES of their elements at a time, and has to have a method for them"
+        applied to `Vec`s of $TILE_LANES of their elements at a time, or of more of them that fill a vector \
+        register, and has to have a method for them"
 end
 function_name(@nospecialize(F)) = Base.issingletontype(F) ? "`$(F.instance)`" : "a `$F`"
 function_name(::Type{ConvertTo{T}}) where {T} = "the conversion to `$T`"
@@ -966,7 +1101,7 @@ matrix_shape(@nospecialize(T::Type{<:Tile})) =
 
 # The shape of the result of a broadcast over arguments of these types, as a matrix.
 function broadcast_matrix(types)
-    shapes = Tuple{Int, Int}[matrix_shape(T) for T in types if T <: Tile]
+    shapes = Tuple{Int, Int}[matrix_shape(T) for T in types if T <: Union{Tile, Window}]
     isempty(shapes) && throw(KernelError("a broadcast over tiles has a tile among its arguments"))
     M, N = maximum(first, shapes), maximum(last, shapes)
     for (m, n) in shapes
@@ -981,30 +1116,32 @@ lane_type(::Type{<:Tile{T}}) where {T} = T
 lane_type(::Type{T}) where {T <: Number} = T
 lane_type(@nospecialize(T)) = throw(KernelError("a broadcast over tiles takes tiles and numbers, not a $T"))
 
-# The vector of 16 lanes that argument `x` of a broadcast to `M x N` has for the
-# rows from `i` on of column `j`.
-@inline function lanes_at(x::Tile{T, Tuple{M, N}}, ::Val{M}, i::Int, j::Int) where {T, M, N}
-    return N == 1 ? vload(Vec{TILE_LANES, T}, x, i, 1) : vload(Vec{TILE_LANES, T}, x, i, j)
+# The vector of `L` lanes that argument `x` of a broadcast to `M x N` has for
+# the rows from `i` on of column `j`.
+@inline function lanes_at(x::Tile{T, Tuple{M, N}}, ::Val{M}, ::Val{L}, i::Int, j::Int) where {T, M, N, L}
+    return N == 1 ? vload(Vec{L, T}, x, i, 1) : vload(Vec{L, T}, x, i, j)
 end
-@inline lanes_at(x::Tile{T, Tuple{M}}, ::Val{M}, i::Int, j::Int) where {T, M} = vload(Vec{TILE_LANES, T}, x, i)
-@inline lanes_at(x::Tile{T, Tuple{1, N}}, ::Val{M}, i::Int, j::Int) where {T, M, N} = vbroadcast(Vec{TILE_LANES, T}, x[1, j])
-@inline lanes_at(x::Tile{T, Tuple{1}}, ::Val{M}, i::Int, j::Int) where {T, M} = vbroadcast(Vec{TILE_LANES, T}, x[1])
-@inline lanes_at(x::Number, ::Val, i::Int, j::Int) = x
-@inline lanes_at(s::Splat{U, T}, ::Val, i::Int, j::Int) where {U, T} =
-    convert_elements(U, vbroadcast(Vec{TILE_LANES, T}, s.x))
+@inline lanes_at(x::Tile{T, Tuple{M}}, ::Val{M}, ::Val{L}, i::Int, j::Int) where {T, M, L} = vload(Vec{L, T}, x, i)
+@inline lanes_at(x::Tile{T, Tuple{1, N}}, ::Val{M}, ::Val{L}, i::Int, j::Int) where {T, M, N, L} = vbroadcast(Vec{L, T}, x[1, j])
+@inline lanes_at(x::Tile{T, Tuple{1}}, ::Val{M}, ::Val{L}, i::Int, j::Int) where {T, M, L} = vbroadcast(Vec{L, T}, x[1])
+@inline lanes_at(x::Number, ::Val, ::Val, i::Int, j::Int) = x
+@inline lanes_at(x::Base.RefValue, ::Val, ::Val, i::Int, j::Int) = x[]
+@inline lanes_at(s::Splat{U, T}, ::Val, ::Val{L}, i::Int, j::Int) where {U, T, L} =
+    convert_elements(U, vbroadcast(Vec{L, T}, s.x))
+@inline lanes_at(x, m::Val, i::Int, j::Int) = lanes_at(x, m, Val(TILE_LANES), i, j)
 
 # The shape of the result of a broadcast over these arguments: a vector if every
 # tile among them is one.
 @generated function broadcast_shape(args::Vararg{Any, A}) where {A}
     M, N = broadcast_matrix(args)
-    vector = all(X -> !(X <: Tile) || ndims(X) == 1, args)
+    vector = all(X -> !(X <: Union{Tile, Window}) || ndims(X) == 1, args)
     return vector ? :(($M,)) : :(($M, $N))
 end
 
 # The element type of the vectors that the function of a broadcast returns.
-lanes_eltype(::Type{Vec{TILE_LANES, T}}) where {T} = T
-lanes_eltype(@nospecialize(V)) = throw(
-    KernelError("the function of a broadcast over tiles has to return a `Vec` of $TILE_LANES lanes for vectors of the elements; it returns a $V")
+lanes_eltype(::Type{Vec{L, T}}, ::Val{L}) where {L, T} = T
+lanes_eltype(@nospecialize(V), ::Val{L}) where {L} = throw(
+    KernelError("the function of a broadcast over tiles has to return a `Vec` of $L lanes for vectors of the elements; it returns a $V")
 )
 
 @inline flat(bc::Base.Broadcast.Broadcasted{TileStyle}) = Base.Broadcast.flatten(ruled(bc))
@@ -1012,8 +1149,10 @@ lanes_eltype(@nospecialize(V)) = throw(
 @inline function Base.copy(bc::Base.Broadcast.Broadcasted{TileStyle})
     f = flat(bc)
     shape = broadcast_shape(f.args...)
-    V = Base.promote_op(apply_lanes, typeof(f.f), Val{shape[1]}, Int, Int, map(typeof, f.args)...)
-    return broadcast_result(copyto!(new_tile(Tile{lanes_eltype(V), Tuple{shape...}}), bc), f.args...)
+    l = broadcast_lanes(bc)
+    check_windows(Val(shape[1]), l, f.args...)
+    V = Base.promote_op(apply_lanes, typeof(f.f), Val{shape[1]}, typeof(l), Int, Int, map(typeof, f.args)...)
+    return broadcast_result(copyto!(new_tile(Tile{lanes_eltype(V, l), Tuple{shape...}}), bc), f.args...)
 end
 
 # The result of a broadcast over `args` that was computed in the new tile
@@ -1026,8 +1165,8 @@ end
 # dest .= f.(tiles...)
 #
 # A dotted expression over tiles and numbers, computed into the tile `dest`, 16
-# rows of a column at a time: the functions are applied to [`Vec`](@ref)s, as
-# under [`@fuse`](@ref). Without `dest`, the result is a new tile of the core's.
+# rows of a column at a time, or the 32 or 64 that `broadcast_lanes` gives: the
+# functions are applied to [`Vec`](@ref)s, as under [`@fuse`](@ref). Without `dest`, the result is a new tile of the core's.
 # `dest` may be an argument of the expression that has its shape. `dest .= ...`
 # is discouraged in a kernel, as all that changes a tile in place is.
 @inline Base.copyto!(dest::Tile, bc::Base.Broadcast.Broadcasted{TileStyle}) = copy_lanes!(dest, bc)
@@ -1040,8 +1179,10 @@ end
         KernelError("a broadcast over tiles computes $TILE_LANES rows at a time: the result has $M rows")
     )
     out = tile_view(Tile{T, Tuple{M, N}}, dest, 0)
-    for j in 1:N, i in 1:TILE_LANES:M
-        vstore!(apply_lanes(f.f, Val(M), i, j, f.args...), out, i, j)
+    l = broadcast_lanes(bc)
+    check_windows(Val(M), l, f.args...)
+    for j in 1:N, i in 1:lane_count(l):M
+        vstore!(apply_lanes(f.f, Val(M), l, i, j, f.args...), out, i, j)
     end
     return dest
 end
@@ -1049,60 +1190,106 @@ end
 @inline Base.Broadcast.materialize!(dest::Tile, bc::Base.Broadcast.Broadcasted{<:Any}) =
     throw(KernelError("a broadcast into a tile has a tile among its arguments"))
 
-@inline apply_lanes(f::F, m::Val, i::Int, j::Int, args::Vararg{Any, A}) where {F, A} =
-    f(map(x -> lanes_at(x, m, i, j), args)...)
+@inline apply_lanes(f::F, m::Val, l::Val, i::Int, j::Int, args::Vararg{Any, A}) where {F, A} =
+    f(map(x -> lanes_at(x, m, l, i, j), args)...)
+lane_count(::Val{L}) where {L} = L
 
-# --- reductions ---------------------------------------------------------------------------
+# --- transposes ---------------------------------------------------------------------------
 
-# sum(tile; dims), maximum(tile; dims), minimum(tile; dims)
+# transpose(tile), permutedims(tile), permutedims(tile, perm), tile'
 #
-# The sum, the largest or the smallest of each column (`dims = 1`) or of each
-# row (`dims = 2`) of a tile of `Float32` whose rows are a multiple of 16: a
-# tile of one row or of one column, which a broadcast takes as a value per
-# column or per row.
-@inline Base.sum(t::Tile; dims = nothing) = reduce_tile(+, t, dims)
-@inline Base.maximum(t::Tile; dims = nothing) = reduce_tile(max, t, dims)
-@inline Base.minimum(t::Tile; dims = nothing) = reduce_tile(min, t, dims)
+# The transpose of a matrix, as a new tile, as in cuTile.jl: with shuffles of
+# whole vectors for the sizes below, and otherwise an element at a time. Of a
+# vector, the row that it is, which is the same memory.
+@inline Base.transpose(t::Tile{T, Tuple{M, N}}) where {T, M, N} = transposed_tile(t)
+@inline Base.transpose(t::Tile{T, Tuple{M}}) where {T, M} = reshape(t, 1, M)
+@inline Base.adjoint(t::Tile{T}) where {T <: Real} = transpose(t)
+@inline Base.permutedims(t::Tile{T, Tuple{M, N}}) where {T, M, N} = transposed_tile(t)
+@inline Base.permutedims(t::Tile{T, Tuple{M}}) where {T, M} = reshape(t, 1, M)
+@inline function Base.permutedims(t::Tile{T, Tuple{M, N}}, perm) where {T, M, N}
+    perm == (2, 1) && return transposed_tile(t)
+    perm == (1, 2) && return t
+    return kernel_problem("`permutedims` of a tile that is a matrix takes the dimensions `(2, 1)` or `(1, 2)`")
+end
+@inline Base.permutedims(t::Tile, perm) =
+    kernel_problem("`permutedims` and `transpose` are of a tile that is a matrix or a vector")
 
-@inline reduce_tile(op, t::Tile, dims) = kernel_problem(
-    "a tile that is a matrix of `Float32` is reduced over its columns, `sum(tile; dims = 1)`, or over its rows, \
-    `dims = 2`: there is no reduction of a tile of another type, or to a number"
+@inline transposed_tile(t::Tile) = transposed_elements(t)
+@inline function transposed_elements(t::Tile{T, Tuple{M, N}}) where {T, M, N}
+    out = Tile{T}(undef, N, M)
+    for i in 1:M, j in 1:N
+        out[j, i] = t[i, j]
+    end
+    return out
+end
+# Elements of 32 bits in blocks of 16 x 16: the 16 columns of a block are 16
+# vectors, and four rounds of the lanes of two of them in turn
+# (`interleaved_columns`) make them its rows. For sizes that are multiples of 16.
+@inline function transposed_blocks(t::Tile{T, Tuple{M, N}}) where {T <: Union{Float32, Int32}, M, N}
+    out = Tile{T}(undef, N, M)
+    V = Vec{TILE_LANES, T}
+    for i in 1:TILE_LANES:M, j in 1:TILE_LANES:N
+        rows = transposed_columns(ntuple(c -> vload(V, t, i, j + c - 1), Val(TILE_LANES)))
+        store_columns!(out, j, i, rows...)
+    end
+    return out
+end
+# Elements that fill a register by 16, 32 or 64, as rounds of one shuffle a vector over the
+# whole tile: the lanes of the two halves of the tile in turn move the columns' index below
+# the rows', once for every factor of two in the columns, and every other lane of each two
+# vectors moves the rows' index above the columns'. Whichever takes fewer rounds is taken.
+# That is for sizes that are powers of two, of two vectors or more, and for two rows or two
+# columns of any even number of vectors. Elements of 32 bits go in blocks where they can,
+# and other tiles an element at a time.
+@inline function transposed_tile(t::Tile{T, Tuple{M, N}}) where {T <: Union{Int8, UInt8, Int16, UInt16, BFloat16, Float32, Int32}, M, N}
+    # Blocks take a third of the cycles of rounds where there are both.
+    (T <: Union{Float32, Int32} && M % TILE_LANES == 0 && N % TILE_LANES == 0) && return transposed_blocks(t)
+    ((M * N) % (2 * register_lanes(T)) == 0 && ((ispow2(M) && ispow2(N)) || M == 2 || N == 2)) || return transposed_elements(t)
+    flat = tile_view(Tile{T, Tuple{M * N}}, t, 0)
+    joined = N == 2 || (M != 2 && trailing_zeros(N) <= trailing_zeros(M))
+    return reshape(shuffled_rounds(flat, Val(trailing_zeros(joined ? N : M)), Val(joined)), N, M)
+end
+# `Rounds` times: the lanes of the two halves of `from` in turn (`Joined`), or every other
+# lane of each two vectors of it, the first of them in the first half of the result.
+@inline shuffled_rounds(from::Tile{T, Tuple{E}}, ::Val{0}, ::Val{Joined}) where {T, E, Joined} = from
+@inline function shuffled_rounds(from::Tile{T, Tuple{E}}, ::Val{Rounds}, joined::Val{Joined}) where {T, E, Rounds, Joined}
+    L = register_lanes(T)
+    V, half = Vec{L, T}, E ÷ 2
+    low, high = shuffle_halves(Val(8 * sizeof(T)), Val(L), joined)
+    to = Tile{T}(undef, E)
+    for k in 0:L:(half - 1)
+        if Joined
+            a, b = vload(V, from, k + 1), vload(V, from, half + k + 1)
+            vstore!(vshuffled(a, b, low), to, 2k + 1)
+            vstore!(vshuffled(a, b, high), to, 2k + L + 1)
+        else
+            a, b = vload(V, from, 2k + 1), vload(V, from, 2k + L + 1)
+            vstore!(vshuffled(a, b, low), to, k + 1)
+            vstore!(vshuffled(a, b, high), to, half + k + 1)
+        end
+    end
+    return shuffled_rounds(to, Val(Rounds - 1), joined)
+end
+# The two modes that give the halves of the lanes of two vectors in turn, or of every other lane of them.
+@generated function shuffle_halves(::Val{W}, ::Val{L}, ::Val{Joined}) where {W, L, Joined}
+    name = Joined ? "t$(W)_2x$(L)" : "t$(W)_$(L)x2"
+    return :((Val($(QuoteNode(Symbol(name, "_lo")))), Val($(QuoteNode(Symbol(name, "_hi"))))))
+end
+@inline store_columns!(out, i, j) = nothing
+@inline function store_columns!(out, i, j, v, rest...)
+    vstore!(v, out, i, j)
+    return store_columns!(out, i, j + 1, rest...)
+end
+# The vectors that are the rows of the 16 x 16 matrix whose columns are `v`.
+@inline transposed_columns(v::NTuple{16, Vec}) = interleaved_columns(interleaved_columns(interleaved_columns(interleaved_columns(v))))
+# Of 16 vectors, each of the first 8 with the one 8 after it, lane by lane.
+@inline interleaved_columns(v::NTuple{16, Vec}) = (
+    vinterleave(v[1], v[9], Val(1)), vinterleave(v[1], v[9], Val(2)),
+    vinterleave(v[2], v[10], Val(1)), vinterleave(v[2], v[10], Val(2)),
+    vinterleave(v[3], v[11], Val(1)), vinterleave(v[3], v[11], Val(2)),
+    vinterleave(v[4], v[12], Val(1)), vinterleave(v[4], v[12], Val(2)),
+    vinterleave(v[5], v[13], Val(1)), vinterleave(v[5], v[13], Val(2)),
+    vinterleave(v[6], v[14], Val(1)), vinterleave(v[6], v[14], Val(2)),
+    vinterleave(v[7], v[15], Val(1)), vinterleave(v[7], v[15], Val(2)),
+    vinterleave(v[8], v[16], Val(1)), vinterleave(v[8], v[16], Val(2)),
 )
-@inline function reduce_tile(op::F, t::Tile{Float32, Tuple{M, N}}, dims::Int) where {F, M, N}
-    M % TILE_LANES == 0 || kernel_problem("a reduction of a tile takes 16 rows at a time: its rows are a multiple of 16")
-    dims == 1 && return reduce_columns(op, t)
-    dims == 2 && return reduce_rows(op, t)
-    return kernel_problem("a tile that is a matrix is reduced with `dims = 1` or `dims = 2`")
-end
-
-@inline function reduce_columns(op::F, t::Tile{Float32, Tuple{M, N}}) where {F, M, N}
-    out = Tile{Float32}(undef, 1, N)
-    lanes = Tile{Float32}(undef, TILE_LANES)
-    for j in 1:N
-        v = vload(Vec{TILE_LANES, Float32}, t, 1, j)
-        for i in (TILE_LANES + 1):TILE_LANES:M
-            v = op(v, vload(Vec{TILE_LANES, Float32}, t, i, j))
-        end
-        # The result is in every lane of a vector, and one of them is kept:
-        # the unit does not compare `Float32`s as numbers.
-        vstore!(all_lanes(op, v), lanes, 1)
-        out[1, j] = lanes[1]
-    end
-    return out
-end
-
-@inline function reduce_rows(op::F, t::Tile{Float32, Tuple{M, N}}) where {F, M, N}
-    out = Tile{Float32}(undef, M, 1)
-    for i in 1:TILE_LANES:M
-        v = vload(Vec{TILE_LANES, Float32}, t, i, 1)
-        for j in 2:N
-            v = op(v, vload(Vec{TILE_LANES, Float32}, t, i, j))
-        end
-        vstore!(v, out, i, 1)
-    end
-    return out
-end
-
-# `op` over the lanes of `v`, in every lane.
-@inline all_lanes(op, v::Vec) = reduce_lanes(op, v)
-@inline all_lanes(::typeof(min), v::Vec) = zero(v) - reduce_lanes(max, zero(v) - v)

@@ -1246,6 +1246,10 @@ end
     L = length(src)
     flat = tile_view(Tile{S, Tuple{L}}, src, 0)
     from, to = 64 ÷ sizeof(S), 64 ÷ sizeof(T)
+    L % from == 0 || return kernel_problem(
+        "a tile of another element type than the smallest that the kernel stores is stored in vectors of 64 bytes, \
+        and this one has no whole number of them: store tiles of one element type, or of a multiple of 64 bytes"
+    )
     object = acquire!(fifo)
     for i in 0:(L ÷ from - 1)
         vstore!(vreinterpret(Vec{to, T}, vload(Vec{from, S}, flat, i * from + 1)), object, i * to + 1)
@@ -1380,6 +1384,14 @@ function core_pool(plans)
     return pool
 end
 
+# Whether the part `V` of the matrix `T` at the element `offset`, a number or
+# what a core computes, has all its columns at multiples of a vector.
+function part_of_vectors(@nospecialize(T), @nospecialize(V), offset)
+    (length(size(T)) == 2 && length(size(V)) == 2 && offset isa Int) || return false
+    L = NPUTile.copy_lanes(eltype(T))
+    return first(size(T)) % L == 0 && first(size(V)) % L == 0 && offset % L == 0
+end
+
 # Emit `f(arguments...)` into `block`, where an argument is a constant, or a
 # pair of the type and the MLIR value of one that is not. Returns the MLIR value
 # of the result, if it has one.
@@ -1452,6 +1464,16 @@ function fill_tile!(kc::KernelContext, block::IR.Block, op::RegionIR.Op, tile::P
     isempty(fill) && return nothing
     x = only(fill)
     value = constant_operand(ir, x)
+    # The vectors of an infinite constant are written for the core's compiler
+    # as `splat (float +0x7FF0000000000000)`, which the compiler of mlir-aie
+    # 1.5.0 does not read: the build would fail with "expected value token",
+    # far from the kernel.
+    value isa AbstractFloat && isinf(value) && throw(
+        KernelError(
+            "the tile filled with $(value) at $(kernel_line(ir, op)): the compiler of a core does not read an \
+            infinite constant in a vector. Fill it with `$(value > 0 ? "" : "-")floatmax($(typeof(value)))`"
+        )
+    )
     emit_helper!(kc, block, fill!, tile, value === nothing ? RegionIR.type(ir, x) => lookup!(kc, block, x) : value)
     return nothing
 end
@@ -1531,7 +1553,10 @@ function emit_tile_op!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
             if contiguous(size(V), size(T))
                 emit_helper!(kc, block, copyto!, V => emit_view!(kc, block, V, into, offset), V => lookup!(kc, block, value))
             else
-                emit_helper!(kc, block, copy_part!, T => into, V => lookup!(kc, block, value), offset isa Int ? offset : Int => offset)
+                emit_helper!(
+                    kc, block, copy_part!, T => into, V => lookup!(kc, block, value), offset isa Int ? offset : Int => offset,
+                    Val(part_of_vectors(T, V, offset)),
+                )
             end
         end
         kc.values[v] = into

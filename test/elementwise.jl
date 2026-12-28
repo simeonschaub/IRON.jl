@@ -15,7 +15,7 @@ struct Elementwise{F} end
 elementwise(f, ::Type{T}, ::Type{O} = T) where {T, O} =
     lower(Elementwise{typeof(f)}(), Tuple{Tile{T, Tuple{16}}, Tile{O, Tuple{16}}})
 
-include("core_functions.jl")
+@isdefined(OnElements) || include("core_functions.jl")
 
 # The numbers of type `S` in the first tile as those of the second: a `Bool` as a word
 # that is not zero, and a 64-bit integer as two words.
