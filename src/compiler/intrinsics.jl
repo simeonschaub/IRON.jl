@@ -471,6 +471,14 @@ for (f, name, float_op, int_op, unsigned_op) in (
         builder = T <: AbstractFloat ? $float_op : T <: Unsigned ? $unsigned_op : $int_op
         a, b = (lookup!(kc, block, o) for o in ops)
         result = mlir_type(kc.ctx, R)
+        # The vector unit compares integers a register at a time. The core compiler would take the
+        # lanes of a half or a quarter of one apart, so a register is compared that has them repeatedly.
+        copies = 512 ÷ (lanes(R) * bitwidth(T))
+        if $(f in (:vmax, :vmin)) && T <: Integer && copies in (2, 4)
+            whole = mlir_type(kc.ctx, Vec{copies * lanes(R), T})
+            filled(v) = push_result!(block, create_op("aievec.concat", loc(kc.ctx); operands = fill(v, copies), results = IR.Type[whole]))
+            return emit_half!(kc, block, R, push_result!(block, builder(filled(a), filled(b); result = whole, location = loc(kc.ctx))), 0)
+        end
         return push_result!(block, builder(a, b; result, location = loc(kc.ctx)))
     end
 end
@@ -814,7 +822,7 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vhalf),
     return emit_half!(kc, block, T, lookup!(kc, block, ops[1]), ops[2] === Val(1) ? 0 : 1)
 end
 
-# The first (`index = 0`) or the second half of `source`, a vector of 64 or 128 bytes, as a `T`.
+# The part `index` (from 0) of the size of a `T` of `source`, a vector of 64 or 128 bytes.
 emit_half!(kc::KernelContext, block::IR.Block, @nospecialize(T), source::IR.Value, index::Int) = push_result!(
     block, create_op(
         "aievec.ext", loc(kc.ctx);
