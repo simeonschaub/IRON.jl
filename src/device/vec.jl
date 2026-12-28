@@ -195,7 +195,8 @@ leaves that as it is.
 Any `n` gives what Julia gives for a single integer: a count of the width of a
 lane or more leaves the sign in every bit, and a negative one shifts left, as
 `v << -n`. A count that is a constant of the kernel costs nothing for that; one
-known only when the core runs is compared before the shift, once for all lanes.
+known only when the core runs is compared before the shift, once for all lanes,
+and only with the width if its type is unsigned.
 """
 Base.:>>(a::Vec, n::Integer) = n >= zero(n) ? shifted_right(a, unsigned(n)) : shifted_left(a, unsigned(-n))
 
@@ -204,9 +205,13 @@ Base.:>>(a::Vec, n::Integer) = n >= zero(n) ? shifted_right(a, unsigned(n)) : sh
 
 The integer lanes of `v` shifted left by `n` bits. As for a single integer, a
 count of the width of a lane or more gives zero, and a negative one shifts right,
-as `v >> -n`.
+as `v >> -n`. There is no `>>` of unsigned lanes, so for those a count known only
+when the core runs has to be of an unsigned type (`n % UInt32`).
 """
 Base.:<<(a::Vec, n::Integer) = n >= zero(n) ? shifted_left(a, unsigned(n)) : shifted_right(a, unsigned(-n))
+
+Base.:>>(a::Vec, n::Unsigned) = shifted_right(a, n)
+Base.:<<(a::Vec, n::Unsigned) = shifted_left(a, n)
 
 # The shifts by a count that is not negative. The vector unit's own leave the
 # lanes undefined for a count of their width or more. The count is compared in

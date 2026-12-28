@@ -56,6 +56,15 @@ function shifted_far!(a::Tile{T, Tuple{N}}, b::Tile{T, Tuple{N}}, o::Tile{T, Tup
     return nothing
 end
 
+# Lanes without a sign shifted left by counts that the core reads from `b`.
+function shifted_left!(a::Tile{T, Tuple{N}}, b::Tile{T, Tuple{N}}, o::Tile{T, Tuple{N, 3}}) where {T, N}
+    x = vload(Vec{N, T}, a, 1)
+    vstore!(x << b[1], o, 1, 1)
+    vstore!(x << b[2], o, 1, 2)
+    vstore!(x << b[3], o, 1, 3)
+    return nothing
+end
+
 # What a core gives for each function of `fs`, which capture nothing, of the
 # elements of `a` and `b`, as elements of type `O`: one element at a time, or `N`
 # lanes.
@@ -506,6 +515,20 @@ if npu_present()
                     b[1:3] .= counts
                     c = run_on_npu(shifted_far!, a, b, Tile{T, Tuple{N, 8}})
                     @test c == [a .>> Int(w) a .>> (w + 8) a .<< Int(w) a .<< -1 a .>> -2 a .>> b[1] a .<< b[2] a .>> b[3]]
+                end
+            end
+        end
+
+        @testset "shifts of lanes without a sign by counts of the data" begin
+            rng = Xoshiro(6)
+            for (T, N) in ((UInt8, 64), (UInt16, 32), (UInt32, 16))
+                w = T(8 * sizeof(T))
+                a = [typemax(T); rand(rng, T, N - 1)]
+                for counts in ((0, 1, 3), (w - T(1), w, w + T(1)), (2w, typemax(T) - T(1), typemax(T)))
+                    b = zeros(T, N)
+                    b[1:3] .= counts
+                    c = run_on_npu(shifted_left!, a, b, Tile{T, Tuple{N, 3}})
+                    @test c == [a .<< b[1] a .<< b[2] a .<< b[3]]
                 end
             end
         end

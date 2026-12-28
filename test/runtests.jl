@@ -1547,6 +1547,17 @@ end
             @test occursin("arith.shrsi", ir) && occursin("arith.shli", ir)
             @test occursin(r"arith\.cmpi[^\n]*: i32", ir) && !occursin(r"arith\.(cmpi|select|minsi|minui)[^\n]*vector", ir)
         end
+        # One without a sign shifts one way only, so lanes without a sign shift left by it.
+        for (T, N) in ((UInt8, 64), (UInt16, 32), (UInt32, 16))
+            A = Tile{T, Tuple{N}}
+            ir = lower((a, o) -> vstore!(vload(Vec{length(a), eltype(a)}, a, 1) << a[1], o, 1), Tuple{A, A})
+            @test occursin("arith.shli", ir) && !occursin("arith.shr", ir)
+        end
+        ir = shifted((x, n) -> x >> (n % UInt32))
+        @test occursin("arith.shrsi", ir) && !occursin("arith.shli", ir)
+        @test_throws "make its count unsigned, as `n % UInt32` does" lower(
+            (a, o) -> vstore!(vload(Vec{32, UInt16}, a, 1) << (a[1] % Int32), o, 1), Tuple{U16, U16}
+        )
     end
 
     @testset "scalar selects and reinterpretation" begin

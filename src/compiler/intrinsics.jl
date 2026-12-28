@@ -562,7 +562,8 @@ end
 function emit_intrinsic!(kc::KernelContext, block::IR.Block, V, ::typeof(vshr), ops)
     eltype(V) <: Signed || kernel_error(
         "`>>` does not compile for $(latest_string(V)): the vector unit shifts signed lanes \
-        right, and no others"
+        right, and no others. A `<<` by a signed count that is known only when the core runs \
+        has a `>>` for the negative ones: make its count unsigned, as `n % UInt32` does"
     )
     check_integer_vector(:vshr, V)
     a, b = (lookup!(kc, block, o) for o in ops)

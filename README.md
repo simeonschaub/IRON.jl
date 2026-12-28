@@ -505,7 +505,7 @@ are stored row by row.
 starting at lane `r` of `a` followed by `b`, which is how a kernel reads a vector
 that does not start on a register boundary.
 
-Integer vectors also have `&`, `|`, `xor`, `~`, `<<` and `>>` by a literal, the
+Integer vectors also have `&`, `|`, `xor`, `~`, `<<` and `>>` by any count, the
 comparisons `vlt(a, b)`, `vle(a, b)`, `veq(a, b)` and `vne(a, b)`,
 `vselect(mask, a, b)` and `vreinterpret(Vec{N,T}, v)`.
 The vector unit has an instruction for each at some lane widths and counts only.
@@ -529,7 +529,9 @@ This is what compiles and computes the right result on AIE2p, out of 8-, 16- and
 | conversion to and from the float of the same width | | 16, 32 (`BFloat16`) | 16 (`Float32`) |
 
 `>>` rounds down, as it does for a number, and there is no unsigned right
-shift. `<<` by `n` compiles to `n` additions, so keep left shifts short.
+shift; unsigned lanes therefore take a count that is known only when the core
+runs as an unsigned number (`v << (n % UInt32)`), which cannot be negative.
+`<<` by `n` compiles to `n` additions, so keep left shifts short.
 There is no integer division.
 
 The tools have no lowering for a product of 32 lanes of 8 or 16 bits, or of 16 or
