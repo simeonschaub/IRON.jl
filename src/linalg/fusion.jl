@@ -925,7 +925,10 @@ Memory is allocated as the expression says, too: a result assigned with `=` or
 returned is a new [`NPUArray`](@ref) every time, and `.=` and [`mul!`](@ref) store
 into an array that exists. Allocating takes about as long as launching for the
 megabyte it moves, so a function that is called again and again is better given
-its arrays, made once with `similar`:
+its arrays, made once with `similar`. The array that a product or a convolution
+stores into may not be one of its operands or of the `NPUArray`s fused into it,
+nor an array of the same buffer as one, such as a `reshape`. That is an error, as
+a launch reads its operands while it stores.
 
       using NNlib: relu, softmax
 

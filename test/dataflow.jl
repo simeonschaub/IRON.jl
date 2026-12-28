@@ -211,6 +211,41 @@ end
     @test_throws "forwards" access_pattern(A -> view(A, 8:-1:1, :), (8, 6))
     @test_throws "must return" access_pattern(A -> 1, (8, 6))
 
+    # A view that is strided by how it is built has its strides without an
+    # element looked at; the strides are those between its elements.
+    strides_of(f, dims) = IRON.structural_strides(f(LinearIndices(dims)))
+    @test strides_of(identity, (8, 6, 2)) == [1, 8, 48]
+    @test strides_of(A -> view(A, 3:2:7, 2, :), (8, 6, 2)) == [2, 48]
+    @test strides_of(A -> PermutedDimsArray(view(A, 3:6, :), (2, 1)), (8, 6)) == [8, 1]
+    # Reshapes: a dimension split in two, two contiguous ones merged, rows that
+    # are not contiguous split, and a dimension that would run over a gap.
+    @test strides_of(A -> reshape(A, 4, 2, 6), (8, 6)) == [1, 4, 8]
+    @test strides_of(A -> reshape(view(A, :, 3:4), 16), (8, 6)) == [1]
+    @test strides_of(A -> reshape(view(A, 3:6, :), 2, 2, 3, 2), (8, 6)) == [1, 2, 8, 24]
+    @test strides_of(A -> reshape(view(A, 3:6, :), 8, 3), (8, 6)) === nothing
+    @test strides_of(A -> reshape(view(A, 3:6, :), 2, 4, 3), (8, 6)) === nothing
+    @test strides_of(A -> reshape(view(A, 1:1, :), 3, 2), (8, 6)) == [8, 24]
+    @test strides_of(A -> view(A, [1, 2, 3], :), (8, 6)) === nothing
+    @test strides_of(A -> A[1:3, :], (8, 6)) === nothing
+    # Arrays that are not known to be strided are compared element by element.
+    @test access_pattern(A -> A[1:3, :], (8, 6)) == access_pattern(A -> view(A, 1:3, :), (8, 6))
+    @test access_pattern(A -> reshape(view(A, 3:6, :), 2, 2, 3, 2), (8, 6)) == AccessPattern(2, [(6, 8), (4, 1)])
+    @test_throws "strided view" access_pattern(A -> reshape(view(A, 3:6, :), 8, 3), (8, 6))
+    # So the pattern of a buffer of any size takes no time to find: this view
+    # has 2^39 elements.
+    big = access_pattern(A -> PermutedDimsArray(reshape(view(A, 1:(2^19), :), 2^9, 2^10, 2^20), (1, 3, 2)), (2^20, 2^20))
+    @test big == AccessPattern(0, [(2^10, 2^9), (2^20, 2^20), (2^9, 1)])
+
+    # A pattern that no view describes is given as it is: this one is three tiles of 4
+    # columns of 2 rows, written 3 columns apart into rows 3:4 of a 4-row buffer, and
+    # visits an element once per tile over it.
+    p = AccessPattern(2, [(3, 12), (4, 4), (2, 1)])
+    @test access_pattern(p, (4, 10)) === p
+    @test positions(p)[1:8] == [2, 3, 6, 7, 10, 11, 14, 15]
+    @test positions(p)[9:10] == [14, 15]
+    @test_throws "reaches element 39" access_pattern(p, (4, 9))
+    @test_throws "walks every dimension forwards" access_pattern(AccessPattern(0, [(2, 0)]), (4, 4))
+
     # What a DMA can execute: outermost first, in elements, empty when contiguous.
     @test isempty(hardware_dims(access_pattern(identity, (8, 6)), Int8, SHIM_DMA; what = "x"))
     rows = access_pattern(A -> view(A, 5:8, :), (8, 6))
@@ -400,6 +435,35 @@ end
     start!(rt, Worker((a::T16, b::T16) -> (b[1] = a[1]; nothing), [consumer(f), producer(h)]))
     fill!(rt, producer(f), 1); drain!(rt, consumer(h), 2)
     @test_throws "must be the output of a link" generate_mlir(Program(npu2, rt, [T16, T16]))
+end
+
+@testset "transfers of pieces of objects" begin
+    Words = Tile{Int32, Tuple{256}}
+    function add_one_words(a, b)
+        for i in 1:256
+            b[i] = a[i] + Int32(1)
+        end
+        return nothing
+    end
+    # The pieces are of the first host buffers, and the last takes the results.
+    function program(argtypes...)
+        of_in, of_out = ObjectFifo{Words}("in"), ObjectFifo{Words}("out")
+        rt = Runtime()
+        start!(rt, Worker(add_one_words, [consumer(of_in), producer(of_out)]))
+        n = length(argtypes)
+        fill!(rt, producer(of_in), [arg => nothing for arg in 1:(n - 1)])
+        drain!(rt, consumer(of_out), n)
+        return Program(npu2, rt, collect(Any, argtypes))
+    end
+    # Two buffers that make up each object between them, 128 words each: a
+    # buffer descriptor for each and one for the results.
+    Half = Tile{Int32, Tuple{128}}
+    @test count("aie.dma_bd\"", generate_mlir(program(Half, Half, Words))) == 3
+    # Together they must still be whole objects, and each whole words.
+    @test_throws "not a whole number of the FIFO's 1024-byte objects" generate_mlir(program(Half, Words))
+    @test_throws "not a whole number of 32-bit words" generate_mlir(
+        program(Tile{Int8, Tuple{510}}, Tile{Int8, Tuple{514}}, Words)
+    )
 end
 
 @testset "unsupported multi-tile designs are rejected" begin

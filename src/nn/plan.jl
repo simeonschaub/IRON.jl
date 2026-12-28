@@ -40,8 +40,11 @@ function fused_conv!(y::NPUArray, fused, c::Conv, arguments)
         "IRON: a convolution on the NPU is stored as Float32, or as BFloat16 by a \
         conversion; got a destination of $(eltype(y))"
     )
-    (y === c.x || y === c.w || any(a -> a === y, arguments)) && error(
-        "IRON: the destination of a convolution cannot be one of its operands"
+    # As for a product (see `fused_matmul!`), no operand may be of the buffer of `y`.
+    aliases(x) = x isa NPUArray && same_buffer(x, y)
+    (aliases(c.x) || aliases(c.w) || any(aliases, arguments)) && error(
+        "IRON: the destination of a convolution cannot be one of its operands, \
+        or an array of the same buffer as one, such as a `reshape`"
     )
     fused === nothing && eltype(y) !== Float32 && (fused = Fused{Product, 0}())
     op = ConvOp(fused, y, c.x, c.w, c.flipped, collect(Any, arguments))
@@ -54,9 +57,15 @@ function fused_conv!(y::NPUArray, fused, c::Conv, arguments)
     return y
 end
 
-# Whether `op` can run in one launch with the ops `launch` (see `flush!`).
+# Whether `op` can run in one launch with the ops `launch` (see `flush!`). Its
+# weights and fused arrays are packed on the host before the launch, so none may be
+# what an op of the launch stores.
 shares_launch(launch, op::ConvOp) =
-    all(x -> x isa ConvOp, launch) && conv_layout(ConvOp[launch; op]) !== nothing
+    all(x -> x isa ConvOp, launch) && !clashes(launch, op) &&
+    !any(x -> any(a -> same_buffer(a, x.y), packed_arrays(op)), launch) &&
+    conv_layout(ConvOp[launch; op]) !== nothing
+packed_arrays(op::ConvOp) = NPUArray[op.w, (x for x in op.arguments if x isa NPUArray)...]
+read_arrays(op::ConvOp) = NPUArray[op.x, op.w, (x for x in op.arguments if x isa NPUArray)...]
 
 # --- layout -----------------------------------------------------------------------
 
@@ -238,16 +247,17 @@ function make_conv_plan(ops::AbstractVector{ConvOp})
             for (op, kernel, (x, y)) in zip(ops, layout.kernels, uses)
     ]
     program = conv_program(stages; layout.X, layout.Y, weights, layout.columns)
-    workdir = mktempdir()
-    compiled = try
-        compile(program; workdir)
-    catch
-        short = stack_shortfall(joinpath(workdir, "aiecc.log"))
-        short === nothing && rethrow()
-        error(
-            "IRON: the cores need $(short.needed) bytes of stack for the functions \
-            fused into these convolutions, and they have $(short.given)"
-        )
+    compiled = in_workdir() do workdir
+        try
+            compile(program; workdir)
+        catch
+            short = stack_shortfall(joinpath(workdir, "aiecc.log"))
+            short === nothing && rethrow()
+            error(
+                "IRON: the cores need $(short.needed) bytes of stack for the functions \
+                fused into these convolutions, and they have $(short.given)"
+            )
+        end
     end
     buffer = fill!(NPUArray{BFloat16}(undef, (16, layout.columns, length(ops))), zero(BFloat16))
     return ConvPlan(layout, compiled, buffer, ReentrantLock())
@@ -261,17 +271,17 @@ function launch!(plan::ConvPlan, ops::AbstractVector{ConvOp})
         check_defined(op.x)
         check_defined(op.w)
         foreach(a -> a isa NPUArray && check_defined(a), op.arguments)
-        op.y.undefined = nothing
+        op.y.shared.undefined = nothing
     end
     arrays, _ = conv_arrays(ops)
     weights = plan.weights.data
     for (s, (op, kernel)) in enumerate(zip(ops, plan.layout.kernels))
-        _bo_sync_from_device(op.w.bo)
-        foreach(a -> a isa NPUArray && _bo_sync_from_device(a.bo), op.arguments)
+        _bo_sync_from_device(buffer(op.w))
+        foreach(a -> a isa NPUArray && _bo_sync_from_device(buffer(a)), op.arguments)
         values = Any[a isa NPUArray ? a.data : a for a in op.arguments]
         pack_conv_weights!(view(weights, :, :, s), op.w.data, values, kernel; flipped = op.flipped)
     end
-    _bo_sync_to_device(plan.weights.bo)
+    _bo_sync_to_device(buffer(plan.weights))
     run!(plan.compiled, arrays..., plan.weights; sync = false)
     return nothing
 end
