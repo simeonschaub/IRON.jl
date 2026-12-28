@@ -2052,7 +2052,7 @@ end
     # launch says so, which `IRON.run_counts` counts.
     planned(f) = IRON.launches_of(IRON.Statement[IRON.stage_statement(dest, x) for stages in last(pass_lists(f)) for (dest, x) in stages])
     IRON.shared(design) do
-        @test !IRON.SHARED_STRICT[]
+        @test !IRON.is_strict(IRON.SHARED[])
         @test all(launch -> !launch.fallback, planned(net!))
         @test only(planned(() -> pass_shared_tanh!(y, W, x))).fallback
     end

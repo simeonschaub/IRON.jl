@@ -58,19 +58,17 @@ struct Keyworded{F} end
 lazy_function(@nospecialize(F)) = F <: Keyworded ? lazy_function(F.parameters[1]) : F <: Type ? F.parameters[1] : F.instance
 # Whether it is a function of an operation that runs in the cores of the
 # operation (see `fuses`), and no operation itself.
-function fuses_lazily(@nospecialize(F))
+function fuses_lazily(followed::Vector{Any}, @nospecialize(F))
     f = lazy_function(F)
-    follows!(fuses, Tuple{Core.Typeof(f)})
+    follows!(followed, fuses, Tuple{Core.Typeof(f)})
     return fuses(f)
 end
 
-# The calls whose methods the pass that runs went by, as function and types
+# Note in `followed` a call whose method the pass went by, as function and types
 # of the arguments: the code it makes is right for as long as those methods
 # are what they were (see `still_right`).
-const FOLLOWED = Base.ScopedValues.ScopedValue{Union{Nothing, Vector{Any}}}(nothing)
-function follows!(@nospecialize(f), @nospecialize(types::Type{<:Tuple}))
-    followed = FOLLOWED[]
-    followed === nothing || push!(followed, (f, types))
+function follows!(followed::Vector{Any}, @nospecialize(f), @nospecialize(types::Type{<:Tuple}))
+    push!(followed, (f, types))
     return nothing
 end
 
@@ -512,37 +510,37 @@ end
 # The type of the operation that `tree` is, or `nothing`: an operation, a call
 # that makes one of leaves, whose types `leaf_type` gives, or a sum of
 # operations, which is of the type of its first term.
-function tree_operation(tree, leaf_type)
+function tree_operation(followed::Vector{Any}, tree, leaf_type)
     tree[1] === :op && return tree[2]
     (tree[1] === :lz && !(tree[2] <: Keyworded)) || return nothing
     f = lazy_function(tree[2])
-    first_term = f === (+) ? tree_operation(tree[3][1], leaf_type) : nothing
+    first_term = f === (+) ? tree_operation(followed, tree[3][1], leaf_type) : nothing
     first_term === nothing || return first_term
     types = Any[]
     for c in tree[3]
         c[1] in (:leaf, :lit) || return nothing
         push!(types, c[1] === :leaf ? leaf_type(c[2]) : Core.Typeof(c[2]))
     end
-    follows!(lazy_call, Tuple{Core.Typeof(f), types...})
+    follows!(followed, lazy_call, Tuple{Core.Typeof(f), types...})
     T = Base.promote_op(lazy_call, Core.Typeof(f), types...)
     return (isconcretetype(T) && T <: Operation) ? T : nothing
 end
 
 # `tree` with the operations that a broadcast `+` adds made one operation,
 # where the first takes the others (see `adds`).
-function add_operations(tree, leaf_type)
+function add_operations(followed::Vector{Any}, tree, leaf_type)
     kind = tree[1]
-    kind === :ref && return (:ref, add_operations(tree[2], leaf_type))
+    kind === :ref && return (:ref, add_operations(followed, tree[2], leaf_type))
     (kind === :bc || kind === :fz) || return tree
-    children = Any[add_operations(c, leaf_type) for c in tree[3]]
+    children = Any[add_operations(followed, c, leaf_type) for c in tree[3]]
     if kind === :bc && tree[2] === typeof(+)
-        i = findfirst(c -> tree_operation(c, leaf_type) !== nothing, children)
+        i = findfirst(c -> tree_operation(followed, c, leaf_type) !== nothing, children)
         added = false
         j = i === nothing ? length(children) + 1 : i + 1
         while j <= length(children)
-            B = tree_operation(children[j], leaf_type)
-            A = tree_operation(children[i], leaf_type)
-            B === nothing || follows!(adds, Tuple{Type{A}, Type{B}})
+            B = tree_operation(followed, children[j], leaf_type)
+            A = tree_operation(followed, children[i], leaf_type)
+            B === nothing || follows!(followed, adds, Tuple{Type{A}, Type{B}})
             if B !== nothing && !isequal(children[i], children[j]) && adds(A, B)
                 children[i] = (:lz, typeof(+), Any[children[i], children[j]])
                 deleteat!(children, j)
@@ -575,7 +573,7 @@ host_array(@nospecialize(T)) = T <: Array{<:Number} ||
     (T <: AbstractArray{<:Number} && isconcretetype(T) && !ismutabletype(T) && any(i -> host_array(fieldtype(T, i)), 1:fieldcount(T)))
 
 # The expression that the operand `o` of a mark is.
-function expression_tree(ir::RegionIR.IR, o, problems::Vector{String}, line::String)
+function expression_tree(followed::Vector{Any}, ir::RegionIR.IR, o, problems::Vector{String}, line::String)
     if !(o isa RegionIR.Value)
         c = constant_operand(ir, o)
         host_array(typeof(c)) && push!(problems, "the expression at $line holds an array of the host, a $(latest_string(typeof(c))): $WRAP_ARRAY")
@@ -586,7 +584,7 @@ function expression_tree(ir::RegionIR.IR, o, problems::Vector{String}, line::Str
     op = RegionIR.defining_op(ir, o)
     if op !== nothing && RegionIR.kind(ir, op) == k"julia.new"
         fields = collect(Any, RegionIR.operands(ir, op))[2:end]
-        children(os) = Any[expression_tree(ir, c, problems, line) for c in os]
+        children(os) = Any[expression_tree(followed, ir, c, problems, line) for c in os]
         if T <: Broadcast.Broadcasted || T <: Lazy
             f = constant_operand(ir, fields[T <: Lazy ? 1 : 2])
             F = Core.Typeof(f)
@@ -596,11 +594,11 @@ function expression_tree(ir::RegionIR.IR, o, problems::Vector{String}, line::Str
             )
             args = tuple_elements(ir, fields[T <: Lazy ? 2 : 3])
             args === nothing && (push!(problems, "the arguments of the expression at $line are not known"); args = Any[])
-            return (T <: Lazy ? (fuses_lazily(F) ? :fz : :lz) : :bc, F, children(args))
+            return (T <: Lazy ? (fuses_lazily(followed, F) ? :fz : :lz) : :bc, F, children(args))
         elseif T <: Operation
             return (:op, T, children(fields))
         elseif T <: Base.RefValue
-            return (:ref, expression_tree(ir, fields[1], problems, line))
+            return (:ref, expression_tree(followed, ir, fields[1], problems, line))
         end
     end
     return (:leaf, o)
@@ -705,9 +703,9 @@ end
 # call may write (a `Ref`, a global array). Only a call that computes its
 # result from its arguments alone has none, and only such a call may be in a
 # fused function.
-function has_effects(ir::RegionIR.IR, op::RegionIR.Op)
+function has_effects(followed::Vector{Any}, ir::RegionIR.IR, op::RegionIR.Op)
     f, types = called(ir, op), Tuple{argument_types(ir, op)...}
-    follows!(f, types)
+    follows!(followed, f, types)
     effects = Base.infer_effects(f, types)
     return !(CC.is_effect_free(effects) && (CC.is_consistent(effects) || CC.is_inaccessiblememonly(effects)))
 end
@@ -724,7 +722,7 @@ const PASS_FUNCTIONS = (
 # reads an array of the NPU: the pass infers a fused function with its own
 # methods for those, and the call runs the methods of the host, which return
 # another type.
-function host_call_problem!(problems::Vector{String}, ir::RegionIR.IR, op::RegionIR.Op, line::OpLine)
+function host_call_problem!(problems::Vector{String}, followed::Vector{Any}, ir::RegionIR.IR, op::RegionIR.Op, line::OpLine)
     is_host_call(ir, op) || return problems
     f, types = called(ir, op), argument_types(ir, op)
     results = RegionIR.results(ir, op)
@@ -739,7 +737,7 @@ function host_call_problem!(problems::Vector{String}, ir::RegionIR.IR, op::Regio
             array of the NPU is not allowed, its code has the type $(latest_string(T)): it reads or indexes an array of the NPU, or \
             calls a function that means something else for one. Do that outside of the fused function"
         )
-    elseif has_effects(ir, op)
+    elseif has_effects(followed, ir, op)
         push!(
             problems, "the call of `$(latest_string(f))` at $line has effects: it may print, change memory of the host, read \
             memory that changes, start a task, or call a function that is known only when it runs. A function \
@@ -772,7 +770,7 @@ end
 # Code that ends by throwing (`thrown`) makes the message of an error from
 # values of any type, with calls that are known only when it runs: it may do
 # that, and like all other code it may not read an array of the NPU.
-function program_problems!(problems::Vector{String}, ir::RegionIR.IR, region::RegionIR.Region, thrown::Bool = false)
+function program_problems!(problems::Vector{String}, followed::Vector{Any}, ir::RegionIR.IR, region::RegionIR.Region, thrown::Bool = false)
     thrown |= throws(ir, region)
     for op in RegionIR.ops(ir, region)
         line = OpLine(ir, op)
@@ -842,7 +840,7 @@ function program_problems!(problems::Vector{String}, ir::RegionIR.IR, region::Re
                         pass cannot see what it does with them (a function declared `@noinline`, or one that recurs)"
                     )
                 else
-                    host_call_problem!(problems, ir, op, line)
+                    host_call_problem!(problems, followed, ir, op, line)
                 end
             end
         elseif is_stage(ir, op)
@@ -853,7 +851,7 @@ function program_problems!(problems::Vector{String}, ir::RegionIR.IR, region::Re
                 function, in the function that calls it"
             )
         end
-        foreach(sub -> program_problems!(problems, ir, sub, thrown), RegionIR.regions(ir, op))
+        foreach(sub -> program_problems!(problems, followed, ir, sub, thrown), RegionIR.regions(ir, op))
     end
     return problems
 end
@@ -1099,7 +1097,7 @@ function with_leaf(tree, part, value)
 end
 
 # Every mark of the front end becomes a stage.
-function mark_stages!(ir::RegionIR.IR, problems::Vector{String})
+function mark_stages!(followed::Vector{Any}, ir::RegionIR.IR, problems::Vector{String})
     found = RegionIR.Op[]
     RegionIR.walk(ir) do op
         called(ir, op) in (fuse_value, fuse_store!) && push!(found, op)
@@ -1107,13 +1105,13 @@ function mark_stages!(ir::RegionIR.IR, problems::Vector{String})
     for op in found
         args = collect(Any, RegionIR.operands(ir, op, :args))
         store = called(ir, op) === fuse_store!
-        tree = expression_tree(ir, args[store ? 2 : 1], problems, program_line(ir, op))
+        tree = expression_tree(followed, ir, args[store ? 2 : 1], problems, program_line(ir, op))
         # Operations that one broadcast adds are one operation (see `adds`).
-        tree = add_operations(tree, o -> operand_type(ir, o))
+        tree = add_operations(followed, tree, o -> operand_type(ir, o))
         # A stage has one operation: every other of the expression is a stage
         # of its own before it, whose array the expression takes.
         for extra in operations!(Any[], tree)[2:end]
-            O = tree_operation(extra, o -> operand_type(ir, o))
+            O = tree_operation(followed, extra, o -> operand_type(ir, o))
             O === nothing && continue
             leaves = Any[]
             T = tree_type!(leaves, extra)
@@ -1144,7 +1142,7 @@ function join_tree(joined, tree)
 end
 
 """
-    join_stages!(ir)
+    join_stages!(followed, ir)
 
 Make one stage of two where a stage computes an array that one later stage
 uses as a function of its elements and nothing else uses: the later stage gets
@@ -1163,7 +1161,7 @@ No stage between the two stores into an array that exists, which may be one
 that the expression reads. The two run equally often, as all stages of a
 function do (see `fixed_problems!`).
 """
-function join_stages!(ir::RegionIR.IR)
+function join_stages!(followed::Vector{Any}, ir::RegionIR.IR)
     stages = stage_ops(ir)
     # Where every stage is in the code, and what no join goes across: a store
     # into an array that exists.
@@ -1205,7 +1203,7 @@ function join_stages!(ir::RegionIR.IR)
                 # function is written once and computed once, as in
                 # `x ./ sum(x; dims = 1)`.
                 (operations(inner) > 0 && leaf_count(tree, o) > 1 && !has_columns(tree)) && continue
-                trial = add_operations(join_tree(x -> x === o ? inner : nothing, tree), leaf_type)
+                trial = add_operations(followed, join_tree(x -> x === o ? inner : nothing, tree), leaf_type)
                 operations(trial) <= 1 || continue
                 # The array stays one where the later stage needs it besides:
                 # as an operand of its operation, or to store into.
@@ -1370,18 +1368,18 @@ end
 
 # A function of an operation (see `fuses`) that has no operation to run with,
 # or one whose cores do not compute it (see `computes`).
-function stage_problems!(problems::Vector{String}, ir::RegionIR.IR)
+function stage_problems!(problems::Vector{String}, followed::Vector{Any}, ir::RegionIR.IR)
     for op in stage_ops(ir)
         tree = first(stage_parts(ir, op))
         found = operations!(Any[], tree)
-        O = isempty(found) ? nothing : tree_operation(found[1], o -> operand_type(ir, o))
-        whole_functions!(problems, tree, O, program_line(ir, op))
+        O = isempty(found) ? nothing : tree_operation(followed, found[1], o -> operand_type(ir, o))
+        whole_functions!(problems, followed, tree, O, program_line(ir, op))
     end
     return problems
 end
-function whole_functions!(problems::Vector{String}, tree, @nospecialize(O), line::String)
+function whole_functions!(problems::Vector{String}, followed::Vector{Any}, tree, @nospecialize(O), line::String)
     kind = tree[1]
-    kind === :ref && return whole_functions!(problems, tree[2], O, line)
+    kind === :ref && return whole_functions!(problems, followed, tree[2], O, line)
     (kind === :bc || kind === :fz) || return problems
     if kind === :fz
         f = lazy_function(tree[2])
@@ -1393,7 +1391,7 @@ function whole_functions!(problems::Vector{String}, tree, @nospecialize(O), line
             )
             return problems
         end
-        O === nothing || follows!(computes, Tuple{Type{O}, Core.Typeof(f)})
+        O === nothing || follows!(followed, computes, Tuple{Type{O}, Core.Typeof(f)})
         if O !== nothing && !computes(O, f)
             push!(
                 problems, "`$(nameof(f))` at $line is applied to an expression over a `$(nameof(O))`, whose cores do not \
@@ -1403,7 +1401,7 @@ function whole_functions!(problems::Vector{String}, tree, @nospecialize(O), line
             return problems
         end
     end
-    foreach(c -> whole_functions!(problems, c, O, line), tree[3])
+    foreach(c -> whole_functions!(problems, followed, c, O, line), tree[3])
     return problems
 end
 
@@ -1435,7 +1433,7 @@ function around(@nospecialize(T), @nospecialize(inner))
 end
 
 """
-    lower_stages!(ir, recorder) -> (slots, stages)
+    lower_stages!(followed, ir, recorder) -> (slots, stages)
 
 Replace every stage of `ir` by the call that writes it to the list of the task
 (`recorder`). A stage whose array is kept gets a slot. A function around an
@@ -1443,7 +1441,7 @@ operation gets a second form, as the operation may not take all of the
 function for the sizes of a call (see [`IRON.takes_expression`](@ref)): the
 operation into an array that is kept, and the function of that array.
 """
-function lower_stages!(ir::RegionIR.IR, recorder)
+function lower_stages!(followed::Vector{Any}, ir::RegionIR.IR, recorder)
     slots, stages = 0, String[]
     for op in stage_ops(ir)
         attributes = RegionIR.attributes(ir, op)
@@ -1478,7 +1476,7 @@ function lower_stages!(ir::RegionIR.IR, recorder)
         type(o) = o isa RegionIR.Value ? RegionIR.type(ir, o) : Core.Typeof(constant_operand(ir, o))
         types = Tuple{map(type, call)...}
         precompile(target, Tuple(types.parameters))
-        follows!(target, types)
+        follows!(followed, target, types)
         mi = Base.method_instance(target, types)
         RegionIR.replace!(ir, op, k"julia.invoke", RegionIR.Literal(target), call...; attributes = (; target = mi))
     end
@@ -1601,10 +1599,7 @@ function compile_fused(@nospecialize(f), @nospecialize(argtypes::Type{<:Tuple}))
     signature = Tuple{F, Recorder, Int, argtypes}
     # First, so that the typed code below is made from what this has inferred.
     entry = inferred_code(fused_entry, signature, world, FusedInterpreter())
-    followed = Any[]
-    return Base.ScopedValues.with(FOLLOWED => followed) do
-        compile_fused(f, signature, world, entry, followed)
-    end
+    return compile_fused(f, signature, world, entry)
 end
 
 # Whether a value of the type `T` is, or is made of, an array of the NPU or an
@@ -1685,22 +1680,22 @@ function host_code(@nospecialize(f), @nospecialize(argtypes::Type{<:Tuple}), wor
     )
 end
 
-function compile_fused(@nospecialize(f), @nospecialize(signature), world::UInt, entry, followed::Vector{Any})
+function compile_fused(@nospecialize(f), @nospecialize(signature), world::UInt, entry)
     results = RegionIR.code_structured(fused_entry, signature; profile = :single_exit, interp = FusedInterpreter())
     length(results) == 1 || throw(ProgramError("expected one method of `$(latest_string(f))` for $(latest_string(signature.parameters[4])), found $(length(results))"))
     ir, rettype = only(results)
     RegionIR.dce!(ir)
     before = sprint(show, MIME"text/plain"(), ir)
     recorder = RegionIR.arguments(ir, RegionIR.ROOT)[3]
-    problems = String[]
+    problems, followed = String[], Any[]
     dims_problems!(problems, ir)
     mixed_problems!(problems, ir)
-    mark_stages!(ir, problems)
+    mark_stages!(followed, ir, problems)
     fixed_problems!(problems, ir)
     marked = fused_text(ir)
-    join_stages!(ir)
+    join_stages!(followed, ir)
     keep_arrays!(ir)
-    stage_problems!(problems, ir)
+    stage_problems!(problems, followed, ir)
     if isempty(stage_ops(ir)) && isempty(problems)
         # No stage in the code as the types give it. If the types show no
         # array of the NPU, the function runs as it is written: it is code
@@ -1710,12 +1705,12 @@ function compile_fused(@nospecialize(f), @nospecialize(signature), world::UInt, 
         # it is written if nothing in it is a problem.
         given = Tuple{signature.parameters[1], signature.parameters[4].parameters...}
         shown = shows_arrays(given, 0)
-        (!shown || isempty(program_problems!(String[], ir, RegionIR.ROOT))) && return FusedCode(
+        (!shown || isempty(program_problems!(String[], followed, ir, RegionIR.ROOT))) && return FusedCode(
             nothing, !shown && may_hold_arrays(given, 0), FusedProgram(), 0, world, followed_code(followed, entry, world)..., String[],
             before, marked, marked, before,
         )
     end
-    program_problems!(problems, ir, RegionIR.ROOT)
+    program_problems!(problems, followed, ir, RegionIR.ROOT)
     if any(p -> occursin(": $UNTYPED", p), problems)
         boxed = boxed_variables(f, signature.parameters[4], world)
         isempty(boxed) || push!(problems, boxed_problem(boxed))
@@ -1724,7 +1719,7 @@ function compile_fused(@nospecialize(f), @nospecialize(signature), world::UInt, 
         ProgramError("$(fused_title(f)) cannot be compiled:\n" * join(("  - " * p for p in first_of_lines(problems)), "\n"))
     )
     after = fused_text(ir)
-    slots, stages = lower_stages!(ir, recorder)
+    slots, stages = lower_stages!(followed, ir, recorder)
     lowered = sprint(show, MIME"text/plain"(), ir)
     RegionIR.expand_loops!(ir)
     call = program_closure(CC.IRCode(ir))

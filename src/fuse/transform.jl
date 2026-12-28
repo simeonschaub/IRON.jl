@@ -456,7 +456,7 @@ function flush_recorded!(r::Recorder)
         end
         # Launches that were made without `strict` are refused with it: the
         # error is that of making them.
-        (entry.fallback && SHARED_STRICT[]) && scope_launches(recorded_stages(r))
+        (entry.fallback && is_strict(SHARED[])) && scope_launches(recorded_stages(r))
         run_entry!(entry, r)
     catch err
         # As a run of statements that fails: what it was to store has no
@@ -573,7 +573,7 @@ function scope_launches(stages)
         launches = ready_launches(stages)
         launches === nothing || return launches, false
     end
-    if SHARED_STRICT[]
+    if is_strict(SHARED[])
         why = "the dry run recorded no launch whose tile kernels compute its stages"
         if others !== nothing
             op = operation_of(last(stages[others]))

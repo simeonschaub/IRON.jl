@@ -125,7 +125,7 @@ function dense_forms(M::Int, K::Int, N::Int, f, limit::Int, common = nothing; al
         # In a draft tiles of more than a band of rows, whose parts of the weights
         # are of fewer columns, have more columns, so that their tiles of `x` are
         # as large as those of a band: smaller ones are sent with filler.
-        tn = draft ? min(DRAFT_COLUMNS[] * cld(tm, BAND_ROWS), prevpow(2, N)) : most_columns(N)
+        tn = draft ? min(DRAFT_COLUMNS * cld(tm, BAND_ROWS), prevpow(2, N)) : most_columns(N)
         # Columns of `x` of an even number of elements, as those of parts have to be.
         iseven(Kp) || continue
         while tn >= 1

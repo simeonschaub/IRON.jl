@@ -301,9 +301,9 @@ end
 # The tile kernels of the shared design of the scope, if it is one of tile
 # kernels, with the functions that they apply as they are defined now.
 function shared_tiles()
-    design = SHARED[]
-    design === nothing && return nothing
-    shared = design.tiles
+    scope = SHARED[]
+    scope === nothing && return nothing
+    shared = scope.design.tiles
     kernels_now!(shared)
     return shared
 end
@@ -317,8 +317,8 @@ const TILE_DRAFT = Base.ScopedValues.ScopedValue{Union{Nothing, Int}}(nothing)
 
 # The columns of a tile of a kernel that a shared design is given for a stage
 # of `N` columns, if a core has room for them.
-const DRAFT_COLUMNS = Base.ScopedValues.ScopedValue(4)
-draft_columns(N::Int) = min(DRAFT_COLUMNS[], prevpow(2, N))
+const DRAFT_COLUMNS = 4
+draft_columns(N::Int) = min(DRAFT_COLUMNS, prevpow(2, N))
 
 # The columns of a tile of a kernel whose grid is over the tiles of `N`
 # columns: as many as leave a grid point for each of the 32 cores, and at most

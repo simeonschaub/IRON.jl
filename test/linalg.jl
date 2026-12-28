@@ -1497,12 +1497,12 @@ end
     @test apart.tiles.ids == design.tiles.ids
 
     IRON.shared(design; strict = true) do
-        @test IRON.SHARED_STRICT[]
+        @test IRON.is_strict(IRON.SHARED[])
         # A scope in a strict one is strict unless it says otherwise.
-        IRON.shared(() -> @test(IRON.SHARED_STRICT[]), twin)
-        IRON.shared(() -> @test(!IRON.SHARED_STRICT[]), twin; strict = false)
+        IRON.shared(() -> @test(IRON.is_strict(IRON.SHARED[])), twin)
+        IRON.shared(() -> @test(!IRON.is_strict(IRON.SHARED[])), twin; strict = false)
     end
-    @test !IRON.SHARED_STRICT[]
+    @test !IRON.is_strict(IRON.SHARED[])
     IRON.empty_plans!()
 
     IRON.empty_plans!()
