@@ -163,17 +163,18 @@ end
 shared_code(ir) =
     replace(ir, r"^; ModuleID.*"m => "", r"@[\w.$]+" => "@", r", align \d+" => "", r"!\d+" => "!")
 
-# What `llc` is told by the `flags` of `aiecc`.
-# `aiecc` takes its options with one dash or two, and what it passes on to `llc`
-# after an `=` or as the next argument.
+# What `llc` is told by the `flags` of `aiecc`: the level of optimization and what
+# `aiecc` passes on. `aiecc` takes its options with one dash or two, and their
+# values after an `=` or as the next argument; a level also stands right after the `O`.
 function llc_flags(flags)
-    level = findlast(flag -> occursin(r"^--?O\d$", flag), flags)
-    passed = String[]
-    for (i, flag) in enumerate(flags)
-        occursin(r"^--?Xllc=", flag) && push!(passed, chopprefix(flag, r"^--?Xllc="))
-        (occursin(r"^--?Xllc$", flag) && i < length(flags)) && push!(passed, flags[i + 1])
+    level, passed, rest = "2", String[], collect(String, flags)
+    while !isempty(rest)
+        option = match(r"^--?(?:(O)(\d)|(O|Xllc)(?:=(.*))?)$", popfirst!(rest))
+        option === nothing && continue
+        value = @something(option[2], option[4], isempty(rest) ? "" : popfirst!(rest))
+        option[3] == "Xllc" ? push!(passed, value) : (level = value)
     end
-    return [level === nothing ? "-O2" : string("-", lstrip(flags[level], '-')); LLC_FLAGS; passed]
+    return ["-O$level"; LLC_FLAGS; passed]
 end
 
 """

@@ -162,7 +162,10 @@ end
     end
     # The flags of `aiecc` that reach `llc`, in each way of writing them.
     @test IRON.llc_flags(String[])[1] == "-O2"
-    @test IRON.llc_flags(["--O3"])[1] == IRON.llc_flags(["-O3"])[1] == "-O3"
+    for flags in (["-O0"], ["--O0"], ["-O=0"], ["--O=0"], ["-O", "0"], ["-O3", "--O", "0"])
+        @test IRON.llc_flags(flags) == ["-O0"; IRON.LLC_FLAGS]
+    end
+    @test IRON.llc_flags(["--Xllc", "-O3"]) == ["-O2"; IRON.LLC_FLAGS; "-O3"]
     for flags in (["--Xllc=--a=0", "-Xllc=--b"], ["--Xllc", "--a=0", "-Xllc", "--b"])
         @test IRON.llc_flags(flags) == ["-O2"; IRON.LLC_FLAGS; "--a=0"; "--b"]
     end
