@@ -77,17 +77,15 @@ lanes(::Type{Mat{R, C, T}}) where {R, C, T} = R * C
 Read `N` (or `R * C`) contiguous elements from `tile` starting at `I`, as one
 `vector.load`.
 
-The address must be aligned: the element offset of `I` within the tile has to be a
-multiple of the number of elements in a 512-bit register (16 for 32-bit elements,
-32 for 16-bit, 64 for 8-bit), or of the vector length when that is smaller. The
-hardware rounds a misaligned address down rather than faulting, and up to
-`mlir_aie_jll` 1.5.0+1 a misaligned load reads the wrong elements for that. A
-start index that is known when the kernel is compiled is checked and rejected; one
-computed at run time is the kernel's responsibility.
-
-From 1.5.0+2 on, a load reads the right elements at any address, but one whose
-start index the core compiler cannot see to be such a multiple can be several
-times slower. It sees that of `16k - 15` in a loop `for k in 1:(n ÷ 16)`.
+The address should be aligned: the element offset of `I` within the tile a multiple
+of the number of elements in a 512-bit register (16 for 32-bit elements, 32 for
+16-bit, 64 for 8-bit), or of the vector length when that is smaller. The vector unit
+has no other loads and stores, so where the compiler of the cores cannot tell from
+the subscript that it is aligned, it takes the access apart into smaller ones: the
+values are right, and a loop of such accesses was up to 4 times slower. It can tell
+from a constant multiple, as `16k - 15` for the vector `k` of 16 elements, and not
+from a number that the core reads. A start index that is known when the kernel is
+compiled is checked, and one that is not aligned is rejected.
 """
 @intrinsic vload(::Type{Vec{N, T}}, tile::Tile, I::Int...)::Vec{N, T} where {N, T}
 @intrinsic vload(::Type{Mat{R, C, T}}, tile::Tile, I::Int...)::Mat{R, C, T} where {R, C, T}
@@ -96,8 +94,7 @@ times slower. It sees that of `16k - 15` in a loop `for k in 1:(n ÷ 16)`.
     vstore!(v, tile, I...)
 
 Write the lanes of the [`Vec`](@ref) or [`Mat`](@ref) `v` to `tile` starting at
-`I`, as one `vector.store`. The address must be aligned as for [`vload`](@ref),
-and what is said there of the speed holds here, too.
+`I`, as one `vector.store`. The address should be aligned as for [`vload`](@ref).
 """
 @intrinsic vstore!(v::Union{Vec, Mat}, tile::Tile, I::Int...)::Nothing
 
@@ -617,9 +614,10 @@ function Base.inv(x::Vec{N, Float32}) where {N}
     thigh, tlow = bf16_limbs(bf16_muladd(ehigh, ehigh, e))
     y = bf16_muladd(ylimbs[1], tlow, bf16_muladd(ylimbs[2], thigh, bf16_muladd(ylimbs[1], thigh, y)))
     # The iteration gives a NaN for an infinity and the largest numbers, whose
-    # reciprocals are zero or below `floatmin`: `small` has all bits set for a magnitude
-    # up to 2^126, where `y` is zero already, and none above. A comparison and a select in its place make the core
-    # compiler fail in a loop of nothing but this.
+    # reciprocals are zero or below `floatmin`: `small` has all bits set for a
+    # magnitude up to 2^126, where `y` is zero already, and none above. A comparison
+    # and a select in its place make the core compiler fail in a loop of nothing but
+    # this.
     small = min(max(magnitude - I(0x7e800001 % Int32), I(-1)), zero(I))
     return vreinterpret(Vec{N, Float32}, (vreinterpret(I, y) & small) + sign)
 end

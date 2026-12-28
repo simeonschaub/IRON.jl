@@ -300,4 +300,4 @@ kept_message(message) = replace(message, r", line \d+ of \S+\.s\b" => "")
 # What the record of the design of `key` (see `design_key`) is kept under. The flags of
 # the second build are part of it, so that a design is built again once they change,
 # as it is with another number of checks, which is in `key`.
-locks_key(key) = ObjCache.keyhash(1, join(LOCK_FLAGS, '\0'), key...)
+locks_key(key) = ObjCache.keyhash(2, join(LOCK_FLAGS, '\0'), key...)
