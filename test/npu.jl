@@ -395,7 +395,7 @@ if npu_present()
             # With three `x` at which `t / (t + 2)` is above one by its error,
             # one at which `logistic` is small, and two tiny ones.
             x = [small; -60.0f0; 60.0f0; 4 .* small[1:8]; 8.75f0; -15.25f0; 19.375f0; -69.72438f0; 1.0f-6; -3.0f-20]
-            got = on_lanes(fs, 16, x, x)
+            got = on_lanes(fs, 16, x, x; stack_size = 8192)
             wide = Float64.(x)
             @test isapprox(got[1], Float32.(exp2.(wide)); rtol = 1.2e-5)
             # Relative, for the small ones too, and not above one.
@@ -766,8 +766,7 @@ if npu_present()
     end
 
     @testset "one core on the NPU" begin
-        # Vector accesses at offsets that are multiples of a vector, beside others that
-        # aren't, which `mlir_aie_jll` compiles right from 1.5.0+2 on.
+        # Vector accesses at offsets that are multiples of a vector, beside others that aren't.
         @testset "vector accesses at any element" begin
             a, n = Float32.(1:256), Int32[12; zeros(Int32, 15)]
             o = run_on_npu(offset_accesses!, a, n, Tile{Float32, Tuple{256}})
