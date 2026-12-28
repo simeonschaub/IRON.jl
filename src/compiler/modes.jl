@@ -170,7 +170,7 @@ end
 
 What [`mode_faults`](@ref) finds in the cores that `aiecc` built in `workdir`
 and that are checked (see [`checked_code`](@ref)), whose assembly
-`close_locks_message` has written there: `nothing` if every
+[`write_assembly`](@ref) has written there: `nothing` if every
 instruction finds its mode. `wrong` says that the mode an instruction needs is
 known and that it is not sure to find it: another one reaches it, or one that
 is not known. Without `wrong` the instructions only cannot be told apart, and
@@ -214,7 +214,4 @@ Base.showerror(io::IO, err::WrongModes) = print(
 # builds: the namespace of the object cache, for the message of a `WrongModes`, and what
 # the record of the design of `key` is kept under (see `locks_key`).
 const MODES_NAMESPACE = "IRON/wrong-modes"
-modes_key(key) = ObjCache.keyhash(1, MODES_CHECK, join(MODE_FLAGS, '\0'), key...)
-
-# The number of the check, counted up when it changes what it finds.
-const MODES_CHECK = 1
+modes_key(key) = ObjCache.keyhash(1, join(MODE_FLAGS, '\0'), key...)

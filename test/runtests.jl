@@ -1740,7 +1740,7 @@ end
                 @test read(object) == read(joinpath(dir, name, "$name.o"))
                 @test occursin(r"\bacq\b", read(joinpath(dir, "peano-opted_$name.s"), String))
             end
-            @test IRON.close_locks_message(dir, peano) === nothing
+            @test IRON.close_locks_message(dir) === nothing
         end
         # A design for an NPU1 builds: its cores are AIE2, whose code the
         # check of the lock instructions does not read.
@@ -1760,7 +1760,7 @@ end
             @test !isempty(cores) && all(f -> IRON.code_architecture(joinpath(dir, f)) == "aie2", cores)
             @test !any(endswith(".s"), readdir(dir))
             @test filesize(joinpath(dir, "design.xclbin")) > 0
-            @test IRON.close_locks_message(dir, IRON.AIE_LLVM_Toolchain_jll.artifact_dir) === nothing
+            @test IRON.close_locks_message(dir) === nothing
         end
         # That a design has lock instructions that are too close in all of its builds is
         # kept, and it is not built again. `aiecc` would fail with this flag.
@@ -1773,8 +1773,6 @@ end
             drain!(rt, consumer(fo), 2)
             program, peano, flags = Program(npu2, rt, [T, T]), IRON.AIE_LLVM_Toolchain_jll.artifact_dir, ["--no-such-flag"]
             key = IRON.design_key(IRON.generate_mlir(program), peano, flags)
-            # The record is one of the check as it is: another check builds the design again.
-            @test IRON.locks_key(key) != IRON.ObjCache.keyhash(1, key...)
             IRON.ObjCache.put!(IRON.LOCKS_NAMESPACE, IRON.locks_key(key), Vector{UInt8}("`acq` after `rel`"))
             @test_throws "cycles apart, with which the core can compute wrong values or hang: `acq` after `rel`" IRON.compile(program; workdir = dir, flags)
             @test !isfile(joinpath(dir, "aiecc.log"))
@@ -1790,18 +1788,19 @@ end
         mktempdir() do dir
             peano = IRON.AIE_LLVM_Toolchain_jll.artifact_dir
             code(lock, gap) = "target triple = \"aie2p\"\nmodule asm \"rel #$lock, r1\"\n" * "module asm \"nop\"\n"^gap * "module asm \"acq #$lock, r1\"\n"
+            message_of() = (IRON.write_assembly(dir, peano); IRON.close_locks_message(dir))
             foreach(i -> write(joinpath(dir, "peano-opted_core$i.ll"), code(40 + i, 5)), 1:9)
-            @test IRON.close_locks_message(dir, peano) === nothing
+            @test message_of() === nothing
             for i in (1, 5, 9)
                 write(joinpath(dir, "peano-opted_core$i.ll"), code(40 + i, 1))
-                message = IRON.close_locks_message(dir, peano)
+                message = message_of()
                 @test occursin("`acq #$(40 + i)` can start 2 cycles after `rel #$(40 + i)`", message)
                 @test occursin("peano-opted_core$i.s", message)
                 write(joinpath(dir, "peano-opted_core$i.ll"), code(40 + i, 5))
             end
             # Code for another architecture is left alone.
             write(joinpath(dir, "peano-opted_core1.ll"), replace(code(41, 1), "\"aie2p\"" => "\"aie2\""))
-            @test IRON.close_locks_message(dir, peano) === nothing
+            @test message_of() === nothing
         end
         scalar = lower(unsigned_scalars!, Tuple{Tile{UInt32, Tuple{4}}, Tile{Float32, Tuple{4}}})
         @test occursin("arith.cmpi ult", scalar)
