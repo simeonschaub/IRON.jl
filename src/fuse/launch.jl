@@ -283,12 +283,12 @@ end
 # What is worked out of the run of `statements`: its stages (`reads`), which
 # of them are the launches (`groups`: as many consecutive ones as share one),
 # and for each launch its stages, arrays and numbers (`localized`, see
-# `localize`), the `calls` of tile kernels of its stages, whether the shared
-# design of the scope does not compute it (`fallback`), whether it is one
+# `localize`), the `calls` of tile kernels of its stages, whether it is one
 # stage whose pass over columns is a launch after that of its product
 # (`passed`, see `apart_pass`), and its calls on fewer columns of the array
 # where it is such a launch (`narrow`, see `narrow_launch`). It is an error,
-# with the reason, if tile kernels do not compute one of the stages.
+# with the reason, if tile kernels do not compute one of the stages. On a shared
+# design it is `nothing` if the kernels of the design do not compute a launch.
 function planned_run(planning, statements::Vector{Statement})
     reads, _, _, buffers = stage_reads(statements)
     found = Dict{UnitRange{Int}, Any}()
@@ -307,19 +307,14 @@ function planned_run(planning, statements::Vector{Statement})
         length(group) > 1 && haskey(found, group) ? found[group] : fused_launch(planning, reads[group], first(parts))
             for (group, parts) in zip(groups, localized)
     ]
-    # What the kernels of a shared design do not compute runs as outside of its scope.
-    fallback = [call === nothing && planning.shared !== nothing for call in calls]
-    outside = Planning(planning; shared = nothing)
-    for (i, (group, parts)) in enumerate(zip(groups, localized))
-        fallback[i] && (calls[i] = fused_launch(outside, reads[group], first(parts)))
-        calls[i] === nothing && error(
-            "IRON: the NPU does not compute ", stage_text(first(parts)), ": ",
-            launch_refusal(fallback[i] ? outside : planning, reads[group], first(parts)),
-        )
+    for (group, parts, call) in zip(groups, localized, calls)
+        call === nothing || continue
+        planning.shared === nothing || return nothing
+        error("IRON: the NPU does not compute ", stage_text(first(parts)), ": ", launch_refusal(planning, reads[group], first(parts)))
     end
-    passed = Bool[length(group) == 1 && apart_pass(fallback[i] ? outside : planning, reads[only(group)]) for (i, group) in enumerate(groups)]
+    passed = Bool[length(group) == 1 && apart_pass(planning, reads[only(group)]) for group in groups]
     narrow = narrow_launches(planning, Vector{StageRead}[reads[group] for group in groups], map(first, localized), calls)
-    return (; reads, groups, localized, calls, fallback, passed, narrow)
+    return (; reads, groups, localized, calls, passed, narrow)
 end
 
 # The calls of tile kernels that the launch `i` of the planned `run` is made
@@ -361,8 +356,6 @@ A stage whose pass over columns is a launch of its own (see `apart_pass`) is two
 of these: that of its product, with the stage and no statement, as the
 statement is not computed when it has run, and that of the pass, with the
 statement and no stage.
-In [`IRON.shared`](@ref), `fallback` says that the kernels of the shared design
-do not compute the stages, and that the launch runs as outside of the scope.
 """
 struct Launch
     statements::UnitRange{Int}
@@ -372,7 +365,6 @@ struct Launch
     plan::PlanSlot
     # A `TileRun`, of the tile layer that is defined after this.
     tiles::Any
-    fallback::Bool
 end
 
 # The plans of the launches of this session (see `plan_key`). `PLANS_LOCK` is
@@ -424,17 +416,19 @@ end
 # is a launch of its own is two: that of its product, after which no statement
 # is done, and that of the pass, which stores the array that both store. Each
 # of the two is on all columns of the array: the estimate of both in one
-# launch says nothing of them.
+# launch says nothing of them. `nothing` if they are not all launches on the
+# shared design of `planning`.
 launches_of(statements::Vector{Statement}) = launches_of(Planning(SCOPE[]), statements)
 function launches_of(planning, statements::Vector{Statement})
     run = planned_run(planning, statements)
+    run === nothing && return nothing
     launches = Launch[]
     done = 0
     for (i, (infos, arrays, numbers)) in enumerate(run.localized)
         calls, cols = launch_calls(run, i)
         ins = stand_ins(infos, calls)
         launch(statements, infos, arrays, numbers, stages) = Launch(
-            statements, infos, arrays, numbers, PlanSlot(), tile_run(stages, length(arrays), ins, cols), run.fallback[i],
+            statements, infos, arrays, numbers, PlanSlot(), tile_run(stages, length(arrays), ins, cols),
         )
         if run.passed[i]
             info = only(infos)

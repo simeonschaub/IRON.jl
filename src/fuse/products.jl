@@ -100,6 +100,8 @@ function plan_stages(::ProductPlanner, planning, stages, before::Int)
     statements = stage_statements(stages)
     arrays, numbers = run_slots(statements)
     launches = @lock PLANS_LOCK launches_of(planning, statements)
+    # The list runs as outside of the scope then (see `planned_launches`).
+    launches === nothing && return nothing
     expected = Float32[]
     for (_, x) in stages
         append!(expected, stage_numbers(x))
@@ -111,9 +113,6 @@ function plan_stages(::ProductPlanner, planning, stages, before::Int)
         $(latest_string(numbers)) and $(latest_string(expected))"
     )
     planned = PlannedLaunch[]
-    # In `IRON.shared`, a list whose launches are not all on the design runs as
-    # outside of the scope (see `planned_launches`).
-    any(launch -> launch.fallback, launches) && return nothing
     made = PLANNED[]
     made === nothing || @lock PLANS_LOCK append!(made, launches)
     for launch in launches

@@ -2118,15 +2118,16 @@ end
     foreach(a -> IRON.undefine!(a, nothing), (y, z))
 
     # Without `strict`, what the kernels of the design do not compute is
-    # planned as outside of `IRON.shared`, on a design of its own, and its
-    # launch says so, which `IRON.run_counts` counts.
-    planned(f) = IRON.launches_of(IRON.Statement[IRON.stage_statement(dest, x) for stages in last(pass_lists(f)) for (dest, x) in stages])
+    # planned as outside of `IRON.shared`, on a design of its own, which
+    # `IRON.run_counts` counts.
+    fallback(f) = last(IRON.planned_launches(IRON.Planning(IRON.SCOPE[]), only(last(pass_lists(f)))))
     IRON.shared(design) do
         @test !IRON.SCOPE[].strict
-        @test all(launch -> !launch.fallback, planned(net!))
-        @test only(planned(() -> pass_shared_tanh!(y, W, x))).fallback
+        @test !fallback(net!)
+        @test fallback(() -> pass_shared_tanh!(y, W, x))
+        @test IRON.launches_of(statements_of(() -> pass_shared_tanh!(y, W, x))) === nothing
     end
-    @test !only(planned(() -> pass_shared_tanh!(y, W, x))).fallback
+    @test !fallback(() -> pass_shared_tanh!(y, W, x))
     # `@device_code_npu` prints the launches that would run: a list with a stage
     # that is no product runs outside of the shared design as a whole.
     text(f) = sprint(io -> IRON.@device_code_npu io = io f())
