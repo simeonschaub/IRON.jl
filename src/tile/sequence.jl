@@ -47,7 +47,7 @@ function release!(d::Descriptors, rt::Runtime, index::Integer)
 end
 
 """
-    issue!(descriptors, rt, endpoint, parts; repeat=1, wait=true, early=false) -> transfer
+    issue!(descriptors, rt, endpoint, parts; repeat=1, wait=true, early=false, steps=[0, ...]) -> transfer
 
 Start the transfer of `parts` on `endpoint` in the sequence of `rt`, as
 [`fill!`](@ref) or [`drain!`](@ref) does, once its shim tile has a buffer
@@ -57,7 +57,7 @@ free enough.
 """
 function issue!(
         d::Descriptors, rt::Runtime, ep::Endpoint, parts::AbstractVector{<:Pair};
-        repeat::Integer = 1, wait::Bool = true, early::Bool = false,
+        repeat::Integer = 1, wait::Bool = true, early::Bool = false, steps = zeros(Int, length(parts)),
     )
     name = ep.fifo.name
     tile = 0
@@ -77,7 +77,7 @@ function issue!(
             release!(d, rt, index)
         end
     end
-    t = ep.port === Produce ? fill!(rt, ep, parts; repeat, wait) : drain!(rt, ep, parts; repeat, wait)
+    t = ep.port === Produce ? fill!(rt, ep, parts; repeat, wait, steps) : drain!(rt, ep, parts; repeat, wait, steps)
     push!(d.held, HeldTransfer(t, tile, length(parts), early, false))
     d.used[tile] = get(d.used, tile, 0) + length(parts)
     return t

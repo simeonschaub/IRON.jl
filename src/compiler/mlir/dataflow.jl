@@ -217,7 +217,8 @@ Link(inputs, outputs, src_offsets, dst_offsets, col) = Link(inputs, outputs, src
 # (identified by its index among the sequence arguments) and its access-pattern
 # function, or `nothing` for the whole buffer in storage order. The parts are moved
 # one after another, as a chain of buffer descriptors, and the task runs the chain
-# `repeat` times. `wait` makes the task issue a completion token, so the sequence
+# `repeat` times, each time with the buffer of a part `steps` elements further than
+# the time before. `wait` makes the task issue a completion token, so the sequence
 # can block on it. Mutable so that each transfer has its own identity: two
 # transfers with equal fields are still two tasks.
 mutable struct Transfer
@@ -225,7 +226,9 @@ mutable struct Transfer
     const parts::Vector{Pair{Int, Any}}
     const repeat::Int
     const wait::Bool
+    const steps::Vector{Int}
 end
+Transfer(endpoint, parts, repeat, wait) = Transfer(endpoint, parts, repeat, wait, zeros(Int, length(parts)))
 
 # Sequence steps that block on, or release, an earlier transfer.
 struct Await
@@ -355,18 +358,24 @@ function link!(rt::Runtime, p::Pair; offsets = nothing, col::Union{Nothing, Inte
     return rt
 end
 
-function transfer!(rt::Runtime, ep::Endpoint, parts, repeat::Integer, wait::Bool)
+# How many times a transfer with `steps` can run: the counter of a buffer descriptor.
+const MOST_STEPS = 64
+
+function transfer!(rt::Runtime, ep::Endpoint, parts, repeat::Integer, wait::Bool, steps = zeros(Int, length(parts)))
     1 <= repeat <= 256 ||
         error("IRON: a transfer can run between 1 and 256 times, got repeat = $(latest_string(repeat))")
     isempty(parts) && error("IRON: a transfer on \"$(ep.fifo.name)\" needs at least one part")
-    t = Transfer(ep, Pair{Int, Any}[Int(arg) => pattern for (arg, pattern) in parts], Int(repeat), wait)
+    length(steps) == length(parts) || error("IRON: a transfer has a step for each of its $(length(parts)) parts, got $(length(steps))")
+    all(iszero, steps) || repeat <= MOST_STEPS ||
+        error("IRON: a transfer whose parts step can run at most $MOST_STEPS times, got repeat = $(latest_string(repeat))")
+    t = Transfer(ep, Pair{Int, Any}[Int(arg) => pattern for (arg, pattern) in parts], Int(repeat), wait, collect(Int, steps))
     push!(rt.sequence, t)
     return t
 end
 
 """
     fill!([pattern,] rt, endpoint, arg; repeat = 1, wait = false) -> transfer
-    fill!(rt, endpoint, [arg => pattern, ...]; repeat = 1, wait = false) -> transfer
+    fill!(rt, endpoint, [arg => pattern, ...]; repeat = 1, wait = false, steps = [0, ...]) -> transfer
 
 Start streaming host buffer `arg` (a 1-based index into the sequence arguments)
 into `endpoint`. Without `pattern` the whole buffer is sent in storage order.
@@ -391,6 +400,8 @@ repeats the whole succession. Together the parts are a whole number of FIFO
 objects, and each is a whole number of 32-bit words; an object may start in one
 part and end in the next. This is how objects from different buffers alternate
 on one FIFO, and how an object is put together from pieces of several buffers.
+With `steps`, one for each part, a part is that many elements further in its host
+buffer every time that the succession is repeated, at most $MOST_STEPS times.
 
 The shim DMA generates three nested dimensions, so the pattern is limited to
 that after contiguous dimensions are merged (see [`hardware_dims`](@ref)).
@@ -404,13 +415,13 @@ a shim tile has 16 buffer descriptors, so a long sequence has to `await!` and
 """
 Base.fill!(pattern, rt::Runtime, ep::Endpoint, arg::Integer; repeat::Integer = 1, wait::Bool = false) =
     transfer!(rt, ep, (arg => pattern,), repeat, wait)
-Base.fill!(rt::Runtime, ep::Endpoint, parts::AbstractVector{<:Pair}; repeat::Integer = 1, wait::Bool = false) =
-    transfer!(rt, ep, parts, repeat, wait)
+Base.fill!(rt::Runtime, ep::Endpoint, parts::AbstractVector{<:Pair}; repeat::Integer = 1, wait::Bool = false, steps = zeros(Int, length(parts))) =
+    transfer!(rt, ep, parts, repeat, wait, steps)
 Base.fill!(rt::Runtime, ep::Endpoint, arg::Integer; kwargs...) = fill!(nothing, rt, ep, arg; kwargs...)
 
 """
     drain!([pattern,] rt, endpoint, arg; repeat = 1, wait = true) -> transfer
-    drain!(rt, endpoint, [arg => pattern, ...]; repeat = 1, wait = true) -> transfer
+    drain!(rt, endpoint, [arg => pattern, ...]; repeat = 1, wait = true, steps = [0, ...]) -> transfer
 
 Start streaming `endpoint` out to host buffer `arg` (a 1-based index into the
 sequence arguments). `pattern` selects where the stream is written, as for
@@ -426,9 +437,9 @@ function drain!(pattern, rt::Runtime, ep::Endpoint, arg::Integer; repeat::Intege
     check_drain_awaited(ep, wait)
     return transfer!(rt, ep, (arg => pattern,), repeat, wait)
 end
-function drain!(rt::Runtime, ep::Endpoint, parts::AbstractVector{<:Pair}; repeat::Integer = 1, wait::Bool = true)
+function drain!(rt::Runtime, ep::Endpoint, parts::AbstractVector{<:Pair}; repeat::Integer = 1, wait::Bool = true, steps = zeros(Int, length(parts)))
     check_drain_awaited(ep, wait)
-    return transfer!(rt, ep, parts, repeat, wait)
+    return transfer!(rt, ep, parts, repeat, wait, steps)
 end
 check_drain_awaited(ep::Endpoint, wait::Bool) = wait || error(
     "IRON: a drain from \"$(ep.fifo.name)\" must be awaited, or the launch can \
@@ -760,7 +771,7 @@ end
 # The buffer descriptor of one part of a host transfer: offset, length and the four
 # `(size, stride)` dimensions the shim DMA takes, outermost first, in elements of
 # the host buffer.
-function transfer_bd(p::Program, t::Transfer, (arg, pattern)::Pair)
+function transfer_bd(p::Program, t::Transfer, (arg, pattern)::Pair, step::Int)
     A = p.argtypes[arg]
     T = eltype(A)
     name = t.endpoint.fifo.name
@@ -775,6 +786,18 @@ function transfer_bd(p::Program, t::Transfer, (arg, pattern)::Pair)
     isempty(dims) && (dims = [(length(pattern), 1)])
     while length(dims) < 4
         pushfirst!(dims, (1, 0))
+    end
+    if step != 0
+        # The outermost dimension goes on by one each time that the task runs the descriptor.
+        (step > 0 && step * sizeof(T) % 4 == 0 && step * sizeof(T) ÷ 4 <= SHIM_DMA.max_stride) || error(
+            "IRON: $what steps by $step elements, which is not a positive whole number of 32-bit words up to $(SHIM_DMA.max_stride)"
+        )
+        # The first run is within the buffer (`access_pattern`), and the runs go upwards.
+        last = pattern.offset + sum(((n, stride),) -> (n - 1) * stride, pattern.dims; init = 0) + (t.repeat - 1) * step
+        last < prod(size(A)) || error(
+            "IRON: $what steps by $step elements $(t.repeat) times, up to element $(last + 1) of the buffer, which has $(prod(size(A)))"
+        )
+        dims[1] = (t.repeat, step)
     end
     return pattern.offset, length(pattern), dims
 end
@@ -807,13 +830,17 @@ function emit_runtime_sequence!(ctx::IR.Context, p::Program)
             repeat = step.repeat
             program = get(programs, step.endpoint.fifo.name, nothing)
             if program !== nothing
+                all(iszero, step.steps) || error(
+                    "IRON: the parts of a transfer on \"$(step.endpoint.fifo.name)\" step, but its memory tile keeps \
+                    what it is sent, and sends the same again: use a transfer for each run"
+                )
                 next = coming[step.endpoint.fifo.name]
                 elements, _ = popfirst!(next)
                 repeat = kept_host_repeat(program.link, elements, repeat)
                 push!(body, text_op(ctx, join(kept_transfer!(program, elements, step.repeat, next), '\n')))
             end
             for (i, part) in enumerate(step.parts)
-                offset, len, dims = transfer_bd(p, step, part)
+                offset, len, dims = transfer_bd(p, step, part, step.steps[i])
                 push!(blocks[i], dma_bd_op(ctx, IR.argument(body, part.first), dims, len; offset))
                 push!(blocks[i], i < length(blocks) ? next_bd_op(ctx, blocks[i + 1]) : end_op(ctx))
                 push!(bds, blocks[i])

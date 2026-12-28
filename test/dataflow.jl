@@ -492,6 +492,38 @@ end
     )
 end
 
+@testset "transfers whose parts step" begin
+    Words, Bytes = Tile{Int32, Tuple{256}}, Tile{Int8, Tuple{1024}}
+    pass_on!(a, b) = (copyto!(b, a); nothing)
+    # `times` objects of the first host buffer of `n` elements, each two parts of half an object `steps` further
+    # than those of the one before.
+    function program(n, steps; times = 4, T = Words)
+        of_in, of_out = ObjectFifo{T}("in"), ObjectFifo{T}("out")
+        rt, half = Runtime(), length(T) ÷ 2
+        start!(rt, Worker(pass_on!, [consumer(of_in), producer(of_out)]))
+        parts = [1 => IRON.AccessPattern(0, [(half, 1)]), 1 => IRON.AccessPattern(half, [(half, 1)])]
+        fill!(rt, producer(of_in), parts; repeat = times, steps)
+        drain!(rt, consumer(of_out), 2)
+        return Program(npu2, rt, [Tile{eltype(T), Tuple{n}}, Tile{eltype(T), Tuple{times * length(T)}}])
+    end
+    # The outermost dimension of a buffer descriptor is the runs, and each has its step.
+    text = generate_mlir(program(2048, [512, 256]))
+    for step in (512, 256)
+        @test occursin("static_sizes = array<i64: 4, 1, 1, 128>, static_strides = array<i64: $step, 0, 0, 1>", text)
+    end
+    @test occursin("repeat_count = 3", text)
+    # The last run ends with the buffer, or beyond it: for the second part here.
+    @test generate_mlir(program(3 * 512 + 256, [512, 512])) isa String
+    @test_throws "steps by 512 elements 4 times, up to element 1792 of the buffer, which has 1791" generate_mlir(program(1791, [512, 512]))
+    @test_throws "up to element 65776 of the buffer, which has 4096" generate_mlir(program(4096, [0, 1040]; times = 64))
+    @test_throws "a step for each of its 2 parts, got 1" program(2048, [512])
+    @test_throws "at most 64 times, got repeat = 65" program(1 << 17, [512, 512]; times = 65)
+    @test program(2048, [0, 0]; times = 65) isa Program
+    @test_throws "not a positive whole number of 32-bit words" generate_mlir(program(2048, [-256, 256]))
+    @test_throws "not a positive whole number of 32-bit words" generate_mlir(program(8192, [1026, 1024]; T = Bytes))
+    @test_throws "not a positive whole number of 32-bit words" generate_mlir(program(1 << 23, [1 << 20 + 1, 256]))
+end
+
 @testset "unsupported multi-tile designs are rejected" begin
     T = Tile{Int32, Tuple{16}}
     T2 = Tile{Int32, Tuple{32}}
@@ -586,12 +618,12 @@ end
     object, strips = Tile{Int8, Tuple{16, 32}}, x -> PermutedDimsArray(reshape(x, 8, 2, 32), (1, 3, 2))
     pass_on!(y, x) = (copyto!(y, x); nothing)
     # What a memory tile keeps is sent by the host once, if it fits, and to the cores as often as it says.
-    function kept(K, times; bytes = 65536)
+    function kept(K, times; bytes = 65536, sent = nothing, steps = [0])
         rt = Runtime()
         a_in, a, c = ObjectFifo{object}("a_in"), ObjectFifo{object}("a"; to_stream = strips), ObjectFifo{object}("c")
         start!(rt, Worker(pass_on!, [producer(c), consumer(a)]))
         link!(rt, a_in => a; kept = bytes, col = 0)
-        fill!(rt, producer(a_in), 1; repeat = times, wait = true)
+        fill!(rt, producer(a_in), [1 => sent]; repeat = times, wait = true, steps)
         drain!(rt, consumer(c), 2; repeat = times)
         return Program(npu2, rt, [Tile{Int8, Tuple{16, K}}, Tile{Int8, Tuple{16, K}}])
     end
@@ -624,6 +656,8 @@ end
         # As much as there is room for where nothing else is as few tasks.
         @test IRON.ring_chunk(link, 2 * 55 * object) == IRON.ring_chunk(link, 383 * object) == 55 * object
     end
+    # It would send the first run again in place of the next.
+    @test_throws "its memory tile keeps what it is sent" IRON.generate_sequence(kept(1024, 2; sent = IRON.AccessPattern(0, [(8192, 1)]), steps = [8192]))
     @test_throws "memory tile's, and a channel takes 5 at once" IRON.generate_sequence(kept(24576, 256))
     let program = IRON.KeptProgram(only(kept(1024, 5).runtime.links))
         foreach(_ -> IRON.count_full!(program, IRON.KEPT_REPEATS), 1:3)

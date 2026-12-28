@@ -514,7 +514,8 @@ The parts of the transfers of a launch of `calls` on the three streams of the
 design of their kernels: `most` is the most that the first round of a column
 of the array takes for one of the calls, each of which takes a buffer
 descriptor of a shim tile, and `parts` how many there are in all, with every
-round and column taken to be as the first. A tile that is less than an object
+round and column taken to be as the first, and rounds that one transfer moves counted once
+(see [`rounds_together`](@ref)). A tile that is less than an object
 of its stream is a part with another for its padding, and the tiles of a loop
 that are whole objects are one part together, and so are those of parts that
 recur in a round (see [`repeated_parts`](@ref)). `piece` is the most parts that
@@ -556,13 +557,19 @@ function launch_transfers(calls::Vector{Vector{FusedStage}}, enough::Int = typem
             end
         end
         most = max(most, taken)
+        # Where the rounds of a column are started one after the other, many of them are one transfer.
+        turns = share.rounds
+        if !rows && turns > 1 && taken <= WHOLE_STAGE_PARTS < 1 + taken * turns
+            merged = rounds_together(design, (; share, context = slot -> StreamContext(design, stage, slot, share, lengths, layout.filler)), 0; all_checked = false)
+            merged === nothing || (turns = cld(turns, merged.count))
+        end
         # Over rows, each row is sent its tiles once for all columns. Those of a stage
         # on all cores took no longer for being more parts.
         spread = written_kernel(call.kernel.f) === fused_spread_columns!
-        counted = rows ? (taken - own) * share.rounds * length(shares) + (spread ? 0 : own * CORE_ROWS * share.rounds) : taken * share.rounds * length(shares)
+        counted = rows ? (taken - own) * share.rounds * length(shares) + (spread ? 0 : own * CORE_ROWS * share.rounds) : taken * turns * length(shares)
         parts += counted
         parts > enough && break
-        if taken >= WHOLE_STAGE_PARTS
+        if taken >= WHOLE_STAGE_PARTS && turns == share.rounds
             eltypes = Type[b <= length(arrays) ? eltype(call.kernel.argtypes.parameters[arrays[b]]) : design.streams.eltypes[OWN_STREAM] for b in 1:TILE_BUFFERS]
             column = (; share, context = slot -> StreamContext(design, stage, slot, share, lengths, layout.filler))
             script = round_script(design, stage, column, 0, eltypes)
@@ -738,7 +745,7 @@ function columns_plan(planning, run::TileRun, arrays::Vector{NPUArray})
                     map(s -> s.grid, stages), map(s -> own_bytes(s.kernel, map(b -> size(arrays[b]), s.arrays)), stages),
                     shared_weight(design_streams(kernels)),
                 )
-                built_tile_design(kernels; rows, (rows ? stages_memory(kernels, stages, map(size, arrays)) : (;))...)
+                built_tile_design(kernels; rows, (rows ? stages_memory(kernels, stages, map(size, arrays), memory_of(arrays)) : (;))...)
             else
                 compiled_tile_design(shared.design)
             end

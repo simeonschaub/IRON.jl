@@ -1010,11 +1010,51 @@ function repeated_parts(parts::Vector{Pair{Int, Any}}, again::Int = 1)
 end
 
 """
-    round_script(design, stage, column, round, eltypes) -> (; ordered, transfers)
+    rounds_together(design, column, round; all_checked = true) -> Union{Nothing, NamedTuple}
+
+The transfers of as many rounds of a column, from `round` (from 0) on, as one transfer
+on each stream moves, in the form of [`round_script`](@ref): the parts of `round`, run
+again for each of the `count` rounds and `steps` elements further each time. A launch
+with thousands of tiles whose rounds are not contiguous in the host's arrays, as those
+of a tile that is stored in pieces, then has as many transfers as one with few.
+`nothing` if the next round does not have the same parts, each a step further. Without
+`all_checked`, for an estimate, the rounds after that one are taken to go on so.
+"""
+function rounds_together(design::TileDesign, column, round::Int; all_checked::Bool = true)
+    most = min(column.share.rounds - round, MOST_STEPS)
+    most > 1 || return nothing
+    parts_of(t) = [stream_parts(column.context(slot); round = t) for slot in 1:3]
+    parts = parts_of(round)
+    sum(length, parts) <= WHOLE_STAGE_PARTS || return nothing
+    # How far the parts of round `t` are from those of `round`.
+    function steps_to(t)
+        next = parts_of(t)
+        map(length, next) == map(length, parts) || return nothing
+        apart = [zeros(Int, length(some)) for some in parts]
+        for slot in 1:3, (i, ((b, p), (c, q))) in enumerate(zip(parts[slot], next[slot]))
+            b == c && p.dims == q.dims || return nothing
+            apart[slot][i] = q.offset - p.offset
+        end
+        return apart
+    end
+    steps = steps_to(round + 1)
+    steps === nothing && return nothing
+    all(some -> all(s -> 0 <= s <= SHIM_DMA.max_stride, some), steps) || return nothing
+    count = all_checked ? 2 : most
+    while count < most && steps_to(round + count) == count .* steps
+        count += 1
+    end
+    return (; ordered = false, transfers = Any[(slot, parts[slot], false, steps[slot]) for slot in 1:3 if !isempty(parts[slot])], count)
+end
+
+"""
+    round_script(design, stage, column, round, eltypes) -> (; ordered, transfers, count)
 
 The transfers of round `round` (from 0) of a column of `stage`, each a
-stream, its parts and whether the sequence may wait for it as soon as it is
-started. The stream with the most parts is started last, a few parts at a
+stream, its parts, whether the sequence may wait for it as soon as it is
+started, and how many elements further each part is when it runs again. `count`
+is how many rounds they are of, and how often each of them runs: 1 here, where
+nothing steps, and more in [`rounds_together`](@ref). The stream with the most parts is started last, a few parts at a
 time: the sequence can wait for those, since what the cores need on the other
 streams is started. Where a second stream has many parts, the transfers are
 `ordered` instead, and the sequence can wait for any of them once it is
@@ -1027,14 +1067,14 @@ function round_script(design::TileDesign, stage::StageLaunch, column, round::Int
     long = argmax(map(length, parts))
     if any(slot -> slot != long && length(parts[slot]) > ROUND_PARTS, 1:3)
         ordered = @something iteration_parts(column.context, stage, round) ordered_parts(column.context, stage, column.share, round)
-        return (; ordered = true, transfers = Any[(slot, some, true) for (slot, some) in ordered])
+        return (; ordered = true, transfers = Any[(slot, some, true, zeros(Int, length(some))) for (slot, some) in ordered], count = 1)
     end
-    transfers = Any[(slot, parts[slot], false) for slot in 1:3 if slot != long && !isempty(parts[slot])]
+    transfers = Any[(slot, parts[slot], false, zeros(Int, length(parts[slot]))) for slot in 1:3 if slot != long && !isempty(parts[slot])]
     bytes = chunk_bytes(design.streams, long) * (long == SHARED_STREAM ? 1 : CORE_ROWS)
     for some in whole_objects(parts[long], bytes, eltypes)
-        push!(transfers, (long, some, true))
+        push!(transfers, (long, some, true, zeros(Int, length(some))))
     end
-    return (; ordered = false, transfers)
+    return (; ordered = false, transfers, count = 1)
 end
 
 # The iterations of a kernel's outermost loop whose parts are one transfer on each stream
@@ -1695,7 +1735,7 @@ tiles of the design's FIFOs (see [`shim_columns`](@ref)).
 function launch_program(design::TileDesign, stages::Vector{StageLaunch}, lengths::Vector{Int}, eltypes::Vector{Type}; shims = nothing)
     rt, f = tile_runtime(design)
     descriptors = Descriptors(shims)
-    # Every transfer stays within its host buffers.
+    # Every transfer stays within its host buffers. Where parts step, `transfer_bd` checks the last run too.
     issue_within!(ep, parts; options...) = issue!(descriptors, rt, ep, within_buffers(parts, lengths); options...)
     layout = header_layout(design, length(stages))
     lengths[TILE_HEADER_BUFFER] == layout.length || error("IRON: the header buffer of this launch has $(layout.length) elements")
@@ -1810,25 +1850,25 @@ function launch_program(design::TileDesign, stages::Vector{StageLaunch}, lengths
                 append!(issued, started)
             else
                 head = issue_within!(endpoints[OWN_STREAM], Pair{Int, Any}[header])
-                push!(by_round, (; share, context, endpoints, head, rounds = Vector{Transfer}[]))
+                push!(by_round, (; share, context, endpoints, head, rounds = Vector{Transfer}[], next = Ref(0)))
             end
         end
         # Over rows, the cores take their headers whatever else is sent.
         design.rows && !whole_rows && ready!(descriptors, issued)
         whole_rows || rows_by_round!(issue_within!, descriptors, issued, design, stage, f, shares, lengths, layout.filler, rt)
-        # A round at a time, each complete before the round that is
-        # `QUEUED_ROUNDS` after it starts. The columns take turns to start
-        # their transfers, so that none waits for another's.
-        for t in 0:(maximum(column -> column.share.rounds, by_round; init = 0) - 1)
-            active = filter(column -> t < column.share.rounds, by_round)
+        # Each turn starts one round of a column, or up to `MOST_STEPS` as one transfer on
+        # each stream. It waits for the turn `QUEUED_ROUNDS` before it. The columns take
+        # turns, so that none waits for another's transfers.
+        while any(column -> column.next[] < column.share.rounds, by_round)
+            active = filter(column -> column.next[] < column.share.rounds, by_round)
             scripts = map(active) do column
                 length(column.rounds) >= QUEUED_ROUNDS && foreach(x -> retire!(descriptors, rt, x), popfirst!(column.rounds))
-                round_script(design, stage, column, t, eltypes)
+                @something rounds_together(design, column, column.next[]) round_script(design, stage, column, column.next[], eltypes)
             end
             # The header is the first that the cores take, and the first that
             # the sequence waits for on its stream: a channel reports its
             # transfers in the order in which they were started.
-            started = [t == 0 ? Transfer[column.head] : Transfer[] for column in active]
+            started = [column.next[] == 0 ? Transfer[column.head] : Transfer[] for column in active]
             # A round in the order of the kernel awaits what is left of the
             # rounds before it first, for the same reason.
             waiting = map(active, scripts) do column, script
@@ -1837,26 +1877,27 @@ function launch_program(design::TileDesign, stages::Vector{StageLaunch}, lengths
                 Tuple{Transfer, Int}[(h.transfer, h.count) for h in descriptors.held if any(x -> x === h.transfer, earlier)]
             end
             for (column, script, held) in zip(active, scripts, waiting)
-                t == 0 || continue
+                column.next[] == 0 || continue
                 ready!(descriptors, (column.head,))
                 script.ordered && push!(held, (column.head, 1))
             end
             for step in 1:maximum(script -> length(script.transfers), scripts; init = 0)
                 for (column, script, begun, held) in zip(active, scripts, started, waiting)
                     step <= length(script.transfers) || continue
-                    slot, some, wait = script.transfers[step]
+                    slot, some, wait, steps = script.transfers[step]
                     # In the order of the kernel, the oldest are awaited where
                     # the next would leave the shim tile fewer than two descriptors.
                     while script.ordered && !isempty(held) && sum(last, held) + length(some) > WHOLE_STAGE_PARTS
                         retire!(descriptors, rt, first(popfirst!(held)))
                     end
-                    piece = issue_within!(column.endpoints[slot], some)
+                    piece = issue_within!(column.endpoints[slot], some; repeat = script.count, steps)
                     wait && ready!(descriptors, (piece,))
                     push!(begun, piece)
                     script.ordered && push!(held, (piece, length(some)))
                 end
             end
-            for (column, begun) in zip(active, started)
+            for (column, script, begun) in zip(active, scripts, started)
+                column.next[] += script.count
                 ready!(descriptors, begun)
                 push!(column.rounds, begun)
                 append!(issued, begun)

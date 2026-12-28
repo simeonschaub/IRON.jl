@@ -1676,4 +1676,9 @@ end
     @test IRON.same_core_code(kernel(first_tile, 1), kernel(first_tile, 2))
     @test IRON.same_core_code(kernel(first_tile, 1), kernel(next_tile, 1))
     @test !IRON.same_core_code(kernel(first_tile, 1), kernel(other_sum, 1))
+    # Launches of two of them on the same arrays move other tiles, and are not kept under one key.
+    arrays = IRON.NPUArray[host_array(Float32, 256), host_array(Float32, 512)]
+    stages = [IRON.TileStage[IRON.TileStage(kernel(f, 1), (4,), Int[], [1, 2])] for f in (first_tile, next_tile)]
+    @test allequal(s -> IRON.stages_key(s, arrays), stages)
+    @test !allequal(s -> IRON.launch_key(s, arrays, false), stages)
 end
