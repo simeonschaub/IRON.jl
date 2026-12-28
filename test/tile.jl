@@ -584,10 +584,28 @@ module TileKernels
         return nothing
     end
 
+    # `y .= x .+ 1` in halves of the columns of a tile, the last one first, and `z .= 2 .* x`.
+    function pieces!(y, z, x, tiles)
+        m, n = tiles
+        j = nt.bid(1)
+        t = nt.load(x, (1, j), tiles)
+        for b in 1:2
+            nt.store(y, (1, 2 * j - b + 1), nt.extract(t, (1, 3 - b), (m, n ÷ 2)) .+ 1.0f0)
+        end
+        nt.store(z, (1, j), 2 .* t)
+        return nothing
+    end
+
     # A kernel in place whose result is another each time it is computed.
     function in_place!(y, tiles)
         at = (1, nt.bid(1))
         nt.store(y, at, nt.load(y, at, tiles) .+ 1.0f0)
+        return nothing
+    end
+
+    # The tiles of `y` are those of `x` from the last to the first.
+    function backwards!(y, x, tiles)
+        nt.store(y, (1, nt.num_blocks(1) - nt.bid(1) + 1), nt.load(x, (1, nt.bid(1)), tiles))
         return nothing
     end
 
@@ -1393,6 +1411,35 @@ end
             @test listed(parts, again) == runs
             @test [part for (some, times) in listed(parts, again) for _ in 1:times for part in some] == repeat(parts, again)
         end
+        # Rounds with the same parts, each a step further, are one transfer that is run again
+        # for each of them, up to 64 times. A buffer descriptor steps forwards only, and less than
+        # 2^20 words: the 4 tiles of a round in columns of 32768 `Float32` are more.
+        with_tiles(f, n) = IRON.tile_kernel(f, Tuple{ntuple(_ -> A(2), n)..., typeof(nt.Constant((16, 12)))})
+        pieces, backwards = with_tiles(TileKernels.pieces!, 3), with_tiles(TileKernels.backwards!, 2)
+        for (kernel, rows, points, counts) in [
+                (pieces, 16, 1, []), (pieces, 16, 64, [2]), (pieces, 16, 2048, [64]), (pieces, 16, 2112, [64, 2]),
+                (pieces, 16, 4490, [64, 64, 13]), (pieces, 32768, 2112, []), (backwards, 16, 2112, []),
+            ]
+            design, n = IRON.kernels_design([kernel]), length(kernel.arrays)
+            plan = IRON.plan_launch(kernel; sizes = fill((rows, 12 * points), n), grid = (points,), reach = IRON.grid_reach((points,)))
+            stage = IRON.StageLaunch(1, plan, Dict(a => a for a in 1:n), Dict(a => 0 for a in 1:n))
+            lengths = [prod(m.padded) for m in plan.mappings]
+            share = first(IRON.launch_shares(plan))
+            column = (; share, context = slot -> IRON.StreamContext(design, stage, slot, share, lengths, 0))
+            t, found = 0, Int[]
+            while t < share.rounds
+                together = IRON.rounds_together(design, column, t)
+                together === nothing && (t += 1; continue)
+                push!(found, together.count)
+                for again in 0:(together.count - 1), (slot, parts, _, steps) in together.transfers
+                    moved = [b => (p.offset + again * step, p.dims) for ((b, p), step) in zip(parts, steps)]
+                    @test moved == [b => (p.offset, p.dims) for (b, p) in IRON.stream_parts(column.context(slot); round = t + again)]
+                end
+                t += together.count
+            end
+            @test found == counts
+        end
+
         # No transfer moves memory past the end of a host buffer, which may be a
         # user's array with other memory after it: a padded tile goes to a stand-in.
         lengths = [64 * 30, 16]
@@ -2952,6 +2999,20 @@ if npu_present()
             y = NPUArray(ones(Float32, 64, 120))
             message = kernel_error(() -> quiet(() -> @npu grid = (8,) TileKernels.overlapped_in_place!(y, C)))
             @test occursin("is of the same array", message)
+        end
+
+        @testset "rounds in one transfer" begin
+            # Rounds that are no multiple of 64, a last round of fewer points, a last tile that is cut, and
+            # the tiles of the results in the memory that they are computed from.
+            for (points, cut) in ((1, 0), (61, 0), (2048, 0), (2080, 4), (2117, 0), (4490, 8))
+                X = Float32.(rand(rng, -99:99, 16, 12 * points - cut))
+                y, z, x = NPUArray{Float32}(undef, size(X)), NPUArray{Float32}(undef, size(X)), NPUArray(X)
+                quiet(() -> @npu grid = (points,) TileKernels.pieces!(y, z, x, nt.Constant((16, 12))))
+                @test Array(y) == X .+ 1 && Array(z) == 2 .* X
+                cut == 0 || continue
+                quiet(() -> @npu grid = (points,) TileKernels.pieces!(x, z, x, nt.Constant((16, 12))))
+                @test Array(x) == X .+ 1 && Array(z) == 2 .* X
+            end
         end
 
         @testset "kernels in place" begin
