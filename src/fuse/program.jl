@@ -1842,8 +1842,6 @@ function forget_lists!()
     forget_kept!()
     return nothing
 end
-# How often a fused function was compiled, for tests.
-const COMPILED_FUSED = Ref(0)
 
 @noinline function compiled_code(slot::Base.RefValue{Any}, f::F, args::Tuple) where {F}
     return @lock COMPILE_LOCK begin
@@ -1854,7 +1852,6 @@ const COMPILED_FUSED = Ref(0)
             # Tasks keep arrays by the lists of a function, so it keeps those.
             code === nothing || (made.program = code.program)
             code = slot[] = made
-            COMPILED_FUSED[] += 1
         end
         code::FusedCode
     end

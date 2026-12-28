@@ -338,6 +338,12 @@ IRON.kernel(::PassTwice) = pass_twice!
 pass_doubled(x) = 2 * x
 pass_twiced!(y, x, s) = (y .= pass_doubled.(PassTwice(x) .* s); y)
 
+# Add to `seen` the codes of fused functions that the session has now.
+function pass_codes!(seen)
+    foreach(slot -> slot[] === nothing || push!(seen, objectid(slot[])), values(@atomic IRON.CODE_TABLE.slots))
+    return seen
+end
+
 @testset "methods for planning that are defined again" begin
     y, x = host_array(Float32, 8, 4), host_array(Float32, 8, 4)
     args = (y, x, 0.5f0)
@@ -351,7 +357,8 @@ pass_twiced!(y, x, s) = (y .= pass_doubled.(PassTwice(x) .* s); y)
         call_compiled_code(code.call, f, r, args)
         return copy(r.floats)
     end
-    compiled() = IRON.COMPILED_FUSED[]
+    compiled() = length(pass_codes!(codes))
+    codes = Set{UInt}()
     before = compiled()
     @test passed(pass_twiced!, args) == [0.5f0]
     @test compiled() == before + 1 && !code_of(pass_twiced!, args).unknown
@@ -531,16 +538,17 @@ pass_code(f, args...) = IRON.fused_code(f, args...)
 
 @testset "compiled fused code is of the session" begin
     y, W, x = host_array(BFloat16, 8, 4), host_array(BFloat16, 8, 16), host_array(BFloat16, 16, 4)
-    before = IRON.COMPILED_FUSED[]
+    codes = Set{UInt}()
+    before = length(pass_codes!(codes))
     result, lists = pass_lists(() -> (pass_called!(y, W, x); pass_called!(y, W, x)))
-    @test result === y && length(lists) == 2 && IRON.COMPILED_FUSED[] == before + 1
+    @test result === y && length(lists) == 2 && length(pass_codes!(codes)) == before + 1
     @test first(only(lists[1])) === y
     # The code is in a table that a session can empty, and no method holds it.
     @test !isempty(@atomic IRON.CODE_TABLE.slots)
     IRON.forget_compiled!()
     @test isempty(@atomic IRON.CODE_TABLE.slots)
     pass_lists(() -> pass_called!(y, W, x))
-    @test IRON.COMPILED_FUSED[] == before + 2
+    @test length(pass_codes!(codes)) == before + 2
 
     # A package that calls a fused function while it is precompiled does not
     # keep the compiled code in its image: loaded in a new process, the
@@ -567,9 +575,10 @@ pass_code(f, args...) = IRON.fused_code(f, args...)
             script = """
             push!(LOAD_PATH, $(repr(dir)))
             using IRON
-            before = IRON.COMPILED_FUSED[]
+            compiled() = count(slot -> slot[] !== nothing, values(IRON.CODE_TABLE.slots))
+            before = compiled()
             using FusedInImage
-            print(FusedInImage.work() && FusedInImage.work(), " ", IRON.COMPILED_FUSED[] - before)
+            print(FusedInImage.work() && FusedInImage.work(), " ", compiled() - before)
             """
             command = `$(Base.julia_cmd()) --startup-file=no --project=$(Base.active_project()) -e $script`
             @test read(pipeline(command; stderr = devnull), String) == "true 1"
@@ -2022,7 +2031,8 @@ end
 
     # The dry run goes through the pass, with its folds, and launches nothing:
     # what the stages were to store cannot be read until it is over.
-    compiled = IRON.COMPILED_FUSED[]
+    codes = Set{UInt}()
+    compiled = length(pass_codes!(codes))
     IRON.undefine!(hs[1], "not stored yet")
     design = let
         IRON.SharedDesign(; compiling = nothing) do
@@ -2034,7 +2044,7 @@ end
             @test_throws "is in another's" IRON.SharedDesign(net!; compiling = nothing)
         end
     end
-    @test IRON.COMPILED_FUSED[] > compiled && !IRON.dry_run()
+    @test length(pass_codes!(codes)) > compiled && !IRON.dry_run()
     @test hs[1].shared.undefined == "not stored yet" && hs[2].shared.undefined === nothing && hs[3].shared.undefined === nothing
     IRON.undefine!(hs[1], nothing)
     @test !isempty(kernel_ids(design))
