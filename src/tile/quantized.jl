@@ -98,8 +98,9 @@ end
 
 @inline function eachtile(
         a::QuantizedTileArray{T, Chunk, State, N}, shape::NTuple{N, Integer};
-        step::NTuple{N, Integer} = shape, padding_mode = PaddingMode.Zero, edge = :pad, hold::Integer = 0,
+        step::NTuple{N, Integer} = shape, padding_mode = PaddingMode.Zero, edge = :pad, hold::Integer = 0, unsupported...,
     ) where {T, Chunk, State, N}
+    check_view_keywords(values(unsupported))
     hold == 0 || kernel_problem("a memory tile does not hold several tiles of a matrix in low precision: load it without `hold`")
     dims, steps, ends = map(Int, shape), map(Int, step), edges(edge, Val(N))
     mode = padding(padding(padding_mode), ends)
