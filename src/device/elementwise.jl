@@ -461,14 +461,16 @@ end
 
 # --- BFloat16 lanes, computed as Float32 ----------------------------------------------------
 
+# `f`, a function of vectors of 16 lanes, of vectors of 16 or 32.
+by_halves(f::F, xs::Vec{16}...) where {F} = f(xs...)
+by_halves(f::F, xs::Vec{32}...) where {F} =
+    vjoined(f(map(x -> vhalf(x, Val(1)), xs)...), f(map(x -> vhalf(x, Val(2)), xs)...))
+
 # The vector unit computes in `Float32` whatever it does to `BFloat16` lanes, and
-# rounds the result. These are computed there the same way, for the 16 lanes that
-# a vector of `Float32` has.
-function as_float32(f, x::Vec{N, BFloat16}, more::Vec{N, BFloat16}...) where {N}
-    N == 16 || return vrejected(Vec{N, BFloat16}, width_message, Val(f))
-    return Vec{16, BFloat16}(f(Vec{16, Float32}(x), map(Vec{16, Float32}, more)...))
-end
-width_message(V, f) = "`$f` of BFloat16 lanes is computed as Float32, 16 lanes at a time, and is not for $V"
+# rounds the result. These are computed there the same way, 16 lanes at a time, which
+# is what a vector of `Float32` has.
+as_float32(f::F, xs::Vec{N, BFloat16}...) where {F, N} =
+    by_halves((lanes...) -> Vec{16, BFloat16}(f(map(Vec{16, Float32}, lanes)...)), xs...)
 for f in (:inv, :exp, :exp2, :tanh, :round, :floor, :ceil, :trunc)
     @eval Base.$f(x::Vec{N, BFloat16}) where {N} = as_float32($f, x)
 end

@@ -349,7 +349,8 @@ end
             @test occursin("arith.addf", ir) && occursin("arith.subf", ir) && !occursin("math.", ir)
         end
         @test occursin("arith.truncf", lanewise(round, BFloat16, 16))
-        @test_throws "`floor` of BFloat16 lanes is computed as Float32, 16 lanes at a time" lanewise(floor, BFloat16, 32)
+        # 32 lanes are computed as `Float32` in two halves.
+        @test count("arith.truncf", lanewise(floor, BFloat16, 32)) == 2 * count("arith.truncf", lanewise(floor, BFloat16, 16))
     end
 
     @testset "roots, reciprocals and exponentials" begin
@@ -360,7 +361,7 @@ end
         # A reciprocal is there for 32 lanes too, which the vector unit does not compare.
         @test all(N -> !occursin("arith.cmpi", lanewise(inv, Float32, N)), (16, 32))
         @test_throws "`inverse_sqrt` does not compile for Vec{8, Float32}" lanewise(inverse_sqrt, Float32, 8)
-        @test_throws "`sqrt` of BFloat16 lanes is computed as Float32" lanewise(sqrt, BFloat16, 32)
+        @test occursin("vector.fma", lanewise(sqrt, BFloat16, 32))
         # A quotient by a number is one product, and by lanes two more for each
         # step of the reciprocal.
         @test count("vector.fma", lanewise(x -> x / 3, Float32, 16)) == 8
@@ -370,7 +371,6 @@ end
             @test occursin("vector.fma", lanewise(f, Float32, 16))
         end
         @test occursin("arith.truncf", lanewise(tanh, BFloat16, 16))
-        @test_throws "`tanh` of BFloat16 lanes is computed as Float32" lanewise(tanh, BFloat16, 32)
         # `muladd` of plain `Float32` lanes is the product that starts from its
         # third operand.
         @test count("vector.fma", lanewise(x -> muladd(x, x, 1), Float32, 16)) == 8
@@ -419,11 +419,14 @@ const ACTIVATIONS = (
     for f in (x -> x^2.5f0, x -> x^0.5, x -> 2^x, x -> 1.5f0^x), T in (Float32, BFloat16)
         @test occursin("vector.fma", lanewise(f, T, 16))
     end
-    @test_throws "`log` of BFloat16 lanes is computed as Float32" lanewise(log, BFloat16, 32)
-    @test_throws "`atan` of BFloat16 lanes is computed as Float32" lanewise(atan, BFloat16, 32)
-    # `exp`, `exp2` and `log` of 16 `BFloat16` lanes multiply one limb with one.
-    for f in (exp, exp2, log)
-        @test count("vector.fma", lanewise(f, BFloat16, 16)) <= 8 < count("vector.fma", lanewise(f, Float32, 16))
+    for f in (log2, atan, NNlib.mish, x -> x^2.5f0, x -> 1.5f0^x)
+        @test occursin("vector.fma", lanewise(f, BFloat16, 32))
+    end
+    # These have code of their own for `BFloat16` lanes, with fewer products, which 32
+    # lanes take too.
+    for f in (exp, exp2, log, tanh, logistic, NNlib.swish, NNlib.gelu_tanh)
+        products = count("vector.fma", lanewise(f, BFloat16, 16))
+        @test products == count("vector.fma", lanewise(f, BFloat16, 32)) < count("vector.fma", lanewise(f, Float32, 16))
     end
 
     # On the host `IRON.erf` is the same polynomials in `Float64`.

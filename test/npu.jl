@@ -640,6 +640,42 @@ if npu_present()
             @test each(got[5], NNlib.swish.(wide[2]); atol = 5.0e-6)
         end
 
+        @testset "functions of BFloat16 lanes, of every number" begin
+            # Within a unit in the last place, for the `x` between `low` and `high` with a
+            # normal result.
+            function places(got, f, x, low, high)
+                worst = 0.0
+                for (g, v) in zip(got, x)
+                    want = f(big(v))
+                    (low <= v <= high && floatmin(Float32) <= abs(want) <= floatmax(BFloat16)) || continue
+                    worst = max(worst, Float64(abs(g - want) / exp2(exponent(want) - 7)))
+                end
+                return worst
+            end
+            normal = filter(v -> isfinite(v) && !issubnormal(v), reinterpret(BFloat16, UInt16.(0:65535)))
+            logistic(x) = 1 / (1 + exp(-x))
+            gelu(x) = x * logistic(sqrt(8 / big(pi)) * (x + big"0.044715" * x^3))
+            fs = (
+                (exp, exp, -87, 88), (exp2, exp2, -126, 127), (log, x -> x > 0 ? log(x) : x * 0, 0, Inf), (tanh, tanh, -Inf, Inf),
+                (IRON.logistic, logistic, -87, Inf), (NNlib.swish, x -> x * logistic(x), -87, Inf), (NNlib.gelu_tanh, gelu, -10, Inf),
+            )
+            # 1024 numbers a launch: all that are up to 128 in magnitude and more than 2^-10.
+            x = filter(v -> 2.0f0^-10 < abs(v) <= 128, normal)
+            append!(x, filter(v -> !(2.0f0^-10 < abs(v) <= 128), normal)[1:97:end])
+            append!(x, zeros(BFloat16, mod(-length(x), 1024)))
+            for N in (16, 32), (f, exact, low, high) in fs
+                got = reduce(vcat, only(on_lanes(((x, y) -> f(x),), N, part, part)) for part in map(collect, Iterators.partition(x, 1024)))
+                @test places(got, exact, x, low, high) < 1
+            end
+            x = BFloat16[0, -0.0, Inf, -Inf, NaN, 1.0f-39, -1.0f-39, -1, 1, 200, -200, 2, 2, 2, 2, 2]
+            fs = ((x, y) -> log(x), (x, y) -> tanh(x), (x, y) -> IRON.logistic(x), (x, y) -> exp(x))
+            got = on_lanes(fs, 16, x, x; stack_size = 12288)
+            @test isequal(got[1][[1:5; 8:9]], BFloat16[-Inf, -Inf, Inf, NaN, NaN, NaN, 0])
+            @test got[2][[1:4; 10:11]] == [0, 0, 1, -1, 1, -1]
+            @test got[3][[1:3; 10]] == [0.5, 0.5, 1, 1] && 0 < got[3][4] < 1.0e-36
+            @test got[4][1:2] == [1, 1] && 0 < got[4][4] < 1.0e-36 && isfinite(got[4][3])
+        end
+
         @testset "errors of Float32 lanes over the range of the guide's table" begin
             # Relative to the value in `BigFloat`, over 60 decades for the roots,
             # 28 for the factors of a product, and the exponents of normal results.
@@ -960,7 +996,8 @@ if npu_present()
             @test root[normal] == host(sqrt, normal)
             @test logarithm[1:3] == BFloat16[-Inf, -Inf, Inf] && all(isnan, logarithm[[4, 5, 11, 13]])
             @test logarithm[normal] == host(log, normal)
-            @test bits(tangent[[1:4; 6:16]]) == bits(host(tanh, [1:4; 6:16]))
+            # Up to `floatmin` the hyperbolic tangent is a zero, of either sign.
+            @test tangent[[3; 4; 10:16]] == host(tanh, [3; 4; 10:16]) && all(iszero, tangent[[1; 2; 6:9]])
             @test angle[[3; 4; 9:16]] == host(atan, [3; 4; 9:16]) && all(iszero, angle[[1, 2]])
             @test shifted[3] == Inf && shifted[13] == -Inf && isnan(shifted[4]) && all(iszero, shifted[[1, 2]])
         end

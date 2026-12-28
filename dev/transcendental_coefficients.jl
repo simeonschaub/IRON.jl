@@ -121,6 +121,11 @@ log_g(r) = abs(r) < big(1.0e-30) ? big(-0.5) : (log1p(r) - r) / r^2
 log_w(r) = abs(r) < big(1.0e-30) ? big(0.0) : abs(r^2 / log1p(r))
 const HALF = big(0.5) + big(2.0)^-10
 const SIN_Z = (big(pi) / 2 * (1 + big(1) / 32))^2
+# The polynomials of `BFloat16` lanes are in `t`, the distance to about the middle of the interval.
+const TANH_MIDDLE, TANH_END = big(5.0), big(3.484375)^2
+tanh_g(t) = t == -TANH_MIDDLE ? big(1.0) : tanh(sqrt(t + TANH_MIDDLE)) / sqrt(t + TANH_MIDDLE)
+logistic_g(t) = 1 / (1 + exp(-(t + 3)))
+gelu_g(t) = 1 / (1 + big(2.0)^-(t + 4))
 const ATAN_Z = (1 + big(2.0)^-10)^2
 const ERF_C0 = 2 / sqrt(big(pi))
 const ERF_MIDDLE, ERF_HALF = big(2.3), big(1.3)
@@ -131,6 +136,11 @@ all_found = all(
         fitted("LOG_TOP", "LOG_POLY", log_g, log_w, 5, R...),
         # The same for `BFloat16` lanes.
         fitted("SHORT_LOG_TOP", "SHORT_LOG_POLY", log_g, log_w, 3, R...),
+        # tanh(x) / x with x^2 = t + 5, for |x| <= 3.484375, relative.
+        fitted("SHORT_TANH_TOP", "SHORT_TANH_POLY", tanh_g, t -> 1 / tanh_g(t), 7, -TANH_MIDDLE, TANH_END - TANH_MIDDLE),
+        # 1 / (1 + exp(-(t + 3))) for 0 <= t + 3 <= 7, and 1 / (1 + 2^-(t + 4)) for 0 <= t + 4 <= 10, relative.
+        fitted("SHORT_LOGISTIC_TOP", "SHORT_LOGISTIC_POLY", logistic_g, t -> 1 / logistic_g(t), 6, big(-3.0), big(4.0)),
+        fitted("SHORT_GELU_TOP", "SHORT_GELU_POLY", gelu_g, t -> 1 / gelu_g(t), 6, big(-4.0), big(6.0)),
         # 2^f - 1 = f q(f) for |f| <= 1/2, relative to 2^f - 1.
         fitted(
             "EXPM1_TOP", "EXPM1_POLY", f -> abs(f) < big(1.0e-30) ? log(big(2.0)) : (big(2.0)^f - 1) / f,

@@ -906,6 +906,7 @@ module TileKernels
     scaled_sum(a, b) = a .* 0.5f0 .+ b
     narrowed_sum(a, b) = Int8.(a .+ b)
     doubled16(a, b) = twice16.(a) .+ b
+    exp_quotient(a, b) = exp.(a) ./ (b .+ 1)
     twice16(v::IRON.Vec{16}) = v + v
 
     # Three broadcasts one after the other: the first is read by the other
@@ -1902,7 +1903,7 @@ end
     end
 
     @testset "lanes of a broadcast" begin
-        # The lanes of the vectors of the broadcast of `f` over tiles of `T`.
+        # The most lanes of a vector in the broadcast of `f` over tiles of `T`.
         function lanes(f, T, shape; O = T)
             A = nt.TileArray{T, 2}
             kernel = IRON.tile_kernel(
@@ -1915,12 +1916,13 @@ end
                     V isa DataType && V <: IRON.Vec && push!(found, IRON.lanes(V))
                 end
             end
-            return only(unique(found))
+            return maximum(found)
         end
         # As many as fill a vector register with the widest element type.
         @test lanes(TileKernels.relu_sum, Int8, (64, 16)) == 64
         @test lanes(TileKernels.relu_sum, Int16, (64, 16)) == 32
         @test lanes(TileKernels.relu_sum, BFloat16, (64, 16)) == 32
+        @test lanes(TileKernels.exp_quotient, BFloat16, (64, 16)) == 32
         @test lanes(TileKernels.relu_sum, Float32, (64, 16)) == 16
         @test lanes(TileKernels.relu_sum, Int32, (64, 16)) == 16
         @test lanes(TileKernels.difference, Int16, (32, 16)) == 32
