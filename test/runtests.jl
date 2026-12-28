@@ -1532,6 +1532,13 @@ end
             (a, o) -> vstore!(vload(Vec{32, UInt16}, a, 1) >> 2, o, 1), Tuple{U16, U16}
         )
         @test !hasmethod(>>>, Tuple{Vec{32, Int16}, Int})
+        # Signed lanes convert to signed ones and unsigned to unsigned, at any number of lanes.
+        @test_throws "unsupported vector conversion from Int8 to UInt16" lower(
+            (a, o) -> vstore!(Vec{8, UInt16}(vload(Vec{8, Int8}, a, 1)), o, 1), Tuple{A8, U16}
+        )
+        @test_throws "unsupported vector conversion from Int8 to UInt16" lower(
+            (a, o) -> vstore!(Vec{16, UInt16}(vload(Vec{16, Int8}, a, 1)), o, 1), Tuple{A8, U16}
+        )
         # A count outside of the width of a lane gives what it gives for an integer. A
         # constant count costs no operation.
         shifted(f) = lower((a, o) -> vstore!(f(vload(Vec{16, Int32}, a, 1), a[1]), o, 1), Tuple{A32, A32})
