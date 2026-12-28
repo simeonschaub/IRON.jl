@@ -124,3 +124,23 @@ function rounded_integers(T)
     ]
     return T.(filter(x -> typemin(T) <= x <= typemax(T), [typemin(T); typemax(T); numbers]))
 end
+
+# Every shuffle mode of the vector unit on the bytes of `a`, one after the other.
+@generated function shuffles!(a::Tile{T, Tuple{L}}, b::Tile{T, Tuple{L}}, o::Tile{T, Tuple{M}}) where {T, L, M}
+    V, body = Vec{L ÷ 2, T}, Expr(:block)
+    for (k, mode) in enumerate(IRON.SHUFFLE_MODES)
+        IRON.shuffle_shape(mode).bits >= 8 * sizeof(T) || continue
+        vectors = IRON.shuffle_shape(mode).two ? (:(vload($V, a, 1)), :(vload($V, a, $(L ÷ 2 + 1)))) : (:(vload($V, a, 1)),)
+        push!(body.args, :(vstore!(IRON.vshuffled($(vectors...), Val($(QuoteNode(mode)))), o, $((k - 1) * (L ÷ 2) + 1))))
+    end
+    return :($body; nothing)
+end
+# What `shuffles!` stores for `a`: the lanes that `IRON.shuffled_bytes` names.
+function shuffles(a::Vector{T}) where {T}
+    bytes, o = reinterpret(UInt8, a), zeros(T, length(a) ÷ 2, length(IRON.SHUFFLE_MODES))
+    for (k, mode) in enumerate(IRON.SHUFFLE_MODES)
+        IRON.shuffle_shape(mode).bits >= 8 * sizeof(T) || continue
+        o[:, k] = reinterpret(T, bytes[IRON.shuffled_bytes(mode)])
+    end
+    return vec(o)
+end
