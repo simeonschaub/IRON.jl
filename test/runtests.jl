@@ -1630,7 +1630,7 @@ end
             stores_past_end!, Tuple{T16, T16}
         )
         # The error is the kernel's, and says where in it.
-        @test_throws KernelError lower(stores_past_end!, Tuple{T16, T16})
+        @test_throws IRON.KernelError lower(stores_past_end!, Tuple{T16, T16})
         @test_throws r"outside the tile's 16.* at .*runtests\.jl:\d+" lower(stores_past_end!, Tuple{T16, T16})
         @test occursin("vector.load", lower(loads_last_columns!, Tuple{T48, T16}))
         @test_throws "covers elements -3 to 12" lower(loads_from_column_zero!, Tuple{T48, T16})
