@@ -1,10 +1,12 @@
 # Tests for designs that run runtime sequences other than their own: making the
 # instructions of a sequence for a compiled design, what a build says of a design
-# that is too large, and the buffer descriptors of the transfers of a sequence.
+# that is too large, what Peano makes of the code of a core, and the buffer
+# descriptors of the transfers of a sequence.
 # The host-side checks need neither the toolchain nor an NPU; the ones that
 # build a design run aiecc.
 
 @isdefined(IRON_TEST_SETUP) || include("setup.jl")
+@isdefined(OnElements) || include("core_functions.jl")
 
 using IRON:
     splice_sequence, generate_sequence,
@@ -59,205 +61,26 @@ function steps(rt::Runtime)
     end
 end
 
-# Peano compiles these cases to a jump to an address from a table. The number of
-# the type makes it another design every time the tests run.
-struct EightCases{K} end
-function (::EightCases{K})(a, o) where {K}
-    for i in 1:16
-        x = a[i]
-        o[i] = x == 0 ? K : x == 1 ? x * a[16] : x == 2 ? a[3] - K : x == 3 ? a[4] * Int32(7) :
-            x == 4 ? xor(a[5], K) : x == 5 ? a[6] << 3 : x == 6 ? a[7] + a[8] : x == 7 ? a[9] & K : x
-    end
-    return nothing
-end
-
-@testset "a design is built again for what its checks find" begin
-    again, locks, modes = IRON.flags_to_add, IRON.LOCK_FLAGS, IRON.MODE_FLAGS
-    both = [locks; modes]
-    wrong, unknown = (; message = "wrong mode", wrong = true), (; message = "unknown mode", wrong = false)
-    @test isempty(again(String[], nothing, nothing, nothing))
-    @test again(String[], "close", nothing, nothing) == locks
-    @test again(String[], nothing, wrong, nothing) == again(String[], nothing, unknown, nothing) == modes
-    # Code that cannot be followed can have either fault.
-    @test again(String[], "close", wrong, nothing) == again(String[], nothing, nothing, "jump") == both
-    @test again(locks, "close", wrong, nothing) == again(locks, nothing, nothing, "jump") == modes
-    # After that, only what is known to be wrong is an error.
-    @test isempty(again(both, nothing, unknown, "jump"))
-    @test_throws IRON.CloseLocks("close") again(locks, "close", nothing, nothing)
-    @test_throws IRON.CloseLocks("close") again(both, "close", unknown, nothing)
-    @test_throws IRON.CloseLocks("close; also, wrong mode") again(both, "close", wrong, nothing)
-    @test_throws IRON.WrongModes("wrong mode") again(modes, nothing, wrong, nothing)
-
-    # A core whose code cannot be followed is built twice, and that is kept.
-    T = Tile{Int32, Tuple{16}}
-    fa, fo = ObjectFifo{T}("a"), ObjectFifo{T}("o")
-    rt = Runtime()
-    start!(rt, Worker(EightCases{rand(Int32)}(), [consumer(fa), producer(fo)]))
-    fill!(rt, producer(fa), 1)
-    drain!(rt, consumer(fo), 2)
-    program = Program(npu2, rt, [T, T])
-    built(dir) = redirect_stdio(() -> IRON.compile(program; workdir = dir); stdout = devnull, stderr = devnull)
-    mktempdir() do dir
-        logger = Test.TestLogger(; min_level = Base.CoreLogging.Debug)
-        first_build = Base.CoreLogging.with_logger(() -> built(dir), logger)
-        found = filter(log -> log.message == "IRON: building the design again", logger.logs)
-        @test [log.kwargs[:more] for log in found] == [both]
-        @test occursin("goes to an address from a register", only(found).kwargs[:unfollowed])
-        @test IRON.unfollowed_jumps_message(dir) !== nothing && IRON.close_locks_message(dir) === nothing
-        mktempdir() do other
-            @test built(other).xclbin == first_build.xclbin && !isfile(joinpath(other, "aiecc.log"))
-        end
-    end
-end
-
-@testset "the distance of lock instructions" begin
-    close(assembly) = [(p.cycles, p.first, p.second) for p in IRON.close_locks(assembly)]
-    nops(n) = "\tnop\t\n"^n
-    # In a row, in one block, and with other parts in the bundles.
-    @test close("\trel\t#50, r1\n$(nops(2))\tmova\tr0, #1;\t\tacq\t#51, r0\n") == [(3, "rel #50", "acq #51")]
-    @test isempty(close("\trel\t#50, r1\n$(nops(3))\tacq\t#51, r0\n"))
-    # From the delay slots of a branch back to the loop's header, which is one
-    # bundle long here, and not past a branch that is always taken.
-    loop(slots) = """
-    core:
-    // %bb.0:
-    \tnop\t
-    .LBB0_1:                                // =>This Loop Header: Depth=1
-    \tnop\t
-    .LBB0_2:
-    \tacq\t#51, r9
-    $(nops(8))\tj\t#.LBB0_1
-    $(slots)\tacq\t#48, r9
-    """
-    @test close(loop("$(nops(2))\trel\t#50, r1\n$(nops(2))")) == [] # four cycles
-    @test close(loop("$(nops(3))\trel\t#50, r1\n$(nops(1))")) == [(3, "rel #50", "acq #51")]
-    @test close(replace(loop("$(nops(3))\trel\t#50, r1\n$(nops(1))"), "\tj\t#" => "\tjnz\tr2, #")) ==
-        [(2, "rel #50", "acq #48"), (3, "rel #50", "acq #51")]
-    # From the last bundle of a hardware loop, which has the label of its end, to
-    # the first.
-    hardware = """
-    \tmovxm\tls, #.LBB0_1
-    \tmovxm\tle, #.L_LEnd0
-    .LBB0_1:
-    \tnop\t
-    \tacq\t#51, r9
-    $(nops(6))\trel\t#50, r1
-    .L_LEnd0:
-    \tnop\t
-    $(nops(5))"""
-    @test close(hardware) == [(3, "rel #50", "acq #51")]
-end
-
 @testset "the mode that a narrowing instruction finds" begin
-    call(name) = "  %r = tail call <16 x i32> @llvm.aie2p.$name(<16 x i64> %a, i32 1, i32 1)\n"
-    # A shift of 64-bit lanes and a narrowing of 32-bit lanes: `vsrs.2x x, cm` needs 1, `vsrs.4x w, cm` needs 0.
-    ir = call("I512.v16.acc64.srs") * call("I256.v32.acc32.srs")
-    found(assembly, code = ir) = [(f.instruction, f.needed, f.found) for f in IRON.mode_faults(assembly, code)]
-    wide, narrow = "\tvsrs.2x\tx3, cml1, s0, srssign1", "\tvsrs.4x\twh0, cml0, s1, srssign1"
-    set(mode) = "mov\tcrsrsmode, #$mode"
-    @test isempty(found("\t$(set(1))\n$wide;\t\t$(set(0))\n$narrow\n"))
-    # A write counts from the next cycle on, and a write of a register is no known value.
-    @test found("\t$(set(1))\n$wide\n$narrow;\t\t$(set(0))\n") == [("vsrs.4x wh0, cml0, s1, srssign1", 0, ["1"])]
-    @test found("\tmov\tcrsrsmode, r3\n$narrow\n") == [("vsrs.4x wh0, cml0, s1, srssign1", 0, ["?"])]
-    @test found("$wide\n") == [("vsrs.2x x3, cml1, s0, srssign1", 1, ["?"])]
-    # Around a hardware loop: the last write of the body reaches its first instruction.
-    loop(last) = """
-    \t$(set(0))
-    \tmovxm\tls, #.LBB0_1
-    \tmovxm\tle, #.L_LEnd0
-    .LBB0_1:
-    $narrow;\t\t$(set(1))
-    $wide
-    \tnop\t
-    .L_LEnd0:
-    \tnop\t;\t\t$last
-    """
-    @test isempty(found(loop(set(0))))
-    @test found(loop("nopv")) == [("vsrs.4x wh0, cml0, s1, srssign1", 0, ["0", "1"])]
-    # After a call the mode is not known, and through the loop its first instruction finds that too.
-    called = "\t$(set(0))\n\tmovxm\tls, #.LBB0_1\n\tmovxm\tle, #.L_LEnd0\n.LBB0_1:\n$narrow\n\tjl\t#f\n" *
-        "\tnop\t\n"^IRON.BRANCH_DELAY * ".L_LEnd0:\n\tnop\t\n"
-    @test found(called) == [("vsrs.4x wh0, cml0, s1, srssign1", 0, ["0", "?"])]
-    # A store that narrows, and the way into an accumulator with its own register.
-    @test found("\t$(set(1))\n\tvst.srs.4x\tcml0, s1, srssign1, [p0, dj0]\n") ==
-        [("vst.srs.4x cml0, s1, srssign1, [p0, dj0]", 0, ["1"])]
-    ups = "  %u = tail call <16 x i64> @llvm.aie2p.acc64.v16.I512.ups(<16 x i32> %m, i32 0, i32 1)\n"
-    @test found("\tmov\tcrupsmode, #0\n\tvups.2x\tcml0, x2, s2, upssign1\n", ups) == [("vups.2x cml0, x2, s2, upssign1", 1, ["0"])]
-    @test isempty(found("\tmov\tcrupsmode, #1\n\tvups.2x\tcml0, x2, s2, upssign1\n", ups))
-    # A `vups` reads its mode a cycle later than a narrowing: the write in its own cycle counts.
-    @test isempty(found("\tmov\tcrupsmode, #0\n\tvups.2x\tcml0, x2, s2, upssign1;\t\tmov\tcrupsmode, #1\n", ups))
-    # A load that widens reads it 7 cycles later: the last write up to 6 cycles after the
-    # load counts, as in a core where Peano put the loads of a loop in front of the loop.
-    widened = "  %u = tail call <32 x i32> @llvm.aie2p.acc32.v32.I512.ups(<32 x i16> %m, i32 0, i32 1)\n"
-    load, nop = "\tvlda.ups.2x\t cmh1, s0, upssign1, [p0, #64]\n", "\tnop\t\n"
-    loaded(code) = found(code, widened)
-    refused(values) = [("vlda.ups.2x cmh1, s0, upssign1, [p0, #64]", 0, values)]
-    after(cycles, mode) = load * nop^(cycles - 1) * "\tmov\tcrupsmode, #$mode\n" * nop^8
-    @test isempty(loaded(load * "\tvlda.ups.2x\t cml1, s0, upssign1, [p0, #0]\n" * nop^4 * "\tmov\tcrupsmode, #0\n" * nop^8))
-    @test isempty(loaded(after(6, 0)))
-    @test loaded(after(7, 0)) == refused(["?"])
-    @test isempty(loaded("\tmov\tcrupsmode, #0\n" * after(7, 1)))
-    # A wrong write within the 6 cycles counts too, after a right one and on one way of two.
-    @test loaded("\tmov\tcrupsmode, #0\n" * after(6, 1)) == refused(["1"])
-    @test loaded("\tmov\tcrupsmode, #0\n" * load * "\tmov\tcrupsmode, #0\n" * nop * "\tmov\tcrupsmode, #1\n" * nop^8) == refused(["1"])
-    # Across the end of a block: the delay slots of a jump and its target, and the way past it.
-    jump(first, second) = "\tmov\tcrupsmode, #0\n\tjnz\t r7, #.LBB0_2\n" * load * nop^(IRON.BRANCH_DELAY - 1) *
-        "\tmov\tcrupsmode, #$first\n" * nop^8 * ".LBB0_2:\n\tmov\tcrupsmode, #$second\n" * nop^8
-    @test isempty(loaded(jump(0, 0)))
-    @test loaded(jump(1, 0)) == refused(["0", "1"])
-    @test loaded(jump(0, 1)) == refused(["0", "1"])
-    @test isempty(loaded("\tmov\tcrupsmode, #0\n" * load * nop^3))
-    # A call within those cycles: its function starts after the delay slots, and the
-    # mode is not known for the cycles that are left then. A load before the call has
-    # read by then, one in a delay slot has not.
-    @test isempty(loaded("\tmov\tcrupsmode, #0\n" * load * nop * "\tjl\t#f\n" * nop^8))
-    @test isempty(loaded("\tmov\tcrupsmode, #0\n" * load * "\tjl\t#f\n" * nop^8))
-    @test loaded("\tmov\tcrupsmode, #0\n\tjl\t#f\n" * load * nop^8) == refused(["?"])
-    @test loaded("\tmov\tcrupsmode, #0\n\tjl\t#f\n" * nop * load * "\tmov\tcrupsmode, #1\n" * nop^8) == refused(["?"])
-    @test loaded("\tmov\tcrupsmode, #0\n" * load * nop * "\tmov\tcrupsmode, #1\n\tjl\t#f\n" * nop^8) == refused(["1"])
-    # A jump to an address from a register, as through the table of a `switch`, is
-    # not followed: such a core is built with the flags of both checks.
-    table = "core:\n\tlda\t p5, [p4, dj0]\n\tj\t p5\n" * nop^IRON.BRANCH_DELAY * ".LBB0_5:\n\tjnz\t r7, #.LBB0_5\n" * nop^8
-    @test IRON.unfollowed_jumps(table) == [(line = 3, instruction = "j p5")]
-    @test isempty(IRON.unfollowed_jumps("core:\n\tj\t#.LBB0_5\n\tjl\t#f\n\tjnzd\t r1, r2, #.LBB0_5 // j p5\n\tret\t lr\n"))
+    # A `vsrs.4x` reads lanes of 32 bits here and a `vsrs.2x` lanes of 64, each under a
+    # mode that is set before it. Peano builds before 22.0.0+3 set the one for the next `>>`
+    # too early, and the narrowing before it then gave other numbers.
+    A = Tile{Int32, Tuple{256}}
     mktempdir() do dir
-        write(joinpath(dir, "peano-opted_core.ll"), "target triple = \"aie2p\"\n")
-        write(joinpath(dir, "peano-opted_core.s"), "core:\n\tnop\t\n")
-        @test IRON.unfollowed_jumps_message(dir) === nothing
-        write(joinpath(dir, "peano-opted_core.s"), table)
-        @test occursin("`j p5` goes to an address from a register, line 3 of", IRON.unfollowed_jumps_message(dir))
-    end
-    # The flags of `aiecc` that reach `llc`, in each way of writing them.
-    @test IRON.llc_flags(String[])[1] == "-O2"
-    for flags in (["-O0"], ["--O0"], ["-O=0"], ["--O=0"], ["-O", "0"], ["-O3", "--O", "0"])
-        @test IRON.llc_flags(flags) == ["-O0"; IRON.LLC_FLAGS]
-    end
-    @test IRON.llc_flags(["--Xllc", "-O3"]) == ["-O2"; IRON.LLC_FLAGS; "-O3"]
-    for flags in (["--Xllc=--a=0", "-Xllc=--b"], ["--Xllc", "--a=0", "-Xllc", "--b"])
-        @test IRON.llc_flags(flags) == ["-O2"; IRON.LLC_FLAGS; "--a=0"; "--b"]
-    end
-    # Two intrinsics that are one instruction: which of them an instruction is cannot be told.
-    both = call("I512.v16.acc64.srs") * call("I512.v32.acc32.srs")
-    @test found("\t$(set(1))\n$wide\n", both) == [("vsrs.2x x3, cml1, s0, srssign1", nothing, ["1"])]
-    # The cores of a build, by the assembly that is next to their code.
-    mktempdir() do dir
-        triple = "target triple = \"aie2p\"\n"
-        write(joinpath(dir, "peano-opted_core.ll"), triple * ir)
-        write(joinpath(dir, "peano-opted_core.s"), "\t$(set(1))\n$wide;\t\t$(set(0))\n$narrow\n")
-        @test IRON.mode_faults_message(dir) === nothing
-        write(joinpath(dir, "peano-opted_core.s"), "\t$(set(1))\n$wide\n$narrow\n")
-        fault = IRON.mode_faults_message(dir)
-        @test fault.wrong && occursin("`vsrs.4x wh0, cml0, s1, srssign1` needs `crsrsmode` to be 0 and finds 1, line 3 of", fault.message)
-        write(joinpath(dir, "peano-opted_core.ll"), triple * both)
-        fault = IRON.mode_faults_message(dir)
-        @test !fault.wrong && occursin("may need either value of `crsrsmode`", fault.message)
-        # The code of another architecture is not read.
-        write(joinpath(dir, "peano-opted_core.ll"), replace(triple, "aie2p" => "aie2") * both)
-        @test IRON.mode_faults_message(dir) === nothing
-        @test_throws "computes wrong values: here" throw(IRON.WrongModes("here"))
-        # What is kept on disk of a message has no file of the build.
-        @test IRON.kept_message("`vsrs.4x` needs 0, line 12 of /tmp/jl_1/core.s; also, `acq` after `rel`, line 3 of /tmp/jl_1/core.s") ==
-            "`vsrs.4x` needs 0; also, `acq` after `rel`"
+        program = kernel_program(shifts_and_limits!, A, A, Tile{Int8, Tuple{256}}; stack_size = 4096)
+        redirect_stdio(() -> IRON.compile(program; workdir = dir, cache = false); stdout = devnull, stderr = devnull)
+        code = only(filter(f -> startswith(f, "peano-opted_") && endswith(f, ".ll"), readdir(dir)))
+        llc = joinpath(IRON.AIE_LLVM_Toolchain_jll.artifact_dir, "bin", "llc")
+        command = `$llc -O2 --march=aie2p --filetype=asm -o $(joinpath(dir, "core.s")) $(joinpath(dir, code))`
+        run(Cmd(command; env = IRON.aiecc().env))
+        mode, found = nothing, Tuple{String, String}[]
+        for line in eachline(joinpath(dir, "core.s"))
+            narrowing = match(r"\bvsrs\.(\dx)", line)
+            narrowing === nothing || push!(found, (narrowing[1], mode))
+            set = match(r"\bcrsrsmode, #(\d)", line)
+            set === nothing || (mode = set[1])
+        end
+        @test Set(found) == Set([("4x", "0"), ("2x", "1")])
     end
 end
 

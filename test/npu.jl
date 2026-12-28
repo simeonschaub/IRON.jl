@@ -619,6 +619,36 @@ if npu_present()
             @test all(iszero, got[2][1:2])
         end
 
+        # What the core compiler got wrong once: lock instructions too close to each other,
+        # an instruction of the vector unit under the mode of the next one, and what
+        # follows a jump through a table.
+        @testset "locks, modes and jumps of a core" begin
+            orders = Int32[1, 3, 2, 1, 3, 1, 1, 5]
+            fa, fb, fo = ObjectFifo{OrderBuf}("orders"), ObjectFifo{OrderBuf}("b"), ObjectFifo{OrderBuf}("o")
+            rt = Runtime()
+            start!(rt, Worker(follows_orders!, [consumer(fa), consumer(fb), producer(fo)]; manual = true))
+            fill!(rt, producer(fa), 1)
+            fill!(rt, producer(fb), 2)
+            drain!(rt, consumer(fo), 3)
+            program = Program(npu2, rt, [Tile{Int32, Tuple{16, n}} for n in (8, 9, 12)])
+            compiled = redirect_stdio(() -> IRON.compile(program); stdout = devnull, stderr = devnull)
+            given, b = NPUArray(repeat(orders', 16)), NPUArray(repeat(Int32.(101:109)', 16))
+            for _ in 1:20
+                o = NPUArray{Int32}(undef, 16, 12)
+                IRON.run!(compiled, given, b, o)
+                @test Array(o)[1, :] == [1; 101:104; 1; 106:109; 1; 1]
+            end
+            IRON.close_design!(compiled)
+
+            rng = Xoshiro(1)
+            a, b = rand(rng, Int32(-300):Int32(300), 256), rand(rng, Int32(-90):Int32(90), 256)
+            @test run_on_npu(shifts_and_limits!, a, b, Tile{Int8, Tuple{256}}; stack_size = 4096) == clamp.((a .+ b) .>> 1, Int8)
+            a, b = rand(rng, Int32(0):Int32(9), 64), rand(rng, Int32(-90):Int32(90), 64)
+            o = zeros(Int32, 64)
+            eight_cases!(a, b, o)
+            @test run_on_npu(eight_cases!, a, b, Tile{Int32, Tuple{64}}) == o
+        end
+
         # The core compiler has failed on a loop with nothing but one function in it,
         # which compiled in a larger one.
         @testset "functions of lanes alone in a loop" begin
@@ -2136,10 +2166,9 @@ if npu_present()
                 scale = sqrt(sum(abs2, want) / length(want))
                 return all(abs.(got .- want) .<= 3.0f-2 .* (abs.(want) .+ scale))
             end
-            # A core for which Peano puts two lock instructions too close (see
-            # `close_locks`): the network's design is built with the flag that
-            # keeps them apart, or its results are wrong.
-            @testset "lock instructions that are too close" begin
+            # A core for which Peano once put two lock instructions too close to each
+            # other, which made its results wrong.
+            @testset "lock instructions that were too close" begin
                 @fuse function scaled(x, W1, b1, W2, b2, W3, b3, s1, s2, s3, s4)
                     h1 = BFloat16.(relu.(W1 * x .+ b1))
                     h2 = BFloat16.(relu.(W2 * h1 .+ b2))

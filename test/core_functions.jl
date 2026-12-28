@@ -137,3 +137,53 @@ function squares_and_limits!(a::Tile{Int16, Tuple{64}}, b::Tile{Int32, Tuple{16}
     vstore!(clamp(vload(Vec{16, Int32}, b, 1), Int16), o, 65)
     return nothing
 end
+
+# A kernel with a `>>` of `Int32` and a narrowing to `Int8` four times in an iteration.
+function shifts_and_limits!(a::Tile{Int32, Tuple{256}}, b::Tile{Int32, Tuple{256}}, o::Tile{Int8, Tuple{256}})
+    V = Vec{16, Int32}
+    for i in 1:64:256
+        Base.Cartesian.@nexprs 4 k -> begin
+            at_k = i + 16 * (k - 1)
+            vstore!(clamp((vload(V, a, at_k) + vload(V, b, at_k)) >> 1, Int8), o, at_k)
+        end
+    end
+    return nothing
+end
+
+# A core that does what the tiles from `orders` say, until one says 5: a tile of the order's
+# number, nothing with a tile of `b`, or four tiles of `b` passed on.
+const OrderBuf = Tile{Int32, Tuple{16}}
+function follows_orders!(orders, b, o)
+    order = Int32(0)
+    while order < 5
+        tile = acquire!(orders)
+        order = tile[1]
+        release!(orders)
+        if order == 1
+            to = acquire!(o)
+            to[1] = order
+            release!(o)
+        elseif order == 2
+            from = acquire!(b)
+            release!(b)
+        elseif order == 3
+            for _ in 1:4
+                from, to = acquire!(b), acquire!(o)
+                to[1] = from[1]
+                release!(o)
+                release!(b)
+            end
+        end
+    end
+    return nothing
+end
+
+# A kernel that Peano compiles to a jump to an address from a table.
+function eight_cases!(a, b, o)
+    for i in 1:64
+        x = a[i]
+        o[i] = x == 0 ? Int32(12345) : x == 1 ? x * b[16] : x == 2 ? b[3] - Int32(9) : x == 3 ? b[4] * Int32(7) :
+            x == 4 ? xor(b[5], Int32(77)) : x == 5 ? b[6] << 3 : x == 6 ? b[7] + b[8] : x == 7 ? b[9] & Int32(55) : x
+    end
+    return nothing
+end

@@ -125,8 +125,6 @@ include("device/transcendental.jl")
 include("compiler/compiler.jl")
 include("compiler/intrinsics.jl")
 include("compiler/aiecc.jl")
-include("compiler/locks.jl")
-include("compiler/modes.jl")
 
 include("stream.jl")
 include("array.jl")
