@@ -101,6 +101,3 @@ floating point reach 137 multiplications a cycle on each core of the whole array
 - Keep data in `NPUArray`s between launches. `IRON.on_host` gives the host's
   view of an array without a copy; a flush of the cache costs about 0.01 ms a
   megabyte, 0.02 ms after a write.
-- A part at a step starts at a row that is known when the kernel is compiled.
-  For several of them in turn, fold over a tuple of constants (`filled` in
-  `examples/algorithms/conv.jl`) and not over a loop's counter.
