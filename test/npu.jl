@@ -52,11 +52,13 @@ end
 # What a core gives for each function of `fs`, which capture nothing, of the
 # elements of `a` and `b`, as elements of type `O`: one element at a time, or `N`
 # lanes.
-on_core(fs::Tuple, a, b, O::Type = eltype(a)) = split_results(OnElements{Tuple{map(typeof, fs)...}}(), fs, a, b, O)
-on_lanes(fs::Tuple, N::Int, a, b, O::Type = eltype(a)) = split_results(OnLanes{Tuple{map(typeof, fs)...}, N}(), fs, a, b, O)
-function split_results(kernel, fs::Tuple, a::Vector, b::Vector, ::Type{O}) where {O}
+on_core(fs::Tuple, a, b, O::Type = eltype(a); kwargs...) =
+    split_results(OnElements{Tuple{map(typeof, fs)...}}(), fs, a, b, O; kwargs...)
+on_lanes(fs::Tuple, N::Int, a, b, O::Type = eltype(a); kwargs...) =
+    split_results(OnLanes{Tuple{map(typeof, fs)...}, N}(), fs, a, b, O; kwargs...)
+function split_results(kernel, fs::Tuple, a::Vector, b::Vector, ::Type{O}; stack_size::Int = 4096) where {O}
     n = length(a)
-    out = run_on_npu(kernel, a, b, Tile{O, Tuple{length(fs) * n}}; stack_size = 4096)
+    out = run_on_npu(kernel, a, b, Tile{O, Tuple{length(fs) * n}}; stack_size)
     return [out[((j - 1) * n + 1):(j * n)] for j in eachindex(fs)]
 end
 
@@ -202,7 +204,7 @@ if npu_present()
             @test all(isnan, only(on_lanes(((x, y) -> sqrt(x),), 16, -small .- 9, small)))
             fs = ((x, y) -> exp2(x), (x, y) -> tanh(x), (x, y) -> IRON.logistic(x))
             x = [small; -60.0f0; 60.0f0; 4 .* small[1:14]]
-            got = on_lanes(fs, 16, x, x)
+            got = on_lanes(fs, 16, x, x; stack_size = 8192)
             wide = Float64.(x)
             @test isapprox(got[1], Float32.(exp2.(wide)); rtol = 1.2e-5)
             @test maximum(abs, got[2] .- tanh.(wide)) < IRON.TANH_ERROR
@@ -225,6 +227,15 @@ if npu_present()
             got = on_lanes(((x, y) -> x * y, (x, y) -> x^2, (x, y) -> inv(x), (x, y) -> x / y), 16, p, q)
             @test relative(got[1], *, p, q) < 3.0e-7 && relative(got[2], x -> x^2, p) < 3.0e-7
             @test relative(got[3], inv, p) < 3.0e-7 && relative(got[4], /, p, q) < 3.0e-7
+        end
+
+        @testset "reciprocals of infinite Float32 lanes" begin
+            x = Float32[Inf, -Inf, 1, -1, 0.5, 2, 4, 1.0f30, 3, 5, 7, 9, 11, 13, 15, 17]
+            y = Float32[2, 2, 0, 3, Inf, 1, -4, 6, 1, 1, 1, 1, 1, 1, 1, 1]
+            got = on_lanes(((x, y) -> inv(x), (x, y) -> y / x), 16, x, y)
+            @test reinterpret.(UInt32, got[1][1:2]) == reinterpret.(UInt32, Float32[0, -0.0])
+            @test all(isapprox.(got[1][3:end], inv.(x[3:end]); rtol = 3.0f-7))
+            @test all(iszero, got[2][1:2])
         end
 
         @testset "BFloat16 lanes" begin
