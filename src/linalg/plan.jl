@@ -18,9 +18,6 @@ function producer_shape(p::MatMul)
     return (M, K, N, (size(p.more[i], 2) for i in 1:2:length(p.more))...)
 end
 
-# The element type the product of `stage` is multiplied in.
-operand_type(stage::StageInfo) = operand_family(stage.operands[1])
-
 # The rows of the tallest tile of a product of `BFloat16` matrices, which a
 # function of whole columns needs (`layernorm` of 128 rows, a softmax over 128
 # keys).

@@ -20,25 +20,15 @@ acctype(::Type{T}) where {T} = (operand_family(T); Float32)
 # each one's result is still in the pipeline.
 const BLOCKS = 4
 
-# `c += a * b` for one tile of each, with the 8x8 by 8x8 block product. `a` is `MB`
-# strips of 8 rows, `b` is `KB` strips of 8 rows, and `c` is laid out like `a`.
-function matmul_tile!(
-        a::Tile{Int8, Tuple{8, K, MB}}, b::Tile{Int8, Tuple{8, N, KB}},
-        c::Tile{Int32, Tuple{8, N, MB}},
-    ) where {K, N, MB, KB}
-    for bi in 1:MB, j in 1:(8 * BLOCKS):N
-        mac_blocks!(a, b, c, bi, j)
-    end
-    return nothing
-end
-
 # `BLOCKS` neighboring blocks of strip `bi` of C, starting at column `j`: load
 # them, add the products of the `KB` block pairs that contribute, store them. The
 # loop over `KB` is written out because a multiply is a single instruction and a
-# loop branch costs several. With `transposed`, `a` holds blocks of A' (block `kk`
-# of strip `bi` at column `8 * (bi - 1) + 1` of page `kk`) and each is transposed
-# after loading.
-function mac_blocks_body(KB, transposed)
+# loop branch costs several. `a` holds blocks of A' (block `kk` of strip `bi` at
+# column `8 * (bi - 1) + 1` of page `kk`), and each is transposed after loading.
+@generated function mac_blocks_transposed!(
+        a::Tile{Int8, Tuple{8, M, KB}}, b::Tile{Int8, Tuple{8, N, KB}},
+        c::Tile{Int32, Tuple{8, N, MB}}, bi, j,
+    ) where {M, N, MB, KB}
     acc = [Symbol(:acc, u) for u in 1:BLOCKS]
     col = [:(j + $(8 * (u - 1))) for u in 1:BLOCKS]
     body = Expr(:block)
@@ -46,11 +36,7 @@ function mac_blocks_body(KB, transposed)
         push!(body.args, :($(acc[u]) = vload(Mat{8, 8, Int32}, c, 1, $(col[u]), bi)))
     end
     for kk in 1:KB
-        if transposed
-            push!(body.args, :(av = transpose(vload(Mat{8, 8, Int8}, a, 1, 8 * (bi - 1) + 1, $kk))))
-        else
-            push!(body.args, :(av = vload(Mat{8, 8, Int8}, a, 1, $(8 * (kk - 1) + 1), bi)))
-        end
+        push!(body.args, :(av = transpose(vload(Mat{8, 8, Int8}, a, 1, 8 * (bi - 1) + 1, $kk))))
         for u in 1:BLOCKS
             bv = :(vload(Mat{8, 8, Int8}, b, 1, $(col[u]), $kk))
             push!(body.args, :($(acc[u]) = vmatmul(av, $bv, $(acc[u]))))
@@ -63,17 +49,7 @@ function mac_blocks_body(KB, transposed)
     return body
 end
 
-@generated mac_blocks!(
-    a::Tile{Int8, Tuple{8, K, MB}}, b::Tile{Int8, Tuple{8, N, KB}},
-    c::Tile{Int32, Tuple{8, N, MB}}, bi, j,
-) where {K, N, MB, KB} = mac_blocks_body(KB, false)
-
-@generated mac_blocks_transposed!(
-    a::Tile{Int8, Tuple{8, M, KB}}, b::Tile{Int8, Tuple{8, N, KB}},
-    c::Tile{Int32, Tuple{8, N, MB}}, bi, j,
-) where {M, N, MB, KB} = mac_blocks_body(KB, true)
-
-# With A transposed: `c += a' * b`, where `a` is the `k x m` tile of A' as `KB`
+# `c += a' * b` for one tile of each, with the 8x8 by 8x8 block product, where `a` is the `k x m` tile of A' as `KB`
 # strips of 8 rows, like `b`.
 function matmul_transposed_tile!(
         a::Tile{Int8, Tuple{8, M, KB}}, b::Tile{Int8, Tuple{8, N, KB}},
@@ -87,17 +63,12 @@ end
 
 # --- BFloat16 -------------------------------------------------------------------
 
-# `c += a * b` for one tile of each, all plain matrices. The vector unit multiplies
-# 16 `BFloat16` lanes into a `Float32` accumulator, so a column of C is `M / 16`
-# accumulators, each taking a column of `a` times one element of `b` per step.
-# (The unit also has a 4x8 by 8x4 `BFloat16` block product, reachable with
-# `vmatmul`, but it is expanded into eight such multiplies plus shuffles and is
-# several times slower than this.)
-matmul_tile!(
-    a::Tile{BFloat16, Tuple{M, K, 1}}, b::Tile{BFloat16, Tuple{K, N, 1}},
-    c::Tile{Float32, Tuple{M, N, 1}},
-) where {M, K, N} = mac_columns!(a, b, c, Val(M), Val(1))
-
+# The vector unit multiplies 16 `BFloat16` lanes into a `Float32` accumulator, so a
+# column of C is `M / 16` accumulators, each taking a column of `a` times one
+# element of `b` per step. (The unit also has a 4x8 by 8x4 `BFloat16` block
+# product, reachable with `vmatmul`, but it is expanded into eight such multiplies
+# plus shuffles and is several times slower than this.)
+#
 # The product of the first `R` rows of `a` and of its columns from `K0` on with the
 # matching rows of `b`, added into the first `R` rows of `c`. A design whose
 # matrices are not whole tiles uses a part of a tile this way.
@@ -234,9 +205,6 @@ decode_tile!(src::Tile{T}, dst::Tile{BFloat16}) where {T} = decode_runs!(src, ds
     return Expr(:block, loop.args...)
 end
 
-finish!(fifo, ::Nothing) = release!(fifo)
-finish!(fifo, ::Tile) = nothing
-
 # --- core programs --------------------------------------------------------------
 
 function zero_tile!(c::Tile{S, Tuple{R, N, MB}}) where {S, R, N, MB}
@@ -252,11 +220,6 @@ function zero_tile!(c::Tile{S, Tuple{R, N, MB}}) where {S, R, N, MB}
     end
     return nothing
 end
-
-mac_columns!(
-    a::Tile{Int8, Tuple{8, K, MB}}, b::Tile{Int8, Tuple{8, N, KB}},
-    c::Tile{Int32, Tuple{8, N, MB}}, ::Val, ::Val{1}, ::Nothing = nothing,
-) where {K, N, MB, KB} = matmul_tile!(a, b, c)
 
 function matmul_transposed_core(a, b, c, ::Val{KT}) where {KT}
     ct = acquire!(c)
