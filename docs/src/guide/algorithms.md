@@ -72,15 +72,15 @@ The column "Faster" compares the time with copies to the host's.
 | FFT | 33 cycles a point | 12.9 cycles with 16 lanes of `Float32`, counted the same way. AMD's library reaches 1.76 cycles a point with 16-bit integers and a kernel written by hand (Vitis DSP library 2024.2, `fft_ifft_dit_1ch`, 512 points, AIE-ML) |
 | Blur as a product | 1.2 (`Int8`) and 2.3 (`BFloat16`) cycles a pixel for the product, 7.1 and 12.4 with the pass along the rows | the bytes: 2 to 6 MB a launch move in 0.04 to 0.1 ms |
 | Convolution, 256 images | 0.30 to 0.47 ms a launch with `nt.conv!`; pooled, with a bias and `relu`, 0.22 to 0.27 ms | as one product of tiles 0.12 to 0.14 ms (`conv_patches!` in the example), pooled 0.14 to 0.17 ms (`conv_pooled!`); the host pads the images and cuts the results for both, which costs more than the launch today |
-| Pooled convolution as a product, 10000 images | 13,400 (28 x 28 x 1 to 6) and 18,500 (12 x 12 x 6 to 16) cycles an image | 4,100 and 10,500 cycles for the products alone, at 29.5 multiplications a cycle |
+| Pooled convolution as a product, 10000 images | 13,400 (28 x 28 x 1 to 6) and 18,500 (12 x 12 x 6 to 16) cycles an image | 3,900 and 10,400 cycles for the products alone, at 29.5 multiplications a cycle |
 
 None of these kernels reaches its limit. Those with a limit in cycles take 1.5 to
-3.3 times as long, for three reasons:
+3.4 times as long, for three reasons:
 
 - **Work around the products.** A convolution copies the image into patches and
   pools the results, and nearest neighbors searches each row for its smallest.
 - **Vectors that are not full.** A row of the result takes whole vectors of 16:
-  of the products of the two convolutions above, 72% and 50% are for positions
+  of the products of the two convolutions above, 75% and 50% are for positions
   that the result has.
 - **`Float32` arithmetic.** A product of `Float32`, as in the FFT and the Lorenz
   system, is several instructions.
