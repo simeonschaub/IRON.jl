@@ -176,6 +176,10 @@ constant zero, vector operations with `BFloat16` results round halves upwards
 as well, rather than to the nearest even value as in other cores. A conversion of
 integer lanes to a narrower type keeps the low bits in such a core as in others,
 with three more instructions.
+
+That is for the cores of an NPU2. Those of an NPU1 keep what `aiecc` sets: halves
+upwards in every core with a `vsrs`, whatever its shift, for the `BFloat16`
+results too, and halves to even in the others.
 """
 @intrinsic vsrs(::Type{Vec{N, T}}, v::Vec{N, S}, shift::Int32)::Vec{N, T} where {N, T, S}
 @intrinsic vsrs(::Type{Mat{R, C, T}}, v::Mat{R, C, S}, shift::Int32)::Mat{R, C, T} where {R, C, T, S}

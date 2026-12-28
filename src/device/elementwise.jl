@@ -86,7 +86,8 @@ Base.copysign(a::Vec{N, T}, b::Real) where {N, T <: UnitFloat} = copysign(a, Vec
     sign(v::Vec)
 
 `-1`, `0` or `1` for each lane. A zero stays as it is, and a NaN of `Float32` lanes gives
-`-1` or `1` by its sign bit. Integer lanes need the vectors that have `max` and `min`.
+`-1` or `1` by its sign bit. A number below `floatmin`, which the vector unit takes as zero,
+stays as it is too. Integer lanes need the vectors that have `max` and `min`.
 """
 Base.sign(a::Vec{N, T}) where {N, T <: Signed} =
     min(max(ordered_lanes(a, Val(:sign)), Vec{N, T}(-1)), Vec{N, T}(1))
@@ -316,7 +317,8 @@ inverse_sqrt(x::Vec{N, Float32}) where {N} = vrsqrt(x)
 The square root of each lane, as `x * inverse_sqrt(x)` (see
 [`inverse_sqrt`](@ref)) and so within a relative $(SQRT_ERROR) while `x` is between
 1e-30 and 1e30. A zero gives itself, as does a number below `floatmin(Float32)`,
-and a negative `x` a NaN, with no error raised.
+and a negative `x` a NaN, with no error raised. So does an `x` above 3.39e38, next to
+`floatmax(Float32)`: the first limb of such a number rounds to infinity.
 """
 function Base.sqrt(x::Vec{N, Float32}) where {N}
     I = Vec{N, Int32}
