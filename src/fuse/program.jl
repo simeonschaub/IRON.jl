@@ -924,7 +924,9 @@ mutable struct FusedCode
     # Whether the function has no stage, and calls that the types of its
     # code do not give: it runs as it is written (see `run_untyped`).
     const untyped::Bool
-    const program::FusedProgram
+    # The lists of the function: those of the code before, where a method that
+    # it calls was defined again (see `compiled_code`).
+    program::FusedProgram
     const slots::Int
     # The world age that the code was last found to be right in, and what it
     # was made from: Julia's records of the inferred code of the function and
@@ -1848,7 +1850,10 @@ const COMPILED_FUSED = Ref(0)
         code = slot[]
         world = Base.get_world_counter()
         if code === nothing || !still_right(code::FusedCode, world)
-            code = slot[] = Base.invokelatest(compile_fused, f, types_of(args))
+            made = Base.invokelatest(compile_fused, f, types_of(args))
+            # Tasks keep arrays by the lists of a function, so it keeps those.
+            code === nothing || (made.program = code.program)
+            code = slot[] = made
             COMPILED_FUSED[] += 1
         end
         code::FusedCode
@@ -1888,7 +1893,10 @@ function run_code(code::FusedCode, f::F, args::Tuple) where {F}
     storage = task_local_storage()
     r = get!(Recorder, storage, RECORDER_KEY)::Recorder
     (r.depth == 0 && r.untyped === nothing) || called_inside(r, f)
-    r.kept = get!(() -> Kept(code.slots), r.keeps, code.program)::Kept
+    kept = get(r.keeps, code.program, nothing)
+    # The first call of the task, or other code than that of the call before.
+    (kept === nothing || length(kept.arrays) != code.slots) && (kept = r.keeps[code.program] = Kept(code.slots))
+    r.kept = kept::Kept
     r.program, r.depth = code.program, 1
     Threads.atomic_add!(RECORDING, 1)
     try

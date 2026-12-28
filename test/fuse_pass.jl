@@ -720,6 +720,35 @@ end
     return y
 end
 
+pass_changed(v) = max(v, zero(v))
+@fuse function pass_calls_changed!(y, W, x)
+    h = BFloat16.(pass_changed.(W * x))
+    y .= BFloat16.(pass_changed.(W * h))
+    return y
+end
+
+@testset "a method that a fused function calls is defined again" begin
+    W, x = host_array(BFloat16, 8, 8), host_array(BFloat16, 8, 4)
+    # A task keeps the arrays of the function once, and its lists are those of the new code.
+    keeps = fetch(
+        Threads.@spawn begin
+            for i in 1:3
+                i == 1 || @eval pass_changed(v) = max(v, zero(v)) + $(Float32(i))
+                for N in (4, 8)
+                    y, wide = host_array(BFloat16, 8, N), host_array(BFloat16, 8, N)
+                    invokelatest(pass_lists, () -> pass_calls_changed!(y, W, wide))
+                end
+            end
+            task_local_storage(IRON.RECORDER_KEY).keeps
+        end
+    )
+    @test length(keeps) == 1
+    program = only(keys(keeps))
+    @test program === invokelatest(pass_code, pass_calls_changed!, x, W, x).program
+    world = Base.get_world_counter()
+    @test all(e -> e.key.world == world, values(program.entries))
+end
+
 @testset "`stage_lists` leaves the arrays as they are" begin
     y, W, x = host_array(BFloat16, 8, 4), host_array(BFloat16, 8, 8), host_array(BFloat16, 8, 4)
     @test IRON.undefine!(y, "a failed launch") === nothing
