@@ -457,15 +457,12 @@ macro device_code_npu(arguments...)
     return :(device_code_npu(() -> $(esc(last(arguments))); $(options...)))
 end
 
-# The plans of the lists that `@device_code_npu` collects in place of running them.
-const DEVICE_CODE = Base.ScopedValues.ScopedValue{Union{Nothing, Vector{String}}}(nothing)
-const DEVICE_CODE_LOCK = ReentrantLock()
-
 function device_code_npu(f; io::IO = stdout)
-    collected = String[]
-    Base.ScopedValues.with(f, DEVICE_CODE => collected)
-    isempty(collected) && println(io, "`@device_code_npu`: the expression has no stages on the NPU")
-    foreach(text -> print(io, text), collected)
+    plans = PlanTexts(String[], ReentrantLock())
+    # A dry run around it goes on recording.
+    SCOPE[].instead isa DryRun ? f() : Base.ScopedValues.with(f, SCOPE => LaunchScope(SCOPE[]; instead = plans))
+    isempty(plans.texts) && println(io, "`@device_code_npu`: the expression has no stages on the NPU")
+    foreach(text -> print(io, text), plans.texts)
     return nothing
 end
 

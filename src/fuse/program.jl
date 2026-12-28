@@ -163,13 +163,13 @@ end
 Base.Experimental.@overlay FusedMethodTable @inline NPUArray(A::Array{T, N}) where {T, N} = uploaded(A)
 # What `NPUArray(A)` does, written out: called here, it would be this method again.
 @noinline function uploaded(A::Array{T, N}) where {T, N}
-    a = fresh_array(T, size(A))
+    a = fresh_array(SCOPE[], T, size(A))
     copyto!(getfield(a, :data), A)
     host_wrote!(a)
     return a::NPUArray{T, N}
 end
 Base.Experimental.@overlay FusedMethodTable @inline (::Type{NPUArray{T}})(::UndefInitializer, dims::Dims{N}) where {T, N} = new_array(T, dims)
-@noinline new_array(::Type{T}, dims::Dims{N}) where {T, N} = fresh_array(T, dims)::NPUArray{T, N}
+@noinline new_array(::Type{T}, dims::Dims{N}) where {T, N} = fresh_array(SCOPE[], T, dims)::NPUArray{T, N}
 
 Base.Experimental.@overlay FusedMethodTable @inline Base.size(a::NPUArray) = size(getfield(a, :data))
 Base.Experimental.@overlay FusedMethodTable @inline Base.size(a::NPUArray, d::Integer) = size(getfield(a, :data), d)
@@ -270,15 +270,15 @@ end
 const ALL_KEPT = WeakRef[]
 const ALL_KEPT_LOCK = ReentrantLock()
 
-function kept!(k::Kept, slot::Int, ::Type{T}, dims::Dims{N}) where {T, N}
+function kept!(scope::LaunchScope, k::Kept, slot::Int, ::Type{T}, dims::Dims{N}) where {T, N}
     a = @lock k.lock k.arrays[slot]
     # An array of the host, which a call left that only collected lists, is not
     # for one that runs.
-    usable = a isa NPUArray{T, N} && size(a) == dims && (getfield(a, :shared).bo !== nothing || STAGE_LISTS[] !== nothing)
+    usable = a isa NPUArray{T, N} && size(a) == dims && (getfield(a, :shared).bo !== nothing || scope.instead isa StageLists)
     usable && return a::NPUArray{T, N}
     # Another size than the call before: the old array stays with the
     # launches that still use it.
-    a = fresh_array(T, dims)
+    a = fresh_array(scope, T, dims)
     @lock k.lock k.arrays[slot] = a
     return a
 end
@@ -301,7 +301,7 @@ end
 @inline function site_value!(r::Recorder, site::Site, slot::Int, ::Type{T}, ::Val{N}, leaves::Vararg{Any, L}) where {T, N, L}
     x = instantiated(site(leaves...))
     dims = result_size(x)::Dims{N}
-    dest = slot == 0 ? fresh_array(T, dims) : kept!(r.kept::Kept, slot, T, dims)
+    dest = slot == 0 ? fresh_array(r.scope, T, dims) : kept!(r.scope, r.kept::Kept, slot, T, dims)
     record_stage!(r, dest, x, site_line(site))
     return dest::NPUArray{T, N}
 end
@@ -332,7 +332,7 @@ site_line(::Split{T, I, O, L}) where {T, I, O, L} = L
         return into
     end
     operation = Site{I}()(leaves...)
-    inner = kept!(r.kept::Kept, between, eltype(operation), size(operation))
+    inner = kept!(r.scope, r.kept::Kept, between, eltype(operation), size(operation))
     record_stage!(r, inner, operation, line)
     dest === nothing && return site_value!(r, Site{O, line}(), slot, E, Val(N), inner, leaves...)
     return site_store!(r, Site{O, line}(), dest, inner, leaves...)::NPUArray{E, N}
@@ -342,7 +342,7 @@ end
 # the one that is kept. A destination may be of another size than the result,
 # which is an error when the list is planned.
 @inline new_result!(r::Recorder, slot::Int, ::Type{E}, dims::Dims{N}) where {E, N} =
-    (slot == 0 ? fresh_array(E, dims) : kept!(r.kept::Kept, slot, E, dims))::NPUArray{E, N}
+    (slot == 0 ? fresh_array(r.scope, E, dims) : kept!(r.scope, r.kept::Kept, slot, E, dims))::NPUArray{E, N}
 
 # A stage with a function that the cores of its operation compute with it
 # (see `fuses`), which cannot be made two stages: the operation has to take all
@@ -1868,16 +1868,12 @@ The code of the function `f` defined with [`@fuse`](@ref) for arguments like
 are the IR before and after the pass and the stages, as text.
 """
 function fused_code(f, args...)
-    raw = Ref{Any}(nothing)
-    Base.ScopedValues.with(FUSED_RAW => raw) do
-        f(args...)
-    end
-    raw[] === nothing && error("IRON: `$f` is no function defined with `@fuse` whose arguments have names")
-    g, given = raw[]
+    query = CodeQuery(Ref{Any}(nothing))
+    Base.ScopedValues.with(() -> f(args...), SCOPE => LaunchScope(SCOPE[]; instead = query))
+    query.asked[] === nothing && error("IRON: `$f` is no function defined with `@fuse` whose arguments have names")
+    g, given = query.asked[]
     return compiled_code(code_slot(Tuple{Core.Typeof(g), types_of(given)}), g, given)
 end
-# Set while `fused_code` asks a function for what it is compiled from.
-const FUSED_RAW = Base.ScopedValues.ScopedValue{Union{Nothing, Base.RefValue{Any}}}(nothing)
 
 # The call of the compiled code, with its type known.
 @inline call_compiled(call::C, f::F, r::Recorder, args::Tuple) where {C, F} = call(f, r, 0, args)
@@ -1889,7 +1885,7 @@ const FUSED_RAW = Base.ScopedValues.ScopedValue{Union{Nothing, Base.RefValue{Any
     (code === nothing || (@atomic (code::FusedCode).world) != Base.get_world_counter()) && (code = compiled_code(slot, f, args))
     return code::FusedCode
 end
-function run_code(code::FusedCode, f::F, args::Tuple) where {F}
+function run_code(code::FusedCode, scope::LaunchScope, f::F, args::Tuple) where {F}
     storage = task_local_storage()
     r = get!(Recorder, storage, RECORDER_KEY)::Recorder
     (r.depth == 0 && r.untyped === nothing) || called_inside(r, f)
@@ -1897,7 +1893,7 @@ function run_code(code::FusedCode, f::F, args::Tuple) where {F}
     # The first call of the task, or other code than that of the call before.
     (kept === nothing || length(kept.arrays) != code.slots) && (kept = r.keeps[code.program] = Kept(code.slots))
     r.kept = kept::Kept
-    r.program, r.depth = code.program, 1
+    r.program, r.scope, r.depth = code.program, scope, 1
     Threads.atomic_add!(RECORDING, 1)
     try
         result = call_compiled(code.call, f, r, map(entry_argument, args))
@@ -2003,10 +1999,10 @@ over its typed code makes of it. The dry run of a shared design and
 (see `flush_recorded!`).
 """
 @inline function fused(raw::F, args::Vararg{Any, N}) where {F, N}
-    asked = FUSED_RAW[]
-    asked === nothing || return (asked[] = (raw, args); nothing)
+    scope = SCOPE[]
+    scope.instead isa CodeQuery && return (scope.instead.asked[] = (raw, args); nothing)
     code = current_code(raw, args)
-    code.call === nothing || return run_code(code, raw, args)
+    code.call === nothing || return run_code(code, scope, raw, args)
     # Code of the host only.
     return run_untyped(code, raw, args)
 end

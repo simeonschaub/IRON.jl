@@ -245,9 +245,9 @@ pass_shadowed(n) = n
 
     y, W, x, b = host_array(BFloat16, 8, 4), host_array(BFloat16, 8, 16), host_array(BFloat16, 16, 4), host_array(BFloat16, 8)
     function asked(f)
-        raw = Ref{Any}(nothing)
-        Base.ScopedValues.with(f, IRON.FUSED_RAW => raw)
-        return raw[]
+        query = IRON.CodeQuery(Ref{Any}(nothing))
+        Base.ScopedValues.with(f, IRON.SCOPE => IRON.LaunchScope(; instead = query))
+        return query.asked[]
     end
     # An expression in a function: the variables are those of the function.
     function in_function(y, W, x, b)
@@ -519,6 +519,12 @@ function pass_lists(f)
     lists = IRON.stage_lists(() -> result[] = f())
     return result[], lists
 end
+# What the launches of the lists of `f()` depend on (`IRON.ListKey`).
+function pass_keys(f)
+    lists = IRON.StageLists()
+    Base.ScopedValues.with(f, IRON.SCOPE => IRON.LaunchScope(IRON.SCOPE[]; instead = lists))
+    return lists.keys
+end
 # The code that the pass makes of the fused function `f` for `args`.
 pass_code(f, args...) = IRON.fused_code(f, args...)
 @fuse pass_called!(y, W, x) = (y .= BFloat16.(W * x); y)
@@ -734,10 +740,9 @@ end
         Threads.@spawn begin
             for i in 1:3
                 i == 1 || @eval pass_changed(v) = max(v, zero(v)) + $(Float32(i))
-                for N in (4, 8)
-                    y, wide = host_array(BFloat16, 8, N), host_array(BFloat16, 8, N)
-                    invokelatest(pass_lists, () -> pass_calls_changed!(y, W, wide))
-                end
+                key = only(invokelatest(pass_keys, () -> pass_calls_changed!(host_array(BFloat16, 8, 4), W, x)))
+                program = invokelatest(pass_code, pass_calls_changed!, x, W, x).program
+                program.entries[key] = IRON.Entry(key, IRON.EntryLaunch[], false)
             end
             task_local_storage(IRON.RECORDER_KEY).keeps
         end
@@ -745,8 +750,7 @@ end
     @test length(keeps) == 1
     program = only(keys(keeps))
     @test program === invokelatest(pass_code, pass_calls_changed!, x, W, x).program
-    world = Base.get_world_counter()
-    @test all(e -> e.key.world == world, values(program.entries))
+    @test only(values(program.entries)).key.world == Base.get_world_counter()
 end
 
 @testset "`stage_lists` leaves the arrays as they are" begin
@@ -768,14 +772,12 @@ end
 
 @testset "a fused function that is called again" begin
     y, W, x = host_array(BFloat16, 8, 4), host_array(BFloat16, 8, 8), host_array(BFloat16, 8, 4)
-    entries(code) = length(code.program.entries)
-    # The second call finds the list of the first, and writes the same stages.
+    # The second call writes the same stages as the first, whose launches it finds.
     (first_result, second_result), lists = pass_lists(() -> (pass_kept(W, x), pass_kept(W, x)))
     code = pass_code(pass_kept, W, x)
-    @test length(lists) == 2 && entries(code) == 1
-    # It has no launches, and a call that runs does not take it.
-    kept = code.program.last
-    @test isempty(kept.launches) && kept.key.mode != IRON.list_mode(IRON.SCOPE[])
+    @test length(lists) == 2 && isequal(pass_keys(() -> (pass_kept(W, x), pass_kept(W, x)))...)
+    # What only collects lists makes no launches and keeps none.
+    @test isempty(code.program.entries) && code.program.last === nothing
     # The array between the stages is kept, the result is new in every call.
     @test first(lists[1][1]) === first(lists[2][1]) && first_result !== second_result
     @test lists[2][2][2].args[1].b === first(lists[1][1])
@@ -790,16 +792,14 @@ end
     # Other sizes are another list, and another array between the stages.
     wide = host_array(BFloat16, 8, 6)
     _, lists = pass_lists(() -> pass_kept(W, wide))
-    @test entries(code) == 2 && size(first(only(lists)[1])) == (8, 6)
+    @test size(first(only(lists)[1])) == (8, 6)
+    @test !isequal(pass_keys(() -> (pass_kept(W, x), pass_kept(W, wide)))...)
 
     # Which arrays share a buffer is part of a list: its launches are made
     # for arrays that do, or that do not.
     z = host_array(BFloat16, 8, 4)
-    two = pass_code(pass_two!, y, z, W, x)
-    pass_lists(() -> (pass_two!(y, z, W, x), pass_two!(y, z, W, x)))
-    @test entries(two) == 1
-    pass_lists(() -> pass_two!(y, reshape(y, 8, 4), W, x))
-    @test entries(two) == 2
+    same, again, shared = pass_keys(() -> (pass_two!(y, z, W, x), pass_two!(z, y, W, x), pass_two!(y, reshape(y, 8, 4), W, x)))
+    @test isequal(same, again) && !isequal(same, shared)
 
     # A call that fails leaves what it was to store without defined contents.
     @test_throws DimensionMismatch pass_failing!(y, W, x, host_array(BFloat16, 8, 5))
@@ -1796,9 +1796,9 @@ end
     )
 
     # `empty_plans!` empties the lists of launches of the fused functions.
-    pass_lists(() -> pass_product(W, x))
+    key = only(pass_keys(() -> pass_product(W, x)))
     program = pass_code(pass_product, W, x).program
-    @test !isempty(program.entries) && program.last !== nothing
+    @atomic program.last = program.entries[key] = IRON.Entry(key, IRON.EntryLaunch[], false)
     IRON.empty_plans!()
     @test isempty(program.entries) && program.last === nothing
 

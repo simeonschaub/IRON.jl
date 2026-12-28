@@ -19,10 +19,6 @@
 # nothing of the lazy objects. An operation that is stored outside of a fused
 # function is a list of one stage (`store_stage!`).
 
-# Where lists add their stages in place of launches: see `stage_lists`.
-const STAGE_LISTS = Base.ScopedValues.ScopedValue{Union{Nothing, Vector{Any}}}(nothing)
-const LISTS_LOCK = ReentrantLock()
-
 """
     IRON.stage_lists(f, args...) -> Vector{Any}
 
@@ -32,9 +28,9 @@ needs no device: new arrays are arrays of the host. Nothing is stored into any
 array, and one that could not be read before cannot be read after.
 """
 function stage_lists(f, args...)
-    lists = Any[]
-    Base.ScopedValues.with(() -> f(args...), STAGE_LISTS => lists)
-    return lists
+    lists = StageLists()
+    Base.ScopedValues.with(() -> f(args...), SCOPE => LaunchScope(SCOPE[]; instead = lists))
+    return lists.lists
 end
 
 """
@@ -86,9 +82,10 @@ stage_size(x) = size(x)
 nothing_stored(count::Int) =
     "`@device_code_npu`: $count $(count == 1 ? "stage stores" : "stages store") into arrays without elements, which is no launch"
 
-# A new array for the result of a stage.
-@inline fresh_array(::Type{T}, dims::Dims{N}) where {T, N} =
-    STAGE_LISTS[] === nothing ? _npu_empty(T, dims)::NPUArray{T, N} : NPUArray{T, N}(nothing, Array{T}(undef, dims))
+# A new array for the result of a stage in `scope`: one of the host where lists
+# are only collected.
+@inline fresh_array(scope::LaunchScope, ::Type{T}, dims::Dims{N}) where {T, N} =
+    scope.instead isa StageLists ? NPUArray{T, N}(nothing, Array{T}(undef, dims)) : _npu_empty(T, dims)::NPUArray{T, N}
 
 # --- the stores of stages -------------------------------------------------------------------
 
@@ -102,10 +99,10 @@ const OperationBroadcast = Broadcast.Broadcasted{<:OperationStyle}
 function Base.copy(bc::OperationBroadcast)
     O = Broadcast.combine_eltypes(bc.f, bc.args)
     isconcretetype(O) || error("IRON: the element type of this broadcast expression is not concrete ($O)")
-    return store_stage!(fresh_array(O, map(length, axes(bc))), bc)
+    return store_stage!(fresh_array(SCOPE[], O, map(length, axes(bc))), bc)
 end
 Base.copyto!(dest::NPUArray, bc::OperationBroadcast) = store_stage!(dest, bc)
-Base.copy(op::Operation{T}) where {T} = store_stage!(fresh_array(T, size(op)), op)
+Base.copy(op::Operation{T}) where {T} = store_stage!(fresh_array(SCOPE[], T, size(op)), op)
 
 # --- what a call writes --------------------------------------------------------------------
 
@@ -130,6 +127,8 @@ mutable struct Recorder
     # being written: one that occurs again is written as its number.
     const shared::Vector{Any}
     program::Any
+    # The scope of the call, which is read once, before its first stage.
+    scope::LaunchScope
     # The arrays that the fused functions of the task keep between calls, by
     # function, and those of the one that runs (see `src/fuse/program.jl`).
     const keeps::IdDict{Any, Any}
@@ -138,7 +137,7 @@ mutable struct Recorder
     # task runs as it is written (see `run_untyped`), or `nothing`.
     untyped::Any
 end
-Recorder() = Recorder(0, false, Any[], Symbol[], Vector{Int}(undef, 256), 0, NPUArray[], Float32[], NTuple{2, UInt}[], Any[], nothing, IdDict{Any, Any}(), nothing, nothing)
+Recorder() = Recorder(0, false, Any[], Symbol[], Vector{Int}(undef, 256), 0, NPUArray[], Float32[], NTuple{2, UInt}[], Any[], nothing, USUAL_SCOPE, IdDict{Any, Any}(), nothing, nothing)
 
 const RECORDER_KEY = :IRON_fuse_recorder
 # The number of tasks that run a function on this path. While it is 0, the
@@ -406,9 +405,8 @@ forget!(p::FusedProgram) = (@atomic p.last = nothing; empty!(p.entries); nothing
 const LONE_STAGES = FusedProgram()
 
 # What of the scope the launches of a list depend on: the shared design as it is
-# now and whether the list has to run on it, and the options. In `stage_lists` a list has no launches, and what is
-# kept of it is not for a call that runs.
-list_mode(scope::LaunchScope) = (shared_mode(scope), scope.strict, scope.options, tile_switches(), STAGE_LISTS[] !== nothing)
+# now and whether the list has to run on it, and the options.
+list_mode(scope::LaunchScope) = (shared_mode(scope), scope.strict, scope.options, tile_switches())
 
 # The entry of the list that `r` holds, whose launches are made if it has none.
 # That can take a build, during which other tasks find and make the entries of
@@ -458,6 +456,8 @@ function reset!(r::Recorder)
     empty!(r.arrays)
     empty!(r.floats)
     r.n = 0
+    # Nothing of the scope of a call is held after it.
+    r.scope = USUAL_SCOPE
     return nothing
 end
 
@@ -472,24 +472,11 @@ function flush_recorded!(r::Recorder)
     record_arrays!(r)
     r.busy = true
     try
-        # The dry run of a shared design records the list and launches nothing.
-        dry, collected, scope = DRY_RUN[], DEVICE_CODE[], SCOPE[]
-        if dry !== nothing || collected !== nothing
-            stages = recorded_stages(r)
-            # Stages that compute nothing are no launch there either.
-            if stores_nothing(stages, r.arrays)
-                foreach(((dest, _),) -> undefine!(dest, nothing), stages)
-                collected === nothing || @lock DEVICE_CODE_LOCK push!(collected, string(nothing_stored(length(stages)), "\n"))
-                return nothing
-            end
-            dry === nothing || return record_dry_list!(dry, stages)
-            return collect_list!(Planning(scope), collected, stages, r.lines)
-        end
-        entry = list_entry(program, r, scope)
-        run_entry!(entry, r)
+        r.scope.instead === nothing || return take_list!(r.scope.instead, r)
+        run_entry!(list_entry(program, r, r.scope), r)
     catch err
-        # As a run of statements that fails: what it was to store has no
-        # defined contents.
+        r.scope.instead isa StageLists && rethrow()
+        # What the list was to store has no defined contents.
         failed = try
             recorded_stages(r)
         catch
@@ -512,15 +499,13 @@ end
 function run_entry!(entry::Entry, r::Recorder)
     # A list of stages that store into arrays without elements has no
     # launches either (see `computes_nothing`).
-    lists = STAGE_LISTS[]
-    lists === nothing || return @lock LISTS_LOCK (push!(lists, recorded_stages(r)); nothing)
     isempty(entry.launches) && foreach(((dest, _),) -> undefine!(dest, nothing), recorded_stages(r))
     for l in entry.launches
         entry.fallback && count_fallback!()
         @lock l.lock try
             given, floats = l.given, l.floats
             @inbounds for (i, q) in enumerate(l.positions)
-                q > 0 ? (given[i] = r.arrays[q]) : q < 0 && (given[i] = fresh_array(l.fresh[i]...)::NPUArray)
+                q > 0 ? (given[i] = r.arrays[q]) : q < 0 && (given[i] = _npu_empty(l.fresh[i]...)::NPUArray)
             end
             @inbounds for (i, q) in enumerate(l.float_positions)
                 floats[i] = q == 0 ? 0.0f0 : r.floats[q]
@@ -563,7 +548,6 @@ end
 
 # The launches of the list that `r` holds, in `scope`.
 function make_entry(r::Recorder, key::ListKey, scope::LaunchScope)
-    STAGE_LISTS[] === nothing || return Entry(key, EntryLaunch[], false)
     launches, fallback = try
         stages = recorded_stages(r)
         stores_nothing(stages, r.arrays) && return Entry(key, EntryLaunch[], false)
@@ -572,6 +556,32 @@ function make_entry(r::Recorder, key::ListKey, scope::LaunchScope)
         rethrow(at_lines(e, r.lines))
     end
     return Entry(key, EntryLaunch[EntryLaunch(l, r) for l in launches], fallback)
+end
+
+"""
+    take_list!(instead, r)
+
+What a scope does with the list that `r` holds in place of launching it (see
+`instead` of [`LaunchScope`](@ref)).
+"""
+take_list!(lists::StageLists, r::Recorder) = @lock lists.lock begin
+    push!(lists.lists, recorded_stages(r))
+    push!(lists.keys, copy(ListKey(r, list_mode(r.scope))))
+    nothing
+end
+function take_list!(dry::DryRun, r::Recorder)
+    stages = recorded_stages(r)
+    # Stages that compute nothing are no launch there either.
+    stores_nothing(stages, r.arrays) || return record_dry_list!(dry, stages)
+    foreach(((dest, _),) -> undefine!(dest, nothing), stages)
+    return nothing
+end
+function take_list!(plans::PlanTexts, r::Recorder)
+    stages = recorded_stages(r)
+    stores_nothing(stages, r.arrays) || return collect_list!(Planning(r.scope), plans, stages, r.lines)
+    foreach(((dest, _),) -> undefine!(dest, nothing), stages)
+    @lock plans.lock push!(plans.texts, string(nothing_stored(length(stages)), "\n"))
+    return nothing
 end
 
 # Record the list `stages` of a fused function for the dry run `dry` in place
@@ -594,7 +604,7 @@ end
 # Keep the plan of the list `stages` of a fused function for
 # `@device_code_npu` in place of launching it. `lines` are where its stages
 # were written.
-function collect_list!(planning, collected::Vector{String}, stages, lines::Vector{Symbol})
+function collect_list!(planning, plans::PlanTexts, stages, lines::Vector{Symbol})
     text = try
         plan_text(planning, stages, lines)
     catch e
@@ -603,7 +613,7 @@ function collect_list!(planning, collected::Vector{String}, stages, lines::Vecto
     for (dest, _) in stages
         undefine!(dest, "the stage that was to store into it was not run: `@device_code_npu` printed its plan instead")
     end
-    @lock DEVICE_CODE_LOCK push!(collected, text)
+    @lock plans.lock push!(plans.texts, text)
     return nothing
 end
 
@@ -637,7 +647,7 @@ function lone_stage(f::F, args::Vararg{Any, N}) where {F, N}
     # that code stores no stages.
     r.depth > 0 && error("IRON: a stage is stored while the launches of a fused function are made, which is an error in IRON")
     r.untyped === nothing || stage_in_host_code(r)
-    r.program, r.depth = LONE_STAGES, 1
+    r.program, r.scope, r.depth = LONE_STAGES, SCOPE[], 1
     Threads.atomic_add!(RECORDING, 1)
     try
         result = f(args...)
@@ -657,7 +667,7 @@ end
 function abandon_recorded!(r::Recorder)
     r.busy && return nothing
     # A dry run and `stage_lists` compute nothing, so the arrays hold what they held.
-    (dry_run() || STAGE_LISTS[] !== nothing) && return nothing
+    (records_dry(r.scope) || r.scope.instead isa StageLists) && return nothing
     stages = try
         recorded_stages(r)
     catch

@@ -1457,7 +1457,7 @@ end
     # what they were to store cannot be read until the dry run is over.
     IRON.undefine!(z, "not stored yet")
     design = IRON.SharedDesign(; compiling = unbuilt) do
-        @test IRON.SCOPE[].design === nothing && IRON.DRY_RUN[] !== nothing
+        @test IRON.SCOPE[].design === nothing && IRON.dry_run()
         first!()
         @test_throws "dry run for an `IRON.SharedDesign`" IRON.check_defined(q)
         @test_throws "dry run for an `IRON.SharedDesign`" IRON.check_defined(z)
@@ -1465,7 +1465,7 @@ end
         second!()
         @test_throws "is in another's" IRON.SharedDesign(first!; compiling = unbuilt)
     end
-    @test IRON.DRY_RUN[] === nothing && q.shared.undefined === nothing && z.shared.undefined == "not stored yet"
+    @test IRON.SCOPE[].instead === nothing && q.shared.undefined === nothing && z.shared.undefined == "not stored yet"
     IRON.undefine!(z, nothing)
     IRON.undefine!(z, nothing)
     @test IRON.SCOPE[].design === nothing && IRON.shared_mode(IRON.SCOPE[]) === nothing
@@ -1536,7 +1536,7 @@ end
     foreach(a -> IRON.undefine!(a, nothing), (h, out, logits))
     closed = IRON.DryRun()
     @atomic closed.closed = true
-    Base.ScopedValues.with(IRON.DRY_RUN => closed) do
+    Base.ScopedValues.with(IRON.SCOPE => IRON.LaunchScope(; instead = closed)) do
         @test !IRON.dry_run()
         @test_throws "after the dry run had ended" mul!(h, W1, z)
         # An `@fuse` expression that fails there leaves what it collected

@@ -59,14 +59,58 @@ end
 
 Base.show(io::IO, d::SharedDesign) = print(io, "IRON.SharedDesign of ", length(d.tiles.kernels), " tile kernels")
 
-# What the launches of a scope are planned with: the shared design that they run
-# on, if any, whether every launch has to, and the options.
+# What a dry run has recorded: the runs of statements, and the arrays it has
+# marked as having no contents, with what they were marked as before. Tasks
+# started in the dry run record too, under `lock`, until it is `closed`.
+mutable struct DryRun
+    const runs::Vector{Vector{Statement}}
+    const marked::Vector{Tuple{NPUArray, Any}}
+    const lock::ReentrantLock
+    @atomic closed::Bool
+end
+DryRun() = DryRun(Vector{Statement}[], Tuple{NPUArray, Any}[], ReentrantLock(), false)
+
+# The lists that `stage_lists` collects, with what the launches of each depend on
+# (`ListKey`), and the plans that `@device_code_npu` does, also of tasks that are
+# started there.
+struct StageLists
+    lists::Vector{Any}
+    keys::Vector{Any}
+    lock::ReentrantLock
+end
+StageLists() = StageLists(Any[], Any[], ReentrantLock())
+struct PlanTexts
+    texts::Vector{String}
+    lock::ReentrantLock
+end
+# What `fused_code` finds out by a call of a fused function: the function that
+# is compiled and its arguments. Nothing else of the function runs.
+struct CodeQuery
+    asked::Base.RefValue{Any}
+end
+
+"""
+    LaunchScope(; design = nothing, strict = false, options = PlanOptions(), instead = nothing)
+    LaunchScope(scope; ...)
+
+What the launches of a scope are planned with, or `scope` with some of it changed:
+the shared `design` that they run on, if any, whether every launch has to
+(`strict`), and the [`PlanOptions`](@ref). `instead` is what takes the lists of
+stages in place of launching them, or `nothing` where they are launched (see
+[`take_list!`](@ref)): a dry run, `@device_code_npu`, [`IRON.stage_lists`](@ref)
+or [`IRON.fused_code`](@ref).
+"""
 Base.@kwdef struct LaunchScope
     design::Union{Nothing, SharedDesign} = nothing
     strict::Bool = false
     options::PlanOptions = PlanOptions()
+    instead::Union{Nothing, DryRun, StageLists, PlanTexts, CodeQuery} = nothing
 end
-const SCOPE = Base.ScopedValues.ScopedValue(LaunchScope())
+LaunchScope(s::LaunchScope; design = s.design, strict = s.strict, options = s.options, instead = s.instead) =
+    LaunchScope(design, strict, options, instead)
+# The one scoped value of `@fuse`: code of the user is between a scope and its launches.
+const USUAL_SCOPE = LaunchScope()
+const SCOPE = Base.ScopedValues.ScopedValue(USUAL_SCOPE)
 
 # With the functions that the tile kernels of the design apply as they are defined now.
 function Planning(scope::LaunchScope)
@@ -83,8 +127,7 @@ option that is not given is that of the scope around. Internal: for tests, and f
 measuring one choice against another.
 """
 function with_options(f; form = SCOPE[].options.form, apart = SCOPE[].options.apart)
-    scope = SCOPE[]
-    return Base.ScopedValues.with(f, SCOPE => LaunchScope(scope.design, scope.strict, PlanOptions(; form, apart)))
+    return Base.ScopedValues.with(f, SCOPE => LaunchScope(SCOPE[]; options = PlanOptions(; form, apart)))
 end
 
 """
@@ -107,19 +150,7 @@ of the design compute all of them. Otherwise all of it runs as outside of `IRON.
 for each of its launches, and with `strict` is an error that names the line.
 """
 shared(f, design::SharedDesign; strict::Bool = SCOPE[].strict) =
-    Base.ScopedValues.with(f, SCOPE => LaunchScope(design, strict, SCOPE[].options))
-
-# What a dry run has recorded: the runs of statements, and the arrays it has
-# marked as having no contents, with what they were marked as before. Tasks
-# started in the dry run record too, under `lock`, until it is `closed`.
-mutable struct DryRun
-    const runs::Vector{Vector{Statement}}
-    const marked::Vector{Tuple{NPUArray, Any}}
-    const lock::ReentrantLock
-    @atomic closed::Bool
-end
-DryRun() = DryRun(Vector{Statement}[], Tuple{NPUArray, Any}[], ReentrantLock(), false)
-const DRY_RUN = Base.ScopedValues.ScopedValue{Union{Nothing, DryRun}}(nothing)
+    Base.ScopedValues.with(f, SCOPE => LaunchScope(SCOPE[]; design, strict))
 
 const DRY_RUN_MARK = "a dry run for an `IRON.SharedDesign` records the matrix product that \
     was to store into it and does not compute it; read results when the launches run, \
@@ -139,10 +170,8 @@ reads results between its launches leaves that out there:
 It is `false` again once the dry run has ended, also in a task that the dry
 run started and did not wait for.
 """
-function dry_run()
-    dry = DRY_RUN[]
-    return dry !== nothing && !(@atomic dry.closed)
-end
+dry_run() = records_dry(SCOPE[])
+records_dry(scope::LaunchScope) = scope.instead isa DryRun && !(@atomic scope.instead.closed)
 
 const DRY_RUN_LATE = "a task started in the dry run for an `IRON.SharedDesign` reached the \
     matrix product or convolution that was to store into it after the dry run had \
@@ -177,11 +206,11 @@ end
 # With `nothing` for `compiling` the design is not compiled here, but when the
 # first launch needs it; a function is called in place of the build.
 function SharedDesign(f, base::Union{Nothing, SharedDesign} = nothing; compiling = missing)
-    DRY_RUN[] === nothing || error("IRON: a dry run for an `IRON.SharedDesign` is in another's")
+    SCOPE[].instead isa DryRun && error("IRON: a dry run for an `IRON.SharedDesign` is in another's")
     check_host_access()
     dry, options = DryRun(), SCOPE[].options
     try
-        Base.ScopedValues.with(f, DRY_RUN => dry, SCOPE => LaunchScope(; options))
+        Base.ScopedValues.with(f, SCOPE => LaunchScope(; options, instead = dry))
     finally
         @lock dry.lock begin
             @atomic dry.closed = true
