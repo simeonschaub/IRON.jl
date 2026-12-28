@@ -356,7 +356,7 @@ const LONE_STAGES = FusedProgram()
 
 # What of the scope the launches of a list depend on: the shared design as it is
 # now, and what `schedule` keeps launches by.
-list_mode() = (shared_mode(), tile_switches())
+list_mode() = (shared_mode(), fuse_switches())
 
 function is_entry_of(e::Entry, r::Recorder, world::UInt, @nospecialize(mode))
     (e.world == world && e.forgotten == FORGOTTEN[] && length(e.ints) == r.n && length(e.kinds) == length(r.kinds)) || return false

@@ -2981,7 +2981,7 @@ function apart_pass(read::StageRead)
     set === nothing || return set
     key = (
         info.operands, info.out, info.size, info.fused, info.turned,
-        read.types.arguments, tile_switches(),
+        read.types.arguments, fuse_switches(),
     )
     found = get(PASSES_APART, key, nothing)
     found === nothing || return found
@@ -3412,12 +3412,12 @@ end
 # What a plan of the launch `run` on `arrays` is kept under: a plan is one
 # launch of a design (see `stages_key`), so what tells two launches of a
 # design apart tells their plans apart. All switches of the scope are in it
-# (`tile_switches`), so that a new one is named in one place.
+# (`fuse_switches`), so that a new one is named in one place.
 function plan_key(run::TileRun, arrays::Vector{NPUArray})
     shared = shared_tiles()
     return (
         :tiles, map(s -> kernel_identity(s.kernel), run.stages), stages_key(run.stages, arrays),
-        map(p -> p isa PackedWeights ? p.kernel : p, run.packed), run.cols, tile_switches(),
+        map(p -> p isa PackedWeights ? p.kernel : p, run.packed), run.cols, fuse_switches(),
         shared === nothing ? nothing : map(kernel_identity, shared.design),
     )
 end

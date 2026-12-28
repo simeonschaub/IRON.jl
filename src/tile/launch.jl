@@ -374,6 +374,10 @@ function launch_hash(calls::Vector{TileCall})
     return h
 end
 
+# What of the scope a launch of tile kernels depends on: the columns and rows of
+# the array it may take, and whether memory tiles keep what they send again.
+tile_switches() = (TILE_COLUMNS[], TILE_ROWS[], KEEP_SHARED[])
+
 function is_launch_of(made::MadeLaunch, calls::Vector{TileCall}, arrays::Vector{NPUArray}, design)
     made.design === design && made.switches == tile_switches() && length(made.calls) == length(calls) || return false
     for ((f, grid, marks), call) in zip(made.calls, calls)

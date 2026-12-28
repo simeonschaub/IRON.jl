@@ -422,11 +422,10 @@ function narrow_launches(members::Vector{Vector{StageRead}}, infos, calls)
     ]
 end
 
-# What of the scope the launches of tile kernels depend on besides the shared
-# design: the columns and rows of the array they may take, a form that is set
-# for their products, whether memory tiles keep what they send again, and
+# What of the scope the launches of stages depend on besides the shared design:
+# what those of tile kernels do, a form that is set for their products, and
 # whether a pass over columns is a launch of its own.
-tile_switches() = (TILE_COLUMNS[], TILE_ROWS[], DENSE_FORM[], KEEP_SHARED[], PASS_APART[])
+fuse_switches() = (tile_switches()..., DENSE_FORM[], PASS_APART[])
 
 # The launches of the run of `statements`. A stage whose pass over columns
 # is a launch of its own is two: that of its product, after which no statement
