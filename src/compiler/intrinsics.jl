@@ -34,6 +34,17 @@ function reject_microfloat(types...)
     return nothing
 end
 
+# The vector unit has no lanes of `Float16`, and `aiecc` takes them for `BFloat16`
+# without a word. Loading, storing and moving them is right; computing is not.
+function reject_float16(does, types...)
+    any(T -> eltype(T) === Float16, types) || return nothing
+    V = first(T for T in types if eltype(T) === Float16)
+    kernel_error(
+        "$does not compile for $(latest_string(V)): the vector unit computes with lanes of \
+        BFloat16 and Float32, and has none of Float16. Use one of those two types"
+    )
+end
+
 # --- scalar conversion --------------------------------------------------------
 
 # `arith.extf` widens and `arith.truncf` narrows; MLIR has no single float cast, and
@@ -210,6 +221,7 @@ function emit_conversion!(kc::KernelContext, block::IR.Block, @nospecialize(T), 
     from, to = eltype(V), eltype(T)
     reject_microfloat(from, to)
     from === to && return source
+    reject_float16("a conversion of lanes does", V, T)
     if to <: Unsigned && from <: Unsigned && bitwidth(to) > bitwidth(from)
         # Widened as signed lanes, which then lose the bits of the sign: the core compiler has no
         # code for some of the lanes that `arith.extui` gives.
@@ -450,6 +462,7 @@ end
 # integers, and the bit is flipped back in the result.
 for (f, float_kind, int_kind) in ((:vreduce_add, "add", "add"), (:vreduce_max, "maximumf", "maxsi"))
     @eval function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof($f), ops)
+        reject_float16("a reduction of lanes does", value_type(kc, ops[1]))
         source = lookup!(kc, block, ops[1])
         flip = T <: Unsigned && $(f === :vreduce_max)
         if flip
@@ -501,6 +514,7 @@ for (f, float_op, int_op, unsigned_op) in (
     )
     @eval function emit_intrinsic!(kc::KernelContext, block::IR.Block, R, ::typeof($f), ops)
         T = eltype(R)
+        reject_float16($("`$(Dict(:vadd => "+", :vsub => "-", :vmul => "*", :vdiv => "/", :vmax => "max", :vmin => "min")[f])` of lanes does"), R)
         (T === UInt8 && $(f in (:vmax, :vmin))) && kernel_error(
             "`max` and `min` do not compile for $(latest_string(R)): 8-bit lanes compare \
             as signed only"
@@ -695,6 +709,7 @@ function widened_limbs!(kc::KernelContext, block::IR.Block, x::IR.Value, N::Int)
 end
 
 function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vfma), ops)
+    reject_float16("`muladd` of lanes does", T)
     a, b, c = (lookup!(kc, block, o) for o in ops)
     result = mlir_type(kc.ctx, T)
     fma(x, y, acc) = push_result!(block, vector.fma(x, y, acc; result, location = loc(kc.ctx)))

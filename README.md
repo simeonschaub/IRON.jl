@@ -120,7 +120,7 @@ A kernel is generic in its element type: `examples/matmul.jl` writes one
 | Julia | MLIR | multiply-accumulate on a core |
 |---|---|---|
 | `Int32` | `i32` | `arith.muli` / `arith.addi` |
-| `Float16` | `f16` | in f32, through compiler-rt calls -- see below |
+| `Float16` | `f16` | in f32, through compiler-rt calls -- see below; lanes of `Float16` are loaded, stored and moved, and nothing computes with them |
 | `BFloat16` | `bf16` | in f32, through compiler-rt calls -- see below |
 | `Float32` | `f32` | `arith.mulf` / a call of `__addsf3` |
 | `Float8_E4M3FN`, `Float8_E5M2` and the other microfloats | `i8` | stored as bytes, decoded in the kernel -- see below |
