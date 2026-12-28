@@ -970,6 +970,14 @@ module TileKernels
         return nothing
     end
 
+    # A tile plus its first row, as a new tile or in the tile itself.
+    function plus_first_row!(y, x, tiles, in_place)
+        t = nt.load(x, (1, nt.bid(1)), tiles)
+        row = nt.load(x, (1, nt.bid(1)), (1, tiles[2]))
+        nt.store(y, (1, nt.bid(1)), in_place ? (t .= t .+ row) : t .+ row)
+        return nothing
+    end
+
     function sum_of_all!(y, x, tiles)
         t = Float32.(nt.load(x, (1, nt.bid(1)), tiles))
         nt.store(y, (1, nt.bid(1)), BFloat16.(t .+ sum(t)))
@@ -1552,6 +1560,12 @@ end
         disagree = kernel_error(() -> edged((:overlap, :pad)))
         @test occursin("`edge = :pad` along dimension 2", disagree) && occursin("for the same index nt.bid(1)", disagree)
         @test occursin("`cbrt` has no method for a tile of Float32", message(TileKernels.cbrt_of_tile!))
+        # Named as the rows of the broadcast, not as a load that is out of bounds.
+        for rows in (8, 24), in_place in (false, true)
+            sizes = Tuple{A(2), A(2), typeof(nt.Constant((rows, 16))), typeof(nt.Constant(in_place))}
+            problem = kernel_error(() -> IRON.tile_kernel(TileKernels.plus_first_row!, sizes))
+            @test occursin("computes 16 rows at a time: the result has $rows rows", problem) && occursin("tile.jl:", problem)
+        end
         I2 = nt.TileArray{Int32, 2}
         nan = typeof(nt.Constant(nt.PaddingMode.Nan))
         problem = kernel_error(() -> IRON.tile_kernel(TileKernels.padded!, Tuple{I2, I2, I2, nan, typeof(nt.Constant((64, 16)))}))
