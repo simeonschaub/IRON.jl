@@ -566,6 +566,15 @@ if npu_present()
             @test relative(got[3], inv, p) < 3.0e-7 && relative(got[4], /, p, q) < 3.0e-7
         end
 
+        @testset "reciprocals of infinite Float32 lanes" begin
+            x = Float32[Inf, -Inf, 1, -1, 0.5, 2, 4, 1.0f30, 3, 5, 7, 9, 11, 13, 15, 17]
+            y = Float32[2, 2, 0, 3, Inf, 1, -4, 6, 1, 1, 1, 1, 1, 1, 1, 1]
+            got = on_lanes(((x, y) -> inv(x), (x, y) -> y / x), 16, x, y; stack_size = 12288)
+            @test reinterpret.(UInt32, got[1][1:2]) == reinterpret.(UInt32, Float32[0, -0.0])
+            @test all(isapprox.(got[1][3:end], inv.(x[3:end]); rtol = 3.0f-7))
+            @test all(iszero, got[2][1:2])
+        end
+
         @testset "BFloat16 lanes" begin
             h(v) = BFloat16.(v)
             fs = (
