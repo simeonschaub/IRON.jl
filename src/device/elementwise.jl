@@ -305,7 +305,8 @@ instruction for it, which takes one number: the lanes go through it one after
 another, which costs about as much as four products of `Float32` vectors. The
 result is within a relative $(INVERSE_SQRT_ERROR) for positive `x` that are not
 subnormal; it is infinite for a zero and for a subnormal number, which the unit
-takes as zero, and a NaN for a negative `x`. `BFloat16` lanes are computed as
+takes as zero, with the sign of either, zero for an infinity, and a NaN for a
+negative `x`. `BFloat16` lanes are computed as
 `Float32` and rounded.
 """
 inverse_sqrt(x::Real) = inv(sqrt(x))
