@@ -511,17 +511,11 @@ end
     @test !IRON.is_entry_of(entry, r, world, nothing)
 end
 
-# Run `f()` with the pass on and its stages written to their lists, which are
-# returned with the result, in place of launches.
+# The result of `f()` and the lists of its stages, which are not launched.
 function pass_lists(f)
-    lists = Any[]
-    IRON.LISTS_ONLY[] = lists
-    try
-        result = f()
-        return result, lists
-    finally
-        IRON.LISTS_ONLY[] = nothing
-    end
+    result = Ref{Any}()
+    lists = IRON.stage_lists(() -> result[] = f())
+    return result[], lists
 end
 # The code that the pass makes of the fused function `f` for `args`.
 pass_code(f, args...) = IRON.fused_code(f, args...)
@@ -554,14 +548,9 @@ pass_code(f, args...) = IRON.fused_code(f, args...)
                 @fuse layer!(y, W, x) = (y .= BFloat16.(W * x); y)
                 function work()
                     y, W, x = array(8, 4), array(8, 16), array(16, 4)
-                    IRON.LISTS_ONLY[] = Any[]
-                    try
-                        let
-                            layer!(y, W, x) === y && layer!(y, W, x) === y
-                        end
-                    finally
-                        IRON.LISTS_ONLY[] = nothing
-                    end
+                    same = false
+                    IRON.stage_lists(() -> same = layer!(y, W, x) === y && layer!(y, W, x) === y)
+                    return same
                 end
                 work() || error("the fused function did not return its array")
                 end
@@ -730,6 +719,9 @@ end
     (first_result, second_result), lists = pass_lists(() -> (pass_kept(W, x), pass_kept(W, x)))
     code = pass_code(pass_kept, W, x)
     @test length(lists) == 2 && entries(code) == 1
+    # It has no launches, and a call that runs does not take it.
+    kept = code.program.last
+    @test isempty(kept.launches) && kept.mode != IRON.list_mode(IRON.SCOPE[])
     # The array between the stages is kept, the result is new in every call.
     @test first(lists[1][1]) === first(lists[2][1]) && first_result !== second_result
     @test lists[2][2][2].args[1].b === first(lists[1][1])

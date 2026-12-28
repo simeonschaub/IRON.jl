@@ -38,19 +38,7 @@ quiet(f) = redirect_stdio(f; stdout = devnull, stderr = devnull)
 host_array(::Type{T}, dims...) where {T} = NPUArray{T, length(dims)}(nothing, zeros(T, dims...))
 host_array(A::AbstractArray) = NPUArray{eltype(A), ndims(A)}(nothing, collect(A))
 
-# The statements of the products and convolutions of `f()`, which is not run.
-function statements_of(f)
-    lists = Any[]
-    IRON.LISTS_ONLY[] = lists
-    try
-        f()
-    finally
-        IRON.LISTS_ONLY[] = nothing
-    end
-    return IRON.Statement[
-        IRON.stage_statement(dest, x) for stages in lists for (dest, x) in stages if IRON.stage_planner(x) isa IRON.ProductPlanner
-    ]
-end
+using IRON: statements_of
 launch_ranges(statements) = [launch.statements for launch in IRON.launches_of(statements)]
 
 # The text of a generated module with its calls of functions of the cores'

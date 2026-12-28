@@ -19,16 +19,33 @@
 # nothing of the lazy objects. An operation that is stored outside of a fused
 # function is a list of one stage (`store_stage!`).
 
-"""
-    IRON.LISTS_ONLY
-
-For tests without a device: with a vector here, the stages of a fused function
-or of a store are written to their list and the list is added to the vector
-as its stages, `(destination, expression)` each, where its launches would be
-made and run. New arrays are then arrays of the host.
-"""
-const LISTS_ONLY = Ref{Union{Nothing, Vector{Any}}}(nothing)
+# Where lists add their stages in place of launches: see `stage_lists`.
+const STAGE_LISTS = Base.ScopedValues.ScopedValue{Union{Nothing, Vector{Any}}}(nothing)
 const LISTS_LOCK = ReentrantLock()
+
+"""
+    IRON.stage_lists(f, args...) -> Vector{Any}
+
+Call `f(args...)` without launching anything, and return the lists that its fused
+functions and stores make, each as its stages, `(destination, expression)`. It
+needs no device: new arrays are arrays of the host, and nothing is stored into any.
+"""
+function stage_lists(f, args...)
+    lists = Any[]
+    Base.ScopedValues.with(() -> f(args...), STAGE_LISTS => lists)
+    return lists
+end
+
+"""
+    IRON.statements_of(f, args...) -> Vector{Statement}
+
+The [`Statement`](@ref)s of the products and convolutions that `f(args...)`
+computes, which is called as by [`stage_lists`](@ref): nothing is launched, and
+no device is needed.
+"""
+statements_of(f, args...) = Statement[
+    stage_statement(dest, x) for stages in stage_lists(f, args...) for (dest, x) in stages if stage_planner(x) isa ProductPlanner
+]
 
 # Whether stages that store into `dests` and compute with `arrays`, those
 # included, compute nothing: all of `dests` are without elements, and the
@@ -70,7 +87,7 @@ nothing_stored(count::Int) =
 
 # A new array for the result of a stage.
 @inline fresh_array(::Type{T}, dims::Dims{N}) where {T, N} =
-    LISTS_ONLY[] === nothing ? _npu_empty(T, dims)::NPUArray{T, N} : NPUArray{T, N}(nothing, Array{T}(undef, dims))
+    STAGE_LISTS[] === nothing ? _npu_empty(T, dims)::NPUArray{T, N} : NPUArray{T, N}(nothing, Array{T}(undef, dims))
 
 # --- the stores of stages -------------------------------------------------------------------
 
@@ -355,8 +372,9 @@ forget!(p::FusedProgram) = @lock p.lock (p.last = nothing; empty!(p.entries); no
 const LONE_STAGES = FusedProgram()
 
 # What of the scope the launches of a list depend on: the shared design as it is
-# now, and the options.
-list_mode(scope::LaunchScope) = (shared_mode(scope), scope.options, tile_switches())
+# now, and the options. In `stage_lists` a list has no launches, and what is
+# kept of it is not for a call that runs.
+list_mode(scope::LaunchScope) = (shared_mode(scope), scope.options, tile_switches(), STAGE_LISTS[] !== nothing)
 
 function is_entry_of(e::Entry, r::Recorder, world::UInt, @nospecialize(mode))
     (e.world == world && e.forgotten == FORGOTTEN[] && length(e.ints) == r.n && length(e.kinds) == length(r.kinds)) || return false
@@ -483,11 +501,11 @@ end
 function run_entry!(entry::Entry, r::Recorder)
     # A list of stages that store into arrays without elements has no
     # launches either (see `computes_nothing`).
-    only = LISTS_ONLY[]
-    if only !== nothing || isempty(entry.launches)
+    lists = STAGE_LISTS[]
+    if lists !== nothing || isempty(entry.launches)
         stages = recorded_stages(r)
         foreach(((dest, _),) -> undefine!(dest, nothing), stages)
-        only === nothing || @lock LISTS_LOCK push!(only, stages)
+        lists === nothing || @lock LISTS_LOCK push!(lists, stages)
         return nothing
     end
     for l in entry.launches
@@ -540,7 +558,7 @@ end
 function make_entry(r::Recorder, world::UInt, @nospecialize(mode), scope::LaunchScope)
     # Read first: plans that are forgotten while these are made make them old.
     forgotten = FORGOTTEN[]
-    LISTS_ONLY[] === nothing || return Entry(world, forgotten, mode, copy(r.kinds), r.ints[1:r.n], EntryLaunch[], false)
+    STAGE_LISTS[] === nothing || return Entry(world, forgotten, mode, copy(r.kinds), r.ints[1:r.n], EntryLaunch[], false)
     launches, fallback = try
         stages = recorded_stages(r)
         stores_nothing(stages, r.arrays) &&

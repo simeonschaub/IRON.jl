@@ -216,21 +216,11 @@ given (`stage_statements`): `matmul_statement` and `conv_statement` check the
 destination and return the destination, the lazy product, the `Epilogue` (or
 `nothing`) and its arguments.
 
-`IRON.LISTS_ONLY` gives the lists of stages of a function without running
-it, and so its statements:
+[`IRON.statements_of`](@ref) gives the statements of a function without
+launching anything:
 
 ```julia
-function statements_of(f, args...)
-    lists = IRON.LISTS_ONLY[] = Any[]
-    try
-        f(args...)
-    finally
-        IRON.LISTS_ONLY[] = nothing
-    end
-    return IRON.Statement[IRON.stage_statement(dest, x) for stages in lists for (dest, x) in stages]
-end
-
-statements = statements_of(classify!, p, h, x, W1, b1, W2, b2)
+statements = IRON.statements_of(classify!, p, h, x, W1, b1, W2, b2)
 ```
 
 `launches_of` turns the statements of a list, a *run*, into launches, which

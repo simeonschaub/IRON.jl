@@ -15,15 +15,6 @@ using BFloat16s: BFloat16
 using NNlib: relu
 
 host(T, dims...) = NPUArray{T, length(dims)}(nothing, zeros(T, dims...))
-function statements_of(f, args...)
-    lists = IRON.LISTS_ONLY[] = Any[]
-    try
-        f(args...)
-    finally
-        IRON.LISTS_ONLY[] = nothing
-    end
-    return IRON.Statement[IRON.stage_statement(dest, x) for stages in lists for (dest, x) in stages]
-end
 lazy(f, args...) = Broadcast.broadcasted(f, args...)
 
 W, x, h = host(BFloat16, 64, 128), host(BFloat16, 128, 256), host(BFloat16, 64, 256)
@@ -47,8 +38,8 @@ Epilogue(leaky(x))
 
 julia> clamped(v::Real) = clamp(v, 0, 1);
 
-julia> try IRON.fuse(lazy(clamped, IRON.MatMul(W, x))) catch e; print(e.msg) end
-IRON: `clamped` cannot be fused into a matrix product: a core calls it with vectors, here (Vec{16, Float32}), for which it has no method or always throws. Fused functions are generic Julia functions made of what a `Vec` supports: `+`, `-`, `*`, powers, `abs`, `max`, `min`, `clamp`, comparisons with `ifelse`, conversions, and of Float32 also `/`, `inv`, `sqrt`, `exp`, `tanh` and rounding
+julia> IRON.fuse(lazy(clamped, IRON.MatMul(W, x)))
+ERROR: IRON: `clamped` cannot be fused into a matrix product: a core calls it with vectors, here (Vec{16, Float32}), for which it has no method or always throws. Fused functions are generic Julia functions made of what a `Vec` supports: `+`, `-`, `*`, powers, `abs`, `max`, `min`, `clamp`, comparisons with `ifelse`, conversions, and of Float32 also `/`, `inv`, `sqrt`, `exp`, `tanh` and rounding
 ```
 
 `clamped` fails only because its method is for a `Real`, which a `Vec` is
@@ -99,7 +90,7 @@ julia> q = host(Float32, 64, 256);
 
 julia> normalize!(q, W, x) = @fuse q .= normalized(relu.(W * x));
 
-julia> only(statements_of(normalize!, q, W, x)).fused
+julia> only(IRON.statements_of(normalize!, q, W, x)).fused
 Epilogue(/(relu(x), sum(relu(x))))
 ```
 
@@ -333,7 +324,7 @@ overview does. For tile kernels, use the `@device_code_*` macros that
 
 | To see | Call |
 |---|---|
-| the statements of a function, without launching | `statements_of(f, args...)` from the setup above |
+| the statements of a function, without launching | [`IRON.statements_of(f, args...)`](@ref IRON.statements_of) |
 | the function of a statement | `statement.fused`, and its IR `statement.fused.ir` |
 | the recording of one expression | `IRON.record_expression(Broadcast.instantiate(bc))` |
 | the launches and their stages | `IRON.launches_of(statements)`; as text, `IRON.@device_code_npu f(args...)` |

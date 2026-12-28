@@ -1054,17 +1054,6 @@ if npu_present()
         # in `BFloat16` and the results are compared for equality.
         ints(dims...) = BFloat16.(rand(rng, -4:4, dims...))
         exact(x) = Float32.(Float64.(x))
-        # The statements of the products of `f()`, without running them.
-        function statements_of(f)
-            lists = Any[]
-            IRON.LISTS_ONLY[] = lists
-            try
-                f()
-            finally
-                IRON.LISTS_ONLY[] = nothing
-            end
-            return IRON.Statement[IRON.stage_statement(dest, x) for stages in lists for (dest, x) in stages]
-        end
 
         # A design that adds one to 256 words at a time, for host buffers of `n` words.
         words(n) = Tile{Int32, Tuple{n}}

@@ -120,7 +120,7 @@ call that uses it, and a different value is different IR.
 function on `Int32` vectors, and the `npu.narrow` last. The shift is a literal:
 
 ```julia-repl
-julia> only(statements_of(quantized!, hq, Wq, xq, bq)).fused.ir   # h .= shift_round_saturate.(Int8, relu.(W * x .+ b), 7)
+julia> only(IRON.statements_of(quantized!, hq, Wq, xq, bq)).fused.ir   # h .= shift_round_saturate.(Int8, relu.(W * x .+ b), 7)
 IR ^1(%1::Nothing) {
   %2 = npu.input {index = 1} :: Arr{Int32, 2}
   %3 = npu.input {index = 2} :: Arr{Int32, 1}
@@ -134,8 +134,6 @@ IR ^1(%1::Nothing) {
   core.return %9
 }
 ```
-
-`statements_of` is the helper of [From `@fuse` to a launch](@ref).
 
 ## The verifier
 
