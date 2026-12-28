@@ -89,7 +89,7 @@ registers of the same kinds, and they are not in the order of the code.
 
 A write counts for the narrowing instructions after its cycle, as Peano places
 them, and for those that read their mode later (`LATE_READERS`) up to as many
-cycles later; after a call the mode is not known.
+cycles later; once a call has gone to its function the mode is not known.
 """
 function mode_faults(assembly::AbstractString, ir::AbstractString)
     (; bundles, lines, next, resumed) = assembly_paths(assembly)
@@ -129,16 +129,17 @@ function mode_faults(assembly::AbstractString, ir::AbstractString)
         # The values the register can hold when the reader in bundle `i` reads it,
         # `late` cycles after the cycle of the other readers: the last write on
         # each way through those cycles, and what reached `i` where there is none.
-        # A way ends where the code does (bundle 0), and at a call, after which
-        # the mode is not known.
-        calls = [any(startswith(r"jl\b"), bundle) for bundle in parts]
+        # A way ends where the code does (bundle 0). So it does after the delay slots
+        # of a call: what is called runs then, and the mode is not known for the
+        # cycles that are left.
+        called = Set(i + BRANCH_DELAY for i in 1:n if any(startswith(r"jl\b"), parts[i]))
         function read(i, late)
             ways, ended = [(i, 0)], 0
-            for _ in 1:late
+            for cycle in 1:late
                 ways = unique!(
                     [
-                        (j, calls[at] ? 4 : written[at] == 0 ? value : written[at])
-                            for (at, value) in ways for j in (calls[at] || isempty(next[at]) ? (0,) : next[at])
+                        (j, at in called && cycle < late ? 4 : written[at] == 0 ? value : written[at])
+                            for (at, value) in ways for j in (isempty(next[at]) ? (0,) : next[at])
                     ]
                 )
                 for (j, value) in ways
