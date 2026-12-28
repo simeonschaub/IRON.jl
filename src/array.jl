@@ -236,9 +236,9 @@ an error then.
 
 Wrap memory once, and use `reshape` for other shapes. Launches on a second
 `NPUArray` of the same memory run in their order with those on the first, but
-it does not know if a launch that was to store into the first one failed, and
-one launch of tile kernels or [`@fuse`](@ref) call refuses two arrays whose memory
-overlaps in part.
+it does not know if a launch that was to store into the first one failed. One
+[`@fuse`](@ref) call refuses two arrays whose memory overlaps in part, and a launch of
+tile kernels refuses them if it stores into one of them.
 Memory of an `NPUArray` that IRON allocated is not to be wrapped: use that
 `NPUArray`.
 

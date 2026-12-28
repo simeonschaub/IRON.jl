@@ -560,7 +560,7 @@ function launch_transfers(calls::Vector{Vector{FusedStage}}, enough::Int = typem
         # Where the rounds of a column are started one after the other, many of them are one transfer.
         turns = share.rounds
         if !rows && turns > 1 && taken <= WHOLE_STAGE_PARTS < 1 + taken * turns
-            merged = rounds_together(design, (; share, context = slot -> StreamContext(design, stage, slot, share, lengths, layout.filler)), 0)
+            merged = rounds_together(design, (; share, context = slot -> StreamContext(design, stage, slot, share, lengths, layout.filler)), 0; all_checked = false)
             merged === nothing || (turns = cld(turns, merged.count))
         end
         # Over rows, each row is sent its tiles once for all columns. Those of a stage

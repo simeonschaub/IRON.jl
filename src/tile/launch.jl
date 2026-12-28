@@ -352,13 +352,32 @@ TileStage(kernel::TileKernel, call::TileCall, arrays::Vector{NPUArray}) = TileSt
 # The arrays of the launch of `calls`, each a host buffer: an array and its `reshape` to the size it
 # has are one.
 function launch_arrays(calls::Vector{TileCall})
-    arrays = NPUArray[]
+    # One typed key an array: this is on the way of every launch.
+    arrays, keys, partly = NPUArray[], NTuple{2, UInt}[], false
     for call in calls, a in call.args
-        a isa NPUArray || continue
-        n = length(arrays)
-        array_place!(arrays, a) > n && foreach(i -> check_apart(buffer_key(arrays[i]), buffer_key(a)), 1:n)
+        (a isa NPUArray && !any(b -> b === a, arrays)) || continue
+        key, known = buffer_key(a)::NTuple{2, UInt}, false
+        for (b, k) in zip(arrays, keys)
+            k == key ? (known |= same_place(b, a)) : (partly |= overlap(k, key))
+        end
+        known || (push!(arrays, a); push!(keys, key))
     end
+    partly && check_stores(calls, keys)
     return arrays
+end
+
+# Fail if one of `calls` stores into memory that another array of the launch has in part. `keys` are
+# those of the arrays. Arrays that are only loaded may overlap in any way.
+function check_stores(calls::Vector{TileCall}, keys)
+    for call in calls
+        kernel, given = analyzed(call), array_arguments(call)
+        for a in kernel.accesses
+            a.kind === :store || continue
+            key = buffer_key(given[findfirst(==(a.arg), kernel.arrays)])
+            foreach(k -> check_apart(k, key), keys)
+        end
+    end
+    return nothing
 end
 
 # The first of `arrays` with the memory of each: arrays of one buffer with other sizes or
@@ -527,7 +546,7 @@ end
 # What the memory tiles hold of a row, and whether they keep what a column shares, for `stages` on
 # arrays of `sizes`, of which `memory` says which share memory (see `memory_of`): the keywords `held`
 # and `kept` of a design.
-function stages_memory(kernels::Vector{TileKernel}, stages::Vector{TileStage}, sizes::Vector, memory = eachindex(sizes))
+function stages_memory(kernels::Vector{TileKernel}, stages::Vector{TileStage}, sizes::Vector, memory)
     held = launch_held(
         kernels, (
             plan_launch(
@@ -557,8 +576,8 @@ end
 
 # The plans of `stages` on arrays of `sizes`, and the size every array needs to hold all tiles
 # whole; `buffers` has the array of each argument of each stage, and `memory` says which arrays share
-# memory. A stage sees an array as
-# padded as any stage needs it, so they are planned until the sizes settle.
+# memory. A stage sees an array as padded as any stage needs it, so they are planned until the sizes
+# settle.
 function padded_plans(stages::Vector{TileStage}, buffers::Vector{Dict{Int, Int}}, sizes::Vector, memory)
     padded = Any[sizes...]
     while true
@@ -655,9 +674,8 @@ function check_copies(plans, buffers, memory, sizes, padded)
         (b == c || memory[b] != memory[c] || (padded[b] == sizes[b] && padded[c] == sizes[c])) && return nothing
         throw(
             KernelError(
-                "this launch stores into an array of $(join(sizes[b], " x ")), and uses the same memory as an array of \
-                $(join(sizes[c], " x ")). The host would pad a copy of one of them, as its tiles or their number along the \
-                grid (a multiple of $CORE_ROWS) do not come out even. Use an array with memory of its own"
+                "this launch stores into an array of $(join(sizes[b], " x ")) and also uses an array of $(join(sizes[c], " x ")) of \
+                the same memory, and the host would pad a copy of one of them. Use an array with memory of its own"
             )
         )
     end

@@ -1010,16 +1010,17 @@ function repeated_parts(parts::Vector{Pair{Int, Any}}, again::Int = 1)
 end
 
 """
-    rounds_together(design, column, round) -> Union{Nothing, NamedTuple}
+    rounds_together(design, column, round; all_checked = true) -> Union{Nothing, NamedTuple}
 
 The transfers of as many rounds of a column, from `round` (from 0) on, as one transfer
 on each stream moves, in the form of [`round_script`](@ref): the parts of `round`, run
 again for each of the `count` rounds and `steps` elements further each time. A launch
 with thousands of tiles whose rounds are not contiguous in the host's arrays, as those
 of a tile that is stored in pieces, then has as many transfers as one with few.
-`nothing` if the next round does not have the same parts, each a step further.
+`nothing` if the next round does not have the same parts, each a step further. Without
+`all_checked`, for an estimate, the rounds after that one are taken to go on so.
 """
-function rounds_together(design::TileDesign, column, round::Int)
+function rounds_together(design::TileDesign, column, round::Int; all_checked::Bool = true)
     most = min(column.share.rounds - round, MOST_STEPS)
     most > 1 || return nothing
     parts_of(t) = [stream_parts(column.context(slot); round = t) for slot in 1:3]
@@ -1039,7 +1040,7 @@ function rounds_together(design::TileDesign, column, round::Int)
     steps = steps_to(round + 1)
     steps === nothing && return nothing
     all(some -> all(s -> 0 <= s <= SHIM_DMA.max_stride, some), steps) || return nothing
-    count = 2
+    count = all_checked ? 2 : most
     while count < most && steps_to(round + count) == count .* steps
         count += 1
     end

@@ -609,6 +609,12 @@ module TileKernels
         return nothing
     end
 
+    function sum_of_two!(y, a, b, tiles)
+        at = (1, nt.bid(1))
+        nt.store(y, at, nt.load(a, at, tiles) .+ nt.load(b, at, tiles))
+        return nothing
+    end
+
     # `y` is the memory of `x` with half the rows, or an array of its own.
     function in_memory!(y, x, tiles)
         m, n = tiles
@@ -3065,12 +3071,27 @@ if npu_present()
             twice() = for _ in 1:2
                 @tile grid = (6,) TileKernels.in_memory!(y, x, nt.Constant((64, 4)))
             end
-            @test occursin("The host would pad a copy", kernel_error(() -> quiet(() -> @npu twice())))
-            # A launch takes no arrays that have a part of their memory in common. Memory that is
-            # wrapped starts at a multiple of 4096 bytes.
+            @test occursin("the host would pad a copy", kernel_error(() -> quiet(() -> @npu twice())))
+            # Of two arrays that wrap one memory, the host reads the other only once the copy with
+            # the results is back.
+            memory = IRON.aligned_array(Float32, 64, 22)
+            other = unsafe_wrap(Array, pointer(memory), (32, 44); own = false)
+            GC.@preserve memory for turned in (false, true)
+                fill!(memory, 1)
+                x, y = unsafe_wrap(NPUArray, memory), unsafe_wrap(NPUArray, other)
+                quiet(() -> @npu grid = (6,) TileKernels.in_memory!(y, x, nt.Constant((64, 4))))
+                @test all(==(2), Array(turned ? y : x)) && all(==(2), Array(turned ? x : y))
+            end
+            # A launch stores into no array that has a part of its memory in common with another. It
+            # may load two such arrays. Memory that is wrapped starts at a multiple of 4096 bytes.
             memory = IRON.aligned_array(Float32, 64, 48)
+            copyto!(memory, rand(rng, Float32.(-99:99), 64, 48))
             part(first) = unsafe_wrap(NPUArray, unsafe_wrap(Array, pointer(memory, first), (64, 32); own = false))
             GC.@preserve memory begin
+                y = NPUArray{Float32}(undef, 64, 32)
+                quiet(() -> @npu grid = (8,) TileKernels.sum_of_two!(y, part(1), part(1025), nt.Constant((64, 4))))
+                @test Array(y) == memory[:, 1:32] .+ memory[:, 17:48]
+                @test_throws "overlaps in part" quiet(() -> @npu grid = (8,) TileKernels.sum_of_two!(part(1), y, part(1025), nt.Constant((64, 4))))
                 @test_throws "overlaps in part" quiet(() -> @npu grid = (8,) TileKernels.added!(part(1), part(1025), nt.Constant((64, 4))))
             end
         end
