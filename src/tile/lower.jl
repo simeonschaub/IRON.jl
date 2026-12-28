@@ -213,7 +213,8 @@ says before which operations which tiles are put in another layout (see
 (`nputile.mac`), or of a conversion before an operation, works in. `inserted`
 says of each tile with a part replaced (`nputile.insert`) whether the part's
 elements are copied there: not where they are computed in it. `strips` has the
-operations on tiles that are in strips of 8 rows (see `strip_uses`), and `fresh`
+operations on tiles that are in strips of 8 rows (see `strip_uses`), `straight` those
+of them that take the elements as they are in memory (see `straight_accesses`), and `fresh`
 the products that start their sums at zero, with the tiles of zeros that are
 not written for them (see `fresh_sums`).
 """
@@ -238,6 +239,7 @@ struct CorePlan
     work::Dict{Any, Vector{Int}}
     inserted::Dict{RegionIR.Op, Bool}
     strips::Set{RegionIR.Op}
+    straight::Set{RegionIR.Op}
     fresh::Set{RegionIR.Op}
 end
 
@@ -1000,8 +1002,10 @@ function core_plan(kernel::TileKernel, streams::CoreStreams)
     end
     # The tiles that the code of products and of conversions works in, in
     # use while it runs.
-    strips = any(!=(NO_STRIPS), streams.strips) ? strip_uses(ir, class, skipped, streams, access_of, loads) : Set{RegionIR.Op}()
-    strips === nothing && return nothing
+    taken = any(!=(NO_STRIPS), streams.strips) ? strip_uses(ir, class, skipped, streams, access_of, loads) :
+        (; uses = Set{RegionIR.Op}(), straight = Set{RegionIR.Op}())
+    taken === nothing && return nothing
+    strips = taken.uses
     # Tiles in strips are only used where they are taken in strips.
     conversions = isempty(strips) ? tile_layouts(ir, class, skipped, aliases) : Dict{RegionIR.Op, Vector{Pair{RegionIR.Value, Symbol}}}()
     work = Dict{Any, Vector{Int}}()
@@ -1041,7 +1045,7 @@ function core_plan(kernel::TileKernel, streams::CoreStreams)
     plan = CorePlan(
         core_plan_key(kernel, streams), kernel, streams, fields, skipped, loads, tiles, stores, releases, scratch,
         buffer, buffers, kept, moved, aliases, readers, conversions, work, inserted, strips,
-        fresh_sums(ir, layout, kept, skipped, strips),
+        taken.straight, fresh_sums(ir, layout, kept, skipped, strips),
     )
     CORE_PLANS[plan.key] = plan
     return plan

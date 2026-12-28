@@ -174,6 +174,10 @@ module TileKernels
         how === :bias && (c = c .+ S(9))
         how === :indexed && (w[3, 3] = Int8(1))
         c = nt.muladd_rounded(w, xs, c; shift = how === :computed ? n : shift)
+        how in (:relu, :twice) && (c = max.(c, S(0)))
+        how === :twice && (c = min.(c .- S(3), S(40)))
+        # A column of ones that is repeated has no other lanes than its own.
+        how === :column && (c = c .+ ones(S, 32, 1))
         nt.store(y, (nt.bid(2), nt.bid(1)), S === Int16 ? shift_round_saturate.(Int8, c, 4) : c)
         return nothing
     end
@@ -2236,6 +2240,19 @@ end
             design = rounded(S, how)
             @test design.streams.strips == ((64, 16), (32, 64), (32, 16)) && isempty(only(design.plans).work)
         end
+        # A broadcast over whole tiles in strips takes their elements as they are in memory.
+        for S in (Int8, Int16), (how, straight) in ((:plain, 0), (:relu, 2), (:twice, 2), (:column, 0))
+            plan = only(rounded(S, how).plans)
+            @test length(plan.straight) == straight && plan.straight ⊆ plan.strips
+        end
+        # Products that start at zero are not made one loop with others.
+        started = IRON.tile_kernel(TileKernels.started!, Tuple{I32, I8, I8, typeof(nt.Constant(:twice)), Type{Int32}, C})
+        plan = only(IRON.kernels_design([started]).plans)
+        products = IRON.RegionIR.Op[]
+        IRON.RegionIR.walk(op -> string(IRON.RegionIR.kind(ir(plan), op)) == "nputile.mac" && push!(products, op), ir(plan))
+        first_one, second = products
+        @test first_one in plan.fresh && !(second in plan.fresh)
+        @test !IRON.same_plan(plan, first_one, second, Dict())
         @test_throws "Exact sums, of `Int32`, take `muladd(a, b, c)`" rounded(Int32)
         @test_throws "sums of `Int8` or `Int16`" rounded(Float32)
         @test_throws "is not a constant, but it is part of the code of a core: write a number" rounded(Int8, :computed)
@@ -3053,6 +3070,20 @@ if npu_present()
             y, w, x = NPUArray{Int32}(undef, 32, 16G), NPUArray(W), NPUArray(X)
             quiet(() -> @npu grid = (G,) TileKernels.started_before!(y, w, x, Int32, nt.Constant((32, 16, 32))))
             @test Array(y) == Int32.(W) * Int32.(X)
+        end
+
+        @testset "functions of rounded products" begin
+            W, X = rand(rng, Int8, 64, 64), rand(rng, Int8, 64, 64)
+            w, x = NPUArray(W), NPUArray(X)
+            for S in (Int8, Int16), how in (:plain, :relu, :twice, :column)
+                y = NPUArray{Int8}(undef, 64, 64)
+                quiet(() -> @npu grid = (4, 2) TileKernels.int8_rounded!(y, w, x, 0, S, nt.Constant(how), nt.Constant(9)))
+                c = clamp.((Int32.(W) * Int32.(X) .+ Int32(1 << 8)) .>> 9, typemin(S), typemax(S))
+                how in (:relu, :twice) && (c = max.(c, 0))
+                how === :twice && (c = min.(c .- 3, 40))
+                how === :column && (c = (c .+ 1) .% S)
+                @test Array(y) == (S === Int16 ? clamp.((c .+ 8) .>> 4, -128, 127) : c)
+            end
         end
 
         @testset "products of tiles" begin

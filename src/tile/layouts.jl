@@ -419,8 +419,65 @@ function rounds_strips(ir::RegionIR.IR, op::RegionIR.Op, strips)
     return x in strips && (out in strips || defined_by(ir, out) !== nothing)
 end
 
+# The functions of vectors whose lane `i` comes from the lanes `i` of what they are given.
+const LANE_FUNCTIONS = (
+    vbroadcast, vcast, vsrs, vselect, vfma, vadd, vsub, vmul, vmax, vmin, vand, vor, vxor, vshl, vshr, vlt, veq, vle, vne, vneg,
+)
+
 """
-    strip_uses(ir, class, skipped, streams, access_of, loads) -> Set{RegionIR.Op} or nothing
+    straight_accesses(ir, ops, whole) -> Set{RegionIR.Op}
+
+The loads and stores of those broadcasts among `ops` that may take the elements of their
+tiles in any order, as long as it is the same for all: loops over whole tiles of one shape,
+where every lane that is stored is computed from the same lane of what is loaded. Where all tiles
+are in strips, for which `whole` tells, they are read and written straight through, in place of 8
+rows of each strip at a time that shuffles put together: `max.(x, Int8(0))` of 32 x 64 takes
+one load and one store for 32 elements so.
+"""
+function straight_accesses(ir::RegionIR.IR, ops::Vector{RegionIR.Op}, whole)
+    found = Set{RegionIR.Op}()
+    for op in ops
+        nest = RegionIR.kind(ir, op) == k"scf.for" ? lane_loop(ir, op) : nothing
+        nest === nothing && continue
+        accesses = [nest.loads; nest.stores]
+        is_straight(ir, nest, accesses, whole) && union!(found, accesses)
+    end
+    return found
+end
+
+function is_straight(ir::RegionIR.IR, nest::LaneLoop, accesses, whole)
+    all(op -> called(ir, op) !== Base.getindex && whole(first(accessed(ir, op))), accesses) || return false
+    tiles = [RegionIR.type(ir, first(accessed(ir, op))) for op in accesses]
+    M, N = size(first(tiles))
+    all(T -> size(T) == (M, N), tiles) || return false
+    counters = RegionIR.Value[only(RegionIR.arguments(ir, only(RegionIR.regions(ir, loop)))) for loop in nest.loops]
+    vector(op) = RegionIR.type(ir, called(ir, op) === vload ? RegionIR.result(ir, op) : first(RegionIR.operands(ir, op, :args)))
+    L = lanes(vector(first(accesses)))
+    M % L == 0 && all(op -> lanes(vector(op)) == L, accesses) || return false
+    # Whether `index` is a counter of a loop from 1 to `n` by `step`, or 1 where that is one iteration.
+    function counts(index, n, step)
+        constant_operand(ir, index) == 1 && return n == step
+        i = findfirst(==(index), counters)
+        i === nothing && return false
+        lower, upper, by, inclusive = nest.bounds[i]
+        return lower == 1 && by == step && upper + inclusive - 1 in (n - step + 1):n
+    end
+    all(op -> length(last(accessed(ir, op))) == 2, accesses) || return false
+    row, column = last(accessed(ir, first(accesses)))
+    (counts(row, M, L) && counts(column, N, 1) && all(in((row, column)), counters)) || return false
+    all(op -> all(splat(same_operand), zip(last(accessed(ir, op)), (row, column))), accesses) || return false
+    # Nothing else is computed from the counters, and all of it lane by lane.
+    return all(nest.loops) do loop
+        body = only(RegionIR.regions(ir, loop))
+        all(RegionIR.ops(ir, body)) do op
+            (op == RegionIR.terminator(ir, body) || op in nest.loops || op in accesses) && return true
+            return called(ir, op) in LANE_FUNCTIONS && !any(in(counters), RegionIR.operands(ir, op, :args))
+        end
+    end
+end
+
+"""
+    strip_uses(ir, class, skipped, streams, access_of, loads) -> (; uses, straight) or nothing
 
 The operations of the code of a core that use tiles in strips of 8 rows, for
 `streams` with objects in strips; `nothing` if the code does not take them so.
@@ -434,6 +491,9 @@ on, zeros, or a copy. A tile of anything else on a stream in strips is one of
 
 It is one choice for all of a kernel, and nothing is converted: a tile that is
 also used in another way leaves the kernel as it is without strips.
+
+`straight` has the accesses of broadcasts that take the elements as they are in memory (see
+`straight_accesses`).
 """
 function strip_uses(ir::RegionIR.IR, class, skipped, streams::CoreStreams, access_of, loads)
     ops = RegionIR.Op[]
@@ -461,6 +521,7 @@ function strip_uses(ir::RegionIR.IR, class, skipped, streams::CoreStreams, acces
         return ndims(T) == 2 && all(n -> n % 8 == 0, size(T)) && get!(shapes, class(v), T) === T
     end
     uses = Set{RegionIR.Op}()
+    straight = straight_accesses(ir, ops, v -> class(v) in found && whole(v))
     for op in ops
         k = RegionIR.kind(ir, op)
         tiles = RegionIR.Value[o for (_, o) in tile_operands(ir, op)]
@@ -487,11 +548,11 @@ function strip_uses(ir::RegionIR.IR, class, skipped, streams::CoreStreams, acces
         f = called(ir, op)
         takes = k in (k"nputile.load", k"nputile.store", k"nputile.tile", k"julia.pi", k"julia.value") || copying(k) ||
             RegionIR.isterminator(k) || !isempty(RegionIR.regions(ir, op)) || (k == k"nputile.mac" && blocked_product(ir, op)) ||
-            f === clear_rows! || (rounding(op) && rounds_strips(ir, op, strips)) || (f === tile_view && constant_operand(ir, collect(Any, RegionIR.operands(ir, op, :args))[3]) == 0) ||
+            f === clear_rows! || op in straight || (rounding(op) && rounds_strips(ir, op, strips)) || (f === tile_view && constant_operand(ir, collect(Any, RegionIR.operands(ir, op, :args))[3]) == 0) ||
             (f !== nothing && length(strips) == 1 && strip_access(ir, op, RegionIR.type(ir, only(strips)); narrow))
         takes || return refused(op)
     end
-    return uses
+    return (; uses, straight)
 end
 
 """
@@ -551,7 +612,7 @@ function emit_strip_access!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
     em = emitted_plan(kc)
     em === nothing && return false
     ir, f = kc.ir, called(kc.ir, op)
-    strips = op in em.plan.strips
+    strips = op in em.plan.strips && !(op in em.plan.straight)
     (f === clear_rows! || f === round_elements! || (strips && (f === vload || f === vstore!))) || return false
     args = collect(Any, RegionIR.operands(ir, op, :args))
     function given(o)
