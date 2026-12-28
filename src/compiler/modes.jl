@@ -129,18 +129,24 @@ function mode_faults(assembly::AbstractString, ir::AbstractString)
         # The values the register can hold when the reader in bundle `i` reads it,
         # `late` cycles after the cycle of the other readers: the last write on
         # each way through those cycles, and what reached `i` where there is none.
-        # A way ends where the code does (bundle 0).
+        # A way ends where the code does (bundle 0), and at a call, after which
+        # the mode is not known.
+        calls = [any(startswith(r"jl\b"), bundle) for bundle in parts]
         function read(i, late)
-            ways = [(i, 0)]
+            ways, ended = [(i, 0)], 0
             for _ in 1:late
                 ways = unique!(
                     [
-                        (j, at == 0 || written[at] == 0 ? value : written[at])
-                            for (at, value) in ways for j in (at == 0 || isempty(next[at]) ? (0,) : next[at])
+                        (j, calls[at] ? 4 : written[at] == 0 ? value : written[at])
+                            for (at, value) in ways for j in (calls[at] || isempty(next[at]) ? (0,) : next[at])
                     ]
                 )
+                for (j, value) in ways
+                    j == 0 && (ended |= value == 0 ? reaching[i] : value)
+                end
+                filter!(way -> way[1] != 0, ways)
             end
-            return reduce(|, (value == 0 ? reaching[i] : value for (_, value) in ways); init = 0)
+            return reduce(|, (value == 0 ? reaching[i] : value for (_, value) in ways); init = ended)
         end
         for (i, part, m) in readers
             accumulator = match(r"\b(bm|cm|dm)[lh]*\d+\b", part)

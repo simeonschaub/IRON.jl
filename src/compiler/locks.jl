@@ -220,12 +220,14 @@ function checked_compile(mlir_file; workdir, peano, flags, kwargs...)
         append!(added, more)
         built = aiecc_compile(mlir_file; workdir, peano, flags = [flags; added], kwargs...)
     end
+    return
 end
 
 # The number of the checks that `checked_compile` makes of the assembly of every design,
-# counted up when one is added or finds more. It is in the key of every design (see
-# `design_key`), so that designs built before are built, and checked, once more.
-const ASSEMBLY_CHECKS = 2
+# counted up when one is added or refuses a core that it accepted before. It is in the
+# key of every design (see `design_key`), so that designs built before are built, and
+# checked, once more.
+const ASSEMBLY_CHECKS = 1
 
 """
     CloseLocks <: Exception
