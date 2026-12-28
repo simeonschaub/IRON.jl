@@ -121,16 +121,23 @@ end
 # `j`, the first row of a strip.
 @inline strip_place(N::Int, i::Int, j::Int) = N * (i - 1) + 8 * (j - 1)
 
-# Rows `i` to `i + 15` of column `j` of a tile in strips, which are in two of
-# them, for an `i` that a strip starts at.
-@inline function strip_load(::Type{Vec{16, T}}, x::Tile{T, Tuple{M, N}}, i::Int, j::Int) where {T, M, N}
-    flat, at = tile_view(Tile{T, Tuple{M * N}}, x, 0), strip_place(N, i, j)
-    return vjoined(vload(Vec{8, T}, flat, at + 1), vload(Vec{8, T}, flat, at + 8 * N + 1))
+# Rows `i` to `i + L - 1` of column `j` of a tile in strips, 8 in each of them,
+# for an `i` that a strip starts at and `L` that is 16, 32 or 64.
+@inline function strip_load(::Type{Vec{L, T}}, x::Tile{T, Tuple{M, N}}, i::Int, j::Int) where {L, T, M, N}
+    return strip_pieces(Vec{L, T}, tile_view(Tile{T, Tuple{M * N}}, x, 0), strip_place(N, i, j), N)
 end
-@inline function strip_store!(v::Vec{16, T}, x::Tile{T, Tuple{M, N}}, i::Int, j::Int) where {T, M, N}
-    flat, at = tile_view(Tile{T, Tuple{M * N}}, x, 0), strip_place(N, i, j)
-    vstore!(vhalf(v, Val(1)), flat, at + 1)
-    vstore!(vhalf(v, Val(2)), flat, at + 8 * N + 1)
+@inline strip_pieces(::Type{Vec{8, T}}, flat::Tile{T}, at::Int, N::Int) where {T} = vload(Vec{8, T}, flat, at + 1)
+@inline function strip_pieces(::Type{Vec{L, T}}, flat::Tile{T}, at::Int, N::Int) where {L, T}
+    H = L ÷ 2
+    return vjoined(strip_pieces(Vec{H, T}, flat, at, N), strip_pieces(Vec{H, T}, flat, at + H * N, N))
+end
+@inline function strip_store!(v::Vec{L, T}, x::Tile{T, Tuple{M, N}}, i::Int, j::Int) where {L, T, M, N}
+    return store_pieces!(v, tile_view(Tile{T, Tuple{M * N}}, x, 0), strip_place(N, i, j), N)
+end
+@inline store_pieces!(v::Vec{8, T}, flat::Tile{T}, at::Int, N::Int) where {T} = (vstore!(v, flat, at + 1); nothing)
+@inline function store_pieces!(v::Vec{L, T}, flat::Tile{T}, at::Int, N::Int) where {L, T}
+    store_pieces!(vhalf(v, Val(1)), flat, at, N)
+    store_pieces!(vhalf(v, Val(2)), flat, at + (L ÷ 2) * N, N)
     return nothing
 end
 
