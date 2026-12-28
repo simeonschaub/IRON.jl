@@ -128,6 +128,9 @@ mutable struct SharedBuffer
     # The memory of a wrapped buffer, from its first byte up to the one after its
     # last: another wrapped buffer may be of the same memory.
     const memory::NTuple{2, UInt}
+    # The memory that IRON mapped for the buffer (large pages) and its size in
+    # bytes, which `end_buffer!` gives back; `nothing` for any other buffer.
+    const mapping::Union{Nothing, Tuple{Ptr{Cvoid}, Int}}
     undefined::Union{Nothing, String}
     failed::Union{Nothing, Work}
     lost::Bool
@@ -136,8 +139,23 @@ mutable struct SharedBuffer
     readers::Vector{Work}
 end
 
-SharedBuffer(bo; wrapped::Bool = false, memory::NTuple{2, UInt} = (UInt(0), UInt(0))) =
-    SharedBuffer(bo, wrapped, memory, nothing, nothing, false, IN_SYNC, nothing, Work[])
+function SharedBuffer(bo; wrapped::Bool = false, memory::NTuple{2, UInt} = (UInt(0), UInt(0)), mapping = nothing)
+    shared = SharedBuffer(bo, wrapped, memory, mapping, nothing, nothing, false, IN_SYNC, nothing, Work[])
+    mapping === nothing || finalizer(end_buffer!, shared)
+    return shared
+end
+
+# End a buffer whose memory IRON mapped, when the GC finds no array of it and no
+# work that uses it. The driver keeps the pages of a buffer over a pointer pinned
+# until the buffer object is freed (`amdxdna_gem_ubuf_obj_free`), and does not
+# read the address again, so either order is safe. The buffer object ends first
+# so that unmapping gives the pages back at once. If the GC has ended the buffer
+# object before, `finalize` does nothing.
+function end_buffer!(shared::SharedBuffer)
+    finalize(shared.bo)
+    unmap(shared.mapping...)
+    return nothing
+end
 
 # Whether two ranges of memory, each from a first byte up to the one after its
 # last, have a byte in common.

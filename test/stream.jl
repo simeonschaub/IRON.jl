@@ -760,10 +760,10 @@ if npu_present()
             foreach(_ -> GC.gc(true), 1:2)
             @test !ended[]
             empty!(IRON.LOST)
-            # The memory goes with the buffer object, which is ended once.
+            # The memory goes with the buffer, after its buffer object.
             big = NPUArray(zeros(Int32, rows))
             p = UInt(pointer(big.data))
-            finalize(big.shared.bo)
+            finalize(big.shared)
             @test !is_mapped(p) skip = !large_pages_given()
         end
 

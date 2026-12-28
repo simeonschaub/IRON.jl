@@ -25,9 +25,6 @@ end
 
 _bo_map(bo::Bo) = XRT.XRTWrap.map(bo)
 
-# End the buffer object, as its finalizer does: it cannot be used after that.
-const _bo_destroy! = XRT.XRTWrap.CxxWrap.CxxWrapCore.delete
-
 _bo_sync_to_device(bo::Bo) = (XRT.XRTWrap.sync!(bo, _TO_DEVICE); nothing)
 _bo_sync_to_device(::Nothing) = nothing
 _bo_sync_from_device(bo::Bo) = (XRT.XRTWrap.sync!(bo, _FROM_DEVICE); nothing)
@@ -183,10 +180,10 @@ function map_large_pages(nbytes::Int)
     return start
 end
 
-# A buffer object of `nbytes` in large pages, and where they are, or `nothing` if
-# there cannot be one: the driver may also limit how much memory of a process it
-# takes. The memory is unmapped when the buffer object ends, which is after every
-# run that uses it (see `Work`), and never for what a lost run may still use.
+# A buffer of `nbytes` in large pages that IRON maps, or `nothing` if there
+# cannot be one: the driver may also limit how much memory of a process it takes.
+# The memory is given back with the buffer (see `end_buffer!`), which is after
+# every run that uses it (see `Work`), and never for what a lost run may still use.
 function large_buffer(dev, nbytes::Int)
     whole = cld(nbytes, SMALL_PAGE) * SMALL_PAGE
     p = map_large_pages(whole)
@@ -199,16 +196,7 @@ function large_buffer(dev, nbytes::Int)
         @debug "IRON: no buffer in large pages" nbytes err
         return nothing
     end
-    # The driver has the memory until the buffer object is destroyed, so this
-    # finalizer does that itself before it unmaps. The order of the finalizers
-    # does not matter: of those of an object the last one added runs first, and if
-    # the one that destroys the buffer object had run before, destroying it again
-    # would do nothing. It holds nothing but the address.
-    finalizer(bo) do b
-        _bo_destroy!(b)
-        unmap(p, whole)
-    end
-    return bo, p
+    return SharedBuffer(bo; mapping = (p, whole))
 end
 
 # Allocate an NPU-resident, host-mapped buffer of shape `dims`, its contents left
@@ -222,17 +210,19 @@ function _npu_empty(::Type{T}, dims::Dims{N}) where {T, N}
     nbytes = prod(dims) * sizeof(T)
     nbytes == 0 && return NPUArray{T, N}(nothing, Array{T, N}(undef, dims))
     dev = _device!()
-    large = nbytes >= LARGE_PAGE ? large_buffer(dev, nbytes) : nothing
-    bo, p = large === nothing ? (b = _bo_alloc(dev, nbytes, 0, false); (b, _bo_map(b))) : large
+    shared = nbytes >= LARGE_PAGE ? large_buffer(dev, nbytes) : nothing
+    shared === nothing && (shared = SharedBuffer(_bo_alloc(dev, nbytes, 0, false)))
+    p = shared.mapping === nothing ? _bo_map(shared.bo) : first(shared.mapping)
     data = unsafe_wrap(Array, Ptr{T}(p), dims; own = false)
-    return NPUArray{T, N}(bo, data)
+    return NPUArray{T, N}(shared, data)
 end
 
 # An NPU buffer of the memory of `A`, which starts at a multiple of a page and
 # has at least one byte: a host-only buffer over the user's pointer, the one
 # kind that the driver takes one for. The array's `data` is an array of the memory of
-# `A`, so the memory is there while the array is. The buffer may be freed after the memory:
-# that does not touch the memory.
+# `A`, so the memory is there while the array is. The GC may free the memory
+# before the buffer object: the driver has the pages pinned until then and does
+# not read the address again (see `end_buffer!`).
 function _npu_wrap(A::Array{T, N}) where {T, N}
     dev = _device!()
     bo = Bo(dev, Ptr{Nothing}(pointer(A)), Csize_t(sizeof(A)), XRT.XRTWrap.BOFlags.HOST_ONLY, 0)
