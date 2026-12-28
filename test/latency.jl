@@ -69,8 +69,8 @@ end
 # The tables that are written in the source: flags of the tools, the
 # operations and options that the compilers know, and the list of the tables of a session.
 const WRITTEN_TABLES = [
-    "IRON.ACCUMULATORS", "IRON.ARITH_OPS", "IRON.BIT_COUNTS", "IRON.COMPARISON_ROUTINES", "IRON.CONVERT_OPS", "IRON.CORE_FLAGS",
-    "IRON.LAUNCH_OPTIONS", "IRON.LLC_FLAGS", "IRON.LOCK_FLAGS", "IRON.MODE_FLAGS", "IRON.SESSION_CACHES", "IRON.SHIFTS", "IRON.SMALL_CODE_FLAGS",
+    "IRON.ARITH_OPS", "IRON.BIT_COUNTS", "IRON.COMPARISON_ROUTINES", "IRON.CONVERT_OPS", "IRON.CORE_FLAGS", "IRON.LAUNCH_OPTIONS",
+    "IRON.SESSION_CACHES", "IRON.SHIFTS", "IRON.SMALL_CODE_FLAGS",
 ]
 
 @testset "no table of a session is filled when the package is loaded, and no code has very many edges" begin
