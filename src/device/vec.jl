@@ -77,13 +77,15 @@ lanes(::Type{Mat{R, C, T}}) where {R, C, T} = R * C
 Read `N` (or `R * C`) contiguous elements from `tile` starting at `I`, as one
 `vector.load`.
 
-The address must be aligned: the element offset of `I` within the tile has to be a
-multiple of the number of elements in a 512-bit register (16 for 32-bit elements,
-32 for 16-bit, 64 for 8-bit), or of the vector length when that is smaller. The
-hardware rounds a misaligned vector address down rather than faulting, so a
-misaligned load reads the wrong elements. A start index that is known when the
-kernel is compiled is checked and rejected; one computed at run time is the
-kernel's responsibility.
+The address should be aligned: the element offset of `I` within the tile a multiple
+of the number of elements in a 512-bit register (16 for 32-bit elements, 32 for
+16-bit, 64 for 8-bit), or of the vector length when that is smaller. The vector unit
+has no other loads and stores, so where the compiler of the cores cannot tell from
+the subscript that it is aligned, it takes the access apart into smaller ones: the
+values are right, and a loop of such accesses was up to 4 times slower. It can tell
+from a constant multiple, as `16k - 15` for the vector `k` of 16 elements, and not
+from a number that the core reads. A start index that is known when the kernel is
+compiled is checked, and one that is not aligned is rejected.
 """
 @intrinsic vload(::Type{Vec{N, T}}, tile::Tile, I::Int...)::Vec{N, T} where {N, T}
 @intrinsic vload(::Type{Mat{R, C, T}}, tile::Tile, I::Int...)::Mat{R, C, T} where {R, C, T}
@@ -92,7 +94,7 @@ kernel's responsibility.
     vstore!(v, tile, I...)
 
 Write the lanes of the [`Vec`](@ref) or [`Mat`](@ref) `v` to `tile` starting at
-`I`, as one `vector.store`. The address must be aligned as for [`vload`](@ref).
+`I`, as one `vector.store`. The address should be aligned as for [`vload`](@ref).
 """
 @intrinsic vstore!(v::Union{Vec, Mat}, tile::Tile, I::Int...)::Nothing
 

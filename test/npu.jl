@@ -65,6 +65,30 @@ function shifted_left!(a::Tile{T, Tuple{N}}, b::Tile{T, Tuple{N}}, o::Tile{T, Tu
     return nothing
 end
 
+# Vector accesses whose offsets are multiples of a vector, multiples of 32 bytes, and no such
+# multiples, and with `b[1]` ones that only the input says: `offset_results` for the results.
+function offset_accesses!(a::Tile{Float32, Tuple{256}}, b::Tile{Int32, Tuple{16}}, o::Tile{Float32, Tuple{256}})
+    V = Vec{16, Float32}
+    n = Int(b[1])
+    for i in 1:16:64
+        vstore!(vload(V, a, i), o, i)
+    end
+    for k in 0:3
+        vstore!(vload(V, a, 8k + 9), o, 16k + 65)
+    end
+    for k in 0:3
+        vstore!(vload(V, a, 3k + 2), o, 16k + 129)
+    end
+    vstore!(vload(V, a, n + 1), o, 16n + 1)
+    vstore!(vload(V, a, 1), o, n + 200)
+    return nothing
+end
+# The elements that `offset_accesses!` stores for `n = 12`, each with the one of `a` that it is.
+offset_results(n) = [
+    [i => i for i in 1:64]; [16k + 64 + i => 8k + 8 + i for k in 0:3 for i in 1:16];
+    [16k + 128 + i => 3k + 1 + i for k in 0:3 for i in 1:16]; [16n + i => n + i for i in 1:16]; [n + 199 + i => i for i in 1:16]
+]
+
 # What a core gives for each function of `fs`, which capture nothing, of the
 # elements of `a` and `b`, as elements of type `O`: one element at a time, or `N`
 # lanes.
@@ -399,6 +423,13 @@ if npu_present()
     end
 
     @testset "one core on the NPU" begin
+        # Vector accesses at offsets that are multiples of a vector, beside others that aren't.
+        @testset "vector accesses at any element" begin
+            a, n = Float32.(1:256), Int32[12; zeros(Int32, 15)]
+            o = run_on_npu(offset_accesses!, a, n, Tile{Float32, Tuple{256}})
+            @test all(((i, j),) -> o[i] == a[j], offset_results(12))
+        end
+
         @testset "subtracting a widened vector" begin
             # Small integers: aligning either operand to the other drops no
             # bits, so the core's adder, which does not round correctly, is
