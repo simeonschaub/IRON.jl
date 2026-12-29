@@ -272,6 +272,9 @@ end
 @testset "the forms of a convolution" begin
     # What a transfer moves of an array: words of two `BFloat16`, of what is in one piece.
     @test IRON.whole_words(BFloat16, (5, 5, 6, 1), (5, 5, 6, 64)) && !IRON.whole_words(BFloat16, (5, 5, 3, 1), (5, 5, 6, 64))
+    # The steps between pieces are too: from channel to channel, and from image to image.
+    @test !IRON.whole_words(BFloat16, (13, 12, 2, 1), (13, 13, 2, 64)) && IRON.whole_words(BFloat16, (13, 12, 1, 1), (13, 14, 1, 64))
+    @test !IRON.whole_words(BFloat16, (4, 1, 1, 1), (5, 1, 1, 64)) && IRON.whole_words(BFloat16, (4, 1, 1, 1), (5, 1, 1, 1))
     @test !IRON.whole_words(BFloat16, (5, 4, 6, 1), (7, 4, 6, 64)) && IRON.whole_words(Float32, (5, 5, 3, 1), (5, 5, 6, 64))
     function forms(image, kernel, C, p, f; N = 64, alone = true)
         x, w, b = host_array(BFloat16, image..., N), host_array(BFloat16, kernel..., image[3], C), host_array(BFloat16, 1, 1, C)
@@ -285,7 +288,7 @@ end
     end
     # A form that is listed compiles, also where a pooling leaves rows and columns of the image that no
     # result needs, and where the core cuts rows and columns of several channels.
-    for (image, kernel, C, p) in (((14, 14, 1), (4, 4), 6, 2), ((7, 10, 3), (3, 3), 20, 3), ((13, 13, 2), (3, 3), 8, 2), ((9, 11, 3), (3, 3), 5, 1)), alone in (true, false)
+    for (image, kernel, C, p) in (((14, 14, 1), (4, 4), 6, 2), ((7, 10, 3), (3, 3), 20, 3), ((13, 13, 2), (3, 3), 8, 2), ((9, 11, 3), (3, 3), 5, 1), ((5, 5, 1), (5, 5), 3, 1)), alone in (true, false)
         found, call, planning, read = forms(image, kernel, C, p, relu; alone)
         compiles(form) = call(form) !== nothing || occursin("has no room", IRON.conv_problem(planning, read.info, [form], read.types))
         @test compiles(first(found)) && any(form -> call(form) !== nothing, first(found, 3))

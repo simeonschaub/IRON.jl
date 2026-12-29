@@ -1257,7 +1257,7 @@ function variable_range(env::LaunchValues, run::LoopRun, reach::Dims, v::IndexVa
     return n, n
 end
 
-# Why the tiles of `a` along dimension `d` of an array of `size` elements are
+# Why the tiles of `a` along dimension `d` of an array of the size `dims` are
 # padded although their `edge` is `:overlap`, or `nothing` if they need not be,
 # where the farthest of them starts after `farthest` elements.
 #
@@ -1269,12 +1269,13 @@ end
 #
 # With `needed`, the tiles belong to some that overlap as they are stored, and
 # are only padded where they have to be.
-function padded_edge(a::TileAccess, d::Int, size::Int, farthest::Int, needed::Bool = false)
+function padded_edge(a::TileAccess, d::Int, dims::Dims, farthest::Int, needed::Bool = false)
+    size = dims[d]
     a.edge[d] === :padded && return "its last tile is stored with padding"
     rest = size - a.shape[d]
     rest < 0 && return "the array is shorter than a tile"
     farthest > rest || return nothing
-    rest * sizeof(a.eltype) % 4 == 0 || d > 1 ||
+    prod(dims[1:(d - 1)]; init = rest) * sizeof(a.eltype) % 4 == 0 ||
         return "the last tile would start at element $(rest + 1), which is not at a whole 32-bit word"
     needed && return nothing
     farthest >= size && return "there are more cores in a round than tiles"
@@ -1320,7 +1321,7 @@ function last_origins(accesses::Vector{TileAccess}, ends::Dict{Int, Dims}, farth
     many(edge) = Set(tiles(x) for x in overlapping if x[1].edge[x[2]] === edge)
     ended, stored = many(:ended), many(:padded)
     needed = with_others(filter(x -> x[1].edge[x[2]] === :ended || (x[1].edge[x[2]] === :overlap && tiles(x) in ended), overlapping))
-    why((a, d)) = padded_edge(a, d, ends[a.arg][d], farthest[a.number][d], (a, d) in needed)
+    why((a, d)) = padded_edge(a, d, ends[a.arg], farthest[a.number][d], (a, d) in needed)
     alike(x) = x[1].edge[x[2]] === :overlap && !(x in needed) && tiles(x) in stored
     padded = with_others(filter(x -> why(x) !== nothing || alike(x), overlapping))
     for (a, d) in padded
@@ -1578,7 +1579,7 @@ function describe_edge(m::TileMapping, d::Int)
     m.farthest[d] > m.last[d] && return "the last tile along dimension $d overlaps the one before it, from element $(m.last[d] + 1) on"
     a.edge[d] === :padded && return "the last tile along dimension $d is stored with padding"
     m.padded[d] > m.dims[d] || return nothing
-    why = something(padded_edge(a, d, m.dims[d], m.farthest[d]), "a tile that belongs to it is")
+    why = something(padded_edge(a, d, m.dims, m.farthest[d]), "a tile that belongs to it is")
     return "padded along dimension $d in spite of `edge = :overlap`: $why"
 end
 

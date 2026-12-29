@@ -169,12 +169,14 @@ struct ConvForm
     grid::Dims
 end
 
-# Whether what is in one piece in memory of a tile of `part` elements of `T` of an array of the
-# size `array` is whole words of 4 bytes, the least that a transfer moves. Dimensions that the
-# tile has whole, or with zeros behind them, are in one piece with the next one.
-function whole_words(::Type{T}, part::Dims, array::Dims) where {T}
-    whole = something(findfirst(d -> part[d] < array[d], eachindex(part)), length(part))
-    return prod(part[1:whole]) * sizeof(T) % 4 == 0
+# Whether a transfer can move tiles of `part` elements of `T` of an array of the size `array`,
+# which has whole tiles: it moves words of 4 bytes. The elements that are in one piece in memory
+# are whole words, and so are the steps from one piece to the next. Dimensions that the tile has
+# whole are in one piece with the next one.
+function whole_words(::Type{T}, part::NTuple{N, Int}, array::NTuple{N, Int}) where {T, N}
+    words(dims) = prod(dims; init = 1) * sizeof(T) % 4 == 0
+    piece = something(findfirst(d -> part[d] < array[d], 1:N), N)
+    return words(part[1:piece]) && all(d -> array[d] == 1 || words(array[1:(d - 1)]), (piece + 1):N)
 end
 
 # The type that a core holds the values of a pooling in: that of the result where the
@@ -205,20 +207,22 @@ function conv_forms(info::StageInfo, limit::Int)
         # The core adds zeros and cuts results as far as a transfer moves what is left. The columns of an
         # image that the result needs none of are not loaded, and each of several blocks has its rows whole.
         needed, cut = (W, min(H, last(image))), (width ÷ window, min(height, last(positions)) ÷ window)
-        results = (width ÷ window, height ÷ window, C, N)
-        loaded = on_core && whole_words(BFloat16, (needed..., Cp, G), info.size[1]) ? needed : image
-        stored = on_core && whole_words(info.out, (cut..., Co, G), results) ? cut : positions .÷ window
+        # The arrays, padded to whole tiles.
+        images(loaded) = (max.((W, H), loaded)..., Cin, max(N, G))
+        results(stored) = (max(width ÷ window, stored[1]), max(height ÷ window, blocks * stored[2]), C, max(N, G))
+        loaded = on_core && whole_words(BFloat16, (needed..., Cp, G), images(needed)) ? needed : image
+        stored = on_core && whole_words(info.out, (cut..., Co, G), results(cut)) ? cut : positions .÷ window
         on_core && loaded == image && stored == positions .÷ window && return nothing
-        whole_words(BFloat16, (loaded..., Cp, G), info.size[1]) && whole_words(info.out, (stored..., Co, G), results) || return nothing
+        whole_words(BFloat16, (loaded..., Cp, G), images(loaded)) && whole_words(info.out, (stored..., Co, G), results(stored)) || return nothing
         # All kernels in one tile are loaded with a word more, and so are the arguments of all channels.
         whole = Cp == Cin && Co == C
         whole || whole_words(BFloat16, (KW, KH, Cp, Co), info.size[2]) || return nothing
         Co == C || iseven(Co) || isempty(info.arguments) || return nothing
         read = whole && isodd(K * C) ? C + 1 : Co
-        images, weights, result = prod(loaded) * Cp * G * 2, K * read * 2, G * prod(stored) * Co * sizeof(info.out)
-        max(images, weights, result) <= limit || return nothing
+        image_bytes, weights, result = prod(loaded) * Cp * G * 2, K * read * 2, G * prod(stored) * Co * sizeof(info.out)
+        max(image_bytes, weights, result) <= limit || return nothing
         # Two objects of what comes in and one of the results, and the patches and their sums.
-        bytes = 2 * (images + weights) + result + M * (K * 2 + Co * 4)
+        bytes = 2 * (image_bytes + weights) + result + M * (K * 2 + Co * 4)
         # The images with their zeros, or in the other order, and the results that are cut, or in the other order.
         (G > 1 || loaded != image) && (bytes += prod(image) * Cp * G * 2)
         (G > 1 || stored != positions .÷ window) && (bytes += M ÷ window^2 * Co * sizeof(info.out))
