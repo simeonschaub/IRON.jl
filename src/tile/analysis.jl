@@ -128,7 +128,11 @@ struct TileView
     length::Int
     within::Int
     line::String
+    # Whether it is only read. The cores compute points past the end of a small grid
+    # (see `grid_reach`), whose results nothing takes: these may read anything.
+    read::Bool
 end
+TileView(offset::Affine, length::Int, within::Int, line::String; read::Bool = false) = TileView(offset, length, within, line, read)
 
 # The loads and stores of a kernel in the order it makes them, as a tree: the
 # accesses of a loop are in a `LoopNode`, and those under a condition that is
@@ -326,6 +330,8 @@ function affine_value(r::KernelReader, v::RegionIR.Value)
         return a isa String ? a : a * -1
     elseif f in WIDENINGS
         return affine(r, args[end])
+    elseif f === part_start
+        return affine(r, args[1])
     end
     return "the result of `$(latest_string(f))`"
 end
@@ -549,6 +555,10 @@ function fold_integers!(ir::RegionIR.IR)
     RegionIR.walk(op -> is_call(ir, op) && push!(ops, op), ir)
     for op in ops
         f = called(ir, op)
+        if (f === vwindow || f === vhalf) && (whole = unshifted(ir, op)) !== nothing
+            RegionIR.replace_uses!(ir, RegionIR.result(ir, op) => whole)
+            continue
+        end
         (f isa Core.IntrinsicFunction || f in HOST_FUNCTIONS) || continue
         results = RegionIR.results(ir, op)
         (length(results) == 1 && (T = RegionIR.type(ir, only(results)); T isa DataType && T <: Integer)) || continue
@@ -561,8 +571,25 @@ function fold_integers!(ir::RegionIR.IR)
         end
         value isa T && RegionIR.replace_uses!(ir, only(results) => RegionIR.Literal(value))
     end
+    # The lanes that nothing reads now. Inference does not know that an intrinsic has no effect.
+    for op in reverse(ops)
+        called(ir, op) in (vwindow, vjoined, vhalf, vload) && isempty(RegionIR.uses(ir, RegionIR.result(ir, op))) && RegionIR.erase!(ir, op)
+    end
     RegionIR.dce!(ir)
     return ir
+end
+
+# The lanes that `op`, a `vwindow` or a `vhalf`, gives as they are: of a part of a tile that starts
+# with a vector, or the first half of two vectors that were joined. `nothing` for others.
+function unshifted(ir::RegionIR.IR, op::RegionIR.Op)
+    args = RegionIR.operands(ir, op, :args)
+    if called(ir, op) === vwindow
+        return constant_operand(ir, last(args)) == 0 ? first(args) : nothing
+    end
+    constant_operand(ir, last(args)) === Val(1) && first(args) isa RegionIR.Value || return nothing
+    joined = RegionIR.defining_op(ir, first(args))
+    (joined === nothing || !is_call(ir, joined) || called(ir, joined) !== vjoined) && return nothing
+    return first(RegionIR.operands(ir, joined, :args))
 end
 
 """
@@ -604,6 +631,7 @@ function tile_kernel_ir(@nospecialize(f), @nospecialize(argtypes); splice = noth
     check_region_owners(ir)
     RegionIR.batch!(ir) do
         convert_calls!(ir)
+        drop_fills!(ir)
         insert_in_place!(ir; computed = true)
         fuse_broadcasts!(ir)
         insert_in_place!(ir)
@@ -665,6 +693,20 @@ function tile_kernel(@nospecialize(f), @nospecialize(argtypes); splice = nothing
             # A constant offset is checked as the core is compiled.
             (offset isa Affine && !is_constant(offset) && T isa DataType && T <: Tile && S isa DataType && S <: Tile) &&
                 push!(views, TileView(offset, length(T), length(S), kernel_line(ir, op)))
+        elseif called(ir, op) === part_start
+            args = collect(Any, RegionIR.operands(ir, op, :args))
+            n, of, d = (val_of(constant_operand(ir, a)) for a in args[2:4])
+            offset = affine(reader, args[1])
+            if offset isa Affine
+                push!(views, TileView(offset, n, of, kernel_line(ir, op); read = true))
+            else
+                push!(
+                    reader.problems,
+                    "the start in dimension $d of the part of a tile at $(kernel_line(ir, op)) is $offset: it is a sum of constant multiples of \
+                    `nt.bid`s, loop counters and values known when the launch starts, so that a launch checks that the part lies \
+                    within its tile",
+                )
+            end
         elseif k == k"nputile.extract" || k == k"nputile.insert"
             # A part at a computed index: the elements from its first to its last.
             S = RegionIR.type(ir, RegionIR.operand(ir, op, :tile))
@@ -684,10 +726,11 @@ function tile_kernel(@nospecialize(f), @nospecialize(argtypes); splice = nothing
                 break
             end
             if !any(i -> i isa String, index) && !all(i -> all(is_constant, i), index)
+                shape = part_size(T, S)
                 strides = cumprod([1; collect(Int, size(S))[1:(end - 1)]])
-                spanned = sum((size(T)[d] - 1) * strides[d] for d in eachindex(index)) + 1
+                spanned = sum((shape[d] - 1) * strides[d] for d in eachindex(index)) + 1
                 for choice in Iterators.product(index...)
-                    offset = sum((i - Affine(1)) * (size(T)[d] * strides[d]) for (d, i) in enumerate(choice))
+                    offset = sum((i - Affine(1)) * (shape[d] * strides[d]) for (d, i) in enumerate(choice))
                     push!(views, TileView(offset, spanned, length(S), kernel_line(ir, op)))
                 end
             end
@@ -1100,7 +1143,7 @@ function plan_launch(kernel::TileKernel; sizes, grid, integers = (), reach = gri
         )
     end
     check_ends(mappings)
-    check_views(env, reach, trips)
+    check_views(env, grid, reach, trips)
     # Every grid point stores its own tiles, or two cores would write the same elements.
     for m in mappings
         m.access.kind === :store || continue
@@ -1116,13 +1159,14 @@ function plan_launch(kernel::TileKernel; sizes, grid, integers = (), reach = gri
 end
 
 # Check that the views of the kernel of `env` with computed offsets lie within
-# their tiles for every grid point of `reach` and every iteration of the loops.
+# their tiles for every grid point of `reach`, those that are only read for every
+# one of `grid`, and every iteration of the loops.
 # A loop that takes no tile has its iterations from the launch's values too.
-function check_views(env::LaunchValues, reach::Dims, trips::Dict{Int, Int})
+function check_views(env::LaunchValues, grid::Dims, reach::Dims, trips::Dict{Int, Int})
     kernel = env.kernel
     trips = copy(trips)
     for view in kernel.views
-        span(v, c) = v isa LaunchValue ? (n = Int(launch_value(env, v.value)); (n, n)) : variable_range(v, reach, trips, c)
+        span(v, c) = v isa LaunchValue ? (n = Int(launch_value(env, v.value)); (n, n)) : variable_range(v, view.read ? grid : reach, trips, c)
         loops = Int[v.loop for v in keys(view.offset.terms) if v isa LoopCounter]
         for l in loops
             haskey(trips, l) || (trips[l] = loop_trips(env, kernel.loops[l]))

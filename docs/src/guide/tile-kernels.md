@@ -206,7 +206,7 @@ its arguments as they are.
 | [`nt.muladd_rounded`](@ref)`(a, b, c; shift)` | `c + a * b / 2^shift` for `Int8` matrices, with sums of `Int8` or `Int16` that every call rounds and limits: larger tiles for large products, at the cost of exactness |
 | [`nt.bfp16`](@ref)`(a; dims)` | a `BFloat16` matrix rounded to block floating point, a factor of products that are several times as fast and off by about 1% (see [Products in block floating point](@ref)) |
 | `a * b` | the product of a `BFloat16` matrix and a matrix or a vector, as `BFloat16` |
-| `f.(a, b, ...)` | a broadcast. Operands are tiles of the result's shape, of one column, of one row, or numbers. A number takes the element type of the tile it is with: `t .* 2.0f0` of a `BFloat16` tile is `BFloat16` |
+| `f.(a, b, ...)` | a broadcast. Operands are tiles of the result's shape, of one column, of one row, or numbers. A number takes the element type of the tile it is with: `t .* 2.0f0` of a `BFloat16` tile is `BFloat16`. The result has a multiple of 16 rows, or one row, whose elements are computed one by one if they fill no whole vectors |
 | `a + b`, `a - b`, `-a`, `a * s`, `a / s`, `map(f, a, b...)` | the broadcast each is, for a number `s` |
 | `T.(a)`, `convert(Tile{T}, a)` | the elements converted |
 | [`nt.rsqrt`](@ref)`.(a)` | `1 / sqrt(x)` of `Float32` elements |
@@ -216,7 +216,7 @@ its arguments as they are.
 | [`layernorm`](@ref)`(a)` | of whole columns |
 | [`nt.extract`](@ref)`(a, index, shape)` | the part of `a` of the constant `shape` at `index`, which counts parts of that shape from 1 |
 | [`nt.insert`](@ref)`(a, index, value)` | `a` with that part replaced by `value` |
-| [`nt.extract`](@ref)`(a, index, shape; step)` | a part whose index counts steps of `step` elements, so that parts overlap or start at any row: an operand of broadcasts |
+| [`nt.extract`](@ref)`(a, index, shape; step)` | a part whose index counts steps of `step` elements, so that parts overlap or start at any row: a broadcast reads it where it is, anything else a copy |
 | `reshape(a, dims...)` | the tile in another shape |
 
 The functions that a broadcast can apply are those that work on vectors
@@ -239,8 +239,27 @@ memory of `acc`. `nt.extract` gives a part where it is in its tile, and
 `nt.insert` into a tile that is not used afterwards writes into it, and a
 broadcast that is only inserted is computed in the part it is inserted into,
 also where that part is rows of the tile, which are not contiguous.
+A tile that a kernel makes to put parts into starts as `zeros`:
+
+```julia
+columns = zeros(BFloat16, M, N)
+for j in 1:N
+    columns = nt.insert(columns, (1, j), column(j))
+end
+```
+
+A core writes these zeros only if something may read one of them: where every
+element is replaced before, which the compiler finds for loops with constant
+ranges, the tile starts without contents.
 The report of [`IRON.@device_code_tiles`](@ref) names every copy a core does
-make, and the line that makes it necessary.
+make and the line that makes it necessary, and every tile that is filled.
+
+**Copy rows in multiples of 16 bytes.** A core loads and stores 16 bytes or
+more at a time, which is 8 rows of `BFloat16`. A part at a `step` that is
+copied, and rows that `nt.insert` copies into a taller tile, go in vectors if
+they are multiples of that, the first in a tile whose rows are a multiple of 64
+bytes. Others go an element at a time, at 8 to 10 cycles each, and the report
+says so with the line and the number of elements.
 
 **Broadcasts that follow each other are one loop.** A kernel may name its
 intermediate results:
@@ -259,7 +278,7 @@ tiles, numbers, parts and `nt.insert` of their results between them, so the
 two halves of a tile may be written as they read best:
 
 ```julia
-both = nt.insert(nt.insert(nt.Tile{Float32}(undef, 2R, C), (1, 1), a .+ b), (2, 1), (a .- b) .* w)
+both = nt.insert(nt.insert(zeros(Float32, 2R, C), (1, 1), a .+ b), (2, 1), (a .- b) .* w)
 ```
 
 is one loop that stores every vector where it belongs in `both`. An operand
@@ -282,7 +301,10 @@ a vector at a time: those of the second dimension of a tile whose first is a
 multiple of 16 (32 or 16 for `BFloat16`, 32 for `Int16`, 64 for `Int8`), and
 of any dimension after it. Neighbors, as the two rows of `reshape(t, 2, :)`, are
 combined by a shuffle of each two vectors, once for every factor of two;
-a whole column is folded to one vector first. Anything else, as three
+a whole column is folded to one vector first. Pieces of another size are taken
+out of the vectors they lie in and put one after the other if at most eight
+of them fill whole registers, as four of 24 `BFloat16` do, and all results
+together are a multiple of 16 bytes. Anything else, as three
 neighbors, is copied an element at a time to where a vector holds it, at 8 to
 10 cycles each. So the largest of every 2 x 2 positions of `values`, `R`
 positions by `H` rows by `C` channels with `R` a multiple of 16, is
@@ -602,11 +624,11 @@ Julia's functions that change an array also change a tile: `dest .= f.(a)`,
 
 !!! warning "Allowed for now, and discouraged"
     Changing a tile in place may be restricted in a future version. Prefer
-    the value forms (`dest = f.(a)`, `c = muladd(a, b, c)`, `fill(x, dims...)`):
-    they cost nothing extra where an operand is not used afterwards. A
-    function of your own that changes a tile can start from `copy(tile)`,
-    which a core does not copy either where `tile` is not used afterwards:
-    `attend_block` of `examples/tile_attention.jl` is written that way.
+    the value forms (`dest = f.(a)`, `c = muladd(a, b, c)`, `fill(x, dims...)`,
+    `t = nt.insert(t, (i, j), x)`): they cost nothing extra where an operand
+    is not used afterwards. A function of your own that changes a tile can
+    start from `copy(tile)`, which a core does not copy either where `tile` is
+    not used afterwards.
 
 ## Differences from cuTile.jl
 

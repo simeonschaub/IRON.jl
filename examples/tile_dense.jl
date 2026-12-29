@@ -72,7 +72,7 @@ plus_bias(sums::Tile, bias::Tile) = BFloat16.(sums .+ Float32.(bias))
 # With the result left in `Float32`, for logits.
 plus_bias_sums(sums::Tile, bias::Tile) = sums .+ Float32.(bias)
 # For the kernels with a residual: a function of the sums and the residual.
-plus_residual(sums::Tile, residual::Tile) = BFloat16.(sums .+ Float32.(residual))
+plus_residual(sums, residual) = BFloat16.(sums .+ Float32.(residual))
 
 """
     normalized(tile) -> Tile{BFloat16}
@@ -90,31 +90,22 @@ subtracted, divided by `sqrt(variance + eps)`. What a dense kernel takes as
     # `Float32` is kept.
     for j in 1:N
         total = zero(V)
-        for b in 0:(M ÷ LANES - 1)
-            total = total + V(vload(Vec{LANES, BFloat16}, x, b * LANES + 1, j))
+        for i in 1:LANES:M
+            total = total + V(vload(Vec{LANES, BFloat16}, x, i, j))
         end
         mean = IRON.reduce_lanes(+, total) * share
         squares = zero(V)
-        for b in 0:(M ÷ LANES - 1)
-            centered = V(vload(Vec{LANES, BFloat16}, x, b * LANES + 1, j)) - mean
+        for i in 1:LANES:M
+            centered = V(vload(Vec{LANES, BFloat16}, x, i, j)) - mean
             squares = squares + centered * centered
         end
         scale = IRON.inverse_sqrt(IRON.reduce_lanes(+, squares) * share + Float32(eps))
-        for b in 0:(M ÷ LANES - 1)
-            centered = V(vload(Vec{LANES, BFloat16}, x, b * LANES + 1, j)) - mean
-            vstore!(Vec{LANES, BFloat16}(centered * scale), out, b * LANES + 1, j)
+        for i in 1:LANES:M
+            centered = V(vload(Vec{LANES, BFloat16}, x, i, j)) - mean
+            vstore!(Vec{LANES, BFloat16}(centered * scale), out, i, j)
         end
     end
     return out
-end
-
-# The `tm` rows of `t` after its first `before`, copied to a tile.
-@inline function tile_rows(t::Tile{T, Tuple{M, N}}, before::Int, ::Val{tm}) where {T, M, N, tm}
-    rows = Tile{T}(undef, tm, N)
-    for j in 1:N, b in 0:(tm ÷ LANES - 1)
-        vstore!(vload(Vec{LANES, T}, t, before + b * LANES + 1, j), rows, b * LANES + 1, j)
-    end
-    return rows
 end
 
 # --- the kernels ----------------------------------------------------------------------------
@@ -188,7 +179,7 @@ function dense_parts!(y, wb, x, r, f::F, parts::Int, tiles) where {F}
     tm, tn, Kp, M = tiles
     i = nt.bid(1)
     for j in 1:nt.num_tiles(x, 2, (Kp, tn))
-        residual = tile_rows(nt.load(r, (1, j), (M, tn)), (i - 1) * tm, Val(tm))
+        residual = nt.extract(nt.load(r, (1, j), (M, tn)), (i, 1), (tm, tn); step = (tm, tn))
         sums = zeros(Float32, tm, tn)
         for p in 1:parts
             w, bias = unpack(nt.load(wb, (1, (p - 1) * (M ÷ tm) + i), (tm * Kp + tm, 1)), tm, Kp)
@@ -225,7 +216,7 @@ function dense_columns_parts!(y, wb, x, r, f::F, parts::Int, tiles) where {F}
         end
     end
     for i in 1:nt.num_tiles(y, 1, (tm, tn))
-        nt.store(y, (i, j), f(nt.extract(sums, (1, i), (tm, tn)), tile_rows(residual, (i - 1) * tm, Val(tm))))
+        nt.store(y, (i, j), f(nt.extract(sums, (1, i), (tm, tn)), nt.extract(residual, (i, 1), (tm, tn); step = (tm, tn))))
     end
     return nothing
 end
