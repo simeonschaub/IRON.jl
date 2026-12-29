@@ -443,6 +443,32 @@ for (f, float_kind, int_kind) in ((:vreduce_add, "add", "add"), (:vreduce_max, "
     end
 end
 
+# `c + x * y` of `BFloat16` lanes, added in `Float32` and rounded once. A core multiplies
+# 32 lanes and adds them to an operand that it loads widened in every cycle.
+function short_fma!(kc::KernelContext, block::IR.Block, R, x::IR.Value, y::IR.Value, c::IR.Value)
+    wide = mlir_type(kc.ctx, Vec{lanes(R), Float32})
+    x, y, c = (push_result!(block, arith.extf(v; out = wide, location = loc(kc.ctx))) for v in (x, y, c))
+    sum = push_result!(block, vector.fma(x, y, c; result = wide, location = loc(kc.ctx)))
+    return push_result!(block, arith.truncf(sum; out = mlir_type(kc.ctx, R), location = loc(kc.ctx)))
+end
+has_short_fma(R) = eltype(R) === BFloat16 && lanes(R) in (16, 32)
+
+# `a + b`, or `a - b` for a `sign` of -1, as `short_fma!` of a product among the operands,
+# or of one with one: the unit's adder gives the same bits, for 16 lanes every other cycle.
+# A product that is added has to stay one operation with the sum, as mlir-aie makes one of
+# `arith.mulf` and `arith.addf`: rounded first, it would give other bits.
+function short_sum!(kc::KernelContext, block::IR.Block, R, a::IR.Value, b::IR.Value, sign::Int)
+    is_product(v) = sign == 1 && IR.is_op_res(v) && IR.name(IR.op_owner(v)) == "arith.mulf"
+    is_product(a) && ((a, b) = (b, a))
+    is_product(b) && return short_fma!(kc, block, R, IR.operand(IR.op_owner(b), 1), IR.operand(IR.op_owner(b), 2), a)
+    unit = push_result!(
+        block, vector.broadcast(
+            lookup!(kc, block, BFloat16(sign)); vector = mlir_type(kc.ctx, R), location = loc(kc.ctx)
+        )
+    )
+    return short_fma!(kc, block, R, b, unit, a)
+end
+
 # Elementwise vector arithmetic is `arith` over a vector type, not a separate
 # dialect: `arith.mulf %a, %b : vector<8xf32>` is what convert-vector-to-aievec
 # turns into an `aievec.mul_elem`.
@@ -471,6 +497,7 @@ for (f, name, float_op, int_op, unsigned_op) in (
         )
         builder = T <: AbstractFloat ? $float_op : T <: Unsigned ? $unsigned_op : $int_op
         a, b = (lookup!(kc, block, o) for o in ops)
+        $(f in (:vadd, :vsub)) && has_short_fma(R) && return short_sum!(kc, block, R, a, b, $(f === :vsub ? -1 : 1))
         result = mlir_type(kc.ctx, R)
         # The vector unit compares integers a register at a time. The core compiler would take the
         # lanes of a half or a quarter of one apart, so a register is compared that has them repeatedly.
@@ -676,6 +703,7 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vfma), 
         end
         return c
     end
+    has_short_fma(T) && return short_fma!(kc, block, T, a, b, c)
     eltype(T) <: AbstractFloat && return fma(a, b, c)
     # vector.fma is floating-point only, so an integer multiply-accumulate is
     # spelled out. The two ops fuse again downstream.

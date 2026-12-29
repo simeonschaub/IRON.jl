@@ -702,6 +702,18 @@ if npu_present()
                 got = reduce(vcat, only(on_lanes(((x, y) -> f(x),), N, part, part)) for part in map(collect, Iterators.partition(x, 1024)))
                 @test places(got, exact, x, low, high) < 1
             end
+            # Sums are the nearest `BFloat16`, but that a subnormal number moves one by up to `floatmin`.
+            sums = ((x, y) -> x + y, (x, y) -> x - y, (x, y) -> muladd(x, y, x))
+            numbers = filter(v -> !(2.0f0^60 < abs(v) < Inf32), reinterpret(BFloat16, UInt16.(0:65535)))
+            some = rand(Xoshiro(3), numbers, 1024)
+            for other in (rand(Xoshiro(4), numbers, 1024), -some, filter(issubnormal, numbers)[1:128], BFloat16[0, -0.0, Inf, -Inf, NaN, 1, -1, 2])
+                other = repeat(other, 1024 ÷ length(other))
+                for N in (16, 32), (got, f) in zip(on_lanes(sums, N, some, other), sums)
+                    want = BFloat16.(f.(Float32.(some), Float32.(other)))
+                    off = [any(issubnormal, (x, y, w)) ? floatmin(BFloat16) : zero(w) for (x, y, w) in zip(some, other, want)]
+                    @test all(isnan(w) ? isnan(g) : g == w || abs(g - w) <= o for (g, w, o) in zip(got, want, off))
+                end
+            end
             # The approximations of `@fastmath`, in relative terms: a unit in the last place is
             # between 2^-8 and 2^-7 of the value.
             for N in (16, 32), (f, exact, limit, error) in (

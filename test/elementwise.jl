@@ -186,6 +186,16 @@ function lanewise(f, ::Type{T}, N::Int, ::Type{O} = T) where {T, O}
 end
 
 @testset "functions of the lanes of a vector" begin
+    @testset "sums of `BFloat16` lanes are products with one" begin
+        for f in (x -> x + x, x -> x - 2, x -> muladd(x, x, x), x -> muladd(x, 2, 1)), N in (16, 32)
+            ir = lanewise(f, BFloat16, N)
+            @test count("vector.fma", ir) == 1
+            @test count(r"arith\.(addf|subf|mulf)", ir) == 0
+        end
+        # A product among the operands is added without being rounded first.
+        ir = lanewise(x -> 3x + x, BFloat16, 32)
+        @test count("vector.fma", ir) == 1 && count("arith.truncf", ir) == 1
+    end
     @testset "powers are products" begin
         # A square is one product: eight multiply-accumulates of `Float32` lanes.
         for f in (x -> x^2, abs2, x -> x * x)
