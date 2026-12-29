@@ -317,7 +317,7 @@ function stage_forms(planning, info::StageInfo, limit::Int, common)
     M, K, N = info.size
     f = product_function(info)
     TA === TB === BFloat16 && return dense_forms(planning, M, K + isodd(K), N, f, limit, common; alone = false)
-    return typed_forms(planning, TA, TB, M, K, N, f, limit, common; out = sizeof(info.out))
+    return typed_forms(planning, TA, TB, M, K, N, f, limit, common; out = sizeof(info.out), info.turned)
 end
 
 # The seconds that the launch of `calls` takes by the estimate.
@@ -353,7 +353,7 @@ function stage_bound(planning, info::StageInfo, forms::Vector{DenseForm})
     M, K, N = info.size
     TA === TB === BFloat16 && (K += isodd(K))
     return minimum(((form, rows) for form in forms for rows in (false, true)); init = Inf) do (form, rows)
-        dense_time(planning, form, M, K, N, TA, TB; rows, out = sizeof(info.out), sums = product_function(info) === nothing)
+        dense_time(planning, form, M, K, N, TA, TB; rows, out = sizeof(info.out), sums = product_function(info) === nothing, info.turned)
     end
 end
 

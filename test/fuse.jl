@@ -892,6 +892,14 @@ end
         # Else the forms are those of launches that all send their weights.
         @test pays || all_forms == of_bytes(dims...; planning = sending)
     end
+    # Weights that are stored turned are read in the rows of a tile: those of 64 rows and 128
+    # columns in half as many runs of bytes.
+    let dims = (4096, 1024, 512), wide = IRON.DenseForm(64, 32, 128, :groups, 128, 1024), square = IRON.DenseForm(64, 128, 64, :groups, 64, 512)
+        seconds(form, turned; planning = IRON.Planning()) = IRON.dense_time(planning, form, dims..., Int8, Int8; turned)
+        @test seconds(wide, true) < seconds(wide, false) && seconds(square, true) == seconds(square, false)
+        sent(turned) = IRON.groups_time(IRON.Planning(), wide, dims..., 4; kept = false, turned)
+        @test sent(true) < 0.9 * sent(false)
+    end
     # A transfer goes at most 4 MB from one column to the next.
     function tall(M)
         left, right = host(Int8, M, 8), host(Int8, 8, 1)

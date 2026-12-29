@@ -168,15 +168,16 @@ operand_bytes(::Type{T}) where {T} =
     is_grouped(T) ? chunk_rows(T, BAND_ROWS) / (2 * BAND_ROWS * chunk_columns(T, BAND_ROWS)) : sizeof(T) / 2
 
 """
-    typed_forms(planning, TA, TB, M, K, N, f, limit, common = nothing; out = 4, beside = false) -> Vector{DenseForm}
+    typed_forms(planning, TA, TB, M, K, N, f, limit, common = nothing; out = 4, beside = false, turned = false) -> Vector{DenseForm}
 
 The forms of [`dense_forms`](@ref) for weights of `TA` and an `x` of `TB` that
 are not both `BFloat16`: in low precision, of which a tile is whole runs of
 $UNIT_LANES codes, or whole chunks (see [`nt.QuantizedTileArray`](@ref)), or
 `Int8`, of which a tile is whole blocks of 8x8. The parts of the weights do not
-overlap. An element of the result takes `out` bytes.
+overlap. An element of the result takes `out` bytes, and the weights may be stored
+`turned`, as those of `A' * B` are.
 """
-function typed_forms(planning, ::Type{TA}, ::Type{TB}, M::Int, K::Int, N::Int, f, limit::Int, common = nothing; out::Int = 4, beside::Bool = false) where {TA, TB}
+function typed_forms(planning, ::Type{TA}, ::Type{TB}, M::Int, K::Int, N::Int, f, limit::Int, common = nothing; out::Int = 4, beside::Bool = false, turned::Bool = false) where {TA, TB}
     override = planning.options.form
     override === nothing || return DenseForm[override]
     forms = DenseForm[]
@@ -214,7 +215,7 @@ function typed_forms(planning, ::Type{TA}, ::Type{TB}, M::Int, K::Int, N::Int, f
         if !is_grouped(TB) && has_reductions(f) && !draft && M <= wanted && cld(N, tn) >= CORE_ROWS * tile_columns(planning)
             add!(wanted, tn, whole, :spread)
         end
-        return sort!(forms; by = form -> dense_time(planning, form, M, K, N, TA, TB; out, sums = f === nothing), alg = MergeSort)
+        return sort!(forms; by = form -> dense_time(planning, form, M, K, N, TA, TB; out, sums = f === nothing, turned), alg = MergeSort)
     end
     for tm in typed_heights(TA, M, f)
         parts = typed_parts(TA, TB, K, tm)
@@ -234,10 +235,10 @@ function typed_forms(planning, ::Type{TA}, ::Type{TB}, M::Int, K::Int, N::Int, f
             end
         end
     end
-    seconds(form) = dense_time(planning, form, M, K, N, TA, TB; out, sums = f === nothing, beside)
+    seconds(form) = dense_time(planning, form, M, K, N, TA, TB; out, sums = f === nothing, beside, turned)
     # Ordered as if every launch sent its weights.
     sending = with_tiles(planning; keep = false)
-    seconds_sent(form) = dense_time(sending, form, M, K, N, TA, TB; out, sums = f === nothing, beside)
+    seconds_sent(form) = dense_time(sending, form, M, K, N, TA, TB; out, sums = f === nothing, beside, turned)
     sort!(forms; by = seconds_sent, alg = MergeSort)
     (isempty(forms) || !(TA === TB === Int8)) && return forms
     # A form with a memory tile that holds tiles of `x` goes right before the one
@@ -255,7 +256,7 @@ function typed_forms(planning, ::Type{TA}, ::Type{TB}, M::Int, K::Int, N::Int, f
     # Where the form that comes first if every launch sends its weights is one of them, keeping
     # them is a gain on that. Else the best of each are compared by the same estimate.
     best = first(sent)
-    over_rows_time(form, keeps) = groups_time(planning, form, M, K, N, out; kept = keeps, beside)
+    over_rows_time(form, keeps) = groups_time(planning, form, M, K, N, out; kept = keeps, beside, turned)
     pays = best in kept || !alone_over_rows(planning, best, M, N) || best.kind !== :groups ||
         over_rows_time(first(kept), true) * (1 + HOLD_GAIN) < over_rows_time(best, false)
     return pays ? DenseForm[kept; filter(!in(kept), sent)] : sent

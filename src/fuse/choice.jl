@@ -268,7 +268,7 @@ The forms of tile kernels for `product`, in the order in which they are tried
 function product_forms(planning, product::ProductStage, limit::Int, common = nothing; alone::Bool = true)
     (TA, TB), (M, K, N), f = product.operands, product.size, product.f
     forms = TA === TB === BFloat16 ? dense_forms(planning, M, K, N, f, limit, common; alone) :
-        typed_forms(planning, TA, TB, M, K, N, f, limit, common; out = sizeof(product.out), product.beside)
+        typed_forms(planning, TA, TB, M, K, N, f, limit, common; out = sizeof(product.out), product.beside, product.turned)
     # The results of a shared design's kernels are whole objects of their
     # stream (see `out_object_bytes`): a tile of results of `Float32` has no
     # more bytes than one of the `BFloat16` results of the tallest bands, with
@@ -298,7 +298,7 @@ function padded_time(planning, product::ProductStage, pass, form)
         xs = form.Kp * loaded_columns(form.tn, form.Kp) * sizeof(BFloat16)
         padding += cld(M, form.tm) * dense_parts(form, K) * cld(N * form.Kp * sizeof(BFloat16), xs) * max(0, passed - xs)
     end
-    return dense_time(planning, form, M, K, N, TA, TB; out = sizeof(product.out), sums = f === nothing, product.beside) + padding / (STREAM_RATE * sizeof(BFloat16))
+    return dense_time(planning, form, M, K, N, TA, TB; out = sizeof(product.out), sums = f === nothing, product.beside, product.turned) + padding / (STREAM_RATE * sizeof(BFloat16))
 end
 
 """
@@ -332,7 +332,7 @@ function product_call(planning, product::ProductStage, form)
     kernel = fused_kernel(planning, flat_template(dense_template(form, K), types)..., f)
     (kernel !== nothing && launch_takes(planning, kernel)) || return nothing
     roles = Any[product.roles..., map(RegionIR.Literal, counts)...]
-    seconds(strips) = map(rows -> dense_time(planning, form, M, K, N, TA, TB; rows, out = sizeof(product.out), sums = f === nothing, strips, product.beside), (false, true))
+    seconds(strips) = map(rows -> dense_time(planning, form, M, K, N, TA, TB; rows, out = sizeof(product.out), sums = f === nothing, strips, product.beside, product.turned), (false, true))
     return FusedStage(
         kernel, dense_grid(form, M, N, tile_columns(planning)), append!(roles, eachindex(product.arguments)), product.sizes;
         seconds = seconds(true), apart = seconds(false),
