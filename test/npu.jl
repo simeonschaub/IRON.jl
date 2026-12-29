@@ -771,6 +771,12 @@ if npu_present()
             @test run_on_npu(sums_columns!, a, fill(Int32(32), 16), Tile{Int32, Tuple{32}}) == vec(sum(a; dims = 2))
         end
 
+        @testset "loops that carry pointers" begin
+            a, b = reshape(Int32.(1:256), 64, 4), reshape(Int32.(1000 .+ 3 .* (1:256)), 64, 4)
+            b[1, 1] = 3
+            @test run_on_npu(walks_tiles!, a, b, Tile{Int32, Tuple{64, 8}}) == walked_tiles(a, b)
+        end
+
         @testset "subtracting a widened vector" begin
             # Small integers: aligning either operand to the other drops no
             # bits, so the core's adder, which does not round correctly, is

@@ -103,6 +103,7 @@ include("device/transcendental.jl")
 include("device/transcendental_bf16.jl")
 include("compiler/compiler.jl")
 include("compiler/intrinsics.jl")
+include("compiler/pointers.jl")
 include("compiler/aiecc.jl")
 
 include("stream.jl")

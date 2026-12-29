@@ -108,8 +108,8 @@ its subscripts, with the same rules for the address.
 
 A load and a step of its address by a constant are one instruction of a core. The compiler
 of the cores finds that in a loop that carries a cursor, and not in one that computes
-subscripts, which are integers of 64 bits: a loop over the products of blocks of `Int8`
-is 4 cycles for 4 products with cursors, and 11 with subscripts.
+subscripts. For subscripts that are linear in the counter of a loop IRON makes the pointers
+(see `src/compiler/pointers.jl`), so a cursor is for an address that is stepped in any other way.
 """
 struct Cursor{T}
     # Never read; present for the same reason as `Vec`'s field.
