@@ -44,9 +44,10 @@ A product of up to `STRIP_STEPS` steps whose sums start at zero has no such loop
 are written out, and the core overlaps those for some sums with those for the next. A product
 of tiles of 64 x 64 takes 650 cycles so, and 1120 where zeros are written, read and added to.
 """
-@inline mac_strips!(c::Tile, a::Tile, b::Tile) = mac_strips!(c, a, b, Val(false))
-@inline mac_strips!(c::Tile, a::Tile, b::Tile, turned::Val, shift::Val = Val(nothing)) = mac_strips!(c, a, b, turned, shift, Val(false))
-@generated function mac_strips!(c::Tile{S, Tuple{M, N}}, a::Tile{Int8, Tuple{P, Q}}, b::Tile{Int8, Tuple{K, N}}, ::Val{Turned}, ::Val{Shift}, ::Val{Fresh}) where {S, M, N, K, P, Q, Turned, Shift, Fresh}
+@generated function mac_strips!(
+        c::Tile{S, Tuple{M, N}}, a::Tile{Int8, Tuple{P, Q}}, b::Tile{Int8, Tuple{K, N}},
+        ::Val{Turned} = Val(false), ::Val{Shift} = Val(nothing), ::Val{Fresh} = Val(false),
+    ) where {S, M, N, K, P, Q, Turned, Shift, Fresh}
     (Turned ? (Q, P) : (P, Q)) == (M, K) || error("IRON: a product of $M x $N in strips has no factor of $P x $Q, and one of $K x $N")
     MB, NB, KB = M ÷ 8, N ÷ 8, K ÷ 8
     (iseven(MB) && (M, N, K) == 8 .* (MB, NB, KB)) ||
@@ -123,9 +124,9 @@ of tiles of 64 x 64 takes 650 cycles so, and 1120 where zeros are written, read 
             end
         end
     end
-    # A last column of blocks, or the only one, is computed on its own. In a loop over columns the core
-    # starts on the next sums before it has stored the last ones, and has registers for five sums: where
-    # both take few cycles, in a short product, two at a time leave room for that.
+    # A last column of blocks, or the only one, is computed on its own. Four sums with every step written
+    # out need more vector registers than a core has, which then keeps some on the stack, so a short
+    # product computes two at a time.
     pairs = Fresh && KB <= STRIP_STEPS && NB > 2 ? 0 : NB ÷ 2
     single = pairs == 0 && NB > 1 || MB % 4 != 0 ? 2 : 4
     return quote

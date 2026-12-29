@@ -215,8 +215,8 @@ says of each tile with a part replaced (`nputile.insert`) whether the part's
 elements are copied there: not where they are computed in it. `strips` has the
 operations on tiles that are in strips of 8 rows (see `strip_uses`), `straight` those
 of them that take the elements as they are in memory (see `straight_accesses`), and `fresh`
-the products that start their sums at zero, with the tiles of zeros that are
-not written for them (see `fresh_sums`).
+for each product that starts its sums at zero the tile of zeros that is
+not written for it (see `fresh_sums`).
 """
 struct CorePlan
     key::UInt
@@ -240,7 +240,7 @@ struct CorePlan
     inserted::Dict{RegionIR.Op, Bool}
     strips::Set{RegionIR.Op}
     straight::Set{RegionIR.Op}
-    fresh::Set{RegionIR.Op}
+    fresh::Dict{RegionIR.Op, RegionIR.Op}
 end
 
 is_tile_type(@nospecialize(T)) = T isa DataType && T <: Tile
@@ -1052,16 +1052,16 @@ function core_plan(kernel::TileKernel, streams::CoreStreams)
 end
 
 """
-    fresh_sums(ir, layout, kept, skipped, strips) -> Set{RegionIR.Op}
+    fresh_sums(ir, layout, kept, skipped, strips) -> Dict{RegionIR.Op, RegionIR.Op}
 
 The products (`nputile.mac`) that are added to a new tile of zeros which nothing
-else uses, as `muladd(a, b, zeros(Float32, M, N))` is, and those tiles. Such a
+else uses, as `muladd(a, b, zeros(Float32, M, N))` is, each with that tile. Such a
 product starts its sums at zero in registers, so the core neither writes the zeros
 nor loads them. The sums are in the memory of the tile (`kept` has the copies that
 are not), and it is made where the product is, not outside a loop around it.
 """
 function fresh_sums(ir::RegionIR.IR, layout::CodeLayout, kept, skipped, strips)
-    fresh = Set{RegionIR.Op}()
+    fresh = Dict{RegionIR.Op, RegionIR.Op}()
     RegionIR.walk(ir) do op
         (RegionIR.kind(ir, op) == k"nputile.mac" && !(op in skipped) && starts_at_zero(ir, op, strips)) || return
         v = RegionIR.operand(ir, op, :c)
@@ -1072,7 +1072,7 @@ function fresh_sums(ir::RegionIR.IR, layout::CodeLayout, kept, skipped, strips)
             if k == k"nputile.tile"
                 fill = RegionIR.operands(ir, made, :fill)
                 value = isempty(fill) ? nothing : constant_operand(ir, only(fill))
-                (value === nothing || !iszero(value) || signbit(value)) || push!(fresh, op, made)
+                (value === nothing || !iszero(value) || signbit(value)) || (fresh[op] = made)
                 return
             elseif k == k"nputile.copy" && !haskey(kept, made)
                 v = RegionIR.operand(ir, made, :tile)
@@ -1525,7 +1525,7 @@ function fill_tile!(kc::KernelContext, block::IR.Block, op::RegionIR.Op, tile::P
     ir = kc.ir
     fill = RegionIR.operands(ir, op, :fill)
     # A product that starts its sums at zero writes all of the tile.
-    (isempty(fill) || op in emitted_plan(kc).plan.fresh) && return nothing
+    (isempty(fill) || op in values(emitted_plan(kc).plan.fresh)) && return nothing
     x = only(fill)
     value = constant_operand(ir, x)
     # The vectors of an infinite constant are written for the core's compiler
@@ -1577,7 +1577,7 @@ function emit_tile_op!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
             shift, coded = is_rounded(coded) ? coded.parameters : (nothing, coded)
             emit_helper!(
                 kc, block, mac_strips!, (RegionIR.type(ir, o) => lookup!(kc, block, o) for o in (c, a, b))...,
-                Val(coded === NPUTile.TransposedTile), Val(shift), Val(op in plan.fresh),
+                Val(coded === NPUTile.TransposedTile), Val(shift), Val(haskey(plan.fresh, op)),
             )
             kc.values[v] = into
             return nothing
@@ -1589,7 +1589,7 @@ function emit_tile_op!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
         emit_helper!(
             kc, block, mac_code!, RegionIR.type(ir, c) => into, RegionIR.type(ir, a) => lookup!(kc, block, a),
             RegionIR.type(ir, B) => lookup!(kc, block, B), work...,
-            Val(RegionIR.attributes(ir, op).coded), Val(mac_rows(ir, op)), (op in plan.fresh ? (Val(true),) : ())...,
+            Val(RegionIR.attributes(ir, op).coded), Val(mac_rows(ir, op)), (haskey(plan.fresh, op) ? (Val(true),) : ())...,
         )
         kc.values[v] = into
     elseif k == k"nputile.extract"

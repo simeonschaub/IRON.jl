@@ -419,7 +419,8 @@ function rounds_strips(ir::RegionIR.IR, op::RegionIR.Op, strips)
     return x in strips && (out in strips || defined_by(ir, out) !== nothing)
 end
 
-# The functions of vectors whose lane `i` comes from the lanes `i` of what they are given.
+# The functions of vectors whose lane `i` comes from the lanes `i` of what they are given. A function
+# that is missing here only makes the loops it is in slower.
 const LANE_FUNCTIONS = (
     vbroadcast, vcast, vsrs, vselect, vfma, vadd, vsub, vmul, vmax, vmin, vand, vor, vxor, vshl, vshr, vlt, veq, vle, vne, vneg,
 )
@@ -466,12 +467,15 @@ function is_straight(ir::RegionIR.IR, nest::LaneLoop, accesses, whole)
     row, column = last(accessed(ir, first(accesses)))
     (counts(row, M, L) && counts(column, N, 1) && all(in((row, column)), counters)) || return false
     all(op -> all(splat(same_operand), zip(last(accessed(ir, op)), (row, column))), accesses) || return false
-    # Nothing else is computed from the counters, and all of it lane by lane.
+    # Nothing else is computed from the counters, and all of it lane by lane, from vectors of the same iteration.
+    inside = Set(op for loop in nest.loops for op in RegionIR.ops(ir, only(RegionIR.regions(ir, loop))))
+    of_iteration(x) = x isa RegionIR.Value ? !(RegionIR.type(ir, x) <: Vec) || defined_by(ir, x) in inside : !(x isa Vec)
+    all(op -> called(ir, op) === vload || of_iteration(first(RegionIR.operands(ir, op, :args))), accesses) || return false
     return all(nest.loops) do loop
         body = only(RegionIR.regions(ir, loop))
         all(RegionIR.ops(ir, body)) do op
             (op == RegionIR.terminator(ir, body) || op in nest.loops || op in accesses) && return true
-            return called(ir, op) in LANE_FUNCTIONS && !any(in(counters), RegionIR.operands(ir, op, :args))
+            return called(ir, op) in LANE_FUNCTIONS && all(x -> !(x in counters) && of_iteration(x), RegionIR.operands(ir, op, :args))
         end
     end
 end

@@ -2226,7 +2226,7 @@ end
         # Sums that start at zero do so in registers, and the zeros are not written. Zeros that
         # something else reads are, and those before a loop.
         F32, B16 = nt.TileArray{Float32, 2}, nt.TileArray{BFloat16, 2}
-        for (S, T, Out) in ((Int32, I8, I32), (Float32, B16, F32)), (how, count) in ((:zeros, 2), (:twice, 2), (:ones, 0), (:read, 0))
+        for (S, T, Out) in ((Int32, I8, I32), (Float32, B16, F32)), (how, count) in ((:zeros, 1), (:twice, 1), (:ones, 0), (:read, 0))
             started = IRON.tile_kernel(TileKernels.started!, Tuple{Out, T, T, typeof(nt.Constant(how)), Type{S}, C})
             @test length(only(IRON.kernels_design([started]).plans).fresh) == count
         end
@@ -2251,7 +2251,7 @@ end
         products = IRON.RegionIR.Op[]
         IRON.RegionIR.walk(op -> string(IRON.RegionIR.kind(ir(plan), op)) == "nputile.mac" && push!(products, op), ir(plan))
         first_one, second = products
-        @test first_one in plan.fresh && !(second in plan.fresh)
+        @test haskey(plan.fresh, first_one) && !haskey(plan.fresh, second)
         @test !IRON.same_plan(plan, first_one, second, Dict())
         @test_throws "Exact sums, of `Int32`, take `muladd(a, b, c)`" rounded(Int32)
         @test_throws "sums of `Int8` or `Int16`" rounded(Float32)
