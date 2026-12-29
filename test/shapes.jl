@@ -66,22 +66,15 @@ end
     # mode that is set before it. Peano builds before 22.0.0+3 set the one for the next `>>`
     # too early, and the narrowing before it then gave other numbers.
     A = Tile{Int32, Tuple{256}}
-    mktempdir() do dir
-        program = kernel_program(shifts_and_limits!, A, A, Tile{Int8, Tuple{256}}; stack_size = 4096)
-        redirect_stdio(() -> IRON.compile(program; workdir = dir, cache = false); stdout = devnull, stderr = devnull)
-        code = only(filter(f -> startswith(f, "peano-opted_") && endswith(f, ".ll"), readdir(dir)))
-        llc = joinpath(IRON.AIE_LLVM_Toolchain_jll.artifact_dir, "bin", "llc")
-        command = `$llc -O2 --march=aie2p --filetype=asm -o $(joinpath(dir, "core.s")) $(joinpath(dir, code))`
-        run(Cmd(command; env = IRON.aiecc().env))
-        mode, found = nothing, Tuple{String, String}[]
-        for line in eachline(joinpath(dir, "core.s"))
-            narrowing = match(r"\bvsrs\.(\dx)", line)
-            narrowing === nothing || push!(found, (narrowing[1], mode))
-            set = match(r"\bcrsrsmode, #(\d)", line)
-            set === nothing || (mode = set[1])
-        end
-        @test Set(found) == Set([("4x", "0"), ("2x", "1")])
+    code = assembly(kernel_program(shifts_and_limits!, A, A, Tile{Int8, Tuple{256}}; stack_size = 4096))
+    mode, found = nothing, Tuple{String, String}[]
+    for line in eachsplit(code, '\n')
+        narrowing = match(r"\bvsrs\.(\dx)", line)
+        narrowing === nothing || push!(found, (narrowing[1], mode))
+        set = match(r"\bcrsrsmode, #(\d)", line)
+        set === nothing || (mode = set[1])
     end
+    @test Set(found) == Set([("4x", "0"), ("2x", "1")])
 end
 
 @testset "builds and transfers of a design" begin
