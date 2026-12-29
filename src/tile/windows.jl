@@ -199,19 +199,68 @@ function gathered(::Type{T}, S::Int, G::Int) where {T}
     return code
 end
 
-# The columns of a window as such pieces, in a tile whose columns are whole registers. A piece lies
-# in the register from row `low` on and, unless that is all of a column, the one that its last element is in.
+# The columns of a window as such pieces, in a tile whose columns one after the other are whole registers. A piece
+# lies in the register from element `low` on and, unless that is all of a column, the one that its last element is in.
 struct WindowPieces{T, MP, V <: Tile}
     columns::V
     row::Int
 end
 @inline function (w::WindowPieces{T, MP})(n::Int, ::Val{p}, ::Val{k}, ::Val{m}) where {T, MP, p, k, m}
     R = register_lanes(T)
-    column = (n + p) * MP + 1
-    low = (w.row + k) & -R
+    if MP % R == 0
+        column, row = (n + p) * MP + 1, w.row + k
+    else
+        column, row = 1, (n + p) * MP + w.row + k
+    end
+    low = row & -R
     first = vload(Vec{R, T}, w.columns, column + low)
-    last = MP == R ? first : vload(Vec{R, T}, w.columns, column + ((w.row + k + m - 1) & -R))
-    return vwindow(first, last, (w.row + k) - low)
+    last = MP == R ? first : vload(Vec{R, T}, w.columns, column + ((row + m - 1) & -R))
+    return vwindow(first, last, row - low)
+end
+
+# The other way round: the columns of a tile that has no whole registers in a column to a tile that has.
+
+# Copy the matrix `value`, a multiple of 16 bytes, into the columns of `dest` from element `offset` (0-based) of
+# it on, which is the first of a column.
+@inline function copy_part!(dest::Tile{T, Tuple{M, N}}, value::Tile{T, Tuple{U, V}}, offset::Int, ::Val{0}) where {T, M, N, U, V}
+    R, held = register_lanes(T), U * V % register_lanes(T)
+    flat, from = tile_view(Tile{T, Tuple{M * N}}, dest, 0), tile_view(Tile{T, Tuple{U * V}}, value, 0)
+    register(at) = vload(Vec{R, T}, from, at + 1)
+    # The last columns have elements in the register that `value` fills only `held` lanes of.
+    late = cld(held, U)
+    for j in 0:(V - late - 1)
+        store_column!(flat, offset + j * M, register, j * U, Val(U))
+    end
+    late == 0 && return dest
+    last = last_lanes(from, Val(held))
+    ntuple(Val(late)) do p
+        @inline
+        j = V - late + p - 1
+        store_column!(flat, offset + j * M, at -> at == U * V - held ? last : register(at), j * U, Val(U))
+    end
+    return dest
+end
+
+# Store the `U` elements from element `from` on of what `register(at)` has a register of from element `at` on, in
+# whole registers from element `to` of `flat` on. The lanes of the last one that are behind them stay.
+@inline function store_column!(flat::Tile{T}, to::Int, register::F, from::Int, ::Val{U}) where {T, F, U}
+    R = register_lanes(T)
+    piece(at, m) = vwindow(register(at & -R), register((at + m - 1) & -R), at - (at & -R))
+    ntuple(p -> (@inline; vstore!(piece(from + (p - 1) * R, R), flat, to + (p - 1) * R + 1)), Val(U ÷ R))
+    m, whole = U % R, U - U % R
+    m == 0 && return nothing
+    new, old = piece(from + whole, m), vload(Vec{R, T}, flat, to + whole + 1)
+    vstore!(vwindow(vwindow(new, new, m), vwindow(old, old, m), R - m), flat, to + whole + 1)
+    return nothing
+end
+
+# The last `m` elements of `from`, one to three quarters of a register, in the first lanes of one.
+@inline function last_lanes(from::Tile{T, Tuple{E}}, ::Val{m}) where {T, E, m}
+    Q = register_lanes(T) ÷ 4
+    quarters(q) = vjoined(q, q)
+    m == Q && return quarters(quarters(vload(Vec{Q, T}, from, E - m + 1)))
+    half = vload(Vec{2Q, T}, from, E - m + 1)
+    return vjoined(half, m == 2Q ? half : quarters(vload(Vec{Q, T}, from, E - Q + 1)))
 end
 
 # What reads a window and is no broadcast takes the tile that the window is a copy of. A broadcast
@@ -221,11 +270,14 @@ end
     M = size(w, 1)
     N = length(w) ÷ M
     M % 16 == 0 && MP % 16 == 0 && return identity.(w)
-    MP % register_lanes(T) == 0 && gathers(T, M, N) || return copied_by_elements(w)
+    whole_registers(T, MP, N) && gathers(T, M, N) || return copied_by_elements(w)
     to = Tile{T}(undef, size(w)...)
     gather!(to, WindowPieces{T, MP, V}(w.columns, w.row), Val(M), Val(N))
     return to
 end
+# Whether `N` columns of `MP` rows are whole registers, or the parts of one that a register has a whole number of.
+whole_registers(::Type{T}, MP::Int, N::Int) where {T} =
+    MP % register_lanes(T) == 0 || (register_lanes(T) % MP == 0 && MP * N % register_lanes(T) == 0)
 @inline function copied_by_elements(w::Window{T, S, MP}) where {T, S, MP}
     M = size(w, 1)
     to = Tile{T}(undef, size(w)...)

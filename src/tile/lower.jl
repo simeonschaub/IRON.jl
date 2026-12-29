@@ -1456,11 +1456,21 @@ end
 
 # The lanes of the vectors that the matrix `V` is copied with to a part of the matrix `T`: all columns of
 # the part start at a multiple of that, as the part starts at a multiple of its own rows in a column.
-# The core loads and stores 16 bytes and more at a time; with fewer it copies single elements.
-function part_lanes(@nospecialize(T), @nospecialize(V))
+# The core loads and stores 16 bytes and more at a time; with fewer it copies single elements, or puts
+# them into the whole registers that the columns of `T` are if the part is known to start `at_top` of them (0).
+function part_lanes(@nospecialize(T), @nospecialize(V); at_top::Bool = false)
     rows = gcd(first(size(T)), first(size(V)))
     L = min(rows & -rows, NPUTile.copy_lanes(eltype(T)))
-    return L * sizeof(eltype(T)) >= 16 ? L : 1
+    L * sizeof(eltype(T)) >= 16 && return L
+    return at_top && first(size(T)) % NPUTile.register_lanes(eltype(T)) == 0 && sizeof(V) % 16 == 0 ? 0 : 1
+end
+
+# Whether the part that `op`, an `nputile.insert`, replaces starts at the first row of the matrix of
+# `inserted_matrices`, whatever its index.
+function starts_at_top(ir::RegionIR.IR, op::RegionIR.Op)
+    dims, index = size(RegionIR.type(ir, RegionIR.result(ir, op))), RegionIR.operands(ir, op, :index)
+    rows = part_matrix(RegionIR.type(ir, RegionIR.operand(ir, op, :value)), RegionIR.type(ir, RegionIR.result(ir, op))).stride
+    return all(d -> prod(dims[1:(d - 1)]) >= rows || constant_operand(ir, index[d]) == 1, eachindex(index))
 end
 
 # Emit `f(arguments...)` into `block`, where an argument is a constant, or a
@@ -1631,7 +1641,7 @@ function emit_tile_op!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
                 as(M, D, x) = M === D ? x : emit_view!(kc, block, M, x, 0)
                 emit_helper!(
                     kc, block, copy_part!, TM => as(TM, T, into), VM => as(VM, V, lookup!(kc, block, value)),
-                    offset isa Int ? offset : Int => offset, Val(part_lanes(TM, VM)),
+                    offset isa Int ? offset : Int => offset, Val(part_lanes(TM, VM; at_top = starts_at_top(ir, op))),
                 )
             end
         end

@@ -1365,6 +1365,14 @@ module TileKernels
         nt.store(z, (1, j), reshape(nt.copied_by_elements(part), 1, :))
         return nothing
     end
+    # A tile of `M` rows of sevens whose first rows are those of a tile of `x`.
+    function first_rows!(y, x, tiles)
+        M, U, N = tiles
+        j = nt.bid(1)
+        t = nt.load(x, (1, j), (U, N))
+        nt.store(y, (1, j), nt.insert(fill(eltype(t)(7), M, N), (1, 1), t))
+        return nothing
+    end
     # The blocks of rows of a tile in the other order, each inserted at a computed place.
     function turned_blocks!(y, x, tiles)
         U, B, N = tiles
@@ -3573,6 +3581,9 @@ end
         @test lanes(Float32, 32, 2) == 16 && lanes(Int8, 64, 2) == 64 && lanes(BFloat16, 48, 3) == 16
         @test lanes(Float32, 24, 2) == 8 && lanes(BFloat16, 24, 6) == 8 && lanes(Int8, 48, 2) == 16 && lanes(Float32, 4, 8) == 4
         @test lanes(BFloat16, 12, 8) == 1 && lanes(Int8, 8, 8) == 1
+        # The first rows are put into the registers of the tile, however many there are.
+        into(T, rows, of) = IRON.part_lanes(nt.Tile{T, Tuple{of, 16}}, nt.Tile{T, Tuple{rows, 16}}; at_top = true)
+        @test into(BFloat16, 28, 32) == 0 && into(BFloat16, 24, 32) == 8 && into(BFloat16, 12, 16) == 1
         @test IRON.tile_kernel(TileKernels.inserted_rows!, Tuple{nt.TileArray{Float32, 2}, nt.TileArray{Float32, 2}, typeof(nt.Constant((24, 16)))}) isa IRON.TileKernel
     end
 
@@ -3636,7 +3647,7 @@ end
         B2 = nt.TileArray{BFloat16, 2}
         sizes(shape, size) = (nt.Constant((6, 3)), nt.Constant(shape), nt.Constant(size))
         # An element at a time or a register at a time, by the number of rows, of columns and of rows of the tile.
-        for (shape, size, quick) in (((24, 8), (32, 12), true), ((12, 8), (32, 12), true), ((24, 6), (32, 12), true), ((24, 1), (32, 12), true), ((20, 4), (32, 12), true), ((20, 3), (32, 12), false), ((7, 6), (32, 12), false), ((8, 4), (16, 12), false))
+        for (shape, size, quick) in (((24, 8), (32, 12), true), ((12, 8), (32, 12), true), ((24, 6), (32, 12), true), ((24, 1), (32, 12), true), ((20, 4), (32, 12), true), ((20, 3), (32, 12), false), ((7, 6), (32, 12), false), ((8, 4), (16, 12), true), ((7, 6), (16, 12), false))
             kernel = IRON.tile_kernel(TileKernels.dense_part!, Tuple{B2, B2, B2, map(typeof, sizes(shape, size))...})
             shifts = Ref(0)
             IRON.RegionIR.walk(op -> (IRON.called(kernel.ir, op) === IRON.vwindow && (shifts[] += 1); nothing), kernel.ir)
@@ -4668,6 +4679,7 @@ if npu_present()
                         ((32, 12), (24, 8), ((1, 1), (6, 3), (9, 5))), ((32, 12), (8, 4), ((6, 3), (25, 9))), ((32, 12), (24, 6), ((6, 3),)),
                         ((32, 12), (24, 1), ((9, 12),)), ((32, 12), (12, 8), ((6, 3), (21, 5))), ((32, 12), (20, 4), ((13, 9),)),
                         ((64, 9), (40, 8), ((6, 2), (25, 1))), ((32, 12), (7, 6), ((6, 3),)), ((16, 12), (8, 4), ((6, 3),)),
+                        ((16, 12), (12, 8), ((1, 1), (4, 3))), ((8, 12), (4, 8), ((1, 1), (5, 5))),
                     ), first in starts
                 G = 4
                 X = BFloat16.(reshape(1:(prod(size) * G), size[1], :) .% 121)
@@ -4675,6 +4687,19 @@ if npu_present()
                 quiet(() -> @npu grid = (G,) TileKernels.dense_part!(y, z, x, nt.Constant(first), nt.Constant(shape), nt.Constant(size)))
                 right = [vec(X[(first[1] - 1) .+ (1:shape[1]), (g * size[2] + first[2] - 1) .+ (1:shape[2])]) for g in 0:(G - 1)]
                 @test vec(Array(y)) == vec(Array(z)) == reduce(vcat, right)
+            end
+        end
+
+        @testset "first rows of a tile of whole registers" begin
+            # Rows that start and end anywhere in the registers of the part: the rows behind them stay.
+            for (T, M, U, N) in (
+                    (BFloat16, 32, 28, 28), (BFloat16, 32, 12, 12), (BFloat16, 32, 7, 6), (BFloat16, 64, 40, 5), (BFloat16, 64, 34, 3),
+                    (Float32, 16, 13, 4), (Int8, 64, 60, 3), (Int8, 128, 100, 5),
+                )
+                X = T.(rand(rng, -9:9, U, 4N))
+                y, x = NPUArray{T}(undef, M, 4N), NPUArray(X)
+                quiet(() -> @npu grid = (4,) TileKernels.first_rows!(y, x, nt.Constant((M, U, N))))
+                @test Array(y) == [X; fill(T(7), M - U, 4N)]
             end
         end
 

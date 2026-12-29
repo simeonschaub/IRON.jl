@@ -312,6 +312,7 @@ pieces the mode moves, so that they stay whole.
 @intrinsic vjoined(a::Vec{32, T}, b::Vec{32, T})::Vec{64, T} where {T}
 @intrinsic vhalf(v::Vec{64, T}, ::Val{Half})::Vec{32, T} where {T, Half}
 # The least that a core stores, 16 bytes, of lanes of 32 bits.
+@intrinsic vjoined(a::Vec{4, T}, b::Vec{4, T})::Vec{8, T} where {T}
 @intrinsic vhalf(v::Vec{8, T}, ::Val{Half})::Vec{4, T} where {T, Half}
 
 # `&`, `|`, `xor`, `<<` and `>>` on integer vectors. The vector unit has them for

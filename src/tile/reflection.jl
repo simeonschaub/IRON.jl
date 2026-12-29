@@ -237,7 +237,7 @@ function describe_copies(io::IO, core::CorePlan)
         T = RegionIR.type(ir, RegionIR.operand(ir, op, :value))
         println(
             io, "  the part of ", join(size(T), "x"), " of ", eltype(T), " inserted at ", kernel_line(ir, op),
-            " is copied, ", sizeof(T), " bytes", copied_in_vectors(T, RegionIR.type(ir, RegionIR.result(ir, op))) ? "" : ", an element at a time",
+            " is copied, ", sizeof(T), " bytes", copied_in_vectors(ir, op) ? "" : ", an element at a time",
             ": it is not computed where it is in the tile",
         )
     end
@@ -256,8 +256,11 @@ function describe_copies(io::IO, core::CorePlan)
     return nothing
 end
 
-# Whether the part `V` of the tile `T` that an `nt.insert` copies is copied in vectors.
-copied_in_vectors(@nospecialize(V), @nospecialize(T)) = contiguous(size(V), size(T)) || part_lanes(inserted_matrices(V, T)...) > 1
+# Whether the part of a tile that the `nt.insert` `op` copies is copied in vectors.
+function copied_in_vectors(ir::RegionIR.IR, op::RegionIR.Op)
+    V, T = RegionIR.type(ir, RegionIR.operand(ir, op, :value)), RegionIR.type(ir, RegionIR.result(ir, op))
+    return contiguous(size(V), size(T)) || part_lanes(inserted_matrices(V, T)...; at_top = starts_at_top(ir, op)) != 1
+end
 
 # The elements that loops store one at a time for a grid point, for each line of the kernel. A loop
 # whose range is known at launch only counts as one iteration.
