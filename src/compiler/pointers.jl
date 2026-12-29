@@ -4,8 +4,8 @@
 # a core. The core compiler makes one where a loop carries a pointer. From
 # subscripts it computes the address in each iteration instead, with four
 # instructions that each wait for the one before, and such a loop is too long for
-# one iteration to start before the last has ended: `max.(a, 0)` of `BFloat16`
-# takes 12 cycles a vector with subscripts and 2 with pointers.
+# one iteration to start before the last has ended: `max(x, 0)` of 32 vectors of
+# `BFloat16` takes 360 cycles with subscripts and 47 with pointers.
 #
 # `carry_pointers!` rewrites the loops of a core that way, once its code is
 # complete: every `scf.for` with accesses to vectors whose subscripts are linear in
