@@ -36,6 +36,14 @@ function inlined_definition(ir::RegionIR.IR, op::RegionIR.Op)
     def isa Method || return ()
     return ((string(def.file), Int(def.line)),)
 end
+# Whether `frame` says only where its method is defined, or the macro around that.
+# A method that a macro defines, as `@fuse` does, has that line on Julia 1.14, and
+# the line of its code is in the frame of the macro, which is the next one.
+function only_defines(frame, next)
+    m = frame.method isa Core.MethodInstance ? frame.method.def : frame.method
+    return m isa Method && frame.line <= m.line && next.method === Symbol("macro expansion") && next.file == frame.file
+end
+
 function user_lines(ir::RegionIR.IR, op::RegionIR.Op)
     lines = String[]
     function add!(file::String, number::Integer)
@@ -45,7 +53,8 @@ function user_lines(ir::RegionIR.IR, op::RegionIR.Op)
         return
     end
     frames = RegionIR.source_location(ir, op)
-    for frame in frames
+    for (i, frame) in enumerate(frames)
+        i < length(frames) && only_defines(frame, frames[i + 1]) && continue
         add!(string(frame.file), frame.line)
     end
     # Julia gives no frames for some code that is inlined around calls

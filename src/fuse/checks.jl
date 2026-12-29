@@ -6,9 +6,14 @@ const PURE_BUILTINS = (
     Core.memoryrefnew, Core.memoryrefget, Core.typeassert, Core.throw, Core.isdefined, Core.apply_type,
 )
 
+# The builtins that read a global variable. Julia 1.14 names the binding and its
+# partition where 1.13 names the module and the variable.
+const GLOBAL_READS = isdefined(Core, :getglobal_partition) ? (Core.getglobal, Core.getglobal_partition) : (Core.getglobal,)
+
 # Whether `region` only throws: every way through it ends at a call that
 # never returns, so its code is that of an error message. A region that
-# returns, or that goes on after it, is ordinary code.
+# returns, or that goes on after it, is ordinary code: also one that returns in
+# a branch and throws after it.
 function throws(ir::RegionIR.IR, region::RegionIR.Region)
     for op in RegionIR.ops(ir, region)
         if is_call(ir, op)
@@ -18,8 +23,22 @@ function throws(ir::RegionIR.IR, region::RegionIR.Region)
             inner = RegionIR.regions(ir, op)
             !isempty(inner) && all(r -> throws(ir, r), inner) && return true
         end
+        leaves(ir, op) && return false
     end
     return false
+end
+
+# Whether code in the regions of `op` returns, or jumps to an operation around `op`.
+function leaves(ir::RegionIR.IR, op::RegionIR.Op)
+    inside = Set{RegionIR.Op}((op,))
+    foreach(r -> RegionIR.walk(o -> (push!(inside, o); nothing), ir, r), RegionIR.regions(ir, op))
+    return any(inside) do o
+        o != op && RegionIR.isterminator(RegionIR.kind(ir, o)) || return false
+        return any(RegionIR.edges(ir, o)) do edge
+            owner = RegionIR.owner(ir, RegionIR.target(ir, edge))
+            return owner === nothing || !(owner in inside)
+        end
+    end
 end
 
 # The types of the operand `o`, and of the arguments of the call `op`.
@@ -156,8 +175,9 @@ function program_problems!(problems::Vector{String}, followed::Vector{Any}, ir::
                 # function.
                 results = RegionIR.results(ir, op)
                 given = Any[map(type, args)..., (RegionIR.type(ir, r) for r in results)...]
-                if f === Core.getglobal
-                    name = join((string(constant_operand(ir, a)) for a in args[1:min(2, end)] if !(a isa RegionIR.Value)), ".")
+                if f in GLOBAL_READS
+                    named = f === Core.getglobal ? args[1:min(2, end)] : args[1:1]
+                    name = join((string(constant_operand(ir, a)) for a in named if !(a isa RegionIR.Value)), ".")
                     push!(
                         problems, "the code at $line reads the global variable `$name` when the function runs: a global \
                         variable that is no constant may change at any time, and so may what a `const` global holds \

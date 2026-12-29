@@ -611,7 +611,12 @@ const PASS_HOOK = Ref{Any}(pass_hook)
 @noinline pass_pick() = IRON.GPUArraysCore.@allowscalar PASS_GLOBAL[1:2]
 @fuse pass_picked!(y, W, x) = (v = pass_pick(); y .= BFloat16.(W * x); v)
 @fuse pass_prints!(y, W, x) = (println(devnull, "a layer of ", size(W)); y .= BFloat16.(W * x); y)
-@fuse pass_spawns!(y, W, x) = (wait(@async nothing); y .= BFloat16.(W * x); y)
+@fuse function pass_spawns!(y, W, x)
+    # On a line of its own: one problem of a line is shown, and Julia 1.14 inlines the loop of `wait`.
+    wait(@async nothing)
+    y .= BFloat16.(W * x)
+    return y
+end
 @fuse function pass_reads_between!(y, W, x)
     y .= BFloat16.(W * x)
     s = sum(Array(y))
@@ -624,6 +629,16 @@ end
     return y
 end
 
+# A return in a branch, and an error after it.
+@fuse function pass_returns_early!(y, W, x)
+    if size(W, 2) == size(x, 1)
+        pass_poke!()
+        y .= BFloat16.(W * x)
+        return y
+    end
+    error("no product of these sizes")
+end
+
 @testset "host code that a fused function calls" begin
     y, W, x, b = host_array(BFloat16, 8, 4), host_array(BFloat16, 8, 16), host_array(BFloat16, 16, 4), host_array(BFloat16, 8)
     # A call that only computes stays a call, and no stage ends at it.
@@ -633,11 +648,14 @@ end
     # known only when it runs, is an error with the line.
     @test_throws r"the call of `pass_poke!` at .*fuse_pass.jl:\d+ has effects" pass_lists(() -> pass_poked!(y, W, b))
     @test_throws r"the call of `pass_hooked` at .*fuse_pass.jl:\d+ has effects" pass_lists(() -> pass_scaled!(y, W, x))
+    @test_throws r"the call of `pass_poke!` at .*fuse_pass.jl:\d+ has effects" pass_lists(() -> pass_returns_early!(y, W, x))
     # So is a call whose code means something else under `@fuse`.
     @test_throws r"the call of `pass_pick` at .*fuse_pass.jl:\d+ returns a" pass_lists(() -> pass_picked!(y, W, x))
     # Printing, a task and a host read in the function itself.
-    @test_throws r"fuse_pass.jl:\d+ has effects" pass_lists(() -> pass_prints!(y, W, x))
-    @test_throws r"the code at .*fuse_pass.jl:\d+ calls C, as starting a task" pass_lists(() -> pass_spawns!(y, W, x))
+    # (Julia 1.14 inlines the printing as far as the call to C.)
+    @test_throws r"fuse_pass.jl:\d+ (has effects|calls C)" pass_lists(() -> pass_prints!(y, W, x))
+    # (It makes a task by a function of its own as well, which 1.13 has as a call to C.)
+    @test_throws r"the code at .*fuse_pass.jl:\d+ calls C, as starting a task|the call of `_task` at .*fuse_pass.jl:\d+" pass_lists(() -> pass_spawns!(y, W, x))
     @test_throws r"the code at .*fuse_pass.jl:\d+ reads the contents of an array" pass_lists(() -> pass_reads_between!(y, W, x))
     # A check that only throws may call anything on its way.
     _, lists = pass_lists(() -> pass_checked!(y, W, x))
