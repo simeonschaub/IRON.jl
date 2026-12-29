@@ -189,14 +189,54 @@ function gathered(::Type{T}, S::Int, G::Int) where {T}
             held == 0 || push!(code.args, :(rest = $(m == R ? name : :(vwindow($name, $name, $m)))))
         end
     end
-    # What is left, as a half and a quarter of a register.
-    for L in (R ÷ 2, R ÷ 4)
-        held & L == 0 && continue
-        push!(code.args, :(vstore!(lower_lanes(vwindow(rest, rest, $(R - held)), Val($L)), flat, n * S + $(stored + 1))))
-        stored += L
-        held -= L
-    end
+    append!(code.args, lanes_left(R, held, :(n * S + $(stored + 1))))
     return code
+end
+# The code that stores the last `held` lanes of `rest` from element `from` of `flat` on, as a half and a
+# quarter of a register.
+lanes_left(R::Int, held::Int, from) = [
+    :(vstore!(lower_lanes(vwindow(rest, rest, $(R - held % 2L)), Val($L)), flat, $from + $(held - held % 2L)))
+        for L in (R ÷ 2, R ÷ 4) if held & L != 0
+]
+
+"""
+    gather_shifted!(to, pieces, Val(S), Val(N))
+
+[`gather!`](@ref) for pieces of any number of elements, of which all are a multiple of 16 bytes. The place
+of a piece in its registers is computed, and not known to the compiler, so one piece is stored at a time.
+"""
+@generated function gather_shifted!(to::Tile{T}, pieces::P, ::Val{S}, ::Val{N}) where {T, P, S, N}
+    R = register_lanes(T)
+    left = S * N % R
+    whole, parts = S * N - left, [(k, min(R, S - k)) for k in 0:R:(S - 1)]
+    # `rest` has the last elements of the pieces so far at its end, `at` of them in all. With the next part
+    # the register is complete that the last of them is in, or nothing is behind them yet.
+    function piece(condition)
+        code = Expr(:block)
+        for (k, m) in parts
+            push!(code.args, :(next = pieces(n, Val(0), Val($k), Val($m))))
+            store = :(vstore!(vwindow(rest, next, $(R - 1) - ((at - 1) & $(R - 1))), flat, ((at - 1) & $(-R)) + 1))
+            push!(code.args, condition === nothing ? store : :($condition && $store))
+            push!(code.args, :(rest = $(m == R ? :next : :(vwindow(rest, next, $m)))), :(at += $m))
+        end
+        return code
+    end
+    # The pieces that start in the last register, which is not stored whole.
+    late = count(n -> n * S + first(last(parts)) > whole, 1:(N - 1))
+    return quote
+        Base.@_inline_meta
+        flat = tile_view(Tile{T, Tuple{$(S * N)}}, to, 0)
+        rest, at, n = pieces(0, Val(0), Val(0), Val($(last(first(parts))))), 0, 0
+        $(piece(:(at > 0)))
+        for n in 1:$(N - late - 1)
+            $(piece(nothing))
+        end
+        for n in $(N - late):$(N - 1)
+            $(piece(:(at <= $whole)))
+        end
+        $(left == 0 ? :(vstore!(rest, flat, $(whole - R + 1))) : Expr(:block, lanes_left(R, left, whole + 1)...))
+        return nothing
+    end
 end
 
 # The columns of a window as such pieces, in a tile whose columns one after the other are whole registers. A piece
@@ -262,15 +302,15 @@ end
 end
 
 # What reads a window and is no broadcast takes the tile that the window is a copy of. A broadcast
-# makes it where its rows are whole vectors, `gather!` where it can, and other parts are copied an
-# element at a time.
+# makes it where its rows are whole vectors, `gather!` or `gather_shifted!` where they can, and other
+# parts are copied an element at a time.
 @inline function copied(w::Window{T, S, MP, V}) where {T, S, MP, V}
     M = size(w, 1)
     N = length(w) ÷ M
     M % 16 == 0 && MP % 16 == 0 && return identity.(w)
-    whole_registers(T, MP, N) && gathers(T, M, N) || return copied_by_elements(w)
-    to = Tile{T}(undef, size(w)...)
-    gather!(to, WindowPieces{T, MP, V}(w.columns, w.row), Val(M), Val(N))
+    whole_registers(T, MP, N) && M * N * sizeof(T) % 16 == 0 || return copied_by_elements(w)
+    to, pieces = Tile{T}(undef, size(w)...), WindowPieces{T, MP, V}(w.columns, w.row)
+    gathers(T, M, N) ? gather!(to, pieces, Val(M), Val(N)) : gather_shifted!(to, pieces, Val(M), Val(N))
     return to
 end
 # Whether `N` columns of `MP` rows are whole registers, or the parts of one that a register has a whole number of.

@@ -3647,7 +3647,7 @@ end
         B2 = nt.TileArray{BFloat16, 2}
         sizes(shape, size) = (nt.Constant((6, 3)), nt.Constant(shape), nt.Constant(size))
         # An element at a time or a register at a time, by the number of rows, of columns and of rows of the tile.
-        for (shape, size, quick) in (((24, 8), (32, 12), true), ((12, 8), (32, 12), true), ((24, 6), (32, 12), true), ((24, 1), (32, 12), true), ((20, 4), (32, 12), true), ((20, 3), (32, 12), false), ((7, 6), (32, 12), false), ((8, 4), (16, 12), true), ((7, 6), (16, 12), false))
+        for (shape, size, quick) in (((24, 8), (32, 12), true), ((12, 8), (32, 12), true), ((24, 6), (32, 12), true), ((24, 1), (32, 12), true), ((20, 4), (32, 12), true), ((20, 3), (32, 12), false), ((7, 6), (32, 12), false), ((7, 8), (32, 12), true), ((13, 8), (32, 12), true), ((8, 4), (16, 12), true), ((7, 6), (16, 12), false))
             kernel = IRON.tile_kernel(TileKernels.dense_part!, Tuple{B2, B2, B2, map(typeof, sizes(shape, size))...})
             shifts = Ref(0)
             IRON.RegionIR.walk(op -> (IRON.called(kernel.ir, op) === IRON.vwindow && (shifts[] += 1); nothing), kernel.ir)
@@ -4685,6 +4685,10 @@ if npu_present()
                         (BFloat16, (8, 12), (4, 8), ((1, 1), (5, 5), (2, 2))), (Int16, (16, 12), (12, 8), ((1, 2),)),
                         (Int8, (32, 12), (24, 8), ((2, 2),)), (UInt8, (16, 12), (8, 8), ((1, 4),)),
                         (Float32, (8, 12), (6, 8), ((1, 2),)), (Int32, (4, 12), (2, 8), ((2, 2),)),
+                        # An odd number of rows.
+                        (BFloat16, (32, 24), (13, 16), ((1, 1), (6, 5))), (BFloat16, (32, 40), (7, 40), ((6, 1),)),
+                        (BFloat16, (64, 24), (41, 24), ((1, 1), (6, 1))), (BFloat16, (32, 24), (1, 24), ((9, 1),)),
+                        (BFloat16, (32, 12), (31, 8), ((1, 2),)), (BFloat16, (16, 24), (13, 8), ((2, 3),)),
                     ), first in starts
                 G = 4
                 X = T.(reshape(1:(prod(size) * G), size[1], :) .% 121)
