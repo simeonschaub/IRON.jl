@@ -2355,13 +2355,13 @@ if npu_present()
             W, x, b = map(NPUArray, (noise(200, 128), noise(128, 64), noise(200)))
             quiet(() -> soft(W, x, b))
             launch = only(made_launches()).launch
-            stand_ins = findall(!isnothing, launch.padded)
-            @test launch.stores[stand_ins] == [true] && launch.loads[stand_ins] == [false]
+            copied = findall(!isnothing, launch.copied)
+            @test launch.stores[copied] == [true] && launch.loads[copied] == [false]
             IRON.empty_plans!()
             # Without a pass no array is copied.
             quiet(() -> dense(W, x, b))
             launch = only(made_launches()).launch
-            @test all(isnothing, launch.padded)
+            @test all(isnothing, launch.copied)
             IRON.empty_plans!()
             # Products of `Int8` whose parts do not divide `K`: the last part is
             # the last rows, the rows it has in common with the part before are
@@ -2380,7 +2380,7 @@ if npu_present()
                 end
                 @test Array(y) == Int32.(A) * Int32.(B)
                 launch = only(made_launches())
-                @test [s.kernel.f for s in launch.stages] == [template] && all(isnothing, launch.launch.padded)
+                @test [s.kernel.f for s in launch.stages] == [template] && all(isnothing, launch.launch.copied)
                 IRON.empty_plans!()
             end
             # The same with as many columns as rows of `x`, whose columns the

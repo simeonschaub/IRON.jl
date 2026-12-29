@@ -616,6 +616,8 @@ function arrays_share(planning, infos::Vector{StageInfo}, calls::Vector{Vector{F
     on_buffer = Dict{Int, Set{Int}}()
     padded = Set{Int}()
     stored = Set{Int}()
+    # The plans of the calls, and the array of each of their arguments that has one.
+    plans, places = LaunchPlan[], Dict{Int, Int}[]
     for (s, stage) in zip(infos, calls)
         array(role::Symbol) = s.arrays[findfirst(==(role), (:a, :b, :dest))]
         array(role::Int) = s.arguments[role]
@@ -624,6 +626,12 @@ function arrays_share(planning, infos::Vector{StageInfo}, calls::Vector{Vector{F
             q > 0 && push!(get!(() -> Set{Int}(), on_buffer, b), q)
         end
         foreach(call -> union!(padded, Int[array(role) for role in call.padded if !(role isa UnusedArgument)]), stage)
+        for call in stage
+            push!(plans, call.plan)
+            of_launch(role) = !(role isa UnusedArgument || role === :weights)
+            roles = Iterators.filter(role -> !(role isa RegionIR.Literal) && !(of_launch(role) && array(role) < 0), call.roles)
+            push!(places, Dict{Int, Int}(arg => array(role) for (arg, role) in zip(call.kernel.arrays, roles) if of_launch(role)))
+        end
         # Tiles that overlap are not stored into a buffer that they are computed from.
         if any(call -> any(m -> m.access.kind === :store && has_overlap(m), call.plan.mappings), stage)
             s.buffers[3] in (s.buffers[1:2]..., s.argument_buffers..., s.more_buffers...) &&
@@ -643,6 +651,8 @@ function arrays_share(planning, infos::Vector{StageInfo}, calls::Vector{Vector{F
         return (@refused planning "a launch takes at most $(TILE_BUFFERS - 1) arrays"; false)
     all(arrays -> length(arrays) == 1 || isdisjoint(arrays, padded), values(on_buffer)) ||
         return (@refused planning "an array that is loaded with padding shares its memory with another array of the launch, such as a `reshape` of it"; false)
+    reloads = padding_reloads(plans, places, 1:TILE_BUFFERS)
+    isempty(reloads) || return (@refused planning "the host pads an array between two launches: $(reload_reason(plans, first(reloads)))"; false)
     return true
 end
 

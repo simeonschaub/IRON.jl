@@ -363,6 +363,7 @@ end
 
 # What an array of `T` is padded with for the padding mode `mode`, or `nothing`
 # for a mode that elements of `T` do not have.
+padding_value(T::Type, mode::PaddingMode.T) = padding_value(T, Symbol(mode))
 function padding_value(::Type{T}, mode::Symbol) where {T}
     mode in (:Zero, :Undetermined) && return zero(T)
     T <: AbstractFloat || return nothing

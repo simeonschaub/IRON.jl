@@ -387,6 +387,9 @@ whole 32-bit word, the weights and the sums where the tiles of rows reach past
 those of columns of the cores of a column reach past their columns, or over
 bands do not divide them. Dimensions of as many elements in tiles of as many
 are padded together (see `last_origins`).
+
+An array with memory for whole tiles is not copied, but counts all the same: the
+tiles are then those that [`IRON.prepare`](@ref) found the memory for.
 """
 function padded_bytes(form::DenseForm, M::Int, K::Int, N::Int)
     inner = K < form.Kp || (K - form.Kp) * sizeof(Int8) % sizeof(UInt32) != 0

@@ -152,6 +152,30 @@ function leading_arguments(template, types::Vector{Any})
     return nothing
 end
 
+# What is past the columns of a factor, or the rows of an argument of the function, is computed with
+# for what is past the end of the result. The rows of a factor past its end are multiplied by columns
+# of the weights that are zeros, which gives zeros unless they are infinite or not a number, as
+# `log.(W * x)` has them there. The weights are the first of the two arrays of every term, which come
+# after the result.
+const ProductTemplates = Union{
+    map(
+        typeof, (
+            fused_columns!, fused_columns_parts!, fused_sum_columns!, fused_bands!, fused_bands_parts!, fused_bands_groups!,
+            fused_shared!, fused_spread_columns!,
+        )
+    )...,
+}
+function needed_padding(f::ProductTemplates, kernel::TileKernel, arg::Int)
+    constant(i) = kernel.argtypes.parameters[i].parameters[2]
+    terms = f === fused_sum_columns! ? length(last(constant(2))) : f === fused_shared! ? length(kernel_forms(constant(4))) : 1
+    place = findfirst(==(arg), kernel.arrays)
+    2 <= place <= 2 * terms + 1 || return ()
+    iseven(place) && return (1, 2)
+    return eltype(kernel.argtypes.parameters[arg]) <: AbstractFloat ? (1,) : ()
+end
+# The images are whole tiles but for their number, and a function of columns is told how many rows they have.
+needed_padding(::Union{typeof(fused_conv!), typeof(fused_column_pass!), typeof(fused_spread_pass!)}, ::TileKernel, ::Int) = ()
+
 """
     shared_kernels(sources) -> (kernels, stages)
 

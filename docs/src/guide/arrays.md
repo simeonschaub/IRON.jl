@@ -67,23 +67,32 @@ x = NPUArray(X; memory = (128, 48))     # X is 100 x 40
 size(x), IRON.memory_size(x)            # (100, 40), (128, 48)
 ```
 
-[`IRON.prepare`](@ref) finds the memory that the launches of a call need, and
-returns its arguments with it:
+[`IRON.prepare`](@ref) finds the memory that the launches of a call need. It
+compiles them, runs nothing, and returns the arguments with new arrays in place of
+those that would be copied:
 
 ```julia
-W, h = IRON.prepare(layer!, W, h)       # runs nothing
+W, h = IRON.prepare(layer!, W, h)
 for _ in 1:steps
     layer!(W, h)                        # copies nothing
 end
 ```
 
+It finds arrays in the arguments and in tuples, `Array`s and structs that Adapt.jl
+takes apart, and warns of those that are still copied. The result that a fused
+function allocates is a plain array, so to avoid its copy too, store into a
+prepared one: `y .= W * h`.
+
 What is past the elements is the padding of the array, a member of
-[`nt.PaddingMode`](@ref): zeros unless `padding` says otherwise. A tile kernel
-that loads with another `padding_mode` gets a padded copy as before, so any
-array works in any call. A launch may store past the elements. The host writes
-the padding again when a later launch loads it, which waits for the launch that
-stored there; `padding = nt.PaddingMode.Undetermined` is for an array whose
-padding no launch loads.
+[`nt.PaddingMode`](@ref): zeros unless the keyword `padding` says otherwise. A tile
+kernel says with the keyword `padding_mode` of its loads what it is to find there.
+Where the two are the same the array is used as it is, and otherwise as a padded
+copy, so any array works in any call.
+
+A launch may store past the elements. The host fills the padding again before a
+later launch loads it, which waits for the launch that stored there.
+`padding = nt.PaddingMode.Undetermined` saves filling it, for an array of which no
+load names a mode, such as a result that is only read on the host.
 
 ## Launches do not wait
 

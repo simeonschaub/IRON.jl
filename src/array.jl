@@ -10,9 +10,8 @@
 # handle to it, its column-major storage mapped straight into host memory so the
 # contents can be synced each way.
 
-# What is past the end of an array, for the tiles that reach there: of the memory
-# of an `NPUArray`, and of the loads of a tile kernel, which document it as
-# `nt.PaddingMode` (`src/tile/language.jl`).
+# What a tile holds past the end of its array. The memory of an `NPUArray` has such a mode, and
+# so has each load of a tile kernel (`nt.PaddingMode`, documented in `src/tile/language.jl`).
 module PaddingMode
     @enum T Undetermined = 0 Zero = 1 NegZero = 2 Nan = 3 PosInf = 4 NegInf = 5
 end
@@ -59,7 +58,8 @@ an array of the size of `A`, or of `dims`, in memory of the dimensions `memory`,
 each at least the array's and the first a whole number of 32-bit words. The
 memory past the elements holds what the keyword `padding` says, a member of
 `nt.PaddingMode` (`nt.PaddingMode.Zero` by default, and with `Undetermined`
-anything). The host's functions write the elements only, and what a launch
+anything). A launch uses the array as it is if that is the `padding_mode` that
+its loads name, and else a copy. The host's functions write the elements only, and what a launch
 stores past them is overwritten before a launch loads it. Launches work on any
 array, and [`IRON.memory_size`](@ref) and
 [`IRON.padding`](@ref) say what an array has.
@@ -202,7 +202,7 @@ function checked_padding(::Type{T}, mode) where {T}
     mode isa PaddingMode.T || throw(
         ArgumentError("`padding` is a member of `nt.PaddingMode`, such as `nt.PaddingMode.Zero`, and not $(repr(mode))")
     )
-    padding_value(T, Symbol(mode)) === nothing && throw(ArgumentError("an array of $T has no padding of the mode `$mode`, which is for floats"))
+    padding_value(T, mode) === nothing && throw(ArgumentError("an array of $T has no padding of the mode `$mode`, which is for floats"))
     return mode
 end
 
@@ -222,11 +222,15 @@ function with_memory(::Type{T}, dims::Dims{N}, memory, padding::PaddingMode.T) w
             and $(memory[1]) elements of $T are $(memory[1] * sizeof(T)) bytes"
         )
     )
-    whole = _npu_empty(T, memory)
+    return first_elements(_npu_empty(T, memory), dims, padding)
+end
+
+# The array of the size `dims` in the memory of `whole`, whose padding is filled.
+function first_elements(whole::NPUArray{T, N}, dims::Dims{N}, padding::PaddingMode.T) where {T, N}
     a = NPUArray{T, N}(whole.shared, whole.data, nothing, dims, padding)
-    if memory != dims && padding !== PaddingMode.Undetermined
+    if has_padding(a) && padding !== PaddingMode.Undetermined
         # The elements are written before they are read, so this defines nothing.
-        fill!(a.data, padding_value(T, Symbol(padding)))
+        fill!(a.data, padding_value(T, padding))
         host_wrote!(a)
     end
     return a
@@ -259,13 +263,16 @@ memory_layout(a::NPUArray) = has_padding(a) ? (memory_size(a), a.padding) : noth
 # what comes before a launch loads it. This waits for that launch.
 function fill_padding!(a::NPUArray{T}) where {T}
     st = shared_buffer(a)
-    st.stale_padding || return nothing
-    if a.padding !== PaddingMode.Undetermined
-        host_sync!(a; write = true)
-        GC.@preserve a fill_past!(a.data, a.dims, padding_value(T, Symbol(a.padding)))
-        host_wrote!(a)
+    a.padding !== PaddingMode.Undetermined && (@lock STATE_LOCK st.stale_padding) || return nothing
+    host_sync!(a; write = true)
+    # Another task may have launched on `a` since, or filled it.
+    wait_host!(st, true) do
+        st.stale_padding || return
+        sync_to_host!(st)
+        GC.@preserve a fill_past!(a.data, a.dims, padding_value(T, a.padding))
+        st.newer, st.stale_padding = HOST_NEWER, false
+        return
     end
-    st.stale_padding = false
     return nothing
 end
 
@@ -434,12 +441,20 @@ from the device, and after writing it, sync with `IRON.on_host(identity, a; read
 = false)` before a launch. [`IRON.on_host`](@ref) does both around a function
 and is the way to prefer; both also wait for the launches that use `a`, which
 may still be running. The `Array` is not to be used after `a` and its
-`reshape`s are dropped. For an array with memory for more than its elements
-(see [`NPUArray`](@ref)) it is all of that memory, of the size
-[`IRON.memory_size`](@ref)`(a)`. Its padding is to stay as it is, and is not
-defined after a launch that stores into `a`.
+`reshape`s are dropped. An array with memory for more than its elements (see
+[`NPUArray`](@ref)) is an error: its elements are not next to each other, as
+those of an `Array` are.
 """
-Base.unsafe_wrap(::Type{Array}, a::NPUArray) = reshape(a.data, size(a.data))
+function Base.unsafe_wrap(::Type{Array}, a::NPUArray)
+    has_padding(a) && throw(
+        ArgumentError(
+            "the elements of this $(Base.invokelatest(summary, a)::String) are not next to each other in its memory, as those \
+            of an `Array` are: `IRON.on_host(f, a)` calls `f` with a view of them, and `Array(a)` copies them"
+        )
+    )
+    # Another `Array` of the memory, as resizing `a.data` would be an error of later launches.
+    return reshape(a.data, size(a))
+end
 
 """
     buffer(a::NPUArray) -> XRT.XRTWrap.BO
@@ -677,6 +692,7 @@ function rotate!(a::NPUArray{T, N}) where {T, N}
         spare = a.shared.bo === nothing ? NPUArray{T, N}(nothing, similar(a.data)) : _npu_empty(T, size(a.data))
         host_sync!(a)
         copyto!(spare.data, a.data)
+        shared_buffer(spare).stale_padding = st.stale_padding
         host_wrote!(spare)
     else
         wait_host!(shared_buffer(spare), true)

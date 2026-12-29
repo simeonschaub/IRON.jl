@@ -887,7 +887,10 @@ synchronize before the host uses `A`.
 
 Each array must have the element type and the number of elements of the
 [`Tile`](@ref) type the [`Program`](@ref) gives for its buffer; its shape may
-differ, since the design sees only its column-major storage.
+differ, since the design sees only its column-major storage. Of an array with
+memory for more than its elements, that is all of its memory (see
+[`IRON.memory_size`](@ref)), whose padding holds its value when the run starts and
+is taken to be overwritten by it.
 
 The first call opens the device and loads the xclbin; later calls reuse them.
 """
@@ -900,9 +903,7 @@ end
 function run_arrays!(owner, program::Program, arrays; sync::Bool, async::Bool)
     check_arguments(program, arrays)
     foreach(fill_padding!, arrays)
-    launch_instructions!(owner, [ArrayUse(a, true, true) for a in arrays]; sync, async)
-    foreach(a -> has_padding(a) && (shared_buffer(a).stale_padding = true), arrays)
-    return nothing
+    return launch_instructions!(owner, [ArrayUse(a, true, true, has_padding(a)) for a in arrays]; sync, async)
 end
 
 """

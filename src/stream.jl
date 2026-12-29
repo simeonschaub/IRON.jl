@@ -61,13 +61,16 @@ mutable struct HostWork{W}
     deps::Vector{W}
 end
 
-# An array that a launch uses and whether the launch reads and writes it.
+# An array that a launch uses, whether the launch reads and writes it, and whether it stores
+# past the elements of the array (see `fill_padding!`).
 struct ArrayUse
     # An `NPUArray`.
     array::Any
     reads::Bool
     writes::Bool
+    pads::Bool
 end
+ArrayUse(array, reads::Bool, writes::Bool) = ArrayUse(array, reads, writes, false)
 
 # A buffer that a piece of work uses and whether the work reads and writes it.
 struct BufferUse
@@ -637,6 +640,7 @@ function submit_run!(prepare, start, context, uses; reason::AbstractString, flus
         for use in merged
             use.writes && (use.buffer.newer = DEVICE_NEWER)
         end
+        foreach(use -> use !== nothing && use.pads && (shared_buffer(use.array).stale_padding = true), uses)
         push!(keep, arrays)
         return register!(Work(DeviceRun(run, context, time_ns()), merged, inputs(merged), keep, s, reason))
     end

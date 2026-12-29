@@ -186,6 +186,8 @@ function elementwise!(y, x, f::F, tiles) where {F}
     end
     return nothing
 end
+# An element of the result is computed from those at its place.
+needed_padding(::typeof(elementwise!), ::TileKernel, ::Int) = ()
 const ELEMENTWISE_COLUMNS = 16
 const ELEMENTWISE_ROWS = 64
 # A broadcast over tiles computes 16 rows at a time, so a tile has a multiple

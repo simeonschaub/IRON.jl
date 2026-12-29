@@ -82,11 +82,17 @@ moves, as derived from its indices; the stream of a core each is on, and
 whether a core uses the tile where it arrives or keeps a copy; the memory of a
 core; every tile that a function such as `muladd` copies, because what it is
 computed from is used afterwards; and with `program = true`, the program memory its code takes, for which
-the design is built. [`@device_code_tiles`](@ref) is the same for a call that
+the design is built. Where the stages of a program are more than one launch, it says why. [`@device_code_tiles`](@ref) is the same for a call that
 is written as for `@npu`.
 """
 function NPUTile.report(io::IO, f, args...; grid = nothing, program::Bool = false)
-    foreach(call -> NPUTile.report(io, call; program), launched_calls(f, args; grid))
+    calls = launched_calls(f, args; grid)
+    foreach(call -> NPUTile.report(io, call; program), calls)
+    arrays = launch_arrays(calls)
+    plans, reloads = stage_reloads(TileStage[TileStage(analyzed(call), call, arrays) for call in calls], arrays)
+    for found in reloads
+        println(io, "stage ", found.stage, " starts another launch on the same design: ", reload_reason(plans, found))
+    end
     return nothing
 end
 NPUTile.report(f, args...; kwargs...) = NPUTile.report(stdout, f, args...; kwargs...)
@@ -109,8 +115,8 @@ end
 function NPUTile.report(io::IO, call::TileCall; program::Bool = false)
     kernel, arrays = analyzed(call), launch_arrays(TileCall[call])
     kernels, stages = TileKernel[kernel], TileStage[TileStage(kernel, call, arrays)]
-    buffers = map(stage_buffers, stages)
-    plan = only(launch_memory(stages, buffers, arrays, loaded_padding(stages, buffers, arrays)).plans)
+    memory = launch_memory(stages, arrays)
+    plan = only(memory.plans)
     design = kernels_design(kernels; stages_memory(kernels, stages, arrays, TileOptions())...)
     core = only(design.plans)
     streams = design.streams
@@ -140,7 +146,7 @@ function NPUTile.report(io::IO, call::TileCall; program::Bool = false)
         println(io)
         describe_motion(io, kernel, a)
     end
-    for (b, reason) in launch_copies(stages, arrays)
+    for (b, reason) in launch_copies(memory, arrays)
         name = names[kernel.arrays[findfirst(==(b), only(stages).arrays)]]
         println(io, "  ", name, " is copied for every launch: ", reason)
     end
@@ -249,7 +255,10 @@ end
 function sequence_call(f, args::Tuple; io::IO = stdout, grid = nothing, design = nothing)
     stages, arrays = launched_stages(f, args; grid)
     design === nothing && (design = launch_design(stages, arrays, TileOptions()))
-    println(io, generate_sequence(launch_parts(design, stage_kinds(design, stages), stages, arrays).program))
+    for range in launch_ranges(stages, arrays)
+        own, used = stages_alone(stages[range], arrays)
+        println(io, generate_sequence(launch_parts(design, stage_kinds(design, own), own, arrays[used]).program))
+    end
     return nothing
 end
 

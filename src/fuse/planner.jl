@@ -138,9 +138,11 @@ function plan_list(stages, before::Int)
     for (i, (dest, x)) in enumerate(stages)
         steps, spare = stage_steps(dest, x, length(stages) == 1)
         mine = NPUArray[a for (_, _, choice) in steps for call in choice.calls for a in array_arguments(call)]
-        if any(a -> any(b -> may_overlap(a, b), arrays), mine)
+        if any(a -> any(b -> may_overlap(a, b), arrays), mine) || reloads_padding(tile_stages, arrays, steps)
             # An array of this stage overlaps one of the launch: what the
-            # launch stores is in the buffer when it has ended.
+            # launch stores is in the buffer when it has ended. Or the stage
+            # loads padding that the launch stores into, which the host fills
+            # when it has ended.
             push!(planned, PlannedLaunch(tile_stages, arrays, fresh, floats, checks, false, nothing, of))
             arrays, fresh, tile_stages, floats = NPUArray[], Int[], TileStage[], Int[]
             checks, of = Tuple{Vector{Int}, Int}[], Int[]
@@ -176,6 +178,23 @@ function plan_list(stages, before::Int)
     end
     push!(planned, PlannedLaunch(tile_stages, arrays, fresh, floats, checks, false, nothing, of))
     return planned
+end
+
+# Whether the calls of the `steps` of a stage load padding that `stages` on `arrays` store into.
+function reloads_padding(stages::Vector{TileStage}, arrays::Vector{NPUArray}, steps)
+    isempty(stages) && return false
+    all_stages, all_arrays = copy(stages), copy(arrays)
+    for (_, _, choice) in steps, call in choice.calls
+        places = Int[array_place!(all_arrays, a) for a in array_arguments(call)]
+        push!(all_stages, TileStage(analyzed(call), call.grid, integer_values(call), places))
+    end
+    return try
+        length(launch_ranges(all_stages, all_arrays)) > 1
+    catch e
+        # Loads of one array with two padding modes, or a stage that no launch has.
+        e isa KernelError || rethrow()
+        true
+    end
 end
 
 """

@@ -59,13 +59,15 @@ using ..IRON: PaddingMode
 What a tile that reaches past the end of its array holds there, as the keyword
 `padding_mode` of [`nt.load`](@ref) and [`nt.eachtile`](@ref) says it. The
 members are cuTile.jl's: `nt.PaddingMode.Zero` (the default here),
-`Undetermined` (anything, which here is zeros), `NegZero`, `Nan`, `PosInf` and
+`Undetermined` (anything, of which a launch need not take care), `NegZero`, `Nan`, `PosInf` and
 `NegInf`, the last four for arrays of floats.
 
-The host pads: an array whose memory does not hold whole tiles, or whose padding
-is of another mode, is copied to one that does, filled with the value of the mode
-(see [`IRON.memory_size`](@ref) and [`IRON.prepare`](@ref)). So the loads that a
-launch makes of one array have one mode.
+The host pads: an array whose memory does not hold whole tiles, or whose own
+`padding` (see [`NPUArray`](@ref)) is another mode, is copied to one that does,
+filled with the value of the mode (see [`IRON.prepare`](@ref)). So the loads that a
+launch makes of one array have one mode. Where a stage of a program loads padding
+that an earlier one stored into, the program is two launches, and the host fills
+the padding between them; [`nt.report`](@ref) says so.
 """
 PaddingMode
 

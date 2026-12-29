@@ -494,7 +494,11 @@ on one design.
 ### Limits of a launch
 
 A launch that does not fit is an error that says what does not fit. Nothing
-is split behind your back.
+is split behind your back, with one exception: where a stage loads the padding of
+an array (see [Arrays that do not divide into tiles](@ref)) after an earlier stage
+stored past the end of that array, the host fills it in between, so the program is
+two launches on one design. `nt.report` says so. Tiles that divide the size, or
+`padding_mode = nt.PaddingMode.Undetermined`, keep it one launch.
 
 - **15 arrays** to a launch, with those in structs counted one by one.
 - **64 KiB of memory in a core**, for two buffers on each of its streams and
