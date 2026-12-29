@@ -2896,7 +2896,7 @@ if npu_present()
         @test occursin("the kernel stores 160 elements one at a time", report) && count("one at a time", report) == 1
     end
 
-    @testset "tile kernels on the NPU" begin
+    @testset verbose = true "tile kernels on the NPU" begin
         rng = Xoshiro(7)
         # Small integers. The `Float32` adder of a core aligns the operand with
         # the smaller exponent to the last place of the other without guard
