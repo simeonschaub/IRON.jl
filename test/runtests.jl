@@ -1909,6 +1909,7 @@ end
         # crashes rather than reporting it. The scalar FP8 kernels below do run.
     end
 
+    include("cache.jl")
     include("elementwise.jl")
     include("loops.jl")
 

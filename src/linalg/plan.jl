@@ -397,11 +397,8 @@ function column_pass(fused::Fused, M::Integer, Mc::Integer, columns, cols::Integ
     return ColumnPass(; fused, rows = M, block = 32 * d, columns = q, cols, out)
 end
 
-# The plans of this session, and what `code_world` remembers. Held while a plan is
-# looked up and, the first time, made, so that a launch is compiled once however
-# many tasks ask for it.
-const MATMUL_PLANS = Dict{Any, MatMulPlan}()
-const MATMUL_PLANS_LOCK = ReentrantLock()
+# The plans of this session, by `launch_key`.
+const MATMUL_PLANS = SessionCache{Any, MatMulPlan}()
 
 # The world age since which the code of `f` for arguments of `types`, with
 # everything it calls, is what it is now as a core compiles it: Julia's own record
@@ -433,26 +430,18 @@ function tree_world(::Type{Apply{F, A}}, S, T) where {F, A}
     return max(world, code_world(F.instance, types))
 end
 
-# Per fused function and operand type: the world age it was last looked at in,
-# and its `tree_world` then.
-const FUSED_WORLDS = Dict{Tuple{Fused, Type}, Tuple{UInt, UInt}}()
+# The `tree_world` of each fused function and operand type.
+const FUSED_WORLDS = SessionCache{Tuple{Fused, Type}, UInt}(; by_world = true)
 
 # The world age since which the functions of `fused` are what they are now. A
 # plan is for that code: defining one of the functions again, or anything they
 # call, gives the same expression another plan.
-function fused_world(fused::Fused, ::Type{T}) where {T}
-    now = Base.get_world_counter()
-    checked, world = get(FUSED_WORLDS, (fused, T), (UInt(0), UInt(0)))
-    if checked != now
-        world = tree_world(typeof(fused).parameters[1], acctype(T), T)
-        FUSED_WORLDS[(fused, T)] = (now, world)
-    end
-    return world
-end
+fused_world(fused::Fused, ::Type{T}) where {T} =
+    get!(() -> tree_world(typeof(fused).parameters[1], acctype(T), T), FUSED_WORLDS, (fused, T))
 fused_world(::Nothing, ::Type) = UInt(0)
 
 # What identifies a launch: the kind of every op, the code of its function, and
-# how the arrays connect them. Called with `MATMUL_PLANS_LOCK` held.
+# how the arrays connect them.
 function launch_key(ops::AbstractVector{MatMulOp})
     _, uses = launch_arrays(ops)
     return [
@@ -475,16 +464,12 @@ numbers in a fused function that the cores take at run time are not part of
 its kind, the others are (see [`runtime_arguments`](@ref)). Defining a fused
 function again, or a function it calls, makes the expression a new kind of
 product with a plan of its own. Tasks may ask at the same time: a plan is made
-once.
+once, and only the tasks that ask for the same one wait for it (see [`once!`](@ref)).
 
 A plan keeps its design open on the device and holds the arrays it pads
 operands and results in; [`IRON.empty_plans!`](@ref) releases all of them.
 """
-function matmul_plan(ops::AbstractVector{MatMulOp})
-    return lock(MATMUL_PLANS_LOCK) do
-        get!(() -> make_plan(ops), MATMUL_PLANS, launch_key(ops))
-    end
-end
+matmul_plan(ops::AbstractVector{MatMulOp}) = once!(() -> make_plan(ops), MATMUL_PLANS, launch_key(ops))
 
 """
     IRON.empty_plans!()
@@ -497,12 +482,12 @@ can call this to release what they hold. The next launch of each kind makes its
 plan again, from the design kept on disk if there is one.
 """
 function empty_plans!()
-    plans = lock(MATMUL_PLANS_LOCK) do
-        plans = collect(values(MATMUL_PLANS))
+    plans = @lock MATMUL_PLANS begin
+        plans = values(MATMUL_PLANS)
         empty!(MATMUL_PLANS)
-        empty!(FUSED_WORLDS)
         plans
     end
+    empty!(FUSED_WORLDS)
     # Other tasks can launch while this waits for the runs of the plans.
     foreach(plan -> @lock(plan.lock, close_design!(plan.compiled)), plans)
     return nothing
