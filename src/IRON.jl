@@ -102,6 +102,7 @@ include("compiler/compiler.jl")
 include("compiler/intrinsics.jl")
 include("compiler/aiecc.jl")
 
+include("stream.jl")
 include("array.jl")
 include("runtime.jl")
 include("packed.jl")
@@ -134,7 +135,10 @@ export shift_round_saturate
 export QuantizedMatrix
 
 public compile, run!, instructions, close_design!, CompiledProgram, Sequence
-public on_host, aligned_array
+public on_host, aligned_array, synchronize, @sync, run_counts, reset_run_counts!
 public inverse_sqrt, logistic, erf, erfc
+
+# XRT aborts a process that ends while a run is under way.
+__init__() = (atexit(finish_at_exit); nothing)
 
 end # module

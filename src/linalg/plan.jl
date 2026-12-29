@@ -656,54 +656,59 @@ end
 # of a design laid out as `layout`. Where A is decoded, they go into its tiles as
 # bytes (see `write_arguments!`).
 function gather_arguments!(gathered::Staged, op::MatMulOp, layout::MatMulLayout, stage::MatMulStage)
+    rotate!(gathered.padded)
+    host_write!(gathered.padded)
     decoded = is_decoded(layout.a)
     values = decoded ? zeros(operand_type(op), stage.M, length(op.arguments)) : nothing
     for (q, x) in enumerate(op.arguments)
         column = if x isa Number
             fill(x, size(op.c, 1))
         else
-            _bo_sync_from_device(buffer(x))
+            host_read!(x)
             vec(x.data)
         end
         decoded ? copy_blocks!(view(values, :, q), column, gathered, false) :
             gather!(gathered, q, column)
     end
     decoded && write_arguments!(gathered.padded.data, values, layout.m, chunk_rows(layout.a, layout.m))
-    _bo_sync_to_device(buffer(gathered.padded))
+    host_wrote!(gathered.padded)
     return nothing
 end
 
+# Copy `x` to its stand-in, which unfinished runs no longer use (see `rotate!`).
 function stage_in!(s::Staged, x::NPUArray)
-    _bo_sync_from_device(buffer(x))
+    rotate!(s.padded)
+    host_read!(x)
+    host_write!(s.padded)
     copy_blocks!(s.padded.data, x.data, s, false)
-    _bo_sync_to_device(buffer(s.padded))
+    host_wrote!(s.padded)
     return nothing
 end
 
+# Copy the stand-in of `x` back to it once the launch has stored into it: work for the
+# host that runs when `x` is next used (see `defer_host!`).
 function stage_out!(x::NPUArray, s::Staged)
-    _bo_sync_from_device(buffer(s.padded))
-    copy_blocks!(s.padded.data, x.data, s, true)
-    _bo_sync_to_device(buffer(x))
+    padded, data = s.padded.data, x.data
+    defer_host!(() -> copy_blocks!(padded, data, s, true), s.padded, x; reason = LAUNCH_FAILED)
     return nothing
+end
+
+# How a launch uses its `arrays`: `uses` has for each of its products or convolutions the
+# positions of the arrays it reads and, last, of the one it stores all of. What an earlier
+# one stores, into the array or a `reshape` of it, is not read as it was before the launch.
+function launch_uses(arrays, uses)
+    reads, writes = falses(length(arrays)), falses(length(arrays))
+    stored(i) = any(j -> writes[j] && arrays[j].shared === arrays[i].shared, eachindex(arrays))
+    for positions in uses
+        foreach(i -> reads[i] |= !stored(i), positions[1:(end - 1)])
+        writes[last(positions)] = true
+    end
+    return ArrayUse[ArrayUse(a, r, w) for (a, r, w) in zip(arrays, reads, writes)]
 end
 
 (plan::MatMulPlan)(ops::AbstractVector{MatMulOp}) = @lock plan.lock launch!(plan, ops)
 
-# Fail if a product of `ops` reads an array without defined contents, where each
-# reads what the ones before it store, and mark their results defined: each
-# stores all of its own.
-function define_results!(ops::AbstractVector{MatMulOp})
-    for op in ops
-        check_defined(storage(op.a))
-        check_defined(storage(op.b))
-        foreach(x -> x isa NPUArray && check_defined(x), op.arguments)
-        op.c.shared.undefined = nothing
-    end
-    return nothing
-end
-
 function launch!(plan::MatMulPlan, ops::AbstractVector{MatMulOp})
-    define_results!(ops)
     arrays, uses = launch_arrays(ops)
     buffers = Vector{NPUArray}(arrays)
     for s in plan.inputs
@@ -711,15 +716,17 @@ function launch!(plan::MatMulPlan, ops::AbstractVector{MatMulOp})
         buffers[s.index] = s.padded
     end
     for s in plan.outputs
-        buffers[s.index] = s.padded
+        # One that the copy back from the launch before still reads has a spare.
+        buffers[s.index] = rotate!(s.padded)
     end
+    launched = launch_uses(buffers, uses)
     for (op, stage, gathered) in zip(ops, plan.layout.stages, plan.arguments)
         gathered === nothing && continue
         gather_arguments!(gathered, op, plan.layout, stage)
-        push!(buffers, gathered.padded)
+        push!(launched, ArrayUse(gathered.padded, true, false))
     end
-    append!(buffers, plan.intermediates)
-    run!(plan.compiled, buffers...; sync = false)
+    append!(launched, ArrayUse(a, false, true) for a in plan.intermediates)
+    launch_instructions!(plan.compiled, launched)
     for s in plan.outputs
         stage_out!(arrays[s.index], s)
     end
@@ -779,8 +786,10 @@ function run_ops!(ops::AbstractVector)
         end
     catch
         for op in ops[start:end]
-            destination(op).shared.undefined = "the $(op_name(op)) that was to store into it \
-                did not complete, as its launch, or one before it, failed"
+            undefine!(
+                destination(op), "the $(op_name(op)) that was to store into it did not complete, as its launch, \
+                or one before it, failed"
+            )
         end
         rethrow()
     end

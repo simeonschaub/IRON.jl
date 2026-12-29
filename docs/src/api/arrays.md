@@ -17,6 +17,8 @@ on_host
 Base.unsafe_wrap(::Type{NPUArray}, ::Array{T, N}) where {T, N}
 Base.unsafe_wrap(::Type{Array}, ::NPUArray)
 aligned_array
+synchronize
+@sync
 ```
 
 ## Matrix products

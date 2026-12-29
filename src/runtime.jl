@@ -24,74 +24,85 @@ end
 
 _bo_map(bo::Bo) = XRT.XRTWrap.map(bo)
 
+# Destroy the buffer object, as its finalizer does, which does nothing afterwards.
+_bo_destroy!(bo::Bo) = (XRT.XRTWrap.CxxWrap.CxxWrapCore.delete(bo); nothing)
+
 _bo_sync_to_device(bo::Bo) = (XRT.XRTWrap.sync!(bo, _TO_DEVICE); nothing)
 _bo_sync_to_device(::Nothing) = nothing
 _bo_sync_from_device(bo::Bo) = (XRT.XRTWrap.sync!(bo, _FROM_DEVICE); nothing)
 _bo_sync_from_device(::Nothing) = nothing
 
+# What a design holds on the device while it is open. The xclbin and the
+# hardware context are kept because the kernel needs both.
+struct OpenDesign
+    xclbin::XRT.XRTWrap.Xclbin
+    context::XRT.XRTWrap.HwContext
+    kernel::XRT.XRTWrap.Kernel
+    # The instruction buffers on this context, by the `CompiledProgram` or
+    # `Sequence` whose instructions they hold. Weak: the buffer of a sequence that
+    # the GC has collected goes when the design next uploads instructions, or closes.
+    instructions::WeakKeyDict{Any, Bo}
+end
+
 # Open the design: register the xclbin, open a hardware context on it and make the
-# kernel by name. The three objects are returned together because each must stay
-# alive for the kernel to be usable. XRT reads an xclbin only from a file, so the
-# bytes are written to a file of their own, which XRT has read in full when the
-# `Xclbin` is constructed.
-function _open_design(dev, xclbin_bytes::Vector{UInt8}, kernel_name::AbstractString)
+# kernel by name. XRT reads an xclbin only from a file, so the bytes are written
+# to a file of their own, which XRT has read in full when the `Xclbin` is
+# constructed.
+function OpenDesign(dev, xclbin_bytes::Vector{UInt8}, kernel_name::AbstractString)
     xclbin = mktemp() do path, io
         write(io, xclbin_bytes)
         close(io)
         XRT.XRTWrap.Xclbin(path)
     end
     uuid = XRT.XRTWrap.register_xclbin(dev, xclbin)
-    hwctx = XRT.XRTWrap.HwContext(dev, uuid)
-    kernel = XRT.XRTWrap.Kernel(hwctx, String(kernel_name))
-    return xclbin, hwctx, kernel
+    context = XRT.XRTWrap.HwContext(dev, uuid)
+    kernel = XRT.XRTWrap.Kernel(context, String(kernel_name))
+    return OpenDesign(xclbin, context, kernel, WeakKeyDict{Any, Bo}())
+end
+
+# End what the design holds on the device: the instruction buffers first, then
+# the kernel, its hardware context and the xclbin.
+function Base.close(design::OpenDesign)
+    foreach(finalize, values(design.instructions))
+    empty!(design.instructions)
+    foreach(finalize, (design.kernel, design.context, design.xclbin))
+    return nothing
 end
 
 # The bank XRT assigns to a kernel argument.
 _group_id(kernel, argno::Integer) = XRT.XRTWrap.group_id(kernel, Cint(argno))
 
-# Launch: the fixed NPU argument layout is opcode (3), instruction BO, instruction
-# word count, then the data BOs in order. Scalars go as 64-bit; XRT copies only as
-# many bytes as the kernel's argument declares.
-function _run(kernel, instr::Bo, ninstr::Integer, arrays)
+# Start a run: the fixed NPU argument layout is opcode (3), instruction BO,
+# instruction word count, then the data BOs in order. Scalars go as 64-bit; XRT
+# copies only as many bytes as the kernel's argument declares.
+function start_run(kernel, instr::Bo, ninstr::Integer, args::AbstractVector)
     run = XRT.Run(kernel)
     XRT.set_arg!(run, 0, UInt64(3))
     XRT.set_arg!(run, 1, instr)
     XRT.set_arg!(run, 2, UInt64(ninstr))
-    for (i, a) in enumerate(arrays)
-        XRT.set_arg!(run, 2 + i, buffer(a))
+    for (i, bo) in enumerate(args)
+        bo === nothing || XRT.set_arg!(run, 2 + i, bo)
     end
-    state = _wait_for(run, arrays)
-    # The run holds on to the kernel's hardware context until it is released.
-    finalize(run)
-    # A launch that the driver gave up on has not written its results.
-    state == XRT.XRTWrap.ErtCmdState.COMPLETED || error(
-        "IRON: the launch did not complete: the device reports $state. The buffers \
-        of its results are not valid"
-    )
-    return nothing
+    XRT.start(run)
+    return run
 end
 
-# The arrays made by `unsafe_wrap` of launches that are not known to have ended. The
-# driver keeps the memory of its own buffers while the NPU uses it, but not that of
-# an `Array`, so they are kept for as long as the process runs.
-const UNFINISHED = NPUArray[]
+const ERT = XRT.XRTWrap.ErtCmdState
+const RUNNING_STATES = (ERT.NEW, ERT.QUEUED, ERT.SUBMITTED, ERT.RUNNING)
 
-# Start `run`, a launch on `arrays`, and wait until it ends. The caller holds
-# `DEVICE_LOCK`, so one task at a time adds to `UNFINISHED`.
-function _wait_for(run, arrays)
-    state = nothing
-    try
-        GC.@preserve arrays begin
-            XRT.start(run)
-            state = XRT.wait(run)
-        end
-    finally
-        state == XRT.XRTWrap.ErtCmdState.COMPLETED || foreach(arrays) do a
-            a.shared.wrapped && !any(b -> b === a, UNFINISHED) && push!(UNFINISHED, a)
-        end
-    end
-    return state
+run_finished(run::XRT.XRTWrap.Run) = XRT.XRTWrap.state(run) ∉ RUNNING_STATES
+
+# A run that the driver gave up on has not written its results.
+function run_wait(run::XRT.XRTWrap.Run)
+    state = XRT.wait(run)
+    return state == ERT.COMPLETED ? nothing : "the device reports $state"
 end
+
+# The run holds on to the kernel's hardware context until it is released.
+run_release!(run::XRT.XRTWrap.Run) = (finalize(run); nothing)
+
+# Why the buffers a launch was to store into have no defined contents when it fails.
+const LAUNCH_FAILED = "the launch that was to store into it did not complete"
 
 # --- process-wide device -----------------------------------------------------
 # One device handle, opened on first use and shared by every buffer and launch --
@@ -100,10 +111,9 @@ end
 
 const _DEVICE = Ref{Union{XRT.XRTWrap.Device, Nothing}}(nothing)
 
-# Held while the device is opened, while a design is opened or closed, and for the
-# whole of a launch. The array runs one design at a time in any case, so tasks
-# that launch lose nothing by taking turns, and a design is never closed to make
-# room for another while a launch of it is under way.
+# Held while the device is opened, while a design is opened or closed, and while
+# a run is submitted (see `submit_run!`); not while a run is waited for. A design
+# that is closed has its unfinished runs waited for first.
 const DEVICE_LOCK = ReentrantLock()
 
 function _device!()
@@ -117,39 +127,119 @@ end
 
 # --- NPUArray allocation (used by array.jl) ----------------------------------
 
+# The NPU reads host memory a page at a time, and a transfer in short runs of bytes,
+# such as the rows of a tile of a tall matrix, takes much longer over pages of 4 KiB,
+# where every run may be in another page, than over large ones. The memory that XRT
+# allocates is in small pages. So the buffer of an array of `LARGE_PAGE` bytes or
+# more is of memory that is mapped here, for which the system is asked for large
+# pages. It may not give them, and the array is then in small ones. A smaller array
+# has no whole large page to be in, and measured on NPU2 (Strix), it gains nothing
+# from one.
+
+# The bytes of a large page, which starts at a multiple of them, and of a small one.
+const LARGE_PAGE = 2^21
+const SMALL_PAGE = 4096
+
+# Of `mmap` and `madvise` on Linux.
+const PROT_READ_WRITE = Cint(0x03)
+const MAP_PRIVATE_ANONYMOUS = Cint(0x22)
+const MADV_DONTFORK = Cint(10)
+const MADV_HUGEPAGE = Cint(14)
+
+unmap(p::Ptr{Cvoid}, nbytes::Integer) = (@ccall munmap(p::Ptr{Cvoid}, nbytes::Csize_t)::Cint; nothing)
+
+# Map `nbytes`, a multiple of `SMALL_PAGE`, from a multiple of `LARGE_PAGE` on, with
+# the advice to have them in large pages. Those lie within the mapping, so that its
+# last bytes are in small pages and no more memory is used than asked for. `nothing`
+# if the system does not do it.
+#
+# A child process does not get the mapping. With a child of `fork` that has it, a
+# write splits the large pages into small ones, which they stay after the child has
+# ended. (One that `run` starts was not seen to do that.)
+function map_large_pages(nbytes::Int)
+    mapped = nbytes + LARGE_PAGE
+    p = @ccall mmap(C_NULL::Ptr{Cvoid}, mapped::Csize_t, PROT_READ_WRITE::Cint, MAP_PRIVATE_ANONYMOUS::Cint, (-1)::Cint, 0::Clong)::Ptr{Cvoid}
+    p == Ptr{Cvoid}(-1) && return nothing
+    # What is mapped before and after is given back.
+    before = Int(mod(-UInt(p), LARGE_PAGE))
+    before == 0 || unmap(p, before)
+    start = p + before
+    unmap(start + nbytes, LARGE_PAGE - before)
+    for advice in (MADV_HUGEPAGE, MADV_DONTFORK)
+        (@ccall madvise(start::Ptr{Cvoid}, nbytes::Csize_t, advice::Cint)::Cint) == 0 && continue
+        unmap(start, nbytes)
+        return nothing
+    end
+    return start
+end
+
+# A buffer of `nbytes` in large pages that IRON maps, or `nothing` if there
+# cannot be one: the driver may also limit how much memory of a process it takes.
+# The memory is given back with the buffer (see `end_buffer!`), which is after
+# every run that uses it (see `Work`), and never for what a lost run may still use.
+function large_buffer(dev, nbytes::Int)
+    whole = cld(nbytes, SMALL_PAGE) * SMALL_PAGE
+    p = map_large_pages(whole)
+    p === nothing && return nothing
+    bo = try
+        Bo(dev, p, Csize_t(nbytes), XRT.XRTWrap.BOFlags.HOST_ONLY, 0)
+    catch err
+        unmap(p, whole)
+        err isa InterruptException && rethrow()
+        @debug "IRON: no buffer in large pages" nbytes err
+        return nothing
+    end
+    return SharedBuffer(bo; mapping = (p, whole))
+end
+
+# How much of the memory of `a` is in large pages, from 0 to 1, for timings: the
+# system gives small pages without a word when it has no large ones, and a launch
+# may then take much longer. Linux says it of whole mappings, so for an array that
+# shares its mapping with other memory this is the most it can be.
+function part_in_large_pages(a::NPUArray)
+    isempty(a) && return 0.0
+    start, stop = memory_range(a.data)
+    kilobytes, inside = 0, false
+    for line in eachline("/proc/self/smaps")
+        range = match(r"^([0-9a-f]+)-([0-9a-f]+) ", line)
+        if range !== nothing
+            from, to = parse.(UInt, range.captures; base = 16)
+            inside = from < stop && start < to
+        elseif inside && startswith(line, "AnonHugePages:")
+            kilobytes += parse(Int, split(line)[2])
+        end
+    end
+    return min(1.0, 1024 * kilobytes / sizeof(a.data))
+end
+
 # Allocate an NPU-resident, host-mapped buffer of shape `dims`, its contents left
 # uninitialized. Data buffers are host-only in bank 0, the default the Python
 # XRTTensor uses; the caller fills and syncs it. The mapping is wrapped as a
 # column-major array over the buffer, so it indexes like any Julia array. The
-# buffer object is owned by the NPUArray and freed with it by the GC.
+# buffer object is owned by the NPUArray and freed with it by the GC. An array
+# without elements has no buffer, as the driver makes none of no bytes; no
+# launch takes it (see `check_buffers`).
 function _npu_empty(::Type{T}, dims::Dims{N}) where {T, N}
+    nbytes = prod(dims) * sizeof(T)
+    nbytes == 0 && return NPUArray{T, N}(nothing, Array{T, N}(undef, dims))
     dev = _device!()
-    bo = _bo_alloc(dev, prod(dims) * sizeof(T), 0, false)
-    data = unsafe_wrap(Array, Ptr{T}(_bo_map(bo)), dims; own = false)
-    return NPUArray{T, N}(bo, data)
+    shared = nbytes >= LARGE_PAGE ? large_buffer(dev, nbytes) : nothing
+    shared === nothing && (shared = SharedBuffer(_bo_alloc(dev, nbytes, 0, false)))
+    p = shared.mapping === nothing ? _bo_map(shared.bo) : first(shared.mapping)
+    data = unsafe_wrap(Array, Ptr{T}(p), dims; own = false)
+    return NPUArray{T, N}(shared, data)
 end
 
 # An NPU buffer of the memory of `A`, which starts at a multiple of a page and
 # has at least one byte: a host-only buffer over the user's pointer, the one
 # kind that the driver takes one for. The array's `data` is an array of the memory of
-# `A`, so the memory is there while the array is. The buffer may be freed after the memory:
-# that does not touch the memory.
+# `A`, so the memory is there while the array is. The GC may free the memory
+# before the buffer object: the driver has the pages pinned until then and does
+# not read the address again (see `end_buffer!`).
 function _npu_wrap(A::Array{T, N}) where {T, N}
     dev = _device!()
     bo = Bo(dev, Ptr{Nothing}(pointer(A)), Csize_t(sizeof(A)), XRT.XRTWrap.BOFlags.HOST_ONLY, 0)
-    return NPUArray{T, N}(SharedBuffer(bo; wrapped = true), reshape(A, size(A)), A)
-end
-
-# Launch on `arrays`, the buffers of the design in argument order, and sync around
-# it: all of them with `sync`, and otherwise those of an `Array` of the user's, which
-# the host writes and reads without a sync of its own.
-function _launch(kernel, instr::Bo, ninstr::Integer, arrays, sync::Bool)
-    synced = filter(a -> sync || a.shared.wrapped, arrays)
-    foreach(a -> _bo_sync_to_device(buffer(a)), synced)
-    foreach(a -> a.shared.current = false, arrays)
-    _run(kernel, instr, ninstr, arrays)
-    foreach(sync_from_device!, synced)
-    return nothing
+    return NPUArray{T, N}(SharedBuffer(bo; wrapped = true, memory = memory_range(A)), reshape(A, size(A)), A)
 end
 
 # --- compiled program --------------------------------------------------------
@@ -167,29 +257,20 @@ the first [`run!`](@ref) and reused thereafter; they are released by
 [`close_design!`](@ref), or with the `CompiledProgram` by the garbage collector.
 """
 mutable struct CompiledProgram
-    program::Program
-    xclbin::Vector{UInt8}
-    insts::Vector{UInt32}
+    const program::Program
+    const xclbin::Vector{UInt8}
+    const insts::Vector{UInt32}
     # What `aiecc` saved of the build at the placed and routed design, kept when
     # the program was compiled with `checkpoint = true` so that other runtime
     # sequences can be run on it (see `instructions`); `nothing` otherwise.
-    checkpoint::Union{Nothing, Checkpoint}
-    # The launch context and instruction buffer, opened lazily on the first run! and
-    # reused. `nothing` until then; the XRT objects are released with the CompiledProgram
-    # by the GC. `xclbin_obj` and `hwctx` are held only to keep the kernel usable.
-    xclbin_obj::Union{XRT.XRTWrap.Xclbin, Nothing}
-    hwctx::Union{XRT.XRTWrap.HwContext, Nothing}
-    kernel::Union{XRT.XRTWrap.Kernel, Nothing}
-    instr_bo::Union{Bo, Nothing}
-    # The `Sequence`s that have an instruction buffer on this design while it is
-    # open, which is closed with it. Weak: a sequence nothing else refers to is
-    # released by the GC.
-    sequences::Vector{WeakRef}
+    const checkpoint::Union{Nothing, Checkpoint}
+    # What the design holds on the device, from its first run until it is closed.
+    # The GC releases it with the `CompiledProgram`.
+    open::Union{Nothing, OpenDesign}
 end
 
 # A design that is not open.
-CompiledProgram(program, xclbin, insts, checkpoint = nothing) =
-    CompiledProgram(program, xclbin, insts, checkpoint, nothing, nothing, nothing, nothing, WeakRef[])
+CompiledProgram(program, xclbin, insts, checkpoint = nothing) = CompiledProgram(program, xclbin, insts, checkpoint, nothing)
 
 # The identity of an artifact directory is its content hash, which is the name the
 # package manager stores it under. Any other directory (a development override, a
@@ -506,14 +587,10 @@ was compiled for another: see [`instructions`](@ref). Run it with
 first run and reused, and released when its design is closed
 ([`close_design!`](@ref)) or with the `Sequence` by the garbage collector.
 """
-mutable struct Sequence
-    design::CompiledProgram
-    program::Program
-    insts::Vector{UInt32}
-    instr_bo::Union{Bo, Nothing}
-    # The kernel the instruction buffer was allocated for: a design that is closed
-    # and opened again has another.
-    kernel::Union{XRT.XRTWrap.Kernel, Nothing}
+mutable struct Sequence # mutable to be a key of `OpenDesign`'s instruction buffers
+    const design::CompiledProgram
+    const program::Program
+    const insts::Vector{UInt32}
 end
 
 """
@@ -578,7 +655,7 @@ function instructions(
     else
         collect(build())
     end
-    return Sequence(c, p, collect(reinterpret(UInt32, bytes)), nothing, nothing)
+    return Sequence(c, p, collect(reinterpret(UInt32, bytes)))
 end
 
 # What differs between the designs of the programs `q` and `p`, outside of their
@@ -625,22 +702,16 @@ const OPEN_DESIGNS = WeakRef[]
 Release the hardware context of `compiled` and what was opened with it: its
 instruction buffer and those of the [`Sequence`](@ref)s that ran on it. The
 design stays compiled, and opens again when it or one of them is next run.
+Unfinished runs on it are waited for first.
 """
 function close_design!(c::CompiledProgram)
     @lock DEVICE_LOCK begin
-        for w in c.sequences
-            sequence = w.value
-            sequence === nothing && continue
-            sequence.instr_bo === nothing || finalize(sequence.instr_bo)
-            sequence.instr_bo = sequence.kernel = nothing
-        end
-        empty!(c.sequences)
-        for field in (:instr_bo, :kernel, :hwctx, :xclbin_obj)
-            object = getfield(c, field)
-            object === nothing || finalize(object)
-            setfield!(c, field, nothing)
-        end
-        filter!(w -> w.value !== nothing && w.value !== c, OPEN_DESIGNS)
+        finish_context!(c)
+        forget_open!(c)
+        # What a lost run may still use is not freed.
+        (@lock STATE_LOCK any(w -> runs_on(w, c), LOST)) && return nothing
+        c.open === nothing || close(c.open)
+        c.open = nothing
     end
     return nothing
 end
@@ -654,8 +725,12 @@ const MAX_OPEN_DESIGNS = 8
 # is skipped: its context went with it.
 function close_oldest_design!()
     while !isempty(OPEN_DESIGNS)
-        design = popfirst!(OPEN_DESIGNS).value
-        design === nothing && continue
+        design = first(OPEN_DESIGNS).value
+        if design === nothing
+            popfirst!(OPEN_DESIGNS)
+            continue
+        end
+        # This takes it out of the list, once its runs have ended.
         close_design!(design)
         return true
     end
@@ -680,18 +755,22 @@ function open_evicting(open)
     return open_evicting(open)
 end
 
-# Open the kernel on first use and cache it. Beyond `MAX_OPEN_DESIGNS`, or when the
-# device has no hardware context left, the least recently run design of this
-# session is closed to make room, and reopens when it is run again.
-function _kernel!(c::CompiledProgram)
-    filter!(w -> w.value !== nothing && w.value !== c, OPEN_DESIGNS)
-    if c.kernel === nothing
+# Take `c` out of the designs that are open, and those that the GC has collected.
+forget_open!(c::CompiledProgram) = filter!(w -> w.value !== nothing && w.value !== c, OPEN_DESIGNS)
+
+# What `c` holds on the device, opened on its first use. Beyond
+# `MAX_OPEN_DESIGNS`, or when the device has no hardware context left, the least
+# recently run design of this session is closed to make room, and opens again
+# when it is next run.
+function open!(c::CompiledProgram)
+    forget_open!(c)
+    if c.open === nothing
         while length(OPEN_DESIGNS) >= MAX_OPEN_DESIGNS && close_oldest_design!()
         end
-        c.xclbin_obj, c.hwctx, c.kernel = open_evicting(() -> _open_design(_device!(), c.xclbin, KERNEL_NAME))
+        c.open = open_evicting(() -> OpenDesign(_device!(), c.xclbin, KERNEL_NAME))
     end
     push!(OPEN_DESIGNS, WeakRef(c))
-    return c.kernel
+    return c.open::OpenDesign
 end
 
 # A buffer on the device that holds the instruction stream `insts`: cacheable, in
@@ -704,10 +783,75 @@ function upload_instructions(kernel, insts::Vector{UInt32})
     return bo
 end
 
-# Upload the instruction stream of `c` once.
-function _instr_bo!(c::CompiledProgram, kernel)
-    c.instr_bo === nothing && (c.instr_bo = upload_instructions(kernel, c.insts))
-    return c.instr_bo
+# The kernel of the open design of `owner` (a `CompiledProgram` or one of its
+# `Sequence`s) and the buffer of the owner's instructions on it, uploaded once
+# for each time that the design is opened.
+function kernel_and_instructions!(owner::Union{CompiledProgram, Sequence})
+    design = open!(compiled(owner))
+    return design.kernel, get!(() -> upload_instructions(design.kernel, owner.insts), design.instructions, owner)
+end
+
+# What the runs of this session add up to since `reset_run_counts!`, the design
+# of the last one submitted, and when the last one seen to end ended. Guarded by
+# `STATE_LOCK`.
+mutable struct RunCounts
+    runs::Int
+    switches::Int
+    seconds::Float64
+    last::WeakRef
+    ended::UInt64
+end
+const RUN_COUNTS = RunCounts(0, 0, 0.0, WeakRef(nothing), 0)
+
+"""
+    IRON.run_counts() -> (; runs, switches, designs, seconds)
+
+What this session has run on the NPU since [`IRON.reset_run_counts!`](@ref): the
+number of runs of a design submitted, which is the number of launches; how many
+of them were submitted on another design than the run before, for which the NPU
+loads that design first; the number of designs that hold a hardware context now;
+and the time the runs that have been seen to end took, from their start until
+that was seen, in seconds, with a time when several runs were under way counted
+once: call [`IRON.synchronize`](@ref) first for all that were submitted. That
+includes the NPU's loading of a design that is not the one of the
+run before, and not what a design's first run does before it starts: opening
+the design and its hardware context.
+"""
+function run_counts()
+    designs = @lock DEVICE_LOCK count(w -> w.value !== nothing, OPEN_DESIGNS)
+    return @lock STATE_LOCK (; RUN_COUNTS.runs, RUN_COUNTS.switches, designs, RUN_COUNTS.seconds)
+end
+
+"""
+    IRON.reset_run_counts!()
+
+Start the counts of [`IRON.run_counts`](@ref) again from zero.
+"""
+function reset_run_counts!()
+    @lock STATE_LOCK begin
+        RUN_COUNTS.runs = RUN_COUNTS.switches = 0
+        RUN_COUNTS.seconds = 0.0
+    end
+    return nothing
+end
+
+# Count a run of `design` that is being submitted. With `STATE_LOCK` held.
+function count_run!(design)
+    RUN_COUNTS.runs += 1
+    if RUN_COUNTS.last.value !== design
+        RUN_COUNTS.switches += 1
+        RUN_COUNTS.last = WeakRef(design)
+    end
+    return nothing
+end
+
+# Add the time of a run that started at `started` and was seen to end at
+# `ended`, less what an earlier run seen to end counted of it. With `STATE_LOCK` held.
+function add_seconds!(started::UInt64, ended::UInt64)
+    from = max(started, RUN_COUNTS.ended)
+    ended > from && (RUN_COUNTS.seconds += 1.0e-9 * (ended - from))
+    RUN_COUNTS.ended = max(RUN_COUNTS.ended, ended)
+    return nothing
 end
 
 # The DMAs of a design move the bytes its buffer types describe, so an array of
@@ -727,59 +871,85 @@ function check_arguments(p::Program, arrays)
 end
 
 """
-    run!(compiled, arrays...; sync = true) -> nothing
+    run!(compiled, arrays...; sync = true, async = false) -> nothing
 
 Run the design on the NPU and wait for it to finish. `arrays` are the NPU-resident
 [`NPUArray`](@ref)s -- one per runtime sequence argument, in order. Their buffers
 are used in place; copy results to the host with `Array`.
 
-With `sync = true` every buffer is flushed to the device before the launch and
-read back after it, so data written straight into an array's host mapping is seen
-by the design. An `NPUArray` is already flushed when it is constructed or written
-through `setindex!`, and `Array` reads it back, so `sync = false` is enough when
-the buffers are only touched that way; the call then costs the launch alone.
-An array made by `unsafe_wrap(NPUArray, A)` is synced both ways whatever `sync`
-is, since the host writes and reads `A` directly.
+With `async = true` the run is submitted to the task's stream and `run!`
+returns without waiting for it, as a CUDA launch does: reading one of the
+arrays on the host waits for it (see [`NPUArray`](@ref)), and
+[`IRON.synchronize`](@ref) waits for all of the task's runs. A run that fails
+then has the error thrown at the wait. The run counts as writing all of
+`arrays`, so a later run that uses one of them comes after it.
+
+An `NPUArray` keeps track of which side wrote it last, so its caches are synced
+only where that is needed. With `sync = true`, every buffer is synced to the
+device before the launch anyway, and, without `async`, read back after it, so
+data written straight into an array's host mapping (`a.data`) is seen by the
+design, and the other way. That is a cache flush per buffer; `sync = false`
+leaves it out. An array made by `unsafe_wrap(NPUArray, A)` is synced to the
+device whatever `sync` is, since the host writes and reads `A` directly, and
+synced back when a run that stored into it is found to have ended: with `async`,
+synchronize before the host uses `A`.
 
 Each array must have the element type and the number of elements of the
 [`Tile`](@ref) type the [`Program`](@ref) gives for its buffer; its shape may
 differ, since the design sees only its column-major storage.
 
 The first call opens the device and loads the xclbin; later calls reuse them.
-Launches from several tasks run one after another.
 """
-function run!(c::CompiledProgram, arrays::NPUArray...; sync::Bool = true)
+function run!(c::CompiledProgram, arrays::NPUArray...; sync::Bool = true, async::Bool = false)
     check_arguments(c.program, arrays)
     flush!()
-    foreach(check_defined, arrays)
-    @lock DEVICE_LOCK begin
-        kernel = _kernel!(c)
-        instr = _instr_bo!(c, kernel)
-        _launch(kernel, instr, length(c.insts), arrays, sync)
-    end
-    return nothing
+    return launch_instructions!(c, [ArrayUse(a, true, true) for a in arrays]; sync, async)
 end
 
 """
-    run!(sequence, arrays...; sync = true) -> nothing
+    run!(sequence, arrays...; sync = true, async = false) -> nothing
 
 Run the [`Sequence`](@ref) `sequence` on its design, as [`run!`](@ref) runs a
 compiled program: `arrays` are its program's host buffers.
 """
-function run!(s::Sequence, arrays::NPUArray...; sync::Bool = true)
+function run!(s::Sequence, arrays::NPUArray...; sync::Bool = true, async::Bool = false)
     check_arguments(s.program, arrays)
     flush!()
-    foreach(check_defined, arrays)
-    @lock DEVICE_LOCK begin
-        kernel = _kernel!(s.design)
-        if s.instr_bo === nothing || s.kernel !== kernel
-            s.instr_bo === nothing || finalize(s.instr_bo)
-            s.instr_bo = s.kernel = nothing
-            s.instr_bo, s.kernel = upload_instructions(kernel, s.insts), kernel
-            filter!(w -> w.value !== nothing && w.value !== s, s.design.sequences)
-            push!(s.design.sequences, WeakRef(s))
-        end
-        _launch(kernel, s.instr_bo, length(s.insts), arrays, sync)
+    return launch_instructions!(s, [ArrayUse(a, true, true) for a in arrays]; sync, async)
+end
+
+# Fail if an array of the `uses` of a launch has no buffer on the device (see
+# `_npu_empty`): the run would be started without it.
+function check_buffers(uses)
+    for use in uses
+        (use === nothing || use.array.shared.bo !== nothing) && continue
+        error(
+            "IRON: a launch was given an array of size $(join(size(use.array), " x ")), which has no buffer on the device, \
+            as an array without elements has none; it was not run"
+        )
     end
+    return nothing
+end
+
+compiled(c::CompiledProgram) = c
+compiled(s::Sequence) = s.design
+
+# Submit a run of the instructions of `owner`, a design or one of its sequences,
+# and without `async` wait for it. `uses` has an `ArrayUse` for each host buffer
+# of the owner's program, which is known to fit it, or `nothing` for a buffer
+# that the instructions move nothing from or to: the run is not given such a
+# buffer, which saves what the driver does for each (see `submit_run!`).
+function launch_instructions!(
+        owner::Union{CompiledProgram, Sequence}, uses::AbstractVector;
+        sync::Bool = false, async::Bool = true, reason::AbstractString = LAUNCH_FAILED,
+    )
+    check_buffers(uses)
+    prepare() = kernel_and_instructions!(owner)
+    # The run keeps the sequence, whose instruction buffer goes with it.
+    start((kernel, instr), bos) = (start_run(kernel, instr, length(owner.insts), bos), Any[kernel, instr, owner])
+    work = submit_run!(prepare, start, compiled(owner), uses; reason, flush_all = sync)
+    async && return nothing
+    finish!(work; throw = true)
+    sync && foreach(use -> use === nothing || host_sync!(use.array), uses)
     return nothing
 end

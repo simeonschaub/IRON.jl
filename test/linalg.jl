@@ -1340,14 +1340,7 @@ end
         @test_throws "no defined contents" Array(c)
         @test_throws "no defined contents" @allowscalar c[1]
         @test_throws "no defined contents" copyto!(zeros(Float32, size(c)), c)
-        @test_throws "no defined contents" IRON.define_results!([MatMulOp(nothing, host_array(Float32, 64, 64), W, c, NPUArray[])])
     end
-    # A product that stores into such an array before another reads it in the
-    # same launch defines it.
-    h = host_array(BFloat16, 64, 64)
-    h.shared.undefined = "test"
-    IRON.define_results!([MatMulOp(nothing, h, W, x, NPUArray[]), MatMulOp(nothing, host_array(Float32, 64, 64), W, h, NPUArray[])])
-    @test h.shared.undefined === nothing
     # Under `@fuse`, the products of the expression are run when it ends.
     c = host_array(Float32, 33, 33)
     @test_throws "both operands" @fuse c .= square * square
@@ -1400,10 +1393,23 @@ collected(_) = (GC.gc(); GC.gc(); FREED[])
     @test a.shared.undefined === nothing && all(==(2), Array(a))
     # The first write of a part after a launch syncs from the device.
     for write! in (a -> (@allowscalar a[2] = 1), a -> copyto!(a, ones(Float32, 3)))
-        a.shared.current = false
+        IRON.shared_buffer(a).newer = IRON.DEVICE_NEWER
         write!(a)
-        @test a.shared.current
+        @test IRON.shared_buffer(a).newer == IRON.HOST_NEWER
     end
+end
+
+@testset "what a launch reads and stores" begin
+    arrays = NPUArray[NPUArray{Float32, 1}(nothing, zeros(Float32, 4)) for _ in 1:5]
+    flags(uses) = (u = IRON.launch_uses(arrays[1:maximum(maximum, uses)], uses); (map(x -> x.reads, u), map(x -> x.writes, u)))
+    # The second product reads what the first one stores, not what was there before.
+    @test flags([(1, 2, 3), (4, 3, 5)]) == ([true, true, false, true, false], [false, false, true, false, true])
+    # One that reads an array before a later one stores into it.
+    @test flags([(1, 2, 3), (4, 3, 1)]) == ([true, true, false, true], [true, false, true, false])
+    @test flags([(1, 2)]) == ([true, false], [false, true])
+    # A `reshape` of what the first one stores.
+    arrays[4] = reshape(arrays[3], 2, 2)
+    @test flags([(1, 2, 3), (1, 4, 5)]) == ([true, true, false, false, false], [false, false, true, false, true])
 end
 
 @testset "vector arguments given as matrices of one column" begin

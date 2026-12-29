@@ -720,6 +720,10 @@ Base.:*(a::NPUMatrix, b::QuantizedMatrix) = copy(MatMul(a, b))
 Compute the matrix product `A * B` on the NPU and store it in `C`, whose element
 type is `acctype(eltype(A))`. The design is compiled the first time a product of
 these sizes is computed and reused after that.
+
+The product is submitted to the task's stream, and `mul!` returns before it has
+finished. Reading `C` on the host waits for it. To time a product, use
+[`IRON.@sync`](@ref), which waits for the launches of the calling task.
 """
 function LinearAlgebra.mul!(c::NPUMatrix, a::MatrixOperand, b::MatrixOperand)
     return fused_matmul!(c, nothing, MatMul(a, b), NPUArray[])
@@ -974,6 +978,11 @@ rows. A taller one goes through the array a second time in the same launch,
 whole columns to a core where a tile holds them and in blocks otherwise (see
 [`ColumnPass`](@ref)); the result is then `Float32`, and what the function does
 to single elements comes before its reductions, as in `softmax(W * h .+ b)`.
+
+The launches are submitted to the task's stream, and the expression returns
+before they have finished. Reading a result on the host waits for the launch that
+stores it. To time them, use [`IRON.@sync`](@ref), as in
+`@elapsed IRON.@sync @fuse C .= relu.(A * B)`.
 
 The expression is evaluated in a function of its own, which is what lets its
 products be collected whatever happens in it. For a function definition that is

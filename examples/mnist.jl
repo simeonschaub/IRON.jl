@@ -232,9 +232,13 @@ function npu_clock()
     return Int(reinterpret(UInt32, buffer[41:44])[1])
 end
 
-# The minimum and median time of `calls` calls of `f`, in ms, and the clock at
-# the minimum, after `warmup` seconds of calling it: the driver raises the NPU's
-# clock under load.
+# How much of each array is in large pages, such as "100% 0%", to print with a time:
+# launches on large arrays take longer where the system had only small ones.
+large_pages(arrays...) = join((string(round(Int, 100 * IRON.part_in_large_pages(a)), "%") for a in arrays), " ")
+
+# The minimum and median time of `calls` calls of `f` and the launches they submit,
+# in ms, and the clock at the minimum, after `warmup` seconds of calling it: the
+# driver raises the NPU's clock under load.
 function time_ms(f; calls = 20, warmup = 2.0, clock = () -> 0)
     start = time()
     while time() - start < warmup
@@ -242,7 +246,7 @@ function time_ms(f; calls = 20, warmup = 2.0, clock = () -> 0)
     end
     times, clocks = Float64[], Int[]
     for _ in 1:calls
-        push!(times, 1.0e3 * @elapsed f())
+        push!(times, 1.0e3 * @elapsed IRON.@sync f())
         push!(clocks, clock())
     end
     return (min = minimum(times), median = median(times), clock = clocks[argmin(times)])
@@ -309,8 +313,9 @@ function run_network(name, network, params, x, labels, batch)
             dense = time_ms(() -> lenet_dense!(a, npu); clock = npu_clock)
             upload = time_ms(() -> copyto!(images[10000], xb))
             @printf(
-                "         batch 10000 by launch: convolutions %.2f ms (median %.2f) at %d MHz, dense layers %.2f ms (median %.2f) at %d MHz; copying the images to the NPU %.2f ms\n",
+                "         batch 10000 by launch: convolutions %.2f ms (median %.2f) at %d MHz, dense layers %.2f ms (median %.2f) at %d MHz; copying the images to the NPU %.2f ms; %s of the images in large pages\n",
                 convolutions.min, convolutions.median, convolutions.clock, dense.min, dense.median, dense.clock, upload.min,
+                large_pages(images[10000]),
             )
         end
     end

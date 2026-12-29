@@ -1947,4 +1947,5 @@ end
     include("shapes.jl")
     include("npu.jl")
     include("wrap.jl")
+    include("stream.jl")
 end
