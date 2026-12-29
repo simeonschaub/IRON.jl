@@ -2374,6 +2374,8 @@ end
         for T in (Float32, BFloat16, Int32, Int16, UInt16, Int8, UInt8)
             @test reduced(T, (2, 32, 2, 4), (1, 3)) isa IRON.TileKernel
             @test reduced(T, (6, 16), 1) isa IRON.TileKernel
+            # Three quarters of a register of 32 bits a lane: what is stored last is a quarter.
+            @test reduced(T, (12, 16), 2) isa IRON.TileKernel
             # A dimension of one element, or that the tile does not have: nothing is reduced.
             @test reduced(T, (16, 1), 2) isa IRON.TileKernel && reduced(T, (1, 7), 1) isa IRON.TileKernel
             @test reduced(T, (16, 4), 3) isa IRON.TileKernel
@@ -3443,7 +3445,7 @@ if npu_present()
                     (Float32, (2, 16, 2, 4, 3), (1, 3)), (Float32, (6, 16), 1), (Float32, (32, 16), (1, 2)), (Float32, (24, 4), 2),
                     (BFloat16, (16, 6), 2), (BFloat16, (2, 12, 2, 8), (1, 3)), (BFloat16, (24, 2, 6), 2), (Int32, (5, 4), 1),
                     (Int16, (12, 3, 8), 2), (Int16, (4, 8, 2), 2), (UInt16, (6, 6), 1), (Int8, (8, 8, 4), (1, 3)),
-                    (UInt8, (24, 3, 8), 2), (UInt8, (128, 4), 1), (UInt8, (12, 4), 2),
+                    (UInt8, (24, 3, 8), 2), (UInt8, (128, 4), 1), (UInt8, (12, 4), 2), (Float32, (12, 16), 2),
                 )
                 n, m = prod(shape), prod(nt.reduction_steps(T, shape, dims)[2])
                 # Small whole numbers: sums are exact in every type, and many values are equal. The results of a
