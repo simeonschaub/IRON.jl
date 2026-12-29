@@ -87,7 +87,7 @@ function fused_stages(planning, read::StageRead, limit::Int = typemax(Int), comm
         A number written as `0.1` is a `Float64` and makes the result one: write `0.1f0`, or convert in \
         the expression, as in `Float32.(...)`"
     )
-    info.producer === :conv && return fused_convolution(planning, info, limit)
+    info.producer === :conv && return fused_convolution(planning, info, read.types, limit)
     info.producer === :matmul || return @refused planning "it is no matrix product and no convolution"
     TA, TB = info.operands
     types = read.types
@@ -595,9 +595,16 @@ function sum_call(planning, summed, (tm, tn, forms))
 end
 
 # The stage `info` that is a convolution as a call of a tile kernel: see
-# `fused_stages`. The first of the numbers of `convolution_forms` whose call
-# passes is taken.
-function fused_convolution(planning, info::StageInfo, limit::Int)
+# `fused_stages`. Of the forms of `conv_forms` whose call passes, the one that takes the
+# least by the estimate.
+const CONV_IN_TILES = Ref(true)
+function fused_convolution(planning, info::StageInfo, types, limit::Int)
+    if CONV_IN_TILES[]
+        seconds(form) = conv_time(planning, info, form)
+        calls = picked_calls(planning, one_call_choices(form -> conv_call(planning, info, form, types), conv_forms(info, limit); seconds))
+        calls === nothing || return calls
+        return @refused planning "no kernel for this convolution fits a core"
+    end
     calls = picked_calls(planning, one_call_choices(G -> convolution_call(planning, info, G), convolution_forms(planning, info, limit)))
     calls === nothing || return calls
     return @refused planning begin

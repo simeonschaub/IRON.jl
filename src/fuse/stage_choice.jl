@@ -56,9 +56,9 @@ end
 reasons_given(planning) = planning.reasons === nothing ? 0 : length(planning.reasons)
 first_reason(planning, tried::Int) = length(planning.reasons) > tried ? ". The one to prefer: $(planning.reasons[tried + 1])" : ""
 
-# The choices of a stage of one call without an estimate: `call(form)` for each of `forms`, in their order.
-one_call_choices(call, forms) = StageChoice[
-    StageChoice(() -> (made = call(form); made === nothing ? nothing : FusedStage[made])) for form in forms
+# The choices of a stage of one call: `call(form)` for each of `forms`, in their order or by the estimates `seconds(form)`.
+one_call_choices(call, forms; seconds = form -> nothing) = StageChoice[
+    StageChoice(() -> (made = call(form); made === nothing ? nothing : FusedStage[made]); seconds = seconds(form)) for form in forms
 ]
 
 # The calls of the first of `choices`, in their order, that has some. Of several calls, a product and

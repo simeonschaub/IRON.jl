@@ -28,6 +28,14 @@ It is replaced by the code of the function before the kernel is analyzed (see
 """
 @intrinsic stage_column!(acc::Tile, out::Tile, j::Int, offset::Int, arguments...)::Nothing
 
+"""
+    pooled_column!(acc, out, j, offset, arguments...)
+
+Where the template of a convolution applies the part of the function of its stage before the
+pooling, as [`stage_column!`](@ref) is the part after it.
+"""
+@intrinsic pooled_column!(acc::Tile, out::Tile, j::Int, offset::Int, arguments...)::Nothing
+
 # The most rows of a tile whose column has the code of a function written out
 # for each of its vectors. A taller one is computed in loops over its vectors,
 # which is as fast, as measured, and less code: the code of the kernels of a
@@ -106,6 +114,8 @@ function stage_argument(b::RegionIR.Builder, arguments::Vector{Any}, offset, row
         x = arguments[q]
         T = code_type(ir, x)
         if T === Float32
+            # An element of an array of channels is a number of its column too.
+            X <: Arr && (X = array_eltype(X))
             # A number of the launch, in every lane: as the `Float32` it is
             # sent as, as the `BFloat16` it was given as, or as the `Int32` whose
             # bits were sent (see `sent_number`).
@@ -195,10 +205,14 @@ end
 Put the code of the function `f` of a stage, an [`Epilogue`](@ref) or `nothing`
 for none, where the code `ir` of a template calls [`stage_column!`](@ref).
 """
-splice_stage!(ir::RegionIR.IR, f) = splice_stage!((b, code...) -> stage_column_code!(b, f, code...), ir)
-function splice_stage!(code!, ir::RegionIR.IR)
+function splice_stage!(ir::RegionIR.IR, f)
+    before, after = pool_sides(f)
+    splice_stage!((b, code...) -> stage_column_code!(b, before, code...), ir, pooled_column!)
+    return splice_stage!((b, code...) -> stage_column_code!(b, after, code...), ir)
+end
+function splice_stage!(code!, ir::RegionIR.IR, intrinsic = stage_column!)
     calls = RegionIR.Op[]
-    RegionIR.walk(op -> called(ir, op) === stage_column! && push!(calls, op), ir)
+    RegionIR.walk(op -> called(ir, op) === intrinsic && push!(calls, op), ir)
     for op in calls
         acc, out, j, offset, arguments... = collect(Any, RegionIR.operands(ir, op, :args))
         code!(RegionIR.Builder(ir, RegionIR.before(op)), acc, out, j, offset, collect(Any, arguments))

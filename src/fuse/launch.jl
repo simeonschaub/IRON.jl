@@ -227,7 +227,6 @@ function stage_reads(statements::Vector{Statement}, run = run_slots(statements))
             summed ? shape[1:3] : shape, placed, arguments, placed, arguments,
             slot.more, summed ? collect(Int, shape[4:end]) : Int[], slot.more, conv ? false : is_turned(p),
         )
-        conv && return StageRead(info, nothing)
         outer = (;
             a = types[placed[1]], b = types[placed[2]], dest = types[placed[3]],
             arguments = Any[type(q) for q in arguments], more = Any[types[q] for q in slot.more],

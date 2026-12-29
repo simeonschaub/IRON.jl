@@ -32,6 +32,8 @@ Base.Experimental.@overlay IRON.FusedMethodTable @inline NNlib.maxpool(
     x::NPUArray{T, 4}, k::NTuple{N, Integer}; kwargs...,
 ) where {T, N} = IRON.fuse_value(IRON.keyworded(NNlib.maxpool, values(kwargs), x, k), T, Val(4))
 
+IRON.keeps_order(::typeof(NNlib.relu)) = true
+
 # --- convolutions ------------------------------------------------------------------
 
 # `NNlib.conv` of `NPUArray`s of `BFloat16` on the NPU (see `IRON.Conv`): right away,

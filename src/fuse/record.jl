@@ -108,7 +108,30 @@ function record_value!(e::Expression, r::ColumnReduction)
     end
 end
 
+"""
+    keeps_order(f) -> Bool
+
+Whether the function `f` of one number never gives a smaller one for a larger one, so that
+it can be applied before or after the largest of some numbers are taken: conversions,
+and `relu` with IRON's extension for NNlib.
+"""
+keeps_order(@nospecialize(f)) = f isa Type || f === convert_elements
+
+# The pooling of `f.(x)` as `f` of the pooling of `x`, where the two are the same: there
+# are fewer of the largest than of all. `nothing` where they are not.
+function after_pooling(p::Pooled)
+    p.x isa Unevaluated || return nothing
+    bc = p.x.broadcast
+    (keeps_order(bc.f) && length(bc.args) == 1) || return nothing
+    x = only(bc.args)
+    x isa Broadcast.Broadcasted && (x = Unevaluated(x))
+    (x isa Union{Conv, Unevaluated} && eltype(x) === Float32) || return nothing
+    return Unevaluated(Broadcast.broadcasted(bc.f, Pooled(x, p.window)))
+end
+
 function record_value!(e::Expression, p::Pooled)
+    moved = after_pooling(p)
+    moved === nothing || return record_value!(e, moved)
     return get!(e.memo, p) do
         x = record_value!(e, p.x)
         V = lanes(eltype_of(e, x))

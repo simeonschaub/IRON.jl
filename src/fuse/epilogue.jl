@@ -81,6 +81,38 @@ function pool_window(f::Epilogue)
 end
 pool_window(::Nothing) = 1
 
+# The function before the pooling of `f` and the one after it, `nothing` for none: of a
+# function without a pooling, all of it is after.
+function pool_sides(f::Epilogue)
+    pools = poolings(f)
+    isempty(pools) && return nothing, f
+    pool = only(pools)
+    x, pooled = RegionIR.operand(f.ir, pool, :x), RegionIR.result(f.ir, pool)
+    return x == f.product ? nothing : part(f; result = x), pooled == f.result ? nothing : part(f; product = pooled)
+end
+pool_sides(::Nothing) = nothing, nothing
+
+# Whether a function reads arguments of its stage, beside the product.
+has_arguments(::Nothing) = false
+function has_arguments(f::Epilogue)
+    return any(f.ops) do op
+        any(RegionIR.operands(f.ir, op)) do v
+            v isa RegionIR.Value && v != f.product && (def = RegionIR.defining_op(f.ir, v); def !== nothing && is_kind(f, def, k"npu.input"))
+        end
+    end
+end
+
+# Whether `f` is a function of single elements alone that keeps the order of numbers.
+keeps_order(::Nothing) = true
+function keeps_order(f::Epilogue)
+    return all(f.ops) do op
+        is_kind(f, op, k"npu.map") && length(RegionIR.operands(f.ir, op, :args)) == 1 &&
+            all(RegionIR.ops(f.ir, RegionIR.region(f.ir, op, :body))) do call
+            RegionIR.isterminator(RegionIR.kind(f.ir, call)) || keeps_order(something(RegionIR.callee(f.ir, call)))
+        end
+    end
+end
+
 # --- one function per structure -----------------------------------------------------
 
 # The functions of this session by their keys. A key is the structural hash of
