@@ -292,10 +292,10 @@ the memory tile of one column broadcasts those tiles to the 8 cores of a row,
 and the host sends them once per row. `@fuse` makes such a design only for
 launches whose stages take up more than half the columns, or of which those
 that do save enough bytes (`rows_pay`).
-`IRON.TILE_ROWS` switches this off, for measuring.
+`rows = false` in the [`IRON.TileOptions`](@ref) switches this off, for measuring.
 
 A design takes up all columns of the array, or the first few of them
-(`IRON.TILE_COLUMNS`, which its planning reads and it then keeps). The NPU loads
+(`columns` of the `TileOptions` that it is planned with). The NPU loads
 a design again whenever the launch before ran on another one, which takes it about
 80 µs for every core of the design, whatever their code. A launch of `@fuse` whose
 neighbors in the run have other designs is therefore planned on 4 columns as well,
@@ -329,8 +329,8 @@ long a band is and how often it is sent is not part of the design, since the
 sequence of a launch programs the memory tiles. `launch_kept` compares what that
 costs with the time that the host takes to send the weights again, which is
 that of the runs of a column of a tile in host memory. `@fuse` has the same
-comparison in its estimate (`int8_kept`, `groups_time`). `IRON.KEEP_SHARED` turns it off or on
-for a measurement.
+comparison in its estimate (`int8_kept`, `groups_time`). `keep` of the `TileOptions` turns it off or
+on for a measurement.
 
 **The sequence.** `launch_program` builds the runtime sequence of a launch
 stage by stage. For each column and stream, `stream_parts` turns the access

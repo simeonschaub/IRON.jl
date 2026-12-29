@@ -4,20 +4,21 @@
 
 # Whether the cores of one design have room for `kernels`: for their tiles,
 # and for their code and stack as far as a build has shown.
-function kernels_fit(kernels::TileKernel...)
+function kernels_fit(planning, kernels::TileKernel...)
     ids = sort!(unique!(UInt[kernel.id for kernel in kernels]))
     (code_overflows(kernels...) || get(UNFIT_BUILDS, ids, nothing) === :stack) && return false
-    return planned_fit(TileKernel[kernels...]) isa TileDesign
+    return planned_fit(planning, TileKernel[kernels...]) isa TileDesign
 end
 
 # The design of `kernels` as the estimates of a launch read it, in any order of
 # the kernels, or why it does not fit a core: a launch that is tried has it
 # looked at several times.
-function planned_fit(kernels::Vector{TileKernel})
+function planned_fit(planning, kernels::Vector{TileKernel})
     ids = sort!(unique!(UInt[kernel.id for kernel in kernels]))
-    return get!(() -> fitted_design(unique(kernel_identity, kernels)), PLANNED_DESIGNS, (ids, over_rows(kernels), tile_columns()))
+    options = planning.options.tiles
+    return get!(() -> fitted_design(unique(kernel_identity, kernels); options), PLANNED_DESIGNS, (ids, over_rows(kernels, options), options.columns))
 end
-planned_design(kernels::Vector{TileKernel}) = or_throw(planned_fit(kernels))::TileDesign
+planned_design(planning, kernels::Vector{TileKernel}) = or_throw(planned_fit(planning, kernels))::TileDesign
 const PLANNED_DESIGNS = session_cache(Tuple{Vector{UInt}, Bool, Int}, Union{TileDesign, Unfit}; lock = TILE_KERNELS_LOCK)
 
 # The kernels, by `id`, that a build found not to fit a core together, and what
@@ -50,8 +51,8 @@ end
 
 # What a core lacks to hold `kernels` in one design, or `nothing` if it has
 # room for them.
-function fit_problem(kernels::TileKernel...)
-    fit = planned_fit(TileKernel[kernels...])
+function fit_problem(planning, kernels::TileKernel...)
+    fit = planned_fit(planning, TileKernel[kernels...])
     return fit isa Unfit ? fit : nothing
 end
 
@@ -135,7 +136,7 @@ function fused_stages(planning, read::StageRead, limit::Int = typemax(Int), comm
             # still has a grid point for every core.
             passes = column_passes(planning, columns, M, N, typemax(Int))
             isempty(passes) && return @refused planning longest_columns(planning, columns, M)
-            passes = Any[passes[something(findfirst(pass -> prod(pass.grid) >= CORE_ROWS * tile_columns(), passes), length(passes))]]
+            passes = Any[passes[something(findfirst(pass -> prod(pass.grid) >= CORE_ROWS * tile_columns(planning), passes), length(passes))]]
         else
             passes = common !== nothing && last(common) === true ? spread_passes(planning, columns, M, N, limit) : column_passes(planning, columns, M, N, limit)
             isempty(passes) && return @refused planning long_columns(M, pass_problem(planning, columns, M))
@@ -155,7 +156,7 @@ function fused_stages(planning, read::StageRead, limit::Int = typemax(Int), comm
         call === nothing && continue
         if pass !== nothing && !apart && !launch_takes(planning, call.kernel, pass.kernel)
             if planning.reasons !== nothing && planning.shared === nothing
-                problem = fit_problem(call.kernel, pass.kernel)
+                problem = fit_problem(planning, call.kernel, pass.kernel)
                 problem === nothing || push!(problems, problem)
             end
             continue
@@ -164,7 +165,7 @@ function fused_stages(planning, read::StageRead, limit::Int = typemax(Int), comm
         # The first whose rounds take no more transfers than the interface has
         # descriptors for, or else the first.
         both = FusedStage[call, pass]
-        (apart || launch_transfers([both]).most <= SHIM_DESCRIPTORS) && return both
+        (apart || launch_transfers(planning, [both]).most <= SHIM_DESCRIPTORS) && return both
         spare === nothing && (spare = both)
     end
     spare === nothing && @refused(
@@ -318,13 +319,13 @@ function product_call(planning, product::ProductStage, form)
     # The numbers of the launch that the kernel takes: the parts of its
     # weights, or over bands the tiles of columns of a core, or both.
     groups = cld(N, CORE_ROWS * form.tn)
-    counts = form.kind === :spread ? [parts, cld(N, CORE_ROWS * tile_columns() * form.tn)] : form.kind === :groups ? [parts, groups] : parts > 1 ? [parts] : form.kind !== :columns ? [groups] : Int[]
+    counts = form.kind === :spread ? [parts, cld(N, CORE_ROWS * tile_columns(planning) * form.tn)] : form.kind === :groups ? [parts, groups] : parts > 1 ? [parts] : form.kind !== :columns ? [groups] : Int[]
     # A kernel over bands is one for results of any number of rows, and
     # so is the one over tiles of columns of a function without arrays
     # (see `fused_columns!`): their `M` is 0.
     whole = form.kind === :columns && (parts > 1 || product.beside)
     Mp = whole ? cld(M, form.tm) * form.tm : form.kind in (:groups, :spread) && form.step != form.Kp ? form.step : 0
-    steps = (parts > 1 && form.kind in (:columns, :bands)) ? (form.step,) : form.hold > 0 ? (form.hold,) : form.kind === :spread ? spread_tail() : ()
+    steps = (parts > 1 && form.kind in (:columns, :bands)) ? (form.step,) : form.hold > 0 ? (form.hold,) : form.kind === :spread ? spread_tail(tile_columns(planning)) : ()
     tiles = typeof(Constant((form.tm, form.tn, form.Kp, Mp, steps...)))
     results = results_type(dense_template(form, K), TA, product.out, f)
     types = Any[product.arrays..., map(_ -> Int, counts)..., tiles, Type{results}, product.arguments...]
@@ -333,7 +334,7 @@ function product_call(planning, product::ProductStage, form)
     roles = Any[product.roles..., map(RegionIR.Literal, counts)...]
     seconds(strips) = map(rows -> dense_time(planning, form, M, K, N, TA, TB; rows, out = sizeof(product.out), sums = f === nothing, strips, product.beside), (false, true))
     return FusedStage(
-        kernel, dense_grid(form, M, N), append!(roles, eachindex(product.arguments)), product.sizes;
+        kernel, dense_grid(form, M, N, tile_columns(planning)), append!(roles, eachindex(product.arguments)), product.sizes;
         seconds = seconds(true), apart = seconds(false),
     )
 end
@@ -420,7 +421,7 @@ function shared_call(planning, shared, tiles)
     design = planning.shared
     stage = design === nothing ? nothing : design.stages[kernel_identity(kernel)]
     over_bands, wide = design === nothing ? (true, 1) :
-        shared_place(tiles, M, sum(parts .* forms), N; bands_only = over_rows(design.design))
+        shared_place(tiles, M, sum(parts .* forms), N; bands_only = over_rows(design.design, planning.options.tiles), cols = tile_columns(planning))
     placed = stage === nothing ? kernel : placed_kernel(stage.source, (over_bands, CORE_ROWS * wide))
     placed === nothing && return nothing
     rows, groups = cld(M, tm), cld(N, CORE_ROWS * tn * wide)
@@ -436,8 +437,8 @@ end
 # for what is sent to a column of the array, the weights of a band on one stream and `x` for each
 # core on the other. A design over rows sends the cores of a row the same `x`, so that its
 # stages are over bands only.
-function shared_place((tm, tn, held, _, _), M::Int, K::Int, N::Int; bands_only::Bool)
-    rows, cols = cld(M, tm), tile_columns()
+function shared_place((tm, tn, held, _, _), M::Int, K::Int, N::Int; bands_only::Bool, cols::Int)
+    rows = cld(M, tm)
     places = Tuple{Float64, Tuple{Bool, Int}}[]
     # The most tiles for a core first: of places that take as long, that is the fewest transfers.
     for wide in Iterators.reverse(filter(ispow2, 1:held))
@@ -601,7 +602,7 @@ end
 # `fused_stages`. The first of the numbers of `convolution_forms` whose call
 # passes is taken.
 function fused_convolution(planning, info::StageInfo, limit::Int)
-    for G in convolution_forms(info, limit)
+    for G in convolution_forms(planning, info, limit)
         call = convolution_call(planning, info, G)
         call === nothing || return FusedStage[call]
     end
@@ -619,10 +620,10 @@ end
 # `info`, in the order they are tried, of those whose tiles have at most
 # `limit` bytes. Of the numbers that compute as many images, whole tiles and
 # four grid points, the most images a grid point that leave one for each core.
-function convolution_forms(info::StageInfo, limit::Int)
+function convolution_forms(planning, info::StageInfo, limit::Int)
     N = info.size[1][4]
     batch(G) = max(cld(N, G), 4) * G
-    idle(G) = cld(N, G) < CORE_ROWS * tile_columns()
+    idle(G) = cld(N, G) < CORE_ROWS * tile_columns(planning)
     return filter!(sort!(collect(CONV_IMAGES); by = G -> (batch(G), idle(G), -G))) do G
         g = conv_geometry(conv_kernel(info, G))
         max(G * g.input * sizeof(BFloat16), G * g.output * sizeof(info.out)) <= limit
@@ -683,7 +684,7 @@ end
 # What a core lacks for the pass of `f` over single columns of `M` rows alone.
 function pass_problem(planning, f::Epilogue, M::Int)
     kernel = fused_kernel(planning, fused_column_pass!, Tuple{TileArray{Float32, 2}, typeof(Constant((cld(M, 16) * 16, 1)))}, f)
-    return kernel === nothing || planning.shared !== nothing ? nothing : fit_problem(kernel)
+    return kernel === nothing || planning.shared !== nothing ? nothing : fit_problem(planning, kernel)
 end
 
 function spread_passes(planning, f::Epilogue, M::Int, N::Int, limit::Int)
@@ -691,9 +692,9 @@ function spread_passes(planning, f::Epilogue, M::Int, N::Int, limit::Int)
     passes = Any[]
     for tn in (8, 4, 2, 1)
         Mp * tn * sizeof(Float32) <= limit || continue
-        kernel = fused_kernel(planning, fused_spread_pass!, Tuple{TileArray{Float32, 2}, Int, typeof(Constant((Mp, tn, spread_tail()...)))}, f)
+        kernel = fused_kernel(planning, fused_spread_pass!, Tuple{TileArray{Float32, 2}, Int, typeof(Constant((Mp, tn, spread_tail(tile_columns(planning))...)))}, f)
         (kernel !== nothing && launch_takes(planning, kernel)) || continue
-        push!(passes, FusedStage(kernel, (CORE_ROWS, tile_columns()), Any[:dest, RegionIR.Literal(cld(N, CORE_ROWS * tile_columns() * tn))], Dict{Any, Dims}(:dest => (M, N))))
+        push!(passes, FusedStage(kernel, (CORE_ROWS, tile_columns(planning)), Any[:dest, RegionIR.Literal(cld(N, CORE_ROWS * tile_columns(planning) * tn))], Dict{Any, Dims}(:dest => (M, N))))
     end
     return passes
 end

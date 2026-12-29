@@ -3,18 +3,23 @@
 # not see it, so the scope of `IRON.shared` is read once, where a launch starts.
 
 """
-    PlanOptions(; form = nothing, apart = nothing)
+    PlanOptions(; form = nothing, apart = nothing, tiles = TileOptions())
+    PlanOptions(options; ...)
 
-What is set in place of what the planner chooses, for measuring one choice against
-another and for tests: the `form` that every matrix product takes (a
-[`DenseForm`](@ref)), and whether a pass over the columns of a product is a launch
-of its own (`apart`, see [`apart_pass`](@ref)). `nothing` leaves the choice to the
-planner. What is kept by what launches depend on has all of the options in its key.
+What is set in place of what the planner chooses, or `options` with some of it changed, for
+measuring one choice against another and for tests: the `form` that every matrix product
+takes (a [`DenseForm`](@ref)), and whether a pass over the columns of a product is a launch
+of its own (`apart`, see [`apart_pass`](@ref)). `nothing` leaves the choice to the planner.
+`tiles` are the [`TileOptions`](@ref) of the launches: the planner sets them too, as the
+columns of a launch on fewer of them. What is kept by what launches depend on has all of the
+options in its key.
 """
 Base.@kwdef struct PlanOptions
     form::Union{Nothing, DenseForm} = nothing
     apart::Union{Nothing, Bool} = nothing
+    tiles::TileOptions = TileOptions()
 end
+PlanOptions(o::PlanOptions; form = o.form, apart = o.apart, tiles = o.tiles) = PlanOptions(form, apart, tiles)
 
 """
     Planning(; options = PlanOptions(), shared = nothing, strict = false, draft = nothing, sources = nothing, reasons = nothing)
@@ -48,3 +53,9 @@ Planning(; options = PlanOptions(), shared = nothing, strict = false, draft = no
     Planning(options, shared, strict, draft, sources, reasons)
 Planning(p::Planning; options = p.options, shared = p.shared, strict = p.strict, draft = p.draft, sources = p.sources, reasons = p.reasons) =
     Planning(options, shared, strict, draft, sources, reasons)
+
+# The columns of the array that the launches being planned take, and `planning` with
+# some of the `TileOptions` changed.
+tile_columns(planning::Planning) = planning.options.tiles.columns
+with_tiles(planning::Planning; options...) =
+    Planning(planning; options = PlanOptions(planning.options; tiles = TileOptions(planning.options.tiles; options...)))

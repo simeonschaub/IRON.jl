@@ -422,7 +422,7 @@ const LONE_STAGES = FusedProgram()
 
 # What of the scope the launches of a list depend on: the shared design as it is
 # now and whether the list has to run on it, and the options.
-list_mode(scope::LaunchScope) = (shared_mode(scope), scope.strict, scope.options, tile_switches())
+list_mode(scope::LaunchScope) = (shared_mode(scope), scope.strict, scope.options)
 
 # The entry of the list that `r` holds, whose launches are made if it has none.
 # That can take a build, during which other tasks find and make the entries of

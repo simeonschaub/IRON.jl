@@ -1594,7 +1594,7 @@ end
     added!(a) = @fuse a.z .= T.(D * a.x .+ W2 * a.y .+ c2)
     # Over rows, where all kernels can be, and over columns.
     for rows in (true, false)
-        Base.ScopedValues.with(IRON.TILE_ROWS => rows) do
+        IRON.with_options(; tiles = IRON.TileOptions(; rows)) do
             design = IRON.SharedDesign(; compiling = nothing) do
                 biased!(N[16]); plain!(N[16]); scaled!(N[16], 2.0f0); added!(N[16])
             end
@@ -1618,7 +1618,7 @@ end
                     @test tn * step * (over_bands ? blocks : s.grid[2]) == n
                 end
             end
-            @test IRON.over_rows(design.tiles.design) == rows
+            @test IRON.over_rows(design.tiles.design, IRON.TileOptions(; rows)) == rows
             # Launches whose stages are the same kernel on arrays of the same sizes, with another
             # function each, are different plans: a plan sends the number of one function.
             function plan_key(f)
@@ -1645,7 +1645,7 @@ end
             rows && return
             # Many groups of columns are three transfers each, that of the results first, and what a
             # column is sent again for every band is one transfer that repeats.
-            tiles = IRON.kernels_design(design.tiles.design)
+            tiles = IRON.kernels_design(design.tiles.design; options = IRON.TileOptions(; rows))
             function transfers(f, sizes)
                 stage = stage_of(f)
                 plan = IRON.plan_launch(stage.kernel; sizes, stage.grid, stage.integers)

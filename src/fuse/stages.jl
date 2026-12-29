@@ -258,7 +258,7 @@ plan_stages(::KernelPlanner, planning, stages, before::Int) = plan_list(stages, 
 # One launch of all of `planned`, or `nothing` if they are not one: one that
 # stays apart, kernels that do not fit one design, or arrays of two of them
 # that overlap (see `may_overlap`).
-function joined(planned::Vector{PlannedLaunch})
+function joined(planning, planned::Vector{PlannedLaunch})
     any(l -> l.apart, planned) && return nothing
     arrays, fresh, tile_stages, floats = NPUArray[], Int[], TileStage[], Int[]
     checks = Tuple{Vector{Int}, Int}[]
@@ -276,7 +276,7 @@ function joined(planned::Vector{PlannedLaunch})
         end
     end
     launch = try
-        new_launch(tile_stages, arrays, nothing; whole_stores = true)
+        new_launch(tile_stages, arrays, nothing; options = planning.options.tiles, whole_stores = true)
     catch e
         e isa Union{KernelError, ProgramOverflow, StackShortfall} || rethrow()
         @debug "IRON: these stages are not one launch" exception = e
@@ -285,7 +285,7 @@ function joined(planned::Vector{PlannedLaunch})
     return ReadyLaunch(tile_stages, launch, launch.lock, arrays, fresh, floats, checks, nothing)
 end
 
-function ready(l::PlannedLaunch)
+function ready(planning, l::PlannedLaunch)
     l.own === nothing || return l.own()::Union{Nothing, ReadyLaunch}
     length(l.arrays) < TILE_BUFFERS || throw(
         KernelError(
@@ -298,7 +298,7 @@ function ready(l::PlannedLaunch)
         )
     )
     launch = try
-        new_launch(l.stages, l.arrays, nothing; whole_stores = true)
+        new_launch(l.stages, l.arrays, nothing; options = planning.options.tiles, whole_stores = true)
     catch e
         e isa KernelError || rethrow()
         rethrow(unmade_launch(e, l.stages))
@@ -391,12 +391,12 @@ function ready_launches(planning, stages)
     for _ in 1:PLAN_ATTEMPTS
         planned, _, fallback = planned_launches(planning, stages, runs)
         if length(runs) > 1
-            joint = joined(planned)
+            joint = joined(planning, planned)
             joint === nothing || return ReadyLaunch[joint], fallback
         end
         launches = ReadyLaunch[]
         for l in planned
-            made = ready(l)
+            made = ready(planning, l)
             made === nothing && (unfit = l; break)
             push!(launches, made)
         end

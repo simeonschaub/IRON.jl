@@ -27,19 +27,6 @@
 # program memory of a core is 16 KiB, and a long body, such as one with
 # products of `Float32`, fills the vector unit by itself and gains little.
 
-"""
-    UNROLL_BROADCASTS
-
-Whether the loop of a broadcast over tiles computes several vectors in an
-iteration (see `emit_unrolled!`). The results are the same without it; the
-code of a core is shorter and slower.
-"""
-const UNROLL_BROADCASTS = Ref(true)
-
-# Whether the code that is emitted in this scope follows `UNROLL_BROADCASTS`: not where a design
-# is built again because its code did not fit a core (see `fitting_design`).
-const UNROLLING = Base.ScopedValues.ScopedValue(true)
-
 # The operations of a nest up to which its body is in an iteration four
 # times, and twice. A product of `Float32` is 42 operations, and four of them
 # in an iteration were measured at 38 cycles a vector instead of 42: its
@@ -67,7 +54,6 @@ How often the body of the outermost loop of the nest `nest` of a broadcast is
 in an iteration of the code of a core: 1 for the loop as it is.
 """
 function unrolled_copies(ir::RegionIR.IR, nest::LaneLoop)
-    (UNROLL_BROADCASTS[] && UNROLLING[]) || return 1
     all(b -> !b[4] && b[3] > 0, nest.bounds) || return 1
     four, two = UNROLLED_OPERATIONS[]
     n = nest_operations(ir, nest)
@@ -152,11 +138,11 @@ end
     emit_unrolled!(kc, block, op) -> Bool
 
 Emit the loop `op` of a tile kernel with several bodies in an iteration, if it
-is the loop of a broadcast and `unrolled_copies` says so, and return whether it
-was emitted.
+is the loop of a broadcast, `unrolled_copies` says so and the design is made with
+`unroll` (see [`generate_mlir`](@ref)), and return whether it was emitted.
 """
 function emit_unrolled!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
-    emitted_plan(kc) === nothing && return false
+    (emitted_plan(kc) === nothing || (in_core(kc) && !kc.core.design.unroll)) && return false
     ir = kc.ir
     nest = lane_loop(ir, op)
     nest === nothing && return false

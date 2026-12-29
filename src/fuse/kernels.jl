@@ -316,7 +316,7 @@ kernel_tiles(kernel::TileKernel) = only(q for q in kernel.argtypes.parameters if
 # room for them.
 function launch_takes(planning, kernels::TileKernel...)
     shared = planning.shared
-    shared === nothing && return kernels_fit(kernels...)
+    shared === nothing && return kernels_fit(planning, kernels...)
     return all(kernel -> kernel_identity(kernel) in shared.ids, kernels)
 end
 

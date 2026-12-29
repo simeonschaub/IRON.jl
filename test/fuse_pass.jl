@@ -515,7 +515,7 @@ end
     # An option that is not given is that of the scope around.
     options(; given...) = IRON.with_options(() -> IRON.with_options(() -> IRON.SCOPE[].options; given...); apart = true)
     @test options(form = nothing).apart === true && options(apart = nothing).apart === nothing
-    @test all(s -> !isequal(usual, Base.ScopedValues.with(mode, s)), (IRON.TILE_ROWS => false, IRON.TILE_COLUMNS => 4))
+    @test all(o -> !isequal(usual, IRON.with_options(mode; tiles = IRON.TileOptions(; o...))), ((; rows = false), (; columns = 4), (; keep = true), (; unroll = false)))
     IRON.empty_plans!()
     @test !isequal(key, IRON.ListKey(r, nothing))
 end
@@ -1122,7 +1122,7 @@ end
     stages = only(lists)
     @test [typeof(planner) for (planner, _) in IRON.stage_runs(stages)] == [IRON.ProductPlanner, IRON.KernelPlanner]
     planned(apart) = IRON.plan_stages(IRON.ProductPlanner(), IRON.Planning(; options = IRON.PlanOptions(; apart)), stages[1:1], 0)
-    @test [l.apart for l in planned(true)] == [true, true] && IRON.joined(planned(true)) === nothing
+    @test [l.apart for l in planned(true)] == [true, true] && IRON.joined(IRON.Planning(), planned(true)) === nothing
     @test [l.apart for l in planned(false)] == [false]
     IRON.empty_plans!()
 end
@@ -1385,7 +1385,7 @@ IRON.nt.default_grid(::typeof(pass_diff!), y, a, b, f, tiles) = (cld(size(a, 2),
     planned = IRON.plan_list(only(lists), 0)
     @test length(planned) == 2 && map(l -> length(l.stages), planned) == [1, 1]
     @test size(planned[1].arrays[1]) == (8, 64) && planned[2].arrays[2] === x
-    @test IRON.joined(planned) === nothing
+    @test IRON.joined(IRON.Planning(), planned) === nothing
 
     # A broadcast that stores into an array it reads does so in place: every
     # element needs its own place only.

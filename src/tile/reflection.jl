@@ -99,10 +99,11 @@ function launched_calls(f, args::Tuple; grid = nothing)
 end
 
 # The design of `kernels` alone, not compiled.
-kernels_design(kernels::Vector{TileKernel}; options...) = or_throw(fitted_design(kernels; options...))
-function fitted_design(kernels::Vector{TileKernel}; held::Int = 1, kept::Bool = false)
+kernels_design(kernels::Vector{TileKernel}; options::TileOptions = TileOptions(), held::Int = 1, kept::Bool = false) =
+    or_throw(fitted_design(kernels; options, held, kept))
+function fitted_design(kernels::Vector{TileKernel}; options::TileOptions, held::Int = 1, kept::Bool = false)
     plans = fitted_plans(kernels)
-    return plans isa Unfit ? plans : fitted_design(plans; rows = over_rows(kernels), held, kept)
+    return plans isa Unfit ? plans : fitted_design(plans; rows = over_rows(kernels, options), held, kept, cols = options.columns)
 end
 
 function NPUTile.report(io::IO, call::TileCall; program::Bool = false)
@@ -112,7 +113,7 @@ function NPUTile.report(io::IO, call::TileCall; program::Bool = false)
         kernel; sizes = map(size, array_arguments(call)), call.grid, integers = integer_values(call),
         reach = grid_reach(call.grid, in_place(stage, memory)),
     )
-    design = kernels_design(kernels; stages_memory(kernels, TileStage[stage], map(size, arrays), memory)...)
+    design = kernels_design(kernels; stages_memory(kernels, TileStage[stage], map(size, arrays), memory, TileOptions())...)
     core = only(design.plans)
     streams = design.streams
     names = argument_names(kernel)
@@ -141,7 +142,7 @@ function NPUTile.report(io::IO, call::TileCall; program::Bool = false)
         println(io)
         describe_motion(io, kernel, a)
     end
-    shares = launch_shares(plan)
+    shares = launch_shares(plan; most = design.cols)
     println(io, "  the grid is dealt to ", length(shares), " columns of 4 cores, ", join(unique(s.rounds for s in shares), " or "), " rounds each")
     room = core_room(streams, design.pool, design.words; design.shared)
     println(
@@ -235,7 +236,7 @@ function mlir_call(f, args::Tuple; io::IO = stdout, grid = nothing, design = not
     if design === nothing
         stages, arrays = launched_stages(f, args; grid)
         kernels = unique(kernel_identity, TileKernel[s.kernel for s in stages])
-        design = kernels_design(kernels; stages_memory(kernels, stages, map(size, arrays), memory_of(arrays))...)
+        design = kernels_design(kernels; stages_memory(kernels, stages, map(size, arrays), memory_of(arrays), TileOptions())...)
     else
         design = design.design
     end
@@ -245,7 +246,7 @@ end
 
 function sequence_call(f, args::Tuple; io::IO = stdout, grid = nothing, design = nothing)
     stages, arrays = launched_stages(f, args; grid)
-    design === nothing && (design = launch_design(stages, arrays))
+    design === nothing && (design = launch_design(stages, arrays, TileOptions()))
     println(io, generate_sequence(launch_parts(design, stage_kinds(design, stages), stages, arrays).program))
     return nothing
 end

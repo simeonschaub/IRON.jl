@@ -119,13 +119,13 @@ or_throw(unfit::Unfit) = throw(KernelError(unfit))
 TileDesign(plans::Vector{CorePlan}; options...) = or_throw(fitted_design(plans; options...))
 
 """
-    fitted_design(plans; rows = false, held = 1, kept = false) -> Union{TileDesign, Unfit}
-    fitted_design(kernels; held = 1, kept = false)
+    fitted_design(plans; rows = false, held = 1, kept = false, cols = CORE_COLUMNS) -> Union{TileDesign, Unfit}
+    fitted_design(kernels; options, held = 1, kept = false)
 
-The [`TileDesign`](@ref) whose cores run `plans`, or the plans of `kernels`, or
-why it does not fit a core.
+The [`TileDesign`](@ref) whose cores run `plans`, on `cols` columns of the array, or the
+plans of `kernels`, or why it does not fit a core.
 """
-function fitted_design(plans::Vector{CorePlan}; rows::Bool = false, held::Int = 1, kept::Bool = false)
+function fitted_design(plans::Vector{CorePlan}; rows::Bool = false, held::Int = 1, kept::Bool = false, cols::Int = CORE_COLUMNS)
     isempty(plans) && error("IRON: a tile design runs at least one kernel")
     streams = first(plans).streams
     all(p -> p.streams == streams, plans) || error("IRON: the kernels of a tile design are planned for the same streams")
@@ -155,7 +155,7 @@ function fitted_design(plans::Vector{CorePlan}; rows::Bool = false, held::Int = 
     stack = TILE_STACK + (CORE_MEMORY - needed_bytes(room)) ÷ 64 * 64
     held == 1 || rows || error("IRON: only a design over rows has several tiles in an object of the host's")
     kept && !rows && error("IRON: only a design over rows keeps what the cores of a column share in memory tiles")
-    return TileDesign(plans, streams, shared, rows, words, pool, stack, room.results, held, kept ? kept_bytes(streams, held) : 0, tile_columns())
+    return TileDesign(plans, streams, shared, rows, words, pool, stack, room.results, held, kept ? kept_bytes(streams, held) : 0, cols)
 end
 
 # The memory of a memory tile, in bytes.
@@ -239,14 +239,41 @@ holds_whole(plan::LaunchPlan, held::Int) = all(plan.mappings) do m
 end
 
 """
-    launch_held(kernels, plans) -> Int
+    TileOptions(; columns = CORE_COLUMNS, rows = true, keep = nothing, unroll = true)
+    TileOptions(options; ...)
+
+What a launch of tile kernels may take, or `options` with some of it changed:
+
+- `columns`: the columns of the array. A design keeps those that it was made for (see
+  [`TileDesign`](@ref));
+- `rows`: whether designs are made over rows where their kernels can run on one (see
+  [`row_kernel`](@ref)). `false` is for measuring one against the other;
+- `keep`: whether memory tiles keep what a column shares and send it again: where that
+  pays (`nothing`), wherever they can, or not at all;
+- `unroll`: whether the loop of a broadcast over tiles computes several vectors in an
+  iteration (see `emit_unrolled!`). The results are the same without it; the code of a
+  core is shorter and slower.
+
+What is kept by what launches depend on has all of them in its key.
+"""
+Base.@kwdef struct TileOptions
+    columns::Int = CORE_COLUMNS
+    rows::Bool = true
+    keep::Union{Nothing, Bool} = nothing
+    unroll::Bool = true
+end
+TileOptions(o::TileOptions; columns = o.columns, rows = o.rows, keep = o.keep, unroll = o.unroll) =
+    TileOptions(columns, rows, keep, unroll)
+
+"""
+    launch_held(kernels, plans, options) -> Int
 
 How many tiles of a row the memory tiles hold in the design over rows of
 `kernels` for the launches `plans`: as many as the design can (see
 [`most_held`](@ref)), or 1 if one of them does not have whole objects of them.
 """
-function launch_held(kernels::Vector{TileKernel}, plans)
-    (over_rows(kernels) && any(kernel -> any(a -> a.hold > 0, kernel.accesses), kernels)) || return 1
+function launch_held(kernels::Vector{TileKernel}, plans, options::TileOptions)
+    (over_rows(kernels, options) && any(kernel -> any(a -> a.hold > 0, kernel.accesses), kernels)) || return 1
     held = most_held(kernels, first(core_plans(kernels)).streams)
     return held > 1 && all(plan -> holds_whole(plan, held), plans) ? held : 1
 end
@@ -274,14 +301,10 @@ descriptors_fit((; received, sent)) =
 # band, as a bias, which takes a half of the buffer: the band of the next round arrives later.
 const KEPT_BESIDE_TIME = 1.4e-5
 
-# Whether memory tiles keep what a column shares: where that pays (`nothing`), wherever they can, or
-# not at all. For measurements and tests.
-const KEEP_SHARED = Base.ScopedValues.ScopedValue{Union{Nothing, Bool}}(nothing)
-
 # The column whose shim and memory tile carry the stream of row `r` of a
 # design over rows on `cols` columns: one of the last four, which `launch_shares` gives the
 # fewest rounds, and so the fewest transfers.
-row_column(r::Int, cols::Int = tile_columns()) = cols - CORE_ROWS + r
+row_column(r::Int, cols::Int) = cols - CORE_ROWS + r
 
 """
     row_kernel(kernel) -> Bool
@@ -303,33 +326,22 @@ function row_kernel(kernel::TileKernel)
     end
 end
 
-# Whether tile designs are made over rows where their kernels can run on one
-# (see `row_kernel`); `false` is for measuring one against the other.
-const TILE_ROWS = Base.ScopedValues.ScopedValue(true)
-
-# The columns of the array that the launches being planned take up. A design keeps
-# those that it was made for (see `TileDesign`).
-const TILE_COLUMNS = Base.ScopedValues.ScopedValue(CORE_COLUMNS)
-tile_columns() = TILE_COLUMNS[]
-
 # Whether the design of `kernels` is one over rows: all of them can run on one,
 # and some load tiles that the cores of a column share.
-over_rows(kernels) = TILE_ROWS[] && all(row_kernel, kernels) &&
+over_rows(kernels, options::TileOptions) = options.rows && all(row_kernel, kernels) &&
     any(k -> any(a -> access_slot(a) == SHARED_STREAM, k.accesses), kernels)
 
-# Whether a design over rows pays for a launch of stages of `grids`: if each
-# takes up more than half the columns of the array. A row's tiles reach the
-# cores of all columns, and with fewer what the objects of the rows take is more
-# than they save: on NPU2 (Strix), products of `BFloat16` over 1 and 2 columns
-# took up to a fifth longer over rows, and those of `Int8` over 5 columns a
-# fifth less. Where only some do, it pays if a column waits for enough fewer
-# bytes in those. Of the arrays of `bytes` that the cores of each stage load on
-# their own streams, a column is sent all in every round, and in a design over
-# rows the part of one core. It waits for the longer of that and what its cores
-# share, which is `shared` times as much as the tiles of one core.
-function rows_pay(grids, bytes, shared::Real)
+# Whether a design over rows pays for a launch of stages of `grids`: if each takes up more
+# than half of the `cols` columns of the array that it may take. A row's tiles reach the
+# cores of all columns, and with fewer what the objects of the rows take is more than they
+# save: on NPU2 (Strix), products of `BFloat16` over 1 and 2 columns took up to a fifth
+# longer over rows, and those of `Int8` over 5 columns a fifth less. Where only some do, it
+# pays if a column waits for enough fewer bytes in those. Of the arrays of `bytes` that the
+# cores of each stage load on their own streams, a column is sent all in every round, and in
+# a design over rows the part of one core. It waits for the longer of that and what its
+# cores share, which is `shared` times as much as the tiles of one core.
+function rows_pay(grids, bytes, shared::Real, cols::Int)
     all(grid -> length(grid) == 2, grids) || return false
-    cols = tile_columns()
     wide(grid) = 2 * grid[2] > cols
     all(wide, grids) && return true
     saved = 1 - min(max(1, shared), CORE_ROWS) / CORE_ROWS
@@ -450,7 +462,7 @@ const TileShare = @NamedTuple{column::Int, base::Int, rounds::Int, step::Int}
 const FIRST_ROUND = TileShare((1, 0, 1, 1))
 
 """
-    tile_shares(points, most = tile_columns()) -> Vector{NamedTuple}
+    tile_shares(points, most) -> Vector{NamedTuple}
 
 How the `points` of a grid axis are dealt out to the columns of a tile design, `most` at most:
 for every column that has any, `(column, base, rounds, step)`. Core `r` of the
@@ -463,7 +475,7 @@ so it overlaps the one before it where the points are not whole rounds: those
 points are computed twice, and stored twice with the same values. An axis of
 fewer than four points is computed as one of four (see `grid_reach`).
 """
-function tile_shares(points::Integer, most::Int = tile_columns())
+function tile_shares(points::Integer, most::Int)
     points = max(points, CORE_ROWS)
     rounds = cld(points, CORE_ROWS)
     cols = min(most, rounds)
@@ -478,10 +490,10 @@ function tile_shares(points::Integer, most::Int = tile_columns())
 end
 
 """
-    launch_shares(grid; in_turn = false, most = tile_columns()) -> Vector{NamedTuple}
-    launch_shares(plan::LaunchPlan; most = tile_columns()) -> Vector{NamedTuple}
+    launch_shares(grid; most, in_turn = false) -> Vector{NamedTuple}
+    launch_shares(plan::LaunchPlan; most) -> Vector{NamedTuple}
 
-How the points of `grid` are dealt out to the columns of a tile design, as
+How the points of `grid` are dealt out to the columns of a tile design, `most` at most, as
 [`tile_shares`](@ref) gives it. The four cores of a column have points that
 differ along the first axis. With one axis, those are four neighboring points
 of a round. With two, the first axis has four points, one for each core, and a
@@ -491,7 +503,7 @@ or, `in_turn`, the columns take the points one after the other, so that those
 that they compute at the same time are neighbors. For a launch, see
 [`deals_in_turn`](@ref).
 """
-function launch_shares(grid::Dims; in_turn::Bool = false, most::Int = tile_columns())
+function launch_shares(grid::Dims; most::Int, in_turn::Bool = false)
     length(grid) == 1 && return tile_shares(first(grid), most)
     check_grid(grid)
     points = grid[2]
@@ -504,7 +516,7 @@ function launch_shares(grid::Dims; in_turn::Bool = false, most::Int = tile_colum
         share
     end
 end
-launch_shares(plan::LaunchPlan; most::Int = tile_columns()) = launch_shares(plan.reach; in_turn = deals_in_turn(plan, most), most)
+launch_shares(plan::LaunchPlan; most::Int) = launch_shares(plan.reach; in_turn = deals_in_turn(plan, most), most)
 
 # The bytes from which on the columns of a matrix are long, and one in how many
 # of the bytes that a launch moves have to be in such columns for its points to
@@ -514,7 +526,7 @@ const LONG_COLUMN_BYTES = 4096
 const LONG_COLUMN_SHARE = 4
 
 """
-    deals_in_turn(plan, cols = tile_columns()) -> Bool
+    deals_in_turn(plan, cols) -> Bool
 
 Whether the `cols` columns of a design take the points of the second grid axis of
 the launch in turn (see [`launch_shares`](@ref)). Where that axis goes down
@@ -527,7 +539,7 @@ of memory, and it is faster to have all shim tiles in the same pages. Where
 its columns are short, a page has several runs of each shim tile, and
 neighboring rounds are as fast or faster.
 """
-function deals_in_turn(plan::LaunchPlan, cols::Int = tile_columns())
+function deals_in_turn(plan::LaunchPlan, cols::Int)
     length(plan.reach) == 2 && plan.reach[2] > cols || return false
     long, all = 0, 0
     for m in plan.mappings
@@ -1603,10 +1615,10 @@ function kept_schedule(design::TileDesign, stage::StageLaunch, columns)
 end
 
 # Whether a design of `kernels` can have memory tiles that keep what a column shares.
-keeps_shared(kernels::Vector{TileKernel}) = KEEP_SHARED[] !== false && over_rows(kernels)
+keeps_shared(kernels::Vector{TileKernel}, options::TileOptions) = options.keep !== false && over_rows(kernels, options)
 
 """
-    launch_kept(kernels, stages, lengths, held) -> Bool
+    launch_kept(kernels, stages, lengths, held, options) -> Bool
 
 Whether the memory tiles should keep what the cores of a column share in a launch of `stages`,
 on arrays of `lengths` elements, of a design over rows of `kernels`, and send it again: the
@@ -1617,13 +1629,13 @@ not send, `KEPT_RUN_TIME` for each run, would take it longer than `KEPT_TIME` fo
 `KEPT_BESIDE_TIME` for each round with a bias and the wait for bands that are more than half of
 what the memory tile has for them.
 """
-function launch_kept(kernels::Vector{TileKernel}, stages::Vector{StageLaunch}, lengths::Vector{Int}, held::Int)
-    keeps_shared(kernels) || return false
-    design = TileDesign(core_plans(kernels); rows = true, held)
+function launch_kept(kernels::Vector{TileKernel}, stages::Vector{StageLaunch}, lengths::Vector{Int}, held::Int, options::TileOptions)
+    keeps_shared(kernels, options) || return false
+    design = TileDesign(core_plans(kernels); rows = true, held, cols = options.columns)
     streams = design.streams
     # A strip of a tile is one run in what is kept.
     (kept_bytes(streams, held) > 0 && (!in_strips(streams, SHARED_STREAM) || kept_walks(chunk_bytes(streams, SHARED_STREAM) * 8 ÷ first(streams.strips[SHARED_STREAM])))) || return false
-    design = TileDesign(core_plans(kernels); rows = true, held, kept = true)
+    design = TileDesign(core_plans(kernels); rows = true, held, kept = true, cols = options.columns)
     layout = header_layout(design, length(stages))
     lengths = [lengths; fill(layout.length, TILE_BUFFERS - length(lengths))]
     link, saved, repeats = shared_link(design), 0.0, false
@@ -1647,7 +1659,7 @@ function launch_kept(kernels::Vector{TileKernel}, stages::Vector{StageLaunch}, l
             elements <= kept_half(link) || (saved -= elements * bytes / KEPT_BAND_RATE)
         end
     end
-    (KEEP_SHARED[] === true ? repeats : saved > length(stages) * KEPT_TIME) || return false
+    (options.keep === true ? repeats : saved > length(stages) * KEPT_TIME) || return false
     return all(some -> descriptors_fit(kept_descriptors_used(link, some)), sent)
 end
 

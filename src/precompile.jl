@@ -113,10 +113,10 @@ function tile_workload()
             stages = run.stages
             given = NPUArray[a for a in arrays[launch.arrays]]
             kernels = unique(kernel_identity, TileKernel[s.kernel for s in stages])
-            rows = over_rows(kernels) &&
+            rows = over_rows(kernels, TileOptions()) &&
                 rows_pay(
                 map(s -> s.grid, stages), map(s -> own_bytes(s.kernel, map(b -> size(given[b]), s.arrays)), stages),
-                shared_weight(design_streams(kernels)),
+                shared_weight(design_streams(kernels)), CORE_COLUMNS,
             )
             design = TileDesign(core_plans(kernels); rows)
             program = canonical_program(design)
