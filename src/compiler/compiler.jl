@@ -337,7 +337,7 @@ function round_halves!(kc::KernelContext, how::Symbol)
     in_core(kc) || return nothing
     kc.core.halves in (nothing, how) || kernel_error(
         "a core cannot round halves in two ways: the shift of `vsrs` rounds them up, and a matrix \
-        product of floats needs them rounded to even. Give the two to different \
+        product of floats and `nt.bfp16` need them rounded to even. Give the two to different \
         workers, or to different launches"
     )
     kc.core.halves = how

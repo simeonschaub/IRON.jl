@@ -34,6 +34,7 @@ include("search.jl")
 include("quantized.jl")
 include("integers.jl")
 include("strips.jl")
+include("blockfloat.jl")
 
 # The transpose of a tile of `Int8` is not computed where it is the first factor of a product
 # (see `TransposedTile`). Anywhere else it is the tile that `permutedims` makes.
@@ -92,7 +93,7 @@ function candidates end
 function design end
 function report end
 
-public Tile, TileArray, TransposedArray, QuantizedTileArray, QuantizedTile, Constant, PaddingMode, bid, num_blocks, num_tiles, load, store, eachtile, extract, insert, muladd_rounded, rsqrt
+public Tile, TileArray, TransposedArray, QuantizedTileArray, QuantizedTile, BFP16TileArray, BFP16Tile, Constant, PaddingMode, bid, num_blocks, num_tiles, load, store, eachtile, extract, insert, muladd_rounded, rsqrt, bfp16
 public default_tiles, default_grid, candidate_tiles, candidates, design, report
 
 end # module NPUTile

@@ -181,8 +181,9 @@ That is for the cores of an NPU2. Those of an NPU1 keep what `aiecc` sets: halve
 upwards in every core with a `vsrs`, whatever its shift, for the `BFloat16`
 results too, and halves to even in the others.
 
-A product of `Mat{4,8,BFloat16}` by `Mat{8,4,BFloat16}` ([`vmatmul`](@ref)) needs
-halves rounded to even, so a core with one and such a `vsrs` is an error.
+A product in block floating point (`nt.bfp16`) and one of `Mat{4,8,BFloat16}` by
+`Mat{8,4,BFloat16}` ([`vmatmul`](@ref)) need halves rounded to even, so a core with
+one of them and such a `vsrs` is an error.
 """
 @intrinsic vsrs(::Type{Vec{N, T}}, v::Vec{N, S}, shift::Int32)::Vec{N, T} where {N, T, S}
 @intrinsic vsrs(::Type{Mat{R, C, T}}, v::Mat{R, C, S}, shift::Int32)::Mat{R, C, T} where {R, C, T, S}

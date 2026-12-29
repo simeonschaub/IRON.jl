@@ -92,6 +92,7 @@ vtranspose
 Packed
 packed_size
 MX
+BFP16
 mx_size
 vunpack
 MicrofloatFormat

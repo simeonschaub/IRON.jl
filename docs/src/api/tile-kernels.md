@@ -27,6 +27,8 @@ NPUTile.TileArray
 NPUTile.QuantizedTileArray
 NPUTile.TransposedArray
 NPUTile.QuantizedTile
+NPUTile.BFP16TileArray
+NPUTile.BFP16Tile
 NPUTile.design
 ```
 
@@ -45,6 +47,7 @@ NPUTile.insert
 NPUTile.muladd_rounded
 NPUTile.rsqrt
 Base.argmin(::Tile)
+NPUTile.bfp16
 ```
 
 `nt.Tile` is IRON's [`Tile`](@ref).

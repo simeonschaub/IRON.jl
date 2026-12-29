@@ -159,3 +159,7 @@ coarser.
 `BFloat16` has is decoded as infinite, and a nonzero value below `2^-126` as
 zero. `NPUArray(mx)` therefore refuses blocks that hold such small values;
 `NPUArray(parent(mx))` uploads them regardless.
+
+A [`BFP16Array`](@ref) is not one of these formats: it has the blocks that the
+multiplier of a core reads, for products that need no conversion at all (see
+[Products in block floating point](@ref)).

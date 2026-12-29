@@ -51,6 +51,7 @@ PackedArray
 pack
 unpack
 MXArray
+BFP16Array
 ```
 
 ## Designs and plans of a session
