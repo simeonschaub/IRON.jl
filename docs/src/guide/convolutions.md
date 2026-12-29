@@ -37,16 +37,31 @@ Consecutive convolutions are stages of one launch, and consecutive products
 of another, so this is two launches. On host arrays the same function is
 NNlib's and Julia's.
 
-Each core convolves whole images, and the batch is dealt to the cores. One
-compiled design serves batches of every size: a new size takes a fraction of
-a second, not a build.
+A core computes a convolution as one product of matrices: a row for each
+position of the result, with the elements of the image that a kernel meets
+there, times a column of weights for each channel. IRON chooses how much of it a
+core does at a time:
+
+- **Whole images.** A core has all the kernels and an image, and computes some
+  rows of the result at a time where the patches of all of them do not fit its
+  memory. This is for images with few channels.
+- **16 or 32 images at a time**, where they are small.
+- **Parts of the channels.** Layers with many channels, such as 14 x 14 x 64
+  images with 64 kernels, load the channels of an image in parts and add up the
+  products. The four cores of a column then share the channels of the result, if
+  the kernels do not fit one of them.
+
+The batch is dealt to the cores. One compiled design serves batches of every
+size from 32 images on: a new size takes a fraction of a second, not a build.
 
 ## Limits
 
 - The convolution must have stride 1, no padding, dilation 1 and one group.
 - The pooling window must be square, with its stride equal to its size and no
   padding.
-- An image and its result must fit a core's memory next to the weights.
+- An image of the input, or a part of its channels, must fit a core's memory
+  twice, next to the weights for it and the sums of all positions. Large images
+  with many channels do not.
 
 `conv` and `maxpool` name what they get otherwise, and the error says so when
 an image does not fit.

@@ -3094,8 +3094,7 @@ if npu_present()
                 @test template in reduce(vcat, launches)
                 @test !isempty(used[]) && all(<=(cols), used[])
             end
-            # Convolutions with their functions and pooling, whose weights the
-            # host packs before the launch.
+            # Convolutions with their functions and pooling.
             lenet(x, w1, b1, w2, b2) = @fuse begin
                 h = BFloat16.(maxpool(relu.(conv(x, w1) .+ b1), (2, 2)))
                 BFloat16.(maxpool(relu.(conv(h, w2) .+ b2), (2, 2)))
@@ -3103,25 +3102,24 @@ if npu_present()
             for N in (3, 64)
                 host, new, launches = both(lenet, noise(28, 28, 1, N), noise(5, 5, 1, 6), noise(1, 1, 6), noise(5, 5, 6, 16), noise(1, 1, 16))
                 @test like_host(host, new)
-                @test launches == [[IRON.fused_conv!, IRON.fused_conv!]]
+                @test length(only(launches)) == 2 && all(in((IRON.fused_conv_rows!, IRON.fused_conv_channels!)), only(launches))
             end
-            # The cores of one design hold four images of both convolutions,
-            # whose tiles share memory.
+            # The cores of one design hold an image of both convolutions, whose tiles share memory.
             given = map(NPUArray, (noise(28, 28, 1, 1000), noise(5, 5, 1, 6), noise(1, 1, 6), noise(5, 5, 6, 16), noise(1, 1, 16)))
             host = lenet(map(a -> Float32.(Array(a)), given)...)
             new = quiet(() -> Array(lenet(given...)))
             stages = only(made_launches()).stages
             @test like_host(host, new)
-            @test [s.grid for s in stages] == [(250,), (250,)]
+            @test [s.grid for s in stages] == [(1000,), (1000,)]
             IRON.empty_plans!()
-            # They hold eight images of one of these and two of the other. The
-            # numbers are small integers, so the host computes the same ones.
+            # They hold an image of the first of these and 16 of the other, small ones at a time.
+            # The numbers are small integers, so the host computes the same ones.
             whole(dims...) = BFloat16.(rand(rng, -2:2, dims...))
             arrays = (whole(16, 16, 1, 1000), whole(5, 5, 1, 16), whole(1, 1, 16), whole(5, 5, 16, 16), whole(1, 1, 16))
             given = map(NPUArray, arrays)
             new = quiet(() -> Array(lenet(given...)))
             stages = only(made_launches()).stages
-            @test [s.grid for s in stages] == [(125,), (500,)]
+            @test [s.grid for s in stages] == [(1000,), (63,)]
             @test new == lenet(map(exact, arrays)...)
             @test any(!iszero, new)
             IRON.empty_plans!()

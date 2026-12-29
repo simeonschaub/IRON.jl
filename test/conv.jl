@@ -112,14 +112,13 @@ end
         launches = IRON.launches_of(statements)
         return [[only(stage.grid) for stage in launch.tiles.stages] for launch in launches]
     end
-    # Alone, each convolution takes eight images at a grid point. The cores of
-    # one design have no room for that twice, so one of the two takes two.
+    # A grid point is an image, or several where they are small.
     N = 1000
-    for (A, B, together) in ((1, 16, [125, 500]), (3, 8, [500, 125]))
+    for (A, B, together) in ((1, 16, [1000, 63]), (3, 8, [1000, 63]))
         x, w1, b1 = host_array(BFloat16, 16, 16, A, N), host_array(BFloat16, 5, 5, A, B), host_array(BFloat16, 1, 1, B)
         h, w2, b2 = host_array(BFloat16, 6, 6, B, N), host_array(BFloat16, 5, 5, B, 16), host_array(BFloat16, 1, 1, 16)
         y = host_array(BFloat16, 1, 1, 16, N)
-        @test grids(pooled(h, x, w1, b1)) == [[125]] == grids(pooled(y, h, w2, b2))
+        @test grids(pooled(h, x, w1, b1)) == [[1000]] && grids(pooled(y, h, w2, b2)) == [[63]]
         @test grids(two(y, h, x, w1, b1, w2, b2)) == [together]
     end
     # Dense layers after a convolution are planned with it, for batches of
@@ -172,7 +171,7 @@ end
     @test size(pooled) == (12, 12, 6, 8)
     fused, product, arguments = fuse_conv(Broadcast.instantiate(Broadcast.broadcasted(BFloat16, pooled)))
     @test product === c && only(arguments) === bias
-    @test string(fused) == "Epilogue(BFloat16(maxpool(relu(+(x, a1)), 2)))" && IRON.nargs(fused) == 1 && IRON.pool_window(fused) == 2
+    @test string(fused) == "Epilogue(BFloat16(relu(maxpool(+(x, a1), 2))))" && IRON.nargs(fused) == 1 && IRON.pool_window(fused) == 2
     @test fused === conv_epilogue(pooled_relu)
     # The convolution itself, as `copy` computes it.
     @test fuse_conv(Broadcast.instantiate(Broadcast.broadcasted(identity, c)))[1] === nothing
@@ -219,6 +218,60 @@ end
 
     # A column's images: the cores' next objects one after another.
     share = (first = 12, rounds = 3, spread = true)
+end
+
+@testset "a pooling and the functions around it" begin
+    c = Conv(host_array(BFloat16, 28, 28, 1, 8), host_array(BFloat16, 5, 5, 1, 6))
+    bias = host_array(BFloat16, 1, 1, 6)
+    lazy(f, args...) = IRON.Unevaluated(Broadcast.instantiate(Broadcast.broadcasted(f, args...)))
+    fused(bc) = fuse_conv(Broadcast.instantiate(bc))[1]
+    sides(f) = map(string, IRON.pool_sides(f))
+    # `relu` and conversions keep the order of numbers, so they are computed of the largest alone.
+    f = fused(Broadcast.broadcasted(BFloat16, maxpool(lazy(relu, lazy(+, c, bias)), (2, 2))))
+    @test sides(f) == ("Epilogue(+(x, a1))", "Epilogue(BFloat16(relu(x)))")
+    @test IRON.keeps_order(last(IRON.pool_sides(f))) && IRON.pooled_eltype(f, BFloat16) === BFloat16
+    @test IRON.pooled_eltype(f, Float32) === Float32
+    # Others stay where they are, and what follows a pooling may be any function.
+    f = fused(Broadcast.broadcasted(-, maxpool(lazy(abs, c), (2, 2))))
+    @test sides(f) == ("Epilogue(abs(x))", "Epilogue(-(x))")
+    @test !IRON.keeps_order(last(IRON.pool_sides(f))) && IRON.pooled_eltype(f, BFloat16) === Float32
+    f = fused(Broadcast.broadcasted(+, maxpool(c, (2, 2)), bias))
+    @test first(IRON.pool_sides(f)) === nothing && IRON.has_arguments(last(IRON.pool_sides(f)))
+    f = fused(Broadcast.broadcasted(relu, c))
+    @test first(IRON.pool_sides(f)) === nothing && last(IRON.pool_sides(f)) === f
+    @test IRON.pool_sides(nothing) == (nothing, nothing)
+end
+
+@testset "how a core computes a convolution" begin
+    # The stage of a convolution of images with `kernel` kernels, pooled `p x p`.
+    function stage(image, kernel, C, p; N = 64)
+        x, w, b = host_array(BFloat16, image..., N), host_array(BFloat16, kernel..., image[3], C), host_array(BFloat16, 1, 1, C)
+        y = host_array(BFloat16, (image[1] - kernel[1] + 1) ÷ p, (image[2] - kernel[2] + 1) ÷ p, C, N)
+        run = p == 1 ? statements_of(() -> @fuse y .= BFloat16.(relu.(conv(x, w) .+ b))) :
+            p == 2 ? statements_of(() -> @fuse y .= BFloat16.(maxpool(relu.(conv(x, w) .+ b), (2, 2)))) :
+            statements_of(() -> @fuse y .= BFloat16.(maxpool(relu.(conv(x, w) .+ b), (3, 3))))
+        return only(only(IRON.launches_of(run)).tiles.stages)
+    end
+    template(s) = s.kernel.f
+    # Images that a core holds whole, with all kernels, are one a grid point.
+    for (image, kernel, C, p) in (((28, 28, 1), (5, 5), 6, 2), ((12, 12, 6), (5, 5), 16, 2), ((28, 28, 1), (3, 3), 8, 1), ((20, 20, 1), (3, 3), 5, 3))
+        s = stage(image, kernel, C, p)
+        @test template(s) === IRON.fused_conv_rows! && s.grid == (64,)
+    end
+    # Several small images are one, of which the last may have some of the ones before it again.
+    for (image, kernel, C, p) in (((6, 6, 16), (5, 5), 16, 2), ((8, 8, 2), (3, 3), 4, 1))
+        @test stage(image, kernel, C, p; N = 1000).grid == (63,)
+    end
+    @test stage((8, 8, 2), (3, 3), 4, 1; N = 3).grid == (3,)
+    # With more channels they are loaded in parts, and the cores of a column share the result.
+    for kernel in ((3, 3), (1, 1))
+        s = stage((14, 14, 64), kernel, 64, 1)
+        @test template(s) === IRON.fused_conv_channels! && s.grid == (4, 64)
+    end
+    # An odd number of weights, and results that are no whole vectors.
+    for (image, kernel, C, p) in (((8, 8, 3), (5, 3), 1, 1), ((13, 9, 3), (1, 3), 1, 2), ((2, 2, 1), (2, 2), 1, 1), ((7, 3, 3), (5, 1), 3, 1))
+        @test stage(image, kernel, C, p) isa Any
+    end
 end
 
 @testset "weights as the cores read them" begin
@@ -300,8 +353,7 @@ end
             end
         end
         @test launch_ranges(direct) == [1:2]
-        # Kernels are packed on the host before the launch, so a convolution
-        # with kernels that an earlier one computes is a launch of its own.
+        # The kernels of a convolution may be what an earlier one of the launch computes.
         X, V = host_array(BFloat16, 3, 3, 1, 4), host_array(BFloat16, 1, 1, 1, 2)
         K, images, Y = host_array(BFloat16, 3, 3, 2, 4), host_array(BFloat16, 8, 8, 2, 4), host_array(BFloat16, 6, 6, 4, 4)
         computed = statements_of() do
@@ -310,7 +362,7 @@ end
                 Y .= BFloat16.(conv(images, K))
             end
         end
-        @test launch_ranges(computed) == [1:1, 2:2]
+        @test launch_ranges(computed) == [1:2]
     finally
     end
     W44 = host_array(BFloat16, 1, 1, 4, 4)
@@ -331,10 +383,9 @@ end
         @test launch_ranges(pair) == [1:2]
     finally
     end
-    # A convolution whose image, result and weights do not fit a core is an
-    # error with the bytes of each.
-    let x = host_array(BFloat16, 18, 9, 8, 2), w = host_array(BFloat16, 7, 7, 8, 4), y = host_array(BFloat16, 12, 3, 4, 2)
-        @test_throws "an image of 18 x 9 x 8 (2592 bytes), its result (288 bytes of `BFloat16`) and the weights as a core reads them (12544 bytes) do not fit the 65536 bytes of a core" IRON.launches_of(
+    # A convolution whose images do not fit a core in parts of their channels is an error.
+    let x = host_array(BFloat16, 128, 128, 1, 2), w = host_array(BFloat16, 3, 3, 1, 4), y = host_array(BFloat16, 126, 126, 4, 2)
+        @test_throws "For images of 128 x 128 x 1 and weights of 3 x 3 x 1 x 4 no such parts fit the 65536 bytes of a core" IRON.launches_of(
             statements_of(() -> @fuse y .= BFloat16.(conv(x, w)))
         )
     end
