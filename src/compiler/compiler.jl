@@ -672,7 +672,7 @@ function emit_scalar!(kc::KernelContext, block::IR.Block, T, fn, ops)
     elseif fn in FLOAT_COMPARISONS && in_core(kc) && value_type(kc, ops[1]) in ROUTINE_COMPARED
         return core_comparison!(kc, block, fn, value_type(kc, ops[1]), lookup!(kc, block, ops[1]), lookup!(kc, block, ops[2]))
     elseif fn === Base.max_float || fn === Base.min_float
-        return emit_float_order!(kc, block, T, fn === Base.max_float, ops)
+        return emit_float_order!(kc, block, T, fn === Base.max_float ? arith.maximumf : arith.minimumf, ops)
     elseif fn === Base.muladd_float
         # A product and a sum, each rounded, as a kernel that says `x * y + z` has.
         x, y, z = (lookup!(kc, block, o) for o in ops)
@@ -696,12 +696,8 @@ function emit_scalar!(kc::KernelContext, block::IR.Block, T, fn, ops)
         )
         return push_result!(block, arith.bitcast(signed; out = type(), location = loc(kc.ctx)))
     elseif fn === Base.neg_float || fn === Base.abs_float
-        # The sign of a float is its highest bit.
-        I = signed_bits(T)
-        bits = push_result!(block, arith.bitcast(lookup!(kc, block, ops[1]); out = mlir_type(kc.ctx, I), location = loc(kc.ctx)))
-        changed = fn === Base.neg_float ? op(arith.xori, bits, lookup!(kc, block, typemin(I))) :
-            op(arith.andi, bits, lookup!(kc, block, typemax(I)))
-        return push_result!(block, arith.bitcast(changed; out = type(), location = loc(kc.ctx)))
+        builder = fn === Base.neg_float ? arith.negf : math.absf
+        return push_result!(block, builder(lookup!(kc, block, ops[1]); result = type(), location = loc(kc.ctx)))
     end
     return nothing
 end
@@ -735,28 +731,14 @@ end
 
 # `max` or `min` of two floats as IEEE 754 defines them, which is what Julia's
 # are: a NaN if either is one, and negative zero below zero. The core compiler
-# has neither, so they are made of comparisons, each a call of compiler-rt.
-function emit_float_order!(kc::KernelContext, block::IR.Block, T, largest::Bool, ops)
+# reads a `Float16` as a `BFloat16`, so there it is widened, which is exact.
+function emit_float_order!(kc::KernelContext, block::IR.Block, T, builder, ops)
     x, y = lookup!(kc, block, ops[1]), lookup!(kc, block, ops[2])
-    I = signed_bits(T)
-    bits = mlir_type(kc.ctx, I)
-    function compare(fn, a, b)
-        in_core(kc) && T in ROUTINE_COMPARED && return core_comparison!(kc, block, fn, T, a, b)
-        return compare!(kc, block, arith.cmpf, ARITH_OPS[fn][2], a, b)
-    end
-    select(c, a, b) = push_result!(block, arith.select(c, a, b; result = IR.type(a), location = loc(kc.ctx)))
-    integer(v) = push_result!(block, arith.bitcast(v; out = bits, location = loc(kc.ctx)))
-    less = compare(Base.lt_float, x, y)
-    ordered = largest ? select(less, y, x) : select(less, x, y)
-    # Equal operands are the same number or the two zeros, of which the bits of
-    # the larger are those that both have set.
-    merge = largest ? arith.andi : arith.ori
-    merged = push_result!(block, merge(integer(x), integer(y); result = bits, location = loc(kc.ctx)))
-    merged = push_result!(block, arith.bitcast(merged; out = IR.type(x), location = loc(kc.ctx)))
-    result = select(compare(Base.eq_float, x, y), merged, ordered)
-    # A NaN is unequal to itself; the result is then that operand.
-    result = select(compare(Base.ne_float, x, x), x, result)
-    return select(compare(Base.ne_float, y, y), y, result)
+    in_core(kc) && T === Float64 && kernel_error("cannot compile `max` or `min` of a Float64 on a core")
+    S = in_core(kc) && T === Float16 ? Float32 : T
+    x, y = (convert_core_float!(kc, block, v, T, S) for v in (x, y))
+    z = push_result!(block, builder(x, y; result = mlir_type(kc.ctx, S), location = loc(kc.ctx)))
+    return convert_core_float!(kc, block, z, S, T)
 end
 
 # The signed integer with the bits of the float `T`.
@@ -1002,7 +984,7 @@ end
 # of the design of `core`, and anew for a kernel compiled on its own.
 structured_kernel(::Nothing, @nospecialize(f), @nospecialize(argtypes)) = structure_kernel(f, argtypes)
 structured_kernel(core::CoreContext, @nospecialize(f), @nospecialize(argtypes)) =
-    get!(() -> structure_kernel(f, argtypes), core.design.structured, (f, argtypes))
+    get!(() -> structure_kernel(f, argtypes), core.design.structured, Base.signature_type(f, argtypes))
 
 # The call in `ir` that never returns, with the types of its arguments and where
 # it is: what a kernel that always throws has. There may be several, one on each

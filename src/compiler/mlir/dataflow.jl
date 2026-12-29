@@ -670,14 +670,13 @@ struct DesignContext
     # The functions that the cores call by name, mapped to their MLIR function types,
     # which `generate_mlir` declares in the device.
     externals::Dict{String, String}
-    # The structured IR of the kernels compiled so far, by function and argument
-    # types. The cores mostly run the same few kernels, and lowering a kernel only
-    # reads its IR.
-    structured::Dict{Tuple{Any, Any}, RegionIR.IR}
+    # The structured IR of the kernels compiled so far, by signature: the `Tuple` of the
+    # types of the function and its arguments. The cores mostly run the same few kernels,
+    # and lowering a kernel only reads its IR.
+    structured::Dict{Type, RegionIR.IR}
     unroll::Bool
 end
-DesignContext(; unroll::Bool = true) =
-    DesignContext(Dict{String, String}(), Dict{Tuple{Any, Any}, RegionIR.IR}(), unroll)
+DesignContext(; unroll::Bool = true) = DesignContext(Dict{String, String}(), Dict{Type, RegionIR.IR}(), unroll)
 
 """
     CoreContext(design, endpoints = Dict())
