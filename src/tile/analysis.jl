@@ -1228,7 +1228,8 @@ function describe_edge(m::TileMapping, d::Int)
     return "padded along dimension $d in spite of `edge = :overlap`: $why"
 end
 
-function describe_mapping(io::IO, m::TileMapping, name)
+# `bordered` says that a memory tile pads or cuts the rows.
+function describe_mapping(io::IO, m::TileMapping, name; bordered::Bool = false)
     a = m.access
     print(io, rpad(string(a.kind), 6), rpad(name, 10), "tile ", join(a.shape, "x"))
     a.step == a.shape || print(io, " step ", join(a.step, "x"))
@@ -1242,7 +1243,8 @@ function describe_mapping(io::IO, m::TileMapping, name)
         l in m.counters || print(io, "; the same tile ", n, " times in loop ", l)
     end
     isempty(m.values) || print(io, "; with ", join(("$v = $x" for (v, x) in sort!(collect(m.values); by = p -> variable_order(p.first))), ", "))
-    m.padded == m.dims || print(io, "; array padded ", m.dims, " -> ", m.padded)
+    padded = bordered ? (m.dims[1], m.padded[2:end]...) : m.padded
+    padded == m.dims || print(io, "; array padded ", m.dims, " -> ", padded)
     for d in eachindex(a.shape)
         edge = describe_edge(m, d)
         edge === nothing || print(io, "; ", edge)

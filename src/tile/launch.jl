@@ -231,13 +231,14 @@ function same_core_code(a::TileKernel, b::TileKernel)
 end
 
 """
-    compiled_tile_design(kernels; options, held = 1, kept = false) -> CompiledTileDesign
+    compiled_tile_design(kernels; options, held = 1, kept = false, borders = NO_BORDERS) -> CompiledTileDesign
 
 The design that runs `kernels` (analyzed tile kernels) with the
 [`TileOptions`](@ref) given, compiled, whose memory
 tiles hold `held` tiles of a row (see [`launch_held`](@ref)), and, with `kept`, keep what the
-cores of a column share (see [`launch_kept`](@ref)). A design
-that does not fit a core is an error that names what does not fit.
+cores of a column share (see [`launch_kept`](@ref)). They pad and cut the rows of `borders`
+(see [`launch_borders`](@ref)). A design that does not fit a core is an error that names what
+does not fit.
 """
 function compiled_tile_design(kernels::Vector{TileKernel}; options::TileOptions, held::Int = 1, kept::Bool = false, borders = NO_BORDERS)
     return try

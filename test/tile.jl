@@ -2452,10 +2452,10 @@ end
 # the NPU (`IRON_TEST_NPU=0`, or a machine without one), and left out of the
 # runs with it, which hold the device and are not to build while they do.
 npu_present() || @testset "rows that memory tiles pad and cut" begin
-    function design(kernel!, T, rows; columns = 256, tiles = (64, 8), mode = nt.PaddingMode.Zero, same = false)
+    function design(kernel!, T, rows; columns = 256, tiles = (64, 8), same = false)
         x = host_array(zeros(T, rows, columns))
         y, s = same ? x : host_array(zeros(T, rows, columns)), host_array(zeros(T, rows, tiles[2]))
-        arguments = (y, x, s, nt.Constant(mode), nt.Constant(tiles))
+        arguments = (y, x, s, nt.Constant(nt.PaddingMode.Zero), nt.Constant(tiles))
         grid = (cld(columns, tiles[2]),)
         return sprint(io -> nt.report(io, kernel!, arguments...; grid)), sprint(io -> IRON.@device_code_design io = io @npu grid = grid kernel!(arguments...))
     end
@@ -2465,16 +2465,21 @@ npu_present() || @testset "rows that memory tiles pad and cut" begin
     @test by_memory_tiles(found) == 3
     @test count("the host has 28 of its 64 rows, and a memory tile adds the others", report) == 2
     @test count("the host has 28 of its 64 rows, and a memory tile leaves out the others", report) == 1
+    # The array is not padded, but for columns that it does not have.
+    @test !occursin("array padded", report)
+    @test occursin("array padded (28, 253) -> (28, 256)", first(design(TileKernels.small_images!, BFloat16, 28; columns = 253)))
     # 36 elements of 16 bits behind each column.
     @test occursin("const_pad_after = 36", text)
     # Without the method for the kernel the host pads.
     found = design(TileKernels.small_images_by_host!, BFloat16, 28)
     @test by_memory_tiles(found) == 0 && padded(last(found)) == 0
-    # So it does what a memory tile cannot: rows that are no whole words, more than 63 words of
-    # zeros, other values than zero for the loads, tiles that do not start at the first row only.
-    # Of those a store has its rows left out all the same.
-    @test by_memory_tiles(design(TileKernels.small_images!, BFloat16, 27)) == 0
-    @test by_memory_tiles(design(TileKernels.small_images!, Float32, 60; tiles = (128, 4))) == 1
+    @test !occursin("the host pads its rows", first(found))
+    # So it does what a memory tile cannot, and the report says why: rows that are no whole words, and more
+    # than 63 words of zeros. Of those a store has its rows left out all the same.
+    halves = design(TileKernels.small_images!, BFloat16, 27)
+    @test by_memory_tiles(halves) == 0 && count("the host pads its rows, not a memory tile: 27 rows are not whole words", first(halves)) == 3
+    few = design(TileKernels.small_images!, Float32, 60; tiles = (128, 4))
+    @test by_memory_tiles(few) == 1 && count("a memory tile adds up to 63 words", first(few)) == 2
     @test by_memory_tiles(design(TileKernels.small_images!, Float32, 65; tiles = (128, 4))) == 3
     @test by_memory_tiles(design(TileKernels.small_images!, BFloat16, 64)) == 0
     @test by_memory_tiles(design(TileKernels.small_images!, BFloat16, 28; same = true)) == 3

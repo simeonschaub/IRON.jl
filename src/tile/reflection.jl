@@ -120,9 +120,9 @@ function NPUTile.report(io::IO, call::TileCall; program::Bool = false)
     for m in plan.mappings
         a = m.access
         print(io, "  ")
-        describe_mapping(io, m, names[a.arg])
-        println(io)
         slot = access_slot(a)
+        describe_mapping(io, m, names[a.arg]; bordered = has_border(design, slot))
+        println(io)
         print(io, "      at ", a.line, "; on the stream ", STREAM_NAMES[slot])
         if a.kind === :load
             held = core.loads[a.op].hold
@@ -138,6 +138,10 @@ function NPUTile.report(io::IO, call::TileCall; program::Bool = false)
             border = design.borders[slot]
             rows(words) = words * 4 ÷ sizeof(a.eltype)
             print(io, "; the host has ", rows(border.host), " of its ", rows(border.core), " rows, and a memory tile ", a.kind === :load ? "adds" : "leaves out", " the others")
+        elseif NPUTile.memory_tile_padding(kernel.f) && m.dims[1] < m.padded[1]
+            why = design.rows ? "the design is one over rows" :
+                something(border_problem(streams, m), "other tiles on its stream or of its array have another number of rows, or cannot be padded so")
+            print(io, "; the host pads its rows, not a memory tile: ", why)
         end
         object = streams.chunks[slot] * sizeof(streams.eltypes[slot])
         padding = mod(-tile_bytes(a), object)

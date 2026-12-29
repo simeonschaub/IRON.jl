@@ -316,33 +316,44 @@ function launch_borders(kernels::Vector{TileKernel}, plans, buffers, memory, opt
     return borders
 end
 
-# The border of the tiles of `m`, or `NO_BORDER` where a memory tile cannot make it: it counts words,
+# The border of the tiles of `m`, or `NO_BORDER` where a memory tile cannot make it.
+mapping_border(streams::CoreStreams, m::TileMapping) = border_problem(streams, m) === nothing ? rows_border(m) : NO_BORDER
+rows_border(m::TileMapping) = Border((rows * sizeof(m.access.eltype) ÷ 4 for rows in (m.dims[1], m.access.shape[1]))...)
+
+# Why a memory tile cannot pad or cut the rows of the tiles of `m`, or `nothing`: it counts words,
 # adds zeros at the end of a run only, and cannot do so while it puts tiles in strips.
-function mapping_border(streams::CoreStreams, m::TileMapping)
+function border_problem(streams::CoreStreams, m::TileMapping)
     a, slot = m.access, access_slot(m.access)
     host, core = m.dims[1] * sizeof(a.eltype), a.shape[1] * sizeof(a.eltype)
     object = chunk_bytes(streams, slot)
     at_start = a.index[1] == Affine(1, Dict{IndexVariable, Int}())
-    (at_start && host < core && a.edge[1] === :pad && a.padding in (:Undetermined, :Zero)) || return NO_BORDER
-    (in_strips(streams, slot) || host % 4 != 0 || core % 4 != 0) && return NO_BORDER
+    (at_start && host < core) || return "not all of its tiles start at the first row and have more rows than the array"
+    a.edge[1] === :pad || return "its `edge` along the rows is `:$(a.edge[1])`"
+    a.padding in (:Undetermined, :Zero) || return "a memory tile adds only zeros"
+    in_strips(streams, slot) && return "a memory tile puts its tiles in strips"
+    host % 4 == 0 || return "$(m.dims[1]) rows are not whole words of 32 bits"
+    core % 4 == 0 || return "the $(a.shape[1]) rows of a tile are not whole words of 32 bits"
     # Whole columns in every object, and whole objects in a tile.
-    (object % core == 0 && tile_bytes(a) % object == 0) || return NO_BORDER
-    border = Border(host ÷ 4, core ÷ 4)
-    return resizes(slot == OUT_STREAM ? border.core => border.host : border.host => border.core, object ÷ core) ? border : NO_BORDER
+    (object % core == 0 && tile_bytes(a) % object == 0) || return "the objects of its stream are not whole columns of it"
+    (; host, core) = rows_border(m)
+    resizes(slot == OUT_STREAM ? core => host : host => core, object ÷ (4 * core)) ||
+        return "a memory tile adds up to $PAD_MOST words of 32 bits to a column, and takes columns of up to $KEPT_COUNT words"
+    return nothing
 end
 
 # `plan` as the host sees it on a design with `borders`: tiles of the rows that its arrays have.
 function bordered_plan(plan::LaunchPlan, borders)
     borders == NO_BORDERS && return plan
     mappings = map(plan.mappings) do m
-        a = m.access
-        borders[access_slot(a)] == NO_BORDER && return m
-        shape = [m.dims[1]; a.shape[2:end]]
-        access = TileAccess(a.number, a.kind, a.arg, a.eltype, shape, a.step, a.padding, a.edge, a.hold, a.index, a.loops, a.op, a.line)
-        return TileMapping(access, m.dims, (m.dims[1], m.padded[2:end]...), m.axes, m.shared, m.counters, m.trips, m.values, m.farthest, m.last)
+        borders[access_slot(m.access)] == NO_BORDER && return m
+        access = with_fields(m.access; shape = [m.dims[1]; m.access.shape[2:end]])
+        return with_fields(m; access, padded = (m.dims[1], m.padded[2:end]...))
     end
-    return LaunchPlan((f === :mappings ? mappings : getfield(plan, f) for f in fieldnames(LaunchPlan))...)
+    return with_fields(plan; mappings)
 end
+
+# `x` with other values for some of its fields.
+with_fields(x::T; fields...) where {T} = T((get(fields, f, getfield(x, f)) for f in fieldnames(T))...)
 
 """
     launch_held(kernels, plans, options) -> Int
@@ -489,7 +500,7 @@ function tile_runtime(design::TileDesign)
     keys = Tuple(p.key for p in design.plans)
     # A core of a design over rows reads the rounds of its column from the shared stream.
     design.rows && (keys = (design.held, keys...))
-    has_border(design, OWN_STREAM) && (keys = (design.borders[OWN_STREAM], keys...))
+    keys = (design.borders[OWN_STREAM], keys...)
     for c in 1:design.cols, r in 1:CORE_ROWS
         own = design.rows ? f.own[r] : f.own[r, c]
         endpoints = design.shared ? [consumer(own), consumer(f.shared[c]), producer(f.out[r, c])] :
@@ -505,7 +516,7 @@ function tile_runtime(design::TileDesign)
         design.rows && link!(rt, f.own_in[r] => f.own[r]; col = row_column(r, design.cols) - 1)
     end
     for c in 1:design.cols
-        design.rows || link!(rt, f.own_in[c] => f.own[:, c]; col = c - 1, offsets = [(r - 1) * host_chunk(design, OWN_STREAM) for r in 1:CORE_ROWS])
+        design.rows || link!(rt, f.own_in[c] => f.own[:, c]; col = c - 1)
         design.shared && link!(rt, f.shared_in[c] => f.shared[c]; col = c - 1, design.kept)
         link!(rt, f.out[:, c] => f.out_out[c]; col = c - 1)
     end
@@ -763,12 +774,9 @@ end
 function held_mapping(m::TileMapping, held::Int)
     a = m.access
     taller(dims) = [held * dims[1]; dims[2:end]]
-    access = TileAccess(
-        a.number, a.kind, a.arg, a.eltype, taller(a.shape), taller(a.step), a.padding, a.edge, a.hold, a.index, a.loops, a.op, a.line,
-    )
+    access = with_fields(a; shape = taller(a.shape), step = taller(a.step))
     # They are whole (see `holds_whole`).
-    ends = [typemax(Int); m.last[2:end]]
-    return TileMapping(access, m.dims, m.padded, m.axes, m.shared, m.counters, m.trips, m.values, m.farthest, ends)
+    return with_fields(m; access, last = [typemax(Int); m.last[2:end]])
 end
 
 # Merge the dimensions of a pattern, the outermost first: one that steps over

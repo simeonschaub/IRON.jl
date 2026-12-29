@@ -198,7 +198,7 @@ their arrays. The design then has a `Border` for the stream: the FIFO of its
 memory tile adds zeros to every column or leaves out its last rows (`resize` of an
 [`ObjectFifo`](@ref)), and `bordered_plan` has the host send and take tiles of the
 rows that the array has. A header of a stage goes through the same memory tile, so a core
-skips the zeros between its words (`read_bordered_header!`).
+skips the zeros between its words (`read_header!`).
 
 ### Code that a kernel has more than once
 
