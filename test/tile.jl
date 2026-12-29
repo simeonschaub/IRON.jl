@@ -1269,6 +1269,24 @@ module TileKernels
         nt.store(low, (1, j), argmin(t; dims = 1))
         return nothing
     end
+    # The searches for elements without a `NaN`, over the columns and over the rows: where the one is, plus
+    # 1000 times where the other is, and the first one's elements.
+    function fast_of_columns!(index, value, x, tiles)
+        j = nt.bid(1)
+        t = nt.load(x, (1, j), tiles)
+        v, i = nt.findmax_fast(t; dims = 1)
+        nt.store(index, (1, j), i .+ nt.argmin_fast(t; dims = 1) .* Int32(1000))
+        nt.store(value, (1, j), v)
+        return nothing
+    end
+    function fast_of_rows!(index, value, x, tiles)
+        j = nt.bid(1)
+        t = nt.load(x, (1, j), tiles)
+        v, i = nt.findmin_fast(t; dims = 2)
+        nt.store(index, (1, j), i .+ nt.argmax_fast(t; dims = 2) .* Int32(1000))
+        nt.store(value, (1, j), v)
+        return nothing
+    end
     function search_of_narrow!(index, x, tiles)
         j = nt.bid(1)
         nt.store(index, (1, j), argmin(nt.load(x, (1, j), tiles); dims = 2))
@@ -2344,6 +2362,8 @@ end
             @test compiled(TileKernels.largest_of_columns!, Int32, T, T) isa IRON.TileKernel
             @test compiled(TileKernels.smallest_of_rows!, Int32, T, T) isa IRON.TileKernel
             @test compiled(TileKernels.classes!, Int32, T) isa IRON.TileKernel
+            @test compiled(TileKernels.fast_of_columns!, Int32, T, T) isa IRON.TileKernel
+            @test compiled(TileKernels.fast_of_rows!, Int32, T, T) isa IRON.TileKernel
             @test compiled(TileKernels.transposed!, T, T) isa IRON.TileKernel
         end
         @test compiled(TileKernels.sum_of_all!, BFloat16, BFloat16) isa IRON.TileKernel
@@ -3505,6 +3525,15 @@ if npu_present()
                 @test Array(value) == maximum(X; dims = 1) && Array(index) == Int32.(first.(Tuple.(argmax(X; dims = 1))))
                 quiet(() -> @npu grid = (4,) TileKernels.classes!(index, x, nt.Constant((32, 16))))
                 @test Array(index) == Int32.(first.(Tuple.(argmax(X; dims = 1))))
+                # The searches without a `NaN` find the same.
+                place(search, A, d) = Int32.(getindex.(Tuple.(search(A; dims = d)), d))
+                quiet(() -> @npu grid = (4,) TileKernels.fast_of_columns!(index, value, x, nt.Constant((32, 16))))
+                @test Array(value) == maximum(X; dims = 1) && Array(index) == place(argmax, X, 1) .+ 1000 .* place(argmin, X, 1)
+                index, value = NPUArray{Int32}(undef, 32, 4), NPUArray{T}(undef, 32, 4)
+                quiet(() -> @npu grid = (4,) TileKernels.fast_of_rows!(index, value, x, nt.Constant((32, 16))))
+                parts = [X[:, (16j - 15):(16j)] for j in 1:4]
+                @test Array(value) == hcat((minimum(p; dims = 2) for p in parts)...)
+                @test Array(index) == hcat((place(argmin, p, 2) .+ 1000 .* place(argmax, p, 2) for p in parts)...)
                 # Columns of one vector, of an odd number of them and of many, with the extremes of the type.
                 extremes = T === Int32 ? T[typemin(T), typemax(T), -1, 0] : T[-Inf, Inf, -0.0, 0.0]
                 for M in (16, 48, 1024), values in (T.(-3:3), T.(-9:-5), T[7], extremes)

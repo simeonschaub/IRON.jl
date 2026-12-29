@@ -47,6 +47,7 @@ NPUTile.insert
 NPUTile.muladd_rounded
 NPUTile.rsqrt
 Base.argmin(::Tile)
+NPUTile.argmax_fast
 NPUTile.bfp16
 ```
 

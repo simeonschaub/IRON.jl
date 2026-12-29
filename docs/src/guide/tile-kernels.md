@@ -211,7 +211,8 @@ its arguments as they are.
 | `T.(a)`, `convert(Tile{T}, a)` | the elements converted |
 | [`nt.rsqrt`](@ref)`.(a)` | `1 / sqrt(x)` of `Float32` elements |
 | `sum(a; dims)`, `maximum`, `minimum` | over the dimensions `dims` of a tile, an integer or a tuple of them, as in cuTile.jl: a tile of the same element type in which those dimensions have the size 1. Without `dims`, of the whole tile, as a number. For `Float32`, `BFloat16`, `Int32`, `Int16`, `UInt16`, `Int8` and `UInt8`; a sum of integers wraps. What each costs is below |
-| `argmin(a; dims)`, `argmax`, `findmin`, `findmax` | where the smallest or largest of each column or each row is, an `Int32` from 1, the first of equal ones; `findmin` and `findmax` give the elements too |
+| `argmin(a; dims)`, `argmax`, `findmin`, `findmax` | where the smallest or largest of each column or each row is, an `Int32` from 1, the first of equal ones, and a `NaN` before all others, as in Julia; `findmin` and `findmax` give the elements too |
+| [`nt.argmax_fast`](@ref NPUTile.argmax_fast)`(a; dims)`, `nt.argmin_fast`, `nt.findmin_fast`, `nt.findmax_fast` | the same for elements without a `NaN`, which is faster for `Float32` |
 | `transpose(a)`, `a'`, `permutedims(a, (2, 1))` | the transpose of a matrix, with shuffles of whole vectors (well under a cycle an element): for sizes that are powers of two and fill two vectors or more, for two rows or two columns, and for `Float32` and `Int32` in multiples of 16. Other tiles go an element at a time, about 10 cycles each |
 | [`layernorm`](@ref)`(a)` | of whole columns |
 | [`nt.extract`](@ref)`(a, index, shape)` | the part of `a` of the constant `shape` at `index`, which counts parts of that shape from 1 |
