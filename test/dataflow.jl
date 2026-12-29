@@ -563,3 +563,103 @@ end
     fill!(rt, producer(f), 1); drain!(rt, consumer(g), 2)
     @test_throws "must return nothing" generate_mlir(program(rt))
 end
+
+# A copy of `K` columns of 16 rows, `times` times over, through a memory tile that keeps up
+# to `bytes` bytes and sends the columns in strips of 8 rows.
+const KEPT_OBJECT = Tile{Int8, Tuple{16, 32}}
+in_strips(x) = PermutedDimsArray(reshape(x, 8, 2, 32), (1, 3, 2))
+function pass_on!(y, x)
+    for j in 1:size(x, 2), i in 1:size(x, 1)
+        y[i, j] = x[i, j]
+    end
+    return nothing
+end
+function kept_program(K, times; bytes = 65536)
+    rt = Runtime()
+    a_in, a, c = ObjectFifo{KEPT_OBJECT}("a_in"), ObjectFifo{KEPT_OBJECT}("a"; to_stream = in_strips), ObjectFifo{KEPT_OBJECT}("c")
+    start!(rt, Worker(pass_on!, [producer(c), consumer(a)]))
+    link!(rt, a_in => a; kept = bytes, col = 0)
+    fill!(rt, producer(a_in), 1; repeat = times, wait = true)
+    drain!(rt, consumer(c), 2; repeat = times)
+    return Program(npu2, rt, [Tile{Int8, Tuple{16, K}}, Tile{Int8, Tuple{16, K}}])
+end
+
+@testset "memory tiles that send what they keep" begin
+    mlir = generate_mlir(kept_program(1024, 5))
+    @test occursin(r"%a_in_kept = aie.buffer\(%\d+\) \{sym_name = \"a_in_kept\"\} : memref<65536xi8>", mlir)
+    @test occursin("aie.route from @a_in_send to [@a_core1_dma]", mlir) && !occursin("iron.text", mlir)
+    @test !occursin("aie.objectfifo.link", mlir)
+
+    # How often each task of the sequence runs, those that run once left out, the host's among them.
+    repeats(p) = [parse(Int, m[1]) + 1 for m in eachmatch(r"repeat_count = (\d+) : i32", IRON.generate_sequence(p))]
+    # Half of the buffer: four times, and a last time that frees it. The host sends it once.
+    @test repeats(kept_program(1024, 5)) == [4, 5]
+    # As often as the lock counts for two pieces, and once more, which the host sends again.
+    @test repeats(kept_program(1024, 32)) == [31, 32] && repeats(kept_program(1024, 33)) == [31, 2, 33]
+    # As often as the queue of the channel allows, and once more, which the host sends every time.
+    @test repeats(kept_program(1024, 64)) == [31, 31, 2, 64] && repeats(kept_program(1024, 65)) == [20, 20, 65, 65]
+    # More than the buffer goes through it, and is sent again by the host.
+    @test repeats(kept_program(8192, 3)) == [6, 6, 3, 3]
+
+    link = only(kept_program(1024, 5).runtime.links)
+    # Never more tasks than the queue of the channel takes.
+    for repeat in 1:200, elements in (512, 1024 * 16, 1024 * 48, 1024 * 128)
+        text = join(IRON.kept_transfer!(IRON.KeptProgram(link), elements, repeat), '\n')
+        sends = Set(m[1] for m in eachmatch(r"(%a_in_task\d+) = aiex.dma_configure_task_for @a_in_send", text))
+        started = count(m -> m[1] in sends, eachmatch(r"dma_start_task\((%a_in_task\d+)\)", text))
+        started == IRON.kept_sends(link, elements, repeat) <= IRON.CHANNEL_QUEUE || error("$elements elements $repeat times: $started tasks")
+    end
+    @test IRON.kept_sends(link, 1024 * 16, 64) == IRON.CHANNEL_QUEUE
+    # What is sent once is in the task that sends the piece before for the last time, so rounds
+    # of one such piece and one that is sent again start two tasks each.
+    program = IRON.KeptProgram(link)
+    transfers = [(512, 1); repeat([(512, 1), (1024 * 16, 4)], 3)]
+    started = map(eachindex(transfers)) do i
+        text = join(IRON.kept_transfer!(program, transfers[i]..., transfers[(i + 1):end]), '\n')
+        count("dma_start_task", text)
+    end
+    @test started == [2, 1, 3, 1, 3, 1, 3] && program.chained == 0
+
+    # What does not fit goes through the halves in chunks that leave nothing over: here of 48
+    # of the 55 objects that a half has room for. Else in chunks of all of them.
+    link, object = only(kept_program(1024, 5; bytes = 2 * 56 * 512 - 1024).runtime.links), 512
+    @test IRON.kept_room(link, 1) == 55 * object
+    @test IRON.ring_chunk(link, 384 * object) == 48 * object && IRON.kept_sends(link, 192 * object, 2) == 1
+    @test IRON.ring_chunk(link, 2 * 55 * object) == IRON.ring_chunk(link, 383 * object) == 55 * object
+
+    # What the hardware does not take is an error.
+    @test_throws "memory tile's, and a channel takes 5 at once" IRON.generate_sequence(kept_program(24576, 256))
+    program = IRON.KeptProgram(link)
+    IRON.count_full!(program, IRON.KEPT_REPEATS)
+    @test_throws "would send two pieces 32 and 33 times, and its lock counts to 63" IRON.count_full!(program, IRON.KEPT_REPEATS + 1)
+    # Transfers of `n` numbers of repeats have as many descriptors each way, of which there are 24.
+    function several(n)
+        p = kept_program(1024, 5)
+        first_fill, rest = p.runtime.sequence[1], p.runtime.sequence[2:end]
+        fills = [IRON.Transfer(first_fill.endpoint, first_fill.parts, i, true) for i in 5:(4 + n)]
+        append!(empty!(p.runtime.sequence), fills, rest)
+        return p
+    end
+    fits = findlast(1:20) do n
+        try
+            IRON.generate_sequence(several(n)) isa String
+        catch err
+            occursin("buffer descriptors, and a channel has 24", err.msg) || rethrow()
+            false
+        end
+    end
+    @test fits !== nothing && 5 < fits < 20
+    @test_throws "less than two objects" kept_program(1024, 5; bytes = 1000)
+    wide = ObjectFifo{Tile{Int8, Tuple{8, 8192}}}("wide"; to_stream = x -> PermutedDimsArray(reshape(x, 4, 2, 8192), (1, 3, 2)))
+    @test_throws "cannot send strips of 8192 columns" link!(Runtime(), ObjectFifo{Tile{Int8, Tuple{8, 8192}}}("in") => wide; kept = 2^18)
+    @test_throws "as they are or in strips of rows" link!(
+        Runtime(), ObjectFifo{KEPT_OBJECT}("in") => ObjectFifo{KEPT_OBJECT}("out"; to_stream = transpose); kept = 65536
+    )
+    for option in ((; repeat = 2), (; from_stream = transpose))
+        @test_throws "a memory tile with `kept` does not follow" link!(
+            Runtime(), ObjectFifo{KEPT_OBJECT}("in") => ObjectFifo{KEPT_OBJECT}("out"; option...); kept = 65536
+        )
+    end
+    halves = [ObjectFifo{Tile{Int8, Tuple{16, 16}}}("half$i") for i in 1:2]
+    @test_throws "keeps what one FIFO sends to one other" link!(Runtime(), ObjectFifo{KEPT_OBJECT}("in") => halves; kept = 65536)
+end

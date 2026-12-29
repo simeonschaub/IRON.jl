@@ -294,6 +294,25 @@ function relocate_manifest(
     return replace(manifest, r"\"[^\"\\]*\"" => string -> "\"" * relocate_paths(string[2:(end - 1)], here) * "\"")
 end
 
+# `sequence` with the memory tiles' transfers of links that keep what they are sent (see
+# `kept.jl`) on the tiles and channels that `design` was placed with.
+function placed_tasks(design::AbstractString, sequence::AbstractString)
+    endpoint = r"aiex\.dma_configure_task_for @([\w$.-]+)_(recv|send) "
+    occursin(endpoint, sequence) || return sequence
+    tiles = Dict(m[1] => m[2] for m in eachmatch(r"%([\w$.-]+)_kept = aie\.buffer\((%[\w$.-]+)\)", design))
+    channels = Dict((m[1], m[2]) => m[3] for m in eachmatch(r"aiex\.dma_configure_task\((%[\w$.-]+), (S2MM|MM2S), (\d+)\)", design))
+    return replace(
+        sequence, endpoint => function (task)
+            name, way = match(endpoint, task)
+            direction = way == "recv" ? "S2MM" : "MM2S"
+            tile = get(tiles, name, nothing)
+            channel = get(channels, (tile, direction), nothing)
+            channel === nothing && error("IRON: the runtime sequence programs the memory tile of \"$name\", which the checkpointed design does not")
+            return "aiex.dma_configure_task($tile, $direction, $channel) "
+        end
+    )
+end
+
 # The paths of the text of a JSON string `text`, each with the artifact of
 # `here` (by hash) that it is into where that is now.
 function relocate_paths(text::AbstractString, here::Dict{String, String})
@@ -365,7 +384,7 @@ function splice_sequence(design::AbstractString, sequence::AbstractString)
     last === nothing && error("IRON: the runtime sequence of the checkpointed design does not end")
     allocations = Set(symbol_name(m.captures[1]) for m in eachmatch(Regex("aie\\.shim_dma_allocation ($SYMBOL)\\("), design))
     renamed = replace(
-        sequence, Regex(SYMBOL) => function (ref)
+        placed_tasks(design, sequence), Regex(SYMBOL) => function (ref)
             name = symbol_name(ref)
             endswith(name, "__shim_alloc") && error(
                 "IRON: the runtime sequence uses $ref, and a FIFO whose name ends in \

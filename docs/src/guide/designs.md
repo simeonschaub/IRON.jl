@@ -76,6 +76,15 @@ b = ObjectFifo{Tile{Int8, Tuple{K, n}}}("b"; depth = 1, consumer_depth = 2,
 link!(rt, b_in => b; col = c)
 ```
 
+Here the size of an object and `repeat` belong to the design. With `kept`, a number
+of bytes, the sequence says both: the memory tile keeps what a `fill!` sends, if it
+fits, and sends it as often as the `repeat` of that `fill!`.
+
+```julia
+link!(rt, a_in => a; kept = 256 * 1024)
+fill!(rt, producer(a_in), 1; repeat = 16)
+```
+
 ## Running a design with another runtime sequence
 
 The host's part of a design, its runtime sequence, can be replaced without

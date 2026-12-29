@@ -1026,6 +1026,20 @@ if npu_present()
     end
 
     @testset "designs on the NPU" begin
+        @testset "a memory tile that sends what it keeps" begin
+            rng = Xoshiro(29)
+            compiled = IRON.compile(kept_program(1024, 5); checkpoint = true)
+            # Sent once by the host, twice up to 64 times, and every time beyond that or where it does not fit.
+            for (K, times) in ((1024, 5), (1024, 32), (1024, 33), (1024, 63), (1024, 64), (1024, 65), (4096, 40), (8192, 3))
+                sequence = IRON.instructions(compiled, kept_program(K, times))
+                x = rand(rng, Int8, 16, K)
+                y = NPUArray(zeros(Int8, 16, K))
+                IRON.run!(sequence, NPUArray(x), y)
+                @test vec(Array(y)) == mapreduce(tile -> vec(in_strips(tile)), vcat, eachslice(reshape(x, 16, 32, :); dims = 3))
+            end
+            IRON.close_design!(compiled)
+        end
+
         @testset "another sequence on a compiled design" begin
             rng = Xoshiro(23)
             compiled = IRON.compile(add_one_words_program(256); checkpoint = true)
