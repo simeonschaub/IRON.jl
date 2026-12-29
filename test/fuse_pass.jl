@@ -342,6 +342,9 @@ pass_fast_tanh!(y, A, x, b) = (@fastmath(y .= tanh.(BFloat16.(A * x .+ b))); y)
     @test length(stages(pass_fast_largest!, row)) == 1 && stages(pass_fast_largest!, row) == stages(pass_largest!, row)
     # The functions that the vector unit approximates stay what they are.
     @test occursin("tanh_fast", only(compile_fused(pass_fast_tanh!, typeof((y, A, x, b))).stages))
+    # So it is for an expression of a product that is made without the pass.
+    lazy_maximum(f) = IRON.fuse(Broadcast.instantiate(Broadcast.broadcasted(-, IRON.MatMul(A, x), f(IRON.MatMul(A, x); dims = 1))))[1]
+    @test lazy_maximum(Base.FastMath.maximum_fast) === lazy_maximum(maximum)
 end
 
 # An operation of a package that uses IRON, whose methods for planning are

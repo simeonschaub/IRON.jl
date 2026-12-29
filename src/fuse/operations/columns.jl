@@ -52,6 +52,8 @@ number for `dims = :` and an `NPUArray` otherwise.
 """
 Base.sum(x::LazyMatrix; dims = :) = dims == 1 ? ColumnReduction(+, x) : host_reduction(sum, x, dims)
 Base.maximum(x::LazyMatrix; dims = :) = dims == 1 ? ColumnReduction(max, x) : host_reduction(maximum, x, dims)
+# What `@fastmath` calls for it.
+Base.FastMath.maximum_fast(x::LazyMatrix; dims = :) = maximum(x; dims)
 
 function host_reduction(f, x::LazyMatrix, dims)
     reduced = f(Array(copy(x)); dims)
