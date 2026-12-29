@@ -339,6 +339,13 @@ every stage of the launch has whole such objects (`launch_held`,
 all after its first tile. `@fuse` chooses it for products of `Int8` by its
 estimate of their time (`held_forms`).
 
+The system gives an array large pages or small ones, and the results of a
+product wait at each change of a page: a column of a tile is a run of bytes of
+its own, so tiles of 64 rows change pages twice as often as those of 128. The
+estimate counts that (`page_time`). As a design is chosen before the pages of
+its arrays are known, the estimate takes an array of 2 MiB or more to be in
+large pages and a smaller one in small ones (`array_page`).
+
 Memory tiles of such a design can also keep what the cores of a column share,
 the weights of a product, and send it for every group of columns while the host
 sends it once (`TileDesign.kept`, and [`link!`](@ref) with `kept`). Their buffer is what

@@ -153,7 +153,7 @@ function shared_forms(planning, shared::SharedTiles, M::Int, K::Int, N::Int, TA 
             (Kp < K && ((K - Kp) % step == 0 || (decoded && step == Kp)) && Mp == cld(M, tm) * tm) && push!(forms, DenseForm(tm, tn, Kp, :columns, step))
         end
     end
-    return sort!(unique!(forms); by = form -> dense_time(planning, form, M, K, N, TA, TB), alg = MergeSort)
+    return sort_forms!(unique!(forms), form -> dense_time(planning, form, M, K, N, TA, TB))
 end
 
 # The array that stores an operand of `dims` whose elements are `T`.
@@ -215,7 +215,7 @@ function typed_forms(planning, ::Type{TA}, ::Type{TB}, M::Int, K::Int, N::Int, f
         if !is_grouped(TB) && has_reductions(f) && !draft && M <= wanted && cld(N, tn) >= CORE_ROWS * tile_columns(planning)
             add!(wanted, tn, whole, :spread)
         end
-        return sort!(forms; by = form -> dense_time(planning, form, M, K, N, TA, TB; out, sums = f === nothing, turned), alg = MergeSort)
+        return sort_forms!(forms, form -> dense_time(planning, form, M, K, N, TA, TB; out, sums = f === nothing, turned))
     end
     for tm in typed_heights(TA, M, f)
         parts = typed_parts(TA, TB, K, tm)
@@ -236,42 +236,23 @@ function typed_forms(planning, ::Type{TA}, ::Type{TB}, M::Int, K::Int, N::Int, f
         end
     end
     seconds(form) = dense_time(planning, form, M, K, N, TA, TB; out, sums = f === nothing, beside, turned)
-    # Ordered as if every launch sent its weights.
-    sending = with_tiles(planning; keep = false)
-    seconds_sent(form) = dense_time(sending, form, M, K, N, TA, TB; out, sums = f === nothing, beside, turned)
-    sort!(forms; by = seconds_sent, alg = MergeSort)
-    (isempty(forms) || !(TA === TB === Int8)) && return forms
-    # A form with a memory tile that holds tiles of `x` goes right before the one
-    # without: the estimate says what that saves, not how forms with other tiles
-    # compare that send in as many runs of bytes.
-    sent = DenseForm[choice for form in forms for choice in (held_forms(form, seconds_sent, K, out)..., form)]
-    # The forms whose memory tiles keep the weights, held tiles of `x` or not, come first
-    # where the best of them pays.
-    kept = filter!(
-        form -> int8_kept(planning, form, M, K, N, alone_over_rows(planning, form, M, N), out, beside),
-        DenseForm[choice for form in forms for choice in (held_choices(form, KEPT_HELD_ROWS, K, out)..., form)],
-    )
-    isempty(kept) && return sent
-    sort!(kept; by = seconds, alg = MergeSort)
-    # Where the form that comes first if every launch sends its weights is one of them, keeping
-    # them is a gain on that. Else the best of each are compared by the same estimate.
-    best = first(sent)
-    over_rows_time(form, keeps) = groups_time(planning, form, M, K, N, out; kept = keeps, beside, turned)
-    pays = best in kept || !alone_over_rows(planning, best, M, N) || best.kind !== :groups ||
-        over_rows_time(first(kept), true) * (1 + HOLD_GAIN) < over_rows_time(best, false)
-    return pays ? DenseForm[kept; filter(!in(kept), sent)] : sent
+    # What no core has room for would only be compiled in vain, and is nothing to compare with.
+    TA === TB === Int8 && filter!(form -> fits(product_room(form, out, 1)), forms)
+    # Over rows a memory tile may hold several tiles of an `x` of `Int8`.
+    over = TA === TB === Int8 ? filter(form -> alone_over_rows(planning, form, M, N), forms) : DenseForm[]
+    append!(forms, (choice for form in over for choice in held_forms(form, seconds, K, out)))
+    return sort_forms!(forms, seconds)
 end
 
-# `form` with a memory tile that holds tiles of an `x` of `K` rows, for each number
-# of `HELD_ROWS` that is whole tiles, divides `K`, leaves the memory tile room for
-# results of `out` bytes an element and pays by the estimate `seconds`, in the
-# order of those.
+# `form` with a memory tile that holds tiles of an `x` of `K` rows, for each number of `HELD_ROWS` that is
+# whole tiles, divides `K`, leaves the memory tile room for results of `out` bytes an element and pays
+# by the estimate `seconds`.
 held_forms(form::DenseForm, seconds, K::Int, out::Int) =
-    filter(choice -> seconds(choice) * (1 + HOLD_GAIN) < seconds(form), held_choices(form, HELD_ROWS, K, out))
-function held_choices(form::DenseForm, rows, K::Int, out::Int)
+    filter(choice -> seconds(choice) * (1 + HOLD_GAIN) < seconds(form), held_choices(form, K, out))
+function held_choices(form::DenseForm, K::Int, out::Int)
     (form.kind === :groups && form.step == form.Kp) || return DenseForm[]
     return DenseForm[
-        DenseForm(form.tm, form.tn, form.Kp, form.kind, form.step, hold) for hold in rows
+        DenseForm(form.tm, form.tn, form.Kp, form.kind, form.step, hold) for hold in HELD_ROWS
             if hold > form.Kp && hold % form.Kp == 0 && K % hold == 0 &&
             memory_tile_bytes(hold * form.tn, form.tm * form.Kp, form.tm * form.tn * out) <= MEMORY_TILE_BYTES
     ]

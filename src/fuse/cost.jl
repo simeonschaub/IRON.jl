@@ -54,8 +54,7 @@ const PRODUCT_CYCLES = 800
 # `x` in parts; the seconds for each run of bytes that a shim tile reads the
 # weights in, a column of a tile of them; the seconds that the host takes for each
 # part of a transfer of a column (a buffer descriptor), for each transfer of every
-# column, and for a launch; those that a column takes longer for each band of the weights
-# after the first; and those that a core takes for each product of tiles besides
+# column, and for a launch; and those that a core takes for each product of tiles besides
 # its sums, to load and store them, and for each byte of its factors and sums that
 # it puts in blocks or back in columns.
 const WEIGHT_BYTE_RATE = 7.2e9
@@ -64,7 +63,6 @@ const INT8_RUN_TIME = 8.0e-9
 const PART_TIME = 3.5e-7
 const TRANSFER_TIME = 5.0e-7
 const LAUNCH_TIME = 1.5e-5
-const INT8_ROUND_TIME = 2.0e-6
 const INT8_PRODUCT_TIME = 2.5e-7
 const INT8_BLOCK_BYTE_TIME = 1.0e-10
 
@@ -77,23 +75,12 @@ const INT8_BLOCK_BYTE_TIME = 1.0e-10
 # that send less in all.
 const HOST_BYTE_RATE = 4.4e10
 
-# The seconds that host memory takes for each run of bytes that `x` is read in
-# besides its bytes, where a memory tile holds several tiles of it (see
-# `DenseForm`): 1024x1024x1024 took 1.1 to 1.8 ns less for each run less on NPU2
-# (Strix), with runs of 128 to 512 bytes in place of 64, and as much less where the
-# cores multiplied nothing. The other rates here are those of runs of
-# `HOST_RUN_BYTES` bytes and more.
-const HOST_RUN_TIME = 1.5e-9
-const HOST_RUN_BYTES = 64
-
-# The rows of `x` that a memory tile holds at a time, those tried first where they
-# divide it. Longer runs save ever less, and the header of a stage is one object of
-# as many rows, which the cores wait for: 1024x1024x1024 took 187 us with 256
-# rows on NPU2 (Strix), 179 with 512 and 182 with 1024, and 200 without. Where the
-# memory tiles keep the weights too, `x` is most of what the host sends, and it took
-# 173 us with 512 rows and 160 with 1024.
-const HELD_ROWS = (512, 256)
-const KEPT_HELD_ROWS = (1024, 512, 256)
+# The rows of `x` that a memory tile may hold at a time. Longer runs save ever less, and the
+# header of a stage is one object of as many rows, which the cores wait for:
+# 1024x1024x1024 took 187 us with 256 rows on NPU2 (Strix), 179 with 512 and 182 with 1024,
+# and 200 without. Where the memory tiles keep the weights too, `x` is most of what the host
+# sends, and it took 173 us with 512 rows and 160 with 1024.
+const HELD_ROWS = (1024, 512, 256)
 
 # The bytes in a second of the header of a stage that is as large as what a memory
 # tile holds, which the cores wait for. Of 17 products that were timed with 256 and 512
@@ -125,33 +112,51 @@ const PAD_BYTE_RATE = 4.0e10
 # (see `mac_blocked!`). With fewer it waits for the sums in between.
 const INT8_SUM_ROWS = 32
 
-# For products of `Int8` over rows whose memory tiles keep the weights (see `launch_kept`) and
-# those that they are compared with, fitted for `groups_time` to 531 times of 65 sizes on
-# NPU2 (Strix). In this order: what a core adds in strips in a second, and the seconds
-# besides for each product of tiles, for each of its sums, and for each result that is not a
-# sum as it is; the bytes in a second from a memory tile to a core, and from and to host
-# memory where the weights are kept and where they are sent for every group; the seconds for
-# each run of rows of `x`, and for each column of a tile of the weights, in host memory; the seconds
-# for a launch that keeps the weights and for one that doesn't, besides `LAUNCH_TIME`, and for
-# each round after the first; how many tiles of results the last ones take to leave; and the
-# exponent of the norm that adds up what goes on at once. Of the forms measured, the one that
-# comes first was on average 1% slower than the fastest, and at most 11% (1024x1024x1024).
-# `GROUPS_SUM_TIME` is not from that fit, which found a quarter of it and so chose wide tiles
-# with small parts of the weights, up to 1.5 times as slow at sizes such as 1024x1792x1536.
-const GROUPS_CORE_RATE = 1.1e12
-const GROUPS_PRODUCT_TIME = 2.3e-7
-const GROUPS_SUM_TIME = 1.4e-10
-const GROUPS_ROUNDING_TIME = 2.0e-10
+# For products of `Int8` over bands (see `groups_time`), on NPU2 (Strix). In this order: what a
+# core adds in strips in a second, and the seconds besides for each product of tiles, for each
+# of its sums, and for each result that is not a sum as it is; the seconds that a column takes
+# for each run of bytes that it reads from host memory where weights are sent, and for one of `x`
+# where the memory tiles keep them; the bytes in a second from a memory tile to a core, and from and
+# to host memory where the memory tiles keep the weights and where they are sent for every group;
+# the seconds for each run of rows of `x`, and for each run of bytes of the weights, in host
+# memory; the seconds besides `LAUNCH_TIME` for a launch that keeps the weights, and for each
+# round after the first; how many tiles of results the last ones take to leave; and the exponent of
+# the norm that adds up what goes on at once. The first six are fitted to times of 40 sizes,
+# together with `RESULT_PAGE_TIME`, and the others to those of a part of the sizes before.
+const GROUPS_CORE_RATE = 1.4e12
+const GROUPS_PRODUCT_TIME = 2.5e-7
+const GROUPS_SUM_TIME = 9.4e-11
+const GROUPS_ROUNDING_TIME = 5.0e-10
+const COLUMN_RUN_TIME = 1.2e-8
+const KEPT_X_RUN_TIME = 4.0e-9
 const GROUPS_STREAM_RATE = 1.3e10
 const KEPT_HOST_RATE = 8.0e10
 const SENT_HOST_RATE = 9.5e10
 const GROUPS_RUN_TIME = 1.1e-9
 const GROUPS_COLUMN_TIME = 9.0e-10
 const KEPT_LAUNCH_TIME = 3.0e-5
-const SENT_LAUNCH_TIME = 5.3e-6
 const GROUPS_ROUND_TIME = 5.4e-6
 const GROUPS_RESULT_TILES = 4.6
 const GROUPS_NORM = 10
+
+# The seconds that the columns of the array together wait where the next run of bytes of the
+# results is in another page of host memory than the one before it, as for `Int8` on NPU2
+# (Strix) with arrays whose pages were known: 84 times of 12 products. Those of the factors
+# cost nothing that these times show. The same tiles with the columns of the result further apart in
+# memory take longer in small pages alone: 1024x1024x1024 in tiles of 64 rows 214 us, and
+# 287 with columns that are 4 times as far apart, but 161 and 166 in large pages.
+const RESULT_PAGE_TIME = 4.0e-9
+
+# The seconds that the results of a product of `M x N` take for the changes of pages: each column of a
+# tile of `tm` rows is a run of bytes of its own.
+page_time(tm::Int, M::Int, N::Int, out::Int) = cld(M, tm) * N * min(1, out * M / array_page(out * M * N)) * RESULT_PAGE_TIME
+
+# The bytes of the pages that an array of `nbytes` is taken to be in: IRON asks for large ones from
+# `LARGE_PAGE` bytes on (see `map_large_pages`), which it mostly gets.
+array_page(nbytes::Int) = nbytes < LARGE_PAGE ? SMALL_PAGE : LARGE_PAGE
+
+# Sort `forms` of a product by the estimate `seconds(form)`; of those that take as long the first stays first.
+sort_forms!(forms::Vector{DenseForm}, seconds) = sort!(forms; by = seconds, alg = MergeSort)
 
 """
     dense_time(planning, form, M, K, N, TA, TB; rows, out, sums, strips, beside, turned) -> Float64
@@ -165,12 +170,15 @@ the transfers of every round of every column. Over the tiles of columns
 over bands of the weights ([`fused_bands!`](@ref)) one band and all of `x`.
 How fast a core multiplies depends on the tile (`product_time`). The weights
 are of `TA` and `x` is of `TB`, which say what an element takes on a stream.
-For `Int8` the estimate is [`int8_time`](@ref).
+For `Int8` the estimate is [`int8_time`](@ref) over the tiles of columns and [`groups_time`](@ref) over bands
+(over a single band of 16 rows `int8_time` too).
 `rows` is whether the design is one over rows, by default as if the stage is the
 only one of its design. Of the result, `out` is the bytes of an element and
 `sums` whether it is the sums as they are, and `strips` is whether the streams
 have tiles in strips where the form takes them so, which the estimate for `Int8`
 counts. So does it whether the weights are stored `turned`, as those of `A' * B` are.
+For `Int8` the results are in the pages that an array of their size is taken to be in (see
+`array_page`, `page_time`).
 """
 function dense_time(planning, form::DenseForm, M::Int, K::Int, N::Int, TA = BFloat16, TB = BFloat16; rows::Bool = alone_over_rows(planning, form, M, N), out::Int = 4, sums::Bool = true, strips::Bool = true, beside::Bool = false, turned::Bool = false)
     cols = tile_columns(planning)
@@ -183,7 +191,14 @@ function dense_time(planning, form::DenseForm, M::Int, K::Int, N::Int, TA = BFlo
     # Over bands a core has all the tiles of columns that are its own, which
     # the cores of a row share (see `row_kernel`), in groups whole ones.
     columns = !bands ? form.tn : form.kind === :groups ? form.tn * cld(N, CORE_ROWS * form.tn) : cld(N, CORE_ROWS)
-    TA === Int8 && return int8_time(planning, form, M, K, N, length(shares), rounds, rows, out, strips && takes_strips(form, K, sums), beside, turned)
+    if TA === Int8
+        strips = strips && takes_strips(form, K, sums)
+        # `groups_time` is not fitted to a single band of 16 rows, whose cores take longer for many narrow tiles
+        # than it says: with it 10x784x256 as `A' * B` took 44 us on NPU2 (Strix) instead of 38, and 8x64x2000
+        # 35 instead of 32. These have the forms that `int8_time` alone gives them, as if no weights were turned.
+        bands && M > 16 && return groups_time(planning, form, M, K, N, out; rows, beside, strips, turned)
+        return int8_time(form, M, K, N, length(shares), rounds, out, strips, turned && M > 16)
+    end
     # Parts that overlap are sent whole.
     covered = form.step < form.Kp < K ? dense_parts(form, K) * form.Kp / K : 1.0
     weights = rounds * covered * elements * operand_bytes(TA) * sizeof(BFloat16)
@@ -252,132 +267,142 @@ takes_strips(form::DenseForm, K::Int, sums::Bool) = (form.kind !== :columns || d
     (!sums || strips_walk((form.tm, form.tn), Int32, OUT_STREAM))
 
 """
-    int8_time(planning, form, M, K, N, cols, rounds, over, out, strips, beside, turned) -> Float64
+    int8_time(form, M, K, N, cols, rounds, out, strips, turned) -> Float64
 
-The estimate of [`dense_time`](@ref) for `Int8`, in `rounds` of each of `cols`
-columns of the array and in a design `over` rows or not: the longest of what a
+The estimate of [`dense_time`](@ref) for `Int8` over the tiles of columns
+([`fused_columns!`](@ref), [`fused_columns_parts!`](@ref)), and over bands for weights of
+one band of at most 16 rows, in `rounds` of each of `cols`
+columns of the array: the longest of what a
 column is sent of the weights, of what it is sent of `x`, and of what a core
 computes, and what the host takes for the transfers of a column. Of the latter,
-a column has a transfer for each stream and, over the columns of the result
-([`fused_columns_parts!`](@ref)), one for every 4 parts of the weights, the
-parts that a tile of rows of weights that ends with them is one more of. Over
-bands with groups of columns ([`fused_bands_groups!`](@ref)) a round has the
-weights as one part that is sent for every group, and `x` as one for each.
-Where a stage of few columns of the array has more groups than a shim tile has
-buffer descriptors, a round waits for the one before it and takes `STALL`
-times as long; a design over rows queues them (see [`rows_ahead!`](@ref)).
+a column has a transfer for each stream and one for every 4 parts of the weights, the
+parts that a tile of rows of weights that ends with them is one more of.
 Every column of a tile of the weights takes
 `INT8_RUN_TIME` besides its bytes, as it is a run of bytes of its own in host
 memory, so of two forms that move as much the one of taller tiles is chosen. Of
 weights that are stored `turned` it is every row of a tile, so wide tiles have fewer.
-Over bands every round after the first takes `INT8_ROUND_TIME`. All columns
+All columns
 together move the factors, as often as they are sent, and the results of `out`
-bytes an element at `HOST_BYTE_RATE`, so of two forms the one that sends `x` in
-fewer rounds may take less time although each column is sent more. A core takes
+bytes an element at `HOST_BYTE_RATE`. A core takes
 `INT8_PRODUCT_TIME` for every product of tiles, one for each part of the weights
-and tile of rows or group of columns, and `INT8_BLOCK_BYTE_TIME` for each byte
+and tile of rows, and `INT8_BLOCK_BYTE_TIME` for each byte
 of the factors and the sums of it where they are not in `strips` of 8 rows (see
 `takes_strips`), and with
 tiles of fewer than `INT8_SUM_ROWS` rows it adds as
 many fewer in a second. Where the parts of the weights do not divide `K`, the last ends with
 them (see `parts_edge`), so a column is sent and a core adds the rows of every
 part. The host takes `PAD_TIME` and `PAD_BYTE_RATE` for each array that it
-copies to one of whole tiles (see [`padded_bytes`](@ref)). Where a memory tile
-of a design over rows holds several tiles of `x`, that is read and sent in
-fewer runs of bytes, which take `HOST_RUN_TIME` and `INT8_RUN_TIME` each, and the
-header of the stage is as large as what the memory tile holds. Where the memory tiles
-keep the weights (see `int8_kept`) the time is [`groups_time`](@ref).
+copies to one of whole tiles (see [`padded_bytes`](@ref)).
 """
-function int8_time(planning, form::DenseForm, M::Int, K::Int, N::Int, cols::Int, rounds::Int, over::Bool, out::Int, strips::Bool, beside::Bool, turned::Bool)
-    int8_kept(planning, form, M, K, N, over, out, beside) && return groups_time(planning, form, M, K, N, out; kept = true, beside, turned)
+function int8_time(form::DenseForm, M::Int, K::Int, N::Int, cols::Int, rounds::Int, out::Int, strips::Bool, turned::Bool)
     parts = dense_parts(form, K)
-    groups = cld(cld(N, CORE_ROWS), form.tn)
     if form.kind === :columns
-        weights, columns, rows = M * K, form.tn, M
         # Every part of every tile of rows, with one more for an edge.
         held = parts == 1 ? 1 : parts * (M % form.tm == 0 ? 1 : 2)
-        descriptors = rounds * (held + 3)
-        transfers = rounds * ((held <= 8 ? 1 : cld(held, 4)) + 2)
-        products = rounds * parts * cld(M, form.tm)
-        between, runs = 0.0, turned ? parts * M : K * cld(M, form.tm)
-        read = cols * M * K + K * N
+        descriptors, transfers = rounds * (held + 3), rounds * ((held <= 8 ? 1 : cld(held, 4)) + 2)
+        turns, tiles, rows, columns = 1, cld(M, form.tm), M, form.tn
     else
-        sent = form.kind === :groups ? groups : 1
-        weights = sent * K * form.tm
-        runs = sent * (turned ? parts * form.tm : K)
-        columns, rows = groups * form.tn, form.tm
-        # The weights are one part for all groups of a round.
-        descriptors = form.kind === :groups ? 1 + rounds * (groups + 2) : 2 + 2 * groups
-        transfers = 3
-        products = rounds * parts * groups
-        between = (rounds - 1) * INT8_ROUND_TIME
-        # `x` is sent in every round, to the rows of the array or to each column.
-        read = (form.kind === :groups ? groups : 1) * M * K + (over ? rounds : cld(M, form.tm)) * K * CORE_ROWS * columns
+        # One band, which is sent for every group of columns, or over whole bands once.
+        tiles = cld(cld(N, CORE_ROWS), form.tn)
+        turns, rows, columns = form.kind === :groups ? tiles : 1, form.tm, tiles * form.tn
+        descriptors, transfers = form.kind === :groups ? tiles + 3 : 2 * tiles + 2, 3
     end
+    products = rounds * parts * tiles
+    runs = turns * (turned ? parts * M : K * cld(M, form.tm))
     covered = (parts == 1 ? K : parts * form.Kp) / K
     # Whole columns of `x` are one run of bytes, which a stream moves at its rate.
     x_rate = parts == 1 ? WEIGHT_BYTE_RATE : X_BYTE_RATE
-    # What a memory tile holds comes in runs of its rows.
-    held = over ? form.hold : 0
-    x_sent = held == 0 ? x_streams(form, over) * K * columns / x_rate : K * columns / WEIGHT_BYTE_RATE + K ÷ held * columns * INT8_RUN_TIME
-    sent = rounds * covered * max(weights / WEIGHT_BYTE_RATE + runs * INT8_RUN_TIME, x_sent)
+    x_sent = CORE_ROWS * K * columns / x_rate
+    sent = rounds * covered * max(turns * rows * K / WEIGHT_BYTE_RATE + runs * INT8_RUN_TIME, x_sent)
     slower = INT8_SUM_ROWS / min(form.tm, INT8_SUM_ROWS)
     computed = rounds * rows * columns * K * covered * slower
     blocked = strips ? 0 : form.tm * form.Kp + form.Kp * form.tn + sizeof(Int32) * form.tm * form.tn
-    shared = (covered * read + out * M * N) / HOST_BYTE_RATE
+    shared = (covered * (cols * turns * M * K + K * N) + out * M * N) / HOST_BYTE_RATE + page_time(form.tm, M, N, out)
     moved = max(sent, shared, computed / INT8_RATE + products * (INT8_PRODUCT_TIME + blocked * INT8_BLOCK_BYTE_TIME))
-    # The groups of `x`, the weights, the result and the header of a column.
-    form.kind === :groups && !over && groups + 3 > WHOLE_STAGE_PARTS && (moved *= STALL)
-    # Parts that are not evenly apart are two transfers for every group.
-    uneven = form.kind === :groups && over && K > form.Kp && (K - form.Kp) % form.step != 0
-    uneven && 2 * groups + 2 > WHOLE_STAGE_PARTS && (moved *= STALL)
     padded = padded_bytes(form, M, K, N)
     copied = length(padded) * PAD_TIME + sum(padded; init = 0) / PAD_BYTE_RATE
-    if held > 0
-        # The runs that are saved, and the header of the stage, which is an object of a row.
-        saved = rounds * CORE_ROWS * columns * max(K / max(form.Kp, HOST_RUN_BYTES) - K / held, 0)
-        moved += held * form.tn / HEADER_BYTE_RATE - saved * HOST_RUN_TIME
-    end
-    return moved + descriptors * PART_TIME + cols * transfers * TRANSFER_TIME + between + LAUNCH_TIME + copied
+    return moved + descriptors * PART_TIME + cols * transfers * TRANSFER_TIME + LAUNCH_TIME + copied
 end
 
 """
-    groups_time(planning, form, M, K, N, out; kept, beside = false, turned = false) -> Float64
+    groups_time(planning, form, M, K, N, out; rows, kept, beside, strips, turned) -> Float64
 
-The estimate for a product of `Int8` over rows in groups of columns, with results of `out` bytes an
-element, that compares forms whose memory tiles keep the weights (`kept`) with each other
-and with one whose weights the host sends for every group: close to the longest of what a core is
-sent of the weights and of `x`, of what all columns of the array together move, and of what a
-core computes, all in the constants from `GROUPS_CORE_RATE` on. A band of the weights that needs more
-than half of what the memory tile has for them arrives before any of it is sent, one with an array
-besides (`beside`), as a bias, later, and the
-last results are sent on once the memory tile has those of the four cores.
+The estimate of [`dense_time`](@ref) for `Int8` of tiles over bands of the
+weights ([`fused_bands!`](@ref), [`fused_bands_groups!`](@ref)) with results of `out` bytes an
+element: close to the longest of what a core is sent of the weights and of `x`, of what all columns
+of the array together move, and of what a core computes, all in the constants from
+`GROUPS_CORE_RATE` on. The memory tiles keep the weights (`kept`), or the host sends them
+for every group of columns. In a design over `rows` a column of the array is sent the `x` of
+one row of cores, and else, as with few columns, that of all four.
+
+- The weights are read in the columns of a tile, or in its rows where they are stored `turned`, and
+  `x` in runs of as many rows as a memory tile holds. A column of a tile of results may be in
+  another page than the one before it (`page_time`).
+- A core that has no room for two tiles of results (`two_results`) waits until each is sent. Tiles
+  of fewer than `INT8_SUM_ROWS` rows take it longer, and those that are not in `strips` too (see
+  `takes_strips`).
+- A band of the weights that needs more than half of what the memory tile has for them arrives
+  before any of it is sent, and one with an array besides (`beside`), as a bias, later. The last
+  results are sent on once the memory tile has those of the four cores.
+- Where a design that is not over `rows` has more groups than a shim tile has buffer descriptors, a
+  round waits for the one before it and takes `STALL` times as long; one over rows queues them
+  (see [`rows_ahead!`](@ref)).
 """
-function groups_time(planning, form::DenseForm, M::Int, K::Int, N::Int, out::Int; kept::Bool, beside::Bool = false, turned::Bool = false)
+function groups_time(
+        planning, form::DenseForm, M::Int, K::Int, N::Int, out::Int; rows::Bool = true, beside::Bool = false, kept::Bool = int8_kept(planning, form, M, K, N, rows, out, beside),
+        strips::Bool = true, turned::Bool = false,
+    )
     most = tile_columns(planning)
     shares = launch_shares(dense_grid(form, M, N, most); most)
     cols, rounds = length(shares), maximum(share -> share.rounds, shares)
     parts, groups = dense_parts(form, K), cld(cld(N, CORE_ROWS), form.tn)
-    rows, columns = parts * form.Kp, groups * form.tn
+    covered, columns = parts * form.Kp, x_streams(form, rows) * groups * form.tn
     held = form.hold > 0 ? form.hold : form.Kp
-    products, band, sent = rounds * groups * parts, form.tm * rows, kept ? 1 : groups
+    # A band of the weights goes to the cores for every group of columns, or over whole bands once.
+    turns = form.kind === :groups ? groups : 1
+    band, sent = form.tm * covered, kept ? 1 : turns
     # The runs of bytes in host memory that a band of the weights is read in.
-    runs = turned ? parts * form.tm : rows
-    weights = kept ? rounds * groups * band / GROUPS_STREAM_RATE : rounds * groups * (band / WEIGHT_BYTE_RATE + runs * INT8_RUN_TIME)
-    x = rounds * columns * (rows / WEIGHT_BYTE_RATE + rows / held * INT8_RUN_TIME)
-    moved = (sent * cols * rounds * band + rounds * CORE_ROWS * columns * rows + out * M * N) / (kept ? KEPT_HOST_RATE : SENT_HOST_RATE) +
-        rounds * CORE_ROWS * columns * rows / held * GROUPS_RUN_TIME + sent * cols * rounds * runs * GROUPS_COLUMN_TIME
-    computed = products * (form.tm * form.tn * form.Kp / GROUPS_CORE_RATE + GROUPS_PRODUCT_TIME + form.tm * form.tn * GROUPS_SUM_TIME) +
-        (out < sizeof(Int32) ? rounds * groups * form.tm * form.tn * GROUPS_ROUNDING_TIME : 0.0)
+    runs = turned ? parts * form.tm : covered
+    # A run is read in whole lines of a cache.
+    weights = rounds * turns * (kept ? band / GROUPS_STREAM_RATE : runs * max(band ÷ runs, LINE_SIZE) / WEIGHT_BYTE_RATE)
+    x = rounds * columns * (covered / WEIGHT_BYTE_RATE + (kept ? covered / held * KEPT_X_RUN_TIME : 0.0))
+    # The columns of the array that read `x`: over rows one for each row of cores.
+    readers = rows ? CORE_ROWS : cols
+    moved = (sent * cols * rounds * band + rounds * readers * columns * covered + out * M * N) / (kept ? KEPT_HOST_RATE : SENT_HOST_RATE) +
+        rounds * readers * columns * covered / held * GROUPS_RUN_TIME + sent * cols * rounds * runs * GROUPS_COLUMN_TIME +
+        page_time(form.tm, M, N, out)
+    sums, slower = form.tm * form.tn, INT8_SUM_ROWS / min(form.tm, INT8_SUM_ROWS)
+    blocked = strips ? 0 : form.tm * form.Kp + form.Kp * form.tn + sizeof(Int32) * sums
+    product = sums * form.Kp * slower / GROUPS_CORE_RATE + GROUPS_PRODUCT_TIME + sums * GROUPS_SUM_TIME + blocked * INT8_BLOCK_BYTE_TIME
+    result = (out < sizeof(Int32) ? sums * GROUPS_ROUNDING_TIME : 0.0) + (two_results(form, out) ? 0.0 : out * sums / WEIGHT_BYTE_RATE)
+    computed = rounds * groups * (parts * product + result)
+    # The host starts one column after the other, while those that run have host memory to themselves.
+    started = kept ? 0.0 : 4 * cols * TRANSFER_TIME
+    # The two streams of a column that read take turns for their runs of bytes, and those of a
+    # column that is alone have host memory to themselves.
+    read = kept ? 0.0 : rounds * (turns * runs + columns * covered / held) * COLUMN_RUN_TIME * min(1, cols / 2)
+    times = (weights + started, x + started, read + started, moved, computed + started)
+    longest = maximum(times)
+    taken = longest * sum(t -> (t / longest)^GROUPS_NORM, times)^(1 / GROUPS_NORM)
+    # Parts that are not evenly apart are two transfers for every group.
+    form.kind === :groups && K > form.Kp && (K - form.Kp) % form.step != 0 && 2 * groups + 2 > WHOLE_STAGE_PARTS && (taken *= STALL)
+    form.kind === :groups && !rows && groups + 3 > WHOLE_STAGE_PARTS && (taken *= STALL)
     waited = kept ? (2 * band > int8_kept_bytes(form, out) ? rounds : 1) * cols * band / KEPT_BAND_RATE : 0.0
     waited += kept && beside ? rounds * KEPT_BESIDE_TIME : 0.0
-    launched = (kept ? KEPT_LAUNCH_TIME : SENT_LAUNCH_TIME) + (rounds - 1) * GROUPS_ROUND_TIME
+    launched = LAUNCH_TIME + (kept ? KEPT_LAUNCH_TIME : 0.0) + (rounds - 1) * GROUPS_ROUND_TIME
     padded = padded_bytes(form, M, K, N)
-    longest = max(weights, x, moved, computed)
-    return longest * sum(t -> (t / longest)^GROUPS_NORM, (weights, x, moved, computed))^(1 / GROUPS_NORM) + waited + held * form.tn / HEADER_BYTE_RATE +
-        GROUPS_RESULT_TILES * out * form.tm * form.tn / WEIGHT_BYTE_RATE + LAUNCH_TIME + launched +
+    return taken + waited + launched + held * form.tn / HEADER_BYTE_RATE + GROUPS_RESULT_TILES * out * sums / WEIGHT_BYTE_RATE +
         length(padded) * PAD_TIME + sum(padded; init = 0) / PAD_BYTE_RATE
 end
+
+# What a core needs for a product of `Int8` as `form` with `results` tiles of results of `out` bytes an
+# element (see `core_room`): two tiles of each factor, the sums of results of fewer bytes and a header.
+function product_room(form::DenseForm, out::Int, results::Int)
+    streams = 2 * (aligned_bytes(form.tm * form.Kp) + aligned_bytes(form.Kp * form.tn)) + results * aligned_bytes(out * form.tm * form.tn)
+    sums = out < sizeof(Int32) ? aligned_bytes(sizeof(Int32) * form.tm * form.tn) : 0
+    return CoreRoom(results, streams, sums, 64)
+end
+two_results(form::DenseForm, out::Int) = fits(product_room(form, out, 2))
 
 """
     padded_bytes(form, M, K, N) -> Vector{Int}

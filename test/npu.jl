@@ -2861,7 +2861,7 @@ if npu_present()
             # The same in the forms that `@fuse` picks itself, with the weights
             # in parts over the columns: an odd number of rows of `BFloat16`,
             # and one of `Int8` that is not a multiple of 4.
-            for (T, M, K, N) in ((BFloat16, 83, 641, 30), (BFloat16, 101, 272, 333), (Int8, 61, 810, 333))
+            for (T, M, K, N) in ((BFloat16, 83, 641, 30), (BFloat16, 101, 272, 333), (Int8, 13, 810, 333))
                 A, B = T.(rand(rng, -4:4, M, K)), T.(rand(rng, -4:4, K, N))
                 y = NPUArray{T === Int8 ? Int32 : Float32}(undef, M, N)
                 quiet(() -> product!(y, NPUArray(A), NPUArray(B)))
