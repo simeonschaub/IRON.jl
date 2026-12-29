@@ -177,10 +177,6 @@ round halves upwards as well, rather than to the nearest even value as in other
 cores. A conversion of integer lanes to a narrower type keeps the low bits in a
 core with a `vsrs` as in others.
 
-That is for the cores of an NPU2. Those of an NPU1 keep what `aiecc` sets: halves
-upwards in every core with a `vsrs`, whatever its shift, for the `BFloat16`
-results too, and halves to even in the others.
-
 A product in block floating point (`nt.bfp16`) and one of `Mat{4,8,BFloat16}` by
 `Mat{8,4,BFloat16}` ([`vmatmul`](@ref)) need halves rounded to even, so a core with
 one of them and such a `vsrs` is an error.

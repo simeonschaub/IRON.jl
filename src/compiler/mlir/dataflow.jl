@@ -761,7 +761,7 @@ CoreContext(design::DesignContext, endpoints = Dict{String, String}()) =
 # paced by FIFO backpressure. Each iteration either acquires one tile per endpoint,
 # runs the kernel and releases them, or runs the worker's own program, which does
 # its acquiring and releasing itself.
-function emit_core_body!(ctx::IR.Context, core::CoreContext, @nospecialize(w::Worker), scratch::Vector{IR.Value}, device)
+function emit_core_body!(ctx::IR.Context, core::CoreContext, @nospecialize(w::Worker), scratch::Vector{IR.Value})
     body = IR.Block(IR.Type[], IR.Location[])
 
     lower = arith.constant(;
@@ -779,14 +779,6 @@ function emit_core_body!(ctx::IR.Context, core::CoreContext, @nospecialize(w::Wo
 
     loop_body = IR.Block([IR.IndexType(; context = ctx)], [loc(ctx)])
     emit_loop_body!(ctx, core, loop_body, w, scratch)
-    # `aiecc` makes a core with an `aievec.srs` round halves upwards, for all it
-    # rounds, its `BFloat16` results too. `aie-opt` makes such an operation of
-    # every narrowing of integer lanes and of a sign extension of lanes of
-    # `Int8`, as the decoding of weights in low precision has, none of which
-    # round. Unless a `vsrs` shifts, and so needs that rounding, the core rounds
-    # halves to even, as the host does. The register is set once, here: the
-    # compiler does not keep a setting in step with the operations around it.
-    core.halves === :up || round_to_even!(ctx, core, body, device)
     push!(loop_body, scf.yield(IR.Value[]; location = loc(ctx)))
     push!(
         body, scf.for_(
@@ -1057,7 +1049,7 @@ function generate_mlir(p::Program; canonicalize::Bool = true, unroll::Bool = fal
             IR.result(op, 1)
         end
         endpoints = Dict{String, String}(ep.fifo.name => kept_endpoint(ep.fifo, i) for ep in w.endpoints if ep.fifo.name in kept)
-        body = emit_core_body!(ctx, CoreContext(design, endpoints), w, collect(IR.Value, scratch), p.device)
+        body = emit_core_body!(ctx, CoreContext(design, endpoints), w, collect(IR.Value, scratch))
         push!(device_body, core_op(ctx, tile, body; stack_size = w.stack_size))
     end
     # The functions the cores call by name, declared without a body.

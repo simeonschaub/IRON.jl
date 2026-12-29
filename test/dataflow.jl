@@ -580,8 +580,8 @@ end
     two, three = (IRON.structured_kernel(core, kernel(n), Tuple{Tile{Int32, Tuple{4}}}) for n in Int32.((2, 3)))
     @test two === three && length(core.design.structured) == 2
     @test count("vector.contract", mlir) == 4
-    # The cores call nothing but the setting of their rounding.
-    @test count("func.call", mlir) == count("callee = @$(IRON.rounding_setter(IRON.npu2))}", mlir) == 4
+    # The cores call no functions.
+    @test !occursin("func.call", mlir)
 
     # The sequence: A is one repeated transfer per column, B transfers carry tokens
     # and are awaited, host patterns become buffer descriptor dimensions.
