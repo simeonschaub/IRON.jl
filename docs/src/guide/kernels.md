@@ -281,8 +281,9 @@ Four things differ from the host:
   for `floatmin` and for `-0.0`.
 - A product of `Float32` lanes with an infinity is a NaN, as its factors are split into
   `BFloat16` parts. Sums, `max`, `min`, `ifelse` and products of `BFloat16` lanes take
-  infinities as the host does, and `exp2(-Inf32)` is `floatmin(Float32)`. So scale the
-  scores of a softmax before a mask makes some of them `-Inf`, not after.
+  infinities as the host does, and `exp2` gives zero and infinity for them. `exp` gives
+  the value at the end of its range. So scale the scores of a softmax before a mask
+  makes some of them `-Inf`, not after.
 - Nothing is an error: `sqrt` of a negative lane is a NaN, and a float that an
   integer type cannot hold converts to an unspecified integer.
 

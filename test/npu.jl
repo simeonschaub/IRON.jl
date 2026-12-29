@@ -639,7 +639,7 @@ if npu_present()
             @test got[2][1:8] == [0, 0, -quarter, quarter, quarter, -quarter, quarter, -quarter]
             @test got[3][1:4] == [0, 0, -quarter, quarter] && all(isnan, got[3][5:8])
             @test got[4][1:4] == [0, 0, -Inf, Inf] && all(isnan, got[4][5:8])
-            @test all(isnan, got[5][[3, 6, 8]]) && got[5][4] == 1 && got[5][1] == floatmin(Float32)
+            @test all(isnan, got[5][[3, 6, 8]]) && got[5][4] == 1 && iszero(got[5][1])
             # `acosh` below one, and a power with a NaN in either operand.
             x = Float32[2, NaN, -NaN, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2]
             y = Float32[NaN, 2, 2, -NaN, 0.5, 0, -0.0, -1, -1.0f6, -1.0f8, -1.0f20, -Inf, prevfloat(1.0f0), 1, 3, 3]
@@ -691,7 +691,7 @@ if npu_present()
             logistic(x) = 1 / (1 + exp(-x))
             gelu(x) = x * logistic(sqrt(8 / big(pi)) * (x + big"0.044715" * x^3))
             fs = (
-                (exp, exp, -87, 88), (exp2, exp2, -126, 127), (log, x -> x > 0 ? log(x) : x * 0, 0, Inf), (tanh, tanh, -Inf, Inf),
+                (exp, exp, -87, 88), (exp2, exp2, -126, 128), (log, x -> x > 0 ? log(x) : x * 0, 0, Inf), (tanh, tanh, -Inf, Inf),
                 (IRON.logistic, logistic, -87, Inf), (NNlib.swish, x -> x * logistic(x), -87, Inf), (NNlib.gelu_tanh, gelu, -10, Inf),
             )
             # 1024 numbers a launch: all that are up to 128 in magnitude and more than 2^-10.
@@ -748,7 +748,7 @@ if npu_present()
             # A NaN gives a NaN, and an infinity the limit or the value at the end of the range.
             x = repeat(BFloat16[NaN, -NaN, Inf, -Inf], 8)
             for N in (16, 32), (f, above, below) in (
-                        (exp, >(1.6f38), <(1.0f-36)), (exp2, >(1.6f38), <(1.0f-36)), (log, ==(Inf), isnan), (tanh, ==(1), ==(-1)),
+                        (exp, >(1.6f38), <(1.0f-36)), (exp2, ==(Inf), iszero), (log, ==(Inf), isnan), (tanh, ==(1), ==(-1)),
                         (IRON.logistic, ==(1), <(1.0f-36)), (NNlib.swish, ==(Inf), v -> -1.0f-35 < v < 0),
                         (NNlib.gelu_tanh, ==(Inf), v -> -1.0f-36 < v < 0), (sqrt, ==(Inf), isnan),
                     )

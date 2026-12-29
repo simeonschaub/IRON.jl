@@ -1083,12 +1083,20 @@ module TileKernels
         (t, T) -> t .+ ifelse.(t .> T(0), T(0), T(-Inf)),
         (t, T) -> zeros(T, size(t)) .+ max.(fill(T(-Inf), 1, size(t, 2)), maximum(t .+ ifelse.(t .>= T(0.5), T(0), T(-Inf)); dims = 1)),
         (t, T) -> fill(T(Inf), size(t)) .- t,
-        (t, T) -> T.(exp2.(Float32.(t) .+ -Inf32)),
+        (t, T) -> T.(exp2.(Float32.(min.(t, T(0))) .- Inf32)),
+        (t, T) -> T.(exp2.(Float32.(max.(t, T(0))) .+ Inf32)),
     )
-    function infinite!(y, x, f)
+    # What each of the functions `fs` gives for a tile, one after the other in `y`.
+    function infinite!(y, x, fs)
         j = nt.bid(1)
-        nt.store(y, (1, j), f(nt.load(x, (1, j), (64, 16)), eltype(x)))
+        t = nt.load(x, (1, j), (64, 16))
+        store_each!(y, t, length(fs) * (j - 1), fs...)
         return nothing
+    end
+    @inline store_each!(y, t, before) = nothing
+    @inline function store_each!(y, t, before, f, rest...)
+        nt.store(y, (1, before + 1), f(t, eltype(y)))
+        return store_each!(y, t, before + 1, rest...)
     end
     # A tile that a loop keeps for its next iteration and that a branch in the loop makes.
     function made_in_branch!(y, x, n::Int, tiles)
@@ -3798,12 +3806,11 @@ if npu_present()
             for T in (Float32, BFloat16)
                 X = rand(rng, T[-Inf, Inf, 0, 1, -1, 0.5, 100, floatmax(T), -floatmax(T)], 64, 64)
                 X[:, 33:64] = T.(rand(rng, -64:63, 64, 32) ./ 64)
-                y, x = NPUArray{T}(undef, size(X)), NPUArray(X)
-                for f in TileKernels.INFINITE
-                    quiet(() -> @npu grid = (4,) TileKernels.infinite!(y, x, nt.Constant(f)))
-                    # The power of two of `-Inf` is `floatmin` on a core.
-                    @test all(isapprox.(Array(y), reduce(hcat, [f(X[:, (16j - 15):16j], T) for j in 1:4]); nans = true, atol = 1.0f-37))
-                end
+                fs = TileKernels.INFINITE
+                y, x = NPUArray{T}(undef, 64, 16, length(fs), 4), NPUArray(X)
+                quiet(() -> @npu grid = (4,) TileKernels.infinite!(reshape(y, 64, :), x, nt.Constant(fs)))
+                expected = [f(X[:, (16j - 15):16j], T) for f in fs, j in 1:4]
+                @test isequal(Array(y), stack(expected))
             end
         end
 
