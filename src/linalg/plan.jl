@@ -479,7 +479,8 @@ Forget the plans of the matrix products of this session (see
 pad operands and results in be freed. A plan is kept for every kind of launch,
 and a program that computes products of many kinds, of many sizes for example,
 can call this to release what they hold. The next launch of each kind makes its
-plan again, from the design kept on disk if there is one.
+plan again, from the design kept on disk if there is one. A plan that another
+task is making stays.
 """
 function empty_plans!()
     plans = @lock MATMUL_PLANS begin
