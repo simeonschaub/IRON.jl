@@ -355,7 +355,6 @@ struct EntryLaunch
     blank::NPUArray{UInt8, 1}
     floats::Vector{Float32}
     checks::Vector{Tuple{Vector{Int}, Int}}
-    prepare::Any
 end
 function EntryLaunch(l::ReadyLaunch, r::Recorder)
     positions = Int[something(findfirst(b -> b === a, r.arrays), 0) for a in l.arrays]
@@ -364,7 +363,7 @@ function EntryLaunch(l::ReadyLaunch, r::Recorder)
     fresh = Any[q < 0 ? (eltype(a), size(a)) : nothing for (q, a) in zip(positions, l.arrays)]
     given = NPUArray[q == 0 ? a : blank for (q, a) in zip(positions, l.arrays)]
     return EntryLaunch(
-        l.stages, l.launch, l.lock, positions, l.floats, given, fresh, blank, Vector{Float32}(undef, length(l.floats)), l.checks, l.prepare,
+        l.stages, l.launch, l.lock, positions, l.floats, given, fresh, blank, Vector{Float32}(undef, length(l.floats)), l.checks,
     )
 end
 
@@ -534,7 +533,6 @@ function run_entry!(entry::Entry, r::Recorder)
             @inbounds for (i, q) in enumerate(l.float_positions)
                 floats[i] = q == 0 ? 0.0f0 : r.floats[q]
             end
-            l.prepare === nothing || l.prepare(given, r.floats)
             for (reads, dest) in l.checks
                 for q in reads
                     check_defined(given[q])

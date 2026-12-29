@@ -179,8 +179,7 @@ If no choice can run, the error says what is wrong with the one that was tried f
 [`IRON.Asked`](@ref) is what the planner asks of every stage of the launch it
 tries (whether the stage is `alone`); an empty vector says that there is no
 kernel for it, which is an error that names what was asked. A choice may also
-give arrays `between` its calls, which every run makes anew. A step on the host
-before every run is not something a choice can give yet.
+give arrays `between` its calls, which every run makes anew.
 
 **Arrays of one buffer.** A stage may store into an array that it reads. A
 broadcast without an operation does so in place; for an operation the planner

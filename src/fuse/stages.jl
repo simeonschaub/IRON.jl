@@ -215,11 +215,9 @@ stage of the list the places of the arrays it reads and of the one it stores.
 planner was given.
 
 `own` is `nothing` for a launch on a design of its kernels. A planner that
-has a design of its own, or a step on the host before every run, gives a
-function without arguments that returns the [`IRON.ReadyLaunch`](@ref), or
+has a design of its own gives a function without arguments that returns the [`IRON.ReadyLaunch`](@ref), or
 `nothing` if tile kernels do not run the launch after all. `apart` says that
-the launch is not joined with others: it has such a step, or its planner
-chose to launch it on its own. The launch has arrays of its own after
+the launch is not joined with others. The launch has arrays of its own after
 `arrays`, one for each that is `unused` (see [`UnusedArgument`](@ref)).
 """
 struct PlannedLaunch
@@ -241,9 +239,7 @@ PlannedLaunch(stages, arrays, fresh, floats, checks, apart, own, of) =
 
 A launch of the calls `stages` that can run: `launch` under `lock`, on `arrays`, which are those of
 the stages by identity, and after them arrays that the launch has of its own.
-`fresh`, `floats` and `checks` are those of [`IRON.PlannedLaunch`](@ref), and
-`prepare(arrays, numbers)`, if it is not `nothing`, is called with the arrays
-and all numbers of the list before every run.
+`fresh`, `floats` and `checks` are those of [`IRON.PlannedLaunch`](@ref).
 """
 struct ReadyLaunch
     stages::Vector{TileStage}
@@ -253,7 +249,6 @@ struct ReadyLaunch
     fresh::Vector{Int}
     floats::Vector{Int}
     checks::Vector{Tuple{Vector{Int}, Int}}
-    prepare::Any
 end
 
 # The planner of the stage `dest = x`.
@@ -288,7 +283,7 @@ function joined(planning, planned::Vector{PlannedLaunch})
         @debug "IRON: these stages are not one launch" exception = e
         return nothing
     end
-    return ReadyLaunch(tile_stages, launch, launch.lock, arrays, fresh, floats, checks, nothing)
+    return ReadyLaunch(tile_stages, launch, launch.lock, arrays, fresh, floats, checks)
 end
 
 function ready(planning, l::PlannedLaunch)
@@ -309,7 +304,7 @@ function ready(planning, l::PlannedLaunch)
         e isa KernelError || rethrow()
         rethrow(unmade_launch(e, l.stages))
     end
-    return ReadyLaunch(l.stages, launch, launch.lock, l.arrays, l.fresh, l.floats, l.checks, nothing)
+    return ReadyLaunch(l.stages, launch, launch.lock, l.arrays, l.fresh, l.floats, l.checks)
 end
 
 # The ranges of `stages` that follow each other and have the same planner.

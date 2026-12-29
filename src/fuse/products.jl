@@ -107,7 +107,7 @@ function plan_stages(::ProductPlanner, planning, stages, before::Int)
             # (see `ready_launches`).
             plan = tile_plan(planning, tiles, given)
             plan === nothing && return nothing
-            return ReadyLaunch(tiles.stages, plan.launch, plan.lock, NPUArray[given; plan.unused], Int[], floats, checks, nothing)
+            return ReadyLaunch(tiles.stages, plan.launch, plan.lock, NPUArray[given; plan.unused], Int[], floats, checks)
         end
         # A product and its pass over columns that are two launches stay two.
         apart = !isempty(tiles.unused) || isempty(launch.statements) || isempty(launch.stages)
