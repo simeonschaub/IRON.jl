@@ -681,8 +681,8 @@ function design_difference(q::Program, p::Program)
         return "the design has $(length(a.links)) links, the program $(length(b.links))"
     names(fs) = map(f -> f.name, fs)
     for (i, (k, l)) in enumerate(zip(a.links, b.links))
-        (names(k.inputs), names(k.outputs), k.src_offsets, k.dst_offsets, k.col) ==
-            (names(l.inputs), names(l.outputs), l.src_offsets, l.dst_offsets, l.col) || return "link $i is another"
+        (names(k.inputs), names(k.outputs), k.src_offsets, k.dst_offsets, k.col, k.kept) ==
+            (names(l.inputs), names(l.outputs), l.src_offsets, l.dst_offsets, l.col, l.kept) || return "link $i is another"
     end
     known = Dict(f.name => f for f in fifos(q))
     for f in fifos(p)

@@ -632,6 +632,10 @@ end
     @test used == Set([("a_in", "S2MM, 0"), ("a_in", "MM2S, 1"), ("b_in", "S2MM, 2"), ("b_in", "MM2S, 3")])
     @test_throws "programs the memory tile of \"a_in\", which the checkpointed design does not" IRON.placed_tasks("", IRON.generate_sequence(kept_program(1024, 5)))
 
+    # The buffer is part of the design, and what goes through it is not.
+    @test IRON.design_difference(kept_program(1024, 5), kept_program(2048, 7)) === nothing
+    @test all(bytes -> IRON.design_difference(kept_program(1024, 5), kept_program(1024, 5; bytes)) == "link 1 is another", (0, 131072))
+
     link = only(kept_program(1024, 5).runtime.links)
     # Never more tasks than the queue of the channel takes.
     for repeat in 1:200, elements in (512, 1024 * 16, 1024 * 48, 1024 * 128)
