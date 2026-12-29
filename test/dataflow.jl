@@ -645,6 +645,76 @@ end
     @test_throws "not a positive whole number of 32-bit words" generate_mlir(program(1 << 23, [1 << 20 + 1, 256]))
 end
 
+@testset "memory tiles that pad and cut runs" begin
+    Host, Core = Tile{Int16, Tuple{8 * 28}}, Tile{Int16, Tuple{8 * 64}}
+    pass_on!(a, b) = (copyto!(b, a); nothing)
+    # Two workers on one link: 8 runs of 28 elements from the host for each, which have 64 at a core.
+    function program(; resize = 28 => 64, options...)
+        rt = Runtime()
+        of_in = ObjectFifo{Tile{Int16, Tuple{2 * 8 * 28}}}("in")
+        of_out = ObjectFifo{Tile{Int16, Tuple{2 * 8 * 64}}}("out"; resize = 64 => 28)
+        ins = [ObjectFifo{Core}("in$i"; resize, options...) for i in 1:2]
+        outs = [ObjectFifo{Core}("out$i") for i in 1:2]
+        foreach((a, b) -> start!(rt, Worker(pass_on!, [consumer(a), producer(b)])), ins, outs)
+        link!(rt, of_in => ins)
+        link!(rt, outs => of_out)
+        fill!(rt, producer(of_in), 1)
+        drain!(rt, consumer(of_out), 2)
+        return Program(npu2, rt, [Tile{Int16, Tuple{2 * 8 * 28}}, Tile{Int16, Tuple{2 * 8 * 28}}])
+    end
+    # What the memory tile sends, by the lowering of `aiecc`: for each buffer descriptor of the FIFO
+    # `name`, the elements of its object in their order, with 0 for one of padding.
+    function sent(text, name)
+        lowered = read(
+            pipeline(`$(IRON.mlir_aie_jll.artifact_dir)/bin/aie-opt --aie-place-tiles --aie-objectFifo-stateful-transform`; stdin = IOBuffer(text)), String,
+        )
+        numbers(s) = parse.(Int, (m.match for m in eachmatch(r"\d+", s)))
+        found = Vector{Int}[]
+        for m in eachmatch(Regex("aie\\.dma_bd\\(%$(name)_*buf\\d+ : memref<\\w+> offset = (\\d+) len = (\\d+) sizes = \\[(.*?)\\] strides = \\[(.*?)\\](.*)\\)"), lowered)
+            offset, len = parse(Int, m[1]), parse(Int, m[2])
+            (runs, from), (apart, _) = numbers(m[3]), numbers(m[4])
+            after = last([0; numbers(m[5])])
+            elements = Int[]
+            for r in 1:runs
+                append!(elements, offset + (r - 1) * apart .+ (1:from))
+                append!(elements, zeros(Int, after))
+            end
+            # The hardware goes on until it has sent `len`: with more than the walk has, it starts again.
+            push!(found, [elements[mod1(k, length(elements))] for k in 1:len])
+        end
+        return found
+    end
+    text = generate_mlir(program())
+    # The part of each core, 28 of 64 elements in a run, and zeros behind them.
+    padded(first) = reduce(vcat, ([first + 28 * (r - 1) .+ (1:28); zeros(Int, 36)] for r in 1:8))
+    @test sort(unique(sent(text, "in__cons"))) == [padded(0), padded(8 * 28)]
+    # The results of each core, without the last 36 elements of a run.
+    cut(first) = reduce(vcat, (first + 64 * (r - 1) .+ (1:28) for r in 1:8))
+    @test sort(unique(sent(text, "out"))) == [cut(0), cut(8 * 64)]
+    @test_throws "are not whole 32-bit words" program(; resize = 27 => 64)
+    @test_throws "not a whole number of runs of 60 elements" program(; resize = 28 => 60)
+    @test_throws "takes no `to_stream`, `consumer` or `repeat`" program(; repeat = 2)
+    # At most 63 words of zeros.
+    @test_throws "cannot send 1 runs of 224 elements" begin
+        rt = Runtime()
+        of_in, of_core = ObjectFifo{Host}("in"), ObjectFifo{Core}("core"; resize = 224 => 512)
+        of_out = ObjectFifo{Core}("out")
+        start!(rt, Worker(pass_on!, [consumer(of_core), producer(of_out)]))
+        link!(rt, of_in => of_core)
+        fill!(rt, producer(of_in), 1)
+        drain!(rt, consumer(of_out), 2)
+        generate_mlir(Program(npu2, rt, [Host, Core]))
+    end
+    @test_throws "so it must be the output of a link" begin
+        rt = Runtime()
+        of_in, of_out = ObjectFifo{Core}("in"; resize = 28 => 64), ObjectFifo{Core}("out")
+        start!(rt, Worker(pass_on!, [consumer(of_in), producer(of_out)]))
+        fill!(rt, producer(of_in), 1)
+        drain!(rt, consumer(of_out), 2)
+        generate_mlir(Program(npu2, rt, [Core, Core]))
+    end
+end
+
 @testset "unsupported multi-tile designs are rejected" begin
     T = Tile{Int32, Tuple{16}}
     T2 = Tile{Int32, Tuple{32}}

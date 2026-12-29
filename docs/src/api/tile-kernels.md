@@ -54,6 +54,7 @@ Base.argmin(::Tile)
 ```@docs
 NPUTile.default_tiles
 NPUTile.default_grid
+NPUTile.memory_tile_padding
 NPUTile.candidate_tiles
 ```
 

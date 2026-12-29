@@ -535,6 +535,18 @@ module TileKernels
         return nothing
     end
 
+    # Tiles that may have more rows than their arrays, on all three streams of a core. A sum over
+    # the rows needs the others to be zeros.
+    function small_images!(y, x, s, mode, tiles)
+        j = nt.bid(1)
+        t = nt.load(x, (1, j), tiles; padding_mode = mode)
+        nt.store(y, (1, j), t .+ nt.load(s, (1, 1), tiles) .+ sum(t; dims = 1))
+        return nothing
+    end
+    nt.memory_tile_padding(::typeof(small_images!)) = true
+    # The same without memory tiles that pad.
+    small_images_by_host!(args...) = small_images!(args...)
+
     const HINTED_LOAD_LINE = @__LINE__() + 2
     function hinted_load!(y, x, tiles)
         nt.store(y, (1, nt.bid(1)), nt.load(x, (1, nt.bid(1)), tiles; latency = 1))
@@ -2439,6 +2451,40 @@ end
 # which needs the tools and no device. So it is a test of the runs without
 # the NPU (`IRON_TEST_NPU=0`, or a machine without one), and left out of the
 # runs with it, which hold the device and are not to build while they do.
+npu_present() || @testset "rows that memory tiles pad and cut" begin
+    function design(kernel!, T, rows; columns = 256, tiles = (64, 8), same = false)
+        x = host_array(zeros(T, rows, columns))
+        y, s = same ? x : host_array(zeros(T, rows, columns)), host_array(zeros(T, rows, tiles[2]))
+        arguments = (y, x, s, nt.Constant(nt.PaddingMode.Zero), nt.Constant(tiles))
+        grid = (cld(columns, tiles[2]),)
+        return sprint(io -> nt.report(io, kernel!, arguments...; grid)), sprint(io -> IRON.@device_code_design io = io @npu grid = grid kernel!(arguments...))
+    end
+    padded(text) = count("const_pad_after = ", text)
+    by_memory_tiles((report, _)) = count("and a memory tile", report)
+    report, text = found = design(TileKernels.small_images!, BFloat16, 28)
+    @test by_memory_tiles(found) == 3
+    @test count("the host has 28 of its 64 rows, and a memory tile adds the others", report) == 2
+    @test count("the host has 28 of its 64 rows, and a memory tile leaves out the others", report) == 1
+    # The array is not padded, but for columns that it does not have.
+    @test !occursin("array padded", report)
+    @test occursin("array padded (28, 253) -> (28, 256)", first(design(TileKernels.small_images!, BFloat16, 28; columns = 253)))
+    # 36 elements of 16 bits behind each column.
+    @test occursin("const_pad_after = 36", text)
+    # Without the method for the kernel the host pads.
+    found = design(TileKernels.small_images_by_host!, BFloat16, 28)
+    @test by_memory_tiles(found) == 0 && padded(last(found)) == 0
+    @test !occursin("the host pads its rows", first(found))
+    # So it does what a memory tile cannot, and the report says why: rows that are no whole words, and more
+    # than 63 words of zeros. Of those a store has its rows left out all the same.
+    halves = design(TileKernels.small_images!, BFloat16, 27)
+    @test by_memory_tiles(halves) == 0 && count("the host pads its rows, not a memory tile: 27 rows are not whole words", first(halves)) == 3
+    few = design(TileKernels.small_images!, Float32, 60; tiles = (128, 4))
+    @test by_memory_tiles(few) == 1 && count("a memory tile adds up to 63 words", first(few)) == 2
+    @test by_memory_tiles(design(TileKernels.small_images!, Float32, 65; tiles = (128, 4))) == 3
+    @test by_memory_tiles(design(TileKernels.small_images!, BFloat16, 64)) == 0
+    @test by_memory_tiles(design(TileKernels.small_images!, BFloat16, 28; same = true)) == 3
+end
+
 npu_present() || @testset "what a kernel compiles to" begin
     # Arrays without a device buffer: nothing here is launched.
     y, x = host_array(zeros(BFloat16, 128, 64)), host_array(zeros(BFloat16, 128, 64))
@@ -2533,6 +2579,16 @@ if npu_present()
                 quiet(() -> @npu grid = (4,) TileKernels.doubled_groups!(y, x, groups, nt.Constant((64, 4, last))))
                 by = [Float32(groups >= 3 && c > 16 * (groups - 1) ? last : 2) for _ in 1:1, c in axes(X, 2)]
                 @test Array(y) == BFloat16.(by .* Float32.(X))
+            end
+            # Tiles of more rows than the arrays have, padded by memory tiles and by the host, also
+            # where the last tile has columns that the arrays do not.
+            for (T, rows, tiles) in [(BFloat16, 28, (64, 8)), (Float32, 5, (16, 16)), (Int32, 24, (32, 8)), (BFloat16, 27, (32, 8))],
+                    columns in (32 * tiles[2], 32 * tiles[2] - 3), launched! in (TileKernels.small_images!, TileKernels.small_images_by_host!)
+
+                X, S = T.(rand(rng, -4:4, rows, columns)), T.(rand(rng, -4:4, rows, tiles[2]))
+                y, x, s = NPUArray(fill(T(9), rows, columns)), NPUArray(X), NPUArray(S)
+                quiet(() -> @npu grid = (32,) launched!(y, x, s, nt.Constant(nt.PaddingMode.Zero), nt.Constant(tiles)))
+                @test Array(y) == X .+ repeat(S, 1, 32)[:, 1:columns] .+ sum(X; dims = 1)
             end
             # A struct of arrays and numbers, whose values are the launch's.
             W, X, B = ints(64, 64), ints(64, 64), ints(64)

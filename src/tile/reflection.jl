@@ -99,11 +99,10 @@ function launched_calls(f, args::Tuple; grid = nothing)
 end
 
 # The design of `kernels` alone, not compiled.
-kernels_design(kernels::Vector{TileKernel}; options::TileOptions = TileOptions(), held::Int = 1, kept::Bool = false) =
-    or_throw(fitted_design(kernels; options, held, kept))
-function fitted_design(kernels::Vector{TileKernel}; options::TileOptions, held::Int = 1, kept::Bool = false)
+kernels_design(kernels::Vector{TileKernel}; options::TileOptions = TileOptions(), memory...) = or_throw(fitted_design(kernels; options, memory...))
+function fitted_design(kernels::Vector{TileKernel}; options::TileOptions, held::Int = 1, kept::Bool = false, borders = NO_BORDERS)
     plans = fitted_plans(kernels)
-    return plans isa Unfit ? plans : fitted_design(plans; rows = over_rows(kernels, options), held, kept, cols = options.columns)
+    return plans isa Unfit ? plans : fitted_design(plans; rows = over_rows(kernels, options), held, kept, borders, cols = options.columns)
 end
 
 function NPUTile.report(io::IO, call::TileCall; program::Bool = false)
@@ -121,9 +120,9 @@ function NPUTile.report(io::IO, call::TileCall; program::Bool = false)
     for m in plan.mappings
         a = m.access
         print(io, "  ")
-        describe_mapping(io, m, names[a.arg])
-        println(io)
         slot = access_slot(a)
+        describe_mapping(io, m, names[a.arg]; bordered = has_border(design, slot))
+        println(io)
         print(io, "      at ", a.line, "; on the stream ", STREAM_NAMES[slot])
         if a.kind === :load
             held = core.loads[a.op].hold
@@ -135,6 +134,15 @@ function NPUTile.report(io::IO, call::TileCall; program::Bool = false)
             io, design.held > 1 ? "; a memory tile holds $(a.hold) rows of them" :
                 "; `hold = $(a.hold)` is not used, as the tiles are not those of a row, or not whole runs of them",
         )
+        if has_border(design, slot)
+            border = design.borders[slot]
+            rows(words) = words * 4 ÷ sizeof(a.eltype)
+            print(io, "; the host has ", rows(border.host), " of its ", rows(border.core), " rows, and a memory tile ", a.kind === :load ? "adds" : "leaves out", " the others")
+        elseif NPUTile.memory_tile_padding(kernel.f) && m.dims[1] < m.padded[1]
+            why = design.rows ? "the design is one over rows" :
+                something(border_problem(streams, m), "other tiles on its stream or of its array have another number of rows, or cannot be padded so")
+            print(io, "; the host pads its rows, not a memory tile: ", why)
+        end
         object = streams.chunks[slot] * sizeof(streams.eltypes[slot])
         padding = mod(-tile_bytes(a), object)
         tile_bytes(a) > object && print(io, "; in ", tile_bytes(a) ÷ object, " objects of ", object, " bytes")

@@ -1129,18 +1129,32 @@ end
 # takes, where the host sends `held` of them at a time (see `launch_held`).
 header_objects(::Type{T}, X::Int, words::Int, held::Int = 1) where {T} = cld(cld(4 * words, X * sizeof(T)), held) * held
 
-# Read the header of a stage, which is the next objects of `own`, into `words`.
-@inline function read_header!(words::Tile{Int32, Tuple{W}}, own::FifoHandle{P, Port, Tile{T, Tuple{X}}}, ::Val{Held}) where {W, P, Port, T, X, Held}
-    per = X * sizeof(T) ÷ 4
-    for o in 0:(header_objects(T, X, W) - 1)
+# The rows of the tiles of a stream that the host has and those that a core has, in words. The memory
+# tile sends zeros for the others of a load, and leaves out those of a store.
+struct Border
+    host::Int
+    core::Int
+end
+const NO_BORDER = Border(0, 0)
+const NO_BORDERS = (NO_BORDER, NO_BORDER, NO_BORDER)
+
+# Read the header of a stage, which is the next objects of `own`, into `words`. With a `border` (see
+# `launch_borders`) the columns of the objects have zeros behind the words that the host sent.
+@inline function read_header!(words::Tile{Int32, Tuple{W}}, own::FifoHandle{P, Port, Tile{T, Tuple{X}}}, ::Val{Held}, ::Val{border}) where {W, P, Port, T, X, Held, border}
+    object = X * sizeof(T) ÷ 4
+    host, core = border == NO_BORDER ? (object, object) : (border.host, border.core)
+    columns = object ÷ core
+    per = columns * host                        # the words of the host's in an object
+    objects = cld(W, per)
+    for o in 0:(objects - 1)
         h = acquire!(own)
-        for w in 1:min(per, W - o * per)
-            words[o * per + w] = header_word(h, w)
+        for c in 0:(min(columns, cld(W - o * per, host)) - 1), w in 1:min(host, W - o * per - c * host)
+            words[o * per + c * host + w] = header_word(h, c * core + w)
         end
         release!(own)
     end
     # What the host sends with them.
-    drain!(own, header_objects(T, X, W, Held) - header_objects(T, X, W))
+    drain!(own, cld(objects, Held) * Held - objects)
     return nothing
 end
 
@@ -1293,10 +1307,12 @@ const TILE_POOL = 24
 function tile_core_body(keys, pool)
     # A design over rows (see `row_kernel`) sends the rounds on the shared
     # stream, and its keys start with how many tiles a memory tile holds.
+    # The border of the core's own stream comes first (see `launch_borders`).
+    border, keys = first(keys), Base.tail(keys)
     rows = first(keys) isa Int
     held = rows ? first(keys) : 1
     rows && (keys = Base.tail(keys))
-    body = Expr(:block, :(read_header!(words, own, Val($held))))
+    body = Expr(:block, :(read_header!(words, own, Val($held), Val($border))))
     rows && push!(body.args, :(left = read_rounds!(words, shared)))
     push!(body.args, :(kind = words[1]))
     for (i, key) in enumerate(keys)

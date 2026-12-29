@@ -78,6 +78,38 @@ them. A kernel has none until a method is defined for it: see
 function default_grid end
 
 """
+    nt.memory_tile_padding(kernel) -> Bool
+
+Whether the memory tiles of the NPU may add the rows that a tile of `kernel` has
+and its array does not, instead of the host, which copies the whole array with
+its padding for that. It is `false` until a method is defined for a kernel:
+
+    nt.memory_tile_padding(::typeof(convolved!)) = true
+
+It is made for kernels that load small arrays, such as an image, in one tile
+that is larger. The number of rows of the array becomes a part of the design, so
+a launch with another number of rows builds another one.
+
+The memory tiles add zeros behind the rows of a load, and leave out those rows of
+a store. The host pads instead, as it does for a kernel without this method, if
+
+- a tile does not start at the first row, or tiles on the same stream have other
+  numbers of rows, or their arrays have;
+- a load has another `padding_mode` than zeros, or an `edge` other than `:pad`;
+- the columns of the array or of the tile are not whole words of 32 bits, more
+  than 63 words of zeros are missing, or a column has more than 1023 words;
+- a kernel of the same launch has no such method: a program of several stages
+  needs one for each;
+- the launch is given a design made by [`nt.design`](@ref);
+- the memory tiles put tiles in another order, as for products of `Int8` and for a
+  grid over rows and columns.
+
+[`nt.report`](@ref) says for every load and store which of the two happens, and why
+the host pads.
+"""
+memory_tile_padding(kernel) = false
+
+"""
     nt.candidate_tiles(kernel, args...) -> Vector
 
 The tile sizes that [`nt.candidates`](@ref) tries for `kernel` with `args`, its
@@ -93,6 +125,6 @@ function design end
 function report end
 
 public Tile, TileArray, TransposedArray, QuantizedTileArray, QuantizedTile, Constant, PaddingMode, bid, num_blocks, num_tiles, load, store, eachtile, extract, insert, muladd_rounded, rsqrt
-public default_tiles, default_grid, candidate_tiles, candidates, design, report
+public default_tiles, default_grid, memory_tile_padding, candidate_tiles, candidates, design, report
 
 end # module NPUTile

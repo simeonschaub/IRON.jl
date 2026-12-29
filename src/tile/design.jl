@@ -48,6 +48,25 @@ struct TileDesign
     held::Int
     kept::Int
     cols::Int                   # the columns of the array that it takes up, from the first on
+    borders::NTuple{3, Border}  # the rows of the tiles of each stream that memory tiles pad or cut (see `launch_borders`)
+end
+
+# --- rows that memory tiles pad and cut ---
+
+has_border(design::TileDesign, slot::Int) = design.borders[slot] != NO_BORDER
+
+# The elements that the host sends or takes for an object of the stream `slot` of a core.
+function host_chunk(design::TileDesign, slot::Int)
+    chunk, border = design.streams.chunks[slot], design.borders[slot]
+    return border == NO_BORDER ? chunk : chunk ÷ border.core * border.host
+end
+
+# The runs of the FIFO on `slot` between a memory tile and cores or the host (`resize` of an
+# `ObjectFifo`), in elements.
+function border_runs(design::TileDesign, slot::Int)
+    has_border(design, slot) || return nothing
+    host, core = map(words -> words * 4 ÷ sizeof(design.streams.eltypes[slot]), (design.borders[slot].host, design.borders[slot].core))
+    return slot == OUT_STREAM ? core => host : host => core
 end
 
 aligned_bytes(bytes::Integer) = cld(bytes, 64) * 64
@@ -119,13 +138,15 @@ or_throw(unfit::Unfit) = throw(KernelError(unfit))
 TileDesign(plans::Vector{CorePlan}; options...) = or_throw(fitted_design(plans; options...))
 
 """
-    fitted_design(plans; rows = false, held = 1, kept = false, cols = CORE_COLUMNS) -> Union{TileDesign, Unfit}
-    fitted_design(kernels; options, held = 1, kept = false)
+    fitted_design(plans; rows = false, held = 1, kept = false, cols = CORE_COLUMNS, borders = NO_BORDERS) -> Union{TileDesign, Unfit}
+    fitted_design(kernels; options, held = 1, kept = false, borders = NO_BORDERS)
 
 The [`TileDesign`](@ref) whose cores run `plans`, on `cols` columns of the array, or the
 plans of `kernels`, or why it does not fit a core.
 """
-function fitted_design(plans::Vector{CorePlan}; rows::Bool = false, held::Int = 1, kept::Bool = false, cols::Int = CORE_COLUMNS)
+function fitted_design(
+        plans::Vector{CorePlan}; rows::Bool = false, held::Int = 1, kept::Bool = false, cols::Int = CORE_COLUMNS, borders = NO_BORDERS,
+    )
     isempty(plans) && error("IRON: a tile design runs at least one kernel")
     streams = first(plans).streams
     all(p -> p.streams == streams, plans) || error("IRON: the kernels of a tile design are planned for the same streams")
@@ -155,7 +176,7 @@ function fitted_design(plans::Vector{CorePlan}; rows::Bool = false, held::Int = 
     stack = TILE_STACK + (CORE_MEMORY - needed_bytes(room)) ÷ 64 * 64
     held == 1 || rows || error("IRON: only a design over rows has several tiles in an object of the host's")
     kept && !rows && error("IRON: only a design over rows keeps what the cores of a column share in memory tiles")
-    return TileDesign(plans, streams, shared, rows, words, pool, stack, room.results, held, kept ? kept_bytes(streams, held) : 0, cols)
+    return TileDesign(plans, streams, shared, rows, words, pool, stack, room.results, held, kept ? kept_bytes(streams, held) : 0, cols, borders)
 end
 
 # The memory of a memory tile, in bytes.
@@ -264,6 +285,75 @@ Base.@kwdef struct TileOptions
 end
 TileOptions(o::TileOptions; columns = o.columns, rows = o.rows, keep = o.keep, unroll = o.unroll) =
     TileOptions(columns, rows, keep, unroll)
+
+# Whether memory tiles may pad for `kernels`. Those of a design over rows cannot: they put the tiles in order.
+asks_borders(kernels::Vector{TileKernel}, options::TileOptions) =
+    all(k -> NPUTile.memory_tile_padding(k.f), kernels) && !over_rows(kernels, options)
+
+"""
+    launch_borders(kernels, plans, buffers, memory, options) -> NTuple{3, Border}
+
+The rows that memory tiles pad and cut on each stream of a design for `kernels`, all of which ask
+for it ([`nt.memory_tile_padding`](@ref)), and their launches `plans`. A stream has a border if all of
+its tiles start at the first row and have the same number of rows, more than their arrays, which
+have the same number of rows too. `buffers` has the array of each argument of each plan, and
+`memory` says which arrays share memory. For anything else the host copies the array.
+"""
+function launch_borders(kernels::Vector{TileKernel}, plans, buffers, memory, options::TileOptions)
+    asks_borders(kernels, options) || return NO_BORDERS
+    streams = first(core_plans(kernels)).streams
+    found = ntuple(_ -> Set{Border}(), 3)
+    for plan in plans, m in plan.mappings
+        push!(found[access_slot(m.access)], mapping_border(streams, m))
+    end
+    borders = map(some -> length(some) == 1 ? only(some) : NO_BORDER, found)
+    # An array has one size for the host, so all of its tiles have the border or none.
+    on = Dict{Int, Bool}()
+    for (plan, of) in zip(plans, buffers), m in plan.mappings
+        bordered = borders[access_slot(m.access)] != NO_BORDER
+        get!(on, memory[of[m.access.arg]], bordered) == bordered || return NO_BORDERS
+    end
+    return borders
+end
+
+# The border of the tiles of `m`, or `NO_BORDER` where a memory tile cannot make it.
+mapping_border(streams::CoreStreams, m::TileMapping) = border_problem(streams, m) === nothing ? rows_border(m) : NO_BORDER
+rows_border(m::TileMapping) = Border((rows * sizeof(m.access.eltype) ÷ 4 for rows in (m.dims[1], m.access.shape[1]))...)
+
+# Why a memory tile cannot pad or cut the rows of the tiles of `m`, or `nothing`: it counts words,
+# adds zeros at the end of a run only, and cannot do so while it puts tiles in strips.
+function border_problem(streams::CoreStreams, m::TileMapping)
+    a, slot = m.access, access_slot(m.access)
+    host, core = m.dims[1] * sizeof(a.eltype), a.shape[1] * sizeof(a.eltype)
+    object = chunk_bytes(streams, slot)
+    at_start = a.index[1] == Affine(1, Dict{IndexVariable, Int}())
+    (at_start && host < core) || return "not all of its tiles start at the first row and have more rows than the array"
+    a.edge[1] === :pad || return "its `edge` along the rows is `:$(a.edge[1])`"
+    a.padding in (:Undetermined, :Zero) || return "a memory tile adds only zeros"
+    in_strips(streams, slot) && return "a memory tile puts its tiles in strips"
+    host % 4 == 0 || return "$(m.dims[1]) rows are not whole words of 32 bits"
+    core % 4 == 0 || return "the $(a.shape[1]) rows of a tile are not whole words of 32 bits"
+    # Whole columns in every object, and whole objects in a tile.
+    (object % core == 0 && tile_bytes(a) % object == 0) || return "the objects of its stream are not whole columns of it"
+    (; host, core) = rows_border(m)
+    resizes(slot == OUT_STREAM ? core => host : host => core, object ÷ (4 * core)) ||
+        return "a memory tile adds up to $PAD_MOST words of 32 bits to a column, and takes columns of up to $KEPT_COUNT words"
+    return nothing
+end
+
+# `plan` as the host sees it on a design with `borders`: tiles of the rows that its arrays have.
+function bordered_plan(plan::LaunchPlan, borders)
+    borders == NO_BORDERS && return plan
+    mappings = map(plan.mappings) do m
+        borders[access_slot(m.access)] == NO_BORDER && return m
+        access = with_fields(m.access; shape = [m.dims[1]; m.access.shape[2:end]])
+        return with_fields(m; access, padded = (m.dims[1], m.padded[2:end]...))
+    end
+    return with_fields(plan; mappings)
+end
+
+# `x` with other values for some of its fields.
+with_fields(x::T; fields...) where {T} = T((get(fields, f, getfield(x, f)) for f in fieldnames(T))...)
 
 """
     launch_held(kernels, plans, options) -> Int
@@ -378,6 +468,8 @@ function tile_fifos(design::TileDesign)
     # starts at, of a memory tile or for results of the core, reorders them.
     order(slot) = in_strips(s, slot) ? strip_view(s.strips[slot], slot) : nothing
     own, shared, out = map(order, (OWN_STREAM, SHARED_STREAM, OUT_STREAM))
+    # What the host sends for the tiles of `n` cores.
+    sent(slot, n) = Tile{s.eltypes[slot], Tuple{n * host_chunk(design, slot)}}
     # What the host sends a row at a time.
     row = Tile{s.eltypes[OWN_STREAM], Tuple{design.held * s.chunks[OWN_STREAM]}}
     if design.held > 1
@@ -386,13 +478,13 @@ function tile_fifos(design::TileDesign)
     end
     return (;
         own_in = design.rows ? ObjectFifo[ObjectFifo{row}("row_in$r") for r in rows] :
-            ObjectFifo[ObjectFifo{wide(OWN_STREAM)}("own_in$c") for c in cols],
+            ObjectFifo[ObjectFifo{sent(OWN_STREAM, CORE_ROWS)}("own_in$c") for c in cols],
         own = design.rows ? ObjectFifo[ObjectFifo{row}("row$r"; consumer = stream_tile(s, OWN_STREAM), to_stream = own) for r in rows] :
-            ObjectFifo[ObjectFifo{stream_tile(s, OWN_STREAM)}("own$(r)_$c"; to_stream = own) for r in rows, c in cols],
-        shared_in = ObjectFifo[ObjectFifo{stream_tile(s, SHARED_STREAM)}("shared_in$c") for c in cols if design.shared],
-        shared = ObjectFifo[ObjectFifo{stream_tile(s, SHARED_STREAM)}("shared$c"; to_stream = shared) for c in cols if design.shared],
+            ObjectFifo[ObjectFifo{stream_tile(s, OWN_STREAM)}("own$(r)_$c"; to_stream = own, resize = border_runs(design, OWN_STREAM)) for r in rows, c in cols],
+        shared_in = ObjectFifo[ObjectFifo{sent(SHARED_STREAM, 1)}("shared_in$c") for c in cols if design.shared],
+        shared = ObjectFifo[ObjectFifo{stream_tile(s, SHARED_STREAM)}("shared$c"; to_stream = shared, resize = border_runs(design, SHARED_STREAM)) for c in cols if design.shared],
         out = ObjectFifo[ObjectFifo{stream_tile(s, OUT_STREAM)}("out$(r)_$c"; depth = design.results, to_stream = out) for r in rows, c in cols],
-        out_out = ObjectFifo[ObjectFifo{wide(OUT_STREAM)}("out_out$c") for c in cols],
+        out_out = ObjectFifo[ObjectFifo{wide(OUT_STREAM)}("out_out$c"; resize = border_runs(design, OUT_STREAM)) for c in cols],
     )
 end
 
@@ -408,6 +500,7 @@ function tile_runtime(design::TileDesign)
     keys = Tuple(p.key for p in design.plans)
     # A core of a design over rows reads the rounds of its column from the shared stream.
     design.rows && (keys = (design.held, keys...))
+    keys = (design.borders[OWN_STREAM], keys...)
     for c in 1:design.cols, r in 1:CORE_ROWS
         own = design.rows ? f.own[r] : f.own[r, c]
         endpoints = design.shared ? [consumer(own), consumer(f.shared[c]), producer(f.out[r, c])] :
@@ -448,7 +541,7 @@ function canonical_program(design::TileDesign)
         design.shared && fill!(rt, producer(f.shared_in[c]), 3; wait = true)
     end
     argtypes = fill!(Vector{Type}(undef, TILE_BUFFERS), tiletype(f.own_in[1]))
-    argtypes[2] = tiletype(f.out_out[1])
+    argtypes[2] = Tile{design.streams.eltypes[OUT_STREAM], Tuple{CORE_ROWS * host_chunk(design, OUT_STREAM)}}
     design.shared && (argtypes[3] = tiletype(f.shared_in[1]))
     return Program(npu2, rt, argtypes)
 end
@@ -664,7 +757,7 @@ const ROUND = 0
 
 stream_eltype(ctx::StreamContext) = ctx.design.streams.eltypes[ctx.slot]
 # The elements that an object of the host's has for a core.
-stream_chunk(ctx::StreamContext) = ctx.design.streams.chunks[ctx.slot] * tiles_held(ctx)
+stream_chunk(ctx::StreamContext) = host_chunk(ctx.design, ctx.slot) * tiles_held(ctx)
 # The tiles of a core's own that a memory tile holds, on the stream of `ctx`.
 tiles_held(ctx::StreamContext) = ctx.slot == OWN_STREAM ? ctx.design.held : 1
 per_core(ctx::StreamContext) = ctx.slot != SHARED_STREAM
@@ -681,12 +774,9 @@ end
 function held_mapping(m::TileMapping, held::Int)
     a = m.access
     taller(dims) = [held * dims[1]; dims[2:end]]
-    access = TileAccess(
-        a.number, a.kind, a.arg, a.eltype, taller(a.shape), taller(a.step), a.padding, a.edge, a.hold, a.index, a.loops, a.op, a.line,
-    )
+    access = with_fields(a; shape = taller(a.shape), step = taller(a.step))
     # They are whole (see `holds_whole`).
-    ends = [typemax(Int); m.last[2:end]]
-    return TileMapping(access, m.dims, m.padded, m.axes, m.shared, m.counters, m.trips, m.values, m.farthest, ends)
+    return with_fields(m; access, last = [typemax(Int); m.last[2:end]])
 end
 
 # Merge the dimensions of a pattern, the outermost first: one that steps over
@@ -1082,7 +1172,7 @@ function round_script(design::TileDesign, stage::StageLaunch, column, round::Int
         return (; ordered = true, transfers = Any[(slot, some, true, zeros(Int, length(some))) for (slot, some) in ordered], count = 1)
     end
     transfers = Any[(slot, parts[slot], false, zeros(Int, length(parts[slot]))) for slot in 1:3 if slot != long && !isempty(parts[slot])]
-    bytes = chunk_bytes(design.streams, long) * (long == SHARED_STREAM ? 1 : CORE_ROWS)
+    bytes = host_chunk(design, long) * sizeof(design.streams.eltypes[long]) * (long == SHARED_STREAM ? 1 : CORE_ROWS)
     for some in whole_objects(parts[long], bytes, eltypes)
         push!(transfers, (long, some, true, zeros(Int, length(some))))
     end
@@ -1203,7 +1293,7 @@ sent_again(stage::StageLaunch, share) = same_rounds(stage, SHARED_STREAM) ? shar
 # The elements of the header buffer that the headers of one column of one stage
 # take: the objects of a header for each of its four cores.
 function header_elements(design::TileDesign)
-    T, X = design.streams.eltypes[OWN_STREAM], design.streams.chunks[OWN_STREAM]
+    T, X = design.streams.eltypes[OWN_STREAM], host_chunk(design, OWN_STREAM)
     return CORE_ROWS * header_objects(T, X, design.words, design.held) * X
 end
 
@@ -1274,7 +1364,7 @@ A header goes through the DMA that puts the objects of its stream in strips,
 where there is one, so its words are where that DMA takes them from.
 """
 function header_words(design::TileDesign, stages::Vector{StageLaunch})
-    T, X = design.streams.eltypes[OWN_STREAM], design.streams.chunks[OWN_STREAM]
+    T, X = design.streams.eltypes[OWN_STREAM], host_chunk(design, OWN_STREAM)
     layout = header_layout(design, length(stages))
     words = zeros(Int32, cld(layout.length * sizeof(T), 4))
     per = X * sizeof(T) ÷ 4
