@@ -30,6 +30,9 @@ npu_present() = get(ENV, "IRON_TEST_NPU", "1") == "build" || (
         any(startswith("accel"), readdir("/dev/accel"))
 )
 
+# Whether the machine has large pages free is nothing to warn of here.
+IRON.SMALL_PAGES_TOLD[] = true
+
 # Run `f` without what it and the tools it starts print.
 quiet(f) = redirect_stdio(f; stdout = devnull, stderr = devnull)
 # What Peano makes of the code of the only core of `program`.
