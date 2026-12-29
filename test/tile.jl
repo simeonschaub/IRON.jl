@@ -1233,7 +1233,7 @@ module TileKernels
     # Positions, as a kernel compares them: of the rows from 1, of the columns over the whole array.
     function counted!(y, x)
         j = nt.bid(1)
-        rows, columns = nt.arange(32), reshape(nt.arange(16; start = 16 * (j - 1), step = 1), 1, 16)
+        rows, columns = nt.arange(32), (j - Int32(1)) * Int32(16) .+ reshape(nt.arange(16; start = 0), 1, 16)
         halves = nt.arange(32; dtype = Float32, start = -1.0f0, step = 0.5f0)
         t = nt.load(x, (1, j), (32, 16))
         nt.store(y, (1, j), ifelse.(rows .> columns, t .+ halves, Float32.(columns)))

@@ -207,7 +207,7 @@ its arguments as they are.
 | [`nt.muladd_rounded`](@ref)`(a, b, c; shift)` | `c + a * b / 2^shift` for `Int8` matrices, with sums of `Int8` or `Int16` that every call rounds and limits: larger tiles for large products, at the cost of exactness |
 | [`nt.bfp16`](@ref)`(a; dims)` | a `BFloat16` matrix rounded to block floating point, a factor of products that are several times as fast and off by about 1% (see [Products in block floating point](@ref)) |
 | `a * b` | the product of a `BFloat16` matrix and a matrix or a vector, as `BFloat16` |
-| `f.(a, b, ...)` | a broadcast. Operands are tiles of the result's shape, of one column, of one row, or numbers. A number takes the element type of the tile it is with: `t .* 2.0f0` of a `BFloat16` tile is `BFloat16`. The result has a multiple of 16 rows, or one row, whose elements are computed one by one if they fill no whole vectors |
+| `f.(a, b, ...)` | a broadcast. Operands are tiles of the result's shape, of one column, of one row, or numbers. A number takes the element type of the tile it is with: `t .* 2.0f0` of a `BFloat16` tile is `BFloat16`, and an `Int` such as `nt.bid(1)` with a tile of `Int32` keeps its low 32 bits. The result has a multiple of 16 rows, or one row, whose elements are computed one by one if they fill no whole vectors |
 | `a + b`, `a - b`, `-a`, `a * s`, `a / s`, `map(f, a, b...)` | the broadcast each is, for a number `s` |
 | `T.(a)`, `convert(Tile{T}, a)` | the elements converted |
 | [`nt.rsqrt`](@ref)`.(a)` | `1 / sqrt(x)` of `Float32` elements |

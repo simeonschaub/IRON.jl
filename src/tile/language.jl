@@ -1055,6 +1055,8 @@ ruled_type(::Type{T}, ::Type{U}, rest::Type...) where {T, U} = same_kind(T, U) ?
 @inline ruled_scalar(x::Number, eltypes::Tuple) = scalar_as(ruled_type(typeof(x), eltypes...), x)
 @inline scalar_as(::Type{T}, x::T) where {T} = x
 @inline scalar_as(::Type{U}, x) where {U} = convert(U, x)
+# A core cannot throw, so an `Int` that is computed, as from `nt.bid`, keeps its low bits.
+@inline scalar_as(::Type{Int32}, x::Int64) = x % Int32
 @inline scalar_as(::Type{BFloat16}, x::Float32) = Splat{BFloat16, Float32}(x)
 @inline scalar_as(::Type{BFloat16}, x::Float64) = Splat{BFloat16, Float32}(Float32(x))
 @inline scalar_as(::Type{Float32}, x::BFloat16) = Splat{Float32, BFloat16}(x)
