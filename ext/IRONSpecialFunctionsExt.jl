@@ -9,9 +9,7 @@ using BFloat16s: BFloat16
 # a vector, and of a single number in a kernel, it is IRON's own (see `IRON.erf`).
 for f in (:erf, :erfc)
     @eval SpecialFunctions.$f(x::IRON.Vec) = IRON.$f(x)
-    for T in (Float32, BFloat16)
-        @eval Base.Experimental.@overlay IRON.IRONMethodTable SpecialFunctions.$f(x::$T) = IRON.as_lane(IRON.$f, x)
-    end
+    @eval Base.Experimental.@overlay IRON.IRONMethodTable SpecialFunctions.$f(x::Union{Float32, BFloat16}) = IRON.$f(x)
 end
 
 end

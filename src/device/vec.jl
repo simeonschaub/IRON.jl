@@ -544,17 +544,16 @@ function bf16_limbs(x::Vec{N, Float32}) where {N}
     return high, Vec{N, BFloat16}(x - Vec{N, Float32}(high))
 end
 
-# The constant with the bits `u` in every lane, made from a `Float32` vector so
-# that it is a `BFloat16` operand of a multiply like any other.
-bf16_constant(x::Vec{N, Float32}, u::UInt16) where {N} =
-    Vec{N, BFloat16}(zero(x) + reinterpret(Float32, UInt32(u) << 16))
+# The number `c`, which is a `BFloat16`, in as many lanes as `like` has: made from a
+# `Float32` vector, so that it is an operand of a multiply like any other.
+bf16_constant(like::Vec{N}, c::Float32) where {N} = Vec{N, BFloat16}(zero(Vec{N, Float32}) + c)
 
 # The limits of `exp` on `Float32` lanes, between which its result is finite and
 # not subnormal.
 const EXP_RANGE = (-87.0f0, 88.0f0)
 
-# One step of Horner's rule: `p * f + c`, with `p` and `f` in limbs.
-function exp_step(p::Vec{N, Float32}, fhigh, flow, c::Vec{N, Float32}) where {N}
+# One step of Horner's rule: `p * f + c`, with `p` and `f` in two limbs.
+function two_limb_step(p::Vec{N, Float32}, fhigh, flow, c::Vec{N, Float32}) where {N}
     phigh, plow = bf16_limbs(p)
     return bf16_muladd(plow, fhigh, bf16_muladd(phigh, flow, bf16_muladd(phigh, fhigh, c)))
 end
@@ -580,13 +579,13 @@ Base.exp(x::Vec{N, Float32}) where {N} = limited_exp(min(max(x, EXP_RANGE[1]), E
 function limited_exp(x::Vec{N, Float32}) where {N}
     none = zero(x)
     # x * log2(e), with both in three limbs.
-    e = (bf16_constant(x, 0x3fb9), bf16_constant(x, 0xbb2c), bf16_constant(x, 0x36ec))
-    return exp2_scaled(none, short_product(bf16_limbs3(x), e, none))
+    e = (bf16_constant(x, 1.4453125f0), bf16_constant(x, -0.0026245117f0), bf16_constant(x, 7.033348f-6))
+    return exp2_scaled(none, six_product_muladd(bf16_limbs3(x), e, none))
 end
 
-# `x * c` for the three limbs of each, less accurate than `limbs_muladd` by the
-# two smallest products.
-function short_product(x::NTuple{3}, c::NTuple{3}, acc::Vec{N, Float32}) where {N}
+# `x * c + acc` for the three limbs of each, without the products of the two smallest
+# pairs that `limbs_muladd` has.
+function six_product_muladd(x::NTuple{3}, c::NTuple{3}, acc::Vec{N, Float32}) where {N}
     acc = bf16_muladd(x[1], c[3], acc)
     acc = bf16_muladd(x[3], c[1], acc)
     acc = bf16_muladd(x[2], c[2], acc)
@@ -599,21 +598,19 @@ end
 # rounded to an integer, and taking it away again leaves that integer.
 const ROUNDER = 12582912.0f0
 
-# The polynomial for `2^f` on `|f| <= 1/2`, for Horner's rule: the leading
-# coefficient as the bits of a `BFloat16`, and the others.
-const EXP2_LEADING = 0x3c1d
-const EXP2_POLYNOMIAL = (0.0559063815f0, 0.240241051f0, 0.693124175f0, 1.0f0)
+# The polynomial for `2^f` on `|f| <= 1/2`, from its highest coefficient, which is a
+# `BFloat16`, down.
+const EXP2_POLY = (0.0095825195f0, 0.0559063815f0, 0.240241051f0, 0.693124175f0, 1.0f0)
 
 # `2^y` for `y` between the limits of `EXP2_RANGE`, and `none`, a vector of zeros.
 function exp2_scaled(none::Vec{N, Float32}, y::Vec{N, Float32}) where {N}
     rounded = y + ROUNDER
     k = Vec{N, BFloat16}(rounded - ROUNDER)
     fhigh, flow = bf16_limbs(y - Vec{N, Float32}(k))
-    # Horner's rule; the leading coefficient is a `BFloat16`.
-    p = bf16_muladd(fhigh, bf16_constant(y, EXP2_LEADING), none + EXP2_POLYNOMIAL[1])
-    p = exp_step(p, fhigh, flow, none + EXP2_POLYNOMIAL[2])
-    p = exp_step(p, fhigh, flow, none + EXP2_POLYNOMIAL[3])
-    p = exp_step(p, fhigh, flow, none + EXP2_POLYNOMIAL[4])
+    p = bf16_muladd(fhigh, bf16_constant(y, EXP2_POLY[1]), none + EXP2_POLY[2])
+    p = two_limb_step(p, fhigh, flow, none + EXP2_POLY[3])
+    p = two_limb_step(p, fhigh, flow, none + EXP2_POLY[4])
+    p = two_limb_step(p, fhigh, flow, none + EXP2_POLY[5])
     bits = vreinterpret(Vec{N, Int32}, p) + (vreinterpret(Vec{N, Int32}, rounded) << 23)
     return vreinterpret(Vec{N, Float32}, bits)
 end

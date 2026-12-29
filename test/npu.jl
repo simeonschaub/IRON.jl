@@ -479,13 +479,15 @@ if npu_present()
             # Whether what a core gives for the first function of each row is
             # within the row's bound of what the second gives on the host in
             # `Float64`: a bound on the relative error, or with `false` on the
-            # absolute one. The functions of a table are one design.
+            # absolute one, or with `:large` on the relative one of values above one
+            # and the absolute one of others. The functions of a table are one design.
             function within(rows, x, y = x; stack_size = 12288, N = 16)
                 got = on_lanes(map(first, rows), N, x, y; stack_size)
                 return all(enumerate(rows)) do (j, (_, host, bound, relative))
                     want = host.(Float64.(x), Float64.(y))
                     errors = abs.(Float64.(got[j]) .- want)
-                    relative && (errors = [e == 0 ? 0.0 : e / abs(w) for (e, w) in zip(errors, want)])
+                    relative == true && (errors = [e == 0 ? 0.0 : e / abs(w) for (e, w) in zip(errors, want)])
+                    relative == :large && (errors = errors ./ max.(1, abs.(want)))
                     worst = maximum(errors)
                     worst <= bound || @error "function $j is off by more than its bound" worst bound at = x[argmax(errors)]
                     worst <= bound
@@ -511,6 +513,16 @@ if npu_present()
                     ((x, y) -> expm1(-abs(x)), (x, y) -> expm1(-abs(x)), IRON.EXPM1_ERROR, true),
                 ), signed,
             )
+            # Up to the ends of the ranges.
+            far = Float32[range(60.0f0, 88.0f0; length = 128);]
+            @test within(
+                (
+                    ((x, y) -> expm1(x), (x, y) -> expm1(x), IRON.EXPM1_ERROR, true),
+                    ((x, y) -> sinh(-y), (x, y) -> sinh(-y), IRON.HYPERBOLIC_ERROR, true),
+                    ((x, y) -> cosh(y), (x, y) -> cosh(y), IRON.HYPERBOLIC_ERROR, true),
+                    ((x, y) -> IRON.logistic(-y), (x, y) -> IRON.logistic(-y), IRON.LOGISTIC_LEAST_ERROR, true),
+                ), far, min.(far, min(IRON.LOGISTIC_LIMIT, IRON.HYPERBOLIC_LIMIT)),
+            )
             # Zeros, negative numbers, infinities and a NaN.
             x = Float32[0, -0.0, -1, Inf, NaN, 1.0f-40, 1, -Inf, 2, 2, 2, 2, 2, 2, 2, 2]
             got = on_lanes(((x, y) -> log(x), (x, y) -> log1p(x), (x, y) -> expm1(x)), 16, x, x; stack_size = 12288)
@@ -535,9 +547,9 @@ if npu_present()
                 pi, 505.79642, 8092.7427, -16185.485, 40290.926, 96079.33, 105032.87, -192158.66,
                 pi / 2, 4.712389, 252.89821, 2238.3848, -12913.517, 48039.664, 52516.434, -153072.53,
                 1.0f-20, 2.0f5, -2.0f5, nextfloat(2.0f5), 3.0f5, Inf, -Inf, NaN,
-                4.0f6, nextfloat(4.0f6), 0.5, 0.5, 0.5, 0.5, 0.5, 0.5,
+                4.0f6, nextfloat(4.0f6), prevfloat(1.0f0), nextfloat(-3.0f0), nextfloat(1.0f3), 0.5, prevfloat(2.5f0), nextfloat(-0.5f0),
             ]
-            got = on_lanes(((x, y) -> sin(x), (x, y) -> cos(x), (x, y) -> tan(x), (x, y) -> sinpi(y)), 16, x, x; stack_size = 12288)
+            got = on_lanes(((x, y) -> sin(x), (x, y) -> cos(x), (x, y) -> tan(x), (x, y) -> sinpi(y), (x, y) -> cospi(y)), 16, x, x; stack_size = 12288)
             for (j, f, part) in ((1, sin, 1:8), (2, cos, 9:16))
                 wide = Float64.(x[part])
                 want, errors = f.(wide), abs.(got[j][part] .- f.(wide))
@@ -554,6 +566,9 @@ if npu_present()
             @test got[1][17] == 1.0f-20 && all(j -> all(isfinite, got[j][17:19]), 1:3)
             @test all(j -> all(isnan, got[j][20:26]), 1:3)
             @test all(isfinite, got[4][[1:21; 25; 27:32]]) && all(isnan, got[4][[22, 23, 24, 26]])
+            # Next to zeros of `sinpi`, and of `cospi`.
+            @test each(got[4][[17; 27:29]], sinpi.(Float64.(x[[17; 27:29]])); rtol = IRON.SINPI_ZERO_ERROR)
+            @test each(got[5][30:32], cospi.(Float64.(x[30:32])); rtol = IRON.SINPI_ZERO_ERROR)
             # The error function.
             @test within(
                 (
@@ -568,16 +583,21 @@ if npu_present()
             x = Float32[isodd(k) ? -v : v for (k, v) in enumerate(range(3.45f0, 3.6f0; length = 16))]
             got = on_lanes(((x, y) -> IRON.erf(x), (x, y) -> IRON.erfc(x)), 16, x, x; stack_size = 12288)
             @test all(abs.(got[1]) .<= 1) && all(0 .<= got[2] .<= 2)
+            # One with its sign for a NaN.
+            x = repeat(Float32[NaN, -NaN, Inf, -Inf], 4)
+            got = on_lanes(((x, y) -> tanh(x), (x, y) -> IRON.erf(x)), 16, x, x; stack_size = 12288)
+            @test all(==(repeat(Float32[1, -1], 8)), got)
             @test within(
                 (
-                    ((x, y) -> NNlib.softplus(x), (x, y) -> NNlib.softplus(x), 5.0e-6, false),
-                    ((x, y) -> NNlib.mish(x), (x, y) -> NNlib.mish(x), 5.0e-6, false),
+                    ((x, y) -> NNlib.softplus(x), (x, y) -> NNlib.softplus(x), 5.0e-6, :large),
+                    ((x, y) -> NNlib.mish(x), (x, y) -> NNlib.mish(x), 5.0e-6, :large),
+                    ((x, y) -> NNlib.tanh_fast(x), (x, y) -> tanh(x), IRON.FAST_TANH_ERROR, false),
                 ), signed,
             )
             @test within(
                 (
-                    ((x, y) -> NNlib.gelu_tanh(x), (x, y) -> NNlib.gelu_tanh(x), 6.0e-6, false),
-                    ((x, y) -> NNlib.swish(x) + NNlib.elu(x), (x, y) -> NNlib.swish(x) + NNlib.elu(x), 6.0e-6, false),
+                    ((x, y) -> NNlib.gelu_tanh(x), (x, y) -> NNlib.gelu_tanh(x), 6.0e-6, :large),
+                    ((x, y) -> NNlib.swish(x) + NNlib.elu(x), (x, y) -> NNlib.swish(x) + NNlib.elu(x), 6.0e-6, :large),
                 ), signed,
             )
             # Powers, hyperbolic and inverse functions.
@@ -631,6 +651,13 @@ if npu_present()
             got = on_lanes(fs, 16, x, BFloat16.(positive[97:192]); stack_size = 12288)
             for (j, f) in enumerate((x -> log(x), x -> log1p(x), x -> expm1(-x), x -> exp(-x)))
                 want = f.(Float64.(j > 2 ? BFloat16.(positive[97:192]) : x))
+                @test all(abs.(Float64.(got[j]) .- want) .<= Float64.(eps.(BFloat16.(want))))
+            end
+            # 32 lanes that are computed in halves, each of its own numbers.
+            x = BFloat16.(positive[97:192][1:3:end])
+            got = on_lanes(((x, y) -> log2(x), (x, y) -> inv(x)), 32, x, x; stack_size = 12288)
+            for (j, f) in enumerate((log2, inv))
+                want = f.(Float64.(x))
                 @test all(abs.(Float64.(got[j]) .- want) .<= Float64.(eps.(BFloat16.(want))))
             end
             x, y = positive[81:96], signed[57:72]

@@ -214,10 +214,10 @@ except for the sign of a zero.
 | `round`, `floor`, `ceil`, `trunc` | the rounding of the unit's adder, `(abs(x) + 2^23) - 2^23`, corrected by one; exact | as `Float32` |
 | `round(Int32, x)` and the like, `Vec{16,Int32}(x)`, `Vec{16,Float32}(n)` | the core compiler's conversion, lane after lane; exact | to and from `Int16`, 16 or 32 lanes |
 | `exp`, `exp2` | a polynomial and a power of two from the bits, 1.2e-5 | the same in one limb, within a last place, 16 or 32 lanes |
-| `tanh` | from `expm1` and `inv`, within a relative 1e-5, for a small `x` too | `x` times a polynomial of `x^2`, within a last place, 16 or 32 lanes |
+| `tanh` | from `expm1` and `inv`, within a relative 3e-6, for a small `x` too | `x` times a polynomial of `x^2`, within a last place, 16 or 32 lanes |
 | `logistic` | from `exp` and `inv`, within 5e-6 of the value, and a relative 1.5e-5 where it is small, down to `x = -70` | an exponential times a polynomial, within a last place down to `x = -87`, 16 or 32 lanes |
 | `log`, `log2`, `log10`, `log1p` | the exponent from the bits and a polynomial of the rest, 3e-6, next to one too | as `Float32`; `log` in one limb, within a last place, 16 or 32 lanes |
-| `expm1` | `2^k * (2^f - 1) + (2^k - 1)`, 6e-6, for a small `x` too | as `Float32` |
+| `expm1` | `2^k * (2^f - 1) + (2^k - 1)`, 8e-6, for a small `x` too | as `Float32` |
 | `sin`, `cos`, `sincos`, `tan` | `x` less the nearest multiple of pi, in five limbs, and a polynomial; within 2.5e-6 up to 2e5 in magnitude, and next to a zero within a relative 2e-3 up to 2e4; a NaN beyond 2e5 | as `Float32` |
 | `sinpi`, `cospi` | the same of `x` less the nearest integer; within 2.5e-6 up to 4e6 in magnitude | as `Float32` |
 | `IRON.erf`, `IRON.erfc` | two polynomials, within 3e-6 of the value; `erfc` is `1 - erf(x)` | as `Float32` |
@@ -226,12 +226,17 @@ except for the sign of a zero.
 | `asinh`, `acosh`, `atanh` | from `log1p`, `sqrt` and `inv`, 3e-6; a NaN outside their domains | as `Float32` |
 | `atan`, `atan(y, x)`, `asin`, `acos` | a quotient and a polynomial, within 3e-6 of the value | as `Float32` |
 
-Powers take an integer that is known when the kernel is compiled, and are
-products: `x^8` is three. `IRON.inverse_sqrt(x)` is `1 / sqrt(x)` and
+An error that is not said to be "of the value" is relative. The relative ones
+hold for operands and results from 1e-30 in magnitude: below that the products
+lose the last places.
+
+Powers with an integer that is known when the kernel is compiled are products:
+`x^8` is three. Other powers go through a logarithm, so `x^2.0` of a negative
+lane is a NaN, where `x^2` is not. `IRON.inverse_sqrt(x)` is `1 / sqrt(x)` and
 `IRON.logistic(x)` is `1 / (1 + exp(-x))`, on the host too. With NNlib loaded,
 `NNlib.sigmoid` of a vector is `logistic`, and `NNlib.tanh_fast` is
 `1 - 2 / (exp(2x) + 1)`, which is faster than `tanh` and within 5e-6 of the
-value, not a relative 1e-5. `NNlib.swish` and `NNlib.gelu_tanh` of `BFloat16` lanes
+value, not a relative 3e-6. `NNlib.swish` and `NNlib.gelu_tanh` of `BFloat16` lanes
 take 16 or 32 and are within a last place too, down to `x = -87` and `x = -10`: a
 smaller `x` is taken as that, and gives about `-1e-36` and `-1e-37`.
 
