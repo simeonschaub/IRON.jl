@@ -20,7 +20,7 @@ const CORE_FLAGS = ["--Xopt=-disable-loop-idiom-memcpy"]
 
 # The packages of the toolchain and the first build of each whose cores compute what their
 # kernels say. The compat bounds of a package cannot name a build.
-const TOOLCHAIN_BUILDS = (mlir_aie_jll => v"1.5.0+3", AIE_LLVM_Toolchain_jll => v"22.0.0+5")
+const TOOLCHAIN_BUILDS = (mlir_aie_jll => v"1.5.0+4", AIE_LLVM_Toolchain_jll => v"22.0.0+5")
 
 # It is an error if a package of the toolchain that a design is compiled with is older than
 # `TOOLCHAIN_BUILDS` asks for. Peano's is not used with another Peano in `peano`.

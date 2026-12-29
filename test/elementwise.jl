@@ -300,11 +300,6 @@ function lanewise(f, ::Type{T}, N::Int, ::Type{O} = T) where {T, O}
 end
 
 # Lanes that keep their low bits, in a core that also limits others.
-function wraps_and_narrows!(a::Tile{Int32, Tuple{64}}, b::Tile{Int32, Tuple{16}}, o::Tile{Int16, Tuple{32}})
-    vstore!(vload(Vec{16, Int32}, a, 1) % Int16, o, 1)
-    vstore!(clamp(vload(Vec{16, Int32}, b, 1), Int16), o, 17)
-    return nothing
-end
 function squares_and_limits!(a::Tile{Int16, Tuple{64}}, b::Tile{Int32, Tuple{16}}, o::Tile{Int16, Tuple{80}})
     x = vload(Vec{64, Int16}, a, 1)
     vstore!(x * x, o, 1)
@@ -457,21 +452,6 @@ end
         # Unsigned lanes are widened as signed ones and lose the bits of the sign.
         @test on_host(x -> x % UInt32, collect(0x7ff8:0x8007), UInt32) == 0x7ff8:0x8007
         @test on_host(x -> x % UInt16, UInt8[0:15; 120:135], UInt16) == [0:15; 120:135]
-
-        # The forms of a core that also has a saturating `aievec.srs`.
-        operations(name, block) = filter(op -> IRON.IR.name(op) == name, IRON.nested_operations!(IRON.IR.Operation[], block))
-        narrowed(bits) = (ctx, block) -> IRON.narrow_low_bits!(ctx, only(operations("arith.trunci", block)), bits)
-        @test on_host(x -> x % Int16, x, Int16; change! = narrowed(16)) == x .% Int16
-        @test on_host(x -> x % Int8, x, Int8; change! = narrowed(8)) == x .% Int8
-    end
-
-    @testset "lanes in a core that saturates" begin
-        core(kernel, S, N) = generate_mlir(kernel_program(kernel, Tile{S, Tuple{64}}, Tile{Int32, Tuple{16}}, Tile{Int16, Tuple{N}}))
-        operand(ir, name) = only(eachmatch(Regex("$name\\\"?\\(?(?:<.*?>)? ?(%\\w+)"), ir))[1]
-        # Lanes keep their low bits next to a `vsrs`: they are moved to where its limits
-        # change nothing before they are narrowed.
-        ir = core(wraps_and_narrows!, Int32, 32)
-        @test occursin("aievec.srs", ir) && occursin(Regex("$(operand(ir, "arith.trunci")) = \"?arith\\.subi"), ir)
     end
 
     @testset "float and integer lanes convert" begin

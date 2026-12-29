@@ -737,7 +737,6 @@ function emit_core_body!(ctx::IR.Context, core::CoreContext, @nospecialize(w::Wo
         )
     )
     push!(body, end_op(ctx))
-    keep_low_bits!(ctx, body)
     carry_pointers!(ctx, core, body)
 
     return region(body)

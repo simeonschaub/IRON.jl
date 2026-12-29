@@ -177,7 +177,7 @@ How the vector unit rounds is a setting of the whole core. In a core with a `vsr
 whose shift is not a constant zero, vector operations with `BFloat16` results
 round halves upwards as well, rather than to the nearest even value as in other
 cores. A conversion of integer lanes to a narrower type keeps the low bits in a
-core with a `vsrs` as in others, with three more instructions.
+core with a `vsrs` as in others.
 
 That is for the cores of an NPU2. Those of an NPU1 keep what `aiecc` sets: halves
 upwards in every core with a `vsrs`, whatever its shift, for the `BFloat16`
