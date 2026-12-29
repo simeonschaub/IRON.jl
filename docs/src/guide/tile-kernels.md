@@ -526,6 +526,8 @@ The examples have the layers of a network as tile kernels, written with what
   `layernorm!` normalizes columns.
 - `examples/tile_attention.jl`: attention over a cache of keys and values, a
   head to a core, with a softmax that is computed as the keys arrive.
+- `examples/tile_fmha.jl`: attention of batches of heads, as close to cuTile.jl's
+  `examples/fmha.jl` as the NPU allows, with a list of what differs.
 
 ```julia
 include("examples/tile_dense.jl")
@@ -660,5 +662,7 @@ the NPU unchanged, though, because the cores have no access to the arrays.
 | stores of two blocks into one element | undefined | an error when the launch starts, which names the element and both grid points; allowed with `overlap = true` or `edge = :overlap`, where both have to store the same value |
 | `muladd(a, b, c)`, `a * b` | any element type | `BFloat16` with a `Float32` sum, in multiples of 16 rows; `Int8` with an `Int32` sum |
 | `order` of a load | changes how the array is read | the core permutes the tile, as `permutedims` |
+| masks | tiles of `Bool` | comparisons in the broadcast that uses them: a core cannot store a tile of `Bool` |
+| integer arguments | of their type | `Int` |
 | hints such as `latency` | yes | none: leave them out |
 | limits | those of a GPU | 15 arrays, 64 KiB of data and 16 KiB of code in a core ([Limits of a launch](@ref)) |

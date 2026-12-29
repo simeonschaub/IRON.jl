@@ -1,0 +1,118 @@
+# Attention with several heads as a tile kernel: `examples/fmha.jl` of cuTile.jl
+# (Apache-2.0), which computes the softmax as the keys arrive, line for line where the NPU
+# allows it. What differs, and why:
+#
+# | cuTile.jl's kernel | this one | because |
+# |:--|:--|:--|
+# | the grid is (tiles of queries, heads * batches) | (4, heads of `K` * batches), and a loop over rounds of 4 tiles | the four cores of a column share the keys of a head |
+# | arrays `D x length x heads x batches` | `D x length x (heads * batches)`, reshaped by `fmha!` | an index is a sum of multiples of `nt.bid`s, without `cld` and `mod1` |
+# | `off_kv_h = cld(head_idx, QUERY_GROUP_SIZE)` | a loop over the heads of a group | the same |
+# | a causal kernel stops at the last block of keys it sees | it goes over all blocks | the blocks are sent to four cores that stop at different ones |
+# | one mask, a tile of `Bool` | two sums with `ifelse` | a core cannot store a tile of `Bool` |
+# | scores are masked, then scaled | scaled, then masked | a product of `Float32` with `-Inf` is a NaN on a core |
+# | `ct.@compiler_options`, `latency = ...` | none | there are no such hints |
+# | `ct.@fpmode` | none | the vector unit always takes subnormal numbers as zero |
+# | `Float16`, tiles of 128 x 128 or 64 x 64 | `BFloat16`, 32 x 32 | a core multiplies `BFloat16` and has 64 KiB |
+#
+#     julia --project=examples examples/tile_fmha.jl
+
+using IRON
+import IRON.NPUTile as nt
+using BFloat16s: BFloat16
+
+const INV_LOG_2 = Float32(1.0 / log(2.0))
+
+function fmha_kernel(
+        Q, K, V, Out, qk_scale::Float32, input_pos::Int, rounds::Int,
+        TILE_D::Int, TILE_M::Int, TILE_N::Int, QUERY_GROUP_SIZE::Int, CAUSAL::Bool, EVEN_K::Bool,
+    )
+    T = eltype(Q)
+    off_kv_h = nt.bid(2)
+    qk_scale = qk_scale * INV_LOG_2                       # for `exp2`
+    offs_n_tile = reshape(nt.arange(TILE_N; start = 0), TILE_N, 1)
+    offs_m_tile = reshape(nt.arange(TILE_M; start = 0), 1, TILE_M)
+    k_seqlen = size(K, 2)
+
+    for group in 1:QUERY_GROUP_SIZE, round in 1:rounds
+        head_idx = (off_kv_h - 1) * QUERY_GROUP_SIZE + group
+        idx_x = 4 * (round - 1) + nt.bid(1)               # the tile of queries
+        offs_m = (idx_x - 1) * TILE_M + input_pos .+ offs_m_tile
+
+        # The largest score, the sum of the weights, and the weighted values so far.
+        m_i = fill(Float32(-Inf), (1, TILE_M))
+        l_i = zeros(Float32, (1, TILE_M))
+        acc = zeros(Float32, (TILE_D, TILE_M))
+        q = reshape(nt.load(Q; index = (1, idx_x, head_idx), shape = (TILE_D, TILE_M, 1)), (TILE_D, TILE_M))
+
+        # The first block of keys that some query does not see whole.
+        mask_start = fld(k_seqlen, TILE_N)
+        CAUSAL && (mask_start = min(mask_start, fld(input_pos + (idx_x - 1) * TILE_M, TILE_N)))
+
+        for j in 0:(cld(k_seqlen, TILE_N) - 1)
+            k = reshape(nt.load(K; index = (j + 1, 1, off_kv_h), shape = (TILE_N, TILE_D, 1), order = (2, 1, 3)), (TILE_N, TILE_D))
+            qk = muladd(k, q, zeros(Float32, (TILE_N, TILE_M))) .* qk_scale
+
+            if (CAUSAL | !EVEN_K) & (j >= mask_start)
+                offs_n = j * TILE_N .+ offs_n_tile
+                EVEN_K || (qk = qk .+ ifelse.(offs_n .< k_seqlen, 0.0f0, Float32(-Inf)))
+                CAUSAL && (qk = qk .+ ifelse.(offs_m .>= offs_n, 0.0f0, Float32(-Inf)))
+            end
+
+            m_ij = max.(m_i, maximum(qk; dims = 1))
+            p = exp2.(qk .- m_ij)
+            l_ij = sum(p; dims = 1)
+            alpha = exp2.(m_i .- m_ij)
+            l_i = l_i .* alpha .+ l_ij
+            acc = acc .* alpha
+
+            v = reshape(nt.load(V; index = (1, j + 1, off_kv_h), shape = (TILE_D, TILE_N, 1)), (TILE_D, TILE_N))
+            acc = muladd(v, convert(nt.Tile{T}, p), acc)
+            m_i = m_ij
+        end
+
+        acc = acc ./ l_i
+        nt.store(Out; index = (1, idx_x, head_idx), tile = reshape(convert(nt.Tile{T}, acc), (TILE_D, TILE_M, 1)))
+    end
+    return nothing
+end
+
+# `Out` and `Q` are `D x queries x heads x batches`, `K` and `V` the same with the keys and
+# with one head for every `query_group_size` of the queries.
+function fmha!(Out, Q, K, V; qk_scale = 1 / sqrt(Float32(size(Q, 1))), input_pos = 0, causal = false, tile_m = 32, tile_n = 32)
+    D_k, SeqLen_Q, Heads, Batch = size(Q)
+    SeqLen_KV, KV_Heads = size(K, 2), size(K, 3)
+    heads_in_a_row(A) = reshape(A, size(A, 1), size(A, 2), :)
+    @npu grid = (4, KV_Heads * Batch) fmha_kernel(
+        map(heads_in_a_row, (Q, K, V, Out))..., qk_scale, input_pos, cld(SeqLen_Q, 4 * tile_m),
+        nt.Constant(D_k), nt.Constant(tile_m), nt.Constant(tile_n), nt.Constant(Heads ÷ KV_Heads),
+        nt.Constant(causal), nt.Constant(SeqLen_KV % tile_n == 0),
+    )
+    return Out
+end
+
+function ref_fmha(Q, K, V; causal = false)
+    Q, K, V = Float32.(Q), Float32.(K), Float32.(V)
+    Out = similar(Q)
+    for b in axes(Q, 4), h in axes(Q, 3)
+        kh = cld(h, size(Q, 3) ÷ size(K, 3))
+        scores = K[:, :, kh, b]' * Q[:, :, h, b] ./ sqrt(Float32(size(Q, 1)))
+        causal && (scores[[n > m for n in axes(scores, 1), m in axes(scores, 2)]] .= -Inf32)
+        weights = exp.(scores .- maximum(scores; dims = 1))
+        Out[:, :, h, b] = V[:, :, kh, b] * (weights ./ sum(weights; dims = 1))
+    end
+    return Out
+end
+
+function test_fmha(batch, heads, seq_q, seq_kv, d; causal = false, query_group_size = 1)
+    random(length, heads) = rand(BFloat16, d, length, heads, batch) .- BFloat16(0.5)
+    Q, K, V = random(seq_q, heads), random(seq_kv, heads ÷ query_group_size), random(seq_kv, heads ÷ query_group_size)
+    out = fmha!(NPUArray(zeros(BFloat16, size(Q))), map(NPUArray, (Q, K, V))...; causal)
+    @assert isapprox(Float32.(Array(out)), ref_fmha(Q, K, V; causal); rtol = 1.0e-2, atol = 1.0e-3)
+    return println("B=$batch H=$heads M=$seq_q N=$seq_kv D=$d causal=$causal: passed")
+end
+
+if abspath(PROGRAM_FILE) == @__FILE__
+    test_fmha(2, 8, 128, 128, 64)
+    test_fmha(2, 8, 128, 128, 64; causal = true)
+    test_fmha(4, 16, 256, 256, 64; causal = true)
+end

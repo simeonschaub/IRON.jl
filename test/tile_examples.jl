@@ -1,5 +1,5 @@
 # The tile kernels of the examples (`examples/tile_dense.jl`,
-# `examples/tile_attention.jl`): what they pack and plan, and, on a machine with
+# `examples/tile_attention.jl`, `examples/tile_fmha.jl`): what they pack and plan, and, on a machine with
 # an NPU, their results against the host.
 #
 #     julia --project=test test/tile_examples.jl
@@ -127,6 +127,16 @@ if npu_present()
         # Small integers: sums of their products are exact in `Float32`, so
         # the results are compared with the host's by `==`.
         ints(dims...) = BFloat16.(rand(rng, -4:4, dims...))
+
+        @testset "attention as cuTile.jl's example has it" begin
+            (; test_fmha) = TileExamples
+            # Each compares with the host and throws where it differs.
+            quiet(() -> test_fmha(2, 8, 128, 128, 64))
+            quiet(() -> test_fmha(1, 8, 256, 128, 64; causal = true))
+            # Queries that share keys, and keys that are no whole number of tiles.
+            quiet(() -> test_fmha(1, 8, 128, 100, 64; query_group_size = 2))
+            @test true
+        end
 
         @testset "dense layers" begin
             for (M, K, N) in [(512, 128, 1024), (512, 128, 16), (100, 128, 200), (64, 64, 3)]
