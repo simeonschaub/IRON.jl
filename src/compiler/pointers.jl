@@ -12,12 +12,10 @@
 # its counter. Accesses to the same address share a pointer. The addresses are the
 # same as before.
 #
-# A loop with two accesses to one buffer that are a constant apart keeps all its
-# subscripts: the copies of a body that `emit_unrolled!` makes, and two columns of
-# one tile. Such a loop has other work while an address is computed, and with
-# pointers an unrolled sum of `BFloat16` lanes took longer. Addresses from a mask are
-# the exception (see `is_masked`): these accesses share a pointer that is moved by
-# the constant.
+# Accesses that are a constant apart, such as to two columns of one tile, have a pointer each: with one for
+# both, a loop of 160 cycles was measured to take 5% more. Addresses from a mask are the exception (see
+# `is_masked`): these accesses share a pointer that is moved by the constant. A loop of more addresses than
+# `CARRIED_POINTERS` keeps its subscripts.
 
 """
     LinearForm(constant, terms)
@@ -178,8 +176,8 @@ function carry_pointers!(ctx::IR.Context, core::CoreContext, loop::IR.Operation)
     body = IR.first_block(IR.region(loop, 1))
     counter, step = IR.argument(body, 1), constant_index(IR.operand(loop, 3))
     step === nothing && return nothing
-    # The accesses by what they share: the buffer and all of the offset but its constant.
-    groups = Dict{Tuple{IR.Value, Dict{IR.Value, Int}}, Vector{LaneAccess}}()
+    # The accesses of a pointer: those to one address, or, at rows that a mask gives, a constant apart.
+    groups = Dict{Tuple{IR.Value, Dict{IR.Value, Int}, Int}, Vector{LaneAccess}}()
     order = keytype(groups)[]
     for op in body
         access = lane_access(core, op, body)
@@ -188,18 +186,16 @@ function carry_pointers!(ctx::IR.Context, core::CoreContext, loop::IR.Operation)
         # An offset from another value that the loop carries is not known before it.
         haskey(terms, counter) || continue
         any(v -> v != counter && is_defined_in(v, body), keys(terms)) && continue
-        key = (access.base, terms)
+        key = (access.base, terms, any(is_masked, keys(terms)) ? 0 : access.offset.constant)
         haskey(groups, key) || push!(order, key)
         push!(get!(Vector{LaneAccess}, groups, key), access)
     end
     1 <= length(order) <= CARRIED_POINTERS || return nothing
-    shared(key) = any(is_masked, keys(last(key))) || allequal(access.offset.constant for access in groups[key])
-    all(shared, order) || return nothing
 
     starts, nexts = IR.Value[], IR.Value[]
     yield = IR.terminator(body)
     for key in order
-        base, terms = key
+        base, terms, _ = key
         nearest = minimum(access.offset.constant for access in groups[key])
         push!(starts, start_pointer!(ctx, loop, base, LinearForm(nearest, first(groups[key]).offset.terms), counter))
         pointer = IR.push_argument!(body, pointer_type(ctx); location = IR.location(loop))

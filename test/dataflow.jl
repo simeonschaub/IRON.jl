@@ -474,9 +474,11 @@ end
     ir = core_code(adds_columns!, T)
     @test count("llvm.load", ir) == 2 && count("llvm.store", ir) == 1
     @test !occursin("vector.load", ir) && !occursin("vector.store", ir)
-    # An address that is not known to be aligned, one that is not linear, and two that are
-    # a constant apart.
-    for kernel in (copies_unaligned!, copies_squares!, copies_two!)
+    # Two addresses that are a constant apart have a pointer each.
+    ir = core_code(copies_two!, T)
+    @test count("llvm.load", ir) == count("llvm.store", ir) == 2 && count(r"iter_args\(.*\) -> \(!llvm.ptr(, !llvm.ptr){3}\)", ir) == 1
+    # An address that is not known to be aligned, and one that is not linear.
+    for kernel in (copies_unaligned!, copies_squares!)
         ir = core_code(kernel, T)
         @test occursin("vector.load", ir) && !occursin("llvm.load", ir)
     end
