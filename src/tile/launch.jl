@@ -330,7 +330,7 @@ struct TileLaunch
     loads_padding::Vector{Bool} # whether the padding of the array or its copy is loaded as it was before the launch
     stores_padding::Vector{Bool} # whether a store reaches that padding
     stores::Vector{Bool}        # whether a stage stores into the buffer
-    loads::Vector{Bool}         # whether a stage loads what the buffer holds before the launch
+    loads::Vector{Bool}         # whether the launch needs what the array holds before it
     needed::Vector{Any}         # for every host buffer, the size that holds all tiles whole
     padding::Vector{Symbol}     # and the padding mode of its loads
     lock::ReentrantLock         # held while a launch is submitted: the header and the padded arrays are this one's
@@ -828,6 +828,11 @@ function launch_parts(design::CompiledTileDesign, kinds, stages::Vector{TileStag
         end
     end
     check_copies(plans, buffers, memory, map(size, arrays), direct)
+    if !whole_stores
+        # All of a copy is copied back, so it first gets what its array holds unless a store covers that.
+        covered = Set{Int}(of[m.access.arg] for (planned, of) in zip(plans, buffers) for m in planned.mappings if covers_array(planned, m))
+        loads .|= stores .& .!direct .& .!in.(eachindex(arrays), (covered,))
+    end
     launched = StageLaunch[
         StageLaunch(kind, planned, of, Dict{Int, Int}(arg => 0 for arg in keys(of)))
             for (kind, planned, of) in zip(kinds, plans, buffers)
@@ -845,6 +850,26 @@ function launch_parts(design::CompiledTileDesign, kinds, stages::Vector{TileStag
     end
     program = launch_program(d, launched, lengths, eltypes; design.shims)
     return (; program, stages = launched, layout, needed, padded, direct, padding, stores, loads, stores_padding, loads_padding)
+end
+
+# Whether the store `m` of `plan` is into every element of its array. All cores run all accesses of a
+# plan: one under a condition or in a loop that is not the same for all of them is refused, and one that
+# this launch does not run is not in the plan. So that is so if the index along every dimension takes all values from 1 to that of the last tile, and
+# no two of them depend on one variable.
+function covers_array(plan::LaunchPlan, m::TileMapping)
+    a, used = m.access, IndexVariable[]
+    a.kind === :store || return false
+    return all(eachindex(a.shape)) do d
+        first_tile, steps = a.index[d].constant, Tuple{Int, Int}[]
+        for (v, c) in a.index[d].terms
+            low, high = v isa LaunchValue ? (m.values[v], m.values[v]) : variable_range(v, plan.grid, plan.trips, c)
+            first_tile += c * low
+            low == high || (push!(used, v); push!(steps, (abs(c), abs(high - low))))
+        end
+        # How many tiles follow the first one without a gap.
+        after = foldl((n, (c, count)) -> c <= n + 1 ? n + c * count : typemin(Int) ÷ 2, sort!(steps); init = 0)
+        first_tile == 1 && after >= 0 && (after == 0 || a.step[d] <= a.shape[d]) && after * a.step[d] + a.shape[d] >= m.dims[d]
+    end && allunique(used)
 end
 
 # Fail if a launch needs what it stores into one array in another of the same memory, and one of them

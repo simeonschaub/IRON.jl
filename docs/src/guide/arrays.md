@@ -92,7 +92,9 @@ copy, so any array works in any call.
 A launch may store past the elements. The host fills the padding again before a
 later launch loads it, which waits for the launch that stored there.
 `padding = nt.PaddingMode.Undetermined` saves filling it, for an array of which no
-load names a mode, such as a result that is only read on the host.
+load names a mode, such as a result that is only read on the host. Where one task
+launches on an array while another stores past its elements, wait in between with
+`IRON.synchronize(y)`: the padding is filled when a launch is submitted.
 
 ## Launches do not wait
 

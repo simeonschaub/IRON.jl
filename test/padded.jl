@@ -12,7 +12,46 @@ function one_more!(y, x, mode, tiles)
     return nothing
 end
 
-# The same with the last row of each tile added, so that the elements depend on the padding.
+# One tile for every point of the grid, that at the index `at(j)`.
+function chosen_tiles!(y, x, at, tiles)
+    index = at(nt.bid(1))
+    nt.store(y, index, nt.load(x, index, tiles) .+ 1.0f0)
+    return nothing
+end
+
+# Kernels that store only some of the tiles, by the step of a loop, a condition or the count of a loop.
+function odd_rows!(y, x, tiles)
+    for i in 1:2:3
+        nt.store(y, (i, nt.bid(1)), nt.load(x, (i, nt.bid(1)), tiles) .+ 1.0f0)
+    end
+    return nothing
+end
+function some_cores!(y, x, tiles)
+    if nt.bid(1) > 1
+        nt.store(y, (1, nt.bid(1)), nt.load(x, (1, nt.bid(1)), tiles) .+ 1.0f0)
+    end
+    return nothing
+end
+function rows_by_core!(y, x, tiles)
+    for i in 1:(nt.bid(1) - 1)
+        nt.store(y, (1, nt.bid(1)), nt.load(x, (1, nt.bid(1)), tiles) .+ Float32(i))
+    end
+    return nothing
+end
+function first_rows!(y, x, n, tiles)
+    for i in 1:n
+        nt.store(y, (i, nt.bid(1)), nt.load(x, (i, nt.bid(1)), tiles) .+ 1.0f0)
+    end
+    return nothing
+end
+function if_positive!(y, x, n, tiles)
+    if n > 0
+        nt.store(y, (1, nt.bid(1)), nt.load(x, (1, nt.bid(1)), tiles) .+ 1.0f0)
+    end
+    return nothing
+end
+
+# The same as `one_more!` with the last row of each tile added, so that the elements depend on the padding.
 function last_row!(y, x, mode, tiles)
     j = nt.bid(1)
     for i in 1:nt.num_tiles(x, 1, tiles)
@@ -188,6 +227,30 @@ end
         end
     end
 
+    @testset "stores that cover their array" begin
+        function covers(f, dims, arguments...; grid = (4,))
+            stages, arrays = IRON.launched_stages(f, (host_array(Float32, dims...), host_array(Float32, dims...), arguments...); grid)
+            plan = only(IRON.plain_plans(stages, arrays))
+            return any(m -> IRON.covers_array(plan, m), plan.mappings)
+        end
+        tiles, mode = nt.Constant((64, 16)), nt.Constant(nt.PaddingMode.Zero)
+        @test covers(one_more!, (100, 60), mode, tiles) && covers(one_more!, (128, 64), mode, tiles)
+        @test !covers(one_more!, (100, 60), mode, tiles; grid = (3,))
+        @test covers(chosen_tiles!, (60, 60), j -> (1, j), tiles) && covers(chosen_tiles!, (64, 64), j -> (1, 5 - j), tiles)
+        @test !covers(chosen_tiles!, (100, 60), j -> (1, j), tiles)
+        @test !covers(chosen_tiles!, (256, 64), j -> (j, j), tiles)
+        @test !covers(chosen_tiles!, (64, 112), j -> (1, 2 * j - 1), tiles)
+        @test !covers(chosen_tiles!, (64, 80), j -> (1, j + 1), tiles)
+        # The tiles that a loop with a step leaves out, also where the last tile is stored.
+        @test !covers(odd_rows!, (190, 60), tiles)
+        # Neither a condition nor the count of a loop around a store may differ from core to core.
+        @test_throws "is not known when the launch starts" covers(some_cores!, (60, 60), tiles)
+        @test_throws "is not known when the launch starts" covers(rows_by_core!, (60, 60), tiles)
+        # Those that are the same for all count as the launch has them.
+        @test covers(first_rows!, (250, 60), 4, tiles) && !covers(first_rows!, (250, 60), 3, tiles) && !covers(first_rows!, (250, 60), 0, tiles)
+        @test covers(if_positive!, (60, 60), 1, tiles) && !covers(if_positive!, (60, 60), 0, tiles)
+    end
+
     @testset "what `IRON.prepare` cannot give" begin
         a = host_array(Float32, 100, 60)
         need(a, mode, size = (128, 64)) = IRON.MemoryNeed(a, size, mode)
@@ -234,6 +297,15 @@ end
             z = NPUArray{Float32}(undef, 100, 60)
             run!(z, whole(zero_), zero_)
             @test Array(z) == X .+ 1
+        end
+
+        @testset "a launch that stores a part of an array keeps the rest" begin
+            y = NPUArray{Float32}(undef, 100, 60)
+            for value in (5, 6)
+                fill!(y, value)
+                @npu grid = (4,) chosen_tiles!(y, NPUArray(X), j -> (1, j), tiles)
+                @test Array(y)[1:64, :] == X[1:64, :] .+ 1 && all(==(value), Array(y)[65:end, :])
+            end
         end
 
         @testset "what a launch stores past the end is not loaded" begin
