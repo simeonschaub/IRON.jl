@@ -32,6 +32,17 @@ npu_present() = get(ENV, "IRON_TEST_NPU", "1") == "build" || (
 
 # Run `f` without what it and the tools it starts print.
 quiet(f) = redirect_stdio(f; stdout = devnull, stderr = devnull)
+# What Peano makes of the code of the only core of `program`.
+function assembly(program)
+    return mktempdir() do dir
+        quiet(() -> IRON.compile(program; workdir = dir, cache = false))
+        code = only(filter(f -> startswith(f, "peano-opted_") && endswith(f, ".ll"), readdir(dir)))
+        llc = joinpath(IRON.AIE_LLVM_Toolchain_jll.artifact_dir, "bin", "llc")
+        command = `$llc -O2 --march=aie2p --filetype=asm -o $(joinpath(dir, "core.s")) $(joinpath(dir, code))`
+        run(Cmd(command; env = IRON.aiecc().env))
+        read(joinpath(dir, "core.s"), String)
+    end
+end
 
 # An array of the host only, of zeros or of the elements of `A`: it has no
 # buffer of a device, and nothing that is made with it is launched.

@@ -331,6 +331,19 @@ const NARROW_FLOATS = (Float16, BFloat16)
 const FLOAT_ARITH = (Base.add_float, Base.sub_float, Base.mul_float, Base.div_float)
 const FLOAT_CONVERSIONS = (Base.fpext, Base.fptrunc, Base.sitofp, Base.uitofp, Base.fptosi, Base.fptoui)
 
+# Note that an operation of the core needs halves rounded `how`, `:up` or `:even`: it is an
+# error if another one needs the other way. A core makes that setting once, at its start.
+function round_halves!(kc::KernelContext, how::Symbol)
+    in_core(kc) || return nothing
+    kc.core.halves in (nothing, how) || kernel_error(
+        "a core cannot round halves in two ways: `shift_round_saturate`, `nt.muladd_rounded` and a `vsrs` \
+        with a shift round them up, and a matrix product of floats and `nt.bfp16` need them rounded to \
+        even. Give the two to different workers, or to different launches"
+    )
+    kc.core.halves = how
+    return nothing
+end
+
 # Make the core that `block` is code of round halves to even from here on (see
 # `rounding_setter`). Nothing for a device whose setter is not known.
 function round_to_even!(ctx::IR.Context, core::CoreContext, block::IR.Block, device)
@@ -1009,39 +1022,52 @@ structured_kernel(core::CoreContext, @nospecialize(f), @nospecialize(argtypes)) 
 
 # The call in `ir` that never returns, with the types of its arguments and where
 # it is: what a kernel that always throws has. There may be several, one on each
-# way through the kernel, some of them checks that throw on purpose. So a call
-# of `kernel_problem`, which says what is wrong, or of a function that has no
+# way through the kernel. Those that are all that a branch does are checks, and
+# the types that they check may be lost in a kernel that always throws, so a
+# call that is not one is named before them. Of the others, a call of
+# `kernel_problem`, which says what is wrong, or of a function that has no
 # method, most often one without a method for a `Vec`, is named before any
 # other, and otherwise the first one is. `at` tells the place of an operation.
 function throwing_call(ir::RegionIR.IR, at = source_at)
-    first = named = ""
+    best, found = 4, ""
     RegionIR.walk(ir) do op
-        isempty(named) || return
         k = RegionIR.kind(ir, op)
         (k == k"julia.call" || k == k"julia.invoke") || return
         RegionIR.type(ir, RegionIR.result(ir, op)) === Union{} || return
         callee = RegionIR.callee(ir, op)
         callee === nothing && return
-        if something(callee) === kernel_problem
-            message = RegionIR.known_constant(ir, only(RegionIR.operands(ir, op, :args)))
-            named = ": " * something(message, "a function is called with arguments it does not take") * at(ir, op)
-            return
-        end
-        types = Any[
-            o isa RegionIR.Value ? RegionIR.type(ir, o) : Core.Typeof(something(RegionIR.known_constant(ir, o), o))
-                for o in RegionIR.operands(ir, op, :args)
-        ]
-        f, types, missing_method = innermost_throw(something(callee), types)
-        arguments = join(types, ", ")
-        found = if missing_method
-            ": `$f` has no method for ($arguments)"
-        else
-            f === throw ? ": it throws a $arguments" : ": `$f` throws for ($arguments)"
-        end * at(ir, op)
-        missing_method && (named = found)
-        isempty(first) && (first = found)
+        rank, message = thrown_by(ir, op, something(callee))
+        rank += 2 * is_check(ir, op)
+        rank < best || return
+        best, found = rank, message * at(ir, op)
     end
-    return isempty(named) ? first : named
+    return found
+end
+
+# What the call `op` of `f`, which never returns, is an error of, and whether it
+# says so itself: 0 if it does, and 1 otherwise.
+function thrown_by(ir::RegionIR.IR, op::RegionIR.Op, @nospecialize(f))
+    if f === kernel_problem
+        message = RegionIR.known_constant(ir, only(RegionIR.operands(ir, op, :args)))
+        return 0, ": " * something(message, "a function is called with arguments it does not take")
+    end
+    types = Any[
+        o isa RegionIR.Value ? RegionIR.type(ir, o) : Core.Typeof(something(RegionIR.known_constant(ir, o), o))
+            for o in RegionIR.operands(ir, op, :args)
+    ]
+    f, types, missing_method = innermost_throw(f, types)
+    arguments = join(types, ", ")
+    missing_method && return 0, ": `$f` has no method for ($arguments)"
+    return 1, f === throw ? ": it throws a $arguments" : ": `$f` throws for ($arguments)"
+end
+
+# Whether a branch does nothing but the call `op`, or making the error that it throws.
+function is_check(ir::RegionIR.IR, op::RegionIR.Op)
+    region = parent(ir, op)
+    branch = RegionIR.owner(ir, region)
+    (branch === nothing || RegionIR.kind(ir, branch) != k"core.if") && return false
+    before = Iterators.takewhile(!=(op), RegionIR.ops(ir, region))
+    return all(o -> all(r -> RegionIR.type(ir, r) <: Exception, RegionIR.results(ir, o)), before)
 end
 
 # The call that never returns inside the call of `f` with arguments of `types`,

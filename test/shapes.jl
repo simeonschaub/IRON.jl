@@ -66,22 +66,33 @@ end
     # mode that is set before it. Peano builds before 22.0.0+3 set the one for the next `>>`
     # too early, and the narrowing before it then gave other numbers.
     A = Tile{Int32, Tuple{256}}
-    mktempdir() do dir
-        program = kernel_program(shifts_and_limits!, A, A, Tile{Int8, Tuple{256}}; stack_size = 4096)
-        redirect_stdio(() -> IRON.compile(program; workdir = dir, cache = false); stdout = devnull, stderr = devnull)
-        code = only(filter(f -> startswith(f, "peano-opted_") && endswith(f, ".ll"), readdir(dir)))
-        llc = joinpath(IRON.AIE_LLVM_Toolchain_jll.artifact_dir, "bin", "llc")
-        command = `$llc -O2 --march=aie2p --filetype=asm -o $(joinpath(dir, "core.s")) $(joinpath(dir, code))`
-        run(Cmd(command; env = IRON.aiecc().env))
-        mode, found = nothing, Tuple{String, String}[]
-        for line in eachline(joinpath(dir, "core.s"))
-            narrowing = match(r"\bvsrs\.(\dx)", line)
-            narrowing === nothing || push!(found, (narrowing[1], mode))
-            set = match(r"\bcrsrsmode, #(\d)", line)
-            set === nothing || (mode = set[1])
-        end
-        @test Set(found) == Set([("4x", "0"), ("2x", "1")])
+    code = assembly(kernel_program(shifts_and_limits!, A, A, Tile{Int8, Tuple{256}}; stack_size = 4096))
+    mode, found = nothing, Tuple{String, String}[]
+    for line in eachsplit(code, '\n')
+        narrowing = match(r"\bvsrs\.(\dx)", line)
+        narrowing === nothing || push!(found, (narrowing[1], mode))
+        set = match(r"\bcrsrsmode, #(\d)", line)
+        set === nothing || (mode = set[1])
     end
+    @test Set(found) == Set([("4x", "0"), ("2x", "1")])
+end
+
+# A product of tiles that a core puts in block floating point.
+function block_product_of_tiles!(y, a, b)
+    r, c, tiles = IRON.NPUTile.bid(1), IRON.NPUTile.bid(2), (16, 16)
+    A = IRON.NPUTile.bfp16(IRON.NPUTile.load(a, (r, 1), tiles); dims = 2)
+    B = IRON.NPUTile.bfp16(IRON.NPUTile.load(b, (1, c), tiles); dims = 1)
+    IRON.NPUTile.store(y, (r, c), A * B)
+    return nothing
+end
+
+@testset "how a core stores block floating point" begin
+    # In two instructions, one that converts and one that stores: Peano may place the ones that
+    # do both where they lose a store of 8 or 16 bits (see `store_bfp16!`).
+    array(T) = IRON.NPUTile.TileArray{T, 2}
+    kernel = IRON.tile_kernel(block_product_of_tiles!, Tuple{array(Float32), array(BFloat16), array(BFloat16)})
+    code = assembly(IRON.canonical_program(IRON.kernels_design([kernel])))
+    @test occursin("vst.push.576", code) && !occursin(r"vst\.(push\.576|flush\.512)\.conv", code)
 end
 
 @testset "builds and transfers of a design" begin

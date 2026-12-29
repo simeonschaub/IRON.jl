@@ -14,7 +14,7 @@ How the Julia function of a core becomes the body of an `aie.core`
 Modules = [IRON]
 Public = false
 Filter = Main.internal
-Pages = Main.sources("compiler/compiler.jl", "compiler/interpreter.jl", "compiler/intrinsics.jl", "compiler/builder.jl", "compiler/pointers.jl", "device/intrinsics.jl")
+Pages = Main.sources("compiler/compiler.jl", "compiler/interpreter.jl", "compiler/intrinsics.jl", "compiler/builder.jl", "compiler/pointers.jl", "compiler/bfp16.jl", "device/intrinsics.jl")
 ```
 
 ## Tiles, FIFO handles and vectors
@@ -32,7 +32,7 @@ Pages = Main.sources("device/tile.jl", "device/fifo.jl", "device/vec.jl")
 Modules = [IRON]
 Public = false
 Filter = Main.internal
-Pages = Main.sources("device/microfloat.jl", "device/packed.jl", "device/unpack.jl", "device/mx.jl", "packed.jl", "mx.jl", "quantized.jl")
+Pages = Main.sources("device/microfloat.jl", "device/packed.jl", "device/unpack.jl", "device/mx.jl", "packed.jl", "mx.jl", "quantized.jl", "bfp16.jl")
 ```
 
 ## MLIR helpers

@@ -278,6 +278,51 @@ end
     )
 end
 
+@testset "matrices in block floating point" begin
+    bytes(x) = Int.(reinterpret(Int8, vec(parent(x))[1:9]))
+    # A matrix whose first group is `x`.
+    group(x...) = (v = zeros(Float32, 8, 16); v[1:length(x), 1] .= x; BFP16Array(v; dims = 1))
+    # The exponent is that of the largest, and the others are multiples of 1/64 of it.
+    @test bytes(group(1, -0.5, 1 / 64, 0)) == [127, 64, -32, 1, 0, 0, 0, 0, 0]
+    # Halves go to even, and what rounds up past 127 takes the next exponent.
+    @test bytes(group(1, 1 / 128, 3 / 128, -5 / 128, 7 / 128)) == [127, 64, 0, 2, -2, 4, 0, 0, 0]
+    @test bytes(group(1.9921875, 1)) == [-128, 64, 32, 0, 0, 0, 0, 0, 0]
+    @test bytes(group(-1.9921875, 1)) == [127, -128, 64, 0, 0, 0, 0, 0, 0]
+    # An outlier takes the others with it, and only those of its group.
+    x = group(1000, 1, 3, 100)
+    @test x[1:4, 1] == [1000, 0, 0, 96] && x isa AbstractMatrix{Float32}
+    @test all(iszero, group(1.0f-40, -0.0f0))
+    for v in (Inf32, -Inf32, NaN32, floatmax(BFloat16), reinterpret(Float32, 0x7fff0000))
+        x = group(1, v)
+        @test all(isnan, x[:, 1]) && all(iszero, x[:, 2:16])
+    end
+    # The mantissas reach -128, so the most negative number keeps its exponent.
+    x = group(2.0f0^125, -floatmax(BFloat16))
+    @test bytes(x) == [-2, 16, -128, 0, 0, 0, 0, 0, 0] && x[1:3, 1] == [2.0f0^125, -Inf32, 0]
+
+    # Every number is within half a unit of its group, and is where it was.
+    values = randn(Xoshiro(1), Float32, 32, 48)
+    for (D, v) in ((1, values), (2, permutedims(values)))
+        x = BFP16Array(v; dims = D)
+        @test size(x) == size(v) && size(parent(x)) == (144 * size(v, D) ÷ 8, size(v, 3 - D) ÷ 16)
+        peak = repeat(maximum(abs, reshape(D == 1 ? x : permutedims(x), 8, :); dims = 1); inner = (8, 1))
+        off = reshape(abs.(D == 1 ? x .- v : permutedims(x .- v)), 8, :)
+        @test all(off .<= 2.0f0 .^ exponent.(peak) ./ 128)
+        # Rounded numbers stay as they are, but for a group with the mantissa -128:
+        # that is a power of two, which takes the next exponent.
+        @test BFP16Array(x; dims = D) == x && BFP16Array(parent(x)) == x
+        @test typeof(x) === typeof(BFP16Array{D}(v))
+    end
+    @test BFP16Array(permutedims(values); dims = 2) == permutedims(BFP16Array(values; dims = 1))
+
+    @test_throws "a multiple of 8 numbers along dimension 2 and a multiple of 16" BFP16Array(zeros(8, 8); dims = 2)
+    @test_throws "a multiple of 8 numbers along dimension 1" BFP16Array(zeros(12, 16); dims = 1)
+    @test_throws "along dimension 1 or 2, not 3" BFP16Array(zeros(8, 16); dims = 3)
+    @test_throws MethodError BFP16Array(zeros(16); dims = 1)
+    @test_throws "pairs of blocks of 144 bytes" BFP16Array(zeros(IRON.BFP16{1}, 72, 1))
+    @test_throws BoundsError group(1)[9, 1]
+end
+
 @testset "MX blocks" begin
     ELEMENTS = (
         Microfloats.Float8_E4M3FN, Microfloats.Float8_E5M2, Float8_E4M3FN, Float8_E5M2,

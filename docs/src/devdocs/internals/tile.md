@@ -14,7 +14,7 @@ whole path.
 Modules = [IRON, IRON.NPUTile]
 Public = false
 Filter = Main.internal
-Pages = Main.sources("tile/language.jl", "tile/windows.jl", "tile/reductions.jl", "tile/search.jl", "tile/quantized.jl", "tile/integers.jl", "tile/strips.jl", "tile/dialect.jl", "tile/broadcasts.jl")
+Pages = Main.sources("tile/language.jl", "tile/windows.jl", "tile/reductions.jl", "tile/search.jl", "tile/quantized.jl", "tile/integers.jl", "tile/strips.jl", "tile/bfp16.jl", "tile/dialect.jl", "tile/broadcasts.jl")
 ```
 
 ## The analysis of the indices
@@ -32,7 +32,7 @@ Pages = Main.sources("tile/arguments.jl", "tile/analysis.jl", "tile/motion.jl")
 Modules = [IRON, IRON.NPUTile]
 Public = false
 Filter = Main.internal
-Pages = Main.sources("tile/lower.jl", "tile/repeats.jl", "tile/unroll.jl", "tile/layouts.jl")
+Pages = Main.sources("tile/lower.jl", "tile/conversions.jl", "tile/repeats.jl", "tile/unroll.jl", "tile/layouts.jl")
 ```
 
 ## The design and the launch

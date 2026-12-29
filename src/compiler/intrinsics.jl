@@ -388,7 +388,8 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vsrs), 
     # rounds. A core without an SRS that shifts sets it back (see
     # `emit_core_body!`).
     shift = lookup!(kc, block, ops[3])
-    (in_core(kc) && !is_zero_shift(kc, shift)) && (kc.core.shifts = true)
+    # Without a shift nothing is rounded.
+    is_zero_shift(kc, shift) || round_halves!(kc, :up)
     return push_result!(
         block,
         create_op(
@@ -737,6 +738,16 @@ end
 function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vmatmul), ops)
     length(ops) == 2 && return emit_block_product!(kc, block, T, ops...)
     ctx = kc.ctx
+    A, B = value_type(kc, ops[1]), value_type(kc, ops[2])
+    rounds_to_blocks(A) && kernel_error(
+        "`vmatmul` and `muladd` do not multiply $(latest_string(A)) by $(latest_string(B)): for this shape the \
+        vector unit rounds the factors to blocks of 8 numbers that share an exponent, \
+        and the result is off by about 1%. Multiply a Mat{4, 8, BFloat16} by a \
+        Mat{8, 4, BFloat16}, or use `muladd` of 16 lanes of Float32 widened from \
+        BFloat16, which is faster; both multiply exactly"
+    )
+    # `aiecc` makes every core with a product of `BFloat16` round halves to even.
+    eltype(A) <: AbstractFloat && round_halves!(kc, :even)
     # Each operand takes its matrix shape for the multiply. That shape is the
     # transpose of the `Mat` (see `matrix_type`), so `a * b` over the storage is
     # the contraction `b' * a'`, which yields `(a * b)'`: the operands are swapped
@@ -773,6 +784,11 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(vmatmul
         vector.shape_cast(product; result = mlir_type(ctx, T), location = loc(ctx)),
     )
 end
+
+# Whether the vector unit rounds the factors of `a * b`, with `a` of type `A`, to
+# blocks of 8 numbers that share an exponent (`bfp16ebs8`). It multiplies floats
+# so where `a` is 8x8, whatever the columns of `b`, and exactly where `a` has 4 rows.
+rounds_to_blocks(::Type{A}) where {A <: Mat} = size(A) == (8, 8) && eltype(A) <: AbstractFloat
 
 # The `aievec.shuffle` mode that transposes a `Mat`: its columns are the rows of what
 # the mode reads. The op is emitted directly: `convert-vector-to-aievec` matches no
