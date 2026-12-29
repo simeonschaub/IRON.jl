@@ -758,8 +758,8 @@ afterwards, and where `value` is computed in that part, as in
 
 nothing is copied at all. Some of the rows of `tile` are copied in vectors if
 they and the rows of `tile` are multiples of 16 bytes, 8 of `BFloat16`, or if they
-are the first ones and `tile` has a multiple of 64 bytes, as in
-`nt.insert(zeros(T, 32, 28), (1, 1), t)` for a `t` of 28 x 28, and
+are the first ones, the columns of `tile` are multiples of 64 bytes and `value` is one of
+16 bytes, as in `nt.insert(zeros(BFloat16, 32, 28), (1, 1), t)` for a `t` of 28 x 28, and
 otherwise an element at a time, 8 to 10 cycles each, which [`nt.report`](@ref) says.
 """
 @inline function insert(t::Tile{T}, index::NTuple{N, Integer}, value::Tile{T}) where {T, N}

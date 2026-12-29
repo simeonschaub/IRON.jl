@@ -201,21 +201,19 @@ end
 
 # The columns of a window as such pieces, in a tile whose columns one after the other are whole registers. A piece
 # lies in the register from element `low` on and, unless that is all of a column, the one that its last element is in.
+# These start where the window's first column does, which may be at no register of the tile: a load from there is
+# slower, as the compiler takes it apart.
 struct WindowPieces{T, MP, V <: Tile}
     columns::V
     row::Int
 end
 @inline function (w::WindowPieces{T, MP})(n::Int, ::Val{p}, ::Val{k}, ::Val{m}) where {T, MP, p, k, m}
     R = register_lanes(T)
-    if MP % R == 0
-        column, row = (n + p) * MP + 1, w.row + k
-    else
-        column, row = 1, (n + p) * MP + w.row + k
-    end
-    low = row & -R
-    first = vload(Vec{R, T}, w.columns, column + low)
-    last = MP == R ? first : vload(Vec{R, T}, w.columns, column + ((row + m - 1) & -R))
-    return vwindow(first, last, row - low)
+    at = (n + p) * MP + w.row + k
+    low = at & -R
+    first = vload(Vec{R, T}, w.columns, low + 1)
+    last = MP == R ? first : vload(Vec{R, T}, w.columns, ((at + m - 1) & -R) + 1)
+    return vwindow(first, last, at - low)
 end
 
 # The other way round: the columns of a tile that has no whole registers in a column to a tile that has.

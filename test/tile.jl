@@ -4675,15 +4675,20 @@ if npu_present()
         @testset "parts whose rows are no whole vectors" begin
             # Rows of a multiple of 8 elements, and of 12 and 20, an even number of them, are copied
             # a register at a time, and others an element at a time. The rows of a tile may be one register or more.
-            for (size, shape, starts) in (
-                        ((32, 12), (24, 8), ((1, 1), (6, 3), (9, 5))), ((32, 12), (8, 4), ((6, 3), (25, 9))), ((32, 12), (24, 6), ((6, 3),)),
-                        ((32, 12), (24, 1), ((9, 12),)), ((32, 12), (12, 8), ((6, 3), (21, 5))), ((32, 12), (20, 4), ((13, 9),)),
-                        ((64, 9), (40, 8), ((6, 2), (25, 1))), ((32, 12), (7, 6), ((6, 3),)), ((16, 12), (8, 4), ((6, 3),)),
-                        ((16, 12), (12, 8), ((1, 1), (4, 3))), ((8, 12), (4, 8), ((1, 1), (5, 5))),
+            # Its columns may start at no register in memory, which loads are then taken apart for.
+            for (T, size, shape, starts) in (
+                        (BFloat16, (32, 12), (24, 8), ((1, 1), (6, 3), (9, 5))), (BFloat16, (32, 12), (8, 4), ((6, 3), (25, 9))),
+                        (BFloat16, (32, 12), (24, 6), ((6, 3),)), (BFloat16, (32, 12), (24, 1), ((9, 12),)),
+                        (BFloat16, (32, 12), (12, 8), ((6, 3), (21, 5))), (BFloat16, (32, 12), (20, 4), ((13, 9),)),
+                        (BFloat16, (64, 9), (40, 8), ((6, 2), (25, 1))), (BFloat16, (32, 12), (7, 6), ((6, 3),)),
+                        (BFloat16, (16, 12), (8, 4), ((6, 3),)), (BFloat16, (16, 12), (12, 8), ((1, 1), (4, 3), (1, 2))),
+                        (BFloat16, (8, 12), (4, 8), ((1, 1), (5, 5), (2, 2))), (Int16, (16, 12), (12, 8), ((1, 2),)),
+                        (Int8, (32, 12), (24, 8), ((2, 2),)), (UInt8, (16, 12), (8, 8), ((1, 4),)),
+                        (Float32, (8, 12), (6, 8), ((1, 2),)), (Int32, (4, 12), (2, 8), ((2, 2),)),
                     ), first in starts
                 G = 4
-                X = BFloat16.(reshape(1:(prod(size) * G), size[1], :) .% 121)
-                x, y, z = NPUArray(X), (NPUArray{BFloat16}(undef, 1, prod(shape) * G) for _ in 1:2)...
+                X = T.(reshape(1:(prod(size) * G), size[1], :) .% 121)
+                x, y, z = NPUArray(X), (NPUArray{T}(undef, 1, prod(shape) * G) for _ in 1:2)...
                 quiet(() -> @npu grid = (G,) TileKernels.dense_part!(y, z, x, nt.Constant(first), nt.Constant(shape), nt.Constant(size)))
                 right = [vec(X[(first[1] - 1) .+ (1:shape[1]), (g * size[2] + first[2] - 1) .+ (1:shape[2])]) for g in 0:(G - 1)]
                 @test vec(Array(y)) == vec(Array(z)) == reduce(vcat, right)
@@ -4695,6 +4700,8 @@ if npu_present()
             for (T, M, U, N) in (
                     (BFloat16, 32, 28, 28), (BFloat16, 32, 12, 12), (BFloat16, 32, 7, 6), (BFloat16, 64, 40, 5), (BFloat16, 64, 34, 3),
                     (Float32, 16, 13, 4), (Int8, 64, 60, 3), (Int8, 128, 100, 5),
+                    # In whole registers, with what `U * N` leaves of the last one: 1, 2 or 3 quarters or nothing.
+                    (Int8, 64, 60, 4), (Int8, 128, 100, 4), (BFloat16, 64, 36, 2), (BFloat16, 32, 28, 8), (BFloat16, 32, 12, 2), (Float32, 32, 21, 4),
                 )
                 X = T.(rand(rng, -9:9, U, 4N))
                 y, x = NPUArray{T}(undef, M, 4N), NPUArray(X)
