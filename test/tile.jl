@@ -894,11 +894,23 @@ module TileKernels
         nt.store(y, (1, 1, 1, n), results)
         return nothing
     end
-    # Columns of each matrix, which the grid gives.
-    function columns_of_a_point!(y, x)
+    # Columns of each matrix, which the grid gives, in a tile that has them for `points` points.
+    function columns_of_a_point!(y, x, points)
         n = nt.bid(1)
         t = nt.load(x, (1, 1, 1, n), (16, 4, 6, 1))
-        nt.store(y, (1, 1, 1, n), nt.insert(zeros(BFloat16, 16, 16, 6, 1), (1, n, 1), t .+ BFloat16(1)))
+        nt.store(y, (1, 1, 1, n), nt.insert(zeros(BFloat16, 16, 4points, 6, 1), (1, n, 1), t .+ BFloat16(1)))
+        return nothing
+    end
+    # Columns of a matrix past its last one, which are in the memory of the next matrix.
+    function columns_past_the_end!(y, x, first)
+        t = nt.load(x, (1, 1, 1, nt.bid(1)), (32, 4, 3, 1))
+        nt.store(y, (1, 1, 1, nt.bid(1)), nt.extract(t, (1, first, 1, 1), (32, 2, 1, 1); step = (1, 1, 1, 1)))
+        return nothing
+    end
+    function counted_columns!(y, x)
+        n = nt.bid(1)
+        t = nt.load(x, (1, 1, 1, 1), (32, 4, 3, 1))
+        nt.store(y, (1, 1, 1, n), nt.extract(t, (1, n, 1, 1), (32, 2, 1, 1); step = (1, 1, 1, 1)))
         return nothing
     end
     # A part of `shape` from element `first` on, copied in the way that is used for it and an element at a time.
@@ -919,12 +931,6 @@ module TileKernels
             out = nt.insert(out, (block, 1), nt.extract(t, (U * (B - block) + 1, 1), (U, N); step = (1, 1)))
         end
         nt.store(y, (1, j), out)
-        return nothing
-    end
-    function columns_of_two_points!(y, x)
-        n = nt.bid(1)
-        t = nt.load(x, (1, 1, 1, n), (16, 4, 6, 1))
-        nt.store(y, (1, 1, 1, n), nt.insert(zeros(BFloat16, 16, 8, 6, 1), (1, n, 1), t .+ BFloat16(1)))
         return nothing
     end
     # The rows of a tile that all points load.
@@ -2205,9 +2211,9 @@ end
         # An odd number of neighbors, and a tile that is no whole registers, go an element at a time.
         @test steps(Float32, (6, 16), 1) == ([(:pairs, 1, 6, 16, 16), (:elements, 1, 3, 16, 16)], (1, 16))
         @test steps(Int8, (12, 4), 2) == ([(:elements, 12, 4, 1, 64)], (12, 1))
-        # Pieces of which a few are whole registers, if there are as many: three registers have the largest of four pairs.
+        # Pieces of which a few are whole registers: three registers have the largest of four pairs, and half a register what is left.
         @test steps(BFloat16, (2, 12, 2, 8), (1, 3)) == ([(:gathered, 24, 2, 8, 32), (:pairs, 1, 2, 96, 32)], (1, 12, 1, 8))
-        @test steps(BFloat16, (24, 2, 6), 2) == ([(:elements, 24, 2, 6, 32)], (24, 1, 6))
+        @test steps(BFloat16, (24, 2, 6), 2) == ([(:gathered, 24, 2, 6, 32)], (24, 1, 6))
         # A dimension that is named twice, has one element or is none of the tile's.
         @test steps(Float32, (32, 16, 1), (4, 3, 2, 2)) == ([(:slabs, 32, 16, 1, 16)], (32, 1, 1))
         reduced(T, shape, dims) = IRON.tile_kernel(
@@ -2270,7 +2276,7 @@ end
         sized = (; sizes = [(32, 128), (48, 16)], grid = (8,))
         @test IRON.plan_launch(moving; sized...) isa IRON.LaunchPlan
         @test occursin("of a tile of 48 in this launch", kernel_error(() -> IRON.plan_launch(moving; sizes = [(32, 256), (48, 16)], grid = (16,))))
-        @test occursin("the first row of the part of a tile", kernel_error(() -> compiled(TileKernels.rows_from_memory!, Float32, (32, 16, 16))))
+        @test occursin("the start in dimension 1 of the part of a tile", kernel_error(() -> compiled(TileKernels.rows_from_memory!, Float32, (32, 16, 16))))
         # As many rows at a time as fill a register, of the tile and of the result.
         function lanes_of(kernel)
             found = Int[]
@@ -2296,7 +2302,7 @@ end
         @test calls(half, IRON.vjoined) == 1 && calls(half, IRON.vwindow) == 1 && calls(half, IRON.vhalf) == 1
         quarter = compiled(TileKernels.larger_below!, Int8, (16, 16, 32))
         @test calls(quarter, IRON.vjoined) == 2 && calls(quarter, IRON.vwindow) == 1 && calls(quarter, IRON.vhalf) == 2
-        @test occursin("is not within a tile of 80 rows", kernel_error(() -> compiled(TileKernels.rows_past_the_end!, Float32, (64, 16, 16))))
+        @test occursin("has the elements 18 to 81 of dimension 1, which has 80", kernel_error(() -> compiled(TileKernels.rows_past_the_end!, Float32, (64, 16, 16))))
         # Broadcasts of parts that are inserted into a tile are computed there: the core keeps
         # no tile for a part, and here none at all, as the new tile is what is stored.
         kept() = (
@@ -2314,7 +2320,7 @@ end
         B2 = nt.TileArray{BFloat16, 2}
         sizes(shape, size) = (nt.Constant((6, 3)), nt.Constant(shape), nt.Constant(size))
         # An element at a time or a register at a time, by the number of rows, of columns and of rows of the tile.
-        for (shape, size, quick) in (((24, 8), (32, 12), true), ((12, 8), (32, 12), true), ((24, 6), (32, 12), false), ((20, 4), (32, 12), false), ((7, 6), (32, 12), false), ((8, 4), (16, 12), false))
+        for (shape, size, quick) in (((24, 8), (32, 12), true), ((12, 8), (32, 12), true), ((24, 6), (32, 12), true), ((24, 1), (32, 12), true), ((20, 4), (32, 12), true), ((20, 3), (32, 12), false), ((7, 6), (32, 12), false), ((8, 4), (16, 12), false))
             kernel = IRON.tile_kernel(TileKernels.dense_part!, Tuple{B2, B2, B2, map(typeof, sizes(shape, size))...})
             shifts = Ref(0)
             IRON.RegionIR.walk(op -> (IRON.called(kernel.ir, op) === IRON.vwindow && (shifts[] += 1); nothing), kernel.ir)
@@ -2331,7 +2337,7 @@ end
         @test kept(compiled(TileKernels.patches_of_images!, T4, T4, typeof(nt.Constant((32, 4, 2))))) == 0
         @test kept(compiled(TileKernels.two_halves!, T4, T4)) == 0
         @test kept(compiled(TileKernels.joined_rows!, T4, T4, T2, typeof(nt.Constant((16, 4, 3))))) == 0
-        point = compiled(TileKernels.columns_of_a_point!, T4, T4)
+        point = compiled(TileKernels.columns_of_a_point!, T4, T4, typeof(nt.Constant(4)))
         @test kept(point) == 0
         plan(n) = IRON.plan_launch(point; sizes = [(16, 16, 6, n), (16, 4, 6, n)], grid = (n,))
         @test plan(4) isa IRON.LaunchPlan && occursin("in this launch", kernel_error(() -> plan(5)))
@@ -2340,7 +2346,7 @@ end
         four(kernel, sizes) = IRON.plan_launch(kernel; sizes, grid = (2,), reach = IRON.grid_reach((2,)))
         rows_of_a_point = compiled(TileKernels.rows_of_a_point!, T2, T2)
         @test four(rows_of_a_point, [(32, 8), (64, 4)]) isa IRON.LaunchPlan
-        columns_of_two = compiled(TileKernels.columns_of_two_points!, T4, T4)
+        columns_of_two = compiled(TileKernels.columns_of_a_point!, T4, T4, typeof(nt.Constant(2)))
         @test occursin("in this launch", kernel_error(() -> four(columns_of_two, [(16, 8, 6, 2), (16, 4, 6, 2)])))
         # The cache of designs goes by the code, whose addresses have several terms here.
         images = [compiled(TileKernels.patches_of_images!, T4, T4, typeof(nt.Constant((32, 4, 2)))) for _ in 1:3]
@@ -2350,6 +2356,14 @@ end
         @test size_of((8, 2, 3), (8, 4, 3), 8) === nothing
         @test size_of((8, 2), (16, 2, 5), 8) == (; size = (8, 2), stride = 16)
         @test size_of((8, 2, 3), (16, 4, 3)) === nothing
+        # A part lies within each dimension of its tile, not only within its memory.
+        for (first, elements) in ((4, "4 to 5"), (0, "0 to 1"))
+            problem = kernel_error(() -> compiled(TileKernels.columns_past_the_end!, T4, T4, typeof(nt.Constant(first))))
+            @test occursin("has the elements $elements of dimension 2, which has 4", problem)
+        end
+        counted = compiled(TileKernels.counted_columns!, T4, T4)
+        planned(n) = IRON.plan_launch(counted; sizes = [(32, 2, 1, n), (32, 4, 3, 1)], grid = (n,))
+        @test planned(3) isa IRON.LaunchPlan && occursin("of a tile of 4 in this launch", kernel_error(() -> planned(4)))
         @test occursin("columns at one distance", kernel_error(() -> compiled(TileKernels.scattered_part!, T4, T4)))
         @test occursin("columns that follow each other", kernel_error(() -> compiled(TileKernels.scattered_columns!, T4, T4)))
         @test occursin("`reshape` them", kernel_error(() -> compiled(TileKernels.repeated_in_the_middle!, T4, T4)))
@@ -2371,6 +2385,9 @@ end
         @test all(how -> fills_of(how) == 1, (:last_column, :last_pass, :read))
         @test fills_of(:one_element) == 2       # a number is put there as a tile of one element
         @test fills(TileKernels.filled_up_to!, T2, T2, Int, typeof(nt.Constant((16, 8)))) == 1
+        # A tile of more dimensions than the parts that are inserted.
+        T4 = nt.TileArray{BFloat16, 4}
+        @test fills(TileKernels.patches_of_images!, T4, T4, typeof(nt.Constant((32, 4, 2)))) == 0
     end
 
     @testset "products of parts of tiles" begin
@@ -2870,6 +2887,13 @@ if npu_present()
         made = findfirst(contains("next = acc .+ Float32.(nt.load"), readlines(@__FILE__))
         @test occursin("made at $(@__FILE__):$made is copied", report) && !occursin("unknown line", report)
         @test occursin("is used after it is made, at $(@__FILE__):$(made + 1)", report)
+        # Elements that are copied one at a time: 12 rows of 16 bits are no multiple of 16 bytes, and 24 are.
+        turned(U) = (t = NPUArray{BFloat16}(undef, 4U, 32); sprint(io -> nt.report(io, TileKernels.turned_blocks!, t, t, nt.Constant((U, 4, 8)); grid = (4,))))
+        @test occursin("192 bytes, an element at a time", turned(12)) && !occursin("at a time", turned(24))
+        y, z, x = NPUArray{BFloat16}(undef, 1, 640), NPUArray{BFloat16}(undef, 1, 640), NPUArray{BFloat16}(undef, 32, 48)
+        report = sprint(io -> nt.report(io, TileKernels.dense_part!, y, z, x, nt.Constant((6, 3)), nt.Constant((20, 8)), nt.Constant((32, 12)); grid = (4,)))
+        # Only the second part is.
+        @test occursin("the kernel stores 160 elements one at a time", report) && count("one at a time", report) == 1
     end
 
     @testset "tile kernels on the NPU" begin
@@ -3135,9 +3159,9 @@ if npu_present()
         end
 
         @testset "parts whose rows are no whole vectors" begin
-            # Rows of 24 and 8 elements, four of them or a multiple, and of 12, 20 and 40, eight of them, are
-            # copied a register at a time, and others an element at a time. The rows of a tile may be one register or more.
-            for (size, shape) in (((32, 12), (24, 8)), ((32, 12), (8, 4)), ((32, 12), (24, 6)), ((32, 12), (12, 8)), ((32, 12), (20, 8)), ((32, 12), (20, 4)), ((64, 9), (40, 8)), ((64, 9), (24, 4)), ((32, 12), (7, 6)), ((16, 12), (8, 4))),
+            # Rows of a multiple of 8 elements, and of 12 and 20, an even number of them, are copied
+            # a register at a time, and others an element at a time. The rows of a tile may be one register or more.
+            for (size, shape) in (((32, 12), (24, 8)), ((32, 12), (8, 4)), ((32, 12), (24, 6)), ((32, 12), (24, 1)), ((32, 12), (12, 8)), ((32, 12), (20, 8)), ((32, 12), (20, 4)), ((64, 9), (40, 8)), ((64, 9), (24, 4)), ((32, 12), (7, 6)), ((16, 12), (8, 4))),
                     first in ((1, 1), (6, 3), (size[1] - shape[1] + 1, size[2] - shape[2] + 1))
                 first[1] + shape[1] - 1 <= size[1] && first[2] + shape[2] - 1 <= size[2] || continue
                 G = 4
@@ -3270,7 +3294,7 @@ if npu_present()
             quiet(() -> @npu grid = (4,) TileKernels.joined_rows!(y, x, numbers, nt.Constant((16, 4, 3))))
             @test Array(y) == repeat(2 .* X .+ reshape(b, 1, 1, 6, 1), 1, 3, 1, 1)
             y = NPUArray{BFloat16}(undef, 16, 16, 6, 4)
-            quiet(() -> @npu grid = (4,) TileKernels.columns_of_a_point!(y, x))
+            quiet(() -> @npu grid = (4,) TileKernels.columns_of_a_point!(y, x, nt.Constant(4)))
             @test all(n -> Array(y)[:, (4n - 3):(4n), :, n] == X[:, :, :, n] .+ 1, 1:4)
             y = NPUArray{BFloat16}(undef, 16, 8, 6, 4)
             quiet(() -> @npu grid = (4,) TileKernels.two_halves!(y, x))

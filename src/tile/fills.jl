@@ -23,7 +23,7 @@ end
 mutable struct FillWalk
     const ir::RegionIR.IR
     const visited::Set{RegionIR.Op}         # what is done to filled tiles, and what is around it
-    const dropped::Set{RegionIR.Op}         # the fills that were met
+    const met::Set{RegionIR.Op}             # the fills
     const read::Set{RegionIR.Op}            # those of which an element may be read
     left::Int
 end
@@ -77,7 +77,7 @@ function drop_fills!(ir::RegionIR.IR)
     walk = FillWalk(ir, visited, Set{RegionIR.Op}(), Set{RegionIR.Op}(), MOST_PASSES)
     walk_fills!(walk, RegionIR.ROOT, Dict{Any, Any}())
     walk.left > 0 || return 0
-    unread = setdiff(walk.dropped, walk.read)
+    unread = filter(op -> op in walk.met && !(op in walk.read), fills)
     foreach(op -> RegionIR.replace!(ir, op, k"nputile.tile"), unread)
     return length(unread)
 end
@@ -115,11 +115,11 @@ function walk_fills!(w::FillWalk, region::RegionIR.Region, known)
         w.left -= 1
         k, results = RegionIR.kind(ir, op), RegionIR.results(ir, op)
         if k == k"nputile.tile"
-            push!(w.dropped, op)
+            push!(w.met, op)
             known[only(results)] = FilledTile(falses(size(RegionIR.type(ir, only(results)))), [op])
         elseif k == k"nputile.insert" || k == k"nputile.extract"
             tile, inserted = RegionIR.operand(ir, op, :tile), k == k"nputile.insert" ? RegionIR.operand(ir, op, :value) : nothing
-            shape = size(RegionIR.type(ir, something(inserted, only(results))))
+            shape = part_size(RegionIR.type(ir, something(inserted, only(results))), RegionIR.type(ir, tile))
             index = map(o -> known_number(ir, known, o), RegionIR.operands(ir, op, :index))
             part = all(i -> i isa Integer, index) ? Tuple(((i - 1) * n + 1):(i * n) for (i, n) in zip(index, shape)) : nothing
             whole = size(RegionIR.type(ir, tile))

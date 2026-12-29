@@ -2,14 +2,13 @@
 # rows that a stencil reads above and below its own. `nt.extract(tile, index,
 # shape; step)` gives one.
 #
-# A window is not a tile of its own. It is the memory of its tile from the
-# start of the vector that its first element is in up to the end of its last
-# column, as one flat view, with what it takes to find its elements there.
-# A broadcast reads it a vector at a time: where the window starts between two
+# A window is not a tile of its own. It is the columns of its tile that it is
+# in, as one flat view, and the number of rows before its first one. A
+# broadcast reads it a vector at a time: where the window starts between two
 # vectors of its tile, both are loaded and their lanes shifted (`vwindow`).
 # The view is what the planner of a core sees, so a tile that a window is
-# read from is kept as long as the window is used, and a launch checks that
-# a window at a computed column lies within its tile.
+# read from is kept as long as the window is used. That a window lies within
+# its tile is checked for each dimension (`part_start`).
 
 """
     Window{T, S, MP, V}
@@ -45,22 +44,23 @@ register_lanes(::Type{T}) where {T} = 512 ÷ (8 * sizeof(T))
     check_part(Val(:step), Val(dims), Val(shape), Val(N))
     all(>(0), step) || throw(KernelError("the `step` of a part of a tile is positive, not $step"))
     MP, columns = dims[1], prod(Base.tail(shape))
-    first_column = column_of(Base.tail(index), Base.tail(step), Base.tail(dims))
+    first_column = elements_before(Base.tail(index), Base.tail(shape), Base.tail(step), Base.tail(dims), Val(2))
     view = tile_view(Tile{T, Tuple{columns * MP}}, t, first_column * MP)
-    row = window_row((index[1] - 1) * step[1], Val(shape[1]), Val(MP))
+    row = part_start((index[1] - 1) * step[1], Val(shape[1]), Val(MP), Val(1))
     return Window{T, Tuple{shape...}, MP, typeof(view)}(view, row)
 end
 
-# The column (0-based) that a part starts at, of `index`, `step` and `dims` without the rows.
-@inline column_of(::Tuple{}, ::Tuple{}, ::Tuple) = 0
-@inline column_of(index::Tuple, step::Tuple, dims::Tuple) =
-    (first(index) - 1) * first(step) + first(dims) * column_of(Base.tail(index), Base.tail(step), Base.tail(dims))
+# The elements before a part in the memory of its tile, or the columns before it, for the dimensions from `d` on.
+@inline elements_before(::Tuple{}, ::Tuple{}, ::Tuple{}, ::Tuple, ::Val) = 0
+@inline elements_before(index::Tuple, shape::Tuple, step::Tuple, dims::Tuple, ::Val{d}) where {d} =
+    part_start((first(index) - 1) * first(step), Val(first(shape)), Val(first(dims)), Val(d)) +
+    first(dims) * elements_before(Base.tail(index), Base.tail(shape), Base.tail(step), Base.tail(dims), Val(d + 1))
 
-# window_row(row, Val(M), Val(MP)) -> row
+# part_start(start, Val(n), Val(of), Val(d)) -> start
 #
-# `row`, from which on `M` rows are within a tile of `MP`: a constant is checked when the
-# kernel is compiled, and one that depends on the grid or on the counter of a loop by a launch.
-@intrinsic window_row(row::Int, rows::Val, of::Val)::Int
+# `start`, after which `n` elements are within dimension `d` of a tile, which has `of`: a constant is checked when
+# the kernel is compiled, and one that depends on the grid or on the counter of a loop by a launch.
+@intrinsic part_start(start::Int, n::Val, of::Val, d::Val)::Int
 
 Base.Broadcast.BroadcastStyle(::Type{<:Window}) = TileStyle()
 Base.Broadcast.broadcastable(w::Window) = w
@@ -73,11 +73,11 @@ matrix_shape(::Type{<:Window{T, Tuple{M, N}}}) where {T, M, N} = (M, N)
 @inline with_shape(w::Window{T, S, MP, V}, ::Type{D}) where {T, S, MP, V, D} = Window{T, D, MP, V}(w.columns, w.row)
 
 """
-    PlacedWindow{A, MP, V}
+    PlacedWindow{T, A, MP, One, V}
 
-A [`Window`](@ref) for a loop that takes vectors of `A` lanes from memory: its rows start `shift` lanes
-into the vector from row `low` of the tile on (from 0), and `high` is the row that the vector after it
-starts at, or the same row for a shift of 0. They are computed once, before the loop.
+A [`Window`](@ref) of one column (`One`) or several, for a loop that takes vectors of `A` lanes from memory:
+its rows start `shift` lanes into the vector from row `low` of the tile on (from 0), and `high` is the row
+that the vector after it starts at, or the same row for a shift of 0. They are computed once, before the loop.
 """
 struct PlacedWindow{T, A, MP, One, V <: Tile}
     columns::V
@@ -133,21 +133,36 @@ end
 
 # --- pieces that are no whole vectors, one after the other ------------------------------------
 
-# Whether `gather!` can put `N` pieces of `S` elements of `T` one after the other: so many of them
-# (at most `GATHERED_PIECES`) are whole registers, and `N` is a multiple of that number.
+# Whether `gather!` can put `N` pieces of `S` elements of `T` one after the other: some of them, at most
+# `GATHERED_PIECES`, are whole registers, and what is left after these is a multiple of 16 bytes, the least
+# that a core stores.
 const GATHERED_PIECES = 8
 pieces_in_registers(::Type{T}, S::Int) where {T} = register_lanes(T) ÷ gcd(S, register_lanes(T))
-gathers(::Type{T}, S::Int, N::Int) where {T} = pieces_in_registers(T, S) <= GATHERED_PIECES && N % pieces_in_registers(T, S) == 0
+gathers(::Type{T}, S::Int, N::Int) where {T} = pieces_in_registers(T, S) <= GATHERED_PIECES && S * N * sizeof(T) % 16 == 0
 
 """
     gather!(to, pieces, Val(S), Val(N))
 
-Store `N` pieces of `S` elements into `to`, one after the other, in whole registers only:
-`pieces(n, Val(p), Val(k), Val(m))` is a register whose first `m` lanes are the elements from
-`k` (from 0) on of piece `n + p`, and `n` is a multiple of `pieces_in_registers`.
+Store `N` pieces of `S` elements into `to`, one after the other, in whole registers and what is left
+at the end in parts of one: `pieces(n, Val(p), Val(k), Val(m))` is a register whose first `m` lanes are the
+elements from `k` (from 0) on of piece `n + p`, and `n` is a multiple of `pieces_in_registers`.
 """
 @generated function gather!(to::Tile{T}, pieces::P, ::Val{S}, ::Val{N}) where {T, P, S, N}
-    R, G = register_lanes(T), pieces_in_registers(T, S)
+    G = pieces_in_registers(T, S)
+    whole = N - N % G
+    return quote
+        Base.@_inline_meta
+        flat = tile_view(Tile{T, Tuple{$(S * N)}}, to, 0)
+        for n in 0:$G:$(whole - 1)
+            $(gathered(T, S, G))
+        end
+        $(whole == N ? nothing : :(n = $whole; $(gathered(T, S, N - whole))))
+        return nothing
+    end
+end
+# The code that stores `G` pieces from piece `n` on.
+function gathered(::Type{T}, S::Int, G::Int) where {T}
+    R = register_lanes(T)
     parts = [(p, k, min(R, S - k)) for p in 0:(G - 1) for k in 0:R:(S - 1)]
     code = Expr(:block)
     names = [Symbol(:part_, p, :_, k) for (p, k, _) in parts]
@@ -169,14 +184,14 @@ Store `N` pieces of `S` elements into `to`, one after the other, in whole regist
             held == 0 || push!(code.args, :(rest = $(m == R ? name : :(vwindow($name, $name, $m)))))
         end
     end
-    return quote
-        Base.@_inline_meta
-        flat = tile_view(Tile{T, Tuple{$(S * N)}}, to, 0)
-        for n in 0:$G:$(N - 1)
-            $code
-        end
-        return nothing
+    # What is left, as a half and a quarter of a register.
+    for L in (R ÷ 2, R ÷ 4)
+        held & L == 0 && continue
+        push!(code.args, :(vstore!(lower_lanes(vwindow(rest, rest, $(R - held)), Val($L)), flat, n * S + $(stored + 1))))
+        stored += L
+        held -= L
     end
+    return code
 end
 
 # The columns of a window as such pieces, in a tile whose columns are whole registers. A piece lies
@@ -216,33 +231,22 @@ end
     return to
 end
 @inline copied(t) = t
-@inline store(a::TileArray, index, w::Window; options...) = store(a, index, copied(w); options...)
-@inline store(a::TiledView, index, w::Window; options...) = store(a, index, copied(w); options...)
+const TileOrWindow = Union{Tile, Window}
+@inline store(a::Union{TileArray, TiledView}, index, w::Window; options...) = store(a, index, copied(w); options...)
 @inline insert(t::Tile, index::Tuple, w::Window) = insert(t, index, copied(w))
 @inline extract(w::Window, index::Tuple, shape::Tuple; step = nothing) = extract(copied(w), index, shape; step)
-const TileOrWindow = Union{Tile, Window}
 @inline Base.muladd(a::Window, b::TileOrWindow, c::TileOrWindow) = muladd(copied(a), copied(b), copied(c))
 @inline Base.muladd(a::Tile, b::Window, c::TileOrWindow) = muladd(a, copied(b), copied(c))
 @inline Base.muladd(a::Tile, b::Tile, c::Window) = muladd(a, b, copied(c))
-@inline Base.:*(a::Window, b::TileOrWindow) = copied(a) * copied(b)
-@inline Base.:*(a::Tile, b::Window) = a * copied(b)
-@inline Base.:*(w::Window, s::Number) = w .* s
-@inline Base.:*(s::Number, w::Window) = s .* w
-@inline Base.:/(w::Window, s::Number) = w ./ s
-@inline Base.:-(w::Window) = -copied(w)
-for op in (:+, :-)
+for op in (:+, :-, :*)
     @eval @inline Base.$op(a::Window, b::TileOrWindow) = $op(copied(a), copied(b))
     @eval @inline Base.$op(a::Tile, b::Window) = $op(a, copied(b))
 end
-@inline Base.getindex(w::Window, I::Int...) = copied(w)[I...]
-@inline Base.copy(w::Window) = copied(w)
-@inline Base.reshape(w::Window, dims::Union{Int, Colon}...) = reshape(copied(w), dims...)
-@inline Base.reshape(w::Window, dims::Tuple{Vararg{Union{Int, Colon}}}) = reshape(copied(w), dims...)
-for f in (:transpose, :adjoint, :permutedims)
-    @eval @inline Base.$f(w::Window) = $f(copied(w))
-end
-for f in (:sum, :maximum, :minimum, :argmin, :argmax, :findmin, :findmax)
-    @eval @inline Base.$f(w::Window; options...) = $f(copied(w); options...)
-end
+@inline Base.:*(w::Window, s::Number) = w .* s
+@inline Base.:*(s::Number, w::Window) = s .* w
+@inline Base.:/(w::Window, s::Number) = w ./ s
 @inline Base.map(f::F, w::Window, rest::TileOrWindow...) where {F} = f.(w, rest...)
-@inline Base.permutedims(w::Window, perm) = permutedims(copied(w), perm)
+@inline Base.copy(w::Window) = copied(w)
+for f in (:-, :getindex, :reshape, :transpose, :adjoint, :permutedims, :sum, :maximum, :minimum, :argmin, :argmax, :findmin, :findmax)
+    @eval @inline Base.$f(w::Window, args...; options...) = $f(copied(w), args...; options...)
+end

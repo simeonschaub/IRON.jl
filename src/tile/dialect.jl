@@ -279,13 +279,17 @@ function convert_calls!(ir::RegionIR.IR)
             RegionIR.replace!(ir, op, k"nputile.insert", args...)
         elseif f === tile_copy
             RegionIR.replace!(ir, op, k"nputile.copy", args[1])
-        elseif f === window_row
-            row, rows, of = (constant_operand(ir, a) for a in args)
-            row isa Int || return       # checked by a launch (see `check_views`)
-            0 <= row && row + val_of(rows) <= val_of(of) || throw(
-                KernelError("the part of $(val_of(rows)) rows after row $row at $(kernel_line(ir, op)) is not within a tile of $(val_of(of)) rows")
+        elseif f === part_start
+            start = constant_operand(ir, args[1])
+            start isa Int || return     # checked by a launch (see `check_views`)
+            n, of, d = (val_of(constant_operand(ir, a)) for a in args[2:4])
+            0 <= start && start + n <= of || throw(
+                KernelError(
+                    "the part of a tile at $(kernel_line(ir, op)) is not within the tile: it has the elements \
+                    $(start + 1) to $(start + n) of dimension $d, which has $of"
+                )
             )
-            RegionIR.replace_uses!(ir, RegionIR.result(ir, op) => RegionIR.Literal(row))
+            RegionIR.replace_uses!(ir, RegionIR.result(ir, op) => RegionIR.Literal(start))
         elseif f === tile_moved
             RegionIR.replace!(ir, op, k"nputile.move", args...)
         end

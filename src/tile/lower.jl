@@ -122,7 +122,7 @@ function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(constan
     return lookup!(kc, block, Int32(shift))
 end
 
-emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(window_row), ops) = lookup!(kc, block, ops[1])
+emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(part_start), ops) = lookup!(kc, block, ops[1])
 
 function emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(tile_view), ops)
     S = value_type(kc, ops[2])
@@ -1450,6 +1450,12 @@ function core_pool(plans)
     return pool
 end
 
+# The tile `T` and a part `V` of it that is not contiguous as matrices with the columns of the part.
+function inserted_matrices(@nospecialize(V), @nospecialize(T))
+    part, E = part_matrix(V, T), eltype(T)
+    return Tile{E, Tuple{part.stride, length(T) ÷ part.stride}}, Tile{E, Tuple{part.size...}}
+end
+
 # The lanes of the vectors that the matrix `V` is copied with to a part of the matrix `T`: all columns of
 # the part start at a multiple of that, as the part starts at a multiple of its own rows in a column.
 # The core loads and stores 16 bytes and more at a time; with fewer it copies single elements.
@@ -1622,9 +1628,7 @@ function emit_tile_op!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
                 emit_helper!(kc, block, copyto!, V => emit_view!(kc, block, V, into, offset), V => lookup!(kc, block, value))
             else
                 # Both as matrices with the columns of the part.
-                part = part_matrix(V, T)
-                E = eltype(T)
-                TM, VM = Tile{E, Tuple{part.stride, length(T) ÷ part.stride}}, Tile{E, Tuple{part.size...}}
+                TM, VM = inserted_matrices(V, T)
                 as(M, D, x) = M === D ? x : emit_view!(kc, block, M, x, 0)
                 emit_helper!(
                     kc, block, copy_part!, TM => as(TM, T, into), VM => as(VM, V, lookup!(kc, block, value)),

@@ -20,6 +20,23 @@ import NNlib
 using NNlib: relu, conv, maxpool
 
 """
+    patches_of(image, (width, rows), (KW, KH, Cin), first_row)
+
+The element of the tile `image` that each element of a kernel meets at each position, for the
+`width x rows` positions from row `first_row` on: a row for each position, and a column for each
+element of a kernel. For one element of a kernel that is a part of the image, `width x rows` from that
+element on. `NNlib.conv` turns its kernels round, so the last element of a kernel is the first of the image.
+"""
+@inline function patches_of(image, (width, rows), (KW, KH, Cin), first_row)
+    patches = zeros(BFloat16, width, rows, KW, KH, Cin)
+    for ci in 1:Cin, kh in 1:KH, kw in 1:KW
+        part = nt.extract(image, (KW - kw + 1, KH - kh + first_row, ci), (width, rows, 1); step = (1, 1, 1))
+        patches = nt.insert(patches, (1, 1, kw, kh, ci), part)
+    end
+    return reshape(patches, width * rows, :)
+end
+
+"""
     conv_patches!(y, w, x, sizes)
 
 The convolution of the images `x` (`W x H x Cin x N`) with the kernels `w` (`KW x KH x Cin x C`)
@@ -28,32 +45,21 @@ as one product of tiles, for `sizes = (W, H, Cin, KW, KH, C, B)`. The result `y`
 
 - The rows of the image are loaded with zeros behind them up to a multiple of 32, a vector register:
   the memory tiles add these. A part of such rows is copied a register at a time (see `nt.extract`).
-- `patches` has the element of the image that each element of a kernel meets at each position. For
-  one element of a kernel that is a part of the image, `width x rows` from that element on.
-  `NNlib.conv` turns its kernels round, so the last element of a kernel is the first of the image.
-- A core has `1 / B` of the rows at a time, so that `patches` fits its memory.
+- A core has `1 / B` of the rows at a time, so that the patches fit its memory.
 """
 function conv_patches!(y, w, x, sizes)
     W, H, Cin, KW, KH, C, B = sizes
     width = W - KW + 1
-    # A block has `1 / B` of the rows, which `B` divides.
-    rows = (H - KH + 1) ÷ B
+    rows = (H - KH + 1) ÷ B             # of a block, which `B` divides
     padded = 32 * cld(W, 32)            # the width of the image with its zeros
     n = nt.bid(1)
     image = nt.load(x, (1, 1, 1, n), (padded, H, Cin, 1))
     weights = nt.load(w, (1, 1, 1, 1), (KW, KH, Cin, C))
-    results = zeros(BFloat16, width, rows * B, C, 1)
     for block in 1:B
-        patches = zeros(BFloat16, width, rows, KW, KH, Cin)
-        for ci in 1:Cin, kh in 1:KH, kw in 1:KW
-            first_position = (KW - kw + 1, KH - kh + 1 + (block - 1) * rows, ci)
-            part = nt.extract(image, first_position, (width, rows, 1); step = (1, 1, 1))
-            patches = nt.insert(patches, (1, 1, kw, kh, ci), part)
-        end
-        products = muladd(reshape(patches, width * rows, :), reshape(weights, :, C), zeros(Float32, width * rows, C))
-        results = nt.insert(results, (1, block, 1, 1), BFloat16.(reshape(products, width, rows, C)))
+        patches = patches_of(image, (width, rows), (KW, KH, Cin), (block - 1) * rows + 1)
+        products = muladd(patches, reshape(weights, :, C), zeros(Float32, width * rows, C))
+        nt.store(y, (1, block, 1, n), BFloat16.(reshape(products, width, rows, C, 1)))
     end
-    nt.store(y, (1, 1, 1, n), results)
     return nothing
 end
 nt.memory_tile_padding(::typeof(conv_patches!)) = true
@@ -82,17 +88,14 @@ and a bias `b` (`1 x C`), `relu`, and a max pooling of `window x window`, as one
 
 - The rows of the image are loaded with zeros behind them up to a multiple of 32, a vector register:
   the memory tiles add these. A part of such rows is copied a register at a time (see `nt.extract`).
-- `patches` has the element of the image that each element of a kernel meets at each position. For
-  one element of a kernel that is a part of the image, `width x rows` from that element on.
-  `NNlib.conv` turns its kernels round, so the last element of a kernel is the first of the image.
 - `relu` comes after the pooling, on a part of the elements, as it commutes with `max`.
-- A core has `1 / B` of the rows at a time, so that `patches` fits its memory. `B` is as small as that allows,
+- A core has `1 / B` of the rows at a time, so that the patches fit its memory. `B` is as small as that allows,
   and such that the results of a block and a channel, `PW x PH`, fill vectors of 16: to 32 channels of
   28 x 28 images a launch takes 0.27 ms with 48 results a block (`B = 3`), and 0.47 ms with 24 (`B = 6`).
 """
 function conv_pooled!(y, w, b, x, sizes)
     W, H, Cin, KW, KH, C, window, B = sizes
-    # As `maxpool`, only whole windows. A block has `1 / B` of the rows of them.
+    # As `maxpool`, only whole windows. `B` divides the rows of them.
     width = window * ((W - KW + 1) ÷ window)
     rows = window * ((H - KH + 1) ÷ window) ÷ B
     padded = 32 * cld(W, 32)            # the width of the image with its zeros
@@ -101,20 +104,13 @@ function conv_pooled!(y, w, b, x, sizes)
     image = nt.load(x, (1, 1, 1, n), (padded, H, Cin, 1))
     weights = nt.load(w, (1, 1, 1, 1), (KW, KH, Cin, C))
     bias = nt.load(b, (1, 1), (1, C))
-    pooled = zeros(BFloat16, PW, PH * B, C, 1)
     for block in 1:B
-        patches = zeros(BFloat16, width, rows, KW, KH, Cin)
-        for ci in 1:Cin, kh in 1:KH, kw in 1:KW
-            first_position = (KW - kw + 1, KH - kh + 1 + (block - 1) * rows, ci)
-            part = nt.extract(image, first_position, (width, rows, 1); step = (1, 1, 1))
-            patches = nt.insert(patches, (1, 1, kw, kh, ci), part)
-        end
-        products = muladd(reshape(patches, width * rows, :), reshape(weights, :, C), zeros(Float32, width * rows, C))
+        patches = patches_of(image, (width, rows), (KW, KH, Cin), (block - 1) * rows + 1)
+        products = muladd(patches, reshape(weights, :, C), zeros(Float32, width * rows, C))
         sums = BFloat16.(products .+ bias)
         largest = maximum(reshape(sums, window, PW, window, PH, C); dims = (1, 3))
-        pooled = nt.insert(pooled, (1, block, 1, 1), relu.(reshape(largest, PW, PH, C)))
+        nt.store(y, (1, block, 1, n), relu.(reshape(largest, PW, PH, C, 1)))
     end
-    nt.store(y, (1, 1, 1, n), pooled)
     return nothing
 end
 nt.memory_tile_padding(::typeof(conv_pooled!)) = true

@@ -611,7 +611,8 @@ function holder(ir::RegionIR.IR, ops::Vector{RegionIR.Op}, op::RegionIR.Op)
 end
 
 # Whether the integer `x` is a sum of constant multiples of `nt.bid`s, loop counters and arguments
-# of the kernel: a launch can check a view that starts there.
+# of the kernel: a launch can check a view that starts there. `affine` finds the same sums once a kernel
+# is read, and has to find every one that this does.
 function is_counted(ir::RegionIR.IR, @nospecialize(x))
     (x isa Int || constant_operand(ir, x) isa Int) && return true
     x isa RegionIR.Value || return false

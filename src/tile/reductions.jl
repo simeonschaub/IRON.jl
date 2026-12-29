@@ -18,8 +18,8 @@
 #   an even number: a shuffle of each two registers puts every other piece
 #   into one vector, and the two vectors are combined (`reduce_pairs`). A
 #   power of two takes that many rounds.
-# - Pieces of another size, as 24 elements of 16 bits, if a few of the results are
-#   whole registers: the pieces are taken out of the registers they lie in and
+# - Pieces of another size, as 24 elements of 16 bits, where `gather!` can store the
+#   results: the pieces are taken out of the registers they lie in and
 #   combined, and the results put one after the other (`reduce_gathered`).
 # - Anything else: the elements are copied one at a time to where they are
 #   whole vectors apart (`reduce_elements`), 8 to 10 cycles each.
@@ -70,7 +70,7 @@ function reduction_steps(@nospecialize(T), shape::Dims, dims)
             elseif iseven(K) && R % 2S == 0 && held >= R * cld(S * K * O, R)
                 push!(steps, (:pairs, S, K, O, R))
                 K ÷= 2
-            elseif S > 1 && gathers(T, S, O)
+            elseif S > 1 && gathers(T, S, O) && held >= R * cld(S * K * O, R)
                 push!(steps, (:gathered, S, K, O, R))
                 K = 1
             else
@@ -173,7 +173,7 @@ end
 end
 @inline paired(op::F, a::Vec, b::Vec, (low, high)) where {F} = combined(op, vshuffled(a, b, low), vshuffled(a, b, high))
 
-# `K` pieces of `S` elements to one, `O` times, where a few of the results are whole registers.
+# `K` pieces of `S` elements to one, `O` times, where `gather!` can store the results.
 @inline function reduce_gathered(op::F, from::Tile{T}, ::Val{S}, ::Val{K}, ::Val{O}, ::Val) where {F, T, S, K, O}
     to = registers_tile(T, S * O)
     gather!(to, CombinedPieces{S, K, F, typeof(from)}(op, from), Val(S), Val(O))

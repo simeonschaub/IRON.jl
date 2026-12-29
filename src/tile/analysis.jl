@@ -330,7 +330,7 @@ function affine_value(r::KernelReader, v::RegionIR.Value)
         return a isa String ? a : a * -1
     elseif f in WIDENINGS
         return affine(r, args[end])
-    elseif f === window_row
+    elseif f === part_start
         return affine(r, args[1])
     end
     return "the result of `$(latest_string(f))`"
@@ -684,15 +684,16 @@ function tile_kernel(@nospecialize(f), @nospecialize(argtypes); splice = nothing
             # A constant offset is checked as the core is compiled.
             (offset isa Affine && !is_constant(offset) && T isa DataType && T <: Tile && S isa DataType && S <: Tile) &&
                 push!(views, TileView(offset, length(T), length(S), kernel_line(ir, op)))
-        elseif called(ir, op) === window_row
-            row, rows, of = collect(Any, RegionIR.operands(ir, op, :args))
-            offset = affine(reader, row)
+        elseif called(ir, op) === part_start
+            args = collect(Any, RegionIR.operands(ir, op, :args))
+            n, of, d = (val_of(constant_operand(ir, a)) for a in args[2:4])
+            offset = affine(reader, args[1])
             if offset isa Affine
-                push!(views, TileView(offset, val_of(constant_operand(ir, rows)), val_of(constant_operand(ir, of)), kernel_line(ir, op); read = true))
+                push!(views, TileView(offset, n, of, kernel_line(ir, op); read = true))
             else
                 push!(
                     reader.problems,
-                    "the first row of the part of a tile at $(kernel_line(ir, op)) is $offset: it is a sum of constant multiples of \
+                    "the start in dimension $d of the part of a tile at $(kernel_line(ir, op)) is $offset: it is a sum of constant multiples of \
                     `nt.bid`s, loop counters and values known when the launch starts, so that a launch checks that the part lies \
                     within its tile",
                 )

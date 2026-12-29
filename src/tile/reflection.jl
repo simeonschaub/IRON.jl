@@ -81,7 +81,7 @@ that `@npu program(args...)` runs: every load and store with the tiles it
 moves, as derived from its indices; the stream of a core each is on, and
 whether a core uses the tile where it arrives or keeps a copy; the memory of a
 core; every tile that a function such as `muladd` copies, because what it is
-computed from is used afterwards; and with `program = true`, the program memory its code takes, for which
+computed from is used afterwards; the elements that it copies one at a time; and with `program = true`, the program memory its code takes, for which
 the design is built. [`@device_code_tiles`](@ref) is the same for a call that
 is written as for `@npu`.
 """
@@ -214,7 +214,14 @@ function describe_copies(io::IO, core::CorePlan)
         T = RegionIR.type(ir, RegionIR.operand(ir, op, :value))
         println(
             io, "  the part of ", join(size(T), "x"), " of ", eltype(T), " inserted at ", kernel_line(ir, op),
-            " is copied, ", sizeof(T), " bytes: it is not computed where it is in the tile",
+            " is copied, ", sizeof(T), " bytes", copied_in_vectors(T, RegionIR.type(ir, RegionIR.result(ir, op))) ? "" : ", an element at a time",
+            ": it is not computed where it is in the tile",
+        )
+    end
+    for (line, count) in elements_by_line(ir)
+        println(
+            io, "  the kernel stores ", count, " elements one at a time at ", line, ", 8 to 10 cycles each: parts of a tile are copied \
+            in vectors if their rows are a multiple of 16 bytes and those of the tile one of 64 bytes",
         )
     end
     # The fills that `drop_fills!` has left.
@@ -224,6 +231,34 @@ function describe_copies(io::IO, core::CorePlan)
         println(io, "  the tile of ", join(size(T), "x"), " of ", eltype(T), " made at ", kernel_line(ir, op), " is filled, ", sizeof(T), " bytes")
     end
     return nothing
+end
+
+# Whether the part `V` of the tile `T` that an `nt.insert` copies is copied in vectors.
+copied_in_vectors(@nospecialize(V), @nospecialize(T)) = contiguous(size(V), size(T)) || part_lanes(inserted_matrices(V, T)...) > 1
+
+# The elements that loops store one at a time for a grid point, for each line of the kernel. A loop
+# whose range is known at launch only counts as one iteration.
+function elements_by_line(ir::RegionIR.IR)
+    found = Pair{String, Int}[]
+    function count!(region, passes)
+        for op in RegionIR.ops(ir, region)
+            if called(ir, op) === Base.setindex! && passes > 1
+                line = kernel_line(ir, op)
+                i = findfirst(p -> first(p) == line, found)
+                i === nothing ? push!(found, line => passes) : (found[i] = line => last(found[i]) + passes)
+            end
+            inside = passes
+            if RegionIR.kind(ir, op) == k"scf.for"
+                lower, upper, step = map(o -> constant_operand(ir, o), first(RegionIR.operands(ir, op), 3))
+                all(n -> n isa Integer, (lower, upper, step)) &&
+                    (inside *= length(lower:step:(RegionIR.attributes(ir, op).inclusive ? upper : upper - 1)))
+            end
+            foreach(r -> count!(r, inside), RegionIR.regions(ir, op))
+        end
+        return
+    end
+    count!(RegionIR.ROOT, 1)
+    return found
 end
 
 report_call(f, args::Tuple; io::IO = stdout, grid = nothing, design = nothing, program::Bool = false) =
