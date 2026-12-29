@@ -254,6 +254,13 @@ ranges, the tile starts without contents.
 The report of [`IRON.@device_code_tiles`](@ref) names every copy a core does
 make and the line that makes it necessary, and every tile that is filled.
 
+**Copy rows in multiples of 16 bytes.** A core loads and stores 16 bytes or
+more at a time, which is 8 rows of `BFloat16`. A part at a `step` that is
+copied, and rows that `nt.insert` copies into a taller tile, go in vectors if
+they are multiples of that, the first in a tile whose rows are a multiple of 64
+bytes. Others go an element at a time, at 8 to 10 cycles each, and the report
+says so with the line and the number of elements.
+
 **Broadcasts that follow each other are one loop.** A kernel may name its
 intermediate results:
 
@@ -295,10 +302,9 @@ multiple of 16 (32 or 16 for `BFloat16`, 32 for `Int16`, 64 for `Int8`), and
 of any dimension after it. Neighbors, as the two rows of `reshape(t, 2, :)`, are
 combined by a shuffle of each two vectors, once for every factor of two;
 a whole column is folded to one vector first. Pieces of another size are taken
-out of the vectors they lie in and put one after the other if eight results or
-fewer are whole registers, as four of 24 `BFloat16` are, and their number is a
-multiple of that; a part at a `step` whose rows are no multiple of 16 is copied
-in the same way. Anything else, as three
+out of the vectors they lie in and put one after the other if at most eight
+of them fill whole registers, as four of 24 `BFloat16` do, and all results
+together are a multiple of 16 bytes. Anything else, as three
 neighbors, is copied an element at a time to where a vector holds it, at 8 to
 10 cycles each. So the largest of every 2 x 2 positions of `values`, `R`
 positions by `H` rows by `C` channels with `R` a multiple of 16, is
