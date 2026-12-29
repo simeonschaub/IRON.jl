@@ -423,9 +423,12 @@ for the first factor and 1 for the second. The result is an
 [`nt.BFP16Tile`](@ref). `muladd`, `*` and `mul!` take two of them, and it is an
 error to multiply one by a tile that is not converted: nothing but `nt.bfp16`
 rounds. The sums are in `Float32`. One core multiplies tiles of 64 x 64 by 64 x 64
-in about 2,600 cycles, both conversions included, and in about 11,000 without
-blocks. A kernel is only faster by that much if it waits for the products, and not
-for its tiles to arrive.
+in about 2,600 cycles, both conversions included, and in about 11,000 in `BFloat16`.
+The sums are in blocks of 8x8 meanwhile, and putting them back in columns takes 1,066
+cycles more, once for all products that are added up. A kernel is only faster by that
+much if it waits for the products, and not for its tiles to arrive: a product of
+1024 x 1024 matrices takes 805 µs in `BFloat16`, 319 µs with both factors converted on
+the cores, and 193 µs with both converted ahead of time, as below.
 
 The largest of 8 numbers sets their exponent, and each keeps 7 bits and a sign:
 
@@ -437,7 +440,8 @@ The largest of 8 numbers sets their exponent, and each keeps 7 bits and a sign:
   `BFloat16` becomes `-Inf` alone.
 
 A conversion that only the next product uses costs little memory. One that several
-products use, or that is written before a loop, is made once and kept.
+products use is made once and kept. A conversion in a loop is made again in every
+iteration, so write that of a tile which does not change before the loop.
 `BFloat16.(t)` converts back without rounding; only numbers below `2^-126` become
 zero.
 
@@ -451,7 +455,8 @@ w = nt.load(W, (i, p), (64, 64))               # in the kernel: an `nt.BFP16Tile
 ```
 
 Tiles of a [`BFP16Array`](@ref) have a multiple of 8 numbers along `dims` and of 16
-along the other dimension. Fill a matrix up with zeros to whole tiles on the host:
+along the other dimension, so those of the second factor have a multiple of 16 columns.
+Fill a matrix up with zeros to whole tiles on the host:
 arrays that tiles reach past are copied to padded ones in every launch, which can
 take longer than the product. This is not one of the MX formats of
 [Operands in lower precision](@ref): those are for storage, with 32 numbers to a

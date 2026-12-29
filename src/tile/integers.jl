@@ -142,19 +142,22 @@ end
     end
 end
 
+# What the sums of a product are that a core holds in blocks: of `Int8`, and in block floating point.
+const BlockSums = Union{Int32, Float32}
+
 """
     in_blocks!(c, held) -> c
     in_columns!(c, held) -> c
 
-Put a matrix of `Int32` in blocks, or back: with `in_blocks!`, every 8 columns
+Put a matrix of `Int32` or `Float32` in blocks, or back: with `in_blocks!`, every 8 columns
 are blocks of 8x8 one below the other, as [`mac_held!`](@ref) adds products to
 them, and with `in_columns!` they are plain columns again, through the tile
 `held` of 8 columns (see `layout_work`). This takes about as long as the
 products of many columns of weights, so a kernel that adds up several
 products does it once. A matrix of zeros is the same either way.
 """
-@inline in_blocks!(c::Tile{Int32, Tuple{M, N}}, held::Tile{Int32}) where {M, N} = reordered!(c, held, Val(true))
-@inline in_columns!(c::Tile{Int32, Tuple{M, N}}, held::Tile{Int32}) where {M, N} = reordered!(c, held, Val(false))
+@inline in_blocks!(c::MatrixTile{T}, held::Tile{T}) where {T <: BlockSums} = reordered!(c, held, Val(true))
+@inline in_columns!(c::MatrixTile{T}, held::Tile{T}) where {T <: BlockSums} = reordered!(c, held, Val(false))
 
 """
     layout_work(T) -> Tuple
@@ -162,21 +165,46 @@ products does it once. A matrix of zeros is the same either way.
 The types of the tiles that `in_blocks!` and `in_columns!` work in for a tile
 of type `T`: one of 8 columns of it, which the elements are moved through.
 """
-layout_work(::Type{<:Tile{Int32, Tuple{M, N}}}) where {M, N} = (Tile{Int32, Tuple{M * 8}},)
-@inline function reordered!(c::Tile{Int32, Tuple{M, N}}, held::Tile{Int32}, ::Val{Blocks}) where {M, N, Blocks}
-    flat = tile_view(Tile{Int32, Tuple{M * N}}, c, 0)
-    for g in 0:(N ÷ 8 - 1)
-        base = 8 * M * g
-        for v in 0:(M ÷ 2 - 1)
-            vstore!(vload(Vec{16, Int32}, flat, base + 16 * v + 1), held, 16 * v + 1)
+layout_work(::Type{<:MatrixTile{T, M, N}}) where {T <: BlockSums, M, N} = (Tile{T, Tuple{M * 8}},)
+
+# 8 columns at a time: two columns of 16 rows are a quarter of two blocks each.
+@generated function reordered!(c::MatrixTile{T, M, N}, held::Tile{T}, ::Val{Blocks}) where {T <: BlockSums, M, N, Blocks}
+    moves = map(0:3) do j
+        # From 0: a pair of columns, and the same quarter of two blocks.
+        columns, blocks = (2 * M * j, 2 * M * j + M), (16 * j, 16 * j + 64)
+        from, to = Blocks ? (columns, blocks) : (blocks, columns)
+        x, y = Symbol(:x, j), Symbol(:y, j)
+        load = quote
+            $x = vload(Vec{16, $T}, from, $(from[1] + 1))
+            $y = vload(Vec{16, $T}, from, $(from[2] + 1))
         end
-        for u in 0:(M ÷ 8 - 1), j in 0:7
-            block, column = 64 * u + 8 * j, 8 * u + M * j
-            from, to = Blocks ? (column, block) : (block, column)
-            vstore!(vload(Vec{8, Int32}, held, from + 1), flat, base + to + 1)
+        store = quote
+            vstore!(vzip_wide($x, $y, Val(1), Val(32)), to, $(to[1] + 1))
+            vstore!(vzip_wide($x, $y, Val(2), Val(32)), to, $(to[2] + 1))
         end
+        (load, store)
     end
-    return c
+    # What 16 rows of the columns take, and what two blocks do. A view that starts
+    # where an iteration does leaves constant offsets, which the unit adds itself.
+    reads, writes = Blocks ? (16, 128) : (128, 16)
+    rows, pair = Tile{T, Tuple{7 * M + 16}}, Tile{T, Tuple{128}}
+    From, To = Blocks ? (rows, pair) : (pair, rows)
+    return quote
+        Base.@_inline_meta
+        for g in 0:$(N ÷ 8 - 1)
+            for u in 0:$(M ÷ 16 - 1)
+                from = tile_view($From, c, $(8 * M) * g + $reads * u)
+                to = tile_view($To, held, $writes * u)
+                $(first.(moves)...)
+                $(last.(moves)...)
+            end
+            for v in 0:$(M ÷ 16 - 1)
+                from, to = tile_view($pair, held, 128 * v), tile_view($pair, c, $(8 * M) * g + 128 * v)
+                $((:(vstore!(vload(Vec{16, $T}, from, $(16 * i + 1)), to, $(16 * i + 1))) for i in 0:7)...)
+            end
+        end
+        return c
+    end
 end
 
 # muladd(a, b, c) and a * b of matrices of `Int8`, in `Int32`, as `muladd` of

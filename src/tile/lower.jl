@@ -611,7 +611,7 @@ function changed_tile(ir::RegionIR.IR, op::RegionIR.Op)
     args = collect(Any, RegionIR.operands(ir, op, :args))
     f === Base.setindex! && return args[1]
     f === vstore! && return args[2]
-    (f === clear_rows! || f === round_elements! || f === convert_blocks!) && return args[1]
+    (f === clear_rows! || f === round_elements! || f === convert_bfp16!) && return args[1]
     return nothing
 end
 

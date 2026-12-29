@@ -26,7 +26,7 @@ is_rounded(@nospecialize(coded)) = coded isa Type && coded <: NPUTile.RoundedSum
 # Whether the sums of the product `op` (`nputile.mac`) are in blocks: those of
 # `Int8`, and those of tiles in block floating point.
 function blocked_product(ir::RegionIR.IR, op::RegionIR.Op)
-    is_block_product(ir, op) && return true
+    is_bfp16_product(ir, op) && return true
     eltype(RegionIR.type(ir, RegionIR.operand(ir, op, :a))) === Int8 || return false
     return eltype(RegionIR.type(ir, RegionIR.operand(ir, op, :c))) === Int32 || is_rounded(RegionIR.attributes(ir, op).coded)
 end

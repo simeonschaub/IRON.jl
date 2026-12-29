@@ -18,7 +18,7 @@ The launches, [`@npu`](@ref IRON.@npu) and [`@tile`](@ref IRON.@tile), are IRON'
 """
 module NPUTile
 
-using ..IRON: IRON, IRONMethodTable, @intrinsic, KernelError, kernel_problem, Vec, vload, vstore!, Cursor, cursor, stepped, vbroadcast, vreinterpret, vwindow, vshuffled, vzip, vinterleave, vjoined, vhalf, vmatmul, vtranspose, vsrs, vups, Mat, convert_elements, reduce_lanes, inverse_sqrt, shift_round_saturate
+using ..IRON: IRON, IRONMethodTable, @intrinsic, KernelError, kernel_problem, Vec, vload, vstore!, Cursor, cursor, stepped, vbroadcast, vreinterpret, vwindow, vshuffled, vzip, vzip_wide, vinterleave, vjoined, vhalf, vmatmul, vtranspose, vsrs, vups, Mat, convert_elements, reduce_lanes, inverse_sqrt, shift_round_saturate
 import ..IRON: Tile
 using ..IRON: BFloat16, UNIT_LANES, Packed, MX, MX_BLOCK, MX_SUPERBLOCK, code_bits, codes_per_unit, microfloat_format, mx_format, mx_group_blocks, vunpack
 using LinearAlgebra: LinearAlgebra, mul!
@@ -34,7 +34,7 @@ include("search.jl")
 include("quantized.jl")
 include("integers.jl")
 include("strips.jl")
-include("blockfloat.jl")
+include("bfp16.jl")
 
 # The transpose of a tile of `Int8` is not computed where it is the first factor of a product
 # (see `TransposedTile`). Anywhere else it is the tile that `permutedims` makes.

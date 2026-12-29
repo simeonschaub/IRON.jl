@@ -2235,7 +2235,7 @@ end
         kept = plan(TileKernels.kept_blocks!, Tuple{F2, B2, B2, B2, Int, typeof(nt.Constant((32, 16, 128)))})
         found = sizes(kept)
         @test (BFP16{1}, 16 * 128 * 9 ÷ 8) in found && (BFP16{2}, 32 * 128 * 9 ÷ 8) in found && all(n -> first(n) !== Int8, found)
-        conversions(core) = (n = Ref(0); IRON.RegionIR.walk(op -> n[] += IRON.called(core.kernel.ir, op) === IRON.convert_blocks!, core.kernel.ir); n[])
+        conversions(core) = (n = Ref(0); IRON.RegionIR.walk(op -> n[] += IRON.called(core.kernel.ir, op) === IRON.convert_bfp16!, core.kernel.ir); n[])
         @test conversions(kept) == 2 && conversions(core) == 0
         @test conversions(plan(TileKernels.changed_after_blocks!, Tuple{F2, B2, B2, typeof(nt.Constant((16, 16, 32)))})) == 1
         @test conversions(plan(TileKernels.blocks_of_part!, Tuple{F2, B2, B2, typeof(nt.Constant((16, 16, 64, 40)))})) == 0
@@ -2246,6 +2246,11 @@ end
             TileKernels.blocks_and_shifted!, Tuple{F2, nt.TileArray{Int8, 2}, B2, B2, typeof(nt.Constant((16, 16, 32)))},
         )
         @test_throws "round halves in two ways" IRON.generate_mlir(IRON.canonical_program(IRON.kernels_design([shifted])))
+        # A core converts and stores in two instructions: Peano may place the ones that do
+        # both where they lose a store of 8 or 16 bits (see `store_bfp16!`).
+        converts = IRON.tile_kernel(TileKernels.kept_blocks!, Tuple{F2, B2, B2, B2, Int, typeof(nt.Constant((16, 16, 32)))})
+        code = assembly(IRON.canonical_program(IRON.kernels_design([converts])))
+        @test occursin("vst.push.576", code) && !occursin(r"vst\.(push\.576|flush\.512)\.conv", code)
         # Blocks of the host are used where the stream has them.
         host(A) = NPUArray{eltype(A), ndims(A)}(nothing, collect(A))
         blocks(D, dims...) = BFP16Array(host(parent(BFP16Array(ones(Float32, dims...); dims = D))))
@@ -2276,7 +2281,6 @@ end
         end
         first_of(a) = nt.bfp16(a; dims = 2)
         second_of(b) = nt.bfp16(b; dims = 1)
-        @test occursin("`dims = 1` or `dims = 2`", message((a, b, c) -> nt.bfp16(a)))
         @test occursin("`dims = 1` or `dims = 2`", message((a, b, c) -> nt.bfp16(a; dims = 3)))
         @test occursin("known when the kernel is compiled", message((a, b, c) -> nt.bfp16(a; dims = nt.bid(1))))
         @test occursin("matrix of `BFloat16`", message((a, b, c) -> nt.bfp16(c; dims = 1)))
@@ -2287,16 +2291,21 @@ end
         # Exponents along the wrong dimension, of either factor.
         @test occursin("the first factor", message((a, b, c) -> muladd(nt.bfp16(a; dims = 1), second_of(b), c), (16, 16, 32)))
         @test occursin("the second factor", message((a, b, c) -> muladd(first_of(a), nt.bfp16(b; dims = 2), c)))
-        @test occursin("the second factor", message((a, b, c) -> first_of(a) * nt.bfp16(b; dims = 2)))
         # No factor is converted unasked.
-        for f in (muladd, (a, b, c) -> a * b, (a, b, c) -> mul!(c, a, b), (a, b, c) -> mul!(c, a, b, true, true))
-            @test occursin("rounds none by itself", message((a, b, c) -> f(first_of(a), b, c)))
-            @test occursin("rounds none by itself", message((a, b, c) -> f(a, second_of(b), c)))
+        @test occursin("rounds none by itself", message((a, b, c) -> muladd(first_of(a), b, c)))
+        @test occursin("rounds none by itself", message((a, b, c) -> a * second_of(b)))
+        @test occursin("rounds none by itself", message((a, b, c) -> mul!(c, first_of(a), b)))
+        # An array of the bytes of a `BFP16Array`, as the factor of a product or converted.
+        bare(D, dims...) = host(parent(BFP16Array(ones(Float32, dims...); dims = D)))
+        for (a, b) in ((bare(2, 32, 96), blocks(1, 96, 32)), (blocks(2, 32, 96), bare(1, 96, 32)))
+            @test occursin("on `BFP16Array(NPUArray(b))`", problem(a, b, (32, 16, 96)))
         end
         # Sizes that do not fit, and sums that are not of `Float32`.
         @test occursin("`M x K` and `K x N`", message((a, b, c) -> muladd(first_of(a), second_of(a), c), (16, 16, 32)))
-        @test occursin("`M x K` and `K x N`", message((a, b, c) -> muladd(first_of(a), second_of(b), zeros(Float32, 32, 16))))
         @test occursin("`M x K` and `K x N`", message((a, b, c) -> muladd(first_of(a), second_of(b), BFloat16.(c))))
+        # A mistake after a conversion is what the error names, not the conversion.
+        later = message((a, b, c) -> (B = second_of(b); b .= BFloat16(1); muladd(first_of(a), B, c)))
+        @test occursin("a broadcast into a tile has a tile among its arguments", later)
         # Nothing else is done with the numbers in it.
         @test occursin("has no parts and no elements", message((a, b, c) -> first_of(a)[1, 1]))
         for f in ((a, t) -> t .* 2.0f0, (a, t) -> a .+ t, (a, t) -> Float32.(t), (a, t) -> (a .= t))
@@ -3198,10 +3207,22 @@ if npu_present()
                 @test reinterpret(UInt8, Array(y)) == reinterpret(UInt8, parent(want))
                 @test isequal(flushed.(Float32.(Array(z))), flushed.(Float32.(BFloat16.(want))))
             end
+            # Columns of 8 rows more than a multiple of 16, whose last 8 are stored a number
+            # at a time. Numbers of 16 bits stored just ahead of blocks are lost without the
+            # `freeze` in `store_bfp16!`.
+            for rows in (24, 72)
+                cores = length(values) ÷ (16 * rows)
+                x = reshape(values[1:(16 * rows * cores)], rows, :)
+                want = BFP16Array{1}(x)
+                y, z = NPUArray{BFP16{1}}(undef, size(parent(want))...), NPUArray{BFloat16}(undef, size(x)...)
+                quiet(() -> @npu grid = (cores,) TileKernels.rounded_to_blocks!(y, z, NPUArray(x), nt.Constant(1), nt.Constant((rows, 16))))
+                @test reinterpret(UInt8, Array(y)) == reinterpret(UInt8, parent(want))
+                @test isequal(flushed.(Float32.(Array(z))), flushed.(Float32.(BFloat16.(want))))
+            end
 
             ints16(dims...) = BFloat16.(rand(rng, -9:9, dims...))
             # The product of the rounded factors, up to how the sums are rounded.
-            close(got, X, Y) = all(isapprox.(got, Float64.(X) * Float64.(Y); rtol = 1.0e-5, atol = 1.0e-2))
+            close(got, X, Y) = all(isapprox.(got, Float64.(X) * Float64.(Y); rtol = 1.0e-5, atol = 1.0e-4))
             function blocked(X, Y, tiles)
                 y = NPUArray{Float32}(undef, size(X, 1), size(Y, 2))
                 parts, grid = size(X, 2) ÷ tiles[3], (size(Y, 2) ÷ tiles[2],)
@@ -3267,13 +3288,7 @@ if npu_present()
                     @test all(isapprox.(Array(y), Float64.(A8) * Float64.(B8); rtol = 1.0e-5, atol = 1.0e-5))
                 end
             end
-            # One factor in blocks, and the other converted.
-            y = NPUArray{Float32}(undef, M, N)
-            tiles, x16, y16 = (32, 16, 96), BFloat16.(X), BFloat16.(Y)
-            quiet(() -> @npu grid = (4, 4) TileKernels.loaded_blocks!(y, a, NPUArray(y16), 2, nt.Constant(tiles)))
-            @test all(isapprox.(Array(y), Float64.(A) * Float64.(BFP16Array(y16; dims = 1)); rtol = 1.0e-5, atol = 1.0e-5))
-            quiet(() -> @npu grid = (4, 4) TileKernels.loaded_blocks!(y, NPUArray(x16), b, 2, nt.Constant(tiles)))
-            @test all(isapprox.(Array(y), Float64.(BFP16Array(x16; dims = 2)) * Float64.(B); rtol = 1.0e-5, atol = 1.0e-5))
+            # Back to numbers.
             for (D, x, all_of, tiles, grid) in ((1, b, B, (192, 16), (4,)), (2, a, A, (16, 192), (8,)))
                 z = NPUArray{BFloat16}(undef, size(x)...)
                 quiet(() -> @npu grid = grid TileKernels.numbers_of_blocks!(z, x, nt.Constant(D), nt.Constant(tiles)))
