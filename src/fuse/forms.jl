@@ -246,16 +246,21 @@ end
 
 # `form` with a memory tile that holds tiles of an `x` of `K` rows, for each number of `HELD_ROWS` that is
 # whole tiles, divides `K`, leaves the memory tile room for results of `out` bytes an element and pays
-# by the estimate `seconds`.
+# by the estimate `seconds`. The fewest rows are only for tiles that cannot have the next number, which the
+# estimate does not tell apart well enough: 512x4096x512 in tiles of 64 x 128 x 64 took 158 us with 256 rows and 140
+# with 512 on NPU2 (Strix), for an estimate of 154 both times. Of 5 other products in large pages none was over 1%
+# faster with 256.
 held_forms(form::DenseForm, seconds, K::Int, out::Int) =
     filter(choice -> seconds(choice) * (1 + HOLD_GAIN) < seconds(form), held_choices(form, K, out))
 function held_choices(form::DenseForm, K::Int, out::Int)
     (form.kind === :groups && form.step == form.Kp) || return DenseForm[]
-    return DenseForm[
+    choices = DenseForm[
         DenseForm(form.tm, form.tn, form.Kp, form.kind, form.step, hold) for hold in HELD_ROWS
             if hold > form.Kp && hold % form.Kp == 0 && K % hold == 0 &&
             memory_tile_bytes(hold * form.tn, form.tm * form.Kp, form.tm * form.tn * out) <= MEMORY_TILE_BYTES
     ]
+    any(choice -> choice.hold == HELD_ROWS[end - 1], choices) && filter!(choice -> choice.hold != HELD_ROWS[end], choices)
+    return choices
 end
 
 # The bytes that the memory tile of a column has to keep weights for a product of `Int8` as `form`

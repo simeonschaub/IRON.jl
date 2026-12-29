@@ -871,6 +871,9 @@ end
     @test first(held(128, 256, 32)) == 0
     # A single band of 16 rows is in few wide tiles.
     @test all(M -> first(of_bytes(M, 64, 2000)).tn == 64, (1, 8, 16))
+    # The fewest rows are only for tiles that cannot have the next number of them.
+    choices(K, tiles...) = [form.hold for form in IRON.held_choices(IRON.DenseForm(tiles..., :groups), K, 4)]
+    @test choices(4096, 64, 32, 128) == [1024, 512] && choices(4096, 64, 128, 64) == [512] && choices(768, 64, 128, 64) == [256]
     # The forms are in the order of the estimate, whether the memory tiles keep their
     # weights or not.
     for planning in (IRON.Planning(), sending), dims in ((2048, 2048, 2048), (4096, 4096, 4096), (256, 1024, 4096), (512, 512, 512), (1024, 4096, 512), (128, 256, 32))
