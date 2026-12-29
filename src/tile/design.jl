@@ -1524,6 +1524,9 @@ const QUEUED_ROUNDS = 3
 # The most often that one transfer runs: a task of a DMA channel.
 const MOST_REPEATS = 256
 
+# The descriptors of the transfers of `repeated`, parts with how often they are sent (see `repeated_parts`).
+repeated_descriptors(repeated) = sum(((parts, times),) -> length(parts) * cld(times, MOST_REPEATS), repeated; init = 0)
+
 # The most parts of one transfer of a round.
 const ROUND_PARTS = 4
 
@@ -1992,7 +1995,8 @@ function launch_program(
                 append!(issued, started)
             elseif design.rows
                 push!(issued, issue_within!(endpoints[SHARED_STREAM], Pair{Int, Any}[header]))
-            elseif 1 + others + sum(length ∘ first, own; init = 0) <= most
+            elseif 1 + others + sum(length ∘ first, own; init = 0) <= most &&
+                    1 + length(whole[OUT_STREAM]) + repeated_descriptors(shared) + repeated_descriptors(own) <= SHIM_DESCRIPTORS
                 started = Transfer[]
                 # The results of the column are complete only after its cores
                 # took all that they are sent, so the sequence waits for the

@@ -344,6 +344,31 @@ end
     @test all(iszero, columns[[7:8; 15:16], :])
 end
 
+@testset "the sequence of a large batch" begin
+    # A channel repeats a transfer 256 times at most, so tiles that are sent once a round are several
+    # transfers for more rounds, each with descriptors of its own: also with 313 rounds they are enough.
+    N = 10000
+    sizes = (((12, 12, 6, N), (5, 5, 1, 6), (28, 28, 1, N), (1, 1, 6)), ((4, 4, 16, N), (5, 5, 6, 16), (12, 12, 6, N), (1, 1, 16)))
+    (H, W1, X, B1), (Y, W2, _, B2) = map(some -> map(dims -> host_array(BFloat16, dims...), some), sizes)
+    layers = statements_of() do
+        @fuse begin
+            H .= BFloat16.(maxpool(relu.(conv(X, W1) .+ B1), (2, 2)))
+            Y .= BFloat16.(maxpool(relu.(conv(H, W2) .+ B2), (2, 2)))
+        end
+    end
+    stages = only(IRON.launches_of(IRON.Planning(), layers)).tiles.stages
+    design = IRON.kernels_design([stage.kernel for stage in stages])
+    shims = Dict(string(name, c) => c - 1 for name in ("own_in", "shared_in", "out_out") for c in 1:8)
+    for (n, stage) in enumerate(stages)
+        plan = IRON.plan_launch(stage.kernel; sizes = sizes[n], stage.grid, stage.integers)
+        arrays = stage.kernel.arrays
+        launch = IRON.StageLaunch(n, plan, Dict(a => b for (b, a) in enumerate(arrays)), Dict(a => 0 for a in arrays))
+        lengths = fill(IRON.header_layout(design, 1).length, IRON.TILE_BUFFERS)
+        lengths[1:4] = [prod(plan.mappings[findfirst(m -> m.access.arg == a, plan.mappings)].padded) for a in arrays]
+        @test IRON.launch_program(design, [launch], lengths, Type[fill(BFloat16, IRON.TILE_BUFFERS)...]; stack = IRON.bank_stack(design), shims) isa IRON.Program
+    end
+end
+
 @testset "reshaping an NPUArray" begin
     a = host_array(BFloat16, 4, 4, 16, 3)
     flat = reshape(a, 256, :)
