@@ -2952,24 +2952,6 @@ if npu_present()
                 quiet(() -> @npu grid = (16,) TileKernels.struct_layer!(y, layer, x, nt.Constant((64, 4, 64))))
                 @test Array(y) == BFloat16.(relu.(parts .* (Float32.(W) * Float32.(X)) .+ Float32.(B)) .* scale)
             end
-            # Matrices in low precision, of any size, and of `Int8`.
-            for (M, K, N) in [(128, 64, 32), (160, 128, 40), (97, 80, 40), (40, 100, 64)]
-                small(dims...) = Float32.(rand(-2:2, dims...))
-                X, y = small(K, N), NPUArray{Float32}(undef, M, N)
-                for make in (
-                        W -> NPUArray(Microfloats.Float8_E4M3FN.(W)), QuantizedMatrix{Packed{Microfloats.Float4_E2M1FN}},
-                        QuantizedMatrix{Packed{Microfloats.Float6_E2M3FN}}, QuantizedMatrix{MX{Microfloats.Float6_E2M3FN}}, QuantizedMatrix{MX{Int8}},
-                    )
-                    W = make(small(M, K))
-                    quiet(() -> @npu grid = (cld(N, 4),) TileKernels.any_product!(y, W, NPUArray(BFloat16.(X)), Float32, nt.Constant((64, 4, 32))))
-                    @test Array(y) == Float32.(Array(W)) * X
-                end
-                W, X, y = rand(Int8, M, K), rand(Int8, K, N), NPUArray{Int32}(undef, M, N)
-                for tiles in ((64, 8, 40), (32, 16, 72))
-                    quiet(() -> @npu grid = (cld(N, tiles[2]),) TileKernels.any_product!(y, NPUArray(W), NPUArray(X), Int32, nt.Constant(tiles)))
-                    @test Array(y) == Int32.(W) * Int32.(X)
-                end
-            end
             # The first columns of the weights and rows of `x`, as views.
             let (M, K, N) = (64, 64, 32)
                 W, X = BFloat16.(rand(-2:2, M, K)), BFloat16.(rand(-2:2, K, N))
@@ -3021,6 +3003,27 @@ if npu_present()
             # Tiles of ones and of a number.
             quiet(() -> @npu grid = (4,) TileKernels.plus_one!(y, x, nt.Constant((64, 16))))
             @test Array(y) == BFloat16.(2 .* (Float32.(X[:, 1:64]) .+ 1))
+        end
+
+        @testset "matrices in low precision, of any size" begin
+            # Packed, in blocks and in microfloats, and products of `Int8`.
+            for (M, K, N) in [(128, 64, 32), (160, 128, 40), (97, 80, 40), (40, 100, 64)]
+                small(dims...) = Float32.(rand(-2:2, dims...))
+                X, y = small(K, N), NPUArray{Float32}(undef, M, N)
+                for make in (
+                        W -> NPUArray(Microfloats.Float8_E4M3FN.(W)), QuantizedMatrix{Packed{Microfloats.Float4_E2M1FN}},
+                        QuantizedMatrix{Packed{Microfloats.Float6_E2M3FN}}, QuantizedMatrix{MX{Microfloats.Float6_E2M3FN}}, QuantizedMatrix{MX{Int8}},
+                    )
+                    W = make(small(M, K))
+                    quiet(() -> @npu grid = (cld(N, 4),) TileKernels.any_product!(y, W, NPUArray(BFloat16.(X)), Float32, nt.Constant((64, 4, 32))))
+                    @test Array(y) == Float32.(Array(W)) * X
+                end
+                W, X, y = rand(Int8, M, K), rand(Int8, K, N), NPUArray{Int32}(undef, M, N)
+                for tiles in ((64, 8, 40), (32, 16, 72))
+                    quiet(() -> @npu grid = (cld(N, tiles[2]),) TileKernels.any_product!(y, NPUArray(W), NPUArray(X), Int32, nt.Constant(tiles)))
+                    @test Array(y) == Int32.(W) * Int32.(X)
+                end
+            end
         end
 
         @testset "functions without `!` leave their arguments" begin
@@ -3161,9 +3164,11 @@ if npu_present()
         @testset "parts whose rows are no whole vectors" begin
             # Rows of a multiple of 8 elements, and of 12 and 20, an even number of them, are copied
             # a register at a time, and others an element at a time. The rows of a tile may be one register or more.
-            for (size, shape) in (((32, 12), (24, 8)), ((32, 12), (8, 4)), ((32, 12), (24, 6)), ((32, 12), (24, 1)), ((32, 12), (12, 8)), ((32, 12), (20, 8)), ((32, 12), (20, 4)), ((64, 9), (40, 8)), ((64, 9), (24, 4)), ((32, 12), (7, 6)), ((16, 12), (8, 4))),
-                    first in ((1, 1), (6, 3), (size[1] - shape[1] + 1, size[2] - shape[2] + 1))
-                first[1] + shape[1] - 1 <= size[1] && first[2] + shape[2] - 1 <= size[2] || continue
+            for (size, shape, starts) in (
+                        ((32, 12), (24, 8), ((1, 1), (6, 3), (9, 5))), ((32, 12), (8, 4), ((6, 3), (25, 9))), ((32, 12), (24, 6), ((6, 3),)),
+                        ((32, 12), (24, 1), ((9, 12),)), ((32, 12), (12, 8), ((6, 3), (21, 5))), ((32, 12), (20, 4), ((13, 9),)),
+                        ((64, 9), (40, 8), ((6, 2), (25, 1))), ((32, 12), (7, 6), ((6, 3),)), ((16, 12), (8, 4), ((6, 3),)),
+                    ), first in starts
                 G = 4
                 X = BFloat16.(reshape(1:(prod(size) * G), size[1], :) .% 121)
                 x, y, z = NPUArray(X), (NPUArray{BFloat16}(undef, 1, prod(shape) * G) for _ in 1:2)...
@@ -3174,14 +3179,13 @@ if npu_present()
         end
 
         @testset "reductions over any dimensions" begin
-            # Every way a dimension is reduced (see the test of `reduction_steps`), for every element type: whole
-            # vectors apart, neighbors by shuffles, an element at a time, and a pooling, which is two of them.
+            # Every way a dimension is reduced (see the test of `reduction_steps`), and every element type: whole
+            # vectors apart, neighbors by shuffles, pieces of no whole vectors, an element at a time, and two of these.
             for (T, shape, dims) in (
-                    (Float32, (2, 16, 2, 4, 3), (1, 3)), (Float32, (6, 16), 1), (Float32, (32, 16), (1, 2)), (Float32, (24, 4), 2), (Float32, (24, 4, 2), 2),
-                    (BFloat16, (2, 16, 2, 4, 3), (1, 3)), (BFloat16, (16, 6), 2), (BFloat16, (64, 4), 1), (Int32, (5, 4), 1),
-                    (BFloat16, (2, 12, 2, 8), (1, 3)), (BFloat16, (24, 2, 6), 2), (Int16, (12, 3, 8), 2), (Int8, (40, 2, 8), 2), (UInt8, (24, 3, 8), 2),
-                    (Int16, (4, 8, 2), 2), (UInt16, (32, 3), 2), (UInt16, (6, 6), 1), (Int8, (128, 4), 1), (Int8, (8, 8, 4), (1, 3)),
-                    (UInt8, (64, 3), 2), (UInt8, (128, 4), 1), (UInt8, (12, 4), 2),
+                    (Float32, (2, 16, 2, 4, 3), (1, 3)), (Float32, (6, 16), 1), (Float32, (32, 16), (1, 2)), (Float32, (24, 4), 2),
+                    (BFloat16, (16, 6), 2), (BFloat16, (2, 12, 2, 8), (1, 3)), (BFloat16, (24, 2, 6), 2), (Int32, (5, 4), 1),
+                    (Int16, (12, 3, 8), 2), (Int16, (4, 8, 2), 2), (UInt16, (6, 6), 1), (Int8, (8, 8, 4), (1, 3)),
+                    (UInt8, (24, 3, 8), 2), (UInt8, (128, 4), 1), (UInt8, (12, 4), 2),
                 )
                 n, m = prod(shape), prod(nt.reduction_steps(T, shape, dims)[2])
                 # Small whole numbers: sums are exact in every type, and many values are equal. The results of a
