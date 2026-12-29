@@ -264,7 +264,7 @@ function built_tile_design(
         kernels::Vector{TileKernel}; options::TileOptions, rows::Bool = over_rows(kernels, options), held::Int = 1, kept::Bool = false,
         borders = NO_BORDERS, small::Bool = false,
     )
-    key = (options.unroll, map(kernel_identity, kernels)..., rows, kept, borders, held, options.columns, small)
+    key = (map(kernel_identity, kernels)..., rows, kept, borders, held, options.columns, small)
     # A build takes `aiecc` a while: only the tasks that ask for this design wait for it.
     return once!(TILE_DESIGNS, key) do
         design, compiled = fitting_design(compiled_design, kernels, small; rows, held, kept, borders, options)
@@ -276,16 +276,17 @@ function built_tile_design(
     end
 end
 
-# The design of `kernels` and its build, `build(design; unroll, flags)`. Where the code does
-# not fit a core, it is built again with the loops of its broadcasts as they are (see `unroll`
-# of `TileOptions`), which is the code that fit before those loops computed several vectors in
-# an iteration, and then, with `small`, with all of it as small as the compiler makes it, which
+# The design of `kernels` and its build, `build(design; flags)`. Where the code does
+# not fit a core, it is built again with the loops of all kernels as they are (without the `unroll`
+# of `nt.@compiler_options`), and then, with `small`, with all of it as small as the compiler makes it, which
 # is slower still.
 function fitting_design(
         build, kernels::Vector{TileKernel}, small::Bool; rows::Bool, held::Int, kept::Bool, borders = NO_BORDERS, options::TileOptions,
     )
-    design = TileDesign(core_plans(kernels); rows, held, kept, borders, cols = options.columns)
-    return design, fitting_build((unroll, flags) -> build(design; unroll, flags), small, options.unroll)
+    return fitting_build(small, any(k -> k.options.unroll, kernels)) do unroll, flags
+        design = TileDesign(core_plans(unroll ? kernels : map(without_options, kernels)); rows, held, kept, borders, cols = options.columns)
+        design, build(design; flags)
+    end
 end
 
 # What `build(unroll, flags)` returns for the first of these that fits a core: the code as it

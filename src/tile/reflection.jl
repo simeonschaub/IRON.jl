@@ -35,7 +35,9 @@ function program_memory(design::TileDesign)
     key = Tuple(p.key for p in design.plans)
     return get!(PROGRAM_BYTES, key) do
         in_workdir() do workdir
-            fitting_build((unroll, flags) -> compiled_design(design; unroll, flags, workdir, cache = false), true, TileOptions().unroll)
+            build(design; flags) = compiled_design(design; flags, workdir, cache = false)
+            kernels, options = TileKernel[p.kernel for p in design.plans], TileOptions(; columns = design.cols)
+            fitting_design(build, kernels, true; design.rows, design.held, kept = design.kept > 0, design.borders, options)
             sizes = Int[]
             for (root, _, files) in walkdir(workdir), file in files
                 occursin(r"^elfs_main_core_\d+_\d+\.elf$", file) && push!(sizes, elf_code_bytes(joinpath(root, file)))
@@ -54,7 +56,7 @@ end
 argument_names(kernel::TileKernel) = argument_names(kernel, kernel.f)
 function argument_names(kernel::TileKernel, f::RebuiltArguments{F, D}) where {F, D}
     # An array in a struct is named by its field.
-    method = which(f.f, Tuple{(T <: Constant ? Core.Typeof(T.parameters[2]) : T for T in D.parameters)...})
+    method = which(written_call(f, D)...)
     names, leaves = Base.method_argnames(method)[2:end], String[]
     named = method.isva ? length(names) - 1 : length(names)
     for (i, T) in enumerate(D.parameters)
@@ -64,8 +66,7 @@ function argument_names(kernel::TileKernel, f::RebuiltArguments{F, D}) where {F,
     return Dict{Int, String}(arg => leaves[arg] for arg in kernel.arrays)
 end
 function argument_names(kernel::TileKernel, f)
-    types = Any[T <: Constant ? Core.Typeof(T.parameters[2]) : T for T in kernel.argtypes.parameters]
-    method = which(f, Tuple{types...})
+    method = which(written_call(f, kernel.argtypes)...)
     names = Base.method_argnames(method)[2:end]
     named = method.isva ? length(names) - 1 : length(names)
     return Dict{Int, String}(arg => arg <= named ? string(names[arg]) : "arg$arg" for arg in kernel.arrays)

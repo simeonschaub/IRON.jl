@@ -714,7 +714,7 @@ function check_part_writes(ir::RegionIR.IR, layout::CodeLayout, classes::TileCla
 end
 
 core_plan_key(kernel::TileKernel, streams::CoreStreams) =
-    hash((kernel.id, streams.eltypes, streams.chunks, streams.strips))
+    hash((kernel.id, kernel.options, streams.eltypes, streams.chunks, streams.strips))
 
 # Why `streams` do not carry the tiles of `kernel`, or `nothing`.
 function stream_problem(kernel::TileKernel, streams::CoreStreams)

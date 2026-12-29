@@ -43,6 +43,41 @@ include("bfp16.jl")
 @inline store(a::TileArray, index, t::TransposedTile; options...) = store(a, index, transposed_tile(t.tile); options...)
 @inline store(v::TiledView, index, t::TransposedTile; options...) = store(v, index, transposed_tile(t.tile); options...)
 
+# --- what a kernel asks of the compiler ---------------------------------------------------
+
+# The options of `nt.@compiler_options`, with the types of their values and what they are without it.
+Base.@kwdef struct KernelOptions
+    unroll::Bool = false
+end
+
+"""
+    nt.@compiler_options key = value...
+
+In the body of a tile kernel: how the code of this kernel is compiled. The values are written as
+they are, not computed. It does not hold for other kernels of the same launch, and in a function
+that a kernel calls it has no effect.
+
+- `unroll = true`: loops over tiles compute up to four vectors in an iteration, with the same
+  results. This pays off for transposes, which take fewer cycles. The code gets longer, and most
+  other loops slower. Code that does not fit a core with it is compiled without it.
+
+      function transpose_tiles!(y, x, tiles)
+          nt.@compiler_options unroll = true
+          j = nt.bid(1)
+          nt.store(y, (j, 1), transpose(nt.load(x, (1, j), tiles)))
+          return nothing
+      end
+"""
+macro compiler_options(options...)
+    known = "it takes " * join(("`$k = ...` with a `$T`" for (k, T) in zip(fieldnames(KernelOptions), fieldtypes(KernelOptions))), ", ")
+    isempty(options) && throw(ArgumentError("`nt.@compiler_options` is given no option: $known"))
+    for o in options
+        (Meta.isexpr(o, :(=), 2) && o.args[1] in fieldnames(KernelOptions) && o.args[2] isa fieldtype(KernelOptions, o.args[1])) ||
+            throw(ArgumentError("`nt.@compiler_options` is given `$o`: $known"))
+    end
+    return Expr(:block, (Expr(:meta, :IRON, o.args...) for o in options)...)
+end
+
 # --- what a launch asks of a kernel, and what it shows ------------------------------------
 #
 # The functions here have their methods where the compiler is (`launch.jl`,
@@ -127,6 +162,6 @@ function report end
 
 public Tile, TileArray, TransposedArray, QuantizedTileArray, QuantizedTile, BFP16TileArray, BFP16Tile, Constant, PaddingMode, bid, num_blocks, num_tiles, load, store, eachtile, extract, insert, muladd_rounded, rsqrt, bfp16
 public argmin_fast, argmax_fast, findmin_fast, findmax_fast
-public default_tiles, default_grid, memory_tile_padding, candidate_tiles, candidates, design, report
+public @compiler_options, default_tiles, default_grid, memory_tile_padding, candidate_tiles, candidates, design, report
 
 end # module NPUTile

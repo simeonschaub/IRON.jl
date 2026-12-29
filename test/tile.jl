@@ -1016,6 +1016,43 @@ module TileKernels
         nt.store(y, (1, j), f(nt.load(a, (1, j), tiles), nt.load(b, (1, j), tiles)))
         return nothing
     end
+    # The same with several vectors in an iteration of its loops.
+    function unrolled_broadcast_of!(y, a, b, f, tiles)
+        nt.@compiler_options unroll = true
+        j = nt.bid(1)
+        nt.store(y, (1, j), f(nt.load(a, (1, j), tiles), nt.load(b, (1, j), tiles)))
+        return nothing
+    end
+    # A program whose second stage alone asks for that.
+    function one_unrolled!(y, z, a, b, f, shape)
+        f, tiles = nt.Constant(f), nt.Constant(shape)
+        @tile grid = (4,) broadcast_of!(z, a, b, f, tiles)
+        @tile grid = (4,) unrolled_broadcast_of!(y, z, b, f, tiles)
+        return nothing
+    end
+    @generated function generated_unrolled!(y, x)
+        return quote
+            nt.@compiler_options unroll = true
+            nt.store(y, (1, nt.bid(1)), nt.load(x, (1, nt.bid(1)), (16, 8)) .+ 1.0f0)
+            return nothing
+        end
+    end
+    function defaults_unrolled!(y, x, tiles = (16, 8), factor = Float32(length(tiles)))
+        nt.@compiler_options unroll = true
+        j = nt.bid(1)
+        nt.store(y, (1, j), nt.load(x, (1, j), tiles) .* factor)
+        return nothing
+    end
+    function defaults_plain!(y, x, tiles = (16, 8), factor = Float32(length(tiles)))
+        j = nt.bid(1)
+        nt.store(y, (1, j), nt.load(x, (1, j), tiles) .* factor)
+        return nothing
+    end
+    # A kernel that calls one with an option has none.
+    function calls_unrolled!(y, a, b, f, tiles)
+        unrolled_broadcast_of!(y, a, b, f, tiles)
+        return nothing
+    end
     relu_sum(a, b) = max.(a .+ b, zero(eltype(a)))
     # Sixty values that are all kept until the last one is computed: more than a bank of stack. With the
     # differences from the first to the last it is 31x, with those from the last to the first -29x.
@@ -1100,6 +1137,7 @@ module TileKernels
         return Expr(:block, Expr(:meta, :inline), body..., :sums)
     end
     function long_loops!(y, x, w)
+        nt.@compiler_options unroll = true
         j = nt.bid(1)
         nt.store(y, (1, j), shifted_sums(nt.load(x, (1, j), (736, 1)), nt.load(w, (1, 1), (64, 1)), Val(40)))
         return nothing
@@ -2268,12 +2306,47 @@ end
         # The code of a core has the vectors of four columns in an iteration, and that of the ninth after the loop.
         function sums(shape)
             A = nt.TileArray{Float32, 2}
-            kernel = IRON.tile_kernel(TileKernels.broadcast_of!, Tuple{A, A, A, typeof(nt.Constant(relu)), typeof(nt.Constant(shape))})
-            mlir = generate_mlir(IRON.canonical_program(IRON.TileDesign([IRON.core_plan(kernel, IRON.design_streams([kernel]))])); unroll = true)
+            kernel = IRON.tile_kernel(TileKernels.unrolled_broadcast_of!, Tuple{A, A, A, typeof(nt.Constant(relu)), typeof(nt.Constant(shape))})
+            mlir = generate_mlir(IRON.canonical_program(IRON.kernels_design([kernel])))
             core = first(split(mlir, "aie.end"))
             return count("arith.addf", core)
         end
         @test sums((16, 8)) == 4 && sums((16, 9)) == 5
+    end
+
+    @testset "the options of a kernel" begin
+        for given in (:(copies = 4), :(unroll = 4), :(unroll = flag), :unroll)
+            @test_throws "`unroll = ...` with a `Bool`" macroexpand(TileKernels, :(nt.@compiler_options $given))
+        end
+        @test_throws "is given no option" macroexpand(TileKernels, :(nt.@compiler_options))
+        A = nt.TileArray{Float32, 2}
+        T = Tuple{A, A, A, typeof(nt.Constant(TileKernels.relu_sum)), typeof(nt.Constant((16, 8)))}
+        plain, unrolled, calling = (IRON.tile_kernel(f, T) for f in (TileKernels.broadcast_of!, TileKernels.unrolled_broadcast_of!, TileKernels.calls_unrolled!))
+        @test [k.options.unroll for k in (plain, unrolled, calling)] == [false, true, false]
+        # The additions in the code of a core: one for each vector of an iteration, for each kernel of the design.
+        additions(kernels...) = count("arith.addf", first(split(generate_mlir(IRON.canonical_program(IRON.kernels_design([kernels...]))), "aie.end")))
+        @test (additions(plain), additions(unrolled), additions(calling)) == (1, 4, 1)
+        @test additions(plain, unrolled) == 5
+        # The code of a generated kernel is written by its generator.
+        @test IRON.kernel_options(TileKernels.generated_unrolled!, Tuple{A, A}).unroll
+        # A kernel with default values for some arguments has them however many it is given.
+        S = typeof(nt.Constant((16, 8)))
+        for (f, value) in ((TileKernels.defaults_unrolled!, true), (TileKernels.defaults_plain!, false)), given in ((), (S,), (S, typeof(nt.Constant(2.0f0))))
+            @test IRON.tile_kernel(f, Tuple{A, A, given...}).options.unroll == value
+        end
+        # A kernel that is defined again with another value is another one.
+        define(value) = @eval TileKernels function optional!(y, x, tiles)
+            nt.@compiler_options unroll = $value
+            j = nt.bid(1)
+            nt.store(y, (1, j), nt.load(x, (1, j), tiles) .* 2.0f0)
+            return nothing
+        end
+        kernels = map((true, true, false)) do value
+            define(value)
+            @invokelatest IRON.cached_tile_kernel(@invokelatest(getglobal(TileKernels, :optional!)), Tuple{A, A, typeof(nt.Constant((16, 8)))})
+        end
+        @test [k.options.unroll for k in kernels] == [true, true, false]
+        @test kernels[1].id == kernels[2].id != kernels[3].id
     end
 
     @testset "a broadcast over whole tiles is one loop of a core" begin
@@ -2414,18 +2487,20 @@ end
         # Without unrolled loops to begin with there is no second build of the same code.
         @test tried(2, false; unroll = false) == (:overflow, [(false, false)])
         @test tried(2, true; unroll = false) == (:built, [(false, false), (false, true)])
-        # What the options say of a design reaches its build.
-        built(kernels, options) = IRON.fitting_design((design; unroll, flags) -> (design.cols, unroll, flags), kernels, false; rows = false, held = 1, kept = false, options)
-        copied = IRON.TileKernel[IRON.tile_kernel(TileKernels.filled_with!, Tuple{nt.TileArray{Float32, 2}, nt.TileArray{Float32, 2}, typeof(nt.Constant((16, 4)))})]
-        for (columns, unroll) in ((8, true), (4, true), (8, false))
-            design, build = built(copied, IRON.TileOptions(; columns, unroll))
-            @test design.cols == columns && build == (columns, unroll, String[])
-        end
-        # The code of a kernel is made with them where that is asked for.
+        # What the options of a launch and of a kernel say reaches the build of a design.
+        built(kernels, options) = IRON.fitting_design((design; flags) -> (design.cols, only(design.plans).kernel.options.unroll, flags), kernels, false; rows = false, held = 1, kept = false, options)
         argtypes = Tuple{nt.TileArray{Float32, 2}, nt.TileArray{Float32, 2}, nt.TileArray{Float32, 2}, typeof(nt.Constant(TileKernels.relu_sum)), typeof(nt.Constant((16, 64)))}
-        kernel = IRON.tile_kernel(TileKernels.broadcast_of!, argtypes)
-        code(; options...) = IRON.generate_mlir(IRON.canonical_program(IRON.TileDesign([IRON.core_plan(kernel, IRON.design_streams([kernel]))])); options...)
-        @test count(r"(vector|llvm)\.load", code()) < count(r"(vector|llvm)\.load", code(; unroll = true))
+        plain, unrolled = (IRON.tile_kernel(f, argtypes) for f in (TileKernels.broadcast_of!, TileKernels.unrolled_broadcast_of!))
+        for (columns, kernel) in ((8, unrolled), (4, unrolled), (8, plain))
+            design, build = built([kernel], IRON.TileOptions(; columns))
+            @test design.cols == columns && build == (columns, kernel === unrolled, String[])
+        end
+        # The second build is of the code of the kernel without its options.
+        attempts = IRON.TileDesign[]
+        fits_second(design; flags) = (push!(attempts, design); length(attempts) == 1 ? throw(IRON.ProgramOverflow("main_core_0_2", 16)) : flags)
+        design, _ = IRON.fitting_design(fits_second, [unrolled], false; rows = false, held = 1, kept = false, options = IRON.TileOptions())
+        code(design) = generate_mlir(IRON.canonical_program(design))
+        @test design === last(attempts) && code(design) == code(IRON.kernels_design([plain])) != code(first(attempts))
     end
 
     @testset "a stack of one bank, or of more for code that needs it" begin
@@ -3588,12 +3663,11 @@ if npu_present()
         @testset "code that does not fit a core is built again without unrolled loops" begin
             X, W = rand(rng, -4:4, 736, 32), rand(rng, -4:4, 64, 1)
             y, x, w = NPUArray{Float32}(undef, 672, 32), NPUArray(BFloat16.(X)), NPUArray(BFloat16.(W))
-            call = only(IRON.launched_calls(TileKernels.long_loops!, (y, x, w); grid = (32,)))
-            quiet(() -> IRON.launch_tiles([call]; options = IRON.TileOptions(; unroll = true)))
+            quiet(() -> @npu grid = (32,) TileKernels.long_loops!(y, x, w))
             @test Array(y) == sum(X[k:(k + 671), :] .* W[k] for k in 1:40)
             # The design with unrolled loops does not fit, which is kept, and it is not built again to find that.
-            kernel = IRON.analyzed(call)
-            @test_throws IRON.ProgramOverflow IRON.compiled_design(IRON.TileDesign(IRON.core_plans([kernel]); rows = false, held = 1, kept = false); unroll = true)
+            kernel = IRON.analyzed(only(IRON.launched_calls(TileKernels.long_loops!, (y, x, w); grid = (32,))))
+            @test_throws IRON.ProgramOverflow IRON.compiled_design(IRON.TileDesign(IRON.core_plans([kernel]); rows = false, held = 1, kept = false))
         end
 
         @testset "the transfers of a few iterations of a loop are waited for together" begin
@@ -3633,13 +3707,15 @@ if npu_present()
             for (T, shape) in ((Float32, (16, 32)), (Float32, (64, 8)), (Float32, (64, 1)), (Float32, (16, 9)), (Float32, (16, 6)), (Float32, (16, 7)), (Int8, (64, 16)))
                 A, B = T.(rand(rng, -9:9, shape[1], 4 * shape[2])), T.(rand(rng, -9:9, shape[1], 4 * shape[2]))
                 y, a, b = NPUArray{T}(undef, size(A)...), NPUArray(A), NPUArray(B)
-                call = IRON.tile_call(TileKernels.broadcast_of!, (y, a, b, nt.Constant(TileKernels.relu_sum), nt.Constant(shape)); grid = (4,))
-                run(unroll) = (quiet(() -> IRON.launch_tiles([call]; options = IRON.TileOptions(; unroll))); Array(y))
-                several = run(true)
-                IRON.empty_plans!()
-                plain = run(false)
-                @test !first(only(keys(IRON.TILE_DESIGNS)))
-                @test several == max.(A .+ B, zero(T)) && reinterpret(UInt8, several) == reinterpret(UInt8, plain)
+                f, tiles = nt.Constant(TileKernels.relu_sum), nt.Constant(shape)
+                quiet(() -> @npu grid = (4,) TileKernels.unrolled_broadcast_of!(y, a, b, f, tiles))
+                several = Array(y)
+                quiet(() -> @npu grid = (4,) TileKernels.broadcast_of!(y, a, b, f, tiles))
+                @test several == max.(A .+ B, zero(T)) && reinterpret(UInt8, several) == reinterpret(UInt8, Array(y))
+                # Two stages, of which one asks for it.
+                z = NPUArray{T}(undef, size(A)...)
+                quiet(() -> @npu TileKernels.one_unrolled!(y, z, a, b, TileKernels.relu_sum, shape))
+                @test Array(y) == max.(several .+ B, zero(T))
             end
         end
 

@@ -70,6 +70,7 @@ Base.nameof(k::RebuiltArguments) = nameof(k.f)
 # The function that a kernel was written as.
 written_kernel(f) = f
 written_kernel(k::RebuiltArguments) = k.f
+written_call(k::RebuiltArguments{F, D}, argtypes) where {F, D} = written_call(k.f, D)
 
 # What an argument or a field is on the way to a core: an argument of the
 # kernel itself, or a struct of such.

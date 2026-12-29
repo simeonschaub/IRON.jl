@@ -370,6 +370,19 @@ columns, the memory tiles keep them if they have the room, and the host sends th
 IRON does that by itself where it saves time; nothing in the kernel asks for it. The
 product of two 2048 x 2048 matrices of `Int8` takes 0.67 ms with it and 0.94 without.
 
+**Unroll the loops of a transpose.** A kernel says how its code is compiled with
+[`nt.@compiler_options`](@ref NPUTile.@compiler_options) in its body. With `unroll = true` a loop over
+tiles computes up to four vectors in an iteration, which makes transposes faster and most other loops slower:
+
+```julia
+function transpose_tiles!(y, x, tiles)
+    nt.@compiler_options unroll = true
+    j = nt.bid(1)
+    nt.store(y, (j, 1), transpose(nt.load(x, (1, j), tiles)))
+    return nothing
+end
+```
+
 **Pack what a core needs together.** The dense layers of the examples (see
 below) take the weights and the bias packed into one array, so that a core gets
 all it needs for a tile of the result in one transfer.

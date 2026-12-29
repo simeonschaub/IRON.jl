@@ -533,7 +533,7 @@ end
 
 """
     compile(program; path = nothing, workdir = nothing, flags = String[], verbose = false,
-            cache = true, checkpoint = false, unroll = false) -> CompiledProgram
+            cache = true, checkpoint = false) -> CompiledProgram
 
 Generate `program`'s MLIR, compile it to an NPU xclbin + instruction stream with
 `aiecc`/Peano, and wrap the result. `path`, if given, is where the `.mlir` is
@@ -545,7 +545,7 @@ in it (see `in_workdir`).
 `peano` overrides the Peano/llvm-aie install used for per-core codegen and linking
 (see [`aiecc_compile`](@ref)). With `checkpoint = true` the placed design is kept
 as well, which [`instructions`](@ref) needs to make other runtime sequences for
-this design. `unroll` is that of [`generate_mlir`](@ref).
+this design.
 
 With `cache = true` the compiled design is kept in Julia's on-disk object cache
 (see `CompilerCaching.ObjCache`), keyed on the MLIR, `flags` and the toolchain
@@ -570,14 +570,13 @@ function compile(
         verbose::Bool = false,
         cache::Bool = true,
         checkpoint::Bool = false,
-        unroll::Bool = false,
     )
     workdir === nothing && return in_workdir() do dir
-        compile(p; path, workdir = dir, peano, flags, verbose, cache, checkpoint, unroll)
+        compile(p; path, workdir = dir, peano, flags, verbose, cache, checkpoint)
     end
     check_toolchain(peano)
     isdir(workdir) || mkpath(workdir)
-    mlir = @lock GENERATE_LOCK generate_mlir(p; unroll)
+    mlir = @lock GENERATE_LOCK generate_mlir(p)
     mlir_file = path === nothing ? joinpath(workdir, "aie.mlir") : String(path)
     write(mlir_file, mlir)
     xclbin_file = joinpath(workdir, "design.xclbin")

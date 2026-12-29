@@ -161,11 +161,12 @@ arrays, and integers and `Float32` numbers known at run time. See
 
 `id` is what identifies the kernel in this session: the designs, the plans of
 the cores and the launches that are made of a kernel are kept by it. Two
-analyses have the same `id` only if they are the same code (see
-[`cached_tile_kernel`](@ref)).
+analyses have the same `id` only if they are the same code with the same `options`
+(see [`cached_tile_kernel`](@ref)).
 """
 struct TileKernel
     id::UInt
+    options::NPUTile.KernelOptions
     f::Any
     argtypes::Any
     ir::RegionIR.IR
@@ -773,10 +774,32 @@ function tile_kernel(@nospecialize(f), @nospecialize(argtypes); splice = nothing
     stored = unique!(Int[a.arg for a in reader.accesses if a.kind === :store])
     apart = unique!(Tuple{Int, Int}[(a.arg, s) for a in reader.accesses if haskey(moved, a.op) for s in stored])
     kernel = TileKernel(
-        id, f, argtypes, ir, reader.accesses, reader.loops, order, arrays, integers, floats, reader.axes, views, moved, stays, apart,
+        id, kernel_options(f, argtypes), f, argtypes, ir, reader.accesses, reader.loops, order, arrays, integers, floats, reader.axes, views, moved, stays, apart,
     )
     return kernel
 end
+
+# The function that a kernel for `argtypes` was written as, and the types that it is called with.
+written_call(f, argtypes) = f, Tuple{(T <: Constant ? Core.Typeof(T.parameters[2]) : T for T in argtypes.parameters)...}
+
+# What `nt.@compiler_options` says in the body of the kernel `f`.
+function kernel_options(@nospecialize(f), @nospecialize(argtypes))
+    f, types = written_call(f, argtypes)
+    code = only(code_lowered(f, types)).code
+    # Where arguments have default values, Julia makes methods that call their own function (their first slot) with more of them.
+    is_own(s) = Meta.isexpr(s, :call) && first(s.args) === Core.SlotNumber(1)
+    while any(is_own, code)
+        source, _ = only(code_typed(f, types; optimize = false))
+        call = source.code[findfirst(is_own, source.code)]
+        types = Tuple{(CC.widenconst(CC.argextype(a, source, CC.VarState[])) for a in call.args[2:end])...}
+        code = only(code_lowered(f, types)).code
+    end
+    return NPUTile.KernelOptions(; (s.args[2] => s.args[3] for s in code if Meta.isexpr(s, :meta) && first(s.args) === :IRON)...)
+end
+
+# `kernel` as it is compiled without `nt.@compiler_options`.
+without_options(kernel::TileKernel) =
+    TileKernel(kernel.id, NPUTile.KernelOptions(), (getfield(kernel, n) for n in fieldnames(TileKernel)[3:end])...)
 
 # The lock of the tables of tile kernels.
 const TILE_KERNELS_LOCK = ReentrantLock()
@@ -796,7 +819,7 @@ identity from this, and with it its place in the designs. Called with
 function interned_kernel(kernel::TileKernel)
     same = get!(() -> TileKernel[], INTERNED_KERNELS, RegionIR.structural_hash(kernel.ir))
     for known in same
-        (known.argtypes === kernel.argtypes && RegionIR.isequivalent(known.ir, kernel.ir)) && return known
+        (known.argtypes === kernel.argtypes && known.options === kernel.options && RegionIR.isequivalent(known.ir, kernel.ir)) && return known
     end
     push!(same, kernel)
     return kernel
@@ -827,7 +850,7 @@ function cached_tile_kernel(@nospecialize(f), @nospecialize(argtypes); distinct:
         kept = get(TILE_KERNELS, (f, argtypes, distinct), nothing)
         (kept !== nothing && kept[1] == world) && return kept[2]
         kernel = tile_kernel(f, argtypes; distinct)
-        (kept !== nothing && RegionIR.isequivalent(kernel.ir, kept[2].ir)) && (kernel = kept[2])
+        (kept !== nothing && kernel.options === kept[2].options && RegionIR.isequivalent(kernel.ir, kept[2].ir)) && (kernel = kept[2])
         TILE_KERNELS[(f, argtypes, distinct)] = (world, kernel)
         kernel
     end

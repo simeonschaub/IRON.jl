@@ -718,9 +718,9 @@ function check_sequence(p::Program)
 end
 
 """
-    DesignContext(; unroll = false)
+    DesignContext()
 
-What the cores of one design share while `generate_mlir` compiles them: `unroll` as there.
+What the cores of one design share while `generate_mlir` compiles them.
 """
 struct DesignContext
     # The functions that the cores call by name, mapped to their MLIR function types,
@@ -730,9 +730,8 @@ struct DesignContext
     # types of the function and its arguments. The cores mostly run the same few kernels,
     # and lowering a kernel only reads its IR.
     structured::Dict{Type, RegionIR.IR}
-    unroll::Bool
 end
-DesignContext(; unroll::Bool = false) = DesignContext(Dict{String, String}(), Dict{Type, RegionIR.IR}(), unroll)
+DesignContext() = DesignContext(Dict{String, String}(), Dict{Type, RegionIR.IR}())
 
 """
     CoreContext(design, endpoints = Dict())
@@ -962,21 +961,20 @@ function generate_sequence(p::Program; ctx::IR.Context = context())
 end
 
 """
-    generate_mlir(program; canonicalize = true, unroll = false, ctx = IRON.context()) -> String
+    generate_mlir(program; canonicalize = true, ctx = IRON.context()) -> String
 
 Compile `program` -- including its Julia kernels -- to MLIR and return the module
 as text, ready for `aie-opt`/`aiecc`.
 
 `canonicalize` folds constants and merges repeated values in the emitted kernels;
 see [`canonicalize!`](@ref). Pass `false` to see exactly what the kernel compiler
-emitted. With `unroll = true` the loop of a broadcast over tiles computes several vectors
-in an iteration (see `emit_unrolled!`).
+emitted.
 
 The upstream ops print with their custom assembly, while the `aie` ops print in
 generic form because this context does not have the dialect registered. `aie-opt`,
 which does, accepts either.
 """
-function generate_mlir(p::Program; canonicalize::Bool = true, unroll::Bool = false, ctx::IR.Context = context())
+function generate_mlir(p::Program; canonicalize::Bool = true, ctx::IR.Context = context())
     check_supported(p)
     rt = p.runtime
     device_body = IR.Block(IR.Type[], IR.Location[])
@@ -1039,7 +1037,7 @@ function generate_mlir(p::Program; canonicalize::Bool = true, unroll::Bool = fal
         )
     end
 
-    design = DesignContext(; unroll)
+    design = DesignContext()
     for (i, (w, tile)) in enumerate(zip(rt.workers, core_tiles))
         # A worker's scratch tiles are buffers of its tile, named after its position
         # among the workers.

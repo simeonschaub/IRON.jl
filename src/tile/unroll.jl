@@ -3,7 +3,7 @@
 #
 # Several vectors in an iteration:
 #
-# This is done where `unroll` of `TileOptions` asks for it. The core's compiler overlaps the iterations of a
+# This is done where `unroll` of `nt.@compiler_options` asks for it. The core's compiler overlaps the iterations of a
 # loop that carries its pointers (see `pointers.jl`) by itself, and most loops are faster with one vector in an
 # iteration. Transposes are what it is for: that of 1024 `BFloat16` takes 246 cycles with four and 310 with one.
 #
@@ -143,11 +143,12 @@ end
     emit_unrolled!(kc, block, op) -> Bool
 
 Emit the loop `op` of a tile kernel with several bodies in an iteration, if it
-is the loop of a broadcast, `unrolled_copies` says so and the design is made with
-`unroll` (see [`generate_mlir`](@ref)), and return whether it was emitted.
+is the loop of a broadcast, the kernel asks for it with `nt.@compiler_options` and
+`unrolled_copies` says so, and return whether it was emitted.
 """
 function emit_unrolled!(kc::KernelContext, block::IR.Block, op::RegionIR.Op)
-    (emitted_plan(kc) === nothing || (in_core(kc) && !kc.core.design.unroll)) && return false
+    em = emitted_plan(kc)
+    (em !== nothing && em.plan.kernel.options.unroll) || return false
     ir = kc.ir
     nest = lane_loop(ir, op)
     nest === nothing && return false

@@ -265,7 +265,7 @@ holds_whole(plan::LaunchPlan, held::Int) = all(plan.mappings) do m
 end
 
 """
-    TileOptions(; columns = CORE_COLUMNS, rows = true, keep = nothing, unroll = false)
+    TileOptions(; columns = CORE_COLUMNS, rows = true, keep = nothing)
     TileOptions(options; ...)
 
 What a launch of tile kernels may take, or `options` with some of it changed:
@@ -275,10 +275,7 @@ What a launch of tile kernels may take, or `options` with some of it changed:
 - `rows`: whether designs are made over rows where their kernels can run on one (see
   [`row_kernel`](@ref)). `false` is for measuring one against the other;
 - `keep`: whether memory tiles keep what a column shares and send it again: where that
-  pays (`nothing`), wherever they can, or not at all;
-- `unroll`: whether a loop over tiles computes up to four vectors in an iteration (see
-  `emit_unrolled!`), with the same results. This pays off for transposes (`transpose(a)`, `a'`),
-  which take fewer cycles with it. The code of a core gets longer, and most other loops slower.
+  pays (`nothing`), wherever they can, or not at all.
 
 What is kept by what launches depend on has all of them in its key.
 """
@@ -286,10 +283,9 @@ Base.@kwdef struct TileOptions
     columns::Int = CORE_COLUMNS
     rows::Bool = true
     keep::Union{Nothing, Bool} = nothing
-    unroll::Bool = false
 end
-TileOptions(o::TileOptions; columns = o.columns, rows = o.rows, keep = o.keep, unroll = o.unroll) =
-    TileOptions(columns, rows, keep, unroll)
+TileOptions(o::TileOptions; columns = o.columns, rows = o.rows, keep = o.keep) =
+    TileOptions(columns, rows, keep)
 
 # Whether memory tiles may pad for `kernels`. Those of a design over rows cannot: they put the tiles in order.
 asks_borders(kernels::Vector{TileKernel}, options::TileOptions) =
@@ -1393,7 +1389,7 @@ function header_words(design::TileDesign, stages::Vector{StageLaunch})
         # The stage may be on another kernel with the same program (see `SAME_PROGRAM`).
         kernel = stage.plan.kernel
         ir = kernel.ir
-        values = kernel === plan.kernel ? plan.fields : first(launch_values(ir, index_only_ops(ir)))
+        values = kernel.ir === plan.kernel.ir ? plan.fields : first(launch_values(ir, index_only_ops(ir)))
         map(v -> RegionIR.type(ir, v), values) == map(v -> RegionIR.type(plan.kernel.ir, v), plan.fields) ||
             throw(KernelError("the tile kernel `$(kernel.f)` is not the program that its design has for it"))
         # The field that each `Float32` argument of the kernel is, if the cores use it.

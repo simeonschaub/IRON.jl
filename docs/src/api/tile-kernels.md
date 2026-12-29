@@ -35,6 +35,7 @@ NPUTile.design
 ## In a kernel
 
 ```@docs
+NPUTile.@compiler_options
 NPUTile.bid
 NPUTile.num_blocks
 NPUTile.num_tiles

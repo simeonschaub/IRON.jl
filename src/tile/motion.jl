@@ -102,7 +102,7 @@ the one object that a design has where two do not fit (see `TileDesign`).
 """
 function planned_bytes(@nospecialize(f), @nospecialize(argtypes), ir::RegionIR.IR, reader::KernelReader, order::Vector{Any})
     kernel = TileKernel(
-        UInt(0), f, argtypes, ir, reader.accesses, reader.loops, order, Int[], Int[], Int[], reader.axes, TileView[],
+        UInt(0), NPUTile.KernelOptions(), f, argtypes, ir, reader.accesses, reader.loops, order, Int[], Int[], Int[], reader.axes, TileView[],
         Dict{RegionIR.Op, Vector{Int}}(), Dict{RegionIR.Op, String}(), Tuple{Int, Int}[],
     )
     return try
