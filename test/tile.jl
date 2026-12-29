@@ -3473,17 +3473,28 @@ if npu_present()
         end
 
         @testset "reductions, searches and transposes" begin
-            # A `NaN` leaves the index within its column, and the other columns as they are.
+            # The first `NaN` is found before any other element, whatever its sign and bits.
+            nans = reinterpret.(Float32, [0x7fc00000, 0xffc00000, 0x7f810000, 0xffff0000])
             for M in (16, 48)
                 X = rand(rng, BFloat16.(-2:2), M, 4)
-                X[rand(rng, 1:M, 3), 2] .= BFloat16(NaN)
+                X[rand(rng, 1:M, 3), 2] .= BFloat16.(rand(rng, nans, 3))
+                X[M, 3] = -BFloat16(NaN)
                 high, low = NPUArray{Int32}(undef, 1, 4), NPUArray{Int32}(undef, 1, 4)
                 quiet(() -> @npu grid = (4,) TileKernels.converted_classes!(high, low, NPUArray(X), nt.Constant((M, 1))))
-                for (index, search) in ((Array(high), argmax), (Array(low), argmin))
-                    @test all(in(1:M), index)
-                    @test index[[1, 3, 4]] == first.(Tuple.(vec(search(X[:, [1, 3, 4]]; dims = 1))))
-                end
+                @test Array(high) == Int32.(first.(Tuple.(argmax(X; dims = 1))))
+                @test Array(low) == Int32.(first.(Tuple.(argmin(X; dims = 1))))
             end
+            X = Float32.(rand(rng, -3:3, 32, 64))
+            X[rand(rng, eachindex(X), 30)] = rand(rng, nans, 30)
+            x = NPUArray(X)
+            index, value = NPUArray{Int32}(undef, 1, 64), NPUArray{Float32}(undef, 1, 64)
+            quiet(() -> @npu grid = (4,) TileKernels.largest_of_columns!(index, value, x, nt.Constant((32, 16))))
+            @test isequal(Array(value), maximum(X; dims = 1)) && Array(index) == Int32.(first.(Tuple.(argmax(X; dims = 1))))
+            index, value = NPUArray{Int32}(undef, 32, 4), NPUArray{Float32}(undef, 32, 4)
+            quiet(() -> @npu grid = (4,) TileKernels.smallest_of_rows!(index, value, x, nt.Constant((32, 16))))
+            parts = [X[:, (16j - 15):(16j)] for j in 1:4]
+            @test isequal(Array(value), hcat((minimum(p; dims = 2) for p in parts)...))
+            @test Array(index) == hcat((Int32.(last.(Tuple.(argmin(p; dims = 2)))) for p in parts)...)
             for T in (Float32, Int32)
                 # Few values, so that many are equal: the first is found.
                 X = T.(rand(rng, -3:3, 32, 64))
