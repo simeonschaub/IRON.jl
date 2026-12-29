@@ -295,20 +295,19 @@ function relocate_manifest(
 end
 
 # `sequence` with the memory tiles' transfers of links that keep what they are sent (see
-# `kept.jl`) on the tiles and channels that `design` was placed with.
+# `kept.jl`) on the tiles and channels that `design` was placed with. Several links can be on
+# one tile, so the channels of a link are those of the tasks that use its buffer.
 function placed_tasks(design::AbstractString, sequence::AbstractString)
     endpoint = r"aiex\.dma_configure_task_for @([\w$.-]+)_(recv|send) "
     occursin(endpoint, sequence) || return sequence
-    tiles = Dict(m[1] => m[2] for m in eachmatch(r"%([\w$.-]+)_kept = aie\.buffer\((%[\w$.-]+)\)", design))
-    channels = Dict((m[1], m[2]) => m[3] for m in eachmatch(r"aiex\.dma_configure_task\((%[\w$.-]+), (S2MM|MM2S), (\d+)\)", design))
+    placed = r"aiex\.dma_configure_task(\(%[\w$.-]+, (S2MM|MM2S), \d+\)) \{[^}]*?aie\.dma_bd\(%([\w$.-]+)_kept "
+    channels = Dict((m[3], m[2]) => m[1] for m in eachmatch(placed, design))
     return replace(
         sequence, endpoint => function (task)
             name, way = match(endpoint, task)
-            direction = way == "recv" ? "S2MM" : "MM2S"
-            tile = get(tiles, name, nothing)
-            channel = get(channels, (tile, direction), nothing)
+            channel = get(channels, (name, way == "recv" ? "S2MM" : "MM2S"), nothing)
             channel === nothing && error("IRON: the runtime sequence programs the memory tile of \"$name\", which the checkpointed design does not")
-            return "aiex.dma_configure_task($tile, $direction, $channel) "
+            return "aiex.dma_configure_task$channel "
         end
     )
 end

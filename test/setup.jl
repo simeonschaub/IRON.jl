@@ -176,3 +176,24 @@ end
 
 # `run_kernel`, which runs a kernel on the host.
 include("jit.jl")
+
+# The sum of two matrices, `times` times over, whose links are on one memory tile that keeps them.
+function sum_of_two!(c, a, b)
+    for j in 1:size(a, 2), i in 1:size(a, 1)
+        c[i, j] = a[i, j] + b[i, j]
+    end
+    return nothing
+end
+const SUM_OBJECT = Tile{Int8, Tuple{16, 32}}
+function two_kept_program(K, times)
+    rt = Runtime()
+    in, out, c = ObjectFifo{SUM_OBJECT}.(("a_in", "b_in")), ObjectFifo{SUM_OBJECT}.(("a", "b")), ObjectFifo{SUM_OBJECT}("c")
+    start!(rt, Worker(sum_of_two!, [producer(c), consumer.(out)...]))
+    for i in 1:2
+        link!(rt, in[i] => out[i]; kept = 65536, col = 0)
+        fill!(rt, producer(in[i]), i; repeat = times)
+    end
+    drain!(rt, consumer(c), 3)
+    matrix(columns) = Tile{Int8, Tuple{16, columns}}
+    return Program(npu2, rt, [matrix(K), matrix(K), matrix(K * times)])
+end

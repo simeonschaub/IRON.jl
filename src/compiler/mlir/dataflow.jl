@@ -321,22 +321,25 @@ stream from the host is staged, fanned out and re-laid-out on its way to the cor
 channels alone; give it when the objects of several links would not fit in one
 memory tile's 512 KiB together.
 
-With `kept`, for one input that the host fills and one output, the memory tile has a buffer of
-that many bytes instead of the objects of the two FIFOs, and the sequence of each launch
-programs it: what a [`fill!`](@ref) with `repeat` sends is kept, if it fits, and sent to the
-cores that many times. The host sends it once, or twice for more than 32 times, and
-every time for more than 64. How much that is and how often can
-differ between the sequences of one design (see [`instructions`](@ref)). The next transfer
-is received into one half of the buffer while the other half is sent, if each fits a half.
-`output` has the order of its objects or sends them in strips of rows.
+With `kept`, for one input that the host fills and one output, the memory tile has a
+buffer of that many bytes instead of the objects of the two FIFOs. It keeps what a
+[`fill!`](@ref) with `repeat` sends, if it fits, and sends it to the cores that many
+times. The host sends it once, twice for more than 32 times, and every time for more
+than 64 or if it does not fit. How much that is and how often is not part of the
+design, so it can differ between its sequences (see [`instructions`](@ref)). While one
+half of the buffer is sent, the next transfer is received into the other, if each fits
+a half. `output` sends its objects as they are or in strips of rows (`to_stream`).
 
-The memory tile has two limits. A channel queues four transfers besides the one that it runs,
-and more than that hang the launch. One of the host's is one of the memory tile's, two if it is
-sent again, and up to four for more than 32 times or if it does not fit, so a sequence
-must wait for results before it starts more than the queue takes; what is sent once goes with
-the transfer before it. A transfer that is more than that by itself is an error. And transfers that differ in size,
-`repeat` or half of the buffer have buffer descriptors of their own, of which a sequence
-can use 24 at most, less those of other links: more than that is an error.
+A memory tile takes only so many transfers from a sequence:
+
+  - A channel queues four besides the one that it runs. A `fill!` is one of them, two
+    if it is sent again, and up to four for more than 32 times or if it does not fit.
+    What is sent once goes with the `fill!` before it. A sequence that starts more
+    without an [`await!`](@ref) of a [`drain!`](@ref) between them is an error. The drain
+    has to take the results of all that was sent before: with less, the launch can hang.
+  - Transfers that differ in size, `repeat` or half of the buffer have buffer
+    descriptors of their own. A sequence can use 24 in each direction, less those of
+    other links, and more is an error.
 """
 function link!(rt::Runtime, p::Pair; offsets = nothing, col::Union{Nothing, Integer} = nothing, kept::Integer = 0)
     inputs = p.first isa ObjectFifo ? ObjectFifo[p.first] : collect(ObjectFifo, p.first)
@@ -358,6 +361,9 @@ function link!(rt::Runtime, p::Pair; offsets = nothing, col::Union{Nothing, Inte
         link = Link(inputs, outputs, Int[], Int[], col, kept)
         if is_kept(link)
             outputs[1].resize === nothing || error("IRON: a memory tile that keeps the objects of \"$(outputs[1].name)\" cannot `resize` them")
+            for f in (inputs[1], outputs[1])
+                f.repeat == 1 && f.from_stream === nothing || error("IRON: \"$(f.name)\" has `repeat` or `from_stream`, which a memory tile with `kept` does not follow")
+            end
             kept_order(link)
             kept_room(link, 1) > 0 || error("IRON: the $kept bytes that a memory tile keeps for \"$(inputs[1].name)\" are less than two objects")
         end
@@ -910,6 +916,7 @@ function emit_runtime_sequence!(ctx::IR.Context, p::Program)
         elseif step isa Await
             push!(body, dma_await_task_op(ctx, tasks[step.transfer]))
             retire!(step.transfer)
+            step.transfer.endpoint.port === Consume && foreach(note_result!, values(programs))
         else
             push!(body, dma_free_task_op(ctx, tasks[step.transfer]))
             retire!(step.transfer)

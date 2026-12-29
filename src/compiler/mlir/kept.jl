@@ -138,13 +138,15 @@ mutable struct KeptProgram
     times::Int
     # How many of the next pieces a task that has been started sends already.
     chained::Int
+    # The tasks that send and that no result has been waited for since.
+    queued::Int
     # The buffer descriptors of its tasks that receive and of those that send.
     received::Int
     sent::Int
     # Whether the text of the tasks is wanted, not their number alone.
     const written::Bool
 end
-KeptProgram(l::Link; written::Bool = true) = KeptProgram(l, Dict{Any, String}(), 0, 0, 0, 0, 0, written)
+KeptProgram(l::Link; written::Bool = true) = KeptProgram(l, Dict{Any, String}(), 0, 0, 0, 0, 0, 0, written)
 
 # The buffer descriptors that a channel of a memory tile can have, with every other channel. Those
 # of the rings that the design runs by itself are among them.
@@ -154,7 +156,11 @@ const MEMORY_CHANNEL_DESCRIPTORS = 24
 # repeat)`, which a sequence makes one after the other on `l`. They are in use until it ends.
 function kept_descriptors_used(l::Link, transfers::Vector{Tuple{Int, Int}})
     p = KeptProgram(l; written = false)
-    foreach(i -> kept_transfer!(p, transfers[i]..., @view(transfers[(i + 1):end])), eachindex(transfers))
+    for i in eachindex(transfers)
+        # When the sequence waits is not part of the plan.
+        note_result!(p)
+        kept_transfer!(p, transfers[i]..., @view(transfers[(i + 1):end]))
+    end
     return (; p.received, p.sent)
 end
 
@@ -191,8 +197,8 @@ const KEPT_CHAIN = 3
 # the task of the piece before: it is sent once and takes a half of the buffer.
 kept_once(l::Link, elements::Int, repeat::Int) = repeat == 1 && kept_fits(l, elements) && elements <= kept_room(l, 1)
 
-# How many tasks to the cores the memory tile of `l` starts for one transfer of the host's of
-# `elements`, which they take `repeat` times (see `kept_transfer!`).
+# For planning a sequence: how many tasks to the cores the memory tile of `l` starts for one
+# transfer of the host's of `elements`, which they take `repeat` times (see `kept_transfer!`).
 function kept_sends(l::Link, elements::Int, repeat::Int)
     kept_again(l, elements, repeat) && return sum(piece -> kept_times(repeat, piece) > 1 ? 2 : 1, 1:kept_pieces(repeat))
     return ring_sends(elements * repeat, ring_chunk(l, elements * repeat))
@@ -229,11 +235,6 @@ function kept_transfer!(p::KeptProgram, elements::Int, repeat::Int, next = Tuple
     l = p.link
     half, chunk, object = kept_half(l), kept_room(l, 1), length(tiletype(only(l.outputs)))
     out = String[]
-    sends = kept_sends(l, elements, repeat)
-    sends <= CHANNEL_QUEUE + 1 || error(
-        "IRON: a transfer of $elements elements on \"$(only(l.inputs).name)\" that is sent $repeat times is $sends of its \
-        memory tile's, and a channel takes $(CHANNEL_QUEUE + 1) at once: make several transfers of it, and wait for the results between them"
-    )
     if kept_again(l, elements, repeat)
         host = kept_pieces(repeat)
         halves = elements <= chunk ? 1 : 2
@@ -280,8 +281,27 @@ function kept_transfer!(p::KeptProgram, elements::Int, repeat::Int, next = Tuple
     return out
 end
 
-start!(out::Vector{String}, p::KeptProgram, key, make) =
-    push!(out, "aiex.dma_start_task($(get!(() -> (name = "%$(only(p.link.inputs).name)_task$(length(p.tasks))"; append!(out, make(name)); name), p.tasks, key)))")
+# Start the task of `key`, whose text is `make(name)`. `sends` says that it sends to the cores.
+function start!(out::Vector{String}, p::KeptProgram, key, make, sends::Bool)
+    name = only(p.link.inputs).name
+    if sends && (p.queued += 1) > CHANNEL_QUEUE + 1
+        error(
+            "IRON: the sequence starts more than $(CHANNEL_QUEUE + 1) transfers of the memory tile of \"$name\" to the cores, \
+            which its channel takes at once, without waiting for a result: wait for a `drain!` between them, \
+            and make several of a `fill!` that is too much by itself"
+        )
+    end
+    task = get!(p.tasks, key) do
+        task = "%$(name)_task$(length(p.tasks))"
+        append!(out, make(task))
+        return task
+    end
+    return push!(out, "aiex.dma_start_task($task)")
+end
+
+# Note that the sequence has waited for a result: the cores have taken all that was sent for it.
+# A task that sends the next pieces too goes on (see `chained`).
+note_result!(p::KeptProgram) = (p.queued = min(p.chained, 1); nothing)
 
 # Start receiving `elements` at `offset` of the buffer, in `halves` halves of it, to be sent
 # `times` times.
@@ -295,7 +315,7 @@ function start_receive!(out, p::KeptProgram, offset::Int, elements::Int, times::
                         for (i, bd) in enumerate(bds)
                 ], p
             )
-        end
+        end, false
     )
 end
 
@@ -308,7 +328,7 @@ function start_send!(out, p::KeptProgram, way::Symbol, pieces::Vector{NTuple{3, 
                 (only(kept_descriptors(p.link, :send, offset, elements)), ("full", 1), way === :last ? ("space", halves) : ("zero", 0))
             end
             return kept_task(task, "$(only(p.link.inputs).name)_send", times, bds, p)
-        end
+        end, true
     )
 end
 
@@ -326,7 +346,7 @@ function start_ring!(out, p::KeptProgram, way::Symbol, chunk::Int, rounds::Int)
                 end
             end
             return kept_task(task, "$(name)_$(way === :recv ? "recv" : "send")", rounds, reduce(vcat, bds), p)
-        end
+        end, way !== :recv
     )
 end
 

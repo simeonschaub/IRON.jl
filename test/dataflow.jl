@@ -867,6 +867,26 @@ end
     @test repeats(kept(1024, 32)) == [31, 32] && repeats(kept(1024, 33)) == [31, 2, 33]
     # At what the queue of the channel takes, and one more, which the host sends every time.
     @test repeats(kept(1024, 64)) == [31, 31, 2, 64] && repeats(kept(1024, 65)) == [20, 20, 65, 65]
+    # Two links on one memory tile, each on the channels that the placed design has for its buffer.
+    placed = join(
+        "%$i = aiex.dma_configure_task(%mem_tile_0_1, $way, $channel) {\n" *
+            "aie.use_lock(%$(name)_full, Release, %c1_i32)\naie.dma_bd(%$(name)_kept : memref<65536xi8> offset = 0 len = 512)\n}\n"
+            for (i, (name, way, channel)) in enumerate([("a_in", "S2MM", 0), ("a_in", "MM2S", 1), ("b_in", "S2MM", 2), ("b_in", "MM2S", 3)])
+    )
+    sequence = IRON.placed_tasks(placed, IRON.generate_sequence(two_kept_program(1024, 5)))
+    used = Set((m[2], m[1]) for m in eachmatch(r"dma_configure_task\(%mem_tile_0_1, (\w+, \d)\) \{[^}]*?dma_bd\(%(\w+)_kept", sequence))
+    @test used == Set([("a_in", "S2MM, 0"), ("a_in", "MM2S, 1"), ("b_in", "S2MM, 2"), ("b_in", "MM2S, 3")])
+    @test_throws "programs the memory tile of \"a_in\", which the checkpointed design does not" IRON.placed_tasks("", IRON.generate_sequence(kept(1024, 5)))
+
+    # The buffer is part of the design, and what goes through it is not.
+    @test IRON.design_difference(kept(1024, 5), kept(2048, 7)) === nothing
+    @test all(bytes -> IRON.design_difference(kept(1024, 5), kept(1024, 5; bytes)) == "link 1 is another", (0, 131072))
+    # What a program of a memory tile does not follow.
+    for option in ((; repeat = 2), (; from_stream = transpose))
+        @test_throws "a memory tile with `kept` does not follow" link!(
+            Runtime(), ObjectFifo{object}("in") => ObjectFifo{object}("out"; option...); kept = 65536
+        )
+    end
     let link = only(kept(1024, 5).runtime.links)
         for repeat in 1:200, elements in (512, 1024 * 16, 1024 * 48, 1024 * 128)
             program = IRON.KeptProgram(link)
@@ -887,7 +907,30 @@ end
     end
     # It would send the first run again in place of the next.
     @test_throws "its memory tile keeps what it is sent" IRON.generate_sequence(kept(1024, 2; sent = IRON.AccessPattern(0, [(8192, 1)]), steps = [8192]))
-    @test_throws "memory tile's, and a channel takes 5 at once" IRON.generate_sequence(kept(24576, 256))
+    # More than the channel takes at once: one transfer, or several without a result between them.
+    full_queue = "starts more than 5 transfers of the memory tile of \"a_in\""
+    @test_throws full_queue IRON.generate_sequence(kept(24576, 256))
+    # `n` transfers sent from 5 times on, each waited for with `wait`.
+    function several(n; wait)
+        p = kept(1024, 5)
+        fill, drain = IRON.transfers(p.runtime)
+        empty!(p.runtime.sequence)
+        for times in 5:(4 + n)
+            result = IRON.Transfer(drain.endpoint, drain.parts, times, true)
+            push!(p.runtime.sequence, IRON.Transfer(fill.endpoint, fill.parts, times, fill.wait), result)
+            wait && push!(p.runtime.sequence, IRON.Await(result))
+        end
+        return p
+    end
+    @test IRON.generate_sequence(several(2; wait = false)) isa String
+    @test_throws full_queue IRON.generate_sequence(several(3; wait = false))
+    @test IRON.generate_sequence(several(4; wait = true)) isa String
+    # A result does not end a task that also sends the next pieces.
+    let program = IRON.KeptProgram(only(kept(1024, 5).runtime.links))
+        program.queued, program.chained = 5, 2
+        IRON.note_result!(program)
+        @test program.queued == 1
+    end
     let program = IRON.KeptProgram(only(kept(1024, 5).runtime.links))
         foreach(_ -> IRON.count_full!(program, IRON.KEPT_REPEATS), 1:3)
         @test_throws "would send two pieces 32 and 33 times, and its lock counts to 63" IRON.count_full!(program, IRON.KEPT_REPEATS + 1)
@@ -897,6 +940,7 @@ end
     let link = only(kept(1024, 5).runtime.links), program = IRON.KeptProgram(link), round = [(512, 1), (1024 * 16, 4)]
         transfers = [(512, 1); repeat(round, 3)]
         tasks = map(eachindex(transfers)) do i
+            IRON.note_result!(program)
             text = join(IRON.kept_transfer!(program, transfers[i]..., transfers[(i + 1):end]), '\n')
             count(r"dma_start_task", text), count(r"_send \{", text), count(r"aie.dma_bd", text)
         end
@@ -906,16 +950,10 @@ end
         @test IRON.kept_sends(link, [(512, 1), (1024 * 128, 4)]) == 1 + IRON.kept_sends(link, 1024 * 128, 4)
     end
     # The descriptors of a memory tile's channel, and more of them.
-    let several(n) = begin
-            p = kept(1024, 5)
-            fill = only(filter(t -> t isa IRON.Transfer && t.endpoint.fifo.name == "a_in", p.runtime.sequence))
-            again = [IRON.Transfer(fill.endpoint, fill.parts, i, fill.wait) for i in 5:(4 + n)]
-            splice!(p.runtime.sequence, findfirst(==(fill), p.runtime.sequence), again)
-            p, maximum(IRON.kept_descriptors_used(only(p.runtime.links), [(1024 * 16, i) for i in 5:(4 + n)]))
-        end
-        fits = last(filter(n -> last(several(n)) <= IRON.MEMORY_CHANNEL_DESCRIPTORS, 1:20))
-        @test occursin("a_in_send", IRON.generate_sequence(first(several(fits))))
-        @test_throws "buffer descriptors, and a channel has 24" IRON.generate_sequence(first(several(fits + 1)))
+    let link = only(kept(1024, 5).runtime.links), used(n) = maximum(IRON.kept_descriptors_used(link, [(1024 * 16, i) for i in 5:(4 + n)]))
+        fits = last(filter(n -> used(n) <= IRON.MEMORY_CHANNEL_DESCRIPTORS, 1:20))
+        @test occursin("a_in_send", IRON.generate_sequence(several(fits; wait = true)))
+        @test_throws "buffer descriptors, and a channel has 24" IRON.generate_sequence(several(fits + 1; wait = true))
     end
     # More than the buffer goes through it, and is sent again by the host.
     @test repeats(kept(8192, 3)) == [6, 6, 3, 3]
