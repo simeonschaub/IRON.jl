@@ -789,8 +789,9 @@ if npu_present()
         @testset "$name on $(second === :long ? "one design" : "two designs")" for second in (:long, :one), (name, launches) in hazards(second)
             launch!(design, from, to) = IRON.launch_instructions!(designs[design], [ArrayUse(from, true, false), ArrayUse(to, false, true)])
             # Other numbers every time: what a launch before left is not right. Without
-            # the wait across designs, the NPU gets some of them wrong, not all.
-            @test all(seed -> in_order(launch!, NPUArray, 1024, launches, seed), 1:100)
+            # the wait across designs, the NPU gets 17 to 29 of 100 seeds wrong, so 50
+            # all but surely have one.
+            @test all(seed -> in_order(launch!, NPUArray, 1024, launches, seed), 1:50)
         end
 
         @testset "chains of runs" begin
