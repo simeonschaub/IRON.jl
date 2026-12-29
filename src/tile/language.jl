@@ -1040,8 +1040,8 @@ const UNRULED = Union{typeof(<<), typeof(>>), typeof(>>>), typeof(copysign), typ
 # The rows of a column that a broadcast computes at a time: as many lanes as
 # fill a vector register with the widest element type of the expression, so
 # 64 of `Int8`, 32 of `Int16` and of `BFloat16`, and 16 of the others. The
-# operands, what every function of the expression gives, and both types of a
-# number that is converted count. It is $TILE_LANES if the rows of the result
+# operands, what every function of the expression gives, and the type that a
+# number is converted to count. It is $TILE_LANES if the rows of the result
 # are no multiple of more, or if a function has a method for `Vec`s of
 # $TILE_LANES lanes only.
 @generated broadcast_lanes(bc::Base.Broadcast.Broadcasted{TileStyle}) = ruled_code(bc; lanes = true)
@@ -1050,7 +1050,7 @@ const UNRULED = Union{typeof(<<), typeof(>>), typeof(>>>), typeof(copysign), typ
 @generated function widest_lanes(::Val{M}, xs::Vararg{Any, A}) where {M, A}
     bits, rows = 0, M
     for X in xs
-        types = X <: Union{Tile, Window} ? (eltype(X),) : X <: Splat ? (X.parameters...,) :
+        types = X <: Union{Tile, Window} ? (eltype(X),) : X <: Splat ? (X.parameters[1],) :
             (X <: Type && X isa DataType && !isempty(X.parameters)) ? (X.parameters[1],) : ()
         # A window is read where it is in its tile, whose rows count too.
         X <: Window && (rows = gcd(rows, X.parameters[3]))

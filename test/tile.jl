@@ -2226,6 +2226,15 @@ end
         @test sums((16, 8)) == 4 && sums((16, 9)) == 5
     end
 
+    @testset "a number in a broadcast has the lanes of what it is converted to" begin
+        # `Float32` bounds of `BFloat16` elements: 32 lanes at a time, and not the 16 of a `Float32`.
+        A = nt.TileArray{BFloat16, 2}
+        f(a, b) = clamp.(a, -1.005f0, 1.01171875f0) .+ b
+        kernel = IRON.tile_kernel(TileKernels.broadcast_of!, Tuple{A, A, A, typeof(nt.Constant(f)), typeof(nt.Constant((64, 1)))})
+        core = first(split(generate_mlir(IRON.canonical_program(IRON.kernels_design([kernel]))), "aie.end"))
+        @test occursin("vector<32xbf16>", core) && !occursin("vector<16xbf16>", core)
+    end
+
     @testset "parts of narrow tiles at any row" begin
         # A part that starts within a register is read with the lanes of its broadcast, also where
         # those are half a register (`BFloat16` for sums of `Float32`) or two (`Int16` at 64 lanes).
@@ -3456,6 +3465,18 @@ if npu_present()
             y, a, b = NPUArray{Float32}(undef, 16, 64), NPUArray(A), NPUArray(B)
             quiet(() -> @npu grid = (4,) TileKernels.broadcast_of!(y, a, b, nt.Constant(TileKernels.squared_sum), nt.Constant((16, 16))))
             @test Array(y) == A .^ 2 .+ B
+        end
+
+        @testset "numbers that no `BFloat16` is equal to as bounds" begin
+            # Each number is rounded to a `BFloat16` first. The middle of two goes to the even one.
+            X = [BFloat16[NaN, Inf, -Inf, 0, -0.0, 1, -1, 1.0078125, 1.015625, 0.9921875, -1.0078125, -1.015625]; BFloat16.(range(-3.0f0, 3.0f0; length = 244))]
+            x, y = NPUArray(repeat(X, 1, 4)), NPUArray{BFloat16}(undef, 256, 4)
+            for (lo, hi) in ((-1.005f0, 1.0117f0), (1.00390625f0, 1.01171875f0), (-Inf32, 1.0f-45))
+                f(a, b) = clamp.(a, lo, hi)
+                quiet(() -> @npu grid = (4,) TileKernels.broadcast_of!(y, x, x, nt.Constant(f), nt.Constant((256, 1))))
+                right = clamp.(X, BFloat16(lo), BFloat16(hi))
+                @test all(g -> all(i -> isnan(X[i]) || Array(y)[i, g] == right[i], eachindex(X)), 1:4)
+            end
         end
 
         @testset "several vectors in an iteration of a broadcast" begin
