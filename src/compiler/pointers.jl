@@ -13,9 +13,9 @@
 # same as before.
 #
 # Accesses that are a constant apart, such as to two columns of one tile, have a pointer each: with one for
-# both, a loop of 160 cycles was measured to take 5% more. Addresses from a mask are the exception (see
-# `is_masked`): these accesses share a pointer that is moved by the constant. A loop of more addresses than
-# `CARRIED_POINTERS` keeps its subscripts.
+# both, a loop of 160 cycles was measured to take 5% more. They share a pointer that is moved by the constant
+# where a loop has more addresses than `CARRIED_POINTERS`, as that of a copy of four vectors in an iteration,
+# if loads and stores reach all of them (see `in_reach`), and where the addresses come from a mask (see `is_masked`).
 
 """
     LinearForm(constant, terms)
@@ -115,12 +115,15 @@ struct LaneAccess
     offset::LinearForm
 end
 
+# The type of the vector that a `vector.load` or a `vector.store` moves.
+accessed_type(op::IR.Operation) = IR.type(IR.name(op) == "vector.load" ? IR.result(op, 1) : IR.operand(op, 1))
+
 # The access that `op` of `body` is, if its address is linear and known to be a
 # multiple of `lane_alignment`. The core compiler takes an access at any other address
 # apart, by its subscripts, and a load or a store through a pointer states the alignment.
 function lane_access(core::CoreContext, op::IR.Operation, body::Union{Nothing, IR.Block})
     first_index = IR.name(op) == "vector.load" ? 2 : IR.name(op) == "vector.store" ? 3 : return nothing
-    type = IR.type(first_index == 2 ? IR.result(op, 1) : IR.operand(op, 1))
+    type = accessed_type(op)
     bytes = element_bytes(type)
     (ndims(type) == 1 && bytes !== nothing) || return nothing
 
@@ -172,23 +175,43 @@ function is_masked(value::IR.Value)
     return IR.name(op) in ("arith.addi", "arith.subi", "arith.muli") && any(is_masked, IR.operands(op))
 end
 
+# The accesses that share a pointer, by the buffer, all of the offset but its constant, and that constant if
+# accesses that are a constant apart have pointers `apart`; and the keys in the order of the code.
+function pointer_groups(accesses::Vector{LaneAccess}, apart::Bool)
+    groups = Dict{Tuple{IR.Value, Dict{IR.Value, Int}, Int}, Vector{LaneAccess}}()
+    order = keytype(groups)[]
+    for access in accesses
+        terms = Dict(access.offset.terms)
+        key = (access.base, terms, apart && !any(is_masked, keys(terms)) ? access.offset.constant : 0)
+        haskey(groups, key) || push!(order, key)
+        push!(get!(Vector{LaneAccess}, groups, key), access)
+    end
+    return groups, order
+end
+
+# Whether loads and stores through a pointer to the first of `accesses` reach all of them: one has a constant of
+# up to seven vectors in it. For any that is further, the core computes an address in a register of its own.
+function in_reach(accesses::Vector{LaneAccess})
+    first_offset = minimum(access.offset.constant for access in accesses)
+    return all(access -> access.offset.constant - first_offset <= 7 * lane_alignment(accessed_type(access.op)), accesses)
+end
+
 function carry_pointers!(ctx::IR.Context, core::CoreContext, loop::IR.Operation)
     body = IR.first_block(IR.region(loop, 1))
     counter, step = IR.argument(body, 1), constant_index(IR.operand(loop, 3))
     step === nothing && return nothing
-    # The accesses of a pointer: those to one address, or, at rows that a mask gives, a constant apart.
-    groups = Dict{Tuple{IR.Value, Dict{IR.Value, Int}, Int}, Vector{LaneAccess}}()
-    order = keytype(groups)[]
+    accesses = LaneAccess[]
     for op in body
         access = lane_access(core, op, body)
         access === nothing && continue
-        terms = Dict(access.offset.terms)
+        terms = map(first, access.offset.terms)
         # An offset from another value that the loop carries is not known before it.
-        haskey(terms, counter) || continue
-        any(v -> v != counter && is_defined_in(v, body), keys(terms)) && continue
-        key = (access.base, terms, any(is_masked, keys(terms)) ? 0 : access.offset.constant)
-        haskey(groups, key) || push!(order, key)
-        push!(get!(Vector{LaneAccess}, groups, key), access)
+        counter in terms && !any(v -> v != counter && is_defined_in(v, body), terms) && push!(accesses, access)
+    end
+    groups, order = pointer_groups(accesses, true)
+    if length(order) > CARRIED_POINTERS
+        groups, order = pointer_groups(accesses, false)
+        all(in_reach, values(groups)) || return nothing
     end
     1 <= length(order) <= CARRIED_POINTERS || return nothing
 

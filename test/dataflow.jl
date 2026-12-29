@@ -79,6 +79,14 @@ function copies_two!(a::Tile{Int32, Tuple{M, N}}, b, c) where {M, N}
     end
     return nothing
 end
+# Eight addresses in an iteration, four columns of each tile.
+function copies_four_columns!(a::Tile{Int32, Tuple{M, 4}}, b, c) where {M}
+    for i in 1:16:M
+        columns = ntuple(j -> vload(Vec{16, Int32}, a, i, j), Val(4))
+        ntuple(j -> vstore!(columns[j], c, i, j), Val(4))
+    end
+    return nothing
+end
 
 # Vectors of two registers from 64 bytes past a multiple of their size on.
 function copies_wide!(a::Tile{Int32, Tuple{M, N}}, b, c) where {M, N}
@@ -477,6 +485,11 @@ end
     # Two addresses that are a constant apart have a pointer each.
     ir = core_code(copies_two!, T)
     @test count("llvm.load", ir) == count("llvm.store", ir) == 2 && count(r"iter_args\(.*\) -> \(!llvm.ptr(, !llvm.ptr){3}\)", ir) == 1
+    # More addresses than pointers share one for each tile, if a load or a store reaches all of them.
+    ir = core_code(copies_four_columns!, Tile{Int32, Tuple{32, 4}})
+    @test count("llvm.load", ir) == count("llvm.store", ir) == 4 && count(r"iter_args\(.*\) -> \(!llvm.ptr, !llvm.ptr\)", ir) == 1
+    ir = core_code(copies_four_columns!, Tile{Int32, Tuple{128, 4}})
+    @test count("vector.load", ir) == count("vector.store", ir) == 4 && !occursin("llvm.load", ir)
     # An address that is not known to be aligned, and one that is not linear.
     for kernel in (copies_unaligned!, copies_squares!)
         ir = core_code(kernel, T)
