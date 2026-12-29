@@ -50,6 +50,15 @@ Whether `f` was declared with [`@intrinsic`](@ref).
 isintrinsic(@nospecialize(f)) = false
 
 """
+    kernel_problem(message)
+
+What a function of the code of a core calls where it cannot be compiled for
+the arguments it is given, in place of throwing: the error that the kernel
+cannot be compiled then says `message`, a literal string.
+"""
+@intrinsic kernel_problem(message::String)::Union{}
+
+"""
     convert_float(x, T) -> T
 
 Convert `x` to floating-point type `T` in one hardware operation, lowering to

@@ -127,6 +127,10 @@ function check_vector_alignment(@nospecialize(tile), @nospecialize(V), indices)
     return nothing
 end
 
+# A call that only some of the ways through a kernel reach. If all of them do, the kernel
+# always throws (see `throwing_call`).
+emit_intrinsic!(kc::KernelContext, block::IR.Block, T, ::typeof(kernel_problem), ops) = kernel_error(only(ops))
+
 # --- views of tiles -----------------------------------------------------------
 
 # The memref type of a tile of type `T` that starts `offset` elements into a

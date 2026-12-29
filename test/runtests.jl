@@ -883,6 +883,22 @@ end
             return nothing
         end
         @test_throws "always throws: it throws a DomainError" lower((a, b) -> rejects(a[1]), Tuple{Buf, Buf})
+        # What says what is wrong comes before a function without a method that is all a branch does,
+        # and is an error also where the kernel calls it on some ways only.
+        problem = IRON.kernel_problem
+        @test_throws "always throws: the tiles do not fit at" lower(Tuple{Buf, Buf}) do a, b
+            v = vload(Vec{16, Int32}, a, 1)
+            a[1] > 0 && log(v)
+            b[1] = a[2]
+            problem("the tiles do not fit")
+        end
+        @test_throws "IRON: the tiles do not fit at" lower((a, b) -> (a[1] > 0 && problem("the tiles do not fit"); nothing), Tuple{Buf, Buf})
+        # Of errors that say nothing more, a check of the arguments comes last.
+        @test_throws "always throws: it throws a ErrorException" lower(Tuple{Buf, Buf}) do a, b
+            a[1] > 0 && throw(DomainError(1))
+            b[1] = a[2]
+            throw(ErrorException("not a check"))
+        end
         # A function is inlined whatever its size.
         @test count("arith.muli", lower(calls_large_function!, Tuple{Buf, Buf})) == 4000
         # A `while` loop is supported.
