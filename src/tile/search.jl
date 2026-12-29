@@ -27,7 +27,8 @@ first is found, as in cuTile.jl. `findmin` and `findmax` give the elements as
 well, in a tile of the same shape.
 
 `tile` is a matrix of `Float32` or of `Int32` whose rows are a multiple of 16.
-A `NaN` is not found, and is not ordered with the other elements.
+Where there is a `NaN` in the column or the row, which index and element are given
+is not specified, where Julia gives the `NaN`.
 
     best, index = findmin(distances; dims = 2)      # for each row, over the columns
     class = argmax(scores; dims = 1)                # for each column, over the rows
@@ -87,11 +88,12 @@ end
     rows = vload(I, lanes, 1)
     for j in 1:N
         best = search_key(vload(Vec{TILE_LANES, T}, t, 1, j))
-        at = rows
+        at = row = rows
         for i in (TILE_LANES + 1):TILE_LANES:M
             key = search_key(vload(Vec{TILE_LANES, T}, t, i, j))
             found = better(key, best)
-            at = ifelse(found, rows + I((i - 1) % Int32), at)
+            row += I(TILE_LANES % Int32)
+            at = ifelse(found, row, at)
             best = ifelse(found, key, best)
         end
         # The complement of an integer is ordered the other way, and has no overflow.

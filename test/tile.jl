@@ -1261,6 +1261,14 @@ module TileKernels
         nt.store(index, (1, j), argmax(nt.load(x, (1, j), tiles); dims = 1))
         return nothing
     end
+    # Where the largest and the smallest of each column are, of elements compared as `Float32`s.
+    function converted_classes!(high, low, x, tiles)
+        j = nt.bid(1)
+        t = Float32.(nt.load(x, (1, j), tiles))
+        nt.store(high, (1, j), argmax(t; dims = 1))
+        nt.store(low, (1, j), argmin(t; dims = 1))
+        return nothing
+    end
     function search_of_narrow!(index, x, tiles)
         j = nt.bid(1)
         nt.store(index, (1, j), argmin(nt.load(x, (1, j), tiles); dims = 2))
@@ -3463,15 +3471,34 @@ if npu_present()
         end
 
         @testset "reductions, searches and transposes" begin
+            # A `NaN` leaves the index within its column, and the other columns as they are.
+            for M in (16, 48)
+                X = rand(rng, BFloat16.(-2:2), M, 4)
+                X[rand(rng, 1:M, 3), 2] .= BFloat16(NaN)
+                high, low = NPUArray{Int32}(undef, 1, 4), NPUArray{Int32}(undef, 1, 4)
+                quiet(() -> @npu grid = (4,) TileKernels.converted_classes!(high, low, NPUArray(X), nt.Constant((M, 1))))
+                for (index, search) in ((Array(high), argmax), (Array(low), argmin))
+                    @test all(in(1:M), index)
+                    @test index[[1, 3, 4]] == first.(Tuple.(vec(search(X[:, [1, 3, 4]]; dims = 1))))
+                end
+            end
             for T in (Float32, Int32)
                 # Few values, so that many are equal: the first is found.
                 X = T.(rand(rng, -3:3, 32, 64))
                 x = NPUArray(X)
                 index, value = NPUArray{Int32}(undef, 1, 64), NPUArray{T}(undef, 1, 64)
+                index4 = NPUArray{Int32}(undef, 1, 4)
                 quiet(() -> @npu grid = (4,) TileKernels.largest_of_columns!(index, value, x, nt.Constant((32, 16))))
                 @test Array(value) == maximum(X; dims = 1) && Array(index) == Int32.(first.(Tuple.(argmax(X; dims = 1))))
                 quiet(() -> @npu grid = (4,) TileKernels.classes!(index, x, nt.Constant((32, 16))))
                 @test Array(index) == Int32.(first.(Tuple.(argmax(X; dims = 1))))
+                # Columns of one vector, of an odd number of them and of many, with the extremes of the type.
+                extremes = T === Int32 ? T[typemin(T), typemax(T), -1, 0] : T[-Inf, Inf, -0.0, 0.0]
+                for M in (16, 48, 1024), values in (T.(-3:3), T.(-9:-5), T[7], extremes)
+                    X2 = rand(rng, values, M, 4)
+                    quiet(() -> @npu grid = (4,) TileKernels.classes!(index4, NPUArray(X2), nt.Constant((M, 1))))
+                    @test Array(index4) == Int32.(first.(Tuple.(argmax(X2 .+ zero(T); dims = 1))))
+                end
                 index, value = NPUArray{Int32}(undef, 32, 4), NPUArray{T}(undef, 32, 4)
                 quiet(() -> @npu grid = (4,) TileKernels.smallest_of_rows!(index, value, x, nt.Constant((32, 16))))
                 parts = [X[:, (16j - 15):(16j)] for j in 1:4]
