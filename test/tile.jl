@@ -2246,11 +2246,6 @@ end
             TileKernels.blocks_and_shifted!, Tuple{F2, nt.TileArray{Int8, 2}, B2, B2, typeof(nt.Constant((16, 16, 32)))},
         )
         @test_throws "round halves in two ways" IRON.generate_mlir(IRON.canonical_program(IRON.kernels_design([shifted])))
-        # A core converts and stores in two instructions: Peano may place the ones that do
-        # both where they lose a store of 8 or 16 bits (see `store_bfp16!`).
-        converts = IRON.tile_kernel(TileKernels.kept_blocks!, Tuple{F2, B2, B2, B2, Int, typeof(nt.Constant((16, 16, 32)))})
-        code = assembly(IRON.canonical_program(IRON.kernels_design([converts])))
-        @test occursin("vst.push.576", code) && !occursin(r"vst\.(push\.576|flush\.512)\.conv", code)
         # Blocks of the host are used where the stream has them.
         host(A) = NPUArray{eltype(A), ndims(A)}(nothing, collect(A))
         blocks(D, dims...) = BFP16Array(host(parent(BFP16Array(ones(Float32, dims...); dims = D))))

@@ -77,6 +77,24 @@ end
     @test Set(found) == Set([("4x", "0"), ("2x", "1")])
 end
 
+# A product of tiles that a core puts in block floating point.
+function block_product_of_tiles!(y, a, b)
+    r, c, tiles = IRON.NPUTile.bid(1), IRON.NPUTile.bid(2), (16, 16)
+    A = IRON.NPUTile.bfp16(IRON.NPUTile.load(a, (r, 1), tiles); dims = 2)
+    B = IRON.NPUTile.bfp16(IRON.NPUTile.load(b, (1, c), tiles); dims = 1)
+    IRON.NPUTile.store(y, (r, c), A * B)
+    return nothing
+end
+
+@testset "how a core stores block floating point" begin
+    # In two instructions, one that converts and one that stores: Peano may place the ones that
+    # do both where they lose a store of 8 or 16 bits (see `store_bfp16!`).
+    array(T) = IRON.NPUTile.TileArray{T, 2}
+    kernel = IRON.tile_kernel(block_product_of_tiles!, Tuple{array(Float32), array(BFloat16), array(BFloat16)})
+    code = assembly(IRON.canonical_program(IRON.kernels_design([kernel])))
+    @test occursin("vst.push.576", code) && !occursin(r"vst\.(push\.576|flush\.512)\.conv", code)
+end
+
 @testset "builds and transfers of a design" begin
     @testset "designs too large for a core" begin
         # What `aiecc` and the linker say of such a core, of which the one that
