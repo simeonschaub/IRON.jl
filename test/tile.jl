@@ -1223,6 +1223,21 @@ module TileKernels
         nt.store(y, (1, j), shifted_sums(nt.load(x, (1, j), (736, 1)), nt.load(w, (1, 1), (64, 1)), Val(40)))
         return nothing
     end
+    # Products in block floating point in a loop inside another one, whose sums are scaled
+    # between them: a tile that an iteration makes for itself, and leaves in blocks.
+    function scaled_sums!(y, a, b, rounds::Int, blocks::Int)
+        j = nt.bid(1)
+        for r in 1:rounds
+            A = nt.bfp16(nt.load(a, (1, 4 * (r - 1) + j), (32, 64)); dims = 2)
+            sums = zeros(Float32, 32, 32)
+            for p in 1:blocks
+                B = nt.bfp16(nt.load(b, (1, p), (64, 32)); dims = 1)
+                sums = muladd(A, B, sums .* 0.5f0)
+            end
+            nt.store(y, (1, 4 * (r - 1) + j), BFloat16.(sums))
+        end
+        return nothing
+    end
     # A transposed tile of an array of four dimensions, by the load and by `permutedims`.
     function ordered!(y, x)
         j = nt.bid(1)
@@ -2722,6 +2737,12 @@ end
         end
     end
 
+    @testset "tiles in blocks that a loop makes for itself" begin
+        A = nt.TileArray{BFloat16, 2}
+        kernel = IRON.tile_kernel(TileKernels.scaled_sums!, Tuple{A, A, A, Int, Int})
+        @test occursin("aievec.matmul_aie2p_bfp16", generate_mlir(IRON.canonical_program(IRON.kernels_design([kernel]))))
+    end
+
     @testset "what a kernel says of what a core cannot compile" begin
         A, C = nt.TileArray{Float32, 2}, typeof(nt.Constant((16, 16)))
         code_of(kernel) = first(split(generate_mlir(IRON.canonical_program(IRON.TileDesign([IRON.core_plan(kernel, IRON.design_streams([kernel]))]))), "aie.end"))
@@ -4211,6 +4232,14 @@ if npu_present()
             y, x = NPUArray{Float32}(undef, 32, 64), NPUArray(X)
             quiet(() -> @npu grid = (4,) TileKernels.counted!(y, x))
             @test Array(y) == [i > j - 1 ? X[i, j] + (-1 + (i - 1) / 2) : j - 1 for i in 1:32, j in 1:64]
+        end
+
+        @testset "scaled sums of products in block floating point" begin
+            A, B = BFloat16.(rand(rng, -8:8, 32, 512)), BFloat16.(rand(rng, -8:8, 64, 96))
+            y, a, b = NPUArray{BFloat16}(undef, 32, 256), NPUArray(A), NPUArray(B)
+            quiet(() -> @npu grid = (4,) TileKernels.scaled_sums!(y, a, b, 2, 3))
+            product(j, p) = Float32.(A[:, (64j - 63):64j]) * Float32.(B[:, (32p - 31):32p])
+            @test Array(y) == BFloat16.(reduce(hcat, [product(j, 1) ./ 4 .+ product(j, 2) ./ 2 .+ product(j, 3) for j in 1:8]))
         end
 
         @testset "loads in another order" begin

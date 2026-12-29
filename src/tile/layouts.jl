@@ -113,9 +113,32 @@ struct LayoutWalk
     class::Any
     skipped::Any
     aliases::Any
+    # The regions around all of the code that has a class of tiles, from the outside in (see `tile_scopes`).
+    scopes::Dict{Any, Vector{RegionIR.Region}}
     # The conversions: before which operation, the tile, and its new layout.
     placed::Vector{Tuple{RegionIR.Op, RegionIR.Value, Symbol}}
 end
+
+# For every class of tiles, the regions that all code which has a tile of it is in.
+function tile_scopes(ir::RegionIR.IR, class)
+    scopes = Dict{Any, Vector{RegionIR.Region}}()
+    function walk!(region, path)
+        for op in RegionIR.ops(ir, region)
+            for v in Any[last.(tile_operands(ir, op)); collect(Any, RegionIR.results(ir, op))]
+                is_tile_type(RegionIR.type(ir, v)) || continue
+                old = get(scopes, class(v), path)
+                same = something(findfirst(i -> i > length(path) || old[i] != path[i], eachindex(old)), length(old) + 1) - 1
+                scopes[class(v)] = old[1:same]
+            end
+            foreach(inner -> walk!(inner, [path; inner]), RegionIR.regions(ir, op))
+        end
+        return
+    end
+    walk!(RegionIR.ROOT, RegionIR.Region[])
+    return scopes
+end
+# Whether the tiles of class `c` are gone after an operation with these regions, which made them for itself.
+is_gone(scopes, c, regions) = any(in(regions), get(scopes, c, ()))
 
 """
     tile_layouts(ir, class, skipped, aliases) -> Dict{RegionIR.Op, Vector{Pair{RegionIR.Value, Symbol}}}
@@ -131,7 +154,7 @@ arm leaves a tile otherwise than the other converts it at the end of that arm.
 Zeros take the layout of their first use.
 """
 function tile_layouts(ir::RegionIR.IR, class, skipped, aliases)
-    w = LayoutWalk(ir, class, skipped, aliases, Tuple{RegionIR.Op, RegionIR.Value, Symbol}[])
+    w = LayoutWalk(ir, class, skipped, aliases, tile_scopes(ir, class), Tuple{RegionIR.Op, RegionIR.Value, Symbol}[])
     walk_layouts!(w, RegionIR.ROOT, LayoutState())
     conversions = Dict{RegionIR.Op, Vector{Pair{RegionIR.Value, Symbol}}}()
     for (op, v, to) in w.placed
@@ -224,6 +247,7 @@ function layout_loop!(w::LayoutWalk, op, regions, s::LayoutState)
     # After the loop, a tile is as an iteration starts with it, and one that
     # the loop makes as its last iteration leaves it.
     for (c, have) in out.layout
+        is_gone(w.scopes, c, regions) && continue
         s.layout[c] = get(head.layout, c, have)
     end
     made!(w, s, RegionIR.results(w.ir, op), nothing)
@@ -235,6 +259,7 @@ end
 function layout_branches!(w::LayoutWalk, op, regions, s::LayoutState)
     outs = [walk_layouts!(w, region, copy(s)) for region in regions]
     for c in union((keys(out.layout) for out in outs)...)
+        is_gone(w.scopes, c, regions) && continue
         have = [layout_of(out, c) for out in outs]
         # Columns where the arms differ: what most uses need.
         want = IN_COLUMNS in have ? IN_COLUMNS : IN_BLOCKS in have ? IN_BLOCKS : IN_EITHER
@@ -259,6 +284,7 @@ is a check of `tile_layouts`, made apart from it, so that a missing
 conversion is an error rather than wrong numbers.
 """
 function check_layouts(ir::RegionIR.IR, class, skipped, aliases, conversions)
+    scopes = tile_scopes(ir, class)
     function fail(op, what)
         throw(KernelError("the layouts of the tiles of a core are wrong at $(kernel_line(ir, op)) (`$(RegionIR.kind(ir, op))`): $what"))
     end
@@ -293,6 +319,7 @@ function check_layouts(ir::RegionIR.IR, class, skipped, aliases, conversions)
             elseif RegionIR.kind(ir, op) == k"core.if"
                 outs = [walk!(region, copy(state)) for region in regions]
                 for c in union(keys.(outs)...)
+                    is_gone(scopes, c, regions) && continue
                     have = unique!(filter(!=(IN_EITHER), [get(out, c, IN_COLUMNS) for out in outs]))
                     length(have) <= 1 || fail(op, "its arms leave a tile in different layouts")
                     state[c] = isempty(have) ? IN_EITHER : only(have)
@@ -309,7 +336,7 @@ function check_layouts(ir::RegionIR.IR, class, skipped, aliases, conversions)
                             fail(op, "an iteration starts with a tile in $have and leaves it in $left")
                         head[c] = left
                     end
-                    turn == 2 && merge!(state, out, head)
+                    turn == 2 && merge!(state, filter(p -> !is_gone(scopes, first(p), regions), out), head)
                 end
             end
         end
