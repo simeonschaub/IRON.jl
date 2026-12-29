@@ -438,10 +438,11 @@ end
 const LOGISTIC_LIMIT = 87.0f0
 const LOGISTIC_ACCURATE = 70.0f0
 
-# Measured bounds on the error of `logistic` of `Float32` lanes: the absolute
-# one, and the relative one down to `-LOGISTIC_ACCURATE`.
+# Measured bounds on the error of `logistic` of `Float32` lanes: the absolute one, and
+# the relative ones down to `-LOGISTIC_ACCURATE` and to `-LOGISTIC_LIMIT`.
 const LOGISTIC_ERROR = 5.0e-6
 const LOGISTIC_SMALL_ERROR = 1.5e-5
+const LOGISTIC_LEAST_ERROR = 0.01
 
 """
     logistic(x)
@@ -449,8 +450,9 @@ const LOGISTIC_SMALL_ERROR = 1.5e-5
 `1 / (1 + exp(-x))`, the logistic function, which NNlib calls `sigmoid`. For the
 `Float32` lanes of a [`Vec`](@ref) it is within $(LOGISTIC_ERROR) of its value, and
 within a relative $(LOGISTIC_SMALL_ERROR) of it where it is small, down to `x = -$(LOGISTIC_ACCURATE)`,
-and within 6% down to `x = -$(LOGISTIC_LIMIT)`; a smaller `x` is taken as that. A NaN
-gives an unspecified number.
+and within $(round(Int, 100 * LOGISTIC_LEAST_ERROR))% down to
+`x = -$(LOGISTIC_LIMIT)`; a smaller `x` is taken as that. A NaN gives an unspecified
+number.
 """
 logistic(x::Real) = inv(one(x) + exp(-x))
 function logistic(x::Vec{N, Float32}) where {N}
@@ -462,9 +464,9 @@ end
 # --- BFloat16 lanes, computed as Float32 ----------------------------------------------------
 
 # `f`, a function of vectors of 16 lanes, of vectors of 16 or 32.
-by_halves(f::F, xs::Vec{16}...) where {F} = f(xs...)
-by_halves(f::F, xs::Vec{32}...) where {F} =
-    vjoined(f(map(x -> vhalf(x, Val(1)), xs)...), f(map(x -> vhalf(x, Val(2)), xs)...))
+by_halves(f::F, x::Vec{16}, xs::Vec{16}...) where {F} = f(x, xs...)
+by_halves(f::F, x::Vec{32}, xs::Vec{32}...) where {F} =
+    vjoined(f(vhalf(x, Val(1)), map(y -> vhalf(y, Val(1)), xs)...), f(vhalf(x, Val(2)), map(y -> vhalf(y, Val(2)), xs)...))
 
 # The vector unit computes in `Float32` whatever it does to `BFloat16` lanes, and
 # rounds the result. These are computed there the same way, 16 lanes at a time, which
@@ -473,6 +475,8 @@ function as_float32(f::F, xs::Vec{N, BFloat16}...) where {F, N}
     N in (16, 32) || return vrejected(Vec{N, BFloat16}, width_message, Val(f))
     return by_halves((lanes...) -> Vec{16, BFloat16}(f(map(Vec{16, Float32}, lanes)...)), xs...)
 end
+# Of `x^y` with a number for one of the operands, that is `^`.
+width_message(V, f::Base.Fix) = width_message(V, f.f)
 width_message(V, f) = "`$f` of BFloat16 lanes takes 16 or 32 of them, and is not for $V"
 for f in (:inv, :exp, :exp2, :tanh, :round, :floor, :ceil, :trunc)
     @eval Base.$f(x::Vec{N, BFloat16}) where {N} = as_float32($f, x)

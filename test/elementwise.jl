@@ -434,6 +434,8 @@ const ACTIVATIONS = (
 
     # The root of 32 lanes is that of 16 twice, and not that of `Float32` lanes.
     @test count("vector.fma", lanewise(sqrt, BFloat16, 32)) == 2 * count("vector.fma", lanewise(sqrt, BFloat16, 16))
+    @test_throws "`^` of BFloat16 lanes takes 16 or 32 of them" lanewise(x -> x^2.5f0, BFloat16, 8)
+    @test_throws "`^` of BFloat16 lanes takes 16 or 32 of them" lanewise(x -> 1.5f0^x, BFloat16, 64)
     for f in (exp, tanh, sqrt, log2), N in (8, 64)
         @test_throws "takes 16 or 32 of them, and is not for Vec{$N, BFloat16}" lanewise(f, BFloat16, N)
     end
@@ -464,4 +466,35 @@ const ACTIVATIONS = (
     @test IRON.erf(0.5f0) isa Float32 && IRON.erf(1) isa Float64 && IRON.erf(-Inf) == -1
     # Not above one where the second polynomial is, by its error.
     @test all(x -> abs(IRON.erf(x)) <= 1 && 0 <= IRON.erfc(x) <= 2, -3.7:0.001:3.7)
+end
+
+# The polynomials as the source has them, computed in `Float64`, with the error that
+# the comment on each states.
+@testset "coefficients of the functions of lanes" begin
+    relative(f, g, xs) = maximum(abs(f(x) / g(x) - 1) for x in xs)
+    absolute(f, g, xs) = maximum(abs(f(x) - g(x)) for x in xs)
+    p(x, c) = evalpoly(x, reverse(c))
+    steps(low, high) = range(low, high; length = 2000)
+    mantissas = steps(sqrt(0.5) - 1, sqrt(2) - 1)
+    h(a) = 1 / (1 + exp(-a))
+    for (worst, bound) in (
+            (relative(r -> r + r^2 * p(r, IRON.LOG_POLY), log1p, mantissas), 1.4e-6),
+            (relative(r -> r + r^2 * p(r, IRON.SHORT_LOG_POLY), log1p, mantissas), 6.1e-5),
+            (relative(f -> p(f, IRON.EXP2_POLY), exp2, steps(-0.5, 0.5)), 1.0e-5),
+            (relative(f -> f * p(f, IRON.EXPM1_POLY), f -> expm1(f * log(2)), steps(-0.5, 0.5)), 2.5e-8),
+            (relative(f -> f + f^3 * p(f^2, IRON.SIN_POLY), sin, steps(0.001, 1.6)), 1.9e-8),
+            (relative(w -> w + w^3 * p(w^2, IRON.ATAN_POLY), atan, steps(0.001, 1.0)), 1.3e-7),
+            (relative(x -> x * (IRON.ERF_SLOPE + x^2 * p(x^2, IRON.ERF_NEAR)), SpecialFunctions.erf, steps(0.001, 1.0)), 1.0e-7),
+            (absolute(x -> p(x - IRON.ERF_MIDDLE, IRON.ERF_FAR), SpecialFunctions.erf, steps(1.0, 3.6)), 7.9e-7),
+            (relative(x -> x * p(x^2 - IRON.SHORT_TANH_MIDDLE, IRON.SHORT_TANH_POLY), tanh, steps(0.001, 3.48)), 1.3e-3),
+            (relative(a -> p(a - IRON.SHORT_LOGISTIC_MIDDLE, IRON.SHORT_LOGISTIC_POLY), h, steps(0.0, 7.0)), 6.2e-4),
+            (relative(a -> p(a - IRON.SHORT_GELU_MIDDLE, IRON.SHORT_GELU_POLY), a -> h(a * log(2)), steps(0.0, 10.0)), 6.2e-4),
+        )
+        @test worst <= bound
+    end
+    # The limbs of a constant are `BFloat16`s and add up to it.
+    for (x, n) in ((big(pi), 5), (1 / log(big(2)), 3), (log(big(2)) / 128, 2))
+        limbs = IRON.constant_limbs(x, n)
+        @test all(limb -> BFloat16(limb) == limb, limbs) && abs(sum(big, limbs) - x) <= eps(BFloat16(last(limbs)))
+    end
 end

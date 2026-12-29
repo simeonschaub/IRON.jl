@@ -1,10 +1,11 @@
-# The coefficients of the polynomials in `src/device/transcendental.jl`:
+# The coefficients of the polynomials in `src/device/transcendental.jl` and
+# `transcendental_bf16.jl`:
 #
 #     julia dev/transcendental_coefficients.jl
 #
-# prints each set as the file has it, from the highest coefficient down, with
+# prints each set as the files have it, from the highest coefficient down, with
 # its error before and after the coefficients are rounded, and compares it with
-# the constants of that name in the file. It needs nothing but Julia.
+# the constants of that name there. It needs nothing but Julia.
 #
 # Method: the Remez exchange algorithm in BigFloat for the weighted minimax
 # problem  min_p max_x |w(x) (p(x) - g(x))|  over polynomials p with the given
@@ -76,7 +77,6 @@ function remez_top(g, w, powers, a, b; kwargs...)
     rest, e = remez(x -> g(x) - top * x^powers[end], w, powers[1:(end - 1)], a, b; kwargs...)
     return [rest; top], e
 end
-bits16(x) = "0x" * string(reinterpret(UInt32, Float32(x)) >> 16; base = 16, pad = 4)
 
 # erf by its series; BigFloat has none in Base.
 function erf_big(x)
@@ -89,7 +89,7 @@ function erf_big(x)
     return 2 / sqrt(big(pi)) * total
 end
 
-const SOURCE = read(joinpath(@__DIR__, "..", "src", "device", "transcendental.jl"), String)
+const SOURCE = join(read(joinpath(@__DIR__, "..", "src", "device", file), String) for file in ("transcendental.jl", "transcendental_bf16.jl"))
 
 # The value of the constant `name` of the source, which is a literal.
 function constant(name)
@@ -98,19 +98,17 @@ function constant(name)
     return Core.eval(Main, Meta.parse(SOURCE, last(at) + 1)[1])
 end
 
-# Fit, print as the source has it, and compare with its constants `top`, the
-# bits of the highest coefficient, and `poly`, the others from the highest down.
-# `as_rounded` is `g` with the constants in it that the source has rounded.
-function fitted(top, poly, g, w, degree, a, b; as_rounded = g)
+# Fit, print as the source has it, and compare with its constant `name`, the
+# coefficients from the highest down. `as_rounded` is `g` with the constants in it
+# that the source has rounded.
+function fitted(name, g, w, degree, a, b; as_rounded = g)
     c, e = remez_top(g, w, 0:degree, a, b)
-    first, rest = parse(UInt16, bits16(c[end])), Tuple(reverse(Float32.(c[1:(end - 1)])))
-    # The error with the coefficients as the source has them, rounded to `Float32`.
-    rounded = [big.(Float32.(c[1:(end - 1)])); c[end]]
+    poly = Tuple(reverse(Float32.(c)))
     points = [big(a) + (big(b) - big(a)) * big(k) / 16000 for k in 0:16000]
-    left = Float64(maximum(abs(w(t) * (evalp(rounded, 0:degree, t) - as_rounded(t))) for t in points))
-    same = constant(top) == first && constant(poly) == rest
-    println(top, ", ", poly, ": error ", round(e; sigdigits = 3), ", and ", round(left; sigdigits = 3), " as rounded; ", same ? "the source has these" : "THE SOURCE HAS OTHERS")
-    println("  0x", string(first; base = 16, pad = 4), "\n  (", join(repr.(rest), ", "), ")")
+    left = Float64(maximum(abs(w(t) * (evalp(big.(reverse(poly)), 0:degree, t) - as_rounded(t))) for t in points))
+    same = constant(name) == poly
+    println(name, ": error ", round(e; sigdigits = 3), ", and ", round(left; sigdigits = 3), " as rounded; ", same ? "the source has these" : "THE SOURCE HAS OTHERS")
+    println("  (", join(repr.(poly), ", "), ")")
     return same
 end
 
@@ -133,38 +131,38 @@ const ERF_MIDDLE, ERF_HALF = big(2.3), big(1.3)
 all_found = all(
     [
         # log(1 + r) = r + r^2 u(r), relative to log(1 + r).
-        fitted("LOG_TOP", "LOG_POLY", log_g, log_w, 5, R...),
+        fitted("LOG_POLY", log_g, log_w, 5, R...),
         # The same for `BFloat16` lanes.
-        fitted("SHORT_LOG_TOP", "SHORT_LOG_POLY", log_g, log_w, 3, R...),
+        fitted("SHORT_LOG_POLY", log_g, log_w, 3, R...),
         # tanh(x) / x with x^2 = t + 5, for |x| <= 3.484375, relative.
-        fitted("SHORT_TANH_TOP", "SHORT_TANH_POLY", tanh_g, t -> 1 / tanh_g(t), 7, -TANH_MIDDLE, TANH_END - TANH_MIDDLE),
+        fitted("SHORT_TANH_POLY", tanh_g, t -> 1 / tanh_g(t), 7, -TANH_MIDDLE, TANH_END - TANH_MIDDLE),
         # 1 / (1 + exp(-(t + 3))) for 0 <= t + 3 <= 7, and 1 / (1 + 2^-(t + 4)) for 0 <= t + 4 <= 10, relative.
-        fitted("SHORT_LOGISTIC_TOP", "SHORT_LOGISTIC_POLY", logistic_g, t -> 1 / logistic_g(t), 6, big(-3.0), big(4.0)),
-        fitted("SHORT_GELU_TOP", "SHORT_GELU_POLY", gelu_g, t -> 1 / gelu_g(t), 6, big(-4.0), big(6.0)),
+        fitted("SHORT_LOGISTIC_POLY", logistic_g, t -> 1 / logistic_g(t), 6, big(-3.0), big(4.0)),
+        fitted("SHORT_GELU_POLY", gelu_g, t -> 1 / gelu_g(t), 6, big(-4.0), big(6.0)),
         # 2^f - 1 = f q(f) for |f| <= 1/2, relative to 2^f - 1.
         fitted(
-            "EXPM1_TOP", "EXPM1_POLY", f -> abs(f) < big(1.0e-30) ? log(big(2.0)) : (big(2.0)^f - 1) / f,
+            "EXPM1_POLY", f -> abs(f) < big(1.0e-30) ? log(big(2.0)) : (big(2.0)^f - 1) / f,
             f -> abs(f) < big(1.0e-30) ? 1 / log(big(2.0)) : abs(f / (big(2.0)^f - 1)), 5, -HALF, HALF,
         ),
         # sin(f) = f + f z s(z) with z = f^2, for |f| <= pi/2 and a little more, relative to sin(f).
         fitted(
-            "SIN_TOP", "SIN_POLY", z -> (sin(sqrt(z)) - sqrt(z)) / (sqrt(z) * z),
+            "SIN_POLY", z -> (sin(sqrt(z)) - sqrt(z)) / (sqrt(z) * z),
             z -> sqrt(z) * z / sin(sqrt(z)), 3, SIN_Z / 2^20, SIN_Z,
         ),
         # erf(x) = x (c0 + z p(z)) with z = x^2 and c0 = 2 / sqrt(pi), for |x| <= 1, relative to erf(x).
         fitted(
-            "ERF_NEAR_TOP", "ERF_NEAR", z -> (erf_big(sqrt(z)) / sqrt(z) - ERF_C0) / z,
+            "ERF_NEAR", z -> (erf_big(sqrt(z)) / sqrt(z) - ERF_C0) / z,
             z -> sqrt(z) * z / erf_big(sqrt(z)), 4, big(1.0) / 2^20, big(1.0);
             as_rounded = z -> (erf_big(sqrt(z)) / sqrt(z) - Float32(ERF_C0)) / z,
         ),
         # erf(2.3 + v) for 1 <= 2.3 + v <= 3.6, absolute.
         fitted(
-            "ERF_FAR_TOP", "ERF_FAR", v -> erf_big(ERF_MIDDLE + v), v -> big(1.0), 10, -ERF_HALF, ERF_HALF;
+            "ERF_FAR", v -> erf_big(ERF_MIDDLE + v), v -> big(1.0), 10, -ERF_HALF, ERF_HALF;
             as_rounded = v -> erf_big(Float32(ERF_MIDDLE) + v),
         ),
         # atan(w) = w + w z p(z) with z = w^2, for 0 <= w <= 1 and a little more, relative to atan(w).
         fitted(
-            "ATAN_TOP", "ATAN_POLY", z -> (atan(sqrt(z)) - sqrt(z)) / (sqrt(z) * z),
+            "ATAN_POLY", z -> (atan(sqrt(z)) - sqrt(z)) / (sqrt(z) * z),
             z -> sqrt(z) * z / atan(sqrt(z)), 6, ATAN_Z / 2^20, ATAN_Z,
         ),
     ]
