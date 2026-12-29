@@ -479,6 +479,28 @@ Base.Experimental.@overlay IRONMethodTable @inline Base.ones(::Type{T}, dims::NT
 Base.Experimental.@overlay IRONMethodTable @inline Base.fill(x, dims::NTuple{N, Int}) where {N} =
     filled_tile(Tile{typeof(x), Tuple{dims...}}, x)
 
+"""
+    nt.arange(n; dtype = Int32, start = 1, step = 1) -> Tile
+
+The numbers `start`, `start + step` and so on as a tile of `n` elements of type
+`dtype`, as in cuTile.jl. `n` is a constant; `start` and `step` may be computed.
+A core writes the elements one by one, so make such a tile before a loop, not in it.
+
+    nt.arange(32)                                   # 1:32, of `Int32`
+    reshape(nt.arange(32; start = 0), 1, 32)        # 0:31 as a row
+    nt.arange(64; dtype = Float32, step = 0.5f0)    # converted by a broadcast, so 16, 32, ... elements
+"""
+@inline arange(n::Integer; dtype::Type = Int32, start::Number = 1, step::Number = 1) = counted(dtype, Int(n), start, step)
+@inline function counted(::Type{Int32}, n::Int, start::Integer, step::Integer)
+    t = Tile{Int32}(undef, n)
+    for i in 1:n
+        t[i] = (start + (i - 1) * step) % Int32
+    end
+    return t
+end
+@inline counted(::Type{T}, n::Int, start::Integer, step::Integer) where {T} = T.(counted(Int32, n, start, step))
+@inline counted(::Type{T}, n::Int, start::Number, step::Number) where {T} = T.(counted(Int32, n, 0, 1)) .* step .+ start
+
 # copyto!(dest::Tile, src::Tile) -> dest
 #
 # Copy the elements of `src` to `dest`, a tile of as many elements of the same

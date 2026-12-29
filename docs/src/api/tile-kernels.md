@@ -45,6 +45,7 @@ NPUTile.eachtile
 NPUTile.PaddingMode
 NPUTile.extract
 NPUTile.insert
+NPUTile.arange
 NPUTile.muladd_rounded
 NPUTile.rsqrt
 Base.argmin(::Tile)

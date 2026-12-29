@@ -202,6 +202,7 @@ its arguments as they are.
 | | |
 |:--|:--|
 | `zeros(T, dims...)`, `ones(T, dims...)`, `fill(x, dims...)` | a new tile |
+| [`nt.arange`](@ref)`(n; dtype, start, step)` | the numbers from `start` on as a tile, to compare positions with |
 | `muladd(a, b, c)` | `a * b + c`, for `BFloat16` matrices with a `Float32` sum, and for `Int8` matrices with an `Int32` sum. `b` and `c` may be vectors. `a` may be a tile in low precision (see below), or `t'`, the transpose of a tile `t` of `Int8`, as [`nt.load`](@ref) gives of `A'`, the transpose of an array (see [`nt.TransposedArray`](@ref)) |
 | [`nt.muladd_rounded`](@ref)`(a, b, c; shift)` | `c + a * b / 2^shift` for `Int8` matrices, with sums of `Int8` or `Int16` that every call rounds and limits: larger tiles for large products, at the cost of exactness |
 | [`nt.bfp16`](@ref)`(a; dims)` | a `BFloat16` matrix rounded to block floating point, a factor of products that are several times as fast and off by about 1% (see [Products in block floating point](@ref)) |

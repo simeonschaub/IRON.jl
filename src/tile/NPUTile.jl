@@ -160,7 +160,7 @@ function candidates end
 function design end
 function report end
 
-public Tile, TileArray, TransposedArray, QuantizedTileArray, QuantizedTile, BFP16TileArray, BFP16Tile, Constant, PaddingMode, bid, num_blocks, num_tiles, load, store, eachtile, extract, insert, muladd_rounded, rsqrt, bfp16
+public Tile, TileArray, TransposedArray, QuantizedTileArray, QuantizedTile, BFP16TileArray, BFP16Tile, Constant, PaddingMode, bid, num_blocks, num_tiles, load, store, eachtile, extract, insert, arange, muladd_rounded, rsqrt, bfp16
 public argmin_fast, argmax_fast, findmin_fast, findmax_fast
 public @compiler_options, default_tiles, default_grid, memory_tile_padding, candidate_tiles, candidates, design, report
 

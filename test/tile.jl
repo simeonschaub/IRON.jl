@@ -1223,6 +1223,15 @@ module TileKernels
         nt.store(y, (1, j), shifted_sums(nt.load(x, (1, j), (736, 1)), nt.load(w, (1, 1), (64, 1)), Val(40)))
         return nothing
     end
+    # Positions, as a kernel compares them: of the rows from 1, of the columns over the whole array.
+    function counted!(y, x)
+        j = nt.bid(1)
+        rows, columns = nt.arange(32), reshape(nt.arange(16; start = 16 * (j - 1), step = 1), 1, 16)
+        halves = nt.arange(32; dtype = Float32, start = -1.0f0, step = 0.5f0)
+        t = nt.load(x, (1, j), (32, 16))
+        nt.store(y, (1, j), ifelse.(rows .> columns, t .+ halves, Float32.(columns)))
+        return nothing
+    end
     # A tile filled with an element of another one.
     function filled_with!(y, x, tiles)
         j = nt.bid(1)
@@ -4188,6 +4197,13 @@ if npu_present()
             y = NPUArray{BFloat16}(undef, 64, 64)
             quiet(() -> @npu grid = (4,) TileKernels.loop_number!(y, NPUArray(X)))
             @test Array(y) == BFloat16.(10 .* Float32.(X))
+        end
+
+        @testset "positions in tiles" begin
+            X = Float32.(rand(rng, -100:100, 32, 64))
+            y, x = NPUArray{Float32}(undef, 32, 64), NPUArray(X)
+            quiet(() -> @npu grid = (4,) TileKernels.counted!(y, x))
+            @test Array(y) == [i > j - 1 ? X[i, j] + (-1 + (i - 1) / 2) : j - 1 for i in 1:32, j in 1:64]
         end
 
         @testset "infinities in tiles" begin
